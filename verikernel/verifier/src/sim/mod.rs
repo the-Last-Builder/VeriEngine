@@ -1,4 +1,4 @@
-//! Bit-accurate `sm_120a` CTA/Cluster PTX reference simulator and numerical codecs.
+//! Bit-accurate Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120`/`sm_120a`) CTA/Cluster PTX reference simulator and numerical codecs.
 
 mod alu;
 mod exec;
@@ -15,4 +15,4 @@ pub use exec::{
 pub use memory::{
     SimConfig, SimError, SimErrorKind, SimOutput, SimTensorMap, build_sim_tensor_maps,
 };
-pub use mma::{MmaDotInput, eval_sm90_fp8_warp_mma_dot, eval_sm90_mma_dot, eval_sm120_mma_dot};
+pub use mma::{MmaDotInput, eval_mma_dot, eval_sm90_fp8_warp_mma_dot};

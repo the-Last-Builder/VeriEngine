@@ -14,8 +14,7 @@ use super::transfer::{
     transfer_inst, wrap_float_reg,
 };
 use crate::hw_numerics::{
-    Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, mma_step_error_for_arch,
-    sm90_wgmma_step_error,
+    Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, mma_step_error, wgmma_step_error,
 };
 use crate::ptx::VarTable;
 use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst, WgmmaDescriptor};
@@ -1650,7 +1649,7 @@ fn try_detect_additive_recurrence(
             }
 
             let step_est = eval_mma_dot_unrounded(inst, kind, st)?;
-            let (sr, sa) = mma_step_error_for_arch(arch, kind, out_is_f16);
+            let (sr, sa) = mma_step_error(arch, kind, out_is_f16);
             let sub_abs = eval_mma_subnormal_abs(inst, arch, kind, out_is_f16, st);
             builder.extra_step_rel = builder.extra_step_rel.max(sr);
             builder.extra_step_abs = builder.extra_step_abs.max(sa.add_up(sub_abs));
@@ -1696,7 +1695,7 @@ fn try_detect_additive_recurrence(
             rounding_opt = Some(step_rounding);
 
             let step_est = eval_wgmma_dot_unrounded(inst, &desc, st, ctx)?;
-            let (sr, sa) = sm90_wgmma_step_error(desc.kind, out_is_f16);
+            let (sr, sa) = wgmma_step_error(desc.kind, out_is_f16);
             let sub_abs = eval_wgmma_subnormal_abs(inst, &desc, out_is_f16, st, ctx);
             builder.extra_step_rel = builder.extra_step_rel.max(sr);
             builder.extra_step_abs = builder.extra_step_abs.max(sa.add_up(sub_abs));

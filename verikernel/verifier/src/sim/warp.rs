@@ -7,8 +7,8 @@ use super::memory::{
     SimError, SimErrorKind, SmemState, apply_tma_swizzle, eval_smem_addr_u32, extract_tuple_regs,
     req_op, req_reg,
 };
-use super::mma::{MmaDotInput, eval_sm90_fp8_warp_mma_dot, eval_sm90_mma_dot, eval_sm120_mma_dot};
-use crate::hw_numerics::{Sm90TensorCoreConfig, Sm120BfmaConfig, f16_to_f32};
+use super::mma::{MmaDotInput, eval_mma_dot, eval_sm90_fp8_warp_mma_dot};
+use crate::hw_numerics::{TensorCoreConfig, TensorCoreLowering, f16_to_f32};
 use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst, PtxTarget, WgmmaDescriptor};
 use verikernel_core::ir::{DType, MmaKind, SwizzleKind, WgmmaInputKind};
 
@@ -374,6 +374,15 @@ pub(super) fn execute_stmatrix(
     Ok(())
 }
 
+fn target_arch_from_ptx(target: &PtxTarget) -> verikernel_core::ir::TargetArch {
+    match target {
+        PtxTarget::Sm90 => verikernel_core::ir::TargetArch::Sm90,
+        PtxTarget::Sm90a => verikernel_core::ir::TargetArch::Sm90a,
+        PtxTarget::Sm120 => verikernel_core::ir::TargetArch::Sm120,
+        PtxTarget::Sm120a | PtxTarget::Other(_) => verikernel_core::ir::TargetArch::Sm120a,
+    }
+}
+
 fn eval_mma_dot_for_target(
     target: &PtxTarget,
     kind: MmaKind,
@@ -381,21 +390,31 @@ fn eval_mma_dot_for_target(
     c_bits: u32,
     d_is_f16: bool,
 ) -> u32 {
-    if matches!(target, PtxTarget::Sm90 | PtxTarget::Sm90a) {
-        if let MmaDotInput::Fp8 {
-            a,
-            b,
-            a_is_e5m2,
-            b_is_e5m2,
-        } = input
-        {
-            return eval_sm90_fp8_warp_mma_dot(a, b, a_is_e5m2, b_is_e5m2, c_bits, d_is_f16);
+    let arch = target_arch_from_ptx(target);
+    match TensorCoreLowering::for_mma(arch, kind, d_is_f16) {
+        Some(TensorCoreLowering::HopperFp8ViaDualHmma { .. }) => {
+            if let MmaDotInput::Fp8 {
+                a,
+                b,
+                a_is_e5m2,
+                b_is_e5m2,
+            } = input
+            {
+                eval_sm90_fp8_warp_mma_dot(a, b, a_is_e5m2, b_is_e5m2, c_bits, d_is_f16)
+            } else if d_is_f16 {
+                0x7fff
+            } else {
+                0x7fff_ffff
+            }
         }
-        let cfg = Sm90TensorCoreConfig::for_mma_kind(kind, d_is_f16);
-        eval_sm90_mma_dot(input, c_bits, d_is_f16, &cfg)
-    } else {
-        let cfg = Sm120BfmaConfig::for_mma_kind(kind, d_is_f16);
-        eval_sm120_mma_dot(input, c_bits, d_is_f16, &cfg)
+        Some(TensorCoreLowering::Single(cfg)) => eval_mma_dot(input, c_bits, d_is_f16, &cfg),
+        None => {
+            if d_is_f16 {
+                0x7fff
+            } else {
+                0x7fff_ffff
+            }
+        }
     }
 }
 
@@ -867,7 +886,15 @@ pub(super) fn execute_wgmma(
 
     let b_raw_desc = ctx.eval_u64(req_op(inst, 2)?, &wg_regs[0], inst.line)?;
     let b_desc = decode_gmma_desc(b_raw_desc);
-    let cfg = Sm90TensorCoreConfig::for_wgmma_kind(desc.kind, d_is_f16);
+    let Some(cfg) =
+        TensorCoreConfig::for_wgmma(verikernel_core::ir::TargetArch::Sm90a, desc.kind, d_is_f16)
+    else {
+        return Err(SimError {
+            line: inst.line,
+            kind: SimErrorKind::UnsupportedInstruction,
+            message: "wgmma.mma_async requires sm_90a target".to_string(),
+        });
+    };
     let mut d_bits = vec![vec![0u32; n_dim]; 64];
 
     match desc.kind.input {
@@ -954,7 +981,7 @@ pub(super) fn execute_wgmma(
                             b: &b_mat[n],
                         }
                     };
-                    d_bits[m][n] = eval_sm90_mma_dot(input, c_bits[m][n], d_is_f16, &cfg);
+                    d_bits[m][n] = eval_mma_dot(input, c_bits[m][n], d_is_f16, &cfg);
                 }
             }
         }
@@ -1030,7 +1057,7 @@ pub(super) fn execute_wgmma(
             }
             for m in 0..64 {
                 for n in 0..n_dim {
-                    d_bits[m][n] = eval_sm90_mma_dot(
+                    d_bits[m][n] = eval_mma_dot(
                         MmaDotInput::Fp8 {
                             a: &a_mat[m],
                             b: &b_mat[n],

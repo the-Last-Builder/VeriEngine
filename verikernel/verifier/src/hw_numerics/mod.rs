@@ -1,12 +1,13 @@
 //! Hardware-accurate numerical semantics, exact outward-capped dyadic arithmetic,
-//! floating-point format specifications, NVIDIA Blackwell (`sm_120`/`sm_120a`) Tensor Core
-//! BFMA configuration & error bounds, SFU accuracy envelopes, and bit-exact scalar/packed codecs.
+//! floating-point format specifications, NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell
+//! (`sm_120`/`sm_120a`) Tensor Core configurations & error bounds, SFU accuracy envelopes,
+//! and bit-exact scalar/packed codecs.
 
 mod codecs;
 mod dyadic;
 mod format;
-mod sm120;
-mod sm90;
+mod sfu;
+mod tensor_core;
 
 pub use codecs::{
     CANONICAL_F32_QNAN, CANONICAL_F64_QNAN, bf16_to_f32, bf16x2_binop, bf16x2_fma,
@@ -21,13 +22,10 @@ pub use codecs::{
 };
 pub use dyadic::{Dy, MAX_MANTISSA_BITS};
 pub use format::{FloatFormat, FloatFormatSpec, FloatRoundMode};
-pub use sm90::{
-    Sm90TensorCoreConfig, mma_step_error_for_arch, mma_subnormal_anchor_abs_for_arch,
-    sm90_mma_step_error, sm90_wgmma_step_error, wgmma_subnormal_anchor_abs,
-};
-pub use sm120::{
-    BlockScaleStaging, FinalRoundMode, SfuErrorEnvelope, SfuOp, Sm120BfmaConfig, mma_step_error,
-    mma_subnormal_anchor_abs, sfu_envelope,
+pub use sfu::{SfuErrorEnvelope, SfuOp, sfu_envelope};
+pub use tensor_core::{
+    BlockScaleStaging, FinalRoundMode, TensorCoreConfig, TensorCoreLowering, mma_step_error,
+    mma_subnormal_anchor_abs, wgmma_step_error, wgmma_subnormal_anchor_abs,
 };
 
 /// Certified 96-bit dyadic lower/upper enclosures for `log2(e)` (`1.4426950408889634...`).

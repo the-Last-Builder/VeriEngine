@@ -1,11 +1,13 @@
-//! Pure-integer bit-exact NVIDIA Blackwell (`sm_120`/`sm_120a`) Tensor Core BFMA
-//! dot-accumulate evaluator (`BF16`, `F16`, `MXFP8`, `NVFP4`).
+//! Pure-integer bit-exact NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120`/`sm_120a`)
+//! Tensor Core fixed-point dot-accumulate evaluator (`BF16`, `F16`, `FP8`, `MXFP8`, `NVFP4`).
 //!
 //! Zero host `f32`/`f64` FPU instructions are executed during accumulation: all operands,
 //! block scales, alignment shifts, wide fixed-point sums, and final rounding are computed
 //! solely in exact integer arithmetic.
 
-use crate::hw_numerics::{FinalRoundMode, Sm90TensorCoreConfig, Sm120BfmaConfig};
+use crate::hw_numerics::{BlockScaleStaging, FinalRoundMode, TensorCoreConfig};
+
+const CANONICAL_MMA_F32_NAN: u32 = 0x7fff_ffff;
 
 /// Raw bit-level input operands for a single output element `(r, n)` of a Tensor Core
 /// `mma.sync` or `wgmma.mma_async` dot product.
@@ -68,11 +70,11 @@ struct FiniteTerm {
     nom_exp: i32,
 }
 
-fn canonical_nan(out_is_f16: bool, canonical_nan_bits: u32) -> u32 {
+fn canonical_nan(out_is_f16: bool) -> u32 {
     if out_is_f16 {
         0x7fff
     } else {
-        canonical_nan_bits
+        CANONICAL_MMA_F32_NAN
     }
 }
 
@@ -100,9 +102,9 @@ impl SpecialFlags {
         }
     }
 
-    fn resolve_special(self, out_is_f16: bool, canonical_nan_bits: u32) -> Option<u32> {
+    fn resolve_special(self, out_is_f16: bool) -> Option<u32> {
         if self.nan || (self.pos_inf && self.neg_inf) {
-            return Some(canonical_nan(out_is_f16, canonical_nan_bits));
+            return Some(canonical_nan(out_is_f16));
         }
         if self.pos_inf {
             return Some(if out_is_f16 { 0x7c00 } else { 0x7f80_0000 });
@@ -286,7 +288,6 @@ fn e2m1_x2(nibble: u8, input_subnormals: bool) -> i32 {
 fn push_product(
     a: DecodedFloat,
     b: DecodedFloat,
-    unnormalized_products: bool,
     flags: &mut SpecialFlags,
     terms: &mut Vec<FiniteTerm>,
 ) {
@@ -322,12 +323,7 @@ fn push_product(
         ) => {
             let mant = u128::from(ma) * u128::from(mb);
             let lsb_exp = la + lb;
-            let nom_exp = if unnormalized_products {
-                na + nb
-            } else {
-                let bl = 128 - mant.leading_zeros();
-                lsb_exp + (bl as i32 - 1)
-            };
+            let nom_exp = na + nb;
             terms.push(FiniteTerm {
                 neg: sa ^ sb,
                 mant,
@@ -344,15 +340,25 @@ fn round_raw_to_f32(
     lsb_exp: i32,
     round_mode: FinalRoundMode,
     output_subnormals: bool,
+    out_frac_bits: u32,
+    rz_overflow_to_max_finite: bool,
 ) -> u32 {
     if mag == 0 {
         return 0;
     }
+    let keep = out_frac_bits.clamp(1, 23);
+    let low_shift = 23 - keep;
+    let sig_bits = keep + 1;
     let sign_bit = if neg { 0x8000_0000u32 } else { 0u32 };
     let bl = 128 - mag.leading_zeros();
     let msb = lsb_exp + (bl as i32 - 1);
     if msb > 127 {
-        return sign_bit | 0x7f80_0000;
+        return if round_mode == FinalRoundMode::Rz && rz_overflow_to_max_finite {
+            let max_fin = (0x7f7f_ffffu32 >> low_shift) << low_shift;
+            sign_bit | max_fin
+        } else {
+            sign_bit | 0x7f80_0000
+        };
     }
     if msb < -126 {
         if !output_subnormals || msb < -150 {
@@ -376,10 +382,10 @@ fn round_raw_to_f32(
         return if q == 0 { 0 } else { sign_bit | q };
     }
     let mut q: u32;
-    if bl <= 24 {
-        q = (mag << (24 - bl)) as u32;
+    if bl <= sig_bits {
+        q = (mag << (sig_bits - bl)) as u32;
     } else {
-        let sh = bl - 24;
+        let sh = bl - sig_bits;
         q = (mag >> sh) as u32;
         let rem = mag & ((1u128 << sh) - 1);
         let half = 1u128 << (sh - 1);
@@ -388,14 +394,15 @@ fn round_raw_to_f32(
         }
     }
     let mut exp_u = msb;
-    if q >= (1u32 << 24) {
+    if q >= (1u32 << sig_bits) {
         q >>= 1;
         exp_u += 1;
         if exp_u > 127 {
             return sign_bit | 0x7f80_0000;
         }
     }
-    sign_bit | (((exp_u + 127) as u32) << 23) | (q & 0x007f_ffff)
+    let frac_mask = (1u32 << keep) - 1;
+    sign_bit | (((exp_u + 127) as u32) << 23) | ((q & frac_mask) << low_shift)
 }
 
 fn round_raw_to_f16(
@@ -458,13 +465,13 @@ fn round_raw_to_f16(
     sign_bit | (((exp_u + 15) as u16) << 10) | ((q as u16) & 0x03ff)
 }
 
-/// Core pure-integer `Q(23 + extra_align_bits)` wide fixed-point BFMA accumulation step.
+/// Core pure-integer `Q(acc_frac_bits)` wide fixed-point accumulation step.
 /// Returns `Some((neg, mag, lsb_exp))` when at least one non-zero term was present, or `None`
 /// if all terms were empty.
-fn accumulate_bfma_raw(
+fn accumulate_fixed_point_raw(
     terms: &[FiniteTerm],
     c_term: Option<FiniteTerm>,
-    cfg: &Sm120BfmaConfig,
+    cfg: &TensorCoreConfig,
 ) -> Option<(bool, u128, i32)> {
     let mut e_max: Option<i32> = None;
     for t in terms {
@@ -474,7 +481,7 @@ fn accumulate_bfma_raw(
         e_max = Some(e_max.map_or(c.nom_exp, |cur| cur.max(c.nom_exp)));
     }
     let e_max = e_max?.max(cfg.min_exp_limit);
-    let lsb_exp = e_max - (23 + cfg.extra_align_bits as i32);
+    let lsb_exp = e_max - (cfg.acc_frac_bits as i32);
 
     let align_term = |t: FiniteTerm| -> i128 {
         let diff = t.lsb_exp - lsb_exp;
@@ -487,15 +494,7 @@ fn accumulate_bfma_raw(
             }
         } else {
             let sh = (-diff) as u32;
-            if sh >= 128 {
-                u128::from(cfg.alignment_sticky_bit && t.mant != 0)
-            } else {
-                let mut shifted = t.mant >> sh;
-                if cfg.alignment_sticky_bit && (t.mant & ((1u128 << sh) - 1)) != 0 {
-                    shifted |= 1;
-                }
-                shifted
-            }
+            if sh >= 128 { 0 } else { t.mant >> sh }
         };
         if t.neg { -(mag as i128) } else { mag as i128 }
     };
@@ -519,7 +518,7 @@ fn round_raw_output(
     mag: u128,
     lsb_exp: i32,
     out_is_f16: bool,
-    cfg: &Sm120BfmaConfig,
+    cfg: &TensorCoreConfig,
 ) -> u32 {
     if out_is_f16 {
         u32::from(round_raw_to_f16(
@@ -530,7 +529,15 @@ fn round_raw_output(
             cfg.output_subnormals,
         ))
     } else {
-        round_raw_to_f32(neg, mag, lsb_exp, cfg.final_round, cfg.output_subnormals)
+        round_raw_to_f32(
+            neg,
+            mag,
+            lsb_exp,
+            cfg.final_round,
+            cfg.output_subnormals,
+            cfg.out_frac_bits,
+            cfg.rz_overflow_to_max_finite,
+        )
     }
 }
 
@@ -540,28 +547,28 @@ fn reduce_terms_with_addend(
     scale_exp_shift: i32,
     out_is_f16: bool,
     flags: &mut SpecialFlags,
-    cfg: &Sm120BfmaConfig,
+    cfg: &TensorCoreConfig,
 ) -> u32 {
-    let c_dec = decode_f32(c_f32_bits, cfg.input_subnormals);
+    let c_dec = decode_f32(c_f32_bits, cfg.input_c_subnormals);
     match c_dec {
         DecodedFloat::Nan => flags.nan = true,
         DecodedFloat::Inf { neg } => flags.note_inf(neg),
         DecodedFloat::Zero { .. } | DecodedFloat::Finite { .. } => {}
     }
-    if let Some(special) = flags.resolve_special(out_is_f16, cfg.canonical_nan_bits) {
+    if let Some(special) = flags.resolve_special(out_is_f16) {
         return special;
     }
 
     if terms.is_empty() {
         return match c_dec {
-            // Blackwell Tensor Cores always emit `+0.0` when the result is zero.
+            // Hopper & Blackwell Tensor Cores emit `+0.0` when the result is zero.
             DecodedFloat::Zero { .. } => 0,
             DecodedFloat::Finite {
                 neg, mant, lsb_exp, ..
             } => round_raw_output(neg, u128::from(mant), lsb_exp, out_is_f16, cfg),
             DecodedFloat::Inf { .. } | DecodedFloat::Nan => flags
-                .resolve_special(out_is_f16, cfg.canonical_nan_bits)
-                .unwrap_or_else(|| canonical_nan(out_is_f16, cfg.canonical_nan_bits)),
+                .resolve_special(out_is_f16)
+                .unwrap_or_else(|| canonical_nan(out_is_f16)),
         };
     }
 
@@ -586,22 +593,23 @@ fn reduce_terms_with_addend(
         }),
         DecodedFloat::Zero { .. } | DecodedFloat::Inf { .. } | DecodedFloat::Nan => None,
     };
-    let (neg, mag, lsb_exp) = accumulate_bfma_raw(terms, c_term, cfg).unwrap_or((false, 0, 0));
+    let (neg, mag, lsb_exp) =
+        accumulate_fixed_point_raw(terms, c_term, cfg).unwrap_or((false, 0, 0));
     round_raw_output(neg, mag, lsb_exp, out_is_f16, cfg)
 }
 
 /// Evaluates one scalar dot-accumulate element `D[r, n] = A[r, :] · B[n, :] + C[r, n]`
-/// under the parameterized `sm_120`/`sm_120a` Tensor Core BFMA model `cfg` using pure integer
-/// `Q23 + extra_align_bits` fixed-point arithmetic (zero host FPU).
+/// under the silicon-calibrated Hopper/Blackwell [`TensorCoreConfig`] using pure integer
+/// `Q(cfg.acc_frac_bits)` fixed-point arithmetic (zero host FPU).
 ///
 /// Returns IEEE-754 `f32` bits when `out_is_f16 == false`, or IEEE-754 `f16` bits (in the low
 /// 16 bits of `u32`) when `out_is_f16 == true`.
 #[must_use]
-pub fn eval_sm120_mma_dot(
+pub fn eval_mma_dot(
     input: MmaDotInput<'_>,
     c_f32_bits: u32,
     out_is_f16: bool,
-    cfg: &Sm120BfmaConfig,
+    cfg: &TensorCoreConfig,
 ) -> u32 {
     let mut flags = SpecialFlags::new();
     let mut terms: Vec<FiniteTerm> = Vec::new();
@@ -611,17 +619,17 @@ pub fn eval_sm120_mma_dot(
         MmaDotInput::Bf16 { a, b } => {
             terms.reserve(16);
             for k in 0..16 {
-                let da = decode_bf16(a[k], cfg.input_subnormals);
-                let db = decode_bf16(b[k], cfg.input_subnormals);
-                push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
+                let da = decode_bf16(a[k], true);
+                let db = decode_bf16(b[k], true);
+                push_product(da, db, &mut flags, &mut terms);
             }
         }
         MmaDotInput::F16 { a, b } => {
             terms.reserve(16);
             for k in 0..16 {
-                let da = decode_f16(a[k], cfg.input_subnormals);
-                let db = decode_f16(b[k], cfg.input_subnormals);
-                push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
+                let da = decode_f16(a[k], true);
+                let db = decode_f16(b[k], true);
+                push_product(da, db, &mut flags, &mut terms);
             }
         }
         MmaDotInput::Fp8 {
@@ -633,52 +641,57 @@ pub fn eval_sm120_mma_dot(
             terms.reserve(32);
             for k in 0..32 {
                 let da = if a_is_e5m2 {
-                    decode_e5m2(a[k], cfg.input_subnormals)
+                    decode_e5m2(a[k], true)
                 } else {
-                    decode_e4m3(a[k], cfg.input_subnormals)
+                    decode_e4m3(a[k], true)
                 };
                 let db = if b_is_e5m2 {
-                    decode_e5m2(b[k], cfg.input_subnormals)
+                    decode_e5m2(b[k], true)
                 } else {
-                    decode_e4m3(b[k], cfg.input_subnormals)
+                    decode_e4m3(b[k], true)
                 };
-                push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
+                push_product(da, db, &mut flags, &mut terms);
             }
         }
         MmaDotInput::MxFp8 { a, b, sfa, sfb } => {
-            if sfa == 0xff || sfb == 0xff {
-                return canonical_nan(out_is_f16, cfg.canonical_nan_bits);
+            if cfg.scale_staging != BlockScaleStaging::SharedExpBiasUe8m0
+                || sfa == 0xff
+                || sfb == 0xff
+            {
+                return canonical_nan(out_is_f16);
             }
             scale_exp_shift = (i32::from(sfa) - 127) + (i32::from(sfb) - 127);
             terms.reserve(32);
             for k in 0..32 {
-                let da = decode_e4m3(a[k], cfg.input_subnormals);
-                let db = decode_e4m3(b[k], cfg.input_subnormals);
-                push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
+                let da = decode_e4m3(a[k], true);
+                let db = decode_e4m3(b[k], true);
+                push_product(da, db, &mut flags, &mut terms);
             }
         }
         MmaDotInput::NvFp4 { a, b, sfa, sfb } => {
+            if cfg.scale_staging != BlockScaleStaging::PerElementScaleUe4m3 {
+                return canonical_nan(out_is_f16);
+            }
             let mut sfa_dec = [DecodedFloat::Nan; 4];
             let mut sfb_dec = [DecodedFloat::Nan; 4];
             for sb in 0..4 {
-                sfa_dec[sb] = decode_ue4m3(sfa[sb], cfg.input_subnormals);
-                sfb_dec[sb] = decode_ue4m3(sfb[sb], cfg.input_subnormals);
+                sfa_dec[sb] = decode_ue4m3(sfa[sb], true);
+                sfb_dec[sb] = decode_ue4m3(sfb[sb], true);
                 // Any `ue4m3` NaN (`0x7f` or `0xff`) in any sub-block propagates immediately,
                 // even in a dead sub-block with zero data or zero partner scale.
                 if matches!(sfa_dec[sb], DecodedFloat::Nan)
                     || matches!(sfb_dec[sb], DecodedFloat::Nan)
                 {
-                    return canonical_nan(out_is_f16, cfg.canonical_nan_bits);
+                    return canonical_nan(out_is_f16);
                 }
             }
             // `OMMA.SF.16864` aligns every non-zero `e2m1 * e2m1` product directly at
             // its sub-block scale exponent `exp = esa + esb`, with `mag = |a*b|_q2 * msa * msb`
-            // and `lsb_exp = esa + esb - 8` (`total_rshift = (max_exp - exp) - (15 + neab)`).
+            // and `lsb_exp = esa + esb - 8`.
             terms.reserve(64);
             for k in 0..64 {
                 let sb = k / 16;
-                let prod_x4 =
-                    e2m1_x2(a[k], cfg.input_subnormals) * e2m1_x2(b[k], cfg.input_subnormals);
+                let prod_x4 = e2m1_x2(a[k], true) * e2m1_x2(b[k], true);
                 if prod_x4 == 0 {
                     continue;
                 }
@@ -720,61 +733,6 @@ pub fn eval_sm120_mma_dot(
         &mut flags,
         cfg,
     )
-}
-
-fn round_sm90_f32(
-    neg: bool,
-    mag: u128,
-    lsb_exp: i32,
-    round_mode: FinalRoundMode,
-    output_subnormals: bool,
-    out_frac_bits: u32,
-) -> u32 {
-    if mag == 0 {
-        return 0;
-    }
-    let keep = out_frac_bits.clamp(1, 23);
-    let low_shift = 23 - keep;
-    let sig_bits = keep + 1;
-    let sign_bit = if neg { 0x8000_0000u32 } else { 0u32 };
-    let bl = 128 - mag.leading_zeros();
-    let msb = lsb_exp + (bl as i32 - 1);
-    if msb > 127 {
-        return if round_mode == FinalRoundMode::Rz {
-            let max_fin = (0x7f7f_ffffu32 >> low_shift) << low_shift;
-            sign_bit | max_fin
-        } else {
-            sign_bit | 0x7f80_0000
-        };
-    }
-    if msb < -126 {
-        if !output_subnormals || msb < -150 {
-            return 0;
-        }
-        return round_raw_to_f32(neg, mag, lsb_exp, round_mode, true);
-    }
-    let mut q: u32;
-    if bl <= sig_bits {
-        q = (mag << (sig_bits - bl)) as u32;
-    } else {
-        let sh = bl - sig_bits;
-        q = (mag >> sh) as u32;
-        let rem = mag & ((1u128 << sh) - 1);
-        let half = 1u128 << (sh - 1);
-        if round_mode == FinalRoundMode::Rne && (rem > half || (rem == half && (q & 1) == 1)) {
-            q += 1;
-        }
-    }
-    let mut exp_u = msb;
-    if q >= (1u32 << sig_bits) {
-        q >>= 1;
-        exp_u += 1;
-        if exp_u > 127 {
-            return sign_bit | 0x7f80_0000;
-        }
-    }
-    let frac_mask = (1u32 << keep) - 1;
-    sign_bit | (((exp_u + 127) as u32) << 23) | ((q & frac_mask) << low_shift)
 }
 
 fn e4m3_to_f16_bits(byte: u8) -> u16 {
@@ -875,187 +833,11 @@ fn ieee_f32_add_rn_bits(a_bits: u32, b_bits: u32) -> u32 {
                     lsb_exp,
                     FinalRoundMode::Rne,
                     true,
+                    23,
+                    false,
                 )
             }
         }
-    }
-}
-
-/// Evaluates one scalar dot-accumulate element `D[r, n] = A[r, :] · B[n, :] + C[r, n]`
-/// under the Hopper (`sm_90`/`sm_90a`) Tensor Core model `cfg` using pure integer
-/// fixed-point arithmetic aligned to `cfg.acc_frac_bits` fractional bits (zero host FPU).
-#[must_use]
-pub fn eval_sm90_mma_dot(
-    input: MmaDotInput<'_>,
-    c_f32_bits: u32,
-    out_is_f16: bool,
-    cfg: &Sm90TensorCoreConfig,
-) -> u32 {
-    let mut flags = SpecialFlags::new();
-    let mut terms: Vec<FiniteTerm> = Vec::new();
-    match input {
-        MmaDotInput::Bf16 { a, b } => {
-            terms.reserve(16);
-            for k in 0..16 {
-                let da = decode_bf16(a[k], cfg.input_subnormals);
-                let db = decode_bf16(b[k], cfg.input_subnormals);
-                push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
-            }
-        }
-        MmaDotInput::F16 { a, b } => {
-            terms.reserve(16);
-            for k in 0..16 {
-                let da = decode_f16(a[k], cfg.input_subnormals);
-                let db = decode_f16(b[k], cfg.input_subnormals);
-                push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
-            }
-        }
-        MmaDotInput::Fp8 {
-            a,
-            b,
-            a_is_e5m2,
-            b_is_e5m2,
-        } => {
-            terms.reserve(32);
-            for k in 0..32 {
-                let da = if a_is_e5m2 {
-                    decode_e5m2(a[k], cfg.input_subnormals)
-                } else {
-                    decode_e4m3(a[k], cfg.input_subnormals)
-                };
-                let db = if b_is_e5m2 {
-                    decode_e5m2(b[k], cfg.input_subnormals)
-                } else {
-                    decode_e4m3(b[k], cfg.input_subnormals)
-                };
-                push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
-            }
-        }
-        MmaDotInput::MxFp8 { .. } | MmaDotInput::NvFp4 { .. } => {
-            return canonical_nan(out_is_f16, cfg.canonical_nan_bits);
-        }
-    }
-
-    let c_dec = decode_f32(c_f32_bits, cfg.input_c_subnormals);
-    match c_dec {
-        DecodedFloat::Nan => flags.nan = true,
-        DecodedFloat::Inf { neg } => flags.note_inf(neg),
-        DecodedFloat::Zero { .. } | DecodedFloat::Finite { .. } => {}
-    }
-    if let Some(special) = flags.resolve_special(out_is_f16, cfg.canonical_nan_bits) {
-        return special;
-    }
-
-    if terms.is_empty() {
-        return match c_dec {
-            DecodedFloat::Zero { .. } => 0,
-            DecodedFloat::Finite {
-                neg, mant, lsb_exp, ..
-            } => {
-                if out_is_f16 {
-                    u32::from(round_raw_to_f16(
-                        neg,
-                        u128::from(mant),
-                        lsb_exp,
-                        cfg.final_round,
-                        cfg.output_subnormals,
-                    ))
-                } else {
-                    round_sm90_f32(
-                        neg,
-                        u128::from(mant),
-                        lsb_exp,
-                        cfg.final_round,
-                        cfg.output_subnormals,
-                        cfg.out_frac_bits,
-                    )
-                }
-            }
-            DecodedFloat::Inf { .. } | DecodedFloat::Nan => flags
-                .resolve_special(out_is_f16, cfg.canonical_nan_bits)
-                .unwrap_or_else(|| canonical_nan(out_is_f16, cfg.canonical_nan_bits)),
-        };
-    }
-
-    let c_term = match c_dec {
-        DecodedFloat::Finite {
-            neg,
-            mant,
-            lsb_exp,
-            nom_exp,
-        } => Some(FiniteTerm {
-            neg,
-            mant: u128::from(mant),
-            lsb_exp,
-            nom_exp,
-        }),
-        DecodedFloat::Zero { .. } | DecodedFloat::Inf { .. } | DecodedFloat::Nan => None,
-    };
-
-    let mut e_max: Option<i32> = None;
-    for t in &terms {
-        e_max = Some(e_max.map_or(t.nom_exp, |cur| cur.max(t.nom_exp)));
-    }
-    if let Some(c) = c_term {
-        e_max = Some(e_max.map_or(c.nom_exp, |cur| cur.max(c.nom_exp)));
-    }
-    let Some(e_max) = e_max.map(|e| e.max(cfg.min_exp_limit)) else {
-        return 0;
-    };
-    let lsb_exp = e_max - (cfg.acc_frac_bits as i32);
-    let align_term = |t: FiniteTerm| -> i128 {
-        let diff = t.lsb_exp - lsb_exp;
-        let mag = if diff >= 0 {
-            let sh = diff as u32;
-            if sh >= 126 {
-                1u128 << 125
-            } else {
-                t.mant << sh
-            }
-        } else {
-            let sh = (-diff) as u32;
-            if sh >= 128 {
-                u128::from(cfg.alignment_sticky_bit && t.mant != 0)
-            } else {
-                let mut shifted = t.mant >> sh;
-                if cfg.alignment_sticky_bit && (t.mant & ((1u128 << sh) - 1)) != 0 {
-                    shifted |= 1;
-                }
-                shifted
-            }
-        };
-        if t.neg { -(mag as i128) } else { mag as i128 }
-    };
-
-    let mut total: i128 = 0;
-    if let Some(c) = c_term {
-        total += align_term(c);
-    }
-    for &t in &terms {
-        total += align_term(t);
-    }
-    let (neg, mag) = if total == 0 {
-        (false, 0u128)
-    } else {
-        (total < 0, total.unsigned_abs())
-    };
-    if out_is_f16 {
-        u32::from(round_raw_to_f16(
-            neg,
-            mag,
-            lsb_exp,
-            cfg.final_round,
-            cfg.output_subnormals,
-        ))
-    } else {
-        round_sm90_f32(
-            neg,
-            mag,
-            lsb_exp,
-            cfg.final_round,
-            cfg.output_subnormals,
-            cfg.out_frac_bits,
-        )
     }
 }
 
@@ -1099,9 +881,8 @@ pub fn eval_sm90_fp8_warp_mma_dot(
         odd_b[2 * g] = cvt_b(b[4 * g + 2]);
         odd_b[2 * g + 1] = cvt_b(b[4 * g + 3]);
     }
-    let hmma_cfg =
-        Sm90TensorCoreConfig::for_mma_kind(verikernel_core::ir::MmaKind::M16N8K16F16, false);
-    let r4 = eval_sm90_mma_dot(
+    let hmma_cfg = TensorCoreConfig::sm90_hmma_f16(false);
+    let r4 = eval_mma_dot(
         MmaDotInput::F16 {
             a: &even_a,
             b: &even_b,
@@ -1110,7 +891,7 @@ pub fn eval_sm90_fp8_warp_mma_dot(
         false,
         &hmma_cfg,
     );
-    let r8 = eval_sm90_mma_dot(
+    let r8 = eval_mma_dot(
         MmaDotInput::F16 {
             a: &odd_a,
             b: &odd_b,
@@ -1149,12 +930,21 @@ pub fn eval_sm90_fp8_warp_mma_dot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hw_numerics::{BlockScaleStaging, f32_to_bf16_rn, f32_to_f16_rn};
-    use verikernel_core::ir::MmaKind;
+    use crate::hw_numerics::{
+        BlockScaleStaging, TensorCoreLowering, f32_to_bf16_rn, f32_to_f16_rn,
+    };
+    use verikernel_core::ir::{MmaKind, TargetArch};
+
+    fn sm120_cfg(kind: MmaKind, out_is_f16: bool) -> TensorCoreConfig {
+        match TensorCoreLowering::for_mma(TargetArch::Sm120a, kind, out_is_f16) {
+            Some(TensorCoreLowering::Single(cfg)) => cfg,
+            _ => unreachable!("Blackwell MMA kinds use Single lowering"),
+        }
+    }
 
     #[test]
     fn bf16_neab_boundary_keeps_2_neg25_and_drops_2_neg26() {
-        let cfg = Sm120BfmaConfig::for_mma_kind(MmaKind::M16N8K16Bf16, false);
+        let cfg = sm120_cfg(MmaKind::M16N8K16Bf16, false);
         let one_bf16 = f32_to_bf16_rn(1.0);
         let p25_bf16 = f32_to_bf16_rn(2.0_f32.powi(-25));
         let p26_bf16 = f32_to_bf16_rn(2.0_f32.powi(-26));
@@ -1167,7 +957,7 @@ mod tests {
             a[k] = p25_bf16;
             b[k] = one_bf16;
         }
-        let res_25 = eval_sm120_mma_dot(
+        let res_25 = eval_mma_dot(
             MmaDotInput::Bf16 { a: &a, b: &b },
             1.0_f32.to_bits(),
             false,
@@ -1175,7 +965,7 @@ mod tests {
         );
         assert_eq!(res_25, 0x3f80_0001);
 
-        // `1.0 + 8 * 2^-26`: each `2^-26` falls strictly below `e_max - 25` (`neab = 2`, no sticky),
+        // `1.0 + 8 * 2^-26`: each `2^-26` falls strictly below `e_max - 25` (`acc_frac_bits = 25`),
         // truncates to 0 during alignment, and leaves `1.0` unchanged!
         let mut a26 = [0u16; 16];
         let mut b26 = [0u16; 16];
@@ -1183,7 +973,7 @@ mod tests {
             a26[k] = p26_bf16;
             b26[k] = one_bf16;
         }
-        let res_26 = eval_sm120_mma_dot(
+        let res_26 = eval_mma_dot(
             MmaDotInput::Bf16 { a: &a26, b: &b26 },
             1.0_f32.to_bits(),
             false,
@@ -1194,12 +984,12 @@ mod tests {
 
     #[test]
     fn mxfp8_extreme_ue8m0_scales_zero_dot_and_subnormal_output() {
-        let cfg = Sm120BfmaConfig::for_mma_kind(MmaKind::M16N8K32MxFp8, false);
+        let cfg = sm120_cfg(MmaKind::M16N8K32MxFp8, false);
 
         // Extreme high scales `sfa = 200 (2^73)`, `sfb = 200 (2^73)` => `sfa * sfb = 2^146` overflows f32,
         // yet with `A = B = 0` and `C = 1.0`, shared exponent bias produces exact `0.0 + 1.0 = 1.0` (NOT NaN!).
         let zeros = [0u8; 32];
-        let res_zero = eval_sm120_mma_dot(
+        let res_zero = eval_mma_dot(
             MmaDotInput::MxFp8 {
                 a: &zeros,
                 b: &zeros,
@@ -1216,7 +1006,7 @@ mod tests {
         // which would underflow to `0.0` in naive f32 `sa * sb`. With `A[k] = B[k] = 4.0` (`0x48` in e4m3),
         // `dot = 32 * 16 = 512 = 2^9`, so exact scaled result is `2^(9 - 154) = 2^-145` (f32 subnormal `0x0000_0010`)!
         let fours = [0x48u8; 32];
-        let res_sub = eval_sm120_mma_dot(
+        let res_sub = eval_mma_dot(
             MmaDotInput::MxFp8 {
                 a: &fours,
                 b: &fours,
@@ -1232,19 +1022,13 @@ mod tests {
 
     #[test]
     fn nvfp4_35bit_alignment_and_intra_subblock_cancellation() {
-        let cfg_hw = Sm120BfmaConfig::for_mma_kind(MmaKind::M16N8K64NvFp4, false);
-        assert_eq!(cfg_hw.extra_align_bits, 12);
+        let cfg_hw = sm120_cfg(MmaKind::M16N8K64NvFp4, false);
+        assert_eq!(cfg_hw.acc_frac_bits, 35);
         assert_eq!(
             cfg_hw.scale_staging,
             BlockScaleStaging::PerElementScaleUe4m3
         );
 
-        // Sub-block 0 has `sfa = 256 (0x78, esa=8)`, `sfb = 256 (0x78, esb=8)` -> `esa+esb = +16`,
-        // with exact intra-subblock cancellation `+1.0*1.0 + (-1.0)*1.0 = 0`.
-        // Sub-block 1 has tiny scale `sfa = 2^-9 (0x01, esa=-6)`, `sfb = 2^-9 (0x01, esb=-6)` ->
-        // `product = 0.5 * 0.5 * 2^-18 = 2^-20`, which is `36` bits below `e_max = +16` (`> 35`!).
-        // On real `OMMA.SF.16864` (`PerElementScaleUe4m3`, 35 fractional bits), `2^-20` is truncated
-        // to `0.0` at shift 36, while `1.0 * 1.0 * 2^-18 = 2^-18` (`34 <= 35` bits below `+16`) survives!
         let mut a = [0u8; 64];
         let mut b = [0u8; 64];
         a[0] = 0x2; // +1.0
@@ -1254,9 +1038,9 @@ mod tests {
         a[16] = 0x1; // 0.5 -> prod 0.25 * 2^-18 = 2^-20 (shift 36 > 35 -> dropped!)
         b[16] = 0x1; // 0.5
 
-        let sfa = [0x78, 0x01, 0x38, 0x38]; // sb0 = 256 (esa=8), sb1 = 2^-9 (esa=-6)
+        let sfa = [0x78, 0x01, 0x38, 0x38];
         let sfb = [0x78, 0x01, 0x38, 0x38];
-        let res_drop = eval_sm120_mma_dot(
+        let res_drop = eval_mma_dot(
             MmaDotInput::NvFp4 {
                 a: &a,
                 b: &b,
@@ -1272,7 +1056,7 @@ mod tests {
         // Increase sb1 product to `1.0 * 1.0 * 2^-18 = 2^-18` (shift 34 <= 35 -> survives!).
         a[16] = 0x2;
         b[16] = 0x2;
-        let res_keep = eval_sm120_mma_dot(
+        let res_keep = eval_mma_dot(
             MmaDotInput::NvFp4 {
                 a: &a,
                 b: &b,
@@ -1287,7 +1071,7 @@ mod tests {
 
         // Verify dead-subblock `ue4m3` NaN (`0xff` high bit) still propagates canonical `0x7fff_ffff`.
         let sfa_nan = [0x38, 0x38, 0xff, 0x38];
-        let res_nan = eval_sm120_mma_dot(
+        let res_nan = eval_mma_dot(
             MmaDotInput::NvFp4 {
                 a: &[0u8; 64],
                 b: &[0u8; 64],
@@ -1303,13 +1087,13 @@ mod tests {
 
     #[test]
     fn f16_output_uses_rne_rounding() {
-        let cfg = Sm120BfmaConfig::for_mma_kind(MmaKind::M16N8K16F16, true);
+        let cfg = sm120_cfg(MmaKind::M16N8K16F16, true);
         let mut a = [0u16; 16];
         let mut b = [0u16; 16];
         // `1.0 + 3 * 2^-12 = 1.0 + 0.75 * ulp_f16(1.0)` rounds UP to `1.0 + 2^-10` (`0x3c01`) under RNE!
         a[0] = f32_to_f16_rn(2.0_f32.powi(-12));
         b[0] = f32_to_f16_rn(3.0);
-        let out = eval_sm120_mma_dot(
+        let out = eval_mma_dot(
             MmaDotInput::F16 { a: &a, b: &b },
             1.0_f32.to_bits(),
             true,

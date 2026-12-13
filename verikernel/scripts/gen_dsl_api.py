@@ -1102,7 +1102,7 @@ class DslApiRenderer:
             "// Regenerate via `python3 verikernel/scripts/gen_dsl_api.py write`.",
             "// Verified byte-for-byte in CI by `verikernel/scripts/audit-tcb.sh` against `rustdoc` JSON.",
             "//",
-            "// Zero-dependency pure-`std` authoring eDSL for NVIDIA Blackwell (`sm_120a`) canonical PTX.",
+            "// Zero-dependency pure-`std` authoring eDSL for NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120a`) canonical PTX.",
             "// Every exported type, field, variant, trait summary, and method signature is extracted",
             "// directly from `rustdoc` JSON with all implementation bodies stripped.",
             "",

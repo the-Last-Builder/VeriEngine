@@ -2113,6 +2113,8 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
             swizzle: SwizzleKind::Linear,
             oob_zero_fill: true,
         }],
+        warpgroup_id_var: None,
+        warp_id_var: None,
     };
     let launch_core = LaunchContract {
         target_sm: TargetArch::Sm120a,
@@ -2158,6 +2160,8 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
             swizzle: SwizzleKind::Linear,
             oob_zero_fill: true,
         }],
+        warpgroup_id_var: None,
+        warp_id_var: None,
     };
     let elect_g = LinearCmp {
         lhs: LinearExpr::constant(0),
@@ -2176,6 +2180,7 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
                         region_id: 0,
                         byte_offset: LinearExpr::constant(512),
                         span_bytes: 8,
+                        expected_arrivals: 1,
                     },
                 }],
             },

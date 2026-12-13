@@ -1,5 +1,8 @@
 //! Verus-verified structured executable certified verification-condition generator operating
 //! directly over `CoreProgram` (`Vec<CoreStmt>`) and `LaunchContract`.
+use crate::concurrency::{
+    check_mbarrier_epoch_progress, check_named_barrier_partition, MbarrierEpoch,
+};
 use crate::ir::{
     dup_linear_exprs, dup_opt_linear_cmp, dup_opt_linear_expr, duplicate_guards,
     exprs_structural_eq, AddrWidth, ArithObligation, AtomicOp, AtomicScope, BranchCond,
@@ -72,12 +75,14 @@ struct BulkGroup {
     read_only_waited: bool,
 }
 
-/// Per-`mbarrier` CTA/cluster tracking state (tx counts use checked non-saturating arithmetic).
+/// Per-`mbarrier` CTA/cluster tracking state (counts and tx bytes use overflow-checked arithmetic).
 #[derive(PartialEq, Eq, Debug)]
 struct MbarrierState {
     mb_id: u32,
     fenced: bool,
     parity: MbarrierParityState,
+    expected_arrivals: u32,
+    submitted_arrivals: u32,
     expected_tx_bytes: u32,
     submitted_tx_bytes: u32,
     src_bufs: Vec<u32>,
@@ -114,6 +119,8 @@ struct AbstractState {
     in_warpgroup_uniform_ctx: bool,
     in_warp_uniform_ctx: bool,
     in_wg_role_branch: bool,
+    active_threads: Option<u32>,
+    wg_reg_action: Option<bool>,
     in_elect_one: bool,
     elect_outer_cp_active: bool,
     elect_guard: Option<LinearCmp>,
@@ -226,7 +233,7 @@ spec fn spec_exit_balanced(st: &AbstractState) -> bool {
         i: int,
     |
         0 <= i < st.mbs@.len() ==> (#[trigger] st.mbs@[i]).expected_tx_bytes == 0
-            && st.mbs@[i].submitted_tx_bytes == 0)
+            && st.mbs@[i].submitted_tx_bytes == 0 && st.mbs@[i].submitted_arrivals == 0)
 }
 
 fn build_slice_box(rank: usize, width_elems: u32) -> (res: (Vec<u32>, Vec<u32>))
@@ -1078,6 +1085,8 @@ fn push_published_mb_unique(dst: &mut Vec<MbarrierState>, mb: MbarrierState) {
                     mb_id: mb.mb_id,
                     fenced: dst[idx].fenced && mb.fenced,
                     parity: dst[idx].parity,
+                    expected_arrivals: mb.expected_arrivals,
+                    submitted_arrivals: mb.submitted_arrivals,
                     expected_tx_bytes: mb.expected_tx_bytes,
                     submitted_tx_bytes: mb.submitted_tx_bytes,
                     src_bufs,
@@ -1104,6 +1113,8 @@ fn merge_published_mbs(dst: &mut Vec<MbarrierState>, src: &Vec<MbarrierState>) {
                 mb_id: m.mb_id,
                 fenced: m.fenced,
                 parity: m.parity,
+                expected_arrivals: m.expected_arrivals,
+                submitted_arrivals: m.submitted_arrivals,
                 expected_tx_bytes: m.expected_tx_bytes,
                 submitted_tx_bytes: m.submitted_tx_bytes,
                 src_bufs: vec_u32_dup(&m.src_bufs),
@@ -1115,10 +1126,10 @@ fn merge_published_mbs(dst: &mut Vec<MbarrierState>, src: &Vec<MbarrierState>) {
     }
 }
 
-/// Harvests balanced (`expected_tx_bytes == submitted_tx_bytes > 0`) producer `mbarrier` payloads
-/// inside a warpgroup-role branch into `st.published_mbs` and resets the active cycle for
-/// loop inductiveness, leaving unbalanced (`expected != submitted`) mbarriers untouched so
-/// mismatches still fail closed.
+/// Collects balanced (`submitted_arrivals == expected_arrivals > 0` and
+/// `expected_tx_bytes == submitted_tx_bytes`) producer `mbarrier` payloads inside a
+/// warpgroup-role branch into `st.published_mbs` (at most once per `mb_id`), leaving unbalanced
+/// mbarriers untouched so mismatches fail closed.
 fn collect_published_mbs(st: &mut AbstractState) {
     let mut i: usize = 0;
     while i < st.mbs.len()
@@ -1126,13 +1137,20 @@ fn collect_published_mbs(st: &mut AbstractState) {
             0 <= i <= st.mbs@.len(),
         decreases st.mbs@.len() - i,
     {
+        let exp_arr = st.mbs[i].expected_arrivals;
+        let sub_arr = st.mbs[i].submitted_arrivals;
         let exp = st.mbs[i].expected_tx_bytes;
         let sub = st.mbs[i].submitted_tx_bytes;
-        if exp > 0 && exp == sub {
+        if exp_arr > 0 && sub_arr == exp_arr && exp == sub && find_mbarrier(
+            &st.published_mbs,
+            st.mbs[i].mb_id,
+        ).is_none() {
             let mb_copy = MbarrierState {
                 mb_id: st.mbs[i].mb_id,
                 fenced: st.mbs[i].fenced,
                 parity: st.mbs[i].parity,
+                expected_arrivals: exp_arr,
+                submitted_arrivals: sub_arr,
                 expected_tx_bytes: exp,
                 submitted_tx_bytes: sub,
                 src_bufs: vec_u32_dup(&st.mbs[i].src_bufs),
@@ -1146,6 +1164,8 @@ fn collect_published_mbs(st: &mut AbstractState) {
                     mb_id: st.mbs[i].mb_id,
                     fenced: st.mbs[i].fenced,
                     parity: st.mbs[i].parity,
+                    expected_arrivals: exp_arr,
+                    submitted_arrivals: 0,
                     expected_tx_bytes: 0,
                     submitted_tx_bytes: 0,
                     src_bufs: Vec::new(),
@@ -1175,6 +1195,8 @@ fn dup_mbs(mbs: &Vec<MbarrierState>) -> (res: Vec<MbarrierState>)
                 mb_id: mbs[i].mb_id,
                 fenced: mbs[i].fenced,
                 parity: mbs[i].parity,
+                expected_arrivals: mbs[i].expected_arrivals,
+                submitted_arrivals: mbs[i].submitted_arrivals,
                 expected_tx_bytes: mbs[i].expected_tx_bytes,
                 submitted_tx_bytes: mbs[i].submitted_tx_bytes,
                 src_bufs: vec_u32_dup(&mbs[i].src_bufs),
@@ -2235,6 +2257,8 @@ fn shift_inflight_state(st: &AbstractState, b: &LoopBound, is_entry: bool, site_
                 mb_id: st.mbs[m].mb_id,
                 fenced: st.mbs[m].fenced,
                 parity: st.mbs[m].parity,
+                expected_arrivals: st.mbs[m].expected_arrivals,
+                submitted_arrivals: st.mbs[m].submitted_arrivals,
                 expected_tx_bytes: st.mbs[m].expected_tx_bytes,
                 submitted_tx_bytes: st.mbs[m].submitted_tx_bytes,
                 src_bufs: vec_u32_dup(&st.mbs[m].src_bufs),
@@ -2352,6 +2376,8 @@ fn shift_inflight_state(st: &AbstractState, b: &LoopBound, is_entry: bool, site_
             in_warpgroup_uniform_ctx: st.in_warpgroup_uniform_ctx,
             in_warp_uniform_ctx: st.in_warp_uniform_ctx,
             in_wg_role_branch: st.in_wg_role_branch,
+            active_threads: st.active_threads,
+            wg_reg_action: st.wg_reg_action,
             in_elect_one: st.in_elect_one,
             elect_outer_cp_active: st.elect_outer_cp_active,
             elect_guard: dup_opt_linear_cmp(&st.elect_guard),
@@ -2379,7 +2405,7 @@ fn shift_inflight_state(st: &AbstractState, b: &LoopBound, is_entry: bool, site_
 
 // --- Abstract State Lifecycle & Lattice ---
 impl AbstractState {
-    fn initial() -> (res: Self)
+    fn initial(block_threads: u32) -> (res: Self)
         ensures
             !res.pdl_waited,
             !res.terminated,
@@ -2400,6 +2426,8 @@ impl AbstractState {
             in_warpgroup_uniform_ctx: true,
             in_warp_uniform_ctx: true,
             in_wg_role_branch: false,
+            active_threads: Some(block_threads),
+            wg_reg_action: None,
             in_elect_one: false,
             elect_outer_cp_active: false,
             elect_guard: None,
@@ -2433,6 +2461,8 @@ impl AbstractState {
             in_warpgroup_uniform_ctx: self.in_warpgroup_uniform_ctx,
             in_warp_uniform_ctx: self.in_warp_uniform_ctx,
             in_wg_role_branch: self.in_wg_role_branch,
+            active_threads: self.active_threads,
+            wg_reg_action: self.wg_reg_action,
             in_elect_one: self.in_elect_one,
             elect_outer_cp_active: self.elect_outer_cp_active,
             elect_guard: dup_opt_linear_cmp(&self.elect_guard),
@@ -2613,6 +2643,16 @@ fn join_mbs(
                     mb_id: ma.mb_id,
                     fenced: ma.fenced && mb.fenced,
                     parity,
+                    expected_arrivals: if ma.expected_arrivals >= mb.expected_arrivals {
+                        ma.expected_arrivals
+                    } else {
+                        mb.expected_arrivals
+                    },
+                    submitted_arrivals: if ma.submitted_arrivals >= mb.submitted_arrivals {
+                        ma.submitted_arrivals
+                    } else {
+                        mb.submitted_arrivals
+                    },
                     expected_tx_bytes: if ma.expected_tx_bytes >= mb.expected_tx_bytes {
                         ma.expected_tx_bytes
                     } else {
@@ -2775,6 +2815,15 @@ fn join_states_with_cp_must(
         _ => None,
     };
 
+    let active_threads = match (a.active_threads, b.active_threads) {
+        (Some(ta), Some(tb)) if ta == tb => Some(ta),
+        _ => None,
+    };
+    let wg_reg_action = match (a.wg_reg_action, b.wg_reg_action) {
+        (Some(ra), Some(rb)) if ra == rb => Some(ra),
+        _ => None,
+    };
+
     AbstractState {
         pdl_waited: a.pdl_waited && b.pdl_waited,
         terminated: a.terminated && b.terminated,
@@ -2783,6 +2832,8 @@ fn join_states_with_cp_must(
         in_warpgroup_uniform_ctx: a.in_warpgroup_uniform_ctx && b.in_warpgroup_uniform_ctx,
         in_warp_uniform_ctx: a.in_warp_uniform_ctx && b.in_warp_uniform_ctx,
         in_wg_role_branch: a.in_wg_role_branch || b.in_wg_role_branch,
+        active_threads,
+        wg_reg_action,
         in_elect_one: a.in_elect_one && b.in_elect_one,
         elect_outer_cp_active: a.elect_outer_cp_active || b.elect_outer_cp_active,
         elect_guard,
@@ -2869,6 +2920,16 @@ fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
     if inv.in_warp_uniform_ctx && !after.in_warp_uniform_ctx {
         return false;
     }
+    if let Some(inv_t) = inv.active_threads {
+        if !matches!(after.active_threads, Some(at) if at == inv_t) {
+            return false;
+        }
+    }
+    if let Some(inv_r) = inv.wg_reg_action {
+        if !matches!(after.wg_reg_action, Some(ar) if ar == inv_r) {
+            return false;
+        }
+    }
     if inv.wgmma_fenced && !after.wgmma_fenced {
         return false;
     }
@@ -2937,14 +2998,13 @@ fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
         match find_mbarrier(&inv.mbs, ma.mb_id) {
             Some(ii) => {
                 let mi = &inv.mbs[ii];
-                if (mi.fenced && !ma.fenced) || ma.expected_tx_bytes != mi.expected_tx_bytes
-                    || ma.submitted_tx_bytes != mi.submitted_tx_bytes || !vec_u32_subset(
-                    &ma.src_bufs,
-                    &mi.src_bufs,
-                ) || !phase_writes_subset(&ma.may_writes, &mi.may_writes) || !must_writes_subset(
-                    &mi.must_writes,
-                    &ma.must_writes,
-                ) {
+                if (mi.fenced && !ma.fenced) || ma.expected_arrivals != mi.expected_arrivals
+                    || ma.submitted_arrivals != mi.submitted_arrivals || ma.expected_tx_bytes
+                    != mi.expected_tx_bytes || ma.submitted_tx_bytes != mi.submitted_tx_bytes
+                    || !vec_u32_subset(&ma.src_bufs, &mi.src_bufs) || !phase_writes_subset(
+                    &ma.may_writes,
+                    &mi.may_writes,
+                ) || !must_writes_subset(&mi.must_writes, &ma.must_writes) {
                     return false;
                 }
                 match (ma.parity, mi.parity) {
@@ -2960,8 +3020,8 @@ fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
                 }
             },
             None => {
-                if ma.expected_tx_bytes != 0 || ma.submitted_tx_bytes != 0
-                    || !ma.src_bufs.is_empty() || !ma.may_writes.is_empty() {
+                if ma.submitted_arrivals != 0 || ma.expected_tx_bytes != 0 || ma.submitted_tx_bytes
+                    != 0 || !ma.src_bufs.is_empty() || !ma.may_writes.is_empty() {
                     return false;
                 }
             },
@@ -3040,10 +3100,11 @@ fn check_exit_balance(st: &AbstractState, site_id: u32) -> (res: Result<(), Viol
             0 <= i <= st.mbs@.len(),
             forall|k: int|
                 0 <= k < i ==> (#[trigger] st.mbs@[k]).expected_tx_bytes == 0
-                    && st.mbs@[k].submitted_tx_bytes == 0,
+                    && st.mbs@[k].submitted_tx_bytes == 0 && st.mbs@[k].submitted_arrivals == 0,
         decreases st.mbs@.len() - i,
     {
-        if st.mbs[i].expected_tx_bytes != 0 || st.mbs[i].submitted_tx_bytes != 0 {
+        if st.mbs[i].expected_tx_bytes != 0 || st.mbs[i].submitted_tx_bytes != 0
+            || st.mbs[i].submitted_arrivals != 0 {
             return Err(
                 Violation {
                     domain: CheckDomain::Sync,
@@ -4288,6 +4349,7 @@ fn check_shared_load_or_ldmatrix_inst(
         obligations,
     );
     push_fp_unique(&mut st.phase_reads, cur_fp);
+    st.wgmma_fenced = false;
     Ok(())
 }
 
@@ -4427,6 +4489,7 @@ fn check_shared_store_inst(
     );
     push_phase_write_unique(&mut st.waited_writes, dup_phase_write(&cur_pw));
     push_phase_write_unique(&mut st.phase_writes, cur_pw);
+    st.wgmma_fenced = false;
     Ok(())
 }
 
@@ -4600,6 +4663,7 @@ fn check_shared_atomic_inst(
     );
     push_phase_write_unique(&mut st.waited_writes, dup_phase_write(&cur_pw));
     push_phase_write_unique(&mut st.phase_writes, cur_pw);
+    st.wgmma_fenced = false;
     Ok(())
 }
 
@@ -4666,6 +4730,18 @@ fn check_cluster_store_async_inst(
             },
         );
     }
+    let act = match st.active_threads {
+        Some(a) if a > 0 => a,
+        _ => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MbarrierMutationInDivergentBranch,
+                    site_id,
+                },
+            );
+        },
+    };
     let ri = match find_shared_region(&launch.shared_regions, region_id) {
         Some(i) => i,
         None => {
@@ -4699,7 +4775,29 @@ fn check_cluster_store_async_inst(
             },
         );
     }
-    if st.mbs[mi].submitted_tx_bytes > u32::MAX - width_bytes {
+    let tx_delta_u64 = match (width_bytes as u64).checked_mul(act as u64) {
+        Some(v) => v,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MbarrierTxBytesOverflow,
+                    site_id,
+                },
+            );
+        },
+    };
+    if tx_delta_u64 > (u32::MAX as u64) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierTxBytesOverflow,
+                site_id,
+            },
+        );
+    }
+    let tx_delta: u32 = tx_delta_u64 as u32;
+    if st.mbs[mi].submitted_tx_bytes > u32::MAX - tx_delta {
         return Err(
             Violation {
                 domain: CheckDomain::Sync,
@@ -4793,7 +4891,7 @@ fn check_cluster_store_async_inst(
         false,
         obligations,
     );
-    let next_sub = st.mbs[mi].submitted_tx_bytes + width_bytes;
+    let next_sub = st.mbs[mi].submitted_tx_bytes + tx_delta;
     let mut may_writes = dup_phase_writes(&st.mbs[mi].may_writes);
     push_phase_write_unique(&mut may_writes, dup_phase_write(&cur_pw));
     let mut must_writes = dup_phase_writes(&st.mbs[mi].must_writes);
@@ -4804,6 +4902,8 @@ fn check_cluster_store_async_inst(
             mb_id: st.mbs[mi].mb_id,
             fenced: st.mbs[mi].fenced,
             parity: st.mbs[mi].parity,
+            expected_arrivals: st.mbs[mi].expected_arrivals,
+            submitted_arrivals: st.mbs[mi].submitted_arrivals,
             expected_tx_bytes: st.mbs[mi].expected_tx_bytes,
             submitted_tx_bytes: next_sub,
             src_bufs: vec_u32_dup(&st.mbs[mi].src_bufs),
@@ -4812,6 +4912,7 @@ fn check_cluster_store_async_inst(
         },
     );
     push_phase_write_unique(&mut st.phase_writes, cur_pw);
+    st.wgmma_fenced = false;
     Ok(())
 }
 
@@ -5163,6 +5264,7 @@ fn check_cp_async_inst(
     push_phase_write_unique(&mut st.open_cp.may_writes, dup_phase_write(&cur_pw));
     push_phase_write_unique(&mut st.open_cp.must_writes, dup_phase_write(&cur_pw));
     push_phase_write_unique(&mut st.phase_writes, cur_pw);
+    st.wgmma_fenced = false;
     proof {
         assert(obs_s[s_idx] == obs_1[s_idx]);
         assert(obs_1[s_idx] == obs_2[s_idx]);
@@ -5583,6 +5685,8 @@ fn check_tma_load_inst(
             mb_id: st.mbs[mi].mb_id,
             fenced: st.mbs[mi].fenced,
             parity: st.mbs[mi].parity,
+            expected_arrivals: st.mbs[mi].expected_arrivals,
+            submitted_arrivals: st.mbs[mi].submitted_arrivals,
             expected_tx_bytes: st.mbs[mi].expected_tx_bytes,
             submitted_tx_bytes: next_sub,
             src_bufs,
@@ -5599,6 +5703,7 @@ fn check_tma_load_inst(
         push_phase_write_unique(&mut st.phase_writes, dup_phase_write(&new_phase_writes[pwi]));
         pwi = pwi + 1;
     }
+    st.wgmma_fenced = false;
     Ok(())
 }
 
@@ -6002,6 +6107,7 @@ fn check_mbarrier_try_wait_inst(
     site_id: u32,
     mb_id: u32,
     parity: ParityMode,
+    launch: &LaunchContract,
     st: &mut AbstractState,
 ) -> (res: Result<(), Violation>) {
     let mi = match find_mbarrier(&st.mbs, mb_id) {
@@ -6016,7 +6122,7 @@ fn check_mbarrier_try_wait_inst(
             );
         },
     };
-    let next_parity = match (parity, st.mbs[mi].parity) {
+    let (active_p, waited_p, next_parity) = match (parity, st.mbs[mi].parity) {
         (ParityMode::Fixed(p), MbarrierParityState::Exact(cur_p)) => {
             if p != cur_p || p > 1 {
                 return Err(
@@ -6027,7 +6133,7 @@ fn check_mbarrier_try_wait_inst(
                     },
                 );
             }
-            MbarrierParityState::Exact(1 - p)
+            (cur_p, p, MbarrierParityState::Exact(1 - p))
         },
         (ParityMode::Fixed(_), MbarrierParityState::Toggled) => {
             return Err(
@@ -6038,9 +6144,49 @@ fn check_mbarrier_try_wait_inst(
                 },
             );
         },
-        (ParityMode::Toggle, _) => MbarrierParityState::Toggled,
+        (ParityMode::Toggle, _) => (0u8, 0u8, MbarrierParityState::Toggled),
     };
-    if st.mbs[mi].expected_tx_bytes != st.mbs[mi].submitted_tx_bytes {
+    let pub_idx = if st.mbs[mi].submitted_arrivals == 0 && st.mbs[mi].expected_tx_bytes == 0
+        && st.mbs[mi].submitted_tx_bytes == 0 && !vec_u32_has(&st.consumed_mb_ids, mb_id) {
+        find_mbarrier(&st.published_mbs, mb_id)
+    } else {
+        None
+    };
+    let (src_fenced, src_exp_arr, src_sub_arr, src_exp_tx, src_sub_tx) = match pub_idx {
+        Some(pi) => (
+            st.published_mbs[pi].fenced,
+            st.published_mbs[pi].expected_arrivals,
+            st.published_mbs[pi].submitted_arrivals,
+            st.published_mbs[pi].expected_tx_bytes,
+            st.published_mbs[pi].submitted_tx_bytes,
+        ),
+        None => (
+            st.mbs[mi].fenced,
+            st.mbs[mi].expected_arrivals,
+            st.mbs[mi].submitted_arrivals,
+            st.mbs[mi].expected_tx_bytes,
+            st.mbs[mi].submitted_tx_bytes,
+        ),
+    };
+    if launch.cluster_ctas > 1 && !src_fenced {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierMissingInitFence,
+                site_id,
+            },
+        );
+    }
+    if src_exp_arr == 0 || src_sub_arr != src_exp_arr {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierUnbalancedOnExit,
+                site_id,
+            },
+        );
+    }
+    if src_exp_tx != src_sub_tx {
         return Err(
             Violation {
                 domain: CheckDomain::Sync,
@@ -6049,16 +6195,38 @@ fn check_mbarrier_try_wait_inst(
             },
         );
     }
+    let epoch = MbarrierEpoch {
+        mb_id,
+        initialized: true,
+        fenced: if launch.cluster_ctas > 1 {
+            src_fenced
+        } else {
+            true
+        },
+        active_parity: active_p,
+        waited_parity: waited_p,
+        expected_arrivals: src_exp_arr,
+        submitted_arrivals: src_sub_arr,
+        expected_tx_bytes: src_exp_tx,
+        submitted_tx_bytes: src_sub_tx,
+    };
+    if !check_mbarrier_epoch_progress(&epoch) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierUnbalancedOnExit,
+                site_id,
+            },
+        );
+    }
     let mut retired_may = dup_phase_writes(&st.mbs[mi].may_writes);
     let mut retired_must = dup_phase_writes(&st.mbs[mi].must_writes);
     let mut from_published_channel = false;
-    if st.mbs[mi].expected_tx_bytes == 0 && st.mbs[mi].submitted_tx_bytes == 0 {
-        if let Some(pi) = find_mbarrier(&st.published_mbs, mb_id) {
-            merge_phase_writes(&mut retired_may, &st.published_mbs[pi].may_writes);
-            merge_phase_writes(&mut retired_must, &st.published_mbs[pi].must_writes);
-            vec_u32_push_unique(&mut st.consumed_mb_ids, mb_id);
-            from_published_channel = true;
-        }
+    if let Some(pi) = pub_idx {
+        merge_phase_writes(&mut retired_may, &st.published_mbs[pi].may_writes);
+        merge_phase_writes(&mut retired_must, &st.published_mbs[pi].must_writes);
+        vec_u32_push_unique(&mut st.consumed_mb_ids, mb_id);
+        from_published_channel = true;
     }
     st.mbs.set(
         mi,
@@ -6066,6 +6234,8 @@ fn check_mbarrier_try_wait_inst(
             mb_id: st.mbs[mi].mb_id,
             fenced: st.mbs[mi].fenced,
             parity: next_parity,
+            expected_arrivals: st.mbs[mi].expected_arrivals,
+            submitted_arrivals: 0,
             expected_tx_bytes: 0,
             submitted_tx_bytes: 0,
             src_bufs: Vec::new(),
@@ -6088,6 +6258,7 @@ fn check_mbarrier_try_wait_inst(
         }
         merge_phase_writes(&mut st.waited_writes, &retired_must);
     }
+    st.wgmma_fenced = false;
     Ok(())
 }
 
@@ -6097,6 +6268,7 @@ fn check_mbarrier_init_inst(
     region_id: u32,
     byte_offset: &LinearExpr,
     span_bytes: u32,
+    expected_arrivals: u32,
     launch: &LaunchContract,
     guards: &Vec<LinearCmp>,
     st: &mut AbstractState,
@@ -6117,6 +6289,15 @@ fn check_mbarrier_init_inst(
             },
         );
     }
+    if expected_arrivals == 0 || expected_arrivals > launch.block_threads {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierUnbalancedOnExit,
+                site_id,
+            },
+        );
+    }
     let ri = match find_shared_region(&launch.shared_regions, region_id) {
         Some(i) => i,
         None => {
@@ -6131,8 +6312,9 @@ fn check_mbarrier_init_inst(
     };
     let smem_limit = launch.shared_regions[ri].size_bytes;
     if let Some(mi) = find_mbarrier(&st.mbs, mb_id) {
-        if st.mbs[mi].expected_tx_bytes != 0 || st.mbs[mi].submitted_tx_bytes != 0
-            || !st.mbs[mi].may_writes.is_empty() || !st.mbs[mi].src_bufs.is_empty() {
+        if st.mbs[mi].submitted_arrivals != 0 || st.mbs[mi].expected_tx_bytes != 0
+            || st.mbs[mi].submitted_tx_bytes != 0 || !st.mbs[mi].may_writes.is_empty()
+            || !st.mbs[mi].src_bufs.is_empty() {
             return Err(
                 Violation {
                     domain: CheckDomain::Sync,
@@ -6187,6 +6369,8 @@ fn check_mbarrier_init_inst(
         mb_id,
         fenced: false,
         parity: MbarrierParityState::Exact(0),
+        expected_arrivals,
+        submitted_arrivals: 0,
         expected_tx_bytes: 0,
         submitted_tx_bytes: 0,
         src_bufs: Vec::new(),
@@ -6216,6 +6400,8 @@ fn check_mbarrier_init_fence_inst(st: &mut AbstractState) {
                 mb_id: st.mbs[mi].mb_id,
                 fenced: true,
                 parity: st.mbs[mi].parity,
+                expected_arrivals: st.mbs[mi].expected_arrivals,
+                submitted_arrivals: st.mbs[mi].submitted_arrivals,
                 expected_tx_bytes: st.mbs[mi].expected_tx_bytes,
                 submitted_tx_bytes: st.mbs[mi].submitted_tx_bytes,
                 src_bufs,
@@ -6243,6 +6429,18 @@ fn check_mbarrier_arrive_expect_tx_inst(
             },
         );
     }
+    let act = match st.active_threads {
+        Some(a) if a > 0 => a,
+        _ => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MbarrierMutationInDivergentBranch,
+                    site_id,
+                },
+            );
+        },
+    };
     let mi = match find_mbarrier(&st.mbs, mb_id) {
         Some(i) => i,
         None => {
@@ -6264,7 +6462,30 @@ fn check_mbarrier_arrive_expect_tx_inst(
             },
         );
     }
-    if st.mbs[mi].expected_tx_bytes > u32::MAX - tx_bytes {
+    let next_arr_u64: u64 = (st.mbs[mi].submitted_arrivals as u64) + (act as u64);
+    if next_arr_u64 > (st.mbs[mi].expected_arrivals as u64) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierUnbalancedOnExit,
+                site_id,
+            },
+        );
+    }
+    let next_arr: u32 = next_arr_u64 as u32;
+    let tx_delta_u64 = match (tx_bytes as u64).checked_mul(act as u64) {
+        Some(v) => v,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MbarrierTxBytesOverflow,
+                    site_id,
+                },
+            );
+        },
+    };
+    if tx_delta_u64 > (u32::MAX as u64) {
         return Err(
             Violation {
                 domain: CheckDomain::Sync,
@@ -6273,7 +6494,17 @@ fn check_mbarrier_arrive_expect_tx_inst(
             },
         );
     }
-    let next_exp = st.mbs[mi].expected_tx_bytes + tx_bytes;
+    let tx_delta: u32 = tx_delta_u64 as u32;
+    if st.mbs[mi].expected_tx_bytes > u32::MAX - tx_delta {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierTxBytesOverflow,
+                site_id,
+            },
+        );
+    }
+    let next_exp = st.mbs[mi].expected_tx_bytes + tx_delta;
     let src_bufs = vec_u32_dup(&st.mbs[mi].src_bufs);
     let may_writes = dup_phase_writes(&st.mbs[mi].may_writes);
     let must_writes = dup_phase_writes(&st.mbs[mi].must_writes);
@@ -6283,6 +6514,8 @@ fn check_mbarrier_arrive_expect_tx_inst(
             mb_id: st.mbs[mi].mb_id,
             fenced: st.mbs[mi].fenced,
             parity: st.mbs[mi].parity,
+            expected_arrivals: st.mbs[mi].expected_arrivals,
+            submitted_arrivals: next_arr,
             expected_tx_bytes: next_exp,
             submitted_tx_bytes: st.mbs[mi].submitted_tx_bytes,
             src_bufs,
@@ -6309,6 +6542,18 @@ fn check_mbarrier_arrive_inst(
             },
         );
     }
+    let act = match st.active_threads {
+        Some(a) if a > 0 => a,
+        _ => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MbarrierMutationInDivergentBranch,
+                    site_id,
+                },
+            );
+        },
+    };
     let mi = match find_mbarrier(&st.mbs, mb_id) {
         Some(i) => i,
         None => {
@@ -6330,6 +6575,56 @@ fn check_mbarrier_arrive_inst(
             },
         );
     }
+    let delta_u64 = match (count as u64).checked_mul(act as u64) {
+        Some(v) => v,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MbarrierUnbalancedOnExit,
+                    site_id,
+                },
+            );
+        },
+    };
+    if delta_u64 > (u32::MAX as u64) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierUnbalancedOnExit,
+                site_id,
+            },
+        );
+    }
+    let next_arr_u64: u64 = (st.mbs[mi].submitted_arrivals as u64) + delta_u64;
+    if next_arr_u64 > (st.mbs[mi].expected_arrivals as u64) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierUnbalancedOnExit,
+                site_id,
+            },
+        );
+    }
+    let next_arr: u32 = next_arr_u64 as u32;
+    let src_bufs = vec_u32_dup(&st.mbs[mi].src_bufs);
+    let may_writes = dup_phase_writes(&st.mbs[mi].may_writes);
+    let must_writes = dup_phase_writes(&st.mbs[mi].must_writes);
+    st.mbs.set(
+        mi,
+        MbarrierState {
+            mb_id: st.mbs[mi].mb_id,
+            fenced: st.mbs[mi].fenced,
+            parity: st.mbs[mi].parity,
+            expected_arrivals: st.mbs[mi].expected_arrivals,
+            submitted_arrivals: next_arr,
+            expected_tx_bytes: st.mbs[mi].expected_tx_bytes,
+            submitted_tx_bytes: st.mbs[mi].submitted_tx_bytes,
+            src_bufs,
+            may_writes,
+            must_writes,
+        },
+    );
     Ok(())
 }
 
@@ -6341,18 +6636,6 @@ fn check_named_bar_inst(
     launch: &LaunchContract,
     st: &mut AbstractState,
 ) -> (res: Result<(), Violation>) {
-    if bar_id == 0 || bar_id >= 16 || thread_count == 0 || thread_count > launch.block_threads
-        || thread_count % 32 != 0 || (st.in_wg_role_branch && st.in_warpgroup_uniform_ctx
-        && thread_count != 128) || (st.in_wg_role_branch && !st.in_warpgroup_uniform_ctx
-        && thread_count >= 128) {
-        return Err(
-            Violation {
-                domain: CheckDomain::Sync,
-                kind: ViolationKind::InvalidNamedBarrier,
-                site_id,
-            },
-        );
-    }
     if !st.in_warp_uniform_ctx || (thread_count % 128 == 0 && !st.in_warpgroup_uniform_ctx) {
         return Err(
             Violation {
@@ -6362,12 +6645,56 @@ fn check_named_bar_inst(
             },
         );
     }
+    if bar_id == 0 || bar_id >= 16 || thread_count == 0 || thread_count > launch.block_threads
+        || thread_count % 32 != 0 {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::InvalidNamedBarrier,
+                site_id,
+            },
+        );
+    }
+    let act = match st.active_threads {
+        Some(a) => a,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::BarrierDivergence,
+                    site_id,
+                },
+            );
+        },
+    };
+    let mut parts: Vec<u32> = Vec::new();
+    parts.push(act);
+    if !check_named_barrier_partition(
+        bar_id,
+        launch.block_threads,
+        thread_count,
+        &parts,
+        st.in_warp_uniform_ctx,
+    ) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::InvalidNamedBarrier,
+                site_id,
+            },
+        );
+    }
     if is_sync {
-        st.phase_reads.clear();
-        st.unbarriered_waits.clear();
-        clear_sync_phase_writes(&mut st.phase_writes);
-        promote_waited_on_barrier(&mut st.completed_writes, &st.waited_writes);
-        st.waited_writes.clear();
+        st.wgmma_fenced = false;
+        // Partial-CTA named barriers synchronize only their participating subset and MUST NOT
+        // clear CTA-wide `phase_reads`/`phase_writes` needed to catch cross-warpgroup races.
+        if st.in_uniform_ctx && thread_count == launch.block_threads {
+            st.phase_reads.clear();
+            st.unbarriered_waits.clear();
+            clear_sync_phase_writes(&mut st.phase_writes);
+            promote_waited_on_barrier(&mut st.completed_writes, &st.waited_writes);
+            st.waited_writes.clear();
+        }
     }
     Ok(())
 }
@@ -6375,8 +6702,9 @@ fn check_named_bar_inst(
 fn check_setmaxnreg_inst(
     site_id: u32,
     regs: u32,
+    is_inc: bool,
     launch: &LaunchContract,
-    st: &AbstractState,
+    st: &mut AbstractState,
 ) -> (res: Result<(), Violation>) {
     let regs_too_low = regs < 24;
     if !launch.target_sm.supports_setmaxnreg() || launch.block_threads < 128 || launch.block_threads
@@ -6398,6 +6726,18 @@ fn check_setmaxnreg_inst(
             },
         );
     }
+    if let Some(prev_inc) = st.wg_reg_action {
+        if prev_inc != is_inc {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::InvalidSetMaxNReg,
+                    site_id,
+                },
+            );
+        }
+    }
+    st.wg_reg_action = Some(is_inc);
     Ok(())
 }
 
@@ -6666,6 +7006,7 @@ fn check_wgmma_wait_group_inst(
         }
         st.wgmma_fifo = kept;
     }
+    st.wgmma_fenced = false;
     Ok(())
 }
 
@@ -6727,6 +7068,7 @@ fn check_barrier_inst(site_id: u32, is_cluster_wait: bool, st: &mut AbstractStat
     }
     promote_waited_on_barrier(&mut st.completed_writes, &st.waited_writes);
     st.waited_writes.clear();
+    st.wgmma_fenced = false;
     Ok(())
 }
 
@@ -6851,6 +7193,7 @@ fn check_memory_transfer_inst(
                 gbox,
                 obligations,
             )?;
+            st.wgmma_fenced = false;
         },
         CoreInst::GlobalStore { buf_id, coords, width_elems, addr_width, atomic, slot_expr } => {
             check_global_access_inst(
@@ -7179,8 +7522,8 @@ fn check_sync_compute_inst(
         CoreInst::NamedBarArrive { bar_id, thread_count } => {
             check_named_bar_inst(site_id, *bar_id, *thread_count, false, launch, st)?;
         },
-        CoreInst::SetMaxNReg { regs, .. } => {
-            check_setmaxnreg_inst(site_id, *regs, launch, st)?;
+        CoreInst::SetMaxNReg { regs, is_inc } => {
+            check_setmaxnreg_inst(site_id, *regs, *is_inc, launch, st)?;
         },
         CoreInst::ClusterBarrierWait => {
             check_barrier_inst(site_id, true, st)?;
@@ -7196,13 +7539,14 @@ fn check_sync_compute_inst(
                 );
             }
         },
-        CoreInst::MbarrierInit { mb_id, region_id, byte_offset, span_bytes } => {
+        CoreInst::MbarrierInit { mb_id, region_id, byte_offset, span_bytes, expected_arrivals } => {
             check_mbarrier_init_inst(
                 site_id,
                 *mb_id,
                 *region_id,
                 byte_offset,
                 *span_bytes,
+                *expected_arrivals,
                 launch,
                 guards,
                 st,
@@ -7219,7 +7563,7 @@ fn check_sync_compute_inst(
             check_mbarrier_arrive_expect_tx_inst(site_id, *mb_id, *tx_bytes, launch, st)?;
         },
         CoreInst::MbarrierTryWait { mb_id, parity } => {
-            check_mbarrier_try_wait_inst(site_id, *mb_id, *parity, st)?;
+            check_mbarrier_try_wait_inst(site_id, *mb_id, *parity, launch, st)?;
         },
         CoreInst::ShflSync { membermask, active_lanes_mask, subwarp_width } => {
             check_shfl_collective(*membermask, *active_lanes_mask, *subwarp_width, site_id)?;
@@ -7401,6 +7745,132 @@ fn check_inst(
     }
 }
 
+fn extract_unit_var_const_cmp(cmp: &LinearCmp) -> (res: Option<(u32, VarScope, CmpOp, i64)>) {
+    if cmp.lhs.terms.len() == 1 && cmp.lhs.terms[0].coeff == 1 && cmp.lhs.constant == 0
+        && cmp.rhs.terms.is_empty() {
+        return Some((cmp.lhs.terms[0].var_id, cmp.lhs.terms[0].scope, cmp.op, cmp.rhs.constant));
+    }
+    if cmp.rhs.terms.len() == 1 && cmp.rhs.terms[0].coeff == 1 && cmp.rhs.constant == 0
+        && cmp.lhs.terms.is_empty() {
+        let flipped = match cmp.op {
+            CmpOp::Eq => CmpOp::Eq,
+            CmpOp::Ne => CmpOp::Ne,
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+        };
+        return Some((cmp.rhs.terms[0].var_id, cmp.rhs.terms[0].scope, flipped, cmp.lhs.constant));
+    }
+    None
+}
+
+fn partition_active_threads(
+    cond: &BranchCond,
+    base_active: Option<u32>,
+    launch: &LaunchContract,
+) -> (res: (Option<u32>, Option<u32>)) {
+    if cond.is_cta_uniform() {
+        return (base_active, base_active);
+    }
+    let full = match base_active {
+        Some(a) if a == launch.block_threads => a,
+        _ => return (None, None),
+    };
+    if !cond.is_exact_single_linear() || cond.when_true.len() != 1 {
+        return (None, None);
+    }
+    let (var_id, scope, op, k) = match extract_unit_var_const_cmp(&cond.when_true[0]) {
+        Some(v) => v,
+        None => return (None, None),
+    };
+    let (group_size, num_groups) = if matches!(launch.warpgroup_id_var, Some(v) if v == var_id)
+        && matches!(scope, VarScope::WarpgroupUniform) && full >= 128 && full % 128 == 0 {
+        (128u32, full / 128)
+    } else if matches!(launch.warp_id_var, Some(v) if v == var_id)
+        && matches!(
+        scope,
+        VarScope::WarpUniform
+    ) && full >= 32 && full % 32
+        == 0 {
+        (32u32, full / 32)
+    } else {
+        return (None, None);
+    };
+    if num_groups < 2 {
+        return (None, None);
+    }
+    let ng = num_groups as i64;
+    match op {
+        CmpOp::Eq => {
+            if 0 <= k && k < ng {
+                (Some(group_size), Some(full - group_size))
+            } else {
+                (None, None)
+            }
+        },
+        CmpOp::Ne => {
+            if 0 <= k && k < ng {
+                (Some(full - group_size), Some(group_size))
+            } else {
+                (None, None)
+            }
+        },
+        CmpOp::Lt => {
+            if 1 <= k && k < ng {
+                match (k as u64).checked_mul(group_size as u64) {
+                    Some(t_u64) if t_u64 > 0 && t_u64 < (full as u64) => {
+                        let t = t_u64 as u32;
+                        (Some(t), Some(full - t))
+                    },
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            }
+        },
+        CmpOp::Le => {
+            if 0 <= k && k < ng - 1 {
+                match ((k + 1) as u64).checked_mul(group_size as u64) {
+                    Some(t_u64) if t_u64 > 0 && t_u64 < (full as u64) => {
+                        let t = t_u64 as u32;
+                        (Some(t), Some(full - t))
+                    },
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            }
+        },
+        CmpOp::Ge => {
+            if 1 <= k && k < ng {
+                match (k as u64).checked_mul(group_size as u64) {
+                    Some(f_u64) if f_u64 > 0 && f_u64 < (full as u64) => {
+                        let f = f_u64 as u32;
+                        (Some(full - f), Some(f))
+                    },
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            }
+        },
+        CmpOp::Gt => {
+            if 0 <= k && k < ng - 1 {
+                match ((k + 1) as u64).checked_mul(group_size as u64) {
+                    Some(f_u64) if f_u64 > 0 && f_u64 < (full as u64) => {
+                        let f = f_u64 as u32;
+                        (Some(full - f), Some(f))
+                    },
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            }
+        },
+    }
+}
+
 fn check_block(
     stmts: &Vec<CoreStmt>,
     launch: &LaunchContract,
@@ -7479,6 +7949,8 @@ fn check_stmt(
                 in_warpgroup_uniform_ctx: false,
                 in_warp_uniform_ctx: false,
                 in_wg_role_branch: st.in_wg_role_branch,
+                active_threads: Some(1u32),
+                wg_reg_action: st.wg_reg_action,
                 in_elect_one: true,
                 elect_outer_cp_active: outer_cp_active,
                 elect_guard: Some(guard.duplicate()),
@@ -7548,6 +8020,7 @@ fn check_stmt(
             st.phase_reads = inner_st.phase_reads;
             st.unbarriered_waits = inner_st.unbarriered_waits;
             st.phase_writes = inner_st.phase_writes;
+            st.wgmma_fenced = inner_st.wgmma_fenced;
             merge_phase_writes(&mut st.waited_writes, &inner_st.waited_writes);
             Ok(())
         },
@@ -7592,6 +8065,13 @@ fn check_stmt(
                 then_st.in_wg_role_branch = true;
                 else_st.in_wg_role_branch = true;
             }
+            let (then_act, else_act) = partition_active_threads(
+                cond,
+                base_st.active_threads,
+                launch,
+            );
+            then_st.active_threads = then_act;
+            else_st.active_threads = else_act;
             let mut synced_mb_ids: Vec<u32> = Vec::new();
             if is_wg_partition {
                 // Discover producer-published balanced mbarrier channels in either warpgroup arm
@@ -7643,7 +8123,32 @@ fn check_stmt(
             )?;
             if is_wg_partition {
                 collect_published_mbs(&mut then_st);
-                merge_published_mbs(&mut else_st.published_mbs, &then_st.published_mbs);
+                let mut ti: usize = 0;
+                while ti < then_st.published_mbs.len()
+                    invariant
+                        0 <= ti <= then_st.published_mbs@.len(),
+                    decreases then_st.published_mbs@.len() - ti,
+                {
+                    let m = &then_st.published_mbs[ti];
+                    if find_mbarrier(&then_seed_mbs, m.mb_id).is_none() {
+                        push_published_mb_unique(
+                            &mut else_st.published_mbs,
+                            MbarrierState {
+                                mb_id: m.mb_id,
+                                fenced: m.fenced,
+                                parity: m.parity,
+                                expected_arrivals: m.expected_arrivals,
+                                submitted_arrivals: m.submitted_arrivals,
+                                expected_tx_bytes: m.expected_tx_bytes,
+                                submitted_tx_bytes: m.submitted_tx_bytes,
+                                src_bufs: vec_u32_dup(&m.src_bufs),
+                                may_writes: dup_phase_writes(&m.may_writes),
+                                must_writes: dup_phase_writes(&m.must_writes),
+                            },
+                        );
+                    }
+                    ti = ti + 1;
+                }
             }
             let else_seed_mbs = dup_mbs(&else_st.published_mbs);
             check_block(
@@ -7719,6 +8224,11 @@ fn check_stmt(
             } else if then_st.terminated && !else_st.terminated {
                 let any_div_ret = base_st.divergent_return || then_st.divergent_return
                     || else_st.divergent_return || !cond_uniform;
+                let kept_act = if else_st.divergent_return {
+                    None
+                } else {
+                    else_st.active_threads
+                };
                 *st = else_st;
                 st.divergent_return = any_div_ret;
                 st.in_uniform_ctx = base_st.in_uniform_ctx && cond_uniform && !any_div_ret;
@@ -7726,10 +8236,16 @@ fn check_stmt(
                 st.in_warp_uniform_ctx = base_st.in_warp_uniform_ctx && cond_warp_uniform;
                 st.in_wg_role_branch = base_st.in_wg_role_branch;
                 st.in_divergent_if = base_st.in_divergent_if;
+                st.active_threads = kept_act;
                 append_guards(guards, &cond.when_false);
             } else if !then_st.terminated && else_st.terminated {
                 let any_div_ret = base_st.divergent_return || then_st.divergent_return
                     || else_st.divergent_return || !cond_uniform;
+                let kept_act = if then_st.divergent_return {
+                    None
+                } else {
+                    then_st.active_threads
+                };
                 *st = then_st;
                 st.divergent_return = any_div_ret;
                 st.in_uniform_ctx = base_st.in_uniform_ctx && cond_uniform && !any_div_ret;
@@ -7737,6 +8253,7 @@ fn check_stmt(
                 st.in_warp_uniform_ctx = base_st.in_warp_uniform_ctx && cond_warp_uniform;
                 st.in_wg_role_branch = base_st.in_wg_role_branch;
                 st.in_divergent_if = base_st.in_divergent_if;
+                st.active_threads = kept_act;
                 append_guards(guards, &cond.when_true);
             } else {
                 let merge_linear = cond.is_exact_single_linear();
@@ -7748,6 +8265,12 @@ fn check_stmt(
                     && !joined.divergent_return;
                 joined.in_wg_role_branch = base_st.in_wg_role_branch;
                 joined.in_divergent_if = base_st.in_divergent_if;
+                joined.active_threads = if joined.divergent_return {
+                    None
+                } else {
+                    base_st.active_threads
+                };
+                joined.wg_reg_action = base_st.wg_reg_action;
                 *st = joined;
             }
             Ok(())
@@ -7812,6 +8335,7 @@ fn check_stmt(
                 if !cond_uniform {
                     st_disc.in_uniform_ctx = false;
                     st_disc.in_divergent_if = true;
+                    st_disc.active_threads = None;
                 }
                 if !cond_wg_uniform {
                     st_disc.in_warpgroup_uniform_ctx = false;
@@ -7830,9 +8354,6 @@ fn check_stmt(
                     &mut disc_obs,
                     fuel - 1,
                 )?;
-                if st_disc.in_wg_role_branch {
-                    collect_published_mbs(&mut st_disc);
-                }
                 inv_st =
                 match bound {
                     Some(b) => {
@@ -7848,6 +8369,11 @@ fn check_stmt(
                 inv_st.in_warp_uniform_ctx = pre_st.in_warp_uniform_ctx && cond_warp_uniform
                     && !inv_st.divergent_return;
                 inv_st.in_divergent_if = pre_st.in_divergent_if || !cond_uniform;
+                inv_st.active_threads = if !cond_uniform || inv_st.divergent_return {
+                    None
+                } else {
+                    pre_st.active_threads
+                };
                 pass = pass + 1;
             }
 
@@ -7872,9 +8398,6 @@ fn check_stmt(
                 obligations,
                 fuel - 1,
             )?;
-            if st_pass2.in_wg_role_branch {
-                collect_published_mbs(&mut st_pass2);
-            }
             let check_after = match bound {
                 Some(b) => {
                     let shifted_after = shift_inflight_state(&st_pass2, b, false, *site_id)?;
@@ -7901,6 +8424,11 @@ fn check_stmt(
                         && !any_div_ret;
                     inv_st.in_warp_uniform_ctx = pre_st.in_warp_uniform_ctx && !any_div_ret;
                     inv_st.in_divergent_if = pre_st.in_divergent_if;
+                    inv_st.active_threads = if any_div_ret {
+                        None
+                    } else {
+                        pre_st.active_threads
+                    };
                     merge_published_mbs(&mut inv_st.published_mbs, &st_pass2.published_mbs);
                     inv_st.consumed_mb_ids = vec_u32_union(
                         &inv_st.consumed_mb_ids,
@@ -7917,6 +8445,11 @@ fn check_stmt(
                             && !any_div_ret;
                         st_pass2.in_warp_uniform_ctx = pre_st.in_warp_uniform_ctx && !any_div_ret;
                         st_pass2.in_divergent_if = pre_st.in_divergent_if;
+                        st_pass2.active_threads = if any_div_ret {
+                            None
+                        } else {
+                            pre_st.active_threads
+                        };
                     }
                     *st = st_pass2;
                 },
@@ -7979,7 +8512,7 @@ pub fn emit_verified_obligations(prog: &CoreProgram, launch: &LaunchContract) ->
     check_shared_region_contracts(launch)?;
     check_tensor_map_contracts(launch)?;
 
-    let mut st = AbstractState::initial();
+    let mut st = AbstractState::initial(launch.block_threads);
     let mut guards: Vec<LinearCmp> = Vec::new();
     let mut gbox: Vec<GlobalBoxAccess> = Vec::new();
     let mut obligations: Vec<ArithObligation> = Vec::new();
@@ -8100,6 +8633,8 @@ mod tests {
                 swizzle: SwizzleKind::Xor128B,
                 oob_zero_fill: true,
             }],
+            warpgroup_id_var: Some(100),
+            warp_id_var: Some(101),
         }
     }
 
@@ -8955,6 +9490,7 @@ mod tests {
                         region_id: 2,
                         byte_offset: LinearExpr::constant(0),
                         span_bytes: 8,
+                        expected_arrivals: 256,
                     },
                 },
                 CoreStmt::Inst {
@@ -9051,40 +9587,51 @@ mod tests {
         // TensorMap 0 targets writable buf_id 2 (tile_bytes = 4096).
         let prog = CoreProgram {
             body: vec![
-                CoreStmt::Inst {
-                    site_id: 1,
-                    inst: CoreInst::MbarrierInit {
-                        mb_id: 0,
-                        region_id: 2,
-                        byte_offset: LinearExpr::constant(0),
-                        span_bytes: 8,
-                    },
+                CoreStmt::ElectOne {
+                    site_id: 100,
+                    guard: tid_eq_0.duplicate(),
+                    body: vec![CoreStmt::Inst {
+                        site_id: 1,
+                        inst: CoreInst::MbarrierInit {
+                            mb_id: 0,
+                            region_id: 2,
+                            byte_offset: LinearExpr::constant(0),
+                            span_bytes: 8,
+                            expected_arrivals: 1,
+                        },
+                    }],
                 },
                 CoreStmt::Inst {
-                    site_id: 2,
-                    inst: CoreInst::MbarrierArriveExpectTx {
-                        mb_id: 0,
-                        tx_bytes: 4096,
-                    },
+                    site_id: 101,
+                    inst: CoreInst::BarSync,
                 },
                 CoreStmt::ElectOne {
                     site_id: 3,
                     guard: tid_eq_0,
-                    body: vec![CoreStmt::Inst {
-                        site_id: 4,
-                        inst: CoreInst::TmaLoad {
-                            span: TmaGlobalSpan::TensorMap {
-                                map_id: 0,
-                                coords: vec![LinearExpr::constant(0), LinearExpr::constant(0)],
+                    body: vec![
+                        CoreStmt::Inst {
+                            site_id: 2,
+                            inst: CoreInst::MbarrierArriveExpectTx {
+                                mb_id: 0,
+                                tx_bytes: 4096,
                             },
-                            dst_region_id: 0,
-                            dst_byte_offset: LinearExpr::constant(0),
-                            mb_id: 0,
-                            is_cluster: false,
-                            dest_rank: None,
-                            multicast_mask: None,
                         },
-                    }],
+                        CoreStmt::Inst {
+                            site_id: 4,
+                            inst: CoreInst::TmaLoad {
+                                span: TmaGlobalSpan::TensorMap {
+                                    map_id: 0,
+                                    coords: vec![LinearExpr::constant(0), LinearExpr::constant(0)],
+                                },
+                                dst_region_id: 0,
+                                dst_byte_offset: LinearExpr::constant(0),
+                                mb_id: 0,
+                                is_cluster: false,
+                                dest_rank: None,
+                                multicast_mask: None,
+                            },
+                        },
+                    ],
                 },
                 // GlobalStore BEFORE mbarrier.try_wait: same-thread async hazard (`require_distinct_threads == false`).
                 CoreStmt::Inst {
@@ -9542,6 +10089,7 @@ mod tests {
                         region_id: 0,
                         byte_offset: LinearExpr::constant(0),
                         span_bytes: 8,
+                        expected_arrivals: 256,
                     },
                 },
                 CoreStmt::Inst {
@@ -9562,6 +10110,7 @@ mod tests {
                         region_id: 0,
                         byte_offset: LinearExpr::constant(0),
                         span_bytes: 8,
+                        expected_arrivals: 256,
                     },
                 },
             ],
@@ -9572,11 +10121,13 @@ mod tests {
         assert_eq!(err.site_id, 4);
 
         // `state_leq` must enforce `fenced` monotonicity (`inv.fenced && !after.fenced => false`).
-        let mut inv_fenced = AbstractState::initial();
+        let mut inv_fenced = AbstractState::initial(256);
         inv_fenced.mbs.push(MbarrierState {
             mb_id: 0,
             fenced: true,
             parity: MbarrierParityState::Exact(0),
+            expected_arrivals: 1,
+            submitted_arrivals: 0,
             expected_tx_bytes: 0,
             submitted_tx_bytes: 0,
             src_bufs: Vec::new(),
@@ -9603,6 +10154,7 @@ mod tests {
                         region_id: 0,
                         byte_offset: LinearExpr::constant(256),
                         span_bytes: 8,
+                        expected_arrivals: 256,
                     },
                 },
                 CoreStmt::Inst {
@@ -9755,6 +10307,7 @@ mod tests {
                                 region_id: 2,
                                 byte_offset: LinearExpr::constant(0),
                                 span_bytes: 8,
+                                expected_arrivals: 1,
                             },
                         },
                         CoreStmt::Inst {
@@ -9909,6 +10462,7 @@ mod tests {
                                 region_id: 2,
                                 byte_offset: LinearExpr::constant(0),
                                 span_bytes: 8,
+                                expected_arrivals: 1,
                             },
                         },
                         CoreStmt::Inst {
@@ -9981,5 +10535,306 @@ mod tests {
         let err_bar = emit_verified_obligations(&no_wait_prog, &launch)
             .expect_err("full-CTA BarSync inside warpgroup branch must fail closed");
         assert_eq!(err_bar.kind, ViolationKind::BarrierDivergence);
+    }
+
+    #[test]
+    fn partial_named_barrier_and_concurrency_soundness_gates() {
+        use crate::ir::{WgmmaInputKind, WgmmaKind, WgmmaOperandA};
+
+        let mut launch_2wg = sample_launch(false, 1);
+        launch_2wg.target_sm = TargetArch::Sm90a;
+        launch_2wg.block_threads = 256;
+
+        let wg_eq_0 = LinearCmp {
+            lhs: LinearExpr::single_var(100, VarScope::WarpgroupUniform),
+            op: CmpOp::Eq,
+            rhs: LinearExpr::constant(0),
+        };
+        let tid_eq_0 = LinearCmp {
+            lhs: LinearExpr::single_var(0, VarScope::ThreadLocal),
+            op: CmpOp::Eq,
+            rhs: LinearExpr::constant(0),
+        };
+
+        // A. Partial `NamedBarSync(1, 128)` inside WG0 MUST NOT clear CTA-wide `phase_writes`:
+        //    concurrent WG1 `SharedLoad [0]` must still emit a `DataRace` obligation at offset 0.
+        let race_prog = CoreProgram {
+            body: vec![
+                CoreStmt::Inst {
+                    site_id: 1,
+                    inst: CoreInst::SharedStore {
+                        region_id: 0,
+                        byte_offset: LinearExpr::constant(0),
+                        width_bytes: 16,
+                        swizzle: SwizzleKind::Linear,
+                        swizzle_row: None,
+                    },
+                },
+                CoreStmt::Inst {
+                    site_id: 2,
+                    inst: CoreInst::BarSync,
+                },
+                CoreStmt::If {
+                    site_id: 3,
+                    cond: BranchCond::linear(wg_eq_0.duplicate()),
+                    then_body: vec![
+                        CoreStmt::Inst {
+                            site_id: 4,
+                            inst: CoreInst::SharedStore {
+                                region_id: 0,
+                                byte_offset: LinearExpr::constant(0),
+                                width_bytes: 16,
+                                swizzle: SwizzleKind::Linear,
+                                swizzle_row: None,
+                            },
+                        },
+                        CoreStmt::Inst {
+                            site_id: 5,
+                            inst: CoreInst::NamedBarSync {
+                                bar_id: 1,
+                                thread_count: 128,
+                            },
+                        },
+                    ],
+                    else_body: vec![CoreStmt::Inst {
+                        site_id: 6,
+                        inst: CoreInst::SharedLoad {
+                            region_id: 0,
+                            byte_offset: LinearExpr::constant(0),
+                            width_bytes: 16,
+                            swizzle: SwizzleKind::Linear,
+                            swizzle_row: None,
+                        },
+                    }],
+                },
+            ],
+        };
+        let obs_race = emit_verified_obligations(&race_prog, &launch_2wg)
+            .expect("partial named barrier must emit cross-WG DataRace VC");
+        assert!(
+            obs_race.iter().any(|o| matches!(
+                o,
+                ArithObligation::SharedAccessDisjoint {
+                    hazard: SharedHazardKind::DataRace,
+                    region_id: 0,
+                    other_site_id: 6,
+                    ..
+                }
+            )),
+            "partial NamedBarSync(1, 128) in WG0 must not hide cross-WG DataRace against WG1 load"
+        );
+
+        // B. 384-thread 3-WG `if (wg < 1)` partitioning: WG0 = 128 producer, WG1..2 = 256 consumer
+        //    with `bar.sync 1, 256` MUST pass.
+        let mut launch_3wg = sample_launch(false, 1);
+        launch_3wg.target_sm = TargetArch::Sm90a;
+        launch_3wg.block_threads = 384;
+        let wg_lt_1 = LinearCmp {
+            lhs: LinearExpr::single_var(100, VarScope::WarpgroupUniform),
+            op: CmpOp::Lt,
+            rhs: LinearExpr::constant(1),
+        };
+        let prog_3wg = CoreProgram {
+            body: vec![CoreStmt::If {
+                site_id: 10,
+                cond: BranchCond::linear(wg_lt_1),
+                then_body: vec![
+                    CoreStmt::Inst {
+                        site_id: 11,
+                        inst: CoreInst::SetMaxNReg {
+                            regs: 40,
+                            is_inc: false,
+                        },
+                    },
+                    CoreStmt::Inst {
+                        site_id: 12,
+                        inst: CoreInst::NamedBarSync {
+                            bar_id: 2,
+                            thread_count: 128,
+                        },
+                    },
+                ],
+                else_body: vec![
+                    CoreStmt::Inst {
+                        site_id: 13,
+                        inst: CoreInst::SetMaxNReg {
+                            regs: 168,
+                            is_inc: true,
+                        },
+                    },
+                    CoreStmt::Inst {
+                        site_id: 14,
+                        inst: CoreInst::NamedBarSync {
+                            bar_id: 1,
+                            thread_count: 256,
+                        },
+                    },
+                ],
+            }],
+        };
+        emit_verified_obligations(&prog_3wg, &launch_3wg)
+            .expect("384-thread 3-WG partition with 256-thread consumer NamedBarSync must pass");
+
+        // C. `mbarrier.init [mb], 128` with only 1 arrival (`ElectOne`) MUST fail at `try_wait`.
+        let under_arrive = CoreProgram {
+            body: vec![
+                CoreStmt::ElectOne {
+                    site_id: 20,
+                    guard: tid_eq_0.duplicate(),
+                    body: vec![CoreStmt::Inst {
+                        site_id: 21,
+                        inst: CoreInst::MbarrierInit {
+                            mb_id: 0,
+                            region_id: 2,
+                            byte_offset: LinearExpr::constant(0),
+                            span_bytes: 8,
+                            expected_arrivals: 128,
+                        },
+                    }],
+                },
+                CoreStmt::Inst {
+                    site_id: 22,
+                    inst: CoreInst::BarSync,
+                },
+                CoreStmt::ElectOne {
+                    site_id: 23,
+                    guard: tid_eq_0.duplicate(),
+                    body: vec![
+                        CoreStmt::Inst {
+                            site_id: 24,
+                            inst: CoreInst::MbarrierArriveExpectTx {
+                                mb_id: 0,
+                                tx_bytes: 4096,
+                            },
+                        },
+                        CoreStmt::Inst {
+                            site_id: 25,
+                            inst: CoreInst::TmaLoad {
+                                span: TmaGlobalSpan::TensorMap {
+                                    map_id: 0,
+                                    coords: vec![LinearExpr::constant(0), LinearExpr::constant(0)],
+                                },
+                                dst_region_id: 0,
+                                dst_byte_offset: LinearExpr::constant(0),
+                                mb_id: 0,
+                                is_cluster: false,
+                                dest_rank: None,
+                                multicast_mask: None,
+                            },
+                        },
+                    ],
+                },
+                CoreStmt::Inst {
+                    site_id: 26,
+                    inst: CoreInst::MbarrierTryWait {
+                        mb_id: 0,
+                        parity: ParityMode::Fixed(0),
+                    },
+                },
+            ],
+        };
+        let err_under = emit_verified_obligations(&under_arrive, &launch_2wg)
+            .expect_err("under-arrived mbarrier must fail closed");
+        assert_eq!(err_under.kind, ViolationKind::MbarrierUnbalancedOnExit);
+        assert_eq!(err_under.site_id, 26);
+
+        // D. `wgmma_fenced` resets on `WgmmaWaitGroup` (while back-to-back fenced `WgmmaMmaAsync` passes).
+        let mut launch_1wg = sample_launch(false, 1);
+        launch_1wg.target_sm = TargetArch::Sm90a;
+        launch_1wg.block_threads = 128;
+        let wg_kind = WgmmaKind {
+            n_dim: 64,
+            input: WgmmaInputKind::Bf16,
+        };
+        let mk_wgmma = |sid: u32| CoreStmt::Inst {
+            site_id: sid,
+            inst: CoreInst::WgmmaMmaAsync {
+                wgmma_kind: wg_kind,
+                acc_dtype: DType::F32,
+                op_a: WgmmaOperandA::Registers,
+                b_region_id: 0,
+                b_byte_offset: LinearExpr::constant(0),
+                b_width_bytes: 2048,
+                b_swizzle: SwizzleKind::Xor128B,
+                b_swizzle_row: None,
+            },
+        };
+        let pipelined_ok = CoreProgram {
+            body: vec![
+                CoreStmt::Inst {
+                    site_id: 30,
+                    inst: CoreInst::SharedStore {
+                        region_id: 0,
+                        byte_offset: LinearExpr::constant(0),
+                        width_bytes: 2048,
+                        swizzle: SwizzleKind::Linear,
+                        swizzle_row: None,
+                    },
+                },
+                CoreStmt::Inst {
+                    site_id: 31,
+                    inst: CoreInst::FenceProxyAsyncShared,
+                },
+                CoreStmt::Inst {
+                    site_id: 32,
+                    inst: CoreInst::BarSync,
+                },
+                CoreStmt::Inst {
+                    site_id: 33,
+                    inst: CoreInst::WgmmaFence,
+                },
+                mk_wgmma(34),
+                mk_wgmma(35),
+                CoreStmt::Inst {
+                    site_id: 36,
+                    inst: CoreInst::WgmmaCommitGroup,
+                },
+                CoreStmt::Inst {
+                    site_id: 37,
+                    inst: CoreInst::WgmmaWaitGroup { max_pending: 0 },
+                },
+            ],
+        };
+        emit_verified_obligations(&pipelined_ok, &launch_1wg)
+            .expect("back-to-back WgmmaMmaAsync within one fenced group must pass");
+
+        let mut missing_second_fence = pipelined_ok;
+        missing_second_fence.body.push(mk_wgmma(38));
+        missing_second_fence.body.push(CoreStmt::Inst {
+            site_id: 39,
+            inst: CoreInst::WgmmaCommitGroup,
+        });
+        missing_second_fence.body.push(CoreStmt::Inst {
+            site_id: 40,
+            inst: CoreInst::WgmmaWaitGroup { max_pending: 0 },
+        });
+        let err_fence = emit_verified_obligations(&missing_second_fence, &launch_1wg)
+            .expect_err("WgmmaMmaAsync after WgmmaWaitGroup without re-fencing must fail");
+        assert_eq!(err_fence.kind, ViolationKind::WgmmaMissingFence);
+        assert_eq!(err_fence.site_id, 38);
+
+        // E. Contradictory `SetMaxNReg` `inc` then `dec` in the same warpgroup branch must fail.
+        let bad_reg = CoreProgram {
+            body: vec![
+                CoreStmt::Inst {
+                    site_id: 50,
+                    inst: CoreInst::SetMaxNReg {
+                        regs: 168,
+                        is_inc: true,
+                    },
+                },
+                CoreStmt::Inst {
+                    site_id: 51,
+                    inst: CoreInst::SetMaxNReg {
+                        regs: 40,
+                        is_inc: false,
+                    },
+                },
+            ],
+        };
+        let err_reg = emit_verified_obligations(&bad_reg, &launch_1wg)
+            .expect_err("contradictory SetMaxNReg inc then dec must fail closed");
+        assert_eq!(err_reg.kind, ViolationKind::InvalidSetMaxNReg);
+        assert_eq!(err_reg.site_id, 51);
     }
 }

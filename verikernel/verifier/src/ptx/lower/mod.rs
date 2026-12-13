@@ -1138,6 +1138,8 @@ impl<'a> LowerCtx<'a> {
             entry_params,
             shared_regions,
             tensor_maps: tensor_map_contracts,
+            warpgroup_id_var: Some(warpgroup_id_var),
+            warp_id_var: Some(warpid_var),
         };
 
         let sites = SiteLoweringTable {

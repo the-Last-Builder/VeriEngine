@@ -10,8 +10,7 @@ use super::transfer::{
     inst_float_format, is_float_inst,
 };
 use crate::hw_numerics::{
-    Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, SfuOp, mma_step_error_for_arch,
-    sfu_envelope,
+    Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, SfuOp, mma_step_error, sfu_envelope,
 };
 use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1204,7 +1203,7 @@ pub(super) fn try_detect_mma_softmax_accum_recurrence(
         unbounded.extend(dot.unbounded_params.iter().cloned());
 
         let arch = ctx.lowered.launch_contract.target_sm;
-        let (sr, sa) = mma_step_error_for_arch(arch, kind, false);
+        let (sr, sa) = mma_step_error(arch, kind, false);
         let sub_abs = eval_mma_subnormal_abs(minst, arch, kind, false, mst);
         max_rho_step = max_rho_step.max(sr);
         max_eta_step = max_eta_step.max(sa.add_up(sub_abs));

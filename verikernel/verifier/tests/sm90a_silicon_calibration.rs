@@ -5,15 +5,15 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use verikernel::hw_numerics::{
-    Dy, MAX_MANTISSA_BITS, SfuOp, Sm90TensorCoreConfig, bf16_to_f32, cvt_e5m2x2_to_f16x2,
-    cvt_f32x2_to_e5m2x2_rn_satfinite, e4m3_to_f32, e5m2_to_f32, f16_to_f32,
-    mma_subnormal_anchor_abs_for_arch, sfu_envelope, sm90_mma_step_error, sm90_wgmma_step_error,
+    Dy, MAX_MANTISSA_BITS, SfuOp, TensorCoreConfig, TensorCoreLowering, bf16_to_f32,
+    cvt_e5m2x2_to_f16x2, cvt_f32x2_to_e5m2x2_rn_satfinite, e4m3_to_f32, e5m2_to_f32, f16_to_f32,
+    mma_step_error, mma_subnormal_anchor_abs, sfu_envelope, wgmma_step_error,
     wgmma_subnormal_anchor_abs,
 };
 use verikernel::ptx::parse_ptx;
 use verikernel::sim::{
-    MmaDotInput, SimConfig, SimTensorMap, eval_sm90_fp8_warp_mma_dot, eval_sm90_mma_dot,
-    simulate_grid, simulate_grid_with_tensor_maps,
+    MmaDotInput, SimConfig, SimTensorMap, eval_mma_dot, eval_sm90_fp8_warp_mma_dot, simulate_grid,
+    simulate_grid_with_tensor_maps,
 };
 use verikernel_core::ir::{MmaKind, SwizzleKind, TargetArch, WgmmaInputKind, WgmmaKind};
 
@@ -141,7 +141,7 @@ fn decode_hex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2), "hex string length must be even");
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16).expect("valid hex") as u8;
         let lo = (pair[1] as char).to_digit(16).expect("valid hex") as u8;
         out.push((hi << 4) | lo);
@@ -259,26 +259,35 @@ fn eval_single_step_pair(
     } else {
         row.c0
     };
-    let wgmma_cfg = Sm90TensorCoreConfig::for_wgmma_kind(wgmma_kind, out_is_f16);
+    let wgmma_cfg = TensorCoreConfig::for_wgmma(TargetArch::Sm90a, wgmma_kind, out_is_f16)
+        .expect("sm_90a supports wgmma");
     match mma_kind {
         MmaKind::M16N8K16Bf16 => {
             let a = unpack_u16_16(&row.a0, &row.a2);
             let b = unpack_u16_16(&row.b0, &row.b1);
-            let mma_cfg = Sm90TensorCoreConfig::for_mma_kind(mma_kind, out_is_f16);
+            let Some(TensorCoreLowering::Single(mma_cfg)) =
+                TensorCoreLowering::for_mma(TargetArch::Sm90a, mma_kind, out_is_f16)
+            else {
+                panic!("expected Single lowering for Hopper bf16");
+            };
             let input = MmaDotInput::Bf16 { a: &a, b: &b };
             (
-                eval_sm90_mma_dot(input, c_f32_bits, out_is_f16, &mma_cfg),
-                eval_sm90_mma_dot(input, c_f32_bits, out_is_f16, &wgmma_cfg),
+                eval_mma_dot(input, c_f32_bits, out_is_f16, &mma_cfg),
+                eval_mma_dot(input, c_f32_bits, out_is_f16, &wgmma_cfg),
             )
         }
         MmaKind::M16N8K16F16 => {
             let a = unpack_u16_16(&row.a0, &row.a2);
             let b = unpack_u16_16(&row.b0, &row.b1);
-            let mma_cfg = Sm90TensorCoreConfig::for_mma_kind(mma_kind, out_is_f16);
+            let Some(TensorCoreLowering::Single(mma_cfg)) =
+                TensorCoreLowering::for_mma(TargetArch::Sm90a, mma_kind, out_is_f16)
+            else {
+                panic!("expected Single lowering for Hopper f16");
+            };
             let input = MmaDotInput::F16 { a: &a, b: &b };
             (
-                eval_sm90_mma_dot(input, c_f32_bits, out_is_f16, &mma_cfg),
-                eval_sm90_mma_dot(input, c_f32_bits, out_is_f16, &wgmma_cfg),
+                eval_mma_dot(input, c_f32_bits, out_is_f16, &mma_cfg),
+                eval_mma_dot(input, c_f32_bits, out_is_f16, &wgmma_cfg),
             )
         }
         MmaKind::M16N8K32Fp8 {
@@ -289,7 +298,7 @@ fn eval_single_step_pair(
             let b = unpack_u8_32(&row.b0, &row.b1);
             let mma_res =
                 eval_sm90_fp8_warp_mma_dot(&a, &b, a_is_e5m2, b_is_e5m2, c_f32_bits, out_is_f16);
-            let wgmma_res = eval_sm90_mma_dot(
+            let wgmma_res = eval_mma_dot(
                 MmaDotInput::Fp8 {
                     a: &a,
                     b: &b,
@@ -307,7 +316,8 @@ fn eval_single_step_pair(
 }
 
 fn eval_multi_k_4step(wgmma_kind: WgmmaKind, out_is_f16: bool, a_raw: &[u8], b_raw: &[u8]) -> u32 {
-    let cfg = Sm90TensorCoreConfig::for_wgmma_kind(wgmma_kind, out_is_f16);
+    let cfg = TensorCoreConfig::for_wgmma(TargetArch::Sm90a, wgmma_kind, out_is_f16)
+        .expect("sm_90a supports wgmma");
     let mut acc_bits = 0u32;
     match wgmma_kind.input {
         WgmmaInputKind::Bf16 | WgmmaInputKind::F16 => {
@@ -332,7 +342,7 @@ fn eval_multi_k_4step(wgmma_kind: WgmmaKind, out_is_f16: bool, a_raw: &[u8], b_r
                 } else {
                     MmaDotInput::Bf16 { a: &a, b: &b }
                 };
-                acc_bits = eval_sm90_mma_dot(input, c_f32_bits, out_is_f16, &cfg);
+                acc_bits = eval_mma_dot(input, c_f32_bits, out_is_f16, &cfg);
             }
         }
         WgmmaInputKind::Fp8 {
@@ -346,7 +356,7 @@ fn eval_multi_k_4step(wgmma_kind: WgmmaKind, out_is_f16: bool, a_raw: &[u8], b_r
                 let mut b = [0u8; 32];
                 a.copy_from_slice(&a_raw[step * 32..(step + 1) * 32]);
                 b.copy_from_slice(&b_raw[step * 32..(step + 1) * 32]);
-                acc_bits = eval_sm90_mma_dot(
+                acc_bits = eval_mma_dot(
                     MmaDotInput::Fp8 {
                         a: &a,
                         b: &b,
@@ -529,8 +539,8 @@ fn sm90a_step_error_bounds_have_zero_violations_on_h20_silicon() {
 
     for (family, probe) in &report.tensor_core_probes {
         let (mma_kind, wgmma_kind) = family_kinds(family);
-        let (mma_rel, mma_abs) = sm90_mma_step_error(mma_kind, probe.out_is_f16);
-        let (wgmma_rel, wgmma_abs) = sm90_wgmma_step_error(wgmma_kind, probe.out_is_f16);
+        let (mma_rel, mma_abs) = mma_step_error(TargetArch::Sm90a, mma_kind, probe.out_is_f16);
+        let (wgmma_rel, wgmma_abs) = wgmma_step_error(wgmma_kind, probe.out_is_f16);
 
         for (tag, rows) in [
             ("disc", probe.discriminators.as_slice()),
@@ -565,7 +575,7 @@ fn sm90a_step_error_bounds_have_zero_violations_on_h20_silicon() {
                     pre_mag = pre_mag.add_up(p_lo.abs().max(p_hi.abs()));
                 }
 
-                let mma_sub = mma_subnormal_anchor_abs_for_arch(
+                let mma_sub = mma_subnormal_anchor_abs(
                     TargetArch::Sm90a,
                     mma_kind,
                     probe.out_is_f16,

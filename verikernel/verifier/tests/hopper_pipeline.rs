@@ -398,11 +398,11 @@ fn hopper_wgmma_bf16_f16_fp8_ss_rs_stmatrix_tma_s2g_e2e() {
         });
         mbar.wait_parity(&mut kb, 0);
 
-        let a_desc = kb.gmma_smem_desc(r_a, 16, 256, SwizzleLayout::Xor32B);
-        let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::Xor32B);
+        let a_desc = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor32B);
+        let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor32B);
         let d: Vec<RegF32> = (0..32).map(|_| kb.const_f32(0.0)).collect();
         kb.wgmma_fence();
-        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, 64, false, false, false, false, false)
+        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, false)
             .expect("wgmma m64n64k16 bf16");
         kb.wgmma_commit_group();
         kb.wgmma_wait_group(0);
@@ -537,11 +537,11 @@ fn hopper_wgmma_bf16_f16_fp8_ss_rs_stmatrix_tma_s2g_e2e() {
         });
         mbar.wait_parity(&mut kb, 0);
 
-        let a_desc = kb.gmma_smem_desc(r_a, 16, 256, SwizzleLayout::Xor32B);
-        let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::Xor32B);
+        let a_desc = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor32B);
+        let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor32B);
         let d: Vec<RegF32> = (0..8).map(|_| kb.const_f32(0.0)).collect();
         kb.wgmma_fence();
-        kb.wgmma_ss_f16_f32(&d, a_desc, b_desc, 16, false, false, false, false, false)
+        kb.wgmma_ss_f16_f32(&d, a_desc, b_desc, false)
             .expect("wgmma f16");
         kb.wgmma_commit_group();
         kb.wgmma_wait_group(0);
@@ -636,11 +636,11 @@ fn hopper_wgmma_bf16_f16_fp8_ss_rs_stmatrix_tma_s2g_e2e() {
         });
         mbar.wait_parity(&mut kb, 0);
 
-        let a_desc = kb.gmma_smem_desc(r_a, 16, 256, SwizzleLayout::Xor32B);
-        let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::Xor32B);
+        let a_desc = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor32B);
+        let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor32B);
         let d: Vec<RegF32> = (0..8).map(|_| kb.const_f32(0.0)).collect();
         kb.wgmma_fence();
-        kb.wgmma_ss_fp8_f32(&d, a_desc, b_desc, 16, a_e5m2, b_e5m2, false, false, false)
+        kb.wgmma_ss_fp8_f32(&d, a_desc, b_desc, a_e5m2, b_e5m2, false)
             .expect("wgmma fp8");
         kb.wgmma_commit_group();
         kb.wgmma_wait_group(0);
@@ -755,10 +755,10 @@ fn hopper_wgmma_bf16_f16_fp8_ss_rs_stmatrix_tma_s2g_e2e() {
         let a_ld_addr = kb.xor_b32(a_ld_lin, a_swz_b);
         let a_regs = kb.ldmatrix_x4_b16(a_ld_addr);
 
-        let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::Xor32B);
+        let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor32B);
         let d: Vec<RegF32> = (0..4).map(|_| kb.const_f32(0.0)).collect();
         kb.wgmma_fence();
-        kb.wgmma_rs_bf16_f32(&d, a_regs, b_desc, 8, false, false, false, false)
+        kb.wgmma_rs_bf16_f32(&d, a_regs, b_desc, false)
             .expect("wgmma rs bf16");
         kb.wgmma_commit_group();
         kb.wgmma_wait_group(0);
@@ -872,21 +872,21 @@ fn hopper_warp_specialized_two_warpgroup_setmaxnreg_mbarrier_ring_e2e() {
         |kb| {
             kb.setmaxnreg_inc(168);
             let d: Vec<RegF32> = (0..8).map(|_| kb.const_f32(0.0)).collect();
-            let a0_desc = kb.gmma_smem_desc(r_a0, 16, 256, SwizzleLayout::Xor32B);
-            let b0_desc = kb.gmma_smem_desc(r_b0, 16, 256, SwizzleLayout::Xor32B);
-            let a1_desc = kb.gmma_smem_desc(r_a1, 16, 256, SwizzleLayout::Xor32B);
-            let b1_desc = kb.gmma_smem_desc(r_b1, 16, 256, SwizzleLayout::Xor32B);
+            let a0_desc = kb.gmma_smem_desc(r_a0, SwizzleLayout::Xor32B);
+            let b0_desc = kb.gmma_smem_desc(r_b0, SwizzleLayout::Xor32B);
+            let a1_desc = kb.gmma_smem_desc(r_a1, SwizzleLayout::Xor32B);
+            let b1_desc = kb.gmma_smem_desc(r_b1, SwizzleLayout::Xor32B);
 
             mb0.wait_parity(kb, 0);
             kb.wgmma_fence();
-            kb.wgmma_ss_bf16_f32(&d, a0_desc, b0_desc, 16, false, false, false, false, false)
+            kb.wgmma_ss_bf16_f32(&d, a0_desc, b0_desc, false)
                 .expect("wgmma stage 0");
             kb.wgmma_commit_group();
             kb.wgmma_wait_group(0);
 
             mb1.wait_parity(kb, 0);
             kb.wgmma_fence();
-            kb.wgmma_ss_bf16_f32(&d, a1_desc, b1_desc, 16, true, false, false, false, false)
+            kb.wgmma_ss_bf16_f32(&d, a1_desc, b1_desc, true)
                 .expect("wgmma stage 1");
             kb.wgmma_commit_group();
             kb.wgmma_wait_group(0);
@@ -1000,11 +1000,11 @@ fn hopper_cluster_multicast_tma_wgmma_e2e() {
     mba.wait_parity(&mut kb, 0);
     mbb.wait_parity(&mut kb, 0);
 
-    let a_desc = kb.gmma_smem_desc(r_a, 16, 256, SwizzleLayout::Xor32B);
-    let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::Xor32B);
+    let a_desc = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor32B);
+    let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor32B);
     let d: Vec<RegF32> = (0..8).map(|_| kb.const_f32(0.0)).collect();
     kb.wgmma_fence();
-    kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, 16, false, false, false, false, false)
+    kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, false)
         .expect("wgmma multicast");
     kb.wgmma_commit_group();
     kb.wgmma_wait_group(0);
@@ -1327,6 +1327,8 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
                 },
             ],
             tensor_maps: Vec::new(),
+            warpgroup_id_var: Some(0),
+            warp_id_var: Some(1),
         };
     let elect_guard = || LinearCmp {
         lhs: LinearExpr::single_var(10, VarScope::ThreadLocal),
@@ -1408,6 +1410,7 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
                                 region_id: 1,
                                 byte_offset: LinearExpr::constant(0),
                                 span_bytes: 8,
+                                expected_arrivals: 1,
                             },
                         },
                         CoreStmt::Inst {
@@ -1523,13 +1526,13 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
             tmap_b.load_g2s(kb, r_b, &[c0, c0], &mbar).expect("b");
         });
         mbar.wait_parity(&mut kb, 0);
-        let a_desc = kb.gmma_smem_desc(r_a, 16, 256, SwizzleLayout::Xor32B);
-        let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::Xor32B);
+        let a_desc = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor32B);
+        let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor32B);
         let d: Vec<RegF32> = (0..8).map(|_| kb.const_f32(0.0)).collect();
         if include_fence {
             kb.wgmma_fence();
         }
-        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, 16, false, false, false, false, false)
+        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, false)
             .expect("wgmma");
         kb.wgmma_commit_group();
         if include_wait {
@@ -1603,6 +1606,7 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
                                 region_id: 1,
                                 byte_offset: LinearExpr::constant(0),
                                 span_bytes: 8,
+                                expected_arrivals: 1,
                             },
                         },
                         CoreStmt::Inst {
@@ -1703,11 +1707,11 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
             tmap_b.load_g2s(kb, r_b, &[c0, c0], &mbar).expect("b");
         });
         mbar.wait_parity(&mut kb, 0);
-        let a_desc = kb.gmma_smem_desc(r_a, 16, 256, SwizzleLayout::Xor32B);
-        let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::Xor32B);
+        let a_desc = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor32B);
+        let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor32B);
         let d: Vec<RegF32> = (0..8).map(|_| kb.const_f32(0.0)).collect();
         kb.wgmma_fence();
-        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, 16, false, false, false, false, false)
+        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, false)
             .expect("wgmma");
         kb.wgmma_commit_group();
         kb.wgmma_wait_group(0);
@@ -1897,17 +1901,23 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
             tmap_b.load_g2s(kb, r_b, &[c0, c0], &mbar).expect("tma b");
         });
         mbar.wait_parity(&mut kb, 0);
-        let a_desc = kb.gmma_smem_desc(r_a, 16, 256, SwizzleLayout::Xor32B);
-        let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::NoSwizzle);
+        let a_desc = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor32B);
+        let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor32B);
         let d: Vec<RegF32> = (0..4).map(|_| kb.const_f32(0.0)).collect();
         kb.wgmma_fence();
-        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, 8, false, false, false, false, false)
+        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, false)
             .expect("wgmma");
         kb.wgmma_commit_group();
         kb.wgmma_wait_group(0);
         let coords = MmaLaneCoords::from_lane(&mut kb, lane);
         store_wgmma_f32_tile(&mut kb, c_ptr, c0, wid, coords, &d, 8);
-        let (ptx_bad, static_smem) = kb.finish();
+        let (ptx_orig, static_smem) = kb.finish();
+        // Patch ONLY `b_desc`'s 2-bit `layout_type` from `Xor32B` (`3`) to raw PTX `NoSwizzle` (`0`)
+        // to test raw untrusted PTX rejection now that `SwizzleLayout::NoSwizzle` is unrepresentable in the DSL.
+        let (head, tail) = ptx_orig
+            .rsplit_once("0xc000001000010000")
+            .expect("b_desc Xor32B literal");
+        let ptx_bad = format!("{head}0x0000001000010000{tail}");
 
         let spec = matmul_spec(
             "noswizzle_flat_reject",

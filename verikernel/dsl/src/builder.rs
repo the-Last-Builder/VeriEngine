@@ -13,8 +13,8 @@ enum ParamType {
 }
 
 /// Handle to a 128-byte `.param .align 64 .b8 <name>[128]` tensor-map descriptor parameter,
-/// materialized into a 64-bit generic pointer register (`mov.u64 %rd, <name>`) as required by
-/// `ptxas -arch=sm_120a` `cp.async.bulk.tensor`.
+/// materialized into a 64-bit generic pointer register (`cvta.param.u64 %rd, <name>`) as required by
+/// Hopper (`sm_90a`) and Blackwell (`sm_120a`) `cp.async.bulk.tensor`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TensorMapHandle {
     name: String,
@@ -800,15 +800,11 @@ impl KernelBuilder {
         ));
     }
 
-    /// Encodes a 64-bit Hopper GMMA shared-memory matrix descriptor from CTA shared address `smem_addr`,
-    /// leading/stride byte offsets `lbo_bytes`/`sbo_bytes`, and `swizzle`.
-    pub fn gmma_smem_desc(
-        &mut self,
-        smem_addr: Reg32,
-        lbo_bytes: u32,
-        sbo_bytes: u32,
-        swizzle: SwizzleLayout,
-    ) -> Reg64 {
+    /// Encodes a 64-bit Hopper GMMA shared-memory matrix descriptor from CTA shared address `smem_addr`
+    /// and `swizzle` (using canonical `lbo_bytes = 16` and `sbo_bytes = 8 * swizzle.row_bytes()`).
+    pub fn gmma_smem_desc(&mut self, smem_addr: Reg32, swizzle: SwizzleLayout) -> Reg64 {
+        let lbo_bytes = 16u32;
+        let sbo_bytes = 8u32 * swizzle.row_bytes();
         let sh = self.shr_u32_imm(smem_addr, 4);
         let lo = self.and_b32_imm(sh, 0x3fff);
         let rd_lo = self.alloc_rd();
@@ -841,145 +837,192 @@ impl KernelBuilder {
         self.emit_raw(format!("wgmma.wait_group.sync.aligned {max_pending};"));
     }
 
-    fn format_f32_tuple(d: &[RegF32], n: u32) -> Result<String, &'static str> {
+    fn format_wgmma_f32_tuple(d: &[RegF32]) -> Result<(u32, String), &'static str> {
+        let n_usize = d
+            .len()
+            .checked_mul(2)
+            .ok_or("wgmma f32 accumulator slice length overflows N")?;
+        let n = u32::try_from(n_usize)
+            .map_err(|_| "wgmma N dimension must be a multiple of 8 in 8..=256")?;
         if !(8..=256).contains(&n) || !n.is_multiple_of(8) {
-            return Err("wgmma N dimension must be a multiple of 8 in 8..=256");
+            return Err(
+                "wgmma f32 accumulator slice length must equal N / 2 with N a multiple of 8 in 8..=256",
+            );
         }
-        let expected = (n / 2) as usize;
-        if d.len() != expected {
-            return Err("wgmma f32 accumulator slice length must equal N / 2");
-        }
-        Ok(d.iter()
+        let d_list = d
+            .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
-            .join(", "))
+            .join(", ");
+        Ok((n, d_list))
     }
 
-    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with shared A and B descriptors.
-    #[allow(clippy::too_many_arguments)]
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with shared A and B descriptors (`n = d.len() * 2`).
     pub fn wgmma_ss_bf16_f32(
         &mut self,
         d: &[RegF32],
         a_desc: Reg64,
         b_desc: Reg64,
-        n: u32,
         scale_d: bool,
-        neg_a: bool,
-        neg_b: bool,
+    ) -> Result<(), &'static str> {
+        self.wgmma_ss_bf16_f32_trans(d, a_desc, b_desc, scale_d, false, false)
+    }
+
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with explicit A/B transpose flags (`n = d.len() * 2`).
+    pub fn wgmma_ss_bf16_f32_trans(
+        &mut self,
+        d: &[RegF32],
+        a_desc: Reg64,
+        b_desc: Reg64,
+        scale_d: bool,
         trans_a: bool,
         trans_b: bool,
     ) -> Result<(), &'static str> {
-        let d_list = Self::format_f32_tuple(d, n)?;
+        let (n, d_list) = Self::format_wgmma_f32_tuple(d)?;
         let sd = u32::from(scale_d);
-        let sa = if neg_a { -1 } else { 1 };
-        let sb = if neg_b { -1 } else { 1 };
         let ta = u32::from(trans_a);
         let tb = u32::from(trans_b);
         self.emit_raw(format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16 {{{d_list}}}, {a_desc}, {b_desc}, {sd}, {sa}, {sb}, {ta}, {tb};"
+            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16 {{{d_list}}}, {a_desc}, {b_desc}, {sd}, 1, 1, {ta}, {tb};"
         ));
         Ok(())
     }
 
-    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with register A fragment and shared B descriptor.
-    #[allow(clippy::too_many_arguments)]
+    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with register A fragment and K-major shared B descriptor (`n = d.len() * 2`).
     pub fn wgmma_rs_bf16_f32(
         &mut self,
         d: &[RegF32],
         a_regs: [Reg32; 4],
         b_desc: Reg64,
-        n: u32,
         scale_d: bool,
-        neg_a: bool,
-        neg_b: bool,
-        trans_b: bool,
     ) -> Result<(), &'static str> {
-        let d_list = Self::format_f32_tuple(d, n)?;
+        let (n, d_list) = Self::format_wgmma_f32_tuple(d)?;
         let sd = u32::from(scale_d);
-        let sa = if neg_a { -1 } else { 1 };
-        let sb = if neg_b { -1 } else { 1 };
-        let tb = u32::from(trans_b);
         self.emit_raw(format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16 {{{d_list}}}, {{{}, {}, {}, {}}}, {b_desc}, {sd}, {sa}, {sb}, {tb};",
+            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16 {{{d_list}}}, {{{}, {}, {}, {}}}, {b_desc}, {sd}, 1, 1, 0;",
             a_regs[0], a_regs[1], a_regs[2], a_regs[3]
         ));
         Ok(())
     }
 
-    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with shared A and B descriptors.
-    #[allow(clippy::too_many_arguments)]
+    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with register A fragment and transposed (MN-major) shared B descriptor (`n = d.len() * 2`).
+    pub fn wgmma_rs_bf16_f32_trans_b(
+        &mut self,
+        d: &[RegF32],
+        a_regs: [Reg32; 4],
+        b_desc: Reg64,
+        scale_d: bool,
+    ) -> Result<(), &'static str> {
+        let (n, d_list) = Self::format_wgmma_f32_tuple(d)?;
+        let sd = u32::from(scale_d);
+        self.emit_raw(format!(
+            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16 {{{d_list}}}, {{{}, {}, {}, {}}}, {b_desc}, {sd}, 1, 1, 1;",
+            a_regs[0], a_regs[1], a_regs[2], a_regs[3]
+        ));
+        Ok(())
+    }
+
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with shared A and B descriptors (`n = d.len() * 2`).
     pub fn wgmma_ss_f16_f32(
         &mut self,
         d: &[RegF32],
         a_desc: Reg64,
         b_desc: Reg64,
-        n: u32,
         scale_d: bool,
-        neg_a: bool,
-        neg_b: bool,
+    ) -> Result<(), &'static str> {
+        self.wgmma_ss_f16_f32_trans(d, a_desc, b_desc, scale_d, false, false)
+    }
+
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with explicit A/B transpose flags (`n = d.len() * 2`).
+    pub fn wgmma_ss_f16_f32_trans(
+        &mut self,
+        d: &[RegF32],
+        a_desc: Reg64,
+        b_desc: Reg64,
+        scale_d: bool,
         trans_a: bool,
         trans_b: bool,
     ) -> Result<(), &'static str> {
-        let d_list = Self::format_f32_tuple(d, n)?;
+        let (n, d_list) = Self::format_wgmma_f32_tuple(d)?;
         let sd = u32::from(scale_d);
-        let sa = if neg_a { -1 } else { 1 };
-        let sb = if neg_b { -1 } else { 1 };
         let ta = u32::from(trans_a);
         let tb = u32::from(trans_b);
         self.emit_raw(format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16 {{{d_list}}}, {a_desc}, {b_desc}, {sd}, {sa}, {sb}, {ta}, {tb};"
+            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16 {{{d_list}}}, {a_desc}, {b_desc}, {sd}, 1, 1, {ta}, {tb};"
         ));
         Ok(())
     }
 
-    /// Issues Hopper SS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with shared A and B descriptors.
-    #[allow(clippy::too_many_arguments)]
+    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with register A fragment and K-major shared B descriptor (`n = d.len() * 2`).
+    pub fn wgmma_rs_f16_f32(
+        &mut self,
+        d: &[RegF32],
+        a_regs: [Reg32; 4],
+        b_desc: Reg64,
+        scale_d: bool,
+    ) -> Result<(), &'static str> {
+        let (n, d_list) = Self::format_wgmma_f32_tuple(d)?;
+        let sd = u32::from(scale_d);
+        self.emit_raw(format!(
+            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16 {{{d_list}}}, {{{}, {}, {}, {}}}, {b_desc}, {sd}, 1, 1, 0;",
+            a_regs[0], a_regs[1], a_regs[2], a_regs[3]
+        ));
+        Ok(())
+    }
+
+    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with register A fragment and transposed (MN-major) shared B descriptor (`n = d.len() * 2`).
+    pub fn wgmma_rs_f16_f32_trans_b(
+        &mut self,
+        d: &[RegF32],
+        a_regs: [Reg32; 4],
+        b_desc: Reg64,
+        scale_d: bool,
+    ) -> Result<(), &'static str> {
+        let (n, d_list) = Self::format_wgmma_f32_tuple(d)?;
+        let sd = u32::from(scale_d);
+        self.emit_raw(format!(
+            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16 {{{d_list}}}, {{{}, {}, {}, {}}}, {b_desc}, {sd}, 1, 1, 1;",
+            a_regs[0], a_regs[1], a_regs[2], a_regs[3]
+        ));
+        Ok(())
+    }
+
+    /// Issues Hopper SS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with shared A and B descriptors (`n = d.len() * 2`).
     pub fn wgmma_ss_fp8_f32(
         &mut self,
         d: &[RegF32],
         a_desc: Reg64,
         b_desc: Reg64,
-        n: u32,
         a_is_e5m2: bool,
         b_is_e5m2: bool,
         scale_d: bool,
-        neg_a: bool,
-        neg_b: bool,
     ) -> Result<(), &'static str> {
-        let d_list = Self::format_f32_tuple(d, n)?;
+        let (n, d_list) = Self::format_wgmma_f32_tuple(d)?;
         let a_ty = if a_is_e5m2 { "e5m2" } else { "e4m3" };
         let b_ty = if b_is_e5m2 { "e5m2" } else { "e4m3" };
         let sd = u32::from(scale_d);
-        let sa = if neg_a { -1 } else { 1 };
-        let sb = if neg_b { -1 } else { 1 };
         self.emit_raw(format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{a_ty}.{b_ty} {{{d_list}}}, {a_desc}, {b_desc}, {sd}, {sa}, {sb};"
+            "wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{a_ty}.{b_ty} {{{d_list}}}, {a_desc}, {b_desc}, {sd}, 1, 1;"
         ));
         Ok(())
     }
 
-    /// Issues Hopper RS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with register A fragment and shared B descriptor.
-    #[allow(clippy::too_many_arguments)]
+    /// Issues Hopper RS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with register A fragment and shared B descriptor (`n = d.len() * 2`).
     pub fn wgmma_rs_fp8_f32(
         &mut self,
         d: &[RegF32],
         a_regs: [Reg32; 4],
         b_desc: Reg64,
-        n: u32,
         a_is_e5m2: bool,
         b_is_e5m2: bool,
         scale_d: bool,
-        neg_a: bool,
-        neg_b: bool,
     ) -> Result<(), &'static str> {
-        let d_list = Self::format_f32_tuple(d, n)?;
+        let (n, d_list) = Self::format_wgmma_f32_tuple(d)?;
         let a_ty = if a_is_e5m2 { "e5m2" } else { "e4m3" };
         let b_ty = if b_is_e5m2 { "e5m2" } else { "e4m3" };
         let sd = u32::from(scale_d);
-        let sa = if neg_a { -1 } else { 1 };
-        let sb = if neg_b { -1 } else { 1 };
         self.emit_raw(format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{a_ty}.{b_ty} {{{d_list}}}, {{{}, {}, {}, {}}}, {b_desc}, {sd}, {sa}, {sb};",
+            "wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{a_ty}.{b_ty} {{{d_list}}}, {{{}, {}, {}, {}}}, {b_desc}, {sd}, 1, 1;",
             a_regs[0], a_regs[1], a_regs[2], a_regs[3]
         ));
         Ok(())

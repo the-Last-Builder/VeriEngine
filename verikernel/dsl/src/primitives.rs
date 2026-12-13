@@ -7,8 +7,6 @@ use crate::builder::{
 /// Bank-conflict-free shared-memory XOR swizzle geometries and GMMA descriptor layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwizzleLayout {
-    /// Linear (unswizzled) shared-memory layout with 16-byte minimum alignment.
-    NoSwizzle,
     /// 32-byte row pitch with 2-row XOR swizzle period (`(row & 1) << 4`).
     Xor32B,
     /// 64-byte row pitch with 4-row XOR swizzle period (`(row & 3) << 4`).
@@ -21,7 +19,6 @@ impl SwizzleLayout {
     /// Returns the row stride in bytes for this swizzle layout.
     pub const fn row_bytes(self) -> u32 {
         match self {
-            Self::NoSwizzle => 16,
             Self::Xor32B => 32,
             Self::Xor64B => 64,
             Self::Xor128B => 128,
@@ -31,7 +28,6 @@ impl SwizzleLayout {
     /// Returns the row-index bitmask used to compute the 16-byte XOR bank offset.
     pub const fn row_mask(self) -> u32 {
         match self {
-            Self::NoSwizzle => 0,
             Self::Xor32B => 1,
             Self::Xor64B => 3,
             Self::Xor128B => 7,
@@ -41,7 +37,6 @@ impl SwizzleLayout {
     /// Returns the minimum required shared-memory alignment matching the swizzle period.
     pub const fn align(self) -> SmemAlign {
         match self {
-            Self::NoSwizzle => SmemAlign::B16,
             Self::Xor32B => SmemAlign::B32,
             Self::Xor64B => SmemAlign::B64,
             Self::Xor128B => SmemAlign::B128,
@@ -51,7 +46,6 @@ impl SwizzleLayout {
     /// Returns the 2-bit Hopper GMMA descriptor `layout_type` field (`bits[62..64]`).
     pub const fn gmma_layout_type(self) -> u64 {
         match self {
-            Self::NoSwizzle => 0,
             Self::Xor128B => 1,
             Self::Xor64B => 2,
             Self::Xor32B => 3,
@@ -86,9 +80,6 @@ impl SwizzledTile {
         let base = kb.smem_base(&self.region);
         let row_off = kb.mul_lo_u32_imm(row, self.layout.row_bytes());
         let lin_addr = kb.add_u32(base, row_off);
-        if self.layout.row_mask() == 0 {
-            return lin_addr;
-        }
         let masked = kb.and_b32_imm(row, self.layout.row_mask());
         let swiz = kb.shl_b32_imm(masked, 4);
         kb.xor_b32(lin_addr, swiz)

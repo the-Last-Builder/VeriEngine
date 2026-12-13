@@ -6,8 +6,8 @@ use super::{
     smem_span_from_offset, wrap_float_reg,
 };
 use crate::hw_numerics::{
-    Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, mma_step_error_for_arch,
-    mma_subnormal_anchor_abs_for_arch, sm90_wgmma_step_error, wgmma_subnormal_anchor_abs,
+    Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, mma_step_error, mma_subnormal_anchor_abs,
+    wgmma_step_error, wgmma_subnormal_anchor_abs,
 };
 use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst, WgmmaDescriptor};
 use crate::spec::SpecDType;
@@ -153,7 +153,7 @@ pub(in super::super) fn eval_mma_subnormal_abs(
     } else {
         Dy::ONE
     };
-    mma_subnormal_anchor_abs_for_arch(
+    mma_subnormal_anchor_abs(
         arch,
         kind,
         out_is_f16,
@@ -241,6 +241,92 @@ pub(in super::super) fn eval_wgmma_subnormal_abs(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_mma_accum_transfer(
+    inst: &PtxInst,
+    d_regs: &[&str],
+    dot_opt: Option<FloatInterval>,
+    c_ests: &[FloatInterval],
+    out_fmt: FloatFormat,
+    step_rel: Dy,
+    step_abs_eff: Dy,
+    st: &mut BlockState,
+) {
+    let mut new_vals = Vec::with_capacity(d_regs.len());
+    for idx in 0..d_regs.len() {
+        let reg_val = if let Some(dot) = &dot_opt {
+            let c_est = c_ests
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(FloatInterval::unknown);
+            let mut sum = eval_real_add_unrounded(dot, &c_est);
+            // Add hardware fixed-point truncation & rounding slack using PRE-cancellation magnitude
+            // (`|dot|_max + |c|_max`) plus subnormal anchor slack (`sub_abs`).
+            if let Some((lo, hi)) = sum.finite_range {
+                let dot_mag = dot
+                    .finite_range
+                    .map_or(Dy::ZERO, |(dl, dh)| range_abs_max(dl, dh));
+                let c_mag = c_est
+                    .finite_range
+                    .map_or(Dy::ZERO, |(cl, ch)| range_abs_max(cl, ch));
+                let pre_cancel_mag = dot_mag.add_up(c_mag).max(range_abs_max(lo, hi));
+                let slack = pre_cancel_mag.mul_up(step_rel).add_up(step_abs_eff);
+                sum.finite_range = Some((
+                    lo.sub_down(slack).cap_down(MAX_MANTISSA_BITS),
+                    hi.add_up(slack).cap_up(MAX_MANTISSA_BITS),
+                ));
+            }
+            let same_sign_terms = match (dot.err, c_est.err) {
+                (Some(de), Some(ce)) => {
+                    de.is_cancellation_free_sign_definite()
+                        && ce.is_cancellation_free_sign_definite()
+                        && ((de.ideal_lo >= Dy::ZERO && ce.ideal_lo >= Dy::ZERO)
+                            || (de.ideal_hi <= Dy::ZERO && ce.ideal_hi <= Dy::ZERO))
+                }
+                _ => false,
+            };
+            sum.err = sum
+                .err
+                .map(|se| err_mma_step(se, step_rel, step_abs_eff, same_sign_terms));
+            let out = sum.clamp_to_format_overflow(out_fmt, FloatRoundMode::Rn, false);
+            wrap_float_reg(out_fmt, out)
+        } else {
+            RegVal::Unknown
+        };
+        new_vals.push(reg_val);
+    }
+
+    let guard_inexact = inst
+        .guard
+        .as_ref()
+        .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
+
+    for (&r, mut val) in d_regs.iter().zip(new_vals) {
+        invalidate_stale_softmax_tags(&mut st.tags, r);
+        invalidate_stale_sq_lbs(&mut st.sq_sum_lbs, &mut st.rsqrt_sq_lbs, r);
+        if st.inexact_control {
+            val.clear_err();
+        }
+        if inst.guard.is_some() {
+            let prev = st.regs.get(r).cloned().unwrap_or(RegVal::Unknown);
+            let joined = RegVal::join(&prev, &val);
+            let mut final_val = if guard_inexact {
+                add_branch_flip_discrepancy(&prev, &val, joined)
+            } else {
+                joined
+            };
+            if st.inexact_control {
+                final_val.clear_err();
+            }
+            st.regs.insert(r.to_string(), final_val);
+        } else {
+            st.regs.insert(r.to_string(), val);
+        }
+        st.tags.remove(r);
+        st.int_ranges.remove(r);
+    }
+}
+
 pub(super) fn transfer_mma(inst: &PtxInst, st: &mut BlockState, ctx: &TransferCtx<'_>) {
     let Some(Operand::Tuple(d_ops)) = inst.operands.first() else {
         return;
@@ -292,83 +378,18 @@ pub(super) fn transfer_mma(inst: &PtxInst, st: &mut BlockState, ctx: &TransferCt
     } else {
         FloatFormat::F32
     };
-    let (step_rel, step_abs) = mma_step_error_for_arch(arch, kind, out_is_f16);
+    let (step_rel, step_abs) = mma_step_error(arch, kind, out_is_f16);
     let step_abs_eff = step_abs.add_up(sub_abs).cap_up(MAX_MANTISSA_BITS);
-
-    let mut new_vals = Vec::with_capacity(d_regs.len());
-    for idx in 0..d_regs.len() {
-        let reg_val = if let Some(dot) = &dot_opt {
-            let c_est = c_ests
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(FloatInterval::unknown);
-            let mut sum = eval_real_add_unrounded(dot, &c_est);
-            // Add hardware BFMA truncation & rounding slack using PRE-cancellation magnitude
-            // (`|dot|_max + |c|_max`) plus subnormal anchor slack (`sub_abs`).
-            if let Some((lo, hi)) = sum.finite_range {
-                let dot_mag = dot
-                    .finite_range
-                    .map_or(Dy::ZERO, |(dl, dh)| range_abs_max(dl, dh));
-                let c_mag = c_est
-                    .finite_range
-                    .map_or(Dy::ZERO, |(cl, ch)| range_abs_max(cl, ch));
-                let pre_cancel_mag = dot_mag.add_up(c_mag).max(range_abs_max(lo, hi));
-                let slack = pre_cancel_mag.mul_up(step_rel).add_up(step_abs_eff);
-                sum.finite_range = Some((
-                    lo.sub_down(slack).cap_down(MAX_MANTISSA_BITS),
-                    hi.add_up(slack).cap_up(MAX_MANTISSA_BITS),
-                ));
-            }
-            let same_sign_terms = match (dot.err, c_est.err) {
-                (Some(de), Some(ce)) => {
-                    de.is_cancellation_free_sign_definite()
-                        && ce.is_cancellation_free_sign_definite()
-                        && ((de.ideal_lo >= Dy::ZERO && ce.ideal_lo >= Dy::ZERO)
-                            || (de.ideal_hi <= Dy::ZERO && ce.ideal_hi <= Dy::ZERO))
-                }
-                _ => false,
-            };
-            sum.err = sum
-                .err
-                .map(|se| err_mma_step(se, step_rel, step_abs_eff, same_sign_terms));
-            // Exponent > emax overflows to +/-Inf on both `HMMA.F32` (RZ) and `HMMA.F16` (RNE).
-            let out = sum.clamp_to_format_overflow(out_fmt, FloatRoundMode::Rn, false);
-            wrap_float_reg(out_fmt, out)
-        } else {
-            RegVal::Unknown
-        };
-        new_vals.push(reg_val);
-    }
-
-    let guard_inexact = inst
-        .guard
-        .as_ref()
-        .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
-
-    for (&r, mut val) in d_regs.iter().zip(new_vals) {
-        invalidate_stale_softmax_tags(&mut st.tags, r);
-        invalidate_stale_sq_lbs(&mut st.sq_sum_lbs, &mut st.rsqrt_sq_lbs, r);
-        if st.inexact_control {
-            val.clear_err();
-        }
-        if inst.guard.is_some() {
-            let prev = st.regs.get(r).cloned().unwrap_or(RegVal::Unknown);
-            let joined = RegVal::join(&prev, &val);
-            let mut final_val = if guard_inexact {
-                add_branch_flip_discrepancy(&prev, &val, joined)
-            } else {
-                joined
-            };
-            if st.inexact_control {
-                final_val.clear_err();
-            }
-            st.regs.insert(r.to_string(), final_val);
-        } else {
-            st.regs.insert(r.to_string(), val);
-        }
-        st.tags.remove(r);
-        st.int_ranges.remove(r);
-    }
+    apply_mma_accum_transfer(
+        inst,
+        &d_regs,
+        dot_opt,
+        &c_ests,
+        out_fmt,
+        step_rel,
+        step_abs_eff,
+        st,
+    );
 }
 
 pub(super) fn transfer_wgmma(inst: &PtxInst, st: &mut BlockState, ctx: &TransferCtx<'_>) {
@@ -412,86 +433,31 @@ pub(super) fn transfer_wgmma(inst: &PtxInst, st: &mut BlockState, ctx: &Transfer
         Some(Operand::Reg(r)) => st.int_ranges.get(r) == Some(&IntRange { lo: 0, hi: 0 }),
         _ => false,
     };
-    let (step_rel, step_abs) = sm90_wgmma_step_error(desc.kind, out_is_f16);
-    let step_abs_eff = step_abs.add_up(sub_abs).cap_up(MAX_MANTISSA_BITS);
-
-    let mut new_vals = Vec::with_capacity(d_regs.len());
-    for (idx, d_op) in d_ops.iter().enumerate() {
-        if idx >= d_regs.len() {
-            break;
-        }
-        let reg_val = if let Some(dot) = &dot_opt {
-            let c_est = if scale_d_zero {
+    let c_ests: Vec<FloatInterval> = d_ops
+        .iter()
+        .take(d_regs.len())
+        .map(|d_op| {
+            if scale_d_zero {
                 FloatInterval::finite_interval(Dy::ZERO, Dy::ZERO)
             } else if out_is_f16 {
                 eval_f16_mma_accum_operand(d_op, st, basis)
             } else {
                 eval_float_operand(d_op, FloatFormat::F32, st, basis)
-            };
-            let mut sum = eval_real_add_unrounded(dot, &c_est);
-            if let Some((lo, hi)) = sum.finite_range {
-                let dot_mag = dot
-                    .finite_range
-                    .map_or(Dy::ZERO, |(dl, dh)| range_abs_max(dl, dh));
-                let c_mag = c_est
-                    .finite_range
-                    .map_or(Dy::ZERO, |(cl, ch)| range_abs_max(cl, ch));
-                let pre_cancel_mag = dot_mag.add_up(c_mag).max(range_abs_max(lo, hi));
-                let slack = pre_cancel_mag.mul_up(step_rel).add_up(step_abs_eff);
-                sum.finite_range = Some((
-                    lo.sub_down(slack).cap_down(MAX_MANTISSA_BITS),
-                    hi.add_up(slack).cap_up(MAX_MANTISSA_BITS),
-                ));
             }
-            let same_sign_terms = match (dot.err, c_est.err) {
-                (Some(de), Some(ce)) => {
-                    de.is_cancellation_free_sign_definite()
-                        && ce.is_cancellation_free_sign_definite()
-                        && ((de.ideal_lo >= Dy::ZERO && ce.ideal_lo >= Dy::ZERO)
-                            || (de.ideal_hi <= Dy::ZERO && ce.ideal_hi <= Dy::ZERO))
-                }
-                _ => false,
-            };
-            sum.err = sum
-                .err
-                .map(|se| err_mma_step(se, step_rel, step_abs_eff, same_sign_terms));
-            let out = sum.clamp_to_format_overflow(out_fmt, FloatRoundMode::Rn, false);
-            wrap_float_reg(out_fmt, out)
-        } else {
-            RegVal::Unknown
-        };
-        new_vals.push(reg_val);
-    }
-
-    let guard_inexact = inst
-        .guard
-        .as_ref()
-        .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
-
-    for (&r, mut val) in d_regs.iter().zip(new_vals) {
-        invalidate_stale_softmax_tags(&mut st.tags, r);
-        invalidate_stale_sq_lbs(&mut st.sq_sum_lbs, &mut st.rsqrt_sq_lbs, r);
-        if st.inexact_control {
-            val.clear_err();
-        }
-        if inst.guard.is_some() {
-            let prev = st.regs.get(r).cloned().unwrap_or(RegVal::Unknown);
-            let joined = RegVal::join(&prev, &val);
-            let mut final_val = if guard_inexact {
-                add_branch_flip_discrepancy(&prev, &val, joined)
-            } else {
-                joined
-            };
-            if st.inexact_control {
-                final_val.clear_err();
-            }
-            st.regs.insert(r.to_string(), final_val);
-        } else {
-            st.regs.insert(r.to_string(), val);
-        }
-        st.tags.remove(r);
-        st.int_ranges.remove(r);
-    }
+        })
+        .collect();
+    let (step_rel, step_abs) = wgmma_step_error(desc.kind, out_is_f16);
+    let step_abs_eff = step_abs.add_up(sub_abs).cap_up(MAX_MANTISSA_BITS);
+    apply_mma_accum_transfer(
+        inst,
+        &d_regs,
+        dot_opt,
+        &c_ests,
+        out_fmt,
+        step_rel,
+        step_abs_eff,
+        st,
+    );
 }
 
 fn eval_f16_mma_accum_operand(

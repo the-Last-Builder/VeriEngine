@@ -262,7 +262,6 @@ mod tests {
 
     #[test]
     fn hopper_wgmma_multicast_named_bar_and_e5m2_emit_canonical_ptx() {
-        assert_eq!(SwizzleLayout::NoSwizzle.gmma_layout_type(), 0);
         assert_eq!(SwizzleLayout::Xor128B.gmma_layout_type(), 1);
         assert_eq!(SwizzleLayout::Xor64B.gmma_layout_type(), 2);
         assert_eq!(SwizzleLayout::Xor32B.gmma_layout_type(), 3);
@@ -296,8 +295,8 @@ mod tests {
         kb.bar_arrive_named(1, 128);
         kb.bar_sync_named(1, 128);
 
-        let a_desc = kb.gmma_smem_desc(r_a, 16, 1024, SwizzleLayout::Xor128B);
-        let b_desc = kb.gmma_smem_desc(r_b, 16, 1024, SwizzleLayout::Xor64B);
+        let a_desc = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor128B);
+        let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor64B);
         let a_desc_next = kb.gmma_desc_add_byte_offset(a_desc, 32);
 
         let d = [
@@ -307,26 +306,26 @@ mod tests {
             kb.const_f32(0.0),
         ];
         kb.wgmma_fence();
-        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, 8, false, false, false, false, false)
+        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, false)
             .expect("wgmma ss bf16");
-        kb.wgmma_rs_bf16_f32(&d, [c0, c0, c0, c0], b_desc, 8, true, false, false, false)
+        kb.wgmma_ss_bf16_f32_trans(&d, a_desc, b_desc, true, false, true)
+            .expect("wgmma ss bf16 trans");
+        kb.wgmma_rs_bf16_f32(&d, [c0, c0, c0, c0], b_desc, true)
             .expect("wgmma rs bf16");
-        kb.wgmma_ss_f16_f32(&d, a_desc_next, b_desc, 8, true, false, false, false, false)
+        kb.wgmma_rs_bf16_f32_trans_b(&d, [c0, c0, c0, c0], b_desc, true)
+            .expect("wgmma rs bf16 trans b");
+        kb.wgmma_ss_f16_f32(&d, a_desc_next, b_desc, true)
             .expect("wgmma ss f16");
-        kb.wgmma_ss_fp8_f32(&d, a_desc, b_desc, 8, true, false, true, false, false)
+        kb.wgmma_ss_f16_f32_trans(&d, a_desc_next, b_desc, true, true, false)
+            .expect("wgmma ss f16 trans");
+        kb.wgmma_rs_f16_f32(&d, [c0, c0, c0, c0], b_desc, true)
+            .expect("wgmma rs f16");
+        kb.wgmma_rs_f16_f32_trans_b(&d, [c0, c0, c0, c0], b_desc, true)
+            .expect("wgmma rs f16 trans b");
+        kb.wgmma_ss_fp8_f32(&d, a_desc, b_desc, true, false, true)
             .expect("wgmma ss fp8");
-        kb.wgmma_rs_fp8_f32(
-            &d,
-            [c0, c0, c0, c0],
-            b_desc,
-            8,
-            false,
-            true,
-            true,
-            false,
-            false,
-        )
-        .expect("wgmma rs fp8");
+        kb.wgmma_rs_fp8_f32(&d, [c0, c0, c0, c0], b_desc, false, true, true)
+            .expect("wgmma rs fp8");
         kb.wgmma_commit_group();
         kb.wgmma_wait_group(0);
 

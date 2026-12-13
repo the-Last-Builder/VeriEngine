@@ -1170,6 +1170,10 @@ pub struct LaunchContract {
     pub entry_params: Vec<EntryParamContract>,
     pub shared_regions: Vec<SharedRegionContract>,
     pub tensor_maps: Vec<TensorMapContract>,
+    /// Canonical `WarpgroupUniform` CTA warpgroup index (`0 .. block_threads / 128`) variable ID, if bound.
+    pub warpgroup_id_var: Option<u32>,
+    /// Canonical `WarpUniform` CTA warp index (`0 .. block_threads / 32`) variable ID, if bound.
+    pub warp_id_var: Option<u32>,
 }
 
 /// Global operand span for TMA linear (`cp.async.bulk`) or tiled (`cp.async.bulk.tensor`) transfers.
@@ -1269,7 +1273,13 @@ pub enum CoreInst {
     SetMaxNReg { regs: u32, is_inc: bool },
     ClusterBarrierArrive,
     ClusterBarrierWait,
-    MbarrierInit { mb_id: u32, region_id: u32, byte_offset: LinearExpr, span_bytes: u32 },
+    MbarrierInit {
+        mb_id: u32,
+        region_id: u32,
+        byte_offset: LinearExpr,
+        span_bytes: u32,
+        expected_arrivals: u32,
+    },
     MbarrierInitFence,
     MbarrierArrive { mb_id: u32, count: u32 },
     MbarrierArriveExpectTx { mb_id: u32, tx_bytes: u32 },

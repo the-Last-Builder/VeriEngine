@@ -2,7 +2,7 @@
 // Regenerate via `python3 verikernel/scripts/gen_dsl_api.py write`.
 // Verified byte-for-byte in CI by `verikernel/scripts/audit-tcb.sh` against `rustdoc` JSON.
 //
-// Zero-dependency pure-`std` authoring eDSL for NVIDIA Blackwell (`sm_120a`) canonical PTX.
+// Zero-dependency pure-`std` authoring eDSL for NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120a`) canonical PTX.
 // Every exported type, field, variant, trait summary, and method signature is extracted
 // directly from `rustdoc` JSON with all implementation bodies stripped.
 
@@ -141,9 +141,9 @@ impl KernelBuilder {
     pub fn stmatrix_x2_b16(&mut self, smem_addr: Reg32, regs: [Reg32; 2], trans: bool);
     /// Stores four `m8n8` `b16` matrices from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x4[.trans].shared.b16`).
     pub fn stmatrix_x4_b16(&mut self, smem_addr: Reg32, regs: [Reg32; 4], trans: bool);
-    /// Encodes a 64-bit Hopper GMMA shared-memory matrix descriptor from CTA shared address `smem_addr`,
-    /// leading/stride byte offsets `lbo_bytes`/`sbo_bytes`, and `swizzle`.
-    pub fn gmma_smem_desc(&mut self, smem_addr: Reg32, lbo_bytes: u32, sbo_bytes: u32, swizzle: SwizzleLayout) -> Reg64;
+    /// Encodes a 64-bit Hopper GMMA shared-memory matrix descriptor from CTA shared address `smem_addr`
+    /// and `swizzle` (using canonical `lbo_bytes = 16` and `sbo_bytes = 8 * swizzle.row_bytes()`).
+    pub fn gmma_smem_desc(&mut self, smem_addr: Reg32, swizzle: SwizzleLayout) -> Reg64;
     /// Advances a 64-bit Hopper GMMA shared-memory descriptor by `byte_delta` bytes (`byte_delta >> 4` descriptor units).
     pub fn gmma_desc_add_byte_offset(&mut self, desc: Reg64, byte_delta: u32) -> Reg64;
     /// Enforces warpgroup register-to-async-MMA ordering (`wgmma.fence.sync.aligned`).
@@ -152,16 +152,26 @@ impl KernelBuilder {
     pub fn wgmma_commit_group(&mut self);
     /// Waits until at most `max_pending` committed `wgmma` groups remain in flight (`wgmma.wait_group.sync.aligned`).
     pub fn wgmma_wait_group(&mut self, max_pending: u32);
-    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with shared A and B descriptors.
-    pub fn wgmma_ss_bf16_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, n: u32, scale_d: bool, neg_a: bool, neg_b: bool, trans_a: bool, trans_b: bool) -> Result<(), &'static str>;
-    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with register A fragment and shared B descriptor.
-    pub fn wgmma_rs_bf16_f32(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, n: u32, scale_d: bool, neg_a: bool, neg_b: bool, trans_b: bool) -> Result<(), &'static str>;
-    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with shared A and B descriptors.
-    pub fn wgmma_ss_f16_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, n: u32, scale_d: bool, neg_a: bool, neg_b: bool, trans_a: bool, trans_b: bool) -> Result<(), &'static str>;
-    /// Issues Hopper SS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with shared A and B descriptors.
-    pub fn wgmma_ss_fp8_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, n: u32, a_is_e5m2: bool, b_is_e5m2: bool, scale_d: bool, neg_a: bool, neg_b: bool) -> Result<(), &'static str>;
-    /// Issues Hopper RS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with register A fragment and shared B descriptor.
-    pub fn wgmma_rs_fp8_f32(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, n: u32, a_is_e5m2: bool, b_is_e5m2: bool, scale_d: bool, neg_a: bool, neg_b: bool) -> Result<(), &'static str>;
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with shared A and B descriptors (`n = d.len() * 2`).
+    pub fn wgmma_ss_bf16_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with explicit A/B transpose flags (`n = d.len() * 2`).
+    pub fn wgmma_ss_bf16_f32_trans(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, scale_d: bool, trans_a: bool, trans_b: bool) -> Result<(), &'static str>;
+    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with register A fragment and K-major shared B descriptor (`n = d.len() * 2`).
+    pub fn wgmma_rs_bf16_f32(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
+    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with register A fragment and transposed (MN-major) shared B descriptor (`n = d.len() * 2`).
+    pub fn wgmma_rs_bf16_f32_trans_b(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with shared A and B descriptors (`n = d.len() * 2`).
+    pub fn wgmma_ss_f16_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with explicit A/B transpose flags (`n = d.len() * 2`).
+    pub fn wgmma_ss_f16_f32_trans(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, scale_d: bool, trans_a: bool, trans_b: bool) -> Result<(), &'static str>;
+    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with register A fragment and K-major shared B descriptor (`n = d.len() * 2`).
+    pub fn wgmma_rs_f16_f32(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
+    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with register A fragment and transposed (MN-major) shared B descriptor (`n = d.len() * 2`).
+    pub fn wgmma_rs_f16_f32_trans_b(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, scale_d: bool) -> Result<(), &'static str>;
+    /// Issues Hopper SS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with shared A and B descriptors (`n = d.len() * 2`).
+    pub fn wgmma_ss_fp8_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, a_is_e5m2: bool, b_is_e5m2: bool, scale_d: bool) -> Result<(), &'static str>;
+    /// Issues Hopper RS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with register A fragment and shared B descriptor (`n = d.len() * 2`).
+    pub fn wgmma_rs_fp8_f32(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, a_is_e5m2: bool, b_is_e5m2: bool, scale_d: bool) -> Result<(), &'static str>;
     /// Loads two `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x2.shared.b16`).
     pub fn ldmatrix_x2_b16(&mut self, smem_addr: Reg32) -> [Reg32; 2];
     /// Loads two transposed `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16`).
@@ -306,8 +316,8 @@ impl SmemSlice {
 }
 
 /// Handle to a 128-byte `.param .align 64 .b8 <name>[128]` tensor-map descriptor parameter,
-/// materialized into a 64-bit generic pointer register (`mov.u64 %rd, <name>`) as required by
-/// `ptxas -arch=sm_120a` `cp.async.bulk.tensor`.
+/// materialized into a 64-bit generic pointer register (`cvta.param.u64 %rd, <name>`) as required by
+/// Hopper (`sm_90a`) and Blackwell (`sm_120a`) `cp.async.bulk.tensor`.
 // traits: Clone, Debug, Display, Eq, PartialEq, Send, Sync
 pub struct TensorMapHandle { /* opaque */ }
 impl TensorMapHandle {
@@ -380,8 +390,6 @@ impl SwizzledTile {
 /// Bank-conflict-free shared-memory XOR swizzle geometries and GMMA descriptor layouts.
 // traits: Clone, Copy, Debug, Eq, PartialEq, Send, Sync
 pub enum SwizzleLayout {
-    /// Linear (unswizzled) shared-memory layout with 16-byte minimum alignment.
-    NoSwizzle,
     /// 32-byte row pitch with 2-row XOR swizzle period (`(row & 1) << 4`).
     Xor32B,
     /// 64-byte row pitch with 4-row XOR swizzle period (`(row & 3) << 4`).

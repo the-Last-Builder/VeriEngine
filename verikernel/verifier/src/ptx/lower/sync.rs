@@ -561,14 +561,14 @@ impl<'a> LowerCtx<'a> {
                 .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
                 .and_then(|(e, _)| expr_as_const(&e));
             let max_cnt = i64::from(self.launch.block_threads().max(1));
-            if !arrive_cnt.is_some_and(|c| c >= 1 && c <= max_cnt) {
+            let Some(cnt) = arrive_cnt.filter(|&c| c >= 1 && c <= max_cnt) else {
                 return Err(LowerError::sync(
                     line,
                     format!(
                         "canonical mbarrier.init requires constant arrive count in 1..={max_cnt}"
                     ),
                 ));
-            }
+            };
             let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, line)?;
             // Never overwrite the base register's `SharedPtr`! Other offsets from the same base stay distinct.
             out.push(CoreStmt::Inst {
@@ -578,6 +578,7 @@ impl<'a> LowerCtx<'a> {
                     region_id,
                     byte_offset,
                     span_bytes: 8,
+                    expected_arrivals: cnt as u32,
                 },
             });
             return Ok(());

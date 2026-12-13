@@ -4,10 +4,10 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use verikernel::hw_numerics::{Dy, SfuOp, Sm120BfmaConfig, sfu_envelope};
+use verikernel::hw_numerics::{Dy, SfuOp, TensorCoreLowering, sfu_envelope};
 use verikernel::ptx::parse_ptx;
-use verikernel::sim::{MmaDotInput, SimConfig, eval_sm120_mma_dot, simulate_grid};
-use verikernel_core::ir::MmaKind;
+use verikernel::sim::{MmaDotInput, SimConfig, eval_mma_dot, simulate_grid};
+use verikernel_core::ir::{MmaKind, TargetArch};
 
 #[derive(Debug, Deserialize)]
 struct SiliconReport {
@@ -162,7 +162,11 @@ fn bfma_model_matches_all_512_rtx_pro_6000_hpec_stress_cases_bit_for_bit() {
             "nvfp4" => MmaKind::M16N8K64NvFp4,
             other => panic!("unexpected hpec_stress_cases family `{other}`"),
         };
-        let cfg = Sm120BfmaConfig::for_mma_kind(kind, false);
+        let Some(TensorCoreLowering::Single(cfg)) =
+            TensorCoreLowering::for_mma(TargetArch::Sm120a, kind, false)
+        else {
+            panic!("expected Single lowering for Blackwell {kind:?}");
+        };
         let mut mismatches = Vec::new();
 
         for row in rows {
@@ -186,7 +190,7 @@ fn bfma_model_matches_all_512_rtx_pro_6000_hpec_stress_cases_bit_for_bit() {
                     } else {
                         MmaDotInput::F16 { a: &a, b: &b }
                     };
-                    eval_sm120_mma_dot(input, row.c0, false, &cfg)
+                    eval_mma_dot(input, row.c0, false, &cfg)
                 }
                 MmaKind::M16N8K32Fp8 {
                     a_is_e5m2,
@@ -202,7 +206,7 @@ fn bfma_model_matches_all_512_rtx_pro_6000_hpec_stress_cases_bit_for_bit() {
                             b[16 + 4 * t + byte] = ((row.b1[t] >> (8 * byte)) & 0xff) as u8;
                         }
                     }
-                    eval_sm120_mma_dot(
+                    eval_mma_dot(
                         MmaDotInput::Fp8 {
                             a: &a,
                             b: &b,
@@ -225,7 +229,7 @@ fn bfma_model_matches_all_512_rtx_pro_6000_hpec_stress_cases_bit_for_bit() {
                             b[16 + 4 * t + byte] = ((row.b1[t] >> (8 * byte)) & 0xff) as u8;
                         }
                     }
-                    eval_sm120_mma_dot(
+                    eval_mma_dot(
                         MmaDotInput::MxFp8 {
                             a: &a,
                             b: &b,
@@ -248,7 +252,7 @@ fn bfma_model_matches_all_512_rtx_pro_6000_hpec_stress_cases_bit_for_bit() {
                             b[32 + 8 * t + nib] = ((row.b1[t] >> (4 * nib)) & 0xf) as u8;
                         }
                     }
-                    eval_sm120_mma_dot(
+                    eval_mma_dot(
                         MmaDotInput::NvFp4 {
                             a: &a,
                             b: &b,

@@ -29,7 +29,7 @@
     st.shared.f32 [%r5], %f1;
     bar.sync 0;
     // Missing fence.proxy.async.shared::cta before TMA S2G -> MissingAsyncProxyFence!
-    mov.u64 %rd4, tmap_y;
+    cvta.param.u64 %rd4, tmap_y;
     elect.sync _|%p1, 0xffffffff;
     @!%p1 bra L_AFTER_S2G;
     cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd4, {0, %r1}], [%r3];
