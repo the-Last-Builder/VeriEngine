@@ -86,7 +86,9 @@ const BUF_ADDR_BASE: u64 = 1u64 << 36;
 const DATA_ADDR_BASE: u64 = 1u64 << 44;
 /// Distinct generic-space base carved for CTA shared memory (`cvta.shared` / `cvta.to.shared`).
 pub(super) const SMEM_GENERIC_BASE: u64 = 0x0001_0000_0000_0000;
-/// Synthetic descriptor handle base for `CUtensorMap` parameters.
+/// Synthetic raw `.param`-space base for un-converted `CUtensorMap` parameters (must pass through `cvta.param.u64`).
+pub(super) const TMAP_PARAM_RAW_BASE: u64 = 0x0001_8000_0000_0000;
+/// Synthetic generic-space descriptor handle base for `cvta.param.u64`-converted `CUtensorMap` parameters.
 pub(super) const TMAP_HANDLE_BASE: u64 = 0x0002_0000_0000_0000;
 pub(super) const CLUSTER_SMEM_STRIDE: u32 = 1u32 << 24;
 
@@ -610,6 +612,12 @@ pub(super) fn eval_cvta(inst: &PtxInst, val: u64) -> Result<u64, SimError> {
             });
         }
         Ok(val)
+    } else if inst.has_modifier("param") && !inst.has_modifier("to") {
+        if (TMAP_PARAM_RAW_BASE..TMAP_HANDLE_BASE).contains(&val) {
+            Ok(TMAP_HANDLE_BASE + (val - TMAP_PARAM_RAW_BASE))
+        } else {
+            Ok(val)
+        }
     } else {
         Ok(val)
     }

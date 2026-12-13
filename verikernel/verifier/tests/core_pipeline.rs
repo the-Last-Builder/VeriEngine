@@ -522,7 +522,8 @@ fn frontend_tcb_fail_closed_regressions() {
     .reg .b32 %r<4>;
     .shared .align 16 .b64 mbar[1];
 
-    mov.u32 %r0, %warpid;
+    mov.u32 %r2, %tid.x;
+    shr.u32 %r0, %r2, 5;
     setp.eq.u32 %p0, %r0, 0;
     elect.sync _|%p1, 0xffffffff;
     and.pred %p2, %p0, %p1;

@@ -587,7 +587,12 @@ pub enum SymVal {
         encoded_const: u64,
     },
     /// Host-encoded `CUtensorMap` descriptor handle bound to `LaunchBinding.tensor_maps[map_name]`.
-    TensorMapDesc { map_id: u32, map_name: String },
+    /// `is_generic` is `false` for a raw `.param` address and becomes `true` after `cvta.param.u64`.
+    TensorMapDesc {
+        map_id: u32,
+        map_name: String,
+        is_generic: bool,
+    },
     /// Intermediate Granlund-Montgomery `mul.hi.{u32,s32}(base, magic)` awaiting certified `shr`.
     MulHiMagic {
         base: LinearExpr,
@@ -700,9 +705,14 @@ impl Clone for SymVal {
                 swizzle: *swizzle,
                 encoded_const: *encoded_const,
             },
-            Self::TensorMapDesc { map_id, map_name } => Self::TensorMapDesc {
+            Self::TensorMapDesc {
+                map_id,
+                map_name,
+                is_generic,
+            } => Self::TensorMapDesc {
                 map_id: *map_id,
                 map_name: map_name.clone(),
+                is_generic: *is_generic,
             },
             Self::MulHiMagic {
                 base,
@@ -1098,12 +1108,14 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
             SymVal::TensorMapDesc {
                 map_id: m1,
                 map_name: n1,
+                is_generic: g1,
             },
             SymVal::TensorMapDesc {
                 map_id: m2,
                 map_name: n2,
+                is_generic: g2,
             },
-        ) => m1 == m2 && n1 == n2,
+        ) => m1 == m2 && n1 == n2 && g1 == g2,
         (
             SymVal::MulHiMagic {
                 base: b1,

@@ -135,7 +135,46 @@ impl<'a> Normalizer<'a> {
         id
     }
 
+    fn check_volatile_warpid(op: &Operand) -> Option<&'static str> {
+        match op {
+            Operand::Reg(r) if r == "%warpid" => Some("%warpid"),
+            Operand::Reg(r) if r == "%nwarpid" => Some("%nwarpid"),
+            Operand::Mem { base, .. } if base == "%warpid" => Some("%warpid"),
+            Operand::Mem { base, .. } if base == "%nwarpid" => Some("%nwarpid"),
+            Operand::DualReg(a, b) => {
+                if a == "%warpid" || b == "%warpid" {
+                    Some("%warpid")
+                } else if a == "%nwarpid" || b == "%nwarpid" {
+                    Some("%nwarpid")
+                } else {
+                    None
+                }
+            }
+            Operand::TensorCoord { base, coords } => {
+                if base == "%warpid" {
+                    Some("%warpid")
+                } else if base == "%nwarpid" {
+                    Some("%nwarpid")
+                } else {
+                    coords.iter().find_map(Self::check_volatile_warpid)
+                }
+            }
+            Operand::Tuple(items) => items.iter().find_map(Self::check_volatile_warpid),
+            _ => None,
+        }
+    }
+
     fn push_inst(&mut self, inst: PtxInst) -> Result<(), LowerError> {
+        for op in &inst.operands {
+            if let Some(reg) = Self::check_volatile_warpid(op) {
+                return Err(LowerError::contract(
+                    inst.line,
+                    format!(
+                        "PTX `{reg}` reads a volatile physical SM warp slot rather than the logical CTA warp index; derive CTA warp index from `%tid` (e.g. `shr.u32 %r_wid, %r_tid, 5` for 1D CTAs)"
+                    ),
+                ));
+            }
+        }
         self.inst_count += 1;
         if self.inst_count > MAX_NORMALIZED_INSTS {
             return Err(LowerError::contract(

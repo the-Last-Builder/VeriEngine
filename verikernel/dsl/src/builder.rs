@@ -303,12 +303,13 @@ impl KernelBuilder {
     }
 
     /// Declares a 128-byte `.param .align 64 .b8 {name}[128]` tensor-map descriptor parameter
-    /// and materializes its generic 64-bit pointer into a `%rd` register for `cp.async.bulk.tensor`.
+    /// and materializes its generic 64-bit pointer into a `%rd` register via `cvta.param.u64`
+    /// for `cp.async.bulk.tensor`.
     pub fn param_tensor_map(&mut self, name: impl Into<String>) -> TensorMapHandle {
         let name = name.into();
         self.params.push((ParamType::TensorMap, name.clone()));
         let reg = self.alloc_rd();
-        self.emit_raw(format!("mov.u64 {reg}, {name};"));
+        self.emit_raw(format!("cvta.param.u64 {reg}, {name};"));
         TensorMapHandle { name, reg }
     }
 
@@ -418,11 +419,10 @@ impl KernelBuilder {
         r
     }
 
-    /// Reads warp identifier within the CTA (`mov.u32 %r, %warpid`).
+    /// Computes the 32-thread warp index within a 1D CTA (`%tid.x >> 5`).
     pub fn warpid(&mut self) -> Reg32 {
-        let r = self.alloc_r();
-        self.emit_raw(format!("mov.u32 {r}, %warpid;"));
-        r
+        let tid = self.tid_x();
+        self.shr_u32_imm(tid, 5)
     }
 
     /// Computes the 128-thread warpgroup index within a 1D CTA (`%tid.x >> 7`).

@@ -26,7 +26,8 @@ impl KernelBuilder {
     /// Declares a `.param .u32` scalar parameter and loads it into a [`Reg32`] via `ld.param.u32`.
     pub fn param_u32(&mut self, name: impl Into<String>) -> Reg32;
     /// Declares a 128-byte `.param .align 64 .b8 {name}[128]` tensor-map descriptor parameter
-    /// and materializes its generic 64-bit pointer into a `%rd` register for `cp.async.bulk.tensor`.
+    /// and materializes its generic 64-bit pointer into a `%rd` register via `cvta.param.u64`
+    /// for `cp.async.bulk.tensor`.
     pub fn param_tensor_map(&mut self, name: impl Into<String>) -> TensorMapHandle;
     /// Declares a static `.shared` array of `count` elements (`elem_bytes` each) with power-of-2 alignment.
     pub fn declare_shared(&mut self, name: impl Into<String>, align: SmemAlign, elem_type: impl Into<String>, elem_bytes: u32, count: u32) -> SmemRegion;
@@ -36,7 +37,7 @@ impl KernelBuilder {
     pub fn tid_x(&mut self) -> Reg32;
     /// Reads warp lane index (`mov.u32 %r, %laneid`).
     pub fn laneid(&mut self) -> Reg32;
-    /// Reads warp identifier within the CTA (`mov.u32 %r, %warpid`).
+    /// Computes the 32-thread warp index within a 1D CTA (`%tid.x >> 5`).
     pub fn warpid(&mut self) -> Reg32;
     /// Computes the 128-thread warpgroup index within a 1D CTA (`%tid.x >> 7`).
     pub fn warpgroup_id(&mut self) -> Reg32;

@@ -6,7 +6,7 @@
 use super::alu::{EvalCtx, RegState, read_store_operand, try_execute_alu, write_loaded_operand};
 use super::memory::{
     AtomicAccess, AtomicOutcome, GlobalMemory, ResolvedTensorMap, SMEM_GENERIC_BASE, SmemState,
-    TMAP_HANDLE_BASE, decode_smem_addr, eval_cvta, eval_mapa, eval_smem_addr_u32,
+    TMAP_PARAM_RAW_BASE, decode_smem_addr, eval_cvta, eval_mapa, eval_smem_addr_u32,
     execute_atomic_or_red, has_shared_modifier, req_op, req_reg,
 };
 use super::tma::{
@@ -592,7 +592,7 @@ fn simulate_grid_core(
     let mut param_vals: BTreeMap<String, u64> = BTreeMap::new();
     for p in &entry.params {
         if let Some(&tidx) = tmap_syms.get(&p.name) {
-            param_vals.insert(p.name.clone(), TMAP_HANDLE_BASE + tidx as u64);
+            param_vals.insert(p.name.clone(), TMAP_PARAM_RAW_BASE + tidx as u64);
         } else if let Some(&base) = gmem.name_to_base.get(&p.name) {
             param_vals.insert(p.name.clone(), base);
         } else if let Some(&v) = cfg.scalars.get(&p.name) {

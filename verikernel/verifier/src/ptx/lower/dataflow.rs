@@ -73,6 +73,7 @@ impl<'a> LowerCtx<'a> {
                     SymVal::TensorMapDesc {
                         map_id: tm.map_id,
                         map_name: tm.map_name.clone(),
+                        is_generic: false,
                     }
                 } else if let Some(e) = self.scalars_by_param.get(name) {
                     SymVal::Linear {
@@ -115,6 +116,7 @@ impl<'a> LowerCtx<'a> {
                     SymVal::TensorMapDesc {
                         map_id: tm.map_id,
                         map_name: tm.map_name.clone(),
+                        is_generic: false,
                     }
                 } else {
                     SymVal::Opaque {
@@ -148,7 +150,6 @@ impl<'a> LowerCtx<'a> {
                 width: AddrWidth::U64Offset,
             },
             "%laneid" => u64_lin(self.laneid_var, VarScope::ThreadLocal),
-            "%warpid" => u64_lin(self.warpid_var, VarScope::WarpUniform),
             "%ctaid.x" => u64_lin(self.ctaid_vars[0], VarScope::CtaUniform),
             "%ctaid.y" => u64_lin(self.ctaid_vars[1], VarScope::CtaUniform),
             "%ctaid.z" => u64_lin(self.ctaid_vars[2], VarScope::CtaUniform),
@@ -833,12 +834,26 @@ impl<'a> LowerCtx<'a> {
                     .modifiers
                     .iter()
                     .any(|m| m == "param" || m.starts_with("param::"));
+                let is_to = inst.has_modifier("to");
                 if (is_shared && matches!(v, SymVal::SharedPtr { .. }))
                     || (is_global && matches!(v, SymVal::GlobalPtr { .. }))
-                    || (is_param
-                        && matches!(v, SymVal::TensorMapDesc { .. } | SymVal::GlobalPtr { .. }))
+                    || (is_param && matches!(v, SymVal::GlobalPtr { .. }))
                 {
                     env.regs.insert(dst, v);
+                } else if is_param
+                    && !is_to
+                    && let SymVal::TensorMapDesc {
+                        map_id, map_name, ..
+                    } = v
+                {
+                    env.regs.insert(
+                        dst,
+                        SymVal::TensorMapDesc {
+                            map_id,
+                            map_name,
+                            is_generic: true,
+                        },
+                    );
                 } else {
                     env.regs.insert(
                         dst,

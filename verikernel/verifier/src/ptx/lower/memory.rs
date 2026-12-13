@@ -205,13 +205,29 @@ impl<'a> LowerCtx<'a> {
         };
         let tm = if base.starts_with('%') {
             match self.eval_reg(base, env) {
-                SymVal::TensorMapDesc { map_id, .. } => self
+                SymVal::TensorMapDesc {
+                    map_id,
+                    is_generic: true,
+                    ..
+                } => self
                     .tensor_maps_by_id
                     .get(&map_id)
                     .cloned()
                     .ok_or_else(|| {
                         LowerError::contract(line, format!("unknown tensor map id {map_id}"))
                     })?,
+                SymVal::TensorMapDesc {
+                    is_generic: false,
+                    map_name,
+                    ..
+                } => {
+                    return Err(LowerError::contract(
+                        line,
+                        format!(
+                            "TMA descriptor `{base}` (from `.param` `{map_name}`) must be converted to generic address space via `cvta.param.u64` before `cp.async.bulk.tensor`"
+                        ),
+                    ));
+                }
                 _ => {
                     return Err(LowerError::contract(
                         line,
@@ -222,15 +238,12 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         } else {
-            self.tensor_maps_by_param
-                .get(base)
-                .cloned()
-                .ok_or_else(|| {
-                    LowerError::contract(
-                        line,
-                        format!("TMA descriptor `{base}` is not bound in launch.tensor_maps"),
-                    )
-                })?
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "TMA descriptor `{base}` must be converted to a generic 64-bit pointer via `cvta.param.u64` before `cp.async.bulk.tensor`"
+                ),
+            ));
         };
         if coords.len() != tm.rank {
             return Err(LowerError::contract(
@@ -715,6 +728,7 @@ impl<'a> LowerCtx<'a> {
                 SymVal::TensorMapDesc {
                     map_id: tm.map_id,
                     map_name: tm.map_name.clone(),
+                    is_generic: false,
                 }
             } else {
                 return Err(LowerError::contract(
@@ -1655,6 +1669,12 @@ impl<'a> LowerCtx<'a> {
                     .saturating_add(slice_bytes.max(sw_period as u32));
                 Ok((phys_base, span))
             } else {
+                if slice_bytes > 16 || sbo_bytes != 128 {
+                    return Err(LowerError::memory(
+                        line,
+                        "wgmma NoSwizzle (layout_type=0) uses 8x16B core-matrix LBO/SBO addressing incompatible with flat >=32B row-major tiles; use Xor32B, Xor64B, or Xor128B",
+                    ));
+                }
                 let span = (rows - 1)
                     .saturating_mul(row_bytes)
                     .saturating_add(slice_bytes);

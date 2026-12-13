@@ -15,4 +15,4 @@ pub use exec::{
 pub use memory::{
     SimConfig, SimError, SimErrorKind, SimOutput, SimTensorMap, build_sim_tensor_maps,
 };
-pub use mma::{MmaDotInput, eval_sm120_mma_dot};
+pub use mma::{MmaDotInput, eval_sm90_fp8_warp_mma_dot, eval_sm90_mma_dot, eval_sm120_mma_dot};

@@ -755,7 +755,7 @@ fn hopper_wgmma_bf16_f16_fp8_ss_rs_stmatrix_tma_s2g_e2e() {
         let a_ld_addr = kb.xor_b32(a_ld_lin, a_swz_b);
         let a_regs = kb.ldmatrix_x4_b16(a_ld_addr);
 
-        let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::NoSwizzle);
+        let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::Xor32B);
         let d: Vec<RegF32> = (0..4).map(|_| kb.const_f32(0.0)).collect();
         kb.wgmma_fence();
         kb.wgmma_rs_bf16_f32(&d, a_regs, b_desc, 8, false, false, false, false)
@@ -789,7 +789,7 @@ fn hopper_wgmma_bf16_f16_fp8_ss_rs_stmatrix_tma_s2g_e2e() {
         );
         let mut tensor_maps = BTreeMap::new();
         tensor_maps.insert("tmap_a".into(), tmap_2d("a", 16, 64, TensorMapSwizzle::B32));
-        tensor_maps.insert("tmap_b".into(), tmap_2d("b", 16, 8, TensorMapSwizzle::None));
+        tensor_maps.insert("tmap_b".into(), tmap_2d("b", 16, 8, TensorMapSwizzle::B32));
         let launch = LaunchBinding {
             entry: "k_wgmma_bf16_rs".to_string(),
             target_sm: "sm_90a".to_string(),
@@ -1674,6 +1674,290 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
             .expect_err("mismatched named barrier thread count must fail");
         assert_eq!(vio.domain, CheckDomain::Sync);
         assert_eq!(vio.kind, ViolationKind::InvalidNamedBarrier);
+    }
+
+    // 7. Raw `.param` TMA handle (`mov.u64` without `cvta.param.u64`) faults on real Hopper/Blackwell
+    //    silicon with CUDA_ERROR_MISALIGNED_ADDRESS (716) -> both verifier and simulator MUST fail closed.
+    {
+        let mut kb = KernelBuilder::new_sm90a("k_missing_cvta_tmap");
+        let tmap_a = kb.param_tensor_map("tmap_a");
+        let tmap_b = kb.param_tensor_map("tmap_b");
+        let c_ptr = kb.param_ptr("c");
+        let mut arena = ExternSmemArena::declare(&mut kb, "smem");
+        let s_a = arena.alloc(64 * 16 * 2, SmemAlign::B128);
+        let s_b = arena.alloc(16 * 16 * 2, SmemAlign::B128);
+        let s_mb = arena.alloc(8, SmemAlign::B16);
+        let tid = kb.tid_x();
+        let lane = kb.laneid();
+        let wid = kb.warpid();
+        let p_t0 = kb.setp_eq_u32_imm(tid, 0);
+        let c0 = kb.const_u32(0);
+        let r_a = s_a.addr(&mut kb);
+        let r_b = s_b.addr(&mut kb);
+        let mbar = Mbarrier::from_addr(s_mb.addr(&mut kb));
+        kb.if_then(p_t0, |kb| mbar.init_cta(kb, 1));
+        kb.bar_sync();
+        kb.if_then(p_t0, |kb| {
+            mbar.expect_tx_cta(kb, 64 * 16 * 2 + 16 * 16 * 2);
+            tmap_a.load_g2s(kb, r_a, &[c0, c0], &mbar).expect("a");
+            tmap_b.load_g2s(kb, r_b, &[c0, c0], &mbar).expect("b");
+        });
+        mbar.wait_parity(&mut kb, 0);
+        let a_desc = kb.gmma_smem_desc(r_a, 16, 256, SwizzleLayout::Xor32B);
+        let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::Xor32B);
+        let d: Vec<RegF32> = (0..8).map(|_| kb.const_f32(0.0)).collect();
+        kb.wgmma_fence();
+        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, 16, false, false, false, false, false)
+            .expect("wgmma");
+        kb.wgmma_commit_group();
+        kb.wgmma_wait_group(0);
+        let coords = MmaLaneCoords::from_lane(&mut kb, lane);
+        store_wgmma_f32_tile(&mut kb, c_ptr, c0, wid, coords, &d, 16);
+        let (ptx_ok, static_smem) = kb.finish();
+        let ptx_bad = ptx_ok.replacen("cvta.param.u64", "mov.u64", 1);
+        assert_ne!(ptx_ok, ptx_bad, "expected cvta.param.u64 in DSL TMA PTX");
+
+        let spec = matmul_spec(
+            "missing_cvta_tmap",
+            SpecDType::Bf16,
+            SpecDType::Bf16,
+            SpecDType::F32,
+            64,
+            16,
+            16,
+            None,
+            None,
+            0.5,
+        );
+        let mut tensor_maps = BTreeMap::new();
+        tensor_maps.insert("tmap_a".into(), tmap_2d("a", 16, 64, TensorMapSwizzle::B32));
+        tensor_maps.insert("tmap_b".into(), tmap_2d("b", 16, 16, TensorMapSwizzle::B32));
+        let launch = LaunchBinding {
+            entry: "k_missing_cvta_tmap".to_string(),
+            target_sm: "sm_90a".to_string(),
+            cuda_minor_version: 0,
+            block: [128, 1, 1],
+            grid: ["1".into(), "1".into(), "1".into()],
+            static_smem_bytes: static_smem,
+            dynamic_smem_bytes: arena.total_bytes(),
+            max_smem_limit: 98_304,
+            cluster_ctas: 1,
+            non_portable_cluster_optin: false,
+            pdl: false,
+            pdl_dependent: Vec::new(),
+            arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
+            tensor_maps,
+        };
+        let rep = verify_ptx(
+            &ptx_bad,
+            &spec,
+            &launch,
+            &VerifyConfig::safety_only(SolverMode::Z3),
+        );
+        assert_eq!(
+            rep.verdict,
+            Verdict::Fail,
+            "raw mov.u64 TMA handle without cvta.param.u64 must fail verification"
+        );
+        assert!(
+            rep.failures
+                .iter()
+                .any(|f| f.message.contains("cvta.param.u64")),
+            "expected explicit cvta.param.u64 diagnostic, got: {:#?}",
+            rep.failures
+        );
+
+        let mut bufs = BTreeMap::new();
+        bufs.insert("a".into(), vec![0u8; 64 * 16 * 2]);
+        bufs.insert("b".into(), vec![0u8; 16 * 16 * 2]);
+        bufs.insert("c".into(), vec![0u8; 64 * 16 * 4]);
+        let mut dims = BTreeMap::new();
+        dims.insert("M".into(), 64);
+        dims.insert("N".into(), 16);
+        dims.insert("K".into(), 16);
+        let sim_cfg = SimConfig {
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+            cluster_ctas: 1,
+            smem_bytes: 65_536,
+            buffers: bufs,
+            ..Default::default()
+        };
+        let module = parse_ptx(&ptx_bad).expect("parse ptx_bad");
+        let sim_err = simulate_grid_with_spec(&module, &spec, &launch, &dims, &sim_cfg)
+            .expect_err("simulator must reject raw .param TMA handle without cvta.param.u64");
+        assert!(
+            sim_err.message.contains("cvta.param.u64"),
+            "expected explicit cvta.param.u64 simulator error, got: {sim_err}"
+        );
+    }
+
+    // 8. Raw PTX `%warpid` reads a volatile physical SM warp slot rather than the logical CTA
+    //    warp index (`%tid.x >> 5`) -> both verifier and simulator MUST fail closed.
+    {
+        let ptx_warpid = r#"
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry k_raw_warpid(.param .u64 a, .param .u64 b, .param .u64 c)
+{
+    .reg .b32 %r<4>;
+    mov.u32 %r0, %warpid;
+    ret;
+}
+"#;
+        let spec = matmul_spec(
+            "raw_warpid",
+            SpecDType::Bf16,
+            SpecDType::Bf16,
+            SpecDType::F32,
+            64,
+            16,
+            16,
+            None,
+            None,
+            0.5,
+        );
+        let launch = LaunchBinding {
+            entry: "k_raw_warpid".to_string(),
+            target_sm: "sm_90a".to_string(),
+            cuda_minor_version: 0,
+            block: [128, 1, 1],
+            grid: ["1".into(), "1".into(), "1".into()],
+            static_smem_bytes: 0,
+            dynamic_smem_bytes: 0,
+            max_smem_limit: 98_304,
+            cluster_ctas: 1,
+            non_portable_cluster_optin: false,
+            pdl: false,
+            pdl_dependent: Vec::new(),
+            arg_map: vec!["a".into(), "b".into(), "c".into()],
+            tensor_maps: BTreeMap::new(),
+        };
+        let rep = verify_ptx(
+            ptx_warpid,
+            &spec,
+            &launch,
+            &VerifyConfig::safety_only(SolverMode::Z3),
+        );
+        assert_eq!(
+            rep.verdict,
+            Verdict::Fail,
+            "raw %warpid must fail verification"
+        );
+        assert!(
+            rep.failures.iter().any(|f| f.message.contains("%warpid")),
+            "expected explicit %warpid diagnostic, got: {:#?}",
+            rep.failures
+        );
+
+        let mut bufs = BTreeMap::new();
+        bufs.insert("a".into(), vec![0u8; 64 * 16 * 2]);
+        bufs.insert("b".into(), vec![0u8; 16 * 16 * 2]);
+        bufs.insert("c".into(), vec![0u8; 64 * 16 * 4]);
+        let sim_cfg = SimConfig {
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+            buffers: bufs,
+            ..Default::default()
+        };
+        let module = parse_ptx(ptx_warpid).expect("parse ptx_warpid");
+        let sim_err = verikernel::sim::simulate_grid(&module, "k_raw_warpid", &sim_cfg)
+            .expect_err("simulator must reject raw %warpid");
+        assert!(
+            sim_err.message.contains("%warpid"),
+            "expected explicit %warpid simulator error, got: {sim_err}"
+        );
+    }
+
+    // 9. GMMA `NoSwizzle` (`layout_type=0`) paired with a flat 32B-wide TMA `Swizzle::None` tile
+    //    disagrees with real Hopper 8x16B core-matrix LBO/SBO addressing -> verifier MUST fail closed.
+    {
+        let mut kb = KernelBuilder::new_sm90a("k_noswizzle_flat_reject");
+        let tmap_a = kb.param_tensor_map("tmap_a");
+        let tmap_b = kb.param_tensor_map("tmap_b");
+        let c_ptr = kb.param_ptr("c");
+        let mut arena = ExternSmemArena::declare(&mut kb, "smem");
+        let s_a = arena.alloc(64 * 16 * 2, SmemAlign::B128);
+        let s_b = arena.alloc(8 * 16 * 2, SmemAlign::B128);
+        let s_mb = arena.alloc(8, SmemAlign::B16);
+        let tid = kb.tid_x();
+        let lane = kb.laneid();
+        let wid = kb.warpid();
+        let p_t0 = kb.setp_eq_u32_imm(tid, 0);
+        let c0 = kb.const_u32(0);
+        let r_a = s_a.addr(&mut kb);
+        let r_b = s_b.addr(&mut kb);
+        let mbar = Mbarrier::from_addr(s_mb.addr(&mut kb));
+        kb.if_then(p_t0, |kb| mbar.init_cta(kb, 1));
+        kb.bar_sync();
+        kb.if_then(p_t0, |kb| {
+            mbar.expect_tx_cta(kb, 64 * 16 * 2 + 8 * 16 * 2);
+            tmap_a.load_g2s(kb, r_a, &[c0, c0], &mbar).expect("tma a");
+            tmap_b.load_g2s(kb, r_b, &[c0, c0], &mbar).expect("tma b");
+        });
+        mbar.wait_parity(&mut kb, 0);
+        let a_desc = kb.gmma_smem_desc(r_a, 16, 256, SwizzleLayout::Xor32B);
+        let b_desc = kb.gmma_smem_desc(r_b, 16, 256, SwizzleLayout::NoSwizzle);
+        let d: Vec<RegF32> = (0..4).map(|_| kb.const_f32(0.0)).collect();
+        kb.wgmma_fence();
+        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, 8, false, false, false, false, false)
+            .expect("wgmma");
+        kb.wgmma_commit_group();
+        kb.wgmma_wait_group(0);
+        let coords = MmaLaneCoords::from_lane(&mut kb, lane);
+        store_wgmma_f32_tile(&mut kb, c_ptr, c0, wid, coords, &d, 8);
+        let (ptx_bad, static_smem) = kb.finish();
+
+        let spec = matmul_spec(
+            "noswizzle_flat_reject",
+            SpecDType::Bf16,
+            SpecDType::Bf16,
+            SpecDType::F32,
+            64,
+            8,
+            16,
+            None,
+            None,
+            0.25,
+        );
+        let mut tensor_maps = BTreeMap::new();
+        tensor_maps.insert("tmap_a".into(), tmap_2d("a", 16, 64, TensorMapSwizzle::B32));
+        tensor_maps.insert("tmap_b".into(), tmap_2d("b", 16, 8, TensorMapSwizzle::None));
+        let launch = LaunchBinding {
+            entry: "k_noswizzle_flat_reject".to_string(),
+            target_sm: "sm_90a".to_string(),
+            cuda_minor_version: 0,
+            block: [128, 1, 1],
+            grid: ["1".into(), "1".into(), "1".into()],
+            static_smem_bytes: static_smem,
+            dynamic_smem_bytes: arena.total_bytes(),
+            max_smem_limit: 98_304,
+            cluster_ctas: 1,
+            non_portable_cluster_optin: false,
+            pdl: false,
+            pdl_dependent: Vec::new(),
+            arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
+            tensor_maps,
+        };
+        let rep = verify_ptx(
+            &ptx_bad,
+            &spec,
+            &launch,
+            &VerifyConfig::safety_only(SolverMode::Z3),
+        );
+        assert_eq!(
+            rep.verdict,
+            Verdict::Fail,
+            "NoSwizzle paired with flat 32B row-major TMA tile must fail verification"
+        );
+        assert!(
+            rep.failures
+                .iter()
+                .any(|f| f.message.contains("NoSwizzle") && f.message.contains("core-matrix")),
+            "expected explicit NoSwizzle 8x16B core-matrix diagnostic, got: {:#?}",
+            rep.failures
+        );
     }
 
     let _ = ParityMode::Fixed(0);

@@ -464,10 +464,18 @@ pub fn cvt_e4m3x2_to_f16x2(w: u16) -> u32 {
 }
 
 /// Packs two `e5m2` bytes in `w` (`lo = w & 0xff`, `hi = (w >> 8) & 0xff`) into `f16x2` (`u32`).
+/// Canonicalizes all `e5m2` NaNs to `0x7fff`, matching Hopper `F2FP.F16.E5M2`.
 #[must_use]
 pub fn cvt_e5m2x2_to_f16x2(w: u16) -> u32 {
-    let lo = u32::from(f32_to_f16_rn(e5m2_to_f32((w & 0xff) as u8)));
-    let hi = u32::from(f32_to_f16_rn(e5m2_to_f32((w >> 8) as u8)));
+    let cvt = |b: u8| -> u32 {
+        if (b & 0x7c) == 0x7c && (b & 0x03) != 0 {
+            0x7fff
+        } else {
+            u32::from(f32_to_f16_rn(e5m2_to_f32(b)))
+        }
+    };
+    let lo = cvt((w & 0xff) as u8);
+    let hi = cvt((w >> 8) as u8);
     lo | (hi << 16)
 }
 
@@ -571,7 +579,7 @@ pub fn cvt_f32x2_to_e2m1x2_rn_satfinite(hi: f32, lo: f32) -> u8 {
 }
 
 /// Encodes `f32` to 8-bit FP8 `e5m2` using round-to-nearest-even with `.satfinite` clamping
-/// (`+/-Inf` and magnitudes overflowing `57344.0` saturate to `0x7b`/`0xfb`; `NaN` maps to `0x7f`/`0xff`).
+/// (`+/-Inf` and magnitudes overflowing `57344.0` saturate to `0x7b`/`0xfb`; `NaN` maps to `0x7f`).
 #[must_use]
 pub fn f32_to_e5m2_rn_satfinite(v: f32) -> u8 {
     let bits = v.to_bits();
@@ -579,7 +587,7 @@ pub fn f32_to_e5m2_rn_satfinite(v: f32) -> u8 {
     let exp = ((bits >> 23) & 0xff) as i32;
     let frac = bits & 0x007f_ffff;
     if exp == 0xff {
-        return if frac != 0 { sign | 0x7f } else { sign | 0x7b };
+        return if frac != 0 { 0x7f } else { sign | 0x7b };
     }
     if v.abs() >= 57_344.0 {
         return sign | 0x7b;

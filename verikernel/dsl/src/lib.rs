@@ -127,6 +127,8 @@ mod tests {
         assert!(
             ptx.contains(".param .align 64 .b8 tmap_in[128], .param .align 64 .b8 tmap_out[128]")
         );
+        assert!(ptx.contains(&format!("cvta.param.u64 {}, tmap_in;", tmap_in.reg())));
+        assert!(ptx.contains(&format!("cvta.param.u64 {}, tmap_out;", tmap_out.reg())));
         assert!(ptx.contains(&format!("mbarrier.init.shared::cta.b64 [{r_mbar}], 1;")));
         assert!(ptx.contains("fence.mbarrier_init.release.cluster;"));
         assert!(ptx.contains(&format!(
@@ -355,5 +357,15 @@ mod tests {
         assert!(ptx.contains("mma.sync.aligned.m16n8k32.row.col.f32.e5m2.e4m3.f32"));
         assert!(ptx.contains("cvt.rn.satfinite.e5m2x2.f32"));
         assert!(ptx.contains("cvt.rn.f16x2.e5m2x2"));
+    }
+
+    #[test]
+    fn warpid_computes_logical_cta_warp_from_tid_x() {
+        let mut kb = KernelBuilder::new_sm90a("k_warpid");
+        let wid = kb.warpid();
+        let (ptx, _) = kb.finish();
+        assert!(ptx.contains("mov.u32 %r0, %tid.x;"));
+        assert!(ptx.contains(&format!("shr.u32 {wid}, %r0, 5;")));
+        assert!(!ptx.contains("%warpid"));
     }
 }

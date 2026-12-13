@@ -722,6 +722,165 @@ pub fn eval_sm120_mma_dot(
     )
 }
 
+fn round_sm90_f32(
+    neg: bool,
+    mag: u128,
+    lsb_exp: i32,
+    round_mode: FinalRoundMode,
+    output_subnormals: bool,
+    out_frac_bits: u32,
+) -> u32 {
+    if mag == 0 {
+        return 0;
+    }
+    let keep = out_frac_bits.clamp(1, 23);
+    let low_shift = 23 - keep;
+    let sig_bits = keep + 1;
+    let sign_bit = if neg { 0x8000_0000u32 } else { 0u32 };
+    let bl = 128 - mag.leading_zeros();
+    let msb = lsb_exp + (bl as i32 - 1);
+    if msb > 127 {
+        return if round_mode == FinalRoundMode::Rz {
+            let max_fin = (0x7f7f_ffffu32 >> low_shift) << low_shift;
+            sign_bit | max_fin
+        } else {
+            sign_bit | 0x7f80_0000
+        };
+    }
+    if msb < -126 {
+        if !output_subnormals || msb < -150 {
+            return 0;
+        }
+        return round_raw_to_f32(neg, mag, lsb_exp, round_mode, true);
+    }
+    let mut q: u32;
+    if bl <= sig_bits {
+        q = (mag << (sig_bits - bl)) as u32;
+    } else {
+        let sh = bl - sig_bits;
+        q = (mag >> sh) as u32;
+        let rem = mag & ((1u128 << sh) - 1);
+        let half = 1u128 << (sh - 1);
+        if round_mode == FinalRoundMode::Rne && (rem > half || (rem == half && (q & 1) == 1)) {
+            q += 1;
+        }
+    }
+    let mut exp_u = msb;
+    if q >= (1u32 << sig_bits) {
+        q >>= 1;
+        exp_u += 1;
+        if exp_u > 127 {
+            return sign_bit | 0x7f80_0000;
+        }
+    }
+    let frac_mask = (1u32 << keep) - 1;
+    sign_bit | (((exp_u + 127) as u32) << 23) | ((q & frac_mask) << low_shift)
+}
+
+fn e4m3_to_f16_bits(byte: u8) -> u16 {
+    let sign = u16::from(byte & 0x80) << 8;
+    let exp = (byte >> 3) & 0x0f;
+    let frac = byte & 0x07;
+    if exp == 0x0f && frac == 0x07 {
+        return 0x7fff;
+    }
+    if exp == 0 {
+        if frac == 0 {
+            return sign;
+        }
+        let bit_len = 8 - frac.leading_zeros();
+        let unbiased = -9 + (bit_len as i32 - 1);
+        let f16_exp = ((unbiased + 15) as u16) << 10;
+        let f16_frac = (u16::from(frac) << (10 - (bit_len - 1))) & 0x03ff;
+        return sign | f16_exp | f16_frac;
+    }
+    let f16_exp = (u16::from(exp) + 8) << 10;
+    let f16_frac = u16::from(frac) << 7;
+    sign | f16_exp | f16_frac
+}
+
+fn e5m2_to_f16_bits(byte: u8) -> u16 {
+    if (byte & 0x7c) == 0x7c && (byte & 0x03) != 0 {
+        0x7fff
+    } else {
+        u16::from(byte) << 8
+    }
+}
+
+fn ieee_f32_add_rn_bits(a_bits: u32, b_bits: u32) -> u32 {
+    let da = decode_f32(a_bits, true);
+    let db = decode_f32(b_bits, true);
+    match (da, db) {
+        (DecodedFloat::Nan, _) | (_, DecodedFloat::Nan) => 0x7fff_ffff,
+        (DecodedFloat::Inf { neg: sa }, DecodedFloat::Inf { neg: sb }) => {
+            if sa != sb {
+                0x7fff_ffff
+            } else if sa {
+                0xff80_0000
+            } else {
+                0x7f80_0000
+            }
+        }
+        (DecodedFloat::Inf { neg }, _) | (_, DecodedFloat::Inf { neg }) => {
+            if neg {
+                0xff80_0000
+            } else {
+                0x7f80_0000
+            }
+        }
+        (DecodedFloat::Zero { neg: sa }, DecodedFloat::Zero { neg: sb }) => {
+            if sa && sb {
+                0x8000_0000
+            } else {
+                0
+            }
+        }
+        (DecodedFloat::Zero { .. }, DecodedFloat::Finite { .. }) => b_bits,
+        (DecodedFloat::Finite { .. }, DecodedFloat::Zero { .. }) => a_bits,
+        (
+            DecodedFloat::Finite {
+                neg: sa,
+                mant: ma,
+                lsb_exp: la,
+                ..
+            },
+            DecodedFloat::Finite {
+                neg: sb,
+                mant: mb,
+                lsb_exp: lb,
+                ..
+            },
+        ) => {
+            let (s_hi, m_hi, l_hi, s_lo, m_lo, l_lo) = if la >= lb {
+                (sa, ma, la, sb, mb, lb)
+            } else {
+                (sb, mb, lb, sa, ma, la)
+            };
+            let diff = l_hi - l_lo;
+            let (v_hi, v_lo, lsb_exp) = if diff <= 60 {
+                (u128::from(m_hi) << (diff as u32), u128::from(m_lo), l_lo)
+            } else {
+                // `26` extra bits below `l_hi` (49 bits below `msb_hi`) preserves exact GRS sticky.
+                (u128::from(m_hi) << 26, 1u128, l_hi - 26)
+            };
+            let signed_hi = if s_hi { -(v_hi as i128) } else { v_hi as i128 };
+            let signed_lo = if s_lo { -(v_lo as i128) } else { v_lo as i128 };
+            let sum = signed_hi + signed_lo;
+            if sum == 0 {
+                0
+            } else {
+                round_raw_to_f32(
+                    sum < 0,
+                    sum.unsigned_abs(),
+                    lsb_exp,
+                    FinalRoundMode::Rne,
+                    true,
+                )
+            }
+        }
+    }
+}
+
 /// Evaluates one scalar dot-accumulate element `D[r, n] = A[r, :] · B[n, :] + C[r, n]`
 /// under the Hopper (`sm_90`/`sm_90a`) Tensor Core model `cfg` using pure integer
 /// fixed-point arithmetic aligned to `cfg.acc_frac_bits` fractional bits (zero host FPU).
@@ -777,7 +936,7 @@ pub fn eval_sm90_mma_dot(
         }
     }
 
-    let c_dec = decode_f32(c_f32_bits, cfg.input_subnormals);
+    let c_dec = decode_f32(c_f32_bits, cfg.input_c_subnormals);
     match c_dec {
         DecodedFloat::Nan => flags.nan = true,
         DecodedFloat::Inf { neg } => flags.note_inf(neg),
@@ -802,12 +961,13 @@ pub fn eval_sm90_mma_dot(
                         cfg.output_subnormals,
                     ))
                 } else {
-                    round_raw_to_f32(
+                    round_sm90_f32(
                         neg,
                         u128::from(mant),
                         lsb_exp,
                         cfg.final_round,
                         cfg.output_subnormals,
+                        cfg.out_frac_bits,
                     )
                 }
             }
@@ -888,7 +1048,101 @@ pub fn eval_sm90_mma_dot(
             cfg.output_subnormals,
         ))
     } else {
-        round_raw_to_f32(neg, mag, lsb_exp, cfg.final_round, cfg.output_subnormals)
+        round_sm90_f32(
+            neg,
+            mag,
+            lsb_exp,
+            cfg.final_round,
+            cfg.output_subnormals,
+            cfg.out_frac_bits,
+        )
+    }
+}
+
+/// Evaluates Hopper (`sm_90`/`sm_90a`) warp-level FP8 `mma.sync.aligned.m16n8k32.row.col.f32.{e4m3,e5m2}`
+/// matching the exact `ptxas -arch=sm_90a` SASS lowering: `F2FP.F16.{E4M3,E5M2}.UNPACK_B` +
+/// two chained `HMMA.16816.F32` (even `k%4 < 2` with `C=0`, odd `k%4 >= 2` with `C=r4`) + `FADD.RN`.
+#[must_use]
+pub fn eval_sm90_fp8_warp_mma_dot(
+    a: &[u8; 32],
+    b: &[u8; 32],
+    a_is_e5m2: bool,
+    b_is_e5m2: bool,
+    c_f32_bits: u32,
+    out_is_f16: bool,
+) -> u32 {
+    let mut even_a = [0u16; 16];
+    let mut even_b = [0u16; 16];
+    let mut odd_a = [0u16; 16];
+    let mut odd_b = [0u16; 16];
+    let cvt_a = |x: u8| {
+        if a_is_e5m2 {
+            e5m2_to_f16_bits(x)
+        } else {
+            e4m3_to_f16_bits(x)
+        }
+    };
+    let cvt_b = |x: u8| {
+        if b_is_e5m2 {
+            e5m2_to_f16_bits(x)
+        } else {
+            e4m3_to_f16_bits(x)
+        }
+    };
+    for g in 0..8 {
+        even_a[2 * g] = cvt_a(a[4 * g]);
+        even_a[2 * g + 1] = cvt_a(a[4 * g + 1]);
+        even_b[2 * g] = cvt_b(b[4 * g]);
+        even_b[2 * g + 1] = cvt_b(b[4 * g + 1]);
+        odd_a[2 * g] = cvt_a(a[4 * g + 2]);
+        odd_a[2 * g + 1] = cvt_a(a[4 * g + 3]);
+        odd_b[2 * g] = cvt_b(b[4 * g + 2]);
+        odd_b[2 * g + 1] = cvt_b(b[4 * g + 3]);
+    }
+    let hmma_cfg =
+        Sm90TensorCoreConfig::for_mma_kind(verikernel_core::ir::MmaKind::M16N8K16F16, false);
+    let r4 = eval_sm90_mma_dot(
+        MmaDotInput::F16 {
+            a: &even_a,
+            b: &even_b,
+        },
+        0,
+        false,
+        &hmma_cfg,
+    );
+    let r8 = eval_sm90_mma_dot(
+        MmaDotInput::F16 {
+            a: &odd_a,
+            b: &odd_b,
+        },
+        r4,
+        false,
+        &hmma_cfg,
+    );
+    let sum_f32 = ieee_f32_add_rn_bits(r8, c_f32_bits);
+    if out_is_f16 {
+        match decode_f32(sum_f32, true) {
+            DecodedFloat::Nan => 0x7fff,
+            DecodedFloat::Inf { neg } => {
+                if neg {
+                    0xfc00
+                } else {
+                    0x7c00
+                }
+            }
+            DecodedFloat::Zero { .. } => 0,
+            DecodedFloat::Finite {
+                neg, mant, lsb_exp, ..
+            } => u32::from(round_raw_to_f16(
+                neg,
+                u128::from(mant),
+                lsb_exp,
+                FinalRoundMode::Rne,
+                true,
+            )),
+        }
+    } else {
+        sum_f32
     }
 }
 

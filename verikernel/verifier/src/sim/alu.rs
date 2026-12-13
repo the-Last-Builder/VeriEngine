@@ -1,7 +1,10 @@
 //! Per-thread register/predicate state, operand evaluation, scalar/packed ALU,
 //! bit manipulation, floating-point math, and `cvt` numeric conversions.
 
-use super::memory::{ResolvedTensorMap, SimError, SimErrorKind, TMAP_HANDLE_BASE, req_op, req_reg};
+use super::memory::{
+    ResolvedTensorMap, SimError, SimErrorKind, TMAP_HANDLE_BASE, TMAP_PARAM_RAW_BASE, req_op,
+    req_reg,
+};
 use crate::hw_numerics::{
     CANONICAL_F32_QNAN, CANONICAL_F64_QNAN, Dy, FloatRoundMode, bf16_to_f32, bf16x2_binop,
     bf16x2_fma, cvt_e2m1x2_to_f16x2, cvt_e4m3x2_to_f16x2, cvt_e5m2x2_to_f16x2,
@@ -672,7 +675,6 @@ impl<'a> EvalCtx<'a> {
             "%nctaid.y" => u64::from(self.nctaid[1]),
             "%nctaid.z" => u64::from(self.nctaid[2]),
             "%laneid" => u64::from(t.flat_tid & 31),
-            "%warpid" => u64::from(t.flat_tid >> 5),
             "%cluster_ctarank" => u64::from(self.rank),
             "%cluster_nctarank" => u64::from(self.nrank),
             _ => t.regs.get(name).copied().unwrap_or(0),
@@ -695,7 +697,7 @@ impl<'a> EvalCtx<'a> {
                 } else if let Some(&addr) = self.data_syms.get(name) {
                     Ok(addr)
                 } else if let Some(&tidx) = self.tmap_syms.get(name) {
-                    Ok(TMAP_HANDLE_BASE + tidx as u64)
+                    Ok(TMAP_PARAM_RAW_BASE + tidx as u64)
                 } else {
                     Err(SimError {
                         line,
@@ -754,7 +756,7 @@ impl<'a> EvalCtx<'a> {
                 } else if let Some(&addr) = self.data_syms.get(base) {
                     addr
                 } else if let Some(&tidx) = self.tmap_syms.get(base) {
-                    TMAP_HANDLE_BASE + tidx as u64
+                    TMAP_PARAM_RAW_BASE + tidx as u64
                 } else {
                     return Err(SimError {
                         line,
@@ -782,16 +784,27 @@ impl<'a> EvalCtx<'a> {
                     return Ok(idx);
                 }
             }
+            if (TMAP_PARAM_RAW_BASE..TMAP_HANDLE_BASE).contains(&v) {
+                return Err(SimError {
+                    line,
+                    kind: SimErrorKind::InvalidOperand,
+                    message: format!(
+                        "TMA descriptor register `{base}` holds a raw `.param` offset; convert via `cvta.param.u64` before `cp.async.bulk.tensor`"
+                    ),
+                });
+            }
             return Err(SimError {
                 line,
                 kind: SimErrorKind::InvalidOperand,
                 message: format!("register `{base}` does not hold a valid CUtensorMap handle"),
             });
         }
-        self.tmap_syms.get(base).copied().ok_or_else(|| SimError {
+        Err(SimError {
             line,
             kind: SimErrorKind::InvalidOperand,
-            message: format!("unknown CUtensorMap symbol `{base}`"),
+            message: format!(
+                "TMA descriptor `{base}` must be converted to a generic 64-bit pointer via `cvta.param.u64`"
+            ),
         })
     }
 }

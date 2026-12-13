@@ -868,8 +868,8 @@ fn tma_s2g_store_certifies_bounded_smem_tile_and_rejects_overflowing_tile() {
     .shared .align 128 .f32 tile[256];
     .shared .align 16 .b64 mbar[1];
 
-    mov.u64 %rd0, tmap_x;
-    mov.u64 %rd1, tmap_y;
+    cvta.param.u64 %rd0, tmap_x;
+    cvta.param.u64 %rd1, tmap_y;
     mov.u32 %r0, %tid.x;
     setp.eq.u32 %p0, %r0, 0;
     @!%p0 bra L_INIT_DONE;

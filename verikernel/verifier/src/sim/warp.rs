@@ -7,7 +7,7 @@ use super::memory::{
     SimError, SimErrorKind, SmemState, apply_tma_swizzle, eval_smem_addr_u32, extract_tuple_regs,
     req_op, req_reg,
 };
-use super::mma::{MmaDotInput, eval_sm90_mma_dot, eval_sm120_mma_dot};
+use super::mma::{MmaDotInput, eval_sm90_fp8_warp_mma_dot, eval_sm90_mma_dot, eval_sm120_mma_dot};
 use crate::hw_numerics::{Sm90TensorCoreConfig, Sm120BfmaConfig, f16_to_f32};
 use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst, PtxTarget, WgmmaDescriptor};
 use verikernel_core::ir::{DType, MmaKind, SwizzleKind, WgmmaInputKind};
@@ -382,6 +382,15 @@ fn eval_mma_dot_for_target(
     d_is_f16: bool,
 ) -> u32 {
     if matches!(target, PtxTarget::Sm90 | PtxTarget::Sm90a) {
+        if let MmaDotInput::Fp8 {
+            a,
+            b,
+            a_is_e5m2,
+            b_is_e5m2,
+        } = input
+        {
+            return eval_sm90_fp8_warp_mma_dot(a, b, a_is_e5m2, b_is_e5m2, c_bits, d_is_f16);
+        }
         let cfg = Sm90TensorCoreConfig::for_mma_kind(kind, d_is_f16);
         eval_sm90_mma_dot(input, c_bits, d_is_f16, &cfg)
     } else {
@@ -675,6 +684,9 @@ pub(super) fn execute_mma(
 }
 
 struct DecodedGmmaDesc {
+    start_byte: usize,
+    lbo_bytes: usize,
+    sbo_bytes: usize,
     tile_base: usize,
     k_sub: usize,
     row_bytes: usize,
@@ -683,6 +695,7 @@ struct DecodedGmmaDesc {
 
 fn decode_gmma_desc(raw: u64) -> DecodedGmmaDesc {
     let start_byte = ((raw & 0x3fff) as usize) * 16;
+    let lbo_bytes = (((raw >> 16) & 0x3fff) as usize) * 16;
     let sbo_bytes = (((raw >> 32) & 0x3fff) as usize) * 16;
     let swizzle = match (raw >> 62) & 0x3 {
         0 => SwizzleKind::Linear,
@@ -700,6 +713,9 @@ fn decode_gmma_desc(raw: u64) -> DecodedGmmaDesc {
     let tile_base = start_byte - k_sub;
     let row_bytes = if sbo_bytes > 0 { sbo_bytes / 8 } else { 32 };
     DecodedGmmaDesc {
+        start_byte,
+        lbo_bytes,
+        sbo_bytes,
         tile_base,
         k_sub,
         row_bytes,
@@ -716,12 +732,30 @@ fn read_gmma_elem_bytes<'a>(
     is_mn_major: bool,
     line: u32,
 ) -> Result<(usize, &'a [u8]), SimError> {
-    let lin_rel = if is_mn_major {
-        k * desc.row_bytes + desc.k_sub + mn * elem_bytes
+    let phys = if desc.swizzle == SwizzleKind::Linear {
+        if is_mn_major {
+            let mn_byte = mn * elem_bytes;
+            desc.start_byte
+                + (k / 8) * desc.sbo_bytes
+                + (k % 8) * 16
+                + (mn_byte / 16) * desc.lbo_bytes
+                + (mn_byte % 16)
+        } else {
+            let k_byte = k * elem_bytes;
+            desc.start_byte
+                + (mn / 8) * desc.sbo_bytes
+                + (mn % 8) * 16
+                + (k_byte / 16) * desc.lbo_bytes
+                + (k_byte % 16)
+        }
     } else {
-        mn * desc.row_bytes + desc.k_sub + k * elem_bytes
+        let lin_rel = if is_mn_major {
+            k * desc.row_bytes + desc.k_sub + mn * elem_bytes
+        } else {
+            mn * desc.row_bytes + desc.k_sub + k * elem_bytes
+        };
+        desc.tile_base + apply_tma_swizzle(lin_rel, desc.swizzle)
     };
-    let phys = desc.tile_base + apply_tma_swizzle(lin_rel, desc.swizzle);
     let slice = smem.read_slice(phys, elem_bytes, "wgmma smem read", line)?;
     Ok((phys, slice))
 }

@@ -18,14 +18,17 @@ pub struct Sm90TensorCoreConfig {
     pub fma_group_width: usize,
     /// Effective fractional alignment bit width relative to the largest exponent in the group.
     ///
-    /// - Hopper BF16/F16 F32-acc: 25 bits (23-bit mantissa + 2 extra alignment bits, RZ).
-    /// - Hopper FP8 (`e4m3`/`e5m2`) F32-acc: narrower fixed-point alignment width (calibrated
-    ///   directly against real local H20 `sm_90a` silicon).
+    /// - Hopper BF16/F16 (`HMMA`/`HGMMA`, both F32 and F16 output): 25 bits (calibrated on H20).
+    /// - Hopper FP8 `wgmma` (`QGMMA` FP22): 13 bits (calibrated on H20).
     pub acc_frac_bits: u32,
+    /// Fractional significand bit width retained on output (`23` for IEEE `f32`, `13` for `QGMMA`
+    /// FP22 `f32` output, `10` for `f16` output).
+    pub out_frac_bits: u32,
     pub unnormalized_products: bool,
     pub alignment_sticky_bit: bool,
     pub min_exp_limit: i32,
     pub input_subnormals: bool,
+    pub input_c_subnormals: bool,
     pub output_subnormals: bool,
     pub final_round: FinalRoundMode,
     pub canonical_nan_bits: u32,
@@ -39,21 +42,25 @@ impl Sm90TensorCoreConfig {
             MmaKind::M16N8K16Bf16 => Self {
                 fma_group_width: 16,
                 acc_frac_bits: 25,
+                out_frac_bits: 23,
                 unnormalized_products: true,
                 alignment_sticky_bit: false,
                 min_exp_limit: -133,
                 input_subnormals: true,
+                input_c_subnormals: true,
                 output_subnormals: true,
                 final_round: FinalRoundMode::Rz,
                 canonical_nan_bits: 0x7fff_ffff,
             },
             MmaKind::M16N8K16F16 => Self {
                 fma_group_width: 16,
-                acc_frac_bits: if out_is_f16 { 12 } else { 25 },
+                acc_frac_bits: 25,
+                out_frac_bits: if out_is_f16 { 10 } else { 23 },
                 unnormalized_products: true,
                 alignment_sticky_bit: false,
                 min_exp_limit: if out_is_f16 { -21 } else { -133 },
                 input_subnormals: true,
+                input_c_subnormals: true,
                 output_subnormals: true,
                 final_round: if out_is_f16 {
                     FinalRoundMode::Rne
@@ -65,11 +72,13 @@ impl Sm90TensorCoreConfig {
             MmaKind::M16N8K32Fp8 { .. } | MmaKind::M16N8K32MxFp8 | MmaKind::M16N8K64NvFp4 => Self {
                 fma_group_width: 32,
                 acc_frac_bits: 13,
+                out_frac_bits: 13,
                 unnormalized_products: true,
                 alignment_sticky_bit: false,
-                min_exp_limit: -133,
+                min_exp_limit: -126,
                 input_subnormals: true,
-                output_subnormals: true,
+                input_c_subnormals: false,
+                output_subnormals: false,
                 final_round: FinalRoundMode::Rz,
                 canonical_nan_bits: 0x7fff_ffff,
             },
@@ -82,16 +91,19 @@ impl Sm90TensorCoreConfig {
         match kind.input {
             WgmmaInputKind::Bf16 => Self::for_mma_kind(MmaKind::M16N8K16Bf16, false),
             WgmmaInputKind::F16 => Self::for_mma_kind(MmaKind::M16N8K16F16, out_is_f16),
-            WgmmaInputKind::Fp8 {
-                a_is_e5m2,
-                b_is_e5m2,
-            } => Self::for_mma_kind(
-                MmaKind::M16N8K32Fp8 {
-                    a_is_e5m2,
-                    b_is_e5m2,
-                },
-                false,
-            ),
+            WgmmaInputKind::Fp8 { .. } => Self {
+                fma_group_width: 32,
+                acc_frac_bits: 13,
+                out_frac_bits: 13,
+                unnormalized_products: true,
+                alignment_sticky_bit: false,
+                min_exp_limit: -126,
+                input_subnormals: true,
+                input_c_subnormals: false,
+                output_subnormals: false,
+                final_round: FinalRoundMode::Rz,
+                canonical_nan_bits: 0x7fff_ffff,
+            },
         }
     }
 }
@@ -102,9 +114,19 @@ fn sm90_trunc_scaled(cfg: Sm90TensorCoreConfig, out_is_f16: bool) -> (Dy, Dy, Dy
     } else {
         FloatFormat::F32
     };
-    let (u_out, eta_out) = match cfg.final_round {
-        FinalRoundMode::Rne => out_fmt.round_error_rn(),
-        FinalRoundMode::Rz => out_fmt.round_error_rz(),
+    let (u_out, eta_out) = if !out_is_f16 && cfg.out_frac_bits < 23 {
+        let u = Dy::pow2(-i64::from(cfg.out_frac_bits));
+        let eta = if cfg.output_subnormals {
+            Dy::pow2(-149)
+        } else {
+            Dy::pow2(i64::from(out_fmt.spec().emin))
+        };
+        (u, eta)
+    } else {
+        match cfg.final_round {
+            FinalRoundMode::Rne => out_fmt.round_error_rn(),
+            FinalRoundMode::Rz => out_fmt.round_error_rz(),
+        }
     };
     let n_terms = cfg.fma_group_width as i64;
     let align_quantum = Dy::pow2(-i64::from(cfg.acc_frac_bits));
@@ -117,12 +139,34 @@ fn sm90_trunc_scaled(cfg: Sm90TensorCoreConfig, out_is_f16: bool) -> (Dy, Dy, Dy
 /// Derives outward-sound per-step `(step_rel, step_abs)` bounds for a Hopper `mma.sync` step.
 #[must_use]
 pub fn sm90_mma_step_error(kind: MmaKind, out_is_f16: bool) -> (Dy, Dy) {
+    // On Hopper (`sm_90`/`sm_90a`), `ptxas` lowers warp-level FP8 `mma.sync.m16n8k32.f32` to
+    // `F2FP.F16.{E4M3,E5M2}.UNPACK_B` + two chained `HMMA.16816.F32` instructions + `FADD.RN`.
+    if matches!(kind, MmaKind::M16N8K32Fp8 { .. }) && !out_is_f16 {
+        let (h_rel, h_abs) = sm90_mma_step_error(MmaKind::M16N8K16F16, false);
+        let (u_rn, eta_rn) = FloatFormat::F32.round_error_rn();
+        let two_h_rel = h_rel.add_up(h_rel);
+        let step_rel = two_h_rel
+            .add_up(u_rn.mul_up(Dy::ONE.add_up(two_h_rel)))
+            .cap_up(MAX_MANTISSA_BITS);
+        let step_abs = h_abs
+            .add_up(h_abs)
+            .mul_up(Dy::ONE.add_up(u_rn))
+            .add_up(eta_rn)
+            .cap_up(MAX_MANTISSA_BITS);
+        return (step_rel, step_abs);
+    }
     let cfg = Sm90TensorCoreConfig::for_mma_kind(kind, out_is_f16);
     let (trunc_scaled, u_out, eta_out, out_fmt) = sm90_trunc_scaled(cfg, out_is_f16);
     let step_rel = trunc_scaled.add_up(u_out).cap_up(MAX_MANTISSA_BITS);
+    let c_ftz_abs = if !cfg.input_c_subnormals && !out_is_f16 {
+        Dy::pow2(i64::from(out_fmt.spec().emin))
+    } else {
+        Dy::ZERO
+    };
     let step_abs = trunc_scaled
         .mul_up(Dy::pow2(i64::from(out_fmt.spec().emin)))
         .add_up(eta_out)
+        .add_up(c_ftz_abs)
         .cap_up(MAX_MANTISSA_BITS);
     (step_rel, step_abs)
 }
@@ -133,9 +177,15 @@ pub fn sm90_wgmma_step_error(kind: WgmmaKind, out_is_f16: bool) -> (Dy, Dy) {
     let cfg = Sm90TensorCoreConfig::for_wgmma_kind(kind, out_is_f16);
     let (trunc_scaled, u_out, eta_out, out_fmt) = sm90_trunc_scaled(cfg, out_is_f16);
     let step_rel = trunc_scaled.add_up(u_out).cap_up(MAX_MANTISSA_BITS);
+    let c_ftz_abs = if !cfg.input_c_subnormals && !out_is_f16 {
+        Dy::pow2(i64::from(out_fmt.spec().emin))
+    } else {
+        Dy::ZERO
+    };
     let step_abs = trunc_scaled
         .mul_up(Dy::pow2(i64::from(out_fmt.spec().emin)))
         .add_up(eta_out)
+        .add_up(c_ftz_abs)
         .cap_up(MAX_MANTISSA_BITS);
     (step_rel, step_abs)
 }
@@ -200,7 +250,11 @@ pub fn mma_subnormal_anchor_abs_for_arch(
             let a_sub = scale_prod_hi
                 .mul_up(min_norm)
                 .mul_up(a_max_abs.max(b_max_abs).max(min_norm));
-            let cfg = Sm90TensorCoreConfig::for_mma_kind(kind, out_is_f16);
+            let cfg = if matches!(kind, MmaKind::M16N8K32Fp8 { .. }) && !out_is_f16 {
+                Sm90TensorCoreConfig::for_mma_kind(MmaKind::M16N8K16F16, false)
+            } else {
+                Sm90TensorCoreConfig::for_mma_kind(kind, out_is_f16)
+            };
             let (trunc_scaled, _, _, _) = sm90_trunc_scaled(cfg, out_is_f16);
             trunc_scaled.mul_up(a_sub).cap_up(MAX_MANTISSA_BITS)
         }
@@ -217,25 +271,29 @@ pub fn wgmma_subnormal_anchor_abs(
     b_min_abs: Dy,
     b_max_abs: Dy,
 ) -> Dy {
-    let mma_equiv = match kind.input {
-        WgmmaInputKind::Bf16 => MmaKind::M16N8K16Bf16,
-        WgmmaInputKind::F16 => MmaKind::M16N8K16F16,
+    let in_emin = match kind.input {
+        WgmmaInputKind::Bf16 => -126,
+        WgmmaInputKind::F16 => -14,
         WgmmaInputKind::Fp8 {
             a_is_e5m2,
             b_is_e5m2,
-        } => MmaKind::M16N8K32Fp8 {
-            a_is_e5m2,
-            b_is_e5m2,
-        },
+        } => {
+            if a_is_e5m2 || b_is_e5m2 {
+                -14
+            } else {
+                -6
+            }
+        }
     };
-    mma_subnormal_anchor_abs_for_arch(
-        TargetArch::Sm90a,
-        mma_equiv,
-        out_is_f16,
-        a_min_abs,
-        a_max_abs,
-        b_min_abs,
-        b_max_abs,
-        Dy::ONE,
-    )
+    let min_norm = Dy::pow2(in_emin);
+    if a_max_abs.is_zero()
+        || b_max_abs.is_zero()
+        || (a_min_abs >= min_norm && b_min_abs >= min_norm)
+    {
+        return Dy::ZERO;
+    }
+    let a_sub = min_norm.mul_up(a_max_abs.max(b_max_abs).max(min_norm));
+    let cfg = Sm90TensorCoreConfig::for_wgmma_kind(kind, out_is_f16);
+    let (trunc_scaled, _, _, _) = sm90_trunc_scaled(cfg, out_is_f16);
+    trunc_scaled.mul_up(a_sub).cap_up(MAX_MANTISSA_BITS)
 }

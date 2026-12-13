@@ -1188,6 +1188,12 @@ fn resolve_gmma_smem_tile(
     if tile_sw != swizzle {
         return Err("wgmma descriptor swizzle disagrees with staged SMEM tile".to_string());
     }
+    if swizzle == SwizzleKind::Linear && tile_row_bytes > 16 {
+        return Err(
+            "wgmma NoSwizzle (layout_type=0) uses 8x16B core-matrix LBO/SBO addressing incompatible with flat >16B row-major tiles; use Xor32B, Xor64B, or Xor128B"
+                .to_string(),
+        );
+    }
     if tile_row_bytes != row_bytes {
         return Err("wgmma descriptor SBO row stride disagrees with staged SMEM tile".to_string());
     }
