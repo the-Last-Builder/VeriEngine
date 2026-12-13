@@ -2,7 +2,9 @@
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 mod common;
+mod flagship_dsl;
 
+use flagship_dsl::all_flagship_kernels;
 use std::path::PathBuf;
 use std::process::Command;
 use verikernel::hw_numerics::{bf16_to_f32, f16_to_f32};
@@ -11,7 +13,6 @@ use verikernel::sim::simulate_grid;
 use verikernel::smt::SolverMode;
 use verikernel::spec::{BufferAccess, LaunchBinding, OpSpec, ParamSpec, SpecDType, eval_op_spec};
 use verikernel::verify::{Domain, DomainStatus, Verdict, VerifyConfig, verify_ptx};
-use verikernel_dsl::flagship::all_flagship_kernels;
 
 fn verify_sim_parity(name: &str, ptx: &str, spec: &OpSpec, launch: &LaunchBinding) {
     let module = parse_ptx(ptx).unwrap_or_else(|e| panic!("parse flagship `{name}`: {e:?}"));

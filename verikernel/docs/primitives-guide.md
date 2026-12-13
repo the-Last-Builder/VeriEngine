@@ -4,12 +4,12 @@
 
 ## Isolation Guarantee
 
-`verikernel-dsl` has **zero Cargo dependencies** (`[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are empty, mechanically verified via `cargo tree --offline --locked -p verikernel-dsl --edges all` in `scripts/audit-tcb.sh`). Its modules live in `verikernel/dsl/src/{lib.rs, builder.rs, primitives.rs, flagship.rs}` and emit standard `.version 8.7` `.target sm_120a` PTX text strings.
+`verikernel-dsl` has **zero Cargo dependencies** (`[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are empty, mechanically verified via `cargo tree --offline --locked -p verikernel-dsl --edges all` in `scripts/audit-tcb.sh`). Its modules live in `verikernel/dsl/src/{lib.rs, builder.rs, primitives.rs}` and emit standard `.version 8.7` `.target sm_120a` PTX text strings. The complete compiler-verified public surface is mirrored in `verikernel/dsl/PUBLIC_API.rs`.
 
 ## Core Abstractions
 
 ### `KernelBuilder` (`verikernel/dsl/src/builder.rs`)
-Typed virtual-register PTX emitter with compile-time power-of-2 shared-memory alignment (`SmemAlign::{B4, B8, B16, B32, B64, B128}`), encapsulated `SmemRegion` (`name()`, `align()`, `size_bytes()`), `ExternSmemArena`, `SmemSlice`, `TensorMapHandle` (materializing a 64-bit generic pointer register via `mov.u64 %rd, <name>` as required by `ptxas -arch=sm_120a`), `AtomicScope::{Cta, Cluster, Gpu, Sys}`, and typed registers (`Pred`, `Reg16`, `Reg32`, `Reg64`, `RegF32`):
+Typed virtual-register PTX emitter with compile-time power-of-2 shared-memory alignment (`SmemAlign::{B4, B8, B16, B32, B64, B128}`), encapsulated `SmemRegion` (`name()`, `align()`, `size_bytes()`), `ExternSmemArena`, `SmemSlice`, `TensorMapHandle` (materializing a 64-bit generic pointer register via `mov.u64 %rd, <name>` as required by `ptxas -arch=sm_120a`), `AtomicScope::{Cta, Cluster, Gpu, Sys}`, and typed registers (`Pred`, `Reg32`, `Reg64`, `RegF32`):
 
 - **Parameters & Special Registers**: `param_ptr`, `param_u32`, `param_tensor_map`, `tid_x`, `laneid`, `warpid`, `elect_sync`, `and_pred`, `ctaid_x`, `ctaid_y`, `ctaid_z`, `nctaid_x`, `nctaid_y`, `nctaid_z`, `cluster_ctarank`, `smem_base`, `declare_shared`, `static_smem_bytes`, `finish`.
 - **Dynamic Shared-Memory Arena (`ExternSmemArena` & `SmemSlice`)**: `ExternSmemArena::declare` (sole public declaration of `.extern .shared .align 128 .b8 <name>[]`), `name`, `alloc(bytes, SmemAlign) -> SmemSlice`, `total_bytes`, `base_addr`; `SmemSlice::{offset, size_bytes, addr}`.
@@ -45,9 +45,9 @@ Typed virtual-register PTX emitter with compile-time power-of-2 shared-memory al
   - `mma_mxfp8(kb, a, b, sfa, sfb)`: Emits `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0`.
   - `store_tile_f32(kb, c_ptr, m_base, n_base, c_row_bytes, coords)`: Stores the 4 `f32` accumulators to `(m_base + gid, n_base + 2*tid4..+1)` and `(m_base + gid + 8, n_base + 2*tid4..+1)`.
 
-## Flagship Reference Implementations (`verikernel/dsl/src/flagship.rs`)
+## Flagship Reference Implementations (`verikernel/verifier/tests/flagship_dsl/mod.rs`)
 
-All 8 flagship kernels in `verikernel/corpus/flagship/` are generated directly by `verikernel_dsl::flagship::all_flagship_kernels()`:
+All 8 flagship kernels in `verikernel/corpus/flagship/` are generated directly by `flagship_dsl::all_flagship_kernels()` in `verikernel/verifier/tests/flagship_dsl/mod.rs` (kept outside `verikernel-dsl` so the authoring crate exports only reusable PTX primitives):
 
 1. `residual_rmsnorm_bf16` — Fused BF16 residual add + warp butterfly variance + `rsqrt` + weight scale.
 2. `causal_conv1d_pdl` — Stateful `in_out` conv1d with null-slot (`slot != 0`) and OOB-slot (`slot < n_slots`) suppression and PDL weight prefetch.

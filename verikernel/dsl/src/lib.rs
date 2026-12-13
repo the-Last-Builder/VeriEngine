@@ -21,12 +21,11 @@
 )]
 
 mod builder;
-pub mod flagship;
 mod primitives;
 
 pub use builder::{
-    AtomicScope, ExternSmemArena, KernelBuilder, Pred, Reg16, Reg32, Reg64, RegF32, SmemAlign,
-    SmemRegion, SmemSlice, TensorMapHandle,
+    AtomicScope, ExternSmemArena, KernelBuilder, Pred, Reg32, Reg64, RegF32, SmemAlign, SmemRegion,
+    SmemSlice, TensorMapHandle,
 };
 pub use primitives::{Mbarrier, MmaAcc, MmaLaneCoords, SwizzleLayout, SwizzledTile};
 
@@ -158,24 +157,6 @@ mod tests {
         assert!(ptx.contains("cp.async.bulk.commit_group;"));
         assert!(ptx.contains("cp.async.bulk.wait_group.read 0;"));
         assert!(ptx.contains("cp.async.bulk.wait_group 0;"));
-    }
-
-    #[test]
-    fn flagship_kernels_match_checked_in_ptx_byte_for_byte() {
-        let flagship_root =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../corpus/flagship");
-        let kernels = flagship::all_flagship_kernels();
-        assert_eq!(kernels.len(), 8);
-        for k in &kernels {
-            let ptx_path = flagship_root.join(k.name).join("kernel.ptx");
-            let disk_ptx = std::fs::read_to_string(&ptx_path)
-                .unwrap_or_else(|e| panic!("read `{}`: {e}", ptx_path.display()));
-            assert_eq!(
-                k.ptx, disk_ptx,
-                "flagship `{}` emitted PTX drifted from checked-in corpus",
-                k.name
-            );
-        }
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! Eight flagship NVIDIA Blackwell (`sm_120a`) kernels authored strictly with `verikernel-dsl`
 //! primitives (`KernelBuilder`, `SwizzledTile`, `Mbarrier`, `MmaAcc`, `MmaLaneCoords`).
 
-use crate::{
+#![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
+
+use verikernel_dsl::{
     KernelBuilder, Mbarrier, MmaAcc, MmaLaneCoords, Reg32, Reg64, SmemAlign, SwizzleLayout,
     SwizzledTile,
 };
@@ -64,7 +67,7 @@ fn load_block_scaled_ab_frags(
 }
 
 /// 1. Fused Residual Add + RMSNorm (`bf16` I/O, `f32` accumulation, full-warp butterfly reduction).
-pub fn emit_residual_rmsnorm_bf16() -> EmittedKernel {
+fn emit_residual_rmsnorm_bf16() -> EmittedKernel {
     let eps = 1e-6_f32;
     let inv_d = 1.0_f32 / 32.0_f32;
 
@@ -104,7 +107,7 @@ pub fn emit_residual_rmsnorm_bf16() -> EmittedKernel {
 }
 
 /// 2. Causal Conv1D with null-slot state protection and Programmatic Dependent Launch (PDL).
-pub fn emit_causal_conv1d_pdl() -> EmittedKernel {
+fn emit_causal_conv1d_pdl() -> EmittedKernel {
     let mut kb = KernelBuilder::new("causal_conv1d_pdl");
     let state_ptr = kb.param_ptr("state_inout");
     let x_ptr = kb.param_ptr("x");
@@ -163,7 +166,7 @@ pub fn emit_causal_conv1d_pdl() -> EmittedKernel {
 }
 
 /// 3. BF16 Decode GEMV (`M = 1, K = 32`) with PDL wait/launch overlap and warp butterfly sum.
-pub fn emit_decode_gemv_bf16_pdl() -> EmittedKernel {
+fn emit_decode_gemv_bf16_pdl() -> EmittedKernel {
     let mut kb = KernelBuilder::new("decode_gemv_bf16_pdl");
     let x_ptr = kb.param_ptr("x");
     let w_ptr = kb.param_ptr("w");
@@ -198,7 +201,7 @@ pub fn emit_decode_gemv_bf16_pdl() -> EmittedKernel {
 /// 4. 2-CTA Split-K Cluster DSMEM Decode GEMV (`M = 1, K = 64`) using `mapa.shared::cluster`,
 ///    `mbarrier`, `st.async.weak.shared::cluster.mbarrier::complete_tx::bytes`, and unconditional
 ///    `barrier.cluster` synchronization (deadlock-free under any grid padding).
-pub fn emit_cluster_decode_gemv_dsmem() -> EmittedKernel {
+fn emit_cluster_decode_gemv_dsmem() -> EmittedKernel {
     let mut kb = KernelBuilder::new("cluster_decode_gemv_dsmem");
     let mbar = Mbarrier::declare(&mut kb, "mbar");
     let peer_buf = kb.declare_shared("peer_buf", SmemAlign::B16, "b32", 4, 4);
@@ -268,7 +271,7 @@ pub fn emit_cluster_decode_gemv_dsmem() -> EmittedKernel {
 
 /// 5. Double-Buffered Pipelined BF16 GEMM (`M = 32, N = 16, K = 32`, 2x2 CTA grid) using
 ///    ping-pong `cp.async.cg`, `Xor128B` swizzled `ldmatrix.m8n8.x4`, and `mma.m16n8k16`.
-pub fn emit_tiled_gemm_bf16() -> EmittedKernel {
+fn emit_tiled_gemm_bf16() -> EmittedKernel {
     let mut kb = KernelBuilder::new("tiled_gemm_bf16");
     let stage0 = SwizzledTile::declare(&mut kb, "stage0", 32, SwizzleLayout::Xor128B);
     let stage1 = SwizzledTile::declare(&mut kb, "stage1", 32, SwizzleLayout::Xor128B);
@@ -348,7 +351,7 @@ pub fn emit_tiled_gemm_bf16() -> EmittedKernel {
 }
 
 /// 6. Blackwell `sm_120a` NVFP4 (`e2m1` + `ue4m3` block scales + global `tensor_scale`) GEMM.
-pub fn emit_block_scaled_gemm_nvfp4() -> EmittedKernel {
+fn emit_block_scaled_gemm_nvfp4() -> EmittedKernel {
     let mut kb = KernelBuilder::new("block_scaled_gemm_nvfp4");
     let a_codes = kb.param_ptr("a_codes");
     let a_scales = kb.param_ptr("a_scales");
@@ -390,7 +393,7 @@ pub fn emit_block_scaled_gemm_nvfp4() -> EmittedKernel {
 }
 
 /// 7. Blackwell `sm_120a` MXFP8 (`e4m3` + `ue8m0` block scales) GEMM.
-pub fn emit_block_scaled_gemm_mxfp8() -> EmittedKernel {
+fn emit_block_scaled_gemm_mxfp8() -> EmittedKernel {
     let mut kb = KernelBuilder::new("block_scaled_gemm_mxfp8");
     let a_codes = kb.param_ptr("a_codes");
     let a_scales = kb.param_ptr("a_scales");
@@ -429,7 +432,7 @@ pub fn emit_block_scaled_gemm_mxfp8() -> EmittedKernel {
 
 /// 8. Causal Sliding-Window Online Softmax Attention (`bf16` I/O, `f32` accumulators,
 ///    `D = 32`, `swa_window = 8`, `scale = 1/sqrt(32)` pre-scaled by `log2(e)`).
-pub fn emit_online_softmax_swa_attn_bf16() -> EmittedKernel {
+fn emit_online_softmax_swa_attn_bf16() -> EmittedKernel {
     let scale = 1.0_f64 / (32.0_f64).sqrt();
     let scale_log2e = (scale as f32) * std::f32::consts::LOG2_E;
     let swa_window = 8u32;

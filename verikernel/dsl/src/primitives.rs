@@ -7,22 +7,26 @@ use crate::builder::{
 /// Bank-conflict-free shared-memory XOR swizzle geometries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwizzleLayout {
+    /// 128-byte row pitch with 8-row XOR swizzle period (`(row & 7) << 4`).
     Xor128B,
 }
 
 impl SwizzleLayout {
+    /// Returns the row stride in bytes for this swizzle layout.
     pub const fn row_bytes(self) -> u32 {
         match self {
             Self::Xor128B => 128,
         }
     }
 
+    /// Returns the row-index bitmask used to compute the 16-byte XOR bank offset.
     pub const fn row_mask(self) -> u32 {
         match self {
             Self::Xor128B => 7,
         }
     }
 
+    /// Returns the minimum required shared-memory alignment matching the swizzle period.
     pub const fn align(self) -> SmemAlign {
         match self {
             Self::Xor128B => SmemAlign::B128,
@@ -62,12 +66,14 @@ impl SwizzledTile {
         kb.xor_b32(lin_addr, swiz)
     }
 
+    /// Issues a 16-byte cache-global async copy from `src_global` to swizzled shared address `dst_swiz_addr`.
     pub fn cp_async_16b(&self, kb: &mut KernelBuilder, dst_swiz_addr: Reg32, src_global: Reg64) {
         kb.emit_raw(format!(
             "cp.async.cg.shared.global [{dst_swiz_addr}], [{src_global}], 16;"
         ));
     }
 
+    /// Loads four `m8n8` `b16` matrices from swizzled shared address `swiz_addr` across the warp.
     pub fn ldmatrix_x4_b16(&self, kb: &mut KernelBuilder, swiz_addr: Reg32) -> [Reg32; 4] {
         kb.ldmatrix_x4_b16(swiz_addr)
     }
@@ -134,6 +140,7 @@ impl Mbarrier {
         kb.cluster_sync();
     }
 
+    /// Arms this CTA mbarrier to expect `bytes` of asynchronous transaction completions (`mbarrier.arrive.expect_tx.shared::cta.b64`).
     pub fn expect_tx_cta(&self, kb: &mut KernelBuilder, bytes: u32) {
         let op = self.operand();
         kb.emit_raw(format!(
@@ -167,6 +174,7 @@ impl Mbarrier {
         ));
     }
 
+    /// Spins until this CTA mbarrier completes phase `parity` (`mbarrier.try_wait.parity.shared::cta.b64`).
     pub fn wait_parity(&self, kb: &mut KernelBuilder, parity: u32) {
         let lbl = kb.fresh_label("MBWAIT");
         let p_ok = kb.alloc_p();
@@ -239,11 +247,14 @@ impl TensorMapHandle {
 /// Decomposed lane coordinates (`gid = lane >> 2`, `tid4 = lane & 3`) for `m16n8` MMA tiles.
 #[derive(Clone, Copy, Debug)]
 pub struct MmaLaneCoords {
+    /// Row-group index within the warp (`lane >> 2`, range `0..8`).
     pub gid: Reg32,
+    /// Thread index within the 4-lane row group (`lane & 3`, range `0..4`).
     pub tid4: Reg32,
 }
 
 impl MmaLaneCoords {
+    /// Decomposes a warp lane index into `m16n8` MMA `gid` and `tid4` coordinates.
     pub fn from_lane(kb: &mut KernelBuilder, lane: Reg32) -> Self {
         let gid = kb.shr_u32_imm(lane, 2);
         let tid4 = kb.and_b32_imm(lane, 3);
@@ -258,6 +269,7 @@ pub struct MmaAcc {
 }
 
 impl MmaAcc {
+    /// Initializes a 4-register `f32` `m16n8` accumulator tile to `0.0`.
     pub fn zero(kb: &mut KernelBuilder) -> Self {
         Self {
             regs: [
@@ -333,6 +345,7 @@ impl MmaAcc {
         ));
     }
 
+    /// Multiplies all four `f32` accumulator registers by `factor` and returns the scaled tile.
     pub fn scale_f32(&self, kb: &mut KernelBuilder, factor: RegF32) -> Self {
         Self {
             regs: [

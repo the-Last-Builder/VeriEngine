@@ -181,8 +181,14 @@ if [[ -n "$neutral_hits" ]]; then
   fail=1
 fi
 
+# 9. Verify verikernel-dsl PUBLIC_API.rs byte-for-byte & structural invariants
+if ! python3 "$ROOT/scripts/gen_dsl_api.py" check "$ROOT/.."; then
+  echo "TCB AUDIT FAILED [dsl-public-api]: verikernel/dsl/PUBLIC_API.rs check failed" >&2
+  fail=1
+fi
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
 
-echo "TCB audit OK: 4-crate DAG isolated, kernel-neutral clean, verikernel-core Zero-TCB (0 ffi.rs, 0 external_body, 0 unsafe, 0 build.rs, zero-dep pure-std dsl isolation)"
+echo "TCB audit OK: 4-crate DAG isolated, kernel-neutral clean, verikernel-core Zero-TCB (0 ffi.rs, 0 external_body, 0 unsafe, 0 build.rs, zero-dep pure-std dsl isolation, PUBLIC_API.rs verified)"
