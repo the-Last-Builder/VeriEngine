@@ -152,9 +152,10 @@ pub open spec fn ue8m0_exponent(raw: int) -> int {
 pub open spec fn mma_acc_dtype_valid(kind: MmaKind, acc_dtype: DType) -> bool {
     match kind {
         MmaKind::M16N8K16F16 => matches!(acc_dtype, DType::F16 | DType::F32),
-        MmaKind::M16N8K16Bf16 | MmaKind::M16N8K32MxFp8 | MmaKind::M16N8K64NvFp4 => {
-            matches!(acc_dtype, DType::F32)
-        },
+        MmaKind::M16N8K16Bf16
+        | MmaKind::M16N8K32Fp8 { .. }
+        | MmaKind::M16N8K32MxFp8
+        | MmaKind::M16N8K64NvFp4 => matches!(acc_dtype, DType::F32),
     }
 }
 
@@ -186,9 +187,10 @@ pub fn check_mma_collective(
     }
     let acc_ok = match kind {
         MmaKind::M16N8K16F16 => matches!(acc_dtype, DType::F16 | DType::F32),
-        MmaKind::M16N8K16Bf16 | MmaKind::M16N8K32MxFp8 | MmaKind::M16N8K64NvFp4 => {
-            matches!(acc_dtype, DType::F32)
-        },
+        MmaKind::M16N8K16Bf16
+        | MmaKind::M16N8K32Fp8 { .. }
+        | MmaKind::M16N8K32MxFp8
+        | MmaKind::M16N8K64NvFp4 => matches!(acc_dtype, DType::F32),
     };
     if !acc_ok {
         return Err(

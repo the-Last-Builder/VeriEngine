@@ -67,6 +67,8 @@ pub(super) fn transfer_cvt(
                     | "s64"
                     | "e4m3"
                     | "e4m3x2"
+                    | "e5m2"
+                    | "e5m2x2"
                     | "e2m1"
                     | "e2m1x2"
                     | "ue4m3"
@@ -85,9 +87,11 @@ pub(super) fn transfer_cvt(
     let ftz = inst.has_modifier("ftz");
     let rmode = inst.parse_float_round_mode();
 
-    // 3-operand packed narrowing conversions (`cvt.rn.{bf16x2,f16x2,e2m1x2,e4m3x2,ue8m0x2}.f32 d, hi, lo`).
-    if matches!(dst_ty, "bf16x2" | "f16x2" | "e2m1x2" | "e4m3x2" | "ue8m0x2")
-        && let Some(src2) = inst.operands.get(2)
+    // 3-operand packed narrowing conversions (`cvt.rn.{bf16x2,f16x2,e2m1x2,e4m3x2,e5m2x2,ue8m0x2}.f32 d, hi, lo`).
+    if matches!(
+        dst_ty,
+        "bf16x2" | "f16x2" | "e2m1x2" | "e4m3x2" | "e5m2x2" | "ue8m0x2"
+    ) && let Some(src2) = inst.operands.get(2)
     {
         if src_ty != "f32" {
             return RegVal::Unknown;
@@ -101,6 +105,7 @@ pub(super) fn transfer_cvt(
             "f16x2" => (FloatFormat::F16, SpecDType::F16),
             "e2m1x2" => (FloatFormat::E2m1, SpecDType::E2m1x2),
             "e4m3x2" => (FloatFormat::E4m3, SpecDType::E4m3),
+            "e5m2x2" => (FloatFormat::E5m2, SpecDType::E5m2),
             "ue8m0x2" => (FloatFormat::Ue8m0, SpecDType::Ue8m0),
             _ => return RegVal::Unknown,
         };
@@ -195,6 +200,13 @@ pub(super) fn transfer_cvt(
             },
         ) => est,
         (
+            "e5m2" | "e5m2x2",
+            RegVal::Packed {
+                dtype: SpecDType::E5m2,
+                est,
+            },
+        ) => est,
+        (
             "e2m1" | "e2m1x2",
             RegVal::Packed {
                 dtype: SpecDType::E2m1x2,
@@ -243,8 +255,10 @@ pub(super) fn transfer_cvt(
     // Exact subset-to-superset float widening preserves every representable value bit-for-bit.
     let exact_ue8m0_to_bf16 =
         matches!(src_ty, "ue8m0" | "ue8m0x2") && matches!(dst_ty, "bf16" | "bf16x2");
-    let exact_quant_to_f16 = matches!(src_ty, "e4m3" | "e4m3x2" | "ue4m3" | "e2m1" | "e2m1x2")
-        && matches!(dst_ty, "f16" | "f16x2" | "f32" | "f64");
+    let exact_quant_to_f16 = matches!(
+        src_ty,
+        "e4m3" | "e4m3x2" | "e5m2" | "e5m2x2" | "ue4m3" | "e2m1" | "e2m1x2"
+    ) && matches!(dst_ty, "f16" | "f16x2" | "f32" | "f64");
     let widens = exact_ue8m0_to_bf16
         || exact_quant_to_f16
         || (dst_ty == "f64" && matches!(src_ty, "f16" | "bf16" | "f32" | "f64" | "ue8m0"))
@@ -364,6 +378,7 @@ fn ptx_ty_to_float_format(ty: &str) -> Option<FloatFormat> {
         "bf16" | "bf16x2" => Some(FloatFormat::Bf16),
         "f16" | "f16x2" => Some(FloatFormat::F16),
         "e4m3" | "e4m3x2" => Some(FloatFormat::E4m3),
+        "e5m2" | "e5m2x2" => Some(FloatFormat::E5m2),
         "e2m1" | "e2m1x2" => Some(FloatFormat::E2m1),
         "ue4m3" => Some(FloatFormat::Ue4m3),
         "ue8m0" | "ue8m0x2" => Some(FloatFormat::Ue8m0),
@@ -376,6 +391,7 @@ fn ptx_narrow_packed_dtype(ty: &str) -> Option<SpecDType> {
         "bf16" | "bf16x2" => Some(SpecDType::Bf16),
         "f16" | "f16x2" => Some(SpecDType::F16),
         "e4m3" | "e4m3x2" => Some(SpecDType::E4m3),
+        "e5m2" | "e5m2x2" => Some(SpecDType::E5m2),
         "e2m1" | "e2m1x2" => Some(SpecDType::E2m1x2),
         "ue4m3" => Some(SpecDType::Ue4m3),
         "ue8m0" | "ue8m0x2" => Some(SpecDType::Ue8m0),

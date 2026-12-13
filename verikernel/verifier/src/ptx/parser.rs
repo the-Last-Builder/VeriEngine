@@ -301,6 +301,8 @@ impl Parser {
                     self.pos += 1;
                     if let Some(t) = self.expect_ident(".target arch") {
                         target = match t.as_str() {
+                            "sm_90" => PtxTarget::Sm90,
+                            "sm_90a" => PtxTarget::Sm90a,
                             "sm_120" => PtxTarget::Sm120,
                             "sm_120a" => PtxTarget::Sm120a,
                             _ => PtxTarget::Other(t),

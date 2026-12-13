@@ -6,19 +6,25 @@ mod codecs;
 mod dyadic;
 mod format;
 mod sm120;
+mod sm90;
 
 pub use codecs::{
     CANONICAL_F32_QNAN, CANONICAL_F64_QNAN, bf16_to_f32, bf16x2_binop, bf16x2_fma,
-    cvt_e2m1x2_to_f16x2, cvt_e4m3x2_to_f16x2, cvt_f32x2_to_bf16x2_rn,
-    cvt_f32x2_to_e2m1x2_rn_satfinite, cvt_f32x2_to_e4m3x2_rn_satfinite, cvt_f32x2_to_f16x2_rn,
-    cvt_f32x2_to_ue8m0x2_rp_satfinite, cvt_ue8m0x2_to_bf16x2_rn, e2m1_to_f32, e4m3_to_f32, erf_f64,
-    f16_to_f32, f16x2_binop, f16x2_fma, f32_to_bf16_rn, f32_to_e2m1_rn_satfinite,
-    f32_to_e4m3_rn_satfinite, f32_to_f16_rn, f32_to_ue4m3_rn_sat, f32_to_ue8m0_rp_satfinite,
+    cvt_e2m1x2_to_f16x2, cvt_e4m3x2_to_f16x2, cvt_e5m2x2_to_f16x2, cvt_f32x2_to_bf16x2_rn,
+    cvt_f32x2_to_e2m1x2_rn_satfinite, cvt_f32x2_to_e4m3x2_rn_satfinite,
+    cvt_f32x2_to_e5m2x2_rn_satfinite, cvt_f32x2_to_f16x2_rn, cvt_f32x2_to_ue8m0x2_rp_satfinite,
+    cvt_ue8m0x2_to_bf16x2_rn, e2m1_to_f32, e4m3_to_f32, e5m2_to_f32, erf_f64, f16_to_f32,
+    f16x2_binop, f16x2_fma, f32_to_bf16_rn, f32_to_e2m1_rn_satfinite, f32_to_e4m3_rn_satfinite,
+    f32_to_e5m2_rn_satfinite, f32_to_f16_rn, f32_to_ue4m3_rn_sat, f32_to_ue8m0_rp_satfinite,
     f64_to_f16_rn, round_dy_to_f32, round_dy_to_f32_signed, round_dy_to_f64_signed, ue4m3_to_f32,
     ue8m0_to_f32,
 };
 pub use dyadic::{Dy, MAX_MANTISSA_BITS};
 pub use format::{FloatFormat, FloatFormatSpec, FloatRoundMode};
+pub use sm90::{
+    Sm90TensorCoreConfig, mma_step_error_for_arch, mma_subnormal_anchor_abs_for_arch,
+    sm90_mma_step_error, sm90_wgmma_step_error, wgmma_subnormal_anchor_abs,
+};
 pub use sm120::{
     BlockScaleStaging, FinalRoundMode, SfuErrorEnvelope, SfuOp, Sm120BfmaConfig, mma_step_error,
     mma_subnormal_anchor_abs, sfu_envelope,

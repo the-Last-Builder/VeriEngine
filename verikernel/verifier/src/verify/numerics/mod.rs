@@ -17,7 +17,7 @@ mod transfer;
 
 use super::functional::VerifiedOutputEquiv;
 use super::{Domain, FailureDiagnostic};
-use domain::{BlockState, FloatInterval, range_abs_max};
+use domain::{BlockState, FloatInterval, SmemSummary, range_abs_max};
 use error::certify_error_tolerance;
 use loops::{eval_block_insts, extract_loop_trip_bounds, summarize_natural_loop};
 use transfer::{
@@ -399,6 +399,8 @@ fn run_cfg_forward_pass(
 
     let mut worklist: BTreeSet<(usize, usize)> = BTreeSet::new();
     worklist.insert((rpo_rank[0], 0));
+    let mut published_tma_smem = SmemSummary::default();
+    let mut mbarrier_spin_bbs: BTreeSet<usize> = BTreeSet::new();
     let mut visited_iters = 0usize;
     let max_iters = n.saturating_mul(32).saturating_add(128);
     let mut converged = true;
@@ -419,7 +421,11 @@ fn run_cfg_forward_pass(
         {
             match cfg.loop_shapes.get(&bb_idx) {
                 Some(CanonicalLoopShape::MbarrierSpin { exit_bb, .. }) => {
+                    mbarrier_spin_bbs.insert(bb_idx);
                     eval_block_and_term_taint(bb_idx, &mut st, ctx);
+                    if !published_tma_smem.regions.is_empty() {
+                        st.smem = SmemSummary::join(&st.smem, &published_tma_smem);
+                    }
                     propagate_edge(
                         *exit_bb,
                         st,
@@ -460,6 +466,27 @@ fn run_cfg_forward_pass(
         }
 
         eval_block_and_term_taint(bb_idx, &mut st, ctx);
+        let has_tma_load = cfg.blocks[bb_idx]
+            .insts(&ctx.lowered.entry)
+            .into_iter()
+            .any(|inst| {
+                ctx.lowered
+                    .sites
+                    .tma_sites
+                    .get(&inst.site_id)
+                    .is_some_and(|t| !t.is_store)
+            });
+        if has_tma_load {
+            let next_pub = SmemSummary::join(&published_tma_smem, &st.smem);
+            if next_pub != published_tma_smem {
+                published_tma_smem = next_pub;
+                for &mb_bb in &mbarrier_spin_bbs {
+                    if in_states[mb_bb].is_some() {
+                        worklist.insert((rpo_rank[mb_bb], mb_bb));
+                    }
+                }
+            }
+        }
 
         let succs = cfg.blocks[bb_idx].successors();
 

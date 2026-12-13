@@ -253,6 +253,7 @@ pub(super) fn emit_obligation_assertions(
                 byte_offset,
                 *swizzle,
                 swizzle_row,
+                ctx.var_table,
                 "",
                 None,
             );
@@ -262,6 +263,7 @@ pub(super) fn emit_obligation_assertions(
                 other_byte_offset,
                 *other_swizzle,
                 other_swizzle_row,
+                ctx.var_table,
                 sfx,
                 Some(&cloned),
             );

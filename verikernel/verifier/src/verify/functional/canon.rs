@@ -160,6 +160,7 @@ fn spec_dtype_tag(dt: SpecDType) -> u32 {
         SpecDType::E2m1x2 => 19,
         SpecDType::Ue4m3 => 20,
         SpecDType::Ue8m0 => 21,
+        SpecDType::E5m2 => 22,
     }
 }
 
@@ -176,6 +177,7 @@ fn tag_to_spec_dtype(tag: u32) -> SpecDType {
         18 => SpecDType::E4m3,
         19 => SpecDType::E2m1x2,
         20 => SpecDType::Ue4m3,
+        22 => SpecDType::E5m2,
         _ => SpecDType::Ue8m0,
     }
 }

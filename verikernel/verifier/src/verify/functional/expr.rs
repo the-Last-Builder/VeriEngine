@@ -1196,9 +1196,10 @@ const fn spec_dtype_rank(dt: SpecDType) -> u8 {
         SpecDType::Bf16 => 6,
         SpecDType::F32 => 7,
         SpecDType::E4m3 => 8,
-        SpecDType::E2m1x2 => 9,
-        SpecDType::Ue4m3 => 10,
-        SpecDType::Ue8m0 => 11,
+        SpecDType::E5m2 => 9,
+        SpecDType::E2m1x2 => 10,
+        SpecDType::Ue4m3 => 11,
+        SpecDType::Ue8m0 => 12,
     }
 }
 

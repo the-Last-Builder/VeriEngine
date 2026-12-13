@@ -148,7 +148,7 @@ impl<'a> LowerCtx<'a> {
                 width: AddrWidth::U64Offset,
             },
             "%laneid" => u64_lin(self.laneid_var, VarScope::ThreadLocal),
-            "%warpid" => u64_lin(self.warpid_var, VarScope::ThreadLocal),
+            "%warpid" => u64_lin(self.warpid_var, VarScope::WarpUniform),
             "%ctaid.x" => u64_lin(self.ctaid_vars[0], VarScope::CtaUniform),
             "%ctaid.y" => u64_lin(self.ctaid_vars[1], VarScope::CtaUniform),
             "%ctaid.z" => u64_lin(self.ctaid_vars[2], VarScope::CtaUniform),
@@ -291,14 +291,118 @@ impl<'a> LowerCtx<'a> {
             PredVal::And(a, b) | PredVal::Or(a, b) => {
                 self.is_warp_uniform(a) && self.is_warp_uniform(b)
             }
-            PredVal::Opaque { .. } => false,
+            PredVal::Opaque { scope } => matches!(
+                scope,
+                VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+            ),
         }
     }
 
     fn expr_is_warp_uniform(&self, e: &LinearExpr) -> bool {
-        e.terms
-            .iter()
-            .all(|t| t.scope == VarScope::CtaUniform || t.var_id == self.warpid_var)
+        e.terms.iter().all(|t| {
+            matches!(
+                t.scope,
+                VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+            ) || t.var_id == self.warpid_var
+                || t.var_id == self.warpgroup_id_var
+                || t.var_id == self.wg_warp_var
+        })
+    }
+
+    /// Normalizes canonical 1D `tid.x` / `warpid` threshold comparisons into their mathematically
+    /// equivalent `WarpgroupUniform` (`warpgroup_id`) or `WarpUniform` (`warpid`) comparisons.
+    fn normalize_warpgroup_warp_cmp(
+        &self,
+        lhs: LinearExpr,
+        op: CmpOp,
+        rhs: LinearExpr,
+    ) -> LinearCmp {
+        let is_1d = self.launch.block[1] == 1 && self.launch.block[2] == 1;
+        let try_norm =
+            |var_e: &LinearExpr, cmp_op: CmpOp, const_e: &LinearExpr| -> Option<LinearCmp> {
+                let c = expr_as_const(const_e)?;
+                let (target_var, target_scope, stride) =
+                    if is_1d && is_unit_var(var_e, self.tid_x_var) {
+                        if (c % 128 == 0 && matches!(cmp_op, CmpOp::Lt | CmpOp::Ge))
+                            || ((c + 1) % 128 == 0 && matches!(cmp_op, CmpOp::Le | CmpOp::Gt))
+                        {
+                            (self.warpgroup_id_var, VarScope::WarpgroupUniform, 128i64)
+                        } else if (c % 32 == 0 && matches!(cmp_op, CmpOp::Lt | CmpOp::Ge))
+                            || ((c + 1) % 32 == 0 && matches!(cmp_op, CmpOp::Le | CmpOp::Gt))
+                        {
+                            (self.warpid_var, VarScope::WarpUniform, 32i64)
+                        } else {
+                            return None;
+                        }
+                    } else if is_unit_var(var_e, self.warpid_var)
+                        && ((c % 4 == 0 && matches!(cmp_op, CmpOp::Lt | CmpOp::Ge))
+                            || ((c + 1) % 4 == 0 && matches!(cmp_op, CmpOp::Le | CmpOp::Gt)))
+                    {
+                        (self.warpgroup_id_var, VarScope::WarpgroupUniform, 4i64)
+                    } else {
+                        return None;
+                    };
+                let (norm_op, k) = match cmp_op {
+                    CmpOp::Lt => (CmpOp::Lt, c.div_euclid(stride)),
+                    CmpOp::Ge => (CmpOp::Ge, c.div_euclid(stride)),
+                    CmpOp::Le => (CmpOp::Lt, (c + 1).div_euclid(stride)),
+                    CmpOp::Gt => (CmpOp::Ge, (c + 1).div_euclid(stride)),
+                    CmpOp::Eq | CmpOp::Ne => return None,
+                };
+                Some(LinearCmp {
+                    lhs: expr_var(target_var, target_scope),
+                    op: norm_op,
+                    rhs: expr_const(k),
+                })
+            };
+        if let Some(c) = try_norm(&lhs, op, &rhs) {
+            return c;
+        }
+        let flipped_op = match op {
+            CmpOp::Eq => CmpOp::Eq,
+            CmpOp::Ne => CmpOp::Ne,
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+        };
+        if let Some(c) = try_norm(&rhs, flipped_op, &lhs) {
+            return c;
+        }
+        LinearCmp { lhs, op, rhs }
+    }
+
+    fn merge_gmma_desc_const(
+        region_id: u32,
+        byte_offset: LinearExpr,
+        prev_encoded: u64,
+        const_bits: u64,
+    ) -> Option<SymVal> {
+        if (const_bits & 0x3fff) != 0 {
+            return None;
+        }
+        let encoded = prev_encoded | const_bits;
+        let allowed_mask: u64 = (0x3fffu64 << 16) | (0x3fffu64 << 32) | (0x3u64 << 62);
+        if (encoded & !allowed_mask) != 0 {
+            return None;
+        }
+        let lbo_bytes = (((encoded >> 16) & 0x3fff) as u32).saturating_mul(16);
+        let sbo_bytes = (((encoded >> 32) & 0x3fff) as u32).saturating_mul(16);
+        let swizzle = match (encoded >> 62) & 0x3 {
+            0 => SwizzleKind::Linear,
+            1 => SwizzleKind::Xor128B,
+            2 => SwizzleKind::Xor64B,
+            3 => SwizzleKind::Xor32B,
+            _ => return None,
+        };
+        Some(SymVal::GmmaDesc {
+            region_id,
+            byte_offset,
+            lbo_bytes,
+            sbo_bytes,
+            swizzle,
+            encoded_const: encoded,
+        })
     }
 
     fn eval_lane_only_pred(&self, pred: &PredVal) -> Option<u32> {
@@ -760,8 +864,8 @@ impl<'a> LowerCtx<'a> {
                     return;
                 };
                 let v = self.eval_operand(src_op, env);
-                // Preserve `SharedPtr` provenance across 32<->64-bit integer conversions (`cvt.u32.u64`, `cvt.u64.u32`).
-                if matches!(v, SymVal::SharedPtr { .. })
+                // Preserve `SharedPtr` and `GmmaDesc` provenance across 32<->64-bit integer conversions.
+                if matches!(v, SymVal::SharedPtr { .. } | SymVal::GmmaDesc { .. })
                     && inst.modifiers.windows(2).any(|w| {
                         matches!(
                             (w[0].as_str(), w[1].as_str()),
@@ -1202,6 +1306,36 @@ impl<'a> LowerCtx<'a> {
                     .as_ref()
                     .and_then(|v| self.sym_as_linear(v))
                     .and_then(|(eb, _)| expr_as_const(&eb));
+                // Hopper GMMA SMEM descriptor start-address shift: `SharedPtr >> 4`.
+                if let Some(SymVal::SharedPtr {
+                    region_id,
+                    byte_offset,
+                    swizzle,
+                    target_rank: None,
+                }) = a
+                {
+                    if shift_opt == Some(4) {
+                        env.regs.insert(
+                            dst,
+                            SymVal::GmmaDesc {
+                                region_id,
+                                byte_offset,
+                                lbo_bytes: 0,
+                                sbo_bytes: 0,
+                                swizzle: swizzle.map(|s| s.kind).unwrap_or(SwizzleKind::Linear),
+                                encoded_const: 0,
+                            },
+                        );
+                        return;
+                    }
+                    env.regs.insert(
+                        dst,
+                        SymVal::Opaque {
+                            scope: expr_scope(&byte_offset),
+                        },
+                    );
+                    return;
+                }
                 // Granlund-Montgomery `mul.hi` -> `shr` division certification.
                 if let Some(SymVal::MulHiMagic {
                     base,
@@ -1307,16 +1441,29 @@ impl<'a> LowerCtx<'a> {
                         return;
                     }
                     let is_1d = self.launch.block[1] == 1 && self.launch.block[2] == 1;
+                    // Exact `tid.x >> 7` (`warpgroup_id`) and `warpid >> 2` (`warpgroup_id`).
+                    if (is_1d && is_unit_var(&ea, self.tid_x_var) && shift == 7)
+                        || (is_unit_var(&ea, self.warpid_var) && shift == 2)
+                    {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_var(self.warpgroup_id_var, VarScope::WarpgroupUniform),
+                                width: AddrWidth::U64Offset,
+                            },
+                        );
+                        return;
+                    }
                     // Exact `tid.x >> {1..=5}` for 1D blocks (`tid.x == 32*warpid + laneid`).
                     if is_1d && is_unit_var(&ea, self.tid_x_var) && (1..=5).contains(&shift) {
                         let e = match shift {
-                            5 => expr_var(self.warpid_var, VarScope::ThreadLocal),
+                            5 => expr_var(self.warpid_var, VarScope::WarpUniform),
                             4 => expr_normalize(
                                 &[
                                     LinearTerm {
                                         coeff: 2,
                                         var_id: self.warpid_var,
-                                        scope: VarScope::ThreadLocal,
+                                        scope: VarScope::WarpUniform,
                                     },
                                     LinearTerm {
                                         coeff: 1,
@@ -1331,7 +1478,7 @@ impl<'a> LowerCtx<'a> {
                                     LinearTerm {
                                         coeff: 4,
                                         var_id: self.warpid_var,
-                                        scope: VarScope::ThreadLocal,
+                                        scope: VarScope::WarpUniform,
                                     },
                                     LinearTerm {
                                         coeff: 2,
@@ -1351,7 +1498,7 @@ impl<'a> LowerCtx<'a> {
                                     LinearTerm {
                                         coeff: 8,
                                         var_id: self.warpid_var,
-                                        scope: VarScope::ThreadLocal,
+                                        scope: VarScope::WarpUniform,
                                     },
                                     LinearTerm {
                                         coeff: 1,
@@ -1366,7 +1513,7 @@ impl<'a> LowerCtx<'a> {
                                     LinearTerm {
                                         coeff: 16,
                                         var_id: self.warpid_var,
-                                        scope: VarScope::ThreadLocal,
+                                        scope: VarScope::WarpUniform,
                                     },
                                     LinearTerm {
                                         coeff: 2,
@@ -1433,6 +1580,32 @@ impl<'a> LowerCtx<'a> {
                             dst,
                             SymVal::Linear {
                                 expr: e,
+                                width: AddrWidth::U64Offset,
+                            },
+                        );
+                        return;
+                    }
+                    // Exact `(laneid >> 3) >> 1 == lane_bit4`.
+                    let shr3 = expr_normalize(
+                        &[
+                            LinearTerm {
+                                coeff: 2,
+                                var_id: self.lane_bit4_var,
+                                scope: VarScope::ThreadLocal,
+                            },
+                            LinearTerm {
+                                coeff: 1,
+                                var_id: self.lane_bit3_var,
+                                scope: VarScope::ThreadLocal,
+                            },
+                        ],
+                        0,
+                    );
+                    if ea == shr3 && shift == 1 {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_var(self.lane_bit4_var, VarScope::ThreadLocal),
                                 width: AddrWidth::U64Offset,
                             },
                         );
@@ -1507,6 +1680,35 @@ impl<'a> LowerCtx<'a> {
                 }
                 let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
                 let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                // Preserve GMMA descriptor / SMEM address low-bit masks (`& 0x3fff` or `& 0x3ffff`).
+                match (&a, &b) {
+                    (Some(g @ SymVal::GmmaDesc { .. }), Some(other))
+                    | (Some(other), Some(g @ SymVal::GmmaDesc { .. }))
+                        if self
+                            .sym_as_linear(other)
+                            .and_then(|(e, _)| expr_as_const(&e))
+                            .is_some_and(|m| (m & 0x3fff) == 0x3fff) =>
+                    {
+                        env.regs.insert(dst, g.clone());
+                        return;
+                    }
+                    (Some(s @ SymVal::SharedPtr { region_id, .. }), Some(other))
+                    | (Some(other), Some(s @ SymVal::SharedPtr { region_id, .. }))
+                        if self
+                            .sym_as_linear(other)
+                            .and_then(|(e, _)| expr_as_const(&e))
+                            .is_some_and(|m| (m & 0x3ffff) == 0x3ffff)
+                            && self
+                                .smem_by_name
+                                .values()
+                                .find(|sm| sm.region_id == *region_id)
+                                .is_some_and(|sm| sm.size_bytes <= 0x40000) =>
+                    {
+                        env.regs.insert(dst, s.clone());
+                        return;
+                    }
+                    _ => {}
+                }
                 if let (Some((ea, wa)), Some((eb, wb))) = (
                     a.as_ref().and_then(|v| self.sym_as_linear(v)),
                     b.as_ref().and_then(|v| self.sym_as_linear(v)),
@@ -1543,6 +1745,16 @@ impl<'a> LowerCtx<'a> {
                                 SymVal::Linear {
                                     expr: expr_const(0),
                                     width,
+                                },
+                            );
+                            return;
+                        }
+                        if is_unit_var(val_e, self.warpid_var) && mask == 3 {
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: expr_var(self.wg_warp_var, VarScope::WarpUniform),
+                                    width: AddrWidth::U64Offset,
                                 },
                             );
                             return;
@@ -1669,6 +1881,43 @@ impl<'a> LowerCtx<'a> {
                             },
                         );
                         return;
+                    }
+                }
+                // Hopper GMMA 64-bit SMEM descriptor upper-field merge (`or.b64 desc, addr14, const_fields`).
+                if is_64 {
+                    match (&a, &b) {
+                        (
+                            Some(SymVal::GmmaDesc {
+                                region_id,
+                                byte_offset,
+                                encoded_const,
+                                ..
+                            }),
+                            Some(other),
+                        )
+                        | (
+                            Some(other),
+                            Some(SymVal::GmmaDesc {
+                                region_id,
+                                byte_offset,
+                                encoded_const,
+                                ..
+                            }),
+                        ) => {
+                            if let Some((e, _)) = self.sym_as_linear(other)
+                                && let Some(cb) = expr_as_const(&e)
+                                && let Some(merged) = Self::merge_gmma_desc_const(
+                                    *region_id,
+                                    byte_offset.duplicate(),
+                                    *encoded_const,
+                                    cb as u64,
+                                )
+                            {
+                                env.regs.insert(dst, merged);
+                                return;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 // Shared-memory address bit-packing `(smem + aligned_off) | small_col`.
@@ -1929,11 +2178,7 @@ impl<'a> LowerCtx<'a> {
                             || (self.var_table.expr_is_provably_nonneg(&ea)
                                 && self.var_table.expr_is_provably_nonneg(&eb))
                         {
-                            let cmp = LinearCmp {
-                                lhs: ea,
-                                op: op_k,
-                                rhs: eb,
-                            };
+                            let cmp = self.normalize_warpgroup_warp_cmp(ea, op_k, eb);
                             self.sites.setp_cmps.insert(inst.site_id, cmp.duplicate());
                             let repr = parse_iv_repr(inst);
                             self.setp_cmp_reprs.push((cmp.duplicate(), repr));
@@ -2576,6 +2821,80 @@ impl<'a> LowerCtx<'a> {
                         None
                     },
                     target_rank,
+                }
+            }
+            (
+                Some(SymVal::GmmaDesc {
+                    region_id,
+                    byte_offset,
+                    lbo_bytes,
+                    sbo_bytes,
+                    swizzle,
+                    encoded_const,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::GmmaDesc {
+                    region_id,
+                    byte_offset,
+                    lbo_bytes,
+                    sbo_bytes,
+                    swizzle,
+                    encoded_const,
+                }),
+            ) if is_u64 && self.sym_as_linear(other).is_some() => {
+                let Some((off, _)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                if let Some(c) = expr_as_const(&off) {
+                    let c_u64 = c as u64;
+                    if (c_u64 & 0x3fff) == 0 && (encoded_const & c_u64) == 0 {
+                        if let Some(merged) = Self::merge_gmma_desc_const(
+                            region_id,
+                            byte_offset,
+                            encoded_const,
+                            c_u64,
+                        ) {
+                            return merged;
+                        }
+                        return SymVal::Opaque {
+                            scope: VarScope::ThreadLocal,
+                        };
+                    }
+                    if (0..16384).contains(&c) {
+                        return SymVal::GmmaDesc {
+                            region_id,
+                            byte_offset: expr_add(&byte_offset, &expr_const(c * 16)),
+                            lbo_bytes,
+                            sbo_bytes,
+                            swizzle,
+                            encoded_const,
+                        };
+                    }
+                    return SymVal::Opaque {
+                        scope: expr_scope(&byte_offset),
+                    };
+                }
+                if self
+                    .var_table
+                    .expr_bounds(&off)
+                    .is_some_and(|(lo, hi)| lo >= 0 && hi < 16384)
+                {
+                    return SymVal::GmmaDesc {
+                        region_id,
+                        byte_offset: expr_add(&byte_offset, &expr_scale(&off, 16)),
+                        lbo_bytes,
+                        sbo_bytes,
+                        swizzle,
+                        encoded_const,
+                    };
+                }
+                SymVal::Opaque {
+                    scope: combine_scopes(expr_scope(&byte_offset), expr_scope(&off)),
                 }
             }
             (a, b) => SymVal::Opaque {

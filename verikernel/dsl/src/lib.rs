@@ -1,4 +1,5 @@
-//! Zero-dependency pure-`std` authoring eDSL for NVIDIA Blackwell (`sm_120a`) canonical PTX.
+//! Zero-dependency pure-`std` authoring eDSL for canonical NVIDIA Hopper (`sm_90`/`sm_90a`)
+//! and Blackwell (`sm_120a`) PTX kernels.
 //!
 //! Mechanically enforced by `verikernel/scripts/audit-tcb.sh` (`cargo tree` + manifest audit)
 //! to carry **zero** dependencies — sharing neither verification code nor JSON schemas with
@@ -255,5 +256,104 @@ mod tests {
             "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{}, {}, {}, {}}}, [{s_addr}];",
             m4t[0], m4t[1], m4t[2], m4t[3]
         )));
+    }
+
+    #[test]
+    fn hopper_wgmma_multicast_named_bar_and_e5m2_emit_canonical_ptx() {
+        assert_eq!(SwizzleLayout::NoSwizzle.gmma_layout_type(), 0);
+        assert_eq!(SwizzleLayout::Xor128B.gmma_layout_type(), 1);
+        assert_eq!(SwizzleLayout::Xor64B.gmma_layout_type(), 2);
+        assert_eq!(SwizzleLayout::Xor32B.gmma_layout_type(), 3);
+
+        let mut kb = KernelBuilder::new_sm90a("k_hopper");
+        let tmap = kb.param_tensor_map("tmap_a");
+        let out_ptr = kb.param_ptr("out");
+        let mut arena = ExternSmemArena::declare(&mut kb, "smem");
+        let a_tile = arena.alloc(2048, SmemAlign::B128);
+        let b_tile = arena.alloc(2048, SmemAlign::B128);
+        let mb_slice = arena.alloc(8, SmemAlign::B16);
+
+        let wg = kb.warpgroup_id();
+        let r_a = a_tile.addr(&mut kb);
+        let r_b = b_tile.addr(&mut kb);
+        let mbar = Mbarrier::from_addr(mb_slice.addr(&mut kb));
+        let c0 = kb.const_u32(0);
+
+        kb.setmaxnreg_dec(40);
+        kb.setmaxnreg_inc(168);
+        mbar.init_cta(&mut kb, 128);
+        mbar.expect_tx_cta(&mut kb, 2048);
+        tmap.load_g2s_multicast(&mut kb, r_a, &[c0, c0], &mbar, 0b11)
+            .expect("multicast TMA");
+        assert!(
+            tmap.load_g2s_multicast(&mut kb, r_a, &[c0, c0], &mbar, 0)
+                .is_err()
+        );
+        mbar.arrive_cta(&mut kb);
+        mbar.wait_parity_reg(&mut kb, c0);
+        kb.bar_arrive_named(1, 128);
+        kb.bar_sync_named(1, 128);
+
+        let a_desc = kb.gmma_smem_desc(r_a, 16, 1024, SwizzleLayout::Xor128B);
+        let b_desc = kb.gmma_smem_desc(r_b, 16, 1024, SwizzleLayout::Xor64B);
+        let a_desc_next = kb.gmma_desc_add_byte_offset(a_desc, 32);
+
+        let d = [
+            kb.const_f32(0.0),
+            kb.const_f32(0.0),
+            kb.const_f32(0.0),
+            kb.const_f32(0.0),
+        ];
+        kb.wgmma_fence();
+        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, 8, false, false, false, false, false)
+            .expect("wgmma ss bf16");
+        kb.wgmma_rs_bf16_f32(&d, [c0, c0, c0, c0], b_desc, 8, true, false, false, false)
+            .expect("wgmma rs bf16");
+        kb.wgmma_ss_f16_f32(&d, a_desc_next, b_desc, 8, true, false, false, false, false)
+            .expect("wgmma ss f16");
+        kb.wgmma_ss_fp8_f32(&d, a_desc, b_desc, 8, true, false, true, false, false)
+            .expect("wgmma ss fp8");
+        kb.wgmma_rs_fp8_f32(
+            &d,
+            [c0, c0, c0, c0],
+            b_desc,
+            8,
+            false,
+            true,
+            true,
+            false,
+            false,
+        )
+        .expect("wgmma rs fp8");
+        kb.wgmma_commit_group();
+        kb.wgmma_wait_group(0);
+
+        kb.stmatrix_x1_b16(r_a, c0, false);
+        kb.stmatrix_x2_b16(r_a, [c0, c0], true);
+        kb.stmatrix_x4_b16(r_a, [c0, c0, c0, c0], false);
+
+        let mut acc = MmaAcc::zero(&mut kb);
+        acc.mma_fp8(&mut kb, [c0, c0, c0, c0], [c0, c0], true, false);
+        kb.st_global_f32x2_as_e5m2x2(out_ptr, d[0], d[1]);
+        let _f16x2 = kb.ld_global_e5m2x2_as_f16x2(out_ptr);
+
+        let (ptx, _) = kb.finish();
+        assert!(ptx.contains(".target sm_90a"));
+        assert!(ptx.contains(&format!("shr.u32 {wg},")));
+        assert!(ptx.contains("setmaxnreg.dec.sync.aligned.u32 40;"));
+        assert!(ptx.contains("setmaxnreg.inc.sync.aligned.u32 168;"));
+        assert!(ptx.contains(".multicast::cluster"));
+        assert!(ptx.contains("mbarrier.arrive.shared::cta.b64 _,"));
+        assert!(ptx.contains("bar.arrive 1, 128;"));
+        assert!(ptx.contains("bar.sync 1, 128;"));
+        assert!(ptx.contains("wgmma.fence.sync.aligned;"));
+        assert!(ptx.contains("wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16"));
+        assert!(ptx.contains("wgmma.mma_async.sync.aligned.m64n8k32.f32.e5m2.e4m3"));
+        assert!(ptx.contains("wgmma.commit_group.sync.aligned;"));
+        assert!(ptx.contains("wgmma.wait_group.sync.aligned 0;"));
+        assert!(ptx.contains("stmatrix.sync.aligned.m8n8.x4.shared.b16"));
+        assert!(ptx.contains("mma.sync.aligned.m16n8k32.row.col.f32.e5m2.e4m3.f32"));
+        assert!(ptx.contains("cvt.rn.satfinite.e5m2x2.f32"));
+        assert!(ptx.contains("cvt.rn.f16x2.e5m2x2"));
     }
 }

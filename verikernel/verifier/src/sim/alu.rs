@@ -4,11 +4,12 @@
 use super::memory::{ResolvedTensorMap, SimError, SimErrorKind, TMAP_HANDLE_BASE, req_op, req_reg};
 use crate::hw_numerics::{
     CANONICAL_F32_QNAN, CANONICAL_F64_QNAN, Dy, FloatRoundMode, bf16_to_f32, bf16x2_binop,
-    bf16x2_fma, cvt_e2m1x2_to_f16x2, cvt_e4m3x2_to_f16x2, cvt_f32x2_to_bf16x2_rn,
-    cvt_f32x2_to_e2m1x2_rn_satfinite, cvt_f32x2_to_e4m3x2_rn_satfinite, cvt_f32x2_to_f16x2_rn,
-    cvt_f32x2_to_ue8m0x2_rp_satfinite, cvt_ue8m0x2_to_bf16x2_rn, f16_to_f32, f16x2_binop,
-    f16x2_fma, f32_to_bf16_rn, f32_to_e4m3_rn_satfinite, f32_to_f16_rn, round_dy_to_f32_signed,
-    round_dy_to_f64_signed,
+    bf16x2_fma, cvt_e2m1x2_to_f16x2, cvt_e4m3x2_to_f16x2, cvt_e5m2x2_to_f16x2,
+    cvt_f32x2_to_bf16x2_rn, cvt_f32x2_to_e2m1x2_rn_satfinite, cvt_f32x2_to_e4m3x2_rn_satfinite,
+    cvt_f32x2_to_e5m2x2_rn_satfinite, cvt_f32x2_to_f16x2_rn, cvt_f32x2_to_ue8m0x2_rp_satfinite,
+    cvt_ue8m0x2_to_bf16x2_rn, e4m3_to_f32, e5m2_to_f32, f16_to_f32, f16x2_binop, f16x2_fma,
+    f32_to_bf16_rn, f32_to_e4m3_rn_satfinite, f32_to_e5m2_rn_satfinite, f32_to_f16_rn,
+    round_dy_to_f32_signed, round_dy_to_f64_signed,
 };
 use crate::ptx::ast::{Operand, PtxInst};
 use std::cmp::Ordering;
@@ -1810,6 +1811,12 @@ fn execute_cvt(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<()
         t.set_u64(&dst, u64::from(cvt_f32x2_to_e4m3x2_rn_satfinite(hi, lo)));
         return Ok(());
     }
+    if full.contains("e5m2x2.f32") {
+        let hi = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        let lo = flush_f32_ftz(ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?, ftz);
+        t.set_u64(&dst, u64::from(cvt_f32x2_to_e5m2x2_rn_satfinite(hi, lo)));
+        return Ok(());
+    }
     if full.contains("ue8m0x2.f32") {
         let hi = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
         let lo = flush_f32_ftz(ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?, ftz);
@@ -1826,12 +1833,24 @@ fn execute_cvt(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<()
     } else if full.contains("e4m3.f32") {
         let f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
         t.set_u64(&dst, u64::from(f32_to_e4m3_rn_satfinite(f)));
+    } else if full.contains("e5m2.f32") {
+        let f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        t.set_u64(&dst, u64::from(f32_to_e5m2_rn_satfinite(f)));
+    } else if full.contains("f32.e4m3") {
+        t.set_f32(&dst, e4m3_to_f32((src_u & 0xff) as u8));
+    } else if full.contains("f32.e5m2") {
+        t.set_f32(&dst, e5m2_to_f32((src_u & 0xff) as u8));
     } else if full.contains("f16x2.e2m1x2") {
         t.set_u64(&dst, u64::from(cvt_e2m1x2_to_f16x2((src_u & 0xff) as u8)));
     } else if full.contains("f16x2.e4m3x2") {
         t.set_u64(
             &dst,
             u64::from(cvt_e4m3x2_to_f16x2((src_u & 0xffff) as u16)),
+        );
+    } else if full.contains("f16x2.e5m2x2") {
+        t.set_u64(
+            &dst,
+            u64::from(cvt_e5m2x2_to_f16x2((src_u & 0xffff) as u16)),
         );
     } else if full.contains("f32.f32") {
         let mut f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);

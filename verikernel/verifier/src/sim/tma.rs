@@ -26,18 +26,23 @@ pub(super) struct CpAsyncState {
 #[derive(Clone, Debug, Default)]
 struct MbarrierObj {
     initialized: bool,
+    expected_arrivals: u32,
+    current_arrivals: u32,
     completed_phases: u32,
-    phase_armed: bool,
     expected_tx: u32,
     completed_tx: u32,
 }
 
 impl MbarrierObj {
     fn maybe_complete_phase(&mut self) {
-        if self.initialized && self.phase_armed && self.completed_tx >= self.expected_tx {
+        if self.initialized
+            && self.expected_arrivals > 0
+            && self.current_arrivals >= self.expected_arrivals
+            && self.completed_tx >= self.expected_tx
+        {
+            self.current_arrivals -= self.expected_arrivals;
             self.completed_tx -= self.expected_tx;
             self.expected_tx = 0;
-            self.phase_armed = false;
             self.completed_phases = self.completed_phases.saturating_add(1);
         }
     }
@@ -90,12 +95,12 @@ pub(super) fn execute_mbarrier(
         let mb_u64 = ctx.eval_mem_addr(req_op(inst, 0)?, regs, inst.line)?;
         let mb_off = eval_smem_addr_u32(mb_u64, inst.line)? as usize;
         let arrive_cnt = ctx.eval_u64(req_op(inst, 1)?, regs, inst.line)?;
-        if arrive_cnt != 1 {
+        if arrive_cnt == 0 || arrive_cnt > u64::from(u32::MAX) {
             return Err(SimError {
                 line: inst.line,
                 kind: SimErrorKind::MbarrierProtocol,
                 message: format!(
-                    "canonical mbarrier.init expects arrive count 1, got {arrive_cnt}"
+                    "canonical mbarrier.init expects positive 32-bit arrive count, got {arrive_cnt}"
                 ),
             });
         }
@@ -103,14 +108,16 @@ pub(super) fn execute_mbarrier(
             mb_off,
             MbarrierObj {
                 initialized: true,
+                expected_arrivals: arrive_cnt as u32,
+                current_arrivals: 0,
                 completed_phases: 0,
-                phase_armed: false,
                 expected_tx: 0,
                 completed_tx: 0,
             },
         );
     } else if inst.has_modifier("expect_tx") {
-        let (mb_op_idx, tx_op_idx) = if inst.has_modifier("arrive") {
+        let is_arrive = inst.has_modifier("arrive");
+        let (mb_op_idx, tx_op_idx) = if is_arrive {
             (1usize, 2usize)
         } else {
             (0usize, 1usize)
@@ -124,8 +131,41 @@ pub(super) fn execute_mbarrier(
             message: "mbarrier.arrive.expect_tx on uninitialized barrier".to_string(),
         })?;
         mb.expected_tx = mb.expected_tx.saturating_add(tx);
-        mb.phase_armed = true;
+        if is_arrive {
+            mb.current_arrivals = mb.current_arrivals.saturating_add(1);
+        }
         mb.maybe_complete_phase();
+    } else if inst.has_modifier("arrive") {
+        let mb_op = inst
+            .operands
+            .iter()
+            .find(|o| matches!(o, Operand::Mem { .. }))
+            .or_else(|| inst.operands.get(1))
+            .ok_or_else(|| SimError {
+                line: inst.line,
+                kind: SimErrorKind::InvalidOperand,
+                message: "mbarrier.arrive missing shared address operand".to_string(),
+            })?;
+        let mb_u64 = ctx.eval_mem_addr(mb_op, regs, inst.line)?;
+        let mb_off = eval_smem_addr_u32(mb_u64, inst.line)? as usize;
+        let count = if inst.operands.len() >= 3 {
+            ctx.eval_u64(req_op(inst, 2)?, regs, inst.line)? as u32
+        } else {
+            1
+        };
+        let mb = tma.mbarriers.get_mut(&mb_off).ok_or_else(|| SimError {
+            line: inst.line,
+            kind: SimErrorKind::MbarrierProtocol,
+            message: "mbarrier.arrive on uninitialized barrier".to_string(),
+        })?;
+        let phase_before = mb.completed_phases;
+        mb.current_arrivals = mb.current_arrivals.saturating_add(count);
+        mb.maybe_complete_phase();
+        if let Some(Operand::Reg(dst)) = inst.operands.first()
+            && dst != "_"
+        {
+            regs.set_u64(dst, u64::from(phase_before & 1));
+        }
     } else if inst.has_modifier("try_wait") {
         let pred_dst = req_reg(inst, 0)?.to_string();
         let mb_u64 = ctx.eval_mem_addr(req_op(inst, 1)?, regs, inst.line)?;
@@ -609,7 +649,7 @@ fn execute_tma_linear(
     let pos_global = inst.modifiers.iter().position(|m| m == "global");
     match (pos_shared, pos_global) {
         (Some(ps), Some(pg)) if ps < pg => {
-            // Linear G2S: [dst_smem], [src_global], size_bytes, [mbar]
+            // Linear G2S: [dst_smem], [src_global], size_bytes, [mbar][, ctaMask]
             let dst_u64 = ctx.eval_mem_addr(req_op(inst, 0)?, th.regs, inst.line)?;
             let dst_raw = eval_smem_addr_u32(dst_u64, inst.line)?;
             let src_global = ctx.eval_mem_addr(req_op(inst, 1)?, th.regs, inst.line)?;
@@ -617,44 +657,63 @@ fn execute_tma_linear(
             let mb_u64 = ctx.eval_mem_addr(req_op(inst, 3)?, th.regs, inst.line)?;
             let mb_raw = eval_smem_addr_u32(mb_u64, inst.line)?;
             let is_cluster = inst.has_modifier("shared::cluster");
-            let (target_cta, smem_base) =
-                decode_smem_addr(dst_raw, th.cta_idx, smems.len(), is_cluster, inst.line)?;
-            let (mb_cta, mb_off) =
-                decode_smem_addr(mb_raw, th.cta_idx, smems.len(), is_cluster, inst.line)?;
+            let target_ctas: Vec<(usize, usize, usize, usize)> =
+                if inst.modifiers.iter().any(|m| m.starts_with("multicast"))
+                    && inst.operands.len() >= 5
+                {
+                    let mask = ctx.eval_u64(req_op(inst, 4)?, th.regs, inst.line)? as u32;
+                    let off = (dst_raw % CLUSTER_SMEM_STRIDE) as usize;
+                    let mb_off = (mb_raw % CLUSTER_SMEM_STRIDE) as usize;
+                    (0..smems.len())
+                        .filter(|&r| (mask & (1u32 << r)) != 0)
+                        .map(|r| (r, off, r, mb_off))
+                        .collect()
+                } else {
+                    let (target_cta, smem_base) =
+                        decode_smem_addr(dst_raw, th.cta_idx, smems.len(), is_cluster, inst.line)?;
+                    let (mb_cta, mb_off) =
+                        decode_smem_addr(mb_raw, th.cta_idx, smems.len(), is_cluster, inst.line)?;
+                    vec![(target_cta, smem_base, mb_cta, mb_off)]
+                };
             let (buf_idx, off) = gmem.resolve_addr(src_global, inst.line)?;
             let loaded =
                 gmem.read_bytes_region(buf_idx, off, size_bytes, th.pdl_waited, inst.line)?;
-            smems[target_cta].write_slice(
-                smem_base,
-                &loaded,
-                "linear cp.async.bulk G2S",
-                false,
-                inst.line,
-            )?;
-            if let Some(tr) = trace {
-                if let Some(reg) = gmem.regions.get(buf_idx) {
-                    tr.record_global(
-                        &reg.name,
-                        off as u64,
-                        size_bytes as u32,
-                        false,
-                        false,
-                        th.cta_id,
-                        th.regs.tid,
-                    );
-                }
-                tr.record_shared_write(
-                    target_cta,
-                    smem_base,
-                    size_bytes,
-                    th.cta_idx,
-                    th.tidx,
-                    Some((mb_cta, mb_off)),
+            let mut trace = trace;
+            if let Some(tr) = trace.as_deref_mut()
+                && let Some(reg) = gmem.regions.get(buf_idx)
+            {
+                tr.record_global(
+                    &reg.name,
+                    off as u64,
+                    size_bytes as u32,
+                    false,
+                    false,
                     th.cta_id,
                     th.regs.tid,
                 );
             }
-            tmas[mb_cta].credit_mbarrier(mb_off, size_bytes as u32);
+            for (target_cta, smem_base, mb_cta, mb_off) in target_ctas {
+                smems[target_cta].write_slice(
+                    smem_base,
+                    &loaded,
+                    "linear cp.async.bulk G2S",
+                    false,
+                    inst.line,
+                )?;
+                if let Some(tr) = trace.as_deref_mut() {
+                    tr.record_shared_write(
+                        target_cta,
+                        smem_base,
+                        size_bytes,
+                        th.cta_idx,
+                        th.tidx,
+                        Some((mb_cta, mb_off)),
+                        th.cta_id,
+                        th.regs.tid,
+                    );
+                }
+                tmas[mb_cta].credit_mbarrier(mb_off, size_bytes as u32);
+            }
             Ok(())
         }
         (Some(ps), Some(pg)) if pg < ps => {

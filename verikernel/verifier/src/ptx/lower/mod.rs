@@ -18,9 +18,9 @@ use abi::{parse_grid_dim_expr, resolve_buffer_shape};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use verikernel_core::ir::{
-    AtomicOp, AtomicScope, BufferContract, CheckDomain, CmpOp, CoreProgram, EntryParamContract,
-    LaunchContract, LinearCmp, LinearExpr, LinearTerm, SharedRegionContract, SwizzleKind,
-    TargetArch, TensorMapContract, VarScope,
+    AtomicOp, AtomicScope, BufferContract, CheckDomain, CmpOp, CoreProgram, DType,
+    EntryParamContract, LaunchContract, LinearCmp, LinearExpr, LinearTerm, SharedRegionContract,
+    SwizzleKind, TargetArch, TensorMapContract, VarScope, WgmmaKind,
 };
 
 /// Recorded global memory access metadata emitted once by `ptx::lower`.
@@ -110,6 +110,27 @@ pub struct AtomicSiteMeta {
     pub guards: Vec<LinearCmp>,
 }
 
+/// Recorded Hopper `wgmma.mma_async` metadata emitted once by `ptx::lower`.
+#[derive(Debug)]
+pub struct WgmmaSiteMeta {
+    pub kind: WgmmaKind,
+    pub d_dtype: DType,
+    pub a_in_regs: bool,
+    pub a_region_id: Option<u32>,
+    pub a_byte_offset: Option<LinearExpr>,
+    pub a_lbo_bytes: u32,
+    pub a_sbo_bytes: u32,
+    pub a_swizzle: SwizzleKind,
+    pub b_region_id: u32,
+    pub b_byte_offset: LinearExpr,
+    pub b_lbo_bytes: u32,
+    pub b_sbo_bytes: u32,
+    pub b_swizzle: SwizzleKind,
+    pub trans_a: bool,
+    pub trans_b: bool,
+    pub guards: Vec<LinearCmp>,
+}
+
 /// Recorded canonical loop induction & exit metadata emitted once by `ptx::lower`.
 #[derive(Debug)]
 pub struct LoopHeaderMeta {
@@ -137,6 +158,7 @@ pub struct SiteLoweringTable {
     pub cp_async_sites: BTreeMap<u32, CpAsyncSiteMeta>,
     pub tma_sites: BTreeMap<u32, TmaSiteMeta>,
     pub atomic_sites: BTreeMap<u32, AtomicSiteMeta>,
+    pub wgmma_sites: BTreeMap<u32, WgmmaSiteMeta>,
     pub loop_headers: BTreeMap<usize, LoopHeaderMeta>,
     /// Linear predicate comparisons extracted for `setp` instructions (`inst.site_id -> LinearCmp`).
     pub setp_cmps: BTreeMap<u32, LinearCmp>,
@@ -286,6 +308,8 @@ pub(super) struct LowerCtx<'a> {
     pub(super) tid_z_var: u32,
     pub(super) laneid_var: u32,
     pub(super) warpid_var: u32,
+    pub(super) warpgroup_id_var: u32,
+    pub(super) wg_warp_var: u32,
     pub(super) lane_group_var: u32,
     pub(super) lane_bit4_var: u32,
     pub(super) lane_bit3_var: u32,
@@ -312,6 +336,8 @@ impl<'a> LowerCtx<'a> {
             .map_err(|e| LowerError::contract(1, e.message))?;
 
         let target_arch = match (&module.target, launch.parsed_target_arch()) {
+            (PtxTarget::Sm90, Some(TargetArch::Sm90)) => TargetArch::Sm90,
+            (PtxTarget::Sm90a, Some(TargetArch::Sm90a)) => TargetArch::Sm90a,
             (PtxTarget::Sm120, Some(TargetArch::Sm120)) => TargetArch::Sm120,
             (PtxTarget::Sm120a, Some(TargetArch::Sm120a)) => TargetArch::Sm120a,
             (ptx_t, Some(launch_t)) => {
@@ -489,6 +515,24 @@ impl<'a> LowerCtx<'a> {
         );
 
         let warps_in_cta = block_threads.div_ceil(32).max(1);
+        let wgs_in_cta = block_threads.div_ceil(128).max(1);
+        let wg_warp_max = i64::from(warps_in_cta.min(4).saturating_sub(1));
+        let warpgroup_id_var = var_table.intern(
+            "warpgroup_id",
+            VarUniformity::Thread,
+            Some(0),
+            Some(i64::from(wgs_in_cta.saturating_sub(1))),
+            None,
+            true,
+        );
+        let wg_warp_var = var_table.intern(
+            "wg_warp",
+            VarUniformity::Thread,
+            Some(0),
+            Some(wg_warp_max),
+            None,
+            true,
+        );
         let warpid_var = var_table.intern(
             "warpid",
             VarUniformity::Thread,
@@ -496,6 +540,24 @@ impl<'a> LowerCtx<'a> {
             Some(i64::from(warps_in_cta.saturating_sub(1))),
             None,
             true,
+        );
+        var_table.set_linear_def(
+            warpid_var,
+            LinearExpr {
+                terms: vec![
+                    LinearTerm {
+                        coeff: 4,
+                        var_id: warpgroup_id_var,
+                        scope: VarScope::WarpgroupUniform,
+                    },
+                    LinearTerm {
+                        coeff: 1,
+                        var_id: wg_warp_var,
+                        scope: VarScope::WarpUniform,
+                    },
+                ],
+                constant: 0,
+            },
         );
         if launch.block[1] == 1 && launch.block[2] == 1 {
             var_table.set_linear_def(
@@ -505,7 +567,7 @@ impl<'a> LowerCtx<'a> {
                         LinearTerm {
                             coeff: 32,
                             var_id: warpid_var,
-                            scope: VarScope::ThreadLocal,
+                            scope: VarScope::WarpUniform,
                         },
                         LinearTerm {
                             coeff: 1,
@@ -545,7 +607,7 @@ impl<'a> LowerCtx<'a> {
                     LinearTerm {
                         coeff: 32,
                         var_id: warpid_var,
-                        scope: VarScope::ThreadLocal,
+                        scope: VarScope::WarpUniform,
                     },
                     LinearTerm {
                         coeff: 1,
@@ -1104,6 +1166,8 @@ impl<'a> LowerCtx<'a> {
             tid_z_var,
             laneid_var,
             warpid_var,
+            warpgroup_id_var,
+            wg_warp_var,
             lane_group_var,
             lane_bit4_var,
             lane_bit3_var,

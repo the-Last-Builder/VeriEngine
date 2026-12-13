@@ -4,15 +4,15 @@
 //! DSMEM routing, `TopK` `(val, idx)` tracking, quantization idioms, and `AtomicAdd` recording.
 
 use super::expr::{
-    BinaryMathOp, ExprReduceKind, IdxExpr, IdxGuard, RecordedStore, ScalarConst, StoreOp,
+    BinaryMathOp, ExprReduceKind, IdxAtom, IdxExpr, IdxGuard, RecordedStore, ScalarConst, StoreOp,
     TensorExpr, UnaryMathOp, expr_add, expr_binary, expr_div, expr_fma, expr_mul, expr_neg,
     expr_sub, expr_unary, has_opaque, idx_atomic_var, idx_guard_from_linear_cmp_expanded,
     idx_guard_implies_other, idx_guard_strict_upper_bound, subst_bound, subst_var,
 };
 use super::mma::{
     LdmatrixFrag8x8, LdmatrixSource, MmaOperandView, SmemTile2D, eval_ldmatrix, eval_mma,
-    spec_buf_dtype, spec_buffer_ranks, try_lift_cp_async_tile, try_lift_st_shared_v4_tile,
-    try_merge_adjacent_smem_tiles,
+    eval_wgmma, spec_buf_dtype, spec_buffer_ranks, try_lift_cp_async_tile,
+    try_lift_st_shared_v4_tile, try_merge_adjacent_smem_tiles,
 };
 use crate::ptx::VarTable;
 use crate::ptx::ast::{Operand, PtxInst};
@@ -30,6 +30,9 @@ struct SmemSliceEntry {
     content: SmemRegionContent,
 }
 
+type PackedPair = Box<(TensorExpr, TensorExpr)>;
+type ThreadArrayEntry = (IdxExpr, u32, TensorExpr, Option<PackedPair>);
+
 /// Region-level cooperative shared-memory content representation (zero scalar-aliasing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SmemRegionContent {
@@ -43,7 +46,7 @@ enum SmemRegionContent {
         stride_bytes: i64,
         base_bytes: i64,
         expr: TensorExpr,
-        pack2: Option<Box<(TensorExpr, TensorExpr)>>,
+        pack2: Option<PackedPair>,
         valid_lt: Option<i64>,
         synced: bool,
     },
@@ -52,7 +55,12 @@ enum SmemRegionContent {
         width_bytes: u32,
         swizzle: SwizzleKind,
         expr: TensorExpr,
-        pack2: Option<Box<(TensorExpr, TensorExpr)>>,
+        pack2: Option<PackedPair>,
+        synced: bool,
+    },
+    MultiThreadArrayND {
+        entries: Vec<ThreadArrayEntry>,
+        swizzle: SwizzleKind,
         synced: bool,
     },
     ClusterSlotMap {
@@ -84,6 +92,7 @@ impl SmemRegionContent {
             Self::ConstSlots { synced, .. }
             | Self::ThreadArray1D { synced, .. }
             | Self::ThreadArrayND { synced, .. }
+            | Self::MultiThreadArrayND { synced, .. }
             | Self::ClusterSlotMap { synced, .. }
             | Self::TmaTile { synced, .. } => *synced = true,
             Self::SmemTile2D(tile) => tile.synced = true,
@@ -267,6 +276,29 @@ impl LiftState {
                 span: merged_span,
                 content: SmemRegionContent::SmemTile2D(merged),
             };
+            return;
+        }
+        // Accumulate multiple `stmatrix` sub-tile writes targeting the same region and swizzle.
+        if let SmemRegionContent::MultiThreadArrayND {
+            entries: new_entries,
+            swizzle: new_sw,
+            synced: new_synced,
+        } = &content
+            && let Some(pos) = entries.iter().position(|e| {
+                matches!(
+                    &e.content,
+                    SmemRegionContent::MultiThreadArrayND { swizzle, .. } if *swizzle == *new_sw
+                )
+            })
+            && let SmemRegionContent::MultiThreadArrayND {
+                entries: old_entries,
+                synced: old_synced,
+                ..
+            } = &mut entries[pos].content
+        {
+            old_entries.extend(new_entries.iter().cloned());
+            *old_synced = *old_synced && *new_synced;
+            entries[pos].span = entries[pos].span.union_with(&span);
             return;
         }
         entries.retain(|e| !e.span.overlaps(&span));
@@ -638,6 +670,22 @@ fn walk_region(
                 let mut s_else = state.clone();
                 record_branch_pred_facts(&mut s_then, &guard.pred_reg, !guard.negated);
                 record_branch_pred_facts(&mut s_else, &guard.pred_reg, guard.negated);
+                let is_wg_split = pred_to_idx_guard(&guard.pred_reg, guard.negated, state)
+                    .is_some_and(|g| {
+                        let wg_v = ctx.lowered.var_table.id_of("warpgroup_id");
+                        wg_v.is_some_and(|vid| {
+                            g.lhs.terms.contains_key(&IdxAtom::Var(vid))
+                                || g.rhs.terms.contains_key(&IdxAtom::Var(vid))
+                        })
+                    });
+                let stores_before_then: BTreeMap<String, usize> = if is_wg_split {
+                    ctx.stores
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.len()))
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                };
                 let then_live = walk_region(
                     cfg,
                     *target,
@@ -647,6 +695,18 @@ fn walk_region(
                     ctx,
                     depth + 1,
                 );
+                let mut then_seeded_any = false;
+                if is_wg_split && !ctx.budget_exhausted {
+                    then_seeded_any = seed_published_tma_tiles(state, &s_then, &mut s_else);
+                }
+                let stores_before_else: BTreeMap<String, usize> = if is_wg_split {
+                    ctx.stores
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.len()))
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                };
                 let else_live = walk_region(
                     cfg,
                     *fallthrough,
@@ -656,6 +716,30 @@ fn walk_region(
                     ctx,
                     depth + 1,
                 );
+                let mut then_live = then_live;
+                if is_wg_split && !then_seeded_any && !ctx.budget_exhausted {
+                    let mut s_then_retry = state.clone();
+                    record_branch_pred_facts(&mut s_then_retry, &guard.pred_reg, !guard.negated);
+                    if seed_published_tma_tiles(state, &s_else, &mut s_then_retry) {
+                        for (k, v) in &mut ctx.stores {
+                            let start = stores_before_then.get(k).copied().unwrap_or(0);
+                            let end = stores_before_else.get(k).copied().unwrap_or(start);
+                            if end > start && end <= v.len() {
+                                v.drain(start..end);
+                            }
+                        }
+                        s_then = s_then_retry;
+                        then_live = walk_region(
+                            cfg,
+                            *target,
+                            join,
+                            active_loops,
+                            &mut s_then,
+                            ctx,
+                            depth + 1,
+                        );
+                    }
+                }
                 if ctx.budget_exhausted {
                     return false;
                 }
@@ -691,6 +775,73 @@ fn walk_region(
         }
     }
     true
+}
+
+fn seed_published_tma_tiles(pre: &LiftState, prod: &LiftState, dst: &mut LiftState) -> bool {
+    let mut seeded = false;
+    for (&rid, entries) in &prod.smem {
+        let pre_entries = pre.smem.get(&rid);
+        for entry in entries {
+            if !matches!(entry.content, SmemRegionContent::TmaTile { .. }) {
+                continue;
+            }
+            let already_pre = pre_entries.is_some_and(|pe| pe.iter().any(|p| p == entry));
+            if !already_pre {
+                let mut cloned = entry.content.clone();
+                if let SmemRegionContent::TmaTile { synced, .. } = &mut cloned {
+                    *synced = false;
+                }
+                dst.write_smem_slice(rid, entry.span, cloned);
+                seeded = true;
+            }
+        }
+    }
+    seeded
+}
+
+fn subst_idx_vars_simultaneous(expr: &IdxExpr, map: &BTreeMap<u32, IdxExpr>) -> IdxExpr {
+    let mut acc = IdxExpr::constant(expr.constant);
+    for (atom, &coeff) in &expr.terms {
+        match atom {
+            IdxAtom::Var(v) => {
+                if let Some(repl) = map.get(v) {
+                    acc = acc.add(&repl.scale(coeff));
+                } else {
+                    acc = acc.add(&IdxExpr::var(*v).scale(coeff));
+                }
+            }
+            IdxAtom::Bound(b) => {
+                acc = acc.add(&IdxExpr::bound(*b).scale(coeff));
+            }
+            IdxAtom::FloorDiv(inner, d) => {
+                let ni = subst_idx_vars_simultaneous(inner, map);
+                acc = acc.add(&ni.floor_div(*d).scale(coeff));
+            }
+            IdxAtom::FloorMod(inner, d) => {
+                let ni = subst_idx_vars_simultaneous(inner, map);
+                acc = acc.add(&ni.floor_mod(*d).scale(coeff));
+            }
+            IdxAtom::LoadInt { buf, coords } => {
+                let new_coords: Vec<IdxExpr> = coords
+                    .iter()
+                    .map(|c| subst_idx_vars_simultaneous(c, map))
+                    .collect();
+                let mut t = BTreeMap::new();
+                t.insert(
+                    IdxAtom::LoadInt {
+                        buf: buf.clone(),
+                        coords: new_coords,
+                    },
+                    coeff,
+                );
+                acc = acc.add(&IdxExpr {
+                    terms: t,
+                    constant: 0,
+                });
+            }
+        }
+    }
+    acc
 }
 
 fn eval_guard_known(pred_reg: &str, negated: bool, state: &LiftState) -> Option<bool> {
@@ -1448,7 +1599,7 @@ fn lift_canonical_loop(
             cfg.blocks[b].insts(&ctx.lowered.entry).any(|i| {
                 matches!(
                     i.opcode.as_str(),
-                    "ld" | "st" | "cp" | "ldmatrix" | "mma" | "atom" | "red"
+                    "ld" | "st" | "cp" | "ldmatrix" | "stmatrix" | "mma" | "wgmma" | "atom" | "red"
                 )
             })
         })
@@ -2781,6 +2932,63 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 }
             }
         }
+        "stmatrix" => {
+            if let Some(sm) = ctx.lowered.sites.shared_sites.get(&inst.site_id) {
+                state.async_proxy_clean = false;
+                let off_idx = ctx.expand_linear(&sm.byte_offset, state);
+                let sm_sw = sm.swizzle.map(|(k, _, _)| k).unwrap_or(SwizzleKind::Linear);
+                let span = compute_affine_span(&off_idx, sm.width_bytes, vars, sm_sw);
+                let lifted = if !inst.has_modifier("trans")
+                    && let Some(Operand::Tuple(src_ops)) = inst.operands.get(1)
+                    && matches!(src_ops.len(), 1 | 2 | 4)
+                    && let (
+                        Some(v_lid),
+                        Some(v_lg),
+                        Some(v_lb4),
+                        Some(v_lb3),
+                        Some(v_lb2),
+                        Some(v_lb1),
+                        Some(v_lb0),
+                    ) = (
+                        vars.id_of("laneid"),
+                        vars.id_of("lane_group"),
+                        vars.id_of("lane_bit4"),
+                        vars.id_of("lane_bit3"),
+                        vars.id_of("lane_bit2"),
+                        vars.id_of("lane_bit1"),
+                        vars.id_of("lane_bit0"),
+                    ) {
+                    let norm_off = off_idx.normalize_atomic(vars);
+                    let w_tid4_bytes = IdxExpr::var(v_lb1)
+                        .scale(8)
+                        .add(&IdxExpr::var(v_lb0).scale(4));
+                    let mut entries = Vec::with_capacity(src_ops.len());
+                    for (m, src_op) in src_ops.iter().enumerate() {
+                        let m_i = m as i64;
+                        let mut sub = BTreeMap::new();
+                        sub.insert(v_lb4, IdxExpr::constant((m_i >> 1) & 1));
+                        sub.insert(v_lb3, IdxExpr::constant(m_i & 1));
+                        sub.insert(v_lb2, IdxExpr::var(v_lb4));
+                        sub.insert(v_lb1, IdxExpr::var(v_lb3));
+                        sub.insert(v_lb0, IdxExpr::var(v_lb2));
+                        sub.insert(v_lg, IdxExpr::constant(2 * m_i).add(&IdxExpr::var(v_lb4)));
+                        sub.insert(v_lid, IdxExpr::constant(8 * m_i).add(&IdxExpr::var(v_lg)));
+                        let mapped_off =
+                            subst_idx_vars_simultaneous(&norm_off, &sub).add(&w_tid4_bytes);
+                        let rv = eval_operand(src_op, state, vars);
+                        entries.push((mapped_off, 4u32, rv.expr, rv.pack2));
+                    }
+                    SmemRegionContent::MultiThreadArrayND {
+                        entries,
+                        swizzle: sm_sw,
+                        synced: false,
+                    }
+                } else {
+                    SmemRegionContent::Opaque("stmatrix shared tile store".to_string())
+                };
+                state.write_smem_slice(sm.region_id, span, lifted);
+            }
+        }
         "atom" | "red" => {
             let is_red = op == "red";
             let val_op = if is_red {
@@ -2930,6 +3138,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 && (inst.has_modifier("bf16x2")
                     || inst.has_modifier("f16x2")
                     || inst.has_modifier("e4m3x2")
+                    || inst.has_modifier("e5m2x2")
                     || inst.has_modifier("ue8m0x2"))
                 && let (Some(Operand::Reg(dst)), Some(hi_op), Some(lo_op)) = (
                     inst.operands.first(),
@@ -2948,6 +3157,11 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                     (
                         expr_unary(UnaryMathOp::RoundTo(SpecDType::F16), lo_raw),
                         expr_unary(UnaryMathOp::RoundTo(SpecDType::F16), hi_raw),
+                    )
+                } else if inst.has_modifier("e5m2x2") {
+                    (
+                        expr_unary(UnaryMathOp::RoundTo(SpecDType::E5m2), lo_raw),
+                        expr_unary(UnaryMathOp::RoundTo(SpecDType::E5m2), hi_raw),
                     )
                 } else if inst.has_modifier("ue8m0x2") {
                     if inst.has_modifier("rp") {
@@ -3003,6 +3217,8 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                 | "s64"
                                 | "e4m3"
                                 | "e4m3x2"
+                                | "e5m2"
+                                | "e5m2x2"
                                 | "e2m1"
                                 | "ue8m0"
                                 | "ue8m0x2"
@@ -3021,6 +3237,10 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                         sv.expr,
                     )),
                     "e4m3" => RegState::from_expr(lift_e4m3_quant_or_round(sv.expr)),
+                    "e5m2" => RegState::from_expr(expr_unary(
+                        UnaryMathOp::RoundTo(SpecDType::E5m2),
+                        sv.expr,
+                    )),
                     "ue8m0" | "ue8m0x2" => {
                         if inst.has_modifier("rp") {
                             RegState::from_expr(lift_quant_scale(
@@ -3371,6 +3591,96 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 }
             }
         }
+        "wgmma" => {
+            if inst.has_modifier("mma_async")
+                && let Some(Operand::Tuple(d_items)) = inst.operands.first()
+            {
+                let res = if let Some(site) = ctx.lowered.sites.wgmma_sites.get(&inst.site_id) {
+                    let lookup_src = |rid: u32, off: &IdxExpr, w: u32, sw: SwizzleKind| {
+                        let span = compute_affine_span(off, w.max(32), vars, sw);
+                        match state.find_smem_slice(rid, span).map(|e| &e.content) {
+                            Some(SmemRegionContent::SmemTile2D(tile)) => {
+                                Some(LdmatrixSource::SmemTile2D(tile))
+                            }
+                            Some(SmemRegionContent::TmaTile {
+                                buf,
+                                coords,
+                                box_dims,
+                                elem_bytes,
+                                smem_base,
+                                swizzle,
+                                synced,
+                                ..
+                            }) => Some(LdmatrixSource::TmaTile {
+                                buf: buf.as_str(),
+                                coords: coords.as_slice(),
+                                box_dims: box_dims.as_slice(),
+                                elem_bytes: *elem_bytes,
+                                smem_base,
+                                swizzle: *swizzle,
+                                synced: *synced,
+                            }),
+                            _ => None,
+                        }
+                    };
+                    let b_off = ctx.expand_linear(&site.b_byte_offset, state);
+                    let a_off_opt = site
+                        .a_byte_offset
+                        .as_ref()
+                        .map(|o| ctx.expand_linear(o, state));
+                    let a_src = match (site.a_region_id, a_off_opt.as_ref()) {
+                        (Some(rid), Some(a_off)) => {
+                            lookup_src(rid, a_off, site.a_sbo_bytes, site.a_swizzle)
+                        }
+                        _ => None,
+                    };
+                    let b_src =
+                        lookup_src(site.b_region_id, &b_off, site.b_sbo_bytes, site.b_swizzle);
+                    if let Some(bs) = b_src {
+                        let k_bid = ctx.fresh_bound_id();
+                        eval_wgmma(
+                            inst,
+                            site,
+                            a_src,
+                            a_off_opt.as_ref(),
+                            bs,
+                            &b_off,
+                            vars,
+                            ctx.spec,
+                            k_bid,
+                            |o| {
+                                let rv = eval_operand(o, state, vars);
+                                MmaOperandView {
+                                    expr: rv.expr,
+                                    width_bytes: rv.load_width_bytes,
+                                    ldmatrix_frag: rv.ldmatrix_frag,
+                                }
+                            },
+                        )
+                    } else {
+                        Err("wgmma B operand missing verified synced SMEM tile".to_string())
+                    }
+                } else {
+                    Err("wgmma site metadata missing".to_string())
+                };
+                match res {
+                    Ok(frags) => {
+                        for (it, frag) in d_items.iter().zip(frags) {
+                            if let Operand::Reg(r) = it {
+                                write_reg(r, RegState::from_expr(frag), inst, state);
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        for it in d_items {
+                            if let Operand::Reg(r) = it {
+                                write_reg(r, RegState::opaque(reason.clone()), inst, state);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         "setp" => {
             if let Some(Operand::Reg(p)) = inst.operands.first() {
                 state.known_preds.remove(p);
@@ -3400,7 +3710,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             }
         }
         "mbarrier" | "griddepcontrol" | "elect" | "ret" | "exit" | "bra" | "cvta" | "mapa"
-        | "discard" => {}
+        | "discard" | "setmaxnreg" => {}
         other => {
             if let Some(Operand::Reg(dst)) = inst.operands.first() {
                 write_reg(
@@ -3910,6 +4220,60 @@ fn lift_tma_store(
                 ctx,
             );
         }
+        SmemRegionContent::MultiThreadArrayND {
+            entries,
+            swizzle,
+            synced,
+        } => {
+            if !synced {
+                record_opaque("TMA store from unsynced stmatrix tile", ctx);
+                return;
+            }
+            if *swizzle != tma.swizzle {
+                record_opaque("TMA store swizzle disagrees with staged stmatrix tile", ctx);
+                return;
+            }
+            for (byte_offset, width_bytes, expr, pack2) in entries {
+                let rel_bytes = byte_offset.sub(smem_base);
+                let Some(rel_elems) = rel_bytes.div_exact(elem_b) else {
+                    record_opaque("TMA store misaligned against stmatrix tile", ctx);
+                    return;
+                };
+                let Some(dst_c) = map_tma_rel_elems_to_coords(
+                    &rel_elems,
+                    &coords,
+                    linear_row_col.as_ref(),
+                    &tma.box_dims,
+                    vars,
+                ) else {
+                    record_opaque("TMA store 2D coordinate decomposition failed", ctx);
+                    return;
+                };
+                let simp_c: Vec<IdxExpr> = dst_c
+                    .iter()
+                    .map(|c| state.simplify_idx_with_cta_eqs(c, vars))
+                    .collect();
+                let mut rv = RegState::from_expr(state.simplify_with_cta_eqs(expr, vars));
+                rv.pack2 = pack2.as_ref().map(|p| {
+                    Box::new((
+                        state.simplify_with_cta_eqs(&p.0, vars),
+                        state.simplify_with_cta_eqs(&p.1, vars),
+                    ))
+                });
+                let guards_dup: Vec<LinearCmp> =
+                    store_guards.iter().map(LinearCmp::duplicate).collect();
+                emit_recorded_store(
+                    &tma.buf_name,
+                    src_line,
+                    idx_coords_to_linear(&simp_c, vars),
+                    guards_dup,
+                    StoreOp::Write,
+                    (i64::from(*width_bytes) / elem_b).max(1),
+                    rv,
+                    ctx,
+                );
+            }
+        }
         SmemRegionContent::ConstSlots {
             elem_bytes: slot_eb,
             slots,
@@ -4210,8 +4574,8 @@ fn read_smem_region(
                 read_width_bytes,
             )
         }
-        SmemRegionContent::SmemTile2D(_) => {
-            RegState::opaque("scalar ld.shared from SmemTile2D region (expected ldmatrix)")
+        SmemRegionContent::SmemTile2D(_) | SmemRegionContent::MultiThreadArrayND { .. } => {
+            RegState::opaque("scalar ld.shared from matrix-tiled SMEM region")
         }
         SmemRegionContent::Opaque(r) => RegState::opaque(r.clone()),
     }

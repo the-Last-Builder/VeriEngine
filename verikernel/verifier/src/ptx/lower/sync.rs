@@ -3,7 +3,7 @@
 use super::dataflow::is_allowed_pure_alu;
 use super::{LowerCtx, LowerError};
 use crate::ptx::ast::{Operand, PtxInst};
-use crate::ptx::sym::{PredVal, SymEnv, SymVal, expr_as_const, expr_const, expr_var};
+use crate::ptx::sym::{PredVal, SymEnv, SymVal, expr_as_const, expr_const, expr_scope, expr_var};
 use crate::spec::BufferAccess;
 use verikernel_core::ir::{
     AddrWidth, CmpOp, CoreInst, CoreStmt, LinearCmp, LinearExpr, ParityMode, VarScope,
@@ -16,25 +16,54 @@ impl<'a> LowerCtx<'a> {
         byte_offset: &LinearExpr,
         line: u32,
     ) -> Result<u32, LowerError> {
-        let Some(const_off) = expr_as_const(byte_offset) else {
-            return Err(LowerError::sync(
-                line,
-                "canonical mbarrier address must have a static constant shared-memory offset",
-            ));
-        };
-        if const_off < 0 || const_off % 8 != 0 {
-            return Err(LowerError::sync(
-                line,
-                format!("mbarrier offset `{const_off}` must be non-negative and 8-byte aligned"),
-            ));
-        }
-        if let Some(&id) = self.mbarriers_by_key.get(&(region_id, const_off)) {
+        if let Some(const_off) = expr_as_const(byte_offset) {
+            if const_off < 0 || const_off % 8 != 0 {
+                return Err(LowerError::sync(
+                    line,
+                    format!(
+                        "mbarrier offset `{const_off}` must be non-negative and 8-byte aligned"
+                    ),
+                ));
+            }
+            if let Some(&id) = self.mbarriers_by_key.get(&(region_id, const_off)) {
+                return Ok(id);
+            }
+            let id = self.next_mb_id;
+            self.next_mb_id += 1;
+            self.mbarriers_by_key.insert((region_id, const_off), id);
             return Ok(id);
         }
-        let id = self.next_mb_id;
-        self.next_mb_id += 1;
-        self.mbarriers_by_key.insert((region_id, const_off), id);
-        Ok(id)
+        // Dynamic N-stage (`2..=8`) CTA-uniform mbarrier ring indexing: `base + stride * stage`
+        // where every slot `s in 0..=max_stage` was previously initialized via `mbarrier.init`.
+        if byte_offset.terms.len() == 1 {
+            let t = byte_offset.terms[0];
+            if t.scope == VarScope::CtaUniform
+                && byte_offset.constant >= 0
+                && byte_offset.constant % 8 == 0
+                && t.coeff >= 8
+                && t.coeff % 8 == 0
+                && let Some((0, max_stage)) = self.var_table.var_bounds(t.var_id)
+                && (1..=7).contains(&max_stage)
+            {
+                let all_inited = (0..=max_stage).all(|s| {
+                    byte_offset
+                        .constant
+                        .checked_add(t.coeff.saturating_mul(s))
+                        .is_some_and(|off| self.mbarriers_by_key.contains_key(&(region_id, off)))
+                });
+                if all_inited
+                    && let Some(&anchor_id) = self
+                        .mbarriers_by_key
+                        .get(&(region_id, byte_offset.constant))
+                {
+                    return Ok(anchor_id);
+                }
+            }
+        }
+        Err(LowerError::sync(
+            line,
+            "canonical mbarrier address must have a static constant offset or initialized 2..=8 stage ring offset",
+        ))
     }
 
     /// Lowers a single PTX instruction (unguarded) strictly against the canonical allowlist.
@@ -95,7 +124,7 @@ impl<'a> LowerCtx<'a> {
             ));
         }
 
-        // 4. CTA, warp, and cluster barriers (reject bar.arrive and partial thread counts).
+        // 4. CTA, named warpgroup/warp, warp, and cluster barriers.
         if op == "bar" || op == "barrier" {
             if inst.has_modifier("cluster") {
                 if inst.has_modifier("arrive") {
@@ -138,13 +167,97 @@ impl<'a> LowerCtx<'a> {
                 });
                 return Ok(());
             }
+            if (inst.has_modifier("sync") || inst.has_modifier("arrive"))
+                && !inst.has_modifier("warp")
+                && inst.operands.len() == 2
+            {
+                let bar_id = inst
+                    .operands
+                    .first()
+                    .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
+                    .and_then(|(e, _)| expr_as_const(&e))
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        LowerError::sync(line, "named barrier requires a constant barrier id")
+                    })?;
+                let thread_count = inst
+                    .operands
+                    .get(1)
+                    .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
+                    .and_then(|(e, _)| expr_as_const(&e))
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        LowerError::sync(line, "named barrier requires a constant thread count")
+                    })?;
+                if !(1..=15).contains(&bar_id)
+                    || thread_count < 32
+                    || !thread_count.is_multiple_of(32)
+                {
+                    return Err(LowerError::sync(
+                        line,
+                        format!(
+                            "named barrier `{}` requires barrier id in 1..=15 and warp-aligned thread_count >= 32 (got id={bar_id}, count={thread_count})",
+                            inst.full_mnemonic()
+                        ),
+                    ));
+                }
+                let core_inst = if inst.has_modifier("sync") {
+                    CoreInst::NamedBarSync {
+                        bar_id,
+                        thread_count,
+                    }
+                } else {
+                    CoreInst::NamedBarArrive {
+                        bar_id,
+                        thread_count,
+                    }
+                };
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: core_inst,
+                });
+                return Ok(());
+            }
             return Err(LowerError::sync(
                 line,
                 format!(
-                    "non-CTA or partial-count barrier `{}` is forbidden in canonical PTX",
+                    "unsupported barrier `{}` in canonical PTX",
                     inst.full_mnemonic()
                 ),
             ));
+        }
+
+        // 4b. Warpgroup dynamic register reallocation (`setmaxnreg.{inc,dec}.sync.aligned.u32`, sm_90a/sm_120a).
+        if op == "setmaxnreg" {
+            if !matches!(self.launch.target_sm.as_str(), "sm_90a" | "sm_120a") {
+                return Err(LowerError::contract(
+                    line,
+                    format!(
+                        "setmaxnreg requires target sm_90a or sm_120a, got `{}`",
+                        self.launch.target_sm
+                    ),
+                ));
+            }
+            let is_inc = inst.has_modifier("inc");
+            let is_dec = inst.has_modifier("dec");
+            if (!is_inc && !is_dec)
+                || (is_inc && is_dec)
+                || !inst.has_modifier("sync")
+                || !inst.has_modifier("aligned")
+            {
+                return Err(LowerError::contract(
+                    line,
+                    format!("non-canonical setmaxnreg `{}`", inst.full_mnemonic()),
+                ));
+            }
+            let regs = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::contract(line, "setmaxnreg requires a constant register count")
+            })?;
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::SetMaxNReg { regs, is_inc },
+            });
+            return Ok(());
         }
 
         // 5. Fence (`fence.mbarrier_init`, `fence.proxy.async[.shared::cta|cluster]`, or memory fence).
@@ -374,14 +487,20 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         }
 
-        // 13. `ldmatrix.sync.aligned.*`
+        // 13. `ldmatrix.sync.aligned.*` and `stmatrix.sync.aligned.*`
         if op == "ldmatrix" {
             return self.lower_ldmatrix(inst, env, out);
         }
+        if op == "stmatrix" {
+            return self.lower_stmatrix(inst, env, out);
+        }
 
-        // 14. `mma.sync.aligned.*`
+        // 14. `mma.sync.aligned.*` and Hopper `wgmma.*`
         if op == "mma" {
             return self.lower_mma(inst, env, out);
+        }
+        if op == "wgmma" {
+            return self.lower_wgmma(inst, env, out);
         }
 
         // 15. `mapa.shared::cluster` (fail-closed target rank lowering & bounds check in core).
@@ -418,7 +537,7 @@ impl<'a> LowerCtx<'a> {
         Err(LowerError::contract(
             line,
             format!(
-                "instruction `{}` is outside the canonical sm_120/sm_120a PTX subset",
+                "instruction `{}` is outside the canonical sm_90/sm_120 PTX subset",
                 inst.full_mnemonic()
             ),
         ))
@@ -441,10 +560,13 @@ impl<'a> LowerCtx<'a> {
                 .get(1)
                 .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
                 .and_then(|(e, _)| expr_as_const(&e));
-            if arrive_cnt != Some(1) {
+            let max_cnt = i64::from(self.launch.block_threads().max(1));
+            if !arrive_cnt.is_some_and(|c| c >= 1 && c <= max_cnt) {
                 return Err(LowerError::sync(
                     line,
-                    "canonical mbarrier.init requires constant arrive count 1",
+                    format!(
+                        "canonical mbarrier.init requires constant arrive count in 1..={max_cnt}"
+                    ),
                 ));
             }
             let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, line)?;
@@ -480,6 +602,35 @@ impl<'a> LowerCtx<'a> {
             });
             return Ok(());
         }
+        if inst.has_modifier("arrive") {
+            let addr_op = inst
+                .operands
+                .iter()
+                .find(|o| matches!(o, Operand::Mem { .. }))
+                .or_else(|| inst.operands.get(1));
+            let (region_id, byte_offset, _, _) = self.resolve_shared_addr_op(addr_op, env, line)?;
+            let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, line)?;
+            let count = if inst.operands.len() >= 3 {
+                self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                    LowerError::sync(
+                        line,
+                        "mbarrier.arrive with explicit count requires a constant count",
+                    )
+                })?
+            } else {
+                1
+            };
+            if let Some(Operand::Reg(dst)) = inst.operands.first()
+                && dst != "_"
+            {
+                env.invalidate_dst(&Operand::Reg(dst.clone()), VarScope::ThreadLocal);
+            }
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::MbarrierArrive { mb_id, count },
+            });
+            return Ok(());
+        }
         if inst.has_modifier("try_wait") {
             if !in_mbarrier_spin {
                 return Err(LowerError::sync(
@@ -499,6 +650,14 @@ impl<'a> LowerCtx<'a> {
                 Some(SymVal::Linear { expr, .. }) => match expr_as_const(&expr) {
                     Some(0) => ParityMode::Fixed(0),
                     Some(1) => ParityMode::Fixed(1),
+                    None if expr_scope(&expr) == VarScope::CtaUniform
+                        && self
+                            .var_table
+                            .expr_bounds(&expr)
+                            .is_some_and(|(lo, hi)| lo >= 0 && hi <= 1) =>
+                    {
+                        ParityMode::Toggle
+                    }
                     _ => {
                         return Err(LowerError::sync(
                             line,

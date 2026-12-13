@@ -3,10 +3,11 @@
 
 use super::{
     ObligationContext, SmtResult, build_xor_swizzle_decomp, collect_cloned_var_axioms,
-    emit_physical_smem_byte_expr, fmt_cmp_op, fmt_int, fmt_linear_cmp, fmt_linear_cmp_by_set,
-    fmt_linear_expr_by_set, join_sum, push_scaled_var, run_non_incremental_lia_query,
-    xor_swizzle_bits,
+    emit_physical_smem_byte_expr, extract_mixed_radix_bits, fmt_cmp_op, fmt_int, fmt_linear_cmp,
+    fmt_linear_cmp_by_set, fmt_linear_expr_by_set, join_sum, push_scaled_var,
+    run_non_incremental_lia_query, xor_swizzle_bits,
 };
+use crate::ptx::sym::{expr_as_const, expr_sub};
 use crate::ptx::{VarTable, VarUniformity};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -93,8 +94,16 @@ pub(super) fn emit_shared_read_initialized_qflia(
         return;
     }
 
-    let r_phys =
-        emit_physical_smem_byte_expr(out, "rd", byte_offset, *swizzle, swizzle_row, "", None);
+    let r_phys = emit_physical_smem_byte_expr(
+        out,
+        "rd",
+        byte_offset,
+        *swizzle,
+        swizzle_row,
+        vars,
+        "",
+        None,
+    );
     let _ = writeln!(out, "(declare-const read_byte Int)");
     let _ = writeln!(out, "(assert (>= read_byte {r_phys}))");
     let _ = writeln!(
@@ -108,6 +117,8 @@ pub(super) fn emit_shared_read_initialized_qflia(
     }
 
     let mut covered_clauses = Vec::new();
+    let mut declared_rb_bits: BTreeSet<u32> = BTreeSet::new();
+    let mut declared_rb_q_bits: BTreeSet<(u32, i64)> = BTreeSet::new();
     for (wi, w) in writers.iter().enumerate() {
         if w.width_bytes == 0
             || (w.is_cluster && w.dest_rank.is_some())
@@ -115,14 +126,141 @@ pub(super) fn emit_shared_read_initialized_qflia(
         {
             continue;
         }
-        covered_clauses.push(format_same_thread_writer_cover(out, &format!("ws_{wi}"), w));
+        covered_clauses.push(format_same_thread_writer_cover(
+            out,
+            &format!("ws_{wi}"),
+            w,
+            vars,
+        ));
         if w.swizzle == SwizzleKind::Linear
             && w.swizzle_row.is_none()
             && !writer_uses_non_coord_cloned(w, vars, false)
-            && let Some(c) =
-                try_format_constructive_1d_writer_cover(out, &format!("wc_{wi}"), w, vars)
+            && let Some(c) = try_format_constructive_1d_writer_cover_at(
+                out,
+                &format!("wc_{wi}"),
+                w,
+                vars,
+                "read_byte",
+                None,
+            )
         {
             covered_clauses.push(c);
+        } else if let Some(bits) = xor_swizzle_bits(w.swizzle)
+            && w.width_bytes <= 16
+            && let Some(sw_row) = &w.swizzle_row
+            && !writer_uses_non_coord_cloned(w, vars, false)
+        {
+            let period: i64 = 16i64 << bits;
+            let row_mod: i64 = 1i64 << bits;
+            if declared_rb_bits.insert(bits) {
+                let _ = writeln!(out, "(declare-const rb{bits}_q Int)");
+                let _ = writeln!(out, "(declare-const rb{bits}_rem Int)");
+                let _ = writeln!(
+                    out,
+                    "(assert (and (>= rb{bits}_rem 0) (< rb{bits}_rem 16)))"
+                );
+                let mut parts = vec![format!("(* {period} rb{bits}_q)")];
+                for b in 0..bits {
+                    let byte_w = 16i64 << b;
+                    let _ = writeln!(out, "(declare-const rb{bits}_p{b} Int)");
+                    let _ = writeln!(out, "(assert (or (= rb{bits}_p{b} 0) (= rb{bits}_p{b} 1)))");
+                    parts.push(format!("(* {byte_w} rb{bits}_p{b})"));
+                }
+                parts.push(format!("rb{bits}_rem"));
+                let _ = writeln!(out, "(assert (= read_byte (+ {})))", parts.join(" "));
+            }
+            // Fast O(1) single-witness unswizzle when `q(byte_offset) - sw_row == const (mod row_mod)`:
+            // `rb_q` uniquely determines the row residue `k`, avoiding an `O(row_mod)` clause blowup.
+            let q_delta_mod = extract_mixed_radix_bits(&w.byte_offset, 16, bits, true, vars)
+                .and_then(|(q_expr, _, _)| {
+                    let diff = expr_sub(&q_expr, sw_row);
+                    if let Some(c) = expr_as_const(&diff) {
+                        Some(c.rem_euclid(row_mod))
+                    } else if vars.expr_is_multiple_of(&diff, row_mod) {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(delta_mod) = q_delta_mod {
+                let qtag = format!("rb{bits}_d{delta_mod}");
+                if declared_rb_q_bits.insert((bits, delta_mod)) {
+                    let _ = writeln!(out, "(declare-const {qtag}_qq Int)");
+                    let mut q_parts = vec![format!("(* {row_mod} {qtag}_qq)")];
+                    for b in 0..bits {
+                        let bit_w = 1i64 << b;
+                        let _ = writeln!(out, "(declare-const {qtag}_k{b} Int)");
+                        let _ = writeln!(out, "(assert (or (= {qtag}_k{b} 0) (= {qtag}_k{b} 1)))");
+                        if bit_w == 1 {
+                            q_parts.push(format!("{qtag}_k{b}"));
+                        } else {
+                            q_parts.push(format!("(* {bit_w} {qtag}_k{b})"));
+                        }
+                    }
+                    let lhs = if delta_mod == 0 {
+                        format!("rb{bits}_q")
+                    } else {
+                        format!("(- rb{bits}_q {delta_mod})")
+                    };
+                    let _ = writeln!(out, "(assert (= {lhs} (+ {})))", q_parts.join(" "));
+                }
+                let mut atom_parts = vec![format!("(* {period} rb{bits}_q)")];
+                let mut k_parts = Vec::with_capacity(bits as usize);
+                for b in 0..bits {
+                    let byte_w = 16i64 << b;
+                    let bit_w = 1i64 << b;
+                    atom_parts.push(format!(
+                        "(* {byte_w} (ite (= rb{bits}_p{b} {qtag}_k{b}) 0 1))"
+                    ));
+                    if bit_w == 1 {
+                        k_parts.push(format!("{qtag}_k{b}"));
+                    } else {
+                        k_parts.push(format!("(* {bit_w} {qtag}_k{b})"));
+                    }
+                }
+                let atom_start = format!("(+ {})", atom_parts.join(" "));
+                let unswz_rb = format!("(+ {atom_start} rb{bits}_rem)");
+                let k_smt = join_sum(k_parts);
+                if let Some(c) = try_format_constructive_1d_writer_cover_at(
+                    out,
+                    &format!("wc_{wi}"),
+                    w,
+                    vars,
+                    &unswz_rb,
+                    Some((sw_row, row_mod, &k_smt, &atom_start)),
+                ) {
+                    covered_clauses.push(c);
+                }
+            } else {
+                let (k_lo, k_hi) = match vars.expr_bounds(sw_row) {
+                    Some((lo, hi)) if lo >= 0 && hi < row_mod => (lo, hi),
+                    _ => (0, row_mod - 1),
+                };
+                for k in k_lo..=k_hi {
+                    let mut atom_parts = vec![format!("(* {period} rb{bits}_q)")];
+                    for b in 0..bits {
+                        let byte_w = 16i64 << b;
+                        if (k >> b) & 1 != 0 {
+                            atom_parts.push(format!("(* {byte_w} (- 1 rb{bits}_p{b}))"));
+                        } else {
+                            atom_parts.push(format!("(* {byte_w} rb{bits}_p{b})"));
+                        }
+                    }
+                    let atom_start = format!("(+ {})", atom_parts.join(" "));
+                    let unswz_rb = format!("(+ {atom_start} rb{bits}_rem)");
+                    let k_str = fmt_int(k);
+                    if let Some(c) = try_format_constructive_1d_writer_cover_at(
+                        out,
+                        &format!("wc_{wi}_k{k}"),
+                        w,
+                        vars,
+                        &unswz_rb,
+                        Some((sw_row, row_mod, &k_str, &atom_start)),
+                    ) {
+                        covered_clauses.push(c);
+                    }
+                }
+            }
         }
     }
 
@@ -140,6 +278,7 @@ fn format_same_thread_writer_cover(
     out: &mut String,
     tag: &str,
     w: &verikernel_core::ir::SharedWriteSpec,
+    vars: &VarTable,
 ) -> String {
     let w_phys = emit_physical_smem_byte_expr(
         out,
@@ -147,6 +286,7 @@ fn format_same_thread_writer_cover(
         &w.byte_offset,
         w.swizzle,
         &w.swizzle_row,
+        vars,
         "",
         None,
     );
@@ -159,17 +299,20 @@ fn format_same_thread_writer_cover(
     format!("(and {})", conj.join(" "))
 }
 
-/// Sound pure-`QF_LIA` constructive mixed-radix witness for a 1D-CTA cooperative linear writer.
+/// Sound pure-`QF_LIA` constructive mixed-radix witness for a 1D-CTA cooperative linear or
+/// intra-16B-atom XOR-swizzled writer.
 ///
-/// Emits only conservative definitional extensions (`(div ...)` / `(mod ...)` by strictly positive
-/// constant strides) into `out` and places all domain, `tid.x <= tx_max`, writer-guard, and
-/// byte-interval checks inside the returned coverage conjunction. If the witness fails to cover
-/// any valid read byte, Stage-1 `QF_LIA` returns `sat` and promotes cleanly to exact `LIA`.
-fn try_format_constructive_1d_writer_cover(
+/// Emits only conservative definitional extensions (total Euclidean division over Z) into `out`
+/// and places all domain, `tid.x <= tx_max`, writer-guard, swizzle-residue, and byte-interval
+/// checks inside the returned coverage conjunction. If the witness fails to cover any valid read
+/// byte, Stage-1 `QF_LIA` returns `sat` and promotes cleanly to exact `LIA`.
+fn try_format_constructive_1d_writer_cover_at(
     out: &mut String,
     tag: &str,
     w: &SharedWriteSpec,
     vars: &VarTable,
+    target_byte_smt: &str,
+    swizzle_atom_check: Option<(&LinearExpr, i64, &str, &str)>,
 ) -> Option<String> {
     let tid_x = vars.id_of("tid.x")?;
     let tid_y = vars.id_of("tid.y")?;
@@ -222,6 +365,9 @@ fn try_format_constructive_1d_writer_cover(
         Some(())
     };
     check_expr(&w.byte_offset, &mut used_thread_vars)?;
+    if let Some((sw_row, _, _, _)) = swizzle_atom_check {
+        check_expr(sw_row, &mut used_thread_vars)?;
+    }
     for g in &w.guards {
         check_expr(&g.lhs, &mut used_thread_vars)?;
         check_expr(&g.rhs, &mut used_thread_vars)?;
@@ -373,13 +519,20 @@ fn try_format_constructive_1d_writer_cover(
         basis_max.push((vid, info.max_val?));
     }
 
-    // Pre-expand all writer guards so a failure never leaves orphan declarations in `out`.
+    // Pre-expand all writer guards (and optional swizzle row) so a failure never leaves orphan
+    // declarations in `out`.
     let mut expanded_guards = Vec::with_capacity(w.guards.len());
     for g in &w.guards {
         let lhs = expand_to_basis(&g.lhs)?;
         let rhs = expand_to_basis(&g.rhs)?;
         expanded_guards.push((g.op, lhs, rhs));
     }
+    let expanded_sw_row = match swizzle_atom_check {
+        Some((sw_row, row_mod, k_res, atom_start)) => {
+            Some((expand_to_basis(sw_row)?, row_mod, k_res, atom_start))
+        }
+        None => None,
+    };
 
     let fmt_expanded =
         |c: i64, u_terms: &BTreeMap<u32, i64>, b_terms: &BTreeMap<u32, i64>| -> String {
@@ -399,7 +552,7 @@ fn try_format_constructive_1d_writer_cover(
     let empty_basis: BTreeMap<u32, i64> = BTreeMap::new();
     let u_smt = fmt_expanded(off_const, &off_uniform, &empty_basis);
     let _ = writeln!(out, "(declare-const {tag}_rem0 Int)");
-    let _ = writeln!(out, "(assert (= {tag}_rem0 (- read_byte {u_smt})))");
+    let _ = writeln!(out, "(assert (= {tag}_rem0 (- {target_byte_smt} {u_smt})))");
 
     let mut active_set: BTreeSet<u32> = BTreeSet::new();
     for (idx, &(stride, vid)) in active_thread_terms.iter().enumerate() {
@@ -451,9 +604,26 @@ fn try_format_constructive_1d_writer_cover(
         conj.push(fmt_cmp_op(op, &ls, &rs));
     }
     let w_off = fmt_expanded(off_const, &off_uniform, &off_basis);
-    conj.push(format!("(>= read_byte {w_off})"));
+    if let Some(((sc, su, sb), row_mod, k_res, atom_start)) = expanded_sw_row {
+        let sw_row_smt = fmt_expanded(sc, &su, &sb);
+        let _ = writeln!(out, "(declare-const {tag}_sw_qr Int)");
+        let _ = writeln!(out, "(declare-const {tag}_sw_rem Int)");
+        let _ = writeln!(
+            out,
+            "(assert (= {sw_row_smt} (+ (* {row_mod} {tag}_sw_qr) {tag}_sw_rem)))"
+        );
+        let _ = writeln!(out, "(assert (>= {tag}_sw_rem 0))");
+        let _ = writeln!(out, "(assert (< {tag}_sw_rem {row_mod}))");
+        conj.push(format!("(= {tag}_sw_rem {k_res})"));
+        conj.push(format!("(>= {w_off} {atom_start})"));
+        conj.push(format!(
+            "(<= (+ {w_off} {}) (+ {atom_start} 16))",
+            i64::from(w.width_bytes)
+        ));
+    }
+    conj.push(format!("(>= {target_byte_smt} {w_off})"));
     conj.push(format!(
-        "(< read_byte (+ {w_off} {}))",
+        "(< {target_byte_smt} (+ {w_off} {}))",
         i64::from(w.width_bytes)
     ));
     Some(format!("(and {})", conj.join(" ")))
@@ -692,8 +862,16 @@ pub(super) fn discharge_shared_read_init_exact_lia(
         return run_non_incremental_lia_query(lia_preamble, &neg, vars, ctx.mode, ctx.timeout_ms);
     }
 
-    let r_phys =
-        emit_physical_smem_byte_expr(&mut neg, "rd", byte_offset, *swizzle, swizzle_row, "", None);
+    let r_phys = emit_physical_smem_byte_expr(
+        &mut neg,
+        "rd",
+        byte_offset,
+        *swizzle,
+        swizzle_row,
+        vars,
+        "",
+        None,
+    );
     let _ = writeln!(neg, "(declare-const read_byte Int)");
     let _ = writeln!(neg, "(assert (>= read_byte {r_phys}))");
     let _ = writeln!(
@@ -715,7 +893,8 @@ pub(super) fn discharge_shared_read_init_exact_lia(
             // Non-coord runtime values cannot be existentially chosen across threads/CTAs:
             // only same-thread coverage is sound (and only for local-CTA writes).
             if !is_remote_cluster {
-                let clause = format_same_thread_writer_cover(&mut neg, &format!("wl_{wi}"), w);
+                let clause =
+                    format_same_thread_writer_cover(&mut neg, &format!("wl_{wi}"), w, vars);
                 let _ = writeln!(neg, "(assert (not {clause}))");
             }
             continue;

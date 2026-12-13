@@ -12,7 +12,7 @@ use crate::ptx::sym::{
 use std::collections::{BTreeMap, BTreeSet};
 use verikernel_core::ir::{
     BranchCond, CmpOp, CoreInst, CoreStmt, LinearCmp, LinearExpr, LinearTerm, LoopBound, LoopKind,
-    TmaGlobalSpan, VarScope,
+    TmaGlobalSpan, VarScope, WgmmaOperandA,
 };
 
 impl<'a> LowerCtx<'a> {
@@ -358,6 +358,9 @@ impl<'a> LowerCtx<'a> {
                 m.guards.push(bg.duplicate());
             }
             if let Some(m) = self.sites.atomic_sites.get_mut(&sid) {
+                m.guards.push(bg.duplicate());
+            }
+            if let Some(m) = self.sites.wgmma_sites.get_mut(&sid) {
                 m.guards.push(bg.duplicate());
             }
         }
@@ -868,7 +871,7 @@ impl<'a> LowerCtx<'a> {
                             let is_eq_ge = inst.has_modifier("eq") || inst.has_modifier("ge");
                             let is_lt = inst.has_modifier("lt");
                             if let Some((orig, 1, _)) = ssa_delta.get(lhs_r)
-                                && (2..=4).contains(c)
+                                && (2..=8).contains(c)
                             {
                                 if is_eq_ge {
                                     ring_cmp_preds.insert(pdst.clone(), (orig.clone(), *c, true));
@@ -943,14 +946,14 @@ impl<'a> LowerCtx<'a> {
                             continue;
                         }
 
-                        // Detect N-stage ring counter wraparound (`2 <= N <= 4`, matching `verikernel-core`):
+                        // Detect N-stage ring counter wraparound (`2 <= N <= 8`, matching `verikernel-core`):
                         // `rem.{u32,s32} r, tmp, N`, `and.b32 r, tmp, N-1` (pow2), or `selp r, 0, tmp, p`.
                         if is_uncond_inst {
                             let mut matched_ring: Option<i64> = None;
                             if inst.opcode == "rem"
                                 && let (Some(Operand::Reg(tmp)), Some(Operand::ImmInt(n_st))) =
                                     (inst.operands.get(1), inst.operands.get(2))
-                                && (2..=4).contains(n_st)
+                                && (2..=8).contains(n_st)
                                 && prev_ssa_delta
                                     .get(tmp)
                                     .is_some_and(|(orig, d, _)| orig == dst && *d == 1)
@@ -961,7 +964,7 @@ impl<'a> LowerCtx<'a> {
                                     (inst.operands.get(1), inst.operands.get(2))
                                 && *mask >= 1
                                 && ((*mask + 1) as u64).is_power_of_two()
-                                && (2..=4).contains(&(*mask + 1))
+                                && (2..=8).contains(&(*mask + 1))
                                 && prev_ssa_delta
                                     .get(tmp)
                                     .is_some_and(|(orig, d, _)| orig == dst && *d == 1)
@@ -1333,6 +1336,37 @@ impl<'a> LowerCtx<'a> {
                             continue;
                         }
                     }
+                    Some(SymVal::GmmaDesc {
+                        region_id,
+                        byte_offset,
+                        lbo_bytes,
+                        sbo_bytes,
+                        swizzle,
+                        encoded_const,
+                    }) if step > 0 && step < 16384 => {
+                        let scope = expr_scope(&byte_offset);
+                        let iter_var = self.var_table.fresh(
+                            "gmma_iter",
+                            VarUniformity::from_scope(scope),
+                            Some(0),
+                            None,
+                            None,
+                        );
+                        all_loop_iv_ids.insert(iter_var);
+                        let delta = expr_scale(&expr_var(iter_var, scope), step * 16);
+                        env.regs.insert(
+                            reg.clone(),
+                            SymVal::GmmaDesc {
+                                region_id,
+                                byte_offset: expr_add(&byte_offset, &delta),
+                                lbo_bytes,
+                                sbo_bytes,
+                                swizzle,
+                                encoded_const,
+                            },
+                        );
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -1407,7 +1441,12 @@ impl<'a> LowerCtx<'a> {
         }
         // `ElectOne` recognition: supports both single `Cmp(Eq)` AND bounded conjunctions
         // (e.g., `warpid == 0 && laneid == 0`, `tid.x == 0 && tid.y == 0`) via exact bijection folding!
-        if else_body.is_empty() && body_contains_elect_one_op(&then_body) {
+        // Only predicates with `ThreadLocal` scope can elect a single thread; warpgroup/warp-uniform
+        // guards (e.g. `warpgroup_id == 0`) select 128/32 threads and lower as structured `If`.
+        if else_body.is_empty()
+            && pred.scope() == VarScope::ThreadLocal
+            && body_contains_elect_one_op(&then_body)
+        {
             if let Some(folded) = fold_bounded_eq_conjunction(pred, &self.var_table) {
                 out.push(CoreStmt::ElectOne {
                     site_id,
@@ -1427,7 +1466,10 @@ impl<'a> LowerCtx<'a> {
                 return;
             }
         }
-        if then_body.is_empty() && body_contains_elect_one_op(&else_body) {
+        if then_body.is_empty()
+            && pred.scope() == VarScope::ThreadLocal
+            && body_contains_elect_one_op(&else_body)
+        {
             let neg = pred.negated();
             if let Some(folded) = fold_bounded_eq_conjunction(&neg, &self.var_table) {
                 out.push(CoreStmt::ElectOne {
@@ -1536,11 +1578,7 @@ fn pred_to_branch_cond(pred: &PredVal) -> BranchCond {
             BranchCond {
                 when_true,
                 when_false,
-                residual_scope: if pred.is_cta_uniform() {
-                    VarScope::CtaUniform
-                } else {
-                    VarScope::ThreadLocal
-                },
+                residual_scope: pred.scope(),
                 exact_partition: false,
             }
         }
@@ -1558,21 +1596,16 @@ fn pred_to_branch_cond(pred: &PredVal) -> BranchCond {
             BranchCond {
                 when_true,
                 when_false,
-                residual_scope: if pred.is_cta_uniform() {
-                    VarScope::CtaUniform
-                } else {
-                    VarScope::ThreadLocal
-                },
+                residual_scope: pred.scope(),
                 exact_partition: false,
             }
         }
-        PredVal::Opaque { scope } => {
-            if *scope == VarScope::CtaUniform {
-                BranchCond::opaque_cta_uniform()
-            } else {
-                BranchCond::opaque_non_uniform()
-            }
-        }
+        PredVal::Opaque { scope } => BranchCond {
+            when_true: Vec::new(),
+            when_false: Vec::new(),
+            residual_scope: *scope,
+            exact_partition: false,
+        },
     }
 }
 
@@ -1585,6 +1618,7 @@ fn body_contains_elect_one_op(stmts: &[CoreStmt]) -> bool {
                     CoreInst::MbarrierInit { .. }
                         | CoreInst::MbarrierInitFence
                         | CoreInst::MbarrierArriveExpectTx { .. }
+                        | CoreInst::MbarrierArrive { .. }
                         | CoreInst::ClusterStoreAsync { .. }
                         | CoreInst::TmaLoad { .. }
                         | CoreInst::TmaStore { .. }
@@ -1620,11 +1654,13 @@ fn body_contains_loop_sync(stmts: &[CoreStmt]) -> bool {
                 if matches!(
                     inst,
                     CoreInst::BarSync
+                        | CoreInst::NamedBarSync { .. }
                         | CoreInst::ClusterBarrierArrive
                         | CoreInst::ClusterBarrierWait
                         | CoreInst::MbarrierTryWait { .. }
                         | CoreInst::BulkWaitGroup { .. }
                         | CoreInst::CpAsyncWaitGroup { .. }
+                        | CoreInst::WgmmaWaitGroup { .. }
                 ) {
                     return true;
                 }
@@ -1710,9 +1746,39 @@ fn stmts_mention_var(stmts: &[CoreStmt], var_id: u32) -> bool {
                         byte_offset,
                         swizzle_row,
                         ..
+                    }
+                    | CoreInst::StMatrix {
+                        byte_offset,
+                        swizzle_row,
+                        ..
                     } => {
                         expr_mentions_var(byte_offset, var_id)
                             || swizzle_row
+                                .as_ref()
+                                .is_some_and(|r| expr_mentions_var(r, var_id))
+                    }
+                    CoreInst::WgmmaMmaAsync {
+                        op_a,
+                        b_byte_offset,
+                        b_swizzle_row,
+                        ..
+                    } => {
+                        let a_hit = match op_a {
+                            WgmmaOperandA::Shared {
+                                byte_offset,
+                                swizzle_row,
+                                ..
+                            } => {
+                                expr_mentions_var(byte_offset, var_id)
+                                    || swizzle_row
+                                        .as_ref()
+                                        .is_some_and(|r| expr_mentions_var(r, var_id))
+                            }
+                            WgmmaOperandA::Registers => false,
+                        };
+                        a_hit
+                            || expr_mentions_var(b_byte_offset, var_id)
+                            || b_swizzle_row
                                 .as_ref()
                                 .is_some_and(|r| expr_mentions_var(r, var_id))
                     }

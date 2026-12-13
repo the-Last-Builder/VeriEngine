@@ -1,6 +1,8 @@
-//! Typed-register canonical `.version 8.7` `.target sm_120a` PTX builder with structured
-//! control flow and compile-time power-of-2 shared-memory alignment.
+//! Typed-register canonical `.version 8.7` PTX builder targeting Hopper (`sm_90`/`sm_90a`)
+//! and Blackwell (`sm_120a`) with structured control flow and compile-time power-of-2
+//! shared-memory alignment.
 
+use crate::primitives::SwizzleLayout;
 use std::fmt::{self, Write as _};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,10 +227,12 @@ impl SmemRegion {
     }
 }
 
-/// Deterministic structured builder for canonical `.version 8.7` `.target sm_120a` PTX kernels.
+/// Deterministic structured builder for canonical Hopper (`sm_90`/`sm_90a`) and Blackwell
+/// (`sm_120a`) PTX kernels.
 #[derive(Clone, Debug)]
 pub struct KernelBuilder {
     entry_name: String,
+    target_sm: &'static str,
     params: Vec<(ParamType, String)>,
     shared: Vec<SmemRegion>,
     extern_shared: Vec<(SmemAlign, String)>,
@@ -245,10 +249,10 @@ pub struct KernelBuilder {
 }
 
 impl KernelBuilder {
-    /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel.
-    pub fn new(entry_name: impl Into<String>) -> Self {
+    fn with_target(entry_name: impl Into<String>, target_sm: &'static str) -> Self {
         Self {
             entry_name: entry_name.into(),
+            target_sm,
             params: Vec::new(),
             shared: Vec::new(),
             extern_shared: Vec::new(),
@@ -263,6 +267,21 @@ impl KernelBuilder {
             done_label: "L_DONE".to_string(),
             has_done_label: false,
         }
+    }
+
+    /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel targeting `sm_120a`.
+    pub fn new(entry_name: impl Into<String>) -> Self {
+        Self::with_target(entry_name, "sm_120a")
+    }
+
+    /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel targeting Hopper `sm_90`.
+    pub fn new_sm90(entry_name: impl Into<String>) -> Self {
+        Self::with_target(entry_name, "sm_90")
+    }
+
+    /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel targeting Hopper `sm_90a`.
+    pub fn new_sm90a(entry_name: impl Into<String>) -> Self {
+        Self::with_target(entry_name, "sm_90a")
     }
 
     /// Declares a `.param .u64` pointer parameter and loads it into a [`Reg64`] via `ld.param.u64`.
@@ -404,6 +423,12 @@ impl KernelBuilder {
         let r = self.alloc_r();
         self.emit_raw(format!("mov.u32 {r}, %warpid;"));
         r
+    }
+
+    /// Computes the 128-thread warpgroup index within a 1D CTA (`%tid.x >> 7`).
+    pub fn warpgroup_id(&mut self) -> Reg32 {
+        let tid = self.tid_x();
+        self.shr_u32_imm(tid, 7)
     }
 
     /// Elects a single active lane in the full warp (`elect.sync _|%p, 0xffffffff`).
@@ -560,6 +585,11 @@ impl KernelBuilder {
         let r = self.alloc_r();
         self.emit_raw(format!("xor.b32 {r}, {a}, {b};"));
         r
+    }
+
+    /// Bitwise-XORs `a` with immediate `mask` in place (`xor.b32`).
+    pub fn xor_b32_imm_into(&mut self, dst: Reg32, a: Reg32, mask: u32) {
+        self.emit_raw(format!("xor.b32 {dst}, {a}, {mask};"));
     }
 
     /// Widening unsigned multiply `u32 * u32 -> u64` (`mul.wide.u32`).
@@ -726,6 +756,233 @@ impl KernelBuilder {
         let h = self.alloc_h();
         self.emit_raw(format!("cvt.rn.bf16.f32 {h}, {val};"));
         self.emit_raw(format!("st.global.b16 [{addr}], {h};"));
+    }
+
+    /// Packs two `f32` values into `e5m2x2` with finite saturation and stores 2 bytes to global memory (`cvt.rn.satfinite.e5m2x2.f32` + `st.global.b16`).
+    pub fn st_global_f32x2_as_e5m2x2(&mut self, addr: Reg64, hi: RegF32, lo: RegF32) {
+        let h = self.alloc_h();
+        self.emit_raw(format!("cvt.rn.satfinite.e5m2x2.f32 {h}, {hi}, {lo};"));
+        self.emit_raw(format!("st.global.b16 [{addr}], {h};"));
+    }
+
+    /// Loads two packed `e5m2` bytes from global memory and converts them into a packed `f16x2` 32-bit register (`ld.global.b16` + `cvt.rn.f16x2.e5m2x2`).
+    pub fn ld_global_e5m2x2_as_f16x2(&mut self, addr: Reg64) -> Reg32 {
+        let h = self.alloc_h();
+        let r = self.alloc_r();
+        self.emit_raw(format!("ld.global.b16 {h}, [{addr}];"));
+        self.emit_raw(format!("cvt.rn.f16x2.e5m2x2 {r}, {h};"));
+        r
+    }
+
+    /// Stores one `m8n8` `b16` matrix from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x1[.trans].shared.b16`).
+    pub fn stmatrix_x1_b16(&mut self, smem_addr: Reg32, r0: Reg32, trans: bool) {
+        let tr = if trans { ".trans" } else { "" };
+        self.emit_raw(format!(
+            "stmatrix.sync.aligned.m8n8.x1{tr}.shared.b16 [{smem_addr}], {{{r0}}};"
+        ));
+    }
+
+    /// Stores two `m8n8` `b16` matrices from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x2[.trans].shared.b16`).
+    pub fn stmatrix_x2_b16(&mut self, smem_addr: Reg32, regs: [Reg32; 2], trans: bool) {
+        let tr = if trans { ".trans" } else { "" };
+        self.emit_raw(format!(
+            "stmatrix.sync.aligned.m8n8.x2{tr}.shared.b16 [{smem_addr}], {{{}, {}}};",
+            regs[0], regs[1]
+        ));
+    }
+
+    /// Stores four `m8n8` `b16` matrices from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x4[.trans].shared.b16`).
+    pub fn stmatrix_x4_b16(&mut self, smem_addr: Reg32, regs: [Reg32; 4], trans: bool) {
+        let tr = if trans { ".trans" } else { "" };
+        self.emit_raw(format!(
+            "stmatrix.sync.aligned.m8n8.x4{tr}.shared.b16 [{smem_addr}], {{{}, {}, {}, {}}};",
+            regs[0], regs[1], regs[2], regs[3]
+        ));
+    }
+
+    /// Encodes a 64-bit Hopper GMMA shared-memory matrix descriptor from CTA shared address `smem_addr`,
+    /// leading/stride byte offsets `lbo_bytes`/`sbo_bytes`, and `swizzle`.
+    pub fn gmma_smem_desc(
+        &mut self,
+        smem_addr: Reg32,
+        lbo_bytes: u32,
+        sbo_bytes: u32,
+        swizzle: SwizzleLayout,
+    ) -> Reg64 {
+        let sh = self.shr_u32_imm(smem_addr, 4);
+        let lo = self.and_b32_imm(sh, 0x3fff);
+        let rd_lo = self.alloc_rd();
+        self.emit_raw(format!("cvt.u64.u32 {rd_lo}, {lo};"));
+        let upper = ((u64::from(lbo_bytes >> 4) & 0x3fff) << 16)
+            | ((u64::from(sbo_bytes >> 4) & 0x3fff) << 32)
+            | (swizzle.gmma_layout_type() << 62);
+        let rd = self.alloc_rd();
+        self.emit_raw(format!("or.b64 {rd}, {rd_lo}, 0x{upper:016x};"));
+        rd
+    }
+
+    /// Advances a 64-bit Hopper GMMA shared-memory descriptor by `byte_delta` bytes (`byte_delta >> 4` descriptor units).
+    pub fn gmma_desc_add_byte_offset(&mut self, desc: Reg64, byte_delta: u32) -> Reg64 {
+        self.add_u64_imm(desc, u64::from(byte_delta >> 4))
+    }
+
+    /// Enforces warpgroup register-to-async-MMA ordering (`wgmma.fence.sync.aligned`).
+    pub fn wgmma_fence(&mut self) {
+        self.emit_raw("wgmma.fence.sync.aligned;");
+    }
+
+    /// Commits all preceding `wgmma.mma_async` instructions into a FIFO group (`wgmma.commit_group.sync.aligned`).
+    pub fn wgmma_commit_group(&mut self) {
+        self.emit_raw("wgmma.commit_group.sync.aligned;");
+    }
+
+    /// Waits until at most `max_pending` committed `wgmma` groups remain in flight (`wgmma.wait_group.sync.aligned`).
+    pub fn wgmma_wait_group(&mut self, max_pending: u32) {
+        self.emit_raw(format!("wgmma.wait_group.sync.aligned {max_pending};"));
+    }
+
+    fn format_f32_tuple(d: &[RegF32], n: u32) -> Result<String, &'static str> {
+        if !(8..=256).contains(&n) || !n.is_multiple_of(8) {
+            return Err("wgmma N dimension must be a multiple of 8 in 8..=256");
+        }
+        let expected = (n / 2) as usize;
+        if d.len() != expected {
+            return Err("wgmma f32 accumulator slice length must equal N / 2");
+        }
+        Ok(d.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "))
+    }
+
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with shared A and B descriptors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wgmma_ss_bf16_f32(
+        &mut self,
+        d: &[RegF32],
+        a_desc: Reg64,
+        b_desc: Reg64,
+        n: u32,
+        scale_d: bool,
+        neg_a: bool,
+        neg_b: bool,
+        trans_a: bool,
+        trans_b: bool,
+    ) -> Result<(), &'static str> {
+        let d_list = Self::format_f32_tuple(d, n)?;
+        let sd = u32::from(scale_d);
+        let sa = if neg_a { -1 } else { 1 };
+        let sb = if neg_b { -1 } else { 1 };
+        let ta = u32::from(trans_a);
+        let tb = u32::from(trans_b);
+        self.emit_raw(format!(
+            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16 {{{d_list}}}, {a_desc}, {b_desc}, {sd}, {sa}, {sb}, {ta}, {tb};"
+        ));
+        Ok(())
+    }
+
+    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with register A fragment and shared B descriptor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wgmma_rs_bf16_f32(
+        &mut self,
+        d: &[RegF32],
+        a_regs: [Reg32; 4],
+        b_desc: Reg64,
+        n: u32,
+        scale_d: bool,
+        neg_a: bool,
+        neg_b: bool,
+        trans_b: bool,
+    ) -> Result<(), &'static str> {
+        let d_list = Self::format_f32_tuple(d, n)?;
+        let sd = u32::from(scale_d);
+        let sa = if neg_a { -1 } else { 1 };
+        let sb = if neg_b { -1 } else { 1 };
+        let tb = u32::from(trans_b);
+        self.emit_raw(format!(
+            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16 {{{d_list}}}, {{{}, {}, {}, {}}}, {b_desc}, {sd}, {sa}, {sb}, {tb};",
+            a_regs[0], a_regs[1], a_regs[2], a_regs[3]
+        ));
+        Ok(())
+    }
+
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with shared A and B descriptors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wgmma_ss_f16_f32(
+        &mut self,
+        d: &[RegF32],
+        a_desc: Reg64,
+        b_desc: Reg64,
+        n: u32,
+        scale_d: bool,
+        neg_a: bool,
+        neg_b: bool,
+        trans_a: bool,
+        trans_b: bool,
+    ) -> Result<(), &'static str> {
+        let d_list = Self::format_f32_tuple(d, n)?;
+        let sd = u32::from(scale_d);
+        let sa = if neg_a { -1 } else { 1 };
+        let sb = if neg_b { -1 } else { 1 };
+        let ta = u32::from(trans_a);
+        let tb = u32::from(trans_b);
+        self.emit_raw(format!(
+            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16 {{{d_list}}}, {a_desc}, {b_desc}, {sd}, {sa}, {sb}, {ta}, {tb};"
+        ));
+        Ok(())
+    }
+
+    /// Issues Hopper SS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with shared A and B descriptors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wgmma_ss_fp8_f32(
+        &mut self,
+        d: &[RegF32],
+        a_desc: Reg64,
+        b_desc: Reg64,
+        n: u32,
+        a_is_e5m2: bool,
+        b_is_e5m2: bool,
+        scale_d: bool,
+        neg_a: bool,
+        neg_b: bool,
+    ) -> Result<(), &'static str> {
+        let d_list = Self::format_f32_tuple(d, n)?;
+        let a_ty = if a_is_e5m2 { "e5m2" } else { "e4m3" };
+        let b_ty = if b_is_e5m2 { "e5m2" } else { "e4m3" };
+        let sd = u32::from(scale_d);
+        let sa = if neg_a { -1 } else { 1 };
+        let sb = if neg_b { -1 } else { 1 };
+        self.emit_raw(format!(
+            "wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{a_ty}.{b_ty} {{{d_list}}}, {a_desc}, {b_desc}, {sd}, {sa}, {sb};"
+        ));
+        Ok(())
+    }
+
+    /// Issues Hopper RS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with register A fragment and shared B descriptor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wgmma_rs_fp8_f32(
+        &mut self,
+        d: &[RegF32],
+        a_regs: [Reg32; 4],
+        b_desc: Reg64,
+        n: u32,
+        a_is_e5m2: bool,
+        b_is_e5m2: bool,
+        scale_d: bool,
+        neg_a: bool,
+        neg_b: bool,
+    ) -> Result<(), &'static str> {
+        let d_list = Self::format_f32_tuple(d, n)?;
+        let a_ty = if a_is_e5m2 { "e5m2" } else { "e4m3" };
+        let b_ty = if b_is_e5m2 { "e5m2" } else { "e4m3" };
+        let sd = u32::from(scale_d);
+        let sa = if neg_a { -1 } else { 1 };
+        let sb = if neg_b { -1 } else { 1 };
+        self.emit_raw(format!(
+            "wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{a_ty}.{b_ty} {{{d_list}}}, {{{}, {}, {}, {}}}, {b_desc}, {sd}, {sa}, {sb};",
+            a_regs[0], a_regs[1], a_regs[2], a_regs[3]
+        ));
+        Ok(())
     }
 
     /// Loads two `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x2.shared.b16`).
@@ -976,6 +1233,26 @@ impl KernelBuilder {
         self.emit_raw("bar.sync 0;");
     }
 
+    /// Synchronizes `thread_count` threads on named barrier `bar_id` (`bar.sync {bar_id}, {thread_count}`).
+    pub fn bar_sync_named(&mut self, bar_id: u32, thread_count: u32) {
+        self.emit_raw(format!("bar.sync {bar_id}, {thread_count};"));
+    }
+
+    /// Arrives without waiting on named barrier `bar_id` for `thread_count` participating threads (`bar.arrive {bar_id}, {thread_count}`).
+    pub fn bar_arrive_named(&mut self, bar_id: u32, thread_count: u32) {
+        self.emit_raw(format!("bar.arrive {bar_id}, {thread_count};"));
+    }
+
+    /// Increases the calling warpgroup's register budget to `reg_count` (`setmaxnreg.inc.sync.aligned.u32`).
+    pub fn setmaxnreg_inc(&mut self, reg_count: u32) {
+        self.emit_raw(format!("setmaxnreg.inc.sync.aligned.u32 {reg_count};"));
+    }
+
+    /// Decreases the calling warpgroup's register budget to `reg_count` (`setmaxnreg.dec.sync.aligned.u32`).
+    pub fn setmaxnreg_dec(&mut self, reg_count: u32) {
+        self.emit_raw(format!("setmaxnreg.dec.sync.aligned.u32 {reg_count};"));
+    }
+
     /// Arrives at and waits on the cluster-wide CTA barrier (`barrier.cluster.arrive` + `barrier.cluster.wait`).
     pub fn cluster_sync(&mut self) {
         self.emit_raw("barrier.cluster.arrive;");
@@ -1065,11 +1342,15 @@ impl KernelBuilder {
         self.emit_label(&exit);
     }
 
-    /// Finishes construction and emits deterministic canonical `.version 8.7` `.target sm_120a` PTX.
+    /// Finishes construction and emits deterministic canonical `.version 8.7` PTX for the configured target.
     pub fn finish(self) -> (String, u32) {
         let static_smem = self.static_smem_bytes;
         let mut out = String::new();
-        out.push_str(".version 8.7\n.target sm_120a\n.address_size 64\n");
+        let _ = writeln!(
+            out,
+            ".version 8.7\n.target {}\n.address_size 64",
+            self.target_sm
+        );
         for (align, name) in &self.extern_shared {
             let _ = writeln!(
                 out,

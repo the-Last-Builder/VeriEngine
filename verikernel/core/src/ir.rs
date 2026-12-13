@@ -4,34 +4,168 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Supported Blackwell target architectures for canonical PTX verification.
+/// Supported NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120`/`sm_120a`) target architectures.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum TargetArch {
+    /// Baseline Hopper (`sm_90`), excluding architecture-accelerated warpgroup MMA (`wgmma`).
+    Sm90,
+    /// Architecture-accelerated Hopper (`sm_90a`), enabling native `wgmma`, TMA multicast, and `setmaxnreg`.
+    Sm90a,
     /// Baseline Blackwell (`sm_120`), excluding architecture-accelerated block-scaled MMA.
     Sm120,
     /// Architecture-accelerated workstation Blackwell (`sm_120a`), enabling native block-scaled MMA.
     Sm120a,
 }
 
-/// Element and accumulator data types modeled across `sm_120a` tensor/numeric checks.
+impl TargetArch {
+    pub open spec fn spec_is_hopper(self) -> bool {
+        matches!(self, TargetArch::Sm90 | TargetArch::Sm90a)
+    }
+
+    pub fn is_hopper(self) -> (res: bool)
+        ensures
+            res == self.spec_is_hopper(),
+    {
+        matches!(self, TargetArch::Sm90 | TargetArch::Sm90a)
+    }
+
+    pub open spec fn spec_is_blackwell(self) -> bool {
+        matches!(self, TargetArch::Sm120 | TargetArch::Sm120a)
+    }
+
+    pub fn is_blackwell(self) -> (res: bool)
+        ensures
+            res == self.spec_is_blackwell(),
+    {
+        matches!(self, TargetArch::Sm120 | TargetArch::Sm120a)
+    }
+
+    pub open spec fn spec_supports_wgmma(self) -> bool {
+        matches!(self, TargetArch::Sm90a)
+    }
+
+    pub fn supports_wgmma(self) -> (res: bool)
+        ensures
+            res == self.spec_supports_wgmma(),
+    {
+        matches!(self, TargetArch::Sm90a)
+    }
+
+    pub open spec fn spec_supports_tma_multicast(self) -> bool {
+        matches!(self, TargetArch::Sm90a)
+    }
+
+    pub fn supports_tma_multicast(self) -> (res: bool)
+        ensures
+            res == self.spec_supports_tma_multicast(),
+    {
+        matches!(self, TargetArch::Sm90a)
+    }
+
+    pub open spec fn spec_supports_setmaxnreg(self) -> bool {
+        matches!(self, TargetArch::Sm90a | TargetArch::Sm120a)
+    }
+
+    pub fn supports_setmaxnreg(self) -> (res: bool)
+        ensures
+            res == self.spec_supports_setmaxnreg(),
+    {
+        matches!(self, TargetArch::Sm90a | TargetArch::Sm120a)
+    }
+
+    pub open spec fn spec_supports_block_scaled_mma(self) -> bool {
+        matches!(self, TargetArch::Sm120a)
+    }
+
+    pub fn supports_block_scaled_mma(self) -> (res: bool)
+        ensures
+            res == self.spec_supports_block_scaled_mma(),
+    {
+        matches!(self, TargetArch::Sm120a)
+    }
+}
+
+/// Element and accumulator data types modeled across Hopper and Blackwell tensor/numeric checks.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum DType {
     F16,
     BF16,
     F32,
     E4M3,
+    E5M2,
     E2M1,
     UE4M3,
     UE8M0,
 }
 
-/// Warp-level `mma.sync.aligned` instruction families on `sm_120` / `sm_120a`.
+/// Warp-level `mma.sync.aligned` instruction families across Hopper and Blackwell.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum MmaKind {
     M16N8K16Bf16,
     M16N8K16F16,
+    M16N8K32Fp8 { a_is_e5m2: bool, b_is_e5m2: bool },
     M16N8K32MxFp8,
     M16N8K64NvFp4,
+}
+
+/// Input operand format family for Hopper (`sm_90a`) warpgroup `wgmma.mma_async`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum WgmmaInputKind {
+    Bf16,
+    F16,
+    Fp8 { a_is_e5m2: bool, b_is_e5m2: bool },
+}
+
+/// Hopper (`sm_90a`) warpgroup MMA instruction shape (`m64nNk{16,32}`) and operand precision.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct WgmmaKind {
+    pub n_dim: u32,
+    pub input: WgmmaInputKind,
+}
+
+impl WgmmaKind {
+    pub open spec fn spec_valid_shape(self) -> bool {
+        self.n_dim == 8 || self.n_dim == 16 || self.n_dim == 32 || self.n_dim == 64 || self.n_dim
+            == 128 || self.n_dim == 256
+    }
+
+    pub fn is_valid_shape(self) -> (res: bool)
+        ensures
+            res == self.spec_valid_shape(),
+    {
+        self.n_dim == 8 || self.n_dim == 16 || self.n_dim == 32 || self.n_dim == 64 || self.n_dim
+            == 128 || self.n_dim == 256
+    }
+
+    pub open spec fn spec_acc_dtype_valid(self, acc_dtype: DType) -> bool {
+        match self.input {
+            WgmmaInputKind::F16 => matches!(acc_dtype, DType::F16 | DType::F32),
+            WgmmaInputKind::Bf16 | WgmmaInputKind::Fp8 { .. } => matches!(acc_dtype, DType::F32),
+        }
+    }
+
+    pub fn acc_dtype_valid(self, acc_dtype: DType) -> (res: bool)
+        ensures
+            res == self.spec_acc_dtype_valid(acc_dtype),
+    {
+        match self.input {
+            WgmmaInputKind::F16 => matches!(acc_dtype, DType::F16 | DType::F32),
+            WgmmaInputKind::Bf16 | WgmmaInputKind::Fp8 { .. } => matches!(acc_dtype, DType::F32),
+        }
+    }
+}
+
+/// Operand `A` provenance for Hopper `wgmma.mma_async` (shared-memory descriptor or register file).
+#[derive(PartialEq, Eq, Debug)]
+pub enum WgmmaOperandA {
+    Shared {
+        region_id: u32,
+        byte_offset: LinearExpr,
+        width_bytes: u32,
+        swizzle: SwizzleKind,
+        swizzle_row: Option<LinearExpr>,
+    },
+    Registers,
 }
 
 /// Byte-denominated shared-memory tile swizzle layouts.
@@ -178,12 +312,27 @@ pub enum SharedHazardKind {
 }
 
 /// Uniformity scope of a symbolic variable inside a CTA.
-/// Reused both to compute branch uniformity inside `verikernel-core` and to clone thread-local
-/// variables across two threads `(t1, t2)` during dual-SMT disjointness/elect-one discharge.
+/// Reused both to compute CTA/warpgroup/warp branch uniformity inside `verikernel-core` and to
+/// clone non-CTA-uniform variables across two threads `(t1, t2)` during dual-SMT discharge.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum VarScope {
     CtaUniform,
+    WarpgroupUniform,
+    WarpUniform,
     ThreadLocal,
+}
+
+impl VarScope {
+    pub open spec fn spec_is_warpgroup_uniform(self) -> bool {
+        matches!(self, VarScope::CtaUniform | VarScope::WarpgroupUniform)
+    }
+
+    pub open spec fn spec_is_warp_uniform(self) -> bool {
+        matches!(
+            self,
+            VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+        )
+    }
 }
 
 /// Single `coeff * var_id` term inside a linear arithmetic expression.
@@ -244,11 +393,25 @@ impl LinearExpr {
             0 <= i < self.terms@.len() ==> self.terms@[i].scope == VarScope::CtaUniform
     }
 
+    pub open spec fn spec_is_warpgroup_uniform(&self) -> bool {
+        forall|i: int|
+            #![trigger self.terms@[i]]
+            0 <= i < self.terms@.len() ==> self.terms@[i].scope.spec_is_warpgroup_uniform()
+    }
+
+    pub open spec fn spec_is_warp_uniform(&self) -> bool {
+        forall|i: int|
+            #![trigger self.terms@[i]]
+            0 <= i < self.terms@.len() ==> self.terms@[i].scope.spec_is_warp_uniform()
+    }
+
     pub fn constant(c: i64) -> (res: Self)
         ensures
             res.constant == c,
             res.terms@.len() == 0,
             res.spec_is_cta_uniform(),
+            res.spec_is_warpgroup_uniform(),
+            res.spec_is_warp_uniform(),
     {
         LinearExpr { terms: Vec::new(), constant: c }
     }
@@ -278,6 +441,51 @@ impl LinearExpr {
             decreases self.terms@.len() - i,
         {
             if !matches!(self.terms[i].scope, VarScope::CtaUniform) {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    pub fn is_warpgroup_uniform(&self) -> (res: bool)
+        ensures
+            res == self.spec_is_warpgroup_uniform(),
+    {
+        let mut i: usize = 0;
+        while i < self.terms.len()
+            invariant
+                0 <= i <= self.terms@.len(),
+                forall|j: int|
+                    #![trigger self.terms@[j]]
+                    0 <= j < i ==> self.terms@[j].scope.spec_is_warpgroup_uniform(),
+            decreases self.terms@.len() - i,
+        {
+            if !matches!(self.terms[i].scope, VarScope::CtaUniform | VarScope::WarpgroupUniform) {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    pub fn is_warp_uniform(&self) -> (res: bool)
+        ensures
+            res == self.spec_is_warp_uniform(),
+    {
+        let mut i: usize = 0;
+        while i < self.terms.len()
+            invariant
+                0 <= i <= self.terms@.len(),
+                forall|j: int|
+                    #![trigger self.terms@[j]]
+                    0 <= j < i ==> self.terms@[j].scope.spec_is_warp_uniform(),
+            decreases self.terms@.len() - i,
+        {
+            if !matches!(
+                self.terms[i].scope,
+                VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+            ) {
                 return false;
             }
             i = i + 1;
@@ -350,6 +558,8 @@ impl LinearExpr {
                 || !matches!(
                     (self.terms[i].scope, other.terms[i].scope),
                     (VarScope::CtaUniform, VarScope::CtaUniform)
+                        | (VarScope::WarpgroupUniform, VarScope::WarpgroupUniform)
+                        | (VarScope::WarpUniform, VarScope::WarpUniform)
                         | (VarScope::ThreadLocal, VarScope::ThreadLocal)
                 ) {
                 return false;
@@ -536,11 +746,33 @@ impl LinearCmp {
         self.lhs.spec_is_cta_uniform() && self.rhs.spec_is_cta_uniform()
     }
 
+    pub open spec fn spec_is_warpgroup_uniform(&self) -> bool {
+        self.lhs.spec_is_warpgroup_uniform() && self.rhs.spec_is_warpgroup_uniform()
+    }
+
+    pub open spec fn spec_is_warp_uniform(&self) -> bool {
+        self.lhs.spec_is_warp_uniform() && self.rhs.spec_is_warp_uniform()
+    }
+
     pub fn is_cta_uniform(&self) -> (res: bool)
         ensures
             res == self.spec_is_cta_uniform(),
     {
         self.lhs.is_cta_uniform() && self.rhs.is_cta_uniform()
+    }
+
+    pub fn is_warpgroup_uniform(&self) -> (res: bool)
+        ensures
+            res == self.spec_is_warpgroup_uniform(),
+    {
+        self.lhs.is_warpgroup_uniform() && self.rhs.is_warpgroup_uniform()
+    }
+
+    pub fn is_warp_uniform(&self) -> (res: bool)
+        ensures
+            res == self.spec_is_warp_uniform(),
+    {
+        self.lhs.is_warp_uniform() && self.rhs.is_warp_uniform()
     }
 
     pub fn duplicate(&self) -> (res: Self)
@@ -664,6 +896,22 @@ impl BranchCond {
             #[trigger] self.when_false@[j]).spec_is_cta_uniform())
     }
 
+    pub open spec fn spec_is_warpgroup_uniform(&self) -> bool {
+        self.residual_scope.spec_is_warpgroup_uniform() && (forall|i: int|
+            0 <= i < self.when_true@.len() ==> (
+            #[trigger] self.when_true@[i]).spec_is_warpgroup_uniform()) && (forall|j: int|
+            0 <= j < self.when_false@.len() ==> (
+            #[trigger] self.when_false@[j]).spec_is_warpgroup_uniform())
+    }
+
+    pub open spec fn spec_is_warp_uniform(&self) -> bool {
+        self.residual_scope.spec_is_warp_uniform() && (forall|i: int|
+            0 <= i < self.when_true@.len() ==> (
+            #[trigger] self.when_true@[i]).spec_is_warp_uniform()) && (forall|j: int|
+            0 <= j < self.when_false@.len() ==> (
+            #[trigger] self.when_false@[j]).spec_is_warp_uniform())
+    }
+
     pub fn linear(cmp: LinearCmp) -> (res: Self) {
         let neg = cmp.negated();
         let mut wt: Vec<LinearCmp> = Vec::new();
@@ -735,6 +983,91 @@ impl BranchCond {
             decreases self.when_false@.len() - j,
         {
             if !self.when_false[j].is_cta_uniform() {
+                return false;
+            }
+            j = j + 1;
+        }
+        true
+    }
+
+    pub fn is_warpgroup_uniform(&self) -> (res: bool)
+        ensures
+            res == self.spec_is_warpgroup_uniform(),
+    {
+        if !matches!(self.residual_scope, VarScope::CtaUniform | VarScope::WarpgroupUniform) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.when_true.len()
+            invariant
+                0 <= i <= self.when_true@.len(),
+                self.residual_scope.spec_is_warpgroup_uniform(),
+                forall|k: int|
+                    0 <= k < i ==> (#[trigger] self.when_true@[k]).spec_is_warpgroup_uniform(),
+            decreases self.when_true@.len() - i,
+        {
+            if !self.when_true[i].is_warpgroup_uniform() {
+                return false;
+            }
+            i = i + 1;
+        }
+        let mut j: usize = 0;
+        while j < self.when_false.len()
+            invariant
+                0 <= j <= self.when_false@.len(),
+                self.residual_scope.spec_is_warpgroup_uniform(),
+                forall|k: int|
+                    0 <= k < self.when_true@.len() ==> (
+                    #[trigger] self.when_true@[k]).spec_is_warpgroup_uniform(),
+                forall|k: int|
+                    0 <= k < j ==> (#[trigger] self.when_false@[k]).spec_is_warpgroup_uniform(),
+            decreases self.when_false@.len() - j,
+        {
+            if !self.when_false[j].is_warpgroup_uniform() {
+                return false;
+            }
+            j = j + 1;
+        }
+        true
+    }
+
+    pub fn is_warp_uniform(&self) -> (res: bool)
+        ensures
+            res == self.spec_is_warp_uniform(),
+    {
+        if !matches!(
+            self.residual_scope,
+            VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+        ) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.when_true.len()
+            invariant
+                0 <= i <= self.when_true@.len(),
+                self.residual_scope.spec_is_warp_uniform(),
+                forall|k: int|
+                    0 <= k < i ==> (#[trigger] self.when_true@[k]).spec_is_warp_uniform(),
+            decreases self.when_true@.len() - i,
+        {
+            if !self.when_true[i].is_warp_uniform() {
+                return false;
+            }
+            i = i + 1;
+        }
+        let mut j: usize = 0;
+        while j < self.when_false.len()
+            invariant
+                0 <= j <= self.when_false@.len(),
+                self.residual_scope.spec_is_warp_uniform(),
+                forall|k: int|
+                    0 <= k < self.when_true@.len() ==> (
+                    #[trigger] self.when_true@[k]).spec_is_warp_uniform(),
+                forall|k: int|
+                    0 <= k < j ==> (#[trigger] self.when_false@[k]).spec_is_warp_uniform(),
+            decreases self.when_false@.len() - j,
+        {
+            if !self.when_false[j].is_warp_uniform() {
                 return false;
             }
             j = j + 1;
@@ -924,16 +1257,21 @@ pub enum CoreInst {
         mb_id: u32,
         is_cluster: bool,
         dest_rank: Option<LinearExpr>,
+        multicast_mask: Option<u32>,
     },
     TmaStore { span: TmaGlobalSpan, src_region_id: u32, src_byte_offset: LinearExpr },
     BulkCommit,
     BulkWaitGroup { max_pending: u32, read_only: bool },
     FenceProxyAsyncShared,
     BarSync,
+    NamedBarSync { bar_id: u32, thread_count: u32 },
+    NamedBarArrive { bar_id: u32, thread_count: u32 },
+    SetMaxNReg { regs: u32, is_inc: bool },
     ClusterBarrierArrive,
     ClusterBarrierWait,
     MbarrierInit { mb_id: u32, region_id: u32, byte_offset: LinearExpr, span_bytes: u32 },
     MbarrierInitFence,
+    MbarrierArrive { mb_id: u32, count: u32 },
     MbarrierArriveExpectTx { mb_id: u32, tx_bytes: u32 },
     MbarrierTryWait { mb_id: u32, parity: ParityMode },
     ShflSync { membermask: u32, active_lanes_mask: u32, subwarp_width: u32 },
@@ -949,6 +1287,17 @@ pub enum CoreInst {
         row_bytes: u32,
         addr_lanes: u32,
     },
+    StMatrix {
+        region_id: u32,
+        byte_offset: LinearExpr,
+        width_bytes: u32,
+        membermask: u32,
+        active_lanes_mask: u32,
+        swizzle: SwizzleKind,
+        swizzle_row: Option<LinearExpr>,
+        tile_rows: u32,
+        row_bytes: u32,
+    },
     MmaSync {
         kind: MmaKind,
         membermask: u32,
@@ -957,6 +1306,19 @@ pub enum CoreInst {
         sfa_row_expr: LinearExpr,
         sfb_col_expr: LinearExpr,
     },
+    WgmmaFence,
+    WgmmaMmaAsync {
+        wgmma_kind: WgmmaKind,
+        acc_dtype: DType,
+        op_a: WgmmaOperandA,
+        b_region_id: u32,
+        b_byte_offset: LinearExpr,
+        b_width_bytes: u32,
+        b_swizzle: SwizzleKind,
+        b_swizzle_row: Option<LinearExpr>,
+    },
+    WgmmaCommitGroup,
+    WgmmaWaitGroup { max_pending: u32 },
     GridDepWait,
     ClusterRankCheck { target_rank: LinearExpr },
     /// 1D 32-bit coordinate non-overflow check emitted when widening a 32-bit coordinate into 64-bit pointer arithmetic.
@@ -1139,6 +1501,12 @@ pub enum ViolationKind {
     LoopStateNotInductive,
     LoopTerminationUnproved,
     InvalidMmaAccumulatorDtype,
+    WgmmaRequiresSm90a,
+    WgmmaMissingFence,
+    WgmmaUnbalancedOnExit,
+    TmaMulticastRequiresSm90aCluster,
+    InvalidNamedBarrier,
+    InvalidSetMaxNReg,
 }
 
 /// Actionable violation with domain attribution and exact source `site_id`.
@@ -1256,7 +1624,7 @@ impl MmaKind {
     {
         match self {
             MmaKind::M16N8K32MxFp8 | MmaKind::M16N8K64NvFp4 => true,
-            MmaKind::M16N8K16Bf16 | MmaKind::M16N8K16F16 => false,
+            MmaKind::M16N8K16Bf16 | MmaKind::M16N8K16F16 | MmaKind::M16N8K32Fp8 { .. } => false,
         }
     }
 }

@@ -188,6 +188,32 @@ fn bfma_model_matches_all_512_rtx_pro_6000_hpec_stress_cases_bit_for_bit() {
                     };
                     eval_sm120_mma_dot(input, row.c0, false, &cfg)
                 }
+                MmaKind::M16N8K32Fp8 {
+                    a_is_e5m2,
+                    b_is_e5m2,
+                } => {
+                    let mut a = [0u8; 32];
+                    let mut b = [0u8; 32];
+                    for t in 0..4 {
+                        for byte in 0..4 {
+                            a[4 * t + byte] = ((row.a0[t] >> (8 * byte)) & 0xff) as u8;
+                            a[16 + 4 * t + byte] = ((row.a2[t] >> (8 * byte)) & 0xff) as u8;
+                            b[4 * t + byte] = ((row.b0[t] >> (8 * byte)) & 0xff) as u8;
+                            b[16 + 4 * t + byte] = ((row.b1[t] >> (8 * byte)) & 0xff) as u8;
+                        }
+                    }
+                    eval_sm120_mma_dot(
+                        MmaDotInput::Fp8 {
+                            a: &a,
+                            b: &b,
+                            a_is_e5m2,
+                            b_is_e5m2,
+                        },
+                        row.c0,
+                        false,
+                        &cfg,
+                    )
+                }
                 MmaKind::M16N8K32MxFp8 => {
                     let mut a = [0u8; 32];
                     let mut b = [0u8; 32];

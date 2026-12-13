@@ -9,7 +9,10 @@ pub(super) use arith::{
     eval_add_est, eval_minmax_est, eval_real_add_unrounded, eval_real_mul_unrounded,
 };
 pub(super) use mem::{extract_global_store_value, smem_span_from_offset, spec_float_param_est};
-pub(super) use mma::{eval_mma_dot_unrounded, eval_mma_subnormal_abs};
+pub(super) use mma::{
+    eval_mma_dot_unrounded, eval_mma_subnormal_abs, eval_wgmma_dot_unrounded,
+    eval_wgmma_subnormal_abs,
+};
 
 use super::domain::{
     BlockState, FloatInterval, IntRange, RegVal, RsqrtSqBound, SqLowerBound,
@@ -290,9 +293,16 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
         return;
     }
 
-    // `mma.sync` has a 4-register destination tuple with per-register accumulator correspondence.
+    // `mma.sync` and Hopper `wgmma` have tuple destinations with per-register accumulator correspondence.
     if op == "mma" {
         mma::transfer_mma(inst, st, ctx);
+        return;
+    }
+    if op == "wgmma" {
+        mma::transfer_wgmma(inst, st, ctx);
+        return;
+    }
+    if op == "setmaxnreg" {
         return;
     }
 

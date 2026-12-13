@@ -10,12 +10,17 @@
 // 1. Core Builder & Shared-Memory Arena
 // ============================================================================
 
-/// Deterministic structured builder for canonical `.version 8.7` `.target sm_120a` PTX kernels.
+/// Deterministic structured builder for canonical Hopper (`sm_90`/`sm_90a`) and Blackwell
+/// (`sm_120a`) PTX kernels.
 // traits: Clone, Debug, Send, Sync
 pub struct KernelBuilder { /* opaque */ }
 impl KernelBuilder {
-    /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel.
+    /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel targeting `sm_120a`.
     pub fn new(entry_name: impl Into<String>) -> Self;
+    /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel targeting Hopper `sm_90`.
+    pub fn new_sm90(entry_name: impl Into<String>) -> Self;
+    /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel targeting Hopper `sm_90a`.
+    pub fn new_sm90a(entry_name: impl Into<String>) -> Self;
     /// Declares a `.param .u64` pointer parameter and loads it into a [`Reg64`] via `ld.param.u64`.
     pub fn param_ptr(&mut self, name: impl Into<String>) -> Reg64;
     /// Declares a `.param .u32` scalar parameter and loads it into a [`Reg32`] via `ld.param.u32`.
@@ -33,6 +38,8 @@ impl KernelBuilder {
     pub fn laneid(&mut self) -> Reg32;
     /// Reads warp identifier within the CTA (`mov.u32 %r, %warpid`).
     pub fn warpid(&mut self) -> Reg32;
+    /// Computes the 128-thread warpgroup index within a 1D CTA (`%tid.x >> 7`).
+    pub fn warpgroup_id(&mut self) -> Reg32;
     /// Elects a single active lane in the full warp (`elect.sync _|%p, 0xffffffff`).
     pub fn elect_sync(&mut self) -> Pred;
     /// Computes bitwise predicate conjunction (`and.pred`).
@@ -77,6 +84,8 @@ impl KernelBuilder {
     pub fn and_b32_imm(&mut self, a: Reg32, mask: u32) -> Reg32;
     /// Bitwise-XORs `a` and `b` (`xor.b32`).
     pub fn xor_b32(&mut self, a: Reg32, b: Reg32) -> Reg32;
+    /// Bitwise-XORs `a` with immediate `mask` in place (`xor.b32`).
+    pub fn xor_b32_imm_into(&mut self, dst: Reg32, a: Reg32, mask: u32);
     /// Widening unsigned multiply `u32 * u32 -> u64` (`mul.wide.u32`).
     pub fn mul_wide_u32(&mut self, a: Reg32, b: Reg32) -> Reg64;
     /// Widening unsigned multiply by immediate `c` (`cvt.u64.u32` when `c == 1`, else `mul.wide.u32`).
@@ -121,6 +130,37 @@ impl KernelBuilder {
     pub fn cvt_rn_bf16x2_f32(&mut self, hi: RegF32, lo: RegF32) -> Reg32;
     /// Converts `val` to `bf16` with round-to-nearest-even and stores to global memory (`cvt.rn.bf16.f32` + `st.global.b16`).
     pub fn st_global_f32_as_bf16(&mut self, addr: Reg64, val: RegF32);
+    /// Packs two `f32` values into `e5m2x2` with finite saturation and stores 2 bytes to global memory (`cvt.rn.satfinite.e5m2x2.f32` + `st.global.b16`).
+    pub fn st_global_f32x2_as_e5m2x2(&mut self, addr: Reg64, hi: RegF32, lo: RegF32);
+    /// Loads two packed `e5m2` bytes from global memory and converts them into a packed `f16x2` 32-bit register (`ld.global.b16` + `cvt.rn.f16x2.e5m2x2`).
+    pub fn ld_global_e5m2x2_as_f16x2(&mut self, addr: Reg64) -> Reg32;
+    /// Stores one `m8n8` `b16` matrix from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x1[.trans].shared.b16`).
+    pub fn stmatrix_x1_b16(&mut self, smem_addr: Reg32, r0: Reg32, trans: bool);
+    /// Stores two `m8n8` `b16` matrices from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x2[.trans].shared.b16`).
+    pub fn stmatrix_x2_b16(&mut self, smem_addr: Reg32, regs: [Reg32; 2], trans: bool);
+    /// Stores four `m8n8` `b16` matrices from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x4[.trans].shared.b16`).
+    pub fn stmatrix_x4_b16(&mut self, smem_addr: Reg32, regs: [Reg32; 4], trans: bool);
+    /// Encodes a 64-bit Hopper GMMA shared-memory matrix descriptor from CTA shared address `smem_addr`,
+    /// leading/stride byte offsets `lbo_bytes`/`sbo_bytes`, and `swizzle`.
+    pub fn gmma_smem_desc(&mut self, smem_addr: Reg32, lbo_bytes: u32, sbo_bytes: u32, swizzle: SwizzleLayout) -> Reg64;
+    /// Advances a 64-bit Hopper GMMA shared-memory descriptor by `byte_delta` bytes (`byte_delta >> 4` descriptor units).
+    pub fn gmma_desc_add_byte_offset(&mut self, desc: Reg64, byte_delta: u32) -> Reg64;
+    /// Enforces warpgroup register-to-async-MMA ordering (`wgmma.fence.sync.aligned`).
+    pub fn wgmma_fence(&mut self);
+    /// Commits all preceding `wgmma.mma_async` instructions into a FIFO group (`wgmma.commit_group.sync.aligned`).
+    pub fn wgmma_commit_group(&mut self);
+    /// Waits until at most `max_pending` committed `wgmma` groups remain in flight (`wgmma.wait_group.sync.aligned`).
+    pub fn wgmma_wait_group(&mut self, max_pending: u32);
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with shared A and B descriptors.
+    pub fn wgmma_ss_bf16_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, n: u32, scale_d: bool, neg_a: bool, neg_b: bool, trans_a: bool, trans_b: bool) -> Result<(), &'static str>;
+    /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with register A fragment and shared B descriptor.
+    pub fn wgmma_rs_bf16_f32(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, n: u32, scale_d: bool, neg_a: bool, neg_b: bool, trans_b: bool) -> Result<(), &'static str>;
+    /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with shared A and B descriptors.
+    pub fn wgmma_ss_f16_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, n: u32, scale_d: bool, neg_a: bool, neg_b: bool, trans_a: bool, trans_b: bool) -> Result<(), &'static str>;
+    /// Issues Hopper SS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with shared A and B descriptors.
+    pub fn wgmma_ss_fp8_f32(&mut self, d: &[RegF32], a_desc: Reg64, b_desc: Reg64, n: u32, a_is_e5m2: bool, b_is_e5m2: bool, scale_d: bool, neg_a: bool, neg_b: bool) -> Result<(), &'static str>;
+    /// Issues Hopper RS FP8 `wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{e4m3|e5m2}.{e4m3|e5m2}` with register A fragment and shared B descriptor.
+    pub fn wgmma_rs_fp8_f32(&mut self, d: &[RegF32], a_regs: [Reg32; 4], b_desc: Reg64, n: u32, a_is_e5m2: bool, b_is_e5m2: bool, scale_d: bool, neg_a: bool, neg_b: bool) -> Result<(), &'static str>;
     /// Loads two `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x2.shared.b16`).
     pub fn ldmatrix_x2_b16(&mut self, smem_addr: Reg32) -> [Reg32; 2];
     /// Loads two transposed `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16`).
@@ -191,6 +231,14 @@ impl KernelBuilder {
     pub fn pdl_launch_dependents(&mut self);
     /// Synchronizes all threads within the CTA at barrier 0 (`bar.sync 0`).
     pub fn bar_sync(&mut self);
+    /// Synchronizes `thread_count` threads on named barrier `bar_id` (`bar.sync {bar_id}, {thread_count}`).
+    pub fn bar_sync_named(&mut self, bar_id: u32, thread_count: u32);
+    /// Arrives without waiting on named barrier `bar_id` for `thread_count` participating threads (`bar.arrive {bar_id}, {thread_count}`).
+    pub fn bar_arrive_named(&mut self, bar_id: u32, thread_count: u32);
+    /// Increases the calling warpgroup's register budget to `reg_count` (`setmaxnreg.inc.sync.aligned.u32`).
+    pub fn setmaxnreg_inc(&mut self, reg_count: u32);
+    /// Decreases the calling warpgroup's register budget to `reg_count` (`setmaxnreg.dec.sync.aligned.u32`).
+    pub fn setmaxnreg_dec(&mut self, reg_count: u32);
     /// Arrives at and waits on the cluster-wide CTA barrier (`barrier.cluster.arrive` + `barrier.cluster.wait`).
     pub fn cluster_sync(&mut self);
     /// Compares unsigned `a >= b` into a predicate register (`setp.ge.u32`).
@@ -211,7 +259,7 @@ impl KernelBuilder {
     pub fn if_else(&mut self, cond: Pred, then_body: impl FnOnce(&mut Self), else_body: impl FnOnce(&mut Self));
     /// Emits a canonical `while (iv <= bound)` signed loop with `iv += 1` back-edge.
     pub fn while_le_s32(&mut self, iv: Reg32, bound: Reg32, body: impl FnOnce(&mut Self, Reg32));
-    /// Finishes construction and emits deterministic canonical `.version 8.7` `.target sm_120a` PTX.
+    /// Finishes construction and emits deterministic canonical `.version 8.7` PTX for the configured target.
     pub fn finish(self) -> (String, u32);
 }
 
@@ -270,6 +318,10 @@ impl TensorMapHandle {
     /// (`cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes`)
     /// into `dst_smem`, completing transaction bytes on `mbar`.
     pub fn load_g2s(&self, kb: &mut KernelBuilder, dst_smem: Reg32, coords: &[Reg32], mbar: &Mbarrier) -> Result<(), &'static str>;
+    /// Emits a Hopper cluster-multicast TMA global-to-shared tile load
+    /// (`cp.async.bulk.tensor.{rank}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster`)
+    /// broadcasting into the CTAs selected by `cta_mask` and completing bytes on `mbar`.
+    pub fn load_g2s_multicast(&self, kb: &mut KernelBuilder, dst_smem: Reg32, coords: &[Reg32], mbar: &Mbarrier, cta_mask: u16) -> Result<(), &'static str>;
     /// Emits a rank-generic (`1..=5` innermost-first coordinates) TMA shared-to-global tile store
     /// (`cp.async.bulk.tensor.{rank}d.global.shared::cta.tile.bulk_group`) from `src_smem`.
     pub fn store_s2g(&self, kb: &mut KernelBuilder, coords: &[Reg32], src_smem: Reg32) -> Result<(), &'static str>;
@@ -297,11 +349,15 @@ impl Mbarrier {
     pub fn init_and_cluster_sync(&self, kb: &mut KernelBuilder, is_t0: Pred, expected_arrivals: u32);
     /// Arms this CTA mbarrier to expect `bytes` of asynchronous transaction completions (`mbarrier.arrive.expect_tx.shared::cta.b64`).
     pub fn expect_tx_cta(&self, kb: &mut KernelBuilder, bytes: u32);
+    /// Signals a plain thread arrival on this CTA mbarrier without modifying expected transaction bytes (`mbarrier.arrive.shared::cta.b64`).
+    pub fn arrive_cta(&self, kb: &mut KernelBuilder);
     /// Remaps both `local_dst_addr` and `self` to `peer_rank` via `mapa.shared::cluster.u32`
     /// and issues `st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.f32`.
     pub fn st_async_f32_to_rank(&self, kb: &mut KernelBuilder, local_dst_addr: Reg32, val: RegF32, peer_rank: Reg32);
     /// Spins until this CTA mbarrier completes phase `parity` (`mbarrier.try_wait.parity.shared::cta.b64`).
     pub fn wait_parity(&self, kb: &mut KernelBuilder, parity: u32);
+    /// Spins until this CTA mbarrier completes the dynamic phase held in `parity` (`mbarrier.try_wait.parity.shared::cta.b64`).
+    pub fn wait_parity_reg(&self, kb: &mut KernelBuilder, parity: Reg32);
 }
 
 /// Shared-memory tile carrying compile-time verified alignment (`align == layout.row_bytes()`)
@@ -320,9 +376,15 @@ impl SwizzledTile {
     pub fn ldmatrix_x4_b16(&self, kb: &mut KernelBuilder, swiz_addr: Reg32) -> [Reg32; 4];
 }
 
-/// Bank-conflict-free shared-memory XOR swizzle geometries.
+/// Bank-conflict-free shared-memory XOR swizzle geometries and GMMA descriptor layouts.
 // traits: Clone, Copy, Debug, Eq, PartialEq, Send, Sync
 pub enum SwizzleLayout {
+    /// Linear (unswizzled) shared-memory layout with 16-byte minimum alignment.
+    NoSwizzle,
+    /// 32-byte row pitch with 2-row XOR swizzle period (`(row & 1) << 4`).
+    Xor32B,
+    /// 64-byte row pitch with 4-row XOR swizzle period (`(row & 3) << 4`).
+    Xor64B,
     /// 128-byte row pitch with 8-row XOR swizzle period (`(row & 7) << 4`).
     Xor128B,
 }
@@ -333,6 +395,8 @@ impl SwizzleLayout {
     pub const fn row_mask(self) -> u32;
     /// Returns the minimum required shared-memory alignment matching the swizzle period.
     pub const fn align(self) -> SmemAlign;
+    /// Returns the 2-bit Hopper GMMA descriptor `layout_type` field (`bits[62..64]`).
+    pub const fn gmma_layout_type(self) -> u64;
 }
 
 /// Typed 4-register `f32` `m16n8` Tensor Core MMA accumulator tile.
@@ -345,6 +409,8 @@ impl MmaAcc {
     pub fn load_bf16_b_frag(kb: &mut KernelBuilder, b_ptr: Reg64, n_base: Reg32, k_base_bytes: u32, b_row_bytes: u32, coords: MmaLaneCoords) -> [Reg32; 2];
     /// Accumulates `D += A * B^T` via `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`.
     pub fn mma_bf16(&mut self, kb: &mut KernelBuilder, a: [Reg32; 4], b: [Reg32; 2]);
+    /// Accumulates unscaled FP8 `m16n8k32` MMA (`e4m3`/`e5m2` operands, `f32` accumulation).
+    pub fn mma_fp8(&mut self, kb: &mut KernelBuilder, a: [Reg32; 4], b: [Reg32; 2], a_is_e5m2: bool, b_is_e5m2: bool);
     /// Accumulates Blackwell `sm_120a` block-scaled NVFP4 (`e2m1` + `ue4m3`, 4×16 sub-blocks) MMA.
     pub fn mma_nvfp4(&mut self, kb: &mut KernelBuilder, a: [Reg32; 4], b: [Reg32; 2], sfa: Reg32, sfb: Reg32);
     /// Accumulates Blackwell `sm_120a` block-scaled MXFP8 (`e4m3` + `ue8m0`, 1×32 sub-block) MMA.

@@ -9,12 +9,16 @@ use super::softmax::{
 };
 use super::transfer::{
     TransferCtx, collect_dst_reg_names, eval_float_operand, eval_minmax_est,
-    eval_mma_dot_unrounded, eval_mma_subnormal_abs, eval_real_mul_unrounded, inst_float_format,
-    is_float_inst, transfer_inst, wrap_float_reg,
+    eval_mma_dot_unrounded, eval_mma_subnormal_abs, eval_real_mul_unrounded,
+    eval_wgmma_dot_unrounded, eval_wgmma_subnormal_abs, inst_float_format, is_float_inst,
+    transfer_inst, wrap_float_reg,
 };
-use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, mma_step_error};
+use crate::hw_numerics::{
+    Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, mma_step_error_for_arch,
+    sm90_wgmma_step_error,
+};
 use crate::ptx::VarTable;
-use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst};
+use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst, WgmmaDescriptor};
 use crate::ptx::cfg::{CanonicalLoopShape, Cfg};
 use crate::ptx::lower::LoopHeaderMeta;
 use crate::ptx::sym::{expr_sub, expr_subst_var};
@@ -1589,7 +1593,9 @@ fn try_detect_additive_recurrence(
     pre_inst_states: &BTreeMap<(usize, u32), BlockState>,
     ctx: &TransferCtx<'_>,
 ) -> Option<LoopRecurrence> {
-    let all_mma = reg_writes.iter().all(|(_, i)| i.opcode == "mma");
+    let is_mma_like =
+        |i: &PtxInst| i.opcode == "mma" || (i.opcode == "wgmma" && i.has_modifier("mma_async"));
+    let all_mma = reg_writes.iter().all(|(_, i)| is_mma_like(i));
     if !all_mma && reg_writes.len() != 1 {
         return None;
     }
@@ -1598,6 +1604,7 @@ fn try_detect_additive_recurrence(
     let mut fmt_opt: Option<FloatFormat> = None;
     let mut rounding_opt: Option<FoldRounding> = None;
     let basis = ctx.spec_basis.as_ref();
+    let arch = ctx.lowered.launch_contract.target_sm;
 
     for &(bb, inst) in reg_writes {
         let st = pre_inst_states.get(&(bb, inst.site_id))?;
@@ -1643,8 +1650,54 @@ fn try_detect_additive_recurrence(
             }
 
             let step_est = eval_mma_dot_unrounded(inst, kind, st)?;
-            let (sr, sa) = mma_step_error(kind, out_is_f16);
-            let sub_abs = eval_mma_subnormal_abs(inst, kind, out_is_f16, st);
+            let (sr, sa) = mma_step_error_for_arch(arch, kind, out_is_f16);
+            let sub_abs = eval_mma_subnormal_abs(inst, arch, kind, out_is_f16, st);
+            builder.extra_step_rel = builder.extra_step_rel.max(sr);
+            builder.extra_step_abs = builder.extra_step_abs.max(sa.add_up(sub_abs));
+            builder.observe_step(&step_est);
+            continue;
+        }
+        if op == "wgmma" && inst.has_modifier("mma_async") {
+            let desc = WgmmaDescriptor::parse(inst).ok()?;
+            if !matches!(inst.operands.get(3), Some(Operand::ImmInt(1))) {
+                return None;
+            }
+            let Operand::Tuple(d_ops) = inst.operands.first()? else {
+                return None;
+            };
+            if !d_ops
+                .iter()
+                .any(|o| matches!(o, Operand::Reg(r) if r == reg))
+            {
+                return None;
+            }
+            let out_is_f16 = desc.d_dtype == DType::F16;
+            let out_fmt = if out_is_f16 {
+                FloatFormat::F16
+            } else {
+                FloatFormat::F32
+            };
+            if let Some(f) = fmt_opt
+                && f != out_fmt
+            {
+                return None;
+            }
+            fmt_opt = Some(out_fmt);
+            let step_rounding = if out_is_f16 {
+                FoldRounding::AllRn
+            } else {
+                FoldRounding::MmaF32Rz
+            };
+            if let Some(r) = rounding_opt
+                && r != step_rounding
+            {
+                return None;
+            }
+            rounding_opt = Some(step_rounding);
+
+            let step_est = eval_wgmma_dot_unrounded(inst, &desc, st, ctx)?;
+            let (sr, sa) = sm90_wgmma_step_error(desc.kind, out_is_f16);
+            let sub_abs = eval_wgmma_subnormal_abs(inst, &desc, out_is_f16, st, ctx);
             builder.extra_step_rel = builder.extra_step_rel.max(sr);
             builder.extra_step_abs = builder.extra_step_abs.max(sa.add_up(sub_abs));
             builder.observe_step(&step_est);

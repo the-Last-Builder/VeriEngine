@@ -646,7 +646,25 @@ fn describe_violation(kind: ViolationKind) -> String {
             "loop lacks a verified monotonic induction variable and termination bound"
         }
         ViolationKind::InvalidMmaAccumulatorDtype => {
-            "MMA accumulator dtype violates sm_120a precision requirements"
+            "MMA/WGMMA shape or accumulator dtype violates target precision requirements"
+        }
+        ViolationKind::WgmmaRequiresSm90a => {
+            "wgmma warpgroup MMA instructions are only supported on target sm_90a"
+        }
+        ViolationKind::WgmmaMissingFence => {
+            "wgmma.mma_async requires a preceding wgmma.fence.sync.aligned"
+        }
+        ViolationKind::WgmmaUnbalancedOnExit => {
+            "kernel exits with uncommitted or unwaited wgmma.mma_async groups"
+        }
+        ViolationKind::TmaMulticastRequiresSm90aCluster => {
+            "TMA .multicast::cluster requires target sm_90a, cluster_ctas > 1, and a valid non-zero CTA mask"
+        }
+        ViolationKind::InvalidNamedBarrier => {
+            "named barrier requires bar_id < 16 and warp-aligned thread count in 32..=block_threads"
+        }
+        ViolationKind::InvalidSetMaxNReg => {
+            "setmaxnreg requires sm_90a/sm_120a, warpgroup-aligned block_threads, and 24..=256 (multiple of 8)"
         }
     }
     .to_string()

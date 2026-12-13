@@ -2220,6 +2220,7 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
                             mb_id: 0,
                             is_cluster: false,
                             dest_rank: None,
+                            multicast_mask: None,
                         },
                     },
                 ],

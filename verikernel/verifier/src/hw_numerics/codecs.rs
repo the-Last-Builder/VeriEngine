@@ -447,11 +447,27 @@ pub fn cvt_e2m1x2_to_f16x2(b: u8) -> u32 {
     lo | (hi << 16)
 }
 
+/// Decodes an 8-bit FP8 `e5m2` byte to `f32` (bias = 15; `0x7c`/`0xfc` = `+/-Inf`;
+/// `exp == 31, man != 0` = NaN; max finite = `57344.0`).
+#[must_use]
+pub fn e5m2_to_f32(byte: u8) -> f32 {
+    // IEEE-aligned 1-5-2 format embeds losslessly into binary16 via left-shift by 8 bits.
+    f16_to_f32(u16::from(byte) << 8)
+}
+
 /// Packs two `e4m3` bytes in `w` (`lo = w & 0xff`, `hi = (w >> 8) & 0xff`) into `f16x2` (`u32`).
 #[must_use]
 pub fn cvt_e4m3x2_to_f16x2(w: u16) -> u32 {
     let lo = u32::from(f32_to_f16_rn(e4m3_to_f32((w & 0xff) as u8)));
     let hi = u32::from(f32_to_f16_rn(e4m3_to_f32((w >> 8) as u8)));
+    lo | (hi << 16)
+}
+
+/// Packs two `e5m2` bytes in `w` (`lo = w & 0xff`, `hi = (w >> 8) & 0xff`) into `f16x2` (`u32`).
+#[must_use]
+pub fn cvt_e5m2x2_to_f16x2(w: u16) -> u32 {
+    let lo = u32::from(f32_to_f16_rn(e5m2_to_f32((w & 0xff) as u8)));
+    let hi = u32::from(f32_to_f16_rn(e5m2_to_f32((w >> 8) as u8)));
     lo | (hi << 16)
 }
 
@@ -554,11 +570,63 @@ pub fn cvt_f32x2_to_e2m1x2_rn_satfinite(hi: f32, lo: f32) -> u8 {
     (f32_to_e2m1_rn_satfinite(lo) & 0x0f) | ((f32_to_e2m1_rn_satfinite(hi) & 0x0f) << 4)
 }
 
+/// Encodes `f32` to 8-bit FP8 `e5m2` using round-to-nearest-even with `.satfinite` clamping
+/// (`+/-Inf` and magnitudes overflowing `57344.0` saturate to `0x7b`/`0xfb`; `NaN` maps to `0x7f`/`0xff`).
+#[must_use]
+pub fn f32_to_e5m2_rn_satfinite(v: f32) -> u8 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return if frac != 0 { sign | 0x7f } else { sign | 0x7b };
+    }
+    if v.abs() >= 57_344.0 {
+        return sign | 0x7b;
+    }
+    let unbiased = exp - 127;
+    if unbiased < -17 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let full_m = frac | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 21;
+        let half = 1u32 << (shift - 1);
+        let mask = (1u32 << shift) - 1;
+        let rem = full_m & mask;
+        let mut q = full_m >> shift;
+        if rem > half || (rem == half && (q & 1) == 1) {
+            q += 1;
+        }
+        return sign | (q as u8);
+    }
+    let mut e5_exp = (unbiased + 15) as u8;
+    let lsb = (frac >> 21) & 1;
+    let rounded = frac + 0x000f_ffff + lsb;
+    let man = if rounded >= 0x0080_0000 {
+        e5_exp += 1;
+        0u8
+    } else {
+        (rounded >> 21) as u8
+    };
+    if e5_exp >= 31 {
+        return sign | 0x7b;
+    }
+    sign | (e5_exp << 2) | man
+}
+
 /// Encodes `(hi, lo)` `f32` inputs into packed `e4m3x2` halfword (`lo` in bits `0..8`, `hi` in bits `8..16`),
 /// matching PTX `cvt.rn.satfinite.e4m3x2.f32 d, a, b` (`op[1]` high, `op[2]` low).
 #[must_use]
 pub fn cvt_f32x2_to_e4m3x2_rn_satfinite(hi: f32, lo: f32) -> u16 {
     u16::from(f32_to_e4m3_rn_satfinite(lo)) | (u16::from(f32_to_e4m3_rn_satfinite(hi)) << 8)
+}
+
+/// Encodes `(hi, lo)` `f32` inputs into packed `e5m2x2` halfword (`lo` in bits `0..8`, `hi` in bits `8..16`),
+/// matching PTX `cvt.rn.satfinite.e5m2x2.f32 d, a, b` (`op[1]` high, `op[2]` low).
+#[must_use]
+pub fn cvt_f32x2_to_e5m2x2_rn_satfinite(hi: f32, lo: f32) -> u16 {
+    u16::from(f32_to_e5m2_rn_satfinite(lo)) | (u16::from(f32_to_e5m2_rn_satfinite(hi)) << 8)
 }
 
 /// Applies a lane-wise IEEE binary16 (`f16x2`) binary operation with round-to-nearest-even.

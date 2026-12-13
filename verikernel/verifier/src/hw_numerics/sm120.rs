@@ -74,6 +74,18 @@ impl Sm120BfmaConfig {
                 scale_staging: BlockScaleStaging::None,
                 canonical_nan_bits: 0x7fff_ffff,
             },
+            MmaKind::M16N8K32Fp8 { .. } => Self {
+                fma_group_width: 32,
+                extra_align_bits: 2,
+                unnormalized_products: true,
+                alignment_sticky_bit: false,
+                min_exp_limit: -133,
+                input_subnormals: true,
+                output_subnormals: true,
+                final_round: FinalRoundMode::Rz,
+                scale_staging: BlockScaleStaging::None,
+                canonical_nan_bits: 0x7fff_ffff,
+            },
             MmaKind::M16N8K32MxFp8 => Self {
                 fma_group_width: 32,
                 extra_align_bits: 2,
@@ -164,6 +176,16 @@ pub fn mma_subnormal_anchor_abs(
     let in_emin = match kind {
         MmaKind::M16N8K16Bf16 => -126,
         MmaKind::M16N8K16F16 => -14,
+        MmaKind::M16N8K32Fp8 {
+            a_is_e5m2,
+            b_is_e5m2,
+        } => {
+            if a_is_e5m2 || b_is_e5m2 {
+                -14
+            } else {
+                -6
+            }
+        }
         MmaKind::M16N8K32MxFp8 => -6,
         MmaKind::M16N8K64NvFp4 => return Dy::ZERO,
     };

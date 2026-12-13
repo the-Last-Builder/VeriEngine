@@ -55,7 +55,9 @@ impl VarUniformity {
     pub fn from_scope(scope: VarScope) -> Self {
         match scope {
             VarScope::CtaUniform => Self::Cta,
-            VarScope::ThreadLocal => Self::Thread,
+            VarScope::WarpgroupUniform | VarScope::WarpUniform | VarScope::ThreadLocal => {
+                Self::Thread
+            }
         }
     }
 }
@@ -575,6 +577,15 @@ pub enum SymVal {
         coord: Option<LinearExpr>,
         sym_var: Option<u32>,
     },
+    /// 64-bit Hopper GMMA shared-memory matrix descriptor (`(addr >> 4) | (lbo << 16) | (sbo << 32) | (layout << 62)`).
+    GmmaDesc {
+        region_id: u32,
+        byte_offset: LinearExpr,
+        lbo_bytes: u32,
+        sbo_bytes: u32,
+        swizzle: SwizzleKind,
+        encoded_const: u64,
+    },
     /// Host-encoded `CUtensorMap` descriptor handle bound to `LaunchBinding.tensor_maps[map_name]`.
     TensorMapDesc { map_id: u32, map_name: String },
     /// Intermediate Granlund-Montgomery `mul.hi.{u32,s32}(base, magic)` awaiting certified `shr`.
@@ -674,6 +685,21 @@ impl Clone for SymVal {
                 coord: coord.as_ref().map(LinearExpr::duplicate),
                 sym_var: *sym_var,
             },
+            Self::GmmaDesc {
+                region_id,
+                byte_offset,
+                lbo_bytes,
+                sbo_bytes,
+                swizzle,
+                encoded_const,
+            } => Self::GmmaDesc {
+                region_id: *region_id,
+                byte_offset: byte_offset.duplicate(),
+                lbo_bytes: *lbo_bytes,
+                sbo_bytes: *sbo_bytes,
+                swizzle: *swizzle,
+                encoded_const: *encoded_const,
+            },
             Self::TensorMapDesc { map_id, map_name } => Self::TensorMapDesc {
                 map_id: *map_id,
                 map_name: map_name.clone(),
@@ -730,13 +756,17 @@ impl PredVal {
         }
     }
 
-    pub fn is_cta_uniform(&self) -> bool {
+    pub fn scope(&self) -> VarScope {
         match self {
-            Self::Const(_) => true,
-            Self::Cmp(c) => c.is_cta_uniform(),
-            Self::And(a, b) | Self::Or(a, b) => a.is_cta_uniform() && b.is_cta_uniform(),
-            Self::Opaque { scope } => *scope == VarScope::CtaUniform,
+            Self::Const(_) => VarScope::CtaUniform,
+            Self::Cmp(c) => combine_scopes(expr_scope(&c.lhs), expr_scope(&c.rhs)),
+            Self::And(a, b) | Self::Or(a, b) => combine_scopes(a.scope(), b.scope()),
+            Self::Opaque { scope } => *scope,
         }
+    }
+
+    pub fn is_cta_uniform(&self) -> bool {
+        self.scope() == VarScope::CtaUniform
     }
 }
 
@@ -864,19 +894,28 @@ pub fn expr_subst_var(e: &LinearExpr, var_id: u32, repl: &LinearExpr) -> LinearE
     acc
 }
 
-pub fn expr_scope(e: &LinearExpr) -> VarScope {
-    if e.is_cta_uniform() {
-        VarScope::CtaUniform
-    } else {
-        VarScope::ThreadLocal
+fn var_scope_rank(s: VarScope) -> u8 {
+    match s {
+        VarScope::CtaUniform => 0,
+        VarScope::WarpgroupUniform => 1,
+        VarScope::WarpUniform => 2,
+        VarScope::ThreadLocal => 3,
     }
 }
 
+pub fn expr_scope(e: &LinearExpr) -> VarScope {
+    let mut acc = VarScope::CtaUniform;
+    for t in &e.terms {
+        acc = combine_scopes(acc, t.scope);
+    }
+    acc
+}
+
 pub fn combine_scopes(a: VarScope, b: VarScope) -> VarScope {
-    if a == VarScope::CtaUniform && b == VarScope::CtaUniform {
-        VarScope::CtaUniform
+    if var_scope_rank(a) >= var_scope_rank(b) {
+        a
     } else {
-        VarScope::ThreadLocal
+        b
     }
 }
 
@@ -936,6 +975,7 @@ pub fn sym_scope(v: &SymVal) -> VarScope {
         SymVal::XorSwizzleTerm { row, .. } => expr_scope(row),
         SymVal::MulHiMagic { base, .. } => expr_scope(base),
         SymVal::LoadedVal { scope, .. } | SymVal::Opaque { scope } => *scope,
+        SymVal::GmmaDesc { byte_offset, .. } => expr_scope(byte_offset),
         SymVal::TensorMapDesc { .. }
         | SymVal::CachePolicyEvictFirst
         | SymVal::ParityToggle { .. } => VarScope::CtaUniform,
@@ -1087,6 +1127,24 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
                 flipped: f2,
             },
         ) => v1 == v2 && f1 == f2,
+        (
+            SymVal::GmmaDesc {
+                region_id: r1,
+                byte_offset: o1,
+                lbo_bytes: l1,
+                sbo_bytes: s1,
+                swizzle: sw1,
+                encoded_const: c1,
+            },
+            SymVal::GmmaDesc {
+                region_id: r2,
+                byte_offset: o2,
+                lbo_bytes: l2,
+                sbo_bytes: s2,
+                swizzle: sw2,
+                encoded_const: c2,
+            },
+        ) => r1 == r2 && o1 == o2 && l1 == l2 && s1 == s2 && sw1 == sw2 && c1 == c2,
         _ => false,
     }
 }
@@ -1126,18 +1184,11 @@ pub fn join_sym_envs(base: &SymEnv, a: &SymEnv, b: &SymEnv) -> SymEnv {
         if let Some(pb) = b.preds.get(k) {
             if same_pred_val(pa, pb) {
                 preds.insert(k.clone(), pa.clone());
-            } else if pa.is_cta_uniform() && pb.is_cta_uniform() {
-                preds.insert(
-                    k.clone(),
-                    PredVal::Opaque {
-                        scope: VarScope::CtaUniform,
-                    },
-                );
             } else {
                 preds.insert(
                     k.clone(),
                     PredVal::Opaque {
-                        scope: VarScope::ThreadLocal,
+                        scope: combine_scopes(pa.scope(), pb.scope()),
                     },
                 );
             }
@@ -1197,8 +1248,9 @@ pub fn infer_linear_smem_row_bytes(byte_offset: &LinearExpr, var_table: &VarTabl
 
 /// Verifies whether `base_off ^ ((row & mask) << 4)` is a sound canonical XOR swizzle
 /// (`Xor32B` for mask=1, `Xor64B` for mask=3, `Xor128B` for mask=7), checking BOTH:
-/// - `base_const % period == 0`, AND
-/// - every row stride coefficient in `base_off` is divisible by `period` (or `16` for sub-row col).
+/// - `base_const % 16 == 0` (so constant 16B-aligned sub-row column offsets stay within a 16B atom
+///   while `region_align >= period` in `dataflow.rs` guarantees zero low-order base-address bits), AND
+/// - `row_bytes % period == 0`.
 pub fn verify_xor_swizzle(
     byte_offset: &LinearExpr,
     row: &LinearExpr,
@@ -1211,7 +1263,7 @@ pub fn verify_xor_swizzle(
         7 => (SwizzleKind::Xor128B, 128i64),
         _ => return None,
     };
-    if byte_offset.constant.rem_euclid(period) != 0 {
+    if byte_offset.constant.rem_euclid(16) != 0 {
         return None;
     }
     let row_bytes = infer_linear_smem_row_bytes(byte_offset, var_table)?;

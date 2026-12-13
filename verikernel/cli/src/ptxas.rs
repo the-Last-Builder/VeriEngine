@@ -27,9 +27,9 @@ pub fn compile_ptx_to_cubin(
     expected_entry: &str,
     arch: &str,
 ) -> Result<CubinBuildInfo, String> {
-    if !matches!(arch, "sm_120a" | "sm_120") {
+    if !matches!(arch, "sm_90" | "sm_90a" | "sm_120" | "sm_120a") {
         return Err(format!(
-            "unsupported target arch `{arch}` (expected `sm_120a` or `sm_120`)"
+            "unsupported target arch `{arch}` (expected `sm_90`, `sm_90a`, `sm_120`, or `sm_120a`)"
         ));
     }
     if let Some(parent) = staged_cubin.parent()

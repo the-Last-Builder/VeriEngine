@@ -14,7 +14,7 @@ use crate::spec::LaunchBinding;
 use crate::verify::{Domain, FailureDiagnostic};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use verikernel_core::ir::{BufferContract, LinearExpr};
+use verikernel_core::ir::{BufferContract, CmpOp, LinearCmp, LinearExpr};
 
 /// Verifies full dense coverage of an `Out` buffer across its N-D `BufferContract` shape
 /// using quantifier-free constructive inverse witnesses in `QF_LIA` (`Z3 ∧ CVC5`).
@@ -326,6 +326,46 @@ pub(super) fn verify_dense_tma_output_coverage_qf_lia(
     );
 }
 
+fn bind_const_eq_coord_guards(
+    guards: &[LinearCmp],
+    out: &mut String,
+    bound_vars: &mut BTreeSet<u32>,
+    vars: &VarTable,
+) {
+    for g in guards {
+        let diff = IdxExpr::from_linear(&g.lhs).sub(&IdxExpr::from_linear(&g.rhs));
+        let Some((v, coeff, c0)) = diff.single_var_affine() else {
+            continue;
+        };
+        if (coeff != 1 && coeff != -1) || bound_vars.contains(&v) {
+            continue;
+        }
+        let Some(vi) = vars.get(v) else {
+            continue;
+        };
+        if !vi.is_coord {
+            continue;
+        }
+        let val = if coeff == 1 { -c0 } else { c0 };
+        match g.op {
+            CmpOp::Eq => {
+                let _ = writeln!(out, "(assert (= v_{v} {}))", fmt_int(val));
+                bound_vars.insert(v);
+            }
+            CmpOp::Ne => {
+                if let (Some(mn), Some(mx)) = (vi.min_val, vi.max_val)
+                    && mn < mx
+                {
+                    let witness = if val == mn { mn + 1 } else { mn };
+                    let _ = writeln!(out, "(assert (= v_{v} {}))", fmt_int(witness));
+                    bound_vars.insert(v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn emit_lane_and_unused_bindings(
     out: &mut String,
     bound_vars: &BTreeSet<u32>,
@@ -345,9 +385,13 @@ fn emit_lane_and_unused_bindings(
     let lb1 = vars.id_of("lane_bit1")?;
     let lb0 = vars.id_of("lane_bit0")?;
     let wid = vars.id_of("warpid")?;
+    let wg_id = vars.id_of("warpgroup_id");
+    let wg_warp = vars.id_of("wg_warp");
     let cluster_rank = vars.id_of("cluster_ctarank")?;
 
     let tid_x_derived = bound_vars.contains(&wid)
+        || wg_id.is_some_and(|v| bound_vars.contains(&v))
+        || wg_warp.is_some_and(|v| bound_vars.contains(&v))
         || bound_vars.contains(&lg)
         || bound_vars.contains(&lb1)
         || bound_vars.contains(&lb0);
@@ -382,12 +426,30 @@ fn emit_lane_and_unused_bindings(
     if !bound_vars.contains(&lb0) {
         let _ = writeln!(out, "(assert (and (<= 0 v_{lb0}) (<= v_{lb0} 1)))");
     }
-    if !bound_vars.contains(&wid) {
+    let warps_in_cta = launch.block_threads().div_ceil(32).max(1);
+    let wgs_in_cta = launch.block_threads().div_ceil(128).max(1);
+    let wg_warp_max = warps_in_cta.min(4).saturating_sub(1);
+    if let Some(ww) = wg_warp
+        && !bound_vars.contains(&ww)
+    {
         let _ = writeln!(
             out,
-            "(assert (and (<= 0 v_{wid}) (< v_{wid} {})))",
-            launch.block_threads().div_ceil(32).max(1)
+            "(assert (and (<= 0 v_{ww}) (<= v_{ww} {wg_warp_max})))"
         );
+    }
+    if !bound_vars.contains(&wid)
+        && !wg_id.is_some_and(|v| bound_vars.contains(&v))
+        && !wg_warp.is_some_and(|v| bound_vars.contains(&v))
+    {
+        let _ = writeln!(
+            out,
+            "(assert (and (<= 0 v_{wid}) (< v_{wid} {warps_in_cta})))"
+        );
+    } else if let Some(wg) = wg_id
+        && !bound_vars.contains(&wg)
+        && !bound_vars.contains(&wid)
+    {
+        let _ = writeln!(out, "(assert (and (<= 0 v_{wg}) (< v_{wg} {wgs_in_cta})))");
     }
     Some(())
 }
@@ -460,6 +522,7 @@ fn build_tma_constructive_inverse_nd(
         }
     }
 
+    bind_const_eq_coord_guards(&s.guards, &mut out, &mut bound_vars, vars);
     emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
     Some(out)
 }
@@ -682,6 +745,7 @@ fn build_constructive_inverse_nd(
             )?;
         }
 
+        bind_const_eq_coord_guards(&s.guards, &mut out, &mut bound_vars, vars);
         emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
         return Some(out);
     }
@@ -1044,6 +1108,7 @@ fn build_mma_multi_site_inverse(
     let lb1 = vars.id_of("lane_bit1")?;
     let lb0 = vars.id_of("lane_bit0")?;
     let wid = vars.id_of("warpid")?;
+    let wg_warp = vars.id_of("wg_warp");
 
     let empty_names = BTreeMap::new();
     let empty_ranks = BTreeMap::new();
@@ -1075,6 +1140,7 @@ fn build_mma_multi_site_inverse(
     let mut warp_r_step: Option<i64> = None;
     let mut warp_c_step: Option<i64> = None;
     let mut warp_2d_cols: Option<i64> = None;
+    let mut tile_warp_var = wid;
     let mut saw_mma_row_lane = false;
     let mut saw_mma_col_lane = false;
 
@@ -1097,12 +1163,18 @@ fn build_mma_multi_site_inverse(
                 }
                 IdxAtom::Var(v) if *v == wid && coeff > 0 => {
                     warp_r_step = Some(coeff);
+                    tile_warp_var = wid;
+                }
+                IdxAtom::Var(v) if wg_warp == Some(*v) && coeff > 0 => {
+                    warp_r_step = Some(coeff);
+                    tile_warp_var = *v;
                 }
                 IdxAtom::FloorDiv(inner, div)
                     if *div > 0 && coeff > 0 && inner.single_var_affine() == Some((wid, 1, 0)) =>
                 {
                     warp_r_step = Some(coeff);
                     warp_2d_cols = Some(*div);
+                    tile_warp_var = wid;
                 }
                 IdxAtom::Var(v) if *v == lg && coeff == 1 => {
                     saw_mma_row_lane = true;
@@ -1130,12 +1202,18 @@ fn build_mma_multi_site_inverse(
                 }
                 IdxAtom::Var(v) if *v == wid && coeff > 0 => {
                     warp_c_step = Some(coeff);
+                    tile_warp_var = wid;
+                }
+                IdxAtom::Var(v) if wg_warp == Some(*v) && coeff > 0 => {
+                    warp_c_step = Some(coeff);
+                    tile_warp_var = *v;
                 }
                 IdxAtom::FloorMod(inner, div)
                     if *div > 0 && coeff > 0 && inner.single_var_affine() == Some((wid, 1, 0)) =>
                 {
                     warp_c_step = Some(coeff);
                     warp_2d_cols = Some(*div);
+                    tile_warp_var = wid;
                 }
                 _ => {}
             }
@@ -1209,7 +1287,7 @@ fn build_mma_multi_site_inverse(
     );
     match warp_layout {
         WarpTileLayout::Single => {
-            let _ = writeln!(out, "(assert (= v_{wid} 0))");
+            let _ = writeln!(out, "(assert (= v_{tile_warp_var} 0))");
             let _ = writeln!(out, "(assert (= r_in_warp r_in_cta))");
             let _ = writeln!(out, "(assert (= c_in_warp c_in_cta))");
         }
@@ -1221,7 +1299,7 @@ fn build_mma_multi_site_inverse(
             );
             let _ = writeln!(
                 out,
-                "(assert (= (+ (* {} v_{wid}) r_in_warp) r_in_cta))",
+                "(assert (= (+ (* {} v_{tile_warp_var}) r_in_warp) r_in_cta))",
                 fmt_int(wm)
             );
             let _ = writeln!(out, "(assert (= c_in_warp c_in_cta))");
@@ -1234,7 +1312,7 @@ fn build_mma_multi_site_inverse(
             );
             let _ = writeln!(
                 out,
-                "(assert (= (+ (* {} v_{wid}) c_in_warp) c_in_cta))",
+                "(assert (= (+ (* {} v_{tile_warp_var}) c_in_warp) c_in_cta))",
                 fmt_int(wn)
             );
             let _ = writeln!(out, "(assert (= r_in_warp r_in_cta))");
@@ -1253,7 +1331,7 @@ fn build_mma_multi_site_inverse(
             );
             let _ = writeln!(
                 out,
-                "(assert (= v_{wid} (+ (* {} wy_cov) wx_cov)))",
+                "(assert (= v_{tile_warp_var} (+ (* {} wy_cov) wx_cov)))",
                 fmt_int(w_cols)
             );
             let _ = writeln!(
@@ -1278,7 +1356,7 @@ fn build_mma_multi_site_inverse(
             );
         }
     }
-    bound_vars.insert(wid);
+    bound_vars.insert(tile_warp_var);
 
     // MMA lane/register decomposition: `(r_in_warp, c_in_warp)` -> `(lane_group, lane_bit1, lane_bit0, c_pair)`.
     let _ = writeln!(
@@ -1300,6 +1378,7 @@ fn build_mma_multi_site_inverse(
     bound_vars.insert(lb1);
     bound_vars.insert(lb0);
 
+    bind_const_eq_coord_guards(&s0.guards, &mut out, &mut bound_vars, vars);
     emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
     Some(out)
 }

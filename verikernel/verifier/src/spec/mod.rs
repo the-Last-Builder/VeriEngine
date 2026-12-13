@@ -54,6 +54,7 @@ pub enum SpecDType {
     Bf16,
     F32,
     E4m3,
+    E5m2,
     E2m1x2,
     Ue4m3,
     Ue8m0,
@@ -62,7 +63,7 @@ pub enum SpecDType {
 impl SpecDType {
     pub fn elem_bytes(self) -> u32 {
         match self {
-            Self::U8 | Self::E4m3 | Self::E2m1x2 | Self::Ue4m3 | Self::Ue8m0 => 1,
+            Self::U8 | Self::E4m3 | Self::E5m2 | Self::E2m1x2 | Self::Ue4m3 | Self::Ue8m0 => 1,
             Self::U16 | Self::F16 | Self::Bf16 => 2,
             Self::U32 | Self::I32 | Self::F32 => 4,
             Self::U64 => 8,
@@ -77,6 +78,7 @@ impl SpecDType {
                 | Self::Bf16
                 | Self::F32
                 | Self::E4m3
+                | Self::E5m2
                 | Self::E2m1x2
                 | Self::Ue4m3
                 | Self::Ue8m0
@@ -90,6 +92,7 @@ impl SpecDType {
             Self::F16 => Some(65_504.0),
             Self::Bf16 => Some(f64::from(f32::from_bits(0x7f7f_0000))),
             Self::E4m3 | Self::Ue4m3 => Some(448.0),
+            Self::E5m2 => Some(57_344.0),
             Self::E2m1x2 => Some(6.0),
             // `ue8m0` max finite encoding is 0xfe -> 2^(254 - 127) = 2^127.
             Self::Ue8m0 => Some(f64::from(f32::from_bits(0x7f00_0000))),
@@ -108,6 +111,7 @@ impl SpecDType {
             Self::F16 => Some(-65_504.0),
             Self::Bf16 => Some(-f64::from(f32::from_bits(0x7f7f_0000))),
             Self::E4m3 => Some(-448.0),
+            Self::E5m2 => Some(-57_344.0),
             Self::E2m1x2 => Some(-6.0),
             Self::Ue4m3 | Self::U8 | Self::U16 | Self::U32 | Self::U64 => Some(0.0),
             // `ue8m0` min finite encoding is 0x00 -> 2^-127 (f32 subnormal 0x0040_0000).
@@ -900,6 +904,8 @@ fn default_cluster() -> u32 {
 impl LaunchBinding {
     pub fn parsed_target_arch(&self) -> Option<TargetArch> {
         match self.target_sm.as_str() {
+            "sm_90" => Some(TargetArch::Sm90),
+            "sm_90a" => Some(TargetArch::Sm90a),
             "sm_120" => Some(TargetArch::Sm120),
             "sm_120a" => Some(TargetArch::Sm120a),
             _ => None,

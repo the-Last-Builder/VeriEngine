@@ -6,9 +6,10 @@ use super::{
     ReduceKind, ScatterMode, ShapeDimExpr, SpecDType, TensorNode,
 };
 use crate::hw_numerics::{
-    bf16_to_f32, cvt_f32x2_to_e2m1x2_rn_satfinite, e2m1_to_f32, e4m3_to_f32, erf_f64, f16_to_f32,
-    f32_to_bf16_rn, f32_to_e2m1_rn_satfinite, f32_to_e4m3_rn_satfinite, f32_to_f16_rn,
-    f32_to_ue4m3_rn_sat, f32_to_ue8m0_rp_satfinite, ue4m3_to_f32, ue8m0_to_f32,
+    bf16_to_f32, cvt_f32x2_to_e2m1x2_rn_satfinite, e2m1_to_f32, e4m3_to_f32, e5m2_to_f32, erf_f64,
+    f16_to_f32, f32_to_bf16_rn, f32_to_e2m1_rn_satfinite, f32_to_e4m3_rn_satfinite,
+    f32_to_e5m2_rn_satfinite, f32_to_f16_rn, f32_to_ue4m3_rn_sat, f32_to_ue8m0_rp_satfinite,
+    ue4m3_to_f32, ue8m0_to_f32,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -193,6 +194,11 @@ pub(super) fn decode_buffer_f64(
                 out.push(f64::from(e4m3_to_f32(get_u8(bytes, i, "e4m3 buffer")?)));
             }
         }
+        SpecDType::E5m2 => {
+            for i in 0..elems {
+                out.push(f64::from(e5m2_to_f32(get_u8(bytes, i, "e5m2 buffer")?)));
+            }
+        }
         SpecDType::Ue4m3 => {
             for i in 0..elems {
                 out.push(f64::from(ue4m3_to_f32(get_u8(bytes, i, "ue4m3 buffer")?)));
@@ -306,6 +312,11 @@ fn encode_buffer_f64(
         SpecDType::E4m3 => {
             for &v in data {
                 bytes.push(f32_to_e4m3_rn_satfinite(v as f32));
+            }
+        }
+        SpecDType::E5m2 => {
+            for &v in data {
+                bytes.push(f32_to_e5m2_rn_satfinite(v as f32));
             }
         }
         SpecDType::Ue4m3 => {

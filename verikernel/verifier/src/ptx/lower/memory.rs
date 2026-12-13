@@ -4,20 +4,21 @@ use super::abi::split_by_constant_stride;
 use super::dataflow::{is_integer_ptx_inst, is_unsigned_ptx_inst};
 use super::{
     AtomicSiteMeta, CpAsyncSiteMeta, GlobalSiteMeta, LowerCtx, LowerError, SharedSiteMeta,
-    TensorMapMeta, TmaSiteMeta,
+    TensorMapMeta, TmaSiteMeta, WgmmaSiteMeta,
 };
 use crate::ptx::ast::{
-    MmaDescriptor, Operand, PtxInst, parse_atomic_dtype, parse_commutative_atomic_op,
-    ptx_load_store_bytes,
+    MmaDescriptor, Operand, PtxInst, WgmmaDescriptor, parse_atomic_dtype,
+    parse_commutative_atomic_op, ptx_load_store_bytes,
 };
 use crate::ptx::sym::{
     ArrayReadOrigin, InferredSwizzle, SymEnv, SymVal, VarUniformity, expr_add, expr_as_const,
-    expr_const, expr_div_exact, expr_scale, expr_var, infer_linear_smem_row_bytes, sym_scope_opt,
+    expr_const, expr_div_exact, expr_scale, expr_sub, expr_var, infer_linear_smem_row_bytes,
+    sym_scope_opt,
 };
 use crate::spec::{BufferAccess, BufferElemInvariant, SpecDType};
 use verikernel_core::ir::{
     AddrWidth, AtomicScope, CacheHint, CmpOp, CoreInst, CoreStmt, DType, LinearCmp, LinearExpr,
-    MmaKind, SwizzleKind, TmaGlobalSpan, VarScope,
+    MmaKind, SwizzleKind, TmaGlobalSpan, VarScope, WgmmaInputKind, WgmmaOperandA,
 };
 
 impl<'a> LowerCtx<'a> {
@@ -264,14 +265,14 @@ impl<'a> LowerCtx<'a> {
         let site_id = inst.site_id;
         let line = inst.line;
 
-        // Reject sm_100a-only TMA modifiers (`cta_group::1`, `cta_group::2`, `multicast::cluster`)
-        // via verikernel-core's certified `ForbiddenSm100aTma` marker.
-        if inst.modifiers.iter().any(|m| {
-            m == "cta_group::1"
-                || m == "cta_group::2"
-                || m == "multicast::cluster"
-                || m.starts_with("cta_group::")
-        }) {
+        // Reject sm_100a-only TMA modifiers (`cta_group::1`, `cta_group::2`) via verikernel-core's
+        // certified `ForbiddenSm100aTma` marker. Hopper `.multicast::cluster` is routed through
+        // `CoreInst::TmaLoad { multicast_mask: Some(..) }` and gated per-arch in `verikernel-core`.
+        if inst
+            .modifiers
+            .iter()
+            .any(|m| m == "cta_group::1" || m == "cta_group::2" || m.starts_with("cta_group::"))
+        {
             out.push(CoreStmt::Inst {
                 site_id,
                 inst: CoreInst::ForbiddenSm100aTma,
@@ -374,6 +375,16 @@ impl<'a> LowerCtx<'a> {
         };
 
         let is_cluster = inst.modifiers.iter().any(|m| m == "shared::cluster");
+        let is_multicast = inst.has_modifier("multicast::cluster");
+        if is_multicast && (!is_g2s || !is_cluster) {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "TMA `.multicast::cluster` in `{}` requires G2S `.shared::cluster`",
+                    inst.full_mnemonic()
+                ),
+            ));
+        }
         if !is_g2s && is_cluster {
             return Err(LowerError::contract(
                 line,
@@ -416,6 +427,24 @@ impl<'a> LowerCtx<'a> {
                         "cluster TMA load payload and mbarrier target CTA ranks disagree",
                     ));
                 }
+                let multicast_mask = if is_multicast {
+                    let mask = inst
+                        .operands
+                        .get(3)
+                        .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
+                        .and_then(|(e, _)| expr_as_const(&e))
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&m| m > 0 && m <= 0xFFFF)
+                        .ok_or_else(|| {
+                            LowerError::contract(
+                                line,
+                                "TMA `.multicast::cluster` requires a constant non-zero 16-bit CTA mask",
+                            )
+                        })?;
+                    Some(mask)
+                } else {
+                    None
+                };
                 let mb_id = self.alloc_mbarrier_id(mb_region, &mb_off, line)?;
                 self.sites.tma_sites.insert(
                     site_id,
@@ -450,6 +479,7 @@ impl<'a> LowerCtx<'a> {
                         mb_id,
                         is_cluster,
                         dest_rank,
+                        multicast_mask,
                     },
                 });
                 return Ok(());
@@ -535,6 +565,24 @@ impl<'a> LowerCtx<'a> {
                     "cluster linear TMA load payload and mbarrier target CTA ranks disagree",
                 ));
             }
+            let multicast_mask = if is_multicast {
+                let mask = inst
+                    .operands
+                    .get(4)
+                    .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
+                    .and_then(|(e, _)| expr_as_const(&e))
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&m| m > 0 && m <= 0xFFFF)
+                    .ok_or_else(|| {
+                        LowerError::contract(
+                            line,
+                            "linear TMA `.multicast::cluster` requires a constant non-zero 16-bit CTA mask",
+                        )
+                    })?;
+                Some(mask)
+            } else {
+                None
+            };
             let mb_id = self.alloc_mbarrier_id(mb_region, &mb_off, line)?;
             let (buf_name, elem_bytes) = self
                 .buffers_by_id
@@ -577,6 +625,7 @@ impl<'a> LowerCtx<'a> {
                     mb_id,
                     is_cluster,
                     dest_rank,
+                    multicast_mask,
                 },
             });
             Ok(())
@@ -1349,6 +1398,396 @@ impl<'a> LowerCtx<'a> {
                 tile_rows,
                 row_bytes,
                 addr_lanes,
+            },
+        });
+        if let Some(dst) = inst.operands.first() {
+            env.invalidate_dst(dst, VarScope::ThreadLocal);
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_stmatrix(
+        &mut self,
+        inst: &PtxInst,
+        env: &SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        if !inst.has_modifier("sync")
+            || !inst.has_modifier("aligned")
+            || !inst.has_modifier("m8n8")
+            || !inst.has_modifier("b16")
+        {
+            return Err(LowerError::sync(
+                line,
+                format!("non-canonical stmatrix `{}`", inst.full_mnemonic()),
+            ));
+        }
+        let (region_id, byte_offset, inferred_swizzle, target_rank) =
+            self.resolve_shared_addr_op(inst.operands.first(), env, line)?;
+        let (swizzle, row_bytes, swizzle_row) = if let Some(sw) = inferred_swizzle {
+            (sw.kind, sw.row_bytes, sw.row_expr)
+        } else if let Some(rb) = infer_linear_smem_row_bytes(&byte_offset, &self.var_table) {
+            (SwizzleKind::Linear, rb, None)
+        } else {
+            return Err(LowerError::memory(
+                line,
+                "stmatrix shared address has unproven row stride or unverified swizzle formula",
+            ));
+        };
+        let tile_rows = if inst.has_modifier("x4") || inst.has_modifier("x2") {
+            16
+        } else {
+            8
+        };
+        self.sites.shared_sites.insert(
+            site_id,
+            SharedSiteMeta {
+                region_id,
+                byte_offset: byte_offset.duplicate(),
+                width_bytes: 16,
+                swizzle: Some((swizzle, tile_rows, row_bytes)),
+                dest_rank: target_rank,
+                mbar_dest_rank: None,
+                is_store: true,
+                is_cluster_async: false,
+            },
+        );
+        out.push(CoreStmt::Inst {
+            site_id,
+            inst: CoreInst::StMatrix {
+                region_id,
+                byte_offset,
+                width_bytes: 16,
+                membermask: 0xFFFF_FFFF,
+                active_lanes_mask: env.active_lanes_mask,
+                swizzle,
+                swizzle_row,
+                tile_rows,
+                row_bytes,
+            },
+        });
+        Ok(())
+    }
+
+    pub(super) fn lower_wgmma(
+        &mut self,
+        inst: &PtxInst,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        if !matches!(self.launch.target_sm.as_str(), "sm_90" | "sm_90a") {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "wgmma requires Hopper target sm_90 or sm_90a, got `{}`",
+                    self.launch.target_sm
+                ),
+            ));
+        }
+        if !inst.has_modifier("sync") || !inst.has_modifier("aligned") {
+            return Err(LowerError::sync(
+                line,
+                format!("non-canonical wgmma `{}`", inst.full_mnemonic()),
+            ));
+        }
+        if inst.has_modifier("fence") {
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::WgmmaFence,
+            });
+            return Ok(());
+        }
+        if inst.has_modifier("commit_group") {
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::WgmmaCommitGroup,
+            });
+            return Ok(());
+        }
+        if inst.has_modifier("wait_group") {
+            let max_pending = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::sync(
+                    line,
+                    "wgmma.wait_group requires a constant pending-group count",
+                )
+            })?;
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::WgmmaWaitGroup { max_pending },
+            });
+            return Ok(());
+        }
+        let desc =
+            WgmmaDescriptor::parse(inst).map_err(|message| LowerError::contract(line, message))?;
+        if self.spec.numerics.min_acc_dtype == SpecDType::F32 && desc.d_dtype != DType::F32 {
+            return Err(LowerError::numerics(
+                line,
+                format!(
+                    "wgmma accumulator dtype `{:?}` is narrower than OpSpec.numerics.min_acc_dtype (f32)",
+                    desc.d_dtype
+                ),
+            ));
+        }
+        let is_fp8 = matches!(desc.kind.input, WgmmaInputKind::Fp8 { .. });
+        let parse_flag_imm = |op_idx: usize| -> Result<bool, LowerError> {
+            let Some(op) = inst.operands.get(op_idx) else {
+                return Ok(false);
+            };
+            let v = self
+                .sym_as_linear(&self.eval_operand(op, env))
+                .and_then(|(e, _)| expr_as_const(&e))
+                .ok_or_else(|| {
+                    LowerError::contract(line, "wgmma transpose operand must be constant 0 or 1")
+                })?;
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(LowerError::contract(
+                    line,
+                    format!("wgmma transpose operand `{v}` must be 0 or 1"),
+                )),
+            }
+        };
+        let (trans_a, trans_b) = if is_fp8 {
+            if inst.operands.len() > 6 {
+                return Err(LowerError::contract(
+                    line,
+                    "FP8 wgmma does not accept transpose operands (must be K-major)",
+                ));
+            }
+            (false, false)
+        } else if desc.a_in_regs {
+            (false, parse_flag_imm(6)?)
+        } else {
+            (parse_flag_imm(6)?, parse_flag_imm(7)?)
+        };
+
+        let compute_wgmma_span = |byte_offset: &LinearExpr,
+                                  sbo_bytes: u32,
+                                  swizzle: SwizzleKind,
+                                  dim_mn: u32,
+                                  is_mn_major: bool|
+         -> Result<(LinearExpr, u32), LowerError> {
+            let row_bytes = if sbo_bytes > 0 {
+                if !sbo_bytes.is_multiple_of(8) {
+                    return Err(LowerError::memory(
+                        line,
+                        format!("wgmma descriptor SBO ({sbo_bytes}) must be divisible by 8"),
+                    ));
+                }
+                sbo_bytes / 8
+            } else if dim_mn == 8 && !is_mn_major {
+                32
+            } else {
+                return Err(LowerError::memory(
+                    line,
+                    "wgmma shared-memory descriptor requires non-zero SBO",
+                ));
+            };
+            let (rows, slice_bytes) = if is_mn_major {
+                (16u32, dim_mn.saturating_mul(2))
+            } else {
+                (dim_mn, 32u32)
+            };
+            if row_bytes < slice_bytes {
+                return Err(LowerError::memory(
+                    line,
+                    format!(
+                        "wgmma descriptor row stride ({row_bytes}B) is smaller than tile slice ({slice_bytes}B)"
+                    ),
+                ));
+            }
+            let var_only = LinearExpr {
+                terms: byte_offset.terms.clone(),
+                constant: 0,
+            };
+            if byte_offset.constant < 0
+                || byte_offset.constant % 16 != 0
+                || !self.var_table.expr_is_multiple_of(&var_only, 16)
+            {
+                return Err(LowerError::memory(
+                    line,
+                    "wgmma shared-memory descriptor base offset must be non-negative and 16-byte aligned",
+                ));
+            }
+            let sw_period: i64 = match swizzle {
+                SwizzleKind::Linear | SwizzleKind::Pad16B => 1,
+                SwizzleKind::Xor32B => 32,
+                SwizzleKind::Xor64B => 64,
+                SwizzleKind::Xor128B => 128,
+            };
+            if sw_period > 1 {
+                if i64::from(row_bytes) % sw_period != 0 {
+                    return Err(LowerError::memory(
+                        line,
+                        format!(
+                            "wgmma swizzled descriptor row stride ({row_bytes}B) must be a multiple of {sw_period}B"
+                        ),
+                    ));
+                }
+                let k_sub = byte_offset.constant.rem_euclid(sw_period);
+                let atom_ok = if slice_bytes <= sw_period as u32 {
+                    k_sub + i64::from(slice_bytes) <= sw_period
+                } else {
+                    k_sub == 0 && slice_bytes.is_multiple_of(sw_period as u32)
+                };
+                if k_sub % 16 != 0 || !atom_ok {
+                    return Err(LowerError::memory(
+                        line,
+                        "wgmma swizzled descriptor sub-offset must be 16B-aligned without straddling a swizzle atom",
+                    ));
+                }
+                let phys_base = expr_sub(byte_offset, &expr_const(k_sub));
+                if !self.var_table.expr_is_multiple_of(&var_only, sw_period) {
+                    return Err(LowerError::memory(
+                        line,
+                        format!(
+                            "wgmma swizzled descriptor dynamic offset must be a multiple of {sw_period}B"
+                        ),
+                    ));
+                }
+                let span = (rows - 1)
+                    .saturating_mul(row_bytes)
+                    .saturating_add(slice_bytes.max(sw_period as u32));
+                Ok((phys_base, span))
+            } else {
+                let span = (rows - 1)
+                    .saturating_mul(row_bytes)
+                    .saturating_add(slice_bytes);
+                Ok((byte_offset.duplicate(), span))
+            }
+        };
+
+        let (op_a, a_region_id, a_byte_offset, a_lbo_bytes, a_sbo_bytes, a_swizzle) = if desc
+            .a_in_regs
+        {
+            let Some(Operand::Tuple(regs)) = inst.operands.get(1) else {
+                return Err(LowerError::contract(
+                    line,
+                    "RS wgmma expects a 4-register A operand tuple",
+                ));
+            };
+            if regs.len() != 4 {
+                return Err(LowerError::contract(
+                    line,
+                    format!("RS wgmma expects 4 A registers, got {}", regs.len()),
+                ));
+            }
+            (
+                WgmmaOperandA::Registers,
+                None,
+                None,
+                0,
+                0,
+                SwizzleKind::Linear,
+            )
+        } else {
+            let Some(a_op) = inst.operands.get(1) else {
+                return Err(LowerError::memory(
+                    line,
+                    "wgmma missing A descriptor operand",
+                ));
+            };
+            let SymVal::GmmaDesc {
+                region_id,
+                byte_offset,
+                lbo_bytes,
+                sbo_bytes,
+                swizzle,
+                ..
+            } = self.eval_operand(a_op, env)
+            else {
+                return Err(LowerError::memory(
+                    line,
+                    format!(
+                        "wgmma A operand `{a_op}` does not derive from a canonical GMMA shared descriptor"
+                    ),
+                ));
+            };
+            let (phys_off, phys_w) =
+                compute_wgmma_span(&byte_offset, sbo_bytes, swizzle, 64, trans_a)?;
+            (
+                WgmmaOperandA::Shared {
+                    region_id,
+                    byte_offset: phys_off,
+                    width_bytes: phys_w,
+                    swizzle: SwizzleKind::Linear,
+                    swizzle_row: None,
+                },
+                Some(region_id),
+                Some(byte_offset),
+                lbo_bytes,
+                sbo_bytes,
+                swizzle,
+            )
+        };
+
+        let Some(b_op) = inst.operands.get(2) else {
+            return Err(LowerError::memory(
+                line,
+                "wgmma missing B descriptor operand",
+            ));
+        };
+        let SymVal::GmmaDesc {
+            region_id: b_region_id,
+            byte_offset: b_byte_offset,
+            lbo_bytes: b_lbo_bytes,
+            sbo_bytes: b_sbo_bytes,
+            swizzle: b_swizzle,
+            ..
+        } = self.eval_operand(b_op, env)
+        else {
+            return Err(LowerError::memory(
+                line,
+                format!(
+                    "wgmma B operand `{b_op}` does not derive from a canonical GMMA shared descriptor"
+                ),
+            ));
+        };
+        let (b_phys_off, b_phys_w) = compute_wgmma_span(
+            &b_byte_offset,
+            b_sbo_bytes,
+            b_swizzle,
+            desc.kind.n_dim,
+            trans_b,
+        )?;
+
+        self.sites.wgmma_sites.insert(
+            site_id,
+            WgmmaSiteMeta {
+                kind: desc.kind,
+                d_dtype: desc.d_dtype,
+                a_in_regs: desc.a_in_regs,
+                a_region_id,
+                a_byte_offset,
+                a_lbo_bytes,
+                a_sbo_bytes,
+                a_swizzle,
+                b_region_id,
+                b_byte_offset,
+                b_lbo_bytes,
+                b_sbo_bytes,
+                b_swizzle,
+                trans_a,
+                trans_b,
+                guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+            },
+        );
+        out.push(CoreStmt::Inst {
+            site_id,
+            inst: CoreInst::WgmmaMmaAsync {
+                wgmma_kind: desc.kind,
+                acc_dtype: desc.d_dtype,
+                op_a,
+                b_region_id,
+                b_byte_offset: b_phys_off,
+                b_width_bytes: b_phys_w,
+                b_swizzle: SwizzleKind::Linear,
+                b_swizzle_row: None,
             },
         });
         if let Some(dst) = inst.operands.first() {

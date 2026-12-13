@@ -15,9 +15,10 @@ use super::tma::{
 };
 use super::warp::{
     execute_bar_warp_sync, execute_elect, execute_ldmatrix, execute_mma, execute_shfl,
+    execute_stmatrix, execute_wgmma,
 };
 use crate::ptx::ast::{
-    Operand, PtxInst, PtxModule, PtxStmt, ptx_elem_bytes, ptx_type_bytes, ptx_vec_len,
+    Operand, PtxInst, PtxModule, PtxStmt, PtxTarget, ptx_elem_bytes, ptx_type_bytes, ptx_vec_len,
 };
 use crate::ptx::cfg::build_and_validate_cfg;
 use crate::ptx::lower::{ResolvedParamTarget, resolve_entry_params};
@@ -43,12 +44,19 @@ struct ThreadCtrl {
     pdl_waited: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct NamedBarState {
+    arrived_warps: BTreeSet<usize>,
+    waiting_warps: BTreeSet<usize>,
+}
+
 struct CtaState {
     ctaid: [u32; 3],
     cluster_rank: u32,
     ctrl: Vec<ThreadCtrl>,
     regs: Vec<RegState>,
     cp_async: Vec<CpAsyncState>,
+    named_bars: [NamedBarState; 16],
 }
 
 struct ClusterState {
@@ -669,6 +677,17 @@ fn simulate_grid_core(
                     labels: &labels,
                 };
 
+                if try_advance_warpgroup_wgmma(
+                    &mut cluster,
+                    c_idx,
+                    &insts,
+                    &ctx.eval,
+                    recorder.as_mut(),
+                    &mut total_instructions,
+                )? {
+                    any_progress = true;
+                }
+
                 let n_threads = cluster.ctas[c_idx].ctrl.len();
                 let n_warps = n_threads.div_ceil(32);
                 for w in 0..n_warps {
@@ -693,12 +712,95 @@ fn simulate_grid_core(
                         continue;
                     };
 
-                    if (inst.opcode == "bar"
+                    let is_full_cta_bar = (inst.opcode == "bar"
                         && inst.has_modifier("sync")
-                        && !inst.has_modifier("warp"))
+                        && !inst.has_modifier("warp")
+                        && inst.operands.len() == 1)
                         || (inst.opcode == "barrier"
-                            && (inst.has_modifier("sync") || inst.has_modifier("wait")))
+                            && ((inst.has_modifier("sync") && inst.operands.len() == 1)
+                                || inst.has_modifier("wait")));
+                    if is_full_cta_bar || (inst.opcode == "wgmma" && inst.has_modifier("mma_async"))
                     {
+                        continue;
+                    }
+
+                    // Named partial barrier (`bar.{sync,arrive} id, count` with 2 operands).
+                    let is_named_bar = (inst.opcode == "bar" || inst.opcode == "barrier")
+                        && (inst.has_modifier("sync") || inst.has_modifier("arrive"))
+                        && !inst.has_modifier("warp")
+                        && !inst.has_modifier("cluster")
+                        && inst.operands.len() == 2;
+                    if is_named_bar {
+                        let warp_len = w_end - w_start;
+                        let all_at_pc = (0..warp_len).all(|l| {
+                            let tc = cluster.ctas[c_idx].ctrl[w_start + l];
+                            !tc.done && tc.pc == min_pc
+                        });
+                        if !all_at_pc || inst.guard.is_some() {
+                            return Err(SimError {
+                                line: inst.line,
+                                kind: SimErrorKind::BarrierDivergence,
+                                message: "named barrier requires uniform unpredicated full-warp convergence".to_string(),
+                            });
+                        }
+                        let th0 = &cluster.ctas[c_idx].regs[w_start];
+                        let bar_id = ctx.eval.eval_u64(req_op(inst, 0)?, th0, inst.line)? as usize;
+                        let count = ctx.eval.eval_u64(req_op(inst, 1)?, th0, inst.line)? as usize;
+                        if bar_id >= 16
+                            || count == 0
+                            || !count.is_multiple_of(32)
+                            || count > n_threads
+                        {
+                            return Err(SimError {
+                                line: inst.line,
+                                kind: SimErrorKind::BarrierDivergence,
+                                message: format!("invalid named barrier id={bar_id} count={count}"),
+                            });
+                        }
+                        let is_sync = inst.has_modifier("sync");
+                        if is_sync
+                            && cluster.ctas[c_idx].named_bars[bar_id]
+                                .waiting_warps
+                                .contains(&w)
+                        {
+                            continue;
+                        }
+                        cluster.ctas[c_idx].named_bars[bar_id]
+                            .arrived_warps
+                            .insert(w);
+                        if is_sync {
+                            cluster.ctas[c_idx].named_bars[bar_id]
+                                .waiting_warps
+                                .insert(w);
+                        } else {
+                            for l in 0..warp_len {
+                                cluster.ctas[c_idx].ctrl[w_start + l].pc += 1;
+                            }
+                            total_instructions += warp_len;
+                        }
+                        any_progress = true;
+                        let need_warps = count / 32;
+                        if cluster.ctas[c_idx].named_bars[bar_id].arrived_warps.len() >= need_warps
+                        {
+                            let waiters: Vec<usize> = cluster.ctas[c_idx].named_bars[bar_id]
+                                .waiting_warps
+                                .iter()
+                                .copied()
+                                .collect();
+                            cluster.ctas[c_idx].named_bars[bar_id].arrived_warps.clear();
+                            cluster.ctas[c_idx].named_bars[bar_id].waiting_warps.clear();
+                            for ww in waiters {
+                                let ws = ww * 32;
+                                let we = (ws + 32).min(n_threads);
+                                for tidx in ws..we {
+                                    cluster.ctas[c_idx].ctrl[tidx].pc += 1;
+                                }
+                                total_instructions += we - ws;
+                            }
+                            if let Some(tr) = recorder.as_mut() {
+                                tr.on_cta_barrier(c_idx, false);
+                            }
+                        }
                         continue;
                     }
 
@@ -736,6 +838,7 @@ fn simulate_grid_core(
                         &exec_lanes,
                         active_mask,
                         &ctx.eval,
+                        &module.target,
                         recorder.as_mut(),
                     )? {
                         advance_lanes(&mut cluster.ctas[c_idx].ctrl, w_start, &at_pc_lanes);
@@ -827,6 +930,7 @@ fn init_cluster_state(
             ctrl,
             regs,
             cp_async,
+            named_bars: std::array::from_fn(|_| NamedBarState::default()),
         });
         smems.push(SmemState::new(smem_alloc_bytes));
         tmas.push(TmaCtaState::default());
@@ -885,8 +989,11 @@ fn try_advance_cta_barrier(
     if active_pcs.len() == 1
         && let Some(&pc) = active_pcs.iter().next()
         && let Some(ins) = insts.get(pc)
-        && ((ins.opcode == "bar" && ins.has_modifier("sync") && !ins.has_modifier("warp"))
-            || (ins.opcode == "barrier" && ins.has_modifier("sync")))
+        && ((ins.opcode == "bar"
+            && ins.has_modifier("sync")
+            && !ins.has_modifier("warp")
+            && ins.operands.len() == 1)
+            || (ins.opcode == "barrier" && ins.has_modifier("sync") && ins.operands.len() == 1))
     {
         if ins.guard.is_some() {
             return Err(SimError {
@@ -911,6 +1018,77 @@ fn try_advance_cta_barrier(
     Ok(false)
 }
 
+fn try_advance_warpgroup_wgmma(
+    cluster: &mut ClusterState,
+    c_idx: usize,
+    insts: &[&PtxInst],
+    ctx: &EvalCtx<'_>,
+    mut trace: Option<&mut TraceRecorder>,
+    total_instructions: &mut usize,
+) -> Result<bool, SimError> {
+    let n_threads = cluster.ctas[c_idx].ctrl.len();
+    let n_wgs = n_threads / 128;
+    let mut progressed = false;
+    for wg in 0..n_wgs {
+        let wg_start = wg * 128;
+        let wg_end = wg_start + 128;
+        let first_pc = cluster.ctas[c_idx].ctrl[wg_start].pc;
+        let all_converged = cluster.ctas[c_idx].ctrl[wg_start..wg_end]
+            .iter()
+            .all(|t| !t.done && t.pc == first_pc);
+        if !all_converged {
+            continue;
+        }
+        let Some(inst) = insts.get(first_pc).copied() else {
+            continue;
+        };
+        if inst.opcode != "wgmma" || !inst.has_modifier("mma_async") {
+            continue;
+        }
+        let all_pred = if let Some(g) = &inst.guard {
+            cluster.ctas[c_idx].regs[wg_start..wg_end].iter().all(|r| {
+                let pv = r.preds.get(&g.pred_reg).copied().unwrap_or(false);
+                if g.negated { !pv } else { pv }
+            })
+        } else {
+            true
+        };
+        if all_pred {
+            execute_wgmma(
+                inst,
+                &mut cluster.ctas[c_idx].regs[wg_start..wg_end],
+                &cluster.smems[c_idx],
+                ctx,
+                c_idx,
+                wg_start,
+                trace.as_deref_mut(),
+            )?;
+        } else if inst.guard.is_some() {
+            let any_pred = if let Some(g) = &inst.guard {
+                cluster.ctas[c_idx].regs[wg_start..wg_end].iter().any(|r| {
+                    let pv = r.preds.get(&g.pred_reg).copied().unwrap_or(false);
+                    if g.negated { !pv } else { pv }
+                })
+            } else {
+                false
+            };
+            if any_pred {
+                return Err(SimError {
+                    line: inst.line,
+                    kind: SimErrorKind::ItsMaskMismatch,
+                    message: "divergent predicate on warpgroup wgmma.mma_async".to_string(),
+                });
+            }
+        }
+        for tc in &mut cluster.ctas[c_idx].ctrl[wg_start..wg_end] {
+            tc.pc += 1;
+        }
+        *total_instructions += 128;
+        progressed = true;
+    }
+    Ok(progressed)
+}
+
 fn advance_lanes(ctrl: &mut [ThreadCtrl], w_start: usize, lanes: &[usize]) {
     for &lane in lanes {
         ctrl[w_start + lane].pc += 1;
@@ -926,6 +1104,7 @@ fn try_execute_warp_inst(
     exec_lanes: &[usize],
     active_mask: u32,
     ctx: &EvalCtx<'_>,
+    target: &PtxTarget,
     trace: Option<&mut TraceRecorder>,
 ) -> Result<bool, SimError> {
     let warp_start = warp_range.start;
@@ -956,8 +1135,21 @@ fn try_execute_warp_inst(
             )?;
             Ok(true)
         }
+        "stmatrix" => {
+            execute_stmatrix(
+                inst,
+                warp_regs,
+                active_mask,
+                &mut cluster.smems[c_idx],
+                ctx,
+                c_idx,
+                warp_start,
+                trace,
+            )?;
+            Ok(true)
+        }
         "mma" => {
-            execute_mma(inst, warp_regs, active_mask, ctx)?;
+            execute_mma(inst, warp_regs, active_mask, ctx, target)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -1015,6 +1207,26 @@ fn execute_scalar_inst(
         }
         "discard" if inst.has_modifier("global") => {}
         "barrier" if inst.has_modifier("cluster") && inst.has_modifier("arrive") => {}
+        "wgmma"
+            if inst.has_modifier("fence")
+                || inst.has_modifier("commit_group")
+                || inst.has_modifier("wait_group") => {}
+        "setmaxnreg"
+            if (inst.has_modifier("inc") || inst.has_modifier("dec"))
+                && inst.has_modifier("sync")
+                && inst.has_modifier("aligned") =>
+        {
+            let regs =
+                ctx.eval
+                    .eval_u64(req_op(inst, 0)?, &cluster.ctas[c_idx].regs[tidx], inst.line)?;
+            if !(24..=256).contains(&regs) || regs % 8 != 0 {
+                return Err(SimError {
+                    line: inst.line,
+                    kind: SimErrorKind::InvalidOperand,
+                    message: format!("invalid setmaxnreg register count {regs}"),
+                });
+            }
+        }
         "cvta" => {
             let dst = req_reg(inst, 0)?.to_string();
             let regs = &mut cluster.ctas[c_idx].regs[tidx];

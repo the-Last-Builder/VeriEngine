@@ -1,12 +1,18 @@
-//! Invariant-carrying `sm_120a` hardware handles (`SwizzledTile`, `Mbarrier`, `TensorMapHandle` TMA ops, `MmaAcc`, `MmaLaneCoords`).
+//! Invariant-carrying Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120a`) hardware handles (`SwizzledTile`, `Mbarrier`, `TensorMapHandle` TMA ops, `MmaAcc`, `MmaLaneCoords`).
 
 use crate::builder::{
     KernelBuilder, Pred, Reg32, Reg64, RegF32, SmemAlign, SmemRegion, TensorMapHandle,
 };
 
-/// Bank-conflict-free shared-memory XOR swizzle geometries.
+/// Bank-conflict-free shared-memory XOR swizzle geometries and GMMA descriptor layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwizzleLayout {
+    /// Linear (unswizzled) shared-memory layout with 16-byte minimum alignment.
+    NoSwizzle,
+    /// 32-byte row pitch with 2-row XOR swizzle period (`(row & 1) << 4`).
+    Xor32B,
+    /// 64-byte row pitch with 4-row XOR swizzle period (`(row & 3) << 4`).
+    Xor64B,
     /// 128-byte row pitch with 8-row XOR swizzle period (`(row & 7) << 4`).
     Xor128B,
 }
@@ -15,6 +21,9 @@ impl SwizzleLayout {
     /// Returns the row stride in bytes for this swizzle layout.
     pub const fn row_bytes(self) -> u32 {
         match self {
+            Self::NoSwizzle => 16,
+            Self::Xor32B => 32,
+            Self::Xor64B => 64,
             Self::Xor128B => 128,
         }
     }
@@ -22,6 +31,9 @@ impl SwizzleLayout {
     /// Returns the row-index bitmask used to compute the 16-byte XOR bank offset.
     pub const fn row_mask(self) -> u32 {
         match self {
+            Self::NoSwizzle => 0,
+            Self::Xor32B => 1,
+            Self::Xor64B => 3,
             Self::Xor128B => 7,
         }
     }
@@ -29,7 +41,20 @@ impl SwizzleLayout {
     /// Returns the minimum required shared-memory alignment matching the swizzle period.
     pub const fn align(self) -> SmemAlign {
         match self {
+            Self::NoSwizzle => SmemAlign::B16,
+            Self::Xor32B => SmemAlign::B32,
+            Self::Xor64B => SmemAlign::B64,
             Self::Xor128B => SmemAlign::B128,
+        }
+    }
+
+    /// Returns the 2-bit Hopper GMMA descriptor `layout_type` field (`bits[62..64]`).
+    pub const fn gmma_layout_type(self) -> u64 {
+        match self {
+            Self::NoSwizzle => 0,
+            Self::Xor128B => 1,
+            Self::Xor64B => 2,
+            Self::Xor32B => 3,
         }
     }
 }
@@ -61,6 +86,9 @@ impl SwizzledTile {
         let base = kb.smem_base(&self.region);
         let row_off = kb.mul_lo_u32_imm(row, self.layout.row_bytes());
         let lin_addr = kb.add_u32(base, row_off);
+        if self.layout.row_mask() == 0 {
+            return lin_addr;
+        }
         let masked = kb.and_b32_imm(row, self.layout.row_mask());
         let swiz = kb.shl_b32_imm(masked, 4);
         kb.xor_b32(lin_addr, swiz)
@@ -148,6 +176,12 @@ impl Mbarrier {
         ));
     }
 
+    /// Signals a plain thread arrival on this CTA mbarrier without modifying expected transaction bytes (`mbarrier.arrive.shared::cta.b64`).
+    pub fn arrive_cta(&self, kb: &mut KernelBuilder) {
+        let op = self.operand();
+        kb.emit_raw(format!("mbarrier.arrive.shared::cta.b64 _, [{op}];"));
+    }
+
     /// Remaps both `local_dst_addr` and `self` to `peer_rank` via `mapa.shared::cluster.u32`
     /// and issues `st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.f32`.
     pub fn st_async_f32_to_rank(
@@ -176,6 +210,18 @@ impl Mbarrier {
 
     /// Spins until this CTA mbarrier completes phase `parity` (`mbarrier.try_wait.parity.shared::cta.b64`).
     pub fn wait_parity(&self, kb: &mut KernelBuilder, parity: u32) {
+        let lbl = kb.fresh_label("MBWAIT");
+        let p_ok = kb.alloc_p();
+        let op = self.operand();
+        kb.emit_label(&lbl);
+        kb.emit_raw(format!(
+            "mbarrier.try_wait.parity.shared::cta.b64 {p_ok}, [{op}], {parity};"
+        ));
+        kb.emit_raw(format!("@!{p_ok} bra {lbl};"));
+    }
+
+    /// Spins until this CTA mbarrier completes the dynamic phase held in `parity` (`mbarrier.try_wait.parity.shared::cta.b64`).
+    pub fn wait_parity_reg(&self, kb: &mut KernelBuilder, parity: Reg32) {
         let lbl = kb.fresh_label("MBWAIT");
         let p_ok = kb.alloc_p();
         let op = self.operand();
@@ -216,6 +262,37 @@ impl TensorMapHandle {
         let mbar_op = mbar.operand();
         kb.emit_raw(format!(
             "cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{dst_smem}], [{}, {{{coord_list}}}], [{mbar_op}];",
+            self.reg()
+        ));
+        Ok(())
+    }
+
+    /// Emits a Hopper cluster-multicast TMA global-to-shared tile load
+    /// (`cp.async.bulk.tensor.{rank}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster`)
+    /// broadcasting into the CTAs selected by `cta_mask` and completing bytes on `mbar`.
+    ///
+    /// Fails closed without emitting PTX if `coords.len()` is outside `1..=5` or `cta_mask == 0`.
+    pub fn load_g2s_multicast(
+        &self,
+        kb: &mut KernelBuilder,
+        dst_smem: Reg32,
+        coords: &[Reg32],
+        mbar: &Mbarrier,
+        cta_mask: u16,
+    ) -> Result<(), &'static str> {
+        let rank = coords.len();
+        if !(1..=5).contains(&rank) {
+            return Err("TMA multicast tensor load rank must be in 1..=5");
+        }
+        if cta_mask == 0 {
+            return Err("TMA multicast cta_mask must be non-zero");
+        }
+        let coord_list = format_tma_coords(coords);
+        let mbar_op = mbar.operand();
+        let h_mask = kb.alloc_h();
+        kb.emit_raw(format!("mov.b16 {h_mask}, {cta_mask};"));
+        kb.emit_raw(format!(
+            "cp.async.bulk.tensor.{rank}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster [{dst_smem}], [{}, {{{coord_list}}}], [{mbar_op}], {h_mask};",
             self.reg()
         ));
         Ok(())
@@ -309,6 +386,24 @@ impl MmaAcc {
         let d = self.regs;
         kb.emit_raw(format!(
             "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}};",
+            d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b[0], b[1], d[0], d[1], d[2], d[3]
+        ));
+    }
+
+    /// Accumulates unscaled FP8 `m16n8k32` MMA (`e4m3`/`e5m2` operands, `f32` accumulation).
+    pub fn mma_fp8(
+        &mut self,
+        kb: &mut KernelBuilder,
+        a: [Reg32; 4],
+        b: [Reg32; 2],
+        a_is_e5m2: bool,
+        b_is_e5m2: bool,
+    ) {
+        let d = self.regs;
+        let a_ty = if a_is_e5m2 { "e5m2" } else { "e4m3" };
+        let b_ty = if b_is_e5m2 { "e5m2" } else { "e4m3" };
+        kb.emit_raw(format!(
+            "mma.sync.aligned.m16n8k32.row.col.f32.{a_ty}.{b_ty}.f32 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}};",
             d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b[0], b[1], d[0], d[1], d[2], d[3]
         ));
     }

@@ -20,7 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
-use verikernel_core::ir::{ArithObligation, CmpOp, LinearCmp, LinearExpr, SwizzleKind, VarScope};
+use verikernel_core::ir::{
+    ArithObligation, CmpOp, LinearCmp, LinearExpr, LinearTerm, SwizzleKind, VarScope,
+};
 
 /// SMT solver backend selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -661,7 +663,7 @@ pub(crate) fn fmt_linear_expr(e: &LinearExpr, thread_suffix: &str) -> String {
         parts.push(fmt_int(e.constant));
     }
     for t in &e.terms {
-        let sfx = if t.scope == VarScope::ThreadLocal {
+        let sfx = if t.scope != VarScope::CtaUniform {
             thread_suffix
         } else {
             ""
@@ -822,16 +824,165 @@ pub(super) fn build_xor_swizzle_decomp(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BitAtom {
+    Zero,
+    One,
+    Var(u32, VarScope),
+}
+
+fn fmt_var_opt(vid: u32, scope: VarScope, suffix: &str, cloned: Option<&BTreeSet<u32>>) -> String {
+    let use_sfx = match cloned {
+        Some(set) => set.contains(&vid),
+        None => scope != VarScope::CtaUniform,
+    };
+    if use_sfx {
+        format!("v_{vid}{suffix}")
+    } else {
+        format!("v_{vid}")
+    }
+}
+
+pub(super) fn extract_mixed_radix_bits(
+    e: &LinearExpr,
+    unit: i64,
+    bits: u32,
+    require_nonneg_q: bool,
+    vars: &VarTable,
+) -> Option<(LinearExpr, Vec<BitAtom>, i64)> {
+    let period = unit.checked_shl(bits)?;
+    let q_const = e.constant.div_euclid(period);
+    let rem_const = e.constant.rem_euclid(period);
+    let const_digits = rem_const.div_euclid(unit);
+    let sub_rem = rem_const.rem_euclid(unit);
+
+    let mut slots: Vec<Option<(u32, VarScope)>> = vec![None; bits as usize];
+    let mut q_terms = Vec::new();
+    for t in &e.terms {
+        if t.coeff.rem_euclid(period) == 0 {
+            q_terms.push(LinearTerm {
+                coeff: t.coeff.div_euclid(period),
+                var_id: t.var_id,
+                scope: t.scope,
+            });
+            continue;
+        }
+        if t.coeff <= 0 || vars.var_bounds(t.var_id) != Some((0, 1)) {
+            return None;
+        }
+        let mut matched_bit: Option<usize> = None;
+        for b in 0..bits {
+            if t.coeff == (unit << b) {
+                matched_bit = Some(b as usize);
+                break;
+            }
+        }
+        let b = matched_bit?;
+        if ((const_digits >> b) & 1) != 0 || slots[b].is_some() {
+            return None;
+        }
+        slots[b] = Some((t.var_id, t.scope));
+    }
+    let q_expr = LinearExpr {
+        terms: q_terms,
+        constant: q_const,
+    };
+    if require_nonneg_q && !vars.expr_is_provably_nonneg(&q_expr) {
+        return None;
+    }
+    let mut atoms = Vec::with_capacity(bits as usize);
+    for (b, slot) in slots.into_iter().enumerate() {
+        let atom = match slot {
+            Some((vid, scope)) => BitAtom::Var(vid, scope),
+            None => {
+                if ((const_digits >> b) & 1) != 0 {
+                    BitAtom::One
+                } else {
+                    BitAtom::Zero
+                }
+            }
+        };
+        atoms.push(atom);
+    }
+    Some((q_expr, atoms, sub_rem))
+}
+
+fn try_closed_form_xor_swizzle_expr(
+    byte_offset: &LinearExpr,
+    swizzle: SwizzleKind,
+    swizzle_row: &Option<LinearExpr>,
+    vars: &VarTable,
+    suffix: &str,
+    cloned: Option<&BTreeSet<u32>>,
+) -> Option<String> {
+    let bits = xor_swizzle_bits(swizzle)?;
+    let row_e = swizzle_row.as_ref()?;
+    if !vars.expr_is_provably_nonneg(byte_offset) {
+        return None;
+    }
+    let period = 16i64 << bits;
+    let (q_expr, c_atoms, sub_rem) = extract_mixed_radix_bits(byte_offset, 16, bits, true, vars)?;
+    let (_, r_atoms, _) = extract_mixed_radix_bits(row_e, 1, bits, false, vars)?;
+
+    let mut parts = Vec::with_capacity(bits as usize + 2);
+    if q_expr.constant != 0 || !q_expr.terms.is_empty() {
+        parts.push(format!(
+            "(* {period} {})",
+            fmt_linear_expr_opt(&q_expr, suffix, cloned)
+        ));
+    }
+    for b in 0..(bits as usize) {
+        let byte_w = 16i64 << b;
+        match (c_atoms[b], r_atoms[b]) {
+            (BitAtom::Zero, BitAtom::Zero) | (BitAtom::One, BitAtom::One) => {}
+            (BitAtom::Zero, BitAtom::One) | (BitAtom::One, BitAtom::Zero) => {
+                parts.push(fmt_int(byte_w));
+            }
+            (BitAtom::Zero, BitAtom::Var(v, s)) | (BitAtom::Var(v, s), BitAtom::Zero) => {
+                parts.push(format!(
+                    "(* {byte_w} {})",
+                    fmt_var_opt(v, s, suffix, cloned)
+                ));
+            }
+            (BitAtom::One, BitAtom::Var(v, s)) | (BitAtom::Var(v, s), BitAtom::One) => {
+                parts.push(format!(
+                    "(* {byte_w} (- 1 {}))",
+                    fmt_var_opt(v, s, suffix, cloned)
+                ));
+            }
+            (BitAtom::Var(u, _), BitAtom::Var(v, _)) if u == v => {}
+            (BitAtom::Var(u, su), BitAtom::Var(v, sv)) => {
+                parts.push(format!(
+                    "(* {byte_w} (ite (= {} {}) 0 1))",
+                    fmt_var_opt(u, su, suffix, cloned),
+                    fmt_var_opt(v, sv, suffix, cloned)
+                ));
+            }
+        }
+    }
+    if sub_rem != 0 {
+        parts.push(fmt_int(sub_rem));
+    }
+    Some(join_sum(parts))
+}
+
 /// Emits exact pure-`QF_LIA` physical shared-memory byte offset for `base ^ ((row & mask) << 4)`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_physical_smem_byte_expr(
     out: &mut String,
     tag: &str,
     byte_offset: &LinearExpr,
     swizzle: SwizzleKind,
     swizzle_row: &Option<LinearExpr>,
+    vars: &VarTable,
     suffix: &str,
     cloned: Option<&BTreeSet<u32>>,
 ) -> String {
+    if let Some(closed) =
+        try_closed_form_xor_swizzle_expr(byte_offset, swizzle, swizzle_row, vars, suffix, cloned)
+    {
+        return closed;
+    }
     let base_str = fmt_linear_expr_opt(byte_offset, suffix, cloned);
     let row_str = swizzle_row
         .as_ref()

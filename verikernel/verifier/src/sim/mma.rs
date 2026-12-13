@@ -5,10 +5,10 @@
 //! block scales, alignment shifts, wide fixed-point sums, and final rounding are computed
 //! solely in exact integer arithmetic.
 
-use crate::hw_numerics::{FinalRoundMode, Sm120BfmaConfig};
+use crate::hw_numerics::{FinalRoundMode, Sm90TensorCoreConfig, Sm120BfmaConfig};
 
-/// Raw bit-level input operands for a single output element `(r, n)` of an `sm_120`/`sm_120a`
-/// `mma.sync` dot product.
+/// Raw bit-level input operands for a single output element `(r, n)` of a Tensor Core
+/// `mma.sync` or `wgmma.mma_async` dot product.
 #[derive(Clone, Copy, Debug)]
 pub enum MmaDotInput<'a> {
     Bf16 {
@@ -18,6 +18,12 @@ pub enum MmaDotInput<'a> {
     F16 {
         a: &'a [u16; 16],
         b: &'a [u16; 16],
+    },
+    Fp8 {
+        a: &'a [u8; 32],
+        b: &'a [u8; 32],
+        a_is_e5m2: bool,
+        b_is_e5m2: bool,
     },
     MxFp8 {
         a: &'a [u8; 32],
@@ -225,6 +231,37 @@ fn decode_e4m3(byte: u8, input_subnormals: bool) -> DecodedFloat {
         neg,
         mant: 8 | frac,
         lsb_exp: nom_exp - 3,
+        nom_exp,
+    }
+}
+
+fn decode_e5m2(byte: u8, input_subnormals: bool) -> DecodedFloat {
+    let neg = (byte >> 7) != 0;
+    let exp = i32::from((byte >> 2) & 0x1f);
+    let frac = u64::from(byte & 0x03);
+    if exp == 0x1f {
+        return if frac != 0 {
+            DecodedFloat::Nan
+        } else {
+            DecodedFloat::Inf { neg }
+        };
+    }
+    if exp == 0 {
+        if frac == 0 || !input_subnormals {
+            return DecodedFloat::Zero { neg };
+        }
+        return DecodedFloat::Finite {
+            neg,
+            mant: frac,
+            lsb_exp: -16,
+            nom_exp: -14,
+        };
+    }
+    let nom_exp = exp - 15;
+    DecodedFloat::Finite {
+        neg,
+        mant: 4 | frac,
+        lsb_exp: nom_exp - 2,
         nom_exp,
     }
 }
@@ -587,6 +624,27 @@ pub fn eval_sm120_mma_dot(
                 push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
             }
         }
+        MmaDotInput::Fp8 {
+            a,
+            b,
+            a_is_e5m2,
+            b_is_e5m2,
+        } => {
+            terms.reserve(32);
+            for k in 0..32 {
+                let da = if a_is_e5m2 {
+                    decode_e5m2(a[k], cfg.input_subnormals)
+                } else {
+                    decode_e4m3(a[k], cfg.input_subnormals)
+                };
+                let db = if b_is_e5m2 {
+                    decode_e5m2(b[k], cfg.input_subnormals)
+                } else {
+                    decode_e4m3(b[k], cfg.input_subnormals)
+                };
+                push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
+            }
+        }
         MmaDotInput::MxFp8 { a, b, sfa, sfb } => {
             if sfa == 0xff || sfb == 0xff {
                 return canonical_nan(out_is_f16, cfg.canonical_nan_bits);
@@ -662,6 +720,176 @@ pub fn eval_sm120_mma_dot(
         &mut flags,
         cfg,
     )
+}
+
+/// Evaluates one scalar dot-accumulate element `D[r, n] = A[r, :] · B[n, :] + C[r, n]`
+/// under the Hopper (`sm_90`/`sm_90a`) Tensor Core model `cfg` using pure integer
+/// fixed-point arithmetic aligned to `cfg.acc_frac_bits` fractional bits (zero host FPU).
+#[must_use]
+pub fn eval_sm90_mma_dot(
+    input: MmaDotInput<'_>,
+    c_f32_bits: u32,
+    out_is_f16: bool,
+    cfg: &Sm90TensorCoreConfig,
+) -> u32 {
+    let mut flags = SpecialFlags::new();
+    let mut terms: Vec<FiniteTerm> = Vec::new();
+    match input {
+        MmaDotInput::Bf16 { a, b } => {
+            terms.reserve(16);
+            for k in 0..16 {
+                let da = decode_bf16(a[k], cfg.input_subnormals);
+                let db = decode_bf16(b[k], cfg.input_subnormals);
+                push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
+            }
+        }
+        MmaDotInput::F16 { a, b } => {
+            terms.reserve(16);
+            for k in 0..16 {
+                let da = decode_f16(a[k], cfg.input_subnormals);
+                let db = decode_f16(b[k], cfg.input_subnormals);
+                push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
+            }
+        }
+        MmaDotInput::Fp8 {
+            a,
+            b,
+            a_is_e5m2,
+            b_is_e5m2,
+        } => {
+            terms.reserve(32);
+            for k in 0..32 {
+                let da = if a_is_e5m2 {
+                    decode_e5m2(a[k], cfg.input_subnormals)
+                } else {
+                    decode_e4m3(a[k], cfg.input_subnormals)
+                };
+                let db = if b_is_e5m2 {
+                    decode_e5m2(b[k], cfg.input_subnormals)
+                } else {
+                    decode_e4m3(b[k], cfg.input_subnormals)
+                };
+                push_product(da, db, cfg.unnormalized_products, &mut flags, &mut terms);
+            }
+        }
+        MmaDotInput::MxFp8 { .. } | MmaDotInput::NvFp4 { .. } => {
+            return canonical_nan(out_is_f16, cfg.canonical_nan_bits);
+        }
+    }
+
+    let c_dec = decode_f32(c_f32_bits, cfg.input_subnormals);
+    match c_dec {
+        DecodedFloat::Nan => flags.nan = true,
+        DecodedFloat::Inf { neg } => flags.note_inf(neg),
+        DecodedFloat::Zero { .. } | DecodedFloat::Finite { .. } => {}
+    }
+    if let Some(special) = flags.resolve_special(out_is_f16, cfg.canonical_nan_bits) {
+        return special;
+    }
+
+    if terms.is_empty() {
+        return match c_dec {
+            DecodedFloat::Zero { .. } => 0,
+            DecodedFloat::Finite {
+                neg, mant, lsb_exp, ..
+            } => {
+                if out_is_f16 {
+                    u32::from(round_raw_to_f16(
+                        neg,
+                        u128::from(mant),
+                        lsb_exp,
+                        cfg.final_round,
+                        cfg.output_subnormals,
+                    ))
+                } else {
+                    round_raw_to_f32(
+                        neg,
+                        u128::from(mant),
+                        lsb_exp,
+                        cfg.final_round,
+                        cfg.output_subnormals,
+                    )
+                }
+            }
+            DecodedFloat::Inf { .. } | DecodedFloat::Nan => flags
+                .resolve_special(out_is_f16, cfg.canonical_nan_bits)
+                .unwrap_or_else(|| canonical_nan(out_is_f16, cfg.canonical_nan_bits)),
+        };
+    }
+
+    let c_term = match c_dec {
+        DecodedFloat::Finite {
+            neg,
+            mant,
+            lsb_exp,
+            nom_exp,
+        } => Some(FiniteTerm {
+            neg,
+            mant: u128::from(mant),
+            lsb_exp,
+            nom_exp,
+        }),
+        DecodedFloat::Zero { .. } | DecodedFloat::Inf { .. } | DecodedFloat::Nan => None,
+    };
+
+    let mut e_max: Option<i32> = None;
+    for t in &terms {
+        e_max = Some(e_max.map_or(t.nom_exp, |cur| cur.max(t.nom_exp)));
+    }
+    if let Some(c) = c_term {
+        e_max = Some(e_max.map_or(c.nom_exp, |cur| cur.max(c.nom_exp)));
+    }
+    let Some(e_max) = e_max.map(|e| e.max(cfg.min_exp_limit)) else {
+        return 0;
+    };
+    let lsb_exp = e_max - (cfg.acc_frac_bits as i32);
+    let align_term = |t: FiniteTerm| -> i128 {
+        let diff = t.lsb_exp - lsb_exp;
+        let mag = if diff >= 0 {
+            let sh = diff as u32;
+            if sh >= 126 {
+                1u128 << 125
+            } else {
+                t.mant << sh
+            }
+        } else {
+            let sh = (-diff) as u32;
+            if sh >= 128 {
+                u128::from(cfg.alignment_sticky_bit && t.mant != 0)
+            } else {
+                let mut shifted = t.mant >> sh;
+                if cfg.alignment_sticky_bit && (t.mant & ((1u128 << sh) - 1)) != 0 {
+                    shifted |= 1;
+                }
+                shifted
+            }
+        };
+        if t.neg { -(mag as i128) } else { mag as i128 }
+    };
+
+    let mut total: i128 = 0;
+    if let Some(c) = c_term {
+        total += align_term(c);
+    }
+    for &t in &terms {
+        total += align_term(t);
+    }
+    let (neg, mag) = if total == 0 {
+        (false, 0u128)
+    } else {
+        (total < 0, total.unsigned_abs())
+    };
+    if out_is_f16 {
+        u32::from(round_raw_to_f16(
+            neg,
+            mag,
+            lsb_exp,
+            cfg.final_round,
+            cfg.output_subnormals,
+        ))
+    } else {
+        round_raw_to_f32(neg, mag, lsb_exp, cfg.final_round, cfg.output_subnormals)
+    }
 }
 
 #[cfg(test)]

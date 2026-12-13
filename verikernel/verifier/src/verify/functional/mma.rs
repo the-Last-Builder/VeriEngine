@@ -5,11 +5,11 @@ use super::expr::{
     ExprReduceKind, IdxExpr, IdxGuard, ScalarConst, TensorExpr, expr_add, expr_mul, idx_atomic_var,
 };
 use crate::ptx::VarTable;
-use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst};
-use crate::ptx::lower::{CpAsyncSiteMeta, SharedSiteMeta};
+use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst, WgmmaDescriptor};
+use crate::ptx::lower::{CpAsyncSiteMeta, SharedSiteMeta, WgmmaSiteMeta};
 use crate::spec::{BlockQuantFormat, OpSpec, ParamSpec, SpecDType};
 use std::collections::BTreeMap;
-use verikernel_core::ir::{CmpOp, MmaKind, SwizzleKind};
+use verikernel_core::ir::{CmpOp, MmaKind, SwizzleKind, WgmmaInputKind};
 
 /// Unified 2D shared-memory tile staged by `cp.async` or `st.shared` for `ldmatrix` consumption.
 ///
@@ -857,7 +857,7 @@ pub(super) fn eval_mma(
     let quant_fmt = match desc.kind {
         MmaKind::M16N8K64NvFp4 => Some(BlockQuantFormat::Nvfp4Ue4m3B16),
         MmaKind::M16N8K32MxFp8 => Some(BlockQuantFormat::Mxfp8Ue8m0B32),
-        MmaKind::M16N8K16Bf16 | MmaKind::M16N8K16F16 => None,
+        MmaKind::M16N8K16Bf16 | MmaKind::M16N8K16F16 | MmaKind::M16N8K32Fp8 { .. } => None,
     };
 
     let (Some(gid), Some(b1), Some(b0)) = (
@@ -869,9 +869,9 @@ pub(super) fn eval_mma(
     };
     let tid4 = b1.scale(2).add(&b0);
 
-    let (expected_elem_bytes, col_stride_tid4, col_half_step, k_tile_units) = match quant_fmt {
-        None => (2u32, 2i64, 8i64, 16i64),
-        Some(BlockQuantFormat::Nvfp4Ue4m3B16) | Some(BlockQuantFormat::Mxfp8Ue8m0B32) => {
+    let (expected_elem_bytes, col_stride_tid4, col_half_step, k_tile_units) = match desc.kind {
+        MmaKind::M16N8K16Bf16 | MmaKind::M16N8K16F16 => (2u32, 2i64, 8i64, 16i64),
+        MmaKind::M16N8K32Fp8 { .. } | MmaKind::M16N8K32MxFp8 | MmaKind::M16N8K64NvFp4 => {
             (1u32, 4i64, 16i64, 32i64)
         }
     };
@@ -979,23 +979,40 @@ pub(super) fn eval_mma(
         }
         Some((sfa_buf.clone(), sfb_buf.clone(), fmt, group_size))
     } else {
-        let expected_float_dt = match desc.kind {
-            MmaKind::M16N8K16Bf16 => SpecDType::Bf16,
-            MmaKind::M16N8K16F16 => SpecDType::F16,
+        let (expected_a_dt, expected_b_dt) = match desc.kind {
+            MmaKind::M16N8K16Bf16 => (SpecDType::Bf16, SpecDType::Bf16),
+            MmaKind::M16N8K16F16 => (SpecDType::F16, SpecDType::F16),
+            MmaKind::M16N8K32Fp8 {
+                a_is_e5m2,
+                b_is_e5m2,
+            } => (
+                if a_is_e5m2 {
+                    SpecDType::E5m2
+                } else {
+                    SpecDType::E4m3
+                },
+                if b_is_e5m2 {
+                    SpecDType::E5m2
+                } else {
+                    SpecDType::E4m3
+                },
+            ),
             MmaKind::M16N8K64NvFp4 | MmaKind::M16N8K32MxFp8 => {
                 return Err("unexpected block-scaled mma variant".to_string());
             }
         };
-        if a_dtype != expected_float_dt || b_dtype != expected_float_dt {
+        if a_dtype != expected_a_dt || b_dtype != expected_b_dt {
             return Err("mma A/B buffer dtype disagrees with instruction".to_string());
         }
         None
     };
 
-    let (k_lo, k_tile_elems) = match quant_fmt {
-        Some(BlockQuantFormat::Nvfp4Ue4m3B16) => (a_side.k_base_units.scale(2), 64i64),
-        Some(BlockQuantFormat::Mxfp8Ue8m0B32) => (a_side.k_base_units.clone(), 32i64),
-        None => (a_side.k_base_units.clone(), 16i64),
+    let (k_lo, k_tile_elems) = match desc.kind {
+        MmaKind::M16N8K64NvFp4 => (a_side.k_base_units.scale(2), 64i64),
+        MmaKind::M16N8K32MxFp8 | MmaKind::M16N8K32Fp8 { .. } => {
+            (a_side.k_base_units.clone(), 32i64)
+        }
+        MmaKind::M16N8K16Bf16 | MmaKind::M16N8K16F16 => (a_side.k_base_units.clone(), 16i64),
     };
     let k_hi = k_lo.add(&IdxExpr::constant(k_tile_elems));
     let k_var = IdxExpr::bound(k_bound_id);
@@ -1086,6 +1103,319 @@ pub(super) fn eval_mma(
         };
     }
 
+    Ok(out)
+}
+
+struct ResolvedGmmaTile {
+    buf: String,
+    mn_origin: IdxExpr,
+    k_origin: IdxExpr,
+    transposed: bool,
+    row_bound_lt: Option<IdxExpr>,
+    col_bound_lt: Option<IdxExpr>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_gmma_smem_tile(
+    src: LdmatrixSource<'_>,
+    desc_off: &IdxExpr,
+    sbo_bytes: u32,
+    swizzle: SwizzleKind,
+    is_mn_major: bool,
+    expected_dt: SpecDType,
+    vars: &VarTable,
+    spec: &OpSpec,
+) -> Result<ResolvedGmmaTile, String> {
+    let eb = expected_dt.elem_bytes();
+    let row_bytes = if sbo_bytes > 0 {
+        i64::from(sbo_bytes / 8)
+    } else {
+        32
+    };
+    let (buf, outer_origin, inner_origin, smem_base, tile_row_bytes, tile_sw, synced, rb_lt, cb_lt) =
+        match src {
+            LdmatrixSource::TmaTile {
+                buf,
+                coords,
+                box_dims,
+                elem_bytes,
+                smem_base,
+                swizzle: t_sw,
+                synced,
+            } => {
+                if !synced {
+                    return Err("wgmma reads unsynced TMA tile".to_string());
+                }
+                if elem_bytes != eb || coords.len() != 2 || box_dims.len() != 2 {
+                    return Err("wgmma TMA tile dtype/rank mismatch".to_string());
+                }
+                (
+                    buf.to_string(),
+                    coords[1].normalize_atomic(vars),
+                    coords[0].normalize_atomic(vars),
+                    smem_base.normalize_atomic(vars),
+                    i64::from(box_dims[0]) * i64::from(elem_bytes),
+                    t_sw,
+                    synced,
+                    None,
+                    None,
+                )
+            }
+            LdmatrixSource::SmemTile2D(tile) => {
+                if !tile.synced || !tile.is_complete() {
+                    return Err("wgmma reads unsynced or partial SmemTile2D".to_string());
+                }
+                if tile.elem_bytes != eb || tile.smem_row_stride_bytes <= 0 {
+                    return Err("wgmma SmemTile2D dtype/stride mismatch".to_string());
+                }
+                (
+                    tile.buf.clone(),
+                    tile.row_origin.normalize_atomic(vars),
+                    tile.col_origin.normalize_atomic(vars),
+                    tile.smem_base.normalize_atomic(vars),
+                    tile.smem_row_stride_bytes,
+                    tile.swizzle,
+                    tile.synced,
+                    tile.row_bound_lt.clone(),
+                    tile.col_bound_lt.clone(),
+                )
+            }
+        };
+    let _ = synced;
+    if spec_buf_dtype(&buf, spec) != Some(expected_dt) {
+        return Err(format!("wgmma buffer `{buf}` dtype mismatch"));
+    }
+    if tile_sw != swizzle {
+        return Err("wgmma descriptor swizzle disagrees with staged SMEM tile".to_string());
+    }
+    if tile_row_bytes != row_bytes {
+        return Err("wgmma descriptor SBO row stride disagrees with staged SMEM tile".to_string());
+    }
+    let rel = desc_off.normalize_atomic(vars).sub(&smem_base);
+    let Some(rel_c) = rel.as_const() else {
+        return Err(
+            "wgmma descriptor relative offset inside tile must be static constant".to_string(),
+        );
+    };
+    if rel_c < 0 || rel_c % i64::from(eb) != 0 {
+        return Err("wgmma descriptor offset is negative or misaligned".to_string());
+    }
+    let d_outer = rel_c / row_bytes;
+    let d_inner = (rel_c % row_bytes) / i64::from(eb);
+    let out_o = outer_origin.add(&IdxExpr::constant(d_outer));
+    let inn_o = inner_origin.add(&IdxExpr::constant(d_inner));
+    if is_mn_major {
+        Ok(ResolvedGmmaTile {
+            buf,
+            mn_origin: inn_o,
+            k_origin: out_o,
+            transposed: true,
+            row_bound_lt: rb_lt,
+            col_bound_lt: cb_lt,
+        })
+    } else {
+        Ok(ResolvedGmmaTile {
+            buf,
+            mn_origin: out_o,
+            k_origin: inn_o,
+            transposed: false,
+            row_bound_lt: rb_lt,
+            col_bound_lt: cb_lt,
+        })
+    }
+}
+
+/// Evaluates Hopper `wgmma.mma_async.sync.aligned.m64nNk{16,32}` symbolically into per-register
+/// `TensorExpr` accumulators across the 4-warp warpgroup.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_wgmma(
+    inst: &PtxInst,
+    site: &WgmmaSiteMeta,
+    a_src: Option<LdmatrixSource<'_>>,
+    a_off: Option<&IdxExpr>,
+    b_src: LdmatrixSource<'_>,
+    b_off: &IdxExpr,
+    vars: &VarTable,
+    spec: &OpSpec,
+    k_bound_id: u32,
+    eval_op: impl Fn(&Operand) -> MmaOperandView,
+) -> Result<Vec<TensorExpr>, String> {
+    let desc = WgmmaDescriptor::parse(inst)?;
+    if desc.d_dtype != verikernel_core::ir::DType::F32 {
+        return Err("functional wgmma lifting currently supports f32 accumulators".to_string());
+    }
+    let Some(Operand::Tuple(d_items)) = inst.operands.first() else {
+        return Err("wgmma missing destination accumulator tuple".to_string());
+    };
+    let num_n8 = (desc.kind.n_dim / 8) as usize;
+    if d_items.len() != 4 * num_n8 {
+        return Err("wgmma destination tuple length disagrees with m64nN shape".to_string());
+    }
+    let (Some(wg_warp), Some(gid), Some(b1), Some(b0)) = (
+        idx_atomic_var(vars, "wg_warp"),
+        idx_atomic_var(vars, "lane_group"),
+        idx_atomic_var(vars, "lane_bit1"),
+        idx_atomic_var(vars, "lane_bit0"),
+    ) else {
+        return Err("missing warpgroup/lane coordinate basis for wgmma".to_string());
+    };
+    let tid4 = b1.scale(2).add(&b0);
+
+    let (exp_a_dt, exp_b_dt, k_elems) = match desc.kind.input {
+        WgmmaInputKind::Bf16 => (SpecDType::Bf16, SpecDType::Bf16, 16i64),
+        WgmmaInputKind::F16 => (SpecDType::F16, SpecDType::F16, 16i64),
+        WgmmaInputKind::Fp8 {
+            a_is_e5m2,
+            b_is_e5m2,
+        } => (
+            if a_is_e5m2 {
+                SpecDType::E5m2
+            } else {
+                SpecDType::E4m3
+            },
+            if b_is_e5m2 {
+                SpecDType::E5m2
+            } else {
+                SpecDType::E4m3
+            },
+            32i64,
+        ),
+    };
+
+    let b_tile = resolve_gmma_smem_tile(
+        b_src,
+        b_off,
+        site.b_sbo_bytes,
+        site.b_swizzle,
+        site.trans_b,
+        exp_b_dt,
+        vars,
+        spec,
+    )?;
+
+    let (a_buf, a_m_base, a_k_base, a_transposed, a_rb, a_cb) = if desc.a_in_regs {
+        let Some(Operand::Tuple(a_items)) = inst.operands.get(1) else {
+            return Err("RS wgmma missing A register tuple".to_string());
+        };
+        let a_views: Vec<MmaOperandView> = a_items.iter().map(&eval_op).collect();
+        let (col_stride_tid4, col_half_step, k_units) = if k_elems == 32 {
+            (4i64, 16i64, 32i64)
+        } else {
+            (2i64, 8i64, 16i64)
+        };
+        let a_side = verify_mma_a_side(
+            &a_views,
+            None,
+            &gid,
+            &tid4,
+            col_stride_tid4,
+            col_half_step,
+            k_units,
+            vars,
+        )?;
+        if spec_buf_dtype(&a_side.buf, spec) != Some(exp_a_dt) {
+            return Err("RS wgmma A buffer dtype disagrees with instruction".to_string());
+        }
+        (
+            a_side.buf,
+            a_side.origin,
+            a_side.k_base_units,
+            false,
+            a_side.row_bound_lt,
+            a_side.col_bound_lt,
+        )
+    } else {
+        let a_t = resolve_gmma_smem_tile(
+            a_src.ok_or_else(|| "SS wgmma missing staged SMEM tile for A".to_string())?,
+            a_off.ok_or_else(|| "SS wgmma missing A byte offset".to_string())?,
+            site.a_sbo_bytes,
+            site.a_swizzle,
+            site.trans_a,
+            exp_a_dt,
+            vars,
+            spec,
+        )?;
+        (
+            a_t.buf,
+            a_t.mn_origin.add(&wg_warp.scale(16)),
+            a_t.k_origin,
+            a_t.transposed,
+            a_t.row_bound_lt,
+            a_t.col_bound_lt,
+        )
+    };
+
+    if a_k_base.normalize_atomic(vars) != b_tile.k_origin.normalize_atomic(vars) {
+        return Err("wgmma A and B K-tile origins disagree".to_string());
+    }
+    let scale_d_zero = matches!(inst.operands.get(3), Some(Operand::ImmInt(0)));
+    let neg_prod = (matches!(inst.operands.get(4), Some(Operand::ImmInt(v)) if *v < 0))
+        ^ (matches!(inst.operands.get(5), Some(Operand::ImmInt(v)) if *v < 0));
+    let k_lo = a_k_base;
+    let k_hi = k_lo.add(&IdxExpr::constant(k_elems));
+    let k_var = IdxExpr::bound(k_bound_id);
+
+    let d_views: Vec<MmaOperandView> = d_items.iter().map(&eval_op).collect();
+    let mut out = Vec::with_capacity(d_items.len());
+    for (slot, d_view) in d_views.iter().enumerate() {
+        let nb = (slot / 4) as i64;
+        let sub = slot % 4;
+        let r_slot = a_m_base
+            .add(&gid)
+            .add(&IdxExpr::constant(if sub >= 2 { 8 } else { 0 }));
+        let c_slot = b_tile
+            .mn_origin
+            .add(&IdxExpr::constant(nb * 8))
+            .add(&tid4.scale(2))
+            .add(&IdxExpr::constant((sub % 2) as i64));
+        let (a_r, a_c) = if a_transposed {
+            (k_var.clone(), r_slot.clone())
+        } else {
+            (r_slot.clone(), k_var.clone())
+        };
+        let a_raw = TensorExpr::Load {
+            buf: a_buf.clone(),
+            coords: vec![a_r.clone(), a_c.clone()],
+        };
+        let a_w = wrap_with_bounds(a_raw, &a_r, &a_c, &a_rb, &a_cb);
+        let (b_r, b_c) = if b_tile.transposed {
+            (k_var.clone(), c_slot.clone())
+        } else {
+            (c_slot.clone(), k_var.clone())
+        };
+        let b_raw = TensorExpr::Load {
+            buf: b_tile.buf.clone(),
+            coords: vec![b_r.clone(), b_c.clone()],
+        };
+        let b_w = wrap_with_bounds(
+            b_raw,
+            &b_r,
+            &b_c,
+            &b_tile.row_bound_lt,
+            &b_tile.col_bound_lt,
+        );
+        let mut prod = expr_mul(a_w, b_w);
+        if neg_prod {
+            prod = TensorExpr::Unary {
+                op: super::expr::UnaryMathOp::Neg,
+                arg: Box::new(prod),
+            };
+        }
+        let tile_sum = TensorExpr::Reduce {
+            kind: ExprReduceKind::Sum,
+            bound_id: k_bound_id,
+            lo: k_lo.clone(),
+            hi: k_hi.clone(),
+            step: 1,
+            body: Box::new(prod),
+        };
+        let acc = if scale_d_zero || matches!(&d_view.expr, TensorExpr::Const(sc) if sc.is_zero()) {
+            tile_sum
+        } else {
+            expr_add(d_view.expr.clone(), tile_sum)
+        };
+        out.push(acc);
+    }
     Ok(out)
 }
 

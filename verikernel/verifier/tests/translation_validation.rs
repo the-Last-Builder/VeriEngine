@@ -520,6 +520,27 @@ fn synthesize_launch(
                                         _ => E4M3_POOL[rng.next_usize(E4M3_POOL.len())],
                                     };
                                 }
+                                SpecDType::E5m2 => {
+                                    let neg_pool = [0xb4u8, 0xb8, 0xbc, 0xc0];
+                                    let pos_pool = [0x00u8, 0x34, 0x38, 0x3c, 0x40, 0xb8, 0xbc];
+                                    bytes[i] = match mode {
+                                        InputMode::Negative => {
+                                            neg_pool[rng.next_usize(neg_pool.len())]
+                                        }
+                                        InputMode::Cancellation => {
+                                            if i % 2 == 0 {
+                                                0x3c
+                                            } else {
+                                                0xbc
+                                            }
+                                        }
+                                        InputMode::SubnormalAndBoundary => {
+                                            let pool = [0x00u8, 0x01, 0x3c, 0xbc, 0x40, 0xc0];
+                                            pool[i % pool.len()]
+                                        }
+                                        _ => pos_pool[rng.next_usize(pos_pool.len())],
+                                    };
+                                }
                                 SpecDType::Ue4m3 => {
                                     bytes[i] =
                                         if mode == InputMode::SubnormalAndBoundary && i % 4 == 0 {

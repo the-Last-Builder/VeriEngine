@@ -2,11 +2,13 @@
 
 use crate::hw_numerics::FloatRoundMode;
 use std::fmt;
-use verikernel_core::ir::{AtomicOp, CmpOp, DType, MmaKind};
+use verikernel_core::ir::{AtomicOp, CmpOp, DType, MmaKind, WgmmaInputKind, WgmmaKind};
 
 /// Parsed `.target` architecture directive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PtxTarget {
+    Sm90,
+    Sm90a,
     Sm120,
     Sm120a,
     Other(String),
@@ -15,6 +17,8 @@ pub enum PtxTarget {
 impl fmt::Display for PtxTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Sm90 => write!(f, "sm_90"),
+            Self::Sm90a => write!(f, "sm_90a"),
             Self::Sm120 => write!(f, "sm_120"),
             Self::Sm120a => write!(f, "sm_120a"),
             Self::Other(s) => write!(f, "{s}"),
@@ -691,6 +695,7 @@ fn parse_mma_dtype(tok: &str) -> Option<DType> {
         "bf16" => Some(DType::BF16),
         "f32" => Some(DType::F32),
         "e4m3" => Some(DType::E4M3),
+        "e5m2" => Some(DType::E5M2),
         "e2m1" => Some(DType::E2M1),
         "ue4m3" => Some(DType::UE4M3),
         "ue8m0" => Some(DType::UE8M0),
@@ -756,6 +761,15 @@ impl MmaDescriptor {
             && inst.modifiers.get(layout_idx + 6).map(String::as_str) == Some("ue8m0")
         {
             MmaKind::M16N8K32MxFp8
+        } else if inst.has_modifier("m16n8k32")
+            && !inst.has_modifier("block_scale")
+            && matches!(a_dtype, DType::E4M3 | DType::E5M2)
+            && matches!(b_dtype, DType::E4M3 | DType::E5M2)
+        {
+            MmaKind::M16N8K32Fp8 {
+                a_is_e5m2: a_dtype == DType::E5M2,
+                b_is_e5m2: b_dtype == DType::E5M2,
+            }
         } else if inst.has_modifier("m16n8k16")
             && a_dtype == DType::BF16
             && b_dtype == DType::BF16
@@ -770,7 +784,7 @@ impl MmaDescriptor {
             MmaKind::M16N8K16F16
         } else {
             return Err(format!(
-                "unsupported canonical sm_120/sm_120a MMA variant `{}`",
+                "unsupported canonical MMA variant `{}`",
                 inst.full_mnemonic()
             ));
         };
@@ -781,6 +795,89 @@ impl MmaDescriptor {
             a_dtype,
             b_dtype,
             c_dtype,
+        })
+    }
+}
+
+/// Positively parsed canonical Hopper (`sm_90a`) `wgmma.mma_async.sync.aligned` descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WgmmaDescriptor {
+    pub kind: WgmmaKind,
+    pub d_dtype: DType,
+    pub a_dtype: DType,
+    pub b_dtype: DType,
+    pub a_in_regs: bool,
+    pub k_dim: u32,
+}
+
+impl WgmmaDescriptor {
+    /// Strictly parses canonical `wgmma.mma_async.sync.aligned.m64nNk{16,32}.<D>.<A>.<B>`.
+    pub fn parse(inst: &PtxInst) -> Result<Self, String> {
+        if inst.opcode != "wgmma"
+            || !inst.has_modifier("mma_async")
+            || !inst.has_modifier("sync")
+            || !inst.has_modifier("aligned")
+        {
+            return Err(format!(
+                "non-canonical wgmma mnemonic `{}`",
+                inst.full_mnemonic()
+            ));
+        }
+        let Some((shape_idx, n_dim, k_dim)) =
+            inst.modifiers.iter().enumerate().find_map(|(i, m)| {
+                let rest = m.strip_prefix("m64n")?;
+                let (n_str, k_str) = rest.split_once('k')?;
+                let n: u32 = n_str.parse().ok()?;
+                let k: u32 = k_str.parse().ok()?;
+                Some((i, n, k))
+            })
+        else {
+            return Err(format!(
+                "wgmma `{}` missing canonical `m64nNkK` shape modifier",
+                inst.full_mnemonic()
+            ));
+        };
+        let d_tok = inst.modifiers.get(shape_idx + 1).map(String::as_str);
+        let a_tok = inst.modifiers.get(shape_idx + 2).map(String::as_str);
+        let b_tok = inst.modifiers.get(shape_idx + 3).map(String::as_str);
+        let (Some(d_s), Some(a_s), Some(b_s)) = (d_tok, a_tok, b_tok) else {
+            return Err(format!(
+                "wgmma `{}` missing positional `.D.A.B` dtype modifiers",
+                inst.full_mnemonic()
+            ));
+        };
+        let d_dtype =
+            parse_mma_dtype(d_s).ok_or_else(|| format!("unsupported wgmma D dtype `{d_s}`"))?;
+        let a_dtype =
+            parse_mma_dtype(a_s).ok_or_else(|| format!("unsupported wgmma A dtype `{a_s}`"))?;
+        let b_dtype =
+            parse_mma_dtype(b_s).ok_or_else(|| format!("unsupported wgmma B dtype `{b_s}`"))?;
+        let input = match (k_dim, a_dtype, b_dtype) {
+            (16, DType::BF16, DType::BF16) => WgmmaInputKind::Bf16,
+            (16, DType::F16, DType::F16) => WgmmaInputKind::F16,
+            (32, DType::E4M3 | DType::E5M2, DType::E4M3 | DType::E5M2) => WgmmaInputKind::Fp8 {
+                a_is_e5m2: a_dtype == DType::E5M2,
+                b_is_e5m2: b_dtype == DType::E5M2,
+            },
+            _ => {
+                return Err(format!(
+                    "unsupported wgmma shape/dtype combination `{}`",
+                    inst.full_mnemonic()
+                ));
+            }
+        };
+        let kind = WgmmaKind { n_dim, input };
+        if !kind.is_valid_shape() {
+            return Err(format!("unsupported wgmma N dimension `{n_dim}`"));
+        }
+        let a_in_regs = matches!(inst.operands.get(1), Some(Operand::Tuple(_)));
+        Ok(Self {
+            kind,
+            d_dtype,
+            a_dtype,
+            b_dtype,
+            a_in_regs,
+            k_dim,
         })
     }
 }

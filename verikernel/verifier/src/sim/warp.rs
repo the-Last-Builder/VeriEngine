@@ -4,12 +4,13 @@
 use super::alu::{EvalCtx, RegState};
 use super::exec::TraceRecorder;
 use super::memory::{
-    SimError, SimErrorKind, SmemState, eval_smem_addr_u32, extract_tuple_regs, req_op, req_reg,
+    SimError, SimErrorKind, SmemState, apply_tma_swizzle, eval_smem_addr_u32, extract_tuple_regs,
+    req_op, req_reg,
 };
-use super::mma::{MmaDotInput, eval_sm120_mma_dot};
-use crate::hw_numerics::{Sm120BfmaConfig, f16_to_f32};
-use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst};
-use verikernel_core::ir::{DType, MmaKind};
+use super::mma::{MmaDotInput, eval_sm90_mma_dot, eval_sm120_mma_dot};
+use crate::hw_numerics::{Sm90TensorCoreConfig, Sm120BfmaConfig, f16_to_f32};
+use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst, PtxTarget, WgmmaDescriptor};
+use verikernel_core::ir::{DType, MmaKind, SwizzleKind, WgmmaInputKind};
 
 /// Validates `bar.warp.sync` membermask convergence against active warp lanes.
 pub(super) fn execute_bar_warp_sync(
@@ -288,6 +289,107 @@ pub(super) fn execute_ldmatrix(
     Ok(())
 }
 
+/// Executes warp-collective `stmatrix.sync.aligned.m8n8.{x1,x2,x4}[.trans].shared.b16`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_stmatrix(
+    inst: &PtxInst,
+    warp_regs: &[RegState],
+    active_mask: u32,
+    smem: &mut SmemState,
+    ctx: &EvalCtx<'_>,
+    c_idx: usize,
+    warp_start: usize,
+    mut trace: Option<&mut TraceRecorder>,
+) -> Result<(), SimError> {
+    if active_mask != 0xffff_ffff {
+        return Err(SimError {
+            line: inst.line,
+            kind: SimErrorKind::ItsMaskMismatch,
+            message: format!("stmatrix requires full warp active, got 0x{active_mask:08x}"),
+        });
+    }
+    let count: usize = if inst.has_modifier("x4") {
+        4
+    } else if inst.has_modifier("x2") {
+        2
+    } else {
+        1
+    };
+    let trans = inst.has_modifier("trans");
+    let addr_op = req_op(inst, 0)?;
+    let src_regs = extract_tuple_regs(req_op(inst, 1)?);
+    if src_regs.len() != count {
+        return Err(SimError {
+            line: inst.line,
+            kind: SimErrorKind::InvalidOperand,
+            message: format!(
+                "stmatrix expected {count} source regs, got {}",
+                src_regs.len()
+            ),
+        });
+    }
+    let mut mats = [[[0u16; 8]; 8]; 4];
+    for (lane, th) in warp_regs.iter().enumerate().take(32) {
+        let g = lane / 4;
+        let t = lane % 4;
+        for (m, src_reg) in src_regs.iter().enumerate().take(count) {
+            let packed = ctx.get_u64(th, src_reg) as u32;
+            let lo = (packed & 0xffff) as u16;
+            let hi = (packed >> 16) as u16;
+            if !trans {
+                mats[m][g][2 * t] = lo;
+                mats[m][g][2 * t + 1] = hi;
+            } else {
+                mats[m][2 * t][g] = lo;
+                mats[m][2 * t + 1][g] = hi;
+            }
+        }
+    }
+    for (m, mat) in mats.iter().enumerate().take(count) {
+        for (r, row) in mat.iter().enumerate() {
+            let dst_lane = m * 8 + r;
+            let raw_addr = ctx.eval_mem_addr(addr_op, &warp_regs[dst_lane], inst.line)?;
+            let base = eval_smem_addr_u32(raw_addr, inst.line)? as usize;
+            let mut row_bytes = [0u8; 16];
+            for (c, &cell) in row.iter().enumerate() {
+                let le = cell.to_le_bytes();
+                row_bytes[2 * c] = le[0];
+                row_bytes[2 * c + 1] = le[1];
+            }
+            smem.write_slice(base, &row_bytes, "stmatrix", true, inst.line)?;
+            if let Some(tr) = trace.as_deref_mut() {
+                tr.record_shared_write(
+                    c_idx,
+                    base,
+                    16,
+                    c_idx,
+                    warp_start + dst_lane,
+                    None,
+                    ctx.ctaid,
+                    warp_regs[dst_lane].tid,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn eval_mma_dot_for_target(
+    target: &PtxTarget,
+    kind: MmaKind,
+    input: MmaDotInput<'_>,
+    c_bits: u32,
+    d_is_f16: bool,
+) -> u32 {
+    if matches!(target, PtxTarget::Sm90 | PtxTarget::Sm90a) {
+        let cfg = Sm90TensorCoreConfig::for_mma_kind(kind, d_is_f16);
+        eval_sm90_mma_dot(input, c_bits, d_is_f16, &cfg)
+    } else {
+        let cfg = Sm120BfmaConfig::for_mma_kind(kind, d_is_f16);
+        eval_sm120_mma_dot(input, c_bits, d_is_f16, &cfg)
+    }
+}
+
 fn extract_selector_pair(op: &Operand, line: u32) -> Result<(usize, usize), SimError> {
     match op {
         Operand::Tuple(v) if v.len() == 2 => {
@@ -321,12 +423,13 @@ fn extract_selector_pair(op: &Operand, line: u32) -> Result<(usize, usize), SimE
     }
 }
 
-/// Executes warp-collective `mma.sync.aligned` (BF16, F16, NVFP4, and MXFP8).
+/// Executes warp-collective `mma.sync.aligned` (BF16, F16, FP8, NVFP4, and MXFP8).
 pub(super) fn execute_mma(
     inst: &PtxInst,
     warp_regs: &mut [RegState],
     active_mask: u32,
     ctx: &EvalCtx<'_>,
+    target: &PtxTarget,
 ) -> Result<(), SimError> {
     if active_mask != 0xffff_ffff {
         return Err(SimError {
@@ -383,10 +486,44 @@ pub(super) fn execute_mma(
         }
     }
 
-    let cfg = Sm120BfmaConfig::for_mma_kind(desc.kind, d_is_f16);
     let mut d_bits = [[0u32; 8]; 16];
 
     match desc.kind {
+        MmaKind::M16N8K32Fp8 {
+            a_is_e5m2,
+            b_is_e5m2,
+        } => {
+            let mut a_mat = [[0u8; 32]; 16];
+            let mut b_mat = [[0u8; 32]; 8];
+            for lane in 0..32 {
+                let g = lane / 4;
+                let t = lane % 4;
+                for b in 0..4 {
+                    a_mat[g][t * 4 + b] = ((a_raw[lane][0] >> (8 * b)) & 0xff) as u8;
+                    a_mat[g + 8][t * 4 + b] = ((a_raw[lane][1] >> (8 * b)) & 0xff) as u8;
+                    a_mat[g][16 + t * 4 + b] = ((a_raw[lane][2] >> (8 * b)) & 0xff) as u8;
+                    a_mat[g + 8][16 + t * 4 + b] = ((a_raw[lane][3] >> (8 * b)) & 0xff) as u8;
+                    b_mat[g][t * 4 + b] = ((b_raw[lane][0] >> (8 * b)) & 0xff) as u8;
+                    b_mat[g][16 + t * 4 + b] = ((b_raw[lane][1] >> (8 * b)) & 0xff) as u8;
+                }
+            }
+            for r in 0..16 {
+                for n in 0..8 {
+                    d_bits[r][n] = eval_mma_dot_for_target(
+                        target,
+                        desc.kind,
+                        MmaDotInput::Fp8 {
+                            a: &a_mat[r],
+                            b: &b_mat[n],
+                            a_is_e5m2,
+                            b_is_e5m2,
+                        },
+                        c_bits[r][n],
+                        d_is_f16,
+                    );
+                }
+            }
+        }
         MmaKind::M16N8K64NvFp4 => {
             let mut a_mat = [[0u8; 64]; 16];
             let mut b_mat = [[0u8; 64]; 8];
@@ -418,7 +555,9 @@ pub(super) fn execute_mma(
                 for n in 0..8 {
                     let sfb_lane = n * 4 + (tid_b & 3);
                     let sfb = sfb_words[sfb_lane].to_le_bytes();
-                    d_bits[r][n] = eval_sm120_mma_dot(
+                    d_bits[r][n] = eval_mma_dot_for_target(
+                        target,
+                        desc.kind,
                         MmaDotInput::NvFp4 {
                             a: &a_mat[r],
                             b: &b_mat[n],
@@ -427,7 +566,6 @@ pub(super) fn execute_mma(
                         },
                         c_bits[r][n],
                         d_is_f16,
-                        &cfg,
                     );
                 }
             }
@@ -463,7 +601,9 @@ pub(super) fn execute_mma(
                 for n in 0..8 {
                     let sfb_lane = n * 4 + (tid_b & 3);
                     let sfb = ((sfb_words[sfb_lane] >> (8 * (byte_b & 3))) & 0xff) as u8;
-                    d_bits[r][n] = eval_sm120_mma_dot(
+                    d_bits[r][n] = eval_mma_dot_for_target(
+                        target,
+                        desc.kind,
                         MmaDotInput::MxFp8 {
                             a: &a_mat[r],
                             b: &b_mat[n],
@@ -472,7 +612,6 @@ pub(super) fn execute_mma(
                         },
                         c_bits[r][n],
                         d_is_f16,
-                        &cfg,
                     );
                 }
             }
@@ -510,7 +649,8 @@ pub(super) fn execute_mma(
                             b: &b_mat[n],
                         }
                     };
-                    d_bits[r][n] = eval_sm120_mma_dot(input, c_bits[r][n], d_is_f16, &cfg);
+                    d_bits[r][n] =
+                        eval_mma_dot_for_target(target, desc.kind, input, c_bits[r][n], d_is_f16);
                 }
             }
         }
@@ -529,6 +669,372 @@ pub(super) fn execute_mma(
             th.set_u64(&d_regs[1], u64::from(d_bits[g][2 * t + 1]));
             th.set_u64(&d_regs[2], u64::from(d_bits[g + 8][2 * t]));
             th.set_u64(&d_regs[3], u64::from(d_bits[g + 8][2 * t + 1]));
+        }
+    }
+    Ok(())
+}
+
+struct DecodedGmmaDesc {
+    tile_base: usize,
+    k_sub: usize,
+    row_bytes: usize,
+    swizzle: SwizzleKind,
+}
+
+fn decode_gmma_desc(raw: u64) -> DecodedGmmaDesc {
+    let start_byte = ((raw & 0x3fff) as usize) * 16;
+    let sbo_bytes = (((raw >> 32) & 0x3fff) as usize) * 16;
+    let swizzle = match (raw >> 62) & 0x3 {
+        0 => SwizzleKind::Linear,
+        1 => SwizzleKind::Xor128B,
+        2 => SwizzleKind::Xor64B,
+        _ => SwizzleKind::Xor32B,
+    };
+    let sw_period = match swizzle {
+        SwizzleKind::Linear | SwizzleKind::Pad16B => 1usize,
+        SwizzleKind::Xor32B => 32,
+        SwizzleKind::Xor64B => 64,
+        SwizzleKind::Xor128B => 128,
+    };
+    let k_sub = start_byte % sw_period;
+    let tile_base = start_byte - k_sub;
+    let row_bytes = if sbo_bytes > 0 { sbo_bytes / 8 } else { 32 };
+    DecodedGmmaDesc {
+        tile_base,
+        k_sub,
+        row_bytes,
+        swizzle,
+    }
+}
+
+fn read_gmma_elem_bytes<'a>(
+    desc: &DecodedGmmaDesc,
+    smem: &'a SmemState,
+    mn: usize,
+    k: usize,
+    elem_bytes: usize,
+    is_mn_major: bool,
+    line: u32,
+) -> Result<(usize, &'a [u8]), SimError> {
+    let lin_rel = if is_mn_major {
+        k * desc.row_bytes + desc.k_sub + mn * elem_bytes
+    } else {
+        mn * desc.row_bytes + desc.k_sub + k * elem_bytes
+    };
+    let phys = desc.tile_base + apply_tma_swizzle(lin_rel, desc.swizzle);
+    let slice = smem.read_slice(phys, elem_bytes, "wgmma smem read", line)?;
+    Ok((phys, slice))
+}
+
+/// Executes 128-thread warpgroup-collective Hopper `wgmma.mma_async.sync.aligned.m64nNk{16,32}`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_wgmma(
+    inst: &PtxInst,
+    wg_regs: &mut [RegState],
+    smem: &SmemState,
+    ctx: &EvalCtx<'_>,
+    c_idx: usize,
+    wg_start: usize,
+    mut trace: Option<&mut TraceRecorder>,
+) -> Result<(), SimError> {
+    if wg_regs.len() != 128 {
+        return Err(SimError {
+            line: inst.line,
+            kind: SimErrorKind::ItsMaskMismatch,
+            message: format!(
+                "wgmma requires 128 warpgroup threads, got {}",
+                wg_regs.len()
+            ),
+        });
+    }
+    let desc = WgmmaDescriptor::parse(inst).map_err(|message| SimError {
+        line: inst.line,
+        kind: SimErrorKind::UnsupportedInstruction,
+        message,
+    })?;
+    let n_dim = desc.kind.n_dim as usize;
+    let num_n8 = n_dim / 8;
+    let d_is_f16 = desc.d_dtype == DType::F16;
+    let exp_d = if d_is_f16 { 2 * num_n8 } else { 4 * num_n8 };
+    let d_regs = extract_tuple_regs(req_op(inst, 0)?);
+    if d_regs.len() != exp_d {
+        return Err(SimError {
+            line: inst.line,
+            kind: SimErrorKind::InvalidOperand,
+            message: format!(
+                "wgmma expected {exp_d} accumulator regs, got {}",
+                d_regs.len()
+            ),
+        });
+    }
+
+    let th0 = &wg_regs[0];
+    let scale_d = match inst.operands.get(3) {
+        Some(op) => ctx.eval_u64(op, th0, inst.line)? != 0,
+        None => true,
+    };
+    let neg_a = match inst.operands.get(4) {
+        Some(op) => (ctx.eval_u64(op, th0, inst.line)? as i64) < 0,
+        None => false,
+    };
+    let neg_b = match inst.operands.get(5) {
+        Some(op) => (ctx.eval_u64(op, th0, inst.line)? as i64) < 0,
+        None => false,
+    };
+    let is_fp8 = matches!(desc.kind.input, WgmmaInputKind::Fp8 { .. });
+    let (trans_a, trans_b) = if is_fp8 {
+        (false, false)
+    } else if desc.a_in_regs {
+        let tb = match inst.operands.get(6) {
+            Some(op) => ctx.eval_u64(op, th0, inst.line)? != 0,
+            None => false,
+        };
+        (false, tb)
+    } else {
+        let ta = match inst.operands.get(6) {
+            Some(op) => ctx.eval_u64(op, th0, inst.line)? != 0,
+            None => false,
+        };
+        let tb = match inst.operands.get(7) {
+            Some(op) => ctx.eval_u64(op, th0, inst.line)? != 0,
+            None => false,
+        };
+        (ta, tb)
+    };
+
+    let mut c_bits = vec![vec![0u32; n_dim]; 64];
+    if scale_d {
+        for wg_warp in 0..4 {
+            let m_base = wg_warp * 16;
+            for lane in 0..32 {
+                let th = &wg_regs[wg_warp * 32 + lane];
+                let g = lane / 4;
+                let t = lane % 4;
+                for nb in 0..num_n8 {
+                    let col0 = nb * 8 + 2 * t;
+                    let col1 = col0 + 1;
+                    if d_is_f16 {
+                        let d0 = ctx.get_u64(th, &d_regs[2 * nb]) as u32;
+                        let d1 = ctx.get_u64(th, &d_regs[2 * nb + 1]) as u32;
+                        c_bits[m_base + g][col0] = f16_to_f32((d0 & 0xffff) as u16).to_bits();
+                        c_bits[m_base + g][col1] = f16_to_f32((d0 >> 16) as u16).to_bits();
+                        c_bits[m_base + g + 8][col0] = f16_to_f32((d1 & 0xffff) as u16).to_bits();
+                        c_bits[m_base + g + 8][col1] = f16_to_f32((d1 >> 16) as u16).to_bits();
+                    } else {
+                        c_bits[m_base + g][col0] = ctx.get_u64(th, &d_regs[4 * nb]) as u32;
+                        c_bits[m_base + g][col1] = ctx.get_u64(th, &d_regs[4 * nb + 1]) as u32;
+                        c_bits[m_base + g + 8][col0] = ctx.get_u64(th, &d_regs[4 * nb + 2]) as u32;
+                        c_bits[m_base + g + 8][col1] = ctx.get_u64(th, &d_regs[4 * nb + 3]) as u32;
+                    }
+                }
+            }
+        }
+    }
+
+    let b_raw_desc = ctx.eval_u64(req_op(inst, 2)?, &wg_regs[0], inst.line)?;
+    let b_desc = decode_gmma_desc(b_raw_desc);
+    let cfg = Sm90TensorCoreConfig::for_wgmma_kind(desc.kind, d_is_f16);
+    let mut d_bits = vec![vec![0u32; n_dim]; 64];
+
+    match desc.kind.input {
+        WgmmaInputKind::Bf16 | WgmmaInputKind::F16 => {
+            let is_f16 = matches!(desc.kind.input, WgmmaInputKind::F16);
+            let mut a_mat = [[0u16; 16]; 64];
+            if desc.a_in_regs {
+                let a_regs = extract_tuple_regs(req_op(inst, 1)?);
+                if a_regs.len() != 4 {
+                    return Err(SimError {
+                        line: inst.line,
+                        kind: SimErrorKind::InvalidOperand,
+                        message: format!("RS wgmma expects 4 A regs, got {}", a_regs.len()),
+                    });
+                }
+                for wg_warp in 0..4 {
+                    let m_base = wg_warp * 16;
+                    for lane in 0..32 {
+                        let th = &wg_regs[wg_warp * 32 + lane];
+                        let g = lane / 4;
+                        let t = lane % 4;
+                        let r0 = ctx.get_u64(th, &a_regs[0]) as u32;
+                        let r1 = ctx.get_u64(th, &a_regs[1]) as u32;
+                        let r2 = ctx.get_u64(th, &a_regs[2]) as u32;
+                        let r3 = ctx.get_u64(th, &a_regs[3]) as u32;
+                        a_mat[m_base + g][2 * t] = (r0 & 0xffff) as u16;
+                        a_mat[m_base + g][2 * t + 1] = (r0 >> 16) as u16;
+                        a_mat[m_base + g + 8][2 * t] = (r1 & 0xffff) as u16;
+                        a_mat[m_base + g + 8][2 * t + 1] = (r1 >> 16) as u16;
+                        a_mat[m_base + g][8 + 2 * t] = (r2 & 0xffff) as u16;
+                        a_mat[m_base + g][8 + 2 * t + 1] = (r2 >> 16) as u16;
+                        a_mat[m_base + g + 8][8 + 2 * t] = (r3 & 0xffff) as u16;
+                        a_mat[m_base + g + 8][8 + 2 * t + 1] = (r3 >> 16) as u16;
+                    }
+                }
+            } else {
+                let a_raw_desc = ctx.eval_u64(req_op(inst, 1)?, &wg_regs[0], inst.line)?;
+                let a_desc = decode_gmma_desc(a_raw_desc);
+                let tid0 = wg_regs[0].tid;
+                for (m, row) in a_mat.iter_mut().enumerate() {
+                    for (k, cell) in row.iter_mut().enumerate() {
+                        let (phys, bytes) =
+                            read_gmma_elem_bytes(&a_desc, smem, m, k, 2, trans_a, inst.line)?;
+                        if let Some(tr) = trace.as_deref_mut() {
+                            tr.record_shared_read(c_idx, phys, 2, c_idx, wg_start, ctx.ctaid, tid0);
+                        }
+                        *cell = u16::from_le_bytes([bytes[0], bytes[1]]);
+                    }
+                }
+            }
+            if neg_a {
+                for row in &mut a_mat {
+                    for cell in row {
+                        *cell ^= 0x8000;
+                    }
+                }
+            }
+            let mut b_mat = vec![[0u16; 16]; n_dim];
+            let tid0 = wg_regs[0].tid;
+            for (n, row) in b_mat.iter_mut().enumerate() {
+                for (k, cell) in row.iter_mut().enumerate() {
+                    let (phys, bytes) =
+                        read_gmma_elem_bytes(&b_desc, smem, n, k, 2, trans_b, inst.line)?;
+                    if let Some(tr) = trace.as_deref_mut() {
+                        tr.record_shared_read(c_idx, phys, 2, c_idx, wg_start, ctx.ctaid, tid0);
+                    }
+                    let mut v = u16::from_le_bytes([bytes[0], bytes[1]]);
+                    if neg_b {
+                        v ^= 0x8000;
+                    }
+                    *cell = v;
+                }
+            }
+            for m in 0..64 {
+                for n in 0..n_dim {
+                    let input = if is_f16 {
+                        MmaDotInput::F16 {
+                            a: &a_mat[m],
+                            b: &b_mat[n],
+                        }
+                    } else {
+                        MmaDotInput::Bf16 {
+                            a: &a_mat[m],
+                            b: &b_mat[n],
+                        }
+                    };
+                    d_bits[m][n] = eval_sm90_mma_dot(input, c_bits[m][n], d_is_f16, &cfg);
+                }
+            }
+        }
+        WgmmaInputKind::Fp8 {
+            a_is_e5m2,
+            b_is_e5m2,
+        } => {
+            let mut a_mat = [[0u8; 32]; 64];
+            if desc.a_in_regs {
+                let a_regs = extract_tuple_regs(req_op(inst, 1)?);
+                if a_regs.len() != 4 {
+                    return Err(SimError {
+                        line: inst.line,
+                        kind: SimErrorKind::InvalidOperand,
+                        message: format!("RS wgmma expects 4 A regs, got {}", a_regs.len()),
+                    });
+                }
+                for wg_warp in 0..4 {
+                    let m_base = wg_warp * 16;
+                    for lane in 0..32 {
+                        let th = &wg_regs[wg_warp * 32 + lane];
+                        let g = lane / 4;
+                        let t = lane % 4;
+                        let r0 = ctx.get_u64(th, &a_regs[0]) as u32;
+                        let r1 = ctx.get_u64(th, &a_regs[1]) as u32;
+                        let r2 = ctx.get_u64(th, &a_regs[2]) as u32;
+                        let r3 = ctx.get_u64(th, &a_regs[3]) as u32;
+                        for b in 0..4 {
+                            a_mat[m_base + g][4 * t + b] = ((r0 >> (8 * b)) & 0xff) as u8;
+                            a_mat[m_base + g + 8][4 * t + b] = ((r1 >> (8 * b)) & 0xff) as u8;
+                            a_mat[m_base + g][16 + 4 * t + b] = ((r2 >> (8 * b)) & 0xff) as u8;
+                            a_mat[m_base + g + 8][16 + 4 * t + b] = ((r3 >> (8 * b)) & 0xff) as u8;
+                        }
+                    }
+                }
+            } else {
+                let a_raw_desc = ctx.eval_u64(req_op(inst, 1)?, &wg_regs[0], inst.line)?;
+                let a_desc = decode_gmma_desc(a_raw_desc);
+                let tid0 = wg_regs[0].tid;
+                for (m, row) in a_mat.iter_mut().enumerate() {
+                    for (k, cell) in row.iter_mut().enumerate() {
+                        let (phys, bytes) =
+                            read_gmma_elem_bytes(&a_desc, smem, m, k, 1, false, inst.line)?;
+                        if let Some(tr) = trace.as_deref_mut() {
+                            tr.record_shared_read(c_idx, phys, 1, c_idx, wg_start, ctx.ctaid, tid0);
+                        }
+                        *cell = bytes[0];
+                    }
+                }
+            }
+            if neg_a {
+                for row in &mut a_mat {
+                    for cell in row {
+                        *cell ^= 0x80;
+                    }
+                }
+            }
+            let mut b_mat = vec![[0u8; 32]; n_dim];
+            let tid0 = wg_regs[0].tid;
+            for (n, row) in b_mat.iter_mut().enumerate() {
+                for (k, cell) in row.iter_mut().enumerate() {
+                    let (phys, bytes) =
+                        read_gmma_elem_bytes(&b_desc, smem, n, k, 1, false, inst.line)?;
+                    if let Some(tr) = trace.as_deref_mut() {
+                        tr.record_shared_read(c_idx, phys, 1, c_idx, wg_start, ctx.ctaid, tid0);
+                    }
+                    let mut v = bytes[0];
+                    if neg_b {
+                        v ^= 0x80;
+                    }
+                    *cell = v;
+                }
+            }
+            for m in 0..64 {
+                for n in 0..n_dim {
+                    d_bits[m][n] = eval_sm90_mma_dot(
+                        MmaDotInput::Fp8 {
+                            a: &a_mat[m],
+                            b: &b_mat[n],
+                            a_is_e5m2,
+                            b_is_e5m2,
+                        },
+                        c_bits[m][n],
+                        d_is_f16,
+                        &cfg,
+                    );
+                }
+            }
+        }
+    }
+
+    for wg_warp in 0..4 {
+        let m_base = wg_warp * 16;
+        for lane in 0..32 {
+            let th = &mut wg_regs[wg_warp * 32 + lane];
+            let g = lane / 4;
+            let t = lane % 4;
+            for nb in 0..num_n8 {
+                let col0 = nb * 8 + 2 * t;
+                let col1 = col0 + 1;
+                if d_is_f16 {
+                    let d0 = (d_bits[m_base + g][col0] & 0xffff)
+                        | ((d_bits[m_base + g][col1] & 0xffff) << 16);
+                    let d1 = (d_bits[m_base + g + 8][col0] & 0xffff)
+                        | ((d_bits[m_base + g + 8][col1] & 0xffff) << 16);
+                    th.set_u64(&d_regs[2 * nb], u64::from(d0));
+                    th.set_u64(&d_regs[2 * nb + 1], u64::from(d1));
+                } else {
+                    th.set_u64(&d_regs[4 * nb], u64::from(d_bits[m_base + g][col0]));
+                    th.set_u64(&d_regs[4 * nb + 1], u64::from(d_bits[m_base + g][col1]));
+                    th.set_u64(&d_regs[4 * nb + 2], u64::from(d_bits[m_base + g + 8][col0]));
+                    th.set_u64(&d_regs[4 * nb + 3], u64::from(d_bits[m_base + g + 8][col1]));
+                }
+            }
         }
     }
     Ok(())
