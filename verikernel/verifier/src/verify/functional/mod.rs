@@ -32,7 +32,7 @@ use crate::spec::{
     SpecDType, TensorNode, ToleranceScale, normalize_axis,
 };
 use attention::verify_attention_lifted_qf_ufnra;
-use canon::{EquivVerdict, canonicalize_algebraic, check_tensor_expr_equiv};
+use canon::{EquivVerdict, canonicalize_algebraic, check_tensor_expr_equiv_cached};
 use coverage::{verify_dense_output_coverage_qf_lia, verify_dense_tma_output_coverage_qf_lia};
 use expr::{
     BinaryMathOp, ExactAlg, ExprReduceKind, IdxAtom, IdxExpr, IdxGuard, RecordedStore, ScalarConst,
@@ -236,6 +236,7 @@ pub fn check_functional(
     let buf_ranks = spec_buffer_ranks(spec);
     let vars = &lowered.var_table;
     let mut scatter_outs: BTreeSet<String> = BTreeSet::new();
+    let mut lia_cache = smt_equiv::LiaEquivCache::default();
 
     for out_name in &output_param_names {
         let Some((node, _port)) = spec_ctx.producer_of(out_name) else {
@@ -306,6 +307,7 @@ pub fn check_functional(
                     timeout_ms,
                     need_mag,
                     &mut extra_smt_checks,
+                    &mut lia_cache,
                     &mut failures,
                     &mut inconclusives,
                 );
@@ -363,7 +365,7 @@ pub fn check_functional(
                 }
             };
 
-            match check_tensor_expr_equiv(
+            match check_tensor_expr_equiv_cached(
                 &actual_cmp,
                 &expected_cmp,
                 &st.store_guards,
@@ -372,6 +374,7 @@ pub fn check_functional(
                 vars,
                 mode,
                 timeout_ms,
+                &mut lia_cache,
             ) {
                 EquivVerdict::Proved { via_smt } => {
                     if via_smt {
@@ -387,6 +390,7 @@ pub fn check_functional(
                             mode,
                             timeout_ms,
                             &mut extra_smt_checks,
+                            &mut lia_cache,
                         );
                     }
                 }
@@ -600,7 +604,7 @@ fn adapt_atomic_add_equivalence(
                 vars.all()
                     .iter()
                     .find(|v| {
-                        v.is_coord
+                        v.is_coord()
                             && !dst_vars.contains(&v.id)
                             && val_vars.contains(&v.id)
                             && v.min_val == Some(0)
@@ -722,6 +726,7 @@ fn verify_scatter_store(
     timeout_ms: u64,
     need_mag: bool,
     extra_smt_checks: &mut usize,
+    lia_cache: &mut smt_equiv::LiaEquivCache,
     failures: &mut Vec<FailureDiagnostic>,
     inconclusives: &mut Vec<FailureDiagnostic>,
 ) -> (bool, bool) {
@@ -857,13 +862,14 @@ fn verify_scatter_store(
             IdxExpr::constant(null_id),
         )];
         *extra_smt_checks += 1;
-        if smt_equiv::check_guard_implied_qf_lia(
+        if smt_equiv::check_guard_implied_qf_lia_cached(
             &null_guard,
             &st.store_guards,
             &[],
             vars,
             mode,
             timeout_ms,
+            lia_cache,
         ) != Some(true)
         {
             failures.push(FailureDiagnostic {
@@ -879,7 +885,7 @@ fn verify_scatter_store(
         }
     }
 
-    match check_tensor_expr_equiv(
+    match check_tensor_expr_equiv_cached(
         &st.val,
         &scatter_spec.value,
         &st.store_guards,
@@ -888,6 +894,7 @@ fn verify_scatter_store(
         vars,
         mode,
         timeout_ms,
+        lia_cache,
     ) {
         EquivVerdict::Proved { via_smt } => {
             if via_smt {
@@ -903,6 +910,7 @@ fn verify_scatter_store(
                     mode,
                     timeout_ms,
                     extra_smt_checks,
+                    lia_cache,
                 )
             } else {
                 false
@@ -1441,10 +1449,11 @@ fn check_magnitude_non_inflated(
     mode: SolverMode,
     timeout_ms: u64,
     extra_smt_checks: &mut usize,
+    lia_cache: &mut smt_equiv::LiaEquivCache,
 ) -> bool {
     let m_actual = magnitude_dual(actual);
     let m_expected = magnitude_dual(expected);
-    match check_tensor_expr_equiv(
+    match check_tensor_expr_equiv_cached(
         &m_actual,
         &m_expected,
         guards,
@@ -1453,6 +1462,7 @@ fn check_magnitude_non_inflated(
         vars,
         mode,
         timeout_ms,
+        lia_cache,
     ) {
         EquivVerdict::Proved { via_smt } => {
             if via_smt {
@@ -1464,8 +1474,9 @@ fn check_magnitude_non_inflated(
             let a_can = canonicalize_algebraic(&m_actual, guards, spec, vars);
             let e_can = canonicalize_algebraic(&m_expected, guards, spec, vars);
             *extra_smt_checks += 1;
-            smt_equiv::check_expr_leq_smt(&a_can, &e_can, guards, vars, mode, timeout_ms)
-                == SmtResult::Proved
+            smt_equiv::check_expr_leq_smt_cached(
+                &a_can, &e_can, guards, vars, mode, timeout_ms, lia_cache,
+            ) == SmtResult::Proved
         }
     }
 }

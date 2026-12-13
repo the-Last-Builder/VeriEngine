@@ -5,9 +5,9 @@ use super::{LoopHeaderMeta, LowerCtx, LowerError};
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::cfg::{BasicBlock, CanonicalLoopShape, Cfg, Terminator, inst_at};
 use crate::ptx::sym::{
-    PredVal, SymEnv, SymVal, VarUniformity, expr_add, expr_as_const, expr_const, expr_div_exact,
-    expr_scale, expr_scope, expr_sub, expr_var, fold_bounded_eq_conjunction, join_sym_envs,
-    sym_scope_opt,
+    PredVal, SymEnv, SymVal, VarKind, VarUniformity, expr_add, expr_as_const, expr_const,
+    expr_div_exact, expr_scale, expr_scope, expr_sub, expr_var, flip_cmp_op,
+    fold_bounded_eq_conjunction, join_sym_envs_with_cond, sym_scope_opt,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use verikernel_core::ir::{
@@ -43,7 +43,12 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     // Conservatively join register/predicate updates from the guarded inst.
                     let saved_mask = env.active_lanes_mask;
-                    *env = join_sym_envs(env, env, &then_env);
+                    let cond_cmp = match &pred {
+                        PredVal::Cmp(c) => Some(c),
+                        _ => None,
+                    };
+                    *env =
+                        join_sym_envs_with_cond(env, &then_env, env, cond_cmp, &mut self.var_table);
                     env.active_lanes_mask = saved_mask;
                 }
             } else {
@@ -150,13 +155,36 @@ impl<'a> LowerCtx<'a> {
                         (None, s) => s,
                     };
 
+                    let is_wg_if = {
+                        let bc = pred_to_branch_cond(&pred);
+                        bc.is_warpgroup_uniform() && !bc.is_cta_uniform()
+                    };
+                    let saved_wg_ctx = self.wg_partition_ctx;
+                    let wg_root_id = if is_wg_if {
+                        Some(match saved_wg_ctx {
+                            Some((root, _)) => root,
+                            None => {
+                                let r = self.next_wg_root_if_id;
+                                self.next_wg_root_if_id += 1;
+                                r
+                            }
+                        })
+                    } else {
+                        None
+                    };
+
                     let gmark = self.path_guards.len();
                     let mut then_env = env.clone();
                     then_env.active_lanes_mask =
                         self.refine_lane_mask(&pred, env.active_lanes_mask);
                     let mut then_body = Vec::new();
                     push_pred_guards(&pred, &mut self.path_guards);
-                    self.lower_region(
+                    if let Some(root_id) = wg_root_id {
+                        let arm_id = self.next_wg_arm_id;
+                        self.next_wg_arm_id += 1;
+                        self.wg_partition_ctx = Some((root_id, arm_id));
+                    }
+                    let then_res = self.lower_region(
                         cfg,
                         *target,
                         branch_stop,
@@ -164,8 +192,10 @@ impl<'a> LowerCtx<'a> {
                         &mut then_env,
                         &mut then_body,
                         depth + 1,
-                    )?;
+                    );
+                    self.wg_partition_ctx = saved_wg_ctx;
                     self.path_guards.truncate(gmark);
+                    then_res?;
 
                     let neg_pred = pred.negated();
                     let mut else_env = env.clone();
@@ -173,7 +203,12 @@ impl<'a> LowerCtx<'a> {
                         self.refine_lane_mask(&neg_pred, env.active_lanes_mask);
                     let mut else_body = Vec::new();
                     push_pred_guards(&neg_pred, &mut self.path_guards);
-                    self.lower_region(
+                    if let Some(root_id) = wg_root_id {
+                        let arm_id = self.next_wg_arm_id;
+                        self.next_wg_arm_id += 1;
+                        self.wg_partition_ctx = Some((root_id, arm_id));
+                    }
+                    let else_res = self.lower_region(
                         cfg,
                         *fallthrough,
                         branch_stop,
@@ -181,8 +216,10 @@ impl<'a> LowerCtx<'a> {
                         &mut else_env,
                         &mut else_body,
                         depth + 1,
-                    )?;
+                    );
+                    self.wg_partition_ctx = saved_wg_ctx;
                     self.path_guards.truncate(gmark);
+                    else_res?;
 
                     let then_rets = body_always_returns(&then_body);
                     let else_rets = body_always_returns(&else_body);
@@ -195,7 +232,17 @@ impl<'a> LowerCtx<'a> {
                         *env = then_env;
                         push_pred_guards(&pred, &mut self.path_guards);
                     } else {
-                        *env = join_sym_envs(env, &then_env, &else_env);
+                        let cond_cmp = match &pred {
+                            PredVal::Cmp(c) => Some(c),
+                            _ => None,
+                        };
+                        *env = join_sym_envs_with_cond(
+                            env,
+                            &then_env,
+                            &else_env,
+                            cond_cmp,
+                            &mut self.var_table,
+                        );
                     }
                     match branch_stop {
                         Some(m) => cur = m,
@@ -252,6 +299,15 @@ impl<'a> LowerCtx<'a> {
         );
         self.var_table
             .add_equality(expr_var(b.iv_var_id, b.iv_scope), rhs);
+        if let Some(meta) = self.ring_var_meta.get_mut(&s0) {
+            meta.loop_iv = Some((
+                b.iv_var_id,
+                b.init.duplicate(),
+                b.step,
+                b.op,
+                b.bound.duplicate(),
+            ));
+        }
     }
 
     fn link_toggle_to_iv(&mut self, b: &LoopBound, tv: u32, init_val: i64) {
@@ -426,15 +482,16 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
 
-                let (
-                    induction_vars,
-                    iv_candidates,
-                    all_loop_iv_ids,
-                    toggle_candidates,
-                    stage_var_shifts,
-                    ring_stage_links,
-                ) = self
+                let prep = self
                     .prepare_loop_induction_env(cfg, header, body_start, loop_nodes, env, false);
+                let induction_vars = prep.recorded_ivs;
+                let iv_candidates = prep.iv_candidates;
+                let all_loop_iv_ids = prep.all_loop_iv_ids;
+                let toggle_candidates = prep.toggle_candidates;
+                let stage_var_shifts = prep.stage_var_shifts;
+                let ring_stage_links = prep.ring_stage_links;
+                let trip_var = prep.trip_var;
+                let coupled_ivs = prep.coupled_ivs;
 
                 let repr_mark = self.setp_cmp_reprs.len();
                 let mut body_env = env.clone();
@@ -495,6 +552,13 @@ impl<'a> LowerCtx<'a> {
                         self.link_ring_stage_to_iv(b, s0, n_stages, init_val);
                     }
                 }
+                self.finalize_coupled_loop_ivs(
+                    trip_var,
+                    &coupled_ivs,
+                    loop_bound.as_ref(),
+                    LoopKind::While,
+                    env,
+                );
 
                 let cond_cmp = if loop_cond.when_true.len() == 1 {
                     Some(loop_cond.when_true[0].duplicate())
@@ -542,14 +606,16 @@ impl<'a> LowerCtx<'a> {
                 exit_bb,
                 header_has_exit: false,
             } => {
-                let (
-                    induction_vars,
-                    iv_candidates,
-                    all_loop_iv_ids,
-                    toggle_candidates,
-                    stage_var_shifts,
-                    ring_stage_links,
-                ) = self.prepare_loop_induction_env(cfg, header, header, loop_nodes, env, true);
+                let prep =
+                    self.prepare_loop_induction_env(cfg, header, header, loop_nodes, env, true);
+                let induction_vars = prep.recorded_ivs;
+                let iv_candidates = prep.iv_candidates;
+                let all_loop_iv_ids = prep.all_loop_iv_ids;
+                let toggle_candidates = prep.toggle_candidates;
+                let stage_var_shifts = prep.stage_var_shifts;
+                let ring_stage_links = prep.ring_stage_links;
+                let trip_var = prep.trip_var;
+                let coupled_ivs = prep.coupled_ivs;
 
                 let repr_mark = self.setp_cmp_reprs.len();
                 let mut body_env = env.clone();
@@ -626,6 +692,13 @@ impl<'a> LowerCtx<'a> {
                         b.body_guard = Some(bg);
                     }
                 }
+                self.finalize_coupled_loop_ivs(
+                    trip_var,
+                    &coupled_ivs,
+                    loop_bound.as_ref(),
+                    LoopKind::DoWhile,
+                    env,
+                );
 
                 let cond_cmp = loop_bound
                     .as_ref()
@@ -685,14 +758,7 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
 
-                let (
-                    induction_vars,
-                    iv_candidates,
-                    all_loop_iv_ids,
-                    toggle_candidates,
-                    stage_var_shifts,
-                    ring_stage_links,
-                ) = self.prepare_loop_induction_env(
+                let prep = self.prepare_loop_induction_env(
                     cfg,
                     header,
                     hdr_body_bb,
@@ -700,6 +766,14 @@ impl<'a> LowerCtx<'a> {
                     env,
                     false,
                 );
+                let induction_vars = prep.recorded_ivs;
+                let iv_candidates = prep.iv_candidates;
+                let all_loop_iv_ids = prep.all_loop_iv_ids;
+                let toggle_candidates = prep.toggle_candidates;
+                let stage_var_shifts = prep.stage_var_shifts;
+                let ring_stage_links = prep.ring_stage_links;
+                let trip_var = prep.trip_var;
+                let coupled_ivs = prep.coupled_ivs;
 
                 let repr_mark = self.setp_cmp_reprs.len();
                 let mut body_env = env.clone();
@@ -760,6 +834,13 @@ impl<'a> LowerCtx<'a> {
                 for &(s0, n_stages, init_val) in &ring_stage_links {
                     self.link_ring_stage_to_iv(bound_ref, s0, n_stages, init_val);
                 }
+                self.finalize_coupled_loop_ivs(
+                    trip_var,
+                    &coupled_ivs,
+                    hdr_bound.as_ref(),
+                    LoopKind::While,
+                    env,
+                );
 
                 let gmark = self.path_guards.len();
                 push_pred_guards(&hdr_cont_pred, &mut self.path_guards);
@@ -814,7 +895,57 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    #[allow(clippy::type_complexity)]
+    fn finalize_coupled_loop_ivs(
+        &mut self,
+        trip_var: u32,
+        coupled_ivs: &[CoupledIvSpec],
+        loop_bound: Option<&LoopBound>,
+        loop_kind: LoopKind,
+        env: &mut SymEnv,
+    ) {
+        let Some(b) = loop_bound else {
+            return;
+        };
+        let trip_unif = if b.iv_scope == VarScope::CtaUniform {
+            VarUniformity::Cta
+        } else {
+            VarUniformity::Thread
+        };
+        self.var_table.set_uniformity(trip_var, trip_unif);
+        let trip_expr = expr_var(trip_var, b.iv_scope);
+
+        for spec in coupled_ivs {
+            if let Some(iv) = spec.iv_var_id
+                && let SymVal::Linear {
+                    expr: ref init_e, ..
+                }
+                | SymVal::WidenedLinear {
+                    expr: ref init_e, ..
+                } = spec.init_val
+            {
+                if trip_unif == VarUniformity::Thread {
+                    self.var_table.set_uniformity(iv, VarUniformity::Thread);
+                }
+                let def = expr_add(init_e, &expr_scale(&trip_expr, spec.step));
+                self.var_table.set_linear_def(iv, def);
+            }
+        }
+
+        if let Some(trips) = compute_exact_loop_trips(b, loop_kind, &self.var_table) {
+            for spec in coupled_ivs {
+                if let Some(post_val) = advance_coupled_sym_val(
+                    &spec.init_val,
+                    &trips,
+                    spec.step,
+                    spec.sym_row_step,
+                    &self.buffers_by_id,
+                ) {
+                    env.regs.insert(spec.reg.clone(), post_val);
+                }
+            }
+        }
+    }
+
     fn prepare_loop_induction_env(
         &mut self,
         cfg: &Cfg,
@@ -823,21 +954,26 @@ impl<'a> LowerCtx<'a> {
         loop_nodes: &BTreeSet<usize>,
         env: &mut SymEnv,
         include_header: bool,
-    ) -> (
-        BTreeMap<String, (LinearExpr, i64, u32)>,
-        Vec<LoopIvCandidate>,
-        BTreeSet<u32>,
-        Vec<(u32, i64)>,
-        Vec<(u32, u32)>,
-        Vec<(u32, i64, i64)>,
-    ) {
+    ) -> LoopPrepResult {
         let mut recorded_ivs: BTreeMap<String, (LinearExpr, i64, u32)> = BTreeMap::new();
         let mut iv_candidates: Vec<LoopIvCandidate> = Vec::new();
+        let mut ptr_trip_candidates: Vec<LoopIvCandidate> = Vec::new();
         let mut all_loop_iv_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut coupled_ivs: Vec<CoupledIvSpec> = Vec::new();
+        let trip_var = self.var_table.fresh_with_kind(
+            "loop_trip",
+            VarKind::LoopTrip,
+            VarUniformity::Thread,
+            Some(0),
+            None,
+            None,
+        );
+        all_loop_iv_ids.insert(trip_var);
         let mut toggle_candidates: Vec<(u32, i64)> = Vec::new();
         let mut step_by_reg: BTreeMap<String, Option<(i64, Option<IvRepr>)>> = BTreeMap::new();
         let mut sym_step_by_reg: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut parity_toggles: BTreeMap<String, Option<u32>> = BTreeMap::new();
+        let mut wrap_parity_candidates: BTreeMap<String, Option<(String, i64)>> = BTreeMap::new();
         let mut ring_mods: BTreeMap<String, Option<i64>> = BTreeMap::new();
         let mut all_modified_regs: BTreeSet<String> = BTreeSet::new();
         let mut all_modified_preds: BTreeSet<String> = BTreeSet::new();
@@ -896,6 +1032,7 @@ impl<'a> LowerCtx<'a> {
                 match dst_op {
                     Operand::Reg(dst) => {
                         let prev_ssa_delta = ssa_delta.clone();
+                        let prev_ssa_xor1 = ssa_xor1.clone();
                         let prev_ring_cmp_preds = ring_cmp_preds.clone();
                         ssa_delta.retain(|k, (src, _, _)| k != dst && src != dst);
                         ssa_xor1.retain(|k, src| k != dst && src != dst);
@@ -903,12 +1040,26 @@ impl<'a> LowerCtx<'a> {
 
                         all_modified_regs.insert(dst.clone());
                         let is_uncond_inst = inst.guard.is_none() && block_uncond;
+                        // Predicated ring-wrap parity toggle: `@%p_wrap xor.b32 par, par, 1;`
+                        let wrap_pred_match = if block_uncond && inst.opcode == "xor" {
+                            inst.guard.as_ref().and_then(|g| {
+                                prev_ring_cmp_preds.get(&g.pred_reg).and_then(
+                                    |(stage_r, n_st, wrap_on_true)| {
+                                        (!g.negated == *wrap_on_true)
+                                            .then(|| (stage_r.clone(), *n_st))
+                                    },
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        let is_wrap_pred_xor = wrap_pred_match.is_some();
                         uncond_only
                             .entry(dst.clone())
-                            .and_modify(|u| *u = *u && is_uncond_inst)
-                            .or_insert(is_uncond_inst);
+                            .and_modify(|u| *u = *u && (is_uncond_inst || is_wrap_pred_xor))
+                            .or_insert(is_uncond_inst || is_wrap_pred_xor);
 
-                        if inst.guard.is_none() && inst.opcode == "xor" {
+                        if (inst.guard.is_none() || is_wrap_pred_xor) && inst.opcode == "xor" {
                             let xor1_src = match (inst.operands.get(1), inst.operands.get(2)) {
                                 (Some(Operand::Reg(s)), Some(Operand::ImmInt(1)))
                                 | (Some(Operand::ImmInt(1)), Some(Operand::Reg(s))) => Some(s),
@@ -917,18 +1068,63 @@ impl<'a> LowerCtx<'a> {
                             if let Some(s) = xor1_src {
                                 if s == dst && is_uncond_inst {
                                     record_parity_toggle(&mut parity_toggles, dst);
+                                    wrap_parity_candidates.insert(dst.clone(), None);
                                     step_by_reg.insert(dst.clone(), None);
                                     sym_step_by_reg.insert(dst.clone(), None);
                                     ring_mods.insert(dst.clone(), None);
                                     continue;
-                                } else if block_uncond && s != dst {
-                                    ssa_xor1.insert(dst.clone(), s.clone());
+                                } else if s == dst
+                                    && let Some((stage_r, n_st)) = wrap_pred_match
+                                {
+                                    wrap_parity_candidates
+                                        .entry(dst.clone())
+                                        .and_modify(|prev| *prev = None)
+                                        .or_insert(Some((stage_r, n_st)));
                                     parity_toggles.insert(dst.clone(), None);
                                     step_by_reg.insert(dst.clone(), None);
                                     sym_step_by_reg.insert(dst.clone(), None);
                                     ring_mods.insert(dst.clone(), None);
                                     continue;
+                                } else if block_uncond && inst.guard.is_none() && s != dst {
+                                    ssa_xor1.insert(dst.clone(), s.clone());
+                                    parity_toggles.insert(dst.clone(), None);
+                                    wrap_parity_candidates.insert(dst.clone(), None);
+                                    step_by_reg.insert(dst.clone(), None);
+                                    sym_step_by_reg.insert(dst.clone(), None);
+                                    ring_mods.insert(dst.clone(), None);
+                                    continue;
                                 }
+                            }
+                        }
+
+                        // Ring-wrap parity toggle via `selp par, xor_tmp, par, p_wrap` (or reversed polarity).
+                        if is_uncond_inst
+                            && inst.opcode == "selp"
+                            && let (Some(op1), Some(op2), Some(Operand::Reg(preg))) = (
+                                inst.operands.get(1),
+                                inst.operands.get(2),
+                                inst.operands.get(3),
+                            )
+                            && let Some((stage_r, n_st, wrap_on_true)) =
+                                prev_ring_cmp_preds.get(preg)
+                        {
+                            let (wrap_op, keep_op) = if *wrap_on_true {
+                                (op1, op2)
+                            } else {
+                                (op2, op1)
+                            };
+                            if matches!(keep_op, Operand::Reg(k) if k == dst)
+                                && matches!(wrap_op, Operand::Reg(tmp) if prev_ssa_xor1.get(tmp).is_some_and(|o| o == dst))
+                            {
+                                wrap_parity_candidates
+                                    .entry(dst.clone())
+                                    .and_modify(|prev| *prev = None)
+                                    .or_insert(Some((stage_r.clone(), *n_st)));
+                                parity_toggles.insert(dst.clone(), None);
+                                step_by_reg.insert(dst.clone(), None);
+                                sym_step_by_reg.insert(dst.clone(), None);
+                                ring_mods.insert(dst.clone(), None);
+                                continue;
                             }
                         }
 
@@ -940,6 +1136,7 @@ impl<'a> LowerCtx<'a> {
                             && orig_src == dst
                         {
                             record_parity_toggle(&mut parity_toggles, dst);
+                            wrap_parity_candidates.insert(dst.clone(), None);
                             step_by_reg.insert(dst.clone(), None);
                             sym_step_by_reg.insert(dst.clone(), None);
                             ring_mods.insert(dst.clone(), None);
@@ -1002,6 +1199,7 @@ impl<'a> LowerCtx<'a> {
                                     .and_modify(|prev| *prev = None)
                                     .or_insert(Some(n_st));
                                 parity_toggles.insert(dst.clone(), None);
+                                wrap_parity_candidates.insert(dst.clone(), None);
                                 step_by_reg.insert(dst.clone(), None);
                                 sym_step_by_reg.insert(dst.clone(), None);
                                 continue;
@@ -1009,6 +1207,7 @@ impl<'a> LowerCtx<'a> {
                         }
 
                         parity_toggles.insert(dst.clone(), None);
+                        wrap_parity_candidates.insert(dst.clone(), None);
                         ring_mods.insert(dst.clone(), None);
 
                         if inst.guard.is_none() && is_integer_ptx_inst(inst) {
@@ -1151,6 +1350,7 @@ impl<'a> LowerCtx<'a> {
                     expr_const(n_st - 1),
                     expr_sub(&prev_e, &expr_const(1)),
                 );
+                self.var_table.set_kind(sk, VarKind::RingStagePrev);
                 cycle_vars.push(sk);
             }
             for k in 0..(n_st as usize) {
@@ -1158,6 +1358,18 @@ impl<'a> LowerCtx<'a> {
                 stage_var_shifts.push((cycle_vars[k], cycle_vars[next_k]));
             }
             ring_stage_links.push((s0, n_st, init_0));
+            for (k, &cv) in cycle_vars.iter().enumerate() {
+                let cv_init = (init_0 - (k as i64)).rem_euclid(n_st);
+                self.ring_var_meta.insert(
+                    cv,
+                    super::RingStageMeta {
+                        n_stages: n_st,
+                        init_val: cv_init,
+                        wg_ctx: self.wg_partition_ctx,
+                        loop_iv: None,
+                    },
+                );
+            }
             for (reg_name, init_j) in members {
                 let idx = (init_0 - init_j).rem_euclid(n_st) as usize;
                 env.regs.insert(
@@ -1185,6 +1397,33 @@ impl<'a> LowerCtx<'a> {
                     self.var_table
                         .fresh("loop_toggle", VarUniformity::Cta, Some(0), Some(1), None);
                 toggle_candidates.push((tv, init_c));
+                env.regs.insert(
+                    reg.clone(),
+                    SymVal::ParityToggle {
+                        var_id: tv,
+                        flipped: init_c != 0,
+                    },
+                );
+                continue;
+            }
+            // Ring-wrap parity toggle flips once every `n_st` iterations (`floor(trip / n_st) % 2`):
+            // validate that `stage_r` is a verified `n_st`-stage ring counter, and bind as
+            // `SymVal::ParityToggle` WITHOUT adding to per-iteration `toggle_candidates` (never
+            // emit a false period-2 `iv % 2` axiom).
+            if uncond
+                && let Some(Some((stage_r, n_st))) = wrap_parity_candidates.get(reg)
+                && handled_ring_regs.contains(stage_r)
+                && ring_mods.get(stage_r) == Some(&Some(*n_st))
+                && let Some((init_e, _)) = env.regs.get(reg).and_then(|v| self.sym_as_linear(v))
+                && let Some(init_c @ (0 | 1)) = expr_as_const(&init_e)
+            {
+                let tv = self.var_table.fresh(
+                    "loop_wrap_parity",
+                    VarUniformity::Cta,
+                    Some(0),
+                    Some(1),
+                    None,
+                );
                 env.regs.insert(
                     reg.clone(),
                     SymVal::ParityToggle {
@@ -1236,8 +1475,9 @@ impl<'a> LowerCtx<'a> {
                             };
                             (mn, init_const, None)
                         };
-                        let iv = self.var_table.fresh(
+                        let iv = self.var_table.fresh_with_kind(
                             "loop_iv",
+                            VarKind::LoopIv,
                             VarUniformity::from_scope(scope),
                             min_v,
                             max_v,
@@ -1258,12 +1498,27 @@ impl<'a> LowerCtx<'a> {
                             });
                         }
                         if uncond {
+                            let trip_def = expr_add(
+                                &init_e,
+                                &expr_scale(&expr_var(trip_var, VarScope::ThreadLocal), step),
+                            );
+                            self.var_table.set_linear_def(iv, trip_def);
                             iv_candidates.push(LoopIvCandidate {
                                 iv_var_id: iv,
                                 iv_scope: scope,
                                 init: init_e.duplicate(),
                                 step,
                                 upd_repr,
+                            });
+                            coupled_ivs.push(CoupledIvSpec {
+                                reg: reg.clone(),
+                                init_val: SymVal::Linear {
+                                    expr: init_e.duplicate(),
+                                    width: init_w,
+                                },
+                                step,
+                                iv_var_id: Some(iv),
+                                sym_row_step: None,
                             });
                         }
                         recorded_ivs.insert(reg.clone(), (init_e, step, iv));
@@ -1299,14 +1554,31 @@ impl<'a> LowerCtx<'a> {
                                 })
                             })
                             .unwrap_or(VarScope::ThreadLocal);
-                        let iter_var = self.var_table.fresh(
-                            "ptr_iter",
-                            VarUniformity::from_scope(scope),
-                            Some(0),
-                            None,
-                            None,
-                        );
-                        all_loop_iv_ids.insert(iter_var);
+                        let iter_var = if uncond {
+                            trip_var
+                        } else {
+                            let fresh = self.var_table.fresh(
+                                "ptr_iter",
+                                VarUniformity::from_scope(scope),
+                                Some(0),
+                                None,
+                                None,
+                            );
+                            all_loop_iv_ids.insert(fresh);
+                            fresh
+                        };
+                        let init_ptr = SymVal::GlobalPtr {
+                            buf_id,
+                            byte_offset: byte_offset.as_ref().map(LinearExpr::duplicate),
+                            row_col: row_col
+                                .as_ref()
+                                .map(|(r, c)| (r.duplicate(), c.duplicate())),
+                            nd_coords: nd_coords
+                                .as_ref()
+                                .map(|cs| cs.iter().map(LinearExpr::duplicate).collect()),
+                            addr_width,
+                            slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
+                        };
                         let delta = expr_scale(&expr_var(iter_var, scope), step);
                         let next_off = byte_offset.map(|bo| expr_add(&bo, &delta));
                         let next_rc = row_col.and_then(|(r, c)| {
@@ -1322,6 +1594,24 @@ impl<'a> LowerCtx<'a> {
                             }
                         });
                         if next_off.is_some() || next_rc.is_some() || next_nd.is_some() {
+                            if uncond {
+                                coupled_ivs.push(CoupledIvSpec {
+                                    reg: reg.clone(),
+                                    init_val: init_ptr,
+                                    step,
+                                    iv_var_id: None,
+                                    sym_row_step: None,
+                                });
+                                if next_off.is_some() {
+                                    ptr_trip_candidates.push(LoopIvCandidate {
+                                        iv_var_id: trip_var,
+                                        iv_scope: scope,
+                                        init: expr_const(0),
+                                        step: 1,
+                                        upd_repr,
+                                    });
+                                }
+                            }
                             env.regs.insert(
                                 reg.clone(),
                                 SymVal::GlobalPtr {
@@ -1336,6 +1626,62 @@ impl<'a> LowerCtx<'a> {
                             continue;
                         }
                     }
+                    Some(SymVal::SharedPtr {
+                        region_id,
+                        byte_offset,
+                        swizzle,
+                        target_rank,
+                    }) => {
+                        let scope = expr_scope(&byte_offset);
+                        let iter_var = if uncond {
+                            trip_var
+                        } else {
+                            let fresh = self.var_table.fresh(
+                                "smem_ptr_iter",
+                                VarUniformity::from_scope(scope),
+                                Some(0),
+                                None,
+                                None,
+                            );
+                            all_loop_iv_ids.insert(fresh);
+                            fresh
+                        };
+                        let init_sptr = SymVal::SharedPtr {
+                            region_id,
+                            byte_offset: byte_offset.duplicate(),
+                            swizzle: swizzle.clone(),
+                            target_rank: target_rank.as_ref().map(LinearExpr::duplicate),
+                        };
+                        let delta = expr_scale(&expr_var(iter_var, scope), step);
+                        if uncond {
+                            coupled_ivs.push(CoupledIvSpec {
+                                reg: reg.clone(),
+                                init_val: init_sptr,
+                                step,
+                                iv_var_id: None,
+                                sym_row_step: None,
+                            });
+                            if target_rank.is_none() {
+                                ptr_trip_candidates.push(LoopIvCandidate {
+                                    iv_var_id: trip_var,
+                                    iv_scope: scope,
+                                    init: expr_const(0),
+                                    step: 1,
+                                    upd_repr,
+                                });
+                            }
+                        }
+                        env.regs.insert(
+                            reg.clone(),
+                            SymVal::SharedPtr {
+                                region_id,
+                                byte_offset: expr_add(&byte_offset, &delta),
+                                swizzle,
+                                target_rank,
+                            },
+                        );
+                        continue;
+                    }
                     Some(SymVal::GmmaDesc {
                         region_id,
                         byte_offset,
@@ -1345,15 +1691,37 @@ impl<'a> LowerCtx<'a> {
                         encoded_const,
                     }) if step > 0 && step < 16384 => {
                         let scope = expr_scope(&byte_offset);
-                        let iter_var = self.var_table.fresh(
-                            "gmma_iter",
-                            VarUniformity::from_scope(scope),
-                            Some(0),
-                            None,
-                            None,
-                        );
-                        all_loop_iv_ids.insert(iter_var);
+                        let iter_var = if uncond {
+                            trip_var
+                        } else {
+                            let fresh = self.var_table.fresh(
+                                "gmma_iter",
+                                VarUniformity::from_scope(scope),
+                                Some(0),
+                                None,
+                                None,
+                            );
+                            all_loop_iv_ids.insert(fresh);
+                            fresh
+                        };
+                        let init_desc = SymVal::GmmaDesc {
+                            region_id,
+                            byte_offset: byte_offset.duplicate(),
+                            lbo_bytes,
+                            sbo_bytes,
+                            swizzle,
+                            encoded_const,
+                        };
                         let delta = expr_scale(&expr_var(iter_var, scope), step * 16);
+                        if uncond {
+                            coupled_ivs.push(CoupledIvSpec {
+                                reg: reg.clone(),
+                                init_val: init_desc,
+                                step,
+                                iv_var_id: None,
+                                sym_row_step: None,
+                            });
+                        }
                         env.regs.insert(
                             reg.clone(),
                             SymVal::GmmaDesc {
@@ -1393,14 +1761,35 @@ impl<'a> LowerCtx<'a> {
             {
                 let row_step = step_e.terms[0].coeff / i64::from(meta.elem_bytes.max(1));
                 let scope = crate::ptx::sym::combine_scopes(expr_scope(&r), expr_scope(&c));
-                let iter_var = self.var_table.fresh(
-                    "ptr_row_iter",
-                    VarUniformity::from_scope(scope),
-                    Some(0),
-                    None,
-                    None,
-                );
-                all_loop_iv_ids.insert(iter_var);
+                let iter_var = if uncond {
+                    trip_var
+                } else {
+                    let fresh = self.var_table.fresh(
+                        "ptr_row_iter",
+                        VarUniformity::from_scope(scope),
+                        Some(0),
+                        None,
+                        None,
+                    );
+                    all_loop_iv_ids.insert(fresh);
+                    fresh
+                };
+                if uncond {
+                    coupled_ivs.push(CoupledIvSpec {
+                        reg: reg.clone(),
+                        init_val: SymVal::GlobalPtr {
+                            buf_id,
+                            byte_offset: None,
+                            row_col: Some((r.duplicate(), c.duplicate())),
+                            nd_coords: None,
+                            addr_width,
+                            slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
+                        },
+                        step: 0,
+                        iv_var_id: None,
+                        sym_row_step: Some(row_step),
+                    });
+                }
                 let next_r = expr_add(&r, &expr_scale(&expr_var(iter_var, scope), row_step));
                 env.regs.insert(
                     reg.clone(),
@@ -1418,14 +1807,17 @@ impl<'a> LowerCtx<'a> {
             let scope = sym_scope_opt(prev.as_ref());
             env.regs.insert(reg.clone(), SymVal::Opaque { scope });
         }
-        (
+        iv_candidates.extend(ptr_trip_candidates);
+        LoopPrepResult {
             recorded_ivs,
             iv_candidates,
             all_loop_iv_ids,
             toggle_candidates,
             stage_var_shifts,
             ring_stage_links,
-        )
+            trip_var,
+            coupled_ivs,
+        }
     }
 
     fn emit_guarded_if(
@@ -2013,6 +2405,160 @@ fn intersect_iv_reprs(upd: Option<IvRepr>, cmp: Option<IvRepr>) -> Option<(i64, 
     (lo <= hi).then_some((lo, hi))
 }
 
+struct CoupledIvSpec {
+    reg: String,
+    init_val: SymVal,
+    step: i64,
+    iv_var_id: Option<u32>,
+    sym_row_step: Option<i64>,
+}
+
+struct LoopPrepResult {
+    recorded_ivs: BTreeMap<String, (LinearExpr, i64, u32)>,
+    iv_candidates: Vec<LoopIvCandidate>,
+    all_loop_iv_ids: BTreeSet<u32>,
+    toggle_candidates: Vec<(u32, i64)>,
+    stage_var_shifts: Vec<(u32, u32)>,
+    ring_stage_links: Vec<(u32, i64, i64)>,
+    trip_var: u32,
+    coupled_ivs: Vec<CoupledIvSpec>,
+}
+
+fn compute_exact_loop_trips(
+    b: &LoopBound,
+    loop_kind: LoopKind,
+    var_table: &crate::ptx::VarTable,
+) -> Option<LinearExpr> {
+    let eff_step = b.iv_coeff.checked_mul(b.step)?;
+    if eff_step == 0 {
+        return None;
+    }
+    let init_scaled = expr_scale(&b.init, b.iv_coeff);
+    match loop_kind {
+        LoopKind::DoWhile => {
+            if !matches!(b.op, CmpOp::Ne | CmpOp::Lt | CmpOp::Gt) {
+                return None;
+            }
+            let after_last = expr_add(&b.bound, &expr_const(eff_step));
+            let span = expr_sub(&after_last, &init_scaled);
+            let trips = expr_div_exact(&span, eff_step)?;
+            if matches!(b.op, CmpOp::Ne)
+                || var_table.expr_is_provably_nonneg(&expr_sub(&trips, &expr_const(1)))
+            {
+                Some(trips)
+            } else {
+                None
+            }
+        }
+        LoopKind::While => {
+            if !matches!(b.op, CmpOp::Ne | CmpOp::Lt | CmpOp::Gt) {
+                return None;
+            }
+            let span = expr_sub(&b.bound, &init_scaled);
+            let trips = expr_div_exact(&span, eff_step)?;
+            if var_table.expr_is_provably_nonneg(&trips) {
+                Some(trips)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn advance_coupled_sym_val(
+    init_val: &SymVal,
+    trips: &LinearExpr,
+    step: i64,
+    sym_row_step: Option<i64>,
+    buffers_by_id: &BTreeMap<u32, super::BufferMeta>,
+) -> Option<SymVal> {
+    match init_val {
+        SymVal::Linear { expr, width } => Some(SymVal::Linear {
+            expr: expr_add(expr, &expr_scale(trips, step)),
+            width: *width,
+        }),
+        SymVal::WidenedLinear { expr, width } => Some(SymVal::WidenedLinear {
+            expr: expr_add(expr, &expr_scale(trips, step)),
+            width: *width,
+        }),
+        SymVal::GlobalPtr {
+            buf_id,
+            byte_offset,
+            row_col,
+            nd_coords,
+            addr_width,
+            slot_expr,
+        } => {
+            if let Some(row_step) = sym_row_step {
+                let (r, c) = row_col.as_ref()?;
+                return Some(SymVal::GlobalPtr {
+                    buf_id: *buf_id,
+                    byte_offset: None,
+                    row_col: Some((expr_add(r, &expr_scale(trips, row_step)), c.duplicate())),
+                    nd_coords: None,
+                    addr_width: *addr_width,
+                    slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
+                });
+            }
+            let elem_b = i64::from(buffers_by_id.get(buf_id).map(|m| m.elem_bytes).unwrap_or(1));
+            let delta = expr_scale(trips, step);
+            let next_off = byte_offset.as_ref().map(|bo| expr_add(bo, &delta));
+            let next_rc = row_col.as_ref().and_then(|(r, c)| {
+                expr_div_exact(&delta, elem_b).map(|dc| (r.duplicate(), expr_add(c, &dc)))
+            });
+            let next_nd = nd_coords.as_ref().and_then(|cs| {
+                let dc = expr_div_exact(&delta, elem_b)?;
+                let mut out: Vec<LinearExpr> = cs.iter().map(LinearExpr::duplicate).collect();
+                if let Some(last) = out.last_mut() {
+                    *last = expr_add(last, &dc);
+                    Some(out)
+                } else {
+                    None
+                }
+            });
+            if next_off.is_some() || next_rc.is_some() || next_nd.is_some() {
+                Some(SymVal::GlobalPtr {
+                    buf_id: *buf_id,
+                    byte_offset: next_off,
+                    row_col: next_rc,
+                    nd_coords: next_nd,
+                    addr_width: *addr_width,
+                    slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
+                })
+            } else {
+                None
+            }
+        }
+        SymVal::SharedPtr {
+            region_id,
+            byte_offset,
+            swizzle,
+            target_rank,
+        } => Some(SymVal::SharedPtr {
+            region_id: *region_id,
+            byte_offset: expr_add(byte_offset, &expr_scale(trips, step)),
+            swizzle: swizzle.clone(),
+            target_rank: target_rank.as_ref().map(LinearExpr::duplicate),
+        }),
+        SymVal::GmmaDesc {
+            region_id,
+            byte_offset,
+            lbo_bytes,
+            sbo_bytes,
+            swizzle,
+            encoded_const,
+        } => Some(SymVal::GmmaDesc {
+            region_id: *region_id,
+            byte_offset: expr_add(byte_offset, &expr_scale(trips, step.saturating_mul(16))),
+            lbo_bytes: *lbo_bytes,
+            sbo_bytes: *sbo_bytes,
+            swizzle: *swizzle,
+            encoded_const: *encoded_const,
+        }),
+        _ => None,
+    }
+}
+
 struct LoopIvCandidate {
     iv_var_id: u32,
     iv_scope: VarScope,
@@ -2096,17 +2642,6 @@ fn collect_pred_conjuncts(pred: &PredVal, out: &mut Vec<LinearCmp>) {
             collect_pred_conjuncts(b, out);
         }
         PredVal::Const(_) | PredVal::Or(_, _) | PredVal::Opaque { .. } => {}
-    }
-}
-
-fn flip_cmp_op(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Eq => CmpOp::Eq,
-        CmpOp::Ne => CmpOp::Ne,
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
     }
 }
 

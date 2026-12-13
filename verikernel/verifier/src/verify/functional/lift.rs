@@ -17,7 +17,8 @@ use super::mma::{
 use crate::ptx::VarTable;
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::cfg::{CanonicalLoopShape, Cfg, Terminator, inst_at};
-use crate::ptx::lower::{LoopHeaderMeta, LoweredKernel, TmaSiteMeta};
+use crate::ptx::lower::{LoopHeaderMeta, LoweredKernel, SharedSiteMeta, TmaSiteMeta};
+use crate::ptx::sym::{PredVal, filter_finite_domain_values, flip_cmp_op};
 use crate::spec::{BlockQuantFormat, OpSpec, SpecDType};
 use crate::verify::SmemSpan;
 use std::collections::{BTreeMap, BTreeSet};
@@ -198,14 +199,135 @@ impl RegState {
     }
 }
 
+/// Loop-carried TMA tile stream published by a producer warpgroup loop and consumed across
+/// `mbarrier` handoffs by sibling consumer warpgroups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PublishedTmaStream {
+    region_id: u32,
+    tile: SmemRegionContent,
+    prod_iv_var: u32,
+    prod_iv_lo: IdxExpr,
+    prod_iv_hi: IdxExpr,
+    prod_iv_step: i64,
+    /// Producer ring stage variables `(var_id, modulus, init_0)` referenced by `tile`.
+    prod_ring_vars: Vec<(u32, i64, i64)>,
+}
+
+/// Compound predicate formula tracked for `.pred` registers (`setp` + `and`/`or`/`not`/`mov`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PredFormula {
+    Atom(IdxGuard),
+    And(Box<PredFormula>, Box<PredFormula>),
+    Or(Box<PredFormula>, Box<PredFormula>),
+}
+
+impl PredFormula {
+    fn negated(&self) -> Self {
+        match self {
+            Self::Atom(g) => Self::Atom(g.negated()),
+            Self::And(a, b) => Self::Or(Box::new(a.negated()), Box::new(b.negated())),
+            Self::Or(a, b) => Self::And(Box::new(a.negated()), Box::new(b.negated())),
+        }
+    }
+
+    fn as_atom(&self) -> Option<&IdxGuard> {
+        match self {
+            Self::Atom(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    fn as_conjunction(&self) -> Option<Vec<IdxGuard>> {
+        let mut out = Vec::new();
+        fn collect(f: &PredFormula, out: &mut Vec<IdxGuard>) -> bool {
+            match f {
+                PredFormula::Atom(g) => {
+                    out.push(g.clone());
+                    true
+                }
+                PredFormula::And(a, b) => collect(a, out) && collect(b, out),
+                PredFormula::Or(_, _) => false,
+            }
+        }
+        collect(self, &mut out).then_some(out)
+    }
+
+    fn eval_const(&self, state: &LiftState) -> Option<bool> {
+        match self {
+            Self::Atom(cmp) => {
+                let g = state.apply_var_substs_guard(cmp);
+                if let Some(v) = g.eval_const() {
+                    return Some(v);
+                }
+                for kc in &state.known_cmps {
+                    if kc.op == CmpOp::Lt && kc.rhs == g.rhs {
+                        if g.op == CmpOp::Lt
+                            && kc.lhs.sub(&g.lhs).as_const().is_some_and(|d| d >= 0)
+                        {
+                            return Some(true);
+                        }
+                        if g.op == CmpOp::Ge
+                            && kc.lhs.sub(&g.lhs).as_const().is_some_and(|d| d >= 0)
+                        {
+                            return Some(false);
+                        }
+                    }
+                    if let Some(imp) = idx_guard_implies_other(kc, &g) {
+                        return Some(imp);
+                    }
+                }
+                None
+            }
+            Self::And(a, b) => match (a.eval_const(state), b.eval_const(state)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            Self::Or(a, b) => match (a.eval_const(state), b.eval_const(state)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+        }
+    }
+
+    fn build_ite(&self, then_val: TensorExpr, else_val: TensorExpr) -> TensorExpr {
+        if let Some(cs) = self.as_conjunction() {
+            return TensorExpr::Ite {
+                cond: cs,
+                then_val: Box::new(then_val),
+                else_val: Box::new(else_val),
+            };
+        }
+        if let Some(neg_cs) = self.negated().as_conjunction() {
+            return TensorExpr::Ite {
+                cond: neg_cs,
+                then_val: Box::new(else_val),
+                else_val: Box::new(then_val),
+            };
+        }
+        match self {
+            Self::Atom(g) => TensorExpr::Ite {
+                cond: vec![g.clone()],
+                then_val: Box::new(then_val),
+                else_val: Box::new(else_val),
+            },
+            Self::Or(a, b) => a.build_ite(then_val.clone(), b.build_ite(then_val, else_val)),
+            Self::And(a, b) => a.build_ite(b.build_ite(then_val, else_val.clone()), else_val),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct LiftState {
     regs: BTreeMap<String, RegState>,
     smem: BTreeMap<u32, Vec<SmemSliceEntry>>,
+    published_tma_streams: Vec<PublishedTmaStream>,
     async_proxy_clean: bool,
+    cluster_synced: bool,
     known_preds: BTreeMap<String, bool>,
     known_cmps: Vec<IdxGuard>,
-    pred_cmps: BTreeMap<String, IdxGuard>,
+    pred_cmps: BTreeMap<String, PredFormula>,
     float_preds: BTreeMap<String, FloatPred>,
     /// Active concrete substitutions for loop/ring-stage probing (`var_id -> IdxExpr`).
     var_substs: BTreeMap<u32, IdxExpr>,
@@ -540,6 +662,7 @@ pub(super) struct LiftCtx<'a> {
     pub(super) spec: &'a OpSpec,
     pub(super) buf_ranks: BTreeMap<String, usize>,
     pub(super) stores: BTreeMap<String, Vec<RecordedStore>>,
+    emitted_tma_tiles: Vec<(u32, SmemRegionContent)>,
     pub(super) next_bound_id: u32,
     pub(super) budget_exhausted: bool,
 }
@@ -551,6 +674,7 @@ impl<'a> LiftCtx<'a> {
             spec,
             buf_ranks: spec_buffer_ranks(spec),
             stores: BTreeMap::new(),
+            emitted_tma_tiles: Vec::new(),
             next_bound_id: 10_000,
             budget_exhausted: false,
         }
@@ -580,6 +704,21 @@ impl<'a> LiftCtx<'a> {
             &self.buf_ranks,
         );
         state.apply_var_substs_guard(&raw)
+    }
+
+    fn expand_pred_val(&self, pv: &PredVal, state: &LiftState) -> Option<PredFormula> {
+        match pv {
+            PredVal::Cmp(c) => Some(PredFormula::Atom(self.expand_cmp(c, state))),
+            PredVal::And(a, b) => Some(PredFormula::And(
+                Box::new(self.expand_pred_val(a, state)?),
+                Box::new(self.expand_pred_val(b, state)?),
+            )),
+            PredVal::Or(a, b) => Some(PredFormula::Or(
+                Box::new(self.expand_pred_val(a, state)?),
+                Box::new(self.expand_pred_val(b, state)?),
+            )),
+            PredVal::Const(_) | PredVal::Opaque { .. } => None,
+        }
     }
 }
 
@@ -796,6 +935,14 @@ fn seed_published_tma_tiles(pre: &LiftState, prod: &LiftState, dst: &mut LiftSta
             }
         }
     }
+    for stream in &prod.published_tma_streams {
+        if !pre.published_tma_streams.contains(stream)
+            && !dst.published_tma_streams.contains(stream)
+        {
+            dst.published_tma_streams.push(stream.clone());
+            seeded = true;
+        }
+    }
     seeded
 }
 
@@ -848,32 +995,67 @@ fn eval_guard_known(pred_reg: &str, negated: bool, state: &LiftState) -> Option<
     if let Some(&v) = state.known_preds.get(pred_reg) {
         return Some(if negated { !v } else { v });
     }
-    if let Some(cmp) = state.pred_cmps.get(pred_reg) {
-        let g = state.apply_var_substs_guard(cmp);
-        if let Some(v) = g.eval_const() {
-            return Some(if negated { !v } else { v });
-        }
-        for kc in &state.known_cmps {
-            if kc.op == CmpOp::Lt && kc.rhs == g.rhs {
-                if g.op == CmpOp::Lt && kc.lhs.sub(&g.lhs).as_const().is_some_and(|d| d >= 0) {
-                    return Some(!negated);
-                }
-                if g.op == CmpOp::Ge && kc.lhs.sub(&g.lhs).as_const().is_some_and(|d| d >= 0) {
-                    return Some(negated);
-                }
-            }
-        }
+    if let Some(formula) = state.pred_cmps.get(pred_reg)
+        && let Some(v) = formula.eval_const(state)
+    {
+        return Some(if negated { !v } else { v });
     }
     None
 }
 
-fn pred_to_idx_guard(pred_reg: &str, negated: bool, state: &LiftState) -> Option<IdxGuard> {
+fn pred_to_pred_formula(pred_reg: &str, negated: bool, state: &LiftState) -> Option<PredFormula> {
     let base = state.pred_cmps.get(pred_reg)?;
     Some(if negated {
         base.negated()
     } else {
         base.clone()
     })
+}
+
+fn pred_to_idx_guard(pred_reg: &str, negated: bool, state: &LiftState) -> Option<IdxGuard> {
+    pred_to_pred_formula(pred_reg, negated, state)?
+        .as_atom()
+        .cloned()
+}
+
+fn eval_pred_formula_op(op: Option<&Operand>, state: &LiftState) -> Option<PredFormula> {
+    match op {
+        Some(Operand::Reg(r) | Operand::Ident(r)) => {
+            if let Some(stripped) = r.strip_prefix('!') {
+                state.pred_cmps.get(stripped).map(PredFormula::negated)
+            } else {
+                state.pred_cmps.get(r).cloned()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn apply_cluster_rank_subst(
+    mut rv: RegState,
+    sm: &SharedSiteMeta,
+    is_cluster_slot_map: bool,
+    state: &LiftState,
+    vars: &VarTable,
+    ctx: &LiftCtx<'_>,
+) -> RegState {
+    if is_cluster_slot_map {
+        return rv;
+    }
+    if let Some(ref dest_rank_expr) = sm.dest_rank {
+        if !state.cluster_synced {
+            return RegState::opaque("peer DSMEM mapa load before barrier.cluster.wait");
+        }
+        let peer_rank = ctx.expand_linear(dest_rank_expr, state);
+        if let Some(rank_var) = vars.id_of("cluster_ctarank") {
+            rv.expr = subst_var(&rv.expr, rank_var, &peer_rank);
+        }
+    } else if let Some(rank_var) = vars.id_of("cluster_ctarank")
+        && let Some(r) = state.proven_var_const(rank_var)
+    {
+        rv.expr = subst_var(&rv.expr, rank_var, &IdxExpr::constant(r));
+    }
+    rv
 }
 
 fn join_lift_states(
@@ -889,7 +1071,8 @@ fn join_lift_states(
     let mut keys = BTreeSet::new();
     keys.extend(a.regs.keys());
     keys.extend(b.regs.keys());
-    let guard_opt = pred_to_idx_guard(pred_reg, negated, pre);
+    let formula_opt = pred_to_pred_formula(pred_reg, negated, pre);
+    let guard_opt = formula_opt.as_ref().and_then(|f| f.as_atom().cloned());
     let neg_label = pred_label
         .strip_prefix('!')
         .map_or_else(|| format!("!{pred_label}"), str::to_string);
@@ -905,27 +1088,15 @@ fn join_lift_states(
                     (None, Some((v, d, None))) => Some((*v, *d, Some(neg_label.clone()))),
                     _ => None,
                 };
-                let joined_expr = if let Some(ref g) = guard_opt {
-                    TensorExpr::Ite {
-                        cond: vec![g.clone()],
-                        then_val: Box::new(va.expr.clone()),
-                        else_val: Box::new(vb.expr.clone()),
-                    }
+                let joined_expr = if let Some(ref f) = formula_opt {
+                    f.build_ite(va.expr.clone(), vb.expr.clone())
                 } else {
                     TensorExpr::Opaque(format!("branch join on unmodeled predicate `{pred_label}`"))
                 };
-                let joined_pack2 = match (&va.pack2, &vb.pack2, &guard_opt) {
-                    (Some(pa), Some(pb), Some(g)) => Some(Box::new((
-                        TensorExpr::Ite {
-                            cond: vec![g.clone()],
-                            then_val: Box::new(pa.0.clone()),
-                            else_val: Box::new(pb.0.clone()),
-                        },
-                        TensorExpr::Ite {
-                            cond: vec![g.clone()],
-                            then_val: Box::new(pa.1.clone()),
-                            else_val: Box::new(pb.1.clone()),
-                        },
+                let joined_pack2 = match (&va.pack2, &vb.pack2, &formula_opt) {
+                    (Some(pa), Some(pb), Some(f)) => Some(Box::new((
+                        f.build_ite(pa.0.clone(), pb.0.clone()),
+                        f.build_ite(pa.1.clone(), pb.1.clone()),
                     ))),
                     _ => None,
                 };
@@ -1033,10 +1204,18 @@ fn join_lift_states(
             float_preds.insert(p.clone(), fa.clone());
         }
     }
+    let mut published_tma_streams = a.published_tma_streams.clone();
+    for s in &b.published_tma_streams {
+        if !published_tma_streams.contains(s) {
+            published_tma_streams.push(s.clone());
+        }
+    }
     LiftState {
         regs,
         smem,
+        published_tma_streams,
         async_proxy_clean: a.async_proxy_clean && b.async_proxy_clean,
+        cluster_synced: a.cluster_synced && b.cluster_synced,
         known_preds: pre.known_preds.clone(),
         known_cmps: pre.known_cmps.clone(),
         pred_cmps,
@@ -1061,6 +1240,109 @@ fn is_warp_leader_warpid_write(
         && branch_state.tightest_upper_bound(warp_id).is_none()
 }
 
+fn specialize_wg_multi_thread_array(
+    content: &SmemRegionContent,
+    branch_state: &LiftState,
+    vars: &VarTable,
+) -> Option<SmemRegionContent> {
+    let SmemRegionContent::MultiThreadArrayND {
+        entries,
+        swizzle,
+        synced,
+    } = content
+    else {
+        return None;
+    };
+    let wg_var = vars.id_of("warpgroup_id")?;
+    let wg_val = branch_state.proven_var_const(wg_var).or_else(|| {
+        let (lo, hi) = vars.var_bounds(wg_var)?;
+        let target = IdxExpr::var(wg_var);
+        let constraints: Vec<(CmpOp, i64)> = branch_state
+            .known_cmps
+            .iter()
+            .filter_map(|c| {
+                if c.lhs == target
+                    && let Some(v) = c.rhs.as_const()
+                {
+                    Some((c.op, v))
+                } else if c.rhs == target
+                    && let Some(v) = c.lhs.as_const()
+                {
+                    Some((flip_cmp_op(c.op), v))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let surviving = filter_finite_domain_values(lo, hi, 16, &constraints)?;
+        (surviving.len() == 1).then(|| surviving[0])
+    });
+    if let Some(wg_val) = wg_val {
+        let repl = IdxExpr::constant(wg_val);
+        let spec_entries: Vec<ThreadArrayEntry> = entries
+            .iter()
+            .map(|(off, w, expr, pack2)| {
+                let new_off = off.subst_var(wg_var, &repl);
+                let new_expr = subst_var(expr, wg_var, &repl);
+                let new_pack2 = pack2.as_ref().map(|p| {
+                    Box::new((
+                        subst_var(&p.0, wg_var, &repl),
+                        subst_var(&p.1, wg_var, &repl),
+                    ))
+                });
+                (new_off, *w, new_expr, new_pack2)
+            })
+            .collect();
+        return Some(SmemRegionContent::MultiThreadArrayND {
+            entries: spec_entries,
+            swizzle: *swizzle,
+            synced: *synced,
+        });
+    }
+    // Nested warpgroup split join (e.g. `warpgroup_id != 0` joining specialized WG1 & WG2 arms):
+    // preserve already-warpgroup-free `MultiThreadArrayND` when no sub-warpgroup divergence guard is active.
+    let target = IdxExpr::var(wg_var);
+    let wg_constrained = branch_state
+        .known_cmps
+        .iter()
+        .any(|c| c.lhs == target || c.rhs == target);
+    let sub_wg_vars: Vec<u32> = [
+        "tid.x",
+        "tid.y",
+        "tid.z",
+        "laneid",
+        "warpid",
+        "wg_warp",
+        "lane_group",
+        "lane_bit0",
+        "lane_bit1",
+        "lane_bit2",
+        "lane_bit3",
+        "lane_bit4",
+    ]
+    .iter()
+    .filter_map(|name| vars.id_of(name))
+    .collect();
+    let has_sub_wg_guard = branch_state.known_cmps.iter().any(|c| {
+        sub_wg_vars.iter().any(|&sv| {
+            let a = IdxAtom::Var(sv);
+            c.lhs.terms.contains_key(&a) || c.rhs.terms.contains_key(&a)
+        })
+    });
+    let probe = IdxExpr::constant(999_999);
+    let entries_free_of_wg = entries.iter().all(|(off, _, expr, pack2)| {
+        !idx_mentions_var(off, wg_var)
+            && subst_var(expr, wg_var, &probe) == *expr
+            && pack2.as_ref().is_none_or(|p| {
+                subst_var(&p.0, wg_var, &probe) == p.0 && subst_var(&p.1, wg_var, &probe) == p.1
+            })
+    });
+    if wg_constrained && !has_sub_wg_guard && entries_free_of_wg {
+        return Some(content.clone());
+    }
+    None
+}
+
 fn join_single_smem_pair(
     rid: u32,
     pre_entry: Option<&SmemSliceEntry>,
@@ -1068,6 +1350,7 @@ fn join_single_smem_pair(
     eb: &SmemSliceEntry,
     a: &LiftState,
     b: &LiftState,
+    vars: &VarTable,
 ) -> SmemSliceEntry {
     let span = ea.span.union_with(&eb.span);
     let sa = &ea.content;
@@ -1145,6 +1428,36 @@ fn join_single_smem_pair(
             synced: ta.synced && tb.synced,
             ..ta.clone()
         })
+    } else if let (
+        Some(SmemRegionContent::MultiThreadArrayND {
+            entries: ea_entries,
+            swizzle: sw_a,
+            synced: sync_a,
+        }),
+        Some(SmemRegionContent::MultiThreadArrayND {
+            entries: eb_entries,
+            swizzle: sw_b,
+            synced: sync_b,
+        }),
+    ) = (
+        specialize_wg_multi_thread_array(sa, a, vars),
+        specialize_wg_multi_thread_array(sb, b, vars),
+    ) && sw_a == sw_b
+        && vars
+            .id_of("warpgroup_id")
+            .is_some_and(|wg| a.proven_var_const(wg) != b.proven_var_const(wg))
+    {
+        let mut merged = ea_entries;
+        for entry in eb_entries {
+            if !merged.contains(&entry) {
+                merged.push(entry);
+            }
+        }
+        SmemRegionContent::MultiThreadArrayND {
+            entries: merged,
+            swizzle: sw_a,
+            synced: sync_a && sync_b,
+        }
     } else {
         SmemRegionContent::Opaque(format!("divergent smem writes on region#{rid}"))
     };
@@ -1170,7 +1483,7 @@ fn join_smem_slices(
             None
         };
         return vec![join_single_smem_pair(
-            rid, pre_match, &a_list[0], &b_list[0], a, b,
+            rid, pre_match, &a_list[0], &b_list[0], a, b, vars,
         )];
     }
 
@@ -1216,6 +1529,13 @@ fn join_smem_slices(
                 let ea = &a_list[comp_a[0]];
                 let pre_overlaps = pre_list.iter().any(|p| p.span.overlaps(&ea.span));
                 if !pre_overlaps
+                    && let Some(spec_mta) = specialize_wg_multi_thread_array(&ea.content, a, vars)
+                {
+                    out.push(SmemSliceEntry {
+                        span: ea.span,
+                        content: spec_mta,
+                    });
+                } else if !pre_overlaps
                     && (ea.content.is_elect_one_producer()
                         || matches!(ea.content, SmemRegionContent::SmemTile2D(_))
                         || is_warp_leader_warpid_write(&ea.content, a, vars))
@@ -1241,7 +1561,7 @@ fn join_smem_slices(
                 } else {
                     None
                 };
-                out.push(join_single_smem_pair(rid, pre_entry, ea, eb, a, b));
+                out.push(join_single_smem_pair(rid, pre_entry, ea, eb, a, b, vars));
             }
             _ => {
                 let mut u = a_list[comp_a[0]].span;
@@ -1268,6 +1588,13 @@ fn join_smem_slices(
         let eb = &b_list[j];
         let pre_overlaps = pre_list.iter().any(|p| p.span.overlaps(&eb.span));
         if !pre_overlaps
+            && let Some(spec_mta) = specialize_wg_multi_thread_array(&eb.content, b, vars)
+        {
+            out.push(SmemSliceEntry {
+                span: eb.span,
+                content: spec_mta,
+            });
+        } else if !pre_overlaps
             && (eb.content.is_elect_one_producer()
                 || matches!(eb.content, SmemRegionContent::SmemTile2D(_))
                 || is_warp_leader_warpid_write(&eb.content, b, vars))
@@ -1286,22 +1613,33 @@ fn join_smem_slices(
 
 fn record_branch_pred_facts(st: &mut LiftState, pred_reg: &str, truth: bool) {
     st.known_preds.insert(pred_reg.to_string(), truth);
-    let Some(base_cmp) = st.pred_cmps.get(pred_reg).cloned() else {
+    let Some(base_formula) = st.pred_cmps.get(pred_reg).cloned() else {
         return;
     };
-    let active_cmp = if truth { base_cmp } else { base_cmp.negated() };
-    st.known_cmps.push(active_cmp.clone());
-
-    let implied_updates: Vec<(String, bool)> = st
-        .pred_cmps
-        .iter()
-        .filter(|(other_p, _)| other_p.as_str() != pred_reg)
-        .filter_map(|(other_p, other_cmp)| {
-            idx_guard_implies_other(&active_cmp, other_cmp).map(|imp| (other_p.clone(), imp))
-        })
-        .collect();
-    for (other_p, implied) in implied_updates {
-        st.known_preds.insert(other_p, implied);
+    let active_formula = if truth {
+        base_formula
+    } else {
+        base_formula.negated()
+    };
+    let Some(conjuncts) = active_formula.as_conjunction() else {
+        return;
+    };
+    for active_cmp in conjuncts {
+        st.known_cmps.push(active_cmp.clone());
+        let implied_updates: Vec<(String, bool)> = st
+            .pred_cmps
+            .iter()
+            .filter(|(other_p, _)| other_p.as_str() != pred_reg)
+            .filter_map(|(other_p, other_f)| {
+                other_f.as_atom().and_then(|other_cmp| {
+                    idx_guard_implies_other(&active_cmp, other_cmp)
+                        .map(|imp| (other_p.clone(), imp))
+                })
+            })
+            .collect();
+        for (other_p, implied) in implied_updates {
+            st.known_preds.insert(other_p, implied);
+        }
     }
 }
 
@@ -1404,6 +1742,134 @@ fn extract_loop_trip_range(
     None
 }
 
+fn idx_mentions_var(expr: &IdxExpr, vid: u32) -> bool {
+    expr.terms.keys().any(|atom| match atom {
+        IdxAtom::Var(v) => *v == vid,
+        IdxAtom::Bound(_) => false,
+        IdxAtom::FloorDiv(inner, _) | IdxAtom::FloorMod(inner, _) => idx_mentions_var(inner, vid),
+        IdxAtom::LoadInt { coords, .. } => coords.iter().any(|c| idx_mentions_var(c, vid)),
+    })
+}
+
+fn tma_tile_mentions_var(content: &SmemRegionContent, vid: u32) -> bool {
+    let SmemRegionContent::TmaTile {
+        coords,
+        linear_row_col,
+        smem_base,
+        ..
+    } = content
+    else {
+        return false;
+    };
+    idx_mentions_var(smem_base, vid)
+        || coords.iter().any(|c| idx_mentions_var(c, vid))
+        || linear_row_col
+            .as_ref()
+            .is_some_and(|(r, c)| idx_mentions_var(r, vid) || idx_mentions_var(c, vid))
+}
+
+fn subst_tma_tile(
+    content: &SmemRegionContent,
+    map: &BTreeMap<u32, IdxExpr>,
+) -> Option<SmemRegionContent> {
+    let SmemRegionContent::TmaTile {
+        buf,
+        coords,
+        linear_row_col,
+        box_dims,
+        elem_bytes,
+        tile_bytes,
+        smem_base,
+        swizzle,
+        ..
+    } = content
+    else {
+        return None;
+    };
+    Some(SmemRegionContent::TmaTile {
+        buf: buf.clone(),
+        coords: coords
+            .iter()
+            .map(|c| subst_idx_vars_simultaneous(c, map))
+            .collect(),
+        linear_row_col: linear_row_col.as_ref().map(|(r, c)| {
+            (
+                subst_idx_vars_simultaneous(r, map),
+                subst_idx_vars_simultaneous(c, map),
+            )
+        }),
+        box_dims: box_dims.clone(),
+        elem_bytes: *elem_bytes,
+        tile_bytes: *tile_bytes,
+        smem_base: subst_idx_vars_simultaneous(smem_base, map),
+        swizzle: *swizzle,
+        synced: false,
+    })
+}
+
+fn instantiate_published_tma_streams_for_loop(
+    streams: &[PublishedTmaStream],
+    tr: &LoopTripRange,
+    hdr_meta: &LoopHeaderMeta,
+    vars: &VarTable,
+) -> Vec<(u32, SmemRegionContent)> {
+    let tr_lo = tr.lo.normalize_atomic(vars);
+    let tr_hi = tr.hi.normalize_atomic(vars);
+    let mut out = Vec::new();
+    for s in streams {
+        if s.prod_iv_step != tr.step
+            || s.prod_iv_lo.normalize_atomic(vars) != tr_lo
+            || s.prod_iv_hi.normalize_atomic(vars) != tr_hi
+        {
+            continue;
+        }
+        let mut map = BTreeMap::new();
+        map.insert(s.prod_iv_var, IdxExpr::var(tr.iv_var));
+        let mut all_rings_matched = true;
+        for &(p_var, p_mod, p_init) in &s.prod_ring_vars {
+            if let Some((c_vars, _, _)) = hdr_meta
+                .ring_cycles
+                .iter()
+                .find(|(cv, m, i0)| !cv.is_empty() && *m == p_mod && *i0 == p_init)
+            {
+                map.insert(p_var, IdxExpr::var(c_vars[0]));
+            } else {
+                all_rings_matched = false;
+                break;
+            }
+        }
+        if !all_rings_matched {
+            continue;
+        }
+        if let Some(inst_tile) = subst_tma_tile(&s.tile, &map) {
+            out.push((s.region_id, inst_tile));
+        }
+    }
+    out
+}
+
+fn seed_tma_tiles_into_state(
+    tiles: &[(u32, SmemRegionContent)],
+    state: &mut LiftState,
+    vars: &VarTable,
+) {
+    for (rid, tile) in tiles {
+        let Some(concrete_tile) = subst_tma_tile(tile, &state.var_substs) else {
+            continue;
+        };
+        if let SmemRegionContent::TmaTile {
+            ref smem_base,
+            tile_bytes,
+            swizzle,
+            ..
+        } = concrete_tile
+        {
+            let span = compute_affine_span(smem_base, tile_bytes, vars, swizzle);
+            state.write_smem_slice(*rid, span, concrete_tile);
+        }
+    }
+}
+
 fn lift_canonical_loop(
     cfg: &Cfg,
     header: usize,
@@ -1420,11 +1886,45 @@ fn lift_canonical_loop(
 
     let trip = extract_loop_trip_range(hdr_meta, state, ctx);
 
-    // 1. `N`-stage ring-buffered / double-buffered loop lifting (e.g. 2/3/4-stage `cp.async` GEMM).
+    let loop_has_mbarrier_spin = cfg.loops.get(&header).is_some_and(|nodes| {
+        nodes.iter().any(|&b| {
+            matches!(
+                cfg.loop_shapes.get(&b),
+                Some(CanonicalLoopShape::MbarrierSpin { .. })
+            )
+        })
+    });
+    let consumer_tma_streams: Vec<(u32, SmemRegionContent)> =
+        if loop_has_mbarrier_spin && !state.published_tma_streams.is_empty() {
+            trip.as_ref()
+                .map(|tr| {
+                    instantiate_published_tma_streams_for_loop(
+                        &state.published_tma_streams,
+                        tr,
+                        hdr_meta,
+                        &ctx.lowered.var_table,
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+    // 1. `N`-stage ring-buffered / double-buffered loop lifting (e.g. 2/3/4-stage `cp.async` or
+    //    warp-specialized `mbarrier` TMA ring GEMM).
     if !hdr_meta.ring_cycles.is_empty()
         && let Some(ref tr) = trip
-        && let Some(ring_state) =
-            try_lift_ring_buffered_loop(cfg, header, hdr_meta, tr, &inner_loops, state, ctx, depth)
+        && let Some(ring_state) = try_lift_ring_buffered_loop(
+            cfg,
+            header,
+            hdr_meta,
+            tr,
+            &inner_loops,
+            state,
+            &consumer_tma_streams,
+            ctx,
+            depth,
+        )
     {
         *state = ring_state;
         return Some(exit_bb);
@@ -1436,12 +1936,16 @@ fn lift_canonical_loop(
         spec: ctx.spec,
         buf_ranks: ctx.buf_ranks.clone(),
         stores: BTreeMap::new(),
+        emitted_tma_tiles: Vec::new(),
         next_bound_id: ctx.next_bound_id,
         budget_exhausted: false,
     };
 
     // Standard 2-pass symbolic loop body evaluation.
     let mut s1 = pre.clone();
+    if !consumer_tma_streams.is_empty() {
+        seed_tma_tiles_into_state(&consumer_tma_streams, &mut s1, &ctx.lowered.var_table);
+    }
     walk_loop_body_once(
         cfg,
         header,
@@ -1451,6 +1955,7 @@ fn lift_canonical_loop(
         &mut probe_ctx,
         depth,
     );
+    let emitted_tma_in_s1 = std::mem::take(&mut probe_ctx.emitted_tma_tiles);
     let mut s2 = s1.clone();
     walk_loop_body_once(
         cfg,
@@ -1468,6 +1973,35 @@ fn lift_canonical_loop(
     }
 
     let mut next_state = s1.clone();
+    if !emitted_tma_in_s1.is_empty()
+        && let Some(ref tr) = trip
+    {
+        for (rid, mut tile) in emitted_tma_in_s1 {
+            if let SmemRegionContent::TmaTile { synced, .. } = &mut tile {
+                *synced = false;
+            }
+            let prod_ring_vars: Vec<(u32, i64, i64)> = hdr_meta
+                .ring_cycles
+                .iter()
+                .filter_map(|(cv, m, i0)| {
+                    let v = *cv.first()?;
+                    tma_tile_mentions_var(&tile, v).then_some((v, *m, *i0))
+                })
+                .collect();
+            let stream = PublishedTmaStream {
+                region_id: rid,
+                tile,
+                prod_iv_var: tr.iv_var,
+                prod_iv_lo: tr.lo.clone(),
+                prod_iv_hi: tr.hi.clone(),
+                prod_iv_step: tr.step,
+                prod_ring_vars,
+            };
+            if !next_state.published_tma_streams.contains(&stream) {
+                next_state.published_tma_streams.push(stream);
+            }
+        }
+    }
     let mut all_regs = BTreeSet::new();
     all_regs.extend(pre.regs.keys());
     all_regs.extend(s1.regs.keys());
@@ -1666,6 +2200,7 @@ fn try_lift_ring_buffered_loop(
     tr: &LoopTripRange,
     inner_loops: &BTreeSet<usize>,
     pre: &LiftState,
+    consumer_tma_streams: &[(u32, SmemRegionContent)],
     ctx: &mut LiftCtx<'_>,
     depth: usize,
 ) -> Option<LiftState> {
@@ -1684,6 +2219,7 @@ fn try_lift_ring_buffered_loop(
         spec: ctx.spec,
         buf_ranks: ctx.buf_ranks.clone(),
         stores: BTreeMap::new(),
+        emitted_tma_tiles: Vec::new(),
         next_bound_id: ctx.next_bound_id,
         budget_exhausted: false,
     };
@@ -1708,6 +2244,9 @@ fn try_lift_ring_buffered_loop(
                 let stage_val = (*init_0 - (k as i64) + t_i64).rem_euclid(*modulus);
                 cur.var_substs.insert(sv, IdxExpr::constant(stage_val));
             }
+        }
+        if !consumer_tma_streams.is_empty() {
+            seed_tma_tiles_into_state(consumer_tma_streams, &mut cur, &ctx.lowered.var_table);
         }
         walk_loop_body_once(
             cfg,
@@ -2314,14 +2853,10 @@ fn write_reg(dst_reg: &str, val: RegState, inst: &PtxInst, state: &mut LiftState
             .get(dst_reg)
             .map(|r| r.expr.clone())
             .unwrap_or_else(|| TensorExpr::Opaque(format!("pre-guard `{dst_reg}`")));
-        if let Some(idx_g) = pred_to_idx_guard(&guard.pred_reg, guard.negated, state) {
+        if let Some(formula) = pred_to_pred_formula(&guard.pred_reg, guard.negated, state) {
             state.regs.insert(
                 dst_reg.to_string(),
-                RegState::from_expr(TensorExpr::Ite {
-                    cond: vec![idx_g],
-                    then_val: Box::new(val.expr),
-                    else_val: Box::new(prev),
-                }),
+                RegState::from_expr(formula.build_ite(val.expr, prev)),
             );
         } else {
             state.regs.insert(
@@ -2493,17 +3028,31 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 let slice_content = state
                     .find_smem_slice(sm.region_id, read_span)
                     .map(|e| e.content.clone());
+                let is_cluster_slot_map = matches!(
+                    &slice_content,
+                    Some(SmemRegionContent::ClusterSlotMap { .. })
+                );
                 match inst.operands.first() {
                     Some(Operand::Reg(dst)) => {
                         let rv = match &slice_content {
-                            Some(content) => read_smem_region(
-                                content,
-                                &base_off,
-                                read_sw,
-                                sm.width_bytes,
-                                state,
-                                vars,
-                            ),
+                            Some(content) => {
+                                let raw = read_smem_region(
+                                    content,
+                                    &base_off,
+                                    read_sw,
+                                    sm.width_bytes,
+                                    state,
+                                    vars,
+                                );
+                                apply_cluster_rank_subst(
+                                    raw,
+                                    sm,
+                                    is_cluster_slot_map,
+                                    state,
+                                    vars,
+                                    ctx,
+                                )
+                            }
                             None => RegState::opaque("shared load from unwritten region"),
                         };
                         write_reg(dst, rv, inst, state);
@@ -2516,14 +3065,24 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                     (k as i64) * i64::from(per_item_bytes),
                                 ));
                                 let rv = match &slice_content {
-                                    Some(content) => read_smem_region(
-                                        content,
-                                        &item_off,
-                                        read_sw,
-                                        per_item_bytes,
-                                        state,
-                                        vars,
-                                    ),
+                                    Some(content) => {
+                                        let raw = read_smem_region(
+                                            content,
+                                            &item_off,
+                                            read_sw,
+                                            per_item_bytes,
+                                            state,
+                                            vars,
+                                        );
+                                        apply_cluster_rank_subst(
+                                            raw,
+                                            sm,
+                                            is_cluster_slot_map,
+                                            state,
+                                            vars,
+                                            ctx,
+                                        )
+                                    }
                                     None => RegState::opaque("shared load from unwritten region"),
                                 };
                                 write_reg(dst, rv, inst, state);
@@ -2633,6 +3192,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                     return;
                 }
                 state.async_proxy_clean = false;
+                state.cluster_synced = false;
                 let off_idx = ctx.expand_linear(&sm.byte_offset, state);
                 let sm_sw = sm.swizzle.map(|(k, _, _)| k).unwrap_or(SwizzleKind::Linear);
                 let span = compute_affine_span(&off_idx, sm.width_bytes, vars, sm_sw);
@@ -2778,21 +3338,20 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                         }
                         _ => None,
                     };
-                    state.write_smem_slice(
-                        tma.smem_region_id,
-                        span,
-                        SmemRegionContent::TmaTile {
-                            buf: tma.buf_name.clone(),
-                            coords,
-                            linear_row_col,
-                            box_dims: tma.box_dims.clone(),
-                            elem_bytes: tma.elem_bytes,
-                            tile_bytes: tma.tile_bytes,
-                            smem_base,
-                            swizzle: tma.swizzle,
-                            synced: false,
-                        },
-                    );
+                    let tile_content = SmemRegionContent::TmaTile {
+                        buf: tma.buf_name.clone(),
+                        coords,
+                        linear_row_col,
+                        box_dims: tma.box_dims.clone(),
+                        elem_bytes: tma.elem_bytes,
+                        tile_bytes: tma.tile_bytes,
+                        smem_base,
+                        swizzle: tma.swizzle,
+                        synced: false,
+                    };
+                    ctx.emitted_tma_tiles
+                        .push((tma.smem_region_id, tile_content.clone()));
+                    state.write_smem_slice(tma.smem_region_id, span, tile_content);
                 } else if record_stores {
                     lift_tma_store(tma, src_line, &smem_base, span, state, ctx);
                 }
@@ -2935,6 +3494,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
         "stmatrix" => {
             if let Some(sm) = ctx.lowered.sites.shared_sites.get(&inst.site_id) {
                 state.async_proxy_clean = false;
+                state.cluster_synced = false;
                 let off_idx = ctx.expand_linear(&sm.byte_offset, state);
                 let sm_sw = sm.swizzle.map(|(k, _, _)| k).unwrap_or(SwizzleKind::Linear);
                 let span = compute_affine_span(&off_idx, sm.width_bytes, vars, sm_sw);
@@ -3082,6 +3642,55 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
         "bar" | "barrier" => {
             if !inst.has_modifier("warp") {
                 state.mark_all_smem_synced();
+            }
+            if inst.opcode == "barrier"
+                && inst.has_modifier("cluster")
+                && (inst.has_modifier("wait") || inst.has_modifier("sync"))
+            {
+                state.cluster_synced = true;
+            }
+        }
+        "and" | "or" if inst.has_modifier("pred") => {
+            if let Some(Operand::Reg(dst)) = inst.operands.first() {
+                state.known_preds.remove(dst);
+                state.float_preds.remove(dst);
+                let fa = eval_pred_formula_op(inst.operands.get(1), state);
+                let fb = eval_pred_formula_op(inst.operands.get(2), state);
+                match (fa, fb) {
+                    (Some(a), Some(b)) => {
+                        let comb = if inst.opcode == "and" {
+                            PredFormula::And(Box::new(a), Box::new(b))
+                        } else {
+                            PredFormula::Or(Box::new(a), Box::new(b))
+                        };
+                        state.pred_cmps.insert(dst.clone(), comb);
+                    }
+                    _ => {
+                        state.pred_cmps.remove(dst);
+                    }
+                }
+            }
+        }
+        "not" if inst.has_modifier("pred") => {
+            if let Some(Operand::Reg(dst)) = inst.operands.first() {
+                state.known_preds.remove(dst);
+                state.float_preds.remove(dst);
+                if let Some(f) = eval_pred_formula_op(inst.operands.get(1), state) {
+                    state.pred_cmps.insert(dst.clone(), f.negated());
+                } else {
+                    state.pred_cmps.remove(dst);
+                }
+            }
+        }
+        "mov" if inst.has_modifier("pred") => {
+            if let Some(Operand::Reg(dst)) = inst.operands.first() {
+                state.known_preds.remove(dst);
+                state.float_preds.remove(dst);
+                if let Some(f) = eval_pred_formula_op(inst.operands.get(1), state) {
+                    state.pred_cmps.insert(dst.clone(), f);
+                } else {
+                    state.pred_cmps.remove(dst);
+                }
             }
         }
         "mov" => match (inst.operands.first(), inst.operands.get(1)) {
@@ -3684,10 +4293,15 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
         "setp" => {
             if let Some(Operand::Reg(p)) = inst.operands.first() {
                 state.known_preds.remove(p);
-                if let Some(cmp) = ctx.lowered.sites.setp_cmps.get(&inst.site_id) {
+                if let Some(pv) = ctx.lowered.sites.setp_preds.get(&inst.site_id)
+                    && let Some(formula) = ctx.expand_pred_val(pv, state)
+                {
+                    state.pred_cmps.insert(p.clone(), formula);
+                    state.float_preds.remove(p);
+                } else if let Some(cmp) = ctx.lowered.sites.setp_cmps.get(&inst.site_id) {
                     state
                         .pred_cmps
-                        .insert(p.clone(), ctx.expand_cmp(cmp, state));
+                        .insert(p.clone(), PredFormula::Atom(ctx.expand_cmp(cmp, state)));
                     state.float_preds.remove(p);
                 } else if (inst.has_modifier("f32") || inst.has_modifier("f64"))
                     && let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2))
@@ -3749,15 +4363,11 @@ fn eval_selp(
     if let Some(&truth) = state.known_preds.get(pred_reg) {
         return if truth { va } else { vb };
     }
-    if let Some(g) = state.pred_cmps.get(pred_reg) {
-        if let Some(truth) = g.eval_const() {
+    if let Some(f) = state.pred_cmps.get(pred_reg) {
+        if let Some(truth) = f.eval_const(state) {
             return if truth { va } else { vb };
         }
-        return RegState::from_expr(TensorExpr::Ite {
-            cond: vec![g.clone()],
-            then_val: Box::new(va.expr),
-            else_val: Box::new(vb.expr),
-        });
+        return RegState::from_expr(f.build_ite(va.expr, vb.expr));
     }
     if let Some(fp) = state.float_preds.get(pred_reg) {
         // 1. Floating-point `max`/`min` via `setp.gt/lt.f32` + `selp.f32`.

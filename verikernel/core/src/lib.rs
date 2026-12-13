@@ -24,6 +24,7 @@
 pub mod algebra;
 pub mod checker;
 pub mod concurrency;
+pub mod fast_prove;
 pub mod ir;
 pub mod lifting;
 pub mod linear;

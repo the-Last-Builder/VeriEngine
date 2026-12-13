@@ -5,9 +5,9 @@
 
 use super::alu::{EvalCtx, RegState, read_store_operand, try_execute_alu, write_loaded_operand};
 use super::memory::{
-    AtomicAccess, AtomicOutcome, GlobalMemory, ResolvedTensorMap, SMEM_GENERIC_BASE, SmemState,
-    TMAP_PARAM_RAW_BASE, decode_smem_addr, eval_cvta, eval_mapa, eval_smem_addr_u32,
-    execute_atomic_or_red, has_shared_modifier, req_op, req_reg,
+    AtomicAccess, AtomicOutcome, GlobalMemory, ResolvedTensorMap, SMEM_CLUSTER_GENERIC_BASE,
+    SMEM_GENERIC_BASE, SmemState, TMAP_PARAM_RAW_BASE, decode_smem_addr, eval_cvta, eval_mapa,
+    eval_smem_addr_u32, execute_atomic_or_red, has_shared_modifier, req_op, req_reg,
 };
 use super::tma::{
     CpAsyncState, TmaCtaState, TmaThreadView, execute_cp_async, execute_cp_async_bulk,
@@ -1443,13 +1443,18 @@ fn execute_load(
         }
         loaded
     } else if addr >= SMEM_GENERIC_BASE {
-        // Generic address-space load: dispatch by address range (`SMEM_GENERIC_BASE` vs global).
-        let off = (addr - SMEM_GENERIC_BASE) as usize;
-        let loaded = cluster.smems[c_idx]
+        // Generic address-space load: dispatch CTA vs cluster-mapped shared memory.
+        let (target_cta, off) = if addr >= SMEM_CLUSTER_GENERIC_BASE {
+            let raw_addr = eval_smem_addr_u32(addr, inst.line)?;
+            decode_smem_addr(raw_addr, c_idx, cluster.smems.len(), true, inst.line)?
+        } else {
+            (c_idx, (addr - SMEM_GENERIC_BASE) as usize)
+        };
+        let loaded = cluster.smems[target_cta]
             .read_slice(off, total, "generic shared load", inst.line)?
             .to_vec();
         if let Some(tr) = trace {
-            tr.record_shared_read(c_idx, off, total, c_idx, tidx, cta_id, tid_id);
+            tr.record_shared_read(target_cta, off, total, c_idx, tidx, cta_id, tid_id);
         }
         loaded
     } else {
@@ -1550,11 +1555,31 @@ fn execute_store(
             );
         }
     } else if addr >= SMEM_GENERIC_BASE {
-        // Generic address-space store: dispatch by address range (`SMEM_GENERIC_BASE` vs global).
-        let off = (addr - SMEM_GENERIC_BASE) as usize;
-        cluster.smems[c_idx].write_slice(off, &bytes, "generic shared store", true, inst.line)?;
+        // Generic address-space store: dispatch CTA vs cluster-mapped shared memory.
+        let (target_cta, off) = if addr >= SMEM_CLUSTER_GENERIC_BASE {
+            let raw_addr = eval_smem_addr_u32(addr, inst.line)?;
+            decode_smem_addr(raw_addr, c_idx, cluster.smems.len(), true, inst.line)?
+        } else {
+            (c_idx, (addr - SMEM_GENERIC_BASE) as usize)
+        };
+        cluster.smems[target_cta].write_slice(
+            off,
+            &bytes,
+            "generic shared store",
+            true,
+            inst.line,
+        )?;
         if let Some(tr) = trace {
-            tr.record_shared_write(c_idx, off, bytes.len(), c_idx, tidx, None, cta_id, tid_id);
+            tr.record_shared_write(
+                target_cta,
+                off,
+                bytes.len(),
+                c_idx,
+                tidx,
+                None,
+                cta_id,
+                tid_id,
+            );
         }
     } else {
         let (buf_idx, off) = gmem.resolve_addr(addr, inst.line)?;

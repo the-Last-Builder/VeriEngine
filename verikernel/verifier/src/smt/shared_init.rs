@@ -7,7 +7,7 @@ use super::{
     fmt_linear_cmp_by_set, fmt_linear_expr_by_set, join_sum, push_scaled_var,
     run_non_incremental_lia_query, xor_swizzle_bits,
 };
-use crate::ptx::sym::{expr_as_const, expr_sub};
+use crate::ptx::sym::{expr_as_const, expr_sub, filter_finite_domain_values, flip_cmp_op};
 use crate::ptx::{VarTable, VarUniformity};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -20,7 +20,7 @@ fn expr_uses_non_coord_at_or_above(
 ) -> bool {
     e.terms.iter().any(|t| {
         vars.get(t.var_id)
-            .is_some_and(|v| v.uniformity >= min_uniformity && !v.is_coord)
+            .is_some_and(|v| v.uniformity >= min_uniformity && !v.is_coord())
     })
 }
 
@@ -318,6 +318,8 @@ fn try_format_constructive_1d_writer_cover_at(
     let tid_y = vars.id_of("tid.y")?;
     let tid_z = vars.id_of("tid.z")?;
     let warpid = vars.id_of("warpid")?;
+    let warpgroup_id = vars.id_of("warpgroup_id");
+    let wg_warp = vars.id_of("wg_warp");
     let laneid = vars.id_of("laneid")?;
     let lg = vars.id_of("lane_group")?;
     let lb4 = vars.id_of("lane_bit4")?;
@@ -344,9 +346,13 @@ fn try_format_constructive_1d_writer_cover_at(
         return None;
     }
 
-    let allowed: BTreeSet<u32> = [tid_x, warpid, laneid, lg, lb4, lb3, lb2, lb1, lb0]
+    let mut allowed: BTreeSet<u32> = [tid_x, warpid, laneid, lg, lb4, lb3, lb2, lb1, lb0]
         .into_iter()
         .collect();
+    if let (Some(wg_id), Some(wg_w)) = (warpgroup_id, wg_warp) {
+        allowed.insert(wg_id);
+        allowed.insert(wg_w);
+    }
 
     let mut used_thread_vars: BTreeSet<u32> = BTreeSet::new();
     let check_expr = |e: &LinearExpr, used: &mut BTreeSet<u32>| -> Option<()> {
@@ -379,9 +385,31 @@ fn try_format_constructive_1d_writer_cover_at(
         WarpLane,
         WarpGroupLo,
         WarpBits,
+        WgWarpLane(u32, u32),
+        WgWarpGroupLo(u32, u32),
+        WgWarpBits(u32, u32),
     }
 
-    let basis_kind = if [lb4, lb3, lb2]
+    let uses_wg = [warpgroup_id, wg_warp]
+        .into_iter()
+        .flatten()
+        .any(|id| used_thread_vars.contains(&id));
+    let basis_kind = if uses_wg {
+        let (wg_id, wg_w) = (warpgroup_id?, wg_warp?);
+        if [lb4, lb3, lb2]
+            .iter()
+            .any(|id| used_thread_vars.contains(id))
+        {
+            BasisKind::WgWarpBits(wg_id, wg_w)
+        } else if [lg, lb1, lb0]
+            .iter()
+            .any(|id| used_thread_vars.contains(id))
+        {
+            BasisKind::WgWarpGroupLo(wg_id, wg_w)
+        } else {
+            BasisKind::WgWarpLane(wg_id, wg_w)
+        }
+    } else if [lb4, lb3, lb2]
         .iter()
         .any(|id| used_thread_vars.contains(id))
     {
@@ -405,6 +433,9 @@ fn try_format_constructive_1d_writer_cover_at(
         BasisKind::WarpLane => vec![warpid, laneid],
         BasisKind::WarpGroupLo => vec![warpid, lg, lb1, lb0],
         BasisKind::WarpBits => vec![warpid, lb4, lb3, lb2, lb1, lb0],
+        BasisKind::WgWarpLane(wg_id, wg_w) => vec![wg_id, wg_w, laneid],
+        BasisKind::WgWarpGroupLo(wg_id, wg_w) => vec![wg_id, wg_w, lg, lb1, lb0],
+        BasisKind::WgWarpBits(wg_id, wg_w) => vec![wg_id, wg_w, lb4, lb3, lb2, lb1, lb0],
     };
 
     type ExpandedBasis = (i64, BTreeMap<u32, i64>, BTreeMap<u32, i64>);
@@ -477,6 +508,70 @@ fn try_format_constructive_1d_writer_cover_at(
                         add_basis(lb3, t.coeff.checked_mul(2)?)?;
                         add_basis(lb2, t.coeff)?;
                     } else if matches!(t.var_id, id if id == warpid || id == lb4 || id == lb3 || id == lb2 || id == lb1 || id == lb0)
+                    {
+                        add_basis(t.var_id, t.coeff)?;
+                    } else {
+                        return None;
+                    }
+                }
+                BasisKind::WgWarpLane(wg_id, wg_w) => {
+                    if t.var_id == tid_x {
+                        add_basis(wg_id, t.coeff.checked_mul(128)?)?;
+                        add_basis(wg_w, t.coeff.checked_mul(32)?)?;
+                        add_basis(laneid, t.coeff)?;
+                    } else if t.var_id == warpid {
+                        add_basis(wg_id, t.coeff.checked_mul(4)?)?;
+                        add_basis(wg_w, t.coeff)?;
+                    } else if t.var_id == wg_id || t.var_id == wg_w || t.var_id == laneid {
+                        add_basis(t.var_id, t.coeff)?;
+                    } else {
+                        return None;
+                    }
+                }
+                BasisKind::WgWarpGroupLo(wg_id, wg_w) => {
+                    if t.var_id == tid_x {
+                        add_basis(wg_id, t.coeff.checked_mul(128)?)?;
+                        add_basis(wg_w, t.coeff.checked_mul(32)?)?;
+                        add_basis(lg, t.coeff.checked_mul(4)?)?;
+                        add_basis(lb1, t.coeff.checked_mul(2)?)?;
+                        add_basis(lb0, t.coeff)?;
+                    } else if t.var_id == warpid {
+                        add_basis(wg_id, t.coeff.checked_mul(4)?)?;
+                        add_basis(wg_w, t.coeff)?;
+                    } else if t.var_id == laneid {
+                        add_basis(lg, t.coeff.checked_mul(4)?)?;
+                        add_basis(lb1, t.coeff.checked_mul(2)?)?;
+                        add_basis(lb0, t.coeff)?;
+                    } else if matches!(t.var_id, id if id == wg_id || id == wg_w || id == lg || id == lb1 || id == lb0)
+                    {
+                        add_basis(t.var_id, t.coeff)?;
+                    } else {
+                        return None;
+                    }
+                }
+                BasisKind::WgWarpBits(wg_id, wg_w) => {
+                    if t.var_id == tid_x {
+                        add_basis(wg_id, t.coeff.checked_mul(128)?)?;
+                        add_basis(wg_w, t.coeff.checked_mul(32)?)?;
+                        add_basis(lb4, t.coeff.checked_mul(16)?)?;
+                        add_basis(lb3, t.coeff.checked_mul(8)?)?;
+                        add_basis(lb2, t.coeff.checked_mul(4)?)?;
+                        add_basis(lb1, t.coeff.checked_mul(2)?)?;
+                        add_basis(lb0, t.coeff)?;
+                    } else if t.var_id == warpid {
+                        add_basis(wg_id, t.coeff.checked_mul(4)?)?;
+                        add_basis(wg_w, t.coeff)?;
+                    } else if t.var_id == laneid {
+                        add_basis(lb4, t.coeff.checked_mul(16)?)?;
+                        add_basis(lb3, t.coeff.checked_mul(8)?)?;
+                        add_basis(lb2, t.coeff.checked_mul(4)?)?;
+                        add_basis(lb1, t.coeff.checked_mul(2)?)?;
+                        add_basis(lb0, t.coeff)?;
+                    } else if t.var_id == lg {
+                        add_basis(lb4, t.coeff.checked_mul(4)?)?;
+                        add_basis(lb3, t.coeff.checked_mul(2)?)?;
+                        add_basis(lb2, t.coeff)?;
+                    } else if matches!(t.var_id, id if id == wg_id || id == wg_w || id == lb4 || id == lb3 || id == lb2 || id == lb1 || id == lb0)
                     {
                         add_basis(t.var_id, t.coeff)?;
                     } else {
@@ -573,8 +668,68 @@ fn try_format_constructive_1d_writer_cover_at(
     }
     for &vid in &basis {
         if !active_set.contains(&vid) {
+            // Honor equality guards pinning an inactive basis coordinate (e.g., `warpgroup_id == 1`
+            // on a consumer warpgroup whose tile address depends only on `wg_warp` and `laneid`).
+            let pinned_val = expanded_guards
+                .iter()
+                .find_map(|(op, (lc, lu, lb), (rc, ru, rb))| {
+                    if !matches!(op, verikernel_core::ir::CmpOp::Eq) {
+                        return None;
+                    }
+                    if lb.len() == 1
+                        && lb.get(&vid) == Some(&1)
+                        && rb.is_empty()
+                        && *lc == 0
+                        && lu.is_empty()
+                    {
+                        Some(fmt_expanded(*rc, ru, &empty_basis))
+                    } else if rb.len() == 1
+                        && rb.get(&vid) == Some(&1)
+                        && lb.is_empty()
+                        && *rc == 0
+                        && ru.is_empty()
+                    {
+                        Some(fmt_expanded(*lc, lu, &empty_basis))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    // Finite-domain witness selection for excluded inactive basis coords
+                    // (e.g. `warpgroup_id != 0 && warpgroup_id != 1` on `warpgroup_id in [0, 2]` -> `2`).
+                    let (lo, hi) = vars.var_bounds(vid)?;
+                    let constraints: Vec<(verikernel_core::ir::CmpOp, i64)> = expanded_guards
+                        .iter()
+                        .filter_map(|(op, (lc, lu, lb), (rc, ru, rb))| {
+                            if lb.len() == 1
+                                && lb.get(&vid) == Some(&1)
+                                && rb.is_empty()
+                                && *lc == 0
+                                && lu.is_empty()
+                                && ru.is_empty()
+                            {
+                                Some((*op, *rc))
+                            } else if rb.len() == 1
+                                && rb.get(&vid) == Some(&1)
+                                && lb.is_empty()
+                                && *rc == 0
+                                && ru.is_empty()
+                                && lu.is_empty()
+                            {
+                                Some((flip_cmp_op(*op), *lc))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    filter_finite_domain_values(lo, hi, 16, &constraints)?
+                        .into_iter()
+                        .next()
+                        .map(fmt_int)
+                });
+            let val_smt = pinned_val.unwrap_or_else(|| "0".to_string());
             let _ = writeln!(out, "(declare-const {tag}_v_{vid} Int)");
-            let _ = writeln!(out, "(assert (= {tag}_v_{vid} 0))");
+            let _ = writeln!(out, "(assert (= {tag}_v_{vid} {val_smt}))");
         }
     }
 
@@ -586,6 +741,15 @@ fn try_format_constructive_1d_writer_cover_at(
         ),
         BasisKind::WarpBits => format!(
             "(+ (* 32 {tag}_v_{warpid}) (* 16 {tag}_v_{lb4}) (* 8 {tag}_v_{lb3}) (* 4 {tag}_v_{lb2}) (* 2 {tag}_v_{lb1}) {tag}_v_{lb0})"
+        ),
+        BasisKind::WgWarpLane(wg_id, wg_w) => {
+            format!("(+ (* 128 {tag}_v_{wg_id}) (* 32 {tag}_v_{wg_w}) {tag}_v_{laneid})")
+        }
+        BasisKind::WgWarpGroupLo(wg_id, wg_w) => format!(
+            "(+ (* 128 {tag}_v_{wg_id}) (* 32 {tag}_v_{wg_w}) (* 4 {tag}_v_{lg}) (* 2 {tag}_v_{lb1}) {tag}_v_{lb0})"
+        ),
+        BasisKind::WgWarpBits(wg_id, wg_w) => format!(
+            "(+ (* 128 {tag}_v_{wg_id}) (* 32 {tag}_v_{wg_w}) (* 16 {tag}_v_{lb4}) (* 8 {tag}_v_{lb3}) (* 4 {tag}_v_{lb2}) (* 2 {tag}_v_{lb1}) {tag}_v_{lb0})"
         ),
     };
     let _ = writeln!(out, "(declare-const {tag}_tid_x Int)");
@@ -810,7 +974,7 @@ fn writer_quantified_var_set(
     // Include CTA-level cluster coordinates when quantifying over remote cluster CTAs.
     if is_remote_cluster {
         for v in vars.all() {
-            if v.uniformity == VarUniformity::Cta && v.is_coord {
+            if v.uniformity == VarUniformity::Cta && v.is_coord() {
                 set.insert(v.id);
             }
         }

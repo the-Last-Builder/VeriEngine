@@ -518,7 +518,8 @@ pub fn build_and_validate_cfg(entry: &PtxEntry) -> Result<Cfg, LowerError> {
         }
     }
 
-    // Forward DAG post-dominators (with virtual exit `n`).
+    // Exact CFG post-dominators (with virtual exit `n` for `Return` blocks so loop latches
+    // targeting a loop header via a back-edge never act as spurious function exits).
     let exit_node = n;
     let mut pdom: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n + 1];
     let mut all_with_exit = reachable.clone();
@@ -532,16 +533,12 @@ pub fn build_and_validate_cfg(entry: &PtxEntry) -> Result<Cfg, LowerError> {
     while pchanged {
         pchanged = false;
         for &u in reachable.iter().rev() {
-            let succs: Vec<usize> = dag_succ
-                .get(&u)
-                .map(|s| {
-                    if s.is_empty() {
-                        vec![exit_node]
-                    } else {
-                        s.clone()
-                    }
-                })
-                .unwrap_or_else(|| vec![exit_node]);
+            let cfg_succs = blocks[u].successors();
+            let succs: Vec<usize> = if cfg_succs.is_empty() {
+                vec![exit_node]
+            } else {
+                cfg_succs
+            };
             let mut inter = pdom[succs[0]].clone();
             for &s in &succs[1..] {
                 inter = inter.intersection(&pdom[s]).copied().collect();
@@ -687,69 +684,62 @@ fn validate_canonical_loops(
         }
 
         // 3. Otherwise validate canonical bottom-tested `do-while` loop:
-        //    - exactly 1 back-edge `back_edge_src -> header`
-        //    - either `back_edge_src` directly CondBranches between `header` and `exit_bb`, OR
-        //      `back_edge_src` is an empty unconditional trampoline whose unique in-loop
-        //      predecessor `latch_cond_bb` CondBranches between `back_edge_src` and `exit_bb`.
+        //    - at least 1 back-edge `u -> header`; exactly 1 back-edge is the conditional exit
+        //      latch (either `back_edge_src` directly CondBranches between `header` and `exit_bb`,
+        //      or `back_edge_src` is an empty unconditional trampoline whose unique in-loop
+        //      predecessor `latch_cond_bb` CondBranches between `back_edge_src` and `exit_bb`),
+        //      and any additional back-edges must be unconditional (`Goto`/`Fallthrough`) to `header`.
         //    - every exit edge comes from `latch_cond_bb` (or optionally a pure `header` check
         //      branching to the exact same `exit_bb`).
-        if loop_back_edges.len() != 1 {
-            return Err(LowerError::contract(
-                hdr_line,
-                "bottom-tested loop with multiple back-edges is forbidden in canonical PTX",
-            ));
-        }
-        let back_edge_src = loop_back_edges[0];
-        let latch_cond_bb = match &cfg.blocks[back_edge_src].term {
-            Terminator::CondBranch {
-                target,
-                fallthrough,
-                ..
-            } if (*target == header && *fallthrough == exit_bb)
-                || (*fallthrough == header && *target == exit_bb) =>
-            {
-                back_edge_src
-            }
-            Terminator::Goto(t) | Terminator::Fallthrough(t)
-                if *t == header && cfg.blocks[back_edge_src].is_empty() =>
-            {
-                let in_loop_preds: Vec<usize> = preds[back_edge_src]
-                    .iter()
-                    .copied()
-                    .filter(|p| loop_nodes.contains(p))
-                    .collect();
-                if in_loop_preds.len() != 1 {
+        let mut cond_latches: Vec<(usize, usize)> = Vec::new();
+        for &cand in &loop_back_edges {
+            match &cfg.blocks[cand].term {
+                Terminator::CondBranch {
+                    target,
+                    fallthrough,
+                    ..
+                } if (*target == header && *fallthrough == exit_bb)
+                    || (*fallthrough == header && *target == exit_bb) =>
+                {
+                    cond_latches.push((cand, cand));
+                }
+                Terminator::Goto(t) | Terminator::Fallthrough(t) if *t == header => {
+                    if cfg.blocks[cand].is_empty() {
+                        let in_loop_preds: Vec<usize> = preds[cand]
+                            .iter()
+                            .copied()
+                            .filter(|p| loop_nodes.contains(p))
+                            .collect();
+                        if in_loop_preds.len() == 1 {
+                            let cond_bb = in_loop_preds[0];
+                            if let Terminator::CondBranch {
+                                target,
+                                fallthrough,
+                                ..
+                            } = &cfg.blocks[cond_bb].term
+                                && ((*target == cand && *fallthrough == exit_bb)
+                                    || (*fallthrough == cand && *target == exit_bb))
+                            {
+                                cond_latches.push((cond_bb, cand));
+                            }
+                        }
+                    }
+                }
+                _ => {
                     return Err(LowerError::contract(
                         hdr_line,
-                        "non-canonical trampoline latch in bottom-tested loop",
+                        "non-canonical back-edge terminator in bottom-tested loop",
                     ));
                 }
-                let cond_bb = in_loop_preds[0];
-                match &cfg.blocks[cond_bb].term {
-                    Terminator::CondBranch {
-                        target,
-                        fallthrough,
-                        ..
-                    } if (*target == back_edge_src && *fallthrough == exit_bb)
-                        || (*fallthrough == back_edge_src && *target == exit_bb) =>
-                    {
-                        cond_bb
-                    }
-                    _ => {
-                        return Err(LowerError::contract(
-                            hdr_line,
-                            "non-canonical loop latch must branch between loop header and exit block",
-                        ));
-                    }
-                }
             }
-            _ => {
-                return Err(LowerError::contract(
-                    hdr_line,
-                    "loop is neither a pre-tested while loop nor a canonical bottom-tested do-while latch",
-                ));
-            }
-        };
+        }
+        if cond_latches.len() != 1 {
+            return Err(LowerError::contract(
+                hdr_line,
+                "loop is neither a pre-tested while loop nor a canonical bottom-tested do-while latch",
+            ));
+        }
+        let (latch_cond_bb, back_edge_src) = cond_latches[0];
 
         let mut header_has_exit = false;
         for &src in &exit_sources {

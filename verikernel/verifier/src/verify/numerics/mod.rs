@@ -23,7 +23,8 @@ use loops::{eval_block_insts, extract_loop_trip_bounds, summarize_natural_loop};
 use transfer::{
     TransferCtx, eval_float_operand, eval_minmax_est, extract_global_store_value,
     inst_float_format, is_float_inst, min_nonzero_for, min_pos_normal_for,
-    ptx_float_mod_matches_dtype, smem_span_from_offset, spec_float_param_est, transfer_inst,
+    ptx_float_mod_matches_dtype, refine_state_for_branch, smem_span_from_offset,
+    spec_float_param_est, transfer_inst,
 };
 
 use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS};
@@ -386,6 +387,62 @@ pub(super) fn compute_rpo_rank(cfg: &crate::ptx::cfg::Cfg) -> Vec<usize> {
     rank
 }
 
+const MAX_POWERSET_DISJUNCTS: usize = 4;
+
+fn fold_disjuncts(disjuncts: &[BlockState]) -> Option<BlockState> {
+    let mut acc = disjuncts.first()?.clone();
+    for st in &disjuncts[1..] {
+        acc = BlockState::join(&acc, st);
+    }
+    Some(acc)
+}
+
+fn propagate_disjunct_edge(
+    succ: usize,
+    incoming: BlockState,
+    is_back: bool,
+    rpo_rank: &[usize],
+    in_disjuncts: &mut [Vec<BlockState>],
+    worklist: &mut BTreeSet<(usize, usize)>,
+) {
+    let slot = &mut in_disjuncts[succ];
+    let changed = if slot.is_empty() {
+        slot.push(incoming);
+        true
+    } else if is_back {
+        let prev = fold_disjuncts(slot).unwrap_or_default();
+        let next = BlockState::widen_loop(&prev, &incoming);
+        if slot.len() == 1 && slot[0] == next {
+            false
+        } else {
+            slot.clear();
+            slot.push(next);
+            true
+        }
+    } else if slot.iter().any(|s| s == &incoming) {
+        false
+    } else if slot.len() < MAX_POWERSET_DISJUNCTS {
+        slot.push(incoming);
+        true
+    } else {
+        // Merge into an existing slot sharing the same `int_ranges` shape if possible, else last slot.
+        let merge_idx = slot
+            .iter()
+            .position(|s| s.int_ranges == incoming.int_ranges)
+            .unwrap_or(slot.len() - 1);
+        let merged = BlockState::join(&slot[merge_idx], &incoming);
+        if merged != slot[merge_idx] {
+            slot[merge_idx] = merged;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        worklist.insert((rpo_rank[succ], succ));
+    }
+}
+
 fn run_cfg_forward_pass(
     ctx: &TransferCtx<'_>,
     nested_loop_headers: &BTreeSet<usize>,
@@ -393,16 +450,16 @@ fn run_cfg_forward_pass(
     let cfg = &ctx.lowered.cfg;
     let n = cfg.blocks.len();
     let rpo_rank = compute_rpo_rank(cfg);
-    let mut in_states: Vec<Option<BlockState>> = vec![None; n];
+    let mut in_disjuncts: Vec<Vec<BlockState>> = vec![Vec::new(); n];
     let mut pre_header_states: BTreeMap<usize, BlockState> = BTreeMap::new();
-    in_states[0] = Some(BlockState::default());
+    in_disjuncts[0].push(BlockState::default());
 
     let mut worklist: BTreeSet<(usize, usize)> = BTreeSet::new();
     worklist.insert((rpo_rank[0], 0));
-    let mut published_tma_smem = SmemSummary::default();
+    let mut published_tma_smem = ctx.published_tma_smem.clone();
     let mut mbarrier_spin_bbs: BTreeSet<usize> = BTreeSet::new();
     let mut visited_iters = 0usize;
-    let max_iters = n.saturating_mul(32).saturating_add(128);
+    let max_iters = n.saturating_mul(64).saturating_add(256);
     let mut converged = true;
 
     while let Some((_, bb_idx)) = worklist.pop_first() {
@@ -411,27 +468,30 @@ fn run_cfg_forward_pass(
             converged = false;
             break;
         }
-        let Some(mut st) = in_states[bb_idx].clone() else {
+        if in_disjuncts[bb_idx].is_empty() {
             continue;
-        };
+        }
 
-        // Top-level canonical loop handling.
+        // Top-level canonical loop handling (folds incoming disjuncts at loop entry).
         if !nested_loop_headers.contains(&bb_idx)
             && let Some(loop_nodes) = cfg.loops.get(&bb_idx)
         {
             match cfg.loop_shapes.get(&bb_idx) {
                 Some(CanonicalLoopShape::MbarrierSpin { exit_bb, .. }) => {
                     mbarrier_spin_bbs.insert(bb_idx);
+                    let Some(mut st) = fold_disjuncts(&in_disjuncts[bb_idx]) else {
+                        continue;
+                    };
                     eval_block_and_term_taint(bb_idx, &mut st, ctx);
                     if !published_tma_smem.regions.is_empty() {
                         st.smem = SmemSummary::join(&st.smem, &published_tma_smem);
                     }
-                    propagate_edge(
+                    propagate_disjunct_edge(
                         *exit_bb,
                         st,
                         false,
                         &rpo_rank,
-                        &mut in_states,
+                        &mut in_disjuncts,
                         &mut worklist,
                     );
                     continue;
@@ -440,22 +500,27 @@ fn run_cfg_forward_pass(
                     CanonicalLoopShape::PreTested { exit_bb }
                     | CanonicalLoopShape::BottomTested { exit_bb, .. },
                 ) => {
-                    let pre = pre_header_states.get(&bb_idx).cloned().unwrap_or(st);
+                    let pre = pre_header_states
+                        .get(&bb_idx)
+                        .cloned()
+                        .or_else(|| fold_disjuncts(&in_disjuncts[bb_idx]))
+                        .unwrap_or_default();
                     let summary = summarize_natural_loop(bb_idx, loop_nodes, &pre, ctx);
                     converged &= summary.converged;
                     for (inner_bb, inner_st) in summary.inner_states {
-                        in_states[inner_bb] = Some(match &in_states[inner_bb] {
-                            Some(prev) => BlockState::join(prev, &inner_st),
+                        let merged = match fold_disjuncts(&in_disjuncts[inner_bb]) {
+                            Some(prev) => BlockState::join(&prev, &inner_st),
                             None => inner_st,
-                        });
+                        };
+                        in_disjuncts[inner_bb] = vec![merged];
                     }
                     if let Some(ex_st) = summary.exit_state {
-                        propagate_edge(
+                        propagate_disjunct_edge(
                             *exit_bb,
                             ex_st,
                             false,
                             &rpo_rank,
-                            &mut in_states,
+                            &mut in_disjuncts,
                             &mut worklist,
                         );
                     }
@@ -465,7 +530,6 @@ fn run_cfg_forward_pass(
             }
         }
 
-        eval_block_and_term_taint(bb_idx, &mut st, ctx);
         let has_tma_load = cfg.blocks[bb_idx]
             .insts(&ctx.lowered.entry)
             .into_iter()
@@ -476,66 +540,93 @@ fn run_cfg_forward_pass(
                     .get(&inst.site_id)
                     .is_some_and(|t| !t.is_store)
             });
-        if has_tma_load {
-            let next_pub = SmemSummary::join(&published_tma_smem, &st.smem);
-            if next_pub != published_tma_smem {
-                published_tma_smem = next_pub;
-                for &mb_bb in &mbarrier_spin_bbs {
-                    if in_states[mb_bb].is_some() {
-                        worklist.insert((rpo_rank[mb_bb], mb_bb));
-                    }
-                }
-            }
-        }
 
-        let succs = cfg.blocks[bb_idx].successors();
-
-        for succ in succs {
-            let is_back = cfg.back_edges.contains(&(bb_idx, succ));
-            let succ_is_top_loop = !nested_loop_headers.contains(&succ)
-                && cfg.loops.contains_key(&succ)
-                && matches!(
-                    cfg.loop_shapes.get(&succ),
-                    Some(
-                        CanonicalLoopShape::PreTested { .. }
-                            | CanonicalLoopShape::BottomTested { .. }
-                    )
-                );
-            if succ_is_top_loop && !is_back {
-                let changed = match pre_header_states.get(&succ) {
-                    None => {
-                        pre_header_states.insert(succ, st.clone());
-                        true
-                    }
-                    Some(prev) => {
-                        let next = BlockState::join(prev, &st);
-                        if &next != prev {
-                            pre_header_states.insert(succ, next);
-                            true
-                        } else {
-                            false
+        let cur_disjuncts = in_disjuncts[bb_idx].clone();
+        for mut st in cur_disjuncts {
+            eval_block_and_term_taint(bb_idx, &mut st, ctx);
+            if has_tma_load {
+                let next_pub = SmemSummary::join(&published_tma_smem, &st.smem);
+                if next_pub != published_tma_smem {
+                    published_tma_smem = next_pub;
+                    for &mb_bb in &mbarrier_spin_bbs {
+                        if !in_disjuncts[mb_bb].is_empty() {
+                            worklist.insert((rpo_rank[mb_bb], mb_bb));
                         }
                     }
-                };
-                if in_states[succ].is_none() {
-                    in_states[succ] = Some(st.clone());
                 }
-                if changed {
-                    worklist.insert((rpo_rank[succ], succ));
-                }
-                continue;
             }
-            propagate_edge(
-                succ,
-                st.clone(),
-                is_back,
-                &rpo_rank,
-                &mut in_states,
-                &mut worklist,
-            );
+
+            let out_edges: Vec<(usize, BlockState)> = match &cfg.blocks[bb_idx].term {
+                Terminator::CondBranch {
+                    guard,
+                    target,
+                    fallthrough,
+                    ..
+                } if target != fallthrough => {
+                    let mut edges = Vec::with_capacity(2);
+                    if let Some(t_st) = refine_state_for_branch(&st, guard, true) {
+                        edges.push((*target, t_st));
+                    }
+                    if let Some(f_st) = refine_state_for_branch(&st, guard, false) {
+                        edges.push((*fallthrough, f_st));
+                    }
+                    edges
+                }
+                _ => cfg.blocks[bb_idx]
+                    .successors()
+                    .into_iter()
+                    .map(|s| (s, st.clone()))
+                    .collect(),
+            };
+
+            for (succ, edge_st) in out_edges {
+                let is_back = cfg.back_edges.contains(&(bb_idx, succ));
+                let succ_is_top_loop = !nested_loop_headers.contains(&succ)
+                    && cfg.loops.contains_key(&succ)
+                    && matches!(
+                        cfg.loop_shapes.get(&succ),
+                        Some(
+                            CanonicalLoopShape::PreTested { .. }
+                                | CanonicalLoopShape::BottomTested { .. }
+                        )
+                    );
+                if succ_is_top_loop && !is_back {
+                    let changed = match pre_header_states.get(&succ) {
+                        None => {
+                            pre_header_states.insert(succ, edge_st.clone());
+                            true
+                        }
+                        Some(prev) => {
+                            let next = BlockState::join(prev, &edge_st);
+                            if &next != prev {
+                                pre_header_states.insert(succ, next);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if in_disjuncts[succ].is_empty() {
+                        in_disjuncts[succ].push(edge_st);
+                    }
+                    if changed {
+                        worklist.insert((rpo_rank[succ], succ));
+                    }
+                    continue;
+                }
+                propagate_disjunct_edge(
+                    succ,
+                    edge_st,
+                    is_back,
+                    &rpo_rank,
+                    &mut in_disjuncts,
+                    &mut worklist,
+                );
+            }
         }
     }
 
+    let in_states = in_disjuncts.iter().map(|ds| fold_disjuncts(ds)).collect();
     (in_states, converged)
 }
 
@@ -558,38 +649,6 @@ fn block_ends_with_inexact_branch(bb_idx: usize, st: &BlockState, ctx: &Transfer
             ..
         } if target != fallthrough && st.inexact_preds.contains(&guard.pred_reg)
     )
-}
-
-fn propagate_edge(
-    succ: usize,
-    incoming: BlockState,
-    is_back: bool,
-    rpo_rank: &[usize],
-    in_states: &mut [Option<BlockState>],
-    worklist: &mut BTreeSet<(usize, usize)>,
-) {
-    let changed = match &in_states[succ] {
-        None => {
-            in_states[succ] = Some(incoming);
-            true
-        }
-        Some(prev) => {
-            let next = if is_back {
-                BlockState::widen_loop(prev, &incoming)
-            } else {
-                BlockState::join(prev, &incoming)
-            };
-            if &next != prev {
-                in_states[succ] = Some(next);
-                true
-            } else {
-                false
-            }
-        }
-    };
-    if changed {
-        worklist.insert((rpo_rank[succ], succ));
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -709,7 +768,11 @@ fn check_output_store(
         let Some((dst_dtype, _, _)) = writable_float_buffer(ctx.spec, &tma.buf_name) else {
             return;
         };
-        let span = smem_span_from_offset(&tma.smem_byte_offset, tma.tile_bytes);
+        let span = smem_span_from_offset(
+            &tma.smem_byte_offset,
+            tma.tile_bytes,
+            &ctx.lowered.var_table,
+        );
         let mut stored =
             match st
                 .smem

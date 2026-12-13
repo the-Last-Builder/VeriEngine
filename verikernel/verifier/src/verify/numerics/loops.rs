@@ -2,7 +2,7 @@
 //! recurrence summaries (idempotent `Max`/`Min`, additive/MMA folds with IEEE-754 RNE
 //! stagnation and directed-rounding bounds, and coupled online-softmax `(m, l, o)` invariants).
 
-use super::domain::{BlockState, FloatInterval, IntRange, RegVal, range_abs_max};
+use super::domain::{BlockState, FloatInterval, IntRange, RegVal, SmemSummary, range_abs_max};
 use super::error::ErrorEnvelope;
 use super::softmax::{
     SoftmaxAccumMeta, SoftmaxDenomMeta, attach_coupled_softmax_tags, try_detect_softmax_recurrence,
@@ -164,6 +164,54 @@ fn extract_max_trips(
             .map(|t| t.coeff)
             .sum();
         if iv_coeff == 0 {
+            continue;
+        }
+
+        if cond.op == CmpOp::Ne {
+            let Some(step_eff) = iv_coeff.checked_mul(*step) else {
+                continue;
+            };
+            let diff_init = expr_subst_var(&diff_lr, *iv_id, init_e);
+            let step_abs = step_eff.unsigned_abs();
+            let step_abs_i64 = step_eff.abs();
+            let aligned = step_abs_i64 > 0
+                && diff_init.constant.rem_euclid(step_abs_i64) == 0
+                && diff_init.terms.iter().all(|t| {
+                    let mult = vars.get(t.var_id).and_then(|v| v.multiple_of).unwrap_or(1);
+                    t.coeff
+                        .checked_mul(mult)
+                        .is_some_and(|c| c.rem_euclid(step_abs_i64) == 0)
+                });
+            if !aligned {
+                continue;
+            }
+            let gap_expr = if step_eff > 0 {
+                if !vars.expr_max_val(&diff_init).is_some_and(|hi| hi <= 0) {
+                    continue;
+                }
+                let zero = LinearExpr {
+                    terms: Vec::new(),
+                    constant: 0,
+                };
+                expr_sub(&zero, &diff_init)
+            } else {
+                if !vars.expr_min_val(&diff_init).is_some_and(|lo| lo >= 0) {
+                    continue;
+                }
+                diff_init
+            };
+            let Some(max_gap) = expr_max_val_with_clamps(&gap_expr, vars, clamp_raw_lower) else {
+                continue;
+            };
+            let trips = if max_gap < 0 {
+                1
+            } else {
+                ((max_gap as u64) / step_abs).saturating_add(1)
+            };
+            best = Some(match best {
+                Some(cur) => cur.min(trips),
+                None => trips,
+            });
             continue;
         }
 
@@ -1820,6 +1868,9 @@ fn eval_loop_body_once(
                     exit_bb: spin_exit, ..
                 } => {
                     super::eval_block_and_term_taint(bb, &mut st, ctx);
+                    if !ctx.published_tma_smem.regions.is_empty() {
+                        st.smem = SmemSummary::join(&st.smem, &ctx.published_tma_smem);
+                    }
                     Some((*spin_exit, st))
                 }
                 CanonicalLoopShape::PreTested {

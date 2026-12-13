@@ -308,6 +308,10 @@ impl Parser {
                             _ => PtxTarget::Other(t),
                         };
                     }
+                    // Consume optional comma-separated `.target` qualifiers (e.g. `texmode_independent`, `debug`).
+                    while self.eat(&TokKind::Comma) {
+                        let _ = self.expect_ident(".target qualifier");
+                    }
                 }
                 TokKind::Ident(word) if word == ".address_size" => {
                     self.pos += 1;
@@ -318,6 +322,15 @@ impl Parser {
                 TokKind::Ident(word) if word == ".pragma" => {
                     self.pos += 1;
                     let _ = self.parse_pragma_body();
+                }
+                TokKind::Ident(word) if word == ".file" || word == ".loc" => {
+                    let dir_line = tok.line;
+                    self.pos += 1;
+                    self.skip_directive_on_line(dir_line);
+                }
+                TokKind::Ident(word) if word == ".section" => {
+                    self.pos += 1;
+                    self.skip_debug_section();
                 }
                 TokKind::Ident(word)
                     if matches!(
@@ -442,6 +455,52 @@ impl Parser {
             funcs,
             entries,
         }
+    }
+
+    fn skip_directive_on_line(&mut self, dir_line: u32) {
+        while let Some(tok) = self.peek() {
+            if tok.line != dir_line {
+                break;
+            }
+            let is_semi = tok.kind == TokKind::Semicolon;
+            self.pos += 1;
+            if is_semi {
+                break;
+            }
+        }
+    }
+
+    fn skip_debug_section(&mut self) {
+        while let Some(tok) = self.peek() {
+            if tok.kind == TokKind::LBrace {
+                break;
+            }
+            if tok.kind == TokKind::Semicolon {
+                self.pos += 1;
+                return;
+            }
+            self.pos += 1;
+        }
+        if !self.eat(&TokKind::LBrace) {
+            return;
+        }
+        let mut depth: u32 = 1;
+        while let Some(tok) = self.next() {
+            match tok.kind {
+                TokKind::LBrace => depth = depth.saturating_add(1),
+                TokKind::RBrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.errors.push(ParseError {
+            line: self.cur_line(),
+            message: "unterminated `.section` block".to_string(),
+        });
     }
 
     fn parse_pragma_body(&mut self) -> String {
@@ -820,6 +879,8 @@ impl Parser {
         let mut reqntid = None;
         let mut minnctapersm = None;
         let mut maxnreg = None;
+        let mut explicit_cluster = false;
+        let mut reqnctapercluster = None;
         while let Some(Tok {
             kind: TokKind::Ident(s),
             ..
@@ -849,6 +910,26 @@ impl Parser {
             } else if s == ".maxnreg" {
                 self.pos += 1;
                 maxnreg = self.expect_u32(".maxnreg");
+            } else if s == ".explicitcluster" {
+                self.pos += 1;
+                explicit_cluster = true;
+            } else if s == ".reqnctapercluster" {
+                self.pos += 1;
+                let x = self.expect_u32("reqnctapercluster.x").unwrap_or(1);
+                let y = if self.eat(&TokKind::Comma) {
+                    self.expect_u32("reqnctapercluster.y").unwrap_or(1)
+                } else {
+                    1
+                };
+                let z = if self.eat(&TokKind::Comma) {
+                    self.expect_u32("reqnctapercluster.z").unwrap_or(1)
+                } else {
+                    1
+                };
+                reqnctapercluster = Some([x, y, z]);
+            } else if s == ".pragma" {
+                self.pos += 1;
+                let _ = self.parse_pragma_body();
             } else if s == ".maxclusterrank" || s == ".blocksareclusters" {
                 self.pos += 1;
                 while let Some(Tok {
@@ -884,9 +965,12 @@ impl Parser {
             reqntid,
             minnctapersm,
             maxnreg,
+            explicit_cluster,
+            reqnctapercluster,
             regs: body.regs,
             shared: body.shared,
             local_params: body.local_params,
+            local_syms: body.local_syms,
             stmts: body.stmts,
         })
     }
@@ -895,6 +979,7 @@ impl Parser {
         let mut regs = Vec::new();
         let mut shared = Vec::new();
         let mut local_params = Vec::new();
+        let mut local_syms = Vec::new();
         let mut stmts = Vec::new();
         while let Some(tok) = self.peek().cloned() {
             match tok.kind {
@@ -905,6 +990,7 @@ impl Parser {
                         regs,
                         shared,
                         local_params,
+                        local_syms,
                         stmts,
                     };
                 }
@@ -949,18 +1035,37 @@ impl Parser {
                         text,
                     });
                 }
-                TokKind::Ident(ref s) if s == ".local" => {
-                    // Preserve `.local` as a fail-closed pseudo-instruction for `verikernel-core`.
+                TokKind::Ident(ref s) if s == ".loc" || s == ".file" => {
                     self.pos += 1;
+                    self.skip_directive_on_line(tok.line);
+                }
+                TokKind::Ident(ref s) if s == ".local" => {
+                    // Record `.local` symbol name; actual `.local` memory accesses or symbol uses
+                    // fail closed as `ForbiddenDynamicAlloca` during normalization/lowering.
+                    self.pos += 1;
+                    while let Some(Tok {
+                        kind: TokKind::Ident(q),
+                        ..
+                    }) = self.peek().cloned()
+                    {
+                        if q == ".align" {
+                            self.pos += 1;
+                            let _ = self.expect_u32(".local .align");
+                        } else if q.starts_with('.') {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(Tok {
+                        kind: TokKind::Ident(sym),
+                        ..
+                    }) = self.peek().cloned()
+                    {
+                        self.pos += 1;
+                        local_syms.push(sym);
+                    }
                     self.sync_to_semicolon();
-                    stmts.push(PtxStmt::Inst(PtxInst {
-                        line: tok.line,
-                        site_id: tok.line,
-                        guard: None,
-                        opcode: "alloca".to_string(),
-                        modifiers: vec!["local".to_string()],
-                        operands: Vec::new(),
-                    }));
                 }
                 TokKind::Ident(ref label_name)
                     if self
@@ -988,6 +1093,7 @@ impl Parser {
             regs,
             shared,
             local_params,
+            local_syms,
             stmts,
         }
     }

@@ -20,4 +20,4 @@ pub use lower::{
 };
 pub use normalize::{NormalizedEntry, SiteOrigin, SiteOriginTable, normalize_entry};
 pub use parser::{ParseError, parse_ptx};
-pub use sym::{ArrayReadOrigin, VarInfo, VarTable, VarUniformity};
+pub use sym::{ArrayReadOrigin, VarInfo, VarKind, VarTable, VarUniformity};

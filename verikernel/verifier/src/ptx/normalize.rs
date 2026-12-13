@@ -71,6 +71,8 @@ struct ScopeFrame {
     local_params: BTreeMap<String, (String, String)>,
     /// Hoisted scoped static `.shared` symbol name -> unique hoisted name.
     shared_renames: BTreeMap<String, String>,
+    /// Declared `.local` symbols in this scope (fail closed only when actually referenced/accessed).
+    local_syms: BTreeSet<String>,
 }
 
 struct Normalizer<'a> {
@@ -92,6 +94,7 @@ struct ScopeSlice<'a> {
     regs: &'a [PtxRegDecl],
     shared: &'a [PtxSmemDecl],
     local_params: &'a [PtxParam],
+    local_syms: &'a [String],
     stmts: &'a [PtxStmt],
 }
 
@@ -424,6 +427,9 @@ impl<'a> Normalizer<'a> {
         for lp in block.local_params {
             self.register_local_param(&mut frame, scope_id, block.line, lp)?;
         }
+        for ls in block.local_syms {
+            frame.local_syms.insert(ls.clone());
+        }
         Self::prescan_labels(&mut frame, scope_id, block.stmts);
         frames.push(frame);
         let res = self.flatten_stmts(frames, block.stmts, callee_epilogue);
@@ -454,6 +460,7 @@ impl<'a> Normalizer<'a> {
                             regs: &blk.regs,
                             shared: &blk.shared,
                             local_params: &blk.local_params,
+                            local_syms: &blk.local_syms,
                             stmts: &blk.stmts,
                         },
                         callee_epilogue,
@@ -568,6 +575,29 @@ impl<'a> Normalizer<'a> {
                 opcode: "mov".to_string(),
                 modifiers: vec![mov_ty],
                 operands: vec![dst, Operand::Reg(backing_reg)],
+            });
+        }
+
+        let is_local_mem_op =
+            matches!(inst.opcode.as_str(), "ld" | "st" | "cvta") && inst.has_modifier("local");
+        let refs_local_sym = if frames.iter().any(|f| !f.local_syms.is_empty()) {
+            let mut syms = BTreeSet::new();
+            for op in &inst.operands {
+                collect_operand_symbols(op, &mut syms);
+            }
+            syms.iter()
+                .any(|s| frames.iter().any(|f| f.local_syms.contains(s)))
+        } else {
+            false
+        };
+        if is_local_mem_op || refs_local_sym {
+            return self.push_inst(PtxInst {
+                line: inst.line,
+                site_id: 0,
+                guard,
+                opcode: "alloca".to_string(),
+                modifiers: vec!["local".to_string()],
+                operands: Vec::new(),
             });
         }
 
@@ -778,6 +808,9 @@ impl<'a> Normalizer<'a> {
         for lp in &body.local_params {
             self.register_local_param(&mut callee_frame, call_scope_id, body.line, lp)?;
         }
+        for ls in &body.local_syms {
+            callee_frame.local_syms.insert(ls.clone());
+        }
         Self::prescan_labels(&mut callee_frame, call_scope_id, &body.stmts);
 
         self.call_stack.push(callee_name.to_string());
@@ -919,9 +952,12 @@ impl<'a> Normalizer<'a> {
             reqntid: entry.reqntid,
             minnctapersm: entry.minnctapersm,
             maxnreg: entry.maxnreg,
+            explicit_cluster: entry.explicit_cluster,
+            reqnctapercluster: entry.reqnctapercluster,
             regs: self.out_regs,
             shared: out_shared,
             local_params: Vec::new(),
+            local_syms: Vec::new(),
             stmts: self.out_stmts,
         };
 
@@ -1027,6 +1063,7 @@ pub fn normalize_entry(
             regs: &entry.regs,
             shared: &entry.shared,
             local_params: &entry.local_params,
+            local_syms: &entry.local_syms,
             stmts: &entry.stmts,
         },
         None,

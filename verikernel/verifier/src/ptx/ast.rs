@@ -287,6 +287,7 @@ pub struct PtxScopeBlock {
     pub regs: Vec<PtxRegDecl>,
     pub shared: Vec<PtxSmemDecl>,
     pub local_params: Vec<PtxParam>,
+    pub local_syms: Vec<String>,
     pub stmts: Vec<PtxStmt>,
 }
 
@@ -319,9 +320,12 @@ pub struct PtxEntry {
     pub reqntid: Option<[u32; 3]>,
     pub minnctapersm: Option<u32>,
     pub maxnreg: Option<u32>,
+    pub explicit_cluster: bool,
+    pub reqnctapercluster: Option<[u32; 3]>,
     pub regs: Vec<PtxRegDecl>,
     pub shared: Vec<PtxSmemDecl>,
     pub local_params: Vec<PtxParam>,
+    pub local_syms: Vec<String>,
     pub stmts: Vec<PtxStmt>,
 }
 
@@ -361,6 +365,12 @@ impl PtxModule {
             }
             if let Some(r) = entry.maxnreg {
                 out.push_str(&format!(".maxnreg {r}\n"));
+            }
+            if entry.explicit_cluster {
+                out.push_str(".explicitcluster\n");
+            }
+            if let Some([cx, cy, cz]) = entry.reqnctapercluster {
+                out.push_str(&format!(".reqnctapercluster {cx}, {cy}, {cz}\n"));
             }
             out.push_str("{\n");
             format_body_contents(

@@ -4,7 +4,7 @@ use crate::concurrency::{
     check_mbarrier_epoch_progress, check_named_barrier_partition, MbarrierEpoch,
 };
 use crate::ir::{
-    dup_linear_exprs, dup_opt_linear_cmp, dup_opt_linear_expr, duplicate_guards,
+    dup_linear_exprs, dup_opt_linear_cmp, dup_opt_linear_expr, dup_u32_pairs, duplicate_guards,
     exprs_structural_eq, AddrWidth, ArithObligation, AtomicOp, AtomicScope, BranchCond,
     BufferContract, CacheHint, CheckDomain, CmpOp, CoreInst, CoreProgram, CoreStmt, DType,
     LaunchContract, LinearCmp, LinearExpr, LoopBound, LoopKind, MmaKind, ParityMode,
@@ -120,6 +120,7 @@ struct AbstractState {
     in_warp_uniform_ctx: bool,
     in_wg_role_branch: bool,
     active_threads: Option<u32>,
+    active_wg_mask: Option<u32>,
     wg_reg_action: Option<bool>,
     in_elect_one: bool,
     elect_outer_cp_active: bool,
@@ -136,6 +137,9 @@ struct AbstractState {
     mbs: Vec<MbarrierState>,
     published_mbs: Vec<MbarrierState>,
     consumed_mb_ids: Vec<u32>,
+    wg_loop_waited_rev_mbs: Vec<u32>,
+    wg_loop_rel_rev_mbs: Vec<(u32, u32)>,
+    wg_req_rev_mbs: Vec<u32>,
     mbarrier_slots: Vec<SharedFootprint>,
     phase_reads: Vec<SharedFootprint>,
     unbarriered_waits: Vec<SharedFootprint>,
@@ -234,6 +238,7 @@ spec fn spec_exit_balanced(st: &AbstractState) -> bool {
     |
         0 <= i < st.mbs@.len() ==> (#[trigger] st.mbs@[i]).expected_tx_bytes == 0
             && st.mbs@[i].submitted_tx_bytes == 0 && st.mbs@[i].submitted_arrivals == 0)
+        && st.wg_loop_waited_rev_mbs@.len() == 0 && st.wg_req_rev_mbs@.len() == 0
 }
 
 fn build_slice_box(rank: usize, width_elems: u32) -> (res: (Vec<u32>, Vec<u32>))
@@ -1122,6 +1127,254 @@ fn merge_published_mbs(dst: &mut Vec<MbarrierState>, src: &Vec<MbarrierState>) {
                 must_writes: dup_phase_writes(&m.must_writes),
             },
         );
+        i = i + 1;
+    }
+}
+
+fn wg_mask_popcount(mask: u32) -> (res: u32)
+    ensures
+        res <= 16,
+{
+    let mut cnt: u32 = 0;
+    let mut i: u32 = 0;
+    while i < 16
+        invariant
+            0 <= i <= 16,
+            cnt <= i,
+        decreases 16 - i,
+    {
+        if ((mask >> i) & 1u32) != 0 {
+            cnt = cnt + 1;
+        }
+        i = i + 1;
+    }
+    cnt
+}
+
+fn wg_mask_threads(mask: u32) -> (res: Option<u32>) {
+    let cnt = wg_mask_popcount(mask);
+    if cnt > 0 {
+        Some(cnt * 128u32)
+    } else {
+        None
+    }
+}
+
+fn find_rev_mb_count(v: &Vec<(u32, u32)>, mb_id: u32) -> (res: Option<u32>) {
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+        decreases v@.len() - i,
+    {
+        if v[i].0 == mb_id {
+            return Some(v[i].1);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+fn set_rev_mb_count(v: &mut Vec<(u32, u32)>, mb_id: u32, count: u32) {
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+        decreases v@.len() - i,
+    {
+        if v[i].0 == mb_id {
+            let keep = if count < v[i].1 {
+                count
+            } else {
+                v[i].1
+            };
+            v.set(i, (mb_id, keep));
+            return;
+        }
+        i = i + 1;
+    }
+    v.push((mb_id, count));
+}
+
+fn intersect_rev_mb_counts(a: &Vec<(u32, u32)>, b: &Vec<(u32, u32)>) -> (res: Vec<(u32, u32)>) {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            0 <= i <= a@.len(),
+        decreases a@.len() - i,
+    {
+        let (id, ca) = a[i];
+        if let Some(cb) = find_rev_mb_count(b, id) {
+            let mn = if ca <= cb {
+                ca
+            } else {
+                cb
+            };
+            if mn > 0 {
+                out.push((id, mn));
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn sum_rev_mb_counts(a: &Vec<(u32, u32)>, b: &Vec<(u32, u32)>) -> (res: Vec<(u32, u32)>) {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            0 <= i <= a@.len(),
+        decreases a@.len() - i,
+    {
+        let (id, ca) = a[i];
+        let mut cb: u32 = 0;
+        if let Some(v) = find_rev_mb_count(b, id) {
+            cb = v;
+        }
+        let total_u64: u64 = (ca as u64) + (cb as u64);
+        let total = if total_u64 > (u32::MAX as u64) {
+            u32::MAX
+        } else {
+            total_u64 as u32
+        };
+        if total > 0 {
+            out.push((id, total));
+        }
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < b.len()
+        invariant
+            0 <= j <= b@.len(),
+        decreases b@.len() - j,
+    {
+        let (id, cb) = b[j];
+        if find_rev_mb_count(a, id).is_none() && cb > 0 {
+            out.push((id, cb));
+        }
+        j = j + 1;
+    }
+    out
+}
+
+fn remove_u32_id(v: &Vec<u32>, target: u32) -> (res: Vec<u32>) {
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+        decreases v@.len() - i,
+    {
+        if v[i] != target {
+            out.push(v[i]);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn remove_rev_mb_id(v: &Vec<(u32, u32)>, target: u32) -> (res: Vec<(u32, u32)>) {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+        decreases v@.len() - i,
+    {
+        if v[i].0 != target {
+            out.push(v[i]);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+/// Retires per-iteration warp-specialized ring mbarriers at a loop back-edge inside a warpgroup
+/// role branch:
+/// 1. Producer `full_mb` payloads are published and reset ONLY if this loop body waited on at least
+///    one reverse-pressure `empty_mb` (`ToggleInverted`), preserving rejection of unthrottled rings.
+/// 2. Consumer reverse-pressure `empty_mb` arrivals (zero tx bytes, zero shared writes) are retired
+///    into `wg_loop_rel_rev_mbs` and reset so the consumer loop is inductive across iterations.
+fn retire_wg_loop_mbarriers(st: &mut AbstractState) {
+    if !st.in_wg_role_branch {
+        return;
+    }
+    let has_rev_wait = !st.wg_loop_waited_rev_mbs.is_empty();
+    let mut wi: usize = 0;
+    while wi < st.wg_loop_waited_rev_mbs.len()
+        invariant
+            0 <= wi <= st.wg_loop_waited_rev_mbs@.len(),
+        decreases st.wg_loop_waited_rev_mbs@.len() - wi,
+    {
+        let rev_id = st.wg_loop_waited_rev_mbs[wi];
+        vec_u32_push_unique(&mut st.wg_req_rev_mbs, rev_id);
+        wi = wi + 1;
+    }
+    st.wg_loop_waited_rev_mbs = Vec::new();
+
+    let mut i: usize = 0;
+    while i < st.mbs.len()
+        invariant
+            0 <= i <= st.mbs@.len(),
+        decreases st.mbs@.len() - i,
+    {
+        let mb_id = st.mbs[i].mb_id;
+        let exp_arr = st.mbs[i].expected_arrivals;
+        let sub_arr = st.mbs[i].submitted_arrivals;
+        let exp_tx = st.mbs[i].expected_tx_bytes;
+        let sub_tx = st.mbs[i].submitted_tx_bytes;
+        let no_writes = st.mbs[i].may_writes.is_empty() && st.mbs[i].must_writes.is_empty();
+        if has_rev_wait && exp_arr > 0 && sub_arr == exp_arr && exp_tx == sub_tx && (exp_tx > 0
+            || !no_writes) {
+            let mb_copy = MbarrierState {
+                mb_id,
+                fenced: st.mbs[i].fenced,
+                parity: st.mbs[i].parity,
+                expected_arrivals: exp_arr,
+                submitted_arrivals: sub_arr,
+                expected_tx_bytes: exp_tx,
+                submitted_tx_bytes: sub_tx,
+                src_bufs: vec_u32_dup(&st.mbs[i].src_bufs),
+                may_writes: dup_phase_writes(&st.mbs[i].may_writes),
+                must_writes: dup_phase_writes(&st.mbs[i].must_writes),
+            };
+            push_published_mb_unique(&mut st.published_mbs, mb_copy);
+            st.mbs.set(
+                i,
+                MbarrierState {
+                    mb_id,
+                    fenced: st.mbs[i].fenced,
+                    parity: st.mbs[i].parity,
+                    expected_arrivals: exp_arr,
+                    submitted_arrivals: 0,
+                    expected_tx_bytes: 0,
+                    submitted_tx_bytes: 0,
+                    src_bufs: Vec::new(),
+                    may_writes: Vec::new(),
+                    must_writes: Vec::new(),
+                },
+            );
+            clear_mbarrier_phase_writes(&mut st.phase_writes, mb_id);
+        } else if sub_arr > 0 && exp_tx == 0 && sub_tx == 0 && no_writes {
+            set_rev_mb_count(&mut st.wg_loop_rel_rev_mbs, mb_id, sub_arr);
+            st.mbs.set(
+                i,
+                MbarrierState {
+                    mb_id,
+                    fenced: st.mbs[i].fenced,
+                    parity: st.mbs[i].parity,
+                    expected_arrivals: exp_arr,
+                    submitted_arrivals: 0,
+                    expected_tx_bytes: 0,
+                    submitted_tx_bytes: 0,
+                    src_bufs: Vec::new(),
+                    may_writes: Vec::new(),
+                    must_writes: Vec::new(),
+                },
+            );
+        }
         i = i + 1;
     }
 }
@@ -2377,6 +2630,7 @@ fn shift_inflight_state(st: &AbstractState, b: &LoopBound, is_entry: bool, site_
             in_warp_uniform_ctx: st.in_warp_uniform_ctx,
             in_wg_role_branch: st.in_wg_role_branch,
             active_threads: st.active_threads,
+            active_wg_mask: st.active_wg_mask,
             wg_reg_action: st.wg_reg_action,
             in_elect_one: st.in_elect_one,
             elect_outer_cp_active: st.elect_outer_cp_active,
@@ -2393,6 +2647,9 @@ fn shift_inflight_state(st: &AbstractState, b: &LoopBound, is_entry: bool, site_
             mbs,
             published_mbs: dup_mbs(&st.published_mbs),
             consumed_mb_ids: vec_u32_dup(&st.consumed_mb_ids),
+            wg_loop_waited_rev_mbs: vec_u32_dup(&st.wg_loop_waited_rev_mbs),
+            wg_loop_rel_rev_mbs: dup_u32_pairs(&st.wg_loop_rel_rev_mbs),
+            wg_req_rev_mbs: vec_u32_dup(&st.wg_req_rev_mbs),
             mbarrier_slots: dup_fps(&st.mbarrier_slots),
             phase_reads,
             unbarriered_waits,
@@ -2418,6 +2675,24 @@ impl AbstractState {
             !res.in_divergent_if,
             spec_exit_balanced(&res),
     {
+        let active_wg_mask = if block_threads >= 128 && block_threads % 128 == 0 && (block_threads
+            / 128) <= 16 {
+            let n_wg = block_threads / 128;
+            let mut m: u32 = 0;
+            let mut w: u32 = 0;
+            while w < n_wg
+                invariant
+                    0 <= w <= n_wg,
+                    n_wg <= 16,
+                decreases n_wg - w,
+            {
+                m = m | (1u32 << w);
+                w = w + 1;
+            }
+            Some(m)
+        } else {
+            None
+        };
         AbstractState {
             pdl_waited: false,
             terminated: false,
@@ -2427,6 +2702,7 @@ impl AbstractState {
             in_warp_uniform_ctx: true,
             in_wg_role_branch: false,
             active_threads: Some(block_threads),
+            active_wg_mask,
             wg_reg_action: None,
             in_elect_one: false,
             elect_outer_cp_active: false,
@@ -2443,6 +2719,9 @@ impl AbstractState {
             mbs: Vec::new(),
             published_mbs: Vec::new(),
             consumed_mb_ids: Vec::new(),
+            wg_loop_waited_rev_mbs: Vec::new(),
+            wg_loop_rel_rev_mbs: Vec::new(),
+            wg_req_rev_mbs: Vec::new(),
             mbarrier_slots: Vec::new(),
             phase_reads: Vec::new(),
             unbarriered_waits: Vec::new(),
@@ -2462,6 +2741,7 @@ impl AbstractState {
             in_warp_uniform_ctx: self.in_warp_uniform_ctx,
             in_wg_role_branch: self.in_wg_role_branch,
             active_threads: self.active_threads,
+            active_wg_mask: self.active_wg_mask,
             wg_reg_action: self.wg_reg_action,
             in_elect_one: self.in_elect_one,
             elect_outer_cp_active: self.elect_outer_cp_active,
@@ -2478,6 +2758,9 @@ impl AbstractState {
             mbs: dup_mbs(&self.mbs),
             published_mbs: dup_mbs(&self.published_mbs),
             consumed_mb_ids: vec_u32_dup(&self.consumed_mb_ids),
+            wg_loop_waited_rev_mbs: vec_u32_dup(&self.wg_loop_waited_rev_mbs),
+            wg_loop_rel_rev_mbs: dup_u32_pairs(&self.wg_loop_rel_rev_mbs),
+            wg_req_rev_mbs: vec_u32_dup(&self.wg_req_rev_mbs),
             mbarrier_slots: dup_fps(&self.mbarrier_slots),
             phase_reads: dup_fps(&self.phase_reads),
             unbarriered_waits: dup_fps(&self.unbarriered_waits),
@@ -2750,6 +3033,15 @@ fn join_states_with_cp_must(
     let mut published_mbs = dup_mbs(&a.published_mbs);
     merge_published_mbs(&mut published_mbs, &b.published_mbs);
     let consumed_mb_ids = vec_u32_union(&a.consumed_mb_ids, &b.consumed_mb_ids);
+    let wg_loop_waited_rev_mbs = vec_u32_union(
+        &a.wg_loop_waited_rev_mbs,
+        &b.wg_loop_waited_rev_mbs,
+    );
+    let wg_loop_rel_rev_mbs = intersect_rev_mb_counts(
+        &a.wg_loop_rel_rev_mbs,
+        &b.wg_loop_rel_rev_mbs,
+    );
+    let wg_req_rev_mbs = vec_u32_union(&a.wg_req_rev_mbs, &b.wg_req_rev_mbs);
 
     let mut open_wgmma_reads = dup_fps(&a.open_wgmma_reads);
     merge_fps(&mut open_wgmma_reads, &b.open_wgmma_reads);
@@ -2819,6 +3111,10 @@ fn join_states_with_cp_must(
         (Some(ta), Some(tb)) if ta == tb => Some(ta),
         _ => None,
     };
+    let active_wg_mask = match (a.active_wg_mask, b.active_wg_mask) {
+        (Some(ma), Some(mb)) if ma == mb => Some(ma),
+        _ => None,
+    };
     let wg_reg_action = match (a.wg_reg_action, b.wg_reg_action) {
         (Some(ra), Some(rb)) if ra == rb => Some(ra),
         _ => None,
@@ -2833,6 +3129,7 @@ fn join_states_with_cp_must(
         in_warp_uniform_ctx: a.in_warp_uniform_ctx && b.in_warp_uniform_ctx,
         in_wg_role_branch: a.in_wg_role_branch || b.in_wg_role_branch,
         active_threads,
+        active_wg_mask,
         wg_reg_action,
         in_elect_one: a.in_elect_one && b.in_elect_one,
         elect_outer_cp_active: a.elect_outer_cp_active || b.elect_outer_cp_active,
@@ -2849,6 +3146,9 @@ fn join_states_with_cp_must(
         mbs,
         published_mbs,
         consumed_mb_ids,
+        wg_loop_waited_rev_mbs,
+        wg_loop_rel_rev_mbs,
+        wg_req_rev_mbs,
         mbarrier_slots,
         phase_reads,
         unbarriered_waits,
@@ -2922,6 +3222,11 @@ fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
     }
     if let Some(inv_t) = inv.active_threads {
         if !matches!(after.active_threads, Some(at) if at == inv_t) {
+            return false;
+        }
+    }
+    if let Some(inv_m) = inv.active_wg_mask {
+        if !matches!(after.active_wg_mask, Some(am) if am == inv_m) {
             return false;
         }
     }
@@ -3037,8 +3342,21 @@ fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
     ) || !must_writes_subset(&inv.waited_writes, &after.waited_writes) || !must_writes_subset(
         &inv.completed_writes,
         &after.completed_writes,
-    ) {
+    ) || !vec_u32_subset(&after.wg_loop_waited_rev_mbs, &inv.wg_loop_waited_rev_mbs)
+        || !vec_u32_subset(&after.wg_req_rev_mbs, &inv.wg_req_rev_mbs) {
         return false;
+    }
+    let mut rm: usize = 0;
+    while rm < inv.wg_loop_rel_rev_mbs.len()
+        invariant
+            0 <= rm <= inv.wg_loop_rel_rev_mbs@.len(),
+        decreases inv.wg_loop_rel_rev_mbs@.len() - rm,
+    {
+        let (mb_id, cnt) = inv.wg_loop_rel_rev_mbs[rm];
+        if !matches!(find_rev_mb_count(&after.wg_loop_rel_rev_mbs, mb_id), Some(ac) if ac == cnt) {
+            return false;
+        }
+        rm = rm + 1;
     }
     true
 }
@@ -3114,6 +3432,15 @@ fn check_exit_balance(st: &AbstractState, site_id: u32) -> (res: Result<(), Viol
             );
         }
         i = i + 1;
+    }
+    if !st.wg_loop_waited_rev_mbs.is_empty() || !st.wg_req_rev_mbs.is_empty() {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierUnbalancedOnExit,
+                site_id,
+            },
+        );
     }
     Ok(())
 }
@@ -6122,6 +6449,59 @@ fn check_mbarrier_try_wait_inst(
             );
         },
     };
+    // Reverse-pressure `ToggleInverted` wait on `empty_mb` inside a warpgroup role branch:
+    // phase 0 is immediately ready when waiting on inverted initial parity 1; subsequent passes
+    // rely on balanced consumer releases verified at the enclosing warpgroup-partition `If`.
+    if matches!(parity, ParityMode::ToggleInverted) {
+        if !st.in_wg_role_branch {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MbarrierParityMismatch,
+                    site_id,
+                },
+            );
+        }
+        if launch.cluster_ctas > 1 && !st.mbs[mi].fenced {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MbarrierMissingInitFence,
+                    site_id,
+                },
+            );
+        }
+        if st.mbs[mi].expected_arrivals == 0 || st.mbs[mi].submitted_arrivals != 0
+            || st.mbs[mi].expected_tx_bytes != 0 || st.mbs[mi].submitted_tx_bytes != 0 {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MbarrierUnbalancedOnExit,
+                    site_id,
+                },
+            );
+        }
+        let mb_src_bufs = vec_u32_dup(&st.mbs[mi].src_bufs);
+        let mb_may = dup_phase_writes(&st.mbs[mi].may_writes);
+        let mb_must = dup_phase_writes(&st.mbs[mi].must_writes);
+        st.mbs.set(
+            mi,
+            MbarrierState {
+                mb_id: st.mbs[mi].mb_id,
+                fenced: st.mbs[mi].fenced,
+                parity: MbarrierParityState::Toggled,
+                expected_arrivals: st.mbs[mi].expected_arrivals,
+                submitted_arrivals: 0,
+                expected_tx_bytes: 0,
+                submitted_tx_bytes: 0,
+                src_bufs: mb_src_bufs,
+                may_writes: mb_may,
+                must_writes: mb_must,
+            },
+        );
+        vec_u32_push_unique(&mut st.wg_loop_waited_rev_mbs, mb_id);
+        return Ok(());
+    }
     let (active_p, waited_p, next_parity) = match (parity, st.mbs[mi].parity) {
         (ParityMode::Fixed(p), MbarrierParityState::Exact(cur_p)) => {
             if p != cur_p || p > 1 {
@@ -6144,10 +6524,15 @@ fn check_mbarrier_try_wait_inst(
                 },
             );
         },
-        (ParityMode::Toggle, _) => (0u8, 0u8, MbarrierParityState::Toggled),
+        (ParityMode::Toggle | ParityMode::ToggleInverted, _) => (
+            0u8,
+            0u8,
+            MbarrierParityState::Toggled,
+        ),
     };
     let pub_idx = if st.mbs[mi].submitted_arrivals == 0 && st.mbs[mi].expected_tx_bytes == 0
-        && st.mbs[mi].submitted_tx_bytes == 0 && !vec_u32_has(&st.consumed_mb_ids, mb_id) {
+        && st.mbs[mi].submitted_tx_bytes == 0 && (matches!(parity, ParityMode::Toggle)
+        || !vec_u32_has(&st.consumed_mb_ids, mb_id)) {
         find_mbarrier(&st.published_mbs, mb_id)
     } else {
         None
@@ -6538,6 +6923,15 @@ fn check_mbarrier_arrive_inst(
             Violation {
                 domain: CheckDomain::Sync,
                 kind: ViolationKind::MbarrierMutationInDivergentBranch,
+                site_id,
+            },
+        );
+    }
+    if st.in_wg_role_branch && (!st.open_wgmma_reads.is_empty() || !st.wgmma_fifo.is_empty()) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierArriveBeforeWgmmaWait,
                 site_id,
             },
         );
@@ -7768,26 +8162,73 @@ fn extract_unit_var_const_cmp(cmp: &LinearCmp) -> (res: Option<(u32, VarScope, C
 fn partition_active_threads(
     cond: &BranchCond,
     base_active: Option<u32>,
+    base_wg_mask: Option<u32>,
     launch: &LaunchContract,
-) -> (res: (Option<u32>, Option<u32>)) {
+) -> (res: (Option<u32>, Option<u32>, Option<u32>, Option<u32>)) {
     if cond.is_cta_uniform() {
-        return (base_active, base_active);
+        return (base_active, base_active, base_wg_mask, base_wg_mask);
     }
-    let full = match base_active {
-        Some(a) if a == launch.block_threads => a,
-        _ => return (None, None),
-    };
     if !cond.is_exact_single_linear() || cond.when_true.len() != 1 {
-        return (None, None);
+        return (None, None, None, None);
     }
     let (var_id, scope, op, k) = match extract_unit_var_const_cmp(&cond.when_true[0]) {
         Some(v) => v,
-        None => return (None, None),
+        None => return (None, None, None, None),
     };
-    let (group_size, num_groups) = if matches!(launch.warpgroup_id_var, Some(v) if v == var_id)
-        && matches!(scope, VarScope::WarpgroupUniform) && full >= 128 && full % 128 == 0 {
-        (128u32, full / 128)
-    } else if matches!(launch.warp_id_var, Some(v) if v == var_id)
+    if matches!(launch.warpgroup_id_var, Some(v) if v == var_id)
+        && matches!(
+        scope,
+        VarScope::WarpgroupUniform
+    ) {
+        if let Some(mask) = base_wg_mask {
+            if launch.block_threads >= 128 && launch.block_threads % 128 == 0 && (
+            launch.block_threads / 128) <= 16 {
+                let num_wgs = launch.block_threads / 128;
+                let mut then_mask: u32 = 0;
+                let mut else_mask: u32 = 0;
+                let mut w: u32 = 0;
+                while w < num_wgs
+                    invariant
+                        0 <= w <= num_wgs,
+                        num_wgs <= 16,
+                    decreases num_wgs - w,
+                {
+                    let bit = 1u32 << w;
+                    if (mask & bit) != 0 {
+                        let wi = w as i64;
+                        let holds = match op {
+                            CmpOp::Eq => wi == k,
+                            CmpOp::Ne => wi != k,
+                            CmpOp::Lt => wi < k,
+                            CmpOp::Le => wi <= k,
+                            CmpOp::Gt => wi > k,
+                            CmpOp::Ge => wi >= k,
+                        };
+                        if holds {
+                            then_mask = then_mask | bit;
+                        } else {
+                            else_mask = else_mask | bit;
+                        }
+                    }
+                    w = w + 1;
+                }
+                if then_mask != 0 && else_mask != 0 {
+                    return (
+                        wg_mask_threads(then_mask),
+                        wg_mask_threads(else_mask),
+                        Some(then_mask),
+                        Some(else_mask),
+                    );
+                }
+            }
+        }
+        return (None, None, None, None);
+    }
+    let full = match base_active {
+        Some(a) if a == launch.block_threads => a,
+        _ => return (None, None, None, None),
+    };
+    let (group_size, num_groups) = if matches!(launch.warp_id_var, Some(v) if v == var_id)
         && matches!(
         scope,
         VarScope::WarpUniform
@@ -7795,13 +8236,13 @@ fn partition_active_threads(
         == 0 {
         (32u32, full / 32)
     } else {
-        return (None, None);
+        return (None, None, None, None);
     };
     if num_groups < 2 {
-        return (None, None);
+        return (None, None, None, None);
     }
     let ng = num_groups as i64;
-    match op {
+    let (ta, ea) = match op {
         CmpOp::Eq => {
             if 0 <= k && k < ng {
                 (Some(group_size), Some(full - group_size))
@@ -7868,7 +8309,548 @@ fn partition_active_threads(
                 (None, None)
             }
         },
+    };
+    (ta, ea, None, None)
+}
+
+fn make_wg_branch_states(
+    cond: &BranchCond,
+    base_st: &AbstractState,
+    launch: &LaunchContract,
+) -> (res: (AbstractState, AbstractState)) {
+    let mut then_st = base_st.duplicate();
+    let mut else_st = base_st.duplicate();
+    then_st.in_uniform_ctx = false;
+    else_st.in_uniform_ctx = false;
+    then_st.in_divergent_if = true;
+    else_st.in_divergent_if = true;
+    then_st.in_wg_role_branch = true;
+    else_st.in_wg_role_branch = true;
+    let (then_act, else_act, then_wg_mask, else_wg_mask) = partition_active_threads(
+        cond,
+        base_st.active_threads,
+        base_st.active_wg_mask,
+        launch,
+    );
+    then_st.active_threads = then_act;
+    else_st.active_threads = else_act;
+    then_st.active_wg_mask = then_wg_mask;
+    else_st.active_wg_mask = else_wg_mask;
+    (then_st, else_st)
+}
+
+fn collect_newly_published_mbs(seed: &Vec<MbarrierState>, after: &Vec<MbarrierState>) -> (res: Vec<
+    MbarrierState,
+>) {
+    let mut out: Vec<MbarrierState> = Vec::new();
+    let mut i: usize = 0;
+    while i < after.len()
+        invariant
+            0 <= i <= after@.len(),
+        decreases after@.len() - i,
+    {
+        let m = &after[i];
+        if find_mbarrier(seed, m.mb_id).is_none() {
+            push_published_mb_unique(
+                &mut out,
+                MbarrierState {
+                    mb_id: m.mb_id,
+                    fenced: m.fenced,
+                    parity: m.parity,
+                    expected_arrivals: m.expected_arrivals,
+                    submitted_arrivals: m.submitted_arrivals,
+                    expected_tx_bytes: m.expected_tx_bytes,
+                    submitted_tx_bytes: m.submitted_tx_bytes,
+                    src_bufs: vec_u32_dup(&m.src_bufs),
+                    may_writes: dup_phase_writes(&m.may_writes),
+                    must_writes: dup_phase_writes(&m.must_writes),
+                },
+            );
+        }
+        i = i + 1;
     }
+    out
+}
+
+fn collect_newly_published_mb_ids(seed: &Vec<MbarrierState>, after: &Vec<MbarrierState>) -> (res:
+    Vec<u32>) {
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < after.len()
+        invariant
+            0 <= i <= after@.len(),
+        decreases after@.len() - i,
+    {
+        let mb_id = after[i].mb_id;
+        if find_mbarrier(seed, mb_id).is_none() {
+            vec_u32_push_unique(&mut out, mb_id);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+/// Pass 1 over a flattened warpgroup-partition `If` tree: visits every leaf arm once in `O(N)`
+/// time and records the balanced `mbarrier` channels newly published by each leaf.
+fn discover_wg_partition_arms(
+    stmts: &Vec<CoreStmt>,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    base_st: &AbstractState,
+    gbox: &Vec<GlobalBoxAccess>,
+    fuel: usize,
+    out_pub: &mut Vec<Vec<MbarrierState>>,
+) -> (res: Result<(), Violation>)
+    decreases fuel, 2usize,
+{
+    if stmts.len() == 1 && base_st.in_warpgroup_uniform_ctx {
+        if let CoreStmt::If { site_id, cond, then_body, else_body } = &stmts[0] {
+            if cond.is_warpgroup_uniform() && !cond.is_cta_uniform() {
+                if fuel == 0 {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::ControlNestingDepthExceeded,
+                            site_id: *site_id,
+                        },
+                    );
+                }
+                let mut then_guards = duplicate_guards(guards);
+                append_guards(&mut then_guards, &cond.when_true);
+                let mut else_guards = duplicate_guards(guards);
+                append_guards(&mut else_guards, &cond.when_false);
+                let (then_st, else_st) = make_wg_branch_states(cond, base_st, launch);
+                discover_wg_partition_arms(
+                    then_body,
+                    launch,
+                    &then_guards,
+                    &then_st,
+                    gbox,
+                    fuel - 1,
+                    out_pub,
+                )?;
+                discover_wg_partition_arms(
+                    else_body,
+                    launch,
+                    &else_guards,
+                    &else_st,
+                    gbox,
+                    fuel - 1,
+                    out_pub,
+                )?;
+                return Ok(());
+            }
+        }
+    }
+    let mut leaf_guards = duplicate_guards(guards);
+    let mut leaf_st = base_st.duplicate();
+    let mut leaf_gbox = dup_gbox(gbox);
+    let mut leaf_obs: Vec<ArithObligation> = Vec::new();
+    let disc_res = check_block(
+        stmts,
+        launch,
+        &mut leaf_guards,
+        &mut leaf_st,
+        &mut leaf_gbox,
+        &mut leaf_obs,
+        fuel,
+    );
+    if disc_res.is_ok() {
+        collect_published_mbs(&mut leaf_st);
+        out_pub.push(collect_newly_published_mbs(&base_st.published_mbs, &leaf_st.published_mbs));
+    } else {
+        out_pub.push(Vec::new());
+    }
+    Ok(())
+}
+
+/// Pass 2 over a flattened warpgroup-partition `If` tree: visits every leaf arm once in `O(N)`
+/// time, seeding leaf `i` with `union_{j != i} arm_published[j]` so self-consumption is
+/// impossible by construction and arbitrary producer/consumer ordering is supported.
+fn verify_wg_partition_arms(
+    stmts: &Vec<CoreStmt>,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    base_st: &AbstractState,
+    gbox: &mut Vec<GlobalBoxAccess>,
+    obligations: &mut Vec<ArithObligation>,
+    fuel: usize,
+    arm_published: &Vec<Vec<MbarrierState>>,
+    arm_idx: &mut usize,
+    out_states: &mut Vec<AbstractState>,
+    out_new_pub: &mut Vec<Vec<u32>>,
+    all_exact_linear: &mut bool,
+) -> (res: Result<(), Violation>)
+    decreases fuel, 2usize,
+{
+    if stmts.len() == 1 && base_st.in_warpgroup_uniform_ctx {
+        if let CoreStmt::If { site_id, cond, then_body, else_body } = &stmts[0] {
+            if cond.is_warpgroup_uniform() && !cond.is_cta_uniform() {
+                if fuel == 0 {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::ControlNestingDepthExceeded,
+                            site_id: *site_id,
+                        },
+                    );
+                }
+                *all_exact_linear = *all_exact_linear && cond.is_exact_single_linear();
+                let mut then_guards = duplicate_guards(guards);
+                append_guards(&mut then_guards, &cond.when_true);
+                let mut else_guards = duplicate_guards(guards);
+                append_guards(&mut else_guards, &cond.when_false);
+                let (then_st, else_st) = make_wg_branch_states(cond, base_st, launch);
+                verify_wg_partition_arms(
+                    then_body,
+                    launch,
+                    &then_guards,
+                    &then_st,
+                    gbox,
+                    obligations,
+                    fuel - 1,
+                    arm_published,
+                    arm_idx,
+                    out_states,
+                    out_new_pub,
+                    all_exact_linear,
+                )?;
+                verify_wg_partition_arms(
+                    else_body,
+                    launch,
+                    &else_guards,
+                    &else_st,
+                    gbox,
+                    obligations,
+                    fuel - 1,
+                    arm_published,
+                    arm_idx,
+                    out_states,
+                    out_new_pub,
+                    all_exact_linear,
+                )?;
+                return Ok(());
+            }
+        }
+    }
+    let my_idx = *arm_idx;
+    *arm_idx = my_idx.saturating_add(1);
+    let mut leaf_guards = duplicate_guards(guards);
+    let mut leaf_st = base_st.duplicate();
+    let mut j: usize = 0;
+    while j < arm_published.len()
+        invariant
+            0 <= j <= arm_published@.len(),
+        decreases arm_published@.len() - j,
+    {
+        if j != my_idx {
+            merge_published_mbs(&mut leaf_st.published_mbs, &arm_published[j]);
+        }
+        j = j + 1;
+    }
+    let seed_mbs = dup_mbs(&leaf_st.published_mbs);
+    check_block(stmts, launch, &mut leaf_guards, &mut leaf_st, gbox, obligations, fuel)?;
+    collect_published_mbs(&mut leaf_st);
+    let new_pub = collect_newly_published_mb_ids(&seed_mbs, &leaf_st.published_mbs);
+    out_new_pub.push(new_pub);
+    out_states.push(leaf_st);
+    Ok(())
+}
+
+/// Verifies a top-level warpgroup-partition `If` (and any chained `else if` warpgroup splits)
+/// in two linear `O(N)` passes across all `K >= 2` flattened arms.
+fn check_top_wg_partition_if(
+    site_id: u32,
+    cond: &BranchCond,
+    then_body: &Vec<CoreStmt>,
+    else_body: &Vec<CoreStmt>,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &mut AbstractState,
+    gbox: &mut Vec<GlobalBoxAccess>,
+    obligations: &mut Vec<ArithObligation>,
+    fuel: usize,
+) -> (res: Result<(), Violation>)
+    decreases fuel, 3usize,
+{
+    let base_st = st.duplicate();
+    let mut then_guards = duplicate_guards(guards);
+    append_guards(&mut then_guards, &cond.when_true);
+    let mut else_guards = duplicate_guards(guards);
+    append_guards(&mut else_guards, &cond.when_false);
+    let (then_st, else_st) = make_wg_branch_states(cond, &base_st, launch);
+
+    // Pass 1: discover per-arm published mbarriers once per leaf arm.
+    let mut arm_published: Vec<Vec<MbarrierState>> = Vec::new();
+    discover_wg_partition_arms(
+        then_body,
+        launch,
+        &then_guards,
+        &then_st,
+        gbox,
+        fuel,
+        &mut arm_published,
+    )?;
+    discover_wg_partition_arms(
+        else_body,
+        launch,
+        &else_guards,
+        &else_st,
+        gbox,
+        fuel,
+        &mut arm_published,
+    )?;
+
+    // Pass 2: verify every leaf arm seeded with all sibling arms' published channels.
+    let mut arm_states: Vec<AbstractState> = Vec::new();
+    let mut arm_new_pub: Vec<Vec<u32>> = Vec::new();
+    let mut arm_idx: usize = 0;
+    let mut all_exact_linear = cond.is_exact_single_linear();
+    verify_wg_partition_arms(
+        then_body,
+        launch,
+        &then_guards,
+        &then_st,
+        gbox,
+        obligations,
+        fuel,
+        &arm_published,
+        &mut arm_idx,
+        &mut arm_states,
+        &mut arm_new_pub,
+        &mut all_exact_linear,
+    )?;
+    verify_wg_partition_arms(
+        else_body,
+        launch,
+        &else_guards,
+        &else_st,
+        gbox,
+        obligations,
+        fuel,
+        &arm_published,
+        &mut arm_idx,
+        &mut arm_states,
+        &mut arm_new_pub,
+        &mut all_exact_linear,
+    )?;
+
+    let mut synced_mb_ids: Vec<u32> = Vec::new();
+    let mut satisfied_rev_mbs: Vec<u32> = Vec::new();
+
+    // 1. Every newly published mbarrier in arm `i` must be consumed by at least one arm `j != i`.
+    let n_arms = arm_states.len();
+    let mut i: usize = 0;
+    while i < n_arms && i < arm_new_pub.len()
+        invariant
+            0 <= i <= n_arms,
+            n_arms == arm_states@.len(),
+        decreases n_arms - i,
+    {
+        let mut p: usize = 0;
+        while p < arm_new_pub[i].len()
+            invariant
+                0 <= p <= arm_new_pub@[i as int]@.len(),
+                0 <= i < arm_new_pub@.len(),
+                n_arms == arm_states@.len(),
+            decreases arm_new_pub@[i as int]@.len() - p,
+        {
+            let mb_id = arm_new_pub[i][p];
+            let mut consumed_by_other = false;
+            let mut j: usize = 0;
+            while j < n_arms
+                invariant
+                    0 <= j <= n_arms,
+                    n_arms == arm_states@.len(),
+                decreases n_arms - j,
+            {
+                if j != i && vec_u32_has(&arm_states[j].consumed_mb_ids, mb_id) {
+                    consumed_by_other = true;
+                }
+                j = j + 1;
+            }
+            if consumed_by_other {
+                vec_u32_push_unique(&mut synced_mb_ids, mb_id);
+            } else {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::MbarrierUnbalancedOnExit,
+                        site_id,
+                    },
+                );
+            }
+            p = p + 1;
+        }
+        i = i + 1;
+    }
+
+    // 2. Every reverse-pressure `empty_mb` required by arm `i` must match exact summed releases
+    //    across all complementary arms `j != i` (works for any producer/consumer ordering).
+    let mut ri: usize = 0;
+    while ri < n_arms
+        invariant
+            0 <= ri <= n_arms,
+            n_arms == arm_states@.len(),
+        decreases n_arms - ri,
+    {
+        let mut r: usize = 0;
+        while r < arm_states[ri].wg_req_rev_mbs.len()
+            invariant
+                0 <= r <= arm_states@[ri as int].wg_req_rev_mbs@.len(),
+                0 <= ri < n_arms,
+                n_arms == arm_states@.len(),
+            decreases arm_states@[ri as int].wg_req_rev_mbs@.len() - r,
+        {
+            let rev_mb = arm_states[ri].wg_req_rev_mbs[r];
+            let exp_opt = match find_mbarrier(&base_st.mbs, rev_mb) {
+                Some(bi) if base_st.mbs[bi].expected_arrivals > 0 => {
+                    Some(base_st.mbs[bi].expected_arrivals)
+                },
+                _ => None,
+            };
+            let mut total_rel: u64 = 0;
+            let mut overflowed = false;
+            let mut rj: usize = 0;
+            while rj < n_arms
+                invariant
+                    0 <= rj <= n_arms,
+                    n_arms == arm_states@.len(),
+                decreases n_arms - rj,
+            {
+                if rj != ri {
+                    if let Some(c) = find_rev_mb_count(
+                        &arm_states[rj].wg_loop_rel_rev_mbs,
+                        rev_mb,
+                    ) {
+                        match total_rel.checked_add(c as u64) {
+                            Some(s) => {
+                                total_rel = s;
+                            },
+                            None => {
+                                overflowed = true;
+                            },
+                        }
+                    }
+                }
+                rj = rj + 1;
+            }
+            if !overflowed && matches!(exp_opt, Some(e) if total_rel == (e as u64)) {
+                vec_u32_push_unique(&mut satisfied_rev_mbs, rev_mb);
+            } else {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::MbarrierUnbalancedOnExit,
+                        site_id,
+                    },
+                );
+            }
+            r = r + 1;
+        }
+        ri = ri + 1;
+    }
+
+    // 3. Pairwise cross-branch shared-memory disjointness across all `(i, j)` with `i < j`.
+    let mut pi: usize = 0;
+    while pi < n_arms
+        invariant
+            0 <= pi <= n_arms,
+            n_arms == arm_states@.len(),
+        decreases n_arms - pi,
+    {
+        let mut pj: usize = pi + 1;
+        while pj < n_arms
+            invariant
+                pi < pj <= n_arms,
+                0 <= pi < n_arms,
+                n_arms == arm_states@.len(),
+            decreases n_arms - pj,
+        {
+            emit_cross_branch_disjoint(
+                &base_st,
+                &arm_states[pi],
+                &arm_states[pj],
+                &synced_mb_ids,
+                site_id,
+                obligations,
+            );
+            pj = pj + 1;
+        }
+        pi = pi + 1;
+    }
+
+    // 4. Join all non-terminated arms, preserving divergent-return monotonicity on partial exits.
+    let merge_linear = all_exact_linear;
+    let mut any_terminated = false;
+    let mut any_div_ret = base_st.divergent_return;
+    let mut joined_opt: Option<AbstractState> = None;
+    let mut ji: usize = 0;
+    while ji < n_arms
+        invariant
+            0 <= ji <= n_arms,
+            n_arms == arm_states@.len(),
+        decreases n_arms - ji,
+    {
+        let arm = &arm_states[ji];
+        if arm.divergent_return {
+            any_div_ret = true;
+        }
+        if arm.terminated {
+            any_terminated = true;
+        } else {
+            joined_opt =
+            match joined_opt {
+                None => Some(arm.duplicate()),
+                Some(acc) => Some(join_states(&acc, arm, merge_linear)),
+            };
+        }
+        ji = ji + 1;
+    }
+
+    match joined_opt {
+        None => {
+            st.terminated = true;
+            st.divergent_return = any_div_ret;
+        },
+        Some(mut joined) => {
+            let final_div_ret = any_div_ret || any_terminated;
+            joined.divergent_return = final_div_ret;
+            joined.in_uniform_ctx = base_st.in_uniform_ctx && !final_div_ret;
+            joined.in_warpgroup_uniform_ctx = base_st.in_warpgroup_uniform_ctx && !final_div_ret;
+            joined.in_warp_uniform_ctx = base_st.in_warp_uniform_ctx && !final_div_ret;
+            joined.in_wg_role_branch = base_st.in_wg_role_branch;
+            joined.in_divergent_if = base_st.in_divergent_if;
+            joined.active_threads = if final_div_ret {
+                None
+            } else {
+                base_st.active_threads
+            };
+            joined.active_wg_mask = if final_div_ret {
+                None
+            } else {
+                base_st.active_wg_mask
+            };
+            joined.wg_reg_action = base_st.wg_reg_action;
+            let mut rem_req = joined.wg_req_rev_mbs;
+            let mut rem_rel = joined.wg_loop_rel_rev_mbs;
+            let mut si: usize = 0;
+            while si < satisfied_rev_mbs.len()
+                invariant
+                    0 <= si <= satisfied_rev_mbs@.len(),
+                decreases satisfied_rev_mbs@.len() - si,
+            {
+                let done_id = satisfied_rev_mbs[si];
+                rem_req = remove_u32_id(&rem_req, done_id);
+                rem_rel = remove_rev_mb_id(&rem_rel, done_id);
+                si = si + 1;
+            }
+            joined.wg_req_rev_mbs = rem_req;
+            joined.wg_loop_rel_rev_mbs = rem_rel;
+            *st = joined;
+        },
+    }
+    Ok(())
 }
 
 fn check_block(
@@ -7950,6 +8932,7 @@ fn check_stmt(
                 in_warp_uniform_ctx: false,
                 in_wg_role_branch: st.in_wg_role_branch,
                 active_threads: Some(1u32),
+                active_wg_mask: None,
                 wg_reg_action: st.wg_reg_action,
                 in_elect_one: true,
                 elect_outer_cp_active: outer_cp_active,
@@ -7966,6 +8949,9 @@ fn check_stmt(
                 mbs: dup_mbs(&st.mbs),
                 published_mbs: dup_mbs(&st.published_mbs),
                 consumed_mb_ids: vec_u32_dup(&st.consumed_mb_ids),
+                wg_loop_waited_rev_mbs: vec_u32_dup(&st.wg_loop_waited_rev_mbs),
+                wg_loop_rel_rev_mbs: dup_u32_pairs(&st.wg_loop_rel_rev_mbs),
+                wg_req_rev_mbs: vec_u32_dup(&st.wg_req_rev_mbs),
                 mbarrier_slots: dup_fps(&st.mbarrier_slots),
                 phase_reads: dup_fps(&st.phase_reads),
                 unbarriered_waits: dup_fps(&st.unbarriered_waits),
@@ -8016,6 +9002,9 @@ fn check_stmt(
             st.mbs = inner_st.mbs;
             st.published_mbs = inner_st.published_mbs;
             st.consumed_mb_ids = inner_st.consumed_mb_ids;
+            st.wg_loop_waited_rev_mbs = inner_st.wg_loop_waited_rev_mbs;
+            st.wg_loop_rel_rev_mbs = inner_st.wg_loop_rel_rev_mbs;
+            st.wg_req_rev_mbs = inner_st.wg_req_rev_mbs;
             st.mbarrier_slots = inner_st.mbarrier_slots;
             st.phase_reads = inner_st.phase_reads;
             st.unbarriered_waits = inner_st.unbarriered_waits;
@@ -8038,6 +9027,20 @@ fn check_stmt(
             let cond_wg_uniform = cond.is_warpgroup_uniform();
             let cond_warp_uniform = cond.is_warp_uniform();
             let is_wg_partition = cond_wg_uniform && !cond_uniform && st.in_warpgroup_uniform_ctx;
+            if is_wg_partition && !st.in_wg_role_branch {
+                return check_top_wg_partition_if(
+                    *site_id,
+                    cond,
+                    then_body,
+                    else_body,
+                    launch,
+                    guards,
+                    st,
+                    gbox,
+                    obligations,
+                    fuel - 1,
+                );
+            }
             let base_st = st.duplicate();
 
             let mut then_guards = duplicate_guards(guards);
@@ -8065,53 +9068,17 @@ fn check_stmt(
                 then_st.in_wg_role_branch = true;
                 else_st.in_wg_role_branch = true;
             }
-            let (then_act, else_act) = partition_active_threads(
+            let (then_act, else_act, then_wg_mask, else_wg_mask) = partition_active_threads(
                 cond,
                 base_st.active_threads,
+                base_st.active_wg_mask,
                 launch,
             );
             then_st.active_threads = then_act;
             else_st.active_threads = else_act;
-            let mut synced_mb_ids: Vec<u32> = Vec::new();
-            if is_wg_partition {
-                // Discover producer-published balanced mbarrier channels in either warpgroup arm
-                // (supports both `if (wg == 0) { producer } else { consumer }` and reversed order).
-                let mut disc_then_st = then_st.duplicate();
-                let mut disc_else_st = else_st.duplicate();
-                let mut disc_then_g = duplicate_guards(&then_guards);
-                let mut disc_else_g = duplicate_guards(&else_guards);
-                let mut disc_gbox_t = dup_gbox(gbox);
-                let mut disc_obs_t: Vec<ArithObligation> = Vec::new();
-                let then_disc_ok = check_block(
-                    then_body,
-                    launch,
-                    &mut disc_then_g,
-                    &mut disc_then_st,
-                    &mut disc_gbox_t,
-                    &mut disc_obs_t,
-                    fuel - 1,
-                );
-                if then_disc_ok.is_ok() {
-                    collect_published_mbs(&mut disc_then_st);
-                    merge_published_mbs(&mut else_st.published_mbs, &disc_then_st.published_mbs);
-                }
-                let mut disc_gbox_e = dup_gbox(gbox);
-                let mut disc_obs_e: Vec<ArithObligation> = Vec::new();
-                let else_disc_ok = check_block(
-                    else_body,
-                    launch,
-                    &mut disc_else_g,
-                    &mut disc_else_st,
-                    &mut disc_gbox_e,
-                    &mut disc_obs_e,
-                    fuel - 1,
-                );
-                if else_disc_ok.is_ok() {
-                    collect_published_mbs(&mut disc_else_st);
-                    merge_published_mbs(&mut then_st.published_mbs, &disc_else_st.published_mbs);
-                }
-            }
-            let then_seed_mbs = dup_mbs(&then_st.published_mbs);
+            then_st.active_wg_mask = then_wg_mask;
+            else_st.active_wg_mask = else_wg_mask;
+            let synced_mb_ids: Vec<u32> = Vec::new();
             check_block(
                 then_body,
                 launch,
@@ -8123,34 +9090,7 @@ fn check_stmt(
             )?;
             if is_wg_partition {
                 collect_published_mbs(&mut then_st);
-                let mut ti: usize = 0;
-                while ti < then_st.published_mbs.len()
-                    invariant
-                        0 <= ti <= then_st.published_mbs@.len(),
-                    decreases then_st.published_mbs@.len() - ti,
-                {
-                    let m = &then_st.published_mbs[ti];
-                    if find_mbarrier(&then_seed_mbs, m.mb_id).is_none() {
-                        push_published_mb_unique(
-                            &mut else_st.published_mbs,
-                            MbarrierState {
-                                mb_id: m.mb_id,
-                                fenced: m.fenced,
-                                parity: m.parity,
-                                expected_arrivals: m.expected_arrivals,
-                                submitted_arrivals: m.submitted_arrivals,
-                                expected_tx_bytes: m.expected_tx_bytes,
-                                submitted_tx_bytes: m.submitted_tx_bytes,
-                                src_bufs: vec_u32_dup(&m.src_bufs),
-                                may_writes: dup_phase_writes(&m.may_writes),
-                                must_writes: dup_phase_writes(&m.must_writes),
-                            },
-                        );
-                    }
-                    ti = ti + 1;
-                }
             }
-            let else_seed_mbs = dup_mbs(&else_st.published_mbs);
             check_block(
                 else_body,
                 launch,
@@ -8162,50 +9102,6 @@ fn check_stmt(
             )?;
             if is_wg_partition {
                 collect_published_mbs(&mut else_st);
-                // Every newly published mbarrier channel in one warpgroup role MUST be consumed
-                // by `MbarrierTryWait` in the complementary warpgroup role.
-                let mut pi: usize = 0;
-                while pi < then_st.published_mbs.len()
-                    invariant
-                        0 <= pi <= then_st.published_mbs@.len(),
-                    decreases then_st.published_mbs@.len() - pi,
-                {
-                    let mb_id = then_st.published_mbs[pi].mb_id;
-                    if find_mbarrier(&then_seed_mbs, mb_id).is_none() {
-                        if !vec_u32_has(&else_st.consumed_mb_ids, mb_id) {
-                            return Err(
-                                Violation {
-                                    domain: CheckDomain::Sync,
-                                    kind: ViolationKind::MbarrierUnbalancedOnExit,
-                                    site_id: *site_id,
-                                },
-                            );
-                        }
-                        vec_u32_push_unique(&mut synced_mb_ids, mb_id);
-                    }
-                    pi = pi + 1;
-                }
-                let mut pe: usize = 0;
-                while pe < else_st.published_mbs.len()
-                    invariant
-                        0 <= pe <= else_st.published_mbs@.len(),
-                    decreases else_st.published_mbs@.len() - pe,
-                {
-                    let mb_id = else_st.published_mbs[pe].mb_id;
-                    if find_mbarrier(&else_seed_mbs, mb_id).is_none() {
-                        if !vec_u32_has(&then_st.consumed_mb_ids, mb_id) {
-                            return Err(
-                                Violation {
-                                    domain: CheckDomain::Sync,
-                                    kind: ViolationKind::MbarrierUnbalancedOnExit,
-                                    site_id: *site_id,
-                                },
-                            );
-                        }
-                        vec_u32_push_unique(&mut synced_mb_ids, mb_id);
-                    }
-                    pe = pe + 1;
-                }
             }
             if !cond_uniform {
                 emit_cross_branch_disjoint(
@@ -8270,7 +9166,18 @@ fn check_stmt(
                 } else {
                     base_st.active_threads
                 };
+                joined.active_wg_mask = if joined.divergent_return {
+                    None
+                } else {
+                    base_st.active_wg_mask
+                };
                 joined.wg_reg_action = base_st.wg_reg_action;
+                if is_wg_partition {
+                    joined.wg_loop_rel_rev_mbs = sum_rev_mb_counts(
+                        &then_st.wg_loop_rel_rev_mbs,
+                        &else_st.wg_loop_rel_rev_mbs,
+                    );
+                }
                 *st = joined;
             }
             Ok(())
@@ -8332,10 +9239,17 @@ fn check_stmt(
                 } else {
                     inv_st.duplicate()
                 };
+                st_disc.wg_loop_waited_rev_mbs = Vec::new();
+                st_disc.wg_loop_rel_rev_mbs = Vec::new();
+                let keep_wg_act = cond_uniform || (cond_wg_uniform && pre_st.in_wg_role_branch
+                    && pre_st.active_wg_mask.is_some() && pre_st.active_threads.is_some());
                 if !cond_uniform {
                     st_disc.in_uniform_ctx = false;
                     st_disc.in_divergent_if = true;
-                    st_disc.active_threads = None;
+                    if !keep_wg_act {
+                        st_disc.active_threads = None;
+                        st_disc.active_wg_mask = None;
+                    }
                 }
                 if !cond_wg_uniform {
                     st_disc.in_warpgroup_uniform_ctx = false;
@@ -8354,6 +9268,7 @@ fn check_stmt(
                     &mut disc_obs,
                     fuel - 1,
                 )?;
+                retire_wg_loop_mbarriers(&mut st_disc);
                 inv_st =
                 match bound {
                     Some(b) => {
@@ -8369,10 +9284,15 @@ fn check_stmt(
                 inv_st.in_warp_uniform_ctx = pre_st.in_warp_uniform_ctx && cond_warp_uniform
                     && !inv_st.divergent_return;
                 inv_st.in_divergent_if = pre_st.in_divergent_if || !cond_uniform;
-                inv_st.active_threads = if !cond_uniform || inv_st.divergent_return {
+                inv_st.active_threads = if !keep_wg_act || inv_st.divergent_return {
                     None
                 } else {
                     pre_st.active_threads
+                };
+                inv_st.active_wg_mask = if !keep_wg_act || inv_st.divergent_return {
+                    None
+                } else {
+                    pre_st.active_wg_mask
                 };
                 pass = pass + 1;
             }
@@ -8389,6 +9309,8 @@ fn check_stmt(
                 },
             }
             let mut st_pass2 = inv_st.duplicate();
+            st_pass2.wg_loop_waited_rev_mbs = Vec::new();
+            st_pass2.wg_loop_rel_rev_mbs = Vec::new();
             check_block(
                 body,
                 launch,
@@ -8398,6 +9320,7 @@ fn check_stmt(
                 obligations,
                 fuel - 1,
             )?;
+            retire_wg_loop_mbarriers(&mut st_pass2);
             let check_after = match bound {
                 Some(b) => {
                     let shifted_after = shift_inflight_state(&st_pass2, b, false, *site_id)?;
@@ -8429,11 +9352,21 @@ fn check_stmt(
                     } else {
                         pre_st.active_threads
                     };
+                    inv_st.active_wg_mask = if any_div_ret {
+                        None
+                    } else {
+                        pre_st.active_wg_mask
+                    };
                     merge_published_mbs(&mut inv_st.published_mbs, &st_pass2.published_mbs);
                     inv_st.consumed_mb_ids = vec_u32_union(
                         &inv_st.consumed_mb_ids,
                         &st_pass2.consumed_mb_ids,
                     );
+                    inv_st.wg_req_rev_mbs = vec_u32_union(
+                        &inv_st.wg_req_rev_mbs,
+                        &st_pass2.wg_req_rev_mbs,
+                    );
+                    inv_st.wg_loop_rel_rev_mbs = dup_u32_pairs(&st_pass2.wg_loop_rel_rev_mbs);
                     *st = inv_st;
                 },
                 LoopKind::DoWhile => {
@@ -8449,6 +9382,11 @@ fn check_stmt(
                             None
                         } else {
                             pre_st.active_threads
+                        };
+                        st_pass2.active_wg_mask = if any_div_ret {
+                            None
+                        } else {
+                            pre_st.active_wg_mask
                         };
                     }
                     *st = st_pass2;
@@ -10836,5 +11774,304 @@ mod tests {
             .expect_err("contradictory SetMaxNReg inc then dec must fail closed");
         assert_eq!(err_reg.kind, ViolationKind::InvalidSetMaxNReg);
         assert_eq!(err_reg.site_id, 51);
+    }
+
+    #[test]
+    fn multi_wg_looped_mbarrier_ring_and_negative_gates() {
+        use crate::ir::WgmmaInputKind;
+
+        let mut launch_3wg = sample_launch(false, 1);
+        launch_3wg.target_sm = TargetArch::Sm90a;
+        launch_3wg.block_threads = 384;
+        launch_3wg.warpgroup_id_var = Some(100);
+        launch_3wg.tensor_maps = vec![TensorMapContract {
+            map_id: 0,
+            buf_id: 2,
+            elem_bytes: 2,
+            dims: vec![LinearExpr::constant(64), LinearExpr::constant(64)],
+            box_dims: vec![64, 64],
+            elem_strides: vec![1, 1],
+            tile_bytes: 8192,
+            swizzle: SwizzleKind::Linear,
+            oob_zero_fill: false,
+        }];
+        let tid_eq_0 = LinearCmp {
+            lhs: LinearExpr::single_var(0, VarScope::ThreadLocal),
+            op: CmpOp::Eq,
+            rhs: LinearExpr::constant(0),
+        };
+        let wg_eq = |k: i64| LinearCmp {
+            lhs: LinearExpr::single_var(100, VarScope::WarpgroupUniform),
+            op: CmpOp::Eq,
+            rhs: LinearExpr::constant(k),
+        };
+        let mk_loop_bound = || LoopBound {
+            iv_var_id: 200,
+            iv_scope: VarScope::CtaUniform,
+            iv_coeff: 1,
+            op: CmpOp::Lt,
+            bound: LinearExpr::constant(4),
+            init: LinearExpr::constant(0),
+            step: 1,
+            min_repr: 0,
+            max_repr: 1024,
+            body_guard: None,
+            toggle_var_id: None,
+            stage_var_shifts: Vec::new(),
+        };
+        let loop_cond = || {
+            BranchCond::linear(LinearCmp {
+                lhs: LinearExpr::single_var(200, VarScope::CtaUniform),
+                op: CmpOp::Lt,
+                rhs: LinearExpr::constant(4),
+            })
+        };
+        let mk_consumer_loop = |base_site: u32, wait_wgmma: bool, arrive_empty: bool| {
+            let mut body = vec![
+                CoreStmt::Inst {
+                    site_id: base_site,
+                    inst: CoreInst::MbarrierTryWait {
+                        mb_id: 0,
+                        parity: ParityMode::Toggle,
+                    },
+                },
+                CoreStmt::Inst {
+                    site_id: base_site + 1,
+                    inst: CoreInst::WgmmaFence,
+                },
+                CoreStmt::Inst {
+                    site_id: base_site + 2,
+                    inst: CoreInst::WgmmaMmaAsync {
+                        wgmma_kind: WgmmaKind {
+                            n_dim: 64,
+                            input: WgmmaInputKind::Bf16,
+                        },
+                        acc_dtype: DType::F32,
+                        op_a: WgmmaOperandA::Shared {
+                            region_id: 0,
+                            byte_offset: LinearExpr::constant(0),
+                            width_bytes: 8192,
+                            swizzle: SwizzleKind::Linear,
+                            swizzle_row: None,
+                        },
+                        b_region_id: 0,
+                        b_byte_offset: LinearExpr::constant(0),
+                        b_width_bytes: 8192,
+                        b_swizzle: SwizzleKind::Linear,
+                        b_swizzle_row: None,
+                    },
+                },
+                CoreStmt::Inst {
+                    site_id: base_site + 3,
+                    inst: CoreInst::WgmmaCommitGroup,
+                },
+            ];
+            if wait_wgmma {
+                body.push(CoreStmt::Inst {
+                    site_id: base_site + 4,
+                    inst: CoreInst::WgmmaWaitGroup { max_pending: 0 },
+                });
+            }
+            if arrive_empty {
+                body.push(CoreStmt::Inst {
+                    site_id: base_site + 5,
+                    inst: CoreInst::MbarrierArrive { mb_id: 1, count: 1 },
+                });
+            }
+            if !wait_wgmma {
+                body.push(CoreStmt::Inst {
+                    site_id: base_site + 6,
+                    inst: CoreInst::WgmmaWaitGroup { max_pending: 0 },
+                });
+            }
+            CoreStmt::Loop {
+                site_id: base_site + 10,
+                loop_kind: LoopKind::While,
+                cond: loop_cond(),
+                bound: Some(mk_loop_bound()),
+                body,
+            }
+        };
+        let build_3wg_prog = |prod_wait_empty: bool, wg1_wait_wgmma: bool, wg2_arrive: bool| {
+            let mut prod_body = Vec::new();
+            if prod_wait_empty {
+                prod_body.push(CoreStmt::Inst {
+                    site_id: 20,
+                    inst: CoreInst::MbarrierTryWait {
+                        mb_id: 1,
+                        parity: ParityMode::ToggleInverted,
+                    },
+                });
+            }
+            prod_body.push(CoreStmt::ElectOne {
+                site_id: 21,
+                guard: tid_eq_0.duplicate(),
+                body: vec![
+                    CoreStmt::Inst {
+                        site_id: 22,
+                        inst: CoreInst::MbarrierArriveExpectTx {
+                            mb_id: 0,
+                            tx_bytes: 8192,
+                        },
+                    },
+                    CoreStmt::Inst {
+                        site_id: 23,
+                        inst: CoreInst::TmaLoad {
+                            span: TmaGlobalSpan::TensorMap {
+                                map_id: 0,
+                                coords: vec![LinearExpr::constant(0), LinearExpr::constant(0)],
+                            },
+                            dst_region_id: 0,
+                            dst_byte_offset: LinearExpr::constant(0),
+                            mb_id: 0,
+                            is_cluster: false,
+                            dest_rank: None,
+                            multicast_mask: None,
+                        },
+                    },
+                ],
+            });
+            CoreProgram {
+                body: vec![
+                    CoreStmt::ElectOne {
+                        site_id: 1,
+                        guard: tid_eq_0.duplicate(),
+                        body: vec![
+                            CoreStmt::Inst {
+                                site_id: 2,
+                                inst: CoreInst::MbarrierInit {
+                                    mb_id: 0,
+                                    region_id: 2,
+                                    byte_offset: LinearExpr::constant(0),
+                                    span_bytes: 8,
+                                    expected_arrivals: 1,
+                                },
+                            },
+                            CoreStmt::Inst {
+                                site_id: 3,
+                                inst: CoreInst::MbarrierInit {
+                                    mb_id: 1,
+                                    region_id: 2,
+                                    byte_offset: LinearExpr::constant(64),
+                                    span_bytes: 8,
+                                    expected_arrivals: 256,
+                                },
+                            },
+                        ],
+                    },
+                    CoreStmt::Inst {
+                        site_id: 4,
+                        inst: CoreInst::BarSync,
+                    },
+                    CoreStmt::If {
+                        site_id: 10,
+                        cond: BranchCond::linear(wg_eq(0)),
+                        then_body: vec![CoreStmt::Loop {
+                            site_id: 19,
+                            loop_kind: LoopKind::While,
+                            cond: loop_cond(),
+                            bound: Some(mk_loop_bound()),
+                            body: prod_body,
+                        }],
+                        else_body: vec![CoreStmt::If {
+                            site_id: 30,
+                            cond: BranchCond::linear(wg_eq(1)),
+                            then_body: vec![mk_consumer_loop(40, wg1_wait_wgmma, true)],
+                            else_body: vec![mk_consumer_loop(60, true, wg2_arrive)],
+                        }],
+                    },
+                ],
+            }
+        };
+
+        // 1. Valid 3-WG looped producer/2-consumer mbarrier ring passes.
+        emit_verified_obligations(&build_3wg_prog(true, true, true), &launch_3wg)
+            .expect("valid 3-WG looped warp-specialized mbarrier ring must pass");
+
+        // 2. Negative gate 1: Producer missing `ToggleInverted` empty_mb wait must fail.
+        let err_no_empty =
+            emit_verified_obligations(&build_3wg_prog(false, true, true), &launch_3wg)
+                .expect_err("producer loop without empty_mb feedback must be rejected");
+        assert!(matches!(
+            err_no_empty.kind,
+            ViolationKind::MbarrierUnbalancedOnExit | ViolationKind::LoopStateNotInductive
+        ));
+
+        // 3. Negative gate 2: Consumer signaling empty_mb before wgmma.wait_group 0 must fail.
+        let err_early_rel =
+            emit_verified_obligations(&build_3wg_prog(true, false, true), &launch_3wg)
+                .expect_err("consumer empty_mb arrive before wgmma.wait_group 0 must be rejected");
+        assert_eq!(
+            err_early_rel.kind,
+            ViolationKind::MbarrierArriveBeforeWgmmaWait
+        );
+
+        // 4. Negative gate 3: Only 1 of 2 consumer WGs arriving (128 != 256) must fail.
+        let err_partial =
+            emit_verified_obligations(&build_3wg_prog(true, true, false), &launch_3wg)
+                .expect_err("only 1 of 2 consumer WGs arriving (128 != 256) must be rejected");
+        assert_eq!(err_partial.kind, ViolationKind::MbarrierUnbalancedOnExit);
+
+        // 5. Middle-producer 3-WG order (`wg==0` consumer1, `wg==1` producer, `wg==2` consumer2)
+        //    must sum releases across both non-adjacent consumers (`128 + 128 == 256`) and pass,
+        //    while rejecting partial release (`128 != 256`).
+        let build_mid_prod = |wg2_arrive: bool| {
+            let mut base = build_3wg_prog(true, true, wg2_arrive);
+            let CoreStmt::If {
+                then_body: prod_arm,
+                else_body,
+                ..
+            } = base.body.pop().unwrap()
+            else {
+                panic!("expected outer If");
+            };
+            let CoreStmt::If {
+                then_body: cons1_arm,
+                else_body: cons2_arm,
+                ..
+            } = else_body.into_iter().next().unwrap()
+            else {
+                panic!("expected inner If");
+            };
+            base.body.push(CoreStmt::If {
+                site_id: 10,
+                cond: BranchCond::linear(wg_eq(0)),
+                then_body: cons1_arm,
+                else_body: vec![CoreStmt::If {
+                    site_id: 30,
+                    cond: BranchCond::linear(wg_eq(1)),
+                    then_body: prod_arm,
+                    else_body: cons2_arm,
+                }],
+            });
+            base
+        };
+        emit_verified_obligations(&build_mid_prod(true), &launch_3wg)
+            .expect("middle-producer 3-WG order must sum both consumers and pass");
+        let err_mid_partial = emit_verified_obligations(&build_mid_prod(false), &launch_3wg)
+            .expect_err("middle-producer 3-WG with only 128/256 consumer arrivals must fail");
+        assert_eq!(
+            err_mid_partial.kind,
+            ViolationKind::MbarrierUnbalancedOnExit
+        );
+
+        // 6. Shared 256-thread (2-WG) consumer arm (`wg == 0` producer, `else` 256-thread consumer
+        //    arriving once per thread = 256) must preserve active_threads=256 inside its loop.
+        let mut shared_2wg = build_3wg_prog(true, true, true);
+        let CoreStmt::If {
+            then_body: prod_arm,
+            ..
+        } = shared_2wg.body.pop().unwrap()
+        else {
+            panic!("expected outer If");
+        };
+        shared_2wg.body.push(CoreStmt::If {
+            site_id: 10,
+            cond: BranchCond::linear(wg_eq(0)),
+            then_body: prod_arm,
+            else_body: vec![mk_consumer_loop(40, true, true)],
+        });
+        emit_verified_obligations(&shared_2wg, &launch_3wg)
+            .expect("256-thread 2-WG shared consumer loop must preserve active_threads=256");
     }
 }

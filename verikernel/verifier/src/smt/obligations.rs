@@ -3,11 +3,10 @@
 
 use super::shared_init::emit_shared_read_initialized_qflia;
 use super::{
-    ObligationContext, emit_cloned_decls_and_axioms, emit_physical_smem_byte_expr, fmt_cmp_op,
-    fmt_int, fmt_linear_cmp, fmt_linear_cmp_by_set, fmt_linear_expr, fmt_linear_expr_by_set,
-    var_seed_at_or_above,
+    ClonedVarSets, ObligationContext, emit_physical_smem_byte_expr, fmt_cmp_op, fmt_int,
+    fmt_linear_cmp, fmt_linear_cmp_by_set, fmt_linear_expr, fmt_linear_expr_by_set,
 };
-use crate::ptx::{VarTable, VarUniformity};
+use crate::ptx::VarTable;
 use crate::spec::BufferElemInvariant;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -90,6 +89,7 @@ pub(super) fn emit_obligation_assertions(
     out: &mut String,
     ob: &ArithObligation,
     ctx: &ObligationContext<'_>,
+    clones: &ClonedVarSets,
 ) {
     match ob {
         ArithObligation::GlobalInBounds {
@@ -212,32 +212,23 @@ pub(super) fn emit_obligation_assertions(
             atomic_same_addr_ok,
             ..
         } => {
-            // Same-CTA uses preamble `_t2` (`Thread` closure); cross-CTA cluster writes use a
-            // fresh `_c2` scope cloning `Cta | Thread` closure (including `ctaid.x`,
-            // `cluster_ctarank`, and all CTA-uniform `array_read`/loop variables).
-            let (sfx, cloned) = if *is_cluster {
-                let c2 = ctx.var_table.clone_closure(var_seed_at_or_above(
-                    ctx.var_table,
-                    VarUniformity::Cta,
-                    false,
-                ));
-                emit_cloned_decls_and_axioms(out, ctx.var_table, "_c2", &c2);
+            // Same-CTA reuses preamble `_t2` (`Thread` closure); cross-CTA cluster writes reuse
+            // preamble `_c2` (`Cta | Thread` closure), both with hoisted array-read axioms.
+            let (sfx, cloned): (&str, &BTreeSet<u32>) = if *is_cluster {
+                let Some(c2) = clones.c2.as_ref() else {
+                    out.push_str("(assert true)\n");
+                    return;
+                };
                 ("_c2", c2)
             } else {
-                let t2 = ctx.var_table.clone_closure(var_seed_at_or_above(
-                    ctx.var_table,
-                    VarUniformity::Thread,
-                    false,
-                ));
-                ("_t2", t2)
+                ("_t2", &clones.t2)
             };
-            emit_array_read_axioms(out, ctx.var_table, sfx, &cloned);
 
             for g in guards {
                 let _ = writeln!(out, "(assert {})", fmt_linear_cmp(g, ""));
             }
             for g in other_guards {
-                let _ = writeln!(out, "(assert {})", fmt_linear_cmp_by_set(g, sfx, &cloned));
+                let _ = writeln!(out, "(assert {})", fmt_linear_cmp_by_set(g, sfx, cloned));
             }
             if *require_distinct_threads {
                 let extra_rank = if *is_cluster {
@@ -265,7 +256,7 @@ pub(super) fn emit_obligation_assertions(
                 other_swizzle_row,
                 ctx.var_table,
                 sfx,
-                Some(&cloned),
+                Some(cloned),
             );
             let w1 = i64::from(*width_bytes);
             let w2 = i64::from(*other_width_bytes);
@@ -285,7 +276,11 @@ pub(super) fn emit_obligation_assertions(
             emit_shared_read_initialized_qflia(out, ob, ctx.var_table);
         }
         ArithObligation::GlobalAccessDisjoint { .. } => {
-            emit_global_access_disjoint(out, ob, ctx.var_table);
+            let Some(g2) = clones.g2.as_ref() else {
+                out.push_str("(assert true)\n");
+                return;
+            };
+            emit_global_access_disjoint(out, ob, ctx.var_table, g2);
         }
         ArithObligation::ClusterRankInBounds {
             dest_rank,
@@ -439,7 +434,12 @@ fn emit_distinct_threads_assertion(
 ///
 /// Caller MUST pass a `VarTable::clone_closure` set so any `array_read` whose indices mention a
 /// cloned variable is itself in `cloned` (preventing false `v_id == v_id` vacuity).
-fn emit_array_read_axioms(out: &mut String, vars: &VarTable, suffix: &str, cloned: &BTreeSet<u32>) {
+pub(super) fn emit_array_read_axioms(
+    out: &mut String,
+    vars: &VarTable,
+    suffix: &str,
+    cloned: &BTreeSet<u32>,
+) {
     let mut by_buf: BTreeMap<u32, Vec<(String, String, String)>> = BTreeMap::new();
     for v in vars.all() {
         let Some(orig) = &v.array_read else {
@@ -490,7 +490,12 @@ fn emit_array_read_axioms(out: &mut String, vars: &VarTable, suffix: &str, clone
     }
 }
 
-fn emit_global_access_disjoint(out: &mut String, ob: &ArithObligation, vars: &VarTable) {
+fn emit_global_access_disjoint(
+    out: &mut String,
+    ob: &ArithObligation,
+    vars: &VarTable,
+    cloned_g2: &BTreeSet<u32>,
+) {
     let ArithObligation::GlobalAccessDisjoint {
         dims,
         coords,
@@ -522,10 +527,6 @@ fn emit_global_access_disjoint(out: &mut String, ob: &ArithObligation, vars: &Va
         return;
     }
 
-    let cloned_g2 = vars.clone_closure(var_seed_at_or_above(vars, VarUniformity::Cluster, false));
-    emit_cloned_decls_and_axioms(out, vars, "_g2", &cloned_g2);
-    emit_array_read_axioms(out, vars, "_g2", &cloned_g2);
-
     for g in guards {
         let _ = writeln!(out, "(assert {})", fmt_linear_cmp(g, ""));
     }
@@ -533,7 +534,7 @@ fn emit_global_access_disjoint(out: &mut String, ob: &ArithObligation, vars: &Va
         let _ = writeln!(
             out,
             "(assert {})",
-            fmt_linear_cmp_by_set(g, "_g2", &cloned_g2)
+            fmt_linear_cmp_by_set(g, "_g2", cloned_g2)
         );
     }
     if *require_distinct_threads {
@@ -564,7 +565,7 @@ fn emit_global_access_disjoint(out: &mut String, ob: &ArithObligation, vars: &Va
         }
         let dim_s = fmt_linear_expr(&dims[d], "");
         let c1 = fmt_linear_expr(&coords[d], "");
-        let c2 = fmt_linear_expr_by_set(&other_coords[d], "_g2", &cloned_g2);
+        let c2 = fmt_linear_expr_by_set(&other_coords[d], "_g2", cloned_g2);
         diff_coord_clauses.push(format!("(not (= {c1} {c2}))"));
         if b1 == 1 && es1 == 1 && b2 == 1 && es2 == 1 {
             let _ = writeln!(out, "(assert (>= {c1} 0))");
@@ -783,6 +784,7 @@ fn emit_loop_terminates_assertions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ptx::VarUniformity;
     use crate::smt::{SmtResult, SolverMode, discharge_obligations};
     use verikernel_core::ir::{LinearExpr, VarScope};
 

@@ -62,6 +62,24 @@ impl VarUniformity {
     }
 }
 
+/// Semantic classification of a symbolic variable in [`VarTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VarKind {
+    /// Hardware launch or thread coordinate (`tid.*`, `laneid`, `warpid`, `warpgroup_id`,
+    /// `wg_warp`, `lane_group`, `lane_bit*`, `ctaid.*`, `cluster_ctarank`, `cluster_id.x`).
+    Coord,
+    /// Single loop trip counter (`0..`) coupling loop induction variables.
+    LoopTrip,
+    /// Scalar loop induction variable with a linear trip-counter definition.
+    LoopIv,
+    /// Cyclic predecessor ITE variable for an N-stage ring counter (`ite(s == 0, N-1, s-1)`).
+    RingStagePrev,
+    /// Fail-closed unconstrained placeholder for an unresolved address/index expression.
+    Unknown,
+    /// General symbolic parameter, dimension, scalar temporary, or quotient/remainder variable.
+    General,
+}
+
 /// Symbolic variable metadata used by the dual-SMT discharge engine to emit domain axioms.
 #[derive(Debug, PartialEq, Eq)]
 pub struct VarInfo {
@@ -71,9 +89,7 @@ pub struct VarInfo {
     pub min_val: Option<i64>,
     pub max_val: Option<i64>,
     pub multiple_of: Option<i64>,
-    /// True for hardware launch/thread coordinate variables (`tid.*`, `laneid`, `warpid`,
-    /// `lane_group`, `lane_bit*`, `ctaid.*`, `cluster_ctarank`, `cluster_id.x`).
-    pub is_coord: bool,
+    pub kind: VarKind,
     /// Optional exact linear definition (e.g., `tid.x == 32*warpid + laneid`, `laneid == 4*lane_group + 2*lane_bit1 + lane_bit0`).
     pub linear_def: Option<LinearExpr>,
     /// Optional exact `ite(cmp, then_e, else_e)` definition (from `min`, `max`, `selp`).
@@ -86,6 +102,10 @@ impl VarInfo {
     pub fn scope(&self) -> VarScope {
         self.uniformity.var_scope()
     }
+
+    pub fn is_coord(&self) -> bool {
+        self.kind == VarKind::Coord
+    }
 }
 
 impl Clone for VarInfo {
@@ -97,7 +117,7 @@ impl Clone for VarInfo {
             min_val: self.min_val,
             max_val: self.max_val,
             multiple_of: self.multiple_of,
-            is_coord: self.is_coord,
+            kind: self.kind,
             linear_def: self.linear_def.as_ref().map(LinearExpr::duplicate),
             ite_def: self
                 .ite_def
@@ -187,7 +207,11 @@ impl VarTable {
             min_val,
             max_val,
             multiple_of,
-            is_coord,
+            kind: if is_coord {
+                VarKind::Coord
+            } else {
+                VarKind::General
+            },
             linear_def: None,
             ite_def: None,
             array_read: None,
@@ -213,12 +237,32 @@ impl VarTable {
             min_val,
             max_val,
             multiple_of,
-            is_coord: false,
+            kind: VarKind::General,
             linear_def: None,
             ite_def: None,
             array_read: None,
         });
         id
+    }
+
+    pub fn fresh_with_kind(
+        &mut self,
+        prefix: &str,
+        kind: VarKind,
+        uniformity: VarUniformity,
+        min_val: Option<i64>,
+        max_val: Option<i64>,
+        multiple_of: Option<i64>,
+    ) -> u32 {
+        let id = self.fresh(prefix, uniformity, min_val, max_val, multiple_of);
+        self.set_kind(id, kind);
+        id
+    }
+
+    pub fn set_kind(&mut self, id: u32, kind: VarKind) {
+        if let Some(v) = self.vars.get_mut(id as usize) {
+            v.kind = kind;
+        }
     }
 
     /// Interns a fresh symbolic variable with an exact SMT `(ite cmp then_e else_e)` definition.
@@ -243,7 +287,7 @@ impl VarTable {
             min_val,
             max_val,
             multiple_of: None,
-            is_coord: false,
+            kind: VarKind::General,
             linear_def: None,
             ite_def: Some((cmp, then_e, else_e)),
             array_read: None,
@@ -301,6 +345,12 @@ impl VarTable {
     pub fn set_linear_def(&mut self, id: u32, def: LinearExpr) {
         if let Some(v) = self.vars.get_mut(id as usize) {
             v.linear_def = Some(def);
+        }
+    }
+
+    pub fn set_uniformity(&mut self, id: u32, uniformity: VarUniformity) {
+        if let Some(v) = self.vars.get_mut(id as usize) {
+            v.uniformity = uniformity;
         }
     }
 
@@ -428,6 +478,66 @@ impl VarTable {
         Some((info.min_val?, info.max_val?))
     }
 
+    /// Recursively expands flattened coupled loop-IV variables (`loop_iv*`) whose term coefficient
+    /// is not yet divisible by `row_stride_bytes` while their affine `linear_def` carries a
+    /// `loop_trip*` step divisible by `row_stride_bytes` (leaving row-index IVs like `64 * loop_iv`
+    /// and launch/thread coordinates untouched so loop-IV bindings stay exact).
+    pub fn expand_flattened_loop_ivs(
+        &self,
+        expr: &LinearExpr,
+        row_stride_bytes: i64,
+    ) -> LinearExpr {
+        if row_stride_bytes <= 1 {
+            return expr.duplicate();
+        }
+        let mut cur = expr.duplicate();
+        for _ in 0..4 {
+            let mut changed = false;
+            let mut next = expr_const(cur.constant);
+            for t in &cur.terms {
+                let should_expand = if t.coeff.rem_euclid(row_stride_bytes) != 0
+                    && let Some(info) = self.get(t.var_id)
+                    && info.kind == VarKind::LoopIv
+                    && info.ite_def.is_none()
+                    && let Some(def) = &info.linear_def
+                {
+                    def.terms.iter().any(|dt| {
+                        self.get(dt.var_id)
+                            .is_some_and(|di| di.kind == VarKind::LoopTrip)
+                            && t.coeff
+                                .checked_mul(dt.coeff)
+                                .is_some_and(|p| p.rem_euclid(row_stride_bytes) == 0)
+                    })
+                } else {
+                    false
+                };
+                if should_expand
+                    && let Some(def) = self.get(t.var_id).and_then(|i| i.linear_def.as_ref())
+                {
+                    next = expr_add(&next, &expr_scale(def, t.coeff));
+                    changed = true;
+                } else {
+                    next = expr_add(
+                        &next,
+                        &LinearExpr {
+                            terms: vec![LinearTerm {
+                                coeff: t.coeff,
+                                var_id: t.var_id,
+                                scope: t.scope,
+                            }],
+                            constant: 0,
+                        },
+                    );
+                }
+            }
+            cur = next;
+            if !changed {
+                break;
+            }
+        }
+        cur
+    }
+
     /// Constructs exact Euclidean quotient and remainder `(q, r)` satisfying
     /// `dividend == divisor * q + r` with `0 <= r < divisor` for non-negative `dividend` and
     /// positive `divisor`.
@@ -495,6 +605,45 @@ impl VarTable {
         let (q, _) = self.div_mod_const(&shifted, divisor)?;
         Some(q)
     }
+}
+
+/// Flips the direction of a comparison operator (`a < b` <-> `b > a`).
+pub fn flip_cmp_op(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq => CmpOp::Eq,
+        CmpOp::Ne => CmpOp::Ne,
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+    }
+}
+
+/// Filters a bounded non-negative integer domain `[lo, hi]` (`hi - lo <= max_span`) against
+/// single-variable constant comparisons `(op, rhs_const)`.
+pub fn filter_finite_domain_values(
+    lo: i64,
+    hi: i64,
+    max_span: i64,
+    constraints: &[(CmpOp, i64)],
+) -> Option<Vec<i64>> {
+    if lo < 0 || hi < lo || hi - lo > max_span {
+        return None;
+    }
+    Some(
+        (lo..=hi)
+            .filter(|&cand| {
+                constraints.iter().all(|&(op, c_val)| match op {
+                    CmpOp::Eq => cand == c_val,
+                    CmpOp::Ne => cand != c_val,
+                    CmpOp::Lt => cand < c_val,
+                    CmpOp::Le => cand <= c_val,
+                    CmpOp::Gt => cand > c_val,
+                    CmpOp::Ge => cand >= c_val,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Verified shared-memory swizzle layout inferred directly from PTX address arithmetic.
@@ -603,6 +752,12 @@ pub enum SymVal {
     CachePolicyEvictFirst,
     /// Loop-carried `0/1` toggle bit (`var_id` in `{0, 1}`, optionally flipped to `1 - var_id`).
     ParityToggle { var_id: u32, flipped: bool },
+    /// Bitwise OR of two provably non-negative affine expressions (`lhs | rhs == 0 <=> lhs == 0 && rhs == 0`).
+    NonNegBitOr {
+        lhs: LinearExpr,
+        rhs: LinearExpr,
+        scope: VarScope,
+    },
     /// Non-affine value retaining uniformity scope.
     Opaque { scope: VarScope },
 }
@@ -727,6 +882,11 @@ impl Clone for SymVal {
             Self::ParityToggle { var_id, flipped } => Self::ParityToggle {
                 var_id: *var_id,
                 flipped: *flipped,
+            },
+            Self::NonNegBitOr { lhs, rhs, scope } => Self::NonNegBitOr {
+                lhs: lhs.duplicate(),
+                rhs: rhs.duplicate(),
+                scope: *scope,
             },
             Self::Opaque { scope } => Self::Opaque { scope: *scope },
         }
@@ -984,7 +1144,9 @@ pub fn sym_scope(v: &SymVal) -> VarScope {
         }
         SymVal::XorSwizzleTerm { row, .. } => expr_scope(row),
         SymVal::MulHiMagic { base, .. } => expr_scope(base),
-        SymVal::LoadedVal { scope, .. } | SymVal::Opaque { scope } => *scope,
+        SymVal::LoadedVal { scope, .. }
+        | SymVal::NonNegBitOr { scope, .. }
+        | SymVal::Opaque { scope } => *scope,
         SymVal::GmmaDesc { byte_offset, .. } => expr_scope(byte_offset),
         SymVal::TensorMapDesc { .. }
         | SymVal::CachePolicyEvictFirst
@@ -1157,6 +1319,18 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
                 encoded_const: c2,
             },
         ) => r1 == r2 && o1 == o2 && l1 == l2 && s1 == s2 && sw1 == sw2 && c1 == c2,
+        (
+            SymVal::NonNegBitOr {
+                lhs: l1,
+                rhs: r1,
+                scope: s1,
+            },
+            SymVal::NonNegBitOr {
+                lhs: l2,
+                rhs: r2,
+                scope: s2,
+            },
+        ) => l1 == l2 && r1 == r2 && s1 == s2,
         _ => false,
     }
 }
@@ -1174,13 +1348,190 @@ pub fn same_pred_val(a: &PredVal, b: &PredVal) -> bool {
     }
 }
 
-/// Joins two branch environments conservatively while preserving unmodified identical bindings.
-pub fn join_sym_envs(base: &SymEnv, a: &SymEnv, b: &SymEnv) -> SymEnv {
+fn intern_branch_ite_linear(
+    cmp: &LinearCmp,
+    ea: &LinearExpr,
+    eb: &LinearExpr,
+    var_table: &mut VarTable,
+) -> LinearExpr {
+    if ea == eb {
+        return ea.duplicate();
+    }
+    let min_v = match (var_table.expr_min_val(ea), var_table.expr_min_val(eb)) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        _ => None,
+    };
+    let max_v = match (var_table.expr_max_val(ea), var_table.expr_max_val(eb)) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        _ => None,
+    };
+    let uniformity = var_table
+        .expr_uniformity(&cmp.lhs)
+        .max(var_table.expr_uniformity(&cmp.rhs))
+        .max(var_table.expr_uniformity(ea))
+        .max(var_table.expr_uniformity(eb));
+    let scope = uniformity.var_scope();
+    let vid = var_table.intern_ite(
+        "phi_ite",
+        uniformity,
+        min_v,
+        max_v,
+        cmp.duplicate(),
+        ea.duplicate(),
+        eb.duplicate(),
+    );
+    expr_var(vid, scope)
+}
+
+/// Joins two branch environments using exact `(ite cmp then_e else_e)` variables when `cond` is a
+/// known [`LinearCmp`], falling back conservatively to [`SymVal::Opaque`] otherwise.
+pub fn join_sym_envs_with_cond(
+    base: &SymEnv,
+    a: &SymEnv,
+    b: &SymEnv,
+    cond: Option<&LinearCmp>,
+    var_table: &mut VarTable,
+) -> SymEnv {
     let mut regs = BTreeMap::new();
     for (k, va) in &a.regs {
         if let Some(vb) = b.regs.get(k) {
             if same_sym_val(va, vb) {
                 regs.insert(k.clone(), va.clone());
+            } else if let Some(cmp) = cond {
+                match (va, vb) {
+                    (
+                        SymVal::Linear {
+                            expr: ea,
+                            width: wa,
+                        }
+                        | SymVal::WidenedLinear {
+                            expr: ea,
+                            width: wa,
+                        },
+                        SymVal::Linear {
+                            expr: eb,
+                            width: wb,
+                        }
+                        | SymVal::WidenedLinear {
+                            expr: eb,
+                            width: wb,
+                        },
+                    ) => {
+                        let width = if *wa == AddrWidth::U64Offset && *wb == AddrWidth::U64Offset {
+                            AddrWidth::U64Offset
+                        } else {
+                            AddrWidth::U32Offset
+                        };
+                        let joined = intern_branch_ite_linear(cmp, ea, eb, var_table);
+                        regs.insert(
+                            k.clone(),
+                            SymVal::Linear {
+                                expr: joined,
+                                width,
+                            },
+                        );
+                    }
+                    (
+                        SymVal::GlobalPtr {
+                            buf_id: b1,
+                            byte_offset: bo1,
+                            row_col: rc1,
+                            nd_coords: nc1,
+                            addr_width: w1,
+                            slot_expr: sl1,
+                        },
+                        SymVal::GlobalPtr {
+                            buf_id: b2,
+                            byte_offset: bo2,
+                            row_col: rc2,
+                            nd_coords: nc2,
+                            addr_width: w2,
+                            slot_expr: sl2,
+                        },
+                    ) if b1 == b2 && sl1 == sl2 => {
+                        let byte_offset = match (bo1, bo2) {
+                            (Some(o1), Some(o2)) => {
+                                Some(intern_branch_ite_linear(cmp, o1, o2, var_table))
+                            }
+                            _ => None,
+                        };
+                        let row_col = match (rc1, rc2) {
+                            (Some((r1, c1)), Some((r2, c2))) => Some((
+                                intern_branch_ite_linear(cmp, r1, r2, var_table),
+                                intern_branch_ite_linear(cmp, c1, c2, var_table),
+                            )),
+                            _ => None,
+                        };
+                        let nd_coords = match (nc1, nc2) {
+                            (Some(v1), Some(v2)) if v1.len() == v2.len() => Some(
+                                v1.iter()
+                                    .zip(v2.iter())
+                                    .map(|(x, y)| intern_branch_ite_linear(cmp, x, y, var_table))
+                                    .collect(),
+                            ),
+                            _ => None,
+                        };
+                        let addr_width =
+                            if *w1 == AddrWidth::U64Offset && *w2 == AddrWidth::U64Offset {
+                                AddrWidth::U64Offset
+                            } else {
+                                AddrWidth::U32Offset
+                            };
+                        if byte_offset.is_some() || row_col.is_some() || nd_coords.is_some() {
+                            regs.insert(
+                                k.clone(),
+                                SymVal::GlobalPtr {
+                                    buf_id: *b1,
+                                    byte_offset,
+                                    row_col,
+                                    nd_coords,
+                                    addr_width,
+                                    slot_expr: sl1.as_ref().map(LinearExpr::duplicate),
+                                },
+                            );
+                        } else {
+                            regs.insert(
+                                k.clone(),
+                                SymVal::Opaque {
+                                    scope: combine_scopes(sym_scope(va), sym_scope(vb)),
+                                },
+                            );
+                        }
+                    }
+                    (
+                        SymVal::SharedPtr {
+                            region_id: r1,
+                            byte_offset: o1,
+                            swizzle: sw1,
+                            target_rank: tr1,
+                        },
+                        SymVal::SharedPtr {
+                            region_id: r2,
+                            byte_offset: o2,
+                            swizzle: sw2,
+                            target_rank: tr2,
+                        },
+                    ) if r1 == r2 && sw1 == sw2 && tr1 == tr2 => {
+                        let byte_offset = intern_branch_ite_linear(cmp, o1, o2, var_table);
+                        regs.insert(
+                            k.clone(),
+                            SymVal::SharedPtr {
+                                region_id: *r1,
+                                byte_offset,
+                                swizzle: sw1.clone(),
+                                target_rank: tr1.as_ref().map(LinearExpr::duplicate),
+                            },
+                        );
+                    }
+                    _ => {
+                        regs.insert(
+                            k.clone(),
+                            SymVal::Opaque {
+                                scope: combine_scopes(sym_scope(va), sym_scope(vb)),
+                            },
+                        );
+                    }
+                }
             } else {
                 regs.insert(
                     k.clone(),

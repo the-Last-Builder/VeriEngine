@@ -8,6 +8,7 @@ mod mma;
 pub(super) use arith::{
     eval_add_est, eval_minmax_est, eval_real_add_unrounded, eval_real_mul_unrounded,
 };
+pub(super) use int_range::refine_state_for_branch;
 pub(super) use mem::{extract_global_store_value, smem_span_from_offset, spec_float_param_est};
 pub(super) use mma::{
     eval_mma_dot_unrounded, eval_mma_subnormal_abs, eval_wgmma_dot_unrounded,
@@ -15,7 +16,7 @@ pub(super) use mma::{
 };
 
 use super::domain::{
-    BlockState, FloatInterval, IntRange, RegVal, RsqrtSqBound, SqLowerBound,
+    BlockState, FloatInterval, IntRange, RegVal, RsqrtSqBound, SmemSummary, SqLowerBound,
     invalidate_stale_sq_lbs, min_pos_normal_f16, min_pos_normal_f32,
 };
 use super::error::{ErrorEnvelope, dy_abs_diff_up};
@@ -35,6 +36,7 @@ pub(super) struct TransferCtx<'a> {
     pub(super) verified_smem_regions: &'a BTreeSet<u32>,
     pub(super) spec_basis: Option<SpecBasis>,
     pub(super) const_tables: BTreeMap<String, RegVal>,
+    pub(super) published_tma_smem: SmemSummary,
 }
 
 impl<'a> TransferCtx<'a> {
@@ -48,6 +50,50 @@ impl<'a> TransferCtx<'a> {
             .then(|| SpecBasis::from_spec(spec));
         let const_tables =
             mem::build_const_table_summaries(&lowered.data_decls, spec_basis.as_ref());
+        // Pre-populate published TMA G2S tile summaries from all lowered TMA load sites so
+        // consumer loops with nested `MbarrierSpin` waits see producer-loop TMA loads cleanly.
+        let mut published_tma_smem = SmemSummary::default();
+        for tma in lowered.sites.tma_sites.values() {
+            if tma.is_store {
+                continue;
+            }
+            let span =
+                smem_span_from_offset(&tma.smem_byte_offset, tma.tile_bytes, &lowered.var_table);
+            if let Some((dt, vr)) = mem::spec_buffer_info(spec, &tma.buf_name)
+                && dt.is_float_or_quant()
+            {
+                let mut est = spec_float_param_est(
+                    &tma.buf_name,
+                    dt,
+                    vr,
+                    false,
+                    spec.numerics.require_finite,
+                );
+                let oob = tma
+                    .map_name
+                    .as_ref()
+                    .and_then(|m| launch.tensor_maps.get(m))
+                    .map(|b| b.oob_fill)
+                    .unwrap_or(TensorMapOobFill::Zero);
+                if oob == TensorMapOobFill::Zero {
+                    est = FloatInterval::join(
+                        &est,
+                        &FloatInterval::finite_interval(Dy::ZERO, Dy::ZERO),
+                    );
+                } else {
+                    est = FloatInterval::unknown();
+                }
+                published_tma_smem.record_write(tma.smem_region_id, span, Some(dt), est, false);
+            } else {
+                published_tma_smem.record_write(
+                    tma.smem_region_id,
+                    span,
+                    None,
+                    FloatInterval::unknown(),
+                    true,
+                );
+            }
+        }
         Self {
             lowered,
             spec,
@@ -55,6 +101,7 @@ impl<'a> TransferCtx<'a> {
             verified_smem_regions,
             spec_basis,
             const_tables,
+            published_tma_smem,
         }
     }
 }
@@ -207,7 +254,11 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
         return;
     }
     if let Some(cp) = ctx.lowered.sites.cp_async_sites.get(&inst.site_id) {
-        let span = smem_span_from_offset(&cp.dst_byte_offset, cp.dst_width_bytes);
+        let span = smem_span_from_offset(
+            &cp.dst_byte_offset,
+            cp.dst_width_bytes,
+            &ctx.lowered.var_table,
+        );
         let clear_err = st.inexact_control
             || inst
                 .guard
@@ -241,7 +292,11 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
     }
     if let Some(tma) = ctx.lowered.sites.tma_sites.get(&inst.site_id) {
         if !tma.is_store {
-            let span = smem_span_from_offset(&tma.smem_byte_offset, tma.tile_bytes);
+            let span = smem_span_from_offset(
+                &tma.smem_byte_offset,
+                tma.tile_bytes,
+                &ctx.lowered.var_table,
+            );
             let clear_err = st.inexact_control
                 || inst
                     .guard
@@ -340,8 +395,9 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
         }
     }
 
-    // Update integer register interval tracking in parallel.
+    // Update integer register interval & provenance tracking in parallel.
     let computed_int = int_range::transfer_int_inst(inst, st, ctx);
+    let computed_int_def = int_range::extract_int_def(inst);
 
     let mut new_tag: Option<SoftmaxTag> = None;
     let mut new_sq_lbs: Option<BTreeMap<String, SqLowerBound>> = None;
@@ -480,6 +536,8 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
     for &r in &dst_regs {
         invalidate_stale_softmax_tags(&mut st.tags, r);
         invalidate_stale_sq_lbs(&mut st.sq_sum_lbs, &mut st.rsqrt_sq_lbs, r);
+        st.int_defs.retain(|k, def| k != r && def.src_reg() != r);
+        st.int_preds.retain(|_, cmp| cmp.reg != r);
         if inst.guard.is_some() {
             let prev = st.regs.get(r).cloned().unwrap_or(RegVal::Unknown);
             let joined = RegVal::join(&prev, &computed);
@@ -533,6 +591,11 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
                 st.int_ranges.insert(r.to_string(), ci);
             } else {
                 st.int_ranges.remove(r);
+            }
+            if let Some(ref def) = computed_int_def
+                && def.src_reg() != r
+            {
+                st.int_defs.insert(r.to_string(), def.clone());
             }
         }
     }
@@ -597,12 +660,18 @@ fn update_setp_predicates(inst: &PtxInst, st: &mut BlockState, ctx: &TransferCtx
     } else {
         false
     };
+    let int_cmp = int_range::extract_int_setp_cmp(inst);
     let inexact = st.inexact_control || src_inexact || guard_inexact || extra_pred_inexact;
     for p in preds {
         if inexact {
             st.inexact_preds.insert(p.to_string());
         } else if inst.guard.is_none() {
             st.inexact_preds.remove(p);
+        }
+        if let Some(ref cmp) = int_cmp {
+            st.int_preds.insert(p.to_string(), cmp.clone());
+        } else {
+            st.int_preds.remove(p);
         }
     }
 }
@@ -635,6 +704,23 @@ fn update_pred_combinator(inst: &PtxInst, st: &mut BlockState) -> bool {
                 st.inexact_preds.insert(p.to_string());
             } else if inst.guard.is_none() {
                 st.inexact_preds.remove(p);
+            }
+            let forwarded = if inst.guard.is_none()
+                && let Some(Operand::Reg(src_p)) = inst.operands.get(1)
+                && let Some(src_cmp) = st.int_preds.get(src_p).cloned()
+            {
+                match op {
+                    "not" => Some(src_cmp.negated()),
+                    "mov" => Some(src_cmp),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(fc) = forwarded {
+                st.int_preds.insert(p.to_string(), fc);
+            } else {
+                st.int_preds.remove(p);
             }
         }
         return true;

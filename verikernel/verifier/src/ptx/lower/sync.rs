@@ -33,11 +33,12 @@ impl<'a> LowerCtx<'a> {
             self.mbarriers_by_key.insert((region_id, const_off), id);
             return Ok(id);
         }
-        // Dynamic N-stage (`2..=8`) CTA-uniform mbarrier ring indexing: `base + stride * stage`
-        // where every slot `s in 0..=max_stage` was previously initialized via `mbarrier.init`.
+        // Dynamic N-stage (`2..=8`) CTA- or warpgroup-uniform mbarrier ring indexing:
+        // `base + stride * stage` where every slot `s in 0..=max_stage` was previously
+        // initialized via `mbarrier.init` with identical `expected_arrivals`.
         if byte_offset.terms.len() == 1 {
             let t = byte_offset.terms[0];
-            if t.scope == VarScope::CtaUniform
+            if matches!(t.scope, VarScope::CtaUniform | VarScope::WarpgroupUniform)
                 && byte_offset.constant >= 0
                 && byte_offset.constant % 8 == 0
                 && t.coeff >= 8
@@ -45,17 +46,90 @@ impl<'a> LowerCtx<'a> {
                 && let Some((0, max_stage)) = self.var_table.var_bounds(t.var_id)
                 && (1..=7).contains(&max_stage)
             {
-                let all_inited = (0..=max_stage).all(|s| {
-                    byte_offset
-                        .constant
-                        .checked_add(t.coeff.saturating_mul(s))
-                        .is_some_and(|off| self.mbarriers_by_key.contains_key(&(region_id, off)))
-                });
+                let anchor_exp = self
+                    .mbarrier_expected_arrivals
+                    .get(&(region_id, byte_offset.constant))
+                    .copied();
+                let all_inited = anchor_exp.is_some()
+                    && (0..=max_stage).all(|s| {
+                        byte_offset
+                            .constant
+                            .checked_add(t.coeff.saturating_mul(s))
+                            .is_some_and(|off| {
+                                self.mbarriers_by_key.contains_key(&(region_id, off))
+                                    && self.mbarrier_expected_arrivals.get(&(region_id, off))
+                                        == anchor_exp.as_ref()
+                            })
+                    });
                 if all_inited
                     && let Some(&anchor_id) = self
                         .mbarriers_by_key
                         .get(&(region_id, byte_offset.constant))
                 {
+                    if self.ring_var_meta.contains_key(&t.var_id) {
+                        let matched_pair =
+                            self.mbarrier_ring_stage
+                                .get(&anchor_id)
+                                .and_then(|prev_vars| {
+                                    let cur = self.ring_var_meta.get(&t.var_id)?;
+                                    let (cur_root, cur_arm) = cur.wg_ctx?;
+                                    prev_vars.iter().copied().find_map(|canon_var| {
+                                        if canon_var == t.var_id {
+                                            return None;
+                                        }
+                                        let canon = self.ring_var_meta.get(&canon_var)?;
+                                        let (canon_root, canon_arm) = canon.wg_ctx?;
+                                        if cur_root != canon_root
+                                            || cur_arm == canon_arm
+                                            || cur.n_stages != canon.n_stages
+                                            || cur.init_val != canon.init_val
+                                        {
+                                            return None;
+                                        }
+                                        match (&cur.loop_iv, &canon.loop_iv) {
+                                            (
+                                                Some((iv_a, init_a, step_a, op_a, bnd_a)),
+                                                Some((iv_b, init_b, step_b, op_b, bnd_b)),
+                                            ) if iv_a != iv_b
+                                                && init_a == init_b
+                                                && step_a == step_b
+                                                && op_a == op_b
+                                                && bnd_a == bnd_b =>
+                                            {
+                                                Some((canon_var, *iv_a, *iv_b))
+                                            }
+                                            _ => None,
+                                        }
+                                    })
+                                });
+                        if let Some((canon_var, iv_a, iv_b)) = matched_pair {
+                            let eq = (
+                                expr_var(t.var_id, VarScope::CtaUniform),
+                                expr_var(canon_var, VarScope::CtaUniform),
+                            );
+                            if !self.var_table.equalities().contains(&eq) {
+                                self.var_table.add_equality(eq.0, eq.1);
+                            }
+                            let sc_a = self
+                                .var_table
+                                .get(iv_a)
+                                .map(|v| v.scope())
+                                .unwrap_or(VarScope::CtaUniform);
+                            let sc_b = self
+                                .var_table
+                                .get(iv_b)
+                                .map(|v| v.scope())
+                                .unwrap_or(VarScope::CtaUniform);
+                            let iv_eq = (expr_var(iv_a, sc_a), expr_var(iv_b, sc_b));
+                            if !self.var_table.equalities().contains(&iv_eq) {
+                                self.var_table.add_equality(iv_eq.0, iv_eq.1);
+                            }
+                        }
+                        let entry = self.mbarrier_ring_stage.entry(anchor_id).or_default();
+                        if !entry.contains(&t.var_id) {
+                            entry.push(t.var_id);
+                        }
+                    }
                     return Ok(anchor_id);
                 }
             }
@@ -570,6 +644,10 @@ impl<'a> LowerCtx<'a> {
                 ));
             };
             let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, line)?;
+            if let Some(const_off) = expr_as_const(&byte_offset) {
+                self.mbarrier_expected_arrivals
+                    .insert((region_id, const_off), cnt as u32);
+            }
             // Never overwrite the base register's `SharedPtr`! Other offsets from the same base stay distinct.
             out.push(CoreStmt::Inst {
                 site_id,
@@ -648,16 +726,24 @@ impl<'a> LowerCtx<'a> {
             let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, line)?;
             let parity = match inst.operands.get(2).map(|o| self.eval_operand(o, env)) {
                 Some(SymVal::ParityToggle { flipped: false, .. }) => ParityMode::Toggle,
+                Some(SymVal::ParityToggle { flipped: true, .. }) => ParityMode::ToggleInverted,
                 Some(SymVal::Linear { expr, .. }) => match expr_as_const(&expr) {
                     Some(0) => ParityMode::Fixed(0),
                     Some(1) => ParityMode::Fixed(1),
-                    None if expr_scope(&expr) == VarScope::CtaUniform
-                        && self
-                            .var_table
-                            .expr_bounds(&expr)
-                            .is_some_and(|(lo, hi)| lo >= 0 && hi <= 1) =>
+                    None if matches!(
+                        expr_scope(&expr),
+                        VarScope::CtaUniform | VarScope::WarpgroupUniform
+                    ) && self
+                        .var_table
+                        .expr_bounds(&expr)
+                        .is_some_and(|(lo, hi)| lo >= 0 && hi <= 1) =>
                     {
-                        ParityMode::Toggle
+                        if expr.constant == 1 && expr.terms.len() == 1 && expr.terms[0].coeff == -1
+                        {
+                            ParityMode::ToggleInverted
+                        } else {
+                            ParityMode::Toggle
+                        }
                     }
                     _ => {
                         return Err(LowerError::sync(
@@ -674,12 +760,13 @@ impl<'a> LowerCtx<'a> {
                 }
             };
             if let Some(Operand::Reg(p)) = inst.operands.first() {
-                env.preds.insert(
-                    p.clone(),
-                    PredVal::Opaque {
-                        scope: VarScope::CtaUniform,
-                    },
-                );
+                let p_scope = if expr_scope(&byte_offset) == VarScope::WarpgroupUniform {
+                    VarScope::WarpgroupUniform
+                } else {
+                    VarScope::CtaUniform
+                };
+                env.preds
+                    .insert(p.clone(), PredVal::Opaque { scope: p_scope });
             }
             out.push(CoreStmt::Inst {
                 site_id,
@@ -696,7 +783,14 @@ impl<'a> LowerCtx<'a> {
     pub(super) fn extract_last_u32_imm(&self, inst: &PtxInst, env: &SymEnv) -> Option<u32> {
         let op = inst.operands.last()?;
         let (e, _) = self.sym_as_linear(&self.eval_operand(op, env))?;
-        expr_as_const(&e).and_then(|v| u32::try_from(v).ok())
+        let v = expr_as_const(&e)?;
+        if v >= 0 && v <= i64::from(u32::MAX) {
+            Some(v as u32)
+        } else if v >= i64::from(i32::MIN) && v < 0 {
+            Some((v as i32) as u32)
+        } else {
+            None
+        }
     }
 
     fn extract_shfl_subwarp_width(&self, inst: &PtxInst, env: &SymEnv) -> Result<u32, LowerError> {

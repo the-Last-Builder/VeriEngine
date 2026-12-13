@@ -8,6 +8,7 @@ use crate::spec::SpecDType;
 pub(super) use crate::verify::SmemSpan;
 use crate::verify::functional::basis::SpecBasis;
 use std::collections::{BTreeMap, BTreeSet};
+use verikernel_core::ir::CmpOp;
 
 /// Widening cap sentinel (`2^1024`) guaranteeing finite ascending chain height on unbounded loops.
 pub(super) fn widen_sentinel_pos() -> Dy {
@@ -1197,11 +1198,61 @@ pub(super) fn invalidate_stale_sq_lbs(
     rsqrt_sq_lbs.retain(|_, lbs| !lbs.is_empty());
 }
 
+/// Simple single-source integer register provenance used for sound branch-guard refinement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum IntDef {
+    Mov(String),
+    AddConst(String, i128),
+    MinConst(String, i128),
+    MaxConst(String, i128),
+    BitAndConst(String, i128),
+}
+
+impl IntDef {
+    pub(super) fn src_reg(&self) -> &str {
+        match self {
+            Self::Mov(s)
+            | Self::AddConst(s, _)
+            | Self::MinConst(s, _)
+            | Self::MaxConst(s, _)
+            | Self::BitAndConst(s, _) => s.as_str(),
+        }
+    }
+}
+
+/// Simple integer predicate comparison `reg <op> rhs` for sound branch-guard pruning/refinement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct IntPredCmp {
+    pub(super) reg: String,
+    pub(super) op: CmpOp,
+    pub(super) rhs: i128,
+}
+
+impl IntPredCmp {
+    pub(super) fn negated(&self) -> Self {
+        let op = match self.op {
+            CmpOp::Eq => CmpOp::Ne,
+            CmpOp::Ne => CmpOp::Eq,
+            CmpOp::Lt => CmpOp::Ge,
+            CmpOp::Le => CmpOp::Gt,
+            CmpOp::Gt => CmpOp::Le,
+            CmpOp::Ge => CmpOp::Lt,
+        };
+        Self {
+            reg: self.reg.clone(),
+            op,
+            rhs: self.rhs,
+        }
+    }
+}
+
 /// Abstract program state at a basic-block boundary.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct BlockState {
     pub(super) regs: BTreeMap<String, RegVal>,
     pub(super) int_ranges: BTreeMap<String, IntRange>,
+    pub(super) int_defs: BTreeMap<String, IntDef>,
+    pub(super) int_preds: BTreeMap<String, IntPredCmp>,
     pub(super) tags: BTreeMap<String, SoftmaxTag>,
     /// Registers fed by `shfl`, `ld.shared`, or shared `atom` (cross-lane reduction inputs).
     pub(super) from_cross_lane: BTreeSet<String>,
@@ -1324,9 +1375,23 @@ impl BlockState {
         let inexact_control = a.inexact_control || b.inexact_control;
         let sq_sum_lbs = combine_sq_sum_lbs(&a.sq_sum_lbs, &b.sq_sum_lbs, false);
         let rsqrt_sq_lbs = combine_rsqrt_sq_lbs(&a.rsqrt_sq_lbs, &b.rsqrt_sq_lbs, false);
+        let mut int_defs = BTreeMap::new();
+        for (k, da) in &a.int_defs {
+            if b.int_defs.get(k) == Some(da) {
+                int_defs.insert(k.clone(), da.clone());
+            }
+        }
+        let mut int_preds = BTreeMap::new();
+        for (k, pa) in &a.int_preds {
+            if b.int_preds.get(k) == Some(pa) {
+                int_preds.insert(k.clone(), pa.clone());
+            }
+        }
         let mut out = Self {
             regs,
             int_ranges,
+            int_defs,
+            int_preds,
             tags,
             from_cross_lane,
             smem,
@@ -1374,9 +1439,23 @@ impl BlockState {
         let inexact_control = prev.inexact_control || incoming.inexact_control;
         let sq_sum_lbs = combine_sq_sum_lbs(&prev.sq_sum_lbs, &incoming.sq_sum_lbs, true);
         let rsqrt_sq_lbs = combine_rsqrt_sq_lbs(&prev.rsqrt_sq_lbs, &incoming.rsqrt_sq_lbs, true);
+        let mut int_defs = BTreeMap::new();
+        for (k, da) in &prev.int_defs {
+            if incoming.int_defs.get(k) == Some(da) {
+                int_defs.insert(k.clone(), da.clone());
+            }
+        }
+        let mut int_preds = BTreeMap::new();
+        for (k, pa) in &prev.int_preds {
+            if incoming.int_preds.get(k) == Some(pa) {
+                int_preds.insert(k.clone(), pa.clone());
+            }
+        }
         let mut out = Self {
             regs,
             int_ranges,
+            int_defs,
+            int_preds,
             tags,
             from_cross_lane,
             smem,

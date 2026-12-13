@@ -33,6 +33,8 @@ pub struct GlobalSiteMeta {
     /// Outermost-to-innermost N-D element coordinates (`[col]` for 1D, `[row, col]` for 2D,
     /// `[c0, c1, ...]` for rank >= 3).
     pub coords: Vec<LinearExpr>,
+    /// Exact flat element offset from the buffer base before N-D factoring (if linear).
+    pub linear_elem_offset: Option<LinearExpr>,
     pub width_elems: u32,
     pub width_bytes: u32,
     pub guards: Vec<LinearCmp>,
@@ -162,6 +164,8 @@ pub struct SiteLoweringTable {
     pub loop_headers: BTreeMap<usize, LoopHeaderMeta>,
     /// Linear predicate comparisons extracted for `setp` instructions (`inst.site_id -> LinearCmp`).
     pub setp_cmps: BTreeMap<u32, LinearCmp>,
+    /// Compound predicate formulas extracted for `setp` instructions (`inst.site_id -> PredVal`).
+    pub setp_preds: BTreeMap<u32, crate::ptx::sym::PredVal>,
     /// Maps fresh non-negative clamp variable IDs (`max.s32(ea, 0)`) to their unclamped `ea`.
     pub clamp_raw_lower: BTreeMap<u32, LinearExpr>,
 }
@@ -287,6 +291,14 @@ pub(super) struct SmemMeta {
     pub(super) size_bytes: u32,
 }
 
+pub(super) struct RingStageMeta {
+    pub(super) n_stages: i64,
+    pub(super) init_val: i64,
+    /// Enclosing `(wg_root_if_id, wg_arm_id)` when created inside a warpgroup-partition `If`.
+    pub(super) wg_ctx: Option<(u32, u32)>,
+    pub(super) loop_iv: Option<(u32, LinearExpr, i64, CmpOp, LinearExpr)>,
+}
+
 pub(super) struct LowerCtx<'a> {
     pub(super) entry: &'a PtxEntry,
     pub(super) spec: &'a OpSpec,
@@ -302,6 +314,12 @@ pub(super) struct LowerCtx<'a> {
     pub(super) smem_by_name: BTreeMap<String, SmemMeta>,
     pub(super) smem_align_by_id: BTreeMap<u32, u32>,
     pub(super) mbarriers_by_key: BTreeMap<(u32, i64), u32>,
+    pub(super) mbarrier_expected_arrivals: BTreeMap<(u32, i64), u32>,
+    pub(super) ring_var_meta: BTreeMap<u32, RingStageMeta>,
+    pub(super) mbarrier_ring_stage: BTreeMap<u32, Vec<u32>>,
+    pub(super) wg_partition_ctx: Option<(u32, u32)>,
+    pub(super) next_wg_root_if_id: u32,
+    pub(super) next_wg_arm_id: u32,
     pub(super) next_mb_id: u32,
     pub(super) tid_x_var: u32,
     pub(super) tid_y_var: u32,
@@ -376,6 +394,19 @@ impl<'a> LowerCtx<'a> {
                     1,
                     format!(
                         "launch block threads ({block_threads}) exceed PTX `.maxntid` ({max_t})"
+                    ),
+                ));
+            }
+        }
+        if let Some([cx, cy, cz]) = entry.reqnctapercluster {
+            let req_ctas = cx.saturating_mul(cy).saturating_mul(cz);
+            if req_ctas != launch.cluster_ctas || (launch.cluster_ctas > 1 && (cy != 1 || cz != 1))
+            {
+                return Err(LowerError::contract(
+                    1,
+                    format!(
+                        "PTX `.reqnctapercluster {cx},{cy},{cz}` disagrees with launch cluster_ctas={}",
+                        launch.cluster_ctas
                     ),
                 ));
             }
@@ -1162,6 +1193,12 @@ impl<'a> LowerCtx<'a> {
             smem_by_name,
             smem_align_by_id,
             mbarriers_by_key: BTreeMap::new(),
+            mbarrier_expected_arrivals: BTreeMap::new(),
+            ring_var_meta: BTreeMap::new(),
+            mbarrier_ring_stage: BTreeMap::new(),
+            wg_partition_ctx: None,
+            next_wg_root_if_id: 0,
+            next_wg_arm_id: 0,
             next_mb_id: 0,
             tid_x_var,
             tid_y_var,

@@ -46,6 +46,7 @@ pub enum EquivVerdict {
 
 /// Checks whether `actual` and `expected` are equivalent under path `guards`, numerical `mode`,
 /// and `spec` dimension/constant context.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn check_tensor_expr_equiv(
     actual: &TensorExpr,
@@ -56,6 +57,34 @@ pub fn check_tensor_expr_equiv(
     var_table: &VarTable,
     solver_mode: SolverMode,
     timeout_ms: u64,
+) -> EquivVerdict {
+    let mut cache = smt_equiv::LiaEquivCache::default();
+    check_tensor_expr_equiv_cached(
+        actual,
+        expected,
+        guards,
+        mode,
+        spec,
+        var_table,
+        solver_mode,
+        timeout_ms,
+        &mut cache,
+    )
+}
+
+/// Checks whether `actual` and `expected` are equivalent under path `guards`, numerical `mode`,
+/// and `spec` dimension/constant context, sharing `QF_LIA` index/guard results via `cache`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_tensor_expr_equiv_cached(
+    actual: &TensorExpr,
+    expected: &TensorExpr,
+    guards: &[LinearCmp],
+    mode: NumericsMode,
+    spec: &OpSpec,
+    var_table: &VarTable,
+    solver_mode: SolverMode,
+    timeout_ms: u64,
+    cache: &mut smt_equiv::LiaEquivCache,
 ) -> EquivVerdict {
     // 1. Fail-closed on any unliftable opaque subexpression.
     if let Some(msg) = has_opaque(actual) {
@@ -84,6 +113,7 @@ pub fn check_tensor_expr_equiv(
             solver_mode,
             timeout_ms,
             &mut used_smt,
+            cache,
         ) {
             return EquivVerdict::Proved { via_smt: used_smt };
         }
@@ -121,18 +151,20 @@ pub fn check_tensor_expr_equiv(
         solver_mode,
         timeout_ms,
         &mut used_smt,
+        cache,
     ) {
         return EquivVerdict::Proved { via_smt: used_smt };
     }
 
     // 4. Tier-2 purified `QF_LIA -> QF_UFNRA` dual-SMT fallback with concrete witness validation.
-    smt_equiv::check_equiv_smt(
+    smt_equiv::check_equiv_smt_cached(
         &a_small,
         &e_small,
         guards,
         var_table,
         solver_mode,
         timeout_ms,
+        cache,
     )
 }
 
@@ -1110,6 +1142,7 @@ fn expr_equiv_mod_lia(
     solver_mode: SolverMode,
     timeout_ms: u64,
     used_smt: &mut bool,
+    cache: &mut smt_equiv::LiaEquivCache,
 ) -> bool {
     if !strict_bitwise && a == b {
         return true;
@@ -1122,13 +1155,14 @@ fn expr_equiv_mod_lia(
         && !matches!(b, TensorExpr::Ite { .. })
     {
         *used_smt = true;
-        return match smt_equiv::check_guard_implied_qf_lia(
+        return match smt_equiv::check_guard_implied_qf_lia_cached(
             cond,
             guards,
             extra,
             vars,
             solver_mode,
             timeout_ms,
+            cache,
         ) {
             Some(true) => expr_equiv_mod_lia(
                 then_val,
@@ -1140,6 +1174,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             ),
             Some(false) => expr_equiv_mod_lia(
                 else_val,
@@ -1151,6 +1186,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             ),
             None => false,
         };
@@ -1163,13 +1199,14 @@ fn expr_equiv_mod_lia(
         && !matches!(a, TensorExpr::Ite { .. })
     {
         *used_smt = true;
-        return match smt_equiv::check_guard_implied_qf_lia(
+        return match smt_equiv::check_guard_implied_qf_lia_cached(
             cond,
             guards,
             extra,
             vars,
             solver_mode,
             timeout_ms,
+            cache,
         ) {
             Some(true) => expr_equiv_mod_lia(
                 a,
@@ -1181,6 +1218,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             ),
             Some(false) => expr_equiv_mod_lia(
                 a,
@@ -1192,6 +1230,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             ),
             None => false,
         };
@@ -1225,6 +1264,7 @@ fn expr_equiv_mod_lia(
                     solver_mode,
                     timeout_ms,
                     used_smt,
+                    cache,
                 )
         }
         (TensorExpr::Unary { op: o1, arg: a1 }, TensorExpr::Unary { op: o2, arg: a2 }) => {
@@ -1239,6 +1279,7 @@ fn expr_equiv_mod_lia(
                     solver_mode,
                     timeout_ms,
                     used_smt,
+                    cache,
                 )
         }
         (
@@ -1263,6 +1304,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             ) && expr_equiv_mod_lia(
                 r1,
                 r2,
@@ -1273,6 +1315,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             );
             if direct {
                 return true;
@@ -1291,6 +1334,7 @@ fn expr_equiv_mod_lia(
                     solver_mode,
                     timeout_ms,
                     used_smt,
+                    cache,
                 ) && expr_equiv_mod_lia(
                     r1,
                     l2,
@@ -1301,6 +1345,7 @@ fn expr_equiv_mod_lia(
                     solver_mode,
                     timeout_ms,
                     used_smt,
+                    cache,
                 )
             } else {
                 false
@@ -1328,6 +1373,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             ) && ((expr_equiv_mod_lia(
                 a1,
                 a2,
@@ -1338,6 +1384,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             ) && expr_equiv_mod_lia(
                 b1,
                 b2,
@@ -1348,6 +1395,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             )) || (expr_equiv_mod_lia(
                 a1,
                 b2,
@@ -1358,6 +1406,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             ) && expr_equiv_mod_lia(
                 b1,
                 a2,
@@ -1368,6 +1417,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             )))
         }
         (
@@ -1386,7 +1436,7 @@ fn expr_equiv_mod_lia(
                 true
             } else {
                 *used_smt = true;
-                smt_equiv::check_guards_equiv_qf_lia(
+                smt_equiv::check_guards_equiv_qf_lia_cached(
                     c1,
                     c2,
                     guards,
@@ -1394,6 +1444,7 @@ fn expr_equiv_mod_lia(
                     vars,
                     solver_mode,
                     timeout_ms,
+                    cache,
                 ) == SmtResult::Proved
             };
             if !cond_eq {
@@ -1411,6 +1462,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             ) && expr_equiv_mod_lia(
                 e1,
                 e2,
@@ -1421,6 +1473,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             )
         }
         (
@@ -1452,6 +1505,7 @@ fn expr_equiv_mod_lia(
                     solver_mode,
                     timeout_ms,
                     used_smt,
+                    cache,
                 )
                 || !idx_equiv_lia(
                     h1,
@@ -1462,6 +1516,7 @@ fn expr_equiv_mod_lia(
                     solver_mode,
                     timeout_ms,
                     used_smt,
+                    cache,
                 )
             {
                 return false;
@@ -1479,6 +1534,7 @@ fn expr_equiv_mod_lia(
                 solver_mode,
                 timeout_ms,
                 used_smt,
+                cache,
             )
         }
         (
@@ -1511,6 +1567,7 @@ fn expr_equiv_mod_lia(
                     solver_mode,
                     timeout_ms,
                     used_smt,
+                    cache,
                 )
                 && coords_equiv_lia(
                     sc1,
@@ -1521,6 +1578,7 @@ fn expr_equiv_mod_lia(
                     solver_mode,
                     timeout_ms,
                     used_smt,
+                    cache,
                 )
                 && match (ts1, ts2) {
                     (None, None) => true,
@@ -1534,6 +1592,7 @@ fn expr_equiv_mod_lia(
                         solver_mode,
                         timeout_ms,
                         used_smt,
+                        cache,
                     ),
                     _ => false,
                 }
@@ -1563,6 +1622,7 @@ fn expr_equiv_mod_lia(
                     solver_mode,
                     timeout_ms,
                     used_smt,
+                    cache,
                 )
                 && expr_equiv_mod_lia(
                     s1,
@@ -1574,6 +1634,7 @@ fn expr_equiv_mod_lia(
                     solver_mode,
                     timeout_ms,
                     used_smt,
+                    cache,
                 )
                 && match (ts1, ts2) {
                     (None, None) => true,
@@ -1587,6 +1648,7 @@ fn expr_equiv_mod_lia(
                         solver_mode,
                         timeout_ms,
                         used_smt,
+                        cache,
                     ),
                     _ => false,
                 }
@@ -1614,6 +1676,7 @@ fn expr_equiv_mod_lia(
                     solver_mode,
                     timeout_ms,
                     used_smt,
+                    cache,
                 )
                 && match (ts1, ts2) {
                     (None, None) => true,
@@ -1627,6 +1690,7 @@ fn expr_equiv_mod_lia(
                         solver_mode,
                         timeout_ms,
                         used_smt,
+                        cache,
                     ),
                     _ => false,
                 }
@@ -1645,13 +1709,22 @@ fn idx_equiv_lia(
     solver_mode: SolverMode,
     timeout_ms: u64,
     used_smt: &mut bool,
+    cache: &mut smt_equiv::LiaEquivCache,
 ) -> bool {
     if a == b {
         return true;
     }
     *used_smt = true;
-    smt_equiv::check_idx_equiv_qf_lia(a, b, guards, extra, vars, solver_mode, timeout_ms)
-        == SmtResult::Proved
+    smt_equiv::check_idx_equiv_qf_lia_cached(
+        a,
+        b,
+        guards,
+        extra,
+        vars,
+        solver_mode,
+        timeout_ms,
+        cache,
+    ) == SmtResult::Proved
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1664,10 +1737,21 @@ fn coords_equiv_lia(
     solver_mode: SolverMode,
     timeout_ms: u64,
     used_smt: &mut bool,
+    cache: &mut smt_equiv::LiaEquivCache,
 ) -> bool {
     a.len() == b.len()
         && a.iter().zip(b.iter()).all(|(x, y)| {
-            idx_equiv_lia(x, y, guards, extra, vars, solver_mode, timeout_ms, used_smt)
+            idx_equiv_lia(
+                x,
+                y,
+                guards,
+                extra,
+                vars,
+                solver_mode,
+                timeout_ms,
+                used_smt,
+                cache,
+            )
         })
 }
 

@@ -94,11 +94,28 @@ pub(super) fn build_const_table_summaries(
     out
 }
 
-pub(in super::super) fn smem_span_from_offset(offset: &LinearExpr, width_bytes: u32) -> SmemSpan {
-    match expr_as_const(offset) {
-        Some(off) if off >= 0 && width_bytes > 0 => SmemSpan::bytes(off, i64::from(width_bytes)),
-        _ => SmemSpan::whole(),
+pub(in super::super) fn smem_span_from_offset(
+    offset: &LinearExpr,
+    width_bytes: u32,
+    vars: &crate::ptx::VarTable,
+) -> SmemSpan {
+    if width_bytes == 0 {
+        return SmemSpan::whole();
     }
+    if let Some(off) = expr_as_const(offset)
+        && off >= 0
+    {
+        return SmemSpan::bytes(off, i64::from(width_bytes));
+    }
+    if let Some((lo, hi)) = vars.expr_bounds(offset)
+        && lo >= 0
+        && hi >= lo
+    {
+        return SmemSpan {
+            range: Some((lo, hi.saturating_add(i64::from(width_bytes)))),
+        };
+    }
+    SmemSpan::whole()
 }
 
 /// Computes the outward-sound input [`FloatInterval`] for a floating/quantized `OpSpec` parameter.
@@ -162,7 +179,7 @@ pub(super) fn record_shared_store(
     ctx: &TransferCtx<'_>,
 ) {
     let basis = ctx.spec_basis.as_ref();
-    let span = smem_span_from_offset(byte_offset, width_bytes);
+    let span = smem_span_from_offset(byte_offset, width_bytes, &ctx.lowered.var_table);
     let Some(val_op) = inst.operands.get(1) else {
         st.smem
             .record_write(region_id, span, None, FloatInterval::unknown(), true);
@@ -300,7 +317,7 @@ pub(super) fn transfer_ld_shared(
     let Some(site) = ctx.lowered.sites.shared_sites.get(&inst.site_id) else {
         return RegVal::Unknown;
     };
-    let span = smem_span_from_offset(&site.byte_offset, site.width_bytes);
+    let span = smem_span_from_offset(&site.byte_offset, site.width_bytes, &ctx.lowered.var_table);
     let Some((dt, val)) = smem.read_verified(site.region_id, span, ctx.verified_smem_regions)
     else {
         return RegVal::Unknown;
@@ -355,7 +372,7 @@ pub(super) fn transfer_ldmatrix(
     let Some(site) = ctx.lowered.sites.shared_sites.get(&inst.site_id) else {
         return RegVal::Unknown;
     };
-    let span = smem_span_from_offset(&site.byte_offset, site.width_bytes);
+    let span = smem_span_from_offset(&site.byte_offset, site.width_bytes, &ctx.lowered.var_table);
     let Some((dt, val)) = smem.read_verified(site.region_id, span, ctx.verified_smem_regions)
     else {
         return RegVal::Unknown;

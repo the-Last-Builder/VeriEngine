@@ -59,7 +59,7 @@ extern "C" __global__ void residual_rmsnorm_bf16(
     for (int off = 16; off > 0; off >>= 1) {
         sq += __shfl_xor_sync(0xffffffffu, sq, off);
     }
-    float inv = rsqrtf(sq * (1.0f / 32.0f) + 1e-5f);
+    float inv = rsqrtf(sq * (1.0f / 32.0f) + 1e-6f);
     float out = h * inv * __bfloat162float(w[tid]);
     y[idx] = __float2bfloat16(out);
 }

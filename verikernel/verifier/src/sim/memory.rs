@@ -86,6 +86,8 @@ const BUF_ADDR_BASE: u64 = 1u64 << 36;
 const DATA_ADDR_BASE: u64 = 1u64 << 44;
 /// Distinct generic-space base carved for CTA shared memory (`cvta.shared` / `cvta.to.shared`).
 pub(super) const SMEM_GENERIC_BASE: u64 = 0x0001_0000_0000_0000;
+/// Generic-space base for cluster-remapped shared memory (`mapa.u64` on generic shared pointer).
+pub(super) const SMEM_CLUSTER_GENERIC_BASE: u64 = 0x0001_4000_0000_0000;
 /// Synthetic raw `.param`-space base for un-converted `CUtensorMap` parameters (must pass through `cvta.param.u64`).
 pub(super) const TMAP_PARAM_RAW_BASE: u64 = 0x0001_8000_0000_0000;
 /// Synthetic generic-space descriptor handle base for `cvta.param.u64`-converted `CUtensorMap` parameters.
@@ -530,7 +532,16 @@ pub(super) fn has_shared_modifier(inst: &PtxInst) -> bool {
 }
 
 pub(super) fn eval_smem_addr_u32(addr: u64, line: u32) -> Result<u32, SimError> {
-    if addr >= SMEM_GENERIC_BASE {
+    if (SMEM_CLUSTER_GENERIC_BASE..TMAP_PARAM_RAW_BASE).contains(&addr) {
+        let off = addr - SMEM_CLUSTER_GENERIC_BASE;
+        u32::try_from(off).map_err(|_| SimError {
+            line,
+            kind: SimErrorKind::SharedOob,
+            message: format!(
+                "generic cluster-shared address offset 0x{off:x} exceeds 32-bit shared space"
+            ),
+        })
+    } else if (SMEM_GENERIC_BASE..SMEM_CLUSTER_GENERIC_BASE).contains(&addr) {
         let off = addr - SMEM_GENERIC_BASE;
         u32::try_from(off).map_err(|_| SimError {
             line,
@@ -574,17 +585,12 @@ pub(super) fn decode_smem_addr(
 pub(super) fn eval_cvta(inst: &PtxInst, val: u64) -> Result<u64, SimError> {
     let is_shared = has_shared_modifier(inst);
     let is_global_or_const = inst.has_modifier("global") || inst.has_modifier("const");
-    let is_64 = inst.has_modifier("u64") || inst.has_modifier("b64");
     if is_shared {
         if inst.has_modifier("to") {
             if val >= SMEM_GENERIC_BASE {
                 Ok(val - SMEM_GENERIC_BASE)
             } else if val < BUF_ADDR_BASE {
-                if is_64 {
-                    Ok(SMEM_GENERIC_BASE.wrapping_add(val))
-                } else {
-                    Ok(val & 0xffff_ffff)
-                }
+                Ok(val & 0xffff_ffff)
             } else {
                 Err(SimError {
                     line: inst.line,
@@ -640,7 +646,11 @@ pub(super) fn eval_mapa(
     let encoded = target_rank
         .saturating_mul(CLUSTER_SMEM_STRIDE)
         .saturating_add(src % CLUSTER_SMEM_STRIDE);
-    Ok(u64::from(encoded))
+    if src_raw >= SMEM_GENERIC_BASE {
+        Ok(SMEM_CLUSTER_GENERIC_BASE.saturating_add(u64::from(encoded)))
+    } else {
+        Ok(u64::from(encoded))
+    }
 }
 
 /// Concrete operands for a single thread's `atom` or `red` memory update.

@@ -3,9 +3,10 @@
 
 use super::mem::spec_buffer_info;
 use super::{TransferCtx, is_float_inst};
-use crate::ptx::ast::{Operand, PtxInst};
+use crate::ptx::ast::{Operand, PredGuard, PtxInst};
 use crate::spec::{ParamSpec, ShapeDimExpr, SpecDType};
-use crate::verify::numerics::domain::{BlockState, IntRange};
+use crate::verify::numerics::domain::{BlockState, IntDef, IntPredCmp, IntRange};
+use verikernel_core::ir::CmpOp;
 
 /// Exact closed integer interval for a PTX signed or unsigned integer type modifier.
 pub(super) fn int_width_bounds(ty: &str) -> Option<IntRange> {
@@ -302,12 +303,16 @@ pub(super) fn transfer_int_inst(
             Some(IntRange::new(a.lo >> sh, a.hi >> sh))
         }
         "and" => {
-            let mask = match (inst.operands.get(1)?, inst.operands.get(2)?) {
-                (_, Operand::ImmInt(m)) | (Operand::ImmInt(m), _) if *m >= 0 => i128::from(*m),
+            let (other_op, mask) = match (inst.operands.get(1)?, inst.operands.get(2)?) {
+                (other, Operand::ImmInt(m)) | (Operand::ImmInt(m), other) if *m >= 0 => {
+                    (other, i128::from(*m))
+                }
                 _ => return None,
             };
             let width = inst_int_dst_width(inst);
-            wrap_to_int_width(Some(IntRange::new(0, mask)), width)
+            let exact = eval_int_operand(other_op, st, ctx)
+                .and_then(|r| eval_small_nonneg_bit_and(r, mask));
+            wrap_to_int_width(Some(exact.unwrap_or_else(|| IntRange::new(0, mask))), width)
         }
         "min" if !is_float_inst(inst) => {
             let width = inst_int_dst_width(inst);
@@ -420,4 +425,270 @@ fn eval_int_shl(
     }
     let sh = *sh as u32;
     Some(IntRange::new(a.lo.checked_shl(sh)?, a.hi.checked_shl(sh)?))
+}
+
+fn eval_small_nonneg_bit_and(r: IntRange, mask: i128) -> Option<IntRange> {
+    if r.lo < 0 || mask < 0 || r.hi - r.lo > 64 {
+        return None;
+    }
+    let mut lo = i128::MAX;
+    let mut hi = i128::MIN;
+    for x in r.lo..=r.hi {
+        let v = x & mask;
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    (lo <= hi).then_some(IntRange::new(lo, hi))
+}
+
+/// Extracts single-source integer provenance for sound branch-guard refinement.
+pub(super) fn extract_int_def(inst: &PtxInst) -> Option<IntDef> {
+    if is_float_inst(inst) || inst.guard.is_some() {
+        return None;
+    }
+    let op = inst.opcode.as_str();
+    match op {
+        "mov" => match inst.operands.get(1)? {
+            Operand::Reg(s) => Some(IntDef::Mov(s.clone())),
+            _ => None,
+        },
+        "add" => match (inst.operands.get(1)?, inst.operands.get(2)?) {
+            (Operand::Reg(s), Operand::ImmInt(c)) | (Operand::ImmInt(c), Operand::Reg(s)) => {
+                Some(IntDef::AddConst(s.clone(), i128::from(*c)))
+            }
+            _ => None,
+        },
+        "sub" => match (inst.operands.get(1)?, inst.operands.get(2)?) {
+            (Operand::Reg(s), Operand::ImmInt(c)) => {
+                Some(IntDef::AddConst(s.clone(), -i128::from(*c)))
+            }
+            _ => None,
+        },
+        "min" => match (inst.operands.get(1)?, inst.operands.get(2)?) {
+            (Operand::Reg(s), Operand::ImmInt(c)) | (Operand::ImmInt(c), Operand::Reg(s)) => {
+                Some(IntDef::MinConst(s.clone(), i128::from(*c)))
+            }
+            _ => None,
+        },
+        "max" => match (inst.operands.get(1)?, inst.operands.get(2)?) {
+            (Operand::Reg(s), Operand::ImmInt(c)) | (Operand::ImmInt(c), Operand::Reg(s)) => {
+                Some(IntDef::MaxConst(s.clone(), i128::from(*c)))
+            }
+            _ => None,
+        },
+        "and" => match (inst.operands.get(1)?, inst.operands.get(2)?) {
+            (Operand::Reg(s), Operand::ImmInt(m)) | (Operand::ImmInt(m), Operand::Reg(s))
+                if *m >= 0 =>
+            {
+                Some(IntDef::BitAndConst(s.clone(), i128::from(*m)))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Extracts an integer constant comparison `reg <op> const` from a non-float `setp` instruction.
+pub(super) fn extract_int_setp_cmp(inst: &PtxInst) -> Option<IntPredCmp> {
+    if is_float_inst(inst)
+        || inst.guard.is_some()
+        || inst.has_modifier("and")
+        || inst.has_modifier("or")
+        || inst.has_modifier("xor")
+    {
+        return None;
+    }
+    let op = inst.parse_setp_cmp()?;
+    match (inst.operands.get(1)?, inst.operands.get(2)?) {
+        (Operand::Reg(r), Operand::ImmInt(c)) => Some(IntPredCmp {
+            reg: r.clone(),
+            op,
+            rhs: i128::from(*c),
+        }),
+        (Operand::ImmInt(c), Operand::Reg(r)) => {
+            let flipped = match op {
+                CmpOp::Eq => CmpOp::Eq,
+                CmpOp::Ne => CmpOp::Ne,
+                CmpOp::Lt => CmpOp::Gt,
+                CmpOp::Le => CmpOp::Ge,
+                CmpOp::Gt => CmpOp::Lt,
+                CmpOp::Ge => CmpOp::Le,
+            };
+            Some(IntPredCmp {
+                reg: r.clone(),
+                op: flipped,
+                rhs: i128::from(*c),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Intersects `r` with `x <op> rhs`, returning `None` if the intersection is provably empty.
+fn intersect_int_cmp(r: IntRange, op: CmpOp, rhs: i128) -> Option<IntRange> {
+    match op {
+        CmpOp::Eq => {
+            if rhs >= r.lo && rhs <= r.hi {
+                Some(IntRange::single(rhs))
+            } else {
+                None
+            }
+        }
+        CmpOp::Ne => {
+            if r.lo == rhs && r.hi == rhs {
+                None
+            } else if r.lo == rhs {
+                Some(IntRange::new(r.lo + 1, r.hi))
+            } else if r.hi == rhs {
+                Some(IntRange::new(r.lo, r.hi - 1))
+            } else {
+                Some(r)
+            }
+        }
+        CmpOp::Lt => {
+            let hi = r.hi.min(rhs.saturating_sub(1));
+            (r.lo <= hi).then_some(IntRange::new(r.lo, hi))
+        }
+        CmpOp::Le => {
+            let hi = r.hi.min(rhs);
+            (r.lo <= hi).then_some(IntRange::new(r.lo, hi))
+        }
+        CmpOp::Gt => {
+            let lo = r.lo.max(rhs.saturating_add(1));
+            (lo <= r.hi).then_some(IntRange::new(lo, r.hi))
+        }
+        CmpOp::Ge => {
+            let lo = r.lo.max(rhs);
+            (lo <= r.hi).then_some(IntRange::new(lo, r.hi))
+        }
+    }
+}
+
+/// Refines `st` along a `CondBranch` edge (`taken = true` for `target`, `false` for `fallthrough`),
+/// returning `None` iff the edge is provably infeasible under `st.int_ranges` and `st.int_defs`.
+pub(in super::super) fn refine_state_for_branch(
+    st: &BlockState,
+    guard: &PredGuard,
+    taken: bool,
+) -> Option<BlockState> {
+    let Some(base_cmp) = st.int_preds.get(&guard.pred_reg) else {
+        return Some(st.clone());
+    };
+    let effective_true = if guard.negated { !taken } else { taken };
+    let cmp = if effective_true {
+        base_cmp.clone()
+    } else {
+        base_cmp.negated()
+    };
+
+    let mut out = st.clone();
+    if let Some(&cur_r) = out.int_ranges.get(&cmp.reg) {
+        let refined = intersect_int_cmp(cur_r, cmp.op, cmp.rhs)?;
+        out.int_ranges.insert(cmp.reg.clone(), refined);
+    }
+
+    // Propagate tightened integer intervals both backward (through small-range `BitAndConst` and
+    // `AddConst` / `Mov`) and forward (through `Mov`, `AddConst`, `MinConst`, `MaxConst`,
+    // `BitAndConst`) to a bounded fixed point.
+    for _ in 0..6 {
+        let mut changed = false;
+        let defs: Vec<(String, IntDef)> = out
+            .int_defs
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (dst, def) in &defs {
+            // Backward refinement (`dst` -> `src`).
+            if let Some(&dr) = out.int_ranges.get(dst)
+                && let Some(&sr) = out.int_ranges.get(def.src_reg())
+            {
+                let refined_src = match def {
+                    IntDef::Mov(_) => {
+                        let lo = sr.lo.max(dr.lo);
+                        let hi = sr.hi.min(dr.hi);
+                        if lo > hi {
+                            return None;
+                        }
+                        Some(IntRange::new(lo, hi))
+                    }
+                    IntDef::AddConst(_, c) => {
+                        if let (Some(nlo), Some(nhi)) =
+                            (dr.lo.checked_sub(*c), dr.hi.checked_sub(*c))
+                        {
+                            let lo = sr.lo.max(nlo);
+                            let hi = sr.hi.min(nhi);
+                            if lo > hi {
+                                return None;
+                            }
+                            Some(IntRange::new(lo, hi))
+                        } else {
+                            None
+                        }
+                    }
+                    IntDef::BitAndConst(_, mask)
+                        if sr.lo >= 0 && *mask >= 0 && sr.hi - sr.lo <= 64 =>
+                    {
+                        let mut lo = i128::MAX;
+                        let mut hi = i128::MIN;
+                        for x in sr.lo..=sr.hi {
+                            let v = x & *mask;
+                            if v >= dr.lo && v <= dr.hi {
+                                lo = lo.min(x);
+                                hi = hi.max(x);
+                            }
+                        }
+                        if lo > hi {
+                            return None;
+                        }
+                        Some(IntRange::new(lo, hi))
+                    }
+                    _ => None,
+                };
+                if let Some(nsr) = refined_src
+                    && nsr != sr
+                {
+                    out.int_ranges.insert(def.src_reg().to_string(), nsr);
+                    changed = true;
+                }
+            }
+
+            // Forward refinement (`src` -> `dst`).
+            if let Some(&sr) = out.int_ranges.get(def.src_reg()) {
+                let fwd = match def {
+                    IntDef::Mov(_) => Some(sr),
+                    IntDef::AddConst(_, c) => {
+                        match (sr.lo.checked_add(*c), sr.hi.checked_add(*c)) {
+                            (Some(lo), Some(hi)) => Some(IntRange::new(lo, hi)),
+                            _ => None,
+                        }
+                    }
+                    IntDef::MinConst(_, c) => Some(IntRange::new(sr.lo.min(*c), sr.hi.min(*c))),
+                    IntDef::MaxConst(_, c) => Some(IntRange::new(sr.lo.max(*c), sr.hi.max(*c))),
+                    IntDef::BitAndConst(_, mask) => eval_small_nonneg_bit_and(sr, *mask),
+                };
+                if let Some(fr) = fwd {
+                    let merged = match out.int_ranges.get(dst).copied() {
+                        Some(cur) => {
+                            let lo = cur.lo.max(fr.lo);
+                            let hi = cur.hi.min(fr.hi);
+                            if lo > hi {
+                                return None;
+                            }
+                            IntRange::new(lo, hi)
+                        }
+                        None => fr,
+                    };
+                    if out.int_ranges.get(dst).copied() != Some(merged) {
+                        out.int_ranges.insert(dst.clone(), merged);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    Some(out)
 }

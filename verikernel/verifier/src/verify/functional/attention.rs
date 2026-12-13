@@ -9,11 +9,15 @@ use super::expr::{
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::cfg::{CanonicalLoopShape, Cfg};
 use crate::ptx::lower::{LoopHeaderMeta, LoweredKernel};
-use crate::smt::{SmtResult, SolverMode, check_raw_smt2};
+use crate::smt::{
+    SmtResult, SolverMode, check_checked_smt2_with_witness, check_raw_smt2, emit_var_preamble,
+    fmt_int, fmt_linear_cmp, fmt_linear_expr,
+};
 use crate::spec::TensorNode;
 use crate::verify::{Domain, FailureDiagnostic};
 use std::collections::{BTreeMap, BTreeSet};
-use verikernel_core::ir::CmpOp;
+use verikernel_core::ir::{CmpOp, CoreInst, CoreStmt, LinearCmp, LinearExpr, LinearTerm, LoopKind};
+use verikernel_core::lifting::synthesize_do_while_body_guard;
 
 const LOG2_E_F32: f32 = std::f32::consts::LOG2_E;
 const LN_2_F32: f32 = std::f32::consts::LN_2;
@@ -117,7 +121,6 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
     else {
         return false;
     };
-    let spec_scale = *scale as f32;
 
     if score_bias.is_some() || sinks.is_some() || varlen_cu_seqlens.is_some() {
         inconclusives.push(FailureDiagnostic {
@@ -247,26 +250,23 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
         return false;
     };
 
-    // 3. Identify `max.f32 m_new, m_old, score_reg` inside the K/V loop body.
-    let Some((m_new_reg, m_old_reg, score_reg, max_site_id, max_line)) =
-        body_insts.iter().find_map(|i| {
-            if i.opcode == "max"
-                && i.has_modifier("f32")
-                && let (Some(Operand::Reg(d)), Some(Operand::Reg(a)), Some(Operand::Reg(b))) =
-                    (i.operands.first(), i.operands.get(1), i.operands.get(2))
-            {
-                Some((
-                    d.clone(),
-                    a.clone(),
-                    b.clone(),
-                    i.site_id,
-                    lowered.origins.source_line(i.site_id),
-                ))
-            } else {
-                None
-            }
-        })
-    else {
+    // 3. Identify the first `max.f32 m_new, m_old, score_reg` inside the K/V loop body.
+    let Some((m_new_reg, m_old_reg, score_reg, max_line)) = body_insts.iter().find_map(|i| {
+        if i.opcode == "max"
+            && i.has_modifier("f32")
+            && let (Some(Operand::Reg(d)), Some(Operand::Reg(a)), Some(Operand::Reg(b))) =
+                (i.operands.first(), i.operands.get(1), i.operands.get(2))
+        {
+            Some((
+                d.clone(),
+                a.clone(),
+                b.clone(),
+                lowered.origins.source_line(i.site_id),
+            ))
+        } else {
+            None
+        }
+    }) else {
         failures.push(FailureDiagnostic {
             domain: Domain::Functional,
             code: "MissingOnlineSoftmaxMax".to_string(),
@@ -277,9 +277,12 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
         return false;
     };
 
-    // 4. Verify LIVE causal, SWA, and softcap guards.
+    // 4. Verify LIVE causal, SWA, and softcap guards (syntactic + semantic QF_LIA fallback).
     let mut ok_guards = true;
-    if *causal && !check_live_causal_guard(hdr_meta, &body_insts, Some(&score_reg), lowered) {
+    if *causal
+        && !check_live_causal_guard(hdr_meta, &body_insts, Some(&score_reg), lowered)
+        && !check_live_causal_guard_smt(q_name, k_name, lowered, mode, timeout_ms)
+    {
         failures.push(FailureDiagnostic {
             domain: Domain::Functional,
             code: "MissingCausalMask".to_string(),
@@ -292,6 +295,7 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
     }
     if let Some(win) = *swa_window
         && !check_live_swa_guard(hdr_meta, &body_insts, Some(&score_reg), win, lowered)
+        && !check_live_swa_guard_smt(q_name, k_name, win, lowered, mode, timeout_ms)
     {
         failures.push(FailureDiagnostic {
             domain: Domain::Functional,
@@ -305,141 +309,67 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
         ok_guards = false;
     }
 
-    // 5. Lift actual K/V loop body SSA expressions and verify score derives from `(q, k)` with exact `spec_scale * LOG2_E`.
-    let mut sym_regs: BTreeMap<String, TensorExpr> = BTreeMap::new();
+    // 5. Lift actual K/V loop body SSA expressions (single-step `U = 1`, unrolled `U > 1`, and
+    //    any peeled post-loop remainder blocks) through one unified chained online-softmax verifier,
+    //    checking `(Q, K)` provenance, base-`e` scaling, softcap, `out_lse`, and `QF_UFNRA` soundness.
+    let mut pre_sym_regs: BTreeMap<String, TensorExpr> = BTreeMap::new();
     for (b_idx, bb) in cfg.blocks.iter().enumerate() {
         if !loop_nodes.contains(&b_idx) && b_idx < hdr_meta.header_bb {
             for inst in bb.insts(&lowered.entry) {
-                eval_loop_body_sym(inst, &mut sym_regs, lowered, v_name);
+                eval_loop_body_sym(inst, &mut pre_sym_regs, lowered, v_name);
             }
         }
     }
-    sym_regs.insert(
-        m_old_reg.clone(),
-        TensorExpr::ScalarParam("m_old".to_string()),
+
+    let peeled_blocks: Vec<Vec<&PtxInst>> = cfg
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(b_idx, bb)| {
+            !loop_nodes.contains(b_idx)
+                && *b_idx > hdr_meta.header_bb
+                && bb
+                    .insts(&lowered.entry)
+                    .any(|i| i.opcode == "max" && i.has_modifier("f32"))
+                && bb.insts(&lowered.entry).any(|i| i.opcode == "ex2")
+        })
+        .map(|(_, bb)| bb.insts(&lowered.entry).collect())
+        .collect();
+
+    let mut all_ok = verify_chained_online_softmax_block(
+        &body_insts,
+        &pre_sym_regs,
+        &l_reg,
+        &o_reg,
+        q_name,
+        k_name,
+        v_name,
+        *scale,
+        *score_softcap,
+        lowered,
+        mode,
+        timeout_ms,
+        failures,
+        inconclusives,
     );
-    sym_regs.insert(l_reg.clone(), TensorExpr::ScalarParam("l_old".to_string()));
-    sym_regs.insert(o_reg.clone(), TensorExpr::ScalarParam("o_old".to_string()));
-
-    let mut score_expr_before_max: Option<TensorExpr> = None;
-    let mut mul_log2e_regs: BTreeSet<String> = BTreeSet::new();
-    let mut alpha_ex2_log2e: Option<bool> = None;
-    let mut prob_ex2_log2e: Option<bool> = None;
-
-    for inst in &body_insts {
-        if inst.site_id == max_site_id {
-            score_expr_before_max = sym_regs.get(&score_reg).cloned();
-            sym_regs.insert(score_reg.clone(), TensorExpr::ScalarParam("s".to_string()));
-        }
-
-        if inst.opcode == "mul"
-            && inst.has_modifier("f32")
-            && let (Some(Operand::Reg(d)), Some(a), Some(b)) = (
-                inst.operands.first(),
-                inst.operands.get(1),
-                inst.operands.get(2),
-            )
-        {
-            let ea = eval_sym_op(a, &sym_regs);
-            let eb = eval_sym_op(b, &sym_regs);
-            if let Some(c) = expr_as_f32(&eb)
-                && approx_f32(c, LOG2_E_F32)
-                && matches!(
-                    &ea,
-                    TensorExpr::Binary {
-                        op: BinaryMathOp::Sub,
-                        ..
-                    }
-                )
-            {
-                mul_log2e_regs.insert(d.clone());
-                sym_regs.insert(d.clone(), ea);
-                continue;
-            }
-            if let Some(c) = expr_as_f32(&ea)
-                && approx_f32(c, LOG2_E_F32)
-                && matches!(
-                    &eb,
-                    TensorExpr::Binary {
-                        op: BinaryMathOp::Sub,
-                        ..
-                    }
-                )
-            {
-                mul_log2e_regs.insert(d.clone());
-                sym_regs.insert(d.clone(), eb);
-                continue;
-            }
-        }
-
-        if inst.opcode == "ex2"
-            && let Some(Operand::Reg(src_r)) = inst.operands.get(1)
-        {
-            let used_log2e = mul_log2e_regs.contains(src_r);
-            if let Some(TensorExpr::Binary {
-                op: BinaryMathOp::Sub,
-                lhs,
-                ..
-            }) = sym_regs.get(src_r)
-            {
-                if matches!(lhs.as_ref(), TensorExpr::ScalarParam(s) if s == "m_old") {
-                    alpha_ex2_log2e = Some(used_log2e);
-                } else if matches!(lhs.as_ref(), TensorExpr::ScalarParam(s) if s == "s") {
-                    prob_ex2_log2e = Some(used_log2e);
-                }
-            }
-        }
-
-        if let Some(Operand::Reg(d)) = inst.operands.first() {
-            mul_log2e_regs.remove(d);
-        }
-        eval_loop_body_sym(inst, &mut sym_regs, lowered, v_name);
+    for peel in &peeled_blocks {
+        all_ok &= verify_chained_online_softmax_block(
+            peel,
+            &pre_sym_regs,
+            &l_reg,
+            &o_reg,
+            q_name,
+            k_name,
+            v_name,
+            *scale,
+            *score_softcap,
+            lowered,
+            mode,
+            timeout_ms,
+            failures,
+            inconclusives,
+        );
     }
-
-    let (base_consistent, ex2_uses_log2e) = match (alpha_ex2_log2e, prob_ex2_log2e) {
-        (Some(a_l2e), Some(p_l2e)) => (a_l2e == p_l2e, a_l2e),
-        (None, Some(p_l2e)) => (true, p_l2e),
-        (Some(a_l2e), None) => (true, a_l2e),
-        (None, None) => (true, false),
-    };
-
-    let score_ok = base_consistent
-        && score_expr_before_max.as_ref().is_some_and(|se| {
-            let mut bufs = BTreeSet::new();
-            collect_expr_bufs(se, &mut bufs);
-            if !(bufs.contains(q_name) && bufs.contains(k_name)) {
-                return false;
-            }
-            if let Some(cap) = *score_softcap {
-                if !ex2_uses_log2e || !expr_has_softcap(se, cap as f32) {
-                    return false;
-                }
-                let inner = extract_inner_tanh_scale(se).unwrap_or(1.0);
-                approx_f32(inner, (*scale / cap) as f32)
-            } else {
-                let score_scale = extract_mul_scale(se).unwrap_or(1.0);
-                if ex2_uses_log2e {
-                    approx_f32(score_scale, spec_scale)
-                } else {
-                    approx_f32(score_scale, (*scale * std::f64::consts::LOG2_E) as f32)
-                }
-            }
-        });
-    if !score_ok {
-        failures.push(FailureDiagnostic {
-            domain: Domain::Functional,
-            code: "AttentionScaleOrBaseMismatch".to_string(),
-            line: max_line,
-            message: format!(
-                "Attention score `{score_reg}` does not compute `(q*k)` with exact base-e scaling `scale * log2(e)` (expected {})",
-                (*scale * std::f64::consts::LOG2_E) as f32
-            ),
-            witness: BTreeMap::new(),
-        });
-        return false;
-    }
-
-    // Verify optional `out_lse` epilogue store (`m_final + ln(l_final)` or `m_final * ln(2) + log2(l_final) * ln(2)`).
     if let Some(lse_name) = out_lse
         && !verify_post_loop_lse(
             &post_insts,
@@ -461,68 +391,7 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
         });
         return false;
     }
-
-    // 6. Emit the ACTUAL lifted ASTs into `QF_UFNRA` and discharge in BOTH `Z3 ∧ CVC5`.
-    let Some(m_new_ast) = sym_regs.get(&m_new_reg) else {
-        inconclusives.push(FailureDiagnostic {
-            domain: Domain::Functional,
-            code: "OnlineSoftmaxInconclusive".to_string(),
-            line: max_line,
-            message: "could not lift running maximum expression `m_new`".to_string(),
-            witness: BTreeMap::new(),
-        });
-        return false;
-    };
-    let Some(l_new_ast) = sym_regs.get(&l_reg) else {
-        inconclusives.push(FailureDiagnostic {
-            domain: Domain::Functional,
-            code: "OnlineSoftmaxInconclusive".to_string(),
-            line: store_line,
-            message: "could not lift running denominator expression `l_new`".to_string(),
-            witness: BTreeMap::new(),
-        });
-        return false;
-    };
-    let Some(o_new_ast) = sym_regs.get(&o_reg) else {
-        inconclusives.push(FailureDiagnostic {
-            domain: Domain::Functional,
-            code: "OnlineSoftmaxInconclusive".to_string(),
-            line: store_line,
-            message: "could not lift running output accumulator expression `o_new`".to_string(),
-            witness: BTreeMap::new(),
-        });
-        return false;
-    };
-
-    let (Some(m_smt), Some(l_smt), Some(o_smt)) = (
-        expr_to_ufnra_smt(m_new_ast),
-        expr_to_ufnra_smt(l_new_ast),
-        expr_to_ufnra_smt(o_new_ast),
-    ) else {
-        inconclusives.push(FailureDiagnostic {
-            domain: Domain::Functional,
-            code: "OnlineSoftmaxInconclusive".to_string(),
-            line: max_line,
-            message: format!(
-                "could not translate lifted softmax recurrence into QF_UFNRA (m={m_new_ast}, l={l_new_ast}, o={o_new_ast})"
-            ),
-            witness: BTreeMap::new(),
-        });
-        return false;
-    };
-
-    discharge_online_softmax_ufnra(
-        &m_smt,
-        &l_smt,
-        &o_smt,
-        &format!("l_new={l_new_ast}, o_new={o_new_ast}"),
-        max_line,
-        ok_guards,
-        mode,
-        timeout_ms,
-        failures,
-        inconclusives,
-    )
+    all_ok && ok_guards
 }
 
 /// Multi-warp Tensor-Core MMA tiled FlashAttention-2 (`Br x Bc`) verifier:
@@ -678,9 +547,12 @@ fn verify_mma_tiled_flash_attention(
         return false;
     };
 
-    // 4. Verify live causal & SWA guards (allowing any score register in MMA loop).
+    // 4. Verify live causal & SWA guards (syntactic + semantic QF_LIA fallback).
     let mut ok_guards = true;
-    if causal && !check_live_causal_guard(hdr_meta, body_insts, None, lowered) {
+    if causal
+        && !check_live_causal_guard(hdr_meta, body_insts, None, lowered)
+        && !check_live_causal_guard_smt(q_name, k_name, lowered, mode, timeout_ms)
+    {
         failures.push(FailureDiagnostic {
             domain: Domain::Functional,
             code: "MissingCausalMask".to_string(),
@@ -693,6 +565,7 @@ fn verify_mma_tiled_flash_attention(
     }
     if let Some(win) = swa_window
         && !check_live_swa_guard(hdr_meta, body_insts, None, win, lowered)
+        && !check_live_swa_guard_smt(q_name, k_name, win, lowered, mode, timeout_ms)
     {
         failures.push(FailureDiagnostic {
             domain: Domain::Functional,
@@ -1478,6 +1351,656 @@ fn discharge_online_softmax_ufnra(
             false
         }
     }
+}
+
+fn expr_contains_scalar_param(e: &TensorExpr, target: &str) -> bool {
+    match e {
+        TensorExpr::ScalarParam(s) => s == target,
+        TensorExpr::Unary { arg, .. } => expr_contains_scalar_param(arg, target),
+        TensorExpr::Binary { lhs, rhs, .. } => {
+            expr_contains_scalar_param(lhs, target) || expr_contains_scalar_param(rhs, target)
+        }
+        TensorExpr::Fma { a, b, c } => {
+            expr_contains_scalar_param(a, target)
+                || expr_contains_scalar_param(b, target)
+                || expr_contains_scalar_param(c, target)
+        }
+        _ => false,
+    }
+}
+
+/// Verifies a straight-line block containing `U >= 1` chained online-softmax steps
+/// (e.g. a 4x-unrolled `nvcc -O3` K/V loop body or peeled 2-step / 1-step remainder block)
+/// by checking every step's `(Q, K)` provenance & base-`e` scaling, exact register chaining
+/// `(m_u, l_u, o_u) -> (m_{u+1}, l_{u+1}, o_{u+1})`, and discharging each 1-step recurrence
+/// inductively via `discharge_online_softmax_ufnra` in `QF_UFNRA` across `Z3 ∧ CVC5`.
+#[allow(clippy::too_many_arguments)]
+fn verify_chained_online_softmax_block(
+    insts: &[&PtxInst],
+    pre_sym_regs: &BTreeMap<String, TensorExpr>,
+    l_reg: &str,
+    o_reg: &str,
+    q_name: &str,
+    k_name: &str,
+    v_name: &str,
+    scale_f64: f64,
+    score_softcap: Option<f64>,
+    lowered: &LoweredKernel,
+    mode: SolverMode,
+    timeout_ms: u64,
+    failures: &mut Vec<FailureDiagnostic>,
+    inconclusives: &mut Vec<FailureDiagnostic>,
+) -> bool {
+    let max_sites: Vec<(String, String, String, u32, u32)> = insts
+        .iter()
+        .filter_map(|i| {
+            if i.opcode == "max"
+                && i.has_modifier("f32")
+                && let (Some(Operand::Reg(d)), Some(Operand::Reg(a)), Some(Operand::Reg(b))) =
+                    (i.operands.first(), i.operands.get(1), i.operands.get(2))
+            {
+                Some((
+                    d.clone(),
+                    a.clone(),
+                    b.clone(),
+                    i.site_id,
+                    lowered.origins.source_line(i.site_id),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if max_sites.is_empty() {
+        return false;
+    }
+    let u_steps = max_sites.len();
+    let first_line = max_sites[0].4;
+    let spec_scale = scale_f64 as f32;
+
+    // Disambiguate initial `m_old` vs `score` for the first `max.f32 d, a, b` by checking which
+    // operand is NOT defined earlier inside `insts` prior to `max_sites[0]`.
+    let mut defs_before_first_max: BTreeSet<String> = BTreeSet::new();
+    for inst in insts {
+        if inst.site_id == max_sites[0].3 {
+            break;
+        }
+        if let Some(Operand::Reg(d)) = inst.operands.first() {
+            defs_before_first_max.insert(d.clone());
+        }
+    }
+    let init_m_reg = if defs_before_first_max.contains(&max_sites[0].1)
+        && !defs_before_first_max.contains(&max_sites[0].2)
+    {
+        max_sites[0].2.clone()
+    } else {
+        max_sites[0].1.clone()
+    };
+
+    let mut sym_regs = pre_sym_regs.clone();
+    let mut cur_m_reg = init_m_reg;
+    let mut cur_l_reg = l_reg.to_string();
+    let mut cur_o_reg = o_reg.to_string();
+    sym_regs.insert(
+        cur_m_reg.clone(),
+        TensorExpr::ScalarParam("m_old".to_string()),
+    );
+    sym_regs.insert(
+        cur_l_reg.clone(),
+        TensorExpr::ScalarParam("l_old".to_string()),
+    );
+    sym_regs.insert(
+        cur_o_reg.clone(),
+        TensorExpr::ScalarParam("o_old".to_string()),
+    );
+
+    let mut mul_log2e_regs: BTreeSet<String> = BTreeSet::new();
+    let mut alpha_ex2_log2e: Option<bool> = None;
+    let mut prob_ex2_log2e: Option<bool> = None;
+    let mut base_conflict = false;
+    let mut step_scores: Vec<Option<TensorExpr>> = vec![None; u_steps];
+    let mut next_step = 0usize;
+
+    let finish_step = |step_idx: usize,
+                       m_dst: &str,
+                       l_dst: &str,
+                       o_dst: &str,
+                       sym_regs: &BTreeMap<String, TensorExpr>,
+                       failures: &mut Vec<FailureDiagnostic>,
+                       inconclusives: &mut Vec<FailureDiagnostic>|
+     -> bool {
+        let step_line = max_sites[step_idx].4;
+        let (Some(m_ast), Some(l_ast), Some(o_ast)) = (
+            sym_regs.get(m_dst),
+            sym_regs.get(l_dst),
+            sym_regs.get(o_dst),
+        ) else {
+            inconclusives.push(FailureDiagnostic {
+                domain: Domain::Functional,
+                code: "OnlineSoftmaxInconclusive".to_string(),
+                line: step_line,
+                message: format!("could not lift chained online-softmax step {step_idx}"),
+                witness: BTreeMap::new(),
+            });
+            return false;
+        };
+        let (Some(m_smt), Some(l_smt), Some(o_smt)) = (
+            expr_to_ufnra_smt(m_ast),
+            expr_to_ufnra_smt(l_ast),
+            expr_to_ufnra_smt(o_ast),
+        ) else {
+            inconclusives.push(FailureDiagnostic {
+                domain: Domain::Functional,
+                code: "OnlineSoftmaxInconclusive".to_string(),
+                line: step_line,
+                message: format!(
+                    "could not translate chained online-softmax step {step_idx} into QF_UFNRA"
+                ),
+                witness: BTreeMap::new(),
+            });
+            return false;
+        };
+        discharge_online_softmax_ufnra(
+            &m_smt,
+            &l_smt,
+            &o_smt,
+            &format!("step {step_idx}: l={l_ast}, o={o_ast}"),
+            step_line,
+            true,
+            mode,
+            timeout_ms,
+            failures,
+            inconclusives,
+        )
+    };
+
+    for inst in insts {
+        if next_step < u_steps && inst.site_id == max_sites[next_step].3 {
+            let (ref d_r, ref a_r, ref b_r, _, step_line) = max_sites[next_step];
+            let (m_prev_r, score_r) = {
+                let mut bufs_a = BTreeSet::new();
+                if let Some(ea) = sym_regs.get(a_r) {
+                    collect_expr_bufs(ea, &mut bufs_a);
+                }
+                let mut bufs_b = BTreeSet::new();
+                if let Some(eb) = sym_regs.get(b_r) {
+                    collect_expr_bufs(eb, &mut bufs_b);
+                }
+                if bufs_a.contains(q_name)
+                    && bufs_a.contains(k_name)
+                    && !(bufs_b.contains(q_name) && bufs_b.contains(k_name))
+                {
+                    (b_r, a_r)
+                } else {
+                    (a_r, b_r)
+                }
+            };
+            if next_step > 0 {
+                if m_prev_r != &cur_m_reg {
+                    failures.push(FailureDiagnostic {
+                        domain: Domain::Functional,
+                        code: "OnlineSoftmaxRescaleViolation".to_string(),
+                        line: step_line,
+                        message: format!(
+                            "chained online-softmax step {next_step} breaks running-max register chain (expected `{cur_m_reg}`, found `{m_prev_r}`)"
+                        ),
+                        witness: BTreeMap::new(),
+                    });
+                    return false;
+                }
+                if !finish_step(
+                    next_step - 1,
+                    &cur_m_reg,
+                    &cur_l_reg,
+                    &cur_o_reg,
+                    &sym_regs,
+                    failures,
+                    inconclusives,
+                ) {
+                    return false;
+                }
+                sym_regs.insert(
+                    cur_m_reg.clone(),
+                    TensorExpr::ScalarParam("m_old".to_string()),
+                );
+                sym_regs.insert(
+                    cur_l_reg.clone(),
+                    TensorExpr::ScalarParam("l_old".to_string()),
+                );
+                sym_regs.insert(
+                    cur_o_reg.clone(),
+                    TensorExpr::ScalarParam("o_old".to_string()),
+                );
+            }
+            step_scores[next_step] = sym_regs.get(score_r).cloned();
+            sym_regs.insert(score_r.clone(), TensorExpr::ScalarParam("s".to_string()));
+            cur_m_reg = d_r.clone();
+            next_step += 1;
+        }
+
+        if inst.opcode == "ld"
+            && let (Some(Operand::Reg(dst)), Some(site)) = (
+                inst.operands.first(),
+                lowered.sites.global_sites.get(&inst.site_id),
+            )
+            && !v_name.is_empty()
+            && site.buf_name == v_name
+        {
+            sym_regs.insert(dst.clone(), TensorExpr::ScalarParam("v".to_string()));
+            continue;
+        }
+
+        if inst.opcode == "mul"
+            && inst.has_modifier("f32")
+            && let (Some(Operand::Reg(d)), Some(a), Some(b)) = (
+                inst.operands.first(),
+                inst.operands.get(1),
+                inst.operands.get(2),
+            )
+        {
+            let ea = eval_sym_op(a, &sym_regs);
+            let eb = eval_sym_op(b, &sym_regs);
+            if let Some(c) = expr_as_f32(&eb)
+                && approx_f32(c, LOG2_E_F32)
+                && matches!(
+                    &ea,
+                    TensorExpr::Binary {
+                        op: BinaryMathOp::Sub,
+                        ..
+                    }
+                )
+            {
+                mul_log2e_regs.insert(d.clone());
+                sym_regs.insert(d.clone(), ea);
+                continue;
+            }
+            if let Some(c) = expr_as_f32(&ea)
+                && approx_f32(c, LOG2_E_F32)
+                && matches!(
+                    &eb,
+                    TensorExpr::Binary {
+                        op: BinaryMathOp::Sub,
+                        ..
+                    }
+                )
+            {
+                mul_log2e_regs.insert(d.clone());
+                sym_regs.insert(d.clone(), eb);
+                continue;
+            }
+        }
+
+        if inst.opcode == "ex2"
+            && let Some(Operand::Reg(src_r)) = inst.operands.get(1)
+        {
+            let used_log2e = mul_log2e_regs.contains(src_r);
+            if let Some(TensorExpr::Binary {
+                op: BinaryMathOp::Sub,
+                lhs,
+                ..
+            }) = sym_regs.get(src_r)
+            {
+                if matches!(lhs.as_ref(), TensorExpr::ScalarParam(s) if s == "m_old") {
+                    if alpha_ex2_log2e.is_some_and(|prev| prev != used_log2e) {
+                        base_conflict = true;
+                    }
+                    alpha_ex2_log2e = Some(used_log2e);
+                } else if matches!(lhs.as_ref(), TensorExpr::ScalarParam(s) if s == "s") {
+                    if prob_ex2_log2e.is_some_and(|prev| prev != used_log2e) {
+                        base_conflict = true;
+                    }
+                    prob_ex2_log2e = Some(used_log2e);
+                }
+            }
+        }
+
+        if let Some(Operand::Reg(d)) = inst.operands.first() {
+            mul_log2e_regs.remove(d);
+        }
+        eval_loop_body_sym(inst, &mut sym_regs, lowered, v_name);
+        if matches!(inst.opcode.as_str(), "fma" | "mad" | "add" | "mov")
+            && let Some(Operand::Reg(d)) = inst.operands.first()
+            && let Some(e) = sym_regs.get(d)
+        {
+            if expr_contains_scalar_param(e, "l_old") {
+                cur_l_reg = d.clone();
+            }
+            if expr_contains_scalar_param(e, "o_old") {
+                cur_o_reg = d.clone();
+            }
+        }
+    }
+
+    if cur_l_reg != l_reg || cur_o_reg != o_reg {
+        failures.push(FailureDiagnostic {
+            domain: Domain::Functional,
+            code: "OnlineSoftmaxRescaleViolation".to_string(),
+            line: first_line,
+            message: format!(
+                "chained online-softmax block outputs `(l={cur_l_reg}, o={cur_o_reg})` do not feed `(l={l_reg}, o={o_reg})`"
+            ),
+            witness: BTreeMap::new(),
+        });
+        return false;
+    }
+
+    let (pair_consistent, ex2_uses_log2e) = match (alpha_ex2_log2e, prob_ex2_log2e) {
+        (Some(a_l2e), Some(p_l2e)) => (a_l2e == p_l2e, a_l2e),
+        (None, Some(p_l2e)) => (true, p_l2e),
+        (Some(a_l2e), None) => (true, a_l2e),
+        (None, None) => (true, false),
+    };
+    let all_scores_ok = !base_conflict
+        && pair_consistent
+        && step_scores.iter().all(|se_opt| {
+            se_opt.as_ref().is_some_and(|se| {
+                let mut bufs = BTreeSet::new();
+                collect_expr_bufs(se, &mut bufs);
+                if !(bufs.contains(q_name) && bufs.contains(k_name)) {
+                    return false;
+                }
+                if let Some(cap) = score_softcap {
+                    if !ex2_uses_log2e || !expr_has_softcap(se, cap as f32) {
+                        return false;
+                    }
+                    let inner = extract_inner_tanh_scale(se).unwrap_or(1.0);
+                    approx_f32(inner, (scale_f64 / cap) as f32)
+                } else {
+                    let score_scale = extract_mul_scale(se).unwrap_or(1.0);
+                    if ex2_uses_log2e {
+                        approx_f32(score_scale, spec_scale)
+                    } else {
+                        approx_f32(score_scale, (scale_f64 * std::f64::consts::LOG2_E) as f32)
+                    }
+                }
+            })
+        });
+    if !all_scores_ok {
+        failures.push(FailureDiagnostic {
+            domain: Domain::Functional,
+            code: "AttentionScaleOrBaseMismatch".to_string(),
+            line: first_line,
+            message: format!(
+                "Attention score does not compute `(q*k)` with exact base-e scaling `scale * log2(e)` (expected {}, steps={u_steps})",
+                (scale_f64 * std::f64::consts::LOG2_E) as f32
+            ),
+            witness: BTreeMap::new(),
+        });
+        return false;
+    }
+
+    finish_step(
+        u_steps - 1,
+        &cur_m_reg,
+        &cur_l_reg,
+        &cur_o_reg,
+        &sym_regs,
+        failures,
+        inconclusives,
+    )
+}
+
+struct CoreKvLoadSite {
+    kv_row: LinearExpr,
+    guards: Vec<LinearCmp>,
+    loop_init_eq: Option<LinearCmp>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_core_q_and_k_loads(
+    stmts: &[CoreStmt],
+    lowered: &LoweredKernel,
+    q_name: &str,
+    k_name: &str,
+    guards: &mut Vec<LinearCmp>,
+    active_loop_init_eq: Option<&LinearCmp>,
+    q_row_out: &mut Option<LinearExpr>,
+    k_sites_out: &mut Vec<CoreKvLoadSite>,
+) {
+    for stmt in stmts {
+        match stmt {
+            CoreStmt::Inst {
+                inst: CoreInst::GlobalLoad { buf_id, coords, .. },
+                ..
+            } => {
+                // `CoreInst::GlobalLoad.coords` is stored innermost-first (`[col, row]`), so the
+                // outermost row dimension is `coords.last()`.
+                if let Some(bname) = lowered.buffer_names.get(buf_id)
+                    && let Some(row) = coords.last()
+                {
+                    if bname == q_name && q_row_out.is_none() {
+                        *q_row_out = Some(row.duplicate());
+                    }
+                    if bname == k_name {
+                        k_sites_out.push(CoreKvLoadSite {
+                            kv_row: row.duplicate(),
+                            guards: guards.iter().map(LinearCmp::duplicate).collect(),
+                            loop_init_eq: active_loop_init_eq.map(LinearCmp::duplicate),
+                        });
+                    }
+                }
+            }
+            CoreStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mark = guards.len();
+                guards.extend(cond.when_true.iter().map(LinearCmp::duplicate));
+                collect_core_q_and_k_loads(
+                    then_body,
+                    lowered,
+                    q_name,
+                    k_name,
+                    guards,
+                    active_loop_init_eq,
+                    q_row_out,
+                    k_sites_out,
+                );
+                guards.truncate(mark);
+                guards.extend(cond.when_false.iter().map(LinearCmp::duplicate));
+                collect_core_q_and_k_loads(
+                    else_body,
+                    lowered,
+                    q_name,
+                    k_name,
+                    guards,
+                    active_loop_init_eq,
+                    q_row_out,
+                    k_sites_out,
+                );
+                guards.truncate(mark);
+            }
+            CoreStmt::ElectOne { guard, body, .. } => {
+                let mark = guards.len();
+                guards.push(guard.duplicate());
+                collect_core_q_and_k_loads(
+                    body,
+                    lowered,
+                    q_name,
+                    k_name,
+                    guards,
+                    active_loop_init_eq,
+                    q_row_out,
+                    k_sites_out,
+                );
+                guards.truncate(mark);
+            }
+            CoreStmt::Loop {
+                loop_kind,
+                cond,
+                bound,
+                body,
+                ..
+            } => {
+                let mark = guards.len();
+                match loop_kind {
+                    LoopKind::While => {
+                        guards.extend(cond.when_true.iter().map(LinearCmp::duplicate));
+                    }
+                    LoopKind::DoWhile => {
+                        if let Some(b) = bound
+                            && let Some(bg) = synthesize_do_while_body_guard(b)
+                        {
+                            guards.push(bg);
+                        }
+                    }
+                }
+                let init_eq = bound.as_ref().map(|b| LinearCmp {
+                    lhs: LinearExpr {
+                        terms: vec![LinearTerm {
+                            coeff: 1,
+                            var_id: b.iv_var_id,
+                            scope: b.iv_scope,
+                        }],
+                        constant: 0,
+                    },
+                    op: CmpOp::Eq,
+                    rhs: b.init.duplicate(),
+                });
+                collect_core_q_and_k_loads(
+                    body,
+                    lowered,
+                    q_name,
+                    k_name,
+                    guards,
+                    init_eq.as_ref().or(active_loop_init_eq),
+                    q_row_out,
+                    k_sites_out,
+                );
+                guards.truncate(mark);
+            }
+            CoreStmt::Inst { .. } => {}
+        }
+    }
+}
+
+fn check_live_causal_guard_smt(
+    q_name: &str,
+    k_name: &str,
+    lowered: &LoweredKernel,
+    mode: SolverMode,
+    timeout_ms: u64,
+) -> bool {
+    let mut guards = Vec::new();
+    let mut q_row = None;
+    let mut k_sites = Vec::new();
+    collect_core_q_and_k_loads(
+        &lowered.core_prog.body,
+        lowered,
+        q_name,
+        k_name,
+        &mut guards,
+        None,
+        &mut q_row,
+        &mut k_sites,
+    );
+    let Some(q_row) = q_row else {
+        return false;
+    };
+    if k_sites.is_empty() {
+        return false;
+    }
+    let preamble = emit_var_preamble(&lowered.var_table, "QF_LIA", false);
+    let q_smt = fmt_linear_expr(&q_row, "");
+    for site in &k_sites {
+        let mut site_preamble = preamble.clone();
+        for g in &site.guards {
+            site_preamble.push_str(&format!("(assert {})\n", fmt_linear_cmp(g, "")));
+        }
+        let kv_smt = fmt_linear_expr(&site.kv_row, "");
+        let neg_safety = format!("(assert (> {kv_smt} {q_smt}))\n");
+        if check_checked_smt2_with_witness(
+            &site_preamble,
+            &neg_safety,
+            &lowered.var_table,
+            mode,
+            timeout_ms,
+        ) != SmtResult::Proved
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_live_swa_guard_smt(
+    q_name: &str,
+    k_name: &str,
+    win: u32,
+    lowered: &LoweredKernel,
+    mode: SolverMode,
+    timeout_ms: u64,
+) -> bool {
+    if win == 0 {
+        return false;
+    }
+    let mut guards = Vec::new();
+    let mut q_row = None;
+    let mut k_sites = Vec::new();
+    collect_core_q_and_k_loads(
+        &lowered.core_prog.body,
+        lowered,
+        q_name,
+        k_name,
+        &mut guards,
+        None,
+        &mut q_row,
+        &mut k_sites,
+    );
+    let Some(q_row) = q_row else {
+        return false;
+    };
+    if k_sites.is_empty() {
+        return false;
+    }
+    let preamble = emit_var_preamble(&lowered.var_table, "QF_LIA", false);
+    let q_smt = fmt_linear_expr(&q_row, "");
+    let w_minus_1 = fmt_int(i64::from(win) - 1);
+    let win_lo_smt = format!("(- {q_smt} {w_minus_1})");
+    for site in &k_sites {
+        let mut site_preamble = preamble.clone();
+        for g in &site.guards {
+            site_preamble.push_str(&format!("(assert {})\n", fmt_linear_cmp(g, "")));
+        }
+        let kv_smt = fmt_linear_expr(&site.kv_row, "");
+        let neg_safety = format!("(assert (< {kv_smt} {win_lo_smt}))\n");
+        if check_checked_smt2_with_witness(
+            &site_preamble,
+            &neg_safety,
+            &lowered.var_table,
+            mode,
+            timeout_ms,
+        ) != SmtResult::Proved
+        {
+            return false;
+        }
+    }
+    // Tightness gate: at the first loop iteration when `q_row >= W - 1`, verify the first K load
+    // begins at the exact window start `q_row - (W - 1)` (rejecting narrower windows like `W=1`).
+    let Some(first_loop_site) = k_sites.iter().find(|s| s.loop_init_eq.is_some()) else {
+        return false;
+    };
+    let mut tight_preamble = preamble;
+    for g in &first_loop_site.guards {
+        tight_preamble.push_str(&format!("(assert {})\n", fmt_linear_cmp(g, "")));
+    }
+    if let Some(init_eq) = &first_loop_site.loop_init_eq {
+        tight_preamble.push_str(&format!("(assert {})\n", fmt_linear_cmp(init_eq, "")));
+    }
+    let kv0_smt = fmt_linear_expr(&first_loop_site.kv_row, "");
+    let tight_neg = format!(
+        "(assert (>= {q_smt} {w_minus_1}))\n\
+         (assert (distinct {kv0_smt} {win_lo_smt}))\n"
+    );
+    check_checked_smt2_with_witness(
+        &tight_preamble,
+        &tight_neg,
+        &lowered.var_table,
+        mode,
+        timeout_ms,
+    ) == SmtResult::Proved
 }
 
 fn find_post_loop_o_div_l(

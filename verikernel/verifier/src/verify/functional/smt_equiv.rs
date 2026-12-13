@@ -33,6 +33,41 @@ const MAX_EXP_PAIR_TERMS: usize = 16;
 
 type LoadIntGroupMap = BTreeMap<(String, usize), Vec<(Vec<String>, String)>>;
 type LoadClassMap = BTreeMap<(String, usize), Vec<(Vec<IdxExpr>, u32)>>;
+type IdxEquivKey = (IdxExpr, IdxExpr, Vec<IdxGuard>, Vec<IdxGuard>);
+type GuardImpliedKey = (Vec<IdxGuard>, Vec<IdxGuard>, Vec<IdxGuard>);
+type GuardsEquivKey = (Vec<IdxGuard>, Vec<IdxGuard>, Vec<IdxGuard>, Vec<IdxGuard>);
+
+/// Per-verification deterministic cache for pure `QF_LIA` index and guard equivalence queries
+/// shared across all `RecordedStore`s of a kernel.
+#[derive(Default)]
+pub struct LiaEquivCache {
+    idx_equiv: BTreeMap<IdxEquivKey, SmtResult>,
+    guard_implied: BTreeMap<GuardImpliedKey, Option<bool>>,
+    guards_equiv: BTreeMap<GuardsEquivKey, SmtResult>,
+}
+
+fn canonical_linear_guards_key(guards: &[LinearCmp]) -> Vec<IdxGuard> {
+    let mut out: Vec<IdxGuard> = guards
+        .iter()
+        .map(|g| {
+            IdxGuard::new(
+                IdxExpr::from_linear(&g.lhs),
+                g.op,
+                IdxExpr::from_linear(&g.rhs),
+            )
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn canonical_idx_guards_key(guards: &[IdxGuard]) -> Vec<IdxGuard> {
+    let mut out = guards.to_vec();
+    out.sort();
+    out.dedup();
+    out
+}
 
 struct LiaEmitter<'a> {
     var_table: &'a VarTable,
@@ -234,6 +269,49 @@ impl<'a> LiaEmitter<'a> {
 }
 
 /// Checks whether two [`IdxExpr`] coordinates are universally equal under `guards`, `extra_guards`,
+/// and `var_table` axioms in pure `QF_LIA` (`Z3 ∧ CVC5`), memoized in `cache`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_idx_equiv_qf_lia_cached(
+    a: &IdxExpr,
+    b: &IdxExpr,
+    guards: &[LinearCmp],
+    extra_guards: &[IdxGuard],
+    var_table: &VarTable,
+    solver_mode: SolverMode,
+    timeout_ms: u64,
+    cache: &mut LiaEquivCache,
+) -> SmtResult {
+    if a == b {
+        return SmtResult::Proved;
+    }
+    let (lhs, rhs) = if a <= b {
+        (a.clone(), b.clone())
+    } else {
+        (b.clone(), a.clone())
+    };
+    let key = (
+        lhs,
+        rhs,
+        canonical_linear_guards_key(guards),
+        canonical_idx_guards_key(extra_guards),
+    );
+    if let Some(cached) = cache.idx_equiv.get(&key) {
+        return cached.clone();
+    }
+    let res = check_idx_equiv_qf_lia(
+        a,
+        b,
+        guards,
+        extra_guards,
+        var_table,
+        solver_mode,
+        timeout_ms,
+    );
+    cache.idx_equiv.insert(key, res.clone());
+    res
+}
+
+/// Checks whether two [`IdxExpr`] coordinates are universally equal under `guards`, `extra_guards`,
 /// and `var_table` axioms in pure `QF_LIA` (`Z3 ∧ CVC5`).
 pub fn check_idx_equiv_qf_lia(
     a: &IdxExpr,
@@ -268,6 +346,42 @@ pub fn check_idx_equiv_qf_lia(
         solver_mode,
         timeout_ms.min(EQUIV_SMT_TIMEOUT_CAP_MS),
     )
+}
+
+/// Tests whether conjunction `target` is universally implied (`Some(true)`), universally refuted
+/// (`Some(false)`), or contingent (`None`) under `guards` + `extra_guards` in `QF_LIA`,
+/// memoized in `cache`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_guard_implied_qf_lia_cached(
+    target: &[IdxGuard],
+    guards: &[LinearCmp],
+    extra_guards: &[IdxGuard],
+    var_table: &VarTable,
+    solver_mode: SolverMode,
+    timeout_ms: u64,
+    cache: &mut LiaEquivCache,
+) -> Option<bool> {
+    if target.is_empty() {
+        return Some(true);
+    }
+    let key = (
+        canonical_idx_guards_key(target),
+        canonical_linear_guards_key(guards),
+        canonical_idx_guards_key(extra_guards),
+    );
+    if let Some(&cached) = cache.guard_implied.get(&key) {
+        return cached;
+    }
+    let res = check_guard_implied_qf_lia(
+        target,
+        guards,
+        extra_guards,
+        var_table,
+        solver_mode,
+        timeout_ms,
+    );
+    cache.guard_implied.insert(key, res);
+    res
 }
 
 /// Tests whether conjunction `target` is universally implied (`Some(true)`), universally refuted
@@ -307,6 +421,47 @@ pub fn check_guard_implied_qf_lia(
         return Some(false);
     }
     None
+}
+
+/// Checks whether two guard conjunctions `g1` and `g2` are logically equivalent under `guards`
+/// and `extra_guards` in pure `QF_LIA`, memoized in `cache`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_guards_equiv_qf_lia_cached(
+    g1: &[IdxGuard],
+    g2: &[IdxGuard],
+    guards: &[LinearCmp],
+    extra_guards: &[IdxGuard],
+    var_table: &VarTable,
+    solver_mode: SolverMode,
+    timeout_ms: u64,
+    cache: &mut LiaEquivCache,
+) -> SmtResult {
+    if g1 == g2 {
+        return SmtResult::Proved;
+    }
+    let k1 = canonical_idx_guards_key(g1);
+    let k2 = canonical_idx_guards_key(g2);
+    let (lhs, rhs) = if k1 <= k2 { (k1, k2) } else { (k2, k1) };
+    let key = (
+        lhs,
+        rhs,
+        canonical_linear_guards_key(guards),
+        canonical_idx_guards_key(extra_guards),
+    );
+    if let Some(cached) = cache.guards_equiv.get(&key) {
+        return cached.clone();
+    }
+    let res = check_guards_equiv_qf_lia(
+        g1,
+        g2,
+        guards,
+        extra_guards,
+        var_table,
+        solver_mode,
+        timeout_ms,
+    );
+    cache.guards_equiv.insert(key, res.clone());
+    res
 }
 
 /// Checks whether two guard conjunctions `g1` and `g2` are logically equivalent under `guards`
@@ -415,6 +570,7 @@ struct PurifyCtx<'a> {
     ite_conds: Vec<(Vec<IdxGuard>, u32)>,
     non_neg_atoms: BTreeSet<u32>,
     depth: usize,
+    cache: &'a mut LiaEquivCache,
 }
 
 impl<'a> PurifyCtx<'a> {
@@ -424,6 +580,7 @@ impl<'a> PurifyCtx<'a> {
         solver_mode: SolverMode,
         timeout_ms: u64,
         depth: usize,
+        cache: &'a mut LiaEquivCache,
     ) -> Self {
         Self {
             guards,
@@ -440,6 +597,7 @@ impl<'a> PurifyCtx<'a> {
             ite_conds: Vec::new(),
             non_neg_atoms: BTreeSet::new(),
             depth,
+            cache,
         }
     }
 
@@ -455,13 +613,13 @@ impl<'a> PurifyCtx<'a> {
         id
     }
 
-    fn coords_equiv(&self, c1: &[IdxExpr], c2: &[IdxExpr], extra: &[IdxGuard]) -> bool {
+    fn coords_equiv(&mut self, c1: &[IdxExpr], c2: &[IdxExpr], extra: &[IdxGuard]) -> bool {
         if c1.len() != c2.len() {
             return false;
         }
         c1.iter().zip(c2.iter()).all(|(a, b)| {
             a == b
-                || check_idx_equiv_qf_lia(
+                || check_idx_equiv_qf_lia_cached(
                     a,
                     b,
                     self.guards,
@@ -469,6 +627,7 @@ impl<'a> PurifyCtx<'a> {
                     self.var_table,
                     self.solver_mode,
                     self.timeout_ms,
+                    self.cache,
                 ) == SmtResult::Proved
         })
     }
@@ -487,8 +646,8 @@ impl<'a> PurifyCtx<'a> {
             TensorExpr::ScalarParam(name) => Ok(RealExpr::Param(name.clone())),
             TensorExpr::Load { buf, coords } => {
                 let key = (buf.clone(), coords.len());
-                if let Some(reps) = self.load_classes.get(&key) {
-                    for (rep_coords, atom_id) in reps {
+                if let Some(reps) = self.load_classes.get(&key).cloned() {
+                    for (rep_coords, atom_id) in &reps {
                         if self.coords_equiv(coords, rep_coords, extra) {
                             return Ok(RealExpr::Atom(*atom_id));
                         }
@@ -532,13 +691,14 @@ impl<'a> PurifyCtx<'a> {
                 then_val,
                 else_val,
             } => {
-                if let Some(val) = check_guard_implied_qf_lia(
+                if let Some(val) = check_guard_implied_qf_lia_cached(
                     cond,
                     self.guards,
                     extra,
                     self.var_table,
                     self.solver_mode,
                     self.timeout_ms,
+                    self.cache,
                 ) {
                     return if val {
                         self.purify(then_val, extra)
@@ -550,7 +710,7 @@ impl<'a> PurifyCtx<'a> {
                 // Reuse an existing condition symbol if `QF_LIA`-equivalent or exact negation.
                 let mut matched_cond: Option<(u32, bool)> = None;
                 for (rep_cond, cid) in &self.ite_conds {
-                    if check_guards_equiv_qf_lia(
+                    if check_guards_equiv_qf_lia_cached(
                         cond,
                         rep_cond,
                         self.guards,
@@ -558,6 +718,7 @@ impl<'a> PurifyCtx<'a> {
                         self.var_table,
                         self.solver_mode,
                         self.timeout_ms,
+                        self.cache,
                     ) == SmtResult::Proved
                     {
                         matched_cond = Some((*cid, false));
@@ -565,7 +726,7 @@ impl<'a> PurifyCtx<'a> {
                     }
                     if cond.len() == 1
                         && rep_cond.len() == 1
-                        && check_guards_equiv_qf_lia(
+                        && check_guards_equiv_qf_lia_cached(
                             &[cond[0].negated()],
                             rep_cond,
                             self.guards,
@@ -573,6 +734,7 @@ impl<'a> PurifyCtx<'a> {
                             self.var_table,
                             self.solver_mode,
                             self.timeout_ms,
+                            self.cache,
                         ) == SmtResult::Proved
                     {
                         matched_cond = Some((*cid, true));
@@ -616,13 +778,14 @@ impl<'a> PurifyCtx<'a> {
                 // Empty `Sum` range (`hi <= lo`) folds to 0.
                 if *kind == ExprReduceKind::Sum
                     && *step > 0
-                    && check_guard_implied_qf_lia(
+                    && check_guard_implied_qf_lia_cached(
                         &[IdxGuard::new(hi.clone(), CmpOp::Le, lo.clone())],
                         self.guards,
                         extra,
                         self.var_table,
                         self.solver_mode,
                         self.timeout_ms,
+                        self.cache,
                     ) == Some(true)
                 {
                     return Ok(RealExpr::Const(ScalarConst::from_int(0)));
@@ -641,15 +804,20 @@ impl<'a> PurifyCtx<'a> {
                     Some(ts) => Some(self.purify(ts, extra)?),
                     None => None,
                 };
-                for rep in &self.dequant_reps {
-                    if rep.format == *format
-                        && rep.codes_buf == *codes_buf
-                        && rep.scales_buf == *scales_buf
-                        && rep.tensor_scale == ts_p
-                        && self.coords_equiv(code_coords, &rep.code_coords, extra)
-                        && self.coords_equiv(scale_coords, &rep.scale_coords, extra)
+                for idx in 0..self.dequant_reps.len() {
+                    if self.dequant_reps[idx].format == *format
+                        && self.dequant_reps[idx].codes_buf == *codes_buf
+                        && self.dequant_reps[idx].scales_buf == *scales_buf
+                        && self.dequant_reps[idx].tensor_scale == ts_p
                     {
-                        return Ok(RealExpr::Atom(rep.atom_id));
+                        let rep_cc = self.dequant_reps[idx].code_coords.clone();
+                        let rep_sc = self.dequant_reps[idx].scale_coords.clone();
+                        let atom_id = self.dequant_reps[idx].atom_id;
+                        if self.coords_equiv(code_coords, &rep_cc, extra)
+                            && self.coords_equiv(scale_coords, &rep_sc, extra)
+                        {
+                            return Ok(RealExpr::Atom(atom_id));
+                        }
                     }
                 }
                 let id = self.fresh_atom();
@@ -734,25 +902,32 @@ impl<'a> PurifyCtx<'a> {
         body: &TensorExpr,
         extra: &[IdxGuard],
     ) -> Result<RealExpr, String> {
-        for rep in &self.binder_reps {
-            if rep.kind != kind || rep.step != step || rep.bound_id != bound_id {
+        for idx in 0..self.binder_reps.len() {
+            if self.binder_reps[idx].kind != kind
+                || self.binder_reps[idx].step != step
+                || self.binder_reps[idx].bound_id != bound_id
+            {
                 continue;
             }
+            let rep_lo = self.binder_reps[idx].lo.clone();
+            let rep_hi = self.binder_reps[idx].hi.clone();
+            let rep_atom_id = self.binder_reps[idx].atom_id;
             if !self.coords_equiv(
                 std::slice::from_ref(lo),
-                std::slice::from_ref(&rep.lo),
+                std::slice::from_ref(&rep_lo),
                 extra,
             ) || !self.coords_equiv(
                 std::slice::from_ref(hi),
-                std::slice::from_ref(&rep.hi),
+                std::slice::from_ref(&rep_hi),
                 extra,
             ) {
                 continue;
             }
-            if rep.body == *body {
-                return Ok(RealExpr::Atom(rep.atom_id));
+            if self.binder_reps[idx].body == *body {
+                return Ok(RealExpr::Atom(rep_atom_id));
             }
             if self.depth < MAX_BINDER_PURIFY_DEPTH {
+                let rep_body = self.binder_reps[idx].body.clone();
                 let mut body_extra = extra.to_vec();
                 body_extra.push(IdxGuard::new(
                     IdxExpr::bound(bound_id),
@@ -766,16 +941,17 @@ impl<'a> PurifyCtx<'a> {
                 ));
                 let sub_verdict = check_equiv_smt_inner(
                     body,
-                    &rep.body,
+                    &rep_body,
                     self.guards,
                     &body_extra,
                     self.var_table,
                     self.solver_mode,
                     self.timeout_ms,
                     self.depth + 1,
+                    self.cache,
                 );
                 if matches!(sub_verdict, EquivVerdict::Proved { .. }) {
-                    return Ok(RealExpr::Atom(rep.atom_id));
+                    return Ok(RealExpr::Atom(rep_atom_id));
                 }
             }
         }
@@ -1258,14 +1434,16 @@ fn fmt_dyadic_real(num: i128, shift: i32) -> String {
 }
 
 /// Runs the two-stage purified `QF_LIA -> QF_UFNRA` dual-SMT equivalence fallback with mandatory
-/// preamble vacuity checking and deterministic concrete `f64` witness validation.
-pub fn check_equiv_smt(
+/// preamble vacuity checking and deterministic concrete `f64` witness validation, sharing `cache`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_equiv_smt_cached(
     actual: &TensorExpr,
     expected: &TensorExpr,
     guards: &[LinearCmp],
     var_table: &VarTable,
     solver_mode: SolverMode,
     timeout_ms: u64,
+    cache: &mut LiaEquivCache,
 ) -> EquivVerdict {
     check_equiv_smt_inner(
         actual,
@@ -1276,6 +1454,30 @@ pub fn check_equiv_smt(
         solver_mode,
         timeout_ms,
         0,
+        cache,
+    )
+}
+
+/// Runs the two-stage purified `QF_LIA -> QF_UFNRA` dual-SMT equivalence fallback with mandatory
+/// preamble vacuity checking and deterministic concrete `f64` witness validation.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn check_equiv_smt(
+    actual: &TensorExpr,
+    expected: &TensorExpr,
+    guards: &[LinearCmp],
+    var_table: &VarTable,
+    solver_mode: SolverMode,
+    timeout_ms: u64,
+) -> EquivVerdict {
+    let mut cache = LiaEquivCache::default();
+    check_equiv_smt_cached(
+        actual,
+        expected,
+        guards,
+        var_table,
+        solver_mode,
+        timeout_ms,
+        &mut cache,
     )
 }
 
@@ -1284,16 +1486,18 @@ pub fn check_equiv_smt(
 ///
 /// Used to certify cancellation-free magnitude non-inflation (`M_ptx <= M_spec`) when
 /// `ToleranceScale::Magnitude` is active and Tier-1 equality does not already match.
-pub fn check_expr_leq_smt(
+#[allow(clippy::too_many_arguments)]
+pub fn check_expr_leq_smt_cached(
     actual: &TensorExpr,
     expected: &TensorExpr,
     guards: &[LinearCmp],
     var_table: &VarTable,
     solver_mode: SolverMode,
     timeout_ms: u64,
+    cache: &mut LiaEquivCache,
 ) -> SmtResult {
     let eff_timeout = timeout_ms.min(EQUIV_SMT_TIMEOUT_CAP_MS);
-    let mut pctx = PurifyCtx::new(guards, var_table, solver_mode, eff_timeout, 0);
+    let mut pctx = PurifyCtx::new(guards, var_table, solver_mode, eff_timeout, 0, cache);
     let actual_r = match pctx.purify(actual, &[]) {
         Ok(r) => r,
         Err(reason) => return SmtResult::Unknown { reason },
@@ -1342,11 +1546,12 @@ fn check_equiv_smt_inner(
     solver_mode: SolverMode,
     timeout_ms: u64,
     depth: usize,
+    cache: &mut LiaEquivCache,
 ) -> EquivVerdict {
     let eff_timeout = timeout_ms.min(EQUIV_SMT_TIMEOUT_CAP_MS);
 
     // Stage 1: Purify coordinates, loads, guards, and reductions via `QF_LIA`.
-    let mut pctx = PurifyCtx::new(guards, var_table, solver_mode, eff_timeout, depth);
+    let mut pctx = PurifyCtx::new(guards, var_table, solver_mode, eff_timeout, depth, cache);
     let actual_r = match pctx.purify(actual, extra_guards) {
         Ok(r) => r,
         Err(reason) => return EquivVerdict::Inconclusive { reason },

@@ -343,7 +343,7 @@ fn bind_const_eq_coord_guards(
         let Some(vi) = vars.get(v) else {
             continue;
         };
-        if !vi.is_coord {
+        if !vi.is_coord() {
             continue;
         }
         let val = if coeff == 1 { -c0 } else { c0 };
@@ -454,75 +454,242 @@ fn emit_lane_and_unused_bindings(
     Some(())
 }
 
+fn extract_const_coord_pins(
+    guards: &[LinearCmp],
+    bound_vars: &BTreeSet<u32>,
+    vars: &VarTable,
+) -> BTreeMap<u32, i64> {
+    let mut pins = BTreeMap::new();
+    for g in guards {
+        let diff = IdxExpr::from_linear(&g.lhs).sub(&IdxExpr::from_linear(&g.rhs));
+        let Some((v, coeff, c0)) = diff.single_var_affine() else {
+            continue;
+        };
+        if (coeff != 1 && coeff != -1) || bound_vars.contains(&v) || pins.contains_key(&v) {
+            continue;
+        }
+        let Some(vi) = vars.get(v) else {
+            continue;
+        };
+        if !vi.is_coord() {
+            continue;
+        }
+        let val = if coeff == 1 { -c0 } else { c0 };
+        match g.op {
+            CmpOp::Eq => {
+                pins.insert(v, val);
+            }
+            CmpOp::Ne => {
+                if let (Some(mn), Some(mx)) = (vi.min_val, vi.max_val)
+                    && mn < mx
+                {
+                    let witness = if val == mn { mn + 1 } else { mn };
+                    pins.insert(v, witness);
+                }
+            }
+            _ => {}
+        }
+    }
+    pins
+}
+
 fn build_tma_constructive_inverse_nd(
     sites: &[(u32, &TmaSiteMeta)],
     cov_names: &[String],
     vars: &VarTable,
     launch: &LaunchBinding,
 ) -> Option<String> {
-    if sites.len() != 1 {
+    if sites.is_empty() {
         return None;
     }
-    let (_, s) = sites[0];
-    let mut out = String::new();
-    let mut bound_vars: BTreeSet<u32> = BTreeSet::new();
     let rank = cov_names.len();
 
-    let axes: Vec<(IdxExpr, i64)> = if let (Some(lr), Some(lc)) = (&s.linear_row, &s.linear_col) {
-        vec![
-            (IdxExpr::from_linear(lr), 1i64),
-            (
-                IdxExpr::from_linear(lc),
-                i64::from(s.linear_width_elems.max(1)),
-            ),
-        ]
-    } else if s.coords.len() == rank && s.box_dims.len() == rank {
-        (0..rank)
-            .map(|d| {
-                let ti = rank - 1 - d;
-                (
-                    IdxExpr::from_linear(&s.coords[ti]),
-                    i64::from(s.box_dims[ti].max(1)),
-                )
-            })
-            .collect()
-    } else {
-        return None;
-    };
-
-    for (d, (ck, box_w)) in axes.iter().enumerate() {
-        let cv = &cov_names[d];
-        if let Some(c) = ck.as_const() {
-            if c != 0 {
+    // Extract `(coord_expr, box_width)` per axis for every TMA store site.
+    let mut site_axes: Vec<Vec<(IdxExpr, i64)>> = Vec::with_capacity(sites.len());
+    for &(_, s) in sites {
+        let axes: Vec<(IdxExpr, i64)> = if let (Some(lr), Some(lc)) = (&s.linear_row, &s.linear_col)
+        {
+            if rank != 2 {
                 return None;
             }
-        } else if let Some((v, coeff, c0)) = ck.single_var_affine()
-            && coeff == *box_w
-            && c0 == 0
-        {
-            if *box_w == 1 {
-                let _ = writeln!(out, "(assert (= v_{v} {cv}))");
-            } else {
-                let rem = format!("rem_tma_{d}");
-                let _ = writeln!(out, "(declare-const {rem} Int)");
-                let _ = writeln!(
-                    out,
-                    "(assert (and (<= 0 {rem}) (< {rem} {})))",
-                    fmt_int(*box_w)
-                );
-                let _ = writeln!(
-                    out,
-                    "(assert (= (+ (* {} v_{v}) {rem}) {cv}))",
-                    fmt_int(*box_w)
-                );
+            vec![
+                (IdxExpr::from_linear(lr), 1i64),
+                (
+                    IdxExpr::from_linear(lc),
+                    i64::from(s.linear_width_elems.max(1)),
+                ),
+            ]
+        } else if s.coords.len() == rank && s.box_dims.len() == rank {
+            (0..rank)
+                .map(|d| {
+                    let ti = rank - 1 - d;
+                    (
+                        IdxExpr::from_linear(&s.coords[ti]),
+                        i64::from(s.box_dims[ti].max(1)),
+                    )
+                })
+                .collect()
+        } else {
+            return None;
+        };
+        site_axes.push(axes);
+    }
+
+    // Check axis compatibility across all sites:
+    // - either all sites have a constant coordinate `off_i >= 0`,
+    // - or all sites share `(v, coeff)` with `0 <= off_i` and `off_i + box_w_i <= coeff`.
+    #[derive(Clone, Copy)]
+    enum AxisSpec {
+        Const,
+        Affine { var: u32, coeff: i64 },
+    }
+    let mut axis_specs: Vec<AxisSpec> = Vec::with_capacity(rank);
+    let mut site_offsets: Vec<Vec<(i64, i64)>> = vec![Vec::with_capacity(rank); sites.len()];
+
+    for d in 0..rank {
+        let (ref ck0, box0) = site_axes[0][d];
+        if let Some(c0) = ck0.as_const() {
+            if c0 < 0 || (sites.len() == 1 && c0 != 0) {
+                return None;
             }
-            bound_vars.insert(v);
+            site_offsets[0].push((c0, box0));
+            for (si, axes) in site_axes.iter().enumerate().skip(1) {
+                let (ref cki, boxi) = axes[d];
+                let ci = cki.as_const()?;
+                if ci < 0 {
+                    return None;
+                }
+                site_offsets[si].push((ci, boxi));
+            }
+            axis_specs.push(AxisSpec::Const);
+        } else if let Some((v0, coeff0, off0)) = ck0.single_var_affine() {
+            if coeff0 <= 0 || off0 < 0 || off0.saturating_add(box0) > coeff0 {
+                return None;
+            }
+            if sites.len() == 1 && (off0 != 0 || coeff0 != box0) {
+                return None;
+            }
+            site_offsets[0].push((off0, box0));
+            for (si, axes) in site_axes.iter().enumerate().skip(1) {
+                let (ref cki, boxi) = axes[d];
+                let (vi, coeffi, offi) = cki.single_var_affine()?;
+                if vi != v0 || coeffi != coeff0 || offi < 0 || offi.saturating_add(boxi) > coeff0 {
+                    return None;
+                }
+                site_offsets[si].push((offi, boxi));
+            }
+            axis_specs.push(AxisSpec::Affine {
+                var: v0,
+                coeff: coeff0,
+            });
         } else {
             return None;
         }
     }
 
-    bind_const_eq_coord_guards(&s.guards, &mut out, &mut bound_vars, vars);
+    let mut out = String::new();
+    let mut bound_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut axis_rem_syms: Vec<Option<String>> = Vec::with_capacity(rank);
+
+    for (d, spec) in axis_specs.iter().enumerate() {
+        let cv = &cov_names[d];
+        match *spec {
+            AxisSpec::Const => {
+                axis_rem_syms.push(None);
+            }
+            AxisSpec::Affine { var, coeff } => {
+                if bound_vars.contains(&var) {
+                    return None;
+                }
+                if coeff == 1 {
+                    let _ = writeln!(out, "(assert (= v_{var} {cv}))");
+                    axis_rem_syms.push(None);
+                } else {
+                    let rem = format!("rem_tma_{d}");
+                    let _ = writeln!(out, "(declare-const {rem} Int)");
+                    let _ = writeln!(
+                        out,
+                        "(assert (and (<= 0 {rem}) (< {rem} {})))",
+                        fmt_int(coeff)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "(assert (= (+ (* {} v_{var}) {rem}) {cv}))",
+                        fmt_int(coeff)
+                    );
+                    axis_rem_syms.push(Some(rem));
+                }
+                bound_vars.insert(var);
+            }
+        }
+    }
+
+    if sites.len() == 1 {
+        bind_const_eq_coord_guards(&sites[0].1.guards, &mut out, &mut bound_vars, vars);
+    } else {
+        let site_pins: Vec<BTreeMap<u32, i64>> = sites
+            .iter()
+            .map(|&(_, s)| extract_const_coord_pins(&s.guards, &bound_vars, vars))
+            .collect();
+        let mut all_pin_vars: BTreeSet<u32> = BTreeSet::new();
+        for pm in &site_pins {
+            all_pin_vars.extend(pm.keys().copied());
+        }
+        // Build per-site remainder range predicate `in_site_i`.
+        let site_preds: Vec<String> = (0..sites.len())
+            .map(|si| {
+                let mut conj = Vec::new();
+                for (d, spec) in axis_specs.iter().enumerate() {
+                    let (off, box_w) = site_offsets[si][d];
+                    let end = off.saturating_add(box_w);
+                    match (*spec, &axis_rem_syms[d]) {
+                        (AxisSpec::Const, _) => {
+                            let cv = &cov_names[d];
+                            conj.push(format!("(<= {} {cv})", fmt_int(off)));
+                            conj.push(format!("(< {cv} {})", fmt_int(end)));
+                        }
+                        (AxisSpec::Affine { coeff, .. }, Some(rem)) => {
+                            if off > 0 || end < coeff {
+                                conj.push(format!("(<= {} {rem})", fmt_int(off)));
+                                conj.push(format!("(< {rem} {})", fmt_int(end)));
+                            }
+                        }
+                        (AxisSpec::Affine { .. }, None) => {}
+                    }
+                }
+                if conj.is_empty() {
+                    "true".to_string()
+                } else if conj.len() == 1 {
+                    conj.remove(0)
+                } else {
+                    format!("(and {})", conj.join(" "))
+                }
+            })
+            .collect();
+
+        for v in all_pin_vars {
+            let default_val = site_pins
+                .iter()
+                .find_map(|pm| pm.get(&v).copied())
+                .unwrap_or(0);
+            let all_same = site_pins
+                .iter()
+                .all(|pm| pm.get(&v).copied().unwrap_or(default_val) == default_val);
+            if all_same {
+                let _ = writeln!(out, "(assert (= v_{v} {}))", fmt_int(default_val));
+            } else {
+                let mut expr = fmt_int(default_val);
+                for si in (0..sites.len()).rev() {
+                    if let Some(&val) = site_pins[si].get(&v) {
+                        expr = format!("(ite {} {} {expr})", site_preds[si], fmt_int(val));
+                    }
+                }
+                let _ = writeln!(out, "(assert (= v_{v} {expr}))");
+            }
+            bound_vars.insert(v);
+        }
+    }
+
     emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
     Some(out)
 }

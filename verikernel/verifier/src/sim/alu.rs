@@ -1056,6 +1056,31 @@ pub(super) fn try_execute_alu(
             }
         }
         "prmt" => execute_prmt(inst, t, ctx)?,
+        "shf" => execute_shf(inst, t, ctx)?,
+        "set" => execute_set(inst, t, ctx)?,
+        "slct" => execute_slct(inst, t, ctx)?,
+        "addc" | "subc" => {
+            let dst = req_reg(inst, 0)?.to_string();
+            let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)?;
+            let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)?;
+            let is_64 = inst.has_modifier("u64") || inst.has_modifier("s64");
+            let res = if is_64 {
+                if inst.opcode == "addc" {
+                    a.wrapping_add(b)
+                } else {
+                    a.wrapping_sub(b)
+                }
+            } else {
+                let r32 = if inst.opcode == "addc" {
+                    (a as u32).wrapping_add(b as u32)
+                } else {
+                    (a as u32).wrapping_sub(b as u32)
+                };
+                u64::from(r32)
+            };
+            t.set_u64(&dst, res);
+        }
+        "dp4a" => execute_dp4a(inst, t, ctx)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -1312,10 +1337,158 @@ fn execute_prmt(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<(
     ];
     let mut out = 0u32;
     for i in 0..4 {
-        let s = ((sel >> (4 * i)) & 0x7) as usize;
-        out |= u32::from(src_bytes[s]) << (8 * i);
+        let nib = ((sel >> (4 * i)) & 0xf) as usize;
+        let byte = if nib < 8 {
+            src_bytes[nib]
+        } else if (src_bytes[nib & 7] & 0x80) != 0 {
+            0xff
+        } else {
+            0x00
+        };
+        out |= u32::from(byte) << (8 * i);
     }
     t.set_u64(&dst, u64::from(out));
+    Ok(())
+}
+
+fn execute_shf(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<(), SimError> {
+    let dst = req_reg(inst, 0)?.to_string();
+    let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as u32;
+    let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? as u32;
+    let c = ctx.eval_u64(req_op(inst, 3)?, t, inst.line)? as u32;
+    let shift = if inst.has_modifier("wrap") {
+        c & 31
+    } else {
+        c.min(32)
+    };
+    let pair: u64 = (u64::from(b) << 32) | u64::from(a);
+    let out = if inst.has_modifier("l") {
+        ((pair << shift) >> 32) as u32
+    } else {
+        (pair >> shift) as u32
+    };
+    t.set_u64(&dst, u64::from(out));
+    Ok(())
+}
+
+fn execute_set(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<(), SimError> {
+    let dst = req_reg(inst, 0)?.to_string();
+    let cmp = inst.modifiers.first().map(String::as_str).unwrap_or("eq");
+    let src_ty = inst.modifiers.last().map(String::as_str).unwrap_or("u32");
+    let dst_ty = if inst.modifiers.len() >= 2 {
+        inst.modifiers[inst.modifiers.len() - 2].as_str()
+    } else {
+        "u32"
+    };
+    let cond = match src_ty {
+        "f32" => {
+            let ftz = inst.has_modifier("ftz");
+            let a = flush_f32_ftz(ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?, ftz);
+            let b = flush_f32_ftz(ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?, ftz);
+            let nan = a.is_nan() || b.is_nan();
+            match cmp {
+                "eq" => !nan && a == b,
+                "ne" => !nan && a != b,
+                "lt" => !nan && a < b,
+                "le" => !nan && a <= b,
+                "gt" => !nan && a > b,
+                "ge" => !nan && a >= b,
+                "equ" => nan || a == b,
+                "neu" => nan || a != b,
+                "ltu" => nan || a < b,
+                "leu" => nan || a <= b,
+                "gtu" => nan || a > b,
+                "geu" => nan || a >= b,
+                _ => false,
+            }
+        }
+        "s16" | "s32" | "s64" => {
+            let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)?;
+            let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)?;
+            let (sa, sb) = match src_ty {
+                "s16" => (i64::from(a as i16), i64::from(b as i16)),
+                "s32" => (i64::from(a as i32), i64::from(b as i32)),
+                _ => (a as i64, b as i64),
+            };
+            match cmp {
+                "eq" => sa == sb,
+                "ne" => sa != sb,
+                "lt" => sa < sb,
+                "le" => sa <= sb,
+                "gt" => sa > sb,
+                "ge" => sa >= sb,
+                _ => false,
+            }
+        }
+        _ => {
+            let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)?;
+            let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)?;
+            let (ua, ub) = match src_ty {
+                "u16" | "b16" => (u64::from(a as u16), u64::from(b as u16)),
+                "u32" | "b32" => (u64::from(a as u32), u64::from(b as u32)),
+                _ => (a, b),
+            };
+            match cmp {
+                "eq" => ua == ub,
+                "ne" => ua != ub,
+                "lt" | "lo" => ua < ub,
+                "le" | "ls" => ua <= ub,
+                "gt" | "hi" => ua > ub,
+                "ge" | "hs" => ua >= ub,
+                _ => false,
+            }
+        }
+    };
+    let out_bits: u64 = if dst_ty == "f32" {
+        u64::from(if cond { 1.0f32.to_bits() } else { 0u32 })
+    } else if cond {
+        0xffff_ffffu64
+    } else {
+        0u64
+    };
+    t.set_u64(&dst, out_bits);
+    Ok(())
+}
+
+fn execute_slct(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<(), SimError> {
+    let dst = req_reg(inst, 0)?.to_string();
+    let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)?;
+    let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)?;
+    let choose_a = if inst.modifiers.last().map(String::as_str) == Some("f32") {
+        let c = ctx.eval_f32(req_op(inst, 3)?, t, inst.line)?;
+        c >= 0.0
+    } else {
+        let c = ctx.eval_u64(req_op(inst, 3)?, t, inst.line)? as i32;
+        c >= 0
+    };
+    t.set_u64(&dst, if choose_a { a } else { b });
+    Ok(())
+}
+
+fn execute_dp4a(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<(), SimError> {
+    let dst = req_reg(inst, 0)?.to_string();
+    let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as u32;
+    let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? as u32;
+    let c = ctx.eval_u64(req_op(inst, 3)?, t, inst.line)? as u32;
+    let a_signed = inst.modifiers.first().map(String::as_str) == Some("s32");
+    let b_signed = inst.modifiers.get(1).map(String::as_str) == Some("s32");
+    let mut acc = c as i32;
+    for i in 0..4 {
+        let ba = ((a >> (8 * i)) & 0xff) as u8;
+        let bb = ((b >> (8 * i)) & 0xff) as u8;
+        let va = if a_signed {
+            i32::from(ba as i8)
+        } else {
+            i32::from(ba)
+        };
+        let vb = if b_signed {
+            i32::from(bb as i8)
+        } else {
+            i32::from(bb)
+        };
+        acc = acc.wrapping_add(va.wrapping_mul(vb));
+    }
+    t.set_u64(&dst, u64::from(acc as u32));
     Ok(())
 }
 
@@ -1485,8 +1658,10 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
     }
     let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)?;
     let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)?;
+    let is_16 = inst.has_modifier("u16") || inst.has_modifier("s16") || inst.has_modifier("b16");
     let is_64 = inst.has_modifier("u64") || inst.has_modifier("s64") || inst.has_modifier("b64");
-    let is_signed = inst.has_modifier("s32") || inst.has_modifier("s64");
+    let is_signed =
+        inst.has_modifier("s16") || inst.has_modifier("s32") || inst.has_modifier("s64");
     let res = if inst.opcode == "mul" && inst.has_modifier("hi") {
         if is_64 {
             if is_signed {
@@ -1500,11 +1675,70 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
             u64::from(((u64::from(a as u32) * u64::from(b as u32)) >> 32) as u32)
         }
     } else if inst.opcode == "mul" && inst.has_modifier("wide") {
-        if is_signed {
+        if is_16 {
+            if is_signed {
+                u64::from((i32::from(a as i16) * i32::from(b as i16)) as u32)
+            } else {
+                u64::from(u32::from(a as u16) * u32::from(b as u16))
+            }
+        } else if is_signed {
             (i64::from(a as i32) * i64::from(b as i32)) as u64
         } else {
             u64::from(a as u32) * u64::from(b as u32)
         }
+    } else if is_16 {
+        let a16 = a as u16;
+        let b16 = b as u16;
+        let r16 = match inst.opcode.as_str() {
+            "add" => a16.wrapping_add(b16),
+            "sub" => a16.wrapping_sub(b16),
+            "mul" => a16.wrapping_mul(b16),
+            "div" => {
+                if b16 == 0 {
+                    0
+                } else if is_signed {
+                    (a16 as i16).wrapping_div(b16 as i16) as u16
+                } else {
+                    a16 / b16
+                }
+            }
+            "rem" => {
+                if b16 == 0 {
+                    0
+                } else if is_signed {
+                    (a16 as i16).wrapping_rem(b16 as i16) as u16
+                } else {
+                    a16 % b16
+                }
+            }
+            "and" => a16 & b16,
+            "or" => a16 | b16,
+            "xor" => a16 ^ b16,
+            "shl" => a16.wrapping_shl(b as u32),
+            "shr" => {
+                if is_signed {
+                    (a16 as i16).wrapping_shr(b as u32) as u16
+                } else {
+                    a16.wrapping_shr(b as u32)
+                }
+            }
+            "min" => {
+                if is_signed {
+                    (a16 as i16).min(b16 as i16) as u16
+                } else {
+                    a16.min(b16)
+                }
+            }
+            "max" => {
+                if is_signed {
+                    (a16 as i16).max(b16 as i16) as u16
+                } else {
+                    a16.max(b16)
+                }
+            }
+            _ => 0,
+        };
+        u64::from(r16)
     } else if is_64 {
         match inst.opcode.as_str() {
             "add" => a.wrapping_add(b),
@@ -1745,12 +1979,17 @@ fn execute_setp(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<(
     } else {
         let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)?;
         let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)?;
+        let is_16 =
+            inst.has_modifier("u16") || inst.has_modifier("s16") || inst.has_modifier("b16");
         let is_64 =
             inst.has_modifier("u64") || inst.has_modifier("s64") || inst.has_modifier("b64");
-        let is_signed = inst.has_modifier("s32") || inst.has_modifier("s64");
+        let is_signed =
+            inst.has_modifier("s16") || inst.has_modifier("s32") || inst.has_modifier("s64");
         if is_signed {
             let (sa, sb) = if is_64 {
                 (a as i64, b as i64)
+            } else if is_16 {
+                (i64::from(a as i16), i64::from(b as i16))
             } else {
                 (i64::from(a as i32), i64::from(b as i32))
             };
@@ -1766,6 +2005,8 @@ fn execute_setp(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<(
         } else {
             let (ua, ub) = if is_64 {
                 (a, b)
+            } else if is_16 {
+                (u64::from(a as u16), u64::from(b as u16))
             } else {
                 (u64::from(a as u32), u64::from(b as u32))
             };
@@ -1916,6 +2157,22 @@ fn execute_cvt(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<()
     } else if full.contains("f32.f16") {
         let f = flush_f32_ftz(f16_to_f32((src_u & 0xffff) as u16), ftz);
         t.set_f32(&dst, apply_sat_f32(f, sat));
+    } else if full.contains("f32.u16") {
+        let d = Dy::normalize(i128::from((src_u & 0xffff) as u16), 0);
+        let f = f32::from_bits(round_dy_to_f32_signed(d, false, mode, ftz));
+        t.set_f32(&dst, apply_sat_f32(f, sat));
+    } else if full.contains("f32.s16") {
+        let d = Dy::normalize(i128::from((src_u & 0xffff) as i16), 0);
+        let f = f32::from_bits(round_dy_to_f32_signed(d, false, mode, ftz));
+        t.set_f32(&dst, apply_sat_f32(f, sat));
+    } else if full.contains("f32.u8") {
+        let d = Dy::normalize(i128::from((src_u & 0xff) as u8), 0);
+        let f = f32::from_bits(round_dy_to_f32_signed(d, false, mode, ftz));
+        t.set_f32(&dst, apply_sat_f32(f, sat));
+    } else if full.contains("f32.s8") {
+        let d = Dy::normalize(i128::from((src_u & 0xff) as i8), 0);
+        let f = f32::from_bits(round_dy_to_f32_signed(d, false, mode, ftz));
+        t.set_f32(&dst, apply_sat_f32(f, sat));
     } else if full.contains("f32.u32") {
         let d = Dy::normalize(i128::from(src_u as u32), 0);
         let f = f32::from_bits(round_dy_to_f32_signed(d, false, mode, ftz));
@@ -1976,14 +2233,27 @@ fn execute_cvt(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<()
         || full.contains("s32.u32")
     {
         t.set_u64(&dst, u64::from(src_u as u32));
-    } else if full.contains("u8.u32") || full.contains("u32.u8") || full.contains("u16.u8") {
+    } else if full.contains("u8.u32")
+        || full.contains("u32.u8")
+        || full.contains("u16.u8")
+        || full.contains("u64.u8")
+    {
         t.set_u64(&dst, src_u & 0xff);
+    } else if full.contains("s16.s8") {
+        t.set_u64(&dst, u64::from(i16::from(src_u as i8) as u16));
     } else if full.contains("s32.s8") {
         t.set_u64(&dst, u64::from(i32::from(src_u as i8) as u32));
-    } else if full.contains("u16.u32") || full.contains("u32.u16") {
+    } else if full.contains("u16.u32")
+        || full.contains("u32.u16")
+        || full.contains("u64.u16")
+        || full.contains("u16.s16")
+        || full.contains("s16.u16")
+    {
         t.set_u64(&dst, src_u & 0xffff);
     } else if full.contains("s32.s16") {
         t.set_u64(&dst, u64::from(i32::from(src_u as i16) as u32));
+    } else if full.contains("s64.s16") {
+        t.set_u64(&dst, i64::from(src_u as i16) as u64);
     } else {
         return Err(SimError {
             line: inst.line,

@@ -134,29 +134,38 @@ impl Default for VerifyConfig {
 
 impl VerifyConfig {
     pub fn all_domains(solver_mode: SolverMode) -> Self {
-        Self {
+        Self::with_domains(
             solver_mode,
-            timeout_ms: 5_000,
-            required_domains: BTreeSet::from([
+            [
                 Domain::Contract,
                 Domain::Memory,
                 Domain::Sync,
                 Domain::Functional,
                 Domain::Numerics,
-            ]),
-        }
+            ],
+        )
     }
 
     pub fn safety_only(solver_mode: SolverMode) -> Self {
-        Self {
+        Self::with_domains(
             solver_mode,
-            timeout_ms: 5_000,
-            required_domains: BTreeSet::from([
+            [
                 Domain::Contract,
                 Domain::Memory,
                 Domain::Sync,
                 Domain::Numerics,
-            ]),
+            ],
+        )
+    }
+
+    pub fn with_domains(
+        solver_mode: SolverMode,
+        domains: impl IntoIterator<Item = Domain>,
+    ) -> Self {
+        Self {
+            solver_mode,
+            timeout_ms: 5_000,
+            required_domains: domains.into_iter().collect(),
         }
     }
 }
@@ -635,6 +644,9 @@ fn describe_violation(kind: ViolationKind) -> String {
         }
         ViolationKind::MbarrierUnbalancedOnExit => {
             "kernel exits with unwaited mbarrier transaction bytes"
+        }
+        ViolationKind::MbarrierArriveBeforeWgmmaWait => {
+            "mbarrier.arrive executed inside a warpgroup role before draining in-flight wgmma shared-memory reads"
         }
         ViolationKind::SharedMemoryUninitializedRead => {
             "shared-memory region read before must-initialization on all reaching control-flow paths"

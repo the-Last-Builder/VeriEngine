@@ -180,7 +180,7 @@ fn eval_wgmma_ab_intervals(
     } else {
         let rid = site.a_region_id?;
         let off = site.a_byte_offset.as_ref()?;
-        let span = smem_span_from_offset(off, site.a_sbo_bytes.max(32));
+        let span = smem_span_from_offset(off, site.a_sbo_bytes.max(32), &ctx.lowered.var_table);
         let (dt, est) = st
             .smem
             .read_verified(rid, span, ctx.verified_smem_regions)?;
@@ -189,7 +189,11 @@ fn eval_wgmma_ab_intervals(
         }
         est
     };
-    let b_span = smem_span_from_offset(&site.b_byte_offset, site.b_sbo_bytes.max(32));
+    let b_span = smem_span_from_offset(
+        &site.b_byte_offset,
+        site.b_sbo_bytes.max(32),
+        &ctx.lowered.var_table,
+    );
     let (b_dt, b_est) =
         st.smem
             .read_verified(site.b_region_id, b_span, ctx.verified_smem_regions)?;

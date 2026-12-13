@@ -206,8 +206,11 @@ pub enum AddrWidth {
 pub enum ParityMode {
     /// Static phase parity literal (`0` or `1`).
     Fixed(u8),
-    /// Loop-carried parity bit initialized to `0` and toggled (`^= 1`) once per iteration.
+    /// Loop-carried parity bit initialized to `0` and toggled (`^= 1`) once per iteration or ring wrap.
     Toggle,
+    /// Loop-carried inverted parity bit initialized to `1` (`1 - p`) and toggled (`^= 1`) once per
+    /// iteration or ring wrap (for reverse-pressure `empty_mb` rings ready on initial phase `0`).
+    ToggleInverted,
 }
 
 /// Canonical natural loop evaluation shape.
@@ -1419,8 +1422,22 @@ pub struct SharedWriteSpec {
     pub dest_rank: Option<LinearExpr>,
 }
 
+pub open spec fn shared_write_spec_eq(a: SharedWriteSpec, b: SharedWriteSpec) -> bool {
+    a.site_id == b.site_id && linear_expr_eq(a.byte_offset, b.byte_offset) && a.width_bytes
+        == b.width_bytes && a.swizzle == b.swizzle && opt_linear_expr_eq(
+        a.swizzle_row,
+        b.swizzle_row,
+    ) && guards_eq(a.guards@, b.guards@) && a.is_cluster == b.is_cluster && opt_linear_expr_eq(
+        a.dest_rank,
+        b.dest_rank,
+    )
+}
+
 impl SharedWriteSpec {
-    pub fn duplicate(&self) -> (res: Self) {
+    pub fn duplicate(&self) -> (res: Self)
+        ensures
+            shared_write_spec_eq(res, *self),
+    {
         SharedWriteSpec {
             site_id: self.site_id,
             byte_offset: self.byte_offset.duplicate(),
@@ -1507,6 +1524,7 @@ pub enum ViolationKind {
     MbarrierTxBytesMismatch,
     MbarrierParityMismatch,
     MbarrierUnbalancedOnExit,
+    MbarrierArriveBeforeWgmmaWait,
     SharedMemoryUninitializedRead,
     LoopStateNotInductive,
     LoopTerminationUnproved,

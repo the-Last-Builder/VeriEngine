@@ -814,6 +814,7 @@ impl<'a> LowerCtx<'a> {
                 CacheHint::None
             };
             let addr_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+            let linear_elem_offset = self.extract_linear_elem_offset(addr_sym.as_ref());
             let addr_uniform = sym_scope_opt(addr_sym.as_ref()) == VarScope::CtaUniform;
             let addr_is_resolved_ptr = matches!(
                 addr_sym.as_ref(),
@@ -841,6 +842,7 @@ impl<'a> LowerCtx<'a> {
                     row: row.duplicate(),
                     col: col.duplicate(),
                     coords,
+                    linear_elem_offset,
                     width_elems,
                     width_bytes,
                     guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
@@ -1081,6 +1083,7 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
             let addr_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
+            let linear_elem_offset = self.extract_linear_elem_offset(addr_sym.as_ref());
             let (buf_id, row, col, coords, width_elems, addr_width, slot_expr) =
                 self.decompose_global_ptr(addr_sym, width_bytes);
             let core_coords: Vec<LinearExpr> =
@@ -1098,6 +1101,7 @@ impl<'a> LowerCtx<'a> {
                     row: row.duplicate(),
                     col: col.duplicate(),
                     coords,
+                    linear_elem_offset,
                     width_elems,
                     width_bytes,
                     guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
@@ -1954,6 +1958,61 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    fn extract_linear_elem_offset(&self, sym: Option<&SymVal>) -> Option<LinearExpr> {
+        let Some(SymVal::GlobalPtr {
+            buf_id,
+            byte_offset,
+            row_col,
+            nd_coords,
+            ..
+        }) = sym
+        else {
+            return None;
+        };
+        let meta = self.buffers_by_id.get(buf_id)?;
+        let elem_b = i64::from(meta.elem_bytes.max(1));
+        if let Some(bo) = byte_offset
+            && let Some(eo) = expr_div_exact(bo, elem_b)
+        {
+            return Some(eo);
+        }
+        if let Some(cs) = nd_coords
+            && cs.len() == meta.nd_dims.len()
+            && !cs.is_empty()
+        {
+            let mut stride = 1i64;
+            let mut acc = expr_const(0);
+            let mut ok = true;
+            for d in (0..cs.len()).rev() {
+                acc = expr_add(&acc, &expr_scale(&cs[d], stride));
+                if d > 0 {
+                    if let Some(dim_v) = expr_as_const(&meta.nd_dims[d])
+                        && let Some(next_s) = stride.checked_mul(dim_v)
+                    {
+                        stride = next_s;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Some(acc);
+            }
+        }
+        if let Some((r, c)) = row_col {
+            if meta.nd_dims.len() == 1 {
+                return Some(c.duplicate());
+            }
+            if let Some(dim_c) = meta.dim_cols_const
+                && dim_c > 0
+            {
+                return Some(expr_add(&expr_scale(r, dim_c), c));
+            }
+        }
+        None
+    }
+
     #[allow(clippy::type_complexity)]
     fn decompose_global_ptr(
         &mut self,
@@ -2001,6 +2060,31 @@ impl<'a> LowerCtx<'a> {
                 let is_nd_gt2 = meta.is_nd_gt2;
                 let null_prot = meta.null_slot_protected;
                 let rank = meta.nd_dims.len();
+                let row_stride_bytes = dim_c_opt.unwrap_or(0).saturating_mul(i64::from(elem_b));
+                let byte_offset = if rank >= 2 && row_stride_bytes > i64::from(elem_b) {
+                    byte_offset.map(|bo| {
+                        self.var_table
+                            .expand_flattened_loop_ivs(&bo, row_stride_bytes)
+                    })
+                } else {
+                    byte_offset
+                };
+                let row_col = if rank >= 2
+                    && let Some(dim_c) = dim_c_opt
+                    && dim_c > 1
+                {
+                    row_col.map(|(r, c)| {
+                        let exp_c = self.var_table.expand_flattened_loop_ivs(&c, dim_c);
+                        if exp_c == c {
+                            (r, c)
+                        } else {
+                            let (dq, rem_c) = split_by_constant_stride(&exp_c, dim_c);
+                            (expr_add(&r, &dq), rem_c)
+                        }
+                    })
+                } else {
+                    row_col
+                };
 
                 if let Some(cs) = nd_coords
                     && cs.len() == rank
@@ -2054,8 +2138,14 @@ impl<'a> LowerCtx<'a> {
                         }
                     };
 
-                // Helper to split a linear element offset across constant inner dims for N-D `coords`.
-                let split_nd_from_elem = |eo: &LinearExpr| -> Option<Vec<LinearExpr>> {
+                // Helper to split a linear element offset across constant inner dims for N-D `coords`,
+                // invoking Euclidean `div_mod_const` only when the remainder is non-negative and not
+                // already bounded below the stride `d`.
+                let nd_dims_const: Vec<Option<i64>> =
+                    meta.nd_dims.iter().map(expr_as_const).collect();
+                let split_nd_from_elem = |vt: &mut crate::ptx::sym::VarTable,
+                                          eo: &LinearExpr|
+                 -> Option<Vec<LinearExpr>> {
                     if rank < 3 {
                         return None;
                     }
@@ -2064,12 +2154,19 @@ impl<'a> LowerCtx<'a> {
                     }
                     let mut rem = eo.duplicate();
                     let mut rev = Vec::with_capacity(rank);
-                    for dim_e in meta.nd_dims[1..].iter().rev() {
-                        let d = expr_as_const(dim_e)?;
+                    for &dim_opt in nd_dims_const[1..].iter().rev() {
+                        let d = dim_opt?;
                         if d <= 0 {
                             return None;
                         }
-                        let (q, r) = split_by_constant_stride(&rem, d);
+                        let (mut q, mut r) = split_by_constant_stride(&rem, d);
+                        if vt.expr_is_provably_nonneg(&r)
+                            && vt.expr_max_val(&r).is_none_or(|mx| mx >= d)
+                            && let Some((dq, dr)) = vt.div_mod_const(&r, d)
+                        {
+                            q = expr_add(&q, &dq);
+                            r = dr;
+                        }
                         rev.push(r);
                         rem = q;
                     }
@@ -2079,30 +2176,39 @@ impl<'a> LowerCtx<'a> {
                 };
 
                 // Helper to split a 2D `(row, col)` pair across constant middle dims for rank >= 3.
-                let split_nd_from_row_col =
-                    |r: &LinearExpr, c: &LinearExpr| -> Option<Vec<LinearExpr>> {
-                        if rank < 3 {
+                let split_nd_from_row_col = |vt: &mut crate::ptx::sym::VarTable,
+                                             r: &LinearExpr,
+                                             c: &LinearExpr|
+                 -> Option<Vec<LinearExpr>> {
+                    if rank < 3 {
+                        return None;
+                    }
+                    if expr_as_const(r) == Some(0) && expr_as_const(c) == Some(0) {
+                        return Some((0..rank).map(|_| expr_const(0)).collect());
+                    }
+                    let mut rem = r.duplicate();
+                    let mut rev = Vec::with_capacity(rank);
+                    rev.push(c.duplicate());
+                    for &dim_opt in nd_dims_const[1..rank - 1].iter().rev() {
+                        let d = dim_opt?;
+                        if d <= 0 {
                             return None;
                         }
-                        if expr_as_const(r) == Some(0) && expr_as_const(c) == Some(0) {
-                            return Some((0..rank).map(|_| expr_const(0)).collect());
+                        let (mut q, mut rem_d) = split_by_constant_stride(&rem, d);
+                        if vt.expr_is_provably_nonneg(&rem_d)
+                            && vt.expr_max_val(&rem_d).is_none_or(|mx| mx >= d)
+                            && let Some((dq, dr)) = vt.div_mod_const(&rem_d, d)
+                        {
+                            q = expr_add(&q, &dq);
+                            rem_d = dr;
                         }
-                        let mut rem = r.duplicate();
-                        let mut rev = Vec::with_capacity(rank);
-                        rev.push(c.duplicate());
-                        for dim_e in meta.nd_dims[1..rank - 1].iter().rev() {
-                            let d = expr_as_const(dim_e)?;
-                            if d <= 0 {
-                                return None;
-                            }
-                            let (q, rem_d) = split_by_constant_stride(&rem, d);
-                            rev.push(rem_d);
-                            rem = q;
-                        }
-                        rev.push(rem);
-                        rev.reverse();
-                        Some(rev)
-                    };
+                        rev.push(rem_d);
+                        rem = q;
+                    }
+                    rev.push(rem);
+                    rev.reverse();
+                    Some(rev)
+                };
 
                 let elem_off_opt = byte_offset
                     .as_ref()
@@ -2139,9 +2245,14 @@ impl<'a> LowerCtx<'a> {
                             slot,
                         );
                     }
-                    let unk =
-                        self.var_table
-                            .fresh("unk_col", VarUniformity::Thread, None, None, None);
+                    let unk = self.var_table.fresh_with_kind(
+                        "unk_col",
+                        crate::ptx::sym::VarKind::Unknown,
+                        VarUniformity::Thread,
+                        None,
+                        None,
+                        None,
+                    );
                     let unk_e = expr_var(unk, VarScope::ThreadLocal);
                     return (
                         buf_id,
@@ -2167,12 +2278,15 @@ impl<'a> LowerCtx<'a> {
                             elem_off_opt
                                 .as_ref()
                                 .or(Some(&c))
-                                .and_then(split_nd_from_elem)
-                                .or_else(|| split_nd_from_row_col(&folded_r, &folded_c))
+                                .and_then(|eo| split_nd_from_elem(&mut self.var_table, eo))
+                                .or_else(|| {
+                                    split_nd_from_row_col(&mut self.var_table, &folded_r, &folded_c)
+                                })
                         };
                         let coords = coords_opt.unwrap_or_else(|| {
-                            let unk = self.var_table.fresh(
+                            let unk = self.var_table.fresh_with_kind(
                                 "unk_col",
+                                crate::ptx::sym::VarKind::Unknown,
                                 VarUniformity::Thread,
                                 None,
                                 None,
@@ -2196,12 +2310,13 @@ impl<'a> LowerCtx<'a> {
                     } else {
                         elem_off_opt
                             .as_ref()
-                            .and_then(split_nd_from_elem)
-                            .or_else(|| split_nd_from_row_col(&r, &c))
+                            .and_then(|eo| split_nd_from_elem(&mut self.var_table, eo))
+                            .or_else(|| split_nd_from_row_col(&mut self.var_table, &r, &c))
                     };
                     let coords = coords_opt.unwrap_or_else(|| {
-                        let unk = self.var_table.fresh(
+                        let unk = self.var_table.fresh_with_kind(
                             "unk_col",
+                            crate::ptx::sym::VarKind::Unknown,
                             VarUniformity::Thread,
                             None,
                             None,
@@ -2221,11 +2336,13 @@ impl<'a> LowerCtx<'a> {
                         let coords_opt = if rank == 2 {
                             Some(vec![r.duplicate(), c.duplicate()])
                         } else {
-                            split_nd_from_elem(&elem_off).or_else(|| split_nd_from_row_col(&r, &c))
+                            split_nd_from_elem(&mut self.var_table, &elem_off)
+                                .or_else(|| split_nd_from_row_col(&mut self.var_table, &r, &c))
                         };
                         let coords = coords_opt.unwrap_or_else(|| {
-                            let unk = self.var_table.fresh(
+                            let unk = self.var_table.fresh_with_kind(
                                 "unk_col",
+                                crate::ptx::sym::VarKind::Unknown,
                                 VarUniformity::Thread,
                                 None,
                                 None,
@@ -2240,12 +2357,13 @@ impl<'a> LowerCtx<'a> {
                     let coords_opt = if rank == 2 {
                         Some(vec![r.duplicate(), elem_off.duplicate()])
                     } else {
-                        split_nd_from_elem(&elem_off)
-                            .or_else(|| split_nd_from_row_col(&r, &elem_off))
+                        split_nd_from_elem(&mut self.var_table, &elem_off)
+                            .or_else(|| split_nd_from_row_col(&mut self.var_table, &r, &elem_off))
                     };
                     let coords = coords_opt.unwrap_or_else(|| {
-                        let unk = self.var_table.fresh(
+                        let unk = self.var_table.fresh_with_kind(
                             "unk_col",
+                            crate::ptx::sym::VarKind::Unknown,
                             VarUniformity::Thread,
                             None,
                             None,
@@ -2257,9 +2375,14 @@ impl<'a> LowerCtx<'a> {
                 }
 
                 // Unresolved offset: fail closed via unconstrained fresh col variable (and `None` slot).
-                let unk = self
-                    .var_table
-                    .fresh("unk_col", VarUniformity::Thread, None, None, None);
+                let unk = self.var_table.fresh_with_kind(
+                    "unk_col",
+                    crate::ptx::sym::VarKind::Unknown,
+                    VarUniformity::Thread,
+                    None,
+                    None,
+                    None,
+                );
                 let unk_e = expr_var(unk, VarScope::ThreadLocal);
                 let coords = make_unk_coords(rank, &unk_e);
                 (

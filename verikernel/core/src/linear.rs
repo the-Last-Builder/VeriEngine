@@ -49,7 +49,7 @@ fn combine_var_scope(a: VarScope, b: VarScope) -> (res: VarScope)
     }
 }
 
-proof fn lemma_eval_linear_terms_push(
+pub(crate) proof fn lemma_eval_linear_terms_push(
     terms: Seq<LinearTerm>,
     t: LinearTerm,
     env: spec_fn(u32) -> int,
@@ -684,7 +684,7 @@ pub fn expr_scale_checked(e: &LinearExpr, factor: i64) -> (res: Option<LinearExp
 }
 
 /// Checked exact division of `x` by `divisor != 0` (`q * divisor == x`).
-fn checked_exact_div_i64(x: i64, divisor: i64) -> (res: Option<i64>)
+pub(crate) fn checked_exact_div_i64(x: i64, divisor: i64) -> (res: Option<i64>)
     ensures
         match res {
             Some(q) => divisor != 0 && (q as int) * (divisor as int) == (x as int),

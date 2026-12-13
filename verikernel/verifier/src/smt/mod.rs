@@ -13,16 +13,18 @@
 mod obligations;
 mod shared_init;
 
-use crate::ptx::{VarTable, VarUniformity};
-use obligations::{emit_obligation_assertions, needs_qf_nia};
+use crate::ptx::{VarKind, VarTable, VarUniformity};
+use obligations::{emit_array_read_axioms, emit_obligation_assertions, needs_qf_nia};
 use shared_init::{all_writers_local_cta, discharge_shared_read_init_exact_lia};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use verikernel_core::fast_prove::{fast_is_proved, fast_prune_shared_writers};
 use verikernel_core::ir::{
     ArithObligation, CmpOp, LinearCmp, LinearExpr, LinearTerm, SwizzleKind, VarScope,
 };
+use verikernel_core::linear::VarIntervalBound;
 
 /// SMT solver backend selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,9 +59,70 @@ pub(crate) struct ObligationContext<'a> {
     pub(crate) timeout_ms: u64,
 }
 
-/// Discharges a batch of certified `ArithObligation`s using incremental `(push 1)/(pop 1)`
-/// sessions (one solver process per backend per logic partition), with a mandatory preamble
-/// satisfiability check preceding every batch.
+/// Precomputed cloned-variable closures shared across an incremental batch so `_t2`, `_c2`, and
+/// `_g2` declarations and axioms are emitted once in the preamble rather than per `(push 1)`.
+pub(super) struct ClonedVarSets {
+    pub(super) t2: BTreeSet<u32>,
+    pub(super) c2: Option<BTreeSet<u32>>,
+    pub(super) g2: Option<BTreeSet<u32>>,
+}
+
+impl ClonedVarSets {
+    fn new(vars: &VarTable, include_c2: bool, include_g2: bool) -> Self {
+        let t2 = vars.clone_closure(var_seed_at_or_above(vars, VarUniformity::Thread, false));
+        let c2 = include_c2
+            .then(|| vars.clone_closure(var_seed_at_or_above(vars, VarUniformity::Cta, false)));
+        let g2 = include_g2
+            .then(|| vars.clone_closure(var_seed_at_or_above(vars, VarUniformity::Cluster, false)));
+        Self { t2, c2, g2 }
+    }
+}
+
+/// Runs `f` across `solvers`, executing `Z3` and `CVC5` concurrently in `Dual` mode while
+/// preserving deterministic slice order in the returned vector.
+fn run_solvers_parallel<T: Send>(
+    solvers: &[&'static str],
+    f: impl Fn(&'static str) -> Result<T, String> + Sync,
+) -> Vec<(&'static str, Result<T, String>)> {
+    if solvers.len() <= 1 {
+        return solvers.iter().map(|&s| (s, f(s))).collect();
+    }
+    let f_ref = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = solvers
+            .iter()
+            .map(|&s| (s, scope.spawn(move || f_ref(s))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|(s, h)| {
+                let res = h
+                    .join()
+                    .unwrap_or_else(|_| Err(format!("solver thread `{s}` panicked")));
+                (s, res)
+            })
+            .collect()
+    })
+}
+
+fn collect_unconditional_var_bounds(vars: &VarTable) -> Vec<VarIntervalBound> {
+    let mut out = Vec::new();
+    for v in vars.all() {
+        if let (Some(lo), Some(hi)) = (v.min_val, v.max_val) {
+            out.push(VarIntervalBound {
+                var_id: v.id,
+                scope: v.scope(),
+                lo,
+                hi,
+            });
+        }
+    }
+    out
+}
+
+/// Discharges a batch of certified `ArithObligation`s using the zero-TCB verified pre-discharger
+/// followed by deduplicated, preamble-hoisted incremental `(push 1)/(pop 1)` dual-SMT sessions,
+/// with a mandatory preamble satisfiability check preceding every `Proved` verdict.
 pub(crate) fn discharge_obligations(
     obligations: &[ArithObligation],
     ctx: &ObligationContext<'_>,
@@ -68,16 +131,63 @@ pub(crate) fn discharge_obligations(
         return Vec::new();
     }
 
+    let var_bounds = collect_unconditional_var_bounds(ctx.var_table);
+    let region_limits_vec: Vec<(u32, u32)> =
+        ctx.region_limits.iter().map(|(&k, &v)| (k, v)).collect();
+
+    let mut fast_proved_indices = Vec::new();
+    let mut pruned_owned: Vec<Option<ArithObligation>> =
+        (0..obligations.len()).map(|_| None).collect();
     let mut lia_indices = Vec::new();
     let mut nia_indices = Vec::new();
     let mut exact_lia_indices = Vec::new();
+
     for (idx, ob) in obligations.iter().enumerate() {
-        if let ArithObligation::SharedReadInitialized { writers, .. } = ob
+        if fast_is_proved(ob, &var_bounds, &region_limits_vec) {
+            fast_proved_indices.push(idx);
+            continue;
+        }
+        if let ArithObligation::SharedReadInitialized {
+            site_id,
+            region_id,
+            byte_offset,
+            width_bytes,
+            swizzle,
+            swizzle_row,
+            addr_lanes,
+            guards,
+            writers,
+        } = ob
+            && !writers.is_empty()
+        {
+            let kept = fast_prune_shared_writers(
+                byte_offset,
+                *width_bytes,
+                *swizzle,
+                writers,
+                &var_bounds,
+            );
+            if kept.len() < writers.len() {
+                pruned_owned[idx] = Some(ArithObligation::SharedReadInitialized {
+                    site_id: *site_id,
+                    region_id: *region_id,
+                    byte_offset: byte_offset.duplicate(),
+                    width_bytes: *width_bytes,
+                    swizzle: *swizzle,
+                    swizzle_row: swizzle_row.as_ref().map(LinearExpr::duplicate),
+                    addr_lanes: *addr_lanes,
+                    guards: guards.iter().map(LinearCmp::duplicate).collect(),
+                    writers: kept,
+                });
+            }
+        }
+        let eff_ob = pruned_owned[idx].as_ref().unwrap_or(ob);
+        if let ArithObligation::SharedReadInitialized { writers, .. } = eff_ob
             && !writers.is_empty()
             && !all_writers_local_cta(writers)
         {
             exact_lia_indices.push(idx);
-        } else if needs_qf_nia(ob, ctx.var_table) {
+        } else if needs_qf_nia(eff_ob, ctx.var_table) {
             nia_indices.push(idx);
         } else {
             lia_indices.push(idx);
@@ -91,27 +201,58 @@ pub(crate) fn discharge_obligations(
         obligations.len()
     ];
 
+    let mut qflia_preamble_status: Option<Result<(), String>> = None;
     if !lia_indices.is_empty() {
-        let lia_obs: Vec<&ArithObligation> = lia_indices.iter().map(|&i| &obligations[i]).collect();
-        let lia_res = discharge_batch_incremental(&lia_obs, ctx, "QF_LIA");
-        for (pos, r) in lia_indices.into_iter().zip(lia_res) {
-            // Confirm any non-Proved Stage-1 SharedReadInitialized (with writers) using exact
-            // quantified Presburger LIA to eliminate same-thread witness false positives cleanly.
-            if matches!(obligations[pos], ArithObligation::SharedReadInitialized { ref writers, .. } if !writers.is_empty())
-                && !matches!(r, SmtResult::Proved)
-            {
-                exact_lia_indices.push(pos);
-            } else {
-                results[pos] = r;
+        let lia_obs: Vec<&ArithObligation> = lia_indices
+            .iter()
+            .map(|&i| pruned_owned[i].as_ref().unwrap_or(&obligations[i]))
+            .collect();
+        match discharge_batch_incremental(&lia_obs, ctx, "QF_LIA") {
+            Ok(lia_res) => {
+                qflia_preamble_status = Some(Ok(()));
+                for (pos, r) in lia_indices.into_iter().zip(lia_res) {
+                    let eff_ob = pruned_owned[pos].as_ref().unwrap_or(&obligations[pos]);
+                    // Confirm any non-Proved Stage-1 SharedReadInitialized (with writers) using
+                    // exact quantified Presburger LIA to eliminate same-thread witness false
+                    // positives cleanly.
+                    if matches!(eff_ob, ArithObligation::SharedReadInitialized { writers, .. } if !writers.is_empty())
+                        && !matches!(r, SmtResult::Proved)
+                    {
+                        exact_lia_indices.push(pos);
+                    } else {
+                        results[pos] = r;
+                    }
+                }
+            }
+            Err(reason) => {
+                qflia_preamble_status = Some(Err(reason.clone()));
+                for pos in lia_indices {
+                    results[pos] = SmtResult::Unknown {
+                        reason: reason.clone(),
+                    };
+                }
             }
         }
     }
 
     if !nia_indices.is_empty() {
-        let nia_obs: Vec<&ArithObligation> = nia_indices.iter().map(|&i| &obligations[i]).collect();
-        let nia_res = discharge_batch_incremental(&nia_obs, ctx, "QF_NIA");
-        for (pos, r) in nia_indices.into_iter().zip(nia_res) {
-            results[pos] = r;
+        let nia_obs: Vec<&ArithObligation> = nia_indices
+            .iter()
+            .map(|&i| pruned_owned[i].as_ref().unwrap_or(&obligations[i]))
+            .collect();
+        match discharge_batch_incremental(&nia_obs, ctx, "QF_NIA") {
+            Ok(nia_res) => {
+                for (pos, r) in nia_indices.into_iter().zip(nia_res) {
+                    results[pos] = r;
+                }
+            }
+            Err(reason) => {
+                for pos in nia_indices {
+                    results[pos] = SmtResult::Unknown {
+                        reason: reason.clone(),
+                    };
+                }
+            }
         }
     }
 
@@ -125,8 +266,32 @@ pub(crate) fn discharge_obligations(
             }
         } else {
             for pos in exact_lia_indices {
-                results[pos] =
-                    discharge_shared_read_init_exact_lia(&obligations[pos], &lia_preamble, ctx);
+                let eff_ob = pruned_owned[pos].as_ref().unwrap_or(&obligations[pos]);
+                results[pos] = discharge_shared_read_init_exact_lia(eff_ob, &lia_preamble, ctx);
+            }
+        }
+    }
+
+    if !fast_proved_indices.is_empty() {
+        let preamble_status = match qflia_preamble_status {
+            Some(status) => status,
+            None => {
+                let qflia_preamble = emit_var_preamble(ctx.var_table, "QF_LIA", false);
+                check_preamble_satisfiable(&qflia_preamble, ctx.mode, ctx.timeout_ms)
+            }
+        };
+        match preamble_status {
+            Ok(()) => {
+                for pos in fast_proved_indices {
+                    results[pos] = SmtResult::Proved;
+                }
+            }
+            Err(reason) => {
+                for pos in fast_proved_indices {
+                    results[pos] = SmtResult::Unknown {
+                        reason: reason.clone(),
+                    };
+                }
             }
         }
     }
@@ -142,13 +307,10 @@ pub(crate) fn check_raw_smt2(
     timeout_ms: u64,
 ) -> SmtResult {
     let solvers = active_solvers(mode);
-    let mut outcomes: Vec<(&'static str, Result<String, String>)> =
-        Vec::with_capacity(solvers.len());
-    for &solver in solvers {
-        let st = run_solver_statuses(solver, script_without_model, false, timeout_ms, 1)
-            .map(|mut v| v.remove(0));
-        outcomes.push((solver, st));
-    }
+    let outcomes = run_solvers_parallel(solvers, |solver| {
+        run_solver_statuses(solver, script_without_model, false, timeout_ms, 1)
+            .map(|mut v| v.remove(0))
+    });
     combine_single_outcomes(&outcomes, BTreeMap::new)
 }
 
@@ -168,12 +330,9 @@ pub(crate) fn check_checked_smt2_with_witness(
     script.push_str("(check-sat)\n(pop 1)\n");
 
     let solvers = active_solvers(mode);
-    let mut per_solver: Vec<(&'static str, Result<Vec<String>, String>)> =
-        Vec::with_capacity(solvers.len());
-    for &solver in solvers {
-        let res = run_solver_statuses(solver, &script, true, timeout_ms, 2);
-        per_solver.push((solver, res));
-    }
+    let per_solver = run_solvers_parallel(solvers, |solver| {
+        run_solver_statuses(solver, &script, true, timeout_ms, 2)
+    });
 
     // Check preamble vacuity (`lines[0] == "sat"`).
     for (solver, res) in &per_solver {
@@ -244,8 +403,11 @@ fn check_preamble_satisfiable(
     let mut script = String::with_capacity(preamble.len() + 16);
     script.push_str(preamble);
     script.push_str("(check-sat)\n");
-    for &solver in active_solvers(mode) {
-        match run_solver_statuses(solver, &script, false, timeout_ms, 1) {
+    let per_solver = run_solvers_parallel(active_solvers(mode), |solver| {
+        run_solver_statuses(solver, &script, false, timeout_ms, 1)
+    });
+    for (solver, res) in per_solver {
+        match res {
             Ok(lines) if lines.first().map(String::as_str) == Some("sat") => {}
             Ok(lines) => {
                 return Err(format!(
@@ -336,46 +498,110 @@ fn discharge_batch_incremental(
     obs: &[&ArithObligation],
     ctx: &ObligationContext<'_>,
     logic: &str,
-) -> Vec<SmtResult> {
-    let header = emit_var_preamble(ctx.var_table, logic, false);
-    let mut batch_script = header;
+) -> Result<Vec<SmtResult>, String> {
+    let include_t2_arr = obs.iter().any(|ob| {
+        matches!(
+            ob,
+            ArithObligation::SharedAccessDisjoint {
+                is_cluster: false,
+                ..
+            }
+        )
+    });
+    let include_c2 = obs.iter().any(|ob| {
+        matches!(
+            ob,
+            ArithObligation::SharedAccessDisjoint {
+                is_cluster: true,
+                ..
+            }
+        )
+    });
+    let include_g2 = obs
+        .iter()
+        .any(|ob| matches!(ob, ArithObligation::GlobalAccessDisjoint { .. }));
+    let clones = ClonedVarSets::new(ctx.var_table, include_c2, include_g2);
+
+    // Canonical deduplication: identical assertion bodies execute once per incremental batch.
+    let mut dedup_slot: BTreeMap<(bool, String), usize> = BTreeMap::new();
+    let mut unique_queries: Vec<(bool, String, usize, Vec<usize>)> = Vec::new();
+    for (i, ob) in obs.iter().enumerate() {
+        let mut body = String::new();
+        emit_obligation_assertions(&mut body, ob, ctx, &clones);
+        let skip_stage1_model = matches!(
+            ob,
+            ArithObligation::SharedReadInitialized { writers, .. } if !writers.is_empty()
+        );
+        let key = (skip_stage1_model, body);
+        if let Some(&slot) = dedup_slot.get(&key) {
+            unique_queries[slot].3.push(i);
+        } else {
+            let slot = unique_queries.len();
+            let (skip_flag, body_str) = key;
+            dedup_slot.insert((skip_flag, body_str.clone()), slot);
+            unique_queries.push((skip_flag, body_str, i, vec![i]));
+        }
+    }
+
+    let active_vars = collect_active_vars_for_batch(ctx.var_table, &unique_queries);
+    let pruned_clones = ClonedVarSets {
+        t2: clones.t2.intersection(&active_vars).copied().collect(),
+        c2: clones
+            .c2
+            .as_ref()
+            .map(|s| s.intersection(&active_vars).copied().collect()),
+        g2: clones
+            .g2
+            .as_ref()
+            .map(|s| s.intersection(&active_vars).copied().collect()),
+    };
+
+    let mut batch_script = emit_var_preamble_with_clones(
+        ctx.var_table,
+        logic,
+        false,
+        include_t2_arr,
+        &pruned_clones,
+        Some(&active_vars),
+    );
     // Mandatory preamble vacuity check (`lines[0]` MUST be `sat`).
     batch_script.push_str("(check-sat)\n");
-    for ob in obs {
+    for (_, body, _, _) in &unique_queries {
         batch_script.push_str("(push 1)\n");
-        emit_obligation_assertions(&mut batch_script, ob, ctx);
+        batch_script.push_str(body);
         batch_script.push_str("(check-sat)\n(pop 1)\n");
     }
 
-    let expected_lines = 1 + obs.len();
+    let expected_lines = 1 + unique_queries.len();
     let solvers = active_solvers(ctx.mode);
-    let mut per_solver: Vec<(&'static str, Result<Vec<String>, String>)> =
-        Vec::with_capacity(solvers.len());
-    for &solver in solvers {
-        let res = run_solver_statuses(solver, &batch_script, true, ctx.timeout_ms, expected_lines);
-        per_solver.push((solver, res));
-    }
+    let per_solver = run_solvers_parallel(solvers, |solver| {
+        run_solver_statuses(solver, &batch_script, true, ctx.timeout_ms, expected_lines)
+    });
 
     // Fail closed across the entire batch if the preamble is unsatisfiable or unknown on any solver.
     for (solver, res) in &per_solver {
         if let Ok(lines) = res
             && lines.first().map(String::as_str) != Some("sat")
         {
-            let reason = format!(
+            return Err(format!(
                 "{solver} preamble vacuity check returned {:?} (unsatisfiable bounds/axioms cannot prove obligations)",
                 lines.first()
-            );
-            return vec![SmtResult::Unknown { reason }; obs.len()];
+            ));
         }
     }
 
-    let mut out = Vec::with_capacity(obs.len());
-    for (i, ob) in obs.iter().enumerate() {
+    let mut out = vec![
+        SmtResult::Unknown {
+            reason: "uninitialized".to_string()
+        };
+        obs.len()
+    ];
+    for (ui, (skip_stage1_model, _, rep_idx, members)) in unique_queries.iter().enumerate() {
         let query_outcomes: Vec<(&'static str, Result<String, String>)> = per_solver
             .iter()
             .map(|(s, r)| {
                 let st = match r {
-                    Ok(lines) => Ok(lines[i + 1].clone()),
+                    Ok(lines) => Ok(lines[ui + 1].clone()),
                     Err(e) => Err(e.clone()),
                 };
                 (*s, st)
@@ -384,20 +610,18 @@ fn discharge_batch_incremental(
 
         // Skip model fetching on Stage-1 SharedReadInitialized with writers: non-Proved results
         // are immediately promoted to exact quantified LIA, which fetches the true witness.
-        let skip_stage1_model = matches!(
-            ob,
-            ArithObligation::SharedReadInitialized { writers, .. } if !writers.is_empty()
-        );
         let res = combine_single_outcomes(&query_outcomes, || {
-            if skip_stage1_model {
+            if *skip_stage1_model {
                 return BTreeMap::new();
             }
             let solver = first_sat_solver(&query_outcomes);
-            fetch_counterexample_model(solver, ob, ctx, logic)
+            fetch_counterexample_model(solver, obs[*rep_idx], ctx, logic)
         });
-        out.push(res);
+        for &m in members {
+            out[m] = res.clone();
+        }
     }
-    out
+    Ok(out)
 }
 
 fn fetch_counterexample_model(
@@ -406,8 +630,25 @@ fn fetch_counterexample_model(
     ctx: &ObligationContext<'_>,
     logic: &str,
 ) -> BTreeMap<String, i64> {
-    let mut script = emit_var_preamble(ctx.var_table, logic, true);
-    emit_obligation_assertions(&mut script, ob, ctx);
+    let include_t2_arr = matches!(
+        ob,
+        ArithObligation::SharedAccessDisjoint {
+            is_cluster: false,
+            ..
+        }
+    );
+    let include_c2 = matches!(
+        ob,
+        ArithObligation::SharedAccessDisjoint {
+            is_cluster: true,
+            ..
+        }
+    );
+    let include_g2 = matches!(ob, ArithObligation::GlobalAccessDisjoint { .. });
+    let clones = ClonedVarSets::new(ctx.var_table, include_c2, include_g2);
+    let mut script =
+        emit_var_preamble_with_clones(ctx.var_table, logic, true, include_t2_arr, &clones, None);
+    emit_obligation_assertions(&mut script, ob, ctx, &clones);
     script.push_str("(check-sat)\n(get-model)\n");
 
     let Ok(stdout) = run_solver_raw(solver, &script, false, ctx.timeout_ms) else {
@@ -423,7 +664,7 @@ pub(super) fn var_seed_at_or_above(
 ) -> BTreeSet<u32> {
     vars.all()
         .iter()
-        .filter(|v| v.uniformity >= min_uniformity && (!coords_only || v.is_coord))
+        .filter(|v| v.uniformity >= min_uniformity && (!coords_only || v.is_coord()))
         .map(|v| v.id)
         .collect()
 }
@@ -527,23 +768,146 @@ pub(super) fn emit_cloned_decls_and_axioms(
     }
 }
 
-/// Emits `(set-logic ...)`, variable declarations, domain bounds, divisibility, linear defs,
-/// and extra equalities (such as 2D/3D `flat_tid == 32*warpid + laneid`) for both base and `_t2`.
-pub(crate) fn emit_var_preamble(vars: &VarTable, logic: &str, produce_models: bool) -> String {
+fn collect_expr_var_ids(e: &LinearExpr, out: &mut BTreeSet<u32>) {
+    for t in &e.terms {
+        out.insert(t.var_id);
+    }
+}
+
+fn collect_cmp_var_ids(c: &LinearCmp, out: &mut BTreeSet<u32>) {
+    collect_expr_var_ids(&c.lhs, out);
+    collect_expr_var_ids(&c.rhs, out);
+}
+
+fn scan_smt_body_var_ids(body: &str, out: &mut BTreeSet<u32>) {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'v'
+            && bytes[i + 1] == b'_'
+            && bytes[i + 2].is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 2;
+            let mut id: u32 = 0;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                id = id
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(bytes[j] - b'0'));
+                j += 1;
+            }
+            out.insert(id);
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Returns the set of `VarTable` IDs that are either referenced by the batch's SMT queries,
+/// referenced by any `VarTable` axiom/definition/coordinate, or have an empty/divisibility domain.
+/// Any variable omitted from this set is a disconnected, guaranteed-satisfiable free leaf whose
+/// omission preserves exact logical equivalence while eliminating dead solver state.
+fn collect_active_vars_for_batch(
+    vars: &VarTable,
+    unique_queries: &[(bool, String, usize, Vec<usize>)],
+) -> BTreeSet<u32> {
+    let mut active = BTreeSet::new();
+    for (_, body, _, _) in unique_queries {
+        scan_smt_body_var_ids(body, &mut active);
+    }
+    for (lhs, rhs) in vars.equalities() {
+        collect_expr_var_ids(lhs, &mut active);
+        collect_expr_var_ids(rhs, &mut active);
+    }
+    for cmp in vars.extra_cmps() {
+        collect_cmp_var_ids(cmp, &mut active);
+    }
+    for v in vars.all() {
+        let empty_domain = v.min_val.zip(v.max_val).is_some_and(|(lo, hi)| lo > hi);
+        // `loop_stage_prev_*` is a total cyclic predecessor `ite(s == 0, N-1, s-1)` over
+        // `[0, N-1]`: when unreferenced by any query/equality/extra_cmp, omitting it is a
+        // sound definitional pruning that avoids exponential ITE splitting in CVC5/Z3.
+        let is_dead_stage_prev = v.kind == VarKind::RingStagePrev && !active.contains(&v.id);
+        if is_dead_stage_prev {
+            continue;
+        }
+        if v.is_coord()
+            || empty_domain
+            || v.multiple_of.is_some()
+            || v.linear_def.is_some()
+            || v.ite_def.is_some()
+            || v.array_read.is_some()
+        {
+            active.insert(v.id);
+        }
+        if let Some(def) = &v.linear_def {
+            collect_expr_var_ids(def, &mut active);
+        }
+        if let Some((cmp, t_e, f_e)) = &v.ite_def {
+            collect_cmp_var_ids(cmp, &mut active);
+            collect_expr_var_ids(t_e, &mut active);
+            collect_expr_var_ids(f_e, &mut active);
+        }
+        if let Some(ar) = &v.array_read {
+            collect_expr_var_ids(&ar.row, &mut active);
+            collect_expr_var_ids(&ar.col, &mut active);
+        }
+    }
+    active
+}
+
+fn emit_var_preamble_with_clones(
+    vars: &VarTable,
+    logic: &str,
+    produce_models: bool,
+    include_t2_array_axioms: bool,
+    clones: &ClonedVarSets,
+    active_filter: Option<&BTreeSet<u32>>,
+) -> String {
     let mut out = String::new();
     if produce_models {
         out.push_str("(set-option :produce-models true)\n");
     }
     let _ = writeln!(out, "(set-logic {logic})");
 
-    let all_ids: BTreeSet<u32> = vars.all().iter().map(|v| v.id).collect();
+    let all_ids: BTreeSet<u32> = match active_filter {
+        Some(f) => vars
+            .all()
+            .iter()
+            .map(|v| v.id)
+            .filter(|id| f.contains(id))
+            .collect(),
+        None => vars.all().iter().map(|v| v.id).collect(),
+    };
     emit_cloned_decls_and_axioms(&mut out, vars, "", &all_ids);
 
-    let tl_set = vars.clone_closure(var_seed_at_or_above(vars, VarUniformity::Thread, false));
-    if !tl_set.is_empty() {
-        emit_cloned_decls_and_axioms(&mut out, vars, "_t2", &tl_set);
+    if !clones.t2.is_empty() {
+        emit_cloned_decls_and_axioms(&mut out, vars, "_t2", &clones.t2);
+    }
+    if include_t2_array_axioms {
+        emit_array_read_axioms(&mut out, vars, "_t2", &clones.t2);
+    }
+    if let Some(c2) = &clones.c2 {
+        if !c2.is_empty() {
+            emit_cloned_decls_and_axioms(&mut out, vars, "_c2", c2);
+        }
+        emit_array_read_axioms(&mut out, vars, "_c2", c2);
+    }
+    if let Some(g2) = &clones.g2 {
+        if !g2.is_empty() {
+            emit_cloned_decls_and_axioms(&mut out, vars, "_g2", g2);
+        }
+        emit_array_read_axioms(&mut out, vars, "_g2", g2);
     }
     out
+}
+
+/// Emits `(set-logic ...)`, variable declarations, domain bounds, divisibility, linear defs,
+/// and extra equalities (such as 2D/3D `flat_tid == 32*warpid + laneid`) for both base and `_t2`.
+pub(crate) fn emit_var_preamble(vars: &VarTable, logic: &str, produce_models: bool) -> String {
+    let clones = ClonedVarSets::new(vars, false, false);
+    emit_var_preamble_with_clones(vars, logic, produce_models, false, &clones, None)
 }
 
 fn cmp_mentions_coord(cmp: &LinearCmp, vars: &VarTable) -> bool {
@@ -551,7 +915,7 @@ fn cmp_mentions_coord(cmp: &LinearCmp, vars: &VarTable) -> bool {
         .terms
         .iter()
         .chain(cmp.rhs.terms.iter())
-        .any(|t| vars.get(t.var_id).is_some_and(|vi| vi.is_coord))
+        .any(|t| vars.get(t.var_id).is_some_and(|vi| vi.is_coord()))
 }
 
 /// Emits a `QF_LIA` preamble where dimension/scalar variables keep their domain bounds, `ite_def`,
@@ -565,7 +929,7 @@ pub(crate) fn emit_non_launch_preamble(vars: &VarTable) -> String {
         let _ = writeln!(out, "(declare-const v_{} Int)", v.id);
     }
     for v in vars.all() {
-        if v.is_coord {
+        if v.is_coord() {
             if let Some(def) = &v.linear_def {
                 let _ = writeln!(out, "(assert (= v_{} {}))", v.id, fmt_linear_expr(def, ""));
             }
@@ -624,7 +988,7 @@ pub(crate) fn emit_non_launch_preamble(vars: &VarTable) -> String {
 pub(crate) fn emit_launch_bounds_conj(vars: &VarTable) -> String {
     let mut parts = Vec::new();
     for v in vars.all() {
-        if !v.is_coord {
+        if !v.is_coord() {
             continue;
         }
         if let Some(mn) = v.min_val {
@@ -1018,13 +1382,9 @@ pub(super) fn run_non_incremental_lia_query(
     query_script.push_str(negated_assertions);
     query_script.push_str("(check-sat)\n");
 
-    let mut query_outcomes: Vec<(&'static str, Result<String, String>)> =
-        Vec::with_capacity(solvers.len());
-    for &solver in solvers {
-        let st = run_solver_statuses(solver, &query_script, false, timeout_ms, 1)
-            .map(|mut v| v.remove(0));
-        query_outcomes.push((solver, st));
-    }
+    let query_outcomes = run_solvers_parallel(solvers, |solver| {
+        run_solver_statuses(solver, &query_script, false, timeout_ms, 1).map(|mut v| v.remove(0))
+    });
 
     combine_single_outcomes(&query_outcomes, || {
         let solver = first_sat_solver(&query_outcomes);

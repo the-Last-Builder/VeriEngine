@@ -5,9 +5,9 @@ use super::abi::split_by_constant_stride;
 use super::control::parse_iv_repr;
 use crate::ptx::ast::{Operand, PredGuard, PtxInst};
 use crate::ptx::sym::{
-    NdStride, PredVal, SymEnv, SymVal, combine_scopes, combine_width, expr_add, expr_add_checked,
-    expr_as_const, expr_const, expr_div_exact, expr_normalize, expr_scale, expr_scale_checked,
-    expr_scope, expr_sub, expr_sub_checked, expr_var, sym_scope, sym_scope_opt,
+    NdStride, PredVal, SymEnv, SymVal, VarUniformity, combine_scopes, combine_width, expr_add,
+    expr_add_checked, expr_as_const, expr_const, expr_div_exact, expr_normalize, expr_scale,
+    expr_scale_checked, expr_scope, expr_sub, expr_sub_checked, expr_var, sym_scope, sym_scope_opt,
     verify_magic_div_s32, verify_magic_div_u32, verify_xor_swizzle,
 };
 use std::collections::BTreeSet;
@@ -1836,6 +1836,112 @@ impl<'a> LowerCtx<'a> {
                             env.regs.insert(dst, SymVal::Linear { expr: rem, width });
                             return;
                         }
+                        // General contiguous bitmask `mask = ((1<<hi) - 1) - ((1<<lo) - 1)` for `val >= 0`
+                        // (e.g. `and.b32 %r9, %r8, 6` or `and.b32 %r24, %r6, 12`).
+                        if mask > 0 && self.var_table.expr_is_provably_nonneg(val_e) {
+                            let lo = mask.trailing_zeros();
+                            let shifted = mask >> lo;
+                            if lo > 0 && lo < 60 && (shifted & (shifted + 1)) == 0 {
+                                let hi = lo + shifted.trailing_ones();
+                                if hi <= 62 {
+                                    let div_lo = 1i64 << lo;
+                                    let mod_hi = 1i64 << hi;
+                                    let base_rem = if self
+                                        .var_table
+                                        .expr_max_val(val_e)
+                                        .is_some_and(|mx| mx < mod_hi)
+                                    {
+                                        Some(val_e.duplicate())
+                                    } else {
+                                        self.var_table.div_mod_const(val_e, mod_hi).map(|(_, r)| r)
+                                    };
+                                    if let Some(rem) = base_rem
+                                        && let Some((q_lo, _)) =
+                                            self.var_table.div_mod_const(&rem, div_lo)
+                                    {
+                                        env.regs.insert(
+                                            dst,
+                                            SymVal::Linear {
+                                                expr: expr_scale(&q_lo, div_lo),
+                                                width,
+                                            },
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Sound over-approximation for `x & mask` with any non-negative constant `mask >= 0`
+                // (even when `x` is `Opaque` or signed, e.g. `and.b64 %rd22, %rd21, 28` for LUT offsets):
+                // `(x & mask) == (1 << lo) * u` with `0 <= u <= (mask >> lo)`.
+                let const_mask_and_other = match (&a, &b) {
+                    (Some(other), Some(m_val))
+                        if self
+                            .sym_as_linear(m_val)
+                            .and_then(|(e, _)| expr_as_const(&e))
+                            .is_some_and(|c| c >= 0) =>
+                    {
+                        self.sym_as_linear(m_val)
+                            .and_then(|(e, _)| expr_as_const(&e))
+                            .map(|c| (other, c))
+                    }
+                    (Some(m_val), Some(other))
+                        if self
+                            .sym_as_linear(m_val)
+                            .and_then(|(e, _)| expr_as_const(&e))
+                            .is_some_and(|c| c >= 0) =>
+                    {
+                        self.sym_as_linear(m_val)
+                            .and_then(|(e, _)| expr_as_const(&e))
+                            .map(|c| (other, c))
+                    }
+                    _ => None,
+                };
+                if let Some((other, mask)) = const_mask_and_other
+                    && !inst.has_modifier("b16")
+                    && !inst.has_modifier("u16")
+                    && !inst.has_modifier("s16")
+                {
+                    let is_64 = inst.has_modifier("b64")
+                        || inst.has_modifier("u64")
+                        || inst.has_modifier("s64");
+                    let width = if is_64 {
+                        AddrWidth::U64Offset
+                    } else {
+                        AddrWidth::U32Offset
+                    };
+                    if mask == 0 {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_const(0),
+                                width,
+                            },
+                        );
+                        return;
+                    }
+                    let lo = mask.trailing_zeros();
+                    if lo < 62 {
+                        let stride = 1i64 << lo;
+                        let max_u = mask >> lo;
+                        let scope = sym_scope(other);
+                        let u = self.var_table.fresh(
+                            "bit_and",
+                            VarUniformity::from_scope(scope),
+                            Some(0),
+                            Some(max_u),
+                            None,
+                        );
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_scale(&expr_var(u, scope), stride),
+                                width,
+                            },
+                        );
+                        return;
                     }
                 }
                 env.regs.insert(
@@ -1893,6 +1999,20 @@ impl<'a> LowerCtx<'a> {
                             SymVal::Linear {
                                 expr: expr_add(&ea, &eb),
                                 width,
+                            },
+                        );
+                        return;
+                    }
+                    if self.var_table.expr_is_provably_nonneg(&ea)
+                        && self.var_table.expr_is_provably_nonneg(&eb)
+                    {
+                        let scope = combine_scopes(expr_scope(&ea), expr_scope(&eb));
+                        env.regs.insert(
+                            dst,
+                            SymVal::NonNegBitOr {
+                                lhs: ea,
+                                rhs: eb,
+                                scope,
                             },
                         );
                         return;
@@ -2181,34 +2301,120 @@ impl<'a> LowerCtx<'a> {
                 let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
                 let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
                 let is_unsigned = is_unsigned_ptx_inst(inst);
-                let pv = match (
-                    cmp_op,
-                    a.as_ref().and_then(|v| self.sym_as_linear(v)),
-                    b.as_ref().and_then(|v| self.sym_as_linear(v)),
-                ) {
-                    (Some(op_k), Some((ea, _)), Some((eb, _))) => {
-                        // Unsigned comparisons preserve `LinearCmp` ONLY when both sides are
-                        // provably non-negative (preventing two's-complement wrap false-guards!).
-                        if !is_unsigned
-                            || (self.var_table.expr_is_provably_nonneg(&ea)
-                                && self.var_table.expr_is_provably_nonneg(&eb))
-                        {
-                            let cmp = self.normalize_warpgroup_warp_cmp(ea, op_k, eb);
-                            self.sites.setp_cmps.insert(inst.site_id, cmp.duplicate());
-                            let repr = parse_iv_repr(inst);
-                            self.setp_cmp_reprs.push((cmp.duplicate(), repr));
-                            self.setp_cmp_reprs.push((cmp.negated(), repr));
-                            PredVal::Cmp(cmp)
+                let nonneg_or_zero_cmp = match (cmp_op, &a, &b) {
+                    (
+                        Some(op_k @ (CmpOp::Eq | CmpOp::Ne)),
+                        Some(SymVal::NonNegBitOr { lhs, rhs, .. }),
+                        Some(other),
+                    )
+                    | (
+                        Some(op_k @ (CmpOp::Eq | CmpOp::Ne)),
+                        Some(other),
+                        Some(SymVal::NonNegBitOr { lhs, rhs, .. }),
+                    ) if self
+                        .sym_as_linear(other)
+                        .and_then(|(e, _)| expr_as_const(&e))
+                        == Some(0) =>
+                    {
+                        let c1 =
+                            self.normalize_warpgroup_warp_cmp(lhs.duplicate(), op_k, expr_const(0));
+                        let c2 =
+                            self.normalize_warpgroup_warp_cmp(rhs.duplicate(), op_k, expr_const(0));
+                        // Also record `lhs + rhs <op> 0` as a single `LinearCmp` in `setp_cmps`
+                        // for downstream single-cmp consumers.
+                        let sum_cmp = LinearCmp {
+                            lhs: expr_add(lhs, rhs),
+                            op: op_k,
+                            rhs: expr_const(0),
+                        };
+                        self.sites.setp_cmps.insert(inst.site_id, sum_cmp);
+                        Some(if op_k == CmpOp::Eq {
+                            PredVal::And(Box::new(PredVal::Cmp(c1)), Box::new(PredVal::Cmp(c2)))
                         } else {
-                            PredVal::Opaque {
-                                scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
-                            }
+                            PredVal::Or(Box::new(PredVal::Cmp(c1)), Box::new(PredVal::Cmp(c2)))
+                        })
+                    }
+                    _ => None,
+                };
+                let ptr_cmp_pair: Option<(LinearExpr, LinearExpr)> = match (&a, &b) {
+                    (
+                        Some(SymVal::GlobalPtr {
+                            buf_id: b1,
+                            byte_offset: Some(o1),
+                            ..
+                        }),
+                        Some(SymVal::GlobalPtr {
+                            buf_id: b2,
+                            byte_offset: Some(o2),
+                            ..
+                        }),
+                    ) if b1 == b2 => Some((o1.duplicate(), o2.duplicate())),
+                    (
+                        Some(SymVal::SharedPtr {
+                            region_id: r1,
+                            byte_offset: o1,
+                            target_rank: None,
+                            ..
+                        }),
+                        Some(SymVal::SharedPtr {
+                            region_id: r2,
+                            byte_offset: o2,
+                            target_rank: None,
+                            ..
+                        }),
+                    ) if r1 == r2 => Some((o1.duplicate(), o2.duplicate())),
+                    _ => None,
+                };
+                let pv = if let Some(or_pv) = nonneg_or_zero_cmp {
+                    or_pv
+                } else if let (Some(op_k), Some((ea, eb))) = (cmp_op, ptr_cmp_pair) {
+                    if !is_unsigned
+                        || (self.var_table.expr_is_provably_nonneg(&ea)
+                            && self.var_table.expr_is_provably_nonneg(&eb))
+                    {
+                        let cmp = self.normalize_warpgroup_warp_cmp(ea, op_k, eb);
+                        self.sites.setp_cmps.insert(inst.site_id, cmp.duplicate());
+                        let repr = parse_iv_repr(inst);
+                        self.setp_cmp_reprs.push((cmp.duplicate(), repr));
+                        self.setp_cmp_reprs.push((cmp.negated(), repr));
+                        PredVal::Cmp(cmp)
+                    } else {
+                        PredVal::Opaque {
+                            scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
                         }
                     }
-                    _ => {
-                        let scope =
-                            combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref()));
-                        PredVal::Opaque { scope }
+                } else {
+                    match (
+                        cmp_op,
+                        a.as_ref().and_then(|v| self.sym_as_linear(v)),
+                        b.as_ref().and_then(|v| self.sym_as_linear(v)),
+                    ) {
+                        (Some(op_k), Some((ea, _)), Some((eb, _))) => {
+                            // Unsigned comparisons preserve `LinearCmp` ONLY when both sides are
+                            // provably non-negative (preventing two's-complement wrap false-guards!).
+                            if !is_unsigned
+                                || (self.var_table.expr_is_provably_nonneg(&ea)
+                                    && self.var_table.expr_is_provably_nonneg(&eb))
+                            {
+                                let cmp = self.normalize_warpgroup_warp_cmp(ea, op_k, eb);
+                                self.sites.setp_cmps.insert(inst.site_id, cmp.duplicate());
+                                let repr = parse_iv_repr(inst);
+                                self.setp_cmp_reprs.push((cmp.duplicate(), repr));
+                                self.setp_cmp_reprs.push((cmp.negated(), repr));
+                                PredVal::Cmp(cmp)
+                            } else {
+                                PredVal::Opaque {
+                                    scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
+                                }
+                            }
+                        }
+                        _ => {
+                            let scope = combine_scopes(
+                                sym_scope_opt(a.as_ref()),
+                                sym_scope_opt(b.as_ref()),
+                            );
+                            PredVal::Opaque { scope }
+                        }
                     }
                 };
                 let pv = if inst.has_modifier("and") {
@@ -2220,6 +2426,9 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     pv
                 };
+                if !matches!(pv, PredVal::Opaque { .. }) {
+                    self.sites.setp_preds.insert(inst.site_id, pv.clone());
+                }
                 env.preds.insert(dst, pv);
             }
             "min" | "max" if is_integer_ptx_inst(inst) => {
@@ -3280,6 +3489,12 @@ pub(super) fn is_allowed_pure_alu(op: &str) -> bool {
             | "prmt"
             | "bfe"
             | "bfi"
+            | "shf"
+            | "set"
+            | "slct"
+            | "addc"
+            | "subc"
+            | "dp4a"
     )
 }
 

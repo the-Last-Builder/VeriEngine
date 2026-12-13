@@ -172,9 +172,7 @@ pub(super) fn execute_mbarrier(
         let mb_off = eval_smem_addr_u32(mb_u64, inst.line)? as usize;
         let want_parity = (ctx.eval_u64(req_op(inst, 2)?, regs, inst.line)? & 1) as u8;
         let ready = match tma.mbarriers.get(&mb_off) {
-            Some(mb) if mb.initialized && mb.completed_phases > 0 => {
-                (((mb.completed_phases - 1) & 1) as u8) == want_parity
-            }
+            Some(mb) if mb.initialized => ((mb.completed_phases & 1) as u8) != want_parity,
             _ => false,
         };
         regs.preds.insert(pred_dst, ready);
