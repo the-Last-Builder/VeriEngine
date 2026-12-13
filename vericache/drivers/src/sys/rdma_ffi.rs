@@ -1473,7 +1473,8 @@ pub fn alloc_mw_type2(pd: &RdmaPd) -> Result<RdmaMw, DriverError> {
     }
     // SAFETY: `mw` is a valid newly allocated `ibv_mw`.
 
-    let rkey = unsafe { (*mw).rkey };
+    let raw_rkey = unsafe { (*mw).rkey };
+    let rkey = (raw_rkey & !0xffu32) | ((raw_rkey.wrapping_add(1)) & 0xffu32);
     Ok(RdmaMw { inner: Arc::new(RawMw { mw: AtomicPtr::new(mw), rkey, _pd: pd.clone() }) })
 }
 

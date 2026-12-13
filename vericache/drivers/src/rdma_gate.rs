@@ -580,6 +580,68 @@ impl RdmaGate {
         Ok(local_ep_opt)
     }
 
+    /// Complete the 2-sided RC QP handshake (`INIT -> RTR -> RTS`) for an existing peer.
+    pub fn connect_rdma_peer(&mut self, peer_id: NodeId, remote_ep: QpEndpointFrame) -> (r: Result<
+        (),
+        DriverError,
+    >)
+        ensures
+            forall|m: SlotMonitor|
+                old(self).well_formed(&m) ==> #[trigger] final(self).well_formed(&m),
+    {
+        let p_idx = match self.find_peer_index(peer_id) {
+            Some(idx) => idx,
+            None => return Err(DriverError::NotFound),
+        };
+        if self.peers[p_idx].remote_ep.is_some() {
+            return Err(DriverError::Busy);
+        }
+        let ctx = match &self.device_ctx {
+            Some(c) => c,
+            None => return Err(DriverError::DriverUnavailable),
+        };
+        let qp = match &self.peers[p_idx].qp {
+            Some(q) => q,
+            None => return Err(DriverError::DriverUnavailable),
+        };
+        let sgid_u8 = if ctx.gid_index <= u8::MAX as u32 {
+            ctx.gid_index as u8
+        } else {
+            return Err(DriverError::InvalidArgument);
+        };
+        let max_rd = if remote_ep.max_rd_atomic < ctx.caps.max_qp_rd_atom {
+            remote_ep.max_rd_atomic
+        } else {
+            ctx.caps.max_qp_rd_atom
+        };
+        let path_mtu = if remote_ep.mtu < ctx.port_info.active_mtu {
+            remote_ep.mtu
+        } else {
+            ctx.port_info.active_mtu
+        };
+        if let Err(e) = rdma_ffi::modify_qp_rtr(
+            qp,
+            ctx.port,
+            remote_ep.qpn,
+            remote_ep.psn,
+            remote_ep.lid,
+            path_mtu,
+            ctx.port_info.is_ethernet || remote_ep.is_global,
+            sgid_u8,
+            remote_ep.gid,
+            max_rd,
+        ) {
+            return Err(e);
+        }
+        if let Err(e) = rdma_ffi::modify_qp_rts(qp, 0, max_rd) {
+            return Err(e);
+        }
+        let mut peer = self.peers.remove(p_idx);
+        peer.remote_ep = Some(remote_ep);
+        self.peers.insert(p_idx, peer);
+        Ok(())
+    }
+
     /// Encode and enqueue a verified `wire_cap` control frame on a peer's TCP channel.
     pub fn send_control_frame(&mut self, peer_id: NodeId, frame: &CapWireFrame) -> (r: Result<
         bool,

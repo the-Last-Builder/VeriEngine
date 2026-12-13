@@ -149,6 +149,11 @@ const _: fn() = || {
     assert_send::<VeriCache>();
 };
 
+struct TierOccupancy {
+    usages: BTreeMap<u32, u32>,
+    pinned: BTreeSet<(u32, [u8; 32])>,
+}
+
 impl Drop for VeriCache {
     fn drop(&mut self) {
         self.teardown_inner();
@@ -635,23 +640,31 @@ impl VeriCache {
             .map_or(0, |g| g.tenant_usage(tenant, ka, tid))
     }
 
-    fn collect_tenant_usages(&self, arena: ArenaId, tier: TierKind) -> BTreeMap<u32, u32> {
+    fn collect_tier_occupancy(&self, arena: ArenaId, tier: TierKind) -> TierOccupancy {
         let mut usages = BTreeMap::new();
+        let mut pinned = BTreeSet::new();
         let Ok((ka, tid)) = self.resolve_tier(arena, tier) else {
-            return usages;
+            return TierOccupancy { usages, pinned };
         };
         let Some(gate) = self.gate.as_ref() else {
-            return usages;
+            return TierOccupancy { usages, pinned };
         };
         if let Ok(slots) = gate.snapshot_resident(ka, tid) {
             for rs in slots {
                 if rs.state == SlotState::Published {
                     let count = usages.entry(rs.key.tenant.0).or_insert(0u32);
                     *count = count.saturating_add(1);
+                    if rs.pinned {
+                        pinned.insert((rs.key.tenant.0, rs.key.key.0));
+                    }
                 }
             }
         }
-        usages
+        TierOccupancy { usages, pinned }
+    }
+
+    fn collect_tenant_usages(&self, arena: ArenaId, tier: TierKind) -> BTreeMap<u32, u32> {
+        self.collect_tier_occupancy(arena, tier).usages
     }
 
     // =========================================================================
@@ -1666,6 +1679,43 @@ impl VeriCache {
         }
     }
 
+    fn can_wait_for_tier_capacity(&self, arena: ArenaId, tier: TierKind) -> bool {
+        if self.has_reclaimable_in_flight(arena, tier) {
+            return true;
+        }
+        if self
+            .pending_demotions
+            .iter()
+            .any(|d| d.arena == arena && d.src_tier == tier)
+        {
+            return true;
+        }
+        if tier == TierKind::Dram && self.stages.has_transient_dram_in_flight(arena) {
+            return true;
+        }
+        let tc: u8 = match tier {
+            TierKind::Gpu => 0,
+            TierKind::Dram => 1,
+            TierKind::Nvme => 2,
+        };
+        if self
+            .in_flight_seals
+            .iter()
+            .any(|(&(_, a, t, _), s)| a == arena.0 && t == tc && s.unlink_on_publish)
+        {
+            return true;
+        }
+        if let (Ok((ka, tid)), Some(gate)) = (self.resolve_tier(arena, tier), self.gate.as_ref())
+            && let Ok(slots) = gate.snapshot_resident(ka, tid)
+            && slots
+                .iter()
+                .any(|rs| rs.state == SlotState::Draining && !rs.pinned)
+        {
+            return true;
+        }
+        false
+    }
+
     fn advance_queued_stage(&mut self, spec: &StageSpec) -> StagePhase {
         let presence = self.locate_for_tenant(spec.tenant, spec.arena, spec.key);
 
@@ -1683,7 +1733,7 @@ impl VeriCache {
             }
         }
 
-        // 1-hop `Dram -> Gpu`.
+        // 1-hop `Dram -> Gpu` (never auto-evicts hot GPU tier; policy controls GPU eviction).
         if spec.target_tier == TierKind::Gpu && presence.has_published_on(TierKind::Dram) {
             return match self.copy_to_tier_internal(
                 spec.tenant,
@@ -1699,7 +1749,7 @@ impl VeriCache {
                     origin_tier: TierKind::Dram,
                 },
                 Err(CacheError::TierFull { .. })
-                    if self.has_reclaimable_in_flight(spec.arena, TierKind::Gpu) =>
+                    if self.can_wait_for_tier_capacity(spec.arena, TierKind::Gpu) =>
                 {
                     StagePhase::Queued
                 }
@@ -1709,6 +1759,12 @@ impl VeriCache {
 
         // 1-hop `Nvme -> Dram` or 2-hop `Nvme -> Dram -> Gpu`.
         if presence.has_published_on(TierKind::Nvme) {
+            if self
+                .tier_stats(spec.arena, TierKind::Dram)
+                .is_some_and(|s| s.free_blocks == 0)
+            {
+                let _ = self.ensure_capacity(spec.arena, TierKind::Dram, 1);
+            }
             return match self.copy_to_tier_internal(
                 spec.tenant,
                 spec.arena,
@@ -1739,7 +1795,7 @@ impl VeriCache {
                     }
                 }
                 Err(CacheError::TierFull { .. })
-                    if self.has_reclaimable_in_flight(spec.arena, TierKind::Dram) =>
+                    if self.can_wait_for_tier_capacity(spec.arena, TierKind::Dram) =>
                 {
                     StagePhase::Queued
                 }
@@ -1772,7 +1828,7 @@ impl VeriCache {
                         TierKind::Dram
                     }
                     Err(CacheError::TierFull { .. })
-                        if self.has_reclaimable_in_flight(spec.arena, TierKind::Gpu) =>
+                        if self.can_wait_for_tier_capacity(spec.arena, TierKind::Gpu) =>
                     {
                         return StagePhase::Queued;
                     }
@@ -1781,6 +1837,13 @@ impl VeriCache {
             } else {
                 TierKind::Dram
             };
+            if direct_dst == TierKind::Dram
+                && self
+                    .tier_stats(spec.arena, TierKind::Dram)
+                    .is_some_and(|s| s.free_blocks == 0)
+            {
+                let _ = self.ensure_capacity(spec.arena, TierKind::Dram, 1);
+            }
             return match self.pull_slice_from_peer_async(
                 peer,
                 grant,
@@ -1797,7 +1860,7 @@ impl VeriCache {
                     pull_handle: Some(ph),
                 },
                 Err(CacheError::TierFull { .. })
-                    if self.has_reclaimable_in_flight(spec.arena, TierKind::Dram) =>
+                    if self.can_wait_for_tier_capacity(spec.arena, TierKind::Dram) =>
                 {
                     StagePhase::Queued
                 }
@@ -1844,7 +1907,7 @@ impl VeriCache {
                 }
             }
             Err(CacheError::TierFull { .. })
-                if self.has_reclaimable_in_flight(spec.arena, TierKind::Gpu) =>
+                if self.can_wait_for_tier_capacity(spec.arena, TierKind::Gpu) =>
             {
                 StagePhase::Hop1ReadyWaitingTarget {
                     dram_block,
@@ -2086,6 +2149,18 @@ impl VeriCache {
         self.gate_mut()?
             .add_rdma_peer(endpoint.peer_id.0, tcp_channel, endpoint.qp_endpoint)
             .map_err(|e| map_driver_err(e, "add_rdma_peer"))
+    }
+
+    /// Completes the 2-sided RC QP handshake (`INIT -> RTR -> RTS`) for a previously added peer.
+    pub fn connect_peer(&mut self, endpoint: PeerEndpoint) -> Result<(), CacheError> {
+        let Some(remote_ep) = endpoint.qp_endpoint else {
+            return Err(CacheError::InvalidArgument {
+                detail: "connect_peer requires a concrete QpEndpointFrame".to_owned(),
+            });
+        };
+        self.gate_mut()?
+            .connect_rdma_peer(endpoint.peer_id.0, remote_ep)
+            .map_err(|e| map_driver_err(e, "connect_rdma_peer"))
     }
 
     /// Binds a Type-2B RDMA memory window covering `sub_range` of a pinned block for `peer`,
@@ -2330,12 +2405,12 @@ impl VeriCache {
         }
 
         let deficit = needed.saturating_sub(stats.free_blocks as usize);
-        let usages = self.collect_tenant_usages(arena, tier);
+        let occ = self.collect_tier_occupancy(arena, tier);
         let victims = self.policy.select_victims(
             arena,
             tier,
             None,
-            &usages,
+            &occ.usages,
             deficit.saturating_mul(4).max(16),
         );
         let downstream = self.policy.downstream_tier(tier).filter(|&dt| {
@@ -2350,6 +2425,17 @@ impl VeriCache {
                 .map_or(0, |s| s.free_blocks as usize);
             if cur_free >= needed {
                 return Ok(());
+            }
+            let active_demotions = self
+                .pending_demotions
+                .iter()
+                .filter(|d| d.arena == arena && d.src_tier == tier)
+                .count();
+            if cur_free.saturating_add(active_demotions) >= needed {
+                break;
+            }
+            if occ.pinned.contains(&(v_tenant.0, v_key.0)) {
+                continue;
             }
             let src_tuple = Self::key_tuple(v_tenant, arena, tier, v_key);
             if self.demoting_keys.contains(&src_tuple) {
@@ -2401,7 +2487,7 @@ impl VeriCache {
                             continue;
                         }
                         Err(CacheError::TierFull { .. } | CacheError::QuotaExceeded { .. }) => {
-                            if self.has_reclaimable_in_flight(arena, dst_tier) {
+                            if self.can_wait_for_tier_capacity(arena, dst_tier) {
                                 continue;
                             }
                         }
@@ -2683,12 +2769,21 @@ impl VeriCache {
             }
         }
 
+        // 3b. Reclaim retired `Draining` blocks before advancing `StageDag` so newly freed DRAM/GPU
+        //     frames are immediately available to queued multi-hop stages on the same poll tick.
+        self.drain_drop_inbox();
+        let arena_ids: Vec<ArenaId> = self.arenas.keys().copied().collect();
+        for &arena in &arena_ids {
+            for tier in [TierKind::Gpu, TierKind::Dram, TierKind::Nvme] {
+                report.blocks_reclaimed += self.reclaim_inner(arena, tier, 64);
+            }
+        }
+
         // 4. Advance non-blocking `StageDag` tasks.
         report.stages_advanced = self.advance_all_stages();
 
-        // 5. Reclaim retired `Draining` blocks across all configured `(arena, tier)` pairs.
+        // 5. Reclaim any blocks unlinked or retired during Step 4.
         self.drain_drop_inbox();
-        let arena_ids: Vec<ArenaId> = self.arenas.keys().copied().collect();
         for arena in arena_ids {
             for tier in [TierKind::Gpu, TierKind::Dram, TierKind::Nvme] {
                 report.blocks_reclaimed += self.reclaim_inner(arena, tier, 64);

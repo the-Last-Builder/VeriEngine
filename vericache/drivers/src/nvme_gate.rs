@@ -10,7 +10,7 @@ use vericache_kernel::provenance::KnowledgeLedger;
 #[cfg(verus_only)]
 use vericache_kernel::timeline::timelines_monotone;
 use vericache_kernel::timeline::TimelineKind;
-use vericache_kernel::types::{SlabId, SlotId, Ticket, TierId, STATE_PUBLISHED};
+use vericache_kernel::types::{MonitorError, SlabId, SlotId, Ticket, TierId, STATE_PUBLISHED};
 use vstd::prelude::*;
 
 verus! {
@@ -45,6 +45,7 @@ pub struct NvmeGate {
     tier_files: Vec<Option<DirectFile>>,
     ro_slab_files: Vec<Option<DirectFile>>,
     pending_ops: Vec<PendingNvmeOp>,
+    ready_to_publish: Vec<SlotId>,
     pending_gathers: Vec<PendingGatherState>,
     next_cookie: u64,
     next_gather_id: u64,
@@ -87,6 +88,7 @@ impl NvmeGate {
             tier_files: Vec::new(),
             ro_slab_files: Vec::new(),
             pending_ops: Vec::new(),
+            ready_to_publish: Vec::new(),
             pending_gathers: Vec::new(),
             next_cookie: 1,
             next_gather_id: 1,
@@ -439,7 +441,106 @@ impl NvmeGate {
         }
     }
 
-    /// Non-blocking CQE poll: failed CQEs NEVER publish `Sealing` slots.
+    fn sweep_ready_to_publish(
+        &mut self,
+        monitor: &mut SlotMonitor,
+        mirror: &mut SlotStateMirror,
+        report: &mut DriverPollReport,
+    )
+        requires
+            old(monitor).well_formed(),
+            old(self).well_formed(old(monitor)),
+        ensures
+            final(monitor).well_formed(),
+            final(monitor).identity_preserved(old(monitor)),
+            final(monitor).slots_locs_unchanged(old(monitor)),
+            final(monitor).pin_shares_monotone(old(monitor)),
+            final(monitor).ro_slabs_unchanged(old(monitor)),
+            final(monitor).tier_count_spec() == old(monitor).tier_count_spec(),
+            final(monitor).arena_count_spec() == old(monitor).arena_count_spec(),
+            final(monitor).mws_spec() == old(monitor).mws_spec(),
+            final(monitor).fences_spec() == old(monitor).fences_spec(),
+            final(monitor).pulls_spec() == old(monitor).pulls_spec(),
+            final(monitor).timelines_spec() == old(monitor).timelines_spec(),
+            final(monitor).ledger_spec() == old(monitor).ledger_spec(),
+            final(self).well_formed(final(monitor)),
+    {
+        let mut remaining: Vec<SlotId> = Vec::new();
+        let len = self.ready_to_publish.len();
+        let mut i: usize = 0;
+        while i < len
+            invariant
+                i <= len,
+                len == self.ready_to_publish@.len(),
+                monitor.well_formed(),
+                monitor.identity_preserved(old(monitor)),
+                monitor.slots_locs_unchanged(old(monitor)),
+                monitor.pin_shares_monotone(old(monitor)),
+                monitor.ro_slabs_unchanged(old(monitor)),
+                monitor.tier_count_spec() == old(monitor).tier_count_spec(),
+                monitor.arena_count_spec() == old(monitor).arena_count_spec(),
+                monitor.mws_spec() == old(monitor).mws_spec(),
+                monitor.fences_spec() == old(monitor).fences_spec(),
+                monitor.pulls_spec() == old(monitor).pulls_spec(),
+                monitor.timelines_spec() == old(monitor).timelines_spec(),
+                monitor.ledger_spec() == old(monitor).ledger_spec(),
+                self.well_formed(monitor),
+            decreases len - i,
+        {
+            let slot = self.ready_to_publish[i];
+            let ghost m_prev = *monitor;
+            match monitor.publish_slot(slot) {
+                Ok(ver) => {
+                    mirror.set(slot.0 as usize, STATE_PUBLISHED);
+                    report.published_slots.push((slot, ver));
+                    proof {
+                        broadcast use vstd::set::group_set_lemmas;
+
+                        self.lemma_preserve_monotone(&m_prev, monitor);
+                        assert forall|s: SlotId|
+                            old(monitor).slots_spec().valid_slot_id(
+                                s,
+                            ) implies #[trigger] monitor.slots_spec().slot_loc_spec(s) == old(
+                            monitor,
+                        ).slots_spec().slot_loc_spec(s) && (old(monitor).slots_spec().ghost_spec(
+                            s,
+                        ).active_pin_shares.len() > 0 ==> (monitor.slots_spec().meta_spec(
+                            s,
+                        ).generation == old(monitor).slots_spec().meta_spec(s).generation && old(
+                            monitor,
+                        ).slots_spec().ghost_spec(s).active_pin_shares.subset_of(
+                            monitor.slots_spec().ghost_spec(s).active_pin_shares,
+                        ))) by {
+                            assert(m_prev.slots_spec().slot_loc_spec(s) == old(
+                                monitor,
+                            ).slots_spec().slot_loc_spec(s));
+                            assert(monitor.slots_spec().slot_loc_spec(s)
+                                == m_prev.slots_spec().slot_loc_spec(s));
+                            if old(monitor).slots_spec().ghost_spec(s).active_pin_shares.len() > 0 {
+                                let sh = old(monitor).slots_spec().ghost_spec(
+                                    s,
+                                ).active_pin_shares.choose();
+                                assert(m_prev.slots_spec().ghost_spec(s).active_pin_shares.contains(
+                                    sh,
+                                ));
+                                assert(m_prev.slots_spec().ghost_spec(s).active_pin_shares.len()
+                                    > 0);
+                            }
+                        }
+                    }
+                },
+                Err(MonitorError::WouldConflict) => {
+                    remaining.push(slot);
+                },
+                Err(_) => {},
+            }
+            i += 1;
+        }
+        self.ready_to_publish = remaining;
+    }
+
+    /// Non-blocking CQE poll: failed CQEs NEVER publish `Sealing` slots, and out-of-order
+    /// `io_uring` completions stay queued in `ready_to_publish` until the sliding window retires.
     pub fn poll(
         &mut self,
         monitor: &mut SlotMonitor,
@@ -502,10 +603,7 @@ impl NvmeGate {
                             Some(slot),
                         );
                         if ok {
-                            if let Ok(ver) = monitor.publish_slot(slot) {
-                                mirror.set(slot.0 as usize, STATE_PUBLISHED);
-                                report.published_slots.push((slot, ver));
-                            }
+                            self.ready_to_publish.push(slot);
                         } else {
                             report.failed_slots.push(slot);
                         }
@@ -518,38 +616,6 @@ impl NvmeGate {
                                 m_prev.ledger_spec(),
                                 monitor.ledger_spec(),
                             );
-                            assert forall|s: SlotId|
-                                old(monitor).slots_spec().valid_slot_id(
-                                    s,
-                                ) implies #[trigger] monitor.slots_spec().slot_loc_spec(s) == old(
-                                monitor,
-                            ).slots_spec().slot_loc_spec(s) && (old(
-                                monitor,
-                            ).slots_spec().ghost_spec(s).active_pin_shares.len() > 0 ==> (
-                            monitor.slots_spec().meta_spec(s).generation == old(
-                                monitor,
-                            ).slots_spec().meta_spec(s).generation && old(
-                                monitor,
-                            ).slots_spec().ghost_spec(s).active_pin_shares.subset_of(
-                                monitor.slots_spec().ghost_spec(s).active_pin_shares,
-                            ))) by {
-                                assert(m_prev.slots_spec().slot_loc_spec(s) == old(
-                                    monitor,
-                                ).slots_spec().slot_loc_spec(s));
-                                assert(monitor.slots_spec().slot_loc_spec(s)
-                                    == m_prev.slots_spec().slot_loc_spec(s));
-                                if old(monitor).slots_spec().ghost_spec(s).active_pin_shares.len()
-                                    > 0 {
-                                    let sh = old(monitor).slots_spec().ghost_spec(
-                                        s,
-                                    ).active_pin_shares.choose();
-                                    assert(m_prev.slots_spec().ghost_spec(
-                                        s,
-                                    ).active_pin_shares.contains(sh));
-                                    assert(m_prev.slots_spec().ghost_spec(s).active_pin_shares.len()
-                                        > 0);
-                                }
-                            }
                         }
                     },
                     PendingNvmeKind::RoSlabGather { gather_id } => {
@@ -559,11 +625,43 @@ impl NvmeGate {
             }
             i += 1;
         }
+        let ghost m_after_cqes = *monitor;
+        self.sweep_ready_to_publish(monitor, mirror, report);
+        proof {
+            broadcast use vstd::set::group_set_lemmas;
+
+            assert forall|s: SlotId|
+                old(monitor).slots_spec().valid_slot_id(
+                    s,
+                ) implies #[trigger] monitor.slots_spec().slot_loc_spec(s) == old(
+                monitor,
+            ).slots_spec().slot_loc_spec(s) && (old(monitor).slots_spec().ghost_spec(
+                s,
+            ).active_pin_shares.len() > 0 ==> (monitor.slots_spec().meta_spec(s).generation == old(
+                monitor,
+            ).slots_spec().meta_spec(s).generation && old(monitor).slots_spec().ghost_spec(
+                s,
+            ).active_pin_shares.subset_of(
+                monitor.slots_spec().ghost_spec(s).active_pin_shares,
+            ))) by {
+                assert(m_after_cqes.slots_spec().slot_loc_spec(s) == old(
+                    monitor,
+                ).slots_spec().slot_loc_spec(s));
+                assert(monitor.slots_spec().slot_loc_spec(s)
+                    == m_after_cqes.slots_spec().slot_loc_spec(s));
+                if old(monitor).slots_spec().ghost_spec(s).active_pin_shares.len() > 0 {
+                    let sh = old(monitor).slots_spec().ghost_spec(s).active_pin_shares.choose();
+                    assert(m_after_cqes.slots_spec().ghost_spec(s).active_pin_shares.contains(sh));
+                    assert(m_after_cqes.slots_spec().ghost_spec(s).active_pin_shares.len() > 0);
+                }
+            }
+        }
     }
 
     /// Explicit deterministic teardown: ring first, then direct-I/O files.
     pub fn shutdown(mut self) {
         self.pending_ops.clear();
+        self.ready_to_publish.clear();
         self.pending_gathers.clear();
         self.ring = None;
         self.tier_files.clear();

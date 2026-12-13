@@ -20,6 +20,7 @@ pub struct ResidentSlot {
     pub tier: TierId,
     pub state: SlotState,
     pub version: VersionId,
+    pub pinned: bool,
 }
 
 /// Completion record for one asynchronous RDMA pull (`(cookie_id, result)`).

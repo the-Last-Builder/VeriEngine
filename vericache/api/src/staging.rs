@@ -127,6 +127,22 @@ impl StageDag {
         }
     }
 
+    pub(crate) fn has_transient_dram_in_flight(&self, arena: ArenaId) -> bool {
+        self.tasks.values().any(|t| {
+            t.spec.arena == arena
+                && matches!(
+                    t.phase,
+                    StagePhase::Hop1InFlight {
+                        transient_dram: true,
+                        ..
+                    } | StagePhase::Hop1ReadyWaitingTarget {
+                        transient_dram: true,
+                        ..
+                    }
+                )
+        })
+    }
+
     pub(crate) fn clear_all(&mut self) {
         self.tasks.clear();
     }

@@ -865,6 +865,24 @@ impl DriverGate {
         res
     }
 
+    /// Complete the 2-sided RC QP handshake (`INIT -> RTR -> RTS`) for an already registered peer.
+    pub fn connect_rdma_peer(&mut self, peer_id: NodeId, remote_ep: QpEndpointFrame) -> (r: Result<
+        (),
+        DriverError,
+    >)
+        requires
+            old(self).well_formed(),
+        ensures
+            final(self).well_formed(),
+            final(self).pin_shares_monotone(old(self)),
+    {
+        let res = self.rdma.connect_rdma_peer(peer_id, remote_ep);
+        proof {
+            crate::types::lemma_pin_monotone_refl(&self.monitor);
+        }
+        res
+    }
+
     /// Allocate a `Mutable` slot in `(arena, tier)` for `tenant`.
     pub fn alloc_mut(&mut self, arena: ArenaId, tier: TierId, tenant: TenantId) -> (r: Result<
         MutTicket,
@@ -1696,6 +1714,7 @@ impl DriverGate {
                                 tier: meta.tier,
                                 state: st,
                                 version: meta.version,
+                                pinned: meta.active_local_pins > 0 || meta.active_fenced_leases > 0,
                             },
                         );
                     }
