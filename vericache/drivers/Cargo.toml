@@ -19,6 +19,7 @@ rdma = []
 [dependencies]
 vstd.workspace = true
 vericache-tokens.workspace = true
+vericache-kernel.workspace = true
 libc.workspace = true
 
 [lints]

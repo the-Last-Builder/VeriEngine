@@ -37,7 +37,9 @@ impl Drop for RawHostSlab {
 
 impl Clone for HostSlab {
     fn clone(&self) -> Self {
-        Self { inner: Arc::clone(&self.inner) }
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
     }
 }
 
@@ -98,7 +100,13 @@ impl ExternalHostSlab {
         {
             return Err(DriverError::InvalidArgument);
         }
-        Ok(Self { base_ptr, byte_len, alignment, read_only, keep_alive })
+        Ok(Self {
+            base_ptr,
+            byte_len,
+            alignment,
+            read_only,
+            keep_alive,
+        })
     }
 
     pub fn keep_alive(&self) -> &DmaKeepAlive {
@@ -143,8 +151,13 @@ pub unsafe fn gather_rows_host(
     if row_bytes == 0 || num_rows == 0 {
         return Err(DriverError::InvalidArgument);
     }
-    let src_total = num_rows.checked_mul(row_bytes).ok_or(DriverError::InvalidArgument)?;
-    let dst_total = row_ids.len().checked_mul(row_bytes).ok_or(DriverError::InvalidArgument)?;
+    let src_total = num_rows
+        .checked_mul(row_bytes)
+        .ok_or(DriverError::InvalidArgument)?;
+    let dst_total = row_ids
+        .len()
+        .checked_mul(row_bytes)
+        .ok_or(DriverError::InvalidArgument)?;
     if row_ids.is_empty() {
         return Ok(0);
     }
@@ -246,29 +259,44 @@ pub struct ExternalHostSlab {
 
 impl ExternalHostSlab {
     pub uninterp spec fn base_addr_spec(&self) -> usize;
+
     pub uninterp spec fn byte_len_spec(&self) -> usize;
+
     pub uninterp spec fn alignment_spec(&self) -> usize;
+
     pub uninterp spec fn read_only_spec(&self) -> bool;
 
     #[verifier::external_body]
     pub fn base_ptr(&self) -> (r: HostAddr)
-        ensures r.addr_spec() == self.base_addr_spec(),
-    { self.base_ptr }
+        ensures
+            r.addr_spec() == self.base_addr_spec(),
+    {
+        self.base_ptr
+    }
 
     #[verifier::external_body]
     pub fn byte_len(&self) -> (r: usize)
-        ensures r == self.byte_len_spec(),
-    { self.byte_len }
+        ensures
+            r == self.byte_len_spec(),
+    {
+        self.byte_len
+    }
 
     #[verifier::external_body]
     pub fn alignment(&self) -> (r: usize)
-        ensures r == self.alignment_spec(),
-    { self.alignment }
+        ensures
+            r == self.alignment_spec(),
+    {
+        self.alignment
+    }
 
     #[verifier::external_body]
     pub fn is_read_only(&self) -> (r: bool)
-        ensures r == self.read_only_spec(),
-    { self.read_only }
+        ensures
+            r == self.read_only_spec(),
+    {
+        self.read_only
+    }
 }
 
 /// Page-aligned owned or adopted host DRAM slab with reference-counted DMA keep-alive.
@@ -279,8 +307,11 @@ pub struct HostSlab {
 
 impl HostSlab {
     pub uninterp spec fn base_addr_spec(&self) -> usize;
+
     pub uninterp spec fn byte_len_spec(&self) -> usize;
+
     pub uninterp spec fn alignment_spec(&self) -> usize;
+
     pub uninterp spec fn read_only_spec(&self) -> bool;
 
     /// Allocate a zero-initialized 4 KiB-aligned writable host slab via `posix_memalign`.
@@ -300,26 +331,42 @@ impl HostSlab {
             r matches Ok(s) ==> s.byte_len_spec() == byte_len && s.alignment_spec() == alignment
                 && !s.read_only_spec(),
     {
-        if byte_len == 0
-            || !alignment.is_power_of_two()
-            || alignment < std::mem::size_of::<*mut c_void>()
-        {
+        if byte_len == 0 || !alignment.is_power_of_two() || alignment < std::mem::size_of::<
+            *mut c_void,
+        >() {
             return Err(DriverError::InvalidArgument);
         }
         let mut raw: *mut c_void = ptr::null_mut();
         // SAFETY: `alignment` is a power of two >= `sizeof(void*)` and `raw` is a valid out-pointer.
         let rc = unsafe { libc::posix_memalign(&mut raw, alignment, byte_len) };
         if rc != 0 || raw.is_null() {
-            return Err(DriverError::from_errno(if rc != 0 { rc } else { libc::ENOMEM }));
+            return Err(
+                DriverError::from_errno(
+                    if rc != 0 {
+                        rc
+                    } else {
+                        libc::ENOMEM
+                    },
+                ),
+            );
         }
         let ptr = raw.cast::<u8>();
         // SAFETY: `ptr` points to `byte_len` newly allocated writable bytes.
         unsafe { ptr::write_bytes(ptr, 0, byte_len) };
-        Ok(Self {
-            inner: Arc::new(RawHostSlab {
-                ptr, byte_len, alignment, owned: true, read_only: false, keep_alive: None,
-            }),
-        })
+        Ok(
+            Self {
+                inner: Arc::new(
+                    RawHostSlab {
+                        ptr,
+                        byte_len,
+                        alignment,
+                        owned: true,
+                        read_only: false,
+                        keep_alive: None,
+                    },
+                ),
+            },
+        )
     }
 
     /// Wrap an adopted external host slab without taking deallocation ownership.
@@ -333,43 +380,82 @@ impl HostSlab {
     {
         let ptr = ptr::without_provenance_mut::<u8>(slab.base_ptr.get());
         Self {
-            inner: Arc::new(RawHostSlab {
-                ptr,
-                byte_len: slab.byte_len,
-                alignment: slab.alignment,
-                owned: false,
-                read_only: slab.read_only,
-                keep_alive: Some(slab.keep_alive),
-            }),
+            inner: Arc::new(
+                RawHostSlab {
+                    ptr,
+                    byte_len: slab.byte_len,
+                    alignment: slab.alignment,
+                    owned: false,
+                    read_only: slab.read_only,
+                    keep_alive: Some(slab.keep_alive),
+                },
+            ),
         }
     }
 
     #[verifier::external_body]
     pub fn base_addr(&self) -> (r: HostAddr)
-        ensures r.addr_spec() == self.base_addr_spec(),
+        ensures
+            r.addr_spec() == self.base_addr_spec(),
     {
-        HostAddr::from_non_zero(NonZeroUsize::new(self.inner.ptr.addr()).unwrap_or(NonZeroUsize::MIN))
+        HostAddr::from_non_zero(
+            NonZeroUsize::new(self.inner.ptr.addr()).unwrap_or(NonZeroUsize::MIN),
+        )
+    }
+
+    /// Compute a bounds-checked host address at `[offset, offset + len)` within this slab.
+    #[verifier::external_body]
+    pub fn offset_addr(&self, offset: usize, len: usize) -> Result<u64, DriverError> {
+        let end = offset.checked_add(len).ok_or(DriverError::InvalidArgument)?;
+        if end > self.inner.byte_len {
+            return Err(DriverError::InvalidArgument);
+        }
+        let addr = self.inner.ptr.addr().checked_add(offset).ok_or(DriverError::InvalidArgument)?;
+        Ok(addr as u64)
     }
 
     #[verifier::external_body]
-    pub fn as_ptr(&self) -> *const u8 { self.inner.ptr.cast_const() }
+    pub fn as_ptr(&self) -> *const u8 {
+        self.inner.ptr.cast_const()
+    }
 
     #[verifier::external_body]
     pub fn as_mut_ptr(&self) -> Result<*mut u8, DriverError> {
-        if self.inner.read_only { Err(DriverError::InvalidArgument) } else { Ok(self.inner.ptr) }
+        if self.inner.read_only {
+            Err(DriverError::InvalidArgument)
+        } else {
+            Ok(self.inner.ptr)
+        }
     }
 
     #[verifier::external_body]
-    pub fn byte_len(&self) -> (r: usize) ensures r == self.byte_len_spec() { self.inner.byte_len }
+    pub fn byte_len(&self) -> (r: usize)
+        ensures
+            r == self.byte_len_spec(),
+    {
+        self.inner.byte_len
+    }
 
     #[verifier::external_body]
-    pub fn alignment(&self) -> (r: usize) ensures r == self.alignment_spec() { self.inner.alignment }
+    pub fn alignment(&self) -> (r: usize)
+        ensures
+            r == self.alignment_spec(),
+    {
+        self.inner.alignment
+    }
 
     #[verifier::external_body]
-    pub fn is_owned(&self) -> bool { self.inner.owned }
+    pub fn is_owned(&self) -> bool {
+        self.inner.owned
+    }
 
     #[verifier::external_body]
-    pub fn is_read_only(&self) -> (r: bool) ensures r == self.read_only_spec() { self.inner.read_only }
+    pub fn is_read_only(&self) -> (r: bool)
+        ensures
+            r == self.read_only_spec(),
+    {
+        self.inner.read_only
+    }
 
     #[verifier::external_body]
     pub fn keep_alive(&self) -> DmaKeepAlive {
@@ -378,12 +464,17 @@ impl HostSlab {
 
     #[verifier::external_body]
     pub fn write_slice(&self, offset: usize, src: &[u8]) -> Result<(), DriverError> {
-        if self.inner.read_only { return Err(DriverError::InvalidArgument); }
+        if self.inner.read_only {
+            return Err(DriverError::InvalidArgument);
+        }
         let end = offset.checked_add(src.len()).ok_or(DriverError::InvalidArgument)?;
-        if end > self.inner.byte_len { return Err(DriverError::InvalidArgument); }
+        if end > self.inner.byte_len {
+            return Err(DriverError::InvalidArgument);
+        }
         if !src.is_empty() {
             // SAFETY: Bounds checked against live writable slab; disjoint from `src`.
-            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), self.inner.ptr.add(offset), src.len()) };
+            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), self.inner.ptr.add(offset), src.len())
+            };
         }
         Ok(())
     }
@@ -391,10 +482,14 @@ impl HostSlab {
     #[verifier::external_body]
     pub fn read_slice(&self, offset: usize, dst: &mut [u8]) -> Result<(), DriverError> {
         let end = offset.checked_add(dst.len()).ok_or(DriverError::InvalidArgument)?;
-        if end > self.inner.byte_len { return Err(DriverError::InvalidArgument); }
+        if end > self.inner.byte_len {
+            return Err(DriverError::InvalidArgument);
+        }
         if !dst.is_empty() {
             // SAFETY: Bounds checked against live slab; `dst` is exclusively borrowed.
-            unsafe { ptr::copy_nonoverlapping(self.inner.ptr.add(offset), dst.as_mut_ptr(), dst.len()) };
+            unsafe {
+                ptr::copy_nonoverlapping(self.inner.ptr.add(offset), dst.as_mut_ptr(), dst.len())
+            };
         }
         Ok(())
     }
@@ -407,7 +502,9 @@ impl HostSlab {
         src_offset: usize,
         len: usize,
     ) -> Result<(), DriverError> {
-        if self.inner.read_only { return Err(DriverError::InvalidArgument); }
+        if self.inner.read_only {
+            return Err(DriverError::InvalidArgument);
+        }
         let dst_end = dst_offset.checked_add(len).ok_or(DriverError::InvalidArgument)?;
         let src_end = src_offset.checked_add(len).ok_or(DriverError::InvalidArgument)?;
         if dst_end > self.inner.byte_len || src_end > src.inner.byte_len {
@@ -415,7 +512,8 @@ impl HostSlab {
         }
         if len > 0 {
             // SAFETY: Both ranges are within live slabs; `ptr::copy` handles self-overlap.
-            unsafe { ptr::copy(src.inner.ptr.add(src_offset), self.inner.ptr.add(dst_offset), len) };
+            unsafe { ptr::copy(src.inner.ptr.add(src_offset), self.inner.ptr.add(dst_offset), len)
+            };
         }
         Ok(())
     }
@@ -439,6 +537,7 @@ impl HostSlab {
             return Err(DriverError::InvalidArgument);
         }
         // SAFETY: Slabs are distinct, live, and bounds-checked above; `dst` is writable.
+
         unsafe {
             gather_rows_host(
                 self.inner.ptr.cast_const(),

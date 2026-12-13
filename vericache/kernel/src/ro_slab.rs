@@ -233,6 +233,13 @@ impl RoSlabTable {
         Self { slabs: Vec::new() }
     }
 
+    pub fn count(&self) -> (n: usize)
+        ensures
+            n as nat == self.count_spec(),
+    {
+        self.slabs.len()
+    }
+
     pub fn register_slab(
         &mut self,
         num_rows: u64,

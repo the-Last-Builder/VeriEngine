@@ -1,5 +1,6 @@
 //! Runtime-loaded CUDA Driver FFI (`dlopen("libcuda.so.1")`, zero build-time CUDA linkage).
 use super::bootstrap_ffi::DmaKeepAlive;
+use super::host_ffi::HostSlab;
 use super::DriverError;
 use std::any::Any;
 use std::ffi::c_void;
@@ -26,6 +27,7 @@ mod loader {
     pub const STREAM_NON_BLOCKING: u32 = 1;
     pub const EVENT_DISABLE_TIMING: u32 = 2;
     pub const HOST_REGISTER_PORTABLE: u32 = 1;
+    pub const HOST_REGISTER_READ_ONLY: u32 = 8;
     pub const ERROR_NOT_READY: i32 = 600;
     pub const ERROR_PEER_ACCESS_ALREADY_ENABLED: i32 = 704;
     #[cfg(feature = "cuda")]
@@ -87,13 +89,18 @@ mod loader {
     unsafe fn try_load_sym<T: Copy>(handle: *mut c_void, name: &'static [u8]) -> Option<T> {
         // SAFETY: `handle` is an open `dlopen` handle and `name` is a NUL-terminated static literal.
         let sym = unsafe { libc::dlsym(handle, name.as_ptr().cast()) };
-        if sym.is_null() { None } else { Some(unsafe { std::mem::transmute_copy(&sym) }) }
+        if sym.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&sym) })
+        }
     }
 
     #[cfg(feature = "cuda")]
     fn load_driver() -> Result<CudaDriver, i32> {
         // SAFETY: Static NUL-terminated SONAME literals; `RTLD_LAZY | RTLD_LOCAL` avoids build-time linkage.
-        let mut h = unsafe { libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+        let mut h =
+            unsafe { libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
         if h.is_null() {
             // SAFETY: Fallback NUL-terminated library name.
             h = unsafe { libc::dlopen(c"libcuda.so".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
@@ -105,7 +112,9 @@ mod loader {
         unsafe {
             let cu_init: unsafe extern "C" fn(u32) -> i32 = load_sym(h, b"cuInit\0")?;
             let rc = cu_init(0);
-            if rc != 0 { return Err(rc); }
+            if rc != 0 {
+                return Err(rc);
+            }
             Ok(CudaDriver {
                 cu_device_get_count: load_sym(h, b"cuDeviceGetCount\0")?,
                 cu_device_get: load_sym(h, b"cuDeviceGet\0")?,
@@ -154,7 +163,11 @@ mod loader {
     }
 
     pub fn check_cu(code: i32) -> Result<(), DriverError> {
-        if code == 0 { Ok(()) } else { Err(DriverError::Cuda(code)) }
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(DriverError::Cuda(code))
+        }
     }
 
     pub struct CtxPushGuard<'a> {
@@ -188,7 +201,9 @@ mod loader {
     pub fn retain_primary(device: u32) -> Result<(&'static CudaDriver, CudaCtx), DriverError> {
         #[cfg(feature = "cuda")]
         {
-            if device > i32::MAX as u32 { return Err(DriverError::InvalidArgument); }
+            if device > i32::MAX as u32 {
+                return Err(DriverError::InvalidArgument);
+            }
             let drv = driver()?;
             let map = PRIMARY_CTXS.get_or_init(|| Mutex::new(BTreeMap::new()));
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -226,18 +241,35 @@ mod loader {
             let mut cu_dev = 0i32;
             // SAFETY: `cur` is non-null and current on this thread.
             let rc = unsafe { (drv.cu_ctx_get_device)(&mut cu_dev) };
-            Ok((drv, CudaCtx::from_raw(cur, if rc == 0 && cu_dev >= 0 { cu_dev as u32 } else { 0 })))
+            Ok((
+                drv,
+                CudaCtx::from_raw(
+                    cur,
+                    if rc == 0 && cu_dev >= 0 {
+                        cu_dev as u32
+                    } else {
+                        0
+                    },
+                ),
+            ))
         }
     }
 }
 
-struct RawCudaCtx { raw: *mut c_void, device: u32 }
+struct RawCudaCtx {
+    raw: *mut c_void,
+    device: u32,
+}
 // SAFETY: `CUcontext` handles are valid across host threads under push/pop guards.
 unsafe impl Send for RawCudaCtx {}
 // SAFETY: Sharing an immutable `CUcontext` handle across threads is safe in CUDA Driver API.
 unsafe impl Sync for RawCudaCtx {}
 
-struct RawCudaStream { raw: AtomicUsize, ctx: CudaCtx, owned: bool }
+struct RawCudaStream {
+    raw: AtomicUsize,
+    ctx: CudaCtx,
+    owned: bool,
+}
 // SAFETY: `CUstream` handles are thread-safe across host threads under context push/pop guards.
 unsafe impl Send for RawCudaStream {}
 // SAFETY: Stream enqueue is driver-synchronized; owned handles destroy once on final `Arc` drop.
@@ -246,18 +278,23 @@ impl Drop for RawCudaStream {
     fn drop(&mut self) {
         if self.owned {
             let raw = self.raw.swap(0, Ordering::AcqRel);
-            if raw != 0
-                && let Ok(drv) = loader::driver()
-                && let Ok(_p) = loader::CtxPushGuard::push_ctx(drv, &self.ctx)
-            {
-                // SAFETY: `raw` is a live owned `CUstream` destroyed once.
-                let _ = unsafe { (drv.cu_stream_destroy)(ptr::without_provenance_mut(raw)) };
+            if raw != 0 {
+                if let Ok(drv) = loader::driver() {
+                    if let Ok(_p) = loader::CtxPushGuard::push_ctx(drv, &self.ctx) {
+                        // SAFETY: `raw` is a live owned `CUstream` destroyed once.
+                        let _ =
+                            unsafe { (drv.cu_stream_destroy)(ptr::without_provenance_mut(raw)) };
+                    }
+                }
             }
         }
     }
 }
 
-struct RawCudaEvent { raw: AtomicUsize, ctx: CudaCtx }
+struct RawCudaEvent {
+    raw: AtomicUsize,
+    ctx: CudaCtx,
+}
 // SAFETY: `CUevent` handles are thread-safe across host threads under context push/pop guards.
 unsafe impl Send for RawCudaEvent {}
 // SAFETY: Event record/query is thread-safe in the CUDA Driver API.
@@ -265,17 +302,23 @@ unsafe impl Sync for RawCudaEvent {}
 impl Drop for RawCudaEvent {
     fn drop(&mut self) {
         let raw = self.raw.swap(0, Ordering::AcqRel);
-        if raw != 0
-            && let Ok(drv) = loader::driver()
-            && let Ok(_p) = loader::CtxPushGuard::push_ctx(drv, &self.ctx)
-        {
-            // SAFETY: `raw` is a live owned `CUevent` destroyed once.
-            let _ = unsafe { (drv.cu_event_destroy)(ptr::without_provenance_mut(raw)) };
+        if raw != 0 {
+            if let Ok(drv) = loader::driver() {
+                if let Ok(_p) = loader::CtxPushGuard::push_ctx(drv, &self.ctx) {
+                    // SAFETY: `raw` is a live owned `CUevent` destroyed once.
+                    let _ = unsafe { (drv.cu_event_destroy)(ptr::without_provenance_mut(raw)) };
+                }
+            }
         }
     }
 }
 
-struct RawHostReg { ptr: AtomicUsize, ctx: CudaCtx, owned: bool, _keep_alive: Option<DmaKeepAlive> }
+struct RawHostReg {
+    ptr: AtomicUsize,
+    ctx: CudaCtx,
+    owned: bool,
+    _keep_alive: Option<DmaKeepAlive>,
+}
 // SAFETY: `RawHostReg` retains `_keep_alive` until after `cuMemHostUnregister` finishes.
 unsafe impl Send for RawHostReg {}
 // SAFETY: Sharing `&RawHostReg` exposes only atomic handle state and immutable metadata.
@@ -283,18 +326,25 @@ unsafe impl Sync for RawHostReg {}
 impl Drop for RawHostReg {
     fn drop(&mut self) {
         let ptr = self.ptr.swap(0, Ordering::AcqRel);
-        if self.owned
-            && ptr != 0
-            && let Ok(drv) = loader::driver()
-            && let Ok(_p) = loader::CtxPushGuard::push_ctx(drv, &self.ctx)
-        {
-            // SAFETY: `ptr` was registered via `cuMemHostRegister_v2` and `_keep_alive` is still live.
-            let _ = unsafe { (drv.cu_mem_host_unregister)(ptr::without_provenance_mut(ptr)) };
+        if self.owned && ptr != 0 {
+            if let Ok(drv) = loader::driver() {
+                if let Ok(_p) = loader::CtxPushGuard::push_ctx(drv, &self.ctx) {
+                    // SAFETY: `ptr` was registered via `cuMemHostRegister_v2` and `_keep_alive` is still live.
+                    let _ =
+                        unsafe { (drv.cu_mem_host_unregister)(ptr::without_provenance_mut(ptr)) };
+                }
+            }
         }
     }
 }
 
-struct RawDeviceSlab { dptr: AtomicU64, byte_len: usize, ctx: CudaCtx, owned: bool, _keep_alive: Option<DmaKeepAlive> }
+struct RawDeviceSlab {
+    dptr: AtomicU64,
+    byte_len: usize,
+    ctx: CudaCtx,
+    owned: bool,
+    _keep_alive: Option<DmaKeepAlive>,
+}
 // SAFETY: `RawDeviceSlab` owns a CUDA device pointer or retains an external keep-alive owner.
 unsafe impl Send for RawDeviceSlab {}
 // SAFETY: Sharing `&RawDeviceSlab` exposes only immutable metadata and atomic teardown state.
@@ -303,26 +353,61 @@ impl Drop for RawDeviceSlab {
     fn drop(&mut self) {
         if self.owned {
             let dptr = self.dptr.swap(0, Ordering::AcqRel);
-            if dptr != 0
-                && let Ok(drv) = loader::driver()
-                && let Ok(_p) = loader::CtxPushGuard::push_ctx(drv, &self.ctx)
-            {
-                // SAFETY: `dptr` was allocated via `cuMemAlloc_v2` and is freed once.
-                let _ = unsafe { (drv.cu_mem_free)(dptr) };
+            if dptr != 0 {
+                if let Ok(drv) = loader::driver() {
+                    if let Ok(_p) = loader::CtxPushGuard::push_ctx(drv, &self.ctx) {
+                        // SAFETY: `dptr` was allocated via `cuMemAlloc_v2` and is freed once.
+                        let _ = unsafe { (drv.cu_mem_free)(dptr) };
+                    }
+                }
             }
         }
     }
 }
 
-impl Clone for CudaCtx { fn clone(&self) -> Self { Self { inner: Arc::clone(&self.inner) } } }
-impl Clone for CudaDeviceSlab { fn clone(&self) -> Self { Self { inner: Arc::clone(&self.inner) } } }
-impl Clone for CudaStream { fn clone(&self) -> Self { Self { inner: Arc::clone(&self.inner) } } }
-impl Clone for CudaEvent { fn clone(&self) -> Self { Self { inner: Arc::clone(&self.inner) } } }
-impl Clone for CudaHostRegistration { fn clone(&self) -> Self { Self { inner: Arc::clone(&self.inner) } } }
+impl Clone for CudaCtx {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+impl Clone for CudaDeviceSlab {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+impl Clone for CudaStream {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+impl Clone for CudaEvent {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+impl Clone for CudaHostRegistration {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
 
 impl Clone for ExternalDeviceSlab {
     fn clone(&self) -> Self {
-        Self { base_addr: self.base_addr, byte_len: self.byte_len, keep_alive: self.keep_alive.clone() }
+        Self {
+            base_addr: self.base_addr,
+            byte_len: self.byte_len,
+            keep_alive: self.keep_alive.clone(),
+        }
     }
 }
 
@@ -354,10 +439,16 @@ impl ExternalDeviceSlab {
         {
             return Err(DriverError::InvalidArgument);
         }
-        Ok(Self { base_addr, byte_len, keep_alive })
+        Ok(Self {
+            base_addr,
+            byte_len,
+            keep_alive,
+        })
     }
 
-    pub fn keep_alive(&self) -> Option<&DmaKeepAlive> { self.keep_alive.as_ref() }
+    pub fn keep_alive(&self) -> Option<&DmaKeepAlive> {
+        self.keep_alive.as_ref()
+    }
 }
 
 impl ExternalStream {
@@ -366,13 +457,17 @@ impl ExternalStream {
     /// # Safety
     /// `raw` must be a valid non-null `CUstream` that outlives any adopted `CudaStream`.
     pub unsafe fn from_raw_ptr(raw: *mut c_void) -> Result<Self, DriverError> {
-        NonZeroUsize::new(raw.addr()).map(Self).ok_or(DriverError::InvalidArgument)
+        NonZeroUsize::new(raw.addr())
+            .map(Self)
+            .ok_or(DriverError::InvalidArgument)
     }
 }
 
 impl CudaCtx {
     fn from_raw(raw: *mut c_void, device: u32) -> Self {
-        Self { inner: Arc::new(RawCudaCtx { raw, device }) }
+        Self {
+            inner: Arc::new(RawCudaCtx { raw, device }),
+        }
     }
 }
 
@@ -392,21 +487,32 @@ impl DeviceAddr {
             raw == 0 <==> r is None,
             r matches Some(a) ==> a.addr_spec() == raw && a.addr_spec() != 0,
     {
-        match NonZeroU64::new(raw) { Some(nz) => Some(Self(nz)), None => None }
+        match NonZeroU64::new(raw) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
     }
 
     #[verifier::external_body]
     pub const fn from_non_zero(raw: NonZeroU64) -> (r: Self)
-        ensures r.addr_spec() == raw.get() && r.addr_spec() != 0,
-    { Self(raw) }
+        ensures
+            r.addr_spec() == raw.get() && r.addr_spec() != 0,
+    {
+        Self(raw)
+    }
 
     #[verifier::external_body]
-    pub const fn as_non_zero(self) -> NonZeroU64 { self.0 }
+    pub const fn as_non_zero(self) -> NonZeroU64 {
+        self.0
+    }
 
     #[verifier::external_body]
     pub const fn get(self) -> (r: u64)
-        ensures r == self.addr_spec() && r != 0,
-    { self.0.get() }
+        ensures
+            r == self.addr_spec() && r != 0,
+    {
+        self.0.get()
+    }
 
     #[verifier::external_body]
     pub const fn checked_add(self, bytes: u64) -> (r: Option<Self>)
@@ -414,7 +520,10 @@ impl DeviceAddr {
             r matches Some(a) ==> a.addr_spec() == self.addr_spec() + bytes && a.addr_spec() != 0,
             r is None <==> self.addr_spec() + bytes > u64::MAX,
     {
-        match self.0.get().checked_add(bytes) { Some(v) => Self::new(v), None => None }
+        match self.0.get().checked_add(bytes) {
+            Some(v) => Self::new(v),
+            None => None,
+        }
     }
 }
 
@@ -425,11 +534,19 @@ pub struct ExternalStream(pub NonZeroUsize);
 
 impl ExternalStream {
     #[verifier::external_body]
-    pub const fn new(raw: NonZeroUsize) -> Self { Self(raw) }
+    pub const fn new(raw: NonZeroUsize) -> Self {
+        Self(raw)
+    }
+
     #[verifier::external_body]
-    pub const fn get(&self) -> NonZeroUsize { self.0 }
+    pub const fn get(&self) -> NonZeroUsize {
+        self.0
+    }
+
     #[verifier::external_body]
-    pub const fn as_usize(&self) -> usize { self.0.get() }
+    pub const fn as_usize(&self) -> usize {
+        self.0.get()
+    }
 }
 
 /// Externally allocated permanently mapped GPU device slab.
@@ -442,43 +559,79 @@ pub struct ExternalDeviceSlab {
 
 impl ExternalDeviceSlab {
     pub uninterp spec fn base_addr_spec(&self) -> u64;
+
     pub uninterp spec fn byte_len_spec(&self) -> usize;
 
     #[verifier::external_body]
-    pub fn base_addr(&self) -> (r: DeviceAddr) ensures r.addr_spec() == self.base_addr_spec() { self.base_addr }
+    pub fn base_addr(&self) -> (r: DeviceAddr)
+        ensures
+            r.addr_spec() == self.base_addr_spec(),
+    {
+        self.base_addr
+    }
+
     #[verifier::external_body]
-    pub fn byte_len(&self) -> (r: usize) ensures r == self.byte_len_spec() { self.byte_len }
+    pub fn byte_len(&self) -> (r: usize)
+        ensures
+            r == self.byte_len_spec(),
+    {
+        self.byte_len
+    }
+
     #[verifier::external_body]
-    pub fn has_keep_alive(&self) -> bool { self.keep_alive.is_some() }
+    pub fn has_keep_alive(&self) -> bool {
+        self.keep_alive.is_some()
+    }
 }
 
 /// GPUDirect RDMA write ordering level reported by the CUDA Driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GdrWritesOrdering { None, Owner, AllDevices }
+pub enum GdrWritesOrdering {
+    None,
+    Owner,
+    AllDevices,
+}
 
 /// Retained CUDA primary context handle bound to a GPU device ordinal.
 #[verifier::external_body]
-pub struct CudaCtx { inner: Arc<RawCudaCtx> }
+pub struct CudaCtx {
+    inner: Arc<RawCudaCtx>,
+}
 
 impl CudaCtx {
     #[verifier::external_body]
-    pub fn retain_primary(device: u32) -> Result<Self, DriverError> { Ok(loader::retain_primary(device)?.1) }
+    pub fn retain_primary(device: u32) -> Result<Self, DriverError> {
+        Ok(loader::retain_primary(device)?.1)
+    }
+
     #[verifier::external_body]
-    pub fn current_or_primary() -> Result<Self, DriverError> { Ok(loader::current_or_primary()?.1) }
+    pub fn current_or_primary() -> Result<Self, DriverError> {
+        Ok(loader::current_or_primary()?.1)
+    }
+
     #[verifier::external_body]
-    pub fn device(&self) -> u32 { self.inner.device }
+    pub fn device(&self) -> u32 {
+        self.inner.device
+    }
+
     #[verifier::external_body]
-    pub fn as_raw(&self) -> usize { self.inner.raw.addr() }
+    pub fn as_raw(&self) -> usize {
+        self.inner.raw.addr()
+    }
 }
 
 /// Owned or externally adopted GPU device memory slab.
 #[verifier::external_body]
-pub struct CudaDeviceSlab { inner: Arc<RawDeviceSlab> }
+pub struct CudaDeviceSlab {
+    inner: Arc<RawDeviceSlab>,
+}
 
 impl CudaDeviceSlab {
     #[verifier::external_body]
     pub fn alloc(device: u32, byte_len: usize) -> Result<Self, DriverError> {
-        if byte_len == 0 { return Err(DriverError::InvalidArgument); }
+        if byte_len == 0 {
+            return Err(DriverError::InvalidArgument);
+        }
         let (drv, ctx) = loader::retain_primary(device)?;
         let _push = loader::CtxPushGuard::push_ctx(drv, &ctx)?;
         let mut dptr = 0u64;
@@ -490,37 +643,70 @@ impl CudaDeviceSlab {
             let _ = unsafe { (drv.cu_mem_free)(dptr) };
             return Err(err);
         }
-        Ok(Self {
-            inner: Arc::new(RawDeviceSlab {
-                dptr: AtomicU64::new(dptr), byte_len, ctx, owned: true, _keep_alive: None,
-            }),
-        })
+        Ok(
+            Self {
+                inner: Arc::new(
+                    RawDeviceSlab {
+                        dptr: AtomicU64::new(dptr),
+                        byte_len,
+                        ctx,
+                        owned: true,
+                        _keep_alive: None,
+                    },
+                ),
+            },
+        )
     }
 
     #[verifier::external_body]
     pub fn adopt_external(device: u32, slab: ExternalDeviceSlab) -> Result<Self, DriverError> {
         let (_drv, ctx) = loader::retain_primary(device)?;
-        Ok(Self {
-            inner: Arc::new(RawDeviceSlab {
-                dptr: AtomicU64::new(slab.base_addr.get()),
-                byte_len: slab.byte_len,
-                ctx,
-                owned: false,
-                _keep_alive: slab.keep_alive,
-            }),
-        })
+        Ok(
+            Self {
+                inner: Arc::new(
+                    RawDeviceSlab {
+                        dptr: AtomicU64::new(slab.base_addr.get()),
+                        byte_len: slab.byte_len,
+                        ctx,
+                        owned: false,
+                        _keep_alive: slab.keep_alive,
+                    },
+                ),
+            },
+        )
     }
 
     #[verifier::external_body]
     pub fn base_addr(&self) -> Result<DeviceAddr, DriverError> {
         DeviceAddr::new(self.inner.dptr.load(Ordering::Acquire)).ok_or(DriverError::Closed)
     }
+
+    /// Compute a bounds-checked device address at `[offset, offset + len)` within this slab.
     #[verifier::external_body]
-    pub fn byte_len(&self) -> usize { self.inner.byte_len }
+    pub fn offset_addr(&self, offset: usize, len: usize) -> Result<u64, DriverError> {
+        let end = offset.checked_add(len).ok_or(DriverError::InvalidArgument)?;
+        if end > self.inner.byte_len {
+            return Err(DriverError::InvalidArgument);
+        }
+        let base = self.base_addr()?.get();
+        base.checked_add(offset as u64).ok_or(DriverError::InvalidArgument)
+    }
+
     #[verifier::external_body]
-    pub fn device(&self) -> u32 { self.inner.ctx.device() }
+    pub fn byte_len(&self) -> usize {
+        self.inner.byte_len
+    }
+
     #[verifier::external_body]
-    pub fn is_owned(&self) -> bool { self.inner.owned }
+    pub fn device(&self) -> u32 {
+        self.inner.ctx.device()
+    }
+
+    #[verifier::external_body]
+    pub fn is_owned(&self) -> bool {
+        self.inner.owned
+    }
+
     #[verifier::external_body]
     pub fn keep_alive(&self) -> DmaKeepAlive {
         DmaKeepAlive::from_arc(Arc::clone(&self.inner) as Arc<dyn Any + Send + Sync>)
@@ -531,23 +717,29 @@ impl CudaDeviceSlab {
     pub fn enable_sync_memops(&self) -> Result<(), DriverError> {
         let drv = loader::driver()?;
         let dptr = self.inner.dptr.load(Ordering::Acquire);
-        if dptr == 0 { return Err(DriverError::Closed); }
+        if dptr == 0 {
+            return Err(DriverError::Closed);
+        }
         let _push = loader::CtxPushGuard::push_ctx(drv, &self.inner.ctx)?;
         let sync_val = 1u32;
         // SAFETY: `sync_val` is a valid `u32` and `dptr` is a live device pointer on this context.
-        loader::check_cu(unsafe {
-            (drv.cu_pointer_set_attribute)(
-                (&sync_val as *const u32).cast(),
-                loader::CU_POINTER_ATTRIBUTE_SYNC_MEMOPS,
-                dptr,
-            )
-        })
+        loader::check_cu(
+            unsafe {
+                (drv.cu_pointer_set_attribute)(
+                    (&sync_val as *const u32).cast(),
+                    loader::CU_POINTER_ATTRIBUTE_SYNC_MEMOPS,
+                    dptr,
+                )
+            },
+        )
     }
 }
 
 /// Non-blocking CUDA stream handle (owned or externally adopted).
 #[verifier::external_body]
-pub struct CudaStream { inner: Arc<RawCudaStream> }
+pub struct CudaStream {
+    inner: Arc<RawCudaStream>,
+}
 
 impl CudaStream {
     #[verifier::external_body]
@@ -557,7 +749,13 @@ impl CudaStream {
         let mut raw: *mut c_void = ptr::null_mut();
         // SAFETY: `raw` is a valid out-pointer under the pushed device context.
         loader::check_cu(unsafe { (drv.cu_stream_create)(&mut raw, loader::STREAM_NON_BLOCKING) })?;
-        Ok(Self { inner: Arc::new(RawCudaStream { raw: AtomicUsize::new(raw.addr()), ctx, owned: true }) })
+        Ok(
+            Self {
+                inner: Arc::new(
+                    RawCudaStream { raw: AtomicUsize::new(raw.addr()), ctx, owned: true },
+                ),
+            },
+        )
     }
 
     #[verifier::external_body]
@@ -569,38 +767,61 @@ impl CudaStream {
         loader::check_cu(unsafe { (drv.cu_device_get)(&mut cu_dev, device as i32) })?;
         let mut stream_ctx: *mut c_void = ptr::null_mut();
         // SAFETY: `ext` carries a caller-validated non-null `CUstream` handle.
-        loader::check_cu(unsafe {
-            (drv.cu_stream_get_ctx)(ptr::without_provenance_mut(ext.as_usize()), &mut stream_ctx)
-        })?;
-        if stream_ctx.is_null() { return Err(DriverError::InvalidArgument); }
+        loader::check_cu(
+            unsafe {
+                (drv.cu_stream_get_ctx)(
+                    ptr::without_provenance_mut(ext.as_usize()),
+                    &mut stream_ctx,
+                )
+            },
+        )?;
+        if stream_ctx.is_null() {
+            return Err(DriverError::InvalidArgument);
+        }
         if stream_ctx != dev_ctx.inner.raw {
             let _sp = loader::CtxPushGuard::push(drv, stream_ctx)?;
             let mut sdev = -1i32;
             // SAFETY: `stream_ctx` is pushed current on this thread.
             loader::check_cu(unsafe { (drv.cu_ctx_get_device)(&mut sdev) })?;
-            if sdev != cu_dev { return Err(DriverError::InvalidArgument); }
+            if sdev != cu_dev {
+                return Err(DriverError::InvalidArgument);
+            }
         }
-        Ok(Self {
-            inner: Arc::new(RawCudaStream {
-                raw: AtomicUsize::new(ext.as_usize()),
-                ctx: CudaCtx::from_raw(stream_ctx, device),
-                owned: false,
-            }),
-        })
+        Ok(
+            Self {
+                inner: Arc::new(
+                    RawCudaStream {
+                        raw: AtomicUsize::new(ext.as_usize()),
+                        ctx: CudaCtx::from_raw(stream_ctx, device),
+                        owned: false,
+                    },
+                ),
+            },
+        )
     }
 
     #[verifier::external_body]
-    pub fn device(&self) -> u32 { self.inner.ctx.device() }
+    pub fn device(&self) -> u32 {
+        self.inner.ctx.device()
+    }
+
     #[verifier::external_body]
-    pub fn as_raw(&self) -> usize { self.inner.raw.load(Ordering::Acquire) }
+    pub fn as_raw(&self) -> usize {
+        self.inner.raw.load(Ordering::Acquire)
+    }
+
     #[verifier::external_body]
-    pub fn is_owned(&self) -> bool { self.inner.owned }
+    pub fn is_owned(&self) -> bool {
+        self.inner.owned
+    }
 
     #[verifier::external_body]
     pub fn synchronize(&self) -> Result<(), DriverError> {
         let drv = loader::driver()?;
         let raw = self.inner.raw.load(Ordering::Acquire);
-        if raw == 0 { return Err(DriverError::Closed); }
+        if raw == 0 {
+            return Err(DriverError::Closed);
+        }
         let _push = loader::CtxPushGuard::push_ctx(drv, &self.inner.ctx)?;
         // SAFETY: `raw` is a live `CUstream` under its owning context.
         loader::check_cu(unsafe { (drv.cu_stream_synchronize)(ptr::without_provenance_mut(raw)) })
@@ -614,7 +835,9 @@ impl CudaStream {
             return Ok(());
         }
         let raw = self.inner.raw.swap(0, Ordering::AcqRel);
-        if raw == 0 { return Ok(()); }
+        if raw == 0 {
+            return Ok(());
+        }
         let _push = loader::CtxPushGuard::push_ctx(drv, &self.inner.ctx)?;
         // SAFETY: `raw` was atomically claimed once for destruction.
         loader::check_cu(unsafe { (drv.cu_stream_destroy)(ptr::without_provenance_mut(raw)) })
@@ -623,7 +846,9 @@ impl CudaStream {
 
 /// Disable-timing CUDA event handle for asynchronous stream fences and non-blocking polling.
 #[verifier::external_body]
-pub struct CudaEvent { inner: Arc<RawCudaEvent> }
+pub struct CudaEvent {
+    inner: Arc<RawCudaEvent>,
+}
 
 impl CudaEvent {
     #[verifier::external_body]
@@ -641,12 +866,19 @@ impl CudaEvent {
         let drv = loader::driver()?;
         let ev = self.inner.raw.load(Ordering::Acquire);
         let st = stream.inner.raw.load(Ordering::Acquire);
-        if ev == 0 || st == 0 { return Err(DriverError::Closed); }
+        if ev == 0 || st == 0 {
+            return Err(DriverError::Closed);
+        }
         let _push = loader::CtxPushGuard::push_ctx(drv, &stream.inner.ctx)?;
         // SAFETY: Both `ev` and `st` are live CUDA handles under `stream`'s context.
-        loader::check_cu(unsafe {
-            (drv.cu_event_record)(ptr::without_provenance_mut(ev), ptr::without_provenance_mut(st))
-        })
+        loader::check_cu(
+            unsafe {
+                (drv.cu_event_record)(
+                    ptr::without_provenance_mut(ev),
+                    ptr::without_provenance_mut(st),
+                )
+            },
+        )
     }
 
     /// Non-blocking completion query: `Ok(true)` if ready, `Ok(false)` if `CUDA_ERROR_NOT_READY`.
@@ -654,7 +886,9 @@ impl CudaEvent {
     pub fn query(&self) -> Result<bool, DriverError> {
         let drv = loader::driver()?;
         let ev = self.inner.raw.load(Ordering::Acquire);
-        if ev == 0 { return Err(DriverError::Closed); }
+        if ev == 0 {
+            return Err(DriverError::Closed);
+        }
         let _push = loader::CtxPushGuard::push_ctx(drv, &self.inner.ctx)?;
         // SAFETY: `ev` is a live `CUevent` handle under its owning context.
         match unsafe { (drv.cu_event_query)(ptr::without_provenance_mut(ev)) } {
@@ -665,15 +899,22 @@ impl CudaEvent {
     }
 
     #[verifier::external_body]
-    pub fn device(&self) -> u32 { self.inner.ctx.device() }
+    pub fn device(&self) -> u32 {
+        self.inner.ctx.device()
+    }
+
     #[verifier::external_body]
-    pub fn as_raw(&self) -> usize { self.inner.raw.load(Ordering::Acquire) }
+    pub fn as_raw(&self) -> usize {
+        self.inner.raw.load(Ordering::Acquire)
+    }
 
     #[verifier::external_body]
     pub fn destroy(self) -> Result<(), DriverError> {
         let drv = loader::driver()?;
         let raw = self.inner.raw.swap(0, Ordering::AcqRel);
-        if raw == 0 { return Ok(()); }
+        if raw == 0 {
+            return Ok(());
+        }
         let _push = loader::CtxPushGuard::push_ctx(drv, &self.inner.ctx)?;
         // SAFETY: `raw` was atomically claimed once for explicit destruction.
         loader::check_cu(unsafe { (drv.cu_event_destroy)(ptr::without_provenance_mut(raw)) })
@@ -682,11 +923,15 @@ impl CudaEvent {
 
 /// RAII handle for portable CUDA host memory registration (`cuMemHostRegister_v2`).
 #[verifier::external_body]
-pub struct CudaHostRegistration { inner: Arc<RawHostReg> }
+pub struct CudaHostRegistration {
+    inner: Arc<RawHostReg>,
+}
 
 impl CudaHostRegistration {
     #[verifier::external_body]
-    pub fn as_raw(&self) -> usize { self.inner.ptr.load(Ordering::Acquire) }
+    pub fn as_raw(&self) -> usize {
+        self.inner.ptr.load(Ordering::Acquire)
+    }
 }
 
 #[verifier::external_body]
@@ -703,12 +948,20 @@ pub fn stream_wait_event(stream: &CudaStream, event: &CudaEvent) -> Result<(), D
     let drv = loader::driver()?;
     let st = stream.inner.raw.load(Ordering::Acquire);
     let ev = event.inner.raw.load(Ordering::Acquire);
-    if st == 0 || ev == 0 { return Err(DriverError::Closed); }
+    if st == 0 || ev == 0 {
+        return Err(DriverError::Closed);
+    }
     let _push = loader::CtxPushGuard::push_ctx(drv, &stream.inner.ctx)?;
     // SAFETY: Both `st` and `ev` are live CUDA handles; flags = 0 per CUDA Driver API.
-    loader::check_cu(unsafe {
-        (drv.cu_stream_wait_event)(ptr::without_provenance_mut(st), ptr::without_provenance_mut(ev), 0)
-    })
+    loader::check_cu(
+        unsafe {
+            (drv.cu_stream_wait_event)(
+                ptr::without_provenance_mut(st),
+                ptr::without_provenance_mut(ev),
+                0,
+            )
+        },
+    )
 }
 
 /// Enqueue an asynchronous H2D, D2H, or D2D copy via unified `cuMemcpyAsync`.
@@ -717,15 +970,26 @@ pub fn stream_wait_event(stream: &CudaStream, event: &CudaEvent) -> Result<(), D
 /// `[src, src + len)` and `[dst, dst + len)` must be valid pinned-host or device UVA ranges
 /// remaining live until `stream` completes this copy.
 #[verifier::external_body]
-pub unsafe fn memcpy_async(dst: u64, src: u64, len: usize, stream: &CudaStream) -> Result<(), DriverError> {
+pub unsafe fn memcpy_async(dst: u64, src: u64, len: usize, stream: &CudaStream) -> Result<
+    (),
+    DriverError,
+> {
     let drv = loader::driver()?;
-    if dst == 0 || src == 0 { return Err(DriverError::InvalidArgument); }
-    if len == 0 { return Ok(()); }
+    if dst == 0 || src == 0 {
+        return Err(DriverError::InvalidArgument);
+    }
+    if len == 0 {
+        return Ok(());
+    }
     let st = stream.inner.raw.load(Ordering::Acquire);
-    if st == 0 { return Err(DriverError::Closed); }
+    if st == 0 {
+        return Err(DriverError::Closed);
+    }
     let _push = loader::CtxPushGuard::push_ctx(drv, &stream.inner.ctx)?;
     // SAFETY: Caller guarantees valid UVA/pinned addresses for `len` bytes until completion.
-    loader::check_cu(unsafe { (drv.cu_memcpy_async)(dst, src, len, ptr::without_provenance_mut(st)) })
+    loader::check_cu(
+        unsafe { (drv.cu_memcpy_async)(dst, src, len, ptr::without_provenance_mut(st)) },
+    )
 }
 
 /// Pin an existing host buffer for portable multi-GPU DMA via `cuMemHostRegister_v2`.
@@ -743,21 +1007,111 @@ pub unsafe fn host_register_portable(
     }
     let (drv, ctx) = loader::current_or_primary()?;
     // SAFETY: Caller guarantees `[ptr, ptr + len)` is live host memory retained by `keep_alive`.
-    loader::check_cu(unsafe {
-        (drv.cu_mem_host_register)(ptr.cast(), len, loader::HOST_REGISTER_PORTABLE)
-    })?;
-    Ok(CudaHostRegistration {
-        inner: Arc::new(RawHostReg {
-            ptr: AtomicUsize::new(ptr.addr()), ctx, owned: true, _keep_alive: keep_alive,
-        }),
-    })
+    loader::check_cu(
+        unsafe { (drv.cu_mem_host_register)(ptr.cast(), len, loader::HOST_REGISTER_PORTABLE) },
+    )?;
+    Ok(
+        CudaHostRegistration {
+            inner: Arc::new(
+                RawHostReg {
+                    ptr: AtomicUsize::new(ptr.addr()),
+                    ctx,
+                    owned: true,
+                    _keep_alive: keep_alive,
+                },
+            ),
+        },
+    )
+}
+
+/// Safe bounds-checked portable host registration for a `HostSlab` (pins `keep_alive`).
+#[verifier::external_body]
+pub fn host_register_slab(slab: &HostSlab) -> Result<CudaHostRegistration, DriverError> {
+    let ptr = slab.as_ptr().cast_mut();
+    let len = slab.byte_len();
+    if ptr.is_null() || len == 0 || ptr.addr().checked_add(len).is_none() {
+        return Err(DriverError::InvalidArgument);
+    }
+    let (drv, ctx) = loader::current_or_primary()?;
+    let flags = loader::HOST_REGISTER_PORTABLE | if slab.is_read_only() {
+        loader::HOST_REGISTER_READ_ONLY
+    } else {
+        0
+    };
+    // SAFETY: `slab` is live and retained by `keep_alive` until after `cuMemHostUnregister`.
+    loader::check_cu(unsafe { (drv.cu_mem_host_register)(ptr.cast(), len, flags) })?;
+    Ok(
+        CudaHostRegistration {
+            inner: Arc::new(
+                RawHostReg {
+                    ptr: AtomicUsize::new(ptr.addr()),
+                    ctx,
+                    owned: true,
+                    _keep_alive: Some(slab.keep_alive()),
+                },
+            ),
+        },
+    )
+}
+
+/// Safe bounds-checked asynchronous host-to-device copy via `cuMemcpyAsync`.
+#[verifier::external_body]
+pub fn memcpy_h2d_async(
+    dst: &CudaDeviceSlab,
+    dst_offset: usize,
+    src: &HostSlab,
+    src_offset: usize,
+    len: usize,
+    stream: &CudaStream,
+) -> Result<(), DriverError> {
+    let dst_addr = dst.offset_addr(dst_offset, len)?;
+    let src_addr = src.offset_addr(src_offset, len)?;
+    // SAFETY: Both slabs are live and bounds-checked above; caller orders stream completion.
+    unsafe { memcpy_async(dst_addr, src_addr, len, stream) }
+}
+
+/// Safe bounds-checked asynchronous device-to-host copy via `cuMemcpyAsync`.
+#[verifier::external_body]
+pub fn memcpy_d2h_async(
+    dst: &HostSlab,
+    dst_offset: usize,
+    src: &CudaDeviceSlab,
+    src_offset: usize,
+    len: usize,
+    stream: &CudaStream,
+) -> Result<(), DriverError> {
+    if dst.is_read_only() {
+        return Err(DriverError::InvalidArgument);
+    }
+    let dst_addr = dst.offset_addr(dst_offset, len)?;
+    let src_addr = src.offset_addr(src_offset, len)?;
+    // SAFETY: Both slabs are live, writable/readable, and bounds-checked above.
+    unsafe { memcpy_async(dst_addr, src_addr, len, stream) }
+}
+
+/// Safe bounds-checked asynchronous device-to-device copy via `cuMemcpyAsync`.
+#[verifier::external_body]
+pub fn memcpy_d2d_async(
+    dst: &CudaDeviceSlab,
+    dst_offset: usize,
+    src: &CudaDeviceSlab,
+    src_offset: usize,
+    len: usize,
+    stream: &CudaStream,
+) -> Result<(), DriverError> {
+    let dst_addr = dst.offset_addr(dst_offset, len)?;
+    let src_addr = src.offset_addr(src_offset, len)?;
+    // SAFETY: Both device slabs are live and bounds-checked above.
+    unsafe { memcpy_async(dst_addr, src_addr, len, stream) }
 }
 
 #[verifier::external_body]
 pub fn host_unregister(reg: CudaHostRegistration) -> Result<(), DriverError> {
     let drv = loader::driver()?;
     let ptr = reg.inner.ptr.swap(0, Ordering::AcqRel);
-    if !reg.inner.owned || ptr == 0 { return Ok(()); }
+    if !reg.inner.owned || ptr == 0 {
+        return Ok(());
+    }
     let _push = loader::CtxPushGuard::push_ctx(drv, &reg.inner.ctx)?;
     // SAFETY: `ptr` was registered via `cuMemHostRegister_v2` and `_keep_alive` stays live until `reg` drops.
     loader::check_cu(unsafe { (drv.cu_mem_host_unregister)(ptr::without_provenance_mut(ptr)) })
@@ -765,8 +1119,12 @@ pub fn host_unregister(reg: CudaHostRegistration) -> Result<(), DriverError> {
 
 #[verifier::external_body]
 pub fn enable_peer_access(device: u32, peer: u32) -> Result<(), DriverError> {
-    if device == peer { return Ok(()); }
-    if device > i32::MAX as u32 || peer > i32::MAX as u32 { return Err(DriverError::InvalidArgument); }
+    if device == peer {
+        return Ok(());
+    }
+    if device > i32::MAX as u32 || peer > i32::MAX as u32 {
+        return Err(DriverError::InvalidArgument);
+    }
     let (drv, ctx) = loader::retain_primary(device)?;
     let (mut cu_dev, mut cu_peer, mut can_access) = (0i32, 0i32, 0i32);
     // SAFETY: Valid out-pointers and range-checked device ordinals.
@@ -789,25 +1147,49 @@ pub fn enable_peer_access(device: u32, peer: u32) -> Result<(), DriverError> {
 
 #[verifier::external_body]
 pub fn gdr_writes_ordering(device: u32) -> Result<GdrWritesOrdering, DriverError> {
-    if device > i32::MAX as u32 { return Err(DriverError::InvalidArgument); }
+    if device > i32::MAX as u32 {
+        return Err(DriverError::InvalidArgument);
+    }
     let drv = loader::driver()?;
     let (mut cu_dev, mut val) = (0i32, 0i32);
     // SAFETY: Valid out-pointers and device ordinal.
     loader::check_cu(unsafe { (drv.cu_device_get)(&mut cu_dev, device as i32) })?;
     // SAFETY: Valid device handle and attribute enum.
-    loader::check_cu(unsafe { (drv.cu_device_get_attribute)(&mut val, loader::DEV_ATTR_GDR_WRITES_ORDERING, cu_dev) })?;
-    Ok(if val >= 200 { GdrWritesOrdering::AllDevices } else if val >= 100 { GdrWritesOrdering::Owner } else { GdrWritesOrdering::None })
+    loader::check_cu(
+        unsafe {
+            (drv.cu_device_get_attribute)(&mut val, loader::DEV_ATTR_GDR_WRITES_ORDERING, cu_dev)
+        },
+    )?;
+    Ok(
+        if val >= 200 {
+            GdrWritesOrdering::AllDevices
+        } else if val >= 100 {
+            GdrWritesOrdering::Owner
+        } else {
+            GdrWritesOrdering::None
+        },
+    )
 }
 
 #[verifier::external_body]
 pub fn gdr_flush_writes_supported(device: u32) -> Result<bool, DriverError> {
-    if device > i32::MAX as u32 { return Err(DriverError::InvalidArgument); }
+    if device > i32::MAX as u32 {
+        return Err(DriverError::InvalidArgument);
+    }
     let drv = loader::driver()?;
     let (mut cu_dev, mut val) = (0i32, 0i32);
     // SAFETY: Valid out-pointers and device ordinal.
     loader::check_cu(unsafe { (drv.cu_device_get)(&mut cu_dev, device as i32) })?;
     // SAFETY: Valid device handle and attribute enum.
-    loader::check_cu(unsafe { (drv.cu_device_get_attribute)(&mut val, loader::DEV_ATTR_GDR_FLUSH_WRITES_OPTIONS, cu_dev) })?;
+    loader::check_cu(
+        unsafe {
+            (drv.cu_device_get_attribute)(
+                &mut val,
+                loader::DEV_ATTR_GDR_FLUSH_WRITES_OPTIONS,
+                cu_dev,
+            )
+        },
+    )?;
     Ok((val & loader::GDR_FLUSH_WRITES_OPTION_HOST) != 0 && drv.cu_flush_gdr_writes.is_some())
 }
 
@@ -818,7 +1200,9 @@ pub fn flush_gdr_writes(device: u32) -> Result<(), DriverError> {
     let _push = loader::CtxPushGuard::push_ctx(drv, &ctx)?;
     let flush_fn = drv.cu_flush_gdr_writes.ok_or(DriverError::NotSupported)?;
     // SAFETY: Primary context for `device` is pushed current on this thread.
-    loader::check_cu(unsafe { flush_fn(loader::GDR_FLUSH_TARGET_CURRENT_CTX, loader::GDR_FLUSH_SCOPE_TO_OWNER) })
+    loader::check_cu(
+        unsafe { flush_fn(loader::GDR_FLUSH_TARGET_CURRENT_CTX, loader::GDR_FLUSH_SCOPE_TO_OWNER) },
+    )
 }
 
 } // verus!

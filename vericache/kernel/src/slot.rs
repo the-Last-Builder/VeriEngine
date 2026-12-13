@@ -2,7 +2,9 @@
 //! `MutTicket`, observed reclamation, ordered handoff, and `SlotTable`.
 #[cfg(verus_only)]
 use crate::provenance::{
-    event_succeeded, preserves_slot, replica_survives_disjoint_writes, replica_valid,
+    complete_receipts, effect_implies, event_succeeded, lemma_closure_from_subset,
+    lemma_complete_receipts_insert, preserves_slot, replica_survives_disjoint_writes,
+    replica_valid, source_slice_valid,
 };
 use crate::provenance::{
     FenceRight, KnowledgeLedger, Knows, PendingWriteProof, ShareLease, SlotToken, UnusedEvent,
@@ -14,15 +16,19 @@ use crate::timeline::{
     lemma_monotone_preserves_ticket, lemma_monotone_preserves_ticket_covers, timelines_monotone,
 };
 use crate::types::{
-    ArenaId, MonitorError, ScopedKey, SlotId, SlotState, TenantId, Ticket, TierId, TierStats,
-    VersionId, FLAG_READ_OVERFLOW, INLINE_READ_TICKETS, MAX_SLOTS, STATE_DRAINING, STATE_EMPTY,
-    STATE_MUTABLE, STATE_PUBLISHED, STATE_SEALING,
+    ArenaId, MonitorError, ScopedKey, SlotId, SlotState, SubRange, TenantId, Ticket, TierId,
+    TierStats, VersionId, FLAG_READ_OVERFLOW, INLINE_READ_TICKETS, MAX_SLOTS, MAX_TICKET_SEQ,
+    STATE_DRAINING, STATE_EMPTY, STATE_MUTABLE, STATE_PUBLISHED, STATE_SEALING,
 };
+#[cfg(verus_only)]
+use vericache_tokens::space::Access;
+#[cfg(verus_only)]
+use vericache_tokens::storage_domain::{copy_access, copy_effect, splice_bytes, write_access};
 use vericache_tokens::storage_domain::{
     MemorySpace, NodeId, SlotLoc, SlotRef, TransferDomain, TransferEvent, TransferShare,
 };
 #[cfg(verus_only)]
-use vericache_tokens::tracked::{ordered_or_absent, slot_base_frontier};
+use vericache_tokens::tracked::{closure_from, ordered_or_absent, slot_base_frontier};
 use vericache_tokens::tracked::{Frontier, HistoryTokenTransitions, HistoryTokens, Slot};
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
@@ -592,6 +598,221 @@ impl SlotMeta {
         true
     }
 
+    pub open spec fn tickets_retired(self, ovf: Seq<u64>, timelines: &TimelineTable) -> bool {
+        &&& timelines.retired(self.last_write_ticket)
+        &&& if self.overflow() {
+            Self::overflow_retired(ovf, timelines)
+        } else {
+            self.inline_reads_retired(timelines)
+        }
+    }
+
+    pub open spec fn tickets_ordered_on(self, timelines: &TimelineTable, target_tl: u16) -> bool {
+        &&& (target_tl as usize) < timelines.count_spec()
+        &&& timelines.kind_spec(target_tl).is_fifo()
+        &&& !self.overflow()
+        &&& Self::ticket_ordered_on(self.last_write_ticket, timelines, target_tl)
+        &&& forall|i: int|
+            0 <= i < 4 ==> Self::ticket_ordered_on(
+                #[trigger] self.inline_read_tickets[i],
+                timelines,
+                target_tl,
+            )
+    }
+
+    pub open spec fn tickets_admitted(
+        self,
+        ovf: Seq<u64>,
+        timelines: &TimelineTable,
+        tl_opt: Option<u16>,
+    ) -> bool {
+        self.tickets_retired(ovf, timelines) || match tl_opt {
+            Some(tl) => self.tickets_ordered_on(timelines, tl),
+            None => false,
+        }
+    }
+
+    pub open spec fn last_write_admitted(
+        self,
+        timelines: &TimelineTable,
+        tl_opt: Option<u16>,
+    ) -> bool {
+        timelines.retired(self.last_write_ticket) || match tl_opt {
+            Some(tl) => (tl as usize) < timelines.count_spec() && timelines.kind_spec(tl).is_fifo()
+                && Self::ticket_ordered_on(self.last_write_ticket, timelines, tl),
+            None => false,
+        }
+    }
+
+    pub fn is_tickets_retired(&self, ovf: &[u64], timelines: &TimelineTable) -> (ok: bool)
+        requires
+            timelines.bounds_ok(),
+            self.valid_tickets(timelines),
+            Self::overflow_bounded(ovf@, timelines),
+        ensures
+            ok == self.tickets_retired(ovf@, timelines),
+    {
+        if !timelines.is_retired(self.last_write_ticket) {
+            return false;
+        }
+        if (self.flags & FLAG_READ_OVERFLOW) != 0 {
+            proof {
+                timelines.lemma_count_bounded();
+            }
+            let mut t: usize = 0;
+            while t < ovf.len()
+                invariant
+                    t <= ovf@.len(),
+                    self.overflow(),
+                    timelines.bounds_ok(),
+                    timelines.count_spec() <= crate::types::MAX_TIMELINES,
+                    Self::overflow_bounded(ovf@, timelines),
+                    forall|j: int|
+                        0 <= j < t ==> #[trigger] ovf@[j] == 0 || ((j as nat)
+                            < timelines.count_spec() && ovf@[j] <= timelines.confirmed_seq_spec(
+                            j as u16,
+                        )),
+                decreases ovf@.len() - t,
+            {
+                let seq = ovf[t];
+                if seq > 0 {
+                    let conf = match timelines.confirmed_seq(t as u16) {
+                        Some(c) => c,
+                        None => return false,
+                    };
+                    if seq > conf {
+                        assert(ovf@[t as int] > 0);
+                        assert(!Self::overflow_retired(ovf@, timelines));
+                        return false;
+                    }
+                }
+                t += 1;
+            }
+            true
+        } else {
+            let mut i: usize = 0;
+            while i < 4
+                invariant
+                    i <= 4,
+                    !self.overflow(),
+                    timelines.bounds_ok(),
+                    self.valid_tickets(timelines),
+                    forall|j: int|
+                        0 <= j < i ==> timelines.retired(#[trigger] self.inline_read_tickets[j]),
+                decreases 4 - i,
+            {
+                if !timelines.is_retired(self.inline_read_tickets[i]) {
+                    assert(!self.inline_reads_retired(timelines));
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+    }
+
+    pub fn is_tickets_ordered_on(&self, timelines: &TimelineTable, target_tl: u16) -> (ok: bool)
+        requires
+            timelines.bounds_ok(),
+            self.valid_tickets(timelines),
+        ensures
+            ok == self.tickets_ordered_on(timelines, target_tl),
+    {
+        let kind = match timelines.kind(target_tl) {
+            Some(k) => k,
+            None => return false,
+        };
+        if !kind.is_fifo_exec() || (self.flags & FLAG_READ_OVERFLOW) != 0 {
+            return false;
+        }
+        let next_s = match timelines.next_seq(target_tl) {
+            Some(n) => n,
+            None => return false,
+        };
+        let lw = self.last_write_ticket;
+        if !timelines.is_retired(lw) && !(lw.is_some() && lw.timeline == target_tl && lw.seq
+            < next_s) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < 4
+            invariant
+                i <= 4,
+                timelines.bounds_ok(),
+                self.valid_tickets(timelines),
+                (target_tl as usize) < timelines.count_spec(),
+                next_s == timelines.next_seq_spec(target_tl),
+                forall|j: int|
+                    0 <= j < i ==> Self::ticket_ordered_on(
+                        #[trigger] self.inline_read_tickets[j],
+                        timelines,
+                        target_tl,
+                    ),
+            decreases 4 - i,
+        {
+            let k = self.inline_read_tickets[i];
+            if !timelines.is_retired(k) && !(k.is_some() && k.timeline == target_tl && k.seq
+                < next_s) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    pub fn is_tickets_admitted(
+        &self,
+        ovf: &[u64],
+        timelines: &TimelineTable,
+        tl_opt: Option<u16>,
+    ) -> (ok: bool)
+        requires
+            timelines.bounds_ok(),
+            self.valid_tickets(timelines),
+            Self::overflow_bounded(ovf@, timelines),
+        ensures
+            ok == self.tickets_admitted(ovf@, timelines, tl_opt),
+    {
+        if self.is_tickets_retired(ovf, timelines) {
+            return true;
+        }
+        match tl_opt {
+            Some(tl) => self.is_tickets_ordered_on(timelines, tl),
+            None => false,
+        }
+    }
+
+    pub fn is_last_write_admitted(&self, timelines: &TimelineTable, tl_opt: Option<u16>) -> (ok:
+        bool)
+        requires
+            timelines.bounds_ok(),
+            self.valid_tickets(timelines),
+        ensures
+            ok == self.last_write_admitted(timelines, tl_opt),
+    {
+        if timelines.is_retired(self.last_write_ticket) {
+            return true;
+        }
+        match tl_opt {
+            Some(tl) => {
+                let kind = match timelines.kind(tl) {
+                    Some(k) => k,
+                    None => return false,
+                };
+                if !kind.is_fifo_exec() {
+                    return false;
+                }
+                let next_s = match timelines.next_seq(tl) {
+                    Some(n) => n,
+                    None => return false,
+                };
+                let lw = self.last_write_ticket;
+                lw.is_some() && lw.timeline == tl && lw.seq < next_s
+            },
+            None => false,
+        }
+    }
+
     fn insert_overflow_ticket(ovf: &mut Vec<u64>, timelines: &TimelineTable, k: Ticket)
         requires
             timelines.bounds_ok(),
@@ -1140,8 +1361,10 @@ pub open spec fn slot_provenance_ok(
         &&& meta.key.arena == meta.arena
         &&& meta.version != VersionId::NONE
         &&& g.cert matches Some(c) && c.slot == g.slot_ref && replica_valid(*ledger, node, c)
-        &&& g.version_binding matches Some(vb) && vb.instance_id() == ver_id && vb.key()
-            == meta.version && vb.value() == g.cert.unwrap().bytes
+        &&& g.version_binding matches Some(vb) && vb.instance_id() == ver_id && vb.key() == (
+            node,
+            meta.version.0,
+        ) && vb.value() == g.cert.unwrap().bytes
     })
 }
 
@@ -1445,7 +1668,6 @@ pub(crate) proof fn revoke_one_share(
     tracked unused_fence: UnusedEvent,
     existing_shares: Set<TransferShare>,
     tracked ledger: &mut KnowledgeLedger,
-    tracked fence_knows: Knows,
     node: NodeId,
 ) -> (tracked out: SlotToken)
     requires
@@ -1454,8 +1676,6 @@ pub(crate) proof fn revoke_one_share(
         _fence_right.instance_id() == inst.id(),
         _fence_right.loc() == tok.loc(),
         unused_fence.instance_id() == inst.id(),
-        fence_knows.instance_id() == inst.id(),
-        fence_knows.set().contains((node, unused_fence.element())),
         old(ledger).valid(inst.id(), node),
         existing_shares.contains(_fence_right.share()),
         tok.value() is Lent,
@@ -1480,6 +1700,7 @@ pub(crate) proof fn revoke_one_share(
         final(ledger).citations(node).contains(unused_fence.element()),
         final(ledger).revoked.dom().contains((tok.loc(), _fence_right.share())),
         final(ledger).revoked.map()[(tok.loc(), _fence_right.share())] == unused_fence.element(),
+        complete_receipts(*old(ledger)) ==> complete_receipts(*final(ledger)),
         forall|e: TransferEvent| #[trigger]
             final(ledger).submitted.dom().contains(e) && !old(ledger).submitted.dom().contains(e)
                 ==> final(ledger).submitted.map()[e].access.writes == ISet::<SlotLoc>::empty(),
@@ -1506,8 +1727,17 @@ pub(crate) proof fn revoke_one_share(
     let ghost l0 = *ledger;
     ledger.record_submitted(sub_tok);
     let ghost l1 = *ledger;
+    if complete_receipts(l0) {
+        lemma_complete_receipts_insert(l0, l1, fence_ev);
+    }
     ledger.record_revoked_map(rev_map);
     let ghost l2 = *ledger;
+    let tracked fence_knows = inst.observe(
+        node,
+        ISet::empty().insert(fence_ev),
+        ledger.submitted.map(),
+        &ledger.submitted,
+    );
     ledger.record_knows(fence_knows);
     KnowledgeLedger::lemma_extends_trans(l0, l1, l2);
     KnowledgeLedger::lemma_extends_trans(l0, l2, *ledger);
@@ -1647,11 +1877,109 @@ impl SlotTable {
         }
     }
 
+    pub proof fn lemma_no_pins_when_unpinned(
+        &self,
+        sid: SlotId,
+        id: InstanceId,
+        ver_id: InstanceId,
+        node: NodeId,
+        timelines: &TimelineTable,
+        ledger: &KnowledgeLedger,
+    )
+        requires
+            self.well_formed(id, ver_id, node, timelines, ledger),
+            self.valid_slot_id(sid),
+            self.meta_spec(sid).state == STATE_EMPTY || self.meta_spec(sid).state == STATE_MUTABLE
+                || self.meta_spec(sid).reclaimable(self.overflow_spec(sid), timelines),
+        ensures
+            self.ghost_spec(sid).active_pin_shares.len() == 0,
+            self.ghost_spec(sid).active_fenced_shares.len() == 0,
+    {
+        let i = sid.0 as int;
+        assert(slot_well_formed(
+            self.metas@[i],
+            self.overflow@[i]@,
+            self.ghosts@[i as nat],
+            id,
+            ver_id,
+            node,
+            timelines,
+            ledger,
+        ));
+    }
+
+    pub proof fn lemma_len_le_max(
+        &self,
+        id: InstanceId,
+        ver_id: InstanceId,
+        node: NodeId,
+        timelines: &TimelineTable,
+        ledger: &KnowledgeLedger,
+    )
+        requires
+            self.well_formed(id, ver_id, node, timelines, ledger),
+        ensures
+            self.len_spec() <= MAX_SLOTS,
+    {
+    }
+
     pub fn slot_count(&self) -> (n: usize)
         ensures
             n as nat == self.len_spec(),
     {
         self.metas.len()
+    }
+
+    pub fn frame_index(
+        &self,
+        slot: SlotId,
+        Ghost(id): Ghost<InstanceId>,
+        Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
+        Ghost(timelines): Ghost<&TimelineTable>,
+        Tracked(ledger): Tracked<&KnowledgeLedger>,
+    ) -> (r: Result<u32, MonitorError>)
+        requires
+            self.well_formed(id, ver_id, node, timelines, ledger),
+        ensures
+            match r {
+                Ok(fi) => self.valid_slot_id(slot) && fi == self.frame_index_spec(slot),
+                Err(_) => !self.valid_slot_id(slot),
+            },
+    {
+        let idx = slot.0 as usize;
+        if idx >= self.frame_indices.len() {
+            return Err(MonitorError::InvalidSlot);
+        }
+        Ok(self.frame_indices[idx])
+    }
+
+    pub fn is_slot_reclaimable(
+        &self,
+        slot: SlotId,
+        timelines: &TimelineTable,
+        Ghost(id): Ghost<InstanceId>,
+        Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
+        Tracked(ledger): Tracked<&KnowledgeLedger>,
+    ) -> (ok: bool)
+        requires
+            timelines.well_formed(id, node, ledger),
+            self.well_formed(id, ver_id, node, timelines, ledger),
+        ensures
+            ok == (self.valid_slot_id(slot) && self.meta_spec(slot).reclaimable(
+                self.overflow_spec(slot),
+                timelines,
+            )),
+    {
+        proof {
+            timelines.lemma_well_formed_bounds(id, node, ledger);
+        }
+        let idx = slot.0 as usize;
+        if idx >= self.metas.len() {
+            return false;
+        }
+        self.metas[idx].is_reclaimable(self.overflow[idx].as_slice(), timelines)
     }
 
     pub fn slot_meta(&self, slot: SlotId) -> (r: Result<SlotMeta, MonitorError>)
@@ -1848,7 +2176,7 @@ impl SlotTable {
             self.meta_spec(slot).state == STATE_PUBLISHED,
         ensures
             vb.instance_id() == ver_id,
-            vb.key() == self.meta_spec(slot).version,
+            vb.key() == (node, self.meta_spec(slot).version.0),
     {
         let tracked g = self.ghosts.borrow().tracked_borrow(slot.0 as nat);
         assert(self.metas@[slot.0 as int].state == STATE_PUBLISHED);
@@ -1895,6 +2223,8 @@ impl SlotTable {
         arena: ArenaId,
         tier: TierId,
         slot_bytes: u64,
+        node: NodeId,
+        space: MemorySpace,
     ) -> bool {
         forall|s: SlotId|
             #![trigger self.meta_spec(s)]
@@ -1904,6 +2234,11 @@ impl SlotTable {
                 let g = self.ghost_spec(s);
                 &&& m.state == STATE_EMPTY && m.tier == tier && m.arena == arena
                 &&& g.slot_ref.slot_len == slot_bytes
+                &&& g.slot_ref.loc == (SlotLoc {
+                    node,
+                    space,
+                    slot_index: ((s.0 as nat) - lo) as nat,
+                })
                 &&& g.active_pin_shares == Set::<TransferShare>::empty()
                 &&& g.active_fenced_shares == Set::<TransferShare>::empty()
             }
@@ -2239,6 +2574,7 @@ impl SlotTable {
                 &&& m.tier == tier
                 &&& m.arena == arena
                 &&& g.slot_ref.slot_len == slot_bytes
+                &&& g.slot_ref.loc == (SlotLoc { node, space, slot_index: k as nat })
                 &&& g.active_pin_shares == Set::<TransferShare>::empty()
                 &&& g.active_fenced_shares == Set::<TransferShare>::empty()
             }),
@@ -2334,11 +2670,21 @@ impl SlotTable {
         arena: ArenaId,
         tier: TierId,
         slot_bytes: u64,
+        node: NodeId,
+        space: MemorySpace,
     )
         requires
             before.len_spec() == start + k,
             self.len_spec() == start + k + 1,
-            before.slots_empty_in_range(start, (start + k) as nat, arena, tier, slot_bytes),
+            before.slots_empty_in_range(
+                start,
+                (start + k) as nat,
+                arena,
+                tier,
+                slot_bytes,
+                node,
+                space,
+            ),
             self.prefix_unchanged(before, (start + k) as nat),
             ({
                 let ns = SlotId((start + k) as u32);
@@ -2346,11 +2692,20 @@ impl SlotTable {
                 let g = self.ghost_spec(ns);
                 &&& m.state == STATE_EMPTY && m.tier == tier && m.arena == arena
                 &&& g.slot_ref.slot_len == slot_bytes
+                &&& g.slot_ref.loc == (SlotLoc { node, space, slot_index: k as nat })
                 &&& g.active_pin_shares == Set::<TransferShare>::empty()
                 &&& g.active_fenced_shares == Set::<TransferShare>::empty()
             }),
         ensures
-            self.slots_empty_in_range(start, (start + k + 1) as nat, arena, tier, slot_bytes),
+            self.slots_empty_in_range(
+                start,
+                (start + k + 1) as nat,
+                arena,
+                tier,
+                slot_bytes,
+                node,
+                space,
+            ),
     {
         assert forall|s: SlotId|
             #![trigger self.meta_spec(s)]
@@ -2392,6 +2747,8 @@ impl SlotTable {
                         arena,
                         tier,
                         slot_bytes,
+                        node,
+                        space,
                     )
                 },
             },
@@ -2418,6 +2775,8 @@ impl SlotTable {
                     arena,
                     tier,
                     slot_bytes,
+                    node,
+                    space,
                 ),
             decreases num_slots - k,
         {
@@ -2451,6 +2810,8 @@ impl SlotTable {
                     arena,
                     tier,
                     slot_bytes,
+                    node,
+                    space,
                 );
             }
             k += 1;
@@ -2732,6 +3093,7 @@ impl SlotTable {
         &&& before.meta_spec(sid).state == STATE_MUTABLE
         &&& pin.valid_for(id, sid, self.meta_spec(sid).generation, self.slot_loc_spec(sid))
         &&& pin.lease_spec().share() == sh
+        &&& pin.lease_spec().frontier().readers == ISet::<TransferEvent>::empty()
         &&& self.meta_spec(sid).state == STATE_SEALING
         &&& self.meta_spec(sid).key == key
         &&& self.meta_spec(sid).active_local_pins == 1
@@ -2965,6 +3327,7 @@ impl SlotTable {
         requires
             timelines.well_formed(id, node, ledger),
             old(versions).well_formed(),
+            old(versions).node == node,
             next_version.0 == old(versions).next_version,
             old(self).well_formed(id, old(versions).instance_id(), node, timelines, ledger),
             old(self).valid_slot_id(slot) && old(self).meta_spec(slot).state == STATE_SEALING ==> {
@@ -2977,6 +3340,7 @@ impl SlotTable {
             },
         ensures
             final(versions).well_formed(),
+            final(versions).node == old(versions).node,
             final(versions).instance_id() == old(versions).instance_id(),
             final(self).well_formed(id, final(versions).instance_id(), node, timelines, ledger),
             final(self).len_spec() == old(self).len_spec(),
@@ -2985,6 +3349,9 @@ impl SlotTable {
                 Ok((k, tier, ver)) => {
                     &&& final(self).unchanged_except(old(self), slot)
                     &&& final(self).shares_unchanged_at(old(self), slot)
+                    &&& final(self).meta_spec(slot).generation == old(self).meta_spec(
+                        slot,
+                    ).generation
                     &&& old(self).meta_spec(slot).state == STATE_SEALING
                     &&& final(self).meta_spec(slot).state == STATE_PUBLISHED
                     &&& k == old(self).meta_spec(slot).key && tier == old(self).meta_spec(slot).tier
@@ -3074,6 +3441,12 @@ impl SlotTable {
                 Ok(pin) => {
                     &&& final(self).unchanged_except(old(self), slot)
                     &&& final(self).catalog_fields_unchanged_at(old(self), slot)
+                    &&& final(self).meta_spec(slot).generation == old(self).meta_spec(
+                        slot,
+                    ).generation
+                    &&& final(self).ghost_spec(slot).pending_write == old(self).ghost_spec(
+                        slot,
+                    ).pending_write
                     &&& pin.valid_for(
                         inst.id(),
                         slot,
@@ -3081,6 +3454,7 @@ impl SlotTable {
                         final(self).slot_loc_spec(slot),
                     )
                     &&& pin.lease_spec().share() == fresh_share.element()
+                    &&& pin.lease_spec().frontier().readers == ISet::<TransferEvent>::empty()
                     &&& final(self).meta_spec(slot).state == STATE_PUBLISHED
                     &&& final(self).meta_spec(slot).active_local_pins == old(self).meta_spec(
                         slot,
@@ -3181,6 +3555,12 @@ impl SlotTable {
             final(self).well_formed(inst.id(), ver_id, node, timelines, ledger),
             final(self).unchanged_except(old(self), ticket.slot_spec()),
             final(self).catalog_fields_unchanged_at(old(self), ticket.slot_spec()),
+            final(self).meta_spec(ticket.slot_spec()).generation == old(self).meta_spec(
+                ticket.slot_spec(),
+            ).generation,
+            final(self).ghost_spec(ticket.slot_spec()).pending_write == old(self).ghost_spec(
+                ticket.slot_spec(),
+            ).pending_write,
             r is Ok,
             final(self).meta_spec(ticket.slot_spec()).active_local_pins == old(self).meta_spec(
                 ticket.slot_spec(),
@@ -3265,6 +3645,10 @@ impl SlotTable {
                     &&& final(self).unchanged_except(old(self), sid)
                     &&& final(self).shares_unchanged_at(old(self), sid)
                     &&& final(self).catalog_fields_unchanged_at(old(self), sid)
+                    &&& final(self).meta_spec(sid).generation == old(self).meta_spec(sid).generation
+                    &&& final(self).ghost_spec(sid).pending_write == old(self).ghost_spec(
+                        sid,
+                    ).pending_write
                     &&& final(self).meta_spec(sid).version == old(self).meta_spec(sid).version
                     &&& (read_ticket != Ticket::NONE ==> forall|e: TransferEvent|
                         timelines.ticket_covers(read_ticket, e)
@@ -3412,6 +3796,9 @@ impl SlotTable {
                 Ok(()) => {
                     &&& final(self).unchanged_except(old(self), slot)
                     &&& final(self).shares_unchanged_at(old(self), slot)
+                    &&& final(self).meta_spec(slot).generation == old(self).meta_spec(
+                        slot,
+                    ).generation
                     &&& old(self).meta_spec(slot).state == STATE_PUBLISHED
                     &&& final(self).meta_spec(slot).state == STATE_DRAINING
                 },
@@ -3550,6 +3937,8 @@ impl SlotTable {
     ) -> bool {
         &&& self.unchanged_except(before, slot)
         &&& self.catalog_fields_unchanged_at(before, slot)
+        &&& self.meta_spec(slot).generation == before.meta_spec(slot).generation
+        &&& self.ghost_spec(slot).pending_write == before.ghost_spec(slot).pending_write
         &&& self.meta_spec(slot).version == before.meta_spec(slot).version
         &&& self.meta_spec(slot).state == STATE_PUBLISHED
         &&& self.meta_spec(slot).active_fenced_leases == before.meta_spec(slot).active_fenced_leases
@@ -3680,6 +4069,8 @@ impl SlotTable {
             final(self).well_formed(inst.id(), ver_id, node, timelines, ledger),
             final(self).unchanged_except(old(self), slot),
             final(self).catalog_fields_unchanged_at(old(self), slot),
+            final(self).meta_spec(slot).generation == old(self).meta_spec(slot).generation,
+            final(self).ghost_spec(slot).pending_write == old(self).ghost_spec(slot).pending_write,
             r is Ok,
             final(self).meta_spec(slot).active_fenced_leases == old(self).meta_spec(
                 slot,
@@ -3744,6 +4135,8 @@ impl SlotTable {
     ) -> bool {
         &&& self.unchanged_except(before, slot)
         &&& self.catalog_fields_unchanged_at(before, slot)
+        &&& self.meta_spec(slot).generation == before.meta_spec(slot).generation
+        &&& self.ghost_spec(slot).pending_write == before.ghost_spec(slot).pending_write
         &&& self.meta_spec(slot).active_fenced_leases == before.meta_spec(slot).active_fenced_leases
             - 1
         &&& self.ghost_spec(slot).active_pin_shares == before.ghost_spec(slot).active_pin_shares
@@ -3760,7 +4153,6 @@ impl SlotTable {
         Tracked(inst): Tracked<&HistoryTokens::Instance<TransferDomain>>,
         Tracked(fence_right): Tracked<FenceRight>,
         Tracked(unused_fence): Tracked<UnusedEvent>,
-        Tracked(fence_knows): Tracked<Knows>,
         Tracked(ledger): Tracked<&mut KnowledgeLedger>,
         Ghost(ver_id): Ghost<InstanceId>,
         Ghost(node): Ghost<NodeId>,
@@ -3773,12 +4165,11 @@ impl SlotTable {
             fence_right.instance_id() == inst.id(),
             fence_right.loc() == old(self).slot_loc_spec(slot),
             unused_fence.instance_id() == inst.id(),
-            fence_knows.instance_id() == inst.id(),
-            fence_knows.set().contains((node, unused_fence.element())),
             old(self).ghost_spec(slot).active_fenced_shares.contains(fence_right.share()),
         ensures
             final(ledger).valid(inst.id(), node),
             final(ledger).extends(*old(ledger)),
+            complete_receipts(*old(ledger)) ==> complete_receipts(*final(ledger)),
             final(ledger).revoked.dom().contains((fence_right.loc(), fence_right.share())),
             final(ledger).revoked.map()[(fence_right.loc(), fence_right.share())]
                 == unused_fence.element(),
@@ -3819,7 +4210,6 @@ impl SlotTable {
                 unused_fence,
                 existing,
                 ledger,
-                fence_knows,
                 node,
             );
             g.token = new_tok;
@@ -3999,6 +4389,2242 @@ impl SlotTable {
             }
         }
         self.lemma_revoked_disjoint_locs(before, idx, id, ver_id, node, timelines, l0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Internalized HistoryTokens Submission Helpers (Write / Copy / Seal)
+    // -----------------------------------------------------------------------
+    spec fn after_events_for(timelines: &TimelineTable, tl_opt: Option<u16>) -> ISet<
+        TransferEvent,
+    > {
+        match tl_opt {
+            Some(tl) => {
+                if (tl as usize) < timelines.count_spec() && timelines.kind_spec(tl).is_fifo() {
+                    timelines.prefix_events(tl)
+                } else {
+                    ISet::empty()
+                }
+            },
+            None => ISet::empty(),
+        }
+    }
+
+    #[cfg(verus_only)]
+    proof fn lemma_tickets_admitted_frontier(
+        meta: SlotMeta,
+        ovf: Seq<u64>,
+        g: SlotGhost,
+        id: InstanceId,
+        ver_id: InstanceId,
+        node: NodeId,
+        timelines: &TimelineTable,
+        ledger: &KnowledgeLedger,
+        tl_opt: Option<u16>,
+    )
+        requires
+            timelines.well_formed(id, node, ledger),
+            slot_well_formed(meta, ovf, g, id, ver_id, node, timelines, ledger),
+            meta.state == STATE_MUTABLE,
+            meta.tickets_admitted(ovf, timelines, tl_opt),
+        ensures
+            g.token.value() is Owned,
+            ({
+                let fr = g.token.value()->Owned_0;
+                let ord = Self::after_events_for(timelines, tl_opt).union(ledger.citations(node));
+                ordered_or_absent(fr.last_writer, ord) && fr.readers.subset_of(ord)
+            }),
+    {
+        broadcast use vstd::iset::group_iset_lemmas;
+
+        let fr = g.token.value()->Owned_0;
+        let after = Self::after_events_for(timelines, tl_opt);
+        let cited = ledger.citations(node);
+        let ord = after.union(cited);
+        if meta.tickets_retired(ovf, timelines) {
+            if let Some(w) = fr.last_writer {
+                if !cited.contains(w) {
+                    timelines.lemma_retired_ticket_covers_known(
+                        id,
+                        node,
+                        ledger,
+                        meta.last_write_ticket,
+                        w,
+                    );
+                }
+            }
+            assert forall|r: TransferEvent| #[trigger] fr.readers.contains(r) implies ord.contains(
+                r,
+            ) by {
+                if !cited.contains(r) {
+                    if meta.overflow() {
+                        let t = choose|t: int|
+                            0 <= t < ovf.len() && #[trigger] ovf[t] > 0 && timelines.ticket_covers(
+                                Ticket { timeline: t as u16, seq: ovf[t] },
+                                r,
+                            );
+                        let tk = Ticket { timeline: t as u16, seq: ovf[t] };
+                        timelines.lemma_retired_ticket_covers_known(id, node, ledger, tk, r);
+                    } else {
+                        let j = choose|j: int|
+                            0 <= j < 4 && #[trigger] meta.inline_read_tickets[j] != Ticket::NONE
+                                && timelines.ticket_covers(meta.inline_read_tickets[j], r);
+                        timelines.lemma_retired_ticket_covers_known(
+                            id,
+                            node,
+                            ledger,
+                            meta.inline_read_tickets[j],
+                            r,
+                        );
+                    }
+                }
+            }
+        } else {
+            let tl = tl_opt.unwrap();
+            assert(after == timelines.prefix_events(tl));
+            if let Some(w) = fr.last_writer {
+                if !cited.contains(w) {
+                    if timelines.retired(meta.last_write_ticket) {
+                        timelines.lemma_retired_ticket_covers_known(
+                            id,
+                            node,
+                            ledger,
+                            meta.last_write_ticket,
+                            w,
+                        );
+                    } else {
+                        let s = choose|s: u64|
+                            1 <= s <= meta.last_write_ticket.seq
+                                && #[trigger] timelines.event_at_spec(tl, s) == w;
+                        assert(timelines.issued(tl, s));
+                        assert(after.contains(w));
+                    }
+                }
+            }
+            assert forall|r: TransferEvent| #[trigger] fr.readers.contains(r) implies ord.contains(
+                r,
+            ) by {
+                if !cited.contains(r) {
+                    let j = choose|j: int|
+                        0 <= j < 4 && #[trigger] meta.inline_read_tickets[j] != Ticket::NONE
+                            && timelines.ticket_covers(meta.inline_read_tickets[j], r);
+                    let tk = meta.inline_read_tickets[j];
+                    if timelines.retired(tk) {
+                        timelines.lemma_retired_ticket_covers_known(id, node, ledger, tk, r);
+                    } else {
+                        let s = choose|s: u64|
+                            1 <= s <= tk.seq && #[trigger] timelines.event_at_spec(tl, s) == r;
+                        assert(timelines.issued(tl, s));
+                        assert(after.contains(r));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(verus_only)]
+    proof fn lemma_last_write_admitted_frontier(
+        meta: SlotMeta,
+        ovf: Seq<u64>,
+        g: SlotGhost,
+        id: InstanceId,
+        ver_id: InstanceId,
+        node: NodeId,
+        timelines: &TimelineTable,
+        ledger: &KnowledgeLedger,
+        tl_opt: Option<u16>,
+    )
+        requires
+            timelines.well_formed(id, node, ledger),
+            slot_well_formed(meta, ovf, g, id, ver_id, node, timelines, ledger),
+            meta.last_write_admitted(timelines, tl_opt),
+        ensures
+            ordered_or_absent(
+                slot_base_frontier(g.token.value()).last_writer,
+                Self::after_events_for(timelines, tl_opt).union(ledger.citations(node)),
+            ),
+    {
+        broadcast use vstd::iset::group_iset_lemmas;
+
+        let base = slot_base_frontier(g.token.value());
+        let after = Self::after_events_for(timelines, tl_opt);
+        let cited = ledger.citations(node);
+        if let Some(w) = base.last_writer {
+            if !cited.contains(w) {
+                if timelines.retired(meta.last_write_ticket) {
+                    timelines.lemma_retired_ticket_covers_known(
+                        id,
+                        node,
+                        ledger,
+                        meta.last_write_ticket,
+                        w,
+                    );
+                } else {
+                    let tl = tl_opt.unwrap();
+                    let s = choose|s: u64|
+                        1 <= s <= meta.last_write_ticket.seq && #[trigger] timelines.event_at_spec(
+                            tl,
+                            s,
+                        ) == w;
+                    assert(timelines.issued(tl, s));
+                    assert(after.contains(w));
+                }
+            }
+        }
+    }
+
+    #[cfg(verus_only)]
+    proof fn lemma_submit_owned_write(
+        tracked inst: &HistoryTokens::Instance<TransferDomain>,
+        tracked tok: SlotToken,
+        tracked unused_ev: UnusedEvent,
+        access: Access<TransferDomain>,
+        effect: vericache_tokens::space::Effect<TransferDomain>,
+        after: ISet<TransferEvent>,
+        node: NodeId,
+        tracked ledger: &KnowledgeLedger,
+    ) -> (tracked out: (Tracked<crate::provenance::Submitted>, Tracked<SlotToken>))
+        requires
+            ledger.valid(inst.id(), node),
+            complete_receipts(*ledger),
+            tok.well_formed(),
+            tok.instance_id() == inst.id(),
+            tok.value() is Owned,
+            unused_ev.instance_id() == inst.id(),
+            after.subset_of(ledger.submitted.dom()),
+            access.writes == ISet::empty().insert(tok.loc()),
+            access.reads.subset_of(ISet::empty().insert(tok.loc())),
+            ({
+                let fr = tok.value()->Owned_0;
+                let ord = after.union(ledger.citations(node));
+                ordered_or_absent(fr.last_writer, ord) && fr.readers.subset_of(ord)
+            }),
+        ensures
+            out.0@.instance_id() == inst.id(),
+            out.0@.key() == unused_ev.element(),
+            out.0@.value().access == access,
+            out.0@.value().effect == effect,
+            out.0@.value().read_guards == IMap::<SlotLoc, TransferShare>::empty(),
+            out.0@.value().preds == closure_from(
+                ledger.submitted.map(),
+                after.union(ledger.citations(node)),
+            ),
+            out.0@.value().preds.subset_of(ledger.submitted.dom()),
+            ledger.citations(node).subset_of(out.0@.value().preds),
+            out.1@.well_formed(),
+            out.1@.instance_id() == inst.id(),
+            out.1@.loc() == tok.loc(),
+            out.1@.value() == Slot::Owned(
+                Frontier { last_writer: Some(unused_ev.element()), readers: ISet::empty() },
+            ),
+    {
+        broadcast use vstd::imap::group_imap_lemmas, vstd::iset::group_iset_lemmas;
+
+        let loc = tok.loc();
+        let ev = unused_ev.element();
+        let fr = tok.value()->Owned_0;
+        let cited = ledger.citations(node);
+        let infos = ledger.submitted.map();
+        let owned = IMap::empty().insert(loc, fr);
+        let shares = IMap::<(SlotLoc, TransferShare), Frontier<TransferDomain>>::empty();
+        let guards = IMap::<SlotLoc, TransferShare>::empty();
+        let tracked reg = tok.into_singleton_map();
+        let tracked empty_sh = crate::provenance::ReadShareMap::empty(inst.id());
+        assert(reg.map() =~= vericache_tokens::tracked::owned_slots(owned));
+        assert(empty_sh.map() =~= shares);
+        assert(after.union(cited).subset_of(infos.dom()));
+        assert(vericache_tokens::tracked::knowledge_of(node, cited).subset_of(ledger.knows.set()));
+        let cl = closure_from(infos, after.union(cited));
+        assert(after.union(cited).subset_of(cl));
+        lemma_closure_from_subset(infos, after.union(cited));
+        let tracked (Tracked(sub), Tracked(out_reg), _) = inst.submit(
+            node,
+            ev,
+            access,
+            effect,
+            guards,
+            after,
+            cited,
+            infos,
+            owned,
+            shares,
+            &ledger.submitted,
+            &ledger.knows,
+            unused_ev,
+            reg,
+            empty_sh,
+        );
+        assert(out_reg.dom() =~= ISet::empty().insert(loc));
+        let tracked out_tok = SlotToken::from_singleton_map(loc, out_reg);
+        (Tracked(sub), Tracked(out_tok))
+    }
+
+    #[cfg(verus_only)]
+    proof fn lemma_submit_guarded_copy(
+        tracked inst: &HistoryTokens::Instance<TransferDomain>,
+        tracked src_tok: SlotToken,
+        tracked dst_tok: SlotToken,
+        tracked unused_ev: UnusedEvent,
+        tracked tmp_share: UnusedShare,
+        existing_src_shares: Set<TransferShare>,
+        access: Access<TransferDomain>,
+        effect: vericache_tokens::space::Effect<TransferDomain>,
+        after: ISet<TransferEvent>,
+        node: NodeId,
+        tracked ledger: &KnowledgeLedger,
+    ) -> (tracked out: (
+        Tracked<crate::provenance::Submitted>,
+        Tracked<SlotToken>,
+        Tracked<SlotToken>,
+    ))
+        requires
+            ledger.valid(inst.id(), node),
+            complete_receipts(*ledger),
+            src_tok.well_formed(),
+            src_tok.instance_id() == inst.id(),
+            dst_tok.well_formed(),
+            dst_tok.instance_id() == inst.id(),
+            src_tok.loc() != dst_tok.loc(),
+            dst_tok.value() is Owned,
+            unused_ev.instance_id() == inst.id(),
+            tmp_share.instance_id() == inst.id(),
+            !existing_src_shares.contains(tmp_share.element()),
+            existing_src_shares.len() > 0,
+            src_tok.value() is Lent,
+            src_tok.value()->Lent_shares == set_to_iset(existing_src_shares),
+            after.subset_of(ledger.submitted.dom()),
+            access.writes == ISet::empty().insert(dst_tok.loc()),
+            access.reads == ISet::empty().insert(src_tok.loc()),
+            ({
+                let ord = after.union(ledger.citations(node));
+                let dst_fr = dst_tok.value()->Owned_0;
+                ordered_or_absent(slot_base_frontier(src_tok.value()).last_writer, ord)
+                    && ordered_or_absent(dst_fr.last_writer, ord) && dst_fr.readers.subset_of(ord)
+            }),
+        ensures
+            out.0@.instance_id() == inst.id(),
+            out.0@.key() == unused_ev.element(),
+            out.0@.value().access == access,
+            out.0@.value().effect == effect,
+            out.0@.value().preds == closure_from(
+                ledger.submitted.map(),
+                after.union(ledger.citations(node)),
+            ),
+            out.0@.value().preds.subset_of(ledger.submitted.dom()),
+            ledger.citations(node).subset_of(out.0@.value().preds),
+            out.1@.well_formed(),
+            out.1@.instance_id() == inst.id(),
+            out.1@.loc() == src_tok.loc(),
+            out.1@.value() is Lent,
+            out.1@.value()->Lent_shares == src_tok.value()->Lent_shares,
+            slot_base_frontier(out.1@.value()).last_writer == slot_base_frontier(
+                src_tok.value(),
+            ).last_writer,
+            slot_base_frontier(out.1@.value()).readers == slot_base_frontier(
+                src_tok.value(),
+            ).readers.insert(unused_ev.element()),
+            out.2@.well_formed(),
+            out.2@.instance_id() == inst.id(),
+            out.2@.loc() == dst_tok.loc(),
+            out.2@.value() == Slot::Owned(
+                Frontier { last_writer: Some(unused_ev.element()), readers: ISet::empty() },
+            ),
+    {
+        broadcast use
+            vstd::imap::group_imap_lemmas,
+            vstd::iset::group_iset_lemmas,
+            vstd::set::group_set_lemmas,
+        ;
+
+        let src_loc = src_tok.loc();
+        let dst_loc = dst_tok.loc();
+        let ev = unused_ev.element();
+        let sh = tmp_share.element();
+        let tracked (Tracked(src_mid), Tracked(tmp_lease)) = lend_one_share(
+            inst,
+            src_tok,
+            tmp_share,
+            existing_src_shares,
+        );
+        let dst_fr = dst_tok.value()->Owned_0;
+        let cited = ledger.citations(node);
+        let infos = ledger.submitted.map();
+        let owned = IMap::empty().insert(dst_loc, dst_fr);
+        let shares = IMap::empty().insert((src_loc, sh), tmp_lease.frontier());
+        let guards = IMap::empty().insert(src_loc, sh);
+        let tracked dst_reg = dst_tok.into_singleton_map();
+        let tracked sh_map = tmp_lease.into_singleton_map();
+        assert(dst_reg.map() =~= vericache_tokens::tracked::owned_slots(owned));
+        assert(sh_map.map() =~= shares);
+        assert(after.union(cited).subset_of(infos.dom()));
+        assert(vericache_tokens::tracked::knowledge_of(node, cited).subset_of(ledger.knows.set()));
+        let cl = closure_from(infos, after.union(cited));
+        assert(after.union(cited).subset_of(cl));
+        lemma_closure_from_subset(infos, after.union(cited));
+        let tracked (Tracked(sub), Tracked(out_dst_reg), Tracked(out_sh_map)) = inst.submit(
+            node,
+            ev,
+            access,
+            effect,
+            guards,
+            after,
+            cited,
+            infos,
+            owned,
+            shares,
+            &ledger.submitted,
+            &ledger.knows,
+            unused_ev,
+            dst_reg,
+            sh_map,
+        );
+        assert(out_dst_reg.dom() =~= ISet::empty().insert(dst_loc));
+        assert(out_sh_map.dom() =~= ISet::empty().insert((src_loc, sh)));
+        let tracked out_lease = ShareLease::from_singleton_map(src_loc, sh, out_sh_map);
+        let tracked out_src_tok = give_back_one_share(
+            inst,
+            src_mid,
+            out_lease,
+            existing_src_shares.insert(sh),
+        );
+        assert(existing_src_shares.insert(sh).remove(sh) =~= existing_src_shares);
+        assert(existing_src_shares.insert(sh).len() >= 2);
+        assert(slot_base_frontier(src_tok.value()).readers.union(ISet::empty().insert(ev))
+            =~= slot_base_frontier(src_tok.value()).readers.insert(ev));
+        let tracked out_dst_tok = SlotToken::from_singleton_map(dst_loc, out_dst_reg);
+        (Tracked(sub), Tracked(out_src_tok), Tracked(out_dst_tok))
+    }
+
+    #[cfg(verus_only)]
+    proof fn lemma_submit_two_owned_copy(
+        tracked inst: &HistoryTokens::Instance<TransferDomain>,
+        tracked src_tok: SlotToken,
+        tracked dst_tok: SlotToken,
+        tracked unused_ev: UnusedEvent,
+        access: Access<TransferDomain>,
+        effect: vericache_tokens::space::Effect<TransferDomain>,
+        after: ISet<TransferEvent>,
+        node: NodeId,
+        tracked ledger: &KnowledgeLedger,
+    ) -> (tracked out: (
+        Tracked<crate::provenance::Submitted>,
+        Tracked<SlotToken>,
+        Tracked<SlotToken>,
+    ))
+        requires
+            ledger.valid(inst.id(), node),
+            complete_receipts(*ledger),
+            src_tok.well_formed(),
+            src_tok.instance_id() == inst.id(),
+            dst_tok.well_formed(),
+            dst_tok.instance_id() == inst.id(),
+            src_tok.loc() != dst_tok.loc(),
+            src_tok.value() is Owned,
+            dst_tok.value() is Owned,
+            unused_ev.instance_id() == inst.id(),
+            after.subset_of(ledger.submitted.dom()),
+            access.writes == ISet::empty().insert(dst_tok.loc()),
+            access.reads.contains(src_tok.loc()),
+            access.reads.subset_of(ISet::empty().insert(src_tok.loc()).insert(dst_tok.loc())),
+            ({
+                let ord = after.union(ledger.citations(node));
+                let src_fr = src_tok.value()->Owned_0;
+                let dst_fr = dst_tok.value()->Owned_0;
+                ordered_or_absent(src_fr.last_writer, ord) && ordered_or_absent(
+                    dst_fr.last_writer,
+                    ord,
+                ) && dst_fr.readers.subset_of(ord)
+            }),
+        ensures
+            out.0@.instance_id() == inst.id(),
+            out.0@.key() == unused_ev.element(),
+            out.0@.value().access == access,
+            out.0@.value().effect == effect,
+            out.0@.value().preds.subset_of(ledger.submitted.dom()),
+            out.1@.well_formed(),
+            out.1@.instance_id() == inst.id(),
+            out.1@.loc() == src_tok.loc(),
+            out.1@.value() == Slot::Owned(
+                Frontier {
+                    last_writer: src_tok.value()->Owned_0.last_writer,
+                    readers: src_tok.value()->Owned_0.readers.insert(unused_ev.element()),
+                },
+            ),
+            out.2@.well_formed(),
+            out.2@.instance_id() == inst.id(),
+            out.2@.loc() == dst_tok.loc(),
+            out.2@.value() == Slot::Owned(
+                Frontier { last_writer: Some(unused_ev.element()), readers: ISet::empty() },
+            ),
+    {
+        broadcast use vstd::imap::group_imap_lemmas, vstd::iset::group_iset_lemmas;
+
+        let src_loc = src_tok.loc();
+        let dst_loc = dst_tok.loc();
+        let ev = unused_ev.element();
+        let src_fr = src_tok.value()->Owned_0;
+        let dst_fr = dst_tok.value()->Owned_0;
+        let cited = ledger.citations(node);
+        let infos = ledger.submitted.map();
+        let owned = IMap::empty().insert(src_loc, src_fr).insert(dst_loc, dst_fr);
+        let shares = IMap::<(SlotLoc, TransferShare), Frontier<TransferDomain>>::empty();
+        let guards = IMap::<SlotLoc, TransferShare>::empty();
+        let tracked mut reg = src_tok.into_singleton_map();
+        let tracked mut dst_reg = dst_tok.into_singleton_map();
+        let tracked dst_kv = dst_reg.remove(dst_loc);
+        reg.insert(dst_kv);
+        let tracked empty_sh = crate::provenance::ReadShareMap::empty(inst.id());
+        assert(reg.map() =~= vericache_tokens::tracked::owned_slots(owned));
+        assert(empty_sh.map() =~= shares);
+        assert(after.union(cited).subset_of(infos.dom()));
+        assert(vericache_tokens::tracked::knowledge_of(node, cited).subset_of(ledger.knows.set()));
+        let cl = closure_from(infos, after.union(cited));
+        assert(after.union(cited).subset_of(cl));
+        lemma_closure_from_subset(infos, after.union(cited));
+        let tracked (Tracked(sub), Tracked(mut out_reg), _) = inst.submit(
+            node,
+            ev,
+            access,
+            effect,
+            guards,
+            after,
+            cited,
+            infos,
+            owned,
+            shares,
+            &ledger.submitted,
+            &ledger.knows,
+            unused_ev,
+            reg,
+            empty_sh,
+        );
+        let tracked out_src_kv = out_reg.remove(src_loc);
+        assert(out_reg.dom() =~= ISet::empty().insert(dst_loc));
+        let tracked out_src_tok = SlotToken::from_raw(out_src_kv);
+        let tracked out_dst_tok = SlotToken::from_singleton_map(dst_loc, out_reg);
+        (Tracked(sub), Tracked(out_src_tok), Tracked(out_dst_tok))
+    }
+
+    proof fn lemma_table_well_formed_after_write(
+        &self,
+        before: &Self,
+        written_idx: int,
+        second_idx: int,
+        id: InstanceId,
+        ver_id: InstanceId,
+        node: NodeId,
+        t_before: &TimelineTable,
+        t_after: &TimelineTable,
+        l_before: &KnowledgeLedger,
+        l_after: &KnowledgeLedger,
+    )
+        requires
+            l_before.valid(id, node),
+            l_after.valid(id, node),
+            l_after.extends(*l_before),
+            timelines_monotone(t_before, t_after),
+            before.well_formed(id, ver_id, node, t_before, l_before),
+            0 <= written_idx < before.metas@.len(),
+            self.metas@.len() == before.metas@.len(),
+            self.overflow@.len() == before.overflow@.len(),
+            self.frame_indices@ == before.frame_indices@,
+            self.ghosts@.dom() == before.ghosts@.dom(),
+            forall|j: int|
+                #![trigger self.metas@[j]]
+                #![trigger self.overflow@[j]]
+                #![trigger self.ghosts@[j as nat]]
+                0 <= j < self.metas@.len() && j != written_idx && j != second_idx ==> self.metas@[j]
+                    == before.metas@[j] && self.overflow@[j] == before.overflow@[j]
+                    && self.ghosts@[j as nat] == before.ghosts@[j as nat],
+            forall|j: nat|
+                j < self.metas@.len() ==> (#[trigger] self.ghosts@[j]).slot_ref.loc
+                    == before.ghosts@[j].slot_ref.loc,
+            forall|e: TransferEvent| #[trigger]
+                l_after.submitted.dom().contains(e) && !l_before.submitted.dom().contains(e)
+                    ==> l_after.submitted.map()[e].access.writes == ISet::empty().insert(
+                    before.ghosts@[written_idx as nat].slot_ref.loc,
+                ),
+            slot_well_formed(
+                self.metas@[written_idx],
+                self.overflow@[written_idx]@,
+                self.ghosts@[written_idx as nat],
+                id,
+                ver_id,
+                node,
+                t_after,
+                l_after,
+            ),
+            0 <= second_idx < self.metas@.len() ==> slot_well_formed(
+                self.metas@[second_idx],
+                self.overflow@[second_idx]@,
+                self.ghosts@[second_idx as nat],
+                id,
+                ver_id,
+                node,
+                t_after,
+                l_after,
+            ),
+        ensures
+            self.well_formed(id, ver_id, node, t_after, l_after),
+    {
+        broadcast use vstd::iset::group_iset_lemmas;
+
+        let wloc = before.ghosts@[written_idx as nat].slot_ref.loc;
+        assert forall|j: int|
+            #![trigger self.metas@[j]]
+            #![trigger self.overflow@[j]]
+            #![trigger self.ghosts@[j as nat]]
+            0 <= j < self.metas@.len() implies slot_well_formed(
+            self.metas@[j],
+            self.overflow@[j]@,
+            self.ghosts@[j as nat],
+            id,
+            ver_id,
+            node,
+            t_after,
+            l_after,
+        ) by {
+            if j != written_idx && j != second_idx {
+                assert(before.ghosts@[j as nat].slot_ref.loc != wloc);
+                assert(preserves_slot(*l_before, *l_after, self.ghosts@[j as nat].slot_ref.loc));
+                Self::lemma_preserve_one_slot_monotone(
+                    self.metas@[j],
+                    self.overflow@[j]@,
+                    self.ghosts@[j as nat],
+                    id,
+                    ver_id,
+                    node,
+                    t_before,
+                    t_after,
+                    l_before,
+                    l_after,
+                );
+            }
+        }
+        assert forall|a: nat, b: nat|
+            a < self.metas@.len() && b < self.metas@.len() && a
+                != b implies #[trigger] self.ghosts@[a].slot_ref.loc
+            != #[trigger] self.ghosts@[b].slot_ref.loc by {
+            assert(self.ghosts@[a].slot_ref.loc == before.ghosts@[a].slot_ref.loc);
+            assert(self.ghosts@[b].slot_ref.loc == before.ghosts@[b].slot_ref.loc);
+        }
+    }
+
+    /// Submit a direct write event on a `Mutable` slot's owned `SlotToken` and seal
+    /// it (`Mutable -> Sealing`), returning `(PinTicket, Ticket)`.
+    pub fn submit_direct_write_and_seal(
+        &mut self,
+        ticket: MutTicket,
+        key: ScopedKey,
+        tl_opt: Option<u16>,
+        Ghost(bytes): Ghost<Seq<u8>>,
+        timelines: &mut TimelineTable,
+        Tracked(inst): Tracked<&HistoryTokens::Instance<TransferDomain>>,
+        Tracked(unused_ev): Tracked<UnusedEvent>,
+        Tracked(fresh_share): Tracked<UnusedShare>,
+        Tracked(ledger): Tracked<&mut KnowledgeLedger>,
+        Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
+    ) -> (r: Result<(PinTicket, Ticket), MonitorError>)
+        requires
+            old(timelines).well_formed(inst.id(), node, old(ledger)),
+            complete_receipts(*old(ledger)),
+            old(self).well_formed(inst.id(), ver_id, node, old(timelines), old(ledger)),
+            unused_ev.instance_id() == inst.id(),
+            !old(ledger).submitted.dom().contains(unused_ev.element()),
+            fresh_share.instance_id() == inst.id(),
+            old(self).valid_slot_id(ticket.slot_spec()) ==> bytes.len() == old(self).slot_ref_spec(
+                ticket.slot_spec(),
+            ).slot_len,
+            tl_opt is None ==> unused_ev.element().source.succeeds_on_observe(),
+        ensures
+            final(timelines).well_formed(inst.id(), node, final(ledger)),
+            timelines_monotone(old(timelines), final(timelines)),
+            complete_receipts(*final(ledger)),
+            final(ledger).extends(*old(ledger)),
+            final(self).well_formed(inst.id(), ver_id, node, final(timelines), final(ledger)),
+            final(self).len_spec() == old(self).len_spec(),
+            match r {
+                Err(_) => *final(self) == *old(self) && *final(timelines) == *old(timelines)
+                    && *final(ledger) == *old(ledger),
+                Ok((pin, wt)) => {
+                    let sid = ticket.slot_spec();
+                    &&& final(self).sealed_slot_post(
+                        old(self),
+                        sid,
+                        key,
+                        pin,
+                        inst.id(),
+                        fresh_share.element(),
+                    )
+                    &&& final(self).meta_spec(sid).last_write_ticket == wt
+                    &&& final(self).ghost_spec(sid).pending_write.unwrap().writer
+                        == unused_ev.element()
+                    &&& (tl_opt is None ==> wt == Ticket::NONE && event_succeeded(
+                        *final(ledger),
+                        node,
+                        final(self).ghost_spec(sid).pending_write.unwrap().writer,
+                    ))
+                    &&& (tl_opt matches Some(tl) ==> wt != Ticket::NONE && wt.timeline == tl
+                        && final(timelines).valid_ticket(wt))
+                    &&& forall|e: TransferEvent| #[trigger]
+                        final(ledger).submitted.dom().contains(e) && !old(
+                            ledger,
+                        ).submitted.dom().contains(e)
+                            ==> final(ledger).submitted.map()[e].access.writes
+                            == ISet::empty().insert(old(self).slot_loc_spec(sid))
+                },
+            },
+    {
+        proof {
+            timelines.lemma_well_formed_bounds(inst.id(), node, ledger);
+            ledger.lemma_extends_refl();
+        }
+        let sid = ticket.slot();
+        let idx = sid.0 as usize;
+        if idx >= self.metas.len() {
+            return Err(MonitorError::InvalidSlot);
+        }
+        let mut m = self.metas[idx];
+        if m.state != STATE_MUTABLE || m.generation != ticket.generation() {
+            return Err(MonitorError::InvalidState);
+        }
+        if key.tenant.0 != m.tenant.0 {
+            return Err(MonitorError::TenantMismatch);
+        }
+        if key.arena.0 != m.arena.0 {
+            return Err(MonitorError::InvalidArena);
+        }
+        if let Some(tl) = tl_opt {
+            let next_s = match timelines.next_seq(tl) {
+                Some(n) => n,
+                None => return Err(MonitorError::InvalidTimeline),
+            };
+            if next_s > MAX_TICKET_SEQ {
+                return Err(MonitorError::SequenceExhausted);
+            }
+        }
+        if !m.is_tickets_admitted(self.overflow[idx].as_slice(), timelines, tl_opt) {
+            return Err(MonitorError::WouldConflict);
+        }
+        let ghost t0 = *timelines;
+        let ghost l0 = *ledger;
+        let ghost ev = unused_ev.element();
+        let ghost sref = self.ghosts@[idx as nat].slot_ref;
+        let tracked mut g: SlotGhost;
+        let tracked sub_tok: crate::provenance::Submitted;
+        proof {
+            broadcast use vstd::map::group_map_lemmas, vstd::iset::group_iset_lemmas;
+
+            if let Some(tl) = tl_opt {
+                timelines.lemma_prefix_events_in_submitted(inst.id(), node, ledger, tl);
+            }
+            Self::lemma_tickets_admitted_frontier(
+                m,
+                self.overflow@[idx as int]@,
+                self.ghosts@[idx as nat],
+                inst.id(),
+                ver_id,
+                node,
+                timelines,
+                ledger,
+                tl_opt,
+            );
+            g = self.ghosts.borrow_mut().tracked_remove(idx as nat);
+            let after = Self::after_events_for(timelines, tl_opt);
+            let tracked (Tracked(sub), Tracked(new_tok)) = Self::lemma_submit_owned_write(
+                inst,
+                g.token,
+                unused_ev,
+                write_access(sref),
+                splice_bytes(sref, bytes),
+                after,
+                node,
+                ledger,
+            );
+            g.token = new_tok;
+            sub_tok = sub;
+        }
+        let wt = match tl_opt {
+            Some(tl) => {
+                match timelines.issue_ticket(
+                    tl,
+                    Ghost(ev),
+                    Tracked(sub_tok),
+                    Tracked(ledger),
+                    Ghost(node),
+                ) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        proof {
+                            assert(false);
+                        }
+                        return Err(e);
+                    },
+                }
+            },
+            None => {
+                proof {
+                    let ghost l_pre = *ledger;
+                    ledger.record_submitted(sub_tok);
+                    let ghost l_mid = *ledger;
+                    let tracked knows = inst.observe(
+                        node,
+                        ISet::empty().insert(ev),
+                        ledger.submitted.map(),
+                        &ledger.submitted,
+                    );
+                    ledger.record_knows(knows);
+                    KnowledgeLedger::lemma_extends_trans(l_pre, l_mid, *ledger);
+                    timelines.lemma_well_formed_ledger_extends(inst.id(), node, &l_pre, ledger);
+                }
+                Ticket::NONE
+            },
+        };
+        m.state = STATE_SEALING;
+        m.key = key;
+        m.last_write_ticket = wt;
+        m.active_local_pins = 1;
+        m.flags = 0;
+        m.inline_read_tickets = [Ticket::NONE;4];
+        self.metas.set(idx, m);
+        self.overflow.set(idx, Vec::new());
+        let fidx = self.frame_indices[idx];
+        let tracked lease: ShareLease;
+        proof {
+            broadcast use
+                vstd::map::group_map_lemmas,
+                vstd::imap::group_imap_lemmas,
+                vstd::iset::group_iset_lemmas,
+                vstd::set::group_set_lemmas,
+            ;
+
+            assert(ledger.submitted.dom() =~= l0.submitted.dom().insert(ev));
+            lemma_complete_receipts_insert(l0, *ledger, ev);
+            let pw = PendingWriteProof::from_direct_write(l0, *ledger, node, ev, sref, bytes);
+            let tracked (Tracked(lent_tok), Tracked(sh_lease)) = lend_one_share(
+                inst,
+                g.token,
+                fresh_share,
+                Set::empty(),
+            );
+            g.token = lent_tok;
+            g.pending_write = Some(pw);
+            assert(old(self).ghost_spec(sid).active_pin_shares =~= Set::empty());
+            g.active_pin_shares = Set::empty().insert(sh_lease.share());
+            assert(g.active_pin_shares.union(g.active_fenced_shares) =~= Set::empty().insert(
+                sh_lease.share(),
+            ));
+            assert(set_to_iset(g.active_pin_shares.union(g.active_fenced_shares))
+                =~= ISet::empty().insert(sh_lease.share()));
+            if wt != Ticket::NONE {
+                assert(timelines.ticket_covers(wt, ev));
+            } else {
+                assert(ledger.knows.set().contains((node, ev)));
+                assert(ledger.citations(node).contains(ev));
+            }
+            self.ghosts.borrow_mut().tracked_insert(idx as nat, g);
+            assert(self.ghosts@.dom() =~= old(self).ghosts@.dom());
+            lease = sh_lease;
+            assert(slot_well_formed(
+                self.metas@[idx as int],
+                self.overflow@[idx as int]@,
+                self.ghosts@[idx as nat],
+                inst.id(),
+                ver_id,
+                node,
+                timelines,
+                ledger,
+            ));
+            self.lemma_table_well_formed_after_write(
+                old(self),
+                idx as int,
+                -1,
+                inst.id(),
+                ver_id,
+                node,
+                &t0,
+                timelines,
+                &l0,
+                ledger,
+            );
+        }
+        Ok((PinTicket::new_internal(sid, m.generation, m.arena, m.tier, fidx, Tracked(lease)), wt))
+    }
+
+    fn validate_copy_and_seal(
+        &self,
+        src: &PinTicket,
+        dst: &MutTicket,
+        dst_key: ScopedKey,
+        src_range: SubRange,
+        dst_range: SubRange,
+        tl_opt: Option<u16>,
+        timelines: &TimelineTable,
+        Ghost(id): Ghost<InstanceId>,
+        Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
+        Tracked(ledger): Tracked<&KnowledgeLedger>,
+    ) -> (r: Result<(usize, usize, SlotMeta, SlotMeta), MonitorError>)
+        requires
+            timelines.well_formed(id, node, ledger),
+            self.well_formed(id, ver_id, node, timelines, ledger),
+        ensures
+            match r {
+                Err(_) => true,
+                Ok((s_idx, d_idx, sm, dm)) => {
+                    let s_sid = src.slot_spec();
+                    let d_sid = dst.slot_spec();
+                    &&& s_sid != d_sid
+                    &&& s_idx == s_sid.0 as usize && d_idx == d_sid.0 as usize
+                    &&& self.valid_slot_id(s_sid) && self.valid_slot_id(d_sid)
+                    &&& src_range.byte_len == dst_range.byte_len
+                    &&& sm == self.meta_spec(s_sid) && dm == self.meta_spec(d_sid)
+                    &&& sm.state == STATE_PUBLISHED && sm.generation == src.generation_spec()
+                    &&& sm.active_local_pins > 0 && timelines.retired(sm.last_write_ticket)
+                    &&& dm.state == STATE_MUTABLE && dm.generation == dst.generation_spec()
+                    &&& dst_key.tenant == dm.tenant && dst_key.arena == dm.arena
+                    &&& dm.tickets_admitted(self.overflow_spec(d_sid), timelines, tl_opt)
+                    &&& (tl_opt matches Some(tl) ==> (tl as usize) < timelines.count_spec()
+                        && timelines.next_seq_spec(tl) <= MAX_TICKET_SEQ)
+                },
+            },
+    {
+        proof {
+            timelines.lemma_well_formed_bounds(id, node, ledger);
+        }
+        let s_sid = src.slot();
+        let d_sid = dst.slot();
+        if s_sid.0 == d_sid.0 || src_range.byte_len != dst_range.byte_len {
+            return Err(MonitorError::InvalidArgument);
+        }
+        let s_idx = s_sid.0 as usize;
+        let d_idx = d_sid.0 as usize;
+        if s_idx >= self.metas.len() || d_idx >= self.metas.len() {
+            return Err(MonitorError::InvalidSlot);
+        }
+        let sm = self.metas[s_idx];
+        let dm = self.metas[d_idx];
+        if sm.state != STATE_PUBLISHED || sm.generation != src.generation() || sm.active_local_pins
+            == 0 || !timelines.is_retired(sm.last_write_ticket) {
+            return Err(MonitorError::InvalidState);
+        }
+        if dm.state != STATE_MUTABLE || dm.generation != dst.generation() {
+            return Err(MonitorError::InvalidState);
+        }
+        if dst_key.tenant.0 != dm.tenant.0 {
+            return Err(MonitorError::TenantMismatch);
+        }
+        if dst_key.arena.0 != dm.arena.0 {
+            return Err(MonitorError::InvalidArena);
+        }
+        if let Some(tl) = tl_opt {
+            let next_s = match timelines.next_seq(tl) {
+                Some(n) => n,
+                None => return Err(MonitorError::InvalidTimeline),
+            };
+            if next_s > MAX_TICKET_SEQ {
+                return Err(MonitorError::SequenceExhausted);
+            }
+        }
+        if !dm.is_tickets_admitted(self.overflow[d_idx].as_slice(), timelines, tl_opt) {
+            return Err(MonitorError::WouldConflict);
+        }
+        Ok((s_idx, d_idx, sm, dm))
+    }
+
+    proof fn lemma_copy_and_seal_finalize(
+        tracked inst: &HistoryTokens::Instance<TransferDomain>,
+        tracked sg: &SlotGhost,
+        tracked mut dg: SlotGhost,
+        tracked dst_pin_share: UnusedShare,
+        dm: SlotMeta,
+        dst_key: ScopedKey,
+        src_sub: SlotRef,
+        dst_full: SlotRef,
+        use_copy_hop: bool,
+        fallback_bytes: Seq<u8>,
+        ev: TransferEvent,
+        wt: Ticket,
+        tl_opt: Option<u16>,
+        id: InstanceId,
+        ver_id: InstanceId,
+        node: NodeId,
+        timelines: &TimelineTable,
+        l0: &KnowledgeLedger,
+        ledger: &KnowledgeLedger,
+    ) -> (tracked res: (SlotGhost, ShareLease))
+        requires
+            id == inst.id(),
+            l0.valid(id, node),
+            ledger.valid(id, node),
+            complete_receipts(*l0),
+            ledger.extends(*l0),
+            ledger.submitted.dom() == l0.submitted.dom().insert(ev),
+            ledger.submitted.map() == l0.submitted.map().insert(ev, ledger.submitted.map()[ev]),
+            !l0.submitted.dom().contains(ev),
+            ledger.submitted.map()[ev].access.reads.contains(sg.slot_ref.loc),
+            ledger.submitted.map()[ev].access.writes.contains(dst_full.loc),
+            ledger.submitted.map()[ev].preds.subset_of(l0.submitted.dom()),
+            l0.citations(node).subset_of(ledger.submitted.map()[ev].preds),
+            use_copy_hop ==> (sg.cert matches Some(sc) && sc.slot == sg.slot_ref && replica_valid(
+                *l0,
+                node,
+                sc,
+            ) && source_slice_valid(sc, src_sub) && src_sub.sub_len == dst_full.sub_len
+                && effect_implies(
+                ledger.submitted.map()[ev].effect,
+                copy_effect(src_sub, dst_full),
+            )),
+            !use_copy_hop ==> fallback_bytes.len() == dst_full.slot_len && effect_implies(
+                ledger.submitted.map()[ev].effect,
+                splice_bytes(dst_full, fallback_bytes),
+            ),
+            dst_pin_share.instance_id() == id,
+            dg.slot_ref == dst_full,
+            dst_full.is_full(),
+            dg.token.well_formed(),
+            dg.token.instance_id() == id,
+            dg.token.loc() == dst_full.loc,
+            dg.token.value() is Owned,
+            dg.token.value()->Owned_0.last_writer == Some(ev),
+            dg.token.value()->Owned_0.readers == ISet::<TransferEvent>::empty(),
+            dg.active_pin_shares.len() == 0,
+            dg.active_fenced_shares.len() == 0,
+            dm.state == STATE_SEALING,
+            dm.generation >= 1,
+            dm.key == dst_key,
+            dm.key.tenant == dm.tenant,
+            dm.key.arena == dm.arena,
+            dm.last_write_ticket == wt,
+            dm.active_local_pins == 1,
+            dm.active_fenced_leases == 0,
+            dm.flags == 0,
+            forall|i: int| 0 <= i < 4 ==> dm.inline_read_tickets[i] == Ticket::NONE,
+            tl_opt is None ==> wt == Ticket::NONE && ledger.knows.set().contains((node, ev))
+                && ev.source.succeeds_on_observe(),
+            tl_opt matches Some(tl) ==> wt != Ticket::NONE && wt.timeline == tl
+                && timelines.valid_ticket(wt) && timelines.event_at_spec(wt.timeline, wt.seq) == ev,
+            timelines.well_formed(id, node, ledger),
+        ensures
+            complete_receipts(*ledger),
+            res.1.well_formed(),
+            res.1.instance_id() == id,
+            res.1.loc() == dst_full.loc,
+            res.1.share() == dst_pin_share.element(),
+            res.1.frontier().readers == ISet::<TransferEvent>::empty(),
+            res.0.slot_ref == dst_full,
+            res.0.pending_write matches Some(pw) && pw.writer == ev,
+            res.0.active_pin_shares == dg.active_pin_shares.insert(dst_pin_share.element()),
+            res.0.active_fenced_shares == dg.active_fenced_shares,
+            slot_well_formed(dm, Seq::<u64>::empty(), res.0, id, ver_id, node, timelines, ledger),
+            tl_opt is None ==> event_succeeded(*ledger, node, ev),
+    {
+        broadcast use
+            vstd::imap::group_imap_lemmas,
+            vstd::iset::group_iset_lemmas,
+            vstd::set::group_set_lemmas,
+        ;
+
+        lemma_complete_receipts_insert(*l0, *ledger, ev);
+        let pw = if use_copy_hop {
+            let src_cert = sg.cert.unwrap();
+            assert(source_slice_valid(src_cert, src_sub));
+            PendingWriteProof::from_slice_copy_hop(
+                *l0,
+                *ledger,
+                node,
+                src_cert,
+                src_sub,
+                ev,
+                dst_full,
+                src_sub == src_cert.slot,
+            )
+        } else {
+            PendingWriteProof::from_direct_write(*l0, *ledger, node, ev, dst_full, fallback_bytes)
+        };
+        let ghost orig_pins = dg.active_pin_shares;
+        let tracked (Tracked(lent_tok), Tracked(sh_lease)) = lend_one_share(
+            inst,
+            dg.token,
+            dst_pin_share,
+            Set::empty(),
+        );
+        dg.token = lent_tok;
+        dg.pending_write = Some(pw);
+        assert(orig_pins =~= Set::empty());
+        dg.active_pin_shares = Set::empty().insert(sh_lease.share());
+        assert(dg.active_pin_shares.union(dg.active_fenced_shares) =~= Set::empty().insert(
+            sh_lease.share(),
+        ));
+        assert(set_to_iset(dg.active_pin_shares.union(dg.active_fenced_shares))
+            =~= ISet::empty().insert(sh_lease.share()));
+        if wt != Ticket::NONE {
+            assert(timelines.ticket_covers(wt, ev));
+        } else {
+            assert(ledger.citations(node).contains(ev));
+        }
+        (dg, sh_lease)
+    }
+
+    proof fn lemma_one_write_ledger_props(
+        l0: KnowledgeLedger,
+        l1: KnowledgeLedger,
+        ev: TransferEvent,
+        wloc: SlotLoc,
+        other_loc: SlotLoc,
+    )
+        requires
+            complete_receipts(l0),
+            l1.extends(l0),
+            l1.submitted.dom().contains(ev),
+            l1.submitted.map() == l0.submitted.map().insert(ev, l1.submitted.map()[ev]),
+            !l0.submitted.dom().contains(ev),
+            l1.submitted.map()[ev].preds.subset_of(l0.submitted.dom()),
+            l1.submitted.map()[ev].access.writes == ISet::empty().insert(wloc),
+        ensures
+            l1.submitted.dom() == l0.submitted.dom().insert(ev),
+            complete_receipts(l1),
+            forall|e: TransferEvent| #[trigger]
+                l1.submitted.dom().contains(e) && !l0.submitted.dom().contains(e)
+                    ==> l1.submitted.map()[e].access.writes == ISet::empty().insert(wloc),
+            other_loc != wloc ==> preserves_slot(l0, l1, other_loc),
+    {
+        broadcast use vstd::imap::group_imap_lemmas, vstd::iset::group_iset_lemmas;
+
+        assert(l1.submitted.dom() =~= l0.submitted.dom().insert(ev));
+        lemma_complete_receipts_insert(l0, l1, ev);
+    }
+
+    proof fn lemma_ghosts_reinsert_two(
+        g0: Map<nat, SlotGhost>,
+        g1: Map<nat, SlotGhost>,
+        s_idx: nat,
+        d_idx: nat,
+        sg: SlotGhost,
+        dg: SlotGhost,
+    )
+        requires
+            s_idx != d_idx,
+            g0.contains_key(s_idx),
+            g0.contains_key(d_idx),
+            g1 == g0.remove(s_idx).remove(d_idx).insert(s_idx, sg).insert(d_idx, dg),
+        ensures
+            g1.dom() == g0.dom(),
+            g1[s_idx] == sg,
+            g1[d_idx] == dg,
+            forall|k: nat|
+                k != s_idx && k != d_idx && g0.contains_key(k) ==> #[trigger] g1[k] == g0[k],
+    {
+        broadcast use vstd::map::group_map_lemmas;
+
+        assert(g1.dom() =~= g0.dom());
+    }
+
+    proof fn lemma_ghosts_reinsert_one(
+        g0: Map<nat, SlotGhost>,
+        g1: Map<nat, SlotGhost>,
+        d_idx: nat,
+        dg: SlotGhost,
+    )
+        requires
+            g0.contains_key(d_idx),
+            g1 == g0.remove(d_idx).insert(d_idx, dg),
+        ensures
+            g1.dom() == g0.dom(),
+            g1[d_idx] == dg,
+            forall|k: nat| k != d_idx && g0.contains_key(k) ==> #[trigger] g1[k] == g0[k],
+    {
+        broadcast use vstd::map::group_map_lemmas;
+
+        assert(g1.dom() =~= g0.dom());
+    }
+
+    proof fn lemma_src_slot_wf_after_copy(
+        sm_before: SlotMeta,
+        ovf_before: Seq<u64>,
+        sg_before: SlotGhost,
+        sm_after: SlotMeta,
+        ovf_after: Seq<u64>,
+        sg_after: SlotGhost,
+        ev: TransferEvent,
+        wt: Ticket,
+        tl_opt: Option<u16>,
+        id: InstanceId,
+        ver_id: InstanceId,
+        node: NodeId,
+        t0: &TimelineTable,
+        t1: &TimelineTable,
+        l0: &KnowledgeLedger,
+        l1: &KnowledgeLedger,
+    )
+        requires
+            l0.valid(id, node),
+            l1.valid(id, node),
+            slot_well_formed(sm_before, ovf_before, sg_before, id, ver_id, node, t0, l0),
+            t0.well_formed(id, node, l0),
+            t1.well_formed(id, node, l1),
+            timelines_monotone(t0, t1),
+            l1.extends(*l0),
+            preserves_slot(*l0, *l1, sg_before.slot_ref.loc),
+            sg_after.slot_ref == sg_before.slot_ref,
+            sg_after.active_pin_shares == sg_before.active_pin_shares,
+            sg_after.active_fenced_shares == sg_before.active_fenced_shares,
+            sg_after.cert == sg_before.cert,
+            sg_after.pending_write == sg_before.pending_write,
+            sg_after.version_binding == sg_before.version_binding,
+            sg_after.token.well_formed(),
+            sg_after.token.instance_id() == id,
+            sg_after.token.loc() == sg_before.slot_ref.loc,
+            match sg_before.token.value() {
+                Slot::Owned(f0) => sg_after.token.value() == Slot::Owned(
+                    Frontier { last_writer: f0.last_writer, readers: f0.readers.insert(ev) },
+                ),
+                Slot::Lent { base: f0, shares: shs } => sg_after.token.value() == Slot::Lent {
+                    base: Frontier { last_writer: f0.last_writer, readers: f0.readers.insert(ev) },
+                    shares: shs,
+                },
+            },
+            sm_after.arena == sm_before.arena,
+            sm_after.tier == sm_before.tier,
+            sm_after.state == sm_before.state,
+            sm_after.generation == sm_before.generation,
+            sm_after.tenant == sm_before.tenant,
+            sm_after.key == sm_before.key,
+            sm_after.version == sm_before.version,
+            sm_after.active_local_pins == sm_before.active_local_pins,
+            sm_after.active_fenced_leases == sm_before.active_fenced_leases,
+            sm_after.last_write_ticket == sm_before.last_write_ticket,
+            tl_opt is None ==> {
+                &&& wt == Ticket::NONE
+                &&& sm_after == sm_before
+                &&& ovf_after == ovf_before
+                &&& l1.citations(node).contains(ev)
+            },
+            tl_opt matches Some(tl) ==> {
+                &&& wt != Ticket::NONE
+                &&& wt.timeline == tl
+                &&& t1.valid_ticket(wt)
+                &&& t1.event_at_spec(wt.timeline, wt.seq) == ev
+                &&& sm_after.valid_tickets(t1)
+                &&& SlotMeta::overflow_bounded(ovf_after, t1)
+                &&& forall|e: TransferEvent|
+                    sm_before.read_tickets_cover(ovf_before, t1, e) ==> l1.citations(node).contains(
+                        e,
+                    ) || #[trigger] sm_after.read_tickets_cover(ovf_after, t1, e)
+                &&& forall|e: TransferEvent|
+                    t1.ticket_covers(wt, e) ==> #[trigger] sm_after.read_tickets_cover(
+                        ovf_after,
+                        t1,
+                        e,
+                    )
+            },
+        ensures
+            slot_well_formed(sm_after, ovf_after, sg_after, id, ver_id, node, t1, l1),
+    {
+        broadcast use vstd::iset::group_iset_lemmas;
+
+        KnowledgeLedger::lemma_extends_citations(*l0, *l1, node);
+        if sm_before.state == STATE_PUBLISHED {
+            if let Some(c) = sg_before.cert {
+                replica_survives_disjoint_writes(*l0, *l1, node, c);
+            }
+        }
+        Self::lemma_preserve_one_slot_monotone(
+            sm_before,
+            ovf_before,
+            sg_before,
+            id,
+            ver_id,
+            node,
+            t0,
+            t1,
+            l0,
+            l1,
+        );
+        if wt != Ticket::NONE {
+            assert(t1.ticket_covers(wt, ev));
+        }
+    }
+
+    proof fn lemma_submit_copy_and_seal_tokens(
+        tracked inst: &HistoryTokens::Instance<TransferDomain>,
+        tracked mut sg: SlotGhost,
+        tracked mut dg: SlotGhost,
+        tracked unused_ev: UnusedEvent,
+        tracked tmp_read_share: UnusedShare,
+        sm: SlotMeta,
+        src_ovf: Seq<u64>,
+        dm: SlotMeta,
+        dst_ovf: Seq<u64>,
+        src_sub: SlotRef,
+        use_copy_hop: bool,
+        fallback_bytes: Seq<u8>,
+        tl_opt: Option<u16>,
+        ver_id: InstanceId,
+        node: NodeId,
+        timelines: &TimelineTable,
+        tracked ledger: &KnowledgeLedger,
+    ) -> (tracked out: (SlotGhost, SlotGhost, crate::provenance::Submitted))
+        requires
+            ledger.valid(inst.id(), node),
+            complete_receipts(*ledger),
+            timelines.well_formed(inst.id(), node, ledger),
+            slot_well_formed(sm, src_ovf, sg, inst.id(), ver_id, node, timelines, ledger),
+            slot_well_formed(dm, dst_ovf, dg, inst.id(), ver_id, node, timelines, ledger),
+            sm.state == STATE_PUBLISHED,
+            sm.active_local_pins >= 1,
+            dm.state == STATE_MUTABLE,
+            sg.slot_ref.loc != dg.slot_ref.loc,
+            unused_ev.instance_id() == inst.id(),
+            !ledger.submitted.dom().contains(unused_ev.element()),
+            tmp_read_share.instance_id() == inst.id(),
+            !sg.active_pin_shares.contains(tmp_read_share.element()),
+            !sg.active_fenced_shares.contains(tmp_read_share.element()),
+            sm.last_write_admitted(timelines, tl_opt),
+            dm.tickets_admitted(dst_ovf, timelines, tl_opt),
+            tl_opt matches Some(tl) ==> (tl as usize) < timelines.count_spec(),
+        ensures
+            out.0.slot_ref == sg.slot_ref,
+            out.0.active_pin_shares == sg.active_pin_shares,
+            out.0.active_fenced_shares == sg.active_fenced_shares,
+            out.0.cert == sg.cert,
+            out.0.pending_write == sg.pending_write,
+            out.0.version_binding == sg.version_binding,
+            out.0.token.well_formed(),
+            out.0.token.instance_id() == inst.id(),
+            out.0.token.loc() == sg.slot_ref.loc,
+            match sg.token.value() {
+                Slot::Owned(f0) => out.0.token.value() == Slot::Owned(
+                    Frontier {
+                        last_writer: f0.last_writer,
+                        readers: f0.readers.insert(unused_ev.element()),
+                    },
+                ),
+                Slot::Lent { base: f0, shares: shs } => out.0.token.value() == Slot::Lent {
+                    base: Frontier {
+                        last_writer: f0.last_writer,
+                        readers: f0.readers.insert(unused_ev.element()),
+                    },
+                    shares: shs,
+                },
+            },
+            out.1.slot_ref == dg.slot_ref,
+            out.1.active_pin_shares == dg.active_pin_shares,
+            out.1.active_fenced_shares == dg.active_fenced_shares,
+            out.1.cert == dg.cert,
+            out.1.pending_write == dg.pending_write,
+            out.1.version_binding == dg.version_binding,
+            out.1.token.well_formed(),
+            out.1.token.instance_id() == inst.id(),
+            out.1.token.loc() == dg.slot_ref.loc,
+            out.1.token.value() == Slot::Owned(
+                Frontier {
+                    last_writer: Some(unused_ev.element()),
+                    readers: ISet::<TransferEvent>::empty(),
+                },
+            ),
+            out.2.instance_id() == inst.id(),
+            out.2.key() == unused_ev.element(),
+            out.2.value().access.reads == ISet::empty().insert(sg.slot_ref.loc),
+            out.2.value().access.writes == ISet::empty().insert(dg.slot_ref.loc),
+            out.2.value().effect == (if use_copy_hop {
+                copy_effect(src_sub, dg.slot_ref)
+            } else {
+                splice_bytes(dg.slot_ref, fallback_bytes)
+            }),
+            ledger.citations(node).subset_of(out.2.value().preds),
+            out.2.value().preds.subset_of(ledger.submitted.dom()),
+    {
+        broadcast use vstd::set::group_set_lemmas, vstd::iset::group_iset_lemmas;
+
+        if let Some(tl) = tl_opt {
+            timelines.lemma_prefix_events_in_submitted(inst.id(), node, ledger, tl);
+        }
+        Self::lemma_tickets_admitted_frontier(
+            dm,
+            dst_ovf,
+            dg,
+            inst.id(),
+            ver_id,
+            node,
+            timelines,
+            ledger,
+            tl_opt,
+        );
+        Self::lemma_last_write_admitted_frontier(
+            sm,
+            src_ovf,
+            sg,
+            inst.id(),
+            ver_id,
+            node,
+            timelines,
+            ledger,
+            tl_opt,
+        );
+        let existing = sg.active_pin_shares.union(sg.active_fenced_shares);
+        vstd::set_lib::lemma_set_disjoint_lens(sg.active_pin_shares, sg.active_fenced_shares);
+        let after = Self::after_events_for(timelines, tl_opt);
+        let access = Access {
+            reads: ISet::empty().insert(sg.slot_ref.loc),
+            writes: ISet::empty().insert(dg.slot_ref.loc),
+        };
+        let effect = if use_copy_hop {
+            copy_effect(src_sub, dg.slot_ref)
+        } else {
+            splice_bytes(dg.slot_ref, fallback_bytes)
+        };
+        let tracked (Tracked(sub), Tracked(new_src_tok), Tracked(new_dst_tok)) =
+            Self::lemma_submit_guarded_copy(
+            inst,
+            sg.token,
+            dg.token,
+            unused_ev,
+            tmp_read_share,
+            existing,
+            access,
+            effect,
+            after,
+            node,
+            ledger,
+        );
+        sg.token = new_src_tok;
+        dg.token = new_dst_tok;
+        (sg, dg, sub)
+    }
+
+    fn record_copy_ticket_or_sync(
+        sm: &mut SlotMeta,
+        src_ovf: &mut Vec<u64>,
+        tl_opt: Option<u16>,
+        Ghost(ev): Ghost<TransferEvent>,
+        Tracked(sub_tok): Tracked<crate::provenance::Submitted>,
+        timelines: &mut TimelineTable,
+        Tracked(inst): Tracked<&HistoryTokens::Instance<TransferDomain>>,
+        Tracked(ledger): Tracked<&mut KnowledgeLedger>,
+        Ghost(node): Ghost<NodeId>,
+    ) -> (wt: Ticket)
+        requires
+            old(timelines).well_formed(inst.id(), node, old(ledger)),
+            old(ledger).valid(inst.id(), node),
+            old(sm).valid_tickets(old(timelines)),
+            SlotMeta::overflow_bounded(old(src_ovf)@, old(timelines)),
+            sub_tok.instance_id() == inst.id(),
+            sub_tok.key() == ev,
+            !old(ledger).submitted.dom().contains(ev),
+            tl_opt matches Some(tl) ==> (tl as usize) < old(timelines).count_spec() && old(
+                timelines,
+            ).next_seq_spec(tl) <= MAX_TICKET_SEQ,
+        ensures
+            final(timelines).well_formed(inst.id(), node, final(ledger)),
+            timelines_monotone(old(timelines), final(timelines)),
+            final(ledger).valid(inst.id(), node),
+            final(ledger).extends(*old(ledger)),
+            final(ledger).submitted.dom().contains(ev),
+            final(ledger).submitted.map() == old(ledger).submitted.map().insert(
+                ev,
+                sub_tok.value(),
+            ),
+            final(sm).state == old(sm).state && final(sm).arena == old(sm).arena && final(sm).tier
+                == old(sm).tier && final(sm).tenant == old(sm).tenant && final(sm).key == old(
+                sm,
+            ).key && final(sm).version == old(sm).version && final(sm).generation == old(
+                sm,
+            ).generation && final(sm).active_local_pins == old(sm).active_local_pins
+                && final(sm).active_fenced_leases == old(sm).active_fenced_leases
+                && final(sm).last_write_ticket == old(sm).last_write_ticket,
+            tl_opt is None ==> {
+                &&& wt == Ticket::NONE
+                &&& *final(sm) == *old(sm)
+                &&& final(src_ovf)@ == old(src_ovf)@
+                &&& final(ledger).knows.set().contains((node, ev))
+                &&& final(ledger).citations(node).contains(ev)
+            },
+            tl_opt matches Some(tl) ==> {
+                &&& wt != Ticket::NONE
+                &&& wt.timeline == tl
+                &&& final(timelines).valid_ticket(wt)
+                &&& final(timelines).event_at_spec(wt.timeline, wt.seq) == ev
+                &&& final(sm).valid_tickets(final(timelines))
+                &&& SlotMeta::overflow_bounded(final(src_ovf)@, final(timelines))
+                &&& forall|e: TransferEvent|
+                    old(sm).read_tickets_cover(old(src_ovf)@, final(timelines), e)
+                        ==> final(ledger).citations(node).contains(e)
+                        || #[trigger] final(sm).read_tickets_cover(
+                        final(src_ovf)@,
+                        final(timelines),
+                        e,
+                    )
+                &&& forall|e: TransferEvent|
+                    final(timelines).ticket_covers(wt, e)
+                        ==> #[trigger] final(sm).read_tickets_cover(
+                        final(src_ovf)@,
+                        final(timelines),
+                        e,
+                    )
+            },
+    {
+        match tl_opt {
+            Some(tl) => {
+                let k = match timelines.issue_ticket(
+                    tl,
+                    Ghost(ev),
+                    Tracked(sub_tok),
+                    Tracked(ledger),
+                    Ghost(node),
+                ) {
+                    Ok(k) => k,
+                    Err(_) => {
+                        proof {
+                            assert(false);
+                        }
+                        return Ticket::NONE;
+                    },
+                };
+                proof {
+                    assert(sm.valid_tickets(timelines)) by {
+                        assert(old(timelines).valid_ticket(sm.last_write_ticket));
+                        assert forall|i: int| 0 <= i < 4 implies timelines.valid_ticket(
+                            #[trigger] sm.inline_read_tickets[i],
+                        ) by {
+                            assert(old(timelines).valid_ticket(sm.inline_read_tickets[i]));
+                        }
+                    }
+                    assert(SlotMeta::overflow_bounded(src_ovf@, timelines)) by {
+                        assert forall|t: int|
+                            0 <= t < src_ovf@.len() && #[trigger] src_ovf@[t] > 0 implies t
+                            < timelines.count_spec() && src_ovf@[t] < timelines.next_seq_spec(
+                            t as u16,
+                        ) by {
+                            assert(t < old(timelines).count_spec());
+                        }
+                    }
+                }
+                sm.record_read_ticket(
+                    src_ovf,
+                    timelines,
+                    k,
+                    Ghost(inst.id()),
+                    Ghost(node),
+                    Tracked(ledger),
+                );
+                k
+            },
+            None => {
+                proof {
+                    broadcast use vstd::iset::group_iset_lemmas;
+
+                    let ghost l_pre = *ledger;
+                    ledger.record_submitted(sub_tok);
+                    let ghost l_mid = *ledger;
+                    let tracked knows = inst.observe(
+                        node,
+                        ISet::empty().insert(ev),
+                        ledger.submitted.map(),
+                        &ledger.submitted,
+                    );
+                    ledger.record_knows(knows);
+                    KnowledgeLedger::lemma_extends_trans(l_pre, l_mid, *ledger);
+                    timelines.lemma_well_formed_ledger_extends(inst.id(), node, &l_pre, ledger);
+                    assert(ledger.citations(node).contains(ev));
+                }
+                Ticket::NONE
+            },
+        }
+    }
+
+    /// Submit a copy event reading a `Published` `src` slot and writing a `Mutable` `dst` slot,
+    /// recording the read on `src` and sealing `dst` (`Mutable -> Sealing`).
+    pub fn submit_copy_and_seal(
+        &mut self,
+        src: &PinTicket,
+        dst: MutTicket,
+        dst_key: ScopedKey,
+        src_range: SubRange,
+        dst_range: SubRange,
+        tl_opt: Option<u16>,
+        Ghost(fallback_bytes): Ghost<Seq<u8>>,
+        timelines: &mut TimelineTable,
+        Tracked(inst): Tracked<&HistoryTokens::Instance<TransferDomain>>,
+        Tracked(unused_ev): Tracked<UnusedEvent>,
+        Tracked(tmp_read_share): Tracked<UnusedShare>,
+        Tracked(dst_pin_share): Tracked<UnusedShare>,
+        Tracked(ledger): Tracked<&mut KnowledgeLedger>,
+        Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
+    ) -> (r: Result<(PinTicket, Ticket), MonitorError>)
+        requires
+            old(timelines).well_formed(inst.id(), node, old(ledger)),
+            complete_receipts(*old(ledger)),
+            old(self).well_formed(inst.id(), ver_id, node, old(timelines), old(ledger)),
+            unused_ev.instance_id() == inst.id(),
+            !old(ledger).submitted.dom().contains(unused_ev.element()),
+            tmp_read_share.instance_id() == inst.id(),
+            dst_pin_share.instance_id() == inst.id(),
+            old(self).valid_slot_id(src.slot_spec()) ==> !old(self).ghost_spec(
+                src.slot_spec(),
+            ).active_pin_shares.contains(tmp_read_share.element()) && !old(self).ghost_spec(
+                src.slot_spec(),
+            ).active_fenced_shares.contains(tmp_read_share.element()),
+            old(self).valid_slot_id(dst.slot_spec()) ==> fallback_bytes.len() == old(
+                self,
+            ).slot_ref_spec(dst.slot_spec()).slot_len,
+            tl_opt is None ==> unused_ev.element().source.succeeds_on_observe(),
+        ensures
+            final(timelines).well_formed(inst.id(), node, final(ledger)),
+            timelines_monotone(old(timelines), final(timelines)),
+            complete_receipts(*final(ledger)),
+            final(ledger).extends(*old(ledger)),
+            final(self).well_formed(inst.id(), ver_id, node, final(timelines), final(ledger)),
+            final(self).len_spec() == old(self).len_spec(),
+            match r {
+                Err(_) => *final(self) == *old(self) && *final(timelines) == *old(timelines)
+                    && *final(ledger) == *old(ledger),
+                Ok((pin, wt)) => {
+                    let s_sid = src.slot_spec();
+                    let d_sid = dst.slot_spec();
+                    &&& s_sid != d_sid
+                    &&& final(self).valid_slot_id(s_sid) && final(self).valid_slot_id(d_sid)
+                    &&& old(self).meta_spec(d_sid).state == STATE_MUTABLE
+                    &&& final(self).meta_spec(d_sid).arena == old(self).meta_spec(d_sid).arena
+                    &&& final(self).meta_spec(d_sid).tier == old(self).meta_spec(d_sid).tier
+                    &&& final(self).shares_unchanged_at(old(self), s_sid)
+                    &&& final(self).catalog_fields_unchanged_at(old(self), s_sid)
+                    &&& final(self).meta_spec(s_sid).generation == old(self).meta_spec(
+                        s_sid,
+                    ).generation
+                    &&& final(self).ghost_spec(s_sid).pending_write == old(self).ghost_spec(
+                        s_sid,
+                    ).pending_write
+                    &&& final(self).slot_ref_spec(s_sid) == old(self).slot_ref_spec(s_sid)
+                    &&& final(self).slot_ref_spec(d_sid) == old(self).slot_ref_spec(d_sid)
+                    &&& final(self).slot_loc_spec(s_sid) == old(self).slot_loc_spec(s_sid)
+                    &&& forall|s: SlotId|
+                        #![trigger final(self).meta_spec(s)]
+                        #![trigger final(self).ghost_spec(s)]
+                        #![trigger old(self).meta_spec(s)]
+                        #![trigger old(self).ghost_spec(s)]
+                        final(self).valid_slot_id(s) && s != s_sid && s != d_sid
+                            ==> final(self).meta_spec(s) == old(self).meta_spec(s)
+                            && final(self).ghost_spec(s) == old(self).ghost_spec(s)
+                    &&& pin.valid_for(
+                        inst.id(),
+                        d_sid,
+                        final(self).meta_spec(d_sid).generation,
+                        final(self).slot_loc_spec(d_sid),
+                    )
+                    &&& pin.lease_spec().share() == dst_pin_share.element()
+                    &&& pin.lease_spec().frontier().readers == ISet::<TransferEvent>::empty()
+                    &&& final(self).meta_spec(d_sid).state == STATE_SEALING
+                    &&& final(self).meta_spec(d_sid).key == dst_key
+                    &&& final(self).meta_spec(d_sid).last_write_ticket == wt
+                    &&& final(self).ghost_spec(d_sid).pending_write.unwrap().writer
+                        == unused_ev.element()
+                    &&& final(self).meta_spec(d_sid).active_local_pins == 1
+                    &&& final(self).ghost_spec(d_sid).active_pin_shares == old(self).ghost_spec(
+                        d_sid,
+                    ).active_pin_shares.insert(dst_pin_share.element())
+                    &&& final(self).ghost_spec(d_sid).active_fenced_shares == old(self).ghost_spec(
+                        d_sid,
+                    ).active_fenced_shares
+                    &&& (tl_opt is None ==> wt == Ticket::NONE && event_succeeded(
+                        *final(ledger),
+                        node,
+                        final(self).ghost_spec(d_sid).pending_write.unwrap().writer,
+                    ))
+                    &&& (tl_opt matches Some(tl) ==> wt != Ticket::NONE && wt.timeline == tl
+                        && final(timelines).valid_ticket(wt))
+                    &&& forall|e: TransferEvent| #[trigger]
+                        final(ledger).submitted.dom().contains(e) && !old(
+                            ledger,
+                        ).submitted.dom().contains(e)
+                            ==> final(ledger).submitted.map()[e].access.writes
+                            == ISet::empty().insert(old(self).slot_loc_spec(d_sid))
+                },
+            },
+    {
+        proof {
+            timelines.lemma_well_formed_bounds(inst.id(), node, ledger);
+            ledger.lemma_extends_refl();
+        }
+        let (s_idx, d_idx, mut sm, mut dm) = match self.validate_copy_and_seal(
+            src,
+            &dst,
+            dst_key,
+            src_range,
+            dst_range,
+            tl_opt,
+            timelines,
+            Ghost(inst.id()),
+            Ghost(ver_id),
+            Ghost(node),
+            Tracked(ledger),
+        ) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let s_sid = src.slot();
+        let d_sid = dst.slot();
+        let ghost t0 = *timelines;
+        let ghost l0 = *ledger;
+        let ghost ev = unused_ev.element();
+        let ghost src_full = self.ghosts@[s_idx as nat].slot_ref;
+        let ghost dst_full = self.ghosts@[d_idx as nat].slot_ref;
+        let ghost use_copy_hop = src_range.well_formed(src_full.slot_len) && dst_range.byte_offset
+            == 0 && dst_range.byte_len == dst_full.slot_len;
+        let ghost src_sub = src_full.sub_slice(src_range.byte_offset, src_range.byte_len);
+        let tracked mut sg: SlotGhost;
+        let tracked mut dg: SlotGhost;
+        let tracked sub_tok: crate::provenance::Submitted;
+        proof {
+            let tracked sg0 = self.ghosts.borrow_mut().tracked_remove(s_idx as nat);
+            let tracked dg0 = self.ghosts.borrow_mut().tracked_remove(d_idx as nat);
+            let tracked (sg_out, dg_out, sub_out) = Self::lemma_submit_copy_and_seal_tokens(
+                inst,
+                sg0,
+                dg0,
+                unused_ev,
+                tmp_read_share,
+                sm,
+                self.overflow@[s_idx as int]@,
+                dm,
+                self.overflow@[d_idx as int]@,
+                src_sub,
+                use_copy_hop,
+                fallback_bytes,
+                tl_opt,
+                ver_id,
+                node,
+                timelines,
+                ledger,
+            );
+            sg = sg_out;
+            dg = dg_out;
+            sub_tok = sub_out;
+        }
+        let mut src_ovf = clone_u64_vec(&self.overflow[s_idx]);
+        let wt = Self::record_copy_ticket_or_sync(
+            &mut sm,
+            &mut src_ovf,
+            tl_opt,
+            Ghost(ev),
+            Tracked(sub_tok),
+            timelines,
+            Tracked(inst),
+            Tracked(ledger),
+            Ghost(node),
+        );
+        dm.state = STATE_SEALING;
+        dm.key = dst_key;
+        dm.last_write_ticket = wt;
+        dm.active_local_pins = 1;
+        dm.flags = 0;
+        dm.inline_read_tickets = [Ticket::NONE;4];
+        self.metas.set(s_idx, sm);
+        self.overflow.set(s_idx, src_ovf);
+        self.metas.set(d_idx, dm);
+        self.overflow.set(d_idx, Vec::new());
+        let fidx = self.frame_indices[d_idx];
+        let tracked lease: ShareLease;
+        proof {
+            Self::lemma_one_write_ledger_props(l0, *ledger, ev, dst_full.loc, src_full.loc);
+            let tracked (dg_out, lease_out) = Self::lemma_copy_and_seal_finalize(
+                inst,
+                &sg,
+                dg,
+                dst_pin_share,
+                dm,
+                dst_key,
+                src_sub,
+                dst_full,
+                use_copy_hop,
+                fallback_bytes,
+                ev,
+                wt,
+                tl_opt,
+                inst.id(),
+                ver_id,
+                node,
+                timelines,
+                &l0,
+                ledger,
+            );
+            dg = dg_out;
+            lease = lease_out;
+            Self::lemma_src_slot_wf_after_copy(
+                old(self).metas@[s_idx as int],
+                old(self).overflow@[s_idx as int]@,
+                old(self).ghosts@[s_idx as nat],
+                self.metas@[s_idx as int],
+                self.overflow@[s_idx as int]@,
+                sg,
+                ev,
+                wt,
+                tl_opt,
+                inst.id(),
+                ver_id,
+                node,
+                &t0,
+                timelines,
+                &l0,
+                ledger,
+            );
+            self.ghosts.borrow_mut().tracked_insert(s_idx as nat, sg);
+            self.ghosts.borrow_mut().tracked_insert(d_idx as nat, dg);
+            Self::lemma_ghosts_reinsert_two(
+                old(self).ghosts@,
+                self.ghosts@,
+                s_idx as nat,
+                d_idx as nat,
+                sg,
+                dg,
+            );
+            self.lemma_table_well_formed_after_write(
+                old(self),
+                d_idx as int,
+                s_idx as int,
+                inst.id(),
+                ver_id,
+                node,
+                &t0,
+                timelines,
+                &l0,
+                ledger,
+            );
+        }
+        Ok(
+            (
+                PinTicket::new_internal(
+                    d_sid,
+                    dm.generation,
+                    dm.arena,
+                    dm.tier,
+                    fidx,
+                    Tracked(lease),
+                ),
+                wt,
+            ),
+        )
+    }
+
+    /// Submit a write event on a `Mutable` slot without sealing (for `free_mut` on stream,
+    /// `gather_ro_slab_to_host`, or RDMA shard pulls).
+    pub fn submit_mut_write(
+        &mut self,
+        dst: &MutTicket,
+        tl_opt: Option<u16>,
+        timelines: &mut TimelineTable,
+        Tracked(inst): Tracked<&HistoryTokens::Instance<TransferDomain>>,
+        Tracked(unused_ev): Tracked<UnusedEvent>,
+        Tracked(ledger): Tracked<&mut KnowledgeLedger>,
+        Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
+    ) -> (r: Result<Ticket, MonitorError>)
+        requires
+            old(timelines).well_formed(inst.id(), node, old(ledger)),
+            complete_receipts(*old(ledger)),
+            old(self).well_formed(inst.id(), ver_id, node, old(timelines), old(ledger)),
+            unused_ev.instance_id() == inst.id(),
+            !old(ledger).submitted.dom().contains(unused_ev.element()),
+        ensures
+            final(timelines).well_formed(inst.id(), node, final(ledger)),
+            timelines_monotone(old(timelines), final(timelines)),
+            complete_receipts(*final(ledger)),
+            final(ledger).extends(*old(ledger)),
+            final(self).well_formed(inst.id(), ver_id, node, final(timelines), final(ledger)),
+            final(self).len_spec() == old(self).len_spec(),
+            match r {
+                Err(_) => *final(self) == *old(self) && *final(timelines) == *old(timelines)
+                    && *final(ledger) == *old(ledger),
+                Ok(wt) => {
+                    let sid = dst.slot_spec();
+                    &&& final(self).unchanged_except(old(self), sid)
+                    &&& final(self).shares_unchanged_at(old(self), sid)
+                    &&& final(self).catalog_fields_unchanged_at(old(self), sid)
+                    &&& final(self).meta_spec(sid).state == STATE_MUTABLE
+                    &&& final(self).meta_spec(sid).last_write_ticket == wt
+                    &&& (tl_opt is None ==> wt == Ticket::NONE)
+                    &&& (tl_opt matches Some(tl) ==> wt != Ticket::NONE && wt.timeline == tl
+                        && final(timelines).valid_ticket(wt))
+                    &&& forall|e: TransferEvent| #[trigger]
+                        final(ledger).submitted.dom().contains(e) && !old(
+                            ledger,
+                        ).submitted.dom().contains(e)
+                            ==> final(ledger).submitted.map()[e].access.writes
+                            == ISet::empty().insert(old(self).slot_loc_spec(sid))
+                },
+            },
+    {
+        proof {
+            timelines.lemma_well_formed_bounds(inst.id(), node, ledger);
+            ledger.lemma_extends_refl();
+        }
+        let sid = dst.slot();
+        let idx = sid.0 as usize;
+        if idx >= self.metas.len() {
+            return Err(MonitorError::InvalidSlot);
+        }
+        let mut m = self.metas[idx];
+        if m.state != STATE_MUTABLE || m.generation != dst.generation() {
+            return Err(MonitorError::InvalidState);
+        }
+        if let Some(tl) = tl_opt {
+            let next_s = match timelines.next_seq(tl) {
+                Some(n) => n,
+                None => return Err(MonitorError::InvalidTimeline),
+            };
+            if next_s > MAX_TICKET_SEQ {
+                return Err(MonitorError::SequenceExhausted);
+            }
+        }
+        if !m.is_tickets_admitted(self.overflow[idx].as_slice(), timelines, tl_opt) {
+            return Err(MonitorError::WouldConflict);
+        }
+        let ghost t0 = *timelines;
+        let ghost l0 = *ledger;
+        let ghost ev = unused_ev.element();
+        let ghost sref = self.ghosts@[idx as nat].slot_ref;
+        let tracked mut g: SlotGhost;
+        let tracked sub_tok: crate::provenance::Submitted;
+        proof {
+            if let Some(tl) = tl_opt {
+                timelines.lemma_prefix_events_in_submitted(inst.id(), node, ledger, tl);
+            }
+            Self::lemma_tickets_admitted_frontier(
+                m,
+                self.overflow@[idx as int]@,
+                self.ghosts@[idx as nat],
+                inst.id(),
+                ver_id,
+                node,
+                timelines,
+                ledger,
+                tl_opt,
+            );
+            g = self.ghosts.borrow_mut().tracked_remove(idx as nat);
+            let after = Self::after_events_for(timelines, tl_opt);
+            let tracked (Tracked(sub), Tracked(new_tok)) = Self::lemma_submit_owned_write(
+                inst,
+                g.token,
+                unused_ev,
+                write_access(sref),
+                vericache_tokens::storage_domain::havoc_effect(),
+                after,
+                node,
+                ledger,
+            );
+            g.token = new_tok;
+            sub_tok = sub;
+        }
+        let wt = match tl_opt {
+            Some(tl) => {
+                match timelines.issue_ticket(
+                    tl,
+                    Ghost(ev),
+                    Tracked(sub_tok),
+                    Tracked(ledger),
+                    Ghost(node),
+                ) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        proof {
+                            assert(false);
+                        }
+                        return Err(e);
+                    },
+                }
+            },
+            None => {
+                proof {
+                    let ghost l_pre = *ledger;
+                    ledger.record_submitted(sub_tok);
+                    let ghost l_mid = *ledger;
+                    let tracked knows = inst.observe(
+                        node,
+                        ISet::empty().insert(ev),
+                        ledger.submitted.map(),
+                        &ledger.submitted,
+                    );
+                    ledger.record_knows(knows);
+                    KnowledgeLedger::lemma_extends_trans(l_pre, l_mid, *ledger);
+                    timelines.lemma_well_formed_ledger_extends(inst.id(), node, &l_pre, ledger);
+                }
+                Ticket::NONE
+            },
+        };
+        m.last_write_ticket = wt;
+        m.flags = 0;
+        m.inline_read_tickets = [Ticket::NONE;4];
+        self.metas.set(idx, m);
+        self.overflow.set(idx, Vec::new());
+        proof {
+            Self::lemma_one_write_ledger_props(l0, *ledger, ev, sref.loc, sref.loc);
+            self.ghosts.borrow_mut().tracked_insert(idx as nat, g);
+            Self::lemma_ghosts_reinsert_one(old(self).ghosts@, self.ghosts@, idx as nat, g);
+            assert(slot_well_formed(
+                self.metas@[idx as int],
+                self.overflow@[idx as int]@,
+                self.ghosts@[idx as nat],
+                inst.id(),
+                ver_id,
+                node,
+                timelines,
+                ledger,
+            ));
+            self.lemma_table_well_formed_after_write(
+                old(self),
+                idx as int,
+                -1,
+                inst.id(),
+                ver_id,
+                node,
+                &t0,
+                timelines,
+                &l0,
+                ledger,
+            );
+        }
+        Ok(wt)
+    }
+
+    /// Submit a mutable-to-mutable copy event (`src` read + `dst` write) without sealing.
+    pub fn submit_mut_to_mut_copy(
+        &mut self,
+        src: &MutTicket,
+        dst: &MutTicket,
+        src_range: SubRange,
+        dst_range: SubRange,
+        tl_opt: Option<u16>,
+        timelines: &mut TimelineTable,
+        Tracked(inst): Tracked<&HistoryTokens::Instance<TransferDomain>>,
+        Tracked(unused_ev): Tracked<UnusedEvent>,
+        Tracked(ledger): Tracked<&mut KnowledgeLedger>,
+        Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
+    ) -> (r: Result<Ticket, MonitorError>)
+        requires
+            old(timelines).well_formed(inst.id(), node, old(ledger)),
+            complete_receipts(*old(ledger)),
+            old(self).well_formed(inst.id(), ver_id, node, old(timelines), old(ledger)),
+            unused_ev.instance_id() == inst.id(),
+            !old(ledger).submitted.dom().contains(unused_ev.element()),
+        ensures
+            final(timelines).well_formed(inst.id(), node, final(ledger)),
+            timelines_monotone(old(timelines), final(timelines)),
+            complete_receipts(*final(ledger)),
+            final(ledger).extends(*old(ledger)),
+            final(self).well_formed(inst.id(), ver_id, node, final(timelines), final(ledger)),
+            final(self).len_spec() == old(self).len_spec(),
+            match r {
+                Err(_) => *final(self) == *old(self) && *final(timelines) == *old(timelines)
+                    && *final(ledger) == *old(ledger),
+                Ok(wt) => {
+                    let s_sid = src.slot_spec();
+                    let d_sid = dst.slot_spec();
+                    &&& s_sid != d_sid
+                    &&& final(self).valid_slot_id(s_sid) && final(self).valid_slot_id(d_sid)
+                    &&& old(self).meta_spec(d_sid).state == STATE_MUTABLE
+                    &&& final(self).shares_unchanged_at(old(self), s_sid)
+                    &&& final(self).shares_unchanged_at(old(self), d_sid)
+                    &&& final(self).catalog_fields_unchanged_at(old(self), s_sid)
+                    &&& final(self).catalog_fields_unchanged_at(old(self), d_sid)
+                    &&& final(self).meta_spec(s_sid).generation == old(self).meta_spec(
+                        s_sid,
+                    ).generation
+                    &&& final(self).ghost_spec(s_sid).pending_write == old(self).ghost_spec(
+                        s_sid,
+                    ).pending_write
+                    &&& final(self).meta_spec(d_sid).generation == old(self).meta_spec(
+                        d_sid,
+                    ).generation
+                    &&& final(self).slot_ref_spec(s_sid) == old(self).slot_ref_spec(s_sid)
+                    &&& final(self).slot_ref_spec(d_sid) == old(self).slot_ref_spec(d_sid)
+                    &&& final(self).slot_loc_spec(s_sid) == old(self).slot_loc_spec(s_sid)
+                    &&& final(self).slot_loc_spec(d_sid) == old(self).slot_loc_spec(d_sid)
+                    &&& forall|s: SlotId|
+                        #![trigger final(self).meta_spec(s)]
+                        #![trigger final(self).ghost_spec(s)]
+                        #![trigger old(self).meta_spec(s)]
+                        #![trigger old(self).ghost_spec(s)]
+                        final(self).valid_slot_id(s) && s != s_sid && s != d_sid
+                            ==> final(self).meta_spec(s) == old(self).meta_spec(s)
+                            && final(self).ghost_spec(s) == old(self).ghost_spec(s)
+                    &&& (tl_opt is None ==> wt == Ticket::NONE)
+                    &&& (tl_opt matches Some(tl) ==> wt != Ticket::NONE && wt.timeline == tl
+                        && final(timelines).valid_ticket(wt))
+                    &&& forall|e: TransferEvent| #[trigger]
+                        final(ledger).submitted.dom().contains(e) && !old(
+                            ledger,
+                        ).submitted.dom().contains(e)
+                            ==> final(ledger).submitted.map()[e].access.writes
+                            == ISet::empty().insert(old(self).slot_loc_spec(d_sid))
+                },
+            },
+    {
+        proof {
+            timelines.lemma_well_formed_bounds(inst.id(), node, ledger);
+            ledger.lemma_extends_refl();
+        }
+        let s_sid = src.slot();
+        let d_sid = dst.slot();
+        if s_sid.0 == d_sid.0 || src_range.byte_len != dst_range.byte_len {
+            return Err(MonitorError::InvalidArgument);
+        }
+        let s_idx = s_sid.0 as usize;
+        let d_idx = d_sid.0 as usize;
+        if s_idx >= self.metas.len() || d_idx >= self.metas.len() {
+            return Err(MonitorError::InvalidSlot);
+        }
+        let mut sm = self.metas[s_idx];
+        let mut dm = self.metas[d_idx];
+        if sm.state != STATE_MUTABLE || sm.generation != src.generation() || dm.state
+            != STATE_MUTABLE || dm.generation != dst.generation() {
+            return Err(MonitorError::InvalidState);
+        }
+        if let Some(tl) = tl_opt {
+            let next_s = match timelines.next_seq(tl) {
+                Some(n) => n,
+                None => return Err(MonitorError::InvalidTimeline),
+            };
+            if next_s > MAX_TICKET_SEQ {
+                return Err(MonitorError::SequenceExhausted);
+            }
+        }
+        if !sm.is_last_write_admitted(timelines, tl_opt) || !dm.is_tickets_admitted(
+            self.overflow[d_idx].as_slice(),
+            timelines,
+            tl_opt,
+        ) {
+            return Err(MonitorError::WouldConflict);
+        }
+        let ghost t0 = *timelines;
+        let ghost l0 = *ledger;
+        let ghost ev = unused_ev.element();
+        let ghost src_full = self.ghosts@[s_idx as nat].slot_ref;
+        let ghost dst_full = self.ghosts@[d_idx as nat].slot_ref;
+        let ghost src_sub = src_full.sub_slice(src_range.byte_offset, src_range.byte_len);
+        let ghost dst_sub = dst_full.sub_slice(dst_range.byte_offset, dst_range.byte_len);
+        let tracked mut sg: SlotGhost;
+        let tracked mut dg: SlotGhost;
+        let tracked sub_tok: crate::provenance::Submitted;
+        proof {
+            if let Some(tl) = tl_opt {
+                timelines.lemma_prefix_events_in_submitted(inst.id(), node, ledger, tl);
+            }
+            Self::lemma_last_write_admitted_frontier(
+                sm,
+                self.overflow@[s_idx as int]@,
+                self.ghosts@[s_idx as nat],
+                inst.id(),
+                ver_id,
+                node,
+                timelines,
+                ledger,
+                tl_opt,
+            );
+            Self::lemma_tickets_admitted_frontier(
+                dm,
+                self.overflow@[d_idx as int]@,
+                self.ghosts@[d_idx as nat],
+                inst.id(),
+                ver_id,
+                node,
+                timelines,
+                ledger,
+                tl_opt,
+            );
+            sg = self.ghosts.borrow_mut().tracked_remove(s_idx as nat);
+            dg = self.ghosts.borrow_mut().tracked_remove(d_idx as nat);
+            let after = Self::after_events_for(timelines, tl_opt);
+            let tracked (Tracked(sub), Tracked(new_src_tok), Tracked(new_dst_tok)) =
+                Self::lemma_submit_two_owned_copy(
+                inst,
+                sg.token,
+                dg.token,
+                unused_ev,
+                copy_access(src_sub, dst_sub),
+                copy_effect(src_sub, dst_sub),
+                after,
+                node,
+                ledger,
+            );
+            sg.token = new_src_tok;
+            dg.token = new_dst_tok;
+            sub_tok = sub;
+        }
+        let mut src_ovf = clone_u64_vec(&self.overflow[s_idx]);
+        let wt = Self::record_copy_ticket_or_sync(
+            &mut sm,
+            &mut src_ovf,
+            tl_opt,
+            Ghost(ev),
+            Tracked(sub_tok),
+            timelines,
+            Tracked(inst),
+            Tracked(ledger),
+            Ghost(node),
+        );
+        dm.last_write_ticket = wt;
+        dm.flags = 0;
+        dm.inline_read_tickets = [Ticket::NONE;4];
+        self.metas.set(s_idx, sm);
+        self.overflow.set(s_idx, src_ovf);
+        self.metas.set(d_idx, dm);
+        self.overflow.set(d_idx, Vec::new());
+        proof {
+            Self::lemma_one_write_ledger_props(l0, *ledger, ev, dst_full.loc, src_full.loc);
+            Self::lemma_src_slot_wf_after_copy(
+                old(self).metas@[s_idx as int],
+                old(self).overflow@[s_idx as int]@,
+                old(self).ghosts@[s_idx as nat],
+                self.metas@[s_idx as int],
+                self.overflow@[s_idx as int]@,
+                sg,
+                ev,
+                wt,
+                tl_opt,
+                inst.id(),
+                ver_id,
+                node,
+                &t0,
+                timelines,
+                &l0,
+                ledger,
+            );
+            self.ghosts.borrow_mut().tracked_insert(s_idx as nat, sg);
+            self.ghosts.borrow_mut().tracked_insert(d_idx as nat, dg);
+            Self::lemma_ghosts_reinsert_two(
+                old(self).ghosts@,
+                self.ghosts@,
+                s_idx as nat,
+                d_idx as nat,
+                sg,
+                dg,
+            );
+            assert(slot_well_formed(
+                self.metas@[d_idx as int],
+                self.overflow@[d_idx as int]@,
+                self.ghosts@[d_idx as nat],
+                inst.id(),
+                ver_id,
+                node,
+                timelines,
+                ledger,
+            ));
+            self.lemma_table_well_formed_after_write(
+                old(self),
+                d_idx as int,
+                s_idx as int,
+                inst.id(),
+                ver_id,
+                node,
+                &t0,
+                timelines,
+                &l0,
+                ledger,
+            );
+        }
+        Ok(wt)
     }
 }
 

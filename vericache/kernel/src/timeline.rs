@@ -25,6 +25,28 @@ impl TimelineKind {
         self is HostVirtual || self is CudaStream
     }
 
+    pub open spec fn event_source(
+        self,
+        timeline: u16,
+    ) -> vericache_tokens::storage_domain::EventSource {
+        match self {
+            TimelineKind::HostVirtual => vericache_tokens::storage_domain::EventSourceKind::host().source(
+            timeline as nat),
+            TimelineKind::CudaStream {
+                ..
+            } => vericache_tokens::storage_domain::EventSourceKind::cuda_stream().source(
+                timeline as nat,
+            ),
+            TimelineKind::IoUring => vericache_tokens::storage_domain::EventSourceKind::io_uring().source(
+            timeline as nat),
+            TimelineKind::RdmaQp {
+                ..
+            } => vericache_tokens::storage_domain::EventSourceKind::rdma_qp().source(
+                timeline as nat,
+            ),
+        }
+    }
+
     pub fn is_fifo_exec(self) -> (b: bool)
         ensures
             b == self.is_fifo(),
@@ -279,6 +301,12 @@ impl TimelineTable {
         forall|s: u64| 1 <= s <= through ==> events.contains(#[trigger] self.event_at_spec(t, s))
     }
 
+    pub open spec fn prefix_events(&self, t: u16) -> ISet<TransferEvent> {
+        ISet::new(
+            |e: TransferEvent| exists|s: u64| self.issued(t, s) && self.event_at_spec(t, s) == e,
+        )
+    }
+
     pub open spec fn observed(&self, t: u16, s: u64, node: NodeId, knows: Knows) -> bool {
         knows.set().contains((node, self.event_at_spec(t, s)))
     }
@@ -346,6 +374,43 @@ impl TimelineTable {
             self.bounds_ok(),
             ledger.valid(id, node),
     {
+    }
+
+    pub proof fn lemma_issued_in_submitted(
+        &self,
+        id: InstanceId,
+        node: NodeId,
+        ledger: &KnowledgeLedger,
+        t: u16,
+        s: u64,
+    )
+        requires
+            self.well_formed(id, node, ledger),
+            self.issued(t, s),
+        ensures
+            ledger.submitted.dom().contains(self.event_at_spec(t, s)),
+    {
+    }
+
+    pub proof fn lemma_prefix_events_in_submitted(
+        &self,
+        id: InstanceId,
+        node: NodeId,
+        ledger: &KnowledgeLedger,
+        t: u16,
+    )
+        requires
+            self.well_formed(id, node, ledger),
+        ensures
+            self.prefix_events(t).subset_of(ledger.submitted.dom()),
+    {
+        broadcast use vstd::iset::group_iset_lemmas;
+
+        assert forall|e: TransferEvent| #[trigger]
+            self.prefix_events(t).contains(e) implies ledger.submitted.dom().contains(e) by {
+            let s = choose|s: u64| self.issued(t, s) && self.event_at_spec(t, s) == e;
+            assert(self.issued(t, s));
+        }
     }
 
     pub proof fn lemma_confirmed_implies_knows(
@@ -610,10 +675,13 @@ impl TimelineTable {
             receipt.key() == event,
         ensures
             final(self).well_formed(receipt.instance_id(), node, final(ledger)),
+            final(self).count_spec() == old(self).count_spec(),
             timelines_monotone(old(self), final(self)),
             final(ledger).extends(*old(ledger)),
             match r {
-                Err(_) => *final(self) == *old(self) && *final(ledger) == *old(ledger),
+                Err(_) => *final(self) == *old(self) && *final(ledger) == *old(ledger) && ((
+                t as usize) >= old(self).count_spec() || old(self).next_seq_spec(t)
+                    > MAX_TICKET_SEQ),
                 Ok(k) => {
                     let s = old(self).next_seq_spec(t);
                     &&& (t as usize) < old(self).count_spec()
@@ -708,6 +776,7 @@ impl TimelineTable {
                 ).observed(t, s, node, knows) || old(self).observed(t, s, node, old(ledger).knows),
         ensures
             final(self).well_formed(knows.instance_id(), node, final(ledger)),
+            final(self).count_spec() == old(self).count_spec(),
             timelines_monotone(old(self), final(self)),
             final(ledger).extends(*old(ledger)),
             final(ledger).submitted == old(ledger).submitted,
@@ -804,6 +873,7 @@ impl TimelineTable {
             ),
         ensures
             final(self).well_formed(knows.instance_id(), node, final(ledger)),
+            final(self).count_spec() == old(self).count_spec(),
             timelines_monotone(old(self), final(self)),
             final(ledger).extends(*old(ledger)),
             final(ledger).submitted == old(ledger).submitted,
@@ -813,7 +883,9 @@ impl TimelineTable {
                 Err(_) => *final(self) == *old(self) && *final(ledger) == *old(ledger),
                 Ok(adv) => (t as usize) < old(self).count_spec() && final(self).confirmed_seq_spec(
                     t,
-                ) == old(self).confirmed_seq_spec(t) + adv,
+                ) == old(self).confirmed_seq_spec(t) + adv && final(ledger).knows.set() == old(
+                    ledger,
+                ).knows.set().union(knows.set()),
             },
     {
         let idx = t as usize;
@@ -1031,8 +1103,10 @@ impl TimelineTable {
                 before.windows@[t as int].bit_set(i + adv) || cur + adv + 1 + i == completed_seq),
         ensures
             self.well_formed(knows.instance_id(), node, final(ledger)),
+            self.count_spec() == before.count_spec(),
             timelines_monotone(before, self),
             final(ledger).extends(*old(ledger)),
+            final(ledger).knows.set() == old(ledger).knows.set().union(knows.set()),
             final(ledger).submitted == old(ledger).submitted,
             final(ledger).succeeded == old(ledger).succeeded,
             final(ledger).revoked == old(ledger).revoked,
@@ -1344,6 +1418,25 @@ impl EventFenceTable {
             return Err(MonitorError::InvalidFence);
         }
         Ok(slot.ticket)
+    }
+
+    /// Inspect a validated fence slot's metadata (returns `None` if stale or unallocated).
+    pub fn fence_slot(&self, id: FenceId) -> (r: Option<FenceSlot>)
+        ensures
+            match r {
+                Some(s) => self.valid_fence_id(id) && s == self.slot_spec(id.index as int),
+                None => !self.valid_fence_id(id),
+            },
+    {
+        let idx = id.index as usize;
+        if idx >= self.slots.len() {
+            return None;
+        }
+        let slot = self.slots[idx];
+        if !slot.allocated || slot.generation != id.generation {
+            return None;
+        }
+        Some(slot)
     }
 
     pub fn retain_fence(&mut self, id: FenceId, Ghost(timelines): Ghost<&TimelineTable>) -> (r:

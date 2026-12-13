@@ -49,7 +49,9 @@ pub type UnusedShare = HistoryTokens::unused_shares<TransferDomain>;
 
 pub type UnusedShareSet = HistoryTokens::unused_shares_set<TransferDomain>;
 
-pub type VersionBinding = WriteOnceTokens::bindings<VersionId, Seq<u8>>;
+pub type VersionKey = (NodeId, u64);
+
+pub type VersionBinding = WriteOnceTokens::bindings<VersionKey, Seq<u8>>;
 
 #[cfg(verus_only)]
 pub type TransferHistory = History<TransferDomain>;
@@ -587,11 +589,12 @@ pub open spec fn event_succeeded(
 }
 
 // ---------------------------------------------------------------------------
-// VersionLedger (WriteOnceTokens<VersionId, Seq<u8>>)
+// VersionLedger (WriteOnceTokens<(NodeId, u64), Seq<u8>>)
 // ---------------------------------------------------------------------------
 pub tracked struct VersionLedger {
-    pub tracked instance: WriteOnceTokens::Instance<VersionId, Seq<u8>>,
-    pub tracked unused: WriteOnceTokens::unused_set<VersionId, Seq<u8>>,
+    pub ghost node: NodeId,
+    pub tracked instance: WriteOnceTokens::Instance<VersionKey, Seq<u8>>,
+    pub tracked unused: WriteOnceTokens::unused_set<VersionKey, Seq<u8>>,
     pub ghost next_version: u64,
 }
 
@@ -604,7 +607,7 @@ impl VersionLedger {
         &&& self.next_version >= 1
         &&& self.unused.instance_id() == self.instance.id()
         &&& forall|v: u64|
-            v >= self.next_version ==> #[trigger] self.unused.set().contains(VersionId(v))
+            v >= self.next_version ==> #[trigger] self.unused.set().contains((self.node, v))
     }
 
     pub proof fn lemma_next_version_pos(self)
@@ -615,16 +618,34 @@ impl VersionLedger {
     {
     }
 
-    pub proof fn initialize() -> (tracked r: Self)
+    pub proof fn from_bootstrap(
+        node: NodeId,
+        tracked instance: WriteOnceTokens::Instance<VersionKey, Seq<u8>>,
+        tracked unused: WriteOnceTokens::unused_set<VersionKey, Seq<u8>>,
+    ) -> (tracked r: Self)
+        requires
+            unused.instance_id() == instance.id(),
+            forall|v: u64| v >= 1 ==> #[trigger] unused.set().contains((node, v)),
         ensures
             r.well_formed(),
+            r.node == node,
+            r.instance_id() == instance.id(),
+            r.next_version == 1,
+    {
+        Self { node, instance, unused, next_version: 1 }
+    }
+
+    pub proof fn initialize_for_node(node: NodeId) -> (tracked r: Self)
+        ensures
+            r.well_formed(),
+            r.node == node,
             r.next_version == 1,
     {
         let tracked (Tracked(instance), Tracked(unused)) = WriteOnceTokens::Instance::<
-            VersionId,
+            VersionKey,
             Seq<u8>,
         >::initialize();
-        Self { instance, unused, next_version: 1 }
+        Self { node, instance, unused, next_version: 1 }
     }
 
     pub proof fn bind_fresh(
@@ -638,24 +659,25 @@ impl VersionLedger {
             old(self).next_version < u64::MAX,
         ensures
             final(self).well_formed(),
+            final(self).node == old(self).node,
             final(self).instance_id() == old(self).instance_id(),
             final(self).next_version == old(self).next_version + 1,
             binding.instance_id() == old(self).instance_id(),
-            binding.key() == version,
+            binding.key() == (old(self).node, version.0),
             binding.value() == bytes,
     {
         broadcast use vstd::iset::group_iset_lemmas;
 
-        assert(version == VersionId(version.0));
-        assert(self.unused.set().contains(VersionId(version.0)));
-        let tracked unused_key = self.unused.remove(version);
-        let tracked binding = self.instance.bind(version, bytes, unused_key);
+        let vk: VersionKey = (self.node, version.0);
+        assert(self.unused.set().contains((self.node, version.0)));
+        let tracked unused_key = self.unused.remove(vk);
+        let tracked binding = self.instance.bind(vk, bytes, unused_key);
         self.next_version = (self.next_version + 1) as u64;
         assert forall|v: u64| v >= self.next_version implies #[trigger] self.unused.set().contains(
-            VersionId(v),
+            (self.node, v),
         ) by {
-            assert(VersionId(v) != version);
-            assert(old(self).unused.set().contains(VersionId(v)));
+            assert((self.node, v) != vk);
+            assert(old(self).unused.set().contains((self.node, v)));
         }
         binding
     }
@@ -1969,6 +1991,203 @@ impl PendingWriteProof {
             replica_survives_disjoint_writes(l, after, node, cert);
         }
         p
+    }
+
+    /// Construct a `PendingWriteProof` for a newly submitted `DirectWrite` event.
+    pub proof fn from_direct_write(
+        before: KnowledgeLedger,
+        after: KnowledgeLedger,
+        node: NodeId,
+        writer: TransferEvent,
+        slot: SlotRef,
+        bytes: Seq<u8>,
+    ) -> (p: Self)
+        requires
+            complete_receipts(before),
+            !before.submitted.dom().contains(writer),
+            after.extends(before),
+            after.submitted.dom() == before.submitted.dom().insert(writer),
+            slot.well_formed(),
+            bytes.len() == slot.sub_len,
+            after.submitted.map()[writer].access.writes.contains(slot.loc),
+            effect_implies(after.submitted.map()[writer].effect, splice_bytes(slot, bytes)),
+        ensures
+            p.certificate == (ValueCertificate {
+                slot,
+                writer,
+                bytes,
+                proof: ValueProof::DirectWrite,
+            }),
+            p.writer == writer,
+            p.pending(after, node),
+    {
+        broadcast use vstd::imap::group_imap_lemmas, vstd::iset::group_iset_lemmas;
+
+        reveal(PendingWriteProof::pending);
+        reveal(replica_valid);
+        let cert = ValueCertificate { slot, writer, bytes, proof: ValueProof::DirectWrite };
+        let p = PendingWriteProof { certificate: cert, writer };
+        assert forall|later: KnowledgeLedger|
+            preserves_slot(after, later, slot.loc) && #[trigger] p.observed(
+                later,
+                node,
+            ) implies replica_valid(later, node, cert) by {
+            KnowledgeLedger::lemma_extends_trans(before, after, later);
+            assert(later.submitted.dom().contains(writer));
+            assert(later.submitted.map()[writer] == after.submitted.map()[writer]);
+            assert forall|e: TransferEvent| #[trigger]
+                later.submitted.dom().contains(e) && !before.submitted.dom().contains(e) && e
+                    != writer implies !later.submitted.map()[e].access.writes.contains(
+                slot.loc,
+            ) by {
+                assert(!after.submitted.dom().contains(e));
+            }
+            assert forall|h: TransferHistory, run: TransferRun|
+                reachable(h) && valid_run(h, run) && ledger_consistent_with_history(
+                    later,
+                    node,
+                    h,
+                    run,
+                ) implies #[trigger] certificate_valid_in(cert, h, run)
+                && recorded_writer_certified(cert, later, node, h) by {
+                lemma_direct_or_slab_certifies_in_run(later, node, h, run, cert);
+                lemma_latest_recorded_writer(before, later, node, cert, h, run);
+            }
+        }
+        p
+    }
+
+    /// Construct a `PendingWriteProof` for a newly submitted `CopyHop` / `SliceCopyHop`.
+    pub proof fn from_slice_copy_hop(
+        before: KnowledgeLedger,
+        after: KnowledgeLedger,
+        node: NodeId,
+        source: ValueCertificate,
+        source_slot: SlotRef,
+        writer: TransferEvent,
+        dst: SlotRef,
+        as_full_hop: bool,
+    ) -> (p: Self)
+        requires
+            before.valid(before.submitted.instance_id(), node),
+            complete_receipts(before),
+            !before.submitted.dom().contains(writer),
+            after.extends(before),
+            after.submitted.dom() == before.submitted.dom().insert(writer),
+            replica_valid(before, node, source),
+            source_slice_valid(source, source_slot),
+            as_full_hop ==> source_slot == source.slot,
+            dst.well_formed(),
+            source_slot.sub_len == dst.sub_len,
+            after.submitted.map()[writer].access.reads.contains(source_slot.loc),
+            after.submitted.map()[writer].access.writes.contains(dst.loc),
+            effect_implies(after.submitted.map()[writer].effect, copy_effect(source_slot, dst)),
+            after.submitted.map()[writer].preds.subset_of(before.submitted.dom()),
+            before.citations(node).subset_of(after.submitted.map()[writer].preds),
+        ensures
+            p.certificate.slot == dst,
+            p.certificate.writer == writer,
+            p.writer == writer,
+            p.certificate.bytes == if as_full_hop {
+                source.bytes
+            } else {
+                source_slice_bytes(source, source_slot)
+            },
+            p.pending(after, node),
+    {
+        broadcast use vstd::imap::group_imap_lemmas, vstd::iset::group_iset_lemmas;
+
+        reveal(PendingWriteProof::pending);
+        let bytes = if as_full_hop {
+            reveal(replica_valid);
+            assert(source.bytes.len() == source.slot.sub_len);
+            assert(source_slice_bytes(source, source_slot) =~= source.bytes);
+            source.bytes
+        } else {
+            source_slice_bytes(source, source_slot)
+        };
+        let proof_tag = if as_full_hop {
+            ValueProof::CopyHop { source: Box::new(source) }
+        } else {
+            ValueProof::SliceCopyHop { source: Box::new(source), source_slot }
+        };
+        let cert = ValueCertificate { slot: dst, writer, bytes, proof: proof_tag };
+        let p = PendingWriteProof { certificate: cert, writer };
+        assert forall|later: KnowledgeLedger|
+            preserves_slot(after, later, dst.loc) && #[trigger] p.observed(
+                later,
+                node,
+            ) implies replica_valid(later, node, cert) by {
+            KnowledgeLedger::lemma_extends_trans(before, after, later);
+            assert(later.submitted.dom().contains(writer));
+            assert(later.submitted.map()[writer] == after.submitted.map()[writer]);
+            assert forall|e: TransferEvent| #[trigger]
+                later.submitted.dom().contains(e) && !before.submitted.dom().contains(e) && e
+                    != writer implies !later.submitted.map()[e].access.writes.contains(dst.loc) by {
+                assert(!after.submitted.dom().contains(e));
+            }
+            let c2 = certify_slice_copy_hop(
+                before,
+                later,
+                node,
+                source,
+                source_slot,
+                writer,
+                dst,
+                as_full_hop,
+            );
+            assert(c2 == cert);
+        }
+        p
+    }
+}
+
+pub proof fn lemma_complete_receipts_insert(
+    before: KnowledgeLedger,
+    after: KnowledgeLedger,
+    event: TransferEvent,
+)
+    requires
+        complete_receipts(before),
+        after.submitted.map() == before.submitted.map().insert(event, after.submitted.map()[event]),
+        after.submitted.map()[event].preds.subset_of(before.submitted.dom()),
+    ensures
+        complete_receipts(after),
+{
+    broadcast use vstd::imap::group_imap_lemmas, vstd::iset::group_iset_lemmas;
+
+    assert forall|e: TransferEvent| #[trigger]
+        after.submitted.dom().contains(e) implies after.submitted.map()[e].preds.subset_of(
+        after.submitted.dom(),
+    ) by {
+        if e != event {
+            assert(before.submitted.dom().contains(e));
+            assert(before.submitted.map()[e].preds.subset_of(before.submitted.dom()));
+        }
+    }
+}
+
+pub proof fn lemma_closure_from_subset(
+    infos: IMap<TransferEvent, vericache_tokens::tracked::EventInfo<TransferDomain>>,
+    seed: ISet<TransferEvent>,
+)
+    requires
+        seed.subset_of(infos.dom()),
+        forall|e: TransferEvent| #[trigger]
+            infos.dom().contains(e) ==> infos[e].preds.subset_of(infos.dom()),
+    ensures
+        vericache_tokens::tracked::closure_from(infos, seed).subset_of(infos.dom()),
+{
+    broadcast use vstd::imap::group_imap_lemmas, vstd::iset::group_iset_lemmas;
+
+    let cl = vericache_tokens::tracked::closure_from(infos, seed);
+    assert forall|x: TransferEvent| #[trigger] cl.contains(x) implies infos.dom().contains(x) by {
+        if !seed.contains(x) {
+            let member = choose|m: TransferEvent|
+                seed.contains(m) && #[trigger] infos[m].preds.contains(x);
+            assert(infos.dom().contains(member));
+            assert(infos[member].preds.subset_of(infos.dom()));
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-//! Verified driver gate and pure-Rust FFI drivers for VeriCache.
+//! Verified `DriverGate` layer and pure-Rust FFI drivers for VeriCache.
 #![cfg_attr(
     not(verus_only),
     allow(
@@ -7,13 +7,27 @@
         unused_mut,
         dead_code,
         non_shorthand_field_patterns,
+        clippy::question_mark,
+        clippy::collapsible_if,
+        clippy::len_zero,
+        clippy::manual_is_multiple_of,
+        clippy::manual_map,
+        clippy::manual_ok_err,
     )
 )]
 
+pub mod cuda_gate;
+pub mod data_gate;
+pub mod gate;
+pub mod nvme_gate;
+pub mod rdma_gate;
 pub mod sys;
+pub mod types;
 
+pub use gate::DriverGate;
 pub use sys::bootstrap_ffi::{
-    try_bootstrap_node, try_bootstrap_process, DmaKeepAlive, NodeBootstrap,
+    try_bootstrap_node, try_bootstrap_process, DmaKeepAlive, NodeBootstrap, SlotStateMirror,
+    SlotStateView,
 };
 pub use sys::cuda_ffi::{
     CudaCtx, CudaDeviceSlab, CudaEvent, CudaHostRegistration, CudaStream, DeviceAddr,
@@ -27,3 +41,4 @@ pub use sys::rdma_ffi::{
     RevokeFenceFrame, TcpChannel, WrKind,
 };
 pub use sys::DriverError;
+pub use types::{map_monitor_err, DriverPollReport, ResidentSlot, StreamId};

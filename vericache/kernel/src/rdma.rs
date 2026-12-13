@@ -554,6 +554,7 @@ pub open spec fn mw_entry_well_formed(
     g: MwGhost,
     id: InstanceId,
     ver_id: InstanceId,
+    node: NodeId,
     timelines: &TimelineTable,
     issued_tags: Set<u64>,
 ) -> bool {
@@ -569,8 +570,10 @@ pub open spec fn mw_entry_well_formed(
             &&& s.state == MwState::Revoking ==> timelines.valid_ticket(s.revoke_ticket)
             &&& g.share matches Some(sh) && g.fence_right matches Some(fr) && fr.instance_id() == id
                 && fr.share() == sh
-            &&& g.version_binding matches Some(vb) && vb.instance_id() == ver_id && vb.key()
-                == s.version
+            &&& g.version_binding matches Some(vb) && vb.instance_id() == ver_id && vb.key() == (
+                node,
+                s.version.0,
+            )
         },
     }
 }
@@ -639,6 +642,7 @@ impl MwTable {
         &self,
         id: InstanceId,
         ver_id: InstanceId,
+        node: NodeId,
         timelines: &TimelineTable,
     ) -> bool {
         &&& self.slots@.len() <= MAX_MW_SLOTS
@@ -652,6 +656,7 @@ impl MwTable {
                 self.ghosts@[i as nat],
                 id,
                 ver_id,
+                node,
                 timelines,
                 self.tags.issued_spec(),
             )
@@ -661,14 +666,15 @@ impl MwTable {
         &self,
         id: InstanceId,
         ver_id: InstanceId,
+        node: NodeId,
         before: &TimelineTable,
         after: &TimelineTable,
     )
         requires
-            self.well_formed(id, ver_id, before),
+            self.well_formed(id, ver_id, node, before),
             timelines_monotone(before, after),
         ensures
-            self.well_formed(id, ver_id, after),
+            self.well_formed(id, ver_id, node, after),
     {
         assert forall|i: int|
             #![trigger self.slots@[i]]
@@ -678,6 +684,7 @@ impl MwTable {
             self.ghosts@[i as nat],
             id,
             ver_id,
+            node,
             after,
             self.tags.issued_spec(),
         ) by {
@@ -694,8 +701,8 @@ impl MwTable {
     pub fn new() -> (t: Self)
         ensures
             t.len_spec() == 0,
-            forall|id: InstanceId, ver_id: InstanceId, tl: &TimelineTable| #[trigger]
-                t.well_formed(id, ver_id, tl),
+            forall|id: InstanceId, ver_id: InstanceId, node: NodeId, tl: &TimelineTable| #[trigger]
+                t.well_formed(id, ver_id, node, tl),
     {
         Self {
             slots: Vec::new(),
@@ -718,16 +725,41 @@ impl MwTable {
         Ok(self.slots[idx])
     }
 
+    pub fn find_by_grant_tag(&self, grant_tag: u64) -> (r: Option<MwId>)
+        ensures
+            r matches Some(mid) ==> self.valid_mw_id(mid) && self.entry_spec(mid).state
+                != MwState::Free && self.entry_spec(mid).grant_tag == grant_tag,
+    {
+        let len = self.slots.len();
+        let mut i: usize = 0;
+        while i < len
+            invariant
+                i <= len,
+                len == self.slots@.len(),
+            decreases len - i,
+        {
+            let s = self.slots[i];
+            if !matches!(s.state, MwState::Free) && s.grant_tag == grant_tag {
+                if i <= u32::MAX as usize {
+                    return Some(MwId(i as u32));
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
     proof fn lemma_update_well_formed(
         &self,
         before: &Self,
         idx: int,
         id: InstanceId,
         ver_id: InstanceId,
+        node: NodeId,
         timelines: &TimelineTable,
     )
         requires
-            before.well_formed(id, ver_id, timelines),
+            before.well_formed(id, ver_id, node, timelines),
             self.tags.well_formed(),
             before.tags.issued_spec().subset_of(self.tags.issued_spec()),
             self.slots@.len() <= MAX_MW_SLOTS,
@@ -744,11 +776,12 @@ impl MwTable {
                 self.ghosts@[idx as nat],
                 id,
                 ver_id,
+                node,
                 timelines,
                 self.tags.issued_spec(),
             ),
         ensures
-            self.well_formed(id, ver_id, timelines),
+            self.well_formed(id, ver_id, node, timelines),
     {
         assert forall|j: int|
             #![trigger self.slots@[j]]
@@ -758,6 +791,7 @@ impl MwTable {
             self.ghosts@[j as nat],
             id,
             ver_id,
+            node,
             timelines,
             self.tags.issued_spec(),
         ) by {
@@ -785,15 +819,16 @@ impl MwTable {
         Ghost(source_cert): Ghost<ValueCertificate>,
         Ghost(id): Ghost<InstanceId>,
         Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
     ) -> (r: Result<(MwId, GrantCapFrame), MonitorError>)
         requires
             timelines.bounds_ok(),
-            old(self).well_formed(id, ver_id, timelines),
+            old(self).well_formed(id, ver_id, node, timelines),
             fence_right.instance_id() == id,
             version_binding.instance_id() == ver_id,
-            version_binding.key() == version,
+            version_binding.key() == (node, version.0),
         ensures
-            final(self).well_formed(id, ver_id, timelines),
+            final(self).well_formed(id, ver_id, node, timelines),
             match r {
                 Err(_) => *final(self) == *old(self),
                 Ok((mw_id, frame)) => {
@@ -857,7 +892,7 @@ impl MwTable {
                 version_binding: Some(version_binding),
             };
             self.ghosts.borrow_mut().tracked_insert(free_idx as nat, mg);
-            self.lemma_update_well_formed(old(self), free_idx as int, id, ver_id, timelines);
+            self.lemma_update_well_formed(old(self), free_idx as int, id, ver_id, node, timelines);
         }
         let frame = GrantCapFrame { grant_tag, peer_node, remote_addr, rkey, range, version };
         Ok((MwId(free_idx as u32), frame))
@@ -870,12 +905,13 @@ impl MwTable {
         timelines: &TimelineTable,
         Ghost(id): Ghost<InstanceId>,
         Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
     ) -> (r: Result<(), MonitorError>)
         requires
             timelines.bounds_ok(),
-            old(self).well_formed(id, ver_id, timelines),
+            old(self).well_formed(id, ver_id, node, timelines),
         ensures
-            final(self).well_formed(id, ver_id, timelines),
+            final(self).well_formed(id, ver_id, node, timelines),
             match r {
                 Err(_) => *final(self) == *old(self),
                 Ok(()) => {
@@ -910,6 +946,7 @@ impl MwTable {
                 self.ghosts@[j as nat],
                 id,
                 ver_id,
+                node,
                 timelines,
                 self.tags.issued_spec(),
             ) by {
@@ -928,12 +965,13 @@ impl MwTable {
         frame: ReleaseCapFrame,
         Ghost(id): Ghost<InstanceId>,
         Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
         Ghost(timelines): Ghost<&TimelineTable>,
     ) -> (r: Result<SlotId, MonitorError>)
         requires
-            old(self).well_formed(id, ver_id, timelines),
+            old(self).well_formed(id, ver_id, node, timelines),
         ensures
-            final(self).well_formed(id, ver_id, timelines),
+            final(self).well_formed(id, ver_id, node, timelines),
             match r {
                 Err(_) => *final(self) == *old(self),
                 Ok(sid) => {
@@ -979,6 +1017,7 @@ impl MwTable {
                 self.ghosts@[j as nat],
                 id,
                 ver_id,
+                node,
                 timelines,
                 self.tags.issued_spec(),
             ) by {
@@ -999,12 +1038,13 @@ impl MwTable {
         timelines: &TimelineTable,
         Ghost(id): Ghost<InstanceId>,
         Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
     ) -> (r: Result<RevokeFenceFrame, MonitorError>)
         requires
             timelines.bounds_ok(),
-            old(self).well_formed(id, ver_id, timelines),
+            old(self).well_formed(id, ver_id, node, timelines),
         ensures
-            final(self).well_formed(id, ver_id, timelines),
+            final(self).well_formed(id, ver_id, node, timelines),
             match r {
                 Err(_) => *final(self) == *old(self),
                 Ok(frame) => {
@@ -1044,6 +1084,7 @@ impl MwTable {
                 self.ghosts@[j as nat],
                 id,
                 ver_id,
+                node,
                 timelines,
                 self.tags.issued_spec(),
             ) by {
@@ -1070,12 +1111,13 @@ impl MwTable {
         timelines: &TimelineTable,
         Ghost(id): Ghost<InstanceId>,
         Ghost(ver_id): Ghost<InstanceId>,
+        Ghost(node): Ghost<NodeId>,
     ) -> (r: Result<(SlotId, Tracked<FenceRight>), MonitorError>)
         requires
             timelines.bounds_ok(),
-            old(self).well_formed(id, ver_id, timelines),
+            old(self).well_formed(id, ver_id, node, timelines),
         ensures
-            final(self).well_formed(id, ver_id, timelines),
+            final(self).well_formed(id, ver_id, node, timelines),
             match r {
                 Err(_) => *final(self) == *old(self),
                 Ok((sid, fr)) => {
@@ -1127,6 +1169,7 @@ impl MwTable {
                 self.ghosts@[j as nat],
                 id,
                 ver_id,
+                node,
                 timelines,
                 self.tags.issued_spec(),
             ) by {
