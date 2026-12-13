@@ -2,7 +2,7 @@
 name = "vericache-kernel"
 version.workspace = true
 edition.workspace = true
-description = "Verified hardware-independent cache state, transactions, and backend interface for VeriCache."
+description = "Verified hardware-independent slot state machine, provenance, timeline, catalog, and RDMA capability kernel for VeriCache."
 
 [package.metadata.verus]
 verify = true
@@ -11,9 +11,8 @@ verify = true
 name = "vericache_kernel"
 
 [dependencies]
-foundation.workspace = true
-transfer_core.workspace = true
 vstd.workspace = true
+vericache-tokens.workspace = true
 
 [lints]
 workspace = true
