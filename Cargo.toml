@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "vericache/tokens",
+    "vericache/drivers",
     "vericache/foundation",
     "vericache/transfer-core",
     "vericache/transfer",
@@ -34,6 +35,7 @@ members = [
 # Keep the verified core fast to check by default; use --workspace for edge crates.
 default-members = [
     "vericache/tokens",
+    "vericache/drivers",
     "vericache/foundation",
     "vericache/transfer-core",
     "vericache/transfer",
@@ -47,6 +49,8 @@ edition = "2024"
 
 [workspace.dependencies]
 vericache-tokens = { path = "vericache/tokens" }
+vericache-kernel = { path = "vericache/kernel" }
+vericache-drivers = { path = "vericache/drivers", default-features = false }
 foundation = { package = "vericache-foundation", path = "vericache/foundation" }
 transfer_core = { package = "vericache-transfer-core", path = "vericache/transfer-core" }
 transfer = { package = "vericache-transfer", path = "vericache/transfer", default-features = false }

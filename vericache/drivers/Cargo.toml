@@ -1,0 +1,25 @@
+[package]
+name = "vericache-drivers"
+version.workspace = true
+edition.workspace = true
+description = "Verified DriverGate and pure-Rust runtime-loaded FFI drivers (Host, CUDA, io_uring NVMe, libibverbs RDMA) with zero build-time driver linkage."
+
+[package.metadata.verus]
+verify = true
+
+[lib]
+name = "vericache_drivers"
+
+[features]
+default = []
+cuda = []
+nvme = []
+rdma = []
+
+[dependencies]
+vstd.workspace = true
+vericache-tokens.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true
