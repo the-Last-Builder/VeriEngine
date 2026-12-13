@@ -16,13 +16,13 @@ sync-clippy:
 sync-metrics:
     script/dev exec python3 makos/scripts/audit_core.py sync-metrics .
 
-# Regenerate `makos/sdk/PUBLIC_API.rs`, `makos/sdk/SCHEMAS.md`, and `makos/testing/TESTING_API.rs` from compiler `rustdoc` JSON.
+# Regenerate role-scoped `makos/{sdk,testing}/api/*` headers/schemas and `verikernel/dsl/PUBLIC_API.rs` from compiler `rustdoc` JSON.
 sync-api:
-    script/dev exec python3 makos/scripts/gen_public_api.py write .
+    script/dev exec bash -euo pipefail -c 'python3 makos/scripts/gen_public_api.py write . && python3 verikernel/scripts/gen_dsl_api.py write .'
 
-# Verify `PUBLIC_API.rs`, `SCHEMAS.md`, and `TESTING_API.rs` match compiler `rustdoc` JSON byte-for-byte with zero leaks or doc drift.
+# Verify `makos/{sdk,testing}/api/*` and `verikernel/dsl/PUBLIC_API.rs` match compiler `rustdoc` JSON byte-for-byte with zero leaks, doc drift, or reachability gaps.
 api:
-    script/dev exec python3 makos/scripts/gen_public_api.py check .
+    script/dev exec bash -euo pipefail -c 'python3 makos/scripts/gen_public_api.py check . && python3 verikernel/scripts/gen_dsl_api.py check .'
 
 # Run tree-sitter-verus ast-grep rule tests and TCB whitelist audits across VeriCache (runs in makos-verify).
 vericache:

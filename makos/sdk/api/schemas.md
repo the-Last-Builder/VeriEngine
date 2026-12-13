@@ -7,6 +7,9 @@ Authoritative compiler-verified JSON/TOML schemas for `OpCandidate`, `OpPatch`,
 `OptRecipe`, `GraphPass`, and `ProfileManifest`, together with the exact
 `#[serde(...)]` wire attributes extracted from `makos-opt` and `makos-step`.
 
+See [INDEX.md](INDEX.md) for all role-scoped API headers and [model.rs](model.rs)
+for the Rust `makos::step` builder surface.
+
 ## 1. OpCandidate & OpPatch JSON Schema
 
 Single-op kernel candidate payload consumed by `makos sandbox --candidate`, `makos bench --candidate`, `makos verify --candidate`, and `OptRecipe` patch passes.
@@ -251,7 +254,7 @@ pub struct LocalTempDecl {
     pub shape: Vec<DimExpr>,
 }
 
-/// One conditional or unconditional GPU action inside an [`OpDecl`].
+/// One conditional or unconditional GPU action inside an `OpDecl`.
 pub struct LaunchSpec {
     pub when: Option<WhenRange>,
     pub action: LaunchAction,
@@ -354,7 +357,7 @@ pub enum ScalarConst {
     U64(u64),
 }
 
-/// Resource handle inside an [`OpDecl`] (either a formal parameter or an op-local temporary).
+/// Resource handle inside an `OpDecl` (either a formal parameter or an op-local temporary).
 pub enum OpResource {
     Param(ParamIdx),
     Local(LocalIdx),
@@ -426,18 +429,18 @@ pub enum DType {
     U64,
 }
 
-/// Typed handle referencing a [`ModuleDecl`] in [`StepGraph::modules`].
+/// Typed handle referencing a `ModuleDecl` in a [`StepGraph`].
 pub struct ModuleId(pub u32);
 
-/// Typed index referencing an [`OpParam`] inside an [`OpDecl`].
+/// Typed index referencing an `OpParam` inside an `OpDecl`.
 pub struct ParamIdx(pub u16);
 
-/// Typed index referencing a [`LocalTempDecl`] inside an [`OpDecl`].
+/// Typed index referencing a `LocalTempDecl` inside an `OpDecl`.
 pub struct LocalIdx(pub u16);
 
-/// Typed handle referencing a [`VarDecl`] in [`StepGraph::vars`].
+/// Typed handle referencing a `VarDecl` in a [`StepGraph`].
 pub struct VarId(pub u32);
 
-/// Typed handle referencing a [`GroupDecl`] in [`StepGraph::groups`].
+/// Typed handle referencing a `GroupDecl` in a [`StepGraph`].
 pub struct GroupId(pub u32);
 ```

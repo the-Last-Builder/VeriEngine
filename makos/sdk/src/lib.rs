@@ -31,12 +31,14 @@ pub use makos_step::{Diagnostic, ErrorCategory, VerifyErrors};
 /// Minimal orthogonal single-step GPU command buffer IR, typed-ID builders, and static verification.
 pub mod step {
     #[doc(inline)]
+    pub use makos_step::verify::verify;
+    #[doc(inline)]
     pub use makos_step::{
         Access, BufId, CallBuilder, CallId, CollectiveLaunchBuilder, CollectiveOp, DType, DimExpr,
         GemmLaunchBuilder, GroupId, KernelArg, KernelLaunchBuilder, LocalIdx, ModuleId, ModuleKind,
         OpBuilder, OpId, OpResource, PackField, PackStruct, ParamIdx, ProgramBuilder, ProgramId,
         ResourceSlice, ScalarConst, StateId, StateKind, StateShardDecl, StepBuilder, StepGraph,
-        SwizzleMode, TensorMapDecl, VarId, VerifiedStepGraph, sha256_hex, verify,
+        SwizzleMode, TensorMapDecl, VarId, VerifiedStepGraph, sha256_hex,
         verify_swap_graph_compatible,
     };
 }

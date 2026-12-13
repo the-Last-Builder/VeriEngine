@@ -263,6 +263,27 @@ REQUIRED_CUDA_CAST_LINTS = (
 
 METRICS_BASELINE_REL = pathlib.Path("makos/scripts/metrics_baseline.json")
 
+# Role-scoped API header files relative to `makos/`.
+SDK_API_ROLE_FILES: tuple[tuple[str, pathlib.Path], ...] = (
+    ("api_lines_model", pathlib.Path("sdk/api/model.rs")),
+    ("api_lines_policy", pathlib.Path("sdk/api/policy.rs")),
+    ("api_lines_edge", pathlib.Path("sdk/api/edge.rs")),
+)
+TESTING_API_ROLE_FILES: tuple[tuple[str, pathlib.Path], ...] = (
+    ("api_lines_sim", pathlib.Path("testing/api/sim.rs")),
+    ("api_lines_testing_cpu", pathlib.Path("testing/api/cpu.rs")),
+    ("api_lines_testing_gpu", pathlib.Path("testing/api/gpu.rs")),
+)
+REQUIRED_API_DOC_FILES: tuple[pathlib.Path, ...] = (
+    pathlib.Path("sdk/api/INDEX.md"),
+    pathlib.Path("sdk/api/schemas.md"),
+)
+FORBIDDEN_LEGACY_API_FILES: tuple[pathlib.Path, ...] = (
+    pathlib.Path("sdk/PUBLIC_API.rs"),
+    pathlib.Path("sdk/SCHEMAS.md"),
+    pathlib.Path("testing/TESTING_API.rs"),
+)
+
 FORBIDDEN_LINK_RE = re.compile(
     r'#\[(?:cfg_attr\s*\([^)]*,\s*)?link\s*\([^)]*(?:cuda|cudart|cublas|nccl|cupti)[^)]*\)',
     re.I,
@@ -1663,6 +1684,207 @@ def _strip_cfg_test_lines(lines: list[str]) -> list[str]:
     return out
 
 
+def _count_tuple_pub_fields(line: str) -> int:
+    """Count `pub ` fields inside a rendered single-line tuple struct declaration."""
+    idx = line.find("struct ")
+    if idx < 0:
+        return 0
+    pos = idx + len("struct ")
+    angle_depth = 0
+    open_paren = -1
+    while pos < len(line):
+        ch = line[pos]
+        if ch == "<":
+            angle_depth += 1
+        elif ch == ">" and angle_depth > 0:
+            angle_depth -= 1
+        elif ch == "(" and angle_depth == 0:
+            open_paren = pos
+            break
+        pos += 1
+    if open_paren < 0:
+        return 0
+
+    depth = 0
+    close_paren = -1
+    for i in range(open_paren, len(line)):
+        ch = line[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                close_paren = i
+                break
+    if close_paren <= open_paren + 1:
+        return 0
+
+    inner = line[open_paren + 1 : close_paren]
+    fields: list[str] = []
+    cur: list[str] = []
+    nest = 0
+    for ch in inner:
+        if ch in "(<[":
+            nest += 1
+            cur.append(ch)
+        elif ch in ")>]":
+            nest = max(0, nest - 1)
+            cur.append(ch)
+        elif ch == "," and nest == 0:
+            fields.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        fields.append(tail)
+    return sum(1 for f in fields if f.startswith("pub "))
+
+
+def compute_rs_surface_units(rs_text: str) -> dict[str, int]:
+    """Deterministically parse a generated `.rs` role header and compute ADX surface units.
+
+    `surface_units = top_level_items + pub_methods_and_trait_fns + pub_struct_fields + enum_variants`.
+    Free `pub fn` items count once as `top_level_items` and are never double-counted as methods.
+    """
+    top_level_items = 0
+    pub_methods_and_trait_fns = 0
+    pub_struct_fields = 0
+    enum_variants = 0
+
+    in_mod = False
+    block_kind: str | None = None  # "struct", "enum", "enum_variant_struct", "trait", "impl"
+
+    for raw in rs_text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("//") or stripped.startswith("#["):
+            continue
+        lead = len(raw) - len(raw.lstrip(" "))
+        item_indent = 4 if in_mod else 0
+        body_indent = item_indent + 4
+
+        if block_kind is None:
+            if not in_mod and stripped.startswith("pub mod ") and stripped.endswith("{"):
+                in_mod = True
+                continue
+            if in_mod and lead == 0 and stripped == "}":
+                in_mod = False
+                continue
+            if lead != item_indent:
+                continue
+            if re.match(r"^pub\s+struct\b", stripped):
+                top_level_items += 1
+                if stripped.endswith("{"):
+                    block_kind = "struct"
+                elif "(" in stripped and ")" in stripped:
+                    pub_struct_fields += _count_tuple_pub_fields(stripped)
+            elif re.match(r"^pub\s+enum\b", stripped):
+                top_level_items += 1
+                if stripped.endswith("{"):
+                    block_kind = "enum"
+            elif re.match(r"^pub\s+(?:unsafe\s+)?trait\b", stripped):
+                top_level_items += 1
+                if stripped.endswith("{"):
+                    block_kind = "trait"
+            elif re.match(r"^pub\s+(?:type|const|use)\b", stripped):
+                top_level_items += 1
+            elif re.match(r"^pub\s+(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\b", stripped):
+                top_level_items += 1
+            elif stripped.startswith("impl") and stripped.endswith("{"):
+                block_kind = "impl"
+            continue
+
+        if block_kind == "enum_variant_struct":
+            if lead == body_indent and stripped in ("}", "},"):
+                block_kind = "enum"
+            continue
+
+        if lead == item_indent and stripped == "}":
+            block_kind = None
+            continue
+
+        if lead == body_indent:
+            if block_kind == "struct":
+                if stripped.startswith("pub "):
+                    pub_struct_fields += 1
+            elif block_kind == "enum":
+                if stripped.endswith("{"):
+                    enum_variants += 1
+                    block_kind = "enum_variant_struct"
+                elif stripped.endswith(","):
+                    enum_variants += 1
+            elif block_kind == "trait":
+                if re.match(r"^(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\b", stripped):
+                    pub_methods_and_trait_fns += 1
+            elif block_kind == "impl":
+                if re.match(r"^pub\s+(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\b", stripped):
+                    pub_methods_and_trait_fns += 1
+
+    total = top_level_items + pub_methods_and_trait_fns + pub_struct_fields + enum_variants
+    return {
+        "top_level_items": top_level_items,
+        "pub_methods_and_trait_fns": pub_methods_and_trait_fns,
+        "pub_struct_fields": pub_struct_fields,
+        "enum_variants": enum_variants,
+        "surface_units": total,
+    }
+
+
+def compute_api_surface_metrics(
+    makos_root: pathlib.Path,
+    failures: list[str],
+) -> dict[str, int]:
+    """Verify role-scoped API files and compute monotonic ADX surface-unit and line metrics."""
+    for legacy_rel in FORBIDDEN_LEGACY_API_FILES:
+        legacy_path = makos_root / legacy_rel
+        if legacy_path.exists():
+            failures.append(
+                f"API surface audit: obsolete monolithic file `makos/{legacy_rel.as_posix()}` "
+                "must be deleted (replaced by role-scoped `makos/{sdk,testing}/api/*`)"
+            )
+
+    for doc_rel in REQUIRED_API_DOC_FILES:
+        doc_path = makos_root / doc_rel
+        if not doc_path.is_file():
+            failures.append(
+                f"API surface audit: missing required generated doc `makos/{doc_rel.as_posix()}` "
+                "(run `just audit sync-api`)"
+            )
+
+    metrics: dict[str, int] = {}
+    sdk_surface_units = 0
+    for metric_key, role_rel in SDK_API_ROLE_FILES:
+        role_path = makos_root / role_rel
+        if not role_path.is_file():
+            failures.append(
+                f"API surface audit: missing required role header `makos/{role_rel.as_posix()}` "
+                "(run `just audit sync-api`)"
+            )
+            metrics[metric_key] = 0
+            continue
+        text = role_path.read_text(encoding="utf-8")
+        metrics[metric_key] = len(text.splitlines())
+        sdk_surface_units += compute_rs_surface_units(text)["surface_units"]
+
+    testing_surface_units = 0
+    for metric_key, role_rel in TESTING_API_ROLE_FILES:
+        role_path = makos_root / role_rel
+        if not role_path.is_file():
+            failures.append(
+                f"API surface audit: missing required role header `makos/{role_rel.as_posix()}` "
+                "(run `just audit sync-api`)"
+            )
+            metrics[metric_key] = 0
+            continue
+        text = role_path.read_text(encoding="utf-8")
+        metrics[metric_key] = len(text.splitlines())
+        testing_surface_units += compute_rs_surface_units(text)["surface_units"]
+
+    metrics["sdk_surface_units"] = sdk_surface_units
+    metrics["testing_surface_units"] = testing_surface_units
+    return metrics
+
+
 def compute_workspace_metrics(
     makos_root: pathlib.Path,
     discovered: list[tuple[dict, TierPolicy]],
@@ -1780,12 +2002,15 @@ def compute_workspace_metrics(
             }
             unsafe_sites = len(unique_sites)
 
+    api_metrics = compute_api_surface_metrics(makos_root, failures)
+
     return {
         "allow_attrs": allow_attrs,
         "unsafe_sites": unsafe_sites,
         "non_cuda_int_as_casts": non_cuda_int_as_casts,
         "long_fns_over_200": long_fns_over_200,
         "max_fn_lines": max_fn_lines,
+        **api_metrics,
     }
 
 

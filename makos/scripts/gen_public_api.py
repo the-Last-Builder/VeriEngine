@@ -1,30 +1,35 @@
 #!/usr/bin/env python3
-"""Compiler-backed public interface and wire-schema generator for `makos` and `makos-testing`.
+"""Compiler-backed role-scoped public interface and wire-schema generator for `makos` and `makos-testing`.
 
-Generates and verifies three deterministic, single-file Agent references directly from `rustdoc`
+Generates and verifies 8 deterministic, role-scoped Agent references directly from `rustdoc`
 JSON output (stripping all implementation bodies and private details):
-  1. `makos/sdk/PUBLIC_API.rs`     — curated production SDK header (`makos`)
-  2. `makos/sdk/SCHEMAS.md`        — JSON/TOML wire schema reference for Kernel & Step-Graph Agents
-  3. `makos/testing/TESTING_API.rs`— dev-only testing/verification/simulation/GPU facade header
+  1. `makos/sdk/api/INDEX.md`    — Role routing table with surface unit & line-count budgets
+  2. `makos/sdk/api/model.rs`    — Model Package Author surface (root errors + `step`, `weights`, `model`)
+  3. `makos/sdk/api/policy.rs`   — Scheduling & Cache Policy Author surface (`policy`)
+  4. `makos/sdk/api/edge.rs`     — Edge CLI & HTTP/SSE Serving surface (`app`, `serve`)
+  5. `makos/sdk/api/schemas.md`  — JSON/TOML wire schemas (`OpCandidate`, `OptRecipe`, `ProfileManifest`)
+  6. `makos/testing/api/sim.rs`  — Pure-CPU policy replay/property simulation harness (`sim`)
+  7. `makos/testing/api/cpu.rs`  — Pure-CPU pool, opt, verify & bench test harnesses (`pool`, `opt`, `verify`, `bench`)
+  8. `makos/testing/api/gpu.rs`  — Opt-in GPU integration, whitebox CUDA & serve harnesses (`gpu`, `whitebox`, `serve`)
 
-Enforces six strict SDK boundary invariants on `makos/sdk/PUBLIC_API.rs`:
-  1. Zero unnameable internal leaks: every `makos_*` type referenced in any public field,
-     variant, trait item, or function/method signature of `makos` must itself be exported by
-     `makos`.
-  2. Zero forbidden runtime/cache leaks: neither `vericache*` nor `makos_cuda` types may appear
-     anywhere in the public signature closure of `makos`.
-  3. Fail-closed third-party boundary: only `std`/`core`/`alloc` and exported `makos` types may
-     appear in the public signature closure (no accidental third-party crate leakage).
-  4. Zero ambiguous short-name collisions within a module, and zero `Result<_, String>` return
-     types in public SDK signatures.
-  5. Every exported error type (`*Error` or `impl Error`) implements `Debug`, `Display`, `Error`,
-     `Send`, and `Sync`.
-  6. Doc-comment hygiene: public SDK doc paragraphs must not mention `crate::`, `makos_*`,
-     `Parquet`, `Arrow`, `Engine::`, or intra-doc links to unexported internal types/functions.
+Enforces four hard fail-closed CI redlines across BOTH `makos` and `makos-testing`:
+  1. `max_module_depth <= 1`: zero nested `pub mod` (or `pub use` of a module) inside any top-level module.
+  2. `max_items_per_module <= 38`: every top-level module (and crate root) exports at most 38 items.
+  3. `strict_closure`, `check_doc_hygiene`, and `undocumented_items == 0`:
+     - Zero unnameable internal leaks (`makos_*`, non-public `vericache_*`, or accidental third-party types).
+     - Zero `vericache*` or `makos_cuda` leakage in `makos` SDK signatures.
+     - Zero ambiguous short-name collisions within a module and zero `Result<_, String>` returns.
+     - Every exported error type implements `Debug`, `Display`, `Error`, `Send`, and `Sync`.
+     - Zero undocumented `makos*`-defined exported items or public inherent/trait methods.
+     - Zero `crate::`, `super::`, `makos_*`, obsolete `Parquet`/`Arrow`, or dangling `[`Type`]` doc links.
+  4. Template reachability gate: every facade export must be reachable via BFS over the `rustdoc`
+     JSON type-reference graph from identifiers used in `templates/**/*.rs` unioned with an explicit,
+     minimal, fail-closed `ALLOWLISTED_FRONTIER_ROOTS` set.
 """
 
 from __future__ import annotations
 
+from collections import deque
 import difflib
 import json
 import os
@@ -33,15 +38,28 @@ import re
 import subprocess
 import sys
 
+from audit_core import FORBIDDEN_LEGACY_API_FILES, compute_rs_surface_units
+
 
 SDK_CRATE_NAME = "makos"
 TESTING_CRATE_NAME = "makos_testing"
-SDK_HEADER_REL = pathlib.Path("makos/sdk/PUBLIC_API.rs")
-SCHEMAS_DOC_REL = pathlib.Path("makos/sdk/SCHEMAS.md")
-TESTING_HEADER_REL = pathlib.Path("makos/testing/TESTING_API.rs")
 
-# `(cargo_package, lib_crate_name)` pairs needed across PUBLIC_API.rs, SCHEMAS.md, and TESTING_API.rs.
-DOC_PACKAGE_CRATES = (
+API_INDEX_REL = pathlib.Path("makos/sdk/api/INDEX.md")
+SDK_MODEL_REL = pathlib.Path("makos/sdk/api/model.rs")
+SDK_POLICY_REL = pathlib.Path("makos/sdk/api/policy.rs")
+SDK_EDGE_REL = pathlib.Path("makos/sdk/api/edge.rs")
+SCHEMAS_DOC_REL = pathlib.Path("makos/sdk/api/schemas.md")
+TESTING_SIM_REL = pathlib.Path("makos/testing/api/sim.rs")
+TESTING_CPU_REL = pathlib.Path("makos/testing/api/cpu.rs")
+TESTING_GPU_REL = pathlib.Path("makos/testing/api/gpu.rs")
+
+MAX_MODULE_DEPTH = 1
+MAX_ITEMS_PER_MODULE = 38
+
+# `(cargo_package, lib_crate_name)` pairs needed for compiler rustdoc JSON generation.
+# Internal Verus crates (`vericache-{core,kernel,foundation,transfer-core,transfer}`) are
+# intentionally omitted; `vericache` alone defines its exact public re-export boundary.
+DOC_PACKAGE_CRATES: tuple[tuple[str, str], ...] = (
     ("makos", "makos"),
     ("makos-testing", "makos_testing"),
     ("makos-step", "makos_step"),
@@ -57,14 +75,9 @@ DOC_PACKAGE_CRATES = (
     ("makos-cli", "makos_cli"),
     ("makos-serve", "makos_serve"),
     ("vericache", "vericache"),
-    ("vericache-core", "vericache_core"),
-    ("vericache-kernel", "vericache_kernel"),
-    ("vericache-foundation", "foundation"),
-    ("vericache-transfer-core", "transfer_core"),
-    ("vericache-transfer", "transfer"),
 )
 
-SDK_MODULE_ORDER = (
+SDK_MODULE_ORDER: tuple[tuple[str, str | None], ...] = (
     ("step", None),
     ("weights", None),
     ("model", None),
@@ -73,15 +86,197 @@ SDK_MODULE_ORDER = (
     ("serve", "serve"),
 )
 
-TESTING_MODULE_ORDER = (
+TESTING_MODULE_ORDER: tuple[tuple[str, str | None], ...] = (
+    ("sim", None),
     ("pool", None),
     ("opt", None),
     ("verify", None),
     ("bench", None),
-    ("sim", None),
     ("gpu", "gpu"),
     ("whitebox", "gpu"),
     ("serve", "serve"),
+)
+
+# Role-scoped output file partition: `(rel_path, include_root, module_names, banner_lines)`.
+SDK_ROLE_FILES: tuple[tuple[pathlib.Path, bool, tuple[str, ...], list[str]], ...] = (
+    (
+        SDK_MODEL_REL,
+        True,
+        ("step", "weights", "model"),
+        [
+            "// AUTO-GENERATED ROLE-SCOPED PUBLIC API HEADER for `makos` (`makos/sdk`) — DO NOT EDIT MANUALLY.",
+            "// Role: Model Package Author (crate-root errors + `makos::{step, weights, model}`).",
+            "// Regenerate via `just audit sync-api`. Verified byte-for-byte in CI against `rustdoc` JSON.",
+            "//",
+            "// Default pure-CPU features (`makos` in `[dependencies]`, zero CUDA).",
+            "// See `makos/sdk/api/INDEX.md` for all role headers and `makos/sdk/api/schemas.md` for wire schemas.",
+            "",
+        ],
+    ),
+    (
+        SDK_POLICY_REL,
+        False,
+        ("policy",),
+        [
+            "// AUTO-GENERATED ROLE-SCOPED PUBLIC API HEADER for `makos` (`makos/sdk`) — DO NOT EDIT MANUALLY.",
+            "// Role: Scheduling & Persistent-Cache Policy Author (`makos::policy`).",
+            "// Regenerate via `just audit sync-api`. Verified byte-for-byte in CI against `rustdoc` JSON.",
+            "//",
+            "// Default pure-CPU features (`makos` in `[dependencies]`, zero CUDA, zero wall-clock time).",
+            "// See `makos/sdk/api/INDEX.md` for all role headers and `makos/testing/api/sim.rs` for replay/property testing.",
+            "",
+        ],
+    ),
+    (
+        SDK_EDGE_REL,
+        False,
+        ("app", "serve"),
+        [
+            "// AUTO-GENERATED ROLE-SCOPED PUBLIC API HEADER for `makos` (`makos/sdk`) — DO NOT EDIT MANUALLY.",
+            "// Role: Edge CLI & OpenAI HTTP/SSE Serving Integrator (`makos::{app, serve}`).",
+            "// Regenerate via `just audit sync-api`. Verified byte-for-byte in CI against `rustdoc` JSON.",
+            "//",
+            "// Optional opt-in features: `feature = \"cli\"` (`app`) and `feature = \"serve\"` (`serve`).",
+            "// See `makos/sdk/api/INDEX.md` for all role headers.",
+            "",
+        ],
+    ),
+)
+
+TESTING_ROLE_FILES: tuple[tuple[pathlib.Path, bool, tuple[str, ...], list[str]], ...] = (
+    (
+        TESTING_SIM_REL,
+        False,
+        ("sim",),
+        [
+            "// AUTO-GENERATED ROLE-SCOPED TESTING API HEADER for `makos-testing` (`makos/testing`) — DO NOT EDIT MANUALLY.",
+            "// Role: Policy Simulation, Replay & Weight-Plan Tester (`makos_testing::sim`).",
+            "// Regenerate via `just audit sync-api`. Verified byte-for-byte in CI against `rustdoc` JSON.",
+            "//",
+            "// Dev-only pure-CPU facade (`[dev-dependencies]` only). Complements `makos/sdk/api/policy.rs`.",
+            "// See `makos/sdk/api/INDEX.md` for all role headers.",
+            "",
+        ],
+    ),
+    (
+        TESTING_CPU_REL,
+        False,
+        ("pool", "opt", "verify", "bench"),
+        [
+            "// AUTO-GENERATED ROLE-SCOPED TESTING API HEADER for `makos-testing` (`makos/testing`) — DO NOT EDIT MANUALLY.",
+            "// Role: CPU Verification, Pool, Opt & Benchmarking Tester (`makos_testing::{pool, opt, verify, bench}`).",
+            "// Regenerate via `just audit sync-api`. Verified byte-for-byte in CI against `rustdoc` JSON.",
+            "//",
+            "// Dev-only pure-CPU facade (`[dev-dependencies]` only). Complements `makos/sdk/api/model.rs`.",
+            "// See `makos/sdk/api/INDEX.md` for all role headers.",
+            "",
+        ],
+    ),
+    (
+        TESTING_GPU_REL,
+        False,
+        ("gpu", "whitebox", "serve"),
+        [
+            "// AUTO-GENERATED ROLE-SCOPED TESTING API HEADER for `makos-testing` (`makos/testing`) — DO NOT EDIT MANUALLY.",
+            "// Role: GPU Integration, Whitebox CUDA & HTTP/SSE Serve Tester (`makos_testing::{gpu, whitebox, serve}`).",
+            "// Regenerate via `just audit sync-api`. Verified byte-for-byte in CI against `rustdoc` JSON.",
+            "//",
+            "// Dev-only opt-in facade (`[dev-dependencies]` only; `feature = \"gpu\"` and `feature = \"serve\"`).",
+            "// See `makos/sdk/api/INDEX.md` for all role headers.",
+            "",
+        ],
+    ),
+)
+
+TIER_DIVIDERS: tuple[str, str, str] = (
+    "// --- Contracts & Entrypoints ---",
+    "// --- Core Types & Descriptors ---",
+    "// --- Typed IDs, Constants & Errors ---",
+)
+
+TIER0_PRIMARY_HANDLES = frozenset(
+    {
+        "StepGraph",
+        "VerifiedStepGraph",
+        "WeightBindings",
+        "RankAssignment",
+        "ServingBindings",
+        "RequestLedger",
+        "BaselineScheduler",
+        "BaselineSchedulerFactory",
+        "ModelRuntimeBundle",
+        "TextFrontend",
+        "Pool",
+        "GpuModelRunner",
+        "Engine",
+        "CacheSession",
+        "RunningServer",
+        "ServeConfig",
+    }
+)
+
+TIER0_ENTRYPOINT_FNS = frozenset(
+    {
+        "verify",
+        "verify_swap_graph_compatible",
+        "open_cpu_test_cache",
+        "register_cpu_test_stream",
+        "close_cpu_test_cache",
+        "evict_and_reclaim_cpu_dram",
+        "apply_patch",
+        "compile_recipe",
+        "resolve_profile",
+        "record_baseline",
+        "load_builtin_corpus",
+        "read_logits_baseline",
+        "write_logits_baseline",
+        "synthesize_workload",
+        "start_server_on_addr",
+        "dump_prompt_call_tensors",
+        "evict_all_cold_pages_and_wipe_vmm",
+        "graph_state_kinds",
+        "program_call_schedule",
+        "mutate_op_launches",
+    }
+)
+
+TIER0_ENTRYPOINT_FN_PREFIXES: tuple[str, ...] = (
+    "run_",
+    "try_parse_",
+    "evaluate_",
+    "spawn_gpu_scheduler",
+)
+
+TIER2_ERROR_TYPES = frozenset(
+    {
+        "ErrorCategory",
+        "Denied",
+        "Diagnostic",
+        "VerifyErrors",
+        "RejectReason",
+        "FinishReason",
+        "TerminalState",
+    }
+)
+
+# Minimal, explicit allowlist of `(facade_crate, mod_name, export_name)` roots reserved for
+# opt-in `cli`/`serve`/`gpu` entrypoints not yet exercised by the default 1-GPU Toy template.
+# Fail-closed: every entry must exist in the facade.
+ALLOWLISTED_FRONTIER_ROOTS: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        # Opt-in `feature = "cli"` pre-wired runtime bundle entrypoint (multi-GPU / custom harnesses).
+        ("makos", "app", "run_cli_with_bundle"),
+        # Opt-in `feature = "serve"` OpenAI-compatible HTTP/SSE serving CLI entrypoints
+        # (BFS reaches ServeCliArgs, ServeCliDefaults, TextFrontend, ChatTemplateConfig,
+        # DefaultSampling, IncrementalDetokenizer, RenderedChat, and ServeError).
+        ("makos", "serve", "run_serve_cli"),
+        ("makos", "serve", "run_serve_cli_with_scheduler"),
+        ("makos", "serve", "try_parse_serve_cli_from"),
+        # Opt-in `feature = "gpu"` concrete `ExecutionBackend` type for custom `Scheduler<GpuBackend>` GPU tests.
+        ("makos_testing", "gpu", "GpuBackend"),
+        # Opt-in `feature = "serve"` HTTP/SSE test server harness (BFS reaches ServeConfig and RunningServer).
+        ("makos_testing", "serve", "start_server_on_addr"),
+    }
 )
 
 SCHEMA_SECTIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
@@ -167,6 +362,19 @@ FORBIDDEN_CLOSURE_CRATES = frozenset(
         "makos_cuda",
     }
 )
+VERICACHE_FAMILY_CRATES = frozenset(
+    {
+        "vericache",
+        "vericache_core",
+        "vericache_transfer",
+        "vericache_transfer_core",
+        "vericache_kernel",
+        "vericache_foundation",
+        "foundation",
+        "transfer",
+        "transfer_core",
+    }
+)
 ALLOWED_EXTERNAL_CLOSURE_CRATES = frozenset({"std", "core", "alloc"})
 ALLOWED_STD_FROM_NAMES = frozenset({"String", "str", "PathBuf", "Path"})
 ALLOWED_STD_DOC_NAMES = frozenset(
@@ -182,6 +390,7 @@ ALLOWED_STD_DOC_NAMES = frozenset(
         "Default",
         "Display",
         "Eq",
+        "Err",
         "Error",
         "FnMut",
         "FnOnce",
@@ -190,6 +399,7 @@ ALLOWED_STD_DOC_NAMES = frozenset(
         "Into",
         "IntoIterator",
         "Iterator",
+        "NonZeroUsize",
         "None",
         "Ok",
         "Option",
@@ -202,6 +412,7 @@ ALLOWED_STD_DOC_NAMES = frozenset(
         "Result",
         "Self",
         "Send",
+        "SocketAddr",
         "Some",
         "String",
         "Sync",
@@ -221,15 +432,21 @@ FORBIDDEN_INTERNAL_DOC_LINKS = frozenset(
         "resolve_profile",
     }
 )
-FORBIDDEN_DOC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+BASE_FORBIDDEN_DOC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("`crate::` internal path", re.compile(r"\bcrate::")),
+    ("`super::` relative internal path", re.compile(r"\bsuper::")),
     ("`makos_*` internal crate name", re.compile(r"\bmakos_[a-z0-9_]+\b")),
     ("obsolete `Parquet` reference", re.compile(r"\b[Pp]arquet\b")),
     ("obsolete `Arrow` reference", re.compile(r"\bArrow\b")),
+)
+ENGINE_FORBIDDEN_DOC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("internal `Engine::` reference", re.compile(r"\bEngine::")),
     ("internal `spawn_gpu_scheduler` reference", re.compile(r"\bspawn_gpu_scheduler\b")),
 )
 INTRA_DOC_LINK_RE = re.compile(r"\[`([^`]+)`\]")
+IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+STRING_LIT_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 
 REQUIRED_ERROR_TRAITS = ("Debug", "Display", "Error", "Send", "Sync")
 SUMMARY_TRAITS = (
@@ -252,6 +469,7 @@ SUMMARY_TRAITS = (
 ITEM_KIND_RANK = {
     "trait": 0,
     "struct": 1,
+    "reexport": 1,
     "enum": 2,
     "type_alias": 3,
     "constant": 4,
@@ -297,7 +515,6 @@ class CrateDoc:
         self.index: dict[str, dict] = data["index"]
         self.paths: dict[str, dict] = data["paths"]
         self.external_crates: dict[str, dict] = data.get("external_crates", {})
-        # Map `(tuple(path), kind)` -> item_id for local items defined in this crate.
         self.by_path_kind: dict[tuple[tuple[str, ...], str], str] = {}
         self.by_path: dict[tuple[str, ...], list[tuple[str, str]]] = {}
         self.by_short_name: dict[str, list[tuple[str, str]]] = {}
@@ -324,6 +541,56 @@ class CrateDoc:
             ext = self.external_crates.get(str(cid))
             cname = ext["name"] if ext else f"crate_{cid}"
         return cname, tuple(pinfo["path"]), pinfo["kind"]
+
+
+def collect_vericache_public_exports(
+    vericache_doc: CrateDoc,
+) -> tuple[dict[tuple[str, tuple[str, ...]], str], set[str]]:
+    """Collect every public item and re-export of `vericache` (excluding `internals`).
+
+    Returns `(key_to_public_name, public_short_names)` keyed by `(def_crate, def_path)`.
+    """
+    key_to_name: dict[tuple[str, tuple[str, ...]], str] = {}
+    short_names: set[str] = set()
+    root_item = vericache_doc.item(vericache_doc.data["root"])
+    if root_item is None:
+        return key_to_name, short_names
+
+    def walk(mod_item: dict, is_root: bool) -> None:
+        for child_id in mod_item["inner"]["module"]["items"]:
+            child = vericache_doc.item(child_id)
+            if child is None or child.get("visibility") != "public":
+                continue
+            inner = child["inner"]
+            if "module" in inner:
+                if child.get("name") == "internals":
+                    continue
+                walk(child, False)
+            elif "use" in inner:
+                use_info = inner["use"]
+                target_id = use_info.get("id")
+                if target_id is None:
+                    continue
+                pinfo = vericache_doc.resolve_path_info(target_id)
+                if pinfo is None or pinfo[2] == "module":
+                    continue
+                key = (pinfo[0], pinfo[1])
+                uname = use_info["name"]
+                if is_root or key not in key_to_name:
+                    key_to_name[key] = uname
+                short_names.add(uname)
+            else:
+                pinfo = vericache_doc.resolve_path_info(child_id)
+                if pinfo is None:
+                    continue
+                key = (pinfo[0], pinfo[1])
+                cname = child.get("name") or pinfo[1][-1]
+                if is_root or key not in key_to_name:
+                    key_to_name[key] = cname
+                short_names.add(cname)
+
+    walk(root_item, True)
+    return key_to_name, short_names
 
 
 def first_doc_paragraph(docs: str | None) -> list[str]:
@@ -364,7 +631,6 @@ def extract_serde_attrs(
         lines = path.read_text(encoding="utf-8").splitlines()
         file_cache[path] = lines
 
-    # `begin[0]` is 1-based; scan upward across attributes and comments directly attached to this item.
     idx = begin[0] - 1
     if idx < 0 or idx >= len(lines):
         return []
@@ -407,8 +673,51 @@ def extract_serde_attrs(
     return found
 
 
+def classify_semantic_tier(export_name: str, kind: str) -> int:
+    """Classify an exported item into topological tier 0, 1, or 2."""
+    if kind == "trait":
+        return 0
+    if kind == "struct" and (
+        export_name.endswith("Builder") or export_name in TIER0_PRIMARY_HANDLES
+    ):
+        return 0
+    if kind == "function" and (
+        export_name in TIER0_ENTRYPOINT_FNS
+        or export_name.startswith(TIER0_ENTRYPOINT_FN_PREFIXES)
+    ):
+        return 0
+
+    if kind == "constant":
+        return 2
+    if (
+        export_name.endswith(("Id", "Idx", "Error"))
+        or export_name in TIER2_ERROR_TYPES
+    ):
+        return 2
+
+    return 1
+
+
+def topological_sort_key(entry: tuple[str, str, CrateDoc | None, dict, tuple[str, tuple[str, ...]]]) -> tuple[int, int, str]:
+    export_name, kind, _crate, _item, _key = entry
+    tier = classify_semantic_tier(export_name, kind)
+    if tier == 2:
+        if export_name.endswith(("Id", "Idx")):
+            sub_rank = 0
+        elif kind == "constant":
+            sub_rank = 1
+        else:
+            sub_rank = 2
+        return (tier, sub_rank, export_name)
+    return (tier, ITEM_KIND_RANK.get(kind, 99), export_name)
+
+
+def _is_makos_crate(crate_name: str) -> bool:
+    return crate_name == "makos" or crate_name.startswith("makos_")
+
+
 class HeaderRenderer:
-    """Renders a facade header (`PUBLIC_API.rs` or `TESTING_API.rs`) and checks invariants."""
+    """Renders role-scoped facade headers and enforces structural, closure, and doc redlines."""
 
     def __init__(
         self,
@@ -418,7 +727,12 @@ class HeaderRenderer:
         module_order: tuple[tuple[str, str | None], ...],
         strict_closure: bool,
         check_doc_hygiene: bool,
-        banner_lines: list[str],
+        check_undocumented: bool,
+        forbid_engine_doc: bool,
+        forbidden_crates: frozenset[str],
+        cross_facade_keys: set[tuple[str, tuple[str, ...]]] | None = None,
+        extra_doc_short_names: set[str] | None = None,
+        vericache_public_map: dict[tuple[str, tuple[str, ...]], str] | None = None,
     ):
         self.docs = docs
         self.facade_crate = facade_crate
@@ -426,64 +740,127 @@ class HeaderRenderer:
         self.module_order = module_order
         self.strict_closure = strict_closure
         self.check_doc_hygiene = check_doc_hygiene
-        self.banner_lines = banner_lines
-        # Set of `(defining_crate, canonical_path_tuple)` exported by this facade.
-        self.exported_keys: set[tuple[str, tuple[str, ...]]] = set()
-        # Map `(defining_crate, canonical_path_tuple)` -> exported alias name.
-        self.exported_names: dict[tuple[str, tuple[str, ...]], str] = {}
-        # Short names exported across the entire facade (used for doc-comment intra-doc link checks).
-        self.exported_short_names: set[str] = set()
-        self.closure_errors: list[str] = []
-        self._current_mod: str = ""
-        # Map rendered short type name -> set of `(canonical_crate, canonical_path)` in current module.
-        self._module_short_names: dict[str, set[tuple[str, tuple[str, ...]]]] = {}
+        self.check_undocumented = check_undocumented
+        self.forbid_engine_doc = forbid_engine_doc
+        self.forbidden_crates = forbidden_crates
+        self.cross_facade_keys: set[tuple[str, tuple[str, ...]]] = (
+            set(cross_facade_keys) if cross_facade_keys else set()
+        )
+        self.extra_doc_short_names: set[str] = (
+            set(extra_doc_short_names) if extra_doc_short_names else set()
+        )
+        self.vericache_public_map: dict[tuple[str, tuple[str, ...]], str] = (
+            dict(vericache_public_map) if vericache_public_map else {}
+        )
 
-    def _emit_doc_lines(self, docs: str | None, indent: str, context: str, out: list[str]) -> None:
-        for line in first_doc_paragraph(docs):
-            if self.check_doc_hygiene:
+        # Exported canonical keys `(defining_crate, canonical_path_tuple)`.
+        self.exported_keys: set[tuple[str, tuple[str, ...]]] = set()
+        self.exported_names: dict[tuple[str, tuple[str, ...]], str] = {}
+        self.exported_short_names: set[str] = set()
+        # Every exported item in `(facade_crate, mod_name, export_name)` -> canonical key.
+        self.export_entries: list[tuple[str, str, tuple[str, tuple[str, ...]]]] = []
+        # Directed type-reference graph: `src_key -> set[target_key]`.
+        self.type_deps: dict[tuple[str, tuple[str, ...]], set[tuple[str, tuple[str, ...]]]] = {}
+        # Collected per-module export tuples after `collect()`.
+        self.root_exports: list[tuple[str, str, CrateDoc | None, dict, tuple[str, tuple[str, ...]]]] = []
+        self.module_exports: dict[
+            str,
+            tuple[str | None, dict, list[tuple[str, str, CrateDoc | None, dict, tuple[str, tuple[str, ...]]]]],
+        ] = {}
+        self.closure_errors: list[str] = []
+
+        self._current_mod: str = ""
+        self._current_item_key: tuple[str, tuple[str, ...]] | None = None
+        self._module_short_names: dict[str, set[tuple[str, tuple[str, ...]]]] = {}
+        self._collected = False
+
+    def _ctx_label(self, mod_name: str, item_name: str = "") -> str:
+        if mod_name:
+            return f"{self.facade_crate}::{mod_name}::{item_name}" if item_name else f"{self.facade_crate}::{mod_name}"
+        return f"{self.facade_crate}::{item_name}" if item_name else self.facade_crate
+
+    def _emit_doc_lines(
+        self,
+        docs: str | None,
+        indent: str,
+        context: str,
+        out: list[str],
+        *,
+        require_doc: bool = False,
+        check_hygiene: bool = True,
+    ) -> None:
+        para = first_doc_paragraph(docs)
+        if require_doc and self.check_undocumented and not para:
+            self.closure_errors.append(
+                f"{context}: missing required public doc comment (`undocumented_items == 0`)"
+            )
+        for line in para:
+            if check_hygiene and self.check_doc_hygiene:
                 self._check_doc_line(line, context)
             out.append(f"{indent}/// {line}")
 
     def _check_doc_line(self, line: str, context: str) -> None:
-        for label, pat in FORBIDDEN_DOC_PATTERNS:
+        patterns = list(BASE_FORBIDDEN_DOC_PATTERNS)
+        if self.forbid_engine_doc:
+            patterns.extend(ENGINE_FORBIDDEN_DOC_PATTERNS)
+        for label, pat in patterns:
             if pat.search(line):
                 self.closure_errors.append(
                     f"{context}: public doc contains forbidden {label}: `{line}`"
                 )
+
+        allowed_short = self.exported_short_names | self.extra_doc_short_names | ALLOWED_STD_DOC_NAMES
         for match in INTRA_DOC_LINK_RE.finditer(line):
             target = match.group(1).strip()
             if not target:
                 continue
             if target.startswith("makos::"):
                 continue
-            # Ignore generic args or function parens, e.g., `Scheduler<B>` or `verify()`.
+            if target.startswith("vericache::"):
+                if "vericache" in self.forbidden_crates:
+                    self.closure_errors.append(
+                        f"{context}: public doc intra-doc link `[`{target}`]` references "
+                        "forbidden `vericache` crate"
+                    )
+                continue
             cleaned = target.split("<", 1)[0].split("(", 1)[0].strip()
             head = cleaned.split("::", 1)[0].strip()
             if not head or head == "Self":
                 continue
             if head[0].isupper():
-                if head not in self.exported_short_names and head not in ALLOWED_STD_DOC_NAMES:
+                if head not in allowed_short:
                     self.closure_errors.append(
                         f"{context}: public doc intra-doc link `[`{target}`]` references "
                         f"unexported type/trait `{head}`"
                     )
-            elif head in FORBIDDEN_INTERNAL_DOC_LINKS:
+            elif head in FORBIDDEN_INTERNAL_DOC_LINKS and head not in allowed_short:
                 self.closure_errors.append(
                     f"{context}: public doc intra-doc link `[`{target}`]` references "
                     f"internal/testing symbol `{head}`"
                 )
 
-    def _collect_module_exports(
-        self, mod_item: dict
-    ) -> list[tuple[str, str, CrateDoc, dict]]:
-        """Return `(export_name, kind, def_crate, def_item)` for every public export in `mod_item`."""
-        resolved: list[tuple[str, str, CrateDoc, dict]] = []
+    def _collect_exports_from_module(
+        self,
+        mod_item: dict,
+        mod_name: str,
+        *,
+        is_root: bool,
+    ) -> list[tuple[str, str, CrateDoc | None, dict, tuple[str, tuple[str, ...]]]]:
+        """Return sorted `(export_name, kind, def_crate, def_item, canonical_key)` for `mod_item`."""
+        resolved: list[tuple[str, str, CrateDoc | None, dict, tuple[str, tuple[str, ...]]]] = []
         seen: set[tuple[str, str]] = set()
         for child_id in mod_item["inner"]["module"]["items"]:
             child = self.sdk.item(child_id)
             if child is None or child.get("visibility") != "public":
                 continue
             inner = child["inner"]
+            if "module" in inner:
+                if not is_root:
+                    self.closure_errors.append(
+                        f"{self._ctx_label(mod_name, child.get('name') or '<mod>')}: "
+                        f"nested `pub mod` violates `max_module_depth <= {MAX_MODULE_DEPTH}`"
+                    )
+                continue
             if "use" not in inner:
                 kind = next(iter(inner.keys()))
                 name = child.get("name") or ""
@@ -491,11 +868,12 @@ class HeaderRenderer:
                 if key not in seen:
                     seen.add(key)
                     pinfo = self.sdk.resolve_path_info(child_id)
-                    if pinfo is not None:
-                        self.exported_keys.add((pinfo[0], pinfo[1]))
-                        self.exported_names[(pinfo[0], pinfo[1])] = name
+                    canon_key = (pinfo[0], pinfo[1]) if pinfo is not None else (self.facade_crate, (self.facade_crate, name))
+                    self.exported_keys.add(canon_key)
+                    self.exported_names[canon_key] = name
                     self.exported_short_names.add(name)
-                    resolved.append((name, kind, self.sdk, child))
+                    self.export_entries.append((mod_name, name, canon_key))
+                    resolved.append((name, kind, self.sdk, child, canon_key))
                 continue
 
             use_info = inner["use"]
@@ -507,39 +885,112 @@ class HeaderRenderer:
                 continue
             def_crate_name, def_path, kind = pinfo
             if kind == "module":
-                continue
-            def_crate = self.docs.get(def_crate_name)
-            if def_crate is None:
                 self.closure_errors.append(
-                    f"{self.facade_crate}: re-export `{use_info['name']}` points to undocumented "
-                    f"crate `{def_crate_name}`"
+                    f"{self._ctx_label(mod_name, use_info['name'])}: "
+                    f"re-exported module violates `max_module_depth <= {MAX_MODULE_DEPTH}`"
                 )
                 continue
+
+            canon_key = (def_crate_name, def_path)
+            export_name = use_info["name"]
+
+            def_crate = self.docs.get(def_crate_name)
+            if def_crate is None:
+                if (
+                    canon_key in self.vericache_public_map
+                    and def_crate_name not in self.forbidden_crates
+                ):
+                    dedup_key = (export_name, "reexport")
+                    if dedup_key in seen:
+                        continue
+                    seen.add(dedup_key)
+                    self.exported_keys.add(canon_key)
+                    self.exported_names[canon_key] = export_name
+                    self.exported_short_names.add(export_name)
+                    self.export_entries.append((mod_name, export_name, canon_key))
+                    vc_name = self.vericache_public_map[canon_key]
+                    resolved.append(
+                        (
+                            export_name,
+                            "reexport",
+                            None,
+                            {"vericache_target": vc_name, "orig_kind": kind},
+                            canon_key,
+                        )
+                    )
+                    continue
+                self.closure_errors.append(
+                    f"{self._ctx_label(mod_name, export_name)}: re-export points to undocumented "
+                    f"crate `{def_crate_name}` (`{'::'.join(def_path)}`)"
+                )
+                continue
+
             def_id = def_crate.by_path_kind.get((def_path, kind))
             if def_id is None:
                 matches = def_crate.by_path.get(def_path, [])
                 def_id = next((iid for _, iid in matches), None)
             if def_id is None:
                 self.closure_errors.append(
-                    f"{self.facade_crate}: could not locate `{def_crate_name}::{'::'.join(def_path)}` "
-                    f"({kind}) in `{def_crate_name}.json`"
+                    f"{self._ctx_label(mod_name, export_name)}: could not locate "
+                    f"`{def_crate_name}::{'::'.join(def_path)}` ({kind}) in `{def_crate_name}.json`"
                 )
                 continue
             def_item = def_crate.item(def_id)
             assert def_item is not None
             actual_kind = next(iter(def_item["inner"].keys()))
-            export_name = use_info["name"]
             dedup_key = (export_name, actual_kind)
             if dedup_key in seen:
                 continue
             seen.add(dedup_key)
-            self.exported_keys.add((def_crate_name, def_path))
-            self.exported_names[(def_crate_name, def_path)] = export_name
+            self.exported_keys.add(canon_key)
+            self.exported_names[canon_key] = export_name
             self.exported_short_names.add(export_name)
-            resolved.append((export_name, actual_kind, def_crate, def_item))
+            self.export_entries.append((mod_name, export_name, canon_key))
+            resolved.append((export_name, actual_kind, def_crate, def_item, canon_key))
 
-        resolved.sort(key=lambda r: (ITEM_KIND_RANK.get(r[1], 99), r[0]))
+        if len(resolved) > MAX_ITEMS_PER_MODULE:
+            scope = self._ctx_label(mod_name)
+            self.closure_errors.append(
+                f"{scope}: exports {len(resolved)} items, exceeding "
+                f"`max_items_per_module <= {MAX_ITEMS_PER_MODULE}`"
+            )
+
+        resolved.sort(key=topological_sort_key)
         return resolved
+
+    def collect(self) -> None:
+        """Pass 1: discover crate-root and top-level module exports and enforce module redlines."""
+        if self._collected:
+            return
+        self._collected = True
+
+        root_item = self.sdk.item(self.sdk.data["root"])
+        assert root_item is not None
+
+        self.root_exports = self._collect_exports_from_module(root_item, "", is_root=True)
+
+        top_mods: dict[str, dict] = {}
+        for cid in root_item["inner"]["module"]["items"]:
+            citem = self.sdk.item(cid)
+            if citem is not None and citem.get("visibility") == "public" and "module" in citem["inner"]:
+                top_mods[citem["name"]] = citem
+
+        for mod_name, feat in self.module_order:
+            mod_item = top_mods.get(mod_name)
+            if mod_item is None:
+                self.closure_errors.append(
+                    f"expected top-level module `{self.facade_crate}::{mod_name}` not found"
+                )
+                continue
+            exports = self._collect_exports_from_module(mod_item, mod_name, is_root=False)
+            self.module_exports[mod_name] = (feat, mod_item, exports)
+
+        known_mods = {m for m, _ in self.module_order}
+        for extra in sorted(set(top_mods) - known_mods):
+            self.closure_errors.append(
+                f"unregistered top-level module `{self.facade_crate}::{extra}`: add it to "
+                "`gen_public_api.py`"
+            )
 
     def _check_path_ref(
         self, crate: CrateDoc, item_id: int | str, context: str
@@ -550,25 +1001,38 @@ class HeaderRenderer:
         target_crate, target_path, kind = pinfo
         if kind in ("primitive", "assoc_type", "assoc_const", "variant", "macro", "module"):
             return pinfo
+
+        target_key = (target_crate, target_path)
+        if self._current_item_key is not None and target_key != self._current_item_key:
+            self.type_deps.setdefault(self._current_item_key, set()).add(target_key)
+
         if self.strict_closure:
-            if target_crate in FORBIDDEN_CLOSURE_CRATES:
+            if target_crate in self.forbidden_crates:
                 self.closure_errors.append(
                     f"{context}: forbidden internal type `{'::'.join(target_path)}` "
                     f"leaked into `{self.facade_crate}` public API"
                 )
                 return pinfo
-            if target_crate.startswith("makos_") or target_crate == "makos":
-                if (target_crate, target_path) not in self.exported_keys:
+
+            in_facade = target_key in self.exported_keys or target_key in self.cross_facade_keys
+            if not in_facade and target_crate not in ALLOWED_EXTERNAL_CLOSURE_CRATES:
+                if _is_makos_crate(target_crate):
                     self.closure_errors.append(
                         f"{context}: unexported internal type `{'::'.join(target_path)}` "
                         f"referenced in `{self.facade_crate}` public signature"
                     )
-            elif target_crate not in ALLOWED_EXTERNAL_CLOSURE_CRATES:
-                self.closure_errors.append(
-                    f"{context}: third-party type `{'::'.join(target_path)}` from crate "
-                    f"`{target_crate}` leaked into `{self.facade_crate}` public API"
-                )
-            if self._current_mod and kind in ("struct", "enum", "trait", "type_alias"):
+                elif target_crate in VERICACHE_FAMILY_CRATES:
+                    self.closure_errors.append(
+                        f"{context}: non-public internal `vericache` type `{'::'.join(target_path)}` "
+                        f"(from `{target_crate}`) leaked into `{self.facade_crate}` public API"
+                    )
+                else:
+                    self.closure_errors.append(
+                        f"{context}: third-party type `{'::'.join(target_path)}` from crate "
+                        f"`{target_crate}` leaked into `{self.facade_crate}` public API"
+                    )
+
+            if kind in ("struct", "enum", "trait", "type_alias"):
                 short = target_path[-1]
                 canon_crate = "std" if target_crate in ("std", "core", "alloc") else target_crate
                 self._module_short_names.setdefault(short, set()).add((canon_crate, target_path[1:]))
@@ -636,6 +1100,8 @@ class HeaderRenderer:
         args: dict | None,
         context: str,
     ) -> None:
+        if not self.strict_closure:
+            return
         if pinfo is None or not args or "angle_bracketed" not in args:
             return
         target_crate, target_path, _ = pinfo
@@ -848,7 +1314,7 @@ class HeaderRenderer:
         return [t for t in SUMMARY_TRAITS if t in found]
 
     def _type_is_visible_for_from_or_op(self, crate: CrateDoc, ty: dict) -> bool:
-        """Return True when `ty` only references primitives, exported facade types, or string/path std types."""
+        """Return True when `ty` only references primitives, visible facade types, or string/path std types."""
         if "primitive" in ty or "generic" in ty:
             return True
         if "borrowed_ref" in ty:
@@ -867,8 +1333,12 @@ class HeaderRenderer:
             if pinfo is None:
                 return False
             tcrate, tpath, _ = pinfo
+            if tcrate in self.forbidden_crates:
+                return False
+            key = (tcrate, tpath)
             ok_root = (
-                (tcrate, tpath) in self.exported_keys
+                key in self.exported_keys
+                or key in self.cross_facade_keys
                 or (tcrate in ALLOWED_EXTERNAL_CLOSURE_CRATES and tpath[-1] in ALLOWED_STD_FROM_NAMES)
             )
             if not ok_root:
@@ -902,8 +1372,6 @@ class HeaderRenderer:
             imp = imp_item["inner"]["impl"]
             if imp.get("is_negative") or imp.get("is_synthetic") or imp.get("blanket_impl") is not None:
                 continue
-            # Only attach impl blocks whose `for` target is this type itself (avoid duplicating
-            # `impl From<A> for B` onto both `A` and `B`).
             for_ty = imp.get("for")
             if self_key is not None and isinstance(for_ty, dict) and "resolved_path" in for_ty:
                 fp_id = for_ty["resolved_path"].get("id")
@@ -918,9 +1386,12 @@ class HeaderRenderer:
                 continue
             tr_crate, tr_path, _ = tr_pinfo
             tr_short = tr_path[-1]
+            tr_key = (tr_crate, tr_path)
 
             rank: int | None = None
-            if (tr_crate, tr_path) in self.exported_keys:
+            if tr_key in self.exported_keys or (
+                tr_key in self.cross_facade_keys and _is_makos_crate(tr_crate)
+            ):
                 rank = 0
             elif tr_crate in ALLOWED_EXTERNAL_CLOSURE_CRATES and tr_short == "From":
                 ab = (tr.get("args") or {}).get("angle_bracketed") or {}
@@ -939,7 +1410,6 @@ class HeaderRenderer:
             ctx = f"{type_name} as {tr_short}"
             g_str, w_str = self.render_generics(crate, imp.get("generics", {}), ctx)
             tr_str = self.render_path(crate, tr, ctx)
-            for_ty = imp.get("for")
             target_str = (
                 self.render_type(crate, for_ty, ctx) if for_ty is not None else type_name
             )
@@ -979,7 +1449,8 @@ class HeaderRenderer:
         indent: str,
         out: list[str],
     ) -> None:
-        groups: dict[str, list[tuple[str, str | None, str]]] = {}
+        is_makos_def = _is_makos_crate(crate.crate_name)
+        groups: dict[str, list[tuple[str, str, str | None, str]]] = {}
         group_order: list[str] = []
         for iid in impl_ids:
             imp_item = crate.item(iid)
@@ -1000,15 +1471,15 @@ class HeaderRenderer:
                     continue
                 minner = mitem["inner"]
                 mname = mitem.get("name") or ""
-                ctx = f"{type_name}::{mname}"
+                ctx = f"{self._ctx_label(self._current_mod, type_name)}::{mname}"
                 if "function" in minner:
                     sig = self.render_fn_sig(crate, mname, mitem, ctx, is_pub=True)
-                    entry = (mname, mitem.get("docs"), sig)
+                    entry = ("function", mname, mitem.get("docs"), sig)
                 elif "assoc_const" in minner:
                     ac = minner["assoc_const"]
                     tstr = self.render_type(crate, ac["type"], ctx)
                     val = f" = {ac['value']}" if ac.get("value") else ""
-                    entry = (mname, mitem.get("docs"), f"pub const {mname}: {tstr}{val};")
+                    entry = ("assoc_const", mname, mitem.get("docs"), f"pub const {mname}: {tstr}{val};")
                 else:
                     continue
                 if header not in groups:
@@ -1017,8 +1488,16 @@ class HeaderRenderer:
                 groups[header].append(entry)
         for header in group_order:
             out.append(f"{indent}{header} {{")
-            for mname, mdocs, sig in groups[header]:
-                self._emit_doc_lines(mdocs, f"{indent}    ", f"{type_name}::{mname}", out)
+            for mkind, mname, mdocs, sig in groups[header]:
+                ctx = f"{self._ctx_label(self._current_mod, type_name)}::{mname}"
+                self._emit_doc_lines(
+                    mdocs,
+                    f"{indent}    ",
+                    ctx,
+                    out,
+                    require_doc=is_makos_def and mkind == "function",
+                    check_hygiene=is_makos_def,
+                )
                 out.append(f"{indent}    {sig}")
             out.append(f"{indent}}}")
 
@@ -1030,7 +1509,7 @@ class HeaderRenderer:
         missing = [t for t in REQUIRED_ERROR_TRAITS if t not in traits]
         if missing:
             self.closure_errors.append(
-                f"{self.facade_crate}::{self._current_mod}::{export_name}: public error type is "
+                f"{self._ctx_label(self._current_mod, export_name)}: public error type is "
                 f"missing required trait impl(s): {', '.join(missing)}"
             )
 
@@ -1038,14 +1517,36 @@ class HeaderRenderer:
         self,
         export_name: str,
         kind: str,
-        crate: CrateDoc,
+        crate: CrateDoc | None,
         item: dict,
+        canon_key: tuple[str, tuple[str, ...]],
         indent: str,
         out: list[str],
     ) -> None:
+        self._current_item_key = canon_key
+        ctx_prefix = self._ctx_label(self._current_mod, export_name)
+
+        if kind == "reexport":
+            vc_target = item["vericache_target"]
+            out.append(f"{indent}/// Re-exported from `vericache::{vc_target}`.")
+            if vc_target == export_name:
+                out.append(f"{indent}pub use vericache::{vc_target};")
+            else:
+                out.append(f"{indent}pub use vericache::{vc_target} as {export_name};")
+            self._current_item_key = None
+            return
+
+        assert crate is not None
+        is_makos_def = _is_makos_crate(crate.crate_name)
         inner = item["inner"]
-        ctx_prefix = f"{self.facade_crate}::{self._current_mod}::{export_name}"
-        self._emit_doc_lines(item.get("docs"), indent, ctx_prefix, out)
+        self._emit_doc_lines(
+            item.get("docs"),
+            indent,
+            ctx_prefix,
+            out,
+            require_doc=is_makos_def,
+            check_hygiene=is_makos_def,
+        )
 
         if kind == "struct":
             st = inner["struct"]
@@ -1056,7 +1557,7 @@ class HeaderRenderer:
                 out.append(f"{indent}// traits: {', '.join(traits)}")
             if "non_exhaustive" in item.get("attrs", []):
                 out.append(f"{indent}#[non_exhaustive]")
-            g_str, w_str = self.render_generics(crate, st["generics"], export_name)
+            g_str, w_str = self.render_generics(crate, st["generics"], ctx_prefix)
             sk = st["kind"]
             if sk == "unit":
                 out.append(f"{indent}pub struct {export_name}{g_str}{w_str};")
@@ -1069,7 +1570,7 @@ class HeaderRenderer:
                         fitem = crate.item(fid)
                         assert fitem is not None
                         fty = self.render_type(
-                            crate, fitem["inner"]["struct_field"], export_name
+                            crate, fitem["inner"]["struct_field"], ctx_prefix
                         )
                         elems.append(f"pub {fty}")
                 out.append(f"{indent}pub struct {export_name}{g_str}({', '.join(elems)}){w_str};")
@@ -1089,7 +1590,7 @@ class HeaderRenderer:
                             continue
                         fname = fitem["name"]
                         fty = self.render_type(
-                            crate, fitem["inner"]["struct_field"], f"{export_name}.{fname}"
+                            crate, fitem["inner"]["struct_field"], f"{ctx_prefix}.{fname}"
                         )
                         out.append(f"{indent}    pub {fname}: {fty},")
                     if stripped:
@@ -1107,7 +1608,7 @@ class HeaderRenderer:
                 out.append(f"{indent}// traits: {', '.join(traits)}")
             if "non_exhaustive" in item.get("attrs", []):
                 out.append(f"{indent}#[non_exhaustive]")
-            g_str, w_str = self.render_generics(crate, en["generics"], export_name)
+            g_str, w_str = self.render_generics(crate, en["generics"], ctx_prefix)
             out.append(f"{indent}pub enum {export_name}{g_str}{w_str} {{")
             for vid in en["variants"]:
                 vitem = crate.item(vid)
@@ -1129,7 +1630,7 @@ class HeaderRenderer:
                                 self.render_type(
                                     crate,
                                     fitem["inner"]["struct_field"],
-                                    f"{export_name}::{vname}",
+                                    f"{ctx_prefix}::{vname}",
                                 )
                             )
                     out.append(f"{indent}    {vname}({', '.join(elems)}),")
@@ -1144,7 +1645,7 @@ class HeaderRenderer:
                         fty = self.render_type(
                             crate,
                             fitem["inner"]["struct_field"],
-                            f"{export_name}::{vname}.{fname}",
+                            f"{ctx_prefix}::{vname}.{fname}",
                         )
                         out.append(f"{indent}        {fname}: {fty},")
                     out.append(f"{indent}    }},")
@@ -1154,9 +1655,9 @@ class HeaderRenderer:
 
         elif kind == "trait":
             tr = inner["trait"]
-            g_str, w_str = self.render_generics(crate, tr["generics"], export_name)
+            g_str, w_str = self.render_generics(crate, tr["generics"], ctx_prefix)
             bounds = tr.get("bounds") or []
-            super_str = f": {self.render_bounds(crate, bounds, export_name)}" if bounds else ""
+            super_str = f": {self.render_bounds(crate, bounds, ctx_prefix)}" if bounds else ""
             unsafe_kw = "unsafe " if tr.get("is_unsafe") else ""
             out.append(f"{indent}pub {unsafe_kw}trait {export_name}{g_str}{super_str}{w_str} {{")
             for tid in tr.get("items", []):
@@ -1165,7 +1666,7 @@ class HeaderRenderer:
                     continue
                 tinner = titem["inner"]
                 tname = titem.get("name") or ""
-                ctx = f"{export_name}::{tname}"
+                ctx = f"{ctx_prefix}::{tname}"
                 if "assoc_type" in tinner:
                     at = tinner["assoc_type"]
                     ag_str, aw_str = self.render_generics(crate, at.get("generics", {}), ctx)
@@ -1173,20 +1674,27 @@ class HeaderRenderer:
                     bstr = f": {self.render_bounds(crate, ab, ctx)}" if ab else ""
                     out.append(f"{indent}    type {tname}{ag_str}{bstr}{aw_str};")
                 elif "function" in tinner:
-                    self._emit_doc_lines(titem.get("docs"), f"{indent}    ", ctx, out)
+                    self._emit_doc_lines(
+                        titem.get("docs"),
+                        f"{indent}    ",
+                        ctx,
+                        out,
+                        require_doc=is_makos_def,
+                        check_hygiene=is_makos_def,
+                    )
                     sig = self.render_fn_sig(crate, tname, titem, ctx, is_pub=False)
                     out.append(f"{indent}    {sig}")
             out.append(f"{indent}}}")
 
         elif kind == "type_alias":
             ta = inner["type_alias"]
-            g_str, w_str = self.render_generics(crate, ta["generics"], export_name)
-            rhs = self.render_type(crate, ta["type"], export_name)
+            g_str, w_str = self.render_generics(crate, ta["generics"], ctx_prefix)
+            rhs = self.render_type(crate, ta["type"], ctx_prefix)
             out.append(f"{indent}pub type {export_name}{g_str}{w_str} = {rhs};")
 
         elif kind == "constant":
             co = inner["constant"]
-            tstr = self.render_type(crate, co["type"], export_name)
+            tstr = self.render_type(crate, co["type"], ctx_prefix)
             val = co["const"].get("value") or co["const"].get("expr")
             if val:
                 out.append(f"{indent}pub const {export_name}: {tstr} = {val};")
@@ -1194,75 +1702,168 @@ class HeaderRenderer:
                 out.append(f"{indent}pub const {export_name}: {tstr};")
 
         elif kind == "function":
-            sig = self.render_fn_sig(crate, export_name, item, export_name, is_pub=True)
+            sig = self.render_fn_sig(crate, export_name, item, ctx_prefix, is_pub=True)
             out.append(f"{indent}{sig}")
 
-    def render(self) -> str:
-        root_item = self.sdk.item(self.sdk.data["root"])
-        assert root_item is not None
-        top_mods: dict[str, dict] = {}
-        for cid in root_item["inner"]["module"]["items"]:
-            citem = self.sdk.item(cid)
-            if citem is not None and "module" in citem["inner"]:
-                top_mods[citem["name"]] = citem
+        self._current_item_key = None
 
-        # Pass 1: collect all exported items across all modules first so cross-module references
-        # are known before Pass 2 closure & doc-hygiene checks.
-        mod_exports: list[tuple[str, str | None, dict, list[tuple[str, str, CrateDoc, dict]]]] = []
-        for mod_name, feat in self.module_order:
-            mod_item = top_mods.get(mod_name)
-            if mod_item is None:
+    def _check_module_short_name_collisions(self, scope: str) -> None:
+        if not self.strict_closure:
+            return
+        for short, targets in sorted(self._module_short_names.items()):
+            if len(targets) > 1:
+                rendered = ", ".join(f"{c}::{'::'.join(p)}" for c, p in sorted(targets))
                 self.closure_errors.append(
-                    f"expected top-level module `{self.facade_crate}::{mod_name}` not found"
+                    f"{scope}: ambiguous short name `{short}` refers to multiple distinct types ({rendered})"
                 )
+
+    def _render_tiered_items(
+        self,
+        exports: list[tuple[str, str, CrateDoc | None, dict, tuple[str, tuple[str, ...]]]],
+        indent: str,
+        out: list[str],
+    ) -> None:
+        prev_tier: int | None = None
+        for idx, (export_name, kind, def_crate, def_item, canon_key) in enumerate(exports):
+            tier = classify_semantic_tier(export_name, kind)
+            if tier != prev_tier:
+                if idx > 0:
+                    out.append("")
+                out.append(f"{indent}{TIER_DIVIDERS[tier]}")
+                out.append("")
+                prev_tier = tier
+            elif idx > 0:
+                out.append("")
+            self.render_item(export_name, kind, def_crate, def_item, canon_key, indent, out)
+
+    def render_role_file(
+        self,
+        *,
+        include_root: bool,
+        module_names: tuple[str, ...],
+        banner_lines: list[str],
+    ) -> str:
+        """Render a single role-scoped `.rs` file for a subset of this facade."""
+        self.collect()
+        out: list[str] = list(banner_lines)
+
+        if include_root and self.root_exports:
+            self._current_mod = ""
+            self._module_short_names = {}
+            self._render_tiered_items(self.root_exports, "", out)
+            out.append("")
+            self._check_module_short_name_collisions(self.facade_crate)
+
+        for mod_name in module_names:
+            entry = self.module_exports.get(mod_name)
+            if entry is None:
                 continue
-            exports = self._collect_module_exports(mod_item)
-            mod_exports.append((mod_name, feat, mod_item, exports))
-
-        known_mods = {m for m, _ in self.module_order}
-        for extra in sorted(set(top_mods) - known_mods):
-            self.closure_errors.append(
-                f"unregistered top-level module `{self.facade_crate}::{extra}`: add it to "
-                "`gen_public_api.py`"
-            )
-
-        out: list[str] = list(self.banner_lines)
-
-        # Pass 2: render each module and verify invariants.
-        for mod_name, feat, mod_item, exports in mod_exports:
+            feat, mod_item, exports = entry
             self._current_mod = mod_name
             self._module_short_names = {}
             self._emit_doc_lines(
-                mod_item.get("docs"), "", f"{self.facade_crate}::{mod_name}", out
+                mod_item.get("docs"),
+                "",
+                self._ctx_label(mod_name),
+                out,
+                require_doc=True,
+                check_hygiene=True,
             )
             if feat is not None:
                 out.append(f'#[cfg(feature = "{feat}")]')
             out.append(f"pub mod {mod_name} {{")
-            for idx, (export_name, kind, def_crate, def_item) in enumerate(exports):
-                if idx > 0:
-                    out.append("")
-                self.render_item(export_name, kind, def_crate, def_item, "    ", out)
+            self._render_tiered_items(exports, "    ", out)
             out.append("}")
             out.append("")
-            if self.strict_closure:
-                for short, targets in sorted(self._module_short_names.items()):
-                    if len(targets) > 1:
-                        rendered = ", ".join(
-                            f"{c}::{'::'.join(p)}" for c, p in sorted(targets)
-                        )
-                        self.closure_errors.append(
-                            f"{self.facade_crate}::{mod_name}: ambiguous short name `{short}` "
-                            f"refers to multiple distinct types ({rendered})"
-                        )
-        self._current_mod = ""
+            self._check_module_short_name_collisions(self._ctx_label(mod_name))
 
-        return "\n".join(out)
+        self._current_mod = ""
+        return "\n".join(out).rstrip("\n") + "\n"
+
+
+def scan_template_identifiers(repo_root: pathlib.Path) -> set[str]:
+    """Extract all Rust code identifiers referenced across `templates/**/*.rs`."""
+    templates_dir = repo_root / "templates"
+    idents: set[str] = set()
+    if not templates_dir.is_dir():
+        return idents
+    for rs_file in sorted(templates_dir.rglob("*.rs")):
+        if any(part in ("target", ".git") for part in rs_file.parts):
+            continue
+        text = rs_file.read_text(encoding="utf-8")
+        no_block = BLOCK_COMMENT_RE.sub(" ", text)
+        code_lines: list[str] = []
+        for line in no_block.splitlines():
+            no_str = STRING_LIT_RE.sub('""', line)
+            code_lines.append(no_str.split("//", 1)[0])
+        idents.update(IDENT_RE.findall("\n".join(code_lines)))
+    return idents
+
+
+def check_template_reachability(
+    repo_root: pathlib.Path,
+    sdk_renderer: HeaderRenderer,
+    testing_renderer: HeaderRenderer,
+    errors: list[str],
+) -> None:
+    """Enforce fail-closed BFS reachability from `templates/**/*.rs` ∪ `ALLOWLISTED_FRONTIER_ROOTS`."""
+    template_idents = scan_template_identifiers(repo_root)
+
+    all_exports: list[tuple[str, str, str, tuple[str, tuple[str, ...]]]] = []
+    export_lookup: dict[tuple[str, str, str], tuple[str, tuple[str, ...]]] = {}
+    for facade_name, renderer in (
+        (SDK_CRATE_NAME, sdk_renderer),
+        (TESTING_CRATE_NAME, testing_renderer),
+    ):
+        for mod_name, export_name, canon_key in renderer.export_entries:
+            triple = (facade_name, mod_name, export_name)
+            all_exports.append((facade_name, mod_name, export_name, canon_key))
+            export_lookup[triple] = canon_key
+
+    # Fail closed if any allowlisted frontier root does not exist in the facade.
+    for entry in sorted(ALLOWLISTED_FRONTIER_ROOTS):
+        if entry not in export_lookup:
+            fc, mn, en = entry
+            loc = f"{fc}::{mn}::{en}" if mn else f"{fc}::{en}"
+            errors.append(
+                f"stale `ALLOWLISTED_FRONTIER_ROOTS` entry `{loc}` does not exist in facade"
+            )
+
+    # Combine directed type-reference edges across both facades.
+    combined_deps: dict[tuple[str, tuple[str, ...]], set[tuple[str, tuple[str, ...]]]] = {}
+    for renderer in (sdk_renderer, testing_renderer):
+        for src_key, targets in renderer.type_deps.items():
+            combined_deps.setdefault(src_key, set()).update(targets)
+
+    # Seed BFS from identifiers appearing in `templates/**/*.rs` and explicit frontier roots.
+    seeds: set[tuple[str, tuple[str, ...]]] = set()
+    for facade_name, mod_name, export_name, canon_key in all_exports:
+        if export_name in template_idents or (facade_name, mod_name, export_name) in ALLOWLISTED_FRONTIER_ROOTS:
+            seeds.add(canon_key)
+
+    visited: set[tuple[str, tuple[str, ...]]] = set(seeds)
+    queue: deque[tuple[str, tuple[str, ...]]] = deque(sorted(seeds))
+    while queue:
+        cur = queue.popleft()
+        for nxt in sorted(combined_deps.get(cur, ())):
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+
+    for facade_name, mod_name, export_name, canon_key in all_exports:
+        if canon_key not in visited:
+            loc = f"{facade_name}::{mod_name}::{export_name}" if mod_name else f"{facade_name}::{export_name}"
+            errors.append(
+                f"template reachability gate: unreachable facade export `{loc}` "
+                "(not referenced in `templates/**/*.rs`, not reachable via type graph, "
+                "and not in `ALLOWLISTED_FRONTIER_ROOTS`)"
+            )
 
 
 def render_schemas_md(
     repo_root: pathlib.Path, docs: dict[str, CrateDoc]
 ) -> tuple[str, list[str]]:
-    """Render `makos/sdk/SCHEMAS.md` with exact serde wire attributes from compiler rustdoc JSON."""
+    """Render `makos/sdk/api/schemas.md` with exact serde wire attributes from compiler rustdoc JSON."""
     errors: list[str] = []
     file_cache: dict[pathlib.Path, list[str]] = {}
     helper = HeaderRenderer(
@@ -1271,7 +1872,9 @@ def render_schemas_md(
         module_order=SDK_MODULE_ORDER,
         strict_closure=False,
         check_doc_hygiene=False,
-        banner_lines=[],
+        check_undocumented=False,
+        forbid_engine_doc=False,
+        forbidden_crates=frozenset(),
     )
 
     out: list[str] = [
@@ -1283,6 +1886,9 @@ def render_schemas_md(
         "Authoritative compiler-verified JSON/TOML schemas for `OpCandidate`, `OpPatch`,",
         "`OptRecipe`, `GraphPass`, and `ProfileManifest`, together with the exact",
         "`#[serde(...)]` wire attributes extracted from `makos-opt` and `makos-step`.",
+        "",
+        "See [INDEX.md](INDEX.md) for all role-scoped API headers and [model.rs](model.rs)",
+        "for the Rust `makos::step` builder surface.",
         "",
     ]
 
@@ -1297,7 +1903,7 @@ def render_schemas_md(
                 out.append("")
             crate = docs.get(crate_name)
             if crate is None:
-                errors.append(f"SCHEMAS.md: missing rustdoc JSON for crate `{crate_name}`")
+                errors.append(f"makos/sdk/api/schemas.md: missing rustdoc JSON for crate `{crate_name}`")
                 continue
             matches = [
                 (k, iid)
@@ -1306,7 +1912,7 @@ def render_schemas_md(
             ]
             if not matches:
                 errors.append(
-                    f"SCHEMAS.md: type `{crate_name}::{type_name}` not found in `{crate_name}.json`"
+                    f"makos/sdk/api/schemas.md: type `{crate_name}::{type_name}` not found in `{crate_name}.json`"
                 )
                 continue
             kind, item_id = matches[0]
@@ -1405,7 +2011,153 @@ def render_schemas_md(
         out.append("```")
         out.append("")
 
-    return "\n".join(out), errors
+    return "\n".join(out).rstrip("\n") + "\n", errors
+
+
+def render_index_md(
+    sdk_renderer: HeaderRenderer,
+    testing_renderer: HeaderRenderer,
+    outputs: dict[pathlib.Path, str],
+) -> str:
+    """Render `makos/sdk/api/INDEX.md` role routing table with exact counts and surface budgets."""
+
+    def mod_counts(renderer: HeaderRenderer, include_root: bool, mods: tuple[str, ...]) -> str:
+        parts: list[str] = []
+        if include_root and renderer.root_exports:
+            parts.append(f"root ({len(renderer.root_exports)})")
+        for m in mods:
+            entry = renderer.module_exports.get(m)
+            cnt = len(entry[2]) if entry is not None else 0
+            parts.append(f"`{m}` ({cnt})")
+        return ", ".join(parts)
+
+    def file_stats(rel: pathlib.Path, is_rs: bool) -> tuple[int, str, int]:
+        text = outputs[rel]
+        lines = len(text.splitlines())
+        if not is_rs:
+            return lines, "—", 0
+        units = compute_rs_surface_units(text)["surface_units"]
+        return lines, str(units), units
+
+    model_lines, model_units_s, model_units = file_stats(SDK_MODEL_REL, True)
+    policy_lines, policy_units_s, policy_units = file_stats(SDK_POLICY_REL, True)
+    edge_lines, edge_units_s, edge_units = file_stats(SDK_EDGE_REL, True)
+    schemas_lines, schemas_units_s, _ = file_stats(SCHEMAS_DOC_REL, False)
+    sim_lines, sim_units_s, sim_units = file_stats(TESTING_SIM_REL, True)
+    cpu_lines, cpu_units_s, cpu_units = file_stats(TESTING_CPU_REL, True)
+    gpu_lines, gpu_units_s, gpu_units = file_stats(TESTING_GPU_REL, True)
+
+    sdk_total_units = model_units + policy_units + edge_units
+    testing_total_units = sim_units + cpu_units + gpu_units
+    schema_type_count = sum(len(types) for _, _, types in SCHEMA_SECTIONS)
+
+    rows = [
+        (
+            "Model Package Author",
+            "[model.rs](model.rs)",
+            "`makos` (default pure-CPU)",
+            "`StepBuilder`, `verify`, `WeightBindings`, `ModelPackage`, `ServingBindings`",
+            mod_counts(sdk_renderer, True, ("step", "weights", "model")),
+            str(model_lines),
+            model_units_s,
+        ),
+        (
+            "Scheduling & Cache Policy Author",
+            "[policy.rs](policy.rs)",
+            "`makos` (default pure-CPU)",
+            "`Scheduler`, `ExecutionBackend`, `RequestLedger`, `BaselineScheduler`",
+            mod_counts(sdk_renderer, False, ("policy",)),
+            str(policy_lines),
+            policy_units_s,
+        ),
+        (
+            "Edge CLI & Serving Integrator",
+            "[edge.rs](edge.rs)",
+            '`makos` (`features = ["cli", "serve"]`)',
+            "`run_cli_with_bundle`, `ModelRuntimeBundle`, `run_serve_cli`, `TextFrontend`",
+            mod_counts(sdk_renderer, False, ("app", "serve")),
+            str(edge_lines),
+            edge_units_s,
+        ),
+        (
+            "Kernel & Step-Graph Optimization Author",
+            "[schemas.md](schemas.md)",
+            "JSON/TOML wire schemas",
+            "`OpCandidate`, `OpPatch`, `OptRecipe`, `GraphPass`, `ProfileManifest`",
+            f"{len(SCHEMA_SECTIONS)} sections ({schema_type_count} types)",
+            str(schemas_lines),
+            schemas_units_s,
+        ),
+        (
+            "Kernel Blackwell PTX eDSL Author",
+            "[verikernel/dsl/PUBLIC_API.rs](../../../verikernel/dsl/PUBLIC_API.rs)",
+            "`verikernel-dsl` (zero-dep pure-`std`)",
+            "`KernelBuilder`, `ExternSmemArena`, `Mbarrier`, `SwizzledTile`, `MmaAcc`",
+            "flat root (see file)",
+            "—",
+            "—",
+        ),
+        (
+            "Policy Simulation & Replay Tester",
+            "[sim.rs](../../testing/api/sim.rs)",
+            "`makos-testing` (default pure-CPU, `[dev-dependencies]`)",
+            "`run_trace_replay`, `run_scheduler_property_suite`, `SimScheduler`, `SafetensorsDir`",
+            mod_counts(testing_renderer, False, ("sim",)),
+            str(sim_lines),
+            sim_units_s,
+        ),
+        (
+            "CPU Verification, Pool, Opt & Bench Tester",
+            "[cpu.rs](../../testing/api/cpu.rs)",
+            "`makos-testing` (default pure-CPU, `[dev-dependencies]`)",
+            "`Pool`, `apply_patch`, `compile_recipe`, `evaluate_logits`, `run_span_diff`, `run_bench_suite`",
+            mod_counts(testing_renderer, False, ("pool", "opt", "verify", "bench")),
+            str(cpu_lines),
+            cpu_units_s,
+        ),
+        (
+            "GPU Integration, Whitebox & Serve Tester",
+            "[gpu.rs](../../testing/api/gpu.rs)",
+            '`makos-testing` (`features = ["gpu", "serve"]`, `[dev-dependencies]`)',
+            "`GpuModelRunner`, `spawn_gpu_scheduler`, `Engine`, `CacheSession`, `start_server_on_addr`",
+            mod_counts(testing_renderer, False, ("gpu", "whitebox", "serve")),
+            str(gpu_lines),
+            gpu_units_s,
+        ),
+    ]
+
+    out: list[str] = [
+        "<!-- AUTO-GENERATED ROLE-SCOPED API INDEX — DO NOT EDIT MANUALLY. -->",
+        "<!-- Regenerate via `just audit sync-api`. Verified byte-for-byte in CI against `rustdoc` JSON. -->",
+        "",
+        "# Makos Public API Index (Role-Scoped Agent Reference)",
+        "",
+        "Read only the compiler-verified interface file(s) for your role instead of browsing",
+        "internal crate sources. Every header strips implementation bodies, enforces strict",
+        "type-closure and doc-hygiene invariants, and is verified byte-for-byte in CI via",
+        "`just audit api`.",
+        "",
+        "| Agent Role | Reference File | Crate / Features | Root Entrypoints | Modules (Items) | Lines | Surface Units |",
+        "|---|---|---|---|---|---:|---:|",
+    ]
+    for role, link, crate_feat, roots, mods, lines_s, units_s in rows:
+        out.append(f"| {role} | {link} | {crate_feat} | {roots} | {mods} | {lines_s} | {units_s} |")
+
+    out.extend(
+        [
+            "",
+            f"- **Production SDK surface (`makos`)**: `{sdk_total_units}` surface units across "
+            f"`model.rs` ({model_lines} lines), `policy.rs` ({policy_lines} lines), and "
+            f"`edge.rs` ({edge_lines} lines).",
+            f"- **Dev-only Testing surface (`makos-testing`)**: `{testing_total_units}` surface units across "
+            f"`sim.rs` ({sim_lines} lines), `cpu.rs` ({cpu_lines} lines), and "
+            f"`gpu.rs` ({gpu_lines} lines).",
+            "- **Surface unit definition**: `top_level_items + pub_methods_and_trait_fns + pub_struct_fields + enum_variants` "
+            "(monotonically locked in `makos/scripts/metrics_baseline.json`).",
+            "",
+        ]
+    )
+    return "\n".join(out)
 
 
 def generate_all(
@@ -1423,64 +2175,69 @@ def generate_all(
             sys.exit(1)
         docs[cname] = CrateDoc(cname, json.loads(jpath.read_text(encoding="utf-8")))
 
-    all_errors: list[str] = []
+    vericache_public_map, vericache_public_short_names = collect_vericache_public_exports(
+        docs["vericache"]
+    )
+    vericache_public_keys = set(vericache_public_map.keys())
 
+    all_errors: list[str] = []
+    outputs: dict[pathlib.Path, str] = {}
+
+    # 1. Production SDK facade (`makos`).
     sdk_renderer = HeaderRenderer(
         docs,
         facade_crate=SDK_CRATE_NAME,
         module_order=SDK_MODULE_ORDER,
         strict_closure=True,
         check_doc_hygiene=True,
-        banner_lines=[
-            "// AUTO-GENERATED PUBLIC INTERFACE HEADER for `makos` (`makos/sdk`) — DO NOT EDIT MANUALLY.",
-            "// Regenerate via `just audit sync-api`. Verified byte-for-byte in CI against `rustdoc` JSON.",
-            "//",
-            "// This file is a single-file interface reference (analogous to a C/C++ public header)",
-            "// listing every public module, struct field, enum variant, trait, key trait impl,",
-            "// constant, and function exposed by `makos`, with all implementation bodies stripped.",
-            "//",
-            "// Default features are 100% pure-CPU (`step`, `weights`, `model`, `policy`).",
-            "// Optional features: `cli` (`app`), `serve` (`serve`).",
-            "// For JSON/TOML wire schemas (`OpCandidate`, `OptRecipe`, `ProfileManifest`),",
-            "// see `makos/sdk/SCHEMAS.md`. For dev-only test harnesses, see `makos/testing/TESTING_API.rs`.",
-            "",
-        ],
+        check_undocumented=True,
+        forbid_engine_doc=True,
+        forbidden_crates=FORBIDDEN_CLOSURE_CRATES,
     )
-    sdk_content = sdk_renderer.render()
+    sdk_renderer.collect()
+    for rel, include_root, mod_names, banner in SDK_ROLE_FILES:
+        outputs[rel] = sdk_renderer.render_role_file(
+            include_root=include_root,
+            module_names=mod_names,
+            banner_lines=banner,
+        )
     all_errors.extend(sdk_renderer.closure_errors)
 
+    # 2. Wire schemas (`makos/sdk/api/schemas.md`).
     schemas_content, schema_errors = render_schemas_md(repo_root, docs)
+    outputs[SCHEMAS_DOC_REL] = schemas_content
     all_errors.extend(schema_errors)
 
+    # 3. Dev-only testing facade (`makos-testing`).
     testing_renderer = HeaderRenderer(
         docs,
         facade_crate=TESTING_CRATE_NAME,
         module_order=TESTING_MODULE_ORDER,
-        strict_closure=False,
-        check_doc_hygiene=False,
-        banner_lines=[
-            "// AUTO-GENERATED TESTING INTERFACE HEADER for `makos-testing` (`makos/testing`) — DO NOT EDIT MANUALLY.",
-            "// Regenerate via `just audit sync-api`. Verified byte-for-byte in CI against `rustdoc` JSON.",
-            "//",
-            "// Dev-only testing, verification, benchmarking, pure-CPU simulation, and whitebox GPU",
-            "// harness facade (`[dev-dependencies]` only). Complements `makos/sdk/PUBLIC_API.rs`.",
-            "//",
-            "// Default features are 100% pure-CPU (`pool`, `opt`, `verify`, `bench`, `sim`).",
-            "// Optional features: `gpu` (`gpu`, `whitebox`), `serve` (`serve`).",
-            "",
-        ],
+        strict_closure=True,
+        check_doc_hygiene=True,
+        check_undocumented=True,
+        forbid_engine_doc=False,
+        forbidden_crates=frozenset(),
+        cross_facade_keys=sdk_renderer.exported_keys | vericache_public_keys,
+        extra_doc_short_names=sdk_renderer.exported_short_names | vericache_public_short_names,
+        vericache_public_map=vericache_public_map,
     )
-    testing_content = testing_renderer.render()
+    testing_renderer.collect()
+    for rel, include_root, mod_names, banner in TESTING_ROLE_FILES:
+        outputs[rel] = testing_renderer.render_role_file(
+            include_root=include_root,
+            module_names=mod_names,
+            banner_lines=banner,
+        )
     all_errors.extend(testing_renderer.closure_errors)
 
-    return (
-        {
-            SDK_HEADER_REL: sdk_content,
-            SCHEMAS_DOC_REL: schemas_content,
-            TESTING_HEADER_REL: testing_content,
-        },
-        all_errors,
-    )
+    # 4. Template reachability BFS gate across both facades.
+    check_template_reachability(repo_root, sdk_renderer, testing_renderer, all_errors)
+
+    # 5. Role routing index (`makos/sdk/api/INDEX.md`).
+    outputs[API_INDEX_REL] = render_index_md(sdk_renderer, testing_renderer, outputs)
+
+    return outputs, all_errors
 
 
 def main(argv: list[str]) -> int:
@@ -1497,15 +2254,36 @@ def main(argv: list[str]) -> int:
     repo_root = pathlib.Path(argv[2]).resolve()
     outputs, errors = generate_all(repo_root)
 
+    makos_root = repo_root / "makos"
+    for legacy in FORBIDDEN_LEGACY_API_FILES:
+        if (makos_root / legacy).exists():
+            errors.append(
+                f"obsolete monolithic API file `makos/{legacy.as_posix()}` must be deleted "
+                "(replaced by role-scoped `makos/sdk/api/*` and `makos/testing/api/*`)"
+            )
+
     if errors:
         print("MAKOS PUBLIC API CLOSURE & HYGIENE CHECK FAILED:", file=sys.stderr)
         for err in sorted(set(errors)):
             print(f"  - {err}", file=sys.stderr)
         return 1
 
+    ordered_rels = (
+        API_INDEX_REL,
+        SDK_MODEL_REL,
+        SDK_POLICY_REL,
+        SDK_EDGE_REL,
+        SCHEMAS_DOC_REL,
+        TESTING_SIM_REL,
+        TESTING_CPU_REL,
+        TESTING_GPU_REL,
+    )
+
     if mode == "write":
-        for rel, content in outputs.items():
+        for rel in ordered_rels:
+            content = outputs[rel]
             path = repo_root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
             prev = path.read_text(encoding="utf-8") if path.exists() else None
             if prev != content:
                 path.write_text(content, encoding="utf-8")
@@ -1515,7 +2293,8 @@ def main(argv: list[str]) -> int:
         return 0
 
     failed = False
-    for rel, content in outputs.items():
+    for rel in ordered_rels:
+        content = outputs[rel]
         path = repo_root / rel
         if not path.is_file():
             print(
@@ -1546,9 +2325,12 @@ def main(argv: list[str]) -> int:
         return 1
 
     summary = ", ".join(
-        f"`{rel}` ({len(content.splitlines())} lines)" for rel, content in outputs.items()
+        f"`{rel}` ({len(outputs[rel].splitlines())} lines)" for rel in ordered_rels
     )
-    print(f"public API & schema headers OK: {summary} — zero internal leaks or doc hygiene errors")
+    print(
+        f"public API & schema headers OK: {summary} — "
+        "zero internal leaks, doc hygiene errors, undocumented items, or unreachable exports"
+    )
     return 0
 
 
