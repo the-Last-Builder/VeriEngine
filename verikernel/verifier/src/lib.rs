@@ -1,12 +1,13 @@
-//! Pure-CPU canonical `sm_120`/`sm_120a` PTX verification library.
+//! Pure-CPU canonical Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120`/`sm_120a`) PTX
+//! verification library.
 //!
 //! Modules:
-//! - [`hw_numerics`]: Hardware-accurate `sm_120`/`sm_120a` dyadic arithmetic, floating-point
+//! - [`hw_numerics`]: Hardware-accurate Hopper and Blackwell dyadic arithmetic, floating-point
 //!   formats, BFMA error bounds, SFU accuracy envelopes, and bit-exact codecs.
 //! - [`ptx`]: Canonical PTX parser, pretty-printer, reducible-CFG & affine lifter to `verikernel-core`.
 //! - [`spec`]: Immutable compositional-DAG `OpSpec`, optimizer-owned `LaunchBinding`, and pure
 //!   `f64` mathematical reference evaluator.
-//! - [`sim`]: Bit-accurate `sm_120a` CTA/Cluster reference simulator calibrated against real Blackwell
+//! - [`sim`]: Bit-accurate Hopper/Blackwell CTA/Cluster reference simulator calibrated against real
 //!   silicon.
 //! - [`smt`]: Zero-FFI dual-SMT (`Z3 ∧ CVC5`) incremental `QF_LIA` / ground `QF_UFNRA` engine.
 //! - [`verify`]: End-to-end verification pipeline producing structured domain verdicts and concrete

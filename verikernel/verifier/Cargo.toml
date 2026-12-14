@@ -2,7 +2,7 @@
 name = "verikernel"
 version.workspace = true
 edition.workspace = true
-description = "Pure-CPU canonical sm_120a PTX parser, declarative OpSpec, silicon-calibrated simulator, and dual-SMT verifier."
+description = "Pure-CPU canonical Hopper (sm_90/sm_90a) and Blackwell (sm_120/sm_120a) PTX parser, declarative OpSpec, silicon-calibrated simulator, and dual-SMT verifier."
 
 [lib]
 name = "verikernel"

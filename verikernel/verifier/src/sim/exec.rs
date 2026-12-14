@@ -568,7 +568,7 @@ fn simulate_grid_core(
     let mut extern_decl: Option<(String, u32)> = None;
     for sm in &entry.shared {
         if sm.is_extern {
-            extern_decl = Some((sm.name.clone(), sm.align.max(128)));
+            extern_decl = Some((sm.name.clone(), sm.align.max(16)));
             continue;
         }
         let align = sm.align.max(1);
@@ -580,7 +580,7 @@ fn simulate_grid_core(
         smem_cursor = smem_cursor.saturating_add(bytes);
         smem_regions.push((start, smem_cursor as usize, sm.name.clone()));
     }
-    let dyn_align = extern_decl.as_ref().map_or(128, |(_, a)| *a);
+    let dyn_align = extern_decl.as_ref().map_or(16, |(_, a)| *a);
     let dyn_smem_base = (smem_cursor.saturating_add(dyn_align - 1)) & !(dyn_align - 1);
     let smem_alloc_bytes = cfg.smem_bytes.max(dyn_smem_base as usize + 4096);
     if let Some((ext_name, _)) = extern_decl {

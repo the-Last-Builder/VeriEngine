@@ -2,7 +2,7 @@
 name = "verikernel-dsl"
 version.workspace = true
 edition.workspace = true
-description = "Zero-dependency pure-std sm_120a canonical PTX authoring eDSL (strictly isolated from verifier and core)."
+description = "Zero-dependency pure-std Hopper (sm_90/sm_90a) and Blackwell (sm_120a) canonical PTX authoring eDSL (strictly isolated from verifier and core)."
 
 [lib]
 name = "verikernel_dsl"

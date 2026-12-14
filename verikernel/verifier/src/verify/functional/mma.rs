@@ -1,8 +1,10 @@
-//! Coordinate-exact `sm_120`/`sm_120a` `mma.sync.aligned` and `ldmatrix` symbolic lifting
-//! onto pure [`TensorExpr`] and [`IdxExpr`] for BF16, FP16, NVFP4 (`ue4m3`), and MXFP8 (`ue8m0`).
+//! Coordinate-exact Hopper (`sm_90a` `wgmma.mma_async`) and Blackwell (`sm_120`/`sm_120a`
+//! `mma.sync.aligned` + `ldmatrix`) symbolic lifting onto pure [`TensorExpr`] and [`IdxExpr`]
+//! for BF16, FP16, FP8 (`e4m3`/`e5m2`), NVFP4 (`ue4m3`), and MXFP8 (`ue8m0`).
 
 use super::expr::{
     ExprReduceKind, IdxExpr, IdxGuard, ScalarConst, TensorExpr, expr_add, expr_mul, idx_atomic_var,
+    swizzle_row_matches_div, tma_swizzle_row_matches,
 };
 use crate::ptx::VarTable;
 use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst, WgmmaDescriptor};
@@ -20,6 +22,7 @@ use verikernel_core::ir::{CmpOp, MmaKind, SwizzleKind, WgmmaInputKind};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SmemTile2D {
     pub(super) buf: String,
+    pub(super) leading_coords: Vec<IdxExpr>,
     pub(super) row_origin: IdxExpr,
     pub(super) col_origin: IdxExpr,
     pub(super) smem_base: IdxExpr,
@@ -27,6 +30,11 @@ pub(super) struct SmemTile2D {
     pub(super) elem_bytes: u32,
     pub(super) swizzle: SwizzleKind,
     pub(super) swizzle_row_bytes: Option<u32>,
+    /// Verified divisor `D` such that `swizzle_row ≡ floor((off - smem_base) / D) (mod 1 << B)`
+    /// for 2D stride tiles (`Some(128)` for `Swizzle<B, 4, 3>`, `Some(stride)` for `Swizzle<B, 4, B>`).
+    pub(super) swizzle_div_bytes: Option<i64>,
+    /// Normalized writer `swizzle_row` for legacy single-warp 16x16 half-tile staging.
+    pub(super) half_tile_swizzle_row: Option<IdxExpr>,
     /// Optional row upper bound `row < ub` from 4-operand `cp.async` zero-fill predication.
     pub(super) row_bound_lt: Option<IdxExpr>,
     /// Optional col upper bound `col < ub` from 4-operand `cp.async` zero-fill predication.
@@ -48,6 +56,7 @@ impl SmemTile2D {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LdmatrixFrag8x8 {
     pub(super) buf: String,
+    pub(super) leading_coords: Vec<IdxExpr>,
     pub(super) row_base: IdxExpr,
     pub(super) col_base: IdxExpr,
     pub(super) transposed: bool,
@@ -137,6 +146,7 @@ fn extract_coord_upper_bound(
 pub(super) fn try_lift_cp_async_tile(
     cp: &CpAsyncSiteMeta,
     off_idx: &IdxExpr,
+    dst_sw_row: Option<&IdxExpr>,
     src_row_idx: &IdxExpr,
     src_col_idx: &IdxExpr,
     src_guards: &[IdxGuard],
@@ -159,17 +169,22 @@ pub(super) fn try_lift_cp_async_tile(
     let row_bound_lt = extract_coord_upper_bound(src_guards, &src_row_n, vars);
     let col_bound_lt = extract_coord_upper_bound(src_guards, &src_col_n, vars);
 
+    let half_sw_row = dst_sw_row.map(|r| r.normalize_atomic(vars));
     // 1. Legacy single-warp 16x16 half-tile (`laneid < 16` / `laneid >= 16`).
     if cp.dst_width_bytes == 16
         && cp.width_elems == 8
         && let Some(lane_norm) = idx_atomic_var(vars, "laneid")
         && let Some(half) = known_cmps.iter().find_map(|c| is_lane_lt_16_cmp(c, vars))
     {
+        if sw != SwizzleKind::Linear && half_sw_row.is_none() {
+            return None;
+        }
         if half {
             let m_base = src_row_n.sub(&lane_norm);
             if m_base.is_cta_uniform(vars) && src_col_n.is_cta_uniform(vars) {
                 return Some(SmemTile2D {
                     buf: cp.src_buf_name.clone(),
+                    leading_coords: Vec::new(),
                     row_origin: m_base,
                     col_origin: src_col_n,
                     smem_base: IdxExpr::zero(),
@@ -177,6 +192,8 @@ pub(super) fn try_lift_cp_async_tile(
                     elem_bytes,
                     swizzle: sw,
                     swizzle_row_bytes: sw_rb,
+                    swizzle_div_bytes: None,
+                    half_tile_swizzle_row: half_sw_row,
                     row_bound_lt,
                     col_bound_lt,
                     half_tile_dst_offset: Some(off_idx.clone()),
@@ -190,6 +207,7 @@ pub(super) fn try_lift_cp_async_tile(
             if m_base.is_cta_uniform(vars) && k_base.is_cta_uniform(vars) {
                 return Some(SmemTile2D {
                     buf: cp.src_buf_name.clone(),
+                    leading_coords: Vec::new(),
                     row_origin: m_base,
                     col_origin: k_base,
                     smem_base: IdxExpr::zero(),
@@ -197,6 +215,8 @@ pub(super) fn try_lift_cp_async_tile(
                     elem_bytes,
                     swizzle: sw,
                     swizzle_row_bytes: sw_rb,
+                    swizzle_div_bytes: None,
+                    half_tile_swizzle_row: half_sw_row,
                     row_bound_lt,
                     col_bound_lt,
                     half_tile_dst_offset: Some(off_idx.clone()),
@@ -225,8 +245,18 @@ pub(super) fn try_lift_cp_async_tile(
     if stride <= 0 || rem != dr.scale(stride) {
         return None;
     }
+    let swizzle_div_bytes = if sw == SwizzleKind::Linear {
+        None
+    } else if swizzle_row_matches_div(sw, &d_off, 128, dst_sw_row, vars) {
+        Some(128)
+    } else if swizzle_row_matches_div(sw, &d_off, stride, dst_sw_row, vars) {
+        Some(stride)
+    } else {
+        return None;
+    };
     Some(SmemTile2D {
         buf: cp.src_buf_name.clone(),
+        leading_coords: Vec::new(),
         row_origin,
         col_origin,
         smem_base,
@@ -234,6 +264,8 @@ pub(super) fn try_lift_cp_async_tile(
         elem_bytes,
         swizzle: sw,
         swizzle_row_bytes: sw_rb,
+        swizzle_div_bytes,
+        half_tile_swizzle_row: None,
         row_bound_lt,
         col_bound_lt,
         half_tile_dst_offset: None,
@@ -248,6 +280,7 @@ pub(super) fn try_lift_st_shared_v4_tile(
     items: &[Operand],
     sm: &SharedSiteMeta,
     off_idx: &IdxExpr,
+    sw_row: Option<&IdxExpr>,
     vars: &VarTable,
     spec: &OpSpec,
     eval_op: impl Fn(&Operand) -> MmaOperandView,
@@ -321,8 +354,13 @@ pub(super) fn try_lift_st_shared_v4_tile(
         .unwrap_or(2);
     let sw = sm.swizzle.map(|(k, _, _)| k).unwrap_or(SwizzleKind::Linear);
     let sw_rb = sm.swizzle.map(|(_, _, rb)| rb);
+    let half_sw_row = sw_row.map(|r| r.normalize_atomic(vars));
+    if sw != SwizzleKind::Linear && half_sw_row.is_none() {
+        return None;
+    }
     Some(SmemTile2D {
         buf,
+        leading_coords: Vec::new(),
         row_origin: m_base,
         col_origin: k_base,
         smem_base: IdxExpr::zero(),
@@ -330,6 +368,8 @@ pub(super) fn try_lift_st_shared_v4_tile(
         elem_bytes,
         swizzle: sw,
         swizzle_row_bytes: sw_rb,
+        swizzle_div_bytes: None,
+        half_tile_swizzle_row: half_sw_row,
         row_bound_lt: None,
         col_bound_lt: None,
         half_tile_dst_offset: Some(off_idx.clone()),
@@ -346,6 +386,7 @@ pub(super) fn eval_ldmatrix(
     sm: &SharedSiteMeta,
     read_off: &IdxExpr,
     read_sw: SwizzleKind,
+    read_sw_row: Option<&IdxExpr>,
     vars: &VarTable,
 ) -> Option<Vec<LdmatrixFrag8x8>> {
     let is_x4 = inst.has_modifier("x4");
@@ -357,20 +398,29 @@ pub(super) fn eval_ldmatrix(
 
     match source {
         LdmatrixSource::SmemTile2D(tile) => {
-            if !tile.synced || !tile.is_complete() || tile.elem_bytes != 2 {
+            if !tile.synced
+                || !tile.is_complete()
+                || !matches!(tile.elem_bytes, 1 | 2)
+                || (is_trans && tile.elem_bytes != 2)
+            {
                 return None;
             }
             // Legacy single-warp 16x16 half-tile mode.
             if let Some(ref leg_off) = tile.half_tile_dst_offset {
                 let read_sw_rb = sm.swizzle.map(|(_, _, rb)| rb);
+                let sw_row_ok = read_sw == SwizzleKind::Linear
+                    || read_sw_row.map(|r| r.normalize_atomic(vars)) == tile.half_tile_swizzle_row;
                 if is_x4
                     && !is_trans
+                    && tile.elem_bytes == 2
                     && *read_off == *leg_off
                     && read_sw == tile.swizzle
                     && read_sw_rb == tile.swizzle_row_bytes
+                    && sw_row_ok
                 {
                     let mk = |dr: i64, dc: i64| LdmatrixFrag8x8 {
                         buf: tile.buf.clone(),
+                        leading_coords: tile.leading_coords.clone(),
                         row_base: tile.row_origin.add(&IdxExpr::constant(dr)),
                         col_base: tile.col_origin.add(&IdxExpr::constant(dc)),
                         transposed: false,
@@ -384,12 +434,27 @@ pub(super) fn eval_ldmatrix(
             if read_sw != tile.swizzle || tile.smem_row_stride_bytes <= 0 {
                 return None;
             }
+            if read_sw != SwizzleKind::Linear
+                && !tile.swizzle_div_bytes.is_some_and(|div| {
+                    swizzle_row_matches_div(
+                        read_sw,
+                        &read_off.sub(&tile.smem_base),
+                        div,
+                        read_sw_row,
+                        vars,
+                    )
+                })
+            {
+                return None;
+            }
             eval_ldmatrix_2d_stride(
                 &tile.buf,
+                &tile.leading_coords,
                 &tile.row_origin,
                 &tile.col_origin,
                 &tile.smem_base,
                 tile.smem_row_stride_bytes,
+                tile.elem_bytes,
                 &tile.row_bound_lt,
                 &tile.col_bound_lt,
                 read_off,
@@ -409,31 +474,55 @@ pub(super) fn eval_ldmatrix(
         } => {
             if !synced
                 || read_sw != swizzle
-                || elem_bytes != 2
-                || coords.len() != 2
-                || box_dims.len() != 2
+                || !tma_swizzle_row_matches(swizzle, read_off, smem_base, read_sw_row, vars)
+                || !matches!(elem_bytes, 1 | 2)
+                || (is_trans && elem_bytes != 2)
+                || coords.len() < 2
+                || box_dims.len() != coords.len()
+                || !box_dims[2..].iter().all(|&d| d == 1)
             {
                 return None;
             }
             let box_c = i64::from(box_dims[0]);
             let box_r = i64::from(box_dims[1]);
-            if box_c < 8 || box_r < 8 {
+            let row_bytes = box_c.checked_mul(i64::from(elem_bytes))?;
+            if row_bytes < 16 || box_r < 8 {
                 return None;
             }
             let k0 = coords[0].normalize_atomic(vars);
             let m0 = coords[1].normalize_atomic(vars);
-            if !m0.is_cta_uniform(vars) || !k0.is_cta_uniform(vars) {
+            let leading_coords: Vec<IdxExpr> = coords[2..]
+                .iter()
+                .rev()
+                .map(|c| c.normalize_atomic(vars))
+                .collect();
+            if !m0.is_cta_uniform(vars)
+                || !k0.is_cta_uniform(vars)
+                || !leading_coords.iter().all(|c| c.is_cta_uniform(vars))
+            {
                 return None;
             }
-            let row_bytes = box_c.checked_mul(2)?;
             if let Some(frags) = eval_ldmatrix_2d_stride(
-                buf, &m0, &k0, smem_base, row_bytes, &None, &None, read_off, is_x4, is_trans, vars,
+                buf,
+                &leading_coords,
+                &m0,
+                &k0,
+                smem_base,
+                row_bytes,
+                elem_bytes,
+                &None,
+                &None,
+                read_off,
+                is_x4,
+                is_trans,
+                vars,
             ) {
                 return Some(frags);
             }
             // Fallback packed 16B-per-lane half-tile layout (`laneid * 16`, e.g. `box_dims = [8, 32]` or `[16, 16]`).
             if is_x4
                 && !is_trans
+                && elem_bytes == 2
                 && box_c * box_r == 256
                 && let Some(lane_norm) = idx_atomic_var(vars, "laneid")
             {
@@ -443,6 +532,7 @@ pub(super) fn eval_ldmatrix(
                 if rel_bytes.sub(&lane_norm.scale(16)).as_const() == Some(0) {
                     let mk = |dr: i64, dc: i64| LdmatrixFrag8x8 {
                         buf: buf.to_string(),
+                        leading_coords: leading_coords.clone(),
                         row_base: m0.add(&IdxExpr::constant(dr)),
                         col_base: k0.add(&IdxExpr::constant(dc)),
                         transposed: false,
@@ -460,10 +550,12 @@ pub(super) fn eval_ldmatrix(
 #[allow(clippy::too_many_arguments)]
 fn eval_ldmatrix_2d_stride(
     buf: &str,
+    leading_coords: &[IdxExpr],
     row_origin: &IdxExpr,
     col_origin: &IdxExpr,
     smem_base: &IdxExpr,
     stride: i64,
+    elem_bytes: u32,
     row_bound_lt: &Option<IdxExpr>,
     col_bound_lt: &Option<IdxExpr>,
     read_off: &IdxExpr,
@@ -471,6 +563,8 @@ fn eval_ldmatrix_2d_stride(
     is_trans: bool,
     vars: &VarTable,
 ) -> Option<Vec<LdmatrixFrag8x8>> {
+    let eb = i64::from(elem_bytes);
+    let dc_step = 16 / eb;
     let b4 = idx_atomic_var(vars, "lane_bit4")?;
     let b3 = idx_atomic_var(vars, "lane_bit3")?;
     let b2 = idx_atomic_var(vars, "lane_bit2")?;
@@ -504,7 +598,7 @@ fn eval_ldmatrix_2d_stride(
             if r_sub.scale(stride).add(&c_sub_bytes) != base_rel {
                 return None;
             }
-            let c_sub = c_sub_bytes.div_exact(2)?;
+            let c_sub = c_sub_bytes.div_exact(eb)?;
             let r0 = row_origin.add(&r_sub);
             let c0 = col_origin.add(&c_sub);
             Some(
@@ -512,6 +606,7 @@ fn eval_ldmatrix_2d_stride(
                     .iter()
                     .map(|&(dr, dc)| LdmatrixFrag8x8 {
                         buf: buf.to_string(),
+                        leading_coords: leading_coords.to_vec(),
                         row_base: r0.add(&IdxExpr::constant(dr)),
                         col_base: c0.add(&IdxExpr::constant(dc)),
                         transposed: is_trans,
@@ -523,29 +618,31 @@ fn eval_ldmatrix_2d_stride(
         };
 
     if is_x4 {
-        // Layout 1 (col-major of 8x8 blocks): `(0,0), (8,0), (0,8), (8,8)`.
-        // Lanes 0..16 -> row `r + (lane & 15)`, col `c + 0`; lanes 16..32 -> row `r + (lane & 15)`, col `c + 8`.
+        // Layout 1 (col-major of 8x16B blocks): `(0,0), (8,0), (0,dc_step), (8,dc_step)`.
+        // Lanes 0..16 -> row `r + (lane & 15)`, col `c + 0`; lanes 16..32 -> row `r + (lane & 15)`, col `c + dc_step`.
         let pat1 = lane_low16.scale(stride).add(&b4.scale(16));
-        if let Some(frags) = try_match_pattern(&pat1, &[(0, 0), (8, 0), (0, 8), (8, 8)]) {
+        if let Some(frags) = try_match_pattern(&pat1, &[(0, 0), (8, 0), (0, dc_step), (8, dc_step)])
+        {
             return Some(frags);
         }
-        // Layout 2 (row-major of 8x8 blocks): `(0,0), (0,8), (8,0), (8,8)`.
-        // Lanes 0..8 -> (0,0), 8..16 -> (0,8), 16..24 -> (8,0), 24..32 -> (8,8).
+        // Layout 2 (row-major of 8x16B blocks): `(0,0), (0,dc_step), (8,0), (8,dc_step)`.
+        // Lanes 0..8 -> (0,0), 8..16 -> (0,dc_step), 16..24 -> (8,0), 24..32 -> (8,dc_step).
         let lane_r2 = b4.scale(8).add(&lane_low8);
         let pat2 = lane_r2.scale(stride).add(&b3.scale(16));
-        if let Some(frags) = try_match_pattern(&pat2, &[(0, 0), (0, 8), (8, 0), (8, 8)]) {
+        if let Some(frags) = try_match_pattern(&pat2, &[(0, 0), (0, dc_step), (8, 0), (8, dc_step)])
+        {
             return Some(frags);
         }
         None
     } else {
         // `m8n8.x2`:
-        // Pattern X2-Horizontal (8x16, e.g. B[N, K] non-transposed):
-        // lanes 0..8 -> (0, 0), lanes 8..16 -> (0, 8) (wrapped or masked modulo 16).
+        // Pattern X2-Horizontal (8x32B, e.g. B[N, K] non-transposed):
+        // lanes 0..8 -> (0, 0), lanes 8..16 -> (0, dc_step) (wrapped or masked modulo 16).
         let pat_h = lane_low8.scale(stride).add(&b3.scale(16));
-        if let Some(frags) = try_match_pattern(&pat_h, &[(0, 0), (0, 8)]) {
+        if let Some(frags) = try_match_pattern(&pat_h, &[(0, 0), (0, dc_step)]) {
             return Some(frags);
         }
-        // Pattern X2-Vertical (16x8, e.g. B[K, N] `.trans` or V[seq, D] `.trans`):
+        // Pattern X2-Vertical (16x16B, e.g. B[K, N] `.trans` or V[seq, D] `.trans`):
         // lanes 0..16 -> (0..16, 0).
         let pat_v = lane_low16.scale(stride);
         if let Some(frags) = try_match_pattern(&pat_v, &[(0, 0), (8, 0)]) {
@@ -568,6 +665,7 @@ fn is_zero_zero_scale_selector(op: Option<&Operand>) -> bool {
 #[derive(Clone, Debug)]
 struct VerifiedMmaSide {
     buf: String,
+    leading_coords: Vec<IdxExpr>,
     origin: IdxExpr,
     k_base_units: IdxExpr,
     transposed: bool,
@@ -578,7 +676,6 @@ struct VerifiedMmaSide {
 #[allow(clippy::too_many_arguments)]
 fn verify_mma_a_side(
     a_views: &[MmaOperandView],
-    quant_fmt: Option<BlockQuantFormat>,
     gid: &IdxExpr,
     tid4: &IdxExpr,
     col_stride_tid4: i64,
@@ -586,18 +683,17 @@ fn verify_mma_a_side(
     k_tile_units: i64,
     vars: &VarTable,
 ) -> Result<VerifiedMmaSide, String> {
-    if quant_fmt.is_none()
-        && let Some(f0) = &a_views[0].ldmatrix_frag
-    {
+    if let Some(f0) = &a_views[0].ldmatrix_frag {
         if f0.transposed {
             return Err("mma A ldmatrix fragment must not be transposed".to_string());
         }
-        let expected_offs = [(0i64, 0i64), (8, 0), (0, 8), (8, 8)];
+        let expected_offs = [(0i64, 0i64), (8, 0), (0, col_half_step), (8, col_half_step)];
         for (idx, (v, &(dr, dc))) in a_views.iter().zip(&expected_offs).enumerate() {
             let Some(f) = &v.ldmatrix_frag else {
                 return Err(format!("mma A[{idx}] missing ldmatrix fragment"));
             };
             if f.buf != f0.buf
+                || f.leading_coords != f0.leading_coords
                 || f.transposed
                 || f.row_bound_lt != f0.row_bound_lt
                 || f.col_bound_lt != f0.col_bound_lt
@@ -619,6 +715,7 @@ fn verify_mma_a_side(
         }
         return Ok(VerifiedMmaSide {
             buf: f0.buf.clone(),
+            leading_coords: f0.leading_coords.clone(),
             origin: f0.row_base.normalize_atomic(vars),
             k_base_units: f0.col_base.normalize_atomic(vars),
             transposed: false,
@@ -635,11 +732,16 @@ fn verify_mma_a_side(
     else {
         return Err("mma A[0] must be a 4-byte global load or ldmatrix fragment".to_string());
     };
-    if a_views[0].width_bytes != Some(4) || c0_vec.len() != 2 {
-        return Err("mma A[0] must be a 4-byte 2D global load".to_string());
+    if a_views[0].width_bytes != Some(4) || c0_vec.len() < 2 {
+        return Err("mma A[0] must be a 4-byte >=2D global load".to_string());
     }
-    let m_base = c0_vec[0].normalize_atomic(vars).sub(gid);
-    let k_base = c0_vec[1]
+    let lead_len = c0_vec.len() - 2;
+    let leading_coords: Vec<IdxExpr> = c0_vec[..lead_len]
+        .iter()
+        .map(|c| c.normalize_atomic(vars))
+        .collect();
+    let m_base = c0_vec[lead_len].normalize_atomic(vars).sub(gid);
+    let k_base = c0_vec[lead_len + 1]
         .normalize_atomic(vars)
         .sub(&tid4.scale(col_stride_tid4));
     if let Some(kc) = k_base.as_const()
@@ -671,9 +773,13 @@ fn verify_mma_a_side(
             TensorExpr::Load { buf: b, coords }
                 if v.width_bytes == Some(4)
                     && b == buf
-                    && coords.len() == 2
-                    && coords[0].normalize_atomic(vars) == *er
-                    && coords[1].normalize_atomic(vars) == *ec => {}
+                    && coords.len() == lead_len + 2
+                    && coords[..lead_len]
+                        .iter()
+                        .zip(&leading_coords)
+                        .all(|(c, lc)| c.normalize_atomic(vars) == *lc)
+                    && coords[lead_len].normalize_atomic(vars) == *er
+                    && coords[lead_len + 1].normalize_atomic(vars) == *ec => {}
             _ => {
                 return Err(format!("mma A[{idx}] coordinate/buffer/width mismatch"));
             }
@@ -681,6 +787,7 @@ fn verify_mma_a_side(
     }
     Ok(VerifiedMmaSide {
         buf: buf.clone(),
+        leading_coords,
         origin: m_base,
         k_base_units: k_base,
         transposed: false,
@@ -692,7 +799,6 @@ fn verify_mma_a_side(
 #[allow(clippy::too_many_arguments)]
 fn verify_mma_b_side(
     b_views: &[MmaOperandView],
-    quant_fmt: Option<BlockQuantFormat>,
     expected_k_base: &IdxExpr,
     gid: &IdxExpr,
     tid4: &IdxExpr,
@@ -700,10 +806,9 @@ fn verify_mma_b_side(
     col_half_step: i64,
     vars: &VarTable,
 ) -> Result<VerifiedMmaSide, String> {
-    if quant_fmt.is_none()
-        && let (Some(f0), Some(f1)) = (&b_views[0].ldmatrix_frag, &b_views[1].ldmatrix_frag)
-    {
+    if let (Some(f0), Some(f1)) = (&b_views[0].ldmatrix_frag, &b_views[1].ldmatrix_frag) {
         if f0.buf != f1.buf
+            || f0.leading_coords != f1.leading_coords
             || f0.transposed != f1.transposed
             || f0.row_bound_lt != f1.row_bound_lt
             || f0.col_bound_lt != f1.col_bound_lt
@@ -711,18 +816,19 @@ fn verify_mma_b_side(
             return Err("mma B ldmatrix fragment pair mismatch".to_string());
         }
         if !f0.transposed {
-            // Non-transposed `B[N, K]`: `f0 = (n_base, k_base)`, `f1 = (n_base, k_base + 8)`.
+            // Non-transposed `B[..., N, K]`: `f0 = (n_base, k_base)`, `f1 = (n_base, k_base + col_half_step)`.
             let n_base = f0.row_base.normalize_atomic(vars);
             let k0 = f0.col_base.normalize_atomic(vars);
             let k1 = f1.col_base.normalize_atomic(vars);
             if k0 != *expected_k_base
                 || f1.row_base.normalize_atomic(vars) != n_base
-                || k1 != k0.add(&IdxExpr::constant(8))
+                || k1 != k0.add(&IdxExpr::constant(col_half_step))
             {
                 return Err("mma B ldmatrix non-transposed coordinates disagree with A".to_string());
             }
             return Ok(VerifiedMmaSide {
                 buf: f0.buf.clone(),
+                leading_coords: f0.leading_coords.clone(),
                 origin: n_base,
                 k_base_units: k0,
                 transposed: false,
@@ -730,18 +836,19 @@ fn verify_mma_b_side(
                 col_bound_lt: f0.col_bound_lt.clone(),
             });
         } else {
-            // Transposed `B[K, N]`: `f0 = (k_base, n_base)`, `f1 = (k_base + 8, n_base)`.
+            // Transposed `B[..., K, N]`: `f0 = (k_base, n_base)`, `f1 = (k_base + col_half_step, n_base)`.
             let k0 = f0.row_base.normalize_atomic(vars);
             let n_base = f0.col_base.normalize_atomic(vars);
             let k1 = f1.row_base.normalize_atomic(vars);
             if k0 != *expected_k_base
                 || f1.col_base.normalize_atomic(vars) != n_base
-                || k1 != k0.add(&IdxExpr::constant(8))
+                || k1 != k0.add(&IdxExpr::constant(col_half_step))
             {
                 return Err("mma B ldmatrix transposed coordinates disagree with A".to_string());
             }
             return Ok(VerifiedMmaSide {
                 buf: f0.buf.clone(),
+                leading_coords: f0.leading_coords.clone(),
                 origin: n_base,
                 k_base_units: k0,
                 transposed: true,
@@ -758,10 +865,15 @@ fn verify_mma_b_side(
     else {
         return Err("mma B[0] must be a 4-byte global load or ldmatrix fragment".to_string());
     };
-    if b_views[0].width_bytes != Some(4) || bc0_vec.len() != 2 {
-        return Err("mma B[0] must be a 4-byte 2D global load".to_string());
+    if b_views[0].width_bytes != Some(4) || bc0_vec.len() < 2 {
+        return Err("mma B[0] must be a 4-byte >=2D global load".to_string());
     }
-    let n_base = bc0_vec[0].normalize_atomic(vars).sub(gid);
+    let lead_len = bc0_vec.len() - 2;
+    let leading_coords: Vec<IdxExpr> = bc0_vec[..lead_len]
+        .iter()
+        .map(|c| c.normalize_atomic(vars))
+        .collect();
+    let n_base = bc0_vec[lead_len].normalize_atomic(vars).sub(gid);
     let expected_b = [
         (
             n_base.add(gid),
@@ -779,9 +891,13 @@ fn verify_mma_b_side(
             TensorExpr::Load { buf: b, coords }
                 if v.width_bytes == Some(4)
                     && b == b_buf
-                    && coords.len() == 2
-                    && coords[0].normalize_atomic(vars) == *er
-                    && coords[1].normalize_atomic(vars) == *ec => {}
+                    && coords.len() == lead_len + 2
+                    && coords[..lead_len]
+                        .iter()
+                        .zip(&leading_coords)
+                        .all(|(c, lc)| c.normalize_atomic(vars) == *lc)
+                    && coords[lead_len].normalize_atomic(vars) == *er
+                    && coords[lead_len + 1].normalize_atomic(vars) == *ec => {}
             _ => {
                 return Err(format!("mma B[{idx}] coordinate/buffer/width mismatch"));
             }
@@ -789,6 +905,7 @@ fn verify_mma_b_side(
     }
     Ok(VerifiedMmaSide {
         buf: b_buf.clone(),
+        leading_coords,
         origin: n_base,
         k_base_units: expected_k_base.clone(),
         transposed: false,
@@ -879,7 +996,6 @@ pub(super) fn eval_mma(
     let a_views: Vec<MmaOperandView> = a_items.iter().map(&eval_op).collect();
     let a_side = verify_mma_a_side(
         &a_views,
-        quant_fmt,
         &gid,
         &tid4,
         col_stride_tid4,
@@ -898,7 +1014,6 @@ pub(super) fn eval_mma(
     let b_views: Vec<MmaOperandView> = b_items.iter().map(&eval_op).collect();
     let b_side = verify_mma_b_side(
         &b_views,
-        quant_fmt,
         &a_side.k_base_units,
         &gid,
         &tid4,
@@ -954,11 +1069,16 @@ pub(super) fn eval_mma(
         else {
             return Err("block-scaled mma sfa must be a global load".to_string());
         };
+        let a_lead = a_side.leading_coords.len();
         if sfa_v.width_bytes != Some(exp_scale_w)
-            || sfa_c.len() != 2
+            || sfa_c.len() != a_lead + 2
             || spec_buf_dtype(sfa_buf, spec) != Some(exp_scale_dt)
-            || sfa_c[0].normalize_atomic(vars) != exp_sfa_row
-            || sfa_c[1].normalize_atomic(vars) != exp_scale_col
+            || !sfa_c[..a_lead]
+                .iter()
+                .zip(&a_side.leading_coords)
+                .all(|(c, lc)| c.normalize_atomic(vars) == *lc)
+            || sfa_c[a_lead].normalize_atomic(vars) != exp_sfa_row
+            || sfa_c[a_lead + 1].normalize_atomic(vars) != exp_scale_col
         {
             return Err("block-scaled mma sfa coordinate/dtype/width mismatch".to_string());
         }
@@ -969,11 +1089,16 @@ pub(super) fn eval_mma(
         else {
             return Err("block-scaled mma sfb must be a global load".to_string());
         };
+        let b_lead = b_side.leading_coords.len();
         if sfb_v.width_bytes != Some(exp_scale_w)
-            || sfb_c.len() != 2
+            || sfb_c.len() != b_lead + 2
             || spec_buf_dtype(sfb_buf, spec) != Some(exp_scale_dt)
-            || sfb_c[0].normalize_atomic(vars) != exp_sfb_row
-            || sfb_c[1].normalize_atomic(vars) != exp_scale_col
+            || !sfb_c[..b_lead]
+                .iter()
+                .zip(&b_side.leading_coords)
+                .all(|(c, lc)| c.normalize_atomic(vars) == *lc)
+            || sfb_c[b_lead].normalize_atomic(vars) != exp_sfb_row
+            || sfb_c[b_lead + 1].normalize_atomic(vars) != exp_scale_col
         {
             return Err("block-scaled mma sfb coordinate/dtype/width mismatch".to_string());
         }
@@ -1037,28 +1162,43 @@ pub(super) fn eval_mma(
         let (a_elem, b_elem) = if let Some((ref sfa_buf, ref sfb_buf, fmt, group_size)) = scale_bufs
         {
             let k_scale = k_var.floor_div(group_size);
+            let mut a_code_coords = a_side.leading_coords.clone();
+            a_code_coords.push(r_slot.clone());
+            a_code_coords.push(k_var.clone());
+            let mut a_scale_coords = a_side.leading_coords.clone();
+            a_scale_coords.push(r_slot.clone());
+            a_scale_coords.push(k_scale.clone());
+            let mut b_code_coords = b_side.leading_coords.clone();
+            b_code_coords.push(c_slot.clone());
+            b_code_coords.push(k_var.clone());
+            let mut b_scale_coords = b_side.leading_coords.clone();
+            b_scale_coords.push(c_slot.clone());
+            b_scale_coords.push(k_scale);
             (
                 TensorExpr::DequantElem {
                     format: fmt,
                     codes_buf: a_side.buf.clone(),
-                    code_coords: vec![r_slot.clone(), k_var.clone()],
+                    code_coords: a_code_coords,
                     scales_buf: sfa_buf.clone(),
-                    scale_coords: vec![r_slot.clone(), k_scale.clone()],
+                    scale_coords: a_scale_coords,
                     tensor_scale: None,
                 },
                 TensorExpr::DequantElem {
                     format: fmt,
                     codes_buf: b_side.buf.clone(),
-                    code_coords: vec![c_slot.clone(), k_var.clone()],
+                    code_coords: b_code_coords,
                     scales_buf: sfb_buf.clone(),
-                    scale_coords: vec![c_slot.clone(), k_scale],
+                    scale_coords: b_scale_coords,
                     tensor_scale: None,
                 },
             )
         } else {
+            let mut a_coords = a_side.leading_coords.clone();
+            a_coords.push(r_slot.clone());
+            a_coords.push(k_var.clone());
             let a_raw = TensorExpr::Load {
                 buf: a_side.buf.clone(),
-                coords: vec![r_slot.clone(), k_var.clone()],
+                coords: a_coords,
             };
             let a_w = wrap_with_bounds(
                 a_raw,
@@ -1072,9 +1212,12 @@ pub(super) fn eval_mma(
             } else {
                 (c_slot.clone(), k_var.clone())
             };
+            let mut b_coords = b_side.leading_coords.clone();
+            b_coords.push(b_r.clone());
+            b_coords.push(b_c.clone());
             let b_raw = TensorExpr::Load {
                 buf: b_side.buf.clone(),
-                coords: vec![b_r.clone(), b_c.clone()],
+                coords: b_coords,
             };
             let b_w = wrap_with_bounds(
                 b_raw,
@@ -1108,6 +1251,7 @@ pub(super) fn eval_mma(
 
 struct ResolvedGmmaTile {
     buf: String,
+    leading_coords: Vec<IdxExpr>,
     mn_origin: IdxExpr,
     k_origin: IdxExpr,
     transposed: bool,
@@ -1122,66 +1266,88 @@ fn resolve_gmma_smem_tile(
     sbo_bytes: u32,
     swizzle: SwizzleKind,
     is_mn_major: bool,
+    min_inner_bytes: i64,
     expected_dt: SpecDType,
     vars: &VarTable,
     spec: &OpSpec,
 ) -> Result<ResolvedGmmaTile, String> {
     let eb = expected_dt.elem_bytes();
-    let row_bytes = if sbo_bytes > 0 {
-        i64::from(sbo_bytes / 8)
-    } else {
-        32
+    if sbo_bytes == 0 || !sbo_bytes.is_multiple_of(8) {
+        return Err(format!(
+            "wgmma descriptor SBO ({sbo_bytes}) must be a positive multiple of 8 bytes"
+        ));
+    }
+    let row_bytes = i64::from(sbo_bytes / 8);
+    let (
+        buf,
+        leading_coords,
+        outer_origin,
+        inner_origin,
+        smem_base,
+        tile_row_bytes,
+        tile_sw,
+        rb_lt,
+        cb_lt,
+    ) = match src {
+        LdmatrixSource::TmaTile {
+            buf,
+            coords,
+            box_dims,
+            elem_bytes,
+            smem_base,
+            swizzle: t_sw,
+            synced,
+        } => {
+            if !synced {
+                return Err("wgmma reads unsynced TMA tile".to_string());
+            }
+            if elem_bytes != eb
+                || coords.len() < 2
+                || box_dims.len() != coords.len()
+                || !box_dims[2..].iter().all(|&d| d == 1)
+            {
+                return Err("wgmma TMA tile dtype/rank mismatch".to_string());
+            }
+            let leading: Vec<IdxExpr> = coords[2..]
+                .iter()
+                .rev()
+                .map(|c| c.normalize_atomic(vars))
+                .collect();
+            if !leading.iter().all(|c| c.is_cta_uniform(vars)) {
+                return Err("wgmma TMA leading coordinates must be CTA-uniform".to_string());
+            }
+            (
+                buf.to_string(),
+                leading,
+                coords[1].normalize_atomic(vars),
+                coords[0].normalize_atomic(vars),
+                smem_base.normalize_atomic(vars),
+                i64::from(box_dims[0]) * i64::from(elem_bytes),
+                t_sw,
+                None,
+                None,
+            )
+        }
+        LdmatrixSource::SmemTile2D(tile) => {
+            if !tile.synced || !tile.is_complete() {
+                return Err("wgmma reads unsynced or partial SmemTile2D".to_string());
+            }
+            if tile.elem_bytes != eb || tile.smem_row_stride_bytes <= 0 {
+                return Err("wgmma SmemTile2D dtype/stride mismatch".to_string());
+            }
+            (
+                tile.buf.clone(),
+                tile.leading_coords.clone(),
+                tile.row_origin.normalize_atomic(vars),
+                tile.col_origin.normalize_atomic(vars),
+                tile.smem_base.normalize_atomic(vars),
+                tile.smem_row_stride_bytes,
+                tile.swizzle,
+                tile.row_bound_lt.clone(),
+                tile.col_bound_lt.clone(),
+            )
+        }
     };
-    let (buf, outer_origin, inner_origin, smem_base, tile_row_bytes, tile_sw, synced, rb_lt, cb_lt) =
-        match src {
-            LdmatrixSource::TmaTile {
-                buf,
-                coords,
-                box_dims,
-                elem_bytes,
-                smem_base,
-                swizzle: t_sw,
-                synced,
-            } => {
-                if !synced {
-                    return Err("wgmma reads unsynced TMA tile".to_string());
-                }
-                if elem_bytes != eb || coords.len() != 2 || box_dims.len() != 2 {
-                    return Err("wgmma TMA tile dtype/rank mismatch".to_string());
-                }
-                (
-                    buf.to_string(),
-                    coords[1].normalize_atomic(vars),
-                    coords[0].normalize_atomic(vars),
-                    smem_base.normalize_atomic(vars),
-                    i64::from(box_dims[0]) * i64::from(elem_bytes),
-                    t_sw,
-                    synced,
-                    None,
-                    None,
-                )
-            }
-            LdmatrixSource::SmemTile2D(tile) => {
-                if !tile.synced || !tile.is_complete() {
-                    return Err("wgmma reads unsynced or partial SmemTile2D".to_string());
-                }
-                if tile.elem_bytes != eb || tile.smem_row_stride_bytes <= 0 {
-                    return Err("wgmma SmemTile2D dtype/stride mismatch".to_string());
-                }
-                (
-                    tile.buf.clone(),
-                    tile.row_origin.normalize_atomic(vars),
-                    tile.col_origin.normalize_atomic(vars),
-                    tile.smem_base.normalize_atomic(vars),
-                    tile.smem_row_stride_bytes,
-                    tile.swizzle,
-                    tile.synced,
-                    tile.row_bound_lt.clone(),
-                    tile.col_bound_lt.clone(),
-                )
-            }
-        };
-    let _ = synced;
     if spec_buf_dtype(&buf, spec) != Some(expected_dt) {
         return Err(format!("wgmma buffer `{buf}` dtype mismatch"));
     }
@@ -1207,12 +1373,17 @@ fn resolve_gmma_smem_tile(
         return Err("wgmma descriptor offset is negative or misaligned".to_string());
     }
     let d_outer = rel_c / row_bytes;
-    let d_inner = (rel_c % row_bytes) / i64::from(eb);
+    let inner_byte_off = rel_c % row_bytes;
+    if inner_byte_off.saturating_add(min_inner_bytes) > tile_row_bytes {
+        return Err("wgmma descriptor inner sub-tile exceeds staged tile row width".to_string());
+    }
+    let d_inner = inner_byte_off / i64::from(eb);
     let out_o = outer_origin.add(&IdxExpr::constant(d_outer));
     let inn_o = inner_origin.add(&IdxExpr::constant(d_inner));
     if is_mn_major {
         Ok(ResolvedGmmaTile {
             buf,
+            leading_coords,
             mn_origin: inn_o,
             k_origin: out_o,
             transposed: true,
@@ -1222,6 +1393,7 @@ fn resolve_gmma_smem_tile(
     } else {
         Ok(ResolvedGmmaTile {
             buf,
+            leading_coords,
             mn_origin: out_o,
             k_origin: inn_o,
             transposed: false,
@@ -1288,18 +1460,24 @@ pub(super) fn eval_wgmma(
         ),
     };
 
+    let b_min_inner = if site.trans_b {
+        16i64
+    } else {
+        k_elems * i64::from(exp_b_dt.elem_bytes())
+    };
     let b_tile = resolve_gmma_smem_tile(
         b_src,
         b_off,
         site.b_sbo_bytes,
         site.b_swizzle,
         site.trans_b,
+        b_min_inner,
         exp_b_dt,
         vars,
         spec,
     )?;
 
-    let (a_buf, a_m_base, a_k_base, a_transposed, a_rb, a_cb) = if desc.a_in_regs {
+    let (a_buf, a_leading, a_m_base, a_k_base, a_transposed, a_rb, a_cb) = if desc.a_in_regs {
         let Some(Operand::Tuple(a_items)) = inst.operands.get(1) else {
             return Err("RS wgmma missing A register tuple".to_string());
         };
@@ -1311,7 +1489,6 @@ pub(super) fn eval_wgmma(
         };
         let a_side = verify_mma_a_side(
             &a_views,
-            None,
             &gid,
             &tid4,
             col_stride_tid4,
@@ -1324,6 +1501,7 @@ pub(super) fn eval_wgmma(
         }
         (
             a_side.buf,
+            a_side.leading_coords,
             a_side.origin,
             a_side.k_base_units,
             false,
@@ -1331,18 +1509,25 @@ pub(super) fn eval_wgmma(
             a_side.col_bound_lt,
         )
     } else {
+        let a_min_inner = if site.trans_a {
+            16i64
+        } else {
+            k_elems * i64::from(exp_a_dt.elem_bytes())
+        };
         let a_t = resolve_gmma_smem_tile(
             a_src.ok_or_else(|| "SS wgmma missing staged SMEM tile for A".to_string())?,
             a_off.ok_or_else(|| "SS wgmma missing A byte offset".to_string())?,
             site.a_sbo_bytes,
             site.a_swizzle,
             site.trans_a,
+            a_min_inner,
             exp_a_dt,
             vars,
             spec,
         )?;
         (
             a_t.buf,
+            a_t.leading_coords,
             a_t.mn_origin.add(&wg_warp.scale(16)),
             a_t.k_origin,
             a_t.transposed,
@@ -1354,9 +1539,22 @@ pub(super) fn eval_wgmma(
     if a_k_base.normalize_atomic(vars) != b_tile.k_origin.normalize_atomic(vars) {
         return Err("wgmma A and B K-tile origins disagree".to_string());
     }
-    let scale_d_zero = matches!(inst.operands.get(3), Some(Operand::ImmInt(0)));
-    let neg_prod = (matches!(inst.operands.get(4), Some(Operand::ImmInt(v)) if *v < 0))
-        ^ (matches!(inst.operands.get(5), Some(Operand::ImmInt(v)) if *v < 0));
+    let scale_d_zero = match inst.operands.get(3) {
+        Some(Operand::ImmInt(0)) => true,
+        Some(Operand::ImmInt(1)) => false,
+        _ => return Err("wgmma scale_d operand must be literal 0 or 1".to_string()),
+    };
+    let scale_a_neg = match inst.operands.get(4) {
+        Some(Operand::ImmInt(1)) => false,
+        Some(Operand::ImmInt(-1)) => true,
+        _ => return Err("wgmma scale_a operand must be literal 1 or -1".to_string()),
+    };
+    let scale_b_neg = match inst.operands.get(5) {
+        Some(Operand::ImmInt(1)) => false,
+        Some(Operand::ImmInt(-1)) => true,
+        _ => return Err("wgmma scale_b operand must be literal 1 or -1".to_string()),
+    };
+    let neg_prod = scale_a_neg ^ scale_b_neg;
     let k_lo = a_k_base;
     let k_hi = k_lo.add(&IdxExpr::constant(k_elems));
     let k_var = IdxExpr::bound(k_bound_id);
@@ -1379,9 +1577,12 @@ pub(super) fn eval_wgmma(
         } else {
             (r_slot.clone(), k_var.clone())
         };
+        let mut a_coords = a_leading.clone();
+        a_coords.push(a_r.clone());
+        a_coords.push(a_c.clone());
         let a_raw = TensorExpr::Load {
             buf: a_buf.clone(),
-            coords: vec![a_r.clone(), a_c.clone()],
+            coords: a_coords,
         };
         let a_w = wrap_with_bounds(a_raw, &a_r, &a_c, &a_rb, &a_cb);
         let (b_r, b_c) = if b_tile.transposed {
@@ -1389,9 +1590,12 @@ pub(super) fn eval_wgmma(
         } else {
             (c_slot.clone(), k_var.clone())
         };
+        let mut b_coords = b_tile.leading_coords.clone();
+        b_coords.push(b_r.clone());
+        b_coords.push(b_c.clone());
         let b_raw = TensorExpr::Load {
             buf: b_tile.buf.clone(),
-            coords: vec![b_r.clone(), b_c.clone()],
+            coords: b_coords,
         };
         let b_w = wrap_with_bounds(
             b_raw,
@@ -1435,11 +1639,13 @@ pub(super) fn try_merge_adjacent_smem_tiles(
         || new.half_tile_dst_offset.is_some()
         || old.smem_row_stride_bytes <= 0
         || old.buf != new.buf
+        || old.leading_coords != new.leading_coords
         || old.col_origin != new.col_origin
         || old.smem_row_stride_bytes != new.smem_row_stride_bytes
         || old.elem_bytes != new.elem_bytes
         || old.swizzle != new.swizzle
         || old.swizzle_row_bytes != new.swizzle_row_bytes
+        || old.swizzle_div_bytes != new.swizzle_div_bytes
         || old.row_bound_lt != new.row_bound_lt
         || old.col_bound_lt != new.col_bound_lt
     {

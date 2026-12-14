@@ -773,7 +773,7 @@ fn read_gmma_elem_bytes<'a>(
         } else {
             mn * desc.row_bytes + desc.k_sub + k * elem_bytes
         };
-        desc.tile_base + apply_tma_swizzle(lin_rel, desc.swizzle)
+        apply_tma_swizzle(desc.tile_base + lin_rel, desc.swizzle)
     };
     let slice = smem.read_slice(phys, elem_bytes, "wgmma smem read", line)?;
     Ok((phys, slice))

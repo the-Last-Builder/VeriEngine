@@ -1,0 +1,90 @@
+{
+  "entry": "k_tiled_gemm_nvfp4_mma",
+  "target_sm": "sm_120a",
+  "cuda_minor_version": 0,
+  "block": [
+    384,
+    1,
+    1
+  ],
+  "grid": [
+    "cdiv(N, 128)",
+    "cdiv(M, 256)",
+    "1"
+  ],
+  "static_smem_bytes": 96,
+  "dynamic_smem_bytes": 61440,
+  "max_smem_limit": 101376,
+  "cluster_ctas": 1,
+  "non_portable_cluster_optin": false,
+  "pdl": false,
+  "pdl_dependent": [],
+  "arg_map": [
+    "tmap_a",
+    "tmap_b",
+    "tmap_sa",
+    "tmap_sb",
+    "c",
+    "tensor_scale",
+    "n_dim",
+    "k_bytes"
+  ],
+  "tensor_maps": {
+    "tmap_a": {
+      "buffer": "a_codes",
+      "box_dims": [
+        64,
+        128
+      ],
+      "elem_strides": [
+        1,
+        1
+      ],
+      "swizzle": "b64",
+      "interleave": "none",
+      "oob_fill": "zero"
+    },
+    "tmap_b": {
+      "buffer": "b_codes",
+      "box_dims": [
+        64,
+        128
+      ],
+      "elem_strides": [
+        1,
+        1
+      ],
+      "swizzle": "b64",
+      "interleave": "none",
+      "oob_fill": "zero"
+    },
+    "tmap_sa": {
+      "buffer": "a_scales",
+      "box_dims": [
+        16,
+        128
+      ],
+      "elem_strides": [
+        1,
+        1
+      ],
+      "swizzle": "none",
+      "interleave": "none",
+      "oob_fill": "zero"
+    },
+    "tmap_sb": {
+      "buffer": "b_scales",
+      "box_dims": [
+        16,
+        128
+      ],
+      "elem_strides": [
+        1,
+        1
+      ],
+      "swizzle": "none",
+      "interleave": "none",
+      "oob_fill": "zero"
+    }
+  }
+}

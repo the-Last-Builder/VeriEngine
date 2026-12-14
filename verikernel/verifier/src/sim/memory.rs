@@ -8,7 +8,7 @@ use crate::ptx::ast::{
     Operand, PtxDataDecl, PtxEntry, PtxInst, parse_atomic_dtype, parse_commutative_atomic_op,
 };
 use crate::ptx::lower::{ResolvedParamTarget, resolve_entry_params};
-use crate::spec::{LaunchBinding, OpSpec, ParamSpec, TensorMapOobFill};
+use crate::spec::{LaunchBinding, OpSpec, ParamSpec, ShapeDimExpr, TensorMapOobFill};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use verikernel_core::ir::{AtomicOp, SwizzleKind};
@@ -171,24 +171,24 @@ pub fn build_sim_tensor_maps(
             });
         };
         // Innermost axis first (reversed `OpSpec` shape).
+        let mut full_dims = dims.clone();
+        for (dname, bound) in &spec.dims {
+            if let Some(eq_v) = bound.eq {
+                full_dims.entry(dname.clone()).or_insert(eq_v as usize);
+            }
+        }
         let mut concrete_dims = Vec::with_capacity(shape.len());
         for tok in shape.iter().rev() {
             let trimmed = tok.trim();
-            let v = if let Ok(c) = trimmed.parse::<usize>() {
-                c
-            } else if let Some(&dv) = dims.get(trimmed) {
-                dv
-            } else if let Some(eq_v) = spec.dims.get(trimmed).and_then(|b| b.eq) {
-                eq_v as usize
-            } else {
-                return Err(SimError {
+            let v = ShapeDimExpr::parse(trimmed)
+                .and_then(|e| e.eval(&full_dims))
+                .map_err(|msg| SimError {
                     line: 1,
                     kind: SimErrorKind::InvalidOperand,
                     message: format!(
-                        "tensor map `{map_name}` buffer `{buf_name}` dimension `{trimmed}` has no concrete value"
+                        "tensor map `{map_name}` buffer `{buf_name}` dimension `{trimmed}` has no concrete value ({msg})"
                     ),
-                });
-            };
+                })?;
             concrete_dims.push(v);
         }
         let geom = tmap

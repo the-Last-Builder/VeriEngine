@@ -367,4 +367,21 @@ mod tests {
         assert!(ptx.contains(&format!("shr.u32 {wid}, %r0, 5;")));
         assert!(!ptx.contains("%warpid"));
     }
+
+    #[test]
+    fn extern_smem_arena_declare_auto_promotes_alignment_while_declare_aligned_stays_fixed() {
+        let mut kb = KernelBuilder::new("k_auto_promote");
+        let mut arena = ExternSmemArena::declare(&mut kb, "smem_auto");
+        let s1024 = arena.alloc(1024, SmemAlign::B1024);
+        let _r = s1024.addr(&mut kb);
+        let (ptx, _) = kb.finish();
+        assert!(ptx.contains(".extern .shared .align 1024 .b8 smem_auto[];"));
+
+        let mut kb2 = KernelBuilder::new("k_explicit_align");
+        let mut fixed = ExternSmemArena::declare_aligned(&mut kb2, "smem_fixed", SmemAlign::B128);
+        let s_fixed = fixed.alloc(1024, SmemAlign::B1024);
+        let _r2 = s_fixed.addr(&mut kb2);
+        let (ptx2, _) = kb2.finish();
+        assert!(ptx2.contains(".extern .shared .align 128 .b8 smem_fixed[];"));
+    }
 }

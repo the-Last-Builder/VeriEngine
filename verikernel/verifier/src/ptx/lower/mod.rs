@@ -1,4 +1,4 @@
-//! Fail-closed lifter from canonical `sm_120`/`sm_120a` PTX into `verikernel-core`'s
+//! Fail-closed lifter from canonical `sm_90a`/`sm_120`/`sm_120a` PTX into `verikernel-core`'s
 //! Verus-verified structured IR (`CoreProgram` + `LaunchContract`).
 
 mod abi;
@@ -9,7 +9,9 @@ mod sync;
 
 pub use abi::{ResolvedEntryParam, ResolvedParamTarget, resolve_entry_params};
 
-use super::ast::{PtxDataDecl, PtxEntry, PtxModule, PtxTarget, ptx_type_bytes};
+use super::ast::{
+    Operand, PtxDataDecl, PtxEntry, PtxInst, PtxModule, PtxStmt, PtxTarget, ptx_type_bytes,
+};
 use super::cfg::{Cfg, build_and_validate_cfg};
 use super::normalize::{SiteOriginTable, normalize_entry};
 use super::sym::{NdStride, SymEnv, VarTable, VarUniformity, expr_as_const, expr_const, expr_var};
@@ -48,6 +50,7 @@ pub struct SharedSiteMeta {
     pub byte_offset: LinearExpr,
     pub width_bytes: u32,
     pub swizzle: Option<(SwizzleKind, u32, u32)>,
+    pub swizzle_row: Option<LinearExpr>,
     pub dest_rank: Option<LinearExpr>,
     pub mbar_dest_rank: Option<LinearExpr>,
     pub is_store: bool,
@@ -66,6 +69,7 @@ pub struct CpAsyncSiteMeta {
     pub dst_byte_offset: LinearExpr,
     pub dst_width_bytes: u32,
     pub dst_swizzle: Option<(SwizzleKind, u32)>,
+    pub dst_swizzle_row: Option<LinearExpr>,
     /// Optional 4-operand `cp.async` zero-fill source predicate (`src_size > 0`).
     pub src_guard: Option<LinearCmp>,
     pub guards: Vec<LinearCmp>,
@@ -251,6 +255,7 @@ pub(super) struct BufferMeta {
     pub(super) outer_stride_elems: Option<i64>,
     pub(super) is_nd_gt2: bool,
     pub(super) null_slot_protected: bool,
+    pub(super) int_value_range: Option<(i64, i64)>,
 }
 
 impl Clone for BufferMeta {
@@ -267,6 +272,7 @@ impl Clone for BufferMeta {
             outer_stride_elems: self.outer_stride_elems,
             is_nd_gt2: self.is_nd_gt2,
             null_slot_protected: self.null_slot_protected,
+            int_value_range: self.int_value_range,
         }
     }
 }
@@ -313,6 +319,10 @@ pub(super) struct LowerCtx<'a> {
     pub(super) scalars_by_param: BTreeMap<String, LinearExpr>,
     pub(super) smem_by_name: BTreeMap<String, SmemMeta>,
     pub(super) smem_align_by_id: BTreeMap<u32, u32>,
+    /// Region-scoped linear input TMA row-byte widths pre-scanned across the entry so consumer
+    /// warpgroups lowered before producer warpgroups resolve scale coordinates strictly within
+    /// the same shared-memory region.
+    pub(super) tma_linear_row_bytes_by_region: BTreeMap<u32, BTreeSet<u32>>,
     pub(super) mbarriers_by_key: BTreeMap<(u32, i64), u32>,
     pub(super) mbarrier_expected_arrivals: BTreeMap<(u32, i64), u32>,
     pub(super) ring_var_meta: BTreeMap<u32, RingStageMeta>,
@@ -838,6 +848,7 @@ impl<'a> LowerCtx<'a> {
                 shape,
                 access,
                 null_slot_protected,
+                value_range,
                 ..
             } = &spec.params[spec_idx]
             else {
@@ -876,6 +887,23 @@ impl<'a> LowerCtx<'a> {
                 elem_bytes: dtype.elem_bytes(),
                 dims: core_dims,
             });
+            let int_value_range = if matches!(
+                dtype,
+                SpecDType::U8 | SpecDType::U16 | SpecDType::U32 | SpecDType::I32 | SpecDType::U64
+            ) && let Some(vr) = value_range
+                && vr.min.is_finite()
+                && vr.max.is_finite()
+                && vr.min.fract() == 0.0
+                && vr.max.fract() == 0.0
+                && vr.min <= vr.max
+                && vr.min >= (i64::MIN as f64)
+                && vr.max <= ((1i64 << 53) as f64)
+                && vr.min >= -((1i64 << 53) as f64)
+            {
+                Some((vr.min as i64, vr.max as i64))
+            } else {
+                None
+            };
             let meta = BufferMeta {
                 buf_id,
                 name: name.clone(),
@@ -888,6 +916,7 @@ impl<'a> LowerCtx<'a> {
                 outer_stride_elems,
                 is_nd_gt2: shape.len() > 2,
                 null_slot_protected: *null_slot_protected,
+                int_value_range,
             };
             buffers_by_id.insert(buf_id, meta.clone());
             buf_id_by_spec_idx.insert(spec_idx, buf_id);
@@ -1096,6 +1125,7 @@ impl<'a> LowerCtx<'a> {
                 outer_stride_elems: None,
                 is_nd_gt2: false,
                 null_slot_protected: false,
+                int_value_range: None,
             };
             const_buffers_by_name.insert(dd.name.clone(), meta.clone());
             const_buf_ids.insert(buf_id);
@@ -1116,7 +1146,7 @@ impl<'a> LowerCtx<'a> {
                 ));
             };
             let align = if sm.is_extern {
-                sm.align.max(128)
+                sm.align.max(16)
             } else {
                 sm.align.max(1)
             };
@@ -1178,6 +1208,13 @@ impl<'a> LowerCtx<'a> {
             ..SiteLoweringTable::default()
         };
 
+        let tma_linear_row_bytes_by_region = prescan_linear_tma_input_regions(
+            entry,
+            &smem_by_name,
+            &tensor_maps_by_param,
+            &buffers_by_id,
+        );
+
         let ctx = Self {
             entry,
             spec,
@@ -1192,6 +1229,7 @@ impl<'a> LowerCtx<'a> {
             scalars_by_param,
             smem_by_name,
             smem_align_by_id,
+            tma_linear_row_bytes_by_region,
             mbarriers_by_key: BTreeMap::new(),
             mbarrier_expected_arrivals: BTreeMap::new(),
             ring_var_meta: BTreeMap::new(),
@@ -1222,6 +1260,180 @@ impl<'a> LowerCtx<'a> {
         };
         Ok((ctx, launch_contract))
     }
+}
+
+/// Pre-scans all instructions in `entry` to map each shared-memory `region_id` strictly to the
+/// row-byte widths of linear input TMA descriptors loaded into that exact region.
+fn collect_entry_insts<'a>(stmts: &'a [PtxStmt], out: &mut Vec<&'a PtxInst>) {
+    for stmt in stmts {
+        match stmt {
+            PtxStmt::Inst(inst) => out.push(inst),
+            PtxStmt::Scope(blk) => collect_entry_insts(&blk.stmts, out),
+            PtxStmt::Label { .. } | PtxStmt::Pragma { .. } => {}
+        }
+    }
+}
+
+fn prescan_linear_tma_input_regions(
+    entry: &PtxEntry,
+    smem_by_name: &BTreeMap<String, SmemMeta>,
+    tensor_maps_by_param: &BTreeMap<String, TensorMapMeta>,
+    buffers_by_id: &BTreeMap<u32, BufferMeta>,
+) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut insts = Vec::new();
+    collect_entry_insts(&entry.stmts, &mut insts);
+
+    let mut reg_region: BTreeMap<String, u32> = BTreeMap::new();
+    let mut reg_tmap: BTreeMap<String, &TensorMapMeta> = BTreeMap::new();
+    for _ in 0..4 {
+        let mut changed = false;
+        for &inst in &insts {
+            let op = inst.opcode.as_str();
+            if ((op == "cvta" && inst.has_modifier("param"))
+                || (op == "ld" && inst.has_modifier("param")))
+                && let (Some(Operand::Reg(dst)), Some(src)) =
+                    (inst.operands.first(), inst.operands.get(1))
+            {
+                let pname = match src {
+                    Operand::Ident(s) | Operand::Mem { base: s, .. } => Some(s.as_str()),
+                    _ => None,
+                };
+                if let Some(pn) = pname
+                    && let Some(tm) = tensor_maps_by_param.get(pn)
+                    && reg_tmap
+                        .get(dst)
+                        .is_none_or(|prev| prev.map_id != tm.map_id)
+                {
+                    reg_tmap.insert(dst.clone(), tm);
+                    changed = true;
+                }
+            } else if op == "cvta"
+                && inst.has_modifier("shared")
+                && let (Some(Operand::Reg(dst)), Some(src)) =
+                    (inst.operands.first(), inst.operands.get(1))
+            {
+                let rid_opt = match src {
+                    Operand::Ident(sym) => smem_by_name.get(sym).map(|s| s.region_id),
+                    Operand::Reg(sr) => reg_region.get(sr).copied(),
+                    _ => None,
+                };
+                if let Some(rid) = rid_opt
+                    && reg_region.get(dst) != Some(&rid)
+                {
+                    reg_region.insert(dst.clone(), rid);
+                    changed = true;
+                }
+            } else if op == "mov"
+                && let (Some(Operand::Reg(dst)), Some(src)) =
+                    (inst.operands.first(), inst.operands.get(1))
+            {
+                match src {
+                    Operand::Ident(sym) => {
+                        if let Some(sm) = smem_by_name.get(sym)
+                            && reg_region.get(dst) != Some(&sm.region_id)
+                        {
+                            reg_region.insert(dst.clone(), sm.region_id);
+                            changed = true;
+                        }
+                        if let Some(tm) = tensor_maps_by_param.get(sym)
+                            && reg_tmap
+                                .get(dst)
+                                .is_none_or(|prev| prev.map_id != tm.map_id)
+                        {
+                            reg_tmap.insert(dst.clone(), tm);
+                            changed = true;
+                        }
+                    }
+                    Operand::Reg(sr) => {
+                        if let Some(&rid) = reg_region.get(sr)
+                            && reg_region.get(dst) != Some(&rid)
+                        {
+                            reg_region.insert(dst.clone(), rid);
+                            changed = true;
+                        }
+                        if let Some(&tm) = reg_tmap.get(sr)
+                            && reg_tmap
+                                .get(dst)
+                                .is_none_or(|prev| prev.map_id != tm.map_id)
+                        {
+                            reg_tmap.insert(dst.clone(), tm);
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if matches!(op, "add" | "sub" | "mad")
+                && let Some(Operand::Reg(dst)) = inst.operands.first()
+            {
+                let mut found: Option<u32> = None;
+                let mut conflict = false;
+                for o in inst.operands.iter().skip(1) {
+                    if let Operand::Reg(sr) = o
+                        && let Some(&rid) = reg_region.get(sr)
+                    {
+                        if let Some(prev) = found {
+                            if prev != rid {
+                                conflict = true;
+                                break;
+                            }
+                        } else {
+                            found = Some(rid);
+                        }
+                    }
+                }
+                if !conflict
+                    && let Some(rid) = found
+                    && reg_region.get(dst) != Some(&rid)
+                {
+                    reg_region.insert(dst.clone(), rid);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut out: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for &inst in &insts {
+        if inst.opcode != "cp"
+            || !inst.has_modifier("async")
+            || !inst.has_modifier("bulk")
+            || !inst.has_modifier("tensor")
+        {
+            continue;
+        }
+        let Some(Operand::Mem { base: dst_base, .. }) = inst.operands.first() else {
+            continue;
+        };
+        let Some(Operand::TensorCoord {
+            base: tmap_base, ..
+        }) = inst.operands.get(1)
+        else {
+            continue;
+        };
+        let rid_opt = smem_by_name
+            .get(dst_base)
+            .map(|s| s.region_id)
+            .or_else(|| reg_region.get(dst_base).copied());
+        let tm_opt = tensor_maps_by_param
+            .get(tmap_base)
+            .or_else(|| reg_tmap.get(tmap_base).copied());
+        if let (Some(rid), Some(tm)) = (rid_opt, tm_opt)
+            && tm.swizzle == SwizzleKind::Linear
+            && !tm.box_dims.is_empty()
+            && buffers_by_id
+                .get(&tm.buf_id)
+                .is_some_and(|b| b.access == BufferAccess::In)
+        {
+            let rb = tm.box_dims[0].saturating_mul(tm.elem_bytes);
+            if rb > 0 {
+                out.entry(rid).or_default().insert(rb);
+            }
+        }
+    }
+    out
 }
 
 /// Lowers a parsed PTX module's target entry into `verikernel-core`'s structured IR + `LaunchContract`.

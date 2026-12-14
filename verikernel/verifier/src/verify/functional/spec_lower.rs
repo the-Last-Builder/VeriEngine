@@ -29,11 +29,12 @@ pub struct SpecLowerCtx<'a> {
     pub spec: &'a OpSpec,
     pub dim_to_idx: BTreeMap<String, IdxExpr>,
     pub shapes: BTreeMap<String, InferredShape>,
-    nodes_by_out: BTreeMap<&'a str, (&'a TensorNode, OutputPort)>,
+    nodes_by_out: BTreeMap<&'a str, (usize, &'a TensorNode, OutputPort)>,
     buffer_dtypes: BTreeMap<&'a str, SpecDType>,
     scalar_params: BTreeSet<&'a str>,
     dim_to_scalar_param: BTreeMap<String, String>,
     next_bound_id: u32,
+    active_producer_limit: Option<usize>,
 }
 
 impl<'a> SpecLowerCtx<'a> {
@@ -76,10 +77,11 @@ impl<'a> SpecLowerCtx<'a> {
             }
         }
 
-        let mut nodes_by_out: BTreeMap<&'a str, (&'a TensorNode, OutputPort)> = BTreeMap::new();
-        for node in &spec.math {
+        let mut nodes_by_out: BTreeMap<&'a str, (usize, &'a TensorNode, OutputPort)> =
+            BTreeMap::new();
+        for (node_idx, node) in spec.math.iter().enumerate() {
             for (out_name, port) in node.output_ports() {
-                nodes_by_out.insert(out_name, (node, port));
+                nodes_by_out.insert(out_name, (node_idx, node, port));
             }
         }
 
@@ -92,6 +94,7 @@ impl<'a> SpecLowerCtx<'a> {
             scalar_params,
             dim_to_scalar_param,
             next_bound_id: 0,
+            active_producer_limit: None,
         })
     }
 
@@ -100,7 +103,9 @@ impl<'a> SpecLowerCtx<'a> {
     }
 
     pub fn producer_of(&self, name: &str) -> Option<(&'a TensorNode, OutputPort)> {
-        self.nodes_by_out.get(name).copied()
+        self.nodes_by_out
+            .get(name)
+            .map(|&(_, node, port)| (node, port))
     }
 
     fn fresh_bound_id(&mut self) -> u32 {
@@ -224,7 +229,7 @@ impl<'a> SpecLowerCtx<'a> {
         out_name: &str,
         dst_coords: &[IdxExpr],
     ) -> Result<TensorExpr, String> {
-        let port = self.nodes_by_out.get(out_name).map(|&(_, p)| p);
+        let port = self.nodes_by_out.get(out_name).map(|&(_, _, p)| p);
         let adapted: Vec<IdxExpr> = if let Some(inf) = self.shapes.get(out_name) {
             if dst_coords.len() == inf.dims.len() {
                 dst_coords.to_vec()
@@ -246,8 +251,12 @@ impl<'a> SpecLowerCtx<'a> {
         } else {
             dst_coords.to_vec()
         };
+        let prev_limit = self.active_producer_limit;
+        self.active_producer_limit = None;
         let mut visiting = BTreeSet::new();
-        self.lower_tensor_inner(out_name, &adapted, &mut visiting)
+        let res = self.lower_tensor_inner(out_name, &adapted, &mut visiting);
+        self.active_producer_limit = prev_limit;
+        res
     }
 
     /// Lowers a `TensorNode::Scatter` at source `values` coordinates `src_coords`, returning the
@@ -330,8 +339,18 @@ impl<'a> SpecLowerCtx<'a> {
             ));
         }
 
+        let scatter_idx = self
+            .spec
+            .math
+            .iter()
+            .position(|n| std::ptr::eq(n, node))
+            .or_else(|| self.nodes_by_out.get(out.as_str()).map(|&(idx, _, _)| idx));
+        let prev_limit = self.active_producer_limit;
+        self.active_producer_limit = scatter_idx;
         let mut visiting = BTreeSet::new();
-        let value = self.lower_tensor_inner(values, src_coords, &mut visiting)?;
+        let value_res = self.lower_tensor_inner(values, src_coords, &mut visiting);
+        self.active_producer_limit = prev_limit;
+        let value = value_res?;
         let expected_op = match mode {
             ScatterMode::Write => StoreOp::Write,
             ScatterMode::Add => StoreOp::AtomicAdd,
@@ -363,16 +382,27 @@ impl<'a> SpecLowerCtx<'a> {
                 coords: coords.to_vec(),
             });
         }
-        let Some(&(node, port)) = self.nodes_by_out.get(name) else {
+        let Some(&(node_idx, node, port)) = self.nodes_by_out.get(name) else {
             return Ok(TensorExpr::Load {
                 buf: name.to_string(),
                 coords: coords.to_vec(),
             });
         };
+        if self
+            .active_producer_limit
+            .is_some_and(|limit| node_idx >= limit)
+        {
+            return Ok(TensorExpr::Load {
+                buf: name.to_string(),
+                coords: coords.to_vec(),
+            });
+        }
 
+        let prev_limit = self.active_producer_limit.replace(node_idx);
         visiting.insert(name.to_string());
         let res = self.lower_node(node, port, coords, visiting);
         visiting.remove(name);
+        self.active_producer_limit = prev_limit;
         res
     }
 
@@ -949,7 +979,10 @@ impl<'a> SpecLowerCtx<'a> {
 
             let (lhs_coords, k_dim) = if let Some(li_name) = lhs_index {
                 let l_row = self.lower_int_index_expr(li_name, prefix_coords)?;
-                (vec![l_row, k_idx.clone()], l_sh.dims[1].clone())
+                let kd = l_sh.dims.get(1).cloned().ok_or_else(|| {
+                    format!("indexed Contract `{out}` lhs `{lhs}` rank must be >= 2")
+                })?;
+                (vec![l_row, k_idx.clone()], kd)
             } else {
                 let mut lc = prefix_coords.to_vec();
                 lc.push(k_idx.clone());
@@ -1773,7 +1806,7 @@ impl<'a> SpecLowerCtx<'a> {
         let mut cur_name = name;
         let mut cur_coords = coords.to_vec();
         for _ in 0..8 {
-            let Some(&(node, _)) = self.nodes_by_out.get(cur_name) else {
+            let Some(&(_, node, _)) = self.nodes_by_out.get(cur_name) else {
                 return Ok(IdxExpr::load_int(cur_name.to_string(), cur_coords));
             };
             match node {
@@ -1804,6 +1837,11 @@ impl<'a> SpecLowerCtx<'a> {
                     }
                     let mut next = vec![IdxExpr::zero(); rank];
                     for (o_ax, &i_ax) in perm.iter().enumerate() {
+                        if i_ax >= rank {
+                            return Err(format!(
+                                "Transpose `{out}` permutation index {i_ax} >= rank {rank}"
+                            ));
+                        }
                         next[i_ax] = cur_coords[o_ax].clone();
                     }
                     cur_coords = next;
@@ -1830,7 +1868,9 @@ impl<'a> SpecLowerCtx<'a> {
                 }
             }
         }
-        Ok(IdxExpr::load_int(cur_name.to_string(), cur_coords))
+        Err(format!(
+            "integer index tensor `{name}` view chain exceeds maximum depth 8"
+        ))
     }
 }
 
@@ -2519,6 +2559,96 @@ mod tests {
         assert!(
             actx.lower_output("o", &[IdxExpr::var(m), IdxExpr::var(n)])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn multi_output_inout_scatter_preserves_pre_update_state_reads() {
+        let mut vt = VarTable::new();
+        let b = vt.fresh("b", VarUniformity::Thread, Some(0), Some(3), None);
+        let h = vt.fresh("h", VarUniformity::Thread, Some(0), Some(1), None);
+        let dv = vt.fresh("dv", VarUniformity::Thread, Some(0), Some(3), None);
+
+        let spec = OpSpec {
+            op_name: "slot_inout_projection_unit".into(),
+            dims: BTreeMap::new(),
+            params: vec![
+                buf(
+                    "state",
+                    SpecDType::F32,
+                    &["8", "2", "4", "4"],
+                    BufferAccess::InOut,
+                ),
+                buf("slot_ids", SpecDType::U32, &["4"], BufferAccess::In),
+                buf("k", SpecDType::F32, &["4", "2", "4"], BufferAccess::In),
+                buf("q", SpecDType::F32, &["4", "2", "4"], BufferAccess::In),
+                buf("out", SpecDType::F32, &["4", "2", "4"], BufferAccess::Out),
+            ],
+            numerics: alg_numerics(),
+            math: vec![
+                TensorNode::Gather {
+                    out: "s_cur".into(),
+                    table: "state".into(),
+                    indices: "slot_ids".into(),
+                    axis: Some(0),
+                    batch_dims: 0,
+                },
+                TensorNode::Reshape {
+                    out: "k_4d".into(),
+                    input: "k".into(),
+                    shape: vec!["4".into(), "2".into(), "4".into(), "1".into()],
+                },
+                TensorNode::Pointwise {
+                    out: "s_new".into(),
+                    func: PointwiseOp::Add,
+                    inputs: vec!["s_cur".into(), "k_4d".into()],
+                    const_f64: None,
+                },
+                TensorNode::Scatter {
+                    out: "state".into(),
+                    base: "state".into(),
+                    indices: "slot_ids".into(),
+                    values: "s_new".into(),
+                    axis: 0,
+                    batch_dims: 0,
+                    mode: ScatterMode::Write,
+                    null_index: Some(0),
+                },
+                TensorNode::Reshape {
+                    out: "q_4d".into(),
+                    input: "q".into(),
+                    shape: vec!["4".into(), "2".into(), "4".into(), "1".into()],
+                },
+                TensorNode::Pointwise {
+                    out: "oq".into(),
+                    func: PointwiseOp::Mul,
+                    inputs: vec!["s_new".into(), "q_4d".into()],
+                    const_f64: None,
+                },
+                TensorNode::Reduce {
+                    out: "out".into(),
+                    input: "oq".into(),
+                    kind: ReduceKind::Sum,
+                    eps: None,
+                    axis: Some(2),
+                    keepdims: false,
+                },
+            ],
+        };
+        spec.validate().expect("valid multi-output inout spec");
+        let mut ctx = SpecLowerCtx::new(&spec, &vt).expect("ctx");
+        let out_expr = ctx
+            .lower_output("out", &[IdxExpr::var(b), IdxExpr::var(h), IdxExpr::var(dv)])
+            .expect("lower out");
+        let rendered = out_expr.to_string();
+        assert!(
+            rendered.contains("state["),
+            "expected pre-update state load in out: {rendered}"
+        );
+        // Must NOT re-expand the Scatter `ite(...)` when `s_cur` reads pre-update `state`.
+        assert!(
+            !rendered.contains("ite("),
+            "out must read pre-update state via s_cur, not re-expand post-update Scatter: {rendered}"
         );
     }
 }

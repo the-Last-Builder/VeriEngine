@@ -1294,7 +1294,7 @@ impl ExprReduceKind {
 }
 
 /// Tag-free N-D symbolic tensor expression IR shared between PTX lifting, `OpSpec` lowering,
-/// Tier-1 algebraic canonicalization, and Tier-2 dual-SMT equivalence checking.
+/// algebraic canonicalization, and dual-SMT equivalence checking.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TensorExpr {
     Const(ScalarConst),
@@ -1675,11 +1675,25 @@ pub fn subst_var(expr: &TensorExpr, var_id: u32, repl: &IdxExpr) -> TensorExpr {
             cond,
             then_val,
             else_val,
-        } => TensorExpr::Ite {
-            cond: cond.iter().map(|g| g.subst_var(var_id, repl)).collect(),
-            then_val: Box::new(subst_var(then_val, var_id, repl)),
-            else_val: Box::new(subst_var(else_val, var_id, repl)),
-        },
+        } => {
+            let mut rem_cond = Vec::with_capacity(cond.len());
+            for g in cond {
+                let sg = g.subst_var(var_id, repl);
+                match sg.eval_const() {
+                    Some(false) => return subst_var(else_val, var_id, repl),
+                    Some(true) => {}
+                    None => rem_cond.push(sg),
+                }
+            }
+            if rem_cond.is_empty() {
+                return subst_var(then_val, var_id, repl);
+            }
+            TensorExpr::Ite {
+                cond: rem_cond,
+                then_val: Box::new(subst_var(then_val, var_id, repl)),
+                else_val: Box::new(subst_var(else_val, var_id, repl)),
+            }
+        }
         TensorExpr::Reduce {
             kind,
             bound_id,
@@ -1843,6 +1857,131 @@ pub fn has_opaque(expr: &TensorExpr) -> Option<&str> {
             amax, tensor_scale, ..
         } => has_opaque(amax).or_else(|| tensor_scale.as_deref().and_then(has_opaque)),
     }
+}
+
+/// Returns true iff `e` structurally references symbolic variable `var_id` anywhere inside its
+/// load coordinates, guards, reduction bounds, or nested sub-expressions.
+pub(super) fn expr_mentions_var(e: &TensorExpr, var_id: u32) -> bool {
+    let idx_has = |idx: &IdxExpr| {
+        let mut s = BTreeSet::new();
+        idx.collect_vars(&mut s);
+        s.contains(&var_id)
+    };
+    match e {
+        TensorExpr::Const(_) | TensorExpr::ScalarParam(_) | TensorExpr::Opaque(_) => false,
+        TensorExpr::Load { coords, .. } => coords.iter().any(idx_has),
+        TensorExpr::Unary { arg, .. } => expr_mentions_var(arg, var_id),
+        TensorExpr::Binary { lhs, rhs, .. } => {
+            expr_mentions_var(lhs, var_id) || expr_mentions_var(rhs, var_id)
+        }
+        TensorExpr::Fma { a, b, c } => {
+            expr_mentions_var(a, var_id)
+                || expr_mentions_var(b, var_id)
+                || expr_mentions_var(c, var_id)
+        }
+        TensorExpr::Ite {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            cond.iter().any(|g| idx_has(&g.lhs) || idx_has(&g.rhs))
+                || expr_mentions_var(then_val, var_id)
+                || expr_mentions_var(else_val, var_id)
+        }
+        TensorExpr::Reduce { lo, hi, body, .. } => {
+            idx_has(lo) || idx_has(hi) || expr_mentions_var(body, var_id)
+        }
+        TensorExpr::DequantElem {
+            code_coords,
+            scale_coords,
+            tensor_scale,
+            ..
+        } => {
+            code_coords.iter().any(idx_has)
+                || scale_coords.iter().any(idx_has)
+                || tensor_scale
+                    .as_deref()
+                    .is_some_and(|ts| expr_mentions_var(ts, var_id))
+        }
+        TensorExpr::QuantizeCode {
+            input,
+            scale,
+            tensor_scale,
+            ..
+        } => {
+            expr_mentions_var(input, var_id)
+                || expr_mentions_var(scale, var_id)
+                || tensor_scale
+                    .as_deref()
+                    .is_some_and(|ts| expr_mentions_var(ts, var_id))
+        }
+        TensorExpr::QuantizeScale {
+            amax, tensor_scale, ..
+        } => {
+            expr_mentions_var(amax, var_id)
+                || tensor_scale
+                    .as_deref()
+                    .is_some_and(|ts| expr_mentions_var(ts, var_id))
+        }
+    }
+}
+
+/// Verifies that an XOR-swizzled shared-memory access's `swizzle_row` matches
+/// `floor(rel_bytes / div_bytes) mod (1 << B)` for the active [`SwizzleKind`].
+pub(super) fn swizzle_row_matches_div(
+    swizzle: verikernel_core::ir::SwizzleKind,
+    rel_bytes: &IdxExpr,
+    div_bytes: i64,
+    swizzle_row: Option<&IdxExpr>,
+    vars: &VarTable,
+) -> bool {
+    let row_mod: i64 = match swizzle {
+        verikernel_core::ir::SwizzleKind::Linear | verikernel_core::ir::SwizzleKind::Pad16B => {
+            return true;
+        }
+        verikernel_core::ir::SwizzleKind::Xor32B => 2,
+        verikernel_core::ir::SwizzleKind::Xor64B => 4,
+        verikernel_core::ir::SwizzleKind::Xor128B => 8,
+    };
+    if div_bytes <= 0 {
+        return false;
+    }
+    let Some(sw_row) = swizzle_row else {
+        return false;
+    };
+    let expected = rel_bytes
+        .normalize_atomic(vars)
+        .floor_div_with_vars(div_bytes, vars);
+    let actual = sw_row.normalize_atomic(vars);
+    let diff = expected.sub(&actual);
+    if diff.constant.rem_euclid(row_mod) != 0 {
+        return false;
+    }
+    diff.terms.iter().all(|(atom, &c)| {
+        if c.rem_euclid(row_mod) == 0 {
+            return true;
+        }
+        if let IdxAtom::Var(v) = atom
+            && let Some(m) = vars.get(*v).and_then(|vi| vi.multiple_of)
+            && m > 1
+            && c.saturating_mul(m).rem_euclid(row_mod) == 0
+        {
+            return true;
+        }
+        false
+    })
+}
+
+/// Verifies that an XOR-swizzled shared-memory access's `swizzle_row` matches NVIDIA's hardware
+/// TMA `Swizzle<B, 4, 3>` 128-byte row-atom bijection `((off - smem_base) / 128) mod (1 << B)`.
+pub(super) fn tma_swizzle_row_matches(
+    swizzle: verikernel_core::ir::SwizzleKind,
+    off: &IdxExpr,
+    smem_base: &IdxExpr,
+    swizzle_row: Option<&IdxExpr>,
+    vars: &VarTable,
+) -> bool {
+    swizzle_row_matches_div(swizzle, &off.sub(smem_base), 128, swizzle_row, vars)
 }
 
 #[cfg(test)]

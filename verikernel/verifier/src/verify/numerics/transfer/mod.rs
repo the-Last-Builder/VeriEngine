@@ -11,8 +11,8 @@ pub(super) use arith::{
 pub(super) use int_range::refine_state_for_branch;
 pub(super) use mem::{extract_global_store_value, smem_span_from_offset, spec_float_param_est};
 pub(super) use mma::{
-    eval_mma_dot_unrounded, eval_mma_subnormal_abs, eval_wgmma_dot_unrounded,
-    eval_wgmma_subnormal_abs,
+    eval_mma_dot_unrounded, eval_mma_subnormal_abs, eval_wgmma_ab_intervals,
+    eval_wgmma_dot_unrounded, eval_wgmma_subnormal_abs,
 };
 
 use super::domain::{

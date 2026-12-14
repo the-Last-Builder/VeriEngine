@@ -12,7 +12,7 @@ use verikernel::spec::{
     NumericsPolicy, OpSpec, ParamSpec, PointwiseOp, ReduceKind, ScatterMode, SpecDType, TensorNode,
     eval_op_spec, eval_op_spec_encoded,
 };
-use verikernel::verify::{Domain, Verdict, VerifyConfig, verify_ptx};
+use verikernel::verify::{Domain, DomainStatus, Verdict, VerifyConfig, verify_ptx};
 
 fn f32_bytes(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
@@ -2484,5 +2484,122 @@ fn multiwarp_mma_tiled_flash_attention2_unbounded_dynamic() {
             .any(|f| f.domain == Domain::Functional && f.code == "OnlineSoftmaxRescaleViolation"),
         "expected OnlineSoftmaxRescaleViolation on unrescaled %f19, got: {:#?}",
         rep_o19.failures
+    );
+}
+
+#[test]
+fn tiled_mma_causal_attention_rejects_missing_intra_tile_selp_mask() {
+    let mut dims = BTreeMap::new();
+    dims.insert("seq_q".to_string(), dim_unbounded(32, Some(32)));
+    dims.insert("seq_kv".to_string(), dim_unbounded(16, Some(16)));
+    dims.insert("head_dim".to_string(), dim_eq(32));
+    let spec = OpSpec {
+        op_name: "fa_causal_mask_neg".to_string(),
+        dims,
+        params: vec![
+            buf_param(
+                "q",
+                SpecDType::Bf16,
+                &["seq_q", "head_dim"],
+                BufferAccess::In,
+            ),
+            buf_param(
+                "k",
+                SpecDType::Bf16,
+                &["seq_kv", "head_dim"],
+                BufferAccess::In,
+            ),
+            buf_param(
+                "v",
+                SpecDType::Bf16,
+                &["seq_kv", "head_dim"],
+                BufferAccess::In,
+            ),
+            buf_param(
+                "out",
+                SpecDType::F32,
+                &["seq_q", "head_dim"],
+                BufferAccess::Out,
+            ),
+            buf_param("lse", SpecDType::F32, &["seq_q"], BufferAccess::Out),
+            scalar_dim("n_q", "seq_q"),
+            scalar_dim("n_kv", "seq_kv"),
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: true,
+            tolerance: None,
+        },
+        math: vec![TensorNode::Attention {
+            out: "out".to_string(),
+            q: "q".to_string(),
+            k: "k".to_string(),
+            v: "v".to_string(),
+            scale: 1.0 / (32.0_f64).sqrt(),
+            causal: true,
+            swa_window: None,
+            varlen_cu_seqlens: None,
+            out_lse: Some("lse".to_string()),
+            page_table: None,
+            kv_lens: None,
+            score_softcap: None,
+            score_bias: None,
+            sinks: None,
+        }],
+    };
+    let launch = default_launch(
+        "fa2_2warp_mma_32x16x32_bf16",
+        ["cdiv(seq_q, 32)", "1", "1"],
+        [64, 1, 1],
+        5_120,
+    );
+    let ptx = build_multiwarp_mma_fa2_ptx();
+
+    // Mutation 1: strip all intra-tile `-Inf` causal `selp.f32` masks while keeping the tile-level
+    // KV loop bound intact; tiled MMA causal attention must fail closed!
+    let no_mask_ptx: String = ptx
+        .lines()
+        .filter(|l| !l.contains("selp.f32") || !l.contains("0fff800000"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_ne!(no_mask_ptx, ptx);
+    let rep_no_mask = verify_ptx(
+        &no_mask_ptx,
+        &spec,
+        &launch,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_ne!(
+        rep_no_mask.verdict,
+        Verdict::Pass,
+        "tiled MMA causal Attention missing intra-tile selp mask must fail"
+    );
+    assert_ne!(
+        rep_no_mask.domains.get(&Domain::Functional),
+        Some(&DomainStatus::Pass),
+        "missing intra-tile causal selp mask must reject Functional: {:#?}",
+        rep_no_mask.failures
+    );
+
+    // Mutation 2: drop the `ln(2)` multiplier (`0f3f317218`) after `lg2.approx` in LSE epilogue.
+    let bad_lse_ptx = ptx.replace("0f3f317218", "0f3f800000");
+    assert_ne!(bad_lse_ptx, ptx);
+    let rep_lse = verify_ptx(
+        &bad_lse_ptx,
+        &spec,
+        &launch,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_ne!(
+        rep_lse.verdict,
+        Verdict::Pass,
+        "LSE using base-2 lg2 without ln(2) factor must fail"
+    );
+    assert_ne!(
+        rep_lse.domains.get(&Domain::Functional),
+        Some(&DomainStatus::Pass),
+        "LSE missing ln(2) conversion must reject Functional: {:#?}",
+        rep_lse.failures
     );
 }

@@ -165,7 +165,7 @@ pub(in super::super) fn eval_mma_subnormal_abs(
     )
 }
 
-fn eval_wgmma_ab_intervals(
+pub(in super::super) fn eval_wgmma_ab_intervals(
     inst: &PtxInst,
     desc: &WgmmaDescriptor,
     st: &BlockState,

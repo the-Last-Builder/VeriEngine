@@ -439,7 +439,21 @@ fn execute_tma_tensor(
             .any(|m| m.starts_with("multicast"))
             && inst.operands.len() >= 4
         {
-            let mask = ctx.eval_u64(req_op(inst, 3)?, th.regs, inst.line)? as u32;
+            let mask_u64 = ctx.eval_u64(req_op(inst, 3)?, th.regs, inst.line)?;
+            if mask_u64 == 0
+                || (smems.len() < 64 && mask_u64 >= (1u64 << smems.len()))
+                || mask_u64 > u64::from(u32::MAX)
+            {
+                return Err(SimError {
+                    line: inst.line,
+                    kind: SimErrorKind::InvalidOperand,
+                    message: format!(
+                        "invalid TMA multicast CTA mask 0x{mask_u64:x} for cluster size {}",
+                        smems.len()
+                    ),
+                });
+            }
+            let mask = mask_u64 as u32;
             let off = (dst_raw % CLUSTER_SMEM_STRIDE) as usize;
             let mb_off = (mb_raw % CLUSTER_SMEM_STRIDE) as usize;
             (0..smems.len())
@@ -470,16 +484,18 @@ fn execute_tma_tensor(
             });
         }
 
-        // Materialize swizzled tile buffer once, then copy to each target CTA and credit mbarrier.
-        let mut tile_buf = vec![0u8; layout.tile_bytes];
+        // Materialize unswizzled logical tile buffer once (recording global reads once), then apply
+        // hardware physical-address TMA swizzling `apply_tma_swizzle(smem_base + lin_off, swizzle)`
+        // per target CTA and credit its mbarrier.
+        let mut linear_buf = vec![0u8; layout.tile_bytes];
         for idx in 0..layout.total_elems {
-            let swiz_off = apply_tma_swizzle(idx * tmap.elem_bytes, tmap.swizzle);
-            let dst_slice = tile_buf
-                .get_mut(swiz_off..swiz_off.saturating_add(tmap.elem_bytes))
+            let lin_off = idx * tmap.elem_bytes;
+            let dst_slice = linear_buf
+                .get_mut(lin_off..lin_off.saturating_add(tmap.elem_bytes))
                 .ok_or_else(|| SimError {
                     line: inst.line,
                     kind: SimErrorKind::SharedOob,
-                    message: "TMA swizzled offset exceeds tile buffer".to_string(),
+                    message: "TMA linear offset exceeds tile buffer".to_string(),
                 })?;
             if let Some(g_elem_idx) = layout.resolve_global_elem(idx, &coord_vals, tmap) {
                 let g_off = g_elem_idx.saturating_mul(tmap.elem_bytes);
@@ -522,6 +538,24 @@ fn execute_tma_tensor(
                         "TMA G2S shared destination {smem_base} is not 16-byte aligned"
                     ),
                 });
+            }
+            let mut tile_buf = vec![0u8; layout.tile_bytes];
+            for idx in 0..layout.total_elems {
+                let lin_off = idx * tmap.elem_bytes;
+                let phys_dst = apply_tma_swizzle(smem_base + lin_off, tmap.swizzle);
+                let rel_dst = phys_dst
+                    .checked_sub(smem_base)
+                    .filter(|&r| r.saturating_add(tmap.elem_bytes) <= layout.tile_bytes)
+                    .ok_or_else(|| SimError {
+                        line: inst.line,
+                        kind: SimErrorKind::SharedOob,
+                        message: format!(
+                            "TMA G2S physical swizzle destination {phys_dst} escapes tile [{smem_base}..{})",
+                            smem_base + layout.tile_bytes
+                        ),
+                    })?;
+                tile_buf[rel_dst..rel_dst + tmap.elem_bytes]
+                    .copy_from_slice(&linear_buf[lin_off..lin_off + tmap.elem_bytes]);
             }
             smems[target_cta].write_slice(
                 smem_base,
@@ -596,8 +630,19 @@ fn execute_tma_tensor(
             // TMA S2G clips out-of-bounds coordinates silently.
             continue;
         };
-        let swiz_off = apply_tma_swizzle(idx * tmap.elem_bytes, tmap.swizzle);
-        let src_off = smem_base + swiz_off;
+        let src_off = apply_tma_swizzle(smem_base + idx * tmap.elem_bytes, tmap.swizzle);
+        if src_off < smem_base
+            || src_off.saturating_add(tmap.elem_bytes) > smem_base.saturating_add(layout.tile_bytes)
+        {
+            return Err(SimError {
+                line: inst.line,
+                kind: SimErrorKind::SharedOob,
+                message: format!(
+                    "TMA S2G physical swizzle source {src_off} escapes tile [{smem_base}..{})",
+                    smem_base + layout.tile_bytes
+                ),
+            });
+        }
         let bytes = smems[th.cta_idx]
             .bytes
             .get(src_off..src_off.saturating_add(tmap.elem_bytes))
@@ -655,24 +700,40 @@ fn execute_tma_linear(
             let mb_u64 = ctx.eval_mem_addr(req_op(inst, 3)?, th.regs, inst.line)?;
             let mb_raw = eval_smem_addr_u32(mb_u64, inst.line)?;
             let is_cluster = inst.has_modifier("shared::cluster");
-            let target_ctas: Vec<(usize, usize, usize, usize)> =
-                if inst.modifiers.iter().any(|m| m.starts_with("multicast"))
-                    && inst.operands.len() >= 5
+            let target_ctas: Vec<(usize, usize, usize, usize)> = if inst
+                .modifiers
+                .iter()
+                .any(|m| m.starts_with("multicast"))
+                && inst.operands.len() >= 5
+            {
+                let mask_u64 = ctx.eval_u64(req_op(inst, 4)?, th.regs, inst.line)?;
+                if mask_u64 == 0
+                    || (smems.len() < 64 && mask_u64 >= (1u64 << smems.len()))
+                    || mask_u64 > u64::from(u32::MAX)
                 {
-                    let mask = ctx.eval_u64(req_op(inst, 4)?, th.regs, inst.line)? as u32;
-                    let off = (dst_raw % CLUSTER_SMEM_STRIDE) as usize;
-                    let mb_off = (mb_raw % CLUSTER_SMEM_STRIDE) as usize;
-                    (0..smems.len())
-                        .filter(|&r| (mask & (1u32 << r)) != 0)
-                        .map(|r| (r, off, r, mb_off))
-                        .collect()
-                } else {
-                    let (target_cta, smem_base) =
-                        decode_smem_addr(dst_raw, th.cta_idx, smems.len(), is_cluster, inst.line)?;
-                    let (mb_cta, mb_off) =
-                        decode_smem_addr(mb_raw, th.cta_idx, smems.len(), is_cluster, inst.line)?;
-                    vec![(target_cta, smem_base, mb_cta, mb_off)]
-                };
+                    return Err(SimError {
+                        line: inst.line,
+                        kind: SimErrorKind::InvalidOperand,
+                        message: format!(
+                            "invalid linear TMA multicast CTA mask 0x{mask_u64:x} for cluster size {}",
+                            smems.len()
+                        ),
+                    });
+                }
+                let mask = mask_u64 as u32;
+                let off = (dst_raw % CLUSTER_SMEM_STRIDE) as usize;
+                let mb_off = (mb_raw % CLUSTER_SMEM_STRIDE) as usize;
+                (0..smems.len())
+                    .filter(|&r| (mask & (1u32 << r)) != 0)
+                    .map(|r| (r, off, r, mb_off))
+                    .collect()
+            } else {
+                let (target_cta, smem_base) =
+                    decode_smem_addr(dst_raw, th.cta_idx, smems.len(), is_cluster, inst.line)?;
+                let (mb_cta, mb_off) =
+                    decode_smem_addr(mb_raw, th.cta_idx, smems.len(), is_cluster, inst.line)?;
+                vec![(target_cta, smem_base, mb_cta, mb_off)]
+            };
             let (buf_idx, off) = gmem.resolve_addr(src_global, inst.line)?;
             let loaded =
                 gmem.read_bytes_region(buf_idx, off, size_bytes, th.pdl_waited, inst.line)?;

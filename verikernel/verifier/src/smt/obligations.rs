@@ -5,23 +5,83 @@ use super::shared_init::emit_shared_read_initialized_qflia;
 use super::{
     ClonedVarSets, ObligationContext, emit_physical_smem_byte_expr, fmt_cmp_op, fmt_int,
     fmt_linear_cmp, fmt_linear_cmp_by_set, fmt_linear_expr, fmt_linear_expr_by_set,
+    xor_swizzle_bits,
 };
 use crate::ptx::VarTable;
+use crate::ptx::sym::{expr_scale, expr_sub};
 use crate::spec::BufferElemInvariant;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use verikernel_core::ir::{
     ArithObligation, AtomicScope, CmpOp, LinearCmp, LinearExpr, LoopBound, LoopKind, MmaKind,
+    SwizzleKind,
 };
+
+#[allow(clippy::too_many_arguments)]
+fn can_elide_bijective_same_swizzle(
+    byte_offset: &LinearExpr,
+    swizzle: SwizzleKind,
+    swizzle_row: &Option<LinearExpr>,
+    width_bytes: u32,
+    other_byte_offset: &LinearExpr,
+    other_swizzle: SwizzleKind,
+    other_swizzle_row: &Option<LinearExpr>,
+    other_width_bytes: u32,
+    vars: &VarTable,
+) -> bool {
+    if swizzle != other_swizzle {
+        return false;
+    }
+    let Some(bits) = xor_swizzle_bits(swizzle) else {
+        return false;
+    };
+    let (Some(r1), Some(r2)) = (swizzle_row.as_ref(), other_swizzle_row.as_ref()) else {
+        return false;
+    };
+    if width_bytes == 0
+        || other_width_bytes == 0
+        || width_bytes > 16
+        || other_width_bytes > 16
+        || !width_bytes.is_power_of_two()
+        || !other_width_bytes.is_power_of_two()
+    {
+        return false;
+    }
+    if !vars.expr_is_provably_nonneg(byte_offset)
+        || !vars.expr_is_provably_nonneg(other_byte_offset)
+        || !vars.expr_is_multiple_of(byte_offset, i64::from(width_bytes))
+        || !vars.expr_is_multiple_of(other_byte_offset, i64::from(other_width_bytes))
+    {
+        return false;
+    }
+    let period = 16i64 << bits;
+    let w1 = i64::from(width_bytes);
+    let w2 = i64::from(other_width_bytes);
+    for k in [1i64, 2, 4, 8] {
+        let pitch = period * k;
+        let rem1 = expr_sub(byte_offset, &expr_scale(r1, pitch));
+        let rem2 = expr_sub(other_byte_offset, &expr_scale(r2, pitch));
+        if let (Some((lo1, hi1)), Some((lo2, hi2))) =
+            (vars.expr_bounds(&rem1), vars.expr_bounds(&rem2))
+            && lo1 >= 0
+            && hi1 + w1 <= pitch
+            && lo2 >= 0
+            && hi2 + w2 <= pitch
+        {
+            return true;
+        }
+    }
+    false
+}
 
 fn checked_dim_upper(dim: &LinearExpr, vars: &VarTable) -> Option<i64> {
     if dim.terms.is_empty() {
-        return Some(dim.constant);
+        return (dim.constant > 0).then_some(dim.constant);
     }
     if dim.terms.len() == 1 && dim.terms[0].coeff > 0 {
         let max_c = vars.get(dim.terms[0].var_id)?.max_val?;
         let prod = dim.terms[0].coeff.checked_mul(max_c)?;
-        return dim.constant.checked_add(prod);
+        return dim.constant.checked_add(prod).filter(|&u| u > 0);
     }
     None
 }
@@ -238,26 +298,45 @@ pub(super) fn emit_obligation_assertions(
                 };
                 emit_distinct_threads_assertion(out, ctx.var_table, sfx, extra_rank);
             }
-            let o1 = emit_physical_smem_byte_expr(
-                out,
-                "sw1",
+            let (o1, o2) = if can_elide_bijective_same_swizzle(
                 byte_offset,
                 *swizzle,
                 swizzle_row,
-                ctx.var_table,
-                "",
-                None,
-            );
-            let o2 = emit_physical_smem_byte_expr(
-                out,
-                "sw2",
+                *width_bytes,
                 other_byte_offset,
                 *other_swizzle,
                 other_swizzle_row,
+                *other_width_bytes,
                 ctx.var_table,
-                sfx,
-                Some(cloned),
-            );
+            ) {
+                (
+                    fmt_linear_expr(byte_offset, ""),
+                    fmt_linear_expr_by_set(other_byte_offset, sfx, cloned),
+                )
+            } else {
+                (
+                    emit_physical_smem_byte_expr(
+                        out,
+                        "sw1",
+                        byte_offset,
+                        *swizzle,
+                        swizzle_row,
+                        ctx.var_table,
+                        "",
+                        None,
+                    ),
+                    emit_physical_smem_byte_expr(
+                        out,
+                        "sw2",
+                        other_byte_offset,
+                        *other_swizzle,
+                        other_swizzle_row,
+                        ctx.var_table,
+                        sfx,
+                        Some(cloned),
+                    ),
+                )
+            };
             let w1 = i64::from(*width_bytes);
             let w2 = i64::from(*other_width_bytes);
             if *atomic_same_addr_ok && *width_bytes == *other_width_bytes {

@@ -212,7 +212,7 @@ pub(crate) fn discharge_obligations(
                 qflia_preamble_status = Some(Ok(()));
                 for (pos, r) in lia_indices.into_iter().zip(lia_res) {
                     let eff_ob = pruned_owned[pos].as_ref().unwrap_or(&obligations[pos]);
-                    // Confirm any non-Proved Stage-1 SharedReadInitialized (with writers) using
+                    // Confirm any non-Proved QF fast-path SharedReadInitialized (with writers) using
                     // exact quantified Presburger LIA to eliminate same-thread witness false
                     // positives cleanly.
                     if matches!(eff_ob, ArithObligation::SharedReadInitialized { writers, .. } if !writers.is_empty())
@@ -528,11 +528,11 @@ fn discharge_batch_incremental(
     for (i, ob) in obs.iter().enumerate() {
         let mut body = String::new();
         emit_obligation_assertions(&mut body, ob, ctx, &clones);
-        let skip_stage1_model = matches!(
+        let skip_qf_model = matches!(
             ob,
             ArithObligation::SharedReadInitialized { writers, .. } if !writers.is_empty()
         );
-        let key = (skip_stage1_model, body);
+        let key = (skip_qf_model, body);
         if let Some(&slot) = dedup_slot.get(&key) {
             unique_queries[slot].3.push(i);
         } else {
@@ -544,16 +544,37 @@ fn discharge_batch_incremental(
     }
 
     let active_vars = collect_active_vars_for_batch(ctx.var_table, &unique_queries);
+    let cloned_cone_t2 = collect_cloned_cone_vars(ctx.var_table, &unique_queries, include_t2_arr);
+    let cloned_cone_cg = if include_c2 || include_g2 {
+        Some(collect_cloned_cone_vars(
+            ctx.var_table,
+            &unique_queries,
+            true,
+        ))
+    } else {
+        None
+    };
     let pruned_clones = ClonedVarSets {
-        t2: clones.t2.intersection(&active_vars).copied().collect(),
-        c2: clones
-            .c2
-            .as_ref()
-            .map(|s| s.intersection(&active_vars).copied().collect()),
-        g2: clones
-            .g2
-            .as_ref()
-            .map(|s| s.intersection(&active_vars).copied().collect()),
+        t2: clones
+            .t2
+            .iter()
+            .copied()
+            .filter(|id| active_vars.contains(id) && cloned_cone_t2.contains(id))
+            .collect(),
+        c2: clones.c2.as_ref().map(|s| {
+            let cone = cloned_cone_cg.as_ref().unwrap_or(&cloned_cone_t2);
+            s.iter()
+                .copied()
+                .filter(|id| active_vars.contains(id) && cone.contains(id))
+                .collect()
+        }),
+        g2: clones.g2.as_ref().map(|s| {
+            let cone = cloned_cone_cg.as_ref().unwrap_or(&cloned_cone_t2);
+            s.iter()
+                .copied()
+                .filter(|id| active_vars.contains(id) && cone.contains(id))
+                .collect()
+        }),
     };
 
     let mut batch_script = emit_var_preamble_with_clones(
@@ -596,7 +617,7 @@ fn discharge_batch_incremental(
         };
         obs.len()
     ];
-    for (ui, (skip_stage1_model, _, rep_idx, members)) in unique_queries.iter().enumerate() {
+    for (ui, (skip_qf_model, _, rep_idx, members)) in unique_queries.iter().enumerate() {
         let query_outcomes: Vec<(&'static str, Result<String, String>)> = per_solver
             .iter()
             .map(|(s, r)| {
@@ -608,10 +629,10 @@ fn discharge_batch_incremental(
             })
             .collect();
 
-        // Skip model fetching on Stage-1 SharedReadInitialized with writers: non-Proved results
+        // Skip model fetching on QF fast-path SharedReadInitialized with writers: non-Proved results
         // are immediately promoted to exact quantified LIA, which fetches the true witness.
         let res = combine_single_outcomes(&query_outcomes, || {
-            if *skip_stage1_model {
+            if *skip_qf_model {
                 return BTreeMap::new();
             }
             let solver = first_sat_solver(&query_outcomes);
@@ -855,6 +876,89 @@ fn collect_active_vars_for_batch(
         }
     }
     active
+}
+
+/// Computes the transitive cone of influence for cloned thread/CTA/grid copies (`_t2`, `_c2`, `_g2`),
+/// seeding from variables referenced by the batch queries, launch coordinates, and (when needed)
+/// array reads, without duplicating unrelated loop/ring Diophantine variables into cloned scopes.
+fn collect_cloned_cone_vars(
+    vars: &VarTable,
+    unique_queries: &[(bool, String, usize, Vec<usize>)],
+    include_arr: bool,
+) -> BTreeSet<u32> {
+    let mut cone = BTreeSet::new();
+    for (_, body, _, _) in unique_queries {
+        scan_smt_body_var_ids(body, &mut cone);
+    }
+    for v in vars.all() {
+        if v.is_coord() || (include_arr && v.array_read.is_some()) {
+            cone.insert(v.id);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let snapshot: Vec<u32> = cone.iter().copied().collect();
+        for vid in snapshot {
+            let Some(v) = vars.get(vid) else {
+                continue;
+            };
+            let before = cone.len();
+            if let Some(def) = &v.linear_def {
+                collect_expr_var_ids(def, &mut cone);
+            }
+            if let Some((cmp, t_e, f_e)) = &v.ite_def {
+                collect_cmp_var_ids(cmp, &mut cone);
+                collect_expr_var_ids(t_e, &mut cone);
+                collect_expr_var_ids(f_e, &mut cone);
+            }
+            if let Some(ar) = &v.array_read {
+                collect_expr_var_ids(&ar.row, &mut cone);
+                collect_expr_var_ids(&ar.col, &mut cone);
+            }
+            if cone.len() > before {
+                changed = true;
+            }
+        }
+        for (lhs, rhs) in vars.equalities() {
+            if expr_mentions_any(lhs, &cone) || expr_mentions_any(rhs, &cone) {
+                let before = cone.len();
+                collect_expr_var_ids(lhs, &mut cone);
+                collect_expr_var_ids(rhs, &mut cone);
+                if cone.len() > before {
+                    changed = true;
+                }
+            }
+        }
+        for cmp in vars.extra_cmps() {
+            if cmp_mentions_any(cmp, &cone) {
+                let before = cone.len();
+                collect_cmp_var_ids(cmp, &mut cone);
+                if cone.len() > before {
+                    changed = true;
+                }
+            }
+        }
+        for v in vars.all() {
+            if cone.contains(&v.id) {
+                continue;
+            }
+            let touches = v
+                .linear_def
+                .as_ref()
+                .is_some_and(|e| expr_mentions_any(e, &cone))
+                || v.ite_def.as_ref().is_some_and(|(cmp, t_e, f_e)| {
+                    cmp_mentions_any(cmp, &cone)
+                        || expr_mentions_any(t_e, &cone)
+                        || expr_mentions_any(f_e, &cone)
+                });
+            if touches && v.kind != VarKind::RingStagePrev {
+                cone.insert(v.id);
+                changed = true;
+            }
+        }
+    }
+    cone
 }
 
 fn emit_var_preamble_with_clones(

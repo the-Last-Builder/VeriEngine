@@ -1,6 +1,6 @@
 # verikernel
 
-Formal verification and isolated authoring system for NVIDIA Blackwell (`sm_120` / `sm_120a`) PTX kernels.
+Formal verification and isolated authoring system for NVIDIA Hopper (`sm_90` / `sm_90a`) and Blackwell (`sm_120` / `sm_120a`) PTX kernels.
 
 Given a declarative operator specification (`OpSpec`), an optimizer-owned launch binding (`LaunchBinding`), and raw untrusted `.ptx` source, `verikernel` proves or refutes (with concrete SMT counterexample witnesses) whether the PTX satisfies five orthogonal domains — `contract`, `memory`, `sync`, `functional`, and `numerics` — before permitting `.cubin` compilation and `makos` `OpCandidate` emission.
 
@@ -12,7 +12,7 @@ Given a declarative operator specification (`OpSpec`), an optimizer-owned launch
 |---|---|---|---|
 | `verikernel-core` | `verikernel/core/` | Unified N-D Canonical-PTX IR, Verus-verified VC generator, swizzle/MMA/collective/softmax/loop proofs, and live-called `linear`/`numerics`/`algebra` proof engines | **Zero TCB** (966 verified, 0 errors), dual-SMT (`Z3 ∧ CVC5`) with `--no-cheating`, direct dep `vstd` only |
 | `verikernel` | `verikernel/verifier/` | Pure-CPU PTX parser, single-source ABI resolver, 14-primitive `OpSpec` evaluator, silicon-calibrated simulator, dual-SMT (`Z3 ∧ CVC5`) discharge engine, and 5-domain verifier | Zero `unsafe`, zero FFI, zero `makos-*`/`cuda`/`toml`/unseeded-RNG deps |
-| `verikernel-dsl` | `verikernel/dsl/` | ThunderKittens-inspired Blackwell `sm_120a` PTX authoring eDSL (`KernelBuilder`, `ExternSmemArena`, `SmemSlice`, `TensorMapHandle`, `SwizzledTile`, `Mbarrier`, `MmaAcc`, `MmaLaneCoords`) | **Zero dependencies** (pure `std`, enforced in TOML and `cargo tree --edges all`), zero trust |
+| `verikernel-dsl` | `verikernel/dsl/` | ThunderKittens-inspired Hopper (`sm_90`/`sm_90a`) & Blackwell (`sm_120a`) PTX authoring eDSL (`KernelBuilder`, `ExternSmemArena`, `SmemSlice`, `TensorMapHandle`, `SwizzledTile`, `Mbarrier`, `MmaAcc`, `MmaLaneCoords`) | **Zero dependencies** (pure `std`, enforced in TOML and `cargo tree --edges all`), zero trust |
 | `verikernel-cli` | `verikernel/cli/` | Thin 2-subcommand CLI (`verify`, `compile`) and sole `makos` `OpCandidate` adapter with unified structured text/`--json` protocol | Zero `unsafe`, unconditional full dual-SMT + atomic zero-spill `ptxas` gate on `compile` |
 
 ## Quickstart
@@ -50,13 +50,28 @@ verikernel compile \
   --op cluster_gemv
 ```
 
-## Real `sm_120` Hardware Validation
+## Real Hopper (`sm_90a`) & Blackwell (`sm_120`) Hardware Validation
 
-All hardware calibration and validation artifacts are recorded on **`NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`** (CC `12.0`, CUDA Driver API `13020`, `ptxas` 13.0) and cryptographically SHA-256-pinned into offline CPU CI (`just check verikernel-dual`):
+Hardware calibration and SOTA parity artifacts are recorded on **`NVIDIA H20`** (Hopper, CC `9.0`, driver `13000`, `ptxas` 13.0) and **`NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`** (Blackwell, CC `12.0`, driver `13020`, `ptxas` 13.0), and cryptographically SHA-256-pinned into offline CPU CI (`just check verikernel-dual`):
 
-1. **Micro-kernel, HPEC Tensor Core & SFU Calibration (`tests/silicon_calibration.rs`, `tests/data/sm120_silicon_vectors.json`)**: `23/23` standalone `sm_120a` micro-kernels and `512/512` HPEC BFMA stress cases (`BF16`, `F16 -> F32`, `F16 -> F16`, `MXFP8`, `NVFP4`) match `simulate_grid` bit-for-bit (`0`-ULP, `0` bit diffs), and all `11/11` SFU accuracy sweeps stay strictly inside `hw_numerics::sfu_envelope`.
-2. **Quantitative `ErrorTolerance` Silicon Validation (`tests/silicon_error_bounds.rs`, `corpus/hw_calibration/sm120_error_bounds_calibration.json`)**: `19` statically certified kernels (`20` certified outputs spanning all 4 MMA kinds, `D=32`/`D=256` RMSNorm, wide-domain SwiGLU, GeLU-tanh, RoPE, Causal Conv1D + SiLU / PDL, Split-K atomic `red.global.add.f32`, Online Softmax SWA BF16, 2-warp MMA FlashAttention-2 `out` + `lse`, and all 4 adversarial corpus blue tolerance kernels) × `256` adversarial + stratified random trials = **`4,864` silicon launches / `2,056,192` output elements** with **`0` tolerance violations** and **`0`-ULP bit-exact** simulator parity across all 7 pure MMA/FMA kernels and both `state_inout` buffers.
-3. **Flagship Parity (`tests/flagship_silicon_report.rs`, `tests/data/sm120_flagship_hw_report.json`)**: All 8 flagship kernels (`verikernel/corpus/flagship/`) pass 5-domain dual-SMT verification (`Z3 ∧ CVC5`), zero-spill `ptxas -O3 -arch=sm_120a` compilation, and full-buffer silicon parity against `eval_op_spec` and `simulate_grid` (`0`-ULP bit-exact on all `F32` flagship outputs, `<= 1` BF16 ULP on SFU-heavy BF16 kernels):
+1. **Production-Scale SOTA Flagship Kernels (`tests/sota_flagship_kernels.rs`, `corpus/sota_{sm90a,sm120a}/`, `tests/data/{sm90a,sm120}_sota_hw_report.json`)**: All **10/10** production-scale warp-specialized TMA + Tensor Core kernels (`5/5` Hopper `sm_90a` + `5/5` Blackwell `sm_120a`) pass 5-domain Dual-SMT verification (`Z3 ∧ CVC5`), full CPU simulator parity, `0`-spill `ptxas -O3` compilation within hardware register/SMEM launch limits, and live silicon interleaved A-B/B-A parity at **`0.983x–1.096x` SOTA** (`>= 0.95x` gate):
+
+| Target | Kernel | Workload | Regs / Spills | SOTA Baseline | Verified Speedup (`sota / vk`) | Max Abs Err |
+|---|---|---|---|---|---|---|
+| `sm_90a` (H20) | `tiled_gemm_bf16_wgmma` | BF16 `4096^3` | `58` / `0 B` | Autotuned `cuBLASLt` BF16 | **`1.0016x`** | `0.0` |
+| `sm_90a` (H20) | `tiled_gemm_fp8_wgmma` | FP8 E4M3 `4096^3` | `75` / `0 B` | Autotuned `cuBLASLt` FP8 | **`1.0070x`** | `0.0` |
+| `sm_90a` (H20) | `flash_attention_gqa_wgmma` | Causal GQA `B=4, Hq=32, Hkv=8, S=4096, D=128` | `126` / `0 B` | `PyTorch SDPA` | **`0.9831x`** | `4.88e-4` |
+| `sm_90a` (H20) | `gated_delta_rule_step` | Slot-indexed `B=256, H=32, Dk=64, Dv=128` | `32` / `0 B` | `nvcc -O3` CUDA C++ | **`1.0267x`** | `1.49e-7` |
+| `sm_90a` (H20) | `grouped_moe_gemm_bf16_wgmma` | Grouped MoE `E=8, M=4096, N=4096, K=4096` | `90` / `0 B` | Autotuned `cuBLASLt` | **`1.0042x`** | `0.0` |
+| `sm_120a` (RTX PRO 6000) | `tiled_gemm_bf16_mma` | BF16 `4096^3` | `165` / `0 B` | Autotuned `cuBLASLt` BF16 | **`0.9873x`** | `0.0` |
+| `sm_120a` (RTX PRO 6000) | `tiled_gemm_nvfp4_mma` | NVFP4 `4096^3` (`e2m1`+`ue4m3`) | `168` / `0 B` | Autotuned `cuBLASLt` NVFP4 | **`1.0003x`** | `0.0` |
+| `sm_120a` (RTX PRO 6000) | `flash_attention_gqa_mma` | Causal GQA `B=4, Hq=32, Hkv=8, S=4096, D=128` | `168` / `0 B` | `PyTorch SDPA` | **`0.9974x`** | `9.77e-4` |
+| `sm_120a` (RTX PRO 6000) | `gated_delta_rule_step` | Slot-indexed `B=256, H=32, Dk=64, Dv=128` | `36` / `0 B` | `nvcc -O3` CUDA C++ | **`1.0109x`** | `1.49e-7` |
+| `sm_120a` (RTX PRO 6000) | `grouped_moe_gemm_bf16_mma` | Grouped MoE `E=8, M=4096, N=4096, K=4096` | `124` / `0 B` | Autotuned `cuBLASLt` | **`1.0957x`** | `0.0` |
+
+2. **Micro-kernel, HPEC Tensor Core & SFU Calibration (`tests/sm90a_silicon_calibration.rs`, `tests/silicon_calibration.rs`, `tests/data/{sm90a,sm120}_silicon_vectors.json`)**: `40` Hopper `sm_90a` modules (`8,116/8,116` Tensor Core outputs bit-exact across 7 families, `640` `e5m2` conversions, `10` E2E TMA/`wgmma` kernels), `23/23` standalone `sm_120a` micro-kernels, and `512/512` HPEC BFMA stress cases (`BF16`, `F16 -> F32`, `F16 -> F16`, `MXFP8`, `NVFP4`) match `simulate_grid` bit-for-bit (`0`-ULP, `0` bit diffs), and all `11/11` Hopper and Blackwell SFU accuracy sweeps stay strictly inside `hw_numerics::sfu_envelope`.
+3. **Quantitative `ErrorTolerance` Silicon Validation (`tests/silicon_error_bounds.rs`, `corpus/hw_calibration/sm120_error_bounds_calibration.json`)**: `19` statically certified kernels (`20` certified outputs spanning all 4 MMA kinds, `D=32`/`D=256` RMSNorm, wide-domain SwiGLU, GeLU-tanh, RoPE, Causal Conv1D + SiLU / PDL, Split-K atomic `red.global.add.f32`, Online Softmax SWA BF16, 2-warp MMA FlashAttention `out` + `lse`, and all 4 adversarial corpus blue tolerance kernels) × `256` adversarial + stratified random trials = **`4,864` silicon launches / `2,056,192` output elements** with **`0` tolerance violations** and **`0`-ULP bit-exact** simulator parity across all 7 pure MMA/FMA kernels and both `state_inout` buffers.
+4. **Reference Micro-Flagship Parity (`tests/flagship_silicon_report.rs`, `tests/data/sm120_flagship_hw_report.json`)**: All 8 reference micro-flagship kernels (`verikernel/corpus/flagship/`) pass 5-domain dual-SMT verification (`Z3 ∧ CVC5`), zero-spill `ptxas -O3 -arch=sm_120a` compilation, and full-buffer silicon parity against `eval_op_spec` and `simulate_grid` (`0`-ULP bit-exact on all `F32` outputs, `<= 1` BF16 ULP on SFU-heavy BF16 kernels):
 
 | Flagship Kernel | Features | Regs / SMEM / Spills | Baseline Class | Interleaved Parity vs `nvcc -O3 -arch=sm_120a` |
 |---|---|---|---|---|
@@ -73,6 +88,6 @@ All hardware calibration and validation artifacts are recorded on **`NVIDIA RTX 
 
 - [Architecture](docs/architecture.md) — 4-crate DAG, PTX-as-ground-truth pipeline, single-source ABI resolution, and atomic `makos` integration boundary.
 - [TCB & Audit Gates](docs/tcb-and-audit.md) — `verikernel-core` Zero-TCB dual-SMT proofs (`ir.rs`, `checker.rs`, `swizzle.rs`, `lifting.rs`, `linear.rs`, `numerics/`, `algebra/`), all 7 `tree-sitter-verus` `ast-grep` rules, `audit-tcb.sh`, 3-layer translation validation, and honest end-to-end trust assumptions.
-- [Specification & Verification Semantics](docs/spec-and-semantics.md) — `OpSpec`, `LaunchBinding`, canonical `sm_120a` PTX subset, 5 verification domains, and silicon calibration.
+- [Specification & Verification Semantics](docs/spec-and-semantics.md) — `OpSpec`, `LaunchBinding`, canonical Hopper (`sm_90a`) & Blackwell (`sm_120a`) PTX subset, 5 verification domains, and silicon calibration.
 - [Authoring Primitives Guide](docs/primitives-guide.md) — Zero-dependency `verikernel-dsl` API (`KernelBuilder`, `ExternSmemArena`, `SmemSlice`, `TensorMapHandle`, `SwizzledTile`, `Mbarrier`, `MmaAcc`, `MmaLaneCoords`) and flagship authoring patterns.
-- [Coding Agent Skill](.agents/skills/verikernel/SKILL.md) — Workflow for authoring, verifying, diagnosing witnesses, and compiling `sm_120a` PTX into `makos` `OpCandidate`s.
+- [Coding Agent Skill](.agents/skills/verikernel/SKILL.md) — Workflow for authoring, verifying, diagnosing witnesses, and compiling Hopper (`sm_90a`) and Blackwell (`sm_120a`) PTX into `makos` `OpCandidate`s.

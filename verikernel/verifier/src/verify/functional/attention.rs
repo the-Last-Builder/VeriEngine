@@ -1,10 +1,13 @@
 //! Online-softmax, sliding-window, 3D GQA / paged decode, and multi-warp Tensor-Core MMA
-//! FlashAttention-2 functional verification (`QF_UFNRA` recurrence proof in `Z3 ∧ CVC5` + live
+//! FlashAttention functional verification (`QF_UFNRA` recurrence proof in `Z3 ∧ CVC5` + live
 //! causal/SWA/softcap/LSE guard extraction + loop-body symbolic evaluator on [`TensorExpr`]).
 
 use super::expr::{
     BinaryMathOp, IdxExpr, ScalarConst, TensorExpr, UnaryMathOp, expr_add, expr_binary, expr_div,
     expr_mul, expr_neg, expr_sub, expr_unary,
+};
+use super::lift::{
+    gmma_tma_atom_period, smem_tile_physically_aligned_to, tma_swizzle_physical_period,
 };
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::cfg::{CanonicalLoopShape, Cfg};
@@ -16,7 +19,9 @@ use crate::smt::{
 use crate::spec::TensorNode;
 use crate::verify::{Domain, FailureDiagnostic};
 use std::collections::{BTreeMap, BTreeSet};
-use verikernel_core::ir::{CmpOp, CoreInst, CoreStmt, LinearCmp, LinearExpr, LinearTerm, LoopKind};
+use verikernel_core::ir::{
+    CmpOp, CoreInst, CoreStmt, LinearCmp, LinearExpr, LinearTerm, LoopKind, SwizzleKind,
+};
 use verikernel_core::lifting::synthesize_do_while_body_guard;
 
 const LOG2_E_F32: f32 = std::f32::consts::LOG2_E;
@@ -134,8 +139,8 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
         return false;
     }
 
-    // 1. Locate the K/V online-softmax loop (must be a real canonical loop containing `max.f32` + `ex2`).
-    let mut kv_loop: Option<(usize, &BTreeSet<usize>, &LoopHeaderMeta)> = None;
+    // 1. Locate all canonical K/V online-softmax loops (containing `max.f32` + `ex2`).
+    let mut kv_loops: Vec<(usize, &BTreeSet<usize>, &LoopHeaderMeta)> = Vec::new();
     for (&header, nodes) in &cfg.loops {
         if matches!(
             cfg.loop_shapes.get(&header),
@@ -156,12 +161,11 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
                 .any(|i| i.opcode == "ex2")
         });
         if has_max_and_ex2 {
-            kv_loop = Some((header, nodes, meta));
-            break;
+            kv_loops.push((header, nodes, meta));
         }
     }
 
-    let Some((hdr, loop_nodes, hdr_meta)) = kv_loop else {
+    if kv_loops.is_empty() {
         failures.push(FailureDiagnostic {
             domain: Domain::Functional,
             code: "MissingAttentionKvLoop".to_string(),
@@ -172,33 +176,56 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
             witness: BTreeMap::new(),
         });
         return false;
-    };
-
-    let skip_header = !matches!(
-        cfg.loop_shapes.get(&hdr),
-        Some(CanonicalLoopShape::BottomTested {
-            header_has_exit: false,
-            ..
-        })
-    );
-    let mut body_insts: Vec<&PtxInst> = Vec::new();
-    for &b in loop_nodes {
-        if skip_header && b == hdr_meta.header_bb {
-            continue;
-        }
-        body_insts.extend(cfg.blocks[b].insts(&lowered.entry));
     }
 
-    let mut post_insts: Vec<&PtxInst> = Vec::new();
-    for (b_idx, bb) in cfg.blocks.iter().enumerate() {
-        if !loop_nodes.contains(&b_idx) && b_idx > hdr_meta.header_bb {
-            post_insts.extend(bb.insts(&lowered.entry));
-        }
-    }
+    let collect_loop_slices =
+        |hdr: usize, loop_nodes: &BTreeSet<usize>, hdr_meta: &LoopHeaderMeta| {
+            let skip_header = !matches!(
+                cfg.loop_shapes.get(&hdr),
+                Some(CanonicalLoopShape::BottomTested {
+                    header_has_exit: false,
+                    ..
+                })
+            );
+            let mut body_insts: Vec<&PtxInst> = Vec::new();
+            for &b in loop_nodes {
+                if skip_header && b == hdr_meta.header_bb {
+                    continue;
+                }
+                body_insts.extend(cfg.blocks[b].insts(&lowered.entry));
+            }
+            let mut post_bbs: BTreeSet<usize> = BTreeSet::new();
+            let mut work: Vec<usize> = Vec::new();
+            for &lb in loop_nodes {
+                for succ in cfg.blocks[lb].successors() {
+                    if !loop_nodes.contains(&succ) && post_bbs.insert(succ) {
+                        work.push(succ);
+                    }
+                }
+            }
+            while let Some(b) = work.pop() {
+                for succ in cfg.blocks[b].successors() {
+                    if !loop_nodes.contains(&succ) && post_bbs.insert(succ) {
+                        work.push(succ);
+                    }
+                }
+            }
+            let mut post_insts: Vec<&PtxInst> = Vec::new();
+            for b_idx in post_bbs {
+                post_insts.extend(cfg.blocks[b_idx].insts(&lowered.entry));
+            }
+            (body_insts, post_insts)
+        };
 
-    // Dispatch to multi-warp Tensor-Core MMA tiled FlashAttention-2 verifier when the K/V loop uses `mma`.
-    let has_mma = body_insts.iter().any(|i| i.opcode == "mma");
-    if has_mma {
+    // Dispatch to multi-warp / multi-warpgroup Tensor-Core tiled FlashAttention verifier when any
+    // consumer K/V loop uses `mma` or `wgmma.mma_async`.
+    let any_tensor_core = kv_loops.iter().any(|&(hdr, loop_nodes, hdr_meta)| {
+        let (body_insts, _) = collect_loop_slices(hdr, loop_nodes, hdr_meta);
+        body_insts
+            .iter()
+            .any(|i| i.opcode == "mma" || (i.opcode == "wgmma" && i.has_modifier("mma_async")))
+    });
+    if any_tensor_core {
         if page_table.is_some() || kv_lens.is_some() {
             inconclusives.push(FailureDiagnostic {
                 domain: Domain::Functional,
@@ -210,28 +237,37 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
             });
             return false;
         }
-        return verify_mma_tiled_flash_attention(
-            cfg,
-            lowered,
-            hdr_meta,
-            loop_nodes,
-            &body_insts,
-            &post_insts,
-            out_name,
-            q_name,
-            k_name,
-            v_name,
-            *scale,
-            *causal,
-            *swa_window,
-            *score_softcap,
-            out_lse.as_deref(),
-            mode,
-            timeout_ms,
-            failures,
-            inconclusives,
-        );
+        let mut all_ok = true;
+        for (hdr, loop_nodes, hdr_meta) in kv_loops {
+            let (body_insts, post_insts) = collect_loop_slices(hdr, loop_nodes, hdr_meta);
+            let ok = verify_mma_tiled_flash_attention(
+                cfg,
+                lowered,
+                hdr_meta,
+                loop_nodes,
+                &body_insts,
+                &post_insts,
+                out_name,
+                q_name,
+                k_name,
+                v_name,
+                *scale,
+                *causal,
+                *swa_window,
+                *score_softcap,
+                out_lse.as_deref(),
+                mode,
+                timeout_ms,
+                failures,
+                inconclusives,
+            );
+            all_ok &= ok;
+        }
+        return all_ok;
     }
+
+    let (hdr, loop_nodes, hdr_meta) = kv_loops[0];
+    let (body_insts, post_insts) = collect_loop_slices(hdr, loop_nodes, hdr_meta);
 
     // --- Path A: Scalar / Warp-Dot Online Softmax, SWA, GQA, Paged Decode Attention ---
 
@@ -280,7 +316,7 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
     // 4. Verify LIVE causal, SWA, and softcap guards (syntactic + semantic QF_LIA fallback).
     let mut ok_guards = true;
     if *causal
-        && !check_live_causal_guard(hdr_meta, &body_insts, Some(&score_reg), lowered)
+        && !check_live_causal_guard(hdr_meta, &body_insts, Some(&score_reg), false, lowered)
         && !check_live_causal_guard_smt(q_name, k_name, lowered, mode, timeout_ms)
     {
         failures.push(FailureDiagnostic {
@@ -476,17 +512,58 @@ fn verify_mma_tiled_flash_attention(
     }
 
     // 3. Locate the running-maximum `max.f32 m_new, m_old, tile_max` associated with `primary_l_reg` / `primary_o_reg`.
-    let mma_count = body_insts.iter().filter(|i| i.opcode == "mma").count();
+    let uses_wgmma = body_insts
+        .iter()
+        .any(|i| i.opcode == "wgmma" && i.has_modifier("mma_async"));
+    let mma_count = body_insts
+        .iter()
+        .filter(|i| i.opcode == "mma" || (i.opcode == "wgmma" && i.has_modifier("mma_async")))
+        .count();
     if mma_count < 2 {
         failures.push(FailureDiagnostic {
             domain: Domain::Functional,
             code: "MissingAttentionKvLoop".to_string(),
             line: 1,
-            message: "MMA FlashAttention K/V loop requires both QK^T and PV `mma` instructions"
-                .to_string(),
+            message:
+                "Tensor-Core FlashAttention K/V loop requires both QK^T and PV `mma`/`wgmma` instructions"
+                    .to_string(),
             witness: BTreeMap::new(),
         });
         return false;
+    }
+
+    // Verify physical CTA shared-memory alignment for all swizzled TMA loads and stores.
+    for tma in lowered.sites.tma_sites.values() {
+        if matches!(tma.swizzle, SwizzleKind::Linear | SwizzleKind::Pad16B) {
+            continue;
+        }
+        let req_period = if uses_wgmma && !tma.is_store {
+            gmma_tma_atom_period(tma.swizzle)
+        } else {
+            tma_swizzle_physical_period(tma.swizzle)
+        };
+        let smem_off = IdxExpr::from_linear(&tma.smem_byte_offset);
+        if !smem_tile_physically_aligned_to(
+            tma.smem_region_id,
+            &smem_off,
+            req_period,
+            &lowered.launch_contract,
+            &lowered.var_table,
+        ) {
+            failures.push(FailureDiagnostic {
+                domain: Domain::Functional,
+                code: "MisalignedTmaSwizzle".to_string(),
+                line: 1,
+                message: format!(
+                    "TMA {} on `{}` with {:?} swizzle requires {req_period}-byte physical SMEM alignment",
+                    if tma.is_store { "store" } else { "load" },
+                    tma.buf_name,
+                    tma.swizzle,
+                ),
+                witness: BTreeMap::new(),
+            });
+            return false;
+        }
     }
 
     // Identify the running-max `max.f32` that updates the persistent row max `m_old` (i.e. a register
@@ -547,17 +624,16 @@ fn verify_mma_tiled_flash_attention(
         return false;
     };
 
-    // 4. Verify live causal & SWA guards (syntactic + semantic QF_LIA fallback).
+    // 4. Verify live causal & SWA guards. Tiled Tensor-Core causal attention MUST perform live
+    //    intra-tile element masking (`k_col > q_row => -Inf`) feeding softmax scores; tile-level
+    //    K/V loop pruning (`kv < q_cta + Br`) alone leaves upper-triangular diagonal scores unmasked.
     let mut ok_guards = true;
-    if causal
-        && !check_live_causal_guard(hdr_meta, body_insts, None, lowered)
-        && !check_live_causal_guard_smt(q_name, k_name, lowered, mode, timeout_ms)
-    {
+    if causal && !check_live_causal_guard(hdr_meta, body_insts, None, true, lowered) {
         failures.push(FailureDiagnostic {
             domain: Domain::Functional,
             code: "MissingCausalMask".to_string(),
             line: first_max_line,
-            message: "causal MMA FlashAttention lacks a live K/V loop upper bound or causal `-Inf` score mask"
+            message: "causal MMA FlashAttention lacks a live intra-tile `k_col > q_row` `-Inf` score mask feeding softmax"
                 .to_string(),
             witness: BTreeMap::new(),
         });
@@ -759,6 +835,23 @@ struct MmaRowLift {
     o_new_asts: BTreeMap<String, TensorExpr>,
 }
 
+fn add_idempotent_pv_term(c_e: TensorExpr, pv_add: TensorExpr) -> TensorExpr {
+    if c_e == pv_add
+        || matches!(
+            &c_e,
+            TensorExpr::Binary {
+                op: BinaryMathOp::Add,
+                rhs,
+                ..
+            } if **rhs == pv_add
+        )
+    {
+        c_e
+    } else {
+        expr_add(c_e, pv_add)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lift_mma_row_recurrence(
     body_insts: &[&PtxInst],
@@ -826,8 +919,130 @@ fn lift_mma_row_recurrence(
         )
     };
 
+    let apply_pv_slots =
+        |d_items: &[Operand],
+         a_items: &[Operand],
+         c_items: Option<&[Operand]>,
+         scale_d_zero: bool,
+         is_wgmma: bool,
+         opaque_msg: &str,
+         sym_regs: &mut BTreeMap<String, TensorExpr>,
+         packed_p_regs: &BTreeMap<String, TensorExpr>,
+         ex2_regs: &BTreeSet<String>,
+         score_state: &mut BTreeMap<String, MmaScoreState>| {
+            for (d_idx, d_op) in d_items.iter().enumerate() {
+                let Operand::Reg(dr) = d_op else {
+                    continue;
+                };
+                let slot_indices: &[usize] = if a_items.len() == 4 {
+                    if is_wgmma {
+                        if (d_idx / 2).is_multiple_of(2) {
+                            &[0, 2]
+                        } else {
+                            &[1, 3]
+                        }
+                    } else if d_idx < 2 {
+                        &[0, 2]
+                    } else {
+                        &[1, 3]
+                    }
+                } else {
+                    &[]
+                };
+                let mut slot_p: Option<TensorExpr> = None;
+                let mut slots_ok = !slot_indices.is_empty();
+                for &si in slot_indices {
+                    let p_here = match a_items.get(si) {
+                        Some(Operand::Reg(ar)) => packed_p_regs
+                            .get(ar)
+                            .or_else(|| ex2_regs.contains(ar).then(|| sym_regs.get(ar)).flatten())
+                            .cloned(),
+                        _ => None,
+                    };
+                    match (slot_p.as_ref(), p_here) {
+                        (None, Some(pe))
+                            if matches!(
+                                pe,
+                                TensorExpr::Unary {
+                                    op: UnaryMathOp::Exp2,
+                                    ..
+                                }
+                            ) =>
+                        {
+                            slot_p = Some(pe);
+                        }
+                        (Some(prev), Some(pe)) if *prev == pe => {}
+                        _ => {
+                            slots_ok = false;
+                            break;
+                        }
+                    }
+                }
+                let c_e = if scale_d_zero {
+                    TensorExpr::Const(ScalarConst::from_int(0))
+                } else if let Some(c_op) = c_items.and_then(|cs| cs.get(d_idx)) {
+                    eval_sym_op(c_op, sym_regs)
+                } else {
+                    eval_sym_op(d_op, sym_regs)
+                };
+                if slots_ok && let Some(p_term) = slot_p {
+                    let pv_add = expr_mul(p_term, TensorExpr::ScalarParam("v".to_string()));
+                    sym_regs.insert(dr.clone(), add_idempotent_pv_term(c_e, pv_add));
+                } else {
+                    sym_regs.insert(dr.clone(), TensorExpr::Opaque(opaque_msg.to_string()));
+                }
+                score_state.remove(dr);
+            }
+        };
+
     for inst in body_insts {
         let op = inst.opcode.as_str();
+        if op == "wgmma" && inst.has_modifier("mma_async") {
+            if let Some(Operand::Tuple(d_items)) = inst.operands.first() {
+                if let Some(Operand::Tuple(a_items)) = inst.operands.get(1) {
+                    // RS `wgmma`: `a_items` are register A-fragments. Recognize `PV` when A carries
+                    // verified lifted `ex2(...)` packed probability weights.
+                    let is_pv = a_items.iter().any(|a| {
+                        matches!(a, Operand::Reg(r) if packed_p_regs.contains_key(r) || ex2_regs.contains(r))
+                    });
+                    if is_pv {
+                        seen_pv_mma = true;
+                        let scale_d_zero = matches!(inst.operands.get(3), Some(Operand::ImmInt(0)));
+                        apply_pv_slots(
+                            d_items,
+                            a_items,
+                            None,
+                            scale_d_zero,
+                            true,
+                            "PV wgmma A-fragment missing verified lifted exp2 weights",
+                            &mut sym_regs,
+                            &packed_p_regs,
+                            &ex2_regs,
+                            &mut score_state,
+                        );
+                    } else {
+                        seen_qk_mma = true;
+                        for d_op in d_items {
+                            if let Operand::Reg(dr) = d_op {
+                                sym_regs
+                                    .insert(dr.clone(), TensorExpr::ScalarParam("s".to_string()));
+                                score_state.insert(dr.clone(), MmaScoreState::Raw);
+                            }
+                        }
+                    }
+                } else {
+                    // SS `wgmma`: `QK^T` from SMEM `Q` and `K` descriptors.
+                    seen_qk_mma = true;
+                    for d_op in d_items {
+                        if let Operand::Reg(dr) = d_op {
+                            sym_regs.insert(dr.clone(), TensorExpr::ScalarParam("s".to_string()));
+                            score_state.insert(dr.clone(), MmaScoreState::Raw);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if op == "mma" {
             if let (
                 Some(Operand::Tuple(d_items)),
@@ -843,67 +1058,18 @@ fn lift_mma_row_recurrence(
                 });
                 if is_pv {
                     seen_pv_mma = true;
-                    for (d_idx, (d_op, c_op)) in d_items.iter().zip(c_items).enumerate() {
-                        if let Operand::Reg(dr) = d_op {
-                            // For `m16n8k16`, `d[0..2]` multiply row-0 A-slots `{a[0], a[2]}` and
-                            // `d[2..4]` multiply row-1 A-slots `{a[1], a[3]}`. Require genuine
-                            // lifted `ex2(...)` provenance on BOTH row slots (zero fallback!).
-                            let slot_indices: &[usize] = if a_items.len() >= 4 {
-                                if d_idx < 2 { &[0, 2] } else { &[1, 3] }
-                            } else {
-                                &[0]
-                            };
-                            let mut slot_p: Option<TensorExpr> = None;
-                            let mut slots_ok = true;
-                            for &si in slot_indices {
-                                let p_here = match a_items.get(si) {
-                                    Some(Operand::Reg(ar)) => packed_p_regs
-                                        .get(ar)
-                                        .or_else(|| {
-                                            ex2_regs
-                                                .contains(ar)
-                                                .then(|| sym_regs.get(ar))
-                                                .flatten()
-                                        })
-                                        .cloned(),
-                                    _ => None,
-                                };
-                                match (slot_p.as_ref(), p_here) {
-                                    (None, Some(pe))
-                                        if matches!(
-                                            pe,
-                                            TensorExpr::Unary {
-                                                op: UnaryMathOp::Exp2,
-                                                ..
-                                            }
-                                        ) =>
-                                    {
-                                        slot_p = Some(pe);
-                                    }
-                                    (Some(prev), Some(pe)) if *prev == pe => {}
-                                    _ => {
-                                        slots_ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            let c_e = eval_sym_op(c_op, &sym_regs);
-                            if slots_ok && let Some(p_term) = slot_p {
-                                let pv_add =
-                                    expr_mul(p_term, TensorExpr::ScalarParam("v".to_string()));
-                                sym_regs.insert(dr.clone(), expr_add(c_e, pv_add));
-                            } else {
-                                sym_regs.insert(
-                                    dr.clone(),
-                                    TensorExpr::Opaque(
-                                        "PV MMA A-fragment missing verified lifted exp2 weights"
-                                            .to_string(),
-                                    ),
-                                );
-                            }
-                            score_state.remove(dr);
-                        }
-                    }
+                    apply_pv_slots(
+                        d_items,
+                        a_items,
+                        Some(c_items),
+                        false,
+                        false,
+                        "PV MMA A-fragment missing verified lifted exp2 weights",
+                        &mut sym_regs,
+                        &packed_p_regs,
+                        &ex2_regs,
+                        &mut score_state,
+                    );
                 } else {
                     seen_qk_mma = true;
                     for d_op in d_items {
@@ -1221,6 +1387,38 @@ fn lift_mma_row_recurrence(
             mul_log2e_regs.remove(d);
             score_state.remove(d);
             ex2_regs.insert(d.clone());
+            continue;
+        }
+
+        if op == "mov"
+            && let (Some(Operand::Reg(d)), Some(Operand::Reg(sr))) =
+                (inst.operands.first(), inst.operands.get(1))
+        {
+            let st_prev = score_state.get(sr).copied();
+            let had_log2e = mul_log2e_regs.contains(sr);
+            let pk_prev = packed_p_regs.get(sr).cloned();
+            let had_ex2 = ex2_regs.contains(sr);
+            eval_loop_body_sym(inst, &mut sym_regs, lowered, v_name);
+            if let Some(ps) = st_prev {
+                score_state.insert(d.clone(), ps);
+            } else {
+                score_state.remove(d);
+            }
+            if had_log2e {
+                mul_log2e_regs.insert(d.clone());
+            } else {
+                mul_log2e_regs.remove(d);
+            }
+            if let Some(pk) = pk_prev {
+                packed_p_regs.insert(d.clone(), pk);
+            } else {
+                packed_p_regs.remove(d);
+            }
+            if had_ex2 {
+                ex2_regs.insert(d.clone());
+            } else {
+                ex2_regs.remove(d);
+            }
             continue;
         }
 
@@ -1763,10 +1961,16 @@ fn collect_core_q_and_k_loads(
                 inst: CoreInst::GlobalLoad { buf_id, coords, .. },
                 ..
             } => {
-                // `CoreInst::GlobalLoad.coords` is stored innermost-first (`[col, row]`), so the
-                // outermost row dimension is `coords.last()`.
+                // `CoreInst::GlobalLoad.coords` is stored innermost-first:
+                // 2D `[S, D]` -> `[d, s]` (idx 1), 3D `[S, H, D]` -> `[d, h, s]` (idx 2),
+                // 4D `[B, H, S, D]` -> `[d, s, h, b]` (idx 1).
+                let seq_idx = if coords.len() == 4 {
+                    1
+                } else {
+                    coords.len().saturating_sub(1)
+                };
                 if let Some(bname) = lowered.buffer_names.get(buf_id)
-                    && let Some(row) = coords.last()
+                    && let Some(row) = coords.get(seq_idx)
                 {
                     if bname == q_name && q_row_out.is_none() {
                         *q_row_out = Some(row.duplicate());
@@ -1777,6 +1981,32 @@ fn collect_core_q_and_k_loads(
                             guards: guards.iter().map(LinearCmp::duplicate).collect(),
                             loop_init_eq: active_loop_init_eq.map(LinearCmp::duplicate),
                         });
+                    }
+                }
+            }
+            CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::TmaLoad { .. },
+            } => {
+                if let Some(tma) = lowered.sites.tma_sites.get(site_id)
+                    && !tma.coords.is_empty()
+                {
+                    let seq_idx = if tma.coords.len() == 4 {
+                        1
+                    } else {
+                        tma.coords.len().saturating_sub(1)
+                    };
+                    if let Some(row) = tma.coords.get(seq_idx) {
+                        if tma.buf_name == q_name && q_row_out.is_none() {
+                            *q_row_out = Some(row.duplicate());
+                        }
+                        if tma.buf_name == k_name {
+                            k_sites_out.push(CoreKvLoadSite {
+                                kv_row: row.duplicate(),
+                                guards: guards.iter().map(LinearCmp::duplicate).collect(),
+                                loop_init_eq: active_loop_init_eq.map(LinearCmp::duplicate),
+                            });
+                        }
                     }
                 }
             }
@@ -2020,11 +2250,31 @@ fn find_all_post_loop_o_div_l(
 ) -> Vec<(String, String, u32)> {
     let mut rcp_of: BTreeMap<String, String> = BTreeMap::new();
     let mut shfl_origin: BTreeMap<String, String> = BTreeMap::new();
-    let mut div_pair: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut div_pairs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    // Per shared-memory `region_id`, track `(optional static [lo, hi_excl) byte span, o_reg, l_reg)`
+    // so distinct sub-slices of an `ExternSmemArena` cannot cross-contaminate TMA store provenance.
+    type SmemDivEntry = (Option<(i64, i64)>, String, String);
+    let mut smem_div_pairs: BTreeMap<u32, Vec<SmemDivEntry>> = BTreeMap::new();
     let mut results = Vec::new();
 
     let resolve_den = |r: &str, shfl: &BTreeMap<String, String>| -> String {
         shfl.get(r).cloned().unwrap_or_else(|| r.to_string())
+    };
+    let push_unique = |dst: &mut Vec<(String, String)>, pair: (String, String)| {
+        if !dst.contains(&pair) {
+            dst.push(pair);
+        }
+    };
+    let push_unique_smem =
+        |dst: &mut Vec<SmemDivEntry>, span: Option<(i64, i64)>, pair: (String, String)| {
+            let item = (span, pair.0, pair.1);
+            if !dst.contains(&item) {
+                dst.push(item);
+            }
+        };
+    let smem_span_of = |e: &LinearExpr, width: u32| -> Option<(i64, i64)> {
+        let (lo, hi) = lowered.var_table.expr_bounds(e)?;
+        Some((lo, hi.saturating_add(i64::from(width.max(1)))))
     };
 
     for inst in post_insts {
@@ -2070,7 +2320,7 @@ fn find_all_post_loop_o_div_l(
                     inst.operands.get(1),
                     inst.operands.get(2),
                 ) {
-                    div_pair.insert(d.clone(), (n.clone(), resolve_den(den, &shfl_origin)));
+                    div_pairs.insert(d.clone(), vec![(n.clone(), resolve_den(den, &shfl_origin))]);
                 }
             }
             "mul" => {
@@ -2080,9 +2330,9 @@ fn find_all_post_loop_o_div_l(
                     inst.operands.get(2),
                 ) {
                     if let Some(den) = rcp_of.get(b) {
-                        div_pair.insert(d.clone(), (a.clone(), den.clone()));
+                        div_pairs.insert(d.clone(), vec![(a.clone(), den.clone())]);
                     } else if let Some(den) = rcp_of.get(a) {
-                        div_pair.insert(d.clone(), (b.clone(), den.clone()));
+                        div_pairs.insert(d.clone(), vec![(b.clone(), den.clone())]);
                     }
                 }
             }
@@ -2094,28 +2344,117 @@ fn find_all_post_loop_o_div_l(
                         inst.operands.get(1),
                         inst.operands.get(2),
                     )
-                    && let Some(p) = div_pair.get(lo).or_else(|| div_pair.get(hi)).cloned()
                 {
-                    div_pair.insert(d.clone(), p);
+                    let mut merged = Vec::new();
+                    if let Some(ps) = div_pairs.get(lo) {
+                        for p in ps {
+                            push_unique(&mut merged, p.clone());
+                        }
+                    }
+                    if let Some(ps) = div_pairs.get(hi) {
+                        for p in ps {
+                            push_unique(&mut merged, p.clone());
+                        }
+                    }
+                    if !merged.is_empty() {
+                        div_pairs.insert(d.clone(), merged);
+                    }
                 } else if let (Some(Operand::Reg(d)), Some(Operand::Reg(s))) =
                     (inst.operands.first(), inst.operands.get(1))
-                    && let Some(p) = div_pair.get(s).cloned()
+                    && let Some(ps) = div_pairs.get(s).cloned()
                 {
-                    div_pair.insert(d.clone(), p);
+                    div_pairs.insert(d.clone(), ps);
                 }
             }
             "st" => {
                 if let Some(site) = lowered.sites.global_sites.get(&inst.site_id)
                     && site.is_store
                     && site.buf_name == out_name
-                    && let Some(Operand::Reg(val_r)) = inst.operands.get(1)
-                    && let Some((o_r, l_r)) = div_pair.get(val_r)
                 {
-                    results.push((
-                        o_r.clone(),
-                        l_r.clone(),
-                        lowered.origins.source_line(inst.site_id),
-                    ));
+                    let line = lowered.origins.source_line(inst.site_id);
+                    match inst.operands.get(1) {
+                        Some(Operand::Reg(val_r)) => {
+                            if let Some(ps) = div_pairs.get(val_r) {
+                                for (o_r, l_r) in ps {
+                                    results.push((o_r.clone(), l_r.clone(), line));
+                                }
+                            }
+                        }
+                        Some(Operand::Tuple(items)) => {
+                            for item in items {
+                                if let Operand::Reg(val_r) = item
+                                    && let Some(ps) = div_pairs.get(val_r)
+                                {
+                                    for (o_r, l_r) in ps {
+                                        results.push((o_r.clone(), l_r.clone(), line));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(sm) = lowered.sites.shared_sites.get(&inst.site_id)
+                    && sm.is_store
+                {
+                    let span = smem_span_of(&sm.byte_offset, sm.width_bytes);
+                    let entry = smem_div_pairs.entry(sm.region_id).or_default();
+                    match inst.operands.get(1) {
+                        Some(Operand::Reg(val_r)) => {
+                            if let Some(ps) = div_pairs.get(val_r) {
+                                for p in ps {
+                                    push_unique_smem(entry, span, p.clone());
+                                }
+                            }
+                        }
+                        Some(Operand::Tuple(items)) => {
+                            for item in items {
+                                if let Operand::Reg(val_r) = item
+                                    && let Some(ps) = div_pairs.get(val_r)
+                                {
+                                    for p in ps {
+                                        push_unique_smem(entry, span, p.clone());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "stmatrix" => {
+                if let Some(sm) = lowered.sites.shared_sites.get(&inst.site_id)
+                    && let Some(Operand::Tuple(items)) = inst.operands.get(1)
+                {
+                    let span = smem_span_of(&sm.byte_offset, sm.width_bytes);
+                    let entry = smem_div_pairs.entry(sm.region_id).or_default();
+                    for item in items {
+                        if let Operand::Reg(val_r) = item
+                            && let Some(ps) = div_pairs.get(val_r)
+                        {
+                            for p in ps {
+                                push_unique_smem(entry, span, p.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            "cp" => {
+                if let Some(tma) = lowered.sites.tma_sites.get(&inst.site_id)
+                    && tma.is_store
+                    && tma.buf_name == out_name
+                    && let Some(ps) = smem_div_pairs.get(&tma.smem_region_id)
+                {
+                    let tma_span = smem_span_of(&tma.smem_byte_offset, tma.tile_bytes);
+                    let line = lowered.origins.source_line(inst.site_id);
+                    for (w_span, o_r, l_r) in ps {
+                        let overlaps = match (w_span, tma_span) {
+                            (Some((wlo, whi)), Some((tlo, thi))) => *wlo < thi && tlo < *whi,
+                            _ => true,
+                        };
+                        if overlaps {
+                            results.push((o_r.clone(), l_r.clone(), line));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -2177,52 +2516,75 @@ fn verify_post_loop_lse(
 }
 
 fn is_valid_lse_expr(e: &TensorExpr) -> bool {
-    // Must combine `m_final` and `Log2(l_final)` (optionally scaled by `ln(2)`).
-    fn scan(e: &TensorExpr, has_m: &mut bool, has_log_l: &mut bool, has_ln2: &mut bool) {
+    // Must combine `m_final` and `ln(l_final)` (or `lg2(l_final) * ln(2)`).
+    fn scan(
+        e: &TensorExpr,
+        has_m: &mut bool,
+        has_ln_l: &mut bool,
+        has_lg2_l: &mut bool,
+        has_ln2: &mut bool,
+    ) {
         match e {
             TensorExpr::ScalarParam(s) if s == "m_final" => *has_m = true,
             TensorExpr::Const(sc) if approx_f32(f32::from_bits(sc.f32_bits), LN_2_F32) => {
                 *has_ln2 = true;
             }
             TensorExpr::Unary {
-                op: UnaryMathOp::Log2 | UnaryMathOp::Log,
+                op: UnaryMathOp::Log,
                 arg,
             } => {
                 if matches!(arg.as_ref(), TensorExpr::ScalarParam(s) if s == "l_final") {
-                    *has_log_l = true;
+                    *has_ln_l = true;
+                }
+            }
+            TensorExpr::Unary {
+                op: UnaryMathOp::Log2,
+                arg,
+            } => {
+                if matches!(arg.as_ref(), TensorExpr::ScalarParam(s) if s == "l_final") {
+                    *has_lg2_l = true;
                 }
             }
             TensorExpr::Binary { lhs, rhs, .. } => {
-                scan(lhs, has_m, has_log_l, has_ln2);
-                scan(rhs, has_m, has_log_l, has_ln2);
+                scan(lhs, has_m, has_ln_l, has_lg2_l, has_ln2);
+                scan(rhs, has_m, has_ln_l, has_lg2_l, has_ln2);
             }
             TensorExpr::Fma { a, b, c } => {
-                scan(a, has_m, has_log_l, has_ln2);
-                scan(b, has_m, has_log_l, has_ln2);
-                scan(c, has_m, has_log_l, has_ln2);
+                scan(a, has_m, has_ln_l, has_lg2_l, has_ln2);
+                scan(b, has_m, has_ln_l, has_lg2_l, has_ln2);
+                scan(c, has_m, has_ln_l, has_lg2_l, has_ln2);
             }
-            TensorExpr::Unary { arg, .. } => scan(arg, has_m, has_log_l, has_ln2),
+            TensorExpr::Unary { arg, .. } => scan(arg, has_m, has_ln_l, has_lg2_l, has_ln2),
             _ => {}
         }
     }
-    let (mut has_m, mut has_log_l, mut has_ln2) = (false, false, false);
-    scan(e, &mut has_m, &mut has_log_l, &mut has_ln2);
-    let _ = has_ln2;
-    has_m && has_log_l
+    let (mut has_m, mut has_ln_l, mut has_lg2_l, mut has_ln2) = (false, false, false, false);
+    scan(e, &mut has_m, &mut has_ln_l, &mut has_lg2_l, &mut has_ln2);
+    has_m && (has_ln_l || (has_lg2_l && has_ln2))
 }
 
 fn check_live_causal_guard(
     hdr: &LoopHeaderMeta,
     body_insts: &[&PtxInst],
     score_reg: Option<&str>,
+    is_tiled_mma: bool,
     lowered: &LoweredKernel,
 ) -> bool {
-    let q_vars: BTreeSet<u32> = ["ctaid.x", "ctaid.y", "warpid", "lane_group"]
+    let q_vars: BTreeSet<u32> = crate::ptx::sym::CTA_AXIS_NAMES
         .into_iter()
+        .chain(crate::ptx::sym::CTA_AXIS_REV_NAMES)
+        .chain(["warpid", "warpgroup_id", "wg_warp", "lane_group"])
         .filter_map(|n| lowered.var_table.id_of(n))
         .collect();
-    // 1. Check loop header continuation condition `kv <= q_pos` or `kv < q_pos + C`.
-    if let Some(cond) = &hdr.cond {
+    let iv_vars: BTreeSet<u32> = hdr
+        .induction_vars
+        .values()
+        .map(|(_, _, iv_id)| *iv_id)
+        .collect();
+    // 1. For scalar per-token attention (`Br=1, Bc=1`), loop header `kv <= q_pos` / `kv < q_pos + 1`
+    //    is exact; tiled Tensor-Core MMA attention (`Br > 1` or `Bc > 1`) MUST additionally mask
+    //    upper-triangular scores inside diagonal tiles via Clause 2 below.
+    if !is_tiled_mma && let Some(cond) = &hdr.cond {
         for (_, _, iv_id) in hdr.induction_vars.values() {
             let lhs_iv = cond.lhs.constant == 0
                 && cond.lhs.terms.len() == 1
@@ -2238,12 +2600,26 @@ fn check_live_causal_guard(
             }
         }
     }
-    // 2. Check live `selp` masking a score register to `-Inf` / `<= -1e10` under a verified `setp` predicate.
+    // 2. Check live `selp` masking a score register to `-Inf` / `<= -1e10` under a verified `setp`
+    //    comparing a K-loop coordinate against a Q coordinate (`q_vars`), and for tiled MMA verify
+    //    that the masked register (directly or via `mov`) flows into a softmax `max.f32` instruction.
+    let expr_mentions = |e: &LinearExpr, set: &BTreeSet<u32>| -> bool {
+        e.terms.iter().any(|t| {
+            set.contains(&t.var_id)
+                || lowered
+                    .var_table
+                    .get(t.var_id)
+                    .and_then(|vi| vi.linear_def.as_ref())
+                    .is_some_and(|def| def.terms.iter().any(|dt| set.contains(&dt.var_id)))
+        })
+    };
+    let mut masked_regs: BTreeSet<String> = BTreeSet::new();
     for inst in body_insts {
         if inst.opcode == "selp"
             && score_reg
                 .is_none_or(|sr| matches!(inst.operands.first(), Some(Operand::Reg(d)) if d == sr))
-            && let Some(Operand::Reg(pred_reg)) = inst.operands.get(3)
+            && let (Some(Operand::Reg(dst)), Some(Operand::Reg(pred_reg))) =
+                (inst.operands.first(), inst.operands.get(3))
         {
             let has_neg_inf = inst.operands.get(1..=2).is_some_and(|pair| {
                 pair.iter().any(|o| match o {
@@ -2258,11 +2634,37 @@ fn check_live_causal_guard(
                 && body_insts.iter().any(|si| {
                     si.opcode == "setp"
                         && matches!(si.operands.first(), Some(Operand::Reg(p)) if p == pred_reg)
-                        && lowered.sites.setp_cmps.contains_key(&si.site_id)
+                        && lowered.sites.setp_cmps.get(&si.site_id).is_some_and(|cmp| {
+                            if !is_tiled_mma {
+                                return true;
+                            }
+                            let has_k = expr_mentions(&cmp.lhs, &iv_vars)
+                                || expr_mentions(&cmp.rhs, &iv_vars);
+                            let has_q = expr_mentions(&cmp.lhs, &q_vars)
+                                || expr_mentions(&cmp.rhs, &q_vars);
+                            has_k && has_q
+                        })
                 })
             {
-                return true;
+                if !is_tiled_mma {
+                    return true;
+                }
+                masked_regs.insert(dst.clone());
             }
+        } else if is_tiled_mma
+            && inst.opcode == "mov"
+            && let (Some(Operand::Reg(dst)), Some(Operand::Reg(src))) =
+                (inst.operands.first(), inst.operands.get(1))
+            && masked_regs.contains(src)
+        {
+            masked_regs.insert(dst.clone());
+        } else if is_tiled_mma
+            && inst.opcode == "max"
+            && inst.has_modifier("f32")
+            && (matches!(inst.operands.get(1), Some(Operand::Reg(r)) if masked_regs.contains(r))
+                || matches!(inst.operands.get(2), Some(Operand::Reg(r)) if masked_regs.contains(r)))
+        {
+            return true;
         }
     }
     false
@@ -2276,8 +2678,10 @@ fn check_live_swa_guard(
     lowered: &LoweredKernel,
 ) -> bool {
     let w64 = i64::from(win);
-    let q_vars: BTreeSet<u32> = ["ctaid.x", "ctaid.y", "warpid", "lane_group"]
+    let q_vars: BTreeSet<u32> = crate::ptx::sym::CTA_AXIS_NAMES
         .into_iter()
+        .chain(crate::ptx::sym::CTA_AXIS_REV_NAMES)
+        .chain(["warpid", "warpgroup_id", "wg_warp", "lane_group"])
         .filter_map(|n| lowered.var_table.id_of(n))
         .collect();
     for (init_e, _, _) in hdr.induction_vars.values() {

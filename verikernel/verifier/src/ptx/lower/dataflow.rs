@@ -1099,7 +1099,50 @@ impl<'a> LowerCtx<'a> {
                             AddrWidth::U32Offset
                         };
                         match expr_sub_checked(&ea, &eb) {
-                            Some(expr) => SymVal::Linear { expr, width: w },
+                            Some(expr) => {
+                                let wrapped = (0..3).find_map(|axis| {
+                                    let nid = self.nctaid_vars[axis];
+                                    let cid = self.ctaid_vars[axis];
+                                    let is_rev = expr.constant == -1
+                                        && expr.terms.len() == 2
+                                        && expr
+                                            .terms
+                                            .iter()
+                                            .any(|t| t.var_id == nid && t.coeff == 1)
+                                        && expr
+                                            .terms
+                                            .iter()
+                                            .any(|t| t.var_id == cid && t.coeff == -1);
+                                    if !is_rev {
+                                        return None;
+                                    }
+                                    let rev_name = super::super::sym::CTA_AXIS_REV_NAMES[axis];
+                                    let c_info = self.var_table.get(cid)?;
+                                    let uniformity = c_info.uniformity;
+                                    let max_v = c_info.max_val;
+                                    let scope = uniformity.var_scope();
+                                    let rev_id =
+                                        if let Some(existing) = self.var_table.id_of(rev_name) {
+                                            existing
+                                        } else {
+                                            let id = self.var_table.intern(
+                                                rev_name,
+                                                uniformity,
+                                                Some(0),
+                                                max_v,
+                                                None,
+                                                true,
+                                            );
+                                            self.var_table.set_linear_def(id, expr.duplicate());
+                                            id
+                                        };
+                                    Some(expr_var(rev_id, scope))
+                                });
+                                SymVal::Linear {
+                                    expr: wrapped.unwrap_or(expr),
+                                    width: w,
+                                }
+                            }
                             None => SymVal::Opaque {
                                 scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
                             },
@@ -1673,6 +1716,10 @@ impl<'a> LowerCtx<'a> {
                             return;
                         }
                         if let Some(q) = expr_div_exact(&ea, divisor) {
+                            env.regs.insert(dst, SymVal::Linear { expr: q, width });
+                            return;
+                        }
+                        if let Some((q, _)) = self.var_table.div_mod_const(&ea, divisor) {
                             env.regs.insert(dst, SymVal::Linear { expr: q, width });
                             return;
                         }
@@ -2853,9 +2900,10 @@ impl<'a> LowerCtx<'a> {
                 Some(SymVal::GlobalPtr {
                     buf_id,
                     byte_offset,
+                    row_col: base_rc,
+                    nd_coords: base_nd,
                     addr_width: base_w,
                     slot_expr,
-                    ..
                 }),
                 Some(SymVal::RowCol {
                     row,
@@ -2876,28 +2924,38 @@ impl<'a> LowerCtx<'a> {
                 Some(SymVal::GlobalPtr {
                     buf_id,
                     byte_offset,
+                    row_col: base_rc,
+                    nd_coords: base_nd,
                     addr_width: base_w,
                     slot_expr,
-                    ..
                 }),
             ) => {
                 let meta = self.buffers_by_id.get(&buf_id);
                 let elem_b = i64::from(meta.map(|m| m.elem_bytes).unwrap_or(1));
                 let stride_matches = meta.and_then(|m| m.dim_cols_var) == Some(stride_var);
                 let final_w = combine_width(base_w, idx_w);
-                if stride_matches
-                    && scale_bytes == elem_b
-                    && byte_offset.as_ref().and_then(expr_as_const) == Some(0)
-                {
+                let merged_rc = if stride_matches && scale_bytes == elem_b && base_nd.is_none() {
+                    if let Some((r0, c0)) = base_rc {
+                        Some((expr_add(&r0, &row), expr_add(&c0, &col)))
+                    } else {
+                        byte_offset
+                            .as_ref()
+                            .and_then(|bo| expr_div_exact(bo, elem_b))
+                            .map(|dc| (row.duplicate(), expr_add(&col, &dc)))
+                    }
+                } else {
+                    None
+                };
+                if let Some((merged_r, merged_c)) = merged_rc {
                     let next_slot = if meta.is_some_and(|m| m.is_nd_gt2) {
                         slot_expr
                     } else {
-                        slot_expr.or_else(|| Some(row.duplicate()))
+                        slot_expr.or_else(|| Some(merged_r.duplicate()))
                     };
                     SymVal::GlobalPtr {
                         buf_id,
                         byte_offset: None,
-                        row_col: Some((row, col)),
+                        row_col: Some((merged_r, merged_c)),
                         nd_coords: None,
                         addr_width: final_w,
                         slot_expr: next_slot,

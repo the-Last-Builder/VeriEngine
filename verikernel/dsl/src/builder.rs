@@ -46,6 +46,7 @@ pub struct SmemSlice {
     arena_name: String,
     offset: u32,
     size_bytes: u32,
+    promote_align: Option<SmemAlign>,
 }
 
 impl SmemSlice {
@@ -61,6 +62,9 @@ impl SmemSlice {
 
     /// Computes the 32-bit CTA shared-memory address of this slice (`arena_base + offset`).
     pub fn addr(&self, kb: &mut KernelBuilder) -> Reg32 {
+        if let Some(align) = self.promote_align {
+            kb.declare_extern_shared(self.arena_name.clone(), align);
+        }
         let base = kb.alloc_r();
         kb.emit_raw(format!("mov.u32 {base}, {};", self.arena_name));
         if self.offset == 0 {
@@ -71,19 +75,45 @@ impl SmemSlice {
     }
 }
 
-/// Aligned sub-allocator over a module-scope `.extern .shared .align 128 .b8 <name>[]` arena.
+/// Aligned sub-allocator over a module-scope `.extern .shared .align <N> .b8 <name>[]` arena.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternSmemArena {
     name: String,
     offset: u32,
+    max_alloc_align: SmemAlign,
+    auto_promote_align: bool,
 }
 
 impl ExternSmemArena {
     /// Declares `.extern .shared .align 128 .b8 {name}[];` on `kb` and starts an arena at offset 0.
+    /// Subsequent [`Self::alloc`] calls with stricter alignment automatically promote the emitted
+    /// `.extern .shared .align` directive when [`SmemSlice::addr`] or [`Self::base_addr`] is used.
     pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>) -> Self {
         let name = name.into();
         kb.declare_extern_shared(name.clone(), SmemAlign::B128);
-        Self { name, offset: 0 }
+        Self {
+            name,
+            offset: 0,
+            max_alloc_align: SmemAlign::B128,
+            auto_promote_align: true,
+        }
+    }
+
+    /// Declares `.extern .shared .align <align> .b8 {name}[];` on `kb` with an explicit fixed
+    /// arena alignment and starts an arena at offset 0.
+    pub fn declare_aligned(
+        kb: &mut KernelBuilder,
+        name: impl Into<String>,
+        align: SmemAlign,
+    ) -> Self {
+        let name = name.into();
+        kb.declare_extern_shared(name.clone(), align);
+        Self {
+            name,
+            offset: 0,
+            max_alloc_align: align,
+            auto_promote_align: false,
+        }
     }
 
     /// Returns the PTX symbol name of this `.extern .shared` arena.
@@ -96,10 +126,14 @@ impl ExternSmemArena {
         let a = align.bytes();
         let start = self.offset.saturating_add(a - 1) & !(a - 1);
         self.offset = start.saturating_add(bytes);
+        if self.auto_promote_align {
+            self.max_alloc_align = self.max_alloc_align.max(align);
+        }
         SmemSlice {
             arena_name: self.name.clone(),
             offset: start,
             size_bytes: bytes,
+            promote_align: self.auto_promote_align.then_some(align),
         }
     }
 
@@ -110,6 +144,9 @@ impl ExternSmemArena {
 
     /// Loads the 32-bit CTA shared-memory base address of this dynamic arena.
     pub fn base_addr(&self, kb: &mut KernelBuilder) -> Reg32 {
+        if self.auto_promote_align {
+            kb.declare_extern_shared(self.name.clone(), self.max_alloc_align);
+        }
         let r = kb.alloc_r();
         kb.emit_raw(format!("mov.u32 {r}, {};", self.name));
         r
@@ -156,6 +193,12 @@ pub enum SmemAlign {
     B64 = 64,
     /// 128-byte alignment.
     B128 = 128,
+    /// 256-byte alignment (matches `Xor32B` hardware TMA physical swizzle period).
+    B256 = 256,
+    /// 512-byte alignment (matches `Xor64B` hardware TMA physical swizzle period).
+    B512 = 512,
+    /// 1024-byte alignment (matches `Xor128B` hardware TMA physical swizzle period).
+    B1024 = 1024,
 }
 
 impl SmemAlign {
@@ -233,6 +276,7 @@ impl SmemRegion {
 pub struct KernelBuilder {
     entry_name: String,
     target_sm: &'static str,
+    maxnreg: Option<u32>,
     params: Vec<(ParamType, String)>,
     shared: Vec<SmemRegion>,
     extern_shared: Vec<(SmemAlign, String)>,
@@ -253,6 +297,7 @@ impl KernelBuilder {
         Self {
             entry_name: entry_name.into(),
             target_sm,
+            maxnreg: None,
             params: Vec::new(),
             shared: Vec::new(),
             extern_shared: Vec::new(),
@@ -282,6 +327,16 @@ impl KernelBuilder {
     /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel targeting Hopper `sm_90a`.
     pub fn new_sm90a(entry_name: impl Into<String>) -> Self {
         Self::with_target(entry_name, "sm_90a")
+    }
+
+    /// Sets the entry-level `.maxnreg <max_regs>` PTX launch directive (e.g. for warp-specialized
+    /// kernels pairing launch-time register bounds with `setmaxnreg.dec` / `setmaxnreg.inc`).
+    pub fn maxnreg(&mut self, max_regs: u32) {
+        assert!(
+            (24..=255).contains(&max_regs) && max_regs.is_multiple_of(8),
+            "PTX register budget must be a multiple of 8 in 24..=255, got {max_regs}"
+        );
+        self.maxnreg = Some(max_regs);
     }
 
     /// Declares a `.param .u64` pointer parameter and loads it into a [`Reg64`] via `ld.param.u64`.
@@ -503,6 +558,11 @@ impl KernelBuilder {
         r
     }
 
+    /// Overwrites an existing 32-bit integer register `dst` with `src` (`mov.u32`).
+    pub fn assign_u32(&mut self, dst: Reg32, src: Reg32) {
+        self.emit_raw(format!("mov.u32 {dst}, {src};"));
+    }
+
     /// Loads the 32-bit CTA shared-memory base address of `region` (`mov.u32 %r, <symbol>`).
     pub fn smem_base(&mut self, region: &SmemRegion) -> Reg32 {
         let r = self.alloc_r();
@@ -545,10 +605,31 @@ impl KernelBuilder {
         r
     }
 
+    /// Computes the unsigned minimum of `a` and `b` (`min.u32`).
+    pub fn min_u32(&mut self, a: Reg32, b: Reg32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("min.u32 {r}, {a}, {b};"));
+        r
+    }
+
+    /// Computes the low 32 bits of `a * b` (`mul.lo.u32`).
+    pub fn mul_lo_u32(&mut self, a: Reg32, b: Reg32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mul.lo.u32 {r}, {a}, {b};"));
+        r
+    }
+
     /// Computes the low 32 bits of `a * c` (`mul.lo.u32`).
     pub fn mul_lo_u32_imm(&mut self, a: Reg32, c: u32) -> Reg32 {
         let r = self.alloc_r();
         self.emit_raw(format!("mul.lo.u32 {r}, {a}, {c};"));
+        r
+    }
+
+    /// Computes the low 32 bits of `a * b + c` (`mad.lo.u32`).
+    pub fn mad_lo_u32(&mut self, a: Reg32, b: Reg32, c: Reg32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mad.lo.u32 {r}, {a}, {b}, {c};"));
         r
     }
 
@@ -645,6 +726,31 @@ impl KernelBuilder {
         r
     }
 
+    /// Writes `a` into `dst` when predicate `p` is true, else `b` (`selp.u32`).
+    pub fn selp_u32_into(&mut self, dst: Reg32, a: Reg32, b: Reg32, p: Pred) {
+        self.emit_raw(format!("selp.u32 {dst}, {a}, {b}, {p};"));
+    }
+
+    /// Writes immediate `a` into `dst` when predicate `p` is true, else register `b` (`selp.u32`).
+    pub fn selp_u32_imm_into(&mut self, dst: Reg32, a: u32, b: Reg32, p: Pred) {
+        self.emit_raw(format!("selp.u32 {dst}, {a}, {b}, {p};"));
+    }
+
+    /// Selects `a` when predicate `p` is true, else `b` (`selp.f32`).
+    pub fn selp_f32(&mut self, a: RegF32, b: RegF32, p: Pred) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("selp.f32 {f}, {a}, {b}, {p};"));
+        f
+    }
+
+    /// Selects bit-exact `f32` immediate `a` when predicate `p` is true, else `b` (`selp.f32`).
+    pub fn selp_f32_imm(&mut self, a: f32, b: RegF32, p: Pred) -> RegF32 {
+        let f = self.alloc_f();
+        let bits = a.to_bits();
+        self.emit_raw(format!("selp.f32 {f}, 0f{bits:08x}, {b}, {p};"));
+        f
+    }
+
     /// Adds two 64-bit unsigned registers (`add.u64`).
     pub fn add_u64(&mut self, a: Reg64, b: Reg64) -> Reg64 {
         let rd = self.alloc_rd();
@@ -732,6 +838,20 @@ impl KernelBuilder {
     /// Stores one `f32` value to CTA shared memory (`st.shared.f32`).
     pub fn st_shared_f32(&mut self, addr: Reg32, val: RegF32) {
         self.emit_raw(format!("st.shared.f32 [{addr}], {val};"));
+    }
+
+    /// Loads one `u32` value from CTA shared memory (`ld.shared.u32`).
+    pub fn ld_shared_u32(&mut self, addr: Reg32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("ld.shared.u32 {r}, [{addr}];"));
+        r
+    }
+
+    /// Loads one zero-extended `u8` byte from CTA shared memory into a [`Reg32`] (`ld.shared.u8`).
+    pub fn ld_shared_u8_u32(&mut self, addr: Reg32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("ld.shared.u8 {r}, [{addr}];"));
+        r
     }
 
     /// Stores one `f32` value to global memory (`st.global.f32`).
@@ -1153,6 +1273,11 @@ impl KernelBuilder {
         f
     }
 
+    /// Adds `a` and `b` in place into `dst` (`add.f32`).
+    pub fn add_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32) {
+        self.emit_raw(format!("add.f32 {dst}, {a}, {b};"));
+    }
+
     /// Subtracts `b` from `a` (`sub.f32`).
     pub fn sub_f32(&mut self, a: RegF32, b: RegF32) -> RegF32 {
         let f = self.alloc_f();
@@ -1165,6 +1290,11 @@ impl KernelBuilder {
         let f = self.alloc_f();
         self.emit_raw(format!("mul.f32 {f}, {a}, {b};"));
         f
+    }
+
+    /// Multiplies `a` and `b` in place into `dst` (`mul.f32`).
+    pub fn mul_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32) {
+        self.emit_raw(format!("mul.f32 {dst}, {a}, {b};"));
     }
 
     /// Multiplies `a` by a bit-exact `f32` immediate (`mul.f32`).
@@ -1215,6 +1345,29 @@ impl KernelBuilder {
         f
     }
 
+    /// Computes hardware approximate flush-to-zero base-2 exponential (`ex2.approx.ftz.f32`).
+    pub fn ex2_approx_ftz_f32(&mut self, a: RegF32) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("ex2.approx.ftz.f32 {f}, {a};"));
+        f
+    }
+
+    /// Computes hardware approximate flush-to-zero reciprocal (`rcp.approx.ftz.f32`).
+    pub fn rcp_approx_ftz_f32(&mut self, a: RegF32) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("rcp.approx.ftz.f32 {f}, {a};"));
+        f
+    }
+
+    /// Exchanges one `f32` value with the warp lane at XOR distance `offset` (`shfl.sync.bfly.b32`).
+    pub fn shfl_bfly_f32(&mut self, val: RegF32, offset: u32) -> RegF32 {
+        let peer = self.alloc_f();
+        self.emit_raw(format!(
+            "shfl.sync.bfly.b32 {peer}, {val}, {offset}, 31, 0xffffffff;"
+        ));
+        peer
+    }
+
     // --- Warp collectives, pipeline & PDL synchronization ---
 
     /// Full-warp (`0xffffffff`) 5-step butterfly sum reduction across all 32 lanes.
@@ -1243,6 +1396,11 @@ impl KernelBuilder {
     /// to subsequent `cp.async.bulk` / `cp.async.bulk.tensor` shared-to-global transfers.
     pub fn fence_proxy_async_shared_cta(&mut self) {
         self.emit_raw("fence.proxy.async.shared::cta;");
+    }
+
+    /// Issues `fence.mbarrier_init.release.cluster;` to publish preceding `mbarrier.init` calls.
+    pub fn fence_mbarrier_init_release_cluster(&mut self) {
+        self.emit_raw("fence.mbarrier_init.release.cluster;");
     }
 
     /// Commits all prior `bulk_group` TMA S2G transfers into one FIFO completion group.
@@ -1288,11 +1446,19 @@ impl KernelBuilder {
 
     /// Increases the calling warpgroup's register budget to `reg_count` (`setmaxnreg.inc.sync.aligned.u32`).
     pub fn setmaxnreg_inc(&mut self, reg_count: u32) {
+        assert!(
+            (24..=255).contains(&reg_count) && reg_count.is_multiple_of(8),
+            "PTX register budget must be a multiple of 8 in 24..=255, got {reg_count}"
+        );
         self.emit_raw(format!("setmaxnreg.inc.sync.aligned.u32 {reg_count};"));
     }
 
     /// Decreases the calling warpgroup's register budget to `reg_count` (`setmaxnreg.dec.sync.aligned.u32`).
     pub fn setmaxnreg_dec(&mut self, reg_count: u32) {
+        assert!(
+            (24..=255).contains(&reg_count) && reg_count.is_multiple_of(8),
+            "PTX register budget must be a multiple of 8 in 24..=255, got {reg_count}"
+        );
         self.emit_raw(format!("setmaxnreg.dec.sync.aligned.u32 {reg_count};"));
     }
 
@@ -1322,6 +1488,20 @@ impl KernelBuilder {
     pub fn setp_lt_u32_imm(&mut self, a: Reg32, c: u32) -> Pred {
         let p = self.alloc_p();
         self.emit_raw(format!("setp.lt.u32 {p}, {a}, {c};"));
+        p
+    }
+
+    /// Compares unsigned `a > b` into a predicate register (`setp.gt.u32`).
+    pub fn setp_gt_u32(&mut self, a: Reg32, b: Reg32) -> Pred {
+        let p = self.alloc_p();
+        self.emit_raw(format!("setp.gt.u32 {p}, {a}, {b};"));
+        p
+    }
+
+    /// Compares unsigned `a == b` into a predicate register (`setp.eq.u32`).
+    pub fn setp_eq_u32(&mut self, a: Reg32, b: Reg32) -> Pred {
+        let p = self.alloc_p();
+        self.emit_raw(format!("setp.eq.u32 {p}, {a}, {b};"));
         p
     }
 
@@ -1385,6 +1565,26 @@ impl KernelBuilder {
         self.emit_label(&exit);
     }
 
+    /// Emits a canonical `while (iv < bound)` unsigned loop with `iv += step` back-edge.
+    pub fn while_lt_u32_step(
+        &mut self,
+        iv: Reg32,
+        bound: Reg32,
+        step: u32,
+        body: impl FnOnce(&mut Self, Reg32),
+    ) {
+        let hdr = self.fresh_label("LOOP");
+        let exit = self.fresh_label("EXIT");
+        let p_loop = self.alloc_p();
+        self.emit_label(&hdr);
+        self.emit_raw(format!("setp.lt.u32 {p_loop}, {iv}, {bound};"));
+        self.emit_raw(format!("@!{p_loop} bra {exit};"));
+        body(self, iv);
+        self.emit_raw(format!("add.u32 {iv}, {iv}, {step};"));
+        self.emit_raw(format!("bra {hdr};"));
+        self.emit_label(&exit);
+    }
+
     /// Finishes construction and emits deterministic canonical `.version 8.7` PTX for the configured target.
     pub fn finish(self) -> (String, u32) {
         let static_smem = self.static_smem_bytes;
@@ -1418,7 +1618,11 @@ impl KernelBuilder {
                 }
             }
         }
-        out.push_str(")\n{\n");
+        if let Some(max_regs) = self.maxnreg {
+            let _ = write!(out, ")\n.maxnreg {max_regs}\n{{\n");
+        } else {
+            out.push_str(")\n{\n");
+        }
 
         if self.next_p > 0 {
             let _ = writeln!(out, "    .reg .pred %p<{}>;", self.next_p);

@@ -1,4 +1,5 @@
-//! Typed lossless AST for the canonical `sm_120`/`sm_120a` PTX subset and real `nvcc -O3` output.
+//! Typed lossless AST for canonical Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120`/`sm_120a`)
+//! PTX and real `nvcc -O3` output.
 
 use crate::hw_numerics::FloatRoundMode;
 use std::fmt;

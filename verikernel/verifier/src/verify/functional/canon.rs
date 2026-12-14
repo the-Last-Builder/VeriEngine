@@ -2373,7 +2373,15 @@ fn normalize_idx_with_ctx(
             IdxAtom::FloorMod(inner, d) if *d > 0 => {
                 let ni = normalize_idx_with_ctx(inner, bound_ranges, spec, vars);
                 let simplified = simplify_floor_mod_ctx(&ni, *d, bound_ranges, spec, vars);
-                acc = acc.add(&simplified.scale(coeff));
+                let scaled = simplified.scale(coeff);
+                if matches!(
+                    simplified.terms.first_key_value(),
+                    Some((IdxAtom::FloorDiv(_, _), _))
+                ) {
+                    acc = acc.add(&normalize_idx_with_ctx(&scaled, bound_ranges, spec, vars));
+                } else {
+                    acc = acc.add(&scaled);
+                }
             }
             IdxAtom::LoadInt { buf, coords } => {
                 let nc: Vec<IdxExpr> = coords
@@ -3411,13 +3419,21 @@ fn try_flatten_nested_tile_sum(
         return Some((total_k, s2));
     }
 
-    // Pattern B: `outer_step == bk`, `combined = t + j`.
-    if outer_step == bk {
-        let combined = t_expr.add(&j_expr);
-        let t_repl = k_expr.floor_div(bk).scale(bk);
+    // Pattern B: `outer_step > 1` and `bk % outer_step == 0` (`scale = bk / outer_step >= 1`),
+    // covering both 1:1 `outer_step == bk` and packed sub-byte loops (e.g. NVFP4 `E2m1x2` where
+    // `outer` steps in packed bytes while inner `Sum` covers `2 * outer_step` unpacked elements).
+    if outer_step > 1 && bk % outer_step == 0 {
+        let scale = bk / outer_step;
+        let combined = t_expr.scale(scale).add(&j_expr);
+        let t_repl = k_expr.floor_div(bk).scale(outer_step);
         let j_repl = k_expr.floor_mod(bk);
+        let flat_hi = if scale == 1 {
+            outer_hi.clone()
+        } else {
+            normalize_idx_with_ctx(&outer_hi.scale(scale), &BTreeMap::new(), spec, vars)
+        };
 
-        // Sub-case B1: guarded `Ite([t + j < K], val, 0)` where `K == outer_hi`.
+        // Sub-case B1: guarded `Ite([scale * t + j < K], val, 0)` where `K == scale * outer_hi`.
         if let TensorExpr::Ite {
             cond,
             then_val,
@@ -3426,18 +3442,18 @@ fn try_flatten_nested_tile_sum(
             && matches!(else_val.as_ref(), TensorExpr::Const(c) if c.is_zero())
             && cond.len() == 1
             && let Some(k_upper) = extract_upper_bound_guard(&cond[0], &combined)
-            && k_upper == *outer_hi
+            && k_upper == flat_hi
         {
             let s1 = subst_bound(then_val, outer_id, &t_repl);
             let s2 = subst_bound(&s1, *inner_id, &j_repl);
             return Some((k_upper, s2));
         }
 
-        // Sub-case B2: unguarded when `outer_hi` is provably a multiple of `bk`.
-        if idx_is_multiple_of(outer_hi, bk, &BTreeMap::new(), spec, vars) {
+        // Sub-case B2: unguarded when `outer_hi` is provably a multiple of `outer_step`.
+        if idx_is_multiple_of(outer_hi, outer_step, &BTreeMap::new(), spec, vars) {
             let s1 = subst_bound(inner_body, outer_id, &t_repl);
             let s2 = subst_bound(&s1, *inner_id, &j_repl);
-            return Some((outer_hi.clone(), s2));
+            return Some((flat_hi, s2));
         }
     }
 

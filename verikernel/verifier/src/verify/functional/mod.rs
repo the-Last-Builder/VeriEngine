@@ -1,15 +1,15 @@
 //! Coordinate-aware, guard-aware symbolic functional verifier (`functional` domain) built on
-//! the tag-free N-D [`expr::TensorExpr`] IR and two-tier equivalence engine (`canon` + `smt_equiv`).
+//! the tag-free N-D [`expr::TensorExpr`] IR and hybrid equivalence engine (`canon` + `smt_equiv`).
 //!
 //! Consumes the single-source `SiteLoweringTable` and owned `Cfg` recorded by `ptx::lower`:
 //! - Lifts every global load/store (all vector lanes), slice-aware cooperative shared memory,
 //!   `N`-stage `cp.async` ring buffers, warp/multi-warp reductions, `TopK`, `Quantize`, `@%p`
 //!   predication, and `selp` into pure `TensorExpr`.
 //! - Lowers all 14 `OpSpec.math` primitives via `SpecLowerCtx` and discharges equivalence in
-//!   `NumericsMode::ExactBitwise` or two-tier `NumericsMode::ExactAlgebraic` (`Z3 ∧ CVC5`).
+//!   `NumericsMode::ExactBitwise` or `NumericsMode::ExactAlgebraic` (`Z3 ∧ CVC5`).
 //! - Verifies dense `Out` buffer coverage (1D/2D/N-D, multi-warp MMA, TMA ranks `1..=5`) via
 //!   quantifier-free constructive inverse witnesses (`QF_LIA` in `Z3 ∧ CVC5`).
-//! - Verifies scalar/warp-dot, GQA/paged, and multi-warp Tensor-Core MMA tiled FlashAttention-2
+//! - Verifies scalar/warp-dot, GQA/paged, and multi-warp Tensor-Core MMA tiled FlashAttention
 //!   via real K/V loop lifting and `QF_UFNRA` inductive proofs in `Z3 ∧ CVC5`.
 
 mod attention;
@@ -300,6 +300,8 @@ pub fn check_functional(
                     node,
                     st,
                     &dst_coords,
+                    &lowered.buffer_names,
+                    &buf_ranks,
                     &mut spec_ctx,
                     spec,
                     vars,
@@ -719,6 +721,8 @@ fn verify_scatter_store(
     node: &TensorNode,
     st: &RecordedStore,
     dst_coords: &[IdxExpr],
+    buffer_names: &BTreeMap<u32, String>,
+    buf_ranks: &BTreeMap<String, usize>,
     spec_ctx: &mut SpecLowerCtx<'_>,
     spec: &OpSpec,
     vars: &VarTable,
@@ -861,11 +865,22 @@ fn verify_scatter_store(
             CmpOp::Ne,
             IdxExpr::constant(null_id),
         )];
+        let expanded_guards: Vec<IdxGuard> = st
+            .store_guards
+            .iter()
+            .map(|g| {
+                IdxGuard::new(
+                    IdxExpr::from_linear_expanded(&g.lhs, vars, buffer_names, buf_ranks),
+                    g.op,
+                    IdxExpr::from_linear_expanded(&g.rhs, vars, buffer_names, buf_ranks),
+                )
+            })
+            .collect();
         *extra_smt_checks += 1;
         if smt_equiv::check_guard_implied_qf_lia_cached(
             &null_guard,
             &st.store_guards,
-            &[],
+            &expanded_guards,
             vars,
             mode,
             timeout_ms,

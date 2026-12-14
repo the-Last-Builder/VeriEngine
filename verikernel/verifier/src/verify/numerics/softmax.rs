@@ -1,5 +1,5 @@
-//! Online-softmax and FlashAttention-2 algebraic tag tracking, denominator/accumulator
-//! recurrence detection, Stage I + Stage II coupled error bounds, and epilogue quotient clamping.
+//! Online-softmax and tiled FlashAttention algebraic tag tracking, denominator/accumulator
+//! recurrence detection, coupled score-sensitivity + recurrence error bounds, and epilogue quotient clamping.
 
 use super::domain::{BlockState, FloatInterval, RegVal, dy_ex2_up, range_abs_max, range_abs_min};
 use super::error::{ErrorEnvelope, ln2_up, log2e_up};
@@ -7,12 +7,14 @@ use super::loops::{LoopRecurrence, LoopTripBounds};
 use super::transfer::{
     FloatOpEnv, TransferCtx, eval_add_est, eval_float_operand, eval_mma_dot_unrounded,
     eval_mma_subnormal_abs, eval_operand_reg_val, eval_real_add_unrounded, eval_real_mul_unrounded,
-    inst_float_format, is_float_inst,
+    eval_wgmma_ab_intervals, eval_wgmma_dot_unrounded, eval_wgmma_subnormal_abs, inst_float_format,
+    is_float_inst,
 };
 use crate::hw_numerics::{
     Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, SfuOp, mma_step_error, sfu_envelope,
+    wgmma_step_error,
 };
-use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst};
+use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst, WgmmaDescriptor};
 use std::collections::{BTreeMap, BTreeSet};
 use verikernel_core::ir::DType;
 
@@ -178,14 +180,14 @@ pub(super) struct CoupledAccumParams {
     pub(super) v_hi: Dy,
 }
 
-/// Closed-form Stage I + Stage II coupled online-softmax error summary for a matched `(O, l)` pair.
+/// Closed-form coupled online-softmax error summary for a matched `(O, l)` pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CoupledSoftmaxSummary {
     /// Relative error of `l_hw` relative to hardware-score `L_T*(s_tilde)` (`< 1`).
     pub(super) delta_l: Dy,
-    /// Stage I convex-combination sensitivity `E_stage1 = eps_v + min(eps_s, 2) * V_span`.
-    pub(super) e_stage1: Dy,
-    /// Stage II numerator bound `delta_u = mu_T * V_max_hw + xi_T`.
+    /// Convex-combination score/value sensitivity `e_score_sens = eps_v + min(eps_s, 2) * V_span`.
+    pub(super) e_score_sens: Dy,
+    /// Recurrence numerator bound `delta_u = mu_T * V_max_hw + xi_T`.
     pub(super) delta_u: Dy,
     pub(super) v_lo: Dy,
     pub(super) v_hi: Dy,
@@ -455,7 +457,7 @@ pub(super) fn try_online_softmax_denom_update(
     Some(sum)
 }
 
-/// Computes the closed-form Stage II denominator error summary across `T` tiles.
+/// Computes the closed-form recurrence denominator error summary across `T` tiles.
 pub(super) fn compute_denom_summary(p: &CoupledDenomParams) -> Option<CoupledDenomSummary> {
     if p.beta_z > Dy::pow2(-1) {
         return None;
@@ -533,7 +535,7 @@ pub(super) fn compute_denom_summary(p: &CoupledDenomParams) -> Option<CoupledDen
     })
 }
 
-/// Computes the closed-form Stage I + Stage II coupled numerator summary for one accumulator `O`
+/// Computes the closed-form coupled numerator summary for one accumulator `O`
 /// paired with `denom`.
 pub(super) fn compute_accum_summary(
     denom: &CoupledDenomSummary,
@@ -546,16 +548,16 @@ pub(super) fn compute_accum_summary(
     let n_dy = Dy::normalize(i128::from(n_keys), 0);
     let bc_dy = Dy::normalize(i128::from(tile_keys), 0);
 
-    // Stage I: `|y_tilde - y*| <= eps_v + min(eps_s, 2) * V_span`.
+    // Score/value convex-combination sensitivity: `|y_tilde - y*| <= eps_v + min(eps_s, 2) * V_span`.
     let v_span = ap.v_hi.sub_up(ap.v_lo).mul_up(Dy::pow2(-1));
     let v_max = range_abs_max(ap.v_lo, ap.v_hi);
     let v_max_hw = v_max.add_up(ap.eps_v);
-    let e_stage1 = ap
+    let e_score_sens = ap
         .eps_v
         .add_up(denom.eps_s.min(Dy::from_int(2)).mul_up(v_span))
         .cap_up(MAX_MANTISSA_BITS);
 
-    // Stage II numerator recurrence across `T` tiles and `m_K` PV steps per tile.
+    // Recurrence numerator bound across `T` tiles and `m_K` PV steps per tile.
     let m_k = ap.pv_steps_per_tile.max(1);
     let m_k_dy = Dy::normalize(i128::from(m_k), 0);
     let one_plus_up = Dy::ONE.add_up(ap.u_p);
@@ -592,7 +594,7 @@ pub(super) fn compute_accum_summary(
 
     Some(CoupledSoftmaxSummary {
         delta_l: denom.delta_l,
-        e_stage1,
+        e_score_sens,
         delta_u,
         v_lo: ap.v_lo,
         v_hi: ap.v_hi,
@@ -619,7 +621,10 @@ pub(super) fn compute_coupled_softmax_quotient_err(
         .mul_up(quot_num.div_up(one_minus_dl)?)
         .add_up(div_rel.mul_up(summary.v_max_hw))
         .add_up(div_abs);
-    let total_abs = summary.e_stage1.add_up(e_quot).cap_up(MAX_MANTISSA_BITS);
+    let total_abs = summary
+        .e_score_sens
+        .add_up(e_quot)
+        .cap_up(MAX_MANTISSA_BITS);
     let v_min = range_abs_min(summary.v_lo, summary.v_hi);
     let v_max = range_abs_max(summary.v_lo, summary.v_hi);
     Some(
@@ -667,7 +672,7 @@ pub(super) fn apply_coupled_softmax_quotient(
     });
 }
 
-/// Attaches closed-form Stage I + Stage II coupled online-softmax quotient tags (`CoupledDenom` /
+/// Attaches closed-form coupled online-softmax quotient tags (`CoupledDenom` /
 /// `CoupledAccum`) and standalone `l_T` error envelopes on loop exit states.
 pub(super) fn attach_coupled_softmax_tags(
     header_bb: usize,
@@ -1076,7 +1081,7 @@ pub(super) fn try_detect_softmax_recurrence(
     })
 }
 
-/// Detects tiled Tensor-Core MMA FlashAttention-2 accumulator updates:
+/// Detects tiled Tensor-Core MMA FlashAttention accumulator updates:
 /// `mul.f32 %o, %o, %alpha` followed by `1..=m_K` `mma.sync` updates with `PackedProb` A-fragments.
 pub(super) fn try_detect_mma_softmax_accum_recurrence(
     reg: &str,
@@ -1141,6 +1146,85 @@ pub(super) fn try_detect_mma_softmax_accum_recurrence(
     let mut v_bounds_acc: Option<(Dy, Dy, Dy)> = None;
 
     for &(mbb, minst) in &reg_writes[1..] {
+        if minst.opcode == "wgmma" && minst.has_modifier("mma_async") {
+            let desc = WgmmaDescriptor::parse(minst).ok()?;
+            if !desc.a_in_regs || desc.d_dtype == DType::F16 {
+                return None;
+            }
+            if !matches!(minst.operands.get(3), Some(Operand::ImmInt(1)))
+                || !matches!(minst.operands.get(4), Some(Operand::ImmInt(1)))
+                || !matches!(minst.operands.get(5), Some(Operand::ImmInt(1)))
+            {
+                return None;
+            }
+            let Operand::Tuple(d_ops) = minst.operands.first()? else {
+                return None;
+            };
+            let Operand::Tuple(a_ops) = minst.operands.get(1)? else {
+                return None;
+            };
+            if a_ops.len() != 4 {
+                return None;
+            }
+            let pos = d_ops
+                .iter()
+                .position(|o| matches!(o, Operand::Reg(r) if r == reg))?;
+            let mst = pre_inst_states.get(&(mbb, minst.site_id))?;
+            // Hopper RS `wgmma` packs 2 query rows per thread across each 4-reg N8 chunk:
+            // `(pos / 2) % 2 == 0` -> row 0 (`a_ops[0, 2]`), `== 1` -> row 1 (`a_ops[1, 3]`).
+            let slot_indices: &[usize] = if (pos / 2).is_multiple_of(2) {
+                &[0, 2]
+            } else {
+                &[1, 3]
+            };
+            for &si in slot_indices {
+                let Operand::Reg(ar) = a_ops.get(si)? else {
+                    return None;
+                };
+                let Some(SoftmaxTag::PackedProb {
+                    m_new: mp,
+                    u_cast,
+                    eta_cast,
+                }) = mst.tags.get(ar)
+                else {
+                    return None;
+                };
+                if mp != m_a {
+                    return None;
+                }
+                max_u_p = max_u_p.max(*u_cast);
+                max_eta_p = max_eta_p.max(*eta_cast);
+            }
+
+            let dot = eval_wgmma_dot_unrounded(minst, &desc, mst, ctx)?;
+            if !dot.is_strictly_finite() {
+                return None;
+            }
+            let (dlo, dhi) = dot.finite_range?;
+            step_abs_sum = step_abs_sum.add_up(range_abs_max(dlo, dhi));
+            unbounded.extend(dot.unbounded_params.iter().cloned());
+
+            let (sr, sa) = wgmma_step_error(desc.kind, false);
+            let sub_abs = eval_wgmma_subnormal_abs(minst, &desc, false, mst, ctx);
+            max_rho_step = max_rho_step.max(sr);
+            max_eta_step = max_eta_step.max(sa.add_up(sub_abs));
+
+            let (_, b_est, _) = eval_wgmma_ab_intervals(minst, &desc, mst, ctx)?;
+            if !b_est.is_strictly_finite() {
+                return None;
+            }
+            let be = b_est.err?;
+            v_bounds_acc = Some(match v_bounds_acc {
+                None => (be.ideal_lo, be.ideal_hi, be.max_abs_err),
+                Some((lo, hi, ev)) => (
+                    lo.min(be.ideal_lo),
+                    hi.max(be.ideal_hi),
+                    ev.max(be.max_abs_err),
+                ),
+            });
+            pv_steps += 1;
+            continue;
+        }
         if minst.opcode != "mma" {
             return None;
         }
@@ -1168,13 +1252,12 @@ pub(super) fn try_detect_mma_softmax_accum_recurrence(
         if !matches!(c_ops.get(pos), Some(Operand::Reg(r)) if r == reg) {
             return None;
         }
+        if a_ops.len() != 4 {
+            return None;
+        }
         let mst = pre_inst_states.get(&(mbb, minst.site_id))?;
         // For `m16n8k16`, row-0 `d[0..2]` reads A-slots `{0, 2}` and row-1 `d[2..4]` reads `{1, 3}`.
-        let slot_indices: &[usize] = if a_ops.len() >= 4 {
-            if pos < 2 { &[0, 2] } else { &[1, 3] }
-        } else {
-            &[0]
-        };
+        let slot_indices: &[usize] = if pos < 2 { &[0, 2] } else { &[1, 3] };
         for &si in slot_indices {
             let Operand::Reg(ar) = a_ops.get(si)? else {
                 return None;

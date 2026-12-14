@@ -332,37 +332,9 @@ fn bind_const_eq_coord_guards(
     bound_vars: &mut BTreeSet<u32>,
     vars: &VarTable,
 ) {
-    for g in guards {
-        let diff = IdxExpr::from_linear(&g.lhs).sub(&IdxExpr::from_linear(&g.rhs));
-        let Some((v, coeff, c0)) = diff.single_var_affine() else {
-            continue;
-        };
-        if (coeff != 1 && coeff != -1) || bound_vars.contains(&v) {
-            continue;
-        }
-        let Some(vi) = vars.get(v) else {
-            continue;
-        };
-        if !vi.is_coord() {
-            continue;
-        }
-        let val = if coeff == 1 { -c0 } else { c0 };
-        match g.op {
-            CmpOp::Eq => {
-                let _ = writeln!(out, "(assert (= v_{v} {}))", fmt_int(val));
-                bound_vars.insert(v);
-            }
-            CmpOp::Ne => {
-                if let (Some(mn), Some(mx)) = (vi.min_val, vi.max_val)
-                    && mn < mx
-                {
-                    let witness = if val == mn { mn + 1 } else { mn };
-                    let _ = writeln!(out, "(assert (= v_{v} {}))", fmt_int(witness));
-                    bound_vars.insert(v);
-                }
-            }
-            _ => {}
-        }
+    for (v, val) in extract_const_coord_pins(guards, bound_vars, vars) {
+        let _ = writeln!(out, "(assert (= v_{v} {}))", fmt_int(val));
+        bound_vars.insert(v);
     }
 }
 
@@ -395,8 +367,18 @@ fn emit_lane_and_unused_bindings(
         || bound_vars.contains(&lg)
         || bound_vars.contains(&lb1)
         || bound_vars.contains(&lb0);
-    for v in [cta_x, cta_y, cta_z, tid_y, tid_z] {
-        if !bound_vars.contains(&v) {
+    let [rev_x, rev_y, rev_z] = crate::ptx::sym::CTA_AXIS_REV_NAMES;
+    for (v, rev_name) in [
+        (cta_x, Some(rev_x)),
+        (cta_y, Some(rev_y)),
+        (cta_z, Some(rev_z)),
+        (tid_y, None),
+        (tid_z, None),
+    ] {
+        let rev_bound = rev_name
+            .and_then(|rn| vars.id_of(rn))
+            .is_some_and(|rv| bound_vars.contains(&rv));
+        if !bound_vars.contains(&v) && !rev_bound {
             let _ = writeln!(out, "(assert (= v_{v} 0))");
         }
     }

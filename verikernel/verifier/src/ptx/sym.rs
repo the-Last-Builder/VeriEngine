@@ -9,6 +9,12 @@ use verikernel_core::ir::{
 };
 use verikernel_core::linear::{BoundedEqTerm, VarIntervalBound, VarPartialBound};
 
+/// Canonical CTA grid coordinate variable names along `(x, y, z)`.
+pub const CTA_AXIS_NAMES: [&str; 3] = ["ctaid.x", "ctaid.y", "ctaid.z"];
+
+/// Canonical reversed-grid LPT coordinate variable names `(nctaid.{x,y,z} - 1) - ctaid.{x,y,z}`.
+pub const CTA_AXIS_REV_NAMES: [&str; 3] = ["rev_ctaid.x", "rev_ctaid.y", "rev_ctaid.z"];
+
 /// Provenance of a scalar integer loaded from an immutable `in` global buffer (`buf[row, col]`).
 #[derive(Debug, PartialEq, Eq)]
 pub struct ArrayReadOrigin {
@@ -604,6 +610,52 @@ impl VarTable {
         let shifted = expr_add_checked(dividend, &expr_const(divisor - 1))?;
         let (q, _) = self.div_mod_const(&shifted, divisor)?;
         Some(q)
+    }
+
+    /// Returns `true` iff `var_id` is either coarser than `min_uniformity`, a launch coordinate,
+    /// or uniquely functionally determined by such variables via `linear_def`, `ite_def`, or
+    /// Euclidean `div_mod_cache` equations (so cross-thread existential quantification is exact).
+    pub fn is_var_coord_derived(&self, var_id: u32, min_uniformity: VarUniformity) -> bool {
+        let mut visiting = BTreeSet::new();
+        self.is_var_coord_derived_inner(var_id, min_uniformity, &mut visiting)
+    }
+
+    fn is_var_coord_derived_inner(
+        &self,
+        var_id: u32,
+        min_uniformity: VarUniformity,
+        visiting: &mut BTreeSet<u32>,
+    ) -> bool {
+        let Some(info) = self.get(var_id) else {
+            return false;
+        };
+        if info.uniformity < min_uniformity || info.is_coord() {
+            return true;
+        }
+        if !visiting.insert(var_id) {
+            return false;
+        }
+        let derived = info.linear_def.as_ref().is_some_and(|def| {
+            def.terms
+                .iter()
+                .all(|t| self.is_var_coord_derived_inner(t.var_id, min_uniformity, visiting))
+        }) || info.ite_def.as_ref().is_some_and(|(cmp, te, fe)| {
+            cmp.lhs
+                .terms
+                .iter()
+                .chain(cmp.rhs.terms.iter())
+                .chain(te.terms.iter())
+                .chain(fe.terms.iter())
+                .all(|t| self.is_var_coord_derived_inner(t.var_id, min_uniformity, visiting))
+        }) || self.div_mod_cache.iter().any(|(dividend, _, q_id, r_id)| {
+            (*q_id == var_id || *r_id == var_id)
+                && dividend
+                    .terms
+                    .iter()
+                    .all(|t| self.is_var_coord_derived_inner(t.var_id, min_uniformity, visiting))
+        });
+        visiting.remove(&var_id);
+        derived
     }
 }
 

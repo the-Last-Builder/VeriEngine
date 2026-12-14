@@ -34,12 +34,22 @@ impl SwizzleLayout {
         }
     }
 
-    /// Returns the minimum required shared-memory alignment matching the swizzle period.
+    /// Returns the minimum required shared-memory alignment matching the swizzle row pitch.
     pub const fn align(self) -> SmemAlign {
         match self {
             Self::Xor32B => SmemAlign::B32,
             Self::Xor64B => SmemAlign::B64,
             Self::Xor128B => SmemAlign::B128,
+        }
+    }
+
+    /// Returns the hardware TMA physical-address swizzle period alignment (`256B` / `512B` / `1024B`)
+    /// required when combining TMA swizzled tiles with tile-relative `ldmatrix`/`stmatrix` XOR addressing.
+    pub const fn tma_align(self) -> SmemAlign {
+        match self {
+            Self::Xor32B => SmemAlign::B256,
+            Self::Xor64B => SmemAlign::B512,
+            Self::Xor128B => SmemAlign::B1024,
         }
     }
 
@@ -133,6 +143,16 @@ impl Mbarrier {
             MbarrierBacking::Static(region) => region.name.clone(),
             MbarrierBacking::Addr(reg) => reg.to_string(),
         }
+    }
+
+    /// Initializes the barrier with `expected_arrivals` without issuing a cluster release fence
+    /// (`mbarrier.init.shared::cta.b64`), for batching multiple initializations before one
+    /// `KernelBuilder::fence_mbarrier_init_release_cluster`.
+    pub fn init_cta_nofence(&self, kb: &mut KernelBuilder, expected_arrivals: u32) {
+        let op = self.operand();
+        kb.emit_raw(format!(
+            "mbarrier.init.shared::cta.b64 [{op}], {expected_arrivals};"
+        ));
     }
 
     /// Initializes the barrier with `expected_arrivals` and issues
@@ -429,6 +449,25 @@ impl MmaAcc {
             "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}}, {sfa}, {{0, 0}}, {sfb}, {{0, 0}};",
             d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b[0], b[1], d[0], d[1], d[2], d[3]
         ));
+    }
+
+    /// Returns the four underlying `f32` accumulator registers `[d0, d1, d2, d3]`.
+    pub const fn regs(&self) -> [RegF32; 4] {
+        self.regs
+    }
+
+    /// Scales row-0 registers (`d0, d1`) by `row0_factor` and row-1 registers (`d2, d3`) by
+    /// `row1_factor` in place (`mul.f32`).
+    pub fn scale_in_place_f32(
+        &mut self,
+        kb: &mut KernelBuilder,
+        row0_factor: RegF32,
+        row1_factor: RegF32,
+    ) {
+        kb.mul_f32_into(self.regs[0], self.regs[0], row0_factor);
+        kb.mul_f32_into(self.regs[1], self.regs[1], row0_factor);
+        kb.mul_f32_into(self.regs[2], self.regs[2], row1_factor);
+        kb.mul_f32_into(self.regs[3], self.regs[3], row1_factor);
     }
 
     /// Multiplies all four `f32` accumulator registers by `factor` and returns the scaled tile.

@@ -16,6 +16,7 @@ use crate::ptx::sym::{
     sym_scope_opt,
 };
 use crate::spec::{BufferAccess, BufferElemInvariant, SpecDType};
+use std::collections::BTreeSet;
 use verikernel_core::ir::{
     AddrWidth, AtomicScope, CacheHint, CmpOp, CoreInst, CoreStmt, DType, LinearCmp, LinearExpr,
     MmaKind, SwizzleKind, TmaGlobalSpan, VarScope, WgmmaInputKind, WgmmaOperandA,
@@ -169,6 +170,7 @@ impl<'a> LowerCtx<'a> {
                 dst_byte_offset: dst_byte_offset.duplicate(),
                 dst_width_bytes,
                 dst_swizzle: dst_sw.as_ref().map(|s| (s.kind, s.row_bytes)),
+                dst_swizzle_row: dst_swizzle_row.as_ref().map(LinearExpr::duplicate),
                 src_guard: src_guard.as_ref().map(LinearCmp::duplicate),
                 guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
             },
@@ -829,11 +831,18 @@ impl<'a> LowerCtx<'a> {
                 self.decompose_global_ptr(addr_sym, width_bytes);
             let core_coords: Vec<LinearExpr> =
                 coords.iter().rev().map(LinearExpr::duplicate).collect();
-            let (buf_name, buf_is_in, buf_elem_bytes) = self
+            let (buf_name, buf_is_in, buf_elem_bytes, buf_int_range) = self
                 .buffers_by_id
                 .get(&buf_id)
-                .map(|m| (m.name.clone(), m.access == BufferAccess::In, m.elem_bytes))
-                .unwrap_or_else(|| (String::new(), false, 0));
+                .map(|m| {
+                    (
+                        m.name.clone(),
+                        m.access == BufferAccess::In,
+                        m.elem_bytes,
+                        m.int_value_range,
+                    )
+                })
+                .unwrap_or_else(|| (String::new(), false, 0, None));
             self.sites.global_sites.insert(
                 site_id,
                 GlobalSiteMeta {
@@ -871,16 +880,27 @@ impl<'a> LowerCtx<'a> {
                 match dst_op {
                     Operand::Reg(dst) => {
                         let sym_var = if is_integer_ptx_inst(inst) {
-                            let min_v = if is_unsigned_ptx_inst(inst) {
+                            let mut min_v = if is_unsigned_ptx_inst(inst) {
                                 Some(0)
                             } else {
                                 None
                             };
+                            let mut max_v = None;
+                            if buf_id != u32::MAX
+                                && buf_is_in
+                                && addr_is_resolved_ptr
+                                && width_elems == 1
+                                && width_bytes == buf_elem_bytes
+                                && let Some((vr_min, vr_max)) = buf_int_range
+                            {
+                                min_v = Some(min_v.map_or(vr_min, |m| m.max(vr_min)));
+                                max_v = Some(vr_max);
+                            }
                             let vid = self.var_table.fresh(
                                 "load",
                                 VarUniformity::from_scope(scope),
                                 min_v,
-                                None,
+                                max_v,
                                 None,
                             );
                             let signedness_ok = match self.var_table.buf_elem_invariant(buf_id) {
@@ -928,11 +948,12 @@ impl<'a> LowerCtx<'a> {
         let (region_id, byte_offset, inferred_swizzle, target_rank) =
             self.resolve_shared_addr_op(inst.operands.get(1), env, line)?;
         let addr_uniform = byte_offset.is_cta_uniform();
-        let load_coord = byte_offset.duplicate();
         let (swizzle, swizzle_row) = match inferred_swizzle.as_ref() {
             Some(s) => (s.kind, s.row_expr.as_ref().map(LinearExpr::duplicate)),
             None => (SwizzleKind::Linear, None),
         };
+        let load_coord =
+            self.infer_shared_load_coord(region_id, &byte_offset, width_bytes, swizzle);
         self.sites.shared_sites.insert(
             site_id,
             SharedSiteMeta {
@@ -940,6 +961,7 @@ impl<'a> LowerCtx<'a> {
                 byte_offset: byte_offset.duplicate(),
                 width_bytes,
                 swizzle: inferred_swizzle.as_ref().map(|s| (s.kind, 0, s.row_bytes)),
+                swizzle_row: swizzle_row.as_ref().map(LinearExpr::duplicate),
                 dest_rank: target_rank,
                 mbar_dest_rank: None,
                 is_store: false,
@@ -977,6 +999,74 @@ impl<'a> LowerCtx<'a> {
             }
         }
         Ok(())
+    }
+
+    fn infer_shared_load_coord(
+        &self,
+        region_id: u32,
+        byte_offset: &LinearExpr,
+        width_bytes: u32,
+        swizzle: SwizzleKind,
+    ) -> LinearExpr {
+        if swizzle != SwizzleKind::Linear || width_bytes == 0 {
+            return byte_offset.duplicate();
+        }
+        let b_bounds = self.var_table.expr_bounds(byte_offset);
+        let mut candidates = BTreeSet::new();
+        for t in self.sites.tma_sites.values() {
+            if t.is_store
+                || t.smem_region_id != region_id
+                || t.swizzle != SwizzleKind::Linear
+                || t.box_dims.is_empty()
+            {
+                continue;
+            }
+            if let (Some((b_lo, b_hi)), Some((t_lo, t_hi))) =
+                (b_bounds, self.var_table.expr_bounds(&t.smem_byte_offset))
+                && !(b_lo < t_hi.saturating_add(i64::from(t.tile_bytes))
+                    && t_lo < b_hi.saturating_add(i64::from(width_bytes)))
+            {
+                continue;
+            }
+            let rb = t.box_dims[0].saturating_mul(t.elem_bytes);
+            if rb > 0 {
+                candidates.insert(rb);
+            }
+        }
+        // Producer/consumer warpgroup branches may lower the consumer arm before the producer arm
+        // populates `self.sites.tma_sites`; fall back strictly to linear input TMA descriptors
+        // pre-scanned as targeting this exact shared-memory `region_id`.
+        if candidates.is_empty()
+            && let Some(rbs) = self.tma_linear_row_bytes_by_region.get(&region_id)
+        {
+            candidates.extend(rbs.iter().copied());
+        }
+        if candidates.len() == 1
+            && let Some(&rb_u32) = candidates.iter().next()
+        {
+            let rb = i64::from(rb_u32);
+            if rb >= i64::from(width_bytes) {
+                let (row_q, rem) = split_by_constant_stride(byte_offset, rb);
+                let rem_warp_uniform = rem.terms.iter().all(|tm| {
+                    matches!(
+                        tm.scope,
+                        VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+                    )
+                });
+                if rem_warp_uniform
+                    && self
+                        .var_table
+                        .expr_bounds(&rem)
+                        .is_some_and(|(lo, hi)| lo >= 0 && hi + i64::from(width_bytes) <= rb)
+                {
+                    return row_q;
+                }
+            }
+        } else if candidates.is_empty() && width_bytes > 1 {
+            return expr_div_exact(byte_offset, i64::from(width_bytes))
+                .unwrap_or_else(|| byte_offset.duplicate());
+        }
+        byte_offset.duplicate()
     }
 
     pub(super) fn lower_store(
@@ -1052,6 +1142,7 @@ impl<'a> LowerCtx<'a> {
                     byte_offset: byte_offset.duplicate(),
                     width_bytes,
                     swizzle: inferred_swizzle.as_ref().map(|s| (s.kind, 0, s.row_bytes)),
+                    swizzle_row: swizzle_row.as_ref().map(LinearExpr::duplicate),
                     dest_rank,
                     mbar_dest_rank,
                     is_store: true,
@@ -1135,6 +1226,7 @@ impl<'a> LowerCtx<'a> {
                 byte_offset: byte_offset.duplicate(),
                 width_bytes,
                 swizzle: inferred_swizzle.as_ref().map(|s| (s.kind, 0, s.row_bytes)),
+                swizzle_row: swizzle_row.as_ref().map(LinearExpr::duplicate),
                 dest_rank: target_rank,
                 mbar_dest_rank: None,
                 is_store: true,
@@ -1396,6 +1488,7 @@ impl<'a> LowerCtx<'a> {
                 byte_offset: byte_offset.duplicate(),
                 width_bytes: 16,
                 swizzle: Some((swizzle, tile_rows, row_bytes)),
+                swizzle_row: swizzle_row.as_ref().map(LinearExpr::duplicate),
                 dest_rank: target_rank,
                 mbar_dest_rank: None,
                 is_store: false,
@@ -1466,6 +1559,7 @@ impl<'a> LowerCtx<'a> {
                 byte_offset: byte_offset.duplicate(),
                 width_bytes: 16,
                 swizzle: Some((swizzle, tile_rows, row_bytes)),
+                swizzle_row: swizzle_row.as_ref().map(LinearExpr::duplicate),
                 dest_rank: target_rank,
                 mbar_dest_rank: None,
                 is_store: true,

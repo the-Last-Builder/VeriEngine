@@ -16,7 +16,7 @@ use verikernel::spec::{
     TensorMapInterleave, TensorMapOobFill, TensorMapSwizzle, TensorNode, ValueRange,
     eval_op_spec_encoded,
 };
-use verikernel::verify::{Verdict, VerifyConfig, verify_ptx};
+use verikernel::verify::{Domain, DomainStatus, Verdict, VerifyConfig, verify_ptx};
 use verikernel_core::checker::emit_verified_obligations;
 use verikernel_core::ir::{
     AddrWidth, BranchCond, BufferContract, CheckDomain, CmpOp, CoreInst, CoreProgram, CoreStmt,
@@ -1971,4 +1971,562 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
     }
 
     let _ = ParityMode::Fixed(0);
+}
+
+#[test]
+fn xor64b_tma_ldmatrix_rejects_wrong_swizzle_row_formula() {
+    let build = |use_wrong_swizzle_row: bool| {
+        let mut kb = KernelBuilder::new_sm90a("k_xor64b_ldmatrix_check");
+        let tmap_a = kb.param_tensor_map("tmap_a");
+        let tmap_b = kb.param_tensor_map("tmap_b");
+        let c_ptr = kb.param_ptr("c");
+        let mut arena = ExternSmemArena::declare_aligned(&mut kb, "smem", SmemAlign::B512);
+        let s_a = arena.alloc(64 * 32 * 2, SmemAlign::B512);
+        let s_b = arena.alloc(8 * 32 * 2, SmemAlign::B512);
+        let s_mb = arena.alloc(8, SmemAlign::B16);
+
+        let tid = kb.tid_x();
+        let lane = kb.laneid();
+        let wid = kb.warpid();
+        let p_t0 = kb.setp_eq_u32_imm(tid, 0);
+        let c0 = kb.const_u32(0);
+        let r_a = s_a.addr(&mut kb);
+        let r_b = s_b.addr(&mut kb);
+        let mbar = Mbarrier::from_addr(s_mb.addr(&mut kb));
+
+        kb.if_then(p_t0, |kb| {
+            mbar.init_cta(kb, 1);
+        });
+        kb.bar_sync();
+        kb.if_then(p_t0, |kb| {
+            mbar.expect_tx_cta(kb, 64 * 32 * 2 + 8 * 32 * 2);
+            tmap_a.load_g2s(kb, r_a, &[c0, c0], &mbar).expect("tma a");
+            tmap_b.load_g2s(kb, r_b, &[c0, c0], &mbar).expect("tma b");
+        });
+        mbar.wait_parity(&mut kb, 0);
+
+        let l_r16 = kb.and_b32_imm(lane, 15);
+        let l_c16 = kb.shr_u32_imm(lane, 4);
+        let w_row = kb.mad_lo_u32_imm(wid, 16, l_r16);
+        let row_off = kb.mul_lo_u32_imm(w_row, 64);
+        let col_off = kb.mul_lo_u32_imm(l_c16, 16);
+        let a_off = kb.add_u32(row_off, col_off);
+        let a_ld0_lin = kb.add_u32(r_a, a_off);
+        let a_ld1_lin = kb.add_u32_imm(a_ld0_lin, 32);
+
+        // Hardware TMA Swizzle<2, 4, 3> uses 128B row-atom stride `((row >> 1) & 3) << 4`;
+        // Swizzle<2, 4, 2> `(row & 3) << 4` disagrees on odd rows and must be rejected!
+        let swz_row = if use_wrong_swizzle_row {
+            kb.and_b32_imm(w_row, 3)
+        } else {
+            let half_row = kb.shr_u32_imm(w_row, 1);
+            kb.and_b32_imm(half_row, 3)
+        };
+        let a_swz_b = kb.shl_b32_imm(swz_row, 4);
+        let a_ptr0 = kb.xor_b32(a_ld0_lin, a_swz_b);
+        let a_ptr1 = kb.xor_b32(a_ld1_lin, a_swz_b);
+        let a_regs0 = kb.ldmatrix_x4_b16(a_ptr0);
+        let a_regs1 = kb.ldmatrix_x4_b16(a_ptr1);
+
+        let b_desc0 = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor64B);
+        let b_desc1 = kb.gmma_desc_add_byte_offset(b_desc0, 32);
+        let d: Vec<RegF32> = (0..4).map(|_| kb.const_f32(0.0)).collect();
+        kb.wgmma_fence();
+        kb.wgmma_rs_bf16_f32(&d, a_regs0, b_desc0, false)
+            .expect("wgmma rs k0");
+        kb.wgmma_rs_bf16_f32(&d, a_regs1, b_desc1, true)
+            .expect("wgmma rs k1");
+        kb.wgmma_commit_group();
+        kb.wgmma_wait_group(0);
+
+        let coords = MmaLaneCoords::from_lane(&mut kb, lane);
+        store_wgmma_f32_tile(&mut kb, c_ptr, c0, wid, coords, &d, 8);
+
+        let (ptx, static_smem) = kb.finish();
+        let spec = matmul_spec(
+            "xor64b_ldmatrix_check",
+            SpecDType::Bf16,
+            SpecDType::Bf16,
+            SpecDType::F32,
+            64,
+            8,
+            32,
+            Some(ValueRange {
+                min: -2.0,
+                max: 2.0,
+            }),
+            Some(ValueRange {
+                min: -2.0,
+                max: 2.0,
+            }),
+            0.25,
+        );
+        let mut tensor_maps = BTreeMap::new();
+        tensor_maps.insert("tmap_a".into(), tmap_2d("a", 32, 64, TensorMapSwizzle::B64));
+        tensor_maps.insert("tmap_b".into(), tmap_2d("b", 32, 8, TensorMapSwizzle::B64));
+        let launch = LaunchBinding {
+            entry: "k_xor64b_ldmatrix_check".to_string(),
+            target_sm: "sm_90a".to_string(),
+            cuda_minor_version: 0,
+            block: [128, 1, 1],
+            grid: ["1".into(), "1".into(), "1".into()],
+            static_smem_bytes: static_smem,
+            dynamic_smem_bytes: arena.total_bytes(),
+            max_smem_limit: 98_304,
+            cluster_ctas: 1,
+            non_portable_cluster_optin: false,
+            pdl: false,
+            pdl_dependent: Vec::new(),
+            arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
+            tensor_maps,
+        };
+        (ptx, spec, launch)
+    };
+
+    let (ptx_ok, spec_ok, launch_ok) = build(false);
+    let rep_ok = verify_ptx(
+        &ptx_ok,
+        &spec_ok,
+        &launch_ok,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_eq!(
+        rep_ok.verdict,
+        Verdict::Pass,
+        "Xor64B TMA ldmatrix with Swizzle<2,4,3> `((row >> 1) & 3) << 4` must pass: {:#?}",
+        rep_ok.failures
+    );
+
+    let (ptx_bad, spec_bad, launch_bad) = build(true);
+    let rep_bad = verify_ptx(
+        &ptx_bad,
+        &spec_bad,
+        &launch_bad,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_ne!(
+        rep_bad.verdict,
+        Verdict::Pass,
+        "Xor64B TMA ldmatrix with Swizzle<2,4,2> `(row & 3) << 4` must fail"
+    );
+    assert_ne!(
+        rep_bad.domains.get(&Domain::Functional),
+        Some(&DomainStatus::Pass),
+        "Xor64B TMA ldmatrix wrong swizzle row must reject Functional: {:#?}",
+        rep_bad.failures
+    );
+}
+
+#[test]
+fn wgmma_rejects_misaligned_tma_and_cp_async_smem_swizzle() {
+    // Subcase 1: TmaTile (Xor128B) -> wgmma requires 128B physical swizzle-atom alignment.
+    let build_tma_wgmma = |arena_align: SmemAlign| {
+        let mut kb = KernelBuilder::new_sm90a("k_wgmma_tma_align");
+        let tmap_a = kb.param_tensor_map("tmap_a");
+        let tmap_b = kb.param_tensor_map("tmap_b");
+        let c_ptr = kb.param_ptr("c");
+        // 64B static SMEM forces `.align 64` dynamic SMEM to physical address 64 (not 128B-aligned).
+        let _pad = kb.declare_shared("s_pad", SmemAlign::B64, "b8", 1, 64);
+        let mut arena = ExternSmemArena::declare_aligned(&mut kb, "smem", arena_align);
+        let s_a = arena.alloc(64 * 64 * 2, SmemAlign::B128);
+        let s_b = arena.alloc(8 * 64 * 2, SmemAlign::B128);
+        let s_mb = arena.alloc(8, SmemAlign::B16);
+
+        let tid = kb.tid_x();
+        let lane = kb.laneid();
+        let wid = kb.warpid();
+        let p_t0 = kb.setp_eq_u32_imm(tid, 0);
+        let c0 = kb.const_u32(0);
+        let r_a = s_a.addr(&mut kb);
+        let r_b = s_b.addr(&mut kb);
+        let mbar = Mbarrier::from_addr(s_mb.addr(&mut kb));
+
+        kb.if_then(p_t0, |kb| {
+            mbar.init_cta(kb, 1);
+        });
+        kb.bar_sync();
+        kb.if_then(p_t0, |kb| {
+            mbar.expect_tx_cta(kb, 64 * 64 * 2 + 8 * 64 * 2);
+            tmap_a.load_g2s(kb, r_a, &[c0, c0], &mbar).expect("tma a");
+            tmap_b.load_g2s(kb, r_b, &[c0, c0], &mbar).expect("tma b");
+        });
+        mbar.wait_parity(&mut kb, 0);
+
+        let a_desc0 = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor128B);
+        let b_desc0 = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor128B);
+        let d: Vec<RegF32> = (0..4).map(|_| kb.const_f32(0.0)).collect();
+        kb.wgmma_fence();
+        for sub in 0..4u32 {
+            let (da, db) = if sub == 0 {
+                (a_desc0, b_desc0)
+            } else {
+                (
+                    kb.gmma_desc_add_byte_offset(a_desc0, sub * 32),
+                    kb.gmma_desc_add_byte_offset(b_desc0, sub * 32),
+                )
+            };
+            kb.wgmma_ss_bf16_f32(&d, da, db, sub > 0)
+                .expect("wgmma ss bf16");
+        }
+        kb.wgmma_commit_group();
+        kb.wgmma_wait_group(0);
+
+        let coords = MmaLaneCoords::from_lane(&mut kb, lane);
+        store_wgmma_f32_tile(&mut kb, c_ptr, c0, wid, coords, &d, 8);
+
+        let (ptx, static_smem) = kb.finish();
+        let spec = matmul_spec(
+            "wgmma_tma_align",
+            SpecDType::Bf16,
+            SpecDType::Bf16,
+            SpecDType::F32,
+            64,
+            8,
+            64,
+            Some(ValueRange {
+                min: -1.0,
+                max: 1.0,
+            }),
+            Some(ValueRange {
+                min: -1.0,
+                max: 1.0,
+            }),
+            0.25,
+        );
+        let mut tensor_maps = BTreeMap::new();
+        tensor_maps.insert(
+            "tmap_a".into(),
+            tmap_2d("a", 64, 64, TensorMapSwizzle::B128),
+        );
+        tensor_maps.insert("tmap_b".into(), tmap_2d("b", 64, 8, TensorMapSwizzle::B128));
+        let launch = LaunchBinding {
+            entry: "k_wgmma_tma_align".to_string(),
+            target_sm: "sm_90a".to_string(),
+            cuda_minor_version: 0,
+            block: [128, 1, 1],
+            grid: ["1".into(), "1".into(), "1".into()],
+            static_smem_bytes: static_smem,
+            dynamic_smem_bytes: arena.total_bytes(),
+            max_smem_limit: 98_304,
+            cluster_ctas: 1,
+            non_portable_cluster_optin: false,
+            pdl: false,
+            pdl_dependent: Vec::new(),
+            arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
+            tensor_maps,
+        };
+        (ptx, spec, launch)
+    };
+
+    let (ptx_ok, spec_ok, launch_ok) = build_tma_wgmma(SmemAlign::B128);
+    let rep_ok = verify_ptx(
+        &ptx_ok,
+        &spec_ok,
+        &launch_ok,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_eq!(
+        rep_ok.verdict,
+        Verdict::Pass,
+        "TmaTile Xor128B -> wgmma with .align 128 must pass: {:#?}",
+        rep_ok.failures
+    );
+
+    let (ptx_bad, spec_bad, launch_bad) = build_tma_wgmma(SmemAlign::B64);
+    let rep_bad = verify_ptx(
+        &ptx_bad,
+        &spec_bad,
+        &launch_bad,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_ne!(
+        rep_bad.verdict,
+        Verdict::Pass,
+        "TmaTile Xor128B -> wgmma with .align 64 after 64B static SMEM must fail"
+    );
+    assert_ne!(
+        rep_bad.domains.get(&Domain::Functional),
+        Some(&DomainStatus::Pass),
+        "misaligned TmaTile Xor128B -> wgmma must reject Functional: {:#?}",
+        rep_bad.failures
+    );
+
+    // Subcase 2: Software cp.async SmemTile2D (Xor32B, Swizzle<1,4,3>) -> wgmma requires 256B
+    // physical alignment (`tma_swizzle_physical_period(Xor32B)`), whereas TmaTile B only needs 32B.
+    let build_cp_async_wgmma = |arena_align: SmemAlign| {
+        let mut kb = KernelBuilder::new_sm90a("k_wgmma_cpasync_align");
+        let a_ptr = kb.param_ptr("a");
+        let tmap_b = kb.param_tensor_map("tmap_b");
+        let c_ptr = kb.param_ptr("c");
+        // 128B static SMEM places `.align 128` dynamic SMEM at 128 (valid for TmaTile B, but NOT
+        // 256B-aligned for software cp.async SmemTile2D A!).
+        let _pad = kb.declare_shared("s_pad", SmemAlign::B128, "b8", 1, 128);
+        let mut arena = ExternSmemArena::declare_aligned(&mut kb, "smem", arena_align);
+        let s_a = arena.alloc(64 * 16 * 2, SmemAlign::B256);
+        let s_b = arena.alloc(8 * 16 * 2, SmemAlign::B256);
+        let s_mb = arena.alloc(8, SmemAlign::B16);
+
+        let tid = kb.tid_x();
+        let lane = kb.laneid();
+        let wid = kb.warpid();
+        let p_t0 = kb.setp_eq_u32_imm(tid, 0);
+        let c0 = kb.const_u32(0);
+        let r_a = s_a.addr(&mut kb);
+        let r_b = s_b.addr(&mut kb);
+        let mbar = Mbarrier::from_addr(s_mb.addr(&mut kb));
+
+        kb.if_then(p_t0, |kb| {
+            mbar.init_cta(kb, 1);
+        });
+        kb.bar_sync();
+        kb.if_then(p_t0, |kb| {
+            mbar.expect_tx_cta(kb, 8 * 16 * 2);
+            tmap_b.load_g2s(kb, r_b, &[c0, c0], &mbar).expect("tma b");
+        });
+
+        // 128 threads x 1 cp.async copy all 64 rows x 2 16B chunks = 2048B of A with Swizzle<1,4,3>.
+        let l_r16 = kb.and_b32_imm(lane, 15);
+        let l_chunk = kb.shr_u32_imm(lane, 4);
+        let a_row = kb.mad_lo_u32_imm(wid, 16, l_r16);
+        let g_a = kb.global_addr_2d(a_ptr, a_row, 32, l_chunk, 16);
+        let s_row_off = kb.mul_lo_u32_imm(a_row, 32);
+        let chunk_b = kb.shl_b32_imm(l_chunk, 4);
+        let s_off = kb.add_u32(s_row_off, chunk_b);
+        let s_lin = kb.add_u32(r_a, s_off);
+        let lg = kb.shr_u32_imm(lane, 2);
+        let swz_r = kb.and_b32_imm(lg, 1);
+        let swz = kb.shl_b32_imm(swz_r, 4);
+        let s_ptr = kb.xor_b32(s_lin, swz);
+        let c16 = kb.const_u32(16);
+        kb.cp_async_16b_zfill(s_ptr, g_a, c16);
+        kb.cp_async_commit_group();
+        kb.cp_async_wait_group(0);
+        mbar.wait_parity(&mut kb, 0);
+        kb.bar_sync();
+        kb.fence_proxy_async_shared_cta();
+
+        let a_desc = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor32B);
+        let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor32B);
+        let d: Vec<RegF32> = (0..4).map(|_| kb.const_f32(0.0)).collect();
+        kb.wgmma_fence();
+        kb.wgmma_ss_bf16_f32(&d, a_desc, b_desc, false)
+            .expect("wgmma ss bf16");
+        kb.wgmma_commit_group();
+        kb.wgmma_wait_group(0);
+
+        let coords = MmaLaneCoords::from_lane(&mut kb, lane);
+        store_wgmma_f32_tile(&mut kb, c_ptr, c0, wid, coords, &d, 8);
+
+        let (ptx, static_smem) = kb.finish();
+        let spec = matmul_spec(
+            "wgmma_cpasync_align",
+            SpecDType::Bf16,
+            SpecDType::Bf16,
+            SpecDType::F32,
+            64,
+            8,
+            16,
+            Some(ValueRange {
+                min: -1.0,
+                max: 1.0,
+            }),
+            Some(ValueRange {
+                min: -1.0,
+                max: 1.0,
+            }),
+            0.25,
+        );
+        let mut tensor_maps = BTreeMap::new();
+        tensor_maps.insert("tmap_b".into(), tmap_2d("b", 16, 8, TensorMapSwizzle::B32));
+        let launch = LaunchBinding {
+            entry: "k_wgmma_cpasync_align".to_string(),
+            target_sm: "sm_90a".to_string(),
+            cuda_minor_version: 0,
+            block: [128, 1, 1],
+            grid: ["1".into(), "1".into(), "1".into()],
+            static_smem_bytes: static_smem,
+            dynamic_smem_bytes: arena.total_bytes(),
+            max_smem_limit: 98_304,
+            cluster_ctas: 1,
+            non_portable_cluster_optin: false,
+            pdl: false,
+            pdl_dependent: Vec::new(),
+            arg_map: vec!["a".into(), "tmap_b".into(), "c".into()],
+            tensor_maps,
+        };
+        (ptx, spec, launch)
+    };
+
+    let (ptx_cp_ok, spec_cp_ok, launch_cp_ok) = build_cp_async_wgmma(SmemAlign::B256);
+    let rep_cp_ok = verify_ptx(
+        &ptx_cp_ok,
+        &spec_cp_ok,
+        &launch_cp_ok,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_eq!(
+        rep_cp_ok.verdict,
+        Verdict::Pass,
+        "cp.async SmemTile2D Xor32B -> wgmma with .align 256 must pass: {:#?}",
+        rep_cp_ok.failures
+    );
+
+    let (ptx_cp_bad, spec_cp_bad, launch_cp_bad) = build_cp_async_wgmma(SmemAlign::B128);
+    let rep_cp_bad = verify_ptx(
+        &ptx_cp_bad,
+        &spec_cp_bad,
+        &launch_cp_bad,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_ne!(
+        rep_cp_bad.verdict,
+        Verdict::Pass,
+        "cp.async SmemTile2D Xor32B -> wgmma with .align 128 after 128B static SMEM must fail"
+    );
+    assert_ne!(
+        rep_cp_bad.domains.get(&Domain::Functional),
+        Some(&DomainStatus::Pass),
+        "misaligned cp.async SmemTile2D Xor32B -> wgmma must reject Functional: {:#?}",
+        rep_cp_bad.failures
+    );
+}
+
+#[test]
+fn wgmma_rejects_invalid_scale_d_and_zero_sbo_descriptor() {
+    let mut kb = KernelBuilder::new_sm90a("k_wgmma_desc_guard");
+    let tmap_a = kb.param_tensor_map("tmap_a");
+    let tmap_b = kb.param_tensor_map("tmap_b");
+    let c_ptr = kb.param_ptr("c");
+    let mut arena = ExternSmemArena::declare(&mut kb, "smem");
+    let s_a = arena.alloc(64 * 16 * 2, SmemAlign::B128);
+    let s_b = arena.alloc(16 * 16 * 2, SmemAlign::B128);
+    let s_mb = arena.alloc(8, SmemAlign::B16);
+
+    let tid = kb.tid_x();
+    let lane = kb.laneid();
+    let wid = kb.warpid();
+    let p_t0 = kb.setp_eq_u32_imm(tid, 0);
+    let c0 = kb.const_u32(0);
+    let r_a = s_a.addr(&mut kb);
+    let r_b = s_b.addr(&mut kb);
+    let mbar = Mbarrier::from_addr(s_mb.addr(&mut kb));
+
+    kb.if_then(p_t0, |kb| {
+        mbar.init_cta(kb, 1);
+    });
+    kb.bar_sync();
+    kb.if_then(p_t0, |kb| {
+        mbar.expect_tx_cta(kb, 64 * 16 * 2 + 16 * 16 * 2);
+        tmap_a.load_g2s(kb, r_a, &[c0, c0], &mbar).expect("tma a");
+        tmap_b.load_g2s(kb, r_b, &[c0, c0], &mbar).expect("tma b");
+    });
+    mbar.wait_parity(&mut kb, 0);
+
+    let a_desc = kb.gmma_smem_desc(r_a, SwizzleLayout::Xor32B);
+    let b_desc = kb.gmma_smem_desc(r_b, SwizzleLayout::Xor32B);
+    let d: Vec<RegF32> = (0..8).map(|_| kb.const_f32(0.0)).collect();
+    kb.wgmma_fence();
+    kb.wgmma_ss_f16_f32(&d, a_desc, b_desc, false)
+        .expect("wgmma f16");
+    kb.wgmma_commit_group();
+    kb.wgmma_wait_group(0);
+
+    let coords = MmaLaneCoords::from_lane(&mut kb, lane);
+    store_wgmma_f32_tile(&mut kb, c_ptr, c0, wid, coords, &d, 16);
+
+    let (ptx_ok, static_smem) = kb.finish();
+    let spec = matmul_spec(
+        "wgmma_desc_guard",
+        SpecDType::F16,
+        SpecDType::F16,
+        SpecDType::F32,
+        64,
+        16,
+        16,
+        Some(ValueRange {
+            min: -2.0,
+            max: 2.0,
+        }),
+        Some(ValueRange {
+            min: -2.0,
+            max: 2.0,
+        }),
+        0.25,
+    );
+    let mut tensor_maps = BTreeMap::new();
+    tensor_maps.insert("tmap_a".into(), tmap_2d("a", 16, 64, TensorMapSwizzle::B32));
+    tensor_maps.insert("tmap_b".into(), tmap_2d("b", 16, 16, TensorMapSwizzle::B32));
+    let launch = LaunchBinding {
+        entry: "k_wgmma_desc_guard".to_string(),
+        target_sm: "sm_90a".to_string(),
+        cuda_minor_version: 0,
+        block: [128, 1, 1],
+        grid: ["1".into(), "1".into(), "1".into()],
+        static_smem_bytes: static_smem,
+        dynamic_smem_bytes: arena.total_bytes(),
+        max_smem_limit: 98_304,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl: false,
+        pdl_dependent: Vec::new(),
+        arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
+        tensor_maps,
+    };
+
+    let rep_ok = verify_ptx(
+        &ptx_ok,
+        &spec,
+        &launch,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_eq!(
+        rep_ok.verdict,
+        Verdict::Pass,
+        "baseline wgmma f16 SS must pass: {:#?}",
+        rep_ok.failures
+    );
+
+    // Mutation 1: invalid `scale_d = 2` (outside {0, 1}).
+    let ptx_bad_scale = ptx_ok.replacen(", 0, 1, 1, 0, 0;", ", 2, 1, 1, 0, 0;", 1);
+    assert_ne!(ptx_bad_scale, ptx_ok, "expected scale_d literal in wgmma");
+    let rep_scale = verify_ptx(
+        &ptx_bad_scale,
+        &spec,
+        &launch,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_ne!(
+        rep_scale.verdict,
+        Verdict::Pass,
+        "wgmma with invalid scale_d = 2 must fail"
+    );
+    assert_ne!(
+        rep_scale.domains.get(&Domain::Functional),
+        Some(&DomainStatus::Pass),
+        "wgmma with invalid scale_d = 2 must reject Functional: {:#?}",
+        rep_scale.failures
+    );
+
+    // Mutation 2: zero SBO (`bits[32..46] = 0`) in GMMA descriptor.
+    let (head, tail) = ptx_ok
+        .rsplit_once("0xc000001000010000")
+        .expect("b_desc Xor32B literal");
+    let ptx_zero_sbo = format!("{head}0xc000000000010000{tail}");
+    let rep_sbo = verify_ptx(
+        &ptx_zero_sbo,
+        &spec,
+        &launch,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_ne!(
+        rep_sbo.verdict,
+        Verdict::Pass,
+        "wgmma with zero-SBO descriptor must fail"
+    );
+    assert_ne!(
+        rep_sbo.domains.get(&Domain::Functional),
+        Some(&DomainStatus::Pass),
+        "wgmma with zero-SBO descriptor must reject Functional: {:#?}",
+        rep_sbo.failures
+    );
 }

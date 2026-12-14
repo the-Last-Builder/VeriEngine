@@ -21,6 +21,9 @@ impl KernelBuilder {
     pub fn new_sm90(entry_name: impl Into<String>) -> Self;
     /// Starts building a canonical `.visible .entry <entry_name>` PTX kernel targeting Hopper `sm_90a`.
     pub fn new_sm90a(entry_name: impl Into<String>) -> Self;
+    /// Sets the entry-level `.maxnreg <max_regs>` PTX launch directive (e.g. for warp-specialized
+    /// kernels pairing launch-time register bounds with `setmaxnreg.dec` / `setmaxnreg.inc`).
+    pub fn maxnreg(&mut self, max_regs: u32);
     /// Declares a `.param .u64` pointer parameter and loads it into a [`Reg64`] via `ld.param.u64`.
     pub fn param_ptr(&mut self, name: impl Into<String>) -> Reg64;
     /// Declares a `.param .u32` scalar parameter and loads it into a [`Reg32`] via `ld.param.u32`.
@@ -61,6 +64,8 @@ impl KernelBuilder {
     pub fn cluster_ctarank(&mut self) -> Reg32;
     /// Materializes a 32-bit unsigned immediate (`mov.u32`).
     pub fn const_u32(&mut self, v: u32) -> Reg32;
+    /// Overwrites an existing 32-bit integer register `dst` with `src` (`mov.u32`).
+    pub fn assign_u32(&mut self, dst: Reg32, src: Reg32);
     /// Loads the 32-bit CTA shared-memory base address of `region` (`mov.u32 %r, <symbol>`).
     pub fn smem_base(&mut self, region: &SmemRegion) -> Reg32;
     /// Adds two 32-bit unsigned registers (`add.u32`).
@@ -73,8 +78,14 @@ impl KernelBuilder {
     pub fn sub_s32_imm(&mut self, a: Reg32, c: i32) -> Reg32;
     /// Clamps signed 32-bit register `a` below at zero (`max.s32 %r, a, 0`).
     pub fn max_s32_zero(&mut self, a: Reg32) -> Reg32;
+    /// Computes the unsigned minimum of `a` and `b` (`min.u32`).
+    pub fn min_u32(&mut self, a: Reg32, b: Reg32) -> Reg32;
+    /// Computes the low 32 bits of `a * b` (`mul.lo.u32`).
+    pub fn mul_lo_u32(&mut self, a: Reg32, b: Reg32) -> Reg32;
     /// Computes the low 32 bits of `a * c` (`mul.lo.u32`).
     pub fn mul_lo_u32_imm(&mut self, a: Reg32, c: u32) -> Reg32;
+    /// Computes the low 32 bits of `a * b + c` (`mad.lo.u32`).
+    pub fn mad_lo_u32(&mut self, a: Reg32, b: Reg32, c: Reg32) -> Reg32;
     /// Computes the low 32 bits of `a * c + b` (`mad.lo.u32`).
     pub fn mad_lo_u32_imm(&mut self, a: Reg32, c: u32, b: Reg32) -> Reg32;
     /// Logical right-shifts `a` by `bits` (`shr.u32`).
@@ -101,6 +112,14 @@ impl KernelBuilder {
     pub fn selp_u32(&mut self, a: Reg32, b: Reg32, p: Pred) -> Reg32;
     /// Selects immediate `a` when predicate `p` is true, else `b` (`selp.u32`).
     pub fn selp_u32_imm(&mut self, a: u32, b: u32, p: Pred) -> Reg32;
+    /// Writes `a` into `dst` when predicate `p` is true, else `b` (`selp.u32`).
+    pub fn selp_u32_into(&mut self, dst: Reg32, a: Reg32, b: Reg32, p: Pred);
+    /// Writes immediate `a` into `dst` when predicate `p` is true, else register `b` (`selp.u32`).
+    pub fn selp_u32_imm_into(&mut self, dst: Reg32, a: u32, b: Reg32, p: Pred);
+    /// Selects `a` when predicate `p` is true, else `b` (`selp.f32`).
+    pub fn selp_f32(&mut self, a: RegF32, b: RegF32, p: Pred) -> RegF32;
+    /// Selects bit-exact `f32` immediate `a` when predicate `p` is true, else `b` (`selp.f32`).
+    pub fn selp_f32_imm(&mut self, a: f32, b: RegF32, p: Pred) -> RegF32;
     /// Adds two 64-bit unsigned registers (`add.u64`).
     pub fn add_u64(&mut self, a: Reg64, b: Reg64) -> Reg64;
     /// Adds a 64-bit unsigned immediate to `a` (`add.u64`).
@@ -123,6 +142,10 @@ impl KernelBuilder {
     pub fn ld_shared_f32(&mut self, addr: Reg32) -> RegF32;
     /// Stores one `f32` value to CTA shared memory (`st.shared.f32`).
     pub fn st_shared_f32(&mut self, addr: Reg32, val: RegF32);
+    /// Loads one `u32` value from CTA shared memory (`ld.shared.u32`).
+    pub fn ld_shared_u32(&mut self, addr: Reg32) -> Reg32;
+    /// Loads one zero-extended `u8` byte from CTA shared memory into a [`Reg32`] (`ld.shared.u8`).
+    pub fn ld_shared_u8_u32(&mut self, addr: Reg32) -> Reg32;
     /// Stores one `f32` value to global memory (`st.global.f32`).
     pub fn st_global_f32(&mut self, addr: Reg64, val: RegF32);
     /// Stores one 32-bit word to global memory (`st.global.b32`).
@@ -202,10 +225,14 @@ impl KernelBuilder {
     pub fn add_f32(&mut self, a: RegF32, b: RegF32) -> RegF32;
     /// Adds a bit-exact `f32` immediate to `a` (`add.f32`).
     pub fn add_f32_imm(&mut self, a: RegF32, c: f32) -> RegF32;
+    /// Adds `a` and `b` in place into `dst` (`add.f32`).
+    pub fn add_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32);
     /// Subtracts `b` from `a` (`sub.f32`).
     pub fn sub_f32(&mut self, a: RegF32, b: RegF32) -> RegF32;
     /// Multiplies two `f32` registers (`mul.f32`).
     pub fn mul_f32(&mut self, a: RegF32, b: RegF32) -> RegF32;
+    /// Multiplies `a` and `b` in place into `dst` (`mul.f32`).
+    pub fn mul_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32);
     /// Multiplies `a` by a bit-exact `f32` immediate (`mul.f32`).
     pub fn mul_f32_imm(&mut self, a: RegF32, c: f32) -> RegF32;
     /// Computes fused multiply-add `a * b + c` with round-to-nearest-even (`fma.rn.f32`).
@@ -220,6 +247,12 @@ impl KernelBuilder {
     pub fn rsqrt_approx_f32(&mut self, a: RegF32) -> RegF32;
     /// Computes hardware approximate base-2 exponential (`ex2.approx.f32`).
     pub fn ex2_approx_f32(&mut self, a: RegF32) -> RegF32;
+    /// Computes hardware approximate flush-to-zero base-2 exponential (`ex2.approx.ftz.f32`).
+    pub fn ex2_approx_ftz_f32(&mut self, a: RegF32) -> RegF32;
+    /// Computes hardware approximate flush-to-zero reciprocal (`rcp.approx.ftz.f32`).
+    pub fn rcp_approx_ftz_f32(&mut self, a: RegF32) -> RegF32;
+    /// Exchanges one `f32` value with the warp lane at XOR distance `offset` (`shfl.sync.bfly.b32`).
+    pub fn shfl_bfly_f32(&mut self, val: RegF32, offset: u32) -> RegF32;
     /// Full-warp (`0xffffffff`) 5-step butterfly sum reduction across all 32 lanes.
     pub fn warp_reduce_sum_f32(&mut self, val: RegF32) -> RegF32;
     /// Commits all prior `cp.async` transfers into a completion group (`cp.async.commit_group`).
@@ -229,6 +262,8 @@ impl KernelBuilder {
     /// Issues `fence.proxy.async.shared::cta;` to make prior generic shared-memory writes visible
     /// to subsequent `cp.async.bulk` / `cp.async.bulk.tensor` shared-to-global transfers.
     pub fn fence_proxy_async_shared_cta(&mut self);
+    /// Issues `fence.mbarrier_init.release.cluster;` to publish preceding `mbarrier.init` calls.
+    pub fn fence_mbarrier_init_release_cluster(&mut self);
     /// Commits all prior `bulk_group` TMA S2G transfers into one FIFO completion group.
     pub fn cp_async_bulk_commit_group(&mut self);
     /// Waits until at most `max_pending` committed `bulk_group` TMA S2G transfers remain in flight.
@@ -258,6 +293,10 @@ impl KernelBuilder {
     pub fn setp_lt_u32(&mut self, a: Reg32, b: Reg32) -> Pred;
     /// Compares unsigned `a < c` into a predicate register (`setp.lt.u32`).
     pub fn setp_lt_u32_imm(&mut self, a: Reg32, c: u32) -> Pred;
+    /// Compares unsigned `a > b` into a predicate register (`setp.gt.u32`).
+    pub fn setp_gt_u32(&mut self, a: Reg32, b: Reg32) -> Pred;
+    /// Compares unsigned `a == b` into a predicate register (`setp.eq.u32`).
+    pub fn setp_eq_u32(&mut self, a: Reg32, b: Reg32) -> Pred;
     /// Compares unsigned `a == c` into a predicate register (`setp.eq.u32`).
     pub fn setp_eq_u32_imm(&mut self, a: Reg32, c: u32) -> Pred;
     /// Compares unsigned `a != c` into a predicate register (`setp.ne.u32`).
@@ -270,16 +309,23 @@ impl KernelBuilder {
     pub fn if_else(&mut self, cond: Pred, then_body: impl FnOnce(&mut Self), else_body: impl FnOnce(&mut Self));
     /// Emits a canonical `while (iv <= bound)` signed loop with `iv += 1` back-edge.
     pub fn while_le_s32(&mut self, iv: Reg32, bound: Reg32, body: impl FnOnce(&mut Self, Reg32));
+    /// Emits a canonical `while (iv < bound)` unsigned loop with `iv += step` back-edge.
+    pub fn while_lt_u32_step(&mut self, iv: Reg32, bound: Reg32, step: u32, body: impl FnOnce(&mut Self, Reg32));
     /// Finishes construction and emits deterministic canonical `.version 8.7` PTX for the configured target.
     pub fn finish(self) -> (String, u32);
 }
 
-/// Aligned sub-allocator over a module-scope `.extern .shared .align 128 .b8 <name>[]` arena.
+/// Aligned sub-allocator over a module-scope `.extern .shared .align <N> .b8 <name>[]` arena.
 // traits: Clone, Debug, Eq, PartialEq, Send, Sync
 pub struct ExternSmemArena { /* opaque */ }
 impl ExternSmemArena {
     /// Declares `.extern .shared .align 128 .b8 {name}[];` on `kb` and starts an arena at offset 0.
+    /// Subsequent [`Self::alloc`] calls with stricter alignment automatically promote the emitted
+    /// `.extern .shared .align` directive when [`SmemSlice::addr`] or [`Self::base_addr`] is used.
     pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>) -> Self;
+    /// Declares `.extern .shared .align <align> .b8 {name}[];` on `kb` with an explicit fixed
+    /// arena alignment and starts an arena at offset 0.
+    pub fn declare_aligned(kb: &mut KernelBuilder, name: impl Into<String>, align: SmemAlign) -> Self;
     /// Returns the PTX symbol name of this `.extern .shared` arena.
     pub fn name(&self) -> &str;
     /// Sub-allocates `bytes` aligned to `align`, returning a typed [`SmemSlice`].
@@ -352,6 +398,10 @@ impl Mbarrier {
     pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>) -> Self;
     /// Wraps a CTA shared-memory address register (e.g., from `SmemSlice::addr`) as an `Mbarrier`.
     pub fn from_addr(addr: Reg32) -> Self;
+    /// Initializes the barrier with `expected_arrivals` without issuing a cluster release fence
+    /// (`mbarrier.init.shared::cta.b64`), for batching multiple initializations before one
+    /// `KernelBuilder::fence_mbarrier_init_release_cluster`.
+    pub fn init_cta_nofence(&self, kb: &mut KernelBuilder, expected_arrivals: u32);
     /// Initializes the barrier with `expected_arrivals` and issues
     /// `fence.mbarrier_init.release.cluster;`.
     pub fn init_cta(&self, kb: &mut KernelBuilder, expected_arrivals: u32);
@@ -402,8 +452,11 @@ impl SwizzleLayout {
     pub const fn row_bytes(self) -> u32;
     /// Returns the row-index bitmask used to compute the 16-byte XOR bank offset.
     pub const fn row_mask(self) -> u32;
-    /// Returns the minimum required shared-memory alignment matching the swizzle period.
+    /// Returns the minimum required shared-memory alignment matching the swizzle row pitch.
     pub const fn align(self) -> SmemAlign;
+    /// Returns the hardware TMA physical-address swizzle period alignment (`256B` / `512B` / `1024B`)
+    /// required when combining TMA swizzled tiles with tile-relative `ldmatrix`/`stmatrix` XOR addressing.
+    pub const fn tma_align(self) -> SmemAlign;
     /// Returns the 2-bit Hopper GMMA descriptor `layout_type` field (`bits[62..64]`).
     pub const fn gmma_layout_type(self) -> u64;
 }
@@ -424,6 +477,11 @@ impl MmaAcc {
     pub fn mma_nvfp4(&mut self, kb: &mut KernelBuilder, a: [Reg32; 4], b: [Reg32; 2], sfa: Reg32, sfb: Reg32);
     /// Accumulates Blackwell `sm_120a` block-scaled MXFP8 (`e4m3` + `ue8m0`, 1×32 sub-block) MMA.
     pub fn mma_mxfp8(&mut self, kb: &mut KernelBuilder, a: [Reg32; 4], b: [Reg32; 2], sfa: Reg32, sfb: Reg32);
+    /// Returns the four underlying `f32` accumulator registers `[d0, d1, d2, d3]`.
+    pub const fn regs(&self) -> [RegF32; 4];
+    /// Scales row-0 registers (`d0, d1`) by `row0_factor` and row-1 registers (`d2, d3`) by
+    /// `row1_factor` in place (`mul.f32`).
+    pub fn scale_in_place_f32(&mut self, kb: &mut KernelBuilder, row0_factor: RegF32, row1_factor: RegF32);
     /// Multiplies all four `f32` accumulator registers by `factor` and returns the scaled tile.
     pub fn scale_f32(&self, kb: &mut KernelBuilder, factor: RegF32) -> Self;
     /// Stores the 4 `f32` `m16n8` output registers to `C[m_base + gid..+8, n_base + 2*tid4..+1]`.
@@ -479,6 +537,12 @@ pub enum SmemAlign {
     B64 = 64,
     /// 128-byte alignment.
     B128 = 128,
+    /// 256-byte alignment (matches `Xor32B` hardware TMA physical swizzle period).
+    B256 = 256,
+    /// 512-byte alignment (matches `Xor64B` hardware TMA physical swizzle period).
+    B512 = 512,
+    /// 1024-byte alignment (matches `Xor128B` hardware TMA physical swizzle period).
+    B1024 = 1024,
 }
 impl SmemAlign {
     /// Returns the alignment in bytes.

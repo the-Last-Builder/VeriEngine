@@ -1,0 +1,144 @@
+{
+  "op_name": "grouped_moe_gemm_bf16_mma",
+  "dims": {
+    "E": {
+      "min": 1,
+      "max": 256,
+      "eq": null,
+      "multiple_of": null
+    },
+    "K": {
+      "min": 64,
+      "max": 16384,
+      "eq": null,
+      "multiple_of": 64
+    },
+    "M": {
+      "min": 128,
+      "max": 16384,
+      "eq": null,
+      "multiple_of": 128
+    },
+    "N": {
+      "min": 128,
+      "max": 16384,
+      "eq": null,
+      "multiple_of": 128
+    }
+  },
+  "params": [
+    {
+      "kind": "buffer",
+      "name": "x_sorted",
+      "dtype": "bf16",
+      "shape": [
+        "M",
+        "K"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": -0.5,
+        "max": 0.5
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "w",
+      "dtype": "bf16",
+      "shape": [
+        "E",
+        "N",
+        "K"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": -0.5,
+        "max": 0.5
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "out",
+      "dtype": "bf16",
+      "shape": [
+        "M",
+        "N"
+      ],
+      "access": "out",
+      "null_slot_protected": false,
+      "tolerance": {
+        "abs_tol": 0.01,
+        "rel_tol": 0.015,
+        "scale": "magnitude"
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "tile_expert_ids",
+      "dtype": "u32",
+      "shape": [
+        "M / 128"
+      ],
+      "access": "in",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "scalar",
+      "name": "k_dim",
+      "dtype": "u32",
+      "binds_dim": "K",
+      "positive": true
+    }
+  ],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true
+  },
+  "math": [
+    {
+      "op": "reshape",
+      "out": "x_3d",
+      "input": "x_sorted",
+      "shape": [
+        "M / 128",
+        "128",
+        "K"
+      ]
+    },
+    {
+      "op": "gather",
+      "out": "w_3d",
+      "table": "w",
+      "indices": "tile_expert_ids",
+      "axis": 0
+    },
+    {
+      "op": "contract",
+      "out": "y_3d",
+      "lhs": "x_3d",
+      "rhs": "w_3d",
+      "transpose_rhs": true
+    },
+    {
+      "op": "reshape",
+      "out": "y_2d",
+      "input": "y_3d",
+      "shape": [
+        "M",
+        "N"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "out",
+      "func": "cast_bf16",
+      "inputs": [
+        "y_2d"
+      ],
+      "const_f64": null
+    }
+  ]
+}

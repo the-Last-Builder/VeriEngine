@@ -1,0 +1,124 @@
+{
+  "op_name": "flash_attention_gqa_mma",
+  "dims": {
+    "B": {
+      "min": 1,
+      "max": 32,
+      "eq": null,
+      "multiple_of": null
+    },
+    "D": {
+      "min": 128,
+      "max": 128,
+      "eq": 128,
+      "multiple_of": null
+    },
+    "H_q": {
+      "min": 4,
+      "max": 64,
+      "eq": null,
+      "multiple_of": 4
+    },
+    "S": {
+      "min": 128,
+      "max": 16384,
+      "eq": null,
+      "multiple_of": 128
+    }
+  },
+  "params": [
+    {
+      "kind": "buffer",
+      "name": "q",
+      "dtype": "bf16",
+      "shape": [
+        "B",
+        "H_q",
+        "S",
+        "D"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": -0.5,
+        "max": 0.5
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "k",
+      "dtype": "bf16",
+      "shape": [
+        "B",
+        "H_q / 4",
+        "S",
+        "D"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": -0.5,
+        "max": 0.5
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "v",
+      "dtype": "bf16",
+      "shape": [
+        "B",
+        "H_q / 4",
+        "S",
+        "D"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": -0.5,
+        "max": 0.5
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "out",
+      "dtype": "bf16",
+      "shape": [
+        "B",
+        "H_q",
+        "S",
+        "D"
+      ],
+      "access": "out",
+      "null_slot_protected": false,
+      "tolerance": {
+        "abs_tol": 0.05,
+        "rel_tol": 0.0
+      }
+    },
+    {
+      "kind": "scalar",
+      "name": "seq_len",
+      "dtype": "u32",
+      "binds_dim": "S",
+      "positive": true
+    }
+  ],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true
+  },
+  "math": [
+    {
+      "op": "attention",
+      "out": "out",
+      "q": "q",
+      "k": "k",
+      "v": "v",
+      "scale": 0.08838834764831843,
+      "causal": true,
+      "swa_window": null,
+      "varlen_cu_seqlens": null
+    }
+  ]
+}

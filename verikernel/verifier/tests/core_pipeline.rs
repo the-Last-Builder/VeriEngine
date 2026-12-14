@@ -1232,12 +1232,12 @@ fn tma_extern_smem_swizzle128b_g2s_s2g_full_pipeline_and_sim_parity() {
     let tmap_y = kb.param_tensor_map("tmap_y");
     let mut arena = ExternSmemArena::declare(&mut kb, "arena");
     let tile_in = arena.alloc(256, SmemAlign::B128);
-    let tile_out = arena.alloc(256, SmemAlign::B128);
+    let tile_out = arena.alloc(256, SmemAlign::B1024);
     let mbar_slice = arena.alloc(8, SmemAlign::B16);
     assert_eq!(tile_in.offset(), 0);
-    assert_eq!(tile_out.offset(), 256);
-    assert_eq!(mbar_slice.offset(), 512);
-    assert_eq!(arena.total_bytes(), 520);
+    assert_eq!(tile_out.offset(), 1024);
+    assert_eq!(mbar_slice.offset(), 1280);
+    assert_eq!(arena.total_bytes(), 1288);
 
     let r_cta = kb.ctaid_x();
     let r_row_base = kb.mul_lo_u32_imm(r_cta, 2);
@@ -1371,7 +1371,7 @@ fn tma_extern_smem_swizzle128b_g2s_s2g_full_pipeline_and_sim_parity() {
         block: [64, 1, 1],
         grid: ["4".to_string(), "1".to_string(), "1".to_string()],
         static_smem_bytes: 0,
-        dynamic_smem_bytes: 1024,
+        dynamic_smem_bytes: 2048,
         max_smem_limit: 98_304,
         cluster_ctas: 1,
         non_portable_cluster_optin: false,
@@ -1414,7 +1414,7 @@ fn tma_extern_smem_swizzle128b_g2s_s2g_full_pipeline_and_sim_parity() {
     let mut sim_cfg = SimConfig {
         grid: [4, 1, 1],
         block: [64, 1, 1],
-        smem_bytes: 1024,
+        smem_bytes: 2048,
         ..Default::default()
     };
     sim_cfg.buffers.insert("x".to_string(), x_bytes);
@@ -1435,6 +1435,253 @@ fn tma_extern_smem_swizzle128b_g2s_s2g_full_pipeline_and_sim_parity() {
         assert!(
             (f64::from(got) - exp).abs() < 1e-6,
             "TMA Swizzle128B parity mismatch at idx {i}: got={got}, exp={exp}"
+        );
+    }
+}
+
+#[test]
+fn tma_physical_swizzle_alignment_rejects_align128_after_static_smem_and_accepts_align1024() {
+    let build_kernel = |arena_align: SmemAlign| {
+        let mut kb = KernelBuilder::new("k_tma_phys_swz_check");
+        let tmap_x = kb.param_tensor_map("tmap_x");
+        let tmap_y = kb.param_tensor_map("tmap_y");
+        // Static SMEM = 32,800 B (not a multiple of 1024): `.align 128` places `.extern .shared`
+        // at 32,896 (= 128 mod 1024), scrambling hardware TMA Swizzle128B vs tile-relative XOR.
+        let _pad = kb.declare_shared("s_pad", SmemAlign::B128, "b8", 1, 32_768);
+        let mbar = Mbarrier::declare(&mut kb, "mb0");
+        let _pad2 = kb.declare_shared("s_pad2", SmemAlign::B16, "b64", 8, 2);
+        let mut arena = ExternSmemArena::declare_aligned(&mut kb, "arena", arena_align);
+        let tile_in = arena.alloc(1024, SmemAlign::B1024);
+        let tile_out = arena.alloc(1024, SmemAlign::B1024);
+
+        let r_cta = kb.ctaid_x();
+        let r_row_base = kb.mul_lo_u32_imm(r_cta, 2);
+        let r_zero = kb.const_u32(0);
+        let r_lane = kb.laneid();
+        let r_warp = kb.warpid();
+        let r_in_base = tile_in.addr(&mut kb);
+        let r_out_base = tile_out.addr(&mut kb);
+        let p_w0 = kb.setp_eq_u32_imm(r_warp, 0);
+        let p_elect = kb.elect_sync();
+        let p_leader = kb.and_pred(p_w0, p_elect);
+
+        kb.if_then(p_leader, |kb| {
+            mbar.init_cta(kb, 1);
+        });
+        kb.bar_sync();
+
+        kb.if_then(p_leader, |kb| {
+            mbar.expect_tx_cta(kb, 256);
+            tmap_x
+                .load_g2s(kb, r_in_base, &[r_zero, r_row_base], &mbar)
+                .expect("2D TMA load");
+        });
+        mbar.wait_parity(&mut kb, 0);
+
+        let r_row_off = kb.mul_lo_u32_imm(r_warp, 128);
+        let r_col_off = kb.mul_lo_u32_imm(r_lane, 4);
+        let r_lin_off = kb.add_u32(r_row_off, r_col_off);
+        let r_swz_row = kb.and_b32_imm(r_warp, 7);
+        let r_swz_bits = kb.shl_b32_imm(r_swz_row, 4);
+        let r_in_lin = kb.add_u32(r_in_base, r_lin_off);
+        let r_in_ptr = kb.xor_b32(r_in_lin, r_swz_bits);
+        let r_out_lin = kb.add_u32(r_out_base, r_lin_off);
+        let f_val = kb.ld_shared_f32(r_in_ptr);
+        let f_scaled = kb.mul_f32_imm(f_val, 2.0);
+        kb.st_shared_f32(r_out_lin, f_scaled);
+        kb.bar_sync();
+
+        kb.fence_proxy_async_shared_cta();
+        kb.if_then(p_leader, |kb| {
+            tmap_y
+                .store_s2g(kb, &[r_zero, r_row_base], r_out_base)
+                .expect("2D TMA store");
+            kb.cp_async_bulk_commit_group();
+            kb.cp_async_bulk_wait_group(0);
+        });
+        kb.bar_sync();
+        kb.finish()
+    };
+
+    let mut dims = BTreeMap::new();
+    dims.insert(
+        "m".to_string(),
+        DimBound {
+            min: Some(4),
+            max: Some(4),
+            eq: Some(4),
+            multiple_of: Some(2),
+        },
+    );
+    let spec = OpSpec {
+        op_name: "tma_phys_swz_check".to_string(),
+        dims,
+        params: vec![
+            ParamSpec::Buffer {
+                name: "x".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["m".to_string(), "32".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: None,
+                value_range: None,
+                tolerance: None,
+            },
+            ParamSpec::Buffer {
+                name: "y".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["m".to_string(), "32".to_string()],
+                access: BufferAccess::Out,
+                null_slot_protected: false,
+                elem_invariant: None,
+                value_range: None,
+                tolerance: None,
+            },
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: true,
+            tolerance: None,
+        },
+        math: vec![TensorNode::Pointwise {
+            out: "y".to_string(),
+            func: PointwiseOp::Scale,
+            inputs: vec!["x".to_string()],
+            const_f64: Some(2.0),
+        }],
+    };
+    let mut tensor_maps = BTreeMap::new();
+    tensor_maps.insert(
+        "tmap_x".to_string(),
+        TensorMapBinding {
+            buffer: "x".to_string(),
+            box_dims: vec![32, 2],
+            elem_strides: Vec::new(),
+            swizzle: TensorMapSwizzle::B128,
+            interleave: TensorMapInterleave::None,
+            oob_fill: TensorMapOobFill::Zero,
+        },
+    );
+    tensor_maps.insert(
+        "tmap_y".to_string(),
+        TensorMapBinding {
+            buffer: "y".to_string(),
+            box_dims: vec![32, 2],
+            elem_strides: Vec::new(),
+            swizzle: TensorMapSwizzle::None,
+            interleave: TensorMapInterleave::None,
+            oob_fill: TensorMapOobFill::Zero,
+        },
+    );
+
+    let mut x_bytes = Vec::with_capacity(4 * 32 * 4);
+    for i in 0..(4 * 32) {
+        let v = (i as f32 + 1.0) * 0.25;
+        x_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut concrete = ConcreteInputs::default();
+    concrete.dims.insert("m".to_string(), 4);
+    concrete
+        .raw_buffers
+        .insert("x".to_string(), x_bytes.clone());
+    concrete
+        .raw_buffers
+        .insert("y".to_string(), vec![0u8; 4 * 32 * 4]);
+    let expected = eval_op_spec(&spec, &concrete).expect("eval_op_spec");
+    let sim_dims = BTreeMap::from([("m".to_string(), 4usize)]);
+
+    // 1. Misaligned `.align 128` after 32,800 B static SMEM MUST fail BOTH verify_ptx and simulator parity!
+    let (ptx_bad, static_bad) = build_kernel(SmemAlign::B128);
+    assert_eq!(static_bad, 32_800);
+    let launch_bad = LaunchBinding {
+        entry: "k_tma_phys_swz_check".to_string(),
+        target_sm: "sm_120a".to_string(),
+        cuda_minor_version: 0,
+        block: [64, 1, 1],
+        grid: ["2".to_string(), "1".to_string(), "1".to_string()],
+        static_smem_bytes: static_bad,
+        dynamic_smem_bytes: 2048,
+        max_smem_limit: 98_304,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl: false,
+        pdl_dependent: Vec::new(),
+        arg_map: vec!["tmap_x".to_string(), "tmap_y".to_string()],
+        tensor_maps: tensor_maps.clone(),
+    };
+    let rep_bad = verify_ptx(
+        &ptx_bad,
+        &spec,
+        &launch_bad,
+        &VerifyConfig::all_domains(SolverMode::Z3),
+    );
+    assert_ne!(
+        rep_bad.verdict,
+        Verdict::Pass,
+        "misaligned .align 128 after 32,800B static SMEM must fail verification"
+    );
+    let mod_bad = parse_ptx(&ptx_bad).expect("parse bad");
+    let mut sim_bad = SimConfig {
+        grid: [2, 1, 1],
+        block: [64, 1, 1],
+        smem_bytes: 36_864,
+        ..Default::default()
+    };
+    sim_bad.buffers.insert("x".to_string(), x_bytes.clone());
+    sim_bad
+        .buffers
+        .insert("y".to_string(), vec![0u8; 4 * 32 * 4]);
+    let sim_out_bad = simulate_grid_with_spec(&mod_bad, &spec, &launch_bad, &sim_dims, &sim_bad)
+        .expect("sim bad runs");
+    let bad_y = &sim_out_bad.buffers["y"];
+    let bad_mismatch = expected["y"].iter().enumerate().any(|(i, &exp)| {
+        let got = f32::from_le_bytes([
+            bad_y[i * 4],
+            bad_y[i * 4 + 1],
+            bad_y[i * 4 + 2],
+            bad_y[i * 4 + 3],
+        ]);
+        (f64::from(got) - exp).abs() > 1e-4
+    });
+    assert!(
+        bad_mismatch,
+        "physical TMA swizzle simulator must detect bank scrambling when .align 128 sits at 32,896"
+    );
+
+    // 2. Properly aligned `.align 1024` MUST pass all 5 Dual-SMT domains and exact simulator parity!
+    let (ptx_good, static_good) = build_kernel(SmemAlign::B1024);
+    assert_ptxas_sm120a_zero_spills("tma_phys_swz_align1024", &ptx_good);
+    let launch_good = LaunchBinding {
+        static_smem_bytes: static_good,
+        ..launch_bad
+    };
+    let rep_good = verify_ptx(
+        &ptx_good,
+        &spec,
+        &launch_good,
+        &VerifyConfig::all_domains(SolverMode::Dual),
+    );
+    assert_eq!(
+        rep_good.verdict,
+        Verdict::Pass,
+        "aligned .align 1024 must pass Dual-SMT verification: {:#?}",
+        rep_good.failures
+    );
+    let mod_good = parse_ptx(&ptx_good).expect("parse good");
+    let sim_out_good = simulate_grid_with_spec(&mod_good, &spec, &launch_good, &sim_dims, &sim_bad)
+        .expect("sim good runs");
+    let good_y = &sim_out_good.buffers["y"];
+    for (i, &exp) in expected["y"].iter().enumerate() {
+        let got = f32::from_le_bytes([
+            good_y[i * 4],
+            good_y[i * 4 + 1],
+            good_y[i * 4 + 2],
+            good_y[i * 4 + 3],
+        ]);
+        assert!(
+            (f64::from(got) - exp).abs() < 1e-6,
+            "aligned .align 1024 parity mismatch at idx {i}: got={got}, exp={exp}"
         );
     }
 }
@@ -2267,5 +2514,537 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
             }
         )),
         "expected ClusterRankInBounds obligation, got: {obs:?}"
+    );
+}
+
+#[test]
+fn linear_tma_scale_mapping_and_commutative_global_row_col() {
+    use verikernel::spec::{
+        BufferAccess, DimBound, LaunchBinding, NumericsMode, NumericsPolicy, OpSpec, ParamSpec,
+        PointwiseOp, SpecDType, TensorMapBinding, TensorMapInterleave, TensorMapOobFill,
+        TensorMapSwizzle, TensorNode, ValueRange,
+    };
+
+    // 1. Linear 2D TMA scale tile (`[16, 128]` UE4M3 bytes) loaded via `ld.shared.u32` into
+    //    block-scaled NVFP4 MMA: valid `(lg + 8*lb0, lg)` passes `MmaScaleMapping`, while
+    //    omitting `8*lb0` or doubling the row stride (`2*(lg + 8*lb0)`) fails closed.
+    let make_scale_ptx = |sfa_row_expr_ptx: &str| -> String {
+        format!(
+            r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k_scale_tma(
+    .param .align 64 .b8 tmap_sa[128],
+    .param .align 64 .b8 tmap_sb[128]
+)
+{{
+    .reg .pred %p<4>;
+    .reg .b32 %r<24>;
+    .reg .f32 %f<8>;
+    .reg .u64 %rd<4>;
+    .shared .align 128 .b8 sa[2048];
+    .shared .align 128 .b8 sb[2048];
+    .shared .align 16 .b64 mbar[1];
+
+    cvta.param.u64 %rd0, tmap_sa;
+    cvta.param.u64 %rd1, tmap_sb;
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %laneid;
+    shr.u32 %r17, %r0, 7;
+    mov.u32 %r2, sa;
+    mov.u32 %r3, sb;
+    mov.u32 %r4, mbar;
+    mov.u32 %r5, 0;
+
+    setp.eq.u32 %p0, %r0, 0;
+    @%p0 mbarrier.init.shared::cta.b64 [%r4], 1;
+    @%p0 fence.mbarrier_init.release.cluster;
+    bar.sync 0;
+
+    // Place TMA producer in fallthrough and consumer in branch target so lowering visits
+    // `ld.shared.u32` before `cp.async.bulk.tensor` (verifying CFG-order independence).
+    setp.eq.u32 %p2, %r17, 0;
+    @!%p2 bra $L_CONSUMER;
+    @%p0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r4], 4096;
+    @%p0 cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes
+        [%r2], [%rd0, {{%r5, %r5}}], [%r4];
+    @%p0 cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes
+        [%r3], [%rd1, {{%r5, %r5}}], [%r4];
+    bra $L_DONE;
+$L_CONSUMER:
+$L_WAIT:
+    mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r4], 0;
+    @!%p1 bra $L_WAIT;
+
+    shr.u32 %r6, %r1, 2;
+    and.b32 %r7, %r1, 1;
+{sfa_row_expr_ptx}
+    shl.b32 %r9, %r8, 4;
+    add.u32 %r10, %r2, %r9;
+    ld.shared.u32 %r11, [%r10];
+
+    shl.b32 %r12, %r6, 4;
+    add.u32 %r13, %r3, %r12;
+    ld.shared.u32 %r14, [%r13];
+
+    mov.b32 %r15, 0;
+    mov.f32 %f0, 0f00000000;
+    mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3
+        {{%f4, %f5, %f6, %f7}},
+        {{%r15, %r15, %r15, %r15}},
+        {{%r15, %r15}},
+        {{%f0, %f0, %f0, %f0}},
+        %r11, {{0, 0}},
+        %r14, {{0, 0}};
+$L_DONE:
+    ret;
+}}
+"#
+        )
+    };
+
+    let mut scale_dims = BTreeMap::new();
+    scale_dims.insert(
+        "M".to_string(),
+        DimBound {
+            min: Some(128),
+            max: Some(128),
+            eq: Some(128),
+            multiple_of: None,
+        },
+    );
+    scale_dims.insert(
+        "K_s".to_string(),
+        DimBound {
+            min: Some(16),
+            max: Some(16),
+            eq: Some(16),
+            multiple_of: None,
+        },
+    );
+    let scale_spec = OpSpec {
+        op_name: "linear_tma_scale_test".to_string(),
+        dims: scale_dims,
+        params: vec![
+            ParamSpec::Buffer {
+                name: "a_scales".to_string(),
+                dtype: SpecDType::Ue4m3,
+                shape: vec!["M".to_string(), "K_s".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: None,
+                value_range: None,
+                tolerance: None,
+            },
+            ParamSpec::Buffer {
+                name: "b_scales".to_string(),
+                dtype: SpecDType::Ue4m3,
+                shape: vec!["M".to_string(), "K_s".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: None,
+                value_range: None,
+                tolerance: None,
+            },
+            ParamSpec::Buffer {
+                name: "out".to_string(),
+                dtype: SpecDType::Ue4m3,
+                shape: vec!["M".to_string(), "K_s".to_string()],
+                access: BufferAccess::Out,
+                null_slot_protected: false,
+                elem_invariant: None,
+                value_range: None,
+                tolerance: None,
+            },
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: false,
+            tolerance: None,
+        },
+        math: vec![TensorNode::Pointwise {
+            out: "out".to_string(),
+            func: PointwiseOp::Scale,
+            inputs: vec!["a_scales".to_string()],
+            const_f64: Some(1.0),
+        }],
+    };
+    let mut scale_tmaps = BTreeMap::new();
+    scale_tmaps.insert(
+        "tmap_sa".to_string(),
+        TensorMapBinding {
+            buffer: "a_scales".to_string(),
+            box_dims: vec![16, 128],
+            elem_strides: vec![1, 1],
+            swizzle: TensorMapSwizzle::None,
+            interleave: TensorMapInterleave::None,
+            oob_fill: TensorMapOobFill::Zero,
+        },
+    );
+    scale_tmaps.insert(
+        "tmap_sb".to_string(),
+        TensorMapBinding {
+            buffer: "b_scales".to_string(),
+            box_dims: vec![16, 128],
+            elem_strides: vec![1, 1],
+            swizzle: TensorMapSwizzle::None,
+            interleave: TensorMapInterleave::None,
+            oob_fill: TensorMapOobFill::Zero,
+        },
+    );
+    let scale_launch = LaunchBinding {
+        entry: "k_scale_tma".to_string(),
+        target_sm: "sm_120a".to_string(),
+        cuda_minor_version: 0,
+        block: [256, 1, 1],
+        grid: ["1".into(), "1".into(), "1".into()],
+        static_smem_bytes: 4112,
+        dynamic_smem_bytes: 0,
+        max_smem_limit: 49_152,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl: false,
+        pdl_dependent: Vec::new(),
+        arg_map: vec!["tmap_sa".into(), "tmap_sb".into()],
+        tensor_maps: scale_tmaps,
+    };
+
+    let ptx_good = make_scale_ptx("    mad.lo.u32 %r8, %r7, 8, %r6;");
+    let rep_good = verify_ptx(
+        &ptx_good,
+        &scale_spec,
+        &scale_launch,
+        &VerifyConfig::safety_only(SolverMode::Dual),
+    );
+    assert_eq!(
+        rep_good.verdict,
+        Verdict::Pass,
+        "valid linear TMA scale mapping must pass, got: {:#?}",
+        rep_good.failures
+    );
+
+    let ptx_missing_lb0 = make_scale_ptx("    mov.u32 %r8, %r6;");
+    let rep_missing = verify_ptx(
+        &ptx_missing_lb0,
+        &scale_spec,
+        &scale_launch,
+        &VerifyConfig::safety_only(SolverMode::Dual),
+    );
+    assert_eq!(rep_missing.verdict, Verdict::Fail);
+    assert!(
+        rep_missing
+            .failures
+            .iter()
+            .any(|f| f.code == "MmaScaleMapping"),
+        "sfa omitting `8 * lane_bit0` must fail MmaScaleMapping, got: {:#?}",
+        rep_missing.failures
+    );
+
+    let ptx_wrong_stride =
+        make_scale_ptx("    mad.lo.u32 %r16, %r7, 8, %r6;\n    shl.b32 %r8, %r16, 1;");
+    let rep_stride = verify_ptx(
+        &ptx_wrong_stride,
+        &scale_spec,
+        &scale_launch,
+        &VerifyConfig::safety_only(SolverMode::Dual),
+    );
+    assert_eq!(rep_stride.verdict, Verdict::Fail);
+    assert!(
+        rep_stride
+            .failures
+            .iter()
+            .any(|f| f.code == "MmaScaleMapping"),
+        "sfa with doubled row stride must fail MmaScaleMapping, got: {:#?}",
+        rep_stride.failures
+    );
+
+    // 2. Commutative `(ptr + col_bytes) + row_bytes` 2D dynamic-stride global load/store
+    //    must certify Memory + Functional identically to `(ptr + row_bytes) + col_bytes`.
+    let ptx_comm = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k_comm_rowcol(
+    .param .u64 x,
+    .param .u64 y,
+    .param .u32 n_dim
+)
+{
+    .reg .b32 %r<8>;
+    .reg .f32 %f<2>;
+    .reg .u64 %rd<10>;
+
+    ld.param.u64 %rd0, [x];
+    ld.param.u64 %rd1, [y];
+    ld.param.u32 %r0, [n_dim];
+    mov.u32 %r1, %ctaid.y;
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r2, 32, %r3;
+
+    // Add column byte offset first, then row * (N * 4) byte offset.
+    mul.wide.u32 %rd2, %r4, 4;
+    add.u64 %rd3, %rd0, %rd2;
+    add.u64 %rd4, %rd1, %rd2;
+    shl.b32 %r5, %r0, 2;
+    mul.wide.u32 %rd5, %r1, %r5;
+    add.u64 %rd6, %rd3, %rd5;
+    add.u64 %rd7, %rd4, %rd5;
+
+    ld.global.f32 %f0, [%rd6];
+    mul.f32 %f1, %f0, 0f40000000;
+    st.global.f32 [%rd7], %f1;
+    ret;
+}
+"#;
+    let mut comm_dims = BTreeMap::new();
+    comm_dims.insert(
+        "M".to_string(),
+        DimBound {
+            min: Some(1),
+            max: Some(1024),
+            eq: None,
+            multiple_of: None,
+        },
+    );
+    comm_dims.insert(
+        "N".to_string(),
+        DimBound {
+            min: Some(32),
+            max: Some(1024),
+            eq: None,
+            multiple_of: Some(32),
+        },
+    );
+    let comm_spec = OpSpec {
+        op_name: "comm_rowcol_copy".to_string(),
+        dims: comm_dims,
+        params: vec![
+            ParamSpec::Buffer {
+                name: "x".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["M".to_string(), "N".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: None,
+                value_range: Some(ValueRange {
+                    min: -1.0,
+                    max: 1.0,
+                }),
+                tolerance: None,
+            },
+            ParamSpec::Buffer {
+                name: "y".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["M".to_string(), "N".to_string()],
+                access: BufferAccess::Out,
+                null_slot_protected: false,
+                elem_invariant: None,
+                value_range: None,
+                tolerance: None,
+            },
+            ParamSpec::Scalar {
+                name: "n_dim".to_string(),
+                dtype: SpecDType::U32,
+                binds_dim: Some("N".to_string()),
+                positive: true,
+                value_range: None,
+            },
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: true,
+            tolerance: None,
+        },
+        math: vec![TensorNode::Pointwise {
+            out: "y".to_string(),
+            func: PointwiseOp::Scale,
+            inputs: vec!["x".to_string()],
+            const_f64: Some(2.0),
+        }],
+    };
+    let comm_launch = LaunchBinding {
+        entry: "k_comm_rowcol".to_string(),
+        target_sm: "sm_120a".to_string(),
+        cuda_minor_version: 0,
+        block: [32, 1, 1],
+        grid: ["cdiv(N, 32)".into(), "M".into(), "1".into()],
+        static_smem_bytes: 0,
+        dynamic_smem_bytes: 0,
+        max_smem_limit: 49_152,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl: false,
+        pdl_dependent: Vec::new(),
+        arg_map: vec!["x".into(), "y".into(), "n_dim".into()],
+        tensor_maps: BTreeMap::new(),
+    };
+    let rep_comm = verify_ptx(
+        ptx_comm,
+        &comm_spec,
+        &comm_launch,
+        &VerifyConfig::all_domains(SolverMode::Dual),
+    );
+    assert_eq!(
+        rep_comm.verdict,
+        Verdict::Pass,
+        "commutative (ptr + col_bytes) + row_bytes copy must pass full 5-domain Dual-SMT, got: {:#?}",
+        rep_comm.failures
+    );
+}
+
+#[test]
+fn reversed_grid_lpt_dense_coverage_and_bounds() {
+    use verikernel::spec::ValueRange;
+    let ptx_ok = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k_rev_lpt(
+    .param .u64 x,
+    .param .u64 y,
+    .param .u32 n_dim
+)
+{
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<8>;
+    .reg .f32 %f<2>;
+
+    ld.param.u64 %rd0, [x];
+    ld.param.u64 %rd1, [y];
+    ld.param.u32 %r0, [n_dim];
+    mov.u32 %r1, %nctaid.y;
+    mov.u32 %r2, %ctaid.y;
+    sub.u32 %r3, %r1, 1;
+    sub.u32 %r4, %r3, %r2;
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %tid.x;
+    mad.lo.u32 %r7, %r5, 32, %r6;
+
+    shl.b32 %r8, %r0, 2;
+    mul.wide.u32 %rd2, %r4, %r8;
+    mad.wide.u32 %rd3, %r7, 4, %rd2;
+    add.u64 %rd4, %rd0, %rd3;
+    add.u64 %rd5, %rd1, %rd3;
+
+    ld.global.f32 %f0, [%rd4];
+    mul.f32 %f1, %f0, 0f40000000;
+    st.global.f32 [%rd5], %f1;
+    ret;
+}
+"#;
+    let ptx_oob = ptx_ok.replace(
+        "sub.u32 %r3, %r1, 1;\n    sub.u32 %r4, %r3, %r2;",
+        "sub.u32 %r4, %r1, %r2;",
+    );
+
+    let mut dims = BTreeMap::new();
+    dims.insert(
+        "M".to_string(),
+        DimBound {
+            min: Some(1),
+            max: Some(1024),
+            eq: None,
+            multiple_of: None,
+        },
+    );
+    dims.insert(
+        "N".to_string(),
+        DimBound {
+            min: Some(32),
+            max: Some(1024),
+            eq: None,
+            multiple_of: Some(32),
+        },
+    );
+    let spec = OpSpec {
+        op_name: "rev_lpt_scale".to_string(),
+        dims,
+        params: vec![
+            ParamSpec::Buffer {
+                name: "x".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["M".to_string(), "N".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: None,
+                value_range: Some(ValueRange {
+                    min: -1.0,
+                    max: 1.0,
+                }),
+                tolerance: None,
+            },
+            ParamSpec::Buffer {
+                name: "y".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["M".to_string(), "N".to_string()],
+                access: BufferAccess::Out,
+                null_slot_protected: false,
+                elem_invariant: None,
+                value_range: None,
+                tolerance: None,
+            },
+            ParamSpec::Scalar {
+                name: "n_dim".to_string(),
+                dtype: SpecDType::U32,
+                binds_dim: Some("N".to_string()),
+                positive: true,
+                value_range: None,
+            },
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: true,
+            tolerance: None,
+        },
+        math: vec![TensorNode::Pointwise {
+            out: "y".to_string(),
+            func: PointwiseOp::Scale,
+            inputs: vec!["x".to_string()],
+            const_f64: Some(2.0),
+        }],
+    };
+    let launch = LaunchBinding {
+        entry: "k_rev_lpt".to_string(),
+        target_sm: "sm_120a".to_string(),
+        cuda_minor_version: 0,
+        block: [32, 1, 1],
+        grid: ["cdiv(N, 32)".into(), "M".into(), "1".into()],
+        static_smem_bytes: 0,
+        dynamic_smem_bytes: 0,
+        max_smem_limit: 49_152,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl: false,
+        pdl_dependent: Vec::new(),
+        arg_map: vec!["x".into(), "y".into(), "n_dim".into()],
+        tensor_maps: BTreeMap::new(),
+    };
+    let rep_ok = verify_ptx(
+        ptx_ok,
+        &spec,
+        &launch,
+        &VerifyConfig::all_domains(SolverMode::Dual),
+    );
+    assert_eq!(
+        rep_ok.verdict,
+        Verdict::Pass,
+        "reversed-grid (nctaid.y - 1) - ctaid.y copy must pass full 5-domain Dual-SMT, got: {:#?}",
+        rep_ok.failures
+    );
+    let rep_oob = verify_ptx(
+        &ptx_oob,
+        &spec,
+        &launch,
+        &VerifyConfig::all_domains(SolverMode::Dual),
+    );
+    assert_eq!(
+        rep_oob.verdict,
+        Verdict::Fail,
+        "off-by-one nctaid.y - ctaid.y must fail OOB verification"
     );
 }
