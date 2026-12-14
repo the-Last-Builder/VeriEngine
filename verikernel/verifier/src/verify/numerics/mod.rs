@@ -214,6 +214,27 @@ pub fn check_numerics(
                     });
                 }
             }
+            if require_f32_acc
+                && op == "multimem"
+                && (inst.has_modifier("ld_reduce") || inst.has_modifier("red"))
+                && inst.has_modifier("add")
+                && inst
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m.as_str(), "f16" | "f16x2" | "bf16" | "bf16x2"))
+                && !inst.modifiers.iter().any(|m| m == "acc::f32")
+            {
+                failures.push(FailureDiagnostic {
+                    domain: Domain::Numerics,
+                    code: "LowPrecisionAccumulatorOverflow".to_string(),
+                    line: src_line,
+                    message: format!(
+                        "multimem reduction `{}` uses 16-bit accumulation without `.acc::f32` under min_acc_dtype=f32",
+                        inst.full_mnemonic()
+                    ),
+                    witness: BTreeMap::new(),
+                });
+            }
 
             // 3. Domain safety checks for `rsqrt`, `sqrt`, `rcp`, float `div`, `lg2`, `sin`/`cos`.
             if op == "rsqrt"
@@ -496,6 +517,22 @@ fn run_cfg_forward_pass(
                     );
                     continue;
                 }
+                Some(CanonicalLoopShape::FlagAcquireSpin { exit_bb, .. }) => {
+                    mbarrier_spin_bbs.insert(bb_idx);
+                    let Some(mut st) = fold_disjuncts(&in_disjuncts[bb_idx]) else {
+                        continue;
+                    };
+                    eval_block_and_term_taint(bb_idx, &mut st, ctx);
+                    propagate_disjunct_edge(
+                        *exit_bb,
+                        st,
+                        false,
+                        &rpo_rank,
+                        &mut in_disjuncts,
+                        &mut worklist,
+                    );
+                    continue;
+                }
                 Some(
                     CanonicalLoopShape::PreTested { exit_bb }
                     | CanonicalLoopShape::BottomTested { exit_bb, .. },
@@ -672,8 +709,9 @@ fn check_output_store(
             .as_ref()
             .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
 
-    // (a) `st.global`
-    if let Some(site) = lowered.sites.global_sites.get(&inst.site_id)
+    // (a) `st.global` or `multimem.st`
+    if (inst.opcode == "st" || (inst.opcode == "multimem" && inst.has_modifier("st")))
+        && let Some(site) = lowered.sites.global_sites.get(&inst.site_id)
         && site.is_store
     {
         let Some((dst_dtype, _, _)) = writable_float_buffer(ctx.spec, &site.buf_name) else {

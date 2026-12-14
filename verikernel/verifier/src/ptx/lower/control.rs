@@ -1,8 +1,9 @@
 //! Structured reducible CFG region lowering, loop induction discovery, and branch lifting.
 
 use super::dataflow::{collect_dst_names, is_integer_ptx_inst, push_pred_guards};
+use super::memory::parse_mem_scope;
 use super::{LoopHeaderMeta, LowerCtx, LowerError};
-use crate::ptx::ast::{Operand, PtxInst};
+use crate::ptx::ast::{Operand, PtxInst, ptx_load_store_bytes};
 use crate::ptx::cfg::{BasicBlock, CanonicalLoopShape, Cfg, Terminator, inst_at};
 use crate::ptx::sym::{
     PredVal, SymEnv, SymVal, VarKind, VarUniformity, expr_add, expr_as_const, expr_const,
@@ -11,8 +12,8 @@ use crate::ptx::sym::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use verikernel_core::ir::{
-    BranchCond, CmpOp, CoreInst, CoreStmt, LinearCmp, LinearExpr, LinearTerm, LoopBound, LoopKind,
-    TmaGlobalSpan, VarScope, WgmmaOperandA,
+    AtomicScope, BranchCond, CmpOp, CoreInst, CoreStmt, CrossRankSyncKind, LinearCmp, LinearExpr,
+    LinearTerm, LoopBound, LoopKind, TmaGlobalSpan, VarScope, WgmmaOperandA,
 };
 
 impl<'a> LowerCtx<'a> {
@@ -107,6 +108,29 @@ impl<'a> LowerCtx<'a> {
                         self.lower_mbarrier(try_wait, env, out, true)?;
                     }
                     cur = *exit_bb;
+                    continue;
+                }
+                if let Some(CanonicalLoopShape::FlagAcquireSpin {
+                    load_stmt,
+                    setup_stmts,
+                    compare_stmts,
+                    exit_bb,
+                }) = cfg.loop_shapes.get(&cur)
+                {
+                    let load_stmt = *load_stmt;
+                    let setup_stmts = setup_stmts.clone();
+                    let compare_stmts = compare_stmts.clone();
+                    let exit_bb = *exit_bb;
+                    self.lower_flag_acquire_spin(
+                        cfg,
+                        cur,
+                        load_stmt,
+                        &setup_stmts,
+                        &compare_stmts,
+                        env,
+                        out,
+                    )?;
+                    cur = exit_bb;
                     continue;
                 }
                 let exit_bb = self.lower_natural_loop(
@@ -274,7 +298,7 @@ impl<'a> LowerCtx<'a> {
             .var_table
             .fresh("loop_stage_q", iv_uniformity, Some(0), None, None);
         let q_expr = expr_var(q_id, b.iv_scope);
-        let s0_expr = expr_var(s0, VarScope::CtaUniform);
+        let s0_expr = expr_var(s0, VarScope::WorldUniform);
         let rem_expr = if init_val == 0 {
             s0_expr
         } else {
@@ -291,7 +315,7 @@ impl<'a> LowerCtx<'a> {
                 expr_sub(&s0_expr, &expr_const(init_val)),
                 expr_add(&s0_expr, &expr_const(n_stages - init_val)),
             );
-            expr_var(r_id, VarScope::CtaUniform)
+            expr_var(r_id, VarScope::WorldUniform)
         };
         let rhs = expr_add(
             &expr_add(&b.init, &expr_scale(&q_expr, n_step)),
@@ -326,7 +350,7 @@ impl<'a> LowerCtx<'a> {
             .var_table
             .fresh("loop_toggle_q", iv_uniformity, Some(0), None, None);
         let q_expr = expr_var(q_id, b.iv_scope);
-        let tv_expr = expr_var(tv, VarScope::CtaUniform);
+        let tv_expr = expr_var(tv, VarScope::WorldUniform);
         let odd_term = if init_val == 0 {
             expr_scale(&tv_expr, b.step)
         } else {
@@ -458,6 +482,23 @@ impl<'a> LowerCtx<'a> {
                 if let Some(try_wait) = inst_at(self.entry, try_wait_stmt) {
                     self.lower_mbarrier(try_wait, env, out, true)?;
                 }
+                Ok(exit_bb)
+            }
+            CanonicalLoopShape::FlagAcquireSpin {
+                load_stmt,
+                setup_stmts,
+                compare_stmts,
+                exit_bb,
+            } => {
+                self.lower_flag_acquire_spin(
+                    cfg,
+                    header,
+                    load_stmt,
+                    &setup_stmts,
+                    &compare_stmts,
+                    env,
+                    out,
+                )?;
                 Ok(exit_bb)
             }
             CanonicalLoopShape::PreTested { exit_bb } => {
@@ -906,10 +947,10 @@ impl<'a> LowerCtx<'a> {
         let Some(b) = loop_bound else {
             return;
         };
-        let trip_unif = if b.iv_scope == VarScope::CtaUniform {
-            VarUniformity::Cta
-        } else {
-            VarUniformity::Thread
+        let trip_unif = match b.iv_scope {
+            VarScope::WorldUniform => VarUniformity::Cta,
+            VarScope::CtaUniform => VarUniformity::Rank,
+            _ => VarUniformity::Thread,
         };
         self.var_table.set_uniformity(trip_var, trip_unif);
         let trip_expr = expr_var(trip_var, b.iv_scope);
@@ -1336,7 +1377,7 @@ impl<'a> LowerCtx<'a> {
             );
             cycle_vars.push(s0);
             for k in 1..(n_st as usize) {
-                let prev_e = expr_var(cycle_vars[k - 1], VarScope::CtaUniform);
+                let prev_e = expr_var(cycle_vars[k - 1], VarScope::WorldUniform);
                 let sk = self.var_table.intern_ite(
                     "loop_stage_prev",
                     VarUniformity::Cta,
@@ -1375,7 +1416,7 @@ impl<'a> LowerCtx<'a> {
                 env.regs.insert(
                     reg_name,
                     SymVal::Linear {
-                        expr: expr_var(cycle_vars[idx], VarScope::CtaUniform),
+                        expr: expr_var(cycle_vars[idx], VarScope::WorldUniform),
                         width: verikernel_core::ir::AddrWidth::U64Offset,
                     },
                 );
@@ -1538,6 +1579,9 @@ impl<'a> LowerCtx<'a> {
                         nd_coords,
                         addr_width,
                         slot_expr,
+                        rank_coord,
+                        is_multicast,
+                        is_cross_rank,
                     }) => {
                         let elem_b = i64::from(
                             self.buffers_by_id
@@ -1578,6 +1622,9 @@ impl<'a> LowerCtx<'a> {
                                 .map(|cs| cs.iter().map(LinearExpr::duplicate).collect()),
                             addr_width,
                             slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
+                            rank_coord: rank_coord.as_ref().map(LinearExpr::duplicate),
+                            is_multicast,
+                            is_cross_rank,
                         };
                         let delta = expr_scale(&expr_var(iter_var, scope), step);
                         let next_off = byte_offset.map(|bo| expr_add(&bo, &delta));
@@ -1621,6 +1668,9 @@ impl<'a> LowerCtx<'a> {
                                     nd_coords: next_nd,
                                     addr_width,
                                     slot_expr,
+                                    rank_coord,
+                                    is_multicast,
+                                    is_cross_rank,
                                 },
                             );
                             continue;
@@ -1749,6 +1799,9 @@ impl<'a> LowerCtx<'a> {
                     nd_coords: None,
                     addr_width,
                     slot_expr,
+                    rank_coord,
+                    is_multicast,
+                    is_cross_rank,
                 }) = prev.clone()
                 && let Some(meta) = self.buffers_by_id.get(&buf_id)
                 && let Some(stride_var) = meta.dim_cols_var
@@ -1784,6 +1837,9 @@ impl<'a> LowerCtx<'a> {
                             nd_coords: None,
                             addr_width,
                             slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
+                            rank_coord: rank_coord.as_ref().map(LinearExpr::duplicate),
+                            is_multicast,
+                            is_cross_rank,
                         },
                         step: 0,
                         iv_var_id: None,
@@ -1800,6 +1856,9 @@ impl<'a> LowerCtx<'a> {
                         nd_coords: None,
                         addr_width,
                         slot_expr,
+                        rank_coord,
+                        is_multicast,
+                        is_cross_rank,
                     },
                 );
                 continue;
@@ -1931,6 +1990,258 @@ impl<'a> LowerCtx<'a> {
             else_body,
         });
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_flag_acquire_spin(
+        &mut self,
+        cfg: &Cfg,
+        header: usize,
+        load_stmt: usize,
+        setup_stmts: &[usize],
+        compare_stmts: &[usize],
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        for &sidx in setup_stmts {
+            if let Some(setup) = inst_at(self.entry, sidx) {
+                let mut scratch = Vec::new();
+                self.update_dataflow(setup, env, &mut scratch);
+            }
+        }
+        let Some(load_inst) = inst_at(self.entry, load_stmt) else {
+            return Err(LowerError::sync(
+                1,
+                "flag spin-wait missing load instruction",
+            ));
+        };
+        let site_id = load_inst.site_id;
+        let line = load_inst.line;
+        if ptx_load_store_bytes(load_inst) != Some(4) {
+            return Err(LowerError::sync(
+                line,
+                format!(
+                    "cross-rank flag spin-wait `{}` must load a 32-bit `.u32`/`.b32` flag",
+                    load_inst.full_mnemonic()
+                ),
+            ));
+        }
+        let scope = parse_mem_scope(load_inst, AtomicScope::Gpu);
+        let is_acquire = load_inst.has_modifier("acquire");
+        let addr_sym = load_inst.operands.get(1).map(|o| self.eval_operand(o, env));
+        let (channel_id, sync_kind, load_elem_off) = match addr_sym {
+            Some(SymVal::SyncMailboxLocalPtr {
+                channel_id,
+                byte_offset,
+            }) => {
+                let Some(elem_off) = expr_div_exact(&byte_offset, 4) else {
+                    return Err(LowerError::sync(
+                        line,
+                        "sync mailbox local wait pointer offset must be a 4-byte multiple",
+                    ));
+                };
+                (channel_id, CrossRankSyncKind::WarpParallelMailbox, elem_off)
+            }
+            Some(SymVal::SyncMulticastCounterPtr {
+                channel_id,
+                byte_offset,
+                is_multicast,
+            }) => {
+                if is_multicast {
+                    return Err(LowerError::sync(
+                        line,
+                        "multicast counter spin-wait must poll the local unicast counter view, not multicast",
+                    ));
+                }
+                let Some(elem_off) = expr_div_exact(&byte_offset, 4) else {
+                    return Err(LowerError::sync(
+                        line,
+                        "multicast counter local wait pointer offset must be a 4-byte multiple",
+                    ));
+                };
+                (
+                    channel_id,
+                    CrossRankSyncKind::ElectedMulticastCounter,
+                    elem_off,
+                )
+            }
+            _ => {
+                return Err(LowerError::sync(
+                    line,
+                    "flag spin-wait address does not derive from a declared local sync channel buffer",
+                ));
+            }
+        };
+
+        let Terminator::CondBranch {
+            guard,
+            target,
+            fallthrough,
+            ..
+        } = &cfg.blocks[header].term
+        else {
+            return Err(LowerError::sync(
+                line,
+                "flag spin-wait header missing conditional branch terminator",
+            ));
+        };
+        let loop_nodes = cfg.loops.get(&header);
+        let target_in_loop =
+            *target == header || loop_nodes.is_some_and(|nodes| nodes.contains(target));
+        let fallthrough_in_loop =
+            *fallthrough == header || loop_nodes.is_some_and(|nodes| nodes.contains(fallthrough));
+        let continue_when_pred_true = if target_in_loop && !fallthrough_in_loop {
+            !guard.negated
+        } else if fallthrough_in_loop && !target_in_loop {
+            guard.negated
+        } else {
+            return Err(LowerError::sync(
+                line,
+                "ambiguous branch polarity in flag spin-wait loop",
+            ));
+        };
+
+        let target_op = if compare_stmts.len() == 2 {
+            let Some(sub_inst) = inst_at(self.entry, compare_stmts[0]) else {
+                return Err(LowerError::sync(line, "missing sub in flag spin-wait"));
+            };
+            let Some(setp_inst) = inst_at(self.entry, compare_stmts[1]) else {
+                return Err(LowerError::sync(line, "missing setp in flag spin-wait"));
+            };
+            let cmp_zero = setp_inst
+                .operands
+                .get(2)
+                .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
+                .and_then(|(e, _)| expr_as_const(&e))
+                == Some(0);
+            let is_signed_lt = setp_inst.has_modifier("lt")
+                && setp_inst.has_modifier("s32")
+                && continue_when_pred_true;
+            let is_signed_ge = setp_inst.has_modifier("ge")
+                && setp_inst.has_modifier("s32")
+                && !continue_when_pred_true;
+            if !cmp_zero || (!is_signed_lt && !is_signed_ge) {
+                return Err(LowerError::sync(
+                    setp_inst.line,
+                    "modular u32 wraparound-safe spin-wait requires `(s32)(obs - target) < 0` (`sub.u32` + `setp.lt.s32 _, 0`)",
+                ));
+            }
+            sub_inst.operands.get(2)
+        } else if compare_stmts.len() == 1 {
+            let Some(setp_inst) = inst_at(self.entry, compare_stmts[0]) else {
+                return Err(LowerError::sync(line, "missing setp in flag spin-wait"));
+            };
+            let is_ne = setp_inst.has_modifier("ne") && continue_when_pred_true;
+            let is_eq = setp_inst.has_modifier("eq") && !continue_when_pred_true;
+            if !is_ne && !is_eq {
+                return Err(LowerError::sync(
+                    setp_inst.line,
+                    "direct spin-wait comparison must use wraparound-safe `setp.ne` or modular `sub.u32` + `setp.lt.s32` (unsigned `<` fails at u32 rollover)",
+                ));
+            }
+            setp_inst.operands.get(2)
+        } else {
+            return Err(LowerError::sync(
+                line,
+                "malformed flag spin-wait compare chain",
+            ));
+        };
+
+        let target_sym = target_op.map(|o| self.eval_operand(o, env));
+        let Some(SymVal::EpochVal {
+            channel_id: t_ch,
+            cta_coord,
+            delta,
+            factor,
+        }) = target_sym
+        else {
+            return Err(LowerError::sync(
+                line,
+                "flag spin-wait target must be a monotonic EpochVal derived from the same sync channel",
+            ));
+        };
+        if t_ch != channel_id || delta == 0 {
+            return Err(LowerError::sync(
+                line,
+                "flag spin-wait target channel or epoch step delta is invalid",
+            ));
+        }
+
+        let (active_lanes, lane_var_id) = match sync_kind {
+            CrossRankSyncKind::WarpParallelMailbox => {
+                if factor != 1 {
+                    return Err(LowerError::sync(
+                        line,
+                        "PeerMailbox spin-wait target must have factor 1 (`e0 + step`), not scaled by W",
+                    ));
+                }
+                let Some(ws_c) = self.world_size_const else {
+                    return Err(LowerError::sync(
+                        line,
+                        "PeerMailbox spin-wait requires a statically known world size stride",
+                    ));
+                };
+                let lane_diff = expr_sub(&load_elem_off, &expr_scale(&cta_coord, i64::from(ws_c)));
+                let is_unit_lane = lane_diff.constant == 0
+                    && lane_diff.terms.len() == 1
+                    && lane_diff.terms[0].coeff == 1
+                    && matches!(lane_diff.terms[0].scope, VarScope::ThreadLocal);
+                if !is_unit_lane {
+                    return Err(LowerError::sync(
+                        line,
+                        "PeerMailbox spin-wait must poll local slot `cta_coord * W + lane`",
+                    ));
+                }
+                (
+                    self.world_size_expr.as_ref().map(LinearExpr::duplicate),
+                    Some(lane_diff.terms[0].var_id),
+                )
+            }
+            CrossRankSyncKind::ElectedMulticastCounter => {
+                if load_elem_off != cta_coord {
+                    return Err(LowerError::sync(
+                        line,
+                        "MulticastCounter spin-wait CTA offset disagrees with loaded step epoch CTA offset",
+                    ));
+                }
+                let factor_matches_w = match self.world_size_const {
+                    Some(w) => factor == w,
+                    None => factor == u32::MAX,
+                };
+                if !factor_matches_w {
+                    return Err(LowerError::sync(
+                        line,
+                        "MulticastCounter spin-wait target must equal `(e0 + step) * W`",
+                    ));
+                }
+                (None, None)
+            }
+        };
+
+        out.push(CoreStmt::Inst {
+            site_id,
+            inst: CoreInst::CrossRankWait {
+                channel_id,
+                sync_kind,
+                cta_coord,
+                scope,
+                is_acquire,
+                epoch_step: delta,
+                active_lanes,
+                lane_var_id,
+            },
+        });
+        if let Some(dst) = load_inst.operands.first() {
+            env.invalidate_dst(dst, VarScope::ThreadLocal);
+        }
+        for &sidx in compare_stmts {
+            if let Some(ci) = inst_at(self.entry, sidx)
+                && let Some(dst) = ci.operands.first()
+            {
+                env.invalidate_dst(dst, VarScope::ThreadLocal);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn pred_to_branch_cond(pred: &PredVal) -> BranchCond {
@@ -1943,7 +2254,7 @@ fn pred_to_branch_cond(pred: &PredVal) -> BranchCond {
                 op: CmpOp::Eq,
                 rhs: expr_const(1),
             }],
-            residual_scope: VarScope::CtaUniform,
+            residual_scope: VarScope::WorldUniform,
             exact_partition: false,
         },
         PredVal::Const(false) => BranchCond {
@@ -1953,7 +2264,7 @@ fn pred_to_branch_cond(pred: &PredVal) -> BranchCond {
                 rhs: expr_const(1),
             }],
             when_false: Vec::new(),
-            residual_scope: VarScope::CtaUniform,
+            residual_scope: VarScope::WorldUniform,
             exact_partition: false,
         },
         PredVal::And(a, b) => {
@@ -2016,6 +2327,15 @@ fn body_contains_elect_one_op(stmts: &[CoreStmt]) -> bool {
                         | CoreInst::TmaStore { .. }
                         | CoreInst::BulkCommit
                         | CoreInst::BulkWaitGroup { .. }
+                        | CoreInst::CrossRankArrive {
+                            sync_kind: CrossRankSyncKind::ElectedMulticastCounter,
+                            ..
+                        }
+                        | CoreInst::CrossRankWait {
+                            sync_kind: CrossRankSyncKind::ElectedMulticastCounter,
+                            ..
+                        }
+                        | CoreInst::StepEpochCommit { .. }
                 ) {
                     return true;
                 }
@@ -2053,6 +2373,8 @@ fn body_contains_loop_sync(stmts: &[CoreStmt]) -> bool {
                         | CoreInst::BulkWaitGroup { .. }
                         | CoreInst::CpAsyncWaitGroup { .. }
                         | CoreInst::WgmmaWaitGroup { .. }
+                        | CoreInst::CrossRankWait { .. }
+                        | CoreInst::RemotePutWait
                 ) {
                     return true;
                 }
@@ -2488,6 +2810,9 @@ fn advance_coupled_sym_val(
             nd_coords,
             addr_width,
             slot_expr,
+            rank_coord,
+            is_multicast,
+            is_cross_rank,
         } => {
             if let Some(row_step) = sym_row_step {
                 let (r, c) = row_col.as_ref()?;
@@ -2498,6 +2823,9 @@ fn advance_coupled_sym_val(
                     nd_coords: None,
                     addr_width: *addr_width,
                     slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
+                    rank_coord: rank_coord.as_ref().map(LinearExpr::duplicate),
+                    is_multicast: *is_multicast,
+                    is_cross_rank: *is_cross_rank,
                 });
             }
             let elem_b = i64::from(buffers_by_id.get(buf_id).map(|m| m.elem_bytes).unwrap_or(1));
@@ -2524,6 +2852,9 @@ fn advance_coupled_sym_val(
                     nd_coords: next_nd,
                     addr_width: *addr_width,
                     slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
+                    rank_coord: rank_coord.as_ref().map(LinearExpr::duplicate),
+                    is_multicast: *is_multicast,
+                    is_cross_rank: *is_cross_rank,
                 })
             } else {
                 None

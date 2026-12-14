@@ -220,15 +220,22 @@ pub open spec fn spec_fast_obligation_sound(
             other_coords,
             other_box_dims,
             other_elem_strides,
+            broadcast_rank_axis,
+            other_broadcast_rank_axis,
             ..
         } => {
+            let eff_axes: int = if broadcast_rank_axis || other_broadcast_rank_axis {
+                dims@.len() - 1
+            } else {
+                dims@.len() as int
+            };
             dims@.len() >= 1 && coords@.len() == dims@.len() && box_dims@.len() == dims@.len()
                 && elem_strides@.len() == dims@.len() && other_coords@.len() == dims@.len()
                 && other_box_dims@.len() == dims@.len() && other_elem_strides@.len() == dims@.len()
                 && (forall|d: int|
                 0 <= d < dims@.len() ==> box_dims@[d] >= 1 && elem_strides@[d] >= 1
                     && other_box_dims@[d] >= 1 && other_elem_strides@[d] >= 1) && (exists|d: int|
-                0 <= d < dims@.len() && #[trigger] spec_axis_spans_disjoint(
+                0 <= d < eff_axes && #[trigger] spec_axis_spans_disjoint(
                     coords@,
                     box_dims@,
                     other_coords@,
@@ -1028,23 +1035,31 @@ fn try_prove_global_access_disjoint(
     other_coords: &Vec<LinearExpr>,
     other_box_dims: &Vec<u32>,
     other_elem_strides: &Vec<u32>,
+    skip_outermost_rank_axis: bool,
     var_bounds: &Vec<VarIntervalBound>,
 ) -> (res: bool)
     ensures
-        res ==> dims@.len() >= 1 && coords@.len() == dims@.len() && box_dims@.len() == dims@.len()
-            && elem_strides@.len() == dims@.len() && other_coords@.len() == dims@.len()
-            && other_box_dims@.len() == dims@.len() && other_elem_strides@.len() == dims@.len() && (
-        forall|d: int|
-            0 <= d < dims@.len() ==> box_dims@[d] >= 1 && elem_strides@[d] >= 1
-                && other_box_dims@[d] >= 1 && other_elem_strides@[d] >= 1) && (exists|d: int|
-            0 <= d < dims@.len() && #[trigger] spec_axis_spans_disjoint(
-                coords@,
-                box_dims@,
-                other_coords@,
-                other_box_dims@,
-                var_bounds@,
-                d,
-            )),
+        res ==> {
+            let eff_axes: int = if skip_outermost_rank_axis {
+                dims@.len() - 1
+            } else {
+                dims@.len() as int
+            };
+            dims@.len() >= 1 && coords@.len() == dims@.len() && box_dims@.len() == dims@.len()
+                && elem_strides@.len() == dims@.len() && other_coords@.len() == dims@.len()
+                && other_box_dims@.len() == dims@.len() && other_elem_strides@.len() == dims@.len()
+                && (forall|d: int|
+                0 <= d < dims@.len() ==> box_dims@[d] >= 1 && elem_strides@[d] >= 1
+                    && other_box_dims@[d] >= 1 && other_elem_strides@[d] >= 1) && (exists|d: int|
+                0 <= d < eff_axes && #[trigger] spec_axis_spans_disjoint(
+                    coords@,
+                    box_dims@,
+                    other_coords@,
+                    other_box_dims@,
+                    var_bounds@,
+                    d,
+                ))
+        },
 {
     let rank = dims.len();
     if rank == 0 || coords.len() != rank || box_dims.len() != rank || elem_strides.len() != rank
@@ -1071,10 +1086,21 @@ fn try_prove_global_access_disjoint(
         }
         c = c + 1;
     }
+    let check_axes = if skip_outermost_rank_axis {
+        rank - 1
+    } else {
+        rank
+    };
     let mut d: usize = 0;
-    while d < rank
+    while d < check_axes
         invariant
-            0 <= d <= rank,
+            0 <= d <= check_axes,
+            check_axes <= rank,
+            check_axes as int == (if skip_outermost_rank_axis {
+                dims@.len() - 1
+            } else {
+                dims@.len() as int
+            }),
             dims@.len() == rank,
             coords@.len() == rank,
             box_dims@.len() == rank,
@@ -1085,7 +1111,7 @@ fn try_prove_global_access_disjoint(
             forall|k: int|
                 0 <= k < rank ==> box_dims@[k] >= 1 && elem_strides@[k] >= 1 && other_box_dims@[k]
                     >= 1 && other_elem_strides@[k] >= 1,
-        decreases rank - d,
+        decreases check_axes - d,
     {
         if prove_linear_spans_disjoint_any_env(
             &coords[d],
@@ -1096,7 +1122,7 @@ fn try_prove_global_access_disjoint(
         ) {
             proof {
                 let d_int = d as int;
-                assert(0 <= d_int < dims@.len());
+                assert(0 <= d_int < (check_axes as int));
                 assert(spec_axis_spans_disjoint(
                     coords@,
                     box_dims@,
@@ -1194,6 +1220,8 @@ pub fn fast_is_proved(
             other_coords,
             other_box_dims,
             other_elem_strides,
+            broadcast_rank_axis,
+            other_broadcast_rank_axis,
             ..
         } => try_prove_global_access_disjoint(
             dims,
@@ -1203,6 +1231,7 @@ pub fn fast_is_proved(
             other_coords,
             other_box_dims,
             other_elem_strides,
+            *broadcast_rank_axis || *other_broadcast_rank_axis,
             var_bounds,
         ),
         ArithObligation::SharedAccessDisjoint {

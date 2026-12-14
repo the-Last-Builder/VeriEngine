@@ -1873,6 +1873,12 @@ fn eval_loop_body_once(
                     }
                     Some((*spin_exit, st))
                 }
+                CanonicalLoopShape::FlagAcquireSpin {
+                    exit_bb: spin_exit, ..
+                } => {
+                    super::eval_block_and_term_taint(bb, &mut st, ctx);
+                    Some((*spin_exit, st))
+                }
                 CanonicalLoopShape::PreTested {
                     exit_bb: inner_exit,
                 }
@@ -2087,6 +2093,7 @@ L_DONE:
             pdl_dependent: vec![],
             arg_map: vec![],
             tensor_maps: BTreeMap::new(),
+            multi_gpu: None,
         };
 
         let module = parse_ptx(ptx).expect("parse dual_reg_loop PTX");

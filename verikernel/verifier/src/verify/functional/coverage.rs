@@ -90,6 +90,9 @@ pub(super) fn verify_dense_output_coverage_qf_lia(
         };
         let w_s = i64::from(s.width_elems.max(1));
         for d in 0..rank {
+            if s.broadcast_rank_axis && d == 0 {
+                continue;
+            }
             let cs = fmt_linear_expr(&s_coords[d], "");
             let cv = &cov_names[d];
             if d + 1 == rank {
@@ -384,6 +387,11 @@ fn emit_lane_and_unused_bindings(
     }
     if !bound_vars.contains(&tid_x) && !tid_x_derived {
         let _ = writeln!(out, "(assert (= v_{tid_x} 0))");
+    }
+    if let Some(rank_v) = vars.rank_var_id()
+        && !bound_vars.contains(&rank_v)
+    {
+        let _ = writeln!(out, "(assert (= v_{rank_v} 0))");
     }
     if !bound_vars.contains(&cluster_rank) {
         if bound_vars.contains(&cta_x) && launch.cluster_ctas > 1 {
@@ -848,6 +856,9 @@ fn build_constructive_inverse_nd(
 
         let mut bound_vars: BTreeSet<u32> = BTreeSet::new();
         let mut handled = vec![false; rank];
+        if s.broadcast_rank_axis && rank >= 1 {
+            handled[0] = true;
+        }
 
         // First detect any `(FloorDiv(v, m), FloorMod(v, m))` pair across outer axes.
         for i in 0..rank {
@@ -1164,6 +1175,9 @@ fn try_build_contiguous_shifted_multi_site_inverse(
     let mut out = String::new();
     let mut bound_vars: BTreeSet<u32> = BTreeSet::new();
     let mut handled = vec![false; rank];
+    if sites.iter().all(|(_, s)| s.broadcast_rank_axis) && rank >= 1 {
+        handled[0] = true;
+    }
     let exp_outer: Vec<IdxExpr> = site_coords[0][..rank - 1]
         .iter()
         .map(|c| IdxExpr::from_linear_expanded(c, vars, &empty_names, &empty_ranks))
@@ -1205,34 +1219,104 @@ fn try_build_contiguous_shifted_multi_site_inverse(
             vars,
         )?;
     }
-    let sub_q = format!("cov_shift_q_{}", rank - 1);
-    let sub_cv = format!("cov_shift_r_{}", rank - 1);
-    let _ = writeln!(out, "(declare-const {sub_q} Int)");
-    let _ = writeln!(out, "(declare-const {sub_cv} Int)");
-    let _ = writeln!(
-        out,
-        "(assert (= {} (+ (* {} {sub_q}) {sub_cv})))",
-        cov_names[rank - 1],
-        fmt_int(tile_w)
-    );
-    let _ = writeln!(
-        out,
-        "(assert (and (<= 0 {sub_cv}) (< {sub_cv} {})))",
-        fmt_int(tile_w)
-    );
-    let sub_dim = LinearExpr::constant(tile_w);
-    invert_single_axis_mixed_radix(
+    invert_shifted_axis_mixed_radix(
         rank - 1,
         &base_col,
         w,
-        &sub_dim,
-        &sub_cv,
+        tile_w,
+        &cov_names[rank - 1],
         &mut out,
         &mut bound_vars,
-        vars,
     )?;
     emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
     Some(out)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MixedDigit {
+    Var(u32),
+    SiteShift,
+}
+
+/// Invert a multi-site constant-shifted coordinate axis `base_col + k * tile_w` covering
+/// `[base_col + k * tile_w, base_col + k * tile_w + w)` using a unified mixed-radix Euclidean
+/// decomposition. Inserting `SiteShift` at stride `tile_w` supports both top-level shifts (e.g.,
+/// split-half stores) and interleaved block-strided unrolling (e.g., `ctaid * S_c + rank * S_r +
+/// k * tile_w + tid * w`). Leaving the highest-stride digit unconstrained above ensures the
+/// binding is a total Euclidean bijection for every `cv >= 0` (never vacuously `unsat`).
+fn invert_shifted_axis_mixed_radix(
+    d: usize,
+    base_col: &IdxExpr,
+    w: i64,
+    tile_w: i64,
+    cv: &str,
+    out: &mut String,
+    bound_vars: &mut BTreeSet<u32>,
+) -> Option<()> {
+    if base_col.constant != 0 || tile_w <= 0 || w <= 0 {
+        return None;
+    }
+    let mut digits: Vec<(MixedDigit, i64)> = Vec::with_capacity(base_col.terms.len() + 1);
+    for (atom, &coeff) in &base_col.terms {
+        let IdxAtom::Var(vid) = atom else {
+            return None;
+        };
+        if coeff <= 0 || coeff == tile_w || bound_vars.contains(vid) {
+            return None;
+        }
+        digits.push((MixedDigit::Var(*vid), coeff));
+    }
+    digits.push((MixedDigit::SiteShift, tile_w));
+    digits.sort_by_key(|&(_, coeff)| coeff);
+
+    if digits[0].1 != w {
+        return None;
+    }
+    for pair in digits.windows(2) {
+        if pair[1].1 <= pair[0].1 || pair[1].1 % pair[0].1 != 0 {
+            return None;
+        }
+    }
+
+    let site_k = format!("cov_site_k_{d}");
+    let _ = writeln!(out, "(declare-const {site_k} Int)");
+
+    let mut sum_parts: Vec<String> = Vec::with_capacity(digits.len() + 1);
+    for (i, &(digit, coeff)) in digits.iter().enumerate() {
+        let sym = match digit {
+            MixedDigit::Var(vid) => {
+                bound_vars.insert(vid);
+                format!("v_{vid}")
+            }
+            MixedDigit::SiteShift => site_k.clone(),
+        };
+        if coeff == 1 {
+            sum_parts.push(sym.clone());
+        } else {
+            sum_parts.push(format!("(* {} {sym})", fmt_int(coeff)));
+        }
+        if i + 1 < digits.len() {
+            let span = digits[i + 1].1 / coeff;
+            let _ = writeln!(
+                out,
+                "(assert (and (<= 0 {sym}) (< {sym} {})))",
+                fmt_int(span)
+            );
+        }
+    }
+    if w > 1 {
+        let rem = format!("rem_ax_{d}");
+        let _ = writeln!(out, "(declare-const {rem} Int)");
+        let _ = writeln!(out, "(assert (and (<= 0 {rem}) (< {rem} {})))", fmt_int(w));
+        sum_parts.push(rem);
+    }
+    let lhs_smt = if sum_parts.len() == 1 {
+        sum_parts.remove(0)
+    } else {
+        format!("(+ {})", sum_parts.join(" "))
+    };
+    let _ = writeln!(out, "(assert (= {lhs_smt} {cv}))");
+    Some(())
 }
 
 #[derive(Clone, Copy, Debug)]

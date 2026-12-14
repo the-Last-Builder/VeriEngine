@@ -519,22 +519,27 @@ pub(super) fn emit_array_read_axioms(
     suffix: &str,
     cloned: &BTreeSet<u32>,
 ) {
-    let mut by_buf: BTreeMap<u32, Vec<(String, String, String)>> = BTreeMap::new();
+    let mut by_buf: BTreeMap<u32, Vec<(String, Vec<String>)>> = BTreeMap::new();
     for v in vars.all() {
         let Some(orig) = &v.array_read else {
             continue;
         };
+        if orig.coords.is_empty() {
+            continue;
+        }
         let v1 = format!("v_{}", v.id);
-        let r1 = fmt_linear_expr(&orig.row, "");
-        let c1 = fmt_linear_expr(&orig.col, "");
+        let cs1: Vec<String> = orig.coords.iter().map(|c| fmt_linear_expr(c, "")).collect();
         let entry = by_buf.entry(orig.src_buf_id).or_default();
-        entry.push((v1, r1, c1));
+        entry.push((v1, cs1));
 
         if cloned.contains(&v.id) {
             let v2 = format!("v_{}{suffix}", v.id);
-            let r2 = fmt_linear_expr_by_set(&orig.row, suffix, cloned);
-            let c2 = fmt_linear_expr_by_set(&orig.col, suffix, cloned);
-            entry.push((v2, r2, c2));
+            let cs2: Vec<String> = orig
+                .coords
+                .iter()
+                .map(|c| fmt_linear_expr_by_set(c, suffix, cloned))
+                .collect();
+            entry.push((v2, cs2));
         }
     }
 
@@ -542,24 +547,41 @@ pub(super) fn emit_array_read_axioms(
         let inv = vars.buf_elem_invariant(buf_id);
         for i in 0..reads.len() {
             for j in (i + 1)..reads.len() {
-                let (vi, ri, ci) = &reads[i];
-                let (vj, rj, cj) = &reads[j];
-                let _ = writeln!(
-                    out,
-                    "(assert (=> (and (= {ri} {rj}) (= {ci} {cj})) (= {vi} {vj})))"
-                );
+                let (vi, csi) = &reads[i];
+                let (vj, csj) = &reads[j];
+                if csi.len() != csj.len() || csi.is_empty() {
+                    continue;
+                }
+                let eqs: Vec<String> = csi
+                    .iter()
+                    .zip(csj.iter())
+                    .map(|(a, b)| format!("(= {a} {b})"))
+                    .collect();
+                let neqs: Vec<String> = csi
+                    .iter()
+                    .zip(csj.iter())
+                    .map(|(a, b)| format!("(not (= {a} {b}))"))
+                    .collect();
+                let same_idx = if eqs.len() == 1 {
+                    eqs[0].clone()
+                } else {
+                    format!("(and {})", eqs.join(" "))
+                };
+                let diff_idx = if neqs.len() == 1 {
+                    neqs[0].clone()
+                } else {
+                    format!("(or {})", neqs.join(" "))
+                };
+                let _ = writeln!(out, "(assert (=> {same_idx} (= {vi} {vj})))");
                 match inv {
                     Some(BufferElemInvariant::Unique) => {
-                        let _ = writeln!(
-                            out,
-                            "(assert (=> (or (not (= {ri} {rj})) (not (= {ci} {cj}))) (not (= {vi} {vj}))))"
-                        );
+                        let _ = writeln!(out, "(assert (=> {diff_idx} (not (= {vi} {vj}))))");
                     }
                     Some(BufferElemInvariant::UniqueExcept { value }) => {
                         let val_lit = fmt_int(value);
                         let _ = writeln!(
                             out,
-                            "(assert (=> (and (or (not (= {ri} {rj})) (not (= {ci} {cj}))) (not (= {vi} {val_lit})) (not (= {vj} {val_lit}))) (not (= {vi} {vj}))))"
+                            "(assert (=> (and {diff_idx} (not (= {vi} {val_lit})) (not (= {vj} {val_lit}))) (not (= {vi} {vj}))))"
                         );
                     }
                     None => {}
@@ -586,6 +608,9 @@ fn emit_global_access_disjoint(
         other_elem_strides,
         other_guards,
         require_distinct_threads,
+        require_distinct_ctas,
+        broadcast_rank_axis,
+        other_broadcast_rank_axis,
         atomic_same_addr_scope,
         ..
     } = ob
@@ -625,10 +650,28 @@ fn emit_global_access_disjoint(
                 clauses.push(format!("(not (= v_{id} v_{id}_g2))"));
             }
         }
+        if let Some(id) = vars.rank_var_id()
+            && cloned_g2.contains(&id)
+        {
+            clauses.push(format!("(not (= v_{id} v_{id}_g2))"));
+        }
         if clauses.is_empty() {
             out.push_str("(assert true)\n");
         } else {
             let _ = writeln!(out, "(assert {})", fmt_or(&clauses));
+        }
+    }
+    if *require_distinct_ctas {
+        let mut cta_clauses = Vec::new();
+        for name in ["ctaid.x", "ctaid.y", "ctaid.z"] {
+            if let Some(id) = vars.id_of(name)
+                && cloned_g2.contains(&id)
+            {
+                cta_clauses.push(format!("(not (= v_{id} v_{id}_g2))"));
+            }
+        }
+        if !cta_clauses.is_empty() {
+            let _ = writeln!(out, "(assert {})", fmt_or(&cta_clauses));
         }
     }
 
@@ -643,6 +686,26 @@ fn emit_global_access_disjoint(
             return;
         }
         let dim_s = fmt_linear_expr(&dims[d], "");
+        // Outermost rank axis in `verikernel-core` innermost-first order is `d == rank - 1`.
+        let is_bc1 = *broadcast_rank_axis && d + 1 == rank;
+        let is_bc2 = *other_broadcast_rank_axis && d + 1 == rank;
+        if is_bc1 || is_bc2 {
+            let p = format!("gbox_p_{d}");
+            let _ = writeln!(out, "(declare-const {p} Int)");
+            let _ = writeln!(out, "(assert (>= {p} 0))");
+            let _ = writeln!(out, "(assert (< {p} {dim_s}))");
+            if !is_bc1 {
+                let c1 = fmt_linear_expr(&coords[d], "");
+                let _ = writeln!(out, "(assert (>= {p} {c1}))");
+                let _ = writeln!(out, "(assert (< {p} (+ {c1} {})))", i64::from(b1));
+            }
+            if !is_bc2 {
+                let c2 = fmt_linear_expr_by_set(&other_coords[d], "_g2", cloned_g2);
+                let _ = writeln!(out, "(assert (>= {p} {c2}))");
+                let _ = writeln!(out, "(assert (< {p} (+ {c2} {})))", i64::from(b2));
+            }
+            continue;
+        }
         let c1 = fmt_linear_expr(&coords[d], "");
         let c2 = fmt_linear_expr_by_set(&other_coords[d], "_g2", cloned_g2);
         diff_coord_clauses.push(format!("(not (= {c1} {c2}))"));
@@ -686,13 +749,37 @@ fn emit_global_access_disjoint(
         }
     }
 
-    let same_shape = box_dims == other_box_dims && elem_strides == other_elem_strides;
+    let same_shape = box_dims == other_box_dims
+        && elem_strides == other_elem_strides
+        && broadcast_rank_axis == other_broadcast_rank_axis;
+    let rank_diff_clause = vars
+        .rank_var_id()
+        .filter(|id| cloned_g2.contains(id))
+        .map(|id| format!("(not (= v_{id} v_{id}_g2))"));
     match (same_shape, atomic_same_addr_scope) {
-        (true, Some(AtomicScope::Gpu | AtomicScope::Sys)) => {
-            let _ = writeln!(out, "(assert {})", fmt_or(&diff_coord_clauses));
+        (true, Some(AtomicScope::Sys)) => {
+            if diff_coord_clauses.is_empty() {
+                out.push_str("(assert false)\n");
+            } else {
+                let _ = writeln!(out, "(assert {})", fmt_or(&diff_coord_clauses));
+            }
+        }
+        (true, Some(AtomicScope::Gpu)) => {
+            let mut scope_viol = diff_coord_clauses;
+            if let Some(rd) = rank_diff_clause {
+                scope_viol.push(rd);
+            }
+            if scope_viol.is_empty() {
+                out.push_str("(assert false)\n");
+            } else {
+                let _ = writeln!(out, "(assert {})", fmt_or(&scope_viol));
+            }
         }
         (true, Some(AtomicScope::Cta)) => {
             let mut scope_viol = diff_coord_clauses;
+            if let Some(rd) = rank_diff_clause {
+                scope_viol.push(rd);
+            }
             for name in ["ctaid.x", "ctaid.y", "ctaid.z"] {
                 if let Some(id) = vars.id_of(name)
                     && cloned_g2.contains(&id)
@@ -704,6 +791,9 @@ fn emit_global_access_disjoint(
         }
         (true, Some(AtomicScope::Cluster)) => {
             let mut scope_viol = diff_coord_clauses;
+            if let Some(rd) = rank_diff_clause {
+                scope_viol.push(rd);
+            }
             if let Some(cid_x) = vars.id_of("cluster_id.x")
                 && cloned_g2.contains(&cid_x)
             {
@@ -899,6 +989,9 @@ mod tests {
             other_elem_strides: vec![1],
             other_guards: Vec::new(),
             require_distinct_threads: true,
+            require_distinct_ctas: false,
+            broadcast_rank_axis: false,
+            other_broadcast_rank_axis: false,
             atomic_same_addr_scope: None,
         };
         let results = discharge_obligations(&[zero_box_ob], &ctx);

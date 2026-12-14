@@ -412,6 +412,12 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
         "ld" if ctx.lowered.sites.global_sites.contains_key(&inst.site_id) => {
             mem::transfer_ld_global(inst, dst_count, ctx)
         }
+        "multimem"
+            if inst.has_modifier("ld_reduce")
+                && ctx.lowered.sites.global_sites.contains_key(&inst.site_id) =>
+        {
+            mem::transfer_multimem_ld_reduce(inst, dst_count, ctx)
+        }
         "ld" if ctx.lowered.sites.shared_sites.contains_key(&inst.site_id) => {
             mem::transfer_ld_shared(inst, dst_count, ctx, &st.smem)
         }

@@ -1,15 +1,17 @@
 //! Verus-verified structured executable certified verification-condition generator operating
 //! directly over `CoreProgram` (`Vec<CoreStmt>`) and `LaunchContract`.
 use crate::concurrency::{
-    check_mbarrier_epoch_progress, check_named_barrier_partition, MbarrierEpoch,
+    check_cross_rank_barrier_progress, check_mbarrier_epoch_progress,
+    check_named_barrier_partition, CrossRankBarrierEpoch, MbarrierEpoch,
 };
 use crate::ir::{
     dup_linear_exprs, dup_opt_linear_cmp, dup_opt_linear_expr, dup_u32_pairs, duplicate_guards,
     exprs_structural_eq, AddrWidth, ArithObligation, AtomicOp, AtomicScope, BranchCond,
-    BufferContract, CacheHint, CheckDomain, CmpOp, CoreInst, CoreProgram, CoreStmt, DType,
-    LaunchContract, LinearCmp, LinearExpr, LoopBound, LoopKind, MmaKind, ParityMode,
-    SharedHazardKind, SharedRegionContract, SharedWriteSpec, SwizzleKind, TargetArch,
-    TensorMapContract, TmaGlobalSpan, VarScope, Violation, ViolationKind, WgmmaKind, WgmmaOperandA,
+    BufferContract, BufferViewKind, CacheHint, CheckDomain, CmpOp, CoreInst, CoreProgram, CoreStmt,
+    CrossRankSyncKind, DType, GlobalStoreMode, LaunchContract, LinearCmp, LinearExpr, LoopBound,
+    LoopKind, MmaKind, ParityMode, SharedHazardKind, SharedRegionContract, SharedWriteSpec,
+    SwizzleKind, SyncChannelContract, TargetArch, TensorMapContract, TmaGlobalSpan, VarScope,
+    Violation, ViolationKind, WgmmaKind, WgmmaOperandA,
 };
 #[cfg(verus_only)]
 use crate::ir::{
@@ -104,21 +106,69 @@ struct GlobalBoxAccess {
     is_cp_async: bool,
     is_bulk_store: bool,
     atomic: Option<(AtomicOp, AtomicScope)>,
+    phase_epoch: u32,
+    broadcast_rank_axis: bool,
+}
+
+/// High-bit tag separating sync-channel `buf_id`s from `OpSpec` global buffer IDs in obligations.
+const SYNC_CHANNEL_BUF_ID_TAG: u32 = 0x8000_0000;
+
+/// Per-channel cross-rank `.sys` barrier epoch tracking state.
+#[derive(PartialEq, Eq, Debug)]
+struct SyncChannelState {
+    channel_id: u32,
+    cta_coord: LinearExpr,
+    max_waited_epoch_step: u32,
+    arrived_epoch_step: u32,
+    committed_epoch_step: u32,
+    arrived_kind: CrossRankSyncKind,
+    arrived_scope: AtomicScope,
+    arrived_is_release: bool,
+    arrived_lanes_match_world: bool,
+    arrived_in_elect_one: bool,
+    arrived_lane_var_id: Option<u32>,
+}
+
+impl SyncChannelState {
+    fn duplicate(&self) -> (res: Self) {
+        SyncChannelState {
+            channel_id: self.channel_id,
+            cta_coord: self.cta_coord.duplicate(),
+            max_waited_epoch_step: self.max_waited_epoch_step,
+            arrived_epoch_step: self.arrived_epoch_step,
+            committed_epoch_step: self.committed_epoch_step,
+            arrived_kind: self.arrived_kind,
+            arrived_scope: self.arrived_scope,
+            arrived_is_release: self.arrived_is_release,
+            arrived_lanes_match_world: self.arrived_lanes_match_world,
+            arrived_in_elect_one: self.arrived_in_elect_one,
+            arrived_lane_var_id: self.arrived_lane_var_id,
+        }
+    }
+}
+
+fn dup_opt_lane_world(opt: &Option<(u32, LinearExpr)>) -> (res: Option<(u32, LinearExpr)>) {
+    match opt {
+        Some((vid, expr)) => Some((*vid, expr.duplicate())),
+        None => None,
+    }
 }
 
 /// Abstract verification state separating per-thread async state (`pdl_waited`, `terminated`,
 /// `open_cp`, `cp_fifo`) from CTA-shared/TMA footprint state (`mbs`, `mbarrier_slots`,
 /// `open_bulk`, `bulk_fifo`, `phase_reads`, `unbarriered_waits`, `phase_writes`, `waited_writes`,
-/// `completed_writes`) and control-flow uniformity flags.
+/// `completed_writes`), cross-rank `.sys` epoch state, and control-flow uniformity flags.
 #[derive(PartialEq, Eq, Debug)]
 struct AbstractState {
     pdl_waited: bool,
     terminated: bool,
     divergent_return: bool,
+    in_world_uniform_ctx: bool,
     in_uniform_ctx: bool,
     in_warpgroup_uniform_ctx: bool,
     in_warp_uniform_ctx: bool,
     in_wg_role_branch: bool,
+    in_warp_parallel_world_lanes: Option<(u32, LinearExpr)>,
     active_threads: Option<u32>,
     active_wg_mask: Option<u32>,
     wg_reg_action: Option<bool>,
@@ -146,6 +196,15 @@ struct AbstractState {
     phase_writes: Vec<PhaseWrite>,
     waited_writes: Vec<PhaseWrite>,
     completed_writes: Vec<PhaseWrite>,
+    sync_channels: Vec<SyncChannelState>,
+    cross_rank_phase: u32,
+    cross_rank_entry_synced: bool,
+    pending_cross_rank_access: bool,
+    pending_post_cta_sync: bool,
+    cta_dirty_since_barsync: bool,
+    in_flight_remote_puts: bool,
+    dirty_multicast_bufs: Vec<u32>,
+    dirty_unicast_bufs: Vec<u32>,
 }
 
 // --- Pure Specification Predicates ---
@@ -195,7 +254,8 @@ pub open spec fn writable_params_pairwise_disjoint(launch: &LaunchContract) -> b
             (#[trigger] launch.entry_params@[i]).bound_buf_id,
             (#[trigger] launch.entry_params@[j]).bound_buf_id,
         ) {
-            (Some(b1), Some(b2)) => b1 == b2 ==> forall|bi: int| #[trigger]
+            (Some(b1), Some(b2)) => (b1 == b2 && launch.entry_params@[i].view_kind
+                == launch.entry_params@[j].view_kind) ==> forall|bi: int| #[trigger]
                 buffer_at(launch.buffers@, b1, bi) ==> !launch.buffers@[bi].writable,
             _ => true,
         }
@@ -239,6 +299,12 @@ spec fn spec_exit_balanced(st: &AbstractState) -> bool {
         0 <= i < st.mbs@.len() ==> (#[trigger] st.mbs@[i]).expected_tx_bytes == 0
             && st.mbs@[i].submitted_tx_bytes == 0 && st.mbs@[i].submitted_arrivals == 0)
         && st.wg_loop_waited_rev_mbs@.len() == 0 && st.wg_req_rev_mbs@.len() == 0
+        && !st.pending_post_cta_sync && !st.pending_cross_rank_access && !st.in_flight_remote_puts
+        && st.dirty_multicast_bufs@.len() == 0 && (forall|c: int|
+        0 <= c < st.sync_channels@.len() ==> (#[trigger] st.sync_channels@[c]).arrived_epoch_step
+            == st.sync_channels@[c].max_waited_epoch_step
+            && st.sync_channels@[c].committed_epoch_step
+            == st.sync_channels@[c].max_waited_epoch_step)
 }
 
 fn build_slice_box(rank: usize, width_elems: u32) -> (res: (Vec<u32>, Vec<u32>))
@@ -1970,15 +2036,23 @@ fn emit_cross_branch_disjoint(
 }
 
 // --- Unified N-D Global DRF Helpers ---
-fn has_global_box(gbox: &Vec<GlobalBoxAccess>, site_id: u32, buf_id: u32, is_store: bool) -> (res:
-    bool) {
+fn has_global_box(
+    gbox: &Vec<GlobalBoxAccess>,
+    site_id: u32,
+    buf_id: u32,
+    is_store: bool,
+    phase_epoch: u32,
+    broadcast_rank_axis: bool,
+) -> (res: bool) {
     let mut i: usize = 0;
     while i < gbox.len()
         invariant
             0 <= i <= gbox@.len(),
         decreases gbox@.len() - i,
     {
-        if gbox[i].site_id == site_id && gbox[i].buf_id == buf_id && gbox[i].is_store == is_store {
+        if gbox[i].site_id == site_id && gbox[i].buf_id == buf_id && gbox[i].is_store == is_store
+            && gbox[i].phase_epoch == phase_epoch && gbox[i].broadcast_rank_axis
+            == broadcast_rank_axis {
             return true;
         }
         i = i + 1;
@@ -2007,11 +2081,191 @@ fn dup_gbox(gbox: &Vec<GlobalBoxAccess>) -> (res: Vec<GlobalBoxAccess>) {
                 is_cp_async: gbox[i].is_cp_async,
                 is_bulk_store: gbox[i].is_bulk_store,
                 atomic: gbox[i].atomic,
+                phase_epoch: gbox[i].phase_epoch,
+                broadcast_rank_axis: gbox[i].broadcast_rank_axis,
             },
         );
         i = i + 1;
     }
     out
+}
+
+fn dup_sync_channels(chs: &Vec<SyncChannelState>) -> (res: Vec<SyncChannelState>) {
+    let mut out: Vec<SyncChannelState> = Vec::new();
+    let mut i: usize = 0;
+    while i < chs.len()
+        invariant
+            0 <= i <= chs@.len(),
+        decreases chs@.len() - i,
+    {
+        out.push(chs[i].duplicate());
+        i = i + 1;
+    }
+    out
+}
+
+fn find_sync_channel_contract(chs: &Vec<SyncChannelContract>, channel_id: u32) -> (res: Option<
+    usize,
+>)
+    ensures
+        match res {
+            Some(idx) => idx < chs@.len() && chs@[idx as int].channel_id == channel_id,
+            None => true,
+        },
+{
+    let mut i: usize = 0;
+    while i < chs.len()
+        invariant
+            0 <= i <= chs@.len(),
+        decreases chs@.len() - i,
+    {
+        if chs[i].channel_id == channel_id {
+            return Some(i);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+fn find_sync_channel_state(chs: &Vec<SyncChannelState>, channel_id: u32) -> (res: Option<usize>)
+    ensures
+        match res {
+            Some(idx) => idx < chs@.len() && chs@[idx as int].channel_id == channel_id,
+            None => true,
+        },
+{
+    let mut i: usize = 0;
+    while i < chs.len()
+        invariant
+            0 <= i <= chs@.len(),
+        decreases chs@.len() - i,
+    {
+        if chs[i].channel_id == channel_id {
+            return Some(i);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+fn buffer_has_multicast_view(launch: &LaunchContract, buf_id: u32) -> (res: bool) {
+    let mut i: usize = 0;
+    while i < launch.entry_params.len()
+        invariant
+            0 <= i <= launch.entry_params@.len(),
+        decreases launch.entry_params@.len() - i,
+    {
+        if matches!(launch.entry_params[i].bound_buf_id, Some(b) if b == buf_id)
+            && matches!(
+            launch.entry_params[i].view_kind,
+            BufferViewKind::Multicast
+        ) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn join_sync_channels(a: &Vec<SyncChannelState>, b: &Vec<SyncChannelState>) -> (res: Vec<
+    SyncChannelState,
+>) {
+    let mut out: Vec<SyncChannelState> = Vec::new();
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            0 <= i <= a@.len(),
+        decreases a@.len() - i,
+    {
+        let ca = &a[i];
+        match find_sync_channel_state(b, ca.channel_id) {
+            Some(bi) => {
+                let cb = &b[bi];
+                let max_wait = if ca.max_waited_epoch_step >= cb.max_waited_epoch_step {
+                    ca.max_waited_epoch_step
+                } else {
+                    cb.max_waited_epoch_step
+                };
+                let arr_step = if ca.arrived_epoch_step >= cb.arrived_epoch_step {
+                    ca.arrived_epoch_step
+                } else {
+                    cb.arrived_epoch_step
+                };
+                let commit_step = if ca.committed_epoch_step == cb.committed_epoch_step
+                    && ca.cta_coord.structural_eq(&cb.cta_coord) {
+                    ca.committed_epoch_step
+                } else {
+                    0
+                };
+                let lane_vid = if ca.arrived_lane_var_id == cb.arrived_lane_var_id {
+                    ca.arrived_lane_var_id
+                } else {
+                    None
+                };
+                out.push(
+                    SyncChannelState {
+                        channel_id: ca.channel_id,
+                        cta_coord: ca.cta_coord.duplicate(),
+                        max_waited_epoch_step: max_wait,
+                        arrived_epoch_step: arr_step,
+                        committed_epoch_step: commit_step,
+                        arrived_kind: ca.arrived_kind,
+                        arrived_scope: ca.arrived_scope.min_scope(cb.arrived_scope),
+                        arrived_is_release: ca.arrived_is_release && cb.arrived_is_release,
+                        arrived_lanes_match_world: ca.arrived_lanes_match_world
+                            && cb.arrived_lanes_match_world,
+                        arrived_in_elect_one: ca.arrived_in_elect_one && cb.arrived_in_elect_one,
+                        arrived_lane_var_id: lane_vid,
+                    },
+                );
+            },
+            None => {
+                let mut c = ca.duplicate();
+                c.committed_epoch_step = 0;
+                out.push(c);
+            },
+        }
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < b.len()
+        invariant
+            0 <= j <= b@.len(),
+        decreases b@.len() - j,
+    {
+        let cb = &b[j];
+        if find_sync_channel_state(a, cb.channel_id).is_none() {
+            let mut c = cb.duplicate();
+            c.committed_epoch_step = 0;
+            out.push(c);
+        }
+        j = j + 1;
+    }
+    out
+}
+
+fn sync_channels_leq(after: &Vec<SyncChannelState>, inv: &Vec<SyncChannelState>) -> (res: bool) {
+    let mut i: usize = 0;
+    while i < after.len()
+        invariant
+            0 <= i <= after@.len(),
+        decreases after@.len() - i,
+    {
+        let ca = &after[i];
+        match find_sync_channel_state(inv, ca.channel_id) {
+            Some(ii) => {
+                let ci = &inv[ii];
+                if ca.max_waited_epoch_step != ci.max_waited_epoch_step || ca.arrived_epoch_step
+                    != ci.arrived_epoch_step || ca.committed_epoch_step != ci.committed_epoch_step
+                    || !ca.cta_coord.structural_eq(&ci.cta_coord) {
+                    return false;
+                }
+            },
+            None => return false,
+        }
+        i = i + 1;
+    }
+    true
 }
 
 fn is_async_src_in_flight(st: &AbstractState, buf_id: u32) -> (res: bool) {
@@ -2120,6 +2374,8 @@ fn emit_global_disjoint(
     is_cp_async: bool,
     is_bulk_store: bool,
     atomic: Option<(AtomicOp, AtomicScope)>,
+    phase_epoch: u32,
+    broadcast_rank_axis: bool,
     gbox: &mut Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
 ) -> (res: Result<(), Violation>)
@@ -2148,6 +2404,9 @@ fn emit_global_disjoint(
                 other_guards: duplicate_guards(guards),
                 is_waw: true,
                 require_distinct_threads: true,
+                require_distinct_ctas: false,
+                broadcast_rank_axis,
+                other_broadcast_rank_axis: broadcast_rank_axis,
                 atomic_same_addr_scope: self_compat,
             },
         );
@@ -2163,7 +2422,8 @@ fn emit_global_disjoint(
     {
         let prev = &gbox[i];
         if prev.buf_id == buf_id && (is_store || prev.is_store) && !(prev.site_id == site_id
-            && prev.is_store == is_store) {
+            && prev.is_store == is_store && prev.phase_epoch == phase_epoch
+            && prev.broadcast_rank_axis == broadcast_rank_axis) {
             if !exprs_structural_eq(&prev.dims, dims) {
                 return Err(
                     Violation {
@@ -2173,8 +2433,9 @@ fn emit_global_disjoint(
                     },
                 );
             }
-            let same_thread = (is_store && prev.is_cp_async && cp_src_active) || (prev.is_bulk_store
-                && bulk_dst_active);
+            let same_phase = prev.phase_epoch == phase_epoch;
+            let same_thread = same_phase && ((is_store && prev.is_cp_async && cp_src_active) || (
+            prev.is_bulk_store && bulk_dst_active));
             let compat = box_atomic_compat_scope(atomic, prev.atomic, box_dims, &prev.box_dims);
             obligations.push(
                 ArithObligation::GlobalAccessDisjoint {
@@ -2192,13 +2453,16 @@ fn emit_global_disjoint(
                     other_guards: duplicate_guards(&prev.guards),
                     is_waw: is_store && prev.is_store,
                     require_distinct_threads: !same_thread,
+                    require_distinct_ctas: !same_phase,
+                    broadcast_rank_axis,
+                    other_broadcast_rank_axis: prev.broadcast_rank_axis,
                     atomic_same_addr_scope: compat,
                 },
             );
         }
         i = i + 1;
     }
-    if !has_global_box(gbox, site_id, buf_id, is_store) {
+    if !has_global_box(gbox, site_id, buf_id, is_store, phase_epoch, broadcast_rank_axis) {
         gbox.push(
             GlobalBoxAccess {
                 site_id,
@@ -2212,6 +2476,8 @@ fn emit_global_disjoint(
                 is_cp_async,
                 is_bulk_store,
                 atomic,
+                phase_epoch,
+                broadcast_rank_axis,
             },
         );
     }
@@ -2625,10 +2891,12 @@ fn shift_inflight_state(st: &AbstractState, b: &LoopBound, is_entry: bool, site_
             pdl_waited: st.pdl_waited,
             terminated: st.terminated,
             divergent_return: st.divergent_return,
+            in_world_uniform_ctx: st.in_world_uniform_ctx,
             in_uniform_ctx: st.in_uniform_ctx,
             in_warpgroup_uniform_ctx: st.in_warpgroup_uniform_ctx,
             in_warp_uniform_ctx: st.in_warp_uniform_ctx,
             in_wg_role_branch: st.in_wg_role_branch,
+            in_warp_parallel_world_lanes: dup_opt_lane_world(&st.in_warp_parallel_world_lanes),
             active_threads: st.active_threads,
             active_wg_mask: st.active_wg_mask,
             wg_reg_action: st.wg_reg_action,
@@ -2656,6 +2924,15 @@ fn shift_inflight_state(st: &AbstractState, b: &LoopBound, is_entry: bool, site_
             phase_writes,
             waited_writes: dup_phase_writes(&st.waited_writes),
             completed_writes: dup_phase_writes(&st.completed_writes),
+            sync_channels: dup_sync_channels(&st.sync_channels),
+            cross_rank_phase: st.cross_rank_phase,
+            cross_rank_entry_synced: st.cross_rank_entry_synced,
+            pending_cross_rank_access: st.pending_cross_rank_access,
+            pending_post_cta_sync: st.pending_post_cta_sync,
+            cta_dirty_since_barsync: st.cta_dirty_since_barsync,
+            in_flight_remote_puts: st.in_flight_remote_puts,
+            dirty_multicast_bufs: vec_u32_dup(&st.dirty_multicast_bufs),
+            dirty_unicast_bufs: vec_u32_dup(&st.dirty_unicast_bufs),
         },
     )
 }
@@ -2667,6 +2944,7 @@ impl AbstractState {
             !res.pdl_waited,
             !res.terminated,
             !res.divergent_return,
+            res.in_world_uniform_ctx,
             res.in_uniform_ctx,
             res.in_warpgroup_uniform_ctx,
             res.in_warp_uniform_ctx,
@@ -2697,10 +2975,12 @@ impl AbstractState {
             pdl_waited: false,
             terminated: false,
             divergent_return: false,
+            in_world_uniform_ctx: true,
             in_uniform_ctx: true,
             in_warpgroup_uniform_ctx: true,
             in_warp_uniform_ctx: true,
             in_wg_role_branch: false,
+            in_warp_parallel_world_lanes: None,
             active_threads: Some(block_threads),
             active_wg_mask,
             wg_reg_action: None,
@@ -2728,6 +3008,15 @@ impl AbstractState {
             phase_writes: Vec::new(),
             waited_writes: Vec::new(),
             completed_writes: Vec::new(),
+            sync_channels: Vec::new(),
+            cross_rank_phase: 0,
+            cross_rank_entry_synced: false,
+            pending_cross_rank_access: false,
+            pending_post_cta_sync: false,
+            cta_dirty_since_barsync: false,
+            in_flight_remote_puts: false,
+            dirty_multicast_bufs: Vec::new(),
+            dirty_unicast_bufs: Vec::new(),
         }
     }
 
@@ -2736,10 +3025,12 @@ impl AbstractState {
             pdl_waited: self.pdl_waited,
             terminated: self.terminated,
             divergent_return: self.divergent_return,
+            in_world_uniform_ctx: self.in_world_uniform_ctx,
             in_uniform_ctx: self.in_uniform_ctx,
             in_warpgroup_uniform_ctx: self.in_warpgroup_uniform_ctx,
             in_warp_uniform_ctx: self.in_warp_uniform_ctx,
             in_wg_role_branch: self.in_wg_role_branch,
+            in_warp_parallel_world_lanes: dup_opt_lane_world(&self.in_warp_parallel_world_lanes),
             active_threads: self.active_threads,
             active_wg_mask: self.active_wg_mask,
             wg_reg_action: self.wg_reg_action,
@@ -2767,6 +3058,15 @@ impl AbstractState {
             phase_writes: dup_phase_writes(&self.phase_writes),
             waited_writes: dup_phase_writes(&self.waited_writes),
             completed_writes: dup_phase_writes(&self.completed_writes),
+            sync_channels: dup_sync_channels(&self.sync_channels),
+            cross_rank_phase: self.cross_rank_phase,
+            cross_rank_entry_synced: self.cross_rank_entry_synced,
+            pending_cross_rank_access: self.pending_cross_rank_access,
+            pending_post_cta_sync: self.pending_post_cta_sync,
+            cta_dirty_since_barsync: self.cta_dirty_since_barsync,
+            in_flight_remote_puts: self.in_flight_remote_puts,
+            dirty_multicast_bufs: vec_u32_dup(&self.dirty_multicast_bufs),
+            dirty_unicast_bufs: vec_u32_dup(&self.dirty_unicast_bufs),
         }
     }
 }
@@ -3120,14 +3420,34 @@ fn join_states_with_cp_must(
         _ => None,
     };
 
+    let in_warp_parallel_world_lanes = match (
+        &a.in_warp_parallel_world_lanes,
+        &b.in_warp_parallel_world_lanes,
+    ) {
+        (Some((va, la)), Some((vb, lb))) if *va == *vb && la.structural_eq(lb) => {
+            Some((*va, la.duplicate()))
+        },
+        _ => None,
+    };
+    let sync_channels = join_sync_channels(&a.sync_channels, &b.sync_channels);
+    let cross_rank_phase = if a.cross_rank_phase >= b.cross_rank_phase {
+        a.cross_rank_phase
+    } else {
+        b.cross_rank_phase
+    };
+    let dirty_multicast_bufs = vec_u32_union(&a.dirty_multicast_bufs, &b.dirty_multicast_bufs);
+    let dirty_unicast_bufs = vec_u32_union(&a.dirty_unicast_bufs, &b.dirty_unicast_bufs);
+
     AbstractState {
         pdl_waited: a.pdl_waited && b.pdl_waited,
         terminated: a.terminated && b.terminated,
         divergent_return: a.divergent_return || b.divergent_return,
+        in_world_uniform_ctx: a.in_world_uniform_ctx && b.in_world_uniform_ctx,
         in_uniform_ctx: a.in_uniform_ctx && b.in_uniform_ctx,
         in_warpgroup_uniform_ctx: a.in_warpgroup_uniform_ctx && b.in_warpgroup_uniform_ctx,
         in_warp_uniform_ctx: a.in_warp_uniform_ctx && b.in_warp_uniform_ctx,
         in_wg_role_branch: a.in_wg_role_branch || b.in_wg_role_branch,
+        in_warp_parallel_world_lanes,
         active_threads,
         active_wg_mask,
         wg_reg_action,
@@ -3155,6 +3475,15 @@ fn join_states_with_cp_must(
         phase_writes,
         waited_writes,
         completed_writes,
+        sync_channels,
+        cross_rank_phase,
+        cross_rank_entry_synced: a.cross_rank_entry_synced && b.cross_rank_entry_synced,
+        pending_cross_rank_access: a.pending_cross_rank_access || b.pending_cross_rank_access,
+        pending_post_cta_sync: a.pending_post_cta_sync || b.pending_post_cta_sync,
+        cta_dirty_since_barsync: a.cta_dirty_since_barsync || b.cta_dirty_since_barsync,
+        in_flight_remote_puts: a.in_flight_remote_puts || b.in_flight_remote_puts,
+        dirty_multicast_bufs,
+        dirty_unicast_bufs,
     }
 }
 
@@ -3209,6 +3538,9 @@ fn bulk_group_leq(after: &BulkGroup, inv: &BulkGroup) -> (res: bool) {
 /// grow, MUST write/proxy guarantees do not shrink, and mbarrier/FIFO states remain balanced).
 fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
     if inv.pdl_waited && !after.pdl_waited {
+        return false;
+    }
+    if inv.in_world_uniform_ctx && !after.in_world_uniform_ctx {
         return false;
     }
     if inv.in_uniform_ctx && !after.in_uniform_ctx {
@@ -3358,11 +3690,22 @@ fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
         }
         rm = rm + 1;
     }
+    if (inv.cross_rank_entry_synced && !after.cross_rank_entry_synced) || (
+    after.pending_cross_rank_access && !inv.pending_cross_rank_access) || (
+    after.pending_post_cta_sync && !inv.pending_post_cta_sync) || (after.cta_dirty_since_barsync
+        && !inv.cta_dirty_since_barsync) || (after.in_flight_remote_puts
+        && !inv.in_flight_remote_puts) || after.cross_rank_phase != inv.cross_rank_phase
+        || !vec_u32_subset(&after.dirty_multicast_bufs, &inv.dirty_multicast_bufs)
+        || !vec_u32_subset(&after.dirty_unicast_bufs, &inv.dirty_unicast_bufs)
+        || !sync_channels_leq(&after.sync_channels, &inv.sync_channels) {
+        return false;
+    }
     true
 }
 
 /// Checks exit invariants: empty `cp.async` open/FIFO queues, drained TMA bulk-store source reads,
-/// and zero pending `mbarrier` tx bytes.
+/// zero pending `mbarrier` tx bytes, and completed cross-rank `.sys` barriers, alias fences,
+/// async remote puts, and monotonic step-epoch commits.
 fn check_exit_balance(st: &AbstractState, site_id: u32) -> (res: Result<(), Violation>)
     ensures
         res is Ok <==> spec_exit_balanced(st),
@@ -3442,6 +3785,74 @@ fn check_exit_balance(st: &AbstractState, site_id: u32) -> (res: Result<(), Viol
             },
         );
     }
+    if st.pending_post_cta_sync {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::CrossRankBarrierMissingPostCtaSync,
+                site_id,
+            },
+        );
+    }
+    if st.in_flight_remote_puts {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::UnflushedAsyncRemoteWrite,
+                site_id,
+            },
+        );
+    }
+    if st.pending_cross_rank_access {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::UnsynchronizedCrossRankAccessOnExit,
+                site_id,
+            },
+        );
+    }
+    if !st.dirty_multicast_bufs.is_empty() {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MissingProxyAliasFence,
+                site_id,
+            },
+        );
+    }
+    let mut c: usize = 0;
+    while c < st.sync_channels.len()
+        invariant
+            0 <= c <= st.sync_channels@.len(),
+            forall|k: int|
+                0 <= k < c ==> (#[trigger] st.sync_channels@[k]).arrived_epoch_step
+                    == st.sync_channels@[k].max_waited_epoch_step
+                    && st.sync_channels@[k].committed_epoch_step
+                    == st.sync_channels@[k].max_waited_epoch_step,
+        decreases st.sync_channels@.len() - c,
+    {
+        let ch = &st.sync_channels[c];
+        if ch.arrived_epoch_step != ch.max_waited_epoch_step {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::CrossRankEpochAlias,
+                    site_id,
+                },
+            );
+        }
+        if ch.committed_epoch_step != ch.max_waited_epoch_step {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MissingOrMismatchedEpochCommit,
+                    site_id,
+                },
+            );
+        }
+        c = c + 1;
+    }
     Ok(())
 }
 
@@ -3501,12 +3912,26 @@ fn check_buffer_contracts(launch: &LaunchContract) -> (res: Result<(), Violation
     Ok(())
 }
 
+fn view_kind_eq(a: BufferViewKind, b: BufferViewKind) -> (res: bool)
+    ensures
+        res == (a == b),
+{
+    matches!(
+        (a, b),
+        (BufferViewKind::DefaultOrLocal, BufferViewKind::DefaultOrLocal)
+            | (BufferViewKind::PeerTable, BufferViewKind::PeerTable)
+            | (BufferViewKind::Multicast, BufferViewKind::Multicast)
+    )
+}
+
 fn check_entry_param_contracts(launch: &LaunchContract) -> (res: Result<(), Violation>)
     requires
         buffer_ids_unique(launch.buffers@),
     ensures
         res is Ok ==> writable_params_pairwise_disjoint(launch),
 {
+    let mut has_peer_view = false;
+    let mut has_multicast_view = false;
     let mut i: usize = 0;
     while i < launch.entry_params.len()
         invariant
@@ -3517,12 +3942,20 @@ fn check_entry_param_contracts(launch: &LaunchContract) -> (res: Result<(), Viol
                     (#[trigger] launch.entry_params@[a]).bound_buf_id,
                     (#[trigger] launch.entry_params@[b]).bound_buf_id,
                 ) {
-                    (Some(b1), Some(b2)) => b1 == b2 ==> forall|bi: int| #[trigger]
+                    (Some(b1), Some(b2)) => (b1 == b2 && launch.entry_params@[a].view_kind
+                        == launch.entry_params@[b].view_kind) ==> forall|bi: int| #[trigger]
                         buffer_at(launch.buffers@, b1, bi) ==> !launch.buffers@[bi].writable,
                     _ => true,
                 },
         decreases launch.entry_params@.len() - i,
     {
+        let vk = launch.entry_params[i].view_kind;
+        if matches!(vk, BufferViewKind::PeerTable) {
+            has_peer_view = true;
+        }
+        if matches!(vk, BufferViewKind::Multicast) {
+            has_multicast_view = true;
+        }
         if let Some(bid) = launch.entry_params[i].bound_buf_id {
             let bi = match find_buffer(&launch.buffers, bid) {
                 Some(idx) => idx,
@@ -3544,15 +3977,16 @@ fn check_entry_param_contracts(launch: &LaunchContract) -> (res: Result<(), Viol
                         i < launch.entry_params@.len(),
                         buffer_ids_unique(launch.buffers@),
                         launch.entry_params@[i as int].bound_buf_id == Some(bid),
+                        launch.entry_params@[i as int].view_kind == vk,
                         buffer_at(launch.buffers@, bid, bi as int),
                         launch.buffers@[bi as int].writable,
                         forall|a: int|
-                            0 <= a < j ==> (#[trigger] launch.entry_params@[a]).bound_buf_id
-                                != Some(bid),
+                            0 <= a < j ==> !((#[trigger] launch.entry_params@[a]).bound_buf_id
+                                == Some(bid) && launch.entry_params@[a].view_kind == vk),
                     decreases i - j,
                 {
                     if let Some(prev_bid) = launch.entry_params[j].bound_buf_id {
-                        if prev_bid == bid {
+                        if prev_bid == bid && view_kind_eq(launch.entry_params[j].view_kind, vk) {
                             return Err(
                                 Violation {
                                     domain: CheckDomain::Contract,
@@ -3584,6 +4018,55 @@ fn check_entry_param_contracts(launch: &LaunchContract) -> (res: Result<(), Viol
             }
         }
         i = i + 1;
+    }
+    if launch.sync_channels.len() > 1 {
+        return Err(
+            Violation {
+                domain: CheckDomain::Contract,
+                kind: ViolationKind::UnknownBufferParam,
+                site_id: 0,
+            },
+        );
+    }
+    let mut c: usize = 0;
+    while c < launch.sync_channels.len()
+        invariant
+            0 <= c <= launch.sync_channels@.len(),
+        decreases launch.sync_channels@.len() - c,
+    {
+        if launch.sync_channels[c].max_ctas == 0 {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::IncompatibleGlobalView,
+                    site_id: 0,
+                },
+            );
+        }
+        if launch.sync_channels[c].uses_multicast {
+            has_multicast_view = true;
+            if !launch.target_sm.supports_multimem() {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::MultimemRequiresSm90a,
+                        site_id: 0,
+                    },
+                );
+            }
+        } else {
+            has_peer_view = true;
+        }
+        c = c + 1;
+    }
+    if has_peer_view && has_multicast_view {
+        return Err(
+            Violation {
+                domain: CheckDomain::Contract,
+                kind: ViolationKind::MixedPeerAndMulticastViews,
+                site_id: 0,
+            },
+        );
     }
     Ok(())
 }
@@ -4407,14 +4890,18 @@ fn check_global_access_inst(
     slot_expr: &Option<LinearExpr>,
     is_cp_async: bool,
     is_bulk_store: bool,
+    is_multimem_reduce: bool,
+    store_mode: GlobalStoreMode,
+    is_cross_rank: bool,
     launch: &LaunchContract,
     guards: &Vec<LinearCmp>,
-    st: &AbstractState,
+    st: &mut AbstractState,
     gbox: &mut Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
 ) -> (res: Result<(), Violation>)
     ensures
-        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+        res is Ok ==> (final(st).mbs@ == old(st).mbs@ && old(obligations)@.len()
+            <= final(obligations)@.len() && (forall|oi: int|
             0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
                 obligations,
             )@[oi]) && spec_global_access_payload(
@@ -4431,6 +4918,64 @@ fn check_global_access_inst(
             final(obligations)@,
         )),
 {
+    if st.pending_post_cta_sync {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::CrossRankBarrierMissingPostCtaSync,
+                site_id,
+            },
+        );
+    }
+    let uses_multimem = is_multimem_reduce || matches!(store_mode, GlobalStoreMode::Multicast);
+    if uses_multimem {
+        if !launch.target_sm.supports_multimem() {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::MultimemRequiresSm90a,
+                    site_id,
+                },
+            );
+        }
+        if !buffer_has_multicast_view(launch, buf_id) {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::MultimemRequiresMulticastView,
+                    site_id,
+                },
+            );
+        }
+        if vec_u32_has(&st.dirty_unicast_bufs, buf_id) {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MissingProxyAliasFence,
+                    site_id,
+                },
+            );
+        }
+    } else if vec_u32_has(&st.dirty_multicast_bufs, buf_id) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MissingProxyAliasFence,
+                site_id,
+            },
+        );
+    }
+    let cross_rank_op = is_cross_rank || uses_multimem
+        || matches!(store_mode, GlobalStoreMode::AsyncRemotePut);
+    if cross_rank_op && launch.world_size.is_some() && !st.cross_rank_entry_synced {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::UnsynchronizedCrossRankAccessOnEntry,
+                site_id,
+            },
+        );
+    }
     if matches!(cache_hint, CacheHint::L2EvictFirst) && launch.cuda_minor_version < 4 {
         return Err(
             Violation {
@@ -4545,9 +5090,30 @@ fn check_global_access_inst(
             is_cp_async,
             is_bulk_store,
             atomic,
+            st.cross_rank_phase,
+            uses_multimem,
             gbox,
             obligations,
         )?;
+    }
+    st.cta_dirty_since_barsync = true;
+    if cross_rank_op && launch.world_size.is_some() {
+        st.pending_cross_rank_access = true;
+    }
+    if is_store {
+        match store_mode {
+            GlobalStoreMode::Multicast => {
+                vec_u32_push_unique(&mut st.dirty_multicast_bufs, buf_id);
+            },
+            GlobalStoreMode::AsyncRemotePut => {
+                st.in_flight_remote_puts = true;
+            },
+            GlobalStoreMode::Unicast => {
+                if buffer_has_multicast_view(launch, buf_id) {
+                    vec_u32_push_unique(&mut st.dirty_unicast_bufs, buf_id);
+                }
+            },
+        }
     }
     Ok(())
 }
@@ -5408,7 +5974,8 @@ fn check_cp_async_inst(
     obligations: &mut Vec<ArithObligation>,
 ) -> (res: Result<(), Violation>)
     ensures
-        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+        res is Ok ==> (final(st).mbs@ == old(st).mbs@ && old(obligations)@.len()
+            <= final(obligations)@.len() && (forall|oi: int|
             0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
                 obligations,
             )@[oi]) && spec_global_access_payload(
@@ -5501,6 +6068,9 @@ fn check_cp_async_inst(
         None,
         &None,
         true,
+        false,
+        false,
+        GlobalStoreMode::Unicast,
         false,
         launch,
         &src_guards,
@@ -5746,6 +6316,9 @@ fn check_tma_load_inst(
                 &None,
                 true,
                 false,
+                false,
+                GlobalStoreMode::Unicast,
+                false,
                 launch,
                 guards,
                 st,
@@ -5841,6 +6414,8 @@ fn check_tma_load_inst(
                     true,
                     false,
                     None,
+                    st.cross_rank_phase,
+                    false,
                     gbox,
                     obligations,
                 )?;
@@ -6134,6 +6709,9 @@ fn check_tma_store_inst(
                 &None,
                 false,
                 true,
+                false,
+                GlobalStoreMode::Unicast,
+                false,
                 launch,
                 guards,
                 st,
@@ -6229,6 +6807,8 @@ fn check_tma_store_inst(
                 false,
                 true,
                 None,
+                st.cross_rank_phase,
+                false,
                 gbox,
                 obligations,
             )?;
@@ -7463,6 +8043,500 @@ fn check_barrier_inst(site_id: u32, is_cluster_wait: bool, st: &mut AbstractStat
     promote_waited_on_barrier(&mut st.completed_writes, &st.waited_writes);
     st.waited_writes.clear();
     st.wgmma_fenced = false;
+    st.pending_post_cta_sync = false;
+    st.cta_dirty_since_barsync = false;
+    Ok(())
+}
+
+fn check_cross_rank_arrive_inst(
+    site_id: u32,
+    channel_id: u32,
+    kind: CrossRankSyncKind,
+    cta_coord: &LinearExpr,
+    scope: AtomicScope,
+    is_release: bool,
+    epoch_step: u32,
+    active_lanes: &Option<LinearExpr>,
+    lane_var_id: Option<u32>,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &mut AbstractState,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi])),
+{
+    let ci = match find_sync_channel_contract(&launch.sync_channels, channel_id) {
+        Some(idx) => idx,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownBufferParam,
+                    site_id,
+                },
+            );
+        },
+    };
+    let ch_decl = launch.sync_channels[ci];
+    if st.in_flight_remote_puts {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::UnflushedAsyncRemoteWrite,
+                site_id,
+            },
+        );
+    }
+    if launch.block_threads > 1 && st.cta_dirty_since_barsync {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::CrossRankBarrierMissingPreCtaSync,
+                site_id,
+            },
+        );
+    }
+    if !matches!(scope, AtomicScope::Sys) || !is_release {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::CrossRankSyncRequiresSysReleaseAcquire,
+                site_id,
+            },
+        );
+    }
+    if !st.in_world_uniform_ctx {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::CrossRankBarrierDivergence,
+                site_id,
+            },
+        );
+    }
+    let lanes_match_world = match (
+        &launch.world_size,
+        &st.in_warp_parallel_world_lanes,
+        active_lanes,
+        lane_var_id,
+    ) {
+        (Some(ws), Some((ctx_vid, ctx_l)), Some(al), Some(inst_vid)) => {
+            *ctx_vid == inst_vid && ws.structural_eq(ctx_l) && ws.structural_eq(al)
+        },
+        _ => false,
+    };
+    match kind {
+        CrossRankSyncKind::WarpParallelMailbox => {
+            if !lanes_match_world || ch_decl.uses_multicast {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::CrossRankBarrierDivergence,
+                        site_id,
+                    },
+                );
+            }
+        },
+        CrossRankSyncKind::ElectedMulticastCounter => {
+            if !launch.target_sm.supports_multimem() {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::MultimemRequiresSm90a,
+                        site_id,
+                    },
+                );
+            }
+            if !st.in_elect_one || !ch_decl.uses_multicast {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::CrossRankBarrierDivergence,
+                        site_id,
+                    },
+                );
+            }
+        },
+    }
+    let ch_buf_id: u32 = SYNC_CHANNEL_BUF_ID_TAG | channel_id;
+    // Emit `0 <= cta_coord < max_ctas` bounds proof for the sync channel arrays.
+    let mut dims_1d: Vec<LinearExpr> = Vec::new();
+    dims_1d.push(LinearExpr::constant(ch_decl.max_ctas as i64));
+    let mut coords_1d: Vec<LinearExpr> = Vec::new();
+    coords_1d.push(cta_coord.duplicate());
+    let (box_dims, elem_strides) = build_slice_box(1, 1);
+    obligations.push(
+        ArithObligation::GlobalInBounds {
+            site_id,
+            buf_id: ch_buf_id,
+            dims: dims_1d,
+            coords: coords_1d,
+            box_dims,
+            elem_strides,
+            guards: duplicate_guards(guards),
+        },
+    );
+    match find_sync_channel_state(&st.sync_channels, channel_id) {
+        Some(si) => {
+            let prev = st.sync_channels[si].duplicate();
+            if !cta_coord.structural_eq(&prev.cta_coord) {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::CrossRankBarrierDivergence,
+                        site_id,
+                    },
+                );
+            }
+            if epoch_step <= prev.max_waited_epoch_step || prev.arrived_epoch_step
+                != prev.max_waited_epoch_step {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::CrossRankEpochAlias,
+                        site_id,
+                    },
+                );
+            }
+            st.sync_channels.set(
+                si,
+                SyncChannelState {
+                    channel_id,
+                    cta_coord: prev.cta_coord,
+                    max_waited_epoch_step: prev.max_waited_epoch_step,
+                    arrived_epoch_step: epoch_step,
+                    committed_epoch_step: prev.committed_epoch_step,
+                    arrived_kind: kind,
+                    arrived_scope: scope,
+                    arrived_is_release: is_release,
+                    arrived_lanes_match_world: lanes_match_world,
+                    arrived_in_elect_one: st.in_elect_one,
+                    arrived_lane_var_id: lane_var_id,
+                },
+            );
+        },
+        None => {
+            if epoch_step == 0 {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::CrossRankEpochAlias,
+                        site_id,
+                    },
+                );
+            }
+            // Prove CTA-injectivity `(ctaid != ctaid_g2) ==> cta_coord != cta_coord_g2` so
+            // distinct CTAs on a rank can never collide on the same sync channel slot.
+
+            let mut disj_dims: Vec<LinearExpr> = Vec::new();
+            disj_dims.push(LinearExpr::constant(ch_decl.max_ctas as i64));
+            let mut disj_c1: Vec<LinearExpr> = Vec::new();
+            disj_c1.push(cta_coord.duplicate());
+            let mut disj_c2: Vec<LinearExpr> = Vec::new();
+            disj_c2.push(cta_coord.duplicate());
+            let (disj_b1, disj_s1) = build_slice_box(1, 1);
+            let (disj_b2, disj_s2) = build_slice_box(1, 1);
+            obligations.push(
+                ArithObligation::GlobalAccessDisjoint {
+                    site_id,
+                    buf_id: ch_buf_id,
+                    dims: disj_dims,
+                    coords: disj_c1,
+                    box_dims: disj_b1,
+                    elem_strides: disj_s1,
+                    guards: duplicate_guards(guards),
+                    other_site_id: site_id,
+                    other_coords: disj_c2,
+                    other_box_dims: disj_b2,
+                    other_elem_strides: disj_s2,
+                    other_guards: duplicate_guards(guards),
+                    is_waw: true,
+                    require_distinct_threads: false,
+                    require_distinct_ctas: true,
+                    broadcast_rank_axis: false,
+                    other_broadcast_rank_axis: false,
+                    atomic_same_addr_scope: None,
+                },
+            );
+            st.sync_channels.push(
+                SyncChannelState {
+                    channel_id,
+                    cta_coord: cta_coord.duplicate(),
+                    max_waited_epoch_step: 0,
+                    arrived_epoch_step: epoch_step,
+                    committed_epoch_step: 0,
+                    arrived_kind: kind,
+                    arrived_scope: scope,
+                    arrived_is_release: is_release,
+                    arrived_lanes_match_world: lanes_match_world,
+                    arrived_in_elect_one: st.in_elect_one,
+                    arrived_lane_var_id: lane_var_id,
+                },
+            );
+        },
+    }
+    Ok(())
+}
+
+fn check_cross_rank_wait_inst(
+    site_id: u32,
+    channel_id: u32,
+    kind: CrossRankSyncKind,
+    cta_coord: &LinearExpr,
+    scope: AtomicScope,
+    is_acquire: bool,
+    epoch_step: u32,
+    active_lanes: &Option<LinearExpr>,
+    lane_var_id: Option<u32>,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &mut AbstractState,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi])),
+{
+    let ci = match find_sync_channel_contract(&launch.sync_channels, channel_id) {
+        Some(idx) => idx,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownBufferParam,
+                    site_id,
+                },
+            );
+        },
+    };
+    let ch_decl = launch.sync_channels[ci];
+    if !matches!(scope, AtomicScope::Sys) || !is_acquire {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::CrossRankSyncRequiresSysReleaseAcquire,
+                site_id,
+            },
+        );
+    }
+    if !st.in_world_uniform_ctx {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::CrossRankBarrierDivergence,
+                site_id,
+            },
+        );
+    }
+    let si = match find_sync_channel_state(&st.sync_channels, channel_id) {
+        Some(idx) => idx,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::CrossRankEpochAlias,
+                    site_id,
+                },
+            );
+        },
+    };
+    let prev = st.sync_channels[si].duplicate();
+    if !cta_coord.structural_eq(&prev.cta_coord) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::CrossRankBarrierDivergence,
+                site_id,
+            },
+        );
+    }
+    let lanes_match_world = match (
+        &launch.world_size,
+        &st.in_warp_parallel_world_lanes,
+        active_lanes,
+        lane_var_id,
+    ) {
+        (Some(ws), Some((ctx_vid, ctx_l)), Some(al), Some(inst_vid)) => {
+            *ctx_vid == inst_vid && prev.arrived_lane_var_id == Some(inst_vid) && ws.structural_eq(
+                ctx_l,
+            ) && ws.structural_eq(al)
+        },
+        _ => false,
+    };
+    let ep = CrossRankBarrierEpoch {
+        kind,
+        target_sm: launch.target_sm,
+        world_uniform: st.in_world_uniform_ctx,
+        scope: prev.arrived_scope.min_scope(scope),
+        is_release: prev.arrived_is_release,
+        is_acquire,
+        prev_epoch_step: prev.max_waited_epoch_step,
+        arrived_step: prev.arrived_epoch_step,
+        waited_step: epoch_step,
+        lanes_match_world: prev.arrived_lanes_match_world && lanes_match_world,
+        in_elect_one: prev.arrived_in_elect_one && st.in_elect_one,
+        uses_multicast_channel: ch_decl.uses_multicast,
+    };
+    let kind_matches =
+        matches!(
+        (prev.arrived_kind, kind),
+        (CrossRankSyncKind::WarpParallelMailbox, CrossRankSyncKind::WarpParallelMailbox)
+            | (
+                CrossRankSyncKind::ElectedMulticastCounter,
+                CrossRankSyncKind::ElectedMulticastCounter,
+            )
+    );
+    if !kind_matches || !check_cross_rank_barrier_progress(&ep) {
+        let viol_kind = if epoch_step <= prev.max_waited_epoch_step || prev.arrived_epoch_step
+            != epoch_step {
+            ViolationKind::CrossRankEpochAlias
+        } else {
+            ViolationKind::CrossRankBarrierDivergence
+        };
+        return Err(Violation { domain: CheckDomain::Sync, kind: viol_kind, site_id });
+    }
+    let ch_buf_id: u32 = SYNC_CHANNEL_BUF_ID_TAG | channel_id;
+    let mut dims_1d: Vec<LinearExpr> = Vec::new();
+    dims_1d.push(LinearExpr::constant(ch_decl.max_ctas as i64));
+    let mut coords_1d: Vec<LinearExpr> = Vec::new();
+    coords_1d.push(cta_coord.duplicate());
+    let (box_dims, elem_strides) = build_slice_box(1, 1);
+    obligations.push(
+        ArithObligation::GlobalInBounds {
+            site_id,
+            buf_id: ch_buf_id,
+            dims: dims_1d,
+            coords: coords_1d,
+            box_dims,
+            elem_strides,
+            guards: duplicate_guards(guards),
+        },
+    );
+    if matches!(kind, CrossRankSyncKind::WarpParallelMailbox) {
+        if let (Some(ws), Some(lane_vid)) = (&launch.world_size, lane_var_id) {
+            let mut w_dims: Vec<LinearExpr> = Vec::new();
+            w_dims.push(ws.duplicate());
+            let mut l_coords: Vec<LinearExpr> = Vec::new();
+            l_coords.push(LinearExpr::single_var(lane_vid, VarScope::ThreadLocal));
+            let (lb, ls) = build_slice_box(1, 1);
+            obligations.push(
+                ArithObligation::GlobalInBounds {
+                    site_id,
+                    buf_id: ch_buf_id,
+                    dims: w_dims,
+                    coords: l_coords,
+                    box_dims: lb,
+                    elem_strides: ls,
+                    guards: duplicate_guards(guards),
+                },
+            );
+        }
+    }
+    st.sync_channels.set(si, SyncChannelState { max_waited_epoch_step: epoch_step, ..prev });
+    st.cross_rank_entry_synced = true;
+    st.pending_cross_rank_access = false;
+    if launch.block_threads > 1 {
+        st.pending_post_cta_sync = true;
+    }
+    if st.cross_rank_phase < u32::MAX {
+        st.cross_rank_phase = st.cross_rank_phase + 1;
+    }
+    Ok(())
+}
+
+fn check_step_epoch_commit_inst(
+    site_id: u32,
+    channel_id: u32,
+    cta_coord: &LinearExpr,
+    epoch_step: u32,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &mut AbstractState,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi])),
+{
+    let ci = match find_sync_channel_contract(&launch.sync_channels, channel_id) {
+        Some(idx) => idx,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownBufferParam,
+                    site_id,
+                },
+            );
+        },
+    };
+    let ch_decl = launch.sync_channels[ci];
+    if !st.in_world_uniform_ctx || (!st.in_elect_one && !st.in_uniform_ctx) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::CrossRankBarrierDivergence,
+                site_id,
+            },
+        );
+    }
+    let si = match find_sync_channel_state(&st.sync_channels, channel_id) {
+        Some(idx) => idx,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MissingOrMismatchedEpochCommit,
+                    site_id,
+                },
+            );
+        },
+    };
+    let prev = st.sync_channels[si].duplicate();
+    if !cta_coord.structural_eq(&prev.cta_coord) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::CrossRankBarrierDivergence,
+                site_id,
+            },
+        );
+    }
+    if epoch_step == 0 || epoch_step != prev.max_waited_epoch_step {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MissingOrMismatchedEpochCommit,
+                site_id,
+            },
+        );
+    }
+    let ch_buf_id: u32 = SYNC_CHANNEL_BUF_ID_TAG | channel_id;
+    let mut dims_1d: Vec<LinearExpr> = Vec::new();
+    dims_1d.push(LinearExpr::constant(ch_decl.max_ctas as i64));
+    let mut coords_1d: Vec<LinearExpr> = Vec::new();
+    coords_1d.push(cta_coord.duplicate());
+    let (box_dims, elem_strides) = build_slice_box(1, 1);
+    obligations.push(
+        ArithObligation::GlobalInBounds {
+            site_id,
+            buf_id: ch_buf_id,
+            dims: dims_1d,
+            coords: coords_1d,
+            box_dims,
+            elem_strides,
+            guards: duplicate_guards(guards),
+        },
+    );
+    st.sync_channels.set(si, SyncChannelState { committed_epoch_step: epoch_step, ..prev });
     Ok(())
 }
 
@@ -7568,7 +8642,15 @@ fn check_memory_transfer_inst(
         )),
 {
     match inst {
-        CoreInst::GlobalLoad { buf_id, coords, width_elems, addr_width, cache_hint } => {
+        CoreInst::GlobalLoad {
+            buf_id,
+            coords,
+            width_elems,
+            addr_width,
+            cache_hint,
+            is_multimem_reduce,
+            is_cross_rank,
+        } => {
             check_global_access_inst(
                 site_id,
                 *buf_id,
@@ -7581,6 +8663,9 @@ fn check_memory_transfer_inst(
                 &None,
                 false,
                 false,
+                *is_multimem_reduce,
+                GlobalStoreMode::Unicast,
+                *is_cross_rank,
                 launch,
                 guards,
                 st,
@@ -7589,7 +8674,16 @@ fn check_memory_transfer_inst(
             )?;
             st.wgmma_fenced = false;
         },
-        CoreInst::GlobalStore { buf_id, coords, width_elems, addr_width, atomic, slot_expr } => {
+        CoreInst::GlobalStore {
+            buf_id,
+            coords,
+            width_elems,
+            addr_width,
+            atomic,
+            slot_expr,
+            store_mode,
+            is_cross_rank,
+        } => {
             check_global_access_inst(
                 site_id,
                 *buf_id,
@@ -7602,6 +8696,9 @@ fn check_memory_transfer_inst(
                 slot_expr,
                 false,
                 false,
+                false,
+                *store_mode,
+                *is_cross_rank,
                 launch,
                 guards,
                 st,
@@ -7906,6 +9003,133 @@ fn check_sync_compute_inst(
             } else if st.in_elect_one {
                 mark_completed_proxy_ready(&mut st.completed_writes);
             }
+        },
+        CoreInst::FenceProxyAlias => {
+            if !st.in_uniform_ctx {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::CrossRankBarrierDivergence,
+                        site_id,
+                    },
+                );
+            }
+            if st.pending_post_cta_sync {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::CrossRankBarrierMissingPostCtaSync,
+                        site_id,
+                    },
+                );
+            }
+            if launch.block_threads > 1 && st.cta_dirty_since_barsync {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::CrossRankBarrierMissingPreCtaSync,
+                        site_id,
+                    },
+                );
+            }
+            st.dirty_unicast_bufs.clear();
+            if !st.pending_cross_rank_access {
+                st.dirty_multicast_bufs.clear();
+            }
+        },
+        CoreInst::RemotePutWait => {
+            if !st.in_world_uniform_ctx {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::CrossRankBarrierDivergence,
+                        site_id,
+                    },
+                );
+            }
+            st.in_flight_remote_puts = false;
+        },
+        CoreInst::AuxTableLoad { table_id, index, len } => {
+            let mut dims_1d: Vec<LinearExpr> = Vec::new();
+            dims_1d.push(len.duplicate());
+            let mut coords_1d: Vec<LinearExpr> = Vec::new();
+            coords_1d.push(index.duplicate());
+            let (box_dims, elem_strides) = build_slice_box(1, 1);
+            obligations.push(
+                ArithObligation::GlobalInBounds {
+                    site_id,
+                    buf_id: *table_id,
+                    dims: dims_1d,
+                    coords: coords_1d,
+                    box_dims,
+                    elem_strides,
+                    guards: duplicate_guards(guards),
+                },
+            );
+        },
+        CoreInst::CrossRankArrive {
+            channel_id,
+            sync_kind,
+            cta_coord,
+            scope,
+            is_release,
+            epoch_step,
+            active_lanes,
+            lane_var_id,
+        } => {
+            check_cross_rank_arrive_inst(
+                site_id,
+                *channel_id,
+                *sync_kind,
+                cta_coord,
+                *scope,
+                *is_release,
+                *epoch_step,
+                active_lanes,
+                *lane_var_id,
+                launch,
+                guards,
+                st,
+                obligations,
+            )?;
+        },
+        CoreInst::CrossRankWait {
+            channel_id,
+            sync_kind,
+            cta_coord,
+            scope,
+            is_acquire,
+            epoch_step,
+            active_lanes,
+            lane_var_id,
+        } => {
+            check_cross_rank_wait_inst(
+                site_id,
+                *channel_id,
+                *sync_kind,
+                cta_coord,
+                *scope,
+                *is_acquire,
+                *epoch_step,
+                active_lanes,
+                *lane_var_id,
+                launch,
+                guards,
+                st,
+                obligations,
+            )?;
+        },
+        CoreInst::StepEpochCommit { channel_id, cta_coord, epoch_step } => {
+            check_step_epoch_commit_inst(
+                site_id,
+                *channel_id,
+                cta_coord,
+                *epoch_step,
+                launch,
+                guards,
+                st,
+                obligations,
+            )?;
         },
         CoreInst::BarSync => {
             check_barrier_inst(site_id, false, st)?;
@@ -8320,6 +9544,10 @@ fn make_wg_branch_states(
 ) -> (res: (AbstractState, AbstractState)) {
     let mut then_st = base_st.duplicate();
     let mut else_st = base_st.duplicate();
+    then_st.in_world_uniform_ctx = false;
+    else_st.in_world_uniform_ctx = false;
+    then_st.in_warp_parallel_world_lanes = None;
+    else_st.in_warp_parallel_world_lanes = None;
     then_st.in_uniform_ctx = false;
     else_st.in_uniform_ctx = false;
     then_st.in_divergent_if = true;
@@ -8337,6 +9565,33 @@ fn make_wg_branch_states(
     then_st.active_wg_mask = then_wg_mask;
     else_st.active_wg_mask = else_wg_mask;
     (then_st, else_st)
+}
+
+/// Detects the canonical SPMD warp-parallel lane guard `0 <= tid < W` (`else_body` empty,
+/// `residual_scope == WorldUniform`, `when_true == [tid < W]`) used by `WarpParallelMailbox`
+/// cross-rank barriers across `W` NVLink peers.
+fn detect_warp_parallel_world_lanes(cond: &BranchCond, launch: &LaunchContract) -> (res: Option<
+    (u32, LinearExpr),
+>) {
+    let ws = match &launch.world_size {
+        Some(w) => w,
+        None => return None,
+    };
+    if !matches!(cond.residual_scope, VarScope::WorldUniform) || cond.when_true.len() != 1 {
+        return None;
+    }
+    let cmp = &cond.when_true[0];
+    if !matches!(cmp.op, CmpOp::Lt) || cmp.lhs.constant != 0 || cmp.lhs.terms.len() != 1 {
+        return None;
+    }
+    let t = cmp.lhs.terms[0];
+    if t.coeff != 1 || !matches!(t.scope, VarScope::ThreadLocal) {
+        return None;
+    }
+    if !cmp.rhs.is_world_uniform() || !cmp.rhs.structural_eq(ws) {
+        return None;
+    }
+    Some((t.var_id, ws.duplicate()))
 }
 
 fn collect_newly_published_mbs(seed: &Vec<MbarrierState>, after: &Vec<MbarrierState>) -> (res: Vec<
@@ -8816,6 +10071,10 @@ fn check_top_wg_partition_if(
         Some(mut joined) => {
             let final_div_ret = any_div_ret || any_terminated;
             joined.divergent_return = final_div_ret;
+            joined.in_world_uniform_ctx = base_st.in_world_uniform_ctx && !final_div_ret;
+            joined.in_warp_parallel_world_lanes = dup_opt_lane_world(
+                &base_st.in_warp_parallel_world_lanes,
+            );
             joined.in_uniform_ctx = base_st.in_uniform_ctx && !final_div_ret;
             joined.in_warpgroup_uniform_ctx = base_st.in_warpgroup_uniform_ctx && !final_div_ret;
             joined.in_warp_uniform_ctx = base_st.in_warp_uniform_ctx && !final_div_ret;
@@ -8927,10 +10186,12 @@ fn check_stmt(
                 pdl_waited: st.pdl_waited,
                 terminated: false,
                 divergent_return: st.divergent_return,
+                in_world_uniform_ctx: st.in_world_uniform_ctx && st.in_uniform_ctx,
                 in_uniform_ctx: false,
                 in_warpgroup_uniform_ctx: false,
                 in_warp_uniform_ctx: false,
                 in_wg_role_branch: st.in_wg_role_branch,
+                in_warp_parallel_world_lanes: None,
                 active_threads: Some(1u32),
                 active_wg_mask: None,
                 wg_reg_action: st.wg_reg_action,
@@ -8958,6 +10219,15 @@ fn check_stmt(
                 phase_writes: dup_phase_writes(&st.phase_writes),
                 waited_writes: dup_phase_writes(&st.waited_writes),
                 completed_writes: dup_phase_writes(&st.completed_writes),
+                sync_channels: dup_sync_channels(&st.sync_channels),
+                cross_rank_phase: st.cross_rank_phase,
+                cross_rank_entry_synced: st.cross_rank_entry_synced,
+                pending_cross_rank_access: st.pending_cross_rank_access,
+                pending_post_cta_sync: st.pending_post_cta_sync,
+                cta_dirty_since_barsync: st.cta_dirty_since_barsync,
+                in_flight_remote_puts: st.in_flight_remote_puts,
+                dirty_multicast_bufs: vec_u32_dup(&st.dirty_multicast_bufs),
+                dirty_unicast_bufs: vec_u32_dup(&st.dirty_unicast_bufs),
             };
             check_block(
                 body,
@@ -9010,6 +10280,15 @@ fn check_stmt(
             st.unbarriered_waits = inner_st.unbarriered_waits;
             st.phase_writes = inner_st.phase_writes;
             st.wgmma_fenced = inner_st.wgmma_fenced;
+            st.sync_channels = inner_st.sync_channels;
+            st.cross_rank_phase = inner_st.cross_rank_phase;
+            st.cross_rank_entry_synced = inner_st.cross_rank_entry_synced;
+            st.pending_cross_rank_access = inner_st.pending_cross_rank_access;
+            st.pending_post_cta_sync = inner_st.pending_post_cta_sync;
+            st.cta_dirty_since_barsync = inner_st.cta_dirty_since_barsync;
+            st.in_flight_remote_puts = inner_st.in_flight_remote_puts;
+            st.dirty_multicast_bufs = inner_st.dirty_multicast_bufs;
+            st.dirty_unicast_bufs = inner_st.dirty_unicast_bufs;
             merge_phase_writes(&mut st.waited_writes, &inner_st.waited_writes);
             Ok(())
         },
@@ -9023,6 +10302,7 @@ fn check_stmt(
                     },
                 );
             }
+            let cond_world_uniform = cond.is_world_uniform();
             let cond_uniform = cond.is_cta_uniform();
             let cond_wg_uniform = cond.is_warpgroup_uniform();
             let cond_warp_uniform = cond.is_warp_uniform();
@@ -9042,6 +10322,12 @@ fn check_stmt(
                 );
             }
             let base_st = st.duplicate();
+            let warp_parallel_lanes = if base_st.in_uniform_ctx && base_st.in_world_uniform_ctx
+                && else_body.is_empty() {
+                detect_warp_parallel_world_lanes(cond, launch)
+            } else {
+                None
+            };
 
             let mut then_guards = duplicate_guards(guards);
             append_guards(&mut then_guards, &cond.when_true);
@@ -9050,6 +10336,17 @@ fn check_stmt(
 
             let mut then_st = st.duplicate();
             let mut else_st = st.duplicate();
+            if !cond_world_uniform {
+                if let Some((lane_vid, lanes)) = &warp_parallel_lanes {
+                    then_st.in_world_uniform_ctx = true;
+                    then_st.in_warp_parallel_world_lanes = Some((*lane_vid, lanes.duplicate()));
+                } else {
+                    then_st.in_world_uniform_ctx = false;
+                    then_st.in_warp_parallel_world_lanes = None;
+                }
+                else_st.in_world_uniform_ctx = false;
+                else_st.in_warp_parallel_world_lanes = None;
+            }
             if !cond_uniform {
                 then_st.in_uniform_ctx = false;
                 else_st.in_uniform_ctx = false;
@@ -9127,6 +10424,9 @@ fn check_stmt(
                 };
                 *st = else_st;
                 st.divergent_return = any_div_ret;
+                st.in_world_uniform_ctx = base_st.in_world_uniform_ctx && cond_world_uniform
+                    && !any_div_ret;
+                st.in_warp_parallel_world_lanes = None;
                 st.in_uniform_ctx = base_st.in_uniform_ctx && cond_uniform && !any_div_ret;
                 st.in_warpgroup_uniform_ctx = base_st.in_warpgroup_uniform_ctx && cond_wg_uniform;
                 st.in_warp_uniform_ctx = base_st.in_warp_uniform_ctx && cond_warp_uniform;
@@ -9144,6 +10444,9 @@ fn check_stmt(
                 };
                 *st = then_st;
                 st.divergent_return = any_div_ret;
+                st.in_world_uniform_ctx = base_st.in_world_uniform_ctx && cond_world_uniform
+                    && !any_div_ret;
+                st.in_warp_parallel_world_lanes = None;
                 st.in_uniform_ctx = base_st.in_uniform_ctx && cond_uniform && !any_div_ret;
                 st.in_warpgroup_uniform_ctx = base_st.in_warpgroup_uniform_ctx && cond_wg_uniform;
                 st.in_warp_uniform_ctx = base_st.in_warp_uniform_ctx && cond_warp_uniform;
@@ -9154,6 +10457,21 @@ fn check_stmt(
             } else {
                 let merge_linear = cond.is_exact_single_linear();
                 let mut joined = join_states(&then_st, &else_st, merge_linear);
+                if warp_parallel_lanes.is_some() && else_body.is_empty() && !then_st.terminated {
+                    joined.sync_channels = dup_sync_channels(&then_st.sync_channels);
+                    joined.cross_rank_phase = then_st.cross_rank_phase;
+                    joined.cross_rank_entry_synced = then_st.cross_rank_entry_synced;
+                    joined.pending_cross_rank_access = then_st.pending_cross_rank_access;
+                    joined.pending_post_cta_sync = then_st.pending_post_cta_sync;
+                    joined.in_flight_remote_puts = then_st.in_flight_remote_puts;
+                    joined.dirty_multicast_bufs = vec_u32_dup(&then_st.dirty_multicast_bufs);
+                    joined.dirty_unicast_bufs = vec_u32_dup(&then_st.dirty_unicast_bufs);
+                }
+                joined.in_world_uniform_ctx = base_st.in_world_uniform_ctx
+                    && !joined.divergent_return;
+                joined.in_warp_parallel_world_lanes = dup_opt_lane_world(
+                    &base_st.in_warp_parallel_world_lanes,
+                );
                 joined.in_uniform_ctx = base_st.in_uniform_ctx && !joined.divergent_return;
                 joined.in_warpgroup_uniform_ctx = base_st.in_warpgroup_uniform_ctx
                     && !joined.divergent_return;
@@ -9193,6 +10511,11 @@ fn check_stmt(
                 );
             }
             check_loop_termination(*site_id, *loop_kind, bound, guards, obligations)?;
+            let cond_world_uniform = cond.is_world_uniform() && match bound {
+                Some(b) => matches!(b.iv_scope, VarScope::WorldUniform)
+                    && b.bound.is_world_uniform() && b.init.is_world_uniform(),
+                None => false,
+            };
             let cond_uniform = cond.is_cta_uniform();
             let cond_wg_uniform = cond.is_warpgroup_uniform();
             let cond_warp_uniform = cond.is_warp_uniform();
@@ -9243,6 +10566,10 @@ fn check_stmt(
                 st_disc.wg_loop_rel_rev_mbs = Vec::new();
                 let keep_wg_act = cond_uniform || (cond_wg_uniform && pre_st.in_wg_role_branch
                     && pre_st.active_wg_mask.is_some() && pre_st.active_threads.is_some());
+                if !cond_world_uniform {
+                    st_disc.in_world_uniform_ctx = false;
+                    st_disc.in_warp_parallel_world_lanes = None;
+                }
                 if !cond_uniform {
                     st_disc.in_uniform_ctx = false;
                     st_disc.in_divergent_if = true;
@@ -9277,6 +10604,9 @@ fn check_stmt(
                     },
                     None => join_states(&inv_st, &st_disc, false),
                 };
+                inv_st.in_world_uniform_ctx = pre_st.in_world_uniform_ctx && cond_world_uniform
+                    && !inv_st.divergent_return;
+                inv_st.in_warp_parallel_world_lanes = None;
                 inv_st.in_uniform_ctx = pre_st.in_uniform_ctx && cond_uniform
                     && !inv_st.divergent_return;
                 inv_st.in_warpgroup_uniform_ctx = pre_st.in_warpgroup_uniform_ctx && cond_wg_uniform
@@ -9342,6 +10672,10 @@ fn check_stmt(
                     let any_div_ret = pre_st.divergent_return || inv_st.divergent_return
                         || st_pass2.divergent_return;
                     inv_st.divergent_return = any_div_ret;
+                    inv_st.in_world_uniform_ctx = pre_st.in_world_uniform_ctx && !any_div_ret;
+                    inv_st.in_warp_parallel_world_lanes = dup_opt_lane_world(
+                        &pre_st.in_warp_parallel_world_lanes,
+                    );
                     inv_st.in_uniform_ctx = pre_st.in_uniform_ctx && !any_div_ret;
                     inv_st.in_warpgroup_uniform_ctx = pre_st.in_warpgroup_uniform_ctx
                         && !any_div_ret;
@@ -9373,6 +10707,10 @@ fn check_stmt(
                     let any_div_ret = pre_st.divergent_return || st_pass2.divergent_return;
                     st_pass2.divergent_return = any_div_ret;
                     if !st_pass2.terminated {
+                        st_pass2.in_world_uniform_ctx = pre_st.in_world_uniform_ctx && !any_div_ret;
+                        st_pass2.in_warp_parallel_world_lanes = dup_opt_lane_world(
+                            &pre_st.in_warp_parallel_world_lanes,
+                        );
                         st_pass2.in_uniform_ctx = pre_st.in_uniform_ctx && !any_div_ret;
                         st_pass2.in_warpgroup_uniform_ctx = pre_st.in_warpgroup_uniform_ctx
                             && !any_div_ret;
@@ -9528,16 +10866,19 @@ mod tests {
                     param_idx: 0,
                     bound_buf_id: Some(0),
                     is_tensor_map: false,
+                    view_kind: BufferViewKind::DefaultOrLocal,
                 },
                 EntryParamContract {
                     param_idx: 1,
                     bound_buf_id: Some(1),
                     is_tensor_map: false,
+                    view_kind: BufferViewKind::DefaultOrLocal,
                 },
                 EntryParamContract {
                     param_idx: 2,
                     bound_buf_id: Some(2),
                     is_tensor_map: true,
+                    view_kind: BufferViewKind::DefaultOrLocal,
                 },
             ],
             shared_regions: vec![
@@ -9573,6 +10914,9 @@ mod tests {
             }],
             warpgroup_id_var: Some(100),
             warp_id_var: Some(101),
+            world_size: None,
+            rank_var: None,
+            sync_channels: Vec::new(),
         }
     }
 
@@ -9877,6 +11221,8 @@ mod tests {
                         width_elems: 4,
                         addr_width: AddrWidth::U64Offset,
                         cache_hint: CacheHint::None,
+                        is_multimem_reduce: false,
+                        is_cross_rank: false,
                     },
                 },
                 // Zero-init shared histogram, bar.sync, then shared atomic in a loop.
@@ -9918,6 +11264,8 @@ mod tests {
                         addr_width: AddrWidth::U64Offset,
                         atomic: Some((AtomicOp::Add, AtomicScope::Gpu)),
                         slot_expr: None,
+                        store_mode: GlobalStoreMode::Unicast,
+                        is_cross_rank: false,
                     },
                 },
                 CoreStmt::Inst {
@@ -10135,6 +11483,7 @@ mod tests {
             param_idx: 3,
             bound_buf_id: Some(2),
             is_tensor_map: false,
+            view_kind: BufferViewKind::DefaultOrLocal,
         });
         let err = emit_verified_obligations(&empty_prog, &alias_launch)
             .expect_err("writable buffer alias across entry params must fail closed");
@@ -10147,6 +11496,7 @@ mod tests {
             param_idx: 3,
             bound_buf_id: Some(0),
             is_tensor_map: false,
+            view_kind: BufferViewKind::DefaultOrLocal,
         });
         emit_verified_obligations(&empty_prog, &ro_alias)
             .expect("aliasing a read-only buffer across entry params is safe");
@@ -10184,6 +11534,8 @@ mod tests {
                     addr_width: AddrWidth::U32Offset,
                     atomic: Some((AtomicOp::Add, AtomicScope::Gpu)),
                     slot_expr: None,
+                    store_mode: GlobalStoreMode::Unicast,
+                    is_cross_rank: false,
                 },
             }],
         };
@@ -10212,6 +11564,8 @@ mod tests {
                         width_elems: 4,
                         addr_width: AddrWidth::U32Offset,
                         cache_hint: CacheHint::None,
+                        is_multimem_reduce: false,
+                        is_cross_rank: false,
                     },
                 },
                 CoreStmt::Inst {
@@ -10227,6 +11581,8 @@ mod tests {
                         addr_width: AddrWidth::U32Offset,
                         atomic: Some((AtomicOp::Add, AtomicScope::Gpu)),
                         slot_expr: None,
+                        store_mode: GlobalStoreMode::Unicast,
+                        is_cross_rank: false,
                     },
                 },
             ],
@@ -10330,6 +11686,8 @@ mod tests {
                                 addr_width: AddrWidth::U64Offset,
                                 atomic: None,
                                 slot_expr: None,
+                                store_mode: GlobalStoreMode::Unicast,
+                                is_cross_rank: false,
                             },
                         },
                     ],
@@ -10581,6 +11939,8 @@ mod tests {
                         addr_width: AddrWidth::U64Offset,
                         atomic: None,
                         slot_expr: None,
+                        store_mode: GlobalStoreMode::Unicast,
+                        is_cross_rank: false,
                     },
                 },
                 CoreStmt::Inst {
@@ -10600,6 +11960,8 @@ mod tests {
                         addr_width: AddrWidth::U64Offset,
                         atomic: None,
                         slot_expr: None,
+                        store_mode: GlobalStoreMode::Unicast,
+                        is_cross_rank: false,
                     },
                 },
             ],
@@ -12073,5 +13435,293 @@ mod tests {
         });
         emit_verified_obligations(&shared_2wg, &launch_3wg)
             .expect("256-thread 2-WG shared consumer loop must preserve active_threads=256");
+    }
+
+    #[test]
+    fn multigpu_cross_rank_barriers_multimem_alias_and_remote_put_invariants() {
+        let mut mc_launch = LaunchContract {
+            target_sm: TargetArch::Sm90a,
+            cuda_minor_version: 0,
+            block_threads: 256,
+            static_smem_bytes: 0,
+            dynamic_smem_bytes: 0,
+            max_smem_limit: 49_152,
+            cluster_ctas: 1,
+            non_portable_cluster_optin: false,
+            pdl_enabled: false,
+            buffers: vec![
+                BufferContract {
+                    buf_id: 0,
+                    writable: false,
+                    pdl_dependent: false,
+                    null_slot_protected: false,
+                    elem_bytes: 2,
+                    dims: vec![LinearExpr::constant(1024), LinearExpr::constant(8)],
+                },
+                BufferContract {
+                    buf_id: 1,
+                    writable: true,
+                    pdl_dependent: false,
+                    null_slot_protected: false,
+                    elem_bytes: 2,
+                    dims: vec![LinearExpr::constant(1024), LinearExpr::constant(8)],
+                },
+            ],
+            entry_params: vec![
+                EntryParamContract {
+                    param_idx: 0,
+                    bound_buf_id: Some(0),
+                    is_tensor_map: false,
+                    view_kind: BufferViewKind::Multicast,
+                },
+                EntryParamContract {
+                    param_idx: 1,
+                    bound_buf_id: Some(1),
+                    is_tensor_map: false,
+                    view_kind: BufferViewKind::Multicast,
+                },
+                EntryParamContract {
+                    param_idx: 2,
+                    bound_buf_id: Some(1),
+                    is_tensor_map: false,
+                    view_kind: BufferViewKind::DefaultOrLocal,
+                },
+            ],
+            shared_regions: Vec::new(),
+            tensor_maps: Vec::new(),
+            warpgroup_id_var: None,
+            warp_id_var: None,
+            world_size: Some(LinearExpr::constant(8)),
+            rank_var: Some(20),
+            sync_channels: vec![SyncChannelContract {
+                channel_id: 0,
+                max_ctas: 64,
+                uses_multicast: true,
+            }],
+        };
+
+        let tid_eq_0 = LinearCmp {
+            lhs: LinearExpr::single_var(0, VarScope::ThreadLocal),
+            op: CmpOp::Eq,
+            rhs: LinearExpr::constant(0),
+        };
+        let cta_x = LinearExpr::single_var(1, VarScope::WorldUniform);
+
+        let build_nvls_prog =
+            |include_exit_bar: bool, include_alias_fence: bool, include_commit: bool| {
+                let mut body = vec![
+                    CoreStmt::ElectOne {
+                        site_id: 1,
+                        guard: tid_eq_0.duplicate(),
+                        body: vec![
+                            CoreStmt::Inst {
+                                site_id: 2,
+                                inst: CoreInst::CrossRankArrive {
+                                    channel_id: 0,
+                                    sync_kind: CrossRankSyncKind::ElectedMulticastCounter,
+                                    cta_coord: cta_x.duplicate(),
+                                    scope: AtomicScope::Sys,
+                                    is_release: true,
+                                    epoch_step: 1,
+                                    active_lanes: None,
+                                    lane_var_id: None,
+                                },
+                            },
+                            CoreStmt::Inst {
+                                site_id: 3,
+                                inst: CoreInst::CrossRankWait {
+                                    channel_id: 0,
+                                    sync_kind: CrossRankSyncKind::ElectedMulticastCounter,
+                                    cta_coord: cta_x.duplicate(),
+                                    scope: AtomicScope::Sys,
+                                    is_acquire: true,
+                                    epoch_step: 1,
+                                    active_lanes: None,
+                                    lane_var_id: None,
+                                },
+                            },
+                        ],
+                    },
+                    CoreStmt::Inst {
+                        site_id: 4,
+                        inst: CoreInst::BarSync,
+                    },
+                    CoreStmt::Inst {
+                        site_id: 5,
+                        inst: CoreInst::GlobalLoad {
+                            buf_id: 0,
+                            coords: vec![LinearExpr::constant(0), LinearExpr::constant(0)],
+                            width_elems: 8,
+                            addr_width: AddrWidth::U64Offset,
+                            cache_hint: CacheHint::None,
+                            is_multimem_reduce: true,
+                            is_cross_rank: true,
+                        },
+                    },
+                    CoreStmt::Inst {
+                        site_id: 6,
+                        inst: CoreInst::GlobalStore {
+                            buf_id: 1,
+                            coords: vec![LinearExpr::constant(0), LinearExpr::constant(0)],
+                            width_elems: 8,
+                            addr_width: AddrWidth::U64Offset,
+                            atomic: None,
+                            slot_expr: None,
+                            store_mode: GlobalStoreMode::Multicast,
+                            is_cross_rank: true,
+                        },
+                    },
+                ];
+                if include_exit_bar {
+                    body.push(CoreStmt::Inst {
+                        site_id: 7,
+                        inst: CoreInst::BarSync,
+                    });
+                    let mut exit_elect = vec![
+                        CoreStmt::Inst {
+                            site_id: 8,
+                            inst: CoreInst::CrossRankArrive {
+                                channel_id: 0,
+                                sync_kind: CrossRankSyncKind::ElectedMulticastCounter,
+                                cta_coord: cta_x.duplicate(),
+                                scope: AtomicScope::Sys,
+                                is_release: true,
+                                epoch_step: 2,
+                                active_lanes: None,
+                                lane_var_id: None,
+                            },
+                        },
+                        CoreStmt::Inst {
+                            site_id: 9,
+                            inst: CoreInst::CrossRankWait {
+                                channel_id: 0,
+                                sync_kind: CrossRankSyncKind::ElectedMulticastCounter,
+                                cta_coord: cta_x.duplicate(),
+                                scope: AtomicScope::Sys,
+                                is_acquire: true,
+                                epoch_step: 2,
+                                active_lanes: None,
+                                lane_var_id: None,
+                            },
+                        },
+                    ];
+                    if include_commit {
+                        exit_elect.push(CoreStmt::Inst {
+                            site_id: 10,
+                            inst: CoreInst::StepEpochCommit {
+                                channel_id: 0,
+                                cta_coord: cta_x.duplicate(),
+                                epoch_step: 2,
+                            },
+                        });
+                    }
+                    body.push(CoreStmt::ElectOne {
+                        site_id: 11,
+                        guard: tid_eq_0.duplicate(),
+                        body: exit_elect,
+                    });
+                    body.push(CoreStmt::Inst {
+                        site_id: 12,
+                        inst: CoreInst::BarSync,
+                    });
+                }
+                if include_alias_fence {
+                    body.push(CoreStmt::Inst {
+                        site_id: 13,
+                        inst: CoreInst::FenceProxyAlias,
+                    });
+                }
+                body.push(CoreStmt::Inst {
+                    site_id: 14,
+                    inst: CoreInst::Return,
+                });
+                CoreProgram { body }
+            };
+
+        let obs = emit_verified_obligations(&build_nvls_prog(true, true, true), &mc_launch)
+            .expect("valid NVLS multimem kernel passes");
+        assert!(obs.iter().any(|o| matches!(
+            o,
+            ArithObligation::GlobalAccessDisjoint {
+                site_id: 6,
+                broadcast_rank_axis: true,
+                ..
+            }
+        )));
+
+        assert_eq!(
+            emit_verified_obligations(&build_nvls_prog(false, true, true), &mc_launch)
+                .unwrap_err()
+                .kind,
+            ViolationKind::CrossRankBarrierMissingPreCtaSync
+        );
+        assert_eq!(
+            emit_verified_obligations(&build_nvls_prog(false, false, true), &mc_launch)
+                .unwrap_err()
+                .kind,
+            ViolationKind::UnsynchronizedCrossRankAccessOnExit
+        );
+        assert_eq!(
+            emit_verified_obligations(&build_nvls_prog(true, false, true), &mc_launch)
+                .unwrap_err()
+                .kind,
+            ViolationKind::MissingProxyAliasFence
+        );
+        assert_eq!(
+            emit_verified_obligations(&build_nvls_prog(true, true, false), &mc_launch)
+                .unwrap_err()
+                .kind,
+            ViolationKind::MissingOrMismatchedEpochCommit
+        );
+
+        // Rank-divergent cross-rank barrier (`if (rank == 0)`) must fail closed.
+        let rank_div = CoreProgram {
+            body: vec![CoreStmt::If {
+                site_id: 20,
+                cond: BranchCond::linear(LinearCmp {
+                    lhs: LinearExpr::single_var(20, VarScope::CtaUniform),
+                    op: CmpOp::Eq,
+                    rhs: LinearExpr::constant(0),
+                }),
+                then_body: vec![CoreStmt::ElectOne {
+                    site_id: 21,
+                    guard: tid_eq_0.duplicate(),
+                    body: vec![CoreStmt::Inst {
+                        site_id: 22,
+                        inst: CoreInst::CrossRankArrive {
+                            channel_id: 0,
+                            sync_kind: CrossRankSyncKind::ElectedMulticastCounter,
+                            cta_coord: cta_x.duplicate(),
+                            scope: AtomicScope::Sys,
+                            is_release: true,
+                            epoch_step: 1,
+                            active_lanes: None,
+                            lane_var_id: None,
+                        },
+                    }],
+                }],
+                else_body: Vec::new(),
+            }],
+        };
+        assert_eq!(
+            emit_verified_obligations(&rank_div, &mc_launch)
+                .unwrap_err()
+                .kind,
+            ViolationKind::CrossRankBarrierDivergence
+        );
+
+        // Mixing PeerTable and Multicast in one entry must fail closed.
+        mc_launch.entry_params.push(EntryParamContract {
+            param_idx: 3,
+            bound_buf_id: Some(0),
+            is_tensor_map: false,
+            view_kind: BufferViewKind::PeerTable,
+        });
+        assert_eq!(
+            emit_verified_obligations(&build_nvls_prog(true, true, true), &mc_launch)
+                .unwrap_err()
+                .kind,
+            ViolationKind::MixedPeerAndMulticastViews
+        );
     }
 }

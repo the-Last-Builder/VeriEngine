@@ -334,6 +334,7 @@ L_DONE:
         pdl_dependent: Vec::new(),
         arg_map: vec!["x".into(), "y".into(), "batches".into()],
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
     (ptx, spec, launch)
 }

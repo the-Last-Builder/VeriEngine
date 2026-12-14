@@ -9,6 +9,7 @@ use crate::ptx::ast::{
 };
 use crate::ptx::lower::{ResolvedParamTarget, resolve_entry_params};
 use crate::spec::{LaunchBinding, OpSpec, ParamSpec, ShapeDimExpr, TensorMapOobFill};
+use crate::verify::ExternTransportContract;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use verikernel_core::ir::{AtomicOp, SwizzleKind};
@@ -43,6 +44,91 @@ impl Default for SimConfig {
             scalars: BTreeMap::new(),
             max_steps_per_cta: 200_000,
         }
+    }
+}
+
+/// Simulated launch configuration and concrete memory/parameter image for lockstep multi-GPU execution.
+#[derive(Clone, Debug)]
+pub struct MultiGpuSimConfig {
+    pub smem_bytes: usize,
+    pub pdl_enabled: bool,
+    pub pdl_dependent_params: BTreeSet<String>,
+    /// `OpSpec` buffer name -> full unified `[W, ...]` or `[W*C, ...]` global buffer bytes.
+    pub buffers: BTreeMap<String, Vec<u8>>,
+    /// `OpSpec` scalar parameter values encoded as raw 64-bit little-endian bits.
+    pub scalars: BTreeMap<String, u64>,
+    /// Instruction steps per `(rank, cluster)` quantum before rotating to the next rank.
+    pub quantum_steps: usize,
+    /// Maximum round-robin scheduling rounds before trapping with `StepLimitExceeded` (deadlock detection).
+    pub max_rounds: usize,
+    /// Optional symbol-keyed RDC external transport contracts (`PutNbi` / `Quiet`).
+    pub extern_transports: BTreeMap<String, ExternTransportContract>,
+}
+
+impl Default for MultiGpuSimConfig {
+    fn default() -> Self {
+        Self {
+            smem_bytes: 65_536,
+            pdl_enabled: false,
+            pdl_dependent_params: BTreeSet::new(),
+            buffers: BTreeMap::new(),
+            scalars: BTreeMap::new(),
+            quantum_steps: 64,
+            max_rounds: 200_000,
+            extern_transports: BTreeMap::new(),
+        }
+    }
+}
+
+/// Persistent cross-launch multi-GPU synchronization state (`Epoch` and `PeerMailbox` / `MulticastCounter`
+/// backing arrays retained across consecutive kernel launches, including `u32` rollover tests).
+#[derive(Clone, Debug, Default)]
+pub struct MultiGpuSimState {
+    /// Channel name -> `[W, max_ctas]` `u32` little-endian bytes for per-CTA step epoch counters.
+    pub channel_epochs: BTreeMap<String, Vec<u8>>,
+    /// Channel name -> `[W, max_ctas * W]` (`PeerMailbox`) or `[W, max_ctas]` (`MulticastCounter`) `u32` bytes.
+    pub channel_flags: BTreeMap<String, Vec<u8>>,
+}
+
+impl MultiGpuSimState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Initializes a channel's persistent epoch and flag/counter state to `epoch_val` across all
+    /// `world_size` ranks and `max_ctas` slots (e.g., `u32::MAX - 2` to verify `2^32` rollover).
+    pub fn set_channel_epoch(
+        &mut self,
+        channel: &str,
+        world_size: usize,
+        max_ctas: usize,
+        is_multicast_counter: bool,
+        epoch_val: u32,
+    ) {
+        let ep_words = world_size.saturating_mul(max_ctas);
+        let mut ep_bytes = Vec::with_capacity(ep_words.saturating_mul(4));
+        for _ in 0..ep_words {
+            ep_bytes.extend_from_slice(&epoch_val.to_le_bytes());
+        }
+        self.channel_epochs.insert(channel.to_string(), ep_bytes);
+
+        let flag_val = if is_multicast_counter {
+            epoch_val.wrapping_mul(world_size as u32)
+        } else {
+            epoch_val
+        };
+        let flag_words = if is_multicast_counter {
+            world_size.saturating_mul(max_ctas)
+        } else {
+            world_size
+                .saturating_mul(max_ctas)
+                .saturating_mul(world_size)
+        };
+        let mut flag_bytes = Vec::with_capacity(flag_words.saturating_mul(4));
+        for _ in 0..flag_words {
+            flag_bytes.extend_from_slice(&flag_val.to_le_bytes());
+        }
+        self.channel_flags.insert(channel.to_string(), flag_bytes);
     }
 }
 
@@ -84,6 +170,8 @@ impl fmt::Display for SimError {
 const BUF_ADDR_STRIDE: u64 = 1u64 << 32;
 const BUF_ADDR_BASE: u64 = 1u64 << 36;
 const DATA_ADDR_BASE: u64 = 1u64 << 44;
+const INTERNAL_ADDR_BASE: u64 = 1u64 << 45;
+pub(super) const MULTICAST_ADDR_BASE: u64 = 1u64 << 46;
 /// Distinct generic-space base carved for CTA shared memory (`cvta.shared` / `cvta.to.shared`).
 pub(super) const SMEM_GENERIC_BASE: u64 = 0x0001_0000_0000_0000;
 /// Generic-space base for cluster-remapped shared memory (`mapa.u64` on generic shared pointer).
@@ -223,11 +311,21 @@ pub(super) struct GlobalRegion {
     is_user_buf: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MulticastMapping {
+    pub(super) base: u64,
+    pub(super) region_idx: usize,
+    pub(super) world_size: usize,
+    pub(super) slice_bytes: usize,
+}
+
 pub(super) struct GlobalMemory {
     pub(super) regions: Vec<GlobalRegion>,
     pub(super) name_to_base: BTreeMap<String, u64>,
     pub(super) name_to_idx: BTreeMap<String, usize>,
     pub(super) data_syms: BTreeMap<String, u64>,
+    pub(super) multicasts: Vec<MulticastMapping>,
+    next_internal_slot: u64,
 }
 
 impl GlobalMemory {
@@ -326,6 +424,61 @@ impl GlobalMemory {
             name_to_base,
             name_to_idx,
             data_syms,
+            multicasts: Vec::new(),
+            next_internal_slot: 0,
+        })
+    }
+
+    pub(super) fn add_internal_region(
+        &mut self,
+        name: String,
+        data: Vec<u8>,
+        read_only: bool,
+    ) -> (usize, u64) {
+        let base = INTERNAL_ADDR_BASE + self.next_internal_slot * BUF_ADDR_STRIDE;
+        self.next_internal_slot += 1;
+        let idx = self.regions.len();
+        self.regions.push(GlobalRegion {
+            base,
+            name,
+            data,
+            pdl_dep: false,
+            read_only,
+            is_user_buf: false,
+        });
+        (idx, base)
+    }
+
+    pub(super) fn add_multicast(
+        &mut self,
+        region_idx: usize,
+        world_size: usize,
+        slice_bytes: usize,
+    ) -> u64 {
+        let base = MULTICAST_ADDR_BASE + (self.multicasts.len() as u64) * BUF_ADDR_STRIDE;
+        self.multicasts.push(MulticastMapping {
+            base,
+            region_idx,
+            world_size,
+            slice_bytes,
+        });
+        base
+    }
+
+    pub(super) fn resolve_multicast(
+        &self,
+        addr: u64,
+        line: u32,
+    ) -> Result<(MulticastMapping, usize), SimError> {
+        for &m in &self.multicasts {
+            if addr >= m.base && addr < m.base + BUF_ADDR_STRIDE {
+                return Ok((m, (addr - m.base) as usize));
+            }
+        }
+        Err(SimError {
+            line,
+            kind: SimErrorKind::GlobalOob,
+            message: format!("multimem access at non-multicast address 0x{addr:016x}"),
         })
     }
 

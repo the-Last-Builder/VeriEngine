@@ -586,6 +586,7 @@ fn emit_three_wg_gemm_sm90a(variant: HopperGemmVariant) -> SotaKernelArtifact {
         pdl_dependent: Vec::new(),
         arg_map,
         tensor_maps,
+        multi_gpu: None,
     };
 
     SotaKernelArtifact {
@@ -1045,6 +1046,7 @@ fn emit_flash_attention_gqa_wgmma() -> SotaKernelArtifact {
             "seq_len".into(),
         ],
         tensor_maps,
+        multi_gpu: None,
     };
 
     SotaKernelArtifact {

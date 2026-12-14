@@ -1,12 +1,14 @@
 //! Instruction dispatch, barrier, `mbarrier`, warp shuffle/vote, and synchronization lowering.
 
 use super::dataflow::is_allowed_pure_alu;
-use super::{LowerCtx, LowerError};
+use super::{GlobalSiteMeta, LowerCtx, LowerError};
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::sym::{PredVal, SymEnv, SymVal, expr_as_const, expr_const, expr_scope, expr_var};
 use crate::spec::BufferAccess;
+use crate::verify::ExternTransportContract;
 use verikernel_core::ir::{
-    AddrWidth, CmpOp, CoreInst, CoreStmt, LinearCmp, LinearExpr, ParityMode, VarScope,
+    AddrWidth, CacheHint, CmpOp, CoreInst, CoreStmt, GlobalStoreMode, LinearCmp, LinearExpr,
+    ParityMode, VarScope,
 };
 
 impl<'a> LowerCtx<'a> {
@@ -38,8 +40,10 @@ impl<'a> LowerCtx<'a> {
         // initialized via `mbarrier.init` with identical `expected_arrivals`.
         if byte_offset.terms.len() == 1 {
             let t = byte_offset.terms[0];
-            if matches!(t.scope, VarScope::CtaUniform | VarScope::WarpgroupUniform)
-                && byte_offset.constant >= 0
+            if matches!(
+                t.scope,
+                VarScope::WorldUniform | VarScope::CtaUniform | VarScope::WarpgroupUniform
+            ) && byte_offset.constant >= 0
                 && byte_offset.constant % 8 == 0
                 && t.coeff >= 8
                 && t.coeff % 8 == 0
@@ -104,8 +108,8 @@ impl<'a> LowerCtx<'a> {
                                 });
                         if let Some((canon_var, iv_a, iv_b)) = matched_pair {
                             let eq = (
-                                expr_var(t.var_id, VarScope::CtaUniform),
-                                expr_var(canon_var, VarScope::CtaUniform),
+                                expr_var(t.var_id, VarScope::WorldUniform),
+                                expr_var(canon_var, VarScope::WorldUniform),
                             );
                             if !self.var_table.equalities().contains(&eq) {
                                 self.var_table.add_equality(eq.0, eq.1);
@@ -114,12 +118,12 @@ impl<'a> LowerCtx<'a> {
                                 .var_table
                                 .get(iv_a)
                                 .map(|v| v.scope())
-                                .unwrap_or(VarScope::CtaUniform);
+                                .unwrap_or(VarScope::WorldUniform);
                             let sc_b = self
                                 .var_table
                                 .get(iv_b)
                                 .map(|v| v.scope())
-                                .unwrap_or(VarScope::CtaUniform);
+                                .unwrap_or(VarScope::WorldUniform);
                             let iv_eq = (expr_var(iv_a, sc_a), expr_var(iv_b, sc_b));
                             if !self.var_table.equalities().contains(&iv_eq) {
                                 self.var_table.add_equality(iv_eq.0, iv_eq.1);
@@ -334,12 +338,17 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         }
 
-        // 5. Fence (`fence.mbarrier_init`, `fence.proxy.async[.shared::cta|cluster]`, or memory fence).
+        // 5. Fence (`fence.mbarrier_init`, `fence.proxy.async[.shared::cta|cluster]`, `fence.proxy.alias`, or memory fence).
         if op == "fence" {
             if inst.has_modifier("mbarrier_init") {
                 out.push(CoreStmt::Inst {
                     site_id,
                     inst: CoreInst::MbarrierInitFence,
+                });
+            } else if inst.has_modifier("proxy") && inst.has_modifier("alias") {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::FenceProxyAlias,
                 });
             } else if inst.has_modifier("proxy")
                 && inst.has_modifier("async")
@@ -439,11 +448,9 @@ impl<'a> LowerCtx<'a> {
                     subwarp_width: 32,
                 },
             });
-            let dst_scope = if self
-                .eval_pred_op(inst.operands.get(1), env)
-                .is_cta_uniform()
-            {
-                VarScope::CtaUniform
+            let pred_v = self.eval_pred_op(inst.operands.get(1), env);
+            let dst_scope = if pred_v.is_cta_uniform() {
+                pred_v.scope()
             } else {
                 VarScope::ThreadLocal
             };
@@ -472,12 +479,18 @@ impl<'a> LowerCtx<'a> {
             return self.lower_cp_async(inst, env, out);
         }
 
-        // 10. `ld.*`, `st.*`, and commutative `atom.*` / `red.*` memory instructions.
+        // 10. `ld.*`, `st.*`, `multimem.*`, `call` (declared RDC extern transport), and commutative `atom.*` / `red.*`.
         if op == "ld" {
             return self.lower_load(inst, env, out);
         }
         if op == "st" {
             return self.lower_store(inst, env, out);
+        }
+        if op == "multimem" {
+            return self.lower_multimem(inst, env, out);
+        }
+        if op == "call" {
+            return self.lower_extern_transport_call(inst, env, out);
         }
         if op == "atom" || op == "red" {
             return self.lower_atomic(inst, env, out);
@@ -732,7 +745,7 @@ impl<'a> LowerCtx<'a> {
                     Some(1) => ParityMode::Fixed(1),
                     None if matches!(
                         expr_scope(&expr),
-                        VarScope::CtaUniform | VarScope::WarpgroupUniform
+                        VarScope::WorldUniform | VarScope::CtaUniform | VarScope::WarpgroupUniform
                     ) && self
                         .var_table
                         .expr_bounds(&expr)
@@ -763,7 +776,7 @@ impl<'a> LowerCtx<'a> {
                 let p_scope = if expr_scope(&byte_offset) == VarScope::WarpgroupUniform {
                     VarScope::WarpgroupUniform
                 } else {
-                    VarScope::CtaUniform
+                    VarScope::WorldUniform
                 };
                 env.preds
                     .insert(p.clone(), PredVal::Opaque { scope: p_scope });
@@ -778,6 +791,219 @@ impl<'a> LowerCtx<'a> {
             line,
             format!("unsupported mbarrier variant `{}`", inst.full_mnemonic()),
         ))
+    }
+
+    fn lower_extern_transport_call(
+        &mut self,
+        inst: &PtxInst,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        let Some((callee_idx, callee_name)) =
+            inst.operands.iter().enumerate().find_map(|(i, op)| {
+                if let Operand::Ident(name) = op {
+                    Some((i, name.as_str()))
+                } else {
+                    None
+                }
+            })
+        else {
+            return Err(LowerError::contract(
+                line,
+                format!("malformed external call `{}`", inst.full_mnemonic()),
+            ));
+        };
+        let Some(contract) = self.extern_transports.get(callee_name).cloned() else {
+            return Err(LowerError::contract(
+                line,
+                format!("undeclared external transport call `{callee_name}`"),
+            ));
+        };
+        let args: &[Operand] = match inst.operands.get(callee_idx + 1) {
+            Some(Operand::Tuple(items)) => items.as_slice(),
+            Some(single) => std::slice::from_ref(single),
+            None => &[],
+        };
+
+        match contract {
+            ExternTransportContract::Quiet => {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::RemotePutWait,
+                });
+            }
+            ExternTransportContract::PutNbi {
+                dst_buf,
+                dst_rank_arg,
+                dst_byte_off_arg,
+                src_ptr_arg,
+                bytes_arg,
+            } => {
+                let Some(&dst_buf_id) = self.buf_id_by_name.get(&dst_buf) else {
+                    return Err(LowerError::contract(
+                        line,
+                        format!(
+                            "extern transport `{callee_name}` references unknown OpSpec buffer `{dst_buf}`"
+                        ),
+                    ));
+                };
+                let bytes_op = args.get(bytes_arg).ok_or_else(|| {
+                    LowerError::contract(
+                        line,
+                        format!("extern transport `{callee_name}` missing bytes arg {bytes_arg}"),
+                    )
+                })?;
+                let width_bytes = self
+                    .sym_as_linear(&self.eval_operand(bytes_op, env))
+                    .and_then(|(e, _)| expr_as_const(&e))
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| {
+                        LowerError::contract(
+                            line,
+                            format!(
+                                "extern transport `{callee_name}` requires a positive constant byte count"
+                            ),
+                        )
+                    })?;
+                let src_op = args.get(src_ptr_arg).ok_or_else(|| {
+                    LowerError::contract(
+                        line,
+                        format!(
+                            "extern transport `{callee_name}` missing src_ptr arg {src_ptr_arg}"
+                        ),
+                    )
+                })?;
+                let src_sym = self.eval_operand(src_op, env);
+                let src_is_cross_rank = matches!(
+                    &src_sym,
+                    SymVal::GlobalPtr {
+                        is_cross_rank: true,
+                        ..
+                    }
+                );
+                if !matches!(src_sym, SymVal::GlobalPtr { .. }) {
+                    return Err(LowerError::memory(
+                        line,
+                        format!(
+                            "extern transport `{callee_name}` source pointer `{src_op}` does not derive from a global buffer"
+                        ),
+                    ));
+                }
+                let (src_buf_id, _, _, src_coords, src_w_elems, src_addr_w, _) =
+                    self.decompose_global_ptr(Some(src_sym), width_bytes);
+                let src_core_coords: Vec<LinearExpr> =
+                    src_coords.iter().rev().map(LinearExpr::duplicate).collect();
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::GlobalLoad {
+                        buf_id: src_buf_id,
+                        coords: src_core_coords,
+                        width_elems: src_w_elems,
+                        addr_width: src_addr_w,
+                        cache_hint: CacheHint::None,
+                        is_multimem_reduce: false,
+                        is_cross_rank: src_is_cross_rank,
+                    },
+                });
+
+                let rank_op = args.get(dst_rank_arg).ok_or_else(|| {
+                    LowerError::contract(
+                        line,
+                        format!(
+                            "extern transport `{callee_name}` missing dst_rank arg {dst_rank_arg}"
+                        ),
+                    )
+                })?;
+                let (dst_rank, rank_w) = self
+                    .sym_as_linear(&self.eval_operand(rank_op, env))
+                    .ok_or_else(|| {
+                        LowerError::memory(
+                            line,
+                            format!(
+                                "extern transport `{callee_name}` dst_rank `{rank_op}` is non-affine"
+                            ),
+                        )
+                    })?;
+                let off_op = args.get(dst_byte_off_arg).ok_or_else(|| {
+                    LowerError::contract(
+                        line,
+                        format!(
+                            "extern transport `{callee_name}` missing dst_byte_off arg {dst_byte_off_arg}"
+                        ),
+                    )
+                })?;
+                let (dst_byte_off, off_w) = self
+                    .sym_as_linear(&self.eval_operand(off_op, env))
+                    .ok_or_else(|| {
+                        LowerError::memory(
+                            line,
+                            format!(
+                                "extern transport `{callee_name}` dst_byte_off `{off_op}` is non-affine"
+                            ),
+                        )
+                    })?;
+                let dst_sym = SymVal::GlobalPtr {
+                    buf_id: dst_buf_id,
+                    byte_offset: Some(dst_byte_off),
+                    row_col: None,
+                    nd_coords: None,
+                    addr_width: crate::ptx::sym::combine_width(rank_w, off_w),
+                    slot_expr: None,
+                    rank_coord: Some(dst_rank),
+                    is_multicast: false,
+                    is_cross_rank: true,
+                };
+                let (buf_id, row, col, coords, width_elems, addr_width, slot_expr) =
+                    self.decompose_global_ptr(Some(dst_sym), width_bytes);
+                let core_coords: Vec<LinearExpr> =
+                    coords.iter().rev().map(LinearExpr::duplicate).collect();
+                let buf_name = self
+                    .buffers_by_id
+                    .get(&buf_id)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default();
+                self.sites.global_sites.insert(
+                    site_id,
+                    GlobalSiteMeta {
+                        buf_id,
+                        buf_name,
+                        row: row.duplicate(),
+                        col: col.duplicate(),
+                        coords,
+                        linear_elem_offset: None,
+                        width_elems,
+                        width_bytes,
+                        guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                        is_store: true,
+                        is_multimem_reduce: false,
+                        broadcast_rank_axis: false,
+                    },
+                );
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::GlobalStore {
+                        buf_id,
+                        coords: core_coords,
+                        width_elems,
+                        addr_width,
+                        atomic: None,
+                        slot_expr,
+                        store_mode: GlobalStoreMode::AsyncRemotePut,
+                        is_cross_rank: true,
+                    },
+                });
+            }
+        }
+
+        if callee_idx > 0
+            && let Some(ret_op) = inst.operands.first()
+        {
+            env.invalidate_dst(ret_op, VarScope::ThreadLocal);
+        }
+        Ok(())
     }
 
     pub(super) fn extract_last_u32_imm(&self, inst: &PtxInst, env: &SymEnv) -> Option<u32> {

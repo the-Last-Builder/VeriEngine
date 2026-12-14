@@ -10,9 +10,10 @@ mod warp;
 pub use exec::{
     SimGlobalAccess, SimSharedAccess, SimTrace, simulate_grid, simulate_grid_traced,
     simulate_grid_with_spec, simulate_grid_with_spec_traced, simulate_grid_with_tensor_maps,
-    simulate_grid_with_tensor_maps_traced,
+    simulate_grid_with_tensor_maps_traced, simulate_multigpu_with_spec,
 };
 pub use memory::{
-    SimConfig, SimError, SimErrorKind, SimOutput, SimTensorMap, build_sim_tensor_maps,
+    MultiGpuSimConfig, MultiGpuSimState, SimConfig, SimError, SimErrorKind, SimOutput,
+    SimTensorMap, build_sim_tensor_maps,
 };
 pub use mma::{MmaDotInput, eval_mma_dot, eval_sm90_fp8_warp_mma_dot};

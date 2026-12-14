@@ -788,6 +788,20 @@ fn walk_region(
                 cur = *exit_bb;
                 continue;
             }
+            if let Some(CanonicalLoopShape::FlagAcquireSpin {
+                setup_stmts,
+                exit_bb,
+                ..
+            }) = cfg.loop_shapes.get(&cur)
+            {
+                for &stmt_idx in setup_stmts {
+                    if let Some(inst) = inst_at(&ctx.lowered.entry, stmt_idx) {
+                        eval_inst(inst, state, ctx, false);
+                    }
+                }
+                cur = *exit_bb;
+                continue;
+            }
             let Some(exit_bb) = lift_canonical_loop(cfg, cur, active_loops, state, ctx, depth)
             else {
                 ctx.budget_exhausted = true;
@@ -3075,36 +3089,58 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                     .map(|c| ctx.expand_linear(c, state))
                     .collect();
 
-                let make_lane = |lane_col_offset: i64, lane_width_bytes: u32| -> RegState {
-                    let mut coords = base_coords.clone();
-                    if lane_col_offset != 0
-                        && let Some(last) = coords.last_mut()
-                    {
-                        *last = last.add(&IdxExpr::constant(lane_col_offset));
-                    }
-                    let expr = TensorExpr::Load {
-                        buf: site.buf_name.clone(),
-                        coords: coords.clone(),
+                let make_lane =
+                    |lane_col_offset: i64, lane_width_bytes: u32, lane_elems: i64| -> RegState {
+                        let mut coords = base_coords.clone();
+                        if lane_col_offset != 0
+                            && let Some(last) = coords.last_mut()
+                        {
+                            *last = last.add(&IdxExpr::constant(lane_col_offset));
+                        }
+                        let expr = TensorExpr::Load {
+                            buf: site.buf_name.clone(),
+                            coords: coords.clone(),
+                        };
+                        let mut rs = RegState::from_load(expr.clone(), lane_width_bytes);
+                        let dt_opt = spec_buf_dtype(&site.buf_name, ctx.spec);
+                        if lane_elems == 2
+                            && lane_width_bytes == 4
+                            && dt_opt
+                                .is_some_and(|dt| matches!(dt, SpecDType::Bf16 | SpecDType::F16))
+                        {
+                            let mut hi_coords = coords.clone();
+                            if let Some(last) = hi_coords.last_mut() {
+                                *last = last.add(&IdxExpr::constant(1));
+                            }
+                            let hi_expr = TensorExpr::Load {
+                                buf: site.buf_name.clone(),
+                                coords: hi_coords,
+                            };
+                            rs.pack2 = Some(Box::new((expr, hi_expr)));
+                        }
+                        if dt_opt.is_some_and(|dt| {
+                            matches!(
+                                dt,
+                                SpecDType::U8
+                                    | SpecDType::U16
+                                    | SpecDType::U32
+                                    | SpecDType::I32
+                                    | SpecDType::U64
+                            )
+                        }) {
+                            rs.idx_expr = Some(IdxExpr::load_int(site.buf_name.clone(), coords));
+                        }
+                        rs
                     };
-                    let mut rs = RegState::from_load(expr, lane_width_bytes);
-                    if spec_buf_dtype(&site.buf_name, ctx.spec).is_some_and(|dt| {
-                        matches!(
-                            dt,
-                            SpecDType::U8
-                                | SpecDType::U16
-                                | SpecDType::U32
-                                | SpecDType::I32
-                                | SpecDType::U64
-                        )
-                    }) {
-                        rs.idx_expr = Some(IdxExpr::load_int(site.buf_name.clone(), coords));
-                    }
-                    rs
-                };
 
                 match inst.operands.first() {
                     Some(Operand::Reg(dst)) => {
-                        write_reg(dst, make_lane(0, site.width_bytes), inst, state);
+                        write_reg(
+                            dst,
+                            make_lane(0, site.width_bytes, i64::from(site.width_elems.max(1))),
+                            inst,
+                            state,
+                        );
                     }
                     Some(Operand::Tuple(items)) if !items.is_empty() => {
                         let n = items.len() as i64;
@@ -3114,7 +3150,11 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                             if let Operand::Reg(dst) = it {
                                 write_reg(
                                     dst,
-                                    make_lane((k as i64) * per_item_elems, per_item_bytes),
+                                    make_lane(
+                                        (k as i64) * per_item_elems,
+                                        per_item_bytes,
+                                        per_item_elems,
+                                    ),
                                     inst,
                                     state,
                                 );
@@ -4454,8 +4494,216 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 }
             }
         }
+        "multimem" => {
+            if inst.has_modifier("ld_reduce") {
+                let site_data = ctx.lowered.sites.global_sites.get(&inst.site_id).map(|s| {
+                    (
+                        s.buf_name.clone(),
+                        s.coords
+                            .iter()
+                            .map(|c| ctx.expand_linear(c, state))
+                            .collect::<Vec<_>>(),
+                        s.width_elems,
+                        s.width_bytes,
+                    )
+                });
+                let ws_idx_opt = ctx
+                    .lowered
+                    .launch_contract
+                    .world_size
+                    .as_ref()
+                    .map(|ws| ctx.expand_linear(ws, state));
+                if let (Some((buf_name, base_coords, width_elems, width_bytes)), Some(ws_idx)) =
+                    (site_data, ws_idx_opt)
+                    && !base_coords.is_empty()
+                {
+                    let packed_round = if inst.has_modifier("bf16x2") {
+                        Some(SpecDType::Bf16)
+                    } else if inst.has_modifier("f16x2") {
+                        Some(SpecDType::F16)
+                    } else {
+                        None
+                    };
+                    let mut make_reduce_elem = |elem_offset: i64| -> TensorExpr {
+                        let bid = ctx.fresh_bound_id();
+                        let mut coords = base_coords.clone();
+                        coords[0] = IdxExpr::bound(bid);
+                        if elem_offset != 0
+                            && let Some(last) = coords.last_mut()
+                        {
+                            *last = last.add(&IdxExpr::constant(elem_offset));
+                        }
+                        let sum = TensorExpr::Reduce {
+                            kind: ExprReduceKind::Sum,
+                            bound_id: bid,
+                            lo: IdxExpr::zero(),
+                            hi: ws_idx.clone(),
+                            step: 1,
+                            body: Box::new(TensorExpr::Load {
+                                buf: buf_name.clone(),
+                                coords,
+                            }),
+                        };
+                        if let Some(rdt) = packed_round {
+                            expr_unary(UnaryMathOp::RoundTo(rdt), sum)
+                        } else {
+                            sum
+                        }
+                    };
+                    match inst.operands.first() {
+                        Some(Operand::Reg(dst)) => {
+                            let rs = if packed_round.is_some() {
+                                let lo = make_reduce_elem(0);
+                                let hi = make_reduce_elem(1);
+                                let mut r = RegState::from_expr(lo.clone());
+                                r.pack2 = Some(Box::new((lo, hi)));
+                                r
+                            } else {
+                                RegState::from_expr(make_reduce_elem(0))
+                            };
+                            write_reg(dst, rs, inst, state);
+                        }
+                        Some(Operand::Tuple(items)) if !items.is_empty() => {
+                            let per_item_elems =
+                                (i64::from(width_elems) / (items.len() as i64)).max(1);
+                            let per_item_bytes = (width_bytes / (items.len() as u32)).max(1);
+                            for (k, it) in items.iter().enumerate() {
+                                if let Operand::Reg(dst) = it {
+                                    let base_off = (k as i64) * per_item_elems;
+                                    let rs = if packed_round.is_some() && per_item_elems == 2 {
+                                        let lo = make_reduce_elem(base_off);
+                                        let hi = make_reduce_elem(base_off + 1);
+                                        let mut r = RegState::from_load(lo.clone(), per_item_bytes);
+                                        r.pack2 = Some(Box::new((lo, hi)));
+                                        r
+                                    } else {
+                                        RegState::from_load(
+                                            make_reduce_elem(base_off),
+                                            per_item_bytes,
+                                        )
+                                    };
+                                    write_reg(dst, rs, inst, state);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(dst_op) = inst.operands.first() {
+                    match dst_op {
+                        Operand::Reg(dst) => {
+                            write_reg(
+                                dst,
+                                RegState::opaque("unlifted multimem.ld_reduce"),
+                                inst,
+                                state,
+                            );
+                        }
+                        Operand::Tuple(items) => {
+                            for it in items {
+                                if let Operand::Reg(dst) = it {
+                                    write_reg(
+                                        dst,
+                                        RegState::opaque("unlifted multimem.ld_reduce"),
+                                        inst,
+                                        state,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if inst.has_modifier("st")
+                && let Some(site) = ctx.lowered.sites.global_sites.get(&inst.site_id)
+            {
+                if !record_stores {
+                    return;
+                }
+                if let Some(g) = &inst.guard
+                    && eval_guard_known(&g.pred_reg, g.negated, state) == Some(false)
+                {
+                    return;
+                }
+                let base_coords: Vec<LinearExpr> = site
+                    .coords
+                    .iter()
+                    .map(|c| {
+                        let idx =
+                            state.simplify_idx_with_cta_eqs(&ctx.expand_linear(c, state), vars);
+                        idx.to_linear_with_table(vars)
+                            .unwrap_or_else(|| c.duplicate())
+                    })
+                    .collect();
+                let store_guards: Vec<LinearCmp> =
+                    site.guards.iter().map(LinearCmp::duplicate).collect();
+                let buf_name = site.buf_name.clone();
+                let width_elems = site.width_elems;
+                let broadcast_rank = site.broadcast_rank_axis && !base_coords.is_empty();
+                let rank_targets: &[i64] = if broadcast_rank { &[0, 1] } else { &[0] };
+
+                match inst.operands.get(1) {
+                    Some(Operand::Tuple(items)) if !items.is_empty() => {
+                        let per_item_elems = (i64::from(width_elems) / (items.len() as i64)).max(1);
+                        for &target_r in rank_targets {
+                            let mut tgt_base: Vec<LinearExpr> =
+                                base_coords.iter().map(LinearExpr::duplicate).collect();
+                            if broadcast_rank {
+                                tgt_base[0] = LinearExpr::constant(target_r);
+                            }
+                            for (k, it) in items.iter().enumerate() {
+                                let mut rv = eval_operand(it, state, vars);
+                                rv.expr = state.simplify_with_cta_eqs(&rv.expr, vars);
+                                if let Some(ref mut p) = rv.pack2 {
+                                    p.0 = state.simplify_with_cta_eqs(&p.0, vars);
+                                    p.1 = state.simplify_with_cta_eqs(&p.1, vars);
+                                }
+                                emit_recorded_store(
+                                    &buf_name,
+                                    src_line,
+                                    add_const_to_last_linear(
+                                        &tgt_base,
+                                        (k as i64) * per_item_elems,
+                                    ),
+                                    store_guards.iter().map(LinearCmp::duplicate).collect(),
+                                    StoreOp::Write,
+                                    per_item_elems,
+                                    rv,
+                                    ctx,
+                                );
+                            }
+                        }
+                    }
+                    Some(val_op) => {
+                        for &target_r in rank_targets {
+                            let mut tgt_base: Vec<LinearExpr> =
+                                base_coords.iter().map(LinearExpr::duplicate).collect();
+                            if broadcast_rank {
+                                tgt_base[0] = LinearExpr::constant(target_r);
+                            }
+                            let mut rv = eval_operand(val_op, state, vars);
+                            rv.expr = state.simplify_with_cta_eqs(&rv.expr, vars);
+                            if let Some(ref mut p) = rv.pack2 {
+                                p.0 = state.simplify_with_cta_eqs(&p.0, vars);
+                                p.1 = state.simplify_with_cta_eqs(&p.1, vars);
+                            }
+                            emit_recorded_store(
+                                &buf_name,
+                                src_line,
+                                tgt_base,
+                                store_guards.iter().map(LinearCmp::duplicate).collect(),
+                                StoreOp::Write,
+                                i64::from(width_elems.max(1)),
+                                rv,
+                                ctx,
+                            );
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
         "mbarrier" | "griddepcontrol" | "elect" | "ret" | "exit" | "bra" | "cvta" | "mapa"
-        | "discard" | "setmaxnreg" => {}
+        | "discard" | "setmaxnreg" | "call" => {}
         other => {
             if let Some(Operand::Reg(dst)) = inst.operands.first() {
                 write_reg(

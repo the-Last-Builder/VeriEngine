@@ -699,6 +699,7 @@ pub fn emit_gated_delta_rule_step(target_sm: &'static str) -> SotaKernelArtifact
             "num_slots".to_string(),
         ],
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
 
     SotaKernelArtifact {

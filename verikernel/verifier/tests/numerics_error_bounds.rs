@@ -189,6 +189,7 @@ fn simple_launch(
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     }
 }
 

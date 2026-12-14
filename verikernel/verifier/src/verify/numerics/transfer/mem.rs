@@ -4,7 +4,7 @@ use super::{
     TransferCtx, eval_float_operand, eval_operand_reg_val, inst_float_format, is_float_inst,
     ptx_float_mod_matches_dtype, wrap_float_reg,
 };
-use crate::hw_numerics::{Dy, FloatFormat, bf16_to_f32, f16_to_f32};
+use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode, bf16_to_f32, f16_to_f32};
 use crate::ptx::ast::{Operand, PtxDataDecl, PtxInst, ptx_load_store_bytes};
 use crate::ptx::sym::expr_as_const;
 use crate::spec::{OpSpec, ParamSpec, SpecDType, ValueRange};
@@ -306,6 +306,76 @@ pub(super) fn transfer_ld_global(inst: &PtxInst, dst_count: u32, ctx: &TransferC
         ctx.spec.numerics.require_finite,
     );
     classify_typed_or_raw_load(inst, dst_count, dt, load_bytes, est)
+}
+
+pub(super) fn transfer_multimem_ld_reduce(
+    inst: &PtxInst,
+    dst_count: u32,
+    ctx: &TransferCtx<'_>,
+) -> RegVal {
+    let Some(site) = ctx.lowered.sites.global_sites.get(&inst.site_id) else {
+        return RegVal::Unknown;
+    };
+    let Some((dt, vr)) = spec_buffer_info(ctx.spec, &site.buf_name) else {
+        return RegVal::Unknown;
+    };
+    if !dt.is_float_or_quant() {
+        return RegVal::Unknown;
+    }
+    let Some(load_bytes) = ptx_load_store_bytes(inst) else {
+        return RegVal::Unknown;
+    };
+    let elem_b = dt.elem_bytes();
+    if elem_b == 0 || load_bytes == 0 || !load_bytes.is_multiple_of(elem_b) {
+        return RegVal::Unknown;
+    }
+    let Some(ws_e) = ctx.lowered.launch_contract.world_size.as_ref() else {
+        return RegVal::Unknown;
+    };
+    let Some(ws_max) = ctx
+        .lowered
+        .var_table
+        .expr_max_val(ws_e)
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&w| (2..=64).contains(&w))
+    else {
+        return RegVal::Unknown;
+    };
+    let elem_est = spec_float_param_est(
+        &site.buf_name,
+        dt,
+        vr,
+        false,
+        ctx.spec.numerics.require_finite,
+    );
+    let out_fmt = inst_float_format(inst);
+    let acc_fmt = if inst.modifiers.iter().any(|m| m == "acc::f32") || out_fmt == FloatFormat::F32 {
+        FloatFormat::F32
+    } else {
+        out_fmt
+    };
+    let mut acc = elem_est.clone();
+    for _ in 1..ws_max {
+        acc = super::arith::eval_add_est(&acc, &elem_est, acc_fmt, FloatRoundMode::Rn, false);
+    }
+    let final_est = if out_fmt != acc_fmt {
+        acc.round_to_format(out_fmt, FloatRoundMode::Rn, false, false)
+    } else {
+        acc
+    };
+    if inst.has_modifier("bf16x2") && dt == SpecDType::Bf16 {
+        return RegVal::Packed {
+            dtype: SpecDType::Bf16,
+            est: final_est,
+        };
+    }
+    if inst.has_modifier("f16x2") && dt == SpecDType::F16 {
+        return RegVal::Packed {
+            dtype: SpecDType::F16,
+            est: final_est,
+        };
+    }
+    classify_typed_or_raw_load(inst, dst_count, dt, load_bytes, final_est)
 }
 
 pub(super) fn transfer_ld_shared(

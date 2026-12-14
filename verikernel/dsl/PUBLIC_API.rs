@@ -136,6 +136,20 @@ impl KernelBuilder {
     pub fn ld_global_bf16_as_f32(&mut self, addr: Reg64) -> RegF32;
     /// Loads one `u32` value from global memory (`ld.global.u32`).
     pub fn ld_global_u32(&mut self, addr: Reg64) -> Reg32;
+    /// Loads one `u64` value from global memory at `ptr + byte_offset` (`ld.global.u64`).
+    pub fn ld_global_u64(&mut self, ptr: Reg64, byte_offset: i32) -> Reg64;
+    /// Loads one signed 32-bit integer from global memory at `ptr + byte_offset` (`ld.global.s32`).
+    pub fn ld_global_s32(&mut self, ptr: Reg64, byte_offset: i32) -> Reg32;
+    /// Loads four 32-bit words (16 bytes) from global memory at `ptr + byte_offset` (`ld.global.v4.b32`).
+    pub fn ld_global_v4_b32(&mut self, ptr: Reg64, byte_offset: i32) -> [Reg32; 4];
+    /// Stores four 32-bit words (16 bytes) to global memory at `ptr + byte_offset` (`st.global.v4.b32`).
+    pub fn st_global_v4_b32(&mut self, ptr: Reg64, byte_offset: i32, vals: [Reg32; 4]);
+    /// Loads four `f32` values (16 bytes) from global memory at `ptr + byte_offset` (`ld.global.v4.f32`).
+    pub fn ld_global_v4_f32(&mut self, ptr: Reg64, byte_offset: i32) -> [RegF32; 4];
+    /// Stores four `f32` values (16 bytes) to global memory at `ptr + byte_offset` (`st.global.v4.f32`).
+    pub fn st_global_v4_f32(&mut self, ptr: Reg64, byte_offset: i32, vals: [RegF32; 4]);
+    /// Unpacks a packed `bf16x2` 32-bit register into `(lo, hi)` `f32` registers (`mov.b32` + `cvt.f32.bf16`).
+    pub fn unpack_bf16x2_to_f32(&mut self, packed: Reg32) -> (RegF32, RegF32);
     /// Loads one zero-extended `u8` byte from global memory into a [`Reg32`] (`ld.global.u8`).
     pub fn ld_global_u8_u32(&mut self, addr: Reg64) -> Reg32;
     /// Loads one `f32` value from CTA shared memory (`ld.shared.f32`).
@@ -264,6 +278,20 @@ impl KernelBuilder {
     pub fn fence_proxy_async_shared_cta(&mut self);
     /// Issues `fence.mbarrier_init.release.cluster;` to publish preceding `mbarrier.init` calls.
     pub fn fence_mbarrier_init_release_cluster(&mut self);
+    /// Issues `fence.proxy.alias;` to order aliased multicast (`multimem`) and unicast generic proxies.
+    pub fn fence_proxy_alias(&mut self);
+    /// Performs a release-ordered scoped global `u32` store (`st.release.<scope>.global.u32`).
+    pub fn st_release_global_u32(&mut self, scope: AtomicScope, addr: Reg64, val: Reg32);
+    /// Emits a wraparound-safe modular `ld.acquire.<scope>.global.u32` spin-wait until `(*addr - target) >= 0` in signed 32-bit arithmetic.
+    pub fn spin_acquire_u32_at_least(&mut self, scope: AtomicScope, addr: Reg64, target: Reg32);
+    /// Performs a Hopper `sm_90a` NVSwitch release-ordered multicast `u32` add reduction (`multimem.red.release.<scope>.global.add.u32`).
+    pub fn multimem_red_release_add_u32(&mut self, scope: AtomicScope, addr: Reg64, val: u32);
+    /// Performs a Hopper `sm_90a` NVSwitch multicast 128-bit `f32` sum load-reduce (`multimem.ld_reduce.relaxed.<scope>.global.add.v4.f32`).
+    pub fn multimem_ld_reduce_add_v4_f32(&mut self, scope: AtomicScope, addr: Reg64) -> [RegF32; 4];
+    /// Performs a Hopper `sm_90a` NVSwitch multicast 128-bit `bf16x2` FP32-accumulated sum load-reduce (`multimem.ld_reduce.relaxed.<scope>.global.add.acc::f32.v4.bf16x2`).
+    pub fn multimem_ld_reduce_add_v4_bf16x2_acc_f32(&mut self, scope: AtomicScope, addr: Reg64) -> [Reg32; 4];
+    /// Performs a Hopper `sm_90a` NVSwitch multicast 128-bit `bf16x2` vector store (`multimem.st.relaxed.<scope>.global.v4.bf16x2`).
+    pub fn multimem_st_v4_bf16x2(&mut self, scope: AtomicScope, addr: Reg64, vals: [Reg32; 4]);
     /// Commits all prior `bulk_group` TMA S2G transfers into one FIFO completion group.
     pub fn cp_async_bulk_commit_group(&mut self);
     /// Waits until at most `max_pending` committed `bulk_group` TMA S2G transfers remain in flight.
@@ -289,6 +317,8 @@ impl KernelBuilder {
     pub fn cluster_sync(&mut self);
     /// Compares unsigned `a >= b` into a predicate register (`setp.ge.u32`).
     pub fn setp_ge_u32(&mut self, a: Reg32, b: Reg32) -> Pred;
+    /// Compares signed `a >= imm` into a predicate register (`setp.ge.s32`).
+    pub fn setp_ge_s32_imm(&mut self, a: Reg32, imm: i32) -> Pred;
     /// Compares unsigned `a < b` into a predicate register (`setp.lt.u32`).
     pub fn setp_lt_u32(&mut self, a: Reg32, b: Reg32) -> Pred;
     /// Compares unsigned `a < c` into a predicate register (`setp.lt.u32`).

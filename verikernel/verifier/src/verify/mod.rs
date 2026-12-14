@@ -42,7 +42,7 @@ impl SmemSpan {
     }
 }
 
-use crate::ptx::{SiteOriginTable, lower_entry_to_core, parse_ptx};
+use crate::ptx::{SiteOriginTable, lower_entry_to_core_with_externs, parse_ptx};
 use crate::smt::{ObligationContext, SmtResult, SolverMode, discharge_obligations};
 use crate::spec::{LaunchBinding, OpSpec};
 use serde::{Deserialize, Serialize};
@@ -118,12 +118,33 @@ pub enum DomainStatus {
     Skipped,
 }
 
+/// Declarative contract for an external `.extern .func` device transport call in RDC PTX
+/// (decoupling inter-node communication verification from vendor NIC MMIO details).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExternTransportContract {
+    /// Non-blocking remote put copying `bytes_arg` bytes from local buffer pointer `src_ptr_arg`
+    /// to destination symmetric buffer `dst_buf` at rank `dst_rank_arg` and byte offset `dst_byte_off_arg`.
+    PutNbi {
+        dst_buf: String,
+        dst_rank_arg: usize,
+        dst_byte_off_arg: usize,
+        src_ptr_arg: usize,
+        bytes_arg: usize,
+    },
+    /// System-wide transport completion flush (`quiet`) ensuring all prior `PutNbi` writes are
+    /// globally visible before a cross-rank `.release.sys` signal or kernel exit.
+    Quiet,
+}
+
 /// Configuration for `verify_ptx`.
 #[derive(Clone, Debug)]
 pub struct VerifyConfig {
     pub solver_mode: SolverMode,
     pub timeout_ms: u64,
     pub required_domains: BTreeSet<Domain>,
+    /// Optional symbol-keyed contracts for external device transport `.extern .func` calls in RDC PTX.
+    pub extern_transports: BTreeMap<String, ExternTransportContract>,
 }
 
 impl Default for VerifyConfig {
@@ -166,6 +187,7 @@ impl VerifyConfig {
             solver_mode,
             timeout_ms: 5_000,
             required_domains: domains.into_iter().collect(),
+            extern_transports: BTreeMap::new(),
         }
     }
 }
@@ -236,13 +258,26 @@ pub fn verify_ptx(
         .collect();
     let mut failures = Vec::new();
 
-    // 1. Validate OpSpec.
+    // 1. Validate OpSpec and multi-GPU LaunchBinding contracts.
     if let Err(e) = spec.validate() {
         record_failure(
             &mut domains,
             &mut failures,
             Domain::Contract,
             "InvalidOpSpec",
+            1,
+            e.message,
+            BTreeMap::new(),
+        );
+        abort_unverified_domains(&mut domains, Domain::Contract);
+        return finalize_report(domains, 0, failures, cfg);
+    }
+    if let Err(e) = launch.validate_multi_gpu(spec) {
+        record_failure(
+            &mut domains,
+            &mut failures,
+            Domain::Contract,
+            "InvalidLaunchBinding",
             1,
             e.message,
             BTreeMap::new(),
@@ -272,23 +307,24 @@ pub fn verify_ptx(
     };
 
     // 3. Lower PTX entry into verikernel-core IR + single-source SiteLoweringTable.
-    let lowered = match lower_entry_to_core(&module, spec, launch) {
-        Ok(l) => l,
-        Err(e) => {
-            let dom = Domain::from(e.domain);
-            record_failure(
-                &mut domains,
-                &mut failures,
-                dom,
-                "LowerError",
-                e.line,
-                e.message,
-                BTreeMap::new(),
-            );
-            abort_unverified_domains(&mut domains, dom);
-            return finalize_report(domains, 0, failures, cfg);
-        }
-    };
+    let lowered =
+        match lower_entry_to_core_with_externs(&module, spec, launch, &cfg.extern_transports) {
+            Ok(l) => l,
+            Err(e) => {
+                let dom = Domain::from(e.domain);
+                record_failure(
+                    &mut domains,
+                    &mut failures,
+                    dom,
+                    "LowerError",
+                    e.line,
+                    e.message,
+                    BTreeMap::new(),
+                );
+                abort_unverified_domains(&mut domains, dom);
+                return finalize_report(domains, 0, failures, cfg);
+            }
+        };
 
     // 4. Execute Verus-verified certified VC generator.
     let obligations = match emit_verified_obligations(&lowered.core_prog, &lowered.launch_contract)
@@ -678,6 +714,45 @@ fn describe_violation(kind: ViolationKind) -> String {
         ViolationKind::InvalidSetMaxNReg => {
             "setmaxnreg requires sm_90a/sm_120a, warpgroup-aligned block_threads, and 24..=256 (multiple of 8)"
         }
+        ViolationKind::MixedPeerAndMulticastViews => {
+            "cannot mix PeerTable/PeerMailbox and Multicast/MulticastCounter views in the same kernel entry"
+        }
+        ViolationKind::MultimemRequiresSm90a => {
+            "NVSwitch multimem instructions and multicast sync channels require target sm_90a"
+        }
+        ViolationKind::MultimemRequiresMulticastView => {
+            "multimem instruction targets a buffer without a declared Multicast view"
+        }
+        ViolationKind::CrossRankSyncRequiresSysReleaseAcquire => {
+            "cross-rank barrier signaling requires .sys scope with .release arrival and .acquire spin-wait"
+        }
+        ViolationKind::CrossRankBarrierDivergence => {
+            "cross-rank barrier or epoch commit executed in rank-tainted or lane-incomplete control flow"
+        }
+        ViolationKind::CrossRankBarrierMissingPreCtaSync => {
+            "cross-rank barrier arrival requires a preceding full-CTA bar.sync after CTA memory accesses"
+        }
+        ViolationKind::CrossRankBarrierMissingPostCtaSync => {
+            "cross-rank barrier wait requires a full-CTA bar.sync before subsequent memory accesses or return"
+        }
+        ViolationKind::CrossRankEpochAlias => {
+            "cross-rank barrier epoch step failed strict monotonic progression or arrive/wait match"
+        }
+        ViolationKind::MissingOrMismatchedEpochCommit => {
+            "kernel exits without committing the final monotonic step epoch for an active sync channel"
+        }
+        ViolationKind::UnsynchronizedCrossRankAccessOnEntry => {
+            "cross-rank peer or multimem access executed before an entry cross-rank .sys barrier"
+        }
+        ViolationKind::UnsynchronizedCrossRankAccessOnExit => {
+            "kernel exits with unbarriered cross-rank peer or multimem reads/writes (requires exit .sys barrier)"
+        }
+        ViolationKind::MissingProxyAliasFence => {
+            "mixing multicast and unicast buffer views or exiting after multimem writes requires fence.proxy.alias"
+        }
+        ViolationKind::UnflushedAsyncRemoteWrite => {
+            "cross-rank release barrier or kernel exit reached with unflushed async remote puts"
+        }
     }
     .to_string()
 }
@@ -688,10 +763,14 @@ fn describe_obligation(
     origins: &SiteOriginTable,
 ) -> (Domain, &'static str, u32, String) {
     let bname = |id: u32| {
-        buffer_names
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| format!("buf#{id}"))
+        if (id & 0x8000_0000) != 0 {
+            format!("sync_channel#{}", id & 0x7FFF_FFFF)
+        } else {
+            buffer_names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("buf#{id}"))
+        }
     };
     match ob {
         ArithObligation::GlobalInBounds {
@@ -1005,6 +1084,7 @@ mod tests {
             pdl_dependent: Vec::new(),
             arg_map: Vec::new(),
             tensor_maps: BTreeMap::new(),
+            multi_gpu: None,
         };
         (spec, launch)
     }
@@ -1017,6 +1097,7 @@ mod tests {
             solver_mode: SolverMode::Z3,
             timeout_ms: 2000,
             required_domains: BTreeSet::from([Domain::Memory]),
+            extern_transports: BTreeMap::new(),
         };
 
         // 1. Invalid PTX (Contract failure) with `--require memory`: must FAIL with memory=Skipped.

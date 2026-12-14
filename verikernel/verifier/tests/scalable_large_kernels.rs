@@ -549,6 +549,7 @@ fn three_wg_gemm_spec_and_launch() -> (OpSpec, LaunchBinding) {
             "k_dim".into(),
         ],
         tensor_maps,
+        multi_gpu: None,
     };
     (spec, launch)
 }
@@ -741,6 +742,7 @@ fn unrolled_128_store_kernel_fast_prove_discharges_over_90_percent() {
         pdl_dependent: Vec::new(),
         arg_map: vec!["x".into(), "y".into()],
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
 
     let module = parse_ptx(&ptx).expect("parse 128-store PTX");

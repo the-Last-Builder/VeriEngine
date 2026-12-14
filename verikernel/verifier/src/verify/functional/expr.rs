@@ -695,13 +695,30 @@ fn expand_var_id(
         && let Some(ref orig) = info.array_read
         && let Some(bname) = buf_names.get(&orig.src_buf_id)
     {
-        let rank = buf_ranks.get(bname).copied().unwrap_or(2);
-        let col = from_linear_expanded_inner(&orig.col, vars, buf_names, buf_ranks, depth + 1);
-        let coords = if rank == 1 {
-            vec![col]
+        let rank = buf_ranks
+            .get(bname)
+            .copied()
+            .unwrap_or(orig.coords.len().max(1));
+        let coords: Vec<IdxExpr> = if orig.coords.len() == rank {
+            orig.coords
+                .iter()
+                .map(|c| from_linear_expanded_inner(c, vars, buf_names, buf_ranks, depth + 1))
+                .collect()
+        } else if rank == 1
+            && let Some(last) = orig.coords.last()
+        {
+            vec![from_linear_expanded_inner(
+                last,
+                vars,
+                buf_names,
+                buf_ranks,
+                depth + 1,
+            )]
         } else {
-            let row = from_linear_expanded_inner(&orig.row, vars, buf_names, buf_ranks, depth + 1);
-            vec![row, col]
+            orig.coords
+                .iter()
+                .map(|c| from_linear_expanded_inner(c, vars, buf_names, buf_ranks, depth + 1))
+                .collect()
         };
         return IdxExpr::load_int(bname.clone(), coords);
     }

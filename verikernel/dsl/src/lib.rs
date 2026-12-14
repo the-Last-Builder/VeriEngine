@@ -384,4 +384,57 @@ mod tests {
         let (ptx2, _) = kb2.finish();
         assert!(ptx2.contains(".extern .shared .align 128 .b8 smem_fixed[];"));
     }
+
+    #[test]
+    fn multigpu_vector_sync_and_multimem_methods_emit_canonical_ptx() {
+        let mut kb = KernelBuilder::new_sm90a("k_multigpu_dsl");
+        let peers = kb.param_ptr("p_peers");
+        let mc_x = kb.param_ptr("p_mc_x");
+        let mc_cnt = kb.param_ptr("p_mc_cnt");
+        let local_cnt = kb.param_ptr("p_local_cnt");
+        let epoch_target = kb.param_u32("p_target");
+
+        let peer0 = kb.ld_global_u64(peers, 0);
+        let peer1 = kb.ld_global_u64(peers, 8);
+        let idx_s32 = kb.ld_global_s32(peer0, 4);
+        let p_valid = kb.setp_ge_s32_imm(idx_s32, 0);
+        let _ = p_valid;
+
+        let v4_b = kb.ld_global_v4_b32(peer1, 16);
+        let (f_lo, f_hi) = kb.unpack_bf16x2_to_f32(v4_b[0]);
+        let _ = (f_lo, f_hi);
+        kb.st_global_v4_b32(peer0, 16, v4_b);
+
+        let v4_f = kb.ld_global_v4_f32(peer0, 0);
+        kb.st_global_v4_f32(peer1, 0, v4_f);
+
+        kb.st_release_global_u32(AtomicScope::Sys, local_cnt, epoch_target);
+        kb.spin_acquire_u32_at_least(AtomicScope::Sys, local_cnt, epoch_target);
+        kb.multimem_red_release_add_u32(AtomicScope::Sys, mc_cnt, 1);
+        let _mm_f = kb.multimem_ld_reduce_add_v4_f32(AtomicScope::Sys, mc_x);
+        let mm_bf = kb.multimem_ld_reduce_add_v4_bf16x2_acc_f32(AtomicScope::Sys, mc_x);
+        kb.multimem_st_v4_bf16x2(AtomicScope::Sys, mc_x, mm_bf);
+        kb.fence_proxy_alias();
+
+        let (ptx, _) = kb.finish();
+        assert!(ptx.contains("ld.global.u64 %rd4, [%rd0];"));
+        assert!(ptx.contains("ld.global.u64 %rd5, [%rd0 + 8];"));
+        assert!(ptx.contains("ld.global.s32 %r1, [%rd4 + 4];"));
+        assert!(ptx.contains("setp.ge.s32 %p0, %r1, 0;"));
+        assert!(ptx.contains("ld.global.v4.b32"));
+        assert!(ptx.contains("st.global.v4.b32"));
+        assert!(ptx.contains("ld.global.v4.f32"));
+        assert!(ptx.contains("st.global.v4.f32"));
+        assert!(ptx.contains("mov.b32 {%h0, %h1},"));
+        assert!(ptx.contains("cvt.f32.bf16"));
+        assert!(ptx.contains("st.release.sys.global.u32"));
+        assert!(ptx.contains("ld.acquire.sys.global.u32"));
+        assert!(ptx.contains("sub.u32"));
+        assert!(ptx.contains("setp.lt.s32"));
+        assert!(ptx.contains("multimem.red.release.sys.global.add.u32"));
+        assert!(ptx.contains("multimem.ld_reduce.relaxed.sys.global.add.v4.f32"));
+        assert!(ptx.contains("multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v4.bf16x2"));
+        assert!(ptx.contains("multimem.st.relaxed.sys.global.v4.bf16x2"));
+        assert!(ptx.contains("fence.proxy.alias;"));
+    }
 }

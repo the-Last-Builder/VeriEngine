@@ -497,6 +497,7 @@ fn dual_smt_refutes_non_unique_elect_one_and_overlapping_shared_write_with_witne
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
     let cfg = VerifyConfig::all_domains(SolverMode::Dual);
 
@@ -665,6 +666,7 @@ fn symbolic_functional_verifier_fails_closed_on_wrong_const_dead_compute_swap_an
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
     let cfg_all = VerifyConfig::all_domains(SolverMode::Dual);
     let cfg_safety = VerifyConfig::safety_only(SolverMode::Dual);
@@ -954,6 +956,7 @@ fn base_scale_spec_and_launch(cols: u32, mode: NumericsMode) -> (OpSpec, LaunchB
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
     (spec, launch)
 }
@@ -1288,6 +1291,7 @@ fn cfg_numerics_rejects_branch_guard_loop_hex_and_underflow_hazards() {
         solver_mode: SolverMode::Dual,
         required_domains: BTreeSet::from([Domain::Numerics]),
         timeout_ms: 10_000,
+        extern_transports: BTreeMap::new(),
     };
 
     let wrap_body = |body: &str| {
@@ -1822,6 +1826,7 @@ fn loop_safety_spec_and_launch(
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
     (spec, launch)
 }
@@ -2133,6 +2138,7 @@ fn global_raw_war_aliasing_elem_invariants_and_sim_alias_checks() {
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
     let ptx_raw_war = r#"
 .version 8.7
@@ -2354,6 +2360,7 @@ L_DONE:
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
     let ptx_cl_race = r#"
 .version 8.7

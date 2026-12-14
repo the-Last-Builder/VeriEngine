@@ -90,6 +90,14 @@ pub enum CanonicalLoopShape {
         setup_stmts: Vec<usize>,
         exit_bb: usize,
     },
+    /// Canonical cross-rank `.sys`/`.gpu` flag-polling spin loop (`ld.{acquire,relaxed}.global.u32`
+    /// followed by wraparound-safe `sub.u32` + `setp.lt.s32 < 0` or direct `setp.{lt,ne}.u32`).
+    FlagAcquireSpin {
+        load_stmt: usize,
+        setup_stmts: Vec<usize>,
+        compare_stmts: Vec<usize>,
+        exit_bb: usize,
+    },
     /// Canonical pre-tested `while` loop with pure header test and unconditional latch back-edges.
     PreTested { exit_bb: usize },
     /// Canonical bottom-tested `do-while` loop with single exit block and single latch back-edge.
@@ -236,6 +244,130 @@ pub fn match_mbarrier_spin_shape(
         Some(CanonicalLoopShape::MbarrierSpin {
             try_wait_stmt,
             setup_stmts,
+            exit_bb: *target,
+        })
+    } else {
+        None
+    }
+}
+
+/// Recognizes a canonical cross-rank flag-polling spin loop (1-block self-loop or 2-block
+/// trampoline) containing one global `ld.*.global.u32` followed by 1 or 2 pure compare instructions
+/// (`sub.u32` + `setp.lt.s32` wraparound-safe diff or direct `setp.{lt,ne}.u32`).
+pub fn match_flag_acquire_spin_shape(
+    cfg: &Cfg,
+    entry: &PtxEntry,
+    header: usize,
+    loop_nodes: &BTreeSet<usize>,
+) -> Option<CanonicalLoopShape> {
+    if loop_nodes.is_empty() || loop_nodes.len() > 2 {
+        return None;
+    }
+    let bb = &cfg.blocks[header];
+    if bb.inst_indices.len() < 2 {
+        return None;
+    }
+    // Find the unique global load inside `header`.
+    let mut load_pos: Option<usize> = None;
+    for (pos, &sidx) in bb.inst_indices.iter().enumerate() {
+        let inst = inst_at(entry, sidx)?;
+        if inst.guard.is_some() {
+            return None;
+        }
+        if inst.opcode == "ld" && inst.has_modifier("global") {
+            if load_pos.is_some() {
+                return None;
+            }
+            load_pos = Some(pos);
+        } else if !is_pure_header_inst(inst) {
+            return None;
+        }
+    }
+    let load_pos = load_pos?;
+    let load_stmt = bb.inst_indices[load_pos];
+    let load_inst = inst_at(entry, load_stmt)?;
+    let Operand::Reg(loaded_reg) = load_inst.operands.first()? else {
+        return None;
+    };
+    let compare_stmts = bb.inst_indices[load_pos + 1..].to_vec();
+    if compare_stmts.is_empty() || compare_stmts.len() > 2 {
+        return None;
+    }
+    let setp_inst = inst_at(entry, *compare_stmts.last()?)?;
+    if setp_inst.opcode != "setp" {
+        return None;
+    }
+    let Operand::Reg(wait_pred) = setp_inst.operands.first()? else {
+        return None;
+    };
+    // Verify the compare chain consumes `loaded_reg`.
+    let consumes_loaded = if compare_stmts.len() == 1 {
+        setp_inst.operands.get(1) == Some(&Operand::Reg(loaded_reg.clone()))
+    } else {
+        let sub_inst = inst_at(entry, compare_stmts[0])?;
+        let Some(Operand::Reg(diff_reg)) = sub_inst.operands.first() else {
+            return None;
+        };
+        sub_inst.opcode == "sub"
+            && sub_inst.operands.get(1) == Some(&Operand::Reg(loaded_reg.clone()))
+            && setp_inst.operands.get(1) == Some(&Operand::Reg(diff_reg.clone()))
+    };
+    if !consumes_loaded {
+        return None;
+    }
+    let Terminator::CondBranch {
+        guard,
+        target,
+        fallthrough,
+        ..
+    } = &bb.term
+    else {
+        return None;
+    };
+    if &guard.pred_reg != wait_pred {
+        return None;
+    }
+    let setup_stmts = bb.inst_indices[..load_pos].to_vec();
+    if loop_nodes.len() == 1 {
+        if *target == header && !guard.negated && *fallthrough != header {
+            return Some(CanonicalLoopShape::FlagAcquireSpin {
+                load_stmt,
+                setup_stmts,
+                compare_stmts,
+                exit_bb: *fallthrough,
+            });
+        }
+        if *fallthrough == header && guard.negated && *target != header {
+            return Some(CanonicalLoopShape::FlagAcquireSpin {
+                load_stmt,
+                setup_stmts,
+                compare_stmts,
+                exit_bb: *target,
+            });
+        }
+        return None;
+    }
+    let tramp = loop_nodes.iter().copied().find(|&n| n != header)?;
+    let tramp_bb = &cfg.blocks[tramp];
+    if !tramp_bb.is_empty() {
+        return None;
+    }
+    match tramp_bb.term {
+        Terminator::Goto(t) | Terminator::Fallthrough(t) if t == header => {}
+        _ => return None,
+    }
+    if *target == tramp && !guard.negated && !loop_nodes.contains(fallthrough) {
+        Some(CanonicalLoopShape::FlagAcquireSpin {
+            load_stmt,
+            setup_stmts,
+            compare_stmts,
+            exit_bb: *fallthrough,
+        })
+    } else if *fallthrough == tramp && guard.negated && !loop_nodes.contains(target) {
+        Some(CanonicalLoopShape::FlagAcquireSpin {
+            load_stmt,
+            setup_stmts,
+            compare_stmts,
             exit_bb: *target,
         })
     } else {
@@ -573,6 +705,10 @@ fn validate_canonical_loops(
     for (&header, loop_nodes) in &cfg.loops {
         if let Some(spin) = match_mbarrier_spin_shape(cfg, entry, header, loop_nodes) {
             shapes.insert(header, spin);
+            continue;
+        }
+        if let Some(flag_spin) = match_flag_acquire_spin_shape(cfg, entry, header, loop_nodes) {
+            shapes.insert(header, flag_spin);
             continue;
         }
         let hdr_bb = &cfg.blocks[header];

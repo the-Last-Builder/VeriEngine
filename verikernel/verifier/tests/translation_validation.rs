@@ -686,32 +686,25 @@ fn read_concrete_int_buffer_elem(
     dims: &BTreeMap<String, usize>,
     raw_buffers: &BTreeMap<String, Vec<u8>>,
     buf_name: &str,
-    row: i128,
-    col: i128,
+    coords: &[i128],
 ) -> Option<i64> {
     let p = spec.params.iter().find(|p| p.name() == buf_name)?;
     let ParamSpec::Buffer { dtype, shape, .. } = p else {
         return None;
     };
     let bytes = raw_buffers.get(buf_name)?;
-    let elem_idx: usize = if shape.len() == 1 {
-        let n = ShapeDimExpr::parse(&shape[0]).ok()?.eval(dims).ok()?;
-        let c = usize::try_from(col).ok()?;
-        if row != 0 || c >= n {
-            return None;
-        }
-        c
-    } else if shape.len() >= 2 {
-        let cols = ShapeDimExpr::parse(shape.last()?).ok()?.eval(dims).ok()?;
-        let r = usize::try_from(row).ok()?;
-        let c = usize::try_from(col).ok()?;
-        if c >= cols {
-            return None;
-        }
-        r.checked_mul(cols)?.checked_add(c)?
-    } else {
+    if coords.len() != shape.len() || shape.is_empty() {
         return None;
-    };
+    }
+    let mut elem_idx = 0usize;
+    for (dim_s, &coord_v) in shape.iter().zip(coords.iter()) {
+        let dim_n = ShapeDimExpr::parse(dim_s).ok()?.eval(dims).ok()?;
+        let c = usize::try_from(coord_v).ok()?;
+        if c >= dim_n {
+            return None;
+        }
+        elem_idx = elem_idx.checked_mul(dim_n)?.checked_add(c)?;
+    }
     let eb = dtype.elem_bytes() as usize;
     let off = elem_idx.checked_mul(eb)?;
     let sl = bytes.get(off..off + eb)?;
@@ -772,11 +765,12 @@ fn populate_derived_vars(
             if let Some(ar) = &v.array_read
                 && let Some(bufs) = raw_buffers
                 && let Some(bname) = lowered.buffer_names.get(&ar.src_buf_id)
-                && let (Some(r), Some(c)) = (
-                    eval_linear_expr_i128(&ar.row, env),
-                    eval_linear_expr_i128(&ar.col, env),
-                )
-                && let Some(val) = read_concrete_int_buffer_elem(spec, dims, bufs, bname, r, c)
+                && let Some(cs) = ar
+                    .coords
+                    .iter()
+                    .map(|c| eval_linear_expr_i128(c, env))
+                    .collect::<Option<Vec<i128>>>()
+                && let Some(val) = read_concrete_int_buffer_elem(spec, dims, bufs, bname, &cs)
             {
                 env.insert(v.id, val);
                 changed = true;
@@ -2112,7 +2106,8 @@ fn map_loop_site_to_header_pc(lowered: &LoweredKernel, loop_site_id: u32) -> Opt
                     *latch_cond_bb
                 }
             }
-            verikernel::ptx::CanonicalLoopShape::MbarrierSpin { .. } => continue,
+            verikernel::ptx::CanonicalLoopShape::MbarrierSpin { .. }
+            | verikernel::ptx::CanonicalLoopShape::FlagAcquireSpin { .. } => continue,
         };
         if let verikernel::ptx::Terminator::CondBranch { line, .. } =
             lowered.cfg.blocks[cond_bb].term
@@ -3821,18 +3816,20 @@ fn assert_witness_satisfies_launch_contract(
     }
 
     // Check 2-instance array_read congruence and uniqueness invariants across (env_a, env_b).
-    let mut by_buf: BTreeMap<u32, Vec<(i64, i128, i128)>> = BTreeMap::new();
+    let mut by_buf: BTreeMap<u32, Vec<(i64, Vec<i128>)>> = BTreeMap::new();
     for v in vt.all() {
         let Some(ar) = &v.array_read else {
             continue;
         };
         for env in [env_a, env_b] {
-            if let (Some(&val), Some(r), Some(c)) = (
+            if let (Some(&val), Some(cs)) = (
                 env.get(&v.id),
-                eval_linear_expr_i128(&ar.row, env),
-                eval_linear_expr_i128(&ar.col, env),
+                ar.coords
+                    .iter()
+                    .map(|c| eval_linear_expr_i128(c, env))
+                    .collect::<Option<Vec<i128>>>(),
             ) {
-                by_buf.entry(ar.src_buf_id).or_default().push((val, r, c));
+                by_buf.entry(ar.src_buf_id).or_default().push((val, cs));
             }
         }
     }
@@ -3840,9 +3837,9 @@ fn assert_witness_satisfies_launch_contract(
         let inv = vt.buf_elem_invariant(buf_id);
         for i in 0..reads.len() {
             for j in (i + 1)..reads.len() {
-                let (vi, ri, ci) = reads[i];
-                let (vj, rj, cj) = reads[j];
-                if ri == rj && ci == cj {
+                let (vi, csi) = &reads[i];
+                let (vj, csj) = &reads[j];
+                if csi == csj {
                     assert_eq!(
                         vi, vj,
                         "witness `{case_name}` ({code}) violated array_read congruence"
@@ -3856,7 +3853,7 @@ fn assert_witness_satisfies_launch_contract(
                             );
                         }
                         Some(BufferElemInvariant::UniqueExcept { value })
-                            if vi != value && vj != value =>
+                            if *vi != value && *vj != value =>
                         {
                             assert_ne!(
                                 vi, vj,

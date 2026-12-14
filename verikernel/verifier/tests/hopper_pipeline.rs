@@ -484,6 +484,7 @@ fn hopper_wgmma_bf16_f16_fp8_ss_rs_stmatrix_tma_s2g_e2e() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["tmap_a".into(), "tmap_b".into(), "tmap_c".into()],
             tensor_maps,
+            multi_gpu: None,
         };
         verify_dual(&ptx, &spec, &launch, "wgmma_bf16_stmatrix_tma");
 
@@ -588,6 +589,7 @@ fn hopper_wgmma_bf16_f16_fp8_ss_rs_stmatrix_tma_s2g_e2e() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
             tensor_maps,
+            multi_gpu: None,
         };
         verify_dual(&ptx, &spec, &launch, "wgmma_f16_ss");
 
@@ -697,6 +699,7 @@ fn hopper_wgmma_bf16_f16_fp8_ss_rs_stmatrix_tma_s2g_e2e() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
             tensor_maps,
+            multi_gpu: None,
         };
         verify_dual(&ptx, &spec, &launch, case_name);
 
@@ -805,6 +808,7 @@ fn hopper_wgmma_bf16_f16_fp8_ss_rs_stmatrix_tma_s2g_e2e() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
             tensor_maps,
+            multi_gpu: None,
         };
         verify_dual(&ptx, &spec, &launch, "wgmma_bf16_rs");
 
@@ -937,6 +941,7 @@ fn hopper_warp_specialized_two_warpgroup_setmaxnreg_mbarrier_ring_e2e() {
         pdl_dependent: Vec::new(),
         arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
         tensor_maps,
+        multi_gpu: None,
     };
     verify_dual(&ptx, &spec, &launch, "hopper_ws_2wg");
 
@@ -1052,6 +1057,7 @@ fn hopper_cluster_multicast_tma_wgmma_e2e() {
         pdl_dependent: Vec::new(),
         arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
         tensor_maps,
+        multi_gpu: None,
     };
     verify_dual(&ptx, &spec, &launch, "hopper_multicast_wgmma");
 
@@ -1146,6 +1152,7 @@ fn hopper_mma_fp8_e5m2_and_cvt_e5m2x2_e2e() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["a".into(), "b".into(), "c".into()],
             tensor_maps: BTreeMap::new(),
+            multi_gpu: None,
         };
         verify_dual(&ptx, &spec, &launch, "hopper_mma_fp8");
 
@@ -1248,6 +1255,7 @@ fn hopper_mma_fp8_e5m2_and_cvt_e5m2x2_e2e() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["x".into(), "y".into()],
             tensor_maps: BTreeMap::new(),
+            multi_gpu: None,
         };
         verify_dual(&ptx, &spec, &launch, "hopper_cvt_e5m2x2");
 
@@ -1329,6 +1337,9 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
             tensor_maps: Vec::new(),
             warpgroup_id_var: Some(0),
             warp_id_var: Some(1),
+            world_size: None,
+            rank_var: None,
+            sync_channels: Vec::new(),
         };
     let elect_guard = || LinearCmp {
         lhs: LinearExpr::single_var(10, VarScope::ThreadLocal),
@@ -1578,6 +1589,7 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
             tensor_maps,
+            multi_gpu: None,
         };
         let module = parse_ptx(&ptx).expect("parse negative wgmma");
         let lowered = lower_entry_to_core(&module, &spec, &launch).expect("lower negative wgmma");
@@ -1751,6 +1763,7 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
             tensor_maps,
+            multi_gpu: None,
         };
         let rep = verify_ptx(
             &ptx_bad,
@@ -1837,6 +1850,7 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["a".into(), "b".into(), "c".into()],
             tensor_maps: BTreeMap::new(),
+            multi_gpu: None,
         };
         let rep = verify_ptx(
             ptx_warpid,
@@ -1949,6 +1963,7 @@ fn hopper_cross_arch_and_protocol_negative_gates() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
             tensor_maps,
+            multi_gpu: None,
         };
         let rep = verify_ptx(
             &ptx_bad,
@@ -2079,6 +2094,7 @@ fn xor64b_tma_ldmatrix_rejects_wrong_swizzle_row_formula() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
             tensor_maps,
+            multi_gpu: None,
         };
         (ptx, spec, launch)
     };
@@ -2214,6 +2230,7 @@ fn wgmma_rejects_misaligned_tma_and_cp_async_smem_swizzle() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
             tensor_maps,
+            multi_gpu: None,
         };
         (ptx, spec, launch)
     };
@@ -2353,6 +2370,7 @@ fn wgmma_rejects_misaligned_tma_and_cp_async_smem_swizzle() {
             pdl_dependent: Vec::new(),
             arg_map: vec!["a".into(), "tmap_b".into(), "c".into()],
             tensor_maps,
+            multi_gpu: None,
         };
         (ptx, spec, launch)
     };
@@ -2471,6 +2489,7 @@ fn wgmma_rejects_invalid_scale_d_and_zero_sbo_descriptor() {
         pdl_dependent: Vec::new(),
         arg_map: vec!["tmap_a".into(), "tmap_b".into(), "c".into()],
         tensor_maps,
+        multi_gpu: None,
     };
 
     let rep_ok = verify_ptx(

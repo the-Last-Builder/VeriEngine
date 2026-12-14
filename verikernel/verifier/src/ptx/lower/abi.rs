@@ -8,9 +8,25 @@ use crate::ptx::sym::{
 };
 use crate::spec::{
     BufferAccess, DimBound, LaunchBinding, OpSpec, ParamSpec, ShapeDimExpr, SpecDType,
+    SymmetricBufferView, SyncChannelKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use verikernel_core::ir::{LinearExpr, LinearTerm, VarScope};
+
+/// Role of an auxiliary multi-GPU `.sys` synchronization channel parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncParamRole {
+    /// Per-CTA persistent monotonic step-epoch array (`u32[max_ctas]`).
+    Epoch,
+    /// `u64[W]` peer mailbox pointer table (`BufferKind::Peer`).
+    MailboxPeerTable,
+    /// Local persistent mailbox array (`u32[max_ctas * W]`).
+    MailboxLocalBuf,
+    /// Hopper `sm_90a` NVSwitch multicast counter pointer (`u32[max_ctas]`).
+    MulticastCounter,
+    /// Local unicast view of the multicast counter (`u32[max_ctas]`).
+    MulticastLocalBuf,
+}
 
 /// Resolved ABI binding target for a single PTX `.entry` parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +38,20 @@ pub enum ResolvedParamTarget {
     /// Host-encoded 128-byte `CUtensorMap` descriptor bound to `launch.tensor_maps[&map_name]`,
     /// backed by `spec.params[spec_idx]` (`ParamSpec::Buffer`).
     TensorMap { spec_idx: usize, map_name: String },
+    /// Multi-GPU SPMD device rank scalar (`0 <= rank < W`).
+    MultiGpuRank,
+    /// Multi-GPU symmetric buffer view (`LocalSlice`, `PeerTable`, or `Multicast`) backed by
+    /// `spec.params[spec_idx]`.
+    MultiGpuView {
+        spec_idx: usize,
+        view: SymmetricBufferView,
+    },
+    /// Multi-GPU persistent `.sys` sync channel or step-epoch parameter.
+    MultiGpuSyncParam {
+        channel_name: String,
+        channel_id: u32,
+        role: SyncParamRole,
+    },
 }
 
 /// Single-source ABI resolution entry pairing each positional PTX `.entry` parameter with its
@@ -60,8 +90,55 @@ pub fn resolve_entry_params(
         .map(|(idx, p)| (p.name(), idx))
         .collect();
 
+    let mut sync_param_map: BTreeMap<&str, (String, u32, SyncParamRole)> = BTreeMap::new();
+    if let Some(mg) = &launch.multi_gpu {
+        if mg.sync_channels.len() > 1 {
+            return Err(LowerError::contract(
+                1,
+                format!(
+                    "multi_gpu.sync_channels supports at most 1 sync channel per kernel, got {}",
+                    mg.sync_channels.len()
+                ),
+            ));
+        }
+        for (ch_id, (ch_name, ch_decl)) in (0_u32..).zip(mg.sync_channels.iter()) {
+            sync_param_map.insert(
+                ch_decl.epoch_param.as_str(),
+                (ch_name.clone(), ch_id, SyncParamRole::Epoch),
+            );
+            match &ch_decl.kind {
+                SyncChannelKind::PeerMailbox {
+                    peer_table_param,
+                    local_buf_param,
+                } => {
+                    sync_param_map.insert(
+                        peer_table_param.as_str(),
+                        (ch_name.clone(), ch_id, SyncParamRole::MailboxPeerTable),
+                    );
+                    sync_param_map.insert(
+                        local_buf_param.as_str(),
+                        (ch_name.clone(), ch_id, SyncParamRole::MailboxLocalBuf),
+                    );
+                }
+                SyncChannelKind::MulticastCounter {
+                    mc_param,
+                    local_buf_param,
+                } => {
+                    sync_param_map.insert(
+                        mc_param.as_str(),
+                        (ch_name.clone(), ch_id, SyncParamRole::MulticastCounter),
+                    );
+                    sync_param_map.insert(
+                        local_buf_param.as_str(),
+                        (ch_name.clone(), ch_id, SyncParamRole::MulticastLocalBuf),
+                    );
+                }
+            }
+        }
+    }
+
     let mut resolved = Vec::with_capacity(entry.params.len());
-    let mut seen_writable_spec_bufs: BTreeSet<usize> = BTreeSet::new();
+    let mut seen_writable_spec_bufs: BTreeSet<(usize, u8)> = BTreeSet::new();
     for (idx, ptx_param) in entry.params.iter().enumerate() {
         let mapped_name = launch
             .arg_map
@@ -101,7 +178,7 @@ pub fn resolve_entry_params(
                 ));
             };
             if matches!(access, BufferAccess::Out | BufferAccess::InOut)
-                && !seen_writable_spec_bufs.insert(spec_idx)
+                && !seen_writable_spec_bufs.insert((spec_idx, 0))
             {
                 return Err(LowerError::contract(
                     1,
@@ -130,6 +207,100 @@ pub fn resolve_entry_params(
                     ptx_param.name
                 ),
             ));
+        }
+
+        if let Some(mg) = &launch.multi_gpu {
+            if mapped_name == mg.rank_param {
+                if !matches!(ptx_param.dtype.as_str(), "u32" | "s32" | "b32") {
+                    return Err(LowerError::contract(
+                        1,
+                        format!(
+                            "PTX rank parameter `{}` must have 32-bit integer type, got `.{}`",
+                            ptx_param.name, ptx_param.dtype
+                        ),
+                    ));
+                }
+                resolved.push(ResolvedEntryParam {
+                    ptx_name: ptx_param.name.clone(),
+                    ptx_dtype: ptx_param.dtype.clone(),
+                    target: ResolvedParamTarget::MultiGpuRank,
+                });
+                continue;
+            }
+            if let Some(view) = mg.buffer_views.get(mapped_name) {
+                if !matches!(ptx_param.dtype.as_str(), "u64" | "b64") {
+                    return Err(LowerError::contract(
+                        1,
+                        format!(
+                            "PTX multi-GPU buffer view parameter `{}` must have 64-bit pointer type `.u64`/`.b64`, got `.{}`",
+                            ptx_param.name, ptx_param.dtype
+                        ),
+                    ));
+                }
+                let bname = view.buffer_name();
+                let Some(&spec_idx) = spec_index_by_name.get(bname) else {
+                    return Err(LowerError::contract(
+                        1,
+                        format!(
+                            "multi_gpu.buffer_views[`{mapped_name}`] references unknown OpSpec buffer `{bname}`"
+                        ),
+                    ));
+                };
+                let ParamSpec::Buffer { name, access, .. } = &spec.params[spec_idx] else {
+                    return Err(LowerError::contract(
+                        1,
+                        format!(
+                            "multi_gpu.buffer_views[`{mapped_name}`] references non-buffer OpSpec parameter `{bname}`"
+                        ),
+                    ));
+                };
+                let view_tag = match view {
+                    SymmetricBufferView::LocalSlice { .. } => 0,
+                    SymmetricBufferView::PeerTable { .. } => 1,
+                    SymmetricBufferView::Multicast { .. } => 2,
+                };
+                if matches!(access, BufferAccess::Out | BufferAccess::InOut)
+                    && !seen_writable_spec_bufs.insert((spec_idx, view_tag))
+                {
+                    return Err(LowerError::contract(
+                        1,
+                        format!(
+                            "PTX parameter `{}` aliases writable OpSpec buffer `{name}` with identical view kind",
+                            ptx_param.name
+                        ),
+                    ));
+                }
+                resolved.push(ResolvedEntryParam {
+                    ptx_name: ptx_param.name.clone(),
+                    ptx_dtype: ptx_param.dtype.clone(),
+                    target: ResolvedParamTarget::MultiGpuView {
+                        spec_idx,
+                        view: view.clone(),
+                    },
+                });
+                continue;
+            }
+            if let Some((channel_name, channel_id, role)) = sync_param_map.get(mapped_name) {
+                if !matches!(ptx_param.dtype.as_str(), "u64" | "b64") {
+                    return Err(LowerError::contract(
+                        1,
+                        format!(
+                            "PTX sync channel parameter `{}` must have 64-bit pointer type `.u64`/`.b64`, got `.{}`",
+                            ptx_param.name, ptx_param.dtype
+                        ),
+                    ));
+                }
+                resolved.push(ResolvedEntryParam {
+                    ptx_name: ptx_param.name.clone(),
+                    ptx_dtype: ptx_param.dtype.clone(),
+                    target: ResolvedParamTarget::MultiGpuSyncParam {
+                        channel_name: channel_name.clone(),
+                        channel_id: *channel_id,
+                        role: *role,
+                    },
+                });
+                continue;
+            }
         }
 
         if mapped_name == "zero" {
@@ -176,7 +347,7 @@ pub fn resolve_entry_params(
                     ));
                 }
                 if matches!(access, BufferAccess::Out | BufferAccess::InOut)
-                    && !seen_writable_spec_bufs.insert(spec_idx)
+                    && !seen_writable_spec_bufs.insert((spec_idx, 0))
                 {
                     return Err(LowerError::contract(
                         1,
@@ -233,7 +404,7 @@ pub(super) fn resolve_shape_dim_expr(
             } else {
                 let id =
                     var_table.intern(s.clone(), VarUniformity::Grid, Some(1), None, None, false);
-                expr_var(id, VarScope::CtaUniform)
+                expr_var(id, VarScope::WorldUniform)
             }
         }
         ShapeDimExpr::DivConst { sym, divisor } => {
@@ -244,7 +415,7 @@ pub(super) fn resolve_shape_dim_expr(
                 q
             } else {
                 let id = var_table.fresh("dim_div", VarUniformity::Grid, Some(0), None, None);
-                expr_var(id, VarScope::CtaUniform)
+                expr_var(id, VarScope::WorldUniform)
             }
         }
         ShapeDimExpr::CeilDiv(inner, divisor) => {
@@ -254,7 +425,7 @@ pub(super) fn resolve_shape_dim_expr(
                 q
             } else {
                 let id = var_table.fresh("dim_cdiv", VarUniformity::Grid, Some(1), None, None);
-                expr_var(id, VarScope::CtaUniform)
+                expr_var(id, VarScope::WorldUniform)
             }
         }
         ShapeDimExpr::Mul(lhs, rhs) => {
@@ -274,7 +445,7 @@ pub(super) fn resolve_shape_dim_expr(
                     _ => None,
                 };
                 let id = var_table.fresh("dim_mul", VarUniformity::Grid, min_v, max_v, None);
-                expr_var(id, VarScope::CtaUniform)
+                expr_var(id, VarScope::WorldUniform)
             }
         }
         ShapeDimExpr::Add(terms) => {
@@ -311,7 +482,7 @@ pub(super) fn resolve_dim_token(
         None,
         false,
     );
-    expr_var(id, VarScope::CtaUniform)
+    expr_var(id, VarScope::WorldUniform)
 }
 
 pub(super) fn parse_grid_dim_expr(
@@ -393,7 +564,7 @@ pub(super) fn resolve_buffer_shape(
         1 => expr_scale(&sym_leading[0], const_prod),
         _ => {
             let id = var_table.fresh("dim_rows_prod", VarUniformity::Grid, Some(1), None, None);
-            expr_var(id, VarScope::CtaUniform)
+            expr_var(id, VarScope::WorldUniform)
         }
     };
     // For 3D+ buffers (`shape.len() > 2`), compute constant inner stride `prod(shape[1..])`

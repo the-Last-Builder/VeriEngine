@@ -2493,14 +2493,51 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 expected_val_dims.extend_from_slice(&base_t.dims[..ax]);
                 expected_val_dims.extend_from_slice(&idx_t.dims[*batch_dims..]);
                 expected_val_dims.extend_from_slice(&base_t.dims[ax + 1..]);
-                if val_t.dims != expected_val_dims {
+                let vals_broadcast_compat = val_t.dims.len() == expected_val_dims.len()
+                    && val_t
+                        .dims
+                        .iter()
+                        .zip(expected_val_dims.iter())
+                        .all(|(&vd, &ed)| vd == ed || vd == 1);
+                if !vals_broadcast_compat {
                     return Err(EvalError {
                         message: format!(
-                            "Scatter `{out}` values shape {:?} != expected {:?}",
+                            "Scatter `{out}` values shape {:?} incompatible with expected {:?}",
                             val_t.dims, expected_val_dims
                         ),
                     });
                 }
+
+                // Precompute broadcast-aware row-major strides for `val_t`.
+                let mut val_strides = vec![0usize; val_t.dims.len()];
+                let mut running = 1usize;
+                for d in (0..val_t.dims.len()).rev() {
+                    if val_t.dims[d] == 1 {
+                        val_strides[d] = 0;
+                    } else {
+                        val_strides[d] = running;
+                        running *= val_t.dims[d];
+                    }
+                }
+                let mut exp_strides = vec![1usize; expected_val_dims.len()];
+                let mut exp_run = 1usize;
+                for d in (0..expected_val_dims.len()).rev() {
+                    exp_strides[d] = exp_run;
+                    exp_run *= expected_val_dims[d];
+                }
+                let map_val_idx = |logical_flat: usize| -> usize {
+                    if val_t.dims == expected_val_dims {
+                        return logical_flat;
+                    }
+                    let mut rem = logical_flat;
+                    let mut phys = 0usize;
+                    for d in 0..expected_val_dims.len() {
+                        let c = rem / exp_strides[d];
+                        rem %= exp_strides[d];
+                        phys += c * val_strides[d];
+                    }
+                    phys
+                };
 
                 let batch_sz: usize = base_t.dims[..*batch_dims].iter().copied().product();
                 let mid_sz: usize = base_t.dims[*batch_dims..ax].iter().copied().product();
@@ -2540,8 +2577,9 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                             let dst_base = ((b * mid_sz + m) * axis_len + dst_row) * inner_sz;
                             let src_base = ((b * mid_sz + m) * idx_slice_sz + j) * inner_sz;
                             for ii in 0..inner_sz {
-                                let v = get_f64(&val_t.data, src_base + ii, values)?;
-                                let vm = get_f64(&val_t.mag, src_base + ii, values)?;
+                                let src_pos = map_val_idx(src_base + ii);
+                                let v = get_f64(&val_t.data, src_pos, values)?;
+                                let vm = get_f64(&val_t.mag, src_pos, values)?;
                                 match mode {
                                     ScatterMode::Write => {
                                         out_data[dst_base + ii] = v;
@@ -2837,6 +2875,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
     for p in &spec.params {
         if let ParamSpec::Buffer {
             name,
+            shape,
             access: BufferAccess::Out | BufferAccess::InOut,
             ..
         } = p
@@ -2851,7 +2890,29 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     ),
                 });
             }
-            tensors.insert(name.clone(), val.clone());
+            // Replicate leading size-1 broadcast axis `[1, d_1, ...]` to declared `[W, d_1, ...]`.
+            let decl_dims: Vec<usize> = shape
+                .iter()
+                .map(|d| resolve_dim(d, &inputs.dims))
+                .collect::<Result<_, _>>()?;
+            let final_val = if val.dims.len() == decl_dims.len()
+                && val.dims.len() >= 2
+                && val.dims[0] == 1
+                && decl_dims[0] > 1
+                && val.dims[1..] == decl_dims[1..]
+            {
+                let reps = decl_dims[0];
+                let mut b_data = Vec::with_capacity(val.data.len() * reps);
+                let mut b_mag = Vec::with_capacity(val.mag.len() * reps);
+                for _ in 0..reps {
+                    b_data.extend_from_slice(&val.data);
+                    b_mag.extend_from_slice(&val.mag);
+                }
+                EvalTensor::standard(decl_dims, b_data, b_mag)
+            } else {
+                val.clone()
+            };
+            tensors.insert(name.clone(), final_val);
         }
     }
 

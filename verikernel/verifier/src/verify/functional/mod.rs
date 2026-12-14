@@ -456,17 +456,21 @@ pub fn check_functional(
             }
             continue;
         };
-        let nd_dims: Option<Vec<LinearExpr>> = spec_ctx.inferred_shape(out_name).and_then(|sh| {
-            sh.dims
-                .iter()
-                .map(|d| {
-                    spec_ctx
-                        .lower_shape_dim_expr(d)
-                        .ok()
-                        .and_then(|ie| ie.to_linear_with_table(vars))
-                })
-                .collect()
-        });
+        let nd_dims: Option<Vec<LinearExpr>> = if !bc.dims.is_empty() {
+            Some(bc.dims.iter().rev().map(LinearExpr::duplicate).collect())
+        } else {
+            spec_ctx.inferred_shape(out_name).and_then(|sh| {
+                sh.dims
+                    .iter()
+                    .map(|d| {
+                        spec_ctx
+                            .lower_shape_dim_expr(d)
+                            .ok()
+                            .and_then(|ie| ie.to_linear_with_table(vars))
+                    })
+                    .collect()
+            })
+        };
 
         let fail_before = failures.len();
         let inc_before = inconclusives.len();

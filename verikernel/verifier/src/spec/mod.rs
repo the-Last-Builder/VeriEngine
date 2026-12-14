@@ -860,6 +860,71 @@ impl TensorMapBinding {
     }
 }
 
+/// Symmetric addressing view binding a PTX `.entry` `.u64` parameter to a multi-GPU `[W, ...]`
+/// (or flattened `[W * C, ...]`) `OpSpec` buffer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SymmetricBufferView {
+    /// Local device pointer addressing this rank's own slice `[rank, ...]`.
+    LocalSlice { buffer: String },
+    /// Read-only `u64[W]` peer base-pointer table (`BufferKind::Peer`) where entry `p` points to `[p, ...]`.
+    PeerTable { buffer: String },
+    /// Hopper `sm_90a` NVSwitch `cuMulticast*` VA aliasing `[0..W, ...]` for `multimem.*`.
+    Multicast { buffer: String },
+}
+
+impl SymmetricBufferView {
+    pub fn buffer_name(&self) -> &str {
+        match self {
+            Self::LocalSlice { buffer }
+            | Self::PeerTable { buffer }
+            | Self::Multicast { buffer } => buffer.as_str(),
+        }
+    }
+}
+
+/// Cross-rank `.sys` barrier transport mechanism backing a [`SyncChannelDecl`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SyncChannelKind {
+    /// Warp-parallel all-to-all `.sys` release-acquire mailbox (`u64[W]` peer table + local `u32[max_ctas * W]`).
+    PeerMailbox {
+        peer_table_param: String,
+        local_buf_param: String,
+    },
+    /// Hopper `sm_90a` NVSwitch multicast counter (`cuMulticast*` `u32[max_ctas]` + local `u32[max_ctas]`).
+    MulticastCounter {
+        mc_param: String,
+        local_buf_param: String,
+    },
+}
+
+/// Self-contained persistent cross-rank synchronization channel and monotonic step-epoch counter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncChannelDecl {
+    /// Static CTA-channel capacity (`0 <= cta_coord < max_ctas`).
+    pub max_ctas: u32,
+    /// PTX `.entry` `.u64` parameter pointing to this rank's persistent `u32[max_ctas]` step epoch counter.
+    pub epoch_param: String,
+    #[serde(flatten)]
+    pub kind: SyncChannelKind,
+}
+
+/// Multi-GPU SPMD topology, symmetric buffer views, and cross-rank `.sys` sync channel bindings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiGpuBinding {
+    /// Dimension name in `OpSpec.dims` giving SPMD world size `W >= 2`.
+    pub world_dim: String,
+    /// PTX `.entry` `.u32` scalar parameter receiving this device's rank `0 <= rank < W`.
+    pub rank_param: String,
+    /// Maps PTX `.entry` `.u64` pointer parameters to symmetric `OpSpec` buffers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub buffer_views: BTreeMap<String, SymmetricBufferView>,
+    /// Named cross-rank `.sys` barrier channels (excluded from pure `OpSpec.math`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sync_channels: BTreeMap<String, SyncChannelDecl>,
+}
+
 /// Optimizer-owned launch and binding geometry (strictly separated from immutable `OpSpec`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchBinding {
@@ -891,6 +956,9 @@ pub struct LaunchBinding {
     /// kernel arguments.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tensor_maps: BTreeMap<String, TensorMapBinding>,
+    /// Optional multi-GPU SPMD topology, symmetric buffer view, and `.sys` sync channel bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_gpu: Option<MultiGpuBinding>,
 }
 
 fn default_smem_limit() -> u32 {
@@ -922,6 +990,145 @@ impl LaunchBinding {
         serde_json::from_str(s).map_err(|e| SpecError {
             message: e.to_string(),
         })
+    }
+
+    /// Validates multi-GPU topology, view consistency, and `makos` SASS peer/multicast separation.
+    pub fn validate_multi_gpu(&self, spec: &OpSpec) -> Result<(), SpecError> {
+        let Some(mg) = &self.multi_gpu else {
+            return Ok(());
+        };
+        let Some(wb) = spec.dims.get(&mg.world_dim) else {
+            return Err(SpecError {
+                message: format!(
+                    "multi_gpu.world_dim `{}` is not declared in OpSpec.dims",
+                    mg.world_dim
+                ),
+            });
+        };
+        let w_min = wb.eq.or(wb.min).unwrap_or(0);
+        if w_min < 2 {
+            return Err(SpecError {
+                message: format!(
+                    "multi_gpu.world_dim `{}` must have static lower bound >= 2, got {w_min}",
+                    mg.world_dim
+                ),
+            });
+        }
+        if mg.rank_param.trim().is_empty() {
+            return Err(SpecError {
+                message: "multi_gpu.rank_param must not be empty".to_string(),
+            });
+        }
+        for (axis, g_expr) in self.grid.iter().enumerate() {
+            if let Ok(parsed) = ShapeDimExpr::parse(g_expr) {
+                let mut referenced = std::collections::BTreeSet::new();
+                parsed.referenced_syms(&mut referenced);
+                if referenced.contains(&mg.rank_param) {
+                    return Err(SpecError {
+                        message: format!(
+                            "LaunchBinding.grid[{axis}] (`{g_expr}`) must not reference rank_param `{}`",
+                            mg.rank_param
+                        ),
+                    });
+                }
+            }
+        }
+
+        let mut has_peer = false;
+        let mut has_multicast = false;
+        let buf_map: BTreeMap<&str, &Vec<String>> = spec
+            .params
+            .iter()
+            .filter_map(|p| match p {
+                ParamSpec::Buffer { name, shape, .. } => Some((name.as_str(), shape)),
+                ParamSpec::Scalar { .. } => None,
+            })
+            .collect();
+
+        for (pname, view) in &mg.buffer_views {
+            let bname = view.buffer_name();
+            let Some(shape) = buf_map.get(bname) else {
+                return Err(SpecError {
+                    message: format!(
+                        "multi_gpu.buffer_views[`{pname}`] references unknown OpSpec buffer `{bname}`"
+                    ),
+                });
+            };
+            if shape.is_empty() {
+                return Err(SpecError {
+                    message: format!("symmetric OpSpec buffer `{bname}` must have rank >= 1"),
+                });
+            }
+            match view {
+                SymmetricBufferView::LocalSlice { .. } => {}
+                SymmetricBufferView::PeerTable { .. } => has_peer = true,
+                SymmetricBufferView::Multicast { .. } => has_multicast = true,
+            }
+        }
+        if mg.sync_channels.len() > 1 {
+            return Err(SpecError {
+                message: format!(
+                    "multi_gpu.sync_channels allows at most 1 sync channel per kernel, got {}",
+                    mg.sync_channels.len()
+                ),
+            });
+        }
+        for (cname, ch) in &mg.sync_channels {
+            if ch.max_ctas == 0 {
+                return Err(SpecError {
+                    message: format!("multi_gpu.sync_channels[`{cname}`].max_ctas must be >= 1"),
+                });
+            }
+            if ch.epoch_param.trim().is_empty() {
+                return Err(SpecError {
+                    message: format!(
+                        "multi_gpu.sync_channels[`{cname}`].epoch_param must not be empty"
+                    ),
+                });
+            }
+            match &ch.kind {
+                SyncChannelKind::PeerMailbox {
+                    peer_table_param,
+                    local_buf_param,
+                } => {
+                    has_peer = true;
+                    if peer_table_param.trim().is_empty() || local_buf_param.trim().is_empty() {
+                        return Err(SpecError {
+                            message: format!(
+                                "multi_gpu.sync_channels[`{cname}`] peer_table_param and local_buf_param must not be empty"
+                            ),
+                        });
+                    }
+                }
+                SyncChannelKind::MulticastCounter {
+                    mc_param,
+                    local_buf_param,
+                } => {
+                    has_multicast = true;
+                    if mc_param.trim().is_empty() || local_buf_param.trim().is_empty() {
+                        return Err(SpecError {
+                            message: format!(
+                                "multi_gpu.sync_channels[`{cname}`] mc_param and local_buf_param must not be empty"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        if has_peer && has_multicast {
+            return Err(SpecError {
+                message: "multi_gpu cannot mix PeerTable/PeerMailbox and Multicast/MulticastCounter in the same kernel entry".to_string(),
+            });
+        }
+        if has_multicast && self.parsed_target_arch() != Some(TargetArch::Sm90a) {
+            return Err(SpecError {
+                message: format!(
+                    "multi_gpu Multicast/MulticastCounter views require target_sm `sm_90a`, got `{}`",
+                    self.target_sm
+                ),
+            });
+        }
+        Ok(())
     }
 }
 

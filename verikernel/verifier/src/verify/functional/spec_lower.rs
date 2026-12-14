@@ -232,7 +232,17 @@ impl<'a> SpecLowerCtx<'a> {
         let port = self.nodes_by_out.get(out_name).map(|&(_, _, p)| p);
         let adapted: Vec<IdxExpr> = if let Some(inf) = self.shapes.get(out_name) {
             if dst_coords.len() == inf.dims.len() {
-                dst_coords.to_vec()
+                dst_coords
+                    .iter()
+                    .zip(inf.dims.iter())
+                    .map(|(c, dim)| {
+                        if dim.simplify(&self.spec.dims) == ShapeDimExpr::Const(1) {
+                            IdxExpr::zero()
+                        } else {
+                            c.clone()
+                        }
+                    })
+                    .collect()
             } else if inf.axis0_broadcast_1d && inf.dims.len() == 1 && dst_coords.len() == 2 {
                 vec![dst_coords[0].clone()]
             } else if port == Some(OutputPort::TensorScale)
@@ -339,6 +349,17 @@ impl<'a> SpecLowerCtx<'a> {
             ));
         }
 
+        let val_coords: Vec<IdxExpr> = src_coords
+            .iter()
+            .zip(v_sh.dims.iter())
+            .map(|(c, dim)| {
+                if dim.simplify(&self.spec.dims) == ShapeDimExpr::Const(1) {
+                    IdxExpr::zero()
+                } else {
+                    c.clone()
+                }
+            })
+            .collect();
         let scatter_idx = self
             .spec
             .math
@@ -348,7 +369,7 @@ impl<'a> SpecLowerCtx<'a> {
         let prev_limit = self.active_producer_limit;
         self.active_producer_limit = scatter_idx;
         let mut visiting = BTreeSet::new();
-        let value_res = self.lower_tensor_inner(values, src_coords, &mut visiting);
+        let value_res = self.lower_tensor_inner(values, &val_coords, &mut visiting);
         self.active_producer_limit = prev_limit;
         let value = value_res?;
         let expected_op = match mode {
@@ -1384,6 +1405,15 @@ impl<'a> SpecLowerCtx<'a> {
                     val_coords.push(IdxExpr::bound(bid));
                 }
                 val_coords.extend_from_slice(inner_c);
+                if let Some(v_sh) = self.shapes.get(values).cloned()
+                    && v_sh.dims.len() == val_coords.len()
+                {
+                    for (c, dim) in val_coords.iter_mut().zip(v_sh.dims.iter()) {
+                        if dim.simplify(&self.spec.dims) == ShapeDimExpr::Const(1) {
+                            *c = IdxExpr::zero();
+                        }
+                    }
+                }
                 let val_expr = self.lower_tensor_inner(values, &val_coords, visiting)?;
 
                 let mut cond = vec![IdxGuard::new(
@@ -1434,6 +1464,15 @@ impl<'a> SpecLowerCtx<'a> {
                     val_coords.extend_from_slice(mid_c);
                     val_coords.extend_from_slice(idx_slice_c);
                     val_coords.extend_from_slice(inner_c);
+                    if let Some(v_sh) = self.shapes.get(values).cloned()
+                        && v_sh.dims.len() == val_coords.len()
+                    {
+                        for (c, dim) in val_coords.iter_mut().zip(v_sh.dims.iter()) {
+                            if dim.simplify(&self.spec.dims) == ShapeDimExpr::Const(1) {
+                                *c = IdxExpr::zero();
+                            }
+                        }
+                    }
                     let val_expr = self.lower_tensor_inner(values, &val_coords, visiting)?;
                     if let Some(null_id) = null_index {
                         return Ok(TensorExpr::Ite {

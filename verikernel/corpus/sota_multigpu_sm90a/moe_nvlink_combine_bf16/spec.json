@@ -1,0 +1,151 @@
+{
+  "op_name": "moe_nvlink_combine_bf16",
+  "dims": {
+    "H": {
+      "min": null,
+      "max": null,
+      "eq": 2048,
+      "multiple_of": null
+    },
+    "K": {
+      "min": null,
+      "max": null,
+      "eq": 2,
+      "multiple_of": null
+    },
+    "S": {
+      "min": null,
+      "max": null,
+      "eq": 4096,
+      "multiple_of": null
+    },
+    "T": {
+      "min": 1,
+      "max": 128,
+      "eq": null,
+      "multiple_of": null
+    },
+    "W": {
+      "min": null,
+      "max": null,
+      "eq": 8,
+      "multiple_of": null
+    }
+  },
+  "params": [
+    {
+      "kind": "buffer",
+      "name": "expert_out",
+      "dtype": "bf16",
+      "shape": [
+        "S",
+        "H"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": -4.0,
+        "max": 4.0
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "src_slot",
+      "dtype": "i32",
+      "shape": [
+        "W",
+        "T",
+        "K"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": 0.0,
+        "max": 4095.0
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "weights",
+      "dtype": "f32",
+      "shape": [
+        "W",
+        "T",
+        "K"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": 0.0,
+        "max": 1.0
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "out",
+      "dtype": "bf16",
+      "shape": [
+        "W",
+        "T",
+        "H"
+      ],
+      "access": "out",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "scalar",
+      "name": "t_tokens",
+      "dtype": "u32",
+      "binds_dim": "T",
+      "positive": true
+    }
+  ],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true,
+    "tolerance": {
+      "abs_tol": 0.125,
+      "rel_tol": 0.02,
+      "scale": "magnitude"
+    }
+  },
+  "math": [
+    {
+      "op": "gather",
+      "out": "gathered",
+      "table": "expert_out",
+      "indices": "src_slot",
+      "axis": 0
+    },
+    {
+      "op": "reshape",
+      "out": "w_4d",
+      "input": "weights",
+      "shape": [
+        "W",
+        "T",
+        "K",
+        "1"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "weighted",
+      "func": "mul",
+      "inputs": [
+        "gathered",
+        "w_4d"
+      ],
+      "const_f64": null
+    },
+    {
+      "op": "reduce",
+      "out": "out",
+      "input": "weighted",
+      "kind": "sum",
+      "eps": null,
+      "axis": 2
+    }
+  ]
+}

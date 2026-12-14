@@ -78,6 +78,7 @@ struct ScopeFrame {
 struct Normalizer<'a> {
     module: &'a PtxModule,
     funcs: BTreeMap<&'a str, &'a PtxFunc>,
+    allowed_extern_funcs: &'a BTreeSet<String>,
     all_extern_names: BTreeSet<String>,
     extern_decl_order: Vec<PtxSmemDecl>,
     next_scope_id: u32,
@@ -99,7 +100,10 @@ struct ScopeSlice<'a> {
 }
 
 impl<'a> Normalizer<'a> {
-    fn new(module: &'a PtxModule) -> Result<Self, LowerError> {
+    fn new(
+        module: &'a PtxModule,
+        allowed_extern_funcs: &'a BTreeSet<String>,
+    ) -> Result<Self, LowerError> {
         let mut funcs = BTreeMap::new();
         for f in &module.funcs {
             if funcs.insert(f.name.as_str(), f).is_some() {
@@ -120,6 +124,7 @@ impl<'a> Normalizer<'a> {
         Ok(Self {
             module,
             funcs,
+            allowed_extern_funcs,
             all_extern_names,
             extern_decl_order,
             next_scope_id: 0,
@@ -665,6 +670,36 @@ impl<'a> Normalizer<'a> {
             ));
         };
         let Some(body) = &func.body else {
+            if self.allowed_extern_funcs.contains(callee_name) {
+                let guard = inst
+                    .guard
+                    .as_ref()
+                    .map(|g| Self::rewrite_guard(caller_frames, g));
+                let mut operands = Vec::new();
+                if !rets.is_empty() {
+                    operands.push(Operand::Tuple(
+                        rets.iter()
+                            .map(|r| Self::resolve_call_actual(caller_frames, r))
+                            .collect(),
+                    ));
+                }
+                operands.push(Operand::Ident(callee_name.to_string()));
+                if !args.is_empty() {
+                    operands.push(Operand::Tuple(
+                        args.iter()
+                            .map(|a| Self::resolve_call_actual(caller_frames, a))
+                            .collect(),
+                    ));
+                }
+                return self.push_inst(PtxInst {
+                    line: inst.line,
+                    site_id: 0,
+                    guard,
+                    opcode: "call".to_string(),
+                    modifiers: inst.modifiers.clone(),
+                    operands,
+                });
+            }
             return Err(LowerError::contract(
                 inst.line,
                 format!(
@@ -1043,7 +1078,17 @@ pub fn normalize_entry(
     module: &PtxModule,
     entry: &PtxEntry,
 ) -> Result<NormalizedEntry, LowerError> {
-    let mut norm = Normalizer::new(module)?;
+    normalize_entry_with_externs(module, entry, &BTreeSet::new())
+}
+
+/// Normalizes `entry` within `module`, preserving `call` instructions to explicitly declared
+/// external `.extern .func` transport symbols in `allowed_extern_funcs`.
+pub fn normalize_entry_with_externs(
+    module: &PtxModule,
+    entry: &PtxEntry,
+    allowed_extern_funcs: &BTreeSet<String>,
+) -> Result<NormalizedEntry, LowerError> {
+    let mut norm = Normalizer::new(module, allowed_extern_funcs)?;
     let root_scope = norm.alloc_scope_id();
     let mut frames = Vec::new();
     let entry_line = entry

@@ -83,6 +83,17 @@ impl TargetArch {
     {
         matches!(self, TargetArch::Sm120a)
     }
+
+    pub open spec fn spec_supports_multimem(self) -> bool {
+        matches!(self, TargetArch::Sm90a)
+    }
+
+    pub fn supports_multimem(self) -> (res: bool)
+        ensures
+            res == self.spec_supports_multimem(),
+    {
+        matches!(self, TargetArch::Sm90a)
+    }
 }
 
 /// Element and accumulator data types modeled across Hopper and Blackwell tensor/numeric checks.
@@ -314,11 +325,12 @@ pub enum SharedHazardKind {
     MbarrierOverlap,
 }
 
-/// Uniformity scope of a symbolic variable inside a CTA.
-/// Reused both to compute CTA/warpgroup/warp branch uniformity inside `verikernel-core` and to
-/// clone non-CTA-uniform variables across two threads `(t1, t2)` during dual-SMT discharge.
+/// Uniformity scope of a symbolic variable across a multi-GPU world and inside a CTA.
+/// Reused both to compute world/CTA/warpgroup/warp branch uniformity inside `verikernel-core` and
+/// to clone non-CTA-uniform variables across two threads `(t1, t2)` during dual-SMT discharge.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum VarScope {
+    WorldUniform,
     CtaUniform,
     WarpgroupUniform,
     WarpUniform,
@@ -326,14 +338,25 @@ pub enum VarScope {
 }
 
 impl VarScope {
+    pub open spec fn spec_is_world_uniform(self) -> bool {
+        matches!(self, VarScope::WorldUniform)
+    }
+
+    pub open spec fn spec_is_cta_uniform(self) -> bool {
+        matches!(self, VarScope::WorldUniform | VarScope::CtaUniform)
+    }
+
     pub open spec fn spec_is_warpgroup_uniform(self) -> bool {
-        matches!(self, VarScope::CtaUniform | VarScope::WarpgroupUniform)
+        matches!(self, VarScope::WorldUniform | VarScope::CtaUniform | VarScope::WarpgroupUniform)
     }
 
     pub open spec fn spec_is_warp_uniform(self) -> bool {
         matches!(
             self,
-            VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+            VarScope::WorldUniform
+                | VarScope::CtaUniform
+                | VarScope::WarpgroupUniform
+                | VarScope::WarpUniform
         )
     }
 }
@@ -390,10 +413,16 @@ pub open spec fn exprs_eq(a: Seq<LinearExpr>, b: Seq<LinearExpr>) -> bool {
 }
 
 impl LinearExpr {
+    pub open spec fn spec_is_world_uniform(&self) -> bool {
+        forall|i: int|
+            #![trigger self.terms@[i]]
+            0 <= i < self.terms@.len() ==> self.terms@[i].scope.spec_is_world_uniform()
+    }
+
     pub open spec fn spec_is_cta_uniform(&self) -> bool {
         forall|i: int|
             #![trigger self.terms@[i]]
-            0 <= i < self.terms@.len() ==> self.terms@[i].scope == VarScope::CtaUniform
+            0 <= i < self.terms@.len() ==> self.terms@[i].scope.spec_is_cta_uniform()
     }
 
     pub open spec fn spec_is_warpgroup_uniform(&self) -> bool {
@@ -412,6 +441,7 @@ impl LinearExpr {
         ensures
             res.constant == c,
             res.terms@.len() == 0,
+            res.spec_is_world_uniform(),
             res.spec_is_cta_uniform(),
             res.spec_is_warpgroup_uniform(),
             res.spec_is_warp_uniform(),
@@ -430,6 +460,27 @@ impl LinearExpr {
         LinearExpr { terms, constant: 0 }
     }
 
+    pub fn is_world_uniform(&self) -> (res: bool)
+        ensures
+            res == self.spec_is_world_uniform(),
+    {
+        let mut i: usize = 0;
+        while i < self.terms.len()
+            invariant
+                0 <= i <= self.terms@.len(),
+                forall|j: int|
+                    #![trigger self.terms@[j]]
+                    0 <= j < i ==> self.terms@[j].scope.spec_is_world_uniform(),
+            decreases self.terms@.len() - i,
+        {
+            if !matches!(self.terms[i].scope, VarScope::WorldUniform) {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
     pub fn is_cta_uniform(&self) -> (res: bool)
         ensures
             res == self.spec_is_cta_uniform(),
@@ -440,10 +491,10 @@ impl LinearExpr {
                 0 <= i <= self.terms@.len(),
                 forall|j: int|
                     #![trigger self.terms@[j]]
-                    0 <= j < i ==> self.terms@[j].scope == VarScope::CtaUniform,
+                    0 <= j < i ==> self.terms@[j].scope.spec_is_cta_uniform(),
             decreases self.terms@.len() - i,
         {
-            if !matches!(self.terms[i].scope, VarScope::CtaUniform) {
+            if !matches!(self.terms[i].scope, VarScope::WorldUniform | VarScope::CtaUniform) {
                 return false;
             }
             i = i + 1;
@@ -464,7 +515,10 @@ impl LinearExpr {
                     0 <= j < i ==> self.terms@[j].scope.spec_is_warpgroup_uniform(),
             decreases self.terms@.len() - i,
         {
-            if !matches!(self.terms[i].scope, VarScope::CtaUniform | VarScope::WarpgroupUniform) {
+            if !matches!(
+                self.terms[i].scope,
+                VarScope::WorldUniform | VarScope::CtaUniform | VarScope::WarpgroupUniform
+            ) {
                 return false;
             }
             i = i + 1;
@@ -487,7 +541,10 @@ impl LinearExpr {
         {
             if !matches!(
                 self.terms[i].scope,
-                VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+                VarScope::WorldUniform
+                    | VarScope::CtaUniform
+                    | VarScope::WarpgroupUniform
+                    | VarScope::WarpUniform
             ) {
                 return false;
             }
@@ -560,7 +617,8 @@ impl LinearExpr {
                 != other.terms[i].var_id
                 || !matches!(
                     (self.terms[i].scope, other.terms[i].scope),
-                    (VarScope::CtaUniform, VarScope::CtaUniform)
+                    (VarScope::WorldUniform, VarScope::WorldUniform)
+                        | (VarScope::CtaUniform, VarScope::CtaUniform)
                         | (VarScope::WarpgroupUniform, VarScope::WarpgroupUniform)
                         | (VarScope::WarpUniform, VarScope::WarpUniform)
                         | (VarScope::ThreadLocal, VarScope::ThreadLocal)
@@ -745,6 +803,10 @@ pub struct LinearCmp {
 }
 
 impl LinearCmp {
+    pub open spec fn spec_is_world_uniform(&self) -> bool {
+        self.lhs.spec_is_world_uniform() && self.rhs.spec_is_world_uniform()
+    }
+
     pub open spec fn spec_is_cta_uniform(&self) -> bool {
         self.lhs.spec_is_cta_uniform() && self.rhs.spec_is_cta_uniform()
     }
@@ -755,6 +817,13 @@ impl LinearCmp {
 
     pub open spec fn spec_is_warp_uniform(&self) -> bool {
         self.lhs.spec_is_warp_uniform() && self.rhs.spec_is_warp_uniform()
+    }
+
+    pub fn is_world_uniform(&self) -> (res: bool)
+        ensures
+            res == self.spec_is_world_uniform(),
+    {
+        self.lhs.is_world_uniform() && self.rhs.is_world_uniform()
     }
 
     pub fn is_cta_uniform(&self) -> (res: bool)
@@ -891,8 +960,16 @@ pub struct BranchCond {
 }
 
 impl BranchCond {
+    pub open spec fn spec_is_world_uniform(&self) -> bool {
+        self.residual_scope.spec_is_world_uniform() && (forall|i: int|
+            0 <= i < self.when_true@.len() ==> (
+            #[trigger] self.when_true@[i]).spec_is_world_uniform()) && (forall|j: int|
+            0 <= j < self.when_false@.len() ==> (
+            #[trigger] self.when_false@[j]).spec_is_world_uniform())
+    }
+
     pub open spec fn spec_is_cta_uniform(&self) -> bool {
-        matches!(self.residual_scope, VarScope::CtaUniform) && (forall|i: int|
+        self.residual_scope.spec_is_cta_uniform() && (forall|i: int|
             0 <= i < self.when_true@.len() ==> (
             #[trigger] self.when_true@[i]).spec_is_cta_uniform()) && (forall|j: int|
             0 <= j < self.when_false@.len() ==> (
@@ -924,7 +1001,7 @@ impl BranchCond {
         BranchCond {
             when_true: wt,
             when_false: wf,
-            residual_scope: VarScope::CtaUniform,
+            residual_scope: VarScope::WorldUniform,
             exact_partition: true,
         }
     }
@@ -953,18 +1030,59 @@ impl BranchCond {
         }
     }
 
-    pub fn is_cta_uniform(&self) -> (res: bool)
+    pub fn is_world_uniform(&self) -> (res: bool)
         ensures
-            res == self.spec_is_cta_uniform(),
+            res == self.spec_is_world_uniform(),
     {
-        if !matches!(self.residual_scope, VarScope::CtaUniform) {
+        if !matches!(self.residual_scope, VarScope::WorldUniform) {
             return false;
         }
         let mut i: usize = 0;
         while i < self.when_true.len()
             invariant
                 0 <= i <= self.when_true@.len(),
-                matches!(self.residual_scope, VarScope::CtaUniform),
+                self.residual_scope.spec_is_world_uniform(),
+                forall|k: int|
+                    0 <= k < i ==> (#[trigger] self.when_true@[k]).spec_is_world_uniform(),
+            decreases self.when_true@.len() - i,
+        {
+            if !self.when_true[i].is_world_uniform() {
+                return false;
+            }
+            i = i + 1;
+        }
+        let mut j: usize = 0;
+        while j < self.when_false.len()
+            invariant
+                0 <= j <= self.when_false@.len(),
+                self.residual_scope.spec_is_world_uniform(),
+                forall|k: int|
+                    0 <= k < self.when_true@.len() ==> (
+                    #[trigger] self.when_true@[k]).spec_is_world_uniform(),
+                forall|k: int|
+                    0 <= k < j ==> (#[trigger] self.when_false@[k]).spec_is_world_uniform(),
+            decreases self.when_false@.len() - j,
+        {
+            if !self.when_false[j].is_world_uniform() {
+                return false;
+            }
+            j = j + 1;
+        }
+        true
+    }
+
+    pub fn is_cta_uniform(&self) -> (res: bool)
+        ensures
+            res == self.spec_is_cta_uniform(),
+    {
+        if !matches!(self.residual_scope, VarScope::WorldUniform | VarScope::CtaUniform) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.when_true.len()
+            invariant
+                0 <= i <= self.when_true@.len(),
+                self.residual_scope.spec_is_cta_uniform(),
                 forall|k: int| 0 <= k < i ==> (#[trigger] self.when_true@[k]).spec_is_cta_uniform(),
             decreases self.when_true@.len() - i,
         {
@@ -977,7 +1095,7 @@ impl BranchCond {
         while j < self.when_false.len()
             invariant
                 0 <= j <= self.when_false@.len(),
-                matches!(self.residual_scope, VarScope::CtaUniform),
+                self.residual_scope.spec_is_cta_uniform(),
                 forall|k: int|
                     0 <= k < self.when_true@.len() ==> (
                     #[trigger] self.when_true@[k]).spec_is_cta_uniform(),
@@ -997,7 +1115,10 @@ impl BranchCond {
         ensures
             res == self.spec_is_warpgroup_uniform(),
     {
-        if !matches!(self.residual_scope, VarScope::CtaUniform | VarScope::WarpgroupUniform) {
+        if !matches!(
+            self.residual_scope,
+            VarScope::WorldUniform | VarScope::CtaUniform | VarScope::WarpgroupUniform
+        ) {
             return false;
         }
         let mut i: usize = 0;
@@ -1040,7 +1161,10 @@ impl BranchCond {
     {
         if !matches!(
             self.residual_scope,
-            VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+            VarScope::WorldUniform
+                | VarScope::CtaUniform
+                | VarScope::WarpgroupUniform
+                | VarScope::WarpUniform
         ) {
             return false;
         }
@@ -1123,12 +1247,29 @@ impl BufferContract {
     }
 }
 
+/// Addressing view class of a bound kernel buffer parameter.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum BufferViewKind {
+    DefaultOrLocal,
+    PeerTable,
+    Multicast,
+}
+
 /// Positional PTX `.entry` parameter binding projected from ABI resolution.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct EntryParamContract {
     pub param_idx: u32,
     pub bound_buf_id: Option<u32>,
     pub is_tensor_map: bool,
+    pub view_kind: BufferViewKind,
+}
+
+/// Cross-rank synchronization channel declaration (`PeerMailbox` or `sm_90a` `MulticastCounter`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct SyncChannelContract {
+    pub channel_id: u32,
+    pub max_ctas: u32,
+    pub uses_multicast: bool,
 }
 
 /// Shared-memory region declaration (static array or canonical `.extern .shared` dynamic slab).
@@ -1177,6 +1318,27 @@ pub struct LaunchContract {
     pub warpgroup_id_var: Option<u32>,
     /// Canonical `WarpUniform` CTA warp index (`0 .. block_threads / 32`) variable ID, if bound.
     pub warp_id_var: Option<u32>,
+    /// Optional multi-GPU SPMD group size expression (`>= 2`) for symmetric/peer communication kernels.
+    pub world_size: Option<LinearExpr>,
+    /// Canonical `CtaUniform` rank index (`0 .. world_size`) variable ID, if bound.
+    pub rank_var: Option<u32>,
+    /// Declared cross-rank `.sys` synchronization channels (`PeerMailbox` or `MulticastCounter`).
+    pub sync_channels: Vec<SyncChannelContract>,
+}
+
+/// Global store transport mode for unified DRF, proxy-alias, and async remote write tracking.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum GlobalStoreMode {
+    Unicast,
+    Multicast,
+    AsyncRemotePut,
+}
+
+/// Canonical cross-rank `.sys` barrier arrival/wait protocol kind.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum CrossRankSyncKind {
+    WarpParallelMailbox,
+    ElectedMulticastCounter,
 }
 
 /// Global operand span for TMA linear (`cp.async.bulk`) or tiled (`cp.async.bulk.tensor`) transfers.
@@ -1207,6 +1369,8 @@ pub enum CoreInst {
         width_elems: u32,
         addr_width: AddrWidth,
         cache_hint: CacheHint,
+        is_multimem_reduce: bool,
+        is_cross_rank: bool,
     },
     /// Unified N-D global store or commutative atomic (innermost axis `0` first).
     GlobalStore {
@@ -1217,6 +1381,8 @@ pub enum CoreInst {
         atomic: Option<(AtomicOp, AtomicScope)>,
         /// Optional slot-index expression checked non-zero for `null_slot_protected` buffers.
         slot_expr: Option<LinearExpr>,
+        store_mode: GlobalStoreMode,
+        is_cross_rank: bool,
     },
     SharedLoad {
         region_id: u32,
@@ -1270,6 +1436,32 @@ pub enum CoreInst {
     BulkCommit,
     BulkWaitGroup { max_pending: u32, read_only: bool },
     FenceProxyAsyncShared,
+    FenceProxyAlias,
+    RemotePutWait,
+    /// Auxiliary table load (peer pointer table, sync mailbox peer table, or persistent step
+    /// epoch array) whose 1D index must satisfy `0 <= index < len` under active path guards.
+    AuxTableLoad { table_id: u32, index: LinearExpr, len: LinearExpr },
+    CrossRankArrive {
+        channel_id: u32,
+        sync_kind: CrossRankSyncKind,
+        cta_coord: LinearExpr,
+        scope: AtomicScope,
+        is_release: bool,
+        epoch_step: u32,
+        active_lanes: Option<LinearExpr>,
+        lane_var_id: Option<u32>,
+    },
+    CrossRankWait {
+        channel_id: u32,
+        sync_kind: CrossRankSyncKind,
+        cta_coord: LinearExpr,
+        scope: AtomicScope,
+        is_acquire: bool,
+        epoch_step: u32,
+        active_lanes: Option<LinearExpr>,
+        lane_var_id: Option<u32>,
+    },
+    StepEpochCommit { channel_id: u32, cta_coord: LinearExpr, epoch_step: u32 },
     BarSync,
     NamedBarSync { bar_id: u32, thread_count: u32 },
     NamedBarArrive { bar_id: u32, thread_count: u32 },
@@ -1535,6 +1727,19 @@ pub enum ViolationKind {
     TmaMulticastRequiresSm90aCluster,
     InvalidNamedBarrier,
     InvalidSetMaxNReg,
+    MixedPeerAndMulticastViews,
+    MultimemRequiresSm90a,
+    MultimemRequiresMulticastView,
+    CrossRankSyncRequiresSysReleaseAcquire,
+    CrossRankBarrierDivergence,
+    CrossRankBarrierMissingPreCtaSync,
+    CrossRankBarrierMissingPostCtaSync,
+    CrossRankEpochAlias,
+    MissingOrMismatchedEpochCommit,
+    UnsynchronizedCrossRankAccessOnEntry,
+    UnsynchronizedCrossRankAccessOnExit,
+    MissingProxyAliasFence,
+    UnflushedAsyncRemoteWrite,
 }
 
 /// Actionable violation with domain attribution and exact source `site_id`.
@@ -1620,6 +1825,9 @@ pub enum ArithObligation {
         other_guards: Vec<LinearCmp>,
         is_waw: bool,
         require_distinct_threads: bool,
+        require_distinct_ctas: bool,
+        broadcast_rank_axis: bool,
+        other_broadcast_rank_axis: bool,
         atomic_same_addr_scope: Option<AtomicScope>,
     },
     ClusterRankInBounds {

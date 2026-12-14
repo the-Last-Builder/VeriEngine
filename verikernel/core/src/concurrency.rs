@@ -1,5 +1,6 @@
 //! Verus-verified named warpgroup barrier partition exactness and `mbarrier` epoch/ring
 //! progress checkers for `verikernel-core`.
+use crate::ir::{AtomicScope, CrossRankSyncKind, TargetArch};
 #[cfg(verus_only)]
 use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse};
 use vstd::prelude::*;
@@ -195,6 +196,106 @@ pub proof fn lemma_mbarrier_ring_slot_phase_alternates(iter: nat, stages: nat)
     lemma_fundamental_div_mod_converse((iter + stages) as int, stages as int, q + 1, r);
     assert(mbarrier_ring_slot(iter + stages, stages) == mbarrier_ring_slot(iter, stages));
     assert(((iter + stages) / stages) == (iter / stages) + 1);
+}
+
+/// Cross-rank `.sys` release-acquire barrier epoch progress obligation.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct CrossRankBarrierEpoch {
+    pub kind: CrossRankSyncKind,
+    pub target_sm: TargetArch,
+    pub world_uniform: bool,
+    pub scope: AtomicScope,
+    pub is_release: bool,
+    pub is_acquire: bool,
+    pub prev_epoch_step: u32,
+    pub arrived_step: u32,
+    pub waited_step: u32,
+    pub lanes_match_world: bool,
+    pub in_elect_one: bool,
+    pub uses_multicast_channel: bool,
+}
+
+/// Well-formedness and deadlock-freedom specification for a single cross-rank `.sys` barrier epoch.
+pub open spec fn spec_cross_rank_barrier_progress(ep: CrossRankBarrierEpoch) -> bool {
+    ep.world_uniform && matches!(ep.scope, AtomicScope::Sys) && ep.is_release && ep.is_acquire
+        && ep.arrived_step == ep.waited_step && ep.waited_step > ep.prev_epoch_step
+        && match ep.kind {
+        CrossRankSyncKind::WarpParallelMailbox => ep.lanes_match_world
+            && !ep.uses_multicast_channel,
+        CrossRankSyncKind::ElectedMulticastCounter => ep.in_elect_one
+            && ep.target_sm.spec_supports_multimem() && ep.uses_multicast_channel,
+    }
+}
+
+/// Executable Verus-verified checker for cross-rank `.sys` barrier progress and SPMD arrival
+/// completeness.
+pub fn check_cross_rank_barrier_progress(ep: &CrossRankBarrierEpoch) -> (res: bool)
+    ensures
+        res == spec_cross_rank_barrier_progress(*ep),
+{
+    if !ep.world_uniform || !matches!(ep.scope, AtomicScope::Sys) || !ep.is_release
+        || !ep.is_acquire || ep.arrived_step != ep.waited_step || ep.waited_step
+        <= ep.prev_epoch_step {
+        return false;
+    }
+    match ep.kind {
+        CrossRankSyncKind::WarpParallelMailbox => ep.lanes_match_world
+            && !ep.uses_multicast_channel,
+        CrossRankSyncKind::ElectedMulticastCounter => ep.in_elect_one
+            && ep.target_sm.supports_multimem() && ep.uses_multicast_channel,
+    }
+}
+
+/// Signed 32-bit modular difference `((obs - target) mod 2^32)` interpreted in `[-2^31, 2^31)`.
+pub open spec fn spec_mod_u32_signed_diff(obs: nat, target: nat) -> int {
+    let raw: int = ((obs as int) - (target as int)) % 4294967296int;
+    if raw >= 2147483648int {
+        raw - 4294967296int
+    } else {
+        raw
+    }
+}
+
+/// Proves that a wrapping `u32` monotonic counter starting at `e0 * factor` stays strictly negative
+/// in signed modular difference before reaching `(e0 + delta) * factor` (`0 <= progress < delta * factor < 2^31`)
+/// and becomes `>= 0` upon reaching `(e0 + delta) * factor`, regardless of `2^32` wraparound.
+pub proof fn lemma_modular_u32_epoch_diff_progress(base: nat, delta: nat, progress: nat)
+    requires
+        1 <= delta < 2147483648nat,
+        0 <= progress <= delta,
+    ensures
+        progress < delta ==> spec_mod_u32_signed_diff(
+            (base + progress) % 4294967296nat,
+            (base + delta) % 4294967296nat,
+        ) < 0,
+        progress == delta ==> spec_mod_u32_signed_diff(
+            (base + progress) % 4294967296nat,
+            (base + delta) % 4294967296nat,
+        ) == 0,
+{
+    let m: int = 4294967296int;
+    let obs: int = ((base + progress) % 4294967296nat) as int;
+    let tgt: int = ((base + delta) % 4294967296nat) as int;
+    let gap: int = (delta as int) - (progress as int);
+    assert(0 <= gap < 2147483648int);
+    assert((obs - tgt) % m == (-gap) % m) by (nonlinear_arith)
+        requires
+            m == 4294967296int,
+            obs == ((base + progress) as int) % m,
+            tgt == ((base + delta) as int) % m,
+            gap == (delta as int) - (progress as int),
+    ;
+    if progress == delta {
+        assert(gap == 0);
+        assert((-gap) % m == 0);
+    } else {
+        assert(1 <= gap < 2147483648int);
+        let r: int = m - gap;
+        assert(2147483648int < r < m);
+        assert((-gap) == (-1) * m + r);
+        lemma_fundamental_div_mod_converse(-gap, m, -1, r);
+        assert((-gap) % m == r);
+    }
 }
 
 } // verus!

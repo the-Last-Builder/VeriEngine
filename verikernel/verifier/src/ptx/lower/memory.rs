@@ -18,8 +18,9 @@ use crate::ptx::sym::{
 use crate::spec::{BufferAccess, BufferElemInvariant, SpecDType};
 use std::collections::BTreeSet;
 use verikernel_core::ir::{
-    AddrWidth, AtomicScope, CacheHint, CmpOp, CoreInst, CoreStmt, DType, LinearCmp, LinearExpr,
-    MmaKind, SwizzleKind, TmaGlobalSpan, VarScope, WgmmaInputKind, WgmmaOperandA,
+    AddrWidth, AtomicScope, CacheHint, CmpOp, CoreInst, CoreStmt, CrossRankSyncKind, DType,
+    GlobalStoreMode, LinearCmp, LinearExpr, MmaKind, SwizzleKind, TmaGlobalSpan, VarScope,
+    WgmmaInputKind, WgmmaOperandA,
 };
 
 impl<'a> LowerCtx<'a> {
@@ -710,7 +711,63 @@ impl<'a> LowerCtx<'a> {
             else {
                 return Err(LowerError::contract(line, "malformed ld.param instruction"));
             };
-            let base_sym = if let Some(b) = self.buffers_by_param.get(base) {
+            let base_sym = if let Some(b) = self.local_slice_buffers_by_param.get(base) {
+                SymVal::GlobalPtr {
+                    buf_id: b.buf_id,
+                    byte_offset: Some(expr_const(*offset)),
+                    row_col: None,
+                    nd_coords: None,
+                    addr_width: AddrWidth::U64Offset,
+                    slot_expr: None,
+                    rank_coord: self.rank_expr.as_ref().map(LinearExpr::duplicate),
+                    is_multicast: false,
+                    is_cross_rank: false,
+                }
+            } else if let Some(b) = self.multicast_buffers_by_param.get(base) {
+                SymVal::GlobalPtr {
+                    buf_id: b.buf_id,
+                    byte_offset: Some(expr_const(*offset)),
+                    row_col: None,
+                    nd_coords: None,
+                    addr_width: AddrWidth::U64Offset,
+                    slot_expr: None,
+                    rank_coord: None,
+                    is_multicast: true,
+                    is_cross_rank: true,
+                }
+            } else if let Some(&target_buf_id) = self.peer_tables_by_param.get(base) {
+                SymVal::PeerTablePtr {
+                    target_buf_id,
+                    byte_offset: expr_const(*offset),
+                }
+            } else if let Some(&(ch_id, role)) = self.sync_params_by_param.get(base) {
+                match self.sync_param_sym(ch_id, role) {
+                    SymVal::SyncEpochPtr { channel_id, .. } => SymVal::SyncEpochPtr {
+                        channel_id,
+                        byte_offset: expr_const(*offset),
+                    },
+                    SymVal::SyncMailboxPeerTablePtr { channel_id, .. } => {
+                        SymVal::SyncMailboxPeerTablePtr {
+                            channel_id,
+                            byte_offset: expr_const(*offset),
+                        }
+                    }
+                    SymVal::SyncMailboxLocalPtr { channel_id, .. } => SymVal::SyncMailboxLocalPtr {
+                        channel_id,
+                        byte_offset: expr_const(*offset),
+                    },
+                    SymVal::SyncMulticastCounterPtr {
+                        channel_id,
+                        is_multicast,
+                        ..
+                    } => SymVal::SyncMulticastCounterPtr {
+                        channel_id,
+                        byte_offset: expr_const(*offset),
+                        is_multicast,
+                    },
+                    other => other,
+                }
+            } else if let Some(b) = self.buffers_by_param.get(base) {
                 SymVal::GlobalPtr {
                     buf_id: b.buf_id,
                     byte_offset: Some(expr_const(*offset)),
@@ -718,6 +775,9 @@ impl<'a> LowerCtx<'a> {
                     nd_coords: None,
                     addr_width: AddrWidth::U64Offset,
                     slot_expr: None,
+                    rank_coord: None,
+                    is_multicast: false,
+                    is_cross_rank: false,
                 }
             } else if let Some(sc) = self.scalars_by_param.get(base) {
                 SymVal::Linear {
@@ -778,7 +838,15 @@ impl<'a> LowerCtx<'a> {
 
         if !is_global && !is_shared {
             match inst.operands.get(1).map(|o| self.eval_operand(o, env)) {
-                Some(SymVal::GlobalPtr { .. }) => is_global = true,
+                Some(
+                    SymVal::GlobalPtr { .. }
+                    | SymVal::PeerTablePtr { .. }
+                    | SymVal::SyncEpochPtr { .. }
+                    | SymVal::SyncMailboxPeerTablePtr { .. }
+                    | SymVal::SyncMailboxPeerPtr { .. }
+                    | SymVal::SyncMailboxLocalPtr { .. }
+                    | SymVal::SyncMulticastCounterPtr { .. },
+                ) => is_global = true,
                 Some(SymVal::SharedPtr { .. }) => {}
                 _ => {
                     out.push(CoreStmt::Inst {
@@ -801,6 +869,184 @@ impl<'a> LowerCtx<'a> {
         })?;
 
         if is_global {
+            let addr_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+            match addr_sym {
+                Some(SymVal::PeerTablePtr {
+                    target_buf_id,
+                    byte_offset,
+                }) => {
+                    if width_bytes != 8 {
+                        return Err(LowerError::memory(
+                            line,
+                            format!("peer table load must be 64-bit, got {width_bytes} bytes"),
+                        ));
+                    }
+                    let Some(peer_rank) = expr_div_exact(&byte_offset, 8) else {
+                        return Err(LowerError::memory(
+                            line,
+                            "peer table pointer offset must be an 8-byte multiple",
+                        ));
+                    };
+                    let Some(ws_e) = self.world_size_expr.as_ref().map(LinearExpr::duplicate)
+                    else {
+                        return Err(LowerError::memory(
+                            line,
+                            "peer table load requires multi_gpu world_size expression",
+                        ));
+                    };
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::AuxTableLoad {
+                            table_id: target_buf_id,
+                            index: peer_rank.duplicate(),
+                            len: ws_e,
+                        },
+                    });
+                    let is_cross_rank = self.rank_expr.as_ref().is_none_or(|r| &peer_rank != r);
+                    let Some(Operand::Reg(dst)) = inst.operands.first() else {
+                        return Err(LowerError::memory(
+                            line,
+                            "peer table load requires a scalar 64-bit destination register",
+                        ));
+                    };
+                    env.regs.insert(
+                        dst.clone(),
+                        SymVal::GlobalPtr {
+                            buf_id: target_buf_id,
+                            byte_offset: Some(expr_const(0)),
+                            row_col: None,
+                            nd_coords: None,
+                            addr_width: AddrWidth::U64Offset,
+                            slot_expr: None,
+                            rank_coord: Some(peer_rank),
+                            is_multicast: false,
+                            is_cross_rank,
+                        },
+                    );
+                    return Ok(());
+                }
+                Some(SymVal::SyncMailboxPeerTablePtr {
+                    channel_id,
+                    byte_offset,
+                }) => {
+                    if width_bytes != 8 {
+                        return Err(LowerError::sync(
+                            line,
+                            format!(
+                                "sync mailbox peer table load must be 64-bit, got {width_bytes} bytes"
+                            ),
+                        ));
+                    }
+                    let Some(peer_rank) = expr_div_exact(&byte_offset, 8) else {
+                        return Err(LowerError::sync(
+                            line,
+                            "sync mailbox peer table offset must be an 8-byte multiple",
+                        ));
+                    };
+                    let Some(ws_e) = self.world_size_expr.as_ref().map(LinearExpr::duplicate)
+                    else {
+                        return Err(LowerError::sync(
+                            line,
+                            "sync mailbox peer table load requires multi_gpu world_size expression",
+                        ));
+                    };
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::AuxTableLoad {
+                            table_id: 0x8000_0000 | channel_id,
+                            index: peer_rank.duplicate(),
+                            len: ws_e,
+                        },
+                    });
+                    let Some(Operand::Reg(dst)) = inst.operands.first() else {
+                        return Err(LowerError::sync(
+                            line,
+                            "sync mailbox peer table load requires a scalar destination register",
+                        ));
+                    };
+                    env.regs.insert(
+                        dst.clone(),
+                        SymVal::SyncMailboxPeerPtr {
+                            channel_id,
+                            peer_rank,
+                            byte_offset: expr_const(0),
+                        },
+                    );
+                    return Ok(());
+                }
+                Some(SymVal::SyncEpochPtr {
+                    channel_id,
+                    byte_offset,
+                }) => {
+                    if width_bytes != 4 {
+                        return Err(LowerError::sync(
+                            line,
+                            format!("step epoch load must be 32-bit, got {width_bytes} bytes"),
+                        ));
+                    }
+                    let Some(cta_coord) = expr_div_exact(&byte_offset, 4) else {
+                        return Err(LowerError::sync(
+                            line,
+                            "step epoch pointer offset must be a 4-byte multiple",
+                        ));
+                    };
+                    let Some(max_ctas) = self
+                        .launch
+                        .multi_gpu
+                        .as_ref()
+                        .and_then(|mg| mg.sync_channels.values().nth(channel_id as usize))
+                        .map(|c| c.max_ctas)
+                    else {
+                        return Err(LowerError::sync(
+                            line,
+                            format!("unknown sync channel id {channel_id} on step epoch load"),
+                        ));
+                    };
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::AuxTableLoad {
+                            table_id: 0x8000_0000 | channel_id,
+                            index: cta_coord.duplicate(),
+                            len: expr_const(i64::from(max_ctas)),
+                        },
+                    });
+                    let Some(Operand::Reg(dst)) = inst.operands.first() else {
+                        return Err(LowerError::sync(
+                            line,
+                            "step epoch load requires a scalar destination register",
+                        ));
+                    };
+                    env.regs.insert(
+                        dst.clone(),
+                        SymVal::EpochVal {
+                            channel_id,
+                            cta_coord,
+                            delta: 0,
+                            factor: 1,
+                        },
+                    );
+                    return Ok(());
+                }
+                Some(
+                    SymVal::SyncMailboxLocalPtr { .. }
+                    | SymVal::SyncMulticastCounterPtr { .. }
+                    | SymVal::SyncMailboxPeerPtr { .. },
+                ) => {
+                    return Err(LowerError::sync(
+                        line,
+                        "bare load from cross-rank sync channel outside a verified flag spin-wait loop is forbidden",
+                    ));
+                }
+                Some(SymVal::GlobalPtr {
+                    is_multicast: true, ..
+                }) => {
+                    return Err(LowerError::contract(
+                        line,
+                        "unicast ld.global cannot target a multicast buffer view; use multimem.ld_reduce",
+                    ));
+                }
+                _ => {}
+            }
             let has_evict_policy =
                 inst.modifiers.iter().any(|m| m.contains("L2::cache_hint"))
                     || inst.operands.iter().skip(2).any(|o| {
@@ -815,9 +1061,15 @@ impl<'a> LowerCtx<'a> {
             } else {
                 CacheHint::None
             };
-            let addr_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+            let is_cross_rank = matches!(
+                addr_sym.as_ref(),
+                Some(SymVal::GlobalPtr {
+                    is_cross_rank: true,
+                    ..
+                })
+            );
             let linear_elem_offset = self.extract_linear_elem_offset(addr_sym.as_ref());
-            let addr_uniform = sym_scope_opt(addr_sym.as_ref()) == VarScope::CtaUniform;
+            let addr_scope = sym_scope_opt(addr_sym.as_ref());
             let addr_is_resolved_ptr = matches!(
                 addr_sym.as_ref(),
                 Some(SymVal::GlobalPtr {
@@ -843,6 +1095,7 @@ impl<'a> LowerCtx<'a> {
                     )
                 })
                 .unwrap_or_else(|| (String::new(), false, 0, None));
+            let origin_coords: Vec<LinearExpr> = coords.iter().map(LinearExpr::duplicate).collect();
             self.sites.global_sites.insert(
                 site_id,
                 GlobalSiteMeta {
@@ -856,11 +1109,11 @@ impl<'a> LowerCtx<'a> {
                     width_bytes,
                     guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
                     is_store: false,
+                    is_multimem_reduce: false,
+                    broadcast_rank_axis: false,
                 },
             );
             let load_coord = row.duplicate();
-            let origin_row = row.duplicate();
-            let origin_col = col.duplicate();
             out.push(CoreStmt::Inst {
                 site_id,
                 inst: CoreInst::GlobalLoad {
@@ -869,10 +1122,12 @@ impl<'a> LowerCtx<'a> {
                     width_elems,
                     addr_width,
                     cache_hint,
+                    is_multimem_reduce: false,
+                    is_cross_rank,
                 },
             });
-            let scope = if addr_uniform {
-                VarScope::CtaUniform
+            let scope = if matches!(addr_scope, VarScope::WorldUniform | VarScope::CtaUniform) {
+                addr_scope
             } else {
                 VarScope::ThreadLocal
             };
@@ -920,8 +1175,7 @@ impl<'a> LowerCtx<'a> {
                                     vid,
                                     ArrayReadOrigin {
                                         src_buf_id: buf_id,
-                                        row: origin_row,
-                                        col: origin_col,
+                                        coords: origin_coords,
                                     },
                                 );
                             }
@@ -947,7 +1201,7 @@ impl<'a> LowerCtx<'a> {
         // Shared load
         let (region_id, byte_offset, inferred_swizzle, target_rank) =
             self.resolve_shared_addr_op(inst.operands.get(1), env, line)?;
-        let addr_uniform = byte_offset.is_cta_uniform();
+        let addr_scope = crate::ptx::sym::expr_scope(&byte_offset);
         let (swizzle, swizzle_row) = match inferred_swizzle.as_ref() {
             Some(s) => (s.kind, s.row_expr.as_ref().map(LinearExpr::duplicate)),
             None => (SwizzleKind::Linear, None),
@@ -978,8 +1232,8 @@ impl<'a> LowerCtx<'a> {
                 swizzle_row,
             },
         });
-        let scope = if addr_uniform {
-            VarScope::CtaUniform
+        let scope = if matches!(addr_scope, VarScope::WorldUniform | VarScope::CtaUniform) {
+            addr_scope
         } else {
             VarScope::ThreadLocal
         };
@@ -1050,7 +1304,10 @@ impl<'a> LowerCtx<'a> {
                 let rem_warp_uniform = rem.terms.iter().all(|tm| {
                     matches!(
                         tm.scope,
-                        VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+                        VarScope::WorldUniform
+                            | VarScope::CtaUniform
+                            | VarScope::WarpgroupUniform
+                            | VarScope::WarpUniform
                     )
                 });
                 if rem_warp_uniform
@@ -1096,7 +1353,15 @@ impl<'a> LowerCtx<'a> {
         }
         if !is_global && !is_shared {
             match inst.operands.first().map(|o| self.eval_operand(o, env)) {
-                Some(SymVal::GlobalPtr { .. }) => is_global = true,
+                Some(
+                    SymVal::GlobalPtr { .. }
+                    | SymVal::PeerTablePtr { .. }
+                    | SymVal::SyncEpochPtr { .. }
+                    | SymVal::SyncMailboxPeerTablePtr { .. }
+                    | SymVal::SyncMailboxPeerPtr { .. }
+                    | SymVal::SyncMailboxLocalPtr { .. }
+                    | SymVal::SyncMulticastCounterPtr { .. },
+                ) => is_global = true,
                 Some(SymVal::SharedPtr { .. }) => {}
                 _ => {
                     out.push(CoreStmt::Inst {
@@ -1165,6 +1430,148 @@ impl<'a> LowerCtx<'a> {
         }
 
         if is_global {
+            let addr_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
+            match addr_sym {
+                Some(SymVal::SyncEpochPtr {
+                    channel_id,
+                    byte_offset,
+                }) => {
+                    if width_bytes != 4 {
+                        return Err(LowerError::sync(
+                            line,
+                            format!("step epoch commit must be 32-bit, got {width_bytes} bytes"),
+                        ));
+                    }
+                    let Some(cta_coord) = expr_div_exact(&byte_offset, 4) else {
+                        return Err(LowerError::sync(
+                            line,
+                            "step epoch commit offset must be a 4-byte multiple",
+                        ));
+                    };
+                    let val_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                    let Some(SymVal::EpochVal {
+                        channel_id: v_ch,
+                        cta_coord: v_cta,
+                        delta,
+                        factor: 1,
+                    }) = val_sym
+                    else {
+                        return Err(LowerError::sync(
+                            line,
+                            "step epoch commit must store a monotonic EpochVal derived from the same channel",
+                        ));
+                    };
+                    if v_ch != channel_id || v_cta != cta_coord {
+                        return Err(LowerError::sync(
+                            line,
+                            "step epoch commit channel or CTA coordinate disagrees with loaded epoch",
+                        ));
+                    }
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::StepEpochCommit {
+                            channel_id,
+                            cta_coord,
+                            epoch_step: delta,
+                        },
+                    });
+                    return Ok(());
+                }
+                Some(SymVal::SyncMailboxPeerPtr {
+                    channel_id,
+                    peer_rank,
+                    byte_offset,
+                }) => {
+                    if width_bytes != 4 {
+                        return Err(LowerError::sync(
+                            line,
+                            format!(
+                                "cross-rank mailbox arrival store must be 32-bit, got {width_bytes} bytes"
+                            ),
+                        ));
+                    }
+                    let Some(elem_off) = expr_div_exact(&byte_offset, 4) else {
+                        return Err(LowerError::sync(
+                            line,
+                            "cross-rank mailbox arrival offset must be a 4-byte multiple",
+                        ));
+                    };
+                    let val_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                    let Some(SymVal::EpochVal {
+                        channel_id: v_ch,
+                        cta_coord,
+                        delta,
+                        factor: 1,
+                    }) = val_sym
+                    else {
+                        return Err(LowerError::sync(
+                            line,
+                            "cross-rank mailbox arrival must store a monotonic EpochVal (e0 + step)",
+                        ));
+                    };
+                    if v_ch != channel_id {
+                        return Err(LowerError::sync(
+                            line,
+                            "cross-rank mailbox arrival EpochVal comes from a different sync channel",
+                        ));
+                    }
+                    let is_unit_lane = peer_rank.constant == 0
+                        && peer_rank.terms.len() == 1
+                        && peer_rank.terms[0].coeff == 1
+                        && matches!(peer_rank.terms[0].scope, VarScope::ThreadLocal);
+                    if !is_unit_lane {
+                        return Err(LowerError::sync(
+                            line,
+                            "warp-parallel mailbox arrival must index peers by a unit thread/lane coordinate",
+                        ));
+                    }
+                    let expected_slot =
+                        self.expected_mailbox_slot(&cta_coord, self.rank_expr.as_ref());
+                    if expected_slot.as_ref() != Some(&elem_off) {
+                        return Err(LowerError::sync(
+                            line,
+                            "cross-rank mailbox arrival must write to slot `cta_coord * W + my_rank`",
+                        ));
+                    }
+                    let lane_var_id = Some(peer_rank.terms[0].var_id);
+                    let scope = parse_mem_scope(inst, AtomicScope::Gpu);
+                    let is_release = inst.has_modifier("release");
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::CrossRankArrive {
+                            channel_id,
+                            sync_kind: CrossRankSyncKind::WarpParallelMailbox,
+                            cta_coord,
+                            scope,
+                            is_release,
+                            epoch_step: delta,
+                            active_lanes: self.world_size_expr.as_ref().map(LinearExpr::duplicate),
+                            lane_var_id,
+                        },
+                    });
+                    return Ok(());
+                }
+                Some(SymVal::GlobalPtr {
+                    is_multicast: true, ..
+                }) => {
+                    return Err(LowerError::contract(
+                        line,
+                        "unicast st.global cannot target a multicast buffer view; use multimem.st",
+                    ));
+                }
+                Some(
+                    SymVal::PeerTablePtr { .. }
+                    | SymVal::SyncMailboxPeerTablePtr { .. }
+                    | SymVal::SyncMailboxLocalPtr { .. }
+                    | SymVal::SyncMulticastCounterPtr { .. },
+                ) => {
+                    return Err(LowerError::memory(
+                        line,
+                        "illegal unicast store to peer pointer table or local sync channel buffer",
+                    ));
+                }
+                _ => {}
+            }
             if inst.modifiers.iter().any(|m| m.contains("L2::cache_hint"))
                 && self.launch.cuda_minor_version < 4
             {
@@ -1173,7 +1580,13 @@ impl<'a> LowerCtx<'a> {
                     "st.global L2::cache_hint is unsafe before CUDA 13.4",
                 ));
             }
-            let addr_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
+            let is_cross_rank = matches!(
+                addr_sym.as_ref(),
+                Some(SymVal::GlobalPtr {
+                    is_cross_rank: true,
+                    ..
+                })
+            );
             let linear_elem_offset = self.extract_linear_elem_offset(addr_sym.as_ref());
             let (buf_id, row, col, coords, width_elems, addr_width, slot_expr) =
                 self.decompose_global_ptr(addr_sym, width_bytes);
@@ -1197,6 +1610,8 @@ impl<'a> LowerCtx<'a> {
                     width_bytes,
                     guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
                     is_store: true,
+                    is_multimem_reduce: false,
+                    broadcast_rank_axis: false,
                 },
             );
             out.push(CoreStmt::Inst {
@@ -1208,6 +1623,8 @@ impl<'a> LowerCtx<'a> {
                     addr_width,
                     atomic: None,
                     slot_expr,
+                    store_mode: GlobalStoreMode::Unicast,
+                    is_cross_rank,
                 },
             });
             return Ok(());
@@ -1364,6 +1781,25 @@ impl<'a> LowerCtx<'a> {
 
         if is_global {
             let addr_sym = Some(self.eval_operand(mem_op, env));
+            if matches!(
+                addr_sym.as_ref(),
+                Some(SymVal::GlobalPtr {
+                    is_multicast: true,
+                    ..
+                })
+            ) {
+                return Err(LowerError::contract(
+                    line,
+                    "unicast atom/red cannot target a multicast buffer view; use multimem.red",
+                ));
+            }
+            let is_cross_rank = matches!(
+                addr_sym.as_ref(),
+                Some(SymVal::GlobalPtr {
+                    is_cross_rank: true,
+                    ..
+                })
+            );
             let (buf_id, row, col, coords, width_elems, addr_width, slot_expr) =
                 self.decompose_global_ptr(addr_sym, width_bytes);
             let core_coords: Vec<LinearExpr> =
@@ -1400,6 +1836,8 @@ impl<'a> LowerCtx<'a> {
                     addr_width,
                     atomic: Some((atomic_op, scope)),
                     slot_expr,
+                    store_mode: GlobalStoreMode::Unicast,
+                    is_cross_rank,
                 },
             });
         } else {
@@ -1990,6 +2428,423 @@ impl<'a> LowerCtx<'a> {
         (sfa_row, sfb_col)
     }
 
+    pub(super) fn lower_multimem(
+        &mut self,
+        inst: &PtxInst,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        if !inst.has_modifier("global") {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "multimem instruction `{}` requires `.global` state space",
+                    inst.full_mnemonic()
+                ),
+            ));
+        }
+
+        if inst.has_modifier("ld_reduce") {
+            if !inst.has_modifier("add") {
+                return Err(LowerError::contract(
+                    line,
+                    format!(
+                        "unsupported multimem.ld_reduce op in `{}` (canonical subset supports `.add`)",
+                        inst.full_mnemonic()
+                    ),
+                ));
+            }
+            let width_bytes = ptx_load_store_bytes(inst).ok_or_else(|| {
+                LowerError::contract(
+                    line,
+                    format!("cannot decode byte width for `{}`", inst.full_mnemonic()),
+                )
+            })?;
+            let addr_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+            let Some(SymVal::GlobalPtr {
+                buf_id,
+                is_multicast,
+                ..
+            }) = addr_sym.as_ref()
+            else {
+                return Err(LowerError::memory(
+                    line,
+                    format!(
+                        "`{}` address does not derive from a global buffer parameter",
+                        inst.full_mnemonic()
+                    ),
+                ));
+            };
+            if !is_multicast && self.multicast_buf_ids.contains(buf_id) {
+                return Err(LowerError::contract(
+                    line,
+                    "multimem.ld_reduce requires a multicast buffer view pointer, got unicast/local slice pointer",
+                ));
+            }
+            let linear_elem_offset = self.extract_linear_elem_offset(addr_sym.as_ref());
+            let (buf_id, row, col, coords, width_elems, addr_width, _) =
+                self.decompose_global_ptr(addr_sym, width_bytes);
+            let core_coords: Vec<LinearExpr> =
+                coords.iter().rev().map(LinearExpr::duplicate).collect();
+            let buf_name = self
+                .buffers_by_id
+                .get(&buf_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            self.sites.global_sites.insert(
+                site_id,
+                GlobalSiteMeta {
+                    buf_id,
+                    buf_name,
+                    row: row.duplicate(),
+                    col: col.duplicate(),
+                    coords,
+                    linear_elem_offset,
+                    width_elems,
+                    width_bytes,
+                    guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                    is_store: false,
+                    is_multimem_reduce: true,
+                    broadcast_rank_axis: true,
+                },
+            );
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::GlobalLoad {
+                    buf_id,
+                    coords: core_coords,
+                    width_elems,
+                    addr_width,
+                    cache_hint: CacheHint::None,
+                    is_multimem_reduce: true,
+                    is_cross_rank: true,
+                },
+            });
+            if let Some(dst_op) = inst.operands.first() {
+                env.invalidate_dst(dst_op, VarScope::ThreadLocal);
+            }
+            return Ok(());
+        }
+
+        if inst.has_modifier("st") {
+            let width_bytes = ptx_load_store_bytes(inst).ok_or_else(|| {
+                LowerError::contract(
+                    line,
+                    format!("cannot decode byte width for `{}`", inst.full_mnemonic()),
+                )
+            })?;
+            let addr_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
+            let Some(SymVal::GlobalPtr {
+                buf_id,
+                is_multicast,
+                ..
+            }) = addr_sym.as_ref()
+            else {
+                return Err(LowerError::memory(
+                    line,
+                    format!(
+                        "`{}` address does not derive from a global buffer parameter",
+                        inst.full_mnemonic()
+                    ),
+                ));
+            };
+            if !is_multicast && self.multicast_buf_ids.contains(buf_id) {
+                return Err(LowerError::contract(
+                    line,
+                    "multimem.st requires a multicast buffer view pointer, got unicast/local slice pointer",
+                ));
+            }
+            let linear_elem_offset = self.extract_linear_elem_offset(addr_sym.as_ref());
+            let (buf_id, row, col, coords, width_elems, addr_width, slot_expr) =
+                self.decompose_global_ptr(addr_sym, width_bytes);
+            let core_coords: Vec<LinearExpr> =
+                coords.iter().rev().map(LinearExpr::duplicate).collect();
+            let buf_name = self
+                .buffers_by_id
+                .get(&buf_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            self.sites.global_sites.insert(
+                site_id,
+                GlobalSiteMeta {
+                    buf_id,
+                    buf_name,
+                    row: row.duplicate(),
+                    col: col.duplicate(),
+                    coords,
+                    linear_elem_offset,
+                    width_elems,
+                    width_bytes,
+                    guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                    is_store: true,
+                    is_multimem_reduce: false,
+                    broadcast_rank_axis: true,
+                },
+            );
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::GlobalStore {
+                    buf_id,
+                    coords: core_coords,
+                    width_elems,
+                    addr_width,
+                    atomic: None,
+                    slot_expr,
+                    store_mode: GlobalStoreMode::Multicast,
+                    is_cross_rank: true,
+                },
+            });
+            return Ok(());
+        }
+
+        if inst.has_modifier("red") {
+            let addr_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
+            if let Some(SymVal::SyncMulticastCounterPtr {
+                channel_id,
+                byte_offset,
+                is_multicast,
+            }) = addr_sym
+            {
+                if !is_multicast {
+                    return Err(LowerError::contract(
+                        line,
+                        "multimem.red on sync counter requires the multicast view pointer, got local unicast pointer",
+                    ));
+                }
+                if !inst.has_modifier("add")
+                    || !(inst.has_modifier("u32") || inst.has_modifier("s32"))
+                {
+                    return Err(LowerError::sync(
+                        line,
+                        format!(
+                            "multicast counter arrival `{}` must use `.add.u32`",
+                            inst.full_mnemonic()
+                        ),
+                    ));
+                }
+                let inc_is_one = inst
+                    .operands
+                    .get(1)
+                    .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
+                    .and_then(|(e, _)| expr_as_const(&e))
+                    == Some(1);
+                if !inc_is_one {
+                    return Err(LowerError::sync(
+                        line,
+                        "multicast counter arrival must add constant `1` per rank",
+                    ));
+                }
+                let Some(cta_coord) = expr_div_exact(&byte_offset, 4) else {
+                    return Err(LowerError::sync(
+                        line,
+                        "multicast counter pointer offset must be a 4-byte multiple",
+                    ));
+                };
+                let scope = parse_mem_scope(inst, AtomicScope::Gpu);
+                let is_release = inst.has_modifier("release");
+                let step = {
+                    let entry = self.mc_arrive_steps.entry(channel_id).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    *entry
+                };
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::CrossRankArrive {
+                        channel_id,
+                        sync_kind: CrossRankSyncKind::ElectedMulticastCounter,
+                        cta_coord,
+                        scope,
+                        is_release,
+                        epoch_step: step,
+                        active_lanes: None,
+                        lane_var_id: None,
+                    },
+                });
+                return Ok(());
+            }
+
+            let atomic_op = parse_commutative_atomic_op(inst).ok_or_else(|| {
+                LowerError::contract(
+                    line,
+                    format!(
+                        "unsupported or missing multimem.red op in `{}`",
+                        inst.full_mnemonic()
+                    ),
+                )
+            })?;
+            let (dtype_str, width_bytes, dtype_ok) = parse_atomic_dtype(inst, atomic_op)
+                .ok_or_else(|| {
+                    LowerError::contract(
+                        line,
+                        format!(
+                            "unsupported multimem.red dtype in `{}`",
+                            inst.full_mnemonic()
+                        ),
+                    )
+                })?;
+            if !dtype_ok {
+                return Err(LowerError::contract(
+                    line,
+                    format!(
+                        "multimem.red op `{atomic_op:?}` invalid for `.{dtype_str}` in `{}`",
+                        inst.full_mnemonic()
+                    ),
+                ));
+            }
+            let Some(SymVal::GlobalPtr {
+                buf_id,
+                is_multicast,
+                ..
+            }) = addr_sym.as_ref()
+            else {
+                return Err(LowerError::memory(
+                    line,
+                    format!(
+                        "`{}` address does not derive from a global buffer or multicast sync counter",
+                        inst.full_mnemonic()
+                    ),
+                ));
+            };
+            if !is_multicast && self.multicast_buf_ids.contains(buf_id) {
+                return Err(LowerError::contract(
+                    line,
+                    "multimem.red requires a multicast buffer view pointer",
+                ));
+            }
+            let scope = parse_mem_scope(inst, AtomicScope::Sys);
+            let (buf_id, row, col, coords, width_elems, addr_width, slot_expr) =
+                self.decompose_global_ptr(addr_sym, width_bytes);
+            let core_coords: Vec<LinearExpr> =
+                coords.iter().rev().map(LinearExpr::duplicate).collect();
+            let buf_name = self
+                .buffers_by_id
+                .get(&buf_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            self.sites.atomic_sites.insert(
+                site_id,
+                AtomicSiteMeta {
+                    is_global: true,
+                    op: atomic_op,
+                    scope,
+                    dtype: dtype_str.to_string(),
+                    is_reduction: true,
+                    buf_id: Some(buf_id),
+                    buf_name: Some(buf_name),
+                    row: Some(row.duplicate()),
+                    col: Some(col.duplicate()),
+                    region_id: None,
+                    byte_offset: None,
+                    width_bytes,
+                    guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                },
+            );
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::GlobalStore {
+                    buf_id,
+                    coords: core_coords,
+                    width_elems,
+                    addr_width,
+                    atomic: Some((atomic_op, scope)),
+                    slot_expr,
+                    store_mode: GlobalStoreMode::Multicast,
+                    is_cross_rank: true,
+                },
+            });
+            return Ok(());
+        }
+
+        Err(LowerError::contract(
+            line,
+            format!(
+                "unsupported multimem variant `{}` (expected ld_reduce, st, or red)",
+                inst.full_mnemonic()
+            ),
+        ))
+    }
+
+    pub(super) fn expr_provably_nonneg(&self, e: &LinearExpr) -> bool {
+        if self.var_table.expr_is_provably_nonneg(e) || self.path_guards_imply_ge_zero(e) {
+            return true;
+        }
+        if let Some(dividend) = self.var_table.dividend_of_div_q(e) {
+            return self.var_table.expr_is_provably_nonneg(dividend)
+                || self.path_guards_imply_ge_zero(dividend);
+        }
+        false
+    }
+
+    fn path_guards_imply_ge_zero(&self, e: &LinearExpr) -> bool {
+        let neg_e = expr_scale(e, -1);
+        let e_plus_1 = expr_add(e, &expr_const(1));
+        let neg_e_minus_1 = expr_scale(&e_plus_1, -1);
+        for g in &self.path_guards {
+            let gd = expr_sub(&g.lhs, &g.rhs);
+            // `lhs >= rhs` <=> `gd >= 0`; `lhs <= rhs` <=> `-gd >= 0`
+            if gd == *e && matches!(g.op, CmpOp::Ge) {
+                return true;
+            }
+            if gd == neg_e && matches!(g.op, CmpOp::Le) {
+                return true;
+            }
+            // `e > -1` <=> `e + 1 > 0`
+            if gd == e_plus_1 && matches!(g.op, CmpOp::Gt) {
+                return true;
+            }
+            if gd == neg_e_minus_1 && matches!(g.op, CmpOp::Lt) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn expr_provably_in_half_open(&self, e: &LinearExpr, upper: i64) -> bool {
+        if upper <= 0 || !self.expr_provably_nonneg(e) {
+            return false;
+        }
+        if self.var_table.expr_max_val(e).is_some_and(|mx| mx < upper) {
+            return true;
+        }
+        self.path_guards_imply_lt(e, &expr_const(upper))
+    }
+
+    fn path_guards_imply_lt(&self, lhs: &LinearExpr, rhs: &LinearExpr) -> bool {
+        let diff = expr_sub(lhs, rhs);
+        let neg_diff = expr_scale(&diff, -1);
+        for g in &self.path_guards {
+            let gd = expr_sub(&g.lhs, &g.rhs);
+            if gd == diff && matches!(g.op, CmpOp::Lt) {
+                return true;
+            }
+            if gd == neg_diff && matches!(g.op, CmpOp::Gt) {
+                return true;
+            }
+            // `lhs <= rhs - 1` <=> `lhs - rhs + 1 <= 0`
+            let diff_p1 = expr_add(&diff, &expr_const(1));
+            let neg_diff_p1 = expr_scale(&diff_p1, -1);
+            if gd == diff_p1 && matches!(g.op, CmpOp::Le) {
+                return true;
+            }
+            if gd == neg_diff_p1 && matches!(g.op, CmpOp::Ge) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn expected_mailbox_slot(
+        &self,
+        cta_coord: &LinearExpr,
+        slot_rank: Option<&LinearExpr>,
+    ) -> Option<LinearExpr> {
+        let r = slot_rank?;
+        let ws_c = self.world_size_const?;
+        Some(expr_add(&expr_scale(cta_coord, i64::from(ws_c)), r))
+    }
+
     pub(super) fn lower_mapa(
         &mut self,
         inst: &PtxInst,
@@ -2108,7 +2963,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     #[allow(clippy::type_complexity)]
-    fn decompose_global_ptr(
+    pub(super) fn decompose_global_ptr(
         &mut self,
         sym: Option<SymVal>,
         width_bytes: u32,
@@ -2135,8 +2990,11 @@ impl<'a> LowerCtx<'a> {
                 nd_coords,
                 addr_width,
                 slot_expr,
+                rank_coord,
+                is_multicast,
+                ..
             }) => {
-                let Some(meta) = self.buffers_by_id.get(&buf_id) else {
+                let Some(meta) = self.buffers_by_id.get(&buf_id).cloned() else {
                     return (
                         buf_id,
                         expr_const(0),
@@ -2154,6 +3012,169 @@ impl<'a> LowerCtx<'a> {
                 let is_nd_gt2 = meta.is_nd_gt2;
                 let null_prot = meta.null_slot_protected;
                 let rank = meta.nd_dims.len();
+
+                // Multi-GPU symmetric rank-slice or multicast view decomposition.
+                if rank_coord.is_some() || is_multicast {
+                    let rc = rank_coord.unwrap_or_else(|| expr_const(0));
+                    let elem_off_opt = byte_offset
+                        .as_ref()
+                        .and_then(|bo| expr_div_exact(bo, i64::from(elem_b)));
+                    let outer_matches_world = self
+                        .world_size_expr
+                        .as_ref()
+                        .is_some_and(|ws| meta.nd_dims.first() == Some(ws))
+                        || (self.world_size_const.is_some()
+                            && meta.nd_dims.first().and_then(expr_as_const)
+                                == self.world_size_const.map(i64::from));
+
+                    // Case A: explicit `[W, d_1, ...]` symmetric tensor.
+                    if outer_matches_world {
+                        if rank == 1 {
+                            if elem_off_opt.as_ref().and_then(expr_as_const) == Some(0) {
+                                let slot = if null_prot {
+                                    slot_expr.or_else(|| Some(rc.duplicate()))
+                                } else {
+                                    None
+                                };
+                                return (
+                                    buf_id,
+                                    expr_const(0),
+                                    rc.duplicate(),
+                                    vec![rc],
+                                    width_elems,
+                                    addr_width,
+                                    slot,
+                                );
+                            }
+                        } else if rank == 2 {
+                            let inner_col = elem_off_opt
+                                .as_ref()
+                                .map(LinearExpr::duplicate)
+                                .or_else(|| {
+                                    row_col.as_ref().and_then(|(r, c)| {
+                                        if expr_as_const(r) == Some(0) {
+                                            Some(c.duplicate())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                });
+                            if let Some(c) = inner_col {
+                                let slot = if null_prot {
+                                    slot_expr.or_else(|| Some(rc.duplicate()))
+                                } else {
+                                    None
+                                };
+                                return (
+                                    buf_id,
+                                    rc.duplicate(),
+                                    c.duplicate(),
+                                    vec![rc, c],
+                                    width_elems,
+                                    addr_width,
+                                    slot,
+                                );
+                            }
+                        } else if let Some(inner_cs) = self.decompose_slice_dims(
+                            &meta.nd_dims[1..],
+                            elem_off_opt.as_ref(),
+                            row_col.as_ref(),
+                            nd_coords.as_ref(),
+                        ) {
+                            let mut coords = Vec::with_capacity(rank);
+                            coords.push(rc.duplicate());
+                            coords.extend(inner_cs);
+                            let c_last = coords
+                                .last()
+                                .map(LinearExpr::duplicate)
+                                .unwrap_or_else(|| expr_const(0));
+                            let slot = if null_prot {
+                                slot_expr.or_else(|| Some(coords[0].duplicate()))
+                            } else {
+                                None
+                            };
+                            return (buf_id, rc, c_last, coords, width_elems, addr_width, slot);
+                        }
+                    }
+
+                    // Case B: flattened `[W * C, d_1, ...]` sharded outer axis (e.g., MoE `[E, max_tokens, H]`).
+                    if let (Some(ws_c), Some(total_0)) = (
+                        self.world_size_const.map(i64::from),
+                        meta.nd_dims.first().and_then(expr_as_const),
+                    ) && ws_c >= 2
+                        && total_0 > ws_c
+                        && total_0 % ws_c == 0
+                    {
+                        let c_chunk = total_0 / ws_c;
+                        let mut slice_dims = Vec::with_capacity(rank);
+                        slice_dims.push(expr_const(c_chunk));
+                        for d in &meta.nd_dims[1..] {
+                            slice_dims.push(d.duplicate());
+                        }
+                        if let Some(mut slice_cs) = self.decompose_slice_dims(
+                            &slice_dims,
+                            elem_off_opt.as_ref(),
+                            row_col.as_ref(),
+                            nd_coords.as_ref(),
+                        ) && !slice_cs.is_empty()
+                        {
+                            let local_outer = slice_cs[0].duplicate();
+                            if self.expr_provably_in_half_open(&local_outer, c_chunk) {
+                                let global_outer = self
+                                    .var_table
+                                    .try_recombine_div_mod(&rc, &local_outer, c_chunk)
+                                    .unwrap_or_else(|| {
+                                        expr_add(&expr_scale(&rc, c_chunk), &local_outer)
+                                    });
+                                slice_cs[0] = global_outer.duplicate();
+                                let c_last = slice_cs
+                                    .last()
+                                    .map(LinearExpr::duplicate)
+                                    .unwrap_or_else(|| expr_const(0));
+                                let r_compat = if rank == 1 {
+                                    expr_const(0)
+                                } else {
+                                    global_outer.duplicate()
+                                };
+                                let slot = if null_prot {
+                                    slot_expr.or(Some(global_outer))
+                                } else {
+                                    None
+                                };
+                                return (
+                                    buf_id,
+                                    r_compat,
+                                    c_last,
+                                    slice_cs,
+                                    width_elems,
+                                    addr_width,
+                                    slot,
+                                );
+                            }
+                        }
+                    }
+
+                    // Fail closed for unresolved symmetric rank-slice pointers.
+                    let unk = self.var_table.fresh_with_kind(
+                        "unk_sym_coord",
+                        crate::ptx::sym::VarKind::Unknown,
+                        VarUniformity::Thread,
+                        None,
+                        None,
+                        None,
+                    );
+                    let unk_e = expr_var(unk, VarScope::ThreadLocal);
+                    let coords = make_unk_coords(rank, &unk_e);
+                    return (
+                        buf_id,
+                        expr_const(0),
+                        unk_e,
+                        coords,
+                        width_elems,
+                        addr_width,
+                        None,
+                    );
+                }
                 let row_stride_bytes = dim_c_opt.unwrap_or(0).saturating_mul(i64::from(elem_b));
                 let byte_offset = if rank >= 2 && row_stride_bytes > i64::from(elem_b) {
                     byte_offset.map(|bo| {
@@ -2501,6 +3522,94 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn decompose_slice_dims(
+        &mut self,
+        slice_dims: &[LinearExpr],
+        elem_off_opt: Option<&LinearExpr>,
+        row_col: Option<&(LinearExpr, LinearExpr)>,
+        nd_coords: Option<&Vec<LinearExpr>>,
+    ) -> Option<Vec<LinearExpr>> {
+        let srank = slice_dims.len();
+        if srank == 0 {
+            return None;
+        }
+        if let Some(cs) = nd_coords
+            && cs.len() == srank
+        {
+            return Some(cs.iter().map(LinearExpr::duplicate).collect());
+        }
+        if srank == 1 {
+            if let Some(eo) = elem_off_opt {
+                return Some(vec![eo.duplicate()]);
+            }
+            if let Some((r, c)) = row_col
+                && expr_as_const(r) == Some(0)
+            {
+                return Some(vec![c.duplicate()]);
+            }
+            return None;
+        }
+        if let Some((r, c)) = row_col {
+            if srank == 2 {
+                if let Some(dim_c) = expr_as_const(&slice_dims[1])
+                    && dim_c > 0
+                    && expr_as_const(r) == Some(0)
+                {
+                    let (fr, fc) = split_by_constant_stride(c, dim_c);
+                    return Some(vec![fr, fc]);
+                }
+                return Some(vec![r.duplicate(), c.duplicate()]);
+            }
+            let mut rem = r.duplicate();
+            let mut rev = Vec::with_capacity(srank);
+            rev.push(c.duplicate());
+            let mut ok = true;
+            for dim_e in slice_dims[1..srank - 1].iter().rev() {
+                let Some(d) = expr_as_const(dim_e).filter(|&v| v > 0) else {
+                    ok = false;
+                    break;
+                };
+                let (mut q, mut rem_d) = split_by_constant_stride(&rem, d);
+                if self.var_table.expr_is_provably_nonneg(&rem_d)
+                    && self.var_table.expr_max_val(&rem_d).is_none_or(|mx| mx >= d)
+                    && let Some((dq, dr)) = self.var_table.div_mod_const(&rem_d, d)
+                {
+                    q = expr_add(&q, &dq);
+                    rem_d = dr;
+                }
+                rev.push(rem_d);
+                rem = q;
+            }
+            if ok {
+                rev.push(rem);
+                rev.reverse();
+                return Some(rev);
+            }
+        }
+        let eo = elem_off_opt?;
+        if expr_as_const(eo) == Some(0) {
+            return Some((0..srank).map(|_| expr_const(0)).collect());
+        }
+        let mut rem = eo.duplicate();
+        let mut rev = Vec::with_capacity(srank);
+        for dim_e in slice_dims[1..].iter().rev() {
+            let d = expr_as_const(dim_e).filter(|&v| v > 0)?;
+            let (mut q, mut r) = split_by_constant_stride(&rem, d);
+            if self.var_table.expr_is_provably_nonneg(&r)
+                && self.var_table.expr_max_val(&r).is_none_or(|mx| mx >= d)
+                && let Some((dq, dr)) = self.var_table.div_mod_const(&r, d)
+            {
+                q = expr_add(&q, &dq);
+                r = dr;
+            }
+            rev.push(r);
+            rem = q;
+        }
+        rev.push(rem);
+        rev.reverse();
+        Some(rev)
+    }
+
     pub(super) fn resolve_shared_addr_op(
         &self,
         op: Option<&Operand>,
@@ -2528,4 +3637,17 @@ impl<'a> LowerCtx<'a> {
             )),
         }
     }
+}
+
+pub(super) fn parse_mem_scope(inst: &PtxInst, default_scope: AtomicScope) -> AtomicScope {
+    inst.modifiers
+        .iter()
+        .find_map(|m| match m.as_str() {
+            "sys" => Some(AtomicScope::Sys),
+            "gpu" => Some(AtomicScope::Gpu),
+            "cluster" => Some(AtomicScope::Cluster),
+            "cta" => Some(AtomicScope::Cta),
+            _ => None,
+        })
+        .unwrap_or(default_scope)
 }

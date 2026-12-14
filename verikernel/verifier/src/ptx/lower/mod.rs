@@ -7,22 +7,26 @@ mod dataflow;
 mod memory;
 mod sync;
 
-pub use abi::{ResolvedEntryParam, ResolvedParamTarget, resolve_entry_params};
+pub use abi::{ResolvedEntryParam, ResolvedParamTarget, SyncParamRole, resolve_entry_params};
 
 use super::ast::{
     Operand, PtxDataDecl, PtxEntry, PtxInst, PtxModule, PtxStmt, PtxTarget, ptx_type_bytes,
 };
 use super::cfg::{Cfg, build_and_validate_cfg};
-use super::normalize::{SiteOriginTable, normalize_entry};
+use super::normalize::{SiteOriginTable, normalize_entry_with_externs};
 use super::sym::{NdStride, SymEnv, VarTable, VarUniformity, expr_as_const, expr_const, expr_var};
-use crate::spec::{BufferAccess, LaunchBinding, OpSpec, ParamSpec, SpecDType, TensorMapOobFill};
+use crate::spec::{
+    BufferAccess, LaunchBinding, OpSpec, ParamSpec, SpecDType, SymmetricBufferView,
+    SyncChannelKind, TensorMapOobFill,
+};
+use crate::verify::ExternTransportContract;
 use abi::{parse_grid_dim_expr, resolve_buffer_shape};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use verikernel_core::ir::{
-    AtomicOp, AtomicScope, BufferContract, CheckDomain, CmpOp, CoreProgram, DType,
+    AtomicOp, AtomicScope, BufferContract, BufferViewKind, CheckDomain, CmpOp, CoreProgram, DType,
     EntryParamContract, LaunchContract, LinearCmp, LinearExpr, LinearTerm, SharedRegionContract,
-    SwizzleKind, TargetArch, TensorMapContract, VarScope, WgmmaKind,
+    SwizzleKind, SyncChannelContract, TargetArch, TensorMapContract, VarScope, WgmmaKind,
 };
 
 /// Recorded global memory access metadata emitted once by `ptx::lower`.
@@ -41,6 +45,8 @@ pub struct GlobalSiteMeta {
     pub width_bytes: u32,
     pub guards: Vec<LinearCmp>,
     pub is_store: bool,
+    pub is_multimem_reduce: bool,
+    pub broadcast_rank_axis: bool,
 }
 
 /// Recorded shared memory load/store/ldmatrix metadata emitted once by `ptx::lower`.
@@ -309,9 +315,17 @@ pub(super) struct LowerCtx<'a> {
     pub(super) entry: &'a PtxEntry,
     pub(super) spec: &'a OpSpec,
     pub(super) launch: &'a LaunchBinding,
+    pub(super) extern_transports: &'a BTreeMap<String, ExternTransportContract>,
     pub(super) var_table: VarTable,
     pub(super) buffers_by_param: BTreeMap<String, BufferMeta>,
+    pub(super) local_slice_buffers_by_param: BTreeMap<String, BufferMeta>,
+    pub(super) multicast_buffers_by_param: BTreeMap<String, BufferMeta>,
+    pub(super) peer_tables_by_param: BTreeMap<String, u32>,
+    pub(super) multicast_buf_ids: BTreeSet<u32>,
+    pub(super) sync_params_by_param: BTreeMap<String, (u32, SyncParamRole)>,
+    pub(super) mc_arrive_steps: BTreeMap<u32, u32>,
     pub(super) buffers_by_id: BTreeMap<u32, BufferMeta>,
+    pub(super) buf_id_by_name: BTreeMap<String, u32>,
     pub(super) const_buffers_by_name: BTreeMap<String, BufferMeta>,
     pub(super) const_buf_ids: BTreeSet<u32>,
     pub(super) tensor_maps_by_param: BTreeMap<String, TensorMapMeta>,
@@ -347,6 +361,9 @@ pub(super) struct LowerCtx<'a> {
     pub(super) ctaid_vars: [u32; 3],
     pub(super) nctaid_vars: [u32; 3],
     pub(super) cluster_rank_var: u32,
+    pub(super) world_size_expr: Option<LinearExpr>,
+    pub(super) world_size_const: Option<u32>,
+    pub(super) rank_expr: Option<LinearExpr>,
     pub(super) path_guards: Vec<LinearCmp>,
     setp_cmp_reprs: Vec<(LinearCmp, Option<control::IvRepr>)>,
     pub(super) sites: SiteLoweringTable,
@@ -359,8 +376,12 @@ impl<'a> LowerCtx<'a> {
         data_decls: &'a [PtxDataDecl],
         spec: &'a OpSpec,
         launch: &'a LaunchBinding,
+        extern_transports: &'a BTreeMap<String, ExternTransportContract>,
     ) -> Result<(Self, LaunchContract), LowerError> {
         spec.validate()
+            .map_err(|e| LowerError::contract(1, e.message))?;
+        launch
+            .validate_multi_gpu(spec)
             .map_err(|e| LowerError::contract(1, e.message))?;
 
         let target_arch = match (&module.target, launch.parsed_target_arch()) {
@@ -678,7 +699,7 @@ impl<'a> LowerCtx<'a> {
                     false,
                 );
                 dim_var_ids.insert(dim_name.clone(), id);
-                dim_exprs.insert(dim_name.clone(), expr_var(id, VarScope::CtaUniform));
+                dim_exprs.insert(dim_name.clone(), expr_var(id, VarScope::WorldUniform));
             }
         }
         for p in &spec.params {
@@ -770,7 +791,7 @@ impl<'a> LowerCtx<'a> {
                 && expr_as_const(&lin).is_none()
             {
                 var_table.add_cmp(LinearCmp {
-                    lhs: expr_var(ctaid_vars[axis], VarScope::CtaUniform),
+                    lhs: expr_var(ctaid_vars[axis], VarScope::WorldUniform),
                     op: CmpOp::Lt,
                     rhs: lin,
                 });
@@ -800,17 +821,63 @@ impl<'a> LowerCtx<'a> {
                     LinearTerm {
                         coeff: c_ctas,
                         var_id: cluster_id_x,
-                        scope: VarScope::CtaUniform,
+                        scope: VarScope::WorldUniform,
                     },
                     LinearTerm {
                         coeff: 1,
                         var_id: cluster_rank_var,
-                        scope: VarScope::CtaUniform,
+                        scope: VarScope::WorldUniform,
                     },
                 ],
                 constant: 0,
             };
-            var_table.add_equality(expr_var(ctaid_vars[0], VarScope::CtaUniform), rhs);
+            var_table.add_equality(expr_var(ctaid_vars[0], VarScope::WorldUniform), rhs);
+        }
+
+        // Intern multi-GPU world size, device rank (`VarUniformity::Rank`, `VarScope::CtaUniform`),
+        // and cross-rank synchronization channels when `launch.multi_gpu` is declared.
+        let mut world_size_expr: Option<LinearExpr> = None;
+        let mut world_size_const: Option<u32> = None;
+        let mut rank_var: Option<u32> = None;
+        let mut rank_expr: Option<LinearExpr> = None;
+        let mut sync_channel_contracts: Vec<SyncChannelContract> = Vec::new();
+        if let Some(mg) = &launch.multi_gpu {
+            let ws_e = dim_exprs
+                .get(&mg.world_dim)
+                .map(LinearExpr::duplicate)
+                .ok_or_else(|| {
+                    LowerError::contract(
+                        1,
+                        format!(
+                            "multi_gpu.world_dim `{}` is missing from OpSpec.dims",
+                            mg.world_dim
+                        ),
+                    )
+                })?;
+            let ws_const = expr_as_const(&ws_e).and_then(|v| u32::try_from(v).ok());
+            let rank_max = var_table.expr_max_val(&ws_e).map(|v| (v - 1).max(0));
+            let r_id = var_table.intern("rank", VarUniformity::Rank, Some(0), rank_max, None, true);
+            let r_e = expr_var(r_id, VarScope::CtaUniform);
+            if ws_const.is_none() {
+                var_table.add_cmp(LinearCmp {
+                    lhs: r_e.duplicate(),
+                    op: CmpOp::Lt,
+                    rhs: ws_e.duplicate(),
+                });
+            }
+            world_size_expr = Some(ws_e);
+            world_size_const = ws_const;
+            rank_var = Some(r_id);
+            rank_expr = Some(r_e);
+            for (ch_id, ch_decl) in (0_u32..).zip(mg.sync_channels.values()) {
+                let uses_multicast =
+                    matches!(ch_decl.kind, SyncChannelKind::MulticastCounter { .. });
+                sync_channel_contracts.push(SyncChannelContract {
+                    channel_id: ch_id,
+                    max_ctas: ch_decl.max_ctas,
+                    uses_multicast,
+                });
+            }
         }
 
         // Single-source fail-closed ABI parameter resolution shared with `makos_adapter`.
@@ -818,7 +885,13 @@ impl<'a> LowerCtx<'a> {
         let pdl_dep_set: BTreeSet<&str> = launch.pdl_dependent.iter().map(String::as_str).collect();
 
         let mut buffers_by_param = BTreeMap::new();
+        let mut local_slice_buffers_by_param = BTreeMap::new();
+        let mut multicast_buffers_by_param = BTreeMap::new();
+        let mut peer_tables_by_param = BTreeMap::new();
+        let mut multicast_buf_ids = BTreeSet::new();
+        let mut sync_params_by_param = BTreeMap::new();
         let mut buffers_by_id = BTreeMap::new();
+        let mut buf_id_by_name = BTreeMap::new();
         let mut buf_id_by_spec_idx: BTreeMap<usize, u32> = BTreeMap::new();
         let mut tensor_maps_by_param = BTreeMap::new();
         let mut tensor_maps_by_id = BTreeMap::new();
@@ -932,6 +1005,71 @@ impl<'a> LowerCtx<'a> {
                         param_idx: param_idx as u32,
                         bound_buf_id: None,
                         is_tensor_map: false,
+                        view_kind: BufferViewKind::DefaultOrLocal,
+                    });
+                }
+                ResolvedParamTarget::MultiGpuRank => {
+                    let r_e = rank_expr
+                        .as_ref()
+                        .map(LinearExpr::duplicate)
+                        .ok_or_else(|| {
+                            LowerError::contract(1, "multi-GPU rank parameter missing rank var")
+                        })?;
+                    param_to_spec.insert(rp.ptx_name.clone(), "rank".to_string());
+                    scalars_by_param.insert(rp.ptx_name.clone(), r_e);
+                    entry_params.push(EntryParamContract {
+                        param_idx: param_idx as u32,
+                        bound_buf_id: None,
+                        is_tensor_map: false,
+                        view_kind: BufferViewKind::DefaultOrLocal,
+                    });
+                }
+                ResolvedParamTarget::MultiGpuView { spec_idx, view } => {
+                    let meta = ensure_spec_buffer(
+                        *spec_idx,
+                        &mut buf_id_by_spec_idx,
+                        &mut next_buf_id,
+                        &mut buffer_contracts,
+                        &mut buffers_by_id,
+                        &mut var_table,
+                    )?;
+                    let bound_id = meta.buf_id;
+                    buf_id_by_name.insert(meta.name.clone(), bound_id);
+                    param_to_spec.insert(rp.ptx_name.clone(), meta.name.clone());
+                    let view_kind = match view {
+                        SymmetricBufferView::LocalSlice { .. } => {
+                            local_slice_buffers_by_param.insert(rp.ptx_name.clone(), meta);
+                            BufferViewKind::DefaultOrLocal
+                        }
+                        SymmetricBufferView::PeerTable { .. } => {
+                            peer_tables_by_param.insert(rp.ptx_name.clone(), bound_id);
+                            BufferViewKind::PeerTable
+                        }
+                        SymmetricBufferView::Multicast { .. } => {
+                            multicast_buf_ids.insert(bound_id);
+                            multicast_buffers_by_param.insert(rp.ptx_name.clone(), meta);
+                            BufferViewKind::Multicast
+                        }
+                    };
+                    entry_params.push(EntryParamContract {
+                        param_idx: param_idx as u32,
+                        bound_buf_id: Some(bound_id),
+                        is_tensor_map: false,
+                        view_kind,
+                    });
+                }
+                ResolvedParamTarget::MultiGpuSyncParam {
+                    channel_name,
+                    channel_id,
+                    role,
+                } => {
+                    param_to_spec.insert(rp.ptx_name.clone(), channel_name.clone());
+                    sync_params_by_param.insert(rp.ptx_name.clone(), (*channel_id, *role));
+                    entry_params.push(EntryParamContract {
+                        param_idx: param_idx as u32,
+                        bound_buf_id: None,
+                        is_tensor_map: false,
+                        view_kind: BufferViewKind::DefaultOrLocal,
                     });
                 }
                 ResolvedParamTarget::TensorMap { spec_idx, map_name } => {
@@ -949,6 +1087,7 @@ impl<'a> LowerCtx<'a> {
                         &mut buffers_by_id,
                         &mut var_table,
                     )?;
+                    buf_id_by_name.insert(buf_meta.name.clone(), buf_meta.buf_id);
                     let ParamSpec::Buffer {
                         name: buf_name,
                         dtype,
@@ -1001,6 +1140,7 @@ impl<'a> LowerCtx<'a> {
                         param_idx: param_idx as u32,
                         bound_buf_id: Some(buf_meta.buf_id),
                         is_tensor_map: true,
+                        view_kind: BufferViewKind::DefaultOrLocal,
                     });
                 }
                 ResolvedParamTarget::SpecParam { spec_idx } => {
@@ -1017,11 +1157,13 @@ impl<'a> LowerCtx<'a> {
                                 &mut var_table,
                             )?;
                             let bound_id = meta.buf_id;
+                            buf_id_by_name.insert(meta.name.clone(), bound_id);
                             buffers_by_param.insert(rp.ptx_name.clone(), meta);
                             entry_params.push(EntryParamContract {
                                 param_idx: param_idx as u32,
                                 bound_buf_id: Some(bound_id),
                                 is_tensor_map: false,
+                                view_kind: BufferViewKind::DefaultOrLocal,
                             });
                         }
                         ParamSpec::Scalar {
@@ -1062,17 +1204,44 @@ impl<'a> LowerCtx<'a> {
                                     None,
                                     false,
                                 );
-                                expr_var(id, VarScope::CtaUniform)
+                                expr_var(id, VarScope::WorldUniform)
                             };
                             scalars_by_param.insert(rp.ptx_name.clone(), expr);
                             entry_params.push(EntryParamContract {
                                 param_idx: param_idx as u32,
                                 bound_buf_id: None,
                                 is_tensor_map: false,
+                                view_kind: BufferViewKind::DefaultOrLocal,
                             });
                         }
                     }
                 }
+            }
+        }
+
+        // Ensure every buffer targeted by an external RDC transport contract is registered in
+        // `buffer_contracts` even if it is not passed directly as a local `.entry` pointer param.
+        for tc in extern_transports.values() {
+            if let ExternTransportContract::PutNbi { dst_buf, .. } = tc
+                && !buf_id_by_name.contains_key(dst_buf)
+            {
+                let Some(spec_idx) = spec.params.iter().position(|p| p.name() == dst_buf) else {
+                    return Err(LowerError::contract(
+                        1,
+                        format!(
+                            "extern transport PutNbi references unknown OpSpec buffer `{dst_buf}`"
+                        ),
+                    ));
+                };
+                let meta = ensure_spec_buffer(
+                    spec_idx,
+                    &mut buf_id_by_spec_idx,
+                    &mut next_buf_id,
+                    &mut buffer_contracts,
+                    &mut buffers_by_id,
+                    &mut var_table,
+                )?;
+                buf_id_by_name.insert(meta.name.clone(), meta.buf_id);
             }
         }
 
@@ -1201,6 +1370,9 @@ impl<'a> LowerCtx<'a> {
             tensor_maps: tensor_map_contracts,
             warpgroup_id_var: Some(warpgroup_id_var),
             warp_id_var: Some(warpid_var),
+            world_size: world_size_expr.as_ref().map(LinearExpr::duplicate),
+            rank_var,
+            sync_channels: sync_channel_contracts,
         };
 
         let sites = SiteLoweringTable {
@@ -1219,9 +1391,17 @@ impl<'a> LowerCtx<'a> {
             entry,
             spec,
             launch,
+            extern_transports,
             var_table,
             buffers_by_param,
+            local_slice_buffers_by_param,
+            multicast_buffers_by_param,
+            peer_tables_by_param,
+            multicast_buf_ids,
+            sync_params_by_param,
+            mc_arrive_steps: BTreeMap::new(),
             buffers_by_id,
+            buf_id_by_name,
             const_buffers_by_name,
             const_buf_ids,
             tensor_maps_by_param,
@@ -1254,6 +1434,9 @@ impl<'a> LowerCtx<'a> {
             ctaid_vars,
             nctaid_vars,
             cluster_rank_var,
+            world_size_expr,
+            world_size_const,
+            rank_expr,
             path_guards: Vec::new(),
             setp_cmp_reprs: Vec::new(),
             sites,
@@ -1442,6 +1625,16 @@ pub fn lower_entry_to_core(
     spec: &OpSpec,
     launch: &LaunchBinding,
 ) -> Result<LoweredKernel, LowerError> {
+    lower_entry_to_core_with_externs(module, spec, launch, &BTreeMap::new())
+}
+
+/// Lowers a parsed PTX module's target entry with declared external RDC device transport contracts.
+pub fn lower_entry_to_core_with_externs(
+    module: &PtxModule,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+    extern_transports: &BTreeMap<String, ExternTransportContract>,
+) -> Result<LoweredKernel, LowerError> {
     let raw_entry = module.entry(&launch.entry).ok_or_else(|| {
         LowerError::contract(
             1,
@@ -1449,11 +1642,18 @@ pub fn lower_entry_to_core(
         )
     })?;
 
-    let normalized = normalize_entry(module, raw_entry)?;
+    let allowed_externs: BTreeSet<String> = extern_transports.keys().cloned().collect();
+    let normalized = normalize_entry_with_externs(module, raw_entry, &allowed_externs)?;
     let entry = &normalized.entry;
     let cfg = build_and_validate_cfg(entry)?;
-    let (mut ctx, launch_contract) =
-        LowerCtx::new(module, entry, &normalized.data_decls, spec, launch)?;
+    let (mut ctx, launch_contract) = LowerCtx::new(
+        module,
+        entry,
+        &normalized.data_decls,
+        spec,
+        launch,
+        extern_transports,
+    )?;
 
     let mut env = SymEnv::new();
     let mut body = Vec::new();

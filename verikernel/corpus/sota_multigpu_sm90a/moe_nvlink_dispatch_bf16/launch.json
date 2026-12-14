@@ -1,0 +1,50 @@
+{
+  "entry": "k_moe_nvlink_dispatch_bf16",
+  "target_sm": "sm_90a",
+  "cuda_minor_version": 0,
+  "block": [
+    256,
+    1,
+    1
+  ],
+  "grid": [
+    "T",
+    "1",
+    "1"
+  ],
+  "static_smem_bytes": 0,
+  "dynamic_smem_bytes": 0,
+  "max_smem_limit": 98304,
+  "cluster_ctas": 1,
+  "non_portable_cluster_optin": false,
+  "pdl": false,
+  "pdl_dependent": [],
+  "arg_map": [],
+  "multi_gpu": {
+    "world_dim": "W",
+    "rank_param": "p_rank",
+    "buffer_views": {
+      "p_dst_slot": {
+        "kind": "local_slice",
+        "buffer": "dst_slot"
+      },
+      "p_recv_peers": {
+        "kind": "peer_table",
+        "buffer": "recv_buf"
+      },
+      "p_x": {
+        "kind": "local_slice",
+        "buffer": "x"
+      }
+    },
+    "sync_channels": {
+      "bar": {
+        "max_ctas": 128,
+        "epoch_param": "p_epoch",
+        "kind": "peer_mailbox",
+        "peer_table_param": "p_mb_peers",
+        "local_buf_param": "p_mb_local"
+      }
+    }
+  }
+}

@@ -176,6 +176,25 @@ impl AtomicScope {
             Self::Sys => ".relaxed.sys",
         }
     }
+
+    const fn scope_name(self) -> &'static str {
+        match self {
+            Self::Cta => "cta",
+            Self::Cluster => "cluster",
+            Self::Gpu => "gpu",
+            Self::Sys => "sys",
+        }
+    }
+}
+
+fn format_ptr_offset(ptr: Reg64, byte_offset: i32) -> String {
+    if byte_offset == 0 {
+        format!("[{ptr}]")
+    } else if byte_offset > 0 {
+        format!("[{ptr} + {byte_offset}]")
+    } else {
+        format!("[{ptr} - {}]", i64::from(byte_offset).unsigned_abs())
+    }
 }
 
 /// Compile-time power-of-2 shared-memory alignment in bytes.
@@ -821,6 +840,78 @@ impl KernelBuilder {
         r
     }
 
+    /// Loads one `u64` value from global memory at `ptr + byte_offset` (`ld.global.u64`).
+    pub fn ld_global_u64(&mut self, ptr: Reg64, byte_offset: i32) -> Reg64 {
+        let rd = self.alloc_rd();
+        let mem = format_ptr_offset(ptr, byte_offset);
+        self.emit_raw(format!("ld.global.u64 {rd}, {mem};"));
+        rd
+    }
+
+    /// Loads one signed 32-bit integer from global memory at `ptr + byte_offset` (`ld.global.s32`).
+    pub fn ld_global_s32(&mut self, ptr: Reg64, byte_offset: i32) -> Reg32 {
+        let r = self.alloc_r();
+        let mem = format_ptr_offset(ptr, byte_offset);
+        self.emit_raw(format!("ld.global.s32 {r}, {mem};"));
+        r
+    }
+
+    /// Loads four 32-bit words (16 bytes) from global memory at `ptr + byte_offset` (`ld.global.v4.b32`).
+    pub fn ld_global_v4_b32(&mut self, ptr: Reg64, byte_offset: i32) -> [Reg32; 4] {
+        let r0 = self.alloc_r();
+        let r1 = self.alloc_r();
+        let r2 = self.alloc_r();
+        let r3 = self.alloc_r();
+        let mem = format_ptr_offset(ptr, byte_offset);
+        self.emit_raw(format!(
+            "ld.global.v4.b32 {{{r0}, {r1}, {r2}, {r3}}}, {mem};"
+        ));
+        [r0, r1, r2, r3]
+    }
+
+    /// Stores four 32-bit words (16 bytes) to global memory at `ptr + byte_offset` (`st.global.v4.b32`).
+    pub fn st_global_v4_b32(&mut self, ptr: Reg64, byte_offset: i32, vals: [Reg32; 4]) {
+        let mem = format_ptr_offset(ptr, byte_offset);
+        self.emit_raw(format!(
+            "st.global.v4.b32 {mem}, {{{}, {}, {}, {}}};",
+            vals[0], vals[1], vals[2], vals[3]
+        ));
+    }
+
+    /// Loads four `f32` values (16 bytes) from global memory at `ptr + byte_offset` (`ld.global.v4.f32`).
+    pub fn ld_global_v4_f32(&mut self, ptr: Reg64, byte_offset: i32) -> [RegF32; 4] {
+        let f0 = self.alloc_f();
+        let f1 = self.alloc_f();
+        let f2 = self.alloc_f();
+        let f3 = self.alloc_f();
+        let mem = format_ptr_offset(ptr, byte_offset);
+        self.emit_raw(format!(
+            "ld.global.v4.f32 {{{f0}, {f1}, {f2}, {f3}}}, {mem};"
+        ));
+        [f0, f1, f2, f3]
+    }
+
+    /// Stores four `f32` values (16 bytes) to global memory at `ptr + byte_offset` (`st.global.v4.f32`).
+    pub fn st_global_v4_f32(&mut self, ptr: Reg64, byte_offset: i32, vals: [RegF32; 4]) {
+        let mem = format_ptr_offset(ptr, byte_offset);
+        self.emit_raw(format!(
+            "st.global.v4.f32 {mem}, {{{}, {}, {}, {}}};",
+            vals[0], vals[1], vals[2], vals[3]
+        ));
+    }
+
+    /// Unpacks a packed `bf16x2` 32-bit register into `(lo, hi)` `f32` registers (`mov.b32` + `cvt.f32.bf16`).
+    pub fn unpack_bf16x2_to_f32(&mut self, packed: Reg32) -> (RegF32, RegF32) {
+        let h_lo = self.alloc_h();
+        let h_hi = self.alloc_h();
+        let f_lo = self.alloc_f();
+        let f_hi = self.alloc_f();
+        self.emit_raw(format!("mov.b32 {{{h_lo}, {h_hi}}}, {packed};"));
+        self.emit_raw(format!("cvt.f32.bf16 {f_lo}, {h_lo};"));
+        self.emit_raw(format!("cvt.f32.bf16 {f_hi}, {h_hi};"));
+        (f_lo, f_hi)
+    }
+
     /// Loads one zero-extended `u8` byte from global memory into a [`Reg32`] (`ld.global.u8`).
     pub fn ld_global_u8_u32(&mut self, addr: Reg64) -> Reg32 {
         let r = self.alloc_r();
@@ -1403,6 +1494,82 @@ impl KernelBuilder {
         self.emit_raw("fence.mbarrier_init.release.cluster;");
     }
 
+    /// Issues `fence.proxy.alias;` to order aliased multicast (`multimem`) and unicast generic proxies.
+    pub fn fence_proxy_alias(&mut self) {
+        self.emit_raw("fence.proxy.alias;");
+    }
+
+    /// Performs a release-ordered scoped global `u32` store (`st.release.<scope>.global.u32`).
+    pub fn st_release_global_u32(&mut self, scope: AtomicScope, addr: Reg64, val: Reg32) {
+        let sc = scope.scope_name();
+        self.emit_raw(format!("st.release.{sc}.global.u32 [{addr}], {val};"));
+    }
+
+    /// Emits a wraparound-safe modular `ld.acquire.<scope>.global.u32` spin-wait until `(*addr - target) >= 0` in signed 32-bit arithmetic.
+    pub fn spin_acquire_u32_at_least(&mut self, scope: AtomicScope, addr: Reg64, target: Reg32) {
+        let sc = scope.scope_name();
+        let lbl = self.fresh_label("SPIN");
+        let cur = self.alloc_r();
+        let diff = self.alloc_r();
+        let pred = self.alloc_p();
+        self.emit_label(&lbl);
+        self.emit_raw(format!("ld.acquire.{sc}.global.u32 {cur}, [{addr}];"));
+        self.emit_raw(format!("sub.u32 {diff}, {cur}, {target};"));
+        self.emit_raw(format!("setp.lt.s32 {pred}, {diff}, 0;"));
+        self.emit_raw(format!("@{pred} bra {lbl};"));
+    }
+
+    /// Performs a Hopper `sm_90a` NVSwitch release-ordered multicast `u32` add reduction (`multimem.red.release.<scope>.global.add.u32`).
+    pub fn multimem_red_release_add_u32(&mut self, scope: AtomicScope, addr: Reg64, val: u32) {
+        let sc = scope.scope_name();
+        self.emit_raw(format!(
+            "multimem.red.release.{sc}.global.add.u32 [{addr}], {val};"
+        ));
+    }
+
+    /// Performs a Hopper `sm_90a` NVSwitch multicast 128-bit `f32` sum load-reduce (`multimem.ld_reduce.relaxed.<scope>.global.add.v4.f32`).
+    pub fn multimem_ld_reduce_add_v4_f32(
+        &mut self,
+        scope: AtomicScope,
+        addr: Reg64,
+    ) -> [RegF32; 4] {
+        let sc = scope.scope_name();
+        let f0 = self.alloc_f();
+        let f1 = self.alloc_f();
+        let f2 = self.alloc_f();
+        let f3 = self.alloc_f();
+        self.emit_raw(format!(
+            "multimem.ld_reduce.relaxed.{sc}.global.add.v4.f32 {{{f0}, {f1}, {f2}, {f3}}}, [{addr}];"
+        ));
+        [f0, f1, f2, f3]
+    }
+
+    /// Performs a Hopper `sm_90a` NVSwitch multicast 128-bit `bf16x2` FP32-accumulated sum load-reduce (`multimem.ld_reduce.relaxed.<scope>.global.add.acc::f32.v4.bf16x2`).
+    pub fn multimem_ld_reduce_add_v4_bf16x2_acc_f32(
+        &mut self,
+        scope: AtomicScope,
+        addr: Reg64,
+    ) -> [Reg32; 4] {
+        let sc = scope.scope_name();
+        let r0 = self.alloc_r();
+        let r1 = self.alloc_r();
+        let r2 = self.alloc_r();
+        let r3 = self.alloc_r();
+        self.emit_raw(format!(
+            "multimem.ld_reduce.relaxed.{sc}.global.add.acc::f32.v4.bf16x2 {{{r0}, {r1}, {r2}, {r3}}}, [{addr}];"
+        ));
+        [r0, r1, r2, r3]
+    }
+
+    /// Performs a Hopper `sm_90a` NVSwitch multicast 128-bit `bf16x2` vector store (`multimem.st.relaxed.<scope>.global.v4.bf16x2`).
+    pub fn multimem_st_v4_bf16x2(&mut self, scope: AtomicScope, addr: Reg64, vals: [Reg32; 4]) {
+        let sc = scope.scope_name();
+        self.emit_raw(format!(
+            "multimem.st.relaxed.{sc}.global.v4.bf16x2 [{addr}], {{{}, {}, {}, {}}};",
+            vals[0], vals[1], vals[2], vals[3]
+        ));
+    }
+
     /// Commits all prior `bulk_group` TMA S2G transfers into one FIFO completion group.
     pub fn cp_async_bulk_commit_group(&mut self) {
         self.emit_raw("cp.async.bulk.commit_group;");
@@ -1474,6 +1641,13 @@ impl KernelBuilder {
     pub fn setp_ge_u32(&mut self, a: Reg32, b: Reg32) -> Pred {
         let p = self.alloc_p();
         self.emit_raw(format!("setp.ge.u32 {p}, {a}, {b};"));
+        p
+    }
+
+    /// Compares signed `a >= imm` into a predicate register (`setp.ge.s32`).
+    pub fn setp_ge_s32_imm(&mut self, a: Reg32, imm: i32) -> Pred {
+        let p = self.alloc_p();
+        self.emit_raw(format!("setp.ge.s32 {p}, {a}, {imm};"));
         p
     }
 

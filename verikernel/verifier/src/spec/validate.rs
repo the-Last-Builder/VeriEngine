@@ -105,6 +105,15 @@ fn check_declared_output_shape(
     if shapes_equal(&expected_dims, declared_dims, dims) {
         return Ok(());
     }
+    // Leading size-1 broadcast `[1, d_1, ...]` matches declared `[W, d_1, ...]` (e.g. AllReduce
+    // `Reduce(axis=0, keepdims=true)` broadcast across all `W` ranks).
+    if expected_dims.len() == declared_dims.len()
+        && expected_dims.len() >= 2
+        && dim_exprs_equivalent(&expected_dims[0], &ShapeDimExpr::Const(1), dims)
+        && shapes_equal(&expected_dims[1..], &declared_dims[1..], dims)
+    {
+        return Ok(());
+    }
     // 2D -> 1D row-reduction `[D0]` (`axis: None`, `keepdims: false`) matches declared `[D0, 1]` output buffers.
     if inferred.axis0_broadcast_1d
         && expected_dims.len() == 1
@@ -1495,7 +1504,19 @@ impl OpSpec {
                                     expected_vals.extend_from_slice(&b_sh.dims[..ax]);
                                     expected_vals.extend_from_slice(&i_sh.dims[*batch_dims..]);
                                     expected_vals.extend_from_slice(&b_sh.dims[ax + 1..]);
-                                    if !shapes_equal(&v_sh.dims, &expected_vals, &self.dims) {
+                                    let vals_broadcast_compat = v_sh.dims.len()
+                                        == expected_vals.len()
+                                        && v_sh.dims.iter().zip(expected_vals.iter()).all(
+                                            |(vd, ed)| {
+                                                dim_exprs_equivalent(vd, ed, &self.dims)
+                                                    || dim_exprs_equivalent(
+                                                        vd,
+                                                        &ShapeDimExpr::Const(1),
+                                                        &self.dims,
+                                                    )
+                                            },
+                                        );
+                                    if !vals_broadcast_compat {
                                         errs.push(format!(
                                             "math[{idx}] Scatter `{out}` values `{values}` shape disagrees with base/indices scatter shape"
                                         ));

@@ -73,7 +73,7 @@ impl ClonedVarSets {
         let c2 = include_c2
             .then(|| vars.clone_closure(var_seed_at_or_above(vars, VarUniformity::Cta, false)));
         let g2 = include_g2
-            .then(|| vars.clone_closure(var_seed_at_or_above(vars, VarUniformity::Cluster, false)));
+            .then(|| vars.clone_closure(var_seed_at_or_above(vars, VarUniformity::Rank, false)));
         Self { t2, c2, g2 }
     }
 }
@@ -871,8 +871,9 @@ fn collect_active_vars_for_batch(
             collect_expr_var_ids(f_e, &mut active);
         }
         if let Some(ar) = &v.array_read {
-            collect_expr_var_ids(&ar.row, &mut active);
-            collect_expr_var_ids(&ar.col, &mut active);
+            for c in &ar.coords {
+                collect_expr_var_ids(c, &mut active);
+            }
         }
     }
     active
@@ -913,8 +914,9 @@ fn collect_cloned_cone_vars(
                 collect_expr_var_ids(f_e, &mut cone);
             }
             if let Some(ar) = &v.array_read {
-                collect_expr_var_ids(&ar.row, &mut cone);
-                collect_expr_var_ids(&ar.col, &mut cone);
+                for c in &ar.coords {
+                    collect_expr_var_ids(c, &mut cone);
+                }
             }
             if cone.len() > before {
                 changed = true;
@@ -1131,7 +1133,7 @@ pub(crate) fn fmt_linear_expr(e: &LinearExpr, thread_suffix: &str) -> String {
         parts.push(fmt_int(e.constant));
     }
     for t in &e.terms {
-        let sfx = if t.scope != VarScope::CtaUniform {
+        let sfx = if !matches!(t.scope, VarScope::WorldUniform | VarScope::CtaUniform) {
             thread_suffix
         } else {
             ""
@@ -1302,7 +1304,7 @@ pub(super) enum BitAtom {
 fn fmt_var_opt(vid: u32, scope: VarScope, suffix: &str, cloned: Option<&BTreeSet<u32>>) -> String {
     let use_sfx = match cloned {
         Some(set) => set.contains(&vid),
-        None => scope != VarScope::CtaUniform,
+        None => !matches!(scope, VarScope::WorldUniform | VarScope::CtaUniform),
     };
     if use_sfx {
         format!("v_{vid}{suffix}")

@@ -378,6 +378,7 @@ fn emit_tiled_gemm_bf16_mma() -> SotaKernelArtifact {
             "k_dim".into(),
         ],
         tensor_maps,
+        multi_gpu: None,
     };
 
     SotaKernelArtifact {
@@ -884,6 +885,7 @@ fn emit_tiled_gemm_nvfp4_mma() -> SotaKernelArtifact {
             "k_bytes".into(),
         ],
         tensor_maps,
+        multi_gpu: None,
     };
 
     SotaKernelArtifact {
@@ -1226,6 +1228,7 @@ fn emit_grouped_moe_gemm_bf16_mma() -> SotaKernelArtifact {
             "k_dim".into(),
         ],
         tensor_maps,
+        multi_gpu: None,
     };
 
     SotaKernelArtifact {
@@ -1747,6 +1750,7 @@ fn emit_flash_attention_gqa_mma() -> SotaKernelArtifact {
             "seq_len".into(),
         ],
         tensor_maps,
+        multi_gpu: None,
     };
 
     SotaKernelArtifact {

@@ -169,6 +169,7 @@ fn default_launch(entry: &str, grid: [&str; 3], block: [u32; 3], smem: u32) -> L
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     }
 }
 

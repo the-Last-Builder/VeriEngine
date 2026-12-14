@@ -33,6 +33,7 @@ fn simple_launch(entry: &str, target_sm: &str, block_x: u32) -> LaunchBinding {
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     }
 }
 
@@ -1379,6 +1380,7 @@ fn tma_extern_smem_swizzle128b_g2s_s2g_full_pipeline_and_sim_parity() {
         pdl_dependent: Vec::new(),
         arg_map: vec!["tmap_x".to_string(), "tmap_y".to_string()],
         tensor_maps,
+        multi_gpu: None,
     };
 
     let rep = verify_ptx(
@@ -1609,6 +1611,7 @@ fn tma_physical_swizzle_alignment_rejects_align128_after_static_smem_and_accepts
         pdl_dependent: Vec::new(),
         arg_map: vec!["tmap_x".to_string(), "tmap_y".to_string()],
         tensor_maps: tensor_maps.clone(),
+        multi_gpu: None,
     };
     let rep_bad = verify_ptx(
         &ptx_bad,
@@ -1778,6 +1781,7 @@ fn commutative_atomics_shared_global_inout_and_low_precision_rejection() {
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
     let rep_red = verify_ptx(
         &ptx_red,
@@ -2274,6 +2278,7 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
         pdl_dependent: Vec::new(),
         arg_map: vec!["tmap_x".to_string()],
         tensor_maps: tmaps,
+        multi_gpu: None,
     };
     // `ctaid.x = 3` reads rows `6..8` while `dim_rows = 7` -> MUST fail `GlobalInBounds`!
     let rep_oob_box = verify_ptx(
@@ -2362,6 +2367,9 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
         }],
         warpgroup_id_var: None,
         warp_id_var: None,
+        world_size: None,
+        rank_var: None,
+        sync_channels: Vec::new(),
     };
     let launch_core = LaunchContract {
         target_sm: TargetArch::Sm120a,
@@ -2409,6 +2417,9 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
         }],
         warpgroup_id_var: None,
         warp_id_var: None,
+        world_size: None,
+        rank_var: None,
+        sync_channels: Vec::new(),
     };
     let elect_g = LinearCmp {
         lhs: LinearExpr::constant(0),
@@ -2444,6 +2455,8 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
                     addr_width: AddrWidth::U64Offset,
                     atomic: None,
                     slot_expr: None,
+                    store_mode: verikernel_core::ir::GlobalStoreMode::Unicast,
+                    is_cross_rank: false,
                 },
             },
             CoreStmt::ElectOne {
@@ -2709,6 +2722,7 @@ $L_DONE:
         pdl_dependent: Vec::new(),
         arg_map: vec!["tmap_sa".into(), "tmap_sb".into()],
         tensor_maps: scale_tmaps,
+        multi_gpu: None,
     };
 
     let ptx_good = make_scale_ptx("    mad.lo.u32 %r8, %r7, 8, %r6;");
@@ -2881,6 +2895,7 @@ $L_DONE:
         pdl_dependent: Vec::new(),
         arg_map: vec!["x".into(), "y".into(), "n_dim".into()],
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
     let rep_comm = verify_ptx(
         ptx_comm,
@@ -3023,6 +3038,7 @@ fn reversed_grid_lpt_dense_coverage_and_bounds() {
         pdl_dependent: Vec::new(),
         arg_map: vec!["x".into(), "y".into(), "n_dim".into()],
         tensor_maps: BTreeMap::new(),
+        multi_gpu: None,
     };
     let rep_ok = verify_ptx(
         ptx_ok,

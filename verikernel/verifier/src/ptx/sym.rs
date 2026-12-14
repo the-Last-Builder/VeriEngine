@@ -15,32 +15,33 @@ pub const CTA_AXIS_NAMES: [&str; 3] = ["ctaid.x", "ctaid.y", "ctaid.z"];
 /// Canonical reversed-grid LPT coordinate variable names `(nctaid.{x,y,z} - 1) - ctaid.{x,y,z}`.
 pub const CTA_AXIS_REV_NAMES: [&str; 3] = ["rev_ctaid.x", "rev_ctaid.y", "rev_ctaid.z"];
 
-/// Provenance of a scalar integer loaded from an immutable `in` global buffer (`buf[row, col]`).
+/// Provenance of a scalar integer loaded from an immutable `in` global buffer (`buf[coords...]`).
 #[derive(Debug, PartialEq, Eq)]
 pub struct ArrayReadOrigin {
     pub src_buf_id: u32,
-    pub row: LinearExpr,
-    pub col: LinearExpr,
+    pub coords: Vec<LinearExpr>,
 }
 
 impl Clone for ArrayReadOrigin {
     fn clone(&self) -> Self {
         Self {
             src_buf_id: self.src_buf_id,
-            row: self.row.duplicate(),
-            col: self.col.duplicate(),
+            coords: self.coords.iter().map(LinearExpr::duplicate).collect(),
         }
     }
 }
 
-/// Hierarchical uniformity scope of a symbolic variable across grid, cluster, CTA, and thread.
+/// Hierarchical uniformity scope of a symbolic variable across world, rank, cluster, CTA, and thread.
 ///
-/// Ordered from coarsest (`Grid`) to finest (`Thread`) so SMT cloning levels reduce to simple
-/// range comparisons (`uniformity >= Cta` for cluster, `uniformity >= Cluster` for grid-wide).
+/// Ordered from coarsest (`Grid`, world-uniform across all ranks) to finest (`Thread`) so SMT
+/// cloning levels reduce to range comparisons (`uniformity >= Cta` for cluster `_c2`,
+/// `uniformity >= Rank` for multi-GPU grid-wide `_g2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VarUniformity {
-    /// Identical across every CTA and thread in the launch (`OpSpec.dims`, scalar kernel params).
+    /// Identical across every rank, CTA, and thread in the world (`OpSpec.dims`, scalar kernel params).
     Grid,
+    /// Identical across all CTAs/threads on one GPU, varies across ranks `0..W` (`rank`).
+    Rank,
     /// Identical across all CTAs in the same cluster (`cluster_id.x`, `ctaid.y`, `ctaid.z`).
     Cluster,
     /// Identical across all threads in the same CTA (`ctaid.x`, `cluster_ctarank`, CTA-uniform temps).
@@ -51,16 +52,17 @@ pub enum VarUniformity {
 
 impl VarUniformity {
     pub fn var_scope(self) -> VarScope {
-        if self == Self::Thread {
-            VarScope::ThreadLocal
-        } else {
-            VarScope::CtaUniform
+        match self {
+            Self::Grid | Self::Cluster | Self::Cta => VarScope::WorldUniform,
+            Self::Rank => VarScope::CtaUniform,
+            Self::Thread => VarScope::ThreadLocal,
         }
     }
 
     pub fn from_scope(scope: VarScope) -> Self {
         match scope {
-            VarScope::CtaUniform => Self::Cta,
+            VarScope::WorldUniform => Self::Cta,
+            VarScope::CtaUniform => Self::Rank,
             VarScope::WarpgroupUniform | VarScope::WarpUniform | VarScope::ThreadLocal => {
                 Self::Thread
             }
@@ -187,8 +189,45 @@ impl VarTable {
         &self.extra_cmps
     }
 
+    /// Returns the multi-GPU rank coordinate variable ID (`VarUniformity::Rank && is_coord()`),
+    /// avoiding collisions with single-GPU `OpSpec` dims or scalars named `"rank"`.
+    pub fn rank_var_id(&self) -> Option<u32> {
+        self.vars
+            .iter()
+            .find(|v| v.uniformity == VarUniformity::Rank && v.is_coord())
+            .map(|v| v.id)
+    }
+
     pub fn div_mod_entries(&self) -> &[(LinearExpr, i64, u32, u32)] {
         &self.div_mod_cache
+    }
+
+    /// Recombines `divisor * quot + rem -> dividend` when `(quot, rem)` is a registered Euclidean
+    /// `(dividend / divisor, dividend % divisor)` pair in `div_mod_cache`.
+    pub fn try_recombine_div_mod(
+        &self,
+        quot: &LinearExpr,
+        rem: &LinearExpr,
+        divisor: i64,
+    ) -> Option<LinearExpr> {
+        if divisor <= 0
+            || quot.constant != 0
+            || rem.constant != 0
+            || quot.terms.len() != 1
+            || rem.terms.len() != 1
+            || quot.terms[0].coeff != 1
+            || rem.terms[0].coeff != 1
+        {
+            return None;
+        }
+        let q_id = quot.terms[0].var_id;
+        let r_id = rem.terms[0].var_id;
+        for (orig, d, q, r) in &self.div_mod_cache {
+            if *d == divisor && *q == q_id && *r == r_id {
+                return Some(orig.duplicate());
+            }
+        }
+        None
     }
 
     pub fn intern(
@@ -322,8 +361,9 @@ impl VarTable {
                         || else_e.terms.iter().any(|t| cloned.contains(&t.var_id))
                 });
                 let read_touches = v.array_read.as_ref().is_some_and(|orig| {
-                    orig.row.terms.iter().any(|t| cloned.contains(&t.var_id))
-                        || orig.col.terms.iter().any(|t| cloned.contains(&t.var_id))
+                    orig.coords
+                        .iter()
+                        .any(|c| c.terms.iter().any(|t| cloned.contains(&t.var_id)))
                 });
                 if def_touches || ite_touches || read_touches {
                     cloned.insert(v.id);
@@ -555,6 +595,30 @@ impl VarTable {
         if divisor <= 0 || !self.expr_is_provably_nonneg(dividend) {
             return None;
         }
+        self.div_mod_const_inner(dividend, divisor, true)
+    }
+
+    /// Constructs exact Euclidean division `dividend = divisor * q + r` (`0 <= r < divisor`)
+    /// when `dividend >= 0` is guaranteed by an enclosing path guard rather than global bounds.
+    /// Does not assert `q >= 0` globally when `dividend` may be negative outside the guard.
+    pub fn div_mod_const_guarded(
+        &mut self,
+        dividend: &LinearExpr,
+        divisor: i64,
+    ) -> Option<(LinearExpr, LinearExpr)> {
+        if divisor <= 0 {
+            return None;
+        }
+        let nonneg_global = self.expr_is_provably_nonneg(dividend);
+        self.div_mod_const_inner(dividend, divisor, nonneg_global)
+    }
+
+    fn div_mod_const_inner(
+        &mut self,
+        dividend: &LinearExpr,
+        divisor: i64,
+        nonneg_global: bool,
+    ) -> Option<(LinearExpr, LinearExpr)> {
         if divisor == 1 {
             return Some((dividend.duplicate(), expr_const(0)));
         }
@@ -577,7 +641,7 @@ impl VarTable {
         let q_min = self
             .expr_min_val(dividend)
             .map(|m| m.div_euclid(divisor))
-            .or(Some(0));
+            .or(if nonneg_global { Some(0) } else { None });
         let q_max = self.expr_max_val(dividend).map(|m| m.div_euclid(divisor));
         let q_id = self.fresh("div_q", uniformity, q_min, q_max, None);
         let r_id = self.fresh("div_r", uniformity, Some(0), Some(divisor - 1), None);
@@ -588,6 +652,19 @@ impl VarTable {
         self.div_mod_cache
             .push((dividend.duplicate(), divisor, q_id, r_id));
         Some((q_expr, r_expr))
+    }
+
+    /// If `expr` is a single unit `div_q` variable from `div_mod_cache`, returns its `dividend`.
+    pub fn dividend_of_div_q(&self, expr: &LinearExpr) -> Option<&LinearExpr> {
+        if expr.constant == 0 && expr.terms.len() == 1 && expr.terms[0].coeff == 1 {
+            let vid = expr.terms[0].var_id;
+            for (dividend, _, q_id, _) in &self.div_mod_cache {
+                if *q_id == vid {
+                    return Some(dividend);
+                }
+            }
+        }
+        None
     }
 
     /// Constructs exact ceiling division `ceil(dividend / divisor)` in pure `QF_LIA`
@@ -747,7 +824,8 @@ pub enum SymVal {
         scale_bytes: i64,
         addr_width: AddrWidth,
     },
-    /// Global buffer pointer with offset expression, optional 2D `(row, col)` and N-D coordinates.
+    /// Global buffer pointer with offset expression, optional 2D `(row, col)` and N-D coordinates,
+    /// and optional multi-GPU symmetric rank-slice / multicast / cross-rank metadata.
     GlobalPtr {
         buf_id: u32,
         byte_offset: Option<LinearExpr>,
@@ -755,6 +833,49 @@ pub enum SymVal {
         nd_coords: Option<Vec<LinearExpr>>,
         addr_width: AddrWidth,
         slot_expr: Option<LinearExpr>,
+        rank_coord: Option<LinearExpr>,
+        is_multicast: bool,
+        is_cross_rank: bool,
+    },
+    /// Read-only `u64[W]` peer base-pointer table (`BufferKind::Peer`) addressing `[0..W, ...]`
+    /// slices of `target_buf_id`.
+    PeerTablePtr {
+        target_buf_id: u32,
+        byte_offset: LinearExpr,
+    },
+    /// Pointer to a sync channel's per-CTA monotonic step-epoch array `u32[max_ctas]`.
+    SyncEpochPtr {
+        channel_id: u32,
+        byte_offset: LinearExpr,
+    },
+    /// Pointer to a `PeerMailbox` sync channel's `u64[W]` peer flag-table array.
+    SyncMailboxPeerTablePtr {
+        channel_id: u32,
+        byte_offset: LinearExpr,
+    },
+    /// Resolved remote peer mailbox buffer pointer for peer rank `peer_rank`.
+    SyncMailboxPeerPtr {
+        channel_id: u32,
+        peer_rank: LinearExpr,
+        byte_offset: LinearExpr,
+    },
+    /// Pointer to a `PeerMailbox` sync channel's local `u32[max_ctas * W]` mailbox array.
+    SyncMailboxLocalPtr {
+        channel_id: u32,
+        byte_offset: LinearExpr,
+    },
+    /// Pointer to a `MulticastCounter` sync channel's multicast or local `u32[max_ctas]` counter.
+    SyncMulticastCounterPtr {
+        channel_id: u32,
+        byte_offset: LinearExpr,
+        is_multicast: bool,
+    },
+    /// Monotonic step-epoch value `(epoch[cta_coord] + delta) * factor` loaded from `SyncEpochPtr`.
+    EpochVal {
+        channel_id: u32,
+        cta_coord: LinearExpr,
+        delta: u32,
+        factor: u32,
     },
     /// Shared-memory pointer inside region `region_id` with verified swizzle provenance
     /// and optional cluster target rank from `mapa.shared::cluster`.
@@ -856,6 +977,9 @@ impl Clone for SymVal {
                 nd_coords,
                 addr_width,
                 slot_expr,
+                rank_coord,
+                is_multicast,
+                is_cross_rank,
             } => Self::GlobalPtr {
                 buf_id: *buf_id,
                 byte_offset: byte_offset.as_ref().map(LinearExpr::duplicate),
@@ -867,6 +991,66 @@ impl Clone for SymVal {
                     .map(|cs| cs.iter().map(LinearExpr::duplicate).collect()),
                 addr_width: *addr_width,
                 slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
+                rank_coord: rank_coord.as_ref().map(LinearExpr::duplicate),
+                is_multicast: *is_multicast,
+                is_cross_rank: *is_cross_rank,
+            },
+            Self::PeerTablePtr {
+                target_buf_id,
+                byte_offset,
+            } => Self::PeerTablePtr {
+                target_buf_id: *target_buf_id,
+                byte_offset: byte_offset.duplicate(),
+            },
+            Self::SyncEpochPtr {
+                channel_id,
+                byte_offset,
+            } => Self::SyncEpochPtr {
+                channel_id: *channel_id,
+                byte_offset: byte_offset.duplicate(),
+            },
+            Self::SyncMailboxPeerTablePtr {
+                channel_id,
+                byte_offset,
+            } => Self::SyncMailboxPeerTablePtr {
+                channel_id: *channel_id,
+                byte_offset: byte_offset.duplicate(),
+            },
+            Self::SyncMailboxPeerPtr {
+                channel_id,
+                peer_rank,
+                byte_offset,
+            } => Self::SyncMailboxPeerPtr {
+                channel_id: *channel_id,
+                peer_rank: peer_rank.duplicate(),
+                byte_offset: byte_offset.duplicate(),
+            },
+            Self::SyncMailboxLocalPtr {
+                channel_id,
+                byte_offset,
+            } => Self::SyncMailboxLocalPtr {
+                channel_id: *channel_id,
+                byte_offset: byte_offset.duplicate(),
+            },
+            Self::SyncMulticastCounterPtr {
+                channel_id,
+                byte_offset,
+                is_multicast,
+            } => Self::SyncMulticastCounterPtr {
+                channel_id: *channel_id,
+                byte_offset: byte_offset.duplicate(),
+                is_multicast: *is_multicast,
+            },
+            Self::EpochVal {
+                channel_id,
+                cta_coord,
+                delta,
+                factor,
+            } => Self::EpochVal {
+                channel_id: *channel_id,
+                cta_coord: cta_coord.duplicate(),
+                delta: *delta,
+                factor: *factor,
             },
             Self::SharedPtr {
                 region_id,
@@ -980,7 +1164,7 @@ impl PredVal {
 
     pub fn scope(&self) -> VarScope {
         match self {
-            Self::Const(_) => VarScope::CtaUniform,
+            Self::Const(_) => VarScope::WorldUniform,
             Self::Cmp(c) => combine_scopes(expr_scope(&c.lhs), expr_scope(&c.rhs)),
             Self::And(a, b) | Self::Or(a, b) => combine_scopes(a.scope(), b.scope()),
             Self::Opaque { scope } => *scope,
@@ -988,7 +1172,7 @@ impl PredVal {
     }
 
     pub fn is_cta_uniform(&self) -> bool {
-        self.scope() == VarScope::CtaUniform
+        matches!(self.scope(), VarScope::WorldUniform | VarScope::CtaUniform)
     }
 }
 
@@ -1118,15 +1302,16 @@ pub fn expr_subst_var(e: &LinearExpr, var_id: u32, repl: &LinearExpr) -> LinearE
 
 fn var_scope_rank(s: VarScope) -> u8 {
     match s {
-        VarScope::CtaUniform => 0,
-        VarScope::WarpgroupUniform => 1,
-        VarScope::WarpUniform => 2,
-        VarScope::ThreadLocal => 3,
+        VarScope::WorldUniform => 0,
+        VarScope::CtaUniform => 1,
+        VarScope::WarpgroupUniform => 2,
+        VarScope::WarpUniform => 3,
+        VarScope::ThreadLocal => 4,
     }
 }
 
 pub fn expr_scope(e: &LinearExpr) -> VarScope {
-    let mut acc = VarScope::CtaUniform;
+    let mut acc = VarScope::WorldUniform;
     for t in &e.terms {
         acc = combine_scopes(acc, t.scope);
     }
@@ -1153,7 +1338,7 @@ pub fn sym_scope(v: &SymVal) -> VarScope {
     match v {
         SymVal::Linear { expr, .. } | SymVal::WidenedLinear { expr, .. } => expr_scope(expr),
         SymVal::RowCol { row, col, .. } => combine_scopes(expr_scope(row), expr_scope(col)),
-        SymVal::NdIndex { coords, .. } => coords.iter().fold(VarScope::CtaUniform, |acc, c| {
+        SymVal::NdIndex { coords, .. } => coords.iter().fold(VarScope::WorldUniform, |acc, c| {
             combine_scopes(acc, expr_scope(c))
         }),
         SymVal::GlobalPtr {
@@ -1161,12 +1346,16 @@ pub fn sym_scope(v: &SymVal) -> VarScope {
             row_col,
             nd_coords,
             slot_expr,
+            rank_coord,
             ..
         } => {
             let mut s = byte_offset
                 .as_ref()
                 .map(expr_scope)
-                .unwrap_or(VarScope::CtaUniform);
+                .unwrap_or(VarScope::WorldUniform);
+            if let Some(rc) = rank_coord {
+                s = combine_scopes(s, expr_scope(rc));
+            }
             if let Some((r, c)) = row_col {
                 s = combine_scopes(s, combine_scopes(expr_scope(r), expr_scope(c)));
             }
@@ -1183,6 +1372,17 @@ pub fn sym_scope(v: &SymVal) -> VarScope {
             }
             s
         }
+        SymVal::PeerTablePtr { byte_offset, .. }
+        | SymVal::SyncEpochPtr { byte_offset, .. }
+        | SymVal::SyncMailboxPeerTablePtr { byte_offset, .. }
+        | SymVal::SyncMailboxLocalPtr { byte_offset, .. }
+        | SymVal::SyncMulticastCounterPtr { byte_offset, .. } => expr_scope(byte_offset),
+        SymVal::SyncMailboxPeerPtr {
+            peer_rank,
+            byte_offset,
+            ..
+        } => combine_scopes(expr_scope(peer_rank), expr_scope(byte_offset)),
+        SymVal::EpochVal { cta_coord, .. } => expr_scope(cta_coord),
         SymVal::SharedPtr {
             byte_offset,
             target_rank,
@@ -1202,7 +1402,7 @@ pub fn sym_scope(v: &SymVal) -> VarScope {
         SymVal::GmmaDesc { byte_offset, .. } => expr_scope(byte_offset),
         SymVal::TensorMapDesc { .. }
         | SymVal::CachePolicyEvictFirst
-        | SymVal::ParityToggle { .. } => VarScope::CtaUniform,
+        | SymVal::ParityToggle { .. } => VarScope::WorldUniform,
     }
 }
 
@@ -1284,6 +1484,9 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
                 nd_coords: nc1,
                 addr_width: w1,
                 slot_expr: sl1,
+                rank_coord: rk1,
+                is_multicast: mc1,
+                is_cross_rank: cr1,
             },
             SymVal::GlobalPtr {
                 buf_id: b2,
@@ -1292,8 +1495,99 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
                 nd_coords: nc2,
                 addr_width: w2,
                 slot_expr: sl2,
+                rank_coord: rk2,
+                is_multicast: mc2,
+                is_cross_rank: cr2,
             },
-        ) => b1 == b2 && o1 == o2 && rc1 == rc2 && nc1 == nc2 && w1 == w2 && sl1 == sl2,
+        ) => {
+            b1 == b2
+                && o1 == o2
+                && rc1 == rc2
+                && nc1 == nc2
+                && w1 == w2
+                && sl1 == sl2
+                && rk1 == rk2
+                && mc1 == mc2
+                && cr1 == cr2
+        }
+        (
+            SymVal::PeerTablePtr {
+                target_buf_id: b1,
+                byte_offset: o1,
+            },
+            SymVal::PeerTablePtr {
+                target_buf_id: b2,
+                byte_offset: o2,
+            },
+        ) => b1 == b2 && o1 == o2,
+        (
+            SymVal::SyncEpochPtr {
+                channel_id: c1,
+                byte_offset: o1,
+            },
+            SymVal::SyncEpochPtr {
+                channel_id: c2,
+                byte_offset: o2,
+            },
+        )
+        | (
+            SymVal::SyncMailboxPeerTablePtr {
+                channel_id: c1,
+                byte_offset: o1,
+            },
+            SymVal::SyncMailboxPeerTablePtr {
+                channel_id: c2,
+                byte_offset: o2,
+            },
+        )
+        | (
+            SymVal::SyncMailboxLocalPtr {
+                channel_id: c1,
+                byte_offset: o1,
+            },
+            SymVal::SyncMailboxLocalPtr {
+                channel_id: c2,
+                byte_offset: o2,
+            },
+        ) => c1 == c2 && o1 == o2,
+        (
+            SymVal::SyncMailboxPeerPtr {
+                channel_id: c1,
+                peer_rank: p1,
+                byte_offset: o1,
+            },
+            SymVal::SyncMailboxPeerPtr {
+                channel_id: c2,
+                peer_rank: p2,
+                byte_offset: o2,
+            },
+        ) => c1 == c2 && p1 == p2 && o1 == o2,
+        (
+            SymVal::SyncMulticastCounterPtr {
+                channel_id: c1,
+                byte_offset: o1,
+                is_multicast: m1,
+            },
+            SymVal::SyncMulticastCounterPtr {
+                channel_id: c2,
+                byte_offset: o2,
+                is_multicast: m2,
+            },
+        ) => c1 == c2 && o1 == o2 && m1 == m2,
+        (
+            SymVal::EpochVal {
+                channel_id: c1,
+                cta_coord: ct1,
+                delta: d1,
+                factor: f1,
+            },
+            SymVal::EpochVal {
+                channel_id: c2,
+                cta_coord: ct2,
+                delta: d2,
+                factor: f2,
+            },
+        ) => c1 == c2 && ct1 == ct2 && d1 == d2 && f1 == f2,
         (
             SymVal::XorSwizzleTerm {
                 row: r1,
@@ -1491,6 +1785,9 @@ pub fn join_sym_envs_with_cond(
                             nd_coords: nc1,
                             addr_width: w1,
                             slot_expr: sl1,
+                            rank_coord: rk1,
+                            is_multicast: mc1,
+                            is_cross_rank: cr1,
                         },
                         SymVal::GlobalPtr {
                             buf_id: b2,
@@ -1499,8 +1796,11 @@ pub fn join_sym_envs_with_cond(
                             nd_coords: nc2,
                             addr_width: w2,
                             slot_expr: sl2,
+                            rank_coord: rk2,
+                            is_multicast: mc2,
+                            is_cross_rank: cr2,
                         },
-                    ) if b1 == b2 && sl1 == sl2 => {
+                    ) if b1 == b2 && sl1 == sl2 && mc1 == mc2 => {
                         let byte_offset = match (bo1, bo2) {
                             (Some(o1), Some(o2)) => {
                                 Some(intern_branch_ite_linear(cmp, o1, o2, var_table))
@@ -1523,13 +1823,23 @@ pub fn join_sym_envs_with_cond(
                             ),
                             _ => None,
                         };
+                        let rank_coord = match (rk1, rk2) {
+                            (Some(r1), Some(r2)) => {
+                                Some(intern_branch_ite_linear(cmp, r1, r2, var_table))
+                            }
+                            (None, None) => None,
+                            _ => None,
+                        };
+                        let rank_ok = rk1.is_some() == rk2.is_some();
                         let addr_width =
                             if *w1 == AddrWidth::U64Offset && *w2 == AddrWidth::U64Offset {
                                 AddrWidth::U64Offset
                             } else {
                                 AddrWidth::U32Offset
                             };
-                        if byte_offset.is_some() || row_col.is_some() || nd_coords.is_some() {
+                        if rank_ok
+                            && (byte_offset.is_some() || row_col.is_some() || nd_coords.is_some())
+                        {
                             regs.insert(
                                 k.clone(),
                                 SymVal::GlobalPtr {
@@ -1539,6 +1849,9 @@ pub fn join_sym_envs_with_cond(
                                     nd_coords,
                                     addr_width,
                                     slot_expr: sl1.as_ref().map(LinearExpr::duplicate),
+                                    rank_coord,
+                                    is_multicast: *mc1,
+                                    is_cross_rank: *cr1 || *cr2,
                                 },
                             );
                         } else {

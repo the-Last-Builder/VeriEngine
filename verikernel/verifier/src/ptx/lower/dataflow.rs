@@ -1,7 +1,7 @@
 //! Affine symbolic evaluation, predicate algebra, and instruction dataflow transfer.
 
 use super::LowerCtx;
-use super::abi::split_by_constant_stride;
+use super::abi::{SyncParamRole, split_by_constant_stride};
 use super::control::parse_iv_repr;
 use crate::ptx::ast::{Operand, PredGuard, PtxInst};
 use crate::ptx::sym::{
@@ -16,6 +16,33 @@ use verikernel_core::ir::{
 };
 
 impl<'a> LowerCtx<'a> {
+    pub(super) fn sync_param_sym(&self, channel_id: u32, role: SyncParamRole) -> SymVal {
+        match role {
+            SyncParamRole::Epoch => SymVal::SyncEpochPtr {
+                channel_id,
+                byte_offset: expr_const(0),
+            },
+            SyncParamRole::MailboxPeerTable => SymVal::SyncMailboxPeerTablePtr {
+                channel_id,
+                byte_offset: expr_const(0),
+            },
+            SyncParamRole::MailboxLocalBuf => SymVal::SyncMailboxLocalPtr {
+                channel_id,
+                byte_offset: expr_const(0),
+            },
+            SyncParamRole::MulticastCounter => SymVal::SyncMulticastCounterPtr {
+                channel_id,
+                byte_offset: expr_const(0),
+                is_multicast: true,
+            },
+            SyncParamRole::MulticastLocalBuf => SymVal::SyncMulticastCounterPtr {
+                channel_id,
+                byte_offset: expr_const(0),
+                is_multicast: false,
+            },
+        }
+    }
+
     pub(super) fn eval_operand(&self, op: &Operand, env: &SymEnv) -> SymVal {
         match op {
             Operand::ImmInt(v) => SymVal::Linear {
@@ -26,10 +53,10 @@ impl<'a> LowerCtx<'a> {
             | Operand::ImmF64Bits(_)
             | Operand::DualReg(_, _)
             | Operand::Discard => SymVal::Opaque {
-                scope: VarScope::CtaUniform,
+                scope: VarScope::WorldUniform,
             },
             Operand::Tuple(items) => {
-                let mut scope = VarScope::CtaUniform;
+                let mut scope = VarScope::WorldUniform;
                 for item in items {
                     let sv = self.eval_operand(item, env);
                     scope = combine_scopes(scope, sym_scope(&sv));
@@ -40,7 +67,7 @@ impl<'a> LowerCtx<'a> {
                 let mut scope = if base.starts_with('%') {
                     sym_scope(&self.eval_reg(base, env))
                 } else {
-                    VarScope::CtaUniform
+                    VarScope::WorldUniform
                 };
                 for c in coords {
                     let sv = self.eval_operand(c, env);
@@ -56,6 +83,37 @@ impl<'a> LowerCtx<'a> {
                         swizzle: None,
                         target_rank: None,
                     }
+                } else if let Some(b) = self.local_slice_buffers_by_param.get(name) {
+                    SymVal::GlobalPtr {
+                        buf_id: b.buf_id,
+                        byte_offset: Some(expr_const(0)),
+                        row_col: None,
+                        nd_coords: None,
+                        addr_width: AddrWidth::U64Offset,
+                        slot_expr: None,
+                        rank_coord: self.rank_expr.as_ref().map(LinearExpr::duplicate),
+                        is_multicast: false,
+                        is_cross_rank: false,
+                    }
+                } else if let Some(b) = self.multicast_buffers_by_param.get(name) {
+                    SymVal::GlobalPtr {
+                        buf_id: b.buf_id,
+                        byte_offset: Some(expr_const(0)),
+                        row_col: None,
+                        nd_coords: None,
+                        addr_width: AddrWidth::U64Offset,
+                        slot_expr: None,
+                        rank_coord: None,
+                        is_multicast: true,
+                        is_cross_rank: true,
+                    }
+                } else if let Some(&target_buf_id) = self.peer_tables_by_param.get(name) {
+                    SymVal::PeerTablePtr {
+                        target_buf_id,
+                        byte_offset: expr_const(0),
+                    }
+                } else if let Some(&(ch_id, role)) = self.sync_params_by_param.get(name) {
+                    self.sync_param_sym(ch_id, role)
                 } else if let Some(b) = self
                     .buffers_by_param
                     .get(name)
@@ -68,6 +126,9 @@ impl<'a> LowerCtx<'a> {
                         nd_coords: None,
                         addr_width: AddrWidth::U64Offset,
                         slot_expr: None,
+                        rank_coord: None,
+                        is_multicast: false,
+                        is_cross_rank: false,
                     }
                 } else if let Some(tm) = self.tensor_maps_by_param.get(name) {
                     SymVal::TensorMapDesc {
@@ -82,7 +143,7 @@ impl<'a> LowerCtx<'a> {
                     }
                 } else {
                     SymVal::Opaque {
-                        scope: VarScope::CtaUniform,
+                        scope: VarScope::WorldUniform,
                     }
                 }
             }
@@ -97,6 +158,37 @@ impl<'a> LowerCtx<'a> {
                         swizzle: None,
                         target_rank: None,
                     }
+                } else if let Some(b) = self.local_slice_buffers_by_param.get(base) {
+                    SymVal::GlobalPtr {
+                        buf_id: b.buf_id,
+                        byte_offset: Some(expr_const(0)),
+                        row_col: None,
+                        nd_coords: None,
+                        addr_width: AddrWidth::U64Offset,
+                        slot_expr: None,
+                        rank_coord: self.rank_expr.as_ref().map(LinearExpr::duplicate),
+                        is_multicast: false,
+                        is_cross_rank: false,
+                    }
+                } else if let Some(b) = self.multicast_buffers_by_param.get(base) {
+                    SymVal::GlobalPtr {
+                        buf_id: b.buf_id,
+                        byte_offset: Some(expr_const(0)),
+                        row_col: None,
+                        nd_coords: None,
+                        addr_width: AddrWidth::U64Offset,
+                        slot_expr: None,
+                        rank_coord: None,
+                        is_multicast: true,
+                        is_cross_rank: true,
+                    }
+                } else if let Some(&target_buf_id) = self.peer_tables_by_param.get(base) {
+                    SymVal::PeerTablePtr {
+                        target_buf_id,
+                        byte_offset: expr_const(0),
+                    }
+                } else if let Some(&(ch_id, role)) = self.sync_params_by_param.get(base) {
+                    self.sync_param_sym(ch_id, role)
                 } else if let Some(b) = self
                     .buffers_by_param
                     .get(base)
@@ -109,6 +201,9 @@ impl<'a> LowerCtx<'a> {
                         nd_coords: None,
                         addr_width: AddrWidth::U64Offset,
                         slot_expr: None,
+                        rank_coord: None,
+                        is_multicast: false,
+                        is_cross_rank: false,
                     }
                 } else if *offset == 0
                     && let Some(tm) = self.tensor_maps_by_param.get(base)
@@ -150,13 +245,13 @@ impl<'a> LowerCtx<'a> {
                 width: AddrWidth::U64Offset,
             },
             "%laneid" => u64_lin(self.laneid_var, VarScope::ThreadLocal),
-            "%ctaid.x" => u64_lin(self.ctaid_vars[0], VarScope::CtaUniform),
-            "%ctaid.y" => u64_lin(self.ctaid_vars[1], VarScope::CtaUniform),
-            "%ctaid.z" => u64_lin(self.ctaid_vars[2], VarScope::CtaUniform),
-            "%nctaid.x" => u64_lin(self.nctaid_vars[0], VarScope::CtaUniform),
-            "%nctaid.y" => u64_lin(self.nctaid_vars[1], VarScope::CtaUniform),
-            "%nctaid.z" => u64_lin(self.nctaid_vars[2], VarScope::CtaUniform),
-            "%cluster_ctarank" => u64_lin(self.cluster_rank_var, VarScope::CtaUniform),
+            "%ctaid.x" => u64_lin(self.ctaid_vars[0], VarScope::WorldUniform),
+            "%ctaid.y" => u64_lin(self.ctaid_vars[1], VarScope::WorldUniform),
+            "%ctaid.z" => u64_lin(self.ctaid_vars[2], VarScope::WorldUniform),
+            "%nctaid.x" => u64_lin(self.nctaid_vars[0], VarScope::WorldUniform),
+            "%nctaid.y" => u64_lin(self.nctaid_vars[1], VarScope::WorldUniform),
+            "%nctaid.z" => u64_lin(self.nctaid_vars[2], VarScope::WorldUniform),
+            "%cluster_ctarank" => u64_lin(self.cluster_rank_var, VarScope::WorldUniform),
             "%cluster_nctarank" => SymVal::Linear {
                 expr: expr_const(i64::from(self.launch.cluster_ctas.max(1))),
                 width: AddrWidth::U64Offset,
@@ -178,7 +273,12 @@ impl<'a> LowerCtx<'a> {
                 ..
             } => Some((expr_var(*vid, *scope), AddrWidth::U64Offset)),
             SymVal::ParityToggle { var_id, flipped } => {
-                let base = expr_var(*var_id, VarScope::CtaUniform);
+                let sc = self
+                    .var_table
+                    .get(*var_id)
+                    .map(|v| v.scope())
+                    .unwrap_or(VarScope::WorldUniform);
+                let base = expr_var(*var_id, sc);
                 let expr = if *flipped {
                     expr_sub(&expr_const(1), &base)
                 } else {
@@ -225,6 +325,9 @@ impl<'a> LowerCtx<'a> {
                 nd_coords,
                 addr_width,
                 slot_expr,
+                rank_coord,
+                is_multicast,
+                is_cross_rank,
             } => {
                 let elem_b = i64::from(
                     self.buffers_by_id
@@ -256,8 +359,57 @@ impl<'a> LowerCtx<'a> {
                     nd_coords: next_nd,
                     addr_width,
                     slot_expr,
+                    rank_coord,
+                    is_multicast,
+                    is_cross_rank,
                 }
             }
+            SymVal::PeerTablePtr {
+                target_buf_id,
+                byte_offset,
+            } => SymVal::PeerTablePtr {
+                target_buf_id,
+                byte_offset: expr_add(&byte_offset, &expr_const(delta)),
+            },
+            SymVal::SyncEpochPtr {
+                channel_id,
+                byte_offset,
+            } => SymVal::SyncEpochPtr {
+                channel_id,
+                byte_offset: expr_add(&byte_offset, &expr_const(delta)),
+            },
+            SymVal::SyncMailboxPeerTablePtr {
+                channel_id,
+                byte_offset,
+            } => SymVal::SyncMailboxPeerTablePtr {
+                channel_id,
+                byte_offset: expr_add(&byte_offset, &expr_const(delta)),
+            },
+            SymVal::SyncMailboxPeerPtr {
+                channel_id,
+                peer_rank,
+                byte_offset,
+            } => SymVal::SyncMailboxPeerPtr {
+                channel_id,
+                peer_rank,
+                byte_offset: expr_add(&byte_offset, &expr_const(delta)),
+            },
+            SymVal::SyncMailboxLocalPtr {
+                channel_id,
+                byte_offset,
+            } => SymVal::SyncMailboxLocalPtr {
+                channel_id,
+                byte_offset: expr_add(&byte_offset, &expr_const(delta)),
+            },
+            SymVal::SyncMulticastCounterPtr {
+                channel_id,
+                byte_offset,
+                is_multicast,
+            } => SymVal::SyncMulticastCounterPtr {
+                channel_id,
+                byte_offset: expr_add(&byte_offset, &expr_const(delta)),
+                is_multicast,
+            },
             other => other,
         }
     }
@@ -294,7 +446,10 @@ impl<'a> LowerCtx<'a> {
             }
             PredVal::Opaque { scope } => matches!(
                 scope,
-                VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+                VarScope::WorldUniform
+                    | VarScope::CtaUniform
+                    | VarScope::WarpgroupUniform
+                    | VarScope::WarpUniform
             ),
         }
     }
@@ -303,7 +458,10 @@ impl<'a> LowerCtx<'a> {
         e.terms.iter().all(|t| {
             matches!(
                 t.scope,
-                VarScope::CtaUniform | VarScope::WarpgroupUniform | VarScope::WarpUniform
+                VarScope::WorldUniform
+                    | VarScope::CtaUniform
+                    | VarScope::WarpgroupUniform
+                    | VarScope::WarpUniform
             ) || t.var_id == self.warpid_var
                 || t.var_id == self.warpgroup_id_var
                 || t.var_id == self.wg_warp_var
@@ -467,7 +625,7 @@ impl<'a> LowerCtx<'a> {
         if operands.is_empty() {
             return VarScope::ThreadLocal;
         }
-        let mut scope = VarScope::CtaUniform;
+        let mut scope = VarScope::WorldUniform;
         for operand in operands {
             let sv = self.eval_operand(operand, env);
             scope = combine_scopes(scope, sym_scope(&sv));
@@ -835,9 +993,19 @@ impl<'a> LowerCtx<'a> {
                     .iter()
                     .any(|m| m == "param" || m.starts_with("param::"));
                 let is_to = inst.has_modifier("to");
+                let is_global_like_ptr = matches!(
+                    v,
+                    SymVal::GlobalPtr { .. }
+                        | SymVal::PeerTablePtr { .. }
+                        | SymVal::SyncEpochPtr { .. }
+                        | SymVal::SyncMailboxPeerTablePtr { .. }
+                        | SymVal::SyncMailboxPeerPtr { .. }
+                        | SymVal::SyncMailboxLocalPtr { .. }
+                        | SymVal::SyncMulticastCounterPtr { .. }
+                );
                 if (is_shared && matches!(v, SymVal::SharedPtr { .. }))
-                    || (is_global && matches!(v, SymVal::GlobalPtr { .. }))
-                    || (is_param && matches!(v, SymVal::GlobalPtr { .. }))
+                    || (is_global && is_global_like_ptr)
+                    || (is_param && is_global_like_ptr)
                 {
                     env.regs.insert(dst, v);
                 } else if is_param
@@ -1699,7 +1867,7 @@ impl<'a> LowerCtx<'a> {
                         return;
                     }
                     // Non-negative value smaller than `2^shift` shifts to `0`; exact multiple divides cleanly.
-                    if (1..31).contains(&shift) && self.var_table.expr_is_provably_nonneg(&ea) {
+                    if (1..31).contains(&shift) && self.expr_provably_nonneg(&ea) {
                         let divisor = 1i64 << shift;
                         if self
                             .var_table
@@ -1719,7 +1887,7 @@ impl<'a> LowerCtx<'a> {
                             env.regs.insert(dst, SymVal::Linear { expr: q, width });
                             return;
                         }
-                        if let Some((q, _)) = self.var_table.div_mod_const(&ea, divisor) {
+                        if let Some((q, _)) = self.var_table.div_mod_const_guarded(&ea, divisor) {
                             env.regs.insert(dst, SymVal::Linear { expr: q, width });
                             return;
                         }
@@ -1877,8 +2045,9 @@ impl<'a> LowerCtx<'a> {
                         if mask > 0
                             && mask <= 65_535
                             && (mask & (mask + 1)) == 0
-                            && self.var_table.expr_is_provably_nonneg(val_e)
-                            && let Some((_, rem)) = self.var_table.div_mod_const(val_e, mask + 1)
+                            && self.expr_provably_nonneg(val_e)
+                            && let Some((_, rem)) =
+                                self.var_table.div_mod_const_guarded(val_e, mask + 1)
                         {
                             env.regs.insert(dst, SymVal::Linear { expr: rem, width });
                             return;
@@ -2165,7 +2334,7 @@ impl<'a> LowerCtx<'a> {
                     let pa = self.eval_pred_op(inst.operands.get(1), env);
                     let pb = self.eval_pred_op(inst.operands.get(2), env);
                     let scope = if pa.is_cta_uniform() && pb.is_cta_uniform() {
-                        VarScope::CtaUniform
+                        combine_scopes(pa.scope(), pb.scope())
                     } else {
                         VarScope::ThreadLocal
                     };
@@ -2388,14 +2557,20 @@ impl<'a> LowerCtx<'a> {
                         Some(SymVal::GlobalPtr {
                             buf_id: b1,
                             byte_offset: Some(o1),
+                            rank_coord: rc1,
+                            is_multicast: mc1,
                             ..
                         }),
                         Some(SymVal::GlobalPtr {
                             buf_id: b2,
                             byte_offset: Some(o2),
+                            rank_coord: rc2,
+                            is_multicast: mc2,
                             ..
                         }),
-                    ) if b1 == b2 => Some((o1.duplicate(), o2.duplicate())),
+                    ) if b1 == b2 && rc1 == rc2 && mc1 == mc2 => {
+                        Some((o1.duplicate(), o2.duplicate()))
+                    }
                     (
                         Some(SymVal::SharedPtr {
                             region_id: r1,
@@ -2656,7 +2831,7 @@ impl<'a> LowerCtx<'a> {
                     _ => {}
                 }
                 let pred_scope = if pred.is_cta_uniform() {
-                    VarScope::CtaUniform
+                    pred.scope()
                 } else {
                     VarScope::ThreadLocal
                 };
@@ -2830,7 +3005,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 SymVal::Opaque {
                     scope: combine_scopes(
-                        coords.iter().fold(VarScope::CtaUniform, |acc, c| {
+                        coords.iter().fold(VarScope::WorldUniform, |acc, c| {
                             combine_scopes(acc, expr_scope(c))
                         }),
                         expr_scope(&ec),
@@ -2845,6 +3020,9 @@ impl<'a> LowerCtx<'a> {
                     nd_coords,
                     addr_width,
                     slot_expr,
+                    rank_coord,
+                    is_multicast,
+                    is_cross_rank,
                 }),
                 Some(ref other),
             )
@@ -2857,6 +3035,9 @@ impl<'a> LowerCtx<'a> {
                     nd_coords,
                     addr_width,
                     slot_expr,
+                    rank_coord,
+                    is_multicast,
+                    is_cross_rank,
                 }),
             ) if self.sym_as_linear(other).is_some() => {
                 let Some((off, ow)) = self.sym_as_linear(other) else {
@@ -2894,6 +3075,9 @@ impl<'a> LowerCtx<'a> {
                     nd_coords: next_nd,
                     addr_width: next_width,
                     slot_expr,
+                    rank_coord,
+                    is_multicast,
+                    is_cross_rank,
                 }
             }
             (
@@ -2904,6 +3088,9 @@ impl<'a> LowerCtx<'a> {
                     nd_coords: base_nd,
                     addr_width: base_w,
                     slot_expr,
+                    rank_coord,
+                    is_multicast,
+                    is_cross_rank,
                 }),
                 Some(SymVal::RowCol {
                     row,
@@ -2928,6 +3115,9 @@ impl<'a> LowerCtx<'a> {
                     nd_coords: base_nd,
                     addr_width: base_w,
                     slot_expr,
+                    rank_coord,
+                    is_multicast,
+                    is_cross_rank,
                 }),
             ) => {
                 let meta = self.buffers_by_id.get(&buf_id);
@@ -2959,6 +3149,9 @@ impl<'a> LowerCtx<'a> {
                         nd_coords: None,
                         addr_width: final_w,
                         slot_expr: next_slot,
+                        rank_coord,
+                        is_multicast,
+                        is_cross_rank,
                     }
                 } else if let Some(m) = meta
                     && m.is_nd_gt2
@@ -2983,6 +3176,9 @@ impl<'a> LowerCtx<'a> {
                         nd_coords: Some(resolved),
                         addr_width: final_w,
                         slot_expr: next_slot,
+                        rank_coord,
+                        is_multicast,
+                        is_cross_rank,
                     }
                 } else {
                     // Fail closed: never collapse an incompatible RowCol offset back to `(0, 0)`!
@@ -2993,6 +3189,9 @@ impl<'a> LowerCtx<'a> {
                         nd_coords: None,
                         addr_width: final_w,
                         slot_expr: None,
+                        rank_coord,
+                        is_multicast,
+                        is_cross_rank,
                     }
                 }
             }
@@ -3002,6 +3201,9 @@ impl<'a> LowerCtx<'a> {
                     byte_offset,
                     addr_width: base_w,
                     slot_expr,
+                    rank_coord,
+                    is_multicast,
+                    is_cross_rank,
                     ..
                 }),
                 Some(SymVal::NdIndex {
@@ -3023,6 +3225,9 @@ impl<'a> LowerCtx<'a> {
                     byte_offset,
                     addr_width: base_w,
                     slot_expr,
+                    rank_coord,
+                    is_multicast,
+                    is_cross_rank,
                     ..
                 }),
             ) => {
@@ -3057,6 +3262,9 @@ impl<'a> LowerCtx<'a> {
                             nd_coords: Some(resolved),
                             addr_width: final_w,
                             slot_expr: next_slot,
+                            rank_coord,
+                            is_multicast,
+                            is_cross_rank,
                         };
                     }
                 }
@@ -3067,6 +3275,205 @@ impl<'a> LowerCtx<'a> {
                     nd_coords: None,
                     addr_width: final_w,
                     slot_expr: None,
+                    rank_coord,
+                    is_multicast,
+                    is_cross_rank,
+                }
+            }
+            (
+                Some(SymVal::PeerTablePtr {
+                    target_buf_id,
+                    byte_offset,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::PeerTablePtr {
+                    target_buf_id,
+                    byte_offset,
+                }),
+            ) if is_u64 && self.sym_as_linear(other).is_some() => {
+                let Some((off, _)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                SymVal::PeerTablePtr {
+                    target_buf_id,
+                    byte_offset: expr_add(&byte_offset, &off),
+                }
+            }
+            (
+                Some(SymVal::SyncEpochPtr {
+                    channel_id,
+                    byte_offset,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::SyncEpochPtr {
+                    channel_id,
+                    byte_offset,
+                }),
+            ) if is_u64 && self.sym_as_linear(other).is_some() => {
+                let Some((off, _)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                SymVal::SyncEpochPtr {
+                    channel_id,
+                    byte_offset: expr_add(&byte_offset, &off),
+                }
+            }
+            (
+                Some(SymVal::SyncMailboxPeerTablePtr {
+                    channel_id,
+                    byte_offset,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::SyncMailboxPeerTablePtr {
+                    channel_id,
+                    byte_offset,
+                }),
+            ) if is_u64 && self.sym_as_linear(other).is_some() => {
+                let Some((off, _)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                SymVal::SyncMailboxPeerTablePtr {
+                    channel_id,
+                    byte_offset: expr_add(&byte_offset, &off),
+                }
+            }
+            (
+                Some(SymVal::SyncMailboxPeerPtr {
+                    channel_id,
+                    peer_rank,
+                    byte_offset,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::SyncMailboxPeerPtr {
+                    channel_id,
+                    peer_rank,
+                    byte_offset,
+                }),
+            ) if is_u64 && self.sym_as_linear(other).is_some() => {
+                let Some((off, _)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                SymVal::SyncMailboxPeerPtr {
+                    channel_id,
+                    peer_rank,
+                    byte_offset: expr_add(&byte_offset, &off),
+                }
+            }
+            (
+                Some(SymVal::SyncMailboxLocalPtr {
+                    channel_id,
+                    byte_offset,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::SyncMailboxLocalPtr {
+                    channel_id,
+                    byte_offset,
+                }),
+            ) if is_u64 && self.sym_as_linear(other).is_some() => {
+                let Some((off, _)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                SymVal::SyncMailboxLocalPtr {
+                    channel_id,
+                    byte_offset: expr_add(&byte_offset, &off),
+                }
+            }
+            (
+                Some(SymVal::SyncMulticastCounterPtr {
+                    channel_id,
+                    byte_offset,
+                    is_multicast,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::SyncMulticastCounterPtr {
+                    channel_id,
+                    byte_offset,
+                    is_multicast,
+                }),
+            ) if is_u64 && self.sym_as_linear(other).is_some() => {
+                let Some((off, _)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                SymVal::SyncMulticastCounterPtr {
+                    channel_id,
+                    byte_offset: expr_add(&byte_offset, &off),
+                    is_multicast,
+                }
+            }
+            (
+                Some(SymVal::EpochVal {
+                    channel_id,
+                    cta_coord,
+                    delta,
+                    factor: 1,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::EpochVal {
+                    channel_id,
+                    cta_coord,
+                    delta,
+                    factor: 1,
+                }),
+            ) if !is_u64
+                && self
+                    .sym_as_linear(other)
+                    .and_then(|(e, _)| expr_as_const(&e))
+                    .and_then(|c| u32::try_from(c).ok())
+                    .is_some() =>
+            {
+                let Some(c) = self
+                    .sym_as_linear(other)
+                    .and_then(|(e, _)| expr_as_const(&e))
+                    .and_then(|v| u32::try_from(v).ok())
+                else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                if let Some(next_delta) = delta.checked_add(c) {
+                    SymVal::EpochVal {
+                        channel_id,
+                        cta_coord,
+                        delta: next_delta,
+                        factor: 1,
+                    }
+                } else {
+                    SymVal::Opaque {
+                        scope: expr_scope(&cta_coord),
+                    }
                 }
             }
             (
@@ -3393,11 +3800,58 @@ impl<'a> LowerCtx<'a> {
                 }
                 SymVal::Opaque {
                     scope: combine_scopes(
-                        coords.iter().fold(VarScope::CtaUniform, |acc, c| {
+                        coords.iter().fold(VarScope::WorldUniform, |acc, c| {
                             combine_scopes(acc, expr_scope(c))
                         }),
                         expr_scope(&ef),
                     ),
+                }
+            }
+            (
+                Some(SymVal::EpochVal {
+                    channel_id,
+                    cta_coord,
+                    delta,
+                    factor,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::EpochVal {
+                    channel_id,
+                    cta_coord,
+                    delta,
+                    factor,
+                }),
+            ) if !is_wide && !is_64 && self.sym_as_linear(other).is_some() => {
+                let Some((ef, _)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                if let Some(f) = expr_as_const(&ef).and_then(|v| u32::try_from(v).ok())
+                    && f > 0
+                    && let Some(next_f) = factor.checked_mul(f)
+                    && next_f < u32::MAX
+                {
+                    return SymVal::EpochVal {
+                        channel_id,
+                        cta_coord,
+                        delta,
+                        factor: next_f,
+                    };
+                }
+                if factor == 1 && self.world_size_expr.as_ref().is_some_and(|ws| ws == &ef) {
+                    return SymVal::EpochVal {
+                        channel_id,
+                        cta_coord,
+                        delta,
+                        factor: u32::MAX,
+                    };
+                }
+                SymVal::Opaque {
+                    scope: combine_scopes(expr_scope(&cta_coord), expr_scope(&ef)),
                 }
             }
             (a, b) => SymVal::Opaque {

@@ -154,6 +154,7 @@ pub fn run_verify(args: &VerifyArgs) -> CliOutcome {
         solver_mode: args.solver,
         timeout_ms: args.timeout_ms,
         required_domains: args.required_domains.clone(),
+        extern_transports: std::collections::BTreeMap::new(),
     };
     let report = verify_ptx(&ptx, &spec, &launch, &cfg);
     let elapsed = start.elapsed();

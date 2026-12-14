@@ -29,9 +29,11 @@ pub open spec fn terms_normalized(terms: Seq<LinearTerm>) -> bool {
         0 <= i < j < terms.len() ==> (#[trigger] terms[i]).var_id < (#[trigger] terms[j]).var_id)
 }
 
-/// Conservative uniformity-scope combination (`CtaUniform` iff both inputs are `CtaUniform`).
+/// Conservative uniformity-scope combination preserving `WorldUniform` and `CtaUniform`.
 pub open spec fn combine_var_scope_spec(a: VarScope, b: VarScope) -> VarScope {
-    if matches!(a, VarScope::CtaUniform) && matches!(b, VarScope::CtaUniform) {
+    if matches!(a, VarScope::WorldUniform) && matches!(b, VarScope::WorldUniform) {
+        VarScope::WorldUniform
+    } else if a.spec_is_cta_uniform() && b.spec_is_cta_uniform() {
         VarScope::CtaUniform
     } else {
         VarScope::ThreadLocal
@@ -42,7 +44,13 @@ fn combine_var_scope(a: VarScope, b: VarScope) -> (res: VarScope)
     ensures
         res == combine_var_scope_spec(a, b),
 {
-    if matches!(a, VarScope::CtaUniform) && matches!(b, VarScope::CtaUniform) {
+    if matches!(a, VarScope::WorldUniform) && matches!(b, VarScope::WorldUniform) {
+        VarScope::WorldUniform
+    } else if matches!(a, VarScope::WorldUniform | VarScope::CtaUniform)
+        && matches!(
+        b,
+        VarScope::WorldUniform | VarScope::CtaUniform
+    ) {
         VarScope::CtaUniform
     } else {
         VarScope::ThreadLocal
