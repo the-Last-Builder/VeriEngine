@@ -1,6 +1,6 @@
 set working-directory := '..'
 
-makos_pkgs := "-p makos-pool -p makos-step -p makos-weights -p makos-opt -p makos-contract -p makos-cuda -p makos-runtime -p makos-verify -p makos-bench -p makos-sim -p makos-cli -p makos -p makos-testing -p makos-model-package-template -p makos-policy-template"
+makos_pkgs := "-p makos-pool -p makos-step -p makos-weights -p makos-opt -p makos-contract -p makos-cuda -p makos-runtime -p makos-verify -p makos-bench -p makos-sim -p makos-cli -p makos -p makos-testing -p makos-model-package-template -p makos-policy-template -p makos-topology-template"
 
 [private]
 default:
@@ -22,6 +22,8 @@ makos:
         cargo test -p makos-model-package-template --lib && \
         cargo test -p makos-model-package-template --test cpu_gate && \
         cargo test -p makos-policy-template && \
+        cargo test -p makos-topology-template --lib && \
+        cargo test -p makos-topology-template --test cpu_gate && \
         bash templates/kernel/checks/pre_commit_gate.sh && \
         bash templates/step-graph/checks/pre_commit_gate.sh \
     '

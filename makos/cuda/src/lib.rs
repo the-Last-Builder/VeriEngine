@@ -57,5 +57,8 @@ pub use makos_weights::RankAssignment;
 pub use state_pool::{
     ComputeStreamRef, StatePoolCapacity, StatePools, StateSpan, VmmStateLayout, VmmStatePool,
 };
-pub use sys::{CudaContext, DeviceBuffer, UnixGroupBootstrap};
+pub use sys::{
+    CudaContext, DeviceBuffer, DeviceNumaAffinity, UnixGroupBootstrap, exit_process_immediate,
+    pin_current_process_to_device_numa,
+};
 pub use weights::{DeviceTensors, EmptyTensors, Tensors};

@@ -60,6 +60,24 @@ impl<'a> GpuSpanDiffRunner<'a> {
         prompt_tokens: &[u32],
         output_prefix: &[u32],
     ) -> Result<Self, Diagnostic> {
+        Self::new_on_device(
+            bundle,
+            graph_a,
+            graph_b,
+            prompt_tokens,
+            output_prefix,
+            bundle.device_ordinal,
+        )
+    }
+
+    pub(crate) fn new_on_device(
+        bundle: &'a ModelRuntimeBundle,
+        graph_a: VerifiedStepGraph,
+        graph_b: VerifiedStepGraph,
+        prompt_tokens: &[u32],
+        output_prefix: &[u32],
+        device_ordinal: i32,
+    ) -> Result<Self, Diagnostic> {
         if prompt_tokens.is_empty() {
             return Err(Diagnostic::caller_api(
                 "GpuSpanDiffRunner::new.prompt_tokens",
@@ -92,7 +110,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
             "span-diff",
         )?;
 
-        let ctx = CudaContext::new(bundle.device_ordinal)?;
+        let ctx = CudaContext::new(device_ordinal)?;
         let store = SafetensorsDir::open(&bundle.weights_path)?;
         let mut engine = Engine::load(
             ctx,

@@ -38,6 +38,12 @@ pub trait Scheduler {
     fn has_pending_backend_work(&self) -> bool {
         false
     }
+
+    /// Polls asynchronous backend completion queues and out-of-band control channels while the
+    /// scheduler has zero live requests (`live_requests() == 0`).
+    fn poll_idle(&mut self) -> Result<(), FatalEngineError> {
+        Ok(())
+    }
 }
 
 /// Synchronous deterministic driver pairing a [`Scheduler`] with its single-writer [`RequestLedger`].
@@ -105,6 +111,18 @@ impl<S: Scheduler> SchedulerDriver<S> {
                 Some(settled)
             }
         }
+    }
+
+    /// Polls backend queues and out-of-band control channels while no requests are live.
+    pub fn poll_idle(&mut self) -> Result<(), FatalEngineError> {
+        if self.fatal.is_some() {
+            return Ok(());
+        }
+        if let Err(err) = self.scheduler.poll_idle() {
+            self.fatal = Some(err.clone());
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Forces a fatal settlement of all live ledger requests plus any `extra_ids` drained
@@ -464,6 +482,14 @@ fn run_scheduler_loop<S, F>(
                 }
                 Some(ControlMsg::Wake) => {
                     if was_idle {
+                        if let Err(fatal) = driver.poll_idle() {
+                            let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
+                            let settled = driver.force_fatal(fatal, &extra);
+                            if !settled.updates.is_empty() {
+                                let _ = out_tx.send(settled);
+                            }
+                            break;
+                        }
                         continue;
                     }
                 }

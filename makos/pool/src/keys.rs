@@ -323,6 +323,7 @@ pub fn prefix_hash(tokens: &[u32]) -> [u8; 32] {
 pub struct KeyNamespace {
     tenant_id: String,
     layout_fingerprint: [u8; 32],
+    weight_epoch: u64,
 }
 
 impl KeyNamespace {
@@ -340,7 +341,14 @@ impl KeyNamespace {
         Ok(Self {
             tenant_id,
             layout_fingerprint,
+            weight_epoch: 0,
         })
+    }
+
+    /// Sets the monotonic weight epoch isolating keys across online weight refreshes.
+    pub const fn with_weight_epoch(mut self, weight_epoch: u64) -> Self {
+        self.weight_epoch = weight_epoch;
+        self
     }
 
     /// Tenant identifier scoping this namespace.
@@ -351,6 +359,11 @@ impl KeyNamespace {
     /// 32-byte layout + sharding fingerprint scoping this namespace.
     pub fn layout_fingerprint(&self) -> [u8; 32] {
         self.layout_fingerprint
+    }
+
+    /// Monotonic weight epoch scoping this namespace.
+    pub const fn weight_epoch(&self) -> u64 {
+        self.weight_epoch
     }
 
     /// Derives the 1:1 `ObjectKey` for a full merged Page-First logical page at `page_index`.
@@ -388,6 +401,7 @@ impl KeyNamespace {
         hasher.update([block_kind]);
         update_len_prefixed(&mut hasher, self.tenant_id.as_bytes());
         hasher.update(self.layout_fingerprint);
+        hasher.update(self.weight_epoch.to_le_bytes());
         update_len_prefixed(&mut hasher, state_name.as_bytes());
         hasher.update(prefix_digest);
         hasher.update(position_or_page.to_le_bytes());

@@ -269,17 +269,21 @@ impl<B: ExecutionBackend> StarterScheduler<B> {
         if probe.hit_pages == 0 || probe.hit_tokens == 0 {
             return false;
         }
-        let has_slow_tier = probe
-            .page_tiers
-            .iter()
-            .any(|&t| matches!(t, PageTier::LocalNvme | PageTier::Remote));
-        let threshold = if has_slow_tier {
-            self.params.min_prefix_cache_tokens.saturating_mul(2)
-        } else {
-            self.params.min_prefix_cache_tokens
-        };
-        if probe.hit_tokens < threshold {
-            return false;
+        let all_hot_gpu =
+            !probe.page_tiers.is_empty() && probe.page_tiers.iter().all(|&t| t == PageTier::HotGpu);
+        if !all_hot_gpu {
+            let has_slow_tier = probe
+                .page_tiers
+                .iter()
+                .any(|&t| matches!(t, PageTier::LocalNvme | PageTier::Remote));
+            let threshold = if has_slow_tier {
+                self.params.min_prefix_cache_tokens.saturating_mul(2)
+            } else {
+                self.params.min_prefix_cache_tokens
+            };
+            if probe.hit_tokens < threshold {
+                return false;
+            }
         }
         if !probe.page_tiers.is_empty() {
             let total_rel_cost: f64 = probe
@@ -309,9 +313,7 @@ impl<B: ExecutionBackend> StarterScheduler<B> {
     ) -> Result<(B::Lease, usize), PoolError> {
         const MAX_ATTEMPTS: usize = 3;
         let max_hydrate = req.prompt_tokens.len().saturating_sub(1);
-        let can_probe = cache_eligible
-            && req.prompt_tokens.len() >= self.params.min_prefix_cache_tokens
-            && max_hydrate > 0;
+        let can_probe = cache_eligible && max_hydrate > 0;
         let info = self.backend.info().clone();
         let tpp = info.primary_tpp.unwrap_or(1).max(1);
 
@@ -472,7 +474,6 @@ impl<B: ExecutionBackend> StarterScheduler<B> {
                 let boosted = boost_age > 0 && age >= boost_age;
                 let probe = if self.params.prefer_prefix_hit_admission
                     && info.is_cache_eligible(&e.req.tenant_id)
-                    && e.req.prompt_tokens.len() >= self.params.min_prefix_cache_tokens
                 {
                     let max_h = e.req.prompt_tokens.len().saturating_sub(1);
                     (max_h > 0).then(|| self.backend.probe_prefix(&e.req.prompt_tokens, max_h))
@@ -769,6 +770,7 @@ impl<B: ExecutionBackend> Scheduler for StarterScheduler<B> {
 
     fn step(&mut self, ledger: &mut RequestLedger) -> Result<(), FatalEngineError> {
         self.metrics.logical_step = self.metrics.logical_step.saturating_add(1);
+        self.backend.poll_cache()?;
 
         // 0. Step-boundary atomic hot reload of custom `StarterParams`.
         if let Some(raw_toml) = self.backend.poll_params_toml()
@@ -1020,6 +1022,10 @@ impl<B: ExecutionBackend> Scheduler for StarterScheduler<B> {
         !self.waiting.is_empty()
             && self.active.is_empty()
             && self.current_pool_stats().quarantined_slots > 0
+    }
+
+    fn poll_idle(&mut self) -> Result<(), FatalEngineError> {
+        self.backend.poll_cache()
     }
 }
 

@@ -19,9 +19,10 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
 use makos_contract::ModelPackage;
-use makos_runtime::ModelRuntimeBundle;
-use makos_step::Diagnostic;
+use makos_runtime::{DistributedTopology, ModelRuntimeBundle};
+use makos_step::{Diagnostic, StepGraph, graph_ir};
 use makos_verify::{CommandReport, FactLine, Verdict};
+use makos_weights::RankAssignment;
 
 use crate::ModelTokenizer;
 
@@ -89,6 +90,14 @@ pub(crate) struct CliArgs {
     /// Disable CUDA Graph capture and execute every step eagerly.
     #[arg(long, global = true)]
     pub(crate) eager: bool,
+
+    /// Optional comma-separated CUDA device ordinals for multi-GPU execution (e.g., `0,1`).
+    #[arg(long, global = true, value_delimiter = ',')]
+    pub(crate) devices: Vec<i32>,
+
+    /// Optional topology group size overrides (`<name>=<world_size>`, repeatable).
+    #[arg(long = "group", global = true)]
+    pub(crate) groups: Vec<String>,
 
     #[command(subcommand)]
     pub(crate) command: CliCommand,
@@ -513,8 +522,108 @@ where
 }
 
 /// Convenience wrapper calling [`try_parse_cli_from`] on `std::env::args_os()`.
+///
+/// Automatically dispatches to the isolated 1-GPU distributed worker loop when spawned by a
+/// multi-GPU coordinator (`MAKOS_WORKER_CONTROL_SOCK` present in the environment).
 pub fn try_parse_cli_env() -> Result<ParsedCli, i32> {
+    if let Some(code) = makos_runtime::try_run_worker_from_env() {
+        std::process::exit(code);
+    }
     try_parse_cli_from(std::env::args_os())
+}
+
+pub(crate) fn effective_single_device(bundle: &ModelRuntimeBundle, devices: &[i32]) -> i32 {
+    if devices.len() == 1 && bundle.topology.is_none() {
+        devices[0]
+    } else {
+        bundle.device_ordinal
+    }
+}
+
+pub(crate) fn reject_multi_device_for_command(
+    cmd: &str,
+    devices: &[i32],
+    groups: &[String],
+) -> Result<(), Diagnostic> {
+    if devices.len() > 1 || !groups.is_empty() {
+        return Err(Diagnostic::caller_api(
+            format!("{cmd} --devices/--group"),
+            "single-GPU execution (<= 1 --devices and no --group)",
+            format!("devices={devices:?}, groups={groups:?}"),
+            format!("`makos {cmd}` supports single-GPU execution only"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_cli_topology(
+    bundle: &ModelRuntimeBundle,
+    graph: &StepGraph,
+    devices: &[i32],
+    groups: &[String],
+) -> Result<Option<DistributedTopology>, Diagnostic> {
+    if devices.len() <= 1 {
+        if !groups.is_empty() && bundle.topology.is_none() {
+            return Err(Diagnostic::caller_api(
+                "--group",
+                ">= 2 --devices when specifying --group",
+                format!("devices={devices:?}, groups={groups:?}"),
+                "--group requires multi-GPU --devices selection",
+            ));
+        }
+        return Ok(bundle.topology.clone());
+    }
+    let world = devices.len();
+    let mut group_specs: Vec<(String, u32)> = Vec::new();
+    for spec in groups {
+        let Some((name, size_str)) = spec.split_once('=') else {
+            return Err(Diagnostic::caller_api(
+                "--group",
+                "<group_name>=<world_size>",
+                spec,
+                "invalid --group syntax",
+            ));
+        };
+        let size: u32 = size_str.parse().map_err(|_| {
+            Diagnostic::caller_api(
+                "--group",
+                "positive integer world_size",
+                size_str,
+                "invalid group size in --group",
+            )
+        })?;
+        group_specs.push((name.to_owned(), size));
+    }
+    if group_specs.is_empty() {
+        let ir = graph_ir(graph);
+        let matching: Vec<(String, u32)> = ir
+            .groups
+            .iter()
+            .filter(|g| g.size as usize == world)
+            .map(|g| (g.name.clone(), g.size))
+            .collect();
+        if matching.len() == 1 {
+            group_specs = matching;
+        } else if !ir.groups.is_empty() {
+            return Err(Diagnostic::caller_api(
+                "--group",
+                format!("explicit --group <name>=<size> matching {} devices", world),
+                format!("{} declared groups", ir.groups.len()),
+                "ambiguous topology groups in StepGraph; specify --group explicitly",
+            ));
+        }
+    }
+    let mut assignments = Vec::with_capacity(world);
+    for rank in 0..world {
+        let mut ra = RankAssignment::single_gpu();
+        for (name, size) in &group_specs {
+            let group_rank = (rank as u32) % (*size).max(1);
+            ra = ra.with_group(name.clone(), group_rank, *size)?;
+        }
+        assignments.push(ra);
+    }
+    let topo = DistributedTopology::spmd(devices.to_vec(), assignments)?;
+    Ok(Some(topo))
 }
 
 const fn is_weightless_command(cmd: &CliCommand) -> bool {
@@ -679,15 +788,34 @@ fn execute_command(
             start,
         ),
         CliCommand::Logits(logits_args) => match &logits_args.action {
-            LogitsCommand::Record(rec_args) => {
-                exec_logits_record(bundle, tokenizer, rec_args, args.eager, start)
-            }
-            LogitsCommand::Check(chk_args) => {
-                exec_logits_check(bundle, chk_args, args.eager, start)
-            }
+            LogitsCommand::Record(rec_args) => exec_logits_record(
+                bundle,
+                tokenizer,
+                rec_args,
+                args.eager,
+                &args.devices,
+                &args.groups,
+                start,
+            ),
+            LogitsCommand::Check(chk_args) => exec_logits_check(
+                bundle,
+                chk_args,
+                args.eager,
+                &args.devices,
+                &args.groups,
+                start,
+            ),
         },
-        CliCommand::Diff(diff_args) => exec_diff(bundle, diff_args, start),
-        CliCommand::Bench(bench_args) => exec_bench(bundle, bench_args, args.eager, start),
+        CliCommand::Diff(diff_args) => {
+            reject_multi_device_for_command("diff", &args.devices, &args.groups)?;
+            let device = effective_single_device(bundle, &args.devices);
+            exec_diff(bundle, diff_args, device, start)
+        }
+        CliCommand::Bench(bench_args) => {
+            reject_multi_device_for_command("bench", &args.devices, &args.groups)?;
+            let device = effective_single_device(bundle, &args.devices);
+            exec_bench(bundle, bench_args, args.eager, device, start)
+        }
         CliCommand::Workload(wl_args) => exec_workload(wl_args, start),
         CliCommand::Sandbox(sb_args) => exec_sandbox(
             bundle.package.as_ref(),
@@ -695,7 +823,15 @@ fn execute_command(
             sb_args,
             start,
         ),
-        CliCommand::Run(run_args) => exec_run(bundle, tokenizer, run_args, args.eager, start),
+        CliCommand::Run(run_args) => exec_run(
+            bundle,
+            tokenizer,
+            run_args,
+            args.eager,
+            &args.devices,
+            &args.groups,
+            start,
+        ),
         CliCommand::SandboxWorker(_) => Err(Diagnostic::caller_api(
             "sandbox-worker",
             "weightless dispatch",

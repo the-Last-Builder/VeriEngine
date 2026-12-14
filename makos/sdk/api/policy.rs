@@ -61,6 +61,9 @@ pub mod policy {
         /// backend work (such as draining GPU stream fences / quarantined state slots) while
         /// `metrics().active == 0`, signaling event-driven loops to re-poll rather than sleep forever.
         fn has_pending_backend_work(&self) -> bool;
+        /// Polls asynchronous backend completion queues and out-of-band control channels while the
+        /// scheduler has zero live requests (`live_requests() == 0`).
+        fn poll_idle(&mut self) -> Result<(), FatalEngineError>;
     }
 
     /// Lifetime-free generic scheduler factory utilizing GATs to construct any `S<B: ExecutionBackend>`

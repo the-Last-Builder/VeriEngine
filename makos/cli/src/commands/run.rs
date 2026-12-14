@@ -3,32 +3,32 @@
 use std::time::Instant;
 
 use makos_contract::SamplingParams;
-use makos_runtime::{GpuModelRunner, ModelRuntimeBundle, VeriCacheRunConfig};
+use makos_runtime::{
+    ClusterRunner, ModelRuntimeBundle, VeriCacheRunConfig, load_gpu_model_runner_on_device,
+};
 use makos_step::Diagnostic;
 use makos_verify::{CommandReport, FactLine, Verdict};
 
 use crate::ModelTokenizer;
 use crate::debug_driver::dump_prompt_call_tensors;
 
-use super::RunArgs;
 use super::resolve::{
     parse_usize_csv, profile_fact_line, resolve_single_prompt, resolve_target_graph,
     resolve_turns_input, write_f32_bin,
 };
+use super::{RunArgs, effective_single_device, resolve_cli_topology};
 
 pub(super) fn exec_run(
     bundle: &ModelRuntimeBundle,
     tokenizer: &dyn ModelTokenizer,
     args: &RunArgs,
     eager: bool,
+    devices: &[i32],
+    groups: &[String],
     start: Instant,
 ) -> Result<CommandReport, Diagnostic> {
     let (verified, resolved_profile) = resolve_target_graph(bundle.package.as_ref(), &args.target)?;
-
-    eprintln!("[makos] loading model engine (eager={eager})...");
-    let load_t0 = Instant::now();
-    let mut side = GpuModelRunner::load(bundle, Some(verified), eager)?;
-    let load_ms = load_t0.elapsed().as_millis() as u64;
+    let effective_topo = resolve_cli_topology(bundle, verified.graph(), devices, groups)?;
 
     let sampling = SamplingParams {
         temperature: args.temperature,
@@ -36,6 +36,70 @@ pub(super) fn exec_run(
         top_k: 0,
         seed: args.seed,
     };
+
+    if let Some(topo) = effective_topo {
+        let prompt_toks = resolve_single_prompt(tokenizer, args)?;
+        eprintln!(
+            "[makos] loading distributed cluster (world_size={}, eager={eager})...",
+            topo.world_size()
+        );
+        let load_t0 = Instant::now();
+        let mut cluster =
+            ClusterRunner::load_with_topology(bundle, Some(topo), Some(verified), eager)?;
+        let load_ms = load_t0.elapsed().as_millis() as u64;
+        let run_t0 = Instant::now();
+        let turn_out = cluster.run_single_turn(&prompt_toks, args.max_tokens, &sampling)?;
+        let run_ms = run_t0.elapsed().as_millis() as u64;
+        if let Some(ref logits_path) = args.dump_logits {
+            write_f32_bin(logits_path, turn_out.first_step_logits.as_slice())?;
+        }
+        let decoded_text = tokenizer.decode_tokens(&turn_out.output_tokens)?;
+        let total_ms = start.elapsed().as_millis() as u64;
+        let mut facts = Vec::new();
+        if let Some(ref prof) = resolved_profile {
+            facts.push(profile_fact_line(prof));
+        }
+        facts.push(
+            FactLine::new("load", Some(load_ms))
+                .field("eager", eager)
+                .field("world_size", cluster.world_size()),
+        );
+        facts.push(
+            FactLine::new("generate", Some(run_ms))
+                .field("prompt_len", turn_out.prompt_len)
+                .field("output_len", turn_out.output_tokens.len())
+                .field(
+                    "top1",
+                    turn_out.first_step_top5_ids.first().copied().unwrap_or(0),
+                ),
+        );
+        return Ok(CommandReport {
+            command: "run".to_owned(),
+            verdict: Verdict::Pass,
+            summary: format!(
+                "generated {} tokens from {} prompt tokens across {} GPUs",
+                turn_out.output_tokens.len(),
+                turn_out.prompt_len,
+                cluster.world_size()
+            ),
+            facts,
+            total_duration_ms: Some(total_ms),
+            details: serde_json::json!({
+                "world_size": cluster.world_size(),
+                "prompt": prompt_toks,
+                "output_tokens": turn_out.output_tokens,
+                "output_text": decoded_text,
+                "first_step_top5_ids": turn_out.first_step_top5_ids,
+                "first_step_top5_logprobs": turn_out.first_step_top5_logprobs,
+            }),
+        });
+    }
+
+    eprintln!("[makos] loading model engine (eager={eager})...");
+    let load_t0 = Instant::now();
+    let device = effective_single_device(bundle, devices);
+    let mut side = load_gpu_model_runner_on_device(bundle, Some(verified), eager, device)?;
+    let load_ms = load_t0.elapsed().as_millis() as u64;
 
     // Multi-turn VeriCache mode when `--vericache-dram-frames` is specified.
     if let Some(dram_frames) = args.vericache_dram_frames {

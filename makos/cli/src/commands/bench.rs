@@ -17,7 +17,9 @@ use makos_cuda::debug::L2CacheFlusher;
 use makos_cuda::{CacheSession, CacheSessionConfig, CuptiSession, KernelTimingRecord};
 use makos_opt::{OpCandidate, apply_patch, compile_recipe, load_recipe_file};
 use makos_pool::{Lease, StateSpec};
-use makos_runtime::{GpuModelRunner, ModelRuntimeBundle, map_pool_err};
+use makos_runtime::{
+    GpuModelRunner, ModelRuntimeBundle, load_gpu_model_runner_on_device, map_pool_err,
+};
 use makos_step::{
     Diagnostic, StepGraph, VerifiedStepGraph, graph_ir, verify_swap_graph_compatible,
 };
@@ -365,6 +367,7 @@ pub(super) fn exec_bench(
     bundle: &ModelRuntimeBundle,
     args: &BenchArgs,
     eager: bool,
+    device_ordinal: i32,
     start: Instant,
 ) -> Result<CommandReport, Diagnostic> {
     let (base_verified, resolved_profile) = resolve_command_graph(
@@ -482,7 +485,7 @@ pub(super) fn exec_bench(
                 sandbox_base_graph,
                 cand_path,
                 &bundle.artifact_roots,
-                bundle.device_ordinal,
+                device_ordinal,
                 args.sandbox_timeout_secs,
                 None,
             )?;
@@ -512,7 +515,12 @@ pub(super) fn exec_bench(
     // 2. Load GpuModelRunner once on the true baseline graph (weights streamed once;
     //    recipes and candidates are switched in-place via `swap_graph`).
     let load_t0 = Instant::now();
-    let mut runner = GpuModelRunner::load(bundle, Some(base_verified.clone()), eager)?;
+    let mut runner = load_gpu_model_runner_on_device(
+        bundle,
+        Some(base_verified.clone()),
+        eager,
+        device_ordinal,
+    )?;
     let (ws_arena, ws_unshared) = runner.cuda_engine().workspace_memory_stats();
     facts.push(
         FactLine::new("engine", Some(load_t0.elapsed().as_millis() as u64))

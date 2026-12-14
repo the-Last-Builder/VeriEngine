@@ -1007,6 +1007,7 @@ CRATE_TIER_MAP: dict[str, str] = {
     "makos-testing": "testing-facade",
     "makos-model-package-template": "model-package",
     "makos-policy-template": "policy-template",
+    "makos-topology-template": "model-package",
 }
 
 

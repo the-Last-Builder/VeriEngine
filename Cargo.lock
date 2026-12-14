@@ -1455,6 +1455,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "makos-topology-template"
+version = "0.1.0"
+dependencies = [
+ "makos",
+ "makos-testing",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "makos-verify"
 version = "0.1.0"
 dependencies = [

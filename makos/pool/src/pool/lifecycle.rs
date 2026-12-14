@@ -291,6 +291,7 @@ impl Pool {
         }
 
         let child = Lease {
+            lease_id: super::lease::alloc_lease_id(),
             pool_id: self.id,
             tokens_per_page: self.config.tokens_per_page(),
             unpaged: self.is_unpaged(),

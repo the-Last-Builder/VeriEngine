@@ -150,8 +150,14 @@ impl PoolConfig {
             });
         }
 
+        let effective_pages = if tokens_per_page.is_some() {
+            total_pages
+        } else {
+            0
+        };
+        let effective_slots = if has_per_seq { total_slots } else { 0 };
         let tpp = tokens_per_page.unwrap_or(1);
-        Self::new(total_pages, tpp, total_slots, has_per_seq)
+        Self::new(effective_pages, tpp, effective_slots, has_per_seq)
     }
 
     /// Validates capacity and slot reservation invariants (always `Ok(())` for constructed configs).
@@ -363,7 +369,7 @@ pub(super) fn is_tier_full(err: &CacheError) -> bool {
     matches!(err, CacheError::TierFull { .. })
 }
 
-pub(super) fn map_cache_err(err: CacheError) -> PoolError {
+pub(crate) fn map_cache_err(err: CacheError) -> PoolError {
     PoolError::CacheBridge {
         detail: err.to_string(),
     }

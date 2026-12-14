@@ -137,7 +137,9 @@ pub mod opt {
     use makos_step::{CallId, StateKind, StepGraph, graph_ir, graph_ir_mut};
 
     #[doc(inline)]
-    pub use makos_contract::{GraphRoleBindings, ProgramRoleBindings, WeightPlan, WeightSpec};
+    pub use makos_contract::{
+        GraphRoleBindings, ProgramRoleBindings, StageRoleRequirements, WeightPlan, WeightSpec,
+    };
     #[doc(inline)]
     pub use makos_opt::{
         BaselineTier, CallSelector, FusePatternSpec, GraphPass, LaneRule, OpCandidate, OpPatch,
@@ -249,14 +251,15 @@ pub mod sim {
 pub mod gpu {
     #[doc(inline)]
     pub use makos_cli::{
-        CallTensorDump, GpuBenchSide, GpuLogitsRunner, GpuSpanDiffRunner, SpanDiffLoadStats,
-        dump_prompt_call_tensors, run_candidate_sandbox_subprocess,
+        CallTensorDump, ClusterLogitsRunner, GpuBenchSide, GpuLogitsRunner, GpuSpanDiffRunner,
+        SpanDiffLoadStats, dump_prompt_call_tensors, run_candidate_sandbox_subprocess,
     };
     #[doc(inline)]
     pub use makos_runtime::{
-        GpuBackend, GpuModelRunner, GpuSchedulerConfig, MultiTurnVeriCacheReport, RunTurnOutput,
-        ShapeBucketingConfig, StateRuntimeLayout, VeriCacheRunConfig,
-        evict_all_cold_pages_and_wipe_vmm, spawn_gpu_scheduler, spawn_gpu_scheduler_with,
+        ClusterLease, ClusterRunner, GpuBackend, GpuModelRunner, GpuSchedulerConfig,
+        MultiTurnVeriCacheReport, RunTurnOutput, ShapeBucketingConfig, StateRuntimeLayout,
+        VeriCacheRunConfig, evict_all_cold_pages_and_wipe_vmm, spawn_gpu_scheduler,
+        spawn_gpu_scheduler_with,
     };
     #[doc(inline)]
     pub use makos_verify::{SandboxOutcome, SandboxReport};

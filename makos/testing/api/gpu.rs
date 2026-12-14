@@ -124,6 +124,65 @@ pub mod gpu {
         pub file_name: String,
     }
 
+    /// Logical state lease owned by the pure-CPU parent scheduler, tracking synchronized per-rank
+    /// physical mappings across all `W` worker OS processes.
+    // traits: Debug, Send, Sync
+    pub struct ClusterLease { /* opaque */ }
+    impl StateLease for ClusterLease {}
+
+    /// Offline verification adapter implementing [`LogitsRunner`] over a multi-GPU [`ClusterRunner`]
+    /// driving `W` isolated 1-GPU worker OS processes.
+    // traits: Send, Sync
+    pub struct ClusterLogitsRunner<'r, 'b> { /* opaque */ }
+    impl<'r, 'b> ClusterLogitsRunner<'r, 'b> {
+        /// Wraps `cluster` for distributed `.logits` recording, evaluation, or batch-invariance checks.
+        pub fn new(cluster: &'r mut ClusterRunner<'b>) -> Self;
+    }
+    impl LogitsRunner for ClusterLogitsRunner<'_, '_> {}
+
+    /// Pure-CPU multi-GPU cluster runner owning `W` isolated 1-GPU worker OS processes and zero CUDA
+    /// handles, usable directly by offline CLI drivers (`logits`, `run`, `bench`) and beneath
+    /// `ClusterBackend` for online continuous-batching schedulers.
+    // traits: Send, Sync
+    pub struct ClusterRunner<'a> { /* opaque */ }
+    impl<'a> ClusterRunner<'a> {
+        /// Spawns `W` isolated 1-GPU NUMA-affine worker OS processes for `bundle`'s configured
+        /// [`DistributedTopology`] (using ephemeral cache settings for offline CLI / testing).
+        pub fn load(bundle: &'a ModelRuntimeBundle, verified_override: Option<VerifiedStepGraph>, eager_mode: bool) -> Result<Self, Diagnostic>;
+        /// Spawns `W` isolated 1-GPU NUMA-affine worker OS processes using `topology_override` when
+        /// provided (falling back to `bundle.topology`).
+        pub fn load_with_topology(bundle: &'a ModelRuntimeBundle, topology_override: Option<DistributedTopology>, verified_override: Option<VerifiedStepGraph>, eager_mode: bool) -> Result<Self, Diagnostic>;
+        /// Borrows the model runtime bundle used to spawn this cluster.
+        pub fn bundle(&self) -> &ModelRuntimeBundle;
+        /// Number of 1-GPU worker OS processes managed by this cluster.
+        pub fn world_size(&self) -> usize;
+        /// OS process IDs of the `W` 1-GPU worker subprocesses in rank order `0..world_size`.
+        pub fn worker_pids(&self) -> Vec<u32>;
+        /// Discovered Linux NUMA node per worker rank (reported after pre-context pinning).
+        pub fn worker_numa_nodes(&self) -> Vec<Option<u32>>;
+        /// Canonical SHA-256 digest of rank 0's `StepGraph` manifest.
+        pub fn manifest_sha256(&self) -> &str;
+        /// Bound P/D discovery TCP address when `PdEndpointConfig` is enabled.
+        pub fn pd_bound_addr(&self) -> Option<SocketAddr>;
+        /// Immediately terminates all `W` worker OS processes (`SIGKILL` + `wait`) and cleans up IPC
+        /// sockets without touching any CUDA Driver API.
+        pub fn abort_all_workers(&mut self);
+        /// Runs a single prompt through chunked ingestion + autoregressive generation across all `W`
+        /// worker GPUs, matching `GpuModelRunner::run_single_turn`.
+        pub fn run_single_turn(&mut self, prompt: &[u32], max_output_tokens: usize, sampling: &SamplingParams) -> Result<RunTurnOutput, Diagnostic>;
+        /// Allocates a cold distributed [`ClusterLease`] across all `W` worker GPUs.
+        pub fn lease_cold(&mut self, capacity_tokens: usize) -> Result<ClusterLease, Diagnostic>;
+        /// Advances `lease`'s filled token cursor in lockstep across all `W` worker GPUs.
+        pub fn advance_lease(&mut self, lease: &mut ClusterLease, tokens: &[u32]) -> Result<(), Diagnostic>;
+        /// Releases `lease` across all `W` worker GPUs without sealing.
+        pub fn release_lease(&mut self, lease: ClusterLease) -> Result<(), Diagnostic>;
+        /// Executes a batch of prompts in lockstep across all `W` workers and returns per-sequence
+        /// logits rows (`Vec<Vec<f32>>`) for offline `.logits` verification and benchmarking.
+        pub fn exec_multi_prompt_logits(&mut self, leases: &[&ClusterLease], chunks: &[(&[u32], usize)]) -> Result<Vec<Vec<f32>>, Diagnostic>;
+        /// Gracefully shuts down all `W` worker OS processes and cleans up temporary sockets.
+        pub fn shutdown(self);
+    }
+
     /// Live GPU [`ExecutionBackend`] backed by an owned `CacheSession` and `GpuModelRunner`.
     // traits: Send
     pub struct GpuBackend<'s, 'b> { /* opaque */ }
@@ -169,6 +228,13 @@ pub mod gpu {
         pub vericache_tenant_id: String,
         pub policy_params_path: Option<PathBuf>,
         pub single_token_batch_buckets: Vec<usize>,
+        pub pd_endpoint: Option<PdEndpointConfig>,
+        pub pd_controller: Option<PdController>,
+    }
+    impl GpuSchedulerConfig {
+        /// Enables single-channel RDMA disaggregated P/D handoff and binds `controller` to this
+        /// scheduler's backend upon startup.
+        pub fn with_pd(self, endpoint: PdEndpointConfig, controller: PdController) -> Self;
     }
 
     /// GPU implementation of [`SpanDiffRunner`] ensuring graphs A and B are never loaded

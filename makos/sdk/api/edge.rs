@@ -26,6 +26,7 @@ pub mod app {
         pub per_seq_slots: u32,
         pub state_dtypes: BTreeMap<String, DType>,
         pub device_ordinal: i32,
+        pub topology: Option<DistributedTopology>,
     }
     impl ModelRuntimeBundle {
         /// Creates a runtime bundle with conservative defaults for `package`, `weights_path`, and
@@ -45,6 +46,8 @@ pub mod app {
         pub fn with_state_dtypes(self, state_dtypes: BTreeMap<String, DType>) -> Self;
         /// Selects the target CUDA device ordinal.
         pub fn with_device(self, device_ordinal: i32) -> Self;
+        /// Configures a multi-GPU 1-GPU-per-process distributed topology (`TP` / `EP` / `CP` / `PP`).
+        pub fn with_topology(self, topology: DistributedTopology) -> Self;
     }
 
     /// Executes pre-parsed [`ParsedCli`] against `bundle` and `tokenizer`, emits the formatted report
@@ -70,6 +73,47 @@ pub mod app {
 
     // --- Core Types & Descriptors ---
 
+    /// Multi-GPU 1-GPU-per-process topology configuration attached to [`ModelRuntimeBundle`].
+    // traits: Clone, Debug, Send, Sync
+    pub struct DistributedTopology { /* opaque */ }
+    impl DistributedTopology {
+        /// Creates a validated homogeneous SPMD multi-GPU topology mapping worker `r` to
+        /// `(devices[r], rank_assignments[r])`.
+        pub fn spmd(devices: Vec<i32>, rank_assignments: Vec<RankAssignment>) -> Result<Self, Diagnostic>;
+        /// Sets the worker rank responsible for producing and returning output logits / sampled tokens
+        /// (default `0`; typically `world_size - 1` for heterogeneous pipeline stages).
+        pub fn with_logits_rank(self, rank: u32) -> Result<Self, Diagnostic>;
+        /// Sets the whole-group per-step fault watchdog timeout (default `1500 ms`, must be non-zero).
+        pub fn with_step_timeout(self, timeout: Duration) -> Result<Self, Diagnostic>;
+        /// Configures per-rank heterogeneous pipeline stages (length must equal `world_size`).
+        pub fn with_rank_stages(self, stages: Vec<RankStageSpec>) -> Result<Self, Diagnostic>;
+        /// Overrides the worker binary path spawned by the pure-CPU parent supervisor.
+        pub fn with_worker_executable(self, executable: impl Into<PathBuf>) -> Self;
+        /// Overrides the temporary directory used for Unix domain bootstrap and control sockets.
+        pub fn with_socket_dir(self, dir: impl Into<PathBuf>) -> Self;
+        /// Sets optional per-rank RDMA HCA overrides (length must equal `world_size`; `None` entries
+        /// auto-select the active HCA local to each worker GPU's NUMA node).
+        pub fn with_rdma_devices(self, devices: Vec<Option<String>>) -> Result<Self, Diagnostic>;
+        /// Number of 1-GPU worker OS processes in this topology.
+        pub fn world_size(&self) -> usize;
+        /// Target CUDA device ordinal per worker rank.
+        pub fn devices(&self) -> &[i32];
+        /// Per-worker topology group rank assignments.
+        pub fn rank_assignments(&self) -> &[RankAssignment];
+        /// Worker rank owning `OutputRole::Logits` / `OutputRole::SampledTokens`.
+        pub const fn logits_rank(&self) -> u32;
+        /// Per-step watchdog timeout before the supervisor kills all workers and fails closed.
+        pub const fn step_timeout(&self) -> Duration;
+        /// Optional per-rank heterogeneous pipeline stage overrides.
+        pub fn rank_stages(&self) -> Option<&[RankStageSpec]>;
+        /// Optional explicit worker executable path.
+        pub fn worker_executable(&self) -> Option<&Path>;
+        /// Optional explicit socket directory override.
+        pub fn socket_dir(&self) -> Option<&Path>;
+        /// Optional per-rank RDMA HCA name overrides.
+        pub fn rdma_devices(&self) -> &[Option<String>];
+    }
+
     /// Opaque parsed CLI invocation returned by [`try_parse_cli_env`] and [`try_parse_cli_from`].
     // traits: Clone, Debug, Send, Sync
     pub struct ParsedCli(/* private */);
@@ -77,6 +121,93 @@ pub mod app {
         /// Returns `true` for subcommands that execute without loading model safetensors weights
         /// (`verify`, `workload`, `sandbox`, `sandbox-worker`).
         pub const fn is_weightless(&self) -> bool;
+    }
+
+    /// Thread-safe (`Clone + Send + Sync`) control handle coordinating RDMA peer links,
+    /// producer handoff exports, unilateral revocations, and consumer handoff imports alongside
+    /// any continuous-batching scheduler.
+    // traits: Clone, Debug, Default, Send, Sync
+    pub struct PdController { /* opaque */ }
+    impl PdController {
+        /// Creates an unbound P/D controller ready to attach to a scheduler configuration.
+        pub fn new() -> Self;
+        /// Returns the actual bound TCP discovery address once the backend has initialized.
+        pub fn bound_addr(&self) -> Option<SocketAddr>;
+        /// Returns this node's configured logical P/D node ID once initialized.
+        pub fn node_id(&self) -> Option<u64>;
+        /// Connects every local worker rank (`0..world_size`) to the remote peer listening at
+        /// `peer_addr`, completing the 2-sided RC QP handshake (`INIT -> RTR -> RTS`) internally and
+        /// returning the remote peer's logical `node_id`.
+        pub fn connect_peer(&self, peer_addr: SocketAddr) -> Result<u64, Diagnostic>;
+        /// Marks `req_id` on a producer cluster so its published state is exported to `peer_node_id`
+        /// upon completion of prompt processing.
+        pub fn register_export(&self, req_id: RequestId, peer_node_id: u64);
+        /// Retrieves and removes the exported [`PdHandoffToken`] produced for `req_id`, if ready.
+        pub fn take_exported_handoff(&self, req_id: RequestId) -> Option<PdHandoffToken>;
+        /// Initiates unilateral hardware `LOCAL_INV` revocation on the producer cluster for all
+        /// memory window grants associated with `req_id`, waiting until hardware CQEs retire.
+        pub fn revoke_export(&self, req_id: RequestId) -> Result<(), Diagnostic>;
+        /// Registers `token` on a consumer cluster so the matching request submitted to the scheduler
+        /// hydrates its remote persistent state through the verified RDMA channel, returning the
+        /// extended `[prompt_tokens..., first_token]` slice for submission.
+        pub fn register_import(&self, token: PdHandoffToken) -> Vec<u32>;
+    }
+
+    /// Transport-opaque RDMA P/D endpoint configuration attached to a scheduler backend.
+    // traits: Clone, Debug, Eq, PartialEq, Send, Sync
+    pub struct PdEndpointConfig {
+        pub node_id: u64,
+        pub bind_addr: SocketAddr,
+        pub rdma_device: Option<String>,
+        pub rdma_port: u8,
+        pub rdma_gid_index: u32,
+    }
+    impl PdEndpointConfig {
+        /// Creates an RDMA P/D endpoint configuration with NUMA-local HCA auto-selection.
+        pub fn new(node_id: u64, bind_addr: SocketAddr) -> Self;
+        /// Sets an explicit InfiniBand/RoCE HCA device name (for example, `"mlx5_1"`).
+        pub fn with_rdma_device(self, device: impl Into<String>) -> Self;
+        /// Overrides the 1-based InfiniBand/RoCE HCA port number.
+        pub const fn with_rdma_port(self, port: u8) -> Self;
+        /// Overrides the RoCE v2 GID table index.
+        pub const fn with_rdma_gid_index(self, gid_index: u32) -> Self;
+    }
+
+    /// Transport-opaque serializable handoff token transferring persistent KV and recurrent state
+    /// ownership from a producing cluster to a consuming cluster over a single verified RDMA channel.
+    // traits: Clone, Debug, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct PdHandoffToken { /* opaque */ }
+    impl PdHandoffToken {
+        /// Logical node identifier of the producing cluster.
+        pub const fn source_node_id(&self) -> u64;
+        /// Exact prompt token slice captured by the transferred state.
+        pub fn prompt_tokens(&self) -> &[u32];
+        /// First token sampled at the end of prompt processing on the producer cluster.
+        pub const fn first_token(&self) -> TokenOutput;
+        /// Number of parallel worker ranks represented in this handoff token.
+        pub fn rank_count(&self) -> usize;
+        /// Builds the extended prompt `[prompt_tokens..., first_token]` (`len = P + 1`) expected by a
+        /// standard continuous-batching scheduler on the consumer cluster.
+        pub fn consumer_prompt_tokens(&self) -> Vec<u32>;
+        /// Builds the conversation [`History`] alignment required on the consumer cluster (`Boundary`
+        /// at `prompt_tokens.len()` when `has_per_seq` is true, `Flat` otherwise).
+        pub fn consumer_history(&self, has_per_seq: bool) -> History;
+        /// Serializes this handoff token to compact JSON for transmission between serving nodes.
+        pub fn to_json(&self) -> Result<String, Diagnostic>;
+        /// Deserializes a handoff token from JSON emitted by [`Self::to_json`].
+        pub fn from_json(raw: &str) -> Result<Self, Diagnostic>;
+    }
+
+    /// Per-rank stage override for heterogeneous pipeline parallelism (PP).
+    // traits: Clone, Debug, Send, Sync
+    pub struct RankStageSpec {
+        pub graph: StepGraph,
+        pub weight_bindings: WeightBindings,
+        pub serving_bindings: ServingBindings,
+    }
+    impl RankStageSpec {
+        /// Creates a heterogeneous pipeline stage specification for one worker rank.
+        pub fn new(graph: StepGraph, weight_bindings: WeightBindings, serving_bindings: ServingBindings) -> Self;
     }
 }
 

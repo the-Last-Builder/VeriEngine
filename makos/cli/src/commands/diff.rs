@@ -101,6 +101,7 @@ pub(super) fn resolve_diff_graphs(
 pub(super) fn exec_diff(
     bundle: &ModelRuntimeBundle,
     args: &DiffArgs,
+    device_ordinal: i32,
     start: Instant,
 ) -> Result<CommandReport, Diagnostic> {
     let (graph_a, profile_a, graph_b, profile_b) =
@@ -109,8 +110,14 @@ pub(super) fn exec_diff(
     let (prompt_tokens, output_prefix) =
         resolve_diff_step_input(args, profile_a.as_ref(), profile_b.as_ref())?;
 
-    let mut side =
-        GpuSpanDiffRunner::new(bundle, graph_a, graph_b, &prompt_tokens, &output_prefix)?;
+    let mut side = GpuSpanDiffRunner::new_on_device(
+        bundle,
+        graph_a,
+        graph_b,
+        &prompt_tokens,
+        &output_prefix,
+        device_ordinal,
+    )?;
     let dispatched = side.dispatched_program().to_owned();
     let program = match &args.program {
         Some(requested) if requested != &dispatched => {

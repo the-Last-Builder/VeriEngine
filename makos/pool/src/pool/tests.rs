@@ -1076,6 +1076,7 @@ fn unaligned_hybrid_cosnapshot_nonblocking_hydrate_and_lru_sim_eviction() {
             max_hydrate_tokens: 6,
             target_tokens: 12,
             stream: None,
+            remote_grants: None,
         },
     )
     .unwrap();
@@ -1100,6 +1101,7 @@ fn unaligned_hybrid_cosnapshot_nonblocking_hydrate_and_lru_sim_eviction() {
             max_hydrate_tokens: 6,
             target_tokens: 8,
             stream: None,
+            remote_grants: None,
         },
     )
     .unwrap();
@@ -1162,4 +1164,162 @@ fn unaligned_hybrid_cosnapshot_nonblocking_hydrate_and_lru_sim_eviction() {
         "cold slot 1 must be evicted before recently touched slot 0"
     );
     crate::sim_cache::close_cpu_sim_cache(sim_cache).unwrap();
+}
+
+#[test]
+fn probe_boundaries_shrink_reserved_pure_paged_partial_tail_and_pd_manifest_checks() {
+    // 1. Pure-Paged pool: checkpoint unaligned partial tail (6 tokens, tpp=4 -> 1 full + 2 tail),
+    //    drop checkpoint, and verify hydrate_from_cache restores all 6 tokens via Copy-On-Import!
+    let mut cache = open_cpu_cache(4096, 8, None, 0);
+    let cfg = PoolConfig::new(8, 4, 0, false).unwrap();
+    let ns = KeyNamespace::new("tenant-pd", [7u8; 32])
+        .unwrap()
+        .with_weight_epoch(3);
+    let pool = Pool::new(cfg, ns).unwrap();
+
+    let prompt: Vec<u32> = (10..16).collect(); // 6 tokens (1 full page + 2 partial tail)
+    let (mut lease, _plan) = pool.lease(&mut cache, 8).unwrap();
+    lease.advance_filled_tokens(&prompt).unwrap();
+    let (ckpt, _ckpt_plan) = pool.checkpoint(&mut cache, &mut lease, None).unwrap();
+    assert!(ckpt.is_published());
+
+    // Non-destructive grow + shrink_reserved_to preserves live lease and returns freed pages.
+    let before_free = pool.stats(&cache).free_pages;
+    let before_cap = lease.capacity_pages();
+    pool.ensure_capacity(&mut cache, &mut lease, 16).unwrap();
+    assert_eq!(lease.capacity_pages(), 4);
+    assert_eq!(
+        pool.stats(&cache).free_pages,
+        before_free - (4 - before_cap)
+    );
+    pool.shrink_reserved_to(&mut cache, &mut lease, before_cap)
+        .unwrap();
+    assert_eq!(lease.capacity_pages(), before_cap);
+    assert_eq!(pool.stats(&cache).free_pages, before_free);
+    assert!(pool.shrink_reserved_to(&mut cache, &mut lease, 1).is_err());
+
+    drop(lease);
+    drop(ckpt);
+    let _ = pool.poll(&mut cache).unwrap();
+
+    // Hydrate 6 tokens (max_hydrate_tokens = 6, prompt has 7 tokens -> 1 full + 2 tail).
+    let mut decode_prompt = prompt.clone();
+    decode_prompt.push(99);
+    let hyd = pool
+        .hydrate_from_cache(&mut cache, None, &decode_prompt, 6, 12, None)
+        .unwrap();
+    assert_eq!(hyd.hydrated_tokens, 6);
+    assert_eq!(hyd.lease.filled_len(), 6);
+    assert_eq!(hyd.lease.shared_pages(), 1);
+    assert_eq!(hyd.copy_plan.page_copies.len(), 1);
+    drop(hyd);
+
+    // 2. probe_hydratable_boundaries returns exact sorted boundary set.
+    let bounds = pool.probe_hydratable_boundaries(&cache, &decode_prompt, 6);
+    assert_eq!(bounds.len(), 1);
+    assert_eq!(bounds[0].0, 4);
+
+    // 3. PdRankManifest validation rejects mismatched layout_fingerprint and weight_epoch.
+    let bad_fp = crate::PdRankManifest {
+        source_node_id: 1,
+        layout_fingerprint: [9u8; 32],
+        weight_epoch: 3,
+        tokens_per_page: 4,
+        token_len: 6,
+        page_grants: Vec::new(),
+        per_seq_grant: None,
+    };
+    assert!(crate::begin_pd_import(&pool, &mut cache, &bad_fp, &decode_prompt, 12, None).is_err());
+    let bad_epoch = crate::PdRankManifest {
+        source_node_id: 1,
+        layout_fingerprint: [7u8; 32],
+        weight_epoch: 4,
+        tokens_per_page: 4,
+        token_len: 6,
+        page_grants: Vec::new(),
+        per_seq_grant: None,
+    };
+    assert!(
+        crate::begin_pd_import(&pool, &mut cache, &bad_epoch, &decode_prompt, 12, None).is_err()
+    );
+
+    // Local-hit-only P/D import succeeds cleanly with 0 RDMA pulls required!
+    let ok_manifest = crate::PdRankManifest {
+        source_node_id: 1,
+        layout_fingerprint: [7u8; 32],
+        weight_epoch: 3,
+        tokens_per_page: 4,
+        token_len: 6,
+        page_grants: Vec::new(),
+        per_seq_grant: None,
+    };
+    let job =
+        crate::begin_pd_import(&pool, &mut cache, &ok_manifest, &decode_prompt, 12, None).unwrap();
+    match crate::poll_pd_import(&pool, &mut cache, job).unwrap() {
+        crate::PdImportStep::Ready(res) => assert_eq!(res.hydrated_tokens, 6),
+        crate::PdImportStep::Pending(_) => panic!("local-only P/D import must resolve immediately"),
+    }
+
+    cache.shutdown().unwrap();
+
+    // 4. Hybrid Paged + PerSeq boundary-set probe skips pages without PerSeq checkpoint.
+    let mut hcache = open_cpu_cache(4096, 8, Some(4096), 4);
+    let hcfg = PoolConfig::new(8, 4, 4, true).unwrap();
+    let hpool = Pool::new(hcfg, KeyNamespace::new("t-hyb", [3u8; 32]).unwrap()).unwrap();
+    let hprompt: Vec<u32> = (100..112).collect(); // 12 tokens = 3 full pages
+    let (mut hlease, _) = hpool.lease(&mut hcache, 12).unwrap();
+    hlease.advance_filled_tokens(&hprompt[..4]).unwrap();
+    let (c4, _) = hpool.checkpoint(&mut hcache, &mut hlease, None).unwrap();
+    hlease.advance_filled_tokens(&hprompt[4..12]).unwrap();
+    let (c12, _) = hpool.checkpoint(&mut hcache, &mut hlease, None).unwrap();
+    drop(hlease);
+    drop(c4);
+    drop(c12);
+    let _ = hpool.poll(&mut hcache).unwrap();
+    let hbounds = hpool.probe_hydratable_boundaries(&hcache, &hprompt, 12);
+    let lens: Vec<usize> = hbounds.iter().map(|(l, _)| *l).collect();
+    assert_eq!(
+        lens,
+        vec![4, 12],
+        "must list only boundaries with BOTH paged prefix and PerSeq checkpoint (skipping 8)"
+    );
+    hcache.shutdown().unwrap();
+}
+
+#[test]
+fn per_seq_only_from_specs_clamps_unused_pages_and_leases_cleanly() {
+    let specs = vec![StateSpec::PerSeq {
+        name: "rec".to_owned(),
+        bytes_per_seq: 1024,
+    }];
+    let per_seq_size = recommended_per_seq_frame_size(&specs).unwrap();
+    let cfg = PoolConfig::from_specs(&specs, 64, 8).expect("per-seq-only PoolConfig");
+    assert_eq!(cfg.total_pages(), 0);
+    assert_eq!(cfg.usable_slots(), 7);
+    assert!(cfg.has_per_seq());
+
+    let ns = test_namespace(&specs, "per-seq-only-clamp");
+    let mut cache = open_cpu_cache(0, 0, per_seq_size, 8);
+    let pool = Pool::new(cfg, ns).expect("pool");
+    assert!(pool.is_unpaged());
+    let (lease, plan) = pool
+        .lease(&mut cache, 13)
+        .expect("unpaged per-seq lease must ignore unused kv_pool_pages");
+    assert!(lease.page_table().is_empty());
+    assert!(lease.slot_id().is_some());
+    assert_eq!(plan.zero_slots.len(), 1);
+    drop(lease);
+    let _ = pool.poll(&mut cache).unwrap();
+    cache.shutdown().unwrap();
+
+    // Symmetric check: paged-only specs clamp unused per_seq_slots to 0.
+    let paged_specs = vec![StateSpec::Paged {
+        name: "kv".to_owned(),
+        bytes_per_token: 256,
+        tokens_per_page: 4,
+    }];
+    let pcfg = PoolConfig::from_specs(&paged_specs, 16, 8).expect("paged-only PoolConfig");
+    assert_eq!(pcfg.total_pages(), 16);
+    assert_eq!(pcfg.total_slots(), 0);
+    assert!(!pcfg.has_per_seq());
 }

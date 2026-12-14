@@ -7,9 +7,25 @@
 
 use std::time::Duration;
 
-use makos_cuda::{CacheSession, CapacityOutcome};
-use makos_pool::{ArenaId, PAGED_ARENA, PER_SEQ_ARENA, PollReport, TierKind};
+use makos_cuda::{CacheSession, CapacityOutcome, ComputeStreamRef};
+use makos_pool::{ArenaId, CopyPlan, PAGED_ARENA, PER_SEQ_ARENA, PollReport, StreamId, TierKind};
 use makos_step::Diagnostic;
+
+/// Enqueues `plan` asynchronously onto `stream_ref` and, whenever `plan` references pinned source
+/// blocks, records a compute stream watermark and attaches it to all pinned source reads.
+pub(crate) fn apply_and_fence_copy_plan(
+    session: &mut CacheSession,
+    compute_stream: StreamId,
+    stream_ref: ComputeStreamRef<'_>,
+    plan: &CopyPlan,
+) -> Result<(), Diagnostic> {
+    session.apply_copy_plan_async(plan, stream_ref)?;
+    if !plan.pinned_sources.is_empty() {
+        let sync = session.record_compute_sync(compute_stream)?;
+        session.record_copy_plan_reads(plan, sync)?;
+    }
+    Ok(())
+}
 
 const MAX_RECLAIM_WAIT_ITERS: usize = 100_000;
 const YIELD_SPIN_ITERS: usize = 64;

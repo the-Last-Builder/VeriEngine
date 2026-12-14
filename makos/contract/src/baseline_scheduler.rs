@@ -314,17 +314,21 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
         if probe.hit_pages == 0 || probe.hit_tokens == 0 {
             return false;
         }
-        let has_nvme = probe
-            .page_tiers
-            .iter()
-            .any(|&t| matches!(t, PageTier::LocalNvme | PageTier::Remote));
-        let threshold = if has_nvme {
-            self.params.min_prefix_cache_tokens.saturating_mul(2)
-        } else {
-            self.params.min_prefix_cache_tokens
-        };
-        if probe.hit_tokens < threshold {
-            return false;
+        let all_hot_gpu =
+            !probe.page_tiers.is_empty() && probe.page_tiers.iter().all(|&t| t == PageTier::HotGpu);
+        if !all_hot_gpu {
+            let has_nvme = probe
+                .page_tiers
+                .iter()
+                .any(|&t| matches!(t, PageTier::LocalNvme | PageTier::Remote));
+            let threshold = if has_nvme {
+                self.params.min_prefix_cache_tokens.saturating_mul(2)
+            } else {
+                self.params.min_prefix_cache_tokens
+            };
+            if probe.hit_tokens < threshold {
+                return false;
+            }
         }
         if !probe.page_tiers.is_empty() {
             let total_rel_cost: f64 = probe
@@ -353,9 +357,7 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
     ) -> Result<AllocOutcome<B::Lease>, FatalEngineError> {
         const MAX_ATTEMPTS: usize = 3;
         let max_hydrate_tokens = req.prompt_tokens.len().saturating_sub(1);
-        let can_probe = cache_eligible
-            && req.prompt_tokens.len() >= self.params.min_prefix_cache_tokens
-            && max_hydrate_tokens > 0;
+        let can_probe = cache_eligible && max_hydrate_tokens > 0;
         let tpp = self.info.primary_tpp.unwrap_or(1).max(1);
         let has_per_seq = self.info.has_per_seq;
 
@@ -788,6 +790,7 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
 
     fn step(&mut self, ledger: &mut RequestLedger) -> Result<(), FatalEngineError> {
         self.metrics.logical_step = self.metrics.logical_step.saturating_add(1);
+        self.backend.poll_cache()?;
 
         // 0. Step-boundary atomic hot reload of raw `params.toml` (invalid edits preserve old params).
         if let Some(raw_toml) = self.backend.poll_params_toml()
@@ -1053,6 +1056,10 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
         !self.waiting.is_empty()
             && self.active.is_empty()
             && self.current_pool_stats().quarantined_slots > 0
+    }
+
+    fn poll_idle(&mut self) -> Result<(), FatalEngineError> {
+        self.backend.poll_cache()
     }
 }
 

@@ -23,9 +23,12 @@
 //! synchronous debug readback API dependencies.
 
 pub mod cache_ops;
+pub mod cluster;
 pub mod gpu_scheduler;
+pub mod pd;
 pub mod runner;
 pub mod state_layout;
+pub mod topology;
 pub mod vericache;
 
 use std::collections::BTreeMap;
@@ -40,13 +43,20 @@ pub use cache_ops::{
     ReclaimStepOutcome, cascade_evict_gpu_arena, ensure_nvme_staging_slot,
     evict_all_cold_pages_and_wipe_vmm, prepare_gpu_capacity, step_reclaim_capacity,
 };
+pub use cluster::{
+    ClusterCheckpoint, ClusterLease, ClusterRunner, cluster_plan_window_end,
+    try_run_worker_from_env,
+};
 pub use gpu_scheduler::{
     GpuBackend, GpuSchedulerConfig, spawn_gpu_scheduler, spawn_gpu_scheduler_with,
 };
+pub use pd::{PdController, PdEndpointConfig, PdHandoffToken};
 pub use runner::{
-    GpuModelRunner, ShapeBucketingConfig, bytes_to_f32_into, bytes_to_f32_vec, map_pool_err,
+    GpuModelRunner, ShapeBucketingConfig, bytes_to_f32_into, bytes_to_f32_vec,
+    load_gpu_model_runner_on_device, map_pool_err,
 };
 pub use state_layout::StateRuntimeLayout;
+pub use topology::{DistributedTopology, RankStageSpec};
 pub use vericache::{MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig};
 
 /// Complete standalone model runtime configuration shared across online serving and CLI drivers.
@@ -78,6 +88,8 @@ pub struct ModelRuntimeBundle {
     pub state_dtypes: BTreeMap<String, DType>,
     /// CUDA device ordinal (default `0`).
     pub device_ordinal: i32,
+    /// Optional multi-GPU 1-GPU-per-process topology configuration (`None` runs single-GPU in-process).
+    pub topology: Option<DistributedTopology>,
 }
 
 impl ModelRuntimeBundle {
@@ -103,6 +115,7 @@ impl ModelRuntimeBundle {
             per_seq_slots: 0,
             state_dtypes: BTreeMap::new(),
             device_ordinal: 0,
+            topology: None,
         }
     }
 
@@ -154,6 +167,13 @@ impl ModelRuntimeBundle {
     #[must_use]
     pub fn with_device(mut self, device_ordinal: i32) -> Self {
         self.device_ordinal = device_ordinal;
+        self
+    }
+
+    /// Configures a multi-GPU 1-GPU-per-process distributed topology (`TP` / `EP` / `CP` / `PP`).
+    #[must_use]
+    pub fn with_topology(mut self, topology: DistributedTopology) -> Self {
+        self.topology = Some(topology);
         self
     }
 }

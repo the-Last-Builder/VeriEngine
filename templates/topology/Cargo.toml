@@ -1,0 +1,17 @@
+[package]
+name = "makos-topology-template"
+version = "0.1.0"
+edition = "2024"
+description = "Multi-GPU parallelism (TP/EP/PP) and single-channel RDMA P/D handoff template for makos."
+
+[[bin]]
+name = "makos-topology"
+path = "src/main.rs"
+
+[dependencies]
+makos = { path = "../../makos/sdk", features = ["cli"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+makos-testing = { path = "../../makos/testing", features = ["gpu"] }

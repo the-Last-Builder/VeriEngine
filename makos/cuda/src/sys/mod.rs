@@ -15,7 +15,9 @@ mod module;
 mod nccl;
 mod stream;
 
-pub use context::CudaContext;
+pub use context::{
+    CudaContext, DeviceNumaAffinity, exit_process_immediate, pin_current_process_to_device_numa,
+};
 pub(crate) use cublaslt::{
     CublasLtAlgo, CublasLtHandle, CublasLtLayouts, CublasLtMatmulArgs, CublasLtMatmulDesc,
     CublasLtMatrixLayout, CublasLtOp,

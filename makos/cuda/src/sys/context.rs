@@ -1,9 +1,22 @@
 //! Primary NVIDIA CUDA context RAII owner and per-device capture/lifecycle lock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, c_char, c_int};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// Discovered PCIe NUMA affinity and preferred active RDMA HCA for a local CUDA device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceNumaAffinity {
+    /// PCIe bus/device/function address (`dddd:bb:dd.0`).
+    pub pci_bdf: String,
+    /// Local Linux NUMA node ID (`None` on single-socket/virtualized hosts reporting `-1`).
+    pub numa_node: Option<u32>,
+    /// Number of logical CPUs applied to this process via `sched_setaffinity` (`0` when unpinned).
+    pub cpu_count: usize,
+    /// Deterministically selected active `mlx5`/InfiniBand HCA local to `numa_node` (or first active HCA).
+    pub preferred_rdma_device: Option<String>,
+}
 
 use super::dlopen::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
@@ -59,23 +72,7 @@ impl CudaContext {
     /// Retains the primary CUDA context for `device_ordinal` and queries hardware capabilities.
     pub fn new(device_ordinal: i32) -> Result<Arc<Self>, CudaError> {
         let driver = CudaDriver::load()?;
-        let mut count: c_int = 0;
-        // SAFETY: `count` is a valid aligned stack `c_int`.
-        let rc = unsafe { (driver.cuDeviceGetCount)(&mut count) };
-        driver.check(rc, "cuDeviceGetCount")?;
-        if device_ordinal < 0 || device_ordinal >= count {
-            return Err(CudaError::caller_api(
-                "CudaContext::new",
-                format!("device ordinal in 0..{count}"),
-                device_ordinal.to_string(),
-                "requested CUDA device ordinal is out of range",
-            ));
-        }
-
-        let mut device: CUdevice = 0;
-        // SAFETY: `device` is a valid stack `CUdevice` and `device_ordinal` is in bounds.
-        let rc = unsafe { (driver.cuDeviceGet)(&mut device, device_ordinal) };
-        driver.check(rc, "cuDeviceGet")?;
+        let device = lookup_cuda_device(driver, device_ordinal, "CudaContext::new")?;
 
         const DEVICE_NAME_CAP: usize = 256;
         const DEVICE_NAME_CAP_C: c_int = 256;
@@ -344,6 +341,30 @@ impl Drop for CudaContext {
     }
 }
 
+fn lookup_cuda_device(
+    driver: &CudaDriver,
+    device_ordinal: i32,
+    subject: &str,
+) -> Result<CUdevice, CudaError> {
+    let mut count: c_int = 0;
+    // SAFETY: `count` is a valid aligned stack `c_int`.
+    let rc = unsafe { (driver.cuDeviceGetCount)(&mut count) };
+    driver.check(rc, "cuDeviceGetCount")?;
+    if device_ordinal < 0 || device_ordinal >= count {
+        return Err(CudaError::caller_api(
+            subject,
+            format!("device ordinal in 0..{count}"),
+            device_ordinal.to_string(),
+            "requested CUDA device ordinal is out of range",
+        ));
+    }
+    let mut device: CUdevice = 0;
+    // SAFETY: `device` is a valid stack `CUdevice` and `device_ordinal` is in bounds.
+    let rc = unsafe { (driver.cuDeviceGet)(&mut device, device_ordinal) };
+    driver.check(rc, "cuDeviceGet")?;
+    Ok(device)
+}
+
 fn query_device_attr(
     driver: &CudaDriver,
     device: CUdevice,
@@ -356,7 +377,7 @@ fn query_device_attr(
     Ok(val)
 }
 
-fn detect_gpu_numa_node(driver: &CudaDriver, device: CUdevice) -> Option<i32> {
+fn query_device_pci_bdf(driver: &CudaDriver, device: CUdevice) -> Option<String> {
     let domain =
         u32::try_from(query_device_attr(driver, device, CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID).ok()?)
             .ok()?;
@@ -366,8 +387,187 @@ fn detect_gpu_numa_node(driver: &CudaDriver, device: CUdevice) -> Option<i32> {
     let dev =
         u32::try_from(query_device_attr(driver, device, CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID).ok()?)
             .ok()?;
-    let sysfs_path = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{dev:02x}.0/numa_node");
+    Some(format!("{domain:04x}:{bus:02x}:{dev:02x}.0"))
+}
+
+fn detect_gpu_numa_node(driver: &CudaDriver, device: CUdevice) -> Option<i32> {
+    let bdf = query_device_pci_bdf(driver, device)?;
+    let sysfs_path = format!("/sys/bus/pci/devices/{bdf}/numa_node");
     let raw = std::fs::read_to_string(Path::new(&sysfs_path)).ok()?;
     let node = raw.trim().parse::<i32>().ok()?;
     if node >= 0 { Some(node) } else { None }
+}
+
+fn parse_linux_cpulist(raw: &str) -> Vec<usize> {
+    let mut cpus = BTreeSet::new();
+    for segment in raw.trim().split(',') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some((lo_s, hi_s)) = seg.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<usize>(), hi_s.trim().parse::<usize>())
+                && lo <= hi
+            {
+                for cpu in lo..=hi {
+                    cpus.insert(cpu);
+                }
+            }
+        } else if let Ok(cpu) = seg.parse::<usize>() {
+            cpus.insert(cpu);
+        }
+    }
+    cpus.into_iter().collect()
+}
+
+fn hca_has_active_port(hca_dir: &Path) -> bool {
+    let ports_dir = hca_dir.join("ports");
+    let Ok(entries) = std::fs::read_dir(&ports_dir) else {
+        return false;
+    };
+    let mut port_dirs = BTreeSet::new();
+    for entry in entries.flatten() {
+        port_dirs.insert(entry.path());
+    }
+    for pdir in port_dirs {
+        if let Ok(state) = std::fs::read_to_string(pdir.join("state"))
+            && state.contains("ACTIVE")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn discover_preferred_rdma_device_in(ib_root: &Path, numa_node: Option<u32>) -> Option<String> {
+    let Ok(entries) = std::fs::read_dir(ib_root) else {
+        return None;
+    };
+    let mut names = BTreeSet::new();
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            names.insert(name.to_owned());
+        }
+    }
+    let mut fallback: Option<String> = None;
+    for name in names {
+        let hca_dir = ib_root.join(&name);
+        if !hca_has_active_port(&hca_dir) {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(name.clone());
+        }
+        if let Some(target_numa) = numa_node
+            && let Ok(raw_numa) = std::fs::read_to_string(hca_dir.join("device/numa_node"))
+            && let Ok(parsed) = raw_numa.trim().parse::<i32>()
+            && parsed >= 0
+            && u32::try_from(parsed).ok() == Some(target_numa)
+        {
+            return Some(name);
+        }
+    }
+    fallback
+}
+
+/// Pins the calling worker process to the Linux NUMA CPU set local to `device_ordinal` **before**
+/// retaining any CUDA primary context or allocating host-pinned DRAM slabs, and discovers the
+/// preferred local active InfiniBand/RoCE HCA.
+///
+/// Uses `cuDeviceGet` + `cuDeviceGetAttribute` only (never calls `cuDevicePrimaryCtxRetain`).
+/// When sysfs reports `numa_node < 0` or is unavailable, leaves CPU affinity unchanged (`cpu_count = 0`).
+pub fn pin_current_process_to_device_numa(
+    device_ordinal: i32,
+) -> Result<DeviceNumaAffinity, CudaError> {
+    let driver = CudaDriver::load()?;
+    let device = lookup_cuda_device(driver, device_ordinal, "pin_current_process_to_device_numa")?;
+    let pci_bdf = query_device_pci_bdf(driver, device).unwrap_or_default();
+    let numa_node = detect_gpu_numa_node(driver, device).and_then(|n| u32::try_from(n).ok());
+
+    let mut cpu_count = 0usize;
+    if let Some(node) = numa_node {
+        let cpulist_path = format!("/sys/devices/system/node/node{node}/cpulist");
+        if let Ok(raw) = std::fs::read_to_string(Path::new(&cpulist_path)) {
+            let cpus = parse_linux_cpulist(&raw);
+            if let Some(&max_cpu) = cpus.last() {
+                let words = (max_cpu / 64).saturating_add(1);
+                let mut mask = vec![0u64; words];
+                for &cpu in &cpus {
+                    mask[cpu / 64] |= 1u64 << (cpu % 64);
+                }
+                let mask_bytes = mask.len().saturating_mul(std::mem::size_of::<u64>());
+                // SAFETY: `mask` is a valid aligned Linux `cpu_set_t` bitmask of `mask_bytes`
+                // bytes; `pid == 0` targets the calling thread/process.
+                let rc = unsafe {
+                    libc::sched_setaffinity(0, mask_bytes, mask.as_ptr().cast::<libc::cpu_set_t>())
+                };
+                if rc == 0 {
+                    cpu_count = cpus.len();
+                }
+            }
+        }
+    }
+
+    let preferred_rdma_device =
+        discover_preferred_rdma_device_in(Path::new("/sys/class/infiniband"), numa_node);
+    Ok(DeviceNumaAffinity {
+        pci_bdf,
+        numa_node,
+        cpu_count,
+        preferred_rdma_device,
+    })
+}
+
+/// Immediately terminates the calling worker OS process without running cross-thread destructors
+/// or touching CUDA Driver APIs, allowing the OS kernel to reclaim all GPU/RDMA/socket handles
+/// atomically when the parent supervisor dies.
+pub fn exit_process_immediate(code: i32) -> ! {
+    // SAFETY: `libc::_exit` immediately terminates the current OS process with exit status `code`
+    // without invoking `atexit` handlers or racing against other threads' destructors.
+    unsafe { libc::_exit(code) }
+}
+
+#[cfg(test)]
+mod numa_tests {
+    use super::*;
+
+    #[test]
+    fn parse_linux_cpulist_handles_ranges_singletons_and_deduplicates() {
+        assert_eq!(
+            parse_linux_cpulist("0-3,8,10-12,2\n"),
+            vec![0, 1, 2, 3, 8, 10, 11, 12]
+        );
+        assert!(parse_linux_cpulist("  \n").is_empty());
+    }
+
+    #[test]
+    fn discover_preferred_rdma_device_prefers_matching_numa_and_active_ports() {
+        let dir =
+            std::env::temp_dir().join(format!("makos-cuda-ib-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mk_hca = |name: &str, numa: &str, state: &str| {
+            let p = dir.join(name);
+            std::fs::create_dir_all(p.join("device")).unwrap();
+            std::fs::create_dir_all(p.join("ports/1")).unwrap();
+            std::fs::write(p.join("device/numa_node"), numa).unwrap();
+            std::fs::write(p.join("ports/1/state"), state).unwrap();
+        };
+        mk_hca("mlx5_0", "0\n", "1: DOWN\n");
+        mk_hca("mlx5_1", "0\n", "4: ACTIVE\n");
+        mk_hca("mlx5_3", "1\n", "4: ACTIVE\n");
+
+        assert_eq!(
+            discover_preferred_rdma_device_in(&dir, Some(0)).as_deref(),
+            Some("mlx5_1")
+        );
+        assert_eq!(
+            discover_preferred_rdma_device_in(&dir, Some(1)).as_deref(),
+            Some("mlx5_3")
+        );
+        assert_eq!(
+            discover_preferred_rdma_device_in(&dir, None).as_deref(),
+            Some("mlx5_1")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

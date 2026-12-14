@@ -21,6 +21,7 @@ members = [
     "makos/testing",
     "templates/model-package",
     "templates/policy",
+    "templates/topology",
     "verikernel/core",
     "verikernel/verifier",
     "verikernel/dsl",

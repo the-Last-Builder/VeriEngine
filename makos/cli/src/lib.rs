@@ -34,7 +34,7 @@ pub use commands::{
     try_parse_cli_env, try_parse_cli_from,
 };
 pub use debug_driver::dump_prompt_call_tensors;
-pub use logits_runner::{CallTensorDump, GpuLogitsRunner};
+pub use logits_runner::{CallTensorDump, ClusterLogitsRunner, GpuLogitsRunner};
 pub use makos_contract::ModelTokenizer;
 pub use sandbox::{
     SANDBOX_OUTCOME_PREFIX, run_candidate_sandbox_subprocess, run_isolated_op_sandbox_in_process,

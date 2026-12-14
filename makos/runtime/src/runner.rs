@@ -234,6 +234,20 @@ impl<'a> GpuModelRunner<'a> {
         verified_override: Option<VerifiedStepGraph>,
         eager_mode: bool,
     ) -> Result<Self, Diagnostic> {
+        load_gpu_model_runner_on_device(
+            bundle,
+            verified_override,
+            eager_mode,
+            bundle.device_ordinal,
+        )
+    }
+
+    fn load_inner(
+        bundle: &'a ModelRuntimeBundle,
+        verified_override: Option<VerifiedStepGraph>,
+        eager_mode: bool,
+        device_ordinal: i32,
+    ) -> Result<Self, Diagnostic> {
         let verified = match verified_override {
             Some(v) => v,
             None => verify(bundle.package.reference_graph()).map_err(|errs| {
@@ -311,7 +325,7 @@ impl<'a> GpuModelRunner<'a> {
             "default",
         )?;
 
-        let ctx = CudaContext::new(bundle.device_ordinal)?;
+        let ctx = CudaContext::new(device_ordinal)?;
         let store = SafetensorsDir::open(&bundle.weights_path)?;
         let engine = Engine::load(
             ctx,
@@ -1130,6 +1144,17 @@ pub(crate) fn extract_sampled_tokens_from_raw(
         ));
     }
     Ok(out)
+}
+
+/// Loads a single-GPU [`GpuModelRunner`] on an explicit `device_ordinal` override (used by CLI
+/// `--devices <id>` selection without mutating `&ModelRuntimeBundle`).
+pub fn load_gpu_model_runner_on_device<'a>(
+    bundle: &'a ModelRuntimeBundle,
+    verified_override: Option<VerifiedStepGraph>,
+    eager_mode: bool,
+    device_ordinal: i32,
+) -> Result<GpuModelRunner<'a>, Diagnostic> {
+    GpuModelRunner::load_inner(bundle, verified_override, eager_mode, device_ordinal)
 }
 
 /// Decodes little-endian `F32`, `BF16`, or `F16` bytes into a reusable `Vec<f32>`.

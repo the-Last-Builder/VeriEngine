@@ -2,15 +2,16 @@
 //! recurrent slots ([`PER_SEQ_ARENA`]) directly to [`vericache::VeriCache`] (strict 1 logical
 //! block = 1 physical storage frame, zero hidden eviction).
 
-mod hydrate;
+pub(crate) mod hydrate;
 mod lease;
 mod lifecycle;
 #[cfg(test)]
 mod tests;
-mod types;
+pub(crate) mod types;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use vericache::{
     ArenaId, CacheError, FreeFence, MutBlock, ObjectKey, PollReport, PublishOutcome, SealMode,
@@ -18,6 +19,7 @@ use vericache::{
 };
 
 use crate::keys::{KeyNamespace, PrefixHasher};
+use crate::pd::{PdPoolState, PendingRevoke};
 use crate::spec::{PAGED_ARENA, PER_SEQ_ARENA};
 
 #[cfg(test)]
@@ -40,6 +42,8 @@ pub struct Pool {
     id: u64,
     config: PoolConfig,
     namespace: KeyNamespace,
+    pub(crate) pd_state: Mutex<PdPoolState>,
+    pub(crate) deferred_revokes: Arc<Mutex<Vec<PendingRevoke>>>,
 }
 
 pub(super) fn hot_tier(cache: &VeriCache, arena: ArenaId) -> TierKind {
@@ -70,6 +74,8 @@ impl Pool {
             id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
             config,
             namespace,
+            pd_state: Mutex::new(PdPoolState::default()),
+            deferred_revokes: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -130,9 +136,12 @@ impl Pool {
         }
     }
 
-    /// Polls `cache` to retire in-flight writes/fences and reclaim draining pages and slots.
+    /// Polls `cache` to retire in-flight writes/fences, drain RDMA P/D capability grants and
+    /// deferred `LOCAL_INV` revocations, and reclaim draining pages and slots.
     pub fn poll(&self, cache: &mut VeriCache) -> Result<PollReport, PoolError> {
-        cache.poll().map_err(map_cache_err)
+        let rep = cache.poll().map_err(map_cache_err)?;
+        self.drain_pd_state(cache);
+        Ok(rep)
     }
 
     /// Computes pages required to hold `tokens` tokens (`0` for unpaged per-sequence-only pools).
@@ -219,6 +228,100 @@ impl Pool {
         tiers
     }
 
+    /// Metadata-only local tier probe returning EVERY valid hydratable prefix length `<= max_tokens`
+    /// paired with its per-page [`TierKind`] vector, in strictly ascending token-length order.
+    ///
+    /// Multi-rank lockstep schedulers intersect these boundary sets across all workers so hybrid
+    /// `Paged + PerSeq` pools never diverge on prefix length when ranks hold different checkpoints.
+    #[must_use]
+    pub fn probe_hydratable_boundaries(
+        &self,
+        cache: &VeriCache,
+        prompt_tokens: &[u32],
+        max_tokens: usize,
+    ) -> Vec<(usize, Vec<TierKind>)> {
+        let effective_tokens = max_tokens.min(prompt_tokens.len());
+        if effective_tokens == 0 {
+            return Vec::new();
+        }
+        if self.is_unpaged() {
+            if !self.config.has_per_seq() || self.effective_usable_slots(cache) < 2 {
+                return Vec::new();
+            }
+            let mut hasher = PrefixHasher::new();
+            let mut out = Vec::new();
+            for (idx, &tok) in prompt_tokens[..effective_tokens].iter().enumerate() {
+                let len = idx + 1;
+                hasher.update_tokens(&[tok]);
+                let key = self
+                    .namespace
+                    .derive_per_seq_key(hasher.digest(), len as u64);
+                if let Some(tier) = crate::keys::probe_local(cache, PER_SEQ_ARENA, &[key])[0] {
+                    out.push((len, vec![tier]));
+                }
+            }
+            return out;
+        }
+
+        let tpp = self.config.tokens_per_page() as usize;
+        let full_pages = effective_tokens / tpp;
+        if full_pages == 0 {
+            return Vec::new();
+        }
+        let mut hasher = PrefixHasher::new();
+        let mut page_keys = Vec::with_capacity(full_pages);
+        let mut digests = if self.config.has_per_seq() {
+            Vec::with_capacity(full_pages)
+        } else {
+            Vec::new()
+        };
+        for page_idx in 0..full_pages {
+            let start = page_idx * tpp;
+            hasher.update_tokens(&prompt_tokens[start..start + tpp]);
+            let digest = hasher.digest();
+            page_keys.push(self.namespace.derive_full_page_key(digest, page_idx as u64));
+            if self.config.has_per_seq() {
+                digests.push(digest);
+            }
+        }
+        let paged_hits = crate::keys::probe_local(cache, PAGED_ARENA, &page_keys);
+        let tiers: Vec<TierKind> = paged_hits
+            .into_iter()
+            .take_while(Option::is_some)
+            .flatten()
+            .collect();
+        if tiers.is_empty() {
+            return Vec::new();
+        }
+
+        if !self.config.has_per_seq() {
+            return (1..=tiers.len())
+                .map(|k| (k * tpp, tiers[..k].to_vec()))
+                .collect();
+        }
+
+        if self.effective_usable_slots(cache) < 2 {
+            return Vec::new();
+        }
+        let per_seq_keys: Vec<ObjectKey> = digests[..tiers.len()]
+            .iter()
+            .enumerate()
+            .map(|(idx, &digest)| {
+                let boundary_len = ((idx + 1) * tpp) as u64;
+                self.namespace.derive_per_seq_key(digest, boundary_len)
+            })
+            .collect();
+        let per_seq_hits = crate::keys::probe_local(cache, PER_SEQ_ARENA, &per_seq_keys);
+        let mut boundaries = Vec::new();
+        for (idx, hit) in per_seq_hits.iter().enumerate() {
+            if hit.is_some() {
+                let k = idx + 1;
+                boundaries.push((k * tpp, tiers[..k].to_vec()));
+            }
+        }
+        boundaries
+    }
+
     pub(super) fn is_unpaged(&self) -> bool {
         self.config.total_pages() == 0
     }
@@ -263,7 +366,7 @@ impl Pool {
         })
     }
 
-    pub(super) fn check_pool_id(&self, actual_pool: u64) -> Result<(), PoolError> {
+    pub(crate) fn check_pool_id(&self, actual_pool: u64) -> Result<(), PoolError> {
         if actual_pool != self.id {
             return Err(PoolError::PoolMismatch {
                 expected_pool: self.id,
@@ -388,6 +491,7 @@ impl Pool {
         }
         let page_table: Vec<u32> = reserved.iter().map(MutBlock::slot_index).collect();
         let lease = Lease {
+            lease_id: lease::alloc_lease_id(),
             pool_id: self.id,
             tokens_per_page: self.config.tokens_per_page(),
             unpaged: self.is_unpaged(),
@@ -416,6 +520,7 @@ impl Pool {
         let (reserved, slot) = self.reserve_atomic(cache, needed_pages, needed_pages, 0, false)?;
         let page_table: Vec<u32> = reserved.iter().map(MutBlock::slot_index).collect();
         Ok(Lease {
+            lease_id: lease::alloc_lease_id(),
             pool_id: self.id,
             tokens_per_page: self.config.tokens_per_page(),
             unpaged: self.is_unpaged(),
@@ -544,6 +649,7 @@ impl Pool {
         }
 
         let lease = Lease {
+            lease_id: lease::alloc_lease_id(),
             pool_id: self.id,
             tokens_per_page: self.config.tokens_per_page(),
             unpaged: self.is_unpaged(),
@@ -604,6 +710,47 @@ impl Pool {
                     detail: "target token count overflow in grow".to_owned(),
                 })?;
         self.ensure_capacity(cache, lease, target_tokens)
+    }
+
+    /// Non-destructively shrinks trailing untouched writable pages on `lease` back down to
+    /// `target_capacity_pages`, immediately returning those blocks to `VeriCache`.
+    ///
+    /// Used for atomic cross-rank rollback when `grow_lease` / `ensure_capacity` fails with
+    /// `Denied` on a sibling worker without discarding a live active request.
+    pub fn shrink_reserved_to(
+        &self,
+        cache: &mut VeriCache,
+        lease: &mut Lease,
+        target_capacity_pages: usize,
+    ) -> Result<(), PoolError> {
+        self.check_pool_id(lease.pool_id)?;
+        if self.is_unpaged() {
+            return Ok(());
+        }
+        let min_required_pages = lease
+            .shared_pages
+            .max(self.pages_for_tokens(lease.filled_len));
+        if target_capacity_pages < min_required_pages {
+            return Err(PoolError::InvalidLength {
+                detail: format!(
+                    "target_capacity_pages ({target_capacity_pages}) is below active filled pages ({min_required_pages})"
+                ),
+            });
+        }
+        while lease.page_table.len() > target_capacity_pages {
+            let Some(mut blk) = lease.reserved.pop_back() else {
+                return Err(PoolError::InvalidLength {
+                    detail: "internal reserved deque underflow during shrink_reserved_to"
+                        .to_owned(),
+                });
+            };
+            blk.set_drop_fence(None);
+            let _ = lease.page_table.pop();
+            cache
+                .free_mut(blk, FreeFence::Immediate)
+                .map_err(map_cache_err)?;
+        }
+        Ok(())
     }
 
     /// Freezes all newly completed full pages in `lease` (`shared_pages .. filled_len / tpp`) in

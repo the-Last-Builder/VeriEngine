@@ -132,6 +132,27 @@ pub struct GraphRoleBindings {
     pub capabilities: Capabilities,
 }
 
+/// Per-stage required serving roles for [`GraphRoleBindings::project_for_stage`].
+///
+/// Single-graph and homogeneous SPMD deployments require both `InputRole::TokenIds` and an
+/// output role (`OutputRole::Logits` or `OutputRole::SampledTokens`). Heterogeneous pipeline
+/// stages may omit `OutputRole::Logits` on upstream stages and `InputRole::TokenIds` on
+/// downstream stages receiving activations via `LaunchAction::Recv`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageRoleRequirements {
+    pub require_token_ids: bool,
+    pub require_output_logits: bool,
+}
+
+impl Default for StageRoleRequirements {
+    fn default() -> Self {
+        Self {
+            require_token_ids: true,
+            require_output_logits: true,
+        }
+    }
+}
+
 impl GraphRoleBindings {
     /// Projects driver buffer bindings, persistent states, step programs, and [`Capabilities`]
     /// from `verified` and `serving`, collecting all projection diagnostics in a single pass.
@@ -140,6 +161,24 @@ impl GraphRoleBindings {
         serving: &ServingBindings,
         max_context_tokens: usize,
         tool_parser_hint: Option<String>,
+    ) -> Result<Self, VerifyErrors> {
+        Self::project_for_stage(
+            verified,
+            serving,
+            max_context_tokens,
+            tool_parser_hint,
+            StageRoleRequirements::default(),
+        )
+    }
+
+    /// Projects driver buffer bindings for a specific pipeline stage under `reqs`, collecting all
+    /// projection diagnostics in a single pass.
+    pub fn project_for_stage(
+        verified: &VerifiedStepGraph,
+        serving: &ServingBindings,
+        max_context_tokens: usize,
+        tool_parser_hint: Option<String>,
+        reqs: StageRoleRequirements,
     ) -> Result<Self, VerifyErrors> {
         let graph = graph_ir(verified.graph());
         let mut errors = VerifyErrors::new();
@@ -273,7 +312,7 @@ impl GraphRoleBindings {
             outputs.insert(role.clone(), buf_name.clone());
         }
 
-        if !inputs.contains_key(&InputRole::TokenIds) {
+        if reqs.require_token_ids && !inputs.contains_key(&InputRole::TokenIds) {
             errors.push(Diagnostic::verify(
                 "serving.inputs.TokenIds",
                 "InputRole::TokenIds binding",
@@ -281,7 +320,8 @@ impl GraphRoleBindings {
                 "no Input buffer bound to InputRole::TokenIds",
             ));
         }
-        if !outputs.contains_key(&OutputRole::Logits)
+        if reqs.require_output_logits
+            && !outputs.contains_key(&OutputRole::Logits)
             && !outputs.contains_key(&OutputRole::SampledTokens)
         {
             errors.push(Diagnostic::verify(

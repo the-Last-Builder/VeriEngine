@@ -46,7 +46,8 @@ pub mod pool {
         pub fn namespace(&self) -> &KeyNamespace;
         /// Returns current capacity and free counts across [`PAGED_ARENA`] and [`PER_SEQ_ARENA`].
         pub fn stats(&self, cache: &VeriCache) -> PoolStats;
-        /// Polls `cache` to retire in-flight writes/fences and reclaim draining pages and slots.
+        /// Polls `cache` to retire in-flight writes/fences, drain RDMA P/D capability grants and
+        /// deferred `LOCAL_INV` revocations, and reclaim draining pages and slots.
         pub fn poll(&self, cache: &mut VeriCache) -> Result<PollReport, PoolError>;
         /// Computes pages required to hold `tokens` tokens (`0` for unpaged per-sequence-only pools).
         pub fn pages_for_tokens(&self, tokens: usize) -> usize;
@@ -54,6 +55,9 @@ pub mod pool {
         /// `prompt_tokens[..max_tokens.min(prompt_tokens.len())]` across [`PAGED_ARENA`] (and aligned
         /// [`PER_SEQ_ARENA`] checkpoints when `has_per_seq` is enabled), triggering zero data movement.
         pub fn probe_prefix(&self, cache: &VeriCache, prompt_tokens: &[u32], max_tokens: usize) -> Vec<TierKind>;
+        /// Metadata-only local tier probe returning EVERY valid hydratable prefix length `<= max_tokens`
+        /// paired with its per-page [`TierKind`] vector, in strictly ascending token-length order.
+        pub fn probe_hydratable_boundaries(&self, cache: &VeriCache, prompt_tokens: &[u32], max_tokens: usize) -> Vec<(usize, Vec<TierKind>)>;
         /// Allocates a fresh writable [`Lease`] with capacity for `initial_tokens` tokens.
         pub fn lease(&self, cache: &mut VeriCache, initial_tokens: usize) -> Result<(Lease, CopyPlan), PoolError>;
         /// Allocates a paged-only writable [`Lease`] with capacity for `initial_tokens` tokens
@@ -67,6 +71,9 @@ pub mod pool {
         pub fn ensure_capacity(&self, cache: &mut VeriCache, lease: &mut Lease, target_tokens: usize) -> Result<(), PoolError>;
         /// Ensures `lease` has capacity for `extra_tokens` additional tokens beyond `lease.filled_len()`.
         pub fn grow(&self, cache: &mut VeriCache, lease: &mut Lease, extra_tokens: usize) -> Result<(), PoolError>;
+        /// Non-destructively shrinks trailing untouched writable pages on `lease` back down to
+        /// `target_capacity_pages`, immediately returning those blocks to `VeriCache`.
+        pub fn shrink_reserved_to(&self, cache: &mut VeriCache, lease: &mut Lease, target_capacity_pages: usize) -> Result<(), PoolError>;
         /// Freezes all newly completed full pages in `lease` (`shared_pages .. filled_len / tpp`) in
         /// place via `VeriCache`, redirecting `lease.page_table[p]` to the canonical page ID whenever
         /// `VeriCache` deduplicates a concurrent identical prefix page (`SealMode::InsertIfAbsent`).
@@ -151,10 +158,14 @@ pub mod pool {
     impl KeyNamespace {
         /// Creates a validated namespace for object key derivation.
         pub fn new(tenant_id: impl Into<String>, layout_fingerprint: [u8; 32]) -> Result<Self, PoolError>;
+        /// Sets the monotonic weight epoch isolating keys across online weight refreshes.
+        pub const fn with_weight_epoch(self, weight_epoch: u64) -> Self;
         /// Tenant identifier scoping this namespace.
         pub fn tenant_id(&self) -> &str;
         /// 32-byte layout + sharding fingerprint scoping this namespace.
         pub fn layout_fingerprint(&self) -> [u8; 32];
+        /// Monotonic weight epoch scoping this namespace.
+        pub const fn weight_epoch(&self) -> u64;
         /// Derives the 1:1 `ObjectKey` for a full merged Page-First logical page at `page_index`.
         pub fn derive_full_page_key(&self, prefix_digest: [u8; 32], page_index: u64) -> ObjectKey;
         /// Derives a domain-separated `ObjectKey` for a partial tail page snapshot at `page_index`
@@ -169,6 +180,8 @@ pub mod pool {
     // traits: Debug, Send, Sync
     pub struct Lease { /* opaque */ }
     impl Lease {
+        /// Monotonic process-unique identifier for this active lease instance.
+        pub fn lease_id(&self) -> u64;
         /// Logical token count already populated in this sequence.
         pub fn filled_len(&self) -> usize;
         /// Number of immutable prefix pages shared at the front of `page_table()`.
@@ -350,6 +363,9 @@ pub mod opt {
         /// Projects driver buffer bindings, persistent states, step programs, and [`Capabilities`]
         /// from `verified` and `serving`, collecting all projection diagnostics in a single pass.
         pub fn project(verified: &VerifiedStepGraph, serving: &ServingBindings, max_context_tokens: usize, tool_parser_hint: Option<String>) -> Result<Self, VerifyErrors>;
+        /// Projects driver buffer bindings for a specific pipeline stage under `reqs`, collecting all
+        /// projection diagnostics in a single pass.
+        pub fn project_for_stage(verified: &VerifiedStepGraph, serving: &ServingBindings, max_context_tokens: usize, tool_parser_hint: Option<String>, reqs: StageRoleRequirements) -> Result<Self, VerifyErrors>;
     }
 
     /// One lane assignment rule inside [`GraphPass::ScheduleLanes`].
@@ -474,6 +490,13 @@ pub mod opt {
         /// Applies `patch` onto `op_name` in this profile's verified graph, re-runs full static
         /// verification, and verifies that all resulting modules remain compatible with `self.target_sm`.
         pub fn apply_patch(&self, op_name: &str, patch: &OpPatch) -> Result<VerifiedStepGraph, VerifyErrors>;
+    }
+
+    /// Per-stage required serving roles for [`GraphRoleBindings::project_for_stage`].
+    // traits: Clone, Copy, Debug, Default, Eq, PartialEq, Send, Sync
+    pub struct StageRoleRequirements {
+        pub require_token_ids: bool,
+        pub require_output_logits: bool,
     }
 
     /// Complete weight and load-time staging plan derived from a [`VerifiedStepGraph`] paired with

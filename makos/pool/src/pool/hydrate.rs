@@ -4,11 +4,12 @@
 //! Supports full-page prefix hydration, exact unaligned turn-boundary `(Paged partial tail + PerSeq)`
 //! co-snapshot hydration, and multi-tenant isolation with zero spin loops.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use vericache::{
-    ArenaId, BlockRef, MutBlock, ObjectKey, StageHandle, StageOrigin, StageStatus, StreamId,
-    TenantId, TierKind, TransferOpts, VeriCache,
+    ArenaId, BlockRef, GrantCapFrame, MutBlock, ObjectKey, PeerId, StageHandle, StageOrigin,
+    StageStatus, StreamId, TenantId, TierKind, TransferOpts, VeriCache,
 };
 
 use crate::keys::PrefixHasher;
@@ -35,6 +36,9 @@ pub(crate) struct HydrateRequest<'a> {
     pub(crate) target_tokens: usize,
     /// Optional compute/transfer stream used to fence asynchronous promotions.
     pub(crate) stream: Option<StreamId>,
+    /// Optional remote P/D peer grants `(peer_id, key_bytes -> GrantCapFrame)` fed directly into
+    /// `VeriCache::stage_to_tier_for_tenant_async` for blocks not already locally resident.
+    pub(crate) remote_grants: Option<(PeerId, &'a BTreeMap<[u8; 32], GrantCapFrame>)>,
 }
 
 struct StagedPage {
@@ -113,6 +117,10 @@ fn u32_from_usize(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }
 
+pub(crate) fn cancel_hydrate_job(cache: &mut VeriCache, job: &mut HydrateJob) {
+    cancel_all_stages(cache, job);
+}
+
 fn cancel_all_stages(cache: &mut VeriCache, job: &mut HydrateJob) {
     for p in &mut job.staged_pages {
         if let Some(h) = p.handle.take() {
@@ -164,16 +172,32 @@ fn poll_special(
     }
 }
 
+fn lookup_remote_grant(
+    req: &HydrateRequest<'_>,
+    key: ObjectKey,
+) -> Option<(PeerId, GrantCapFrame)> {
+    req.remote_grants
+        .and_then(|(peer, map)| map.get(&key.0).copied().map(|g| (peer, g)))
+}
+
 fn stage_key(
     cache: &mut VeriCache,
     tenant: TenantId,
     arena: ArenaId,
     key: ObjectKey,
     stream: Option<StreamId>,
+    remote: Option<(PeerId, GrantCapFrame)>,
 ) -> StageHandle {
     let hot = hot_tier(cache, arena);
-    let opts = stream.map(TransferOpts::on_stream).unwrap_or_default();
-    cache.stage_to_tier_for_tenant_async(tenant, arena, key, hot, &opts, None)
+    let mut opts = stream.map(TransferOpts::on_stream).unwrap_or_default();
+    let grant = match remote {
+        Some((peer, g)) => {
+            opts = opts.with_remote_peer(peer);
+            Some(g)
+        }
+        None => None,
+    };
+    cache.stage_to_tier_for_tenant_async(tenant, arena, key, hot, &opts, grant)
 }
 
 fn resolve_local_prefix(
@@ -263,12 +287,15 @@ fn stage_full_pages(
     }
     let mut presences = Vec::with_capacity(keys.len());
     cache.locate_batch_for_tenant(req.tenant, PAGED_ARENA, &keys, &mut presences);
-    let local_hit_count = presences
+    let hit_count = presences
         .iter()
-        .take_while(|p| p.hottest_live().is_some())
+        .enumerate()
+        .take_while(|(idx, p)| {
+            p.hottest_live().is_some() || lookup_remote_grant(req, keys[*idx]).is_some()
+        })
         .count();
 
-    let mut order: Vec<usize> = (0..local_hit_count).collect();
+    let mut order: Vec<usize> = (0..hit_count).collect();
     order.sort_by_key(|&idx| {
         let rank: u8 = match presences[idx].hottest_live() {
             Some(TierKind::Gpu) => 0,
@@ -279,18 +306,20 @@ fn stage_full_pages(
         (rank, idx)
     });
 
-    let mut handles: Vec<Option<StageHandle>> = vec![None; local_hit_count];
+    let mut handles: Vec<Option<StageHandle>> = vec![None; hit_count];
     for idx in order {
+        let remote = lookup_remote_grant(req, keys[idx]);
         handles[idx] = Some(stage_key(
             cache,
             req.tenant,
             PAGED_ARENA,
             keys[idx],
             req.stream,
+            remote,
         ));
     }
-    let mut staged = Vec::with_capacity(local_hit_count);
-    for idx in 0..local_hit_count {
+    let mut staged = Vec::with_capacity(hit_count);
+    for idx in 0..hit_count {
         let p = local_prefix_pages + idx;
         staged.push(StagedPage {
             tokens: req.prompt_tokens[p * tpp..(p + 1) * tpp].to_vec(),
@@ -326,12 +355,15 @@ fn stage_per_seq_candidates(
             let key = pool
                 .namespace()
                 .derive_per_seq_key(h.digest(), u64_from_usize(req.max_hydrate_tokens));
+            let remote_ps = lookup_remote_grant(req, key);
             if cache
                 .locate_for_tenant(req.tenant, PER_SEQ_ARENA, key)
                 .hottest_live()
                 .is_some()
+                || remote_ps.is_some()
             {
-                let handle = stage_key(cache, req.tenant, PER_SEQ_ARENA, key, req.stream);
+                let handle =
+                    stage_key(cache, req.tenant, PER_SEQ_ARENA, key, req.stream, remote_ps);
                 plan.aligned_per_seq = Some((
                     req.max_hydrate_tokens,
                     h,
@@ -366,17 +398,35 @@ fn stage_per_seq_candidates(
         let per_seq_key = pool
             .namespace()
             .derive_per_seq_key(exact_digest, u64_from_usize(req.max_hydrate_tokens));
+        let remote_partial = lookup_remote_grant(req, partial_key);
+        let remote_ps = lookup_remote_grant(req, per_seq_key);
         let has_partial = cache
             .locate_for_tenant(req.tenant, PAGED_ARENA, partial_key)
             .hottest_live()
-            .is_some();
+            .is_some()
+            || remote_partial.is_some();
         let has_ps = cache
             .locate_for_tenant(req.tenant, PER_SEQ_ARENA, per_seq_key)
             .hottest_live()
-            .is_some();
+            .is_some()
+            || remote_ps.is_some();
         if has_partial && has_ps {
-            let tail_h = stage_key(cache, req.tenant, PAGED_ARENA, partial_key, req.stream);
-            let ps_h = stage_key(cache, req.tenant, PER_SEQ_ARENA, per_seq_key, req.stream);
+            let tail_h = stage_key(
+                cache,
+                req.tenant,
+                PAGED_ARENA,
+                partial_key,
+                req.stream,
+                remote_partial,
+            );
+            let ps_h = stage_key(
+                cache,
+                req.tenant,
+                PER_SEQ_ARENA,
+                per_seq_key,
+                req.stream,
+                remote_ps,
+            );
             plan.unaligned_tail = Some((
                 max_full_pages,
                 partial_tokens,
@@ -419,13 +469,15 @@ fn stage_per_seq_candidates(
             &mut per_seq_presences,
         );
         for idx in (0..projected_full_pages).rev() {
-            if per_seq_presences[idx].hottest_live().is_some() {
+            let remote_ps = lookup_remote_grant(req, boundary_keys[idx]);
+            if per_seq_presences[idx].hottest_live().is_some() || remote_ps.is_some() {
                 let handle = stage_key(
                     cache,
                     req.tenant,
                     PER_SEQ_ARENA,
                     boundary_keys[idx],
                     req.stream,
+                    remote_ps,
                 );
                 plan.aligned_per_seq = Some((
                     idx + 1,
@@ -519,6 +571,56 @@ pub(crate) fn begin_hydrate(
             local.local_prefix_pages,
             local.local_exact_tail.is_some(),
         )
+    } else if !has_per_seq && !unpaged && local.local_exact_tail.is_none() {
+        // Pure-Paged partial-tail Copy-On-Import (e.g., P/D disaggregation with unaligned prompt).
+        let rem_tokens = req.max_hydrate_tokens % tpp;
+        let projected_full_pages = local.local_prefix_pages + staged_pages.len();
+        let unaligned_tail = if rem_tokens > 0 && projected_full_pages == max_full_pages {
+            let full_hasher = staged_pages
+                .last()
+                .map_or_else(|| base_hasher.clone(), |sp| sp.hasher.clone());
+            let partial_tokens =
+                req.prompt_tokens[max_full_pages * tpp..req.max_hydrate_tokens].to_vec();
+            let mut exact_hasher = full_hasher;
+            exact_hasher.update_tokens(&partial_tokens);
+            let partial_key = pool.namespace().derive_partial_page_key(
+                exact_hasher.digest(),
+                u64_from_usize(max_full_pages),
+                u32_from_usize(rem_tokens),
+            );
+            let remote_partial = lookup_remote_grant(&req, partial_key);
+            let locally_live = cache
+                .locate_for_tenant(req.tenant, PAGED_ARENA, partial_key)
+                .hottest_live()
+                .is_some();
+            if locally_live || remote_partial.is_some() {
+                let tail_h = stage_key(
+                    cache,
+                    req.tenant,
+                    PAGED_ARENA,
+                    partial_key,
+                    req.stream,
+                    remote_partial,
+                );
+                Some((
+                    max_full_pages,
+                    partial_tokens,
+                    StagedSpecial {
+                        handle: Some(tail_h),
+                        resolved: None,
+                    },
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        PerSeqStagePlan {
+            unaligned_tail,
+            unaligned_per_seq: None,
+            aligned_per_seq: None,
+        }
     } else {
         PerSeqStagePlan {
             unaligned_tail: None,
@@ -714,6 +816,12 @@ fn finalize_hydrated_lease(
                 hydrated_tokens = 0;
             }
         }
+    } else if let Some((_page_idx, tail_toks, mut tail_st)) = job.unaligned_tail
+        && let Some((tail_blk, tail_tier)) = tail_st.resolved.take()
+    {
+        hydrated_tokens = shared_pages * tpp + tail_toks.len();
+        remote_partial_tail = Some((tail_blk, tail_toks));
+        hit_tiers.push(Some(tail_tier));
     }
 
     let needed_writable = job.total_pages.saturating_sub(shared_pages);
@@ -777,6 +885,7 @@ fn finalize_hydrated_lease(
     }
 
     let lease = Lease {
+        lease_id: super::lease::alloc_lease_id(),
         pool_id: job.pool_id,
         tokens_per_page: job.tokens_per_page,
         unpaged: job.unpaged,
@@ -861,6 +970,7 @@ impl Pool {
                 max_hydrate_tokens,
                 target_tokens,
                 stream,
+                remote_grants: None,
             },
         )
     }

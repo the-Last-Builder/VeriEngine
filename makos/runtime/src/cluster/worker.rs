@@ -1,0 +1,1408 @@
+//! Isolated 1-GPU OS worker process entrypoint and deterministic lockstep command loop.
+//!
+//! Each worker process:
+//! 1. Spawns a zero-CPU lifeline watcher thread monitoring a dedicated parent socket (`EOF` while
+//!    not shutting down gracefully immediately calls `makos_cuda::exit_process_immediate(1)`);
+//! 2. Pins its Linux NUMA CPU affinity to its target GPU **before** creating any `CudaContext` or
+//!    opening `CacheSession` (ensuring local NUMA first-touch for pinned host DRAM slabs);
+//! 3. Loads its rank's `Engine` (including multi-rank `UnixGroupBootstrap` for `Peer`/`Multicast`/
+//!    `NCCL`), `CacheSession` (with optional RDMA HCA), and `Pool` (`layout_fingerprint_with_sharding`);
+//! 4. Executes deterministic lockstep [`WorkerCommand`]s sent by the pure-CPU parent coordinator.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use makos_contract::{
+    GraphRoleBindings, OutputRole, RequestId, StageRoleRequirements, state_specs_from_graph,
+};
+use makos_cuda::{
+    BufferHandle, CacheSession, CudaContext, Engine, EngineConfig, ProgramHandle,
+    StatePoolCapacity, UnixGroupBootstrap, VarHandle, exit_process_immediate,
+    pin_current_process_to_device_numa,
+};
+use makos_pool::{Denied, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, StreamId};
+use makos_step::{
+    Access, BufferDecl, BufferKind, CallArg, DType, Diagnostic, LaunchAction, ProgramKind,
+    graph_ir, verify,
+};
+use makos_weights::SafetensorsDir;
+
+use crate::cache_ops::{apply_and_fence_copy_plan, ensure_nvme_staging_slot, prepare_gpu_capacity};
+use crate::cluster::protocol::{
+    WORKER_CONTROL_SOCK_ENV, WORKER_LIFELINE_SOCK_ENV, WireDiagnostic, WirePoolError, WireTier,
+    WorkerAck, WorkerCommand, WorkerInitSpec, WorkerLeaseMeta, WorkerPoolStats, read_frame,
+    write_frame,
+};
+use crate::pd::{PdImportSyncParams, PdRankRuntime};
+use crate::runner::{bytes_to_f32_into, extract_sampled_tokens_from_raw, map_pool_err};
+use crate::state_layout::StateRuntimeLayout;
+use crate::topology::distributed_key_context_from_graph;
+
+/// Checks `MAKOS_WORKER_CONTROL_SOCK` in the process environment; if present, executes the
+/// 1-GPU distributed worker loop and returns `Some(exit_code)`. Returns `None` for normal callers.
+#[must_use]
+pub fn try_run_worker_from_env() -> Option<i32> {
+    let ctrl_sock = std::env::var_os(WORKER_CONTROL_SOCK_ENV)?;
+    let lifeline_sock = std::env::var_os(WORKER_LIFELINE_SOCK_ENV);
+    let code = run_worker_from_paths(
+        Path::new(&ctrl_sock),
+        lifeline_sock.as_deref().map(Path::new),
+    );
+    Some(code)
+}
+
+fn run_worker_from_paths(ctrl_sock: &Path, lifeline_sock: Option<&Path>) -> i32 {
+    let graceful = Arc::new(AtomicBool::new(false));
+    if let Some(lp) = lifeline_sock {
+        match UnixStream::connect(lp) {
+            Ok(mut life) => {
+                let graceful_bg = Arc::clone(&graceful);
+                let _ = thread::Builder::new()
+                    .name("makos-worker-lifeline".to_owned())
+                    .spawn(move || {
+                        let mut byte = [0u8; 1];
+                        let _ = life.read(&mut byte);
+                        if !graceful_bg.load(Ordering::Acquire) {
+                            // Parent supervisor exited or died unexpectedly; terminate OS process
+                            // immediately so kernel reclaims GPU/RDMA/socket handles without races.
+                            exit_process_immediate(1);
+                        }
+                    });
+            }
+            Err(err) => {
+                eprintln!("[makos-worker] failed connecting lifeline socket: {err}");
+                return 1;
+            }
+        }
+    }
+
+    let mut ctrl = match UnixStream::connect(ctrl_sock) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[makos-worker] failed connecting control socket: {err}");
+            return 1;
+        }
+    };
+
+    let init: WorkerInitSpec = match read_frame(&mut ctrl, "worker.init") {
+        Ok(spec) => spec,
+        Err(err) => {
+            eprintln!("[makos-worker] failed reading WorkerInitSpec: {err}");
+            return 1;
+        }
+    };
+
+    match WorkerState::initialize(init) {
+        Ok((mut state, ready)) => {
+            if let Err(err) =
+                write_frame(&mut ctrl, &Ok::<_, WireDiagnostic>(ready), "worker.ready")
+            {
+                eprintln!("[makos-worker] failed sending WorkerReadyInfo: {err}");
+                return 1;
+            }
+            let exit_code = state.serve_loop(&mut ctrl, &graceful);
+            graceful.store(true, Ordering::Release);
+            exit_code
+        }
+        Err(diag) => {
+            let _ = write_frame(
+                &mut ctrl,
+                &Err::<crate::cluster::protocol::WorkerReadyInfo, WireDiagnostic>(diag.into()),
+                "worker.init_err",
+            );
+            graceful.store(true, Ordering::Release);
+            1
+        }
+    }
+}
+
+struct WorkerHotHandles {
+    logits: Option<(BufferHandle, BufferDecl)>,
+    sampled: Option<(String, BufferHandle, BufferDecl, BTreeSet<String>)>,
+    programs: BTreeMap<String, ProgramHandle>,
+    inputs: BTreeMap<String, BufferHandle>,
+    vars: BTreeMap<String, VarHandle>,
+    var_names: Vec<String>,
+    var_vals_buf: Vec<u64>,
+    staged_vars: Vec<(VarHandle, u64)>,
+    logits_raw: Vec<u8>,
+    logits_f32: Vec<f32>,
+    sampled_raw: Vec<u8>,
+}
+
+struct StepExecParams<'a> {
+    program_name: &'a str,
+    buffers: &'a BTreeMap<String, Vec<u8>>,
+    vars: &'a BTreeMap<String, u64>,
+    seq_count: usize,
+    actual_seq_count: usize,
+    total_tokens: usize,
+    query_lens: &'a [u32],
+    read_sampled_tokens: bool,
+}
+
+fn recv_command_polling_pd(
+    ctrl: &mut UnixStream,
+    mut pd_runtime: Option<&mut PdRankRuntime>,
+    pool: &Pool,
+    session: &mut CacheSession,
+) -> Result<WorkerCommand, Diagnostic> {
+    if pd_runtime.is_none() {
+        return read_frame(ctrl, "worker.recv_cmd");
+    }
+    let mut first_byte = [0u8; 1];
+    loop {
+        let _ = ctrl.set_read_timeout(Some(Duration::from_millis(5)));
+        match ctrl.read(&mut first_byte) {
+            Ok(0) => {
+                return Err(Diagnostic::cuda_driver(
+                    "worker.recv_cmd",
+                    "command frame",
+                    "EOF",
+                    "parent control socket closed",
+                ));
+            }
+            Ok(1) => break,
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if let Some(ref mut pd) = pd_runtime {
+                    let _ = pd.poll_inbound(session);
+                    let _ = pool.poll(session.cache_mut());
+                }
+            }
+            Err(err) => {
+                return Err(Diagnostic::cuda_driver(
+                    "worker.recv_cmd",
+                    "command byte",
+                    err.to_string(),
+                    "failed reading command socket",
+                ));
+            }
+        }
+    }
+    let _ = ctrl.set_read_timeout(None);
+    let mut rest_len = [0u8; 3];
+    ctrl.read_exact(&mut rest_len).map_err(|err| {
+        Diagnostic::cuda_driver(
+            "worker.recv_cmd.len",
+            "3 remaining length bytes",
+            err.to_string(),
+            "failed reading command length",
+        )
+    })?;
+    let len = u32::from_le_bytes([first_byte[0], rest_len[0], rest_len[1], rest_len[2]]) as usize;
+    if len == 0 || len > 256 * 1024 * 1024 {
+        return Err(Diagnostic::cuda_driver(
+            "worker.recv_cmd.len",
+            "valid frame length",
+            len.to_string(),
+            "invalid command frame length",
+        ));
+    }
+    let mut body = vec![0u8; len];
+    ctrl.read_exact(&mut body).map_err(|err| {
+        Diagnostic::cuda_driver(
+            "worker.recv_cmd.body",
+            "command body",
+            err.to_string(),
+            "failed reading command frame body",
+        )
+    })?;
+    serde_json::from_slice(&body).map_err(|err| {
+        Diagnostic::cuda_driver(
+            "worker.recv_cmd.parse",
+            "valid WorkerCommand JSON",
+            err.to_string(),
+            "failed parsing WorkerCommand",
+        )
+    })
+}
+
+struct WorkerState {
+    rank: u32,
+    is_logits_rank: bool,
+    vocab_size: usize,
+    engine: Engine,
+    session: CacheSession,
+    pool: Pool,
+    compute_stream: StreamId,
+    hot: WorkerHotHandles,
+    pad_lease: Option<Lease>,
+    leases: BTreeMap<u64, Lease>,
+    pd_runtime: Option<PdRankRuntime>,
+}
+
+impl WorkerState {
+    fn initialize(
+        init: WorkerInitSpec,
+    ) -> Result<(Self, crate::cluster::protocol::WorkerReadyInfo), Diagnostic> {
+        // Pin NUMA affinity BEFORE retaining any CUDA context or opening VeriCache DRAM slabs.
+        let affinity = pin_current_process_to_device_numa(init.device_ordinal)?;
+
+        let verified = verify(init.graph).map_err(|errs| {
+            Diagnostic::verify(
+                format!("worker[{}].StepGraph", init.rank),
+                "0 static verification errors",
+                format!("{} errors", errs.len()),
+                errs.to_string(),
+            )
+        })?;
+        let projected = GraphRoleBindings::project_for_stage(
+            &verified,
+            &init.serving_bindings,
+            init.max_context_tokens,
+            None,
+            StageRoleRequirements {
+                require_token_ids: init.require_token_ids,
+                require_output_logits: init.is_logits_rank,
+            },
+        )
+        .map_err(|errs| {
+            Diagnostic::verify(
+                format!("worker[{}].GraphRoleBindings", init.rank),
+                "valid stage role projection",
+                format!("{} errors", errs.len()),
+                errs.to_string(),
+            )
+        })?;
+
+        let ir = graph_ir(verified.graph());
+        let bootstrap = connect_graph_bootstraps(
+            ir,
+            &init.ranks,
+            &init.bootstrap_socket_dir,
+            Duration::from_millis(init.bootstrap_timeout_ms.max(1000)),
+        )?;
+
+        let specs = state_specs_from_graph(verified.graph());
+        let state_layout = StateRuntimeLayout::from_specs(specs.clone(), init.max_context_tokens)?;
+        let dist_ctx = distributed_key_context_from_graph(verified.graph(), &init.ranks);
+        let (pool, _) = state_layout.build_pool_distributed(
+            init.kv_pool_pages,
+            init.per_seq_slots,
+            &init.layout_tag,
+            &init.vericache_tenant_id,
+            &dist_ctx,
+        )?;
+
+        let ctx = CudaContext::new(init.device_ordinal)?;
+        let store = SafetensorsDir::open(&init.weights_path)?;
+        let engine = Engine::load(
+            ctx,
+            verified,
+            &StatePoolCapacity::new(init.kv_pool_pages, init.per_seq_slots),
+            &store,
+            EngineConfig {
+                artifact_roots: init.artifact_roots,
+                ranks: init.ranks,
+                eager_mode: init.eager_mode,
+                disable_workspace_reuse: false,
+                weight_bindings: init.weight_bindings,
+                bootstrap,
+                ..EngineConfig::default()
+            },
+        )?;
+
+        let mut cache_cfg = StateRuntimeLayout::build_cache_config_with_per_seq(
+            init.vericache_dram_frames,
+            init.vericache_per_seq_dram_frames,
+            init.vericache_nvme_dir.as_deref(),
+            init.vericache_nvme_frames,
+            init.vericache_per_seq_nvme_frames,
+        )?;
+        let effective_rdma_dev = init
+            .pd_rdma_device
+            .clone()
+            .or_else(|| affinity.preferred_rdma_device.clone());
+        if let Some(node_id) = init.pd_node_id {
+            cache_cfg = cache_cfg.with_rdma(
+                node_id,
+                effective_rdma_dev.clone(),
+                init.pd_rdma_port,
+                init.pd_rdma_gid_index,
+            );
+        }
+
+        let mut session = CacheSession::open(engine.state_pools_arc(), cache_cfg)?;
+        let compute_stream = session.register_compute_stream(engine.compute_stream_ref())?;
+
+        let pd_runtime = if let Some(node_id) = init.pd_node_id {
+            let ip = init
+                .pd_bind_ip
+                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            Some(PdRankRuntime::start(ip, node_id, None)?)
+        } else {
+            None
+        };
+
+        let pad_lease = if !init.single_token_batch_buckets.is_empty()
+            && !state_layout.paged_states.is_empty()
+        {
+            Some(
+                pool.lease_paged_only(session.cache_mut(), 1)
+                    .map_err(map_pool_err)?,
+            )
+        } else {
+            None
+        };
+
+        let hot = build_worker_hot_handles(&engine, &projected, init.is_logits_rank)?;
+        let ready = crate::cluster::protocol::WorkerReadyInfo {
+            rank: init.rank,
+            numa_node: affinity.numa_node,
+            cpu_count: affinity.cpu_count,
+            preferred_rdma_device: effective_rdma_dev,
+            supports_in_graph_sampled_tokens: hot.sampled.is_some(),
+            primary_tpp: state_layout.primary_tpp,
+            has_per_seq: !state_layout.per_seq_states.is_empty(),
+            max_pages_per_seq: state_layout.max_pages_per_seq,
+            state_specs: specs,
+            pad_page_table: pad_lease
+                .as_ref()
+                .map_or_else(Vec::new, |l| l.page_table().to_vec()),
+            pad_slot_id: pad_lease.as_ref().and_then(Lease::slot_id),
+            pd_rank_addr: pd_runtime.as_ref().map(PdRankRuntime::bound_addr),
+        };
+
+        Ok((
+            Self {
+                rank: init.rank,
+                is_logits_rank: init.is_logits_rank,
+                vocab_size: init.vocab_size,
+                engine,
+                session,
+                pool,
+                compute_stream,
+                hot,
+                pad_lease,
+                leases: BTreeMap::new(),
+                pd_runtime,
+            },
+            ready,
+        ))
+    }
+
+    fn serve_loop(&mut self, ctrl: &mut UnixStream, graceful: &AtomicBool) -> i32 {
+        loop {
+            if let Some(ref mut pd) = self.pd_runtime {
+                let _ = pd.poll_inbound(&mut self.session);
+                let _ = self.pool.poll(self.session.cache_mut());
+            }
+            let cmd: WorkerCommand = match recv_command_polling_pd(
+                ctrl,
+                self.pd_runtime.as_mut(),
+                &self.pool,
+                &mut self.session,
+            ) {
+                Ok(c) => c,
+                Err(_) => return 1,
+            };
+            if matches!(cmd, WorkerCommand::Shutdown) {
+                graceful.store(true, Ordering::Release);
+                self.leases.clear();
+                self.pad_lease = None;
+                let _ = self.pool.poll(self.session.cache_mut());
+                let _ = write_frame(ctrl, &WorkerAck::Ok, "worker.shutdown_ack");
+                return 0;
+            }
+            let ack = self.handle_command(cmd);
+            if write_frame(ctrl, &ack, "worker.send_ack").is_err() {
+                return 1;
+            }
+        }
+    }
+
+    fn handle_command(&mut self, cmd: WorkerCommand) -> WorkerAck {
+        if let Some(ref mut pd) = self.pd_runtime
+            && let Err(diag) = pd.poll_inbound(&mut self.session)
+        {
+            return WorkerAck::Fatal(diag.into());
+        }
+        match cmd {
+            WorkerCommand::PoolStats { active_lease_ids } => self.cmd_pool_stats(&active_lease_ids),
+            WorkerCommand::ProbeBoundaries {
+                prompt_tokens,
+                max_tokens,
+            } => {
+                let bounds = self.pool.probe_hydratable_boundaries(
+                    self.session.cache(),
+                    &prompt_tokens,
+                    max_tokens,
+                );
+                let wire = bounds
+                    .into_iter()
+                    .map(|(len, tiers)| (len, tiers.into_iter().map(WireTier::from).collect()))
+                    .collect();
+                WorkerAck::Boundaries(wire)
+            }
+            WorkerCommand::PollCache => match self.pool.poll(self.session.cache_mut()) {
+                Ok(_) => WorkerAck::Ok,
+                Err(err) => WorkerAck::Fatal(map_pool_err(err).into()),
+            },
+            WorkerCommand::EvictCold {
+                target_pages,
+                target_slots,
+            } => self.cmd_evict_cold(target_pages, target_slots),
+            WorkerCommand::LeaseCold {
+                lease_id,
+                capacity_tokens,
+            } => self.cmd_lease_cold(lease_id, capacity_tokens),
+            WorkerCommand::HydratePrefix {
+                lease_id,
+                prompt_tokens,
+                max_hydrate_tokens,
+                capacity_tokens,
+            } => self.cmd_hydrate_prefix(
+                lease_id,
+                &prompt_tokens,
+                max_hydrate_tokens,
+                capacity_tokens,
+            ),
+            WorkerCommand::GrowLease {
+                lease_id,
+                new_capacity_tokens,
+            } => self.cmd_grow_lease(lease_id, new_capacity_tokens),
+            WorkerCommand::RollbackGrow {
+                lease_id,
+                target_capacity_pages,
+            } => self.cmd_rollback_grow(lease_id, target_capacity_pages),
+            WorkerCommand::ForkLease {
+                src_lease_id,
+                dst_lease_id,
+                prefix_tokens,
+                new_capacity_tokens,
+            } => self.cmd_fork_lease(
+                src_lease_id,
+                dst_lease_id,
+                prefix_tokens,
+                new_capacity_tokens,
+            ),
+            WorkerCommand::SealFullPages { lease_id } => self.cmd_seal_full_pages(lease_id),
+            WorkerCommand::CheckpointLease {
+                lease_id,
+                token_len,
+            } => self.cmd_checkpoint_lease(lease_id, token_len),
+            WorkerCommand::AdvanceTokens { lease_id, tokens } => {
+                let Some(lease) = self.leases.get_mut(&lease_id) else {
+                    return WorkerAck::PoolErr(WirePoolError::Other(format!(
+                        "worker[{}] missing lease_id {lease_id}",
+                        self.rank
+                    )));
+                };
+                match lease.advance_filled_tokens(&tokens) {
+                    Ok(()) => WorkerAck::Ok,
+                    Err(err) => WorkerAck::PoolErr(err.into()),
+                }
+            }
+            WorkerCommand::ReleaseLease {
+                lease_id,
+                seal_before_release,
+            } => self.cmd_release_lease(lease_id, seal_before_release),
+            WorkerCommand::AbortLease { lease_id } => {
+                self.leases.remove(&lease_id);
+                let _ = self.pool.poll(self.session.cache_mut());
+                WorkerAck::Ok
+            }
+            WorkerCommand::ExecuteStep {
+                program_name,
+                buffers,
+                vars,
+                seq_count,
+                actual_seq_count,
+                total_tokens,
+                query_lens,
+                read_sampled_tokens,
+            } => self.cmd_execute_step(StepExecParams {
+                program_name: &program_name,
+                buffers: &buffers,
+                vars: &vars,
+                seq_count,
+                actual_seq_count,
+                total_tokens,
+                query_lens: &query_lens,
+                read_sampled_tokens,
+            }),
+            WorkerCommand::PdConnectPeer { peer_rank_addr } => self.cmd_pd_connect(peer_rank_addr),
+            WorkerCommand::PdExportLease {
+                lease_id,
+                req_id,
+                peer_node_id,
+                timeout_ms,
+            } => self.cmd_pd_export_lease(lease_id, req_id, peer_node_id, timeout_ms),
+            WorkerCommand::PdImportHydrate {
+                lease_id,
+                manifest,
+                prompt_tokens,
+                capacity_tokens,
+                timeout_ms,
+            } => self.cmd_pd_import_hydrate(
+                lease_id,
+                &manifest,
+                &prompt_tokens,
+                capacity_tokens,
+                timeout_ms,
+            ),
+            WorkerCommand::PdRevokeExport { req_id, timeout_ms } => {
+                self.cmd_pd_revoke_export(req_id, timeout_ms)
+            }
+            WorkerCommand::Shutdown => WorkerAck::Ok,
+        }
+    }
+
+    fn lease_meta(lease_id: u64, lease: &Lease) -> WorkerLeaseMeta {
+        WorkerLeaseMeta {
+            lease_id,
+            page_table: lease.page_table().to_vec(),
+            slot_id: lease.slot_id(),
+            filled_len: lease.filled_len(),
+            shared_pages: lease.shared_pages(),
+            capacity_pages: lease.capacity_pages(),
+            tokens_per_page: lease.tokens_per_page(),
+            unpaged: lease.is_unpaged(),
+        }
+    }
+
+    fn cmd_pool_stats(&self, active_ids: &[u64]) -> WorkerAck {
+        let stats = self.pool.stats(self.session.cache());
+        let occupied = stats.total_pages.saturating_sub(stats.free_pages);
+        let mut unique_active = BTreeSet::new();
+        for id in active_ids {
+            if let Some(l) = self.leases.get(id) {
+                unique_active.extend(l.page_table().iter().copied());
+            }
+        }
+        if let Some(ref pad) = self.pad_lease {
+            unique_active.extend(pad.page_table().iter().copied());
+        }
+        let cached_pages = occupied.saturating_sub(unique_active.len());
+        let pad_pages = self.pad_lease.as_ref().map_or(0, |p| p.page_table().len());
+        let pad_slots = self
+            .pad_lease
+            .as_ref()
+            .and_then(Lease::slot_id)
+            .map_or(0, |_| 1);
+        WorkerAck::PoolStats(WorkerPoolStats {
+            total_pages: stats.total_pages.saturating_sub(pad_pages),
+            free_pages: stats.free_pages,
+            cached_pages,
+            total_slots: stats.usable_slots.saturating_sub(pad_slots),
+            free_slots: stats.free_slots,
+            quarantined_slots: stats.quarantined_slots,
+        })
+    }
+
+    fn cmd_evict_cold(&mut self, target_pages: usize, target_slots: usize) -> WorkerAck {
+        let before = self.pool.stats(self.session.cache());
+        let pad_pages = self.pad_lease.as_ref().map_or(0, |p| p.page_table().len());
+        let pad_slots = self
+            .pad_lease
+            .as_ref()
+            .and_then(Lease::slot_id)
+            .map_or(0, |_| 1);
+        let max_free_pages = before.total_pages.saturating_sub(pad_pages);
+        let max_free_slots = before.usable_slots.saturating_sub(pad_slots);
+        let desired_pages = if target_pages > 0 {
+            before
+                .free_pages
+                .saturating_add(target_pages)
+                .min(max_free_pages)
+        } else {
+            0
+        };
+        let desired_slots = if target_slots > 0 {
+            before
+                .free_slots
+                .saturating_add(target_slots)
+                .min(max_free_slots)
+        } else {
+            0
+        };
+        if let Err(err) = prepare_gpu_capacity(&mut self.session, desired_pages, desired_slots) {
+            return WorkerAck::Fatal(err.into());
+        }
+        if let Err(err) = self.pool.poll(self.session.cache_mut()) {
+            return WorkerAck::Fatal(map_pool_err(err).into());
+        }
+        let after = self.pool.stats(self.session.cache());
+        let freed = after
+            .free_pages
+            .saturating_sub(before.free_pages)
+            .saturating_add(after.free_slots.saturating_sub(before.free_slots));
+        WorkerAck::Count(freed)
+    }
+
+    fn cmd_lease_cold(&mut self, lease_id: u64, capacity_tokens: usize) -> WorkerAck {
+        let (mut lease, plan) = match self.pool.lease(self.session.cache_mut(), capacity_tokens) {
+            Ok(pair) => pair,
+            Err(err) => return WorkerAck::PoolErr(err.into()),
+        };
+        lease.set_in_flight_stream(Some(self.compute_stream));
+        if let Err(err) = self
+            .session
+            .apply_copy_plan_async(&plan, self.engine.compute_stream_ref())
+        {
+            return WorkerAck::PoolErr(WirePoolError::Other(err.to_string()));
+        }
+        let meta = Self::lease_meta(lease_id, &lease);
+        self.leases.insert(lease_id, lease);
+        WorkerAck::Lease {
+            meta,
+            hydrated_tokens: 0,
+        }
+    }
+
+    fn cmd_hydrate_prefix(
+        &mut self,
+        lease_id: u64,
+        prompt_tokens: &[u32],
+        max_hydrate_tokens: usize,
+        capacity_tokens: usize,
+    ) -> WorkerAck {
+        if let Err(err) = ensure_nvme_staging_slot(&mut self.session, PAGED_ARENA) {
+            return WorkerAck::PoolErr(WirePoolError::Other(err.to_string()));
+        }
+        if self.pool.config().has_per_seq()
+            && let Err(err) = ensure_nvme_staging_slot(&mut self.session, PER_SEQ_ARENA)
+        {
+            return WorkerAck::PoolErr(WirePoolError::Other(err.to_string()));
+        }
+        let hyd = match self.pool.hydrate_from_cache(
+            self.session.cache_mut(),
+            None,
+            prompt_tokens,
+            max_hydrate_tokens,
+            capacity_tokens,
+            Some(self.compute_stream),
+        ) {
+            Ok(h) => h,
+            Err(err) => return WorkerAck::PoolErr(err.into()),
+        };
+        let mut lease = hyd.lease;
+        lease.set_in_flight_stream(Some(self.compute_stream));
+        if let Err(err) = apply_and_fence_copy_plan(
+            &mut self.session,
+            self.compute_stream,
+            self.engine.compute_stream_ref(),
+            &hyd.copy_plan,
+        ) {
+            return WorkerAck::PoolErr(WirePoolError::Other(err.to_string()));
+        }
+        let meta = Self::lease_meta(lease_id, &lease);
+        self.leases.insert(lease_id, lease);
+        WorkerAck::Lease {
+            meta,
+            hydrated_tokens: hyd.hydrated_tokens,
+        }
+    }
+
+    fn cmd_grow_lease(&mut self, lease_id: u64, new_capacity_tokens: usize) -> WorkerAck {
+        let Some(lease) = self.leases.get_mut(&lease_id) else {
+            return WorkerAck::PoolErr(WirePoolError::Other(format!(
+                "worker[{}] missing lease {lease_id}",
+                self.rank
+            )));
+        };
+        if let Err(err) =
+            self.pool
+                .ensure_capacity(self.session.cache_mut(), lease, new_capacity_tokens)
+        {
+            return WorkerAck::PoolErr(err.into());
+        }
+        let meta = Self::lease_meta(lease_id, lease);
+        WorkerAck::Lease {
+            meta,
+            hydrated_tokens: 0,
+        }
+    }
+
+    fn cmd_rollback_grow(&mut self, lease_id: u64, target_capacity_pages: usize) -> WorkerAck {
+        let Some(lease) = self.leases.get_mut(&lease_id) else {
+            return WorkerAck::Ok;
+        };
+        match self
+            .pool
+            .shrink_reserved_to(self.session.cache_mut(), lease, target_capacity_pages)
+        {
+            Ok(()) => WorkerAck::Lease {
+                meta: Self::lease_meta(lease_id, lease),
+                hydrated_tokens: 0,
+            },
+            Err(err) => WorkerAck::PoolErr(err.into()),
+        }
+    }
+
+    fn cmd_fork_lease(
+        &mut self,
+        src_id: u64,
+        dst_id: u64,
+        prefix_tokens: usize,
+        new_capacity_tokens: usize,
+    ) -> WorkerAck {
+        let Some(src) = self.leases.get_mut(&src_id) else {
+            return WorkerAck::PoolErr(WirePoolError::Other(format!(
+                "worker[{}] missing src lease {src_id}",
+                self.rank
+            )));
+        };
+        let (mut child, plan) = match self.pool.fork(
+            self.session.cache_mut(),
+            src,
+            prefix_tokens,
+            new_capacity_tokens,
+            Some(self.compute_stream),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => return WorkerAck::PoolErr(err.into()),
+        };
+        child.set_in_flight_stream(Some(self.compute_stream));
+        if let Err(err) = apply_and_fence_copy_plan(
+            &mut self.session,
+            self.compute_stream,
+            self.engine.compute_stream_ref(),
+            &plan,
+        ) {
+            return WorkerAck::PoolErr(WirePoolError::Other(err.to_string()));
+        }
+        let meta = Self::lease_meta(dst_id, &child);
+        self.leases.insert(dst_id, child);
+        WorkerAck::Lease {
+            meta,
+            hydrated_tokens: prefix_tokens,
+        }
+    }
+
+    fn cmd_seal_full_pages(&mut self, lease_id: u64) -> WorkerAck {
+        let Some(lease) = self.leases.get_mut(&lease_id) else {
+            return WorkerAck::Fatal(
+                Diagnostic::caller_api(
+                    "worker.seal_full_pages",
+                    "existing lease_id",
+                    lease_id.to_string(),
+                    "unknown lease_id",
+                )
+                .into(),
+            );
+        };
+        match self
+            .pool
+            .seal_full_pages(self.session.cache_mut(), lease, Some(self.compute_stream))
+        {
+            Ok(n) => WorkerAck::Count(n),
+            Err(err) => WorkerAck::Fatal(map_pool_err(err).into()),
+        }
+    }
+
+    fn cmd_checkpoint_lease(&mut self, lease_id: u64, token_len: usize) -> WorkerAck {
+        let Some(lease) = self.leases.get_mut(&lease_id) else {
+            return WorkerAck::PoolErr(WirePoolError::Other(format!(
+                "worker[{}] missing lease {lease_id}",
+                self.rank
+            )));
+        };
+        if token_len != lease.filled_len() {
+            return WorkerAck::PoolErr(WirePoolError::Other(format!(
+                "checkpoint token_len ({token_len}) != filled_len ({})",
+                lease.filled_len()
+            )));
+        }
+        let (ckpt, ckpt_plan) =
+            match self
+                .pool
+                .checkpoint(self.session.cache_mut(), lease, Some(self.compute_stream))
+            {
+                Ok(pair) => pair,
+                Err(err) => return WorkerAck::PoolErr(err.into()),
+            };
+        if let Err(err) = self
+            .session
+            .apply_copy_plan_async(&ckpt_plan, self.engine.compute_stream_ref())
+        {
+            return WorkerAck::PoolErr(WirePoolError::Other(err.to_string()));
+        }
+        match self.session.record_compute_sync(self.compute_stream) {
+            Ok(sync) => {
+                ckpt.record_read(self.session.cache_mut(), sync);
+                if let Err(err) = self.session.record_copy_plan_reads(&ckpt_plan, sync) {
+                    return WorkerAck::PoolErr(WirePoolError::Other(err.to_string()));
+                }
+            }
+            Err(err) => return WorkerAck::PoolErr(WirePoolError::Other(err.to_string())),
+        }
+        let ack = WorkerAck::Checkpoint {
+            token_len: ckpt.token_len(),
+            full_pages: ckpt.full_pages(),
+            total_pages: ckpt.total_pages(),
+            is_published: ckpt.is_published(),
+            has_slot: ckpt.has_slot(),
+        };
+        drop(ckpt);
+        let _ = self.pool.poll(self.session.cache_mut());
+        ack
+    }
+
+    fn cmd_release_lease(&mut self, lease_id: u64, seal_before_release: bool) -> WorkerAck {
+        let Some(mut lease) = self.leases.remove(&lease_id) else {
+            return WorkerAck::Ok;
+        };
+        if seal_before_release
+            && let Err(err) = self.pool.seal_full_pages(
+                self.session.cache_mut(),
+                &mut lease,
+                Some(self.compute_stream),
+            )
+        {
+            return WorkerAck::Fatal(map_pool_err(err).into());
+        }
+        match self.session.record_compute_sync(self.compute_stream) {
+            Ok(sync) => lease.record_read(self.session.cache_mut(), sync),
+            Err(err) => return WorkerAck::Fatal(err.into()),
+        }
+        drop(lease);
+        if let Err(err) = self.pool.poll(self.session.cache_mut()) {
+            return WorkerAck::Fatal(map_pool_err(err).into());
+        }
+        WorkerAck::Ok
+    }
+
+    fn cmd_execute_step(&mut self, p: StepExecParams<'_>) -> WorkerAck {
+        let program_name = p.program_name;
+        let buffers = p.buffers;
+        let vars = p.vars;
+        let seq_count = p.seq_count;
+        let actual_seq_count = p.actual_seq_count;
+        let total_tokens = p.total_tokens;
+        let query_lens = p.query_lens;
+        let read_sampled_tokens = p.read_sampled_tokens;
+        let t0 = Instant::now();
+        for (buf_name, payload) in buffers {
+            if let Some(&handle) = self.hot.inputs.get(buf_name)
+                && let Err(err) = self.engine.stage_input_handle(handle, payload)
+            {
+                return WorkerAck::Fatal(err.into());
+            }
+        }
+        let Some(&prog) = self.hot.programs.get(program_name) else {
+            return WorkerAck::Fatal(
+                Diagnostic::verify(
+                    format!("worker[{}].programs.{program_name}", self.rank),
+                    "declared Step program",
+                    "missing",
+                    "dispatched program not found on worker rank",
+                )
+                .into(),
+            );
+        };
+        self.hot.staged_vars.clear();
+        for (var_name, &val) in vars {
+            if let Some(&handle) = self.hot.vars.get(var_name) {
+                self.hot.staged_vars.push((handle, val));
+            }
+        }
+        let pending = match self.engine.enqueue_handles(prog, &self.hot.staged_vars) {
+            Ok(p) => p,
+            Err(err) => return WorkerAck::Fatal(err.into()),
+        };
+        if let Err(err) = self.engine.synchronize(pending) {
+            return WorkerAck::Fatal(err.into());
+        }
+        let step_us = t0.elapsed().as_micros() as u64;
+
+        if !self.is_logits_rank {
+            return WorkerAck::StepDone {
+                step_us,
+                logits_f32: None,
+                sampled_tokens: None,
+            };
+        }
+
+        if read_sampled_tokens
+            && let Some((ref name, handle, ref decl, ref progs)) = self.hot.sampled
+            && progs.contains(program_name)
+        {
+            let active_bytes = match eval_worker_buf_bytes(
+                decl,
+                &self.hot.var_names,
+                vars,
+                &mut self.hot.var_vals_buf,
+            ) {
+                Ok(b) => b,
+                Err(diag) => return WorkerAck::Fatal(diag.into()),
+            };
+            self.hot.sampled_raw.resize(active_bytes, 0);
+            if let Err(err) = self
+                .engine
+                .read_output_handle(handle, &mut self.hot.sampled_raw)
+            {
+                return WorkerAck::Fatal(err.into());
+            }
+            let toks = match extract_sampled_tokens_from_raw(
+                name,
+                &self.hot.sampled_raw,
+                seq_count,
+                total_tokens,
+                query_lens,
+            ) {
+                Ok(mut v) => {
+                    v.truncate(actual_seq_count);
+                    v
+                }
+                Err(diag) => return WorkerAck::Fatal(diag.into()),
+            };
+            return WorkerAck::StepDone {
+                step_us,
+                logits_f32: None,
+                sampled_tokens: Some(toks),
+            };
+        }
+
+        let Some((logits_handle, ref logits_decl)) = self.hot.logits else {
+            return WorkerAck::Fatal(
+                Diagnostic::verify(
+                    format!("worker[{}].OutputRole::Logits", self.rank),
+                    "bound logits buffer on logits_rank",
+                    "missing",
+                    "logits_rank worker has no OutputRole::Logits buffer",
+                )
+                .into(),
+            );
+        };
+        let active_bytes = match eval_worker_buf_bytes(
+            logits_decl,
+            &self.hot.var_names,
+            vars,
+            &mut self.hot.var_vals_buf,
+        ) {
+            Ok(b) => b,
+            Err(diag) => return WorkerAck::Fatal(diag.into()),
+        };
+        self.hot.logits_raw.resize(active_bytes, 0);
+        if let Err(err) = self
+            .engine
+            .read_output_handle(logits_handle, &mut self.hot.logits_raw)
+        {
+            return WorkerAck::Fatal(err.into());
+        }
+        if let Err(diag) = bytes_to_f32_into(
+            &self.hot.logits_raw,
+            logits_decl.dtype,
+            &mut self.hot.logits_f32,
+        ) {
+            return WorkerAck::Fatal(diag.into());
+        }
+        let rows = match extract_active_logits_rows(
+            &self.hot.logits_f32,
+            self.vocab_size,
+            seq_count,
+            actual_seq_count,
+            total_tokens,
+            query_lens,
+        ) {
+            Ok(r) => r,
+            Err(diag) => return WorkerAck::Fatal(diag.into()),
+        };
+        WorkerAck::StepDone {
+            step_us,
+            logits_f32: Some(rows),
+            sampled_tokens: None,
+        }
+    }
+
+    fn cmd_pd_connect(&mut self, peer_rank_addr: std::net::SocketAddr) -> WorkerAck {
+        let Some(ref mut pd) = self.pd_runtime else {
+            return WorkerAck::Fatal(
+                Diagnostic::caller_api(
+                    "worker.pd_connect",
+                    "RDMA P/D endpoint enabled on worker",
+                    "disabled",
+                    "cannot connect P/D peer when PdEndpointConfig was not configured",
+                )
+                .into(),
+            );
+        };
+        match pd.connect_to_peer_rank(&mut self.session, peer_rank_addr) {
+            Ok(peer_node_id) => WorkerAck::PdConnected { peer_node_id },
+            Err(diag) => WorkerAck::Fatal(diag.into()),
+        }
+    }
+
+    fn cmd_pd_export_lease(
+        &mut self,
+        lease_id: u64,
+        req_id: u64,
+        peer_node_id: u64,
+        timeout_ms: u64,
+    ) -> WorkerAck {
+        let Some(ref mut pd) = self.pd_runtime else {
+            return WorkerAck::Fatal(
+                Diagnostic::caller_api(
+                    "worker.pd_export",
+                    "RDMA P/D endpoint enabled",
+                    "disabled",
+                    "cannot export P/D lease without PdEndpointConfig",
+                )
+                .into(),
+            );
+        };
+        let Some(lease) = self.leases.get_mut(&lease_id) else {
+            return WorkerAck::Fatal(
+                Diagnostic::caller_api(
+                    "worker.pd_export",
+                    "existing lease_id",
+                    lease_id.to_string(),
+                    "missing lease for P/D export",
+                )
+                .into(),
+            );
+        };
+        let (ckpt, ckpt_plan) =
+            match self
+                .pool
+                .checkpoint(self.session.cache_mut(), lease, Some(self.compute_stream))
+            {
+                Ok(pair) => pair,
+                Err(PoolError::Denied(Denied::Busy {
+                    needed_pages,
+                    needed_slots,
+                    ..
+                })) => {
+                    let _ = prepare_gpu_capacity(&mut self.session, needed_pages, needed_slots);
+                    let _ = self.pool.poll(self.session.cache_mut());
+                    match self.pool.checkpoint(
+                        self.session.cache_mut(),
+                        lease,
+                        Some(self.compute_stream),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => return WorkerAck::Fatal(map_pool_err(err).into()),
+                    }
+                }
+                Err(err) => return WorkerAck::Fatal(map_pool_err(err).into()),
+            };
+        if let Err(err) = self
+            .session
+            .apply_copy_plan_async(&ckpt_plan, self.engine.compute_stream_ref())
+        {
+            return WorkerAck::Fatal(err.into());
+        }
+        match self.session.record_compute_sync(self.compute_stream) {
+            Ok(sync) => {
+                ckpt.record_read(self.session.cache_mut(), sync);
+                if let Err(err) = self.session.record_copy_plan_reads(&ckpt_plan, sync) {
+                    return WorkerAck::Fatal(err.into());
+                }
+            }
+            Err(err) => return WorkerAck::Fatal(err.into()),
+        }
+        match pd.export_checkpoint_sync(
+            &self.pool,
+            &mut self.session,
+            RequestId(req_id),
+            &ckpt,
+            peer_node_id,
+            Duration::from_millis(timeout_ms.max(1000)),
+        ) {
+            Ok(manifest) => WorkerAck::PdExported { manifest },
+            Err(diag) => WorkerAck::Fatal(diag.into()),
+        }
+    }
+
+    fn cmd_pd_import_hydrate(
+        &mut self,
+        lease_id: u64,
+        manifest: &makos_pool::PdRankManifest,
+        prompt_tokens: &[u32],
+        capacity_tokens: usize,
+        timeout_ms: u64,
+    ) -> WorkerAck {
+        let Some(ref mut pd) = self.pd_runtime else {
+            return WorkerAck::Fatal(
+                Diagnostic::caller_api(
+                    "worker.pd_import",
+                    "RDMA P/D endpoint enabled",
+                    "disabled",
+                    "cannot import P/D manifest without PdEndpointConfig",
+                )
+                .into(),
+            );
+        };
+        let hyd = match pd.import_manifest_sync(
+            &self.pool,
+            &mut self.session,
+            PdImportSyncParams {
+                manifest,
+                prompt_tokens,
+                capacity_tokens,
+                stream: Some(self.compute_stream),
+                timeout: Duration::from_millis(timeout_ms.max(1000)),
+            },
+        ) {
+            Ok(h) => h,
+            Err(diag) => return WorkerAck::PoolErr(WirePoolError::Other(diag.to_string())),
+        };
+        let mut lease = hyd.lease;
+        lease.set_in_flight_stream(Some(self.compute_stream));
+        if let Err(err) = apply_and_fence_copy_plan(
+            &mut self.session,
+            self.compute_stream,
+            self.engine.compute_stream_ref(),
+            &hyd.copy_plan,
+        ) {
+            return WorkerAck::PoolErr(WirePoolError::Other(err.to_string()));
+        }
+        let meta = Self::lease_meta(lease_id, &lease);
+        self.leases.insert(lease_id, lease);
+        WorkerAck::Lease {
+            meta,
+            hydrated_tokens: hyd.hydrated_tokens,
+        }
+    }
+
+    fn cmd_pd_revoke_export(&mut self, req_id: u64, timeout_ms: u64) -> WorkerAck {
+        let Some(ref mut pd) = self.pd_runtime else {
+            return WorkerAck::Ok;
+        };
+        match pd.revoke_export_sync(
+            &self.pool,
+            &mut self.session,
+            RequestId(req_id),
+            Duration::from_millis(timeout_ms.max(1000)),
+        ) {
+            Ok(()) => WorkerAck::Ok,
+            Err(diag) => WorkerAck::Fatal(diag.into()),
+        }
+    }
+}
+
+fn connect_graph_bootstraps(
+    graph: &makos_step::StepGraphIr,
+    ranks: &makos_weights::RankAssignment,
+    socket_dir: &Path,
+    timeout: Duration,
+) -> Result<BTreeMap<String, UnixGroupBootstrap>, Diagnostic> {
+    let mut active_groups = BTreeSet::new();
+    for buf in &graph.buffers {
+        match buf.kind {
+            BufferKind::Peer { group, .. } | BufferKind::Multicast { group, .. } => {
+                active_groups.insert(group);
+            }
+            _ => {}
+        }
+    }
+    for op in &graph.ops {
+        for launch in &op.launches {
+            match launch.action {
+                LaunchAction::Collective { group, .. }
+                | LaunchAction::Send { group, .. }
+                | LaunchAction::Recv { group, .. } => {
+                    active_groups.insert(group);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for gid in active_groups {
+        let Some(g_decl) = graph.group(gid) else {
+            continue;
+        };
+        let (local_rank, world_size) = ranks.resolve(&g_decl.name)?;
+        if world_size <= 1 {
+            continue;
+        }
+        let boot = UnixGroupBootstrap::bind_or_connect(
+            socket_dir,
+            &g_decl.name,
+            local_rank,
+            world_size,
+            timeout,
+        )?;
+        out.insert(g_decl.name.clone(), boot);
+    }
+    Ok(out)
+}
+
+fn build_worker_hot_handles(
+    engine: &Engine,
+    projected: &GraphRoleBindings,
+    is_logits_rank: bool,
+) -> Result<WorkerHotHandles, Diagnostic> {
+    let graph = graph_ir(engine.active_graph());
+    let logits = if is_logits_rank {
+        if let Some(name) = projected.outputs.get(&OutputRole::Logits) {
+            let decl = graph
+                .buf_id(name)
+                .and_then(|id| graph.buf(id))
+                .cloned()
+                .ok_or_else(|| {
+                    Diagnostic::verify(
+                        format!("buffers.{name}"),
+                        "declared logits buffer",
+                        "missing",
+                        "projected logits buffer absent from graph",
+                    )
+                })?;
+            let handle = engine.buffer_handle(name)?;
+            Some((handle, decl))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let sampled = if is_logits_rank {
+        projected
+            .outputs
+            .get(&OutputRole::SampledTokens)
+            .and_then(|name| {
+                let bid = graph.buf_id(name)?;
+                let decl = graph.buf(bid)?;
+                if !matches!(decl.kind, BufferKind::Io(Access::Out | Access::InOut))
+                    || !matches!(decl.dtype, DType::U32 | DType::I32)
+                {
+                    return None;
+                }
+                let mut writers = BTreeSet::new();
+                for prog in &graph.programs {
+                    if !matches!(prog.kind, ProgramKind::Step { .. }) {
+                        continue;
+                    }
+                    let writes = prog.calls.iter().any(|c| {
+                        graph.op(c.op).is_some_and(|op| {
+                            op.params.iter().zip(&c.args).any(|(p, a)| {
+                                p.access.is_write()
+                                    && matches!(a, CallArg::Buffer { buf, .. } if *buf == bid)
+                            })
+                        })
+                    });
+                    if writes {
+                        writers.insert(prog.name.clone());
+                    }
+                }
+                if writers.is_empty() {
+                    return None;
+                }
+                let handle = engine.buffer_handle(name).ok()?;
+                Some((name.clone(), handle, decl.clone(), writers))
+            })
+    } else {
+        None
+    };
+
+    let mut programs = BTreeMap::new();
+    for prog in &graph.programs {
+        if matches!(prog.kind, ProgramKind::Step { .. }) {
+            programs.insert(prog.name.clone(), engine.program_handle(&prog.name)?);
+        }
+    }
+    let mut inputs = BTreeMap::new();
+    for decl in &graph.buffers {
+        if matches!(decl.kind, BufferKind::Io(Access::In | Access::InOut)) {
+            inputs.insert(decl.name.clone(), engine.buffer_handle(&decl.name)?);
+        }
+    }
+    let mut vars = BTreeMap::new();
+    let mut var_names = Vec::with_capacity(graph.vars.len());
+    for v in &graph.vars {
+        vars.insert(v.name.clone(), engine.var_handle(&v.name)?);
+        var_names.push(v.name.clone());
+    }
+
+    Ok(WorkerHotHandles {
+        logits,
+        sampled,
+        programs,
+        inputs,
+        vars,
+        var_vals_buf: Vec::with_capacity(var_names.len()),
+        var_names,
+        staged_vars: Vec::with_capacity(graph.vars.len()),
+        logits_raw: Vec::new(),
+        logits_f32: Vec::new(),
+        sampled_raw: Vec::new(),
+    })
+}
+
+fn eval_worker_buf_bytes(
+    decl: &BufferDecl,
+    var_names: &[String],
+    vars: &BTreeMap<String, u64>,
+    scratch: &mut Vec<u64>,
+) -> Result<usize, Diagnostic> {
+    scratch.clear();
+    scratch.reserve(var_names.len());
+    for name in var_names {
+        scratch.push(vars.get(name).copied().unwrap_or(0));
+    }
+    let bytes = decl.eval_bytes(scratch).map_err(|err| {
+        Diagnostic::verify(
+            format!("buffers.{}.shape", decl.name),
+            "evaluatable active byte count",
+            err.to_string(),
+            err.to_string(),
+        )
+    })?;
+    Ok(bytes as usize)
+}
+
+fn extract_active_logits_rows(
+    all_logits: &[f32],
+    vocab_size: usize,
+    seq_count: usize,
+    actual_seq_count: usize,
+    total_tokens: usize,
+    query_lens: &[u32],
+) -> Result<Vec<f32>, Diagnostic> {
+    if vocab_size == 0 || !all_logits.len().is_multiple_of(vocab_size) {
+        return Err(Diagnostic::verify(
+            "OutputRole::Logits",
+            format!("multiple of vocab_size ({vocab_size})"),
+            all_logits.len().to_string(),
+            "logits element count is not divisible by vocab_size",
+        ));
+    }
+    let rows = all_logits.len() / vocab_size;
+    let mut out = Vec::with_capacity(actual_seq_count.saturating_mul(vocab_size));
+    if rows == seq_count {
+        let elems = actual_seq_count.saturating_mul(vocab_size);
+        out.extend_from_slice(&all_logits[..elems.min(all_logits.len())]);
+        Ok(out)
+    } else if rows == total_tokens {
+        let mut cursor = 0usize;
+        for &ql in query_lens.iter().take(actual_seq_count) {
+            let q = ql as usize;
+            let last = cursor.saturating_add(q).saturating_sub(1);
+            let start = last.saturating_mul(vocab_size);
+            let end = start.saturating_add(vocab_size);
+            let slice = all_logits.get(start..end).ok_or_else(|| {
+                Diagnostic::caller_api(
+                    "OutputRole::Logits",
+                    format!("row {last} in 0..{rows}"),
+                    rows.to_string(),
+                    "logits output shorter than query_lens sum",
+                )
+            })?;
+            out.extend_from_slice(slice);
+            cursor = cursor.saturating_add(q);
+        }
+        Ok(out)
+    } else {
+        Err(Diagnostic::verify(
+            "OutputRole::Logits",
+            format!("{seq_count} or {total_tokens} rows"),
+            rows.to_string(),
+            "unexpected row count in logits buffer",
+        ))
+    }
+}

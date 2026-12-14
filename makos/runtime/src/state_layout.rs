@@ -7,7 +7,10 @@ use std::path::Path;
 
 use makos_contract::{StepBatch, pack_page_tables};
 use makos_cuda::CacheSessionConfig;
-use makos_pool::{KeyNamespace, Lease, Pool, PoolConfig, StateSpec, layout_fingerprint};
+use makos_pool::{
+    DistributedKeyContext, KeyNamespace, Lease, Pool, PoolConfig, StateSpec, layout_fingerprint,
+    layout_fingerprint_with_sharding,
+};
 use makos_step::Diagnostic;
 
 use crate::runner::map_pool_err;
@@ -90,6 +93,25 @@ impl StateRuntimeLayout {
         let pool_cfg = PoolConfig::from_specs(&self.specs, kv_pool_pages, per_seq_slots)
             .map_err(map_pool_err)?;
         let fp = layout_fingerprint(&self.specs, layout_tag).map_err(map_pool_err)?;
+        let ns = KeyNamespace::new(tenant_id, fp).map_err(map_pool_err)?;
+        let pool = Pool::new(pool_cfg, ns.clone()).map_err(map_pool_err)?;
+        Ok((pool, ns))
+    }
+
+    /// Constructs a validated pure-CPU [`Pool`] and [`KeyNamespace`] folded with distributed
+    /// topology, rank assignment, and per-state sharding identity.
+    pub(crate) fn build_pool_distributed(
+        &self,
+        kv_pool_pages: u32,
+        per_seq_slots: u32,
+        layout_tag: &str,
+        tenant_id: &str,
+        distributed: &DistributedKeyContext,
+    ) -> Result<(Pool, KeyNamespace), Diagnostic> {
+        let pool_cfg = PoolConfig::from_specs(&self.specs, kv_pool_pages, per_seq_slots)
+            .map_err(map_pool_err)?;
+        let fp = layout_fingerprint_with_sharding(&self.specs, layout_tag, distributed)
+            .map_err(map_pool_err)?;
         let ns = KeyNamespace::new(tenant_id, fp).map_err(map_pool_err)?;
         let pool = Pool::new(pool_cfg, ns.clone()).map_err(map_pool_err)?;
         Ok((pool, ns))

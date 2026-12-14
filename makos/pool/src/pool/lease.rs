@@ -4,6 +4,13 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_LEASE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn alloc_lease_id() -> u64 {
+    NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 use vericache::{
     BlockRef, BlockState, EventFence, MutBlock, ObjectKey, StreamId, SyncToken, VeriCache,
@@ -199,7 +206,7 @@ impl Drop for PageNode {
 #[must_use]
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
-    pub(super) pool_id: u64,
+    pub(crate) pool_id: u64,
     pub(super) tokens_per_page: u32,
     pub(super) token_len: usize,
     pub(super) chain: Option<Arc<PageNode>>,
@@ -285,6 +292,7 @@ impl Checkpoint {
 /// [`super::Pool::abort`], or [`super::Pool::retire`]).
 #[must_use]
 pub struct Lease {
+    pub(super) lease_id: u64,
     pub(super) pool_id: u64,
     pub(super) tokens_per_page: u32,
     pub(super) unpaged: bool,
@@ -312,6 +320,11 @@ impl fmt::Debug for Lease {
 }
 
 impl Lease {
+    /// Monotonic process-unique identifier for this active lease instance.
+    pub fn lease_id(&self) -> u64 {
+        self.lease_id
+    }
+
     /// Logical token count already populated in this sequence.
     pub fn filled_len(&self) -> usize {
         self.filled_len

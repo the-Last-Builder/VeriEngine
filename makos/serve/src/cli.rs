@@ -262,6 +262,9 @@ pub fn run_serve_cli_with_scheduler<F: SchedulerFactory>(
     defaults: &ServeCliDefaults,
     scheduler_factory: F,
 ) -> i32 {
+    if let Some(code) = makos_runtime::try_run_worker_from_env() {
+        return code;
+    }
     let serve_cfg = args.to_serve_config(defaults);
     let gpu_cfg = args.to_gpu_scheduler_config();
     let model_id = serve_cfg.model_id.clone();

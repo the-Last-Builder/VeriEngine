@@ -22,6 +22,7 @@
 //! byte specifications) strictly on the host without touching CUDA or wall-clock time.
 
 pub mod keys;
+pub mod pd;
 pub mod pool;
 pub mod sim_cache;
 pub mod spec;
@@ -30,6 +31,12 @@ pub use keys::{
     DistributedKeyContext, KeyNamespace, MediaModality, MediaSpan, PrefixHasher,
     VERICACHE_FRAME_ALIGN, align_frame_size, layout_fingerprint, layout_fingerprint_with_sharding,
     prefix_hash, probe_local, recommended_frame_size, recommended_per_seq_frame_size,
+};
+pub use pd::{
+    PdBlockGrant, PdExportJob, PdExportStep, PdExportTicket, PdImportJob, PdImportStep,
+    PdPeerHandshakeFrame, PdRankManifest, begin_pd_export, begin_pd_import, cancel_pd_import,
+    connect_pd_peer_qp, discard_inbound_grants, has_pending_pd_revokes, poll_pd_export,
+    poll_pd_import, register_pd_peer_channel, revoke_pd_export,
 };
 pub use pool::{
     Checkpoint, CopyPlan, Denied, HydrateResult, Lease, NULL_SLOT_ID, PageNode, Pool, PoolConfig,

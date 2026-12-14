@@ -190,6 +190,8 @@ pub mod sim {
         pub fn submit(&mut self, req: QueuedRequest) -> Result<AbortFlag, LedgerError>;
         /// Executes one logical step and returns the coalesced [`StepOutputs`].
         pub fn step(&mut self) -> Option<StepOutputs>;
+        /// Polls backend queues and out-of-band control channels while no requests are live.
+        pub fn poll_idle(&mut self) -> Result<(), FatalEngineError>;
         /// Forces a fatal settlement of all live ledger requests plus any `extra_ids` drained
         /// from an intake channel after closing submission.
         pub fn force_fatal(&mut self, err: FatalEngineError, extra_ids: &[RequestId]) -> StepOutputs;

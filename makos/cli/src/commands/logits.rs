@@ -6,21 +6,22 @@ use std::time::Instant;
 
 use makos_contract::ModelPackage;
 use makos_opt::{BaselineTier, ProfileKind, ResolvedProfile};
-use makos_runtime::{GpuModelRunner, ModelRuntimeBundle};
+use makos_runtime::{ClusterRunner, ModelRuntimeBundle, load_gpu_model_runner_on_device};
 use makos_step::{Diagnostic, VerifiedStepGraph};
 use makos_verify::{
-    BatchInvariantConfig, CommandReport, CorpusTier, FactLine, LogitsEvalConfig, RecordConfig,
-    RecordSampling, Verdict, evaluate_batch_invariant, evaluate_logits, load_corpus_with_extra,
-    logits_eval_command_report, read_logits_baseline, record_baseline, write_logits_baseline,
+    BatchInvariantConfig, CommandReport, CorpusTier, FactLine, LogitsEvalConfig, LogitsRunner,
+    RecordConfig, RecordSampling, Verdict, evaluate_batch_invariant, evaluate_logits,
+    load_corpus_with_extra, logits_eval_command_report, read_logits_baseline, record_baseline,
+    write_logits_baseline,
 };
 
 use crate::ModelTokenizer;
-use crate::logits_runner::GpuLogitsRunner;
+use crate::logits_runner::{ClusterLogitsRunner, GpuLogitsRunner};
 
 use super::resolve::{
     corpus_tier_to_baseline_tier, profile_fact_line, resolve_command_graph, resolve_target_graph,
 };
-use super::{LogitsCheckArgs, LogitsRecordArgs};
+use super::{LogitsCheckArgs, LogitsRecordArgs, effective_single_device, resolve_cli_topology};
 
 pub(super) struct ResolvedRecordPlan {
     tier: CorpusTier,
@@ -87,9 +88,12 @@ pub(super) fn exec_logits_record(
     tokenizer: &dyn ModelTokenizer,
     args: &LogitsRecordArgs,
     eager: bool,
+    devices: &[i32],
+    groups: &[String],
     start: Instant,
 ) -> Result<CommandReport, Diagnostic> {
     let plan = resolve_record_plan(bundle.package.as_ref(), args)?;
+    let effective_topo = resolve_cli_topology(bundle, plan.verified.graph(), devices, groups)?;
     let extra_refs: Vec<&Path> = args.extra_corpus.iter().map(PathBuf::as_path).collect();
     let base_tier = if plan.tier == CorpusTier::Custom {
         None
@@ -110,28 +114,35 @@ pub(super) fn exec_logits_record(
         plan.out_path.display()
     );
 
-    let load_t0 = Instant::now();
-    let mut side = GpuModelRunner::load(bundle, Some(plan.verified), eager)?;
-    let load_ms = load_t0.elapsed().as_millis() as u64;
-
-    let rec_t0 = Instant::now();
-    let mut logits_runner = GpuLogitsRunner::new(&mut side);
-    let outcome = record_baseline(
-        &mut logits_runner,
-        &corpus,
-        &prompts,
-        &RecordConfig {
-            top_k: args.top_k,
-            sampling: RecordSampling {
-                temperature: args.temperature,
-                seed: args.seed,
-                record_batch_size: args.batch_size,
-                noise_batch_size: args.noise_batch_size,
-            },
-            max_output_tokens_override: args.max_tokens,
+    let rec_cfg = RecordConfig {
+        top_k: args.top_k,
+        sampling: RecordSampling {
+            temperature: args.temperature,
+            seed: args.seed,
+            record_batch_size: args.batch_size,
+            noise_batch_size: args.noise_batch_size,
         },
-    )?;
-    let rec_ms = rec_t0.elapsed().as_millis() as u64;
+        max_output_tokens_override: args.max_tokens,
+    };
+    let (load_ms, rec_ms, outcome) = if let Some(topo) = effective_topo {
+        let load_t0 = Instant::now();
+        let mut cluster =
+            ClusterRunner::load_with_topology(bundle, Some(topo), Some(plan.verified), eager)?;
+        let load_ms = load_t0.elapsed().as_millis() as u64;
+        let rec_t0 = Instant::now();
+        let mut logits_runner = ClusterLogitsRunner::new(&mut cluster);
+        let outcome = record_baseline(&mut logits_runner, &corpus, &prompts, &rec_cfg)?;
+        (load_ms, rec_t0.elapsed().as_millis() as u64, outcome)
+    } else {
+        let load_t0 = Instant::now();
+        let device = effective_single_device(bundle, devices);
+        let mut side = load_gpu_model_runner_on_device(bundle, Some(plan.verified), eager, device)?;
+        let load_ms = load_t0.elapsed().as_millis() as u64;
+        let rec_t0 = Instant::now();
+        let mut logits_runner = GpuLogitsRunner::new(&mut side);
+        let outcome = record_baseline(&mut logits_runner, &corpus, &prompts, &rec_cfg)?;
+        (load_ms, rec_t0.elapsed().as_millis() as u64, outcome)
+    };
 
     let io_t0 = Instant::now();
     let file_sha = write_logits_baseline(&plan.out_path, &outcome.baseline)?;
@@ -279,9 +290,12 @@ pub(super) fn exec_logits_check(
     bundle: &ModelRuntimeBundle,
     args: &LogitsCheckArgs,
     eager: bool,
+    devices: &[i32],
+    groups: &[String],
     start: Instant,
 ) -> Result<CommandReport, Diagnostic> {
     let plan = resolve_check_plan(bundle.package.as_ref(), args)?;
+    let effective_topo = resolve_cli_topology(bundle, plan.verified.graph(), devices, groups)?;
     let (baseline, baseline_sha) =
         read_logits_baseline(&plan.baseline_path, plan.baseline_sha256.as_deref())?;
 
@@ -291,16 +305,31 @@ pub(super) fn exec_logits_check(
         baseline.rows.len()
     );
 
-    let mut side = GpuModelRunner::load(bundle, Some(plan.verified), eager)?;
-    let mut logits_runner = GpuLogitsRunner::new(&mut side);
-    let eval_report = evaluate_logits(
-        &mut logits_runner,
-        &baseline,
-        &LogitsEvalConfig {
-            batch_size: args.batch_size,
-            kl_budget: plan.effective_kl,
-        },
-    )?;
+    let eval_cfg = LogitsEvalConfig {
+        batch_size: args.batch_size,
+        kl_budget: plan.effective_kl,
+    };
+    let (eval_report, bi_rep_opt) = if let Some(topo) = effective_topo {
+        let mut cluster =
+            ClusterRunner::load_with_topology(bundle, Some(topo), Some(plan.verified), eager)?;
+        let mut logits_runner = ClusterLogitsRunner::new(&mut cluster);
+        run_logits_check_with_runner(
+            &mut logits_runner,
+            &baseline,
+            &eval_cfg,
+            plan.effective_batch_invariant,
+        )?
+    } else {
+        let device = effective_single_device(bundle, devices);
+        let mut side = load_gpu_model_runner_on_device(bundle, Some(plan.verified), eager, device)?;
+        let mut logits_runner = GpuLogitsRunner::new(&mut side);
+        run_logits_check_with_runner(
+            &mut logits_runner,
+            &baseline,
+            &eval_cfg,
+            plan.effective_batch_invariant,
+        )?
+    };
 
     let mut cmd_rep = logits_eval_command_report(eval_report, None);
     cmd_rep.facts.insert(
@@ -318,13 +347,7 @@ pub(super) fn exec_logits_check(
         cmd_rep.facts.insert(0, pfact);
     }
 
-    if plan.effective_batch_invariant {
-        let prompt_refs: Vec<&[u32]> = baseline.rows.iter().map(|r| r.prompt.as_slice()).collect();
-        let bi_rep = evaluate_batch_invariant(
-            &mut logits_runner,
-            &prompt_refs,
-            &BatchInvariantConfig::default(),
-        )?;
+    if let Some(bi_rep) = bi_rep_opt {
         cmd_rep.facts.push(
             FactLine::new("batch_invariant", None)
                 .field("verdict", bi_rep.verdict)
@@ -366,4 +389,30 @@ pub(super) fn exec_logits_check(
 
     cmd_rep.total_duration_ms = Some(start.elapsed().as_millis() as u64);
     Ok(cmd_rep)
+}
+
+fn run_logits_check_with_runner<R: LogitsRunner>(
+    logits_runner: &mut R,
+    baseline: &makos_verify::LogitsBaseline,
+    eval_cfg: &LogitsEvalConfig,
+    check_batch_invariant: bool,
+) -> Result<
+    (
+        makos_verify::LogitsEvalReport,
+        Option<makos_verify::BatchInvariantReport>,
+    ),
+    Diagnostic,
+> {
+    let eval_report = evaluate_logits(logits_runner, baseline, eval_cfg)?;
+    let bi_rep = if check_batch_invariant {
+        let prompt_refs: Vec<&[u32]> = baseline.rows.iter().map(|r| r.prompt.as_slice()).collect();
+        Some(evaluate_batch_invariant(
+            logits_runner,
+            &prompt_refs,
+            &BatchInvariantConfig::default(),
+        )?)
+    } else {
+        None
+    };
+    Ok((eval_report, bi_rep))
 }

@@ -7,32 +7,38 @@
 //! [`RequestTraceSink`] recording so any generic [`makos_contract::SchedulerFactory`] executes
 //! identically on live GPUs and in pure-CPU simulation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use makos_contract::{
     AnonymizedRequestEvent, BackendInfo, BackendPoolStats, BaselineParams,
     BaselineSchedulerFactory, ErrorCategory, ExecutionBackend, FatalEngineError, History, PageTier,
-    PrefixProbe, RequestTraceSink, SchedulerFactory, SchedulerHandle, StepExecOutput, StepItem,
-    StepTraceSink, TokenOutput, sample_from_logits_with_params, spawn_scheduler_with,
-    state_specs_from_graph,
+    PrefixProbe, RequestId, RequestTraceSink, Scheduler, SchedulerFactory, SchedulerHandle,
+    SchedulerLoop, StepExecOutput, StepItem, StepTraceSink, TokenOutput,
+    sample_from_logits_with_params, spawn_scheduler_with, state_specs_from_graph,
 };
-use makos_cuda::CacheSession;
+use makos_cuda::{CacheSession, pin_current_process_to_device_numa};
 use makos_pool::{
-    Checkpoint, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, StateSpec, StreamId, TierKind,
+    Checkpoint, Denied, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, StateSpec, StreamId,
+    TierKind,
 };
 use makos_step::{Diagnostic, VerifiedStepGraph};
 
 use crate::ModelRuntimeBundle;
-use crate::cache_ops::{ensure_nvme_staging_slot, prepare_gpu_capacity};
+use crate::cache_ops::{apply_and_fence_copy_plan, ensure_nvme_staging_slot, prepare_gpu_capacity};
+use crate::pd::{
+    PdBackendCmd, PdCmdRx, PdController, PdDiscoveryServer, PdEndpointConfig, PdHandoffToken,
+    PdImportSyncParams, PdRankRuntime, query_peer_rank_addrs,
+};
 use crate::runner::{GpuModelRunner, ShapeBucketingConfig};
 use crate::state_layout::StateRuntimeLayout;
 
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
 const FAST_STAT_GRACE_WINDOW: Duration = Duration::from_millis(100);
+const SINGLE_GPU_PD_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Configuration for [`spawn_gpu_scheduler`] and [`spawn_gpu_scheduler_with`].
 #[derive(Clone, Debug)]
@@ -62,6 +68,10 @@ pub struct GpuSchedulerConfig {
     /// Optional sorted CUDA Graph shape buckets for pure single-token autoregressive steps
     /// (e.g., `vec![1, 2, 4, 8, 16]`; empty disables padding).
     pub single_token_batch_buckets: Vec<usize>,
+    /// Optional RDMA disaggregated P/D endpoint configuration enabling single-channel state handoff.
+    pub pd_endpoint: Option<PdEndpointConfig>,
+    /// Optional thread-safe controller bound to the live backend when `pd_endpoint` is enabled.
+    pub pd_controller: Option<PdController>,
 }
 
 impl Default for GpuSchedulerConfig {
@@ -78,7 +88,20 @@ impl Default for GpuSchedulerConfig {
             vericache_tenant_id: "default".to_owned(),
             policy_params_path: None,
             single_token_batch_buckets: Vec::new(),
+            pd_endpoint: None,
+            pd_controller: None,
         }
+    }
+}
+
+impl GpuSchedulerConfig {
+    /// Enables single-channel RDMA disaggregated P/D handoff and binds `controller` to this
+    /// scheduler's backend upon startup.
+    #[must_use]
+    pub fn with_pd(mut self, endpoint: PdEndpointConfig, controller: PdController) -> Self {
+        self.pd_endpoint = Some(endpoint);
+        self.pd_controller = Some(controller);
+        self
     }
 }
 
@@ -115,7 +138,7 @@ impl FileStatKey {
     }
 }
 
-struct ParamsHotReloader {
+pub(crate) struct ParamsHotReloader {
     path: PathBuf,
     initial_raw: Option<String>,
     last_stat: Option<FileStatKey>,
@@ -124,7 +147,7 @@ struct ParamsHotReloader {
 }
 
 impl ParamsHotReloader {
-    fn open(path: PathBuf) -> Result<Self, Diagnostic> {
+    pub(crate) fn open(path: PathBuf) -> Result<Self, Diagnostic> {
         let raw = fs::read_to_string(&path).map_err(|err| {
             Diagnostic::caller_api(
                 path.display().to_string(),
@@ -146,7 +169,7 @@ impl ParamsHotReloader {
     /// Delivers the initial `params.toml` text on first poll, and subsequently returns updated
     /// raw TOML text whenever on-disk contents change (deduplicating identical contents so
     /// invalid edits are attempted once without per-step spam).
-    fn poll_raw(&mut self) -> Option<String> {
+    pub(crate) fn poll_raw(&mut self) -> Option<String> {
         if let Some(init) = self.initial_raw.take() {
             return Some(init);
         }
@@ -185,6 +208,13 @@ pub struct GpuBackend<'s, 'b> {
     compute_stream: StreamId,
     trace_sink: Option<Box<dyn StepTraceSink>>,
     step_counter: u64,
+    pd_runtime: Option<PdRankRuntime>,
+    _pd_discovery: Option<PdDiscoveryServer>,
+    pd_controller: Option<PdController>,
+    pd_cmd_rx: Option<PdCmdRx>,
+    pd_node_id: Option<u64>,
+    lease_tokens: BTreeMap<u64, Vec<u32>>,
+    lease_export_ctx: BTreeMap<u64, (RequestId, u64, Option<TokenOutput>)>,
 }
 
 impl GpuBackend<'_, '_> {
@@ -195,11 +225,82 @@ impl GpuBackend<'_, '_> {
             eprintln!("[makos] warning: failed to finalize step trace: {err}");
         }
     }
+
+    fn drain_pd_activity(&mut self) -> Result<(), FatalEngineError> {
+        if let Some(ref mut pd_rt) = self.pd_runtime {
+            pd_rt
+                .poll_inbound(&mut self.session)
+                .map_err(|d| FatalEngineError::new(d.category, d.to_string()))?;
+        }
+        let Some(ref rx) = self.pd_cmd_rx else {
+            return Ok(());
+        };
+        let mut pending = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            pending.push(cmd);
+        }
+        for cmd in pending {
+            match cmd {
+                PdBackendCmd::ConnectPeer { peer_addr, reply } => {
+                    let res = (|| {
+                        let (remote_node_id, rank_addrs) = query_peer_rank_addrs(peer_addr)?;
+                        if rank_addrs.len() != 1 {
+                            return Err(Diagnostic::caller_api(
+                                "GpuBackend::connect_pd_peer",
+                                "1 peer rank matching single-GPU node",
+                                rank_addrs.len().to_string(),
+                                "single-GPU P/D endpoint requires a 1-rank peer",
+                            ));
+                        }
+                        let pd_rt = self.pd_runtime.as_mut().ok_or_else(|| {
+                            Diagnostic::caller_api(
+                                "GpuBackend::connect_pd_peer",
+                                "initialized PdRankRuntime",
+                                "None",
+                                "P/D endpoint is not enabled on this backend",
+                            )
+                        })?;
+                        let confirmed =
+                            pd_rt.connect_to_peer_rank(&mut self.session, rank_addrs[0])?;
+                        if confirmed != remote_node_id {
+                            return Err(Diagnostic::cuda_driver(
+                                "GpuBackend::connect_pd_peer",
+                                format!("peer node_id {remote_node_id}"),
+                                confirmed.to_string(),
+                                "peer node_id mismatch during single-GPU QP handshake",
+                            ));
+                        }
+                        Ok(remote_node_id)
+                    })();
+                    let _ = reply.send(res);
+                }
+                PdBackendCmd::RevokeExport { req_id, reply } => {
+                    let res = if let Some(ref mut pd_rt) = self.pd_runtime {
+                        pd_rt.revoke_export_sync(
+                            &self.pool,
+                            &mut self.session,
+                            req_id,
+                            SINGLE_GPU_PD_TIMEOUT,
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(res);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for GpuBackend<'_, '_> {
     fn drop(&mut self) {
+        if let Some(ref pd) = self.pd_controller {
+            pd.detach_backend();
+        }
         self.pad_lease = None;
+        self.pd_runtime = None;
+        let _ = self.pool.poll(self.session.cache_mut());
         let _ = self.session.poll();
         self.finish_traces();
     }
@@ -245,6 +346,17 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
     }
 
     fn probe_prefix(&self, prompt_tokens: &[u32], max_tokens: usize) -> PrefixProbe {
+        if let Some(ref pd) = self.pd_controller
+            && let Some(pd_tokens) = pd.peek_import_for_prefix(prompt_tokens, max_tokens)
+        {
+            let tpp = self.info.primary_tpp.unwrap_or(1).max(1);
+            let pages = pd_tokens.div_ceil(tpp);
+            return PrefixProbe {
+                hit_pages: pages,
+                hit_tokens: pd_tokens,
+                page_tiers: vec![PageTier::HotGpu; pages],
+            };
+        }
         if !self.info.cache_enabled {
             return PrefixProbe::default();
         }
@@ -282,10 +394,11 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
     }
 
     fn poll_cache(&mut self) -> Result<(), FatalEngineError> {
+        self.drain_pd_activity()?;
         let _ = self
-            .session
-            .poll()
-            .map_err(|err| fatal_cuda(format!("session.poll failed: {err}")))?;
+            .pool
+            .poll(self.session.cache_mut())
+            .map_err(|err| fatal_cuda(format!("pool.poll failed: {err}")))?;
         Ok(())
     }
 
@@ -337,6 +450,7 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
     }
 
     fn lease_cold(&mut self, capacity_tokens: usize) -> Result<Lease, PoolError> {
+        let _ = self.drain_pd_activity();
         let (mut lease, plan) = self.pool.lease(self.session.cache_mut(), capacity_tokens)?;
         lease.set_in_flight_stream(Some(self.compute_stream));
         self.session
@@ -344,6 +458,7 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             .map_err(|err| PoolError::CacheBridge {
                 detail: err.to_string(),
             })?;
+        self.lease_tokens.insert(lease.lease_id(), Vec::new());
         Ok(lease)
     }
 
@@ -353,6 +468,56 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         max_hydrate_tokens: usize,
         capacity_tokens: usize,
     ) -> Result<(Lease, usize), PoolError> {
+        let _ = self.drain_pd_activity();
+        if let Some(ref pd) = self.pd_controller
+            && let Some(token) = pd.take_import_for_prefix(prompt_tokens, max_hydrate_tokens)
+        {
+            if token.rank_manifests.len() != 1 {
+                return Err(PoolError::CacheBridge {
+                    detail: format!(
+                        "single-GPU P/D import expected 1 rank manifest, got {}",
+                        token.rank_manifests.len()
+                    ),
+                });
+            }
+            let pd_rt = self
+                .pd_runtime
+                .as_mut()
+                .ok_or_else(|| PoolError::CacheBridge {
+                    detail: "PdRankRuntime missing during single-GPU P/D import".to_owned(),
+                })?;
+            let hyd = pd_rt
+                .import_manifest_sync(
+                    &self.pool,
+                    &mut self.session,
+                    PdImportSyncParams {
+                        manifest: &token.rank_manifests[0],
+                        prompt_tokens,
+                        capacity_tokens,
+                        stream: Some(self.compute_stream),
+                        timeout: SINGLE_GPU_PD_TIMEOUT,
+                    },
+                )
+                .map_err(|d| PoolError::CacheBridge {
+                    detail: d.to_string(),
+                })?;
+            let mut lease = hyd.lease;
+            lease.set_in_flight_stream(Some(self.compute_stream));
+            apply_and_fence_copy_plan(
+                &mut self.session,
+                self.compute_stream,
+                self.side.engine.compute_stream_ref(),
+                &hyd.copy_plan,
+            )
+            .map_err(|err| PoolError::CacheBridge {
+                detail: err.to_string(),
+            })?;
+            self.lease_tokens.insert(
+                lease.lease_id(),
+                prompt_tokens[..hyd.hydrated_tokens].to_vec(),
+            );
+            return Ok((lease, hyd.hydrated_tokens));
+        }
         ensure_nvme_staging_slot(&mut self.session, PAGED_ARENA).map_err(|err| {
             PoolError::CacheBridge {
                 detail: err.to_string(),
@@ -375,24 +540,19 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         )?;
         let mut lease = hyd.lease;
         lease.set_in_flight_stream(Some(self.compute_stream));
-        self.session
-            .apply_copy_plan_async(&hyd.copy_plan, self.side.engine.compute_stream_ref())
-            .map_err(|err| PoolError::CacheBridge {
-                detail: err.to_string(),
-            })?;
-        if !hyd.copy_plan.pinned_sources.is_empty() {
-            let copy_sync = self
-                .session
-                .record_compute_sync(self.compute_stream)
-                .map_err(|err| PoolError::CacheBridge {
-                    detail: err.to_string(),
-                })?;
-            self.session
-                .record_copy_plan_reads(&hyd.copy_plan, copy_sync)
-                .map_err(|err| PoolError::CacheBridge {
-                    detail: err.to_string(),
-                })?;
-        }
+        apply_and_fence_copy_plan(
+            &mut self.session,
+            self.compute_stream,
+            self.side.engine.compute_stream_ref(),
+            &hyd.copy_plan,
+        )
+        .map_err(|err| PoolError::CacheBridge {
+            detail: err.to_string(),
+        })?;
+        self.lease_tokens.insert(
+            lease.lease_id(),
+            prompt_tokens[..hyd.hydrated_tokens].to_vec(),
+        );
         Ok((lease, hyd.hydrated_tokens))
     }
 
@@ -419,23 +579,18 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             Some(self.compute_stream),
         )?;
         child.set_in_flight_stream(Some(self.compute_stream));
-        self.session
-            .apply_copy_plan_async(&plan, self.side.engine.compute_stream_ref())
-            .map_err(|err| PoolError::CacheBridge {
-                detail: err.to_string(),
-            })?;
-        if !plan.pinned_sources.is_empty() {
-            let copy_sync = self
-                .session
-                .record_compute_sync(self.compute_stream)
-                .map_err(|err| PoolError::CacheBridge {
-                    detail: err.to_string(),
-                })?;
-            self.session
-                .record_copy_plan_reads(&plan, copy_sync)
-                .map_err(|err| PoolError::CacheBridge {
-                    detail: err.to_string(),
-                })?;
+        apply_and_fence_copy_plan(
+            &mut self.session,
+            self.compute_stream,
+            self.side.engine.compute_stream_ref(),
+            &plan,
+        )
+        .map_err(|err| PoolError::CacheBridge {
+            detail: err.to_string(),
+        })?;
+        if let Some(parent_toks) = self.lease_tokens.get(&src.lease_id()) {
+            let prefix = parent_toks[..prefix_tokens.min(parent_toks.len())].to_vec();
+            self.lease_tokens.insert(child.lease_id(), prefix);
         }
         Ok(child)
     }
@@ -487,6 +642,68 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         mut lease: Lease,
         seal_before_release: bool,
     ) -> Result<(), FatalEngineError> {
+        let lid = lease.lease_id();
+        let captured_tokens = self.lease_tokens.remove(&lid).unwrap_or_default();
+        if let Some((req_id, peer_node_id, Some(first_token))) = self.lease_export_ctx.remove(&lid)
+            && let (Some(pd_ctrl), Some(source_node_id)) =
+                (self.pd_controller.as_ref(), self.pd_node_id)
+            && self.pd_runtime.is_some()
+        {
+            let ckpt_pair = match self.pool.checkpoint(
+                self.session.cache_mut(),
+                &mut lease,
+                Some(self.compute_stream),
+            ) {
+                Ok(pair) => pair,
+                Err(PoolError::Denied(Denied::Busy {
+                    needed_pages,
+                    needed_slots,
+                    ..
+                })) => {
+                    let _ = prepare_gpu_capacity(&mut self.session, needed_pages, needed_slots);
+                    let _ = self.pool.poll(self.session.cache_mut());
+                    self.pool
+                        .checkpoint(
+                            self.session.cache_mut(),
+                            &mut lease,
+                            Some(self.compute_stream),
+                        )
+                        .map_err(|err| fatal_cuda(format!("P/D export checkpoint failed: {err}")))?
+                }
+                Err(err) => {
+                    return Err(fatal_cuda(format!("P/D export checkpoint failed: {err}")));
+                }
+            };
+            let (ckpt, ckpt_plan) = ckpt_pair;
+            self.session
+                .apply_copy_plan_async(&ckpt_plan, self.side.engine.compute_stream_ref())
+                .map_err(|err| fatal_cuda(err.to_string()))?;
+            let snap_sync = self
+                .session
+                .record_compute_sync(self.compute_stream)
+                .map_err(|err| fatal_cuda(err.to_string()))?;
+            ckpt.record_read(self.session.cache_mut(), snap_sync);
+            self.session
+                .record_copy_plan_reads(&ckpt_plan, snap_sync)
+                .map_err(|err| fatal_cuda(err.to_string()))?;
+            let manifest = if let Some(ref mut pd_rt) = self.pd_runtime {
+                pd_rt
+                    .export_checkpoint_sync(
+                        &self.pool,
+                        &mut self.session,
+                        req_id,
+                        &ckpt,
+                        peer_node_id,
+                        SINGLE_GPU_PD_TIMEOUT,
+                    )
+                    .map_err(|d| FatalEngineError::new(d.category, d.to_string()))?
+            } else {
+                return Err(fatal_cuda("missing PdRankRuntime during export".to_owned()));
+            };
+            let token =
+                PdHandoffToken::new(source_node_id, captured_tokens, first_token, vec![manifest]);
+            pd_ctrl.store_completed_export(req_id, token);
+        }
         if seal_before_release {
             let _ = self
                 .pool
@@ -504,9 +721,9 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         lease.record_read(self.session.cache_mut(), read_sync);
         drop(lease);
         let _ = self
-            .session
-            .poll()
-            .map_err(|err| fatal_cuda(format!("session.poll failed on release: {err}")))?;
+            .pool
+            .poll(self.session.cache_mut())
+            .map_err(|err| fatal_cuda(format!("pool.poll failed on release: {err}")))?;
         Ok(())
     }
 
@@ -514,10 +731,25 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         &mut self,
         items: &[StepItem<'_, Lease>],
     ) -> Result<StepExecOutput, FatalEngineError> {
+        self.drain_pd_activity()?;
         self.step_counter = self.step_counter.saturating_add(1);
         let mut lease_refs: Vec<&Lease> = Vec::with_capacity(items.len());
         let mut chunks: Vec<(&[u32], usize)> = Vec::with_capacity(items.len());
         for item in items {
+            let lid = item.lease.lease_id();
+            if self.pd_controller.is_some() {
+                let toks = self.lease_tokens.entry(lid).or_default();
+                if toks.len() == item.start_pos {
+                    toks.extend_from_slice(item.chunk_tokens);
+                }
+                if let Some(ref pd) = self.pd_controller
+                    && !self.lease_export_ctx.contains_key(&lid)
+                    && let Some(peer_node_id) = pd.take_pending_export_peer(item.id)
+                {
+                    self.lease_export_ctx
+                        .insert(lid, (item.id, peer_node_id, None));
+                }
+            }
             lease_refs.push(item.lease);
             chunks.push((item.chunk_tokens, item.start_pos));
         }
@@ -589,6 +821,16 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             (out, step_us)
         };
 
+        // Capture first sampled token for any lease marked for P/D export.
+        for (item, tok_opt) in items.iter().zip(&sampled_tokens) {
+            if let Some(tok) = tok_opt
+                && let Some(entry) = self.lease_export_ctx.get_mut(&item.lease.lease_id())
+                && entry.2.is_none()
+            {
+                entry.2 = Some(*tok);
+            }
+        }
+
         let program_name = self.side.last_program_name().to_owned();
         if let Some(ref mut sink) = self.trace_sink {
             sink.record_step(
@@ -646,6 +888,17 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
     trace_sink: Option<Box<dyn StepTraceSink>>,
     request_trace_sink: Option<Box<dyn RequestTraceSink>>,
 ) -> Result<SchedulerHandle, Diagnostic> {
+    if bundle.topology.is_some() {
+        return crate::cluster::spawn_cluster_scheduler_with(
+            bundle,
+            verified_override,
+            config,
+            factory,
+            trace_sink,
+            request_trace_sink,
+        );
+    }
+
     let params_reloader = match config.policy_params_path.clone() {
         Some(path) => Some(ParamsHotReloader::open(path)?),
         None => None,
@@ -667,9 +920,11 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
     }
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), Diagnostic>>(1);
+    let (wake_tx, wake_rx) = mpsc::sync_channel::<Arc<dyn Fn() + Send + Sync>>(1);
     let worker_caps = caps.clone();
 
     let handle = spawn_scheduler_with(caps, move |runner| {
+        let pd_waker = wake_rx.recv().unwrap_or_else(|_| Arc::new(|| {}));
         let mut side = match GpuModelRunner::load(&bundle, verified_override, config.eager_mode) {
             Ok(s) => s,
             Err(err) => {
@@ -693,7 +948,7 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
             }
         };
 
-        let cache_cfg = match StateRuntimeLayout::build_cache_config_with_per_seq(
+        let mut cache_cfg = match StateRuntimeLayout::build_cache_config_with_per_seq(
             config.vericache_dram_frames,
             config.vericache_per_seq_dram_frames,
             config.vericache_nvme_dir.as_deref(),
@@ -707,8 +962,25 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
             }
         };
 
+        if let Some(ref pd_ep) = config.pd_endpoint {
+            let rdma_dev = match pd_ep.rdma_device.clone() {
+                Some(dev) => Some(dev),
+                None => pin_current_process_to_device_numa(bundle.device_ordinal)
+                    .ok()
+                    .and_then(|aff| aff.preferred_rdma_device),
+            };
+            cache_cfg = cache_cfg.with_rdma(
+                pd_ep.node_id,
+                rdma_dev,
+                pd_ep.rdma_port,
+                pd_ep.rdma_gid_index,
+            );
+        }
+
         let eos_token_ids: BTreeSet<u32> = bundle.eos_token_ids.iter().copied().collect();
-        let cache_enabled = config.vericache_dram_frames > 0 && primary_tpp.is_some();
+        let cache_enabled = (config.vericache_dram_frames > 0
+            && (primary_tpp.is_some() || has_per_seq))
+            || config.pd_endpoint.is_some();
         let info = BackendInfo {
             capabilities: worker_caps,
             state_specs,
@@ -727,6 +999,36 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
             let mut session = CacheSession::open(side.engine.state_pools_arc(), cache_cfg)?;
             let compute_stream =
                 session.register_compute_stream(side.engine.compute_stream_ref())?;
+
+            let mut pd_runtime = None;
+            let mut pd_discovery = None;
+            let mut pd_cmd_rx = None;
+            let pd_node_id = config.pd_endpoint.as_ref().map(|p| p.node_id);
+            if let Some(ref pd_ep) = config.pd_endpoint {
+                let rt = PdRankRuntime::start(
+                    pd_ep.bind_addr.ip(),
+                    pd_ep.node_id,
+                    Some(Arc::clone(&pd_waker)),
+                )?;
+                let disc = PdDiscoveryServer::start(
+                    pd_ep.bind_addr,
+                    pd_ep.node_id,
+                    vec![rt.bound_addr()],
+                )?;
+                if let Some(ref pd_ctrl) = config.pd_controller {
+                    let (cmd_tx, cmd_rx) = mpsc::channel();
+                    pd_ctrl.attach_backend(
+                        pd_ep.node_id,
+                        1,
+                        disc.bound_addr(),
+                        cmd_tx,
+                        Arc::clone(&pd_waker),
+                    );
+                    pd_cmd_rx = Some(cmd_rx);
+                }
+                pd_runtime = Some(rt);
+                pd_discovery = Some(disc);
+            }
 
             let bucketing = ShapeBucketingConfig {
                 single_token_batch_buckets: config.single_token_batch_buckets.clone(),
@@ -760,44 +1062,20 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
                 compute_stream,
                 trace_sink,
                 step_counter: 0,
+                pd_runtime,
+                _pd_discovery: pd_discovery,
+                pd_controller: config.pd_controller.clone(),
+                pd_cmd_rx,
+                pd_node_id,
+                lease_tokens: BTreeMap::new(),
+                lease_export_ctx: BTreeMap::new(),
             };
 
             let scheduler = factory.build(backend)?;
             if let Some(tx) = ready_slot.take() {
                 let _ = tx.send(Ok(()));
             }
-            let started_at = Instant::now();
-            let mut req_sink = request_trace_sink;
-            runner.run_with_request_observer(scheduler, |req| {
-                if let Some(ref mut sink) = req_sink
-                    && !req.abort.is_aborted()
-                    && !req.prompt_tokens.is_empty()
-                {
-                    let turn_end_tokens = match &req.history {
-                        History::Flat => Vec::new(),
-                        History::Boundary { turn_end_tokens } => turn_end_tokens.clone(),
-                    };
-                    let event = AnonymizedRequestEvent {
-                        request_id: req.id.0,
-                        arrival_us: started_at.elapsed().as_micros() as u64,
-                        tenant_id: req.tenant_id.0.clone(),
-                        prompt_tokens: req.prompt_tokens.len(),
-                        output_tokens: req.max_tokens,
-                        shared_prefix_id: None,
-                        shared_prefix_tokens: 0,
-                        turn_end_tokens,
-                        abort_after_tokens: None,
-                    };
-                    sink.record_request(&event)
-                        .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
-                }
-                Ok(())
-            });
-            if let Some(mut sink) = req_sink
-                && let Err(err) = sink.finish()
-            {
-                eprintln!("[makos] warning: failed to finalize request trace: {err}");
-            }
+            run_scheduler_with_request_trace(runner, scheduler, request_trace_sink);
             Ok(())
         })();
 
@@ -807,6 +1085,9 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
             let _ = tx.send(Err(err));
         }
     });
+
+    let submit_waker = handle.submitter();
+    let _ = wake_tx.send(Arc::new(move || submit_waker.wake()));
 
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(handle),
@@ -823,6 +1104,44 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
                 "GPU scheduler thread exited before completing initialization",
             ))
         }
+    }
+}
+
+pub(crate) fn run_scheduler_with_request_trace<S: Scheduler>(
+    runner: SchedulerLoop,
+    scheduler: S,
+    mut req_sink: Option<Box<dyn RequestTraceSink>>,
+) {
+    let started_at = Instant::now();
+    runner.run_with_request_observer(scheduler, |req| {
+        if let Some(ref mut sink) = req_sink
+            && !req.abort.is_aborted()
+            && !req.prompt_tokens.is_empty()
+        {
+            let turn_end_tokens = match &req.history {
+                History::Flat => Vec::new(),
+                History::Boundary { turn_end_tokens } => turn_end_tokens.clone(),
+            };
+            let event = AnonymizedRequestEvent {
+                request_id: req.id.0,
+                arrival_us: started_at.elapsed().as_micros() as u64,
+                tenant_id: req.tenant_id.0.clone(),
+                prompt_tokens: req.prompt_tokens.len(),
+                output_tokens: req.max_tokens,
+                shared_prefix_id: None,
+                shared_prefix_tokens: 0,
+                turn_end_tokens,
+                abort_after_tokens: None,
+            };
+            sink.record_request(&event)
+                .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
+        }
+        Ok(())
+    });
+    if let Some(mut sink) = req_sink
+        && let Err(err) = sink.finish()
+    {
+        eprintln!("[makos] warning: failed to finalize request trace: {err}");
     }
 }
 

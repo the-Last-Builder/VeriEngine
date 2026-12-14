@@ -85,7 +85,10 @@ pub mod app {
         try_parse_cli_env, try_parse_cli_from,
     };
     #[doc(inline)]
-    pub use makos_runtime::ModelRuntimeBundle;
+    pub use makos_runtime::{
+        DistributedTopology, ModelRuntimeBundle, PdController, PdEndpointConfig, PdHandoffToken,
+        RankStageSpec,
+    };
 }
 
 /// Optional OpenAI-compatible HTTP/SSE serving CLI and text frontend (`feature = "serve"`).

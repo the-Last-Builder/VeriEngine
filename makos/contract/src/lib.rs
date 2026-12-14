@@ -39,6 +39,7 @@ pub use baseline_scheduler::{
 };
 pub use bindings::{
     BatchRole, GraphRoleBindings, InputRole, OutputRole, ProgramRoleBindings, ServingBindings,
+    StageRoleRequirements,
 };
 pub use ledger::{LedgerError, RequestLedger};
 pub use makos_step::{Diagnostic, ErrorCategory};
