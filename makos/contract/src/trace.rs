@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use makos_pool::MediaSpan;
 use makos_step::Diagnostic;
 
 use crate::types::{RequestTraceSink, StepTraceSink};
@@ -37,6 +38,9 @@ pub struct AnonymizedRequestEvent {
     /// Optional client disconnect simulation: abort after emitting this many tokens.
     #[serde(default)]
     pub abort_after_tokens: Option<usize>,
+    /// Optional anonymized multimodal content spans (SHA-256 digests only, zero raw media bytes).
+    #[serde(default)]
+    pub media_spans: Vec<MediaSpan>,
 }
 
 impl AnonymizedRequestEvent {
@@ -675,6 +679,7 @@ mod tests {
             shared_prefix_tokens: 24,
             turn_end_tokens: vec![24],
             abort_after_tokens: None,
+            media_spans: Vec::new(),
         };
         let e2 = AnonymizedRequestEvent {
             request_id: 2,
@@ -686,6 +691,7 @@ mod tests {
             shared_prefix_tokens: 24,
             turn_end_tokens: vec![24],
             abort_after_tokens: Some(5),
+            media_spans: Vec::new(),
         };
         let t1 = e1.synthesize_prompt_tokens(1024);
         let t2 = e2.synthesize_prompt_tokens(1024);

@@ -45,6 +45,7 @@ fn oversized_context_requests_are_rejected_without_starving_valid_queue() {
             shared_prefix_tokens: 0,
             turn_end_tokens: Vec::new(),
             abort_after_tokens: None,
+            media_spans: Vec::new(),
         },
         AnonymizedRequestEvent {
             request_id: 2,
@@ -56,6 +57,7 @@ fn oversized_context_requests_are_rejected_without_starving_valid_queue() {
             shared_prefix_tokens: 0,
             turn_end_tokens: Vec::new(),
             abort_after_tokens: None,
+            media_spans: Vec::new(),
         },
     ];
     let cfg = SimRunConfig::new(
@@ -145,6 +147,7 @@ fn custom_params_toml_validates_and_hot_reloads_atomically_in_simulation() {
         shared_prefix_tokens: 0,
         turn_end_tokens: Vec::new(),
         abort_after_tokens: None,
+        media_spans: Vec::new(),
     }];
     let factory = StarterSchedulerFactory::default_starter().unwrap();
     let rep = run_trace_replay(factory, &events, &cfg).unwrap();
@@ -169,6 +172,7 @@ fn lpm_admission_never_starves_aged_zero_hit_request_under_per_tenant_cap() {
             shared_prefix_tokens: 32,
             turn_end_tokens: Vec::new(),
             abort_after_tokens: None,
+            media_spans: Vec::new(),
         },
         // Arrives right after seed: 0 prefix hits, must wait behind seed and NOT be starved!
         AnonymizedRequestEvent {
@@ -181,6 +185,7 @@ fn lpm_admission_never_starves_aged_zero_hit_request_under_per_tenant_cap() {
             shared_prefix_tokens: 0,
             turn_end_tokens: Vec::new(),
             abort_after_tokens: None,
+            media_spans: Vec::new(),
         },
     ];
     // Flood with many later prefix-hit requests from another tenant.
@@ -195,6 +200,7 @@ fn lpm_admission_never_starves_aged_zero_hit_request_under_per_tenant_cap() {
             shared_prefix_tokens: 32,
             turn_end_tokens: Vec::new(),
             abort_after_tokens: None,
+            media_spans: Vec::new(),
         });
     }
 

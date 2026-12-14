@@ -1,9 +1,11 @@
 //! Core token-level northbound contract types and capability validation.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use makos_pool::{MediaModality, MediaSpan};
 use makos_step::{Diagnostic, ErrorCategory};
 use serde::{Deserialize, Serialize};
 
@@ -193,6 +195,12 @@ pub struct Capabilities {
     /// turn boundaries ([`History::Boundary`]) for safe prefix-checkpoint alignment.
     #[serde(default)]
     pub requires_turn_boundaries: bool,
+    /// Maximum number of speculative draft tokens verified per step (`0` = non-speculative).
+    #[serde(default)]
+    pub max_speculative_tokens: usize,
+    /// Multimodal input modalities accepted by this engine (empty = text-only).
+    #[serde(default)]
+    pub supported_modalities: Vec<MediaModality>,
 }
 
 impl Capabilities {
@@ -227,6 +235,42 @@ impl Capabilities {
             return Err(RejectReason::UnsupportedLogitMask);
         }
         req.history.validate(req.prompt_tokens.len())?;
+        let mut prev_end = 0usize;
+        for (idx, span) in req.media_spans.iter().enumerate() {
+            if span.token_len == 0 {
+                return Err(RejectReason::InvalidMediaSpan {
+                    detail: format!("media_spans[{idx}] has token_len == 0"),
+                });
+            }
+            let Some(end) = span.start_pos.checked_add(span.token_len) else {
+                return Err(RejectReason::InvalidMediaSpan {
+                    detail: format!("media_spans[{idx}] end position overflows usize"),
+                });
+            };
+            if end > req.prompt_tokens.len() {
+                return Err(RejectReason::InvalidMediaSpan {
+                    detail: format!(
+                        "media_spans[{idx}] range {}..{end} exceeds prompt length {}",
+                        span.start_pos,
+                        req.prompt_tokens.len()
+                    ),
+                });
+            }
+            if span.start_pos < prev_end {
+                return Err(RejectReason::InvalidMediaSpan {
+                    detail: format!(
+                        "media_spans[{idx}] start_pos {} overlaps or precedes prior end {prev_end}",
+                        span.start_pos
+                    ),
+                });
+            }
+            if !self.supported_modalities.contains(&span.modality) {
+                return Err(RejectReason::UnsupportedModality {
+                    modality: span.modality,
+                });
+            }
+            prev_end = end;
+        }
         Ok(())
     }
 }
@@ -243,6 +287,10 @@ pub struct QueuedRequest {
     pub want_logprobs: bool,
     /// Optional per-step external logit mask payload (valid only when `supports_logit_mask`).
     pub logit_mask: Option<Vec<u8>>,
+    /// Sorted, non-overlapping multimodal content spans aligned to `prompt_tokens`.
+    pub media_spans: Vec<MediaSpan>,
+    /// Opaque preprocessed multimodal or custom step input byte buffers keyed by model-defined name.
+    pub custom_inputs: Arc<BTreeMap<String, Vec<u8>>>,
     pub abort: AbortFlag,
 }
 
@@ -266,6 +314,12 @@ pub enum RejectReason {
     InvalidBoundary {
         boundary: usize,
         prompt_tokens: usize,
+    },
+    UnsupportedModality {
+        modality: MediaModality,
+    },
+    InvalidMediaSpan {
+        detail: String,
     },
 }
 
@@ -300,6 +354,15 @@ impl fmt::Display for RejectReason {
                 f,
                 "invalid history turn boundary {boundary} for prompt length {prompt_tokens}"
             ),
+            RejectReason::UnsupportedModality { modality } => {
+                write!(
+                    f,
+                    "multimodal modality {modality:?} is not supported by this engine"
+                )
+            }
+            RejectReason::InvalidMediaSpan { detail } => {
+                write!(f, "invalid multimodal span: {detail}")
+            }
         }
     }
 }
@@ -355,6 +418,12 @@ pub struct SchedulerMetrics {
     pub aborted_total: u64,
     pub active_pages: usize,
     pub cached_pages: usize,
+    /// Cumulative number of speculative draft tokens submitted to verification steps.
+    #[serde(default)]
+    pub spec_drafted_tokens: u64,
+    /// Cumulative number of speculative draft tokens accepted by target verification.
+    #[serde(default)]
+    pub spec_accepted_tokens: u64,
 }
 
 /// Batched outputs emitted once per scheduler step toward the frontend demultiplexer.

@@ -8,24 +8,26 @@ use std::net::SocketAddr;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use makos_contract::{
-    BackendPoolStats, SamplingParams, StepBatch, StepInputs, log_softmax_top_k,
+    BackendPoolStats, DraftLayout, SamplingParams, StepBatch, StepInputs, log_softmax_top_k,
     sample_from_logits_with_params, state_specs_from_graph,
 };
-use makos_pool::{NULL_SLOT_ID, PdRankManifest, PoolError, StateSpec};
+use makos_pool::{MediaSpan, NULL_SLOT_ID, PdRankManifest, PoolError, StateSpec};
 use makos_step::{Diagnostic, StepGraph, VerifiedStepGraph, graph_ir, sha256_hex, verify};
 
 use crate::ModelRuntimeBundle;
 use crate::cluster::backend::ClusterLease;
 use crate::cluster::protocol::{
     WORKER_CONTROL_SOCK_ENV, WORKER_LIFELINE_SOCK_ENV, WireDiagnostic, WireTier, WorkerAck,
-    WorkerCommand, WorkerInitSpec, WorkerLeaseMeta, WorkerReadyInfo, read_frame, write_frame,
+    WorkerCommand, WorkerInitSpec, WorkerLeaseMeta, WorkerReadyInfo, read_ack_frame, read_frame,
+    write_command_frame, write_frame,
 };
 use crate::pd::{PdDiscoveryServer, PdEndpointConfig, query_peer_rank_addrs};
-use crate::runner::ShapeBucketingConfig;
+use crate::runner::{ShapeBucketingConfig, max_speculative_k_from_graph};
 use crate::state_layout::StateRuntimeLayout;
 use crate::topology::DistributedTopology;
 use crate::vericache::RunTurnOutput;
@@ -48,6 +50,19 @@ pub(crate) struct PlannedStepOut {
     pub(crate) step_us: u64,
     pub(crate) logits_f32: Option<Vec<f32>>,
     pub(crate) sampled_tokens: Option<Vec<u32>>,
+    pub(crate) draft_tokens_out: Option<(DraftLayout, Vec<u32>)>,
+    pub(crate) draft_logits_out: Option<(DraftLayout, usize, Vec<f32>)>,
+}
+
+pub(crate) struct PlannedStepRequest<'a> {
+    pub(crate) rank_metas: &'a [Vec<&'a WorkerLeaseMeta>],
+    pub(crate) chunks: &'a [(&'a [u32], usize)],
+    pub(crate) media_spans: &'a [&'a [MediaSpan]],
+    pub(crate) custom_inputs: &'a [&'a Arc<BTreeMap<String, Vec<u8>>>],
+    pub(crate) tail_counts: &'a [usize],
+    pub(crate) bucketing: &'a ShapeBucketingConfig,
+    pub(crate) read_sampled_tokens: bool,
+    pub(crate) read_draft_logits: bool,
 }
 
 struct PreparedRankStage {
@@ -57,6 +72,162 @@ struct PreparedRankStage {
     state_layout: StateRuntimeLayout,
     declared_inputs: BTreeSet<String>,
     declared_vars: BTreeSet<String>,
+}
+
+struct WorkerInitContext<'a> {
+    bundle: &'a ModelRuntimeBundle,
+    topology: &'a DistributedTopology,
+    opts: &'a ClusterSessionOpts,
+    max_context_tokens: usize,
+    pad_capacity_tokens: usize,
+    socket_dir: &'a Path,
+    startup_timeout: Duration,
+}
+
+fn build_worker_init_spec(
+    ctx: &WorkerInitContext<'_>,
+    r: usize,
+    world_size: usize,
+    stage: &PreparedRankStage,
+) -> WorkerInitSpec {
+    let pd_cfg = ctx.opts.pd_endpoint.as_ref();
+    let rdma_dev = ctx.topology.rdma_devices()[r]
+        .clone()
+        .or_else(|| pd_cfg.and_then(|p| p.rdma_device.clone()));
+    let rank_u32 = u32::try_from(r).unwrap_or(u32::MAX);
+    WorkerInitSpec {
+        rank: rank_u32,
+        world_size: u32::try_from(world_size).unwrap_or(u32::MAX),
+        device_ordinal: ctx.topology.devices()[r],
+        is_logits_rank: rank_u32 == ctx.topology.logits_rank(),
+        require_token_ids: ctx.topology.rank_stages().is_none() || r == 0,
+        graph: stage.graph.clone(),
+        weight_bindings: stage.weight_bindings.clone(),
+        serving_bindings: stage.serving_bindings.clone(),
+        ranks: ctx.topology.rank_assignments()[r].clone(),
+        weights_path: ctx.bundle.weights_path.clone(),
+        artifact_roots: ctx.bundle.artifact_roots.clone(),
+        layout_tag: ctx.bundle.layout_tag.clone(),
+        max_context_tokens: ctx.max_context_tokens,
+        max_batch_tokens: ctx.bundle.max_batch_tokens,
+        max_batch_seqs: ctx.bundle.max_batch_seqs,
+        kv_pool_pages: ctx.bundle.kv_pool_pages,
+        per_seq_slots: ctx.bundle.per_seq_slots,
+        vocab_size: ctx.bundle.vocab_size,
+        eager_mode: ctx.opts.eager_mode,
+        vericache_dram_frames: ctx.opts.vericache_dram_frames,
+        vericache_per_seq_dram_frames: ctx.opts.vericache_per_seq_dram_frames,
+        vericache_nvme_dir: ctx
+            .opts
+            .vericache_nvme_dir
+            .as_ref()
+            .map(|d| d.join(format!("rank-{r}"))),
+        vericache_nvme_frames: ctx.opts.vericache_nvme_frames,
+        vericache_per_seq_nvme_frames: ctx.opts.vericache_per_seq_nvme_frames,
+        vericache_tenant_id: if ctx.opts.vericache_tenant_id.is_empty() {
+            "default".to_owned()
+        } else {
+            ctx.opts.vericache_tenant_id.clone()
+        },
+        single_token_batch_buckets: ctx.opts.single_token_batch_buckets.clone(),
+        pad_capacity_tokens: ctx.pad_capacity_tokens,
+        bootstrap_socket_dir: ctx.socket_dir.to_path_buf(),
+        bootstrap_timeout_ms: u64::try_from(ctx.startup_timeout.as_millis()).unwrap_or(u64::MAX),
+        pd_node_id: pd_cfg.map(|p| p.node_id),
+        pd_bind_ip: pd_cfg.map(|p| p.bind_addr.ip()),
+        pd_rdma_device: rdma_dev,
+        pd_rdma_port: pd_cfg.map_or(1, |p| p.rdma_port),
+        pd_rdma_gid_index: pd_cfg.map_or(3, |p| p.rdma_gid_index),
+    }
+}
+
+struct SharedStepInputs {
+    tokens: Vec<u32>,
+    positions: Vec<u32>,
+    token_seq_indices: Vec<u32>,
+    seq_lens: Vec<u32>,
+    query_lens: Vec<u32>,
+    seq_media_spans: Vec<Vec<MediaSpan>>,
+    seq_custom_inputs: Vec<Arc<BTreeMap<String, Vec<u8>>>>,
+    actual_seqs: usize,
+    target_seqs: usize,
+}
+
+fn pack_rank_step_command(
+    package: &dyn makos_contract::ModelPackage,
+    staged_scratch: &mut StepInputs,
+    w: &WorkerConn,
+    metas_for_rank: &[&WorkerLeaseMeta],
+    shared: &SharedStepInputs,
+    req: &PlannedStepRequest<'_>,
+) -> WorkerCommand {
+    let mut page_tables = BTreeMap::new();
+    if !w.state_layout.paged_states.is_empty() {
+        let mut pt_refs: Vec<&[u32]> = Vec::with_capacity(shared.target_seqs);
+        for meta in metas_for_rank {
+            pt_refs.push(&meta.page_table);
+        }
+        pt_refs.extend(std::iter::repeat_n(
+            w.ready.pad_page_table.as_slice(),
+            shared.target_seqs.saturating_sub(shared.actual_seqs),
+        ));
+        let packed = makos_contract::pack_page_tables(&pt_refs, w.state_layout.max_pages_per_seq);
+        for (name, _) in &w.state_layout.paged_states {
+            page_tables.insert(name.clone(), packed.clone());
+        }
+    }
+    let mut slot_ids = BTreeMap::new();
+    if !w.state_layout.per_seq_states.is_empty() {
+        let mut sids: Vec<u32> = Vec::with_capacity(shared.target_seqs);
+        for meta in metas_for_rank {
+            sids.push(meta.slot_id.unwrap_or(NULL_SLOT_ID));
+        }
+        sids.extend(std::iter::repeat_n(
+            NULL_SLOT_ID,
+            shared.target_seqs.saturating_sub(shared.actual_seqs),
+        ));
+        for name in &w.state_layout.per_seq_states {
+            slot_ids.insert(name.clone(), sids.clone());
+        }
+    }
+
+    let batch = StepBatch {
+        tokens: shared.tokens.clone(),
+        positions: shared.positions.clone(),
+        token_seq_indices: shared.token_seq_indices.clone(),
+        seq_lens: shared.seq_lens.clone(),
+        query_lens: shared.query_lens.clone(),
+        page_tables,
+        slot_ids,
+        seq_media_spans: shared.seq_media_spans.clone(),
+        seq_custom_inputs: shared.seq_custom_inputs.clone(),
+    };
+    staged_scratch.clear();
+    let dispatch = package.plan_step(&batch, staged_scratch);
+    let buffers: BTreeMap<String, Vec<u8>> = staged_scratch
+        .buffers
+        .iter()
+        .filter(|(k, _)| w.declared_inputs.contains(*k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let vars: BTreeMap<String, u64> = staged_scratch
+        .vars
+        .iter()
+        .filter(|(k, _)| w.declared_vars.contains(*k))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    WorkerCommand::ExecuteStep {
+        program_name: dispatch.program_name,
+        buffers,
+        vars,
+        seq_count: shared.target_seqs,
+        actual_seq_count: shared.actual_seqs,
+        total_tokens: shared.tokens.len(),
+        query_lens: shared.query_lens.clone(),
+        tail_counts: req.tail_counts.to_vec(),
+        read_sampled_tokens: req.read_sampled_tokens,
+        read_draft_logits: req.read_draft_logits,
+    }
 }
 
 /// Optional persistent cache and P/D settings forwarded to every 1-GPU worker process.
@@ -85,6 +256,7 @@ pub struct ClusterRunner<'a> {
     pub(crate) has_per_seq: bool,
     pub(crate) state_specs: Vec<StateSpec>,
     pub(crate) supports_in_graph_sampled_tokens: bool,
+    pub(crate) max_speculative_tokens: usize,
     pub(crate) manifest_sha256: String,
     pub(crate) max_context_tokens: usize,
     pub(crate) last_program_name: String,
@@ -290,6 +462,27 @@ impl<'a> ClusterRunner<'a> {
             .join("\n");
         let _ = fs::write(socket_dir.join("worker_pids.txt"), pid_lines);
 
+        let logits_idx = usize::try_from(topology.logits_rank()).unwrap_or(0);
+        let projected_max_spec = rank_graphs.get(logits_idx).map_or(0, |st| {
+            max_speculative_k_from_graph(graph_ir(&st.graph), &st.serving_bindings)
+        });
+        let pad_capacity_tokens = bundle
+            .package
+            .capabilities()
+            .max_speculative_tokens
+            .max(projected_max_spec)
+            .saturating_add(1)
+            .max(1);
+
+        let init_ctx = WorkerInitContext {
+            bundle,
+            topology,
+            opts,
+            max_context_tokens,
+            pad_capacity_tokens,
+            socket_dir,
+            startup_timeout,
+        };
         let deadline = Instant::now() + startup_timeout;
         let mut ctrl_streams = Vec::with_capacity(world_size);
         let mut life_streams = Vec::with_capacity(world_size);
@@ -310,53 +503,7 @@ impl<'a> ClusterRunner<'a> {
             };
             let _ = ctrl.set_read_timeout(Some(startup_timeout));
             let _ = ctrl.set_write_timeout(Some(startup_timeout));
-            let stage = &rank_graphs[r];
-            let pd_cfg = opts.pd_endpoint.as_ref();
-            let rdma_dev = topology.rdma_devices()[r]
-                .clone()
-                .or_else(|| pd_cfg.and_then(|p| p.rdma_device.clone()));
-            let spec = WorkerInitSpec {
-                rank: r as u32,
-                world_size: world_size as u32,
-                device_ordinal: topology.devices()[r],
-                is_logits_rank: r as u32 == topology.logits_rank(),
-                require_token_ids: topology.rank_stages().is_none() || r == 0,
-                graph: stage.graph.clone(),
-                weight_bindings: stage.weight_bindings.clone(),
-                serving_bindings: stage.serving_bindings.clone(),
-                ranks: topology.rank_assignments()[r].clone(),
-                weights_path: bundle.weights_path.clone(),
-                artifact_roots: bundle.artifact_roots.clone(),
-                layout_tag: bundle.layout_tag.clone(),
-                max_context_tokens,
-                max_batch_tokens: bundle.max_batch_tokens,
-                max_batch_seqs: bundle.max_batch_seqs,
-                kv_pool_pages: bundle.kv_pool_pages,
-                per_seq_slots: bundle.per_seq_slots,
-                vocab_size: bundle.vocab_size,
-                eager_mode: opts.eager_mode,
-                vericache_dram_frames: opts.vericache_dram_frames,
-                vericache_per_seq_dram_frames: opts.vericache_per_seq_dram_frames,
-                vericache_nvme_dir: opts
-                    .vericache_nvme_dir
-                    .as_ref()
-                    .map(|d| d.join(format!("rank-{r}"))),
-                vericache_nvme_frames: opts.vericache_nvme_frames,
-                vericache_per_seq_nvme_frames: opts.vericache_per_seq_nvme_frames,
-                vericache_tenant_id: if opts.vericache_tenant_id.is_empty() {
-                    "default".to_owned()
-                } else {
-                    opts.vericache_tenant_id.clone()
-                },
-                single_token_batch_buckets: opts.single_token_batch_buckets.clone(),
-                bootstrap_socket_dir: socket_dir.to_path_buf(),
-                bootstrap_timeout_ms: startup_timeout.as_millis() as u64,
-                pd_node_id: pd_cfg.map(|p| p.node_id),
-                pd_bind_ip: pd_cfg.map(|p| p.bind_addr.ip()),
-                pd_rdma_device: rdma_dev,
-                pd_rdma_port: pd_cfg.map_or(1, |p| p.rdma_port),
-                pd_rdma_gid_index: pd_cfg.map_or(3, |p| p.rdma_gid_index),
-            };
+            let spec = build_worker_init_spec(&init_ctx, r, world_size, &rank_graphs[r]);
             if let Err(err) = write_frame(&mut ctrl, &spec, "cluster.send_init") {
                 kill_all_children(&mut children);
                 return Err(err);
@@ -499,6 +646,9 @@ impl<'a> ClusterRunner<'a> {
         let supports_in_graph_sampled_tokens = worker_conns[logits_idx]
             .ready
             .supports_in_graph_sampled_tokens;
+        let max_speculative_tokens = caps
+            .max_speculative_tokens
+            .max(worker_conns[logits_idx].ready.max_speculative_tokens);
         let primary_tpp = worker_conns.iter().find_map(|w| w.ready.primary_tpp);
         let has_per_seq = worker_conns.iter().any(|w| w.ready.has_per_seq);
         let mut seen_state_names = BTreeSet::new();
@@ -544,6 +694,7 @@ impl<'a> ClusterRunner<'a> {
             has_per_seq,
             state_specs,
             supports_in_graph_sampled_tokens,
+            max_speculative_tokens,
             manifest_sha256,
             max_context_tokens: caps.max_context_tokens,
             last_program_name: String::new(),
@@ -672,7 +823,7 @@ impl<'a> ClusterRunner<'a> {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1));
             let _ = w.ctrl.set_write_timeout(Some(rem));
-            if let Err(err) = write_frame(&mut w.ctrl, cmd, "cluster.broadcast_send") {
+            if let Err(err) = write_command_frame(&mut w.ctrl, cmd, "cluster.broadcast_send") {
                 self.abort_all_workers();
                 return Err(err);
             }
@@ -702,7 +853,7 @@ impl<'a> ClusterRunner<'a> {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1));
             let _ = w.ctrl.set_write_timeout(Some(rem));
-            if let Err(err) = write_frame(&mut w.ctrl, cmd, "cluster.per_rank_send") {
+            if let Err(err) = write_command_frame(&mut w.ctrl, cmd, "cluster.per_rank_send") {
                 self.abort_all_workers();
                 return Err(err);
             }
@@ -724,7 +875,7 @@ impl<'a> ClusterRunner<'a> {
                 ));
             }
             let _ = self.workers[r].ctrl.set_read_timeout(Some(rem));
-            match read_frame::<WorkerAck>(&mut self.workers[r].ctrl, "cluster.recv_ack") {
+            match read_ack_frame(&mut self.workers[r].ctrl, "cluster.recv_ack") {
                 Ok(WorkerAck::Fatal(wdiag)) => {
                     self.abort_all_workers();
                     return Err(wdiag.into());
@@ -784,32 +935,44 @@ impl<'a> ClusterRunner<'a> {
 
     /// Executes one multi-sequence forward step across all `W` workers, running `package.plan_step`
     /// in the pure-CPU parent per rank (packing each rank's local physical page tables / slot IDs)
-    /// and returning `(step_us, logits_rows, sampled_tokens)` from `logits_rank`.
+    /// and returning outputs from `logits_rank`.
     pub(crate) fn execute_planned_step(
         &mut self,
-        rank_metas: &[Vec<&WorkerLeaseMeta>],
-        chunks: &[(&[u32], usize)],
-        bucketing: &ShapeBucketingConfig,
-        read_sampled_tokens: bool,
+        req: PlannedStepRequest<'_>,
     ) -> Result<PlannedStepOut, Diagnostic> {
-        let actual_seqs = chunks.len();
-        let is_single_token = actual_seqs > 0 && chunks.iter().all(|(toks, _)| toks.len() == 1);
-        let max_single_bucket = self.bundle.max_batch_seqs.min(self.bundle.max_batch_tokens);
-        let bucket = if is_single_token {
-            bucketing
-                .select_bucket(actual_seqs, max_single_bucket)
-                .filter(|&b| b > actual_seqs)
+        let actual_seqs = req.chunks.len();
+        let uniform_q_len = if actual_seqs > 0 && req.custom_inputs.iter().all(|m| m.is_empty()) {
+            let q0 = req.chunks[0].0.len();
+            if q0 > 0 && req.chunks.iter().all(|(toks, _)| toks.len() == q0) {
+                Some(q0)
+            } else {
+                None
+            }
         } else {
             None
         };
-        let can_pad = bucket.is_some()
-            && self.workers.iter().all(|w| {
-                w.state_layout.paged_states.is_empty() || !w.ready.pad_page_table.is_empty()
-            });
-        let target_seqs = if can_pad {
-            bucket.unwrap_or(actual_seqs)
+        let (target_seqs, pad_q_len) = if let Some(q_len) = uniform_q_len {
+            let max_bucket = self
+                .bundle
+                .max_batch_seqs
+                .min(self.bundle.max_batch_tokens / q_len);
+            let bucket = req
+                .bucketing
+                .select_bucket(actual_seqs, max_bucket)
+                .filter(|&b| b > actual_seqs);
+            let can_pad = bucket.is_some()
+                && self.workers.iter().all(|w| {
+                    w.state_layout.paged_states.is_empty()
+                        || (!w.ready.pad_page_table.is_empty()
+                            && w.ready.pad_capacity_tokens >= q_len)
+                });
+            if can_pad {
+                (bucket.unwrap_or(actual_seqs), q_len)
+            } else {
+                (actual_seqs, 1)
+            }
         } else {
-            actual_seqs
+            (actual_seqs, 1)
         };
 
         let mut base_tokens = Vec::new();
@@ -817,124 +980,115 @@ impl<'a> ClusterRunner<'a> {
         let mut base_seq_idx = Vec::new();
         let mut base_seq_lens = Vec::with_capacity(target_seqs);
         let mut base_query_lens = Vec::with_capacity(target_seqs);
-        for (seq_i, &(toks, start_pos)) in chunks.iter().enumerate() {
+        for (seq_i, &(toks, start_pos)) in req.chunks.iter().enumerate() {
             base_tokens.extend_from_slice(toks);
+            let seq_u32 = u32::try_from(seq_i).unwrap_or(u32::MAX);
             for off in 0..toks.len() {
-                base_positions.push((start_pos + off) as u32);
-                base_seq_idx.push(seq_i as u32);
+                base_positions.push(u32::try_from(start_pos + off).unwrap_or(u32::MAX));
+                base_seq_idx.push(seq_u32);
             }
-            base_seq_lens.push((start_pos + toks.len()) as u32);
-            base_query_lens.push(toks.len() as u32);
+            base_seq_lens.push(u32::try_from(start_pos + toks.len()).unwrap_or(u32::MAX));
+            base_query_lens.push(u32::try_from(toks.len()).unwrap_or(u32::MAX));
         }
+        let pad_q_u32 = u32::try_from(pad_q_len).unwrap_or(u32::MAX);
         for pad_i in actual_seqs..target_seqs {
-            base_tokens.push(0);
-            base_positions.push(0);
-            base_seq_idx.push(pad_i as u32);
-            base_seq_lens.push(1);
-            base_query_lens.push(1);
+            let pad_u32 = u32::try_from(pad_i).unwrap_or(u32::MAX);
+            for pos in 0..pad_q_len {
+                base_tokens.push(0);
+                base_positions.push(u32::try_from(pos).unwrap_or(u32::MAX));
+                base_seq_idx.push(pad_u32);
+            }
+            base_seq_lens.push(pad_q_u32);
+            base_query_lens.push(pad_q_u32);
         }
 
+        let has_media = req.media_spans.iter().any(|spans| !spans.is_empty());
+        let mut seq_media_spans = if has_media {
+            req.media_spans
+                .iter()
+                .map(|s| s.to_vec())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if has_media {
+            seq_media_spans.resize_with(target_seqs, Vec::new);
+        }
+        let has_custom = req.custom_inputs.iter().any(|m| !m.is_empty());
+        let mut seq_custom_inputs = if has_custom {
+            req.custom_inputs
+                .iter()
+                .map(|m| Arc::clone(m))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if has_custom {
+            seq_custom_inputs.resize_with(target_seqs, || Arc::new(BTreeMap::new()));
+        }
+
+        let shared = SharedStepInputs {
+            tokens: base_tokens,
+            positions: base_positions,
+            token_seq_indices: base_seq_idx,
+            seq_lens: base_seq_lens,
+            query_lens: base_query_lens,
+            seq_media_spans,
+            seq_custom_inputs,
+            actual_seqs,
+            target_seqs,
+        };
         let world = self.workers.len();
         let mut cmds = Vec::with_capacity(world);
         let mut dispatched_program = String::new();
         for (r, (w, metas_for_rank)) in self
             .workers
             .iter()
-            .zip(rank_metas.iter())
+            .zip(req.rank_metas.iter())
             .enumerate()
             .take(world)
         {
-            let mut page_tables = BTreeMap::new();
-            if !w.state_layout.paged_states.is_empty() {
-                let mut pt_refs: Vec<&[u32]> = Vec::with_capacity(target_seqs);
-                for meta in metas_for_rank {
-                    pt_refs.push(&meta.page_table);
-                }
-                pt_refs.extend(std::iter::repeat_n(
-                    w.ready.pad_page_table.as_slice(),
-                    target_seqs.saturating_sub(actual_seqs),
-                ));
-                let packed =
-                    makos_contract::pack_page_tables(&pt_refs, w.state_layout.max_pages_per_seq);
-                for (name, _) in &w.state_layout.paged_states {
-                    page_tables.insert(name.clone(), packed.clone());
-                }
+            let cmd = pack_rank_step_command(
+                self.bundle.package.as_ref(),
+                &mut self.staged_inputs_scratch,
+                w,
+                metas_for_rank,
+                &shared,
+                &req,
+            );
+            if r == 0
+                && let WorkerCommand::ExecuteStep {
+                    ref program_name, ..
+                } = cmd
+            {
+                dispatched_program.clone_from(program_name);
             }
-            let mut slot_ids = BTreeMap::new();
-            if !w.state_layout.per_seq_states.is_empty() {
-                let mut sids: Vec<u32> = Vec::with_capacity(target_seqs);
-                for meta in metas_for_rank {
-                    sids.push(meta.slot_id.unwrap_or(NULL_SLOT_ID));
-                }
-                sids.extend(std::iter::repeat_n(
-                    NULL_SLOT_ID,
-                    target_seqs.saturating_sub(actual_seqs),
-                ));
-                for name in &w.state_layout.per_seq_states {
-                    slot_ids.insert(name.clone(), sids.clone());
-                }
-            }
-
-            let batch = StepBatch {
-                tokens: base_tokens.clone(),
-                positions: base_positions.clone(),
-                token_seq_indices: base_seq_idx.clone(),
-                seq_lens: base_seq_lens.clone(),
-                query_lens: base_query_lens.clone(),
-                page_tables,
-                slot_ids,
-            };
-            self.staged_inputs_scratch.clear();
-            let dispatch = self
-                .bundle
-                .package
-                .plan_step(&batch, &mut self.staged_inputs_scratch);
-            if r == 0 {
-                dispatched_program.clone_from(&dispatch.program_name);
-            }
-            let buffers: BTreeMap<String, Vec<u8>> = self
-                .staged_inputs_scratch
-                .buffers
-                .iter()
-                .filter(|(k, _)| w.declared_inputs.contains(*k))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            let vars: BTreeMap<String, u64> = self
-                .staged_inputs_scratch
-                .vars
-                .iter()
-                .filter(|(k, _)| w.declared_vars.contains(*k))
-                .map(|(k, &v)| (k.clone(), v))
-                .collect();
-            cmds.push(WorkerCommand::ExecuteStep {
-                program_name: dispatch.program_name,
-                buffers,
-                vars,
-                seq_count: target_seqs,
-                actual_seq_count: actual_seqs,
-                total_tokens: base_tokens.len(),
-                query_lens: base_query_lens.clone(),
-                read_sampled_tokens,
-            });
+            cmds.push(cmd);
         }
         self.last_program_name = dispatched_program;
 
         let acks = self.send_per_rank_timeout(&cmds, self.topology.step_timeout())?;
-        let logits_idx = self.topology.logits_rank() as usize;
+        let logits_idx = usize::try_from(self.topology.logits_rank()).unwrap_or(0);
         let mut max_step_us = 0u64;
         let mut logits_f32 = None;
         let mut sampled_tokens = None;
+        let mut draft_tokens_out = None;
+        let mut draft_logits_out = None;
         for (r, ack) in acks.into_iter().enumerate() {
             match ack {
                 WorkerAck::StepDone {
                     step_us,
                     logits_f32: l,
                     sampled_tokens: s,
+                    draft_tokens_out: dt,
+                    draft_logits_out: dl,
                 } => {
                     max_step_us = max_step_us.max(step_us);
                     if r == logits_idx {
                         logits_f32 = l;
                         sampled_tokens = s;
+                        draft_tokens_out = dt;
+                        draft_logits_out = dl;
                     }
                 }
                 other => {
@@ -952,6 +1106,8 @@ impl<'a> ClusterRunner<'a> {
             step_us: max_step_us,
             logits_f32,
             sampled_tokens,
+            draft_tokens_out,
+            draft_logits_out,
         })
     }
 
@@ -994,16 +1150,21 @@ impl<'a> ClusterRunner<'a> {
         let max_chunk = self.bundle.max_batch_tokens.max(1);
         let mut cursor = 0usize;
         let mut first_logits = Vec::new();
+        let empty_custom = Arc::new(BTreeMap::new());
         while cursor < prompt.len() {
             let end = (cursor + max_chunk).min(prompt.len());
             let chunk = &prompt[cursor..end];
             let rank_refs: Vec<Vec<&WorkerLeaseMeta>> = metas.iter().map(|m| vec![m]).collect();
-            let step_out = self.execute_planned_step(
-                &rank_refs,
-                &[(chunk, cursor)],
-                &ShapeBucketingConfig::default(),
-                false,
-            )?;
+            let step_out = self.execute_planned_step(PlannedStepRequest {
+                rank_metas: &rank_refs,
+                chunks: &[(chunk, cursor)],
+                media_spans: &[&[]],
+                custom_inputs: &[&empty_custom],
+                tail_counts: &[1],
+                bucketing: &ShapeBucketingConfig::default(),
+                read_sampled_tokens: false,
+                read_draft_logits: false,
+            })?;
             self.advance_lease_raw(lease_id, chunk)?;
             first_logits = step_out.logits_f32.ok_or_else(|| {
                 Diagnostic::cuda_driver(
@@ -1028,12 +1189,16 @@ impl<'a> ClusterRunner<'a> {
             let pos = prompt.len() + step_idx;
             let tok_slice = [next_tok];
             let rank_refs: Vec<Vec<&WorkerLeaseMeta>> = metas.iter().map(|m| vec![m]).collect();
-            let step_out = self.execute_planned_step(
-                &rank_refs,
-                &[(&tok_slice, pos)],
-                &ShapeBucketingConfig::default(),
-                false,
-            )?;
+            let step_out = self.execute_planned_step(PlannedStepRequest {
+                rank_metas: &rank_refs,
+                chunks: &[(&tok_slice, pos)],
+                media_spans: &[&[]],
+                custom_inputs: &[&empty_custom],
+                tail_counts: &[1],
+                bucketing: &ShapeBucketingConfig::default(),
+                read_sampled_tokens: false,
+                read_draft_logits: false,
+            })?;
             self.advance_lease_raw(lease_id, &tok_slice)?;
             let row = step_out.logits_f32.ok_or_else(|| {
                 Diagnostic::cuda_driver(
@@ -1115,12 +1280,20 @@ impl<'a> ClusterRunner<'a> {
                 slot.push(&lease.rank_metas[r]);
             }
         }
-        let step_out = self.execute_planned_step(
-            &rank_metas,
+        let empty_custom = Arc::new(BTreeMap::new());
+        let media_spans = vec![&[][..]; leases.len()];
+        let custom_inputs = vec![&empty_custom; leases.len()];
+        let tail_counts = vec![1usize; leases.len()];
+        let step_out = self.execute_planned_step(PlannedStepRequest {
+            rank_metas: &rank_metas,
             chunks,
-            &ShapeBucketingConfig::default(),
-            false,
-        )?;
+            media_spans: &media_spans,
+            custom_inputs: &custom_inputs,
+            tail_counts: &tail_counts,
+            bucketing: &ShapeBucketingConfig::default(),
+            read_sampled_tokens: false,
+            read_draft_logits: false,
+        })?;
         let flat = step_out.logits_f32.ok_or_else(|| {
             Diagnostic::cuda_driver(
                 "ClusterRunner::exec_multi_prompt_logits",
@@ -1266,13 +1439,86 @@ impl<'a> ClusterRunner<'a> {
         })
     }
 
+    pub(crate) fn set_media_spans_raw(
+        &mut self,
+        lease_id: u64,
+        media_spans: &[MediaSpan],
+    ) -> Result<(), Diagnostic> {
+        let _ = self.broadcast_command(&WorkerCommand::SetMediaSpans {
+            lease_id,
+            media_spans: media_spans.to_vec(),
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn begin_speculative_step_raw(&mut self, lease_id: u64) -> Result<(), PoolError> {
+        let acks = self
+            .broadcast_command(&WorkerCommand::BeginSpeculativeStep { lease_id })
+            .map_err(|d| PoolError::CacheBridge {
+                detail: d.to_string(),
+            })?;
+        let mut first_err: Option<PoolError> = None;
+        for ack in acks {
+            match ack {
+                WorkerAck::Ok => {}
+                WorkerAck::PoolErr(pe) => {
+                    if first_err.is_none() {
+                        first_err = Some(pe.into());
+                    }
+                }
+                other => {
+                    if first_err.is_none() {
+                        first_err = Some(PoolError::CacheBridge {
+                            detail: format!("unexpected BeginSpeculativeStep ack: {other:?}"),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            // Partial-rank rollback: discard scratch slots on ranks that succeeded.
+            let _ = self.broadcast_command(&WorkerCommand::CommitSpeculativeStep { lease_id });
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_speculative_step_raw(&mut self, lease_id: u64) -> Result<(), Diagnostic> {
+        let _ = self.broadcast_command(&WorkerCommand::CommitSpeculativeStep { lease_id })?;
+        Ok(())
+    }
+
+    pub(crate) fn rollback_speculative_step_raw(
+        &mut self,
+        lease_id: u64,
+    ) -> Result<Vec<WorkerLeaseMeta>, Diagnostic> {
+        let acks = self.broadcast_command(&WorkerCommand::RollbackSpeculativeStep { lease_id })?;
+        let mut metas = Vec::with_capacity(acks.len());
+        for ack in acks {
+            match ack {
+                WorkerAck::Lease { meta, .. } => metas.push(meta),
+                other => {
+                    return Err(Diagnostic::cuda_driver(
+                        "ClusterRunner::rollback_speculative_step",
+                        "Lease ack with restored slot_id",
+                        format!("{other:?}"),
+                        "unexpected ack for RollbackSpeculativeStep",
+                    ));
+                }
+            }
+        }
+        Ok(metas)
+    }
+
     pub(crate) fn probe_intersected_boundaries(
         &mut self,
         prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
         max_tokens: usize,
     ) -> Result<Option<(usize, Vec<WireTier>)>, Diagnostic> {
         let acks = self.broadcast_command(&WorkerCommand::ProbeBoundaries {
             prompt_tokens: prompt_tokens.to_vec(),
+            media_spans: media_spans.to_vec(),
             max_tokens,
         })?;
         let mut per_rank: Vec<BTreeMap<usize, Vec<WireTier>>> = Vec::new();
@@ -1359,6 +1605,7 @@ impl<'a> ClusterRunner<'a> {
         lease_id: u64,
         manifests: &[PdRankManifest],
         prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
         capacity_tokens: usize,
         timeout_ms: u64,
     ) -> Result<(Vec<WorkerLeaseMeta>, usize), PoolError> {
@@ -1377,6 +1624,7 @@ impl<'a> ClusterRunner<'a> {
                 lease_id,
                 manifest: m.clone(),
                 prompt_tokens: prompt_tokens.to_vec(),
+                media_spans: media_spans.to_vec(),
                 capacity_tokens,
                 timeout_ms,
             })
@@ -1446,11 +1694,11 @@ impl<'a> ClusterRunner<'a> {
         self.aborted = true;
         for w in &mut self.workers {
             let _ = w.ctrl.set_write_timeout(Some(Duration::from_millis(500)));
-            let _ = write_frame(&mut w.ctrl, &WorkerCommand::Shutdown, "cluster.shutdown");
+            let _ = write_command_frame(&mut w.ctrl, &WorkerCommand::Shutdown, "cluster.shutdown");
         }
         for w in &mut self.workers {
             let _ = w.ctrl.set_read_timeout(Some(Duration::from_millis(500)));
-            let _ = read_frame::<WorkerAck>(&mut w.ctrl, "cluster.shutdown_ack");
+            let _ = read_ack_frame(&mut w.ctrl, "cluster.shutdown_ack");
             let _ = w.ctrl.shutdown(std::net::Shutdown::Both);
             let _ = w._lifeline.shutdown(std::net::Shutdown::Both);
         }

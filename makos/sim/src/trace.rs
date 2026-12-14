@@ -27,6 +27,7 @@ mod tests {
                 shared_prefix_tokens: 16,
                 turn_end_tokens: vec![16],
                 abort_after_tokens: None,
+                media_spans: Vec::new(),
             })
             .expect("record");
             sink.finish().expect("finish");

@@ -2,12 +2,13 @@
 //! enabling generic pure-CPU `Scheduler<B>` implementations to execute identically across
 //! live GPU runtimes and offline pure-CPU simulation without information loss.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use makos_pool::{Checkpoint, Lease, PoolError, StateSpec};
+use makos_pool::{Checkpoint, Lease, MediaSpan, PoolError, StateSpec};
 use makos_step::Diagnostic;
 
 use crate::scheduler::Scheduler;
@@ -105,6 +106,11 @@ pub trait StateLease: fmt::Debug {
 
     /// Monotonically appends newly computed token IDs after a forward step completes.
     fn advance_filled_tokens(&mut self, tokens: &[u32]) -> Result<(), PoolError>;
+
+    /// Attaches multimodal [`MediaSpan`] descriptors folded into prefix-cache key derivation.
+    fn set_media_spans(&mut self, media_spans: &[MediaSpan]) {
+        let _ = media_spans;
+    }
 }
 
 impl StateLease for Lease {
@@ -138,6 +144,10 @@ impl StateLease for Lease {
 
     fn advance_filled_tokens(&mut self, tokens: &[u32]) -> Result<(), PoolError> {
         Lease::advance_filled_tokens(self, tokens)
+    }
+
+    fn set_media_spans(&mut self, media_spans: &[MediaSpan]) {
+        Lease::set_media_spans(self, media_spans);
     }
 }
 
@@ -191,13 +201,27 @@ pub struct StepItem<'a, L> {
     pub produces_output: bool,
     pub sampling: SamplingParams,
     pub generated_so_far: usize,
+    /// Trailing speculative draft tokens inside `chunk_tokens` (`&[]` for non-speculative steps).
+    /// When non-empty (`K = draft_tokens.len()`), `chunk_tokens` ends with `draft_tokens` and has
+    /// length `> K`.
+    pub draft_tokens: &'a [u32],
+    /// Multimodal spans aligned to this sequence's prompt positions (empty for text-only requests).
+    pub media_spans: &'a [MediaSpan],
+    /// Opaque custom step payloads forwarded to `ModelPackage::plan_step` during ingestion.
+    pub custom_inputs: &'a Arc<BTreeMap<String, Vec<u8>>>,
 }
 
-/// Execution result of one forward + sampling step.
+/// Execution result of one forward + verification/sampling step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepExecOutput {
-    /// Sampled token per scheduled item (`Some` when `item.produces_output` is `true`).
-    pub sampled_tokens: Vec<Option<TokenOutput>>,
+    /// Emitted token sequence per scheduled item (empty when `!item.produces_output`; `1..=K+1`
+    /// tokens when `item.produces_output` is `true`).
+    pub emitted_tokens: Vec<Vec<TokenOutput>>,
+    /// Exact accepted prefix length inside `item.chunk_tokens` (`chunk_tokens.len()` when
+    /// non-speculative; `chunk_tokens.len() - K + accepted_drafts` for speculative verification).
+    pub accepted_chunk_lens: Vec<usize>,
+    /// Next-step speculative draft token proposals emitted per scheduled item (empty if none).
+    pub next_draft_tokens: Vec<Vec<u32>>,
     /// Measured (GPU) or interpolated (simulation) step duration in microseconds.
     pub step_us: u64,
     /// Dispatched `StepGraph` program name.
@@ -222,8 +246,13 @@ pub trait ExecutionBackend {
     fn pool_stats(&self, active_leases: &[&Self::Lease]) -> BackendPoolStats;
 
     /// Metadata-only local tier probe for the longest contiguous cached prefix of
-    /// `prompt_tokens[..max_tokens.min(prompt_tokens.len())]`.
-    fn probe_prefix(&self, prompt_tokens: &[u32], max_tokens: usize) -> PrefixProbe;
+    /// `prompt_tokens[..max_tokens.min(prompt_tokens.len())]` folding `media_spans`.
+    fn probe_prefix(
+        &self,
+        prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
+        max_tokens: usize,
+    ) -> PrefixProbe;
 
     /// Advances retired stream fences and asynchronous cache completions.
     fn poll_cache(&mut self) -> Result<(), FatalEngineError>;
@@ -238,11 +267,12 @@ pub trait ExecutionBackend {
     /// Allocates a fresh writable lease with capacity for `capacity_tokens` tokens.
     fn lease_cold(&mut self, capacity_tokens: usize) -> Result<Self::Lease, PoolError>;
 
-    /// Hydrates the longest cached prefix up to `max_hydrate_tokens` into a writable lease with
-    /// total capacity `capacity_tokens`, returning `(lease, hydrated_tokens)`.
+    /// Hydrates the longest cached prefix up to `max_hydrate_tokens` (folding `media_spans`) into
+    /// a writable lease with total capacity `capacity_tokens`, returning `(lease, hydrated_tokens)`.
     fn hydrate_prefix(
         &mut self,
         prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
         max_hydrate_tokens: usize,
         capacity_tokens: usize,
     ) -> Result<(Self::Lease, usize), PoolError>;
@@ -290,6 +320,40 @@ pub trait ExecutionBackend {
     /// Polls for updated raw `params.toml` text at a step boundary (schema owned by each scheduler).
     fn poll_params_toml(&mut self) -> Option<String> {
         None
+    }
+
+    /// Saves an ephemeral in-lease `PerSeq` recurrent-state savepoint prior to executing a
+    /// speculative verification chunk without touching the persistent prefix-cache catalog.
+    ///
+    /// Pure-paged backends return `Ok(())` immediately; hybrid backends returning `PoolError::Denied`
+    /// allow the scheduler to degrade that sequence to non-speculative (`K = 0`) for this step.
+    fn begin_speculative_step(&mut self, lease: &mut Self::Lease) -> Result<(), PoolError> {
+        let _ = lease;
+        Ok(())
+    }
+
+    /// Commits a speculative step where all draft tokens were accepted, discarding the scratch
+    /// savepoint with zero device copies.
+    fn commit_speculative_step(&mut self, lease: &mut Self::Lease) -> Result<(), FatalEngineError> {
+        let _ = lease;
+        Ok(())
+    }
+
+    /// Restores the saved pre-speculation `PerSeq` recurrent slot via zero-copy swap when one or
+    /// more draft tokens were rejected, preserving all `Paged` KV page reservations intact.
+    fn rollback_speculative_step(
+        &mut self,
+        lease: &mut Self::Lease,
+    ) -> Result<(), FatalEngineError> {
+        let _ = lease;
+        Ok(())
+    }
+
+    /// Returns `true` when `req_id` is marked for disaggregated P/D handoff export (in which case
+    /// schedulers suppress speculative drafting so the exported prompt state stays unrolled).
+    fn is_pd_export_active(&self, req_id: RequestId) -> bool {
+        let _ = req_id;
+        false
     }
 }
 

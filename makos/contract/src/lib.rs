@@ -38,10 +38,12 @@ pub use baseline_scheduler::{
     BaselineParams, BaselineScheduler, BaselineSchedulerFactory, plan_per_seq_snapshot_targets,
 };
 pub use bindings::{
-    BatchRole, GraphRoleBindings, InputRole, OutputRole, ProgramRoleBindings, ServingBindings,
-    StageRoleRequirements,
+    BatchRole, DraftLayout, GraphRoleBindings, InputRole, OutputRole, ProgramRoleBindings,
+    ServingBindings, StageRoleRequirements, resolve_draft_tokens_layout,
+    validate_draft_logits_layout,
 };
 pub use ledger::{LedgerError, RequestLedger};
+pub use makos_pool::{MediaModality, MediaSpan};
 pub use makos_step::{Diagnostic, ErrorCategory};
 pub use makos_weights::WeightBindings;
 pub use model::{
@@ -49,7 +51,8 @@ pub use model::{
     state_specs_from_graph,
 };
 pub use sampling::{
-    TopKStep, log_softmax_top_k, sample_from_logits, sample_from_logits_with_params,
+    SpeculativeVerifyResult, TopKStep, log_softmax_top_k, sample_from_logits,
+    sample_from_logits_with_params, verify_speculative_tokens,
 };
 pub use scheduler::{
     Scheduler, SchedulerDriver, SchedulerHandle, SchedulerLoop, SubmitHandle, spawn_scheduler,

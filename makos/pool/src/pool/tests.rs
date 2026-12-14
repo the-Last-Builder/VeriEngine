@@ -1073,6 +1073,7 @@ fn unaligned_hybrid_cosnapshot_nonblocking_hydrate_and_lru_sim_eviction() {
             tenant: TenantId::DEFAULT,
             local_prefix: None,
             prompt_tokens: &prompt,
+            media_spans: &[],
             max_hydrate_tokens: 6,
             target_tokens: 12,
             stream: None,
@@ -1098,6 +1099,7 @@ fn unaligned_hybrid_cosnapshot_nonblocking_hydrate_and_lru_sim_eviction() {
             tenant: TenantId(7),
             local_prefix: None,
             prompt_tokens: &prompt,
+            media_spans: &[],
             max_hydrate_tokens: 6,
             target_tokens: 8,
             stream: None,
@@ -1322,4 +1324,191 @@ fn per_seq_only_from_specs_clamps_unused_pages_and_leases_cleanly() {
     assert_eq!(pcfg.total_pages(), 16);
     assert_eq!(pcfg.total_slots(), 0);
     assert!(!pcfg.has_per_seq());
+}
+
+#[test]
+fn speculative_savepoint_begin_commit_rollback_zero_catalog_churn() {
+    let specs = vec![
+        StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 128,
+            tokens_per_page: 4,
+        },
+        StateSpec::PerSeq {
+            name: "rec".to_owned(),
+            bytes_per_seq: 512,
+        },
+    ];
+    let paged_sz = recommended_frame_size(&specs).unwrap();
+    let rec_sz = recommended_per_seq_frame_size(&specs).unwrap();
+    let ns = test_namespace(&specs, "speculative-savepoint");
+    let mut cache = open_cpu_cache(paged_sz, 8, rec_sz, 4);
+    let pool = Pool::new(PoolConfig::from_specs(&specs, 8, 4).unwrap(), ns).unwrap();
+
+    let (mut lease, _) = pool.lease(&mut cache, 16).unwrap();
+    let initial_pages = lease.page_table().to_vec();
+    let orig_slot = lease.slot_id().expect("initial per-seq slot");
+    assert_eq!(pool.stats(&cache).free_slots, 2);
+    assert_eq!(
+        cache
+            .tier_stats(PER_SEQ_ARENA, TierKind::Dram)
+            .unwrap()
+            .published_blocks,
+        0
+    );
+
+    // 1. Begin speculative step -> allocates 1 scratch slot, emits slot_copy(orig -> scratch),
+    //    inserts 0 catalog entries, preserves all PAGED_ARENA reservations.
+    let copy_plan = pool
+        .begin_speculative_step(&mut cache, &mut lease, None)
+        .unwrap();
+    let (src_slot, scratch_slot) = copy_plan.slot_copy.expect("slot_copy for scratch backup");
+    assert_eq!(src_slot, orig_slot);
+    assert_ne!(scratch_slot, orig_slot);
+    assert_eq!(lease.slot_id(), Some(orig_slot));
+    assert_eq!(lease.page_table(), initial_pages.as_slice());
+    assert_eq!(pool.stats(&cache).free_slots, 1);
+    assert_eq!(
+        cache
+            .tier_stats(PER_SEQ_ARENA, TierKind::Dram)
+            .unwrap()
+            .published_blocks,
+        0
+    );
+
+    // 2. Rollback -> zero-copy swap makes scratch_slot active and frees dirty orig_slot!
+    pool.rollback_speculative_step(&mut cache, &mut lease, None)
+        .unwrap();
+    let _ = pool.poll(&mut cache).unwrap();
+    assert_eq!(lease.slot_id(), Some(scratch_slot));
+    assert_eq!(lease.page_table(), initial_pages.as_slice());
+    assert_eq!(pool.stats(&cache).free_slots, 2);
+    assert_eq!(
+        cache
+            .tier_stats(PER_SEQ_ARENA, TierKind::Dram)
+            .unwrap()
+            .published_blocks,
+        0
+    );
+
+    // 3. Begin + commit -> frees scratch without swapping active slot.
+    let copy_plan2 = pool
+        .begin_speculative_step(&mut cache, &mut lease, None)
+        .unwrap();
+    assert_eq!(copy_plan2.slot_copy.unwrap().0, scratch_slot);
+    pool.commit_speculative_step(&mut cache, &mut lease, None)
+        .unwrap();
+    let _ = pool.poll(&mut cache).unwrap();
+    assert_eq!(lease.slot_id(), Some(scratch_slot));
+    assert_eq!(pool.stats(&cache).free_slots, 2);
+
+    // 4. Pool::rollback while a speculative savepoint is live frees the scratch slot cleanly.
+    let (ckpt_rb, _) = pool.checkpoint(&mut cache, &mut lease, None).unwrap();
+    let _ = pool
+        .begin_speculative_step(&mut cache, &mut lease, None)
+        .unwrap();
+    let _ = pool
+        .rollback(&mut cache, &mut lease, &ckpt_rb, None)
+        .unwrap();
+    drop(ckpt_rb);
+    let _ = pool.poll(&mut cache).unwrap();
+    let _ = evict_cold(&mut cache, PER_SEQ_ARENA, 8);
+    let _ = pool.poll(&mut cache).unwrap();
+    assert_eq!(pool.stats(&cache).free_slots, 2);
+
+    // 5. Abort while a speculative savepoint is live frees BOTH active and scratch slots with 0 leaks.
+    let _ = pool
+        .begin_speculative_step(&mut cache, &mut lease, None)
+        .unwrap();
+    assert_eq!(pool.stats(&cache).free_slots, 1);
+    pool.abort(&mut cache, lease, None).unwrap();
+    let _ = pool.poll(&mut cache).unwrap();
+    assert_eq!(pool.stats(&cache).free_pages, 8);
+    assert_eq!(pool.stats(&cache).free_slots, 3);
+    cache.shutdown().unwrap();
+}
+
+#[test]
+fn media_span_end_to_end_pool_isolation_across_page_boundaries_and_per_seq() {
+    let specs = vec![
+        StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 128,
+            tokens_per_page: 4,
+        },
+        StateSpec::PerSeq {
+            name: "rec".to_owned(),
+            bytes_per_seq: 512,
+        },
+    ];
+    let paged_sz = recommended_frame_size(&specs).unwrap();
+    let rec_sz = recommended_per_seq_frame_size(&specs).unwrap();
+    let ns = test_namespace(&specs, "media-span-isolation");
+    let mut cache = open_cpu_cache(paged_sz, 16, rec_sz, 8);
+    let pool = Pool::new(PoolConfig::from_specs(&specs, 16, 8).unwrap(), ns).unwrap();
+
+    // Identical placeholder token sequence [1, 2, 999, 999, 999, 999, 7, 8] with media spanning
+    // across the page 0 / page 1 boundary (positions 2..6 with tpp = 4).
+    let prompt: Vec<u32> = vec![1, 2, 999, 999, 999, 999, 7, 8, 9];
+    let span_a = [MediaSpan {
+        start_pos: 2,
+        token_len: 4,
+        modality: MediaModality::Image,
+        content_sha256: [0xAA; 32],
+    }];
+    let span_b = [MediaSpan {
+        start_pos: 2,
+        token_len: 4,
+        modality: MediaModality::Image,
+        content_sha256: [0xBB; 32],
+    }];
+
+    // Seed prefix for Image A across 2 full pages + PerSeq checkpoint at token 8.
+    let (mut lease_a, _) = pool.lease(&mut cache, 12).unwrap();
+    lease_a.set_media_spans(&span_a);
+    lease_a.advance_filled_tokens(&prompt[..8]).unwrap();
+    assert_eq!(
+        pool.seal_full_pages(&mut cache, &mut lease_a, None)
+            .unwrap(),
+        2
+    );
+    let (ckpt_a, _) = pool.checkpoint(&mut cache, &mut lease_a, None).unwrap();
+    drop(ckpt_a);
+    pool.abort(&mut cache, lease_a, None).unwrap();
+    let _ = pool.poll(&mut cache).unwrap();
+
+    // Probe & hydrate with Image A -> hits all 2 pages (8 tokens) and attaches span_a.
+    assert_eq!(
+        pool.probe_prefix_with_media(&cache, &prompt, &span_a, 8),
+        vec![TierKind::Dram, TierKind::Dram]
+    );
+    let bounds_a = pool.probe_hydratable_boundaries_with_media(&cache, &prompt, &span_a, 8);
+    assert_eq!(bounds_a.len(), 1);
+    assert_eq!(bounds_a[0].0, 8);
+
+    // Probe with Image B or text-only (&[]) -> MUST MISS completely (0 cross-contamination!).
+    assert!(
+        pool.probe_prefix_with_media(&cache, &prompt, &span_b, 8)
+            .is_empty()
+    );
+    assert!(pool.probe_prefix(&cache, &prompt, 8).is_empty());
+
+    let hyd_b = pool
+        .hydrate_from_cache_with_media(&mut cache, None, (&prompt, &span_b), 8, 12, None)
+        .unwrap();
+    assert_eq!(hyd_b.hydrated_tokens, 0);
+    assert_eq!(hyd_b.lease.media_spans(), &span_b);
+    pool.abort(&mut cache, hyd_b.lease, None).unwrap();
+
+    let hyd_a = pool
+        .hydrate_from_cache_with_media(&mut cache, None, (&prompt, &span_a), 8, 12, None)
+        .unwrap();
+    assert_eq!(hyd_a.hydrated_tokens, 8);
+    assert_eq!(hyd_a.lease.media_spans(), &span_a);
+    pool.abort(&mut cache, hyd_a.lease, None).unwrap();
+
+    let _ = pool.poll(&mut cache).unwrap();
+    let _ = evict_cold(&mut cache, PAGED_ARENA, 16);
+    let _ = evict_cold(&mut cache, PER_SEQ_ARENA, 8);
+    cache.shutdown().unwrap();
 }

@@ -1,6 +1,8 @@
 //! `/v1/completions` handler and streaming/non-streaming execution.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
@@ -97,6 +99,8 @@ pub(super) async fn completions_handler(
         want_logprobs: req.logprobs.is_some(),
         logit_mask,
         abort: AbortFlag::new(),
+        media_spans: Vec::new(),
+        custom_inputs: Arc::new(BTreeMap::new()),
     };
 
     let req_stream = engine.submit(queued)?;

@@ -34,9 +34,10 @@ pub use keys::{
 };
 pub use pd::{
     PdBlockGrant, PdExportJob, PdExportStep, PdExportTicket, PdImportJob, PdImportStep,
-    PdPeerHandshakeFrame, PdRankManifest, begin_pd_export, begin_pd_import, cancel_pd_import,
-    connect_pd_peer_qp, discard_inbound_grants, has_pending_pd_revokes, poll_pd_export,
-    poll_pd_import, register_pd_peer_channel, revoke_pd_export,
+    PdPeerHandshakeFrame, PdRankManifest, begin_pd_export, begin_pd_import,
+    begin_pd_import_with_media, cancel_pd_import, connect_pd_peer_qp, discard_inbound_grants,
+    has_pending_pd_revokes, poll_pd_export, poll_pd_import, register_pd_peer_channel,
+    revoke_pd_export,
 };
 pub use pool::{
     Checkpoint, CopyPlan, Denied, HydrateResult, Lease, NULL_SLOT_ID, PageNode, Pool, PoolConfig,

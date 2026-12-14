@@ -263,6 +263,8 @@ mod tests {
                 max_context_tokens: 64,
                 tool_parser_hint: None,
                 requires_turn_boundaries: false,
+                max_speculative_tokens: 0,
+                supported_modalities: Vec::new(),
             }
         }
 

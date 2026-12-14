@@ -15,6 +15,7 @@ use vericache::{
     StreamId, SubRange, TcpChannel, TenantId, TierKind, TransferOpts, VeriCache,
 };
 
+use crate::keys::MediaSpan;
 use crate::pool::hydrate::{HydrateJob, HydrateRequest, HydrateStep, begin_hydrate, poll_hydrate};
 use crate::pool::types::{HydrateResult, PoolError, map_cache_err};
 use crate::pool::{Checkpoint, Pool};
@@ -273,6 +274,7 @@ enum ImportPhase {
     WaitingGrants {
         expected_tags: Vec<(ObjectKey, u64)>,
         prompt_tokens: Vec<u32>,
+        media_spans: Vec<MediaSpan>,
         target_tokens: usize,
         stream: Option<StreamId>,
     },
@@ -613,14 +615,36 @@ pub fn revoke_pd_export(
     Ok(pending_count)
 }
 
-/// Validates `manifest` against this Decode [`Pool`]'s namespace (`layout_fingerprint`,
+/// Validates `manifest` against this consumer [`Pool`]'s namespace (`layout_fingerprint`,
 /// `weight_epoch`, `tokens_per_page`) and begins non-blocking P/D hydration backed directly
 /// by `VeriCache::StageDag`.
 pub fn begin_pd_import(
     pool: &Pool,
+    cache: &mut VeriCache,
+    manifest: &PdRankManifest,
+    prompt_tokens: &[u32],
+    target_tokens: usize,
+    stream: Option<StreamId>,
+) -> Result<PdImportJob, PoolError> {
+    begin_pd_import_with_media(
+        pool,
+        cache,
+        manifest,
+        prompt_tokens,
+        &[],
+        target_tokens,
+        stream,
+    )
+}
+
+/// Multimodal-aware variant of [`begin_pd_import`] folding `media_spans` into remote P/D key
+/// lookup and attaching them onto the hydrated [`Lease`].
+pub fn begin_pd_import_with_media(
+    pool: &Pool,
     _cache: &mut VeriCache,
     manifest: &PdRankManifest,
     prompt_tokens: &[u32],
+    media_spans: &[MediaSpan],
     target_tokens: usize,
     stream: Option<StreamId>,
 ) -> Result<PdImportJob, PoolError> {
@@ -694,6 +718,7 @@ pub fn begin_pd_import(
         phase: ImportPhase::WaitingGrants {
             expected_tags,
             prompt_tokens: prompt_tokens.to_vec(),
+            media_spans: media_spans.to_vec(),
             target_tokens,
             stream,
         },
@@ -731,6 +756,7 @@ pub fn poll_pd_import(
         ImportPhase::WaitingGrants {
             expected_tags,
             prompt_tokens,
+            media_spans,
             target_tokens,
             stream,
         } => {
@@ -744,6 +770,7 @@ pub fn poll_pd_import(
                 job.phase = ImportPhase::WaitingGrants {
                     expected_tags,
                     prompt_tokens,
+                    media_spans,
                     target_tokens,
                     stream,
                 };
@@ -767,6 +794,7 @@ pub fn poll_pd_import(
                     tenant: TenantId::DEFAULT,
                     local_prefix: None,
                     prompt_tokens: &prompt_tokens,
+                    media_spans: &media_spans,
                     max_hydrate_tokens: job.token_len,
                     target_tokens,
                     stream,

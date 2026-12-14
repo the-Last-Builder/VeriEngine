@@ -18,17 +18,17 @@ pub mod policy {
         /// Read-only snapshot of current pool occupancy, free capacity, and cached cold pages.
         fn pool_stats(&self, active_leases: &[&Self::Lease]) -> BackendPoolStats;
         /// Metadata-only local tier probe for the longest contiguous cached prefix of
-        /// `prompt_tokens[..max_tokens.min(prompt_tokens.len())]`.
-        fn probe_prefix(&self, prompt_tokens: &[u32], max_tokens: usize) -> PrefixProbe;
+        /// `prompt_tokens[..max_tokens.min(prompt_tokens.len())]` folding `media_spans`.
+        fn probe_prefix(&self, prompt_tokens: &[u32], media_spans: &[MediaSpan], max_tokens: usize) -> PrefixProbe;
         /// Advances retired stream fences and asynchronous cache completions.
         fn poll_cache(&mut self) -> Result<(), FatalEngineError>;
         /// Evicts cold unpinned cached pages/slots to reclaim capacity, returning the count freed.
         fn evict_cold(&mut self, target_pages: usize, target_slots: usize) -> Result<usize, FatalEngineError>;
         /// Allocates a fresh writable lease with capacity for `capacity_tokens` tokens.
         fn lease_cold(&mut self, capacity_tokens: usize) -> Result<Self::Lease, PoolError>;
-        /// Hydrates the longest cached prefix up to `max_hydrate_tokens` into a writable lease with
-        /// total capacity `capacity_tokens`, returning `(lease, hydrated_tokens)`.
-        fn hydrate_prefix(&mut self, prompt_tokens: &[u32], max_hydrate_tokens: usize, capacity_tokens: usize) -> Result<(Self::Lease, usize), PoolError>;
+        /// Hydrates the longest cached prefix up to `max_hydrate_tokens` (folding `media_spans`) into
+        /// a writable lease with total capacity `capacity_tokens`, returning `(lease, hydrated_tokens)`.
+        fn hydrate_prefix(&mut self, prompt_tokens: &[u32], media_spans: &[MediaSpan], max_hydrate_tokens: usize, capacity_tokens: usize) -> Result<(Self::Lease, usize), PoolError>;
         /// Extends an existing lease so it holds capacity for at least `new_capacity_tokens` tokens.
         fn grow_lease(&mut self, lease: &mut Self::Lease, new_capacity_tokens: usize) -> Result<(), PoolError>;
         /// Forks a writable child lease sharing `src`'s prefix up to `prefix_tokens` with capacity
@@ -45,6 +45,18 @@ pub mod policy {
         fn execute_step(&mut self, items: &[StepItem<'_, Self::Lease>]) -> Result<StepExecOutput, FatalEngineError>;
         /// Polls for updated raw `params.toml` text at a step boundary (schema owned by each scheduler).
         fn poll_params_toml(&mut self) -> Option<String>;
+        /// Saves an ephemeral in-lease `PerSeq` recurrent-state savepoint prior to executing a
+        /// speculative verification chunk without touching the persistent prefix-cache catalog.
+        fn begin_speculative_step(&mut self, lease: &mut Self::Lease) -> Result<(), PoolError>;
+        /// Commits a speculative step where all draft tokens were accepted, discarding the scratch
+        /// savepoint with zero device copies.
+        fn commit_speculative_step(&mut self, lease: &mut Self::Lease) -> Result<(), FatalEngineError>;
+        /// Restores the saved pre-speculation `PerSeq` recurrent slot via zero-copy swap when one or
+        /// more draft tokens were rejected, preserving all `Paged` KV page reservations intact.
+        fn rollback_speculative_step(&mut self, lease: &mut Self::Lease) -> Result<(), FatalEngineError>;
+        /// Returns `true` when `req_id` is marked for disaggregated P/D handoff export (in which case
+        /// schedulers suppress speculative drafting so the exported prompt state stays unrolled).
+        fn is_pd_export_active(&self, req_id: RequestId) -> bool;
     }
 
     /// Single token-level scheduler interface exposed to frontends and CLIs (pure host, zero CUDA).
@@ -107,6 +119,8 @@ pub mod policy {
         fn tokens_per_page(&self) -> u32;
         /// Monotonically appends newly computed token IDs after a forward step completes.
         fn advance_filled_tokens(&mut self, tokens: &[u32]) -> Result<(), PoolError>;
+        /// Attaches multimodal [`MediaSpan`] descriptors folded into prefix-cache key derivation.
+        fn set_media_spans(&mut self, media_spans: &[MediaSpan]);
     }
 
     /// Reference continuous-batching [`Scheduler`] generic over any [`ExecutionBackend`].
@@ -255,6 +269,8 @@ pub mod policy {
         pub sampling: SamplingParams,
         pub want_logprobs: bool,
         pub logit_mask: Option<Vec<u8>>,
+        pub media_spans: Vec<MediaSpan>,
+        pub custom_inputs: Arc<BTreeMap<String, Vec<u8>>>,
         pub abort: AbortFlag,
     }
 
@@ -278,12 +294,16 @@ pub mod policy {
         pub aborted_total: u64,
         pub active_pages: usize,
         pub cached_pages: usize,
+        pub spec_drafted_tokens: u64,
+        pub spec_accepted_tokens: u64,
     }
 
-    /// Execution result of one forward + sampling step.
+    /// Execution result of one forward + verification/sampling step.
     // traits: Clone, Debug, PartialEq, Send, Sync
     pub struct StepExecOutput {
-        pub sampled_tokens: Vec<Option<TokenOutput>>,
+        pub emitted_tokens: Vec<Vec<TokenOutput>>,
+        pub accepted_chunk_lens: Vec<usize>,
+        pub next_draft_tokens: Vec<Vec<u32>>,
         pub step_us: u64,
         pub program_name: String,
     }
@@ -298,6 +318,9 @@ pub mod policy {
         pub produces_output: bool,
         pub sampling: SamplingParams,
         pub generated_so_far: usize,
+        pub draft_tokens: &'a [u32],
+        pub media_spans: &'a [MediaSpan],
+        pub custom_inputs: &'a Arc<BTreeMap<String, Vec<u8>>>,
     }
 
     /// Batched outputs emitted once per scheduler step toward the frontend demultiplexer.
@@ -472,6 +495,12 @@ pub mod policy {
         InvalidBoundary {
             boundary: usize,
             prompt_tokens: usize,
+        },
+        UnsupportedModality {
+            modality: MediaModality,
+        },
+        InvalidMediaSpan {
+            detail: String,
         },
     }
 

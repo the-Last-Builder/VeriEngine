@@ -53,9 +53,10 @@ pub mod weights {
 pub mod model {
     #[doc(inline)]
     pub use makos_contract::{
-        BatchRole, Capabilities, ChatMessage, ChatRole, History, InputRole, ModelPackage,
-        ModelTokenizer, OutputRole, SamplingParams, ServingBindings, StepBatch, StepDispatch,
-        StepInputs, pack_page_tables,
+        BatchRole, Capabilities, ChatMessage, ChatRole, History, InputRole, MediaModality,
+        MediaSpan, ModelPackage, ModelTokenizer, OutputRole, SamplingParams, ServingBindings,
+        SpeculativeVerifyResult, StepBatch, StepDispatch, StepInputs, pack_page_tables,
+        verify_speculative_tokens,
     };
     #[doc(inline)]
     pub use makos_pool::NULL_SLOT_ID;
@@ -96,8 +97,9 @@ pub mod app {
 pub mod serve {
     #[doc(inline)]
     pub use makos_serve::{
-        ChatTemplateConfig, DefaultSampling, IncrementalDetokenizer, RenderedChat, ServeCliArgs,
-        ServeCliDefaults, ServeError, TextFrontend, run_serve_cli, run_serve_cli_with_scheduler,
+        ChatTemplateConfig, DefaultSampling, IncrementalDetokenizer, MediaContentItem,
+        MediaPreprocessor, PreprocessedMedia, RenderedChat, ServeCliArgs, ServeCliDefaults,
+        ServeError, TextFrontend, run_serve_cli, run_serve_cli_with_scheduler,
         try_parse_serve_cli_from,
     };
 }

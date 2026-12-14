@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use makos_contract::{Diagnostic, History, ModelTokenizer};
+use makos_contract::{Diagnostic, History, MediaModality, MediaSpan, ModelTokenizer};
 use minijinja::value::Kwargs;
 use minijinja::{
     Environment, Error as JinjaError, ErrorKind as JinjaErrorKind, Value as JinjaValue,
@@ -47,6 +47,40 @@ pub struct ChatTemplateConfig {
     pub default_sampling: DefaultSampling,
 }
 
+/// One multimodal content item extracted from an OpenAI chat message content array.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MediaContentItem {
+    /// Image reference (`data:` URI or URL) with optional detail hint.
+    ImageUrl { url: String, detail: Option<String> },
+    /// Audio URL reference.
+    AudioUrl { url: String },
+    /// Inline base64-encoded audio payload and format (for example, `"wav"` or `"mp3"`).
+    InputAudio { data: String, format: String },
+    /// Video URL reference with optional sampling frame-rate hint.
+    VideoUrl { url: String, fps: Option<f64> },
+}
+
+/// Preprocessed multimodal payload returned by a model-supplied [`MediaPreprocessor`].
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreprocessedMedia {
+    /// Non-empty placeholder token sequence spliced into the prompt at the media's position.
+    pub placeholder_tokens: Vec<u32>,
+    /// Modality classification validated against advertised engine capabilities.
+    pub modality: MediaModality,
+    /// Content digest folded into prefix-cache keys to isolate distinct payloads sharing placeholders.
+    pub content_sha256: [u8; 32],
+    /// Opaque named custom step input buffers forwarded to the model package's step planner.
+    pub custom_inputs: BTreeMap<String, Vec<u8>>,
+}
+
+/// Pluggable multimodal preprocessor translating OpenAI media content items into placeholder
+/// tokens, cache-isolating content digests, and custom step input buffers.
+pub trait MediaPreprocessor: Send + Sync {
+    /// Decodes and preprocesses a single multimodal content item prior to scheduling.
+    fn preprocess(&self, item: &MediaContentItem) -> Result<PreprocessedMedia, ServeError>;
+}
+
 /// Output of rendering and tokenizing a chat conversation.
 #[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +93,10 @@ pub struct RenderedChat {
     pub history: History,
     /// Whether the rendered generation prompt ends inside an opened `<think>` tag.
     pub prompt_starts_reasoning: bool,
+    /// Multimodal spans aligned to rendered occurrence positions inside `prompt_tokens`.
+    pub media_spans: Vec<MediaSpan>,
+    /// Merged custom step input buffers ordered by rendered media occurrence.
+    pub custom_inputs: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Deserialize)]
@@ -119,11 +157,19 @@ enum EosTokenIdField {
 
 struct CompiledChatTemplate {
     env: Environment<'static>,
+    source: String,
     bos_token: Option<String>,
     eos_token: Option<String>,
 }
 
-/// Model-agnostic text frontend owning the tokenizer and optional Jinja chat template.
+struct EncodedMultimodalPrompt {
+    tokens: Vec<u32>,
+    media_spans: Vec<MediaSpan>,
+    custom_inputs: BTreeMap<String, Vec<u8>>,
+}
+
+/// Model-agnostic text frontend owning the tokenizer, optional Jinja chat template, and optional
+/// multimodal preprocessor.
 #[must_use]
 pub struct TextFrontend {
     tokenizer: Arc<Tokenizer>,
@@ -132,6 +178,7 @@ pub struct TextFrontend {
     special_tokens: BTreeSet<String>,
     default_enable_thinking: Option<bool>,
     default_sampling: DefaultSampling,
+    media_preprocessor: Option<Arc<dyn MediaPreprocessor>>,
 }
 
 impl TextFrontend {
@@ -270,12 +317,13 @@ impl TextFrontend {
                 );
                 env.add_filter("tojson", filter_tojson);
                 env.add_filter("dictsort", filter_dictsort);
-                env.add_template_owned(CHAT_TEMPLATE_NAME.to_owned(), normalized)
+                env.add_template_owned(CHAT_TEMPLATE_NAME.to_owned(), normalized.clone())
                     .map_err(|err| {
                         ServeError::config(format!("invalid chat template syntax: {err}"))
                     })?;
                 Some(CompiledChatTemplate {
                     env,
+                    source: normalized,
                     bos_token: config.bos_token,
                     eos_token: config.eos_token,
                 })
@@ -297,7 +345,19 @@ impl TextFrontend {
             special_tokens,
             default_enable_thinking: config.default_enable_thinking,
             default_sampling: config.default_sampling,
+            media_preprocessor: None,
         })
+    }
+
+    /// Attaches a model-supplied [`MediaPreprocessor`] enabling multimodal OpenAI chat parts.
+    pub fn with_media_preprocessor(mut self, preprocessor: Arc<dyn MediaPreprocessor>) -> Self {
+        self.media_preprocessor = Some(preprocessor);
+        self
+    }
+
+    /// Returns `true` when a [`MediaPreprocessor`] is attached to this frontend.
+    pub fn has_media_preprocessor(&self) -> bool {
+        self.media_preprocessor.is_some()
     }
 
     /// Default sampling hyperparameters loaded from `generation_config.json` (if any).
@@ -374,10 +434,20 @@ impl TextFrontend {
             ));
         }
 
+        let mut media_items: Vec<PreprocessedMedia> = Vec::new();
+        let sentinel_prefix = self.pick_collision_free_sentinel_prefix(messages);
         let normalized_messages: Vec<JsonValue> = messages
             .iter()
             .enumerate()
-            .map(|(idx, msg)| normalize_chat_message(msg, idx))
+            .map(|(idx, msg)| {
+                normalize_chat_message(
+                    msg,
+                    idx,
+                    self.media_preprocessor.as_deref(),
+                    &sentinel_prefix,
+                    &mut media_items,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
 
         let tools_json = tools
@@ -408,7 +478,17 @@ impl TextFrontend {
             &merged_kwargs,
         )?;
         let add_special_tokens = !self.has_chat_template();
-        let prompt_tokens = self.encode(&prompt_text, add_special_tokens)?;
+        let EncodedMultimodalPrompt {
+            tokens: prompt_tokens,
+            media_spans,
+            custom_inputs,
+        } = self.encode_rendered_with_media(
+            &prompt_text,
+            &sentinel_prefix,
+            &media_items,
+            add_special_tokens,
+            true,
+        )?;
 
         let history = if compute_turn_boundaries {
             let mut turn_end_tokens = Vec::new();
@@ -429,7 +509,17 @@ impl TextFrontend {
                     Ok(text) => text,
                     Err(_) => continue,
                 };
-                let Ok(prefix_tokens) = self.encode(&prefix_text, add_special_tokens) else {
+                let Ok(EncodedMultimodalPrompt {
+                    tokens: prefix_tokens,
+                    ..
+                }) = self.encode_rendered_with_media(
+                    &prefix_text,
+                    &sentinel_prefix,
+                    &media_items,
+                    add_special_tokens,
+                    false,
+                )
+                else {
                     continue;
                 };
                 let len = prefix_tokens.len();
@@ -458,7 +548,151 @@ impl TextFrontend {
             prompt_tokens,
             history,
             prompt_starts_reasoning,
+            media_spans,
+            custom_inputs,
         })
+    }
+
+    fn pick_collision_free_sentinel_prefix(&self, messages: &[ChatMessage]) -> String {
+        let mut nonce = 0u64;
+        loop {
+            let candidate = format!("<<__MAKOS_MEDIA_{nonce}_");
+            let collides_template = self.chat_template.as_ref().is_some_and(|tpl| {
+                tpl.source.contains(&candidate)
+                    || tpl
+                        .bos_token
+                        .as_deref()
+                        .is_some_and(|s| s.contains(&candidate))
+                    || tpl
+                        .eos_token
+                        .as_deref()
+                        .is_some_and(|s| s.contains(&candidate))
+            });
+            if !collides_template && !messages_contain_substring(messages, &candidate) {
+                return candidate;
+            }
+            nonce = nonce.saturating_add(1);
+        }
+    }
+
+    fn encode_rendered_with_media(
+        &self,
+        rendered: &str,
+        sentinel_prefix: &str,
+        media_items: &[PreprocessedMedia],
+        add_special_tokens: bool,
+        require_all_items: bool,
+    ) -> Result<EncodedMultimodalPrompt, ServeError> {
+        if media_items.is_empty() {
+            let tokens = self.encode(rendered, add_special_tokens)?;
+            return Ok(EncodedMultimodalPrompt {
+                tokens,
+                media_spans: Vec::new(),
+                custom_inputs: BTreeMap::new(),
+            });
+        }
+
+        let (prefix_specials, suffix_specials) = if add_special_tokens {
+            self.detect_outer_special_tokens()?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let mut tokens = Vec::new();
+        tokens.extend_from_slice(&prefix_specials);
+        let mut media_spans = Vec::new();
+        let mut custom_inputs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut seen_ids = BTreeSet::new();
+        let mut rest = rendered;
+
+        while let Some(pos) = rest.find(sentinel_prefix) {
+            let before = &rest[..pos];
+            if !before.is_empty() {
+                tokens.extend_from_slice(&self.encode(before, false)?);
+            }
+            let after_prefix = &rest[pos + sentinel_prefix.len()..];
+            let Some(end_rel) = after_prefix.find("__>>") else {
+                return Err(ServeError::bad_request(
+                    Some("messages"),
+                    "chat_template_error",
+                    "chat template corrupted a multimodal content placeholder",
+                ));
+            };
+            let id_str = &after_prefix[..end_rel];
+            let id = id_str.parse::<usize>().map_err(|_| {
+                ServeError::bad_request(
+                    Some("messages"),
+                    "chat_template_error",
+                    "chat template produced an invalid multimodal placeholder index",
+                )
+            })?;
+            let Some(item) = media_items.get(id) else {
+                return Err(ServeError::bad_request(
+                    Some("messages"),
+                    "chat_template_error",
+                    "chat template referenced an out-of-range multimodal placeholder",
+                ));
+            };
+            if !seen_ids.insert(id) {
+                return Err(ServeError::bad_request(
+                    Some("messages"),
+                    "chat_template_error",
+                    "chat template duplicated a multimodal content placeholder",
+                ));
+            }
+            let start_pos = tokens.len();
+            tokens.extend_from_slice(&item.placeholder_tokens);
+            media_spans.push(MediaSpan {
+                start_pos,
+                token_len: item.placeholder_tokens.len(),
+                modality: item.modality,
+                content_sha256: item.content_sha256,
+            });
+            for (buf_name, payload) in &item.custom_inputs {
+                custom_inputs
+                    .entry(buf_name.clone())
+                    .or_default()
+                    .extend_from_slice(payload);
+            }
+            rest = &after_prefix[end_rel + 4..];
+        }
+
+        if require_all_items && seen_ids.len() != media_items.len() {
+            return Err(ServeError::bad_request(
+                Some("messages"),
+                "chat_template_error",
+                "chat template omitted one or more multimodal content placeholders",
+            ));
+        }
+
+        if !rest.is_empty() {
+            tokens.extend_from_slice(&self.encode(rest, false)?);
+        }
+        tokens.extend_from_slice(&suffix_specials);
+        Ok(EncodedMultimodalPrompt {
+            tokens,
+            media_spans,
+            custom_inputs,
+        })
+    }
+
+    fn detect_outer_special_tokens(&self) -> Result<(Vec<u32>, Vec<u32>), ServeError> {
+        let probe_raw = self.encode("a", false)?;
+        let probe_sp = self.encode("a", true)?;
+        if probe_raw.is_empty() || probe_sp.len() < probe_raw.len() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if let Some(idx) = probe_sp
+            .windows(probe_raw.len())
+            .position(|win| win == probe_raw.as_slice())
+        {
+            Ok((
+                probe_sp[..idx].to_vec(),
+                probe_sp[idx + probe_raw.len()..].to_vec(),
+            ))
+        } else {
+            Ok((Vec::new(), Vec::new()))
+        }
     }
 
     /// Renders a model-agnostic `ChatMessage` conversation through the loaded chat template
@@ -551,6 +785,8 @@ impl TextFrontend {
             prompt_tokens,
             history,
             prompt_starts_reasoning,
+            media_spans: Vec::new(),
+            custom_inputs: BTreeMap::new(),
         })
     }
 
@@ -642,7 +878,58 @@ impl ModelTokenizer for TextFrontend {
     }
 }
 
-fn normalize_message_content(content: &MessageContent, index: usize) -> Result<String, ServeError> {
+fn content_contains_substring(content: &MessageContent, needle: &str) -> bool {
+    match content {
+        MessageContent::Text(text) => text.contains(needle),
+        MessageContent::Parts(parts) => parts.iter().any(|part| match part {
+            ContentPart::Text { text } => text.contains(needle),
+            ContentPart::Refusal { refusal } => refusal.contains(needle),
+            _ => false,
+        }),
+    }
+}
+
+fn messages_contain_substring(messages: &[ChatMessage], needle: &str) -> bool {
+    messages.iter().any(|msg| match msg {
+        ChatMessage::System { content, name, .. }
+        | ChatMessage::Developer { content, name, .. }
+        | ChatMessage::Root { content, name }
+        | ChatMessage::User { content, name, .. } => {
+            content_contains_substring(content, needle)
+                || name.as_deref().is_some_and(|n| n.contains(needle))
+        }
+        ChatMessage::Assistant {
+            content,
+            name,
+            reasoning,
+            ..
+        } => {
+            content
+                .as_ref()
+                .is_some_and(|c| content_contains_substring(c, needle))
+                || name.as_deref().is_some_and(|n| n.contains(needle))
+                || reasoning
+                    .text
+                    .as_deref()
+                    .is_some_and(|r| r.contains(needle))
+        }
+        ChatMessage::Tool {
+            content,
+            tool_call_id,
+        } => content_contains_substring(content, needle) || tool_call_id.contains(needle),
+        ChatMessage::Function { content, name } => {
+            content.as_deref().is_some_and(|c| c.contains(needle)) || name.contains(needle)
+        }
+    })
+}
+
+fn normalize_message_content(
+    content: &MessageContent,
+    index: usize,
+    preprocessor: Option<&dyn MediaPreprocessor>,
+    sentinel_prefix: &str,
+    media_items: &mut Vec<PreprocessedMedia>,
+) -> Result<String, ServeError> {
     match content {
         MessageContent::Text(text) => Ok(text.clone()),
         MessageContent::Parts(parts) => {
@@ -650,12 +937,68 @@ fn normalize_message_content(content: &MessageContent, index: usize) -> Result<S
             for part in parts {
                 match part {
                     ContentPart::Text { text } => joined.push_str(text),
-                    _ => {
+                    ContentPart::Refusal { refusal } => joined.push_str(refusal),
+                    ContentPart::ImageUrl { image_url } => {
+                        let item = MediaContentItem::ImageUrl {
+                            url: image_url.url.clone(),
+                            detail: image_url.detail.clone(),
+                        };
+                        append_preprocessed_media(
+                            &item,
+                            index,
+                            preprocessor,
+                            sentinel_prefix,
+                            media_items,
+                            &mut joined,
+                        )?;
+                    }
+                    ContentPart::AudioUrl { audio_url } => {
+                        let item = MediaContentItem::AudioUrl {
+                            url: audio_url.url.clone(),
+                        };
+                        append_preprocessed_media(
+                            &item,
+                            index,
+                            preprocessor,
+                            sentinel_prefix,
+                            media_items,
+                            &mut joined,
+                        )?;
+                    }
+                    ContentPart::InputAudio { input_audio } => {
+                        let item = MediaContentItem::InputAudio {
+                            data: input_audio.data.clone(),
+                            format: input_audio.format.clone(),
+                        };
+                        append_preprocessed_media(
+                            &item,
+                            index,
+                            preprocessor,
+                            sentinel_prefix,
+                            media_items,
+                            &mut joined,
+                        )?;
+                    }
+                    ContentPart::VideoUrl { video_url } => {
+                        let item = MediaContentItem::VideoUrl {
+                            url: video_url.url.clone(),
+                            fps: video_url.fps,
+                        };
+                        append_preprocessed_media(
+                            &item,
+                            index,
+                            preprocessor,
+                            sentinel_prefix,
+                            media_items,
+                            &mut joined,
+                        )?;
+                    }
+                    ContentPart::Unknown(_) => {
                         return Err(ServeError::bad_request(
                             Some("messages"),
                             "unsupported_multimodal_content",
                             format!(
-                                "messages[{index}] contains non-text content part, which is not supported"
+                                "messages[{index}] contains an unknown non-text content part, which is not supported"
                             ),
                         ));
                     }
@@ -666,14 +1009,61 @@ fn normalize_message_content(content: &MessageContent, index: usize) -> Result<S
     }
 }
 
-fn normalize_chat_message(msg: &ChatMessage, index: usize) -> Result<JsonValue, ServeError> {
+fn append_preprocessed_media(
+    item: &MediaContentItem,
+    index: usize,
+    preprocessor: Option<&dyn MediaPreprocessor>,
+    sentinel_prefix: &str,
+    media_items: &mut Vec<PreprocessedMedia>,
+    out_text: &mut String,
+) -> Result<(), ServeError> {
+    let Some(pre) = preprocessor else {
+        return Err(ServeError::bad_request(
+            Some("messages"),
+            "unsupported_multimodal_content",
+            format!(
+                "messages[{index}] contains non-text content part, which is not supported without a configured MediaPreprocessor"
+            ),
+        ));
+    };
+    let processed = pre.preprocess(item)?;
+    if processed.placeholder_tokens.is_empty() {
+        return Err(ServeError::bad_request(
+            Some("messages"),
+            "invalid_media_span",
+            format!(
+                "MediaPreprocessor returned 0 placeholder tokens for multimodal item in messages[{index}]"
+            ),
+        ));
+    }
+    let id = media_items.len();
+    media_items.push(processed);
+    out_text.push_str(sentinel_prefix);
+    out_text.push_str(&id.to_string());
+    out_text.push_str("__>>");
+    Ok(())
+}
+
+fn normalize_chat_message(
+    msg: &ChatMessage,
+    index: usize,
+    preprocessor: Option<&dyn MediaPreprocessor>,
+    sentinel_prefix: &str,
+    media_items: &mut Vec<PreprocessedMedia>,
+) -> Result<JsonValue, ServeError> {
     let mut obj = JsonMap::new();
     match msg {
         ChatMessage::System { content, name, .. } => {
             obj.insert("role".to_owned(), JsonValue::String("system".to_owned()));
             obj.insert(
                 "content".to_owned(),
-                JsonValue::String(normalize_message_content(content, index)?),
+                JsonValue::String(normalize_message_content(
+                    content,
+                    index,
+                    preprocessor,
+                    sentinel_prefix,
+                    media_items,
+                )?),
             );
             if let Some(name) = name {
                 obj.insert("name".to_owned(), JsonValue::String(name.clone()));
@@ -683,7 +1073,13 @@ fn normalize_chat_message(msg: &ChatMessage, index: usize) -> Result<JsonValue, 
             obj.insert("role".to_owned(), JsonValue::String("system".to_owned()));
             obj.insert(
                 "content".to_owned(),
-                JsonValue::String(normalize_message_content(content, index)?),
+                JsonValue::String(normalize_message_content(
+                    content,
+                    index,
+                    preprocessor,
+                    sentinel_prefix,
+                    media_items,
+                )?),
             );
             if let Some(name) = name {
                 obj.insert("name".to_owned(), JsonValue::String(name.clone()));
@@ -693,7 +1089,13 @@ fn normalize_chat_message(msg: &ChatMessage, index: usize) -> Result<JsonValue, 
             obj.insert("role".to_owned(), JsonValue::String("system".to_owned()));
             obj.insert(
                 "content".to_owned(),
-                JsonValue::String(normalize_message_content(content, index)?),
+                JsonValue::String(normalize_message_content(
+                    content,
+                    index,
+                    preprocessor,
+                    sentinel_prefix,
+                    media_items,
+                )?),
             );
             if let Some(name) = name {
                 obj.insert("name".to_owned(), JsonValue::String(name.clone()));
@@ -703,7 +1105,13 @@ fn normalize_chat_message(msg: &ChatMessage, index: usize) -> Result<JsonValue, 
             obj.insert("role".to_owned(), JsonValue::String("user".to_owned()));
             obj.insert(
                 "content".to_owned(),
-                JsonValue::String(normalize_message_content(content, index)?),
+                JsonValue::String(normalize_message_content(
+                    content,
+                    index,
+                    preprocessor,
+                    sentinel_prefix,
+                    media_items,
+                )?),
             );
             if let Some(name) = name {
                 obj.insert("name".to_owned(), JsonValue::String(name.clone()));
@@ -720,7 +1128,13 @@ fn normalize_chat_message(msg: &ChatMessage, index: usize) -> Result<JsonValue, 
             if let Some(content) = content {
                 obj.insert(
                     "content".to_owned(),
-                    JsonValue::String(normalize_message_content(content, index)?),
+                    JsonValue::String(normalize_message_content(
+                        content,
+                        index,
+                        preprocessor,
+                        sentinel_prefix,
+                        media_items,
+                    )?),
                 );
             } else {
                 obj.insert("content".to_owned(), JsonValue::Null);
@@ -750,7 +1164,13 @@ fn normalize_chat_message(msg: &ChatMessage, index: usize) -> Result<JsonValue, 
             obj.insert("role".to_owned(), JsonValue::String("tool".to_owned()));
             obj.insert(
                 "content".to_owned(),
-                JsonValue::String(normalize_message_content(content, index)?),
+                JsonValue::String(normalize_message_content(
+                    content,
+                    index,
+                    preprocessor,
+                    sentinel_prefix,
+                    media_items,
+                )?),
             );
             obj.insert(
                 "tool_call_id".to_owned(),

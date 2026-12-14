@@ -2,13 +2,35 @@
 //! with the model-agnostic shared runtime and verification harness.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use makos_pool::StateSpec;
+use makos_pool::{MediaSpan, StateSpec};
 use makos_step::{
     BufferKind, DType, StateKind, StepGraph, VerifiedStepGraph, WeightOrigin, graph_ir,
 };
 use makos_weights::{WeightBind, WeightBindings};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+mod wire_arc_custom_inputs {
+    use super::*;
+
+    type CustomInputMap = BTreeMap<String, Vec<u8>>;
+
+    pub(super) fn serialize<S: Serializer>(
+        items: &[Arc<CustomInputMap>],
+        ser: S,
+    ) -> Result<S::Ok, S::Error> {
+        let refs: Vec<&CustomInputMap> = items.iter().map(Arc::as_ref).collect();
+        refs.serialize(ser)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        de: D,
+    ) -> Result<Vec<Arc<CustomInputMap>>, D::Error> {
+        let raw = Vec::<CustomInputMap>::deserialize(de)?;
+        Ok(raw.into_iter().map(Arc::new).collect())
+    }
+}
 
 use crate::bindings::ServingBindings;
 use crate::types::Capabilities;
@@ -91,6 +113,14 @@ pub struct StepBatch {
     pub page_tables: BTreeMap<String, Vec<u32>>,
     /// Per-sequence slot IDs keyed by declared `PerSeq` state name (`0` = reserved null slot).
     pub slot_ids: BTreeMap<String, Vec<u32>>,
+    /// Optional per-sequence multimodal content spans aligned to each sequence's prompt positions
+    /// (empty when all sequences in the step are text-only).
+    #[serde(default)]
+    pub seq_media_spans: Vec<Vec<MediaSpan>>,
+    /// Optional per-sequence opaque custom byte payloads forwarded from [`crate::QueuedRequest`]
+    /// for model-defined `InputRole::Custom` staging inside [`ModelPackage::plan_step`].
+    #[serde(default, with = "wire_arc_custom_inputs")]
+    pub seq_custom_inputs: Vec<Arc<BTreeMap<String, Vec<u8>>>>,
 }
 
 /// Named runtime variables and host byte payloads populated by [`ModelPackage::plan_step`].

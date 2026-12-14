@@ -16,7 +16,7 @@ use vericache::{
     BlockRef, BlockState, EventFence, MutBlock, ObjectKey, StreamId, SyncToken, VeriCache,
 };
 
-use crate::keys::PrefixHasher;
+use crate::keys::{MediaSpan, PrefixHasher};
 
 use super::types::PoolError;
 
@@ -131,8 +131,9 @@ impl PageNode {
         }
     }
 
-    /// Collects all nodes from root through this node and computes the exact [`PrefixHasher`].
-    pub(super) fn compute_prefix_hasher(&self) -> PrefixHasher {
+    /// Collects all nodes from root through this node and computes the exact [`PrefixHasher`]
+    /// folding any overlapping [`MediaSpan`]s at their logical token positions.
+    pub(super) fn compute_prefix_hasher_with_media(&self, media: &[MediaSpan]) -> PrefixHasher {
         let mut slices: Vec<&[u32]> = Vec::with_capacity(self.depth);
         slices.push(&self.tokens);
         let mut cur = self.parent.as_ref();
@@ -142,8 +143,10 @@ impl PageNode {
         }
         slices.reverse();
         let mut hasher = PrefixHasher::new();
+        let mut pos = 0usize;
         for slice in slices {
-            hasher.update_tokens(slice);
+            hasher.update_tokens_with_media(pos, slice, media);
+            pos = pos.saturating_add(slice.len());
         }
         hasher
     }
@@ -213,6 +216,7 @@ pub struct Checkpoint {
     pub(super) slot: Option<BlockRef>,
     pub(super) sealed_hasher: PrefixHasher,
     pub(super) partial_tail_tokens: Vec<u32>,
+    pub(super) media_spans: Arc<[MediaSpan]>,
 }
 
 impl Checkpoint {
@@ -301,9 +305,11 @@ pub struct Lease {
     pub(super) reserved: VecDeque<MutBlock>,
     pub(super) page_table: Vec<u32>,
     pub(super) slot: Option<MutBlock>,
+    pub(super) speculative_slot: Option<MutBlock>,
     pub(super) filled_len: usize,
     pub(super) sealed_hasher: PrefixHasher,
     pub(super) unsealed_tokens: Vec<u32>,
+    pub(super) media_spans: Arc<[MediaSpan]>,
     pub(super) in_flight_stream: Option<StreamId>,
 }
 
@@ -375,13 +381,27 @@ impl Lease {
         self.slot.as_ref().map(MutBlock::slot_index)
     }
 
+    /// Attaches multimodal [`MediaSpan`] descriptors folded into prefix-cache key derivation
+    /// for every token position covered by this lease.
+    pub fn set_media_spans(&mut self, spans: &[MediaSpan]) {
+        self.media_spans = Arc::from(spans);
+    }
+
+    /// Returns the multimodal [`MediaSpan`] descriptors attached to this lease.
+    pub fn media_spans(&self) -> &[MediaSpan] {
+        &self.media_spans
+    }
+
     /// Computes the exact 32-byte prefix digest covering `0..self.filled_len()`.
     pub(super) fn current_prefix_digest(&self) -> [u8; 32] {
         if self.unsealed_tokens.is_empty() {
             self.sealed_hasher.digest()
         } else {
             let mut h = self.sealed_hasher.clone();
-            h.update_tokens(&self.unsealed_tokens);
+            let start_pos = self
+                .shared_pages
+                .saturating_mul(usize::try_from(self.tokens_per_page).unwrap_or(0));
+            h.update_tokens_with_media(start_pos, &self.unsealed_tokens, &self.media_spans);
             h.digest()
         }
     }
@@ -421,7 +441,8 @@ impl Lease {
                     detail: "filled_len overflow in advance_filled_tokens".to_owned(),
                 })?;
         if self.unpaged {
-            self.sealed_hasher.update_tokens(tokens);
+            self.sealed_hasher
+                .update_tokens_with_media(self.filled_len, tokens, &self.media_spans);
         } else {
             let cap = self.capacity_tokens();
             if new_len > cap {
@@ -447,6 +468,9 @@ impl Lease {
         if let Some(ref mut slot) = self.slot {
             slot.set_drop_fence(stream);
         }
+        if let Some(ref mut spec_slot) = self.speculative_slot {
+            spec_slot.set_drop_fence(stream);
+        }
     }
 
     /// Currently associated in-flight compute stream, if any.
@@ -465,6 +489,9 @@ impl Lease {
         }
         if let Some(ref slot) = self.slot {
             cache.record_mut_access(slot, sync);
+        }
+        if let Some(ref spec_slot) = self.speculative_slot {
+            cache.record_mut_access(spec_slot, sync);
         }
     }
 }

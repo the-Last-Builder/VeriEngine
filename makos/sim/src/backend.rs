@@ -11,9 +11,9 @@ use makos_contract::{
     TokenOutput, VeriCacheCurve,
 };
 use makos_pool::{
-    Checkpoint, CpuSimCacheConfig, Denied, KeyNamespace, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool,
-    PoolConfig, PoolError, StateSpec, TierKind, VeriCache, close_cpu_sim_cache,
-    evict_cold_cpu_dram, layout_fingerprint, open_cpu_sim_cache,
+    Checkpoint, CpuSimCacheConfig, Denied, KeyNamespace, Lease, MediaSpan, PAGED_ARENA,
+    PER_SEQ_ARENA, Pool, PoolConfig, PoolError, StateSpec, TierKind, VeriCache,
+    close_cpu_sim_cache, evict_cold_cpu_dram, layout_fingerprint, open_cpu_sim_cache,
 };
 use makos_step::Diagnostic;
 
@@ -127,11 +127,17 @@ impl SimState {
                 max_context_tokens: cfg.max_context_tokens,
                 tool_parser_hint: None,
                 requires_turn_boundaries: has_per_seq,
+                max_speculative_tokens: 0,
+                supported_modalities: vec![
+                    makos_pool::MediaModality::Image,
+                    makos_pool::MediaModality::Video,
+                    makos_pool::MediaModality::Audio,
+                ],
             },
             state_specs: cfg.specs.clone(),
             primary_tpp,
             has_per_seq,
-            cache_enabled: has_paged,
+            cache_enabled: has_paged || has_per_seq,
             cache_tenant_id: cfg.cache_tenant_id.clone(),
             max_batch_tokens: cfg.max_batch_tokens.max(1),
             max_batch_seqs: cfg.max_batch_seqs.max(1),
@@ -243,14 +249,46 @@ impl ExecutionBackend for SimBackend {
         }
     }
 
-    fn probe_prefix(&self, prompt_tokens: &[u32], max_tokens: usize) -> PrefixProbe {
+    fn probe_prefix(
+        &self,
+        prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
+        max_tokens: usize,
+    ) -> PrefixProbe {
         if !self.info.cache_enabled {
             return PrefixProbe::default();
         }
         let guard = lock_unpoisoned(&self.state);
-        let tiers = guard
-            .pool
-            .probe_prefix(&guard.cache, prompt_tokens, max_tokens);
+        if !guard.has_paged {
+            let bounds = guard.pool.probe_hydratable_boundaries_with_media(
+                &guard.cache,
+                prompt_tokens,
+                media_spans,
+                max_tokens,
+            );
+            let Some((hit_tokens, tiers)) = bounds.into_iter().last() else {
+                return PrefixProbe::default();
+            };
+            let page_tiers: Vec<PageTier> = tiers
+                .into_iter()
+                .map(|tier| match tier {
+                    TierKind::Gpu => PageTier::HotGpu,
+                    TierKind::Dram => PageTier::HostDram,
+                    TierKind::Nvme => PageTier::LocalNvme,
+                })
+                .collect();
+            return PrefixProbe {
+                hit_pages: page_tiers.len(),
+                hit_tokens,
+                page_tiers,
+            };
+        }
+        let tiers = guard.pool.probe_prefix_with_media(
+            &guard.cache,
+            prompt_tokens,
+            media_spans,
+            max_tokens,
+        );
         let page_tiers: Vec<PageTier> = tiers
             .into_iter()
             .map(|tier| match tier {
@@ -322,6 +360,7 @@ impl ExecutionBackend for SimBackend {
     fn hydrate_prefix(
         &mut self,
         prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
         max_hydrate_tokens: usize,
         capacity_tokens: usize,
     ) -> Result<(Lease, usize), PoolError> {
@@ -334,10 +373,10 @@ impl ExecutionBackend for SimBackend {
             report,
             ..
         } = &mut *guard;
-        match pool.hydrate_from_cache(
+        match pool.hydrate_from_cache_with_media(
             cache,
             None,
-            prompt_tokens,
+            (prompt_tokens, media_spans),
             max_hydrate_tokens,
             capacity_tokens,
             None,
@@ -509,7 +548,9 @@ impl ExecutionBackend for SimBackend {
         let mut guard = lock_unpoisoned(&self.state);
         if items.is_empty() {
             return Ok(StepExecOutput {
-                sampled_tokens: Vec::new(),
+                emitted_tokens: Vec::new(),
+                accepted_chunk_lens: Vec::new(),
+                next_draft_tokens: Vec::new(),
                 step_us: 0,
                 program_name: "forward".to_owned(),
             });
@@ -540,10 +581,13 @@ impl ExecutionBackend for SimBackend {
         guard.step_executed_this_tick = true;
         let now_us = guard.now_us;
 
-        let mut sampled_tokens = Vec::with_capacity(items.len());
+        let mut emitted_tokens = Vec::with_capacity(items.len());
+        let mut accepted_chunk_lens = Vec::with_capacity(items.len());
+        let next_draft_tokens = vec![Vec::new(); items.len()];
         for item in items {
+            accepted_chunk_lens.push(item.chunk_tokens.len());
             if !item.produces_output {
-                sampled_tokens.push(None);
+                emitted_tokens.push(Vec::new());
                 continue;
             }
             let event_idx = if let Some(meta) = guard.req_timing.get_mut(&item.id) {
@@ -560,27 +604,66 @@ impl ExecutionBackend for SimBackend {
                 }
                 idx
             } else {
-                item.id.0 as usize
+                usize::try_from(item.id.0).unwrap_or(0)
             };
-            guard.report.total_generated_tokens =
-                guard.report.total_generated_tokens.saturating_add(1);
-            let synth_tok = ((event_idx as u32)
-                .wrapping_mul(31)
-                .wrapping_add(item.generated_so_far as u32)
-                .wrapping_add(7))
-                % 63_999
-                + 1;
-            sampled_tokens.push(Some(TokenOutput {
-                token_id: synth_tok,
-                logprob: None,
-            }));
+            let emit_count = item.draft_tokens.len().saturating_add(1);
+            let mut seq_emitted = Vec::with_capacity(emit_count);
+            for offset in 0..emit_count {
+                guard.report.total_generated_tokens =
+                    guard.report.total_generated_tokens.saturating_add(1);
+                let synth_tok = ((event_idx as u32)
+                    .wrapping_mul(31)
+                    .wrapping_add((item.generated_so_far + offset) as u32)
+                    .wrapping_add(7))
+                    % 63_999
+                    + 1;
+                seq_emitted.push(TokenOutput {
+                    token_id: synth_tok,
+                    logprob: None,
+                });
+            }
+            emitted_tokens.push(seq_emitted);
         }
 
         Ok(StepExecOutput {
-            sampled_tokens,
+            emitted_tokens,
+            accepted_chunk_lens,
+            next_draft_tokens,
             step_us: step_us_f64.round().max(1.0) as u64,
             program_name: "forward".to_owned(),
         })
+    }
+
+    fn begin_speculative_step(&mut self, lease: &mut Lease) -> Result<(), PoolError> {
+        let mut guard = lock_unpoisoned(&self.state);
+        let SimState {
+            pool,
+            cache,
+            report,
+            ..
+        } = &mut *guard;
+        match pool.begin_speculative_step(cache, lease, None) {
+            Ok(_plan) => Ok(()),
+            Err(err @ PoolError::Denied(Denied::Busy { .. })) => {
+                report.busy_retries = report.busy_retries.saturating_add(1);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn commit_speculative_step(&mut self, lease: &mut Lease) -> Result<(), FatalEngineError> {
+        let mut guard = lock_unpoisoned(&self.state);
+        let SimState { pool, cache, .. } = &mut *guard;
+        pool.commit_speculative_step(cache, lease, None)
+            .map_err(|err| FatalEngineError::new(ErrorCategory::CallerApi, err.to_string()))
+    }
+
+    fn rollback_speculative_step(&mut self, lease: &mut Lease) -> Result<(), FatalEngineError> {
+        let mut guard = lock_unpoisoned(&self.state);
+        let SimState { pool, cache, .. } = &mut *guard;
+        pool.rollback_speculative_step(cache, lease, None)
+            .map_err(|err| FatalEngineError::new(ErrorCategory::CallerApi, err.to_string()))
     }
 
     fn poll_params_toml(&mut self) -> Option<String> {

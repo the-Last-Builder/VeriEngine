@@ -6,22 +6,24 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use makos_contract::{
-    BackendInfo, BackendPoolStats, ErrorCategory, ExecutionBackend, FatalEngineError, PageTier,
-    PrefixProbe, RequestId, RequestTraceSink, SchedulerFactory, SchedulerHandle, StateCheckpoint,
-    StateLease, StepExecOutput, StepItem, StepTraceSink, TokenOutput,
-    sample_from_logits_with_params, spawn_scheduler_with,
+    BackendInfo, BackendPoolStats, ExecutionBackend, FatalEngineError, PageTier, PrefixProbe,
+    RequestId, RequestTraceSink, SchedulerFactory, SchedulerHandle, StateCheckpoint, StateLease,
+    StepExecOutput, StepItem, StepTraceSink, TokenOutput, spawn_scheduler_with,
 };
-use makos_pool::PoolError;
-use makos_step::{Diagnostic, VerifiedStepGraph};
+use makos_pool::{MediaSpan, PoolError};
+use makos_step::{Diagnostic, VerifiedStepGraph, graph_ir};
 
 use crate::ModelRuntimeBundle;
 use crate::cluster::protocol::{WireTier, WorkerAck, WorkerCommand, WorkerLeaseMeta};
-use crate::cluster::runner::{ClusterRunner, ClusterSessionOpts};
+use crate::cluster::runner::{ClusterRunner, ClusterSessionOpts, PlannedStepRequest};
 use crate::gpu_scheduler::{
     GpuSchedulerConfig, ParamsHotReloader, run_scheduler_with_request_trace,
 };
 use crate::pd::{PdBackendCmd, PdCmdRx, PdController, PdHandoffToken};
-use crate::runner::ShapeBucketingConfig;
+use crate::runner::{
+    ShapeBucketingConfig, VerifyStepInput, max_speculative_k_from_graph,
+    settle_speculative_step_outputs,
+};
 
 const PD_TRANSFER_TIMEOUT_MS: u64 = 15_000;
 
@@ -41,6 +43,8 @@ pub struct ClusterLease {
     pub(crate) tokens_per_page: u32,
     pub(crate) unpaged: bool,
     pub(crate) full_tokens: Vec<u32>,
+    pub(crate) media_spans: Vec<MediaSpan>,
+    pub(crate) media_spans_gen: u64,
 }
 
 impl ClusterLease {
@@ -62,6 +66,8 @@ impl ClusterLease {
             unpaged: primary.is_some_and(|m| m.unpaged),
             rank_metas,
             full_tokens: initial_tokens,
+            media_spans: Vec::new(),
+            media_spans_gen: 0,
         }
     }
 }
@@ -108,6 +114,11 @@ impl StateLease for ClusterLease {
         self.filled_len = next;
         self.full_tokens.extend_from_slice(tokens);
         Ok(())
+    }
+
+    fn set_media_spans(&mut self, media_spans: &[MediaSpan]) {
+        self.media_spans = media_spans.to_vec();
+        self.media_spans_gen = self.media_spans_gen.saturating_add(1);
     }
 }
 
@@ -157,8 +168,12 @@ pub(crate) struct ClusterBackend<'s, 'b> {
     pd_node_id: Option<u64>,
     /// Tracks how many tokens of each active lease have already been advanced on workers.
     synced_filled_len: BTreeMap<u64, usize>,
+    /// Tracks the last synced `media_spans_gen` per lease across all workers.
+    synced_media_gen: BTreeMap<u64, u64>,
     /// Tracks active lease_id -> (RequestId, peer_node_id, first sampled TokenOutput) for P/D export.
     lease_export_ctx: BTreeMap<u64, (RequestId, u64, Option<TokenOutput>)>,
+    /// Tracks optional previous-step stochastic `DraftLogits` per lease for exact residual verification.
+    pending_draft_logits: BTreeMap<u64, (Vec<u32>, Vec<f32>)>,
     /// Cached last-polled pool stats for `&self` `pool_stats()` queries.
     cached_pool_stats: BackendPoolStats,
 }
@@ -189,6 +204,18 @@ impl ClusterBackend<'_, '_> {
     }
 
     fn sync_lease_tokens(&mut self, lease: &ClusterLease) -> Result<(), FatalEngineError> {
+        let synced_gen = self
+            .synced_media_gen
+            .get(&lease.lease_id)
+            .copied()
+            .unwrap_or(0);
+        if synced_gen != lease.media_spans_gen {
+            lock_unpoisoned(&self.cluster)
+                .set_media_spans_raw(lease.lease_id, &lease.media_spans)
+                .map_err(|d| FatalEngineError::new(d.category, d.to_string()))?;
+            self.synced_media_gen
+                .insert(lease.lease_id, lease.media_spans_gen);
+        }
         let synced = self
             .synced_filled_len
             .get(&lease.lease_id)
@@ -238,9 +265,15 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         self.cached_pool_stats
     }
 
-    fn probe_prefix(&self, prompt_tokens: &[u32], max_tokens: usize) -> PrefixProbe {
+    fn probe_prefix(
+        &self,
+        prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
+        max_tokens: usize,
+    ) -> PrefixProbe {
         if let Some(ref pd) = self.pd_controller
-            && let Some(pd_tokens) = pd.peek_import_for_prefix(prompt_tokens, max_tokens)
+            && let Some(pd_tokens) =
+                pd.peek_import_for_prefix(prompt_tokens, media_spans, max_tokens)
         {
             let tpp = self.info.primary_tpp.unwrap_or(1).max(1);
             let pages = pd_tokens.div_ceil(tpp);
@@ -256,7 +289,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
             return PrefixProbe::default();
         }
         let mut cluster = lock_unpoisoned(&self.cluster);
-        match cluster.probe_intersected_boundaries(prompt_tokens, max_tokens) {
+        match cluster.probe_intersected_boundaries(prompt_tokens, media_spans, max_tokens) {
             Ok(Some((hit_tokens, wire_tiers))) => {
                 let page_tiers: Vec<PageTier> =
                     wire_tiers.into_iter().map(wire_tier_to_page_tier).collect();
@@ -321,13 +354,15 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
     fn hydrate_prefix(
         &mut self,
         prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
         max_hydrate_tokens: usize,
         capacity_tokens: usize,
     ) -> Result<(ClusterLease, usize), PoolError> {
         let _ = self.drain_pd_commands();
         // 1. Check for registered single-channel VeriCache RDMA P/D handoff import first.
         if let Some(ref pd) = self.pd_controller
-            && let Some(token) = pd.take_import_for_prefix(prompt_tokens, max_hydrate_tokens)
+            && let Some(token) =
+                pd.take_import_for_prefix(prompt_tokens, media_spans, max_hydrate_tokens)
         {
             let (lease_id, metas, hydrated) = {
                 let mut cluster = lock_unpoisoned(&self.cluster);
@@ -336,6 +371,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
                     lease_id,
                     &token.rank_manifests,
                     prompt_tokens,
+                    media_spans,
                     capacity_tokens,
                     PD_TRANSFER_TIMEOUT_MS,
                 )?;
@@ -344,15 +380,22 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
             let mut lease =
                 ClusterLease::from_rank_metas(lease_id, metas, prompt_tokens[..hydrated].to_vec());
             lease.filled_len = hydrated;
+            if !media_spans.is_empty() {
+                lease.set_media_spans(media_spans);
+                self.synced_media_gen
+                    .insert(lease_id, lease.media_spans_gen);
+            }
             self.synced_filled_len.insert(lease_id, hydrated);
             self.refresh_cached_stats(&[lease_id]);
             return Ok((lease, hydrated));
         }
 
         // 2. Intersect valid hydratable boundaries across ALL W ranks (`max(\bigcap_r H_r)`).
-        let agreed_tokens = match lock_unpoisoned(&self.cluster)
-            .probe_intersected_boundaries(prompt_tokens, max_hydrate_tokens)
-        {
+        let agreed_tokens = match lock_unpoisoned(&self.cluster).probe_intersected_boundaries(
+            prompt_tokens,
+            media_spans,
+            max_hydrate_tokens,
+        ) {
             Ok(Some((len, _tiers))) => len,
             Ok(None) => 0,
             Err(d) => {
@@ -362,7 +405,10 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
             }
         };
         if agreed_tokens == 0 {
-            let lease = self.lease_cold(capacity_tokens)?;
+            let mut lease = self.lease_cold(capacity_tokens)?;
+            if !media_spans.is_empty() {
+                lease.set_media_spans(media_spans);
+            }
             return Ok((lease, 0));
         }
 
@@ -373,6 +419,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
                 .broadcast_command(&WorkerCommand::HydratePrefix {
                     lease_id,
                     prompt_tokens: prompt_tokens.to_vec(),
+                    media_spans: media_spans.to_vec(),
                     max_hydrate_tokens: agreed_tokens,
                     capacity_tokens,
                 })
@@ -420,13 +467,21 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         if !all_match {
             let _ = lock_unpoisoned(&self.cluster)
                 .broadcast_command(&WorkerCommand::AbortLease { lease_id });
-            let lease = self.lease_cold(capacity_tokens)?;
+            let mut lease = self.lease_cold(capacity_tokens)?;
+            if !media_spans.is_empty() {
+                lease.set_media_spans(media_spans);
+            }
             return Ok((lease, 0));
         }
 
         let mut lease =
             ClusterLease::from_rank_metas(lease_id, metas, prompt_tokens[..agreed_tokens].to_vec());
         lease.filled_len = agreed_tokens;
+        if !media_spans.is_empty() {
+            lease.set_media_spans(media_spans);
+            self.synced_media_gen
+                .insert(lease_id, lease.media_spans_gen);
+        }
         self.synced_filled_len.insert(lease_id, agreed_tokens);
         self.refresh_cached_stats(&[lease_id]);
         Ok((lease, agreed_tokens))
@@ -514,9 +569,16 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         };
         let mut metas = Vec::with_capacity(acks.len());
         let mut err: Option<PoolError> = None;
-        for ack in acks {
+        for (r, ack) in acks.into_iter().enumerate() {
             match ack {
-                WorkerAck::Lease { meta, .. } => metas.push(meta),
+                WorkerAck::Forked {
+                    src_meta, dst_meta, ..
+                } => {
+                    if let Some(slot) = src.rank_metas.get_mut(r) {
+                        *slot = src_meta;
+                    }
+                    metas.push(dst_meta);
+                }
                 WorkerAck::PoolErr(pe) => {
                     if err.is_none() {
                         err = Some(pe.into());
@@ -531,6 +593,14 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
                 }
             }
         }
+        if let Some(primary) = src
+            .rank_metas
+            .iter()
+            .find(|m| !m.unpaged)
+            .or_else(|| src.rank_metas.first())
+        {
+            src.shared_pages = primary.shared_pages;
+        }
         if let Some(e) = err {
             let _ = lock_unpoisoned(&self.cluster)
                 .broadcast_command(&WorkerCommand::AbortLease { lease_id: dst_id });
@@ -538,7 +608,12 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         }
         let init_toks = src.full_tokens[..prefix_tokens.min(src.full_tokens.len())].to_vec();
         self.synced_filled_len.insert(dst_id, init_toks.len());
-        Ok(ClusterLease::from_rank_metas(dst_id, metas, init_toks))
+        let mut child = ClusterLease::from_rank_metas(dst_id, metas, init_toks);
+        if !src.media_spans.is_empty() {
+            child.set_media_spans(&src.media_spans);
+            self.synced_media_gen.insert(dst_id, child.media_spans_gen);
+        }
+        Ok(child)
     }
 
     fn seal_full_pages(&mut self, lease: &mut ClusterLease) -> Result<usize, FatalEngineError> {
@@ -551,11 +626,14 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         let any_paged = lease.rank_metas.iter().any(|m| !m.unpaged);
         let mut min_sealed = usize::MAX;
         for (r, ack) in acks.into_iter().enumerate() {
-            if any_paged && lease.rank_metas.get(r).is_some_and(|m| m.unpaged) {
-                continue;
-            }
-            if let WorkerAck::Count(n) = ack {
-                min_sealed = min_sealed.min(n);
+            if let WorkerAck::Sealed { count, meta } = ack {
+                let rank_unpaged = meta.unpaged;
+                if let Some(slot) = lease.rank_metas.get_mut(r) {
+                    *slot = meta;
+                }
+                if !(any_paged && rank_unpaged) {
+                    min_sealed = min_sealed.min(count);
+                }
             }
         }
         let sealed = if min_sealed == usize::MAX {
@@ -563,7 +641,14 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         } else {
             min_sealed
         };
-        lease.shared_pages = lease.shared_pages.saturating_add(sealed);
+        if let Some(primary) = lease
+            .rank_metas
+            .iter()
+            .find(|m| !m.unpaged)
+            .or_else(|| lease.rank_metas.first())
+        {
+            lease.shared_pages = primary.shared_pages;
+        }
         Ok(sealed)
     }
 
@@ -591,15 +676,19 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         let mut any_slot = false;
         let mut all_pub = true;
         let mut err: Option<PoolError> = None;
-        for ack in acks {
+        for (r, ack) in acks.into_iter().enumerate() {
             match ack {
                 WorkerAck::Checkpoint {
+                    meta,
                     token_len: ack_len,
                     full_pages,
                     total_pages,
                     is_published,
                     has_slot,
                 } => {
+                    if let Some(slot) = lease.rank_metas.get_mut(r) {
+                        *slot = meta;
+                    }
                     ckpt_token_len = ack_len;
                     max_full_pages = max_full_pages.max(full_pages);
                     max_total_pages = max_total_pages.max(total_pages);
@@ -620,6 +709,14 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
                 }
             }
         }
+        if let Some(primary) = lease
+            .rank_metas
+            .iter()
+            .find(|m| !m.unpaged)
+            .or_else(|| lease.rank_metas.first())
+        {
+            lease.shared_pages = primary.shared_pages;
+        }
         if let Some(e) = err {
             return Err(e);
         }
@@ -639,6 +736,8 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
     ) -> Result<(), FatalEngineError> {
         self.sync_lease_tokens(&lease)?;
         self.synced_filled_len.remove(&lease.lease_id);
+        self.synced_media_gen.remove(&lease.lease_id);
+        self.pending_draft_logits.remove(&lease.lease_id);
         // If this request was registered for P/D handoff export, checkpoint & bind Type-2B MWs
         // across all W ranks BEFORE releasing the lease.
         if let Some((req_id, peer_node_id, Some(first_token))) =
@@ -654,9 +753,10 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
                     PD_TRANSFER_TIMEOUT_MS,
                 )
                 .map_err(|d| FatalEngineError::new(d.category, d.to_string()))?;
-            let token = PdHandoffToken::new(
+            let token = PdHandoffToken::new_with_media(
                 source_node_id,
                 lease.full_tokens.clone(),
+                lease.media_spans.clone(),
                 first_token,
                 manifests,
             );
@@ -676,7 +776,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         self.drain_pd_commands()?;
         self.step_counter = self.step_counter.saturating_add(1);
 
-        // Flush any newly advanced tokens on active leases before invoking workers.
+        // Flush any newly advanced tokens or media spans on active leases before invoking workers.
         for item in items {
             self.sync_lease_tokens(item.lease)?;
             if let Some(ref pd) = self.pd_controller
@@ -700,6 +800,11 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
             .map(|_| Vec::with_capacity(items.len()))
             .collect();
         let mut chunks: Vec<(&[u32], usize)> = Vec::with_capacity(items.len());
+        let mut media_spans: Vec<&[MediaSpan]> = Vec::with_capacity(items.len());
+        let mut custom_inputs: Vec<&Arc<BTreeMap<String, Vec<u8>>>> =
+            Vec::with_capacity(items.len());
+        let mut lease_ids: Vec<u64> = Vec::with_capacity(items.len());
+        let mut tail_counts: Vec<usize> = Vec::with_capacity(items.len());
         let mut q_lens = Vec::with_capacity(items.len());
         let mut s_lens = Vec::with_capacity(items.len());
         for item in items {
@@ -707,96 +812,68 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
                 slot.push(&item.lease.rank_metas[r]);
             }
             chunks.push((item.chunk_tokens, item.start_pos));
-            q_lens.push(item.chunk_tokens.len() as u32);
-            s_lens.push((item.start_pos + item.chunk_tokens.len()) as u32);
+            media_spans.push(item.media_spans);
+            custom_inputs.push(item.custom_inputs);
+            lease_ids.push(item.lease.lease_id);
+            tail_counts.push(item.draft_tokens.len().saturating_add(1));
+            q_lens.push(u32::try_from(item.chunk_tokens.len()).unwrap_or(u32::MAX));
+            s_lens
+                .push(u32::try_from(item.start_pos + item.chunk_tokens.len()).unwrap_or(u32::MAX));
         }
 
-        let use_in_graph_greedy = supports_in_graph
-            && items
-                .iter()
-                .all(|item| !item.produces_output || item.sampling.is_greedy());
+        let allow_sampled_tokens = supports_in_graph
+            && items.iter().all(|item| {
+                item.draft_tokens.is_empty() && (!item.produces_output || item.sampling.is_greedy())
+            });
+        let read_draft_logits = items
+            .iter()
+            .any(|item| item.produces_output && !item.sampling.is_greedy());
 
         let (step_out, program_name) = {
             let mut cluster = lock_unpoisoned(&self.cluster);
             let step_out = cluster
-                .execute_planned_step(&rank_metas, &chunks, &self.bucketing, use_in_graph_greedy)
+                .execute_planned_step(PlannedStepRequest {
+                    rank_metas: &rank_metas,
+                    chunks: &chunks,
+                    media_spans: &media_spans,
+                    custom_inputs: &custom_inputs,
+                    tail_counts: &tail_counts,
+                    bucketing: &self.bucketing,
+                    read_sampled_tokens: allow_sampled_tokens,
+                    read_draft_logits,
+                })
                 .map_err(|d| FatalEngineError::new(d.category, d.to_string()))?;
             (step_out, cluster.last_program_name.clone())
         };
         let step_us = step_out.step_us;
-        let logits_opt = step_out.logits_f32;
-        let sampled_opt = step_out.sampled_tokens;
 
-        let sampled_tokens = if let Some(toks) = sampled_opt {
-            if toks.len() != items.len() {
-                return Err(FatalEngineError::new(
-                    ErrorCategory::CudaDriver,
-                    format!(
-                        "cluster sampled_tokens len {} != items len {}",
-                        toks.len(),
-                        items.len()
-                    ),
-                ));
-            }
-            items
-                .iter()
-                .zip(toks)
-                .map(|(item, tid)| {
-                    if item.produces_output {
-                        Some(TokenOutput {
-                            token_id: tid,
-                            logprob: None,
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            let flat = logits_opt.ok_or_else(|| {
-                FatalEngineError::new(
-                    ErrorCategory::CudaDriver,
-                    "logits_rank returned neither sampled_tokens nor logits_f32",
-                )
-            })?;
-            if flat.len() != items.len().saturating_mul(vocab) {
-                return Err(FatalEngineError::new(
-                    ErrorCategory::CudaDriver,
-                    format!(
-                        "cluster logits_f32 len {} != items ({}) * vocab ({vocab})",
-                        flat.len(),
-                        items.len()
-                    ),
-                ));
-            }
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, item) in items.iter().enumerate() {
-                if !item.produces_output {
-                    out.push(None);
-                    continue;
-                }
-                let row = &flat[idx * vocab..(idx + 1) * vocab];
-                let next_tok = sample_from_logits_with_params(
-                    row,
-                    &item.sampling,
-                    item.generated_so_far as u64,
-                )
-                .map_err(|d| FatalEngineError::new(d.category, d.to_string()))?;
-                out.push(Some(TokenOutput {
-                    token_id: next_tok,
-                    logprob: None,
-                }));
-            }
-            out
-        };
+        let settled = settle_speculative_step_outputs(
+            items,
+            &lease_ids,
+            &mut self.pending_draft_logits,
+            VerifyStepInput {
+                vocab_size: vocab,
+                sampled_tokens: step_out.sampled_tokens.as_deref(),
+                target_logits_flat: step_out.logits_f32.as_deref(),
+                draft_tokens_out: step_out
+                    .draft_tokens_out
+                    .as_ref()
+                    .map(|(layout, vals)| (*layout, vals.as_slice())),
+                draft_logits_out: step_out
+                    .draft_logits_out
+                    .as_ref()
+                    .map(|(layout, v, vals)| (*layout, *v, vals.as_slice())),
+            },
+        )
+        .map_err(|d| FatalEngineError::new(d.category, d.to_string()))?;
 
         // Capture first sampled token for any lease marked for P/D export.
-        for (item, tok_opt) in items.iter().zip(&sampled_tokens) {
-            if let Some(tok) = tok_opt
+        for (item, emitted) in items.iter().zip(&settled.emitted_tokens) {
+            if let Some(&first_tok) = emitted.first()
                 && let Some(entry) = self.lease_export_ctx.get_mut(&item.lease.lease_id)
                 && entry.2.is_none()
             {
-                entry.2 = Some(*tok);
+                entry.2 = Some(first_tok);
             }
         }
 
@@ -806,10 +883,46 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         }
 
         Ok(StepExecOutput {
-            sampled_tokens,
+            emitted_tokens: settled.emitted_tokens,
+            accepted_chunk_lens: settled.accepted_chunk_lens,
+            next_draft_tokens: settled.next_draft_tokens,
             step_us,
             program_name,
         })
+    }
+
+    fn begin_speculative_step(&mut self, lease: &mut ClusterLease) -> Result<(), PoolError> {
+        lock_unpoisoned(&self.cluster).begin_speculative_step_raw(lease.lease_id)
+    }
+
+    fn commit_speculative_step(
+        &mut self,
+        lease: &mut ClusterLease,
+    ) -> Result<(), FatalEngineError> {
+        lock_unpoisoned(&self.cluster)
+            .commit_speculative_step_raw(lease.lease_id)
+            .map_err(|d| FatalEngineError::new(d.category, d.to_string()))
+    }
+
+    fn rollback_speculative_step(
+        &mut self,
+        lease: &mut ClusterLease,
+    ) -> Result<(), FatalEngineError> {
+        let metas = lock_unpoisoned(&self.cluster)
+            .rollback_speculative_step_raw(lease.lease_id)
+            .map_err(|d| FatalEngineError::new(d.category, d.to_string()))?;
+        lease.rank_metas = metas;
+        Ok(())
+    }
+
+    fn is_pd_export_active(&self, req_id: RequestId) -> bool {
+        self.pd_controller
+            .as_ref()
+            .is_some_and(|pd| pd.has_pending_export(req_id))
+            || self
+                .lease_export_ctx
+                .values()
+                .any(|(id, _, _)| *id == req_id)
     }
 
     fn poll_params_toml(&mut self) -> Option<String> {
@@ -833,10 +946,27 @@ pub fn spawn_cluster_scheduler_with<F: SchedulerFactory>(
         Some(path) => Some(ParamsHotReloader::open(path)?),
         None => None,
     };
+    let projected_max_spec = if let Some(ref topo) = bundle.topology
+        && let Some(stages) = topo.rank_stages()
+        && let Some(st) = stages.get(usize::try_from(topo.logits_rank()).unwrap_or(0))
+    {
+        max_speculative_k_from_graph(graph_ir(&st.graph), &st.serving_bindings)
+    } else {
+        let ref_graph;
+        let g = match verified_override.as_ref() {
+            Some(v) => v.graph(),
+            None => {
+                ref_graph = bundle.package.reference_graph();
+                &ref_graph
+            }
+        };
+        max_speculative_k_from_graph(graph_ir(g), &bundle.package.serving_bindings())
+    };
     let mut caps = bundle.package.capabilities();
     caps.supports_sampling = config.supports_sampling;
     caps.supports_logprobs = false;
     caps.supports_logit_mask = false;
+    caps.max_speculative_tokens = caps.max_speculative_tokens.max(projected_max_spec);
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), Diagnostic>>(1);
     let (wake_tx, wake_rx) = mpsc::sync_channel::<Arc<dyn Fn() + Send + Sync>>(1);
@@ -888,6 +1018,9 @@ pub fn spawn_cluster_scheduler_with<F: SchedulerFactory>(
         if cluster.has_per_seq {
             final_caps.requires_turn_boundaries = true;
         }
+        final_caps.max_speculative_tokens = final_caps
+            .max_speculative_tokens
+            .max(cluster.max_speculative_tokens);
         let eos_token_ids: BTreeSet<u32> = bundle.eos_token_ids.iter().copied().collect();
         let cache_enabled = (config.vericache_dram_frames > 0
             && (cluster.primary_tpp.is_some() || cluster.has_per_seq))
@@ -918,7 +1051,9 @@ pub fn spawn_cluster_scheduler_with<F: SchedulerFactory>(
             pd_cmd_rx,
             pd_node_id,
             synced_filled_len: BTreeMap::new(),
+            synced_media_gen: BTreeMap::new(),
             lease_export_ctx: BTreeMap::new(),
+            pending_draft_logits: BTreeMap::new(),
             cached_pool_stats: initial_stats,
         };
 

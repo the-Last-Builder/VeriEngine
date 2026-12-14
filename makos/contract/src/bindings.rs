@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use makos_step::{
-    Access, BufferKind, CallArg, DType, Diagnostic, ProgramKind, StateKind, VerifiedStepGraph,
-    VerifyErrors, graph_ir,
+    Access, BufferDecl, BufferKind, CallArg, DType, Diagnostic, DimExpr, ProgramKind, StateKind,
+    StepGraphIr, VarId, VerifiedStepGraph, VerifyErrors, graph_ir,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,7 +37,161 @@ pub enum OutputRole {
     Logits,
     SampledTokens,
     Logprobs,
+    DraftTokens,
+    DraftLogits,
     Custom(String),
+}
+
+/// Statically resolved layout of an `OutputRole::DraftTokens` (and optional `DraftLogits`) buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftLayout {
+    /// Output stores `k` draft proposals for every active token position (`[tokens, k]`).
+    PerToken { k: usize },
+    /// Output stores `k` draft proposals per active sequence (`[seqs, k]`).
+    PerSeq { k: usize },
+}
+
+impl DraftLayout {
+    /// Number of speculative draft tokens proposed per row (`k >= 1`).
+    #[must_use]
+    pub const fn k(self) -> usize {
+        match self {
+            Self::PerToken { k } | Self::PerSeq { k } => k,
+        }
+    }
+
+    /// Returns `true` when rows are indexed per active token (`PerToken`), `false` for `PerSeq`.
+    #[must_use]
+    pub const fn is_per_token(self) -> bool {
+        matches!(self, Self::PerToken { .. })
+    }
+}
+
+fn match_var_factor(
+    expr: &DimExpr,
+    tokens_var: VarId,
+    seqs_var: Option<VarId>,
+) -> Option<(bool, u64)> {
+    match expr {
+        DimExpr::Var(v) if *v == tokens_var => Some((true, 1)),
+        DimExpr::Var(v) if seqs_var == Some(*v) => Some((false, 1)),
+        DimExpr::Mul(lhs, rhs) => match (lhs.as_ref(), rhs.as_ref()) {
+            (DimExpr::Var(v), DimExpr::Const(c)) | (DimExpr::Const(c), DimExpr::Var(v))
+                if *v == tokens_var && *c >= 1 =>
+            {
+                Some((true, *c))
+            }
+            (DimExpr::Var(v), DimExpr::Const(c)) | (DimExpr::Const(c), DimExpr::Var(v))
+                if seqs_var == Some(*v) && *c >= 1 =>
+            {
+                Some((false, *c))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Statically resolves [`DraftLayout`] from a `DraftTokens` buffer declaration and a `Step`
+/// program's [`BatchRole`], eliminating runtime byte-size ambiguity.
+pub fn resolve_draft_tokens_layout(
+    graph: &StepGraphIr,
+    decl: &BufferDecl,
+    batch_role: &BatchRole,
+) -> Result<DraftLayout, Diagnostic> {
+    let tokens_var = graph.var_id(&batch_role.tokens_var).ok_or_else(|| {
+        Diagnostic::verify(
+            format!("buffers.{}.shape", decl.name),
+            "declared tokens_var in BatchRole",
+            &batch_role.tokens_var,
+            "BatchRole.tokens_var not declared in StepGraph",
+        )
+    })?;
+    let seqs_var = batch_role
+        .seqs_var
+        .as_deref()
+        .and_then(|name| graph.var_id(name));
+
+    let resolved = match decl.shape.as_slice() {
+        [d0, DimExpr::Const(k)] if *k >= 1 => match_var_factor(d0, tokens_var, seqs_var)
+            .and_then(|(is_tok, mult)| (mult == 1).then_some((is_tok, *k))),
+        [d0] => match_var_factor(d0, tokens_var, seqs_var),
+        _ => None,
+    };
+
+    match resolved {
+        Some((true, k)) => Ok(DraftLayout::PerToken {
+            k: usize::try_from(k).unwrap_or(1),
+        }),
+        Some((false, k)) => Ok(DraftLayout::PerSeq {
+            k: usize::try_from(k).unwrap_or(1),
+        }),
+        None => Err(Diagnostic::verify(
+            format!("buffers.{}.shape", decl.name),
+            "[Var(tokens|seqs), Const(K >= 1)] or [Var(tokens|seqs) * Const(K >= 1)]",
+            format!("{:?}", decl.shape),
+            "OutputRole::DraftTokens buffer shape must statically identify PerToken or PerSeq layout and K >= 1",
+        )),
+    }
+}
+
+/// Statically validates an optional `OutputRole::DraftLogits` buffer declaration against the
+/// resolved [`DraftLayout`] and `BatchRole`, returning the trailing constant vocabulary width if
+/// statically known.
+pub fn validate_draft_logits_layout(
+    graph: &StepGraphIr,
+    decl: &BufferDecl,
+    batch_role: &BatchRole,
+    expected: DraftLayout,
+) -> Result<usize, Diagnostic> {
+    let tokens_var = graph.var_id(&batch_role.tokens_var).ok_or_else(|| {
+        Diagnostic::verify(
+            format!("buffers.{}.shape", decl.name),
+            "declared tokens_var in BatchRole",
+            &batch_role.tokens_var,
+            "BatchRole.tokens_var not declared in StepGraph",
+        )
+    })?;
+    let seqs_var = batch_role
+        .seqs_var
+        .as_deref()
+        .and_then(|name| graph.var_id(name));
+    let expected_k = u64::try_from(expected.k()).unwrap_or(u64::MAX);
+    let expected_tok = expected.is_per_token();
+
+    let matched_vocab = match decl.shape.as_slice() {
+        [d0, DimExpr::Const(k), DimExpr::Const(v)] if *k == expected_k && *v >= 1 => {
+            match_var_factor(d0, tokens_var, seqs_var)
+                .filter(|&(is_tok, mult)| is_tok == expected_tok && mult == 1)
+                .map(|_| *v)
+        }
+        [d0, DimExpr::Const(v)] if *v >= 1 => match_var_factor(d0, tokens_var, seqs_var)
+            .filter(|&(is_tok, mult)| is_tok == expected_tok && mult == expected_k)
+            .map(|_| *v),
+        _ => None,
+    };
+
+    match matched_vocab {
+        Some(v) => Ok(usize::try_from(v).unwrap_or(1)),
+        None => Err(Diagnostic::verify(
+            format!("buffers.{}.shape", decl.name),
+            format!(
+                "[{}, Const({expected_k}), Const(vocab >= 1)] or [{} * Const({expected_k}), Const(vocab >= 1)]",
+                if expected_tok {
+                    "Var(tokens)"
+                } else {
+                    "Var(seqs)"
+                },
+                if expected_tok {
+                    "Var(tokens)"
+                } else {
+                    "Var(seqs)"
+                },
+            ),
+            format!("{:?}", decl.shape),
+            "OutputRole::DraftLogits buffer shape must match OutputRole::DraftTokens layout and K",
+        )),
+    }
 }
 
 /// Batch role metadata attached to a `Step` program for model-agnostic driver projection.
@@ -119,6 +273,12 @@ pub struct ProgramRoleBindings {
     pub supports_sampling: bool,
     pub supports_logprobs: bool,
     pub supports_logit_mask: bool,
+    /// Number of speculative draft tokens emitted per row (`0` when this program does not write
+    /// `OutputRole::DraftTokens`).
+    pub draft_tokens_k: usize,
+    /// When `draft_tokens_k > 0`, `true` for per-token (`[tokens, K]`) and `false` for per-seq
+    /// (`[seqs, K]`) draft layout.
+    pub draft_per_token: bool,
 }
 
 /// Driver bindings, persistent state specs, and capabilities projected mechanically from a
@@ -428,6 +588,40 @@ impl GraphRoleBindings {
                         let prog_supports_sampling = prog_has_seeds && prog_has_temps;
                         let prog_supports_logprobs = writes_outputs.contains(&OutputRole::Logprobs);
                         let prog_supports_logit_mask = reads_inputs.contains(&InputRole::LogitMask);
+                        let mut draft_tokens_k = 0usize;
+                        let mut draft_per_token = false;
+                        if writes_outputs.contains(&OutputRole::DraftTokens)
+                            && let Some(draft_buf) = outputs.get(&OutputRole::DraftTokens)
+                            && let Some(buf_id) = graph.buf_id(draft_buf)
+                        {
+                            let decl = &graph.buffers[buf_id.index()];
+                            match resolve_draft_tokens_layout(graph, decl, role) {
+                                Ok(layout) => {
+                                    draft_tokens_k = layout.k();
+                                    draft_per_token = layout.is_per_token();
+                                    if writes_outputs.contains(&OutputRole::DraftLogits)
+                                        && let Some(dl_buf) = outputs.get(&OutputRole::DraftLogits)
+                                        && let Some(dl_id) = graph.buf_id(dl_buf)
+                                        && let Err(diag) = validate_draft_logits_layout(
+                                            graph,
+                                            &graph.buffers[dl_id.index()],
+                                            role,
+                                            layout,
+                                        )
+                                    {
+                                        errors.push(diag);
+                                    }
+                                }
+                                Err(diag) => errors.push(diag),
+                            }
+                        } else if writes_outputs.contains(&OutputRole::DraftLogits) {
+                            errors.push(Diagnostic::verify(
+                                format!("serving.programs.{}.DraftLogits", prog.name),
+                                "OutputRole::DraftTokens written alongside OutputRole::DraftLogits",
+                                "DraftTokens missing",
+                                "OutputRole::DraftLogits requires OutputRole::DraftTokens in the same Step program",
+                            ));
+                        }
                         step_programs.push(ProgramRoleBindings {
                             name: prog.name.clone(),
                             graph_capture,
@@ -438,6 +632,8 @@ impl GraphRoleBindings {
                             supports_sampling: prog_supports_sampling,
                             supports_logprobs: prog_supports_logprobs,
                             supports_logit_mask: prog_supports_logit_mask,
+                            draft_tokens_k,
+                            draft_per_token,
                         });
                     }
                     None => {
@@ -567,6 +763,11 @@ impl GraphRoleBindings {
         let requires_turn_boundaries = states
             .values()
             .any(|kind| matches!(kind, StateKind::PerSeq { .. }));
+        let max_speculative_tokens = step_programs
+            .iter()
+            .map(|p| p.draft_tokens_k)
+            .max()
+            .unwrap_or(0);
 
         let capabilities = Capabilities {
             supports_sampling,
@@ -575,6 +776,8 @@ impl GraphRoleBindings {
             max_context_tokens,
             tool_parser_hint,
             requires_turn_boundaries,
+            max_speculative_tokens,
+            supported_modalities: Vec::new(),
         };
 
         Ok(Self {
@@ -632,14 +835,14 @@ fn expected_input_role_dtype(role: &InputRole, actual: DType) -> Option<&'static
 
 fn expected_output_role_dtype(role: &OutputRole, actual: DType) -> Option<&'static str> {
     match role {
-        OutputRole::Logits | OutputRole::Logprobs => {
+        OutputRole::Logits | OutputRole::Logprobs | OutputRole::DraftLogits => {
             if matches!(actual, DType::F32 | DType::F16 | DType::BF16) {
                 None
             } else {
                 Some("F32, F16, or BF16")
             }
         }
-        OutputRole::SampledTokens => {
+        OutputRole::SampledTokens | OutputRole::DraftTokens => {
             if matches!(actual, DType::U32 | DType::I32) {
                 None
             } else {

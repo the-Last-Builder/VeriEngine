@@ -111,3 +111,82 @@ fn projects_serving_bindings_and_capabilities_from_verified_graph() {
             .any(|d| d.message.contains("PageTable"))
     );
 }
+
+#[test]
+fn projects_static_draft_layout_per_token_and_per_seq_and_rejects_mismatched_draft_logits() {
+    let mut g = StepBuilder::new();
+    let tokens = g.var("tokens", 32);
+    let seqs = g.var("seqs", 4);
+    let tok_in = g.input("tok_in", DType::U32, [DimExpr::var(tokens)]);
+    let seq_lens = g.input("seq_lens", DType::U32, [DimExpr::var(seqs)]);
+    let logits_out = g.output(
+        "logits_out",
+        DType::F32,
+        [DimExpr::var(tokens), DimExpr::Const(8)],
+    );
+    let drafts_out = g.output(
+        "drafts_out",
+        DType::U32,
+        [DimExpr::var(tokens), DimExpr::Const(3)],
+    );
+    let draft_logits_out = g.output(
+        "draft_logits_out",
+        DType::F32,
+        [DimExpr::var(tokens), DimExpr::Const(3), DimExpr::Const(8)],
+    );
+    let m0 = g.module("m0", sha('b'), "m0.cubin", ModuleKind::Cubin, "sm_120");
+    let step_op = g.op("step_op", |op| {
+        let t = op.buf("t", DType::U32, Access::In);
+        let sl = op.buf("sl", DType::U32, Access::In);
+        let l = op.buf("l", DType::F32, Access::Out);
+        let d = op.buf("d", DType::U32, Access::Out);
+        let dl = op.buf("dl", DType::F32, Access::Out);
+        let cnt = op.dim("cnt");
+        op.kernel_1d(
+            m0,
+            "k_mtp",
+            cnt,
+            32,
+            vec![
+                KernelArg::param(t),
+                KernelArg::param(sl),
+                KernelArg::param(l),
+                KernelArg::param(d),
+                KernelArg::param(dl),
+            ],
+        );
+    });
+    g.step_program("forward", true, |p| {
+        p.call(step_op, |c| {
+            c.buf(tok_in)
+                .buf(seq_lens)
+                .buf(logits_out)
+                .buf(drafts_out)
+                .buf(draft_logits_out)
+                .dim(tokens);
+        });
+    });
+    let verified = g.verify().unwrap();
+    let serving = ServingBindings::new()
+        .input(InputRole::TokenIds, "tok_in")
+        .input(InputRole::SeqLens, "seq_lens")
+        .output(OutputRole::Logits, "logits_out")
+        .output(OutputRole::DraftTokens, "drafts_out")
+        .output(OutputRole::DraftLogits, "draft_logits_out")
+        .program_batch("forward", BatchRole::tokens_and_seqs("tokens", "seqs"));
+
+    let projected = GraphRoleBindings::project(&verified, &serving, 512, None).unwrap();
+    assert_eq!(projected.capabilities.max_speculative_tokens, 3);
+    assert_eq!(projected.step_programs[0].draft_tokens_k, 3);
+    assert!(projected.step_programs[0].draft_per_token);
+
+    // DraftLogits without DraftTokens must fail projection cleanly.
+    let mut missing_draft_toks = serving.clone();
+    missing_draft_toks.outputs.remove(&OutputRole::DraftTokens);
+    let errs = GraphRoleBindings::project(&verified, &missing_draft_toks, 512, None).unwrap_err();
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.message.contains("DraftTokens"))
+    );
+}

@@ -34,4 +34,4 @@ This template demonstrates how to configure and verify multi-GPU parallelism (`T
 
 ## Indexed Engineering Lessons
 
-- See `lessons.md` **Lesson 44** (NCCL 2.28 blocking-mode capture & teardown, POSIX-FD VMM handles, 2-barrier `cuMulticast*`, pre-fabric artifact admission) and **Lesson 45** (1-GPU-per-process lifeline supervision, heterogeneous `PP` arena clamping, struct-key IPC serialization, single-channel RoCE v2 P/D `Drop`/drain/admission lifecycle).
+- See `lessons.md` **Lesson 44** (NCCL 2.28 blocking-mode capture & teardown, POSIX-FD VMM handles, 2-barrier `cuMulticast*`, pre-fabric artifact admission), **Lesson 45** (1-GPU-per-process lifeline supervision, heterogeneous `PP` arena clamping, struct-key IPC serialization, single-channel RoCE v2 P/D `Drop`/drain/admission lifecycle), and **Lesson 46** (multi-rank `WorkerLeaseMeta` sync on `CheckpointLease`/`SealFullPages`/`ForkLease`/`RollbackSpeculativeStep`, raw LE binary framing for `ExecuteStep.buffers` and `WorkerAck::StepDone`, and 4096 B physical VMM frame strides).

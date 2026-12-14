@@ -17,15 +17,15 @@ use makos_contract::{
     AnonymizedRequestEvent, BackendInfo, BackendPoolStats, BaselineParams,
     BaselineSchedulerFactory, ErrorCategory, ExecutionBackend, FatalEngineError, History, PageTier,
     PrefixProbe, RequestId, RequestTraceSink, Scheduler, SchedulerFactory, SchedulerHandle,
-    SchedulerLoop, StepExecOutput, StepItem, StepTraceSink, TokenOutput,
-    sample_from_logits_with_params, spawn_scheduler_with, state_specs_from_graph,
+    SchedulerLoop, StepExecOutput, StepItem, StepTraceSink, TokenOutput, spawn_scheduler_with,
+    state_specs_from_graph,
 };
 use makos_cuda::{CacheSession, pin_current_process_to_device_numa};
 use makos_pool::{
-    Checkpoint, Denied, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, StateSpec, StreamId,
-    TierKind,
+    Checkpoint, Denied, Lease, MediaSpan, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, StateSpec,
+    StreamId, TierKind,
 };
-use makos_step::{Diagnostic, VerifiedStepGraph};
+use makos_step::{Diagnostic, VerifiedStepGraph, graph_ir};
 
 use crate::ModelRuntimeBundle;
 use crate::cache_ops::{apply_and_fence_copy_plan, ensure_nvme_staging_slot, prepare_gpu_capacity};
@@ -33,7 +33,10 @@ use crate::pd::{
     PdBackendCmd, PdCmdRx, PdController, PdDiscoveryServer, PdEndpointConfig, PdHandoffToken,
     PdImportSyncParams, PdRankRuntime, query_peer_rank_addrs,
 };
-use crate::runner::{GpuModelRunner, ShapeBucketingConfig};
+use crate::runner::{
+    GpuModelRunner, ShapeBucketingConfig, VerifyStepInput, max_speculative_k_from_graph,
+    settle_speculative_step_outputs,
+};
 use crate::state_layout::StateRuntimeLayout;
 
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
@@ -215,6 +218,7 @@ pub struct GpuBackend<'s, 'b> {
     pd_node_id: Option<u64>,
     lease_tokens: BTreeMap<u64, Vec<u32>>,
     lease_export_ctx: BTreeMap<u64, (RequestId, u64, Option<TokenOutput>)>,
+    pending_draft_logits: BTreeMap<u64, (Vec<u32>, Vec<f32>)>,
 }
 
 impl GpuBackend<'_, '_> {
@@ -345,9 +349,15 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         }
     }
 
-    fn probe_prefix(&self, prompt_tokens: &[u32], max_tokens: usize) -> PrefixProbe {
+    fn probe_prefix(
+        &self,
+        prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
+        max_tokens: usize,
+    ) -> PrefixProbe {
         if let Some(ref pd) = self.pd_controller
-            && let Some(pd_tokens) = pd.peek_import_for_prefix(prompt_tokens, max_tokens)
+            && let Some(pd_tokens) =
+                pd.peek_import_for_prefix(prompt_tokens, media_spans, max_tokens)
         {
             let tpp = self.info.primary_tpp.unwrap_or(1).max(1);
             let pages = pd_tokens.div_ceil(tpp);
@@ -374,9 +384,12 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
                 return PrefixProbe::default();
             }
         }
-        let tiers = self
-            .pool
-            .probe_prefix(self.session.cache(), prompt_tokens, max_tokens);
+        let tiers = self.pool.probe_prefix_with_media(
+            self.session.cache(),
+            prompt_tokens,
+            media_spans,
+            max_tokens,
+        );
         let page_tiers: Vec<PageTier> = tiers
             .into_iter()
             .map(|tier| match tier {
@@ -465,12 +478,14 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
     fn hydrate_prefix(
         &mut self,
         prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
         max_hydrate_tokens: usize,
         capacity_tokens: usize,
     ) -> Result<(Lease, usize), PoolError> {
         let _ = self.drain_pd_activity();
         if let Some(ref pd) = self.pd_controller
-            && let Some(token) = pd.take_import_for_prefix(prompt_tokens, max_hydrate_tokens)
+            && let Some(token) =
+                pd.take_import_for_prefix(prompt_tokens, media_spans, max_hydrate_tokens)
         {
             if token.rank_manifests.len() != 1 {
                 return Err(PoolError::CacheBridge {
@@ -493,6 +508,7 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
                     PdImportSyncParams {
                         manifest: &token.rank_manifests[0],
                         prompt_tokens,
+                        media_spans,
                         capacity_tokens,
                         stream: Some(self.compute_stream),
                         timeout: SINGLE_GPU_PD_TIMEOUT,
@@ -530,10 +546,10 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
                 }
             })?;
         }
-        let hyd = self.pool.hydrate_from_cache(
+        let hyd = self.pool.hydrate_from_cache_with_media(
             self.session.cache_mut(),
             None,
-            prompt_tokens,
+            (prompt_tokens, media_spans),
             max_hydrate_tokens,
             capacity_tokens,
             Some(self.compute_stream),
@@ -643,6 +659,7 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         seal_before_release: bool,
     ) -> Result<(), FatalEngineError> {
         let lid = lease.lease_id();
+        self.pending_draft_logits.remove(&lid);
         let captured_tokens = self.lease_tokens.remove(&lid).unwrap_or_default();
         if let Some((req_id, peer_node_id, Some(first_token))) = self.lease_export_ctx.remove(&lid)
             && let (Some(pd_ctrl), Some(source_node_id)) =
@@ -700,8 +717,13 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             } else {
                 return Err(fatal_cuda("missing PdRankRuntime during export".to_owned()));
             };
-            let token =
-                PdHandoffToken::new(source_node_id, captured_tokens, first_token, vec![manifest]);
+            let token = PdHandoffToken::new_with_media(
+                source_node_id,
+                captured_tokens,
+                lease.media_spans().to_vec(),
+                first_token,
+                vec![manifest],
+            );
             pd_ctrl.store_completed_export(req_id, token);
         }
         if seal_before_release {
@@ -734,100 +756,99 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         self.drain_pd_activity()?;
         self.step_counter = self.step_counter.saturating_add(1);
         let mut lease_refs: Vec<&Lease> = Vec::with_capacity(items.len());
+        let mut lease_ids: Vec<u64> = Vec::with_capacity(items.len());
         let mut chunks: Vec<(&[u32], usize)> = Vec::with_capacity(items.len());
+        let mut media_spans: Vec<&[MediaSpan]> = Vec::with_capacity(items.len());
+        let mut custom_inputs: Vec<&Arc<BTreeMap<String, Vec<u8>>>> =
+            Vec::with_capacity(items.len());
+        let mut tail_counts: Vec<usize> = Vec::with_capacity(items.len());
         for item in items {
+            let lid = item.lease.lease_id();
+            if let Some(ref pd) = self.pd_controller
+                && !self.lease_export_ctx.contains_key(&lid)
+                && let Some(peer_node_id) = pd.take_pending_export_peer(item.id)
+            {
+                self.lease_export_ctx
+                    .insert(lid, (item.id, peer_node_id, None));
+            }
+            lease_refs.push(item.lease);
+            lease_ids.push(lid);
+            chunks.push((item.chunk_tokens, item.start_pos));
+            media_spans.push(item.media_spans);
+            custom_inputs.push(item.custom_inputs);
+            tail_counts.push(item.draft_tokens.len().saturating_add(1));
+        }
+        let batch = self.side.build_multi_prompt_batch_with_media(
+            &lease_refs,
+            &chunks,
+            &media_spans,
+            &custom_inputs,
+        );
+
+        let allow_sampled_tokens = self.side.supports_in_graph_sampled_tokens()
+            && items.iter().all(|item| {
+                item.draft_tokens.is_empty() && (!item.produces_output || item.sampling.is_greedy())
+            });
+        let read_draft_logits = items
+            .iter()
+            .any(|item| item.produces_output && !item.sampling.is_greedy());
+
+        let step_t0 = Instant::now();
+        let raw = self
+            .side
+            .exec_batch_speculative_bucketed(
+                &batch,
+                self.pad_lease.as_ref(),
+                &self.bucketing,
+                &tail_counts,
+                allow_sampled_tokens,
+                read_draft_logits,
+            )
+            .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
+        let step_us = u64::try_from(step_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        let settled = settle_speculative_step_outputs(
+            items,
+            &lease_ids,
+            &mut self.pending_draft_logits,
+            VerifyStepInput {
+                vocab_size: self.side.bundle.vocab_size,
+                sampled_tokens: raw.sampled_tokens.as_deref(),
+                target_logits_flat: if raw.sampled_tokens.is_some() {
+                    None
+                } else {
+                    Some(raw.target_logits_flat.as_slice())
+                },
+                draft_tokens_out: raw
+                    .draft_tokens_out
+                    .as_ref()
+                    .map(|(layout, vals)| (*layout, vals.as_slice())),
+                draft_logits_out: raw
+                    .draft_logits_out
+                    .as_ref()
+                    .map(|(layout, v, vals)| (*layout, *v, vals.as_slice())),
+            },
+        )
+        .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
+
+        // Track confirmed tokens and first sampled token for any lease marked for P/D export.
+        for ((item, &accepted_len), emitted) in items
+            .iter()
+            .zip(&settled.accepted_chunk_lens)
+            .zip(&settled.emitted_tokens)
+        {
             let lid = item.lease.lease_id();
             if self.pd_controller.is_some() {
                 let toks = self.lease_tokens.entry(lid).or_default();
                 if toks.len() == item.start_pos {
-                    toks.extend_from_slice(item.chunk_tokens);
-                }
-                if let Some(ref pd) = self.pd_controller
-                    && !self.lease_export_ctx.contains_key(&lid)
-                    && let Some(peer_node_id) = pd.take_pending_export_peer(item.id)
-                {
-                    self.lease_export_ctx
-                        .insert(lid, (item.id, peer_node_id, None));
+                    toks.extend_from_slice(&item.chunk_tokens[..accepted_len]);
                 }
             }
-            lease_refs.push(item.lease);
-            chunks.push((item.chunk_tokens, item.start_pos));
-        }
-        let batch = self.side.build_multi_prompt_batch(&lease_refs, &chunks);
-
-        let use_in_graph_greedy = self.side.supports_in_graph_sampled_tokens()
-            && items
-                .iter()
-                .all(|item| !item.produces_output || item.sampling.is_greedy());
-
-        let step_t0 = Instant::now();
-        let (sampled_tokens, step_us) = if use_in_graph_greedy {
-            let token_ids = self
-                .side
-                .exec_batch_greedy_tokens_bucketed(&batch, self.pad_lease.as_ref(), &self.bucketing)
-                .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
-            let step_us = step_t0.elapsed().as_micros() as u64;
-            if token_ids.len() != items.len() {
-                return Err(fatal_cuda(format!(
-                    "exec_batch_greedy_tokens returned {} tokens for {} scheduled sequences",
-                    token_ids.len(),
-                    items.len()
-                )));
-            }
-            let mut out = Vec::with_capacity(items.len());
-            for (item, token_id) in items.iter().zip(token_ids) {
-                if !item.produces_output {
-                    out.push(None);
-                } else {
-                    out.push(Some(TokenOutput {
-                        token_id,
-                        logprob: None,
-                    }));
-                }
-            }
-            (out, step_us)
-        } else {
-            let logits_rows = self
-                .side
-                .exec_batch_logits_slices_bucketed(&batch, self.pad_lease.as_ref(), &self.bucketing)
-                .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
-            let step_us = step_t0.elapsed().as_micros() as u64;
-
-            if logits_rows.len() != items.len() {
-                return Err(fatal_cuda(format!(
-                    "exec_batch_logits returned {} rows for {} scheduled sequences",
-                    logits_rows.len(),
-                    items.len()
-                )));
-            }
-
-            let mut out = Vec::with_capacity(items.len());
-            for (item, logits) in items.iter().zip(logits_rows) {
-                if !item.produces_output {
-                    out.push(None);
-                    continue;
-                }
-                let next_tok = sample_from_logits_with_params(
-                    logits,
-                    &item.sampling,
-                    item.generated_so_far as u64,
-                )
-                .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
-                out.push(Some(TokenOutput {
-                    token_id: next_tok,
-                    logprob: None,
-                }));
-            }
-            (out, step_us)
-        };
-
-        // Capture first sampled token for any lease marked for P/D export.
-        for (item, tok_opt) in items.iter().zip(&sampled_tokens) {
-            if let Some(tok) = tok_opt
-                && let Some(entry) = self.lease_export_ctx.get_mut(&item.lease.lease_id())
+            if let Some(&first_tok) = emitted.first()
+                && let Some(entry) = self.lease_export_ctx.get_mut(&lid)
                 && entry.2.is_none()
             {
-                entry.2 = Some(*tok);
+                entry.2 = Some(first_tok);
             }
         }
 
@@ -844,10 +865,64 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         }
 
         Ok(StepExecOutput {
-            sampled_tokens,
+            emitted_tokens: settled.emitted_tokens,
+            accepted_chunk_lens: settled.accepted_chunk_lens,
+            next_draft_tokens: settled.next_draft_tokens,
             step_us,
             program_name,
         })
+    }
+
+    fn begin_speculative_step(&mut self, lease: &mut Lease) -> Result<(), PoolError> {
+        let plan = self.pool.begin_speculative_step(
+            self.session.cache_mut(),
+            lease,
+            Some(self.compute_stream),
+        )?;
+        if !plan.is_empty()
+            && let Err(err) = apply_and_fence_copy_plan(
+                &mut self.session,
+                self.compute_stream,
+                self.side.engine.compute_stream_ref(),
+                &plan,
+            )
+        {
+            let _ = self.pool.commit_speculative_step(
+                self.session.cache_mut(),
+                lease,
+                Some(self.compute_stream),
+            );
+            return Err(PoolError::CacheBridge {
+                detail: err.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn commit_speculative_step(&mut self, lease: &mut Lease) -> Result<(), FatalEngineError> {
+        self.pool
+            .commit_speculative_step(self.session.cache_mut(), lease, Some(self.compute_stream))
+            .map_err(|err| fatal_cuda(format!("commit_speculative_step failed: {err}")))?;
+        let _ = self.pool.poll(self.session.cache_mut());
+        Ok(())
+    }
+
+    fn rollback_speculative_step(&mut self, lease: &mut Lease) -> Result<(), FatalEngineError> {
+        self.pool
+            .rollback_speculative_step(self.session.cache_mut(), lease, Some(self.compute_stream))
+            .map_err(|err| fatal_cuda(format!("rollback_speculative_step failed: {err}")))?;
+        let _ = self.pool.poll(self.session.cache_mut());
+        Ok(())
+    }
+
+    fn is_pd_export_active(&self, req_id: RequestId) -> bool {
+        self.pd_controller
+            .as_ref()
+            .is_some_and(|pd| pd.has_pending_export(req_id))
+            || self
+                .lease_export_ctx
+                .values()
+                .any(|(id, _, _)| *id == req_id)
     }
 
     fn poll_params_toml(&mut self) -> Option<String> {
@@ -904,14 +979,22 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
         None => None,
     };
 
-    let state_specs = match verified_override.as_ref() {
-        Some(verified) => state_specs_from_graph(verified.graph()),
-        None => state_specs_from_graph(&bundle.package.reference_graph()),
+    let ref_graph;
+    let active_graph = match verified_override.as_ref() {
+        Some(verified) => verified.graph(),
+        None => {
+            ref_graph = bundle.package.reference_graph();
+            &ref_graph
+        }
     };
+    let state_specs = state_specs_from_graph(active_graph);
+    let projected_max_spec =
+        max_speculative_k_from_graph(graph_ir(active_graph), &bundle.package.serving_bindings());
     let mut caps = bundle.package.capabilities();
     caps.supports_sampling = config.supports_sampling;
     caps.supports_logprobs = false;
     caps.supports_logit_mask = false;
+    caps.max_speculative_tokens = caps.max_speculative_tokens.max(projected_max_spec);
     if state_specs
         .iter()
         .any(|spec| matches!(spec, StateSpec::PerSeq { .. }))
@@ -1033,15 +1116,20 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
             let bucketing = ShapeBucketingConfig {
                 single_token_batch_buckets: config.single_token_batch_buckets.clone(),
             };
+            let pad_tokens = info
+                .capabilities
+                .max_speculative_tokens
+                .saturating_add(1)
+                .max(1);
             let pad_lease = if !bucketing.single_token_batch_buckets.is_empty()
                 && !side.state_layout.paged_states.is_empty()
             {
                 let lease = pool
-                    .lease_paged_only(session.cache_mut(), 1)
+                    .lease_paged_only(session.cache_mut(), pad_tokens)
                     .map_err(|err| {
                         Diagnostic::caller_api(
                             "single_token_batch_buckets",
-                            "1 free GPU page for shape-bucketing padding lease",
+                            format!("{pad_tokens}-token isolated padding lease for shape bucketing"),
                             err.to_string(),
                             "failed to reserve isolated padding page for CUDA Graph shape bucketing",
                         )
@@ -1069,6 +1157,7 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
                 pd_node_id,
                 lease_tokens: BTreeMap::new(),
                 lease_export_ctx: BTreeMap::new(),
+                pending_draft_logits: BTreeMap::new(),
             };
 
             let scheduler = factory.build(backend)?;
@@ -1132,6 +1221,7 @@ pub(crate) fn run_scheduler_with_request_trace<S: Scheduler>(
                 shared_prefix_tokens: 0,
                 turn_end_tokens,
                 abort_after_tokens: None,
+                media_spans: req.media_spans.clone(),
             };
             sink.record_request(&event)
                 .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;

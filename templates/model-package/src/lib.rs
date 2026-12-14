@@ -253,6 +253,8 @@ mod tests {
                 want_logprobs: false,
                 logit_mask: None,
                 abort: AbortFlag::new(),
+                media_spans: Vec::new(),
+                custom_inputs: std::sync::Arc::new(std::collections::BTreeMap::new()),
             })
             .unwrap();
         let mut finished = false;

@@ -15,6 +15,8 @@ fn make_req(id: u64, prompt: Vec<u32>, max_tokens: usize) -> QueuedRequest {
         sampling: SamplingParams::greedy(),
         want_logprobs: false,
         logit_mask: None,
+        media_spans: Vec::new(),
+        custom_inputs: Arc::default(),
         abort: AbortFlag::new(),
     }
 }
@@ -29,6 +31,8 @@ fn sim_scheduler_handles_capabilities_history_abort_and_deterministic_generation
             max_context_tokens: 16,
             tool_parser_hint: None,
             requires_turn_boundaries: false,
+            max_speculative_tokens: 0,
+            supported_modalities: Vec::new(),
         },
         max_active_batch: 2,
         max_queue_depth: 8,
@@ -148,6 +152,8 @@ fn aborted_waiting_request_is_evicted_immediately_and_invalid_sampling_or_mask_r
             max_context_tokens: 32,
             tool_parser_hint: None,
             requires_turn_boundaries: false,
+            max_speculative_tokens: 0,
+            supported_modalities: Vec::new(),
         },
         max_active_batch: 1,
         max_queue_depth: 1,
@@ -294,6 +300,8 @@ fn greedy_ignores_seed_context_overflow_rejected_and_stalled_abort_wakes_and_fat
         max_context_tokens: usize::MAX,
         tool_parser_hint: None,
         requires_turn_boundaries: false,
+        max_speculative_tokens: 0,
+        supported_modalities: Vec::new(),
     };
     let overflow_req = make_req(2, vec![1, 2, 3], usize::MAX);
     assert!(matches!(

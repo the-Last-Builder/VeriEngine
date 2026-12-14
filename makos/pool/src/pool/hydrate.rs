@@ -12,7 +12,7 @@ use vericache::{
     StageStatus, StreamId, TenantId, TierKind, TransferOpts, VeriCache,
 };
 
-use crate::keys::PrefixHasher;
+use crate::keys::{MediaSpan, PrefixHasher};
 use crate::spec::{PAGED_ARENA, PER_SEQ_ARENA};
 
 use super::lease::{Checkpoint, Lease, PageNode};
@@ -30,6 +30,8 @@ pub(crate) struct HydrateRequest<'a> {
     pub(crate) local_prefix: Option<(&'a Checkpoint, usize)>,
     /// Prompt token sequence whose prefix up to `max_hydrate_tokens` is probed.
     pub(crate) prompt_tokens: &'a [u32],
+    /// Optional multimodal spans folded into prefix key derivation at matching token positions.
+    pub(crate) media_spans: &'a [MediaSpan],
     /// Maximum number of prefix tokens eligible for hydration.
     pub(crate) max_hydrate_tokens: usize,
     /// Total token capacity to reserve on the returned [`Lease`].
@@ -79,6 +81,7 @@ pub(crate) struct HydrateJob {
     unpaged: bool,
     has_per_seq: bool,
     prompt_tokens: Vec<u32>,
+    media_spans: Vec<MediaSpan>,
     total_pages: usize,
     usable_slots: usize,
     shared_chain: Option<Arc<PageNode>>,
@@ -277,8 +280,9 @@ fn stage_full_pages(
     let mut hashers = Vec::with_capacity(span);
     let mut probe_hasher = base_hasher.clone();
     for p in local_prefix_pages..max_full_pages {
-        let page_tokens = &req.prompt_tokens[p * tpp..(p + 1) * tpp];
-        probe_hasher.update_tokens(page_tokens);
+        let start = p * tpp;
+        let page_tokens = &req.prompt_tokens[start..(p + 1) * tpp];
+        probe_hasher.update_tokens_with_media(start, page_tokens, req.media_spans);
         keys.push(
             pool.namespace()
                 .derive_full_page_key(probe_hasher.digest(), u64_from_usize(p)),
@@ -351,7 +355,11 @@ fn stage_per_seq_candidates(
     if unpaged {
         if req.max_hydrate_tokens > 0 {
             let mut h = PrefixHasher::new();
-            h.update_tokens(&req.prompt_tokens[..req.max_hydrate_tokens]);
+            h.update_tokens_with_media(
+                0,
+                &req.prompt_tokens[..req.max_hydrate_tokens],
+                req.media_spans,
+            );
             let key = pool
                 .namespace()
                 .derive_per_seq_key(h.digest(), u64_from_usize(req.max_hydrate_tokens));
@@ -388,7 +396,11 @@ fn stage_per_seq_candidates(
         let partial_tokens =
             req.prompt_tokens[max_full_pages * tpp..req.max_hydrate_tokens].to_vec();
         let mut exact_hasher = full_hasher.clone();
-        exact_hasher.update_tokens(&partial_tokens);
+        exact_hasher.update_tokens_with_media(
+            max_full_pages * tpp,
+            &partial_tokens,
+            req.media_spans,
+        );
         let exact_digest = exact_hasher.digest();
         let partial_key = pool.namespace().derive_partial_page_key(
             exact_digest,
@@ -454,7 +466,11 @@ fn stage_per_seq_candidates(
         for k in 1..=projected_full_pages {
             let start = (k - 1) * tpp;
             let end = k * tpp;
-            stream_hasher.update_tokens(&req.prompt_tokens[start..end]);
+            stream_hasher.update_tokens_with_media(
+                start,
+                &req.prompt_tokens[start..end],
+                req.media_spans,
+            );
             boundary_keys.push(
                 pool.namespace()
                     .derive_per_seq_key(stream_hasher.digest(), u64_from_usize(end)),
@@ -539,7 +555,11 @@ pub(crate) fn begin_hydrate(
 
     let mut base_hasher = PrefixHasher::new();
     if !unpaged && local.local_prefix_pages > 0 {
-        base_hasher.update_tokens(&req.prompt_tokens[..local.local_prefix_pages * tpp]);
+        base_hasher.update_tokens_with_media(
+            0,
+            &req.prompt_tokens[..local.local_prefix_pages * tpp],
+            req.media_spans,
+        );
     }
 
     let max_full_pages = if unpaged {
@@ -582,7 +602,11 @@ pub(crate) fn begin_hydrate(
             let partial_tokens =
                 req.prompt_tokens[max_full_pages * tpp..req.max_hydrate_tokens].to_vec();
             let mut exact_hasher = full_hasher;
-            exact_hasher.update_tokens(&partial_tokens);
+            exact_hasher.update_tokens_with_media(
+                max_full_pages * tpp,
+                &partial_tokens,
+                req.media_spans,
+            );
             let partial_key = pool.namespace().derive_partial_page_key(
                 exact_hasher.digest(),
                 u64_from_usize(max_full_pages),
@@ -636,6 +660,7 @@ pub(crate) fn begin_hydrate(
         unpaged,
         has_per_seq,
         prompt_tokens: req.prompt_tokens[..req.max_hydrate_tokens].to_vec(),
+        media_spans: req.media_spans.to_vec(),
         total_pages,
         usable_slots,
         shared_chain: local.shared_chain,
@@ -764,7 +789,11 @@ fn finalize_hydrated_lease(
             resolved_per_seq_block = Some(local_slot);
             if job.unpaged && job.local_len > 0 {
                 hasher = PrefixHasher::new();
-                hasher.update_tokens(&job.prompt_tokens[..job.local_len]);
+                hasher.update_tokens_with_media(
+                    0,
+                    &job.prompt_tokens[..job.local_len],
+                    &job.media_spans,
+                );
             }
         } else if job.unpaged {
             if let Some((tok_len, h, mut st)) = job.aligned_per_seq
@@ -894,9 +923,11 @@ fn finalize_hydrated_lease(
         reserved,
         page_table,
         slot,
+        speculative_slot: None,
         filled_len: hydrated_tokens,
         sealed_hasher: hasher,
         unsealed_tokens,
+        media_spans: Arc::from(job.media_spans),
         in_flight_stream: None,
     };
 
@@ -960,6 +991,28 @@ impl Pool {
         target_tokens: usize,
         stream: Option<StreamId>,
     ) -> Result<HydrateResult, PoolError> {
+        self.hydrate_from_cache_with_media(
+            cache,
+            local_prefix,
+            (prompt_tokens, &[]),
+            max_hydrate_tokens,
+            target_tokens,
+            stream,
+        )
+    }
+
+    /// Multimodal-aware variant of [`Self::hydrate_from_cache`] folding `media_spans` into prefix
+    /// lookup keys and attaching them onto the returned [`Lease`].
+    pub fn hydrate_from_cache_with_media(
+        &self,
+        cache: &mut VeriCache,
+        local_prefix: Option<(&Checkpoint, usize)>,
+        prompt: (&[u32], &[MediaSpan]),
+        max_hydrate_tokens: usize,
+        target_tokens: usize,
+        stream: Option<StreamId>,
+    ) -> Result<HydrateResult, PoolError> {
+        let (prompt_tokens, media_spans) = prompt;
         hydrate_sync_bounded(
             self,
             cache,
@@ -967,6 +1020,7 @@ impl Pool {
                 tenant: TenantId::DEFAULT,
                 local_prefix,
                 prompt_tokens,
+                media_spans,
                 max_hydrate_tokens,
                 target_tokens,
                 stream,

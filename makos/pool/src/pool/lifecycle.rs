@@ -1,6 +1,7 @@
 //! Active-lease lifecycle transitions: `checkpoint`, `fork`, `rollback`, `abort`, and `retire`.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use vericache::{FreeFence, MutBlock, StreamId, VeriCache};
 
@@ -9,6 +10,19 @@ use crate::keys::PrefixHasher;
 use super::lease::{Checkpoint, Lease, PageNode};
 use super::types::{CopyPlan, PoolError, map_cache_err};
 use super::{Pool, freeze_block};
+
+fn free_speculative_slot(
+    cache: &mut VeriCache,
+    lease: &mut Lease,
+    effective_stream: Option<StreamId>,
+) -> Result<(), PoolError> {
+    if let Some(mut spec_slot) = lease.speculative_slot.take() {
+        spec_slot.set_drop_fence(None);
+        let fence = effective_stream.map_or(FreeFence::Immediate, FreeFence::OnStream);
+        cache.free_mut(spec_slot, fence).map_err(map_cache_err)?;
+    }
+    Ok(())
+}
 
 impl Pool {
     /// Captures an immutable [`Checkpoint`] at `lease.filled_len()` while keeping `lease`
@@ -73,7 +87,11 @@ impl Pool {
             };
             let partial_tokens = lease.unsealed_tokens.clone();
             let mut partial_hasher = lease.sealed_hasher.clone();
-            partial_hasher.update_tokens(&partial_tokens);
+            partial_hasher.update_tokens_with_media(
+                full_pages.saturating_mul(tpp),
+                &partial_tokens,
+                &lease.media_spans,
+            );
             let partial_key = self.namespace.derive_partial_page_key(
                 partial_hasher.digest(),
                 full_pages as u64,
@@ -161,6 +179,7 @@ impl Pool {
             slot: ckpt_slot,
             sealed_hasher: lease.sealed_hasher.clone(),
             partial_tail_tokens: lease.unsealed_tokens.clone(),
+            media_spans: Arc::clone(&lease.media_spans),
         };
         Ok((ckpt, plan))
     }
@@ -260,7 +279,9 @@ impl Pool {
         } else {
             let hasher = child_shared_chain
                 .as_ref()
-                .map_or_else(PrefixHasher::new, |n| n.compute_prefix_hasher());
+                .map_or_else(PrefixHasher::new, |n| {
+                    n.compute_prefix_hasher_with_media(&parent.media_spans)
+                });
             let tail_toks = if rem > 0 {
                 let tail_node = PageNode::ancestor_at_depth(&parent.shared_chain, full_pages + 1)
                     .ok_or_else(|| PoolError::InvalidLength {
@@ -300,9 +321,11 @@ impl Pool {
             reserved: child_reserved,
             page_table: child_page_table,
             slot: child_slot,
+            speculative_slot: None,
             filled_len: split_len,
             sealed_hasher: child_sealed_hasher,
             unsealed_tokens: child_unsealed_tokens,
+            media_spans: Arc::clone(&parent.media_spans),
             in_flight_stream: None,
         };
         Ok((child, plan))
@@ -475,6 +498,8 @@ impl Pool {
             }
         }
 
+        free_speculative_slot(cache, lease, effective_in_flight)?;
+
         if let Some(mut new_slot) = fresh_slot {
             new_slot.set_drop_fence(lease.in_flight_stream);
             lease.slot = Some(new_slot);
@@ -501,7 +526,101 @@ impl Pool {
         lease.filled_len = checkpoint.token_len;
         lease.sealed_hasher = checkpoint.sealed_hasher.clone();
         lease.unsealed_tokens = checkpoint.partial_tail_tokens.clone();
+        lease.media_spans = Arc::clone(&checkpoint.media_spans);
         Ok(plan)
+    }
+
+    /// Saves an ephemeral in-lease `PER_SEQ_ARENA` scratch `MutBlock` snapshot before a
+    /// speculative verification step without touching the persistent `VeriCache` catalog.
+    ///
+    /// No-op for pure-paged pools (`!has_per_seq`). On rejection, [`Self::rollback_speculative_step`]
+    /// swaps the saved slot back into `lease` in zero-copy O(1) while preserving every pre-allocated
+    /// `PAGED_ARENA` page reservation.
+    pub fn begin_speculative_step(
+        &self,
+        cache: &mut VeriCache,
+        lease: &mut Lease,
+        stream: Option<StreamId>,
+    ) -> Result<CopyPlan, PoolError> {
+        self.check_pool_id(lease.pool_id)?;
+        if !self.config.has_per_seq() {
+            return Ok(CopyPlan::default());
+        }
+        let effective_stream = stream.or(lease.in_flight_stream);
+        free_speculative_slot(cache, lease, effective_stream)?;
+        let Some(ref cur_slot) = lease.slot else {
+            return Err(PoolError::InvalidLength {
+                detail: "missing active per-sequence slot for begin_speculative_step".to_owned(),
+            });
+        };
+        let cur_slot_id = cur_slot.slot_index();
+        let (_, scratch_opt) = self.reserve_atomic(cache, 0, 0, 2, true)?;
+        let Some(mut scratch) = scratch_opt else {
+            return Err(PoolError::InvalidLength {
+                detail: "internal reservation mismatch for speculative scratch slot".to_owned(),
+            });
+        };
+        scratch.set_drop_fence(lease.in_flight_stream);
+        let scratch_id = scratch.slot_index();
+        let mut plan = CopyPlan {
+            slot_copy: Some((cur_slot_id, scratch_id)),
+            ..CopyPlan::default()
+        };
+        if let Some(s) = effective_stream {
+            match cache.record_fence(s) {
+                Ok(Some(fence)) => plan.wait_events.push(fence),
+                Ok(None) => {}
+                Err(err) => {
+                    scratch.set_drop_fence(None);
+                    let _ = cache.free_mut(scratch, FreeFence::Immediate);
+                    return Err(map_cache_err(err));
+                }
+            }
+        }
+        lease.speculative_slot = Some(scratch);
+        Ok(plan)
+    }
+
+    /// Discards the in-lease speculative scratch slot after all draft tokens are accepted (or on
+    /// partial multi-rank cleanup), performing zero device copies and zero catalog writes.
+    pub fn commit_speculative_step(
+        &self,
+        cache: &mut VeriCache,
+        lease: &mut Lease,
+        in_flight: Option<StreamId>,
+    ) -> Result<(), PoolError> {
+        self.check_pool_id(lease.pool_id)?;
+        free_speculative_slot(cache, lease, in_flight.or(lease.in_flight_stream))?;
+        Ok(())
+    }
+
+    /// Restores the pre-speculation `PER_SEQ_ARENA` slot via zero-copy `MutBlock` swap after one
+    /// or more speculative draft tokens are rejected, freeing the contaminated slot behind the
+    /// compute-stream fence while leaving all `PAGED_ARENA` pages intact.
+    pub fn rollback_speculative_step(
+        &self,
+        cache: &mut VeriCache,
+        lease: &mut Lease,
+        in_flight: Option<StreamId>,
+    ) -> Result<(), PoolError> {
+        self.check_pool_id(lease.pool_id)?;
+        if !self.config.has_per_seq() {
+            return Ok(());
+        }
+        let Some(saved) = lease.speculative_slot.take() else {
+            return Err(PoolError::InvalidLength {
+                detail: "rollback_speculative_step called without an active speculative savepoint"
+                    .to_owned(),
+            });
+        };
+        if let Some(mut dirty) = lease.slot.replace(saved) {
+            dirty.set_drop_fence(None);
+            let fence = in_flight
+                .or(lease.in_flight_stream)
+                .map_or(FreeFence::Immediate, FreeFence::OnStream);
+            cache.free_mut(dirty, fence).map_err(map_cache_err)?;
+        }
+        Ok(())
     }
 
     /// Explicitly aborts an active [`Lease`], scheduling stream-fenced releases via
@@ -531,6 +650,7 @@ impl Pool {
             let slot_fence = effective_in_flight.map_or(FreeFence::Immediate, FreeFence::OnStream);
             cache.free_mut(slot, slot_fence).map_err(map_cache_err)?;
         }
+        free_speculative_slot(cache, &mut lease, effective_in_flight)?;
         drop(lease.shared_chain);
         Ok(())
     }
@@ -577,9 +697,9 @@ impl Pool {
         } else if used_pages <= lease.shared_pages {
             let truncated_full = PageNode::ancestor_at_depth(&lease.shared_chain, full_pages);
             let truncated_chain = PageNode::ancestor_at_depth(&lease.shared_chain, used_pages);
-            let hasher = truncated_full
-                .as_ref()
-                .map_or_else(PrefixHasher::new, |n| n.compute_prefix_hasher());
+            let hasher = truncated_full.as_ref().map_or_else(PrefixHasher::new, |n| {
+                n.compute_prefix_hasher_with_media(&lease.media_spans)
+            });
             let tail_toks = if rem > 0 {
                 truncated_chain.as_ref().map_or_else(Vec::new, |n| {
                     n.tokens()[..rem.min(n.tokens().len())].to_vec()
@@ -605,7 +725,11 @@ impl Pool {
             let tail_toks = if rem > 0 {
                 let partial_tokens = lease.unsealed_tokens[..rem].to_vec();
                 let mut partial_hasher = lease.sealed_hasher.clone();
-                partial_hasher.update_tokens(&partial_tokens);
+                partial_hasher.update_tokens_with_media(
+                    full_pages.saturating_mul(tpp),
+                    &partial_tokens,
+                    &lease.media_spans,
+                );
                 let key = self.namespace.derive_partial_page_key(
                     partial_hasher.digest(),
                     full_pages as u64,
@@ -648,6 +772,8 @@ impl Pool {
             (chain, lease.sealed_hasher.clone(), tail_toks)
         };
 
+        free_speculative_slot(cache, &mut lease, effective_in_flight)?;
+
         let slot = if let Some(old_slot) = lease.slot.take() {
             let per_seq_key = self
                 .namespace
@@ -676,6 +802,7 @@ impl Pool {
             slot,
             sealed_hasher,
             partial_tail_tokens,
+            media_spans: Arc::clone(&lease.media_spans),
         })
     }
 }

@@ -115,6 +115,8 @@ impl ToyModelConfig {
             max_context_tokens: self.max_context_tokens,
             tool_parser_hint: None,
             requires_turn_boundaries: true,
+            max_speculative_tokens: 0,
+            supported_modalities: Vec::new(),
         }
     }
 }

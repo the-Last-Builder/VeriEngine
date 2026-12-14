@@ -72,6 +72,12 @@ impl ServeError {
             RejectReason::InvalidBoundary { .. } => {
                 Self::bad_request(Some("messages"), "invalid_boundary", message)
             }
+            RejectReason::UnsupportedModality { .. } => {
+                Self::bad_request(Some("messages"), "unsupported_multimodal_content", message)
+            }
+            RejectReason::InvalidMediaSpan { .. } => {
+                Self::bad_request(Some("messages"), "invalid_media_span", message)
+            }
             _ => Self::bad_request(None, "request_rejected", message),
         }
     }

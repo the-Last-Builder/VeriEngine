@@ -19,6 +19,9 @@ pub mod pool {
         /// across [`PAGED_ARENA`] and [`PER_SEQ_ARENA`], then allocates writable capacity up to
         /// `target_tokens`.
         pub fn hydrate_from_cache(&self, cache: &mut VeriCache, local_prefix: Option<(&Checkpoint, usize)>, prompt_tokens: &[u32], max_hydrate_tokens: usize, target_tokens: usize, stream: Option<StreamId>) -> Result<HydrateResult, PoolError>;
+        /// Multimodal-aware variant of [`Self::hydrate_from_cache`] folding `media_spans` into prefix
+        /// lookup keys and attaching them onto the returned [`Lease`].
+        pub fn hydrate_from_cache_with_media(&self, cache: &mut VeriCache, local_prefix: Option<(&Checkpoint, usize)>, prompt: (&[u32], &[MediaSpan]), max_hydrate_tokens: usize, target_tokens: usize, stream: Option<StreamId>) -> Result<HydrateResult, PoolError>;
         /// Captures an immutable [`Checkpoint`] at `lease.filled_len()` while keeping `lease`
         /// writable (Copy-On-Freeze invariant).
         pub fn checkpoint(&self, cache: &mut VeriCache, lease: &mut Lease, stream: Option<StreamId>) -> Result<(Checkpoint, CopyPlan), PoolError>;
@@ -28,6 +31,16 @@ pub mod pool {
         /// pages via `VeriCache::free_mut` (fenced by `in_flight` when kernels may still be
         /// writing) while reusing one existing writable page for any partial tail when available.
         pub fn rollback(&self, cache: &mut VeriCache, lease: &mut Lease, checkpoint: &Checkpoint, in_flight: Option<StreamId>) -> Result<CopyPlan, PoolError>;
+        /// Saves an ephemeral in-lease `PER_SEQ_ARENA` scratch `MutBlock` snapshot before a
+        /// speculative verification step without touching the persistent `VeriCache` catalog.
+        pub fn begin_speculative_step(&self, cache: &mut VeriCache, lease: &mut Lease, stream: Option<StreamId>) -> Result<CopyPlan, PoolError>;
+        /// Discards the in-lease speculative scratch slot after all draft tokens are accepted (or on
+        /// partial multi-rank cleanup), performing zero device copies and zero catalog writes.
+        pub fn commit_speculative_step(&self, cache: &mut VeriCache, lease: &mut Lease, in_flight: Option<StreamId>) -> Result<(), PoolError>;
+        /// Restores the pre-speculation `PER_SEQ_ARENA` slot via zero-copy `MutBlock` swap after one
+        /// or more speculative draft tokens are rejected, freeing the contaminated slot behind the
+        /// compute-stream fence while leaving all `PAGED_ARENA` pages intact.
+        pub fn rollback_speculative_step(&self, cache: &mut VeriCache, lease: &mut Lease, in_flight: Option<StreamId>) -> Result<(), PoolError>;
         /// Explicitly aborts an active [`Lease`], scheduling stream-fenced releases via
         /// `VeriCache::free_mut` for every written mutable block while immediately releasing
         /// unwritten blocks and shared pins.
@@ -55,9 +68,16 @@ pub mod pool {
         /// `prompt_tokens[..max_tokens.min(prompt_tokens.len())]` across [`PAGED_ARENA`] (and aligned
         /// [`PER_SEQ_ARENA`] checkpoints when `has_per_seq` is enabled), triggering zero data movement.
         pub fn probe_prefix(&self, cache: &VeriCache, prompt_tokens: &[u32], max_tokens: usize) -> Vec<TierKind>;
+        /// Multimodal-aware variant of [`Self::probe_prefix`] folding `media_spans` into every token
+        /// position's prefix hash so identical placeholder token IDs carrying distinct media payloads
+        /// never collide in `VeriCache`.
+        pub fn probe_prefix_with_media(&self, cache: &VeriCache, prompt_tokens: &[u32], media_spans: &[MediaSpan], max_tokens: usize) -> Vec<TierKind>;
         /// Metadata-only local tier probe returning EVERY valid hydratable prefix length `<= max_tokens`
         /// paired with its per-page [`TierKind`] vector, in strictly ascending token-length order.
         pub fn probe_hydratable_boundaries(&self, cache: &VeriCache, prompt_tokens: &[u32], max_tokens: usize) -> Vec<(usize, Vec<TierKind>)>;
+        /// Multimodal-aware variant of [`Self::probe_hydratable_boundaries`] folding `media_spans`
+        /// into every token position's prefix hash.
+        pub fn probe_hydratable_boundaries_with_media(&self, cache: &VeriCache, prompt_tokens: &[u32], media_spans: &[MediaSpan], max_tokens: usize) -> Vec<(usize, Vec<TierKind>)>;
         /// Allocates a fresh writable [`Lease`] with capacity for `initial_tokens` tokens.
         pub fn lease(&self, cache: &mut VeriCache, initial_tokens: usize) -> Result<(Lease, CopyPlan), PoolError>;
         /// Allocates a paged-only writable [`Lease`] with capacity for `initial_tokens` tokens
@@ -202,6 +222,11 @@ pub mod pool {
         /// Exclusive writable per-sequence slot ID (`1..total_slots`), if this pool tracks
         /// per-sequence state.
         pub fn slot_id(&self) -> Option<u32>;
+        /// Attaches multimodal [`MediaSpan`] descriptors folded into prefix-cache key derivation
+        /// for every token position covered by this lease.
+        pub fn set_media_spans(&mut self, spans: &[MediaSpan]);
+        /// Returns the multimodal [`MediaSpan`] descriptors attached to this lease.
+        pub fn media_spans(&self) -> &[MediaSpan];
         /// Resolves a writable `(page_id, offset_in_page)` for logical token position `pos`.
         pub fn slot_for(&self, pos: usize) -> Result<(u32, u32), PoolError>;
         /// Monotonically appends newly populated token IDs after a compute step writes them.
@@ -456,6 +481,8 @@ pub mod opt {
         pub supports_sampling: bool,
         pub supports_logprobs: bool,
         pub supports_logit_mask: bool,
+        pub draft_tokens_k: usize,
+        pub draft_per_token: bool,
     }
 
     /// Frozen `.logits` baseline reference resolved relative to its declaring `reference` profile.

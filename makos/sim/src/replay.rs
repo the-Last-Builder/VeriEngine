@@ -8,7 +8,7 @@ use makos_contract::{
     RequestId, SamplingParams, SchedulerDriver, SchedulerFactory, TenantId, TerminalState,
     VeriCacheCurve,
 };
-use makos_pool::StateSpec;
+use makos_pool::{MediaSpan, StateSpec};
 use makos_step::Diagnostic;
 
 use crate::backend::{SimBackend, SimReqTiming, SimState, lock_unpoisoned};
@@ -94,6 +94,7 @@ struct PendingArrival {
     tenant: TenantId,
     arrival_us: u64,
     prompt_tokens: Vec<u32>,
+    media_spans: Vec<MediaSpan>,
     output_tokens: usize,
     history: History,
     abort_after_tokens: Option<usize>,
@@ -132,6 +133,7 @@ pub fn run_trace_replay<F: SchedulerFactory>(
                 tenant: TenantId(ev.tenant_id.clone()),
                 arrival_us: ev.arrival_us,
                 prompt_tokens,
+                media_spans: ev.media_spans.clone(),
                 output_tokens: ev.output_tokens.max(1),
                 history,
                 abort_after_tokens,
@@ -181,6 +183,8 @@ pub fn run_trace_replay<F: SchedulerFactory>(
                     sampling: SamplingParams::greedy(),
                     want_logprobs: false,
                     logit_mask: None,
+                    media_spans: a.media_spans.clone(),
+                    custom_inputs: Arc::default(),
                     abort: AbortFlag::new(),
                 };
                 let abort_flag = driver.submit(req).map_err(|err| {

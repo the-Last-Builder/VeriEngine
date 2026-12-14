@@ -18,7 +18,7 @@ use vericache::{
     StreamId, TenantId, TierKind, VeriCache,
 };
 
-use crate::keys::{KeyNamespace, PrefixHasher};
+use crate::keys::{KeyNamespace, MediaSpan, PrefixHasher};
 use crate::pd::{PdPoolState, PendingRevoke};
 use crate::spec::{PAGED_ARENA, PER_SEQ_ARENA};
 
@@ -167,10 +167,24 @@ impl Pool {
         prompt_tokens: &[u32],
         max_tokens: usize,
     ) -> Vec<TierKind> {
+        self.probe_prefix_with_media(cache, prompt_tokens, &[], max_tokens)
+    }
+
+    /// Multimodal-aware variant of [`Self::probe_prefix`] folding `media_spans` into every token
+    /// position's prefix hash so identical placeholder token IDs carrying distinct media payloads
+    /// never collide in `VeriCache`.
+    #[must_use]
+    pub fn probe_prefix_with_media(
+        &self,
+        cache: &VeriCache,
+        prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
+        max_tokens: usize,
+    ) -> Vec<TierKind> {
         if self.is_unpaged() {
             return Vec::new();
         }
-        let tpp = self.config.tokens_per_page() as usize;
+        let tpp = usize::try_from(self.config.tokens_per_page()).unwrap_or(1);
         let effective_tokens = max_tokens.min(prompt_tokens.len());
         let full_pages = effective_tokens / tpp;
         if full_pages == 0 {
@@ -186,9 +200,12 @@ impl Pool {
         };
         for page_idx in 0..full_pages {
             let start = page_idx * tpp;
-            hasher.update_tokens(&prompt_tokens[start..start + tpp]);
+            hasher.update_tokens_with_media(start, &prompt_tokens[start..start + tpp], media_spans);
             let digest = hasher.digest();
-            page_keys.push(self.namespace.derive_full_page_key(digest, page_idx as u64));
+            page_keys.push(
+                self.namespace
+                    .derive_full_page_key(digest, u64::try_from(page_idx).unwrap_or(u64::MAX)),
+            );
             if self.config.has_per_seq() {
                 digests.push(digest);
             }
@@ -213,7 +230,7 @@ impl Pool {
             .iter()
             .enumerate()
             .map(|(idx, &digest)| {
-                let boundary_len = ((idx + 1) * tpp) as u64;
+                let boundary_len = u64::try_from((idx + 1) * tpp).unwrap_or(u64::MAX);
                 self.namespace.derive_per_seq_key(digest, boundary_len)
             })
             .collect();
@@ -240,6 +257,19 @@ impl Pool {
         prompt_tokens: &[u32],
         max_tokens: usize,
     ) -> Vec<(usize, Vec<TierKind>)> {
+        self.probe_hydratable_boundaries_with_media(cache, prompt_tokens, &[], max_tokens)
+    }
+
+    /// Multimodal-aware variant of [`Self::probe_hydratable_boundaries`] folding `media_spans`
+    /// into every token position's prefix hash.
+    #[must_use]
+    pub fn probe_hydratable_boundaries_with_media(
+        &self,
+        cache: &VeriCache,
+        prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
+        max_tokens: usize,
+    ) -> Vec<(usize, Vec<TierKind>)> {
         let effective_tokens = max_tokens.min(prompt_tokens.len());
         if effective_tokens == 0 {
             return Vec::new();
@@ -252,10 +282,10 @@ impl Pool {
             let mut out = Vec::new();
             for (idx, &tok) in prompt_tokens[..effective_tokens].iter().enumerate() {
                 let len = idx + 1;
-                hasher.update_tokens(&[tok]);
+                hasher.update_tokens_with_media(idx, &[tok], media_spans);
                 let key = self
                     .namespace
-                    .derive_per_seq_key(hasher.digest(), len as u64);
+                    .derive_per_seq_key(hasher.digest(), u64::try_from(len).unwrap_or(u64::MAX));
                 if let Some(tier) = crate::keys::probe_local(cache, PER_SEQ_ARENA, &[key])[0] {
                     out.push((len, vec![tier]));
                 }
@@ -263,7 +293,7 @@ impl Pool {
             return out;
         }
 
-        let tpp = self.config.tokens_per_page() as usize;
+        let tpp = usize::try_from(self.config.tokens_per_page()).unwrap_or(1);
         let full_pages = effective_tokens / tpp;
         if full_pages == 0 {
             return Vec::new();
@@ -277,9 +307,12 @@ impl Pool {
         };
         for page_idx in 0..full_pages {
             let start = page_idx * tpp;
-            hasher.update_tokens(&prompt_tokens[start..start + tpp]);
+            hasher.update_tokens_with_media(start, &prompt_tokens[start..start + tpp], media_spans);
             let digest = hasher.digest();
-            page_keys.push(self.namespace.derive_full_page_key(digest, page_idx as u64));
+            page_keys.push(
+                self.namespace
+                    .derive_full_page_key(digest, u64::try_from(page_idx).unwrap_or(u64::MAX)),
+            );
             if self.config.has_per_seq() {
                 digests.push(digest);
             }
@@ -307,7 +340,7 @@ impl Pool {
             .iter()
             .enumerate()
             .map(|(idx, &digest)| {
-                let boundary_len = ((idx + 1) * tpp) as u64;
+                let boundary_len = u64::try_from((idx + 1) * tpp).unwrap_or(u64::MAX);
                 self.namespace.derive_per_seq_key(digest, boundary_len)
             })
             .collect();
@@ -500,9 +533,11 @@ impl Pool {
             reserved,
             page_table,
             slot,
+            speculative_slot: None,
             filled_len: 0,
             sealed_hasher: PrefixHasher::new(),
             unsealed_tokens: Vec::new(),
+            media_spans: Arc::from([]),
             in_flight_stream: None,
         };
         Ok((lease, plan))
@@ -529,9 +564,11 @@ impl Pool {
             reserved,
             page_table,
             slot,
+            speculative_slot: None,
             filled_len: 0,
             sealed_hasher: PrefixHasher::new(),
             unsealed_tokens: Vec::new(),
+            media_spans: Arc::from([]),
             in_flight_stream: None,
         })
     }
@@ -618,9 +655,9 @@ impl Pool {
                 checkpoint.partial_tail_tokens.clone(),
             )
         } else {
-            let hasher = shared_chain
-                .as_ref()
-                .map_or_else(PrefixHasher::new, |n| n.compute_prefix_hasher());
+            let hasher = shared_chain.as_ref().map_or_else(PrefixHasher::new, |n| {
+                n.compute_prefix_hasher_with_media(&checkpoint.media_spans)
+            });
             let tail_toks = src_tail_node.as_ref().map_or_else(Vec::new, |n| {
                 n.tokens()[..rem.min(n.tokens().len())].to_vec()
             });
@@ -658,9 +695,11 @@ impl Pool {
             reserved,
             page_table,
             slot,
+            speculative_slot: None,
             filled_len: prefix_len,
             sealed_hasher,
             unsealed_tokens,
+            media_spans: Arc::clone(&checkpoint.media_spans),
             in_flight_stream: None,
         };
         Ok((lease, plan))
@@ -797,7 +836,11 @@ impl Pool {
             let page_idx = lease.shared_pages;
             let page_tokens: Vec<u32> = lease.unsealed_tokens[..tpp].to_vec();
             let mut next_hasher = lease.sealed_hasher.clone();
-            next_hasher.update_tokens(&page_tokens);
+            next_hasher.update_tokens_with_media(
+                page_idx.saturating_mul(tpp),
+                &page_tokens,
+                &lease.media_spans,
+            );
             let key = self
                 .namespace
                 .derive_full_page_key(next_hasher.digest(), page_idx as u64);

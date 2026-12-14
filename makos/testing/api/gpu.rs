@@ -62,14 +62,14 @@ pub mod gpu {
         /// falling back seamlessly to `OutputRole::Logits` argmax on heterogeneous programs that only
         /// write logits (for example, chunked prompt ingestion).
         pub fn exec_batch_greedy_tokens(&mut self, batch: &StepBatch) -> Result<Vec<u32>, Diagnostic>;
-        /// Executes `batch` with optional single-token CUDA Graph shape bucketing and returns greedy
+        /// Executes `batch` with optional uniform-query CUDA Graph shape bucketing and returns greedy
         /// token IDs truncated to real sequences (using in-graph `OutputRole::SampledTokens` when
         /// written by the dispatched `Step` program, otherwise falling back to logits argmax).
         pub fn exec_batch_greedy_tokens_bucketed(&mut self, batch: &StepBatch, pad_lease: Option<&Lease>, bucketing: &ShapeBucketingConfig) -> Result<Vec<u32>, Diagnostic>;
-        /// Executes `batch` with optional single-token CUDA Graph shape bucketing and reads compact
+        /// Executes `batch` with optional uniform-query CUDA Graph shape bucketing and reads compact
         /// `OutputRole::SampledTokens` outputs truncated to real sequences.
         pub fn exec_batch_sampled_tokens_bucketed(&mut self, batch: &StepBatch, pad_lease: Option<&Lease>, bucketing: &ShapeBucketingConfig) -> Result<Vec<u32>, Diagnostic>;
-        /// Executes `batch` with optional single-token CUDA Graph shape bucketing.
+        /// Executes `batch` with optional uniform-query CUDA Graph shape bucketing.
         pub fn exec_batch_logits_slices_bucketed(&mut self, batch: &StepBatch, pad_lease: Option<&Lease>, bucketing: &ShapeBucketingConfig) -> Result<Vec<&[f32]>, Diagnostic>;
         /// Executes `batch` and returns owned `Vec<f32>` logits rows for each sequence.
         pub fn exec_batch_logits(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, Diagnostic>;

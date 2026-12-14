@@ -6,7 +6,7 @@ description: StepGraph topology optimization, declarative OptRecipe authoring, s
 # StepGraph Optimization Skill (`templates/step-graph/`)
 
 **Read the compiler-verified wire schema reference first**:
-- `makos/sdk/SCHEMAS.md` — Section 2 (`OptRecipe` / `GraphPass`), Section 3 (`ProfileManifest`), and Section 5 (embedded `StepGraph` IR wire types).
+- `makos/sdk/api/schemas.md` — Section 2 (`OptRecipe` / `GraphPass`), Section 3 (`ProfileManifest`), and Section 5 (embedded `StepGraph` IR wire types).
 
 ## 1. Scope & Allowed Paths
 

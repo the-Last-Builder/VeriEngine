@@ -116,6 +116,8 @@ fn make_request(id: u64, prompt: Vec<u32>, max_tokens: usize, history: History) 
         want_logprobs: false,
         logit_mask: None,
         abort: AbortFlag::new(),
+        media_spans: Vec::new(),
+        custom_inputs: std::sync::Arc::new(BTreeMap::new()),
     }
 }
 
@@ -967,6 +969,717 @@ fn roce_v2_dual_hca_pd_handoff_hybrid_and_pure_paged_partial_tail_plus_revoke() 
         gid_index,
         node_id_base: 201,
     });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const TP2_HYBRID_MTP_MM_CU: &str = r#"
+#include <stdint.h>
+
+__device__ __forceinline__ float step_recurrence(
+    float acc,
+    float prev_kv,
+    uint32_t tok,
+    uint32_t pos,
+    float vb
+) {
+    return acc * 0.5f + prev_kv * 0.25f + (float)((tok & 31u) + 1u) + vb
+         + (float)((pos & 7u) + 1u) * 0.125f;
+}
+
+__device__ __forceinline__ uint32_t pred_token(float next_acc, uint32_t tok, uint32_t pos) {
+    return (((uint32_t)(next_acc * 16.0f)) ^ (pos * 5u + tok * 3u)) & 31u;
+}
+
+extern "C" __global__ void tp2_hybrid_step_k0(
+    const uint32_t* tokens,
+    const uint32_t* positions,
+    const uint32_t* query_lens,
+    const uint32_t* page_table,
+    const uint32_t* slot_ids,
+    const float* vision_bias,
+    const uint8_t* vision_blob,
+    float* kv_pool,
+    float* rec_pool,
+    float* logits_partial,
+    uint32_t seqs,
+    uint32_t max_pages
+) {
+    if (threadIdx.x != 0) return;
+    uint32_t s = blockIdx.x;
+    if (s >= seqs) return;
+    uint32_t tok_start = 0u;
+    for (uint32_t i = 0u; i < s; ++i) {
+        tok_start += query_lens[i];
+    }
+    uint32_t q_len = query_lens[s];
+    uint32_t sid = slot_ids[s];
+    // Fold first and last bytes of the 256 KiB binary IPC vision blob on GPU to prove full delivery.
+    float blob_salt = (float)((uint32_t)vision_blob[0] + (uint32_t)vision_blob[262143]) * 0.0625f;
+    if (sid == 0u) {
+        for (uint32_t k = 0u; k < q_len; ++k) {
+            uint32_t t = tok_start + k;
+            for (uint32_t v = 0u; v < 32u; ++v) {
+                logits_partial[t * 32u + v] = 0.0f;
+            }
+        }
+        return;
+    }
+    for (uint32_t k = 0u; k < q_len; ++k) {
+        uint32_t t = tok_start + k;
+        uint32_t tok = tokens[t];
+        uint32_t pos = positions[t];
+        float vb = vision_bias[t] + ((vision_bias[t] > 0.0f) ? blob_salt : 0.0f);
+        float acc = (pos == 0u) ? 0.0f : rec_pool[sid * 1024u];
+        float prev_kv = 0.0f;
+        if (pos > 0u) {
+            uint32_t p_idx = (pos - 1u) / 4u;
+            uint32_t p_off = (pos - 1u) & 3u;
+            uint32_t phys = page_table[s * max_pages + p_idx];
+            prev_kv = kv_pool[phys * 1024u + p_off * 4u];
+        }
+        float next_acc = step_recurrence(acc, prev_kv, tok, pos, vb);
+        uint32_t cur_phys = page_table[s * max_pages + (pos / 4u)];
+        kv_pool[cur_phys * 1024u + (pos & 3u) * 4u] = next_acc;
+        rec_pool[sid * 1024u] = next_acc;
+        uint32_t pred = pred_token(next_acc, tok, pos);
+        for (uint32_t v = 0u; v < 32u; ++v) {
+            logits_partial[t * 32u + v] = (v == pred) ? 5.0f : 0.0f;
+        }
+    }
+}
+
+extern "C" __global__ void tp2_hybrid_step_k3(
+    const uint32_t* tokens,
+    const uint32_t* positions,
+    const uint32_t* query_lens,
+    const uint32_t* page_table,
+    const uint32_t* slot_ids,
+    const float* vision_bias,
+    const uint8_t* vision_blob,
+    float* kv_pool,
+    float* rec_pool,
+    float* logits_partial,
+    uint32_t* draft_out,
+    uint32_t seqs,
+    uint32_t max_pages
+) {
+    if (threadIdx.x != 0) return;
+    uint32_t s = blockIdx.x;
+    if (s >= seqs) return;
+    uint32_t tok_start = 0u;
+    for (uint32_t i = 0u; i < s; ++i) {
+        tok_start += query_lens[i];
+    }
+    uint32_t q_len = query_lens[s];
+    uint32_t sid = slot_ids[s];
+    float blob_salt = (float)((uint32_t)vision_blob[0] + (uint32_t)vision_blob[262143]) * 0.0625f;
+    if (sid == 0u) {
+        for (uint32_t k = 0u; k < q_len; ++k) {
+            uint32_t t = tok_start + k;
+            for (uint32_t v = 0u; v < 32u; ++v) {
+                logits_partial[t * 32u + v] = 0.0f;
+            }
+            draft_out[t * 3u + 0u] = 0u;
+            draft_out[t * 3u + 1u] = 0u;
+            draft_out[t * 3u + 2u] = 0u;
+        }
+        return;
+    }
+    for (uint32_t k = 0u; k < q_len; ++k) {
+        uint32_t t = tok_start + k;
+        uint32_t tok = tokens[t];
+        uint32_t pos = positions[t];
+        float vb = vision_bias[t] + ((vision_bias[t] > 0.0f) ? blob_salt : 0.0f);
+        float acc = (pos == 0u) ? 0.0f : rec_pool[sid * 1024u];
+        float prev_kv = 0.0f;
+        if (pos > 0u) {
+            uint32_t p_idx = (pos - 1u) / 4u;
+            uint32_t p_off = (pos - 1u) & 3u;
+            uint32_t phys = page_table[s * max_pages + p_idx];
+            prev_kv = kv_pool[phys * 1024u + p_off * 4u];
+        }
+        float next_acc = step_recurrence(acc, prev_kv, tok, pos, vb);
+        uint32_t cur_phys = page_table[s * max_pages + (pos / 4u)];
+        kv_pool[cur_phys * 1024u + (pos & 3u) * 4u] = next_acc;
+        rec_pool[sid * 1024u] = next_acc;
+        uint32_t pred = pred_token(next_acc, tok, pos);
+        for (uint32_t v = 0u; v < 32u; ++v) {
+            logits_partial[t * 32u + v] = (v == pred) ? 5.0f : 0.0f;
+        }
+        float sim_acc = next_acc;
+        float sim_kv = next_acc;
+        uint32_t sim_tok = pred;
+        uint32_t d[3];
+        for (uint32_t j = 0u; j < 3u; ++j) {
+            uint32_t sim_pos = pos + 1u + j;
+            float na = step_recurrence(sim_acc, sim_kv, sim_tok, sim_pos, 0.0f);
+            uint32_t p = pred_token(na, sim_tok, sim_pos);
+            d[j] = p;
+            sim_acc = na;
+            sim_kv = na;
+            sim_tok = p;
+        }
+        uint32_t regime = pos % 3u;
+        if (regime == 1u) {
+            d[1] = (d[1] + 1u) & 31u;
+        } else if (regime == 2u) {
+            d[0] = (d[0] + 1u) & 31u;
+        }
+        draft_out[t * 3u + 0u] = d[0];
+        draft_out[t * 3u + 1u] = d[1];
+        draft_out[t * 3u + 2u] = d[2];
+    }
+}
+"#;
+
+#[test]
+fn tp2_hybrid_mtp_speculative_and_multimodal_binary_ipc_gate() {
+    use makos::model::{
+        BatchRole, Capabilities, InputRole, MediaModality, MediaSpan, ModelPackage, OutputRole,
+        ServingBindings, StepBatch, StepDispatch, StepInputs,
+    };
+    use makos::step::{
+        Access, CollectiveOp, DType, DimExpr, KernelArg, ResourceSlice, StepBuilder, StepGraph,
+    };
+    use makos::weights::{WeightBindings, write_safetensors};
+
+    let target_sm = detect_target_sm();
+    let dir = work_dir("tp2-mtp-mm");
+    let cu_path = dir.join("tp2_hybrid_mtp_mm.cu");
+    let cubin_path = dir.join("tp2_hybrid_mtp_mm.cubin");
+    fs::write(&cu_path, TP2_HYBRID_MTP_MM_CU).expect("write tp2_hybrid_mtp_mm.cu");
+    let nvcc_out = Command::new("nvcc")
+        .args([
+            "-cubin",
+            "-arch",
+            &target_sm,
+            cu_path.to_str().unwrap(),
+            "-o",
+            cubin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("nvcc must be available for gpu_topology");
+    assert!(
+        nvcc_out.status.success(),
+        "nvcc failed:\n{}",
+        String::from_utf8_lossy(&nvcc_out.stderr)
+    );
+    let cubin_sha = sha256_hex(&fs::read(&cubin_path).expect("read cubin"));
+
+    let wt_path = dir.join("dummy.safetensors");
+    write_safetensors(
+        &wt_path,
+        &BTreeMap::from([("dummy".to_owned(), (DType::F32, vec![1], vec![0u8; 4]))]),
+    )
+    .expect("write dummy safetensors");
+
+    const BLOB_BYTES: usize = 256 * 1024;
+
+    struct Tp2HybridMtpMmPkg {
+        with_drafts: bool,
+        cubin_sha: String,
+        target_sm: String,
+    }
+
+    impl Tp2HybridMtpMmPkg {
+        const MAX_CTX: usize = 64;
+        const TPP: u32 = 4;
+        const MAX_PAGES: usize = 16;
+        const MAX_TOKS: u64 = 64;
+        const MAX_SEQS: u64 = 8;
+        const VOCAB: u64 = 32;
+    }
+
+    impl ModelPackage for Tp2HybridMtpMmPkg {
+        fn package_id(&self) -> &str {
+            if self.with_drafts {
+                "tp2-hybrid-mtp-mm-k3"
+            } else {
+                "tp2-hybrid-mtp-mm-k0"
+            }
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                supports_sampling: true,
+                supports_logprobs: false,
+                supports_logit_mask: false,
+                max_context_tokens: Self::MAX_CTX,
+                tool_parser_hint: None,
+                requires_turn_boundaries: true,
+                max_speculative_tokens: if self.with_drafts { 3 } else { 0 },
+                supported_modalities: vec![MediaModality::Image],
+            }
+        }
+
+        fn serving_bindings(&self) -> ServingBindings {
+            let mut sb = ServingBindings::new()
+                .input(InputRole::TokenIds, "in_tokens")
+                .input(InputRole::Positions, "in_positions")
+                .input(InputRole::QueryLens, "in_query_lens")
+                .input(
+                    InputRole::PageTable {
+                        state: "kv".to_owned(),
+                    },
+                    "in_page_table",
+                )
+                .input(
+                    InputRole::SlotIds {
+                        state: "rec".to_owned(),
+                    },
+                    "in_slot_ids",
+                )
+                .input(
+                    InputRole::Custom("vision_bias".to_owned()),
+                    "in_vision_bias",
+                )
+                .input(
+                    InputRole::Custom("vision_blob".to_owned()),
+                    "in_vision_blob",
+                )
+                .output(OutputRole::Logits, "out_logits")
+                .program_batch("step", BatchRole::tokens_and_seqs("tokens", "seqs"));
+            if self.with_drafts {
+                sb = sb.output(OutputRole::DraftTokens, "out_draft_tokens");
+            }
+            sb
+        }
+
+        fn weight_bindings(&self) -> WeightBindings {
+            WeightBindings::new()
+        }
+
+        fn reference_graph(&self) -> StepGraph {
+            let mut b = StepBuilder::new();
+            let v_tok = b.var("tokens", Self::MAX_TOKS);
+            let v_seq = b.var("seqs", Self::MAX_SEQS);
+            let tp = b.group("tp", 2);
+            let in_tok = b.input("in_tokens", DType::U32, [v_tok]);
+            let in_pos = b.input("in_positions", DType::U32, [v_tok]);
+            let in_ql = b.input("in_query_lens", DType::U32, [v_seq]);
+            let in_pt = b.input(
+                "in_page_table",
+                DType::U32,
+                [DimExpr::var(v_seq) * (Self::MAX_PAGES as u64)],
+            );
+            let in_sid = b.input("in_slot_ids", DType::U32, [v_seq]);
+            let in_vb = b.input("in_vision_bias", DType::F32, [v_tok]);
+            let in_blob = b.input(
+                "in_vision_blob",
+                DType::U8,
+                [DimExpr::Const(BLOB_BYTES as u64)],
+            );
+            let st_kv = b.paged_state("kv", 16, Self::TPP);
+            let st_rec = b.per_seq_state("rec", 16);
+            let partial = b.workspace(
+                "logits_partial",
+                DType::F32,
+                [DimExpr::var(v_tok), DimExpr::Const(Self::VOCAB)],
+            );
+            let out_logits = b.output(
+                "out_logits",
+                DType::F32,
+                [DimExpr::var(v_tok), DimExpr::Const(Self::VOCAB)],
+            );
+            let m = b.module(
+                "tp2_hybrid_mod",
+                &self.cubin_sha,
+                "tp2_hybrid_mtp_mm.cubin",
+                ModuleKind::Cubin,
+                &self.target_sm,
+            );
+            let reduce_op = b.op("tp2_allreduce", |o| {
+                let src = o.buf("src", DType::F32, Access::In);
+                let dst = o.buf("dst", DType::F32, Access::Out);
+                let count = o.dim("count");
+                o.collective(
+                    CollectiveOp::AllReduce,
+                    tp,
+                    ResourceSlice::param(src),
+                    ResourceSlice::param(dst),
+                    count,
+                );
+            });
+            if self.with_drafts {
+                let out_draft = b.output(
+                    "out_draft_tokens",
+                    DType::U32,
+                    [DimExpr::var(v_tok), DimExpr::Const(3)],
+                );
+                let step_op = b.op("tp2_hybrid_k3", |o| {
+                    let p_tok = o.buf("tok", DType::U32, Access::In);
+                    let p_pos = o.buf("pos", DType::U32, Access::In);
+                    let p_ql = o.buf("ql", DType::U32, Access::In);
+                    let p_pt = o.buf("pt", DType::U32, Access::In);
+                    let p_sid = o.buf("sid", DType::U32, Access::In);
+                    let p_vb = o.buf("vb", DType::F32, Access::In);
+                    let p_blob = o.buf("blob", DType::U8, Access::In);
+                    let p_kv = o.state("kv", Access::InOut);
+                    let p_rec = o.state("rec", Access::InOut);
+                    let p_log = o.buf("logits", DType::F32, Access::Out);
+                    let p_dr = o.buf("draft", DType::U32, Access::Out);
+                    let d_seq = o.dim("seqs");
+                    o.kernel_1d(
+                        m,
+                        "tp2_hybrid_step_k3",
+                        DimExpr::Param(d_seq),
+                        32,
+                        vec![
+                            KernelArg::param(p_tok),
+                            KernelArg::param(p_pos),
+                            KernelArg::param(p_ql),
+                            KernelArg::param(p_pt),
+                            KernelArg::param(p_sid),
+                            KernelArg::param(p_vb),
+                            KernelArg::param(p_blob),
+                            KernelArg::param(p_kv),
+                            KernelArg::param(p_rec),
+                            KernelArg::param(p_log),
+                            KernelArg::param(p_dr),
+                            KernelArg::dim_u32(d_seq),
+                            KernelArg::dim_u32(DimExpr::Const(Self::MAX_PAGES as u64)),
+                        ],
+                    );
+                });
+                b.step_program("step", true, |p| {
+                    p.call(step_op, |c| {
+                        c.buf(in_tok)
+                            .buf(in_pos)
+                            .buf(in_ql)
+                            .buf(in_pt)
+                            .buf(in_sid)
+                            .buf(in_vb)
+                            .buf(in_blob)
+                            .state(st_kv)
+                            .state(st_rec)
+                            .buf(partial)
+                            .buf(out_draft)
+                            .dim(v_seq);
+                    });
+                    p.call(reduce_op, |c| {
+                        c.buf(partial)
+                            .buf(out_logits)
+                            .dim(DimExpr::var(v_tok) * Self::VOCAB)
+                            .lane(0);
+                    });
+                });
+            } else {
+                let step_op = b.op("tp2_hybrid_k0", |o| {
+                    let p_tok = o.buf("tok", DType::U32, Access::In);
+                    let p_pos = o.buf("pos", DType::U32, Access::In);
+                    let p_ql = o.buf("ql", DType::U32, Access::In);
+                    let p_pt = o.buf("pt", DType::U32, Access::In);
+                    let p_sid = o.buf("sid", DType::U32, Access::In);
+                    let p_vb = o.buf("vb", DType::F32, Access::In);
+                    let p_blob = o.buf("blob", DType::U8, Access::In);
+                    let p_kv = o.state("kv", Access::InOut);
+                    let p_rec = o.state("rec", Access::InOut);
+                    let p_log = o.buf("logits", DType::F32, Access::Out);
+                    let d_seq = o.dim("seqs");
+                    o.kernel_1d(
+                        m,
+                        "tp2_hybrid_step_k0",
+                        DimExpr::Param(d_seq),
+                        32,
+                        vec![
+                            KernelArg::param(p_tok),
+                            KernelArg::param(p_pos),
+                            KernelArg::param(p_ql),
+                            KernelArg::param(p_pt),
+                            KernelArg::param(p_sid),
+                            KernelArg::param(p_vb),
+                            KernelArg::param(p_blob),
+                            KernelArg::param(p_kv),
+                            KernelArg::param(p_rec),
+                            KernelArg::param(p_log),
+                            KernelArg::dim_u32(d_seq),
+                            KernelArg::dim_u32(DimExpr::Const(Self::MAX_PAGES as u64)),
+                        ],
+                    );
+                });
+                b.step_program("step", true, |p| {
+                    p.call(step_op, |c| {
+                        c.buf(in_tok)
+                            .buf(in_pos)
+                            .buf(in_ql)
+                            .buf(in_pt)
+                            .buf(in_sid)
+                            .buf(in_vb)
+                            .buf(in_blob)
+                            .state(st_kv)
+                            .state(st_rec)
+                            .buf(partial)
+                            .dim(v_seq);
+                    });
+                    p.call(reduce_op, |c| {
+                        c.buf(partial)
+                            .buf(out_logits)
+                            .dim(DimExpr::var(v_tok) * Self::VOCAB)
+                            .lane(0);
+                    });
+                });
+            }
+            b.build()
+        }
+
+        fn plan_step(&self, batch: &StepBatch, out: &mut StepInputs) -> StepDispatch {
+            out.set_var("tokens", batch.tokens.len() as u64);
+            out.set_var("seqs", batch.seq_lens.len() as u64);
+            out.set_u32_slice("in_tokens", &batch.tokens);
+            out.set_u32_slice("in_positions", &batch.positions);
+            out.set_u32_slice("in_query_lens", &batch.query_lens);
+            if let Some(pt) = batch.page_tables.get("kv") {
+                out.set_u32_slice("in_page_table", pt);
+            }
+            if let Some(sids) = batch.slot_ids.get("rec") {
+                out.set_u32_slice("in_slot_ids", sids);
+            }
+            let mut vb = vec![0.0f32; batch.tokens.len()];
+            let mut blob = vec![0u8; BLOB_BYTES];
+            let mut tok_cursor = 0usize;
+            for (s, &ql) in batch.query_lens.iter().enumerate() {
+                let q = ql as usize;
+                if let (Some(spans), Some(custom)) =
+                    (batch.seq_media_spans.get(s), batch.seq_custom_inputs.get(s))
+                {
+                    if let Some(raw_blob) = custom.get("vision_blob")
+                        && raw_blob.len() == BLOB_BYTES
+                    {
+                        blob.copy_from_slice(raw_blob);
+                    }
+                    if let Some(raw_bytes) = custom.get("vision_bias") {
+                        let floats: Vec<f32> = raw_bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| f32::from_le_bytes(c))
+                            .collect();
+                        let mut float_offset = 0usize;
+                        for span in spans {
+                            for local_k in 0..q {
+                                let pos = batch.positions[tok_cursor + local_k] as usize;
+                                if pos >= span.start_pos && pos < span.end_pos() {
+                                    let idx = float_offset + (pos - span.start_pos);
+                                    if let Some(&val) = floats.get(idx) {
+                                        vb[tok_cursor + local_k] = val;
+                                    }
+                                }
+                            }
+                            float_offset += span.token_len;
+                        }
+                    }
+                }
+                tok_cursor += q;
+            }
+            out.set_f32_slice("in_vision_bias", &vb);
+            out.set_bytes("in_vision_blob", blob);
+            StepDispatch::program("step")
+        }
+    }
+
+    let tp2_topo = build_tp_topology(vec![0, 1], Some(Duration::from_secs(10))).expect("tp2 topo");
+    let make_bundle = |with_drafts: bool| {
+        ModelRuntimeBundle::new(
+            Box::new(Tp2HybridMtpMmPkg {
+                with_drafts,
+                cubin_sha: cubin_sha.clone(),
+                target_sm: target_sm.clone(),
+            }),
+            &wt_path,
+            32,
+        )
+        .with_artifact_roots(vec![dir.clone()])
+        .with_batch_limits(64, 8)
+        .with_state_capacity(64, 16)
+        .with_topology(tp2_topo.clone())
+    };
+
+    // 1. TP=2 lockstep hybrid Paged + PerSeq K=3 MTP speculative verification vs K=0 baseline.
+    let prompts = [
+        vec![1u32, 4, 7, 10, 13],
+        vec![2u32, 5, 8, 11, 14, 17],
+        vec![3u32, 6, 9, 12, 15, 18, 21],
+    ];
+    let max_out = 10usize;
+    let run_tp2_batch = |with_drafts: bool| -> (BTreeMap<u64, Vec<u32>>, u64, u64) {
+        let handle = spawn_gpu_scheduler(
+            make_bundle(with_drafts),
+            None,
+            GpuSchedulerConfig {
+                eager_mode: false,
+                supports_sampling: true,
+                vericache_dram_frames: 16,
+                vericache_tenant_id: "tp2-mtp".to_owned(),
+                single_token_batch_buckets: vec![1, 2, 4],
+                ..GpuSchedulerConfig::default()
+            },
+            None,
+        )
+        .expect("spawn TP=2 hybrid scheduler");
+        assert_eq!(
+            handle.capabilities().max_speculative_tokens,
+            if with_drafts { 3 } else { 0 }
+        );
+        for (idx, p) in prompts.iter().enumerate() {
+            handle
+                .submit(make_request(
+                    (idx + 1) as u64,
+                    p.clone(),
+                    max_out,
+                    History::Flat,
+                ))
+                .expect("submit tp2 mtp request");
+        }
+        let mut out: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        let mut done = 0usize;
+        let mut drafted = 0u64;
+        let mut accepted = 0u64;
+        while done < prompts.len() {
+            let step = handle.recv_step().expect("tp2 step");
+            drafted = step.metrics.spec_drafted_tokens;
+            accepted = step.metrics.spec_accepted_tokens;
+            for upd in step.updates {
+                out.entry(upd.id.0)
+                    .or_default()
+                    .extend(upd.tokens.iter().map(|t| t.token_id));
+                if let Some(term) = upd.terminal {
+                    assert_eq!(term, TerminalState::Finished(FinishReason::Length));
+                    done += 1;
+                }
+            }
+        }
+        handle.shutdown();
+        (out, drafted, accepted)
+    };
+
+    let (base_out, base_drafted, _) = run_tp2_batch(false);
+    let (spec_out, spec_drafted, spec_accepted) = run_tp2_batch(true);
+    assert_eq!(base_drafted, 0);
+    assert!(
+        spec_drafted > 0 && spec_accepted > 0 && spec_accepted < spec_drafted,
+        "TP=2 speculative verification must exercise both accept & rollback paths: drafted={spec_drafted}, accepted={spec_accepted}"
+    );
+    for idx in 1..=(prompts.len() as u64) {
+        assert_eq!(
+            spec_out[&idx], base_out[&idx],
+            "TP=2 K=3 hybrid speculative output diverged from K=0 baseline for seq {idx}"
+        );
+    }
+
+    // 2. TP=2 multimodal MediaSpan VeriCache isolation + 256 KiB binary IPC vision blob delivery.
+    let mm_handle = spawn_gpu_scheduler(
+        make_bundle(false),
+        None,
+        GpuSchedulerConfig {
+            eager_mode: false,
+            supports_sampling: true,
+            vericache_dram_frames: 16,
+            vericache_tenant_id: "tp2-mm".to_owned(),
+            ..GpuSchedulerConfig::default()
+        },
+        None,
+    )
+    .expect("spawn TP=2 multimodal scheduler");
+
+    let shared_prompt = vec![10u32, 31, 31, 31, 31, 20, 21, 22, 23];
+    let make_mm_custom = |vals: &[f32], blob_byte: u8| -> Arc<BTreeMap<String, Vec<u8>>> {
+        let bias_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let blob = vec![blob_byte; BLOB_BYTES];
+        Arc::new(BTreeMap::from([
+            ("vision_bias".to_owned(), bias_bytes),
+            ("vision_blob".to_owned(), blob),
+        ]))
+    };
+    let span_a = vec![MediaSpan {
+        start_pos: 1,
+        token_len: 4,
+        modality: MediaModality::Image,
+        content_sha256: [0xAA; 32],
+    }];
+    let span_b = vec![MediaSpan {
+        start_pos: 1,
+        token_len: 4,
+        modality: MediaModality::Image,
+        content_sha256: [0xBB; 32],
+    }];
+    let run_tp2_mm =
+        |id: u64, spans: Vec<MediaSpan>, custom: Arc<BTreeMap<String, Vec<u8>>>| -> Vec<u32> {
+            mm_handle
+                .submit(QueuedRequest {
+                    id: RequestId(id),
+                    tenant_id: TenantId("tp2-mm".to_owned()),
+                    prompt_tokens: shared_prompt.clone(),
+                    max_tokens: 6,
+                    history: History::Boundary {
+                        turn_end_tokens: vec![8],
+                    },
+                    sampling: SamplingParams::greedy(),
+                    want_logprobs: false,
+                    logit_mask: None,
+                    abort: AbortFlag::new(),
+                    media_spans: spans,
+                    custom_inputs: custom,
+                })
+                .expect("submit tp2 mm req");
+            collect_until_terminal(&mm_handle, &[id])[&id].0.clone()
+        };
+
+    let out_a1 = run_tp2_mm(
+        101,
+        span_a.clone(),
+        make_mm_custom(&[1.0, 2.0, 3.0, 4.0], 0x10),
+    );
+    let out_b = run_tp2_mm(102, span_b, make_mm_custom(&[1.0, 2.0, 3.0, 4.0], 0x80));
+    let out_a2 = run_tp2_mm(103, span_a, make_mm_custom(&[1.0, 2.0, 3.0, 4.0], 0x10));
+
+    // Concurrent identical-image requests admitted before either seals exercise VeriCache
+    // SealMode::InsertIfAbsent page deduplication and WorkerAck::Sealed rank_metas refresh.
+    let span_c = vec![MediaSpan {
+        start_pos: 1,
+        token_len: 4,
+        modality: MediaModality::Image,
+        content_sha256: [0xCC; 32],
+    }];
+    let custom_c = make_mm_custom(&[1.0, 2.0, 3.0, 4.0], 0x40);
+    for id in [104u64, 105u64] {
+        mm_handle
+            .submit(QueuedRequest {
+                id: RequestId(id),
+                tenant_id: TenantId("tp2-mm".to_owned()),
+                prompt_tokens: shared_prompt.clone(),
+                max_tokens: 6,
+                history: History::Boundary {
+                    turn_end_tokens: vec![8],
+                },
+                sampling: SamplingParams::greedy(),
+                want_logprobs: false,
+                logit_mask: None,
+                abort: AbortFlag::new(),
+                media_spans: span_c.clone(),
+                custom_inputs: Arc::clone(&custom_c),
+            })
+            .expect("submit concurrent tp2 dedup req");
+    }
+    let conc_out = collect_until_terminal(&mm_handle, &[104, 105]);
+    mm_handle.shutdown();
+
+    assert_ne!(
+        out_a1, out_b,
+        "TP=2 identical placeholders + identical vision_bias but distinct 256 KiB binary vision_blob & MediaSpan must NOT collide"
+    );
+    assert_eq!(
+        out_a2, out_a1,
+        "TP=2 repeat MediaSpan request must match image-A output bit-for-bit across both worker ranks"
+    );
+    assert_eq!(
+        conc_out[&104].0, conc_out[&105].0,
+        "concurrent TP=2 requests deduplicating identical prefix pages on SealFullPages must match bit-for-bit"
+    );
+    assert_ne!(
+        conc_out[&104].0, out_a1,
+        "distinct MediaSpan image-C must not collide with image-A"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

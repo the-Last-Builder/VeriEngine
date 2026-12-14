@@ -46,7 +46,8 @@ pub use crate::cli::{
 };
 pub use crate::error::ServeError;
 pub use crate::frontend::{
-    ChatTemplateConfig, DefaultSampling, IncrementalDetokenizer, RenderedChat, TextFrontend,
+    ChatTemplateConfig, DefaultSampling, IncrementalDetokenizer, MediaContentItem,
+    MediaPreprocessor, PreprocessedMedia, RenderedChat, TextFrontend,
 };
 pub use crate::http::build_router;
 pub use crate::parser::{

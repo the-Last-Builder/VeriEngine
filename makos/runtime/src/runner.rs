@@ -2,16 +2,19 @@
 //! steady-state decode scratch buffers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use makos_contract::{
-    GraphRoleBindings, OutputRole, SamplingParams, ServingBindings, StepBatch, StepInputs,
-    log_softmax_top_k, sample_from_logits_with_params, state_specs_from_graph,
+    DraftLayout, GraphRoleBindings, OutputRole, SamplingParams, ServingBindings, StepBatch,
+    StepInputs, StepItem, TokenOutput, log_softmax_top_k, resolve_draft_tokens_layout,
+    sample_from_logits_with_params, state_specs_from_graph, validate_draft_logits_layout,
+    verify_speculative_tokens,
 };
 use makos_cuda::{
     BufferHandle, CacheSession, CacheSessionConfig, CudaContext, Engine, EngineConfig,
     ProgramHandle, RankAssignment, StatePoolCapacity, VarHandle,
 };
-use makos_pool::{Lease, NULL_SLOT_ID, Pool, VeriCache};
+use makos_pool::{Lease, MediaSpan, NULL_SLOT_ID, Pool, VeriCache};
 use makos_step::{
     Access, BufferDecl, BufferKind, CallArg, DType, Diagnostic, ProgramKind, StepGraphIr,
     VerifiedStepGraph, bf16_to_f32, f16_to_f32, graph_ir, sha256_hex, verify,
@@ -55,11 +58,27 @@ struct SampledTokensBinding {
     programs: BTreeSet<String>,
 }
 
+pub(crate) struct DraftTokensBinding {
+    pub(crate) buf_name: String,
+    pub(crate) handle: BufferHandle,
+    pub(crate) decl: BufferDecl,
+    pub(crate) programs: BTreeMap<String, DraftLayout>,
+}
+
+pub(crate) struct DraftLogitsBinding {
+    pub(crate) buf_name: String,
+    pub(crate) handle: BufferHandle,
+    pub(crate) decl: BufferDecl,
+    pub(crate) programs: BTreeMap<String, (DraftLayout, usize)>,
+}
+
 struct HotPathCache {
     graph_gen: u64,
     logits_handle: BufferHandle,
     logits_decl: BufferDecl,
     sampled_tokens: Option<SampledTokensBinding>,
+    draft_tokens: Option<DraftTokensBinding>,
+    draft_logits: Option<DraftLogitsBinding>,
     program_handles: BTreeMap<String, ProgramHandle>,
     input_handles: BTreeMap<String, BufferHandle>,
     var_handles: BTreeMap<String, VarHandle>,
@@ -71,6 +90,9 @@ struct HotPathCache {
     logits_raw: Vec<u8>,
     logits_f32: Vec<f32>,
     sampled_tokens_raw: Vec<u8>,
+    draft_tokens_raw: Vec<u8>,
+    draft_logits_raw: Vec<u8>,
+    draft_logits_f32: Vec<f32>,
 }
 
 fn eval_buffer_bytes(
@@ -96,19 +118,7 @@ fn eval_buffer_bytes(
     Ok(bytes as usize)
 }
 
-fn discover_sampled_tokens_binding(
-    graph: &StepGraphIr,
-    serving: &ServingBindings,
-) -> Option<(String, BufferDecl, BTreeSet<String>)> {
-    let buf_name = serving.outputs.get(&OutputRole::SampledTokens)?;
-    let buf_id = graph.buf_id(buf_name)?;
-    let decl = graph.buf(buf_id)?;
-    if !matches!(decl.kind, BufferKind::Io(Access::Out | Access::InOut))
-        || !matches!(decl.dtype, DType::U32 | DType::I32)
-    {
-        return None;
-    }
-
+fn step_programs_writing_buf(graph: &StepGraphIr, buf_id: makos_step::BufId) -> BTreeSet<String> {
     let mut writers = BTreeSet::new();
     for prog in &graph.programs {
         if !matches!(prog.kind, ProgramKind::Step { .. }) {
@@ -127,11 +137,130 @@ fn discover_sampled_tokens_binding(
             writers.insert(prog.name.clone());
         }
     }
+    writers
+}
 
+fn discover_sampled_tokens_binding(
+    graph: &StepGraphIr,
+    serving: &ServingBindings,
+) -> Option<(String, BufferDecl, BTreeSet<String>)> {
+    let buf_name = serving.outputs.get(&OutputRole::SampledTokens)?;
+    let buf_id = graph.buf_id(buf_name)?;
+    let decl = graph.buf(buf_id)?;
+    if !matches!(decl.kind, BufferKind::Io(Access::Out | Access::InOut))
+        || !matches!(decl.dtype, DType::U32 | DType::I32)
+    {
+        return None;
+    }
+
+    let writers = step_programs_writing_buf(graph, buf_id);
     if writers.is_empty() {
         return None;
     }
     Some((buf_name.clone(), decl.clone(), writers))
+}
+
+/// Computes the maximum statically declared speculative draft count `K` across all `Step`
+/// programs writing `OutputRole::DraftTokens` (`0` when speculative drafting is not declared).
+pub(crate) fn max_speculative_k_from_graph(
+    graph: &StepGraphIr,
+    serving: &ServingBindings,
+) -> usize {
+    let Some(buf_name) = serving.outputs.get(&OutputRole::DraftTokens) else {
+        return 0;
+    };
+    let Some(buf_id) = graph.buf_id(buf_name) else {
+        return 0;
+    };
+    let Some(decl) = graph.buf(buf_id) else {
+        return 0;
+    };
+    if !matches!(decl.kind, BufferKind::Io(Access::Out | Access::InOut))
+        || !matches!(decl.dtype, DType::U32 | DType::I32)
+    {
+        return 0;
+    }
+    let writers = step_programs_writing_buf(graph, buf_id);
+    let mut max_k = 0usize;
+    for prog_name in writers {
+        if let Some(batch_role) = serving.program_batches.get(&prog_name)
+            && let Ok(layout) = resolve_draft_tokens_layout(graph, decl, batch_role)
+        {
+            max_k = max_k.max(layout.k());
+        }
+    }
+    max_k
+}
+
+/// Discovers optional `OutputRole::DraftTokens` and `OutputRole::DraftLogits` handle bindings and
+/// their validated per-program [`DraftLayout`]s.
+pub(crate) fn discover_draft_bindings(
+    graph: &StepGraphIr,
+    serving: &ServingBindings,
+    engine: &Engine,
+) -> Result<(Option<DraftTokensBinding>, Option<DraftLogitsBinding>), Diagnostic> {
+    let draft_tokens = if let Some(buf_name) = serving.outputs.get(&OutputRole::DraftTokens)
+        && let Some(buf_id) = graph.buf_id(buf_name)
+        && let Some(decl) = graph.buf(buf_id)
+        && matches!(decl.kind, BufferKind::Io(Access::Out | Access::InOut))
+        && matches!(decl.dtype, DType::U32 | DType::I32)
+    {
+        let writers = step_programs_writing_buf(graph, buf_id);
+        let mut programs = BTreeMap::new();
+        for prog_name in writers {
+            if let Some(batch_role) = serving.program_batches.get(&prog_name) {
+                let layout = resolve_draft_tokens_layout(graph, decl, batch_role)?;
+                programs.insert(prog_name, layout);
+            }
+        }
+        if programs.is_empty() {
+            None
+        } else {
+            let handle = engine.buffer_handle(buf_name)?;
+            Some(DraftTokensBinding {
+                buf_name: buf_name.clone(),
+                handle,
+                decl: decl.clone(),
+                programs,
+            })
+        }
+    } else {
+        None
+    };
+
+    let draft_logits = if let Some(ref dt) = draft_tokens
+        && let Some(buf_name) = serving.outputs.get(&OutputRole::DraftLogits)
+        && let Some(buf_id) = graph.buf_id(buf_name)
+        && let Some(decl) = graph.buf(buf_id)
+        && matches!(decl.kind, BufferKind::Io(Access::Out | Access::InOut))
+        && matches!(decl.dtype, DType::F32 | DType::F16 | DType::BF16)
+    {
+        let writers = step_programs_writing_buf(graph, buf_id);
+        let mut programs = BTreeMap::new();
+        for prog_name in writers {
+            if let Some(&layout) = dt.programs.get(&prog_name)
+                && let Some(batch_role) = serving.program_batches.get(&prog_name)
+            {
+                let vocab = validate_draft_logits_layout(graph, decl, batch_role, layout)?;
+                programs.insert(prog_name, (layout, vocab));
+            }
+        }
+        if programs.is_empty() {
+            None
+        } else {
+            let handle = engine.buffer_handle(buf_name)?;
+            Some(DraftLogitsBinding {
+                buf_name: buf_name.clone(),
+                handle,
+                decl: decl.clone(),
+                programs,
+            })
+        }
+    } else {
+        None
+    };
+
+    Ok((draft_tokens, draft_logits))
 }
 
 impl HotPathCache {
@@ -168,6 +297,8 @@ impl HotPathCache {
             None => None,
         };
 
+        let (draft_tokens, draft_logits) = discover_draft_bindings(graph, serving, engine)?;
+
         let mut program_handles = BTreeMap::new();
         for prog in &graph.programs {
             if matches!(prog.kind, ProgramKind::Step { .. }) {
@@ -194,6 +325,8 @@ impl HotPathCache {
             logits_handle,
             logits_decl,
             sampled_tokens,
+            draft_tokens,
+            draft_logits,
             program_handles,
             input_handles,
             var_handles,
@@ -205,6 +338,9 @@ impl HotPathCache {
             logits_raw: Vec::new(),
             logits_f32: Vec::new(),
             sampled_tokens_raw: Vec::new(),
+            draft_tokens_raw: Vec::new(),
+            draft_logits_raw: Vec::new(),
+            draft_logits_f32: Vec::new(),
         })
     }
 }
@@ -586,7 +722,28 @@ impl<'a> GpuModelRunner<'a> {
             query_lens,
             page_tables,
             slot_ids,
+            seq_media_spans: Vec::new(),
+            seq_custom_inputs: Vec::new(),
         }
+    }
+
+    /// Builds a multi-sequence [`StepBatch`] carrying optional per-sequence multimodal
+    /// [`MediaSpan`]s and opaque custom step payloads alongside prompt chunks.
+    pub(crate) fn build_multi_prompt_batch_with_media(
+        &self,
+        leases: &[&Lease],
+        chunks: &[(&[u32], usize)],
+        media_spans: &[&[MediaSpan]],
+        custom_inputs: &[&Arc<BTreeMap<String, Vec<u8>>>],
+    ) -> StepBatch {
+        let mut batch = self.build_multi_prompt_batch(leases, chunks);
+        if media_spans.iter().any(|spans| !spans.is_empty()) {
+            batch.seq_media_spans = media_spans.iter().map(|spans| spans.to_vec()).collect();
+        }
+        if custom_inputs.iter().any(|map| !map.is_empty()) {
+            batch.seq_custom_inputs = custom_inputs.iter().map(|map| Arc::clone(map)).collect();
+        }
+        batch
     }
 
     /// Builds a single-token-per-sequence [`StepBatch`] for autoregressive step execution.
@@ -606,6 +763,8 @@ impl<'a> GpuModelRunner<'a> {
             query_lens: vec![1; n],
             page_tables,
             slot_ids,
+            seq_media_spans: Vec::new(),
+            seq_custom_inputs: Vec::new(),
         }
     }
 
@@ -743,7 +902,7 @@ impl<'a> GpuModelRunner<'a> {
         Ok(out)
     }
 
-    /// Executes `batch` with optional single-token CUDA Graph shape bucketing and returns greedy
+    /// Executes `batch` with optional uniform-query CUDA Graph shape bucketing and returns greedy
     /// token IDs truncated to real sequences (using in-graph `OutputRole::SampledTokens` when
     /// written by the dispatched `Step` program, otherwise falling back to logits argmax).
     pub fn exec_batch_greedy_tokens_bucketed(
@@ -753,26 +912,15 @@ impl<'a> GpuModelRunner<'a> {
         bucketing: &ShapeBucketingConfig,
     ) -> Result<Vec<u32>, Diagnostic> {
         let actual_seqs = batch.seq_lens.len();
-        let is_single_token = actual_seqs > 0
-            && batch.query_lens.iter().all(|&q| q == 1)
-            && batch.tokens.len() == actual_seqs;
-        let max_single_bucket = self.bundle.max_batch_seqs.min(self.bundle.max_batch_tokens);
-        if is_single_token
-            && let Some(bucket) = bucketing.select_bucket(actual_seqs, max_single_bucket)
-            && bucket > actual_seqs
-        {
-            let needs_paged = !self.state_layout.paged_states.is_empty();
-            if !needs_paged || pad_lease.is_some() {
-                let padded = self.pad_single_token_batch(batch, bucket, pad_lease);
-                let mut toks = self.exec_batch_greedy_tokens(&padded)?;
-                toks.truncate(actual_seqs);
-                return Ok(toks);
-            }
+        if let Some(padded) = self.try_pad_uniform_query_batch(batch, pad_lease, bucketing) {
+            let mut toks = self.exec_batch_greedy_tokens(&padded)?;
+            toks.truncate(actual_seqs);
+            return Ok(toks);
         }
         self.exec_batch_greedy_tokens(batch)
     }
 
-    /// Executes `batch` with optional single-token CUDA Graph shape bucketing and reads compact
+    /// Executes `batch` with optional uniform-query CUDA Graph shape bucketing and reads compact
     /// `OutputRole::SampledTokens` outputs truncated to real sequences.
     pub fn exec_batch_sampled_tokens_bucketed(
         &mut self,
@@ -781,31 +929,20 @@ impl<'a> GpuModelRunner<'a> {
         bucketing: &ShapeBucketingConfig,
     ) -> Result<Vec<u32>, Diagnostic> {
         let actual_seqs = batch.seq_lens.len();
-        let is_single_token = actual_seqs > 0
-            && batch.query_lens.iter().all(|&q| q == 1)
-            && batch.tokens.len() == actual_seqs;
-        let max_single_bucket = self.bundle.max_batch_seqs.min(self.bundle.max_batch_tokens);
-        if is_single_token
-            && let Some(bucket) = bucketing.select_bucket(actual_seqs, max_single_bucket)
-            && bucket > actual_seqs
-        {
-            let needs_paged = !self.state_layout.paged_states.is_empty();
-            if !needs_paged || pad_lease.is_some() {
-                let padded = self.pad_single_token_batch(batch, bucket, pad_lease);
-                let mut toks = self.exec_batch_sampled_tokens(&padded)?;
-                toks.truncate(actual_seqs);
-                return Ok(toks);
-            }
+        if let Some(padded) = self.try_pad_uniform_query_batch(batch, pad_lease, bucketing) {
+            let mut toks = self.exec_batch_sampled_tokens(&padded)?;
+            toks.truncate(actual_seqs);
+            return Ok(toks);
         }
         self.exec_batch_sampled_tokens(batch)
     }
 
-    /// Executes `batch` with optional single-token CUDA Graph shape bucketing.
+    /// Executes `batch` with optional uniform-query CUDA Graph shape bucketing.
     ///
-    /// When every sequence in `batch` has `query_len == 1` and `bucketing` selects a padded bucket
-    /// `B > batch.seq_lens.len()`, pads the batch to `B` using `pad_lease`'s isolated physical
-    /// page and `NULL_SLOT_ID = 0` (leaving every live sequence untouched) and returns only the
-    /// real sequences' logits slices.
+    /// When every sequence in `batch` shares a uniform `query_len >= 1` and `bucketing` selects
+    /// a padded bucket `B > batch.seq_lens.len()` whose `B * query_len <= max_batch_tokens` and
+    /// `pad_lease` capacity `>= query_len`, pads the batch to `B` using `pad_lease`'s isolated
+    /// physical pages and `NULL_SLOT_ID = 0` and returns only the real sequences' logits slices.
     pub fn exec_batch_logits_slices_bucketed(
         &mut self,
         batch: &StepBatch,
@@ -813,29 +950,185 @@ impl<'a> GpuModelRunner<'a> {
         bucketing: &ShapeBucketingConfig,
     ) -> Result<Vec<&[f32]>, Diagnostic> {
         let actual_seqs = batch.seq_lens.len();
-        let is_single_token = actual_seqs > 0
-            && batch.query_lens.iter().all(|&q| q == 1)
-            && batch.tokens.len() == actual_seqs;
-        let max_single_bucket = self.bundle.max_batch_seqs.min(self.bundle.max_batch_tokens);
-        if is_single_token
-            && let Some(bucket) = bucketing.select_bucket(actual_seqs, max_single_bucket)
-            && bucket > actual_seqs
-        {
-            let needs_paged = !self.state_layout.paged_states.is_empty();
-            if !needs_paged || pad_lease.is_some() {
-                let padded = self.pad_single_token_batch(batch, bucket, pad_lease);
-                let mut rows = self.exec_batch_logits_slices(&padded)?;
-                rows.truncate(actual_seqs);
-                return Ok(rows);
-            }
+        if let Some(padded) = self.try_pad_uniform_query_batch(batch, pad_lease, bucketing) {
+            let mut rows = self.exec_batch_logits_slices(&padded)?;
+            rows.truncate(actual_seqs);
+            return Ok(rows);
         }
         self.exec_batch_logits_slices(batch)
     }
 
-    fn pad_single_token_batch(
+    /// Executes `batch` with optional uniform-query bucketing, returning either compact
+    /// `OutputRole::SampledTokens` (when allowed and dispatched program omits `DraftTokens`) or
+    /// packed per-sequence tail logits rows plus optional `DraftTokens` and `DraftLogits` outputs.
+    pub(crate) fn exec_batch_speculative_bucketed(
+        &mut self,
+        batch: &StepBatch,
+        pad_lease: Option<&Lease>,
+        bucketing: &ShapeBucketingConfig,
+        tail_counts: &[usize],
+        allow_sampled_tokens: bool,
+        read_draft_logits: bool,
+    ) -> Result<SpecStepRawOutput, Diagnostic> {
+        let actual_seqs = batch.seq_lens.len();
+        let padded_opt = self.try_pad_uniform_query_batch(batch, pad_lease, bucketing);
+        let eff_batch = padded_opt.as_ref().unwrap_or(batch);
+        self.enqueue_and_sync_batch(eff_batch)?;
+
+        let draft_layout = self
+            .hot
+            .draft_tokens
+            .as_ref()
+            .and_then(|b| b.programs.get(&self.hot.last_program_name).copied());
+
+        if allow_sampled_tokens
+            && draft_layout.is_none()
+            && self
+                .hot
+                .sampled_tokens
+                .as_ref()
+                .is_some_and(|b| b.programs.contains(&self.hot.last_program_name))
+        {
+            let mut toks = self.read_active_sampled_tokens(eff_batch)?;
+            toks.truncate(actual_seqs);
+            return Ok(SpecStepRawOutput {
+                sampled_tokens: Some(toks),
+                target_logits_flat: Vec::new(),
+                draft_tokens_out: None,
+                draft_logits_out: None,
+            });
+        }
+
+        let active_bytes = eval_buffer_bytes(
+            &self.hot.logits_decl,
+            &self.hot.var_names,
+            &self.hot.staged_inputs.vars,
+            &mut self.hot.var_vals_buf,
+        )?;
+        self.hot.logits_raw.resize(active_bytes, 0);
+        self.engine
+            .read_output_handle(self.hot.logits_handle, &mut self.hot.logits_raw)?;
+        bytes_to_f32_into(
+            &self.hot.logits_raw,
+            self.logits_dtype,
+            &mut self.hot.logits_f32,
+        )?;
+        let shape = OutputBatchShape {
+            seq_count: eff_batch.seq_lens.len(),
+            actual_seq_count: actual_seqs,
+            total_tokens: eff_batch.tokens.len(),
+            query_lens: &eff_batch.query_lens,
+        };
+        let target_logits_flat = extract_tail_logits_rows(
+            &self.hot.logits_f32,
+            self.bundle.vocab_size,
+            shape,
+            tail_counts,
+        )?;
+
+        let mut draft_tokens_out = None;
+        if let Some(layout) = draft_layout
+            && let Some(ref binding) = self.hot.draft_tokens
+        {
+            let dt_bytes = eval_buffer_bytes(
+                &binding.decl,
+                &self.hot.var_names,
+                &self.hot.staged_inputs.vars,
+                &mut self.hot.var_vals_buf,
+            )?;
+            self.hot.draft_tokens_raw.resize(dt_bytes, 0);
+            self.engine
+                .read_output_handle(binding.handle, &mut self.hot.draft_tokens_raw)?;
+            let flat_drafts = extract_draft_tokens_u32(
+                &binding.buf_name,
+                layout,
+                &self.hot.draft_tokens_raw,
+                shape,
+                tail_counts,
+            )?;
+            draft_tokens_out = Some((layout, flat_drafts));
+        }
+
+        let mut draft_logits_out = None;
+        if read_draft_logits
+            && draft_tokens_out.is_some()
+            && let Some(ref binding) = self.hot.draft_logits
+            && let Some(&(dl_layout, dl_vocab)) = binding.programs.get(&self.hot.last_program_name)
+        {
+            let dl_bytes = eval_buffer_bytes(
+                &binding.decl,
+                &self.hot.var_names,
+                &self.hot.staged_inputs.vars,
+                &mut self.hot.var_vals_buf,
+            )?;
+            self.hot.draft_logits_raw.resize(dl_bytes, 0);
+            self.engine
+                .read_output_handle(binding.handle, &mut self.hot.draft_logits_raw)?;
+            bytes_to_f32_into(
+                &self.hot.draft_logits_raw,
+                binding.decl.dtype,
+                &mut self.hot.draft_logits_f32,
+            )?;
+            let flat_dl = extract_draft_logits_f32(
+                &binding.buf_name,
+                dl_layout,
+                dl_vocab,
+                &self.hot.draft_logits_f32,
+                shape,
+                tail_counts,
+            )?;
+            draft_logits_out = Some((dl_layout, dl_vocab, flat_dl));
+        }
+
+        Ok(SpecStepRawOutput {
+            sampled_tokens: None,
+            target_logits_flat,
+            draft_tokens_out,
+            draft_logits_out,
+        })
+    }
+
+    fn try_pad_uniform_query_batch(
+        &self,
+        batch: &StepBatch,
+        pad_lease: Option<&Lease>,
+        bucketing: &ShapeBucketingConfig,
+    ) -> Option<StepBatch> {
+        let actual_seqs = batch.seq_lens.len();
+        if actual_seqs == 0
+            || batch.query_lens.len() != actual_seqs
+            || !batch.seq_custom_inputs.iter().all(|m| m.is_empty())
+        {
+            return None;
+        }
+        let q_len_u32 = batch.query_lens[0];
+        let q_len = usize::try_from(q_len_u32).ok()?;
+        if q_len == 0
+            || !batch.query_lens.iter().all(|&q| q == q_len_u32)
+            || batch.tokens.len() != actual_seqs.saturating_mul(q_len)
+        {
+            return None;
+        }
+        let max_bucket = self
+            .bundle
+            .max_batch_seqs
+            .min(self.bundle.max_batch_tokens / q_len);
+        let bucket = bucketing.select_bucket(actual_seqs, max_bucket)?;
+        if bucket <= actual_seqs {
+            return None;
+        }
+        let needs_paged = !self.state_layout.paged_states.is_empty();
+        if needs_paged && !pad_lease.is_some_and(|p| p.capacity_tokens() >= q_len) {
+            return None;
+        }
+        Some(self.pad_uniform_query_batch(batch, bucket, q_len, pad_lease))
+    }
+
+    fn pad_uniform_query_batch(
         &self,
         batch: &StepBatch,
         target_seqs: usize,
+        q_len: usize,
         pad_lease: Option<&Lease>,
     ) -> StepBatch {
         let actual_seqs = batch.seq_lens.len();
@@ -844,23 +1137,27 @@ impl<'a> GpuModelRunner<'a> {
             return batch.clone();
         }
         let mut padded = batch.clone();
+        let q_len_u32 = u32::try_from(q_len).unwrap_or(u32::MAX);
         for pad_idx in 0..extra {
-            padded.tokens.push(0);
-            padded.positions.push(0);
-            padded
-                .token_seq_indices
-                .push((actual_seqs + pad_idx) as u32);
-            padded.seq_lens.push(1);
-            padded.query_lens.push(1);
+            let seq_id = u32::try_from(actual_seqs + pad_idx).unwrap_or(u32::MAX);
+            for pos in 0..q_len {
+                padded.tokens.push(0);
+                padded
+                    .positions
+                    .push(u32::try_from(pos).unwrap_or(u32::MAX));
+                padded.token_seq_indices.push(seq_id);
+            }
+            padded.seq_lens.push(q_len_u32);
+            padded.query_lens.push(q_len_u32);
         }
         if let Some(pad) = pad_lease {
             let max_pages = self.state_layout.max_pages_per_seq;
             let pad_pt = pad.page_table();
-            let pad_page = pad_pt.first().copied().unwrap_or(0);
+            let fallback_page = pad_pt.last().copied().unwrap_or(0);
             for pt_vec in padded.page_tables.values_mut() {
                 for _ in 0..extra {
-                    for _ in 0..max_pages {
-                        pt_vec.push(pad_page);
+                    for slot_i in 0..max_pages {
+                        pt_vec.push(pad_pt.get(slot_i).copied().unwrap_or(fallback_page));
                     }
                 }
             }
@@ -869,6 +1166,14 @@ impl<'a> GpuModelRunner<'a> {
             for _ in 0..extra {
                 slot_vec.push(NULL_SLOT_ID);
             }
+        }
+        if !padded.seq_media_spans.is_empty() {
+            padded.seq_media_spans.resize_with(target_seqs, Vec::new);
+        }
+        if !padded.seq_custom_inputs.is_empty() {
+            padded
+                .seq_custom_inputs
+                .resize_with(target_seqs, || Arc::new(BTreeMap::new()));
         }
         padded
     }
@@ -1146,6 +1451,470 @@ pub(crate) fn extract_sampled_tokens_from_raw(
     Ok(out)
 }
 
+/// Active batch shape passed to logits and speculative draft extraction helpers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutputBatchShape<'a> {
+    pub(crate) seq_count: usize,
+    pub(crate) actual_seq_count: usize,
+    pub(crate) total_tokens: usize,
+    pub(crate) query_lens: &'a [u32],
+}
+
+/// Raw GPU outputs produced by one forward step prior to host verification and sampling.
+pub(crate) struct SpecStepRawOutput {
+    pub(crate) sampled_tokens: Option<Vec<u32>>,
+    pub(crate) target_logits_flat: Vec<f32>,
+    pub(crate) draft_tokens_out: Option<(DraftLayout, Vec<u32>)>,
+    pub(crate) draft_logits_out: Option<(DraftLayout, usize, Vec<f32>)>,
+}
+
+/// Extracts `tail_counts[i]` trailing logits rows per real sequence `i in 0..actual_seq_count`,
+/// concatenating them into a flat `[sum(tail_counts), vocab_size]` buffer.
+pub(crate) fn extract_tail_logits_rows(
+    all_logits: &[f32],
+    vocab_size: usize,
+    shape: OutputBatchShape<'_>,
+    tail_counts: &[usize],
+) -> Result<Vec<f32>, Diagnostic> {
+    if vocab_size == 0 || !all_logits.len().is_multiple_of(vocab_size) {
+        return Err(Diagnostic::verify(
+            "OutputRole::Logits",
+            format!("multiple of vocab_size ({vocab_size})"),
+            all_logits.len().to_string(),
+            "logits element count is not divisible by vocab_size",
+        ));
+    }
+    if tail_counts.len() != shape.actual_seq_count {
+        return Err(Diagnostic::caller_api(
+            "extract_tail_logits_rows.tail_counts",
+            format!(
+                "{} entries matching actual_seq_count",
+                shape.actual_seq_count
+            ),
+            tail_counts.len().to_string(),
+            "mismatched tail_counts length",
+        ));
+    }
+    let rows = all_logits.len() / vocab_size;
+    let total_tail: usize = tail_counts.iter().copied().sum();
+    let mut out = Vec::with_capacity(total_tail.saturating_mul(vocab_size));
+
+    if rows == shape.total_tokens {
+        let mut cursor = 0usize;
+        for (&ql, &tail) in shape
+            .query_lens
+            .iter()
+            .take(shape.actual_seq_count)
+            .zip(tail_counts)
+        {
+            let q = usize::try_from(ql).unwrap_or(0);
+            if q == 0 || tail == 0 || tail > q || cursor.saturating_add(q) > rows {
+                return Err(Diagnostic::caller_api(
+                    "OutputRole::Logits",
+                    format!("1 <= tail ({tail}) <= q ({q}) within {rows} rows"),
+                    format!("cursor={cursor}, q={q}, tail={tail}"),
+                    "invalid query_lens or tail_counts for per-token logits indexing",
+                ));
+            }
+            let start_row = cursor + q - tail;
+            let start = start_row.saturating_mul(vocab_size);
+            let end = (cursor + q).saturating_mul(vocab_size);
+            let slice = all_logits.get(start..end).ok_or_else(|| {
+                Diagnostic::caller_api(
+                    "OutputRole::Logits",
+                    format!("rows {start_row}..{} within {rows}", cursor + q),
+                    rows.to_string(),
+                    "logits output shorter than query_lens sum",
+                )
+            })?;
+            out.extend_from_slice(slice);
+            cursor = cursor.saturating_add(q);
+        }
+        return Ok(out);
+    }
+
+    if rows == shape.seq_count {
+        if tail_counts.iter().any(|&t| t != 1) {
+            return Err(Diagnostic::verify(
+                "OutputRole::Logits",
+                "per-token [tokens, vocab] logits layout for speculative verification",
+                format!("per-seq [{rows}, {vocab_size}]"),
+                "speculative verification requires per-token logits rows (K + 1 rows per sequence)",
+            ));
+        }
+        let elems = shape.actual_seq_count.saturating_mul(vocab_size);
+        out.extend_from_slice(&all_logits[..elems.min(all_logits.len())]);
+        return Ok(out);
+    }
+
+    Err(Diagnostic::verify(
+        "OutputRole::Logits",
+        format!("{} or {} rows", shape.seq_count, shape.total_tokens),
+        rows.to_string(),
+        "unexpected row count in logits buffer",
+    ))
+}
+
+/// Computes `(start_row, end_row)` slices for the trailing `tail_counts[i]` token rows of each
+/// real sequence in `shape`.
+fn per_token_tail_row_ranges(
+    subject: &str,
+    shape: OutputBatchShape<'_>,
+    tail_counts: &[usize],
+) -> Result<(Vec<(usize, usize)>, usize), Diagnostic> {
+    if tail_counts.len() != shape.actual_seq_count {
+        return Err(Diagnostic::caller_api(
+            subject,
+            format!(
+                "{} tail_counts entries matching actual_seq_count",
+                shape.actual_seq_count
+            ),
+            tail_counts.len().to_string(),
+            "mismatched tail_counts length for per-token draft extraction",
+        ));
+    }
+    let mut ranges = Vec::with_capacity(shape.actual_seq_count);
+    let mut cursor = 0usize;
+    let mut total_tail = 0usize;
+    for (&ql, &tail) in shape
+        .query_lens
+        .iter()
+        .take(shape.actual_seq_count)
+        .zip(tail_counts)
+    {
+        let q = usize::try_from(ql).unwrap_or(0);
+        if q == 0 || tail == 0 || tail > q || cursor.saturating_add(q) > shape.total_tokens {
+            return Err(Diagnostic::caller_api(
+                subject,
+                format!(
+                    "1 <= tail ({tail}) <= q ({q}) within {} rows",
+                    shape.total_tokens
+                ),
+                format!("cursor={cursor}, q={q}, tail={tail}"),
+                "invalid query_lens or tail_counts for per-token draft extraction",
+            ));
+        }
+        let start_row = cursor + q - tail;
+        ranges.push((start_row, cursor + q));
+        cursor = cursor.saturating_add(q);
+        total_tail = total_tail.saturating_add(tail);
+    }
+    Ok((ranges, total_tail))
+}
+
+/// Decodes active `OutputRole::DraftTokens` (`u32`/`i32`) bytes, slicing `PerToken` outputs strictly
+/// to the trailing `tail_counts` rows per real sequence and `PerSeq` outputs to real sequences.
+pub(crate) fn extract_draft_tokens_u32(
+    buf_name: &str,
+    layout: DraftLayout,
+    raw: &[u8],
+    shape: OutputBatchShape<'_>,
+    tail_counts: &[usize],
+) -> Result<Vec<u32>, Diagnostic> {
+    if !raw.len().is_multiple_of(4) {
+        return Err(Diagnostic::verify(
+            format!("buffers.{buf_name}.size_bytes"),
+            "multiple of 4 bytes (u32)",
+            raw.len().to_string(),
+            "draft_tokens buffer byte size is not a multiple of 4",
+        ));
+    }
+    let count = raw.len() / 4;
+    let k = layout.k();
+    let chunks = raw.as_chunks::<4>().0;
+    match layout {
+        DraftLayout::PerToken { .. } => {
+            let expected_total = shape.total_tokens.saturating_mul(k);
+            if count != expected_total {
+                return Err(Diagnostic::verify(
+                    format!("buffers.{buf_name}"),
+                    format!("{expected_total} u32 elements for {layout:?}"),
+                    count.to_string(),
+                    "draft_tokens element count does not match declared DraftLayout",
+                ));
+            }
+            let (ranges, total_tail) =
+                per_token_tail_row_ranges(&format!("buffers.{buf_name}"), shape, tail_counts)?;
+            let mut out = Vec::with_capacity(total_tail.saturating_mul(k));
+            for (start_row, end_row) in ranges {
+                let start = start_row.saturating_mul(k);
+                let end = end_row.saturating_mul(k);
+                for chunk in &chunks[start..end] {
+                    out.push(u32::from_le_bytes(*chunk));
+                }
+            }
+            Ok(out)
+        }
+        DraftLayout::PerSeq { .. } => {
+            let expected_total = shape.seq_count.saturating_mul(k);
+            if count != expected_total {
+                return Err(Diagnostic::verify(
+                    format!("buffers.{buf_name}"),
+                    format!("{expected_total} u32 elements for {layout:?}"),
+                    count.to_string(),
+                    "draft_tokens element count does not match declared DraftLayout",
+                ));
+            }
+            let keep_elems = shape.actual_seq_count.saturating_mul(k);
+            let mut out = Vec::with_capacity(keep_elems);
+            for chunk in chunks.iter().take(keep_elems) {
+                out.push(u32::from_le_bytes(*chunk));
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Slices active `OutputRole::DraftLogits` `f32` values strictly to the trailing `tail_counts` rows
+/// per real sequence (`PerToken`) or real sequences (`PerSeq`).
+pub(crate) fn extract_draft_logits_f32(
+    buf_name: &str,
+    layout: DraftLayout,
+    draft_vocab: usize,
+    all_f32: &[f32],
+    shape: OutputBatchShape<'_>,
+    tail_counts: &[usize],
+) -> Result<Vec<f32>, Diagnostic> {
+    let k = layout.k();
+    let row_elems = k.saturating_mul(draft_vocab);
+    match layout {
+        DraftLayout::PerToken { .. } => {
+            let expected_total = shape.total_tokens.saturating_mul(row_elems);
+            if all_f32.len() != expected_total {
+                return Err(Diagnostic::verify(
+                    format!("buffers.{buf_name}"),
+                    format!("{expected_total} f32 elements for {layout:?} x vocab {draft_vocab}"),
+                    all_f32.len().to_string(),
+                    "draft_logits element count does not match declared DraftLayout",
+                ));
+            }
+            let (ranges, total_tail) =
+                per_token_tail_row_ranges(&format!("buffers.{buf_name}"), shape, tail_counts)?;
+            let mut out = Vec::with_capacity(total_tail.saturating_mul(row_elems));
+            for (start_row, end_row) in ranges {
+                let start = start_row.saturating_mul(row_elems);
+                let end = end_row.saturating_mul(row_elems);
+                out.extend_from_slice(&all_f32[start..end]);
+            }
+            Ok(out)
+        }
+        DraftLayout::PerSeq { .. } => {
+            let expected_total = shape.seq_count.saturating_mul(row_elems);
+            if all_f32.len() != expected_total {
+                return Err(Diagnostic::verify(
+                    format!("buffers.{buf_name}"),
+                    format!("{expected_total} f32 elements for {layout:?} x vocab {draft_vocab}"),
+                    all_f32.len().to_string(),
+                    "draft_logits element count does not match declared DraftLayout",
+                ));
+            }
+            let keep_elems = shape.actual_seq_count.saturating_mul(row_elems);
+            Ok(all_f32[..keep_elems].to_vec())
+        }
+    }
+}
+
+/// Borrowed raw outputs consumed by [`settle_speculative_step_outputs`].
+pub(crate) struct VerifyStepInput<'a> {
+    pub(crate) vocab_size: usize,
+    pub(crate) sampled_tokens: Option<&'a [u32]>,
+    pub(crate) target_logits_flat: Option<&'a [f32]>,
+    pub(crate) draft_tokens_out: Option<(DraftLayout, &'a [u32])>,
+    pub(crate) draft_logits_out: Option<(DraftLayout, usize, &'a [f32])>,
+}
+
+/// Settled per-sequence outputs from [`settle_speculative_step_outputs`].
+pub(crate) struct SettledStepOutputs {
+    pub(crate) emitted_tokens: Vec<Vec<TokenOutput>>,
+    pub(crate) accepted_chunk_lens: Vec<usize>,
+    pub(crate) next_draft_tokens: Vec<Vec<u32>>,
+}
+
+/// Runs exact speculative verification (or direct `SampledTokens` passthrough), updates optional
+/// per-lease stochastic draft logits cache, and extracts valid next-step draft proposals.
+pub(crate) fn settle_speculative_step_outputs<L>(
+    items: &[StepItem<'_, L>],
+    lease_ids: &[u64],
+    pending_draft_logits: &mut BTreeMap<u64, (Vec<u32>, Vec<f32>)>,
+    raw: VerifyStepInput<'_>,
+) -> Result<SettledStepOutputs, Diagnostic> {
+    let mut emitted_tokens = Vec::with_capacity(items.len());
+    let mut accepted_chunk_lens = Vec::with_capacity(items.len());
+    let mut next_draft_tokens = Vec::with_capacity(items.len());
+
+    if let Some(toks) = raw.sampled_tokens {
+        if toks.len() != items.len() {
+            return Err(Diagnostic::cuda_driver(
+                "settle_speculative_step_outputs",
+                format!("{} sampled tokens matching items", items.len()),
+                toks.len().to_string(),
+                "sampled_tokens count does not match scheduled sequence count",
+            ));
+        }
+        for ((item, &lid), &tid) in items.iter().zip(lease_ids).zip(toks) {
+            pending_draft_logits.remove(&lid);
+            accepted_chunk_lens.push(item.chunk_tokens.len());
+            if item.produces_output {
+                emitted_tokens.push(vec![TokenOutput {
+                    token_id: tid,
+                    logprob: None,
+                }]);
+            } else {
+                emitted_tokens.push(Vec::new());
+            }
+            next_draft_tokens.push(Vec::new());
+        }
+        return Ok(SettledStepOutputs {
+            emitted_tokens,
+            accepted_chunk_lens,
+            next_draft_tokens,
+        });
+    }
+
+    let flat = raw.target_logits_flat.ok_or_else(|| {
+        Diagnostic::cuda_driver(
+            "settle_speculative_step_outputs",
+            "either sampled_tokens or target_logits_flat",
+            "None",
+            "backend returned neither sampled_tokens nor logits",
+        )
+    })?;
+    let v = raw.vocab_size;
+    if v == 0 {
+        return Err(Diagnostic::verify(
+            "vocab_size",
+            ">= 1",
+            "0",
+            "vocab_size must be positive during speculative verification",
+        ));
+    }
+
+    let mut row_cursor = 0usize;
+    for (seq_idx, (item, &lid)) in items.iter().zip(lease_ids).enumerate() {
+        let q_i = item.chunk_tokens.len();
+        let k_in = item.draft_tokens.len();
+        let tail_i = k_in.saturating_add(1);
+        if q_i == 0 || k_in >= q_i || !item.chunk_tokens.ends_with(item.draft_tokens) {
+            return Err(Diagnostic::caller_api(
+                "StepItem.draft_tokens",
+                "chunk_tokens ending with draft_tokens and chunk_tokens.len() > draft_tokens.len()",
+                format!("chunk_len={q_i}, draft_len={k_in}"),
+                "invalid speculative StepItem layout",
+            ));
+        }
+        let end_elem = row_cursor.saturating_add(tail_i).saturating_mul(v);
+        if end_elem > flat.len() {
+            return Err(Diagnostic::cuda_driver(
+                "OutputRole::Logits",
+                format!("at least {end_elem} floats for tail verification"),
+                flat.len().to_string(),
+                "target logits buffer shorter than expected verification rows",
+            ));
+        }
+        if !item.produces_output {
+            emitted_tokens.push(Vec::new());
+            accepted_chunk_lens.push(q_i);
+            next_draft_tokens.push(Vec::new());
+            row_cursor = row_cursor.saturating_add(tail_i);
+            continue;
+        }
+        let prev_draft_logits = pending_draft_logits.remove(&lid);
+
+        let mut target_rows: Vec<&[f32]> = Vec::with_capacity(tail_i);
+        for r in 0..tail_i {
+            let start = (row_cursor + r).saturating_mul(v);
+            target_rows.push(&flat[start..start + v]);
+        }
+        let draft_rows: Option<Vec<&[f32]>> = if k_in > 0
+            && !item.sampling.is_greedy()
+            && let Some((ref saved_toks, ref saved_flat)) = prev_draft_logits
+            && saved_toks.len() >= k_in
+            && saved_toks[..k_in] == *item.draft_tokens
+            && saved_flat.len() >= k_in.saturating_mul(v)
+        {
+            Some((0..k_in).map(|j| &saved_flat[j * v..(j + 1) * v]).collect())
+        } else {
+            None
+        };
+
+        let verify_res = verify_speculative_tokens(
+            item.draft_tokens,
+            &target_rows,
+            draft_rows.as_deref(),
+            &item.sampling,
+            u64::try_from(item.generated_so_far).unwrap_or(u64::MAX),
+        )?;
+        let accepted_len = q_i
+            .saturating_sub(k_in)
+            .saturating_add(verify_res.accepted_drafts);
+        let mut emitted = Vec::with_capacity(verify_res.accepted_drafts.saturating_add(1));
+        for &tok_id in &item.draft_tokens[..verify_res.accepted_drafts] {
+            emitted.push(TokenOutput {
+                token_id: tok_id,
+                logprob: None,
+            });
+        }
+        emitted.push(TokenOutput {
+            token_id: verify_res.bonus_token,
+            logprob: None,
+        });
+
+        let bonus_matches_greedy = item.sampling.is_greedy()
+            || sample_from_logits_with_params(
+                target_rows[verify_res.accepted_drafts],
+                &SamplingParams::greedy(),
+                0,
+            )? == verify_res.bonus_token;
+
+        let next_drafts = if bonus_matches_greedy
+            && let Some((layout, flat_drafts)) = raw.draft_tokens_out
+        {
+            let selected_row = match layout {
+                DraftLayout::PerToken { .. } => Some(row_cursor + verify_res.accepted_drafts),
+                DraftLayout::PerSeq { .. } if verify_res.accepted_drafts == k_in => Some(seq_idx),
+                DraftLayout::PerSeq { .. } => None,
+            };
+            if let Some(row_idx) = selected_row {
+                let k = layout.k();
+                let start = row_idx.saturating_mul(k);
+                let end = start.saturating_add(k);
+                if let Some(slice) = flat_drafts.get(start..end) {
+                    let drafts = slice.to_vec();
+                    if !item.sampling.is_greedy()
+                        && let Some((dl_layout, dl_vocab, dl_flat)) = raw.draft_logits_out
+                        && dl_layout == layout
+                        && dl_vocab == v
+                    {
+                        let dl_row_elems = k.saturating_mul(v);
+                        let dl_start = row_idx.saturating_mul(dl_row_elems);
+                        if let Some(dl_slice) = dl_flat.get(dl_start..dl_start + dl_row_elems) {
+                            pending_draft_logits.insert(lid, (drafts.clone(), dl_slice.to_vec()));
+                        }
+                    }
+                    drafts
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        emitted_tokens.push(emitted);
+        accepted_chunk_lens.push(accepted_len);
+        next_draft_tokens.push(next_drafts);
+        row_cursor = row_cursor.saturating_add(tail_i);
+    }
+
+    Ok(SettledStepOutputs {
+        emitted_tokens,
+        accepted_chunk_lens,
+        next_draft_tokens,
+    })
+}
+
 /// Loads a single-GPU [`GpuModelRunner`] on an explicit `device_ordinal` override (used by CLI
 /// `--devices <id>` selection without mutating `&ModelRuntimeBundle`).
 pub fn load_gpu_model_runner_on_device<'a>(
@@ -1383,5 +2152,157 @@ mod tests {
         assert_eq!(buf, "sampled");
         assert!(writers.contains("step_with_sampled"));
         assert!(!writers.contains("ingest_only_logits"));
+    }
+
+    #[test]
+    fn settle_speculative_handles_partial_accept_per_token_and_per_seq_and_stochastic_clear() {
+        let empty_custom = Arc::new(BTreeMap::new());
+        let dummy_lease = ();
+        let chunk = [10u32, 1, 2, 3];
+        let items = [StepItem {
+            id: makos_contract::RequestId(1),
+            lease: &dummy_lease,
+            chunk_tokens: &chunk,
+            start_pos: 4,
+            produces_output: true,
+            sampling: SamplingParams::greedy(),
+            generated_so_far: 0,
+            draft_tokens: &[1, 2, 3],
+            media_spans: &[],
+            custom_inputs: &empty_custom,
+        }];
+        // Vocab = 4; target argmax rows: [1 (accept), 0 (reject 2 -> bonus 0), 3, 2].
+        let target_logits = vec![
+            0.0, 5.0, 0.0, 0.0, // row 0 -> 1
+            5.0, 0.0, 0.0, 0.0, // row 1 -> 0
+            0.0, 0.0, 0.0, 5.0, // row 2 -> 3
+            0.0, 0.0, 5.0, 0.0, // row 3 -> 2
+        ];
+        // PerToken drafts (4 tokens x K=2): token index 1 (`accepted_len - 1 = 1`) proposes [7, 8].
+        let per_tok_drafts = vec![9, 9, 7, 8, 6, 6, 5, 5];
+        let mut pending = BTreeMap::new();
+        let settled = settle_speculative_step_outputs(
+            &items,
+            &[42],
+            &mut pending,
+            VerifyStepInput {
+                vocab_size: 4,
+                sampled_tokens: None,
+                target_logits_flat: Some(&target_logits),
+                draft_tokens_out: Some((DraftLayout::PerToken { k: 2 }, &per_tok_drafts)),
+                draft_logits_out: None,
+            },
+        )
+        .expect("per-token settle");
+        assert_eq!(settled.accepted_chunk_lens, vec![2]);
+        assert_eq!(
+            settled.emitted_tokens[0]
+                .iter()
+                .map(|t| t.token_id)
+                .collect::<Vec<_>>(),
+            vec![1, 0]
+        );
+        assert_eq!(settled.next_draft_tokens, vec![vec![7, 8]]);
+
+        // PerSeq drafts on partial rejection (`accepted_drafts = 1 < K = 3`) must clear drafts.
+        let per_seq_drafts = vec![7, 8];
+        let settled_ps = settle_speculative_step_outputs(
+            &items,
+            &[42],
+            &mut pending,
+            VerifyStepInput {
+                vocab_size: 4,
+                sampled_tokens: None,
+                target_logits_flat: Some(&target_logits),
+                draft_tokens_out: Some((DraftLayout::PerSeq { k: 2 }, &per_seq_drafts)),
+                draft_logits_out: None,
+            },
+        )
+        .expect("per-seq settle");
+        assert_eq!(settled_ps.accepted_chunk_lens, vec![2]);
+        assert!(settled_ps.next_draft_tokens[0].is_empty());
+
+        // PerToken draft extractors slice strictly to `tail_counts` (e.g. 512-token prefill -> 1 row).
+        let q_len = 512usize;
+        let k = 3usize;
+        let vocab = 4usize;
+        let mut raw_dt = Vec::with_capacity(q_len * k * 4);
+        let mut raw_dl = Vec::with_capacity(q_len * k * vocab);
+        for row in 0..q_len {
+            for j in 0..k {
+                let tok = u32::try_from(row * 10 + j).unwrap_or(0);
+                raw_dt.extend_from_slice(&tok.to_le_bytes());
+                for v_i in 0..vocab {
+                    raw_dl.push((row * 100 + j * 10 + v_i) as f32);
+                }
+            }
+        }
+        let shape = OutputBatchShape {
+            seq_count: 1,
+            actual_seq_count: 1,
+            total_tokens: q_len,
+            query_lens: &[u32::try_from(q_len).unwrap_or(u32::MAX)],
+        };
+        let dt_tail = extract_draft_tokens_u32(
+            "out_draft_tokens",
+            DraftLayout::PerToken { k },
+            &raw_dt,
+            shape,
+            &[1],
+        )
+        .expect("tail draft tokens");
+        assert_eq!(dt_tail, vec![5110, 5111, 5112]);
+        let dl_tail = extract_draft_logits_f32(
+            "out_draft_logits",
+            DraftLayout::PerToken { k },
+            vocab,
+            &raw_dl,
+            shape,
+            &[1],
+        )
+        .expect("tail draft logits");
+        assert_eq!(dl_tail.len(), k * vocab);
+        assert_eq!(dl_tail[0], 51100.0);
+
+        // Non-output chunks (`produces_output = false`) MUST retain cached `pending_draft_logits`.
+        pending.insert(
+            42,
+            (vec![1, 2], vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]),
+        );
+        let non_out_chunk = [10u32, 11];
+        let non_out_items = [StepItem {
+            id: makos_contract::RequestId(1),
+            lease: &dummy_lease,
+            chunk_tokens: &non_out_chunk,
+            start_pos: 4,
+            produces_output: false,
+            sampling: SamplingParams {
+                temperature: 0.8,
+                top_p: 1.0,
+                top_k: 0,
+                seed: 7,
+            },
+            generated_so_far: 1,
+            draft_tokens: &[],
+            media_spans: &[],
+            custom_inputs: &empty_custom,
+        }];
+        let _ = settle_speculative_step_outputs(
+            &non_out_items,
+            &[42],
+            &mut pending,
+            VerifyStepInput {
+                vocab_size: 4,
+                sampled_tokens: None,
+                target_logits_flat: Some(&target_logits[..4]),
+                draft_tokens_out: None,
+                draft_logits_out: None,
+            },
+        )
+        .expect("non-output settle");
+        assert!(
+            pending.contains_key(&42),
+            "pending_draft_logits must survive intermediate !produces_output chunk"
+        );
     }
 }

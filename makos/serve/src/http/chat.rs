@@ -150,6 +150,8 @@ pub(super) async fn chat_completions_handler(
         want_logprobs: req.logprobs || req.top_logprobs.is_some(),
         logit_mask,
         abort: AbortFlag::new(),
+        media_spans: rendered.media_spans,
+        custom_inputs: Arc::new(rendered.custom_inputs),
     };
 
     let req_stream = engine.submit(queued)?;

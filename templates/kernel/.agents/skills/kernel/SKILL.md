@@ -6,7 +6,7 @@ description: Single-operator and fused CUDA kernel authoring, ABI verification, 
 # Kernel Engineering Skill (`templates/kernel/`)
 
 **Read the compiler-verified wire schema reference first**:
-- `makos/sdk/SCHEMAS.md` — Section 1 (`OpCandidate` / `OpPatch`) and Section 4 (embedded `StepGraph` IR wire types: `ModuleDecl`, `LocalTempDecl`, `LaunchSpec`, `LaunchAction`, `KernelArg`, `DimExpr`).
+- `makos/sdk/api/schemas.md` — Section 1 (`OpCandidate` / `OpPatch`) and Section 4 (embedded `StepGraph` IR wire types: `ModuleDecl`, `LocalTempDecl`, `LaunchSpec`, `LaunchAction`, `KernelArg`, `DimExpr`).
 
 ## 1. Scope & Allowed Paths
 
@@ -37,7 +37,7 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
 ## 4. Five Non-Negotiable Engineering Rules
 
 1. **Always bound-check every thread** (`idx < count`, `t < tokens`, `d < hidden`) and verify non-aligned tail shapes (`1`, `3`, `17`, `max`) — vectorized `float4` / `uint4` paths must fall back cleanly when alignment or count is not a multiple of the vector width.
-2. **Respect `NULL_SLOT_ID == 0` for `PerSeq` recurrent states**: padding rows during CUDA Graph shape bucketing pass `slot == 0`; kernels MUST treat `slot == 0` as a strict no-op without writing state memory.
+2. **Respect `NULL_SLOT_ID == 0` and 4096 B physical VMM frame strides for state pools**: padding rows during CUDA Graph shape bucketing pass `slot == 0` (treat as strict no-op without writing state memory), and kernels indexing `PAGED_ARENA` or `PER_SEQ_ARENA` base pointers directly MUST stride physical page/slot IDs by `paged_frame_bytes()` / `per_seq_frame_bytes()` (4096 B aligned; see Lesson 46).
 3. **Always gate performance in situ**: never promote a candidate based on isolated microbenchmarks; confirm weighted GPU-second improvement and tail guard safety via `makos bench`.
 4. **Keep `candidate.json` self-contained and reproducible**: always record exact `provenance.repro_cmd` and content-addressed `sha256`.
 5. **Check `lessons.md` before debugging**: consult the **Kernel** section of the repository root `lessons.md` (including Lessons 6, 7, 9, 11–14, 17, and 19–22 covering Blackwell `sm_120a` block-scaled MMA, extended smem/16-CTA cluster driver opt-ins, 1-CTA vs cluster PDL trigger placement, `pdl = true` after `cuBLASLt`, `ptxas` 64-bit pointer truncation inside unrolled multi-row loops, ITS sub-warp shuffle masks, SWA ring-buffer overwrite races, unscaled FP8 `__half2` overflow, divergent `__shfl_sync` ternaries, power-of-2 shared-memory bank conflicts, multi-sequence FA2 `r_in_seg` guards + native BF16 PV MMA, and CUDA 13.0 `L2::cache_hint` safety).

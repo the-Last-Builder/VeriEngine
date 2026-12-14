@@ -182,6 +182,8 @@ pub mod app {
         pub const fn source_node_id(&self) -> u64;
         /// Exact prompt token slice captured by the transferred state.
         pub fn prompt_tokens(&self) -> &[u32];
+        /// Multimodal [`MediaSpan`] descriptors folded into the transferred state's cache key.
+        pub fn media_spans(&self) -> &[MediaSpan];
         /// First token sampled at the end of prompt processing on the producer cluster.
         pub const fn first_token(&self) -> TokenOutput;
         /// Number of parallel worker ranks represented in this handoff token.
@@ -216,7 +218,15 @@ pub mod app {
 pub mod serve {
     // --- Contracts & Entrypoints ---
 
-    /// Model-agnostic text frontend owning the tokenizer and optional Jinja chat template.
+    /// Pluggable multimodal preprocessor translating OpenAI media content items into placeholder
+    /// tokens, cache-isolating content digests, and custom step input buffers.
+    pub trait MediaPreprocessor: Send + Sync {
+        /// Decodes and preprocesses a single multimodal content item prior to scheduling.
+        fn preprocess(&self, item: &MediaContentItem) -> Result<PreprocessedMedia, ServeError>;
+    }
+
+    /// Model-agnostic text frontend owning the tokenizer, optional Jinja chat template, and optional
+    /// multimodal preprocessor.
     // traits: Send, Sync
     pub struct TextFrontend { /* opaque */ }
     impl TextFrontend {
@@ -226,6 +236,10 @@ pub mod serve {
         /// Constructs a [`TextFrontend`] directly from a HuggingFace `tokenizer.json` payload and
         /// template config without exposing `tokenizers::Tokenizer` across the public SDK boundary.
         pub fn from_tokenizer_json(tokenizer_json: &str, config: ChatTemplateConfig) -> Result<Self, ServeError>;
+        /// Attaches a model-supplied [`MediaPreprocessor`] enabling multimodal OpenAI chat parts.
+        pub fn with_media_preprocessor(self, preprocessor: Arc<dyn MediaPreprocessor>) -> Self;
+        /// Returns `true` when a [`MediaPreprocessor`] is attached to this frontend.
+        pub fn has_media_preprocessor(&self) -> bool;
         /// Default sampling hyperparameters loaded from `generation_config.json` (if any).
         pub fn default_sampling(&self) -> DefaultSampling;
         /// Looks up the numeric token ID for `token`, if present in the tokenizer vocabulary.
@@ -296,6 +310,15 @@ pub mod serve {
         pub fn tokens(&self) -> &[u32];
     }
 
+    /// Preprocessed multimodal payload returned by a model-supplied [`MediaPreprocessor`].
+    // traits: Clone, Debug, Eq, PartialEq, Send, Sync
+    pub struct PreprocessedMedia {
+        pub placeholder_tokens: Vec<u32>,
+        pub modality: MediaModality,
+        pub content_sha256: [u8; 32],
+        pub custom_inputs: BTreeMap<String, Vec<u8>>,
+    }
+
     /// Output of rendering and tokenizing a chat conversation.
     // traits: Clone, Debug, Eq, PartialEq, Send, Sync
     pub struct RenderedChat {
@@ -303,6 +326,8 @@ pub mod serve {
         pub prompt_tokens: Vec<u32>,
         pub history: History,
         pub prompt_starts_reasoning: bool,
+        pub media_spans: Vec<MediaSpan>,
+        pub custom_inputs: BTreeMap<String, Vec<u8>>,
     }
 
     /// Shared CLI flags for `makos ... serve [OPTIONS]`.
@@ -340,6 +365,26 @@ pub mod serve {
     impl ServeCliDefaults {
         /// Creates defaults for the given public model identifier with a 2048-token default budget.
         pub fn new(model_id: impl Into<String>) -> Self;
+    }
+
+    /// One multimodal content item extracted from an OpenAI chat message content array.
+    // traits: Clone, Debug, PartialEq, Send, Sync
+    pub enum MediaContentItem {
+        ImageUrl {
+            url: String,
+            detail: Option<String>,
+        },
+        AudioUrl {
+            url: String,
+        },
+        InputAudio {
+            data: String,
+            format: String,
+        },
+        VideoUrl {
+            url: String,
+            fps: Option<f64>,
+        },
     }
 
     // --- Typed IDs, Constants & Errors ---

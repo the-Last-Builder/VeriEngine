@@ -215,6 +215,8 @@ impl StateRuntimeLayout {
             query_lens: vec![len as u32],
             page_tables,
             slot_ids,
+            seq_media_spans: Vec::new(),
+            seq_custom_inputs: Vec::new(),
         }
     }
 }

@@ -52,6 +52,7 @@ pub mod sim {
         pub shared_prefix_tokens: usize,
         pub turn_end_tokens: Vec<usize>,
         pub abort_after_tokens: Option<usize>,
+        pub media_spans: Vec<MediaSpan>,
     }
     impl AnonymizedRequestEvent {
         /// Generates deterministic synthetic token IDs matching `prompt_tokens` and sharing identical

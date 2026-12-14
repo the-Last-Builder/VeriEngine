@@ -127,6 +127,7 @@ pub fn generate_stress_trace(seed: u64, count: usize) -> Vec<AnonymizedRequestEv
             shared_prefix_tokens,
             turn_end_tokens,
             abort_after_tokens,
+            media_spans: Vec::new(),
         });
     }
     events
@@ -305,6 +306,7 @@ mod tests {
                 shared_prefix_tokens: 32,
                 turn_end_tokens: Vec::new(),
                 abort_after_tokens: None,
+                media_spans: Vec::new(),
             },
             AnonymizedRequestEvent {
                 request_id: 2,
@@ -316,6 +318,7 @@ mod tests {
                 shared_prefix_tokens: 32,
                 turn_end_tokens: Vec::new(),
                 abort_after_tokens: None,
+                media_spans: Vec::new(),
             },
         ];
         let sim_cfg = SimRunConfig::new(
@@ -358,6 +361,7 @@ mod tests {
                 shared_prefix_tokens: 32,
                 turn_end_tokens: vec![32],
                 abort_after_tokens: None,
+                media_spans: Vec::new(),
             },
             AnonymizedRequestEvent {
                 request_id: 2,
@@ -369,6 +373,7 @@ mod tests {
                 shared_prefix_tokens: 32,
                 turn_end_tokens: vec![32],
                 abort_after_tokens: None,
+                media_spans: Vec::new(),
             },
         ];
         let hybrid_cfg = SimRunConfig::new(
@@ -415,6 +420,7 @@ mod tests {
                 shared_prefix_tokens: 48,
                 turn_end_tokens: Vec::new(),
                 abort_after_tokens: None,
+                media_spans: Vec::new(),
             },
             AnonymizedRequestEvent {
                 request_id: 11,
@@ -426,6 +432,7 @@ mod tests {
                 shared_prefix_tokens: 48,
                 turn_end_tokens: Vec::new(),
                 abort_after_tokens: None,
+                media_spans: Vec::new(),
             },
         ];
         let tight_cfg = SimRunConfig::new(

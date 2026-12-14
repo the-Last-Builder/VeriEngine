@@ -5,9 +5,9 @@ description: Pure-CPU Sans-IO Scheduler<B: ExecutionBackend> authoring, custom h
 
 # Scheduling & Cache Policy Skill (`templates/policy/`)
 
-**Read these compiler-verified single-file headers first**:
-- Policy contract (`src/`): `makos/sdk/PUBLIC_API.rs` (`makos::policy`, `makos::model`, `makos::step`)
-- Simulation & property test harness (`tests/`): `makos/testing/TESTING_API.rs` (`makos_testing::sim`)
+**Read these compiler-verified role-scoped API headers first** (start at `makos/sdk/api/INDEX.md`):
+- Policy contract (`src/`): `makos/sdk/api/policy.rs` (`makos::policy`, `makos::model`, `makos::step`)
+- Simulation & property test harness (`tests/`): `makos/testing/api/sim.rs` (`makos_testing::sim`)
 
 ## 1. Scope & Allowed Paths
 
@@ -16,7 +16,7 @@ Operate strictly within a policy workspace (`templates/policy/` or a downstream 
 ## 2. Sans-IO `Scheduler<B: ExecutionBackend>` & Custom `params.toml`
 
 1. Implement a generic scheduler struct `MyScheduler<B: ExecutionBackend>` implementing `makos::policy::Scheduler` alongside a lifetime-free `makos::policy::SchedulerFactory`:
-   - Full lossless access to raw `QueuedRequest`s (`prompt_tokens`, `History::Boundary`, `tenant_id`, `abort`), `BackendInfo` (including `graph_buckets`), per-page `PrefixProbe` tier distributions (`HotGpu`, `HostDram`, `LocalNvme`, `Remote`), and all state-pool lifecycle primitives (`lease_cold`, `hydrate_prefix`, `grow_lease`, `fork_lease`, `seal_full_pages`, `checkpoint_lease`, `release_lease`, `evict_cold`, `poll_cache`).
+   - Full lossless access to raw `QueuedRequest`s (`prompt_tokens`, `media_spans`, `custom_inputs`, `History::Boundary`, `tenant_id`, `abort`), `BackendInfo` (including `graph_buckets` and `capabilities.{max_speculative_tokens, supported_modalities}`), per-page `PrefixProbe` tier distributions (`HotGpu`, `HostDram`, `LocalNvme`, `Remote`), and all state-pool lifecycle primitives (`lease_cold`, `hydrate_prefix`, `grow_lease`, `fork_lease`, `seal_full_pages`, `checkpoint_lease`, `release_lease`, `begin_speculative_step`, `commit_speculative_step`, `rollback_speculative_step`, `is_pd_export_active`, `evict_cold`, `poll_cache`).
    - Request arrival telemetry (`request_trace.jsonl`) is captured automatically by the runtime's `SchedulerLoop` — schedulers never need to record request arrival events manually.
    - Copy or directly edit `StarterScheduler<B>` (`src/lib.rs`) to introduce radix prefix trees, custom admission priorities, dynamic `grow_lease` + preemption, or speculative batching with zero information truncation.
 2. Define your own TOML parameter schema (e.g., `StarterParams` in `src/lib.rs` paired with `src/params.toml`):
@@ -42,4 +42,4 @@ Operate strictly within a policy workspace (`templates/policy/` or a downstream 
 2. **Respect `Denied::Busy` recovery order**: always follow `poll_cache()` -> `evict_cold(...)` -> `poll_cache()` -> re-run `probe_prefix(...)` before retrying admission. Never reuse stale prefix probes captured prior to eviction, and never drop active sequences on transient pool pressure.
 3. **Honor `StateCheckpoint::is_published()` & `PerSeq` turn boundaries**: never assume a checkpoint is reusable across nodes until publication completes, and cap prompt chunks at aligned `History::Boundary` lengths so recurrent snapshots land on exact boundaries.
 4. **Never touch `VeriCache` or `Pool` directly**: drive all pool and cache operations exclusively through `makos::policy::ExecutionBackend`, and run offline verification exclusively through `makos_testing::sim` in `[dev-dependencies]`.
-5. **Check `lessons.md` before debugging**: consult the **Policy** section of the repository root `lessons.md` (including Lessons 1, 4, 10, and 15 covering LRU hydration ordering, cascade eviction pinning, shape-bucketing `NULL_SLOT_ID = 0` isolation, and avoiding mid-generation `PerSeq` checkpoint thrashing on large recurrent slots).
+5. **Check `lessons.md` before debugging**: consult the **Policy** section of the repository root `lessons.md` (including Lessons 1, 4, 10, 15, and 46 covering LRU hydration ordering, cascade eviction pinning, shape-bucketing `NULL_SLOT_ID = 0` isolation, avoiding mid-generation `PerSeq` checkpoint thrashing on large recurrent slots, and hybrid MTP `PerSeq` speculative savepoint rollback + P/D `K=0` suppression).

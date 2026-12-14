@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 use makos_contract::{History, RequestId, TokenOutput};
 use makos_cuda::CacheSession;
 use makos_pool::{
-    PdExportStep, PdExportTicket, PdImportStep, PdPeerHandshakeFrame, PdRankManifest, Pool,
-    begin_pd_export, begin_pd_import, cancel_pd_import, connect_pd_peer_qp, has_pending_pd_revokes,
-    poll_pd_export, poll_pd_import, prefix_hash, register_pd_peer_channel, revoke_pd_export,
+    MediaSpan, PdExportStep, PdExportTicket, PdImportStep, PdPeerHandshakeFrame, PdRankManifest,
+    Pool, PrefixHasher, begin_pd_export, begin_pd_import_with_media, cancel_pd_import,
+    connect_pd_peer_qp, has_pending_pd_revokes, poll_pd_export, poll_pd_import,
+    register_pd_peer_channel, revoke_pd_export,
 };
 use makos_step::Diagnostic;
 use serde::{Deserialize, Serialize};
@@ -89,23 +90,43 @@ impl PdEndpointConfig {
 pub struct PdHandoffToken {
     source_node_id: u64,
     prompt_tokens: Vec<u32>,
+    #[serde(default)]
+    media_spans: Vec<MediaSpan>,
     first_token: TokenOutput,
     pub(crate) rank_manifests: Vec<PdRankManifest>,
 }
 
 impl PdHandoffToken {
-    pub(crate) fn new(
+    pub(crate) fn new_with_media(
         source_node_id: u64,
         prompt_tokens: Vec<u32>,
+        media_spans: Vec<MediaSpan>,
         first_token: TokenOutput,
         rank_manifests: Vec<PdRankManifest>,
     ) -> Self {
         Self {
             source_node_id,
             prompt_tokens,
+            media_spans,
             first_token,
             rank_manifests,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(
+        source_node_id: u64,
+        prompt_tokens: Vec<u32>,
+        first_token: TokenOutput,
+        rank_manifests: Vec<PdRankManifest>,
+    ) -> Self {
+        Self::new_with_media(
+            source_node_id,
+            prompt_tokens,
+            Vec::new(),
+            first_token,
+            rank_manifests,
+        )
     }
 
     /// Logical node identifier of the producing cluster.
@@ -118,6 +139,12 @@ impl PdHandoffToken {
     #[must_use]
     pub fn prompt_tokens(&self) -> &[u32] {
         &self.prompt_tokens
+    }
+
+    /// Multimodal [`MediaSpan`] descriptors folded into the transferred state's cache key.
+    #[must_use]
+    pub fn media_spans(&self) -> &[MediaSpan] {
+        &self.media_spans
     }
 
     /// First token sampled at the end of prompt processing on the producer cluster.
@@ -361,7 +388,7 @@ impl PdController {
     /// extended `[prompt_tokens..., first_token]` slice for submission.
     pub fn register_import(&self, token: PdHandoffToken) -> Vec<u32> {
         let extended = token.consumer_prompt_tokens();
-        let digest = prefix_hash(&token.prompt_tokens);
+        let digest = PrefixHasher::digest_of_with_media(&token.prompt_tokens, &token.media_spans);
         lock_unpoisoned(&self.inner)
             .pending_imports
             .entry(digest)
@@ -392,6 +419,12 @@ impl PdController {
         guard.waker = None;
     }
 
+    pub(crate) fn has_pending_export(&self, req_id: RequestId) -> bool {
+        lock_unpoisoned(&self.inner)
+            .pending_exports
+            .contains_key(&req_id)
+    }
+
     pub(crate) fn take_pending_export_peer(&self, req_id: RequestId) -> Option<u64> {
         lock_unpoisoned(&self.inner).pending_exports.remove(&req_id)
     }
@@ -405,6 +438,7 @@ impl PdController {
     pub(crate) fn peek_import_for_prefix(
         &self,
         prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
         max_tokens: usize,
     ) -> Option<usize> {
         let eff = max_tokens.min(prompt_tokens.len());
@@ -415,17 +449,24 @@ impl PdController {
         if guard.pending_imports.is_empty() {
             return None;
         }
-        let digest = prefix_hash(&prompt_tokens[..eff]);
+        let prefix = &prompt_tokens[..eff];
+        let digest = PrefixHasher::digest_of_with_media(prefix, media_spans);
         guard
             .pending_imports
             .get(&digest)
-            .and_then(|q| q.iter().find(|t| t.prompt_tokens == prompt_tokens[..eff]))
+            .and_then(|q| {
+                q.iter().find(|t| {
+                    t.prompt_tokens == prefix
+                        && media_spans_equal_within(&t.media_spans, media_spans, eff)
+                })
+            })
             .map(|t| t.prompt_tokens.len())
     }
 
     pub(crate) fn take_import_for_prefix(
         &self,
         prompt_tokens: &[u32],
+        media_spans: &[MediaSpan],
         max_tokens: usize,
     ) -> Option<PdHandoffToken> {
         let eff = max_tokens.min(prompt_tokens.len());
@@ -436,14 +477,15 @@ impl PdController {
         if guard.pending_imports.is_empty() {
             return None;
         }
-        let digest = prefix_hash(&prompt_tokens[..eff]);
+        let prefix = &prompt_tokens[..eff];
+        let digest = PrefixHasher::digest_of_with_media(prefix, media_spans);
         let mut remove_key = false;
         let mut found = None;
         if let Some(queue) = guard.pending_imports.get_mut(&digest) {
-            if let Some(pos) = queue
-                .iter()
-                .position(|t| t.prompt_tokens == prompt_tokens[..eff])
-            {
+            if let Some(pos) = queue.iter().position(|t| {
+                t.prompt_tokens == prefix
+                    && media_spans_equal_within(&t.media_spans, media_spans, eff)
+            }) {
                 found = queue.remove(pos);
             }
             remove_key = queue.is_empty();
@@ -452,6 +494,22 @@ impl PdController {
             guard.pending_imports.remove(&digest);
         }
         found
+    }
+}
+
+fn media_spans_equal_within(a: &[MediaSpan], b: &[MediaSpan], prefix_len: usize) -> bool {
+    let mut ai = a
+        .iter()
+        .filter(|s| s.start_pos < prefix_len && s.end_pos() <= prefix_len);
+    let mut bi = b
+        .iter()
+        .filter(|s| s.start_pos < prefix_len && s.end_pos() <= prefix_len);
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) if x == y => {}
+            (None, None) => return true,
+            _ => return false,
+        }
     }
 }
 
@@ -635,6 +693,7 @@ pub(crate) enum RankInboundConn {
 pub(crate) struct PdImportSyncParams<'a> {
     pub(crate) manifest: &'a PdRankManifest,
     pub(crate) prompt_tokens: &'a [u32],
+    pub(crate) media_spans: &'a [MediaSpan],
     pub(crate) capacity_tokens: usize,
     pub(crate) stream: Option<makos_pool::StreamId>,
     pub(crate) timeout: Duration,
@@ -885,11 +944,12 @@ impl PdRankRuntime {
         params: PdImportSyncParams<'_>,
     ) -> Result<makos_pool::HydrateResult, Diagnostic> {
         let deadline = Instant::now() + params.timeout;
-        let mut job = begin_pd_import(
+        let mut job = begin_pd_import_with_media(
             pool,
             session.cache_mut(),
             params.manifest,
             params.prompt_tokens,
+            params.media_spans,
             params.capacity_tokens,
             params.stream,
         )
@@ -1181,12 +1241,16 @@ mod tests {
         assert_eq!(ext1, vec![11, 22, 33, 44, 55, 101]);
         assert_eq!(ext2, vec![11, 22, 33, 44, 55, 202]);
 
-        assert_eq!(ctrl.peek_import_for_prefix(&ext1, 5), Some(5));
-        let t1 = ctrl.take_import_for_prefix(&ext1, 5).expect("first FIFO");
+        assert_eq!(ctrl.peek_import_for_prefix(&ext1, &[], 5), Some(5));
+        let t1 = ctrl
+            .take_import_for_prefix(&ext1, &[], 5)
+            .expect("first FIFO");
         assert_eq!(t1.first_token().token_id, 101);
-        assert_eq!(ctrl.peek_import_for_prefix(&ext2, 5), Some(5));
-        let t2 = ctrl.take_import_for_prefix(&ext2, 5).expect("second FIFO");
+        assert_eq!(ctrl.peek_import_for_prefix(&ext2, &[], 5), Some(5));
+        let t2 = ctrl
+            .take_import_for_prefix(&ext2, &[], 5)
+            .expect("second FIFO");
         assert_eq!(t2.first_token().token_id, 202);
-        assert_eq!(ctrl.peek_import_for_prefix(&ext2, 5), None);
+        assert_eq!(ctrl.peek_import_for_prefix(&ext2, &[], 5), None);
     }
 }

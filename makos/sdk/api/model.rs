@@ -780,6 +780,8 @@ pub mod model {
         pub max_context_tokens: usize,
         pub tool_parser_hint: Option<String>,
         pub requires_turn_boundaries: bool,
+        pub max_speculative_tokens: usize,
+        pub supported_modalities: Vec<MediaModality>,
     }
     impl Capabilities {
         /// Validates a [`QueuedRequest`] against advertised engine capabilities.
@@ -791,6 +793,19 @@ pub mod model {
     pub struct ChatMessage {
         pub role: ChatRole,
         pub content: String,
+    }
+
+    /// Model-agnostic multimodal payload span aligned to placeholder token positions.
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub struct MediaSpan {
+        pub start_pos: usize,
+        pub token_len: usize,
+        pub modality: MediaModality,
+        pub content_sha256: [u8; 32],
+    }
+    impl MediaSpan {
+        /// Returns the exclusive end token position covered by this span.
+        pub const fn end_pos(&self) -> usize;
     }
 
     /// Per-request token sampling parameters.
@@ -811,6 +826,13 @@ pub mod model {
         pub fn validate(&self) -> Result<(), RejectReason>;
     }
 
+    /// Outcome of verifying `K` speculative draft tokens against `K + 1` target logits rows.
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct SpeculativeVerifyResult {
+        pub accepted_drafts: usize,
+        pub bonus_token: u32,
+    }
+
     /// Host-side batch metadata handed to [`ModelPackage::plan_step`] before GPU enqueue.
     // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct StepBatch {
@@ -821,6 +843,8 @@ pub mod model {
         pub query_lens: Vec<u32>,
         pub page_tables: BTreeMap<String, Vec<u32>>,
         pub slot_ids: BTreeMap<String, Vec<u32>>,
+        pub seq_media_spans: Vec<Vec<MediaSpan>>,
+        pub seq_custom_inputs: Vec<Arc<BTreeMap<String, Vec<u8>>>>,
     }
 
     /// Program selection returned by [`ModelPackage::plan_step`].
@@ -900,18 +924,32 @@ pub mod model {
         Custom(String),
     }
 
+    /// Multimodal content kind tagged onto a contiguous span of placeholder tokens.
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub enum MediaModality {
+        Image,
+        Video,
+        Audio,
+        Custom(u16),
+    }
+
     /// Semantic output buffer role projected by the model-agnostic serving/CLI driver.
     // traits: Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
     pub enum OutputRole {
         Logits,
         SampledTokens,
         Logprobs,
+        DraftTokens,
+        DraftLogits,
         Custom(String),
     }
 
     /// Packs per-sequence page tables into a contiguous `[seqs, max_pages_per_seq]` buffer,
     /// zero-padding shorter tables and truncating tables exceeding `max_pages_per_seq`.
     pub fn pack_page_tables(tables: &[&[u32]], max_pages_per_seq: usize) -> Vec<u32>;
+
+    /// Exact-distribution speculative rejection and residual sampler (Leviathan / Chen).
+    pub fn verify_speculative_tokens(draft_tokens: &[u32], target_logits_rows: &[&[f32]], draft_logits_rows: Option<&[&[f32]]>, params: &SamplingParams, base_step_nonce: u64) -> Result<SpeculativeVerifyResult, Diagnostic>;
 
     // --- Typed IDs, Constants & Errors ---
 

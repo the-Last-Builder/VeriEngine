@@ -76,6 +76,8 @@ impl ModelPackage for StubPackage {
             supports_logit_mask: false,
             tool_parser_hint: None,
             requires_turn_boundaries: false,
+            max_speculative_tokens: 0,
+            supported_modalities: Vec::new(),
         }
     }
 

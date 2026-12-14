@@ -24,6 +24,7 @@
 //! simulation (`makos_testing::sim`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -169,7 +170,8 @@ enum SeqPhase {
         cursor: usize,
     },
     Generating {
-        next_input_token: [u32; 1],
+        pending_accepted: Vec<u32>,
+        draft_tokens: Vec<u32>,
         next_pos: usize,
     },
 }
@@ -187,10 +189,12 @@ struct ActiveSeq<L> {
 struct ScheduledPlan {
     id: RequestId,
     start_pos: usize,
-    chunk_len: usize,
+    chunk_tokens: Vec<u32>,
+    draft_k: usize,
     produces_output: bool,
     next_cursor: usize,
     is_generating: bool,
+    speculative_savepoint: bool,
 }
 
 /// Editable starter scheduler implementing chunked prompt ingestion, generating-first batching,
@@ -323,15 +327,27 @@ impl<B: ExecutionBackend> StarterScheduler<B> {
             let try_hydrate = can_probe && {
                 let probe = match initial_probe.take() {
                     Some(p) if attempt == 0 => p,
-                    _ => self.backend.probe_prefix(&req.prompt_tokens, max_hydrate),
+                    _ => {
+                        self.backend
+                            .probe_prefix(&req.prompt_tokens, &req.media_spans, max_hydrate)
+                    }
                 };
                 self.should_hydrate(&probe)
             };
             let res = if try_hydrate {
-                self.backend
-                    .hydrate_prefix(&req.prompt_tokens, max_hydrate, total_tokens)
+                self.backend.hydrate_prefix(
+                    &req.prompt_tokens,
+                    &req.media_spans,
+                    max_hydrate,
+                    total_tokens,
+                )
             } else {
-                self.backend.lease_cold(total_tokens).map(|l| (l, 0))
+                self.backend.lease_cold(total_tokens).map(|mut l| {
+                    if !req.media_spans.is_empty() {
+                        l.set_media_spans(&req.media_spans);
+                    }
+                    (l, 0)
+                })
             };
             match res {
                 Ok(pair) => return Ok(pair),
@@ -442,14 +458,24 @@ impl<B: ExecutionBackend> StarterScheduler<B> {
                             })?;
                     }
                     return match self.backend.lease_cold(total_tokens) {
-                        Ok(lease) => Ok((lease, 0)),
+                        Ok(mut lease) => {
+                            if !req.media_spans.is_empty() {
+                                lease.set_media_spans(&req.media_spans);
+                            }
+                            Ok((lease, 0))
+                        }
                         Err(_) => Err(err),
                     };
                 }
                 Err(err) => return Err(err),
             }
         }
-        self.backend.lease_cold(total_tokens).map(|l| (l, 0))
+        self.backend.lease_cold(total_tokens).map(|mut l| {
+            if !req.media_spans.is_empty() {
+                l.set_media_spans(&req.media_spans);
+            }
+            (l, 0)
+        })
     }
 
     fn admit_waiting(&mut self, ledger: &mut RequestLedger) -> Result<(), FatalEngineError> {
@@ -476,7 +502,10 @@ impl<B: ExecutionBackend> StarterScheduler<B> {
                     && info.is_cache_eligible(&e.req.tenant_id)
                 {
                     let max_h = e.req.prompt_tokens.len().saturating_sub(1);
-                    (max_h > 0).then(|| self.backend.probe_prefix(&e.req.prompt_tokens, max_h))
+                    (max_h > 0).then(|| {
+                        self.backend
+                            .probe_prefix(&e.req.prompt_tokens, &e.req.media_spans, max_h)
+                    })
                 } else {
                     None
                 };
@@ -688,17 +717,63 @@ impl<B: ExecutionBackend> StarterScheduler<B> {
                     break;
                 }
                 if let Some(seq) = self.active.get(&id)
-                    && let SeqPhase::Generating { next_pos, .. } = seq.phase
+                    && let SeqPhase::Generating {
+                        ref pending_accepted,
+                        ref draft_tokens,
+                        next_pos,
+                    } = seq.phase
                 {
+                    if pending_accepted.is_empty() {
+                        continue;
+                    }
+                    if pending_accepted.len() > *rem {
+                        let take = *rem;
+                        out.push(ScheduledPlan {
+                            id,
+                            start_pos: next_pos,
+                            chunk_tokens: pending_accepted[..take].to_vec(),
+                            draft_k: 0,
+                            produces_output: false,
+                            next_cursor: next_pos + take,
+                            is_generating: true,
+                            speculative_savepoint: false,
+                        });
+                        *rem = 0;
+                        continue;
+                    }
+                    let max_rem_out = seq.req.max_tokens.saturating_sub(seq.generated);
+                    let cap_room = if seq.lease.is_unpaged() {
+                        usize::MAX
+                    } else {
+                        seq.lease
+                            .capacity_tokens()
+                            .saturating_sub(next_pos.saturating_add(pending_accepted.len()))
+                    };
+                    let draft_k = if self.backend.is_pd_export_active(id) {
+                        0
+                    } else {
+                        draft_tokens
+                            .len()
+                            .min(info.capabilities.max_speculative_tokens)
+                            .min(rem.saturating_sub(pending_accepted.len()))
+                            .min(max_rem_out.saturating_sub(1))
+                            .min(cap_room)
+                    };
+                    let mut chunk = Vec::with_capacity(pending_accepted.len() + draft_k);
+                    chunk.extend_from_slice(pending_accepted);
+                    chunk.extend_from_slice(&draft_tokens[..draft_k]);
+                    let chunk_len = chunk.len();
                     out.push(ScheduledPlan {
                         id,
                         start_pos: next_pos,
-                        chunk_len: 1,
+                        chunk_tokens: chunk,
+                        draft_k,
                         produces_output: true,
-                        next_cursor: next_pos + 1,
+                        next_cursor: next_pos + chunk_len,
                         is_generating: true,
+                        speculative_savepoint: false,
                     });
-                    *rem -= 1;
+                    *rem = rem.saturating_sub(chunk_len);
                 }
             }
         };
@@ -727,10 +802,12 @@ impl<B: ExecutionBackend> StarterScheduler<B> {
                         out.push(ScheduledPlan {
                             id,
                             start_pos: cursor,
-                            chunk_len: take,
+                            chunk_tokens: seq.req.prompt_tokens[cursor..end].to_vec(),
+                            draft_k: 0,
                             produces_output: end == prompt_len,
                             next_cursor: end,
                             is_generating: false,
+                            speculative_savepoint: false,
                         });
                         *rem -= take;
                     }
@@ -840,10 +917,37 @@ impl<B: ExecutionBackend> Scheduler for StarterScheduler<B> {
             return Ok(());
         }
 
-        let plan = self.plan_batch();
+        let mut plan = self.plan_batch();
         if plan.is_empty() {
             self.refresh_metrics();
             return Ok(());
+        }
+
+        let has_per_seq = self.backend.info().has_per_seq;
+        if has_per_seq {
+            for p in &mut plan {
+                if p.draft_k == 0 {
+                    continue;
+                }
+                let Some(seq) = self.active.get_mut(&p.id) else {
+                    continue;
+                };
+                match self.backend.begin_speculative_step(&mut seq.lease) {
+                    Ok(()) => p.speculative_savepoint = true,
+                    Err(PoolError::Denied(_)) => {
+                        let base_len = p.chunk_tokens.len().saturating_sub(p.draft_k);
+                        p.chunk_tokens.truncate(base_len);
+                        p.draft_k = 0;
+                        p.next_cursor = p.start_pos + base_len;
+                    }
+                    Err(err) => {
+                        return Err(FatalEngineError::new(
+                            ErrorCategory::CudaDriver,
+                            format!("begin_speculative_step failed for {}: {err}", p.id),
+                        ));
+                    }
+                }
+            }
         }
 
         let exec_out = {
@@ -855,112 +959,183 @@ impl<B: ExecutionBackend> Scheduler for StarterScheduler<B> {
                         format!("scheduled sequence {} missing from active map", p.id),
                     ));
                 };
-                let chunk_tokens: &[u32] = match &seq.phase {
-                    SeqPhase::Generating {
-                        next_input_token, ..
-                    } => &next_input_token[..],
-                    SeqPhase::Ingesting { cursor } => {
-                        &seq.req.prompt_tokens[*cursor..*cursor + p.chunk_len]
-                    }
-                };
+                let draft_start = p.chunk_tokens.len().saturating_sub(p.draft_k);
                 items.push(StepItem {
                     id: p.id,
                     lease: &seq.lease,
-                    chunk_tokens,
+                    chunk_tokens: &p.chunk_tokens,
                     start_pos: p.start_pos,
                     produces_output: p.produces_output,
                     sampling: seq.req.sampling,
                     generated_so_far: seq.generated,
+                    draft_tokens: &p.chunk_tokens[draft_start..],
+                    media_spans: &seq.req.media_spans,
+                    custom_inputs: &seq.req.custom_inputs,
                 });
             }
             self.backend.execute_step(&items)?
         };
 
-        if exec_out.sampled_tokens.len() != plan.len() {
+        if exec_out.emitted_tokens.len() != plan.len()
+            || exec_out.accepted_chunk_lens.len() != plan.len()
+            || exec_out.next_draft_tokens.len() != plan.len()
+        {
             return Err(FatalEngineError::new(
                 ErrorCategory::CudaDriver,
                 format!(
-                    "execute_step returned {} outputs for {} scheduled items",
-                    exec_out.sampled_tokens.len(),
+                    "execute_step output counts ({}/{}/{}) mismatch scheduled items ({})",
+                    exec_out.emitted_tokens.len(),
+                    exec_out.accepted_chunk_lens.len(),
+                    exec_out.next_draft_tokens.len(),
                     plan.len()
                 ),
             ));
         }
 
-        // 5. Advance leases, seal newly completed pages, emit tokens, and handle completion.
-        let has_per_seq = self.backend.info().has_per_seq;
+        // 5. Advance leases (or rollback hybrid PerSeq savepoints), seal pages, emit tokens.
         let primary_tpp = self.backend.info().primary_tpp.unwrap_or(0);
         let eos_ids = self.backend.info().eos_token_ids.clone();
         let min_prefix = self.params.min_prefix_cache_tokens;
         let mut per_seq_ckpt_ids = Vec::new();
         let mut finished_ids = Vec::new();
 
-        for (p, sampled_opt) in plan.into_iter().zip(exec_out.sampled_tokens) {
+        for (((p, emitted), accepted_len), next_drafts) in plan
+            .into_iter()
+            .zip(exec_out.emitted_tokens)
+            .zip(exec_out.accepted_chunk_lens)
+            .zip(exec_out.next_draft_tokens)
+        {
             let Some(seq) = self.active.get_mut(&p.id) else {
                 continue;
             };
-            let adv = match &seq.phase {
-                SeqPhase::Generating {
-                    next_input_token, ..
-                } => seq.lease.advance_filled_tokens(&next_input_token[..]),
-                SeqPhase::Ingesting { cursor } => seq
-                    .lease
-                    .advance_filled_tokens(&seq.req.prompt_tokens[*cursor..*cursor + p.chunk_len]),
-            };
-            adv.map_err(|err| {
-                FatalEngineError::new(
-                    ErrorCategory::CudaDriver,
-                    format!("advance_filled_tokens failed for {}: {err}", p.id),
-                )
-            })?;
-            seq.filled_len = seq.filled_len.saturating_add(p.chunk_len);
-
-            if seq.cache_eligible && seq.req.prompt_tokens.len() >= min_prefix {
-                let _ = self.backend.seal_full_pages(&mut seq.lease)?;
-                let crossed_generated_page = p.is_generating
-                    && primary_tpp > 0
-                    && seq.filled_len.is_multiple_of(primary_tpp);
-                if has_per_seq
-                    && (seq.per_seq_snapshot_targets.remove(&seq.filled_len)
-                        || crossed_generated_page)
-                {
-                    per_seq_ckpt_ids.push(p.id);
-                }
+            let chunk_len = p.chunk_tokens.len();
+            let base_len = chunk_len.saturating_sub(p.draft_k);
+            if p.draft_k > 0 {
+                let accepted_drafts = accepted_len.saturating_sub(base_len);
+                self.metrics.spec_drafted_tokens = self
+                    .metrics
+                    .spec_drafted_tokens
+                    .saturating_add(u64::try_from(p.draft_k).unwrap_or(u64::MAX));
+                self.metrics.spec_accepted_tokens = self
+                    .metrics
+                    .spec_accepted_tokens
+                    .saturating_add(u64::try_from(accepted_drafts).unwrap_or(u64::MAX));
             }
-
             if !p.produces_output {
-                if !p.is_generating {
-                    seq.phase = SeqPhase::Ingesting {
-                        cursor: p.next_cursor,
-                    };
+                seq.lease
+                    .advance_filled_tokens(&p.chunk_tokens)
+                    .map_err(|err| {
+                        FatalEngineError::new(
+                            ErrorCategory::CudaDriver,
+                            format!("advance_filled_tokens failed for {}: {err}", p.id),
+                        )
+                    })?;
+                seq.filled_len = seq.filled_len.saturating_add(chunk_len);
+                if seq.cache_eligible && seq.req.prompt_tokens.len() >= min_prefix {
+                    let _ = self.backend.seal_full_pages(&mut seq.lease)?;
+                    if has_per_seq && seq.per_seq_snapshot_targets.remove(&seq.filled_len) {
+                        per_seq_ckpt_ids.push(p.id);
+                    }
+                }
+                match &mut seq.phase {
+                    SeqPhase::Ingesting { cursor } => *cursor = p.next_cursor,
+                    SeqPhase::Generating {
+                        pending_accepted,
+                        next_pos,
+                        ..
+                    } => {
+                        pending_accepted.drain(..chunk_len.min(pending_accepted.len()));
+                        *next_pos = p.next_cursor;
+                    }
                 }
                 continue;
             }
-
-            let Some(tok_out) = sampled_opt else {
+            if emitted.is_empty() {
                 return Err(FatalEngineError::new(
                     ErrorCategory::CudaDriver,
-                    format!("execute_step omitted sampled token for {}", p.id),
+                    format!("execute_step omitted emitted tokens for {}", p.id),
                 ));
-            };
-            ledger.emit_token(p.id, tok_out).map_err(fatal_ledger)?;
-            seq.generated = seq.generated.saturating_add(1);
+            }
+            if !p.is_generating && !seq.req.custom_inputs.is_empty() {
+                seq.req.custom_inputs = Arc::default();
+            }
 
-            if eos_ids.contains(&tok_out.token_id) {
-                ledger
-                    .finish(p.id, FinishReason::Stop)
-                    .map_err(fatal_ledger)?;
+            let mut finish_reason: Option<FinishReason> = None;
+            let mut last_emitted_id = emitted[0].token_id;
+            for tok_out in emitted {
+                ledger.emit_token(p.id, tok_out).map_err(fatal_ledger)?;
+                seq.generated = seq.generated.saturating_add(1);
+                last_emitted_id = tok_out.token_id;
+                if eos_ids.contains(&tok_out.token_id) {
+                    finish_reason = Some(FinishReason::Stop);
+                    break;
+                }
+                if seq.generated >= seq.req.max_tokens {
+                    finish_reason = Some(FinishReason::Length);
+                    break;
+                }
+            }
+
+            let all_accepted = accepted_len == chunk_len;
+            if let Some(reason) = finish_reason {
+                if p.speculative_savepoint {
+                    if all_accepted {
+                        self.backend.commit_speculative_step(&mut seq.lease)?;
+                        let _ = seq.lease.advance_filled_tokens(&p.chunk_tokens);
+                        seq.filled_len = seq.filled_len.saturating_add(chunk_len);
+                    } else {
+                        self.backend.rollback_speculative_step(&mut seq.lease)?;
+                    }
+                } else {
+                    let _ = seq
+                        .lease
+                        .advance_filled_tokens(&p.chunk_tokens[..accepted_len]);
+                    seq.filled_len = seq.filled_len.saturating_add(accepted_len);
+                }
+                ledger.finish(p.id, reason).map_err(fatal_ledger)?;
                 self.metrics.finished_total = self.metrics.finished_total.saturating_add(1);
                 finished_ids.push(p.id);
-            } else if seq.generated >= seq.req.max_tokens {
-                ledger
-                    .finish(p.id, FinishReason::Length)
-                    .map_err(fatal_ledger)?;
-                self.metrics.finished_total = self.metrics.finished_total.saturating_add(1);
-                finished_ids.push(p.id);
-            } else {
+                continue;
+            }
+
+            if p.speculative_savepoint && !all_accepted {
+                self.backend.rollback_speculative_step(&mut seq.lease)?;
+                let mut next_pending = Vec::with_capacity(accepted_len + 1);
+                next_pending.extend_from_slice(&p.chunk_tokens[..accepted_len]);
+                next_pending.push(last_emitted_id);
                 seq.phase = SeqPhase::Generating {
-                    next_input_token: [tok_out.token_id],
+                    pending_accepted: next_pending,
+                    draft_tokens: next_drafts,
+                    next_pos: seq.filled_len,
+                };
+            } else {
+                if p.speculative_savepoint {
+                    self.backend.commit_speculative_step(&mut seq.lease)?;
+                }
+                seq.lease
+                    .advance_filled_tokens(&p.chunk_tokens[..accepted_len])
+                    .map_err(|err| {
+                        FatalEngineError::new(
+                            ErrorCategory::CudaDriver,
+                            format!("advance_filled_tokens failed for {}: {err}", p.id),
+                        )
+                    })?;
+                seq.filled_len = seq.filled_len.saturating_add(accepted_len);
+                if seq.cache_eligible && seq.req.prompt_tokens.len() >= min_prefix {
+                    let _ = self.backend.seal_full_pages(&mut seq.lease)?;
+                    let aligned_generated_page = p.is_generating
+                        && primary_tpp > 0
+                        && seq.filled_len.is_multiple_of(primary_tpp);
+                    if has_per_seq
+                        && (seq.per_seq_snapshot_targets.remove(&seq.filled_len)
+                            || aligned_generated_page)
+                    {
+                        per_seq_ckpt_ids.push(p.id);
+                    }
+                }
+                seq.phase = SeqPhase::Generating {
+                    pending_accepted: vec![last_emitted_id],
+                    draft_tokens: next_drafts,
                     next_pos: seq.filled_len,
                 };
             }

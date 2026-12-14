@@ -14,13 +14,13 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use makos_contract::{
-    Capabilities, ErrorCategory, FatalEngineError, FinishReason, History, QueuedRequest,
-    RejectReason, RequestId, RequestLedger, Scheduler, SchedulerMetrics, SimConfig,
+    Capabilities, ErrorCategory, FatalEngineError, FinishReason, History, MediaModality,
+    QueuedRequest, RejectReason, RequestId, RequestLedger, Scheduler, SchedulerMetrics, SimConfig,
     SimScheduler as ContractSimScheduler, TokenOutput, spawn_scheduler,
 };
 use makos_serve::{
-    ChatTemplateConfig, ServeConfig, ServeEngine, ServeError, TextFrontend, build_router,
-    start_server_with_scheduler,
+    ChatTemplateConfig, MediaContentItem, MediaPreprocessor, PreprocessedMedia, ServeConfig,
+    ServeEngine, ServeError, TextFrontend, build_router, start_server_with_scheduler,
 };
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use tokenizers::Tokenizer;
@@ -412,6 +412,8 @@ fn default_caps() -> Capabilities {
         max_context_tokens: 1024,
         tool_parser_hint: Some("mistral".to_owned()),
         requires_turn_boundaries: false,
+        max_speculative_tokens: 0,
+        supported_modalities: Vec::new(),
     }
 }
 
@@ -845,6 +847,8 @@ async fn unsupported_capabilities_rejected_upfront_http_400() {
         max_context_tokens: 64,
         tool_parser_hint: None,
         requires_turn_boundaries: false,
+        max_speculative_tokens: 0,
+        supported_modalities: Vec::new(),
     };
     let recorded = Arc::new(Mutex::new(Vec::<QueuedRequest>::new()));
     let scheduler =
@@ -1204,6 +1208,8 @@ async fn contract_sim_scheduler_end_to_end_chat_and_completions() {
             max_context_tokens: 256,
             tool_parser_hint: None,
             requires_turn_boundaries: false,
+            max_speculative_tokens: 0,
+            supported_modalities: Vec::new(),
         },
         max_active_batch: 4,
         max_queue_depth: 16,
@@ -1727,4 +1733,270 @@ async fn tool_parser_special_token_markers_preserved_without_reasoning_parser() 
         "lookup"
     );
     engine.shutdown().await;
+}
+
+struct StubImagePreprocessor;
+
+impl MediaPreprocessor for StubImagePreprocessor {
+    fn preprocess(&self, item: &MediaContentItem) -> Result<PreprocessedMedia, ServeError> {
+        match item {
+            MediaContentItem::ImageUrl { url, .. } => {
+                let tag: u8 = if url.ends_with("img_a.png") {
+                    0xAA
+                } else if url.ends_with("img_b.png") {
+                    0xBB
+                } else {
+                    0xCC
+                };
+                let mut custom = BTreeMap::new();
+                custom.insert("vision_pixels".to_owned(), vec![tag, tag.wrapping_add(1)]);
+                Ok(PreprocessedMedia {
+                    placeholder_tokens: vec![250, 251, 252],
+                    modality: MediaModality::Image,
+                    content_sha256: [tag; 32],
+                    custom_inputs: custom,
+                })
+            }
+            _ => Err(ServeError::bad_request(
+                Some("messages"),
+                "unsupported_multimodal_content",
+                "only image_url is supported by StubImagePreprocessor",
+            )),
+        }
+    }
+}
+
+#[tokio::test]
+async fn multimodal_chat_end_to_end_media_spans_custom_inputs_collision_safety_and_boundaries() {
+    let base_tok = build_test_tokenizer();
+    let eos_id = base_tok.token_to_id(EOS_TOKEN).expect("eos id");
+    let tok_json = base_tok.to_string(false).expect("serialize tokenizer");
+
+    // 1. Preprocessor configured, but engine capabilities do NOT advertise Image -> HTTP 400.
+    let mm_frontend = Arc::new(
+        TextFrontend::from_tokenizer_json(
+            &tok_json,
+            ChatTemplateConfig {
+                template: Some(TEST_CHAT_TEMPLATE.to_owned()),
+                eos_token: Some(EOS_TOKEN.to_owned()),
+                eos_token_ids: vec![eos_id],
+                ..ChatTemplateConfig::default()
+            },
+        )
+        .expect("frontend builds")
+        .with_media_preprocessor(Arc::new(StubImagePreprocessor)),
+    );
+    assert!(mm_frontend.has_media_preprocessor());
+
+    let text_only_engine = ServeEngine::new(
+        spawn_scheduler(SimScheduler::new(
+            default_caps(),
+            SimBehavior::Scripted(vec![eos_id]),
+        )),
+        Arc::clone(&mm_frontend),
+        ServeConfig::new("text-only-model"),
+    )
+    .expect("engine starts");
+    let router_reject = build_router(text_only_engine.clone());
+    let (status, body) = send_json_request(
+        &router_reject,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "text-only-model",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "https://example.test/img_a.png"}}
+                ]
+            }],
+            "max_tokens": 8,
+            "stream": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body.contains("unsupported_multimodal_content"),
+        "body: {body}"
+    );
+    text_only_engine.shutdown().await;
+
+    // 2. Engine advertises Image + requires_turn_boundaries -> verify multi-turn multimodal
+    //    MediaSpans, concatenated custom_inputs, sentinel collision avoidance, and History::Boundary.
+    let mut mm_caps = default_caps();
+    mm_caps.requires_turn_boundaries = true;
+    mm_caps.supported_modalities = vec![MediaModality::Image];
+    let recorded = Arc::new(Mutex::new(Vec::<QueuedRequest>::new()));
+    let mut script = mm_frontend.encode("ok", false).expect("encode ok");
+    script.push(eos_id);
+    let scheduler = SimScheduler::new(mm_caps, SimBehavior::Scripted(script))
+        .with_recorded(Arc::clone(&recorded));
+    let engine = ServeEngine::new(
+        spawn_scheduler(scheduler),
+        Arc::clone(&mm_frontend),
+        ServeConfig::new("mm-model"),
+    )
+    .expect("engine starts");
+    let router = build_router(engine.clone());
+
+    let (status, body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "mm-model",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "literal <<__MAKOS_MEDIA_0_0__>> "},
+                        {"type": "image_url", "image_url": {"url": "https://example.test/img_a.png"}}
+                    ]
+                },
+                {"role": "assistant", "content": "seen first"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "compare with "},
+                        {"type": "image_url", "image_url": {"url": "https://example.test/img_b.png"}}
+                    ]
+                }
+            ],
+            "max_tokens": 16,
+            "stream": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    {
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let req = &reqs[0];
+        assert_eq!(req.media_spans.len(), 2);
+        assert_eq!(req.media_spans[0].modality, MediaModality::Image);
+        assert_eq!(req.media_spans[0].content_sha256, [0xAA; 32]);
+        assert_eq!(req.media_spans[0].token_len, 3);
+        assert_eq!(
+            &req.prompt_tokens[req.media_spans[0].start_pos..req.media_spans[0].end_pos()],
+            &[250, 251, 252]
+        );
+        assert_eq!(req.media_spans[1].content_sha256, [0xBB; 32]);
+        assert!(req.media_spans[1].start_pos >= req.media_spans[0].end_pos());
+        assert_eq!(
+            &req.prompt_tokens[req.media_spans[1].start_pos..req.media_spans[1].end_pos()],
+            &[250, 251, 252]
+        );
+        assert_eq!(
+            req.custom_inputs.get("vision_pixels").map(Vec::as_slice),
+            Some(&[0xAA, 0xAB, 0xBB, 0xBC][..])
+        );
+        match &req.history {
+            History::Boundary { turn_end_tokens } => {
+                assert_eq!(turn_end_tokens.len(), 1);
+                assert!(turn_end_tokens[0] > req.media_spans[0].end_pos());
+                assert!(turn_end_tokens[0] < req.media_spans[1].start_pos);
+            }
+            other => {
+                panic!("expected History::Boundary for multimodal multi-turn chat, got {other:?}")
+            }
+        }
+    }
+    engine.shutdown().await;
+
+    // 3. Template duplicating a sentinel fails closed with HTTP 400 chat_template_error.
+    let dup_template = "{%- for m in messages -%}{{ m.content }}{{ m.content }}{%- endfor -%}";
+    let dup_frontend = Arc::new(
+        TextFrontend::from_tokenizer_json(
+            &tok_json,
+            ChatTemplateConfig {
+                template: Some(dup_template.to_owned()),
+                eos_token: Some(EOS_TOKEN.to_owned()),
+                eos_token_ids: vec![eos_id],
+                ..ChatTemplateConfig::default()
+            },
+        )
+        .expect("dup frontend")
+        .with_media_preprocessor(Arc::new(StubImagePreprocessor)),
+    );
+    let mut dup_caps = default_caps();
+    dup_caps.supported_modalities = vec![MediaModality::Image];
+    let dup_engine = ServeEngine::new(
+        spawn_scheduler(SimScheduler::new(
+            dup_caps.clone(),
+            SimBehavior::Scripted(vec![eos_id]),
+        )),
+        dup_frontend,
+        ServeConfig::new("dup-model"),
+    )
+    .expect("engine starts");
+    let dup_router = build_router(dup_engine.clone());
+    let (status, body) = send_json_request(
+        &dup_router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "dup-model",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.test/img_a.png"}}
+                ]
+            }],
+            "max_tokens": 8,
+            "stream": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(body.contains("chat_template_error"), "body: {body}");
+    dup_engine.shutdown().await;
+
+    // 4. Template silently omitting a multimodal placeholder fails closed with HTTP 400.
+    let drop_template = "{%- for m in messages -%}ignored{%- endfor -%}";
+    let drop_frontend = Arc::new(
+        TextFrontend::from_tokenizer_json(
+            &tok_json,
+            ChatTemplateConfig {
+                template: Some(drop_template.to_owned()),
+                eos_token: Some(EOS_TOKEN.to_owned()),
+                eos_token_ids: vec![eos_id],
+                ..ChatTemplateConfig::default()
+            },
+        )
+        .expect("drop frontend")
+        .with_media_preprocessor(Arc::new(StubImagePreprocessor)),
+    );
+    let drop_engine = ServeEngine::new(
+        spawn_scheduler(SimScheduler::new(
+            dup_caps,
+            SimBehavior::Scripted(vec![eos_id]),
+        )),
+        drop_frontend,
+        ServeConfig::new("drop-model"),
+    )
+    .expect("engine starts");
+    let drop_router = build_router(drop_engine.clone());
+    let (status, body) = send_json_request(
+        &drop_router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "drop-model",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.test/img_a.png"}}
+                ]
+            }],
+            "max_tokens": 8,
+            "stream": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(body.contains("chat_template_error"), "body: {body}");
+    drop_engine.shutdown().await;
 }

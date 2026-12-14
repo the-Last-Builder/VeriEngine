@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use makos::app::{run_weightless_with_package, try_parse_cli_from};
-use makos::model::{ModelPackage, StepBatch, StepInputs};
+use makos::model::{
+    MediaModality, MediaSpan, ModelPackage, SamplingParams, SpeculativeVerifyResult, StepBatch,
+    StepInputs, verify_speculative_tokens,
+};
 use makos::policy::{PoolError, StateSpec};
 use makos::step::{CallId, StateKind, StepGraph, verify, verify_swap_graph_compatible};
 use makos_model_package_template::{
@@ -63,6 +66,8 @@ fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
             pack_page_tables(&[lease_a.page_table()], cfg.max_pages_per_seq() as usize),
         )]),
         slot_ids: BTreeMap::from([(REC_STATE_NAME.to_owned(), vec![lease_a.slot_id().unwrap()])]),
+        seq_media_spans: Vec::new(),
+        seq_custom_inputs: Vec::new(),
     };
     let mut staged = StepInputs::default();
     let dispatch = pkg.plan_step(&batch_prompt, &mut staged);
@@ -97,6 +102,8 @@ fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
             pack_page_tables(&[lease.page_table()], cfg.max_pages_per_seq() as usize),
         )]),
         slot_ids: BTreeMap::from([(REC_STATE_NAME.to_owned(), vec![lease.slot_id().unwrap()])]),
+        seq_media_spans: Vec::new(),
+        seq_custom_inputs: Vec::new(),
     };
     let out_a = oracle.forward_step(&make_single(&lease_a, 7, 10));
     let out_b = oracle.forward_step(&make_single(&lease_b, 7, 10));
@@ -389,4 +396,24 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
         .with_group("ep", 1, 2)
         .unwrap();
     assert_eq!(ranks.groups().len(), 2);
+
+    // Verify speculative rejection/residual sampler and MediaSpan public model SDK exports.
+    let target_rows: [&[f32]; 3] = [&[0.0, 5.0, 0.0], &[0.0, 0.0, 5.0], &[5.0, 0.0, 0.0]];
+    let verified_spec: SpeculativeVerifyResult =
+        verify_speculative_tokens(&[1, 2], &target_rows, None, &SamplingParams::greedy(), 0)
+            .expect("greedy speculative verification");
+    assert_eq!(
+        verified_spec,
+        SpeculativeVerifyResult {
+            accepted_drafts: 2,
+            bonus_token: 0,
+        }
+    );
+    let span = MediaSpan {
+        start_pos: 2,
+        token_len: 4,
+        modality: MediaModality::Image,
+        content_sha256: [0x11; 32],
+    };
+    assert_eq!(span.end_pos(), 6);
 }

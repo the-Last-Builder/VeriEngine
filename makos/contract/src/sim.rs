@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use makos_pool::MediaSpan;
 use makos_step::ErrorCategory;
 
 use crate::ledger::RequestLedger;
@@ -34,6 +35,8 @@ impl Default for SimConfig {
                 max_context_tokens: 4096,
                 tool_parser_hint: None,
                 requires_turn_boundaries: false,
+                max_speculative_tokens: 0,
+                supported_modalities: Vec::new(),
             },
             max_active_batch: 4,
             max_queue_depth: 64,
@@ -85,11 +88,29 @@ impl SimScheduler {
     }
 }
 
-fn hash_prompt(tokens: &[u32]) -> u64 {
+fn hash_prompt(tokens: &[u32], media_spans: &[MediaSpan]) -> u64 {
     let mut acc = 0xcbf2_9ce4_8422_2325u64;
     for &t in tokens {
         acc ^= u64::from(t);
         acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for span in media_spans {
+        acc ^= u64::try_from(span.start_pos).unwrap_or(u64::MAX);
+        acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+        acc ^= u64::try_from(span.token_len).unwrap_or(u64::MAX);
+        acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+        let mod_code: u64 = match span.modality {
+            makos_pool::MediaModality::Image => 1,
+            makos_pool::MediaModality::Video => 2,
+            makos_pool::MediaModality::Audio => 3,
+            makos_pool::MediaModality::Custom(tag) => 0x1_0000 | u64::from(tag),
+        };
+        acc ^= mod_code;
+        acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+        for &b in &span.content_sha256 {
+            acc ^= u64::from(b);
+            acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+        }
     }
     acc
 }
@@ -135,7 +156,7 @@ impl Scheduler for SimScheduler {
                 break;
             };
             let id = req.id;
-            let digest = hash_prompt(&req.prompt_tokens);
+            let digest = hash_prompt(&req.prompt_tokens, &req.media_spans);
             ledger.admit(id)?;
             self.active.insert(
                 id,
@@ -162,7 +183,7 @@ impl Scheduler for SimScheduler {
             }
             if self.active.len() < self.config.max_active_batch {
                 let id = req.id;
-                let digest = hash_prompt(&req.prompt_tokens);
+                let digest = hash_prompt(&req.prompt_tokens, &req.media_spans);
                 ledger.admit(id)?;
                 self.active.insert(
                     id,
