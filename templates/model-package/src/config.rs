@@ -117,6 +117,7 @@ impl ToyModelConfig {
             requires_turn_boundaries: true,
             max_speculative_tokens: 0,
             supported_modalities: Vec::new(),
+            batch_invariant: false,
         }
     }
 }

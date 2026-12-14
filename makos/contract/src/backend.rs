@@ -355,6 +355,20 @@ pub trait ExecutionBackend {
         let _ = req_id;
         false
     }
+
+    /// Returns `true` while the backend is draining active requests to zero before committing an
+    /// online weight refresh or graph hot-swap. Schedulers MUST pause admitting new waiting
+    /// requests while this returns `true` so in-flight requests drain without starvation.
+    fn is_draining(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when the backend has pending asynchronous maintenance work (for example an
+    /// in-flight off-thread prepare, a pending drain/commit, or an explicit status refresh) that
+    /// requires periodic `poll_cache()` progress even when no requests are active.
+    fn has_pending_backend_work(&self) -> bool {
+        self.is_draining()
+    }
 }
 
 /// Lifetime-free generic scheduler factory utilizing GATs to construct any `S<B: ExecutionBackend>`

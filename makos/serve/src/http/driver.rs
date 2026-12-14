@@ -21,6 +21,7 @@ pub(super) struct ResponseMeta {
     pub(super) created: u64,
     pub(super) prompt_len: usize,
     pub(super) include_usage: bool,
+    pub(super) system_fingerprint: String,
 }
 
 pub(super) struct StopConfig {

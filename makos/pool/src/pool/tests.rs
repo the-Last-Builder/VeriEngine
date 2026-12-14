@@ -1512,3 +1512,85 @@ fn media_span_end_to_end_pool_isolation_across_page_boundaries_and_per_seq() {
     let _ = evict_cold(&mut cache, PER_SEQ_ARENA, 8);
     cache.shutdown().unwrap();
 }
+
+#[test]
+fn set_weight_epoch_unlinks_all_tenants_and_invalidates_stale_prefix_hits() {
+    let specs = vec![
+        StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 256,
+            tokens_per_page: 4,
+        },
+        StateSpec::PerSeq {
+            name: "rec".to_owned(),
+            bytes_per_seq: 1024,
+        },
+    ];
+    let frame_size = recommended_frame_size(&specs).unwrap();
+    let per_seq_size = recommended_per_seq_frame_size(&specs).unwrap();
+    let ns = test_namespace(&specs, "weight-epoch");
+    let mut cache = open_cpu_cache(frame_size, 16, per_seq_size, 6);
+    let mut pool = Pool::new(PoolConfig::from_specs(&specs, 16, 6).unwrap(), ns).unwrap();
+    assert_eq!(pool.weight_epoch(), 0);
+
+    // Seed two full pages + PerSeq checkpoint in epoch 0, plus an extra block published under
+    // a non-default VeriCache tenant to verify multi-tenant eviction (`evict_for_tenant`).
+    let prompt: Vec<u32> = vec![10, 11, 12, 13, 14, 15, 16, 17, 18];
+    let (mut lease, _) = pool.lease(&mut cache, 12).unwrap();
+    lease.advance_filled_tokens(&prompt[..8]).unwrap();
+    assert_eq!(
+        pool.seal_full_pages(&mut cache, &mut lease, None).unwrap(),
+        2
+    );
+    let (ckpt, _) = pool.checkpoint(&mut cache, &mut lease, None).unwrap();
+    drop(ckpt);
+    pool.abort(&mut cache, lease, None).unwrap();
+    let _ = pool.poll(&mut cache).unwrap();
+
+    let extra_tenant = TenantId(42);
+    let extra_mut = cache
+        .alloc_mut_for_tenant(extra_tenant, PAGED_ARENA, TierKind::Dram)
+        .unwrap();
+    let extra_key = ObjectKey([0xDEu8; 32]);
+    let extra_pub = cache
+        .freeze_sync(extra_mut, extra_key, SealMode::InsertIfAbsent)
+        .unwrap();
+    drop(extra_pub);
+
+    assert_eq!(pool.probe_prefix(&cache, &prompt, 8).len(), 2);
+    assert!(pool.cached_tier_blocks(&cache, TierKind::Dram) >= 4);
+
+    // Non-monotonic epoch values must be rejected cleanly.
+    assert!(pool.set_weight_epoch(&mut cache, 0).is_err());
+    assert_eq!(pool.weight_epoch(), 0);
+
+    // Advancing epoch to 1 unlinks all tenants across PAGED_ARENA + PER_SEQ_ARENA and reclaims.
+    let unlinked = pool.set_weight_epoch(&mut cache, 1).unwrap();
+    assert!(unlinked >= 4);
+    assert_eq!(pool.weight_epoch(), 1);
+    assert!(pool.probe_prefix(&cache, &prompt, 8).is_empty());
+    assert_eq!(pool.cached_tier_blocks(&cache, TierKind::Dram), 0);
+    assert!(
+        !cache
+            .locate_for_tenant(extra_tenant, PAGED_ARENA, extra_key)
+            .has_live_on(TierKind::Dram)
+    );
+
+    // Re-sealing under epoch 1 works cleanly and hits only in epoch 1.
+    let (mut lease2, _) = pool.lease(&mut cache, 12).unwrap();
+    lease2.advance_filled_tokens(&prompt[..8]).unwrap();
+    assert_eq!(
+        pool.seal_full_pages(&mut cache, &mut lease2, None).unwrap(),
+        2
+    );
+    let (ckpt2, _) = pool.checkpoint(&mut cache, &mut lease2, None).unwrap();
+    // Leave `ckpt2` pinned during epoch 1 -> 2 bump: must succeed without error!
+    let unlinked_pinned = pool.set_weight_epoch(&mut cache, 2).unwrap();
+    assert!(unlinked_pinned >= 3);
+    assert_eq!(pool.weight_epoch(), 2);
+    assert!(pool.probe_prefix(&cache, &prompt, 8).is_empty());
+    drop(ckpt2);
+    pool.abort(&mut cache, lease2, None).unwrap();
+    let _ = pool.poll(&mut cache).unwrap();
+    cache.shutdown().unwrap();
+}

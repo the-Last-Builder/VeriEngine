@@ -166,6 +166,7 @@ impl TopologyModelConfig {
             requires_turn_boundaries: self.include_per_seq,
             max_speculative_tokens: 0,
             supported_modalities: Vec::new(),
+            batch_invariant: false,
         }
     }
 }

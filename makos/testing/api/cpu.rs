@@ -57,6 +57,15 @@ pub mod pool {
         pub fn config(&self) -> &PoolConfig;
         /// Content-addressed key namespace used when freezing and hydrating pages and slots.
         pub fn namespace(&self) -> &KeyNamespace;
+        /// Monotonic weight epoch scoping all content-addressed keys derived by this pool.
+        pub const fn weight_epoch(&self) -> u64;
+        /// Advances the pool's monotonic weight epoch to `new_epoch` (`new_epoch > current`),
+        /// unlinking all resident blocks across [`PAGED_ARENA`] and [`PER_SEQ_ARENA`] on every local
+        /// tier (`Gpu`, `Dram`, `Nvme`) for every tenant and reclaiming newly retired slots.
+        pub fn set_weight_epoch(&mut self, cache: &mut VeriCache, new_epoch: u64) -> Result<usize, PoolError>;
+        /// Total published and sealing cached blocks across [`PAGED_ARENA`] and [`PER_SEQ_ARENA`] on
+        /// `tier`.
+        pub fn cached_tier_blocks(&self, cache: &VeriCache, tier: TierKind) -> usize;
         /// Returns current capacity and free counts across [`PAGED_ARENA`] and [`PER_SEQ_ARENA`].
         pub fn stats(&self, cache: &VeriCache) -> PoolStats;
         /// Polls `cache` to retire in-flight writes/fences, drain RDMA P/D capability grants and

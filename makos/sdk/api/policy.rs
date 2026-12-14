@@ -57,6 +57,14 @@ pub mod policy {
         /// Returns `true` when `req_id` is marked for disaggregated P/D handoff export (in which case
         /// schedulers suppress speculative drafting so the exported prompt state stays unrolled).
         fn is_pd_export_active(&self, req_id: RequestId) -> bool;
+        /// Returns `true` while the backend is draining active requests to zero before committing an
+        /// online weight refresh or graph hot-swap. Schedulers MUST pause admitting new waiting
+        /// requests while this returns `true` so in-flight requests drain without starvation.
+        fn is_draining(&self) -> bool;
+        /// Returns `true` when the backend has pending asynchronous maintenance work (for example an
+        /// in-flight off-thread prepare, a pending drain/commit, or an explicit status refresh) that
+        /// requires periodic `poll_cache()` progress even when no requests are active.
+        fn has_pending_backend_work(&self) -> bool;
     }
 
     /// Single token-level scheduler interface exposed to frontends and CLIs (pure host, zero CUDA).

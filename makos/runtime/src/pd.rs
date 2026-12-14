@@ -222,6 +222,7 @@ struct PdControllerState {
     bound_addr: Option<SocketAddr>,
     node_id: Option<u64>,
     world_size: usize,
+    weight_epoch: u64,
     pending_exports: BTreeMap<RequestId, u64>,
     completed_exports: BTreeMap<RequestId, PdHandoffToken>,
     pending_imports: BTreeMap<[u8; 32], VecDeque<PdHandoffToken>>,
@@ -263,6 +264,7 @@ impl PdController {
                 bound_addr: None,
                 node_id: None,
                 world_size: 1,
+                weight_epoch: 0,
                 pending_exports: BTreeMap::new(),
                 completed_exports: BTreeMap::new(),
                 pending_imports: BTreeMap::new(),
@@ -435,6 +437,18 @@ impl PdController {
             .insert(req_id, token);
     }
 
+    pub(crate) fn set_weight_epoch(&self, new_epoch: u64) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.weight_epoch = new_epoch;
+        guard.pending_imports.retain(|_, queue| {
+            queue.retain(|t| {
+                !t.rank_manifests.is_empty()
+                    && t.rank_manifests.iter().all(|m| m.weight_epoch == new_epoch)
+            });
+            !queue.is_empty()
+        });
+    }
+
     pub(crate) fn peek_import_for_prefix(
         &self,
         prompt_tokens: &[u32],
@@ -449,6 +463,7 @@ impl PdController {
         if guard.pending_imports.is_empty() {
             return None;
         }
+        let current_epoch = guard.weight_epoch;
         let prefix = &prompt_tokens[..eff];
         let digest = PrefixHasher::digest_of_with_media(prefix, media_spans);
         guard
@@ -458,6 +473,10 @@ impl PdController {
                 q.iter().find(|t| {
                     t.prompt_tokens == prefix
                         && media_spans_equal_within(&t.media_spans, media_spans, eff)
+                        && !t.rank_manifests.is_empty()
+                        && t.rank_manifests
+                            .iter()
+                            .all(|m| m.weight_epoch == current_epoch)
                 })
             })
             .map(|t| t.prompt_tokens.len())
@@ -477,6 +496,7 @@ impl PdController {
         if guard.pending_imports.is_empty() {
             return None;
         }
+        let current_epoch = guard.weight_epoch;
         let prefix = &prompt_tokens[..eff];
         let digest = PrefixHasher::digest_of_with_media(prefix, media_spans);
         let mut remove_key = false;
@@ -485,6 +505,10 @@ impl PdController {
             if let Some(pos) = queue.iter().position(|t| {
                 t.prompt_tokens == prefix
                     && media_spans_equal_within(&t.media_spans, media_spans, eff)
+                    && !t.rank_manifests.is_empty()
+                    && t.rank_manifests
+                        .iter()
+                        .all(|m| m.weight_epoch == current_epoch)
             }) {
                 found = queue.remove(pos);
             }

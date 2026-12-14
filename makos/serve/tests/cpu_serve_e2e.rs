@@ -414,6 +414,7 @@ fn default_caps() -> Capabilities {
         requires_turn_boundaries: false,
         max_speculative_tokens: 0,
         supported_modalities: Vec::new(),
+        batch_invariant: false,
     }
 }
 
@@ -849,6 +850,7 @@ async fn unsupported_capabilities_rejected_upfront_http_400() {
         requires_turn_boundaries: false,
         max_speculative_tokens: 0,
         supported_modalities: Vec::new(),
+        batch_invariant: false,
     };
     let recorded = Arc::new(Mutex::new(Vec::<QueuedRequest>::new()));
     let scheduler =
@@ -1210,6 +1212,7 @@ async fn contract_sim_scheduler_end_to_end_chat_and_completions() {
             requires_turn_boundaries: false,
             max_speculative_tokens: 0,
             supported_modalities: Vec::new(),
+            batch_invariant: false,
         },
         max_active_batch: 4,
         max_queue_depth: 16,
@@ -1999,4 +2002,203 @@ async fn multimodal_chat_end_to_end_media_spans_custom_inputs_collision_safety_a
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
     assert!(body.contains("chat_template_error"), "body: {body}");
     drop_engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn metrics_system_fingerprint_batch_invariant_and_admin_gating_work() {
+    use makos_serve::try_parse_serve_cli_from;
+
+    // 1. CLI flag parsing for --batch-invariant and --enable-admin (default false).
+    let cli_default = try_parse_serve_cli_from(["serve"]).expect("default cli");
+    assert!(!cli_default.batch_invariant);
+    assert!(!cli_default.enable_admin);
+    let cli_flags = try_parse_serve_cli_from(["serve", "--batch-invariant", "--enable-admin"])
+        .expect("flags cli");
+    assert!(cli_flags.batch_invariant);
+    assert!(cli_flags.enable_admin);
+
+    // 2. Default server (enable_admin = false, batch_invariant = true):
+    //    - GET /metrics returns Prometheus exposition text
+    //    - /health, /v1/chat/completions (non-stream + stream), /v1/completions emit consistent system_fingerprint
+    //    - Omitted seed resolves to 0 under batch_invariant = true
+    //    - POST /admin/* returns 404 Not Found
+    let frontend = build_test_frontend();
+    let eos_id = *frontend.eos_token_ids().iter().next().expect("eos id");
+    let mut script = frontend.encode("ok", false).expect("encode ok");
+    script.push(eos_id);
+    let mut caps = default_caps();
+    caps.supports_sampling = true;
+    caps.batch_invariant = true;
+    let seen = Arc::new(Mutex::new(Vec::<QueuedRequest>::new()));
+    let sim = SimScheduler::new(caps.clone(), SimBehavior::Scripted(script))
+        .with_recorded(Arc::clone(&seen));
+    let engine = ServeEngine::new(
+        spawn_scheduler(sim),
+        Arc::clone(&frontend),
+        ServeConfig::new("bi-model"),
+    )
+    .expect("engine starts");
+    let router = build_router(engine.clone());
+
+    let (h_status, h_body) = send_json_request(&router, "GET", "/health", None).await;
+    assert_eq!(h_status, StatusCode::OK, "health: {h_body}");
+    let h_json: serde_json::Value = serde_json::from_str(&h_body).expect("health json");
+    let expected_fp = h_json["system_fingerprint"]
+        .as_str()
+        .expect("health system_fingerprint")
+        .to_owned();
+    assert!(expected_fp.ends_with("-bi1"), "fp={expected_fp}");
+
+    let (m_status, m_body) = send_json_request(&router, "GET", "/metrics", None).await;
+    assert_eq!(m_status, StatusCode::OK, "metrics: {m_body}");
+    assert!(
+        m_body.contains("makos_scheduler_queued "),
+        "metrics: {m_body}"
+    );
+    assert!(
+        m_body.contains("makos_scheduler_finished_total "),
+        "metrics: {m_body}"
+    );
+
+    // Admin routes MUST return 404 when enable_admin == false.
+    let (a1_status, _) = send_json_request(
+        &router,
+        "POST",
+        "/admin/refresh_weights",
+        Some(json!({ "weights_dir": "/tmp/x" })),
+    )
+    .await;
+    assert_eq!(a1_status, StatusCode::NOT_FOUND);
+    let (a2_status, _) = send_json_request(
+        &router,
+        "POST",
+        "/admin/swap_graph",
+        Some(json!({ "profile_path": "/tmp/p.toml" })),
+    )
+    .await;
+    assert_eq!(a2_status, StatusCode::NOT_FOUND);
+
+    // Non-streaming chat completion emits system_fingerprint and defaults omitted seed to 0.
+    let (c_status, c_body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "bi-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "temperature": 0.7,
+            "max_tokens": 4,
+            "stream": false
+        })),
+    )
+    .await;
+    assert_eq!(c_status, StatusCode::OK, "chat: {c_body}");
+    let c_json: serde_json::Value = serde_json::from_str(&c_body).expect("chat json");
+    assert_eq!(
+        c_json["system_fingerprint"].as_str(),
+        Some(expected_fp.as_str())
+    );
+    {
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].sampling.seed, 0,
+            "omitted seed must default to 0 under batch_invariant = true"
+        );
+    }
+
+    // Streaming SSE chat completion emits identical system_fingerprint on every chunk.
+    let (s_status, s_body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "bi-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 4,
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        })),
+    )
+    .await;
+    assert_eq!(s_status, StatusCode::OK, "sse: {s_body}");
+    let mut sse_chunks = 0usize;
+    for line in s_body.lines() {
+        if let Some(payload) = line.strip_prefix("data: ")
+            && payload != "[DONE]"
+        {
+            let v: serde_json::Value = serde_json::from_str(payload).expect("sse json");
+            assert_eq!(
+                v["system_fingerprint"].as_str(),
+                Some(expected_fp.as_str()),
+                "chunk={payload}"
+            );
+            sse_chunks += 1;
+        }
+    }
+    assert!(
+        sse_chunks >= 2,
+        "expected >= 2 SSE chunks, got {sse_chunks}"
+    );
+
+    // Non-streaming /v1/completions also emits exact system_fingerprint.
+    let (comp_status, comp_body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/completions",
+        Some(json!({
+            "model": "bi-model",
+            "prompt": "hello",
+            "max_tokens": 4,
+            "stream": false
+        })),
+    )
+    .await;
+    assert_eq!(comp_status, StatusCode::OK, "completions: {comp_body}");
+    let comp_json: serde_json::Value = serde_json::from_str(&comp_body).expect("comp json");
+    assert_eq!(
+        comp_json["system_fingerprint"].as_str(),
+        Some(expected_fp.as_str())
+    );
+    engine.shutdown().await;
+
+    // 3. Server with enable_admin = true exposes /admin/* and validates payloads cleanly.
+    let admin_engine = ServeEngine::new(
+        spawn_scheduler(SimScheduler::new(caps, SimBehavior::Scripted(vec![eos_id]))),
+        frontend,
+        ServeConfig::new("admin-model")
+            .with_enable_admin(true)
+            .with_runtime_controller(makos_runtime::RuntimeController::new()),
+    )
+    .expect("admin engine");
+    let admin_router = build_router(admin_engine.clone());
+
+    let (empty_status, _) = send_json_request(
+        &admin_router,
+        "POST",
+        "/admin/refresh_weights",
+        Some(json!({ "weights_dir": "" })),
+    )
+    .await;
+    assert_eq!(empty_status, StatusCode::BAD_REQUEST);
+
+    // Detached RuntimeController reports clean 400 (CallerApi) without panicking.
+    let (det_status, det_body) = send_json_request(
+        &admin_router,
+        "POST",
+        "/admin/refresh_weights",
+        Some(json!({ "weights_dir": "/nonexistent" })),
+    )
+    .await;
+    assert_eq!(det_status, StatusCode::BAD_REQUEST, "det: {det_body}");
+
+    let (both_status, _) = send_json_request(
+        &admin_router,
+        "POST",
+        "/admin/swap_graph",
+        Some(json!({ "profile_path": "a.toml", "graph_path": "b.json" })),
+    )
+    .await;
+    assert_eq!(both_status, StatusCode::BAD_REQUEST);
+    admin_engine.shutdown().await;
 }

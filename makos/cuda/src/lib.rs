@@ -50,8 +50,15 @@ pub(crate) mod sys;
 pub mod weights;
 
 pub use cache::{CacheSession, CacheSessionConfig, CapacityOutcome};
-pub use cupti::{CuptiSession, CuptiTimestampSource, CuptiTraceCapture, KernelTimingRecord};
-pub use engine::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
+pub use cupti::{
+    CuptiSession, CuptiTimestampSource, CuptiTraceCapture, KernelTimingRecord,
+    live_attributed_graph_nodes, live_cupti_attr_entries,
+};
+pub use engine::{
+    BufferHandle, Engine, EngineConfig, PendingStep, PreparedGraphSwap, ProgramHandle, VarHandle,
+    engine_commit_prepared_graph_swap, engine_commit_prepared_weights, engine_weight_refresh_spec,
+    prepare_graph_swap_off_thread,
+};
 pub use error::{CudaError, pool_error};
 pub use makos_weights::RankAssignment;
 pub use state_pool::{
@@ -61,4 +68,7 @@ pub use sys::{
     CudaContext, DeviceBuffer, DeviceNumaAffinity, UnixGroupBootstrap, exit_process_immediate,
     pin_current_process_to_device_numa,
 };
-pub use weights::{DeviceTensors, EmptyTensors, Tensors};
+pub use weights::{
+    DeviceTensors, EmptyTensors, PreparedWeightRefresh, Tensors, WeightRefreshSpec,
+    prepare_weight_refresh_from_dir,
+};

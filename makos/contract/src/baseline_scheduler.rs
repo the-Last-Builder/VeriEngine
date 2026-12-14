@@ -923,8 +923,10 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
             });
         }
 
-        // 4. Admit eligible waiting requests into the active set.
-        self.admit_waiting(ledger)?;
+        // 4. Admit eligible waiting requests into the active set (paused while draining).
+        if !self.backend.is_draining() {
+            self.admit_waiting(ledger)?;
+        }
         if self.active.is_empty() {
             self.refresh_metrics();
             return Ok(());
@@ -1246,9 +1248,10 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
     }
 
     fn has_pending_backend_work(&self) -> bool {
-        !self.waiting.is_empty()
-            && self.active.is_empty()
-            && self.current_pool_stats().quarantined_slots > 0
+        self.backend.has_pending_backend_work()
+            || (!self.waiting.is_empty()
+                && self.active.is_empty()
+                && self.current_pool_stats().quarantined_slots > 0)
     }
 
     fn poll_idle(&mut self) -> Result<(), FatalEngineError> {
@@ -1377,6 +1380,7 @@ mod tests {
                         requires_turn_boundaries: total_slots > 0,
                         max_speculative_tokens: 0,
                         supported_modalities: Vec::new(),
+                        batch_invariant: false,
                     },
                     state_specs: Vec::new(),
                     primary_tpp: Some(tpp),
@@ -2465,6 +2469,7 @@ evict_batch_pages = 8
                     requires_turn_boundaries: true,
                     max_speculative_tokens: 2,
                     supported_modalities: Vec::new(),
+                    batch_invariant: false,
                 },
                 state_specs: Vec::new(),
                 primary_tpp: Some(4),
@@ -2515,5 +2520,325 @@ evict_batch_pages = 8
         let m = driver.scheduler().metrics();
         assert_eq!(m.spec_drafted_tokens, 4);
         assert_eq!(m.spec_accepted_tokens, 3);
+    }
+
+    #[test]
+    fn scheduler_loop_drain_and_idle_async_prepare_never_deadlock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct DrainState {
+            draining: AtomicBool,
+            pending_prepare_polls: AtomicUsize,
+            commit_ready_on_zero_leases: AtomicBool,
+            committed: AtomicBool,
+            active_leases: AtomicUsize,
+            admitted_ids: std::sync::Mutex<Vec<u64>>,
+            step_gate_tx: std::sync::Mutex<Option<mpsc::SyncSender<()>>>,
+            step_resume_rx: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        struct DrainBackend {
+            info: BackendInfo,
+            state: Arc<DrainState>,
+        }
+
+        impl ExecutionBackend for DrainBackend {
+            type Lease = MockLease;
+            type Checkpoint = MockCheckpoint;
+
+            fn info(&self) -> &BackendInfo {
+                &self.info
+            }
+            fn pool_stats(&self, _: &[&Self::Lease]) -> BackendPoolStats {
+                BackendPoolStats {
+                    total_pages: 64,
+                    free_pages: 64,
+                    ..BackendPoolStats::default()
+                }
+            }
+            fn probe_prefix(
+                &self,
+                _: &[u32],
+                _: &[makos_pool::MediaSpan],
+                _: usize,
+            ) -> PrefixProbe {
+                PrefixProbe::default()
+            }
+            fn poll_cache(&mut self) -> Result<(), FatalEngineError> {
+                let rem = self.state.pending_prepare_polls.load(Ordering::Acquire);
+                if rem > 0 {
+                    self.state
+                        .pending_prepare_polls
+                        .fetch_sub(1, Ordering::AcqRel);
+                }
+                if self
+                    .state
+                    .commit_ready_on_zero_leases
+                    .load(Ordering::Acquire)
+                    && self.state.active_leases.load(Ordering::Acquire) == 0
+                {
+                    self.state.committed.store(true, Ordering::Release);
+                    self.state.draining.store(false, Ordering::Release);
+                    self.state
+                        .commit_ready_on_zero_leases
+                        .store(false, Ordering::Release);
+                }
+                Ok(())
+            }
+            fn evict_cold(&mut self, _: usize, _: usize) -> Result<usize, FatalEngineError> {
+                Ok(0)
+            }
+            fn lease_cold(&mut self, capacity_tokens: usize) -> Result<Self::Lease, PoolError> {
+                self.state.active_leases.fetch_add(1, Ordering::AcqRel);
+                Ok(MockLease {
+                    tpp: 4,
+                    capacity_pages: capacity_tokens.div_ceil(4),
+                    shared_pages: 0,
+                    filled_len: 0,
+                    has_slot: false,
+                })
+            }
+            fn hydrate_prefix(
+                &mut self,
+                _: &[u32],
+                _: &[makos_pool::MediaSpan],
+                _: usize,
+                cap: usize,
+            ) -> Result<(Self::Lease, usize), PoolError> {
+                Ok((self.lease_cold(cap)?, 0))
+            }
+            fn grow_lease(&mut self, lease: &mut Self::Lease, cap: usize) -> Result<(), PoolError> {
+                lease.capacity_pages = lease.capacity_pages.max(cap.div_ceil(4));
+                Ok(())
+            }
+            fn fork_lease(
+                &mut self,
+                _: &mut Self::Lease,
+                _: usize,
+                cap: usize,
+            ) -> Result<Self::Lease, PoolError> {
+                self.lease_cold(cap)
+            }
+            fn seal_full_pages(&mut self, _: &mut Self::Lease) -> Result<usize, FatalEngineError> {
+                Ok(0)
+            }
+            fn checkpoint_lease(
+                &mut self,
+                _: &mut Self::Lease,
+                token_len: usize,
+            ) -> Result<Self::Checkpoint, PoolError> {
+                Ok(MockCheckpoint {
+                    token_len,
+                    full_pages: 0,
+                    has_slot: false,
+                })
+            }
+            fn release_lease(&mut self, _: Self::Lease, _: bool) -> Result<(), FatalEngineError> {
+                self.state.active_leases.fetch_sub(1, Ordering::AcqRel);
+                Ok(())
+            }
+            fn execute_step(
+                &mut self,
+                items: &[StepItem<'_, Self::Lease>],
+            ) -> Result<StepExecOutput, FatalEngineError> {
+                self.state
+                    .admitted_ids
+                    .lock()
+                    .unwrap()
+                    .extend(items.iter().map(|it| it.id.0));
+                if let Some(tx) = self.state.step_gate_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.state.step_resume_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(3));
+                }
+                Ok(StepExecOutput {
+                    emitted_tokens: items
+                        .iter()
+                        .map(|it| {
+                            if it.produces_output {
+                                vec![TokenOutput {
+                                    token_id: 7,
+                                    logprob: None,
+                                }]
+                            } else {
+                                Vec::new()
+                            }
+                        })
+                        .collect(),
+                    accepted_chunk_lens: items.iter().map(|it| it.chunk_tokens.len()).collect(),
+                    next_draft_tokens: vec![Vec::new(); items.len()],
+                    step_us: 1,
+                    program_name: "fwd".to_owned(),
+                })
+            }
+            fn is_draining(&self) -> bool {
+                self.state.draining.load(Ordering::Acquire)
+            }
+            fn has_pending_backend_work(&self) -> bool {
+                self.state.draining.load(Ordering::Acquire)
+                    || self
+                        .state
+                        .commit_ready_on_zero_leases
+                        .load(Ordering::Acquire)
+                    || self.state.pending_prepare_polls.load(Ordering::Acquire) > 0
+            }
+        }
+
+        let recv_bounded = |h: &crate::scheduler::SchedulerHandle| -> crate::StepOutputs {
+            for _ in 0..600 {
+                if let Some(out) = h.try_recv_step() {
+                    return out;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("scheduler loop timed out waiting for StepOutputs");
+        };
+        let make_info = || BackendInfo {
+            capabilities: Capabilities {
+                supports_sampling: true,
+                supports_logprobs: false,
+                supports_logit_mask: false,
+                max_context_tokens: 64,
+                tool_parser_hint: None,
+                requires_turn_boundaries: false,
+                max_speculative_tokens: 0,
+                supported_modalities: Vec::new(),
+                batch_invariant: false,
+            },
+            state_specs: Vec::new(),
+            primary_tpp: Some(4),
+            has_per_seq: false,
+            cache_enabled: false,
+            cache_tenant_id: None,
+            max_batch_tokens: 16,
+            max_batch_seqs: 4,
+            graph_buckets: Vec::new(),
+            eos_token_ids: BTreeSet::new(),
+        };
+
+        // Case A: active == 1, waiting == 0 -> commits immediately via poll_idle() when last active retires.
+        {
+            let state = Arc::new(DrainState::default());
+            let (gate_tx, gate_rx) = mpsc::sync_channel(1);
+            let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+            *state.step_gate_tx.lock().unwrap() = Some(gate_tx);
+            *state.step_resume_rx.lock().unwrap() = Some(resume_rx);
+            let sched = BaselineScheduler::new(
+                DrainBackend {
+                    info: make_info(),
+                    state: Arc::clone(&state),
+                },
+                BaselineParams::default(),
+            )
+            .unwrap();
+            let handle = spawn_scheduler(sched);
+            handle
+                .submit(make_req(1, "t", 4, 2, History::Flat))
+                .unwrap();
+            gate_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("step 1 started");
+            state.draining.store(true, Ordering::Release);
+            state
+                .commit_ready_on_zero_leases
+                .store(true, Ordering::Release);
+            resume_tx.send(()).unwrap();
+            while !recv_bounded(&handle)
+                .updates
+                .iter()
+                .any(|u| u.id == RequestId(1) && u.terminal.is_some())
+            {}
+            for _ in 0..200 {
+                if state.committed.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                state.committed.load(Ordering::Acquire),
+                "Case A must commit when last active finishes"
+            );
+            handle.shutdown();
+        }
+
+        // Case B: active == 1, waiting == 2 -> waiting requests stay paused until commit completes.
+        {
+            let state = Arc::new(DrainState::default());
+            let (gate_tx, gate_rx) = mpsc::sync_channel(1);
+            let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+            *state.step_gate_tx.lock().unwrap() = Some(gate_tx);
+            *state.step_resume_rx.lock().unwrap() = Some(resume_rx);
+            let sched = BaselineScheduler::new(
+                DrainBackend {
+                    info: make_info(),
+                    state: Arc::clone(&state),
+                },
+                BaselineParams {
+                    max_batch_seqs: 4,
+                    ..BaselineParams::default()
+                },
+            )
+            .unwrap();
+            let handle = spawn_scheduler(sched);
+            handle
+                .submit(make_req(10, "t", 4, 2, History::Flat))
+                .unwrap();
+            gate_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("req 10 started");
+            state.draining.store(true, Ordering::Release);
+            state
+                .commit_ready_on_zero_leases
+                .store(true, Ordering::Release);
+            handle
+                .submit(make_req(11, "t", 4, 1, History::Flat))
+                .unwrap();
+            handle
+                .submit(make_req(12, "t", 4, 1, History::Flat))
+                .unwrap();
+            resume_tx.send(()).unwrap();
+            let mut finished = BTreeSet::new();
+            while finished.len() < 3 {
+                for u in recv_bounded(&handle).updates {
+                    if u.terminal.is_some() {
+                        finished.insert(u.id.0);
+                    }
+                }
+            }
+            assert!(state.committed.load(Ordering::Acquire));
+            let order = state.admitted_ids.lock().unwrap().clone();
+            assert_eq!(order[0], 10);
+            assert_eq!(order[1], 10);
+            assert!(order[2..].contains(&11) && order[2..].contains(&12));
+            handle.shutdown();
+        }
+
+        // Case C: live_requests == 0, idle multi-tick async prepare via bounded poll_idle().
+        {
+            let state = Arc::new(DrainState::default());
+            let sched = BaselineScheduler::new(
+                DrainBackend {
+                    info: make_info(),
+                    state: Arc::clone(&state),
+                },
+                BaselineParams::default(),
+            )
+            .unwrap();
+            let handle = spawn_scheduler(sched);
+            state.pending_prepare_polls.store(3, Ordering::Release);
+            handle.submitter().wake();
+            for _ in 0..200 {
+                if state.pending_prepare_polls.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(state.pending_prepare_polls.load(Ordering::Acquire), 0);
+            handle.shutdown();
+        }
     }
 }

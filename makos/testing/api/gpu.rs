@@ -20,6 +20,9 @@ pub mod gpu {
         /// device `bundle.device_ordinal`, projects buffer/state roles purely from `StepGraph`,
         /// allocates permanent VMM state pools, and streams bound weights via `SafetensorsDir`.
         pub fn load(bundle: &'a ModelRuntimeBundle, verified_override: Option<VerifiedStepGraph>, eager_mode: bool) -> Result<Self, Diagnostic>;
+        /// Loads `verified_override` (or the model package's default reference graph) onto CUDA
+        /// device `bundle.device_ordinal` with explicit `eager_mode` and `batch_invariant` controls.
+        pub fn load_with_opts(bundle: &'a ModelRuntimeBundle, verified_override: Option<VerifiedStepGraph>, eager_mode: bool, batch_invariant: bool) -> Result<Self, Diagnostic>;
         /// Borrows the runtime bundle configuration.
         pub fn bundle(&self) -> &'a ModelRuntimeBundle;
         /// Borrows the underlying CUDA [`Engine`].
@@ -230,11 +233,17 @@ pub mod gpu {
         pub single_token_batch_buckets: Vec<usize>,
         pub pd_endpoint: Option<PdEndpointConfig>,
         pub pd_controller: Option<PdController>,
+        pub batch_invariant: bool,
+        pub runtime_controller: Option<RuntimeController>,
     }
     impl GpuSchedulerConfig {
         /// Enables single-channel RDMA disaggregated P/D handoff and binds `controller` to this
         /// scheduler's backend upon startup.
         pub fn with_pd(self, endpoint: PdEndpointConfig, controller: PdController) -> Self;
+        /// Enables or disables bitwise batch-invariant execution mode.
+        pub fn with_batch_invariant(self, enabled: bool) -> Self;
+        /// Binds a thread-safe [`RuntimeController`] to the live scheduler backend upon startup.
+        pub fn with_runtime_controller(self, controller: RuntimeController) -> Self;
     }
 
     /// GPU implementation of [`SpanDiffRunner`] ensuring graphs A and B are never loaded
@@ -437,7 +446,8 @@ pub mod whitebox {
         pub fn from_state_pools(state_pools: Arc<StatePools>, verified: VerifiedStepGraph, tensors: &dyn Tensors, config: EngineConfig) -> Result<Self, CudaError>;
         /// Hot-reloads a new [`VerifiedStepGraph`] at a step boundary while reusing 100% of resident
         /// weights, carry buffers, distributed VMM/Peer/Multicast/NCCL state, permanent
-        /// [`StatePools`], and compute streams.
+        /// [`StatePools`], existing `workspace_arena` when capacity suffices (zero 2x workspace VRAM
+        /// spike), and compute streams.
         pub fn swap_graph(&mut self, new_verified: VerifiedStepGraph, artifact_roots: &[PathBuf]) -> Result<(), CudaError>;
         /// Overwrites all bound resident weights in place from `tensors` and re-executes all
         /// staging/weight-dependent `ProgramKind::Init` programs at identical permanent device
@@ -565,6 +575,8 @@ pub mod whitebox {
         pub fn l2_cache_size_bytes(&self) -> usize;
         /// Linux NUMA node local to this GPU's PCIe root complex, if discoverable.
         pub fn numa_node(&self) -> Option<i32>;
+        /// Queries `(free_bytes, total_bytes)` of device VRAM via `cuMemGetInfo_v2`.
+        pub fn memory_info(&self) -> Result<(u64, u64), CudaError>;
     }
 
     /// Device-memory [`Tensors`] source supporting zero-disk direct D2D copies into resident weights.
@@ -612,6 +624,8 @@ pub mod whitebox {
         pub fn workspace_memory_stats(&self) -> (usize, usize);
         /// Number of captured CUDA Graph buckets currently cached on the active graph.
         pub fn captured_graph_count(&self) -> usize;
+        /// Permanent device address and byte capacity of the shared `workspace_arena`, if allocated.
+        pub fn workspace_arena_ptr(&self) -> Option<(u64, usize)>;
     }
     impl EngineDebug<'_> {
         /// Executes a contiguous call sub-range `call_range` (`start..end`) of `program` eagerly and
@@ -835,10 +849,17 @@ pub mod serve {
         pub default_max_tokens: usize,
         pub max_body_bytes: usize,
         pub created_timestamp: u64,
+        pub enable_admin: bool,
+        pub runtime_controller: Option<RuntimeController>,
     }
     impl ServeConfig {
         /// Creates a minimal configuration with the given public model identifier.
         pub fn new(model_id: impl Into<String>) -> Self;
+        /// Enables or disables optional `/admin/*` runtime control endpoints (default `false`).
+        pub fn with_enable_admin(self, enable: bool) -> Self;
+        /// Attaches a [`RuntimeController`] backing `/health`, `/metrics`, `system_fingerprint`, and
+        /// optional `/admin/*` endpoints.
+        pub fn with_runtime_controller(self, controller: RuntimeController) -> Self;
     }
 
     /// Binds a TCP listener on `addr` and starts an OpenAI-compatible HTTP/SSE server in the

@@ -32,7 +32,7 @@ use makos::policy::{
     AbortFlag, BaselineParams, BaselineSchedulerFactory, FinishReason, QueuedRequest, RequestId,
     TenantId, TerminalState,
 };
-use makos::step::{ModuleKind, sha256_hex};
+use makos::step::{ModuleKind, sha256_hex, verify};
 use makos_testing::bench::StepTraceSink;
 use makos_testing::gpu::{
     ClusterLogitsRunner, ClusterRunner, GpuLogitsRunner, GpuModelRunner, GpuSchedulerConfig,
@@ -1210,6 +1210,7 @@ fn tp2_hybrid_mtp_speculative_and_multimodal_binary_ipc_gate() {
                 requires_turn_boundaries: true,
                 max_speculative_tokens: if self.with_drafts { 3 } else { 0 },
                 supported_modalities: vec![MediaModality::Image],
+                batch_invariant: false,
             }
         }
 
@@ -1680,6 +1681,275 @@ fn tp2_hybrid_mtp_speculative_and_multimodal_binary_ipc_gate() {
         conc_out[&104].0, out_a1,
         "distinct MediaSpan image-C must not collide with image-A"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn mutate_topology_weights(base: &TopologyWeights) -> TopologyWeights {
+    let mut next = base.clone();
+    for v in &mut next.lm_head_w {
+        *v = -*v;
+    }
+    for (idx, v) in next.embed_w.iter_mut().enumerate() {
+        *v = if idx % 2 == 0 { -*v } else { *v * 0.5 + 0.125 };
+    }
+    for v in &mut next.w_o {
+        *v = -*v;
+    }
+    next
+}
+
+fn verify_tp2_resilience_controller(dir: &Path, kernel: &TopologyKernelArtifact) {
+    use makos::app::RuntimeController;
+    use makos::step::DType;
+    use makos::weights::write_safetensors;
+
+    let cfg = TopologyModelConfig {
+        tp_world: 2,
+        include_per_seq: true,
+        ..TopologyModelConfig::default()
+    };
+    let base_weights = TopologyWeights::deterministic(&cfg);
+    let refreshed_weights = mutate_topology_weights(&base_weights);
+    let prompt_a = vec![1u32, 4, 7, 10, 13, 16, 19, 22, 25, 28];
+    let prompt_b = vec![3u32, 6, 9, 12, 15, 18, 21, 24, 27, 30];
+    let max_out = 6usize;
+    let exp_base_a = base_weights.oracle_generate(&cfg, &prompt_a, max_out);
+    let exp_base_b = base_weights.oracle_generate(&cfg, &prompt_b, max_out);
+    let exp_ref_a = refreshed_weights.oracle_generate(&cfg, &prompt_a, max_out);
+    assert_ne!(
+        exp_base_a, exp_ref_a,
+        "mutated TP=2 weights must produce distinct argmax trajectory"
+    );
+
+    let initial_dir = dir.join("tp2_weights_initial");
+    let refreshed_dir = dir.join("tp2_weights_refreshed");
+    let bad_dir = dir.join("tp2_weights_bad");
+    fs::create_dir_all(&initial_dir).expect("mkdir tp2 initial");
+    fs::create_dir_all(&refreshed_dir).expect("mkdir tp2 refreshed");
+    fs::create_dir_all(&bad_dir).expect("mkdir tp2 bad");
+    let initial_st = initial_dir.join("model.safetensors");
+    base_weights
+        .write_safetensors_file(&initial_st)
+        .expect("write tp2 initial");
+    refreshed_weights
+        .write_safetensors_file(&refreshed_dir.join("model.safetensors"))
+        .expect("write tp2 refreshed");
+    write_safetensors(
+        bad_dir.join("model.safetensors"),
+        &BTreeMap::from([(
+            "embed.weight".to_owned(),
+            (DType::F32, vec![1u64, 1u64], vec![0u8; 4]),
+        )]),
+    )
+    .expect("write bad tp2 checkpoint");
+
+    let tp2_topo = build_tp_topology(vec![0, 1], Some(Duration::from_secs(15))).expect("tp2 topo");
+    let pkg = TopologyModelPackage::try_new(cfg.clone(), kernel).expect("tp2 pkg");
+    let ref_graph = makos::model::ModelPackage::reference_graph(&pkg);
+    let rt_ctrl = RuntimeController::new();
+    let bundle = ModelRuntimeBundle::new(Box::new(pkg), &initial_st, cfg.vocab_size as usize)
+        .with_artifact_roots(vec![dir.to_path_buf()])
+        .with_batch_limits(cfg.max_batch_tokens, cfg.max_batch_seqs)
+        .with_state_capacity(64, 16)
+        .with_topology(tp2_topo);
+    let sched_cfg = GpuSchedulerConfig {
+        vericache_dram_frames: 64,
+        vericache_per_seq_dram_frames: Some(32),
+        single_token_batch_buckets: vec![1, 2, 4],
+        batch_invariant: true,
+        runtime_controller: Some(rt_ctrl.clone()),
+        ..GpuSchedulerConfig::default()
+    };
+    let handle = spawn_gpu_scheduler_with(
+        bundle,
+        None,
+        sched_cfg,
+        BaselineSchedulerFactory::new(BaselineParams {
+            max_batch_tokens: cfg.max_batch_tokens,
+            max_batch_seqs: cfg.max_batch_seqs,
+            max_prompt_chunk_tokens: cfg.max_batch_tokens,
+            min_prefix_cache_tokens: 4,
+            ..BaselineParams::default()
+        })
+        .expect("baseline factory"),
+        None,
+        None,
+    )
+    .expect("spawn TP=2 resilience sched");
+    assert!(handle.capabilities().batch_invariant);
+
+    // 1. Concurrent TP=2 batch_invariant execution + telemetry aggregation across both workers.
+    handle
+        .submit(make_request(
+            1,
+            prompt_a.clone(),
+            max_out,
+            History::Boundary {
+                turn_end_tokens: vec![8],
+            },
+        ))
+        .expect("submit tp2 req 1");
+    handle
+        .submit(make_request(2, prompt_b, max_out, History::Flat))
+        .expect("submit tp2 req 2");
+    let out1 = collect_until_terminal(&handle, &[1, 2]);
+    assert_eq!(out1[&1].0, exp_base_a);
+    assert_eq!(out1[&2].0, exp_base_b);
+
+    let st0 = rt_ctrl.refresh_status().expect("tp2 initial status");
+    assert_eq!(st0.weight_epoch, 0);
+    assert_eq!(st0.graph_generation, 1);
+    assert!(st0.batch_invariant);
+    assert!(st0.vram_total_bytes > 0);
+    assert!(st0.rss_bytes > 0);
+    assert!(st0.system_fingerprint.ends_with("-e0-g1-bi1"));
+
+    // 2. Non-fatal malformed checkpoint rejection during preparation must NOT kill workers.
+    let err = rt_ctrl
+        .refresh_weights_from_dir(&bad_dir)
+        .expect_err("malformed TP=2 checkpoint must fail cleanly during preparation");
+    assert_eq!(err.category, makos::ErrorCategory::WeightArtifact);
+    assert_eq!(rt_ctrl.status().weight_epoch, 0);
+    handle
+        .submit(make_request(3, prompt_a.clone(), max_out, History::Flat))
+        .expect("submit post-rejected-refresh req");
+    let out3 = collect_until_terminal(&handle, &[3]);
+    assert_eq!(out3[&3].0, exp_base_a);
+
+    // 3. Valid non-blocking 2PC weight refresh triggered while TP=2 request 4 is mid-generation.
+    handle
+        .submit(make_request(
+            4,
+            prompt_a.clone(),
+            max_out,
+            History::Boundary {
+                turn_end_tokens: vec![8],
+            },
+        ))
+        .expect("submit pre-refresh tp2 req");
+    let mut pre_toks = Vec::new();
+    let mut refresh_thr = None;
+    loop {
+        let step = handle.recv_step().expect("tp2 pre-refresh step");
+        let mut done = false;
+        for upd in step.updates {
+            if upd.id.0 == 4 {
+                pre_toks.extend(upd.tokens.iter().map(|t| t.token_id));
+                if !pre_toks.is_empty() && refresh_thr.is_none() {
+                    let ctrl_bg = rt_ctrl.clone();
+                    let ref_dir_owned = refreshed_dir.clone();
+                    refresh_thr = Some(std::thread::spawn(move || {
+                        ctrl_bg.refresh_weights_from_dir(&ref_dir_owned)
+                    }));
+                }
+                if upd.terminal.is_some() {
+                    done = true;
+                }
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    let st1 = refresh_thr
+        .expect("tp2 refresh must trigger mid-flight")
+        .join()
+        .expect("tp2 refresh thread")
+        .expect("TP=2 lockstep weight refresh must succeed");
+    assert_eq!(pre_toks, exp_base_a);
+    assert_eq!(st1.weight_epoch, 1);
+    assert_eq!(st1.dram_cached_blocks, 0);
+    assert!(st1.system_fingerprint.ends_with("-e1-g1-bi1"));
+
+    handle
+        .submit(make_request(
+            5,
+            prompt_a.clone(),
+            max_out,
+            History::Boundary {
+                turn_end_tokens: vec![8],
+            },
+        ))
+        .expect("submit post-refresh tp2 req");
+    let out5 = collect_until_terminal(&handle, &[5]);
+    assert_eq!(out5[&5].0, exp_ref_a);
+
+    // 4. Lockstep TP=2 graph hot-swap (gen -> 2).
+    let st2 = rt_ctrl
+        .swap_graph(
+            verify(ref_graph).expect("verify tp2 ref"),
+            vec![dir.to_path_buf()],
+        )
+        .expect("TP=2 lockstep swap_graph must succeed");
+    assert_eq!(st2.graph_generation, 2);
+    assert!(st2.system_fingerprint.ends_with("-e1-g2-bi1"));
+    handle
+        .submit(make_request(6, prompt_a, max_out, History::Flat))
+        .expect("submit post-swap tp2 req");
+    let out6 = collect_until_terminal(&handle, &[6]);
+    assert_eq!(out6[&6].0, exp_ref_a);
+
+    handle.shutdown();
+}
+
+fn verify_pp2_swap_rejection_and_liveness(dir: &Path, kernel: &TopologyKernelArtifact) {
+    use makos::app::RuntimeController;
+
+    let cfg = TopologyModelConfig {
+        tp_world: 1,
+        include_per_seq: true,
+        ..TopologyModelConfig::default()
+    };
+    let weights = TopologyWeights::deterministic(&cfg);
+    let wt_path = dir.join("pp2_model.safetensors");
+    weights
+        .write_safetensors_file(&wt_path)
+        .expect("write pp2 weights");
+    let pp2_topo = build_pp2_topology([0, 1], &cfg, kernel).expect("pp2 topology");
+    let pkg = TopologyModelPackage::try_new(cfg.clone(), kernel).expect("pp2 pkg");
+    let single_graph = makos::model::ModelPackage::reference_graph(&pkg);
+    let rt_ctrl = RuntimeController::new();
+    let bundle = ModelRuntimeBundle::new(Box::new(pkg), &wt_path, cfg.vocab_size as usize)
+        .with_artifact_roots(vec![dir.to_path_buf()])
+        .with_batch_limits(cfg.max_batch_tokens, cfg.max_batch_seqs)
+        .with_state_capacity(64, 16)
+        .with_topology(pp2_topo);
+    let handle = spawn_gpu_scheduler(
+        bundle,
+        None,
+        GpuSchedulerConfig::default().with_runtime_controller(rt_ctrl.clone()),
+        None,
+    )
+    .expect("spawn PP=2 resilience sched");
+
+    // Heterogeneous PP=2 must cleanly reject single-graph swap without harming workers.
+    let pp_swap_err = rt_ctrl
+        .swap_graph(
+            verify(single_graph).expect("verify pp2 single"),
+            vec![dir.to_path_buf()],
+        )
+        .expect_err("heterogeneous PP=2 must reject single-graph swap_graph");
+    assert_eq!(pp_swap_err.category, makos::ErrorCategory::CallerApi);
+    let prompt = vec![2u32, 5, 9, 14, 1, 7, 11];
+    let expected = weights.oracle_generate(&cfg, &prompt, 6);
+    handle
+        .submit(make_request(50, prompt, 6, History::Flat))
+        .expect("submit pp2 liveness req");
+    let out = collect_until_terminal(&handle, &[50]);
+    assert_eq!(out[&50].0, expected);
+
+    handle.shutdown();
+}
+
+#[test]
+fn tp2_and_pp2_runtime_controller_nonblocking_2pc_refresh_swap_and_batch_invariant() {
+    let target_sm = detect_target_sm();
+    let dir = work_dir("tp2_pp2_resilience");
+    let kernel = compile_topology_kernel(&dir, &target_sm);
+
+    verify_tp2_resilience_controller(&dir, &kernel);
+    verify_pp2_swap_rejection_and_liveness(&dir, &kernel);
 
     let _ = fs::remove_dir_all(&dir);
 }

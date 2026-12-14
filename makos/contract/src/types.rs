@@ -201,6 +201,23 @@ pub struct Capabilities {
     /// Multimodal input modalities accepted by this engine (empty = text-only).
     #[serde(default)]
     pub supported_modalities: Vec<MediaModality>,
+    /// Whether bitwise batch-invariant execution mode is enabled on this engine.
+    #[serde(default)]
+    pub batch_invariant: bool,
+}
+
+/// Computes a deterministic OpenAI-compatible `system_fingerprint` summarizing the active
+/// compiled graph manifest, weight epoch, graph generation, and batch-invariance mode.
+#[must_use]
+pub fn compute_system_fingerprint(
+    manifest_sha256: &str,
+    weight_epoch: u64,
+    graph_generation: u64,
+    batch_invariant: bool,
+) -> String {
+    let short_manifest: String = manifest_sha256.chars().take(12).collect();
+    let mode = if batch_invariant { "bi1" } else { "bi0" };
+    format!("mk-{short_manifest}-e{weight_epoch}-g{graph_generation}-{mode}")
 }
 
 impl Capabilities {

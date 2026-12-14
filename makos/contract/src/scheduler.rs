@@ -434,19 +434,35 @@ fn run_scheduler_loop<S, F>(
     let mut poll_pending_backend = false;
 
     loop {
-        // Block event-driven whenever completely idle or when live requests are waiting with
-        // zero active compute progress (e.g., pending async hydration or client abort).
-        // Flipping any submitted `AbortFlag`, calling `SubmitHandle::wake()`, submitting a new
-        // request, or shutting down wakes `ctrl_rx` immediately without spinning. When the
-        // scheduler reports pending asynchronous backend work (e.g. quarantined GPU slots awaiting
-        // stream fence retirement), bound the wait so cache polling resumes automatically.
-        if driver.live_requests() == 0 || wait_for_event || poll_pending_backend {
-            if shutting_down {
-                settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
-                break;
+        if shutting_down {
+            settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
+            break;
+        }
+        // When completely idle (`live_requests == 0`) but the backend has pending async/admin
+        // maintenance (e.g., the final active request just retired and unblocked a pending
+        // drain-and-commit operation), drive `poll_idle()` immediately before sleeping.
+        if driver.live_requests() == 0
+            && driver.scheduler().has_pending_backend_work()
+            && let Err(fatal) = driver.poll_idle()
+        {
+            let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
+            let settled = driver.force_fatal(fatal, &extra);
+            if !settled.updates.is_empty() {
+                let _ = out_tx.send(settled);
             }
+            break;
+        }
+
+        // Block event-driven whenever completely idle or when live requests are waiting with
+        // zero active compute progress (e.g., pending async hydration, drain pause, or client
+        // abort). Flipping any submitted `AbortFlag`, calling `SubmitHandle::wake()`, submitting a
+        // new request, or shutting down wakes `ctrl_rx` immediately without spinning. When the
+        // scheduler reports pending asynchronous backend work (e.g., quarantined GPU slots or an
+        // in-flight off-thread prepare), bound the wait so cache polling resumes automatically.
+        let pending_backend = driver.scheduler().has_pending_backend_work();
+        if driver.live_requests() == 0 || wait_for_event || poll_pending_backend {
             let was_idle = driver.live_requests() == 0;
-            let bounded_wait = poll_pending_backend && !was_idle;
+            let bounded_wait = poll_pending_backend || pending_backend;
             wait_for_event = false;
             poll_pending_backend = false;
             let msg = if bounded_wait {
@@ -497,7 +513,19 @@ fn run_scheduler_loop<S, F>(
                     settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
                     break;
                 }
-                None => {}
+                None => {
+                    if was_idle {
+                        if let Err(fatal) = driver.poll_idle() {
+                            let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
+                            let settled = driver.force_fatal(fatal, &extra);
+                            if !settled.updates.is_empty() {
+                                let _ = out_tx.send(settled);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                }
             }
         }
 
@@ -598,6 +626,7 @@ mod tests {
                 requires_turn_boundaries: false,
                 max_speculative_tokens: 0,
                 supported_modalities: Vec::new(),
+                batch_invariant: false,
             },
             max_active_batch: 2,
             max_queue_depth: 8,

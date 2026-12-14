@@ -2,6 +2,7 @@
 //! H2D streaming, and internal [`WeightStore`] owned privately by [`crate::Engine`].
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use makos_step::{
@@ -363,6 +364,41 @@ impl WeightStore {
         })
     }
 
+    pub(crate) fn validate_bound_tensors(
+        &self,
+        tensors: &dyn HostTensors,
+        effective_ranks: &RankAssignment,
+    ) -> Result<(), CudaError> {
+        for (name, entry) in &self.weights {
+            if let Some(ref wb) = entry.bind {
+                let _ = resolve_weight_bind(
+                    name,
+                    wb,
+                    entry.dtype,
+                    entry.buffer.size_bytes() as u64,
+                    tensors,
+                    effective_ranks,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn external_bind_specs(&self) -> Vec<(String, WeightBind, DType, u64)> {
+        let mut specs = Vec::new();
+        for (name, entry) in &self.weights {
+            if let Some(ref wb) = entry.bind {
+                specs.push((
+                    name.clone(),
+                    wb.clone(),
+                    entry.dtype,
+                    entry.buffer.size_bytes() as u64,
+                ));
+            }
+        }
+        specs
+    }
+
     pub(crate) fn refresh_bound_in_place(
         &self,
         state_pools: &StatePools,
@@ -408,6 +444,36 @@ impl WeightStore {
     pub(crate) fn has_refreshable_init(&self) -> bool {
         self.has_staging_init || self.has_weight_dependent_init
     }
+}
+
+/// Pure-CPU snapshot of every `Weight(External)` and refreshable `Staging` binding needed to
+/// validate an incoming safetensors checkpoint directory off the CUDA thread (zero CUDA calls).
+#[derive(Clone, Debug)]
+pub struct WeightRefreshSpec {
+    pub(crate) external_weights: Vec<(String, WeightBind, DType, u64)>,
+    pub(crate) refreshable_stagings: Vec<(String, WeightBind, DType, u64)>,
+    pub(crate) ranks: RankAssignment,
+}
+
+/// Pure-CPU validated checkpoint directory ready for atomic in-place commit into [`crate::Engine`].
+pub struct PreparedWeightRefresh {
+    pub(crate) tensors: SafetensorsDir,
+}
+
+/// Opens `dir` and validates 100% of external `Weight` and refreshable `Staging` bindings on the
+/// calling CPU thread (zero CUDA Driver calls, zero host-RAM weight buffering).
+pub fn prepare_weight_refresh_from_dir(
+    dir: &Path,
+    spec: &WeightRefreshSpec,
+) -> Result<PreparedWeightRefresh, CudaError> {
+    let tensors = SafetensorsDir::open(dir)?;
+    for (name, bind, dtype, cap_bytes) in &spec.external_weights {
+        let _ = resolve_weight_bind(name, bind, *dtype, *cap_bytes, &tensors, &spec.ranks)?;
+    }
+    for (name, bind, dtype, cap_bytes) in &spec.refreshable_stagings {
+        let _ = resolve_weight_bind(name, bind, *dtype, *cap_bytes, &tensors, &spec.ranks)?;
+    }
+    Ok(PreparedWeightRefresh { tensors })
 }
 
 /// Returns `true` if `prog` reads any `BufferKind::Weight` buffer in `graph`.

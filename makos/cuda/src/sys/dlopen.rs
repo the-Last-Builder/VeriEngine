@@ -539,6 +539,7 @@ pub(super) struct CudaDriver {
 
     pub(super) cuMemAlloc: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult,
     pub(super) cuMemFree: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
+    pub(super) cuMemGetInfo: unsafe extern "C" fn(*mut usize, *mut usize) -> CUresult,
     pub(super) cuMemHostAlloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult,
     pub(super) cuMemFreeHost: unsafe extern "C" fn(*mut c_void) -> CUresult,
     pub(super) cuMemHostRegister:
@@ -678,6 +679,7 @@ impl CudaDriver {
 
             cuMemAlloc: load_sym!(lib, "cuMemAlloc_v2"),
             cuMemFree: load_sym!(lib, "cuMemFree_v2"),
+            cuMemGetInfo: load_sym!(lib, "cuMemGetInfo_v2"),
             cuMemHostAlloc: load_sym!(lib, "cuMemHostAlloc"),
             cuMemFreeHost: load_sym!(lib, "cuMemFreeHost"),
             cuMemHostRegister: load_opt_sym!(lib, "cuMemHostRegister_v2"),

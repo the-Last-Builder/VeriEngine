@@ -318,6 +318,20 @@ impl CudaContext {
     pub fn numa_node(&self) -> Option<i32> {
         self.numa_node
     }
+
+    /// Queries `(free_bytes, total_bytes)` of device VRAM via `cuMemGetInfo_v2`.
+    ///
+    /// Callers MUST invoke this strictly from the CUDA-owning scheduler/worker thread (never from
+    /// monitoring or HTTP threads while ahead-of-time launch is active).
+    pub fn memory_info(&self) -> Result<(u64, u64), CudaError> {
+        self.bind_current()?;
+        let mut free: usize = 0;
+        let mut total: usize = 0;
+        // SAFETY: `self.ctx` is bound as current and `free`/`total` are valid stack out-pointers.
+        let rc = unsafe { (self.driver.cuMemGetInfo)(&mut free, &mut total) };
+        self.driver.check(rc, "cuMemGetInfo_v2")?;
+        Ok((free as u64, total as u64))
+    }
 }
 
 impl Drop for CudaContext {

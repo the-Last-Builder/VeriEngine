@@ -211,6 +211,58 @@ pub mod app {
         /// Creates a heterogeneous pipeline stage specification for one worker rank.
         pub fn new(graph: StepGraph, weight_bindings: WeightBindings, serving_bindings: ServingBindings) -> Self;
     }
+
+    /// Thread-safe (`Clone + Send + Sync`) runtime control handle attached to a live single-GPU or
+    /// distributed cluster scheduler via `GpuSchedulerConfig::with_runtime_controller`.
+    // traits: Clone, Debug, Default, Send, Sync
+    pub struct RuntimeController { /* opaque */ }
+    impl RuntimeController {
+        /// Creates a detached [`RuntimeController`] ready to bind to a scheduler configuration.
+        pub fn new() -> Self;
+        /// Returns `true` while a live GPU or distributed cluster backend is attached.
+        pub fn is_attached(&self) -> bool;
+        /// Returns the latest cached [`RuntimeStatusSnapshot`] immediately (zero CUDA Driver calls;
+        /// safe on high-QPS HTTP `/health` and `/metrics` handlers).
+        pub fn status(&self) -> RuntimeStatusSnapshot;
+        /// Triggers an immediate telemetry sample on the CUDA-owning scheduler/worker thread and
+        /// returns the freshly captured [`RuntimeStatusSnapshot`].
+        pub fn refresh_status(&self) -> Result<RuntimeStatusSnapshot, Diagnostic>;
+        /// Validates all external `Weight` and refreshable `Staging` checkpoint bindings in
+        /// `weights_dir` off the execution loop (zero stall), pauses new request admissions until
+        /// in-flight requests drain to zero, commits the updated weights in place at identical
+        /// permanent device addresses, advances `weight_epoch`, and unlinks stale `VeriCache` entries.
+        pub fn refresh_weights_from_dir(&self, weights_dir: &Path) -> Result<RuntimeStatusSnapshot, Diagnostic>;
+        /// Pre-verifies swap compatibility, capability invariance, SM tags, SHA-256 digests, and
+        /// multicast provenance off the execution loop (zero stall), pauses new request admissions
+        /// until in-flight requests drain to zero, and atomically hot-swaps the active `StepGraph`
+        /// while reusing permanent weights, `StatePools`, and `workspace_arena`.
+        pub fn swap_graph(&self, new_verified: VerifiedStepGraph, extra_artifact_roots: Vec<PathBuf>) -> Result<RuntimeStatusSnapshot, Diagnostic>;
+        /// Resolves a static `profiles/*.toml` manifest against the attached model package, enforces
+        /// `batch_invariant` monotonicity, and delegates to [`Self::swap_graph`].
+        pub fn swap_graph_from_profile(&self, profile_path: &Path) -> Result<RuntimeStatusSnapshot, Diagnostic>;
+        /// Reads, statically verifies, and atomically hot-swaps a serialized `StepGraph` JSON file.
+        pub fn swap_graph_from_json_file(&self, graph_path: &Path, extra_artifact_roots: Vec<PathBuf>) -> Result<RuntimeStatusSnapshot, Diagnostic>;
+    }
+
+    /// Non-blocking snapshot of active runtime identity, drain status, memory telemetry, and
+    /// `VeriCache` tier occupancy sampled strictly on the CUDA-owning scheduler or worker thread.
+    // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct RuntimeStatusSnapshot {
+        pub system_fingerprint: String,
+        pub manifest_sha256: String,
+        pub weight_epoch: u64,
+        pub graph_generation: u64,
+        pub batch_invariant: bool,
+        pub draining: bool,
+        pub vram_used_bytes: u64,
+        pub vram_total_bytes: u64,
+        pub rss_bytes: u64,
+        pub free_pages: usize,
+        pub active_slots: usize,
+        pub free_slots: usize,
+        pub dram_cached_blocks: usize,
+        pub nvme_cached_blocks: usize,
+    }
 }
 
 /// Optional OpenAI-compatible HTTP/SSE serving CLI and text frontend (`feature = "serve"`).
@@ -352,6 +404,8 @@ pub mod serve {
         pub trace_dir: Option<PathBuf>,
         pub policy_params: Option<PathBuf>,
         pub single_token_buckets: Vec<usize>,
+        pub batch_invariant: bool,
+        pub enable_admin: bool,
     }
 
     /// Model-package defaults applied when corresponding `serve` CLI flags are omitted.

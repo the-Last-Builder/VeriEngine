@@ -88,8 +88,19 @@ pub(super) fn preverify_graph_artifacts(
     verified: &VerifiedStepGraph,
     artifact_roots: &[PathBuf],
 ) -> Result<PreloadedModules, CudaError> {
-    let graph = graph_ir(verified.graph());
     let (dev_major, dev_minor) = ctx.compute_capability();
+    preverify_graph_artifacts_for_sm(dev_major, dev_minor, verified, artifact_roots)
+}
+
+/// Pure-CPU variant of [`preverify_graph_artifacts`] taking explicit `(dev_major, dev_minor)` so
+/// off-thread graph-swap preparation never calls any CUDA Driver API.
+pub(super) fn preverify_graph_artifacts_for_sm(
+    dev_major: u32,
+    dev_minor: u32,
+    verified: &VerifiedStepGraph,
+    artifact_roots: &[PathBuf],
+) -> Result<PreloadedModules, CudaError> {
+    let graph = graph_ir(verified.graph());
     let mut resolved_by_mod: BTreeMap<ModuleId, (ModuleDecl, PathBuf)> = BTreeMap::new();
     let mut preloaded: PreloadedModules = BTreeMap::new();
     for (idx, mod_decl) in graph.modules.iter().enumerate() {
@@ -141,6 +152,7 @@ pub(super) struct CompiledGraph {
     // Field drop order: drop graph buffers/workspaces BEFORE unloading `_modules`.
     pub(super) profile_buffers: Vec<GraphBufferEntry>,
     pub(super) workspace_arena: Option<DeviceBuffer>,
+    pub(super) reused_existing_workspace: bool,
     pub(super) _unshared_locals: Vec<DeviceBuffer>,
     pub(super) workspace_allocated_bytes: usize,
     pub(super) workspace_unshared_bytes: usize,
@@ -172,6 +184,11 @@ pub(super) struct CompileGraphInput<'a> {
     pub(super) artifact_roots: &'a [PathBuf],
     pub(super) preloaded_modules: Option<PreloadedModules>,
     pub(super) disable_workspace_reuse: bool,
+    /// Optional borrowed `(device_ptr, capacity_bytes)` of the outgoing graph's `workspace_arena`
+    /// so `swap_graph` binds `BasePtrSource::Fixed` and TMA `CUtensorMap` descriptors directly
+    /// against the existing allocation without a 2x VRAM spike (keeping `workspace_arena = None`
+    /// during fallible compilation so error drop frees nothing).
+    pub(super) reusable_workspace: Option<(u64, usize)>,
 }
 
 impl CompiledGraph {
@@ -188,6 +205,7 @@ impl CompiledGraph {
             artifact_roots,
             mut preloaded_modules,
             disable_workspace_reuse,
+            reusable_workspace,
         } = input;
         let graph = graph_ir(verified.graph());
         ctx.bind_current()?;
@@ -210,6 +228,7 @@ impl CompiledGraph {
         // 2. Plan unified workspace + op-local temp arena and allocate graph-local buffers.
         let (
             workspace_arena,
+            reused_existing_workspace,
             unshared_locals,
             workspace_allocated_bytes,
             workspace_unshared_bytes,
@@ -223,6 +242,7 @@ impl CompiledGraph {
             weights,
             distributed,
             disable_workspace_reuse,
+            reusable_workspace,
         )?;
 
         // 3. Load & SHA-256-verify all declared kernel modules, checking SM compatibility.
@@ -293,6 +313,7 @@ impl CompiledGraph {
         Ok(Self {
             profile_buffers,
             workspace_arena,
+            reused_existing_workspace,
             _unshared_locals: unshared_locals,
             workspace_allocated_bytes,
             workspace_unshared_bytes,
@@ -457,6 +478,7 @@ impl CompiledGraph {
 
 type AllocatedGraphBuffers = (
     Option<DeviceBuffer>,
+    bool,
     Vec<DeviceBuffer>,
     usize,
     usize,
@@ -472,6 +494,7 @@ fn allocate_graph_buffers(
     weights: &WeightStore,
     distributed: &DistributedState,
     disable_workspace_reuse: bool,
+    reusable_workspace: Option<(u64, usize)>,
 ) -> Result<AllocatedGraphBuffers, CudaError> {
     let graph = graph_ir(verified.graph());
     let ws_plan = if disable_workspace_reuse {
@@ -479,22 +502,32 @@ fn allocate_graph_buffers(
     } else {
         Some(plan_workspace_reuse(verified))
     };
-    let workspace_arena = match ws_plan.as_ref() {
-        Some(plan) if plan.total_arena_bytes > 0 => {
-            let arena_usize = usize::try_from(plan.total_arena_bytes).map_err(|_| {
-                CudaError::verify(
-                    "workspace_arena.size_bytes",
-                    "shared workspace arena fitting in usize",
-                    plan.total_arena_bytes.to_string(),
-                    "shared workspace arena byte size exceeds usize",
-                )
-            })?;
-            Some(DeviceBuffer::alloc_zeroed(Arc::clone(ctx), arena_usize)?)
-        }
-        _ => None,
-    };
-    let mut workspace_allocated_bytes =
-        workspace_arena.as_ref().map_or(0, DeviceBuffer::size_bytes);
+    let mut reused_existing_workspace = false;
+    let (workspace_arena, workspace_base_ptr, mut workspace_allocated_bytes) =
+        match ws_plan.as_ref() {
+            Some(plan) if plan.total_arena_bytes > 0 => {
+                let arena_usize = usize::try_from(plan.total_arena_bytes).map_err(|_| {
+                    CudaError::verify(
+                        "workspace_arena.size_bytes",
+                        "shared workspace arena fitting in usize",
+                        plan.total_arena_bytes.to_string(),
+                        "shared workspace arena byte size exceeds usize",
+                    )
+                })?;
+                if let Some((existing_ptr, existing_cap)) = reusable_workspace
+                    && arena_usize <= existing_cap
+                {
+                    reused_existing_workspace = true;
+                    (None, Some(existing_ptr), existing_cap)
+                } else {
+                    let buf = DeviceBuffer::alloc_zeroed(Arc::clone(ctx), arena_usize)?;
+                    let ptr = buf.device_ptr();
+                    let cap = buf.size_bytes();
+                    (Some(buf), Some(ptr), cap)
+                }
+            }
+            _ => (None, None, 0),
+        };
     let mut workspace_unshared_bytes = ws_plan.as_ref().map_or(0, |p| {
         usize::try_from(p.unshared_total_bytes).unwrap_or(usize::MAX)
     });
@@ -594,7 +627,7 @@ fn allocate_graph_buffers(
                 buffer_backings.insert(buf_id, (BasePtrSource::Fixed(ptr), v_bytes));
             }
             BufferKind::Workspace => {
-                if let (Some(plan), Some(arena)) = (ws_plan.as_ref(), workspace_arena.as_ref())
+                if let (Some(plan), Some(arena_ptr)) = (ws_plan.as_ref(), workspace_base_ptr)
                     && let Some(slot) = plan.slots.get(&buf_id)
                 {
                     let arena_offset = usize::try_from(slot.offset_bytes).map_err(|_| {
@@ -605,17 +638,14 @@ fn allocate_graph_buffers(
                             "workspace arena offset exceeds usize",
                         )
                     })?;
-                    let ptr = arena
-                        .device_ptr()
-                        .checked_add(slot.offset_bytes)
-                        .ok_or_else(|| {
-                            CudaError::verify(
-                                format!("buffers.{name}.arena_offset"),
-                                "valid workspace slice address",
-                                "overflow",
-                                "workspace arena base + slot offset overflow",
-                            )
-                        })?;
+                    let ptr = arena_ptr.checked_add(slot.offset_bytes).ok_or_else(|| {
+                        CudaError::verify(
+                            format!("buffers.{name}.arena_offset"),
+                            "valid workspace slice address",
+                            "overflow",
+                            "workspace arena base + slot offset overflow",
+                        )
+                    })?;
                     let p_idx = profile_buffers.len();
                     profile_buffers.push(GraphBufferEntry {
                         name: name.clone(),
@@ -687,19 +717,16 @@ fn allocate_graph_buffers(
     let mut unshared_locals = Vec::new();
     let mut local_backings: BTreeMap<CallLocalKey, (u64, u64)> = BTreeMap::new();
 
-    if let (Some(plan), Some(arena)) = (ws_plan.as_ref(), workspace_arena.as_ref()) {
+    if let (Some(plan), Some(arena_ptr)) = (ws_plan.as_ref(), workspace_base_ptr) {
         for (&key, slot) in &plan.local_slots {
-            let ptr = arena
-                .device_ptr()
-                .checked_add(slot.offset_bytes)
-                .ok_or_else(|| {
-                    CudaError::verify(
-                        "workspace_arena.local_offset",
-                        "valid op-local workspace slice address",
-                        "overflow",
-                        "workspace arena base + local slot offset overflow",
-                    )
-                })?;
+            let ptr = arena_ptr.checked_add(slot.offset_bytes).ok_or_else(|| {
+                CudaError::verify(
+                    "workspace_arena.local_offset",
+                    "valid op-local workspace slice address",
+                    "overflow",
+                    "workspace arena base + local slot offset overflow",
+                )
+            })?;
             local_backings.insert(key, (ptr, slot.size_bytes));
         }
     } else {
@@ -771,6 +798,7 @@ fn allocate_graph_buffers(
 
     Ok((
         workspace_arena,
+        reused_existing_workspace,
         unshared_locals,
         workspace_allocated_bytes,
         workspace_unshared_bytes,

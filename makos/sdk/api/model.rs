@@ -782,6 +782,7 @@ pub mod model {
         pub requires_turn_boundaries: bool,
         pub max_speculative_tokens: usize,
         pub supported_modalities: Vec<MediaModality>,
+        pub batch_invariant: bool,
     }
     impl Capabilities {
         /// Validates a [`QueuedRequest`] against advertised engine capabilities.

@@ -133,6 +133,7 @@ impl SimState {
                     makos_pool::MediaModality::Video,
                     makos_pool::MediaModality::Audio,
                 ],
+                batch_invariant: false,
             },
             state_specs: cfg.specs.clone(),
             primary_tpp,

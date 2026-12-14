@@ -12,7 +12,7 @@ use makos_contract::{
 };
 use makos_cuda::{
     BufferHandle, CacheSession, CacheSessionConfig, CudaContext, Engine, EngineConfig,
-    ProgramHandle, RankAssignment, StatePoolCapacity, VarHandle,
+    PreparedGraphSwap, ProgramHandle, RankAssignment, StatePoolCapacity, VarHandle,
 };
 use makos_pool::{Lease, MediaSpan, NULL_SLOT_ID, Pool, VeriCache};
 use makos_step::{
@@ -190,6 +190,86 @@ pub(crate) fn max_speculative_k_from_graph(
         }
     }
     max_k
+}
+
+/// Pure-CPU capability-invariance check run prior to hot-swapping an active graph.
+///
+/// Rejects any candidate graph that alters `OutputRole::Logits` dtype, in-graph
+/// `OutputRole::SampledTokens` availability, or `max_speculative_tokens`, and returns the
+/// candidate's canonical SHA-256 manifest digest.
+pub(crate) fn validate_swap_capabilities(
+    serving: &ServingBindings,
+    old_logits_dtype: DType,
+    old_sampled_tokens: bool,
+    old_max_spec: usize,
+    max_context_tokens: usize,
+    new_verified: &VerifiedStepGraph,
+) -> Result<String, Diagnostic> {
+    let projected = GraphRoleBindings::project(new_verified, serving, max_context_tokens, None)
+        .map_err(|errs| {
+            Diagnostic::verify(
+                "swap_graph.GraphRoleBindings",
+                "valid serving role projection",
+                format!("{} errors", errs.len()),
+                errs.to_string(),
+            )
+        })?;
+    let logits_buf_name = projected.outputs.get(&OutputRole::Logits).ok_or_else(|| {
+        Diagnostic::verify(
+            "swap_graph.outputs",
+            "OutputRole::Logits buffer",
+            "missing",
+            "candidate graph omits OutputRole::Logits",
+        )
+    })?;
+    let ir = graph_ir(new_verified.graph());
+    let new_logits_dtype = ir
+        .buf_id(logits_buf_name)
+        .and_then(|id| ir.buf(id))
+        .map(|b| b.dtype)
+        .ok_or_else(|| {
+            Diagnostic::verify(
+                format!("swap_graph.buffers.{logits_buf_name}"),
+                "declared logits buffer",
+                "missing",
+                "candidate logits buffer missing from IR",
+            )
+        })?;
+    if new_logits_dtype != old_logits_dtype {
+        return Err(Diagnostic::verify(
+            format!("swap_graph.buffers.{logits_buf_name}.dtype"),
+            format!("{old_logits_dtype:?}"),
+            format!("{new_logits_dtype:?}"),
+            "candidate swap_graph changed logits dtype",
+        ));
+    }
+    let new_sampled = discover_sampled_tokens_binding(ir, serving).is_some();
+    if new_sampled != old_sampled_tokens {
+        return Err(Diagnostic::verify(
+            "swap_graph.OutputRole::SampledTokens",
+            old_sampled_tokens.to_string(),
+            new_sampled.to_string(),
+            "candidate swap_graph changed OutputRole::SampledTokens capability",
+        ));
+    }
+    let new_max_spec = max_speculative_k_from_graph(ir, serving);
+    if new_max_spec != old_max_spec {
+        return Err(Diagnostic::verify(
+            "swap_graph.max_speculative_tokens",
+            old_max_spec.to_string(),
+            new_max_spec.to_string(),
+            "candidate swap_graph changed max_speculative_tokens capability",
+        ));
+    }
+    let graph_json = serde_json::to_vec(new_verified.graph()).map_err(|err| {
+        Diagnostic::verify(
+            "swap_graph.serialize",
+            "serializable StepGraph",
+            err.to_string(),
+            "failed to hash candidate StepGraph manifest",
+        )
+    })?;
+    Ok(sha256_hex(&graph_json))
 }
 
 /// Discovers optional `OutputRole::DraftTokens` and `OutputRole::DraftLogits` handle bindings and
@@ -370,10 +450,22 @@ impl<'a> GpuModelRunner<'a> {
         verified_override: Option<VerifiedStepGraph>,
         eager_mode: bool,
     ) -> Result<Self, Diagnostic> {
-        load_gpu_model_runner_on_device(
+        Self::load_with_opts(bundle, verified_override, eager_mode, false)
+    }
+
+    /// Loads `verified_override` (or the model package's default reference graph) onto CUDA
+    /// device `bundle.device_ordinal` with explicit `eager_mode` and `batch_invariant` controls.
+    pub fn load_with_opts(
+        bundle: &'a ModelRuntimeBundle,
+        verified_override: Option<VerifiedStepGraph>,
+        eager_mode: bool,
+        batch_invariant: bool,
+    ) -> Result<Self, Diagnostic> {
+        Self::load_inner(
             bundle,
             verified_override,
             eager_mode,
+            batch_invariant,
             bundle.device_ordinal,
         )
     }
@@ -382,6 +474,7 @@ impl<'a> GpuModelRunner<'a> {
         bundle: &'a ModelRuntimeBundle,
         verified_override: Option<VerifiedStepGraph>,
         eager_mode: bool,
+        batch_invariant: bool,
         device_ordinal: i32,
     ) -> Result<Self, Diagnostic> {
         let verified = match verified_override {
@@ -473,6 +566,7 @@ impl<'a> GpuModelRunner<'a> {
                 ranks: RankAssignment::single_gpu(),
                 eager_mode,
                 disable_workspace_reuse: false,
+                batch_invariant,
                 weight_bindings,
                 ..EngineConfig::default()
             },
@@ -536,6 +630,49 @@ impl<'a> GpuModelRunner<'a> {
     #[must_use]
     pub fn supports_in_graph_sampled_tokens(&self) -> bool {
         self.hot.sampled_tokens.is_some()
+    }
+
+    pub(crate) fn logits_dtype(&self) -> DType {
+        self.logits_dtype
+    }
+
+    pub(crate) fn serving_bindings(&self) -> &ServingBindings {
+        &self.serving
+    }
+
+    pub(crate) fn max_context_tokens(&self) -> usize {
+        self.max_context_tokens
+    }
+
+    /// Commits a pure-CPU pre-verified [`PreparedGraphSwap`] onto this runner's CUDA [`Engine`],
+    /// rebuilds flat hot-path handles, updates `manifest_sha256`, and warms configured single-token
+    /// CUDA Graph shape buckets using `pad_lease` when graph capture is enabled.
+    pub(crate) fn commit_prepared_swap_graph(
+        &mut self,
+        prepared: PreparedGraphSwap,
+        new_manifest_sha256: String,
+        pad_lease: Option<&Lease>,
+        buckets: &[usize],
+    ) -> Result<(), Diagnostic> {
+        makos_cuda::engine_commit_prepared_graph_swap(&mut self.engine, prepared)?;
+        self.hot = HotPathCache::build(&self.engine, &self.serving, &self.logits_buf_name)?;
+        self.manifest_sha256 = new_manifest_sha256;
+        if !self.engine.is_eager_mode()
+            && let Some(pad) = pad_lease
+        {
+            let max_seqs = self.bundle.max_batch_seqs.max(1);
+            for &bucket in buckets {
+                if bucket == 0 || bucket > max_seqs {
+                    continue;
+                }
+                let leases: Vec<&Lease> = vec![pad; bucket];
+                let tokens = vec![0u32; bucket];
+                let positions = vec![0u32; bucket];
+                let batch = self.build_single_token_batch(&leases, &tokens, &positions);
+                self.enqueue_and_sync_batch(&batch)?;
+            }
+        }
+        Ok(())
     }
 
     /// Runs a single prompt through chunked prompt ingestion + autoregressive generation
@@ -1923,7 +2060,7 @@ pub fn load_gpu_model_runner_on_device<'a>(
     eager_mode: bool,
     device_ordinal: i32,
 ) -> Result<GpuModelRunner<'a>, Diagnostic> {
-    GpuModelRunner::load_inner(bundle, verified_override, eager_mode, device_ordinal)
+    GpuModelRunner::load_inner(bundle, verified_override, eager_mode, false, device_ordinal)
 }
 
 /// Decodes little-endian `F32`, `BF16`, or `F16` bytes into a reusable `Vec<f32>`.

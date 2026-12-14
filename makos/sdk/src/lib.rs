@@ -88,7 +88,7 @@ pub mod app {
     #[doc(inline)]
     pub use makos_runtime::{
         DistributedTopology, ModelRuntimeBundle, PdController, PdEndpointConfig, PdHandoffToken,
-        RankStageSpec,
+        RankStageSpec, RuntimeController, RuntimeStatusSnapshot,
     };
 }
 

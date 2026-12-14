@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,22 +21,28 @@ use makos_contract::{
     SchedulerLoop, StepExecOutput, StepItem, StepTraceSink, TokenOutput, spawn_scheduler_with,
     state_specs_from_graph,
 };
-use makos_cuda::{CacheSession, pin_current_process_to_device_numa};
+use makos_cuda::{
+    CacheSession, PreparedGraphSwap, PreparedWeightRefresh, pin_current_process_to_device_numa,
+};
 use makos_pool::{
     Checkpoint, Denied, Lease, MediaSpan, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, StateSpec,
     StreamId, TierKind,
 };
-use makos_step::{Diagnostic, VerifiedStepGraph, graph_ir};
+use makos_step::{Diagnostic, StepGraph, VerifiedStepGraph, graph_ir};
 
 use crate::ModelRuntimeBundle;
 use crate::cache_ops::{apply_and_fence_copy_plan, ensure_nvme_staging_slot, prepare_gpu_capacity};
+use crate::controller::{
+    RuntimeBackendCmd, RuntimeCmdRx, RuntimeController, RuntimeStatusSnapshot, SingleGpuAttachMeta,
+    build_status_snapshot, sample_process_rss_bytes,
+};
 use crate::pd::{
     PdBackendCmd, PdCmdRx, PdController, PdDiscoveryServer, PdEndpointConfig, PdHandoffToken,
     PdImportSyncParams, PdRankRuntime, query_peer_rank_addrs,
 };
 use crate::runner::{
-    GpuModelRunner, ShapeBucketingConfig, VerifyStepInput, max_speculative_k_from_graph,
-    settle_speculative_step_outputs,
+    GpuModelRunner, ShapeBucketingConfig, VerifyStepInput, map_pool_err,
+    max_speculative_k_from_graph, settle_speculative_step_outputs,
 };
 use crate::state_layout::StateRuntimeLayout;
 
@@ -75,6 +82,12 @@ pub struct GpuSchedulerConfig {
     pub pd_endpoint: Option<PdEndpointConfig>,
     /// Optional thread-safe controller bound to the live backend when `pd_endpoint` is enabled.
     pub pd_controller: Option<PdController>,
+    /// When `true`, enforces bitwise batch-invariant execution (`cuBLASLt` canonical algorithms
+    /// and deterministic `Capabilities.batch_invariant`).
+    pub batch_invariant: bool,
+    /// Optional thread-safe online control handle for atomic weight refresh, `swap_graph`, and
+    /// CUDA-thread telemetry inspection.
+    pub runtime_controller: Option<RuntimeController>,
 }
 
 impl Default for GpuSchedulerConfig {
@@ -93,6 +106,8 @@ impl Default for GpuSchedulerConfig {
             single_token_batch_buckets: Vec::new(),
             pd_endpoint: None,
             pd_controller: None,
+            batch_invariant: false,
+            runtime_controller: None,
         }
     }
 }
@@ -104,6 +119,20 @@ impl GpuSchedulerConfig {
     pub fn with_pd(mut self, endpoint: PdEndpointConfig, controller: PdController) -> Self {
         self.pd_endpoint = Some(endpoint);
         self.pd_controller = Some(controller);
+        self
+    }
+
+    /// Enables or disables bitwise batch-invariant execution mode.
+    #[must_use]
+    pub fn with_batch_invariant(mut self, enabled: bool) -> Self {
+        self.batch_invariant = enabled;
+        self
+    }
+
+    /// Binds a thread-safe [`RuntimeController`] to the live scheduler backend upon startup.
+    #[must_use]
+    pub fn with_runtime_controller(mut self, controller: RuntimeController) -> Self {
+        self.runtime_controller = Some(controller);
         self
     }
 }
@@ -199,6 +228,19 @@ impl ParamsHotReloader {
     }
 }
 
+enum PendingSingleGpuCommit {
+    Weights {
+        prepared: Box<PreparedWeightRefresh>,
+        reply: mpsc::SyncSender<Result<RuntimeStatusSnapshot, Diagnostic>>,
+    },
+    Swap {
+        prepared: Box<PreparedGraphSwap>,
+        new_manifest_sha256: String,
+        new_graph: Box<StepGraph>,
+        reply: mpsc::SyncSender<Result<RuntimeStatusSnapshot, Diagnostic>>,
+    },
+}
+
 /// Live GPU [`ExecutionBackend`] backed by an owned `CacheSession` and `GpuModelRunner`.
 pub struct GpuBackend<'s, 'b> {
     side: &'s mut GpuModelRunner<'b>,
@@ -219,6 +261,12 @@ pub struct GpuBackend<'s, 'b> {
     lease_tokens: BTreeMap<u64, Vec<u32>>,
     lease_export_ctx: BTreeMap<u64, (RequestId, u64, Option<TokenOutput>)>,
     pending_draft_logits: BTreeMap<u64, (Vec<u32>, Vec<f32>)>,
+    active_user_leases: usize,
+    batch_invariant: bool,
+    runtime_controller: Option<RuntimeController>,
+    runtime_cmd_rx: Option<RuntimeCmdRx>,
+    runtime_pending_cmds: Option<Arc<AtomicUsize>>,
+    pending_admin_commit: Option<PendingSingleGpuCommit>,
 }
 
 impl GpuBackend<'_, '_> {
@@ -228,6 +276,151 @@ impl GpuBackend<'_, '_> {
         {
             eprintln!("[makos] warning: failed to finalize step trace: {err}");
         }
+    }
+
+    fn sample_runtime_status(&self) -> RuntimeStatusSnapshot {
+        let (vram_free, vram_total) = self.side.engine.context().memory_info().unwrap_or((0, 0));
+        let vram_used = vram_total.saturating_sub(vram_free);
+        let rss_bytes = sample_process_rss_bytes();
+        let stats = self.pool.stats(self.session.cache());
+        let pad_slots = self
+            .pad_lease
+            .as_ref()
+            .and_then(Lease::slot_id)
+            .map_or(0, |_| 1);
+        let usable_slots = stats.usable_slots.saturating_sub(pad_slots);
+        let active_slots = usable_slots.saturating_sub(stats.free_slots);
+        let dram_cached = self
+            .pool
+            .cached_tier_blocks(self.session.cache(), TierKind::Dram);
+        let nvme_cached = self
+            .pool
+            .cached_tier_blocks(self.session.cache(), TierKind::Nvme);
+        build_status_snapshot(
+            self.side.manifest_sha256().to_owned(),
+            self.pool.weight_epoch(),
+            self.side.engine.active_graph_generation(),
+            self.batch_invariant,
+            self.pending_admin_commit.is_some(),
+            (vram_used, vram_total, rss_bytes),
+            (
+                stats.free_pages,
+                active_slots,
+                stats.free_slots,
+                dram_cached,
+                nvme_cached,
+            ),
+        )
+    }
+
+    fn drain_runtime_commands(&mut self) -> Result<(), FatalEngineError> {
+        let mut received = Vec::new();
+        if let Some(ref rx) = self.runtime_cmd_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                if let Some(ref counter) = self.runtime_pending_cmds {
+                    counter.fetch_sub(1, Ordering::AcqRel);
+                }
+                received.push(cmd);
+            }
+        }
+        for cmd in received {
+            match cmd {
+                RuntimeBackendCmd::RefreshStatus { reply } => {
+                    let snap = self.sample_runtime_status();
+                    if let Some(ref ctrl) = self.runtime_controller {
+                        ctrl.update_snapshot(snap.clone());
+                    }
+                    let _ = reply.send(Ok(snap));
+                }
+                RuntimeBackendCmd::CommitSingleGpuWeights { prepared, reply } => {
+                    self.pending_admin_commit =
+                        Some(PendingSingleGpuCommit::Weights { prepared, reply });
+                    if let Some(ref ctrl) = self.runtime_controller {
+                        ctrl.set_draining(true);
+                    }
+                }
+                RuntimeBackendCmd::CommitSingleGpuSwap {
+                    prepared,
+                    new_manifest_sha256,
+                    new_graph,
+                    reply,
+                } => {
+                    self.pending_admin_commit = Some(PendingSingleGpuCommit::Swap {
+                        prepared,
+                        new_manifest_sha256,
+                        new_graph,
+                        reply,
+                    });
+                    if let Some(ref ctrl) = self.runtime_controller {
+                        ctrl.set_draining(true);
+                    }
+                }
+                RuntimeBackendCmd::ClusterRefreshWeights { reply, .. }
+                | RuntimeBackendCmd::ClusterSwapGraph { reply, .. } => {
+                    let _ = reply.send(Err(Diagnostic::caller_api(
+                        "GpuBackend",
+                        "single-GPU runtime command",
+                        "cluster runtime command",
+                        "cluster admin command routed to single-GPU backend",
+                    )));
+                }
+            }
+        }
+        if self.active_user_leases == 0
+            && let Some(commit) = self.pending_admin_commit.take()
+        {
+            match commit {
+                PendingSingleGpuCommit::Weights { prepared, reply } => {
+                    let res = (|| -> Result<RuntimeStatusSnapshot, Diagnostic> {
+                        makos_cuda::engine_commit_prepared_weights(
+                            &mut self.side.engine,
+                            &prepared,
+                        )?;
+                        let new_epoch = self.pool.weight_epoch().saturating_add(1);
+                        let _ = self
+                            .pool
+                            .set_weight_epoch(self.session.cache_mut(), new_epoch)
+                            .map_err(map_pool_err)?;
+                        if let Some(ref pd) = self.pd_controller {
+                            pd.set_weight_epoch(new_epoch);
+                        }
+                        Ok(self.sample_runtime_status())
+                    })();
+                    if let Some(ref ctrl) = self.runtime_controller {
+                        ctrl.set_draining(false);
+                        if let Ok(ref snap) = res {
+                            ctrl.update_snapshot(snap.clone());
+                        }
+                    }
+                    let _ = reply.send(res);
+                }
+                PendingSingleGpuCommit::Swap {
+                    prepared,
+                    new_manifest_sha256,
+                    new_graph,
+                    reply,
+                } => {
+                    let res = (|| -> Result<RuntimeStatusSnapshot, Diagnostic> {
+                        self.side.commit_prepared_swap_graph(
+                            *prepared,
+                            new_manifest_sha256,
+                            self.pad_lease.as_ref(),
+                            &self.bucketing.single_token_batch_buckets,
+                        )?;
+                        Ok(self.sample_runtime_status())
+                    })();
+                    if let Some(ref ctrl) = self.runtime_controller {
+                        ctrl.set_draining(false);
+                        if let Ok(ref snap) = res {
+                            ctrl.update_single_gpu_active_graph(*new_graph);
+                            ctrl.update_snapshot(snap.clone());
+                        }
+                    }
+                    let _ = reply.send(res);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn drain_pd_activity(&mut self) -> Result<(), FatalEngineError> {
@@ -299,6 +492,9 @@ impl GpuBackend<'_, '_> {
 
 impl Drop for GpuBackend<'_, '_> {
     fn drop(&mut self) {
+        if let Some(ref ctrl) = self.runtime_controller {
+            ctrl.detach_backend();
+        }
         if let Some(ref pd) = self.pd_controller {
             pd.detach_backend();
         }
@@ -408,6 +604,7 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
 
     fn poll_cache(&mut self) -> Result<(), FatalEngineError> {
         self.drain_pd_activity()?;
+        self.drain_runtime_commands()?;
         let _ = self
             .pool
             .poll(self.session.cache_mut())
@@ -472,6 +669,7 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
                 detail: err.to_string(),
             })?;
         self.lease_tokens.insert(lease.lease_id(), Vec::new());
+        self.active_user_leases = self.active_user_leases.saturating_add(1);
         Ok(lease)
     }
 
@@ -532,6 +730,7 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
                 lease.lease_id(),
                 prompt_tokens[..hyd.hydrated_tokens].to_vec(),
             );
+            self.active_user_leases = self.active_user_leases.saturating_add(1);
             return Ok((lease, hyd.hydrated_tokens));
         }
         ensure_nvme_staging_slot(&mut self.session, PAGED_ARENA).map_err(|err| {
@@ -569,6 +768,7 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             lease.lease_id(),
             prompt_tokens[..hyd.hydrated_tokens].to_vec(),
         );
+        self.active_user_leases = self.active_user_leases.saturating_add(1);
         Ok((lease, hyd.hydrated_tokens))
     }
 
@@ -608,6 +808,7 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             let prefix = parent_toks[..prefix_tokens.min(parent_toks.len())].to_vec();
             self.lease_tokens.insert(child.lease_id(), prefix);
         }
+        self.active_user_leases = self.active_user_leases.saturating_add(1);
         Ok(child)
     }
 
@@ -658,6 +859,7 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         mut lease: Lease,
         seal_before_release: bool,
     ) -> Result<(), FatalEngineError> {
+        self.active_user_leases = self.active_user_leases.saturating_sub(1);
         let lid = lease.lease_id();
         self.pending_draft_logits.remove(&lid);
         let captured_tokens = self.lease_tokens.remove(&lid).unwrap_or_default();
@@ -864,6 +1066,12 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
         }
 
+        if self.step_counter.is_multiple_of(64)
+            && let Some(ref ctrl) = self.runtime_controller
+        {
+            ctrl.update_snapshot(self.sample_runtime_status());
+        }
+
         Ok(StepExecOutput {
             emitted_tokens: settled.emitted_tokens,
             accepted_chunk_lens: settled.accepted_chunk_lens,
@@ -930,6 +1138,18 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             .as_mut()
             .and_then(ParamsHotReloader::poll_raw)
     }
+
+    fn is_draining(&self) -> bool {
+        self.pending_admin_commit.is_some()
+    }
+
+    fn has_pending_backend_work(&self) -> bool {
+        self.pending_admin_commit.is_some()
+            || self
+                .runtime_pending_cmds
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire) > 0)
+    }
 }
 
 /// Spawns a dedicated GPU scheduler thread using the default [`BaselineSchedulerFactory`]
@@ -994,6 +1214,7 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
     caps.supports_sampling = config.supports_sampling;
     caps.supports_logprobs = false;
     caps.supports_logit_mask = false;
+    caps.batch_invariant = caps.batch_invariant || config.batch_invariant;
     caps.max_speculative_tokens = caps.max_speculative_tokens.max(projected_max_spec);
     if state_specs
         .iter()
@@ -1008,7 +1229,13 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
 
     let handle = spawn_scheduler_with(caps, move |runner| {
         let pd_waker = wake_rx.recv().unwrap_or_else(|_| Arc::new(|| {}));
-        let mut side = match GpuModelRunner::load(&bundle, verified_override, config.eager_mode) {
+        let effective_batch_invariant = worker_caps.batch_invariant;
+        let mut side = match GpuModelRunner::load_with_opts(
+            &bundle,
+            verified_override,
+            config.eager_mode,
+            effective_batch_invariant,
+        ) {
             Ok(s) => s,
             Err(err) => {
                 let _ = ready_tx.send(Err(err));
@@ -1139,6 +1366,54 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
                 None
             };
 
+            let (runtime_cmd_rx, runtime_pending_cmds) = if let Some(ref rt_ctrl) =
+                config.runtime_controller
+            {
+                let (cmd_tx, cmd_rx) = mpsc::channel();
+                let attach_meta = SingleGpuAttachMeta {
+                    package_id: side.bundle.package.package_id().to_owned(),
+                    reference_graph: side.bundle.package.reference_graph(),
+                    active_graph: side.engine.active_graph().clone(),
+                    serving_bindings: side.serving_bindings().clone(),
+                    device_sm: side.engine.context().compute_capability(),
+                    base_artifact_roots: side.bundle.artifact_roots.clone(),
+                    weight_refresh_spec: makos_cuda::engine_weight_refresh_spec(&side.engine),
+                    logits_dtype: side.logits_dtype(),
+                    supports_sampled_tokens: side.supports_in_graph_sampled_tokens(),
+                    max_speculative_tokens: info.capabilities.max_speculative_tokens,
+                    max_context_tokens: side.max_context_tokens(),
+                    batch_invariant: effective_batch_invariant,
+                };
+                let init_vram = side.engine.context().memory_info().unwrap_or((0, 0));
+                let init_stats = pool.stats(session.cache());
+                let pad_slots = pad_lease.as_ref().and_then(Lease::slot_id).map_or(0, |_| 1);
+                let usable_slots = init_stats.usable_slots.saturating_sub(pad_slots);
+                let active_slots = usable_slots.saturating_sub(init_stats.free_slots);
+                let init_snap = build_status_snapshot(
+                    side.manifest_sha256().to_owned(),
+                    pool.weight_epoch(),
+                    side.engine.active_graph_generation(),
+                    effective_batch_invariant,
+                    false,
+                    (
+                        init_vram.1.saturating_sub(init_vram.0),
+                        init_vram.1,
+                        sample_process_rss_bytes(),
+                    ),
+                    (
+                        init_stats.free_pages,
+                        active_slots,
+                        init_stats.free_slots,
+                        pool.cached_tier_blocks(session.cache(), TierKind::Dram),
+                        pool.cached_tier_blocks(session.cache(), TierKind::Nvme),
+                    ),
+                );
+                rt_ctrl.attach_single_gpu(attach_meta, init_snap, cmd_tx, Arc::clone(&pd_waker));
+                (Some(cmd_rx), Some(rt_ctrl.pending_cmds_counter()))
+            } else {
+                (None, None)
+            };
+
             let backend = GpuBackend {
                 side: &mut side,
                 pad_lease,
@@ -1158,6 +1433,12 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
                 lease_tokens: BTreeMap::new(),
                 lease_export_ctx: BTreeMap::new(),
                 pending_draft_logits: BTreeMap::new(),
+                active_user_leases: 0,
+                batch_invariant: effective_batch_invariant,
+                runtime_controller: config.runtime_controller.clone(),
+                runtime_cmd_rx,
+                runtime_pending_cmds,
+                pending_admin_commit: None,
             };
 
             let scheduler = factory.build(backend)?;

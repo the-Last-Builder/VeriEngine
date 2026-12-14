@@ -68,5 +68,5 @@ pub use types::{
     AbortFlag, Capabilities, ChatMessage, ChatRole, FatalEngineError, FinishReason, History,
     ModelTokenizer, QueuedRequest, RejectReason, RequestId, RequestTraceSink, RequestUpdate,
     SamplingParams, SchedulerMetrics, StepOutputs, StepTraceSink, TenantId, TerminalState,
-    TokenOutput,
+    TokenOutput, compute_system_fingerprint,
 };

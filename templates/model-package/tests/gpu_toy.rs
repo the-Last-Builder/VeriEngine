@@ -3596,6 +3596,7 @@ fn toy_hybrid_mtp_speculative_and_multimodal_media_span_gpu_gate() {
                 requires_turn_boundaries: true,
                 max_speculative_tokens: if self.with_drafts { 3 } else { 0 },
                 supported_modalities: vec![MediaModality::Image],
+                batch_invariant: false,
             }
         }
 
@@ -4121,5 +4122,707 @@ fn toy_hybrid_mtp_speculative_and_multimodal_media_span_gpu_gate() {
         "Image B must NOT hydrate Image A's cached prefix; hydrated log = {hyds:?}"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn toy_oracle_generate(
+    cfg: &ToyModelConfig,
+    weights: &ToyWeights,
+    prompt: &[u32],
+    max_tokens: usize,
+) -> Vec<u32> {
+    let mut oracle = ToyOracle::new(cfg.clone(), weights.clone());
+    let vocab = cfg.vocab_size as usize;
+    let tpp = cfg.tokens_per_page as usize;
+    let max_pages = (prompt.len() + max_tokens).div_ceil(tpp);
+    let pages: Vec<u32> = (0..max_pages as u32).collect();
+    oracle.apply_state_copies(&[], None, &[1]);
+
+    let prefill_batch = make_batch(
+        cfg,
+        prompt.to_vec(),
+        (0..prompt.len() as u32).collect(),
+        vec![0u32; prompt.len()],
+        vec![prompt.len() as u32],
+        vec![prompt.len() as u32],
+        &[&pages],
+        vec![1],
+    );
+    let prefill_logits = oracle.forward_step(&prefill_batch);
+    let argmax = |slice: &[f32]| -> u32 {
+        slice
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+            .map(|(i, _)| i as u32)
+            .expect("non-empty logits")
+    };
+    let mut out = Vec::with_capacity(max_tokens);
+    let last_off = (prompt.len() - 1) * vocab;
+    let mut next_tok = argmax(&prefill_logits[last_off..last_off + vocab]);
+    out.push(next_tok);
+
+    for step_idx in 1..max_tokens {
+        let pos = (prompt.len() + step_idx - 1) as u32;
+        let dec_batch = make_batch(
+            cfg,
+            vec![next_tok],
+            vec![pos],
+            vec![0],
+            vec![pos + 1],
+            vec![1],
+            &[&pages],
+            vec![1],
+        );
+        let logits = oracle.forward_step(&dec_batch);
+        next_tok = argmax(&logits[..vocab]);
+        out.push(next_tok);
+    }
+    out
+}
+
+fn mutate_toy_weights(base: &ToyWeights) -> ToyWeights {
+    let mut next = base.clone();
+    for v in &mut next.lm_head_raw {
+        *v = -*v;
+    }
+    for (idx, v) in next.embed.iter_mut().enumerate() {
+        *v = if idx % 2 == 0 { -*v } else { *v * 0.5 + 0.125 };
+    }
+    for v in &mut next.l0_wo {
+        *v = -*v;
+    }
+    next
+}
+
+fn write_malformed_toy_checkpoints(
+    cfg: &ToyModelConfig,
+    weights: &ToyWeights,
+    bad_weight_dir: &Path,
+    bad_staging_dir: &Path,
+) {
+    use makos::weights::write_safetensors;
+    fs::create_dir_all(bad_weight_dir).expect("create bad_weight_dir");
+    fs::create_dir_all(bad_staging_dir).expect("create bad_staging_dir");
+
+    let to_bytes =
+        |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let v = u64::from(cfg.vocab_size);
+    let d = u64::from(cfg.hidden_size);
+    let mut base_map = BTreeMap::new();
+    base_map.insert(
+        "model.embed.weight".to_owned(),
+        (DType::F32, vec![v, d], to_bytes(&weights.embed)),
+    );
+    base_map.insert(
+        "model.layers.0.attn.w_q.weight".to_owned(),
+        (DType::F32, vec![d, d], to_bytes(&weights.l0_wq)),
+    );
+    base_map.insert(
+        "model.layers.0.attn.w_k.weight".to_owned(),
+        (DType::F32, vec![d, d], to_bytes(&weights.l0_wk)),
+    );
+    base_map.insert(
+        "model.layers.0.attn.w_v.weight".to_owned(),
+        (DType::F32, vec![d, d], to_bytes(&weights.l0_wv)),
+    );
+    base_map.insert(
+        "model.layers.0.attn.w_o.weight".to_owned(),
+        (DType::F32, vec![d, d], to_bytes(&weights.l0_wo)),
+    );
+    base_map.insert(
+        "model.layers.1.rec.w_in.weight".to_owned(),
+        (DType::F32, vec![2 * d, d], to_bytes(&weights.l1_win)),
+    );
+    base_map.insert(
+        "model.layers.1.rec.w_out.weight".to_owned(),
+        (DType::F32, vec![d, d], to_bytes(&weights.l1_wout)),
+    );
+    base_map.insert(
+        "lm_head.weight".to_owned(),
+        (DType::F32, vec![v, d], to_bytes(&weights.lm_head_raw)),
+    );
+
+    // 1. Corrupt Weight(External) shape: truncated `model.embed.weight`.
+    let mut bad_w = base_map.clone();
+    bad_w.insert(
+        "model.embed.weight".to_owned(),
+        (
+            DType::F32,
+            vec![v - 1, d],
+            to_bytes(&weights.embed[..((v - 1) * d) as usize]),
+        ),
+    );
+    write_safetensors(bad_weight_dir.join("model.safetensors"), &bad_w)
+        .expect("write bad weight checkpoint");
+
+    // 2. Corrupt Staging/Derive source: omit `lm_head.weight`.
+    let mut bad_s = base_map;
+    bad_s.remove("lm_head.weight");
+    write_safetensors(bad_staging_dir.join("model.safetensors"), &bad_s)
+        .expect("write missing staging checkpoint");
+}
+
+fn verify_toy_workspace_ptr_invariance(
+    ctx: std::sync::Arc<CudaContext>,
+    dir: &Path,
+    cfg: &ToyModelConfig,
+    weights_path: &Path,
+    bundle: &ToyKernelBundle,
+    alt_art: &ToyKernelArtifact,
+) {
+    let pkg = ToyModelPackage::try_new(cfg.clone(), bundle.clone()).expect("pkg");
+    let verified = verify(pkg.reference_graph()).expect("verify");
+    let store = SafetensorsDir::open(weights_path).expect("open weights");
+    let mut engine = Engine::load(
+        ctx,
+        verified,
+        &StatePoolCapacity::new(16, 4),
+        &store,
+        EngineConfig {
+            artifact_roots: vec![dir.to_path_buf()],
+            ranks: RankAssignment::single_gpu(),
+            eager_mode: false,
+            batch_invariant: true,
+            weight_bindings: pkg.weight_bindings(),
+            ..EngineConfig::default()
+        },
+    )
+    .expect("load engine");
+
+    let initial_ws_ptr = EngineDebug::new(&engine)
+        .workspace_arena_ptr()
+        .expect("workspace arena must be mapped");
+    assert_ne!(initial_ws_ptr.0, 0);
+    let batch = make_batch(
+        cfg,
+        vec![1, 2, 3, 4],
+        vec![0, 1, 2, 3],
+        vec![0, 0, 0, 0],
+        vec![4],
+        vec![4],
+        &[&[0]],
+        vec![0],
+    );
+    let before = run_engine_step(&pkg, &mut engine, &batch);
+
+    let alt_cand = build_alt_residual_candidate(cfg, alt_art);
+    let patched_verified = apply_patch(&pkg.reference_graph(), &alt_cand.op, &alt_cand.patch)
+        .expect("apply alt patch");
+    engine
+        .swap_graph(patched_verified, &[dir.to_path_buf()])
+        .expect("swap_graph");
+    assert_eq!(
+        EngineDebug::new(&engine).workspace_arena_ptr(),
+        Some(initial_ws_ptr),
+        "workspace arena VA must remain identical across Engine::swap_graph"
+    );
+    let after = run_engine_step(&pkg, &mut engine, &batch);
+    assert_eq!(before, after, "alt kernel swap must remain bit-identical");
+}
+
+fn collect_toy_requests(
+    handle: &makos_testing::sim::SchedulerHandle,
+    ids: &[u64],
+    abort_after_first: Option<(u64, makos::policy::AbortFlag)>,
+) -> BTreeMap<u64, (Vec<u32>, makos::policy::TerminalState)> {
+    let mut toks: BTreeMap<u64, Vec<u32>> = ids.iter().map(|&id| (id, Vec::new())).collect();
+    let mut terms = BTreeMap::new();
+    let mut aborted_once = false;
+    while terms.len() < ids.len() {
+        let step = handle.recv_step().expect("scheduler step");
+        for upd in step.updates {
+            let entry = toks.entry(upd.id.0).or_default();
+            entry.extend(upd.tokens.iter().map(|t| t.token_id));
+            if let Some((abort_id, ref flag)) = abort_after_first
+                && !aborted_once
+                && upd.id.0 == abort_id
+                && !entry.is_empty()
+            {
+                flag.abort();
+                aborted_once = true;
+            }
+            if let Some(term) = upd.terminal {
+                terms.insert(upd.id.0, term);
+            }
+        }
+    }
+    ids.iter()
+        .map(|&id| (id, (toks.remove(&id).unwrap(), terms.remove(&id).unwrap())))
+        .collect()
+}
+
+fn make_toy_req(
+    id: u64,
+    tenant: &str,
+    prompt: Vec<u32>,
+    max_tokens: usize,
+    history: makos::model::History,
+    abort: makos::policy::AbortFlag,
+) -> makos::policy::QueuedRequest {
+    use std::sync::Arc;
+    makos::policy::QueuedRequest {
+        id: makos::policy::RequestId(id),
+        tenant_id: makos::policy::TenantId(tenant.to_owned()),
+        prompt_tokens: prompt,
+        max_tokens,
+        history,
+        sampling: makos::model::SamplingParams::greedy(),
+        want_logprobs: false,
+        logit_mask: None,
+        abort,
+        media_spans: Vec::new(),
+        custom_inputs: Arc::new(BTreeMap::new()),
+    }
+}
+
+struct ToyResilienceFixtures<'a> {
+    cfg: &'a ToyModelConfig,
+    base_weights: &'a ToyWeights,
+    refreshed_weights: &'a ToyWeights,
+    artifact_dir: &'a Path,
+    initial_dir: &'a Path,
+    refreshed_dir: &'a Path,
+    bad_weight_dir: &'a Path,
+    bad_staging_dir: &'a Path,
+    ref_graph: &'a makos::step::VerifiedStepGraph,
+    alt_graph: &'a makos::step::VerifiedStepGraph,
+    bad_caps_graph: &'a makos::step::VerifiedStepGraph,
+    prompt_a: &'a [u32],
+    expected_base_a: &'a [u32],
+    expected_refreshed_a: &'a [u32],
+}
+
+fn verify_toy_refresh_and_swap(
+    handle: &makos_testing::sim::SchedulerHandle,
+    rt_ctrl: &makos::app::RuntimeController,
+    fx: &ToyResilienceFixtures<'_>,
+    clean_status: &makos::app::RuntimeStatusSnapshot,
+) {
+    use makos::model::History;
+    use makos::policy::AbortFlag;
+
+    let pre_refresh_status = rt_ctrl.refresh_status().expect("pre-refresh status");
+    assert_eq!(pre_refresh_status.weight_epoch, 0);
+    assert_eq!(pre_refresh_status.graph_generation, 1);
+    assert!(pre_refresh_status.batch_invariant);
+    assert!(pre_refresh_status.vram_total_bytes > 0);
+    assert!(pre_refresh_status.rss_bytes > 0);
+    assert!(
+        pre_refresh_status
+            .system_fingerprint
+            .ends_with("-e0-g1-bi1")
+    );
+    assert!(
+        pre_refresh_status.dram_cached_blocks > 0,
+        "expected cached prefix blocks demoted into VeriCache DRAM before refresh: {pre_refresh_status:?}"
+    );
+
+    // 1. Atomic rejection of malformed Weight(External) AND Staging checkpoints without mutating VRAM.
+    let err_w = rt_ctrl
+        .refresh_weights_from_dir(fx.bad_weight_dir)
+        .expect_err("truncated Weight(External) checkpoint must fail");
+    assert_eq!(err_w.category, ErrorCategory::WeightArtifact);
+    let err_s = rt_ctrl
+        .refresh_weights_from_dir(fx.bad_staging_dir)
+        .expect_err("missing Staging/Derive checkpoint must fail");
+    assert_eq!(err_s.category, ErrorCategory::WeightArtifact);
+    assert_eq!(rt_ctrl.status().weight_epoch, 0);
+
+    // 2. Concurrent valid weight refresh while an active request is genuinely mid-generation
+    //    (after its first token has been emitted, guaranteeing active_user_leases == 1).
+    handle
+        .submit(make_toy_req(
+            20,
+            "rl-tenant",
+            fx.prompt_a.to_vec(),
+            6,
+            History::Boundary {
+                turn_end_tokens: vec![8],
+            },
+            AbortFlag::new(),
+        ))
+        .expect("submit pre-refresh req");
+    let mut pre_toks = Vec::new();
+    let mut refresh_thread = None;
+    loop {
+        let step = handle.recv_step().expect("pre-refresh step");
+        let mut done = false;
+        for upd in step.updates {
+            if upd.id.0 == 20 {
+                pre_toks.extend(upd.tokens.iter().map(|t| t.token_id));
+                if !pre_toks.is_empty() && refresh_thread.is_none() {
+                    let ctrl_bg = rt_ctrl.clone();
+                    let ref_dir_owned = fx.refreshed_dir.to_path_buf();
+                    refresh_thread = Some(std::thread::spawn(move || {
+                        ctrl_bg.refresh_weights_from_dir(&ref_dir_owned)
+                    }));
+                }
+                if upd.terminal.is_some() {
+                    done = true;
+                }
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    let post_refresh_status = refresh_thread
+        .expect("refresh must have been triggered mid-flight")
+        .join()
+        .expect("refresh thread")
+        .expect("valid weight refresh must succeed");
+    assert_eq!(
+        pre_toks, fx.expected_base_a,
+        "in-flight request active during refresh must finish with pre-refresh weights"
+    );
+    assert_eq!(post_refresh_status.weight_epoch, 1);
+    assert_eq!(post_refresh_status.dram_cached_blocks, 0);
+    assert_eq!(post_refresh_status.free_pages, clean_status.free_pages);
+    assert_eq!(post_refresh_status.free_slots, clean_status.free_slots);
+    assert!(
+        post_refresh_status
+            .system_fingerprint
+            .ends_with("-e1-g1-bi1")
+    );
+
+    // Identical prompt MUST miss invalidated epoch-0 prefix and match refreshed oracle.
+    handle
+        .submit(make_toy_req(
+            21,
+            "rl-tenant",
+            fx.prompt_a.to_vec(),
+            6,
+            History::Boundary {
+                turn_end_tokens: vec![8],
+            },
+            AbortFlag::new(),
+        ))
+        .expect("submit post-refresh req");
+    let post_out = collect_toy_requests(handle, &[21], None);
+    assert_eq!(post_out[&21].0, fx.expected_refreshed_a);
+    assert_ne!(post_out[&21].0, fx.expected_base_a);
+
+    // 3. Reject capability/state-altering swap_graph, then apply valid hot-swap (gen -> 2).
+    let swap_err = rt_ctrl
+        .swap_graph(
+            fx.bad_caps_graph.clone(),
+            vec![fx.artifact_dir.to_path_buf()],
+        )
+        .expect_err("state-geometry altering swap_graph must be rejected cleanly");
+    assert_eq!(swap_err.category, ErrorCategory::Verify);
+    assert_eq!(rt_ctrl.status().graph_generation, 1);
+    let swap_status = rt_ctrl
+        .swap_graph(fx.alt_graph.clone(), vec![fx.artifact_dir.to_path_buf()])
+        .expect("valid alt-residual swap_graph must succeed");
+    assert_eq!(swap_status.graph_generation, 2);
+    assert!(swap_status.system_fingerprint.ends_with("-e1-g2-bi1"));
+
+    handle
+        .submit(make_toy_req(
+            22,
+            "rl-tenant",
+            fx.prompt_a.to_vec(),
+            6,
+            History::Boundary {
+                turn_end_tokens: vec![8],
+            },
+            AbortFlag::new(),
+        ))
+        .expect("submit post-swap req");
+    let swap_out = collect_toy_requests(handle, &[22], None);
+    assert_eq!(swap_out[&22].0, fx.expected_refreshed_a);
+}
+
+fn verify_toy_multi_wave_soak(
+    handle: &makos_testing::sim::SchedulerHandle,
+    rt_ctrl: &makos::app::RuntimeController,
+    fx: &ToyResilienceFixtures<'_>,
+    clean_status: &makos::app::RuntimeStatusSnapshot,
+) {
+    use makos::model::History;
+    use makos::policy::{AbortFlag, FinishReason, TerminalState};
+
+    let vram_baseline = rt_ctrl
+        .refresh_status()
+        .expect("baseline vram")
+        .vram_used_bytes;
+    let prompt_b = vec![2u32, 6, 10, 14, 18, 22, 26, 30, 5, 9];
+    let expected_ref_b = toy_oracle_generate(fx.cfg, fx.refreshed_weights, &prompt_b, 6);
+    let expected_base_b = toy_oracle_generate(fx.cfg, fx.base_weights, &prompt_b, 6);
+    for wave in 0..2u64 {
+        let base_id = 100 + wave * 10;
+        let abort_flag = AbortFlag::new();
+        handle
+            .submit(make_toy_req(
+                base_id,
+                "soak-a",
+                fx.prompt_a.to_vec(),
+                6,
+                History::Boundary {
+                    turn_end_tokens: vec![8],
+                },
+                AbortFlag::new(),
+            ))
+            .expect("submit soak a");
+        handle
+            .submit(make_toy_req(
+                base_id + 1,
+                "soak-b",
+                prompt_b.clone(),
+                6,
+                History::Flat,
+                AbortFlag::new(),
+            ))
+            .expect("submit soak b");
+        handle
+            .submit(make_toy_req(
+                base_id + 2,
+                "soak-c",
+                prompt_b.clone(),
+                8,
+                History::Flat,
+                abort_flag.clone(),
+            ))
+            .expect("submit soak abort");
+        let wave_out = collect_toy_requests(
+            handle,
+            &[base_id, base_id + 1, base_id + 2],
+            Some((base_id + 2, abort_flag)),
+        );
+        let (exp_a, exp_b) = if wave == 0 {
+            (fx.expected_refreshed_a, expected_ref_b.as_slice())
+        } else {
+            (fx.expected_base_a, expected_base_b.as_slice())
+        };
+        assert_eq!(wave_out[&base_id].0, exp_a);
+        assert_eq!(wave_out[&(base_id + 1)].0, exp_b);
+        assert!(matches!(
+            wave_out[&(base_id + 2)].1,
+            TerminalState::Aborted | TerminalState::Finished(FinishReason::Length)
+        ));
+        if wave == 0 {
+            let st = rt_ctrl
+                .refresh_weights_from_dir(fx.initial_dir)
+                .expect("second weight refresh back to base");
+            assert_eq!(st.weight_epoch, 2);
+            let st2 = rt_ctrl
+                .swap_graph(fx.ref_graph.clone(), vec![fx.artifact_dir.to_path_buf()])
+                .expect("second graph swap back to reference");
+            assert_eq!(st2.graph_generation, 3);
+        }
+    }
+
+    let final_st = rt_ctrl
+        .refresh_weights_from_dir(fx.initial_dir)
+        .expect("final soak cleanup refresh");
+    assert_eq!(final_st.weight_epoch, 3);
+    assert_eq!(final_st.active_slots, 0);
+    assert!(!final_st.draining);
+    assert_eq!(final_st.dram_cached_blocks, 0);
+    assert_eq!(final_st.free_pages, clean_status.free_pages);
+    assert_eq!(final_st.free_slots, clean_status.free_slots);
+    assert!(
+        final_st.vram_used_bytes <= vram_baseline.saturating_add(4 * 1024 * 1024),
+        "VRAM grew unexpectedly across soak: baseline={vram_baseline}, final={}",
+        final_st.vram_used_bytes
+    );
+}
+
+#[test]
+fn toy_gpu_resilience_rl_refresh_hot_swap_batch_invariant_and_soak() {
+    use makos::app::{ModelRuntimeBundle, RuntimeController};
+    use makos::model::History;
+    use makos::policy::{
+        AbortFlag, BaselineParams, BaselineSchedulerFactory, FinishReason, TerminalState,
+    };
+    use makos_testing::gpu::{GpuSchedulerConfig, spawn_gpu_scheduler_with};
+
+    let ctx = CudaContext::new(0).expect("GPU 0 must be available for resilience/RL gate");
+    let target_sm = ctx.sm_tag();
+    let dir = work_dir("resilience_rl_soak");
+    let (init_art, cubin_art, alt_art, _so_art) = compile_toy_kernels(&dir, &target_sm);
+
+    let cfg = ToyModelConfig::default();
+    let base_weights = ToyWeights::deterministic(&cfg);
+    let refreshed_weights = mutate_toy_weights(&base_weights);
+    let prompt_a = vec![1u32, 5, 9, 13, 17, 21, 25, 29, 3, 7];
+    let prompt_b = vec![4u32, 8, 12, 16, 20, 24, 28, 2, 6, 10];
+    let expected_base_a = toy_oracle_generate(&cfg, &base_weights, &prompt_a, 6);
+    let expected_base_b = toy_oracle_generate(&cfg, &base_weights, &prompt_b, 6);
+    let expected_refreshed_a = toy_oracle_generate(&cfg, &refreshed_weights, &prompt_a, 6);
+    assert_ne!(
+        expected_base_a, expected_refreshed_a,
+        "mutated weights must produce distinct argmax trajectory"
+    );
+
+    let initial_dir = dir.join("weights_initial");
+    let refreshed_dir = dir.join("weights_refreshed");
+    let bad_weight_dir = dir.join("weights_bad_shape");
+    let bad_staging_dir = dir.join("weights_missing_staging");
+    fs::create_dir_all(&initial_dir).expect("mkdir initial");
+    fs::create_dir_all(&refreshed_dir).expect("mkdir refreshed");
+    let initial_st = initial_dir.join("model.safetensors");
+    base_weights
+        .write_safetensors_file(&cfg, &initial_st)
+        .expect("write initial weights");
+    refreshed_weights
+        .write_safetensors_file(&cfg, refreshed_dir.join("model.safetensors"))
+        .expect("write refreshed weights");
+    write_malformed_toy_checkpoints(&cfg, &base_weights, &bad_weight_dir, &bad_staging_dir);
+
+    let bundle_kernels = ToyKernelBundle {
+        init: init_art,
+        step: cubin_art,
+    };
+    verify_toy_workspace_ptr_invariance(ctx, &dir, &cfg, &initial_st, &bundle_kernels, &alt_art);
+
+    let pkg = ToyModelPackage::try_new(cfg.clone(), bundle_kernels.clone()).expect("pkg");
+    let raw_ref_graph = pkg.reference_graph();
+    let ref_verified = verify(raw_ref_graph.clone()).expect("verify ref graph");
+    let alt_cand = build_alt_residual_candidate(&cfg, &alt_art);
+    let alt_verified =
+        apply_patch(&raw_ref_graph, &alt_cand.op, &alt_cand.patch).expect("alt graph");
+    let bad_caps_verified = verify(
+        build_toy_step_graph(
+            &ToyModelConfig {
+                tokens_per_page: 4,
+                ..cfg.clone()
+            },
+            &bundle_kernels,
+        )
+        .expect("build bad_caps graph"),
+    )
+    .expect("verify bad_caps graph");
+
+    let rt_ctrl = RuntimeController::new();
+    let sched_bundle = ModelRuntimeBundle::new(Box::new(pkg), &initial_st, cfg.vocab_size as usize)
+        .with_artifact_roots(vec![dir.clone()])
+        .with_batch_limits(cfg.max_batch_tokens as usize, cfg.max_batch_seqs as usize)
+        .with_state_capacity(9, 6);
+    let sched_cfg = GpuSchedulerConfig {
+        eager_mode: false,
+        supports_sampling: true,
+        vericache_dram_frames: 32,
+        vericache_per_seq_dram_frames: Some(16),
+        vericache_tenant_id: "rl-tenant".to_owned(),
+        single_token_batch_buckets: vec![1, 2, 4],
+        batch_invariant: true,
+        runtime_controller: Some(rt_ctrl.clone()),
+        ..GpuSchedulerConfig::default()
+    };
+    let handle = spawn_gpu_scheduler_with(
+        sched_bundle,
+        None,
+        sched_cfg,
+        BaselineSchedulerFactory::new(BaselineParams {
+            max_batch_tokens: cfg.max_batch_tokens as usize,
+            max_batch_seqs: cfg.max_batch_seqs as usize,
+            max_prompt_chunk_tokens: cfg.max_batch_tokens as usize,
+            min_prefix_cache_tokens: 4,
+            ..BaselineParams::default()
+        })
+        .expect("baseline factory"),
+        None,
+        None,
+    )
+    .expect("spawn resilience sched");
+    assert!(handle.capabilities().batch_invariant);
+    let clean_status = rt_ctrl.refresh_status().expect("clean initial status");
+    assert_eq!(clean_status.active_slots, 0);
+    assert_eq!(clean_status.dram_cached_blocks, 0);
+    assert!(clean_status.free_pages > 0 && clean_status.free_slots > 0);
+
+    // Concurrent multi-tenant batch_invariant + mid-flight abort zero-cross-talk + VeriCache seed.
+    let abort_c = AbortFlag::new();
+    handle
+        .submit(make_toy_req(
+            1,
+            "rl-tenant",
+            prompt_a.clone(),
+            6,
+            History::Boundary {
+                turn_end_tokens: vec![8],
+            },
+            AbortFlag::new(),
+        ))
+        .expect("submit A");
+    handle
+        .submit(make_toy_req(
+            2,
+            "tenant-b",
+            prompt_b,
+            6,
+            History::Flat,
+            AbortFlag::new(),
+        ))
+        .expect("submit B");
+    handle
+        .submit(make_toy_req(
+            3,
+            "tenant-c",
+            prompt_a.clone(),
+            8,
+            History::Flat,
+            abort_c.clone(),
+        ))
+        .expect("submit C");
+    let bi_out = collect_toy_requests(&handle, &[1, 2, 3], Some((3, abort_c)));
+    assert_eq!(bi_out[&1].0, expected_base_a);
+    assert_eq!(bi_out[&2].0, expected_base_b);
+    assert!(matches!(
+        bi_out[&3].1,
+        TerminalState::Aborted | TerminalState::Finished(FinishReason::Length)
+    ));
+
+    // Drive GPU pool pressure with 4 distinct 20-token prompts (tokens_per_page=8 -> each seals
+    // 2 pages + 2 PerSeq slots = 8 pages + 8 slots on top of req 1's 1 page + 1 slot, strictly
+    // exceeding the 7 usable GPU pages and 3 usable PerSeq slots so cold blocks spill to DRAM).
+    for (idx, seed) in [3u32, 7, 11, 15].into_iter().enumerate() {
+        let p: Vec<u32> = (0..20u32)
+            .map(|k| (seed + k * 3) % cfg.vocab_size)
+            .collect();
+        handle
+            .submit(make_toy_req(
+                10 + idx as u64,
+                "rl-tenant",
+                p,
+                6,
+                History::Boundary {
+                    turn_end_tokens: vec![8, 16],
+                },
+                AbortFlag::new(),
+            ))
+            .expect("submit DRAM spill pressure req");
+    }
+    let spill_out = collect_toy_requests(&handle, &[10, 11, 12, 13], None);
+    for id in [10u64, 11, 12, 13] {
+        assert_eq!(
+            spill_out[&id].1,
+            TerminalState::Finished(FinishReason::Length),
+            "DRAM spill pressure request {id} must finish cleanly"
+        );
+    }
+
+    let fx = ToyResilienceFixtures {
+        cfg: &cfg,
+        base_weights: &base_weights,
+        refreshed_weights: &refreshed_weights,
+        artifact_dir: &dir,
+        initial_dir: &initial_dir,
+        refreshed_dir: &refreshed_dir,
+        bad_weight_dir: &bad_weight_dir,
+        bad_staging_dir: &bad_staging_dir,
+        ref_graph: &ref_verified,
+        alt_graph: &alt_verified,
+        bad_caps_graph: &bad_caps_verified,
+        prompt_a: &prompt_a,
+        expected_base_a: &expected_base_a,
+        expected_refreshed_a: &expected_refreshed_a,
+    };
+    verify_toy_refresh_and_swap(&handle, &rt_ctrl, &fx, &clean_status);
+    verify_toy_multi_wave_soak(&handle, &rt_ctrl, &fx, &clean_status);
+
+    handle.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }

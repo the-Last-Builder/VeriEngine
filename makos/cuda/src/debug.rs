@@ -71,6 +71,12 @@ impl<'a> EngineDebug<'a> {
     pub fn captured_graph_count(&self) -> usize {
         self.engine.debug_captured_graph_count()
     }
+
+    /// Permanent device address and byte capacity of the shared `workspace_arena`, if allocated.
+    #[must_use]
+    pub fn workspace_arena_ptr(&self) -> Option<(u64, usize)> {
+        self.engine.debug_workspace_arena_ptr()
+    }
 }
 
 impl EngineDebug<'_> {

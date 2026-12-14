@@ -165,6 +165,7 @@ pub(super) async fn chat_completions_handler(
             .as_ref()
             .and_then(|o| o.include_usage)
             .unwrap_or(false),
+        system_fingerprint: engine.current_system_fingerprint(),
     };
     tracing::debug!(
         request_id = %meta.id,
@@ -264,7 +265,7 @@ async fn run_chat_non_stream(
             meta.prompt_len,
             collected.completion_tokens,
         )),
-        system_fingerprint: None,
+        system_fingerprint: Some(meta.system_fingerprint),
         service_tier: DEFAULT_SERVICE_TIER.to_owned(),
     })
 }
@@ -348,7 +349,7 @@ async fn run_chat_sse(
             object: "chat.completion.chunk".to_owned(),
             created: meta.created,
             model: meta.model.clone(),
-            system_fingerprint: None,
+            system_fingerprint: Some(meta.system_fingerprint.clone()),
             choices: vec![ChatStreamChoice {
                 index: 0,
                 delta: ChatMessageDelta {
@@ -377,7 +378,7 @@ async fn run_chat_sse(
                 object: "chat.completion.chunk".to_owned(),
                 created: meta.created,
                 model: meta.model,
-                system_fingerprint: None,
+                system_fingerprint: Some(meta.system_fingerprint),
                 choices: Vec::new(),
                 usage: Some(usage_from_counts(
                     meta.prompt_len,
@@ -416,7 +417,7 @@ async fn emit_chat_delta(
             object: "chat.completion.chunk".to_owned(),
             created: meta.created,
             model: meta.model.clone(),
-            system_fingerprint: None,
+            system_fingerprint: Some(meta.system_fingerprint.clone()),
             choices: vec![ChatStreamChoice {
                 index: 0,
                 delta: ChatMessageDelta {

@@ -910,8 +910,10 @@ impl<B: ExecutionBackend> Scheduler for StarterScheduler<B> {
             });
         }
 
-        // 4. Admit eligible waiting requests and build one unified mixed batch.
-        self.admit_waiting(ledger)?;
+        // 4. Admit eligible waiting requests (paused while backend drains) and build one batch.
+        if !self.backend.is_draining() {
+            self.admit_waiting(ledger)?;
+        }
         if self.active.is_empty() {
             self.refresh_metrics();
             return Ok(());
@@ -1194,9 +1196,10 @@ impl<B: ExecutionBackend> Scheduler for StarterScheduler<B> {
     }
 
     fn has_pending_backend_work(&self) -> bool {
-        !self.waiting.is_empty()
-            && self.active.is_empty()
-            && self.current_pool_stats().quarantined_slots > 0
+        self.backend.has_pending_backend_work()
+            || (!self.waiting.is_empty()
+                && self.active.is_empty()
+                && self.current_pool_stats().quarantined_slots > 0)
     }
 
     fn poll_idle(&mut self) -> Result<(), FatalEngineError> {

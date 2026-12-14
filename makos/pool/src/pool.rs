@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vericache::{
-    ArenaId, CacheError, FreeFence, MutBlock, ObjectKey, PollReport, PublishOutcome, SealMode,
-    StreamId, TenantId, TierKind, VeriCache,
+    ArenaId, CacheError, EvictMode, FreeFence, MutBlock, ObjectKey, PollReport, PublishOutcome,
+    SealMode, StreamId, TenantId, TierKind, VeriCache,
 };
 
 use crate::keys::{KeyNamespace, MediaSpan, PrefixHasher};
@@ -92,6 +92,84 @@ impl Pool {
     /// Content-addressed key namespace used when freezing and hydrating pages and slots.
     pub fn namespace(&self) -> &KeyNamespace {
         &self.namespace
+    }
+
+    /// Monotonic weight epoch scoping all content-addressed keys derived by this pool.
+    #[must_use]
+    pub const fn weight_epoch(&self) -> u64 {
+        self.namespace.weight_epoch()
+    }
+
+    /// Advances the pool's monotonic weight epoch to `new_epoch` (`new_epoch > current`),
+    /// unlinking all resident blocks across [`PAGED_ARENA`] and [`PER_SEQ_ARENA`] on every local
+    /// tier (`Gpu`, `Dram`, `Nvme`) for every tenant and reclaiming newly retired slots.
+    ///
+    /// Pinned blocks (for example active RDMA P/D exports) are unlinked safely without aborting
+    /// the epoch transition and reclaim automatically once unpinned.
+    pub fn set_weight_epoch(
+        &mut self,
+        cache: &mut VeriCache,
+        new_epoch: u64,
+    ) -> Result<usize, PoolError> {
+        let current = self.namespace.weight_epoch();
+        if new_epoch <= current {
+            return Err(PoolError::InvalidLength {
+                detail: format!(
+                    "weight_epoch must advance monotonically: requested {new_epoch}, current {current}"
+                ),
+            });
+        }
+        let arenas = [PAGED_ARENA, PER_SEQ_ARENA];
+        let tiers = [TierKind::Gpu, TierKind::Dram, TierKind::Nvme];
+        let mut unlinked = 0usize;
+        let mut entries = Vec::new();
+        for arena in arenas {
+            for tier in tiers {
+                if cache.tier_stats(arena, tier).is_none() {
+                    continue;
+                }
+                entries.clear();
+                cache.snapshot_resident(arena, tier, &mut entries);
+                for entry in &entries {
+                    match cache.evict_for_tenant(
+                        entry.tenant,
+                        arena,
+                        entry.key,
+                        tier,
+                        EvictMode::Unlink,
+                    ) {
+                        Ok(()) => unlinked = unlinked.saturating_add(1),
+                        Err(CacheError::Pinned { .. } | CacheError::NotFound { .. }) => {}
+                        Err(err) => return Err(map_cache_err(err)),
+                    }
+                }
+            }
+        }
+        let _ = self.poll(cache)?;
+        for arena in arenas {
+            for tier in tiers {
+                if cache.tier_stats(arena, tier).is_some() {
+                    let _ = cache.reclaim(arena, tier, usize::MAX);
+                }
+            }
+        }
+        self.namespace = self.namespace.clone().with_weight_epoch(new_epoch);
+        Ok(unlinked)
+    }
+
+    /// Total published and sealing cached blocks across [`PAGED_ARENA`] and [`PER_SEQ_ARENA`] on
+    /// `tier`.
+    #[must_use]
+    pub fn cached_tier_blocks(&self, cache: &VeriCache, tier: TierKind) -> usize {
+        let mut total = 0usize;
+        for arena in [PAGED_ARENA, PER_SEQ_ARENA] {
+            if let Some(stats) = cache.tier_stats(arena, tier) {
+                total = total
+                    .saturating_add(usize::try_from(stats.published_blocks).unwrap_or(usize::MAX))
+                    .saturating_add(usize::try_from(stats.sealing_blocks).unwrap_or(usize::MAX));
+            }
+        }
+        total
     }
 
     /// Returns current capacity and free counts across [`PAGED_ARENA`] and [`PER_SEQ_ARENA`].

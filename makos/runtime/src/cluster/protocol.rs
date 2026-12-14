@@ -84,6 +84,7 @@ pub(crate) struct WorkerInitSpec {
     pub(crate) per_seq_slots: u32,
     pub(crate) vocab_size: usize,
     pub(crate) eager_mode: bool,
+    pub(crate) batch_invariant: bool,
     pub(crate) vericache_dram_frames: u32,
     pub(crate) vericache_per_seq_dram_frames: Option<u32>,
     pub(crate) vericache_nvme_dir: Option<PathBuf>,
@@ -143,6 +144,18 @@ pub(crate) struct WorkerPoolStats {
     pub(crate) total_slots: usize,
     pub(crate) free_slots: usize,
     pub(crate) quarantined_slots: usize,
+}
+
+/// Per-worker CUDA-thread VRAM, host RSS, epoch/generation, and cold-tier cache occupancy snapshot.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct WorkerMemorySnapshot {
+    pub(crate) vram_used_bytes: u64,
+    pub(crate) vram_total_bytes: u64,
+    pub(crate) rss_bytes: u64,
+    pub(crate) dram_cached_blocks: usize,
+    pub(crate) nvme_cached_blocks: usize,
+    pub(crate) weight_epoch: u64,
+    pub(crate) graph_generation: u64,
 }
 
 /// Serializable `TierKind` mirror for wire framing.
@@ -329,6 +342,20 @@ pub(crate) enum WorkerCommand {
         req_id: u64,
         timeout_ms: u64,
     },
+    SampleMemoryStatus,
+    BeginPrepareWeights {
+        weights_dir: PathBuf,
+    },
+    BeginPrepareGraphSwap {
+        graph: StepGraph,
+        extra_artifact_roots: Vec<PathBuf>,
+    },
+    PollPrepare,
+    AbortPrepared,
+    CommitPreparedWeights {
+        new_epoch: u64,
+    },
+    CommitPreparedGraphSwap,
     Shutdown,
 }
 
@@ -377,6 +404,12 @@ pub(crate) enum WorkerAck {
     PdExported {
         manifest: PdRankManifest,
     },
+    MemoryStatus(WorkerMemorySnapshot),
+    PreparePending,
+    PrepareReady,
+    /// Non-fatal preparation failure (never triggers whole-group worker SIGKILL).
+    PrepareErr(WireDiagnostic),
+    AdminCommitted(WorkerMemorySnapshot),
     PoolErr(WirePoolError),
     Fatal(WireDiagnostic),
 }

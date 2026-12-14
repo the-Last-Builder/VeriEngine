@@ -12,10 +12,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use makos_contract::{
@@ -23,28 +23,34 @@ use makos_contract::{
     state_specs_from_graph,
 };
 use makos_cuda::{
-    BufferHandle, CacheSession, CudaContext, Engine, EngineConfig, ProgramHandle,
-    StatePoolCapacity, UnixGroupBootstrap, VarHandle, exit_process_immediate,
-    pin_current_process_to_device_numa,
+    BufferHandle, CacheSession, CudaContext, Engine, EngineConfig, PreparedGraphSwap,
+    PreparedWeightRefresh, ProgramHandle, StatePoolCapacity, UnixGroupBootstrap, VarHandle,
+    exit_process_immediate, pin_current_process_to_device_numa, prepare_graph_swap_off_thread,
+    prepare_weight_refresh_from_dir,
 };
-use makos_pool::{Denied, Lease, MediaSpan, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, StreamId};
+use makos_pool::{
+    Denied, Lease, MediaSpan, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, StreamId, TierKind,
+};
 use makos_step::{
     Access, BufferDecl, BufferKind, CallArg, DType, Diagnostic, LaunchAction, ProgramKind,
-    graph_ir, verify,
+    StepGraph, VerifiedStepGraph, graph_ir, verify,
 };
 use makos_weights::SafetensorsDir;
 
 use crate::cache_ops::{apply_and_fence_copy_plan, ensure_nvme_staging_slot, prepare_gpu_capacity};
 use crate::cluster::protocol::{
     WORKER_CONTROL_SOCK_ENV, WORKER_LIFELINE_SOCK_ENV, WireDiagnostic, WirePoolError, WireTier,
-    WorkerAck, WorkerCommand, WorkerInitSpec, WorkerLeaseMeta, WorkerPoolStats,
-    decode_command_body, read_command_frame, read_frame, write_ack_frame, write_frame,
+    WorkerAck, WorkerCommand, WorkerInitSpec, WorkerLeaseMeta, WorkerMemorySnapshot,
+    WorkerPoolStats, decode_command_body, read_command_frame, read_frame, write_ack_frame,
+    write_frame,
 };
+use crate::controller::sample_process_rss_bytes;
 use crate::pd::{PdImportSyncParams, PdRankRuntime};
 use crate::runner::{
     DraftLogitsBinding, DraftTokensBinding, OutputBatchShape, bytes_to_f32_into,
     discover_draft_bindings, extract_draft_logits_f32, extract_draft_tokens_u32,
     extract_sampled_tokens_from_raw, extract_tail_logits_rows, map_pool_err,
+    validate_swap_capabilities,
 };
 use crate::state_layout::StateRuntimeLayout;
 use crate::topology::distributed_key_context_from_graph;
@@ -244,10 +250,29 @@ fn recv_command_polling_pd(
     decode_command_body(&body, "worker.recv_cmd.parse")
 }
 
+enum PreparedWorkerPayload {
+    Weights(PreparedWeightRefresh),
+    GraphSwap {
+        prepared: Box<PreparedGraphSwap>,
+        verified: Box<VerifiedStepGraph>,
+    },
+}
+
+enum WorkerPrepareJob {
+    Running(JoinHandle<Result<PreparedWorkerPayload, Diagnostic>>),
+    Ready(PreparedWorkerPayload),
+}
+
 struct WorkerState {
     rank: u32,
     is_logits_rank: bool,
+    require_token_ids: bool,
     vocab_size: usize,
+    max_context_tokens: usize,
+    serving_bindings: ServingBindings,
+    base_artifact_roots: Vec<PathBuf>,
+    logits_dtype: Option<DType>,
+    max_speculative_tokens: usize,
     engine: Engine,
     session: CacheSession,
     pool: Pool,
@@ -256,6 +281,7 @@ struct WorkerState {
     pad_lease: Option<Lease>,
     leases: BTreeMap<u64, Lease>,
     pd_runtime: Option<PdRankRuntime>,
+    prepare_job: Option<WorkerPrepareJob>,
 }
 
 impl WorkerState {
@@ -313,6 +339,13 @@ impl WorkerState {
 
         let ctx = CudaContext::new(init.device_ordinal)?;
         let store = SafetensorsDir::open(&init.weights_path)?;
+        let base_artifact_roots = init.artifact_roots.clone();
+        let logits_dtype = projected.outputs.get(&OutputRole::Logits).and_then(|name| {
+            let g_ir = graph_ir(verified.graph());
+            g_ir.buf_id(name)
+                .and_then(|id| g_ir.buf(id))
+                .map(|b| b.dtype)
+        });
         let engine = Engine::load(
             ctx,
             verified,
@@ -323,9 +356,9 @@ impl WorkerState {
                 ranks: init.ranks,
                 eager_mode: init.eager_mode,
                 disable_workspace_reuse: false,
+                batch_invariant: init.batch_invariant,
                 weight_bindings: init.weight_bindings,
                 bootstrap,
-                ..EngineConfig::default()
             },
         )?;
 
@@ -402,7 +435,13 @@ impl WorkerState {
             Self {
                 rank: init.rank,
                 is_logits_rank: init.is_logits_rank,
+                require_token_ids: init.require_token_ids,
                 vocab_size: init.vocab_size,
+                max_context_tokens: init.max_context_tokens,
+                serving_bindings: init.serving_bindings,
+                base_artifact_roots,
+                logits_dtype,
+                max_speculative_tokens: projected.capabilities.max_speculative_tokens,
                 engine,
                 session,
                 pool,
@@ -411,6 +450,7 @@ impl WorkerState {
                 pad_lease,
                 leases: BTreeMap::new(),
                 pd_runtime,
+                prepare_job: None,
             },
             ready,
         ))
@@ -433,6 +473,7 @@ impl WorkerState {
             };
             if matches!(cmd, WorkerCommand::Shutdown) {
                 graceful.store(true, Ordering::Release);
+                self.abort_prepare_job();
                 self.leases.clear();
                 self.pad_lease = None;
                 let _ = self.pool.poll(self.session.cache_mut());
@@ -607,7 +648,247 @@ impl WorkerState {
             WorkerCommand::PdRevokeExport { req_id, timeout_ms } => {
                 self.cmd_pd_revoke_export(req_id, timeout_ms)
             }
+            WorkerCommand::SampleMemoryStatus => {
+                WorkerAck::MemoryStatus(self.sample_memory_status())
+            }
+            WorkerCommand::BeginPrepareWeights { weights_dir } => {
+                self.cmd_begin_prepare_weights(weights_dir)
+            }
+            WorkerCommand::BeginPrepareGraphSwap {
+                graph,
+                extra_artifact_roots,
+            } => self.cmd_begin_prepare_graph_swap(graph, extra_artifact_roots),
+            WorkerCommand::PollPrepare => self.cmd_poll_prepare(),
+            WorkerCommand::AbortPrepared => {
+                self.abort_prepare_job();
+                WorkerAck::Ok
+            }
+            WorkerCommand::CommitPreparedWeights { new_epoch } => {
+                self.cmd_commit_prepared_weights(new_epoch)
+            }
+            WorkerCommand::CommitPreparedGraphSwap => self.cmd_commit_prepared_graph_swap(),
             WorkerCommand::Shutdown => WorkerAck::Ok,
+        }
+    }
+
+    fn abort_prepare_job(&mut self) {
+        if let Some(WorkerPrepareJob::Running(jh)) = self.prepare_job.take() {
+            let _ = jh.join();
+        }
+    }
+
+    fn sample_memory_status(&self) -> WorkerMemorySnapshot {
+        let (free, total) = self.engine.context().memory_info().unwrap_or((0, 0));
+        WorkerMemorySnapshot {
+            vram_used_bytes: total.saturating_sub(free),
+            vram_total_bytes: total,
+            rss_bytes: sample_process_rss_bytes(),
+            dram_cached_blocks: self
+                .pool
+                .cached_tier_blocks(self.session.cache(), TierKind::Dram),
+            nvme_cached_blocks: self
+                .pool
+                .cached_tier_blocks(self.session.cache(), TierKind::Nvme),
+            weight_epoch: self.pool.weight_epoch(),
+            graph_generation: self.engine.active_graph_generation(),
+        }
+    }
+
+    fn cmd_begin_prepare_weights(&mut self, weights_dir: PathBuf) -> WorkerAck {
+        self.abort_prepare_job();
+        let spec = makos_cuda::engine_weight_refresh_spec(&self.engine);
+        let handle = thread::spawn(move || {
+            prepare_weight_refresh_from_dir(&weights_dir, &spec).map(PreparedWorkerPayload::Weights)
+        });
+        self.prepare_job = Some(WorkerPrepareJob::Running(handle));
+        WorkerAck::Ok
+    }
+
+    fn cmd_begin_prepare_graph_swap(
+        &mut self,
+        graph: StepGraph,
+        extra_artifact_roots: Vec<PathBuf>,
+    ) -> WorkerAck {
+        self.abort_prepare_job();
+        let active_graph = self.engine.active_graph().clone();
+        let sm = self.engine.context().compute_capability();
+        let mut roots = extra_artifact_roots;
+        roots.extend(self.base_artifact_roots.clone());
+        let serving = self.serving_bindings.clone();
+        let is_logits = self.is_logits_rank;
+        let require_token_ids = self.require_token_ids;
+        let max_ctx = self.max_context_tokens;
+        let old_sampled = self.hot.sampled.is_some();
+        let old_spec = self.max_speculative_tokens;
+        let old_logits_dtype = self.logits_dtype;
+        let rank = self.rank;
+
+        let handle = thread::spawn(move || {
+            let verified = verify(graph).map_err(|errs| {
+                Diagnostic::verify(
+                    format!("worker[{rank}].swap_graph"),
+                    "0 static verification errors",
+                    format!("{} errors", errs.len()),
+                    errs.to_string(),
+                )
+            })?;
+            let _ = GraphRoleBindings::project_for_stage(
+                &verified,
+                &serving,
+                max_ctx,
+                None,
+                StageRoleRequirements {
+                    require_token_ids,
+                    require_output_logits: is_logits,
+                },
+            )
+            .map_err(|errs| {
+                Diagnostic::verify(
+                    format!("worker[{rank}].swap_graph.roles"),
+                    "valid stage role projection",
+                    format!("{} errors", errs.len()),
+                    errs.to_string(),
+                )
+            })?;
+            if is_logits && let Some(dtype) = old_logits_dtype {
+                let _ = validate_swap_capabilities(
+                    &serving,
+                    dtype,
+                    old_sampled,
+                    old_spec,
+                    max_ctx,
+                    &verified,
+                )?;
+            }
+            let prepared =
+                prepare_graph_swap_off_thread(&active_graph, sm, verified.clone(), roots)?;
+            Ok(PreparedWorkerPayload::GraphSwap {
+                prepared: Box::new(prepared),
+                verified: Box::new(verified),
+            })
+        });
+        self.prepare_job = Some(WorkerPrepareJob::Running(handle));
+        WorkerAck::Ok
+    }
+
+    fn cmd_poll_prepare(&mut self) -> WorkerAck {
+        match self.prepare_job.take() {
+            None => WorkerAck::PrepareErr(
+                Diagnostic::caller_api(
+                    format!("worker[{}].PollPrepare", self.rank),
+                    "active prepare job",
+                    "none",
+                    "no prepare job is active on worker",
+                )
+                .into(),
+            ),
+            Some(WorkerPrepareJob::Ready(payload)) => {
+                self.prepare_job = Some(WorkerPrepareJob::Ready(payload));
+                WorkerAck::PrepareReady
+            }
+            Some(WorkerPrepareJob::Running(jh)) => {
+                if !jh.is_finished() {
+                    self.prepare_job = Some(WorkerPrepareJob::Running(jh));
+                    return WorkerAck::PreparePending;
+                }
+                match jh.join() {
+                    Ok(Ok(payload)) => {
+                        self.prepare_job = Some(WorkerPrepareJob::Ready(payload));
+                        WorkerAck::PrepareReady
+                    }
+                    Ok(Err(diag)) => WorkerAck::PrepareErr(diag.into()),
+                    Err(_) => WorkerAck::PrepareErr(
+                        Diagnostic::cuda_driver(
+                            format!("worker[{}].PollPrepare", self.rank),
+                            "completed CPU prepare thread",
+                            "thread panicked",
+                            "worker prepare thread terminated unexpectedly",
+                        )
+                        .into(),
+                    ),
+                }
+            }
+        }
+    }
+
+    fn cmd_commit_prepared_weights(&mut self, new_epoch: u64) -> WorkerAck {
+        let Some(WorkerPrepareJob::Ready(PreparedWorkerPayload::Weights(prepared))) =
+            self.prepare_job.take()
+        else {
+            return WorkerAck::PrepareErr(
+                Diagnostic::caller_api(
+                    format!("worker[{}].CommitPreparedWeights", self.rank),
+                    "ready PreparedWeightRefresh",
+                    "missing or wrong prepared payload",
+                    "CommitPreparedWeights called before PrepareReady",
+                )
+                .into(),
+            );
+        };
+        if let Err(err) = makos_cuda::engine_commit_prepared_weights(&mut self.engine, &prepared) {
+            return WorkerAck::PrepareErr(err.into());
+        }
+        if let Err(err) = self
+            .pool
+            .set_weight_epoch(self.session.cache_mut(), new_epoch)
+        {
+            return WorkerAck::Fatal(map_pool_err(err).into());
+        }
+        WorkerAck::AdminCommitted(self.sample_memory_status())
+    }
+
+    fn cmd_commit_prepared_graph_swap(&mut self) -> WorkerAck {
+        let Some(WorkerPrepareJob::Ready(PreparedWorkerPayload::GraphSwap { prepared, verified })) =
+            self.prepare_job.take()
+        else {
+            return WorkerAck::PrepareErr(
+                Diagnostic::caller_api(
+                    format!("worker[{}].CommitPreparedGraphSwap", self.rank),
+                    "ready PreparedGraphSwap",
+                    "missing or wrong prepared payload",
+                    "CommitPreparedGraphSwap called before PrepareReady",
+                )
+                .into(),
+            );
+        };
+        let projected = match GraphRoleBindings::project_for_stage(
+            &verified,
+            &self.serving_bindings,
+            self.max_context_tokens,
+            None,
+            StageRoleRequirements {
+                require_token_ids: self.require_token_ids,
+                require_output_logits: self.is_logits_rank,
+            },
+        ) {
+            Ok(p) => p,
+            Err(errs) => {
+                return WorkerAck::PrepareErr(
+                    Diagnostic::verify(
+                        format!("worker[{}].CommitPreparedGraphSwap", self.rank),
+                        "valid stage role projection",
+                        format!("{} errors", errs.len()),
+                        errs.to_string(),
+                    )
+                    .into(),
+                );
+            }
+        };
+        if let Err(err) = makos_cuda::engine_commit_prepared_graph_swap(&mut self.engine, *prepared)
+        {
+            return WorkerAck::PrepareErr(err.into());
+        }
+        match build_worker_hot_handles(
+            &self.engine,
+            &projected,
+            &self.serving_bindings,
+            self.is_logits_rank,
+        ) {
+            Ok(hot) => {
+                self.hot = hot;
+                WorkerAck::AdminCommitted(self.sample_memory_status())
+            }
+            Err(err) => WorkerAck::Fatal(err.into()),
         }
     }
 

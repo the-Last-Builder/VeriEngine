@@ -23,8 +23,8 @@ use crate::ModelRuntimeBundle;
 use crate::cluster::backend::ClusterLease;
 use crate::cluster::protocol::{
     WORKER_CONTROL_SOCK_ENV, WORKER_LIFELINE_SOCK_ENV, WireDiagnostic, WireTier, WorkerAck,
-    WorkerCommand, WorkerInitSpec, WorkerLeaseMeta, WorkerReadyInfo, read_ack_frame, read_frame,
-    write_command_frame, write_frame,
+    WorkerCommand, WorkerInitSpec, WorkerLeaseMeta, WorkerMemorySnapshot, WorkerReadyInfo,
+    read_ack_frame, read_frame, write_command_frame, write_frame,
 };
 use crate::pd::{PdDiscoveryServer, PdEndpointConfig, query_peer_rank_addrs};
 use crate::runner::{ShapeBucketingConfig, max_speculative_k_from_graph};
@@ -34,6 +34,7 @@ use crate::vericache::RunTurnOutput;
 
 static NEXT_CLUSTER_DIR_ID: AtomicU64 = AtomicU64::new(1);
 const STARTUP_TIMEOUT_SECS: u64 = 60;
+pub(crate) const ADMIN_COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) struct WorkerConn {
     pub(crate) rank: u32,
@@ -115,6 +116,7 @@ fn build_worker_init_spec(
         per_seq_slots: ctx.bundle.per_seq_slots,
         vocab_size: ctx.bundle.vocab_size,
         eager_mode: ctx.opts.eager_mode,
+        batch_invariant: ctx.opts.batch_invariant,
         vericache_dram_frames: ctx.opts.vericache_dram_frames,
         vericache_per_seq_dram_frames: ctx.opts.vericache_per_seq_dram_frames,
         vericache_nvme_dir: ctx
@@ -234,6 +236,7 @@ fn pack_rank_step_command(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClusterSessionOpts {
     pub(crate) eager_mode: bool,
+    pub(crate) batch_invariant: bool,
     pub(crate) vericache_dram_frames: u32,
     pub(crate) vericache_per_seq_dram_frames: Option<u32>,
     pub(crate) vericache_nvme_dir: Option<PathBuf>,
@@ -257,7 +260,10 @@ pub struct ClusterRunner<'a> {
     pub(crate) state_specs: Vec<StateSpec>,
     pub(crate) supports_in_graph_sampled_tokens: bool,
     pub(crate) max_speculative_tokens: usize,
+    pub(crate) logits_dtype: makos_step::DType,
     pub(crate) manifest_sha256: String,
+    pub(crate) weight_epoch: u64,
+    pub(crate) graph_generation: u64,
     pub(crate) max_context_tokens: usize,
     pub(crate) last_program_name: String,
     pub(crate) pd_discovery: Option<PdDiscoveryServer>,
@@ -595,6 +601,18 @@ impl<'a> ClusterRunner<'a> {
             )
         })?;
         let manifest_sha256 = sha256_hex(&manifest_bytes);
+        let logits_idx_pre = usize::try_from(topology.logits_rank()).unwrap_or(0);
+        let logits_dtype = rank_graphs[logits_idx_pre]
+            .serving_bindings
+            .outputs
+            .get(&makos_contract::OutputRole::Logits)
+            .and_then(|name| {
+                let g_ir = graph_ir(&rank_graphs[logits_idx_pre].graph);
+                g_ir.buf_id(name)
+                    .and_then(|id| g_ir.buf(id))
+                    .map(|b| b.dtype)
+            })
+            .unwrap_or(makos_step::DType::F32);
 
         let (socket_dir, cleanup_socket_dir) = match topology.socket_dir() {
             Some(dir) => {
@@ -642,7 +660,7 @@ impl<'a> ClusterRunner<'a> {
             }
         };
 
-        let logits_idx = topology.logits_rank() as usize;
+        let logits_idx = usize::try_from(topology.logits_rank()).unwrap_or(0);
         let supports_in_graph_sampled_tokens = worker_conns[logits_idx]
             .ready
             .supports_in_graph_sampled_tokens;
@@ -695,7 +713,10 @@ impl<'a> ClusterRunner<'a> {
             state_specs,
             supports_in_graph_sampled_tokens,
             max_speculative_tokens,
+            logits_dtype,
             manifest_sha256,
+            weight_epoch: 0,
+            graph_generation: 1,
             max_context_tokens: caps.max_context_tokens,
             last_program_name: String::new(),
             pd_discovery,
@@ -837,6 +858,60 @@ impl<'a> ClusterRunner<'a> {
     ) -> Result<Vec<WorkerAck>, Diagnostic> {
         let timeout = self.topology.step_timeout();
         self.broadcast_command_timeout(cmd, timeout)
+    }
+
+    pub(crate) fn sample_cluster_memory_status(
+        &mut self,
+    ) -> Result<WorkerMemorySnapshot, Diagnostic> {
+        let acks = self.broadcast_command(&WorkerCommand::SampleMemoryStatus)?;
+        let mut agg = WorkerMemorySnapshot::default();
+        let mut first = true;
+        for ack in acks {
+            match ack {
+                WorkerAck::MemoryStatus(snap) => {
+                    agg.vram_used_bytes = agg.vram_used_bytes.saturating_add(snap.vram_used_bytes);
+                    agg.vram_total_bytes =
+                        agg.vram_total_bytes.saturating_add(snap.vram_total_bytes);
+                    agg.rss_bytes = agg.rss_bytes.saturating_add(snap.rss_bytes);
+                    if first {
+                        agg.dram_cached_blocks = snap.dram_cached_blocks;
+                        agg.nvme_cached_blocks = snap.nvme_cached_blocks;
+                        agg.weight_epoch = snap.weight_epoch;
+                        agg.graph_generation = snap.graph_generation;
+                        first = false;
+                    } else {
+                        agg.dram_cached_blocks =
+                            agg.dram_cached_blocks.min(snap.dram_cached_blocks);
+                        agg.nvme_cached_blocks =
+                            agg.nvme_cached_blocks.min(snap.nvme_cached_blocks);
+                    }
+                }
+                other => {
+                    return Err(Diagnostic::cuda_driver(
+                        "ClusterRunner::sample_cluster_memory_status",
+                        "MemoryStatus ack",
+                        format!("{other:?}"),
+                        "unexpected worker ack during SampleMemoryStatus",
+                    ));
+                }
+            }
+        }
+        Ok(agg)
+    }
+
+    pub(crate) fn update_homogeneous_graph_metadata(
+        &mut self,
+        graph: &StepGraph,
+        new_manifest_sha256: String,
+    ) {
+        let ir = graph_ir(graph);
+        let declared_inputs: BTreeSet<String> = ir.buffers.iter().map(|b| b.name.clone()).collect();
+        let declared_vars: BTreeSet<String> = ir.vars.iter().map(|v| v.name.clone()).collect();
+        for w in &mut self.workers {
+            w.declared_inputs = declared_inputs.clone();
+            w.declared_vars = declared_vars.clone();
+        }
+        self.manifest_sha256 = new_manifest_sha256;
     }
 
     /// Sends per-rank distinct commands (pipelined to all `W` workers first) and collects all

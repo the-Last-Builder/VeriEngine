@@ -14,7 +14,7 @@ mod executor;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,9 +24,12 @@ use makos_pool::CopyPlan;
 use makos_step::{
     Access, BufferKind, ProgramKind, StepGraph, VerifiedStepGraph, verify_swap_graph_compatible,
 };
-use makos_weights::{RankAssignment, WeightBindings};
+use makos_weights::{RankAssignment, WeightBindings, resolve_weight_bind};
 
-use compile::{CompileGraphInput, CompiledGraph, preverify_graph_artifacts};
+use compile::{
+    CompileGraphInput, CompiledGraph, PreloadedModules, preverify_graph_artifacts,
+    preverify_graph_artifacts_for_sm,
+};
 use compiled::{GraphBufferBacking, GraphBufferEntry};
 use derive::run_init_programs;
 use distributed::DistributedState;
@@ -35,7 +38,7 @@ use executor::GraphExecutor;
 use crate::error::CudaError;
 use crate::state_pool::{ComputeStreamRef, StatePoolCapacity, StatePools};
 use crate::sys::{CudaContext, UnixGroupBootstrap};
-use crate::weights::{Tensors, WeightStore};
+use crate::weights::{PreparedWeightRefresh, Tensors, WeightRefreshSpec, WeightStore};
 
 // ============================================================================
 // Public Opaque Handles (Zero String Lookup on Hot Path)
@@ -173,6 +176,7 @@ impl Engine {
             artifact_roots: &config.artifact_roots,
             preloaded_modules: Some(preloaded_modules),
             disable_workspace_reuse: config.disable_workspace_reuse,
+            reusable_workspace: None,
         })?;
         let mut executor = GraphExecutor::new(Arc::clone(&ctx), &compiled, config.batch_invariant)?;
 
@@ -206,7 +210,8 @@ impl Engine {
 
     /// Hot-reloads a new [`VerifiedStepGraph`] at a step boundary while reusing 100% of resident
     /// weights, carry buffers, distributed VMM/Peer/Multicast/NCCL state, permanent
-    /// [`StatePools`], and compute streams.
+    /// [`StatePools`], existing `workspace_arena` when capacity suffices (zero 2x workspace VRAM
+    /// spike), and compute streams.
     ///
     /// Atomic on failure: if `new_verified` fails `swap_graph` compatibility, SHA-256, SM, or
     /// ABI checks, the previously active graph remains completely intact.
@@ -215,13 +220,27 @@ impl Engine {
         new_verified: VerifiedStepGraph,
         artifact_roots: &[PathBuf],
     ) -> Result<(), CudaError> {
+        self.swap_graph_inner(new_verified, artifact_roots, None)
+    }
+
+    fn swap_graph_inner(
+        &mut self,
+        new_verified: VerifiedStepGraph,
+        artifact_roots: &[PathBuf],
+        preloaded_modules: Option<PreloadedModules>,
+    ) -> Result<(), CudaError> {
         if let Err(mut errs) =
             verify_swap_graph_compatible(&self.compiled.graph, new_verified.graph())
         {
             return Err(errs.diagnostics.remove(0));
         }
+        let reusable_workspace = self
+            .compiled
+            .workspace_arena
+            .as_ref()
+            .map(|arena| (arena.device_ptr(), arena.size_bytes()));
         let new_gen = self.next_generation;
-        let new_compiled = CompiledGraph::compile(CompileGraphInput {
+        let mut new_compiled = CompiledGraph::compile(CompileGraphInput {
             generation: new_gen,
             ctx: Arc::clone(self.state_pools.context()),
             verified: &new_verified,
@@ -231,10 +250,18 @@ impl Engine {
             ranks: &self.ranks,
             weight_bindings: &self.weight_bindings,
             artifact_roots,
-            preloaded_modules: None,
+            preloaded_modules,
             disable_workspace_reuse: self.disable_workspace_reuse,
+            reusable_workspace,
         })?;
         self.executor.prepare_for_graph_swap(&new_compiled)?;
+        if new_compiled.reused_existing_workspace {
+            if let Some(ref arena) = self.compiled.workspace_arena {
+                arena.zero_on_stream(self.executor.primary_lane())?;
+                self.executor.synchronize_lane0()?;
+            }
+            new_compiled.workspace_arena = self.compiled.workspace_arena.take();
+        }
         self.compiled = new_compiled;
         self.next_generation = new_gen.saturating_add(1);
         Ok(())
@@ -243,12 +270,16 @@ impl Engine {
     /// Overwrites all bound resident weights in place from `tensors` and re-executes all
     /// staging/weight-dependent `ProgramKind::Init` programs at identical permanent device
     /// addresses without invalidating captured CUDA Graphs.
+    ///
+    /// Atomic on metadata/schema errors: validates 100% of external `Weight` and refreshable
+    /// `Staging` bindings upfront before writing a single byte of VRAM.
     pub fn refresh_weights_in_place(
         &mut self,
         tensors: &dyn Tensors,
         ranks: &RankAssignment,
     ) -> Result<(), CudaError> {
         let effective_ranks = ranks.validate_for_graph(&self.compiled.graph)?;
+        self.validate_refresh_tensors(tensors, &effective_ranks)?;
         self.executor.synchronize_all_lanes()?;
         self.weights
             .refresh_bound_in_place(&self.state_pools, tensors, &effective_ranks)?;
@@ -267,6 +298,45 @@ impl Engine {
             )?;
             self.freed_derive_sources = self.freed_derive_sources.saturating_add(freed);
             self.peak_live_derive_source_bytes = self.peak_live_derive_source_bytes.max(peak);
+        }
+        Ok(())
+    }
+
+    fn validate_refresh_tensors(
+        &self,
+        tensors: &dyn Tensors,
+        effective_ranks: &RankAssignment,
+    ) -> Result<(), CudaError> {
+        self.weights
+            .validate_bound_tensors(tensors, effective_ranks)?;
+        let mut checked_stagings = BTreeSet::new();
+        for prog in &self.compiled.programs {
+            if matches!(prog.kind, ProgramKind::Init)
+                && prog.refresh_on_weight_reload
+                && let Some(liveness) = self.compiled.init_liveness.get(&prog.name)
+            {
+                for s_name in liveness.keys() {
+                    if !checked_stagings.insert(s_name.as_str()) {
+                        continue;
+                    }
+                    let Some(spec) = self.compiled.init_stagings.get(s_name) else {
+                        return Err(CudaError::verify(
+                            format!("buffers.{s_name}"),
+                            "declared Staging buffer metadata",
+                            "missing",
+                            "Staging buffer metadata missing during weight refresh validation",
+                        ));
+                    };
+                    let _ = resolve_weight_bind(
+                        s_name,
+                        &spec.bind,
+                        spec.dtype,
+                        spec.size_bytes as u64,
+                        tensors,
+                        effective_ranks,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -731,4 +801,96 @@ impl Engine {
     pub(crate) fn debug_captured_graph_count(&self) -> usize {
         self.executor.captured_graph_count()
     }
+
+    pub(crate) fn debug_workspace_arena_ptr(&self) -> Option<(u64, usize)> {
+        self.compiled
+            .workspace_arena
+            .as_ref()
+            .map(|arena| (arena.device_ptr(), arena.size_bytes()))
+    }
+}
+
+/// Pure-CPU pre-verified graph hot-swap bundle (`verify_swap_graph_compatible` + SM/SHA-256/cert
+/// checks + preloaded artifact bytes, zero CUDA Driver calls).
+pub struct PreparedGraphSwap {
+    pub(crate) verified: VerifiedStepGraph,
+    pub(crate) artifact_roots: Vec<PathBuf>,
+    pub(crate) preloaded_modules: PreloadedModules,
+}
+
+/// Validates swap compatibility, SM compatibility, SHA-256 digests, and `.vkcert.json` multicast
+/// provenance certificates on any pure-CPU thread (zero CUDA Driver calls).
+pub fn prepare_graph_swap_off_thread(
+    active_graph: &StepGraph,
+    device_sm: (u32, u32),
+    new_verified: VerifiedStepGraph,
+    artifact_roots: Vec<PathBuf>,
+) -> Result<PreparedGraphSwap, CudaError> {
+    if let Err(mut errs) = verify_swap_graph_compatible(active_graph, new_verified.graph()) {
+        return Err(errs.diagnostics.remove(0));
+    }
+    let preloaded_modules =
+        preverify_graph_artifacts_for_sm(device_sm.0, device_sm.1, &new_verified, &artifact_roots)?;
+    Ok(PreparedGraphSwap {
+        verified: new_verified,
+        artifact_roots,
+        preloaded_modules,
+    })
+}
+
+/// Commits a pure-CPU pre-verified [`PreparedGraphSwap`] on the CUDA-owning thread, reusing
+/// preloaded verified module bytes and the existing `workspace_arena` when capacity suffices.
+pub fn engine_commit_prepared_graph_swap(
+    engine: &mut Engine,
+    prepared: PreparedGraphSwap,
+) -> Result<(), CudaError> {
+    engine.swap_graph_inner(
+        prepared.verified,
+        &prepared.artifact_roots,
+        Some(prepared.preloaded_modules),
+    )
+}
+
+/// Extracts a pure-CPU [`WeightRefreshSpec`] capturing all external `Weight` and refreshable
+/// `Staging` bindings plus `engine`'s rank assignment for off-thread checkpoint validation.
+#[must_use]
+pub fn engine_weight_refresh_spec(engine: &Engine) -> WeightRefreshSpec {
+    let mut staging_names = BTreeSet::new();
+    for prog in &engine.compiled.programs {
+        if matches!(prog.kind, ProgramKind::Init)
+            && prog.refresh_on_weight_reload
+            && let Some(liveness) = engine.compiled.init_liveness.get(&prog.name)
+        {
+            for name in liveness.keys() {
+                staging_names.insert(name.clone());
+            }
+        }
+    }
+    let mut refreshable_stagings = Vec::with_capacity(staging_names.len());
+    for name in staging_names {
+        if let Some(spec) = engine.compiled.init_stagings.get(&name) {
+            refreshable_stagings.push((
+                name,
+                spec.bind.clone(),
+                spec.dtype,
+                spec.size_bytes as u64,
+            ));
+        }
+    }
+    WeightRefreshSpec {
+        external_weights: engine.weights.external_bind_specs(),
+        refreshable_stagings,
+        ranks: engine.ranks.clone(),
+    }
+}
+
+/// Commits a pure-CPU validated [`PreparedWeightRefresh`] in place on `engine` using its own
+/// `RankAssignment` (atomic: validates all external `Weight` and refreshable `Staging` plans
+/// before mutating any VRAM).
+pub fn engine_commit_prepared_weights(
+    engine: &mut Engine,
+    prepared: &PreparedWeightRefresh,
+) -> Result<(), CudaError> {
+    let ranks = engine.ranks.clone();
+    engine.refresh_weights_in_place(&prepared.tensors, &ranks)
 }

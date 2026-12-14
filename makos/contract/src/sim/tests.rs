@@ -33,6 +33,7 @@ fn sim_scheduler_handles_capabilities_history_abort_and_deterministic_generation
             requires_turn_boundaries: false,
             max_speculative_tokens: 0,
             supported_modalities: Vec::new(),
+            batch_invariant: false,
         },
         max_active_batch: 2,
         max_queue_depth: 8,
@@ -154,6 +155,7 @@ fn aborted_waiting_request_is_evicted_immediately_and_invalid_sampling_or_mask_r
             requires_turn_boundaries: false,
             max_speculative_tokens: 0,
             supported_modalities: Vec::new(),
+            batch_invariant: false,
         },
         max_active_batch: 1,
         max_queue_depth: 1,
@@ -302,6 +304,7 @@ fn greedy_ignores_seed_context_overflow_rejected_and_stalled_abort_wakes_and_fat
         requires_turn_boundaries: false,
         max_speculative_tokens: 0,
         supported_modalities: Vec::new(),
+        batch_invariant: false,
     };
     let overflow_req = make_req(2, vec![1, 2, 3], usize::MAX);
     assert!(matches!(

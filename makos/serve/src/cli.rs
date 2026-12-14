@@ -14,7 +14,8 @@ use makos_contract::{
     SchedulerFactory, StepTraceSink, StepTraceWriter,
 };
 use makos_runtime::{
-    GpuSchedulerConfig, ModelRuntimeBundle, resolve_graph_override, spawn_gpu_scheduler_with,
+    GpuSchedulerConfig, ModelRuntimeBundle, RuntimeController, resolve_serving_graph,
+    spawn_gpu_scheduler_with,
 };
 use tokio::net::TcpListener;
 
@@ -129,6 +130,15 @@ pub struct ServeCliArgs {
     /// (e.g., `1,2,4,8,16`).
     #[arg(long, value_delimiter = ',')]
     pub single_token_buckets: Vec<usize>,
+
+    /// Enforce bitwise batch-invariant execution (`cuBLASLt` canonical algorithm + fixed seed `0`).
+    #[arg(long)]
+    pub batch_invariant: bool,
+
+    /// Expose administrative online control endpoints (`POST /admin/refresh_weights`,
+    /// `POST /admin/swap_graph`). Disabled by default.
+    #[arg(long)]
+    pub enable_admin: bool,
 }
 
 impl ServeCliArgs {
@@ -154,6 +164,7 @@ impl ServeCliArgs {
             .unwrap_or(defaults.default_max_tokens)
             .max(1);
         cfg.max_body_bytes = self.max_body_bytes.max(1);
+        cfg.enable_admin = self.enable_admin;
         cfg
     }
 
@@ -170,6 +181,7 @@ impl ServeCliArgs {
             vericache_per_seq_nvme_frames: self.vericache_per_seq_nvme_frames,
             policy_params_path: self.policy_params.clone(),
             single_token_batch_buckets: self.single_token_buckets.clone(),
+            batch_invariant: self.batch_invariant,
             ..GpuSchedulerConfig::default()
         }
     }
@@ -265,8 +277,8 @@ pub fn run_serve_cli_with_scheduler<F: SchedulerFactory>(
     if let Some(code) = makos_runtime::try_run_worker_from_env() {
         return code;
     }
-    let serve_cfg = args.to_serve_config(defaults);
-    let gpu_cfg = args.to_gpu_scheduler_config();
+    let mut serve_cfg = args.to_serve_config(defaults);
+    let mut gpu_cfg = args.to_gpu_scheduler_config();
     let model_id = serve_cfg.model_id.clone();
 
     let (trace_sink, request_trace_sink) = match open_trace_sinks(args.trace_dir.as_deref()) {
@@ -274,14 +286,19 @@ pub fn run_serve_cli_with_scheduler<F: SchedulerFactory>(
         Err(code) => return code,
     };
 
-    let override_graph =
-        match resolve_graph_override(&bundle, args.profile.as_deref(), args.graph.as_deref()) {
+    let resolved_graph =
+        match resolve_serving_graph(&bundle, args.profile.as_deref(), args.graph.as_deref()) {
             Ok(g) => g,
             Err(err) => {
                 eprintln!("error: failed to resolve serve graph override: {err}");
                 return 2;
             }
         };
+    gpu_cfg.batch_invariant = gpu_cfg.batch_invariant || resolved_graph.batch_invariant;
+    let runtime_ctrl = RuntimeController::new();
+    gpu_cfg.runtime_controller = Some(runtime_ctrl.clone());
+    serve_cfg.runtime_controller = Some(runtime_ctrl);
+    let override_graph = resolved_graph.verified_graph;
 
     eprintln!(
         "[makos-serve] loading model `{model_id}` from {} (max_context={}, kv_pool_pages={}, dram_frames={})...",

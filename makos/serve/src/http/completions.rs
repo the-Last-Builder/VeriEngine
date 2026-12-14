@@ -114,6 +114,7 @@ pub(super) async fn completions_handler(
             .as_ref()
             .and_then(|o| o.include_usage)
             .unwrap_or(false),
+        system_fingerprint: engine.current_system_fingerprint(),
     };
     tracing::debug!(
         request_id = %meta.id,
@@ -176,7 +177,7 @@ async fn run_completion_non_stream(
             meta.prompt_len,
             collected.completion_tokens,
         )),
-        system_fingerprint: None,
+        system_fingerprint: Some(meta.system_fingerprint),
     })
 }
 
@@ -199,7 +200,7 @@ async fn send_completion_chunk(
                 finish_reason,
             }],
             model: meta.model.clone(),
-            system_fingerprint: None,
+            system_fingerprint: Some(meta.system_fingerprint.clone()),
             usage: None,
         },
     )
@@ -271,7 +272,7 @@ async fn run_completion_sse(
                 created: meta.created,
                 choices: Vec::new(),
                 model: meta.model,
-                system_fingerprint: None,
+                system_fingerprint: Some(meta.system_fingerprint),
                 usage: Some(usage_from_counts(
                     meta.prompt_len,
                     outcome.completion_tokens,

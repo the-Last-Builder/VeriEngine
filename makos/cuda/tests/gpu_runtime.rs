@@ -13,7 +13,10 @@ use std::process::Command;
 use std::sync::Arc;
 
 use makos_cuda::artifact::scan_peer_sass_forbidden;
-use makos_cuda::cupti::{CuptiSession, CuptiTimestampSource, is_tracing_active};
+use makos_cuda::cupti::{
+    CuptiSession, CuptiTimestampSource, is_tracing_active, live_attributed_graph_nodes,
+    live_cupti_attr_entries,
+};
 use makos_cuda::debug::{EngineDebug, L2CacheFlusher, StatePoolDebug};
 use makos_cuda::{
     CacheSession, CacheSessionConfig, CapacityOutcome, CudaContext, DeviceTensors, EmptyTensors,
@@ -2485,7 +2488,7 @@ fn gpu_cupti_eager_graph_multilane_l2_flush_and_workspace_reuse() {
     //    CUPTI and verify automatic one-time recapture produces exact multi-lane node attribution!
     let mut eng_graph = Engine::load(
         ctx,
-        graph,
+        graph.clone(),
         &StatePoolCapacity::new(0, 0),
         &EmptyTensors,
         EngineConfig {
@@ -2556,9 +2559,103 @@ fn gpu_cupti_eager_graph_multilane_l2_flush_and_workspace_reuse() {
         "CUDA Graph multi-lane attribution must match eager mode"
     );
 
-    // Verify default-off replay continues cleanly after ending CUPTI trace.
+    // Verify default-off replay continues cleanly after ending CUPTI trace, and verify live
+    // CUDA 13 CUPTI graph-node / ATTR_TABLE pruning + fixed workspace pointer across 12 swaps.
     let p_after = eng_graph.enqueue(ph_g, &vars).unwrap();
     eng_graph.synchronize(p_after).unwrap();
+    verify_cupti_graph_node_pruning_across_swaps(
+        eng_graph,
+        &graph,
+        std::slice::from_ref(&dir),
+        &vars,
+        &input_bytes,
+        &out_unshared,
+    );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn verify_cupti_graph_node_pruning_across_swaps(
+    mut eng_graph: Engine,
+    graph: &makos_step::VerifiedStepGraph,
+    artifact_roots: &[PathBuf],
+    vars: &BTreeMap<String, u64>,
+    input_bytes: &[u8],
+    expected_out: &[u8],
+) {
+    let baseline_nodes = live_attributed_graph_nodes();
+    let baseline_attrs = live_cupti_attr_entries();
+    assert!(
+        baseline_nodes >= 5 && baseline_attrs >= 5,
+        "expected >= 5 live attributed nodes/attrs after 5-node graph capture, got nodes={baseline_nodes} attrs={baseline_attrs}"
+    );
+    let initial_ws_ptr = EngineDebug::new(&eng_graph)
+        .workspace_arena_ptr()
+        .expect("workspace arena must be mapped");
+    assert_ne!(initial_ws_ptr.0, 0, "workspace arena VA must be non-zero");
+
+    for round in 0..12usize {
+        eng_graph
+            .swap_graph(graph.clone(), artifact_roots)
+            .expect("swap_graph must succeed across repeated hot-swap rounds");
+        assert_eq!(
+            EngineDebug::new(&eng_graph).workspace_arena_ptr(),
+            Some(initial_ws_ptr),
+            "workspace arena device pointer must remain invariant across swap_graph round {round}"
+        );
+        assert_eq!(
+            live_attributed_graph_nodes(),
+            0,
+            "old CUDA Graph nodes must be pruned immediately on swap_graph round {round}"
+        );
+        assert_eq!(
+            live_cupti_attr_entries(),
+            0,
+            "orphaned CUPTI ATTR_TABLE entries must be pruned immediately on swap_graph round {round}"
+        );
+
+        eng_graph.stage_input("in_x", input_bytes).unwrap();
+        let ph = eng_graph.program_handle("cupti_probe_main").unwrap();
+        if round % 2 == 0 {
+            let sess = CuptiSession::start(&eng_graph).expect("start CUPTI swap round");
+            let pending = eng_graph.enqueue(ph, vars).unwrap();
+            eng_graph.synchronize(pending).unwrap();
+            let cap = sess.finish(&eng_graph).expect("finish CUPTI swap round");
+            assert_eq!(cap.dropped_records, 0);
+            let ours = cap
+                .records
+                .iter()
+                .filter(|r| r.program_name.as_deref() == Some("cupti_probe_main"))
+                .count();
+            assert_eq!(ours, 5, "round {round} must attribute all 5 graph nodes");
+            assert!(
+                live_attributed_graph_nodes() <= baseline_nodes,
+                "live graph nodes must stay bounded <= {baseline_nodes}, got {}",
+                live_attributed_graph_nodes()
+            );
+            assert!(
+                live_cupti_attr_entries() <= baseline_attrs,
+                "live attr entries must stay bounded <= {baseline_attrs}, got {}",
+                live_cupti_attr_entries()
+            );
+        } else {
+            let pending = eng_graph.enqueue(ph, vars).unwrap();
+            eng_graph.synchronize(pending).unwrap();
+        }
+        let mut out = vec![0u8; expected_out.len()];
+        eng_graph.read_output("out_y", &mut out).unwrap();
+        assert_eq!(out, expected_out, "swap round {round} output mismatch");
+    }
+
+    drop(eng_graph);
+    assert_eq!(
+        live_attributed_graph_nodes(),
+        0,
+        "dropping Engine must prune all live attributed CUDA Graph nodes"
+    );
+    assert_eq!(
+        live_cupti_attr_entries(),
+        0,
+        "dropping Engine must prune all CUPTI ATTR_TABLE entries"
+    );
 }

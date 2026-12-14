@@ -24,6 +24,7 @@
 
 pub mod cache_ops;
 pub mod cluster;
+pub mod controller;
 pub mod gpu_scheduler;
 pub mod pd;
 pub mod runner;
@@ -47,6 +48,7 @@ pub use cluster::{
     ClusterCheckpoint, ClusterLease, ClusterRunner, cluster_plan_window_end,
     try_run_worker_from_env,
 };
+pub use controller::{RuntimeController, RuntimeStatusSnapshot};
 pub use gpu_scheduler::{
     GpuBackend, GpuSchedulerConfig, spawn_gpu_scheduler, spawn_gpu_scheduler_with,
 };
@@ -178,13 +180,23 @@ impl ModelRuntimeBundle {
     }
 }
 
+/// Resolved serving graph override plus propagated profile execution policy (`batch_invariant`).
+#[must_use]
+#[derive(Debug)]
+pub struct ResolvedServingGraph {
+    /// Statically verified `StepGraph` override (`None` = use package's default `reference_graph()`).
+    pub verified_graph: Option<VerifiedStepGraph>,
+    /// Whether the resolved profile requires strict bitwise batch-invariant execution.
+    pub batch_invariant: bool,
+}
+
 /// Resolves an optional `--profile` manifest or `--graph` JSON override against `bundle` into a
-/// statically verified [`VerifiedStepGraph`], preserving strict crate layering for `makos-serve`.
-pub fn resolve_graph_override(
+/// statically verified [`ResolvedServingGraph`], propagating profile `batch_invariant` policy.
+pub fn resolve_serving_graph(
     bundle: &ModelRuntimeBundle,
     profile_path: Option<&Path>,
     graph_path: Option<&Path>,
-) -> Result<Option<VerifiedStepGraph>, Diagnostic> {
+) -> Result<ResolvedServingGraph, Diagnostic> {
     if profile_path.is_some() && graph_path.is_some() {
         return Err(Diagnostic::caller_api(
             "serve.graph_override",
@@ -204,7 +216,10 @@ pub fn resolve_graph_override(
                     "failed to resolve serve profile",
                 )
             })?;
-        return Ok(Some(resolved.verified_graph));
+        return Ok(ResolvedServingGraph {
+            verified_graph: Some(resolved.verified_graph),
+            batch_invariant: resolved.batch_invariant,
+        });
     }
     if let Some(gpath) = graph_path {
         let raw = fs::read_to_string(gpath).map_err(|err| {
@@ -231,9 +246,25 @@ pub fn resolve_graph_override(
                 "static verification failed for --graph",
             )
         })?;
-        return Ok(Some(verified));
+        return Ok(ResolvedServingGraph {
+            verified_graph: Some(verified),
+            batch_invariant: false,
+        });
     }
-    Ok(None)
+    Ok(ResolvedServingGraph {
+        verified_graph: None,
+        batch_invariant: false,
+    })
+}
+
+/// Resolves an optional `--profile` manifest or `--graph` JSON override against `bundle` into a
+/// statically verified [`VerifiedStepGraph`], preserving strict crate layering for `makos-serve`.
+pub fn resolve_graph_override(
+    bundle: &ModelRuntimeBundle,
+    profile_path: Option<&Path>,
+    graph_path: Option<&Path>,
+) -> Result<Option<VerifiedStepGraph>, Diagnostic> {
+    Ok(resolve_serving_graph(bundle, profile_path, graph_path)?.verified_graph)
 }
 
 #[cfg(test)]
@@ -265,6 +296,7 @@ mod tests {
                 requires_turn_boundaries: false,
                 max_speculative_tokens: 0,
                 supported_modalities: Vec::new(),
+                batch_invariant: false,
             }
         }
 

@@ -2,6 +2,7 @@
 //! OS processes beneath any generic [`SchedulerFactory`] (zero CUDA handles in parent).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -11,11 +12,19 @@ use makos_contract::{
     StepExecOutput, StepItem, StepTraceSink, TokenOutput, spawn_scheduler_with,
 };
 use makos_pool::{MediaSpan, PoolError};
-use makos_step::{Diagnostic, VerifiedStepGraph, graph_ir};
+use makos_step::{Diagnostic, StepGraph, VerifiedStepGraph, graph_ir};
 
 use crate::ModelRuntimeBundle;
-use crate::cluster::protocol::{WireTier, WorkerAck, WorkerCommand, WorkerLeaseMeta};
-use crate::cluster::runner::{ClusterRunner, ClusterSessionOpts, PlannedStepRequest};
+use crate::cluster::protocol::{
+    WireTier, WorkerAck, WorkerCommand, WorkerLeaseMeta, WorkerMemorySnapshot,
+};
+use crate::cluster::runner::{
+    ADMIN_COMMIT_TIMEOUT, ClusterRunner, ClusterSessionOpts, PlannedStepRequest,
+};
+use crate::controller::{
+    ClusterAttachMeta, RuntimeBackendCmd, RuntimeCmdRx, RuntimeController, RuntimeStatusSnapshot,
+    build_status_snapshot,
+};
 use crate::gpu_scheduler::{
     GpuSchedulerConfig, ParamsHotReloader, run_scheduler_with_request_trace,
 };
@@ -154,6 +163,28 @@ impl StateCheckpoint for ClusterCheckpoint {
     }
 }
 
+enum ClusterAdminOp {
+    RefreshWeights {
+        new_epoch: u64,
+    },
+    SwapGraph {
+        graph: Box<StepGraph>,
+        new_manifest_sha256: String,
+    },
+}
+
+enum ClusterAdminState {
+    Idle,
+    PreparingOnWorkers {
+        op: ClusterAdminOp,
+        reply: mpsc::SyncSender<Result<RuntimeStatusSnapshot, Diagnostic>>,
+    },
+    DrainingToCommit {
+        op: ClusterAdminOp,
+        reply: mpsc::SyncSender<Result<RuntimeStatusSnapshot, Diagnostic>>,
+    },
+}
+
 /// Pure-CPU lockstep [`ExecutionBackend`] coordinating `W` isolated 1-GPU workers via
 /// [`ClusterRunner`] with zero CUDA handles in the parent process.
 pub(crate) struct ClusterBackend<'s, 'b> {
@@ -176,9 +207,278 @@ pub(crate) struct ClusterBackend<'s, 'b> {
     pending_draft_logits: BTreeMap<u64, (Vec<u32>, Vec<f32>)>,
     /// Cached last-polled pool stats for `&self` `pool_stats()` queries.
     cached_pool_stats: BackendPoolStats,
+    active_user_leases: usize,
+    batch_invariant: bool,
+    runtime_controller: Option<RuntimeController>,
+    runtime_cmd_rx: Option<RuntimeCmdRx>,
+    runtime_pending_cmds: Option<Arc<AtomicUsize>>,
+    admin_state: ClusterAdminState,
 }
 
 impl ClusterBackend<'_, '_> {
+    fn snapshot_from_worker_mem(
+        &self,
+        mem: WorkerMemorySnapshot,
+        manifest_sha256: String,
+    ) -> RuntimeStatusSnapshot {
+        let stats = self.cached_pool_stats;
+        let active_slots = stats.total_slots.saturating_sub(stats.free_slots);
+        build_status_snapshot(
+            manifest_sha256,
+            mem.weight_epoch,
+            mem.graph_generation,
+            self.batch_invariant,
+            matches!(self.admin_state, ClusterAdminState::DrainingToCommit { .. }),
+            (mem.vram_used_bytes, mem.vram_total_bytes, mem.rss_bytes),
+            (
+                stats.free_pages,
+                active_slots,
+                stats.free_slots,
+                mem.dram_cached_blocks,
+                mem.nvme_cached_blocks,
+            ),
+        )
+    }
+
+    fn drain_runtime_commands(&mut self) -> Result<(), FatalEngineError> {
+        let mut received = Vec::new();
+        if let Some(ref rx) = self.runtime_cmd_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                if let Some(ref counter) = self.runtime_pending_cmds {
+                    counter.fetch_sub(1, Ordering::AcqRel);
+                }
+                received.push(cmd);
+            }
+        }
+        for cmd in received {
+            match cmd {
+                RuntimeBackendCmd::RefreshStatus { reply } => {
+                    self.refresh_cached_stats(&[]);
+                    let res = {
+                        let mut cluster = lock_unpoisoned(&self.cluster);
+                        cluster
+                            .sample_cluster_memory_status()
+                            .map(|m| (m, cluster.manifest_sha256.clone()))
+                    };
+                    match res {
+                        Ok((mem, manifest)) => {
+                            let snap = self.snapshot_from_worker_mem(mem, manifest);
+                            if let Some(ref ctrl) = self.runtime_controller {
+                                ctrl.update_snapshot(snap.clone());
+                            }
+                            let _ = reply.send(Ok(snap));
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                        }
+                    }
+                }
+                RuntimeBackendCmd::ClusterRefreshWeights { weights_dir, reply } => {
+                    let begin_res = {
+                        let mut cluster = lock_unpoisoned(&self.cluster);
+                        let new_epoch = cluster.weight_epoch.saturating_add(1);
+                        cluster
+                            .broadcast_command(&WorkerCommand::BeginPrepareWeights { weights_dir })
+                            .map(|_| new_epoch)
+                    };
+                    match begin_res {
+                        Ok(new_epoch) => {
+                            if let Some(ref ctrl) = self.runtime_controller {
+                                ctrl.set_draining(false);
+                            }
+                            self.admin_state = ClusterAdminState::PreparingOnWorkers {
+                                op: ClusterAdminOp::RefreshWeights { new_epoch },
+                                reply,
+                            };
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                        }
+                    }
+                }
+                RuntimeBackendCmd::ClusterSwapGraph {
+                    graph,
+                    extra_artifact_roots,
+                    new_manifest_sha256,
+                    reply,
+                } => {
+                    let begin_res = lock_unpoisoned(&self.cluster).broadcast_command(
+                        &WorkerCommand::BeginPrepareGraphSwap {
+                            graph: (*graph).clone(),
+                            extra_artifact_roots,
+                        },
+                    );
+                    match begin_res {
+                        Ok(_) => {
+                            if let Some(ref ctrl) = self.runtime_controller {
+                                ctrl.set_draining(false);
+                            }
+                            self.admin_state = ClusterAdminState::PreparingOnWorkers {
+                                op: ClusterAdminOp::SwapGraph {
+                                    graph,
+                                    new_manifest_sha256,
+                                },
+                                reply,
+                            };
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                        }
+                    }
+                }
+                RuntimeBackendCmd::CommitSingleGpuWeights { reply, .. }
+                | RuntimeBackendCmd::CommitSingleGpuSwap { reply, .. } => {
+                    let _ = reply.send(Err(Diagnostic::caller_api(
+                        "ClusterBackend",
+                        "cluster runtime command",
+                        "single-GPU runtime command",
+                        "single-GPU admin command routed to cluster backend",
+                    )));
+                }
+            }
+        }
+        self.advance_cluster_admin_state()
+    }
+
+    fn advance_cluster_admin_state(&mut self) -> Result<(), FatalEngineError> {
+        match std::mem::replace(&mut self.admin_state, ClusterAdminState::Idle) {
+            ClusterAdminState::Idle => {}
+            ClusterAdminState::PreparingOnWorkers { op, reply } => {
+                let poll_res =
+                    lock_unpoisoned(&self.cluster).broadcast_command(&WorkerCommand::PollPrepare);
+                match poll_res {
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                    Ok(acks) => {
+                        let mut first_err: Option<Diagnostic> = None;
+                        let mut any_pending = false;
+                        for ack in acks {
+                            match ack {
+                                WorkerAck::PrepareReady => {}
+                                WorkerAck::PreparePending => any_pending = true,
+                                WorkerAck::PrepareErr(wdiag) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(wdiag.into());
+                                    }
+                                }
+                                other => {
+                                    if first_err.is_none() {
+                                        first_err = Some(Diagnostic::cuda_driver(
+                                            "ClusterBackend::PollPrepare",
+                                            "PrepareReady / PreparePending / PrepareErr",
+                                            format!("{other:?}"),
+                                            "unexpected worker ack during prepare poll",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = first_err {
+                            let _ = lock_unpoisoned(&self.cluster)
+                                .broadcast_command(&WorkerCommand::AbortPrepared);
+                            let _ = reply.send(Err(err));
+                        } else if any_pending {
+                            self.admin_state = ClusterAdminState::PreparingOnWorkers { op, reply };
+                        } else {
+                            if let Some(ref ctrl) = self.runtime_controller {
+                                ctrl.set_draining(true);
+                            }
+                            self.admin_state = ClusterAdminState::DrainingToCommit { op, reply };
+                            // If already idle (`active_user_leases == 0`), commit immediately!
+                            if self.active_user_leases == 0 {
+                                return self.advance_cluster_admin_state();
+                            }
+                        }
+                    }
+                }
+            }
+            ClusterAdminState::DrainingToCommit { op, reply } => {
+                if self.active_user_leases > 0 {
+                    self.admin_state = ClusterAdminState::DrainingToCommit { op, reply };
+                    return Ok(());
+                }
+                let commit_res = self.commit_cluster_admin_op(op);
+                if let Some(ref ctrl) = self.runtime_controller {
+                    ctrl.set_draining(false);
+                }
+                match commit_res {
+                    Ok(snap) => {
+                        if let Some(ref ctrl) = self.runtime_controller {
+                            ctrl.update_snapshot(snap.clone());
+                        }
+                        let _ = reply.send(Ok(snap));
+                    }
+                    Err((diag, false)) => {
+                        let _ = reply.send(Err(diag));
+                    }
+                    Err((diag, true)) => {
+                        lock_unpoisoned(&self.cluster).abort_all_workers();
+                        let fatal = FatalEngineError::new(diag.category, diag.to_string());
+                        let _ = reply.send(Err(diag));
+                        return Err(fatal);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_cluster_admin_op(
+        &mut self,
+        op: ClusterAdminOp,
+    ) -> Result<RuntimeStatusSnapshot, (Diagnostic, bool)> {
+        match op {
+            ClusterAdminOp::RefreshWeights { new_epoch } => {
+                let acks = lock_unpoisoned(&self.cluster)
+                    .broadcast_command_timeout(
+                        &WorkerCommand::CommitPreparedWeights { new_epoch },
+                        ADMIN_COMMIT_TIMEOUT,
+                    )
+                    .map_err(|d| (d, true))?;
+                let mem = match parse_admin_committed_acks(acks) {
+                    AdminCommitOutcome::AllCommitted(mem) => mem,
+                    AdminCommitOutcome::RecoverableErr(d) => return Err((d, false)),
+                    AdminCommitOutcome::SplitBrainFatal(d) => return Err((d, true)),
+                };
+                let manifest = {
+                    let mut cluster = lock_unpoisoned(&self.cluster);
+                    cluster.weight_epoch = mem.weight_epoch;
+                    cluster.manifest_sha256.clone()
+                };
+                if let Some(ref pd) = self.pd_controller {
+                    pd.set_weight_epoch(mem.weight_epoch);
+                }
+                self.refresh_cached_stats(&[]);
+                Ok(self.snapshot_from_worker_mem(mem, manifest))
+            }
+            ClusterAdminOp::SwapGraph {
+                graph,
+                new_manifest_sha256,
+            } => {
+                let acks = lock_unpoisoned(&self.cluster)
+                    .broadcast_command_timeout(
+                        &WorkerCommand::CommitPreparedGraphSwap,
+                        ADMIN_COMMIT_TIMEOUT,
+                    )
+                    .map_err(|d| (d, true))?;
+                let mem = match parse_admin_committed_acks(acks) {
+                    AdminCommitOutcome::AllCommitted(mem) => mem,
+                    AdminCommitOutcome::RecoverableErr(d) => return Err((d, false)),
+                    AdminCommitOutcome::SplitBrainFatal(d) => return Err((d, true)),
+                };
+                let manifest = {
+                    let mut cluster = lock_unpoisoned(&self.cluster);
+                    cluster.update_homogeneous_graph_metadata(&graph, new_manifest_sha256);
+                    cluster.graph_generation = mem.graph_generation;
+                    cluster.manifest_sha256.clone()
+                };
+                self.refresh_cached_stats(&[]);
+                Ok(self.snapshot_from_worker_mem(mem, manifest))
+            }
+        }
+    }
+
     fn drain_pd_commands(&mut self) -> Result<(), FatalEngineError> {
         let Some(ref rx) = self.pd_cmd_rx else {
             return Ok(());
@@ -244,6 +544,9 @@ impl ClusterBackend<'_, '_> {
 
 impl Drop for ClusterBackend<'_, '_> {
     fn drop(&mut self) {
+        if let Some(ref ctrl) = self.runtime_controller {
+            ctrl.detach_backend();
+        }
         if let Some(ref pd) = self.pd_controller {
             pd.detach_backend();
         }
@@ -305,6 +608,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
 
     fn poll_cache(&mut self) -> Result<(), FatalEngineError> {
         self.drain_pd_commands()?;
+        self.drain_runtime_commands()?;
         let _ = lock_unpoisoned(&self.cluster)
             .broadcast_command(&WorkerCommand::PollCache)
             .map_err(|d| FatalEngineError::new(d.category, d.to_string()))?;
@@ -347,6 +651,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
             (lease_id, metas)
         };
         self.synced_filled_len.insert(lease_id, 0);
+        self.active_user_leases = self.active_user_leases.saturating_add(1);
         self.refresh_cached_stats(&[lease_id]);
         Ok(ClusterLease::from_rank_metas(lease_id, metas, Vec::new()))
     }
@@ -386,6 +691,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
                     .insert(lease_id, lease.media_spans_gen);
             }
             self.synced_filled_len.insert(lease_id, hydrated);
+            self.active_user_leases = self.active_user_leases.saturating_add(1);
             self.refresh_cached_stats(&[lease_id]);
             return Ok((lease, hydrated));
         }
@@ -483,6 +789,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
                 .insert(lease_id, lease.media_spans_gen);
         }
         self.synced_filled_len.insert(lease_id, agreed_tokens);
+        self.active_user_leases = self.active_user_leases.saturating_add(1);
         self.refresh_cached_stats(&[lease_id]);
         Ok((lease, agreed_tokens))
     }
@@ -608,6 +915,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         }
         let init_toks = src.full_tokens[..prefix_tokens.min(src.full_tokens.len())].to_vec();
         self.synced_filled_len.insert(dst_id, init_toks.len());
+        self.active_user_leases = self.active_user_leases.saturating_add(1);
         let mut child = ClusterLease::from_rank_metas(dst_id, metas, init_toks);
         if !src.media_spans.is_empty() {
             child.set_media_spans(&src.media_spans);
@@ -734,6 +1042,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         lease: ClusterLease,
         seal_before_release: bool,
     ) -> Result<(), FatalEngineError> {
+        self.active_user_leases = self.active_user_leases.saturating_sub(1);
         self.sync_lease_tokens(&lease)?;
         self.synced_filled_len.remove(&lease.lease_id);
         self.synced_media_gen.remove(&lease.lease_id);
@@ -882,6 +1191,21 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
                 .map_err(|d| FatalEngineError::new(d.category, d.to_string()))?;
         }
 
+        if self.step_counter.is_multiple_of(64)
+            && let Some(ref ctrl) = self.runtime_controller
+        {
+            let sample = {
+                let mut cluster = lock_unpoisoned(&self.cluster);
+                cluster
+                    .sample_cluster_memory_status()
+                    .ok()
+                    .map(|mem| (mem, cluster.manifest_sha256.clone()))
+            };
+            if let Some((mem, manifest)) = sample {
+                ctrl.update_snapshot(self.snapshot_from_worker_mem(mem, manifest));
+            }
+        }
+
         Ok(StepExecOutput {
             emitted_tokens: settled.emitted_tokens,
             accepted_chunk_lens: settled.accepted_chunk_lens,
@@ -930,6 +1254,18 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
             .as_mut()
             .and_then(ParamsHotReloader::poll_raw)
     }
+
+    fn is_draining(&self) -> bool {
+        matches!(self.admin_state, ClusterAdminState::DrainingToCommit { .. })
+    }
+
+    fn has_pending_backend_work(&self) -> bool {
+        !matches!(self.admin_state, ClusterAdminState::Idle)
+            || self
+                .runtime_pending_cmds
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire) > 0)
+    }
 }
 
 /// Spawns a pure-CPU scheduler thread driving `W` isolated 1-GPU worker OS processes via
@@ -966,6 +1302,7 @@ pub fn spawn_cluster_scheduler_with<F: SchedulerFactory>(
     caps.supports_sampling = config.supports_sampling;
     caps.supports_logprobs = false;
     caps.supports_logit_mask = false;
+    caps.batch_invariant = caps.batch_invariant || config.batch_invariant;
     caps.max_speculative_tokens = caps.max_speculative_tokens.max(projected_max_spec);
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), Diagnostic>>(1);
@@ -974,8 +1311,10 @@ pub fn spawn_cluster_scheduler_with<F: SchedulerFactory>(
 
     let handle = spawn_scheduler_with(caps, move |runner| {
         let pd_waker = wake_rx.recv().unwrap_or_else(|_| Arc::new(|| {}));
+        let effective_batch_invariant = worker_caps.batch_invariant;
         let opts = ClusterSessionOpts {
             eager_mode: config.eager_mode,
+            batch_invariant: effective_batch_invariant,
             vericache_dram_frames: config.vericache_dram_frames,
             vericache_per_seq_dram_frames: config.vericache_per_seq_dram_frames,
             vericache_nvme_dir: config.vericache_nvme_dir.clone(),
@@ -1002,7 +1341,13 @@ pub fn spawn_cluster_scheduler_with<F: SchedulerFactory>(
             pd_node_id,
         ) {
             let (cmd_tx, cmd_rx) = mpsc::channel();
-            pd_ctrl.attach_backend(node_id, cluster.world_size(), bound_addr, cmd_tx, pd_waker);
+            pd_ctrl.attach_backend(
+                node_id,
+                cluster.world_size(),
+                bound_addr,
+                cmd_tx,
+                Arc::clone(&pd_waker),
+            );
             pd_cmd_rx = Some(cmd_rx);
         }
 
@@ -1040,6 +1385,15 @@ pub fn spawn_cluster_scheduler_with<F: SchedulerFactory>(
         let bucketing = ShapeBucketingConfig {
             single_token_batch_buckets: config.single_token_batch_buckets.clone(),
         };
+        let (runtime_cmd_rx, runtime_pending_cmds) = attach_cluster_runtime_controller(
+            config.runtime_controller.as_ref(),
+            &mut cluster,
+            &bundle,
+            &info,
+            initial_stats,
+            Arc::clone(&pd_waker),
+        );
+
         let backend = ClusterBackend {
             cluster: Mutex::new(&mut cluster),
             info,
@@ -1055,6 +1409,12 @@ pub fn spawn_cluster_scheduler_with<F: SchedulerFactory>(
             lease_export_ctx: BTreeMap::new(),
             pending_draft_logits: BTreeMap::new(),
             cached_pool_stats: initial_stats,
+            active_user_leases: 0,
+            batch_invariant: effective_batch_invariant,
+            runtime_controller: config.runtime_controller.clone(),
+            runtime_cmd_rx,
+            runtime_pending_cmds,
+            admin_state: ClusterAdminState::Idle,
         };
 
         let scheduler = match factory.build(backend) {
@@ -1089,10 +1449,188 @@ pub fn spawn_cluster_scheduler_with<F: SchedulerFactory>(
     }
 }
 
+fn attach_cluster_runtime_controller(
+    rt_ctrl: Option<&RuntimeController>,
+    cluster: &mut ClusterRunner,
+    bundle: &ModelRuntimeBundle,
+    info: &BackendInfo,
+    initial_stats: BackendPoolStats,
+    waker: Arc<dyn Fn() + Send + Sync>,
+) -> (Option<RuntimeCmdRx>, Option<Arc<AtomicUsize>>) {
+    let Some(rt_ctrl) = rt_ctrl else {
+        return (None, None);
+    };
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let init_mem = cluster.sample_cluster_memory_status().unwrap_or_default();
+    let active_slots = initial_stats
+        .total_slots
+        .saturating_sub(initial_stats.free_slots);
+    let init_snap = build_status_snapshot(
+        cluster.manifest_sha256.clone(),
+        init_mem.weight_epoch,
+        init_mem.graph_generation,
+        info.capabilities.batch_invariant,
+        false,
+        (
+            init_mem.vram_used_bytes,
+            init_mem.vram_total_bytes,
+            init_mem.rss_bytes,
+        ),
+        (
+            initial_stats.free_pages,
+            active_slots,
+            initial_stats.free_slots,
+            init_mem.dram_cached_blocks,
+            init_mem.nvme_cached_blocks,
+        ),
+    );
+    let attach_meta = ClusterAttachMeta {
+        package_id: bundle.package.package_id().to_owned(),
+        reference_graph: bundle.package.reference_graph(),
+        serving_bindings: bundle.package.serving_bindings(),
+        logits_dtype: cluster.logits_dtype,
+        supports_sampled_tokens: cluster.supports_in_graph_sampled_tokens,
+        max_speculative_tokens: info.capabilities.max_speculative_tokens,
+        max_context_tokens: cluster.max_context_tokens,
+        batch_invariant: info.capabilities.batch_invariant,
+        is_heterogeneous_pp: cluster.topology.rank_stages().is_some(),
+    };
+    rt_ctrl.attach_cluster(attach_meta, init_snap, cmd_tx, waker);
+    (Some(cmd_rx), Some(rt_ctrl.pending_cmds_counter()))
+}
+
+#[derive(Debug)]
+enum AdminCommitOutcome {
+    AllCommitted(WorkerMemorySnapshot),
+    RecoverableErr(Diagnostic),
+    SplitBrainFatal(Diagnostic),
+}
+
+fn parse_admin_committed_acks(acks: Vec<WorkerAck>) -> AdminCommitOutcome {
+    if acks.is_empty() {
+        return AdminCommitOutcome::RecoverableErr(Diagnostic::cuda_driver(
+            "ClusterBackend::commit",
+            "non-empty worker acks",
+            "0 acks",
+            "no worker acknowledgements received for admin commit",
+        ));
+    }
+    let mut agg = WorkerMemorySnapshot::default();
+    let mut committed = 0usize;
+    let mut first_err: Option<Diagnostic> = None;
+    let mut any_fatal_or_unexpected = false;
+    for ack in acks {
+        match ack {
+            WorkerAck::AdminCommitted(snap) => {
+                agg.vram_used_bytes = agg.vram_used_bytes.saturating_add(snap.vram_used_bytes);
+                agg.vram_total_bytes = agg.vram_total_bytes.saturating_add(snap.vram_total_bytes);
+                agg.rss_bytes = agg.rss_bytes.saturating_add(snap.rss_bytes);
+                if committed == 0 {
+                    agg.dram_cached_blocks = snap.dram_cached_blocks;
+                    agg.nvme_cached_blocks = snap.nvme_cached_blocks;
+                    agg.weight_epoch = snap.weight_epoch;
+                    agg.graph_generation = snap.graph_generation;
+                } else {
+                    agg.dram_cached_blocks = agg.dram_cached_blocks.min(snap.dram_cached_blocks);
+                    agg.nvme_cached_blocks = agg.nvme_cached_blocks.min(snap.nvme_cached_blocks);
+                }
+                committed = committed.saturating_add(1);
+            }
+            WorkerAck::PrepareErr(wdiag) => {
+                if first_err.is_none() {
+                    first_err = Some(wdiag.into());
+                }
+            }
+            other => {
+                any_fatal_or_unexpected = true;
+                if first_err.is_none() {
+                    first_err = Some(Diagnostic::cuda_driver(
+                        "ClusterBackend::commit",
+                        "AdminCommitted ack",
+                        format!("{other:?}"),
+                        "unexpected worker ack during admin commit",
+                    ));
+                }
+            }
+        }
+    }
+    match first_err {
+        None => AdminCommitOutcome::AllCommitted(agg),
+        Some(err) if committed == 0 && !any_fatal_or_unexpected => {
+            AdminCommitOutcome::RecoverableErr(err)
+        }
+        Some(err) => AdminCommitOutcome::SplitBrainFatal(Diagnostic::cuda_driver(
+            "ClusterBackend::commit.split_brain",
+            "unanimous admin commit across all ranks",
+            format!("{committed} ranks committed before failure: {err}"),
+            "partial admin commit detected across ranks; failing closed to prevent split-brain",
+        )),
+    }
+}
+
 fn wire_tier_to_page_tier(tier: WireTier) -> PageTier {
     match tier {
         WireTier::Gpu => PageTier::HotGpu,
         WireTier::Dram => PageTier::HostDram,
         WireTier::Nvme => PageTier::LocalNvme,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_admin_committed_acks_distinguishes_all_recoverable_and_split_brain() {
+        let s0 = WorkerMemorySnapshot {
+            vram_used_bytes: 100,
+            vram_total_bytes: 1000,
+            rss_bytes: 500,
+            dram_cached_blocks: 2,
+            nvme_cached_blocks: 0,
+            weight_epoch: 1,
+            graph_generation: 2,
+        };
+        let s1 = WorkerMemorySnapshot {
+            vram_used_bytes: 200,
+            vram_total_bytes: 1000,
+            rss_bytes: 600,
+            dram_cached_blocks: 1,
+            nvme_cached_blocks: 0,
+            weight_epoch: 1,
+            graph_generation: 2,
+        };
+        match parse_admin_committed_acks(vec![
+            WorkerAck::AdminCommitted(s0),
+            WorkerAck::AdminCommitted(s1),
+        ]) {
+            AdminCommitOutcome::AllCommitted(agg) => {
+                assert_eq!(agg.vram_used_bytes, 300);
+                assert_eq!(agg.vram_total_bytes, 2000);
+                assert_eq!(agg.rss_bytes, 1100);
+                assert_eq!(agg.dram_cached_blocks, 1);
+                assert_eq!(agg.weight_epoch, 1);
+                assert_eq!(agg.graph_generation, 2);
+            }
+            other => panic!("expected AllCommitted, got {other:?}"),
+        }
+
+        let err = Diagnostic::weight_artifact("w", "ok", "bad", "missing");
+        assert!(matches!(
+            parse_admin_committed_acks(vec![
+                WorkerAck::PrepareErr(err.clone().into()),
+                WorkerAck::PrepareErr(err.clone().into()),
+            ]),
+            AdminCommitOutcome::RecoverableErr(_)
+        ));
+
+        // Partial commit (rank 0 committed, rank 1 failed) MUST fail closed as SplitBrainFatal.
+        assert!(matches!(
+            parse_admin_committed_acks(vec![
+                WorkerAck::AdminCommitted(s0),
+                WorkerAck::PrepareErr(err.into()),
+            ]),
+            AdminCommitOutcome::SplitBrainFatal(_)
+        ));
     }
 }

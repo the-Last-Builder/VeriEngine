@@ -103,6 +103,35 @@ fn attr_table() -> &'static Mutex<BTreeMap<u64, CallAttribution>> {
     ATTR_TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+fn prune_orphaned_attrs(orphaned: &[u64]) {
+    let Some(lock) = ATTR_TABLE.get() else {
+        return;
+    };
+    let mut tbl = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for id in orphaned {
+        tbl.remove(id);
+    }
+}
+
+/// Number of currently tracked attributed CUDA Graph nodes retained in CUPTI collector state.
+#[must_use]
+pub fn live_attributed_graph_nodes() -> usize {
+    sys_cupti::live_attributed_graph_nodes()
+}
+
+/// Number of live call-attribution metadata entries retained in the process-global CUPTI table.
+#[must_use]
+pub fn live_cupti_attr_entries() -> usize {
+    let Some(lock) = ATTR_TABLE.get() else {
+        return 0;
+    };
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+}
+
 /// Fast-path relaxed atomic check (`false` by default = zero CUPTI overhead).
 #[inline]
 #[must_use]
@@ -181,6 +210,7 @@ impl CallScopeGuard {
 
 /// Enables CUPTI kernel timing on `ctx`.
 pub(crate) fn begin_session(ctx: &CudaContext) -> Result<CuptiTimestampSource, CudaError> {
+    sys_cupti::register_attr_prune_hook(prune_orphaned_attrs);
     let hw_active = sys_cupti::begin_collection(ctx)?;
     Ok(if hw_active {
         CuptiTimestampSource::HardwareEventSystem

@@ -45,8 +45,21 @@ const CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0: CUpti_ExternalCorrelationKind = 3
 const CUPTI_ACTIVITY_FLAG_FLUSH_FORCED: u32 = 1;
 
 const CUPTI_CB_DOMAIN_RESOURCE: CUpti_CallbackDomain = 3;
+const CUPTI_CBID_RESOURCE_GRAPH_DESTROY_STARTING: CUpti_CallbackId = 10;
+const CUPTI_CBID_RESOURCE_GRAPH_CLONED: CUpti_CallbackId = 11;
 const CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED: CUpti_CallbackId = 13;
+const CUPTI_CBID_RESOURCE_GRAPHNODE_DESTROY_STARTING: CUpti_CallbackId = 14;
+const CUPTI_CBID_RESOURCE_GRAPHEXEC_CREATED: CUpti_CallbackId = 18;
+const CUPTI_CBID_RESOURCE_GRAPHEXEC_DESTROY_STARTING: CUpti_CallbackId = 19;
 const CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED: CUpti_CallbackId = 20;
+
+const PERSISTENT_GRAPH_LIFECYCLE_CBIDS: [CUpti_CallbackId; 5] = [
+    CUPTI_CBID_RESOURCE_GRAPH_DESTROY_STARTING,
+    CUPTI_CBID_RESOURCE_GRAPH_CLONED,
+    CUPTI_CBID_RESOURCE_GRAPHNODE_DESTROY_STARTING,
+    CUPTI_CBID_RESOURCE_GRAPHEXEC_CREATED,
+    CUPTI_CBID_RESOURCE_GRAPHEXEC_DESTROY_STARTING,
+];
 
 /// Activity buffer size allocated per CUPTI request callback (256 KiB, 8-byte aligned).
 const ACTIVITY_BUF_WORDS: usize = 32 * 1024;
@@ -246,6 +259,47 @@ impl CuptiLib {
             "CUPTI profiling operation failed",
         ))
     }
+
+    fn set_activity(&self, kind: CUpti_ActivityKind, enable: bool) -> CUptiResult {
+        if enable {
+            // SAFETY: Activity callbacks are registered before enabling any CUPTI activity kind.
+            unsafe { (self.cuptiActivityEnable)(kind) }
+        } else {
+            // SAFETY: Disabling a previously enabled CUPTI activity kind is always valid.
+            unsafe { (self.cuptiActivityDisable)(kind) }
+        }
+    }
+
+    fn set_resource_callback(
+        &self,
+        subscriber: CUpti_SubscriberHandle,
+        cbid: CUpti_CallbackId,
+        enable: bool,
+    ) -> CUptiResult {
+        // SAFETY: `subscriber` is a live `CUpti_SubscriberHandle` created by `cuptiSubscribe`.
+        unsafe {
+            (self.cuptiEnableCallback)(
+                u32::from(enable),
+                subscriber,
+                CUPTI_CB_DOMAIN_RESOURCE,
+                cbid,
+            )
+        }
+    }
+
+    fn get_graph_node_id(&self, node: CUgraphNode) -> Option<u64> {
+        if node.is_null() {
+            return None;
+        }
+        let mut node_id: u64 = 0;
+        // SAFETY: Non-null `node` comes from a live CUPTI graph callback and `node_id` is a valid out-pointer.
+        let rc = unsafe { (self.cuptiGetGraphNodeId)(node, &mut node_id) };
+        if rc == CUPTI_SUCCESS && node_id != 0 {
+            Some(node_id)
+        } else {
+            None
+        }
+    }
 }
 
 // ============================================================================
@@ -263,13 +317,178 @@ unsafe impl Send for SendSubscriberHandle {}
 struct CollectorState {
     callbacks_registered: bool,
     subscriber: Option<SendSubscriberHandle>,
+    lifecycle_callbacks_enabled: bool,
     hw_trace_active: bool,
     /// Persistent graph-node ID -> opaque attr ID retained across sessions so already-captured
     /// graphs continue attributing accurately on every replay.
     graph_node_to_attr: BTreeMap<u64, u64>,
+    /// Number of live attributed graph nodes currently referencing each opaque `attr_id`.
+    attr_node_refcounts: BTreeMap<u64, usize>,
+    /// `CUgraph` handle address -> attributed graph-node IDs owned by that graph.
+    graph_to_nodes: BTreeMap<usize, Vec<u64>>,
+    /// Source `CUgraph` handle address -> cloned `CUgraph` handle addresses produced during instantiation.
+    orig_to_cloned_graphs: BTreeMap<usize, Vec<usize>>,
+    /// `CUgraphExec` handle address -> owned `CUgraph` handles whose nodes belong to this exec.
+    graph_exec_to_graphs: BTreeMap<usize, Vec<usize>>,
+    /// `CUgraphExec` handle address -> attributed node IDs attached directly to this exec.
+    graph_exec_to_nodes: BTreeMap<usize, Vec<u64>>,
     corr_to_ext: BTreeMap<u32, u64>,
     raw_kernels: Vec<RawKernelRecord>,
     dropped_records: usize,
+}
+
+impl CollectorState {
+    fn record_node_attr(&mut self, graph_ptr: usize, exec_ptr: usize, node_id: u64, attr_id: u64) {
+        if let Some(prev_attr) = self.graph_node_to_attr.insert(node_id, attr_id) {
+            if prev_attr != attr_id {
+                self.decrement_attr_ref(prev_attr, None);
+                *self.attr_node_refcounts.entry(attr_id).or_insert(0) += 1;
+            }
+        } else {
+            *self.attr_node_refcounts.entry(attr_id).or_insert(0) += 1;
+        }
+        if graph_ptr != 0 {
+            self.graph_to_nodes
+                .entry(graph_ptr)
+                .or_default()
+                .push(node_id);
+        }
+        if exec_ptr != 0 {
+            self.graph_exec_to_nodes
+                .entry(exec_ptr)
+                .or_default()
+                .push(node_id);
+        }
+    }
+
+    fn record_graph_cloned(&mut self, graph_ptr: usize, orig_graph_ptr: usize) {
+        if graph_ptr == 0 || orig_graph_ptr == 0 || graph_ptr == orig_graph_ptr {
+            return;
+        }
+        if !self.graph_to_nodes.contains_key(&orig_graph_ptr)
+            && !self.orig_to_cloned_graphs.contains_key(&orig_graph_ptr)
+        {
+            return;
+        }
+        let cloned = self
+            .orig_to_cloned_graphs
+            .entry(orig_graph_ptr)
+            .or_default();
+        if !cloned.contains(&graph_ptr) {
+            cloned.push(graph_ptr);
+        }
+    }
+
+    fn record_node_cloned(
+        &mut self,
+        graph_ptr: usize,
+        orig_graph_ptr: usize,
+        exec_ptr: usize,
+        orig_id: u64,
+        cloned_id: u64,
+    ) {
+        let Some(&attr_id) = self.graph_node_to_attr.get(&orig_id) else {
+            return;
+        };
+        self.record_node_attr(graph_ptr, exec_ptr, cloned_id, attr_id);
+        if graph_ptr != 0 && orig_graph_ptr != 0 && graph_ptr != orig_graph_ptr {
+            let cloned = self
+                .orig_to_cloned_graphs
+                .entry(orig_graph_ptr)
+                .or_default();
+            if !cloned.contains(&graph_ptr) {
+                cloned.push(graph_ptr);
+            }
+        }
+    }
+
+    fn record_graph_exec_created(
+        &mut self,
+        graph_ptr: usize,
+        orig_graph_ptr: usize,
+        exec_ptr: usize,
+    ) {
+        if exec_ptr == 0 {
+            return;
+        }
+        let mut owned = Vec::new();
+        if graph_ptr != 0
+            && let Some(cloned) = self.orig_to_cloned_graphs.remove(&graph_ptr)
+        {
+            owned.extend(cloned);
+        }
+        if orig_graph_ptr != 0
+            && orig_graph_ptr != graph_ptr
+            && let Some(cloned) = self.orig_to_cloned_graphs.remove(&orig_graph_ptr)
+        {
+            owned.extend(cloned);
+        }
+        if owned.is_empty()
+            && graph_ptr != 0
+            && orig_graph_ptr != 0
+            && graph_ptr != orig_graph_ptr
+            && self.graph_to_nodes.contains_key(&graph_ptr)
+        {
+            owned.push(graph_ptr);
+        }
+        if !owned.is_empty() {
+            let entry = self.graph_exec_to_graphs.entry(exec_ptr).or_default();
+            for g in owned {
+                if !entry.contains(&g) {
+                    entry.push(g);
+                }
+            }
+        }
+    }
+
+    fn decrement_attr_ref(&mut self, attr_id: u64, orphaned: Option<&mut Vec<u64>>) {
+        if let Some(cnt) = self.attr_node_refcounts.get_mut(&attr_id) {
+            if *cnt > 1 {
+                *cnt -= 1;
+                return;
+            }
+            self.attr_node_refcounts.remove(&attr_id);
+            if let Some(out) = orphaned {
+                out.push(attr_id);
+            }
+        }
+    }
+
+    fn remove_node(&mut self, node_id: u64, orphaned: &mut Vec<u64>) {
+        if let Some(attr_id) = self.graph_node_to_attr.remove(&node_id) {
+            self.decrement_attr_ref(attr_id, Some(orphaned));
+        }
+    }
+
+    fn on_graph_destroy(&mut self, graph_ptr: usize, orphaned: &mut Vec<u64>) {
+        if graph_ptr == 0 {
+            return;
+        }
+        if let Some(nodes) = self.graph_to_nodes.remove(&graph_ptr) {
+            for node_id in nodes {
+                self.remove_node(node_id, orphaned);
+            }
+        }
+        // Only drop unclaimed clone links; instantiated execs already moved their cloned graphs
+        // into `graph_exec_to_graphs`.
+        self.orig_to_cloned_graphs.remove(&graph_ptr);
+    }
+
+    fn on_graph_exec_destroy(&mut self, exec_ptr: usize, orphaned: &mut Vec<u64>) {
+        if exec_ptr == 0 {
+            return;
+        }
+        if let Some(nodes) = self.graph_exec_to_nodes.remove(&exec_ptr) {
+            for node_id in nodes {
+                self.remove_node(node_id, orphaned);
+            }
+        }
+        if let Some(graphs) = self.graph_exec_to_graphs.remove(&exec_ptr) {
+            for g in graphs {
+                self.on_graph_destroy(g, orphaned);
+            }
+        }
+    }
 }
 
 const SESSION_IDLE: u8 = 0;
@@ -278,6 +497,22 @@ const SESSION_ACTIVE: u8 = 2;
 
 static TRACING_STATE: AtomicU8 = AtomicU8::new(SESSION_IDLE);
 static COLLECTOR_STATE: OnceLock<Mutex<CollectorState>> = OnceLock::new();
+static ATTR_PRUNE_HOOK: OnceLock<fn(&[u64])> = OnceLock::new();
+
+pub(crate) fn register_attr_prune_hook(hook: fn(&[u64])) {
+    let _ = ATTR_PRUNE_HOOK.set(hook);
+}
+
+/// Returns the number of currently tracked attributed CUDA Graph nodes retained in memory.
+pub(crate) fn live_attributed_graph_nodes() -> usize {
+    let Some(lock) = COLLECTOR_STATE.get() else {
+        return 0;
+    };
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .graph_node_to_attr
+        .len()
+}
 
 thread_local! {
     static ACTIVE_ATTR_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
@@ -455,13 +690,9 @@ fn cupti_buffer_completed_inner(
             if kind == CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION {
                 let ext_ptr = record as *const CUpti_ActivityExternalCorrelation;
                 // SAFETY: `kind == CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION` guarantees layout match.
-                let ext_kind = unsafe { (*ext_ptr).externalKind };
-                if ext_kind == CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0 {
-                    // SAFETY: Same validated `CUpti_ActivityExternalCorrelation` pointer.
-                    let corr_id = unsafe { (*ext_ptr).correlationId };
-                    // SAFETY: Same validated `CUpti_ActivityExternalCorrelation` pointer.
-                    let ext_id = unsafe { (*ext_ptr).externalId };
-                    local_corrs.push((corr_id, ext_id));
+                let ext = unsafe { &*ext_ptr };
+                if ext.externalKind == CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0 {
+                    local_corrs.push((ext.correlationId, ext.externalId));
                 }
             } else if kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL
                 || kind == CUPTI_ACTIVITY_KIND_KERNEL
@@ -545,53 +776,83 @@ fn cupti_resource_callback_inner(
         return;
     };
     // SAFETY: `domain == CUPTI_CB_DOMAIN_RESOURCE` guarantees `cbdata` points to `CUpti_ResourceData`,
-    // whose `resourceDescriptor` holds `*const CUpti_GraphData` for graph-node callbacks.
+    // whose `resourceDescriptor` holds `*const CUpti_GraphData` for graph/node/exec callbacks.
     let graph_data_ptr = unsafe { (*(cbdata as *const CUpti_ResourceData)).resourceDescriptor }
         as *const CUpti_GraphData;
     if graph_data_ptr.is_null() {
         return;
     }
+    // SAFETY: Non-null `graph_data_ptr` points to a valid `CUpti_GraphData` for this callback.
+    let gd = unsafe { &*graph_data_ptr };
+    let graph_ptr = gd.graph as usize;
+    let orig_graph_ptr = gd.originalGraph as usize;
+    let exec_ptr = gd.graphExec as usize;
 
-    if cbid == CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED {
-        // SAFETY: Non-null `graph_data_ptr` points to a valid `CUpti_GraphData` for this callback.
-        let node = unsafe { (*graph_data_ptr).node };
-        if node.is_null() {
-            return;
-        }
-        let attr_id_opt = ACTIVE_ATTR_ID.with(|cell| *cell.borrow());
-        if let Some(attr_id) = attr_id_opt {
-            let mut node_id: u64 = 0;
-            // SAFETY: `node` is a valid live `CUgraphNode` and `node_id` is a valid out-pointer.
-            let rc = unsafe { (lib.cuptiGetGraphNodeId)(node, &mut node_id) };
-            if rc == CUPTI_SUCCESS && node_id != 0 {
+    let mut orphaned_attrs: Vec<u64> = Vec::new();
+    match cbid {
+        CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED => {
+            if let Some(attr_id) = ACTIVE_ATTR_ID.with(|cell| *cell.borrow())
+                && let Some(node_id) = lib.get_graph_node_id(gd.node)
+            {
                 let mut st = collector_mutex()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.graph_node_to_attr.insert(node_id, attr_id);
+                st.record_node_attr(graph_ptr, exec_ptr, node_id, attr_id);
             }
         }
-    } else if cbid == CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED {
-        // SAFETY: Non-null `graph_data_ptr` points to a valid `CUpti_GraphData` for this callback.
-        let orig_node = unsafe { (*graph_data_ptr).originalNode };
-        // SAFETY: Same validated `CUpti_GraphData` pointer.
-        let cloned_node = unsafe { (*graph_data_ptr).node };
-        if orig_node.is_null() || cloned_node.is_null() {
-            return;
+        CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED => {
+            if let (Some(orig_id), Some(cloned_id)) = (
+                lib.get_graph_node_id(gd.originalNode),
+                lib.get_graph_node_id(gd.node),
+            ) {
+                let mut st = collector_mutex()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.record_node_cloned(graph_ptr, orig_graph_ptr, exec_ptr, orig_id, cloned_id);
+            }
         }
-        let mut orig_id: u64 = 0;
-        let mut cloned_id: u64 = 0;
-        // SAFETY: `orig_node` is a valid `CUgraphNode` and `orig_id` is a valid out-pointer.
-        let rc1 = unsafe { (lib.cuptiGetGraphNodeId)(orig_node, &mut orig_id) };
-        // SAFETY: `cloned_node` is a valid `CUgraphNode` and `cloned_id` is a valid out-pointer.
-        let rc2 = unsafe { (lib.cuptiGetGraphNodeId)(cloned_node, &mut cloned_id) };
-        if rc1 == CUPTI_SUCCESS && rc2 == CUPTI_SUCCESS && orig_id != 0 && cloned_id != 0 {
+        CUPTI_CBID_RESOURCE_GRAPH_CLONED => {
             let mut st = collector_mutex()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(&attr_id) = st.graph_node_to_attr.get(&orig_id) {
-                st.graph_node_to_attr.insert(cloned_id, attr_id);
+            st.record_graph_cloned(graph_ptr, orig_graph_ptr);
+        }
+        CUPTI_CBID_RESOURCE_GRAPHEXEC_CREATED => {
+            let mut st = collector_mutex()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.record_graph_exec_created(graph_ptr, orig_graph_ptr, exec_ptr);
+        }
+        CUPTI_CBID_RESOURCE_GRAPHNODE_DESTROY_STARTING => {
+            if let Some(node_id) = lib.get_graph_node_id(gd.node) {
+                let mut st = collector_mutex()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.remove_node(node_id, &mut orphaned_attrs);
             }
         }
+        CUPTI_CBID_RESOURCE_GRAPH_DESTROY_STARTING => {
+            let mut st = collector_mutex()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.on_graph_destroy(graph_ptr, &mut orphaned_attrs);
+        }
+        CUPTI_CBID_RESOURCE_GRAPHEXEC_DESTROY_STARTING => {
+            let mut st = collector_mutex()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.on_graph_exec_destroy(exec_ptr, &mut orphaned_attrs);
+        }
+        _ => {}
+    }
+
+    // Invoke `ATTR_TABLE` prune strictly AFTER releasing `collector_mutex()` (no nested locks)
+    // and only when no session is actively capturing eager records.
+    if !orphaned_attrs.is_empty()
+        && !is_tracing_active()
+        && let Some(&prune) = ATTR_PRUNE_HOOK.get()
+    {
+        prune(&orphaned_attrs);
     }
 }
 
@@ -638,40 +899,28 @@ impl Drop for CuptiSetupGuard {
         }
         if let Some(lib) = self.lib {
             if self.rt_on {
-                // SAFETY: Roll back Runtime API activity on partial failure.
-                let _ = unsafe { (lib.cuptiActivityDisable)(CUPTI_ACTIVITY_KIND_RUNTIME) };
+                let _ = lib.set_activity(CUPTI_ACTIVITY_KIND_RUNTIME, false);
             }
             if self.drv_on {
-                // SAFETY: Roll back Driver API activity on partial failure.
-                let _ = unsafe { (lib.cuptiActivityDisable)(CUPTI_ACTIVITY_KIND_DRIVER) };
+                let _ = lib.set_activity(CUPTI_ACTIVITY_KIND_DRIVER, false);
             }
             if self.ext_on {
-                // SAFETY: Roll back external correlation activity on partial failure.
-                let _ =
-                    unsafe { (lib.cuptiActivityDisable)(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) };
+                let _ = lib.set_activity(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION, false);
             }
             if let Some(subscriber) = self.subscriber {
                 if self.clone_cb_on {
-                    // SAFETY: `subscriber` is valid; roll back graph-node clone callback on failure.
-                    let _ = unsafe {
-                        (lib.cuptiEnableCallback)(
-                            0,
-                            subscriber,
-                            CUPTI_CB_DOMAIN_RESOURCE,
-                            CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED,
-                        )
-                    };
+                    let _ = lib.set_resource_callback(
+                        subscriber,
+                        CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED,
+                        false,
+                    );
                 }
                 if self.node_cb_on {
-                    // SAFETY: `subscriber` is valid; roll back graph-node creation callback on failure.
-                    let _ = unsafe {
-                        (lib.cuptiEnableCallback)(
-                            0,
-                            subscriber,
-                            CUPTI_CB_DOMAIN_RESOURCE,
-                            CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED,
-                        )
-                    };
+                    let _ = lib.set_resource_callback(
+                        subscriber,
+                        CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED,
+                        false,
+                    );
                 }
             }
             if self.hw_on
@@ -711,11 +960,15 @@ pub(crate) fn begin_collection(ctx: &CudaContext) -> Result<bool, CudaError> {
     setup.lib = Some(lib);
 
     let (sm_major, _) = ctx.compute_capability();
-    let (existing_sub, already_registered) = {
+    let (existing_sub, already_registered, lifecycle_on) = {
         let st = collector_mutex()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (st.subscriber, st.callbacks_registered)
+        (
+            st.subscriber,
+            st.callbacks_registered,
+            st.lifecycle_callbacks_enabled,
+        )
     };
 
     if !already_registered {
@@ -749,6 +1002,19 @@ pub(crate) fn begin_collection(ctx: &CudaContext) -> Result<bool, CudaError> {
     };
     setup.subscriber = Some(subscriber);
 
+    // Enable persistent graph/node/exec destroy callbacks once so `swap_graph` and `Engine::drop`
+    // prune destroyed graph-node attributions even between CUPTI sessions.
+    if !lifecycle_on {
+        for cbid in PERSISTENT_GRAPH_LIFECYCLE_CBIDS {
+            let rc = lib.set_resource_callback(subscriber, cbid, true);
+            lib.check(rc, &format!("cuptiEnableCallback(resource_cbid={cbid})"))?;
+        }
+        let mut st = collector_mutex()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.lifecycle_callbacks_enabled = true;
+    }
+
     let mut hw_trace_active = false;
     if sm_major >= 10
         && let Some(enable_hw) = lib.cuptiActivityEnableHWTrace
@@ -761,47 +1027,29 @@ pub(crate) fn begin_collection(ctx: &CudaContext) -> Result<bool, CudaError> {
         }
     }
 
-    // SAFETY: `subscriber` is a live `CUpti_SubscriberHandle` enabling graph-node creation callbacks.
-    let rc_node = unsafe {
-        (lib.cuptiEnableCallback)(
-            1,
-            subscriber,
-            CUPTI_CB_DOMAIN_RESOURCE,
-            CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED,
-        )
-    };
+    let rc_node =
+        lib.set_resource_callback(subscriber, CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED, true);
     lib.check(rc_node, "cuptiEnableCallback(GRAPHNODE_CREATED)")?;
     setup.node_cb_on = true;
 
-    // SAFETY: `subscriber` is a live `CUpti_SubscriberHandle` enabling graph-node clone callbacks.
-    let rc_clone = unsafe {
-        (lib.cuptiEnableCallback)(
-            1,
-            subscriber,
-            CUPTI_CB_DOMAIN_RESOURCE,
-            CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED,
-        )
-    };
+    let rc_clone =
+        lib.set_resource_callback(subscriber, CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED, true);
     lib.check(rc_clone, "cuptiEnableCallback(GRAPHNODE_CLONED)")?;
     setup.clone_cb_on = true;
 
-    // SAFETY: Activity callbacks are registered; enabling external correlation records for eager calls.
-    let rc_ext = unsafe { (lib.cuptiActivityEnable)(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) };
+    let rc_ext = lib.set_activity(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION, true);
     lib.check(rc_ext, "cuptiActivityEnable(EXTERNAL_CORRELATION)")?;
     setup.ext_on = true;
 
-    // SAFETY: Enabling Driver API activity so CUPTI emits ExternalCorrelation links for `cuLaunchKernel`.
-    let rc_drv = unsafe { (lib.cuptiActivityEnable)(CUPTI_ACTIVITY_KIND_DRIVER) };
+    let rc_drv = lib.set_activity(CUPTI_ACTIVITY_KIND_DRIVER, true);
     lib.check(rc_drv, "cuptiActivityEnable(DRIVER)")?;
     setup.drv_on = true;
 
-    // SAFETY: Enabling Runtime API activity so CUPTI emits ExternalCorrelation links for cuBLASLt launches.
-    let rc_rt = unsafe { (lib.cuptiActivityEnable)(CUPTI_ACTIVITY_KIND_RUNTIME) };
+    let rc_rt = lib.set_activity(CUPTI_ACTIVITY_KIND_RUNTIME, true);
     lib.check(rc_rt, "cuptiActivityEnable(RUNTIME)")?;
     setup.rt_on = true;
 
-    // SAFETY: Enabling non-serializing concurrent kernel activity records.
-    let rc_kern = unsafe { (lib.cuptiActivityEnable)(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) };
+    let rc_kern = lib.set_activity(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, true);
     lib.check(rc_kern, "cuptiActivityEnable(CONCURRENT_KERNEL)")?;
 
     {
@@ -843,14 +1091,10 @@ pub(crate) fn end_collection(ctx: &CudaContext) -> Result<RawCuptiCapture, CudaE
     // SAFETY: Force-flushes all buffered CUPTI records synchronously through `cupti_buffer_completed`.
     let flush_rc = unsafe { (lib.cuptiActivityFlushAll)(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED) };
 
-    // SAFETY: Disables concurrent kernel activity collection so tracing returns to zero overhead.
-    let _ = unsafe { (lib.cuptiActivityDisable)(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) };
-    // SAFETY: Disables Runtime API activity collection.
-    let _ = unsafe { (lib.cuptiActivityDisable)(CUPTI_ACTIVITY_KIND_RUNTIME) };
-    // SAFETY: Disables Driver API activity collection.
-    let _ = unsafe { (lib.cuptiActivityDisable)(CUPTI_ACTIVITY_KIND_DRIVER) };
-    // SAFETY: Disables external correlation activity collection.
-    let _ = unsafe { (lib.cuptiActivityDisable)(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) };
+    let _ = lib.set_activity(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, false);
+    let _ = lib.set_activity(CUPTI_ACTIVITY_KIND_RUNTIME, false);
+    let _ = lib.set_activity(CUPTI_ACTIVITY_KIND_DRIVER, false);
+    let _ = lib.set_activity(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION, false);
 
     let (subscriber_opt, was_hw_trace) = {
         let st = collector_mutex()
@@ -863,24 +1107,8 @@ pub(crate) fn end_collection(ctx: &CudaContext) -> Result<RawCuptiCapture, CudaE
         let _ = unsafe { enable_hw(0) };
     }
     if let Some(sub) = subscriber_opt {
-        // SAFETY: `sub` is a valid subscribed handle; disabling graph-node creation callbacks.
-        let _ = unsafe {
-            (lib.cuptiEnableCallback)(
-                0,
-                sub.0,
-                CUPTI_CB_DOMAIN_RESOURCE,
-                CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED,
-            )
-        };
-        // SAFETY: `sub` is a valid subscribed handle; disabling graph-node clone callbacks.
-        let _ = unsafe {
-            (lib.cuptiEnableCallback)(
-                0,
-                sub.0,
-                CUPTI_CB_DOMAIN_RESOURCE,
-                CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED,
-            )
-        };
+        let _ = lib.set_resource_callback(sub.0, CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED, false);
+        let _ = lib.set_resource_callback(sub.0, CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED, false);
     }
 
     lib.check(flush_rc, "cuptiActivityFlushAll")?;
@@ -946,5 +1174,43 @@ mod tests {
         assert_eq!(offset_of!(CUpti_GraphData, nodeType), 32);
         assert_eq!(offset_of!(CUpti_GraphData, dependency), 40);
         assert_eq!(offset_of!(CUpti_GraphData, graphExec), 48);
+    }
+
+    #[test]
+    fn collector_state_prunes_nodes_on_graph_and_graph_exec_destroy() {
+        let mut st = CollectorState::default();
+        let orig_graph = 0x1000usize;
+        let cloned_graph = 0x2000usize;
+        let exec = 0x3000usize;
+
+        st.record_node_attr(orig_graph, 0, 10, 100);
+        st.record_node_attr(orig_graph, 0, 11, 101);
+        st.record_graph_cloned(cloned_graph, orig_graph);
+        st.record_node_cloned(cloned_graph, orig_graph, 0, 10, 20);
+        st.record_node_cloned(cloned_graph, orig_graph, 0, 11, 21);
+        st.record_graph_exec_created(orig_graph, 0, exec);
+        assert_eq!(st.graph_node_to_attr.len(), 4);
+        assert_eq!(st.attr_node_refcounts.get(&100), Some(&2));
+        assert_eq!(st.attr_node_refcounts.get(&101), Some(&2));
+
+        // Destroying the capture `CUgraph` immediately after instantiation removes only original
+        // nodes and leaves cloned executable nodes live for replay.
+        let mut orphaned = Vec::new();
+        st.on_graph_destroy(orig_graph, &mut orphaned);
+        assert!(orphaned.is_empty());
+        assert_eq!(st.graph_node_to_attr.len(), 2);
+        assert_eq!(st.graph_node_to_attr.get(&20), Some(&100));
+        assert_eq!(st.graph_node_to_attr.get(&21), Some(&101));
+
+        // Destroying `CUgraphExec` on `swap_graph` prunes all cloned nodes and reports both
+        // attribution IDs as orphaned for immediate `ATTR_TABLE` cleanup.
+        st.on_graph_exec_destroy(exec, &mut orphaned);
+        orphaned.sort_unstable();
+        assert_eq!(orphaned, vec![100, 101]);
+        assert!(st.graph_node_to_attr.is_empty());
+        assert!(st.attr_node_refcounts.is_empty());
+        assert!(st.graph_to_nodes.is_empty());
+        assert!(st.graph_exec_to_graphs.is_empty());
+        assert!(st.graph_exec_to_nodes.is_empty());
     }
 }

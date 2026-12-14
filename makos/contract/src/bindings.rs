@@ -778,6 +778,7 @@ impl GraphRoleBindings {
             requires_turn_boundaries,
             max_speculative_tokens,
             supported_modalities: Vec::new(),
+            batch_invariant: false,
         };
 
         Ok(Self {

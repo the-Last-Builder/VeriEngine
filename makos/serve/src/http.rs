@@ -6,17 +6,20 @@ mod completions;
 mod driver;
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use makos_contract::{Capabilities, SamplingParams, SchedulerMetrics, TenantId};
+use makos_contract::{Capabilities, ErrorCategory, SamplingParams, SchedulerMetrics, TenantId};
+use makos_runtime::RuntimeStatusSnapshot;
 use openai_protocol::common::{ResponseFormat, StringOrArray, Usage};
 use openai_protocol::models::{ListModelsResponse, ModelObject};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::bridge::{EngineState, ServeEngine};
@@ -28,15 +31,26 @@ use completions::completions_handler;
 
 const TENANT_HEADER: &str = "x-makos-tenant";
 
-/// Builds the Axum router exposing `/health`, `/v1/models`, `/v1/completions`, and
-/// `/v1/chat/completions`, enforcing [`ServeEngine::max_body_bytes`] via [`DefaultBodyLimit`].
+/// Builds the Axum router exposing `/health`, `/metrics`, `/v1/models`, `/v1/completions`,
+/// `/v1/chat/completions`, and optional `/admin/{refresh_weights,swap_graph}` (only when
+/// `ServeConfig.enable_admin == true`), enforcing [`ServeEngine::max_body_bytes`].
 pub fn build_router(engine: ServeEngine) -> Router {
     let max_body_bytes = engine.max_body_bytes();
-    Router::new()
+    let mut router = Router::new()
         .route("/health", get(health_handler))
+        .route("/metrics", get(metrics_handler))
         .route("/v1/models", get(list_models_handler))
         .route("/v1/completions", post(completions_handler))
-        .route("/v1/chat/completions", post(chat_completions_handler))
+        .route("/v1/chat/completions", post(chat_completions_handler));
+    if engine.enable_admin() {
+        router = router
+            .route(
+                "/admin/refresh_weights",
+                post(admin_refresh_weights_handler),
+            )
+            .route("/admin/swap_graph", post(admin_swap_graph_handler));
+    }
+    router
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(engine)
 }
@@ -45,20 +59,27 @@ pub fn build_router(engine: ServeEngine) -> Router {
 struct HealthResponse {
     status: &'static str,
     model: String,
+    system_fingerprint: String,
     metrics: SchedulerMetrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime: Option<RuntimeStatusSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
 async fn health_handler(State(engine): State<ServeEngine>) -> Response {
     let metrics = engine.metrics();
+    let system_fingerprint = engine.current_system_fingerprint();
+    let runtime = engine.runtime_status();
     match engine.state() {
         EngineState::Running => (
             StatusCode::OK,
             Json(HealthResponse {
                 status: "ok",
                 model: engine.model_id().to_owned(),
+                system_fingerprint,
                 metrics,
+                runtime,
                 error: None,
             }),
         )
@@ -68,7 +89,9 @@ async fn health_handler(State(engine): State<ServeEngine>) -> Response {
             Json(HealthResponse {
                 status: "shutting_down",
                 model: engine.model_id().to_owned(),
+                system_fingerprint,
                 metrics,
+                runtime,
                 error: Some("server is shutting down".to_owned()),
             }),
         )
@@ -78,12 +101,179 @@ async fn health_handler(State(engine): State<ServeEngine>) -> Response {
             Json(HealthResponse {
                 status: "unhealthy",
                 model: engine.model_id().to_owned(),
+                system_fingerprint,
                 metrics,
+                runtime,
                 error: Some(err),
             }),
         )
             .into_response(),
     }
+}
+
+async fn metrics_handler(State(engine): State<ServeEngine>) -> Response {
+    let m = engine.metrics();
+    let mut body = String::with_capacity(1024);
+    let _ = writeln!(body, "# TYPE makos_scheduler_queued gauge");
+    let _ = writeln!(body, "makos_scheduler_queued {}", m.queued);
+    let _ = writeln!(body, "# TYPE makos_scheduler_active gauge");
+    let _ = writeln!(body, "makos_scheduler_active {}", m.active);
+    let _ = writeln!(body, "# TYPE makos_scheduler_active_pages gauge");
+    let _ = writeln!(body, "makos_scheduler_active_pages {}", m.active_pages);
+    let _ = writeln!(body, "# TYPE makos_scheduler_cached_pages gauge");
+    let _ = writeln!(body, "makos_scheduler_cached_pages {}", m.cached_pages);
+    let _ = writeln!(body, "# TYPE makos_scheduler_finished_total counter");
+    let _ = writeln!(body, "makos_scheduler_finished_total {}", m.finished_total);
+    let _ = writeln!(body, "# TYPE makos_scheduler_rejected_total counter");
+    let _ = writeln!(body, "makos_scheduler_rejected_total {}", m.rejected_total);
+    let _ = writeln!(body, "# TYPE makos_scheduler_aborted_total counter");
+    let _ = writeln!(body, "makos_scheduler_aborted_total {}", m.aborted_total);
+    if let Some(rt) = engine.runtime_status() {
+        let _ = writeln!(body, "# TYPE makos_runtime_weight_epoch gauge");
+        let _ = writeln!(body, "makos_runtime_weight_epoch {}", rt.weight_epoch);
+        let _ = writeln!(body, "# TYPE makos_runtime_graph_generation gauge");
+        let _ = writeln!(
+            body,
+            "makos_runtime_graph_generation {}",
+            rt.graph_generation
+        );
+        let _ = writeln!(body, "# TYPE makos_runtime_batch_invariant gauge");
+        let _ = writeln!(
+            body,
+            "makos_runtime_batch_invariant {}",
+            u8::from(rt.batch_invariant)
+        );
+        let _ = writeln!(body, "# TYPE makos_runtime_draining gauge");
+        let _ = writeln!(body, "makos_runtime_draining {}", u8::from(rt.draining));
+        let _ = writeln!(body, "# TYPE makos_runtime_vram_used_bytes gauge");
+        let _ = writeln!(body, "makos_runtime_vram_used_bytes {}", rt.vram_used_bytes);
+        let _ = writeln!(body, "# TYPE makos_runtime_vram_total_bytes gauge");
+        let _ = writeln!(
+            body,
+            "makos_runtime_vram_total_bytes {}",
+            rt.vram_total_bytes
+        );
+        let _ = writeln!(body, "# TYPE makos_runtime_rss_bytes gauge");
+        let _ = writeln!(body, "makos_runtime_rss_bytes {}", rt.rss_bytes);
+        let _ = writeln!(body, "# TYPE makos_runtime_free_pages gauge");
+        let _ = writeln!(body, "makos_runtime_free_pages {}", rt.free_pages);
+        let _ = writeln!(body, "# TYPE makos_runtime_active_slots gauge");
+        let _ = writeln!(body, "makos_runtime_active_slots {}", rt.active_slots);
+        let _ = writeln!(body, "# TYPE makos_runtime_free_slots gauge");
+        let _ = writeln!(body, "makos_runtime_free_slots {}", rt.free_slots);
+        let _ = writeln!(body, "# TYPE makos_runtime_dram_cached_blocks gauge");
+        let _ = writeln!(
+            body,
+            "makos_runtime_dram_cached_blocks {}",
+            rt.dram_cached_blocks
+        );
+        let _ = writeln!(body, "# TYPE makos_runtime_nvme_cached_blocks gauge");
+        let _ = writeln!(
+            body,
+            "makos_runtime_nvme_cached_blocks {}",
+            rt.nvme_cached_blocks
+        );
+    }
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct AdminRefreshWeightsRequest {
+    weights_dir: String,
+}
+
+#[derive(Deserialize)]
+struct AdminSwapGraphRequest {
+    #[serde(default)]
+    profile_path: Option<String>,
+    #[serde(default)]
+    graph_path: Option<String>,
+    #[serde(default)]
+    artifact_roots: Vec<String>,
+}
+
+fn map_admin_diagnostic(diag: makos_contract::Diagnostic) -> ServeError {
+    match diag.category {
+        ErrorCategory::Verify
+        | ErrorCategory::WeightArtifact
+        | ErrorCategory::KernelArtifact
+        | ErrorCategory::CallerApi => ServeError::bad_request(
+            Some(&diag.subject),
+            "admin_operation_failed",
+            diag.to_string(),
+        ),
+        ErrorCategory::CudaDriver => ServeError::Internal {
+            message: diag.to_string(),
+        },
+    }
+}
+
+async fn admin_refresh_weights_handler(
+    State(engine): State<ServeEngine>,
+    Json(req): Json<AdminRefreshWeightsRequest>,
+) -> Result<Json<RuntimeStatusSnapshot>, ServeError> {
+    if req.weights_dir.trim().is_empty() {
+        return Err(ServeError::bad_request(
+            Some("weights_dir"),
+            "invalid_weights_dir",
+            "weights_dir must not be empty",
+        ));
+    }
+    let Some(ctrl) = engine.runtime_controller().cloned() else {
+        return Err(ServeError::ServiceUnavailable {
+            message: "no RuntimeController attached to this serving engine".to_owned(),
+        });
+    };
+    let dir = PathBuf::from(req.weights_dir);
+    let snap = tokio::task::spawn_blocking(move || ctrl.refresh_weights_from_dir(&dir))
+        .await
+        .map_err(|err| ServeError::Internal {
+            message: format!("admin refresh_weights task join failed: {err}"),
+        })?
+        .map_err(map_admin_diagnostic)?;
+    Ok(Json(snap))
+}
+
+async fn admin_swap_graph_handler(
+    State(engine): State<ServeEngine>,
+    Json(req): Json<AdminSwapGraphRequest>,
+) -> Result<Json<RuntimeStatusSnapshot>, ServeError> {
+    let target = match (req.profile_path, req.graph_path) {
+        (Some(profile), None) => Ok((true, PathBuf::from(profile))),
+        (None, Some(graph)) => Ok((false, PathBuf::from(graph))),
+        _ => Err(ServeError::bad_request(
+            Some("profile_path"),
+            "invalid_swap_graph_request",
+            "specify exactly one of profile_path or graph_path",
+        )),
+    }?;
+    let Some(ctrl) = engine.runtime_controller().cloned() else {
+        return Err(ServeError::ServiceUnavailable {
+            message: "no RuntimeController attached to this serving engine".to_owned(),
+        });
+    };
+    let roots: Vec<PathBuf> = req.artifact_roots.into_iter().map(PathBuf::from).collect();
+    let snap = tokio::task::spawn_blocking(move || {
+        if target.0 {
+            ctrl.swap_graph_from_profile(&target.1)
+        } else {
+            ctrl.swap_graph_from_json_file(&target.1, roots)
+        }
+    })
+    .await
+    .map_err(|err| ServeError::Internal {
+        message: format!("admin swap_graph task join failed: {err}"),
+    })?
+    .map_err(map_admin_diagnostic)?;
+    Ok(Json(snap))
 }
 
 async fn list_models_handler(State(engine): State<ServeEngine>) -> Json<ListModelsResponse> {
@@ -189,6 +379,7 @@ fn build_sampling_params(
     };
     let resolved_seed = match seed {
         Some(s) => s,
+        None if caps.batch_invariant => 0,
         None if resolved_temp > 0.0 => unix_timestamp_nanos(),
         None => 0,
     };

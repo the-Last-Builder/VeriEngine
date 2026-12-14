@@ -9,8 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use makos_contract::{
     AbortFlag, Capabilities, FinishReason, QueuedRequest, RequestId, RequestUpdate,
-    SchedulerHandle, SchedulerMetrics, SubmitHandle, TerminalState,
+    SchedulerHandle, SchedulerMetrics, SubmitHandle, TerminalState, compute_system_fingerprint,
 };
+use makos_runtime::{RuntimeController, RuntimeStatusSnapshot};
 use tokio::sync::{mpsc, watch};
 
 use crate::error::ServeError;
@@ -41,6 +42,12 @@ pub struct ServeConfig {
     pub max_body_bytes: usize,
     /// Unix timestamp (seconds) reported in `/v1/models`. Defaults to current wall time.
     pub created_timestamp: u64,
+    /// When `true`, exposes administrative endpoints (`POST /admin/refresh_weights`,
+    /// `POST /admin/swap_graph`). Defaults to `false` (routes return 404).
+    pub enable_admin: bool,
+    /// Optional attached [`RuntimeController`] supplying live `system_fingerprint`, memory/cache
+    /// telemetry for `/health` and `/metrics`, and atomic admin mutations.
+    pub runtime_controller: Option<RuntimeController>,
 }
 
 impl ServeConfig {
@@ -57,7 +64,22 @@ impl ServeConfig {
             default_max_tokens: DEFAULT_MAX_TOKENS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             created_timestamp,
+            enable_admin: false,
+            runtime_controller: None,
         }
+    }
+
+    /// Enables or disables optional `/admin/*` runtime control endpoints (default `false`).
+    pub fn with_enable_admin(mut self, enable: bool) -> Self {
+        self.enable_admin = enable;
+        self
+    }
+
+    /// Attaches a [`RuntimeController`] backing `/health`, `/metrics`, `system_fingerprint`, and
+    /// optional `/admin/*` endpoints.
+    pub fn with_runtime_controller(mut self, controller: RuntimeController) -> Self {
+        self.runtime_controller = Some(controller);
+        self
     }
 }
 
@@ -76,6 +98,9 @@ struct ServeEngineInner {
     created_timestamp: u64,
     default_max_tokens: usize,
     max_body_bytes: usize,
+    enable_admin: bool,
+    runtime_controller: Option<RuntimeController>,
+    static_system_fingerprint: String,
     capabilities: Capabilities,
     frontend: Arc<TextFrontend>,
     factories: ParserFactories,
@@ -136,12 +161,17 @@ impl ServeEngine {
 
         let submit_handle = scheduler_handle.submitter();
         let (state_tx, _state_rx) = watch::channel(EngineState::Running);
+        let static_system_fingerprint =
+            compute_system_fingerprint("static", 0, 1, capabilities.batch_invariant);
 
         let inner = Arc::new(ServeEngineInner {
             model_id: config.model_id,
             created_timestamp: config.created_timestamp,
             default_max_tokens: config.default_max_tokens.max(1),
             max_body_bytes: config.max_body_bytes.max(1),
+            enable_admin: config.enable_admin,
+            runtime_controller: config.runtime_controller,
+            static_system_fingerprint,
             capabilities,
             frontend,
             factories,
@@ -245,6 +275,41 @@ impl ServeEngine {
     /// Most recently observed scheduler metrics snapshot.
     pub fn metrics(&self) -> SchedulerMetrics {
         *lock_unpoisoned(&self.inner.metrics)
+    }
+
+    /// Whether optional `/admin/*` endpoints are enabled on this server.
+    #[must_use]
+    pub fn enable_admin(&self) -> bool {
+        self.inner.enable_admin
+    }
+
+    /// Attached [`RuntimeController`], if configured.
+    #[must_use]
+    pub fn runtime_controller(&self) -> Option<&RuntimeController> {
+        self.inner.runtime_controller.as_ref()
+    }
+
+    /// Non-blocking cached [`RuntimeStatusSnapshot`] if a [`RuntimeController`] is attached
+    /// (strictly zero CUDA Driver calls).
+    #[must_use]
+    pub fn runtime_status(&self) -> Option<RuntimeStatusSnapshot> {
+        let ctrl = self.inner.runtime_controller.as_ref()?;
+        if !ctrl.is_attached() {
+            return None;
+        }
+        Some(ctrl.status())
+    }
+
+    /// Current deterministic OpenAI-compatible `system_fingerprint` (read once at request
+    /// admission so SSE streams never change fingerprint mid-response).
+    #[must_use]
+    pub fn current_system_fingerprint(&self) -> String {
+        if let Some(snap) = self.runtime_status()
+            && !snap.system_fingerprint.is_empty()
+        {
+            return snap.system_fingerprint;
+        }
+        self.inner.static_system_fingerprint.clone()
     }
 
     /// Current engine lifecycle state.

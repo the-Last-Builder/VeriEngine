@@ -37,6 +37,7 @@ impl Default for SimConfig {
                 requires_turn_boundaries: false,
                 max_speculative_tokens: 0,
                 supported_modalities: Vec::new(),
+                batch_invariant: false,
             },
             max_active_batch: 4,
             max_queue_depth: 64,

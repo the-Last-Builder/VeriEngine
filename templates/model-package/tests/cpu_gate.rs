@@ -416,4 +416,11 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
         content_sha256: [0x11; 32],
     };
     assert_eq!(span.end_pos(), 6);
+
+    // Exercise public RuntimeController and RuntimeStatusSnapshot SDK app exports.
+    let rt_ctrl = makos::app::RuntimeController::new();
+    assert!(!rt_ctrl.is_attached());
+    let rt_snap: makos::app::RuntimeStatusSnapshot = rt_ctrl.status();
+    assert_eq!(rt_snap.weight_epoch, 0);
+    assert!(!rt_snap.draining);
 }
