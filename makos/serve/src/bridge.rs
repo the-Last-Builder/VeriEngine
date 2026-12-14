@@ -9,9 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use makos_contract::{
     AbortFlag, Capabilities, FinishReason, QueuedRequest, RequestId, RequestUpdate,
-    SchedulerHandle, SchedulerMetrics, SubmitHandle, TerminalState, compute_system_fingerprint,
+    SchedulerHandle, SchedulerMetrics, SubmitHandle, TerminalState, TokenOutput,
+    compute_system_fingerprint,
 };
-use makos_runtime::{RuntimeController, RuntimeStatusSnapshot};
+use makos_runtime::{PdController, PdHandoffToken, RuntimeController, RuntimeStatusSnapshot};
 use tokio::sync::{mpsc, watch};
 
 use crate::error::ServeError;
@@ -48,6 +49,10 @@ pub struct ServeConfig {
     /// Optional attached [`RuntimeController`] supplying live `system_fingerprint`, memory/cache
     /// telemetry for `/health` and `/metrics`, and atomic admin mutations.
     pub runtime_controller: Option<RuntimeController>,
+    /// Optional attached [`PdController`] enabling disaggregated P/D endpoints
+    /// (`/pd/{endpoint,connect_peer,export,revoke_export}`) and inline P/D handoff consumer
+    /// payloads.
+    pub pd_controller: Option<PdController>,
 }
 
 impl ServeConfig {
@@ -66,6 +71,7 @@ impl ServeConfig {
             created_timestamp,
             enable_admin: false,
             runtime_controller: None,
+            pd_controller: None,
         }
     }
 
@@ -79,6 +85,13 @@ impl ServeConfig {
     /// optional `/admin/*` endpoints.
     pub fn with_runtime_controller(mut self, controller: RuntimeController) -> Self {
         self.runtime_controller = Some(controller);
+        self
+    }
+
+    /// Attaches a [`PdController`] enabling the 4 `/pd/*` endpoints and inline P/D handoff decode
+    /// imports.
+    pub fn with_pd_controller(mut self, controller: PdController) -> Self {
+        self.pd_controller = Some(controller);
         self
     }
 }
@@ -100,6 +113,7 @@ struct ServeEngineInner {
     max_body_bytes: usize,
     enable_admin: bool,
     runtime_controller: Option<RuntimeController>,
+    pd_controller: Option<PdController>,
     static_system_fingerprint: String,
     capabilities: Capabilities,
     frontend: Arc<TextFrontend>,
@@ -171,6 +185,7 @@ impl ServeEngine {
             max_body_bytes: config.max_body_bytes.max(1),
             enable_admin: config.enable_admin,
             runtime_controller: config.runtime_controller,
+            pd_controller: config.pd_controller,
             static_system_fingerprint,
             capabilities,
             frontend,
@@ -289,6 +304,12 @@ impl ServeEngine {
         self.inner.runtime_controller.as_ref()
     }
 
+    /// Attached [`PdController`], if disaggregated Prefill/Decode mode is enabled.
+    #[must_use]
+    pub fn pd_controller(&self) -> Option<&PdController> {
+        self.inner.pd_controller.as_ref()
+    }
+
     /// Non-blocking cached [`RuntimeStatusSnapshot`] if a [`RuntimeController`] is attached
     /// (strictly zero CUDA Driver calls).
     #[must_use]
@@ -322,23 +343,22 @@ impl ServeEngine {
         self.inner.state_tx.subscribe()
     }
 
+    fn ensure_running(&self) -> Result<(), ServeError> {
+        match self.state() {
+            EngineState::Running => Ok(()),
+            EngineState::ShuttingDown => Err(ServeError::ServiceUnavailable {
+                message: "server is shutting down".to_owned(),
+            }),
+            EngineState::Fatal(ref reason) => Err(ServeError::ServiceUnavailable {
+                message: format!("engine terminated fatally: {reason}"),
+            }),
+        }
+    }
+
     /// Validates `req` against advertised capabilities, registers an async output stream, and
     /// submits `req` non-blockingly to the scheduler thread.
     pub fn submit(&self, mut req: QueuedRequest) -> Result<RequestStream, ServeError> {
-        match self.state() {
-            EngineState::Running => {}
-            EngineState::ShuttingDown => {
-                return Err(ServeError::ServiceUnavailable {
-                    message: "server is shutting down".to_owned(),
-                });
-            }
-            EngineState::Fatal(ref reason) => {
-                return Err(ServeError::ServiceUnavailable {
-                    message: format!("engine terminated fatally: {reason}"),
-                });
-            }
-        }
-
+        self.ensure_running()?;
         self.inner
             .capabilities
             .validate_request(&req)
@@ -366,11 +386,157 @@ impl ServeEngine {
                     rx,
                     inner: Arc::clone(&self.inner),
                     completed: false,
+                    deferred_first_token: None,
+                    pd_import_registered: false,
                 })
             }
             Err(err) => {
                 lock_unpoisoned(&self.inner.pending).remove(&id);
                 tracing::warn!(request_id = id.0, error = %err, "scheduler rejected submission");
+                Err(ServeError::ServiceUnavailable {
+                    message: err.to_string(),
+                })
+            }
+        }
+    }
+
+    /// Atomically registers a P/D export for `peer_node_id` on the attached [`PdController`]
+    /// BEFORE submitting `req` (`max_tokens == 1`) to the scheduler thread.
+    pub fn submit_for_pd_export(
+        &self,
+        mut req: QueuedRequest,
+        peer_node_id: u64,
+    ) -> Result<RequestStream, ServeError> {
+        let Some(pd) = self.inner.pd_controller.as_ref() else {
+            return Err(ServeError::bad_request(
+                Some("pd"),
+                "pd_not_enabled",
+                "disaggregated P/D mode is not enabled on this server",
+            ));
+        };
+        self.ensure_running()?;
+        req.max_tokens = 1;
+        self.inner
+            .capabilities
+            .validate_request(&req)
+            .map_err(ServeError::from_reject)?;
+
+        let id = RequestId(self.inner.next_request_id.fetch_add(1, Ordering::Relaxed));
+        req.id = id;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        lock_unpoisoned(&self.inner.pending).insert(id, tx);
+        pd.register_export(id, peer_node_id);
+
+        match self.inner.submit_handle.submit(req) {
+            Ok(abort) => Ok(RequestStream {
+                id,
+                abort,
+                rx,
+                inner: Arc::clone(&self.inner),
+                completed: false,
+                deferred_first_token: None,
+                pd_import_registered: false,
+            }),
+            Err(err) => {
+                lock_unpoisoned(&self.inner.pending).remove(&id);
+                let _ = pd.cancel_pending_export(id);
+                Err(ServeError::ServiceUnavailable {
+                    message: err.to_string(),
+                })
+            }
+        }
+    }
+
+    /// Atomically submits a decode continuation hydrated from `token`, prepending
+    /// `token.first_token()` onto the resulting [`RequestStream`] so callers observe a seamless
+    /// OpenAI completion stream matching monolithic execution.
+    pub fn submit_with_pd_handoff(
+        &self,
+        mut req: QueuedRequest,
+        token: PdHandoffToken,
+        requested_max_tokens: usize,
+        first_is_stop: bool,
+    ) -> Result<RequestStream, ServeError> {
+        let Some(pd) = self.inner.pd_controller.as_ref() else {
+            return Err(ServeError::bad_request(
+                Some("makos_pd_handoff"),
+                "pd_not_enabled",
+                "disaggregated P/D mode is not enabled on this server",
+            ));
+        };
+        self.ensure_running()?;
+        if token.prompt_tokens().is_empty() || token.rank_count() == 0 {
+            return Err(ServeError::bad_request(
+                Some("makos_pd_handoff"),
+                "invalid_pd_handoff",
+                "P/D handoff token must carry non-empty prompt_tokens and rank_manifests",
+            ));
+        }
+
+        let first_tok = token.first_token();
+        req.history = token.consumer_history(self.inner.capabilities.requires_turn_boundaries);
+        req.media_spans = token.media_spans().to_vec();
+        req.custom_inputs = Arc::new(BTreeMap::new());
+
+        if requested_max_tokens <= 1 || first_is_stop {
+            req.prompt_tokens = token.prompt_tokens().to_vec();
+            req.max_tokens = 1;
+            self.inner
+                .capabilities
+                .validate_request(&req)
+                .map_err(ServeError::from_reject)?;
+            let id = RequestId(self.inner.next_request_id.fetch_add(1, Ordering::Relaxed));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let reason = if first_is_stop {
+                FinishReason::Stop
+            } else {
+                FinishReason::Length
+            };
+            let _ = tx.send(RequestUpdate {
+                id,
+                admitted: true,
+                tokens: vec![first_tok],
+                terminal: Some(TerminalState::Finished(reason)),
+            });
+            return Ok(RequestStream {
+                id,
+                abort: AbortFlag::new(),
+                rx,
+                inner: Arc::clone(&self.inner),
+                completed: true,
+                deferred_first_token: None,
+                pd_import_registered: false,
+            });
+        }
+
+        req.prompt_tokens = token.consumer_prompt_tokens();
+        req.max_tokens = requested_max_tokens.saturating_sub(1);
+        self.inner
+            .capabilities
+            .validate_request(&req)
+            .map_err(ServeError::from_reject)?;
+
+        let id = RequestId(self.inner.next_request_id.fetch_add(1, Ordering::Relaxed));
+        req.id = id;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        lock_unpoisoned(&self.inner.pending).insert(id, tx);
+        let _ = pd.register_import_for_request(id, token);
+
+        match self.inner.submit_handle.submit(req) {
+            Ok(abort) => Ok(RequestStream {
+                id,
+                abort,
+                rx,
+                inner: Arc::clone(&self.inner),
+                completed: false,
+                deferred_first_token: Some(first_tok),
+                pd_import_registered: true,
+            }),
+            Err(err) => {
+                lock_unpoisoned(&self.inner.pending).remove(&id);
+                pd.cancel_pending_import(id);
                 Err(ServeError::ServiceUnavailable {
                     message: err.to_string(),
                 })
@@ -412,6 +578,8 @@ pub struct RequestStream {
     rx: mpsc::UnboundedReceiver<RequestUpdate>,
     inner: Arc<ServeEngineInner>,
     completed: bool,
+    deferred_first_token: Option<TokenOutput>,
+    pd_import_registered: bool,
 }
 
 impl RequestStream {
@@ -423,7 +591,21 @@ impl RequestStream {
     /// Receives the next coalesced [`RequestUpdate`] for this request, or `None` if the engine
     /// closed the channel unexpectedly.
     pub async fn recv(&mut self) -> Option<RequestUpdate> {
-        self.rx.recv().await
+        let mut update = self.rx.recv().await?;
+        if let Some(first) = self.deferred_first_token.take() {
+            let is_failure = matches!(
+                update.terminal,
+                Some(
+                    TerminalState::Rejected(_)
+                        | TerminalState::Aborted
+                        | TerminalState::Finished(FinishReason::EngineError(_))
+                )
+            );
+            if !is_failure {
+                update.tokens.insert(0, first);
+            }
+        }
+        Some(update)
     }
 
     /// Explicitly signals cancellation to the scheduler (for example after matching a client stop
@@ -442,6 +624,11 @@ impl Drop for RequestStream {
     fn drop(&mut self) {
         if !self.completed {
             self.abort.abort();
+            if self.pd_import_registered
+                && let Some(ref pd) = self.inner.pd_controller
+            {
+                pd.cancel_pending_import(self.id);
+            }
         }
         lock_unpoisoned(&self.inner.pending).remove(&self.id);
     }

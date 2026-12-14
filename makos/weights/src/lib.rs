@@ -118,9 +118,9 @@ impl WeightBindings {
         self.bindings.get(buffer_name)
     }
 
-    /// Statically validates that `self` covers every `Weight { origin: External }` and `Staging`
-    /// buffer in `verified`, rejects bindings on non-checkpoint buffers, and validates every
-    /// recursive `WeightBind` node against the graph's declared topology groups.
+    /// Statically validates that `self` covers every `Weight { origin: External | HostMapped }` and
+    /// `Staging` buffer in `verified`, rejects bindings on non-checkpoint buffers, and validates
+    /// every recursive `WeightBind` node against the graph's declared topology groups.
     pub fn validate_against_graph(&self, verified: &VerifiedStepGraph) -> Result<(), VerifyErrors> {
         let graph = graph_ir(verified.graph());
         let mut errors = VerifyErrors::new();
@@ -135,7 +135,7 @@ impl WeightBindings {
             if matches!(
                 buf.kind,
                 BufferKind::Weight {
-                    origin: WeightOrigin::External
+                    origin: WeightOrigin::External | WeightOrigin::HostMapped
                 } | BufferKind::Staging
             ) {
                 expected_bufs.insert(buf.name.as_str(), buf.kind);
@@ -144,7 +144,7 @@ impl WeightBindings {
                         format!("weights.{}", buf.name),
                         "declared WeightBind entry",
                         "missing",
-                        "external Weight or Staging buffer has no entry in WeightBindings",
+                        "external or host-mapped Weight or Staging buffer has no entry in WeightBindings",
                     ));
                 }
             }
@@ -154,7 +154,7 @@ impl WeightBindings {
             if !expected_bufs.contains_key(buf_name.as_str()) {
                 errors.push(Diagnostic::weight_artifact(
                     format!("weights.{buf_name}"),
-                    "Weight(External) or Staging buffer in StepGraph",
+                    "Weight(External | HostMapped) or Staging buffer in StepGraph",
                     buf_name,
                     "WeightBindings entry targets an undeclared or non-external buffer",
                 ));
@@ -306,13 +306,16 @@ fn validate_weight_bind<'a>(
     }
 }
 
-/// Per-rank group assignment for SPMD weight sharding (`WeightBind::Shard` and `WeightBind::ByGroup`).
+/// Per-rank group assignment for SPMD weight sharding (`WeightBind::Shard` and `WeightBind::ByGroup`)
+/// and orthogonal multi-dimensional topology meshes (e.g. `TP × EP`).
 ///
 /// Single-device runs use [`RankAssignment::single_gpu()`] (rank 0, world_size 1).
 #[must_use]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RankAssignment {
     groups: BTreeMap<String, (u32, u32)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    subgroups: BTreeMap<String, u32>,
 }
 
 impl RankAssignment {
@@ -327,7 +330,8 @@ impl RankAssignment {
         &self.groups
     }
 
-    /// Assigns `(rank, world_size)` for topology `group`.
+    /// Assigns `(rank, world_size)` for topology `group` within default subgroup `0`, clearing any
+    /// previous non-zero subgroup identifier for `group`.
     pub fn with_group(
         mut self,
         group: impl Into<String>,
@@ -343,8 +347,42 @@ impl RankAssignment {
                 "invalid rank assignment for topology group",
             ));
         }
+        self.subgroups.remove(&group);
         self.groups.insert(group, (rank, world_size));
         Ok(self)
+    }
+
+    /// Assigns `(rank, world_size)` for topology `group` within orthogonal communicator
+    /// `subgroup_id` (for 2D/ND meshes such as `TP × EP`).
+    pub fn with_subgroup(
+        mut self,
+        group: impl Into<String>,
+        rank: u32,
+        world_size: u32,
+        subgroup_id: u32,
+    ) -> Result<Self, Diagnostic> {
+        let group = group.into();
+        if world_size == 0 || rank >= world_size {
+            return Err(Diagnostic::caller_api(
+                format!("RankAssignment.{group}"),
+                "world_size >= 1 and 0 <= rank < world_size",
+                format!("rank={rank}, world_size={world_size}, subgroup={subgroup_id}"),
+                "invalid rank assignment for topology group",
+            ));
+        }
+        self.groups.insert(group.clone(), (rank, world_size));
+        if subgroup_id == 0 {
+            self.subgroups.remove(&group);
+        } else {
+            self.subgroups.insert(group, subgroup_id);
+        }
+        Ok(self)
+    }
+
+    /// Returns the orthogonal subgroup identifier for `group` (defaults to `0`).
+    #[must_use]
+    pub fn subgroup_id(&self, group: &str) -> u32 {
+        self.subgroups.get(group).copied().unwrap_or(0)
     }
 
     /// Resolves `(rank, world_size)` for `group`.
@@ -401,7 +439,16 @@ pub fn resolve_ranks_for_groups(
             }
         }
     }
-    Ok(RankAssignment { groups: resolved })
+    let subgroups = ranks
+        .subgroups
+        .iter()
+        .filter(|(name, _)| resolved.contains_key(*name))
+        .map(|(name, &sub)| (name.clone(), sub))
+        .collect();
+    Ok(RankAssignment {
+        groups: resolved,
+        subgroups,
+    })
 }
 
 /// Metadata describing one checkpoint tensor inside a [`HostTensors`] store.
@@ -471,5 +518,86 @@ pub(crate) mod test_util {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use makos_step::{Access, KernelArg, ModuleKind, StepBuilder};
+
+    #[test]
+    fn rank_assignment_subgroups_preserve_through_validation_and_serde() {
+        let ra = RankAssignment::single_gpu()
+            .with_subgroup("tp", 1, 2, 3)
+            .unwrap()
+            .with_subgroup("ep", 2, 4, 0)
+            .unwrap();
+        assert_eq!(ra.subgroup_id("tp"), 3);
+        assert_eq!(ra.subgroup_id("ep"), 0);
+        assert_eq!(ra.subgroup_id("missing"), 0);
+
+        let json = serde_json::to_string(&ra).unwrap();
+        let rt: RankAssignment = serde_json::from_str(&json).unwrap();
+        assert_eq!(rt, ra);
+        assert_eq!(rt.subgroup_id("tp"), 3);
+
+        let groups = vec![
+            GroupDecl {
+                name: "tp".to_owned(),
+                size: 2,
+            },
+            GroupDecl {
+                name: "ep".to_owned(),
+                size: 4,
+            },
+        ];
+        let resolved = resolve_ranks_for_groups(&ra, &groups).unwrap();
+        assert_eq!(resolved.subgroup_id("tp"), 3);
+        assert_eq!(resolved.subgroup_id("ep"), 0);
+
+        // `with_group` clears any previous non-zero subgroup ID.
+        let cleared = ra.with_group("tp", 0, 2).unwrap();
+        assert_eq!(cleared.subgroup_id("tp"), 0);
+    }
+
+    #[test]
+    fn weight_bindings_validates_host_weight_including_shard() {
+        let mut g = StepBuilder::new();
+        let _ep = g.group("ep", 4);
+        let hw = g.host_weight("ple_table", DType::BF16, [256, 16]);
+        let out = g.output("out", DType::BF16, [256, 16]);
+        let m = g.module("m", "0".repeat(64), "m.cubin", ModuleKind::Cubin, "sm_120");
+        let op = g.op("copy", |o| {
+            let p0 = o.buf("w", DType::BF16, Access::In);
+            let p1 = o.buf("o", DType::BF16, Access::Out);
+            o.kernel_1d(
+                m,
+                "k",
+                1u64,
+                32,
+                vec![KernelArg::param(p0), KernelArg::param(p1)],
+            );
+        });
+        g.step_program("step", true, |p| {
+            p.call(op, |c| {
+                c.buf(hw).buf(out);
+            });
+        });
+        let verified = g.verify().unwrap();
+
+        // Missing host_weight binding must fail.
+        assert!(
+            WeightBindings::new()
+                .validate_against_graph(&verified)
+                .is_err()
+        );
+
+        // Sharded host_weight binding passes validation.
+        let bindings = WeightBindings::new()
+            .bind("ple_table", WeightBind::tensor("ple.weight").shard("ep", 0));
+        bindings
+            .validate_against_graph(&verified)
+            .expect("sharded host_weight binding must validate");
     }
 }

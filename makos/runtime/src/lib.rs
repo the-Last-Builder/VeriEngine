@@ -267,6 +267,64 @@ pub fn resolve_graph_override(
     Ok(resolve_serving_graph(bundle, profile_path, graph_path)?.verified_graph)
 }
 
+/// Resolves `--devices` and `--group <name>=<size>[@<stride>]` CLI overrides into an optional
+/// [`DistributedTopology`], preserving strict crate layering for `makos-cli` and `makos-serve`.
+pub fn resolve_topology_for_bundle(
+    bundle: &ModelRuntimeBundle,
+    override_graph: Option<&VerifiedStepGraph>,
+    devices: &[i32],
+    groups: &[String],
+) -> Result<Option<DistributedTopology>, Diagnostic> {
+    if devices.len() <= 1 {
+        if !groups.is_empty() && bundle.topology.is_none() {
+            return Err(Diagnostic::caller_api(
+                "--group",
+                ">= 2 --devices when specifying --group",
+                format!("devices={devices:?}, groups={groups:?}"),
+                "--group requires multi-GPU --devices selection",
+            ));
+        }
+        return Ok(bundle.topology.clone());
+    }
+    let world = devices.len();
+    let effective_specs: Vec<String> = if groups.is_empty() {
+        let ref_graph;
+        let graph = match override_graph {
+            Some(v) => v.graph(),
+            None => {
+                ref_graph = bundle.package.reference_graph();
+                &ref_graph
+            }
+        };
+        let ir = makos_step::graph_ir(graph);
+        let matching: Vec<String> = ir
+            .groups
+            .iter()
+            .filter(|g| usize::try_from(g.size).ok() == Some(world))
+            .map(|g| format!("{}={}", g.name, g.size))
+            .collect();
+        if matching.len() == 1 {
+            matching
+        } else if !ir.groups.is_empty() {
+            return Err(Diagnostic::caller_api(
+                "--group",
+                format!(
+                    "explicit --group <name>=<size>[@<stride>] matching {} devices",
+                    world
+                ),
+                format!("{} declared groups", ir.groups.len()),
+                "ambiguous topology groups in StepGraph; specify --group explicitly",
+            ));
+        } else {
+            Vec::new()
+        }
+    } else {
+        groups.to_vec()
+    };
+    let topo = DistributedTopology::from_group_specs(devices.to_vec(), &effective_specs)?;
+    Ok(Some(topo))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

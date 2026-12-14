@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use makos_contract::{
-    DraftLayout, GraphRoleBindings, OutputRole, SamplingParams, ServingBindings, StepBatch,
-    StepInputs, StepItem, TokenOutput, log_softmax_top_k, resolve_draft_tokens_layout,
-    sample_from_logits_with_params, state_specs_from_graph, validate_draft_logits_layout,
-    verify_speculative_tokens,
+    DraftLayout, GraphRoleBindings, OutputRole, SampledTokensLayout, SamplingParams,
+    ServingBindings, StepBatch, StepInputs, StepItem, TokenOutput, log_softmax_top_k,
+    resolve_draft_tokens_layout, resolve_sampled_tokens_layout, sample_from_logits_with_params,
+    state_specs_from_graph, validate_draft_logits_layout, verify_speculative_tokens,
 };
 use makos_cuda::{
     BufferHandle, CacheSession, CacheSessionConfig, CudaContext, Engine, EngineConfig,
@@ -55,7 +55,7 @@ struct SampledTokensBinding {
     buf_name: String,
     handle: BufferHandle,
     decl: BufferDecl,
-    programs: BTreeSet<String>,
+    programs: BTreeMap<String, SampledTokensLayout>,
 }
 
 pub(crate) struct DraftTokensBinding {
@@ -140,10 +140,10 @@ fn step_programs_writing_buf(graph: &StepGraphIr, buf_id: makos_step::BufId) -> 
     writers
 }
 
-fn discover_sampled_tokens_binding(
+pub(crate) fn discover_sampled_tokens_binding(
     graph: &StepGraphIr,
     serving: &ServingBindings,
-) -> Option<(String, BufferDecl, BTreeSet<String>)> {
+) -> Option<(String, BufferDecl, BTreeMap<String, SampledTokensLayout>)> {
     let buf_name = serving.outputs.get(&OutputRole::SampledTokens)?;
     let buf_id = graph.buf_id(buf_name)?;
     let decl = graph.buf(buf_id)?;
@@ -154,10 +154,18 @@ fn discover_sampled_tokens_binding(
     }
 
     let writers = step_programs_writing_buf(graph, buf_id);
-    if writers.is_empty() {
+    let mut programs = BTreeMap::new();
+    for prog_name in writers {
+        if let Some(batch_role) = serving.program_batches.get(&prog_name)
+            && let Ok(layout) = resolve_sampled_tokens_layout(graph, decl, batch_role)
+        {
+            programs.insert(prog_name, layout);
+        }
+    }
+    if programs.is_empty() {
         return None;
     }
-    Some((buf_name.clone(), decl.clone(), writers))
+    Some((buf_name.clone(), decl.clone(), programs))
 }
 
 /// Computes the maximum statically declared speculative draft count `K` across all `Step`
@@ -974,7 +982,7 @@ impl<'a> GpuModelRunner<'a> {
         };
         let buf_name = binding.buf_name.as_str();
         let handle = binding.handle;
-        if !binding.programs.contains(&self.hot.last_program_name) {
+        if !binding.programs.contains_key(&self.hot.last_program_name) {
             return Err(Diagnostic::verify(
                 format!("programs.{}", self.hot.last_program_name),
                 format!("Step program writing OutputRole::SampledTokens buffer `{buf_name}`"),
@@ -1020,7 +1028,7 @@ impl<'a> GpuModelRunner<'a> {
             .hot
             .sampled_tokens
             .as_ref()
-            .is_some_and(|b| b.programs.contains(&self.hot.last_program_name))
+            .is_some_and(|b| b.programs.contains_key(&self.hot.last_program_name))
         {
             return self.read_active_sampled_tokens(batch);
         }
@@ -1096,8 +1104,9 @@ impl<'a> GpuModelRunner<'a> {
     }
 
     /// Executes `batch` with optional uniform-query bucketing, returning either compact
-    /// `OutputRole::SampledTokens` (when allowed and dispatched program omits `DraftTokens`) or
-    /// packed per-sequence tail logits rows plus optional `DraftTokens` and `DraftLogits` outputs.
+    /// `OutputRole::SampledTokens` (when allowed by greedy settlement, including zero-logits
+    /// `[tokens]` greedy MTP steps paired with `OutputRole::DraftTokens`) or packed per-sequence
+    /// tail logits rows plus optional `DraftTokens` and `DraftLogits` outputs.
     pub(crate) fn exec_batch_speculative_bucketed(
         &mut self,
         batch: &StepBatch,
@@ -1117,21 +1126,46 @@ impl<'a> GpuModelRunner<'a> {
             .draft_tokens
             .as_ref()
             .and_then(|b| b.programs.get(&self.hot.last_program_name).copied());
+        let shape = OutputBatchShape {
+            seq_count: eff_batch.seq_lens.len(),
+            actual_seq_count: actual_seqs,
+            total_tokens: eff_batch.tokens.len(),
+            query_lens: &eff_batch.query_lens,
+        };
+        let sampled_layout = self
+            .hot
+            .sampled_tokens
+            .as_ref()
+            .and_then(|b| b.programs.get(&self.hot.last_program_name).copied());
+        let has_spec_drafts = tail_counts.iter().any(|&c| c > 1);
 
         if allow_sampled_tokens
-            && draft_layout.is_none()
-            && self
-                .hot
-                .sampled_tokens
-                .as_ref()
-                .is_some_and(|b| b.programs.contains(&self.hot.last_program_name))
+            && let Some(s_layout) = sampled_layout
+            && (s_layout == SampledTokensLayout::PerToken || !has_spec_drafts)
+            && let Some(ref s_binding) = self.hot.sampled_tokens
         {
-            let mut toks = self.read_active_sampled_tokens(eff_batch)?;
-            toks.truncate(actual_seqs);
+            let active_bytes = eval_buffer_bytes(
+                &s_binding.decl,
+                &self.hot.var_names,
+                &self.hot.staged_inputs.vars,
+                &mut self.hot.var_vals_buf,
+            )?;
+            self.hot.sampled_tokens_raw.resize(active_bytes, 0);
+            self.engine
+                .read_output_handle(s_binding.handle, &mut self.hot.sampled_tokens_raw)?;
+            let toks = extract_tail_sampled_tokens_u32(
+                &s_binding.buf_name,
+                s_layout,
+                &self.hot.sampled_tokens_raw,
+                shape,
+                tail_counts,
+            )?;
+            let draft_tokens_out =
+                self.read_active_draft_tokens(draft_layout, shape, tail_counts)?;
             return Ok(SpecStepRawOutput {
                 sampled_tokens: Some(toks),
                 target_logits_flat: Vec::new(),
-                draft_tokens_out: None,
+                draft_tokens_out,
                 draft_logits_out: None,
             });
         }
@@ -1150,12 +1184,6 @@ impl<'a> GpuModelRunner<'a> {
             self.logits_dtype,
             &mut self.hot.logits_f32,
         )?;
-        let shape = OutputBatchShape {
-            seq_count: eff_batch.seq_lens.len(),
-            actual_seq_count: actual_seqs,
-            total_tokens: eff_batch.tokens.len(),
-            query_lens: &eff_batch.query_lens,
-        };
         let target_logits_flat = extract_tail_logits_rows(
             &self.hot.logits_f32,
             self.bundle.vocab_size,
@@ -1163,28 +1191,7 @@ impl<'a> GpuModelRunner<'a> {
             tail_counts,
         )?;
 
-        let mut draft_tokens_out = None;
-        if let Some(layout) = draft_layout
-            && let Some(ref binding) = self.hot.draft_tokens
-        {
-            let dt_bytes = eval_buffer_bytes(
-                &binding.decl,
-                &self.hot.var_names,
-                &self.hot.staged_inputs.vars,
-                &mut self.hot.var_vals_buf,
-            )?;
-            self.hot.draft_tokens_raw.resize(dt_bytes, 0);
-            self.engine
-                .read_output_handle(binding.handle, &mut self.hot.draft_tokens_raw)?;
-            let flat_drafts = extract_draft_tokens_u32(
-                &binding.buf_name,
-                layout,
-                &self.hot.draft_tokens_raw,
-                shape,
-                tail_counts,
-            )?;
-            draft_tokens_out = Some((layout, flat_drafts));
-        }
+        let draft_tokens_out = self.read_active_draft_tokens(draft_layout, shape, tail_counts)?;
 
         let mut draft_logits_out = None;
         if read_draft_logits
@@ -1223,6 +1230,36 @@ impl<'a> GpuModelRunner<'a> {
             draft_tokens_out,
             draft_logits_out,
         })
+    }
+
+    fn read_active_draft_tokens(
+        &mut self,
+        draft_layout: Option<DraftLayout>,
+        shape: OutputBatchShape<'_>,
+        tail_counts: &[usize],
+    ) -> Result<Option<(DraftLayout, Vec<u32>)>, Diagnostic> {
+        if let Some(layout) = draft_layout
+            && let Some(ref binding) = self.hot.draft_tokens
+        {
+            let dt_bytes = eval_buffer_bytes(
+                &binding.decl,
+                &self.hot.var_names,
+                &self.hot.staged_inputs.vars,
+                &mut self.hot.var_vals_buf,
+            )?;
+            self.hot.draft_tokens_raw.resize(dt_bytes, 0);
+            self.engine
+                .read_output_handle(binding.handle, &mut self.hot.draft_tokens_raw)?;
+            let flat_drafts = extract_draft_tokens_u32(
+                &binding.buf_name,
+                layout,
+                &self.hot.draft_tokens_raw,
+                shape,
+                tail_counts,
+            )?;
+            return Ok(Some((layout, flat_drafts)));
+        }
+        Ok(None)
     }
 
     fn try_pad_uniform_query_batch(
@@ -1739,6 +1776,70 @@ fn per_token_tail_row_ranges(
     Ok((ranges, total_tail))
 }
 
+/// Decodes active `OutputRole::SampledTokens` (`u32`/`i32`) bytes, extracting `tail_counts[i]`
+/// trailing token IDs per real sequence (`PerToken` layout) or 1 token ID per real sequence
+/// (`PerSeq` layout when all `tail_counts == 1`).
+pub(crate) fn extract_tail_sampled_tokens_u32(
+    buf_name: &str,
+    layout: SampledTokensLayout,
+    raw: &[u8],
+    shape: OutputBatchShape<'_>,
+    tail_counts: &[usize],
+) -> Result<Vec<u32>, Diagnostic> {
+    if !raw.len().is_multiple_of(4) {
+        return Err(Diagnostic::verify(
+            format!("buffers.{buf_name}.size_bytes"),
+            "multiple of 4 bytes (u32)",
+            raw.len().to_string(),
+            "sampled_tokens buffer byte size is not a multiple of 4",
+        ));
+    }
+    let count = raw.len() / 4;
+    let read_u32 = |idx: usize| -> u32 {
+        let off = idx * 4;
+        u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+    };
+    match layout {
+        SampledTokensLayout::PerSeq => {
+            if count != shape.seq_count {
+                return Err(Diagnostic::verify(
+                    format!("buffers.{buf_name}"),
+                    format!("{} u32 elements matching seq_count", shape.seq_count),
+                    count.to_string(),
+                    "per-seq sampled_tokens element count mismatch",
+                ));
+            }
+            if tail_counts.len() != shape.actual_seq_count || tail_counts.iter().any(|&t| t != 1) {
+                return Err(Diagnostic::verify(
+                    format!("buffers.{buf_name}"),
+                    "per-token [tokens] SampledTokens layout for speculative verification",
+                    format!("per-seq [{count}]"),
+                    "speculative greedy verification requires per-token SampledTokens layout",
+                ));
+            }
+            Ok((0..shape.actual_seq_count).map(read_u32).collect())
+        }
+        SampledTokensLayout::PerToken => {
+            if count != shape.total_tokens {
+                return Err(Diagnostic::verify(
+                    format!("buffers.{buf_name}"),
+                    format!("{} u32 elements matching total_tokens", shape.total_tokens),
+                    count.to_string(),
+                    "per-token sampled_tokens element count mismatch",
+                ));
+            }
+            let (ranges, total_tail) = per_token_tail_row_ranges(buf_name, shape, tail_counts)?;
+            let mut out = Vec::with_capacity(total_tail);
+            for (start_row, end_row) in ranges {
+                for row in start_row..end_row {
+                    out.push(read_u32(row));
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
 /// Decodes active `OutputRole::DraftTokens` (`u32`/`i32`) bytes, slicing `PerToken` outputs strictly
 /// to the trailing `tail_counts` rows per real sequence and `PerSeq` outputs to real sequences.
 pub(crate) fn extract_draft_tokens_u32(
@@ -1880,32 +1981,13 @@ pub(crate) fn settle_speculative_step_outputs<L>(
     let mut next_draft_tokens = Vec::with_capacity(items.len());
 
     if let Some(toks) = raw.sampled_tokens {
-        if toks.len() != items.len() {
-            return Err(Diagnostic::cuda_driver(
-                "settle_speculative_step_outputs",
-                format!("{} sampled tokens matching items", items.len()),
-                toks.len().to_string(),
-                "sampled_tokens count does not match scheduled sequence count",
-            ));
-        }
-        for ((item, &lid), &tid) in items.iter().zip(lease_ids).zip(toks) {
-            pending_draft_logits.remove(&lid);
-            accepted_chunk_lens.push(item.chunk_tokens.len());
-            if item.produces_output {
-                emitted_tokens.push(vec![TokenOutput {
-                    token_id: tid,
-                    logprob: None,
-                }]);
-            } else {
-                emitted_tokens.push(Vec::new());
-            }
-            next_draft_tokens.push(Vec::new());
-        }
-        return Ok(SettledStepOutputs {
-            emitted_tokens,
-            accepted_chunk_lens,
-            next_draft_tokens,
-        });
+        return settle_sampled_tokens_fast_path(
+            items,
+            lease_ids,
+            pending_draft_logits,
+            toks,
+            raw.draft_tokens_out,
+        );
     }
 
     let flat = raw.target_logits_flat.ok_or_else(|| {
@@ -2004,37 +2086,27 @@ pub(crate) fn settle_speculative_step_outputs<L>(
             )? == verify_res.bonus_token;
 
         let next_drafts = if bonus_matches_greedy
-            && let Some((layout, flat_drafts)) = raw.draft_tokens_out
-        {
-            let selected_row = match layout {
-                DraftLayout::PerToken { .. } => Some(row_cursor + verify_res.accepted_drafts),
-                DraftLayout::PerSeq { .. } if verify_res.accepted_drafts == k_in => Some(seq_idx),
-                DraftLayout::PerSeq { .. } => None,
-            };
-            if let Some(row_idx) = selected_row {
+            && let Some((row_idx, drafts)) = extract_next_draft_for_accepted(
+                raw.draft_tokens_out,
+                row_cursor,
+                seq_idx,
+                k_in,
+                verify_res.accepted_drafts,
+            ) {
+            if !item.sampling.is_greedy()
+                && let Some((layout, _)) = raw.draft_tokens_out
+                && let Some((dl_layout, dl_vocab, dl_flat)) = raw.draft_logits_out
+                && dl_layout == layout
+                && dl_vocab == v
+            {
                 let k = layout.k();
-                let start = row_idx.saturating_mul(k);
-                let end = start.saturating_add(k);
-                if let Some(slice) = flat_drafts.get(start..end) {
-                    let drafts = slice.to_vec();
-                    if !item.sampling.is_greedy()
-                        && let Some((dl_layout, dl_vocab, dl_flat)) = raw.draft_logits_out
-                        && dl_layout == layout
-                        && dl_vocab == v
-                    {
-                        let dl_row_elems = k.saturating_mul(v);
-                        let dl_start = row_idx.saturating_mul(dl_row_elems);
-                        if let Some(dl_slice) = dl_flat.get(dl_start..dl_start + dl_row_elems) {
-                            pending_draft_logits.insert(lid, (drafts.clone(), dl_slice.to_vec()));
-                        }
-                    }
-                    drafts
-                } else {
-                    Vec::new()
+                let dl_row_elems = k.saturating_mul(v);
+                let dl_start = row_idx.saturating_mul(dl_row_elems);
+                if let Some(dl_slice) = dl_flat.get(dl_start..dl_start + dl_row_elems) {
+                    pending_draft_logits.insert(lid, (drafts.clone(), dl_slice.to_vec()));
                 }
-            } else {
-                Vec::new()
             }
+            drafts
         } else {
             Vec::new()
         };
@@ -2050,6 +2122,107 @@ pub(crate) fn settle_speculative_step_outputs<L>(
         accepted_chunk_lens,
         next_draft_tokens,
     })
+}
+
+fn settle_sampled_tokens_fast_path<L>(
+    items: &[StepItem<'_, L>],
+    lease_ids: &[u64],
+    pending_draft_logits: &mut BTreeMap<u64, (Vec<u32>, Vec<f32>)>,
+    toks: &[u32],
+    draft_tokens_out: Option<(DraftLayout, &[u32])>,
+) -> Result<SettledStepOutputs, Diagnostic> {
+    let expected_total: usize = items
+        .iter()
+        .map(|item| item.draft_tokens.len().saturating_add(1))
+        .sum();
+    if toks.len() != expected_total {
+        return Err(Diagnostic::cuda_driver(
+            "settle_speculative_step_outputs",
+            format!("{expected_total} sampled tokens matching sum(tail_counts)"),
+            toks.len().to_string(),
+            "sampled_tokens count does not match scheduled tail count sum",
+        ));
+    }
+    let mut emitted_tokens = Vec::with_capacity(items.len());
+    let mut accepted_chunk_lens = Vec::with_capacity(items.len());
+    let mut next_draft_tokens = Vec::with_capacity(items.len());
+    let mut row_cursor = 0usize;
+    for (seq_idx, (item, &lid)) in items.iter().zip(lease_ids).enumerate() {
+        let q_i = item.chunk_tokens.len();
+        let k_in = item.draft_tokens.len();
+        let tail_i = k_in.saturating_add(1);
+        if q_i == 0 || k_in >= q_i || !item.chunk_tokens.ends_with(item.draft_tokens) {
+            return Err(Diagnostic::caller_api(
+                "StepItem.draft_tokens",
+                "chunk_tokens ending with draft_tokens and chunk_tokens.len() > draft_tokens.len()",
+                format!("chunk_len={q_i}, draft_len={k_in}"),
+                "invalid speculative StepItem layout",
+            ));
+        }
+        pending_draft_logits.remove(&lid);
+        if !item.produces_output {
+            emitted_tokens.push(Vec::new());
+            accepted_chunk_lens.push(q_i);
+            next_draft_tokens.push(Vec::new());
+            row_cursor = row_cursor.saturating_add(tail_i);
+            continue;
+        }
+        let tail_toks = &toks[row_cursor..row_cursor + tail_i];
+        let accepted_drafts = (0..k_in)
+            .take_while(|&j| item.draft_tokens[j] == tail_toks[j])
+            .count();
+        let bonus_token = tail_toks[accepted_drafts];
+        let accepted_len = q_i.saturating_sub(k_in).saturating_add(accepted_drafts);
+        let mut emitted = Vec::with_capacity(accepted_drafts.saturating_add(1));
+        for &tok_id in &item.draft_tokens[..accepted_drafts] {
+            emitted.push(TokenOutput {
+                token_id: tok_id,
+                logprob: None,
+            });
+        }
+        emitted.push(TokenOutput {
+            token_id: bonus_token,
+            logprob: None,
+        });
+        let next_drafts = extract_next_draft_for_accepted(
+            draft_tokens_out,
+            row_cursor,
+            seq_idx,
+            k_in,
+            accepted_drafts,
+        )
+        .map(|(_, drafts)| drafts)
+        .unwrap_or_default();
+        emitted_tokens.push(emitted);
+        accepted_chunk_lens.push(accepted_len);
+        next_draft_tokens.push(next_drafts);
+        row_cursor = row_cursor.saturating_add(tail_i);
+    }
+    Ok(SettledStepOutputs {
+        emitted_tokens,
+        accepted_chunk_lens,
+        next_draft_tokens,
+    })
+}
+
+fn extract_next_draft_for_accepted(
+    draft_tokens_out: Option<(DraftLayout, &[u32])>,
+    row_cursor: usize,
+    seq_idx: usize,
+    k_in: usize,
+    accepted_drafts: usize,
+) -> Option<(usize, Vec<u32>)> {
+    let (layout, flat_drafts) = draft_tokens_out?;
+    let row_idx = match layout {
+        DraftLayout::PerToken { .. } => row_cursor + accepted_drafts,
+        DraftLayout::PerSeq { .. } if accepted_drafts == k_in => seq_idx,
+        DraftLayout::PerSeq { .. } => return None,
+    };
+    let k = layout.k();
+    let start = row_idx.saturating_mul(k);
+    let end = start.saturating_add(k);
+    let slice = flat_drafts.get(start..end)?;
+    Some((row_idx, slice.to_vec()))
 }
 
 /// Loads a single-GPU [`GpuModelRunner`] on an explicit `device_ordinal` override (used by CLI
@@ -2287,8 +2460,11 @@ mod tests {
         let (buf, _, writers) = discover_sampled_tokens_binding(graph_ir(&graph), &serving)
             .expect("sampled_tokens binding");
         assert_eq!(buf, "sampled");
-        assert!(writers.contains("step_with_sampled"));
-        assert!(!writers.contains("ingest_only_logits"));
+        assert_eq!(
+            writers.get("step_with_sampled"),
+            Some(&SampledTokensLayout::PerSeq)
+        );
+        assert!(!writers.contains_key("ingest_only_logits"));
     }
 
     #[test]
@@ -2358,6 +2534,52 @@ mod tests {
         .expect("per-seq settle");
         assert_eq!(settled_ps.accepted_chunk_lens, vec![2]);
         assert!(settled_ps.next_draft_tokens[0].is_empty());
+
+        // Zero-logits greedy MTP fast-path: `sampled_tokens` + `DraftLayout::PerToken` with `target_logits_flat: None`.
+        let sampled_tail = [1u32, 0u32, 3u32, 2u32];
+        let settled_fast = settle_speculative_step_outputs(
+            &items,
+            &[42],
+            &mut pending,
+            VerifyStepInput {
+                vocab_size: 4,
+                sampled_tokens: Some(&sampled_tail),
+                target_logits_flat: None,
+                draft_tokens_out: Some((DraftLayout::PerToken { k: 2 }, &per_tok_drafts)),
+                draft_logits_out: None,
+            },
+        )
+        .expect("zero-logits greedy speculative settle");
+        assert_eq!(settled_fast.accepted_chunk_lens, vec![2]);
+        assert_eq!(
+            settled_fast.emitted_tokens[0]
+                .iter()
+                .map(|t| t.token_id)
+                .collect::<Vec<_>>(),
+            vec![1, 0]
+        );
+        assert_eq!(settled_fast.next_draft_tokens, vec![vec![7, 8]]);
+
+        // `extract_tail_sampled_tokens_u32` extracts trailing `tail_counts` across padded PerToken batches.
+        let mut raw_st = Vec::new();
+        for tok in [100u32, 101, 102, 200, 201, 999, 999] {
+            raw_st.extend_from_slice(&tok.to_le_bytes());
+        }
+        let st_shape = OutputBatchShape {
+            seq_count: 3,
+            actual_seq_count: 2,
+            total_tokens: 7,
+            query_lens: &[3, 2, 2],
+        };
+        let extracted = extract_tail_sampled_tokens_u32(
+            "sampled",
+            SampledTokensLayout::PerToken,
+            &raw_st,
+            st_shape,
+            &[2, 1],
+        )
+        .expect("per-token tail sampled extract");
+        assert_eq!(extracted, vec![101, 102, 201]);
 
         // PerToken draft extractors slice strictly to `tail_counts` (e.g. 512-token prefill -> 1 row).
         let q_len = 512usize;

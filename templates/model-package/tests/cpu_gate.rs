@@ -423,4 +423,65 @@ fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
     let rt_snap: makos::app::RuntimeStatusSnapshot = rt_ctrl.status();
     assert_eq!(rt_snap.weight_epoch, 0);
     assert!(!rt_snap.draining);
+
+    // Exercise StepBuilder::host_weight, StepBuilder::var_from_zero, and ServeCliArgs distributed/P/D flags.
+    let mut hv = StepBuilder::new();
+    let v_tok = hv.var("tokens", 16);
+    let v_opt = hv.var_from_zero("vis_tokens", 8);
+    let b_tok = hv.input("tok", DType::U32, [v_tok]);
+    let b_hw = hv.host_weight("hw_table", DType::BF16, [64, 16]);
+    let b_ws = hv.workspace("ws_opt", DType::BF16, [DimExpr::var(v_opt), 16.into()]);
+    let b_out = hv.output("out", DType::BF16, [DimExpr::var(v_tok), 16.into()]);
+    let hm = hv.module(
+        "hm",
+        "3".repeat(64),
+        "hm.cubin",
+        ModuleKind::Cubin,
+        "sm_120",
+    );
+    let op_opt = hv.op("opt_write", |op| {
+        let ph = op.buf("hw", DType::BF16, Access::In);
+        let po = op.buf("o", DType::BF16, Access::Out);
+        let nv = op.dim("nv");
+        op.kernel_1d(
+            hm,
+            "k_opt",
+            nv,
+            32,
+            vec![KernelArg::param(ph), KernelArg::param(po)],
+        )
+        .when(nv, 1, 8);
+    });
+    let op_main = hv.op("main_step", |op| {
+        let pt = op.buf("t", DType::U32, Access::In);
+        let ph = op.buf("hw", DType::BF16, Access::In);
+        let po = op.buf("o", DType::BF16, Access::Out);
+        let nt = op.dim("nt");
+        op.kernel_1d(
+            hm,
+            "k_main",
+            nt,
+            32,
+            vec![
+                KernelArg::param(pt),
+                KernelArg::param(ph),
+                KernelArg::param(po),
+            ],
+        );
+    });
+    hv.step_program("step", true, |p| {
+        p.call(op_opt, |c| {
+            c.buf(b_hw).buf(b_ws).dim(v_opt);
+        });
+        p.call(op_main, |c| {
+            c.buf(b_tok).buf(b_hw).buf(b_out).dim(v_tok);
+        });
+    });
+    let hv_verified = hv
+        .verify()
+        .expect("host_weight + var_from_zero graph verifies");
+    WeightBindings::new()
+        .bind("hw_table", WeightBind::tensor("ple.shard"))
+        .validate_against_graph(&hv_verified)
+        .expect("host_weight WeightBindings validates");
 }

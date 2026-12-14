@@ -246,8 +246,64 @@ impl Tensors for DeviceTensors {
 // Internal Resident Weight & Carry Store (Owned Privately by Engine)
 // ============================================================================
 
+pub(crate) enum WeightBacking {
+    Device(DeviceBuffer),
+    HostMapped {
+        buffer: PinnedHostBuffer,
+        device_ptr: u64,
+    },
+}
+
+impl WeightBacking {
+    pub(crate) fn device_ptr(&self) -> u64 {
+        match self {
+            WeightBacking::Device(buf) => buf.device_ptr(),
+            WeightBacking::HostMapped { device_ptr, .. } => *device_ptr,
+        }
+    }
+
+    pub(crate) fn size_bytes(&self) -> usize {
+        match self {
+            WeightBacking::Device(buf) => buf.size_bytes(),
+            WeightBacking::HostMapped { buffer, .. } => buffer.size_bytes(),
+        }
+    }
+
+    pub(crate) fn copy_to_host_on_stream(
+        &self,
+        byte_offset: usize,
+        dst: &mut [u8],
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        match self {
+            WeightBacking::Device(buf) => buf.copy_to_host_on_stream(byte_offset, dst, stream),
+            WeightBacking::HostMapped { buffer, .. } => {
+                let end = byte_offset.checked_add(dst.len()).ok_or_else(|| {
+                    CudaError::caller_api(
+                        "WeightBacking::copy_to_host_on_stream",
+                        "in-bounds offset",
+                        "overflow",
+                        "offset overflow",
+                    )
+                })?;
+                if end > buffer.size_bytes() {
+                    return Err(CudaError::caller_api(
+                        "WeightBacking::copy_to_host_on_stream",
+                        format!("<= {} bytes", buffer.size_bytes()),
+                        format!("{byte_offset} + {} bytes", dst.len()),
+                        "read exceeds host-mapped weight buffer capacity",
+                    ));
+                }
+                stream.synchronize()?;
+                dst.copy_from_slice(&buffer.as_slice()[byte_offset..end]);
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(crate) struct WeightEntry {
-    pub(crate) buffer: DeviceBuffer,
+    pub(crate) buffer: WeightBacking,
     pub(crate) dtype: DType,
     pub(crate) bind: Option<WeightBind>,
 }
@@ -302,30 +358,73 @@ impl WeightStore {
 
                 match decl.kind {
                     BufferKind::Weight { origin } => {
-                        let buffer = DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), size_usize)?;
-                        let bind = if origin == WeightOrigin::External {
-                            let wb = weight_bindings.get(name).ok_or_else(|| {
-                                CudaError::weight_artifact(
-                                    format!("weights.{name}"),
-                                    "declared WeightBind entry",
-                                    "missing",
-                                    "external Weight buffer missing from WeightBindings",
+                        let (buffer, bind) = match origin {
+                            WeightOrigin::External => {
+                                let dev = DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), size_usize)?;
+                                let wb = weight_bindings.get(name).ok_or_else(|| {
+                                    CudaError::weight_artifact(
+                                        format!("weights.{name}"),
+                                        "declared WeightBind entry",
+                                        "missing",
+                                        "external Weight buffer missing from WeightBindings",
+                                    )
+                                })?;
+                                staging_pool.load_weight_bind(
+                                    transfer_stream,
+                                    WeightBindTarget {
+                                        buffer_name: name,
+                                        bind: wb,
+                                        expected_dtype: decl.dtype,
+                                        dst: &dev,
+                                    },
+                                    tensors,
+                                    &effective_ranks,
+                                )?;
+                                (WeightBacking::Device(dev), Some(wb.clone()))
+                            }
+                            WeightOrigin::HostMapped => {
+                                let wb = weight_bindings.get(name).ok_or_else(|| {
+                                    CudaError::weight_artifact(
+                                        format!("weights.{name}"),
+                                        "declared WeightBind entry",
+                                        "missing",
+                                        "host-mapped Weight buffer missing from WeightBindings",
+                                    )
+                                })?;
+                                let pinned = PinnedHostBuffer::alloc_device_mapped_with(
+                                    Arc::clone(&ctx),
+                                    size_usize,
+                                    |dst_slice| {
+                                        populate_host_mapped_weight(
+                                            name,
+                                            wb,
+                                            decl.dtype,
+                                            dst_slice,
+                                            tensors,
+                                            &effective_ranks,
+                                        )
+                                    },
+                                )?;
+                                let device_ptr = pinned.device_ptr().ok_or_else(|| {
+                                    CudaError::cuda_driver(
+                                        format!("weights.{name}"),
+                                        "device-mapped UVA pointer",
+                                        "None",
+                                        "host-mapped weight buffer missing GPU device pointer",
+                                    )
+                                })?;
+                                (
+                                    WeightBacking::HostMapped {
+                                        buffer: pinned,
+                                        device_ptr,
+                                    },
+                                    Some(wb.clone()),
                                 )
-                            })?;
-                            staging_pool.load_weight_bind(
-                                transfer_stream,
-                                WeightBindTarget {
-                                    buffer_name: name,
-                                    bind: wb,
-                                    expected_dtype: decl.dtype,
-                                    dst: &buffer,
-                                },
-                                tensors,
-                                &effective_ranks,
-                            )?;
-                            Some(wb.clone())
-                        } else {
-                            None
+                            }
+                            WeightOrigin::Derived => {
+                                let dev = DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), size_usize)?;
+                                (WeightBacking::Device(dev), None)
+                            }
                         };
                         weights.insert(
                             name.clone(),
@@ -400,33 +499,47 @@ impl WeightStore {
     }
 
     pub(crate) fn refresh_bound_in_place(
-        &self,
+        &mut self,
         state_pools: &StatePools,
         tensors: &dyn Tensors,
         effective_ranks: &RankAssignment,
     ) -> Result<(), CudaError> {
         let mut staging_pool = WeightStagingPool::new(Arc::clone(&self.ctx))?;
         state_pools.with_transfer_stream(|stream| {
-            for (name, entry) in &self.weights {
+            for (name, entry) in &mut self.weights {
                 if let Some(ref wb) = entry.bind {
-                    staging_pool.load_weight_bind(
-                        stream,
-                        WeightBindTarget {
-                            buffer_name: name,
-                            bind: wb,
-                            expected_dtype: entry.dtype,
-                            dst: &entry.buffer,
-                        },
-                        tensors,
-                        effective_ranks,
-                    )?;
+                    match &mut entry.buffer {
+                        WeightBacking::Device(dev) => {
+                            staging_pool.load_weight_bind(
+                                stream,
+                                WeightBindTarget {
+                                    buffer_name: name,
+                                    bind: wb,
+                                    expected_dtype: entry.dtype,
+                                    dst: dev,
+                                },
+                                tensors,
+                                effective_ranks,
+                            )?;
+                        }
+                        WeightBacking::HostMapped { buffer, .. } => {
+                            populate_host_mapped_weight(
+                                name,
+                                wb,
+                                entry.dtype,
+                                buffer.as_mut_slice(),
+                                tensors,
+                                effective_ranks,
+                            )?;
+                        }
+                    }
                 }
             }
             Ok(())
         })
     }
 
-    pub(crate) fn weight(&self, name: &str) -> Option<&DeviceBuffer> {
+    pub(crate) fn weight(&self, name: &str) -> Option<&WeightBacking> {
         self.weights.get(name).map(|w| &w.buffer)
     }
 
@@ -446,8 +559,42 @@ impl WeightStore {
     }
 }
 
-/// Pure-CPU snapshot of every `Weight(External)` and refreshable `Staging` binding needed to
-/// validate an incoming safetensors checkpoint directory off the CUDA thread (zero CUDA calls).
+/// Populates a host-mapped (`UVA`) weight slice directly in place using multi-threaded `pread`
+/// (or host readback for `DeviceTensors`), achieving `1x` peak host RAM.
+fn populate_host_mapped_weight(
+    buffer_name: &str,
+    bind: &WeightBind,
+    expected_dtype: DType,
+    dst: &mut [u8],
+    tensors: &dyn Tensors,
+    ranks: &RankAssignment,
+) -> Result<(), CudaError> {
+    let host_tensors: &dyn HostTensors = tensors;
+    let plan = resolve_weight_bind(
+        buffer_name,
+        bind,
+        expected_dtype,
+        dst.len() as u64,
+        host_tensors,
+        ranks,
+    )?;
+    let ops: Vec<(&str, u64, usize, usize)> = plan
+        .segments
+        .iter()
+        .map(|seg| {
+            (
+                seg.source_name.as_str(),
+                seg.src_offset,
+                seg.dst_offset,
+                seg.len,
+            )
+        })
+        .collect();
+    read_disjoint_ops_to_host(host_tensors, &ops, dst)
+}
+
+/// Pure-CPU snapshot of every `Weight(External | HostMapped)` and refreshable `Staging` binding
+/// needed to validate an incoming safetensors checkpoint directory off the CUDA thread (zero CUDA calls).
 #[derive(Clone, Debug)]
 pub struct WeightRefreshSpec {
     pub(crate) external_weights: Vec<(String, WeightBind, DType, u64)>,

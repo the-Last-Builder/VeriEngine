@@ -83,7 +83,9 @@ pub(super) const CU_MEM_ALLOC_GRANULARITY_RECOMMENDED: c_uint = 1;
 pub(super) const CU_MULTICAST_GRANULARITY_MINIMUM: c_uint = 0;
 pub(super) const CU_MULTICAST_GRANULARITY_RECOMMENDED: c_uint = 1;
 pub(super) const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
+pub(super) const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 2;
 pub(super) const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 1;
+pub(super) const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 2;
 
 pub(super) const CU_STREAM_NON_BLOCKING: c_uint = 1;
 pub(super) const CU_EVENT_DISABLE_TIMING: c_uint = 2;
@@ -545,6 +547,8 @@ pub(super) struct CudaDriver {
     pub(super) cuMemHostRegister:
         Option<unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CUresult>,
     pub(super) cuMemHostUnregister: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
+    pub(super) cuMemHostGetDevicePointer:
+        unsafe extern "C" fn(*mut CUdeviceptr, *mut c_void, c_uint) -> CUresult,
     pub(super) cuMemcpyHtoDAsync:
         unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
     pub(super) cuMemcpyDtoHAsync:
@@ -684,6 +688,7 @@ impl CudaDriver {
             cuMemFreeHost: load_sym!(lib, "cuMemFreeHost"),
             cuMemHostRegister: load_opt_sym!(lib, "cuMemHostRegister_v2"),
             cuMemHostUnregister: load_opt_sym!(lib, "cuMemHostUnregister"),
+            cuMemHostGetDevicePointer: load_sym!(lib, "cuMemHostGetDevicePointer_v2"),
             cuMemcpyHtoDAsync: load_sym!(lib, "cuMemcpyHtoDAsync_v2"),
             cuMemcpyDtoHAsync: load_sym!(lib, "cuMemcpyDtoHAsync_v2"),
             cuMemcpyDtoDAsync: load_sym!(lib, "cuMemcpyDtoDAsync_v2"),

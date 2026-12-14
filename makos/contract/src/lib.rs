@@ -39,8 +39,8 @@ pub use baseline_scheduler::{
 };
 pub use bindings::{
     BatchRole, DraftLayout, GraphRoleBindings, InputRole, OutputRole, ProgramRoleBindings,
-    ServingBindings, StageRoleRequirements, resolve_draft_tokens_layout,
-    validate_draft_logits_layout,
+    SampledTokensLayout, ServingBindings, StageRoleRequirements, resolve_draft_tokens_layout,
+    resolve_sampled_tokens_layout, validate_draft_logits_layout,
 };
 pub use ledger::{LedgerError, RequestLedger};
 pub use makos_pool::{MediaModality, MediaSpan};

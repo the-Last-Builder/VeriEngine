@@ -2202,3 +2202,231 @@ async fn metrics_system_fingerprint_batch_invariant_and_admin_gating_work() {
     assert_eq!(both_status, StatusCode::BAD_REQUEST);
     admin_engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn pd_routes_opt_in_and_inline_handoff_decode_accounts_first_token_cleanly() {
+    let frontend = build_test_frontend();
+    let eos_id = *frontend
+        .eos_token_ids()
+        .iter()
+        .next()
+        .expect("eos token id");
+    let tok_hello = frontend.encode("hello", false).expect("encode hello")[0];
+    let tok_world = frontend.encode(" world", false).expect("encode world")[0];
+    let caps = Capabilities {
+        supports_sampling: true,
+        supports_logprobs: false,
+        supports_logit_mask: false,
+        max_context_tokens: 128,
+        tool_parser_hint: None,
+        requires_turn_boundaries: false,
+        max_speculative_tokens: 0,
+        supported_modalities: Vec::new(),
+        batch_invariant: false,
+    };
+
+    // 1. Default ServeConfig (pd_controller = None): all /pd/* routes return 404.
+    let no_pd_engine = ServeEngine::new(
+        spawn_scheduler(SimScheduler::new(
+            caps.clone(),
+            SimBehavior::Scripted(vec![tok_hello, eos_id]),
+        )),
+        Arc::clone(&frontend),
+        ServeConfig::new("no-pd-model"),
+    )
+    .expect("no-pd engine");
+    let no_pd_router = build_router(no_pd_engine.clone());
+    let (st_404, _) = send_json_request(&no_pd_router, "GET", "/pd/endpoint", None).await;
+    assert_eq!(st_404, StatusCode::NOT_FOUND);
+    no_pd_engine.shutdown().await;
+
+    // 2. ServeConfig with PdController exposes /pd/* and supports inline `makos_pd_handoff`.
+    let recorded = Arc::new(Mutex::new(Vec::<QueuedRequest>::new()));
+    let pd_ctrl = makos_runtime::PdController::new();
+    let pd_engine = ServeEngine::new(
+        spawn_scheduler(
+            SimScheduler::new(caps, SimBehavior::Scripted(vec![tok_world, eos_id]))
+                .with_recorded(Arc::clone(&recorded)),
+        ),
+        Arc::clone(&frontend),
+        ServeConfig::new("pd-model").with_pd_controller(pd_ctrl.clone()),
+    )
+    .expect("pd engine");
+    let pd_router = build_router(pd_engine.clone());
+
+    // Unbound PdController reports 503 on GET /pd/endpoint rather than 404 or panic.
+    let (ep_status, _) = send_json_request(&pd_router, "GET", "/pd/endpoint", None).await;
+    assert_eq!(ep_status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let handoff_json = json!({
+        "source_node_id": 1,
+        "prompt_tokens": [10, 11, 12],
+        "media_spans": [],
+        "first_token": { "token_id": tok_hello, "logprob": null },
+        "rank_manifests": [{
+            "source_node_id": 1,
+            "layout_fingerprint": vec![0u8; 32],
+            "weight_epoch": 0,
+            "tokens_per_page": 16,
+            "token_len": 3,
+            "page_grants": [],
+            "per_seq_grant": null
+        }]
+    });
+
+    // 2a. M >= 2: Decode submits `consumer_prompt_tokens` (len = P + 1 = 4) with `max_tokens = M - 1`
+    // and prepends `first_token` seamlessly (`usage.prompt_tokens = 3`, `completion_tokens = 2`).
+    let (ok_status, ok_body) = send_json_request(
+        &pd_router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "pd-model",
+            "messages": [{"role": "user", "content": "ignored"}],
+            "max_tokens": 4,
+            "stream": false,
+            "makos_pd_handoff": handoff_json
+        })),
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::OK, "pd consumer: {ok_body}");
+    let ok_val: JsonValue = serde_json::from_str(&ok_body).expect("json");
+    assert_eq!(ok_val["usage"]["prompt_tokens"], 3);
+    assert_eq!(ok_val["usage"]["completion_tokens"], 3); // tok_hello + tok_world + eos
+    {
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].prompt_tokens, vec![10, 11, 12, tok_hello]);
+        assert_eq!(rec[0].max_tokens, 3);
+    }
+
+    // 2b. M == 1 short-circuits without submitting to scheduler!
+    let (m1_status, m1_body) = send_json_request(
+        &pd_router,
+        "POST",
+        "/v1/completions",
+        Some(json!({
+            "model": "pd-model",
+            "prompt": "ignored",
+            "max_tokens": 1,
+            "stream": false,
+            "makos_pd_handoff": handoff_json
+        })),
+    )
+    .await;
+    assert_eq!(m1_status, StatusCode::OK, "m1: {m1_body}");
+    let m1_val: JsonValue = serde_json::from_str(&m1_body).expect("m1 json");
+    assert_eq!(m1_val["usage"]["prompt_tokens"], 3);
+    assert_eq!(m1_val["usage"]["completion_tokens"], 1);
+    assert_eq!(m1_val["choices"][0]["finish_reason"], "length");
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // 2c. first_token in stop_ids short-circuits without submitting to scheduler!
+    let stop_handoff = json!({
+        "source_node_id": 1,
+        "prompt_tokens": [10, 11, 12],
+        "media_spans": [],
+        "first_token": { "token_id": eos_id, "logprob": null },
+        "rank_manifests": [{
+            "source_node_id": 1,
+            "layout_fingerprint": vec![0u8; 32],
+            "weight_epoch": 0,
+            "tokens_per_page": 16,
+            "token_len": 3,
+            "page_grants": [],
+            "per_seq_grant": null
+        }]
+    });
+    let (eos_status, eos_body) = send_json_request(
+        &pd_router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "pd-model",
+            "messages": [{"role": "user", "content": "ignored"}],
+            "max_tokens": 8,
+            "stream": false,
+            "makos_pd_handoff": stop_handoff
+        })),
+    )
+    .await;
+    assert_eq!(eos_status, StatusCode::OK, "eos: {eos_body}");
+    let eos_val: JsonValue = serde_json::from_str(&eos_body).expect("eos json");
+    assert_eq!(eos_val["usage"]["prompt_tokens"], 3);
+    assert_eq!(eos_val["usage"]["completion_tokens"], 1);
+    assert_eq!(eos_val["choices"][0]["finish_reason"], "stop");
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // 2d. P == max_context_tokens - 1 (127 tokens when max_context_tokens == 128) short-circuits
+    // cleanly without off-by-1 ContextLength rejection under both max_tokens == 1 and first_is_stop!
+    let full_prompt: Vec<u32> = (0..127u32).map(|i| 10 + (i % 4)).collect();
+    let max_ctx_m1 = json!({
+        "source_node_id": 1,
+        "prompt_tokens": full_prompt,
+        "media_spans": [],
+        "first_token": { "token_id": tok_hello, "logprob": null },
+        "rank_manifests": [{
+            "source_node_id": 1,
+            "layout_fingerprint": vec![0u8; 32],
+            "weight_epoch": 0,
+            "tokens_per_page": 16,
+            "token_len": 127,
+            "page_grants": [],
+            "per_seq_grant": null
+        }]
+    });
+    let (cap_m1_status, cap_m1_body) = send_json_request(
+        &pd_router,
+        "POST",
+        "/v1/completions",
+        Some(json!({
+            "model": "pd-model",
+            "prompt": "ignored",
+            "max_tokens": 1,
+            "stream": false,
+            "makos_pd_handoff": max_ctx_m1
+        })),
+    )
+    .await;
+    assert_eq!(
+        cap_m1_status,
+        StatusCode::OK,
+        "P = max_ctx - 1, max_tokens = 1 must succeed: {cap_m1_body}"
+    );
+    let max_ctx_eos = json!({
+        "source_node_id": 1,
+        "prompt_tokens": (0..127u32).map(|i| 10 + (i % 4)).collect::<Vec<_>>(),
+        "media_spans": [],
+        "first_token": { "token_id": eos_id, "logprob": null },
+        "rank_manifests": [{
+            "source_node_id": 1,
+            "layout_fingerprint": vec![0u8; 32],
+            "weight_epoch": 0,
+            "tokens_per_page": 16,
+            "token_len": 127,
+            "page_grants": [],
+            "per_seq_grant": null
+        }]
+    });
+    let (cap_eos_status, cap_eos_body) = send_json_request(
+        &pd_router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "pd-model",
+            "messages": [{"role": "user", "content": "ignored"}],
+            "max_tokens": 8,
+            "stream": false,
+            "makos_pd_handoff": max_ctx_eos
+        })),
+    )
+    .await;
+    assert_eq!(
+        cap_eos_status,
+        StatusCode::OK,
+        "P = max_ctx - 1, first_is_stop must succeed: {cap_eos_body}"
+    );
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    pd_engine.shutdown().await;
+}

@@ -95,8 +95,7 @@ impl CudaStream {
             return Ok(());
         }
         self.ctx.bind_current()?;
-        // SAFETY: `[src_offset..src_offset + len)` was bounds-checked above against `src_pinned`.
-        let src_ptr = unsafe { src_pinned.as_ptr().add(src_offset) };
+        let src_ptr = src_pinned.as_slice()[src_offset..end].as_ptr();
         // SAFETY: `src_ptr` points to `len` pinned initialized host bytes, `dst_dev_ptr` is a
         // caller-validated device range of at least `len` bytes, and `self.raw` is a live stream.
         let rc = unsafe {

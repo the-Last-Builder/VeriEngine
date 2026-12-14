@@ -225,7 +225,7 @@ struct PdControllerState {
     weight_epoch: u64,
     pending_exports: BTreeMap<RequestId, u64>,
     completed_exports: BTreeMap<RequestId, PdHandoffToken>,
-    pending_imports: BTreeMap<[u8; 32], VecDeque<PdHandoffToken>>,
+    pending_imports: BTreeMap<[u8; 32], VecDeque<(Option<RequestId>, PdHandoffToken)>>,
     cmd_tx: Option<Sender<PdBackendCmd>>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -389,14 +389,52 @@ impl PdController {
     /// hydrates its remote persistent state through the verified RDMA channel, returning the
     /// extended `[prompt_tokens..., first_token]` slice for submission.
     pub fn register_import(&self, token: PdHandoffToken) -> Vec<u32> {
+        self.register_import_inner(None, token)
+    }
+
+    /// Registers `token` tagged with `req_id` on a consumer cluster so queued cancellations via
+    /// [`Self::cancel_pending_import`] can remove unconsumed imports deterministically without leaks.
+    pub fn register_import_for_request(
+        &self,
+        req_id: RequestId,
+        token: PdHandoffToken,
+    ) -> Vec<u32> {
+        self.register_import_inner(Some(req_id), token)
+    }
+
+    fn register_import_inner(&self, req_id: Option<RequestId>, token: PdHandoffToken) -> Vec<u32> {
         let extended = token.consumer_prompt_tokens();
         let digest = PrefixHasher::digest_of_with_media(&token.prompt_tokens, &token.media_spans);
         lock_unpoisoned(&self.inner)
             .pending_imports
             .entry(digest)
             .or_default()
-            .push_back(token);
+            .push_back((req_id, token));
         extended
+    }
+
+    /// Removes any unconsumed pending import tagged with `req_id`, returning `true` if removed.
+    pub fn cancel_pending_import(&self, req_id: RequestId) -> bool {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let mut removed = false;
+        guard.pending_imports.retain(|_, queue| {
+            let before = queue.len();
+            queue.retain(|(tagged, _)| *tagged != Some(req_id));
+            if queue.len() != before {
+                removed = true;
+            }
+            !queue.is_empty()
+        });
+        removed
+    }
+
+    /// Removes any pending or completed export state for `req_id`, returning the completed
+    /// [`PdHandoffToken`] if export had already finished before cancellation.
+    #[must_use]
+    pub fn cancel_pending_export(&self, req_id: RequestId) -> Option<PdHandoffToken> {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.pending_exports.remove(&req_id);
+        guard.completed_exports.remove(&req_id)
     }
 
     pub(crate) fn attach_backend(
@@ -441,7 +479,7 @@ impl PdController {
         let mut guard = lock_unpoisoned(&self.inner);
         guard.weight_epoch = new_epoch;
         guard.pending_imports.retain(|_, queue| {
-            queue.retain(|t| {
+            queue.retain(|(_, t)| {
                 !t.rank_manifests.is_empty()
                     && t.rank_manifests.iter().all(|m| m.weight_epoch == new_epoch)
             });
@@ -470,7 +508,7 @@ impl PdController {
             .pending_imports
             .get(&digest)
             .and_then(|q| {
-                q.iter().find(|t| {
+                q.iter().find(|(_, t)| {
                     t.prompt_tokens == prefix
                         && media_spans_equal_within(&t.media_spans, media_spans, eff)
                         && !t.rank_manifests.is_empty()
@@ -479,7 +517,7 @@ impl PdController {
                             .all(|m| m.weight_epoch == current_epoch)
                 })
             })
-            .map(|t| t.prompt_tokens.len())
+            .map(|(_, t)| t.prompt_tokens.len())
     }
 
     pub(crate) fn take_import_for_prefix(
@@ -502,7 +540,7 @@ impl PdController {
         let mut remove_key = false;
         let mut found = None;
         if let Some(queue) = guard.pending_imports.get_mut(&digest) {
-            if let Some(pos) = queue.iter().position(|t| {
+            if let Some(pos) = queue.iter().position(|(_, t)| {
                 t.prompt_tokens == prefix
                     && media_spans_equal_within(&t.media_spans, media_spans, eff)
                     && !t.rank_manifests.is_empty()
@@ -510,7 +548,7 @@ impl PdController {
                         .iter()
                         .all(|m| m.weight_epoch == current_epoch)
             }) {
-                found = queue.remove(pos);
+                found = queue.remove(pos).map(|(_, t)| t);
             }
             remove_key = queue.is_empty();
         }

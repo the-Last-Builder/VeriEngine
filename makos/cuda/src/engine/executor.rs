@@ -386,11 +386,12 @@ impl GraphExecutor {
                     "invalid VarHandle index",
                 ));
             }
+            let min = compiled.var_mins[handle.index];
             let max = compiled.var_maxes[handle.index];
-            if val == 0 || val > max {
+            if val < min || val > max {
                 return Err(CudaError::caller_api(
                     format!("vars.{}", compiled.var_names[handle.index]),
-                    format!("1..={max}"),
+                    format!("{min}..={max}"),
                     val.to_string(),
                     "runtime var value out of declared bounds",
                 ));
@@ -400,10 +401,11 @@ impl GraphExecutor {
         }
         for &req_idx in &compiled.programs[prog_idx].used_var_indices {
             if !self.var_seen_scratch[req_idx] {
+                let min = compiled.var_mins[req_idx];
                 let max = compiled.var_maxes[req_idx];
                 return Err(CudaError::caller_api(
                     format!("vars.{}", compiled.var_names[req_idx]),
-                    format!("value in 1..={max}"),
+                    format!("value in {min}..={max}"),
                     "missing",
                     "required runtime var not supplied to Engine::enqueue_handles",
                 ));

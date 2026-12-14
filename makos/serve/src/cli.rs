@@ -5,6 +5,7 @@
 //! HTTP/SSE bind flags, `VeriCache` options, Tokio runtime setup, and graceful shutdown wiring.
 
 use std::ffi::OsString;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,8 +15,8 @@ use makos_contract::{
     SchedulerFactory, StepTraceSink, StepTraceWriter,
 };
 use makos_runtime::{
-    GpuSchedulerConfig, ModelRuntimeBundle, RuntimeController, resolve_serving_graph,
-    spawn_gpu_scheduler_with,
+    GpuSchedulerConfig, ModelRuntimeBundle, PdController, PdEndpointConfig, RuntimeController,
+    resolve_serving_graph, resolve_topology_for_bundle, spawn_gpu_scheduler_with,
 };
 use tokio::net::TcpListener;
 
@@ -139,6 +140,32 @@ pub struct ServeCliArgs {
     /// `POST /admin/swap_graph`). Disabled by default.
     #[arg(long)]
     pub enable_admin: bool,
+
+    /// Comma-separated CUDA device ordinals (e.g. `0,1,2,3`). When 2+ devices are specified,
+    /// launches a multi-GPU 1-GPU-per-process cluster.
+    #[arg(long, value_delimiter = ',')]
+    pub devices: Vec<i32>,
+
+    /// Repeatable topology group assignment (`<name>=<size>[@<stride>]`, e.g. `tp=2@1`, `ep=4@2`).
+    #[arg(long = "group")]
+    pub groups: Vec<String>,
+
+    /// Bind address for disaggregated RDMA P/D discovery (sole opt-in enabling `/pd/*` routes).
+    #[arg(long)]
+    pub pd_bind: Option<SocketAddr>,
+
+    /// Logical P/D cluster node identifier (required when `--pd-bind` is set).
+    #[arg(long)]
+    pub pd_node_id: Option<u64>,
+
+    /// Optional InfiniBand/RoCE HCA name override (`1` HCA for all ranks, or `devices.len()`
+    /// comma-separated per-rank HCAs; omit for automatic NUMA-local HCA selection).
+    #[arg(long, value_delimiter = ',')]
+    pub pd_hca: Vec<String>,
+
+    /// Optional RoCE v2 GID table index override (only valid with `--pd-bind`).
+    #[arg(long)]
+    pub pd_gid_index: Option<u32>,
 }
 
 impl ServeCliArgs {
@@ -268,7 +295,7 @@ async fn shutdown_signal() {
 /// writes `step_trace.jsonl` and `request_trace.jsonl` when `--trace-dir` is passed, and runs
 /// the OpenAI-compatible HTTP/SSE server until `SIGINT`/`SIGTERM` or fatal engine error.
 pub fn run_serve_cli_with_scheduler<F: SchedulerFactory>(
-    bundle: ModelRuntimeBundle,
+    mut bundle: ModelRuntimeBundle,
     frontend: Arc<TextFrontend>,
     args: &ServeCliArgs,
     defaults: &ServeCliDefaults,
@@ -295,10 +322,35 @@ pub fn run_serve_cli_with_scheduler<F: SchedulerFactory>(
             }
         };
     gpu_cfg.batch_invariant = gpu_cfg.batch_invariant || resolved_graph.batch_invariant;
+    let override_graph = resolved_graph.verified_graph;
+
+    let resolved_topo = match resolve_topology_for_bundle(
+        &bundle,
+        override_graph.as_ref(),
+        &args.devices,
+        &args.groups,
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("error: failed to resolve serve topology: {err}");
+            return 2;
+        }
+    };
+
+    if let Err(msg) = configure_serve_topology_and_pd(
+        &mut bundle,
+        resolved_topo,
+        args,
+        &mut gpu_cfg,
+        &mut serve_cfg,
+    ) {
+        eprintln!("error: {msg}");
+        return 2;
+    }
+
     let runtime_ctrl = RuntimeController::new();
     gpu_cfg.runtime_controller = Some(runtime_ctrl.clone());
     serve_cfg.runtime_controller = Some(runtime_ctrl);
-    let override_graph = resolved_graph.verified_graph;
 
     eprintln!(
         "[makos-serve] loading model `{model_id}` from {} (max_context={}, kv_pool_pages={}, dram_frames={})...",
@@ -362,6 +414,83 @@ pub fn run_serve_cli_with_scheduler<F: SchedulerFactory>(
             1
         }
     }
+}
+
+fn configure_serve_topology_and_pd(
+    bundle: &mut ModelRuntimeBundle,
+    mut resolved_topo: Option<makos_runtime::DistributedTopology>,
+    args: &ServeCliArgs,
+    gpu_cfg: &mut GpuSchedulerConfig,
+    serve_cfg: &mut ServeConfig,
+) -> Result<(), String> {
+    if args.devices.len() == 1 {
+        let dev = args.devices[0];
+        if dev < 0 {
+            return Err(format!("--devices ordinal must be >= 0, got {dev}"));
+        }
+        bundle.device_ordinal = dev;
+    }
+
+    let world = resolved_topo
+        .as_ref()
+        .map_or(1, makos_runtime::DistributedTopology::world_size);
+
+    let Some(bind_addr) = args.pd_bind else {
+        if args.pd_node_id.is_some() || !args.pd_hca.is_empty() || args.pd_gid_index.is_some() {
+            return Err(
+                "--pd-node-id, --pd-hca, and --pd-gid-index require --pd-bind to enable P/D mode"
+                    .to_owned(),
+            );
+        }
+        bundle.topology = resolved_topo;
+        return Ok(());
+    };
+
+    let Some(node_id) = args.pd_node_id else {
+        return Err("--pd-node-id is required when --pd-bind is set".to_owned());
+    };
+
+    let mut pd_ep = PdEndpointConfig::new(node_id, bind_addr);
+    if let Some(gid) = args.pd_gid_index {
+        pd_ep = pd_ep.with_rdma_gid_index(gid);
+    }
+
+    let cleaned_hcas: Vec<String> = args
+        .pd_hca
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned_hcas.len() != args.pd_hca.len() {
+        return Err("--pd-hca entries must be non-empty HCA device names".to_owned());
+    }
+    match cleaned_hcas.len() {
+        0 => {}
+        1 => {
+            pd_ep = pd_ep.with_rdma_device(cleaned_hcas[0].clone());
+        }
+        n if n == world => {
+            if let Some(topo) = resolved_topo.take() {
+                let per_rank = cleaned_hcas.into_iter().map(Some).collect();
+                resolved_topo = Some(
+                    topo.with_rdma_devices(per_rank)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+        }
+        n => {
+            return Err(format!(
+                "--pd-hca expects 1 HCA or {world} comma-separated per-rank HCAs, got {n}"
+            ));
+        }
+    }
+
+    let pd_ctrl = PdController::new();
+    gpu_cfg.pd_endpoint = Some(pd_ep);
+    gpu_cfg.pd_controller = Some(pd_ctrl.clone());
+    serve_cfg.pd_controller = Some(pd_ctrl);
+    bundle.topology = resolved_topo;
+    Ok(())
 }
 
 /// Spawns the GPU scheduler thread, starts the multi-threaded Tokio runtime, binds the HTTP
@@ -507,5 +636,36 @@ mod tests {
         assert!(dir.join("step_trace.jsonl").is_file());
         assert!(dir.join("request_trace.jsonl").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_distributed_and_pd_flags_validates_strictly() {
+        let parsed = try_parse_serve_cli_from([
+            "serve",
+            "--devices",
+            "0,1,2,3",
+            "--group",
+            "tp=2@1",
+            "--group",
+            "ep=2@2",
+            "--pd-bind",
+            "127.0.0.1:0",
+            "--pd-node-id",
+            "7",
+            "--pd-hca",
+            "mlx5_0,mlx5_0,mlx5_1,mlx5_1",
+            "--pd-gid-index",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(parsed.devices, vec![0, 1, 2, 3]);
+        assert_eq!(parsed.groups, vec!["tp=2@1", "ep=2@2"]);
+        assert_eq!(
+            parsed.pd_bind,
+            Some("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(parsed.pd_node_id, Some(7));
+        assert_eq!(parsed.pd_hca, vec!["mlx5_0", "mlx5_0", "mlx5_1", "mlx5_1"]);
+        assert_eq!(parsed.pd_gid_index, Some(3));
     }
 }

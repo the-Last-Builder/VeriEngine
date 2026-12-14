@@ -102,6 +102,7 @@ impl DistributedTopology {
                 ));
             }
         }
+        validate_rank_subgroup_bijections(&rank_assignments)?;
         let world = devices.len();
         Ok(Self {
             devices,
@@ -113,6 +114,115 @@ impl DistributedTopology {
             socket_dir: None,
             rdma_devices: vec![None; world],
         })
+    }
+
+    /// Parses repeated `<name>=<size>[@<stride>]` topology group specifications (default `stride=1`)
+    /// into a validated multi-dimensional SPMD [`DistributedTopology`] over `devices`.
+    ///
+    /// For global worker index `g in 0..devices.len()`, enforces `world % (size * stride) == 0`
+    /// and assigns `local_rank = (g / stride) % size` and
+    /// `subgroup_id = (g / (size * stride)) * stride + (g % stride)`.
+    pub fn from_group_specs(devices: Vec<i32>, group_specs: &[String]) -> Result<Self, Diagnostic> {
+        if devices.is_empty() {
+            return Err(Diagnostic::caller_api(
+                "DistributedTopology::from_group_specs",
+                "at least 1 CUDA device ordinal",
+                "empty devices list",
+                "distributed topology requires at least one device",
+            ));
+        }
+        let world = u32::try_from(devices.len()).map_err(|_| {
+            Diagnostic::caller_api(
+                "DistributedTopology::from_group_specs",
+                "devices.len() fitting in u32",
+                devices.len().to_string(),
+                "world_size exceeds u32",
+            )
+        })?;
+        let mut parsed: Vec<(String, u32, u32)> = Vec::with_capacity(group_specs.len());
+        let mut seen_names = BTreeSet::new();
+        for spec in group_specs {
+            let Some((raw_name, rest)) = spec.split_once('=') else {
+                return Err(Diagnostic::caller_api(
+                    "--group",
+                    "<group_name>=<size>[@<stride>]",
+                    spec,
+                    "invalid --group syntax",
+                ));
+            };
+            let name = raw_name.trim();
+            if name.is_empty() {
+                return Err(Diagnostic::caller_api(
+                    "--group",
+                    "non-empty topology group name",
+                    spec,
+                    "topology group name must not be empty",
+                ));
+            }
+            if !seen_names.insert(name.to_owned()) {
+                return Err(Diagnostic::caller_api(
+                    format!("--group ({name})"),
+                    "unique group name",
+                    spec,
+                    "duplicate topology group specification",
+                ));
+            }
+            let (size_str, stride_str) = match rest.split_once('@') {
+                Some((sz, st)) => (sz, Some(st)),
+                None => (rest, None),
+            };
+            let size: u32 = size_str.parse().map_err(|_| {
+                Diagnostic::caller_api(
+                    format!("--group ({name})"),
+                    "positive integer group size",
+                    size_str,
+                    "invalid group size in --group",
+                )
+            })?;
+            let stride: u32 = match stride_str {
+                Some(st) => st.parse().map_err(|_| {
+                    Diagnostic::caller_api(
+                        format!("--group ({name})"),
+                        "positive integer stride",
+                        st,
+                        "invalid stride in --group",
+                    )
+                })?,
+                None => 1,
+            };
+            let Some(span) = size.checked_mul(stride) else {
+                return Err(Diagnostic::caller_api(
+                    format!("--group ({name})"),
+                    "size * stride fitting in u32",
+                    spec,
+                    "group size * stride overflows u32",
+                ));
+            };
+            if size == 0 || stride == 0 || !world.is_multiple_of(span) {
+                return Err(Diagnostic::caller_api(
+                    format!("--group ({name})"),
+                    format!(
+                        "size >= 1, stride >= 1, and world_size ({world}) % (size * stride) == 0"
+                    ),
+                    spec,
+                    "group size and stride do not evenly partition the device mesh",
+                ));
+            }
+            parsed.push((name.to_owned(), size, stride));
+        }
+
+        let mut assignments = Vec::with_capacity(devices.len());
+        for g in 0..world {
+            let mut ra = RankAssignment::single_gpu();
+            for (name, size, stride) in &parsed {
+                let span = *size * *stride;
+                let local_rank = (g / *stride) % *size;
+                let subgroup_id = (g / span) * *stride + (g % *stride);
+                ra = ra.with_subgroup(name.clone(), local_rank, *size, subgroup_id)?;
+            }
+            assignments.push(ra);
+        }
+        Self::spmd(devices, assignments)
     }
 
     /// Sets the worker rank responsible for producing and returning output logits / sampled tokens
@@ -240,6 +350,74 @@ impl DistributedTopology {
     }
 }
 
+fn validate_rank_subgroup_bijections(
+    rank_assignments: &[RankAssignment],
+) -> Result<(), Diagnostic> {
+    let mut group_names: BTreeSet<&str> = BTreeSet::new();
+    for ra in rank_assignments {
+        for name in ra.groups().keys() {
+            group_names.insert(name.as_str());
+        }
+    }
+    for name in group_names {
+        let mut expected_world: Option<u32> = None;
+        let mut sub_ranks: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for (worker_idx, ra) in rank_assignments.iter().enumerate() {
+            let Some(&(local_rank, group_world)) = ra.groups().get(name) else {
+                return Err(Diagnostic::caller_api(
+                    format!("DistributedTopology::spmd ({name})"),
+                    format!("group `{name}` assigned on every worker"),
+                    format!("missing on worker {worker_idx}"),
+                    "topology group must be assigned consistently across all workers",
+                ));
+            };
+            match expected_world {
+                None => expected_world = Some(group_world),
+                Some(prev) if prev != group_world => {
+                    return Err(Diagnostic::caller_api(
+                        format!("DistributedTopology::spmd ({name})"),
+                        format!("uniform world_size={prev} across workers"),
+                        format!("worker {worker_idx} has world_size={group_world}"),
+                        "workers disagree on topology group world_size",
+                    ));
+                }
+                Some(_) => {}
+            }
+            if local_rank >= group_world {
+                return Err(Diagnostic::caller_api(
+                    format!("DistributedTopology::spmd ({name})"),
+                    format!("rank in 0..{group_world}"),
+                    format!("worker {worker_idx} has rank={local_rank}"),
+                    "local rank out of topology group bounds",
+                ));
+            }
+            let sub = ra.subgroup_id(name);
+            let set = sub_ranks.entry(sub).or_default();
+            if !set.insert(local_rank) {
+                return Err(Diagnostic::caller_api(
+                    format!("DistributedTopology::spmd ({name}, subgroup={sub})"),
+                    format!("distinct local ranks 0..{group_world}"),
+                    format!("duplicate local rank {local_rank} on worker {worker_idx}"),
+                    "multiple workers share the same (subgroup_id, local_rank) pair",
+                ));
+            }
+        }
+        if let Some(group_world) = expected_world {
+            for (sub, set) in sub_ranks {
+                if u32::try_from(set.len()).ok() != Some(group_world) {
+                    return Err(Diagnostic::caller_api(
+                        format!("DistributedTopology::spmd ({name}, subgroup={sub})"),
+                        format!("bijective coverage of 0..{group_world}"),
+                        format!("{} assigned ranks", set.len()),
+                        "topology subgroup does not form a complete bijection over 0..world_size",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Projects `StepGraph`'s declared topology groups, rank assignment, and per-state sharding into
 /// a deterministic `DistributedKeyContext` so distinct parallel ranks derive disjoint cache keys.
 #[must_use]
@@ -286,5 +464,69 @@ pub(crate) fn distributed_key_context_from_graph(
         topology_groups,
         rank_assignment,
         state_shards,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_group_specs_builds_orthogonal_2d_mesh_and_rejects_non_divisible_strides() {
+        let specs = vec!["tp=2@1".to_owned(), "ep=4@2".to_owned()];
+        let topo = DistributedTopology::from_group_specs((0..8).collect(), &specs)
+            .expect("8-GPU 2x4 mesh");
+        assert_eq!(topo.world_size(), 8);
+
+        let expected_tp = [
+            (0, 0),
+            (1, 0),
+            (0, 1),
+            (1, 1),
+            (0, 2),
+            (1, 2),
+            (0, 3),
+            (1, 3),
+        ];
+        let expected_ep = [
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (2, 0),
+            (2, 1),
+            (3, 0),
+            (3, 1),
+        ];
+        for (g, ra) in topo.rank_assignments().iter().enumerate() {
+            assert_eq!(ra.resolve("tp").unwrap(), (expected_tp[g].0, 2));
+            assert_eq!(ra.subgroup_id("tp"), expected_tp[g].1);
+            assert_eq!(ra.resolve("ep").unwrap(), (expected_ep[g].0, 4));
+            assert_eq!(ra.subgroup_id("ep"), expected_ep[g].1);
+        }
+
+        // Non-divisible stride: world=6, size=2, stride=2 -> 6 % 4 != 0 must fail.
+        assert!(
+            DistributedTopology::from_group_specs((0..6).collect(), &["tp=2@2".to_owned()])
+                .is_err()
+        );
+        // Duplicate group name must fail.
+        assert!(
+            DistributedTopology::from_group_specs(
+                (0..4).collect(),
+                &["tp=2@1".to_owned(), "tp=2@2".to_owned()]
+            )
+            .is_err()
+        );
+        // Incomplete manual subgroup bijection must fail in DistributedTopology::spmd.
+        let broken = vec![
+            RankAssignment::single_gpu()
+                .with_subgroup("tp", 0, 2, 0)
+                .unwrap(),
+            RankAssignment::single_gpu()
+                .with_subgroup("tp", 0, 2, 1)
+                .unwrap(),
+        ];
+        assert!(DistributedTopology::spmd(vec![0, 1], broken).is_err());
     }
 }

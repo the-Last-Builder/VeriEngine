@@ -92,6 +92,56 @@ fn match_var_factor(
     }
 }
 
+/// Static buffer layout of an optional `OutputRole::SampledTokens` buffer for one `Step` program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SampledTokensLayout {
+    /// Shape `[Var(tokens)]`: one argmax token per active token row (enables zero-logits greedy
+    /// speculative verification across all `draft_tokens.len() + 1` tail positions).
+    PerToken,
+    /// Shape `[Var(seqs)]`: one argmax token per active sequence (fast-path for non-drafted steps).
+    PerSeq,
+}
+
+/// Statically resolves [`SampledTokensLayout`] from a `SampledTokens` buffer declaration and a
+/// `Step` program's [`BatchRole`].
+pub fn resolve_sampled_tokens_layout(
+    graph: &StepGraphIr,
+    decl: &BufferDecl,
+    batch_role: &BatchRole,
+) -> Result<SampledTokensLayout, Diagnostic> {
+    let tokens_var = graph.var_id(&batch_role.tokens_var).ok_or_else(|| {
+        Diagnostic::verify(
+            format!("buffers.{}.shape", decl.name),
+            "declared tokens_var in BatchRole",
+            &batch_role.tokens_var,
+            "BatchRole.tokens_var not declared in StepGraph",
+        )
+    })?;
+    let seqs_var = batch_role
+        .seqs_var
+        .as_deref()
+        .and_then(|name| graph.var_id(name));
+
+    match decl.shape.as_slice() {
+        [d0] => match match_var_factor(d0, tokens_var, seqs_var) {
+            Some((true, 1)) => Ok(SampledTokensLayout::PerToken),
+            Some((false, 1)) => Ok(SampledTokensLayout::PerSeq),
+            _ => Err(Diagnostic::verify(
+                format!("buffers.{}.shape", decl.name),
+                "[Var(tokens)] or [Var(seqs)]",
+                format!("{:?}", decl.shape),
+                "OutputRole::SampledTokens buffer shape must match [Var(tokens)] or [Var(seqs)]",
+            )),
+        },
+        _ => Err(Diagnostic::verify(
+            format!("buffers.{}.shape", decl.name),
+            "[Var(tokens)] or [Var(seqs)]",
+            format!("{:?}", decl.shape),
+            "OutputRole::SampledTokens buffer must be 1D over tokens or seqs",
+        )),
+    }
+}
+
 /// Statically resolves [`DraftLayout`] from a `DraftTokens` buffer declaration and a `Step`
 /// program's [`BatchRole`], eliminating runtime byte-size ambiguity.
 pub fn resolve_draft_tokens_layout(
@@ -545,29 +595,51 @@ impl GraphRoleBindings {
                 saw_step_program = true;
                 match serving.program_batches.get(&prog.name) {
                     Some(role) => {
-                        if graph.var_id(&role.tokens_var).is_none() {
-                            errors.push(Diagnostic::verify(
-                                format!("serving.programs.{}.tokens_var", prog.name),
-                                "declared StepGraph var",
-                                &role.tokens_var,
-                                format!(
-                                    "Step program `{}` batch_role references undeclared var `{}`",
-                                    prog.name, role.tokens_var
-                                ),
-                            ));
+                        match graph.var_id(&role.tokens_var).and_then(|id| graph.var(id)) {
+                            None => {
+                                errors.push(Diagnostic::verify(
+                                    format!("serving.programs.{}.tokens_var", prog.name),
+                                    "declared StepGraph var",
+                                    &role.tokens_var,
+                                    format!(
+                                        "Step program `{}` batch_role references undeclared var `{}`",
+                                        prog.name, role.tokens_var
+                                    ),
+                                ));
+                            }
+                            Some(decl) if decl.min == 0 => {
+                                errors.push(Diagnostic::verify(
+                                    format!("serving.programs.{}.tokens_var", prog.name),
+                                    "var with min >= 1",
+                                    format!("{} (min=0)", role.tokens_var),
+                                    "BatchRole.tokens_var must not allow zero-valued steps",
+                                ));
+                            }
+                            Some(_) => {}
                         }
-                        if let Some(ref sv) = role.seqs_var
-                            && graph.var_id(sv).is_none()
-                        {
-                            errors.push(Diagnostic::verify(
-                                format!("serving.programs.{}.seqs_var", prog.name),
-                                "declared StepGraph var",
-                                sv,
-                                format!(
-                                    "Step program `{}` batch_role references undeclared var `{sv}`",
-                                    prog.name
-                                ),
-                            ));
+                        if let Some(ref sv) = role.seqs_var {
+                            match graph.var_id(sv).and_then(|id| graph.var(id)) {
+                                None => {
+                                    errors.push(Diagnostic::verify(
+                                        format!("serving.programs.{}.seqs_var", prog.name),
+                                        "declared StepGraph var",
+                                        sv,
+                                        format!(
+                                            "Step program `{}` batch_role references undeclared var `{sv}`",
+                                            prog.name
+                                        ),
+                                    ));
+                                }
+                                Some(decl) if decl.min == 0 => {
+                                    errors.push(Diagnostic::verify(
+                                        format!("serving.programs.{}.seqs_var", prog.name),
+                                        "var with min >= 1",
+                                        format!("{sv} (min=0)"),
+                                        "BatchRole.seqs_var must not allow zero-valued steps",
+                                    ));
+                                }
+                                Some(_) => {}
+                            }
                         }
                         let reads_inputs: BTreeSet<InputRole> = per_prog_reads
                             .get(&prog.name)

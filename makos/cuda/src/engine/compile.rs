@@ -160,6 +160,7 @@ pub(super) struct CompiledGraph {
     pub(super) generation: u64,
     pub(super) graph: StepGraph,
     pub(super) var_names: Vec<String>,
+    pub(super) var_mins: Vec<u64>,
     pub(super) var_maxes: Vec<u64>,
     pub(super) var_index_map: BTreeMap<String, usize>,
     pub(super) buffer_index_map: BTreeMap<String, usize>,
@@ -212,10 +213,12 @@ impl CompiledGraph {
 
         // 1. Index vars deterministically by VarId and resolve topology group ranks.
         let mut var_names = Vec::with_capacity(graph.vars.len());
+        let mut var_mins = Vec::with_capacity(graph.vars.len());
         let mut var_maxes = Vec::with_capacity(graph.vars.len());
         let mut var_index_map = BTreeMap::new();
         for (idx, decl) in graph.vars.iter().enumerate() {
             var_names.push(decl.name.clone());
+            var_mins.push(decl.min);
             var_maxes.push(decl.max);
             var_index_map.insert(decl.name.clone(), idx);
         }
@@ -321,6 +324,7 @@ impl CompiledGraph {
             generation,
             graph: verified.graph().clone(),
             var_names,
+            var_mins,
             var_maxes,
             var_index_map,
             buffer_index_map,
@@ -343,19 +347,20 @@ impl CompiledGraph {
         let required = &self.programs[prog_idx].used_var_indices;
         for &idx in required {
             let name = &self.var_names[idx];
+            let min = self.var_mins[idx];
             let max = self.var_maxes[idx];
             let &val = vars.get(name).ok_or_else(|| {
                 CudaError::caller_api(
                     format!("vars.{name}"),
-                    format!("value in 1..={max}"),
+                    format!("value in {min}..={max}"),
                     "missing",
                     "required runtime var not supplied to Engine::enqueue",
                 )
             })?;
-            if val == 0 || val > max {
+            if val < min || val > max {
                 return Err(CudaError::caller_api(
                     format!("vars.{name}"),
-                    format!("1..={max}"),
+                    format!("{min}..={max}"),
                     val.to_string(),
                     "runtime var value out of declared bounds",
                 ));
@@ -371,11 +376,12 @@ impl CompiledGraph {
                     "undeclared runtime var supplied to Engine::enqueue",
                 ));
             };
+            let min = self.var_mins[idx];
             let max = self.var_maxes[idx];
-            if val == 0 || val > max {
+            if val < min || val > max {
                 return Err(CudaError::caller_api(
                     format!("vars.{name}"),
-                    format!("1..={max}"),
+                    format!("{min}..={max}"),
                     val.to_string(),
                     "runtime var value out of declared bounds",
                 ));

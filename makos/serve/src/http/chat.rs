@@ -9,7 +9,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use makos_contract::{AbortFlag, QueuedRequest, RequestId};
+use makos_contract::{AbortFlag, History, QueuedRequest, RequestId};
 use openai_protocol::chat::{
     ChatChoice, ChatCompletionMessage, ChatCompletionRequest, ChatCompletionResponse,
     ChatCompletionStreamResponse, ChatMessageDelta, ChatStreamChoice, DEFAULT_SERVICE_TIER,
@@ -30,6 +30,7 @@ use super::driver::{
     ResponseMeta, SSE_CHANNEL_CAPACITY, SseChunkAction, SseTextSink, StopConfig,
     collect_non_stream_text, drive_sse_tokens, send_sse_done, send_sse_error, send_sse_json,
 };
+use super::pd::{PROMPT_STARTS_REASONING_FIELD, extract_pd_handoff};
 use super::{
     build_sampling_params, collect_stop_ids, collect_stop_strings, extract_logit_mask,
     extract_tenant_id, resolve_max_tokens, resolve_response_model, unix_timestamp_secs,
@@ -42,6 +43,47 @@ struct ChatParseOptions {
     prompt_starts_reasoning: bool,
     tools: Arc<[Tool]>,
     parse_tools: bool,
+}
+
+pub(super) fn merge_chat_template_kwargs<'a>(
+    base: impl IntoIterator<Item = (&'a String, &'a JsonValue)>,
+    thinking_toggle: Option<bool>,
+    reasoning_effort: Option<&str>,
+    other: &serde_json::Map<String, JsonValue>,
+) -> BTreeMap<String, JsonValue> {
+    let mut extra_kwargs = BTreeMap::new();
+    for (k, v) in base {
+        extra_kwargs.insert(k.clone(), v.clone());
+    }
+    if let Some(thinking) = thinking_toggle {
+        extra_kwargs
+            .entry("enable_thinking".to_owned())
+            .or_insert(JsonValue::Bool(thinking));
+    }
+    if let Some(enable_val) = other.get("enable_thinking") {
+        extra_kwargs
+            .entry("enable_thinking".to_owned())
+            .or_insert_with(|| enable_val.clone());
+    }
+    if let Some(effort) = reasoning_effort {
+        extra_kwargs
+            .entry("reasoning_effort".to_owned())
+            .or_insert_with(|| parse_reasoning_effort_value(effort));
+    } else if let Some(effort_val) = other.get("reasoning_effort") {
+        extra_kwargs
+            .entry("reasoning_effort".to_owned())
+            .or_insert_with(|| effort_val.clone());
+    }
+    extra_kwargs
+}
+
+fn build_chat_template_kwargs(req: &ChatCompletionRequest) -> BTreeMap<String, JsonValue> {
+    merge_chat_template_kwargs(
+        req.chat_template_kwargs.iter().flatten(),
+        req.thinking_toggle(),
+        req.reasoning_effort.as_deref(),
+        &req.other,
+    )
 }
 
 pub(super) async fn chat_completions_handler(
@@ -58,31 +100,7 @@ pub(super) async fn chat_completions_handler(
         req.response_format.as_ref(),
     )?;
 
-    let mut extra_kwargs = BTreeMap::new();
-    if let Some(ref kwargs) = req.chat_template_kwargs {
-        for (k, v) in kwargs {
-            extra_kwargs.insert(k.clone(), v.clone());
-        }
-    }
-    if let Some(thinking) = req.thinking_toggle() {
-        extra_kwargs
-            .entry("enable_thinking".to_owned())
-            .or_insert(JsonValue::Bool(thinking));
-    }
-    if let Some(enable_val) = req.other.get("enable_thinking") {
-        extra_kwargs
-            .entry("enable_thinking".to_owned())
-            .or_insert_with(|| enable_val.clone());
-    }
-    if let Some(ref effort) = req.reasoning_effort {
-        extra_kwargs
-            .entry("reasoning_effort".to_owned())
-            .or_insert_with(|| parse_reasoning_effort_value(effort));
-    } else if let Some(effort_val) = req.other.get("reasoning_effort") {
-        extra_kwargs
-            .entry("reasoning_effort".to_owned())
-            .or_insert_with(|| effort_val.clone());
-    }
+    let extra_kwargs = build_chat_template_kwargs(&req);
 
     let add_generation_prompt = req
         .add_generation_prompt
@@ -94,27 +112,53 @@ pub(super) async fn chat_completions_handler(
         .unwrap_or_else(|| Arc::from(Vec::<Tool>::new()));
     let parse_tools = should_parse_tools(req.tool_choice.as_ref(), !tools_arc.is_empty());
 
+    let pd_handoff = extract_pd_handoff(&req.other)?;
     let output_token_cap = req.output_token_cap();
-    let frontend = engine.frontend_arc();
-    let messages = req.messages;
-    let tools_for_render = Arc::clone(&tools_arc);
-    let continue_final_message = req.continue_final_message;
-    let compute_turn_boundaries = caps.requires_turn_boundaries;
-    let rendered = tokio::task::spawn_blocking(move || {
-        frontend.render_chat(
-            &messages,
-            (!tools_for_render.is_empty()).then_some(tools_for_render.as_ref()),
-            add_generation_prompt,
-            continue_final_message,
-            &extra_kwargs,
-            compute_turn_boundaries,
-        )
-    })
-    .await
-    .map_err(|err| ServeError::Internal {
-        message: format!("chat rendering task failed: {err}"),
-    })??;
-    let prompt_len = rendered.prompt_tokens.len();
+    let (prompt_tokens, history, media_spans, custom_inputs, prompt_starts_reasoning, prompt_len) =
+        if let Some(ref handoff) = pd_handoff {
+            let starts_reasoning = req
+                .other
+                .get(PROMPT_STARTS_REASONING_FIELD)
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            (
+                Vec::new(),
+                History::Flat,
+                Vec::new(),
+                BTreeMap::new(),
+                starts_reasoning,
+                handoff.prompt_tokens().len(),
+            )
+        } else {
+            let frontend = engine.frontend_arc();
+            let messages = req.messages;
+            let tools_for_render = Arc::clone(&tools_arc);
+            let continue_final_message = req.continue_final_message;
+            let compute_turn_boundaries = caps.requires_turn_boundaries;
+            let rendered = tokio::task::spawn_blocking(move || {
+                frontend.render_chat(
+                    &messages,
+                    (!tools_for_render.is_empty()).then_some(tools_for_render.as_ref()),
+                    add_generation_prompt,
+                    continue_final_message,
+                    &extra_kwargs,
+                    compute_turn_boundaries,
+                )
+            })
+            .await
+            .map_err(|err| ServeError::Internal {
+                message: format!("chat rendering task failed: {err}"),
+            })??;
+            let len = rendered.prompt_tokens.len();
+            (
+                rendered.prompt_tokens,
+                rendered.history,
+                rendered.media_spans,
+                rendered.custom_inputs,
+                rendered.prompt_starts_reasoning,
+                len,
+            )
+        };
 
     let max_tokens = resolve_max_tokens(
         output_token_cap,
@@ -124,7 +168,9 @@ pub(super) async fn chat_completions_handler(
     );
 
     #[allow(deprecated)]
-    let seed = req.sampling_seed.or_else(|| req.seed.map(|s| s as u64));
+    let seed = req
+        .sampling_seed
+        .or_else(|| req.seed.map(i64::cast_unsigned));
     let sampling = build_sampling_params(
         caps,
         engine.frontend().default_sampling(),
@@ -139,22 +185,40 @@ pub(super) async fn chat_completions_handler(
         .as_deref()
         .or_else(|| req.other.get("user").and_then(JsonValue::as_str));
     let tenant_id = extract_tenant_id(&headers, fallback_user);
+    let preserve_special_tokens = (req.separate_reasoning
+        && engine.reasoning_requires_special_tokens())
+        || (parse_tools && engine.tool_requires_special_tokens());
+    let stop = StopConfig {
+        stop_strings: collect_stop_strings(req.stop.as_ref()),
+        stop_ids: collect_stop_ids(
+            engine.frontend().eos_token_ids(),
+            req.stop_token_ids.as_deref(),
+            req.ignore_eos,
+        ),
+        skip_special_tokens: req.skip_special_tokens && !preserve_special_tokens,
+        no_stop_trim: req.no_stop_trim,
+    };
 
     let queued = QueuedRequest {
         id: RequestId(0),
         tenant_id,
-        prompt_tokens: rendered.prompt_tokens,
+        prompt_tokens,
         max_tokens,
-        history: rendered.history,
+        history,
         sampling,
         want_logprobs: req.logprobs || req.top_logprobs.is_some(),
         logit_mask,
         abort: AbortFlag::new(),
-        media_spans: rendered.media_spans,
-        custom_inputs: Arc::new(rendered.custom_inputs),
+        media_spans,
+        custom_inputs: Arc::new(custom_inputs),
     };
 
-    let req_stream = engine.submit(queued)?;
+    let req_stream = if let Some(handoff) = pd_handoff {
+        let first_is_stop = stop.stop_ids.contains(&handoff.first_token().token_id);
+        engine.submit_with_pd_handoff(queued, handoff, max_tokens, first_is_stop)?
+    } else {
+        engine.submit(queued)?
+    };
     let meta = ResponseMeta {
         id: format!("chatcmpl-{}", req_stream.id().0),
         model: resolve_response_model(&req.model, engine.model_id()),
@@ -175,23 +239,10 @@ pub(super) async fn chat_completions_handler(
         max_tokens,
         "accepted chat completion request"
     );
-    let preserve_special_tokens = (req.separate_reasoning
-        && engine.reasoning_requires_special_tokens())
-        || (parse_tools && engine.tool_requires_special_tokens());
-    let stop = StopConfig {
-        stop_strings: collect_stop_strings(req.stop.as_ref()),
-        stop_ids: collect_stop_ids(
-            engine.frontend().eos_token_ids(),
-            req.stop_token_ids.as_deref(),
-            req.ignore_eos,
-        ),
-        skip_special_tokens: req.skip_special_tokens && !preserve_special_tokens,
-        no_stop_trim: req.no_stop_trim,
-    };
     let chat_opts = ChatParseOptions {
         separate_reasoning: req.separate_reasoning,
         stream_reasoning: req.stream_reasoning,
-        prompt_starts_reasoning: rendered.prompt_starts_reasoning,
+        prompt_starts_reasoning,
         tools: tools_arc,
         parse_tools,
     };

@@ -64,11 +64,12 @@ impl WeightPlan {
             let size_bytes = decl.max_bytes(&graph.vars).unwrap_or(0);
             match decl.kind {
                 BufferKind::Weight { origin } => {
-                    let bind = if origin == WeightOrigin::External {
-                        bindings.get(&decl.name).cloned()
-                    } else {
-                        None
-                    };
+                    let bind =
+                        if matches!(origin, WeightOrigin::External | WeightOrigin::HostMapped) {
+                            bindings.get(&decl.name).cloned()
+                        } else {
+                            None
+                        };
                     weights.insert(
                         decl.name.clone(),
                         WeightSpec {

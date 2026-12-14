@@ -4,6 +4,7 @@
 mod chat;
 mod completions;
 mod driver;
+mod pd;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -28,12 +29,16 @@ use crate::frontend::DefaultSampling;
 
 use chat::chat_completions_handler;
 use completions::completions_handler;
+use pd::{
+    pd_connect_peer_handler, pd_endpoint_handler, pd_export_handler, pd_revoke_export_handler,
+};
 
 const TENANT_HEADER: &str = "x-makos-tenant";
 
 /// Builds the Axum router exposing `/health`, `/metrics`, `/v1/models`, `/v1/completions`,
-/// `/v1/chat/completions`, and optional `/admin/{refresh_weights,swap_graph}` (only when
-/// `ServeConfig.enable_admin == true`), enforcing [`ServeEngine::max_body_bytes`].
+/// `/v1/chat/completions`, optional `/admin/{refresh_weights,swap_graph}` (only when
+/// `ServeConfig.enable_admin == true`), and optional `/pd/{endpoint,connect_peer,export,revoke_export}`
+/// (only when `ServeConfig.pd_controller.is_some()`), enforcing [`ServeEngine::max_body_bytes`].
 pub fn build_router(engine: ServeEngine) -> Router {
     let max_body_bytes = engine.max_body_bytes();
     let mut router = Router::new()
@@ -49,6 +54,13 @@ pub fn build_router(engine: ServeEngine) -> Router {
                 post(admin_refresh_weights_handler),
             )
             .route("/admin/swap_graph", post(admin_swap_graph_handler));
+    }
+    if engine.pd_controller().is_some() {
+        router = router
+            .route("/pd/endpoint", get(pd_endpoint_handler))
+            .route("/pd/connect_peer", post(pd_connect_peer_handler))
+            .route("/pd/export", post(pd_export_handler))
+            .route("/pd/revoke_export", post(pd_revoke_export_handler));
     }
     router
         .layer(DefaultBodyLimit::max(max_body_bytes))

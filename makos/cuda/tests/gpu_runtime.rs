@@ -2659,3 +2659,239 @@ fn verify_cupti_graph_node_pruning_across_swaps(
         "dropping Engine must prune all CUPTI ATTR_TABLE entries"
     );
 }
+
+fn build_host_weight_var_zero_graph(
+    cubin_sha: String,
+    cubin_name: String,
+    target_sm: String,
+) -> makos_step::VerifiedStepGraph {
+    let mut b = StepBuilder::new();
+    let n = b.var("n", 16);
+    let opt = b.var_from_zero("opt", 16);
+    let in_x = b.input("in_x", DType::F32, [n]);
+    let in_opt = b.input("in_opt", DType::F32, [opt]);
+    let w_host = b.host_weight("w_host", DType::F32, [16]);
+    let ws_opt = b.workspace("ws_opt", DType::F32, [opt]);
+    let ws_acc = b.workspace("ws_acc", DType::F32, [16]);
+    let out_y = b.output("out_y", DType::F32, [n]);
+    let out_opt = b.output("out_opt", DType::F32, [16]);
+    let m0 = b.module("m0", cubin_sha, cubin_name, ModuleKind::Cubin, target_sm);
+    let copy_n = b.op("copy_n", |o| {
+        let src = o.buf("src", DType::F32, Access::In);
+        let dst = o.buf("dst", DType::F32, Access::Out);
+        let len = o.dim("len");
+        o.kernel_1d(
+            m0,
+            "copy_scale_f32",
+            DimExpr::ceil_div(DimExpr::param(len), 32),
+            32,
+            vec![
+                KernelArg::param(src),
+                KernelArg::param(dst),
+                KernelArg::dim_u32(DimExpr::param(len)),
+                KernelArg::const_f32(2.0),
+            ],
+        );
+    });
+    let copy_16 = b.op("copy_16", |o| {
+        let src = o.buf("src", DType::F32, Access::In);
+        let dst = o.buf("dst", DType::F32, Access::Out);
+        o.kernel_1d(
+            m0,
+            "copy_scale_f32",
+            1,
+            32,
+            vec![
+                KernelArg::param(src),
+                KernelArg::param(dst),
+                KernelArg::dim_u32(16),
+                KernelArg::const_f32(1.0),
+            ],
+        );
+    });
+    let copy_opt = b.op("copy_opt", |o| {
+        let src = o.buf("src", DType::F32, Access::In);
+        let dst = o.buf("dst", DType::F32, Access::Out);
+        let len = o.dim("len");
+        o.kernel_1d(
+            m0,
+            "copy_scale_f32",
+            DimExpr::ceil_div(DimExpr::param(len), 32),
+            32,
+            vec![
+                KernelArg::param(src),
+                KernelArg::param(dst),
+                KernelArg::dim_u32(DimExpr::param(len)),
+                KernelArg::const_f32(2.0),
+            ],
+        )
+        .when(len, 1, 16);
+    });
+    let add_host = b.op("add_host", |o| {
+        let x = o.buf("x", DType::F32, Access::In);
+        let w = o.buf("w", DType::F32, Access::In);
+        let y = o.buf("y", DType::F32, Access::InOut);
+        let len = o.dim("len");
+        o.kernel_1d(
+            m0,
+            "scale_add_f32",
+            DimExpr::ceil_div(DimExpr::param(len), 32),
+            32,
+            vec![
+                KernelArg::param(x),
+                KernelArg::param(w),
+                KernelArg::param(y),
+                KernelArg::dim_u32(DimExpr::param(len)),
+                KernelArg::const_f32(1.0),
+            ],
+        )
+        .when(len, 1, 16);
+    });
+    b.step_program("step", true, |p| {
+        p.call(copy_n, |c| {
+            c.buf(in_x).buf(out_y).dim(n);
+        });
+        p.call(copy_16, |c| {
+            c.buf(w_host).buf(ws_acc);
+        });
+        p.call(copy_opt, |c| {
+            c.buf(in_opt).buf(ws_opt).dim(opt);
+        });
+        p.call(add_host, |c| {
+            c.buf(ws_opt).buf(w_host).buf(ws_acc).dim(opt);
+        });
+        p.call(copy_16, |c| {
+            c.buf(ws_acc).buf(out_opt);
+        });
+    });
+    b.verify()
+        .expect("host_weight + var_from_zero graph verifies")
+}
+
+#[test]
+fn host_weight_uva_refresh_and_var_from_zero_eager_and_graph() {
+    let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_runtime tests");
+    let target_sm = ctx.sm_tag();
+    let dir = work_dir("host_weight_var_zero");
+    let (cubin_path, cubin_sha, _, _) = compile_cubin_and_fatbin(&dir, &target_sm);
+
+    let init_w: Vec<f32> = (0..16).map(|i| 10.0 + (i as f32) * 0.5).collect();
+    let st_init = dir.join("init.safetensors");
+    write_safetensors(
+        &st_init,
+        &BTreeMap::from([(
+            "ple.table".to_owned(),
+            (DType::F32, vec![16], f32_to_bytes(&init_w)),
+        )]),
+    )
+    .expect("write init safetensors");
+    let store_init = SafetensorsDir::open(&st_init).expect("open init safetensors");
+    let graph = build_host_weight_var_zero_graph(
+        cubin_sha,
+        cubin_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        target_sm,
+    );
+    let bindings = WeightBindings::new().bind("w_host", WeightBind::tensor("ple.table"));
+
+    let x_vals: Vec<f32> = (0..4).map(|i| (i + 1) as f32).collect();
+    let opt_vals: Vec<f32> = (0..6).map(|i| (i as f32) + 0.25).collect();
+    let refreshed_w: Vec<f32> = (0..16).map(|i| 100.0 + (i as f32)).collect();
+    let st_ref = dir.join("refreshed.safetensors");
+    write_safetensors(
+        &st_ref,
+        &BTreeMap::from([(
+            "ple.table".to_owned(),
+            (DType::F32, vec![16], f32_to_bytes(&refreshed_w)),
+        )]),
+    )
+    .expect("write refreshed safetensors");
+    let store_ref = SafetensorsDir::open(&st_ref).expect("open refreshed safetensors");
+
+    for eager_mode in [true, false] {
+        let mut eng = Engine::load(
+            Arc::clone(&ctx),
+            graph.clone(),
+            &StatePoolCapacity::default(),
+            &store_init,
+            EngineConfig {
+                artifact_roots: vec![dir.clone()],
+                ranks: RankAssignment::single_gpu(),
+                weight_bindings: bindings.clone(),
+                eager_mode,
+                ..EngineConfig::default()
+            },
+        )
+        .expect("load host_weight engine");
+        let orig_uva_ptr = eng.weight_device_ptrs()["w_host"];
+        assert_ne!(orig_uva_ptr, 0, "host_weight must expose non-zero UVA ptr");
+        let prog = eng.program_handle("step").unwrap();
+
+        // 1. opt = 0: conditional ops skipped cleanly; out_opt equals init_w via UVA read.
+        eng.stage_input("in_x", &f32_to_bytes(&x_vals)).unwrap();
+        let p0 = eng
+            .enqueue(
+                prog,
+                &BTreeMap::from([("n".to_owned(), 4u64), ("opt".to_owned(), 0u64)]),
+            )
+            .expect("enqueue opt=0");
+        eng.synchronize(p0).unwrap();
+        let mut out_y_raw = vec![0u8; 4 * 4];
+        let mut out_opt_raw = vec![0u8; 16 * 4];
+        eng.read_output("out_y", &mut out_y_raw).unwrap();
+        eng.read_output("out_opt", &mut out_opt_raw).unwrap();
+        assert_eq!(bytes_to_f32(&out_y_raw), vec![2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(bytes_to_f32(&out_opt_raw), init_w);
+
+        // 2. opt = 6: conditional ops run using ws_opt + host_weight UVA reads.
+        eng.stage_input("in_opt", &f32_to_bytes(&opt_vals)).unwrap();
+        let p1 = eng
+            .enqueue(
+                prog,
+                &BTreeMap::from([("n".to_owned(), 4u64), ("opt".to_owned(), 6u64)]),
+            )
+            .expect("enqueue opt=6");
+        eng.synchronize(p1).unwrap();
+        eng.read_output("out_opt", &mut out_opt_raw).unwrap();
+        let got_opt = bytes_to_f32(&out_opt_raw);
+        for i in 0..16 {
+            let expected = if i < 6 {
+                opt_vals[i] * 2.0 + init_w[i]
+            } else {
+                init_w[i]
+            };
+            assert!((got_opt[i] - expected).abs() < 1e-5);
+        }
+
+        // 3. In-place refresh preserves exact UVA pointer and CUDA Graph replay sees new bytes!
+        eng.refresh_weights_in_place(&store_ref, &RankAssignment::single_gpu())
+            .expect("refresh host_weight in place");
+        assert_eq!(
+            eng.weight_device_ptrs()["w_host"],
+            orig_uva_ptr,
+            "host_weight UVA device pointer must remain invariant across refresh_weights_in_place"
+        );
+        let p2 = eng
+            .enqueue(
+                prog,
+                &BTreeMap::from([("n".to_owned(), 4u64), ("opt".to_owned(), 6u64)]),
+            )
+            .expect("replay opt=6 after refresh");
+        eng.synchronize(p2).unwrap();
+        eng.read_output("out_opt", &mut out_opt_raw).unwrap();
+        let got_after = bytes_to_f32(&out_opt_raw);
+        for i in 0..16 {
+            let expected = if i < 6 {
+                opt_vals[i] * 2.0 + refreshed_w[i]
+            } else {
+                refreshed_w[i]
+            };
+            assert!((got_after[i] - expected).abs() < 1e-5);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

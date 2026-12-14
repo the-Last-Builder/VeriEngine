@@ -173,6 +173,7 @@ fn engine_and_state_pools_satisfy_thread_transfer_bounds() {
 fn effective_launch_shared_mem_bound_respects_when_range_and_cluster_optin_threshold() {
     let vars = vec![VarDecl {
         name: "tokens".to_owned(),
+        min: 1,
         max: 2048,
     }];
     let tok_expr = DimExpr::var(VarId(0));

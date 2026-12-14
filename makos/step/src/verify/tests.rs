@@ -1402,3 +1402,320 @@ fn rejects_export_on_weight_or_staging_and_call_site_unaligned_fp8_gemm() {
         ferrs.diagnostics
     );
 }
+
+#[test]
+fn host_weight_allows_scalar_kernel_read_and_rejects_gemm_tma_comms_export_init_write() {
+    // 1. Valid host_weight read via bare kernel pointer.
+    let mut g = StepBuilder::new();
+    let v_tok = g.var("tokens", 16);
+    let idx = g.input("idx", DType::U32, [v_tok]);
+    let hw = g.host_weight("ple_table", DType::BF16, [1024, 64]);
+    let out = g.output("out", DType::BF16, [DimExpr::var(v_tok), 64.into()]);
+    let m = g.module("m", sha('1'), "gather.cubin", ModuleKind::Cubin, "sm_120");
+    let gather = g.op("gather", |op| {
+        let p_idx = op.buf("idx", DType::U32, Access::In);
+        let p_hw = op.buf("hw", DType::BF16, Access::In);
+        let p_out = op.buf("out", DType::BF16, Access::Out);
+        let n = op.dim("n");
+        op.kernel_1d(
+            m,
+            "k_gather",
+            n,
+            32,
+            vec![
+                KernelArg::param(p_idx),
+                KernelArg::param(p_hw),
+                KernelArg::param(p_out),
+            ],
+        );
+    });
+    g.step_program("step", true, |p| {
+        p.call(gather, |c| {
+            c.buf(idx).buf(hw).buf(out).dim(v_tok);
+        });
+    });
+    let verified = g.verify().expect("valid host_weight gather must pass");
+
+    // swap_graph rejects switching External <-> HostMapped.
+    let mut g_dev = StepBuilder::new();
+    let v_tok2 = g_dev.var("tokens", 16);
+    let idx2 = g_dev.input("idx", DType::U32, [v_tok2]);
+    let dw = g_dev.weight("ple_table", DType::BF16, [1024, 64]);
+    let out2 = g_dev.output("out", DType::BF16, [DimExpr::var(v_tok2), 64.into()]);
+    let m2 = g_dev.module("m", sha('1'), "gather.cubin", ModuleKind::Cubin, "sm_120");
+    let gather2 = g_dev.op("gather", |op| {
+        let p_idx = op.buf("idx", DType::U32, Access::In);
+        let p_hw = op.buf("hw", DType::BF16, Access::In);
+        let p_out = op.buf("out", DType::BF16, Access::Out);
+        let n = op.dim("n");
+        op.kernel_1d(
+            m2,
+            "k_gather",
+            n,
+            32,
+            vec![
+                KernelArg::param(p_idx),
+                KernelArg::param(p_hw),
+                KernelArg::param(p_out),
+            ],
+        );
+    });
+    g_dev.step_program("step", true, |p| {
+        p.call(gather2, |c| {
+            c.buf(idx2).buf(dw).buf(out2).dim(v_tok2);
+        });
+    });
+    let verified_dev = g_dev.verify().expect("device weight graph");
+    assert!(verify_swap_graph_compatible(verified.graph(), verified_dev.graph()).is_err());
+
+    // 2. Reject host_weight in Init write, export, Gemm, TMA TensorMap, Collective, and Send.
+    let mut bad = StepBuilder::new();
+    let grp = bad.group("tp", 2);
+    let b_hw = bad.host_weight("hw", DType::BF16, [16, 16]);
+    bad.export_buffer(b_hw);
+    let b_in = bad.input("a", DType::BF16, [16, 16]);
+    let b_out = bad.output("d", DType::BF16, [16, 16]);
+    let bm = bad.module("bm", sha('2'), "k.cubin", ModuleKind::Cubin, "sm_120");
+    let op_write_init = bad.op("w_init", |op| {
+        let p = op.buf("p", DType::BF16, Access::Out);
+        op.kernel_1d(bm, "kw", 1u64, 32, vec![KernelArg::param(p)]);
+    });
+    let op_bad_gemm = bad.op("bad_gemm", |op| {
+        let pa = op.buf("a", DType::BF16, Access::In);
+        let pb = op.buf("b", DType::BF16, Access::In);
+        let pd = op.buf("d", DType::BF16, Access::Out);
+        op.gemm(
+            ResourceSlice::param(pa),
+            ResourceSlice::param(pb),
+            ResourceSlice::param(pd),
+            16u64,
+            16u64,
+            16u64,
+        );
+    });
+    let op_bad_tma = bad.op("bad_tma", |op| {
+        let pb = op.buf("b", DType::BF16, Access::In);
+        let pd = op.buf("d", DType::BF16, Access::Out);
+        let tm = TensorMapDecl {
+            base: OpResource::Param(pb),
+            dtype: DType::BF16,
+            dims: vec![16u64.into(), 16u64.into()],
+            strides: vec![32u64.into()],
+            box_dims: vec![16, 16],
+            swizzle: SwizzleMode::None,
+        };
+        op.kernel_1d(
+            bm,
+            "ktma",
+            1u64,
+            32,
+            vec![KernelArg::TensorMap(tm), KernelArg::param(pd)],
+        );
+    });
+    let op_bad_comm = bad.op("bad_comm", |op| {
+        let ps = op.buf("s", DType::BF16, Access::In);
+        let pd = op.buf("d", DType::BF16, Access::Out);
+        op.collective(
+            CollectiveOp::AllReduce,
+            grp,
+            ResourceSlice::param(ps),
+            ResourceSlice::param(pd),
+            256u64,
+        );
+    });
+    bad.init_program("init", |p| {
+        p.call(op_write_init, |c| {
+            c.buf(b_hw);
+        });
+    });
+    bad.step_program("step", false, |p| {
+        p.call(op_bad_gemm, |c| {
+            c.buf(b_in).buf(b_hw).buf(b_out);
+        });
+        p.call(op_bad_tma, |c| {
+            c.buf(b_hw).buf(b_out);
+        });
+        p.call(op_bad_comm, |c| {
+            c.buf(b_hw).buf(b_out);
+        });
+    });
+    let errs = bad.verify().unwrap_err();
+    let msgs: Vec<&str> = errs
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("cannot be exported")),
+        "missing export error: {msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("cannot be overwritten in Init")),
+        "missing Init write error: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("cannot be passed to Gemm")),
+        "missing Gemm error: {msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("cannot be passed to TensorMap")),
+        "missing TensorMap error: {msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("cannot be passed to Collective")),
+        "missing Collective error: {msgs:?}"
+    );
+}
+
+#[test]
+fn var_from_zero_when_lifted_bounds_and_workspace_init_flow() {
+    // 1. Valid multi-call when-guarded subgraph (e.g. ViT) chained via workspace into unconditional text trunk.
+    let mut g = StepBuilder::new();
+    let v_tok = g.var("tokens", 32);
+    let v_vis = g.var_from_zero("vision_tokens", 16);
+    let tok = g.input("tok", DType::U32, [v_tok]);
+    let pix = g.input("pix", DType::BF16, [DimExpr::var(v_vis), 16.into()]);
+    let ws_text = g.workspace("ws_text", DType::BF16, [DimExpr::var(v_tok), 16.into()]);
+    let ws_vis = g.workspace("ws_vis", DType::BF16, [DimExpr::var(v_vis), 16.into()]);
+    let out = g.output("out", DType::BF16, [DimExpr::var(v_tok), 16.into()]);
+    let m = g.module("m", sha('3'), "vit.cubin", ModuleKind::Cubin, "sm_120");
+    let embed = g.op("embed", |op| {
+        let p_in = op.buf("in", DType::U32, Access::In);
+        let p_out = op.buf("out", DType::BF16, Access::Out);
+        let n = op.dim("n");
+        op.kernel_1d(
+            m,
+            "k_emb",
+            n,
+            32,
+            vec![KernelArg::param(p_in), KernelArg::param(p_out)],
+        );
+    });
+    let vit_enc = g.op("vit_enc", |op| {
+        let p_in = op.buf("in", DType::BF16, Access::In);
+        let p_out = op.buf("out", DType::BF16, Access::Out);
+        let nv = op.dim("nv");
+        op.kernel_1d(
+            m,
+            "k_vit",
+            nv,
+            32,
+            vec![KernelArg::param(p_in), KernelArg::param(p_out)],
+        )
+        .when(nv, 1, 16);
+    });
+    let vit_scatter = g.op("vit_scatter", |op| {
+        let nv = op.dim("nv");
+        let p_vis = op.buf("vis", DType::BF16, Access::In);
+        let p_txt = op.buf("txt", DType::BF16, Access::InOut);
+        op.kernel_1d(
+            m,
+            "k_scat",
+            nv,
+            32,
+            vec![KernelArg::param(p_vis), KernelArg::param(p_txt)],
+        )
+        .when(nv, 1, 16);
+    });
+    let head = g.op("head", |op| {
+        let p_in = op.buf("in", DType::BF16, Access::In);
+        let p_out = op.buf("out", DType::BF16, Access::Out);
+        let n = op.dim("n");
+        op.kernel_1d(
+            m,
+            "k_head",
+            n,
+            32,
+            vec![KernelArg::param(p_in), KernelArg::param(p_out)],
+        );
+    });
+    g.step_program("step", true, |p| {
+        p.call(embed, |c| {
+            c.buf(tok).buf(ws_text).dim(v_tok);
+        });
+        p.call(vit_enc, |c| {
+            c.buf(pix).buf(ws_vis).dim(v_vis);
+        });
+        // Param index of `nv` differs (0 vs 2), proving substitution to program `DimExpr::Var(v_vis)`.
+        p.call(vit_scatter, |c| {
+            c.dim(v_vis).buf(ws_vis).buf(ws_text);
+        });
+        p.call(head, |c| {
+            c.buf(ws_text).buf(out).dim(v_tok);
+        });
+    });
+    let _ = g
+        .verify()
+        .expect("multi-call when-guarded var_from_zero pipeline must verify");
+
+    // 2. Reject unguarded grid/gemm on var_from_zero, unguarded read of WhenPositive workspace, and conditional Io(Out).
+    let mut bad = StepBuilder::new();
+    let bv_vis = bad.var_from_zero("vis", 16);
+    let b_in = bad.input("in", DType::BF16, [DimExpr::var(bv_vis), 16.into()]);
+    let b_w = bad.weight("w", DType::BF16, [16, 16]);
+    let b_ws = bad.workspace("ws", DType::BF16, [DimExpr::var(bv_vis), 16.into()]);
+    let b_out = bad.output("out", DType::BF16, [DimExpr::var(bv_vis), 16.into()]);
+    let bm = bad.module("bm", sha('4'), "b.cubin", ModuleKind::Cubin, "sm_120");
+    let op_cond_write = bad.op("cond_write", |op| {
+        let pi = op.buf("i", DType::BF16, Access::In);
+        let po = op.buf("o", DType::BF16, Access::Out);
+        let nv = op.dim("nv");
+        op.kernel_1d(
+            bm,
+            "kc",
+            nv,
+            32,
+            vec![KernelArg::param(pi), KernelArg::param(po)],
+        )
+        .when(nv, 1, 16);
+    });
+    let op_unguarded_read = bad.op("unguarded_read", |op| {
+        let pi = op.buf("i", DType::BF16, Access::In);
+        let pw = op.buf("w", DType::BF16, Access::In);
+        let po = op.buf("o", DType::BF16, Access::Out);
+        let nv = op.dim("nv");
+        op.gemm(
+            ResourceSlice::param(pi),
+            ResourceSlice::param(pw),
+            ResourceSlice::param(po),
+            nv,
+            16u64,
+            16u64,
+        );
+    });
+    bad.step_program("step", false, |p| {
+        p.call(op_cond_write, |c| {
+            c.buf(b_in).buf(b_ws).dim(bv_vis);
+        });
+        p.call(op_unguarded_read, |c| {
+            c.buf(b_ws).buf(b_w).buf(b_out).dim(bv_vis);
+        });
+        p.call(op_cond_write, |c| {
+            c.buf(b_in).buf(b_out).dim(bv_vis);
+        });
+    });
+    let b_errs = bad.verify().unwrap_err();
+    let msgs: Vec<&str> = b_errs
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("GEMM dimension lower bound can evaluate to 0")),
+        "missing GEMM 0 lower bound error: {msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Workspace buffer read before matching write")),
+        "missing conditional workspace read error: {msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Io(Out) buffer cannot be written solely inside a zero-skippable")),
+        "missing conditional Io(Out) write error: {msgs:?}"
+    );
+}

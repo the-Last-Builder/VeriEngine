@@ -22,7 +22,6 @@ use makos_contract::ModelPackage;
 use makos_runtime::{DistributedTopology, ModelRuntimeBundle};
 use makos_step::{Diagnostic, StepGraph, graph_ir};
 use makos_verify::{CommandReport, FactLine, Verdict};
-use makos_weights::RankAssignment;
 
 use crate::ModelTokenizer;
 
@@ -95,7 +94,7 @@ pub(crate) struct CliArgs {
     #[arg(long, global = true, value_delimiter = ',')]
     pub(crate) devices: Vec<i32>,
 
-    /// Optional topology group size overrides (`<name>=<world_size>`, repeatable).
+    /// Optional topology group size/stride overrides (`<name>=<size>[@<stride>]`, repeatable).
     #[arg(long = "group", global = true)]
     pub(crate) groups: Vec<String>,
 
@@ -563,66 +562,36 @@ pub(crate) fn resolve_cli_topology(
     groups: &[String],
 ) -> Result<Option<DistributedTopology>, Diagnostic> {
     if devices.len() <= 1 {
-        if !groups.is_empty() && bundle.topology.is_none() {
-            return Err(Diagnostic::caller_api(
-                "--group",
-                ">= 2 --devices when specifying --group",
-                format!("devices={devices:?}, groups={groups:?}"),
-                "--group requires multi-GPU --devices selection",
-            ));
-        }
-        return Ok(bundle.topology.clone());
+        return makos_runtime::resolve_topology_for_bundle(bundle, None, devices, groups);
     }
     let world = devices.len();
-    let mut group_specs: Vec<(String, u32)> = Vec::new();
-    for spec in groups {
-        let Some((name, size_str)) = spec.split_once('=') else {
-            return Err(Diagnostic::caller_api(
-                "--group",
-                "<group_name>=<world_size>",
-                spec,
-                "invalid --group syntax",
-            ));
-        };
-        let size: u32 = size_str.parse().map_err(|_| {
-            Diagnostic::caller_api(
-                "--group",
-                "positive integer world_size",
-                size_str,
-                "invalid group size in --group",
-            )
-        })?;
-        group_specs.push((name.to_owned(), size));
-    }
-    if group_specs.is_empty() {
+    let effective_specs: Vec<String> = if groups.is_empty() {
         let ir = graph_ir(graph);
-        let matching: Vec<(String, u32)> = ir
+        let matching: Vec<String> = ir
             .groups
             .iter()
-            .filter(|g| g.size as usize == world)
-            .map(|g| (g.name.clone(), g.size))
+            .filter(|g| usize::try_from(g.size).ok() == Some(world))
+            .map(|g| format!("{}={}", g.name, g.size))
             .collect();
         if matching.len() == 1 {
-            group_specs = matching;
+            matching
         } else if !ir.groups.is_empty() {
             return Err(Diagnostic::caller_api(
                 "--group",
-                format!("explicit --group <name>=<size> matching {} devices", world),
+                format!(
+                    "explicit --group <name>=<size>[@<stride>] matching {} devices",
+                    world
+                ),
                 format!("{} declared groups", ir.groups.len()),
                 "ambiguous topology groups in StepGraph; specify --group explicitly",
             ));
+        } else {
+            Vec::new()
         }
-    }
-    let mut assignments = Vec::with_capacity(world);
-    for rank in 0..world {
-        let mut ra = RankAssignment::single_gpu();
-        for (name, size) in &group_specs {
-            let group_rank = (rank as u32) % (*size).max(1);
-            ra = ra.with_group(name.clone(), group_rank, *size)?;
-        }
-        assignments.push(ra);
-    }
-    let topo = DistributedTopology::spmd(devices.to_vec(), assignments)?;
+    } else {
+        groups.to_vec()
+    };
+    let topo = DistributedTopology::from_group_specs(devices.to_vec(), &effective_specs)?;
     Ok(Some(topo))
 }
 

@@ -80,6 +80,9 @@ pub mod app {
         /// Creates a validated homogeneous SPMD multi-GPU topology mapping worker `r` to
         /// `(devices[r], rank_assignments[r])`.
         pub fn spmd(devices: Vec<i32>, rank_assignments: Vec<RankAssignment>) -> Result<Self, Diagnostic>;
+        /// Parses repeated `<name>=<size>[@<stride>]` topology group specifications (default `stride=1`)
+        /// into a validated multi-dimensional SPMD [`DistributedTopology`] over `devices`.
+        pub fn from_group_specs(devices: Vec<i32>, group_specs: &[String]) -> Result<Self, Diagnostic>;
         /// Sets the worker rank responsible for producing and returning output logits / sampled tokens
         /// (default `0`; typically `world_size - 1` for heterogeneous pipeline stages).
         pub fn with_logits_rank(self, rank: u32) -> Result<Self, Diagnostic>;
@@ -151,6 +154,14 @@ pub mod app {
         /// hydrates its remote persistent state through the verified RDMA channel, returning the
         /// extended `[prompt_tokens..., first_token]` slice for submission.
         pub fn register_import(&self, token: PdHandoffToken) -> Vec<u32>;
+        /// Registers `token` tagged with `req_id` on a consumer cluster so queued cancellations via
+        /// [`Self::cancel_pending_import`] can remove unconsumed imports deterministically without leaks.
+        pub fn register_import_for_request(&self, req_id: RequestId, token: PdHandoffToken) -> Vec<u32>;
+        /// Removes any unconsumed pending import tagged with `req_id`, returning `true` if removed.
+        pub fn cancel_pending_import(&self, req_id: RequestId) -> bool;
+        /// Removes any pending or completed export state for `req_id`, returning the completed
+        /// [`PdHandoffToken`] if export had already finished before cancellation.
+        pub fn cancel_pending_export(&self, req_id: RequestId) -> Option<PdHandoffToken>;
     }
 
     /// Transport-opaque RDMA P/D endpoint configuration attached to a scheduler backend.
@@ -406,6 +417,12 @@ pub mod serve {
         pub single_token_buckets: Vec<usize>,
         pub batch_invariant: bool,
         pub enable_admin: bool,
+        pub devices: Vec<i32>,
+        pub groups: Vec<String>,
+        pub pd_bind: Option<SocketAddr>,
+        pub pd_node_id: Option<u64>,
+        pub pd_hca: Vec<String>,
+        pub pd_gid_index: Option<u32>,
     }
 
     /// Model-package defaults applied when corresponding `serve` CLI flags are omitted.

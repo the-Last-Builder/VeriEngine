@@ -1131,6 +1131,25 @@ extern "C" __global__ void tp2_hybrid_step_k3(
         draft_out[t * 3u + 2u] = d[2];
     }
 }
+
+extern "C" __global__ void argmax_tokens_32(
+    const float* logits,
+    uint32_t* sampled_out,
+    uint32_t tokens
+) {
+    uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= tokens) return;
+    uint32_t best_v = 0u;
+    float best_val = logits[t * 32u];
+    for (uint32_t v = 1u; v < 32u; ++v) {
+        float val = logits[t * 32u + v];
+        if (val > best_val) {
+            best_val = val;
+            best_v = v;
+        }
+    }
+    sampled_out[t] = best_v;
+}
 "#;
 
 #[test]
@@ -1950,6 +1969,369 @@ fn tp2_and_pp2_runtime_controller_nonblocking_2pc_refresh_swap_and_batch_invaria
 
     verify_tp2_resilience_controller(&dir, &kernel);
     verify_pp2_swap_rejection_and_liveness(&dir, &kernel);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+struct ZeroLogitsMtpPkg {
+    cubin_sha: String,
+    target_sm: String,
+}
+
+impl makos::model::ModelPackage for ZeroLogitsMtpPkg {
+    fn package_id(&self) -> &str {
+        "tp2-zero-logits-mtp-k3"
+    }
+    fn capabilities(&self) -> makos::model::Capabilities {
+        makos::model::Capabilities {
+            supports_sampling: false,
+            supports_logprobs: false,
+            supports_logit_mask: false,
+            max_context_tokens: 64,
+            tool_parser_hint: None,
+            requires_turn_boundaries: true,
+            max_speculative_tokens: 3,
+            supported_modalities: Vec::new(),
+            batch_invariant: false,
+        }
+    }
+    fn serving_bindings(&self) -> makos::model::ServingBindings {
+        use makos::model::{BatchRole, InputRole, OutputRole, ServingBindings};
+        ServingBindings::new()
+            .input(InputRole::TokenIds, "in_tokens")
+            .input(InputRole::Positions, "in_positions")
+            .input(InputRole::QueryLens, "in_query_lens")
+            .input(
+                InputRole::PageTable {
+                    state: "kv".to_owned(),
+                },
+                "in_page_table",
+            )
+            .input(
+                InputRole::SlotIds {
+                    state: "rec".to_owned(),
+                },
+                "in_slot_ids",
+            )
+            .output(OutputRole::SampledTokens, "out_sampled")
+            .output(OutputRole::DraftTokens, "out_draft")
+            .program_batch("step", BatchRole::tokens_and_seqs("tokens", "seqs"))
+    }
+    fn weight_bindings(&self) -> makos::weights::WeightBindings {
+        makos::weights::WeightBindings::new()
+    }
+    fn reference_graph(&self) -> makos::step::StepGraph {
+        use makos::step::{
+            Access, CollectiveOp, DType, DimExpr, KernelArg, ResourceSlice, StepBuilder,
+        };
+        const BLOB_BYTES: usize = 256 * 1024;
+        let mut b = StepBuilder::new();
+        let v_tok = b.var("tokens", 64);
+        let v_seq = b.var("seqs", 8);
+        let tp = b.group("tp", 2);
+        let in_tok = b.input("in_tokens", DType::U32, [v_tok]);
+        let in_pos = b.input("in_positions", DType::U32, [v_tok]);
+        let in_ql = b.input("in_query_lens", DType::U32, [v_seq]);
+        let in_pt = b.input("in_page_table", DType::U32, [DimExpr::var(v_seq) * 16]);
+        let in_sid = b.input("in_slot_ids", DType::U32, [v_seq]);
+        let in_vb = b.input("in_vision_bias", DType::F32, [v_tok]);
+        let in_blob = b.input(
+            "in_vision_blob",
+            DType::U8,
+            [DimExpr::Const(BLOB_BYTES as u64)],
+        );
+        let st_kv = b.paged_state("kv", 16, 4);
+        let st_rec = b.per_seq_state("rec", 16);
+        let partial = b.workspace(
+            "logits_partial",
+            DType::F32,
+            [DimExpr::var(v_tok), DimExpr::Const(32)],
+        );
+        let reduced = b.workspace(
+            "logits_reduced",
+            DType::F32,
+            [DimExpr::var(v_tok), DimExpr::Const(32)],
+        );
+        let out_sampled = b.output("out_sampled", DType::U32, [v_tok]);
+        let out_draft = b.output(
+            "out_draft",
+            DType::U32,
+            [DimExpr::var(v_tok), DimExpr::Const(3)],
+        );
+        let m = b.module(
+            "m",
+            &self.cubin_sha,
+            "tp2_hybrid_mtp_mm.cubin",
+            ModuleKind::Cubin,
+            &self.target_sm,
+        );
+        let step_op = b.op("step_k3", |o| {
+            let p_tok = o.buf("tok", DType::U32, Access::In);
+            let p_pos = o.buf("pos", DType::U32, Access::In);
+            let p_ql = o.buf("ql", DType::U32, Access::In);
+            let p_pt = o.buf("pt", DType::U32, Access::In);
+            let p_sid = o.buf("sid", DType::U32, Access::In);
+            let p_vb = o.buf("vb", DType::F32, Access::In);
+            let p_blob = o.buf("blob", DType::U8, Access::In);
+            let p_kv = o.state("kv", Access::InOut);
+            let p_rec = o.state("rec", Access::InOut);
+            let p_log = o.buf("logits", DType::F32, Access::Out);
+            let p_dr = o.buf("draft", DType::U32, Access::Out);
+            let d_seq = o.dim("seqs");
+            o.kernel_1d(
+                m,
+                "tp2_hybrid_step_k3",
+                DimExpr::Param(d_seq),
+                32,
+                vec![
+                    KernelArg::param(p_tok),
+                    KernelArg::param(p_pos),
+                    KernelArg::param(p_ql),
+                    KernelArg::param(p_pt),
+                    KernelArg::param(p_sid),
+                    KernelArg::param(p_vb),
+                    KernelArg::param(p_blob),
+                    KernelArg::param(p_kv),
+                    KernelArg::param(p_rec),
+                    KernelArg::param(p_log),
+                    KernelArg::param(p_dr),
+                    KernelArg::dim_u32(d_seq),
+                    KernelArg::dim_u32(16),
+                ],
+            );
+        });
+        let reduce_op = b.op("reduce", |o| {
+            let src = o.buf("src", DType::F32, Access::In);
+            let dst = o.buf("dst", DType::F32, Access::Out);
+            let count = o.dim("count");
+            o.collective(
+                CollectiveOp::AllReduce,
+                tp,
+                ResourceSlice::param(src),
+                ResourceSlice::param(dst),
+                count,
+            );
+        });
+        let argmax_op = b.op("argmax", |o| {
+            let log = o.buf("log", DType::F32, Access::In);
+            let out = o.buf("out", DType::U32, Access::Out);
+            let n = o.dim("n");
+            o.kernel_1d(
+                m,
+                "argmax_tokens_32",
+                DimExpr::ceil_div(DimExpr::param(n), 32),
+                32,
+                vec![
+                    KernelArg::param(log),
+                    KernelArg::param(out),
+                    KernelArg::dim_u32(n),
+                ],
+            );
+        });
+        b.step_program("step", true, |p| {
+            p.call(step_op, |c| {
+                c.buf(in_tok)
+                    .buf(in_pos)
+                    .buf(in_ql)
+                    .buf(in_pt)
+                    .buf(in_sid)
+                    .buf(in_vb)
+                    .buf(in_blob)
+                    .state(st_kv)
+                    .state(st_rec)
+                    .buf(partial)
+                    .buf(out_draft)
+                    .dim(v_seq);
+            });
+            p.call(reduce_op, |c| {
+                c.buf(partial)
+                    .buf(reduced)
+                    .dim(DimExpr::var(v_tok) * 32)
+                    .lane(0);
+            });
+            p.call(argmax_op, |c| {
+                c.buf(reduced).buf(out_sampled).dim(v_tok);
+            });
+        });
+        b.build()
+    }
+    fn plan_step(
+        &self,
+        batch: &makos::model::StepBatch,
+        out: &mut makos::model::StepInputs,
+    ) -> makos::model::StepDispatch {
+        const BLOB_BYTES: usize = 256 * 1024;
+        out.set_var("tokens", batch.tokens.len() as u64);
+        out.set_var("seqs", batch.seq_lens.len() as u64);
+        out.set_u32_slice("in_tokens", &batch.tokens);
+        out.set_u32_slice("in_positions", &batch.positions);
+        out.set_u32_slice("in_query_lens", &batch.query_lens);
+        if let Some(pt) = batch.page_tables.get("kv") {
+            out.set_u32_slice("in_page_table", pt);
+        }
+        if let Some(sids) = batch.slot_ids.get("rec") {
+            out.set_u32_slice("in_slot_ids", sids);
+        }
+        out.set_f32_slice("in_vision_bias", &vec![0.0f32; batch.tokens.len()]);
+        out.set_bytes("in_vision_blob", vec![0u8; BLOB_BYTES]);
+        makos::model::StepDispatch::program("step")
+    }
+}
+
+#[test]
+fn tp2_greedy_mtp_sampled_tokens_zero_logits_fast_path() {
+    use makos::app::DistributedTopology;
+    use makos::step::DType;
+    use makos::weights::write_safetensors;
+
+    let target_sm = detect_target_sm();
+    let dir = work_dir("tp2-mtp-zero-logits");
+    let cu_path = dir.join("tp2_hybrid_mtp_mm.cu");
+    let cubin_path = dir.join("tp2_hybrid_mtp_mm.cubin");
+    fs::write(&cu_path, TP2_HYBRID_MTP_MM_CU).expect("write cu");
+    let nvcc_out = Command::new("nvcc")
+        .args([
+            "-cubin",
+            "-arch",
+            &target_sm,
+            cu_path.to_str().unwrap(),
+            "-o",
+            cubin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("nvcc");
+    assert!(
+        nvcc_out.status.success(),
+        "nvcc failed:\n{}",
+        String::from_utf8_lossy(&nvcc_out.stderr)
+    );
+    let cubin_sha = sha256_hex(&fs::read(&cubin_path).expect("read cubin"));
+    let wt_path = dir.join("dummy.safetensors");
+    write_safetensors(
+        &wt_path,
+        &BTreeMap::from([("dummy".to_owned(), (DType::F32, vec![1], vec![0u8; 4]))]),
+    )
+    .expect("write dummy safetensors");
+
+    let oracle = |prompt: &[u32], max_out: usize| -> Vec<u32> {
+        let mut acc = 0.0f32;
+        let mut prev_kv = 0.0f32;
+        let mut last_pred = 0u32;
+        let mut pos = 0u32;
+        for &tok in prompt {
+            let na = acc * 0.5
+                + prev_kv * 0.25
+                + ((tok & 31) + 1) as f32
+                + ((pos & 7) + 1) as f32 * 0.125;
+            last_pred =
+                ((na * 16.0) as u32 ^ (pos.wrapping_mul(5).wrapping_add(tok.wrapping_mul(3)))) & 31;
+            acc = na;
+            prev_kv = na;
+            pos += 1;
+        }
+        let mut out = vec![last_pred];
+        while out.len() < max_out {
+            let tok = last_pred;
+            let na = acc * 0.5
+                + prev_kv * 0.25
+                + ((tok & 31) + 1) as f32
+                + ((pos & 7) + 1) as f32 * 0.125;
+            last_pred =
+                ((na * 16.0) as u32 ^ (pos.wrapping_mul(5).wrapping_add(tok.wrapping_mul(3)))) & 31;
+            acc = na;
+            prev_kv = na;
+            pos += 1;
+            out.push(last_pred);
+        }
+        out
+    };
+
+    let tp2_topo = DistributedTopology::from_group_specs(vec![0, 1], &["tp=2@1".to_owned()])
+        .expect("from_group_specs tp=2@1")
+        .with_step_timeout(Duration::from_secs(10))
+        .expect("timeout");
+    let bundle = ModelRuntimeBundle::new(
+        Box::new(ZeroLogitsMtpPkg {
+            cubin_sha,
+            target_sm,
+        }),
+        &wt_path,
+        32,
+    )
+    .with_artifact_roots(vec![dir.clone()])
+    .with_batch_limits(64, 8)
+    .with_state_capacity(64, 16)
+    .with_topology(tp2_topo);
+
+    let handle = spawn_gpu_scheduler(
+        bundle,
+        None,
+        GpuSchedulerConfig {
+            eager_mode: false,
+            supports_sampling: false,
+            single_token_batch_buckets: vec![1, 2, 4],
+            ..GpuSchedulerConfig::default()
+        },
+        None,
+    )
+    .expect("spawn zero-logits TP=2 MTP scheduler");
+
+    let prompts = [
+        vec![1u32, 4, 7, 10, 13],
+        vec![2u32, 5, 8, 11, 14, 17],
+        vec![3u32, 6, 9, 12, 15, 18, 21],
+    ];
+    let max_out = 10usize;
+    for (i, p) in prompts.iter().enumerate() {
+        handle
+            .submit(make_request(
+                (i + 1) as u64,
+                p.clone(),
+                max_out,
+                History::Flat,
+            ))
+            .expect("submit");
+    }
+    let mut got: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+    let mut done = 0usize;
+    let mut drafted = 0u64;
+    let mut accepted = 0u64;
+    let mut saw_multi_tok_step = false;
+    while done < prompts.len() {
+        let step = handle.recv_step().expect("step");
+        drafted = step.metrics.spec_drafted_tokens;
+        accepted = step.metrics.spec_accepted_tokens;
+        for upd in step.updates {
+            if upd.tokens.len() > 1 {
+                saw_multi_tok_step = true;
+            }
+            got.entry(upd.id.0)
+                .or_default()
+                .extend(upd.tokens.iter().map(|t| t.token_id));
+            if let Some(term) = upd.terminal {
+                assert_eq!(term, TerminalState::Finished(FinishReason::Length));
+                done += 1;
+            }
+        }
+    }
+    handle.shutdown();
+
+    assert!(
+        drafted > 0 && accepted > 0,
+        "expected speculative drafts/accepts, got {drafted}/{accepted}"
+    );
+    assert!(
+        saw_multi_tok_step,
+        "expected >= 1 step emitting multiple accepted tokens"
+    );
+    for (i, p) in prompts.iter().enumerate() {
+        let id = (i + 1) as u64;
+        assert_eq!(
+            got[&id],
+            oracle(p, max_out),
+            "zero-logits TP=2 MTP diverged on req {id}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

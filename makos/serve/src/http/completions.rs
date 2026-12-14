@@ -27,6 +27,7 @@ use super::driver::{
     ResponseMeta, SSE_CHANNEL_CAPACITY, SseChunkAction, SseTextSink, StopConfig,
     collect_non_stream_text, drive_sse_tokens, send_sse_done, send_sse_json,
 };
+use super::pd::extract_pd_handoff;
 use super::{
     build_sampling_params, collect_stop_ids, collect_stop_strings, extract_logit_mask,
     extract_tenant_id, resolve_max_tokens, resolve_response_model, unix_timestamp_secs,
@@ -62,16 +63,36 @@ pub(super) async fn completions_handler(
         ));
     }
 
-    let frontend = engine.frontend_arc();
-    let prompt = req.prompt;
-    let echo = req.echo;
-    let (prompt_tokens, echo_text) =
-        tokio::task::spawn_blocking(move || resolve_completion_prompt(&frontend, &prompt, echo))
-            .await
-            .map_err(|err| ServeError::Internal {
-                message: format!("completion tokenization task failed: {err}"),
-            })??;
-    let prompt_len = prompt_tokens.len();
+    let pd_handoff = extract_pd_handoff(&req.other)?;
+    let (prompt_tokens, echo_text, prompt_len) = if let Some(ref handoff) = pd_handoff {
+        let echo_text = if req.echo {
+            let frontend = engine.frontend_arc();
+            let ids = handoff.prompt_tokens().to_vec();
+            Some(
+                tokio::task::spawn_blocking(move || frontend.detokenize(&ids, false))
+                    .await
+                    .map_err(|err| ServeError::Internal {
+                        message: format!("completion echo detokenization failed: {err}"),
+                    })??,
+            )
+        } else {
+            None
+        };
+        (Vec::new(), echo_text, handoff.prompt_tokens().len())
+    } else {
+        let frontend = engine.frontend_arc();
+        let prompt = req.prompt;
+        let echo = req.echo;
+        let (tokens, echo_text) = tokio::task::spawn_blocking(move || {
+            resolve_completion_prompt(&frontend, &prompt, echo)
+        })
+        .await
+        .map_err(|err| ServeError::Internal {
+            message: format!("completion tokenization task failed: {err}"),
+        })??;
+        let len = tokens.len();
+        (tokens, echo_text, len)
+    };
     let max_tokens = resolve_max_tokens(
         req.max_tokens,
         prompt_len,
@@ -84,10 +105,20 @@ pub(super) async fn completions_handler(
         req.temperature,
         req.top_p,
         req.top_k,
-        req.seed.map(|s| s as u64),
+        req.seed.map(i64::cast_unsigned),
     );
     let logit_mask = extract_logit_mask(&req.other)?;
     let tenant_id = extract_tenant_id(&headers, req.user.as_deref());
+    let stop = StopConfig {
+        stop_strings: collect_stop_strings(req.stop.as_ref()),
+        stop_ids: collect_stop_ids(
+            engine.frontend().eos_token_ids(),
+            req.stop_token_ids.as_deref(),
+            req.ignore_eos,
+        ),
+        skip_special_tokens: req.skip_special_tokens,
+        no_stop_trim: req.no_stop_trim,
+    };
 
     let queued = QueuedRequest {
         id: RequestId(0),
@@ -103,7 +134,12 @@ pub(super) async fn completions_handler(
         custom_inputs: Arc::new(BTreeMap::new()),
     };
 
-    let req_stream = engine.submit(queued)?;
+    let req_stream = if let Some(handoff) = pd_handoff {
+        let first_is_stop = stop.stop_ids.contains(&handoff.first_token().token_id);
+        engine.submit_with_pd_handoff(queued, handoff, max_tokens, first_is_stop)?
+    } else {
+        engine.submit(queued)?
+    };
     let meta = ResponseMeta {
         id: format!("cmpl-{}", req_stream.id().0),
         model: resolve_response_model(&req.model, engine.model_id()),
@@ -124,16 +160,6 @@ pub(super) async fn completions_handler(
         max_tokens,
         "accepted completion request"
     );
-    let stop = StopConfig {
-        stop_strings: collect_stop_strings(req.stop.as_ref()),
-        stop_ids: collect_stop_ids(
-            engine.frontend().eos_token_ids(),
-            req.stop_token_ids.as_deref(),
-            req.ignore_eos,
-        ),
-        skip_special_tokens: req.skip_special_tokens,
-        no_stop_trim: req.no_stop_trim,
-    };
 
     if req.stream {
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
@@ -287,7 +313,7 @@ async fn run_completion_sse(
     send_sse_done(&tx).await;
 }
 
-fn resolve_completion_prompt(
+pub(super) fn resolve_completion_prompt(
     frontend: &TextFrontend,
     prompt: &CompletionPrompt,
     echo: bool,

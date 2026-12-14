@@ -13,7 +13,8 @@ use super::dlopen::{
     CU_MEM_ACCESS_FLAGS_PROT_READWRITE, CU_MEM_ALLOC_GRANULARITY_MINIMUM,
     CU_MEM_ALLOC_GRANULARITY_RECOMMENDED, CU_MEM_HANDLE_TYPE_NONE,
     CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, CU_MEM_LOCATION_TYPE_DEVICE,
-    CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTREGISTER_PORTABLE, CU_MULTICAST_GRANULARITY_MINIMUM,
+    CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTREGISTER_DEVICEMAP,
+    CU_MEMHOSTREGISTER_PORTABLE, CU_MULTICAST_GRANULARITY_MINIMUM,
     CU_MULTICAST_GRANULARITY_RECOMMENDED, CUDA_SUCCESS, CUdeviceptr, CUmemAccessDesc,
     CUmemAllocationProp, CUmemGenericAllocationHandle, CUmemLocation, CUmulticastObjectProp,
     CUresult, CudaDriver,
@@ -1317,12 +1318,13 @@ enum PinnedBacking {
     CudaHostAlloc,
 }
 
-/// Page-locked host staging buffer bound best-effort to the GPU's local NUMA node and guaranteed
-/// fully zero-initialized before any byte slice view is exposed.
+/// Page-locked host staging or device-mapped weight buffer bound best-effort to the GPU's local
+/// NUMA node and guaranteed fully initialized before any byte slice view is exposed.
 pub(crate) struct PinnedHostBuffer {
     ctx: Arc<CudaContext>,
     ptr: *mut u8,
     size_bytes: usize,
+    device_ptr: Option<CUdeviceptr>,
     backing: PinnedBacking,
 }
 
@@ -1333,6 +1335,32 @@ unsafe impl Send for PinnedHostBuffer {}
 impl PinnedHostBuffer {
     /// Allocates `size_bytes` (`>= 1`) of zero-initialized page-locked host memory.
     pub(crate) fn alloc(ctx: Arc<CudaContext>, size_bytes: usize) -> Result<Self, CudaError> {
+        Self::alloc_internal(ctx, size_bytes, false, |_| Ok(()))
+    }
+
+    /// Allocates `size_bytes` (`>= 1`) of NUMA-local, device-mapped (`UVA`) page-locked host
+    /// memory, resolves its permanent GPU `CUdeviceptr`, and populates its bytes in place via
+    /// `populate` (called exactly once with `1x` peak host RAM).
+    pub(crate) fn alloc_device_mapped_with<F>(
+        ctx: Arc<CudaContext>,
+        size_bytes: usize,
+        populate: F,
+    ) -> Result<Self, CudaError>
+    where
+        F: FnOnce(&mut [u8]) -> Result<(), CudaError>,
+    {
+        Self::alloc_internal(ctx, size_bytes, true, populate)
+    }
+
+    fn alloc_internal<F>(
+        ctx: Arc<CudaContext>,
+        size_bytes: usize,
+        device_mapped: bool,
+        populate: F,
+    ) -> Result<Self, CudaError>
+    where
+        F: FnOnce(&mut [u8]) -> Result<(), CudaError>,
+    {
         if size_bytes == 0 {
             return Err(CudaError::caller_api(
                 "PinnedHostBuffer::alloc",
@@ -1343,53 +1371,105 @@ impl PinnedHostBuffer {
         }
         ctx.bind_current()?;
 
-        if let (Some(node), Some(reg_fn), Some(_unreg_fn)) = (
+        let reg_flags = if device_mapped {
+            CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP
+        } else {
+            CU_MEMHOSTREGISTER_PORTABLE
+        };
+        let alloc_flags = if device_mapped {
+            CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP
+        } else {
+            CU_MEMHOSTALLOC_PORTABLE
+        };
+
+        let mut buf = if let (Some(node), Some(reg_fn), Some(_unreg_fn)) = (
             ctx.numa_node(),
             ctx.driver().cuMemHostRegister,
             ctx.driver().cuMemHostUnregister,
-        ) && let Some(buf) = try_alloc_numa_registered_mmap(&ctx, reg_fn, size_bytes, node)
+        ) && let Some(registered) =
+            try_alloc_numa_registered_mmap(&ctx, reg_fn, size_bytes, node, reg_flags)
         {
-            return Ok(buf);
+            registered
+        } else {
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            {
+                let _lifecycle = ctx.lock_context_lifecycle();
+                ctx.bind_current()?;
+                // SAFETY: `raw` is a valid stack out-pointer and `size_bytes >= 1`.
+                let rc =
+                    unsafe { (ctx.driver().cuMemHostAlloc)(&mut raw, size_bytes, alloc_flags) };
+                ctx.driver()
+                    .check(rc, &format!("cuMemHostAlloc({size_bytes})"))?;
+            }
+            if raw.is_null() {
+                return Err(CudaError::cuda_driver(
+                    "cuMemHostAlloc",
+                    "non-null pinned pointer",
+                    "NULL",
+                    "cuMemHostAlloc returned null pointer",
+                ));
+            }
+            // SAFETY: `raw` points to `size_bytes` exclusively owned writable host bytes returned
+            // by `cuMemHostAlloc`; zero-initializing here ensures `as_slice`/`as_mut_slice` never
+            // expose uninitialized bytes.
+            unsafe {
+                std::ptr::write_bytes(raw as *mut u8, 0, size_bytes);
+            }
+            Self {
+                ctx,
+                ptr: raw as *mut u8,
+                size_bytes,
+                device_ptr: None,
+                backing: PinnedBacking::CudaHostAlloc,
+            }
+        };
+
+        if device_mapped {
+            let dptr = {
+                let _lifecycle = buf.ctx.lock_context_lifecycle();
+                buf.ctx.bind_current()?;
+                let mut dptr: CUdeviceptr = 0;
+                // SAFETY: `buf.ptr` is a live host-pinned pointer registered/allocated with
+                // `DEVICEMAP` on `buf.ctx`, and `dptr` is a valid aligned out-pointer.
+                let rc = unsafe {
+                    (buf.ctx.driver().cuMemHostGetDevicePointer)(
+                        &mut dptr,
+                        buf.ptr as *mut c_void,
+                        0,
+                    )
+                };
+                buf.ctx.driver().check(rc, "cuMemHostGetDevicePointer_v2")?;
+                dptr
+            };
+            if dptr == 0 {
+                return Err(CudaError::cuda_driver(
+                    "cuMemHostGetDevicePointer_v2",
+                    "non-zero device pointer",
+                    "0",
+                    "cuMemHostGetDevicePointer_v2 returned null device pointer",
+                ));
+            }
+            buf.device_ptr = Some(dptr);
         }
 
-        let mut raw: *mut c_void = std::ptr::null_mut();
-        {
-            let _lifecycle = ctx.lock_context_lifecycle();
-            ctx.bind_current()?;
-            // SAFETY: `raw` is a valid stack out-pointer and `size_bytes >= 1`.
-            let rc = unsafe {
-                (ctx.driver().cuMemHostAlloc)(&mut raw, size_bytes, CU_MEMHOSTALLOC_PORTABLE)
-            };
-            ctx.driver()
-                .check(rc, &format!("cuMemHostAlloc({size_bytes})"))?;
-        }
-        if raw.is_null() {
-            return Err(CudaError::cuda_driver(
-                "cuMemHostAlloc",
-                "non-null pinned pointer",
-                "NULL",
-                "cuMemHostAlloc returned null pointer",
-            ));
-        }
-        // SAFETY: `raw` points to `size_bytes` exclusively owned writable host bytes returned by
-        // `cuMemHostAlloc`; zero-initializing here ensures `as_mut_slice` never exposes uninit bytes.
-        unsafe {
-            std::ptr::write_bytes(raw as *mut u8, 0, size_bytes);
-        }
-        Ok(Self {
-            ctx,
-            ptr: raw as *mut u8,
-            size_bytes,
-            backing: PinnedBacking::CudaHostAlloc,
-        })
+        populate(buf.as_mut_slice())?;
+        Ok(buf)
     }
 
     pub(super) fn context(&self) -> &Arc<CudaContext> {
         &self.ctx
     }
 
-    pub(super) fn as_ptr(&self) -> *const u8 {
-        self.ptr
+    /// Permanent GPU device virtual address when allocated via [`Self::alloc_device_mapped_with`].
+    pub(crate) fn device_ptr(&self) -> Option<u64> {
+        self.device_ptr
+    }
+
+    /// Shared byte slice view over the full initialized pinned buffer.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to `self.size_bytes` initialized pinned host bytes valid for
+        // the lifetime of `&self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.size_bytes) }
     }
 
     /// Mutable byte slice view over the full initialized pinned buffer.
@@ -1444,13 +1524,15 @@ fn try_alloc_numa_registered_mmap(
     reg_fn: unsafe extern "C" fn(*mut c_void, usize, libc::c_uint) -> CUresult,
     size_bytes: usize,
     numa_node: i32,
+    reg_flags: libc::c_uint,
 ) -> Option<PinnedHostBuffer> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query taking no pointers.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     let page_size = usize::try_from(page_size).ok().filter(|&p| p > 0)?;
     let map_len = size_bytes.checked_next_multiple_of(page_size)?;
 
-    // SAFETY: Anonymous private read-write mapping of `map_len` bytes, page-aligned.
+    // SAFETY: Anonymous private read-write mapping of `map_len` bytes, page-aligned and
+    // guaranteed zero-initialized by the OS kernel.
     let raw = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -1467,19 +1549,15 @@ fn try_alloc_numa_registered_mmap(
 
     bind_memory_numa_best_effort(raw, map_len, numa_node);
 
-    // SAFETY: `[raw, raw + map_len)` is an exclusively owned writable `mmap` region.
-    unsafe {
-        std::ptr::write_bytes(raw as *mut u8, 0, map_len);
-    }
-
     let rc = {
         let _lifecycle = ctx.lock_context_lifecycle();
         let _ = ctx.bind_current();
-        // SAFETY: `[raw, raw + map_len)` is page-aligned, faulted-in writable host memory on active `ctx`.
-        unsafe { reg_fn(raw, map_len, CU_MEMHOSTREGISTER_PORTABLE) }
+        // SAFETY: `[raw, raw + map_len)` is page-aligned anonymous writable host memory on active
+        // `ctx`; registration faults and pins the zeroed pages under the active `mbind` policy.
+        unsafe { reg_fn(raw, map_len, reg_flags) }
     };
     if rc != CUDA_SUCCESS {
-        // SAFETY: Registration failed; release the anonymous mapping cleanly.
+        // SAFETY: Registration failed; release the anonymous mapping cleanly before fallback.
         unsafe {
             let _ = libc::munmap(raw, map_len);
         }
@@ -1490,6 +1568,7 @@ fn try_alloc_numa_registered_mmap(
         ctx: Arc::clone(ctx),
         ptr: raw as *mut u8,
         size_bytes,
+        device_ptr: None,
         backing: PinnedBacking::RegisteredMmap { map_len },
     })
 }

@@ -33,11 +33,24 @@ impl StepBuilder {
         }
     }
 
-    /// Declares a dynamic runtime scalar dimension with upper bound `max` and returns its [`VarId`].
+    /// Declares a dynamic runtime scalar dimension in `1..=max` and returns its [`VarId`].
     pub fn var(&mut self, name: impl Into<String>, max: u64) -> VarId {
         let id = VarId(next_u32(self.graph.vars.len()));
         self.graph.vars.push(VarDecl {
             name: name.into(),
+            min: 1,
+            max,
+        });
+        id
+    }
+
+    /// Declares a dynamic runtime scalar dimension in `0..=max` (permitting `0` for optional
+    /// `when`-guarded subgraphs such as multimodal vision encoders) and returns its [`VarId`].
+    pub fn var_from_zero(&mut self, name: impl Into<String>, max: u64) -> VarId {
+        let id = VarId(next_u32(self.graph.vars.len()));
+        self.graph.vars.push(VarDecl {
+            name: name.into(),
+            min: 0,
             max,
         });
         id
@@ -120,6 +133,25 @@ impl StepBuilder {
             name,
             BufferKind::Weight {
                 origin: WeightOrigin::External,
+            },
+            dtype,
+            shape.into_iter().map(DimExpr::Const),
+            false,
+        )
+    }
+
+    /// Declares an externally loaded, device-mapped (`UVA`) pinned host-memory `Weight` buffer
+    /// with static shape (zero HBM footprint; readable via scalar kernel pointers only).
+    pub fn host_weight(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: impl IntoIterator<Item = u64>,
+    ) -> BufId {
+        self.push_buffer(
+            name,
+            BufferKind::Weight {
+                origin: WeightOrigin::HostMapped,
             },
             dtype,
             shape.into_iter().map(DimExpr::Const),

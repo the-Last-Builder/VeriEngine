@@ -176,6 +176,14 @@ impl<'a> VerifyCtx<'a> {
                     "var max upper bound must be positive",
                 ));
             }
+            if var.min > var.max {
+                self.errors.push(Diagnostic::verify(
+                    format!("vars.{}.min", var.name),
+                    format!("<= {}", var.max),
+                    var.min.to_string(),
+                    "var min lower bound exceeds max upper bound",
+                ));
+            }
         }
     }
 

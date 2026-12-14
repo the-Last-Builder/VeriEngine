@@ -19,8 +19,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use makos_contract::{
-    GraphRoleBindings, OutputRole, RequestId, ServingBindings, StageRoleRequirements,
-    state_specs_from_graph,
+    GraphRoleBindings, OutputRole, RequestId, SampledTokensLayout, ServingBindings,
+    StageRoleRequirements, state_specs_from_graph,
 };
 use makos_cuda::{
     BufferHandle, CacheSession, CudaContext, Engine, EngineConfig, PreparedGraphSwap,
@@ -32,8 +32,8 @@ use makos_pool::{
     Denied, Lease, MediaSpan, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, StreamId, TierKind,
 };
 use makos_step::{
-    Access, BufferDecl, BufferKind, CallArg, DType, Diagnostic, LaunchAction, ProgramKind,
-    StepGraph, VerifiedStepGraph, graph_ir, verify,
+    Access, BufferDecl, BufferKind, DType, Diagnostic, LaunchAction, ProgramKind, StepGraph,
+    VerifiedStepGraph, graph_ir, verify,
 };
 use makos_weights::SafetensorsDir;
 
@@ -48,9 +48,9 @@ use crate::controller::sample_process_rss_bytes;
 use crate::pd::{PdImportSyncParams, PdRankRuntime};
 use crate::runner::{
     DraftLogitsBinding, DraftTokensBinding, OutputBatchShape, bytes_to_f32_into,
-    discover_draft_bindings, extract_draft_logits_f32, extract_draft_tokens_u32,
-    extract_sampled_tokens_from_raw, extract_tail_logits_rows, map_pool_err,
-    validate_swap_capabilities,
+    discover_draft_bindings, discover_sampled_tokens_binding, extract_draft_logits_f32,
+    extract_draft_tokens_u32, extract_tail_logits_rows, extract_tail_sampled_tokens_u32,
+    map_pool_err, validate_swap_capabilities,
 };
 use crate::state_layout::StateRuntimeLayout;
 use crate::topology::distributed_key_context_from_graph;
@@ -135,7 +135,12 @@ fn run_worker_from_paths(ctrl_sock: &Path, lifeline_sock: Option<&Path>) -> i32 
 
 struct WorkerHotHandles {
     logits: Option<(BufferHandle, BufferDecl)>,
-    sampled: Option<(String, BufferHandle, BufferDecl, BTreeSet<String>)>,
+    sampled: Option<(
+        String,
+        BufferHandle,
+        BufferDecl,
+        BTreeMap<String, SampledTokensLayout>,
+    )>,
     draft_tokens: Option<DraftTokensBinding>,
     draft_logits: Option<DraftLogitsBinding>,
     programs: BTreeMap<String, ProgramHandle>,
@@ -1349,11 +1354,18 @@ impl WorkerState {
             .draft_tokens
             .as_ref()
             .and_then(|b| b.programs.get(program_name).copied());
+        let shape = OutputBatchShape {
+            seq_count,
+            actual_seq_count,
+            total_tokens,
+            query_lens,
+        };
+        let has_spec_drafts = tail_counts.iter().any(|&c| c > 1);
 
         if read_sampled_tokens
-            && draft_layout.is_none()
             && let Some((ref name, handle, ref decl, ref progs)) = self.hot.sampled
-            && progs.contains(program_name)
+            && let Some(&s_layout) = progs.get(program_name)
+            && (s_layout == SampledTokensLayout::PerToken || !has_spec_drafts)
         {
             let active_bytes = match eval_worker_buf_bytes(
                 decl,
@@ -1371,24 +1383,32 @@ impl WorkerState {
             {
                 return WorkerAck::Fatal(err.into());
             }
-            let toks = match extract_sampled_tokens_from_raw(
+            let toks = match extract_tail_sampled_tokens_u32(
                 name,
+                s_layout,
                 &self.hot.sampled_raw,
-                seq_count,
-                total_tokens,
-                query_lens,
+                shape,
+                tail_counts,
             ) {
-                Ok(mut v) => {
-                    v.truncate(actual_seq_count);
-                    v
-                }
+                Ok(v) => v,
+                Err(diag) => return WorkerAck::Fatal(diag.into()),
+            };
+            let drafts = match self.read_worker_draft_outputs(
+                program_name,
+                draft_layout,
+                vars,
+                shape,
+                tail_counts,
+                false,
+            ) {
+                Ok(out) => out,
                 Err(diag) => return WorkerAck::Fatal(diag.into()),
             };
             return WorkerAck::StepDone {
                 step_us,
                 logits_f32: None,
                 sampled_tokens: Some(toks),
-                draft_tokens_out: None,
+                draft_tokens_out: drafts.tokens,
                 draft_logits_out: None,
             };
         }
@@ -1427,12 +1447,6 @@ impl WorkerState {
         ) {
             return WorkerAck::Fatal(diag.into());
         }
-        let shape = OutputBatchShape {
-            seq_count,
-            actual_seq_count,
-            total_tokens,
-            query_lens,
-        };
         let rows = match extract_tail_logits_rows(
             &self.hot.logits_f32,
             self.vocab_size,
@@ -1735,9 +1749,15 @@ fn connect_graph_bootstraps(
         if world_size <= 1 {
             continue;
         }
+        let sub = ranks.subgroup_id(&g_decl.name);
+        let socket_group_name = if sub == 0 {
+            g_decl.name.clone()
+        } else {
+            format!("{}__sub{sub}", g_decl.name)
+        };
         let boot = UnixGroupBootstrap::bind_or_connect(
             socket_dir,
-            &g_decl.name,
+            &socket_group_name,
             local_rank,
             world_size,
             timeout,
@@ -1778,40 +1798,10 @@ fn build_worker_hot_handles(
     };
 
     let sampled = if is_logits_rank {
-        projected
-            .outputs
-            .get(&OutputRole::SampledTokens)
-            .and_then(|name| {
-                let bid = graph.buf_id(name)?;
-                let decl = graph.buf(bid)?;
-                if !matches!(decl.kind, BufferKind::Io(Access::Out | Access::InOut))
-                    || !matches!(decl.dtype, DType::U32 | DType::I32)
-                {
-                    return None;
-                }
-                let mut writers = BTreeSet::new();
-                for prog in &graph.programs {
-                    if !matches!(prog.kind, ProgramKind::Step { .. }) {
-                        continue;
-                    }
-                    let writes = prog.calls.iter().any(|c| {
-                        graph.op(c.op).is_some_and(|op| {
-                            op.params.iter().zip(&c.args).any(|(p, a)| {
-                                p.access.is_write()
-                                    && matches!(a, CallArg::Buffer { buf, .. } if *buf == bid)
-                            })
-                        })
-                    });
-                    if writes {
-                        writers.insert(prog.name.clone());
-                    }
-                }
-                if writers.is_empty() {
-                    return None;
-                }
-                let handle = engine.buffer_handle(name).ok()?;
-                Some((name.clone(), handle, decl.clone(), writers))
-            })
+        discover_sampled_tokens_binding(graph, serving).and_then(|(name, decl, programs)| {
+            let handle = engine.buffer_handle(&name).ok()?;
+            Some((name, handle, decl, programs))
+        })
     } else {
         None
     };

@@ -179,8 +179,11 @@ pub mod step {
     impl StepBuilder {
         /// Creates an empty [`StepBuilder`].
         pub fn new() -> Self;
-        /// Declares a dynamic runtime scalar dimension with upper bound `max` and returns its [`VarId`].
+        /// Declares a dynamic runtime scalar dimension in `1..=max` and returns its [`VarId`].
         pub fn var(&mut self, name: impl Into<String>, max: u64) -> VarId;
+        /// Declares a dynamic runtime scalar dimension in `0..=max` (permitting `0` for optional
+        /// `when`-guarded subgraphs such as multimodal vision encoders) and returns its [`VarId`].
+        pub fn var_from_zero(&mut self, name: impl Into<String>, max: u64) -> VarId;
         /// Declares an SPMD topology rank group and returns its [`GroupId`].
         pub fn group(&mut self, name: impl Into<String>, size: u32) -> GroupId;
         /// Marks a previously declared GPU buffer as exported (`export = true`) for peer access.
@@ -193,6 +196,9 @@ pub mod step {
         pub fn inout(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = impl Into<DimExpr>>) -> BufId;
         /// Declares an externally loaded resident `Weight` buffer with static shape.
         pub fn weight(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = u64>) -> BufId;
+        /// Declares an externally loaded, device-mapped (`UVA`) pinned host-memory `Weight` buffer
+        /// with static shape (zero HBM footprint; readable via scalar kernel pointers only).
+        pub fn host_weight(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = u64>) -> BufId;
         /// Declares a GPU-derived resident `Weight` buffer initialized by a `ProgramKind::Init` program.
         pub fn weight_derived(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = u64>) -> BufId;
         /// Declares a load-time temporary `Staging` checkpoint buffer (readable only in `Init`).
@@ -630,7 +636,8 @@ pub mod step {
 pub mod weights {
     // --- Contracts & Entrypoints ---
 
-    /// Per-rank group assignment for SPMD weight sharding (`WeightBind::Shard` and `WeightBind::ByGroup`).
+    /// Per-rank group assignment for SPMD weight sharding (`WeightBind::Shard` and `WeightBind::ByGroup`)
+    /// and orthogonal multi-dimensional topology meshes (e.g. `TP × EP`).
     // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct RankAssignment { /* opaque */ }
     impl RankAssignment {
@@ -638,8 +645,14 @@ pub mod weights {
         pub fn single_gpu() -> Self;
         /// Returns the explicit `(rank, world_size)` map for all assigned topology groups.
         pub fn groups(&self) -> &BTreeMap<String, (u32, u32)>;
-        /// Assigns `(rank, world_size)` for topology `group`.
+        /// Assigns `(rank, world_size)` for topology `group` within default subgroup `0`, clearing any
+        /// previous non-zero subgroup identifier for `group`.
         pub fn with_group(self, group: impl Into<String>, rank: u32, world_size: u32) -> Result<Self, Diagnostic>;
+        /// Assigns `(rank, world_size)` for topology `group` within orthogonal communicator
+        /// `subgroup_id` (for 2D/ND meshes such as `TP × EP`).
+        pub fn with_subgroup(self, group: impl Into<String>, rank: u32, world_size: u32, subgroup_id: u32) -> Result<Self, Diagnostic>;
+        /// Returns the orthogonal subgroup identifier for `group` (defaults to `0`).
+        pub fn subgroup_id(&self, group: &str) -> u32;
         /// Resolves `(rank, world_size)` for `group`.
         pub fn resolve(&self, group: &str) -> Result<(u32, u32), Diagnostic>;
         /// Validates this rank assignment against a [`StepGraph`]'s declared topology groups.
@@ -659,9 +672,9 @@ pub mod weights {
         pub fn bind(self, buffer_name: impl Into<String>, bind: WeightBind) -> Self;
         /// Looks up the [`WeightBind`] for `buffer_name`.
         pub fn get(&self, buffer_name: &str) -> Option<&WeightBind>;
-        /// Statically validates that `self` covers every `Weight { origin: External }` and `Staging`
-        /// buffer in `verified`, rejects bindings on non-checkpoint buffers, and validates every
-        /// recursive `WeightBind` node against the graph's declared topology groups.
+        /// Statically validates that `self` covers every `Weight { origin: External | HostMapped }` and
+        /// `Staging` buffer in `verified`, rejects bindings on non-checkpoint buffers, and validates
+        /// every recursive `WeightBind` node against the graph's declared topology groups.
         pub fn validate_against_graph(&self, verified: &VerifiedStepGraph) -> Result<(), VerifyErrors>;
     }
 

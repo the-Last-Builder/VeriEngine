@@ -988,9 +988,9 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         );
 
         let allow_sampled_tokens = self.side.supports_in_graph_sampled_tokens()
-            && items.iter().all(|item| {
-                item.draft_tokens.is_empty() && (!item.produces_output || item.sampling.is_greedy())
-            });
+            && items
+                .iter()
+                .all(|item| !item.produces_output || item.sampling.is_greedy());
         let read_draft_logits = items
             .iter()
             .any(|item| item.produces_output && !item.sampling.is_greedy());

@@ -834,21 +834,29 @@ pub fn max_dim_bound_with_groups(
     )
 }
 
-/// Evaluates the exact static lower bound of `expr` using `1` for every declared runtime variable
-/// and `0` for every declared [`DimExpr::Rank`].
-pub(crate) fn min_dim_bound(
+/// Evaluates the exact static lower bound of `expr` using each declared runtime variable's
+/// `min` bound (optionally raised by `var_min_overrides`, e.g. from a `WhenRange` guard) and
+/// `0` for every declared [`DimExpr::Rank`].
+pub(crate) fn min_dim_bound_with_overrides(
     expr: &DimExpr,
     vars: &[VarDecl],
     groups: &[GroupDecl],
+    var_min_overrides: &[(VarId, u64)],
 ) -> Result<u64, DimExprError> {
     eval_dim_with(
         expr,
         &|id| {
-            if id.index() < vars.len() {
-                Ok(1)
-            } else {
-                Err(DimExprError::UnboundVar { id })
-            }
+            vars.get(id.index())
+                .map(|v| {
+                    let mut lo = v.min;
+                    for &(oid, omin) in var_min_overrides {
+                        if oid == id {
+                            lo = lo.max(omin);
+                        }
+                    }
+                    lo
+                })
+                .ok_or(DimExprError::UnboundVar { id })
         },
         &|idx| {
             Err(DimExprError::IllegalScope {
@@ -863,6 +871,16 @@ pub(crate) fn min_dim_bound(
                 .ok_or(DimExprError::UnboundGroup { id })
         },
     )
+}
+
+/// Evaluates the exact static lower bound of `expr` using each declared runtime variable's `min`
+/// bound and `0` for every declared [`DimExpr::Rank`].
+pub(crate) fn min_dim_bound(
+    expr: &DimExpr,
+    vars: &[VarDecl],
+    groups: &[GroupDecl],
+) -> Result<u64, DimExprError> {
+    min_dim_bound_with_overrides(expr, vars, groups, &[])
 }
 
 impl From<u64> for DimExpr {
@@ -943,10 +961,16 @@ impl std::ops::Add<u64> for ParamIdx {
 // Graph Resources: Vars, Topology Groups, Buffers, States, Modules
 // ============================================================================
 
-/// Caller-supplied runtime scalar dimension with static upper bound `max >= 1`.
+const fn default_var_min() -> u64 {
+    1
+}
+
+/// Caller-supplied runtime scalar dimension with static bounds `min <= val <= max` (`max >= 1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VarDecl {
     pub name: String,
+    #[serde(default = "default_var_min")]
+    pub min: u64,
     pub max: u64,
 }
 
@@ -982,8 +1006,11 @@ impl Access {
 /// Initialization origin of a resident `BufferKind::Weight` buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum WeightOrigin {
-    /// Loaded from an external checkpoint binding before `Init`/`Step`.
+    /// Loaded into GPU device memory from an external checkpoint binding before `Init`/`Step`.
     External,
+    /// Loaded into NUMA-bound, device-mapped (`UVA`) pinned host memory from an external
+    /// checkpoint binding before `Init`/`Step` (zero HBM footprint; readable by GPU gather kernels).
+    HostMapped,
     /// Produced on GPU by a `ProgramKind::Init` program.
     Derived,
 }

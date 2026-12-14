@@ -190,3 +190,85 @@ fn projects_static_draft_layout_per_token_and_per_seq_and_rejects_mismatched_dra
             .any(|d| d.message.contains("DraftTokens"))
     );
 }
+
+#[test]
+fn batch_role_rejects_var_from_zero_and_sampled_tokens_layout_resolves() {
+    let mut g = StepBuilder::new();
+    let v_zero = g.var_from_zero("zero_toks", 16);
+    let v_tok = g.var("tokens", 16);
+    let v_seq = g.var("seqs", 4);
+    let tok_in = g.input("tok_in", DType::U32, [v_tok]);
+    let seq_lens = g.input("seq_lens", DType::U32, [v_seq]);
+    let logits = g.output("logits", DType::F32, [DimExpr::var(v_tok), 8.into()]);
+    let sampled_tok = g.output("sampled_tok", DType::U32, [v_tok]);
+    let sampled_seq = g.output("sampled_seq", DType::U32, [v_seq]);
+    let m0 = g.module("m", "0".repeat(64), "m.cubin", ModuleKind::Cubin, "sm_120");
+    let op_vis = g.op("vis", |op| {
+        let nv = op.dim("nv");
+        let p = op.buf("p", DType::U32, Access::In);
+        op.kernel_1d(m0, "kv", nv, 32, vec![KernelArg::param(p)])
+            .when(nv, 1, 16);
+    });
+    let op_fwd = g.op("fwd", |op| {
+        let p_in = op.buf("in", DType::U32, Access::In);
+        let p_sl = op.buf("sl", DType::U32, Access::In);
+        let p_l = op.buf("l", DType::F32, Access::Out);
+        let p_st = op.buf("st", DType::U32, Access::Out);
+        let p_ss = op.buf("ss", DType::U32, Access::Out);
+        let nt = op.dim("nt");
+        op.kernel_1d(
+            m0,
+            "kf",
+            nt,
+            32,
+            vec![
+                KernelArg::param(p_in),
+                KernelArg::param(p_sl),
+                KernelArg::param(p_l),
+                KernelArg::param(p_st),
+                KernelArg::param(p_ss),
+            ],
+        );
+    });
+    g.step_program("step", true, |p| {
+        p.call(op_vis, |c| {
+            c.dim(v_zero).buf(tok_in);
+        });
+        p.call(op_fwd, |c| {
+            c.buf(tok_in)
+                .buf(seq_lens)
+                .buf(logits)
+                .buf(sampled_tok)
+                .buf(sampled_seq)
+                .dim(v_tok);
+        });
+    });
+    let verified = g.verify().unwrap();
+    let ir = graph_ir(verified.graph());
+
+    // BatchRole referencing `var_from_zero` must be rejected.
+    let bad_serving = ServingBindings::new()
+        .input(InputRole::TokenIds, "tok_in")
+        .output(OutputRole::Logits, "logits")
+        .program_batch("step", BatchRole::tokens_and_seqs("zero_toks", "seqs"));
+    let errs = GraphRoleBindings::project(&verified, &bad_serving, 64, None).unwrap_err();
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.message.contains("must not allow zero-valued steps"))
+    );
+
+    let role = BatchRole::tokens_and_seqs("tokens", "seqs");
+    let tok_decl = ir.buf(ir.buf_id("sampled_tok").unwrap()).unwrap();
+    let seq_decl = ir.buf(ir.buf_id("sampled_seq").unwrap()).unwrap();
+    let bad_decl = ir.buf(ir.buf_id("logits").unwrap()).unwrap();
+    assert_eq!(
+        resolve_sampled_tokens_layout(ir, tok_decl, &role).unwrap(),
+        SampledTokensLayout::PerToken
+    );
+    assert_eq!(
+        resolve_sampled_tokens_layout(ir, seq_decl, &role).unwrap(),
+        SampledTokensLayout::PerSeq
+    );
+    assert!(resolve_sampled_tokens_layout(ir, bad_decl, &role).is_err());
+}

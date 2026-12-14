@@ -1,13 +1,14 @@
 //! Static verification for `ProgramDecl` calls, phase access rules, multi-lane data-race
 //! detection (via shared `ScheduleAnalysis`), and call-site substituted bounds checking.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, CollectiveOp, DType, Diagnostic,
     DimExpr, GroupDecl, KernelArg, LaunchAction, OpDecl, OpResource, ParamKind, ProgramDecl,
     ProgramId, ProgramKind, ResourceSlice, StateId, TensorMapDecl, VarDecl, WeightOrigin,
-    max_dim_bound_with_groups, min_dim_bound, substitute_dim_params,
+    WhenRange, max_dim_bound_with_groups, min_dim_bound, min_dim_bound_with_overrides,
+    substitute_dim_params,
 };
 use crate::schedule::ScheduleAnalysis;
 
@@ -40,12 +41,24 @@ struct ExactByteInterval {
     max_end: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorkspaceInitState {
+    Unconditional,
+    WhenPositive(DimExpr),
+}
+
+struct CallInitContext<'a> {
+    read_guard: Option<&'a DimExpr>,
+    write_state: Option<WorkspaceInitState>,
+}
+
 #[derive(Clone, Copy)]
 struct CallBoundsCtx<'a> {
     op: &'a OpDecl,
     dim_bindings: &'a [Option<&'a DimExpr>],
     param_buf_info: &'a [Option<ParamBufBinding>],
     local_max_bytes: &'a [Option<u64>],
+    when: Option<WhenRange>,
 }
 
 struct KernelResourceUse {
@@ -106,7 +119,7 @@ impl<'a> VerifyCtx<'a> {
         }
 
         let schedule = ScheduleAnalysis::build(&p_subj, &prog.calls, &mut self.errors.diagnostics);
-        let mut written_workspaces: BTreeSet<BufId> = BTreeSet::new();
+        let mut written_workspaces: BTreeMap<BufId, WorkspaceInitState> = BTreeMap::new();
         let mut call_accesses: Vec<CallAccessSummary> = Vec::with_capacity(prog.calls.len());
 
         for (call_idx, call) in prog.calls.iter().enumerate() {
@@ -163,8 +176,14 @@ impl<'a> VerifyCtx<'a> {
                 continue;
             }
 
-            // Collect per-parameter dim bindings and buffer/resource metadata for call-site checks.
+            // Pre-populate dim bindings so workspace flow-sensitivity sees all call-site DimExprs.
             let mut dim_bindings: Vec<Option<&DimExpr>> = vec![None; op_decl.params.len()];
+            for (p_idx, (param, arg)) in op_decl.params.iter().zip(call.args.iter()).enumerate() {
+                if let (ParamKind::Dim, CallArg::Dim(expr)) = (param.kind, arg) {
+                    dim_bindings[p_idx] = Some(expr);
+                }
+            }
+            let call_init = self.compute_call_init_context(op_decl, &dim_bindings);
             let mut param_buf_info: Vec<Option<ParamBufBinding>> = vec![None; op_decl.params.len()];
             let mut param_resources: Vec<Option<(ResourceKey, String)>> =
                 vec![None; op_decl.params.len()];
@@ -202,6 +221,7 @@ impl<'a> VerifyCtx<'a> {
                     param.kind,
                     param.access,
                     arg,
+                    &call_init,
                     &mut written_workspaces,
                     &mut summary,
                     &mut dim_bindings[p_idx],
@@ -279,7 +299,8 @@ impl<'a> VerifyCtx<'a> {
         expected_kind: ParamKind,
         access: Access,
         arg: &'b CallArg,
-        written_workspaces: &mut BTreeSet<BufId>,
+        call_init: &CallInitContext<'_>,
+        written_workspaces: &mut BTreeMap<BufId, WorkspaceInitState>,
         summary: &mut CallAccessSummary,
         out_dim: &mut Option<&'b DimExpr>,
         out_buf_info: &mut Option<ParamBufBinding>,
@@ -343,6 +364,7 @@ impl<'a> VerifyCtx<'a> {
                     *buf,
                     buf_decl,
                     access,
+                    call_init,
                     written_workspaces,
                 );
                 let label = format!("buffer `{}`", buf_decl.name);
@@ -433,7 +455,8 @@ impl<'a> VerifyCtx<'a> {
         buf_id: BufId,
         buf: &BufferDecl,
         access: Access,
-        written_workspaces: &mut BTreeSet<BufId>,
+        call_init: &CallInitContext<'_>,
+        written_workspaces: &mut BTreeMap<BufId, WorkspaceInitState>,
     ) {
         match prog_kind {
             ProgramKind::Init => match buf.kind {
@@ -449,12 +472,12 @@ impl<'a> VerifyCtx<'a> {
                 }
                 BufferKind::Weight { origin } => {
                     if access.is_write() {
-                        if origin == WeightOrigin::External {
+                        if origin != WeightOrigin::Derived {
                             self.errors.push(Diagnostic::verify(
                                 subject,
-                                "read-only access on External Weight buffer",
+                                "read-only access on externally loaded Weight buffer",
                                 format!("{access:?}"),
-                                "External Weight buffer cannot be overwritten in Init",
+                                "External and HostMapped Weight buffers cannot be overwritten in Init",
                             ));
                         } else {
                             self.init_written_weights.insert(buf_id);
@@ -502,12 +525,15 @@ impl<'a> VerifyCtx<'a> {
                             target,
                             target_buf,
                             access,
+                            call_init,
                             written_workspaces,
                         );
                     }
                 }
                 BufferKind::Workspace => {
-                    if access.is_read() && !written_workspaces.contains(&buf_id) {
+                    if access.is_read()
+                        && !workspace_is_readable(written_workspaces.get(&buf_id), call_init)
+                    {
                         self.errors.push(Diagnostic::verify(
                             subject,
                             "Workspace written before read",
@@ -516,7 +542,7 @@ impl<'a> VerifyCtx<'a> {
                         ));
                     }
                     if access.is_write() {
-                        written_workspaces.insert(buf_id);
+                        record_workspace_write(written_workspaces, buf_id, call_init);
                     }
                 }
                 BufferKind::Io(_) => {
@@ -540,18 +566,35 @@ impl<'a> VerifyCtx<'a> {
                     }
                 }
                 BufferKind::Io(Access::Out) => {
-                    if access.is_read() && !written_workspaces.contains(&buf_id) {
+                    if access.is_read()
+                        && !matches!(
+                            written_workspaces.get(&buf_id),
+                            Some(WorkspaceInitState::Unconditional)
+                        )
+                    {
                         self.errors.push(Diagnostic::verify(
                             subject,
-                            "write-only (or written-before-read) access on Io(Out) buffer",
+                            "write-only (or unconditionally written-before-read) access on Io(Out) buffer",
                             format!("{access:?}"),
                             "cannot read unwritten Io(Out) buffer in Step",
                         ));
                     }
                     if access.is_write() {
-                        written_workspaces.insert(buf_id);
-                        self.step_written_buffers.insert(buf_id);
-                        self.per_step_has_observable_write.insert(pid, true);
+                        if matches!(
+                            call_init.write_state,
+                            Some(WorkspaceInitState::Unconditional)
+                        ) {
+                            written_workspaces.insert(buf_id, WorkspaceInitState::Unconditional);
+                            self.step_written_buffers.insert(buf_id);
+                            self.per_step_has_observable_write.insert(pid, true);
+                        } else {
+                            self.errors.push(Diagnostic::verify(
+                                subject,
+                                "unconditional write to Io(Out) buffer",
+                                format!("conditional write to `{}`", buf.name),
+                                "Io(Out) buffer cannot be written solely inside a zero-skippable `when` op",
+                            ));
+                        }
                     }
                 }
                 BufferKind::Io(Access::InOut) => {
@@ -579,16 +622,18 @@ impl<'a> VerifyCtx<'a> {
                     ));
                 }
                 BufferKind::Workspace => {
-                    if access.is_read() && !written_workspaces.contains(&buf_id) {
+                    if access.is_read()
+                        && !workspace_is_readable(written_workspaces.get(&buf_id), call_init)
+                    {
                         self.errors.push(Diagnostic::verify(
                             subject,
-                            "Workspace written before read",
+                            "Workspace written before read (under matching or unconditional guard)",
                             format!("read of unwritten `{}`", buf.name),
-                            "Workspace buffer read before any write in Step program",
+                            "Workspace buffer read before matching write in Step program",
                         ));
                     }
                     if access.is_write() {
-                        written_workspaces.insert(buf_id);
+                        record_workspace_write(written_workspaces, buf_id, call_init);
                     }
                 }
                 BufferKind::Carry => {
@@ -633,6 +678,7 @@ impl<'a> VerifyCtx<'a> {
                             target,
                             target_buf,
                             access,
+                            call_init,
                             written_workspaces,
                         );
                     }
@@ -730,16 +776,16 @@ impl<'a> VerifyCtx<'a> {
             }
         }
 
-        let bounds_ctx = CallBoundsCtx {
-            op,
-            dim_bindings,
-            param_buf_info,
-            local_max_bytes: &local_max_bytes,
-        };
-
         // Check each launch action's substituted grid, scalar bounds, offsets, GEMM, TMA, and comms.
         for (l_idx, spec) in op.launches.iter().enumerate() {
             let l_subj = format!("{c_subj}.launches[{l_idx}]");
+            let bounds_ctx = CallBoundsCtx {
+                op,
+                dim_bindings,
+                param_buf_info,
+                local_max_bytes: &local_max_bytes,
+                when: spec.when,
+            };
             match &spec.action {
                 LaunchAction::Kernel { .. } => {
                     self.check_kernel_launch_bounds(
@@ -818,7 +864,7 @@ impl<'a> VerifyCtx<'a> {
                         "grid dimension upper bound exceeds CUDA hardware limit",
                     ));
                 }
-                if let Ok(min_g) = min_dim_bound(&sub, &self.graph.vars, &self.graph.groups)
+                if let Ok(min_g) = self.eval_launch_min_bound(g_expr, bounds_ctx)
                     && min_g == 0
                 {
                     self.errors.push(Diagnostic::verify(
@@ -876,6 +922,25 @@ impl<'a> VerifyCtx<'a> {
         else {
             return;
         };
+        self.reject_host_mapped_resource(&format!("{l_subj}.a"), a.resource, "Gemm", bounds_ctx);
+        self.reject_host_mapped_resource(&format!("{l_subj}.b"), b.resource, "Gemm", bounds_ctx);
+        self.reject_host_mapped_resource(&format!("{l_subj}.d"), d.resource, "Gemm", bounds_ctx);
+        if let Some(sl) = scale_a.as_ref() {
+            self.reject_host_mapped_resource(
+                &format!("{l_subj}.scale_a"),
+                sl.resource,
+                "Gemm",
+                bounds_ctx,
+            );
+        }
+        if let Some(sl) = scale_b.as_ref() {
+            self.reject_host_mapped_resource(
+                &format!("{l_subj}.scale_b"),
+                sl.resource,
+                "Gemm",
+                bounds_ctx,
+            );
+        }
         let eval_max = |expr: &DimExpr| {
             substitute_dim_params(expr, bounds_ctx.dim_bindings)
                 .ok()
@@ -915,6 +980,18 @@ impl<'a> VerifyCtx<'a> {
                     "FP8 GEMM N * sizeof(D) divisible by 16 bytes",
                     format!("n={nv} ({row_bytes} bytes)"),
                     "FP8 cuBLASLt GEMM requires 16-byte aligned output row stride at call site",
+                ));
+            }
+        }
+        for (dim_label, dim_expr) in [("m", m), ("n", n), ("k", k)] {
+            if let Ok(min_d) = self.eval_launch_min_bound(dim_expr, bounds_ctx)
+                && min_d == 0
+            {
+                self.errors.push(Diagnostic::verify(
+                    format!("{l_subj}.{dim_label}"),
+                    ">= 1",
+                    "0",
+                    "GEMM dimension lower bound can evaluate to 0",
                 ));
             }
         }
@@ -1030,10 +1107,32 @@ impl<'a> VerifyCtx<'a> {
         else {
             return;
         };
+        self.reject_host_mapped_resource(
+            &format!("{l_subj}.src"),
+            src.resource,
+            "Collective",
+            bounds_ctx,
+        );
+        self.reject_host_mapped_resource(
+            &format!("{l_subj}.dst"),
+            dst.resource,
+            "Collective",
+            bounds_ctx,
+        );
         let group_size = self
             .graph
             .group(*group)
             .map_or(1u64, |g| u64::from(g.size.max(1)));
+        if let Ok(min_c) = self.eval_launch_min_bound(count, bounds_ctx)
+            && min_c == 0
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{l_subj}.count"),
+                ">= 1",
+                "0",
+                "collective element count lower bound can evaluate to 0",
+            ));
+        }
         let c_max = substitute_dim_params(count, bounds_ctx.dim_bindings)
             .ok()
             .and_then(|sub| {
@@ -1105,6 +1204,17 @@ impl<'a> VerifyCtx<'a> {
         bounds_ctx: CallBoundsCtx<'_>,
         param_touches: &mut [ParamTouchSummary],
     ) {
+        self.reject_host_mapped_resource(subject, slice.resource, "Send/Recv", bounds_ctx);
+        if let Ok(min_c) = self.eval_launch_min_bound(count, bounds_ctx)
+            && min_c == 0
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.count"),
+                ">= 1",
+                "0",
+                "P2P Send/Recv element count lower bound can evaluate to 0",
+            ));
+        }
         let c_max = substitute_dim_params(count, bounds_ctx.dim_bindings)
             .ok()
             .and_then(|sub| {
@@ -1271,6 +1381,7 @@ impl<'a> VerifyCtx<'a> {
                 }
             }
             KernelArg::TensorMap(tm) => {
+                self.reject_host_mapped_resource(&subject, tm.base, "TensorMap", bounds);
                 let max_fp = self.check_call_tensormap_bounds(&subject, tm, bounds);
                 let is_state = matches!(
                     tm.base,
@@ -1381,7 +1492,7 @@ impl<'a> VerifyCtx<'a> {
                 bounds_ok = false;
                 continue;
             };
-            if let Ok(min_d) = min_dim_bound(&sub, &self.graph.vars, &self.graph.groups)
+            if let Ok(min_d) = self.eval_launch_min_bound(d_expr, bounds)
                 && min_d == 0
             {
                 bounds_ok = false;
@@ -1416,7 +1527,7 @@ impl<'a> VerifyCtx<'a> {
                 bounds_ok = false;
                 continue;
             };
-            if let Ok(min_s) = min_dim_bound(&sub, &self.graph.vars, &self.graph.groups)
+            if let Ok(min_s) = self.eval_launch_min_bound(st_expr, bounds)
                 && min_s == 0
             {
                 bounds_ok = false;
@@ -1490,6 +1601,182 @@ impl<'a> VerifyCtx<'a> {
             }
         }
         Some(footprint)
+    }
+
+    fn reject_host_mapped_resource(
+        &mut self,
+        subject: &str,
+        resource: OpResource,
+        context: &str,
+        bounds: CallBoundsCtx<'_>,
+    ) {
+        if let OpResource::Param(p_idx) = resource
+            && let Some(Some(binding)) = bounds.param_buf_info.get(p_idx.index())
+            && let Some(buf) = self.graph.buf(binding.buf)
+            && matches!(
+                buf.kind,
+                BufferKind::Weight {
+                    origin: WeightOrigin::HostMapped
+                }
+            )
+        {
+            self.errors.push(Diagnostic::verify(
+                subject,
+                format!("device-resident buffer for {context}"),
+                format!("HostMapped weight `{}`", buf.name),
+                format!(
+                    "HostMapped weight buffer `{}` cannot be passed to {context}; use scalar kernel pointer arguments instead",
+                    buf.name
+                ),
+            ));
+        }
+    }
+
+    fn compute_call_init_context<'b>(
+        &self,
+        op: &OpDecl,
+        dim_bindings: &[Option<&'b DimExpr>],
+    ) -> CallInitContext<'b> {
+        if op.launches.is_empty() {
+            return CallInitContext {
+                read_guard: None,
+                write_state: None,
+            };
+        }
+        if op.launches.iter().any(|spec| spec.when.is_none()) {
+            return CallInitContext {
+                read_guard: None,
+                write_state: Some(WorkspaceInitState::Unconditional),
+            };
+        }
+        let mut common_expr: Option<&'b DimExpr> = None;
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(op.launches.len());
+        for spec in &op.launches {
+            let Some(w) = spec.when else {
+                return CallInitContext {
+                    read_guard: None,
+                    write_state: Some(WorkspaceInitState::Unconditional),
+                };
+            };
+            if w.min == 0 || w.min > w.max {
+                return CallInitContext {
+                    read_guard: None,
+                    write_state: None,
+                };
+            }
+            let Some(bound) = dim_bindings.get(w.param.index()).copied().flatten() else {
+                return CallInitContext {
+                    read_guard: None,
+                    write_state: None,
+                };
+            };
+            match common_expr {
+                None => common_expr = Some(bound),
+                Some(prev) if prev != bound => {
+                    return CallInitContext {
+                        read_guard: None,
+                        write_state: None,
+                    };
+                }
+                Some(_) => {}
+            }
+            ranges.push((w.min, w.max));
+        }
+        let Some(bound_expr) = common_expr else {
+            return CallInitContext {
+                read_guard: None,
+                write_state: None,
+            };
+        };
+        ranges.sort_unstable();
+        ranges.dedup();
+        let mut covered_up_to = 0u64;
+        let mut contiguous = true;
+        for (lo, hi) in ranges {
+            if lo > covered_up_to + 1 {
+                contiguous = false;
+                break;
+            }
+            covered_up_to = covered_up_to.max(hi);
+        }
+        let write_state = if contiguous
+            && let Ok(p_max) =
+                max_dim_bound_with_groups(bound_expr, &self.graph.vars, &self.graph.groups)
+            && covered_up_to >= p_max
+            && let Ok(p_min) = min_dim_bound(bound_expr, &self.graph.vars, &self.graph.groups)
+        {
+            if p_min >= 1 {
+                Some(WorkspaceInitState::Unconditional)
+            } else {
+                Some(WorkspaceInitState::WhenPositive(bound_expr.clone()))
+            }
+        } else {
+            None
+        };
+        CallInitContext {
+            read_guard: Some(bound_expr),
+            write_state,
+        }
+    }
+
+    fn eval_launch_min_bound(
+        &self,
+        expr: &DimExpr,
+        bounds: CallBoundsCtx<'_>,
+    ) -> Result<u64, crate::ir::DimExprError> {
+        let when_min_const;
+        let mut min_bindings;
+        let bindings_slice: &[Option<&DimExpr>] = if let Some(w) = bounds.when {
+            when_min_const = DimExpr::Const(w.min);
+            min_bindings = bounds.dim_bindings.to_vec();
+            if let Some(slot) = min_bindings.get_mut(w.param.index()) {
+                *slot = Some(&when_min_const);
+            }
+            &min_bindings
+        } else {
+            bounds.dim_bindings
+        };
+        let sub = substitute_dim_params(expr, bindings_slice)?;
+        let var_override = bounds.when.and_then(|w| {
+            match bounds.dim_bindings.get(w.param.index()).copied().flatten() {
+                Some(DimExpr::Var(v)) => Some((*v, w.min)),
+                _ => None,
+            }
+        });
+        if let Some(ov) = var_override {
+            min_dim_bound_with_overrides(&sub, &self.graph.vars, &self.graph.groups, &[ov])
+        } else {
+            min_dim_bound(&sub, &self.graph.vars, &self.graph.groups)
+        }
+    }
+}
+
+fn workspace_is_readable(
+    state: Option<&WorkspaceInitState>,
+    call_init: &CallInitContext<'_>,
+) -> bool {
+    match state {
+        Some(WorkspaceInitState::Unconditional) => true,
+        Some(WorkspaceInitState::WhenPositive(prev)) => call_init.read_guard == Some(prev),
+        None => false,
+    }
+}
+
+fn record_workspace_write(
+    written: &mut BTreeMap<BufId, WorkspaceInitState>,
+    buf_id: BufId,
+    call_init: &CallInitContext<'_>,
+) {
+    match &call_init.write_state {
+        Some(WorkspaceInitState::Unconditional) => {
+            written.insert(buf_id, WorkspaceInitState::Unconditional);
+        }
+        Some(WorkspaceInitState::WhenPositive(expr)) => {
+            written
+                .entry(buf_id)
+                .or_insert_with(|| WorkspaceInitState::WhenPositive(expr.clone()));
+        }
+        None => {}
     }
 }
 

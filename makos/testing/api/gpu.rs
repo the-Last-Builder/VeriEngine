@@ -851,6 +851,7 @@ pub mod serve {
         pub created_timestamp: u64,
         pub enable_admin: bool,
         pub runtime_controller: Option<RuntimeController>,
+        pub pd_controller: Option<PdController>,
     }
     impl ServeConfig {
         /// Creates a minimal configuration with the given public model identifier.
@@ -860,6 +861,9 @@ pub mod serve {
         /// Attaches a [`RuntimeController`] backing `/health`, `/metrics`, `system_fingerprint`, and
         /// optional `/admin/*` endpoints.
         pub fn with_runtime_controller(self, controller: RuntimeController) -> Self;
+        /// Attaches a [`PdController`] enabling the 4 `/pd/*` endpoints and inline P/D handoff decode
+        /// imports.
+        pub fn with_pd_controller(self, controller: PdController) -> Self;
     }
 
     /// Binds a TCP listener on `addr` and starts an OpenAI-compatible HTTP/SSE server in the

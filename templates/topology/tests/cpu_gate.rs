@@ -169,6 +169,20 @@ fn distributed_topology_validation_and_pd_controller_helpers_work_on_cpu() {
     assert_eq!(pp2.logits_rank(), 1);
     assert_eq!(pp2.rank_stages().map(<[_]>::len), Some(2));
 
+    // Valid 2D orthogonal mesh via `DistributedTopology::from_group_specs` + `RankAssignment::with_subgroup`.
+    let mesh = DistributedTopology::from_group_specs(
+        vec![0, 1, 2, 3],
+        &["tp=2@1".to_owned(), "ep=2@2".to_owned()],
+    )
+    .expect("2x2 mesh");
+    assert_eq!(mesh.world_size(), 4);
+    assert_eq!(mesh.rank_assignments()[3].subgroup_id("tp"), 1);
+    assert_eq!(mesh.rank_assignments()[3].subgroup_id("ep"), 1);
+    let custom_sub = RankAssignment::single_gpu()
+        .with_subgroup("tp", 0, 2, 1)
+        .expect("with_subgroup");
+    assert_eq!(custom_sub.subgroup_id("tp"), 1);
+
     // Reject invalid topologies (empty, duplicate GPU, zero timeout, out-of-bounds logits_rank).
     assert!(DistributedTopology::spmd(vec![], vec![]).is_err());
     let dup_ranks = vec![RankAssignment::single_gpu(), RankAssignment::single_gpu()];
