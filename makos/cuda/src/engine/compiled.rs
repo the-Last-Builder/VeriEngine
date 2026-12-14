@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use makos_step::{BufferKind, DType, DimExpr, ProgramKind, ScalarConst, encode_scalar_le_bytes};
+use makos_step::{
+    BufferKind, CollectiveOp, DType, DimExpr, ProgramKind, ScalarConst, SwizzleMode,
+    encode_scalar_le_bytes, tensormap_footprint_bytes_from_values,
+};
 
 use crate::error::CudaError;
 use crate::sys::{
     CUtensorMap, CudaContext, CudaEvent, CudaFunction, CudaGraphExec, CudaStream, DeviceBuffer,
-    PinnedHostBuffer,
+    NcclComm, PinnedHostBuffer, TiledTensorMapSpec, VmmRegion, encode_tiled_tensor_map,
 };
 
 /// Initial pinned host staging slot size for zero-stall `Engine::stage_input*` uploads (64 KiB).
@@ -22,7 +25,7 @@ pub(super) struct CapturedGraph {
     pub(super) cupti_attributed: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum CompiledScalarExpr {
     Const(u64),
     Var(usize),
@@ -37,7 +40,11 @@ pub(super) enum CompiledScalarExpr {
 }
 
 impl CompiledScalarExpr {
-    pub(super) fn compile(expr: &DimExpr, num_vars: usize) -> Result<Self, CudaError> {
+    pub(super) fn compile(
+        expr: &DimExpr,
+        num_vars: usize,
+        group_ranks: &[u64],
+    ) -> Result<Self, CudaError> {
         Ok(match expr {
             DimExpr::Const(v) => Self::Const(*v),
             DimExpr::Var(id) => {
@@ -52,6 +59,18 @@ impl CompiledScalarExpr {
                 }
                 Self::Var(idx)
             }
+            DimExpr::Rank(gid) => {
+                let idx = gid.index();
+                let &rank = group_ranks.get(idx).ok_or_else(|| {
+                    CudaError::verify(
+                        format!("groups.{gid}"),
+                        format!("GroupId in 0..{}", group_ranks.len()),
+                        gid.to_string(),
+                        "unbound topology group rank during graph compilation",
+                    )
+                })?;
+                Self::Const(rank)
+            }
             DimExpr::Param(p) => {
                 return Err(CudaError::verify(
                     format!("param.{p}"),
@@ -61,18 +80,18 @@ impl CompiledScalarExpr {
                 ));
             }
             DimExpr::Add(a, b) => Self::Add(
-                Box::new(Self::compile(a, num_vars)?),
-                Box::new(Self::compile(b, num_vars)?),
+                Box::new(Self::compile(a, num_vars, group_ranks)?),
+                Box::new(Self::compile(b, num_vars, group_ranks)?),
             ),
             DimExpr::Mul(a, b) => Self::Mul(
-                Box::new(Self::compile(a, num_vars)?),
-                Box::new(Self::compile(b, num_vars)?),
+                Box::new(Self::compile(a, num_vars, group_ranks)?),
+                Box::new(Self::compile(b, num_vars, group_ranks)?),
             ),
             DimExpr::CeilDiv(inner, d) => {
-                Self::CeilDiv(Box::new(Self::compile(inner, num_vars)?), *d)
+                Self::CeilDiv(Box::new(Self::compile(inner, num_vars, group_ranks)?), *d)
             }
             DimExpr::Clamp { expr, start, len } => Self::Clamp {
-                expr: Box::new(Self::compile(expr, num_vars)?),
+                expr: Box::new(Self::compile(expr, num_vars, group_ranks)?),
                 start: *start,
                 len: *len,
             },
@@ -126,7 +145,7 @@ impl CompiledScalarExpr {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct CompiledWhen {
     pub(super) expr: CompiledScalarExpr,
     pub(super) min: u64,
@@ -341,6 +360,7 @@ pub(super) struct LaunchErrCtx<'a> {
 /// Borrowed launch evaluation inputs bundled to keep pointer/span resolution compact.
 #[derive(Clone, Copy)]
 pub(super) struct LaunchEvalCtx<'a> {
+    pub(super) ctx: Option<&'a CudaContext>,
     pub(super) var_vals: &'a [u64],
     pub(super) derive_sources: &'a BTreeMap<String, u64>,
     pub(super) err_ctx: LaunchErrCtx<'a>,
@@ -382,6 +402,19 @@ pub(super) struct CompiledPackField {
 }
 
 #[derive(Clone)]
+pub(super) struct CompiledDynamicTensorMap {
+    pub(super) backing: PointerBacking,
+    pub(super) call_offset: CompiledScalarExpr,
+    pub(super) dtype: DType,
+    pub(super) dims: Vec<CompiledScalarExpr>,
+    pub(super) box_dims: Vec<u32>,
+    pub(super) strides: Vec<CompiledScalarExpr>,
+    pub(super) swizzle: SwizzleMode,
+    pub(super) arg_idx: u16,
+    pub(super) is_write: bool,
+}
+
+#[derive(Clone)]
 pub(super) enum CompiledArg {
     Pointer {
         backing: PointerBacking,
@@ -403,6 +436,7 @@ pub(super) enum CompiledArg {
         map: Box<CUtensorMap>,
         span: ResolvedSpan,
     },
+    DynamicTensorMap(Box<CompiledDynamicTensorMap>),
 }
 
 /// Returns `true` when every pointer/tensormap argument in `args` (including packed fields)
@@ -418,6 +452,7 @@ pub(super) fn kernel_args_all_spans_const(args: &[CompiledArg]) -> bool {
         CompiledArg::Pack { fields, .. } => fields
             .iter()
             .all(|f| kernel_args_all_spans_const(std::slice::from_ref(f.value.as_ref()))),
+        CompiledArg::DynamicTensorMap(_) => false,
         CompiledArg::TensorMap { .. } | CompiledArg::Scalar { .. } | CompiledArg::Const(_) => true,
     })
 }
@@ -441,12 +476,32 @@ pub(super) struct CompiledGemmLaunch {
     pub(super) trans_a: bool,
     pub(super) trans_b: bool,
     pub(super) accumulate: bool,
+    pub(super) fast_accum: bool,
     pub(super) a: CompiledGemmArg,
     pub(super) b: CompiledGemmArg,
     pub(super) d: CompiledGemmArg,
+    pub(super) scale_a: Option<CompiledGemmArg>,
+    pub(super) scale_b: Option<CompiledGemmArg>,
     pub(super) m: CompiledScalarExpr,
     pub(super) n: CompiledScalarExpr,
     pub(super) k: CompiledScalarExpr,
+}
+
+#[derive(Clone)]
+pub(super) struct CompiledCollectiveLaunch {
+    pub(super) comm: Arc<NcclComm>,
+    pub(super) op: CollectiveOp,
+    pub(super) src: CompiledGemmArg,
+    pub(super) dst: CompiledGemmArg,
+    pub(super) count: CompiledScalarExpr,
+}
+
+#[derive(Clone)]
+pub(super) struct CompiledP2pLaunch {
+    pub(super) comm: Arc<NcclComm>,
+    pub(super) peer: u32,
+    pub(super) buf: CompiledGemmArg,
+    pub(super) count: CompiledScalarExpr,
 }
 
 #[derive(Clone)]
@@ -462,6 +517,9 @@ pub(super) enum CompiledLaunchKind {
         args: Vec<CompiledArg>,
     },
     CublasLtGemm(Box<CompiledGemmLaunch>),
+    Collective(Box<CompiledCollectiveLaunch>),
+    Send(Box<CompiledP2pLaunch>),
+    Recv(Box<CompiledP2pLaunch>),
 }
 
 #[derive(Clone)]
@@ -498,6 +556,8 @@ pub(super) enum GraphBufferBacking {
         arena_offset: usize,
         size_bytes: usize,
     },
+    /// Permanent exportable fixed-address VMM region owned by `DistributedState` across `swap_graph`.
+    ExportedVmm(Arc<VmmRegion>),
 }
 
 pub(super) struct GraphBufferEntry {
@@ -511,6 +571,7 @@ impl GraphBufferEntry {
         match &self.backing {
             GraphBufferBacking::Owned(buf) => buf.size_bytes(),
             GraphBufferBacking::WorkspaceSlice { size_bytes, .. } => *size_bytes,
+            GraphBufferBacking::ExportedVmm(vmm) => vmm.logical_bytes(),
         }
     }
 
@@ -520,6 +581,7 @@ impl GraphBufferEntry {
             GraphBufferBacking::WorkspaceSlice { arena_offset, .. } => {
                 workspace_arena.map_or(0, |arena| arena.device_ptr() + (*arena_offset as u64))
             }
+            GraphBufferBacking::ExportedVmm(vmm) => vmm.base_ptr(),
         }
     }
 }
@@ -685,6 +747,8 @@ pub(super) enum ArgValue {
     /// Borrowed pointer into an immutable `CompiledArg::TensorMap(Box<CUtensorMap>)` which is
     /// already 128-byte aligned and outlives the `cuLaunchKernel` call.
     TensorMap(*const CUtensorMap),
+    /// Dynamically encoded 128-byte-aligned `CUtensorMap` owned by this launch's `ArgStorage`.
+    OwnedTensorMap(Box<CUtensorMap>),
 }
 
 pub(super) struct ArgStorage {
@@ -840,6 +904,13 @@ impl ArgStorage {
                     }
                     values.push(ArgValue::TensorMap(std::ptr::from_ref(map.as_ref())));
                 }
+                CompiledArg::DynamicTensorMap(dtm) => {
+                    let (map, span) = encode_dynamic_tensormap(dtm, eval)?;
+                    if let Some(ref mut collector) = spans {
+                        push_span_or_err(collector, span, eval.err_ctx)?;
+                    }
+                    values.push(ArgValue::OwnedTensorMap(Box::new(map)));
+                }
             }
         }
         Ok(Self { values })
@@ -855,9 +926,93 @@ impl ArgStorage {
                 ArgValue::U8(x) => (x as *mut u8) as *mut c_void,
                 ArgValue::Packed(buf) => buf.as_mut_void_ptr(),
                 ArgValue::TensorMap(ptr) => (*ptr) as *mut c_void,
+                ArgValue::OwnedTensorMap(map) => std::ptr::from_mut(map.as_mut()).cast::<c_void>(),
             })
             .collect()
     }
+}
+
+fn encode_dynamic_tensormap(
+    dtm: &CompiledDynamicTensorMap,
+    eval: LaunchEvalCtx<'_>,
+) -> Result<(CUtensorMap, ResolvedSpan), CudaError> {
+    let ctx = eval.ctx.ok_or_else(|| {
+        CudaError::cuda_driver(
+            format!("ops.{}.tensormap", eval.err_ctx.op_name),
+            "active CudaContext for dynamic TMA descriptor encoding",
+            "None",
+            "dynamic TMA TensorMap encoding requires an active CudaContext",
+        )
+    })?;
+    let rank = dtm.dims.len();
+    if rank == 0 || rank > 5 || dtm.strides.len() + 1 != rank {
+        return Err(CudaError::verify(
+            format!("ops.{}.tensormap", eval.err_ctx.op_name),
+            "TMA rank in 1..=5 with strides.len() == rank - 1",
+            format!("rank={rank}, strides={}", dtm.strides.len()),
+            "invalid dynamic TensorMap rank/stride count",
+        ));
+    }
+    let mut dims_buf = [0u64; 5];
+    for (i, expr) in dtm.dims.iter().enumerate() {
+        let v = expr.eval_checked(eval.var_vals).ok_or_else(|| {
+            pointer_bounds_error(
+                eval.err_ctx,
+                dtm.arg_idx,
+                "non-overflowing TMA dim",
+                "overflow".to_owned(),
+                "dynamic TMA dim expression overflowed u64",
+            )
+        })?;
+        dims_buf[i] = v;
+    }
+    let mut strides_buf = [0u64; 4];
+    for (i, expr) in dtm.strides.iter().enumerate() {
+        let v = expr.eval_checked(eval.var_vals).ok_or_else(|| {
+            pointer_bounds_error(
+                eval.err_ctx,
+                dtm.arg_idx,
+                "non-overflowing TMA stride",
+                "overflow".to_owned(),
+                "dynamic TMA stride expression overflowed u64",
+            )
+        })?;
+        strides_buf[i] = v;
+    }
+    let dims = &dims_buf[..rank];
+    let strides = &strides_buf[..rank - 1];
+    let footprint =
+        tensormap_footprint_bytes_from_values(dtm.dtype, dims, strides).ok_or_else(|| {
+            pointer_bounds_error(
+                eval.err_ctx,
+                dtm.arg_idx,
+                "positive computable TMA footprint",
+                format!("dims={dims:?}, strides={strides:?}"),
+                "dynamic TMA footprint evaluated to zero or overflowed",
+            )
+        })?;
+    let (global_addr, span) = resolve_pointer_and_span(
+        &dtm.backing,
+        &dtm.call_offset,
+        &CompiledScalarExpr::Const(0),
+        Some(footprint),
+        dtm.arg_idx,
+        dtm.is_write,
+        eval,
+    )?;
+    let map = encode_tiled_tensor_map(
+        ctx,
+        &TiledTensorMapSpec {
+            dtype: dtm.dtype,
+            swizzle: dtm.swizzle,
+            global_addr,
+            dims,
+            strides,
+            box_dims: &dtm.box_dims,
+            op_name: eval.err_ctx.op_name,
+        },
+    )?;
+    Ok((map, span))
 }
 
 pub(super) fn write_packed_field(
@@ -938,6 +1093,25 @@ pub(super) fn write_packed_field(
             }
             if let Some(collector) = spans {
                 push_span_or_err(collector, *span, eval.err_ctx)?;
+            }
+            let mut raw = [0u8; 128];
+            for (i, &word) in map.opaque.iter().enumerate() {
+                raw[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+            }
+            dst.write_at(byte_offset, &raw)?;
+        }
+        CompiledArg::DynamicTensorMap(dtm) => {
+            if width_bytes != 128 {
+                return Err(CudaError::verify(
+                    "pack.tensormap",
+                    "128 bytes",
+                    width_bytes.to_string(),
+                    "packed TensorMap field width mismatch",
+                ));
+            }
+            let (map, span) = encode_dynamic_tensormap(dtm, eval)?;
+            if let Some(collector) = spans {
+                push_span_or_err(collector, span, eval.err_ctx)?;
             }
             let mut raw = [0u8; 128];
             for (i, &word) in map.opaque.iter().enumerate() {
@@ -1186,6 +1360,8 @@ pub(super) struct ResolvedGemmLaunch {
     pub(super) a_ptr: u64,
     pub(super) b_ptr: u64,
     pub(super) d_ptr: u64,
+    pub(super) scale_a_ptr: Option<u64>,
+    pub(super) scale_b_ptr: Option<u64>,
     pub(super) m: u64,
     pub(super) n: u64,
     pub(super) k: u64,
@@ -1304,15 +1480,278 @@ pub(super) fn resolve_gemm_launch(
     if b_span.conflicts_with(&d_span) {
         return Err(span_conflict_error(err_ctx, b_span, d_span));
     }
+    let is_fp8 = matches!(gemm.a.dtype, DType::FP8E4M3 | DType::FP8E5M2)
+        || matches!(gemm.b.dtype, DType::FP8E4M3 | DType::FP8E5M2);
+    if is_fp8 {
+        if !kv.is_multiple_of(16) {
+            return Err(CudaError::caller_api(
+                format!(
+                    "programs.{}.calls[{}] ({}).k",
+                    err_ctx.prog_name, err_ctx.call_idx, err_ctx.op_name
+                ),
+                "FP8 GEMM K divisible by 16",
+                kv.to_string(),
+                "runtime FP8 cuBLASLt GEMM K dimension violates 16-element alignment",
+            ));
+        }
+        let d_elem = u64::from(gemm.d.dtype.scalar_bytes().unwrap_or(1));
+        if !(nv.saturating_mul(d_elem)).is_multiple_of(16) {
+            return Err(CudaError::caller_api(
+                format!(
+                    "programs.{}.calls[{}] ({}).n",
+                    err_ctx.prog_name, err_ctx.call_idx, err_ctx.op_name
+                ),
+                "FP8 GEMM N * sizeof(D) divisible by 16 bytes",
+                format!("n={nv}, d_bytes={d_elem}"),
+                "runtime FP8 cuBLASLt GEMM output row stride violates 16-byte alignment",
+            ));
+        }
+        if !a_ptr.is_multiple_of(16) || !b_ptr.is_multiple_of(16) || !d_ptr.is_multiple_of(16) {
+            return Err(CudaError::caller_api(
+                format!(
+                    "programs.{}.calls[{}] ({})",
+                    err_ctx.prog_name, err_ctx.call_idx, err_ctx.op_name
+                ),
+                "16-byte aligned A, B, and D device pointers for FP8 GEMM",
+                format!("a=0x{a_ptr:x}, b=0x{b_ptr:x}, d=0x{d_ptr:x}"),
+                "runtime FP8 cuBLASLt GEMM device pointer is not 16-byte aligned",
+            ));
+        }
+    }
+    let scale_a_ptr = if let Some(ref sa) = gemm.scale_a {
+        let (ptr, span) = resolve_pointer_and_span(
+            &sa.backing,
+            &sa.call_offset,
+            &sa.launch_offset,
+            Some(4),
+            3,
+            false,
+            eval,
+        )?;
+        if span.conflicts_with(&d_span) {
+            return Err(span_conflict_error(err_ctx, span, d_span));
+        }
+        Some(ptr)
+    } else {
+        None
+    };
+    let scale_b_ptr = if let Some(ref sb) = gemm.scale_b {
+        let (ptr, span) = resolve_pointer_and_span(
+            &sb.backing,
+            &sb.call_offset,
+            &sb.launch_offset,
+            Some(4),
+            4,
+            false,
+            eval,
+        )?;
+        if span.conflicts_with(&d_span) {
+            return Err(span_conflict_error(err_ctx, span, d_span));
+        }
+        Some(ptr)
+    } else {
+        None
+    };
 
     Ok(ResolvedGemmLaunch {
         a_ptr,
         b_ptr,
         d_ptr,
+        scale_a_ptr,
+        scale_b_ptr,
         m: mv,
         n: nv,
         k: kv,
     })
+}
+
+pub(super) struct ResolvedCollectiveLaunch {
+    pub(super) src_ptr: u64,
+    pub(super) dst_ptr: u64,
+    pub(super) count: usize,
+}
+
+pub(super) fn resolve_collective_launch(
+    coll: &CompiledCollectiveLaunch,
+    eval: LaunchEvalCtx<'_>,
+) -> Result<ResolvedCollectiveLaunch, CudaError> {
+    let err_ctx = eval.err_ctx;
+    let count_u64 = coll.count.eval_checked(eval.var_vals).ok_or_else(|| {
+        pointer_bounds_error(
+            err_ctx,
+            0,
+            "non-overflowing collective count",
+            "overflow".to_owned(),
+            "runtime collective count expression overflowed u64",
+        )
+    })?;
+    if count_u64 == 0 {
+        return Err(CudaError::caller_api(
+            format!(
+                "programs.{}.calls[{}] ({})",
+                err_ctx.prog_name, err_ctx.call_idx, err_ctx.op_name
+            ),
+            "positive collective element count",
+            "0",
+            "runtime collective count evaluated to 0",
+        ));
+    }
+    let world = u64::from(coll.comm.world_size());
+    let (src_elems, dst_elems) = match coll.op {
+        CollectiveOp::AllReduce
+        | CollectiveOp::Broadcast { .. }
+        | CollectiveOp::RingSendRecv { .. } => (count_u64, count_u64),
+        CollectiveOp::AllGather => (
+            count_u64,
+            count_u64.checked_mul(world).ok_or_else(|| {
+                pointer_bounds_error(
+                    err_ctx,
+                    1,
+                    "AllGather dst elems in u64",
+                    "overflow".to_owned(),
+                    "runtime AllGather element count overflowed u64",
+                )
+            })?,
+        ),
+        CollectiveOp::ReduceScatter => (
+            count_u64.checked_mul(world).ok_or_else(|| {
+                pointer_bounds_error(
+                    err_ctx,
+                    0,
+                    "ReduceScatter src elems in u64",
+                    "overflow".to_owned(),
+                    "runtime ReduceScatter element count overflowed u64",
+                )
+            })?,
+            count_u64,
+        ),
+        CollectiveOp::AllToAll => {
+            let total = count_u64.checked_mul(world).ok_or_else(|| {
+                pointer_bounds_error(
+                    err_ctx,
+                    0,
+                    "AllToAll elems in u64",
+                    "overflow".to_owned(),
+                    "runtime AllToAll element count overflowed u64",
+                )
+            })?;
+            (total, total)
+        }
+    };
+    let src_bytes = coll
+        .src
+        .dtype
+        .bytes_for_elements(src_elems)
+        .ok_or_else(|| {
+            pointer_bounds_error(
+                err_ctx,
+                0,
+                "collective src bytes in u64",
+                "overflow".to_owned(),
+                "runtime collective src byte size overflowed u64",
+            )
+        })?;
+    let dst_bytes = coll
+        .dst
+        .dtype
+        .bytes_for_elements(dst_elems)
+        .ok_or_else(|| {
+            pointer_bounds_error(
+                err_ctx,
+                1,
+                "collective dst bytes in u64",
+                "overflow".to_owned(),
+                "runtime collective dst byte size overflowed u64",
+            )
+        })?;
+    let (src_ptr, _) = resolve_pointer_and_span(
+        &coll.src.backing,
+        &coll.src.call_offset,
+        &coll.src.launch_offset,
+        Some(src_bytes),
+        0,
+        false,
+        eval,
+    )?;
+    let (dst_ptr, _) = resolve_pointer_and_span(
+        &coll.dst.backing,
+        &coll.dst.call_offset,
+        &coll.dst.launch_offset,
+        Some(dst_bytes),
+        1,
+        true,
+        eval,
+    )?;
+    let count = usize::try_from(count_u64).map_err(|_| {
+        pointer_bounds_error(
+            err_ctx,
+            0,
+            "collective count fitting in usize",
+            count_u64.to_string(),
+            "runtime collective count exceeds usize",
+        )
+    })?;
+    Ok(ResolvedCollectiveLaunch {
+        src_ptr,
+        dst_ptr,
+        count,
+    })
+}
+
+pub(super) fn resolve_p2p_launch(
+    p2p: &CompiledP2pLaunch,
+    is_write: bool,
+    eval: LaunchEvalCtx<'_>,
+) -> Result<(u64, usize), CudaError> {
+    let err_ctx = eval.err_ctx;
+    let count_u64 = p2p.count.eval_checked(eval.var_vals).ok_or_else(|| {
+        pointer_bounds_error(
+            err_ctx,
+            0,
+            "non-overflowing P2P count",
+            "overflow".to_owned(),
+            "runtime P2P count expression overflowed u64",
+        )
+    })?;
+    if count_u64 == 0 {
+        return Err(CudaError::caller_api(
+            format!(
+                "programs.{}.calls[{}] ({})",
+                err_ctx.prog_name, err_ctx.call_idx, err_ctx.op_name
+            ),
+            "positive P2P element count",
+            "0",
+            "runtime P2P count evaluated to 0",
+        ));
+    }
+    let bytes = p2p.buf.dtype.bytes_for_elements(count_u64).ok_or_else(|| {
+        pointer_bounds_error(
+            err_ctx,
+            0,
+            "P2P byte length in u64",
+            "overflow".to_owned(),
+            "runtime P2P byte length overflowed u64",
+        )
+    })?;
+    let (ptr, _) = resolve_pointer_and_span(
+        &p2p.buf.backing,
+        &p2p.buf.call_offset,
+        &p2p.buf.launch_offset,
+        Some(bytes),
+        0,
+        is_write,
+        eval,
+    )?;
+    let count = usize::try_from(count_u64).map_err(|_| {
+        pointer_bounds_error(
+            err_ctx,
+            0,
+            "P2P count fitting in usize",
+            count_u64.to_string(),
+            "runtime P2P count exceeds usize",
+        )
+    })?;
+    Ok((ptr, count))
 }
 
 /// Compile-time eager pointer bounds & writable-aliasing check for constant launches
@@ -1331,6 +1770,7 @@ pub(super) fn validate_compiled_launch_const_spans(
     }
     let empty_sources = BTreeMap::new();
     let eval = LaunchEvalCtx {
+        ctx: None,
         var_vals: &[],
         derive_sources: &empty_sources,
         err_ctx,
@@ -1341,14 +1781,41 @@ pub(super) fn validate_compiled_launch_const_spans(
             collect_const_kernel_arg_spans(args, eval, &mut spans)
         }
         CompiledLaunchKind::CublasLtGemm(gemm) => {
+            let scales_const = gemm
+                .scale_a
+                .as_ref()
+                .is_none_or(CompiledGemmArg::is_const_span)
+                && gemm
+                    .scale_b
+                    .as_ref()
+                    .is_none_or(CompiledGemmArg::is_const_span);
             if gemm.a.is_const_span()
                 && gemm.b.is_const_span()
                 && gemm.d.is_const_span()
+                && scales_const
                 && gemm.m.is_const()
                 && gemm.n.is_const()
                 && gemm.k.is_const()
             {
                 let _ = resolve_gemm_launch(gemm, eval)?;
+            }
+            Ok(())
+        }
+        CompiledLaunchKind::Collective(coll) => {
+            if coll.src.is_const_span() && coll.dst.is_const_span() && coll.count.is_const() {
+                let _ = resolve_collective_launch(coll, eval)?;
+            }
+            Ok(())
+        }
+        CompiledLaunchKind::Send(p2p) => {
+            if p2p.buf.is_const_span() && p2p.count.is_const() {
+                let _ = resolve_p2p_launch(p2p, false, eval)?;
+            }
+            Ok(())
+        }
+        CompiledLaunchKind::Recv(p2p) => {
+            if p2p.buf.is_const_span() && p2p.count.is_const() {
+                let _ = resolve_p2p_launch(p2p, true, eval)?;
             }
             Ok(())
         }
@@ -1394,7 +1861,9 @@ fn collect_const_kernel_arg_spans(
                     )?;
                 }
             }
-            CompiledArg::Scalar { .. } | CompiledArg::Const(_) => {}
+            CompiledArg::Scalar { .. }
+            | CompiledArg::Const(_)
+            | CompiledArg::DynamicTensorMap(_) => {}
         }
     }
     Ok(())

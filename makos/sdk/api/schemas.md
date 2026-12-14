@@ -284,12 +284,35 @@ pub enum LaunchAction {
         trans_a: bool,
         trans_b: bool,
         accumulate: bool,
+        /// Optional device `F32` scalar tensor scale for FP8 operand `A`.
+        #[serde(default)]
+        scale_a: Option<ResourceSlice>,
+        /// Optional device `F32` scalar tensor scale for FP8 operand `B`.
+        #[serde(default)]
+        scale_b: Option<ResourceSlice>,
+        /// Enables Hopper FP8 fast accumulation (`CUBLASLT_MATMUL_DESC_FAST_ACCUM`).
+        #[serde(default)]
+        fast_accum: bool,
     },
     /// Cross-GPU collective communication (statically restricted to `lane == 0`).
     Collective {
         op: CollectiveOp,
         group: GroupId,
         src: ResourceSlice,
+        dst: ResourceSlice,
+        count: DimExpr,
+    },
+    /// Point-to-point send to `peer` in `group` (statically restricted to `lane == 0`).
+    Send {
+        group: GroupId,
+        peer: u32,
+        src: ResourceSlice,
+        count: DimExpr,
+    },
+    /// Point-to-point receive from `peer` in `group` (statically restricted to `lane == 0`).
+    Recv {
+        group: GroupId,
+        peer: u32,
         dst: ResourceSlice,
         count: DimExpr,
     },
@@ -311,6 +334,8 @@ pub enum DimExpr {
     Var(VarId),
     /// References an op's own `ParamKind::Dim` parameter (valid only inside `OpDecl`).
     Param(ParamIdx),
+    /// Load-time resolved 0-based SPMD rank index (`0..group.size`) within topology `GroupId`.
+    Rank(GroupId),
     Add(Box<DimExpr>, Box<DimExpr>),
     Mul(Box<DimExpr>, Box<DimExpr>),
     CeilDiv(Box<DimExpr>, u64),
@@ -369,16 +394,17 @@ pub struct ResourceSlice {
     pub byte_offset: DimExpr,
 }
 
-/// Declarative 128-byte TMA tensor map encoded at load time via `cuTensorMapEncodeTiled`.
+/// Declarative 128-byte TMA tensor map encoded via `cuTensorMapEncodeTiled` (at load time when
+/// constant or per bucketed capture/launch when dynamic).
 pub struct TensorMapDecl {
     pub base: OpResource,
     pub dtype: DType,
     /// Global tensor dimensions (innermost dimension first; rank 1..=5).
-    pub dims: Vec<u64>,
+    pub dims: Vec<DimExpr>,
     /// Tile box dimensions (same rank as `dims`; each in `1..=256`).
     pub box_dims: Vec<u32>,
     /// Outer byte strides (`dims.len() - 1` entries, each 16-byte aligned).
-    pub strides: Vec<u64>,
+    pub strides: Vec<DimExpr>,
     pub swizzle: SwizzleMode,
 }
 
@@ -409,6 +435,15 @@ pub enum CollectiveOp {
     AllGather,
     ReduceScatter,
     AllToAll,
+    /// Broadcast `count` elements from `root` to all ranks in `group`.
+    Broadcast {
+        root: u32,
+    },
+    /// Deadlock-free SPMD ring exchange: rank `r` sends `src` to `(r + delta) % W` and receives
+    /// `dst` from `(r + W - delta) % W` inside one `ncclGroupStart..ncclGroupEnd`.
+    RingSendRecv {
+        delta: u32,
+    },
 }
 
 /// Strongly typed buffer, scalar, and TMA element data types.

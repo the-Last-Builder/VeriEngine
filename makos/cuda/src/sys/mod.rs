@@ -9,20 +9,27 @@ mod cublaslt;
 pub(crate) mod cupti;
 mod dlopen;
 mod graph;
+mod ipc;
 mod memory;
 mod module;
+mod nccl;
 mod stream;
 
 pub use context::CudaContext;
 pub(crate) use cublaslt::{
-    CublasLtAlgo, CublasLtHandle, CublasLtMatmulArgs, CublasLtMatmulDesc, CublasLtMatrixLayout,
-    CublasLtOp,
+    CublasLtAlgo, CublasLtHandle, CublasLtLayouts, CublasLtMatmulArgs, CublasLtMatmulDesc,
+    CublasLtMatrixLayout, CublasLtOp,
 };
 pub(crate) use dlopen::CUtensorMap;
 pub(crate) use graph::{CudaGraphExec, capture_graph};
+pub use ipc::UnixGroupBootstrap;
 pub use memory::DeviceBuffer;
-pub(crate) use memory::{PinnedHostBuffer, VmmRegion};
+pub(crate) use memory::{
+    ImportedPeerVmm, MulticastMapping, PinnedHostBuffer, VmmRegion,
+    multicast_recommended_granularity,
+};
 pub(crate) use module::{
     CudaFunction, CudaModule, KernelLaunch, TiledTensorMapSpec, encode_tiled_tensor_map,
 };
+pub(crate) use nccl::NcclComm;
 pub(crate) use stream::{CudaEvent, CudaStream};

@@ -604,6 +604,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                     "src/sys/graph.rs",
                     "src/sys/cublaslt.rs",
                     "src/sys/cupti.rs",
+                    "src/sys/ipc.rs",
+                    "src/sys/nccl.rs",
                     "src/cache.rs",
                 ),
             ),

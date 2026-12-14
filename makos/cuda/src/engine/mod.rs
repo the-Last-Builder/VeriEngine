@@ -9,6 +9,7 @@ mod compile;
 mod compiled;
 mod cublaslt;
 mod derive;
+mod distributed;
 mod executor;
 #[cfg(test)]
 mod tests;
@@ -25,14 +26,15 @@ use makos_step::{
 };
 use makos_weights::{RankAssignment, WeightBindings};
 
-use compile::CompiledGraph;
+use compile::{CompileGraphInput, CompiledGraph, preverify_graph_artifacts};
 use compiled::{GraphBufferBacking, GraphBufferEntry};
 use derive::run_init_programs;
+use distributed::DistributedState;
 use executor::GraphExecutor;
 
 use crate::error::CudaError;
 use crate::state_pool::{ComputeStreamRef, StatePoolCapacity, StatePools};
-use crate::sys::CudaContext;
+use crate::sys::{CudaContext, UnixGroupBootstrap};
 use crate::weights::{Tensors, WeightStore};
 
 // ============================================================================
@@ -82,7 +84,7 @@ impl Drop for PendingStep {
 }
 
 /// Runtime options for [`Engine`].
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct EngineConfig {
     /// Directories searched for `.cubin` / `.nv_fatbin` artifacts (plus `blobs/<sha256>`).
     pub artifact_roots: Vec<PathBuf>,
@@ -95,19 +97,28 @@ pub struct EngineConfig {
     /// When `true`, allocates each `BufferKind::Workspace` separately rather than packing
     /// lifetime-disjoint workspaces into a shared GPU arena (used for differential span debugging).
     pub disable_workspace_reuse: bool,
+    /// When `true`, enforces bitwise batch-invariant `cuBLASLt` algorithm selection
+    /// (`CUBLASLT_REDUCTION_SCHEME_NONE`, canonical `M`-independent tile, `fast_accum = false`).
+    pub batch_invariant: bool,
+    /// Per-topology-group Unix domain socket bootstrap channels for multi-process NCCL / Peer /
+    /// NVLS multicast initialization (empty for single-GPU runs).
+    pub bootstrap: BTreeMap<String, UnixGroupBootstrap>,
 }
 
-/// Single-GPU online CUDA execution engine.
+/// Online CUDA execution engine (single-GPU and multi-process distributed).
 #[must_use]
 pub struct Engine {
     // Field drop order is critical for CUDA Driver API soundness:
     //   1. `executor` syncs compute lanes and destroys CUDA Graphs, cuBLASLt, events, and streams;
     //   2. `compiled` frees graph-local buffers/workspaces and unloads `CUmodule`s;
-    //   3. `weights` frees resident weights and carry buffers;
-    //   4. `state_pools` releases the shared reference to permanent VMM state pools last.
+    //   3. `distributed` tears down NVLS multicast mappings, peer VMMs, exported VMMs, and NCCL comms;
+    //   4. `weights` frees resident weights and unexported carry buffers;
+    //   5. `state_pools` releases the shared reference to permanent VMM state pools last.
     executor: GraphExecutor,
     compiled: CompiledGraph,
+    distributed: DistributedState,
     weights: WeightStore,
+    ranks: RankAssignment,
     weight_bindings: WeightBindings,
     state_pools: Arc<StatePools>,
     eager_mode: bool,
@@ -135,10 +146,11 @@ impl Engine {
         state_pools: Arc<StatePools>,
         verified: VerifiedStepGraph,
         tensors: &dyn Tensors,
-        config: EngineConfig,
+        mut config: EngineConfig,
     ) -> Result<Self, CudaError> {
         let ctx = Arc::clone(state_pools.context());
         let effective_ranks = config.ranks.validate_for_graph(verified.graph())?;
+        let preloaded_modules = preverify_graph_artifacts(&ctx, &verified, &config.artifact_roots)?;
         let weights = WeightStore::allocate_and_load_bound(
             Arc::clone(&ctx),
             &state_pools,
@@ -147,17 +159,22 @@ impl Engine {
             tensors,
             &effective_ranks,
         )?;
-        let compiled = CompiledGraph::compile(
-            1,
-            Arc::clone(&ctx),
-            &verified,
-            &state_pools,
-            &weights,
-            &config.weight_bindings,
-            &config.artifact_roots,
-            config.disable_workspace_reuse,
-        )?;
-        let mut executor = GraphExecutor::new(Arc::clone(&ctx), &compiled)?;
+        let distributed =
+            DistributedState::init(&ctx, &verified, &effective_ranks, &mut config.bootstrap)?;
+        let compiled = CompiledGraph::compile(CompileGraphInput {
+            generation: 1,
+            ctx: Arc::clone(&ctx),
+            verified: &verified,
+            state_pools: &state_pools,
+            weights: &weights,
+            distributed: &distributed,
+            ranks: &effective_ranks,
+            weight_bindings: &config.weight_bindings,
+            artifact_roots: &config.artifact_roots,
+            preloaded_modules: Some(preloaded_modules),
+            disable_workspace_reuse: config.disable_workspace_reuse,
+        })?;
+        let mut executor = GraphExecutor::new(Arc::clone(&ctx), &compiled, config.batch_invariant)?;
 
         let zero_vars = vec![0u64; compiled.var_names.len()];
         let (freed_derive_sources, peak_live_derive_source_bytes) = run_init_programs(
@@ -174,7 +191,9 @@ impl Engine {
         Ok(Self {
             executor,
             compiled,
+            distributed,
             weights,
+            ranks: effective_ranks,
             weight_bindings: config.weight_bindings,
             state_pools,
             eager_mode: config.eager_mode,
@@ -186,7 +205,8 @@ impl Engine {
     }
 
     /// Hot-reloads a new [`VerifiedStepGraph`] at a step boundary while reusing 100% of resident
-    /// weights, carry buffers, permanent [`StatePools`], and compute streams.
+    /// weights, carry buffers, distributed VMM/Peer/Multicast/NCCL state, permanent
+    /// [`StatePools`], and compute streams.
     ///
     /// Atomic on failure: if `new_verified` fails `swap_graph` compatibility, SHA-256, SM, or
     /// ABI checks, the previously active graph remains completely intact.
@@ -201,16 +221,19 @@ impl Engine {
             return Err(errs.diagnostics.remove(0));
         }
         let new_gen = self.next_generation;
-        let new_compiled = CompiledGraph::compile(
-            new_gen,
-            Arc::clone(self.state_pools.context()),
-            &new_verified,
-            &self.state_pools,
-            &self.weights,
-            &self.weight_bindings,
+        let new_compiled = CompiledGraph::compile(CompileGraphInput {
+            generation: new_gen,
+            ctx: Arc::clone(self.state_pools.context()),
+            verified: &new_verified,
+            state_pools: &self.state_pools,
+            weights: &self.weights,
+            distributed: &self.distributed,
+            ranks: &self.ranks,
+            weight_bindings: &self.weight_bindings,
             artifact_roots,
-            self.disable_workspace_reuse,
-        )?;
+            preloaded_modules: None,
+            disable_workspace_reuse: self.disable_workspace_reuse,
+        })?;
         self.executor.prepare_for_graph_swap(&new_compiled)?;
         self.compiled = new_compiled;
         self.next_generation = new_gen.saturating_add(1);
@@ -266,6 +289,16 @@ impl Engine {
     /// Snapshot of all permanent resident weight device addresses (for `swap_graph` invariants).
     pub fn weight_device_ptrs(&self) -> BTreeMap<String, u64> {
         self.weights.weight_device_ptrs()
+    }
+
+    /// Snapshot of all permanent NVLS multicast virtual addresses (for `swap_graph` invariants).
+    pub fn multicast_device_ptrs(&self) -> BTreeMap<String, u64> {
+        self.distributed.multicast_device_ptrs()
+    }
+
+    /// Immediately aborts all initialized NCCL communicators without calling CUDA Driver APIs.
+    pub fn abort_comms(&self) {
+        self.distributed.abort_comms();
     }
 
     /// Borrows the verified [`StepGraph`] metadata for the currently active graph.
@@ -560,6 +593,9 @@ impl Engine {
         if let Some(carry) = self.weights.carry(name) {
             return Ok(carry.size_bytes());
         }
+        if let Some(vmm) = self.distributed.exported_vmm(name) {
+            return Ok(vmm.logical_bytes());
+        }
         Err(CudaError::caller_api(
             format!("buffer_size_bytes({name})"),
             "declared mutable buffer (Input/Output/InOut/Workspace/Carry)",
@@ -576,15 +612,6 @@ impl Engine {
     ) -> Result<(), CudaError> {
         let stream = self.executor.primary_lane();
         if let Some(&idx) = self.compiled.buffer_index_map.get(name) {
-            let entry = &self.compiled.profile_buffers[idx];
-            if matches!(entry.kind, BufferKind::Peer { .. }) {
-                return Err(CudaError::caller_api(
-                    format!("buffers.{name}"),
-                    "non-Peer readable buffer",
-                    format!("{:?}", entry.kind),
-                    "cannot debug-read Peer table buffer",
-                ));
-            }
             return self
                 .compiled
                 .copy_from_profile_entry(idx, byte_offset, dst, stream);
@@ -592,8 +619,21 @@ impl Engine {
         if let Some(carry) = self.weights.carry(name) {
             return carry.copy_to_host_on_stream(byte_offset, dst, stream);
         }
+        if let Some(vmm) = self.distributed.exported_vmm(name) {
+            return vmm.copy_to_host_on_stream(byte_offset, dst, stream);
+        }
         if let Some(weight) = self.weights.weight(name) {
             return weight.copy_to_host_on_stream(byte_offset, dst, stream);
+        }
+        if self.distributed.peer_table_ptr(name).is_some()
+            || self.distributed.multicast_ptr(name).is_some()
+        {
+            return Err(CudaError::caller_api(
+                format!("buffers.{name}"),
+                "non-Peer/Multicast readable buffer",
+                name,
+                "cannot debug-read Peer or Multicast buffer",
+            ));
         }
         Err(CudaError::caller_api(
             format!("read_buffer({name})"),
@@ -611,21 +651,25 @@ impl Engine {
     ) -> Result<(), CudaError> {
         let stream = self.executor.primary_lane();
         if let Some(&idx) = self.compiled.buffer_index_map.get(name) {
-            let entry = &self.compiled.profile_buffers[idx];
-            if matches!(entry.kind, BufferKind::Peer { .. }) {
-                return Err(CudaError::caller_api(
-                    format!("buffers.{name}"),
-                    "mutable Input/Output/InOut/Workspace/Carry buffer",
-                    format!("{:?}", entry.kind),
-                    "cannot debug-write read-only Peer buffer",
-                ));
-            }
             return self
                 .compiled
                 .copy_to_profile_entry(idx, byte_offset, src, stream);
         }
         if let Some(carry) = self.weights.carry(name) {
             return carry.copy_from_host_on_stream(byte_offset, src, stream);
+        }
+        if let Some(vmm) = self.distributed.exported_vmm(name) {
+            return vmm.copy_from_host_on_stream(byte_offset, src, stream);
+        }
+        if self.distributed.peer_table_ptr(name).is_some()
+            || self.distributed.multicast_ptr(name).is_some()
+        {
+            return Err(CudaError::caller_api(
+                format!("buffers.{name}"),
+                "mutable Input/Output/InOut/Workspace/Carry buffer",
+                name,
+                "cannot debug-write read-only Peer or Multicast buffer",
+            ));
         }
         if self.weights.weight(name).is_some() {
             return Err(CudaError::caller_api(
@@ -652,9 +696,19 @@ impl Engine {
             if matches!(
                 entry.kind,
                 BufferKind::Workspace | BufferKind::Io(Access::Out)
-            ) && let GraphBufferBacking::Owned(ref buf) = entry.backing
-            {
-                buf.zero_on_stream(stream)?;
+            ) {
+                match &entry.backing {
+                    GraphBufferBacking::Owned(buf) => buf.zero_on_stream(stream)?,
+                    GraphBufferBacking::ExportedVmm(vmm) => {
+                        vmm.zero_range_async(
+                            0,
+                            vmm.logical_bytes(),
+                            stream,
+                            "debug_zero_workspaces",
+                        )?;
+                    }
+                    GraphBufferBacking::WorkspaceSlice { .. } => {}
+                }
             }
         }
         stream.synchronize()

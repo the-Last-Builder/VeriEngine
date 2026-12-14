@@ -272,7 +272,8 @@ pub mod whitebox {
     pub use makos_cuda::{
         BufferHandle, CacheSession, CacheSessionConfig, CapacityOutcome, ComputeStreamRef,
         CudaContext, CudaError, DeviceTensors, Engine, EngineConfig, PendingStep, ProgramHandle,
-        StatePoolCapacity, StatePools, StateSpan, Tensors, VarHandle, VmmStateLayout, VmmStatePool,
+        StatePoolCapacity, StatePools, StateSpan, Tensors, UnixGroupBootstrap, VarHandle,
+        VmmStateLayout, VmmStatePool,
     };
     #[doc(inline)]
     pub use makos_pool::{PagedPlaneLayout, PerSeqPlaneLayout};

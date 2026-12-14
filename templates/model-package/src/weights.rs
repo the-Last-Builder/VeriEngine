@@ -5,7 +5,7 @@ use std::path::Path;
 
 use makos::Diagnostic;
 use makos::step::DType;
-use makos::weights::{ShardAxis, WeightBind, WeightBindings, WeightShard, write_safetensors};
+use makos::weights::{WeightBind, WeightBindings, write_safetensors};
 
 use crate::config::ToyModelConfig;
 
@@ -94,30 +94,17 @@ impl ToyWeights {
 
 /// Declarative group-sharded QKV weight binding concatenating `[w_q, w_k, w_v]` along axis 0.
 ///
-/// Uses `WeightShard { group: "tp", axis: ShardAxis::Row }` from day one so single-GPU runs
+/// Uses composable `WeightBind::shard("tp", 0)` from day one so single-GPU runs
 /// (`topology.groups["tp"] = 1`, `RankAssignment::single_gpu()`) and multi-GPU TP share one loader.
 pub fn l0_qkv_weight_bind() -> WeightBind {
-    let tp_row = Some(WeightShard {
-        group: "tp".to_owned(),
-        axis: ShardAxis::Row,
-    });
-    WeightBind::Concat {
-        sources: vec![
-            WeightBind::Tensor {
-                source_name: "model.layers.0.attn.w_q.weight".to_owned(),
-                shard: tp_row.clone(),
-            },
-            WeightBind::Tensor {
-                source_name: "model.layers.0.attn.w_k.weight".to_owned(),
-                shard: tp_row.clone(),
-            },
-            WeightBind::Tensor {
-                source_name: "model.layers.0.attn.w_v.weight".to_owned(),
-                shard: tp_row,
-            },
+    WeightBind::concat(
+        0,
+        vec![
+            WeightBind::tensor("model.layers.0.attn.w_q.weight").shard("tp", 0),
+            WeightBind::tensor("model.layers.0.attn.w_k.weight").shard("tp", 0),
+            WeightBind::tensor("model.layers.0.attn.w_v.weight").shard("tp", 0),
         ],
-        axis: 0,
-    }
+    )
 }
 
 /// External checkpoint weight bindings for every `Weight(External)` and `Staging` buffer in

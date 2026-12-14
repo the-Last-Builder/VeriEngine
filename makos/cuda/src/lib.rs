@@ -57,5 +57,5 @@ pub use makos_weights::RankAssignment;
 pub use state_pool::{
     ComputeStreamRef, StatePoolCapacity, StatePools, StateSpan, VmmStateLayout, VmmStatePool,
 };
-pub use sys::{CudaContext, DeviceBuffer};
+pub use sys::{CudaContext, DeviceBuffer, UnixGroupBootstrap};
 pub use weights::{DeviceTensors, EmptyTensors, Tensors};

@@ -10,12 +10,15 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use makos_step::CollectiveOp;
+
 use super::compile::CompiledGraph;
 use super::compiled::{
-    ArgStorage, CapturedGraph, CompiledCall, CompiledLaunchKind, InputStagingRing, LaunchErrCtx,
-    LaunchEvalCtx, resolve_gemm_launch,
+    ArgStorage, CapturedGraph, CompiledCall, CompiledCollectiveLaunch, CompiledLaunch,
+    CompiledLaunchKind, InputStagingRing, LaunchErrCtx, LaunchEvalCtx, resolve_collective_launch,
+    resolve_gemm_launch, resolve_p2p_launch,
 };
-use super::cublaslt::{CublasLtState, GemmCacheKey};
+use super::cublaslt::{CublasLtState, EnqueueMatmulParams, GemmCacheKey};
 use super::{PendingStep, VarHandle};
 use crate::cupti::{CallAttribution, CallScopeGuard, is_tracing_active};
 use crate::error::CudaError;
@@ -44,6 +47,7 @@ pub(super) struct GraphExecutor {
     var_vals_scratch: Vec<u64>,
     var_seen_scratch: Vec<bool>,
     bucket_vars_scratch: Vec<u64>,
+    batch_invariant: bool,
     ctx: Arc<CudaContext>,
 }
 
@@ -56,7 +60,11 @@ impl Drop for GraphExecutor {
 }
 
 impl GraphExecutor {
-    pub(super) fn new(ctx: Arc<CudaContext>, compiled: &CompiledGraph) -> Result<Self, CudaError> {
+    pub(super) fn new(
+        ctx: Arc<CudaContext>,
+        compiled: &CompiledGraph,
+        batch_invariant: bool,
+    ) -> Result<Self, CudaError> {
         let num_lanes = compiled.max_lane_seen + 1;
         let mut lanes = Vec::with_capacity(num_lanes);
         let mut join_events = Vec::with_capacity(num_lanes);
@@ -78,7 +86,11 @@ impl GraphExecutor {
         }
 
         let cublaslt = if compiled.needs_cublaslt {
-            Some(CublasLtState::new(Arc::clone(&ctx), num_lanes)?)
+            Some(CublasLtState::new(
+                Arc::clone(&ctx),
+                num_lanes,
+                batch_invariant,
+            )?)
         } else {
             None
         };
@@ -100,6 +112,7 @@ impl GraphExecutor {
             var_vals_scratch: vec![0u64; num_vars],
             var_seen_scratch: vec![false; num_vars],
             bucket_vars_scratch: Vec::with_capacity(num_vars),
+            batch_invariant,
             ctx,
         })
     }
@@ -129,7 +142,11 @@ impl GraphExecutor {
             match self.cublaslt.as_mut() {
                 Some(blas) => blas.ensure_lanes(&self.ctx, needed_lanes)?,
                 None => {
-                    self.cublaslt = Some(CublasLtState::new(Arc::clone(&self.ctx), needed_lanes)?);
+                    self.cublaslt = Some(CublasLtState::new(
+                        Arc::clone(&self.ctx),
+                        needed_lanes,
+                        self.batch_invariant,
+                    )?);
                 }
             }
         }
@@ -432,6 +449,7 @@ impl GraphExecutor {
                         trans_a: gemm.trans_a,
                         trans_b: gemm.trans_b,
                         accumulate: gemm.accumulate,
+                        fast_accum: gemm.fast_accum,
                         m: gemm.m.eval(var_vals),
                         n: gemm.n.eval(var_vals),
                         k: gemm.k.eval(var_vals),
@@ -577,6 +595,7 @@ impl GraphExecutor {
             None
         };
         let eval = LaunchEvalCtx {
+            ctx: Some(&self.ctx),
             var_vals,
             derive_sources,
             err_ctx: LaunchErrCtx {
@@ -585,12 +604,32 @@ impl GraphExecutor {
                 op_name: &call.op_name,
             },
         };
-        for launch in &call.launches {
-            if let Some(ref w) = launch.when {
-                let v = w.expr.eval(var_vals);
-                if v < w.min || v > w.max {
-                    continue;
+        let launches = &call.launches;
+        let mut idx = 0usize;
+        while idx < launches.len() {
+            let launch = &launches[idx];
+            if !launch_when_active(launch, var_vals) {
+                idx += 1;
+                continue;
+            }
+
+            if matches!(
+                launch.kind,
+                CompiledLaunchKind::Send(_) | CompiledLaunchKind::Recv(_)
+            ) {
+                let mut run_end = idx + 1;
+                while run_end < launches.len()
+                    && launches[run_end].when == launch.when
+                    && matches!(
+                        launches[run_end].kind,
+                        CompiledLaunchKind::Send(_) | CompiledLaunchKind::Recv(_)
+                    )
+                {
+                    run_end += 1;
                 }
+                emit_p2p_run(&launches[idx..run_end], eval, stream)?;
+                idx = run_end;
+                continue;
             }
 
             match &launch.kind {
@@ -695,21 +734,132 @@ impl GraphExecutor {
                         trans_a: gemm.trans_a,
                         trans_b: gemm.trans_b,
                         accumulate: gemm.accumulate,
+                        fast_accum: gemm.fast_accum,
                         m: resolved.m,
                         n: resolved.n,
                         k: resolved.k,
                     };
-                    blas.enqueue_matmul(
+                    blas.enqueue_matmul(EnqueueMatmulParams {
                         key,
-                        resolved.a_ptr,
-                        resolved.b_ptr,
-                        resolved.d_ptr,
-                        lane_idx,
+                        a_ptr: resolved.a_ptr,
+                        b_ptr: resolved.b_ptr,
+                        d_ptr: resolved.d_ptr,
+                        scale_a_ptr: resolved.scale_a_ptr,
+                        scale_b_ptr: resolved.scale_b_ptr,
+                        lane: lane_idx,
                         stream,
-                    )?;
+                    })?;
                 }
+                CompiledLaunchKind::Collective(coll) => {
+                    emit_collective_launch(coll, eval, stream)?;
+                }
+                CompiledLaunchKind::Send(_) | CompiledLaunchKind::Recv(_) => {}
+            }
+            idx += 1;
+        }
+        Ok(())
+    }
+}
+
+fn launch_when_active(launch: &CompiledLaunch, var_vals: &[u64]) -> bool {
+    match &launch.when {
+        Some(w) => {
+            let v = w.expr.eval(var_vals);
+            v >= w.min && v <= w.max
+        }
+        None => true,
+    }
+}
+
+fn emit_collective_launch(
+    coll: &CompiledCollectiveLaunch,
+    eval: LaunchEvalCtx<'_>,
+    stream: &CudaStream,
+) -> Result<(), CudaError> {
+    let resolved = resolve_collective_launch(coll, eval)?;
+    let dtype = coll.src.dtype;
+    match coll.op {
+        CollectiveOp::AllReduce => coll.comm.all_reduce_sum(
+            resolved.src_ptr,
+            resolved.dst_ptr,
+            resolved.count,
+            dtype,
+            stream,
+        ),
+        CollectiveOp::Broadcast { root } => coll.comm.broadcast(
+            resolved.src_ptr,
+            resolved.dst_ptr,
+            resolved.count,
+            dtype,
+            root,
+            stream,
+        ),
+        CollectiveOp::AllGather => coll.comm.all_gather(
+            resolved.src_ptr,
+            resolved.dst_ptr,
+            resolved.count,
+            dtype,
+            stream,
+        ),
+        CollectiveOp::ReduceScatter => coll.comm.reduce_scatter_sum(
+            resolved.src_ptr,
+            resolved.dst_ptr,
+            resolved.count,
+            dtype,
+            stream,
+        ),
+        CollectiveOp::AllToAll => coll.comm.all_to_all(
+            resolved.src_ptr,
+            resolved.dst_ptr,
+            resolved.count,
+            dtype,
+            stream,
+        ),
+        CollectiveOp::RingSendRecv { delta } => coll.comm.ring_send_recv(
+            resolved.src_ptr,
+            resolved.dst_ptr,
+            resolved.count,
+            dtype,
+            delta,
+            stream,
+        ),
+    }
+}
+
+fn emit_p2p_run(
+    run: &[CompiledLaunch],
+    eval: LaunchEvalCtx<'_>,
+    stream: &CudaStream,
+) -> Result<(), CudaError> {
+    let grouped = run.len() > 1;
+    let first_comm = match &run[0].kind {
+        CompiledLaunchKind::Send(p) | CompiledLaunchKind::Recv(p) => &p.comm,
+        _ => return Ok(()),
+    };
+    if grouped {
+        first_comm.group_start()?;
+    }
+    let res: Result<(), CudaError> = (|| {
+        for launch in run {
+            match &launch.kind {
+                CompiledLaunchKind::Send(p2p) => {
+                    let (ptr, count) = resolve_p2p_launch(p2p, false, eval)?;
+                    p2p.comm.send(ptr, count, p2p.buf.dtype, p2p.peer, stream)?;
+                }
+                CompiledLaunchKind::Recv(p2p) => {
+                    let (ptr, count) = resolve_p2p_launch(p2p, true, eval)?;
+                    p2p.comm.recv(ptr, count, p2p.buf.dtype, p2p.peer, stream)?;
+                }
+                _ => {}
             }
         }
         Ok(())
+    })();
+    if grouped {
+        let end_res = first_comm.group_end();
+        res?;
+        end_res
+    } else {
+        res
     }
 }

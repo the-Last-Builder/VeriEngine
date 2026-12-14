@@ -68,15 +68,20 @@ pub(super) const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub(super) const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
 pub(super) const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
 pub(super) const CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED: c_int = 110;
+pub(super) const CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED: c_int = 132;
 
 pub(super) const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 pub(super) const CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED: c_int = 14;
 
 pub(super) const CU_MEM_ALLOCATION_TYPE_PINNED: c_uint = 1;
 pub(super) const CU_MEM_HANDLE_TYPE_NONE: c_uint = 0;
+pub(super) const CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR: c_uint = 1;
 pub(super) const CU_MEM_LOCATION_TYPE_DEVICE: c_uint = 1;
 pub(super) const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_uint = 3;
 pub(super) const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_uint = 0;
+pub(super) const CU_MEM_ALLOC_GRANULARITY_RECOMMENDED: c_uint = 1;
+pub(super) const CU_MULTICAST_GRANULARITY_MINIMUM: c_uint = 0;
+pub(super) const CU_MULTICAST_GRANULARITY_RECOMMENDED: c_uint = 1;
 pub(super) const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
 pub(super) const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 1;
 
@@ -137,9 +142,21 @@ pub(super) struct CUmemAllocationProp {
 
 impl CUmemAllocationProp {
     pub(super) fn pinned_device_vmm(device_ordinal: c_int, gdr_capable: bool) -> Self {
+        Self::pinned_device_vmm_with_handle_types(
+            device_ordinal,
+            gdr_capable,
+            CU_MEM_HANDLE_TYPE_NONE,
+        )
+    }
+
+    pub(super) fn pinned_device_vmm_with_handle_types(
+        device_ordinal: c_int,
+        gdr_capable: bool,
+        handle_types: c_uint,
+    ) -> Self {
         Self {
             r#type: CU_MEM_ALLOCATION_TYPE_PINNED,
-            requestedHandleTypes: CU_MEM_HANDLE_TYPE_NONE,
+            requestedHandleTypes: handle_types,
             location: CUmemLocation {
                 r#type: CU_MEM_LOCATION_TYPE_DEVICE,
                 id: device_ordinal,
@@ -153,6 +170,16 @@ impl CUmemAllocationProp {
             },
         }
     }
+}
+
+/// Exact C ABI layout of `CUmulticastObjectProp_v1` (32 bytes, align 8).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CUmulticastObjectProp {
+    pub(super) numDevices: c_uint,
+    pub(super) size: usize,
+    pub(super) handleTypes: u64,
+    pub(super) flags: u64,
 }
 
 /// Exact C ABI layout of `CUmemAccessDesc_v1` (12 bytes, align 4).
@@ -255,10 +282,17 @@ pub(super) const CUBLAS_COMPUTE_32F: c_int = 68;
 pub(super) const CUDA_R_32F: c_int = 0;
 pub(super) const CUDA_R_16F: c_int = 2;
 pub(super) const CUDA_R_16BF: c_int = 14;
+pub(super) const CUDA_R_8F_E4M3: c_int = 28;
+pub(super) const CUDA_R_8F_E5M2: c_int = 29;
 
 pub(super) const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
 pub(super) const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
+pub(super) const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
+pub(super) const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
+pub(super) const CUBLASLT_MATMUL_DESC_FAST_ACCUM: c_int = 25;
 pub(super) const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+pub(super) const CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK: c_int = 3;
+pub(super) const CUBLASLT_REDUCTION_SCHEME_NONE: u32 = 0;
 
 /// Exact C ABI layout of `cublasLtMatmulAlgo_t` (64 bytes, align 8).
 #[repr(C)]
@@ -296,9 +330,11 @@ pub(super) fn dtype_to_cuda_data_type(dtype: DType) -> Result<c_int, CudaError> 
         DType::F32 => Ok(CUDA_R_32F),
         DType::F16 => Ok(CUDA_R_16F),
         DType::BF16 => Ok(CUDA_R_16BF),
+        DType::FP8E4M3 => Ok(CUDA_R_8F_E4M3),
+        DType::FP8E5M2 => Ok(CUDA_R_8F_E5M2),
         other => Err(CudaError::verify(
             "cublasLt.dtype",
-            "F32, F16, or BF16",
+            "F32, F16, BF16, FP8E4M3, or FP8E5M2",
             format!("{other:?}"),
             "unsupported matrix dtype for cuBLASLt GEMM",
         )),
@@ -365,10 +401,15 @@ impl DynLib {
             let Ok(c_name) = CString::new(cand) else {
                 continue;
             };
-            // SAFETY: `c_name` is a valid NUL-terminated C string. `RTLD_NOW | RTLD_LOCAL`
-            // resolves all library symbols eagerly without polluting global symbol lookup.
-            let handle =
-                unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            // SAFETY: `c_name` is a valid NUL-terminated C string. `RTLD_NOW | RTLD_LOCAL |
+            // RTLD_NODELETE` resolves symbols eagerly without global namespace pollution and keeps
+            // CUDA/NCCL shared libraries resident across process teardown.
+            let handle = unsafe {
+                libc::dlopen(
+                    c_name.as_ptr(),
+                    libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+                )
+            };
             if !handle.is_null() {
                 return Ok(Self {
                     handle,
@@ -533,6 +574,35 @@ pub(super) struct CudaDriver {
     pub(super) cuMemUnmap: unsafe extern "C" fn(CUdeviceptr, usize) -> CUresult,
     pub(super) cuMemSetAccess:
         unsafe extern "C" fn(CUdeviceptr, usize, *const CUmemAccessDesc, usize) -> CUresult,
+    pub(super) cuMemExportToShareableHandle: Option<
+        unsafe extern "C" fn(*mut c_void, CUmemGenericAllocationHandle, c_uint, u64) -> CUresult,
+    >,
+    pub(super) cuMemImportFromShareableHandle: Option<
+        unsafe extern "C" fn(*mut CUmemGenericAllocationHandle, *mut c_void, c_uint) -> CUresult,
+    >,
+    pub(super) cuMulticastCreate: Option<
+        unsafe extern "C" fn(
+            *mut CUmemGenericAllocationHandle,
+            *const CUmulticastObjectProp,
+        ) -> CUresult,
+    >,
+    pub(super) cuMulticastAddDevice:
+        Option<unsafe extern "C" fn(CUmemGenericAllocationHandle, CUdevice) -> CUresult>,
+    pub(super) cuMulticastBindMem: Option<
+        unsafe extern "C" fn(
+            CUmemGenericAllocationHandle,
+            usize,
+            CUmemGenericAllocationHandle,
+            usize,
+            usize,
+            u64,
+        ) -> CUresult,
+    >,
+    pub(super) cuMulticastUnbind: Option<
+        unsafe extern "C" fn(CUmemGenericAllocationHandle, CUdevice, usize, usize) -> CUresult,
+    >,
+    pub(super) cuMulticastGetGranularity:
+        Option<unsafe extern "C" fn(*mut usize, *const CUmulticastObjectProp, c_uint) -> CUresult>,
 
     pub(super) cuStreamCreate: unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult,
     pub(super) cuStreamDestroy: unsafe extern "C" fn(CUstream) -> CUresult,
@@ -625,6 +695,13 @@ impl CudaDriver {
             cuMemMap: load_sym!(lib, "cuMemMap"),
             cuMemUnmap: load_sym!(lib, "cuMemUnmap"),
             cuMemSetAccess: load_sym!(lib, "cuMemSetAccess"),
+            cuMemExportToShareableHandle: load_opt_sym!(lib, "cuMemExportToShareableHandle"),
+            cuMemImportFromShareableHandle: load_opt_sym!(lib, "cuMemImportFromShareableHandle"),
+            cuMulticastCreate: load_opt_sym!(lib, "cuMulticastCreate"),
+            cuMulticastAddDevice: load_opt_sym!(lib, "cuMulticastAddDevice"),
+            cuMulticastBindMem: load_opt_sym!(lib, "cuMulticastBindMem"),
+            cuMulticastUnbind: load_opt_sym!(lib, "cuMulticastUnbind"),
+            cuMulticastGetGranularity: load_opt_sym!(lib, "cuMulticastGetGranularity"),
 
             cuStreamCreate: load_sym!(lib, "cuStreamCreate"),
             cuStreamDestroy: load_sym!(lib, "cuStreamDestroy_v2"),
@@ -734,6 +811,16 @@ pub(super) struct CublasLtLib {
         *mut cublasLtMatmulHeuristicResult_t,
         *mut c_int,
     ) -> cublasStatus_t,
+    pub(super) cublasLtMatmulAlgoCheck: unsafe extern "C" fn(
+        cublasLtHandle_t,
+        cublasLtMatmulDesc_t,
+        cublasLtMatrixLayout_t,
+        cublasLtMatrixLayout_t,
+        cublasLtMatrixLayout_t,
+        cublasLtMatrixLayout_t,
+        *const cublasLtMatmulAlgo_t,
+        *mut cublasLtMatmulHeuristicResult_t,
+    ) -> cublasStatus_t,
     pub(super) cublasLtMatmul: unsafe extern "C" fn(
         cublasLtHandle_t,
         cublasLtMatmulDesc_t,
@@ -793,6 +880,7 @@ impl CublasLtLib {
                 "cublasLtMatmulPreferenceSetAttribute"
             ),
             cublasLtMatmulAlgoGetHeuristic: load_sym!(lib, "cublasLtMatmulAlgoGetHeuristic"),
+            cublasLtMatmulAlgoCheck: load_sym!(lib, "cublasLtMatmulAlgoCheck"),
             cublasLtMatmul: load_sym!(lib, "cublasLtMatmul"),
             _lib: lib,
         })
@@ -838,6 +926,202 @@ impl CublasLtLib {
     }
 }
 
+// ============================================================================
+// Lazily loaded NCCL 2.x library table (`libnccl.so.2`)
+// ============================================================================
+
+#[repr(C)]
+pub(super) struct ncclCommOpaque {
+    _private: [u8; 0],
+}
+
+pub(super) type ncclResult_t = c_int;
+pub(super) type ncclRedOp_t = c_int;
+pub(super) type ncclDataType_t = c_int;
+pub(super) type ncclComm_t = *mut ncclCommOpaque;
+
+pub(super) const NCCL_SUCCESS: ncclResult_t = 0;
+
+pub(super) const NCCL_SUM: ncclRedOp_t = 0;
+
+pub(super) const NCCL_INT8: ncclDataType_t = 0;
+pub(super) const NCCL_UINT8: ncclDataType_t = 1;
+pub(super) const NCCL_INT32: ncclDataType_t = 2;
+pub(super) const NCCL_UINT32: ncclDataType_t = 3;
+pub(super) const NCCL_INT64: ncclDataType_t = 4;
+pub(super) const NCCL_UINT64: ncclDataType_t = 5;
+pub(super) const NCCL_FLOAT16: ncclDataType_t = 6;
+pub(super) const NCCL_FLOAT32: ncclDataType_t = 7;
+pub(super) const NCCL_BFLOAT16: ncclDataType_t = 9;
+pub(super) const NCCL_FLOAT8E4M3: ncclDataType_t = 10;
+pub(super) const NCCL_FLOAT8E5M2: ncclDataType_t = 11;
+
+pub(super) const NCCL_UNIQUE_ID_BYTES: usize = 128;
+
+/// Exact C ABI layout of `ncclUniqueId` (128 opaque bytes, stored as `u8`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct ncclUniqueId {
+    pub(super) internal: [u8; NCCL_UNIQUE_ID_BYTES],
+}
+
+impl Default for ncclUniqueId {
+    fn default() -> Self {
+        Self {
+            internal: [0u8; NCCL_UNIQUE_ID_BYTES],
+        }
+    }
+}
+
+/// Maps `DType` to `ncclDataType_t` supported by NCCL collectives and P2P transfers.
+pub(super) fn dtype_to_nccl_data_type(dtype: DType) -> Result<ncclDataType_t, CudaError> {
+    match dtype {
+        DType::I8 => Ok(NCCL_INT8),
+        DType::U8 | DType::FP8E8M0 => Ok(NCCL_UINT8),
+        DType::I32 => Ok(NCCL_INT32),
+        DType::U32 => Ok(NCCL_UINT32),
+        DType::I64 => Ok(NCCL_INT64),
+        DType::U64 => Ok(NCCL_UINT64),
+        DType::F16 => Ok(NCCL_FLOAT16),
+        DType::F32 => Ok(NCCL_FLOAT32),
+        DType::BF16 => Ok(NCCL_BFLOAT16),
+        DType::FP8E4M3 => Ok(NCCL_FLOAT8E4M3),
+        DType::FP8E5M2 => Ok(NCCL_FLOAT8E5M2),
+        other => Err(CudaError::verify(
+            "nccl.dtype",
+            "NCCL-supported element dtype",
+            format!("{other:?}"),
+            "unsupported tensor dtype for NCCL collective or P2P transfer",
+        )),
+    }
+}
+
+pub(super) struct NcclLib {
+    _lib: DynLib,
+    pub(super) ncclGetUniqueId: unsafe extern "C" fn(*mut ncclUniqueId) -> ncclResult_t,
+    pub(super) ncclCommInitRank:
+        unsafe extern "C" fn(*mut ncclComm_t, c_int, ncclUniqueId, c_int) -> ncclResult_t,
+    pub(super) ncclCommDestroy: unsafe extern "C" fn(ncclComm_t) -> ncclResult_t,
+    pub(super) ncclCommAbort: unsafe extern "C" fn(ncclComm_t) -> ncclResult_t,
+    pub(super) ncclGetErrorString: unsafe extern "C" fn(ncclResult_t) -> *const c_char,
+    pub(super) ncclGroupStart: unsafe extern "C" fn() -> ncclResult_t,
+    pub(super) ncclGroupEnd: unsafe extern "C" fn() -> ncclResult_t,
+    pub(super) ncclAllReduce: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        usize,
+        ncclDataType_t,
+        ncclRedOp_t,
+        ncclComm_t,
+        CUstream,
+    ) -> ncclResult_t,
+    pub(super) ncclBroadcast: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        usize,
+        ncclDataType_t,
+        c_int,
+        ncclComm_t,
+        CUstream,
+    ) -> ncclResult_t,
+    pub(super) ncclAllGather: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        usize,
+        ncclDataType_t,
+        ncclComm_t,
+        CUstream,
+    ) -> ncclResult_t,
+    pub(super) ncclReduceScatter: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        usize,
+        ncclDataType_t,
+        ncclRedOp_t,
+        ncclComm_t,
+        CUstream,
+    ) -> ncclResult_t,
+    pub(super) ncclSend: unsafe extern "C" fn(
+        *const c_void,
+        usize,
+        ncclDataType_t,
+        c_int,
+        ncclComm_t,
+        CUstream,
+    ) -> ncclResult_t,
+    pub(super) ncclRecv: unsafe extern "C" fn(
+        *mut c_void,
+        usize,
+        ncclDataType_t,
+        c_int,
+        ncclComm_t,
+        CUstream,
+    ) -> ncclResult_t,
+}
+
+static NCCL_LIB: OnceLock<Result<NcclLib, CudaError>> = OnceLock::new();
+
+impl NcclLib {
+    /// Lazily loads `libnccl.so.2` via runtime `dlopen` when a graph uses NCCL actions.
+    pub(super) fn load() -> Result<&'static Self, CudaError> {
+        NCCL_LIB
+            .get_or_init(Self::init_once)
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn init_once() -> Result<Self, CudaError> {
+        let lib = DynLib::open_any(
+            &[
+                "libnccl.so.2",
+                "libnccl.so",
+                "/lib/x86_64-linux-gnu/libnccl.so.2",
+                "/usr/lib/x86_64-linux-gnu/libnccl.so.2",
+            ],
+            "dlopen(libnccl.so.2)",
+        )?;
+        Ok(Self {
+            ncclGetUniqueId: load_sym!(lib, "ncclGetUniqueId"),
+            ncclCommInitRank: load_sym!(lib, "ncclCommInitRank"),
+            ncclCommDestroy: load_sym!(lib, "ncclCommDestroy"),
+            ncclCommAbort: load_sym!(lib, "ncclCommAbort"),
+            ncclGetErrorString: load_sym!(lib, "ncclGetErrorString"),
+            ncclGroupStart: load_sym!(lib, "ncclGroupStart"),
+            ncclGroupEnd: load_sym!(lib, "ncclGroupEnd"),
+            ncclAllReduce: load_sym!(lib, "ncclAllReduce"),
+            ncclBroadcast: load_sym!(lib, "ncclBroadcast"),
+            ncclAllGather: load_sym!(lib, "ncclAllGather"),
+            ncclReduceScatter: load_sym!(lib, "ncclReduceScatter"),
+            ncclSend: load_sym!(lib, "ncclSend"),
+            ncclRecv: load_sym!(lib, "ncclRecv"),
+            _lib: lib,
+        })
+    }
+
+    pub(super) fn error_string(&self, rc: ncclResult_t) -> String {
+        // SAFETY: `ncclGetErrorString` accepts any `ncclResult_t` and returns a static C string.
+        let p = unsafe { (self.ncclGetErrorString)(rc) };
+        if p.is_null() {
+            format!("ncclResult({rc})")
+        } else {
+            // SAFETY: Non-null pointer returned by `ncclGetErrorString` is a static NUL-terminated string.
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    }
+
+    pub(super) fn check(&self, rc: ncclResult_t, subject: &str) -> Result<(), CudaError> {
+        if rc == NCCL_SUCCESS {
+            return Ok(());
+        }
+        Err(CudaError::cuda_driver(
+            subject,
+            "ncclSuccess (0)",
+            format!("ncclResult({rc})"),
+            self.error_string(rc),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::mem::{align_of, offset_of, size_of};
@@ -867,10 +1151,28 @@ mod tests {
             CU_TENSOR_MAP_DATA_TYPE_UINT8
         );
         assert_eq!(
+            dtype_to_cuda_data_type(DType::FP8E4M3).unwrap(),
+            CUDA_R_8F_E4M3
+        );
+        assert_eq!(
+            dtype_to_cuda_data_type(DType::FP8E5M2).unwrap(),
+            CUDA_R_8F_E5M2
+        );
+        assert_eq!(
             dtype_to_cuda_data_type(DType::FP8E8M0)
                 .unwrap_err()
                 .category,
             makos_step::ErrorCategory::Verify
         );
+    }
+
+    #[test]
+    fn multicast_prop_and_nccl_abi_match_headers() {
+        assert_eq!(size_of::<CUmulticastObjectProp>(), 32);
+        assert_eq!(align_of::<CUmulticastObjectProp>(), 8);
+        assert_eq!(offset_of!(CUmulticastObjectProp, size), 8);
+        assert_eq!(offset_of!(CUmulticastObjectProp, handleTypes), 16);
+        assert_eq!(offset_of!(CUmulticastObjectProp, flags), 24);
+        assert_eq!(size_of::<ncclUniqueId>(), 128);
     }
 }

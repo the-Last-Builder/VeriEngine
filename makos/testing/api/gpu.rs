@@ -361,7 +361,7 @@ pub mod whitebox {
         pub fn wipe_vmm_when_gpu_empty(&mut self, wipe_pages: &[u32], wipe_slots: &[u32]) -> Result<(), CudaError>;
     }
 
-    /// Single-GPU online CUDA execution engine.
+    /// Online CUDA execution engine (single-GPU and multi-process distributed).
     // traits: Send
     pub struct Engine { /* opaque */ }
     impl Engine {
@@ -370,7 +370,8 @@ pub mod whitebox {
         /// Loads a [`VerifiedStepGraph`] bound to pre-allocated shared [`StatePools`].
         pub fn from_state_pools(state_pools: Arc<StatePools>, verified: VerifiedStepGraph, tensors: &dyn Tensors, config: EngineConfig) -> Result<Self, CudaError>;
         /// Hot-reloads a new [`VerifiedStepGraph`] at a step boundary while reusing 100% of resident
-        /// weights, carry buffers, permanent [`StatePools`], and compute streams.
+        /// weights, carry buffers, distributed VMM/Peer/Multicast/NCCL state, permanent
+        /// [`StatePools`], and compute streams.
         pub fn swap_graph(&mut self, new_verified: VerifiedStepGraph, artifact_roots: &[PathBuf]) -> Result<(), CudaError>;
         /// Overwrites all bound resident weights in place from `tensors` and re-executes all
         /// staging/weight-dependent `ProgramKind::Init` programs at identical permanent device
@@ -384,6 +385,10 @@ pub mod whitebox {
         pub fn state_pools_arc(&self) -> Arc<StatePools>;
         /// Snapshot of all permanent resident weight device addresses (for `swap_graph` invariants).
         pub fn weight_device_ptrs(&self) -> BTreeMap<String, u64>;
+        /// Snapshot of all permanent NVLS multicast virtual addresses (for `swap_graph` invariants).
+        pub fn multicast_device_ptrs(&self) -> BTreeMap<String, u64>;
+        /// Immediately aborts all initialized NCCL communicators without calling CUDA Driver APIs.
+        pub fn abort_comms(&self);
         /// Borrows the verified [`StepGraph`] metadata for the currently active graph.
         pub fn active_graph(&self) -> &StepGraph;
         /// Monotonic generation counter incremented on every [`Self::swap_graph`] hot swap.
@@ -486,6 +491,8 @@ pub mod whitebox {
         pub fn vmm_supported(&self) -> bool;
         /// Whether GPUDirect RDMA is supported for CUDA VMM allocations (`gpuDirectRDMACapable`).
         pub fn gdr_vmm_supported(&self) -> bool;
+        /// Whether hardware NVLS / switch multicast (`cuMulticast*`) is supported on this device.
+        pub fn multicast_supported(&self) -> bool;
         /// Maximum opt-in dynamic shared memory per block in bytes.
         pub fn max_optin_shared_mem(&self) -> u32;
         /// Device L2 cache capacity in bytes (`CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE`).
@@ -509,13 +516,15 @@ pub mod whitebox {
     impl Tensors for DeviceTensors {}
 
     /// Runtime options for [`Engine`].
-    // traits: Clone, Debug, Default, Send, Sync
+    // traits: Debug, Default, Send, Sync
     pub struct EngineConfig {
         pub artifact_roots: Vec<PathBuf>,
         pub ranks: RankAssignment,
         pub weight_bindings: WeightBindings,
         pub eager_mode: bool,
         pub disable_workspace_reuse: bool,
+        pub batch_invariant: bool,
+        pub bootstrap: BTreeMap<String, UnixGroupBootstrap>,
     }
 
     /// Offline debug & inspection view borrowing an [`Engine`].
@@ -635,6 +644,30 @@ pub mod whitebox {
         /// dedicated transfer stream using a non-blocking bidirectional CUDA event fence against
         /// `compute_stream`.
         pub fn apply_copy_plan_async(&self, plan: &CopyPlan, compute_stream: ComputeStreamRef<'_>) -> Result<(), CudaError>;
+    }
+
+    /// Star-topology Unix domain socket group bootstrap shared across multi-process GPU workers.
+    // traits: Debug, Send, Sync
+    pub struct UnixGroupBootstrap { /* opaque */ }
+    impl UnixGroupBootstrap {
+        /// Connects a multi-process group in star topology via `<socket_dir>/makos-bootstrap-<group>.sock`.
+        pub fn bind_or_connect(socket_dir: &Path, group_name: impl Into<String>, rank: u32, world_size: u32, timeout: Duration) -> Result<Self, CudaError>;
+        /// Creates a [`UnixGroupBootstrap`] directly from pre-connected star-topology `UnixStream`s.
+        pub fn from_streams_root(group_name: impl Into<String>, peers: Vec<UnixStream>) -> Result<Self, CudaError>;
+        /// Creates a non-root [`UnixGroupBootstrap`] from a pre-connected `UnixStream` to rank 0.
+        pub fn from_stream_peer(group_name: impl Into<String>, rank: u32, world_size: u32, root: UnixStream) -> Result<Self, CudaError>;
+        /// Rank of this worker within the group (`0..world_size`).
+        pub fn rank(&self) -> u32;
+        /// Number of workers in this topology group.
+        pub fn world_size(&self) -> u32;
+        /// Gathers variable-length byte slices from all ranks in rank order `0..world_size`.
+        pub fn all_gather_bytes(&mut self, local: &[u8]) -> Result<Vec<Vec<u8>>, CudaError>;
+        /// Host-side group synchronization barrier across all ranks.
+        pub fn barrier(&mut self) -> Result<(), CudaError>;
+        /// Exchanges one POSIX file descriptor per rank across the group via `SCM_RIGHTS`.
+        pub fn exchange_fds(&mut self, local_fd: BorrowedFd<'_>) -> Result<Vec<Option<OwnedFd>>, CudaError>;
+        /// Broadcasts a single POSIX file descriptor from rank `0` to all non-root ranks via `SCM_RIGHTS`.
+        pub fn broadcast_fd_from_root(&mut self, root_fd: Option<BorrowedFd<'_>>) -> Result<Option<OwnedFd>, CudaError>;
     }
 
     /// Resolved flat dynamic-variable handle valid for the active compiled graph.

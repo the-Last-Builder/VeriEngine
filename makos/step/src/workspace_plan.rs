@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::{
     BufId, BufferKind, CallArg, CallId, DimExpr, LocalIdx, ProgramDecl, ProgramId, StepGraphIr,
-    max_dim_bound, substitute_dim_params,
+    max_dim_bound_with_groups, substitute_dim_params,
 };
 use crate::schedule::ScheduleAnalysis;
 use crate::verify::VerifiedStepGraph;
@@ -111,7 +111,7 @@ pub fn plan_workspace_reuse(verified: &VerifiedStepGraph) -> WorkspacePlan {
             for (l_idx, local) in (0u16..).zip(&op.locals) {
                 let bytes = substitute_dim_params(&DimExpr::product(&local.shape), &dim_bindings)
                     .ok()
-                    .and_then(|e| max_dim_bound(&e, &graph.vars).ok())
+                    .and_then(|e| max_dim_bound_with_groups(&e, &graph.vars, &graph.groups).ok())
                     .and_then(|elems| local.dtype.bytes_for_elements(elems))
                     .unwrap_or(0);
                 let key = CallLocalKey {
@@ -245,7 +245,13 @@ fn record_program_conflicts(
         let mut touched = BTreeSet::new();
         for arg in &call.args {
             if let CallArg::Buffer { buf, .. } = arg {
-                let item = AllocItem::Workspace(*buf);
+                let target_buf = match graph.buf(*buf).map(|b| b.kind) {
+                    Some(
+                        BufferKind::Peer { target, .. } | BufferKind::Multicast { target, .. },
+                    ) => target,
+                    _ => *buf,
+                };
+                let item = AllocItem::Workspace(target_buf);
                 if sizes.contains_key(&item) && touched.insert(item) {
                     item_uses.entry(item).or_default().push(idx);
                 }

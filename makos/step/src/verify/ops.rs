@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 
 use crate::ir::{
-    Access, DType, Diagnostic, DimExpr, KernelArg, LaunchAction, LaunchSpec, OpDecl, OpId,
-    OpResource, PackStruct, ParamIdx, ParamKind, ResourceSlice, TensorMapDecl, WhenRange,
-    collect_dim_params, collect_dim_vars,
+    Access, CollectiveOp, DType, Diagnostic, DimExpr, GroupId, KernelArg, LaunchAction, LaunchSpec,
+    OpDecl, OpId, OpResource, PackStruct, ParamIdx, ParamKind, ResourceSlice, TensorMapDecl,
+    WhenRange, collect_dim_groups, collect_dim_params, collect_dim_vars,
 };
 
 use super::{
@@ -133,17 +133,26 @@ impl<'a> VerifyCtx<'a> {
         }
 
         let mut is_collective = false;
+        let mut has_send = false;
         for (l_idx, spec) in op.launches.iter().enumerate() {
             let l_subj = format!("{subject}.launches[{l_idx}]");
             if let Some(when) = spec.when {
                 self.check_when_range(&format!("{l_subj}.when"), op, when);
             }
-            if matches!(spec.action, LaunchAction::Collective { .. }) {
-                is_collective = true;
+            match spec.action {
+                LaunchAction::Collective { .. } | LaunchAction::Recv { .. } => {
+                    is_collective = true;
+                }
+                LaunchAction::Send { .. } => {
+                    is_collective = true;
+                    has_send = true;
+                }
+                LaunchAction::Kernel { .. } | LaunchAction::Gemm { .. } => {}
             }
             self.check_launch_action(&l_subj, op, &spec.action);
         }
         self.op_is_collective.insert(op_id, is_collective);
+        self.op_has_send.insert(op_id, has_send);
 
         self.check_when_consistency(subject, &op.launches);
     }
@@ -158,6 +167,19 @@ impl<'a> VerifyCtx<'a> {
                 format!("referenced graph vars {graph_vars:?}"),
                 "op-internal DimExpr must not directly reference global graph vars (pass as ParamKind::Dim)",
             ));
+        }
+
+        let mut groups = BTreeSet::new();
+        collect_dim_groups(expr, &mut groups);
+        for g_id in groups {
+            if self.graph.group(g_id).is_none() {
+                self.errors.push(Diagnostic::verify(
+                    subject,
+                    format!("GroupId in 0..{}", self.graph.groups.len()),
+                    g_id.to_string(),
+                    "DimExpr::Rank references undeclared topology GroupId",
+                ));
+            }
         }
 
         let mut params = BTreeSet::new();
@@ -344,85 +366,279 @@ impl<'a> VerifyCtx<'a> {
                     self.check_kernel_arg(&format!("{subject}.args[{arg_idx}]"), op, arg, false);
                 }
             }
-            LaunchAction::Gemm {
-                a,
-                b,
-                d,
-                m,
-                n,
-                k,
-                accumulate,
-                ..
-            } => {
-                let a_dt = self.check_buffer_slice(&format!("{subject}.a"), op, a, true, false);
-                let b_dt = self.check_buffer_slice(&format!("{subject}.b"), op, b, true, false);
-                let d_dt =
-                    self.check_buffer_slice(&format!("{subject}.d"), op, d, *accumulate, true);
-                if let Some(dt) = a_dt
-                    && !matches!(dt, DType::F32 | DType::F16 | DType::BF16)
-                {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{subject}.a.dtype"),
-                        "F32, F16, or BF16",
-                        format!("{dt:?}"),
-                        "cuBLASLt GEMM matrix A dtype is unsupported",
-                    ));
-                }
-                if let (Some(ad), Some(bd)) = (a_dt, b_dt)
-                    && ad != bd
-                {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{subject}.b.dtype"),
-                        format!("{ad:?} (matching matrix A)"),
-                        format!("{bd:?}"),
-                        "cuBLASLt GEMM matrices A and B must have matching dtypes",
-                    ));
-                }
-                if let (Some(ad), Some(dd)) = (a_dt, d_dt)
-                    && dd != ad
-                    && dd != DType::F32
-                {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{subject}.d.dtype"),
-                        format!("{ad:?} or F32"),
-                        format!("{dd:?}"),
-                        "cuBLASLt GEMM output D must match A dtype or be F32",
-                    ));
-                }
-                self.check_op_dim_expr(&format!("{subject}.m"), op, m);
-                self.check_op_dim_expr(&format!("{subject}.n"), op, n);
-                self.check_op_dim_expr(&format!("{subject}.k"), op, k);
+            LaunchAction::Gemm { .. } => {
+                self.check_gemm_action(subject, op, action);
             }
-            LaunchAction::Collective {
+            LaunchAction::Collective { .. } => {
+                self.check_collective_action(subject, op, action);
+            }
+            LaunchAction::Send {
                 group,
+                peer,
                 src,
+                count,
+            } => {
+                self.check_p2p_peer(subject, *group, *peer, "Send");
+                let _ = self.check_buffer_slice(&format!("{subject}.src"), op, src, true, false);
+                self.check_op_dim_expr(&format!("{subject}.count"), op, count);
+            }
+            LaunchAction::Recv {
+                group,
+                peer,
                 dst,
                 count,
-                ..
             } => {
-                if group.index() >= self.graph.groups.len() {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{subject}.group"),
-                        format!("GroupId in 0..{}", self.graph.groups.len()),
-                        group.to_string(),
-                        "collective references undeclared topology GroupId",
-                    ));
-                }
-                let src_dt =
-                    self.check_buffer_slice(&format!("{subject}.src"), op, src, true, false);
-                let dst_dt =
-                    self.check_buffer_slice(&format!("{subject}.dst"), op, dst, false, true);
-                if let (Some(sd), Some(dd)) = (src_dt, dst_dt)
-                    && sd != dd
+                self.check_p2p_peer(subject, *group, *peer, "Recv");
+                let _ = self.check_buffer_slice(&format!("{subject}.dst"), op, dst, false, true);
+                self.check_op_dim_expr(&format!("{subject}.count"), op, count);
+            }
+        }
+    }
+
+    fn check_gemm_action(&mut self, subject: &str, op: &OpDecl, action: &LaunchAction) {
+        let LaunchAction::Gemm {
+            a,
+            b,
+            d,
+            m,
+            n,
+            k,
+            accumulate,
+            scale_a,
+            scale_b,
+            fast_accum,
+            ..
+        } = action
+        else {
+            return;
+        };
+        let a_dt = self.check_buffer_slice(&format!("{subject}.a"), op, a, true, false);
+        let b_dt = self.check_buffer_slice(&format!("{subject}.b"), op, b, true, false);
+        let d_dt = self.check_buffer_slice(&format!("{subject}.d"), op, d, *accumulate, true);
+        let is_fp8 = matches!(a_dt, Some(DType::FP8E4M3 | DType::FP8E5M2))
+            || matches!(b_dt, Some(DType::FP8E4M3 | DType::FP8E5M2));
+
+        if is_fp8 {
+            self.check_fp8_gemm_rules(subject, op, action, (a_dt, b_dt, d_dt));
+        } else {
+            if let Some(dt) = a_dt
+                && !matches!(dt, DType::F32 | DType::F16 | DType::BF16)
+            {
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.a.dtype"),
+                    "F32, F16, BF16, FP8E4M3, or FP8E5M2",
+                    format!("{dt:?}"),
+                    "cuBLASLt GEMM matrix A dtype is unsupported",
+                ));
+            }
+            if let (Some(ad), Some(bd)) = (a_dt, b_dt)
+                && ad != bd
+            {
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.b.dtype"),
+                    format!("{ad:?} (matching matrix A)"),
+                    format!("{bd:?}"),
+                    "cuBLASLt GEMM matrices A and B must have matching dtypes",
+                ));
+            }
+            if let (Some(ad), Some(dd)) = (a_dt, d_dt)
+                && dd != ad
+                && dd != DType::F32
+            {
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.d.dtype"),
+                    format!("{ad:?} or F32"),
+                    format!("{dd:?}"),
+                    "cuBLASLt GEMM output D must match A dtype or be F32",
+                ));
+            }
+            if scale_a.is_some() || scale_b.is_some() || *fast_accum {
+                self.errors.push(Diagnostic::verify(
+                    subject,
+                    "scale_a = None, scale_b = None, fast_accum = false for non-FP8 GEMM",
+                    format!(
+                        "scale_a={}, scale_b={}, fast_accum={fast_accum}",
+                        scale_a.is_some(),
+                        scale_b.is_some()
+                    ),
+                    "FP8 scale pointers and fast_accum are only valid on FP8 GEMM launches",
+                ));
+            }
+        }
+        self.check_op_dim_expr(&format!("{subject}.m"), op, m);
+        self.check_op_dim_expr(&format!("{subject}.n"), op, n);
+        self.check_op_dim_expr(&format!("{subject}.k"), op, k);
+    }
+
+    fn check_fp8_gemm_rules(
+        &mut self,
+        subject: &str,
+        op: &OpDecl,
+        action: &LaunchAction,
+        dtypes: (Option<DType>, Option<DType>, Option<DType>),
+    ) {
+        let LaunchAction::Gemm {
+            n,
+            k,
+            trans_a,
+            trans_b,
+            scale_a,
+            scale_b,
+            ..
+        } = action
+        else {
+            return;
+        };
+        let (a_dt, b_dt, d_dt) = dtypes;
+        if let (Some(ad), Some(bd)) = (a_dt, b_dt) {
+            let pair_ok = matches!(
+                (ad, bd),
+                (DType::FP8E4M3, DType::FP8E4M3)
+                    | (DType::FP8E4M3, DType::FP8E5M2)
+                    | (DType::FP8E5M2, DType::FP8E4M3)
+            );
+            if !pair_ok {
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.dtype"),
+                    "(FP8E4M3, FP8E4M3), (FP8E4M3, FP8E5M2), or (FP8E5M2, FP8E4M3)",
+                    format!("({ad:?}, {bd:?})"),
+                    "unsupported FP8 operand dtype pair for Hopper cuBLASLt GEMM",
+                ));
+            }
+        }
+        if let Some(dd) = d_dt
+            && !matches!(dd, DType::BF16 | DType::F16 | DType::F32)
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.d.dtype"),
+                "BF16, F16, or F32",
+                format!("{dd:?}"),
+                "FP8 cuBLASLt GEMM output D must be BF16, F16, or F32",
+            ));
+        }
+        if *trans_a || !*trans_b {
+            self.errors.push(Diagnostic::verify(
+                subject,
+                "trans_a = false, trans_b = true (Hopper TN layout)",
+                format!("trans_a = {trans_a}, trans_b = {trans_b}"),
+                "FP8 cuBLASLt GEMM requires row-major A * B^T (col-major TN) layout",
+            ));
+        }
+        for (label, scale) in [("scale_a", scale_a.as_ref()), ("scale_b", scale_b.as_ref())] {
+            if let Some(sl) = scale {
+                let s_dt =
+                    self.check_buffer_slice(&format!("{subject}.{label}"), op, sl, true, false);
+                if let Some(dt) = s_dt
+                    && dt != DType::F32
                 {
                     self.errors.push(Diagnostic::verify(
-                        format!("{subject}.dst.dtype"),
-                        format!("{sd:?} (matching src)"),
-                        format!("{dd:?}"),
-                        "collective src and dst must share the same dtype",
+                        format!("{subject}.{label}.dtype"),
+                        "DType::F32",
+                        format!("{dt:?}"),
+                        "FP8 GEMM tensor scale buffer must use DType::F32",
                     ));
                 }
-                self.check_op_dim_expr(&format!("{subject}.count"), op, count);
+            }
+        }
+        if k.is_const()
+            && let Ok(kv) = crate::ir::eval_dim_vars(k, &[])
+            && !kv.is_multiple_of(16)
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.k"),
+                "multiple of 16",
+                kv.to_string(),
+                "FP8 cuBLASLt GEMM inner dimension K must be a multiple of 16",
+            ));
+        }
+        if n.is_const()
+            && let Some(dd) = d_dt
+            && let Ok(nv) = crate::ir::eval_dim_vars(n, &[])
+            && let Some(row_bytes) = dd.bytes_for_elements(nv)
+            && !row_bytes.is_multiple_of(16)
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.n"),
+                "output row stride multiple of 16 bytes",
+                format!("n={nv} ({row_bytes} bytes)"),
+                "FP8 cuBLASLt GEMM output row stride must be 16-byte aligned",
+            ));
+        }
+    }
+
+    fn check_collective_action(&mut self, subject: &str, op: &OpDecl, action: &LaunchAction) {
+        let LaunchAction::Collective {
+            op: coll_op,
+            group,
+            src,
+            dst,
+            count,
+        } = action
+        else {
+            return;
+        };
+        if let Some(g) = self.graph.group(*group) {
+            match *coll_op {
+                CollectiveOp::Broadcast { root } if root >= g.size => {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{subject}.op.root"),
+                        format!("root in 0..{}", g.size),
+                        root.to_string(),
+                        "Broadcast root rank out of topology group bounds",
+                    ));
+                }
+                CollectiveOp::RingSendRecv { delta } if delta == 0 || delta >= g.size => {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{subject}.op.delta"),
+                        format!("delta in 1..{}", g.size),
+                        delta.to_string(),
+                        "RingSendRecv delta must be in 1..group.size",
+                    ));
+                }
+                _ => {}
+            }
+        } else {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.group"),
+                format!("GroupId in 0..{}", self.graph.groups.len()),
+                group.to_string(),
+                "collective references undeclared topology GroupId",
+            ));
+        }
+        let src_dt = self.check_buffer_slice(&format!("{subject}.src"), op, src, true, false);
+        let dst_dt = self.check_buffer_slice(&format!("{subject}.dst"), op, dst, false, true);
+        if let (Some(sd), Some(dd)) = (src_dt, dst_dt)
+            && sd != dd
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.dst.dtype"),
+                format!("{sd:?} (matching src)"),
+                format!("{dd:?}"),
+                "collective src and dst must share the same dtype",
+            ));
+        }
+        self.check_op_dim_expr(&format!("{subject}.count"), op, count);
+    }
+
+    fn check_p2p_peer(&mut self, subject: &str, group: GroupId, peer: u32, label: &str) {
+        match self.graph.group(group) {
+            Some(g) => {
+                if peer >= g.size {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{subject}.peer"),
+                        format!("peer in 0..{}", g.size),
+                        peer.to_string(),
+                        format!("{label} peer rank exceeds topology group size"),
+                    ));
+                }
+            }
+            None => {
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.group"),
+                    format!("GroupId in 0..{}", self.graph.groups.len()),
+                    group.to_string(),
+                    format!("{label} references undeclared topology GroupId"),
+                ));
             }
         }
     }
@@ -717,8 +933,12 @@ impl<'a> VerifyCtx<'a> {
                 "TensorMap strides length must equal dims.len() - 1",
             ));
         }
-        for (i, &d) in tm.dims.iter().enumerate() {
-            if d == 0 || d > TMA_MAX_GLOBAL_DIM {
+        for (i, d_expr) in tm.dims.iter().enumerate() {
+            self.check_op_dim_expr(&format!("{subject}.dims[{i}]"), op, d_expr);
+            if d_expr.is_const()
+                && let Ok(d) = crate::ir::eval_dim_vars(d_expr, &[])
+                && (d == 0 || d > TMA_MAX_GLOBAL_DIM)
+            {
                 self.errors.push(Diagnostic::verify(
                     format!("{subject}.dims[{i}]"),
                     format!("1..={TMA_MAX_GLOBAL_DIM}"),
@@ -737,8 +957,20 @@ impl<'a> VerifyCtx<'a> {
                 ));
             }
         }
-        for (i, &st) in tm.strides.iter().enumerate() {
-            if st == 0 || !st.is_multiple_of(TMA_ALIGNMENT_BYTES) || st > TMA_MAX_GLOBAL_STRIDE {
+        for (i, st_expr) in tm.strides.iter().enumerate() {
+            self.check_op_dim_expr(&format!("{subject}.strides[{i}]"), op, st_expr);
+            if !expr_divisible_by_const(st_expr, TMA_ALIGNMENT_BYTES) {
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.strides[{i}]"),
+                    "statically 16-byte aligned DimExpr",
+                    format!("{st_expr:?}"),
+                    "TensorMap outer stride must be statically provably 16-byte aligned",
+                ));
+            }
+            if st_expr.is_const()
+                && let Ok(st) = crate::ir::eval_dim_vars(st_expr, &[])
+                && (st == 0 || st > TMA_MAX_GLOBAL_STRIDE)
+            {
                 self.errors.push(Diagnostic::verify(
                     format!("{subject}.strides[{i}]"),
                     format!("positive 16-byte aligned <= {TMA_MAX_GLOBAL_STRIDE}"),
@@ -747,7 +979,13 @@ impl<'a> VerifyCtx<'a> {
                 ));
             }
         }
-        if rank > 0 && tm.strides.len() + 1 == rank && tensormap_footprint_bytes(tm).is_none() {
+        let all_static =
+            tm.dims.iter().all(DimExpr::is_const) && tm.strides.iter().all(DimExpr::is_const);
+        if all_static
+            && rank > 0
+            && tm.strides.len() + 1 == rank
+            && tensormap_footprint_bytes(tm).is_none()
+        {
             self.errors.push(Diagnostic::verify(
                 subject,
                 "computable TMA byte footprint fitting in u64",
@@ -758,9 +996,31 @@ impl<'a> VerifyCtx<'a> {
     }
 }
 
+fn expr_divisible_by_const(expr: &DimExpr, divisor: u64) -> bool {
+    match expr {
+        DimExpr::Const(v) => v.is_multiple_of(divisor),
+        DimExpr::Var(_) | DimExpr::Param(_) | DimExpr::Rank(_) | DimExpr::CeilDiv(_, _) => false,
+        DimExpr::Add(a, b) => {
+            expr_divisible_by_const(a, divisor) && expr_divisible_by_const(b, divisor)
+        }
+        DimExpr::Mul(a, b) => {
+            expr_divisible_by_const(a, divisor) || expr_divisible_by_const(b, divisor)
+        }
+        DimExpr::Clamp {
+            expr: inner,
+            start,
+            len,
+        } => {
+            expr_divisible_by_const(inner, divisor)
+                && start.is_multiple_of(divisor)
+                && len.is_multiple_of(divisor)
+        }
+    }
+}
+
 fn check_expr_divisors(subject: &str, expr: &DimExpr, errors: &mut crate::ir::VerifyErrors) {
     match expr {
-        DimExpr::Const(_) | DimExpr::Var(_) | DimExpr::Param(_) => {}
+        DimExpr::Const(_) | DimExpr::Var(_) | DimExpr::Param(_) | DimExpr::Rank(_) => {}
         DimExpr::Add(a, b) | DimExpr::Mul(a, b) => {
             check_expr_divisors(subject, a, errors);
             check_expr_divisors(subject, b, errors);

@@ -105,6 +105,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
                 eager_mode: true,
                 disable_workspace_reuse: true,
                 weight_bindings: bundle.package.weight_bindings(),
+                ..EngineConfig::default()
             },
         )?;
         let disk_after_a = store.bytes_read_from_disk();

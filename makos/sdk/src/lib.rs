@@ -46,9 +46,7 @@ pub mod step {
 /// Declarative checkpoint weight bindings, SPMD rank sharding, and safetensors utilities.
 pub mod weights {
     #[doc(inline)]
-    pub use makos_weights::{
-        RankAssignment, ShardAxis, WeightBind, WeightBindings, WeightShard, write_safetensors,
-    };
+    pub use makos_weights::{RankAssignment, WeightBind, WeightBindings, write_safetensors};
 }
 
 /// Model-package contract, serving-role bindings, step batch I/O, and tokenizer hooks.

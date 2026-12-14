@@ -470,6 +470,8 @@ pub enum DimExpr {
     Var(VarId),
     /// References an op's own `ParamKind::Dim` parameter (valid only inside `OpDecl`).
     Param(ParamIdx),
+    /// Load-time resolved 0-based SPMD rank index (`0..group.size`) within topology `GroupId`.
+    Rank(GroupId),
     Add(Box<DimExpr>, Box<DimExpr>),
     Mul(Box<DimExpr>, Box<DimExpr>),
     CeilDiv(Box<DimExpr>, u64),
@@ -488,6 +490,8 @@ pub enum DimExprError {
     UnboundVar { id: VarId },
     /// Referenced op parameter index was out of range or not a `Dim` param.
     UnboundParam { idx: ParamIdx },
+    /// Referenced topology group ID was out of range or had zero size.
+    UnboundGroup { id: GroupId },
     /// `Var` appeared inside an `OpDecl` or `Param` appeared outside an `OpDecl`.
     IllegalScope { detail: String },
     /// `CeilDiv` divisor evaluated to zero.
@@ -503,6 +507,7 @@ impl fmt::Display for DimExprError {
         match self {
             DimExprError::UnboundVar { id } => write!(f, "unbound var `{id}`"),
             DimExprError::UnboundParam { idx } => write!(f, "unbound dim param `{idx}`"),
+            DimExprError::UnboundGroup { id } => write!(f, "unbound or zero-size group `{id}`"),
             DimExprError::IllegalScope { detail } => f.write_str(detail),
             DimExprError::DivisionByZero => f.write_str("ceil_div divisor must be >= 1, got 0"),
             DimExprError::MulOverflow { lhs, rhs } => write!(f, "overflow in mul({lhs}, {rhs})"),
@@ -530,6 +535,12 @@ impl DimExpr {
     #[must_use]
     pub const fn param(idx: ParamIdx) -> Self {
         Self::Param(idx)
+    }
+
+    /// Reference to the 0-based SPMD rank index (`0..group.size`) within topology `group`.
+    #[must_use]
+    pub const fn rank(group: GroupId) -> Self {
+        Self::Rank(group)
     }
 
     /// Computes `ceil_div(self, divisor)`.
@@ -588,14 +599,43 @@ impl DimExpr {
         acc
     }
 
-    /// Returns `true` when this expression contains neither `Var` nor `Param` references.
+    /// Returns `true` when this expression is a rank-invariant constant (no `Var`, `Param`, or `Rank`).
     #[must_use]
     pub fn is_const(&self) -> bool {
         match self {
             DimExpr::Const(_) => true,
-            DimExpr::Var(_) | DimExpr::Param(_) => false,
+            DimExpr::Var(_) | DimExpr::Param(_) | DimExpr::Rank(_) => false,
             DimExpr::Add(a, b) | DimExpr::Mul(a, b) => a.is_const() && b.is_const(),
             DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => inner.is_const(),
+        }
+    }
+
+    /// Returns `true` when this expression contains no runtime `Var` or `Param` references
+    /// (allowing load-time-resolved `DimExpr::Rank`).
+    #[must_use]
+    pub fn has_no_runtime_vars(&self) -> bool {
+        match self {
+            DimExpr::Const(_) | DimExpr::Rank(_) => true,
+            DimExpr::Var(_) | DimExpr::Param(_) => false,
+            DimExpr::Add(a, b) | DimExpr::Mul(a, b) => {
+                a.has_no_runtime_vars() && b.has_no_runtime_vars()
+            }
+            DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => {
+                inner.has_no_runtime_vars()
+            }
+        }
+    }
+
+    /// Returns `true` when this expression references any `DimExpr::Rank`.
+    #[must_use]
+    pub fn contains_rank(&self) -> bool {
+        match self {
+            DimExpr::Rank(_) => true,
+            DimExpr::Const(_) | DimExpr::Var(_) | DimExpr::Param(_) => false,
+            DimExpr::Add(a, b) | DimExpr::Mul(a, b) => a.contains_rank() || b.contains_rank(),
+            DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => {
+                inner.contains_rank()
+            }
         }
     }
 }
@@ -603,7 +643,7 @@ impl DimExpr {
 /// Collects all graph-level [`VarId`] references in `expr`.
 pub fn collect_dim_vars(expr: &DimExpr, out: &mut BTreeSet<VarId>) {
     match expr {
-        DimExpr::Const(_) | DimExpr::Param(_) => {}
+        DimExpr::Const(_) | DimExpr::Param(_) | DimExpr::Rank(_) => {}
         DimExpr::Var(id) => {
             out.insert(*id);
         }
@@ -617,10 +657,27 @@ pub fn collect_dim_vars(expr: &DimExpr, out: &mut BTreeSet<VarId>) {
     }
 }
 
+/// Collects all topology [`GroupId`] references from `DimExpr::Rank` nodes in `expr`.
+pub fn collect_dim_groups(expr: &DimExpr, out: &mut BTreeSet<GroupId>) {
+    match expr {
+        DimExpr::Const(_) | DimExpr::Var(_) | DimExpr::Param(_) => {}
+        DimExpr::Rank(id) => {
+            out.insert(*id);
+        }
+        DimExpr::Add(a, b) | DimExpr::Mul(a, b) => {
+            collect_dim_groups(a, out);
+            collect_dim_groups(b, out);
+        }
+        DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => {
+            collect_dim_groups(inner, out);
+        }
+    }
+}
+
 /// Collects all op-local [`ParamIdx`] references in `expr`.
 pub(crate) fn collect_dim_params(expr: &DimExpr, out: &mut BTreeSet<ParamIdx>) {
     match expr {
-        DimExpr::Const(_) | DimExpr::Var(_) => {}
+        DimExpr::Const(_) | DimExpr::Var(_) | DimExpr::Rank(_) => {}
         DimExpr::Param(idx) => {
             out.insert(*idx);
         }
@@ -641,6 +698,7 @@ pub fn substitute_dim_params(
 ) -> Result<DimExpr, DimExprError> {
     match expr {
         DimExpr::Const(v) => Ok(DimExpr::Const(*v)),
+        DimExpr::Rank(g) => Ok(DimExpr::Rank(*g)),
         DimExpr::Var(id) => Err(DimExprError::IllegalScope {
             detail: format!("op-scoped DimExpr must not reference graph var `{id}`"),
         }),
@@ -666,28 +724,31 @@ pub fn substitute_dim_params(
     }
 }
 
-fn eval_dim_with<FV, FP>(
+fn eval_dim_with<FV, FP, FG>(
     expr: &DimExpr,
     resolve_var: &FV,
     resolve_param: &FP,
+    resolve_rank: &FG,
 ) -> Result<u64, DimExprError>
 where
     FV: Fn(VarId) -> Result<u64, DimExprError>,
     FP: Fn(ParamIdx) -> Result<u64, DimExprError>,
+    FG: Fn(GroupId) -> Result<u64, DimExprError>,
 {
     match expr {
         DimExpr::Const(v) => Ok(*v),
         DimExpr::Var(id) => resolve_var(*id),
         DimExpr::Param(idx) => resolve_param(*idx),
+        DimExpr::Rank(id) => resolve_rank(*id),
         DimExpr::Add(a, b) => {
-            let lhs = eval_dim_with(a, resolve_var, resolve_param)?;
-            let rhs = eval_dim_with(b, resolve_var, resolve_param)?;
+            let lhs = eval_dim_with(a, resolve_var, resolve_param, resolve_rank)?;
+            let rhs = eval_dim_with(b, resolve_var, resolve_param, resolve_rank)?;
             lhs.checked_add(rhs)
                 .ok_or(DimExprError::AddOverflow { lhs, rhs })
         }
         DimExpr::Mul(a, b) => {
-            let lhs = eval_dim_with(a, resolve_var, resolve_param)?;
-            let rhs = eval_dim_with(b, resolve_var, resolve_param)?;
+            let lhs = eval_dim_with(a, resolve_var, resolve_param, resolve_rank)?;
+            let rhs = eval_dim_with(b, resolve_var, resolve_param, resolve_rank)?;
             lhs.checked_mul(rhs)
                 .ok_or(DimExprError::MulOverflow { lhs, rhs })
         }
@@ -695,18 +756,28 @@ where
             if *divisor == 0 {
                 return Err(DimExprError::DivisionByZero);
             }
-            let val = eval_dim_with(inner, resolve_var, resolve_param)?;
+            let val = eval_dim_with(inner, resolve_var, resolve_param, resolve_rank)?;
             Ok(val.div_ceil(*divisor))
         }
         DimExpr::Clamp { expr, start, len } => {
-            let val = eval_dim_with(expr, resolve_var, resolve_param)?;
+            let val = eval_dim_with(expr, resolve_var, resolve_param, resolve_rank)?;
             Ok(val.saturating_sub(*start).min(*len))
         }
     }
 }
 
-/// Evaluates a graph-scoped [`DimExpr`] against dense runtime variable values indexed by [`VarId`].
+/// Evaluates a rank-free graph-scoped [`DimExpr`] against dense runtime variable values indexed by [`VarId`].
 pub fn eval_dim_vars(expr: &DimExpr, var_vals: &[u64]) -> Result<u64, DimExprError> {
+    eval_dim_vars_with_ranks(expr, var_vals, &[])
+}
+
+/// Evaluates a graph-scoped [`DimExpr`] against dense runtime variable values indexed by [`VarId`]
+/// and local group ranks indexed by [`GroupId`].
+pub fn eval_dim_vars_with_ranks(
+    expr: &DimExpr,
+    var_vals: &[u64],
+    group_ranks: &[u32],
+) -> Result<u64, DimExprError> {
     eval_dim_with(
         expr,
         &|id| {
@@ -720,11 +791,27 @@ pub fn eval_dim_vars(expr: &DimExpr, var_vals: &[u64]) -> Result<u64, DimExprErr
                 detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
             })
         },
+        &|id| {
+            group_ranks
+                .get(id.index())
+                .map(|&r| u64::from(r))
+                .ok_or(DimExprError::UnboundGroup { id })
+        },
     )
 }
 
-/// Evaluates the exact static upper bound of `expr` using each variable's declared `max`.
+/// Evaluates the exact static upper bound of a rank-free `expr` using each variable's declared `max`.
 pub fn max_dim_bound(expr: &DimExpr, vars: &[VarDecl]) -> Result<u64, DimExprError> {
+    max_dim_bound_with_groups(expr, vars, &[])
+}
+
+/// Evaluates the exact static upper bound of `expr` using each variable's declared `max` and
+/// `group.size - 1` for each [`DimExpr::Rank`].
+pub fn max_dim_bound_with_groups(
+    expr: &DimExpr,
+    vars: &[VarDecl],
+    groups: &[GroupDecl],
+) -> Result<u64, DimExprError> {
     eval_dim_with(
         expr,
         &|id| {
@@ -737,11 +824,23 @@ pub fn max_dim_bound(expr: &DimExpr, vars: &[VarDecl]) -> Result<u64, DimExprErr
                 detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
             })
         },
+        &|id| {
+            groups
+                .get(id.index())
+                .and_then(|g| g.size.checked_sub(1))
+                .map(u64::from)
+                .ok_or(DimExprError::UnboundGroup { id })
+        },
     )
 }
 
-/// Evaluates the exact static lower bound of `expr` using `1` for every declared runtime variable.
-pub(crate) fn min_dim_bound(expr: &DimExpr, vars: &[VarDecl]) -> Result<u64, DimExprError> {
+/// Evaluates the exact static lower bound of `expr` using `1` for every declared runtime variable
+/// and `0` for every declared [`DimExpr::Rank`].
+pub(crate) fn min_dim_bound(
+    expr: &DimExpr,
+    vars: &[VarDecl],
+    groups: &[GroupDecl],
+) -> Result<u64, DimExprError> {
     eval_dim_with(
         expr,
         &|id| {
@@ -755,6 +854,13 @@ pub(crate) fn min_dim_bound(expr: &DimExpr, vars: &[VarDecl]) -> Result<u64, Dim
             Err(DimExprError::IllegalScope {
                 detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
             })
+        },
+        &|id| {
+            groups
+                .get(id.index())
+                .filter(|g| g.size > 0)
+                .map(|_| 0u64)
+                .ok_or(DimExprError::UnboundGroup { id })
         },
     )
 }
@@ -895,8 +1001,11 @@ pub enum BufferKind {
     Workspace,
     /// Persistent fixed-size read-write buffer preserved across steps and graph swaps.
     Carry,
-    /// Read-only multi-GPU base-address table (`u64[group.size]`) populated during peer connect.
-    Peer { group: GroupId },
+    /// Read-only multi-GPU base-address table (`u64[group.size]`) populated during peer connect
+    /// from the exported unicast VMM backing of `target`.
+    Peer { group: GroupId, target: BufId },
+    /// Hardware NVSwitch multicast VA alias (`cuMulticast*`) mapped over `target`'s exported VMM backing.
+    Multicast { group: GroupId, target: BufId },
 }
 
 /// Strongly typed buffer declaration with explicit element shape.
@@ -1082,17 +1191,18 @@ pub enum SwizzleMode {
     B128,
 }
 
-/// Declarative 128-byte TMA tensor map encoded at load time via `cuTensorMapEncodeTiled`.
+/// Declarative 128-byte TMA tensor map encoded via `cuTensorMapEncodeTiled` (at load time when
+/// constant or per bucketed capture/launch when dynamic).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TensorMapDecl {
     pub base: OpResource,
     pub dtype: DType,
     /// Global tensor dimensions (innermost dimension first; rank 1..=5).
-    pub dims: Vec<u64>,
+    pub dims: Vec<DimExpr>,
     /// Tile box dimensions (same rank as `dims`; each in `1..=256`).
     pub box_dims: Vec<u32>,
     /// Outer byte strides (`dims.len() - 1` entries, each 16-byte aligned).
-    pub strides: Vec<u64>,
+    pub strides: Vec<DimExpr>,
     pub swizzle: SwizzleMode,
 }
 
@@ -1182,6 +1292,15 @@ pub enum CollectiveOp {
     AllGather,
     ReduceScatter,
     AllToAll,
+    /// Broadcast `count` elements from `root` to all ranks in `group`.
+    Broadcast {
+        root: u32,
+    },
+    /// Deadlock-free SPMD ring exchange: rank `r` sends `src` to `(r + delta) % W` and receives
+    /// `dst` from `(r + W - delta) % W` inside one `ncclGroupStart..ncclGroupEnd`.
+    RingSendRecv {
+        delta: u32,
+    },
 }
 
 /// Typed GPU execution action eliminating invalid field combinations at compile time.
@@ -1209,12 +1328,35 @@ pub enum LaunchAction {
         trans_a: bool,
         trans_b: bool,
         accumulate: bool,
+        /// Optional device `F32` scalar tensor scale for FP8 operand `A`.
+        #[serde(default)]
+        scale_a: Option<ResourceSlice>,
+        /// Optional device `F32` scalar tensor scale for FP8 operand `B`.
+        #[serde(default)]
+        scale_b: Option<ResourceSlice>,
+        /// Enables Hopper FP8 fast accumulation (`CUBLASLT_MATMUL_DESC_FAST_ACCUM`).
+        #[serde(default)]
+        fast_accum: bool,
     },
     /// Cross-GPU collective communication (statically restricted to `lane == 0`).
     Collective {
         op: CollectiveOp,
         group: GroupId,
         src: ResourceSlice,
+        dst: ResourceSlice,
+        count: DimExpr,
+    },
+    /// Point-to-point send to `peer` in `group` (statically restricted to `lane == 0`).
+    Send {
+        group: GroupId,
+        peer: u32,
+        src: ResourceSlice,
+        count: DimExpr,
+    },
+    /// Point-to-point receive from `peer` in `group` (statically restricted to `lane == 0`).
+    Recv {
+        group: GroupId,
+        peer: u32,
         dst: ResourceSlice,
         count: DimExpr,
     },

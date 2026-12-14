@@ -10,4 +10,5 @@ makos-pool.workspace = true
 makos-step.workspace = true
 makos-weights.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 vericache = { workspace = true, features = ["rdma", "cuda", "nvme"] }

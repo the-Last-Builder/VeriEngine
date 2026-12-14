@@ -755,6 +755,102 @@ fn is_device_call_opcode(opcode_upper: &str) -> bool {
     matches_mnemonic_prefix(opcode_upper, "CALL") || matches_mnemonic_prefix(opcode_upper, "CAL")
 }
 
+/// Verified sibling `<cubin_path>.vkcert.json` provenance certificate emitted by `verikernel compile`.
+#[derive(serde::Deserialize)]
+struct VkCertFile {
+    format_version: u32,
+    cubin_sha256: String,
+    entry: String,
+    target_sm: String,
+    solver: String,
+    multicast_verified: bool,
+}
+
+/// Enforces that any kernel launched by an op accessing `BufferKind::Multicast` carries a valid,
+/// untampered dual-SMT `verikernel` provenance certificate `<cubin_path>.vkcert.json`.
+pub fn verify_verikernel_multicast_cert(
+    module_name: &str,
+    decl: &ModuleDecl,
+    resolved_path: &Path,
+    entry: &str,
+) -> Result<(), Diagnostic> {
+    let subject = format!("modules.{module_name}::{entry}");
+    if decl.kind != ModuleKind::Cubin {
+        return Err(Diagnostic::kernel_artifact(
+            subject,
+            "ModuleKind::Cubin with sibling .vkcert.json certificate",
+            format!("{:?}", decl.kind),
+            "BufferKind::Multicast kernels require a dual-SMT verikernel-compiled .cubin + .vkcert.json",
+        ));
+    }
+    let cert_path = PathBuf::from(format!("{}.vkcert.json", resolved_path.display()));
+    let raw = fs::read_to_string(&cert_path).map_err(|err| {
+        Diagnostic::kernel_artifact(
+            &subject,
+            format!("readable verikernel certificate `{}`", cert_path.display()),
+            err.to_string(),
+            "BufferKind::Multicast kernel is missing required sibling .vkcert.json provenance certificate",
+        )
+    })?;
+    let cert: VkCertFile = serde_json::from_str(&raw).map_err(|err| {
+        Diagnostic::kernel_artifact(
+            &subject,
+            "valid JSON verikernel .vkcert.json certificate",
+            err.to_string(),
+            "failed to parse sibling .vkcert.json provenance certificate",
+        )
+    })?;
+    if cert.format_version != 1 {
+        return Err(Diagnostic::kernel_artifact(
+            &subject,
+            "vkcert format_version == 1",
+            cert.format_version.to_string(),
+            "unsupported .vkcert.json certificate version",
+        ));
+    }
+    if cert.cubin_sha256 != decl.sha256 {
+        return Err(Diagnostic::kernel_artifact(
+            &subject,
+            format!("vkcert cubin_sha256 == {}", decl.sha256),
+            cert.cubin_sha256,
+            "sibling .vkcert.json cubin_sha256 does not match loaded module SHA-256",
+        ));
+    }
+    if cert.entry != entry {
+        return Err(Diagnostic::kernel_artifact(
+            &subject,
+            format!("vkcert entry == `{entry}`"),
+            cert.entry,
+            "sibling .vkcert.json entry symbol does not match launched kernel entry",
+        ));
+    }
+    if cert.target_sm != decl.target_sm {
+        return Err(Diagnostic::kernel_artifact(
+            &subject,
+            format!("vkcert target_sm == `{}`", decl.target_sm),
+            cert.target_sm,
+            "sibling .vkcert.json target_sm does not match declared module target_sm",
+        ));
+    }
+    if cert.solver != "dual" {
+        return Err(Diagnostic::kernel_artifact(
+            &subject,
+            "vkcert solver == \"dual\"",
+            cert.solver,
+            "BufferKind::Multicast kernel certificate must be dual-SMT (Z3 and CVC5) verified",
+        ));
+    }
+    if !cert.multicast_verified {
+        return Err(Diagnostic::kernel_artifact(
+            &subject,
+            "vkcert multicast_verified == true",
+            "false",
+            "sibling .vkcert.json was not verified with multi-GPU multicast proof obligations",
+        ));
+    }
+    Ok(())
+}
+
 fn checked_add_off(
     base: usize,
     delta: usize,
@@ -1077,5 +1173,98 @@ mod tests {
         bad_elf[62..64].copy_from_slice(&1u16.to_le_bytes());
         let err = extract_nv_fatbin_images("m0", "bad.so", &bad_elf).unwrap_err();
         assert_eq!(err.category, ErrorCategory::KernelArtifact);
+    }
+
+    #[test]
+    fn verify_verikernel_multicast_cert_enforces_exact_provenance() {
+        let dir = std::env::temp_dir().join(format!("makos-vkcert-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cubin_path = dir.join("nvls.cubin");
+        let cubin_bytes = b"\x7fELFmock-nvls";
+        fs::write(&cubin_path, cubin_bytes).unwrap();
+        let sha = sha256_hex(cubin_bytes);
+        let decl = ModuleDecl {
+            name: "m_nvls".to_owned(),
+            sha256: sha.clone(),
+            source: "nvls.cubin".to_owned(),
+            kind: ModuleKind::Cubin,
+            target_sm: "sm_90a".to_owned(),
+        };
+
+        // Missing sibling .vkcert.json rejected with KernelArtifact.
+        assert_eq!(
+            verify_verikernel_multicast_cert("m_nvls", &decl, &cubin_path, "k_nvls")
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+
+        let cert_path = PathBuf::from(format!("{}.vkcert.json", cubin_path.display()));
+        let write_cert = |sha_v: &str, entry: &str, sm: &str, solver: &str, mc: bool| {
+            let body = serde_json::json!({
+                "format_version": 1u32,
+                "cubin_sha256": sha_v,
+                "entry": entry,
+                "target_sm": sm,
+                "solver": solver,
+                "multicast_verified": mc,
+            });
+            fs::write(&cert_path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        };
+
+        // Valid dual-SMT multicast cert passes.
+        write_cert(&sha, "k_nvls", "sm_90a", "dual", true);
+        verify_verikernel_multicast_cert("m_nvls", &decl, &cubin_path, "k_nvls").unwrap();
+
+        // Any tampered field fails closed with KernelArtifact.
+        write_cert(&"0".repeat(64), "k_nvls", "sm_90a", "dual", true);
+        assert_eq!(
+            verify_verikernel_multicast_cert("m_nvls", &decl, &cubin_path, "k_nvls")
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+        write_cert(&sha, "other_entry", "sm_90a", "dual", true);
+        assert_eq!(
+            verify_verikernel_multicast_cert("m_nvls", &decl, &cubin_path, "k_nvls")
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+        write_cert(&sha, "k_nvls", "sm_120a", "dual", true);
+        assert_eq!(
+            verify_verikernel_multicast_cert("m_nvls", &decl, &cubin_path, "k_nvls")
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+        write_cert(&sha, "k_nvls", "sm_90a", "z3", true);
+        assert_eq!(
+            verify_verikernel_multicast_cert("m_nvls", &decl, &cubin_path, "k_nvls")
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+        write_cert(&sha, "k_nvls", "sm_90a", "dual", false);
+        assert_eq!(
+            verify_verikernel_multicast_cert("m_nvls", &decl, &cubin_path, "k_nvls")
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+
+        let mut fatbin_decl = decl;
+        fatbin_decl.kind = ModuleKind::NvFatbin;
+        write_cert(&sha, "k_nvls", "sm_90a", "dual", true);
+        assert_eq!(
+            verify_verikernel_multicast_cert("m_nvls", &fatbin_decl, &cubin_path, "k_nvls")
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

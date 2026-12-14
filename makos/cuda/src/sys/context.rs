@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard}
 use super::dlopen::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
-    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, CU_DEVICE_ATTRIBUTE_PCI_BUS_ID,
-    CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID, CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID,
-    CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, CU_STREAM_NON_BLOCKING, CUcontext,
-    CUdevice, CUstream, CudaDriver,
+    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_PCI_BUS_ID, CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID,
+    CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+    CU_STREAM_NON_BLOCKING, CUcontext, CUdevice, CUstream, CudaDriver,
 };
 use crate::error::CudaError;
 
@@ -42,6 +42,7 @@ pub struct CudaContext {
     sm_minor: u32,
     vmm_supported: bool,
     gdr_vmm_supported: bool,
+    multicast_supported: bool,
     max_optin_shared_mem: u32,
     l2_cache_size_bytes: usize,
     numa_node: Option<i32>,
@@ -128,6 +129,9 @@ impl CudaContext {
         )
         .unwrap_or(0)
             != 0;
+        let multicast_supported =
+            query_device_attr(driver, device, CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED).unwrap_or(0)
+                != 0;
         let max_optin_shared_mem = query_device_attr(
             driver,
             device,
@@ -199,6 +203,7 @@ impl CudaContext {
             sm_minor,
             vmm_supported,
             gdr_vmm_supported,
+            multicast_supported,
             max_optin_shared_mem,
             l2_cache_size_bytes,
             numa_node,
@@ -295,6 +300,11 @@ impl CudaContext {
     /// Whether GPUDirect RDMA is supported for CUDA VMM allocations (`gpuDirectRDMACapable`).
     pub fn gdr_vmm_supported(&self) -> bool {
         self.gdr_vmm_supported
+    }
+
+    /// Whether hardware NVLS / switch multicast (`cuMulticast*`) is supported on this device.
+    pub fn multicast_supported(&self) -> bool {
+        self.multicast_supported
     }
 
     /// Maximum opt-in dynamic shared memory per block in bytes.

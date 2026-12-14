@@ -6,26 +6,28 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use makos_step::{
-    BufId, BufferKind, CallArg, CallLocalKey, DimExpr, DimExprError, LaunchAction, LaunchSpec,
-    LocalIdx, ModuleId, OpId, ProgramId, ProgramKind, ScheduleAnalysis, StepGraph, StepGraphIr,
-    VarDecl, VerifiedStepGraph, WhenRange, graph_ir, max_dim_bound, plan_workspace_reuse,
-    substitute_dim_params,
+    BufId, BufferKind, CallArg, CallLocalKey, DimExpr, DimExprError, GroupDecl, LaunchAction,
+    LaunchSpec, LocalIdx, ModuleDecl, ModuleId, OpId, ProgramId, ProgramKind, ScheduleAnalysis,
+    StepGraph, StepGraphIr, VarDecl, VerifiedStepGraph, WhenRange, graph_ir,
+    max_dim_bound_with_groups, plan_workspace_reuse, substitute_dim_params,
 };
-use makos_weights::WeightBindings;
+use makos_weights::{RankAssignment, WeightBindings};
 
 use super::abi::{
     CallCompileEnv, compile_gemm_slice, compile_kernel_arg, expected_kernel_param_layout,
     resolve_and_verify_kernel_abi, substitute_and_compile,
 };
 use super::compiled::{
-    BasePtrSource, CompiledCall, CompiledGemmLaunch, CompiledLaunch, CompiledLaunchKind,
-    CompiledProgram, CompiledWhen, GraphBufferBacking, GraphBufferEntry, LaunchErrCtx,
-    kernel_args_all_spans_const, validate_compiled_launch_const_spans,
+    BasePtrSource, CompiledCall, CompiledCollectiveLaunch, CompiledGemmLaunch, CompiledLaunch,
+    CompiledLaunchKind, CompiledP2pLaunch, CompiledProgram, CompiledWhen, GraphBufferBacking,
+    GraphBufferEntry, LaunchErrCtx, kernel_args_all_spans_const,
+    validate_compiled_launch_const_spans,
 };
 use super::derive::{InitLivenessMap, InitStagingMap, extract_init_metadata};
+use super::distributed::DistributedState;
 use crate::artifact::{
     check_device_sm_compatibility, decode_sha256_hex, extract_device_images,
-    load_verified_artifact_bytes, scan_peer_sass_forbidden,
+    load_verified_artifact_bytes, scan_peer_sass_forbidden, verify_verikernel_multicast_cert,
 };
 use crate::error::CudaError;
 use crate::state_pool::StatePools;
@@ -41,6 +43,7 @@ pub(super) fn effective_launch_shared_mem_bound(
     launch: &LaunchSpec,
     dim_bindings: &[Option<&DimExpr>],
     vars: &[VarDecl],
+    groups: &[GroupDecl],
 ) -> Result<u64, DimExprError> {
     let LaunchAction::Kernel { shared_mem, .. } = &launch.action else {
         return Ok(0);
@@ -49,7 +52,7 @@ pub(super) fn effective_launch_shared_mem_bound(
     let mut effective_bindings: Vec<Option<&DimExpr>> = dim_bindings.to_vec();
     if let Some(WhenRange { param, max, .. }) = launch.when
         && let Some(Some(bound)) = dim_bindings.get(param.index())
-        && max_dim_bound(bound, vars).is_ok_and(|b| max < b)
+        && max_dim_bound_with_groups(bound, vars, groups).is_ok_and(|b| max < b)
     {
         clamped_const = Some(DimExpr::Const(max));
     }
@@ -59,7 +62,7 @@ pub(super) fn effective_launch_shared_mem_bound(
         effective_bindings[param.index()] = Some(c);
     }
     let sub = substitute_dim_params(shared_mem, &effective_bindings)?;
-    max_dim_bound(&sub, vars)
+    max_dim_bound_with_groups(&sub, vars, groups)
 }
 
 /// Returns `true` when `cluster` requests more than 8 CTAs per cluster and therefore requires
@@ -72,6 +75,66 @@ pub(super) fn requires_non_portable_cluster_optin(cluster: Option<[u32; 3]>) -> 
         .saturating_mul(u64::from(cdims[1]))
         .saturating_mul(u64::from(cdims[2]));
     product > PORTABLE_CLUSTER_SIZE_LIMIT
+}
+
+pub(super) type PreloadedModules = BTreeMap<ModuleId, (PathBuf, Vec<u8>)>;
+
+/// Pre-verifies module SM compatibility, SHA-256 digests, artifact presence, and sibling
+/// `.vkcert.json` multicast provenance certificates BEFORE allocating weights or initializing
+/// distributed VMM/NVLS/NCCL resources, returning verified module bytes so `CompiledGraph::compile`
+/// avoids reading/hashing each artifact a second time.
+pub(super) fn preverify_graph_artifacts(
+    ctx: &CudaContext,
+    verified: &VerifiedStepGraph,
+    artifact_roots: &[PathBuf],
+) -> Result<PreloadedModules, CudaError> {
+    let graph = graph_ir(verified.graph());
+    let (dev_major, dev_minor) = ctx.compute_capability();
+    let mut resolved_by_mod: BTreeMap<ModuleId, (ModuleDecl, PathBuf)> = BTreeMap::new();
+    let mut preloaded: PreloadedModules = BTreeMap::new();
+    for (idx, mod_decl) in graph.modules.iter().enumerate() {
+        let mod_id = ModuleId(u32::try_from(idx).map_err(|_| {
+            CudaError::verify(
+                "modules",
+                "index in u32",
+                idx.to_string(),
+                "module index overflow",
+            )
+        })?);
+        let mod_name = &mod_decl.name;
+        check_device_sm_compatibility(mod_name, &mod_decl.target_sm, dev_major, dev_minor)?;
+        let _ = decode_sha256_hex(&mod_decl.sha256, &format!("modules.{mod_name}.sha256"))?;
+        let (resolved_path, raw_bytes) =
+            load_verified_artifact_bytes(mod_name, mod_decl, artifact_roots)?;
+        resolved_by_mod.insert(mod_id, (mod_decl.clone(), resolved_path.clone()));
+        preloaded.insert(mod_id, (resolved_path, raw_bytes));
+    }
+
+    let mut multicast_ops: BTreeSet<OpId> = BTreeSet::new();
+    for prog in &graph.programs {
+        for call in &prog.calls {
+            for arg in &call.args {
+                if let CallArg::Buffer { buf, .. } = arg
+                    && let Some(b) = graph.buf(*buf)
+                    && matches!(b.kind, BufferKind::Multicast { .. })
+                {
+                    multicast_ops.insert(call.op);
+                }
+            }
+        }
+    }
+
+    for op_id in multicast_ops {
+        let op_decl = &graph.ops[op_id.index()];
+        for launch in &op_decl.launches {
+            if let LaunchAction::Kernel { module, entry, .. } = &launch.action
+                && let Some((mod_decl, resolved_path)) = resolved_by_mod.get(module)
+            {
+                verify_verikernel_multicast_cert(&mod_decl.name, mod_decl, resolved_path, entry)?;
+            }
+        }
+    }
+    Ok(preloaded)
 }
 
 pub(super) struct CompiledGraph {
@@ -97,22 +160,39 @@ pub(super) struct CompiledGraph {
     pub(super) init_liveness: InitLivenessMap,
 }
 
+pub(super) struct CompileGraphInput<'a> {
+    pub(super) generation: u64,
+    pub(super) ctx: Arc<CudaContext>,
+    pub(super) verified: &'a VerifiedStepGraph,
+    pub(super) state_pools: &'a StatePools,
+    pub(super) weights: &'a WeightStore,
+    pub(super) distributed: &'a DistributedState,
+    pub(super) ranks: &'a RankAssignment,
+    pub(super) weight_bindings: &'a WeightBindings,
+    pub(super) artifact_roots: &'a [PathBuf],
+    pub(super) preloaded_modules: Option<PreloadedModules>,
+    pub(super) disable_workspace_reuse: bool,
+}
+
 impl CompiledGraph {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn compile(
-        generation: u64,
-        ctx: Arc<CudaContext>,
-        verified: &VerifiedStepGraph,
-        state_pools: &StatePools,
-        weights: &WeightStore,
-        weight_bindings: &WeightBindings,
-        artifact_roots: &[PathBuf],
-        disable_workspace_reuse: bool,
-    ) -> Result<Self, CudaError> {
+    pub(super) fn compile(input: CompileGraphInput<'_>) -> Result<Self, CudaError> {
+        let CompileGraphInput {
+            generation,
+            ctx,
+            verified,
+            state_pools,
+            weights,
+            distributed,
+            ranks,
+            weight_bindings,
+            artifact_roots,
+            mut preloaded_modules,
+            disable_workspace_reuse,
+        } = input;
         let graph = graph_ir(verified.graph());
         ctx.bind_current()?;
 
-        // 1. Index vars deterministically by VarId.
+        // 1. Index vars deterministically by VarId and resolve topology group ranks.
         let mut var_names = Vec::with_capacity(graph.vars.len());
         let mut var_maxes = Vec::with_capacity(graph.vars.len());
         let mut var_index_map = BTreeMap::new();
@@ -120,6 +200,11 @@ impl CompiledGraph {
             var_names.push(decl.name.clone());
             var_maxes.push(decl.max);
             var_index_map.insert(decl.name.clone(), idx);
+        }
+        let mut group_ranks = Vec::with_capacity(graph.groups.len());
+        for g in &graph.groups {
+            let (r, _) = ranks.resolve(&g.name)?;
+            group_ranks.push(u64::from(r));
         }
 
         // 2. Plan unified workspace + op-local temp arena and allocate graph-local buffers.
@@ -132,12 +217,19 @@ impl CompiledGraph {
             buffer_index_map,
             buffer_backings,
             local_backings,
-        ) = allocate_graph_buffers(&ctx, verified, weights, disable_workspace_reuse)?;
+        ) = allocate_graph_buffers(
+            &ctx,
+            verified,
+            weights,
+            distributed,
+            disable_workspace_reuse,
+        )?;
 
         // 3. Load & SHA-256-verify all declared kernel modules, checking SM compatibility.
         let (dev_major, dev_minor) = ctx.compute_capability();
         let mut modules_by_sha: BTreeMap<[u8; 32], CudaModule> = BTreeMap::new();
         let mut module_raw_images: BTreeMap<[u8; 32], Vec<Vec<u8>>> = BTreeMap::new();
+        let mut module_resolved: BTreeMap<[u8; 32], (ModuleDecl, PathBuf)> = BTreeMap::new();
         let mut module_id_to_sha: BTreeMap<ModuleId, [u8; 32]> = BTreeMap::new();
 
         for (idx, mod_decl) in graph.modules.iter().enumerate() {
@@ -157,32 +249,44 @@ impl CompiledGraph {
             if modules_by_sha.contains_key(&digest) {
                 continue;
             }
-            let (_path, raw_bytes) =
-                load_verified_artifact_bytes(mod_name, mod_decl, artifact_roots)?;
+            let (resolved_path, raw_bytes) = if let Some(pair) = preloaded_modules
+                .as_mut()
+                .and_then(|map| map.remove(&mod_id))
+            {
+                pair
+            } else {
+                load_verified_artifact_bytes(mod_name, mod_decl, artifact_roots)?
+            };
             let images = extract_device_images(mod_name, mod_decl, &raw_bytes)?;
             let loaded_mod = CudaModule::load_images(Arc::clone(&ctx), mod_name, &images)?;
             modules_by_sha.insert(digest, loaded_mod);
             module_raw_images.insert(digest, images);
+            module_resolved.insert(digest, (mod_decl.clone(), resolved_path));
         }
 
-        // 4. Resolve functions & perform exhaustive `cuFuncGetParamInfo` ABI + peer SASS checks.
+        // 4. Resolve functions & perform exhaustive `cuFuncGetParamInfo` ABI + Peer SASS +
+        //    Multicast `.vkcert.json` admission checks.
         let (resolved_funcs, needs_cublaslt) = resolve_and_configure_kernels(
             &ctx,
             graph,
             &module_id_to_sha,
             &modules_by_sha,
             &module_raw_images,
+            &module_resolved,
         )?;
 
         // 5. Compile all programs into flat zero-lookup call tables and encode TMA TensorMaps.
-        let (programs, program_index_map, max_lane_seen, max_calls_in_any_prog) = compile_programs(
-            &ctx,
-            graph,
-            state_pools,
-            &buffer_backings,
-            &local_backings,
-            &resolved_funcs,
-        )?;
+        let (programs, program_index_map, max_lane_seen, max_calls_in_any_prog) =
+            compile_programs(CompileProgramsInput {
+                ctx: &ctx,
+                graph,
+                group_ranks: &group_ranks,
+                state_pools,
+                distributed,
+                buffer_backings: &buffer_backings,
+                local_backings: &local_backings,
+                resolved_funcs: &resolved_funcs,
+            })?;
 
         let (init_stagings, init_liveness) = extract_init_metadata(graph, weight_bindings)?;
 
@@ -300,6 +404,9 @@ impl CompiledGraph {
                 })?;
                 arena.copy_from_host_on_stream(arena_offset + byte_offset, src, stream)
             }
+            GraphBufferBacking::ExportedVmm(vmm) => {
+                vmm.copy_from_host_on_stream(byte_offset, src, stream)
+            }
         }
     }
 
@@ -341,6 +448,9 @@ impl CompiledGraph {
                 })?;
                 arena.copy_to_host_on_stream(arena_offset + byte_offset, dst, stream)
             }
+            GraphBufferBacking::ExportedVmm(vmm) => {
+                vmm.copy_to_host_on_stream(byte_offset, dst, stream)
+            }
         }
     }
 }
@@ -360,6 +470,7 @@ fn allocate_graph_buffers(
     ctx: &Arc<CudaContext>,
     verified: &VerifiedStepGraph,
     weights: &WeightStore,
+    distributed: &DistributedState,
     disable_workspace_reuse: bool,
 ) -> Result<AllocatedGraphBuffers, CudaError> {
     let graph = graph_ir(verified.graph());
@@ -432,6 +543,18 @@ fn allocate_graph_buffers(
                 let w_bytes = u64::try_from(w.size_bytes()).unwrap_or(max_bytes);
                 buffer_backings.insert(buf_id, (BasePtrSource::Fixed(w.device_ptr()), w_bytes));
             }
+            BufferKind::Carry if decl.export => {
+                let vmm = distributed.exported_vmm(name).ok_or_else(|| {
+                    CudaError::verify(
+                        format!("buffers.{name}"),
+                        "exported VMM Carry buffer in DistributedState",
+                        "missing",
+                        "exported Carry buffer missing from DistributedState",
+                    )
+                })?;
+                let v_bytes = u64::try_from(vmm.logical_bytes()).unwrap_or(max_bytes);
+                buffer_backings.insert(buf_id, (BasePtrSource::Fixed(vmm.base_ptr()), v_bytes));
+            }
             BufferKind::Carry => {
                 let c = weights.carry(name).ok_or_else(|| {
                     CudaError::verify(
@@ -449,6 +572,26 @@ fn allocate_graph_buffers(
                     buf_id,
                     (BasePtrSource::DeriveSource(name.clone()), max_bytes),
                 );
+            }
+            BufferKind::Workspace | BufferKind::Io(_) if decl.export => {
+                let vmm = distributed.exported_vmm(name).ok_or_else(|| {
+                    CudaError::verify(
+                        format!("buffers.{name}"),
+                        "exported VMM buffer in DistributedState",
+                        "missing",
+                        "exported buffer missing from DistributedState",
+                    )
+                })?;
+                let ptr = vmm.base_ptr();
+                let v_bytes = u64::try_from(vmm.logical_bytes()).unwrap_or(max_bytes);
+                let p_idx = profile_buffers.len();
+                profile_buffers.push(GraphBufferEntry {
+                    name: name.clone(),
+                    kind: decl.kind,
+                    backing: GraphBufferBacking::ExportedVmm(Arc::clone(vmm)),
+                });
+                buffer_index_map.insert(name.clone(), p_idx);
+                buffer_backings.insert(buf_id, (BasePtrSource::Fixed(ptr), v_bytes));
             }
             BufferKind::Workspace => {
                 if let (Some(plan), Some(arena)) = (ws_plan.as_ref(), workspace_arena.as_ref())
@@ -501,7 +644,7 @@ fn allocate_graph_buffers(
                     buffer_backings.insert(buf_id, (BasePtrSource::Fixed(ptr), buf_bytes));
                 }
             }
-            BufferKind::Io(_) | BufferKind::Peer { .. } => {
+            BufferKind::Io(_) => {
                 let buf = DeviceBuffer::alloc_zeroed(Arc::clone(ctx), size_usize)?;
                 let ptr = buf.device_ptr();
                 let buf_bytes = u64::try_from(buf.size_bytes()).unwrap_or(max_bytes);
@@ -513,6 +656,28 @@ fn allocate_graph_buffers(
                 });
                 buffer_index_map.insert(name.clone(), p_idx);
                 buffer_backings.insert(buf_id, (BasePtrSource::Fixed(ptr), buf_bytes));
+            }
+            BufferKind::Peer { .. } => {
+                let (ptr, bytes) = distributed.peer_table_ptr(name).ok_or_else(|| {
+                    CudaError::verify(
+                        format!("buffers.{name}"),
+                        "initialized Peer pointer table in DistributedState",
+                        "missing",
+                        "Peer table missing from DistributedState",
+                    )
+                })?;
+                buffer_backings.insert(buf_id, (BasePtrSource::Fixed(ptr), bytes));
+            }
+            BufferKind::Multicast { .. } => {
+                let (ptr, bytes) = distributed.multicast_ptr(name).ok_or_else(|| {
+                    CudaError::verify(
+                        format!("buffers.{name}"),
+                        "initialized NVLS Multicast VA mapping in DistributedState",
+                        "missing",
+                        "Multicast buffer missing from DistributedState",
+                    )
+                })?;
+                buffer_backings.insert(buf_id, (BasePtrSource::Fixed(ptr), bytes));
             }
         }
     }
@@ -564,7 +729,9 @@ fn allocate_graph_buffers(
                     let bytes =
                         substitute_dim_params(&DimExpr::product(&local.shape), &dim_bindings)
                             .ok()
-                            .and_then(|e| max_dim_bound(&e, &graph.vars).ok())
+                            .and_then(|e| {
+                                max_dim_bound_with_groups(&e, &graph.vars, &graph.groups).ok()
+                            })
                             .and_then(|elems| local.dtype.bytes_for_elements(elems))
                             .unwrap_or(0);
                     let size_usize = usize::try_from(bytes).map_err(|_| {
@@ -622,9 +789,11 @@ fn resolve_and_configure_kernels(
     module_id_to_sha: &BTreeMap<ModuleId, [u8; 32]>,
     modules_by_sha: &BTreeMap<[u8; 32], CudaModule>,
     module_raw_images: &BTreeMap<[u8; 32], Vec<Vec<u8>>>,
+    module_resolved: &BTreeMap<[u8; 32], (ModuleDecl, PathBuf)>,
 ) -> Result<ResolvedKernels, CudaError> {
     let (dev_major, _) = ctx.compute_capability();
     let mut peer_ops: BTreeSet<OpId> = BTreeSet::new();
+    let mut multicast_ops: BTreeSet<OpId> = BTreeSet::new();
     let mut op_call_dim_bindings: BTreeMap<OpId, Vec<Vec<Option<DimExpr>>>> = BTreeMap::new();
 
     for prog in &graph.programs {
@@ -633,11 +802,16 @@ fn resolve_and_configure_kernels(
             for arg in &call.args {
                 match arg {
                     CallArg::Buffer { buf, .. } => {
-                        if graph
-                            .buf(*buf)
-                            .is_some_and(|b| matches!(b.kind, BufferKind::Peer { .. }))
-                        {
-                            peer_ops.insert(call.op);
+                        if let Some(b) = graph.buf(*buf) {
+                            match b.kind {
+                                BufferKind::Peer { .. } => {
+                                    peer_ops.insert(call.op);
+                                }
+                                BufferKind::Multicast { .. } => {
+                                    multicast_ops.insert(call.op);
+                                }
+                                _ => {}
+                            }
                         }
                         dims.push(None);
                     }
@@ -652,6 +826,7 @@ fn resolve_and_configure_kernels(
     let mut resolved_funcs: BTreeMap<(OpId, usize), CudaFunction> = BTreeMap::new();
     let mut needs_cublaslt = false;
     let mut scanned_peer_kernels: BTreeSet<([u8; 32], usize, String)> = BTreeSet::new();
+    let mut verified_mc_kernels: BTreeSet<([u8; 32], String)> = BTreeSet::new();
     let mut func_max_smem: BTreeMap<CudaFunction, (u32, String)> = BTreeMap::new();
     let mut func_non_portable_cluster: BTreeMap<CudaFunction, String> = BTreeMap::new();
 
@@ -661,6 +836,7 @@ fn resolve_and_configure_kernels(
         })?);
         let op_name = &op_decl.name;
         let op_touches_peer = peer_ops.contains(&op_id);
+        let op_touches_multicast = multicast_ops.contains(&op_id);
 
         for (l_idx, launch) in op_decl.launches.iter().enumerate() {
             match &launch.action {
@@ -718,6 +894,10 @@ fn resolve_and_configure_kernels(
                             &module_raw_images[&sha][matched_img_idx],
                         )?;
                     }
+                    if op_touches_multicast && verified_mc_kernels.insert((sha, entry.clone())) {
+                        let (mod_decl, resolved_path) = &module_resolved[&sha];
+                        verify_verikernel_multicast_cert(mod_name, mod_decl, resolved_path, entry)?;
+                    }
 
                     // Compute tight maximum dynamic shared memory across every call site of this op.
                     let mut max_smem = 0u64;
@@ -725,16 +905,20 @@ fn resolve_and_configure_kernels(
                         for site_dims in call_sites {
                             let refs: Vec<Option<&DimExpr>> =
                                 site_dims.iter().map(|o| o.as_ref()).collect();
-                            let bound =
-                                effective_launch_shared_mem_bound(launch, &refs, &graph.vars)
-                                    .map_err(|err| {
-                                        CudaError::verify(
-                                            format!("ops.{op_name}.launches[{l_idx}].shared_mem"),
-                                            "evaluatable dynamic shared memory upper bound",
-                                            err.to_string(),
-                                            err.to_string(),
-                                        )
-                                    })?;
+                            let bound = effective_launch_shared_mem_bound(
+                                launch,
+                                &refs,
+                                &graph.vars,
+                                &graph.groups,
+                            )
+                            .map_err(|err| {
+                                CudaError::verify(
+                                    format!("ops.{op_name}.launches[{l_idx}].shared_mem"),
+                                    "evaluatable dynamic shared memory upper bound",
+                                    err.to_string(),
+                                    err.to_string(),
+                                )
+                            })?;
                             max_smem = max_smem.max(bound);
                         }
                     }
@@ -778,14 +962,9 @@ fn resolve_and_configure_kernels(
                 LaunchAction::Gemm { .. } => {
                     needs_cublaslt = true;
                 }
-                LaunchAction::Collective { op, .. } => {
-                    return Err(CudaError::caller_api(
-                        format!("ops.{op_name}.launches[{l_idx}].action"),
-                        "single-GPU LaunchAction::Kernel or LaunchAction::Gemm",
-                        format!("Collective({op:?})"),
-                        "multi-GPU collective actions require peer/NCCL initialization",
-                    ));
-                }
+                LaunchAction::Collective { .. }
+                | LaunchAction::Send { .. }
+                | LaunchAction::Recv { .. } => {}
             }
         }
     }
@@ -802,14 +981,28 @@ fn resolve_and_configure_kernels(
 
 type CompiledProgramsOutput = (Vec<CompiledProgram>, BTreeMap<String, usize>, usize, usize);
 
-fn compile_programs(
-    ctx: &CudaContext,
-    graph: &StepGraphIr,
-    state_pools: &StatePools,
-    buffer_backings: &BTreeMap<BufId, (BasePtrSource, u64)>,
-    local_backings: &BTreeMap<CallLocalKey, (u64, u64)>,
-    resolved_funcs: &BTreeMap<(OpId, usize), CudaFunction>,
-) -> Result<CompiledProgramsOutput, CudaError> {
+struct CompileProgramsInput<'a> {
+    ctx: &'a CudaContext,
+    graph: &'a StepGraphIr,
+    group_ranks: &'a [u64],
+    state_pools: &'a StatePools,
+    distributed: &'a DistributedState,
+    buffer_backings: &'a BTreeMap<BufId, (BasePtrSource, u64)>,
+    local_backings: &'a BTreeMap<CallLocalKey, (u64, u64)>,
+    resolved_funcs: &'a BTreeMap<(OpId, usize), CudaFunction>,
+}
+
+fn compile_programs(input: CompileProgramsInput<'_>) -> Result<CompiledProgramsOutput, CudaError> {
+    let CompileProgramsInput {
+        ctx,
+        graph,
+        group_ranks,
+        state_pools,
+        distributed,
+        buffer_backings,
+        local_backings,
+        resolved_funcs,
+    } = input;
     let mut programs = Vec::with_capacity(graph.programs.len());
     let mut program_index_map = BTreeMap::new();
     let mut max_lane_seen = 0usize;
@@ -848,6 +1041,7 @@ fn compile_programs(
             let env = CallCompileEnv {
                 ctx,
                 graph,
+                group_ranks,
                 pid,
                 prog_name: &prog_decl.name,
                 call_idx,
@@ -869,6 +1063,7 @@ fn compile_programs(
                             &DimExpr::Param(param),
                             &dim_bindings,
                             num_vars,
+                            group_ranks,
                             &mut used_var_set,
                         )?;
                         Some(CompiledWhen { expr, min, max })
@@ -892,18 +1087,21 @@ fn compile_programs(
                                 &grid[0],
                                 &dim_bindings,
                                 num_vars,
+                                group_ranks,
                                 &mut used_var_set,
                             )?,
                             substitute_and_compile(
                                 &grid[1],
                                 &dim_bindings,
                                 num_vars,
+                                group_ranks,
                                 &mut used_var_set,
                             )?,
                             substitute_and_compile(
                                 &grid[2],
                                 &dim_bindings,
                                 num_vars,
+                                group_ranks,
                                 &mut used_var_set,
                             )?,
                         ];
@@ -911,6 +1109,7 @@ fn compile_programs(
                             shared_mem,
                             &dim_bindings,
                             num_vars,
+                            group_ranks,
                             &mut used_var_set,
                         )?;
                         let mut compiled_args = Vec::with_capacity(args.len());
@@ -939,44 +1138,186 @@ fn compile_programs(
                         a,
                         b,
                         d,
+                        scale_a,
+                        scale_b,
                         m,
                         n,
                         k,
                         trans_a,
                         trans_b,
                         accumulate,
+                        fast_accum,
                     } => {
                         let ca = compile_gemm_slice(&env, a, &mut used_var_set)?;
                         let cb = compile_gemm_slice(&env, b, &mut used_var_set)?;
                         let cd = compile_gemm_slice(&env, d, &mut used_var_set)?;
-                        let cm =
-                            substitute_and_compile(m, &dim_bindings, num_vars, &mut used_var_set)?;
-                        let cn =
-                            substitute_and_compile(n, &dim_bindings, num_vars, &mut used_var_set)?;
-                        let ck =
-                            substitute_and_compile(k, &dim_bindings, num_vars, &mut used_var_set)?;
+                        let csa = match scale_a {
+                            Some(s) => Some(compile_gemm_slice(&env, s, &mut used_var_set)?),
+                            None => None,
+                        };
+                        let csb = match scale_b {
+                            Some(s) => Some(compile_gemm_slice(&env, s, &mut used_var_set)?),
+                            None => None,
+                        };
+                        let cm = substitute_and_compile(
+                            m,
+                            &dim_bindings,
+                            num_vars,
+                            group_ranks,
+                            &mut used_var_set,
+                        )?;
+                        let cn = substitute_and_compile(
+                            n,
+                            &dim_bindings,
+                            num_vars,
+                            group_ranks,
+                            &mut used_var_set,
+                        )?;
+                        let ck = substitute_and_compile(
+                            k,
+                            &dim_bindings,
+                            num_vars,
+                            group_ranks,
+                            &mut used_var_set,
+                        )?;
                         CompiledLaunchKind::CublasLtGemm(Box::new(CompiledGemmLaunch {
                             trans_a: *trans_a,
                             trans_b: *trans_b,
                             accumulate: *accumulate,
+                            fast_accum: *fast_accum,
                             a: ca,
                             b: cb,
                             d: cd,
+                            scale_a: csa,
+                            scale_b: csb,
                             m: cm,
                             n: cn,
                             k: ck,
                         }))
                     }
-                    LaunchAction::Collective { op, .. } => {
-                        return Err(CudaError::verify(
-                            format!(
-                                "programs.{}.calls[{call_idx}].launches[{l_idx}]",
-                                prog_decl.name
-                            ),
-                            "supported single-GPU LaunchAction",
-                            format!("Collective({op:?})"),
-                            "unsupported Collective action reached single-GPU compilation",
-                        ));
+                    LaunchAction::Collective {
+                        op,
+                        group,
+                        src,
+                        dst,
+                        count,
+                    } => {
+                        let g_name = &graph.groups[group.index()].name;
+                        let comm = distributed.nccl_comm(g_name).ok_or_else(|| {
+                            CudaError::verify(
+                                format!(
+                                    "programs.{}.calls[{call_idx}].launches[{l_idx}]",
+                                    prog_decl.name
+                                ),
+                                format!("initialized NcclComm for group `{g_name}`"),
+                                "missing",
+                                "NCCL communicator missing from DistributedState",
+                            )
+                        })?;
+                        let csrc = compile_gemm_slice(&env, src, &mut used_var_set)?;
+                        let cdst = compile_gemm_slice(&env, dst, &mut used_var_set)?;
+                        let ccnt = substitute_and_compile(
+                            count,
+                            &dim_bindings,
+                            num_vars,
+                            group_ranks,
+                            &mut used_var_set,
+                        )?;
+                        CompiledLaunchKind::Collective(Box::new(CompiledCollectiveLaunch {
+                            comm,
+                            op: *op,
+                            src: csrc,
+                            dst: cdst,
+                            count: ccnt,
+                        }))
+                    }
+                    LaunchAction::Send {
+                        group,
+                        peer,
+                        src,
+                        count,
+                    } => {
+                        let g_name = &graph.groups[group.index()].name;
+                        let comm = distributed.nccl_comm(g_name).ok_or_else(|| {
+                            CudaError::verify(
+                                format!(
+                                    "programs.{}.calls[{call_idx}].launches[{l_idx}]",
+                                    prog_decl.name
+                                ),
+                                format!("initialized NcclComm for group `{g_name}`"),
+                                "missing",
+                                "NCCL communicator missing from DistributedState",
+                            )
+                        })?;
+                        if *peer == comm.rank() {
+                            return Err(CudaError::verify(
+                                format!(
+                                    "programs.{}.calls[{call_idx}].launches[{l_idx}].peer",
+                                    prog_decl.name
+                                ),
+                                format!("peer rank != local rank {}", comm.rank()),
+                                peer.to_string(),
+                                "LaunchAction::Send cannot target local rank (self-send)",
+                            ));
+                        }
+                        let cbuf = compile_gemm_slice(&env, src, &mut used_var_set)?;
+                        let ccnt = substitute_and_compile(
+                            count,
+                            &dim_bindings,
+                            num_vars,
+                            group_ranks,
+                            &mut used_var_set,
+                        )?;
+                        CompiledLaunchKind::Send(Box::new(CompiledP2pLaunch {
+                            comm,
+                            peer: *peer,
+                            buf: cbuf,
+                            count: ccnt,
+                        }))
+                    }
+                    LaunchAction::Recv {
+                        group,
+                        peer,
+                        dst,
+                        count,
+                    } => {
+                        let g_name = &graph.groups[group.index()].name;
+                        let comm = distributed.nccl_comm(g_name).ok_or_else(|| {
+                            CudaError::verify(
+                                format!(
+                                    "programs.{}.calls[{call_idx}].launches[{l_idx}]",
+                                    prog_decl.name
+                                ),
+                                format!("initialized NcclComm for group `{g_name}`"),
+                                "missing",
+                                "NCCL communicator missing from DistributedState",
+                            )
+                        })?;
+                        if *peer == comm.rank() {
+                            return Err(CudaError::verify(
+                                format!(
+                                    "programs.{}.calls[{call_idx}].launches[{l_idx}].peer",
+                                    prog_decl.name
+                                ),
+                                format!("peer rank != local rank {}", comm.rank()),
+                                peer.to_string(),
+                                "LaunchAction::Recv cannot target local rank (self-recv)",
+                            ));
+                        }
+                        let cbuf = compile_gemm_slice(&env, dst, &mut used_var_set)?;
+                        let ccnt = substitute_and_compile(
+                            count,
+                            &dim_bindings,
+                            num_vars,
+                            group_ranks,
+                            &mut used_var_set,
+                        )?;
+                        CompiledLaunchKind::Recv(Box::new(CompiledP2pLaunch {
+                            comm,
+                            peer: *peer,
+                            buf: cbuf,
+                            count: ccnt,
+                        }))
                     }
                 };
 

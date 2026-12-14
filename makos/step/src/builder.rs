@@ -187,14 +187,36 @@ impl StepBuilder {
         )
     }
 
-    /// Declares a read-only multi-GPU `Peer` base-address table (`u64[group.size]`).
-    pub fn peer_table(&mut self, name: impl Into<String>, group: GroupId) -> BufId {
+    /// Declares a read-only multi-GPU `Peer` base-address table (`u64[group.size]`) targeting the
+    /// exported unicast VMM buffer `target`.
+    pub fn peer_table(&mut self, name: impl Into<String>, group: GroupId, target: BufId) -> BufId {
         let size = self.graph.group(group).map_or(1, |g| u64::from(g.size));
         self.push_buffer(
             name,
-            BufferKind::Peer { group },
+            BufferKind::Peer { group, target },
             DType::U64,
             [DimExpr::Const(size)],
+            false,
+        )
+    }
+
+    /// Declares a hardware NVSwitch `Multicast` VA alias (`cuMulticast*`) targeting the exported
+    /// unicast VMM buffer `target` across topology `group`.
+    pub fn multicast_buffer(
+        &mut self,
+        name: impl Into<String>,
+        group: GroupId,
+        target: BufId,
+    ) -> BufId {
+        let (dtype, shape) = self
+            .graph
+            .buf(target)
+            .map_or((DType::U8, Vec::new()), |b| (b.dtype, b.shape.clone()));
+        self.push_buffer(
+            name,
+            BufferKind::Multicast { group, target },
+            dtype,
+            shape,
             false,
         )
     }
@@ -466,6 +488,9 @@ impl OpBuilder {
                 trans_a: false,
                 trans_b: false,
                 accumulate: false,
+                scale_a: None,
+                scale_b: None,
+                fast_accum: false,
             },
         });
         let last = self.launches.len() - 1;
@@ -488,6 +513,50 @@ impl OpBuilder {
                 op,
                 group,
                 src,
+                dst,
+                count: count.into(),
+            },
+        });
+        let last = self.launches.len() - 1;
+        CollectiveLaunchBuilder(&mut self.launches[last])
+    }
+
+    /// Appends a point-to-point send to `peer` in `group` (`lane 0` enforced by verifier) and
+    /// returns a typed [`CollectiveLaunchBuilder`].
+    pub fn send(
+        &mut self,
+        group: GroupId,
+        peer: u32,
+        src: ResourceSlice,
+        count: impl Into<DimExpr>,
+    ) -> CollectiveLaunchBuilder<'_> {
+        self.launches.push(LaunchSpec {
+            when: None,
+            action: LaunchAction::Send {
+                group,
+                peer,
+                src,
+                count: count.into(),
+            },
+        });
+        let last = self.launches.len() - 1;
+        CollectiveLaunchBuilder(&mut self.launches[last])
+    }
+
+    /// Appends a point-to-point receive from `peer` in `group` (`lane 0` enforced by verifier) and
+    /// returns a typed [`CollectiveLaunchBuilder`].
+    pub fn recv(
+        &mut self,
+        group: GroupId,
+        peer: u32,
+        dst: ResourceSlice,
+        count: impl Into<DimExpr>,
+    ) -> CollectiveLaunchBuilder<'_> {
+        self.launches.push(LaunchSpec {
+            when: None,
+            action: LaunchAction::Recv {
+                group,
+                peer,
                 dst,
                 count: count.into(),
             },
@@ -571,6 +640,30 @@ impl GemmLaunchBuilder<'_> {
     pub fn accumulate(&mut self, enable: bool) -> &mut Self {
         if let LaunchAction::Gemm { accumulate, .. } = &mut self.0.action {
             *accumulate = enable;
+        }
+        self
+    }
+
+    /// Attaches an optional device `F32` scalar tensor scale for FP8 operand `A`.
+    pub fn scale_a(&mut self, scale: ResourceSlice) -> &mut Self {
+        if let LaunchAction::Gemm { scale_a, .. } = &mut self.0.action {
+            *scale_a = Some(scale);
+        }
+        self
+    }
+
+    /// Attaches an optional device `F32` scalar tensor scale for FP8 operand `B`.
+    pub fn scale_b(&mut self, scale: ResourceSlice) -> &mut Self {
+        if let LaunchAction::Gemm { scale_b, .. } = &mut self.0.action {
+            *scale_b = Some(scale);
+        }
+        self
+    }
+
+    /// Enables or disables Hopper FP8 fast accumulation (`CUBLASLT_MATMUL_DESC_FAST_ACCUM`).
+    pub fn fast_accum(&mut self, enable: bool) -> &mut Self {
+        if let LaunchAction::Gemm { fast_accum, .. } = &mut self.0.action {
+            *fast_accum = enable;
         }
         self
     }

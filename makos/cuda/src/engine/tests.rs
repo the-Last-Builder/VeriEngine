@@ -110,8 +110,8 @@ fn packed_struct_with_tensormap_enforces_64b_abi_align_and_128b_host_storage() {
                 value: Box::new(KernelArg::TensorMap(TensorMapDecl {
                     base: OpResource::Param(ParamIdx(0)),
                     dtype: DType::F32,
-                    dims: vec![16, 16],
-                    strides: vec![64],
+                    dims: vec![DimExpr::Const(16), DimExpr::Const(16)],
+                    strides: vec![DimExpr::Const(64)],
                     box_dims: vec![16, 16],
                     swizzle: SwizzleMode::None,
                 })),
@@ -197,7 +197,7 @@ fn effective_launch_shared_mem_bound_respects_when_range_and_cluster_optin_thres
 
     // Clamped by `when` (`1..=16`): 16 * 4096 = 65536 (NOT 2048 * 4096 = 8 MiB).
     assert_eq!(
-        effective_launch_shared_mem_bound(&base_launch, &dim_bindings, &vars).unwrap(),
+        effective_launch_shared_mem_bound(&base_launch, &dim_bindings, &vars, &[]).unwrap(),
         65_536
     );
 
@@ -205,7 +205,7 @@ fn effective_launch_shared_mem_bound_respects_when_range_and_cluster_optin_thres
     let mut unconstrained = base_launch.clone();
     unconstrained.when = None;
     assert_eq!(
-        effective_launch_shared_mem_bound(&unconstrained, &dim_bindings, &vars).unwrap(),
+        effective_launch_shared_mem_bound(&unconstrained, &dim_bindings, &vars, &[]).unwrap(),
         2048 * 4096
     );
 
@@ -396,6 +396,7 @@ fn pointer_resolution_and_arg_storage_enforce_bounds_and_disjointness() {
     };
     let empty_sources = BTreeMap::new();
     let eval = LaunchEvalCtx {
+        ctx: None,
         var_vals: &[],
         derive_sources: &empty_sources,
         err_ctx,
@@ -681,9 +682,12 @@ fn pointer_resolution_and_arg_storage_enforce_bounds_and_disjointness() {
         trans_a: false,
         trans_b: false,
         accumulate: false,
+        fast_accum: false,
         a: gemm_a.clone(),
         b: gemm_b.clone(),
         d: gemm_d_disjoint,
+        scale_a: None,
+        scale_b: None,
         m: CompiledScalarExpr::Const(4),
         n: CompiledScalarExpr::Const(4),
         k: CompiledScalarExpr::Const(4),
@@ -699,9 +703,12 @@ fn pointer_resolution_and_arg_storage_enforce_bounds_and_disjointness() {
             trans_a: false,
             trans_b: false,
             accumulate: false,
+            fast_accum: false,
             a: gemm_a.clone(),
             b: gemm_b.clone(),
             d: gemm_d_overlap,
+            scale_a: None,
+            scale_b: None,
             m: CompiledScalarExpr::Const(4),
             n: CompiledScalarExpr::Const(4),
             k: CompiledScalarExpr::Const(4),
@@ -717,9 +724,12 @@ fn pointer_resolution_and_arg_storage_enforce_bounds_and_disjointness() {
             trans_a: false,
             trans_b: false,
             accumulate: false,
+            fast_accum: false,
             a: gemm_a,
             b: gemm_b,
             d: gemm_d_overrun,
+            scale_a: None,
+            scale_b: None,
             m: CompiledScalarExpr::Const(4),
             n: CompiledScalarExpr::Const(4),
             k: CompiledScalarExpr::Const(4),

@@ -324,6 +324,7 @@ impl<'a> GpuModelRunner<'a> {
                 eager_mode,
                 disable_workspace_reuse: false,
                 weight_bindings,
+                ..EngineConfig::default()
             },
         )?;
 

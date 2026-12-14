@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use verikernel::smt::SolverMode;
-use verikernel::spec::{LaunchBinding, OpSpec};
+use verikernel::spec::{LaunchBinding, OpSpec, SymmetricBufferView, SyncChannelKind};
 use verikernel::verify::{
     Domain, DomainStatus, FailureDiagnostic, Verdict, VerifyConfig, VerifyReport, verify_ptx,
 };
@@ -149,7 +149,9 @@ pub fn run_verify(args: &VerifyArgs) -> CliOutcome {
             );
         }
     };
-    let (ptx, spec, launch) = loaded;
+    let LoadedInputs {
+        ptx, spec, launch, ..
+    } = loaded;
     let cfg = VerifyConfig {
         solver_mode: args.solver,
         timeout_ms: args.timeout_ms,
@@ -208,7 +210,13 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
             );
         }
     };
-    let (ptx, spec, launch) = loaded;
+    let LoadedInputs {
+        ptx,
+        spec_raw,
+        launch_raw,
+        spec,
+        launch,
+    } = loaded;
 
     // Gate 1: Unconditionally enforce full 5-domain dual-SMT verification before touching any file.
     let mut cfg = VerifyConfig::all_domains(SolverMode::Dual);
@@ -283,8 +291,119 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
     };
     let ptxas_dur = ptxas_start.elapsed();
 
-    // Gate 3: Stage optional `makos` `OpCandidate` JSON to a sibling temp file and validate before
-    // atomically committing either output.
+    // Gate 3: Stage `<out-cubin>.vkcert.json` provenance certificate and optional `makos`
+    // `OpCandidate` JSON to sibling temp files before atomically committing all outputs.
+    match stage_and_commit_compile_outputs(&StageOutputsInput {
+        args,
+        ptx: &ptx,
+        spec_raw: &spec_raw,
+        launch_raw: &launch_raw,
+        spec: &spec,
+        launch: &launch,
+        target_sm,
+        cubin: &cubin,
+        tmp_cubin: &tmp_cubin,
+    }) {
+        Ok(candidate_written) => render_compile_outcome(
+            args,
+            &spec,
+            &launch,
+            &CompileReportParts {
+                report: &report,
+                verify_dur,
+                cubin: Some(cubin),
+                ptxas_dur: Some(ptxas_dur),
+                candidate_path: candidate_written,
+                compile_error: None,
+                total_dur: start.elapsed(),
+            },
+        ),
+        Err(compile_err) => render_compile_outcome(
+            args,
+            &spec,
+            &launch,
+            &CompileReportParts {
+                report: &report,
+                verify_dur,
+                cubin: None,
+                ptxas_dur: Some(ptxas_dur),
+                candidate_path: None,
+                compile_error: Some(compile_err),
+                total_dur: start.elapsed(),
+            },
+        ),
+    }
+}
+
+struct StageOutputsInput<'a> {
+    args: &'a CompileArgs,
+    ptx: &'a str,
+    spec_raw: &'a str,
+    launch_raw: &'a str,
+    spec: &'a OpSpec,
+    launch: &'a LaunchBinding,
+    target_sm: &'a str,
+    cubin: &'a CubinBuildInfo,
+    tmp_cubin: &'a Path,
+}
+
+fn stage_and_commit_compile_outputs(
+    input: &StageOutputsInput<'_>,
+) -> Result<Option<String>, (&'static str, String)> {
+    let StageOutputsInput {
+        args,
+        ptx,
+        spec_raw,
+        launch_raw,
+        spec,
+        launch,
+        target_sm,
+        cubin,
+        tmp_cubin,
+    } = *input;
+    let cert_path = PathBuf::from(format!("{}.vkcert.json", args.out_cubin.display()));
+    let tmp_cert = make_temp_sibling(&cert_path);
+    let multicast_verified = launch.multi_gpu.as_ref().is_some_and(|mg| {
+        mg.buffer_views
+            .values()
+            .any(|v| matches!(v, SymmetricBufferView::Multicast { .. }))
+            || mg
+                .sync_channels
+                .values()
+                .any(|ch| matches!(ch.kind, SyncChannelKind::MulticastCounter { .. }))
+    });
+    let cert_json = serde_json::json!({
+        "format_version": 1u32,
+        "cubin_sha256": cubin.sha256,
+        "ptx_sha256": makos_step::sha256_hex(ptx.as_bytes()),
+        "spec_sha256": makos_step::sha256_hex(spec_raw.as_bytes()),
+        "launch_sha256": makos_step::sha256_hex(launch_raw.as_bytes()),
+        "entry": launch.entry,
+        "target_sm": target_sm,
+        "solver": "dual",
+        "multicast_verified": multicast_verified,
+    });
+    let cert_body = serde_json::to_string_pretty(&cert_json)
+        .map(|b| format!("{b}\n"))
+        .map_err(|e| {
+            let _ = fs::remove_file(tmp_cubin);
+            (
+                "MakosAdapterError",
+                format!("failed to serialize vkcert certificate: {e}"),
+            )
+        })?;
+    if let Err(e) = fs::write(&tmp_cert, cert_body) {
+        let _ = fs::remove_file(tmp_cubin);
+        let _ = fs::remove_file(&tmp_cert);
+        return Err((
+            "PtxasCompileError",
+            format!(
+                "failed to write staged certificate `{}`: {e}",
+                tmp_cert.display()
+            ),
+        ));
+    }
+
     let mut staged_cand: Option<(PathBuf, PathBuf)> = None;
     if let Some(ref cand_path) = args.out_candidate {
         let op_name = args.op_name.as_deref().unwrap_or(&spec.op_name);
@@ -301,9 +420,9 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
             cubin_sha256: &cubin.sha256,
             target_sm,
             repro_cmd: &repro_cmd,
-            ptx_src: &ptx,
-            spec: &spec,
-            launch: &launch,
+            ptx_src: ptx,
+            spec,
+            launch,
         })
         .and_then(|cand| {
             if let Some(parent) = tmp_cand.parent()
@@ -328,88 +447,87 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
         });
 
         if let Err(err) = stage_res {
-            let _ = fs::remove_file(&tmp_cubin);
+            let _ = fs::remove_file(tmp_cubin);
+            let _ = fs::remove_file(&tmp_cert);
             let _ = fs::remove_file(&tmp_cand);
-            return render_compile_outcome(
-                args,
-                &spec,
-                &launch,
-                &CompileReportParts {
-                    report: &report,
-                    verify_dur,
-                    cubin: None,
-                    ptxas_dur: Some(ptxas_dur),
-                    candidate_path: None,
-                    compile_error: Some(("MakosAdapterError", err)),
-                    total_dur: start.elapsed(),
-                },
-            );
+            return Err(("MakosAdapterError", err));
         }
         staged_cand = Some((tmp_cand, cand_path.clone()));
     }
 
-    // Atomic commit: back up any existing cubin when a candidate must also be committed so a
-    // candidate rename failure rolls back `args.out_cubin` and never leaves a half-committed file.
-    let cubin_backup: Option<PathBuf> = if staged_cand.is_some() && args.out_cubin.exists() {
-        let bak = make_temp_sibling(&args.out_cubin);
-        match fs::copy(&args.out_cubin, &bak) {
-            Ok(_) => Some(bak),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_cubin);
-                if let Some((ref tmp_cand, _)) = staged_cand {
-                    let _ = fs::remove_file(tmp_cand);
-                }
-                return render_compile_outcome(
-                    args,
-                    &spec,
-                    &launch,
-                    &CompileReportParts {
-                        report: &report,
-                        verify_dur,
-                        cubin: None,
-                        ptxas_dur: Some(ptxas_dur),
-                        candidate_path: None,
-                        compile_error: Some((
-                            "PtxasCompileError",
-                            format!(
-                                "failed to back up existing cubin `{}`: {e}",
-                                args.out_cubin.display()
-                            ),
-                        )),
-                        total_dur: start.elapsed(),
-                    },
-                );
-            }
+    let cleanup_staged = |cubin_bak: Option<&Path>, cert_bak: Option<&Path>| {
+        let _ = fs::remove_file(tmp_cubin);
+        let _ = fs::remove_file(&tmp_cert);
+        if let Some(bak) = cubin_bak {
+            let _ = fs::remove_file(bak);
         }
-    } else {
-        None
-    };
-
-    if let Err(e) = fs::rename(&tmp_cubin, &args.out_cubin) {
-        let _ = fs::remove_file(&tmp_cubin);
-        if let Some(ref bak) = cubin_backup {
+        if let Some(bak) = cert_bak {
             let _ = fs::remove_file(bak);
         }
         if let Some((ref tmp_cand, _)) = staged_cand {
             let _ = fs::remove_file(tmp_cand);
         }
-        return render_compile_outcome(
-            args,
-            &spec,
-            &launch,
-            &CompileReportParts {
-                report: &report,
-                verify_dur,
-                cubin: None,
-                ptxas_dur: Some(ptxas_dur),
-                candidate_path: None,
-                compile_error: Some((
-                    "PtxasCompileError",
-                    format!("failed to commit cubin `{}`: {e}", args.out_cubin.display()),
-                )),
-                total_dur: start.elapsed(),
-            },
-        );
+    };
+    let cubin_backup: Option<PathBuf> = if args.out_cubin.exists() {
+        let bak = make_temp_sibling(&args.out_cubin);
+        fs::copy(&args.out_cubin, &bak).map_err(|e| {
+            cleanup_staged(None, None);
+            (
+                "PtxasCompileError",
+                format!(
+                    "failed to back up existing cubin `{}`: {e}",
+                    args.out_cubin.display()
+                ),
+            )
+        })?;
+        Some(bak)
+    } else {
+        None
+    };
+    let cert_backup: Option<PathBuf> = if cert_path.exists() {
+        let bak = make_temp_sibling(&cert_path);
+        fs::copy(&cert_path, &bak).map_err(|e| {
+            cleanup_staged(cubin_backup.as_deref(), None);
+            (
+                "PtxasCompileError",
+                format!(
+                    "failed to back up existing certificate `{}`: {e}",
+                    cert_path.display()
+                ),
+            )
+        })?;
+        Some(bak)
+    } else {
+        None
+    };
+
+    if let Err(e) = fs::rename(tmp_cubin, &args.out_cubin) {
+        cleanup_staged(cubin_backup.as_deref(), cert_backup.as_deref());
+        return Err((
+            "PtxasCompileError",
+            format!("failed to commit cubin `{}`: {e}", args.out_cubin.display()),
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_cert, &cert_path) {
+        let _ = fs::remove_file(&tmp_cert);
+        if let Some(ref bak) = cubin_backup {
+            let _ = fs::rename(bak, &args.out_cubin);
+        } else {
+            let _ = fs::remove_file(&args.out_cubin);
+        }
+        if let Some(ref bak) = cert_backup {
+            let _ = fs::remove_file(bak);
+        }
+        if let Some((ref tmp_cand, _)) = staged_cand {
+            let _ = fs::remove_file(tmp_cand);
+        }
+        return Err((
+            "PtxasCompileError",
+            format!(
+                "failed to commit certificate `{}`: {e}",
+                cert_path.display()
+            ),
+        ));
     }
 
     let mut candidate_written: Option<String> = None;
@@ -421,44 +539,25 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
             } else {
                 let _ = fs::remove_file(&args.out_cubin);
             }
-            return render_compile_outcome(
-                args,
-                &spec,
-                &launch,
-                &CompileReportParts {
-                    report: &report,
-                    verify_dur,
-                    cubin: None,
-                    ptxas_dur: Some(ptxas_dur),
-                    candidate_path: None,
-                    compile_error: Some((
-                        "MakosAdapterError",
-                        format!("failed to commit candidate `{}`: {e}", final_cand.display()),
-                    )),
-                    total_dur: start.elapsed(),
-                },
-            );
-        }
-        if let Some(ref bak) = cubin_backup {
-            let _ = fs::remove_file(bak);
+            if let Some(ref bak) = cert_backup {
+                let _ = fs::rename(bak, &cert_path);
+            } else {
+                let _ = fs::remove_file(&cert_path);
+            }
+            return Err((
+                "MakosAdapterError",
+                format!("failed to commit candidate `{}`: {e}", final_cand.display()),
+            ));
         }
         candidate_written = Some(final_cand.display().to_string());
     }
-
-    render_compile_outcome(
-        args,
-        &spec,
-        &launch,
-        &CompileReportParts {
-            report: &report,
-            verify_dur,
-            cubin: Some(cubin),
-            ptxas_dur: Some(ptxas_dur),
-            candidate_path: candidate_written,
-            compile_error: None,
-            total_dur: start.elapsed(),
-        },
-    )
+    if let Some(ref bak) = cubin_backup {
+        let _ = fs::remove_file(bak);
+    }
+    if let Some(ref bak) = cert_backup {
+        let _ = fs::remove_file(bak);
+    }
+    Ok(candidate_written)
 }
 
 struct CompileReportParts<'a> {
@@ -584,11 +683,19 @@ fn build_repro_cmd(args: &CompileArgs, op_name: &str, module_name: &str) -> Stri
     parts.join(" ")
 }
 
+struct LoadedInputs {
+    ptx: String,
+    spec_raw: String,
+    launch_raw: String,
+    spec: OpSpec,
+    launch: LaunchBinding,
+}
+
 fn load_inputs(
     ptx_path: &Path,
     spec_path: &Path,
     launch_path: &Path,
-) -> Result<(String, OpSpec, LaunchBinding), FailureDiagnostic> {
+) -> Result<LoadedInputs, FailureDiagnostic> {
     let ptx = fs::read_to_string(ptx_path).map_err(|e| FailureDiagnostic {
         domain: Domain::Contract,
         code: "IoReadPtx".into(),
@@ -624,7 +731,13 @@ fn load_inputs(
         message: format!("invalid LaunchBinding `{}`: {e}", launch_path.display()),
         witness: BTreeMap::new(),
     })?;
-    Ok((ptx, spec, launch))
+    Ok(LoadedInputs {
+        ptx,
+        spec_raw,
+        launch_raw,
+        spec,
+        launch,
+    })
 }
 
 fn format_input_error(

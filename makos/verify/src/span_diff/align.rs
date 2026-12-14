@@ -94,7 +94,10 @@ fn compute_range_io_sets_ir(
                     };
                     if matches!(
                         buf_decl.kind,
-                        BufferKind::Weight { .. } | BufferKind::Staging | BufferKind::Peer { .. }
+                        BufferKind::Weight { .. }
+                            | BufferKind::Staging
+                            | BufferKind::Peer { .. }
+                            | BufferKind::Multicast { .. }
                     ) {
                         continue;
                     }
@@ -335,6 +338,7 @@ enum CanonicalDimExpr<'a> {
     Const(u64),
     Var(&'a str),
     Param(u16),
+    Rank(&'a str),
     Add(Box<CanonicalDimExpr<'a>>, Box<CanonicalDimExpr<'a>>),
     Mul(Box<CanonicalDimExpr<'a>>, Box<CanonicalDimExpr<'a>>),
     CeilDiv(Box<CanonicalDimExpr<'a>>, u64),
@@ -348,6 +352,9 @@ fn canonicalize_dim<'a>(graph: &'a StepGraphIr, expr: &'a DimExpr) -> CanonicalD
             CanonicalDimExpr::Var(graph.var(*v).map_or("<missing>", |d| d.name.as_str()))
         }
         DimExpr::Param(p) => CanonicalDimExpr::Param(p.0),
+        DimExpr::Rank(g) => {
+            CanonicalDimExpr::Rank(graph.group(*g).map_or("<missing>", |d| d.name.as_str()))
+        }
         DimExpr::Add(a, b) => CanonicalDimExpr::Add(
             Box::new(canonicalize_dim(graph, a)),
             Box::new(canonicalize_dim(graph, b)),
@@ -436,7 +443,9 @@ fn canonical_call_digest(
                 launch_modules.push(mdecl);
                 launch_groups.push(None);
             }
-            LaunchAction::Collective { group, .. } => {
+            LaunchAction::Collective { group, .. }
+            | LaunchAction::Send { group, .. }
+            | LaunchAction::Recv { group, .. } => {
                 let gname = graph.group(*group).map(|g| g.name.as_str());
                 group.0 = 0;
                 launch_modules.push(None);

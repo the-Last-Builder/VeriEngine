@@ -256,3 +256,137 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
             .unwrap_or_else(|e| panic!("failed to resolve {prof_name}: {e}"));
     }
 }
+
+#[test]
+fn distributed_ir_and_composable_weight_shard_surface_verifies_on_cpu() {
+    use makos::step::{
+        Access, CollectiveOp, DType, DimExpr, KernelArg, ModuleKind, ResourceSlice, StepBuilder,
+    };
+    use makos::weights::{RankAssignment, WeightBind, WeightBindings};
+
+    let mut sb = StepBuilder::new();
+    let m_var = sb.var("m", 64);
+    let tp = sb.group("tp", 2);
+    let ep = sb.group("ep", 2);
+    let a = sb.input(
+        "a",
+        DType::FP8E4M3,
+        [DimExpr::var(m_var), DimExpr::Const(64)],
+    );
+    let w = sb.weight("w", DType::FP8E4M3, [32, 64]);
+    let sa = sb.input("sa", DType::F32, [1]);
+    let sb_scale = sb.weight("sb", DType::F32, [1]);
+    let act = sb.inout(
+        "act",
+        DType::BF16,
+        [DimExpr::var(m_var), DimExpr::Const(32)],
+    );
+    sb.export_buffer(act);
+    let out = sb.output(
+        "out",
+        DType::BF16,
+        [DimExpr::var(m_var), DimExpr::Const(32)],
+    );
+    sb.export_buffer(out);
+    let peer_tbl = sb.peer_table("act_peers", tp, act);
+    let mc_buf = sb.multicast_buffer("out_mc", tp, out);
+    let m0 = sb.module(
+        "m0",
+        "a".repeat(64),
+        "m0.cubin",
+        ModuleKind::Cubin,
+        "sm_90a",
+    );
+
+    let fp8_op = sb.op("fp8_proj", |op| {
+        let pa = op.buf("a", DType::FP8E4M3, Access::In);
+        let pb = op.buf("b", DType::FP8E4M3, Access::In);
+        let pd = op.buf("d", DType::BF16, Access::Out);
+        let psa = op.buf("sa", DType::F32, Access::In);
+        let psb = op.buf("sb", DType::F32, Access::In);
+        let dm = op.dim("m");
+        op.gemm(
+            ResourceSlice::param(pa),
+            ResourceSlice::param(pb),
+            ResourceSlice::param(pd),
+            dm,
+            32u64,
+            64u64,
+        )
+        .trans_b(true)
+        .scale_a(ResourceSlice::param(psa))
+        .scale_b(ResourceSlice::param(psb))
+        .fast_accum(true);
+    });
+    let peer_op = sb.op("peer_step", |op| {
+        let pt = op.buf("pt", DType::U64, Access::In);
+        let pr = op.dim("rank");
+        let po = op.buf("o", DType::BF16, Access::Out);
+        op.kernel_1d(
+            m0,
+            "k_peer",
+            1u64,
+            32,
+            vec![
+                KernelArg::param(pt),
+                KernelArg::dim_u32(pr),
+                KernelArg::param(po),
+            ],
+        );
+    });
+    let mc_op = sb.op("mc_step", |op| {
+        let pm = op.buf("pm", DType::BF16, Access::InOut);
+        op.kernel_1d(m0, "k_mc", 1u64, 32, vec![KernelArg::param(pm)]);
+    });
+    let comm_op = sb.op("comm_step", |op| {
+        let s = op.buf("s", DType::BF16, Access::In);
+        let d = op.buf("d", DType::BF16, Access::Out);
+        let c = op.dim("c");
+        op.collective(
+            CollectiveOp::Broadcast { root: 0 },
+            tp,
+            ResourceSlice::param(s),
+            ResourceSlice::param(d),
+            c,
+        );
+        op.collective(
+            CollectiveOp::RingSendRecv { delta: 1 },
+            tp,
+            ResourceSlice::param(s),
+            ResourceSlice::param(d),
+            c,
+        );
+        op.send(ep, 1, ResourceSlice::param(s), c);
+        op.recv(ep, 0, ResourceSlice::param(d), c);
+    });
+    sb.step_program("step", true, |p| {
+        p.call(fp8_op, |c| {
+            c.buf(a).buf(w).buf(act).buf(sa).buf(sb_scale).dim(m_var);
+        });
+        p.call(peer_op, |c| {
+            c.buf(peer_tbl).dim(DimExpr::rank(tp)).buf(out).lane(0);
+        });
+        p.call(mc_op, |c| {
+            c.buf(mc_buf).lane(0);
+        });
+        p.call(comm_op, |c| {
+            c.buf(act).buf(out).dim(DimExpr::var(m_var) * 32).lane(0);
+        });
+    });
+
+    let verified = sb.verify().expect("distributed IR surface verifies");
+    let wb = WeightBindings::new()
+        .bind(
+            "w",
+            WeightBind::tensor("w.weight").shard("tp", 0).shard("ep", 1),
+        )
+        .bind("sb", WeightBind::tensor("w.scale"));
+    wb.validate_against_graph(&verified)
+        .expect("composable multi-axis WeightBind::Shard validates");
+    let ranks = RankAssignment::single_gpu()
+        .with_group("tp", 0, 2)
+        .unwrap()
+        .with_group("ep", 1, 2)
+        .unwrap();
+    assert_eq!(ranks.groups().len(), 2);
+}

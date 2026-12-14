@@ -23,7 +23,7 @@ mod safetensors;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use makos_step::{
     BufferKind, DType, Diagnostic, GroupDecl, StepGraph, VerifiedStepGraph, VerifyErrors,
@@ -38,27 +38,16 @@ pub use bind::{
 pub use makos_step::sha256_hex;
 pub use safetensors::{SafetensorsDir, write_safetensors};
 
-/// Sharding axis for a bound checkpoint weight tensor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum ShardAxis {
-    Row,
-    Col,
-}
-
-/// Group-sharded slice rule attached to a bound checkpoint weight tensor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeightShard {
-    pub group: String,
-    pub axis: ShardAxis,
-}
-
 /// Declarative checkpoint weight binding syntax supporting both single-GPU and multi-GPU loaders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WeightBind {
-    /// Direct binding of one checkpoint tensor with optional row/column group sharding.
-    Tensor {
-        source_name: String,
-        shard: Option<WeightShard>,
+    /// Direct binding of one checkpoint tensor.
+    Tensor { source_name: String },
+    /// Composable N-D slice of a child binding along `axis` across topology `group`.
+    Shard {
+        source: Box<WeightBind>,
+        group: String,
+        axis: u32,
     },
     /// Concatenate multiple tensors along `axis`.
     Concat { sources: Vec<WeightBind>, axis: u32 },
@@ -80,23 +69,16 @@ impl WeightBind {
     pub fn tensor(source_name: impl Into<String>) -> Self {
         Self::Tensor {
             source_name: source_name.into(),
-            shard: None,
         }
     }
 
-    /// Direct binding of a single checkpoint tensor sharded across topology `group`.
+    /// Composes an N-D shard along `axis` across topology `group` over `self`.
     #[must_use]
-    pub fn tensor_sharded(
-        source_name: impl Into<String>,
-        group: impl Into<String>,
-        axis: ShardAxis,
-    ) -> Self {
-        Self::Tensor {
-            source_name: source_name.into(),
-            shard: Some(WeightShard {
-                group: group.into(),
-                axis,
-            }),
+    pub fn shard(self, group: impl Into<String>, axis: u32) -> Self {
+        Self::Shard {
+            source: Box::new(self),
+            group: group.into(),
+            axis,
         }
     }
 
@@ -177,7 +159,14 @@ impl WeightBindings {
                     "WeightBindings entry targets an undeclared or non-external buffer",
                 ));
             }
-            validate_weight_bind(&format!("weights.{buf_name}"), bind, &groups, &mut errors);
+            let mut active_shard_groups = BTreeSet::new();
+            validate_weight_bind(
+                &format!("weights.{buf_name}"),
+                bind,
+                &groups,
+                &mut active_shard_groups,
+                &mut errors,
+            );
         }
 
         if errors.is_empty() {
@@ -188,14 +177,15 @@ impl WeightBindings {
     }
 }
 
-fn validate_weight_bind(
+fn validate_weight_bind<'a>(
     subject: &str,
-    bind: &WeightBind,
+    bind: &'a WeightBind,
     groups: &BTreeMap<&str, u32>,
+    active_shard_groups: &mut BTreeSet<&'a str>,
     errors: &mut VerifyErrors,
 ) {
     match bind {
-        WeightBind::Tensor { source_name, shard } => {
+        WeightBind::Tensor { source_name } => {
             if source_name.trim().is_empty() {
                 errors.push(Diagnostic::weight_artifact(
                     subject,
@@ -204,15 +194,34 @@ fn validate_weight_bind(
                     "WeightBind::Tensor source_name must not be empty",
                 ));
             }
-            if let Some(ws) = shard
-                && !groups.contains_key(ws.group.as_str())
-            {
+        }
+        WeightBind::Shard { source, group, .. } => {
+            if !groups.contains_key(group.as_str()) {
                 errors.push(Diagnostic::weight_artifact(
                     format!("{subject}.shard.group"),
                     "declared topology group in StepGraph",
-                    &ws.group,
-                    "WeightShard references undeclared topology group",
+                    group,
+                    "WeightBind::Shard references undeclared topology group",
                 ));
+            }
+            let inserted = active_shard_groups.insert(group.as_str());
+            if !inserted {
+                errors.push(Diagnostic::weight_artifact(
+                    format!("{subject}.shard.group"),
+                    "distinct topology group along ancestor shard chain",
+                    group,
+                    "nested WeightBind::Shard cannot shard the same topology group twice",
+                ));
+            }
+            validate_weight_bind(
+                &format!("{subject}.shard"),
+                source,
+                groups,
+                active_shard_groups,
+                errors,
+            );
+            if inserted {
+                active_shard_groups.remove(group.as_str());
             }
         }
         WeightBind::Concat { sources, .. } => {
@@ -225,7 +234,13 @@ fn validate_weight_bind(
                 ));
             }
             for (idx, src) in sources.iter().enumerate() {
-                validate_weight_bind(&format!("{subject}.concat[{idx}]"), src, groups, errors);
+                validate_weight_bind(
+                    &format!("{subject}.concat[{idx}]"),
+                    src,
+                    groups,
+                    active_shard_groups,
+                    errors,
+                );
             }
         }
         WeightBind::Interleave {
@@ -249,7 +264,13 @@ fn validate_weight_bind(
                 ));
             }
             for (idx, src) in sources.iter().enumerate() {
-                validate_weight_bind(&format!("{subject}.interleave[{idx}]"), src, groups, errors);
+                validate_weight_bind(
+                    &format!("{subject}.interleave[{idx}]"),
+                    src,
+                    groups,
+                    active_shard_groups,
+                    errors,
+                );
             }
         }
         WeightBind::ByGroup { group, per_rank } => {
@@ -273,17 +294,23 @@ fn validate_weight_bind(
                 Some(_) => {}
             }
             for (idx, src) in per_rank.iter().enumerate() {
-                validate_weight_bind(&format!("{subject}.per_rank[{idx}]"), src, groups, errors);
+                validate_weight_bind(
+                    &format!("{subject}.per_rank[{idx}]"),
+                    src,
+                    groups,
+                    active_shard_groups,
+                    errors,
+                );
             }
         }
     }
 }
 
-/// Per-rank group assignment for SPMD weight sharding (`WeightShard` and `WeightBind::ByGroup`).
+/// Per-rank group assignment for SPMD weight sharding (`WeightBind::Shard` and `WeightBind::ByGroup`).
 ///
 /// Single-device runs use [`RankAssignment::single_gpu()`] (rank 0, world_size 1).
 #[must_use]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RankAssignment {
     groups: BTreeMap<String, (u32, u32)>,
 }
@@ -292,6 +319,12 @@ impl RankAssignment {
     /// Creates an empty single-device assignment (every group defaults to rank 0 of 1).
     pub fn single_gpu() -> Self {
         Self::default()
+    }
+
+    /// Returns the explicit `(rank, world_size)` map for all assigned topology groups.
+    #[must_use]
+    pub fn groups(&self) -> &BTreeMap<String, (u32, u32)> {
+        &self.groups
     }
 
     /// Assigns `(rank, world_size)` for topology `group`.

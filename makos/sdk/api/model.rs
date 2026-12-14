@@ -107,6 +107,12 @@ pub mod step {
         pub fn trans_b(&mut self, enable: bool) -> &mut Self;
         /// Enables or disables accumulation into output `D` (`D += op(A) @ op(B)`).
         pub fn accumulate(&mut self, enable: bool) -> &mut Self;
+        /// Attaches an optional device `F32` scalar tensor scale for FP8 operand `A`.
+        pub fn scale_a(&mut self, scale: ResourceSlice) -> &mut Self;
+        /// Attaches an optional device `F32` scalar tensor scale for FP8 operand `B`.
+        pub fn scale_b(&mut self, scale: ResourceSlice) -> &mut Self;
+        /// Enables or disables Hopper FP8 fast accumulation (`CUBLASLT_MATMUL_DESC_FAST_ACCUM`).
+        pub fn fast_accum(&mut self, enable: bool) -> &mut Self;
     }
 
     /// Typed configurator for a bare CUDA kernel `LaunchSpec` appended via [`OpBuilder::kernel`].
@@ -147,6 +153,12 @@ pub mod step {
         /// Appends a structured cross-GPU collective action (`lane 0` enforced by verifier) and
         /// returns a typed [`CollectiveLaunchBuilder`].
         pub fn collective(&mut self, op: CollectiveOp, group: GroupId, src: ResourceSlice, dst: ResourceSlice, count: impl Into<DimExpr>) -> CollectiveLaunchBuilder<'_>;
+        /// Appends a point-to-point send to `peer` in `group` (`lane 0` enforced by verifier) and
+        /// returns a typed [`CollectiveLaunchBuilder`].
+        pub fn send(&mut self, group: GroupId, peer: u32, src: ResourceSlice, count: impl Into<DimExpr>) -> CollectiveLaunchBuilder<'_>;
+        /// Appends a point-to-point receive from `peer` in `group` (`lane 0` enforced by verifier) and
+        /// returns a typed [`CollectiveLaunchBuilder`].
+        pub fn recv(&mut self, group: GroupId, peer: u32, dst: ResourceSlice, count: impl Into<DimExpr>) -> CollectiveLaunchBuilder<'_>;
     }
 
     /// Fluent builder for constructing a `ProgramDecl`'s call DAG.
@@ -189,8 +201,12 @@ pub mod step {
         pub fn workspace(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = impl Into<DimExpr>>) -> BufId;
         /// Declares a persistent cross-step `Carry` buffer with static shape.
         pub fn carry(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = u64>) -> BufId;
-        /// Declares a read-only multi-GPU `Peer` base-address table (`u64[group.size]`).
-        pub fn peer_table(&mut self, name: impl Into<String>, group: GroupId) -> BufId;
+        /// Declares a read-only multi-GPU `Peer` base-address table (`u64[group.size]`) targeting the
+        /// exported unicast VMM buffer `target`.
+        pub fn peer_table(&mut self, name: impl Into<String>, group: GroupId, target: BufId) -> BufId;
+        /// Declares a hardware NVSwitch `Multicast` VA alias (`cuMulticast*`) targeting the exported
+        /// unicast VMM buffer `target` across topology `group`.
+        pub fn multicast_buffer(&mut self, name: impl Into<String>, group: GroupId, target: BufId) -> BufId;
         /// Declares an opaque dynamic persistent state pool (`Paged` or `PerSeq`).
         pub fn state(&mut self, name: impl Into<String>, kind: StateKind, export: bool, shard: Option<StateShardDecl>) -> StateId;
         /// Declares a local non-exported, unsharded [`StateKind::Paged`] persistent state pool.
@@ -300,14 +316,15 @@ pub mod step {
         pub fn at_byte_offset(self, byte_offset: impl Into<DimExpr>) -> Self;
     }
 
-    /// Declarative 128-byte TMA tensor map encoded at load time via `cuTensorMapEncodeTiled`.
+    /// Declarative 128-byte TMA tensor map encoded via `cuTensorMapEncodeTiled` (at load time when
+    /// constant or per bucketed capture/launch when dynamic).
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct TensorMapDecl {
         pub base: OpResource,
         pub dtype: DType,
-        pub dims: Vec<u64>,
+        pub dims: Vec<DimExpr>,
         pub box_dims: Vec<u32>,
-        pub strides: Vec<u64>,
+        pub strides: Vec<DimExpr>,
         pub swizzle: SwizzleMode,
     }
 
@@ -332,6 +349,12 @@ pub mod step {
         AllGather,
         ReduceScatter,
         AllToAll,
+        Broadcast {
+            root: u32,
+        },
+        RingSendRecv {
+            delta: u32,
+        },
     }
 
     /// Strongly typed buffer, scalar, and TMA element data types.
@@ -370,6 +393,7 @@ pub mod step {
         Const(u64),
         Var(VarId),
         Param(ParamIdx),
+        Rank(GroupId),
         Add(Box<DimExpr>, Box<DimExpr>),
         Mul(Box<DimExpr>, Box<DimExpr>),
         CeilDiv(Box<DimExpr>, u64),
@@ -386,6 +410,8 @@ pub mod step {
         pub const fn var(id: VarId) -> Self;
         /// Reference to op-local `ParamKind::Dim` parameter `idx`.
         pub const fn param(idx: ParamIdx) -> Self;
+        /// Reference to the 0-based SPMD rank index (`0..group.size`) within topology `group`.
+        pub const fn rank(group: GroupId) -> Self;
         /// Computes `ceil_div(self, divisor)`.
         pub fn ceil_div(self, divisor: u64) -> Self;
         /// Computes `self * rhs` with constant-folding when both sides are constants.
@@ -396,8 +422,13 @@ pub mod step {
         pub fn clamp(self, start: u64, len: u64) -> Self;
         /// Builds the product of a list of shape dimensions (`1` when empty).
         pub fn product(dims: &[DimExpr]) -> Self;
-        /// Returns `true` when this expression contains neither `Var` nor `Param` references.
+        /// Returns `true` when this expression is a rank-invariant constant (no `Var`, `Param`, or `Rank`).
         pub fn is_const(&self) -> bool;
+        /// Returns `true` when this expression contains no runtime `Var` or `Param` references
+        /// (allowing load-time-resolved `DimExpr::Rank`).
+        pub fn has_no_runtime_vars(&self) -> bool;
+        /// Returns `true` when this expression references any `DimExpr::Rank`.
+        pub fn contains_rank(&self) -> bool;
     }
     impl From<ParamIdx> for DimExpr {}
     impl From<VarId> for DimExpr {}
@@ -599,12 +630,14 @@ pub mod step {
 pub mod weights {
     // --- Contracts & Entrypoints ---
 
-    /// Per-rank group assignment for SPMD weight sharding (`WeightShard` and `WeightBind::ByGroup`).
-    // traits: Clone, Debug, Default, Eq, PartialEq, Send, Sync
+    /// Per-rank group assignment for SPMD weight sharding (`WeightBind::Shard` and `WeightBind::ByGroup`).
+    // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct RankAssignment { /* opaque */ }
     impl RankAssignment {
         /// Creates an empty single-device assignment (every group defaults to rank 0 of 1).
         pub fn single_gpu() -> Self;
+        /// Returns the explicit `(rank, world_size)` map for all assigned topology groups.
+        pub fn groups(&self) -> &BTreeMap<String, (u32, u32)>;
         /// Assigns `(rank, world_size)` for topology `group`.
         pub fn with_group(self, group: impl Into<String>, rank: u32, world_size: u32) -> Result<Self, Diagnostic>;
         /// Resolves `(rank, world_size)` for `group`.
@@ -634,26 +667,16 @@ pub mod weights {
 
     // --- Core Types & Descriptors ---
 
-    /// Group-sharded slice rule attached to a bound checkpoint weight tensor.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct WeightShard {
-        pub group: String,
-        pub axis: ShardAxis,
-    }
-
-    /// Sharding axis for a bound checkpoint weight tensor.
-    // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
-    pub enum ShardAxis {
-        Row,
-        Col,
-    }
-
     /// Declarative checkpoint weight binding syntax supporting both single-GPU and multi-GPU loaders.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub enum WeightBind {
         Tensor {
             source_name: String,
-            shard: Option<WeightShard>,
+        },
+        Shard {
+            source: Box<WeightBind>,
+            group: String,
+            axis: u32,
         },
         Concat {
             sources: Vec<WeightBind>,
@@ -671,8 +694,8 @@ pub mod weights {
     impl WeightBind {
         /// Direct unsharded binding of a single checkpoint tensor.
         pub fn tensor(source_name: impl Into<String>) -> Self;
-        /// Direct binding of a single checkpoint tensor sharded across topology `group`.
-        pub fn tensor_sharded(source_name: impl Into<String>, group: impl Into<String>, axis: ShardAxis) -> Self;
+        /// Composes an N-D shard along `axis` across topology `group` over `self`.
+        pub fn shard(self, group: impl Into<String>, axis: u32) -> Self;
         /// Concatenates multiple checkpoint tensor bindings along `axis`.
         pub fn concat(axis: u32, sources: Vec<WeightBind>) -> Self;
     }

@@ -1334,6 +1334,7 @@ dependencies = [
  "makos-step",
  "makos-weights",
  "serde",
+ "serde_json",
  "vericache",
 ]
 

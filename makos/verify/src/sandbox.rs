@@ -14,7 +14,7 @@ use makos_step::{
     Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, CallId, DType, Diagnostic, DimExpr,
     GroupId, LaunchAction, LaunchSpec, ModuleId, OpDecl, OpId, ParamKind, ProgramDecl, ProgramKind,
     StateId, StateShardDecl, StepGraph, StepGraphIr, VarId, VerifiedStepGraph, VerifyErrors,
-    bf16_to_f32, collect_dim_vars, f16_to_f32, from_graph_ir, graph_ir, verify,
+    bf16_to_f32, collect_dim_groups, collect_dim_vars, f16_to_f32, from_graph_ir, graph_ir, verify,
 };
 
 /// Result classification returned by the sandbox supervisor after executing a worker subprocess.
@@ -62,24 +62,29 @@ pub struct IsolatedOpProbe {
     pub output_buffers: BTreeMap<String, DType>,
 }
 
-fn remap_dim_vars(expr: &DimExpr, var_map: &BTreeMap<VarId, VarId>) -> DimExpr {
+fn remap_dim_expr(
+    expr: &DimExpr,
+    var_map: &BTreeMap<VarId, VarId>,
+    group_map: &BTreeMap<GroupId, GroupId>,
+) -> DimExpr {
     match expr {
         DimExpr::Const(c) => DimExpr::Const(*c),
         DimExpr::Var(v) => DimExpr::Var(var_map.get(v).copied().unwrap_or(*v)),
         DimExpr::Param(p) => DimExpr::Param(*p),
+        DimExpr::Rank(g) => DimExpr::Rank(group_map.get(g).copied().unwrap_or(*g)),
         DimExpr::Add(a, b) => DimExpr::Add(
-            Box::new(remap_dim_vars(a, var_map)),
-            Box::new(remap_dim_vars(b, var_map)),
+            Box::new(remap_dim_expr(a, var_map, group_map)),
+            Box::new(remap_dim_expr(b, var_map, group_map)),
         ),
         DimExpr::Mul(a, b) => DimExpr::Mul(
-            Box::new(remap_dim_vars(a, var_map)),
-            Box::new(remap_dim_vars(b, var_map)),
+            Box::new(remap_dim_expr(a, var_map, group_map)),
+            Box::new(remap_dim_expr(b, var_map, group_map)),
         ),
         DimExpr::CeilDiv(expr, divisor) => {
-            DimExpr::CeilDiv(Box::new(remap_dim_vars(expr, var_map)), *divisor)
+            DimExpr::CeilDiv(Box::new(remap_dim_expr(expr, var_map, group_map)), *divisor)
         }
         DimExpr::Clamp { expr, start, len } => DimExpr::Clamp {
-            expr: Box::new(remap_dim_vars(expr, var_map)),
+            expr: Box::new(remap_dim_expr(expr, var_map, group_map)),
             start: *start,
             len: *len,
         },
@@ -98,7 +103,9 @@ fn remap_launch_for_probe(
                 *module = mapped;
             }
         }
-        LaunchAction::Collective { group, .. } => {
+        LaunchAction::Collective { group, .. }
+        | LaunchAction::Send { group, .. }
+        | LaunchAction::Recv { group, .. } => {
             if let Some(&mapped) = group_map.get(group) {
                 *group = mapped;
             }
@@ -180,7 +187,9 @@ pub fn build_isolated_op_probe_graph(
             LaunchAction::Kernel { module, .. } => {
                 used_modules.insert(*module);
             }
-            LaunchAction::Collective { group, .. } => {
+            LaunchAction::Collective { group, .. }
+            | LaunchAction::Send { group, .. }
+            | LaunchAction::Recv { group, .. } => {
                 used_groups.insert(*group);
             }
             LaunchAction::Gemm { .. } => {}
@@ -191,17 +200,26 @@ pub fn build_isolated_op_probe_graph(
         match arg {
             CallArg::Buffer { buf, byte_offset } => {
                 collect_dim_vars(byte_offset, &mut used_vars);
+                collect_dim_groups(byte_offset, &mut used_groups);
                 if let Some(orig) = spliced.buf(*buf) {
                     for dim in &orig.shape {
                         collect_dim_vars(dim, &mut used_vars);
                     }
-                    if let BufferKind::Peer { group } = orig.kind {
+                    if let BufferKind::Peer { group, target }
+                    | BufferKind::Multicast { group, target } = orig.kind
+                    {
                         used_groups.insert(group);
+                        if let Some(tb) = spliced.buf(target) {
+                            for dim in &tb.shape {
+                                collect_dim_vars(dim, &mut used_vars);
+                            }
+                        }
                     }
                 }
             }
             CallArg::State { state, byte_offset } => {
                 collect_dim_vars(byte_offset, &mut used_vars);
+                collect_dim_groups(byte_offset, &mut used_groups);
                 if let Some(st) = spliced.state(*state)
                     && let Some(sh) = st.shard
                 {
@@ -213,7 +231,10 @@ pub fn build_isolated_op_probe_graph(
                     }
                 }
             }
-            CallArg::Dim(expr) => collect_dim_vars(expr, &mut used_vars),
+            CallArg::Dim(expr) => {
+                collect_dim_vars(expr, &mut used_vars);
+                collect_dim_groups(expr, &mut used_groups);
+            }
             CallArg::Const(_) => {}
         }
     }
@@ -262,7 +283,7 @@ pub fn build_isolated_op_probe_graph(
     for (param, arg) in op_decl.params.iter().zip(&call.args) {
         match arg {
             CallArg::Buffer { buf, byte_offset } => {
-                let mapped_offset = remap_dim_vars(byte_offset, &var_map);
+                let mapped_offset = remap_dim_expr(byte_offset, &var_map, &group_map);
                 let new_bid = if let Some(&existing_id) = buf_map.get(buf) {
                     if let Some(existing) = probe.buffers.get_mut(existing_id.index())
                         && let BufferKind::Io(cur_acc) = existing.kind
@@ -278,15 +299,73 @@ pub fn build_isolated_op_probe_graph(
                     }
                     existing_id
                 } else if let Some(orig) = spliced.buf(*buf) {
+                    let ensure_exported_target = |target: BufId,
+                                                  probe: &mut StepGraphIr,
+                                                  buf_map: &mut BTreeMap<BufId, BufId>,
+                                                  input_buffers: &mut BTreeMap<String, DType>,
+                                                  output_buffers: &mut BTreeMap<String, DType>|
+                     -> BufId {
+                        if let Some(&mapped_t) = buf_map.get(&target) {
+                            if let Some(tb) = probe.buffers.get_mut(mapped_t.index()) {
+                                tb.export = true;
+                            }
+                            return mapped_t;
+                        }
+                        if let Some(tb_orig) = spliced.buf(target) {
+                            let t_shape = tb_orig
+                                .shape
+                                .iter()
+                                .map(|d| remap_dim_expr(d, &var_map, &group_map))
+                                .collect();
+                            let t_id =
+                                BufId(u32::try_from(probe.buffers.len()).unwrap_or(u32::MAX));
+                            buf_map.insert(target, t_id);
+                            input_buffers.insert(tb_orig.name.clone(), tb_orig.dtype);
+                            output_buffers.insert(tb_orig.name.clone(), tb_orig.dtype);
+                            probe.buffers.push(BufferDecl {
+                                name: tb_orig.name.clone(),
+                                kind: BufferKind::Io(Access::InOut),
+                                dtype: tb_orig.dtype,
+                                shape: t_shape,
+                                export: true,
+                            });
+                            t_id
+                        } else {
+                            target
+                        }
+                    };
                     let shape = orig
                         .shape
                         .iter()
-                        .map(|d| remap_dim_vars(d, &var_map))
+                        .map(|d| remap_dim_expr(d, &var_map, &group_map))
                         .collect();
                     let kind = match orig.kind {
-                        BufferKind::Peer { group } => BufferKind::Peer {
-                            group: group_map.get(&group).copied().unwrap_or(group),
-                        },
+                        BufferKind::Peer { group, target } => {
+                            let mapped_t = ensure_exported_target(
+                                target,
+                                &mut probe,
+                                &mut buf_map,
+                                &mut input_buffers,
+                                &mut output_buffers,
+                            );
+                            BufferKind::Peer {
+                                group: group_map.get(&group).copied().unwrap_or(group),
+                                target: mapped_t,
+                            }
+                        }
+                        BufferKind::Multicast { group, target } => {
+                            let mapped_t = ensure_exported_target(
+                                target,
+                                &mut probe,
+                                &mut buf_map,
+                                &mut input_buffers,
+                                &mut output_buffers,
+                            );
+                            BufferKind::Multicast {
+                                group: group_map.get(&group).copied().unwrap_or(group),
+                                target: mapped_t,
+                            }
+                        }
                         _ => {
                             if param.access.is_read() {
                                 input_buffers.insert(orig.name.clone(), orig.dtype);
@@ -297,14 +376,14 @@ pub fn build_isolated_op_probe_graph(
                             BufferKind::Io(param.access)
                         }
                     };
-                    let id = BufId(probe.buffers.len() as u32);
+                    let id = BufId(u32::try_from(probe.buffers.len()).unwrap_or(u32::MAX));
                     buf_map.insert(*buf, id);
                     probe.buffers.push(BufferDecl {
                         name: orig.name.clone(),
                         kind,
                         dtype: orig.dtype,
                         shape,
-                        export: false,
+                        export: orig.export,
                     });
                     id
                 } else {
@@ -316,7 +395,7 @@ pub fn build_isolated_op_probe_graph(
                 });
             }
             CallArg::State { state, byte_offset } => {
-                let mapped_offset = remap_dim_vars(byte_offset, &var_map);
+                let mapped_offset = remap_dim_expr(byte_offset, &var_map, &group_map);
                 let new_sid = if let Some(&existing_id) = state_map.get(state) {
                     existing_id
                 } else if let Some(st) = spliced.state(*state) {
@@ -329,7 +408,7 @@ pub fn build_isolated_op_probe_graph(
                             }
                         }
                     }
-                    let id = StateId(probe.states.len() as u32);
+                    let id = StateId(u32::try_from(probe.states.len()).unwrap_or(u32::MAX));
                     state_map.insert(*state, id);
                     probe.states.push(st_clone);
                     id
@@ -342,7 +421,7 @@ pub fn build_isolated_op_probe_graph(
                 });
             }
             CallArg::Dim(expr) => {
-                probe_args.push(CallArg::Dim(remap_dim_vars(expr, &var_map)));
+                probe_args.push(CallArg::Dim(remap_dim_expr(expr, &var_map, &group_map)));
             }
             CallArg::Const(val) => {
                 probe_args.push(CallArg::Const(*val));

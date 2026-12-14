@@ -250,31 +250,54 @@ pub(crate) fn prune_orphans(graph: &mut StepGraphIr) {
         }
     }
 
-    // 3. Prune Workspace buffers that became completely unreferenced after fusion and remap BufId.
+    // 3. Prune unexported Workspace buffers that became completely unreferenced after fusion and
+    //    remap BufId across both CallArg::Buffer and Peer/Multicast `target` references.
     let mut used_bufs = BTreeSet::new();
     for prog in &graph.programs {
         for call in &prog.calls {
             for arg in &call.args {
                 if let makos_step::CallArg::Buffer { buf, .. } = arg {
                     used_bufs.insert(*buf);
+                    if let Some(decl) = graph.buf(*buf)
+                        && let BufferKind::Peer { target, .. }
+                        | BufferKind::Multicast { target, .. } = decl.kind
+                    {
+                        used_bufs.insert(target);
+                    }
                 }
             }
         }
     }
+    for b in &graph.buffers {
+        if let BufferKind::Peer { target, .. } | BufferKind::Multicast { target, .. } = b.kind {
+            used_bufs.insert(target);
+        }
+    }
     let has_dead_ws = (0u32..).zip(&graph.buffers).any(|(idx, b)| {
-        matches!(b.kind, BufferKind::Workspace) && !used_bufs.contains(&makos_step::BufId(idx))
+        matches!(b.kind, BufferKind::Workspace)
+            && !b.export
+            && !used_bufs.contains(&makos_step::BufId(idx))
     });
     if has_dead_ws {
         let mut buf_remap: BTreeMap<makos_step::BufId, makos_step::BufId> = BTreeMap::new();
         let mut new_bufs = Vec::with_capacity(graph.buffers.len());
         for (idx, b) in (0u32..).zip(std::mem::take(&mut graph.buffers)) {
             let old_id = makos_step::BufId(idx);
-            if matches!(b.kind, BufferKind::Workspace) && !used_bufs.contains(&old_id) {
+            if matches!(b.kind, BufferKind::Workspace) && !b.export && !used_bufs.contains(&old_id)
+            {
                 continue;
             }
             let new_id = makos_step::BufId(u32::try_from(new_bufs.len()).unwrap_or(u32::MAX));
             buf_remap.insert(old_id, new_id);
             new_bufs.push(b);
+        }
+        for b in &mut new_bufs {
+            if let BufferKind::Peer { target, .. } | BufferKind::Multicast { target, .. } =
+                &mut b.kind
+                && let Some(&mapped) = buf_remap.get(target)
+            {
+                *target = mapped;
+            }
         }
         graph.buffers = new_bufs;
         for prog in &mut graph.programs {
@@ -288,5 +311,77 @@ pub(crate) fn prune_orphans(graph: &mut StepGraphIr) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prune_orphans;
+    use makos_step::{
+        Access, BufferKind, DType, KernelArg, ModuleKind, StepBuilder, graph_ir, verify,
+    };
+
+    #[test]
+    fn prune_orphans_preserves_exported_workspace_and_remaps_peer_multicast_targets() {
+        let mut sb = StepBuilder::new();
+        let tp = sb.group("tp", 2);
+        let dead_ws = sb.workspace("dead_ws", DType::F32, [16]);
+        let _ = dead_ws;
+        let live_export_ws = sb.workspace("live_export_ws", DType::F32, [16]);
+        sb.export_buffer(live_export_ws);
+        let x = sb.input("x", DType::F32, [16]);
+        sb.export_buffer(x);
+        let y = sb.output("y", DType::F32, [16]);
+        let x_peer = sb.peer_table("x_peer", tp, x);
+        let ws_mc = sb.multicast_buffer("ws_mc", tp, live_export_ws);
+        let m0 = sb.module(
+            "m0",
+            "a".repeat(64),
+            "m0.cubin",
+            ModuleKind::Cubin,
+            "sm_90a",
+        );
+        let op_peer = sb.op("use_peer", |op| {
+            let pp = op.buf("pp", DType::U64, Access::In);
+            let py = op.buf("py", DType::F32, Access::Out);
+            op.kernel_1d(
+                m0,
+                "kp",
+                1u64,
+                32,
+                vec![KernelArg::param(pp), KernelArg::param(py)],
+            );
+        });
+        let op_mc = sb.op("use_mc", |op| {
+            let pm = op.buf("pm", DType::F32, Access::Out);
+            op.kernel_1d(m0, "km", 1u64, 32, vec![KernelArg::param(pm)]);
+        });
+        sb.step_program("step", true, |p| {
+            p.call(op_peer, |c| {
+                c.buf(x_peer).buf(y).lane(0);
+            });
+            p.call(op_mc, |c| {
+                c.buf(ws_mc).lane(0);
+            });
+        });
+        let mut graph = sb.build();
+        prune_orphans(makos_step::graph_ir_mut(&mut graph));
+        let ir = graph_ir(&graph);
+        assert!(ir.buffers.iter().all(|b| b.name != "dead_ws"));
+        assert!(
+            ir.buffers
+                .iter()
+                .any(|b| b.name == "live_export_ws" && b.export)
+        );
+        let x_id = graph.buf_id("x").expect("x id");
+        let ws_id = graph.buf_id("live_export_ws").expect("live_export_ws id");
+        let peer_decl = ir
+            .buf(graph.buf_id("x_peer").expect("x_peer"))
+            .expect("decl");
+        assert!(matches!(peer_decl.kind, BufferKind::Peer { target, .. } if target == x_id));
+        let mc_decl = ir.buf(graph.buf_id("ws_mc").expect("ws_mc")).expect("decl");
+        assert!(matches!(mc_decl.kind, BufferKind::Multicast { target, .. } if target == ws_id));
+        let _ =
+            verify(graph).expect("pruned graph with remapped peer/multicast targets must verify");
     }
 }

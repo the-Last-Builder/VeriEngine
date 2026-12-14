@@ -27,9 +27,7 @@ use makos_step::{
     Access, DType, DimExpr, ErrorCategory, KernelArg, ModuleKind, OpResource, PackField,
     PackStruct, ResourceSlice, StateKind, StepBuilder, SwizzleMode, TensorMapDecl, sha256_hex,
 };
-use makos_weights::{
-    SafetensorsDir, ShardAxis, WeightBind, WeightBindings, WeightShard, write_safetensors,
-};
+use makos_weights::{SafetensorsDir, WeightBind, WeightBindings, write_safetensors};
 use vericache::{PolicyConfig, SealMode, TenantId, TenantQuota, TransferOpts};
 
 const TEST_KERNELS_CU: &str = r#"
@@ -256,12 +254,11 @@ fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
     let x_bytes = f32_to_bytes(&x_vals);
     let vars = BTreeMap::from([("elems".to_owned(), 16u64)]);
     let weight_bindings = WeightBindings::new().bind("w_bias", WeightBind::tensor("w.vec"));
-    let cfg = EngineConfig {
+    let make_cfg = || EngineConfig {
         artifact_roots: vec![dir.clone()],
         ranks: RankAssignment::single_gpu(),
-        weight_bindings,
+        weight_bindings: weight_bindings.clone(),
         eager_mode: false,
-
         ..EngineConfig::default()
     };
 
@@ -279,7 +276,7 @@ fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
         g_cubin,
         &StatePoolCapacity::default(),
         &store,
-        cfg.clone(),
+        make_cfg(),
     )
     .expect("load cubin engine");
     eng_cubin.stage_input("in_x", &x_bytes).unwrap();
@@ -303,7 +300,7 @@ fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
         g_so,
         &StatePoolCapacity::default(),
         &store,
-        cfg.clone(),
+        make_cfg(),
     )
     .expect("load .nv_fatbin engine");
     eng_so.stage_input("in_x", &x_bytes).unwrap();
@@ -339,7 +336,7 @@ fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
         g_bad_sha,
         &StatePoolCapacity::default(),
         &store,
-        cfg.clone(),
+        make_cfg(),
     )
     .err()
     .expect("corrupted sha256 must fail");
@@ -360,7 +357,7 @@ fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
         g_bad_width,
         &StatePoolCapacity::default(),
         &store,
-        cfg.clone(),
+        make_cfg(),
     )
     .err()
     .expect("wrong param width must fail");
@@ -383,7 +380,7 @@ fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
         g_bad_cnt,
         &StatePoolCapacity::default(),
         &store,
-        cfg.clone(),
+        make_cfg(),
     )
     .err()
     .expect("wrong param count must fail");
@@ -405,9 +402,15 @@ fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
         DType::U32,
         false,
     );
-    let err_sm = Engine::load(ctx, g_bad_sm, &StatePoolCapacity::default(), &store, cfg)
-        .err()
-        .expect("incompatible target_sm must fail");
+    let err_sm = Engine::load(
+        ctx,
+        g_bad_sm,
+        &StatePoolCapacity::default(),
+        &store,
+        make_cfg(),
+    )
+    .err()
+    .expect("incompatible target_sm must fail");
     assert_eq!(err_sm.category, ErrorCategory::KernelArtifact);
 
     let _ = fs::remove_dir_all(&dir);
@@ -1005,7 +1008,7 @@ fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mu
 
     // 1. Create a 5 MiB (1,310,720 f32) checkpoint weight (> DEFAULT_STAGING_CHUNK_BYTES = 4 MiB)
     //    to exercise multi-window double-buffered H2D slot flipping + parallel pread + single-GPU
-    //    WeightShard (`topology.groups["tp"] = 1` with `RankAssignment::single_gpu()`).
+    //    `WeightBind::Shard` (`topology.groups["tp"] = 1` with `RankAssignment::single_gpu()`).
     let big_elems = 5 * 1024 * 1024 / 4; // 1_310_720 f32s = 5 MiB
     let big_bytes = (big_elems * 4) as u64;
     let big_vals: Vec<f32> = (0..big_elems)
@@ -1024,16 +1027,8 @@ fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mu
     write_safetensors(&st_path, &st_map).unwrap();
     let store = SafetensorsDir::open(&st_path).unwrap();
 
-    let weight_bindings = WeightBindings::new().bind(
-        "w_big",
-        WeightBind::Tensor {
-            source_name: "big.w".to_owned(),
-            shard: Some(WeightShard {
-                group: "tp".to_owned(),
-                axis: ShardAxis::Row,
-            }),
-        },
-    );
+    let weight_bindings =
+        WeightBindings::new().bind("w_big", WeightBind::tensor("big.w").shard("tp", 0));
 
     // Two ops targeting the SAME `CUfunction` (`smem_probe_f32`): `op_a_64k` (64 KiB) is visited
     // BEFORE `op_z_52k` (52 KiB) in alphabetical order; max aggregation must preserve 64 KiB.
@@ -1353,9 +1348,9 @@ extern "C" __global__ void fill_big_page_u32(
                     KernelArg::TensorMap(TensorMapDecl {
                         base: OpResource::Param(w),
                         dtype: DType::F32,
-                        dims: vec![4, 4],
+                        dims: vec![DimExpr::Const(4), DimExpr::Const(4)],
                         box_dims: vec![4, 4],
-                        strides: vec![16],
+                        strides: vec![DimExpr::Const(16)],
                         swizzle: SwizzleMode::None,
                     }),
                     KernelArg::param(c),
@@ -1580,7 +1575,9 @@ extern "C" __global__ void peer_multimem_bad(const uint64_t* peer_tbl, uint32_t*
         let peer_sha = sha256_hex(&fs::read(&peer_cubin).unwrap());
         let mut pb = StepBuilder::new();
         let tp = pb.group("tp", 1);
-        let peer_tbl = pb.peer_table("peer_tbl", tp);
+        let peer_target = pb.inout("peer_target", DType::U32, [4]);
+        pb.export_buffer(peer_target);
+        let peer_tbl = pb.peer_table("peer_tbl", tp, peer_target);
         let out_u32 = pb.output("out_u32", DType::U32, [1]);
         let m_peer = pb.module(
             "m_peer",

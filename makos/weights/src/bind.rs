@@ -2,7 +2,7 @@
 
 use makos_step::{DType, Diagnostic};
 
-use super::{HostTensors, RankAssignment, ShardAxis, WeightBind, checked_shape_product};
+use super::{HostTensors, RankAssignment, WeightBind, checked_shape_product};
 
 /// Maximum concurrent worker threads performing parallel `pread` reads into a host buffer.
 const MAX_PREAD_WORKERS: usize = 4;
@@ -70,205 +70,49 @@ fn resolve_node(
     base_dst_offset: usize,
 ) -> Result<ResolvedWeightPlan, Diagnostic> {
     match bind {
-        WeightBind::Tensor { source_name, shard } => {
+        WeightBind::Tensor { source_name } => {
             let meta = tensors.meta(source_name)?;
-            let elem_bytes = meta.dtype.scalar_bytes().ok_or_else(|| {
+            let _elem_bytes = meta.dtype.scalar_bytes().ok_or_else(|| {
                 Diagnostic::weight_artifact(
                     source_name,
                     "byte-addressable tensor dtype",
                     format!("{:?}", meta.dtype),
                     "sub-byte tensor dtype must be stored packed as U8",
                 )
-            })? as u64;
-
-            match shard {
-                None => {
-                    let len = usize::try_from(meta.byte_len).map_err(|_| {
-                        Diagnostic::weight_artifact(
-                            source_name,
-                            "size in usize",
-                            meta.byte_len.to_string(),
-                            "overflow",
-                        )
-                    })?;
-                    Ok(ResolvedWeightPlan {
-                        dtype: meta.dtype,
-                        shape: meta.shape,
-                        total_bytes: len,
-                        segments: vec![CopySegment {
-                            source_name: source_name.clone(),
-                            src_offset: 0,
-                            dst_offset: base_dst_offset,
-                            len,
-                        }],
-                    })
-                }
-                Some(ws) => {
-                    let (rank, world) = ranks.resolve(&ws.group)?;
-                    if meta.shape.is_empty() {
-                        return Err(Diagnostic::weight_artifact(
-                            source_name,
-                            "rank >= 1 tensor for sharding",
-                            "scalar shape []",
-                            "cannot shard a 0-D tensor",
-                        ));
-                    }
-                    let axis_idx = match ws.axis {
-                        ShardAxis::Row => 0usize,
-                        ShardAxis::Col => {
-                            if meta.shape.len() < 2 {
-                                return Err(Diagnostic::weight_artifact(
-                                    source_name,
-                                    "rank >= 2 tensor for Col sharding",
-                                    format!("shape {:?}", meta.shape),
-                                    "column sharding requires at least 2 dimensions",
-                                ));
-                            }
-                            meta.shape.len() - 1
-                        }
-                    };
-                    let axis_len = meta.shape[axis_idx];
-                    if !axis_len.is_multiple_of(u64::from(world)) {
-                        return Err(Diagnostic::weight_artifact(
-                            source_name,
-                            format!(
-                                "axis {axis_idx} divisible by group `{}` size {world}",
-                                ws.group
-                            ),
-                            axis_len.to_string(),
-                            "tensor sharding dimension is not evenly divisible by group size",
-                        ));
-                    }
-                    let local_axis = axis_len / u64::from(world);
-                    let mut out_shape = meta.shape.clone();
-                    out_shape[axis_idx] = local_axis;
-                    let total_bytes = usize::try_from(
-                        checked_shape_product(&out_shape)
-                            .and_then(|e| e.checked_mul(elem_bytes))
-                            .ok_or_else(|| {
-                                Diagnostic::weight_artifact(
-                                    source_name,
-                                    "size in u64",
-                                    "overflow",
-                                    "shard size overflow",
-                                )
-                            })?,
-                    )
-                    .map_err(|_| {
-                        Diagnostic::weight_artifact(
-                            source_name,
-                            "size in usize",
-                            "overflow",
-                            "shard size overflow",
-                        )
-                    })?;
-
-                    let mut segments = Vec::new();
-                    match ws.axis {
-                        ShardAxis::Row => {
-                            let src_offset = u64::from(rank) * (total_bytes as u64);
-                            segments.push(CopySegment {
-                                source_name: source_name.clone(),
-                                src_offset,
-                                dst_offset: base_dst_offset,
-                                len: total_bytes,
-                            });
-                        }
-                        ShardAxis::Col => {
-                            let outer_rows = checked_shape_product(&meta.shape[..axis_idx])
-                                .ok_or_else(|| {
-                                    Diagnostic::weight_artifact(
-                                        source_name,
-                                        "outer rows in u64",
-                                        "overflow",
-                                        "overflow",
-                                    )
-                                })?;
-                            let full_row_bytes =
-                                axis_len.checked_mul(elem_bytes).ok_or_else(|| {
-                                    Diagnostic::weight_artifact(
-                                        source_name,
-                                        "full row bytes in u64",
-                                        "overflow",
-                                        "col shard row stride overflow",
-                                    )
-                                })?;
-                            let local_row_u64 =
-                                local_axis.checked_mul(elem_bytes).ok_or_else(|| {
-                                    Diagnostic::weight_artifact(
-                                        source_name,
-                                        "local row bytes in u64",
-                                        "overflow",
-                                        "col shard local row stride overflow",
-                                    )
-                                })?;
-                            let local_row_bytes = usize::try_from(local_row_u64).map_err(|_| {
-                                Diagnostic::weight_artifact(
-                                    source_name,
-                                    "local row bytes in usize",
-                                    local_row_u64.to_string(),
-                                    "col shard local row stride exceeds usize",
-                                )
-                            })?;
-                            let col_byte_start =
-                                u64::from(rank).checked_mul(local_row_u64).ok_or_else(|| {
-                                    Diagnostic::weight_artifact(
-                                        source_name,
-                                        "col byte offset in u64",
-                                        "overflow",
-                                        "col shard byte offset overflow",
-                                    )
-                                })?;
-                            for row in 0..outer_rows {
-                                let row_usize = usize::try_from(row).map_err(|_| {
-                                    Diagnostic::weight_artifact(
-                                        source_name,
-                                        "row index in usize",
-                                        row.to_string(),
-                                        "col shard row index exceeds usize",
-                                    )
-                                })?;
-                                let src_offset = row
-                                    .checked_mul(full_row_bytes)
-                                    .and_then(|v| v.checked_add(col_byte_start))
-                                    .ok_or_else(|| {
-                                        Diagnostic::weight_artifact(
-                                            source_name,
-                                            "src offset in u64",
-                                            "overflow",
-                                            "col shard src offset overflow",
-                                        )
-                                    })?;
-                                let dst_offset = row_usize
-                                    .checked_mul(local_row_bytes)
-                                    .and_then(|v| base_dst_offset.checked_add(v))
-                                    .ok_or_else(|| {
-                                        Diagnostic::weight_artifact(
-                                            source_name,
-                                            "dst offset in usize",
-                                            "overflow",
-                                            "col shard dst offset overflow",
-                                        )
-                                    })?;
-                                segments.push(CopySegment {
-                                    source_name: source_name.clone(),
-                                    src_offset,
-                                    dst_offset,
-                                    len: local_row_bytes,
-                                });
-                            }
-                        }
-                    }
-
-                    Ok(ResolvedWeightPlan {
-                        dtype: meta.dtype,
-                        shape: out_shape,
-                        total_bytes,
-                        segments,
-                    })
-                }
-            }
+            })?;
+            let len = usize::try_from(meta.byte_len).map_err(|_| {
+                Diagnostic::weight_artifact(
+                    source_name,
+                    "size in usize",
+                    meta.byte_len.to_string(),
+                    "overflow",
+                )
+            })?;
+            Ok(ResolvedWeightPlan {
+                dtype: meta.dtype,
+                shape: meta.shape,
+                total_bytes: len,
+                segments: vec![CopySegment {
+                    source_name: source_name.clone(),
+                    src_offset: 0,
+                    dst_offset: base_dst_offset,
+                    len,
+                }],
+            })
         }
+        WeightBind::Shard {
+            source,
+            group,
+            axis,
+        } => resolve_shard_node(
+            subject,
+            source,
+            group,
+            *axis,
+            tensors,
+            ranks,
+            base_dst_offset,
+        ),
         WeightBind::ByGroup { group, per_rank } => {
             let (rank, world) = ranks.resolve(group)?;
             if per_rank.len() != world as usize {
@@ -624,6 +468,205 @@ fn resolve_node(
                 total_bytes,
                 segments,
             })
+        }
+    }
+}
+
+/// Resolves a composable N-D [`WeightBind::Shard`] over an arbitrary child binding along `axis`.
+fn resolve_shard_node(
+    subject: &str,
+    source: &WeightBind,
+    group: &str,
+    axis: u32,
+    tensors: &dyn HostTensors,
+    ranks: &RankAssignment,
+    base_dst_offset: usize,
+) -> Result<ResolvedWeightPlan, Diagnostic> {
+    let (rank, world) = ranks.resolve(group)?;
+    let child = resolve_node(subject, source, tensors, ranks, 0)?;
+    let axis_idx = usize::try_from(axis).map_err(|_| {
+        Diagnostic::weight_artifact(subject, "shard axis in usize", axis.to_string(), "overflow")
+    })?;
+    if axis_idx >= child.shape.len() {
+        return Err(Diagnostic::weight_artifact(
+            subject,
+            format!("shard axis < tensor rank {}", child.shape.len()),
+            axis.to_string(),
+            "WeightBind::Shard axis is out of bounds for source tensor rank",
+        ));
+    }
+    let axis_len = child.shape[axis_idx];
+    if !axis_len.is_multiple_of(u64::from(world)) {
+        return Err(Diagnostic::weight_artifact(
+            subject,
+            format!("axis {axis_idx} divisible by group `{group}` size {world}"),
+            axis_len.to_string(),
+            "tensor sharding dimension is not evenly divisible by group size",
+        ));
+    }
+    let elem_bytes_u32 = child.dtype.scalar_bytes().ok_or_else(|| {
+        Diagnostic::weight_artifact(
+            subject,
+            "byte-addressable tensor dtype for sharding",
+            format!("{:?}", child.dtype),
+            "sub-byte tensor dtype must be stored packed as U8",
+        )
+    })?;
+    let elem_bytes = usize::try_from(elem_bytes_u32).map_err(|_| {
+        Diagnostic::weight_artifact(
+            subject,
+            "elem_bytes in usize",
+            elem_bytes_u32.to_string(),
+            "overflow",
+        )
+    })?;
+    let local_axis = axis_len / u64::from(world);
+    let mut out_shape = child.shape.clone();
+    out_shape[axis_idx] = local_axis;
+
+    let outer_u64 = checked_shape_product(&child.shape[..axis_idx]).ok_or_else(|| {
+        Diagnostic::weight_artifact(
+            subject,
+            "outer product in u64",
+            "overflow",
+            "shard outer dimension product overflow",
+        )
+    })?;
+    let inner_u64 = checked_shape_product(&child.shape[axis_idx + 1..]).ok_or_else(|| {
+        Diagnostic::weight_artifact(
+            subject,
+            "inner product in u64",
+            "overflow",
+            "shard inner dimension product overflow",
+        )
+    })?;
+    let outer = usize::try_from(outer_u64).map_err(|_| {
+        Diagnostic::weight_artifact(
+            subject,
+            "outer dims in usize",
+            outer_u64.to_string(),
+            "shard outer dims exceed usize",
+        )
+    })?;
+    let inner = usize::try_from(inner_u64).map_err(|_| {
+        Diagnostic::weight_artifact(
+            subject,
+            "inner dims in usize",
+            inner_u64.to_string(),
+            "shard inner dims exceed usize",
+        )
+    })?;
+    let local_axis_usize = usize::try_from(local_axis).map_err(|_| {
+        Diagnostic::weight_artifact(
+            subject,
+            "local axis in usize",
+            local_axis.to_string(),
+            "shard local axis exceeds usize",
+        )
+    })?;
+    let slice_bytes = local_axis_usize
+        .checked_mul(inner)
+        .and_then(|v| v.checked_mul(elem_bytes))
+        .ok_or_else(|| {
+            Diagnostic::weight_artifact(
+                subject,
+                "slice bytes in usize",
+                "overflow",
+                "shard slice byte size overflow",
+            )
+        })?;
+    let world_usize = usize::try_from(world).map_err(|_| {
+        Diagnostic::weight_artifact(subject, "world in usize", world.to_string(), "overflow")
+    })?;
+    let rank_usize = usize::try_from(rank).map_err(|_| {
+        Diagnostic::weight_artifact(subject, "rank in usize", rank.to_string(), "overflow")
+    })?;
+    let full_block_bytes = slice_bytes.checked_mul(world_usize).ok_or_else(|| {
+        Diagnostic::weight_artifact(
+            subject,
+            "block bytes in usize",
+            "overflow",
+            "shard full block byte size overflow",
+        )
+    })?;
+    let total_bytes = outer.checked_mul(slice_bytes).ok_or_else(|| {
+        Diagnostic::weight_artifact(
+            subject,
+            "total shard bytes in usize",
+            "overflow",
+            "shard total byte size overflow",
+        )
+    })?;
+
+    let mut segments = Vec::new();
+    slice_strided_segments(
+        &child.segments,
+        full_block_bytes,
+        rank_usize * slice_bytes,
+        slice_bytes,
+        base_dst_offset,
+        &mut segments,
+    );
+    Ok(ResolvedWeightPlan {
+        dtype: child.dtype,
+        shape: out_shape,
+        total_bytes,
+        segments,
+    })
+}
+
+/// Projects dense child segments through the repeating byte window `[win_start, win_start + slice_bytes)`
+/// inside each `full_block_bytes` outer block, packing matching sub-slices contiguously into `dst`.
+fn slice_strided_segments(
+    child_segments: &[CopySegment],
+    full_block_bytes: usize,
+    win_start: usize,
+    slice_bytes: usize,
+    dst_base: usize,
+    out: &mut Vec<CopySegment>,
+) {
+    if slice_bytes == 0 || full_block_bytes == 0 {
+        return;
+    }
+    if slice_bytes == full_block_bytes && win_start == 0 {
+        for seg in child_segments {
+            if seg.len == 0 {
+                continue;
+            }
+            out.push(CopySegment {
+                source_name: seg.source_name.clone(),
+                src_offset: seg.src_offset,
+                dst_offset: dst_base + seg.dst_offset,
+                len: seg.len,
+            });
+        }
+        return;
+    }
+    let win_end = win_start + slice_bytes;
+    for seg in child_segments {
+        let mut remaining = seg.len;
+        let mut cur_child_dst = seg.dst_offset;
+        let mut cur_src_off = seg.src_offset;
+        while remaining > 0 {
+            let block_idx = cur_child_dst / full_block_bytes;
+            let in_block = cur_child_dst % full_block_bytes;
+            let chunk_end = (in_block + remaining).min(full_block_bytes);
+            let step = chunk_end - in_block;
+            let ov_start = in_block.max(win_start);
+            let ov_end = chunk_end.min(win_end);
+            if ov_start < ov_end {
+                let delta = u64::try_from(ov_start - in_block).unwrap_or(u64::MAX);
+                let take = ov_end - ov_start;
+                out.push(CopySegment {
+                    source_name: seg.source_name.clone(),
+                    src_offset: cur_src_off.saturating_add(delta),
+                    dst_offset: dst_base + block_idx * slice_bytes + (ov_start - win_start),
+                    len: take,
+                });
+            }
+            remaining -= step;
+            cur_child_dst += step;
+            cur_src_off = cur_src_off.saturating_add(u64::try_from(step).unwrap_or(u64::MAX));
         }
     }
 }

@@ -1719,6 +1719,7 @@ fn toy_workspace_reuse_bucketing_policy_hot_reload_workload_bench_and_sandbox() 
             eager_mode: false,
             disable_workspace_reuse: false,
             weight_bindings: ref_pkg.weight_bindings(),
+            ..EngineConfig::default()
         },
     )
     .expect("load reused Toy Engine");
@@ -1733,6 +1734,7 @@ fn toy_workspace_reuse_bucketing_policy_hot_reload_workload_bench_and_sandbox() 
             eager_mode: false,
             disable_workspace_reuse: true,
             weight_bindings: ref_pkg.weight_bindings(),
+            ..EngineConfig::default()
         },
     )
     .expect("load unshared Toy Engine");

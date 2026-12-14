@@ -4,18 +4,27 @@
 //! Together with `sys/dlopen.rs`, this file is the sole location in the workspace permitted to
 //! call raw CUDA memory allocation, VMM mapping, or host-pinning symbols.
 
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 use super::context::CudaContext;
 use super::dlopen::{
     CU_MEM_ACCESS_FLAGS_PROT_READWRITE, CU_MEM_ALLOC_GRANULARITY_MINIMUM,
-    CU_MEM_LOCATION_TYPE_DEVICE, CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTREGISTER_PORTABLE,
-    CUDA_SUCCESS, CUdeviceptr, CUmemAccessDesc, CUmemAllocationProp, CUmemGenericAllocationHandle,
-    CUmemLocation, CUresult, CudaDriver,
+    CU_MEM_ALLOC_GRANULARITY_RECOMMENDED, CU_MEM_HANDLE_TYPE_NONE,
+    CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, CU_MEM_LOCATION_TYPE_DEVICE,
+    CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTREGISTER_PORTABLE, CU_MULTICAST_GRANULARITY_MINIMUM,
+    CU_MULTICAST_GRANULARITY_RECOMMENDED, CUDA_SUCCESS, CUdeviceptr, CUmemAccessDesc,
+    CUmemAllocationProp, CUmemGenericAllocationHandle, CUmemLocation, CUmulticastObjectProp,
+    CUresult, CudaDriver,
 };
+use super::ipc::UnixGroupBootstrap;
 use super::stream::CudaStream;
 use crate::error::CudaError;
+
+/// Minimum alignment (2 MiB) used for exported VMM allocations so cross-process peer and NVLS
+/// multicast bindings always satisfy granularity requirements across GPUs.
+const EXPORTED_VMM_MIN_GRANULARITY: usize = 2 * 1024 * 1024;
 
 // Linux `mbind` constant for best-effort local-NUMA pinned staging binding.
 const MPOL_PREFERRED: libc::c_int = 1;
@@ -330,6 +339,33 @@ impl VmmRegion {
         name: &str,
         logical_bytes: usize,
     ) -> Result<Self, CudaError> {
+        Self::allocate_internal(ctx, name, logical_bytes, false, 1)
+    }
+
+    /// Allocates and zero-initializes a permanent fixed-address VMM region marked exportable via
+    /// `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR` with alignment >= `max(2 MiB, min_granularity)`.
+    pub(crate) fn allocate_exportable_zeroed(
+        ctx: Arc<CudaContext>,
+        name: &str,
+        logical_bytes: usize,
+        min_granularity: usize,
+    ) -> Result<Self, CudaError> {
+        Self::allocate_internal(
+            ctx,
+            name,
+            logical_bytes,
+            true,
+            min_granularity.max(EXPORTED_VMM_MIN_GRANULARITY),
+        )
+    }
+
+    fn allocate_internal(
+        ctx: Arc<CudaContext>,
+        name: &str,
+        logical_bytes: usize,
+        export_posix_fd: bool,
+        min_granularity: usize,
+    ) -> Result<Self, CudaError> {
         if !ctx.vmm_supported() {
             return Err(CudaError::cuda_driver(
                 format!("VmmRegion({name})"),
@@ -343,18 +379,25 @@ impl VmmRegion {
         let (base_ptr, reserved_bytes, phys_handle) = {
             let _lifecycle = ctx.lock_context_lifecycle();
             ctx.bind_current()?;
-            let prop = CUmemAllocationProp::pinned_device_vmm(
+            let handle_types = if export_posix_fd {
+                CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+            } else {
+                CU_MEM_HANDLE_TYPE_NONE
+            };
+            let prop = CUmemAllocationProp::pinned_device_vmm_with_handle_types(
                 ctx.device_ordinal(),
                 ctx.gdr_vmm_supported(),
+                handle_types,
             );
+            let gran_opt = if export_posix_fd {
+                CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
+            } else {
+                CU_MEM_ALLOC_GRANULARITY_MINIMUM
+            };
             let mut granularity: usize = 0;
             // SAFETY: `granularity` and `prop` are valid stack values for `cuMemGetAllocationGranularity`.
             let rc = unsafe {
-                (driver.cuMemGetAllocationGranularity)(
-                    &mut granularity,
-                    &prop,
-                    CU_MEM_ALLOC_GRANULARITY_MINIMUM,
-                )
+                (driver.cuMemGetAllocationGranularity)(&mut granularity, &prop, gran_opt)
             };
             driver.check(rc, "cuMemGetAllocationGranularity")?;
             if granularity == 0 {
@@ -365,12 +408,21 @@ impl VmmRegion {
                     "CUDA driver returned zero VMM allocation granularity",
                 ));
             }
+            let effective_gran =
+                lcm_granularity(granularity, min_granularity.max(1)).ok_or_else(|| {
+                    CudaError::caller_api(
+                        format!("buffers.{name}"),
+                        "VMM granularity fitting in usize",
+                        "overflow",
+                        "VMM alignment granularity overflow",
+                    )
+                })?;
             let reserved_bytes = logical_bytes
                 .max(1)
-                .checked_next_multiple_of(granularity)
+                .checked_next_multiple_of(effective_gran)
                 .ok_or_else(|| {
                     CudaError::caller_api(
-                        format!("states.{name}"),
+                        format!("buffers.{name}"),
                         "VMM reserved size fitting in usize",
                         "overflow",
                         "VMM granularity-aligned reservation overflow",
@@ -379,20 +431,20 @@ impl VmmRegion {
 
             let mut base_ptr: CUdeviceptr = 0;
             // SAFETY: `base_ptr` is a valid out-pointer; `reserved_bytes` is granularity-aligned.
-            let rc =
-                unsafe { (driver.cuMemAddressReserve)(&mut base_ptr, reserved_bytes, 0, 0, 0) };
+            let rc = unsafe {
+                (driver.cuMemAddressReserve)(&mut base_ptr, reserved_bytes, effective_gran, 0, 0)
+            };
             driver.check(
                 rc,
-                &format!("cuMemAddressReserve(states.{name}, {reserved_bytes} bytes)"),
+                &format!("cuMemAddressReserve({name}, {reserved_bytes} bytes)"),
             )?;
 
             let mut phys_handle: CUmemGenericAllocationHandle = 0;
             // SAFETY: `phys_handle` and `prop` are valid stack values; `reserved_bytes` is granularity-aligned.
             let rc = unsafe { (driver.cuMemCreate)(&mut phys_handle, reserved_bytes, &prop, 0) };
-            if let Err(err) = driver.check(
-                rc,
-                &format!("cuMemCreate(states.{name}, {reserved_bytes} bytes)"),
-            ) {
+            if let Err(err) =
+                driver.check(rc, &format!("cuMemCreate({name}, {reserved_bytes} bytes)"))
+            {
                 // SAFETY: `base_ptr` was reserved above and is not mapped yet.
                 let _ = unsafe { (driver.cuMemAddressFree)(base_ptr, reserved_bytes) };
                 return Err(err);
@@ -400,7 +452,7 @@ impl VmmRegion {
 
             // SAFETY: `base_ptr` and `phys_handle` are valid, matching `reserved_bytes`.
             let rc = unsafe { (driver.cuMemMap)(base_ptr, reserved_bytes, 0, phys_handle, 0) };
-            if let Err(err) = driver.check(rc, &format!("cuMemMap(states.{name})")) {
+            if let Err(err) = driver.check(rc, &format!("cuMemMap({name})")) {
                 release_vmm_allocation(driver, base_ptr, reserved_bytes, phys_handle, false);
                 return Err(err);
             }
@@ -414,7 +466,7 @@ impl VmmRegion {
             };
             // SAFETY: `[base_ptr, base_ptr + reserved_bytes)` is mapped and `access` is a valid descriptor.
             let rc = unsafe { (driver.cuMemSetAccess)(base_ptr, reserved_bytes, &access, 1) };
-            if let Err(err) = driver.check(rc, &format!("cuMemSetAccess(states.{name})")) {
+            if let Err(err) = driver.check(rc, &format!("cuMemSetAccess({name})")) {
                 release_vmm_allocation(driver, base_ptr, reserved_bytes, phys_handle, true);
                 return Err(err);
             }
@@ -440,10 +492,112 @@ impl VmmRegion {
                 region
                     .ctx
                     .driver()
-                    .check(rc, &format!("cuMemsetD8Async(states.{name})"))
+                    .check(rc, &format!("cuMemsetD8Async({name})"))
             })?;
 
         Ok(region)
+    }
+
+    pub(crate) fn phys_handle(&self) -> CUmemGenericAllocationHandle {
+        self.phys_handle
+    }
+
+    /// Exports this VMM physical handle as a shareable POSIX file descriptor (`OwnedFd`).
+    pub(crate) fn export_posix_fd(&self, name: &str) -> Result<OwnedFd, CudaError> {
+        let driver = self.ctx.driver();
+        let export_fn = driver.cuMemExportToShareableHandle.ok_or_else(|| {
+            CudaError::cuda_driver(
+                format!("cuMemExportToShareableHandle({name})"),
+                "CUDA driver exporting cuMemExportToShareableHandle",
+                "unavailable",
+                "POSIX FD VMM export is unsupported by loaded CUDA driver",
+            )
+        })?;
+        let _lifecycle = self.ctx.lock_context_lifecycle();
+        self.ctx.bind_current()?;
+        let mut raw_fd: c_int = -1;
+        // SAFETY: `raw_fd` is a valid aligned `c_int` out-parameter for POSIX FD export.
+        let rc = unsafe {
+            export_fn(
+                (&mut raw_fd as *mut c_int).cast::<c_void>(),
+                self.phys_handle,
+                CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                0,
+            )
+        };
+        driver.check(rc, &format!("cuMemExportToShareableHandle({name})"))?;
+        if raw_fd < 0 {
+            return Err(CudaError::cuda_driver(
+                format!("cuMemExportToShareableHandle({name})"),
+                "non-negative exported RawFd",
+                raw_fd.to_string(),
+                "CUDA driver returned negative shareable file descriptor",
+            ));
+        }
+        // SAFETY: `raw_fd` is a newly created POSIX FD owned by this caller.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+    }
+
+    /// Uploads `src` into `[byte_offset..byte_offset + src.len())` ordered on `stream` and syncs.
+    pub(crate) fn copy_from_host_on_stream(
+        &self,
+        byte_offset: usize,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        self.check_range(
+            byte_offset,
+            src.len(),
+            "VmmRegion::copy_from_host_on_stream",
+        )?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.ctx
+            .ensure_same_device(stream.context(), "VmmRegion::copy_from_host_on_stream")?;
+        self.ctx.bind_current()?;
+        // SAFETY: Bounds were checked against `logical_bytes` and `stream.synchronize()` waits.
+        let rc = unsafe {
+            (self.ctx.driver().cuMemcpyHtoDAsync)(
+                self.base_ptr + byte_offset as u64,
+                src.as_ptr().cast::<c_void>(),
+                src.len(),
+                stream.raw(),
+            )
+        };
+        self.ctx
+            .driver()
+            .check(rc, "cuMemcpyHtoDAsync(VmmRegion)")?;
+        stream.synchronize()
+    }
+
+    /// Downloads `[byte_offset..byte_offset + dst.len())` ordered on `stream` and syncs.
+    pub(crate) fn copy_to_host_on_stream(
+        &self,
+        byte_offset: usize,
+        dst: &mut [u8],
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        self.check_range(byte_offset, dst.len(), "VmmRegion::copy_to_host_on_stream")?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        self.ctx
+            .ensure_same_device(stream.context(), "VmmRegion::copy_to_host_on_stream")?;
+        self.ctx.bind_current()?;
+        // SAFETY: Bounds were checked against `logical_bytes` and `stream.synchronize()` waits.
+        let rc = unsafe {
+            (self.ctx.driver().cuMemcpyDtoHAsync)(
+                dst.as_mut_ptr().cast::<c_void>(),
+                self.base_ptr + byte_offset as u64,
+                dst.len(),
+                stream.raw(),
+            )
+        };
+        self.ctx
+            .driver()
+            .check(rc, "cuMemcpyDtoHAsync(VmmRegion)")?;
+        stream.synchronize()
     }
 
     pub(crate) fn base_ptr(&self) -> u64 {
@@ -610,6 +764,546 @@ impl Drop for VmmRegion {
                 self.phys_handle,
                 true,
             );
+        }
+    }
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn lcm_granularity(a: usize, b: usize) -> Option<usize> {
+    if a == 0 || b == 0 {
+        return None;
+    }
+    let g = gcd_usize(a, b);
+    (a / g).checked_mul(b)
+}
+
+/// Queries the recommended NVLS multicast allocation granularity for a `world_size`-GPU team.
+pub(crate) fn multicast_recommended_granularity(
+    ctx: &CudaContext,
+    world_size: u32,
+    logical_bytes: usize,
+) -> Result<usize, CudaError> {
+    if !ctx.multicast_supported() {
+        return Err(CudaError::cuda_driver(
+            "cuMulticastGetGranularity",
+            "CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED == 1",
+            "unsupported on active device",
+            "active GPU or container capability does not support hardware NVLS multicast",
+        ));
+    }
+    let driver = ctx.driver();
+    let gran_fn = driver.cuMulticastGetGranularity.ok_or_else(|| {
+        CudaError::cuda_driver(
+            "cuMulticastGetGranularity",
+            "CUDA driver exporting cuMulticastGetGranularity",
+            "unavailable",
+            "NVLS multicast driver symbols are unavailable",
+        )
+    })?;
+    let _lifecycle = ctx.lock_context_lifecycle();
+    ctx.bind_current()?;
+    let prop = CUmulticastObjectProp {
+        numDevices: world_size,
+        size: logical_bytes.max(EXPORTED_VMM_MIN_GRANULARITY),
+        handleTypes: u64::from(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR),
+        flags: 0,
+    };
+    let mut rec: usize = 0;
+    // SAFETY: `rec` and `prop` are valid stack values for `cuMulticastGetGranularity`.
+    let rc = unsafe { gran_fn(&mut rec, &prop, CU_MULTICAST_GRANULARITY_RECOMMENDED) };
+    driver.check(rc, "cuMulticastGetGranularity(RECOMMENDED)")?;
+    let mut min_g: usize = 0;
+    // SAFETY: `min_g` and `prop` are valid stack values for `cuMulticastGetGranularity`.
+    let rc_min = unsafe { gran_fn(&mut min_g, &prop, CU_MULTICAST_GRANULARITY_MINIMUM) };
+    driver.check(rc_min, "cuMulticastGetGranularity(MINIMUM)")?;
+    Ok(rec.max(min_g).max(EXPORTED_VMM_MIN_GRANULARITY))
+}
+
+/// RAII owner of a peer GPU's exported VMM region imported via POSIX FD (`SCM_RIGHTS`) and mapped
+/// into this process's local GPU virtual address space for direct NVLink/PCIe P2P loads/stores.
+pub(crate) struct ImportedPeerVmm {
+    ctx: Arc<CudaContext>,
+    base_ptr: CUdeviceptr,
+    reserved_bytes: usize,
+    phys_handle: CUmemGenericAllocationHandle,
+}
+
+// SAFETY: Imported peer VMM virtual address and handle are valid across threads bound to `ctx`.
+unsafe impl Send for ImportedPeerVmm {}
+// SAFETY: Shared references only read immutable address/size metadata.
+unsafe impl Sync for ImportedPeerVmm {}
+
+impl ImportedPeerVmm {
+    /// Imports a remote peer's POSIX-FD shareable VMM handle and maps `reserved_bytes` read-write
+    /// onto `ctx`'s device.
+    pub(crate) fn import_from_fd(
+        ctx: Arc<CudaContext>,
+        name: &str,
+        fd: BorrowedFd<'_>,
+        reserved_bytes: usize,
+    ) -> Result<Self, CudaError> {
+        let driver = ctx.driver();
+        let import_fn = driver.cuMemImportFromShareableHandle.ok_or_else(|| {
+            CudaError::cuda_driver(
+                format!("cuMemImportFromShareableHandle({name})"),
+                "CUDA driver exporting cuMemImportFromShareableHandle",
+                "unavailable",
+                "POSIX FD VMM import is unsupported by loaded CUDA driver",
+            )
+        })?;
+        let raw_fd: RawFd = fd.as_raw_fd();
+        let os_handle_usize = usize::try_from(raw_fd).map_err(|_| {
+            CudaError::caller_api(
+                format!("ImportedPeerVmm({name})"),
+                "non-negative POSIX fd",
+                raw_fd.to_string(),
+                "invalid negative peer VMM file descriptor",
+            )
+        })?;
+        let os_handle = std::ptr::without_provenance_mut::<c_void>(os_handle_usize);
+
+        let (base_ptr, phys_handle) = {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            ctx.bind_current()?;
+            let mut phys_handle: CUmemGenericAllocationHandle = 0;
+            // SAFETY: For `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`, `os_handle` carries the raw
+            // FD integer value cast to `*mut c_void` per the CUDA Driver API contract.
+            let rc = unsafe {
+                import_fn(
+                    &mut phys_handle,
+                    os_handle,
+                    CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                )
+            };
+            driver.check(rc, &format!("cuMemImportFromShareableHandle({name})"))?;
+
+            let mut base_ptr: CUdeviceptr = 0;
+            // SAFETY: `base_ptr` is a valid out-pointer; `reserved_bytes` is granularity-aligned.
+            let rc = unsafe {
+                (driver.cuMemAddressReserve)(
+                    &mut base_ptr,
+                    reserved_bytes,
+                    EXPORTED_VMM_MIN_GRANULARITY,
+                    0,
+                    0,
+                )
+            };
+            if let Err(err) = driver.check(rc, &format!("cuMemAddressReserve(peer.{name})")) {
+                // SAFETY: Releasing imported handle on reserve failure.
+                let _ = unsafe { (driver.cuMemRelease)(phys_handle) };
+                return Err(err);
+            }
+
+            // SAFETY: `base_ptr` and `phys_handle` are valid, matching `reserved_bytes`.
+            let rc = unsafe { (driver.cuMemMap)(base_ptr, reserved_bytes, 0, phys_handle, 0) };
+            if let Err(err) = driver.check(rc, &format!("cuMemMap(peer.{name})")) {
+                release_vmm_allocation(driver, base_ptr, reserved_bytes, phys_handle, false);
+                return Err(err);
+            }
+
+            let access = CUmemAccessDesc {
+                location: CUmemLocation {
+                    r#type: CU_MEM_LOCATION_TYPE_DEVICE,
+                    id: ctx.device_ordinal(),
+                },
+                flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+            };
+            // SAFETY: `[base_ptr, base_ptr + reserved_bytes)` is mapped and `access` is valid.
+            let rc = unsafe { (driver.cuMemSetAccess)(base_ptr, reserved_bytes, &access, 1) };
+            if let Err(err) = driver.check(rc, &format!("cuMemSetAccess(peer.{name})")) {
+                release_vmm_allocation(driver, base_ptr, reserved_bytes, phys_handle, true);
+                return Err(err);
+            }
+            (base_ptr, phys_handle)
+        };
+
+        Ok(Self {
+            ctx,
+            base_ptr,
+            reserved_bytes,
+            phys_handle,
+        })
+    }
+
+    pub(crate) fn base_ptr(&self) -> u64 {
+        self.base_ptr
+    }
+}
+
+impl Drop for ImportedPeerVmm {
+    fn drop(&mut self) {
+        let _lifecycle = self.ctx.lock_context_lifecycle();
+        if self.ctx.bind_current().is_ok() {
+            release_vmm_allocation(
+                self.ctx.driver(),
+                self.base_ptr,
+                self.reserved_bytes,
+                self.phys_handle,
+                true,
+            );
+        }
+    }
+}
+
+/// RAII owner of a hardware NVLS multicast virtual address mapping (`cuMulticastCreate` +
+/// 2-barrier `cuMulticastAddDevice` / `cuMulticastBindMem` + `cuMemMap` + `cuMemSetAccess`).
+pub(crate) struct MulticastMapping {
+    ctx: Arc<CudaContext>,
+    base_ptr: CUdeviceptr,
+    reserved_bytes: usize,
+    mc_handle: CUmemGenericAllocationHandle,
+}
+
+// SAFETY: Permanent multicast VA mapping is valid across threads bound to `ctx`.
+unsafe impl Send for MulticastMapping {}
+// SAFETY: Shared references only read immutable VA/size metadata.
+unsafe impl Sync for MulticastMapping {}
+
+impl MulticastMapping {
+    /// Creates or imports an NVLS multicast object for `group_name` and binds `target_vmm` across
+    /// all `world_size` ranks using the strict 2-barrier CUDA Driver protocol.
+    pub(crate) fn create_and_bind(
+        ctx: Arc<CudaContext>,
+        name: &str,
+        rank: u32,
+        world_size: u32,
+        target_vmm: &VmmRegion,
+        mut bootstrap: Option<&mut UnixGroupBootstrap>,
+    ) -> Result<Self, CudaError> {
+        if !ctx.multicast_supported() {
+            return Err(CudaError::cuda_driver(
+                format!("MulticastMapping({name})"),
+                "CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED == 1",
+                "unsupported on active device",
+                "active GPU or container capability does not support hardware NVLS multicast",
+            ));
+        }
+        let driver = ctx.driver();
+        let add_dev_fn = driver.cuMulticastAddDevice.ok_or_else(|| {
+            CudaError::cuda_driver(
+                format!("cuMulticastAddDevice({name})"),
+                "CUDA driver exporting cuMulticastAddDevice",
+                "unavailable",
+                "cuMulticastAddDevice unavailable",
+            )
+        })?;
+        let bind_mem_fn = driver.cuMulticastBindMem.ok_or_else(|| {
+            CudaError::cuda_driver(
+                format!("cuMulticastBindMem({name})"),
+                "CUDA driver exporting cuMulticastBindMem",
+                "unavailable",
+                "cuMulticastBindMem unavailable",
+            )
+        })?;
+
+        let reserved_bytes = target_vmm.reserved_bytes();
+        let gran = multicast_recommended_granularity(&ctx, world_size, reserved_bytes)?;
+        if !reserved_bytes.is_multiple_of(gran) {
+            return Err(CudaError::cuda_driver(
+                format!("MulticastMapping({name})"),
+                format!("target VMM reserved_bytes multiple of {gran}"),
+                reserved_bytes.to_string(),
+                "exported target VMM size is not aligned to NVLS multicast granularity",
+            ));
+        }
+
+        let mc_handle = create_or_import_multicast_handle(
+            &ctx,
+            name,
+            rank,
+            world_size,
+            reserved_bytes,
+            bootstrap.as_deref_mut(),
+        )?;
+
+        // Step 1: Every rank adds its local GPU to the multicast team, then Barrier 1.
+        {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            ctx.bind_current()?;
+            // SAFETY: `mc_handle` is a valid multicast handle and `device_ordinal` is active.
+            let rc = unsafe { add_dev_fn(mc_handle, ctx.device_ordinal()) };
+            if let Err(err) = driver.check(rc, &format!("cuMulticastAddDevice({name})")) {
+                // SAFETY: Releasing multicast handle on add-device error.
+                let _ = unsafe { (driver.cuMemRelease)(mc_handle) };
+                return Err(err);
+            }
+        }
+        if let Some(boot) = bootstrap.as_deref_mut()
+            && let Err(err) = boot.barrier()
+        {
+            // SAFETY: Releasing multicast handle on barrier failure.
+            let _ = unsafe { (driver.cuMemRelease)(mc_handle) };
+            return Err(err);
+        }
+
+        // Step 2: Every rank binds its local exported VMM physical handle and maps the multicast VA.
+        let base_ptr = bind_and_map_multicast_va(
+            &ctx,
+            name,
+            mc_handle,
+            target_vmm.phys_handle(),
+            reserved_bytes,
+            gran,
+            bind_mem_fn,
+        )?;
+        let mapping = Self {
+            ctx,
+            base_ptr,
+            reserved_bytes,
+            mc_handle,
+        };
+
+        // Step 3: Barrier 2 ensures every rank has bound & mapped before any multimem kernel launches.
+        if let Some(boot) = bootstrap {
+            boot.barrier()?;
+        }
+
+        Ok(mapping)
+    }
+
+    pub(crate) fn base_ptr(&self) -> u64 {
+        self.base_ptr
+    }
+}
+
+fn create_or_import_multicast_handle(
+    ctx: &CudaContext,
+    name: &str,
+    rank: u32,
+    world_size: u32,
+    reserved_bytes: usize,
+    bootstrap: Option<&mut UnixGroupBootstrap>,
+) -> Result<CUmemGenericAllocationHandle, CudaError> {
+    let driver = ctx.driver();
+    if rank == 0 {
+        let create_fn = driver.cuMulticastCreate.ok_or_else(|| {
+            CudaError::cuda_driver(
+                format!("cuMulticastCreate({name})"),
+                "CUDA driver exporting cuMulticastCreate",
+                "unavailable",
+                "cuMulticastCreate unavailable",
+            )
+        })?;
+        let export_fn = driver.cuMemExportToShareableHandle.ok_or_else(|| {
+            CudaError::cuda_driver(
+                format!("cuMemExportToShareableHandle(mc.{name})"),
+                "CUDA driver exporting cuMemExportToShareableHandle",
+                "unavailable",
+                "cuMemExportToShareableHandle unavailable",
+            )
+        })?;
+        let prop = CUmulticastObjectProp {
+            numDevices: world_size,
+            size: reserved_bytes,
+            handleTypes: if world_size > 1 {
+                u64::from(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
+            } else {
+                0
+            },
+            flags: 0,
+        };
+        let _lifecycle = ctx.lock_context_lifecycle();
+        ctx.bind_current()?;
+        let mut h: CUmemGenericAllocationHandle = 0;
+        // SAFETY: `h` and `prop` are valid stack values with aligned `size`.
+        let rc = unsafe { create_fn(&mut h, &prop) };
+        driver.check(rc, &format!("cuMulticastCreate({name})"))?;
+        drop(_lifecycle);
+
+        if world_size > 1 {
+            let mut raw_fd: c_int = -1;
+            // SAFETY: `raw_fd` is a valid stack out-parameter for POSIX FD export.
+            let rc_exp = unsafe {
+                export_fn(
+                    (&mut raw_fd as *mut c_int).cast::<c_void>(),
+                    h,
+                    CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                    0,
+                )
+            };
+            if let Err(err) =
+                driver.check(rc_exp, &format!("cuMemExportToShareableHandle(mc.{name})"))
+            {
+                // SAFETY: Releasing newly created multicast handle on export error.
+                let _ = unsafe { (driver.cuMemRelease)(h) };
+                return Err(err);
+            }
+            if raw_fd < 0 {
+                // SAFETY: Releasing newly created multicast handle when driver returned invalid FD.
+                let _ = unsafe { (driver.cuMemRelease)(h) };
+                return Err(CudaError::cuda_driver(
+                    format!("cuMemExportToShareableHandle(mc.{name})"),
+                    "non-negative POSIX file descriptor",
+                    raw_fd.to_string(),
+                    "CUDA driver returned negative POSIX FD for multicast object",
+                ));
+            }
+            // SAFETY: `raw_fd` is non-negative and newly returned by `cuMemExportToShareableHandle`.
+            let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let boot = bootstrap.ok_or_else(|| {
+                // SAFETY: Releasing newly created multicast handle on missing bootstrap.
+                let _ = unsafe { (driver.cuMemRelease)(h) };
+                CudaError::caller_api(
+                    format!("MulticastMapping({name})"),
+                    "UnixGroupBootstrap for multi-rank multicast",
+                    "missing",
+                    "multi-rank multicast buffer requires UnixGroupBootstrap",
+                )
+            })?;
+            if let Err(err) = boot.broadcast_fd_from_root(Some(owned_fd.as_fd())) {
+                // SAFETY: Releasing newly created multicast handle on IPC failure.
+                let _ = unsafe { (driver.cuMemRelease)(h) };
+                return Err(err);
+            }
+        }
+        Ok(h)
+    } else {
+        let import_fn = driver.cuMemImportFromShareableHandle.ok_or_else(|| {
+            CudaError::cuda_driver(
+                format!("cuMemImportFromShareableHandle(mc.{name})"),
+                "CUDA driver exporting cuMemImportFromShareableHandle",
+                "unavailable",
+                "cuMemImportFromShareableHandle unavailable",
+            )
+        })?;
+        let boot = bootstrap.ok_or_else(|| {
+            CudaError::caller_api(
+                format!("MulticastMapping({name})"),
+                "UnixGroupBootstrap for multi-rank multicast",
+                "missing",
+                "multi-rank multicast buffer requires UnixGroupBootstrap",
+            )
+        })?;
+        let imported_fd = boot.broadcast_fd_from_root(None)?.ok_or_else(|| {
+            CudaError::cuda_driver(
+                format!("MulticastMapping({name})"),
+                "received root multicast POSIX fd",
+                "None",
+                "non-root rank received no multicast FD from rank 0",
+            )
+        })?;
+        let os_usize = usize::try_from(imported_fd.as_raw_fd()).map_err(|_| {
+            CudaError::cuda_driver(
+                format!("MulticastMapping({name})"),
+                "non-negative multicast fd",
+                imported_fd.as_raw_fd().to_string(),
+                "invalid negative multicast FD",
+            )
+        })?;
+        let os_handle = std::ptr::without_provenance_mut::<c_void>(os_usize);
+        let _lifecycle = ctx.lock_context_lifecycle();
+        ctx.bind_current()?;
+        let mut h: CUmemGenericAllocationHandle = 0;
+        // SAFETY: `os_handle` carries the imported POSIX FD integer value per CUDA Driver API.
+        let rc = unsafe { import_fn(&mut h, os_handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) };
+        driver.check(rc, &format!("cuMemImportFromShareableHandle(mc.{name})"))?;
+        Ok(h)
+    }
+}
+
+fn bind_and_map_multicast_va(
+    ctx: &CudaContext,
+    name: &str,
+    mc_handle: CUmemGenericAllocationHandle,
+    target_phys_handle: CUmemGenericAllocationHandle,
+    reserved_bytes: usize,
+    gran: usize,
+    bind_mem_fn: unsafe extern "C" fn(
+        CUmemGenericAllocationHandle,
+        usize,
+        CUmemGenericAllocationHandle,
+        usize,
+        usize,
+        u64,
+    ) -> CUresult,
+) -> Result<CUdeviceptr, CudaError> {
+    let driver = ctx.driver();
+    let _lifecycle = ctx.lock_context_lifecycle();
+    ctx.bind_current()?;
+    // SAFETY: All devices have been added before Barrier 1; sizes match `reserved_bytes`.
+    let rc = unsafe { bind_mem_fn(mc_handle, 0, target_phys_handle, 0, reserved_bytes, 0) };
+    if let Err(err) = driver.check(rc, &format!("cuMulticastBindMem({name})")) {
+        // SAFETY: Releasing multicast handle on bind failure.
+        let _ = unsafe { (driver.cuMemRelease)(mc_handle) };
+        return Err(err);
+    }
+
+    let mut base_ptr: CUdeviceptr = 0;
+    // SAFETY: `base_ptr` is a valid out-pointer; `reserved_bytes` is `gran`-aligned.
+    let rc = unsafe { (driver.cuMemAddressReserve)(&mut base_ptr, reserved_bytes, gran, 0, 0) };
+    if let Err(err) = driver.check(rc, &format!("cuMemAddressReserve(mc.{name})")) {
+        if let Some(unbind_fn) = driver.cuMulticastUnbind {
+            // SAFETY: Unbinding local device before releasing multicast handle.
+            let _ = unsafe { unbind_fn(mc_handle, ctx.device_ordinal(), 0, reserved_bytes) };
+        }
+        // SAFETY: Releasing multicast handle on reserve failure.
+        let _ = unsafe { (driver.cuMemRelease)(mc_handle) };
+        return Err(err);
+    }
+
+    // SAFETY: Mapping `mc_handle` onto reserved VA range `[base_ptr, +reserved_bytes)`.
+    let rc = unsafe { (driver.cuMemMap)(base_ptr, reserved_bytes, 0, mc_handle, 0) };
+    if let Err(err) = driver.check(rc, &format!("cuMemMap(mc.{name})")) {
+        if let Some(unbind_fn) = driver.cuMulticastUnbind {
+            // SAFETY: Unbinding local device before releasing multicast handle.
+            let _ = unsafe { unbind_fn(mc_handle, ctx.device_ordinal(), 0, reserved_bytes) };
+        }
+        release_vmm_allocation(driver, base_ptr, reserved_bytes, mc_handle, false);
+        return Err(err);
+    }
+
+    let access = CUmemAccessDesc {
+        location: CUmemLocation {
+            r#type: CU_MEM_LOCATION_TYPE_DEVICE,
+            id: ctx.device_ordinal(),
+        },
+        flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+    };
+    // SAFETY: Enabling RW access on mapped multicast VA range for this device.
+    let rc = unsafe { (driver.cuMemSetAccess)(base_ptr, reserved_bytes, &access, 1) };
+    if let Err(err) = driver.check(rc, &format!("cuMemSetAccess(mc.{name})")) {
+        // SAFETY: Unmapping multicast VA on failure.
+        let _ = unsafe { (driver.cuMemUnmap)(base_ptr, reserved_bytes) };
+        if let Some(unbind_fn) = driver.cuMulticastUnbind {
+            // SAFETY: Unbinding local device on failure.
+            let _ = unsafe { unbind_fn(mc_handle, ctx.device_ordinal(), 0, reserved_bytes) };
+        }
+        release_vmm_allocation(driver, base_ptr, reserved_bytes, mc_handle, false);
+        return Err(err);
+    }
+    Ok(base_ptr)
+}
+
+impl Drop for MulticastMapping {
+    fn drop(&mut self) {
+        let _lifecycle = self.ctx.lock_context_lifecycle();
+        if self.ctx.bind_current().is_ok() {
+            let driver = self.ctx.driver();
+            // SAFETY: Unmapping multicast VA prior to unbind and release.
+            let _ = unsafe { (driver.cuMemUnmap)(self.base_ptr, self.reserved_bytes) };
+            if let Some(unbind_fn) = driver.cuMulticastUnbind {
+                // SAFETY: Unbinding local GPU physical memory from multicast object.
+                let _ = unsafe {
+                    unbind_fn(
+                        self.mc_handle,
+                        self.ctx.device_ordinal(),
+                        0,
+                        self.reserved_bytes,
+                    )
+                };
+            }
+            // SAFETY: Releasing multicast handle after unmapping and unbinding.
+            let _ = unsafe { (driver.cuMemRelease)(self.mc_handle) };
+            // SAFETY: Freeing unmapped multicast VA reservation.
+            let _ = unsafe { (driver.cuMemAddressFree)(self.base_ptr, self.reserved_bytes) };
         }
     }
 }

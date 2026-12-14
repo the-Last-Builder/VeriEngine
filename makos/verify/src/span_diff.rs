@@ -595,7 +595,10 @@ fn compute_live_out_resources(
                     };
                     if matches!(
                         buf_decl.kind,
-                        BufferKind::Weight { .. } | BufferKind::Staging | BufferKind::Peer { .. }
+                        BufferKind::Weight { .. }
+                            | BufferKind::Staging
+                            | BufferKind::Peer { .. }
+                            | BufferKind::Multicast { .. }
                     ) {
                         continue;
                     }
@@ -714,6 +717,14 @@ fn collect_launch_targets(graph: &StepGraph, program: &str, range: Range<usize>)
                     LaunchAction::Collective { op, group, .. } => {
                         let gname = graph.group(*group).map_or("<missing>", |g| g.name.as_str());
                         format!("collective:{op:?}({gname})")
+                    }
+                    LaunchAction::Send { group, peer, .. } => {
+                        let gname = graph.group(*group).map_or("<missing>", |g| g.name.as_str());
+                        format!("send({gname},peer={peer})")
+                    }
+                    LaunchAction::Recv { group, peer, .. } => {
+                        let gname = graph.group(*group).map_or("<missing>", |g| g.name.as_str());
+                        format!("recv({gname},peer={peer})")
                     }
                 };
                 if !out.contains(&label) {

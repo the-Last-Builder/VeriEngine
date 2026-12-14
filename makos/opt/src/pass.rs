@@ -509,13 +509,32 @@ fn shift_launch_locals(spec: &mut LaunchSpec, base: u16) {
                 shift_kernel_arg_locals(arg, base);
             }
         }
-        LaunchAction::Gemm { a, b, d, .. } => {
+        LaunchAction::Gemm {
+            a,
+            b,
+            d,
+            scale_a,
+            scale_b,
+            ..
+        } => {
             shift_res(&mut a.resource);
             shift_res(&mut b.resource);
             shift_res(&mut d.resource);
+            if let Some(sa) = scale_a {
+                shift_res(&mut sa.resource);
+            }
+            if let Some(sb) = scale_b {
+                shift_res(&mut sb.resource);
+            }
         }
         LaunchAction::Collective { src, dst, .. } => {
             shift_res(&mut src.resource);
+            shift_res(&mut dst.resource);
+        }
+        LaunchAction::Send { src, .. } => {
+            shift_res(&mut src.resource);
+        }
+        LaunchAction::Recv { dst, .. } => {
             shift_res(&mut dst.resource);
         }
     }
@@ -860,10 +879,14 @@ fn apply_schedule_lanes(
 
 fn call_requires_lane_zero(graph: &StepGraphIr, call: &CallDecl) -> bool {
     if let Some(op) = graph.op(call.op)
-        && op
-            .launches
-            .iter()
-            .any(|s| matches!(s.action, LaunchAction::Collective { .. }))
+        && op.launches.iter().any(|s| {
+            matches!(
+                s.action,
+                LaunchAction::Collective { .. }
+                    | LaunchAction::Send { .. }
+                    | LaunchAction::Recv { .. }
+            )
+        })
     {
         return true;
     }
@@ -871,7 +894,12 @@ fn call_requires_lane_zero(graph: &StepGraphIr, call: &CallDecl) -> bool {
         matches!(
             arg,
             CallArg::Buffer { buf, .. }
-                if graph.buf(*buf).is_some_and(|b| matches!(b.kind, BufferKind::Peer { .. }))
+                if graph.buf(*buf).is_some_and(|b| {
+                    matches!(
+                        b.kind,
+                        BufferKind::Peer { .. } | BufferKind::Multicast { .. }
+                    )
+                })
         )
     })
 }

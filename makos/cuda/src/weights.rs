@@ -335,7 +335,7 @@ impl WeightStore {
                             },
                         );
                     }
-                    BufferKind::Carry => {
+                    BufferKind::Carry if !decl.export => {
                         let buffer = DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), size_usize)?;
                         carry.insert(name.clone(), buffer);
                     }

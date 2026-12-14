@@ -249,10 +249,20 @@ fn cli_compile_emits_verified_cubin_splices_makos_and_stages_atomically() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(out_cubin.is_file(), "cubin must be written");
+        let out_cert = PathBuf::from(format!("{}.vkcert.json", out_cubin.display()));
+        assert!(out_cert.is_file(), "sibling .vkcert.json must be written");
         assert!(out_cand.is_file(), "candidate.json must be written");
 
         let cubin_bytes = fs::read(&out_cubin).expect("read cubin");
         let expected_sha = sha256_hex(&cubin_bytes);
+        let cert_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&out_cert).expect("read vkcert"))
+                .expect("parse vkcert");
+        assert_eq!(cert_json["cubin_sha256"], expected_sha);
+        assert_eq!(cert_json["entry"], "decode_gemv_bf16_pdl");
+        assert_eq!(cert_json["target_sm"], "sm_120a");
+        assert_eq!(cert_json["solver"], "dual");
+        assert_eq!(cert_json["multicast_verified"], false);
         let cand: OpCandidate =
             serde_json::from_str(&fs::read_to_string(&out_cand).expect("read candidate"))
                 .expect("parse OpCandidate");
@@ -609,6 +619,11 @@ fn cli_compile_emits_verified_cubin_splices_makos_and_stages_atomically() {
         assert!(
             !fresh_cubin.exists(),
             "fresh cubin must be removed on candidate commit failure"
+        );
+        let fresh_cert = PathBuf::from(format!("{}.vkcert.json", fresh_cubin.display()));
+        assert!(
+            !fresh_cert.exists(),
+            "fresh .vkcert.json must be removed on candidate commit failure"
         );
     }
 

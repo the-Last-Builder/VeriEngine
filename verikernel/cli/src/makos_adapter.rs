@@ -321,7 +321,13 @@ pub fn build_op_candidate(input: &CandidateBuildInput<'_>) -> Result<OpCandidate
                 }
             }
             ResolvedParamTarget::TensorMap { spec_idx, map_name } => {
-                let decl = build_tensor_map_decl(*spec_idx, map_name, input.spec, input.launch)?;
+                let decl = build_tensor_map_decl(
+                    *spec_idx,
+                    map_name,
+                    input.spec,
+                    input.launch,
+                    &dim_to_param,
+                )?;
                 args.push(KernelArg::TensorMap(decl));
             }
             ResolvedParamTarget::MultiGpuRank => {
@@ -530,37 +536,25 @@ fn map_swizzle_to_makos(swizzle: TensorMapSwizzle) -> SwizzleMode {
     }
 }
 
-fn resolve_static_tmap_dim(tok: &str, spec: &OpSpec, map_name: &str) -> Result<u64, String> {
+fn resolve_tmap_dim_expr(
+    tok: &str,
+    spec: &OpSpec,
+    dim_to_param: &BTreeMap<&str, ParamIdx>,
+    map_name: &str,
+) -> Result<DimExpr, String> {
     let trimmed = tok.trim();
     let parsed = ShapeDimExpr::parse(trimmed).map_err(|e| {
         format!("tensor map `{map_name}` failed to parse dimension `{trimmed}`: {e}")
     })?;
-    let mut syms = std::collections::BTreeSet::new();
-    parsed.referenced_syms(&mut syms);
-    let mut concrete = BTreeMap::new();
-    for sym in syms {
-        if let Some(eq) = spec.dims.get(&sym).and_then(|b| b.eq) {
-            let val = usize::try_from(eq).map_err(|_| {
-                format!("tensor map `{map_name}` dimension `{sym}`={eq} overflows usize")
-            })?;
-            concrete.insert(sym, val);
-        } else {
-            return Err(format!(
-                "tensor map `{map_name}` requires static dimension `{sym}` (set `dims.{sym}.eq` for load-time TensorMapDecl)"
-            ));
-        }
-    }
-    let val_usize = parsed.eval(&concrete).map_err(|e| {
-        format!("tensor map `{map_name}` dimension `{trimmed}` evaluation failed: {e}")
+    let expr = translate_shape_dim_expr(&parsed, spec, dim_to_param).map_err(|e| {
+        format!("tensor map `{map_name}` dimension `{trimmed}` failed translation: {e}")
     })?;
-    let val = u64::try_from(val_usize)
-        .map_err(|_| format!("tensor map `{map_name}` dimension `{trimmed}` overflows u64"))?;
-    if val == 0 {
+    if matches!(expr, DimExpr::Const(0)) {
         return Err(format!(
             "tensor map `{map_name}` dimension `{trimmed}` resolved to 0"
         ));
     }
-    Ok(val)
+    Ok(expr)
 }
 
 fn build_tensor_map_decl(
@@ -568,6 +562,7 @@ fn build_tensor_map_decl(
     map_name: &str,
     spec: &OpSpec,
     launch: &LaunchBinding,
+    dim_to_param: &BTreeMap<&str, ParamIdx>,
 ) -> Result<TensorMapDecl, String> {
     let p_idx = u16::try_from(spec_idx)
         .map(ParamIdx)
@@ -611,38 +606,48 @@ fn build_tensor_map_decl(
     let dtype = map_tmap_dtype_to_makos(*spec_dtype);
     let mut dims = Vec::with_capacity(shape.len());
     for tok in shape.iter().rev() {
-        dims.push(resolve_static_tmap_dim(tok, spec, map_name)?);
+        dims.push(resolve_tmap_dim_expr(tok, spec, dim_to_param, map_name)?);
     }
     let box_dims = geom.box_dims;
 
     let mut strides = Vec::with_capacity(dims.len().saturating_sub(1));
     if dims.len() > 1 {
-        let inner_bits = dims[0]
-            .checked_mul(dtype.element_bits())
-            .ok_or_else(|| format!("tensor map `{map_name}` stride bit width overflow"))?;
-        if inner_bits % 8 != 0 {
-            return Err(format!(
-                "tensor map `{map_name}` innermost dimension ({} bits) is not byte-aligned",
-                inner_bits
-            ));
-        }
-        let mut stride_bytes = inner_bits / 8;
-        if stride_bytes == 0 || stride_bytes % 16 != 0 {
-            return Err(format!(
-                "tensor map `{map_name}` outer stride[0]={stride_bytes} must be positive and 16-byte aligned"
-            ));
-        }
-        strides.push(stride_bytes);
-        for &d in &dims[1..dims.len() - 1] {
-            stride_bytes = stride_bytes
-                .checked_mul(d)
-                .ok_or_else(|| format!("tensor map `{map_name}` outer stride overflow"))?;
-            if stride_bytes == 0 || stride_bytes % 16 != 0 {
+        let elem_bits = dtype.element_bits();
+        let mut stride_expr = if let DimExpr::Const(d0) = dims[0] {
+            let inner_bits = d0
+                .checked_mul(elem_bits)
+                .ok_or_else(|| format!("tensor map `{map_name}` stride bit width overflow"))?;
+            if inner_bits % 8 != 0 {
                 return Err(format!(
-                    "tensor map `{map_name}` outer stride {stride_bytes} must be positive and 16-byte aligned"
+                    "tensor map `{map_name}` innermost dimension ({inner_bits} bits) is not byte-aligned"
                 ));
             }
-            strides.push(stride_bytes);
+            let stride_bytes = inner_bits / 8;
+            if stride_bytes == 0 || stride_bytes % 16 != 0 {
+                return Err(format!(
+                    "tensor map `{map_name}` outer stride[0]={stride_bytes} must be positive and 16-byte aligned"
+                ));
+            }
+            DimExpr::Const(stride_bytes)
+        } else {
+            if !elem_bits.is_multiple_of(8) {
+                return Err(format!(
+                    "tensor map `{map_name}` dynamic innermost dimension requires byte-addressable dtype"
+                ));
+            }
+            dims[0].clone().mul_expr(elem_bits / 8)
+        };
+        strides.push(stride_expr.clone());
+        for d in &dims[1..dims.len() - 1] {
+            stride_expr = stride_expr.mul_expr(d.clone());
+            if let DimExpr::Const(sb) = stride_expr
+                && (sb == 0 || sb % 16 != 0)
+            {
+                return Err(format!(
+                    "tensor map `{map_name}` outer stride {sb} must be positive and 16-byte aligned"
+                ));
+            }
+            strides.push(stride_expr.clone());
         }
     }
 
@@ -802,9 +807,9 @@ mod tests {
             KernelArg::TensorMap(TensorMapDecl {
                 base: OpResource::Param(ParamIdx(0)),
                 dtype: DType::BF16,
-                dims: vec![64, 64],
+                dims: vec![DimExpr::Const(64), DimExpr::Const(64)],
                 box_dims: vec![64, 16],
-                strides: vec![128],
+                strides: vec![DimExpr::Const(128)],
                 swizzle: SwizzleMode::B128,
             })
         );
@@ -815,13 +820,61 @@ mod tests {
             KernelArg::TensorMap(TensorMapDecl {
                 base: OpResource::Param(ParamIdx(1)),
                 dtype: DType::U8,
-                dims: vec![64, 32],
+                dims: vec![DimExpr::Const(64), DimExpr::Const(32)],
                 box_dims: vec![32, 16],
-                strides: vec![64],
+                strides: vec![DimExpr::Const(64)],
                 swizzle: SwizzleMode::B64,
             })
         );
         assert_eq!(args[2], KernelArg::param(ParamIdx(2)));
+
+        // Dynamic outer dimension (`M`) translates to `DimExpr::Param(...)` in TensorMapDecl.
+        let mut dyn_spec = spec.clone();
+        dyn_spec.dims.insert(
+            "M".to_string(),
+            DimBound {
+                min: Some(16),
+                max: Some(1024),
+                eq: None,
+                multiple_of: Some(16),
+            },
+        );
+        if let ParamSpec::Buffer { shape, .. } = &mut dyn_spec.params[0] {
+            shape[0] = "M".to_string();
+        }
+        dyn_spec.params.push(ParamSpec::Scalar {
+            name: "n_m".to_string(),
+            dtype: SpecDType::U32,
+            binds_dim: Some("M".to_string()),
+            positive: true,
+            value_range: None,
+        });
+        let dyn_cand = build_op_candidate(&CandidateBuildInput {
+            op_name: "tma_dyn_demo",
+            module_name: "tma_dyn_mod",
+            cubin_source: "tma_dyn.cubin",
+            cubin_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            target_sm: "sm_120a",
+            repro_cmd: "verikernel verify",
+            ptx_src: ptx,
+            spec: &dyn_spec,
+            launch: &launch,
+        })
+        .expect("build_op_candidate must translate symbolic TMA dims");
+        let LaunchAction::Kernel { args: dyn_args, .. } = &dyn_cand.patch.launches[0].action else {
+            panic!("expected Kernel launch");
+        };
+        assert_eq!(
+            dyn_args[0],
+            KernelArg::TensorMap(TensorMapDecl {
+                base: OpResource::Param(ParamIdx(0)),
+                dtype: DType::BF16,
+                dims: vec![DimExpr::Const(64), DimExpr::Param(ParamIdx(3))],
+                box_dims: vec![64, 16],
+                strides: vec![DimExpr::Const(128)],
+                swizzle: SwizzleMode::B128,
+            })
+        );
     }
 
     #[test]
@@ -1105,16 +1158,15 @@ mod tests {
 
         let mut sb = StepBuilder::new();
         let v_n = sb.var("N", 4096);
-        let v_rank = sb.var("rank", 8);
         let tp = sb.group("tp", 8);
         let b_x = sb.input("x", DType::F32, [DimExpr::var(v_n)]);
         sb.export_buffer(b_x);
         let b_out = sb.output("out", DType::F32, [DimExpr::var(v_n)]);
-        let b_x_peers = sb.peer_table("x_peers", tp);
+        let b_x_peers = sb.peer_table("x_peers", tp, b_x);
         let b_epoch = sb.carry("epoch", DType::U32, [64]);
-        let b_mb_peers = sb.peer_table("mb_peers", tp);
         let b_mb_local = sb.carry("mb_local", DType::U32, [512]);
         sb.export_buffer(b_mb_local);
+        let b_mb_peers = sb.peer_table("mb_peers", tp, b_mb_local);
         let m0 = sb.module(
             "base_mod",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1160,7 +1212,7 @@ mod tests {
                 c.buf(b_x)
                     .buf(b_out)
                     .dim(v_n)
-                    .dim(v_rank)
+                    .dim(DimExpr::rank(tp))
                     .buf(b_x_peers)
                     .buf(b_epoch)
                     .buf(b_mb_peers)
@@ -1262,14 +1314,17 @@ mod tests {
 
         let mut nvls_sb = StepBuilder::new();
         let nv_n = nvls_sb.var("N", 1024);
-        let nv_rank = nvls_sb.var("p_rank", 4);
+        let nv_tp = nvls_sb.group("tp", 4);
         let nv_x = nvls_sb.input("x", DType::F32, [DimExpr::var(nv_n)]);
+        nvls_sb.export_buffer(nv_x);
         let nv_out = nvls_sb.output("out", DType::F32, [DimExpr::var(nv_n)]);
-        let nv_out_mc = nvls_sb.output("p_out_mc", DType::F32, [DimExpr::var(nv_n)]);
-        let nv_x_mc = nvls_sb.input("p_x_mc", DType::F32, [DimExpr::var(nv_n)]);
+        nvls_sb.export_buffer(nv_out);
+        let nv_out_mc = nvls_sb.multicast_buffer("p_out_mc", nv_tp, nv_out);
+        let nv_x_mc = nvls_sb.multicast_buffer("p_x_mc", nv_tp, nv_x);
         let nv_epoch = nvls_sb.carry("p_epoch", DType::U32, [64]);
-        let nv_mc_cnt = nvls_sb.carry("p_mc_cnt", DType::U32, [64]);
         let nv_cnt_loc = nvls_sb.carry("p_cnt_local", DType::U32, [64]);
+        nvls_sb.export_buffer(nv_cnt_loc);
+        let nv_mc_cnt = nvls_sb.multicast_buffer("p_mc_cnt", nv_tp, nv_cnt_loc);
         let nv_m0 = nvls_sb.module(
             "base_nvls_mod",
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -1315,7 +1370,7 @@ mod tests {
                 c.buf(nv_x)
                     .buf(nv_out)
                     .dim(nv_n)
-                    .dim(nv_rank)
+                    .dim(DimExpr::rank(nv_tp))
                     .buf(nv_out_mc)
                     .buf(nv_x_mc)
                     .buf(nv_epoch)

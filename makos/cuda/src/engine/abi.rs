@@ -5,18 +5,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use makos_step::{
     BufId, CallArg, CallId, CallLocalKey, DimExpr, KernelArg, OpDecl, OpResource, PackStruct,
-    ParamKind, ProgramId, ResourceSlice, StepGraphIr, TensorMapDecl, eval_dim_vars,
-    substitute_dim_params, tensormap_footprint_bytes,
+    ParamKind, ProgramId, ResourceSlice, StepGraphIr, TensorMapDecl, substitute_dim_params,
+    tensormap_footprint_bytes_from_values,
 };
 
 use super::compiled::{
-    BasePtrSource, CompiledArg, CompiledGemmArg, CompiledPackField, CompiledScalarExpr,
-    LaunchErrCtx, LaunchEvalCtx, PointerBacking, ResolvedSpan, resolve_pointer_and_span,
+    BasePtrSource, CompiledArg, CompiledDynamicTensorMap, CompiledGemmArg, CompiledPackField,
+    CompiledScalarExpr, LaunchErrCtx, LaunchEvalCtx, PointerBacking, resolve_pointer_and_span,
 };
 use crate::error::CudaError;
 use crate::state_pool::{StatePools, VmmStateLayout};
 use crate::sys::{
-    CUtensorMap, CudaContext, CudaFunction, CudaModule, TiledTensorMapSpec, encode_tiled_tensor_map,
+    CudaContext, CudaFunction, CudaModule, TiledTensorMapSpec, encode_tiled_tensor_map,
 };
 
 pub(super) struct ExpectedParamSpec {
@@ -212,9 +212,10 @@ pub(super) fn resolve_and_verify_kernel_abi(
 pub(super) fn compile_expr_track(
     expr: &DimExpr,
     num_vars: usize,
+    group_ranks: &[u64],
     used_vars: &mut BTreeSet<usize>,
 ) -> Result<CompiledScalarExpr, CudaError> {
-    let compiled = CompiledScalarExpr::compile(expr, num_vars)?;
+    let compiled = CompiledScalarExpr::compile(expr, num_vars, group_ranks)?;
     collect_compiled_expr_vars(&compiled, used_vars);
     Ok(compiled)
 }
@@ -223,6 +224,7 @@ pub(super) fn substitute_and_compile(
     expr: &DimExpr,
     dim_bindings: &[Option<&DimExpr>],
     num_vars: usize,
+    group_ranks: &[u64],
     used_vars: &mut BTreeSet<usize>,
 ) -> Result<CompiledScalarExpr, CudaError> {
     let substituted = substitute_dim_params(expr, dim_bindings).map_err(|err| {
@@ -233,7 +235,7 @@ pub(super) fn substitute_and_compile(
             "failed to substitute op Dim param at call site",
         )
     })?;
-    compile_expr_track(&substituted, num_vars, used_vars)
+    compile_expr_track(&substituted, num_vars, group_ranks, used_vars)
 }
 
 pub(super) fn collect_compiled_expr_vars(expr: &CompiledScalarExpr, out: &mut BTreeSet<usize>) {
@@ -255,6 +257,7 @@ pub(super) fn collect_compiled_expr_vars(expr: &CompiledScalarExpr, out: &mut BT
 pub(super) struct CallCompileEnv<'a> {
     pub(super) ctx: &'a CudaContext,
     pub(super) graph: &'a StepGraphIr,
+    pub(super) group_ranks: &'a [u64],
     pub(super) pid: ProgramId,
     pub(super) prog_name: &'a str,
     pub(super) call_idx: usize,
@@ -385,7 +388,13 @@ pub(super) fn compile_kernel_arg(
         KernelArg::Dim { expr, dtype } => {
             let width_bytes = dtype.scalar_bytes().unwrap_or(8) as usize;
             Ok(CompiledArg::Scalar {
-                expr: substitute_and_compile(expr, env.dim_bindings, num_vars, used_vars)?,
+                expr: substitute_and_compile(
+                    expr,
+                    env.dim_bindings,
+                    num_vars,
+                    env.group_ranks,
+                    used_vars,
+                )?,
                 width_bytes,
             })
         }
@@ -416,11 +425,7 @@ pub(super) fn compile_kernel_arg(
         }
         KernelArg::TensorMap(tm) => {
             let arg_idx = take_arg_idx(next_arg_idx);
-            let (encoded, span) = encode_tensormap_at_load(env, tm, arg_idx)?;
-            Ok(CompiledArg::TensorMap {
-                map: Box::new(encoded),
-                span,
-            })
+            compile_tensormap_arg(env, tm, used_vars, arg_idx)
         }
     }
 }
@@ -432,8 +437,13 @@ fn compile_resource_slice(
     next_arg_idx: &mut u16,
 ) -> Result<CompiledArg, CudaError> {
     let num_vars = env.graph.vars.len();
-    let launch_offset =
-        substitute_and_compile(&slice.byte_offset, env.dim_bindings, num_vars, used_vars)?;
+    let launch_offset = substitute_and_compile(
+        &slice.byte_offset,
+        env.dim_bindings,
+        num_vars,
+        env.group_ranks,
+        used_vars,
+    )?;
     let is_write = resource_is_write(env.op, slice.resource)?;
     let arg_idx = take_arg_idx(next_arg_idx);
     match slice.resource {
@@ -445,7 +455,12 @@ fn compile_resource_slice(
                 let (base, size_bytes) = env.buffer_backings[buf].clone();
                 Ok(CompiledArg::Pointer {
                     backing: PointerBacking::Contiguous { base, size_bytes },
-                    call_offset: compile_expr_track(call_off, num_vars, used_vars)?,
+                    call_offset: compile_expr_track(
+                        call_off,
+                        num_vars,
+                        env.group_ranks,
+                        used_vars,
+                    )?,
                     launch_offset,
                     arg_idx,
                     is_write,
@@ -459,7 +474,12 @@ fn compile_resource_slice(
                 let backing = resolve_state_plane_backing(env.state_pools, state_name)?;
                 Ok(CompiledArg::Pointer {
                     backing,
-                    call_offset: compile_expr_track(call_off, num_vars, used_vars)?,
+                    call_offset: compile_expr_track(
+                        call_off,
+                        num_vars,
+                        env.group_ranks,
+                        used_vars,
+                    )?,
                     launch_offset,
                     arg_idx,
                     is_write,
@@ -506,8 +526,13 @@ pub(super) fn compile_gemm_slice(
     used_vars: &mut BTreeSet<usize>,
 ) -> Result<CompiledGemmArg, CudaError> {
     let num_vars = env.graph.vars.len();
-    let launch_offset =
-        substitute_and_compile(&slice.byte_offset, env.dim_bindings, num_vars, used_vars)?;
+    let launch_offset = substitute_and_compile(
+        &slice.byte_offset,
+        env.dim_bindings,
+        num_vars,
+        env.group_ranks,
+        used_vars,
+    )?;
     match slice.resource {
         OpResource::Param(p_idx) => match env.call_args.get(p_idx.index()) {
             Some(CallArg::Buffer {
@@ -517,7 +542,12 @@ pub(super) fn compile_gemm_slice(
                 let (base, size_bytes) = env.buffer_backings[buf].clone();
                 Ok(CompiledGemmArg {
                     backing: PointerBacking::Contiguous { base, size_bytes },
-                    call_offset: compile_expr_track(call_off, num_vars, used_vars)?,
+                    call_offset: compile_expr_track(
+                        call_off,
+                        num_vars,
+                        env.group_ranks,
+                        used_vars,
+                    )?,
                     launch_offset,
                     dtype: env.graph.buffers[buf.index()].dtype,
                 })
@@ -556,11 +586,12 @@ pub(super) fn compile_gemm_slice(
     }
 }
 
-fn encode_tensormap_at_load(
+fn compile_tensormap_arg(
     env: &CallCompileEnv<'_>,
     tm: &TensorMapDecl,
+    used_vars: &mut BTreeSet<usize>,
     arg_idx: u16,
-) -> Result<(CUtensorMap, ResolvedSpan), CudaError> {
+) -> Result<CompiledArg, CudaError> {
     let (dev_major, _) = env.ctx.compute_capability();
     if dev_major < 9 {
         return Err(CudaError::cuda_driver(
@@ -571,15 +602,28 @@ fn encode_tensormap_at_load(
         ));
     }
 
+    let num_vars = env.graph.vars.len();
     let is_write = resource_is_write(env.op, tm.base)?;
-    let footprint = tensormap_footprint_bytes(tm).ok_or_else(|| {
-        CudaError::verify(
-            format!("ops.{}.tensormap", env.op.name),
-            "computable non-zero TMA byte footprint",
-            "overflow or zero dim",
-            "failed to compute TMA TensorMap footprint",
-        )
-    })?;
+    let mut compiled_dims = Vec::with_capacity(tm.dims.len());
+    for expr in &tm.dims {
+        compiled_dims.push(substitute_and_compile(
+            expr,
+            env.dim_bindings,
+            num_vars,
+            env.group_ranks,
+            used_vars,
+        )?);
+    }
+    let mut compiled_strides = Vec::with_capacity(tm.strides.len());
+    for expr in &tm.strides {
+        compiled_strides.push(substitute_and_compile(
+            expr,
+            env.dim_bindings,
+            num_vars,
+            env.group_ranks,
+            used_vars,
+        )?);
+    }
 
     let (backing, call_offset) = match tm.base {
         OpResource::Param(p_idx) => match env.call_args.get(p_idx.index()) {
@@ -587,7 +631,7 @@ fn encode_tensormap_at_load(
                 let (BasePtrSource::Fixed(base), size_bytes) = env.buffer_backings[buf] else {
                     return Err(CudaError::verify(
                         format!("ops.{}.tensormap({p_idx})", env.op.name),
-                        "fixed-address buffer for load-time TMA encoding",
+                        "fixed-address buffer for TMA encoding",
                         format!(
                             "temporary Staging `{}`",
                             env.graph.buffers[buf.index()].name
@@ -595,20 +639,20 @@ fn encode_tensormap_at_load(
                         "TMA TensorMap cannot target temporary Staging buffers",
                     ));
                 };
-                let off = eval_const_tensormap_offset(env.op, p_idx, byte_offset)?;
+                let off = compile_expr_track(byte_offset, num_vars, env.group_ranks, used_vars)?;
                 (
                     PointerBacking::Contiguous {
                         base: BasePtrSource::Fixed(base),
                         size_bytes,
                     },
-                    CompiledScalarExpr::Const(off),
+                    off,
                 )
             }
             Some(CallArg::State { state, byte_offset }) => {
                 let st_name = &env.graph.states[state.index()].name;
                 let backing = resolve_state_plane_backing(env.state_pools, st_name)?;
-                let off = eval_const_tensormap_offset(env.op, p_idx, byte_offset)?;
-                (backing, CompiledScalarExpr::Const(off))
+                let off = compile_expr_track(byte_offset, num_vars, env.group_ranks, used_vars)?;
+                (backing, off)
             }
             other => {
                 return Err(CudaError::verify(
@@ -643,8 +687,40 @@ fn encode_tensormap_at_load(
         }
     };
 
+    let all_const = call_offset.is_const()
+        && compiled_dims.iter().all(CompiledScalarExpr::is_const)
+        && compiled_strides.iter().all(CompiledScalarExpr::is_const);
+    if !all_const {
+        return Ok(CompiledArg::DynamicTensorMap(Box::new(
+            CompiledDynamicTensorMap {
+                backing,
+                call_offset,
+                dtype: tm.dtype,
+                dims: compiled_dims,
+                box_dims: tm.box_dims.clone(),
+                strides: compiled_strides,
+                swizzle: tm.swizzle,
+                arg_idx,
+                is_write,
+            },
+        )));
+    }
+
+    let const_dims: Vec<u64> = compiled_dims.iter().map(|d| d.eval(&[])).collect();
+    let const_strides: Vec<u64> = compiled_strides.iter().map(|s| s.eval(&[])).collect();
+    let footprint = tensormap_footprint_bytes_from_values(tm.dtype, &const_dims, &const_strides)
+        .ok_or_else(|| {
+            CudaError::verify(
+                format!("ops.{}.tensormap", env.op.name),
+                "computable non-zero TMA byte footprint",
+                "overflow or zero dim",
+                "failed to compute TMA TensorMap footprint",
+            )
+        })?;
+
     let empty_sources = BTreeMap::new();
     let eval = LaunchEvalCtx {
+        ctx: Some(env.ctx),
         var_vals: &[],
         derive_sources: &empty_sources,
         err_ctx: LaunchErrCtx {
@@ -669,35 +745,15 @@ fn encode_tensormap_at_load(
             dtype: tm.dtype,
             swizzle: tm.swizzle,
             global_addr,
-            dims: &tm.dims,
-            strides: &tm.strides,
+            dims: &const_dims,
+            strides: &const_strides,
             box_dims: &tm.box_dims,
             op_name: &env.op.name,
         },
     )?;
-    Ok((encoded, span))
-}
-
-fn eval_const_tensormap_offset(
-    op: &OpDecl,
-    p_idx: makos_step::ParamIdx,
-    byte_offset: &DimExpr,
-) -> Result<u64, CudaError> {
-    if !byte_offset.is_const() {
-        return Err(CudaError::verify(
-            format!("ops.{}.tensormap({p_idx}).byte_offset", op.name),
-            "constant byte_offset for load-time TMA encoding",
-            format!("{byte_offset:?}"),
-            "load-time TMA TensorMap encoding requires a constant byte_offset",
-        ));
-    }
-    eval_dim_vars(byte_offset, &[]).map_err(|err| {
-        CudaError::verify(
-            format!("ops.{}.tensormap({p_idx}).byte_offset", op.name),
-            "evaluatable constant byte_offset",
-            err.to_string(),
-            err.to_string(),
-        )
+    Ok(CompiledArg::TensorMap {
+        map: Box::new(encoded),
+        span,
     })
 }
 

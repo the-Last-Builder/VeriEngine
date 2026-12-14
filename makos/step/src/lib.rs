@@ -40,15 +40,16 @@ pub use ir::{
     OpResource, PackField, PackStruct, ParamIdx, ParamKind, ProgramDecl, ProgramId, ProgramKind,
     ResourceSlice, STATE_FRAME_ALIGNMENT_BYTES, STATE_PLANE_ALIGNMENT_BYTES, ScalarConst,
     StateDecl, StateId, StateKind, StateShardDecl, StepGraph, StepGraphIr, SwizzleMode,
-    TensorMapDecl, VarDecl, VarId, VerifyErrors, WeightOrigin, WhenRange, collect_dim_vars,
-    encode_scalar_le_bytes, eval_dim_vars, from_graph_ir, graph_ir, graph_ir_mut, into_graph_ir,
-    max_dim_bound, substitute_dim_params,
+    TensorMapDecl, VarDecl, VarId, VerifyErrors, WeightOrigin, WhenRange, collect_dim_groups,
+    collect_dim_vars, encode_scalar_le_bytes, eval_dim_vars, eval_dim_vars_with_ranks,
+    from_graph_ir, graph_ir, graph_ir_mut, into_graph_ir, max_dim_bound, max_dim_bound_with_groups,
+    substitute_dim_params,
 };
 pub use schedule::{ScheduleAnalysis, VectorClock, derive_minimal_after};
 pub use verify::{
     VerifiedStepGraph, is_valid_sha256, is_valid_target_sm, parse_target_sm,
-    target_sm_compatible_with_device, target_sms_compatible, tensormap_footprint_bytes, verify,
-    verify_swap_graph_compatible,
+    target_sm_compatible_with_device, target_sms_compatible, tensormap_footprint_bytes,
+    tensormap_footprint_bytes_from_values, verify, verify_swap_graph_compatible,
 };
 pub use workspace_plan::{
     CallLocalKey, WORKSPACE_ALIGNMENT_BYTES, WorkspacePlan, WorkspaceSlot, plan_workspace_reuse,

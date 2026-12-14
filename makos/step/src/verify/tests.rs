@@ -282,9 +282,9 @@ fn verifies_pack_struct_and_tensormap_and_detects_overlaps() {
         let tm = TensorMapDecl {
             base: OpResource::Param(s),
             dtype: DType::F32,
-            dims: vec![16, 16],
+            dims: vec![DimExpr::Const(16), DimExpr::Const(16)],
             box_dims: vec![16, 16],
-            strides: vec![64],
+            strides: vec![DimExpr::Const(64)],
             swizzle: SwizzleMode::None,
         };
         assert_eq!(tensormap_footprint_bytes(&tm), Some(1024));
@@ -462,6 +462,9 @@ fn rejects_uninitialized_derived_weight_and_non_observable_step() {
             trans_a: false,
             trans_b: false,
             accumulate: false,
+            scale_a: None,
+            scale_b: None,
+            fast_accum: false,
         },
     );
 }
@@ -827,17 +830,17 @@ fn allows_disjoint_slices_and_rejects_overlaps_for_gemm_collective_and_tensormap
             let tm_s = TensorMapDecl {
                 base: OpResource::Param(s),
                 dtype: DType::F32,
-                dims: vec![16, 16],
+                dims: vec![DimExpr::Const(16), DimExpr::Const(16)],
                 box_dims: vec![16, 16],
-                strides: vec![64],
+                strides: vec![DimExpr::Const(64)],
                 swizzle: SwizzleMode::None,
             };
             let tm_d = TensorMapDecl {
                 base: OpResource::Param(d),
                 dtype: DType::F32,
-                dims: vec![16, 16],
+                dims: vec![DimExpr::Const(16), DimExpr::Const(16)],
                 box_dims: vec![16, 16],
-                strides: vec![64],
+                strides: vec![DimExpr::Const(64)],
                 swizzle: SwizzleMode::None,
             };
             op.kernel_1d(
@@ -926,9 +929,9 @@ fn rejects_duplicate_writable_op_resource_in_kernel_launch_and_allows_read_only(
         let tm_p0 = TensorMapDecl {
             base: OpResource::Param(p0),
             dtype: DType::F32,
-            dims: vec![16, 16],
+            dims: vec![DimExpr::Const(16), DimExpr::Const(16)],
             box_dims: vec![16, 16],
-            strides: vec![64],
+            strides: vec![DimExpr::Const(64)],
             swizzle: SwizzleMode::None,
         };
         let pack_tm = PackStruct {
@@ -986,9 +989,9 @@ fn rejects_duplicate_writable_op_resource_in_kernel_launch_and_allows_read_only(
         let tm_in = TensorMapDecl {
             base: OpResource::Param(in_p),
             dtype: DType::F32,
-            dims: vec![16, 16],
+            dims: vec![DimExpr::Const(16), DimExpr::Const(16)],
             box_dims: vec![16, 16],
-            strides: vec![64],
+            strides: vec![DimExpr::Const(64)],
             swizzle: SwizzleMode::None,
         };
         op.kernel_1d(
@@ -1009,4 +1012,393 @@ fn rejects_duplicate_writable_op_resource_in_kernel_launch_and_allows_read_only(
         });
     });
     assert!(good.verify().is_ok());
+}
+
+#[test]
+fn multigpu_rank_peer_and_multicast_verify() {
+    // 1. DimExpr::Rank, BufferKind::Multicast, intra-call (target, Multicast{target}) pairing,
+    //    and swap_graph compatibility with resident exported/Multicast buffers.
+    let mut g = StepBuilder::new();
+    let n = g.var("n", 1024);
+    let tp = g.group("tp", 4);
+    let x = g.input("x", DType::BF16, [DimExpr::var(n), DimExpr::Const(64)]);
+    g.export_buffer(x);
+    let out = g.output("out", DType::BF16, [DimExpr::var(n), DimExpr::Const(64)]);
+    g.export_buffer(out);
+    let x_mc = g.multicast_buffer("x_mc", tp, x);
+    let out_mc = g.multicast_buffer("out_mc", tp, out);
+    let cnt_loc = g.carry("cnt_loc", DType::U32, [64]);
+    g.export_buffer(cnt_loc);
+    let cnt_mc = g.multicast_buffer("cnt_mc", tp, cnt_loc);
+    let m0 = g.module(
+        "m_nvls",
+        sha('9'),
+        "nvls.cubin",
+        ModuleKind::Cubin,
+        "sm_90a",
+    );
+    let op = g.op("nvls_ar", |op| {
+        let px = op.buf("x", DType::BF16, Access::In);
+        let pout = op.buf("out", DType::BF16, Access::Out);
+        let px_mc = op.buf("x_mc", DType::BF16, Access::In);
+        let pout_mc = op.buf("out_mc", DType::BF16, Access::Out);
+        let ploc = op.buf("cnt_loc", DType::U32, Access::InOut);
+        let pmc = op.buf("cnt_mc", DType::U32, Access::InOut);
+        let dn = op.dim("n");
+        let drank = op.dim("rank");
+        op.kernel_1d(
+            m0,
+            "k_nvls",
+            dn,
+            64,
+            vec![
+                KernelArg::param(px),
+                KernelArg::param(pout),
+                KernelArg::param(px_mc),
+                KernelArg::param(pout_mc),
+                KernelArg::param(ploc),
+                KernelArg::param(pmc),
+                KernelArg::dim_u32(drank),
+            ],
+        );
+    });
+    g.step_program("step", true, |p| {
+        p.call(op, |c| {
+            c.buf(x)
+                .buf(out)
+                .buf(x_mc)
+                .buf(out_mc)
+                .buf(cnt_loc)
+                .buf(cnt_mc)
+                .dim(n)
+                .dim(DimExpr::rank(tp))
+                .lane(0);
+        });
+    });
+    let verified_nvls = g.verify().expect("valid NVLS multicast graph verifies");
+    assert!(
+        crate::verify_swap_graph_compatible(verified_nvls.graph(), verified_nvls.graph()).is_ok()
+    );
+
+    // 2. Reject DimExpr::Rank in BufferDecl.shape and in `when` switch parameter.
+    let mut bad_rank = StepBuilder::new();
+    let g4 = bad_rank.group("tp", 4);
+    let bad_buf = bad_rank.input("bad_x", DType::F32, [DimExpr::rank(g4)]);
+    let bad_out = bad_rank.output("bad_y", DType::F32, [4]);
+    let bm = bad_rank.module("bm", sha('b'), "b.cubin", ModuleKind::Cubin, "sm_90a");
+    let bad_when_op = bad_rank.op("when_on_rank", |op| {
+        let px = op.buf("x", DType::F32, Access::In);
+        let py = op.buf("y", DType::F32, Access::Out);
+        let pr = op.dim("r");
+        op.kernel_1d(
+            bm,
+            "k",
+            1u64,
+            32,
+            vec![KernelArg::param(px), KernelArg::param(py)],
+        )
+        .when(pr, 1, 4);
+    });
+    bad_rank.step_program("step", false, |p| {
+        p.call(bad_when_op, |c| {
+            c.buf(bad_buf).buf(bad_out).dim(DimExpr::rank(g4));
+        });
+    });
+    let errs = bad_rank.verify().unwrap_err();
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "buffers.bad_x.shape[0]")
+    );
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.step.calls[0].when")
+    );
+
+    // 3. Reject mixing Peer and Multicast in one call and rejecting Multicast on lane != 0.
+    let mut bad_mix = StepBuilder::new();
+    let g2 = bad_mix.group("tp", 2);
+    let bx = bad_mix.input("x", DType::F32, [16]);
+    bad_mix.export_buffer(bx);
+    let by = bad_mix.output("y", DType::F32, [16]);
+    let bp = bad_mix.peer_table("xp", g2, bx);
+    let bmc = bad_mix.multicast_buffer("xmc", g2, bx);
+    let mm = bad_mix.module("mm", sha('c'), "m.cubin", ModuleKind::Cubin, "sm_90a");
+    let mix_op = bad_mix.op("mix", |op| {
+        let p0 = op.buf("p0", DType::U64, Access::In);
+        let p1 = op.buf("p1", DType::F32, Access::In);
+        let p2 = op.buf("p2", DType::F32, Access::Out);
+        op.kernel_1d(
+            mm,
+            "k",
+            1u64,
+            32,
+            vec![
+                KernelArg::param(p0),
+                KernelArg::param(p1),
+                KernelArg::param(p2),
+            ],
+        );
+    });
+    bad_mix.step_program("step", false, |p| {
+        p.call(mix_op, |c| {
+            c.buf(bp).buf(bmc).buf(by).lane(1);
+        });
+    });
+    let mix_errs = bad_mix.verify().unwrap_err();
+    assert!(
+        mix_errs
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("mix BufferKind::Peer"))
+    );
+    assert!(mix_errs.diagnostics.iter().any(|d| {
+        d.message
+            .contains("Multicast buffer access is restricted to lane 0")
+    }));
+}
+
+#[test]
+fn collectives_p2p_fp8_gemm_and_dynamic_tma_verify() {
+    // 1. AllGather, ReduceScatter, Broadcast, RingSendRecv, and Send (observable write) / Recv.
+    let mut cg = StepBuilder::new();
+    let v_c = cg.var("c", 64);
+    let grp = cg.group("tp", 4);
+    let small = cg.input("small", DType::BF16, [DimExpr::var(v_c)]);
+    let gathered = cg.output("gathered", DType::BF16, [DimExpr::var(v_c) * 4]);
+    let reduced = cg.output("reduced", DType::BF16, [DimExpr::var(v_c)]);
+    let ring_out = cg.output("ring_out", DType::BF16, [DimExpr::var(v_c)]);
+    let ag_op = cg.op("ag", |op| {
+        let s = op.buf("s", DType::BF16, Access::In);
+        let d = op.buf("d", DType::BF16, Access::Out);
+        let c = op.dim("c");
+        op.collective(
+            CollectiveOp::AllGather,
+            grp,
+            ResourceSlice::param(s),
+            ResourceSlice::param(d),
+            c,
+        );
+    });
+    let rs_op = cg.op("rs", |op| {
+        let s = op.buf("s", DType::BF16, Access::In);
+        let d = op.buf("d", DType::BF16, Access::Out);
+        let c = op.dim("c");
+        op.collective(
+            CollectiveOp::ReduceScatter,
+            grp,
+            ResourceSlice::param(s),
+            ResourceSlice::param(d),
+            c,
+        );
+    });
+    let ring_op = cg.op("ring", |op| {
+        let s = op.buf("s", DType::BF16, Access::In);
+        let d = op.buf("d", DType::BF16, Access::Out);
+        let c = op.dim("c");
+        op.collective(
+            CollectiveOp::RingSendRecv { delta: 1 },
+            grp,
+            ResourceSlice::param(s),
+            ResourceSlice::param(d),
+            c,
+        );
+    });
+    let send_op = cg.op("pp_send", |op| {
+        let s = op.buf("s", DType::BF16, Access::In);
+        let c = op.dim("c");
+        op.send(grp, 1, ResourceSlice::param(s), c);
+    });
+    cg.step_program("collectives", true, |p| {
+        p.call(ag_op, |c| {
+            c.buf(small).buf(gathered).dim(v_c);
+        });
+        p.call(rs_op, |c| {
+            c.buf(gathered).buf(reduced).dim(v_c);
+        });
+        p.call(ring_op, |c| {
+            c.buf(reduced).buf(ring_out).dim(v_c);
+        });
+    });
+    cg.step_program("send_only_stage", true, |p| {
+        p.call(send_op, |c| {
+            c.buf(small).dim(v_c);
+        });
+    });
+    assert!(cg.verify().is_ok());
+
+    // 5. Hopper FP8 GEMM (valid TN + scales + fast_accum vs invalid non-TN / non-FP8 scales)
+    //    and dynamic TensorMapDecl with symbolic M dimension.
+    let mut fg = StepBuilder::new();
+    let v_m = fg.var("m", 128);
+    let fa = fg.input(
+        "fa",
+        DType::FP8E4M3,
+        [DimExpr::var(v_m), DimExpr::Const(64)],
+    );
+    let fb = fg.weight("fb", DType::FP8E4M3, [32, 64]);
+    let sa = fg.input("sa", DType::F32, [1]);
+    let sb = fg.weight("sb", DType::F32, [1]);
+    let fd = fg.output("fd", DType::BF16, [DimExpr::var(v_m), DimExpr::Const(32)]);
+    let ftma = fg.module("ftma", sha('d'), "tma.cubin", ModuleKind::Cubin, "sm_90a");
+    let fp8_op = fg.op("fp8_gemm", |op| {
+        let a = op.buf("a", DType::FP8E4M3, Access::In);
+        let b = op.buf("b", DType::FP8E4M3, Access::In);
+        let d = op.buf("d", DType::BF16, Access::Out);
+        let psa = op.buf("sa", DType::F32, Access::In);
+        let psb = op.buf("sb", DType::F32, Access::In);
+        let dm = op.dim("m");
+        op.gemm(
+            ResourceSlice::param(a),
+            ResourceSlice::param(b),
+            ResourceSlice::param(d),
+            dm,
+            32u64,
+            64u64,
+        )
+        .trans_b(true)
+        .scale_a(ResourceSlice::param(psa))
+        .scale_b(ResourceSlice::param(psb))
+        .fast_accum(true);
+    });
+    let dyn_tma_op = fg.op("dyn_tma", |op| {
+        let src = op.buf("src", DType::BF16, Access::InOut);
+        let dm = op.dim("m");
+        let tm = TensorMapDecl {
+            base: OpResource::Param(src),
+            dtype: DType::BF16,
+            dims: vec![DimExpr::Const(32), DimExpr::Param(dm)],
+            box_dims: vec![32, 16],
+            strides: vec![DimExpr::Const(64)],
+            swizzle: SwizzleMode::B64,
+        };
+        op.kernel_1d(ftma, "k_dyn_tma", dm, 64, vec![KernelArg::TensorMap(tm)]);
+    });
+    fg.step_program("fp8_step", true, |p| {
+        p.call(fp8_op, |c| {
+            c.buf(fa).buf(fb).buf(fd).buf(sa).buf(sb).dim(v_m);
+        });
+        p.call(dyn_tma_op, |c| {
+            c.buf(fd).dim(v_m);
+        });
+    });
+    assert!(fg.verify().is_ok());
+
+    let mut bad_fp8 = StepBuilder::new();
+    let ba = bad_fp8.input("a", DType::FP8E4M3, [16, 64]);
+    let bb = bad_fp8.weight("b", DType::FP8E4M3, [64, 32]);
+    let bd = bad_fp8.output("d", DType::BF16, [16, 32]);
+    let bad_fp8_op = bad_fp8.op("bad_fp8", |op| {
+        let a = op.buf("a", DType::FP8E4M3, Access::In);
+        let b = op.buf("b", DType::FP8E4M3, Access::In);
+        let d = op.buf("d", DType::BF16, Access::Out);
+        op.gemm(
+            ResourceSlice::param(a),
+            ResourceSlice::param(b),
+            ResourceSlice::param(d),
+            16u64,
+            32u64,
+            64u64,
+        );
+    });
+    bad_fp8.step_program("s", false, |p| {
+        p.call(bad_fp8_op, |c| {
+            c.buf(ba).buf(bb).buf(bd);
+        });
+    });
+    assert!(
+        bad_fp8
+            .verify()
+            .unwrap_err()
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("Hopper") || d.message.contains("TN"))
+    );
+}
+
+#[test]
+fn rejects_export_on_weight_or_staging_and_call_site_unaligned_fp8_gemm() {
+    // 1. Reject export=true on Weight and Staging buffers, plus Weight as Peer/Multicast target.
+    let mut g = StepBuilder::new();
+    let grp = g.group("tp", 2);
+    let w = g.weight("w", DType::F32, [16]);
+    g.export_buffer(w);
+    let stg = g.staging("stg", DType::F32, [16]);
+    g.export_buffer(stg);
+    let _wp = g.peer_table("wp", grp, w);
+    let _wmc = g.multicast_buffer("wmc", grp, w);
+    let out = g.output("out", DType::F32, [16]);
+    let m0 = g.module("m0", sha('e'), "e.cubin", ModuleKind::Cubin, "sm_90a");
+    let op = g.op("use_out", |op| {
+        let po = op.buf("o", DType::F32, Access::Out);
+        op.kernel_1d(m0, "k", 1u64, 32, vec![KernelArg::param(po)]);
+    });
+    g.step_program("s", false, |p| {
+        p.call(op, |c| {
+            c.buf(out);
+        });
+    });
+    let errs = g.verify().unwrap_err();
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "buffers.w.export"
+                && d.message
+                    .contains("Weight and Staging buffers cannot be exported")),
+        "expected Weight export diagnostic, got: {:?}",
+        errs.diagnostics
+    );
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "buffers.stg.export"
+                && d.message
+                    .contains("Weight and Staging buffers cannot be exported")),
+        "expected Staging export diagnostic, got: {:?}",
+        errs.diagnostics
+    );
+
+    // 2. Reject call-site Param-bound FP8 TN GEMM with K % 16 != 0 and (N * sizeof(D)) % 16 != 0.
+    let mut fg = StepBuilder::new();
+    let a = fg.input("a", DType::FP8E4M3, [16, 12]);
+    let b = fg.weight("b", DType::FP8E4M3, [4, 12]);
+    let d = fg.output("d", DType::BF16, [16, 4]);
+    let fp8_op = fg.op("fp8_param", |op| {
+        let pa = op.buf("a", DType::FP8E4M3, Access::In);
+        let pb = op.buf("b", DType::FP8E4M3, Access::In);
+        let pd = op.buf("d", DType::BF16, Access::Out);
+        let dn = op.dim("n");
+        let dk = op.dim("k");
+        op.gemm(
+            ResourceSlice::param(pa),
+            ResourceSlice::param(pb),
+            ResourceSlice::param(pd),
+            16u64,
+            dn,
+            dk,
+        )
+        .trans_b(true);
+    });
+    fg.step_program("s", false, |p| {
+        p.call(fp8_op, |c| {
+            c.buf(a).buf(b).buf(d).dim(4u64).dim(12u64);
+        });
+    });
+    let ferrs = fg.verify().unwrap_err();
+    assert!(
+        ferrs
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("K divisible by 16 at call site")),
+        "expected call-site FP8 K alignment diagnostic, got: {:?}",
+        ferrs.diagnostics
+    );
+    assert!(
+        ferrs.diagnostics.iter().any(|d| d
+            .message
+            .contains("16-byte aligned output row stride at call site")),
+        "expected call-site FP8 N stride diagnostic, got: {:?}",
+        ferrs.diagnostics
+    );
 }

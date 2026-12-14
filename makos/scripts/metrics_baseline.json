@@ -1,15 +1,15 @@
 {
-  "allow_attrs": 13,
+  "allow_attrs": 12,
   "api_lines_edge": 244,
-  "api_lines_model": 897,
+  "api_lines_model": 920,
   "api_lines_policy": 483,
   "api_lines_sim": 346,
-  "api_lines_testing_cpu": 1379,
-  "api_lines_testing_gpu": 748,
+  "api_lines_testing_cpu": 1394,
+  "api_lines_testing_gpu": 781,
   "long_fns_over_200": 21,
-  "max_fn_lines": 565,
-  "non_cuda_int_as_casts": 231,
-  "sdk_surface_units": 659,
-  "testing_surface_units": 1068,
-  "unsafe_sites": 172
+  "max_fn_lines": 523,
+  "non_cuda_int_as_casts": 227,
+  "sdk_surface_units": 667,
+  "testing_surface_units": 1085,
+  "unsafe_sites": 256
 }

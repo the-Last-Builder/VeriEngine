@@ -4,14 +4,17 @@
 use std::collections::BTreeSet;
 
 use crate::ir::{
-    Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, DType, Diagnostic, DimExpr,
-    KernelArg, LaunchAction, OpDecl, OpResource, ParamKind, ProgramDecl, ProgramId, ProgramKind,
-    ResourceSlice, StateId, TensorMapDecl, VarDecl, WeightOrigin, max_dim_bound, min_dim_bound,
-    substitute_dim_params,
+    Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, CollectiveOp, DType, Diagnostic,
+    DimExpr, GroupDecl, KernelArg, LaunchAction, OpDecl, OpResource, ParamKind, ProgramDecl,
+    ProgramId, ProgramKind, ResourceSlice, StateId, TensorMapDecl, VarDecl, WeightOrigin,
+    max_dim_bound_with_groups, min_dim_bound, substitute_dim_params,
 };
 use crate::schedule::ScheduleAnalysis;
 
-use super::{MAX_GRID_DIM_X, MAX_GRID_DIM_YZ, VerifyCtx, tensormap_footprint_bytes};
+use super::{
+    MAX_GRID_DIM_X, MAX_GRID_DIM_YZ, TMA_MAX_GLOBAL_DIM, TMA_MAX_GLOBAL_STRIDE, VerifyCtx,
+    tensormap_footprint_bytes_from_values,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ResourceKey {
@@ -134,10 +137,15 @@ impl<'a> VerifyCtx<'a> {
             {
                 self.errors.push(Diagnostic::verify(
                     format!("{c_subj}.lane"),
-                    "lane 0 (required for all cross-GPU collectives)",
+                    "lane 0 (required for all cross-GPU collectives and P2P Send/Recv)",
                     format!("lane {}", call.lane),
-                    "collective op must execute on lane 0",
+                    "collective or P2P op must execute on lane 0",
                 ));
+            }
+            if matches!(prog.kind, ProgramKind::Step { .. })
+                && self.op_has_send.get(&call.op).copied().unwrap_or(false)
+            {
+                self.per_step_has_observable_write.insert(pid, true);
             }
 
             if call.args.len() != op_decl.params.len() {
@@ -160,8 +168,31 @@ impl<'a> VerifyCtx<'a> {
             let mut param_buf_info: Vec<Option<ParamBufBinding>> = vec![None; op_decl.params.len()];
             let mut param_resources: Vec<Option<(ResourceKey, String)>> =
                 vec![None; op_decl.params.len()];
+            let mut call_bound_peer = false;
+            let mut call_bound_multicast = false;
+            let mut direct_bound_bufs: BTreeSet<BufId> = BTreeSet::new();
+            let mut deferred_peer_targets: Vec<(BufId, String)> = Vec::new();
 
             for (p_idx, (param, arg)) in op_decl.params.iter().zip(call.args.iter()).enumerate() {
+                if let CallArg::Buffer { buf, .. } = arg
+                    && let Some(bd) = self.graph.buf(*buf)
+                {
+                    match bd.kind {
+                        BufferKind::Peer { target, .. } => {
+                            call_bound_peer = true;
+                            if let Some(tb) = self.graph.buf(target) {
+                                deferred_peer_targets
+                                    .push((target, format!("buffer `{}`", tb.name)));
+                            }
+                        }
+                        BufferKind::Multicast { .. } => {
+                            call_bound_multicast = true;
+                        }
+                        _ => {
+                            direct_bound_bufs.insert(*buf);
+                        }
+                    }
+                }
                 let a_subj = format!("{c_subj}.args[{p_idx}] ({})", param.name);
                 self.check_call_arg(
                     &a_subj,
@@ -177,6 +208,28 @@ impl<'a> VerifyCtx<'a> {
                     &mut param_buf_info[p_idx],
                     &mut param_resources[p_idx],
                 );
+            }
+            if call_bound_peer && call_bound_multicast {
+                self.errors.push(Diagnostic::verify(
+                    &c_subj,
+                    "either Peer or Multicast buffers, never both in one call",
+                    "mixed Peer and Multicast arguments",
+                    "cannot mix BufferKind::Peer and BufferKind::Multicast in the same call",
+                ));
+            }
+            for (target, label) in deferred_peer_targets {
+                self.used_buffers.insert(target);
+                if !direct_bound_bufs.contains(&target)
+                    && let Some(tb) = self.graph.buf(target)
+                {
+                    let projected = match tb.kind {
+                        BufferKind::Io(Access::In) | BufferKind::Weight { .. } => Access::In,
+                        _ => Access::InOut,
+                    };
+                    summary
+                        .resources
+                        .push((ResourceKey::Buffer(target), projected, label));
+                }
             }
 
             // Check call-site substituted op bounds (grids, locals, when coverage, offsets, GEMM, TMA)
@@ -254,16 +307,16 @@ impl<'a> VerifyCtx<'a> {
                     ));
                 }
 
-                if matches!(prog_kind, ProgramKind::Init) && !byte_offset.is_const() {
+                if matches!(prog_kind, ProgramKind::Init) && !byte_offset.has_no_runtime_vars() {
                     self.errors.push(Diagnostic::verify(
                         format!("{subject}.byte_offset"),
-                        "constant DimExpr in Init program",
+                        "constant or rank-only DimExpr in Init program",
                         "dynamic expr",
                         "Init programs cannot use runtime vars in byte_offset",
                     ));
                 }
                 let max_off = self.check_graph_expr(&format!("{subject}.byte_offset"), byte_offset);
-                let min_off = min_dim_bound(byte_offset, &self.graph.vars).ok();
+                let min_off = min_dim_bound(byte_offset, &self.graph.vars, &self.graph.groups).ok();
                 if let (Some(min_o), Some(max_o)) = (min_off, max_off) {
                     *out_buf_info = Some(ParamBufBinding {
                         buf: *buf,
@@ -297,6 +350,16 @@ impl<'a> VerifyCtx<'a> {
                 summary
                     .resources
                     .push((ResourceKey::Buffer(*buf), access, label));
+                if let BufferKind::Multicast { target, .. } = buf_decl.kind {
+                    self.used_buffers.insert(target);
+                    if let Some(tb) = self.graph.buf(target) {
+                        summary.resources.push((
+                            ResourceKey::Buffer(target),
+                            access,
+                            format!("buffer `{}`", tb.name),
+                        ));
+                    }
+                }
             }
             (ParamKind::State, CallArg::State { state, byte_offset }) => {
                 let Some(st_decl) = self.graph.state(*state) else {
@@ -309,10 +372,10 @@ impl<'a> VerifyCtx<'a> {
                     return;
                 };
                 self.used_states.insert(*state);
-                if matches!(prog_kind, ProgramKind::Init) && !byte_offset.is_const() {
+                if matches!(prog_kind, ProgramKind::Init) && !byte_offset.has_no_runtime_vars() {
                     self.errors.push(Diagnostic::verify(
                         format!("{subject}.byte_offset"),
-                        "constant DimExpr in Init program",
+                        "constant or rank-only DimExpr in Init program",
                         "dynamic expr",
                         "Init programs cannot use runtime vars in state byte_offset",
                     ));
@@ -328,10 +391,10 @@ impl<'a> VerifyCtx<'a> {
                     .push((ResourceKey::State(*state), access, label));
             }
             (ParamKind::Dim, CallArg::Dim(expr)) => {
-                if matches!(prog_kind, ProgramKind::Init) && !expr.is_const() {
+                if matches!(prog_kind, ProgramKind::Init) && !expr.has_no_runtime_vars() {
                     self.errors.push(Diagnostic::verify(
                         subject,
-                        "constant DimExpr in Init program",
+                        "constant or rank-only DimExpr in Init program",
                         "dynamic expr",
                         "Init programs cannot bind runtime vars to Dim parameters",
                     ));
@@ -419,6 +482,28 @@ impl<'a> VerifyCtx<'a> {
                             format!("lane {lane}"),
                             "Peer table access is restricted to lane 0",
                         ));
+                    }
+                }
+                BufferKind::Multicast { target, .. } => {
+                    if lane != 0 {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "lane 0",
+                            format!("lane {lane}"),
+                            "Multicast buffer access is restricted to lane 0",
+                        ));
+                    }
+                    if let Some(target_buf) = self.graph.buf(target) {
+                        self.check_buffer_access_rules(
+                            subject,
+                            pid,
+                            prog_kind,
+                            lane,
+                            target,
+                            target_buf,
+                            access,
+                            written_workspaces,
+                        );
                     }
                 }
                 BufferKind::Workspace => {
@@ -530,6 +615,28 @@ impl<'a> VerifyCtx<'a> {
                         ));
                     }
                 }
+                BufferKind::Multicast { target, .. } => {
+                    if lane != 0 {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "lane 0",
+                            format!("lane {lane}"),
+                            "Multicast buffer access is restricted to lane 0",
+                        ));
+                    }
+                    if let Some(target_buf) = self.graph.buf(target) {
+                        self.check_buffer_access_rules(
+                            subject,
+                            pid,
+                            prog_kind,
+                            lane,
+                            target,
+                            target_buf,
+                            access,
+                            written_workspaces,
+                        );
+                    }
+                }
             },
         }
     }
@@ -553,10 +660,10 @@ impl<'a> VerifyCtx<'a> {
             let sub = substitute_dim_params(&total_expr, dim_bindings)
                 .ok()
                 .and_then(|e| {
-                    if matches!(prog_kind, ProgramKind::Init) && !e.is_const() {
+                    if matches!(prog_kind, ProgramKind::Init) && !e.has_no_runtime_vars() {
                         None
                     } else {
-                        max_dim_bound(&e, &self.graph.vars).ok()
+                        max_dim_bound_with_groups(&e, &self.graph.vars, &self.graph.groups).ok()
                     }
                 })
                 .and_then(|elems| local.dtype.bytes_for_elements(elems));
@@ -571,7 +678,7 @@ impl<'a> VerifyCtx<'a> {
             local_max_bytes.push(sub);
         }
 
-        // Check `when` coverage against the call-site Dim parameter upper bound.
+        // Check `when` coverage and rank-invariance against the call-site Dim parameter.
         let mut when_ranges: Vec<(u64, u64)> = Vec::new();
         let mut when_param = None;
         for spec in &op.launches {
@@ -584,31 +691,42 @@ impl<'a> VerifyCtx<'a> {
         }
         if let Some(p_idx) = when_param
             && let Some(Some(bound_expr)) = dim_bindings.get(p_idx.index())
-            && let Ok(p_max) = max_dim_bound(bound_expr, &self.graph.vars)
-            && !when_ranges.is_empty()
         {
-            when_ranges.sort_unstable();
-            when_ranges.dedup();
-            let mut covered_up_to = 0u64;
-            for (lo, hi) in when_ranges {
-                if lo > covered_up_to + 1 {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{c_subj}.when"),
-                        format!("contiguous coverage of 1..={p_max}"),
-                        format!("gap at {}..={}", covered_up_to + 1, lo - 1),
-                        "when-tiled launches leave a gap within call-site Dim range",
-                    ));
-                    break;
-                }
-                covered_up_to = covered_up_to.max(hi);
-            }
-            if covered_up_to < p_max {
+            if bound_expr.contains_rank() {
                 self.errors.push(Diagnostic::verify(
                     format!("{c_subj}.when"),
-                    format!("coverage up to {p_max}"),
-                    format!("covered only up to {covered_up_to}"),
-                    "when-tiled launches do not cover full call-site Dim upper bound",
+                    "rank-invariant DimExpr (no DimExpr::Rank)",
+                    format!("{bound_expr:?}"),
+                    "when-tiled switch parameter must not depend on DimExpr::Rank",
                 ));
+            }
+            if let Ok(p_max) =
+                max_dim_bound_with_groups(bound_expr, &self.graph.vars, &self.graph.groups)
+                && !when_ranges.is_empty()
+            {
+                when_ranges.sort_unstable();
+                when_ranges.dedup();
+                let mut covered_up_to = 0u64;
+                for (lo, hi) in when_ranges {
+                    if lo > covered_up_to + 1 {
+                        self.errors.push(Diagnostic::verify(
+                            format!("{c_subj}.when"),
+                            format!("contiguous coverage of 1..={p_max}"),
+                            format!("gap at {}..={}", covered_up_to + 1, lo - 1),
+                            "when-tiled launches leave a gap within call-site Dim range",
+                        ));
+                        break;
+                    }
+                    covered_up_to = covered_up_to.max(hi);
+                }
+                if covered_up_to < p_max {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{c_subj}.when"),
+                        format!("coverage up to {p_max}"),
+                        format!("covered only up to {covered_up_to}"),
+                        "when-tiled launches do not cover full call-site Dim upper bound",
+                    ));
+                }
             }
         }
 
@@ -619,205 +737,395 @@ impl<'a> VerifyCtx<'a> {
             local_max_bytes: &local_max_bytes,
         };
 
-        // Check each launch action's substituted grid, scalar bounds, offsets, GEMM & TMA footprints.
+        // Check each launch action's substituted grid, scalar bounds, offsets, GEMM, TMA, and comms.
         for (l_idx, spec) in op.launches.iter().enumerate() {
             let l_subj = format!("{c_subj}.launches[{l_idx}]");
             match &spec.action {
-                LaunchAction::Kernel {
-                    grid,
-                    shared_mem,
-                    args,
-                    ..
-                } => {
-                    let limits = [MAX_GRID_DIM_X, MAX_GRID_DIM_YZ, MAX_GRID_DIM_YZ];
-                    for (axis, g_expr) in grid.iter().enumerate() {
-                        if let Ok(sub) = substitute_dim_params(g_expr, dim_bindings) {
-                            if let Ok(max_g) = max_dim_bound(&sub, &self.graph.vars)
-                                && max_g > limits[axis]
-                            {
-                                self.errors.push(Diagnostic::verify(
-                                    format!("{l_subj}.grid[{axis}]"),
-                                    format!("<= {}", limits[axis]),
-                                    max_g.to_string(),
-                                    "grid dimension upper bound exceeds CUDA hardware limit",
-                                ));
-                            }
-                            if let Ok(min_g) = min_dim_bound(&sub, &self.graph.vars)
-                                && min_g == 0
-                            {
-                                self.errors.push(Diagnostic::verify(
-                                    format!("{l_subj}.grid[{axis}]"),
-                                    ">= 1",
-                                    "0",
-                                    "grid dimension lower bound can evaluate to 0",
-                                ));
-                            }
-                        }
-                    }
-                    if let Ok(sub) = substitute_dim_params(shared_mem, dim_bindings)
-                        && let Err(err) = max_dim_bound(&sub, &self.graph.vars)
-                    {
-                        self.errors.push(Diagnostic::verify(
-                            format!("{l_subj}.shared_mem"),
-                            "bounded u64 shared memory size",
-                            err.to_string(),
-                            "shared memory expression overflows at call site",
-                        ));
-                    }
-                    let mut kernel_uses = Vec::new();
-                    for (a_idx, arg) in args.iter().enumerate() {
-                        let arg_label = format!("args[{a_idx}]");
-                        self.check_call_kernel_arg(
-                            &l_subj,
-                            &arg_label,
-                            arg,
-                            bounds_ctx,
-                            &mut param_touches,
-                            &mut kernel_uses,
-                        );
-                    }
-                    self.check_kernel_launch_aliasing(&l_subj, &kernel_uses);
+                LaunchAction::Kernel { .. } => {
+                    self.check_kernel_launch_bounds(
+                        &l_subj,
+                        &spec.action,
+                        bounds_ctx,
+                        &mut param_touches,
+                    );
                 }
-                LaunchAction::Gemm {
-                    a, b, d, m, n, k, ..
-                } => {
-                    let m_max = substitute_dim_params(m, dim_bindings)
-                        .ok()
-                        .and_then(|e| max_dim_bound(&e, &self.graph.vars).ok());
-                    let n_max = substitute_dim_params(n, dim_bindings)
-                        .ok()
-                        .and_then(|e| max_dim_bound(&e, &self.graph.vars).ok());
-                    let k_max = substitute_dim_params(k, dim_bindings)
-                        .ok()
-                        .and_then(|e| max_dim_bound(&e, &self.graph.vars).ok());
-                    let mut a_bytes = None;
-                    let mut b_bytes = None;
-                    let mut d_bytes = None;
-                    if let (Some(mv), Some(nv), Some(kv)) = (m_max, n_max, k_max) {
-                        if mv == 0 || nv == 0 || kv == 0 {
-                            self.errors.push(Diagnostic::verify(
-                                &l_subj,
-                                "positive GEMM dimensions m, n, k",
-                                format!("m={mv}, n={nv}, k={kv}"),
-                                "GEMM dimensions must be positive",
-                            ));
-                        } else {
-                            a_bytes = resource_dtype(op, a.resource).and_then(|dt| {
-                                mv.checked_mul(kv).and_then(|c| dt.bytes_for_elements(c))
-                            });
-                            b_bytes = resource_dtype(op, b.resource).and_then(|dt| {
-                                kv.checked_mul(nv).and_then(|c| dt.bytes_for_elements(c))
-                            });
-                            d_bytes = resource_dtype(op, d.resource).and_then(|dt| {
-                                mv.checked_mul(nv).and_then(|c| dt.bytes_for_elements(c))
-                            });
-                        }
-                        if let Some(bytes) = a_bytes {
-                            self.check_slice_footprint(
-                                &format!("{l_subj}.a"),
-                                a,
-                                bytes,
-                                bounds_ctx,
-                            );
-                        }
-                        if let Some(bytes) = b_bytes {
-                            self.check_slice_footprint(
-                                &format!("{l_subj}.b"),
-                                b,
-                                bytes,
-                                bounds_ctx,
-                            );
-                        }
-                        if let Some(bytes) = d_bytes {
-                            self.check_slice_footprint(
-                                &format!("{l_subj}.d"),
-                                d,
-                                bytes,
-                                bounds_ctx,
-                            );
-                        }
-                    }
-                    let a_iv = a_bytes.and_then(|bytes| {
-                        slice_launch_interval(a, bytes, dim_bindings, &self.graph.vars)
-                    });
-                    let b_iv = b_bytes.and_then(|bytes| {
-                        slice_launch_interval(b, bytes, dim_bindings, &self.graph.vars)
-                    });
-                    let d_iv = d_bytes.and_then(|bytes| {
-                        slice_launch_interval(d, bytes, dim_bindings, &self.graph.vars)
-                    });
-                    record_exact_slice_touch(a, a_iv, param_buf_info, &mut param_touches);
-                    record_exact_slice_touch(b, b_iv, param_buf_info, &mut param_touches);
-                    record_exact_slice_touch(d, d_iv, param_buf_info, &mut param_touches);
-                    if d.resource == a.resource {
-                        let disjoint = match (a_iv, d_iv) {
-                            (Some(a_range), Some(d_range)) => intervals_disjoint(a_range, d_range),
-                            _ => false,
-                        };
-                        if !disjoint {
-                            self.errors.push(Diagnostic::verify(
-                                format!("{l_subj}.d"),
-                                "byte interval disjoint from GEMM input `a`",
-                                format!("a={a_iv:?}, d={d_iv:?} on {:?}", d.resource),
-                                "GEMM output `d` aliases input `a` on the same resource",
-                            ));
-                        }
-                    }
-                    if d.resource == b.resource {
-                        let disjoint = match (b_iv, d_iv) {
-                            (Some(b_range), Some(d_range)) => intervals_disjoint(b_range, d_range),
-                            _ => false,
-                        };
-                        if !disjoint {
-                            self.errors.push(Diagnostic::verify(
-                                format!("{l_subj}.d"),
-                                "byte interval disjoint from GEMM input `b`",
-                                format!("b={b_iv:?}, d={d_iv:?} on {:?}", d.resource),
-                                "GEMM output `d` aliases input `b` on the same resource",
-                            ));
-                        }
-                    }
+                LaunchAction::Gemm { .. } => {
+                    self.check_gemm_launch_bounds(
+                        &l_subj,
+                        &spec.action,
+                        bounds_ctx,
+                        &mut param_touches,
+                    );
                 }
-                LaunchAction::Collective {
-                    src, dst, count, ..
-                } => {
-                    let c_max = substitute_dim_params(count, dim_bindings)
-                        .ok()
-                        .and_then(|sub| max_dim_bound(&sub, &self.graph.vars).ok());
-                    let src_bytes = c_max.filter(|&c| c > 0).and_then(|c| {
-                        resource_dtype(op, src.resource).and_then(|dt| dt.bytes_for_elements(c))
-                    });
-                    let dst_bytes = c_max.filter(|&c| c > 0).and_then(|c| {
-                        resource_dtype(op, dst.resource).and_then(|dt| dt.bytes_for_elements(c))
-                    });
-                    if let Some(bytes) = src_bytes {
-                        self.check_slice_footprint(
-                            &format!("{l_subj}.src"),
-                            src,
-                            bytes,
-                            bounds_ctx,
-                        );
-                    }
-                    if let Some(bytes) = dst_bytes {
-                        self.check_slice_footprint(
-                            &format!("{l_subj}.dst"),
-                            dst,
-                            bytes,
-                            bounds_ctx,
-                        );
-                    }
-                    let src_iv = src_bytes.and_then(|bytes| {
-                        slice_launch_interval(src, bytes, dim_bindings, &self.graph.vars)
-                    });
-                    let dst_iv = dst_bytes.and_then(|bytes| {
-                        slice_launch_interval(dst, bytes, dim_bindings, &self.graph.vars)
-                    });
-                    record_exact_slice_touch(src, src_iv, param_buf_info, &mut param_touches);
-                    record_exact_slice_touch(dst, dst_iv, param_buf_info, &mut param_touches);
+                LaunchAction::Collective { .. } => {
+                    self.check_collective_launch_bounds(
+                        &l_subj,
+                        &spec.action,
+                        bounds_ctx,
+                        &mut param_touches,
+                    );
+                }
+                LaunchAction::Send { src, count, .. } => {
+                    self.check_p2p_launch_bounds(
+                        &format!("{l_subj}.src"),
+                        src,
+                        count,
+                        bounds_ctx,
+                        &mut param_touches,
+                    );
+                }
+                LaunchAction::Recv { dst, count, .. } => {
+                    self.check_p2p_launch_bounds(
+                        &format!("{l_subj}.dst"),
+                        dst,
+                        count,
+                        bounds_ctx,
+                        &mut param_touches,
+                    );
                 }
             }
         }
         param_touches
+    }
+
+    fn check_kernel_launch_bounds(
+        &mut self,
+        l_subj: &str,
+        action: &LaunchAction,
+        bounds_ctx: CallBoundsCtx<'_>,
+        param_touches: &mut [ParamTouchSummary],
+    ) {
+        let LaunchAction::Kernel {
+            grid,
+            shared_mem,
+            args,
+            ..
+        } = action
+        else {
+            return;
+        };
+        let limits = [MAX_GRID_DIM_X, MAX_GRID_DIM_YZ, MAX_GRID_DIM_YZ];
+        for (axis, g_expr) in grid.iter().enumerate() {
+            if let Ok(sub) = substitute_dim_params(g_expr, bounds_ctx.dim_bindings) {
+                if let Ok(max_g) =
+                    max_dim_bound_with_groups(&sub, &self.graph.vars, &self.graph.groups)
+                    && max_g > limits[axis]
+                {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{l_subj}.grid[{axis}]"),
+                        format!("<= {}", limits[axis]),
+                        max_g.to_string(),
+                        "grid dimension upper bound exceeds CUDA hardware limit",
+                    ));
+                }
+                if let Ok(min_g) = min_dim_bound(&sub, &self.graph.vars, &self.graph.groups)
+                    && min_g == 0
+                {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{l_subj}.grid[{axis}]"),
+                        ">= 1",
+                        "0",
+                        "grid dimension lower bound can evaluate to 0",
+                    ));
+                }
+            }
+        }
+        if let Ok(sub) = substitute_dim_params(shared_mem, bounds_ctx.dim_bindings)
+            && let Err(err) = max_dim_bound_with_groups(&sub, &self.graph.vars, &self.graph.groups)
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{l_subj}.shared_mem"),
+                "bounded u64 shared memory size",
+                err.to_string(),
+                "shared memory expression overflows at call site",
+            ));
+        }
+        let mut kernel_uses = Vec::new();
+        for (a_idx, arg) in args.iter().enumerate() {
+            let arg_label = format!("args[{a_idx}]");
+            self.check_call_kernel_arg(
+                l_subj,
+                &arg_label,
+                arg,
+                bounds_ctx,
+                param_touches,
+                &mut kernel_uses,
+            );
+        }
+        self.check_kernel_launch_aliasing(l_subj, &kernel_uses);
+    }
+
+    fn check_gemm_launch_bounds(
+        &mut self,
+        l_subj: &str,
+        action: &LaunchAction,
+        bounds_ctx: CallBoundsCtx<'_>,
+        param_touches: &mut [ParamTouchSummary],
+    ) {
+        let LaunchAction::Gemm {
+            a,
+            b,
+            d,
+            m,
+            n,
+            k,
+            scale_a,
+            scale_b,
+            ..
+        } = action
+        else {
+            return;
+        };
+        let eval_max = |expr: &DimExpr| {
+            substitute_dim_params(expr, bounds_ctx.dim_bindings)
+                .ok()
+                .and_then(|e| {
+                    max_dim_bound_with_groups(&e, &self.graph.vars, &self.graph.groups).ok()
+                })
+        };
+        let a_dt = resource_dtype(bounds_ctx.op, a.resource);
+        let b_dt = resource_dtype(bounds_ctx.op, b.resource);
+        let d_dt = resource_dtype(bounds_ctx.op, d.resource);
+        let is_fp8 = matches!(a_dt, Some(DType::FP8E4M3 | DType::FP8E5M2))
+            || matches!(b_dt, Some(DType::FP8E4M3 | DType::FP8E5M2));
+        if is_fp8 {
+            if !k.is_const()
+                && let Ok(sub_k) = substitute_dim_params(k, bounds_ctx.dim_bindings)
+                && sub_k.is_const()
+                && let Ok(kv) = crate::ir::eval_dim_vars(&sub_k, &[])
+                && !kv.is_multiple_of(16)
+            {
+                self.errors.push(Diagnostic::verify(
+                    format!("{l_subj}.k"),
+                    "FP8 GEMM K divisible by 16",
+                    kv.to_string(),
+                    "FP8 cuBLASLt GEMM requires K divisible by 16 at call site",
+                ));
+            }
+            if !n.is_const()
+                && let Ok(sub_n) = substitute_dim_params(n, bounds_ctx.dim_bindings)
+                && sub_n.is_const()
+                && let Some(dd) = d_dt
+                && let Ok(nv) = crate::ir::eval_dim_vars(&sub_n, &[])
+                && let Some(row_bytes) = dd.bytes_for_elements(nv)
+                && !row_bytes.is_multiple_of(16)
+            {
+                self.errors.push(Diagnostic::verify(
+                    format!("{l_subj}.n"),
+                    "FP8 GEMM N * sizeof(D) divisible by 16 bytes",
+                    format!("n={nv} ({row_bytes} bytes)"),
+                    "FP8 cuBLASLt GEMM requires 16-byte aligned output row stride at call site",
+                ));
+            }
+        }
+        let (m_max, n_max, k_max) = (eval_max(m), eval_max(n), eval_max(k));
+        let mut a_bytes = None;
+        let mut b_bytes = None;
+        let mut d_bytes = None;
+        if let (Some(mv), Some(nv), Some(kv)) = (m_max, n_max, k_max) {
+            if mv == 0 || nv == 0 || kv == 0 {
+                self.errors.push(Diagnostic::verify(
+                    l_subj,
+                    "positive GEMM dimensions m, n, k",
+                    format!("m={mv}, n={nv}, k={kv}"),
+                    "GEMM dimensions must be positive",
+                ));
+            } else {
+                a_bytes = resource_dtype(bounds_ctx.op, a.resource)
+                    .and_then(|dt| mv.checked_mul(kv).and_then(|c| dt.bytes_for_elements(c)));
+                b_bytes = resource_dtype(bounds_ctx.op, b.resource)
+                    .and_then(|dt| kv.checked_mul(nv).and_then(|c| dt.bytes_for_elements(c)));
+                d_bytes = resource_dtype(bounds_ctx.op, d.resource)
+                    .and_then(|dt| mv.checked_mul(nv).and_then(|c| dt.bytes_for_elements(c)));
+            }
+            if let Some(bytes) = a_bytes {
+                self.check_slice_footprint(&format!("{l_subj}.a"), a, bytes, bounds_ctx);
+            }
+            if let Some(bytes) = b_bytes {
+                self.check_slice_footprint(&format!("{l_subj}.b"), b, bytes, bounds_ctx);
+            }
+            if let Some(bytes) = d_bytes {
+                self.check_slice_footprint(&format!("{l_subj}.d"), d, bytes, bounds_ctx);
+            }
+        }
+        for (label, scale) in [("scale_a", scale_a.as_ref()), ("scale_b", scale_b.as_ref())] {
+            if let Some(sl) = scale {
+                self.check_slice_footprint(&format!("{l_subj}.{label}"), sl, 4, bounds_ctx);
+                let s_iv = slice_launch_interval(
+                    sl,
+                    4,
+                    bounds_ctx.dim_bindings,
+                    &self.graph.vars,
+                    &self.graph.groups,
+                );
+                record_exact_slice_touch(sl, s_iv, bounds_ctx.param_buf_info, param_touches);
+            }
+        }
+        let a_iv = a_bytes.and_then(|bytes| {
+            slice_launch_interval(
+                a,
+                bytes,
+                bounds_ctx.dim_bindings,
+                &self.graph.vars,
+                &self.graph.groups,
+            )
+        });
+        let b_iv = b_bytes.and_then(|bytes| {
+            slice_launch_interval(
+                b,
+                bytes,
+                bounds_ctx.dim_bindings,
+                &self.graph.vars,
+                &self.graph.groups,
+            )
+        });
+        let d_iv = d_bytes.and_then(|bytes| {
+            slice_launch_interval(
+                d,
+                bytes,
+                bounds_ctx.dim_bindings,
+                &self.graph.vars,
+                &self.graph.groups,
+            )
+        });
+        record_exact_slice_touch(a, a_iv, bounds_ctx.param_buf_info, param_touches);
+        record_exact_slice_touch(b, b_iv, bounds_ctx.param_buf_info, param_touches);
+        record_exact_slice_touch(d, d_iv, bounds_ctx.param_buf_info, param_touches);
+        if d.resource == a.resource
+            && !matches!((a_iv, d_iv), (Some(ar), Some(dr)) if intervals_disjoint(ar, dr))
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{l_subj}.d"),
+                "byte interval disjoint from GEMM input `a`",
+                format!("a={a_iv:?}, d={d_iv:?} on {:?}", d.resource),
+                "GEMM output `d` aliases input `a` on the same resource",
+            ));
+        }
+        if d.resource == b.resource
+            && !matches!((b_iv, d_iv), (Some(br), Some(dr)) if intervals_disjoint(br, dr))
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{l_subj}.d"),
+                "byte interval disjoint from GEMM input `b`",
+                format!("b={b_iv:?}, d={d_iv:?} on {:?}", d.resource),
+                "GEMM output `d` aliases input `b` on the same resource",
+            ));
+        }
+    }
+
+    fn check_collective_launch_bounds(
+        &mut self,
+        l_subj: &str,
+        action: &LaunchAction,
+        bounds_ctx: CallBoundsCtx<'_>,
+        param_touches: &mut [ParamTouchSummary],
+    ) {
+        let LaunchAction::Collective {
+            op: coll_op,
+            group,
+            src,
+            dst,
+            count,
+        } = action
+        else {
+            return;
+        };
+        let group_size = self
+            .graph
+            .group(*group)
+            .map_or(1u64, |g| u64::from(g.size.max(1)));
+        let c_max = substitute_dim_params(count, bounds_ctx.dim_bindings)
+            .ok()
+            .and_then(|sub| {
+                max_dim_bound_with_groups(&sub, &self.graph.vars, &self.graph.groups).ok()
+            });
+        let (src_elems, dst_elems, require_disjoint) = match *coll_op {
+            CollectiveOp::AllReduce | CollectiveOp::Broadcast { .. } => (c_max, c_max, false),
+            CollectiveOp::RingSendRecv { .. } => (c_max, c_max, true),
+            CollectiveOp::AllGather => (c_max, c_max.and_then(|c| c.checked_mul(group_size)), true),
+            CollectiveOp::ReduceScatter => {
+                (c_max.and_then(|c| c.checked_mul(group_size)), c_max, true)
+            }
+            CollectiveOp::AllToAll => (
+                c_max.and_then(|c| c.checked_mul(group_size)),
+                c_max.and_then(|c| c.checked_mul(group_size)),
+                true,
+            ),
+        };
+        let src_bytes = src_elems.filter(|&c| c > 0).and_then(|c| {
+            resource_dtype(bounds_ctx.op, src.resource).and_then(|dt| dt.bytes_for_elements(c))
+        });
+        let dst_bytes = dst_elems.filter(|&c| c > 0).and_then(|c| {
+            resource_dtype(bounds_ctx.op, dst.resource).and_then(|dt| dt.bytes_for_elements(c))
+        });
+        if let Some(bytes) = src_bytes {
+            self.check_slice_footprint(&format!("{l_subj}.src"), src, bytes, bounds_ctx);
+        }
+        if let Some(bytes) = dst_bytes {
+            self.check_slice_footprint(&format!("{l_subj}.dst"), dst, bytes, bounds_ctx);
+        }
+        let src_iv = src_bytes.and_then(|bytes| {
+            slice_launch_interval(
+                src,
+                bytes,
+                bounds_ctx.dim_bindings,
+                &self.graph.vars,
+                &self.graph.groups,
+            )
+        });
+        let dst_iv = dst_bytes.and_then(|bytes| {
+            slice_launch_interval(
+                dst,
+                bytes,
+                bounds_ctx.dim_bindings,
+                &self.graph.vars,
+                &self.graph.groups,
+            )
+        });
+        record_exact_slice_touch(src, src_iv, bounds_ctx.param_buf_info, param_touches);
+        record_exact_slice_touch(dst, dst_iv, bounds_ctx.param_buf_info, param_touches);
+        if require_disjoint
+            && src.resource == dst.resource
+            && !matches!((src_iv, dst_iv), (Some(sr), Some(dr)) if intervals_disjoint(sr, dr))
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{l_subj}.dst"),
+                "byte interval disjoint from collective `src`",
+                format!("src={src_iv:?}, dst={dst_iv:?} on {:?}", dst.resource),
+                "collective op requires disjoint src and dst slices",
+            ));
+        }
+    }
+
+    fn check_p2p_launch_bounds(
+        &mut self,
+        subject: &str,
+        slice: &ResourceSlice,
+        count: &DimExpr,
+        bounds_ctx: CallBoundsCtx<'_>,
+        param_touches: &mut [ParamTouchSummary],
+    ) {
+        let c_max = substitute_dim_params(count, bounds_ctx.dim_bindings)
+            .ok()
+            .and_then(|sub| {
+                max_dim_bound_with_groups(&sub, &self.graph.vars, &self.graph.groups).ok()
+            });
+        let req_bytes = c_max.filter(|&c| c > 0).and_then(|c| {
+            resource_dtype(bounds_ctx.op, slice.resource).and_then(|dt| dt.bytes_for_elements(c))
+        });
+        if let Some(bytes) = req_bytes {
+            self.check_slice_footprint(subject, slice, bytes, bounds_ctx);
+        }
+        let iv = req_bytes.and_then(|bytes| {
+            slice_launch_interval(
+                slice,
+                bytes,
+                bounds_ctx.dim_bindings,
+                &self.graph.vars,
+                &self.graph.groups,
+            )
+        });
+        record_exact_slice_touch(slice, iv, bounds_ctx.param_buf_info, param_touches);
     }
 
     fn check_intra_call_aliasing(
@@ -935,7 +1243,8 @@ impl<'a> VerifyCtx<'a> {
             }
             KernelArg::Dim { expr, dtype } => {
                 if let Ok(sub) = substitute_dim_params(expr, bounds.dim_bindings)
-                    && let Ok(max_val) = max_dim_bound(&sub, &self.graph.vars)
+                    && let Ok(max_val) =
+                        max_dim_bound_with_groups(&sub, &self.graph.vars, &self.graph.groups)
                     && let Some(max_int) = dtype.max_int_value()
                     && max_val > max_int
                 {
@@ -962,7 +1271,7 @@ impl<'a> VerifyCtx<'a> {
                 }
             }
             KernelArg::TensorMap(tm) => {
-                self.check_call_tensormap_bounds(&subject, tm, bounds);
+                let max_fp = self.check_call_tensormap_bounds(&subject, tm, bounds);
                 let is_state = matches!(
                     tm.base,
                     OpResource::Param(p_idx)
@@ -974,17 +1283,15 @@ impl<'a> VerifyCtx<'a> {
                 let exact_interval = if is_state {
                     None
                 } else {
-                    tensormap_footprint_bytes(tm)
-                        .filter(|&b| b > 0)
-                        .map(|fp| ExactByteInterval {
-                            min_start: 0,
-                            max_end: fp,
-                        })
+                    max_fp.filter(|&b| b > 0).map(|fp| ExactByteInterval {
+                        min_start: 0,
+                        max_end: fp,
+                    })
                 };
                 if let OpResource::Param(p_idx) = tm.base
                     && let Some(summary) = param_touches.get_mut(p_idx.index())
                 {
-                    if let Some(fp) = tensormap_footprint_bytes(tm).filter(|&b| b > 0)
+                    if let Some(fp) = max_fp.filter(|&b| b > 0)
                         && let Some(Some(binding)) = bounds.param_buf_info.get(p_idx.index())
                         && let Some(max_end) = binding.max_off.checked_add(fp)
                     {
@@ -1015,7 +1322,7 @@ impl<'a> VerifyCtx<'a> {
     ) {
         let Some(launch_off) = substitute_dim_params(&slice.byte_offset, bounds.dim_bindings)
             .ok()
-            .and_then(|e| max_dim_bound(&e, &self.graph.vars).ok())
+            .and_then(|e| max_dim_bound_with_groups(&e, &self.graph.vars, &self.graph.groups).ok())
         else {
             return;
         };
@@ -1063,9 +1370,94 @@ impl<'a> VerifyCtx<'a> {
         subject: &str,
         tm: &TensorMapDecl,
         bounds: CallBoundsCtx<'_>,
-    ) {
-        let Some(footprint) = tensormap_footprint_bytes(tm) else {
-            return;
+    ) -> Option<u64> {
+        if tm.dims.is_empty() || tm.strides.len() + 1 != tm.dims.len() {
+            return None;
+        }
+        let mut max_dims = Vec::with_capacity(tm.dims.len());
+        let mut bounds_ok = true;
+        for (i, d_expr) in tm.dims.iter().enumerate() {
+            let Ok(sub) = substitute_dim_params(d_expr, bounds.dim_bindings) else {
+                bounds_ok = false;
+                continue;
+            };
+            if let Ok(min_d) = min_dim_bound(&sub, &self.graph.vars, &self.graph.groups)
+                && min_d == 0
+            {
+                bounds_ok = false;
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.dims[{i}]"),
+                    ">= 1",
+                    "0",
+                    "TensorMap dimension lower bound can evaluate to 0 at call site",
+                ));
+            }
+            match max_dim_bound_with_groups(&sub, &self.graph.vars, &self.graph.groups) {
+                Ok(max_d) if (1..=TMA_MAX_GLOBAL_DIM).contains(&max_d) => {
+                    max_dims.push(max_d);
+                }
+                Ok(max_d) => {
+                    bounds_ok = false;
+                    self.errors.push(Diagnostic::verify(
+                        format!("{subject}.dims[{i}]"),
+                        format!("1..={TMA_MAX_GLOBAL_DIM}"),
+                        max_d.to_string(),
+                        "TensorMap dimension upper bound out of TMA range at call site",
+                    ));
+                }
+                Err(_) => {
+                    bounds_ok = false;
+                }
+            }
+        }
+        let mut max_strides = Vec::with_capacity(tm.strides.len());
+        for (i, st_expr) in tm.strides.iter().enumerate() {
+            let Ok(sub) = substitute_dim_params(st_expr, bounds.dim_bindings) else {
+                bounds_ok = false;
+                continue;
+            };
+            if let Ok(min_s) = min_dim_bound(&sub, &self.graph.vars, &self.graph.groups)
+                && min_s == 0
+            {
+                bounds_ok = false;
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.strides[{i}]"),
+                    ">= 16",
+                    "0",
+                    "TensorMap stride lower bound can evaluate to 0 at call site",
+                ));
+            }
+            match max_dim_bound_with_groups(&sub, &self.graph.vars, &self.graph.groups) {
+                Ok(max_s) if (1..=TMA_MAX_GLOBAL_STRIDE).contains(&max_s) => {
+                    max_strides.push(max_s);
+                }
+                Ok(max_s) => {
+                    bounds_ok = false;
+                    self.errors.push(Diagnostic::verify(
+                        format!("{subject}.strides[{i}]"),
+                        format!("16..={TMA_MAX_GLOBAL_STRIDE}"),
+                        max_s.to_string(),
+                        "TensorMap stride upper bound out of TMA range at call site",
+                    ));
+                }
+                Err(_) => {
+                    bounds_ok = false;
+                }
+            }
+        }
+        if !bounds_ok {
+            return None;
+        }
+        let Some(footprint) =
+            tensormap_footprint_bytes_from_values(tm.dtype, &max_dims, &max_strides)
+        else {
+            self.errors.push(Diagnostic::verify(
+                subject,
+                "computable TMA byte footprint fitting in u64",
+                "overflow",
+                "TensorMap byte footprint overflows u64 at call site",
+            ));
+            return None;
         };
         match tm.base {
             OpResource::Param(p_idx) => {
@@ -1097,6 +1489,7 @@ impl<'a> VerifyCtx<'a> {
                 }
             }
         }
+        Some(footprint)
     }
 }
 
@@ -1127,13 +1520,14 @@ fn slice_launch_interval(
     required_bytes: u64,
     dim_bindings: &[Option<&DimExpr>],
     vars: &[VarDecl],
+    groups: &[GroupDecl],
 ) -> Option<ExactByteInterval> {
     if required_bytes == 0 {
         return None;
     }
     let sub = substitute_dim_params(&slice.byte_offset, dim_bindings).ok()?;
-    let min_off = min_dim_bound(&sub, vars).ok()?;
-    let max_off = max_dim_bound(&sub, vars).ok()?;
+    let min_off = min_dim_bound(&sub, vars, groups).ok()?;
+    let max_off = max_dim_bound_with_groups(&sub, vars, groups).ok()?;
     let max_end = max_off.checked_add(required_bytes)?;
     Some(ExactByteInterval {
         min_start: min_off,

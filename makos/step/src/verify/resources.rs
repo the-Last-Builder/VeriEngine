@@ -273,6 +273,15 @@ impl<'a> VerifyCtx<'a> {
         let mut all_const = true;
         let mut shape_ok = true;
         for (dim_idx, dim_expr) in buf.shape.iter().enumerate() {
+            if dim_expr.contains_rank() {
+                shape_ok = false;
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.shape[{dim_idx}]"),
+                    "rank-invariant shape expression (no DimExpr::Rank)",
+                    format!("{dim_expr:?}"),
+                    "buffer shape must not depend on DimExpr::Rank so all SPMD ranks allocate identical shapes",
+                ));
+            }
             if !dim_expr.is_const() {
                 all_const = false;
             }
@@ -331,57 +340,175 @@ impl<'a> VerifyCtx<'a> {
                         "Weight, Staging, and Carry buffers must have static constant shapes",
                     ));
                 }
-            }
-            BufferKind::Peer { group } => {
-                if !all_const {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{subject}.shape"),
-                        "static constant shape",
-                        "dynamic shape",
-                        "Peer table buffer must have a static constant shape",
-                    ));
-                }
-                if buf.dtype != DType::U64 {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{subject}.dtype"),
-                        "DType::U64",
-                        format!("{:?}", buf.dtype),
-                        "Peer table buffer must use DType::U64",
-                    ));
-                }
-                if buf.export {
+                if buf.export && matches!(buf.kind, BufferKind::Weight { .. } | BufferKind::Staging)
+                {
                     self.errors.push(Diagnostic::verify(
                         format!("{subject}.export"),
-                        "false",
-                        "true",
-                        "Peer table buffer cannot itself be exported",
-                    ));
-                }
-                if let Some(g) = self.graph.group(group) {
-                    let expected_bytes = u64::from(g.size) * 8;
-                    if let Some(&actual) = self.buffer_max_bytes.get(&id)
-                        && actual != expected_bytes
-                    {
-                        self.errors.push(Diagnostic::verify(
-                            format!("{subject}.size_bytes"),
-                            format!(
-                                "{expected_bytes} bytes (group `{}` size {})",
-                                g.name, g.size
-                            ),
-                            format!("{actual} bytes"),
-                            "Peer table buffer size must equal group_size * 8 bytes",
-                        ));
-                    }
-                } else {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{subject}.kind.group"),
-                        "declared topology group ID",
-                        group.to_string(),
-                        "Peer buffer references undeclared topology group",
+                        "export = false on Weight and Staging buffers",
+                        "export = true",
+                        "Weight and Staging buffers cannot be exported as cross-GPU VMM buffers",
                     ));
                 }
             }
+            BufferKind::Peer { group, target } => {
+                self.check_peer_buffer_decl(id, subject, buf, group, target, all_const);
+            }
+            BufferKind::Multicast { group, target } => {
+                self.check_multicast_buffer_decl(id, subject, buf, group, target);
+            }
             BufferKind::Io(_) | BufferKind::Workspace => {}
+        }
+    }
+
+    fn check_view_target(
+        &mut self,
+        id: BufId,
+        subject: &str,
+        kind_label: &str,
+        group: crate::ir::GroupId,
+        target: BufId,
+    ) -> Option<&'a BufferDecl> {
+        if self.graph.group(group).is_none() {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.kind.group"),
+                "declared topology group ID",
+                group.to_string(),
+                format!("{kind_label} buffer references undeclared topology group"),
+            ));
+        }
+        if target == id {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.kind.target"),
+                "distinct exported target BufId",
+                target.to_string(),
+                format!("{kind_label} buffer cannot target itself"),
+            ));
+            return None;
+        }
+        let Some(target_buf) = self.graph.buf(target) else {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.kind.target"),
+                format!("BufId in 0..{}", self.graph.buffers.len()),
+                target.to_string(),
+                format!("{kind_label} buffer references undeclared target BufId"),
+            ));
+            return None;
+        };
+        if !target_buf.export {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.kind.target"),
+                format!("target buffer `{}` marked export = true", target_buf.name),
+                "export = false",
+                format!("{kind_label} target buffer must be exported via VMM"),
+            ));
+        }
+        if matches!(
+            target_buf.kind,
+            BufferKind::Peer { .. }
+                | BufferKind::Multicast { .. }
+                | BufferKind::Weight { .. }
+                | BufferKind::Staging
+        ) {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.kind.target"),
+                "Io, Workspace, or Carry target buffer",
+                format!("{:?}", target_buf.kind),
+                format!(
+                    "{kind_label} buffer cannot target Peer, Multicast, Weight, or Staging buffers"
+                ),
+            ));
+        }
+        Some(target_buf)
+    }
+
+    fn check_peer_buffer_decl(
+        &mut self,
+        id: BufId,
+        subject: &str,
+        buf: &BufferDecl,
+        group: crate::ir::GroupId,
+        target: BufId,
+        all_const: bool,
+    ) {
+        let _ = self.check_view_target(id, subject, "Peer", group, target);
+        if !all_const {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.shape"),
+                "static constant shape",
+                "dynamic shape",
+                "Peer table buffer must have a static constant shape",
+            ));
+        }
+        if buf.dtype != DType::U64 {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.dtype"),
+                "DType::U64",
+                format!("{:?}", buf.dtype),
+                "Peer table buffer must use DType::U64",
+            ));
+        }
+        if buf.export {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.export"),
+                "false",
+                "true",
+                "Peer table buffer cannot itself be exported",
+            ));
+        }
+        if let Some(g) = self.graph.group(group) {
+            let expected_bytes = u64::from(g.size) * 8;
+            if let Some(&actual) = self.buffer_max_bytes.get(&id)
+                && actual != expected_bytes
+            {
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.size_bytes"),
+                    format!(
+                        "{expected_bytes} bytes (group `{}` size {})",
+                        g.name, g.size
+                    ),
+                    format!("{actual} bytes"),
+                    "Peer table buffer size must equal group_size * 8 bytes",
+                ));
+            }
+        }
+    }
+
+    fn check_multicast_buffer_decl(
+        &mut self,
+        id: BufId,
+        subject: &str,
+        buf: &BufferDecl,
+        group: crate::ir::GroupId,
+        target: BufId,
+    ) {
+        if buf.export {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.export"),
+                "false",
+                "true",
+                "Multicast VA alias buffer cannot itself be exported",
+            ));
+        }
+        if let Some(target_buf) = self.check_view_target(id, subject, "Multicast", group, target) {
+            if buf.dtype != target_buf.dtype {
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.dtype"),
+                    format!(
+                        "{:?} (matching target `{}`)",
+                        target_buf.dtype, target_buf.name
+                    ),
+                    format!("{:?}", buf.dtype),
+                    "Multicast buffer dtype must match its target buffer dtype",
+                ));
+            }
+            if buf.shape != target_buf.shape {
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.shape"),
+                    format!("shape matching target `{}`", target_buf.name),
+                    format!("{:?}", buf.shape),
+                    "Multicast buffer shape must match its target buffer shape",
+                ));
+            }
         }
     }
 }

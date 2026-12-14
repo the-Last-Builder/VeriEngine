@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 
 use crate::ir::{
-    Access, BufId, BufferKind, Diagnostic, DimExpr, LaunchAction, ModuleId, OpId, ProgramId,
-    ProgramKind, StateId, StepGraph, StepGraphIr, TensorMapDecl, VarId, VerifyErrors, WeightOrigin,
-    collect_dim_vars, max_dim_bound,
+    Access, BufId, BufferDecl, BufferKind, DType, Diagnostic, DimExpr, LaunchAction, ModuleId,
+    OpId, ProgramId, ProgramKind, StateId, StepGraph, StepGraphIr, TensorMapDecl, VarId,
+    VerifyErrors, WeightOrigin, collect_dim_vars, max_dim_bound_with_groups,
 };
 
 const MAX_THREADS_PER_BLOCK: u64 = 1024;
@@ -104,6 +104,7 @@ struct VerifyCtx<'a> {
     init_written_weights: BTreeSet<BufId>,
     written_carry_buffers: BTreeSet<BufId>,
     op_is_collective: BTreeMap<OpId, bool>,
+    op_has_send: BTreeMap<OpId, bool>,
 }
 
 impl<'a> VerifyCtx<'a> {
@@ -122,10 +123,11 @@ impl<'a> VerifyCtx<'a> {
             init_written_weights: BTreeSet::new(),
             written_carry_buffers: BTreeSet::new(),
             op_is_collective: BTreeMap::new(),
+            op_has_send: BTreeMap::new(),
         }
     }
 
-    /// Validates a graph-scoped [`DimExpr`] (only `VarId`, never `ParamIdx`) and returns its max bound.
+    /// Validates a graph-scoped [`DimExpr`] (`VarId`/`Rank`, never `ParamIdx`) and returns its max bound.
     fn check_graph_expr(&mut self, subject: &str, expr: &DimExpr) -> Option<u64> {
         let mut referenced_vars = BTreeSet::new();
         collect_dim_vars(expr, &mut referenced_vars);
@@ -134,7 +136,7 @@ impl<'a> VerifyCtx<'a> {
                 self.used_vars.insert(id);
             }
         }
-        match max_dim_bound(expr, &self.graph.vars) {
+        match max_dim_bound_with_groups(expr, &self.graph.vars, &self.graph.groups) {
             Ok(bound) => Some(bound),
             Err(err) => {
                 self.errors.push(Diagnostic::verify(
@@ -219,8 +221,8 @@ impl<'a> VerifyCtx<'a> {
             }
         }
         // Note: declared topology `groups` are intentionally allowed without in-graph
-        // StateShard/Peer/Collective references because external `WeightBindings` validate
-        // group-sharded weight bindings (`WeightShard` / `ByGroup`) against `graph.groups`.
+        // StateShard/Peer/Multicast/Collective references because external `WeightBindings`
+        // validate group-sharded weight bindings (`Shard` / `ByGroup`) against `graph.groups`.
         for (idx, module) in (0u32..).zip(&self.graph.modules) {
             let id = ModuleId(idx);
             if !self.used_modules.contains(&id) {
@@ -317,21 +319,51 @@ impl<'a> VerifyCtx<'a> {
     }
 }
 
-/// Computes the total global memory byte footprint touched by a TMA descriptor.
-pub fn tensormap_footprint_bytes(tm: &TensorMapDecl) -> Option<u64> {
-    if tm.dims.is_empty() || tm.strides.len() + 1 != tm.dims.len() {
+/// Computes the total global memory byte footprint touched by concrete TMA dimensions and strides.
+pub fn tensormap_footprint_bytes_from_values(
+    dtype: DType,
+    dims: &[u64],
+    strides: &[u64],
+) -> Option<u64> {
+    if dims.is_empty() || strides.len() + 1 != dims.len() {
         return None;
     }
-    let row0 = tm.dtype.bytes_for_elements(tm.dims[0])?;
+    if dims[0] == 0 {
+        return None;
+    }
+    let row0 = dtype.bytes_for_elements(dims[0])?;
     let mut total = row0;
-    for (dim, &stride) in tm.dims[1..].iter().zip(tm.strides.iter()) {
-        if *dim == 0 {
+    for (&dim, &stride) in dims[1..].iter().zip(strides.iter()) {
+        if dim == 0 {
             return None;
         }
         let span = dim.checked_sub(1)?.checked_mul(stride)?;
         total = total.checked_add(span)?;
     }
     Some(total)
+}
+
+/// Computes the total global memory byte footprint touched by a constant TMA descriptor.
+/// Returns `None` when any dimension or stride is dynamic (`!is_const()`) or overflows `u64`.
+pub fn tensormap_footprint_bytes(tm: &TensorMapDecl) -> Option<u64> {
+    if tm.dims.is_empty() || tm.strides.len() + 1 != tm.dims.len() {
+        return None;
+    }
+    let mut dims = Vec::with_capacity(tm.dims.len());
+    for d in &tm.dims {
+        if !d.is_const() {
+            return None;
+        }
+        dims.push(crate::ir::eval_dim_vars(d, &[]).ok()?);
+    }
+    let mut strides = Vec::with_capacity(tm.strides.len());
+    for s in &tm.strides {
+        if !s.is_const() {
+            return None;
+        }
+        strides.push(crate::ir::eval_dim_vars(s, &[]).ok()?);
+    }
+    tensormap_footprint_bytes_from_values(tm.dtype, &dims, &strides)
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
@@ -441,41 +473,42 @@ pub fn verify_swap_graph_compatible(
         ));
     }
 
-    let base_resident: BTreeMap<&str, &crate::ir::BufferDecl> = base
+    let is_resident = |b: &&BufferDecl| {
+        b.export
+            || matches!(
+                b.kind,
+                BufferKind::Weight { .. }
+                    | BufferKind::Staging
+                    | BufferKind::Carry
+                    | BufferKind::Peer { .. }
+                    | BufferKind::Multicast { .. }
+            )
+    };
+    let base_resident: BTreeMap<&str, &BufferDecl> = base
         .buffers
         .iter()
-        .filter(|b| {
-            matches!(
-                b.kind,
-                BufferKind::Weight { .. } | BufferKind::Staging | BufferKind::Carry
-            )
-        })
+        .filter(is_resident)
         .map(|b| (b.name.as_str(), b))
         .collect();
-    let cand_resident: BTreeMap<&str, &crate::ir::BufferDecl> = candidate
+    let cand_resident: BTreeMap<&str, &BufferDecl> = candidate
         .buffers
         .iter()
-        .filter(|b| {
-            matches!(
-                b.kind,
-                BufferKind::Weight { .. } | BufferKind::Staging | BufferKind::Carry
-            )
-        })
+        .filter(is_resident)
         .map(|b| (b.name.as_str(), b))
         .collect();
 
     for (name, base_buf) in &base_resident {
         match cand_resident.get(name) {
-            Some(cand_buf) if *cand_buf == *base_buf => {}
+            Some(cand_buf) if resident_buffers_equivalent(base, base_buf, candidate, cand_buf) => {}
             Some(_) => errors.push(Diagnostic::verify(
                 format!("swap_graph.buffers.{name}"),
-                "unchanged resident Weight/Staging/Carry declaration",
+                "unchanged resident Weight/Staging/Carry/exported/Peer/Multicast declaration",
                 "modified buffer declaration",
                 "candidate modified a resident buffer (breaks swap_graph compatibility)",
             )),
             None => errors.push(Diagnostic::verify(
                 format!("swap_graph.buffers.{name}"),
-                "present resident Weight/Staging/Carry buffer",
+                "present resident Weight/Staging/Carry/exported/Peer/Multicast buffer",
                 "removed",
                 "candidate removed a resident buffer (breaks swap_graph compatibility)",
             )),
@@ -485,7 +518,7 @@ pub fn verify_swap_graph_compatible(
         if !base_resident.contains_key(name) {
             errors.push(Diagnostic::verify(
                 format!("swap_graph.buffers.{name}"),
-                "no newly introduced resident Weight/Staging/Carry buffers",
+                "no newly introduced resident Weight/Staging/Carry/exported/Peer/Multicast buffers",
                 *name,
                 "candidate introduced a new resident buffer (breaks swap_graph compatibility)",
             ));
@@ -542,6 +575,47 @@ pub fn verify_swap_graph_compatible(
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+fn resident_buffers_equivalent(
+    base: &StepGraphIr,
+    base_buf: &BufferDecl,
+    cand: &StepGraphIr,
+    cand_buf: &BufferDecl,
+) -> bool {
+    if base_buf.name != cand_buf.name
+        || base_buf.dtype != cand_buf.dtype
+        || base_buf.shape != cand_buf.shape
+        || base_buf.export != cand_buf.export
+    {
+        return false;
+    }
+    match (base_buf.kind, cand_buf.kind) {
+        (
+            BufferKind::Peer {
+                group: bg,
+                target: bt,
+            },
+            BufferKind::Peer {
+                group: cg,
+                target: ct,
+            },
+        )
+        | (
+            BufferKind::Multicast {
+                group: bg,
+                target: bt,
+            },
+            BufferKind::Multicast {
+                group: cg,
+                target: ct,
+            },
+        ) => {
+            bg == cg
+                && base.buf(bt).map(|b| b.name.as_str()) == cand.buf(ct).map(|b| b.name.as_str())
+        }
+        (bk, ck) => bk == ck,
     }
 }
 
