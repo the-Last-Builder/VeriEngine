@@ -2,7 +2,8 @@
 
 use super::expr::{
     BinaryMathOp, ExprReduceKind, IdxAtom, IdxExpr, IdxGuard, ScalarConst, StoreOp, TensorExpr,
-    UnaryMathOp, expr_add, expr_binary, expr_div, expr_mul, expr_neg, expr_sub, expr_unary,
+    TopKOutputKind, TopKTieBreak, UnaryMathOp, expr_add, expr_binary, expr_div, expr_mul, expr_neg,
+    expr_sub, expr_unary,
 };
 use crate::ptx::VarTable;
 use crate::spec::{
@@ -1506,10 +1507,8 @@ impl<'a> SpecLowerCtx<'a> {
         visiting: &mut BTreeSet<String>,
     ) -> Result<TensorExpr, String> {
         let k_expr = ShapeDimExpr::parse(k)?.simplify(&self.spec.dims);
-        if k_expr != ShapeDimExpr::Const(1) {
-            return Err(format!(
-                "TopK with k=`{k}` != 1 is not supported for symbolic expression lowering"
-            ));
+        if k_expr == ShapeDimExpr::Const(0) {
+            return Err("TopK k must be >= 1".to_string());
         }
         let in_sh = self
             .shapes
@@ -1530,41 +1529,61 @@ impl<'a> SpecLowerCtx<'a> {
         in_coords[ax] = IdxExpr::bound(bound_id);
         let body = self.lower_tensor_inner(input, &in_coords, visiting)?;
 
-        match (port, largest) {
-            (OutputPort::Primary, true) => Ok(TensorExpr::Reduce {
-                kind: ExprReduceKind::Max,
-                bound_id,
-                lo: IdxExpr::zero(),
-                hi,
-                step: 1,
-                body: Box::new(body),
-            }),
-            (OutputPort::Primary, false) => Ok(TensorExpr::Reduce {
-                kind: ExprReduceKind::Min,
-                bound_id,
-                lo: IdxExpr::zero(),
-                hi,
-                step: 1,
-                body: Box::new(body),
-            }),
-            (OutputPort::Indices, true) => Ok(TensorExpr::Reduce {
-                kind: ExprReduceKind::ArgMax,
-                bound_id,
-                lo: IdxExpr::zero(),
-                hi,
-                step: 1,
-                body: Box::new(body),
-            }),
-            (OutputPort::Indices, false) => Ok(TensorExpr::Reduce {
-                kind: ExprReduceKind::ArgMax,
-                bound_id,
-                lo: IdxExpr::zero(),
-                hi,
-                step: 1,
-                body: Box::new(expr_neg(body)),
-            }),
-            (other, _) => Err(format!("unexpected TopK output port `{other:?}`")),
+        if k_expr == ShapeDimExpr::Const(1) {
+            return match (port, largest) {
+                (OutputPort::Primary, true) => Ok(TensorExpr::Reduce {
+                    kind: ExprReduceKind::Max,
+                    bound_id,
+                    lo: IdxExpr::zero(),
+                    hi,
+                    step: 1,
+                    body: Box::new(body),
+                }),
+                (OutputPort::Primary, false) => Ok(TensorExpr::Reduce {
+                    kind: ExprReduceKind::Min,
+                    bound_id,
+                    lo: IdxExpr::zero(),
+                    hi,
+                    step: 1,
+                    body: Box::new(body),
+                }),
+                (OutputPort::Indices, true) => Ok(TensorExpr::Reduce {
+                    kind: ExprReduceKind::ArgMax,
+                    bound_id,
+                    lo: IdxExpr::zero(),
+                    hi,
+                    step: 1,
+                    body: Box::new(body),
+                }),
+                (OutputPort::Indices, false) => Ok(TensorExpr::Reduce {
+                    kind: ExprReduceKind::ArgMax,
+                    bound_id,
+                    lo: IdxExpr::zero(),
+                    hi,
+                    step: 1,
+                    body: Box::new(expr_neg(body)),
+                }),
+                (other, _) => Err(format!("unexpected TopK output port `{other:?}`")),
+            };
         }
+
+        // Validate that `k` lowers to a well-formed affine symbolic bound.
+        let _k_hi = self.lower_shape_dim_expr(&k_expr)?;
+        let output = match port {
+            OutputPort::Primary => TopKOutputKind::Value,
+            OutputPort::Indices => TopKOutputKind::Index,
+            other => return Err(format!("unexpected TopK output port `{other:?}`")),
+        };
+        Ok(TensorExpr::TopK {
+            output,
+            largest,
+            tie_break: TopKTieBreak::LowerIndex,
+            bound_id,
+            lo: IdxExpr::zero(),
+            hi,
+            rank: dst_coords[ax].clone(),
+            body: Box::new(body),
+        })
     }
 
     fn lower_quantize(
@@ -2463,7 +2482,7 @@ mod tests {
             }
         ));
 
-        // 3. TopK k == 1 -> MaxOver & ArgMaxOver; k == 2 -> Err (fail-closed).
+        // 3. TopK k == 1 -> MaxOver & ArgMaxOver; k == 2 -> ranked value and index.
         let topk1_spec = OpSpec {
             op_name: "topk1".into(),
             dims: BTreeMap::new(),
@@ -2511,11 +2530,12 @@ mod tests {
             params: vec![
                 buf("x", SpecDType::F32, &["4", "16"], BufferAccess::In),
                 buf("vals", SpecDType::F32, &["4", "2"], BufferAccess::Out),
+                buf("idxs", SpecDType::U32, &["4", "2"], BufferAccess::Out),
             ],
             numerics: alg_numerics(),
             math: vec![TensorNode::TopK {
                 out_values: Some("vals".into()),
-                out_indices: None,
+                out_indices: Some("idxs".into()),
                 input: "x".into(),
                 k: "2".into(),
                 axis: -1,
@@ -2524,11 +2544,32 @@ mod tests {
         };
         topk2_spec.validate().expect("valid topk2");
         let mut t2ctx = SpecLowerCtx::new(&topk2_spec, &vt).expect("t2ctx");
-        assert!(
-            t2ctx
-                .lower_output("vals", &[IdxExpr::var(m), IdxExpr::zero()])
-                .is_err()
-        );
+        let tv2 = t2ctx
+            .lower_output("vals", &[IdxExpr::var(m), IdxExpr::constant(1)])
+            .expect("topk2 vals");
+        let ti2 = t2ctx
+            .lower_output("idxs", &[IdxExpr::var(m), IdxExpr::constant(1)])
+            .expect("topk2 idxs");
+        assert!(matches!(
+            tv2,
+            TensorExpr::TopK {
+                output: TopKOutputKind::Value,
+                largest: true,
+                tie_break: TopKTieBreak::LowerIndex,
+                rank,
+                ..
+            } if rank == IdxExpr::constant(1)
+        ));
+        assert!(matches!(
+            ti2,
+            TensorExpr::TopK {
+                output: TopKOutputKind::Index,
+                largest: true,
+                tie_break: TopKTieBreak::LowerIndex,
+                rank,
+                ..
+            } if rank == IdxExpr::constant(1)
+        ));
 
         // 4. CausalConv1d lowers guarded rolling history + current tap + scale.
         let cc_spec = OpSpec {

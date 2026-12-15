@@ -4,6 +4,7 @@ mod dim_expr;
 mod eval;
 #[cfg(test)]
 mod eval_tests;
+mod fuse;
 mod validate;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,10 @@ pub(crate) use dim_expr::{
 pub use eval::{
     ConcreteInputs, EvalError, EvalOutputWithMagnitude, eval_op_spec, eval_op_spec_encoded,
     eval_op_spec_with_magnitude,
+};
+pub use fuse::{
+    CastElisionPolicy, FusionError, FusionStage, SpecFusionRequest, SpecFusionResult,
+    StageDimMapping, StageDimRef, check_fusion_eval_equivalence, fuse_op_specs,
 };
 pub use validate::SpecError;
 

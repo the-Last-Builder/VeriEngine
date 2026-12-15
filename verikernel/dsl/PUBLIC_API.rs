@@ -48,6 +48,10 @@ impl KernelBuilder {
     pub fn elect_sync(&mut self) -> Pred;
     /// Computes bitwise predicate conjunction (`and.pred`).
     pub fn and_pred(&mut self, a: Pred, b: Pred) -> Pred;
+    /// Computes bitwise predicate disjunction (`or.pred`).
+    pub fn or_pred(&mut self, a: Pred, b: Pred) -> Pred;
+    /// Computes predicate exclusive disjunction (`xor.pred`).
+    pub fn xor_pred(&mut self, a: Pred, b: Pred) -> Pred;
     /// Reads CTA X coordinate (`mov.u32 %r, %ctaid.x`).
     pub fn ctaid_x(&mut self) -> Reg32;
     /// Reads CTA Y coordinate (`mov.u32 %r, %ctaid.y`).
@@ -158,16 +162,30 @@ impl KernelBuilder {
     pub fn st_shared_f32(&mut self, addr: Reg32, val: RegF32);
     /// Loads one `u32` value from CTA shared memory (`ld.shared.u32`).
     pub fn ld_shared_u32(&mut self, addr: Reg32) -> Reg32;
+    /// Stores one `u32` value to CTA shared memory (`st.shared.u32`).
+    pub fn st_shared_u32(&mut self, addr: Reg32, val: Reg32);
     /// Loads one zero-extended `u8` byte from CTA shared memory into a [`Reg32`] (`ld.shared.u8`).
     pub fn ld_shared_u8_u32(&mut self, addr: Reg32) -> Reg32;
     /// Stores one `f32` value to global memory (`st.global.f32`).
     pub fn st_global_f32(&mut self, addr: Reg64, val: RegF32);
     /// Stores one 32-bit word to global memory (`st.global.b32`).
     pub fn st_global_b32(&mut self, addr: Reg64, val: Reg32);
+    /// Stores one 32-bit unsigned integer to global memory (`st.global.u32`).
+    pub fn st_global_u32(&mut self, addr: Reg64, val: Reg32);
     /// Packs two `f32` values into a `bf16x2` 32-bit register with round-to-nearest-even (`cvt.rn.bf16x2.f32`).
     pub fn cvt_rn_bf16x2_f32(&mut self, hi: RegF32, lo: RegF32) -> Reg32;
     /// Converts `val` to `bf16` with round-to-nearest-even and stores to global memory (`cvt.rn.bf16.f32` + `st.global.b16`).
     pub fn st_global_f32_as_bf16(&mut self, addr: Reg64, val: RegF32);
+    /// Packs two `f32` values into `e4m3x2` with finite saturation and stores 2 bytes to global memory (`cvt.rn.satfinite.e4m3x2.f32` + `st.global.b16`).
+    pub fn st_global_f32x2_as_e4m3x2(&mut self, addr: Reg64, hi: RegF32, lo: RegF32);
+    /// Quantizes `(hi, lo)` `f32` values to `e4m3x2` with finite saturation and widens back to `(lo, hi)` `f32` (`cvt.rn.satfinite.e4m3x2.f32` + `cvt.rn.f16x2.e4m3x2` + `mov.b32` + `cvt.f32.f16`).
+    pub fn round_e4m3x2_f32(&mut self, hi: RegF32, lo: RegF32) -> (RegF32, RegF32);
+    /// Loads two packed `e4m3` bytes from global memory and widens them to `(lo, hi)` `f32` (`ld.global.b16` + `cvt.rn.f16x2.e4m3x2` + `mov.b32` + `cvt.f32.f16`).
+    pub fn ld_global_e4m3x2_as_f32(&mut self, addr: Reg64) -> (RegF32, RegF32);
+    /// Widens four packed `e4m3` bytes to `f32` in increasing byte order, least significant byte first.
+    pub fn unpack_e4m3x4_to_f32(&mut self, packed: Reg32) -> [RegF32; 4];
+    /// Packs two `f32` values into `e4m3x2` with finite saturation (`cvt.rn.satfinite.e4m3x2.f32`) and zero-extends into a 32-bit register (`mov.b32` pair).
+    pub fn cvt_rn_satfinite_e4m3x4_f32(&mut self, v3: RegF32, v2: RegF32, v1: RegF32, v0: RegF32) -> Reg32;
     /// Packs two `f32` values into `e5m2x2` with finite saturation and stores 2 bytes to global memory (`cvt.rn.satfinite.e5m2x2.f32` + `st.global.b16`).
     pub fn st_global_f32x2_as_e5m2x2(&mut self, addr: Reg64, hi: RegF32, lo: RegF32);
     /// Loads two packed `e5m2` bytes from global memory and converts them into a packed `f16x2` 32-bit register (`ld.global.b16` + `cvt.rn.f16x2.e5m2x2`).
@@ -253,20 +271,66 @@ impl KernelBuilder {
     pub fn fma_f32(&mut self, a: RegF32, b: RegF32, c: RegF32) -> RegF32;
     /// Computes fused multiply-add `dst = a * b + c` in place (`fma.rn.f32`).
     pub fn fma_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32, c: RegF32);
+    /// Computes fused multiply-add `a * b + c` with round-toward-negative-infinity (`fma.rm.f32`).
+    pub fn fma_rm_f32(&mut self, a: RegF32, b: RegF32, c: RegF32) -> RegF32;
+    /// Clamps an `f32` value to `[0.0, 1.0]` (`cvt.sat.f32.f32`).
+    pub fn cvt_sat_f32(&mut self, a: RegF32) -> RegF32;
+    /// Reinterprets the 32 IEEE-754 bits of an `f32` register as a `u32` register (`mov.b32`).
+    pub fn f32_to_bits_u32(&mut self, a: RegF32) -> Reg32;
+    /// Reinterprets a 32-bit `u32` bit pattern as an `f32` register (`mov.b32`).
+    pub fn bits_u32_to_f32(&mut self, a: Reg32) -> RegF32;
+    /// Computes IEEE `f32` absolute value (`abs.f32`).
+    pub fn abs_f32(&mut self, a: RegF32) -> RegF32;
+    /// Computes IEEE `f32` negation (`neg.f32`).
+    pub fn neg_f32(&mut self, a: RegF32) -> RegF32;
+    /// Computes IEEE `f32` minimum of `a` and `b` (`min.f32`).
+    pub fn min_f32(&mut self, a: RegF32, b: RegF32) -> RegF32;
     /// Computes IEEE `f32` maximum of `a` and `b` (`max.f32`).
     pub fn max_f32(&mut self, a: RegF32, b: RegF32) -> RegF32;
     /// Divides `a` by `b` with round-to-nearest-even (`div.rn.f32`).
     pub fn div_rn_f32(&mut self, a: RegF32, b: RegF32) -> RegF32;
+    /// Computes IEEE round-to-nearest-even reciprocal `1 / a` (`rcp.rn.f32`).
+    pub fn rcp_rn_f32(&mut self, a: RegF32) -> RegF32;
+    /// Computes IEEE round-to-nearest-even square root (`sqrt.rn.f32`).
+    pub fn sqrt_rn_f32(&mut self, a: RegF32) -> RegF32;
+    /// Converts signed 32-bit integer `a` to `f32` with round-to-nearest-even (`cvt.rn.f32.s32`).
+    pub fn cvt_rn_f32_s32(&mut self, a: Reg32) -> RegF32;
+    /// Converts unsigned 32-bit integer `a` to `f32` with round-to-nearest-even (`cvt.rn.f32.u32`).
+    pub fn cvt_rn_f32_u32(&mut self, a: Reg32) -> RegF32;
+    /// Converts `f32` to signed 32-bit integer with round-to-nearest-even (`cvt.rni.s32.f32`).
+    pub fn cvt_rni_s32_f32(&mut self, a: RegF32) -> Reg32;
     /// Computes hardware approximate reciprocal square root (`rsqrt.approx.f32`).
     pub fn rsqrt_approx_f32(&mut self, a: RegF32) -> RegF32;
     /// Computes hardware approximate base-2 exponential (`ex2.approx.f32`).
     pub fn ex2_approx_f32(&mut self, a: RegF32) -> RegF32;
     /// Computes hardware approximate flush-to-zero base-2 exponential (`ex2.approx.ftz.f32`).
     pub fn ex2_approx_ftz_f32(&mut self, a: RegF32) -> RegF32;
+    /// Computes hardware approximate base-2 logarithm (`lg2.approx.f32`).
+    pub fn lg2_approx_f32(&mut self, a: RegF32) -> RegF32;
+    /// Computes hardware approximate flush-to-zero base-2 logarithm (`lg2.approx.ftz.f32`).
+    pub fn lg2_approx_ftz_f32(&mut self, a: RegF32) -> RegF32;
+    /// Computes hardware approximate sine (`sin.approx.f32`).
+    pub fn sin_approx_f32(&mut self, a: RegF32) -> RegF32;
+    /// Computes hardware approximate flush-to-zero sine (`sin.approx.ftz.f32`).
+    pub fn sin_approx_ftz_f32(&mut self, a: RegF32) -> RegF32;
+    /// Computes hardware approximate cosine (`cos.approx.f32`).
+    pub fn cos_approx_f32(&mut self, a: RegF32) -> RegF32;
+    /// Computes hardware approximate flush-to-zero cosine (`cos.approx.ftz.f32`).
+    pub fn cos_approx_ftz_f32(&mut self, a: RegF32) -> RegF32;
     /// Computes hardware approximate flush-to-zero reciprocal (`rcp.approx.ftz.f32`).
     pub fn rcp_approx_ftz_f32(&mut self, a: RegF32) -> RegF32;
     /// Exchanges one `f32` value with the warp lane at XOR distance `offset` (`shfl.sync.bfly.b32`).
     pub fn shfl_bfly_f32(&mut self, val: RegF32, offset: u32) -> RegF32;
+    /// Exchanges one `u32` value with the warp lane at XOR distance `offset` (`shfl.sync.bfly.b32`).
+    pub fn shfl_bfly_u32(&mut self, val: Reg32, offset: u32) -> Reg32;
+    /// Shifts one `f32` value down by `offset` lanes within the full warp (`shfl.sync.down.b32`).
+    pub fn shfl_down_f32(&mut self, val: RegF32, offset: u32) -> RegF32;
+    /// Shifts one `u32` value down by `offset` lanes within the full warp (`shfl.sync.down.b32`).
+    pub fn shfl_down_u32(&mut self, val: Reg32, offset: u32) -> Reg32;
+    /// Broadcasts one `f32` value from `src_lane` across the full warp (`shfl.sync.idx.b32`).
+    pub fn shfl_idx_f32(&mut self, val: RegF32, src_lane: u32) -> RegF32;
+    /// Broadcasts one `u32` value from `src_lane` across the full warp (`shfl.sync.idx.b32`).
+    pub fn shfl_idx_u32(&mut self, val: Reg32, src_lane: u32) -> Reg32;
     /// Full-warp (`0xffffffff`) 5-step butterfly sum reduction across all 32 lanes.
     pub fn warp_reduce_sum_f32(&mut self, val: RegF32) -> RegF32;
     /// Commits all prior `cp.async` transfers into a completion group (`cp.async.commit_group`).
@@ -315,6 +379,18 @@ impl KernelBuilder {
     pub fn setmaxnreg_dec(&mut self, reg_count: u32);
     /// Arrives at and waits on the cluster-wide CTA barrier (`barrier.cluster.arrive` + `barrier.cluster.wait`).
     pub fn cluster_sync(&mut self);
+    /// Compares `f32` `a > b` into a predicate register (`setp.gt.f32`).
+    pub fn setp_gt_f32(&mut self, a: RegF32, b: RegF32) -> Pred;
+    /// Compares `f32` `a >= b` into a predicate register (`setp.ge.f32`).
+    pub fn setp_ge_f32(&mut self, a: RegF32, b: RegF32) -> Pred;
+    /// Compares `f32` `a < b` into a predicate register (`setp.lt.f32`).
+    pub fn setp_lt_f32(&mut self, a: RegF32, b: RegF32) -> Pred;
+    /// Compares `f32` `a <= b` into a predicate register (`setp.le.f32`).
+    pub fn setp_le_f32(&mut self, a: RegF32, b: RegF32) -> Pred;
+    /// Compares `f32` `a == b` into a predicate register (`setp.eq.f32`).
+    pub fn setp_eq_f32(&mut self, a: RegF32, b: RegF32) -> Pred;
+    /// Compares `f32` `a != b` into a predicate register (`setp.ne.f32`).
+    pub fn setp_ne_f32(&mut self, a: RegF32, b: RegF32) -> Pred;
     /// Compares unsigned `a >= b` into a predicate register (`setp.ge.u32`).
     pub fn setp_ge_u32(&mut self, a: Reg32, b: Reg32) -> Pred;
     /// Compares signed `a >= imm` into a predicate register (`setp.ge.s32`).

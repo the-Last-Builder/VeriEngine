@@ -886,7 +886,7 @@ fn moe_top1_routing_topk_gather_and_scatter_add_dual_ptxas_and_sim() {
     .param .u32 n_tokens
 ) {
     .reg .pred %p<4>;
-    .reg .b32 %r<8>;
+    .reg .b32 %r<9>;
     .reg .b64 %rd<10>;
     .reg .f32 %f<4>;
     ld.param.u64 %rd0, [logits];
@@ -906,32 +906,47 @@ fn moe_top1_routing_topk_gather_and_scatter_add_dual_ptxas_and_sim() {
     shfl.sync.bfly.b32 %f1, %f0, 16, 31, 0xffffffff;
     shfl.sync.bfly.b32 %r4, %r3, 16, 31, 0xffffffff;
     setp.gt.f32 %p1, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    min.u32 %r8, %r4, %r3;
+    selp.u32 %r8, %r8, %r3, %p3;
     max.f32 %f0, %f0, %f1;
-    selp.u32 %r3, %r4, %r3, %p1;
+    selp.u32 %r3, %r4, %r8, %p1;
 
     shfl.sync.bfly.b32 %f1, %f0, 8, 31, 0xffffffff;
     shfl.sync.bfly.b32 %r4, %r3, 8, 31, 0xffffffff;
     setp.gt.f32 %p1, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    min.u32 %r8, %r4, %r3;
+    selp.u32 %r8, %r8, %r3, %p3;
     max.f32 %f0, %f0, %f1;
-    selp.u32 %r3, %r4, %r3, %p1;
+    selp.u32 %r3, %r4, %r8, %p1;
 
     shfl.sync.bfly.b32 %f1, %f0, 4, 31, 0xffffffff;
     shfl.sync.bfly.b32 %r4, %r3, 4, 31, 0xffffffff;
     setp.gt.f32 %p1, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    min.u32 %r8, %r4, %r3;
+    selp.u32 %r8, %r8, %r3, %p3;
     max.f32 %f0, %f0, %f1;
-    selp.u32 %r3, %r4, %r3, %p1;
+    selp.u32 %r3, %r4, %r8, %p1;
 
     shfl.sync.bfly.b32 %f1, %f0, 2, 31, 0xffffffff;
     shfl.sync.bfly.b32 %r4, %r3, 2, 31, 0xffffffff;
     setp.gt.f32 %p1, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    min.u32 %r8, %r4, %r3;
+    selp.u32 %r8, %r8, %r3, %p3;
     max.f32 %f0, %f0, %f1;
-    selp.u32 %r3, %r4, %r3, %p1;
+    selp.u32 %r3, %r4, %r8, %p1;
 
     shfl.sync.bfly.b32 %f1, %f0, 1, 31, 0xffffffff;
     shfl.sync.bfly.b32 %r4, %r3, 1, 31, 0xffffffff;
     setp.gt.f32 %p1, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    min.u32 %r8, %r4, %r3;
+    selp.u32 %r8, %r8, %r3, %p3;
     max.f32 %f0, %f0, %f1;
-    selp.u32 %r3, %r4, %r3, %p1;
+    selp.u32 %r3, %r4, %r8, %p1;
 
     setp.ne.u32 %p2, %r2, 0;
     @%p2 bra L_DONE;
@@ -955,6 +970,29 @@ L_DONE:
             }
             logits[t * 32 + (t * 7 + 3) % 32] = 5.0 + t as f32;
         }
+        // Strict greater-than alone visits lane 16 before lane 1 in a descending
+        // butterfly. It would choose the wrong winner for this tie.
+        logits[1] = 9.0;
+        logits[16] = 9.0;
+        let wrong_tie = ptx.replace("%r4, %r8, %p1;", "%r4, %r3, %p1;");
+        let report = verify_ptx(
+            &wrong_tie,
+            &spec,
+            &launch,
+            &VerifyConfig::all_domains(SolverMode::Dual),
+        );
+        assert_ne!(report.verdict, Verdict::Pass, "{report:#?}");
+        let shifted_index = ptx.replace(
+            "mov.u32 %r3, %r2;",
+            "shfl.sync.down.b32 %r3, %r2, 1, 31, 0xffffffff;",
+        );
+        let report = verify_ptx(
+            &shifted_index,
+            &spec,
+            &launch,
+            &VerifyConfig::all_domains(SolverMode::Dual),
+        );
+        assert_ne!(report.verdict, Verdict::Pass, "{report:#?}");
         let mut raw_buffers = BTreeMap::new();
         raw_buffers.insert("logits".to_string(), f32_bytes(&logits));
         raw_buffers.insert("top_val".to_string(), vec![0u8; tokens * 4]);

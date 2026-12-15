@@ -13,7 +13,7 @@ Given a declarative operator specification (`OpSpec`), an optimizer-owned launch
 | `verikernel-core` | `verikernel/core/` | Unified N-D Canonical-PTX IR, Verus-verified VC generator, swizzle/MMA/collective/softmax/loop proofs, and live-called `linear`/`numerics`/`algebra` proof engines | **Zero TCB** (1128 verified, 0 errors), dual-SMT (`Z3 ∧ CVC5`) with `--no-cheating`, direct dep `vstd` only |
 | `verikernel` | `verikernel/verifier/` | Pure-CPU PTX parser, single-source ABI resolver, 14-primitive `OpSpec` evaluator, silicon-calibrated simulator, dual-SMT (`Z3 ∧ CVC5`) discharge engine, and 5-domain verifier | Zero `unsafe`, zero FFI, zero `makos-*`/`cuda`/`toml`/unseeded-RNG deps |
 | `verikernel-dsl` | `verikernel/dsl/` | ThunderKittens-inspired Hopper (`sm_90`/`sm_90a`) & Blackwell (`sm_120a`) PTX authoring eDSL (`KernelBuilder`, `ExternSmemArena`, `SmemSlice`, `TensorMapHandle`, `SwizzledTile`, `Mbarrier`, `MmaAcc`, `MmaLaneCoords`) | **Zero dependencies** (pure `std`, enforced in TOML and `cargo tree --edges all`), zero trust |
-| `verikernel-cli` | `verikernel/cli/` | Thin 2-subcommand CLI (`verify`, `compile`) and sole `makos` `OpCandidate` adapter with unified structured text/`--json` protocol | Zero `unsafe`, unconditional full dual-SMT + atomic zero-spill `ptxas` gate on `compile` |
+| `verikernel-cli` | `verikernel/cli/` | Thin 3-subcommand CLI (`verify`, `compile`, `fuse-spec`) and sole `makos` `OpCandidate` / `FusePatternSpec` adapter with unified structured text/`--json` protocol | Zero `unsafe`, unconditional full dual-SMT + atomic zero-spill `ptxas` gate on `compile` |
 
 ## Quickstart
 
@@ -48,6 +48,27 @@ verikernel compile \
   --out-cubin /tmp/cluster_gemv.cubin \
   --out-candidate /tmp/cluster_gemv.candidate.json \
   --op cluster_gemv
+
+# Derive a fused mathematical OpSpec + tamper-evident FusionPlan from a verified makos StepGraph
+verikernel fuse-spec \
+  --graph path/to/step_graph.json \
+  --program forward \
+  --ops residual_add,rmsnorm \
+  --specs path/to/specs_dir \
+  --fused-op residual_rmsnorm_bf16 \
+  --out-spec /tmp/fused_spec.json \
+  --out-plan /tmp/fusion_plan.json
+
+# Verify fused PTX against the machine-derived OpSpec & FusionPlan, compile zero-spill .cubin,
+# and emit an ABI-aligned makos FusePatternSpec / OptRecipe JSON
+verikernel compile \
+  --ptx path/to/fused_kernel.ptx \
+  --spec /tmp/fused_spec.json \
+  --launch path/to/fused_launch.json \
+  --fusion-plan /tmp/fusion_plan.json \
+  --out-cubin /tmp/residual_rmsnorm.cubin \
+  --out-fuse-pattern /tmp/residual_rmsnorm.fuse_pattern.json \
+  --out-recipe /tmp/residual_rmsnorm.recipe.json
 ```
 
 ## Real Hopper (`sm_90a`) & Blackwell (`sm_120`) Hardware Validation

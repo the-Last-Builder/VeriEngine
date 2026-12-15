@@ -1310,6 +1310,22 @@ impl ExprReduceKind {
     }
 }
 
+/// Selected output port of a ranked [`TensorExpr::TopK`] expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TopKOutputKind {
+    Value,
+    Index,
+}
+
+/// Tie-breaking order for equal values in a ranked [`TensorExpr::TopK`] expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TopKTieBreak {
+    /// Smaller axis index wins ties (`(a > b) || (a == b && ia < ib)` for `largest`).
+    LowerIndex,
+    /// Larger axis index wins ties (`(a > b) || (a == b && ia > ib)` for `largest`).
+    HigherIndex,
+}
+
 /// Tag-free N-D symbolic tensor expression IR shared between PTX lifting, `OpSpec` lowering,
 /// algebraic canonicalization, and dual-SMT equivalence checking.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1346,6 +1362,18 @@ pub enum TensorExpr {
         lo: IdxExpr,
         hi: IdxExpr,
         step: i64,
+        body: Box<TensorExpr>,
+    },
+    /// Ranked Top-K order statistic (value or axis index) over `bound_id in [lo, hi)` (step 1)
+    /// selecting 0-based sorted position `rank` (`0 <= rank < k <= hi - lo`).
+    TopK {
+        output: TopKOutputKind,
+        largest: bool,
+        tie_break: TopKTieBreak,
+        bound_id: u32,
+        lo: IdxExpr,
+        hi: IdxExpr,
+        rank: IdxExpr,
         body: Box<TensorExpr>,
     },
     DequantElem {
@@ -1415,6 +1443,30 @@ impl fmt::Display for TensorExpr {
                 "{}(b{bound_id}={lo}..{hi} step {step}: {body})",
                 kind.label()
             ),
+            Self::TopK {
+                output,
+                largest,
+                tie_break,
+                bound_id,
+                lo,
+                hi,
+                rank,
+                body,
+            } => {
+                let kind_lbl = match output {
+                    TopKOutputKind::Value => "TopKVal",
+                    TopKOutputKind::Index => "TopKIdx",
+                };
+                let dir_lbl = if *largest { "largest" } else { "smallest" };
+                let tie_lbl = match tie_break {
+                    TopKTieBreak::LowerIndex => "lower",
+                    TopKTieBreak::HigherIndex => "higher",
+                };
+                write!(
+                    f,
+                    "{kind_lbl}(b{bound_id}={lo}..{hi}, rank={rank}, {dir_lbl}, tie={tie_lbl}: {body})"
+                )
+            }
             Self::DequantElem {
                 format,
                 codes_buf,
@@ -1618,6 +1670,29 @@ pub fn subst_bound(expr: &TensorExpr, bound_id: u32, repl: &IdxExpr) -> TensorEx
                 Box::new(subst_bound(body, bound_id, repl))
             },
         },
+        TensorExpr::TopK {
+            output,
+            largest,
+            tie_break,
+            bound_id: bid,
+            lo,
+            hi,
+            rank,
+            body,
+        } => TensorExpr::TopK {
+            output: *output,
+            largest: *largest,
+            tie_break: *tie_break,
+            bound_id: *bid,
+            lo: lo.subst_bound(bound_id, repl),
+            hi: hi.subst_bound(bound_id, repl),
+            rank: rank.subst_bound(bound_id, repl),
+            body: if *bid == bound_id {
+                body.clone()
+            } else {
+                Box::new(subst_bound(body, bound_id, repl))
+            },
+        },
         TensorExpr::DequantElem {
             format,
             codes_buf,
@@ -1728,6 +1803,25 @@ pub fn subst_var(expr: &TensorExpr, var_id: u32, repl: &IdxExpr) -> TensorExpr {
             step: *step,
             body: Box::new(subst_var(body, var_id, repl)),
         },
+        TensorExpr::TopK {
+            output,
+            largest,
+            tie_break,
+            bound_id,
+            lo,
+            hi,
+            rank,
+            body,
+        } => TensorExpr::TopK {
+            output: *output,
+            largest: *largest,
+            tie_break: *tie_break,
+            bound_id: *bound_id,
+            lo: lo.subst_var(var_id, repl),
+            hi: hi.subst_var(var_id, repl),
+            rank: rank.subst_var(var_id, repl),
+            body: Box::new(subst_var(body, var_id, repl)),
+        },
         TensorExpr::DequantElem {
             format,
             codes_buf,
@@ -1812,6 +1906,19 @@ pub fn mentions_bound(expr: &TensorExpr, bound_id: u32) -> bool {
                 || hi.mentions_bound(bound_id)
                 || (*bid != bound_id && mentions_bound(body, bound_id))
         }
+        TensorExpr::TopK {
+            bound_id: bid,
+            lo,
+            hi,
+            rank,
+            body,
+            ..
+        } => {
+            lo.mentions_bound(bound_id)
+                || hi.mentions_bound(bound_id)
+                || rank.mentions_bound(bound_id)
+                || (*bid != bound_id && mentions_bound(body, bound_id))
+        }
         TensorExpr::DequantElem {
             code_coords,
             scale_coords,
@@ -1860,7 +1967,7 @@ pub fn has_opaque(expr: &TensorExpr) -> Option<&str> {
         TensorExpr::Ite {
             then_val, else_val, ..
         } => has_opaque(then_val).or_else(|| has_opaque(else_val)),
-        TensorExpr::Reduce { body, .. } => has_opaque(body),
+        TensorExpr::Reduce { body, .. } | TensorExpr::TopK { body, .. } => has_opaque(body),
         TensorExpr::DequantElem { tensor_scale, .. } => {
             tensor_scale.as_deref().and_then(has_opaque)
         }
@@ -1910,6 +2017,9 @@ pub(super) fn expr_mentions_var(e: &TensorExpr, var_id: u32) -> bool {
         TensorExpr::Reduce { lo, hi, body, .. } => {
             idx_has(lo) || idx_has(hi) || expr_mentions_var(body, var_id)
         }
+        TensorExpr::TopK {
+            lo, hi, rank, body, ..
+        } => idx_has(lo) || idx_has(hi) || idx_has(rank) || expr_mentions_var(body, var_id),
         TensorExpr::DequantElem {
             code_coords,
             scale_coords,

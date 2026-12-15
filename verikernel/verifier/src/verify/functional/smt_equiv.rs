@@ -5,7 +5,7 @@
 use super::canon::EquivVerdict;
 use super::expr::{
     BinaryMathOp, ExactAlg, ExprReduceKind, IdxAtom, IdxExpr, IdxGuard, ScalarConst, TensorExpr,
-    UnaryMathOp,
+    TopKOutputKind, TopKTieBreak, UnaryMathOp,
 };
 use crate::hw_numerics::erf_f64;
 use crate::ptx::VarTable;
@@ -550,6 +550,18 @@ struct DequantRep {
     atom_id: u32,
 }
 
+struct TopKRep {
+    output: TopKOutputKind,
+    largest: bool,
+    tie_break: TopKTieBreak,
+    bound_id: u32,
+    lo: IdxExpr,
+    hi: IdxExpr,
+    rank: IdxExpr,
+    body: TensorExpr,
+    atom_id: u32,
+}
+
 struct QuantScaleRep {
     format: BlockQuantFormat,
     amax: RealExpr,
@@ -575,6 +587,7 @@ struct PurifyCtx<'a> {
     load_classes: LoadClassMap,
     dequant_reps: Vec<DequantRep>,
     binder_reps: Vec<BinderRep>,
+    topk_reps: Vec<TopKRep>,
     quant_scale_reps: Vec<QuantScaleRep>,
     quant_code_reps: Vec<QuantCodeRep>,
     ite_conds: Vec<(Vec<IdxGuard>, u32)>,
@@ -602,6 +615,7 @@ impl<'a> PurifyCtx<'a> {
             load_classes: BTreeMap::new(),
             dequant_reps: Vec::new(),
             binder_reps: Vec::new(),
+            topk_reps: Vec::new(),
             quant_scale_reps: Vec::new(),
             quant_code_reps: Vec::new(),
             ite_conds: Vec::new(),
@@ -802,6 +816,18 @@ impl<'a> PurifyCtx<'a> {
                 }
                 self.purify_binder(*kind, *bound_id, lo, hi, *step, body, extra)
             }
+            TensorExpr::TopK {
+                output,
+                largest,
+                tie_break,
+                bound_id,
+                lo,
+                hi,
+                rank,
+                body,
+            } => self.purify_topk(
+                *output, *largest, *tie_break, *bound_id, lo, hi, rank, body, extra,
+            ),
             TensorExpr::DequantElem {
                 format,
                 codes_buf,
@@ -975,6 +1001,103 @@ impl<'a> PurifyCtx<'a> {
             lo: lo.clone(),
             hi: hi.clone(),
             step,
+            body: body.clone(),
+            atom_id: id,
+        });
+        Ok(RealExpr::Atom(id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn purify_topk(
+        &mut self,
+        output: TopKOutputKind,
+        largest: bool,
+        tie_break: TopKTieBreak,
+        bound_id: u32,
+        lo: &IdxExpr,
+        hi: &IdxExpr,
+        rank: &IdxExpr,
+        body: &TensorExpr,
+        extra: &[IdxGuard],
+    ) -> Result<RealExpr, String> {
+        let eff_tie = if output == TopKOutputKind::Value {
+            TopKTieBreak::LowerIndex
+        } else {
+            tie_break
+        };
+        for idx in 0..self.topk_reps.len() {
+            if self.topk_reps[idx].output != output
+                || self.topk_reps[idx].largest != largest
+                || self.topk_reps[idx].tie_break != eff_tie
+                || self.topk_reps[idx].bound_id != bound_id
+            {
+                continue;
+            }
+            let rep_lo = self.topk_reps[idx].lo.clone();
+            let rep_hi = self.topk_reps[idx].hi.clone();
+            let rep_rank = self.topk_reps[idx].rank.clone();
+            let rep_atom_id = self.topk_reps[idx].atom_id;
+            if !self.coords_equiv(
+                std::slice::from_ref(lo),
+                std::slice::from_ref(&rep_lo),
+                extra,
+            ) || !self.coords_equiv(
+                std::slice::from_ref(hi),
+                std::slice::from_ref(&rep_hi),
+                extra,
+            ) || !self.coords_equiv(
+                std::slice::from_ref(rank),
+                std::slice::from_ref(&rep_rank),
+                extra,
+            ) {
+                continue;
+            }
+            if self.topk_reps[idx].body == *body {
+                return Ok(RealExpr::Atom(rep_atom_id));
+            }
+            if self.depth < MAX_BINDER_PURIFY_DEPTH {
+                let rep_body = self.topk_reps[idx].body.clone();
+                let mut body_extra = extra.to_vec();
+                body_extra.push(IdxGuard::new(
+                    IdxExpr::bound(bound_id),
+                    CmpOp::Ge,
+                    lo.clone(),
+                ));
+                body_extra.push(IdxGuard::new(
+                    IdxExpr::bound(bound_id),
+                    CmpOp::Lt,
+                    hi.clone(),
+                ));
+                let sub_verdict = check_equiv_smt_inner(
+                    body,
+                    &rep_body,
+                    self.guards,
+                    &body_extra,
+                    self.var_table,
+                    self.solver_mode,
+                    self.timeout_ms,
+                    self.depth + 1,
+                    self.cache,
+                );
+                if matches!(sub_verdict, EquivVerdict::Proved { .. }) {
+                    return Ok(RealExpr::Atom(rep_atom_id));
+                }
+            }
+        }
+        let id = self.fresh_atom();
+        if (output == TopKOutputKind::Value && is_manifestly_nonneg_expr(body))
+            || (output == TopKOutputKind::Index && lo.as_const().is_some_and(|c| c >= 0))
+        {
+            self.non_neg_atoms.insert(id);
+        }
+        self.topk_reps.push(TopKRep {
+            output,
+            largest,
+            tie_break: eff_tie,
+            bound_id,
+            lo: lo.clone(),
+            hi: hi.clone(),
+            rank: rank.clone(),
             body: body.clone(),
             atom_id: id,
         });

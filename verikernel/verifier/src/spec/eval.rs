@@ -73,9 +73,17 @@ struct RawTensor {
 
 struct EvalOutputs {
     tensors: BTreeMap<String, EvalTensor>,
+    all_env: BTreeMap<String, Vec<f64>>,
     quantized_raw: BTreeMap<String, RawTensor>,
     param_dtypes: BTreeMap<String, SpecDType>,
     param_storage_elems: BTreeMap<String, usize>,
+}
+
+/// Complete stage evaluation result used by differential fusion equivalence checking.
+pub(crate) struct EvalStageResult {
+    pub outputs: BTreeMap<String, Vec<f64>>,
+    pub all_tensors: BTreeMap<String, Vec<f64>>,
+    pub encoded: BTreeMap<String, Vec<u8>>,
 }
 
 fn resolve_dim(expr: &str, dims: &BTreeMap<String, usize>) -> Result<usize, EvalError> {
@@ -692,7 +700,12 @@ fn eval_softmax_row(
     Ok(m + l.ln())
 }
 
-fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalOutputs, EvalError> {
+fn eval_op_spec_internal(
+    spec: &OpSpec,
+    inputs: &ConcreteInputs,
+    f64_overrides: Option<&BTreeMap<String, Vec<f64>>>,
+    capture_all_env: bool,
+) -> Result<EvalOutputs, EvalError> {
     spec.validate()
         .map_err(|e| EvalError { message: e.message })?;
 
@@ -724,13 +737,54 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 param_dtypes.insert(name.clone(), *dtype);
                 param_storage_elems.insert(name.clone(), elems);
                 if matches!(access, BufferAccess::In | BufferAccess::InOut) {
-                    let bytes = inputs.raw_buffers.get(name).ok_or_else(|| EvalError {
-                        message: format!("missing input buffer `{name}`"),
-                    })?;
-                    if let Some(inv) = spec.effective_elem_invariant(name) {
-                        validate_buffer_elem_invariant(name, bytes, *dtype, elems, inv)?;
+                    let mut val_dims = dims_vec.clone();
+                    if *dtype == SpecDType::E2m1x2
+                        && let Some(last) = val_dims.last_mut()
+                    {
+                        *last *= 2;
                     }
-                    let data = decode_buffer_f64(bytes, *dtype, elems)?;
+                    let logical_elems: usize =
+                        val_dims.iter().copied().try_fold(1usize, |acc, d| {
+                            acc.checked_mul(d).ok_or_else(|| EvalError {
+                                message: format!("buffer `{name}` logical element count overflow"),
+                            })
+                        })?;
+                    let data = if let Some(override_vals) = f64_overrides.and_then(|m| m.get(name))
+                    {
+                        if override_vals.len() != logical_elems {
+                            return Err(EvalError {
+                                message: format!(
+                                    "f64 override for buffer `{name}` has length {}, expected {logical_elems}",
+                                    override_vals.len()
+                                ),
+                            });
+                        }
+                        if let Some(bytes) = inputs.raw_buffers.get(name) {
+                            raw_env.insert(
+                                name.clone(),
+                                RawTensor {
+                                    dtype: *dtype,
+                                    bytes: bytes.clone(),
+                                },
+                            );
+                        }
+                        override_vals.clone()
+                    } else {
+                        let bytes = inputs.raw_buffers.get(name).ok_or_else(|| EvalError {
+                            message: format!("missing input buffer `{name}`"),
+                        })?;
+                        if let Some(inv) = spec.effective_elem_invariant(name) {
+                            validate_buffer_elem_invariant(name, bytes, *dtype, elems, inv)?;
+                        }
+                        raw_env.insert(
+                            name.clone(),
+                            RawTensor {
+                                dtype: *dtype,
+                                bytes: bytes.clone(),
+                            },
+                        );
+                        decode_buffer_f64(bytes, *dtype, elems)?
+                    };
                     if let Some(range) = value_range
                         && let Some((idx, &v)) = data
                             .iter()
@@ -744,20 +798,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                             ),
                         });
                     }
-                    let mut val_dims = dims_vec.clone();
-                    if *dtype == SpecDType::E2m1x2
-                        && let Some(last) = val_dims.last_mut()
-                    {
-                        *last *= 2;
-                    }
                     let mag = abs_vec(&data);
-                    raw_env.insert(
-                        name.clone(),
-                        RawTensor {
-                            dtype: *dtype,
-                            bytes: bytes.clone(),
-                        },
-                    );
                     env.insert(name.clone(), EvalTensor::standard(val_dims, data, mag));
                 }
             }
@@ -2916,11 +2957,57 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
         }
     }
 
+    let all_env = if capture_all_env {
+        env.into_iter().map(|(k, v)| (k, v.data)).collect()
+    } else {
+        BTreeMap::new()
+    };
+
     Ok(EvalOutputs {
         tensors,
+        all_env,
         quantized_raw,
         param_dtypes,
         param_storage_elems,
+    })
+}
+
+fn encode_eval_outputs(out: &EvalOutputs) -> Result<BTreeMap<String, Vec<u8>>, EvalError> {
+    let mut encoded = BTreeMap::new();
+    for (name, tensor) in &out.tensors {
+        let dtype = *out.param_dtypes.get(name).ok_or_else(|| EvalError {
+            message: format!("missing dtype for output buffer `{name}`"),
+        })?;
+        let storage_elems = *out.param_storage_elems.get(name).ok_or_else(|| EvalError {
+            message: format!("missing storage element count for output buffer `{name}`"),
+        })?;
+        if let Some(raw) = out.quantized_raw.get(name)
+            && raw.dtype == dtype
+            && raw.bytes.len() == storage_elems * (dtype.elem_bytes() as usize)
+        {
+            encoded.insert(name.clone(), raw.bytes.clone());
+        } else {
+            let bytes = encode_buffer_f64(name, &tensor.data, dtype, storage_elems)?;
+            encoded.insert(name.clone(), bytes);
+        }
+    }
+    Ok(encoded)
+}
+
+/// Evaluates one component stage with optional exact `f64` input overrides, returning output
+/// tensors, all named intermediate tensors, and encoded output bytes.
+pub(crate) fn eval_op_spec_stage(
+    spec: &OpSpec,
+    inputs: &ConcreteInputs,
+    f64_overrides: &BTreeMap<String, Vec<f64>>,
+) -> Result<EvalStageResult, EvalError> {
+    let out = eval_op_spec_internal(spec, inputs, Some(f64_overrides), true)?;
+    let encoded = encode_eval_outputs(&out)?;
+    let outputs = out.tensors.into_iter().map(|(k, v)| (k, v.data)).collect();
+    Ok(EvalStageResult {
+        outputs,
+        all_tensors: out.all_env,
+        encoded,
     })
 }
 
@@ -2929,7 +3016,7 @@ pub fn eval_op_spec(
     spec: &OpSpec,
     inputs: &ConcreteInputs,
 ) -> Result<BTreeMap<String, Vec<f64>>, EvalError> {
-    let out = eval_op_spec_internal(spec, inputs)?;
+    let out = eval_op_spec_internal(spec, inputs, None, false)?;
     Ok(out.tensors.into_iter().map(|(k, v)| (k, v.data)).collect())
 }
 
@@ -2939,7 +3026,7 @@ pub fn eval_op_spec_with_magnitude(
     spec: &OpSpec,
     inputs: &ConcreteInputs,
 ) -> Result<BTreeMap<String, EvalOutputWithMagnitude>, EvalError> {
-    let out = eval_op_spec_internal(spec, inputs)?;
+    let out = eval_op_spec_internal(spec, inputs, None, false)?;
     Ok(out
         .tensors
         .into_iter()
@@ -2962,24 +3049,6 @@ pub fn eval_op_spec_encoded(
     spec: &OpSpec,
     inputs: &ConcreteInputs,
 ) -> Result<BTreeMap<String, Vec<u8>>, EvalError> {
-    let out = eval_op_spec_internal(spec, inputs)?;
-    let mut encoded = BTreeMap::new();
-    for (name, tensor) in &out.tensors {
-        let dtype = *out.param_dtypes.get(name).ok_or_else(|| EvalError {
-            message: format!("missing dtype for output buffer `{name}`"),
-        })?;
-        let storage_elems = *out.param_storage_elems.get(name).ok_or_else(|| EvalError {
-            message: format!("missing storage element count for output buffer `{name}`"),
-        })?;
-        if let Some(raw) = out.quantized_raw.get(name)
-            && raw.dtype == dtype
-            && raw.bytes.len() == storage_elems * (dtype.elem_bytes() as usize)
-        {
-            encoded.insert(name.clone(), raw.bytes.clone());
-        } else {
-            let bytes = encode_buffer_f64(name, &tensor.data, dtype, storage_elems)?;
-            encoded.insert(name.clone(), bytes);
-        }
-    }
-    Ok(encoded)
+    let out = eval_op_spec_internal(spec, inputs, None, false)?;
+    encode_eval_outputs(&out)
 }

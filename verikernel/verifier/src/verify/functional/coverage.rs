@@ -2,8 +2,12 @@
 //! `Z3 ∧ CVC5`) for 1D/2D/N-D dense global-store, multi-warp MMA tile-store, TMA-store
 //! (ranks `1..=5`). Scatter uses a separate logical source-domain inverse in `scatter`.
 
-use super::expr::{IdxAtom, IdxExpr};
+use super::expr::{IdxAtom, IdxExpr, IdxGuard, RecordedStore};
+use super::scatter::{integer_load_bounds, inverse, store_match, unchanged};
+use super::smt_equiv::LiaEmitter;
+use super::spec_lower::SpecLowerCtx;
 use crate::ptx::VarTable;
+use crate::ptx::VarUniformity;
 use crate::ptx::lower::{GlobalSiteMeta, LoweredKernel, TmaSiteMeta};
 use crate::ptx::sym::expr_as_const;
 use crate::smt::{
@@ -24,6 +28,7 @@ pub(super) fn verify_dense_output_coverage_qf_lia(
     bc: &BufferContract,
     nd_dims: Option<&[LinearExpr]>,
     store_sites: &[(u32, &GlobalSiteMeta)],
+    paged_mma: bool,
     lowered: &LoweredKernel,
     launch: &LaunchBinding,
     mode: SolverMode,
@@ -60,9 +65,12 @@ pub(super) fn verify_dense_output_coverage_qf_lia(
     let rank = dims.len();
     let cov_names: Vec<String> = (0..rank).map(|d| format!("cov_{d}")).collect();
 
-    let Some(binding_stmts) =
+    let binding_stmts = if paged_mma {
+        paged_mma_inverse(&cov_names, vars, launch)
+    } else {
         build_constructive_inverse_nd(store_sites, &dims, &cov_names, vars, launch)
-    else {
+    };
+    let Some(binding_stmts) = binding_stmts else {
         inconclusives.push(FailureDiagnostic {
             domain: Domain::Functional,
             code: "UninvertibleOutputCoverage".to_string(),
@@ -822,6 +830,33 @@ fn try_invert_div_mod_pair(
         return true;
     }
     false
+}
+
+/// Invert the eight active MMA rows and four 64-channel warp slices. For
+/// LSE, choose warp zero and the first lane of each row. The ordinary
+/// coverage query still checks launch bounds, guards and actual store sites.
+fn paged_mma_inverse(cov: &[String], vars: &VarTable, launch: &LaunchBinding) -> Option<String> {
+    let (token, head, d) = match cov {
+        [token, head, _] => (token, head, "0"),
+        [token, head, _, d] => (token, head, d.as_str()),
+        _ => return None,
+    };
+    let mut out = String::new();
+    let mut bound = BTreeSet::new();
+    for (name, value) in [
+        ("ctaid.x", format!("(div {head} 8)")),
+        ("ctaid.y", token.clone()),
+        ("warpid", format!("(div {d} 64)")),
+        ("lane_group", format!("(mod {head} 8)")),
+        ("lane_bit1", format!("(mod (div {d} 4) 2)")),
+        ("lane_bit0", format!("(mod (div {d} 2) 2)")),
+    ] {
+        let id = vars.id_of(name)?;
+        bound.insert(id);
+        let _ = writeln!(out, "(assert (= v_{id} {value}))");
+    }
+    emit_lane_and_unused_bindings(&mut out, &bound, vars, launch)?;
+    Some(out)
 }
 
 /// Algebraically constructs quantifier-free `QF_LIA` witness bindings from `cov_0..cov_{rank-1}`
@@ -1614,4 +1649,58 @@ fn build_mma_multi_site_inverse(
     bind_const_eq_coord_guards(&s0.guards, &mut out, &mut bound_vars, vars);
     emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
     Some(out)
+}
+
+/// Unlike dense tile inverses, a ranked store can be guarded by a data-dependent
+/// sentinel and an output loop. Reuse the complete execution-path proof for
+/// scatter writes with the physical output coordinate as the logical source.
+/// The inverse is a total candidate: reachability, step congruence and address
+/// equality all appear *inside* the disjunction, never as preconditions.
+pub(super) fn ranked_coverage(
+    out: &str,
+    stores: &[RecordedStore],
+    ctx: &mut SpecLowerCtx<'_>,
+    lowered: &LoweredKernel,
+    mode: SolverMode,
+    timeout_ms: u64,
+) -> Result<SmtResult, String> {
+    let dims = ctx
+        .inferred_shape(out)
+        .ok_or("missing output shape")?
+        .dims
+        .iter()
+        .map(|dim| ctx.lower_shape_dim_expr(dim))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut vars = lowered.var_table.clone();
+    let target: Vec<_> = dims
+        .iter()
+        .map(|_| IdxExpr::var(vars.fresh("output_coord", VarUniformity::Grid, None, None, None)))
+        .collect();
+    let mut em = LiaEmitter::new(&vars);
+    let mut bounds = Vec::new();
+    for (cv, d) in target.iter().zip(dims) {
+        bounds.push(IdxGuard::new(cv.clone(), CmpOp::Ge, IdxExpr::zero()));
+        bounds.push(IdxGuard::new(cv.clone(), CmpOp::Lt, d));
+    }
+    let domain = em.fmt_guard_conj(&bounds)?;
+    let mut covered = vec!["false".to_string()];
+    if super::is_inout_buf(out, ctx.spec) {
+        let value = ctx.lower_output(out, &target)?;
+        covered.push(unchanged(&value, out, &target, &mut em)?);
+    }
+    for st in stores {
+        if st.width_elems != 1 || st.dst_coords.len() != target.len() {
+            return Err("unsupported ranked store width or rank".into());
+        }
+        let source: Vec<_> = st.dst_coords.iter().map(IdxExpr::from_linear).collect();
+        let (bindings, bounds) = inverse(&source, &target, st, lowered)?;
+        covered.push(store_match(
+            st, &source, &target, &bounds, &bindings, &mut em,
+        )?);
+    }
+    let preamble = em.build_preamble(&[], &integer_load_bounds(&em, ctx.spec));
+    let missing = format!("(assert (and {domain} (not (or {}))))\n", covered.join(" "));
+    Ok(check_checked_smt2_with_witness(
+        &preamble, &missing, &vars, mode, timeout_ms,
+    ))
 }

@@ -30,6 +30,21 @@ An `OpSpec` JSON document (`verikernel/verifier/src/spec/mod.rs`) defines the ma
   - `attention`: 2D/3D/4D scaled dot-product / GQA / paged attention (`out`, optional `out_lse`, `q`, `k`, `v`, `scale`, `causal`, optional `swa_window`, `score_softcap`, `page_table`, `kv_lens`, `score_bias`, `sinks`, `varlen_cu_seqlens`).
   - `causal_conv1d`: Stateful 1D causal convolution (`out`, `state_inout`, `input`, `weight`, `slot_ids`, `positions`, `window`, `scale`, `null_slot_id`).
 
+## Mathematical `OpSpec` Fusion (`verikernel::spec::fuse_op_specs` & `verikernel fuse-spec`)
+
+Multi-stage fused operator contracts are derived mechanically from trusted component `OpSpec`s rather than hand-authored by an untrusted optimizer:
+
+- **Layer 1 — Pure `OpSpec` Mathematical Composition (`verikernel/verifier/src/spec/fuse.rs`)**:
+  - `fuse_op_specs(&SpecFusionRequest) -> Result<SpecFusionResult, FusionError>` composes an ordered sequence of validated component `OpSpec` stages bound by logical parameter names and explicit `live_outputs`, collecting all structural, dimensional, aliasing, and precondition errors in one pass.
+  - **Dimension Unification**: Union-Find unifies symbolic dimensions across shared logical buffers, bound dim scalars, and optional `dim_aliases`, intersecting `DimBound`s (`max(min)`, `min(max)`, `lcm(multiple_of)`, exact `eq`) and rewriting all `ShapeDimExpr` strings in buffer shapes, `Reshape`, `Slice`, and `TopK`.
+  - **Mathematical Cast-Elision Semantics (`CastElisionPolicy::Mathematical`)**: For `ExactAlgebraic` producer stages ending in a trailing storage-epilogue cast (`CastBf16` / `CastF16` / `CastF32` matching the producer output buffer's storage dtype), internal downstream consumers wire directly to the pre-cast mathematical SSA value while externally live outputs retain their root `Cast*` at `depth == 0` (keeping `discontinuous_spec == false` for quantitative `ErrorTolerance` certification). Dead intermediate casts are pruned by reverse reachability from `live_outputs`; explicit `Quantize`/`Dequant` primitives and `ExactBitwise` stages are never silently stripped (`CastElisionPolicy::Preserve` retains all casts verbatim).
+  - **Preconditions, `InOut` & Tolerances**: External inputs intersect `value_range`, OR-combine `null_slot_protected`, and combine `elem_invariant` (failing closed if a consumer demands `elem_invariant` on a computed intermediate). Repeated `in_out` updates SSA-rename intermediate writes and bind only the final write to the external buffer name; dead `in_out` buffers demote cleanly to `in` (except `CausalConv1d.state_inout`, which must remain live). Each surviving float/quant output inherits its producing stage's `effective_tolerance` (or an explicit `output_tolerances` override), never silently loosening bounds.
+  - **Differential Equivalence Oracle**: `check_fusion_eval_equivalence` verifies exact `f64` agreement between sequential stage evaluation and `eval_op_spec(&fused_spec)` on concrete inputs.
+- **Layer 2 — `StepGraph` / `FusePattern` Integration (`verikernel/cli/src/fusion.rs`)**:
+  - `verikernel fuse-spec` supports both standalone Layer 1 manifests (`--request`) and verified `makos` `StepGraph` subgraphs (`--graph`, `--program`, `--ops`, `--specs`, `--fused-op`, `--out-spec`, `--out-plan`).
+  - Validates every component `OpSpec` against its `StepGraph` `OpDecl` signature and call-site `VarDecl` bounds, computes whole-program buffer liveness via `makos_step::ScheduleAnalysis` (eliminating only dead `BufferKind::Workspace` buffers while preserving `Io`, `Carry`, `State`, exported, and downstream-read buffers), checks topological/liveness parity across all matched occurrences when `all_occurrences == true`, and emits a tamper-evident `FusionPlan` carrying canonical SHA-256 digests of the derived fused `OpSpec` and every component `OpSpec`.
+  - `verikernel compile --fusion-plan <plan.json> --out-fuse-pattern <fp.json> --out-recipe <recipe.json>` verifies the canonical `OpSpec` SHA-256 against `FusionPlan` before Dual-SMT verification and 0-spill `.cubin` compilation, then atomically emits an ABI-aligned `makos_opt::FusePatternSpec` / `OptRecipe` ready for `makos_opt::compile_recipe`.
+
 ## Optimizer-Owned Launch Binding (`LaunchBinding`)
 
 A `LaunchBinding` JSON document binds a `.ptx` implementation to an `OpSpec`:

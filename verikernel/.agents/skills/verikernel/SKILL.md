@@ -10,7 +10,7 @@ Use this workflow whenever authoring, optimizing, or verifying a Hopper (`sm_90`
 ## Golden Rules
 
 1. **PTX is the sole ground truth**: Never assume a kernel emitted by `verikernel-dsl` or an Agent is correct until `verikernel verify` exits `0` (`PASS`) under dual-SMT (`--solver dual`) across all 5 domains (`contract,memory,sync,functional,numerics`).
-2. **Never edit `OpSpec` to make a buggy PTX pass**: `OpSpec` is the immutable mathematical specification. Fix the PTX (or `LaunchBinding` when tuning grid/block/SMEM/PDL/cluster parameters).
+2. **Never edit `OpSpec` to make a buggy PTX pass**: `OpSpec` is the immutable mathematical specification. Fix the PTX (or `LaunchBinding` when tuning grid/block/SMEM/PDL/cluster parameters). When fusing multiple ops, derive the fused `OpSpec` and `FusionPlan` mechanically with `verikernel fuse-spec` instead of hand-writing a fused spec, then pass `--fusion-plan` to `verikernel compile` so the canonical `OpSpec` SHA-256 and `FusePatternSpec` ABI are locked end-to-end.
 3. **Never skip `verikernel compile`**: `verikernel compile` unconditionally enforces full 5-domain dual-SMT verification, derives target SM solely from `launch.target_sm`, enforces zero `ptxas` register spills/stack frame across every entry and helper function, verifies static SMEM <= `launch.static_smem_bytes`, and stages `.cubin` + `OpCandidate` atomically so existing files are never modified on failure.
 4. **Stay inside the canonical Hopper (`sm_90`/`sm_90a`) & Blackwell (`sm_120`/`sm_120a`) subset**: Use `verikernel-dsl` primitives (`KernelBuilder`, `ExternSmemArena`, `SmemSlice`, `TensorMapHandle`, `SwizzledTile`, `Mbarrier`, `MmaAcc`, `MmaLaneCoords` in `verikernel/dsl/src/` and `verikernel/dsl/PUBLIC_API.rs`) or emit canonical PTX 8.7. Never emit `sm_100a`-only instructions (`tcgen05` / 2-CTA MMA), never emit raw PTX `%warpid`/`%nwarpid` (volatile physical SM warp slot — always compute logical CTA warp from `%tid`, e.g., `%tid.x >> 5`), always materialize `.param` `CUtensorMap` descriptors with `cvta.param.u64`, always pair Hopper `wgmma` SMEM descriptors with `Xor32B`/`Xor64B`/`Xor128B` swizzled TMA tiles (never flat `>= 32B` `NoSwizzle`), and for Hopper `sm_90a` NVSwitch collectives always use typed `.v4.bf16x2`/`.v4.f32` `multimem.st` (never untyped `.v4.b32`), place `fence.proxy.alias` in CTA-uniform context after `bar.sync 0`, and use modular wraparound-safe `spin_acquire_u32_at_least` (`sub.u32` + `setp.lt.s32 < 0`).
 
@@ -45,7 +45,7 @@ Inspect exit code and output (all diagnostic `code` values are `PascalCase`, and
 - **`functional`**: Fix wrong index stride, dropped/corrupted lanes in warp reductions, missing `ClusterSlotMap` cross-CTA partial merge, mismatched `ldmatrix`/`stmatrix`/`mma`/`wgmma` fragment coordinates or GMMA swizzle/transpose modes, incomplete output tile coverage, `<= 2` `f32`-ULP literal precision drift (`SpecBasis`), or invalid online-softmax `m`/`l`/`o` recurrence.
 - **`numerics`**: Declare tight `value_range` preconditions on `OpSpec` inputs for `require_finite` (`NonFiniteOutputStore`) and quantitative `ErrorTolerance` (`abs_tol`/`rel_tol` with `scale: "exact"` or `"magnitude"` for cancellation-heavy GEMM/reductions — noting Hopper FP8 `wgmma` `QGMMA` uses an FP22 `1+8+13` RZ accumulator with `u_out = 2^-13` and `C`/output FTZ, whereas Hopper warp-level FP8 `mma.sync` lowers to `2xHMMA+FADD.RN`); ensure `functional` runs whenever `ErrorTolerance` is set (`ToleranceRequiresFunctionalDomain` / `ToleranceUnverifiedDueToFunctional`); avoid float-predicate divergent control flow (`inexact_control` taint via `setp` + `@%p bra` / `selp` on approximate floats); guard denominators and logs (`div.rn`, `rsqrt`, `lg2`) strictly positive; widen accumulators to `min_acc_dtype`; avoid `max.NaN` and low-precision float atomics; and ensure shared-memory inputs come from Verus-verified regions (`verified_smem_regions`).
 
-### 4. Compile Verified `.cubin` + `makos` `OpCandidate`
+### 4. Compile Verified `.cubin` + `makos` `OpCandidate` / `FusePatternSpec`
 Once `verify` returns `PASS`, emit the `.cubin` and `makos_opt::OpCandidate` atomically in one fail-closed command (`target_sm` comes solely from `launch.json`, and `module_name` defaults to `<entry>_<sha8>`):
 
 ```bash
@@ -56,6 +56,31 @@ Once `verify` returns `PASS`, emit the `.cubin` and `makos_opt::OpCandidate` ato
   --out-cubin path/to/kernel.cubin \
   --out-candidate path/to/candidate.json \
   --op target_makos_op_name \
+  --json
+```
+
+For multi-op fusion over a verified `makos` `StepGraph`:
+```bash
+# 1. Mechanically derive fused OpSpec + tamper-evident FusionPlan (auto-liveness + dim unification)
+./script/verify exec cargo run --offline --locked -p verikernel-cli -- fuse-spec \
+  --graph path/to/step_graph.json \
+  --program forward \
+  --ops op_a,op_b \
+  --specs path/to/specs_dir \
+  --fused-op fused_ab \
+  --out-spec path/to/fused_spec.json \
+  --out-plan path/to/fusion_plan.json \
+  --json
+
+# 2. Verify fused PTX under Dual-SMT and emit .cubin + .vkcert.json + FusePatternSpec / OptRecipe
+./script/verify exec cargo run --offline --locked -p verikernel-cli -- compile \
+  --ptx path/to/fused.ptx \
+  --spec path/to/fused_spec.json \
+  --launch path/to/fused_launch.json \
+  --fusion-plan path/to/fusion_plan.json \
+  --out-cubin path/to/fused.cubin \
+  --out-fuse-pattern path/to/fuse_pattern.json \
+  --out-recipe path/to/recipe.json \
   --json
 ```
 

@@ -11,7 +11,7 @@ verikernel-core   (Zero-TCB Verus dual-SMT IR, certified VC generator & proofs; 
    verikernel     (Pure-CPU PTX parser, ABI resolver, OpSpec, simulator, dual-SMT verifier)
        ▲
        │
- verikernel-cli   (Thin 2-subcommand CLI + sole makos OpCandidate adapter)
+ verikernel-cli   (Thin 3-subcommand CLI + sole makos OpCandidate / FusePatternSpec adapter)
        │
        ├──► makos-step
        └──► makos-opt

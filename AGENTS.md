@@ -17,7 +17,7 @@ This file is the authoritative engineering specification for all human developer
 │   ├── core/             # verikernel-core — Zero-TCB Verus-verified Canonical-PTX IR & certified VC generator
 │   ├── verifier/         # verikernel      — Pure-CPU PTX parser, OpSpec, silicon-calibrated simulator & dual-SMT verifier
 │   ├── dsl/              # verikernel-dsl  — Strictly isolated zero-dependency pure-std sm_120a PTX authoring eDSL + `PUBLIC_API.rs`
-│   └── cli/              # verikernel-cli  — Thin 2-subcommand CLI (`verify` / `compile`) & sole `makos` `OpCandidate` adapter
+│   └── cli/              # verikernel-cli  — Thin 3-subcommand CLI (`verify` / `compile` / `fuse-spec`) & sole `makos` adapter
 ├── makos/                # Model-agnostic shared inference runtime core
 │   ├── pool/             # makos-pool     — Pure CPU byte-level state pool & VeriCache bridge
 │   ├── step/             # makos-step     — Pure CPU typed-ID StepGraph IR, static verifier, schedule & workspace planner (zero IO/TOML)

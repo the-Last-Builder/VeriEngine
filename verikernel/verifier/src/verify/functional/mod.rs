@@ -24,6 +24,7 @@ mod rat_poly;
 mod scatter;
 pub(crate) mod smt_equiv;
 pub(crate) mod spec_lower;
+mod topk;
 
 use super::{Domain, FailureDiagnostic, collect_core_accessed_buffers};
 use crate::ptx::VarTable;
@@ -72,6 +73,8 @@ pub struct FunctionalOutcome {
     pub inconclusives: Vec<FailureDiagnostic>,
     pub extra_smt_checks: usize,
     pub verified_outputs: BTreeMap<String, VerifiedOutputEquiv>,
+    /// Final row butterfly with a proved unmasked score in every K/V iteration.
+    pub(super) nonempty_tile_max: Option<u32>,
 }
 
 /// Verifies `OpSpec.math` functionally against the lowered PTX entry.
@@ -85,6 +88,7 @@ pub fn check_functional(
     let mut failures = Vec::new();
     let mut inconclusives = Vec::new();
     let mut extra_smt_checks = 0usize;
+    let mut nonempty_tile_max = None;
 
     let (read_ids, written_ids) =
         collect_core_accessed_buffers(&lowered.core_prog, &lowered.launch_contract);
@@ -142,11 +146,18 @@ pub fn check_functional(
         })
         .collect();
 
+    let has_topk = spec
+        .math
+        .iter()
+        .any(|n| matches!(n, TensorNode::TopK { .. }));
     // 1. Check every referenced `OpSpec.math` input buffer is actually loaded in PTX.
     for node in &spec.math {
         let refs: Vec<String> = node
             .read_input_names()
             .into_iter()
+            // A self edge of Where may be implemented by *omitting* a write. The
+            // conditional coverage proof below checks precisely these coordinates.
+            .filter(|name| !has_topk || !matches!(node, TensorNode::Pointwise {out,func:PointwiseOp::Where,..} if out == *name))
             .map(str::to_string)
             .collect();
         check_inputs_read(&refs, &input_param_names, &read_names, &mut failures);
@@ -165,7 +176,7 @@ pub fn check_functional(
 
     // 2. Lift PTX CFG dataflow over the shared `SiteLoweringTable`.
     let cfg = &lowered.cfg;
-    let mut ctx = LiftCtx::new(lowered, spec);
+    let mut ctx = LiftCtx::new(lowered, spec, mode, timeout_ms, &mut extra_smt_checks);
     let mut state = LiftState::default();
     lift_cfg_region(cfg, &mut state, &mut ctx);
     if ctx.budget_exhausted {
@@ -181,6 +192,7 @@ pub fn check_functional(
             inconclusives,
             extra_smt_checks,
             verified_outputs,
+            nonempty_tile_max,
         };
     }
 
@@ -190,9 +202,11 @@ pub fn check_functional(
         if let TensorNode::Attention { out, out_lse, .. } = node {
             extra_smt_checks += 1;
             let ok = verify_attention_lifted_qf_ufnra(
-                cfg,
-                lowered,
+                &ctx,
+                launch,
                 node,
+                &mut extra_smt_checks,
+                &mut nonempty_tile_max,
                 mode,
                 timeout_ms,
                 &mut failures,
@@ -231,6 +245,7 @@ pub fn check_functional(
                 inconclusives,
                 extra_smt_checks,
                 verified_outputs,
+                nonempty_tile_max,
             };
         }
     };
@@ -239,6 +254,7 @@ pub fn check_functional(
     let vars = &lowered.var_table;
     let mut lia_cache = smt_equiv::LiaEquivCache::default();
 
+    let mut ranked_outputs = BTreeSet::new();
     for out_name in &output_param_names {
         let Some((node, _port)) = spec_ctx.producer_of(out_name) else {
             continue;
@@ -337,6 +353,30 @@ pub fn check_functional(
                 }
             };
 
+            let expected = if has_topk
+                && let TensorExpr::Ite {
+                    cond,
+                    then_val,
+                    else_val,
+                } = &expected
+                && let [test] = cond.as_slice()
+                && let Some(truth) = st.store_guards.iter().find_map(|g| {
+                    let active = expr::idx_guard_from_linear_cmp_expanded(
+                        g,
+                        vars,
+                        &lowered.buffer_names,
+                        &buf_ranks,
+                    );
+                    expr::idx_guard_implies_other(&active, test)
+                }) {
+                if truth {
+                    *then_val.clone()
+                } else {
+                    *else_val.clone()
+                }
+            } else {
+                expected
+            };
             let (actual_cmp, expected_cmp) = match st.op {
                 StoreOp::Write => (st.val.clone(), expected),
                 StoreOp::AtomicAdd => {
@@ -437,6 +477,54 @@ pub fn check_functional(
                 &mut inconclusives,
             );
         }
+        if has_topk
+            && all_stores_proved
+            && !matches!(
+                node,
+                TensorNode::Scatter { .. } | TensorNode::CausalConv1d { .. }
+            )
+            && store_list.iter().all(|st| st.op == StoreOp::Write)
+        {
+            ranked_outputs.insert(out_name);
+            extra_smt_checks += 1;
+            let diag = |code: &str, reason: String, witness| FailureDiagnostic {
+                domain: Domain::Functional,
+                code: code.into(),
+                line: store_list[0].line,
+                message: format!("coverage of `{out_name}`: {reason}"),
+                witness,
+            };
+            match coverage::ranked_coverage(
+                out_name,
+                store_list,
+                &mut spec_ctx,
+                lowered,
+                mode,
+                timeout_ms,
+            ) {
+                Ok(SmtResult::Proved) => {}
+                Ok(SmtResult::Refuted { solver, witness }) => {
+                    all_stores_proved = false;
+                    failures.push(diag(
+                        "IncompleteOutputCoverage",
+                        format!("missing required write (counterexample from {solver})"),
+                        witness,
+                    ));
+                }
+                Ok(SmtResult::Disagreement { z3, cvc5 }) => {
+                    all_stores_proved = false;
+                    inconclusives.push(diag(
+                        "SolverDisagreement",
+                        format!("z3={z3}, cvc5={cvc5}"),
+                        BTreeMap::new(),
+                    ));
+                }
+                Ok(SmtResult::Unknown { reason }) | Err(reason) => {
+                    all_stores_proved = false;
+                    inconclusives.push(diag("OutputCoverageInconclusive", reason, BTreeMap::new()));
+                }
+            }
+        }
         if let Some(entry) = verified_outputs.get_mut(out_name) {
             entry.value_proved = all_stores_proved;
             entry.magnitude_non_inflated = all_stores_proved && all_mag_non_inflated;
@@ -446,10 +534,12 @@ pub fn check_functional(
     // 5. Quantifier-free constructive inverse output coverage (`QF_LIA` in `Z3 ∧ CVC5`) for dense `Out` buffers.
     let global_clean = failures.is_empty() && inconclusives.is_empty();
     for out_name in &dense_out_buffers {
-        if matches!(
-            spec_ctx.producer_of(out_name),
-            Some((TensorNode::Scatter { .. }, _))
-        ) {
+        if ranked_outputs.contains(out_name)
+            || matches!(
+                spec_ctx.producer_of(out_name),
+                Some((TensorNode::Scatter { .. }, _))
+            )
+        {
             continue;
         }
         if !global_clean {
@@ -500,6 +590,7 @@ pub fn check_functional(
                 bc,
                 nd_dims.as_deref(),
                 &store_sites,
+                nonempty_tile_max.is_some() && verified_attention_outs.contains(out_name),
                 lowered,
                 launch,
                 mode,
@@ -547,6 +638,7 @@ pub fn check_functional(
         inconclusives,
         extra_smt_checks,
         verified_outputs,
+        nonempty_tile_max,
     }
 }
 
@@ -696,6 +788,14 @@ fn collect_expr_vars(e: &TensorExpr, out: &mut BTreeSet<u32>) {
         TensorExpr::Reduce { lo, hi, body, .. } => {
             lo.collect_vars(out);
             hi.collect_vars(out);
+            collect_expr_vars(body, out);
+        }
+        TensorExpr::TopK {
+            lo, hi, rank, body, ..
+        } => {
+            lo.collect_vars(out);
+            hi.collect_vars(out);
+            rank.collect_vars(out);
             collect_expr_vars(body, out);
         }
         TensorExpr::DequantElem {
@@ -1201,6 +1301,7 @@ impl MagDualBridge {
             }
             TensorExpr::ScalarParam(_)
             | TensorExpr::Load { .. }
+            | TensorExpr::TopK { .. }
             | TensorExpr::QuantizeCode { .. }
             | TensorExpr::QuantizeScale { .. }
             | TensorExpr::Opaque(_) => self.intern_atom(expr.clone()),

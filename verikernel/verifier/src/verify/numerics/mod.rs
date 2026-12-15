@@ -58,6 +58,26 @@ pub fn check_numerics(
     functional_ran: bool,
     verified_outputs: &BTreeMap<String, VerifiedOutputEquiv>,
 ) -> NumericsOutcome {
+    check_numerics_with_tile_max(
+        lowered,
+        spec,
+        launch,
+        verified_smem_regions,
+        functional_ran,
+        verified_outputs,
+        None,
+    )
+}
+
+pub(super) fn check_numerics_with_tile_max(
+    lowered: &LoweredKernel,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+    verified_smem_regions: &BTreeSet<u32>,
+    functional_ran: bool,
+    verified_outputs: &BTreeMap<String, VerifiedOutputEquiv>,
+    nonempty_tile_max: Option<u32>,
+) -> NumericsOutcome {
     let mut failures = Vec::new();
     let mut inconclusives = Vec::new();
     let cfg = &lowered.cfg;
@@ -68,7 +88,8 @@ pub fn check_numerics(
         };
     }
 
-    let ctx = TransferCtx::new(lowered, spec, launch, verified_smem_regions);
+    let mut ctx = TransferCtx::new(lowered, spec, launch, verified_smem_regions);
+    ctx.nonempty_tile_max = nonempty_tile_max;
 
     // Identify blocks inside any canonical non-spin loop (for 16-bit accumulator checks) and
     // top-level canonical natural loops (whose bodies are summarized by `loops::summarize_natural_loop`).

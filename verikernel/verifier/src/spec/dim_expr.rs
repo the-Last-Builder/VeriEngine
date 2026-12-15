@@ -435,6 +435,26 @@ impl ShapeDimExpr {
         }
     }
 
+    /// Rewrites symbolic dimension references according to `rename`.
+    pub(crate) fn remap_syms(&self, rename: &BTreeMap<String, String>) -> Self {
+        match self {
+            Self::Const(v) => Self::Const(*v),
+            Self::Sym(s) => Self::Sym(rename.get(s).cloned().unwrap_or_else(|| s.clone())),
+            Self::DivConst { sym, divisor } => Self::DivConst {
+                sym: rename.get(sym).cloned().unwrap_or_else(|| sym.clone()),
+                divisor: *divisor,
+            },
+            Self::CeilDiv(inner, divisor) => {
+                Self::CeilDiv(Box::new(inner.remap_syms(rename)), *divisor)
+            }
+            Self::Mul(lhs, rhs) => Self::Mul(
+                Box::new(lhs.remap_syms(rename)),
+                Box::new(rhs.remap_syms(rename)),
+            ),
+            Self::Add(terms) => Self::Add(terms.iter().map(|t| t.remap_syms(rename)).collect()),
+        }
+    }
+
     /// Simplifies this expression using constant `eq` and `multiple_of` facts from `dims`.
     pub(crate) fn simplify(&self, dims: &BTreeMap<String, DimBound>) -> Self {
         let raw = self.simplify_structural(dims);

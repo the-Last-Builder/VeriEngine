@@ -53,7 +53,7 @@ fn predicate(
 
 /// A missing Write is safe only on branches which read exactly the pre-update
 /// destination. Keep the conditions symbolic, including slice/concat boundaries.
-fn unchanged(
+pub(super) fn unchanged(
     val: &TensorExpr,
     base: &str,
     dst: &[IdxExpr],
@@ -82,6 +82,19 @@ fn unchanged(
     }
 }
 
+/// A single pre-tested comparison must describe *all* iterations. A
+/// compound predicate may give the lowerer only one necessary conjunct.
+pub(super) fn direct_loop_test(lowered: &LoweredKernel, header: usize) -> bool {
+    let block = &lowered.cfg.blocks[header];
+    matches!(
+        lowered.cfg.loop_shapes.get(&header),
+        Some(CanonicalLoopShape::PreTested { .. })
+    ) && matches!((&block.term, block.insts(&lowered.entry).last()),
+            (Terminator::CondBranch { guard, .. }, Some(test))
+            if matches!(test.operands.first(), Some(Operand::Reg(r)) if *r == guard.pred_reg)
+                && matches!(lowered.sites.setp_preds.get(&test.site_id), Some(PredVal::Cmp(_))))
+}
+
 fn loop_bounds(lowered: &LoweredKernel, header: usize) -> Result<(u32, i64, IdxGuard), String> {
     let vars = &lowered.var_table;
     let hdr = lowered
@@ -93,18 +106,7 @@ fn loop_bounds(lowered: &LoweredKernel, header: usize) -> Result<(u32, i64, IdxG
     let Some((init, step, iv)) = hdr.induction_vars.values().next() else {
         return Err("missing scatter loop induction variable".into());
     };
-    // `LoopHeaderMeta.cond` alone may be just a necessary conjunct of
-    // a compound continue predicate. Require a complete comparison.
-    let block = &lowered.cfg.blocks[header];
-    let direct_test = matches!((&block.term, block.insts(&lowered.entry).last()),
-            (Terminator::CondBranch { guard, .. }, Some(test))
-            if matches!(test.operands.first(), Some(Operand::Reg(r)) if *r == guard.pred_reg)
-                && matches!(lowered.sites.setp_preds.get(&test.site_id), Some(PredVal::Cmp(_))));
-    if !direct_test
-        || !matches!(
-            lowered.cfg.loop_shapes.get(&header),
-            Some(CanonicalLoopShape::PreTested { .. })
-        )
+    if !direct_loop_test(lowered, header)
         || !matches!(cond.op, CmpOp::Lt | CmpOp::Le)
         || IdxExpr::from_linear(&cond.lhs) != IdxExpr::var(*iv)
         || !IdxExpr::from_linear(init).is_zero()
@@ -121,7 +123,7 @@ fn loop_bounds(lowered: &LoweredKernel, header: usize) -> Result<(u32, i64, IdxG
 
 /// Choose a *total* candidate inverse for each store independently. Never assert
 /// `coordinate == source` as a premise: that would silently exclude strided holes.
-fn inverse(
+pub(super) fn inverse(
     source: &[IdxExpr],
     target: &[IdxExpr],
     st: &RecordedStore,
@@ -199,7 +201,12 @@ fn inverse(
                 && bindings.contains_key(v)
                 && stride > 0
             {
-                terms.push((stride, *v));
+                // In `iv + tid.x`, the radix is the IV *step*, not its
+                // coefficient. Bind the tile origin below, and tid to the remainder.
+                let radix = stride
+                    .checked_mul(steps.get(v).copied().unwrap_or(1))
+                    .ok_or("store stride overflow")?;
+                terms.push((radix, *v));
             }
         }
         terms.sort_unstable();
@@ -249,6 +256,16 @@ fn inverse(
     for p in execution.predicates.iter().flatten() {
         collect_pred_vars(p, &mut used);
     }
+    // The lowerer canonicalizes tid.x < 512 to warpgroup_id < 4 on a 1D CTA.
+    // Evaluate that guard on the same thread as the candidate output store.
+    if let Some(wg) = vars.id_of("warpgroup_id")
+        && used.contains(&wg)
+        && let Some(tid) = vars.id_of("tid.x")
+        && vars.var_bounds(tid) == Some((0, i64::from(lowered.launch_contract.block_threads) - 1))
+        && let Some(x) = bindings.get(&tid)
+    {
+        bindings.insert(wg, x.floor_div(128));
+    }
     for id in used {
         if !bindings.contains_key(&id)
             && vars
@@ -261,7 +278,7 @@ fn inverse(
     Ok((bindings, bounds))
 }
 
-fn store_match(
+pub(super) fn store_match(
     st: &RecordedStore,
     source: &[IdxExpr],
     target: &[IdxExpr],
@@ -297,7 +314,7 @@ fn store_match(
 
 // Expanded array reads have fresh SMT symbols. Carry the same immutable
 // input preconditions to these symbols, including unsigned index bounds.
-fn integer_load_bounds(em: &LiaEmitter<'_>, spec: &OpSpec) -> Vec<String> {
+pub(super) fn integer_load_bounds(em: &LiaEmitter<'_>, spec: &OpSpec) -> Vec<String> {
     let mut ranges = Vec::new();
     for (buf, sym) in em.integer_loads() {
         let Some(ParamSpec::Buffer {

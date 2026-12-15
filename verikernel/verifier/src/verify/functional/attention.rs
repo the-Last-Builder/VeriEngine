@@ -7,7 +7,7 @@ use super::expr::{
     expr_mul, expr_neg, expr_sub, expr_unary,
 };
 use super::lift::{
-    gmma_tma_atom_period, smem_tile_physically_aligned_to, tma_swizzle_physical_period,
+    LiftCtx, gmma_tma_atom_period, smem_tile_physically_aligned_to, tma_swizzle_physical_period,
 };
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::cfg::{CanonicalLoopShape, Cfg};
@@ -16,13 +16,16 @@ use crate::smt::{
     SmtResult, SolverMode, check_checked_smt2_with_witness, check_raw_smt2, emit_var_preamble,
     fmt_int, fmt_linear_cmp, fmt_linear_expr,
 };
-use crate::spec::TensorNode;
+use crate::spec::{LaunchBinding, TensorNode};
 use crate::verify::{Domain, FailureDiagnostic};
 use std::collections::{BTreeMap, BTreeSet};
 use verikernel_core::ir::{
     CmpOp, CoreInst, CoreStmt, LinearCmp, LinearExpr, LinearTerm, LoopKind, SwizzleKind,
 };
 use verikernel_core::lifting::synthesize_do_while_body_guard;
+
+mod paged_mma;
+mod vector;
 
 const LOG2_E_F32: f32 = std::f32::consts::LOG2_E;
 const LN_2_F32: f32 = std::f32::consts::LN_2;
@@ -60,7 +63,9 @@ fn collect_expr_bufs(e: &TensorExpr, out: &mut BTreeSet<String>) {
             collect_expr_bufs(then_val, out);
             collect_expr_bufs(else_val, out);
         }
-        TensorExpr::Reduce { body, .. } => collect_expr_bufs(body, out),
+        TensorExpr::Reduce { body, .. } | TensorExpr::TopK { body, .. } => {
+            collect_expr_bufs(body, out);
+        }
         TensorExpr::DequantElem {
             codes_buf,
             scales_buf,
@@ -99,14 +104,18 @@ fn collect_expr_bufs(e: &TensorExpr, out: &mut BTreeSet<String>) {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_attention_lifted_qf_ufnra(
-    cfg: &Cfg,
-    lowered: &LoweredKernel,
+    ctx: &LiftCtx<'_>,
+    launch: &LaunchBinding,
     node: &TensorNode,
+    extra_smt_checks: &mut usize,
+    nonempty_tile_max: &mut Option<u32>,
     mode: SolverMode,
     timeout_ms: u64,
     failures: &mut Vec<FailureDiagnostic>,
     inconclusives: &mut Vec<FailureDiagnostic>,
 ) -> bool {
+    let lowered = ctx.lowered;
+    let cfg = &lowered.cfg;
     let TensorNode::Attention {
         out: out_name,
         q: q_name,
@@ -226,17 +235,24 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
             .any(|i| i.opcode == "mma" || (i.opcode == "wgmma" && i.has_modifier("mma_async")))
     });
     if any_tensor_core {
-        if page_table.is_some() || kv_lens.is_some() {
-            inconclusives.push(FailureDiagnostic {
-                domain: Domain::Functional,
-                code: "UnsupportedAttentionFeature".to_string(),
-                line: 1,
-                message: "MMA FlashAttention verifier does not yet discharge paged KV cache or dynamic kv_lens"
-                    .to_string(),
-                witness: BTreeMap::new(),
-            });
-            return false;
-        }
+        let paged = if page_table.is_some() || kv_lens.is_some() {
+            *extra_smt_checks += 1;
+            let Some(tile_max) = paged_mma::verify(
+                ctx,
+                launch,
+                node,
+                kv_loops[0].2,
+                mode,
+                timeout_ms,
+                failures,
+                inconclusives,
+            ) else {
+                return false;
+            };
+            Some(tile_max)
+        } else {
+            None
+        };
         let mut all_ok = true;
         for (hdr, loop_nodes, hdr_meta) in kv_loops {
             let (body_insts, post_insts) = collect_loop_slices(hdr, loop_nodes, hdr_meta);
@@ -256,6 +272,7 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
                 *swa_window,
                 *score_softcap,
                 out_lse.as_deref(),
+                page_table.as_deref().zip(kv_lens.as_deref()),
                 mode,
                 timeout_ms,
                 failures,
@@ -263,13 +280,38 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
             );
             all_ok &= ok;
         }
+        if all_ok && paged.is_some() {
+            *nonempty_tile_max = paged;
+        }
         return all_ok;
     }
 
     let (hdr, loop_nodes, hdr_meta) = kv_loops[0];
-    let (body_insts, post_insts) = collect_loop_slices(hdr, loop_nodes, hdr_meta);
 
     // --- Path A: Scalar / Warp-Dot Online Softmax, SWA, GQA, Paged Decode Attention ---
+
+    // Packed element provenance, producer/consumer guards and all eight output
+    // components must be proved together. Do not fall back to scalar provenance.
+    if lowered.sites.global_sites.values().any(|site| {
+        !site.is_store
+            && site.width_bytes == 16
+            && site.width_elems == 8
+            && [q_name, k_name, v_name].contains(&&site.buf_name)
+    }) {
+        *extra_smt_checks += 1;
+        return vector::verify(
+            ctx,
+            launch,
+            node,
+            hdr_meta,
+            mode,
+            timeout_ms,
+            failures,
+            inconclusives,
+        );
+    }
+
+    let (body_insts, post_insts) = collect_loop_slices(hdr, loop_nodes, hdr_meta);
 
     // 2. Identify the post-loop `out = o_reg / l_reg` (or `o_reg * rcp(l_reg)`) flowing to `st.global [out]`.
     let Some((o_reg, l_reg, store_line)) = find_post_loop_o_div_l(&post_insts, lowered, out_name)
@@ -451,6 +493,7 @@ fn verify_mma_tiled_flash_attention(
     swa_window: Option<u32>,
     score_softcap: Option<f64>,
     out_lse: Option<&str>,
+    paged_inputs: Option<(&str, &str)>,
     mode: SolverMode,
     timeout_ms: u64,
     failures: &mut Vec<FailureDiagnostic>,
@@ -497,7 +540,9 @@ fn verify_mma_tiled_flash_attention(
     }
     if !(loaded_bufs.contains(q_name)
         && loaded_bufs.contains(k_name)
-        && loaded_bufs.contains(v_name))
+        && loaded_bufs.contains(v_name)
+        && paged_inputs
+            .is_none_or(|(table, lens)| loaded_bufs.contains(table) && loaded_bufs.contains(lens)))
     {
         failures.push(FailureDiagnostic {
             domain: Domain::Functional,
@@ -570,11 +615,22 @@ fn verify_mma_tiled_flash_attention(
     // initialized before the loop or updated via `mov m_old, m_new` / self-update `max m_new, m_old, tile_max`
     // and consumed in `sub m_old - m_new`).
     let mut pre_regs: BTreeSet<String> = BTreeSet::new();
+    let mut mask_constants = BTreeMap::new();
     for (b_idx, bb) in cfg.blocks.iter().enumerate() {
         if !loop_nodes.contains(&b_idx) && b_idx < hdr_meta.header_bb {
             for inst in bb.insts(&lowered.entry) {
                 if let Some(Operand::Reg(d)) = inst.operands.first() {
                     pre_regs.insert(d.clone());
+                    if paged_inputs.is_some()
+                        && inst.full_mnemonic() == "mov.f32"
+                        && let Some(Operand::ImmF32Bits(bits)) = inst.operands.get(1)
+                        && f32::from_bits(*bits) <= -1e20
+                    {
+                        mask_constants.insert(
+                            d.clone(),
+                            TensorExpr::Const(ScalarConst::from_f32(f32::from_bits(*bits))),
+                        );
+                    }
                 }
             }
         }
@@ -670,6 +726,7 @@ fn verify_mma_tiled_flash_attention(
         for (m_old_reg, m_new_reg, max_line) in &candidate_m_pairs {
             let lifted = lift_mma_row_recurrence(
                 body_insts,
+                &mask_constants,
                 lowered,
                 v_name,
                 scale_f64,
@@ -855,6 +912,7 @@ fn add_idempotent_pv_term(c_e: TensorExpr, pv_add: TensorExpr) -> TensorExpr {
 #[allow(clippy::too_many_arguments)]
 fn lift_mma_row_recurrence(
     body_insts: &[&PtxInst],
+    mask_constants: &BTreeMap<String, TensorExpr>,
     lowered: &LoweredKernel,
     v_name: &str,
     scale_f64: f64,
@@ -864,7 +922,7 @@ fn lift_mma_row_recurrence(
     l_reg: &str,
     o_regs: &[String],
 ) -> MmaRowLift {
-    let mut sym_regs: BTreeMap<String, TensorExpr> = BTreeMap::new();
+    let mut sym_regs = mask_constants.clone();
     sym_regs.insert(
         m_old_reg.to_string(),
         TensorExpr::ScalarParam("m_old".to_string()),

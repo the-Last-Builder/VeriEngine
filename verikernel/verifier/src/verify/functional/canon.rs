@@ -9,8 +9,8 @@
 use super::basis::SpecBasis;
 use super::expr::{
     BinaryMathOp, ExactAlg, ExprReduceKind, IdxAtom, IdxExpr, IdxGuard, ScalarConst, TensorExpr,
-    UnaryMathOp, expr_add, expr_binary, expr_div, expr_mul, expr_unary, has_opaque, mentions_bound,
-    subst_bound,
+    TopKOutputKind, TopKTieBreak, UnaryMathOp, expr_add, expr_binary, expr_div, expr_mul,
+    expr_unary, has_opaque, mentions_bound, subst_bound,
 };
 use super::rat_poly::{ExactRat, expr_to_poly, normalize_ratpoly, poly_to_expr};
 use super::smt_equiv;
@@ -340,6 +340,27 @@ fn normalize_bitwise_indices(expr: &TensorExpr, vars: &VarTable) -> TensorExpr {
             step: *step,
             body: Box::new(normalize_bitwise_indices(body, vars)),
         },
+        TensorExpr::TopK {
+            output,
+            largest,
+            tie_break,
+            bound_id,
+            lo,
+            hi,
+            rank,
+            body,
+        } => TensorExpr::TopK {
+            output: *output,
+            largest: *largest,
+            tie_break: *tie_break,
+            bound_id: *bound_id,
+            lo: lo.normalize_atomic(vars),
+            hi: hi.normalize_atomic(vars),
+            rank: rank.normalize_atomic(vars),
+            body: Box::new(apply_core_bitwise_canon(&normalize_bitwise_indices(
+                body, vars,
+            ))),
+        },
         TensorExpr::DequantElem {
             format,
             codes_buf,
@@ -459,6 +480,7 @@ impl BitwiseCoreBridge {
             | TensorExpr::ScalarParam(_)
             | TensorExpr::Load { .. }
             | TensorExpr::Opaque(_)
+            | TensorExpr::TopK { .. }
             | TensorExpr::DequantElem { .. }
             | TensorExpr::QuantizeCode { .. }
             | TensorExpr::QuantizeScale { .. } => {
@@ -511,6 +533,7 @@ impl BitwiseCoreBridge {
             | TensorExpr::ScalarParam(_)
             | TensorExpr::Load { .. }
             | TensorExpr::Opaque(_)
+            | TensorExpr::TopK { .. }
             | TensorExpr::DequantElem { .. }
             | TensorExpr::QuantizeCode { .. }
             | TensorExpr::QuantizeScale { .. } => {
@@ -769,6 +792,7 @@ impl AlgCoreBridge {
             TensorExpr::ScalarParam(_)
             | TensorExpr::Load { .. }
             | TensorExpr::Opaque(_)
+            | TensorExpr::TopK { .. }
             | TensorExpr::DequantElem { .. }
             | TensorExpr::QuantizeCode { .. }
             | TensorExpr::QuantizeScale { .. } => {
@@ -858,6 +882,7 @@ impl AlgCoreBridge {
             TensorExpr::ScalarParam(_)
             | TensorExpr::Load { .. }
             | TensorExpr::Opaque(_)
+            | TensorExpr::TopK { .. }
             | TensorExpr::DequantElem { .. }
             | TensorExpr::QuantizeCode { .. }
             | TensorExpr::QuantizeScale { .. } => self.encode_atom(expr, active_bounds),
@@ -1078,6 +1103,25 @@ fn prep_non_core_children_for_alg(expr: &TensorExpr) -> TensorExpr {
                 }
             }
         }
+        TensorExpr::TopK {
+            output,
+            largest,
+            tie_break,
+            bound_id,
+            lo,
+            hi,
+            rank,
+            body,
+        } => TensorExpr::TopK {
+            output: *output,
+            largest: *largest,
+            tie_break: *tie_break,
+            bound_id: *bound_id,
+            lo: lo.clone(),
+            hi: hi.clone(),
+            rank: rank.clone(),
+            body: Box::new(apply_core_algebraic_canon(body)),
+        },
         TensorExpr::DequantElem {
             format,
             codes_buf,
@@ -1538,6 +1582,84 @@ fn expr_equiv_mod_lia(
             )
         }
         (
+            TensorExpr::TopK {
+                output: o1,
+                largest: lg1,
+                tie_break: t1,
+                bound_id: b1,
+                lo: l1,
+                hi: h1,
+                rank: r1,
+                body: body1,
+            },
+            TensorExpr::TopK {
+                output: o2,
+                largest: lg2,
+                tie_break: t2,
+                bound_id: b2,
+                lo: l2,
+                hi: h2,
+                rank: r2,
+                body: body2,
+            },
+        ) if o1 == o2
+            && lg1 == lg2
+            && (t1 == t2 || (!strict_bitwise && *o1 == TopKOutputKind::Value)) =>
+        {
+            if b1 != b2
+                || !idx_equiv_lia(
+                    l1,
+                    l2,
+                    guards,
+                    extra,
+                    vars,
+                    solver_mode,
+                    timeout_ms,
+                    used_smt,
+                    cache,
+                )
+                || !idx_equiv_lia(
+                    h1,
+                    h2,
+                    guards,
+                    extra,
+                    vars,
+                    solver_mode,
+                    timeout_ms,
+                    used_smt,
+                    cache,
+                )
+                || !idx_equiv_lia(
+                    r1,
+                    r2,
+                    guards,
+                    extra,
+                    vars,
+                    solver_mode,
+                    timeout_ms,
+                    used_smt,
+                    cache,
+                )
+            {
+                return false;
+            }
+            let mut body_extra = extra.to_vec();
+            body_extra.push(IdxGuard::new(IdxExpr::bound(*b1), CmpOp::Ge, l1.clone()));
+            body_extra.push(IdxGuard::new(IdxExpr::bound(*b1), CmpOp::Lt, h1.clone()));
+            expr_equiv_mod_lia(
+                body1,
+                body2,
+                strict_bitwise,
+                guards,
+                &body_extra,
+                vars,
+                solver_mode,
+                timeout_ms,
+                used_smt,
+                cache,
+            )
+        }
+        (
             TensorExpr::DequantElem {
                 format: f1,
                 codes_buf: cb1,
@@ -1813,7 +1935,7 @@ fn contains_sum_node(e: &TensorExpr) -> bool {
             kind: ExprReduceKind::Sum,
             ..
         } => true,
-        TensorExpr::Reduce { body, .. } => contains_sum_node(body),
+        TensorExpr::Reduce { body, .. } | TensorExpr::TopK { body, .. } => contains_sum_node(body),
         TensorExpr::Unary { arg, .. } => contains_sum_node(arg),
         TensorExpr::Binary { lhs, rhs, .. } => contains_sum_node(lhs) || contains_sum_node(rhs),
         TensorExpr::Fma { a, b, c } => {
@@ -1886,6 +2008,25 @@ fn expand_small_const_sums(e: &TensorExpr) -> TensorExpr {
             cond: cond.clone(),
             then_val: Box::new(expand_small_const_sums(then_val)),
             else_val: Box::new(expand_small_const_sums(else_val)),
+        },
+        TensorExpr::TopK {
+            output,
+            largest,
+            tie_break,
+            bound_id,
+            lo,
+            hi,
+            rank,
+            body,
+        } => TensorExpr::TopK {
+            output: *output,
+            largest: *largest,
+            tie_break: *tie_break,
+            bound_id: *bound_id,
+            lo: lo.clone(),
+            hi: hi.clone(),
+            rank: rank.clone(),
+            body: Box::new(expand_small_const_sums(body)),
         },
         other => other.clone(),
     }
@@ -1997,6 +2138,37 @@ fn alpha_rename_inner(
                 lo: new_lo,
                 hi: new_hi,
                 step: *step,
+                body: Box::new(new_body),
+            }
+        }
+        TensorExpr::TopK {
+            output,
+            largest,
+            tie_break,
+            bound_id,
+            lo,
+            hi,
+            rank,
+            body,
+        } => {
+            let new_lo = subst_idx_env(lo, env);
+            let new_hi = subst_idx_env(hi, env);
+            let new_rank = subst_idx_env(rank, env);
+            let prev = env.insert(*bound_id, IdxExpr::bound(depth));
+            let new_body = alpha_rename_inner(body, depth + 1, env);
+            if let Some(old) = prev {
+                env.insert(*bound_id, old);
+            } else {
+                env.remove(bound_id);
+            }
+            TensorExpr::TopK {
+                output: *output,
+                largest: *largest,
+                tie_break: *tie_break,
+                bound_id: depth,
+                lo: new_lo,
+                hi: new_hi,
+                rank: new_rank,
                 body: Box::new(new_body),
             }
         }
@@ -2311,6 +2483,25 @@ fn preprocess_algebraic(expr: &TensorExpr, basis: &SpecBasis) -> TensorExpr {
             lo: lo.clone(),
             hi: hi.clone(),
             step: *step,
+            body: Box::new(preprocess_algebraic(body, basis)),
+        },
+        TensorExpr::TopK {
+            output,
+            largest,
+            tie_break,
+            bound_id,
+            lo,
+            hi,
+            rank,
+            body,
+        } => TensorExpr::TopK {
+            output: *output,
+            largest: *largest,
+            tie_break: *tie_break,
+            bound_id: *bound_id,
+            lo: lo.clone(),
+            hi: hi.clone(),
+            rank: rank.clone(),
             body: Box::new(preprocess_algebraic(body, basis)),
         },
         TensorExpr::DequantElem {
@@ -3021,6 +3212,40 @@ fn normalize_indices_and_guards(
                 body: Box::new(nbody),
             }
         }
+        TensorExpr::TopK {
+            output,
+            largest,
+            tie_break,
+            bound_id,
+            lo,
+            hi,
+            rank,
+            body,
+        } => {
+            let nlo = normalize_idx_with_ctx(lo, bound_ranges, spec, vars);
+            let nhi = normalize_idx_with_ctx(hi, bound_ranges, spec, vars);
+            let nrank = normalize_idx_with_ctx(rank, bound_ranges, spec, vars);
+            let mut next_ranges = bound_ranges.clone();
+            next_ranges.insert(
+                *bound_id,
+                BoundRange {
+                    lo: nlo.clone(),
+                    hi: nhi.clone(),
+                    step: 1,
+                },
+            );
+            let nbody = normalize_indices_and_guards(body, active_guards, &next_ranges, spec, vars);
+            TensorExpr::TopK {
+                output: *output,
+                largest: *largest,
+                tie_break: *tie_break,
+                bound_id: *bound_id,
+                lo: nlo,
+                hi: nhi,
+                rank: nrank,
+                body: Box::new(nbody),
+            }
+        }
         TensorExpr::DequantElem {
             format,
             codes_buf,
@@ -3188,6 +3413,35 @@ fn normalize_reductions(
                     step: *step,
                     body: Box::new(b),
                 },
+            }
+        }
+        TensorExpr::TopK {
+            output,
+            largest,
+            tie_break,
+            bound_id,
+            lo,
+            hi,
+            rank,
+            body,
+        } => {
+            let b = normalize_reductions(body, active_guards, spec, vars);
+            // Under ExactAlgebraic, sorted real values do not depend on tie-breaking, whereas
+            // sorted indices strictly depend on tie-breaking.
+            let norm_tie = if *output == TopKOutputKind::Value {
+                TopKTieBreak::LowerIndex
+            } else {
+                *tie_break
+            };
+            TensorExpr::TopK {
+                output: *output,
+                largest: *largest,
+                tie_break: norm_tie,
+                bound_id: *bound_id,
+                lo: lo.clone(),
+                hi: hi.clone(),
+                rank: rank.clone(),
+                body: Box::new(b),
             }
         }
         TensorExpr::DequantElem {
@@ -3966,6 +4220,25 @@ fn rewrite_transcendentals_and_divs(expr: &TensorExpr) -> TensorExpr {
             lo: lo.clone(),
             hi: hi.clone(),
             step: *step,
+            body: Box::new(rewrite_transcendentals_and_divs(body)),
+        },
+        TensorExpr::TopK {
+            output,
+            largest,
+            tie_break,
+            bound_id,
+            lo,
+            hi,
+            rank,
+            body,
+        } => TensorExpr::TopK {
+            output: *output,
+            largest: *largest,
+            tie_break: *tie_break,
+            bound_id: *bound_id,
+            lo: lo.clone(),
+            hi: hi.clone(),
+            rank: rank.clone(),
             body: Box::new(rewrite_transcendentals_and_divs(body)),
         },
         TensorExpr::DequantElem {

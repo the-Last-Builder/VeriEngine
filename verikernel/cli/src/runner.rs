@@ -1,8 +1,14 @@
-//! Execution engine and machine-friendly output formatter for `verikernel verify` and
-//! `verikernel compile`.
+//! Execution engine and machine-friendly output formatter for `verikernel verify`,
+//! `verikernel compile`, and `verikernel fuse-spec`.
 
+use crate::fusion::{
+    FusionPlan, StandaloneFusionManifest, StepGraphFusionRequest, build_fuse_pattern_from_plan,
+    build_opt_recipe_from_fuse_pattern, canonical_op_spec_sha256, load_specs_for_ops,
+    plan_step_graph_fusion,
+};
 use crate::makos_adapter::{CandidateBuildInput, build_op_candidate};
 use crate::ptxas::{CubinBuildInfo, compile_ptx_to_cubin};
+use makos_step::StepGraph;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -11,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use verikernel::smt::SolverMode;
-use verikernel::spec::{LaunchBinding, OpSpec, SymmetricBufferView, SyncChannelKind};
+use verikernel::spec::{
+    CastElisionPolicy, LaunchBinding, OpSpec, SymmetricBufferView, SyncChannelKind, fuse_op_specs,
+};
 use verikernel::verify::{
     Domain, DomainStatus, FailureDiagnostic, Verdict, VerifyConfig, VerifyReport, verify_ptx,
 };
@@ -39,9 +47,38 @@ pub struct CompileArgs {
     pub launch_path: PathBuf,
     pub out_cubin: PathBuf,
     pub out_candidate: Option<PathBuf>,
+    pub fusion_plan: Option<PathBuf>,
+    pub out_fuse_pattern: Option<PathBuf>,
+    pub out_recipe: Option<PathBuf>,
     pub op_name: Option<String>,
     pub module_name: Option<String>,
     pub timeout_ms: u64,
+    pub json: bool,
+}
+
+/// Execution mode for `verikernel fuse-spec`.
+#[derive(Clone, Debug)]
+pub enum FuseSpecMode {
+    /// Layer 1 standalone pure `OpSpec` fusion from a JSON request manifest.
+    Standalone { request_path: PathBuf },
+    /// Layer 2 `StepGraph`-driven spec fusion with whole-program liveness and `FusionPlan` emission.
+    StepGraph {
+        graph_path: PathBuf,
+        program: String,
+        op_sequence: Vec<String>,
+        specs_path: PathBuf,
+        fused_op: String,
+        all_occurrences: bool,
+        cast_elision: CastElisionPolicy,
+        out_plan: Option<PathBuf>,
+    },
+}
+
+/// Inputs for `verikernel fuse-spec`.
+#[derive(Clone, Debug)]
+pub struct FuseSpecArgs {
+    pub mode: FuseSpecMode,
+    pub out_spec: PathBuf,
     pub json: bool,
 }
 
@@ -89,6 +126,28 @@ struct CompileJsonOutput {
     failures: Vec<FailureDiagnostic>,
     cubin: Option<CubinBuildInfo>,
     candidate_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fuse_pattern_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe_path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FuseSpecJsonOutput {
+    command: &'static str,
+    verdict: Verdict,
+    mode: &'static str,
+    fused_op: Option<String>,
+    fused_spec_sha256: Option<String>,
+    out_spec_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    out_plan_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_occurrences: Option<usize>,
+    eliminated_intermediates: Vec<String>,
+    elided_casts: Vec<String>,
+    duration_ms: u64,
+    failures: Vec<FailureDiagnostic>,
 }
 
 pub fn parse_domains_csv(raw: &str) -> Result<BTreeSet<Domain>, String> {
@@ -198,6 +257,23 @@ pub fn run_verify(args: &VerifyArgs) -> CliOutcome {
 
 pub fn run_compile(args: &CompileArgs) -> CliOutcome {
     let start = Instant::now();
+    if args.fusion_plan.is_none() && (args.out_fuse_pattern.is_some() || args.out_recipe.is_some())
+    {
+        return format_input_error(
+            "compile",
+            Some(SolverMode::Dual),
+            start.elapsed(),
+            FailureDiagnostic {
+                domain: Domain::Contract,
+                code: "InvalidCliArg".into(),
+                line: 0,
+                message: "--out-fuse-pattern and --out-recipe require --fusion-plan".into(),
+                witness: BTreeMap::new(),
+            },
+            args.json,
+        );
+    }
+
     let loaded = match load_inputs(&args.ptx_path, &args.spec_path, &args.launch_path) {
         Ok(v) => v,
         Err(diag) => {
@@ -218,6 +294,31 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
         launch,
     } = loaded;
 
+    // Gate 0: When compiling against a `FusionPlan`, fail fast if the plan is malformed or the
+    // canonical SHA-256 of `spec` disagrees with `plan.fused_spec_sha256` (tamper protection).
+    let loaded_plan: Option<FusionPlan> = if let Some(ref plan_path) = args.fusion_plan {
+        match load_and_precheck_fusion_plan(plan_path, &spec, &launch) {
+            Ok(plan) => Some(plan),
+            Err(msg) => {
+                return format_input_error(
+                    "compile",
+                    Some(SolverMode::Dual),
+                    start.elapsed(),
+                    FailureDiagnostic {
+                        domain: Domain::Contract,
+                        code: "FusionPlanMismatch".into(),
+                        line: 0,
+                        message: msg,
+                        witness: BTreeMap::new(),
+                    },
+                    args.json,
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     // Gate 1: Unconditionally enforce full 5-domain dual-SMT verification before touching any file.
     let mut cfg = VerifyConfig::all_domains(SolverMode::Dual);
     cfg.timeout_ms = args.timeout_ms;
@@ -235,6 +336,8 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
                 cubin: None,
                 ptxas_dur: None,
                 candidate_path: None,
+                fuse_pattern_path: None,
+                recipe_path: None,
                 compile_error: None,
                 total_dur: start.elapsed(),
             },
@@ -264,6 +367,8 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
                         cubin: None,
                         ptxas_dur: Some(ptxas_start.elapsed()),
                         candidate_path: None,
+                        fuse_pattern_path: None,
+                        recipe_path: None,
                         compile_error: Some(("PtxasCompileError", err)),
                         total_dur: start.elapsed(),
                     },
@@ -283,6 +388,8 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
                     cubin: None,
                     ptxas_dur: Some(ptxas_start.elapsed()),
                     candidate_path: None,
+                    fuse_pattern_path: None,
+                    recipe_path: None,
                     compile_error: Some(("PtxasCompileError", err)),
                     total_dur: start.elapsed(),
                 },
@@ -292,7 +399,8 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
     let ptxas_dur = ptxas_start.elapsed();
 
     // Gate 3: Stage `<out-cubin>.vkcert.json` provenance certificate and optional `makos`
-    // `OpCandidate` JSON to sibling temp files before atomically committing all outputs.
+    // artifacts (`OpCandidate`, `FusePatternSpec`, `OptRecipe`) to sibling temp files before
+    // atomically committing all outputs.
     match stage_and_commit_compile_outputs(&StageOutputsInput {
         args,
         ptx: &ptx,
@@ -300,11 +408,12 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
         launch_raw: &launch_raw,
         spec: &spec,
         launch: &launch,
+        fusion_plan: loaded_plan.as_ref(),
         target_sm,
         cubin: &cubin,
         tmp_cubin: &tmp_cubin,
     }) {
-        Ok(candidate_written) => render_compile_outcome(
+        Ok(written) => render_compile_outcome(
             args,
             &spec,
             &launch,
@@ -313,7 +422,9 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
                 verify_dur,
                 cubin: Some(cubin),
                 ptxas_dur: Some(ptxas_dur),
-                candidate_path: candidate_written,
+                candidate_path: written.candidate_path,
+                fuse_pattern_path: written.fuse_pattern_path,
+                recipe_path: written.recipe_path,
                 compile_error: None,
                 total_dur: start.elapsed(),
             },
@@ -328,11 +439,359 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
                 cubin: None,
                 ptxas_dur: Some(ptxas_dur),
                 candidate_path: None,
+                fuse_pattern_path: None,
+                recipe_path: None,
                 compile_error: Some(compile_err),
                 total_dur: start.elapsed(),
             },
         ),
     }
+}
+
+fn load_and_precheck_fusion_plan(
+    plan_path: &Path,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+) -> Result<FusionPlan, String> {
+    let raw = fs::read_to_string(plan_path)
+        .map_err(|e| format!("failed to read FusionPlan `{}`: {e}", plan_path.display()))?;
+    let plan: FusionPlan = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid FusionPlan JSON `{}`: {e}", plan_path.display()))?;
+    if plan.format_version != crate::fusion::FUSION_PLAN_FORMAT_VERSION {
+        return Err(format!(
+            "unsupported FusionPlan format_version {} (expected {})",
+            plan.format_version,
+            crate::fusion::FUSION_PLAN_FORMAT_VERSION
+        ));
+    }
+    if launch.multi_gpu.is_some() {
+        return Err(
+            "multi_gpu LaunchBinding is not yet supported with single-GPU FusionPlan".to_owned(),
+        );
+    }
+    let actual_sha = canonical_op_spec_sha256(spec)?;
+    if actual_sha != plan.fused_spec_sha256 {
+        return Err(format!(
+            "OpSpec canonical SHA-256 mismatch against FusionPlan `{}` (expected `{}`, got `{actual_sha}`)",
+            plan_path.display(),
+            plan.fused_spec_sha256
+        ));
+    }
+    Ok(plan)
+}
+
+struct FuseSpecWorkResult {
+    fused_spec: OpSpec,
+    plan_with_dest: Option<(FusionPlan, Option<PathBuf>)>,
+    eliminated: Vec<String>,
+    elided_casts: Vec<String>,
+    matched_occurrences: Option<usize>,
+}
+
+/// Executes `verikernel fuse-spec` (Layer 1 standalone or Layer 2 `StepGraph`-driven).
+pub fn run_fuse_spec(args: &FuseSpecArgs) -> CliOutcome {
+    let start = Instant::now();
+    let mode_label = match args.mode {
+        FuseSpecMode::Standalone { .. } => "standalone",
+        FuseSpecMode::StepGraph { .. } => "step_graph",
+    };
+
+    let res: Result<FuseSpecWorkResult, (&'static str, String)> = match &args.mode {
+        FuseSpecMode::Standalone { request_path } => fs::read_to_string(request_path)
+            .map_err(|e| {
+                (
+                    "IoReadRequest",
+                    format!(
+                        "failed to read fusion request `{}`: {e}",
+                        request_path.display()
+                    ),
+                )
+            })
+            .and_then(|raw| {
+                serde_json::from_str::<StandaloneFusionManifest>(&raw).map_err(|e| {
+                    (
+                        "InvalidFusionRequest",
+                        format!("invalid fusion request `{}`: {e}", request_path.display()),
+                    )
+                })
+            })
+            .and_then(|manifest| {
+                manifest
+                    .into_request(request_path.parent())
+                    .map_err(|e| ("InvalidFusionRequest", e))
+            })
+            .and_then(|req| fuse_op_specs(&req).map_err(|e| ("SpecFusionError", e.to_string())))
+            .map(|fusion| FuseSpecWorkResult {
+                fused_spec: fusion.spec,
+                plan_with_dest: None,
+                eliminated: fusion.eliminated_intermediates,
+                elided_casts: fusion.elided_casts,
+                matched_occurrences: None,
+            }),
+        FuseSpecMode::StepGraph {
+            graph_path,
+            program,
+            op_sequence,
+            specs_path,
+            fused_op,
+            all_occurrences,
+            cast_elision,
+            out_plan,
+        } => fs::read_to_string(graph_path)
+            .map_err(|e| {
+                (
+                    "IoReadGraph",
+                    format!("failed to read StepGraph `{}`: {e}", graph_path.display()),
+                )
+            })
+            .and_then(|raw| {
+                serde_json::from_str::<StepGraph>(&raw).map_err(|e| {
+                    (
+                        "InvalidStepGraph",
+                        format!("invalid StepGraph JSON `{}`: {e}", graph_path.display()),
+                    )
+                })
+            })
+            .and_then(|graph| {
+                let specs = load_specs_for_ops(specs_path, op_sequence)
+                    .map_err(|e| ("InvalidComponentSpec", e))?;
+                let outcome = plan_step_graph_fusion(&StepGraphFusionRequest {
+                    graph: &graph,
+                    program,
+                    op_sequence,
+                    fused_op,
+                    specs: &specs,
+                    all_occurrences: *all_occurrences,
+                    cast_elision: *cast_elision,
+                    dim_aliases: BTreeMap::new(),
+                    output_tolerances: BTreeMap::new(),
+                })
+                .map_err(|e| ("StepGraphFusionError", e))?;
+                let matched = outcome.plan.matched_occurrences;
+                Ok(FuseSpecWorkResult {
+                    fused_spec: outcome.fusion.spec,
+                    plan_with_dest: Some((outcome.plan, out_plan.clone())),
+                    eliminated: outcome.fusion.eliminated_intermediates,
+                    elided_casts: outcome.fusion.elided_casts,
+                    matched_occurrences: Some(matched),
+                })
+            }),
+    };
+
+    let FuseSpecWorkResult {
+        fused_spec,
+        plan_with_dest: plan_opt,
+        eliminated,
+        elided_casts,
+        matched_occurrences,
+    } = match res {
+        Ok(v) => v,
+        Err((code, message)) => {
+            return render_fuse_spec_failure(mode_label, code, message, start.elapsed(), args.json);
+        }
+    };
+
+    let fused_sha = match canonical_op_spec_sha256(&fused_spec) {
+        Ok(s) => s,
+        Err(msg) => {
+            return render_fuse_spec_failure(
+                mode_label,
+                "SerializeSpecError",
+                msg,
+                start.elapsed(),
+                args.json,
+            );
+        }
+    };
+
+    // Stage fused OpSpec and optional FusionPlan atomically to sibling temp files before commit.
+    let tmp_spec = match stage_json_file(&args.out_spec, &fused_spec, "fused OpSpec") {
+        Ok(p) => p,
+        Err(msg) => {
+            return render_fuse_spec_failure(
+                mode_label,
+                "IoWriteSpec",
+                msg,
+                start.elapsed(),
+                args.json,
+            );
+        }
+    };
+    let mut staged_plan: Option<(PathBuf, PathBuf)> = None;
+    if let Some((ref plan, Some(ref plan_path))) = plan_opt {
+        match stage_json_file(plan_path, plan, "FusionPlan") {
+            Ok(tmp) => staged_plan = Some((tmp, plan_path.clone())),
+            Err(msg) => {
+                let _ = fs::remove_file(&tmp_spec);
+                return render_fuse_spec_failure(
+                    mode_label,
+                    "IoWritePlan",
+                    msg,
+                    start.elapsed(),
+                    args.json,
+                );
+            }
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp_spec, &args.out_spec) {
+        let _ = fs::remove_file(&tmp_spec);
+        if let Some((ref tmp_p, _)) = staged_plan {
+            let _ = fs::remove_file(tmp_p);
+        }
+        return render_fuse_spec_failure(
+            mode_label,
+            "IoWriteSpec",
+            format!(
+                "failed to commit fused OpSpec `{}`: {e}",
+                args.out_spec.display()
+            ),
+            start.elapsed(),
+            args.json,
+        );
+    }
+
+    let mut plan_written: Option<String> = None;
+    if let Some((tmp_p, final_p)) = staged_plan {
+        if let Err(e) = fs::rename(&tmp_p, &final_p) {
+            let _ = fs::remove_file(&tmp_p);
+            return render_fuse_spec_failure(
+                mode_label,
+                "IoWritePlan",
+                format!("failed to commit FusionPlan `{}`: {e}", final_p.display()),
+                start.elapsed(),
+                args.json,
+            );
+        }
+        plan_written = Some(final_p.display().to_string());
+    }
+
+    let elapsed = start.elapsed();
+    if args.json {
+        let payload = FuseSpecJsonOutput {
+            command: "fuse-spec",
+            verdict: Verdict::Pass,
+            mode: mode_label,
+            fused_op: Some(fused_spec.op_name.clone()),
+            fused_spec_sha256: Some(fused_sha),
+            out_spec_path: Some(args.out_spec.display().to_string()),
+            out_plan_path: plan_written,
+            matched_occurrences,
+            eliminated_intermediates: eliminated,
+            elided_casts,
+            duration_ms: duration_ms(elapsed),
+            failures: Vec::new(),
+        };
+        return CliOutcome {
+            verdict: Verdict::Pass,
+            stdout: serialize_json(&payload),
+        };
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        &mut out,
+        "fuse-spec · mode={mode_label} · op={} · eliminated={} · elided_casts={} · sha256={} · {}",
+        fused_spec.op_name,
+        eliminated.len(),
+        elided_casts.len(),
+        fused_sha,
+        fmt_duration(elapsed)
+    );
+    if let Some(ref pp) = plan_written {
+        let _ = writeln!(
+            &mut out,
+            "fusion-plan · matches={} · path={} · {}",
+            matched_occurrences.unwrap_or(0),
+            pp,
+            fmt_duration(Duration::ZERO)
+        );
+    }
+    let _ = writeln!(
+        &mut out,
+        "PASS · op={} · spec={} · {}",
+        fused_spec.op_name,
+        args.out_spec.display(),
+        fmt_duration(elapsed)
+    );
+    CliOutcome {
+        verdict: Verdict::Pass,
+        stdout: out,
+    }
+}
+
+fn render_fuse_spec_failure(
+    mode_label: &'static str,
+    code: &'static str,
+    message: String,
+    elapsed: Duration,
+    json: bool,
+) -> CliOutcome {
+    let diag = FailureDiagnostic {
+        domain: Domain::Contract,
+        code: code.to_owned(),
+        line: 0,
+        message,
+        witness: BTreeMap::new(),
+    };
+    if json {
+        let payload = FuseSpecJsonOutput {
+            command: "fuse-spec",
+            verdict: Verdict::Fail,
+            mode: mode_label,
+            fused_op: None,
+            fused_spec_sha256: None,
+            out_spec_path: None,
+            out_plan_path: None,
+            matched_occurrences: None,
+            eliminated_intermediates: Vec::new(),
+            elided_casts: Vec::new(),
+            duration_ms: duration_ms(elapsed),
+            failures: vec![diag],
+        };
+        return CliOutcome {
+            verdict: Verdict::Fail,
+            stdout: serialize_json(&payload),
+        };
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        &mut out,
+        "failure · domain={} · code={} · line=0 · witness=none · message={} · {}",
+        diag.domain,
+        diag.code,
+        sanitize_inline(&diag.message),
+        fmt_duration(elapsed)
+    );
+    let _ = writeln!(
+        &mut out,
+        "FAIL · reason={} · {}",
+        diag.code,
+        fmt_duration(elapsed)
+    );
+    CliOutcome {
+        verdict: Verdict::Fail,
+        stdout: out,
+    }
+}
+
+fn stage_json_file<T: Serialize>(dest: &Path, value: &T, label: &str) -> Result<PathBuf, String> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create directory `{}` for {label}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let tmp = make_temp_sibling(dest);
+    let body = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("failed to serialize {label}: {e}"))?;
+    fs::write(&tmp, format!("{body}\n"))
+        .map_err(|e| format!("failed to write staged {label} `{}`: {e}", tmp.display()))?;
+    Ok(tmp)
 }
 
 struct StageOutputsInput<'a> {
@@ -342,14 +801,21 @@ struct StageOutputsInput<'a> {
     launch_raw: &'a str,
     spec: &'a OpSpec,
     launch: &'a LaunchBinding,
+    fusion_plan: Option<&'a FusionPlan>,
     target_sm: &'a str,
     cubin: &'a CubinBuildInfo,
     tmp_cubin: &'a Path,
 }
 
+struct CommittedOutputs {
+    candidate_path: Option<String>,
+    fuse_pattern_path: Option<String>,
+    recipe_path: Option<String>,
+}
+
 fn stage_and_commit_compile_outputs(
     input: &StageOutputsInput<'_>,
-) -> Result<Option<String>, (&'static str, String)> {
+) -> Result<CommittedOutputs, (&'static str, String)> {
     let StageOutputsInput {
         args,
         ptx,
@@ -357,6 +823,7 @@ fn stage_and_commit_compile_outputs(
         launch_raw,
         spec,
         launch,
+        fusion_plan,
         target_sm,
         cubin,
         tmp_cubin,
@@ -404,16 +871,29 @@ fn stage_and_commit_compile_outputs(
         ));
     }
 
-    let mut staged_cand: Option<(PathBuf, PathBuf)> = None;
-    if let Some(ref cand_path) = args.out_candidate {
-        let op_name = args.op_name.as_deref().unwrap_or(&spec.op_name);
+    let need_candidate = args.out_candidate.is_some()
+        || args.out_fuse_pattern.is_some()
+        || args.out_recipe.is_some();
+
+    let mut staged_extras: Vec<(&'static str, PathBuf, PathBuf)> = Vec::new();
+    let cleanup_extras = |extras: &[(&'static str, PathBuf, PathBuf)]| {
+        for (_, tmp, _) in extras {
+            let _ = fs::remove_file(tmp);
+        }
+    };
+
+    if need_candidate {
+        let op_name = args
+            .op_name
+            .as_deref()
+            .or_else(|| fusion_plan.map(|p| p.fused_op.as_str()))
+            .unwrap_or(&spec.op_name);
         let default_mod_name = format!("{}_{}", launch.entry, &cubin.sha256[..8]);
         let module_name = args.module_name.as_deref().unwrap_or(&default_mod_name);
         let cubin_source = args.out_cubin.display().to_string();
         let repro_cmd = build_repro_cmd(args, op_name, module_name);
-        let tmp_cand = make_temp_sibling(cand_path);
 
-        let stage_res = build_op_candidate(&CandidateBuildInput {
+        let candidate = match build_op_candidate(&CandidateBuildInput {
             op_name,
             module_name,
             cubin_source: &cubin_source,
@@ -423,36 +903,73 @@ fn stage_and_commit_compile_outputs(
             ptx_src: ptx,
             spec,
             launch,
-        })
-        .and_then(|cand| {
-            if let Some(parent) = tmp_cand.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "failed to create candidate directory `{}`: {e}",
-                        parent.display()
-                    )
-                })?;
+        }) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = fs::remove_file(tmp_cubin);
+                let _ = fs::remove_file(&tmp_cert);
+                return Err(("MakosAdapterError", err));
             }
-            let body = serde_json::to_string_pretty(&cand)
-                .map_err(|e| format!("failed to serialize OpCandidate: {e}"))?;
-            fs::write(&tmp_cand, format!("{body}\n")).map_err(|e| {
-                format!(
-                    "failed to write staged candidate `{}`: {e}",
-                    tmp_cand.display()
-                )
-            })?;
-            Ok(())
-        });
+        };
 
-        if let Err(err) = stage_res {
-            let _ = fs::remove_file(tmp_cubin);
-            let _ = fs::remove_file(&tmp_cert);
-            let _ = fs::remove_file(&tmp_cand);
-            return Err(("MakosAdapterError", err));
+        if let Some(ref cand_path) = args.out_candidate {
+            match stage_json_file(cand_path, &candidate, "OpCandidate") {
+                Ok(tmp) => staged_extras.push(("candidate", tmp, cand_path.clone())),
+                Err(err) => {
+                    let _ = fs::remove_file(tmp_cubin);
+                    let _ = fs::remove_file(&tmp_cert);
+                    cleanup_extras(&staged_extras);
+                    return Err(("MakosAdapterError", err));
+                }
+            }
         }
-        staged_cand = Some((tmp_cand, cand_path.clone()));
+
+        if args.out_fuse_pattern.is_some() || args.out_recipe.is_some() {
+            let plan = match fusion_plan {
+                Some(p) => p,
+                None => {
+                    let _ = fs::remove_file(tmp_cubin);
+                    let _ = fs::remove_file(&tmp_cert);
+                    cleanup_extras(&staged_extras);
+                    return Err((
+                        "MakosAdapterError",
+                        "missing FusionPlan when emitting FusePatternSpec/OptRecipe".to_owned(),
+                    ));
+                }
+            };
+            let fuse_pattern = match build_fuse_pattern_from_plan(plan, &candidate, spec, launch) {
+                Ok(fp) => fp,
+                Err(err) => {
+                    let _ = fs::remove_file(tmp_cubin);
+                    let _ = fs::remove_file(&tmp_cert);
+                    cleanup_extras(&staged_extras);
+                    return Err(("FusionPlanMismatch", err));
+                }
+            };
+            if let Some(ref fp_path) = args.out_fuse_pattern {
+                match stage_json_file(fp_path, &fuse_pattern, "FusePatternSpec") {
+                    Ok(tmp) => staged_extras.push(("fuse_pattern", tmp, fp_path.clone())),
+                    Err(err) => {
+                        let _ = fs::remove_file(tmp_cubin);
+                        let _ = fs::remove_file(&tmp_cert);
+                        cleanup_extras(&staged_extras);
+                        return Err(("MakosAdapterError", err));
+                    }
+                }
+            }
+            if let Some(ref recipe_path) = args.out_recipe {
+                let recipe = build_opt_recipe_from_fuse_pattern(fuse_pattern);
+                match stage_json_file(recipe_path, &recipe, "OptRecipe") {
+                    Ok(tmp) => staged_extras.push(("recipe", tmp, recipe_path.clone())),
+                    Err(err) => {
+                        let _ = fs::remove_file(tmp_cubin);
+                        let _ = fs::remove_file(&tmp_cert);
+                        cleanup_extras(&staged_extras);
+                        return Err(("MakosAdapterError", err));
+                    }
+                }
+            }
+        }
     }
 
     let cleanup_staged = |cubin_bak: Option<&Path>, cert_bak: Option<&Path>| {
@@ -464,9 +981,7 @@ fn stage_and_commit_compile_outputs(
         if let Some(bak) = cert_bak {
             let _ = fs::remove_file(bak);
         }
-        if let Some((ref tmp_cand, _)) = staged_cand {
-            let _ = fs::remove_file(tmp_cand);
-        }
+        cleanup_extras(&staged_extras);
     };
     let cubin_backup: Option<PathBuf> = if args.out_cubin.exists() {
         let bak = make_temp_sibling(&args.out_cubin);
@@ -518,9 +1033,7 @@ fn stage_and_commit_compile_outputs(
         if let Some(ref bak) = cert_backup {
             let _ = fs::remove_file(bak);
         }
-        if let Some((ref tmp_cand, _)) = staged_cand {
-            let _ = fs::remove_file(tmp_cand);
-        }
+        cleanup_extras(&staged_extras);
         return Err((
             "PtxasCompileError",
             format!(
@@ -530,10 +1043,16 @@ fn stage_and_commit_compile_outputs(
         ));
     }
 
-    let mut candidate_written: Option<String> = None;
-    if let Some((tmp_cand, final_cand)) = staged_cand {
-        if let Err(e) = fs::rename(&tmp_cand, &final_cand) {
-            let _ = fs::remove_file(&tmp_cand);
+    let mut committed = CommittedOutputs {
+        candidate_path: None,
+        fuse_pattern_path: None,
+        recipe_path: None,
+    };
+    for (idx, (kind, tmp, final_dest)) in staged_extras.iter().enumerate() {
+        if let Err(e) = fs::rename(tmp, final_dest) {
+            for (_, rem_tmp, _) in staged_extras.iter().skip(idx) {
+                let _ = fs::remove_file(rem_tmp);
+            }
             if let Some(ref bak) = cubin_backup {
                 let _ = fs::rename(bak, &args.out_cubin);
             } else {
@@ -546,10 +1065,16 @@ fn stage_and_commit_compile_outputs(
             }
             return Err((
                 "MakosAdapterError",
-                format!("failed to commit candidate `{}`: {e}", final_cand.display()),
+                format!("failed to commit {kind} `{}`: {e}", final_dest.display()),
             ));
         }
-        candidate_written = Some(final_cand.display().to_string());
+        let path_str = final_dest.display().to_string();
+        match *kind {
+            "candidate" => committed.candidate_path = Some(path_str),
+            "fuse_pattern" => committed.fuse_pattern_path = Some(path_str),
+            "recipe" => committed.recipe_path = Some(path_str),
+            _ => {}
+        }
     }
     if let Some(ref bak) = cubin_backup {
         let _ = fs::remove_file(bak);
@@ -557,7 +1082,7 @@ fn stage_and_commit_compile_outputs(
     if let Some(ref bak) = cert_backup {
         let _ = fs::remove_file(bak);
     }
-    Ok(candidate_written)
+    Ok(committed)
 }
 
 struct CompileReportParts<'a> {
@@ -566,6 +1091,8 @@ struct CompileReportParts<'a> {
     cubin: Option<CubinBuildInfo>,
     ptxas_dur: Option<Duration>,
     candidate_path: Option<String>,
+    fuse_pattern_path: Option<String>,
+    recipe_path: Option<String>,
     compile_error: Option<(&'static str, String)>,
     total_dur: Duration,
 }
@@ -608,6 +1135,8 @@ fn render_compile_outcome(
             failures,
             cubin: parts.cubin.clone(),
             candidate_path: parts.candidate_path.clone(),
+            fuse_pattern_path: parts.fuse_pattern_path.clone(),
+            recipe_path: parts.recipe_path.clone(),
         };
         return CliOutcome {
             verdict: final_verdict,
@@ -671,6 +1200,18 @@ fn build_repro_cmd(args: &CompileArgs, op_name: &str, module_name: &str) -> Stri
     if let Some(ref cand) = args.out_candidate {
         parts.push("--out-candidate".to_owned());
         parts.push(shell_quote(&cand.display().to_string()));
+    }
+    if let Some(ref plan) = args.fusion_plan {
+        parts.push("--fusion-plan".to_owned());
+        parts.push(shell_quote(&plan.display().to_string()));
+    }
+    if let Some(ref fp) = args.out_fuse_pattern {
+        parts.push("--out-fuse-pattern".to_owned());
+        parts.push(shell_quote(&fp.display().to_string()));
+    }
+    if let Some(ref recipe) = args.out_recipe {
+        parts.push("--out-recipe".to_owned());
+        parts.push(shell_quote(&recipe.display().to_string()));
     }
     parts.push("--op".to_owned());
     parts.push(shell_quote(op_name));
@@ -761,6 +1302,8 @@ fn format_input_error(
                 failures: vec![diag],
                 cubin: None,
                 candidate_path: None,
+                fuse_pattern_path: None,
+                recipe_path: None,
             };
             return CliOutcome {
                 verdict: Verdict::Fail,
@@ -903,6 +1446,24 @@ fn write_compile_facts(
             "candidate · op={} · path={} · {}",
             args.op_name.as_deref().unwrap_or(&spec.op_name),
             cp,
+            fmt_duration(Duration::ZERO)
+        );
+    }
+    if let Some(ref fp) = parts.fuse_pattern_path {
+        let _ = writeln!(
+            out,
+            "fuse-pattern · op={} · path={} · {}",
+            args.op_name.as_deref().unwrap_or(&spec.op_name),
+            fp,
+            fmt_duration(Duration::ZERO)
+        );
+    }
+    if let Some(ref rp) = parts.recipe_path {
+        let _ = writeln!(
+            out,
+            "recipe · op={} · path={} · {}",
+            args.op_name.as_deref().unwrap_or(&spec.op_name),
+            rp,
             fmt_duration(Duration::ZERO)
         );
     }

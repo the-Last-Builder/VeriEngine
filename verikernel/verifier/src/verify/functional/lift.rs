@@ -5,15 +5,20 @@
 
 use super::expr::{
     BinaryMathOp, ExprReduceKind, IdxAtom, IdxExpr, IdxGuard, RecordedStore, ScalarConst, StoreOp,
-    TensorExpr, UnaryMathOp, expr_add, expr_binary, expr_div, expr_fma, expr_mentions_var,
-    expr_mul, expr_neg, expr_sub, expr_unary, has_opaque, idx_atomic_var,
-    idx_guard_from_linear_cmp_expanded, idx_guard_implies_other, idx_guard_strict_upper_bound,
-    subst_bound, subst_var, tma_swizzle_row_matches,
+    TensorExpr, TopKOutputKind, TopKTieBreak, UnaryMathOp, expr_add, expr_binary, expr_div,
+    expr_fma, expr_mentions_var, expr_mul, expr_neg, expr_sub, expr_unary, has_opaque,
+    idx_atomic_var, idx_guard_from_linear_cmp_expanded, idx_guard_implies_other,
+    idx_guard_strict_upper_bound, subst_bound, subst_var, tma_swizzle_row_matches,
 };
 use super::mma::{
     LdmatrixFrag8x8, LdmatrixSource, MmaOperandView, SmemTile2D, eval_ldmatrix, eval_mma,
     eval_wgmma, spec_buf_dtype, spec_buffer_ranks, try_lift_cp_async_tile,
     try_lift_st_shared_v4_tile, try_merge_adjacent_smem_tiles,
+};
+use super::topk::{
+    FloatCondVal, SmemProbeStore, SmemTopKInit, TOPK_PRE_IDX_PREFIX, TOPK_PRE_VAL_PREFIX,
+    TOPK_SMEM_IDX_PREFIX, TOPK_SMEM_VAL_PREFIX, analyze_register_topk_loop, analyze_smem_topk_loop,
+    provably_idx_ge,
 };
 use crate::ptx::VarTable;
 use crate::ptx::ast::{Operand, PtxInst};
@@ -88,6 +93,31 @@ enum SmemRegionContent {
         swizzle: SwizzleKind,
         synced: bool,
     },
+    TopKArray {
+        output: TopKOutputKind,
+        largest: bool,
+        tie_break: TopKTieBreak,
+        bound_id: u32,
+        lo: IdxExpr,
+        hi: IdxExpr,
+        cap: IdxExpr,
+        body: TensorExpr,
+        stride_bytes: i64,
+        base_bytes: i64,
+        owner_tid_const: Option<i64>,
+        synced: bool,
+    },
+    WarpWinners {
+        winner: Box<ArgMaxTrack>,
+        synced: bool,
+    },
+    TopKProbeSlot {
+        sym_expr: TensorExpr,
+        sym_idx: Option<IdxExpr>,
+        stride_bytes: i64,
+        base_bytes: i64,
+        expected_idx: IdxExpr,
+    },
     Opaque(String),
 }
 
@@ -99,16 +129,21 @@ impl SmemRegionContent {
             | Self::ThreadArrayND { synced, .. }
             | Self::MultiThreadArrayND { synced, .. }
             | Self::ClusterSlotMap { synced, .. }
-            | Self::TmaTile { synced, .. } => *synced = true,
+            | Self::TmaTile { synced, .. }
+            | Self::WarpWinners { synced, .. }
+            | Self::TopKArray { synced, .. } => *synced = true,
             Self::SmemTile2D(tile) => tile.synced = true,
-            Self::Opaque(_) => {}
+            Self::TopKProbeSlot { .. } | Self::Opaque(_) => {}
         }
     }
 
     fn is_elect_one_producer(&self) -> bool {
         matches!(
             self,
-            Self::ConstSlots { .. } | Self::ClusterSlotMap { .. } | Self::TmaTile { .. }
+            Self::ConstSlots { .. }
+                | Self::ClusterSlotMap { .. }
+                | Self::TmaTile { .. }
+                | Self::WarpWinners { .. }
         )
     }
 }
@@ -137,33 +172,32 @@ struct FloatPred {
     op: CmpOp,
     lhs: TensorExpr,
     rhs: TensorExpr,
+    lhs_fc: Option<Box<FloatCondVal>>,
+    rhs_fc: Option<Box<FloatCondVal>>,
     /// When `lhs` and `rhs` come from a butterfly shuffle comparison, remember the XOR distance.
     peer_xor: Option<u32>,
+    compared: Option<Box<(argmax::Winners, argmax::Winners)>>,
 }
 
-/// Tracks a winning index register paired with a running-maximum value (for `TopK(k=1)` `ArgMaxOver`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ArgMaxTrack {
-    /// Expression of the score being maximized.
-    score_expr: TensorExpr,
-    /// Integer index expression associated with `score_expr`.
-    idx_expr: IdxExpr,
-    /// Power-of-2 butterfly XOR mask covered so far (for warp-level `ArgMaxOver`).
-    covered_mask: u32,
-    reduced_var: Option<u32>,
-}
+mod argmax;
+mod bitonic;
+mod e4m3;
+use argmax::ArgMaxTrack;
 
 #[derive(Clone, Debug)]
 struct RegState {
     expr: TensorExpr,
     load_width_bytes: Option<u32>,
+    e4m3_load: Option<Box<e4m3::PackedLoad>>,
     pack2: Option<Box<(TensorExpr, TensorExpr)>>,
     ldmatrix_frag: Option<LdmatrixFrag8x8>,
     shfl_bfly_xor: Option<u32>,
     partial_reduce: Option<PartialReduceState>,
     peer_shift: Option<(u32, i64, Option<String>)>,
     idx_expr: Option<IdxExpr>,
-    argmax_track: Option<ArgMaxTrack>,
+    argmax_track: Option<Box<ArgMaxTrack>>,
+    /// Pure float-comparison decision tree tracked for verified ranked `TopK` loop lifting.
+    float_cond: Option<Box<FloatCondVal>>,
     /// True iff register holds a finite `f32` value unconditionally clamped to `[0.0, 1.0]` (`cvt.sat.f32.f32`).
     sat01: bool,
     /// When set, register holds an exact IEEE-754 magic-packed `f32` integer `1.5*2^23 + 127 + n`
@@ -177,6 +211,7 @@ impl RegState {
         Self {
             expr,
             load_width_bytes: None,
+            e4m3_load: None,
             pack2: None,
             ldmatrix_frag: None,
             shfl_bfly_xor: None,
@@ -184,9 +219,25 @@ impl RegState {
             peer_shift: None,
             idx_expr: None,
             argmax_track: None,
+            float_cond: None,
             sat01: false,
             magic_exp_tag: None,
         }
+    }
+
+    fn to_float_cond(&self, prefer_idx: bool) -> FloatCondVal {
+        if let Some(ref fc) = self.float_cond {
+            return (**fc).clone();
+        }
+        if prefer_idx && let Some(ref idx) = self.idx_expr {
+            return FloatCondVal::Idx(idx.clone());
+        }
+        if let Some(ref idx) = self.idx_expr
+            && has_opaque(&self.expr).is_some()
+        {
+            return FloatCondVal::Idx(idx.clone());
+        }
+        FloatCondVal::Expr(self.expr.clone())
     }
 
     fn from_load(expr: TensorExpr, width_bytes: u32) -> Self {
@@ -340,6 +391,7 @@ pub(super) struct StoreExecution {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct LiftState {
+    track_topk: bool,
     execution: Option<StoreExecution>,
     regs: BTreeMap<String, RegState>,
     smem: BTreeMap<u32, Vec<SmemSliceEntry>>,
@@ -350,6 +402,8 @@ pub(super) struct LiftState {
     known_cmps: Vec<IdxGuard>,
     pred_cmps: BTreeMap<String, PredFormula>,
     float_preds: BTreeMap<String, FloatPred>,
+    active_float_guards: Vec<(CmpOp, TensorExpr, TensorExpr)>,
+    smem_probe_stores: Option<Vec<SmemProbeStore>>,
     /// Active concrete substitutions for loop/ring-stage probing (`var_id -> IdxExpr`).
     var_substs: BTreeMap<u32, IdxExpr>,
 }
@@ -718,6 +772,7 @@ pub(super) struct LiftCtx<'a> {
     pub(super) lowered: &'a LoweredKernel,
     pub(super) spec: &'a OpSpec,
     pub(super) buf_ranks: BTreeMap<String, usize>,
+    checked_e4m3_sites: BTreeSet<u32>,
     pub(super) stores: BTreeMap<String, Vec<RecordedStore>>,
     emitted_tma_tiles: Vec<(u32, SmemRegionContent)>,
     pub(super) next_bound_id: u32,
@@ -726,11 +781,24 @@ pub(super) struct LiftCtx<'a> {
 }
 
 impl<'a> LiftCtx<'a> {
-    pub(super) fn new(lowered: &'a LoweredKernel, spec: &'a OpSpec) -> Self {
+    pub(super) fn new(
+        lowered: &'a LoweredKernel,
+        spec: &'a OpSpec,
+        mode: crate::smt::SolverMode,
+        timeout_ms: u64,
+        extra_smt_checks: &mut usize,
+    ) -> Self {
         Self {
             lowered,
             spec,
             buf_ranks: spec_buffer_ranks(spec),
+            checked_e4m3_sites: e4m3::checked_sites(
+                lowered,
+                spec,
+                mode,
+                timeout_ms,
+                extra_smt_checks,
+            ),
             stores: BTreeMap::new(),
             emitted_tma_tiles: Vec::new(),
             next_bound_id: 10_000,
@@ -794,11 +862,19 @@ impl<'a> LiftCtx<'a> {
 
 /// Lifts the full CFG starting at block `0`, populating `ctx.stores`.
 pub(super) fn lift_cfg_region(cfg: &Cfg, state: &mut LiftState, ctx: &mut LiftCtx<'_>) {
-    if ctx
+    // Only ranked kernels need floating decision trees. Building those
+    // trees for arbitrary reductions would duplicate their subexpressions.
+    state.track_topk = ctx
         .spec
         .math
         .iter()
-        .any(|n| matches!(n, TensorNode::Scatter { .. }))
+        .any(|n| matches!(n, TensorNode::TopK { .. }));
+    if state.track_topk
+        || ctx
+            .spec
+            .math
+            .iter()
+            .any(|n| matches!(n, TensorNode::Scatter { .. }))
     {
         state.execution = Some(StoreExecution::default());
     }
@@ -869,8 +945,12 @@ fn walk_region(
         }
 
         let bb = &cfg.blocks[cur];
-        for inst in bb.insts(&ctx.lowered.entry) {
-            eval_inst(inst, state, ctx, true);
+        if state.track_topk && bb.insts(&ctx.lowered.entry).any(|i| i.opcode == "bar") {
+            bitonic::eval_block(bb, state, ctx);
+        } else {
+            for inst in bb.insts(&ctx.lowered.entry) {
+                eval_inst(inst, state, ctx, true);
+            }
         }
 
         match &bb.term {
@@ -902,6 +982,19 @@ fn walk_region(
                 let mut s_else = state.clone();
                 record_branch_pred_facts(&mut s_then, &guard.pred_reg, !guard.negated);
                 record_branch_pred_facts(&mut s_else, &guard.pred_reg, guard.negated);
+                if state.smem_probe_stores.is_some()
+                    && !state.pred_cmps.contains_key(&guard.pred_reg)
+                    && let Some(fp) = state.float_preds.get(&guard.pred_reg)
+                {
+                    let then_op = if guard.negated { fp.op.negate() } else { fp.op };
+                    let else_op = then_op.negate();
+                    s_then
+                        .active_float_guards
+                        .push((then_op, fp.lhs.clone(), fp.rhs.clone()));
+                    s_else
+                        .active_float_guards
+                        .push((else_op, fp.lhs.clone(), fp.rhs.clone()));
+                }
                 let is_wg_split = pred_to_idx_guard(&guard.pred_reg, guard.negated, state)
                     .is_some_and(|g| {
                         let wg_v = ctx.lowered.var_table.id_of("warpgroup_id");
@@ -1172,7 +1265,14 @@ fn join_lift_states(
 
     for k in keys {
         match (a.regs.get(k), b.regs.get(k)) {
-            (Some(va), Some(vb)) if va.expr == vb.expr && va.pack2 == vb.pack2 => {
+            (Some(va), Some(vb))
+                if va.expr == vb.expr
+                    && va.pack2 == vb.pack2
+                    && va.e4m3_load == vb.e4m3_load
+                    && va.float_cond == vb.float_cond
+                    && va.idx_expr == vb.idx_expr
+                    && va.argmax_track == vb.argmax_track =>
+            {
                 regs.insert(k.clone(), va.clone());
             }
             (Some(va), Some(vb)) => {
@@ -1251,6 +1351,7 @@ fn join_lift_states(
                     RegState {
                         expr: joined_expr,
                         load_width_bytes: None,
+                        e4m3_load: None,
                         pack2: joined_pack2,
                         ldmatrix_frag: None,
                         shfl_bfly_xor: None,
@@ -1258,6 +1359,7 @@ fn join_lift_states(
                         peer_shift,
                         idx_expr: None,
                         argmax_track: None,
+                        float_cond: None,
                         sat01: va.sat01 && vb.sat01,
                         magic_exp_tag: if va.magic_exp_tag == vb.magic_exp_tag {
                             va.magic_exp_tag.clone()
@@ -1303,6 +1405,19 @@ fn join_lift_states(
             float_preds.insert(p.clone(), fa.clone());
         }
     }
+    let smem_probe_stores = match (&a.smem_probe_stores, &b.smem_probe_stores) {
+        (Some(sa), Some(sb)) => {
+            let mut merged = sa.clone();
+            let base_len = pre.smem_probe_stores.as_ref().map_or(0, Vec::len);
+            if sb.len() > base_len {
+                merged.extend_from_slice(&sb[base_len..]);
+            }
+            Some(merged)
+        }
+        (Some(sa), None) => Some(sa.clone()),
+        (None, Some(sb)) => Some(sb.clone()),
+        (None, None) => None,
+    };
     let mut published_tma_streams = a.published_tma_streams.clone();
     for s in &b.published_tma_streams {
         if !published_tma_streams.contains(s) {
@@ -1310,6 +1425,7 @@ fn join_lift_states(
         }
     }
     LiftState {
+        track_topk: pre.track_topk,
         regs,
         smem,
         published_tma_streams,
@@ -1332,6 +1448,8 @@ fn join_lift_states(
         known_cmps: pre.known_cmps.clone(),
         pred_cmps,
         float_preds,
+        active_float_guards: pre.active_float_guards.clone(),
+        smem_probe_stores,
         var_substs: pre.var_substs.clone(),
     }
 }
@@ -1842,6 +1960,17 @@ fn walk_loop_body_once(
     if let Some(path) = &mut state.execution {
         path.loop_headers.push(header);
     }
+    let num_cmps = state.known_cmps.len();
+    if state.track_topk
+        && matches!(
+            cfg.loop_shapes.get(&header),
+            Some(CanonicalLoopShape::PreTested { .. })
+        )
+        && let Some(cmp) = &hdr_meta.cond
+    {
+        let g = ctx.expand_cmp(cmp, state);
+        state.known_cmps.push(g);
+    }
     match cfg.loop_shapes.get(&header) {
         Some(CanonicalLoopShape::BottomTested {
             latch_cond_bb,
@@ -1883,6 +2012,7 @@ fn walk_loop_body_once(
             );
         }
     }
+    state.known_cmps.truncate(num_cmps);
     if let Some(path) = &mut state.execution {
         path.loop_headers.pop();
     }
@@ -2127,6 +2257,7 @@ fn lift_canonical_loop(
         lowered: ctx.lowered,
         spec: ctx.spec,
         buf_ranks: ctx.buf_ranks.clone(),
+        checked_e4m3_sites: ctx.checked_e4m3_sites.clone(),
         stores: BTreeMap::new(),
         emitted_tma_tiles: Vec::new(),
         next_bound_id: ctx.next_bound_id,
@@ -2200,6 +2331,16 @@ fn lift_canonical_loop(
     all_regs.extend(s1.regs.keys());
     all_regs.extend(s2.regs.keys());
 
+    let has_packed_load = !ctx.checked_e4m3_sites.is_empty()
+        && cfg.loops.get(&header).is_some_and(|blocks| {
+            let insts = || {
+                blocks
+                    .iter()
+                    .flat_map(|&b| cfg.blocks[b].insts(&ctx.lowered.entry))
+            };
+            insts().any(|i| ctx.checked_e4m3_sites.contains(&i.site_id))
+                && insts().any(|i| i.opcode == "cvt" && i.modifiers == ["rn", "f16x2", "e4m3x2"])
+        });
     let mut has_unlifted_recurrence = false;
 
     for reg in all_regs {
@@ -2208,7 +2349,13 @@ fn lift_canonical_loop(
             continue;
         };
 
-        if r1.expr == r2.expr && r1.pack2 == r2.pack2 {
+        if r1.expr == r2.expr
+            && r1.argmax_track == r2.argmax_track
+            && r1.pack2 == r2.pack2
+            && r1.e4m3_load == r2.e4m3_load
+            && r1.float_cond == r2.float_cond
+            && r1.idx_expr == r2.idx_expr
+        {
             next_state.regs.insert(reg.clone(), r2.clone());
             continue;
         }
@@ -2221,15 +2368,34 @@ fn lift_canonical_loop(
         {
             let bid = ctx.fresh_bound_id();
             let body = subst_var(&step_e, tr.iv_var, &IdxExpr::bound(bid));
+            // A peeled first element gives the denominator of an exponential
+            // normalization a strictly positive seed, even before the first trip.
+            let peeled = state.track_topk
+                && direct_ranked_loop(ctx.lowered, header, tr)
+                && tr.step == 1
+                && tr.lo.as_const() == Some(1)
+                && provably_idx_ge(
+                    &tr.hi,
+                    &tr.lo,
+                    &pre.known_cmps,
+                    &ctx.lowered.var_table,
+                    ctx.spec,
+                )
+                && pv.is_some_and(|p| p.expr == subst_var(&step_e, tr.iv_var, &IdxExpr::zero()));
             let sum = TensorExpr::Reduce {
                 kind: ExprReduceKind::Sum,
                 bound_id: bid,
-                lo: tr.lo.clone(),
+                lo: if peeled {
+                    IdxExpr::zero()
+                } else {
+                    tr.lo.clone()
+                },
                 hi: tr.hi.clone(),
                 step: tr.step,
                 body: Box::new(body),
             };
             let folded = match pv {
+                _ if peeled => sum,
                 None => sum,
                 Some(p) if matches!(&p.expr, TensorExpr::Const(c) if c.is_zero()) => sum,
                 Some(p) => expr_add(p.expr.clone(), sum),
@@ -2240,8 +2406,11 @@ fn lift_canonical_loop(
             continue;
         }
 
+        // Ranked extrema must also prove initialization and tie policy;
+        // those are handled by the paired transition below.
         // Max recurrence: `r2 == Max(r1, step)`.
-        if let Some(step_e) = extract_binary_step(&r1.expr, &r2.expr, BinaryMathOp::Max)
+        if !state.track_topk
+            && let Some(step_e) = extract_binary_step(&r1.expr, &r2.expr, BinaryMathOp::Max)
             && has_opaque(&r1.expr).is_none()
             && has_opaque(&step_e).is_none()
             && let Some(ref tr) = trip
@@ -2263,7 +2432,8 @@ fn lift_canonical_loop(
         }
 
         // Min recurrence: `r2 == Min(r1, step)`.
-        if let Some(step_e) = extract_binary_step(&r1.expr, &r2.expr, BinaryMathOp::Min)
+        if !state.track_topk
+            && let Some(step_e) = extract_binary_step(&r1.expr, &r2.expr, BinaryMathOp::Min)
             && has_opaque(&r1.expr).is_none()
             && has_opaque(&step_e).is_none()
             && let Some(ref tr) = trip
@@ -2284,34 +2454,207 @@ fn lift_canonical_loop(
             continue;
         }
 
-        // Paired `ArgMaxOver` index register: `r1.argmax_track` tracks winning `iv_var` for a score.
-        if let Some(ref tr) = trip
-            && let Some(ref am) = r1.argmax_track
-            && has_opaque(&am.score_expr).is_none()
-            && am.idx_expr.normalize_atomic(&ctx.lowered.var_table)
-                == IdxExpr::var(tr.iv_var).normalize_atomic(&ctx.lowered.var_table)
-        {
-            let bid = ctx.fresh_bound_id();
-            let body = subst_var(&am.score_expr, tr.iv_var, &IdxExpr::bound(bid));
-            next_state.regs.insert(
-                reg.clone(),
-                RegState::from_expr(TensorExpr::Reduce {
-                    kind: ExprReduceKind::ArgMax,
-                    bound_id: bid,
-                    lo: tr.lo.clone(),
-                    hi: tr.hi.clone(),
-                    step: tr.step,
-                    body: Box::new(body),
-                }),
-            );
+        // Changing address temporaries in vector reductions are not recurrences.
+        // Do not expose a probe iteration's scratch value after the loop.
+        if has_packed_load && pv.is_none() && e4m3::is_loop_scratch(ctx.lowered, header, reg) {
+            next_state.regs.remove(reg);
             continue;
         }
-
         has_unlifted_recurrence = true;
         next_state.regs.insert(
             reg.clone(),
             RegState::opaque(format!("unliftable loop recurrence on `{reg}`")),
         );
+    }
+
+    // Coupled score/index recurrence, including rank-zero ArgMax.
+    if state.track_topk
+        && let Some(ref tr) = trip
+    {
+        if has_unlifted_recurrence
+            && let Some(reg_topk) = try_lift_register_topk_loop(
+                cfg,
+                header,
+                hdr_meta,
+                tr,
+                &inner_loops,
+                &pre,
+                &s1,
+                &mut probe_ctx,
+                depth,
+            )
+        {
+            let bid = ctx.fresh_bound_id();
+            let body = subst_var(&reg_topk.body, tr.iv_var, &IdxExpr::bound(bid));
+            let mut lifted_regs = BTreeSet::new();
+            if tr.step != 1
+                && let Some(ir) = &reg_topk.idx_regs[0]
+                && let Some((val, idx)) = ArgMaxTrack::seed(
+                    &reg_topk,
+                    tr.iv_var,
+                    tr.step,
+                    bid,
+                    &pre,
+                    &ctx.lowered.var_table,
+                )
+            {
+                next_state.regs.insert(reg_topk.val_regs[0].clone(), val);
+                next_state.regs.insert(ir.clone(), idx);
+            } else if reg_topk.val_regs.len() == 1
+                && reg_topk.tie_break == TopKTieBreak::LowerIndex
+                && tr.step == 1
+            {
+                let expr = |kind, body| {
+                    RegState::from_expr(TensorExpr::Reduce {
+                        kind,
+                        bound_id: bid,
+                        lo: reg_topk.lo.clone(),
+                        hi: reg_topk.hi.clone(),
+                        step: 1,
+                        body: Box::new(body),
+                    })
+                };
+                next_state.regs.insert(
+                    reg_topk.val_regs[0].clone(),
+                    expr(
+                        if reg_topk.largest {
+                            ExprReduceKind::Max
+                        } else {
+                            ExprReduceKind::Min
+                        },
+                        body.clone(),
+                    ),
+                );
+                if let Some(ir) = &reg_topk.idx_regs[0] {
+                    next_state.regs.insert(
+                        ir.clone(),
+                        expr(
+                            ExprReduceKind::ArgMax,
+                            if reg_topk.largest {
+                                body
+                            } else {
+                                expr_neg(body)
+                            },
+                        ),
+                    );
+                }
+            } else if tr.step == 1 {
+                for (rank_i, vr) in reg_topk.val_regs.iter().enumerate() {
+                    lifted_regs.insert(vr.clone());
+                    next_state.regs.insert(
+                        vr.clone(),
+                        RegState::from_expr(TensorExpr::TopK {
+                            output: TopKOutputKind::Value,
+                            largest: reg_topk.largest,
+                            tie_break: reg_topk.tie_break,
+                            bound_id: bid,
+                            lo: reg_topk.lo.clone(),
+                            hi: reg_topk.hi.clone(),
+                            rank: IdxExpr::constant(rank_i as i64),
+                            body: Box::new(body.clone()),
+                        }),
+                    );
+                }
+                for (rank_i, opt_ir) in reg_topk.idx_regs.iter().enumerate() {
+                    if let Some(ir) = opt_ir {
+                        lifted_regs.insert(ir.clone());
+                        next_state.regs.insert(
+                            ir.clone(),
+                            RegState::from_expr(TensorExpr::TopK {
+                                output: TopKOutputKind::Index,
+                                largest: reg_topk.largest,
+                                tie_break: reg_topk.tie_break,
+                                bound_id: bid,
+                                lo: reg_topk.lo.clone(),
+                                hi: reg_topk.hi.clone(),
+                                rank: IdxExpr::constant(rank_i as i64),
+                                body: Box::new(body.clone()),
+                            }),
+                        );
+                    }
+                }
+            }
+            if next_state
+                .regs
+                .iter()
+                .all(|(r, rv)| lifted_regs.contains(r) || has_opaque(&rv.expr).is_none())
+            {
+                has_unlifted_recurrence = false;
+            }
+        }
+
+        if tr.step == 1
+            && let Some(smem_topk) = try_lift_smem_topk_loop(
+                cfg,
+                header,
+                hdr_meta,
+                tr,
+                &inner_loops,
+                &pre,
+                &mut probe_ctx,
+                depth,
+            )
+        {
+            let vars = &ctx.lowered.var_table;
+            // The validated nested counted loops have no side exits. The
+            // insertion and shift predicates guard only the shared updates,
+            // not execution of subsequent output stores.
+            next_state.execution = pre.execution.clone();
+            let owner_tid_const = vars.id_of("tid.x").and_then(|v| pre.proven_var_const(v));
+            let bid = ctx.fresh_bound_id();
+            let body = subst_var(&smem_topk.body, tr.iv_var, &IdxExpr::bound(bid));
+            let best_span = smem_topk
+                .cap
+                .as_const()
+                .map(|c| {
+                    SmemSpan::bytes(smem_topk.best_base, c.saturating_mul(smem_topk.best_stride))
+                })
+                .unwrap_or_else(SmemSpan::whole);
+            next_state.write_smem_slice(
+                smem_topk.best_region,
+                best_span,
+                SmemRegionContent::TopKArray {
+                    output: TopKOutputKind::Value,
+                    largest: smem_topk.largest,
+                    tie_break: smem_topk.tie_break,
+                    bound_id: bid,
+                    lo: smem_topk.lo.clone(),
+                    hi: smem_topk.hi.clone(),
+                    cap: smem_topk.cap.clone(),
+                    body: body.clone(),
+                    stride_bytes: smem_topk.best_stride,
+                    base_bytes: smem_topk.best_base,
+                    owner_tid_const,
+                    synced: false,
+                },
+            );
+            if let Some((out_rid, out_base, out_stride)) = smem_topk.out_region {
+                let out_span = smem_topk
+                    .cap
+                    .as_const()
+                    .map(|c| SmemSpan::bytes(out_base, c.saturating_mul(out_stride)))
+                    .unwrap_or_else(SmemSpan::whole);
+                next_state.write_smem_slice(
+                    out_rid,
+                    out_span,
+                    SmemRegionContent::TopKArray {
+                        output: TopKOutputKind::Index,
+                        largest: smem_topk.largest,
+                        tie_break: smem_topk.tie_break,
+                        bound_id: bid,
+                        lo: smem_topk.lo,
+                        hi: smem_topk.hi,
+                        cap: smem_topk.cap,
+                        body,
+                        stride_bytes: out_stride,
+                        base_bytes: out_base,
+                        owner_tid_const,
+                        synced: false,
+                    },
+                );
+            }
+            has_unlifted_recurrence = false;
+        }
     }
 
     // 2. Bounded constant micro-loop unrolling (`trip_count <= 32`) ONLY when the loop body
@@ -2407,6 +2750,7 @@ fn try_lift_ring_buffered_loop(
         lowered: ctx.lowered,
         spec: ctx.spec,
         buf_ranks: ctx.buf_ranks.clone(),
+        checked_e4m3_sites: ctx.checked_e4m3_sites.clone(),
         stores: BTreeMap::new(),
         emitted_tma_tiles: Vec::new(),
         next_bound_id: ctx.next_bound_id,
@@ -3183,7 +3527,19 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 } else {
                     RegState::from_expr(TensorExpr::ScalarParam(mapped.to_string()))
                 };
-                if let Some(vid) = vars.id_of(mapped) {
+                if inst.has_modifier("u32")
+                    && let Some(c) = ctx.spec.params.iter().find_map(|p| match p {
+                        crate::spec::ParamSpec::Scalar {
+                            name,
+                            binds_dim: Some(d),
+                            ..
+                        } if name == mapped => ctx.spec.dims.get(d)?.eq,
+                        _ => None,
+                    })
+                {
+                    val =
+                        RegState::from_idx(IdxExpr::constant(i64::try_from(c).unwrap_or(i64::MAX)));
+                } else if let Some(vid) = vars.id_of(mapped) {
                     val.idx_expr = Some(state.apply_var_substs_idx(&IdxExpr::var(vid)));
                 }
                 write_reg(dst, val, inst, state);
@@ -3197,49 +3553,61 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                     .map(|c| ctx.expand_linear(c, state))
                     .collect();
 
-                let make_lane =
-                    |lane_col_offset: i64, lane_width_bytes: u32, lane_elems: i64| -> RegState {
-                        let mut coords = base_coords.clone();
-                        if lane_col_offset != 0
-                            && let Some(last) = coords.last_mut()
-                        {
-                            *last = last.add(&IdxExpr::constant(lane_col_offset));
-                        }
-                        let expr = TensorExpr::Load {
-                            buf: site.buf_name.clone(),
-                            coords: coords.clone(),
+                let make_lane = |lane_col_offset: i64,
+                                 lane_width_bytes: u32,
+                                 lane_elems: i64|
+                 -> RegState {
+                    let mut coords = base_coords.clone();
+                    if lane_col_offset != 0
+                        && let Some(last) = coords.last_mut()
+                    {
+                        let Some(col) = last.constant.checked_add(lane_col_offset) else {
+                            return RegState::opaque("global load lane offset overflow");
                         };
-                        let mut rs = RegState::from_load(expr.clone(), lane_width_bytes);
-                        let dt_opt = spec_buf_dtype(&site.buf_name, ctx.spec);
-                        if lane_elems == 2
-                            && lane_width_bytes == 4
-                            && dt_opt
-                                .is_some_and(|dt| matches!(dt, SpecDType::Bf16 | SpecDType::F16))
-                        {
-                            let mut hi_coords = coords.clone();
-                            if let Some(last) = hi_coords.last_mut() {
-                                *last = last.add(&IdxExpr::constant(1));
-                            }
-                            let hi_expr = TensorExpr::Load {
-                                buf: site.buf_name.clone(),
-                                coords: hi_coords,
-                            };
-                            rs.pack2 = Some(Box::new((expr, hi_expr)));
+                        last.constant = col;
+                    }
+                    let dt_opt = spec_buf_dtype(&site.buf_name, ctx.spec);
+                    if dt_opt == Some(SpecDType::E4m3) && matches!(site.width_bytes, 2 | 4 | 16) {
+                        if !ctx.checked_e4m3_sites.contains(&inst.site_id) {
+                            return RegState::opaque(
+                                "unproved packed E4M3 alignment or row bounds",
+                            );
                         }
-                        if dt_opt.is_some_and(|dt| {
-                            matches!(
-                                dt,
-                                SpecDType::U8
-                                    | SpecDType::U16
-                                    | SpecDType::U32
-                                    | SpecDType::I32
-                                    | SpecDType::U64
-                            )
-                        }) {
-                            rs.idx_expr = Some(IdxExpr::load_int(site.buf_name.clone(), coords));
-                        }
-                        rs
+                        return e4m3::PackedLoad::load(inst, site, coords);
+                    }
+                    let expr = TensorExpr::Load {
+                        buf: site.buf_name.clone(),
+                        coords: coords.clone(),
                     };
+                    let mut rs = RegState::from_load(expr.clone(), lane_width_bytes);
+                    if lane_elems == 2
+                        && lane_width_bytes == 4
+                        && dt_opt.is_some_and(|dt| matches!(dt, SpecDType::Bf16 | SpecDType::F16))
+                    {
+                        let mut hi_coords = coords.clone();
+                        if let Some(last) = hi_coords.last_mut() {
+                            *last = last.add(&IdxExpr::constant(1));
+                        }
+                        let hi_expr = TensorExpr::Load {
+                            buf: site.buf_name.clone(),
+                            coords: hi_coords,
+                        };
+                        rs.pack2 = Some(Box::new((expr, hi_expr)));
+                    }
+                    if dt_opt.is_some_and(|dt| {
+                        matches!(
+                            dt,
+                            SpecDType::U8
+                                | SpecDType::U16
+                                | SpecDType::U32
+                                | SpecDType::I32
+                                | SpecDType::U64
+                        )
+                    }) {
+                        rs.idx_expr = Some(IdxExpr::load_int(site.buf_name.clone(), coords));
+                    }
+                    rs
+                };
 
                 match inst.operands.first() {
                     Some(Operand::Reg(dst)) => {
@@ -3425,6 +3793,13 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                     }
                     Some(val_op) => {
                         let mut rv = eval_operand(val_op, state, vars);
+                        if let Some(expr) = rv
+                            .argmax_track
+                            .as_deref()
+                            .and_then(|t| t.materialize(state, vars))
+                        {
+                            rv = RegState::from_expr(expr);
+                        }
                         rv.expr = state.simplify_with_cta_eqs(&rv.expr, vars);
                         if let Some(ref mut p) = rv.pack2 {
                             p.0 = state.simplify_with_cta_eqs(&p.0, vars);
@@ -3454,6 +3829,36 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 state.cluster_synced = false;
                 let off_idx = ctx.expand_linear(&sm.byte_offset, state);
                 let sm_sw = sm.swizzle.map(|(k, _, _)| k).unwrap_or(SwizzleKind::Linear);
+                if inst.guard.is_some() && state.track_topk {
+                    state.write_smem_slice(
+                        sm.region_id,
+                        SmemSpan::whole(),
+                        SmemRegionContent::Opaque(
+                            "conditional shared write in ranked kernel".into(),
+                        ),
+                    );
+                    return;
+                }
+                if state.smem_probe_stores.is_some()
+                    && sm_sw == SwizzleKind::Linear
+                    && sm.dest_rank.is_none()
+                    && let Some(val_op) = inst.operands.get(1)
+                    && !matches!(val_op, Operand::Tuple(_))
+                {
+                    let rv = eval_operand(val_op, state, vars);
+                    if let Some(ref mut log) = state.smem_probe_stores {
+                        log.push(SmemProbeStore {
+                            region_id: sm.region_id,
+                            offset: off_idx.clone(),
+                            width_bytes: sm.width_bytes,
+                            val_expr: rv.expr,
+                            val_idx: rv.idx_expr,
+                            float_guards: state.active_float_guards.clone(),
+                            int_guards: state.known_cmps.clone(),
+                        });
+                    }
+                    return;
+                }
                 let span = compute_affine_span(&off_idx, sm.width_bytes, vars, sm_sw);
                 let synced = false;
                 if let Some(ref dest_rank_expr) = sm.dest_rank {
@@ -3517,14 +3922,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                 sm_sw_row.as_ref(),
                                 vars,
                                 ctx.spec,
-                                |o| {
-                                    let rv = eval_operand(o, state, vars);
-                                    MmaOperandView {
-                                        expr: rv.expr,
-                                        width_bytes: rv.load_width_bytes,
-                                        ldmatrix_frag: rv.ldmatrix_frag,
-                                    }
-                                },
+                                |o| eval_operand(o, state, vars).into_mma_view(),
                             )
                         } {
                             state.write_smem_slice(
@@ -3544,7 +3942,16 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                     }
                     Some(val_op) => {
                         let rv = eval_operand(val_op, state, vars);
-                        if let Some((v, stride, base)) = off_idx.single_var_affine()
+                        if inst.guard.is_none()
+                            && sm.width_bytes == 4
+                            && sm_sw == SwizzleKind::Linear
+                            && let Some(content) = rv
+                                .argmax_track
+                                .as_deref()
+                                .and_then(|t| t.publish(&off_idx, state, vars))
+                        {
+                            state.write_smem_slice(sm.region_id, span, content);
+                        } else if let Some((v, stride, base)) = off_idx.single_var_affine()
                             && stride > 0
                             && sm_sw == SwizzleKind::Linear
                         {
@@ -3926,7 +4333,13 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             }
         }
         "bar" | "barrier" => {
-            if !inst.has_modifier("warp") {
+            if !inst.has_modifier("warp")
+                && (!state.track_topk
+                    || (inst.has_modifier("sync")
+                        && inst.guard.is_none()
+                        && inst.operands.len() == 1
+                        && state.unconditional(vars)))
+            {
                 state.mark_all_smem_synced();
             }
             if inst.opcode == "barrier"
@@ -3960,10 +4373,15 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
         "not" if inst.has_modifier("pred") => {
             if let Some(Operand::Reg(dst)) = inst.operands.first() {
                 state.known_preds.remove(dst);
-                state.float_preds.remove(dst);
                 if let Some(f) = eval_pred_formula_op(inst.operands.get(1), state) {
+                    state.float_preds.remove(dst);
                     state.pred_cmps.insert(dst.clone(), f.negated());
+                } else if let Some(mut fp) = eval_float_pred_op(inst.operands.get(1), state) {
+                    fp.op = fp.op.negate();
+                    state.pred_cmps.remove(dst);
+                    state.float_preds.insert(dst.clone(), fp);
                 } else {
+                    state.float_preds.remove(dst);
                     state.pred_cmps.remove(dst);
                 }
             }
@@ -3971,10 +4389,14 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
         "mov" if inst.has_modifier("pred") => {
             if let Some(Operand::Reg(dst)) = inst.operands.first() {
                 state.known_preds.remove(dst);
-                state.float_preds.remove(dst);
                 if let Some(f) = eval_pred_formula_op(inst.operands.get(1), state) {
+                    state.float_preds.remove(dst);
                     state.pred_cmps.insert(dst.clone(), f);
+                } else if let Some(fp) = eval_float_pred_op(inst.operands.get(1), state) {
+                    state.pred_cmps.remove(dst);
+                    state.float_preds.insert(dst.clone(), fp);
                 } else {
+                    state.float_preds.remove(dst);
                     state.pred_cmps.remove(dst);
                 }
             }
@@ -3989,6 +4411,17 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             }
             (Some(Operand::Tuple(items)), Some(src)) if items.len() == 2 => {
                 let sv = eval_operand(src, state, vars);
+                if let Some(packed) = sv.e4m3_load {
+                    let halves = packed.split(inst).unwrap_or_else(|| {
+                        std::array::from_fn(|_| RegState::opaque("invalid packed E4M3 split"))
+                    });
+                    for (item, half) in items.iter().zip(halves) {
+                        if let Operand::Reg(dst) = item {
+                            write_reg(dst, half, inst, state);
+                        }
+                    }
+                    return;
+                }
                 let (lo_e, hi_e) = if let Some(pack) = sv.pack2 {
                     *pack
                 } else if let TensorExpr::Load { buf, coords } = sv.expr
@@ -4089,6 +4522,22 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 (inst.operands.first(), inst.operands.get(1))
             {
                 let sv = eval_operand(src, state, vars);
+                if let Some(packed) = sv.e4m3_load {
+                    write_reg(dst, packed.widen(inst), inst, state);
+                    return;
+                }
+                // Keep the existing two-FP32 rounding path, never reinterpret a raw load.
+                if inst.has_modifier("e4m3x2")
+                    && !sv.pack2.as_deref().is_some_and(e4m3::is_rounded_pair)
+                {
+                    write_reg(
+                        dst,
+                        RegState::opaque("expected a checked E4M3 pair"),
+                        inst,
+                        state,
+                    );
+                    return;
+                }
                 let dtypes: Vec<&str> = inst
                     .modifiers
                     .iter()
@@ -4122,6 +4571,27 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                     })
                     .collect();
                 let dst_ty = dtypes.first().copied().unwrap_or("");
+                if state.track_topk
+                    && (sv.argmax_track.is_some()
+                        || matches!(
+                            sv.expr,
+                            TensorExpr::TopK {
+                                output: TopKOutputKind::Index,
+                                ..
+                            } | TensorExpr::Reduce {
+                                kind: ExprReduceKind::ArgMax,
+                                ..
+                            }
+                        ))
+                {
+                    write_reg(
+                        dst,
+                        RegState::opaque("unsupported conversion of ranked winner"),
+                        inst,
+                        state,
+                    );
+                    return;
+                }
                 let out = match dst_ty {
                     "bf16" => RegState::from_expr(expr_unary(
                         UnaryMathOp::RoundTo(SpecDType::Bf16),
@@ -4159,6 +4629,12 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                 .iter()
                                 .any(|m| matches!(m.as_str(), "rni" | "rmi" | "rpi" | "rzi")) =>
                     {
+                        if inst.modifiers == ["sat", "f32", "f32"]
+                            && super::topk::is_ranked_probability(&sv.expr)
+                        {
+                            write_reg(dst, sv, inst, state);
+                            return;
+                        }
                         let clamped = expr_binary(
                             BinaryMathOp::Min,
                             expr_binary(
@@ -4172,6 +4648,21 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                         rv.sat01 = true;
                         rv
                     }
+                    // Integer rounding, narrowing, or a mismatched source
+                    // format can change ordering. Only an exact widening
+                    // from the declared input type is transparent here.
+                    _ if state.track_topk => {
+                        if let TensorExpr::Load { buf, .. } = &sv.expr
+                            && ((inst.modifiers == ["f32", "bf16"]
+                                && spec_buf_dtype(buf, ctx.spec) == Some(SpecDType::Bf16))
+                                || (inst.modifiers == ["f32", "f16"]
+                                    && spec_buf_dtype(buf, ctx.spec) == Some(SpecDType::F16)))
+                        {
+                            sv
+                        } else {
+                            RegState::opaque("unsupported conversion in ranked kernel")
+                        }
+                    }
                     _ => sv,
                 };
                 write_reg(dst, out, inst, state);
@@ -4180,6 +4671,24 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
         "shfl" => {
             if let (Some(dst_op), Some(src_op)) = (inst.operands.first(), inst.operands.get(1)) {
                 let mut sv = eval_operand(src_op, state, vars);
+                // A shuffle cannot preserve the source thread's packed coordinates.
+                sv.e4m3_load = None;
+                if sv.argmax_track.is_none()
+                    && let Operand::Reg(src) = src_op
+                    && let Some(t) = ArgMaxTrack::seed_warp(&sv, state, ctx)
+                {
+                    sv.argmax_track = Some(Box::new(t));
+                    state.regs.insert(src.clone(), sv.clone());
+                }
+                if let Some(t) = &sv.argmax_track {
+                    sv = t
+                        .shuffle(inst, state, vars)
+                        .unwrap_or_else(|| RegState::opaque("unsupported ArgMax shuffle"));
+                } else if state.track_topk {
+                    // A shuffle must not retain the sender's raw tid or load
+                    // expression, even before the first recognized pair.
+                    sv = RegState::opaque("untracked shuffle in ranked kernel");
+                }
                 sv.shfl_bfly_xor = if inst.has_modifier("bfly") {
                     match inst.operands.get(2) {
                         Some(Operand::ImmInt(d)) if *d > 0 && (*d as u64).is_power_of_two() => {
@@ -4483,18 +4992,39 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             ) {
                 let va = eval_operand(a, state, vars);
                 let vb = eval_operand(b, state, vars);
+                if va.argmax_track.is_some() || vb.argmax_track.is_some() {
+                    let rv = if inst.modifiers == ["f32"] && inst.guard.is_none() {
+                        ArgMaxTrack::maximum(&va, &vb)
+                    } else {
+                        None
+                    };
+                    write_reg(
+                        dst,
+                        rv.unwrap_or_else(|| RegState::opaque("unpaired ArgMax max")),
+                        inst,
+                        state,
+                    );
+                    return;
+                }
+                let fc = if state.track_topk && inst.modifiers == ["f32"] {
+                    let fa = va.to_float_cond(false);
+                    let fb = vb.to_float_cond(false);
+                    FloatCondVal::try_select(CmpOp::Gt, fa.clone(), fb.clone(), fa, fb)
+                        .map(Box::new)
+                } else {
+                    None
+                };
                 if let Some(prs) = try_fold_peer_reduce(&va, &vb, PeerReduceKind::Max, vars) {
                     let mat = materialize_partial_reduce(&prs, vars, ctx);
                     let mut rv = RegState::from_expr(mat);
                     rv.partial_reduce = Some(prs);
+                    rv.float_cond = fc;
                     write_reg(dst, rv, inst, state);
                 } else {
-                    write_reg(
-                        dst,
-                        RegState::from_expr(expr_binary(BinaryMathOp::Max, va.expr, vb.expr)),
-                        inst,
-                        state,
-                    );
+                    let mut rv =
+                        RegState::from_expr(expr_binary(BinaryMathOp::Max, va.expr, vb.expr));
+                    rv.float_cond = fc;
+                    write_reg(dst, rv, inst, state);
                 }
             }
         }
@@ -4506,18 +5036,39 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             ) {
                 let va = eval_operand(a, state, vars);
                 let vb = eval_operand(b, state, vars);
+                if va.argmax_track.is_some() || vb.argmax_track.is_some() {
+                    let rv = if inst.modifiers == ["u32"] && inst.guard.is_none() {
+                        ArgMaxTrack::min_index(&va, &vb)
+                    } else {
+                        None
+                    };
+                    write_reg(
+                        dst,
+                        rv.unwrap_or_else(|| RegState::opaque("unpaired ArgMax min")),
+                        inst,
+                        state,
+                    );
+                    return;
+                }
+                let fc = if state.track_topk && inst.modifiers == ["f32"] {
+                    let fa = va.to_float_cond(false);
+                    let fb = vb.to_float_cond(false);
+                    FloatCondVal::try_select(CmpOp::Lt, fa.clone(), fb.clone(), fa, fb)
+                        .map(Box::new)
+                } else {
+                    None
+                };
                 if let Some(prs) = try_fold_peer_reduce(&va, &vb, PeerReduceKind::Min, vars) {
                     let mat = materialize_partial_reduce(&prs, vars, ctx);
                     let mut rv = RegState::from_expr(mat);
                     rv.partial_reduce = Some(prs);
+                    rv.float_cond = fc;
                     write_reg(dst, rv, inst, state);
                 } else {
-                    write_reg(
-                        dst,
-                        RegState::from_expr(expr_binary(BinaryMathOp::Min, va.expr, vb.expr)),
-                        inst,
-                        state,
-                    );
+                    let mut rv =
+                        RegState::from_expr(expr_binary(BinaryMathOp::Min, va.expr, vb.expr));
+                    rv.float_cond = fc;
+                    write_reg(dst, rv, inst, state);
                 }
             }
         }
@@ -4530,7 +5081,25 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             ) {
                 let va = eval_operand(a, state, vars);
                 let vb = eval_operand(b, state, vars);
-                let rv = eval_selp(va, vb, p, state, vars, ctx);
+                let prefer_idx = inst.has_modifier("u32")
+                    || inst.has_modifier("s32")
+                    || inst.has_modifier("b32")
+                    || inst.has_modifier("u64")
+                    || inst.has_modifier("s64");
+                let rv = if va.argmax_track.is_some() || vb.argmax_track.is_some() {
+                    if let Operand::Reg(pr) = p
+                        && inst.modifiers == ["u32"]
+                        && inst.guard.is_none()
+                        && let Some(fp) = state.float_preds.get(pr)
+                        && let Some(rv) = ArgMaxTrack::select(&va, &vb, fp)
+                    {
+                        rv
+                    } else {
+                        RegState::opaque("unpaired ArgMax index selection")
+                    }
+                } else {
+                    eval_selp(va, vb, p, prefer_idx, state)
+                };
                 write_reg(dst, rv, inst, state);
             }
         }
@@ -4538,12 +5107,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             if let Some(Operand::Tuple(d_items)) = inst.operands.first() {
                 let k_bid = ctx.fresh_bound_id();
                 match eval_mma(inst, vars, ctx.spec, k_bid, |o| {
-                    let rv = eval_operand(o, state, vars);
-                    MmaOperandView {
-                        expr: rv.expr,
-                        width_bytes: rv.load_width_bytes,
-                        ldmatrix_frag: rv.ldmatrix_frag,
-                    }
+                    eval_operand(o, state, vars).into_mma_view()
                 }) {
                     Ok(frags) => {
                         for (it, frag) in d_items.iter().zip(frags) {
@@ -4615,14 +5179,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                             vars,
                             ctx.spec,
                             k_bid,
-                            |o| {
-                                let rv = eval_operand(o, state, vars);
-                                MmaOperandView {
-                                    expr: rv.expr,
-                                    width_bytes: rv.load_width_bytes,
-                                    ldmatrix_frag: rv.ldmatrix_frag,
-                                }
-                            },
+                            |o| eval_operand(o, state, vars).into_mma_view(),
                         )
                     } else {
                         Err("wgmma B operand missing verified synced SMEM tile".to_string())
@@ -4652,6 +5209,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             if let Some(Operand::Reg(p)) = inst.operands.first() {
                 state.known_preds.remove(p);
                 state.pred_cmps.remove(p);
+                state.float_preds.remove(p);
                 if let Some(pv) = ctx.lowered.sites.setp_preds.get(&inst.site_id)
                     && let Some(formula) = ctx.expand_pred_val(pv, state)
                 {
@@ -4671,12 +5229,25 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                     let va = eval_operand(a, state, vars);
                     let vb = eval_operand(b, state, vars);
                     let peer_xor = va.shfl_bfly_xor.or(vb.shfl_bfly_xor);
+                    let lhs_fc = va.float_cond.clone();
+                    let rhs_fc = vb.float_cond.clone();
                     state.float_preds.insert(
                         p.clone(),
                         FloatPred {
                             op: cmp_op,
+                            compared: if inst.guard.is_none()
+                                && inst.has_modifier("f32")
+                                && inst.modifiers.len() == 2
+                                && inst.operands.len() == 3
+                            {
+                                ArgMaxTrack::compare(&va, &vb)
+                            } else {
+                                None
+                            },
                             lhs: va.expr,
                             rhs: vb.expr,
+                            lhs_fc,
+                            rhs_fc,
                             peer_xor,
                         },
                     );
@@ -4918,9 +5489,8 @@ fn eval_selp(
     va: RegState,
     vb: RegState,
     p_op: &Operand,
+    prefer_idx: bool,
     state: &LiftState,
-    vars: &VarTable,
-    ctx: &mut LiftCtx<'_>,
 ) -> RegState {
     let is_peer_xor_pred = matches!(
         p_op,
@@ -4928,6 +5498,9 @@ fn eval_selp(
     );
     if !is_peer_xor_pred
         && va.expr == vb.expr
+        && va.e4m3_load == vb.e4m3_load
+        && va.float_cond == vb.float_cond
+        && va.idx_expr == vb.idx_expr
         && va.argmax_track.is_none()
         && vb.argmax_track.is_none()
     {
@@ -4946,75 +5519,48 @@ fn eval_selp(
         return RegState::from_expr(f.build_ite(va.expr, vb.expr));
     }
     if let Some(fp) = state.float_preds.get(pred_reg) {
+        let selp_fc = if state.track_topk && fp.peer_xor.is_none() {
+            let lhs_fc = fp
+                .lhs_fc
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| FloatCondVal::Expr(fp.lhs.clone()));
+            let rhs_fc = fp
+                .rhs_fc
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| FloatCondVal::Expr(fp.rhs.clone()));
+            FloatCondVal::try_select(
+                fp.op,
+                lhs_fc,
+                rhs_fc,
+                va.to_float_cond(prefer_idx),
+                vb.to_float_cond(prefer_idx),
+            )
+            .map(Box::new)
+        } else {
+            None
+        };
         // 1. Floating-point `max`/`min` via `setp.gt/lt.f32` + `selp.f32`.
         if matches!(fp.op, CmpOp::Gt | CmpOp::Ge) && fp.lhs == va.expr && fp.rhs == vb.expr {
-            return RegState::from_expr(expr_binary(BinaryMathOp::Max, vb.expr, va.expr));
+            let mut rv = RegState::from_expr(expr_binary(BinaryMathOp::Max, vb.expr, va.expr));
+            rv.float_cond = selp_fc;
+            return rv;
         }
         if matches!(fp.op, CmpOp::Lt | CmpOp::Le) && fp.lhs == vb.expr && fp.rhs == va.expr {
-            return RegState::from_expr(expr_binary(BinaryMathOp::Max, vb.expr, va.expr));
+            let mut rv = RegState::from_expr(expr_binary(BinaryMathOp::Max, vb.expr, va.expr));
+            rv.float_cond = selp_fc;
+            return rv;
         }
         if matches!(fp.op, CmpOp::Lt | CmpOp::Le) && fp.lhs == va.expr && fp.rhs == vb.expr {
-            return RegState::from_expr(expr_binary(BinaryMathOp::Min, vb.expr, va.expr));
+            let mut rv = RegState::from_expr(expr_binary(BinaryMathOp::Min, vb.expr, va.expr));
+            rv.float_cond = selp_fc;
+            return rv;
         }
         if matches!(fp.op, CmpOp::Gt | CmpOp::Ge) && fp.lhs == vb.expr && fp.rhs == va.expr {
-            return RegState::from_expr(expr_binary(BinaryMathOp::Min, vb.expr, va.expr));
-        }
-
-        // 2. Coupled `ArgMaxOver` winning-index selection (`TopK(k=1)`).
-        if matches!(fp.op, CmpOp::Gt | CmpOp::Ge) {
-            if let Some(d) = fp.peer_xor
-                && let Some(lane_var) = vars.id_of("laneid")
-            {
-                let prev_mask = va
-                    .argmax_track
-                    .as_ref()
-                    .or(vb.argmax_track.as_ref())
-                    .map(|a| a.covered_mask)
-                    .unwrap_or(0);
-                let base_score = va
-                    .argmax_track
-                    .as_ref()
-                    .or(vb.argmax_track.as_ref())
-                    .map(|a| a.score_expr.clone())
-                    .unwrap_or_else(|| fp.lhs.clone());
-                let new_mask = prev_mask | d;
-                let w = i64::from(new_mask) + 1;
-                let mut rv = if (w as u64).is_power_of_two() {
-                    let bid = ctx.fresh_bound_id();
-                    let lv = IdxExpr::var(lane_var);
-                    let lo = lv.floor_div_with_vars(w, vars).scale(w);
-                    let hi = lo.add(&IdxExpr::constant(w));
-                    let body =
-                        subst_reduced_coord(&base_score, lane_var, &IdxExpr::bound(bid), vars);
-                    RegState::from_expr(TensorExpr::Reduce {
-                        kind: ExprReduceKind::ArgMax,
-                        bound_id: bid,
-                        lo,
-                        hi,
-                        step: 1,
-                        body: Box::new(body),
-                    })
-                } else {
-                    RegState::opaque("incomplete warp argmax butterfly")
-                };
-                rv.argmax_track = Some(ArgMaxTrack {
-                    score_expr: base_score,
-                    idx_expr: IdxExpr::var(lane_var),
-                    covered_mask: new_mask,
-                    reduced_var: Some(lane_var),
-                });
-                return rv;
-            }
-            if let Some(cand_idx) = va.idx_expr.clone() {
-                let mut rv = RegState::opaque("loop argmax candidate index");
-                rv.argmax_track = Some(ArgMaxTrack {
-                    score_expr: fp.lhs.clone(),
-                    idx_expr: cand_idx,
-                    covered_mask: 0,
-                    reduced_var: None,
-                });
-                return rv;
-            }
+            let mut rv = RegState::from_expr(expr_binary(BinaryMathOp::Min, vb.expr, va.expr));
+            rv.float_cond = selp_fc;
+            return rv;
         }
 
         // 3. `PointwiseOp::Where` (`cond != 0.0 ? t : f` or `cond == 0.0 ? f : t`) matching `spec_lower`.
@@ -5056,9 +5602,14 @@ fn eval_selp(
                 CmpOp::Ne => None,
             };
             if let Some((bop, l, r)) = cmp_bin {
-                return RegState::from_expr(expr_binary(bop, l, r));
+                let mut rv = RegState::from_expr(expr_binary(bop, l, r));
+                rv.float_cond = selp_fc;
+                return rv;
             }
         }
+        let mut rv = RegState::opaque(format!("selp on unmodeled predicate `{pred_reg}`"));
+        rv.float_cond = selp_fc;
+        return rv;
     }
     RegState::opaque(format!("selp on unmodeled predicate `{pred_reg}`"))
 }
@@ -5672,6 +6223,14 @@ fn lift_tma_store(
         SmemRegionContent::ClusterSlotMap { .. } | SmemRegionContent::SmemTile2D(_) => {
             record_opaque("TMA store from unsupported shared memory tile kind", ctx);
         }
+        SmemRegionContent::WarpWinners { .. }
+        | SmemRegionContent::TopKArray { .. }
+        | SmemRegionContent::TopKProbeSlot { .. } => {
+            record_opaque(
+                "TMA store from TopK shared-memory array is unsupported",
+                ctx,
+            );
+        }
         SmemRegionContent::Opaque(r) => record_opaque(r, ctx),
     }
 }
@@ -5888,11 +6447,614 @@ fn read_smem_region(
                 read_width_bytes,
             )
         }
+        SmemRegionContent::TopKArray {
+            output,
+            largest,
+            tie_break,
+            bound_id,
+            lo,
+            hi,
+            cap,
+            body,
+            stride_bytes,
+            base_bytes,
+            owner_tid_const,
+            synced,
+        } => {
+            let same_owner = owner_tid_const.is_some()
+                && vars.id_of("tid.x").and_then(|v| state.proven_var_const(v)) == *owner_tid_const;
+            if !synced && !same_owner {
+                return RegState::opaque("shared load from TopKArray before sync");
+            }
+            if read_sw != SwizzleKind::Linear || read_width_bytes != 4 {
+                return RegState::opaque("invalid shared load from TopKArray");
+            }
+            let rel = read_off.sub(&IdxExpr::constant(*base_bytes));
+            let Some(rank) = rel.div_exact(*stride_bytes) else {
+                return RegState::opaque("misaligned TopKArray read offset");
+            };
+            let rank_norm = rank.normalize_atomic(vars);
+            let cap_norm = cap.normalize_atomic(vars);
+            let non_neg = rank_norm
+                .single_var_affine()
+                .is_some_and(|(id, coeff, offset)| {
+                    coeff > 0
+                        && offset >= 0
+                        && vars
+                            .get(id)
+                            .and_then(|v| v.min_val)
+                            .is_some_and(|lo| lo >= 0)
+                })
+                || rank_norm
+                    .static_bounds(vars)
+                    .is_some_and(|(lo_r, _)| lo_r >= 0)
+                || state.known_cmps.iter().any(|kc| {
+                    idx_guard_implies_other(
+                        kc,
+                        &IdxGuard::new(rank_norm.clone(), CmpOp::Ge, IdxExpr::zero()),
+                    ) == Some(true)
+                });
+            let lt_cap = if let (Some(rc), Some(cc)) = (rank_norm.as_const(), cap_norm.as_const()) {
+                rc < cc
+            } else {
+                let goal = IdxGuard::new(rank_norm.clone(), CmpOp::Lt, cap_norm.clone());
+                state.known_cmps.iter().any(|kc| {
+                    idx_guard_implies_other(
+                        &IdxGuard::new(
+                            kc.lhs.normalize_atomic(vars),
+                            kc.op,
+                            kc.rhs.normalize_atomic(vars),
+                        ),
+                        &goal,
+                    ) == Some(true)
+                }) || cap_norm
+                    .sub(&rank_norm)
+                    .static_bounds(vars)
+                    .is_some_and(|(lo_d, _)| lo_d >= 1)
+            };
+            if !non_neg || !lt_cap {
+                return RegState::opaque("TopKArray read rank not provably in [0, cap)");
+            }
+            RegState::from_expr(TensorExpr::TopK {
+                output: *output,
+                largest: *largest,
+                tie_break: *tie_break,
+                bound_id: *bound_id,
+                lo: lo.clone(),
+                hi: hi.clone(),
+                rank,
+                body: Box::new(body.clone()),
+            })
+        }
+        SmemRegionContent::WarpWinners { winner, synced } => {
+            if *synced
+                && read_sw == SwizzleKind::Linear
+                && read_width_bytes == 4
+                && let Some(rv) = winner.reload(read_off, state, vars)
+            {
+                rv
+            } else {
+                RegState::opaque("invalid cross-warp ArgMax read")
+            }
+        }
+        SmemRegionContent::TopKProbeSlot {
+            sym_expr,
+            sym_idx,
+            stride_bytes,
+            base_bytes,
+            expected_idx,
+        } => {
+            if read_sw != SwizzleKind::Linear
+                || read_width_bytes != 4
+                || state
+                    .smem_probe_stores
+                    .as_ref()
+                    .is_some_and(|stores| !stores.is_empty())
+            {
+                return RegState::opaque("invalid or reordered TopK probe read");
+            }
+            let expected_off = expected_idx
+                .scale(*stride_bytes)
+                .add(&IdxExpr::constant(*base_bytes))
+                .normalize_atomic(vars);
+            if read_off.normalize_atomic(vars) != expected_off {
+                return RegState::opaque("TopK probe read offset mismatch");
+            }
+            let mut rv = RegState::from_expr(sym_expr.clone());
+            rv.idx_expr = sym_idx.clone();
+            rv
+        }
         SmemRegionContent::SmemTile2D(_) | SmemRegionContent::MultiThreadArrayND { .. } => {
             RegState::opaque("scalar ld.shared from matrix-tiled SMEM region")
         }
         SmemRegionContent::Opaque(r) => RegState::opaque(r.clone()),
     }
+}
+
+fn eval_float_pred_op(op: Option<&Operand>, state: &LiftState) -> Option<FloatPred> {
+    match op {
+        Some(Operand::Reg(r) | Operand::Ident(r)) => {
+            if let Some(stripped) = r.strip_prefix('!') {
+                let mut fp = state.float_preds.get(stripped)?.clone();
+                fp.op = fp.op.negate();
+                Some(fp)
+            } else {
+                state.float_preds.get(r).cloned()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn direct_ranked_loop(lowered: &LoweredKernel, header: usize, tr: &LoopTripRange) -> bool {
+    // The symbolic probe starts at body_entry. Do not elide updates to
+    // scores or indices in the header, including on the final exit test.
+    lowered.cfg.blocks[header].inst_indices.len() == 1
+        && super::scatter::direct_loop_test(lowered, header)
+        && lowered.sites.loop_headers.get(&header).is_some_and(|h| {
+            h.induction_vars.len() == 1
+                && h.cond
+                    .as_ref()
+                    .is_some_and(|cmp| IdxExpr::from_linear(&cmp.lhs) == IdxExpr::var(tr.iv_var))
+        })
+        && !idx_mentions_var(&tr.hi, tr.iv_var)
+}
+
+/// Probes one iteration of a canonical `step == 1` loop with symbolic pre-iteration register
+/// placeholders and delegates weak-order verification to `topk::analyze_register_topk_loop`.
+#[allow(clippy::too_many_arguments)]
+fn try_lift_register_topk_loop(
+    cfg: &Cfg,
+    header: usize,
+    hdr_meta: &LoopHeaderMeta,
+    tr: &LoopTripRange,
+    inner_loops: &BTreeSet<usize>,
+    pre: &LiftState,
+    s1: &LiftState,
+    probe_ctx: &mut LiftCtx<'_>,
+    depth: usize,
+) -> Option<super::topk::RegisterTopKResult> {
+    if !s1.regs.values().any(|rv| rv.float_cond.is_some())
+        || !direct_ranked_loop(probe_ctx.lowered, header, tr)
+    {
+        return None;
+    }
+    let vars = &probe_ctx.lowered.var_table;
+    let iv_regs: BTreeSet<&String> = hdr_meta.induction_vars.keys().collect();
+    let mut probe = pre.clone();
+    for (iv_reg, &(_, _, iv_id)) in &hdr_meta.induction_vars {
+        probe
+            .regs
+            .insert(iv_reg.clone(), RegState::from_idx(IdxExpr::var(iv_id)));
+    }
+    // Seed *all* written registers: iteration zero can leave an index unchanged
+    // even though later iterations depend on its incoming value.
+    let mut written = BTreeSet::new();
+    for &block in cfg.loops.get(&header)? {
+        if block != header && matches!(cfg.blocks[block].term, Terminator::CondBranch { .. }) {
+            return None;
+        }
+        for inst in cfg.blocks[block].insts(&probe_ctx.lowered.entry) {
+            if inst.opcode == "shfl"
+                || (inst.guard.is_some() && inst.opcode != "bra")
+                || (inst.opcode == "setp"
+                    && (inst.operands.len() != 3 || inst.modifiers.len() != 2))
+                || (matches!(inst.opcode.as_str(), "max" | "min") && inst.modifiers != ["f32"])
+            {
+                return None;
+            }
+            if let Some(dest) = inst.operands.first() {
+                dest.for_each_defined_reg(|reg| {
+                    written.insert(reg.to_string());
+                });
+            }
+        }
+    }
+    for reg in &written {
+        if iv_regs.contains(reg) {
+            continue;
+        }
+        probe.float_preds.remove(reg);
+        probe.pred_cmps.remove(reg);
+        probe.known_preds.remove(reg);
+        let mut sym = RegState::from_expr(TensorExpr::ScalarParam(format!(
+            "{TOPK_PRE_VAL_PREFIX}{reg}"
+        )));
+        sym.idx_expr = Some(IdxExpr::load_int(
+            format!("{TOPK_PRE_IDX_PREFIX}{reg}"),
+            Vec::new(),
+        ));
+        probe.regs.insert(reg.clone(), sym);
+    }
+    walk_loop_body_once(
+        cfg,
+        header,
+        hdr_meta,
+        inner_loops,
+        &mut probe,
+        probe_ctx,
+        depth,
+    );
+    if probe_ctx.budget_exhausted {
+        return None;
+    }
+
+    let pre_exprs: BTreeMap<String, TensorExpr> = pre
+        .regs
+        .iter()
+        .map(|(k, v)| (k.clone(), v.expr.clone()))
+        .collect();
+    let pre_fcs: BTreeMap<String, FloatCondVal> = pre
+        .regs
+        .iter()
+        .map(|(k, v)| {
+            let prefer_idx = v.idx_expr.is_some() && has_opaque(&v.expr).is_some();
+            (k.clone(), v.to_float_cond(prefer_idx))
+        })
+        .collect();
+    let probe_post_fcs: BTreeMap<String, FloatCondVal> = probe
+        .regs
+        .iter()
+        .filter_map(|(k, v)| v.float_cond.as_deref().map(|fc| (k.clone(), fc.clone())))
+        .collect();
+    analyze_register_topk_loop(
+        &pre_exprs,
+        &pre_fcs,
+        &probe_post_fcs,
+        tr.iv_var,
+        &tr.lo,
+        &tr.hi,
+        tr.step,
+        &pre.known_cmps,
+        vars,
+        probe_ctx.spec,
+    )
+}
+
+fn extract_smem_topk_init(content: &SmemRegionContent, vars: &VarTable) -> Option<SmemTopKInit> {
+    match content {
+        SmemRegionContent::ThreadArray1D {
+            stride_bytes,
+            base_bytes,
+            expr: TensorExpr::Const(sc),
+            writer_var,
+            valid_lt: None,
+            synced: true,
+            pack2: None,
+        } if Some(*writer_var) == vars.id_of("tid.x") && *stride_bytes == 4 => {
+            let (lo, hi) = vars.var_bounds(*writer_var)?;
+            let (init_lo, init_hi) = (IdxExpr::constant(lo), IdxExpr::constant(hi.checked_add(1)?));
+            let f = f32::from_bits(sc.f32_bits);
+            let neg_inf = if f == f32::NEG_INFINITY {
+                true
+            } else if f == f32::INFINITY {
+                false
+            } else {
+                return None;
+            };
+            Some(SmemTopKInit::SentinelInf {
+                neg_inf,
+                stride_bytes: *stride_bytes,
+                base_bytes: *base_bytes,
+                init_lo: init_lo.normalize_atomic(vars),
+                init_hi: init_hi.normalize_atomic(vars),
+            })
+        }
+        SmemRegionContent::TopKArray {
+            output,
+            largest,
+            tie_break,
+            bound_id,
+            lo,
+            hi,
+            cap,
+            body,
+            stride_bytes,
+            base_bytes,
+            ..
+        } => Some(SmemTopKInit::PriorTopK {
+            output: *output,
+            largest: *largest,
+            tie_break: *tie_break,
+            bound_id: *bound_id,
+            lo: lo.clone(),
+            hi: hi.clone(),
+            cap: cap.clone(),
+            body: body.clone(),
+            stride_bytes: *stride_bytes,
+            base_bytes: *base_bytes,
+        }),
+        _ => None,
+    }
+}
+
+/// Probes a canonical nested `(outer: b = lo..hi, inner: t = 0..cap)` shared-memory bounded
+/// descending shift-insertion loop and delegates verification to `topk::analyze_smem_topk_loop`.
+#[allow(clippy::too_many_arguments)]
+fn try_lift_smem_topk_loop(
+    cfg: &Cfg,
+    header: usize,
+    hdr_meta: &LoopHeaderMeta,
+    tr: &LoopTripRange,
+    inner_loops: &BTreeSet<usize>,
+    pre: &LiftState,
+    probe_ctx: &mut LiftCtx<'_>,
+    depth: usize,
+) -> Option<super::topk::SmemTopKResult> {
+    let vars = &probe_ctx.lowered.var_table;
+    let outer_nodes = cfg.loops.get(&header)?;
+    // Find an immediate canonical inner loop inside `header`.
+    let inner_hdr = outer_nodes
+        .iter()
+        .copied()
+        .find(|&b| b != header && probe_ctx.lowered.sites.loop_headers.contains_key(&b))?;
+    let inner_meta = probe_ctx.lowered.sites.loop_headers.get(&inner_hdr)?;
+    let inner_nodes = cfg.loops.get(&inner_hdr)?;
+
+    if !probe_ctx.spec.numerics.require_finite
+        || probe_ctx.spec.numerics.mode != crate::spec::NumericsMode::ExactAlgebraic
+        || !direct_ranked_loop(probe_ctx.lowered, header, tr)
+        || pre.proven_var_const(vars.id_of("tid.x")?).is_none()
+        || vars.var_bounds(vars.id_of("tid.y")?)? != (0, 0)
+        || vars.var_bounds(vars.id_of("tid.z")?)? != (0, 0)
+    {
+        return None;
+    }
+    // A single unconditionally reached inner loop. Its only branches are
+    // the insertion and shift tests. No extra stores, early exits, or
+    // loop-carried temporaries may be hidden by the one-iteration probe.
+    let mut pre_inner = pre.clone();
+    let mut inner_written = BTreeSet::new();
+    let mut branches = 0;
+    for &b in outer_nodes {
+        let in_inner = inner_nodes.contains(&b);
+        let bb = &cfg.blocks[b];
+        if b != header
+            && bb
+                .successors()
+                .iter()
+                .any(|next| !outer_nodes.contains(next))
+        {
+            return None;
+        }
+        if b != header && b != inner_hdr && matches!(bb.term, Terminator::CondBranch { .. }) {
+            if !in_inner {
+                return None;
+            }
+            branches += 1;
+        }
+        for inst in bb.insts(&probe_ctx.lowered.entry) {
+            if inst.guard.is_some()
+                || !matches!(
+                    inst.opcode.as_str(),
+                    "ld" | "st" | "add" | "sub" | "mad" | "mul" | "mov" | "setp" | "cvt"
+                )
+            {
+                return None;
+            }
+            if inst.opcode == "setp" && (inst.modifiers.len() != 2 || inst.operands.len() != 3) {
+                return None;
+            }
+            if let Some(site) = probe_ctx.lowered.sites.shared_sites.get(&inst.site_id) {
+                if !in_inner
+                    || site.width_bytes != 4
+                    || site.dest_rank.is_some()
+                    || site.swizzle.is_some()
+                {
+                    return None;
+                }
+            } else if inst.opcode == "st" {
+                return None;
+            }
+            if let Some(Operand::Reg(dest)) = inst.operands.first() {
+                pre_inner.regs.remove(dest);
+                pre_inner.known_preds.remove(dest);
+                pre_inner.float_preds.remove(dest);
+                pre_inner.pred_cmps.remove(dest);
+                if in_inner {
+                    inner_written.insert(dest.clone());
+                }
+            }
+        }
+    }
+    if branches != 2 {
+        return None;
+    }
+    // Walk outer loop prologue up to `inner_hdr` to compute `score`.
+    for (iv_reg, &(_, _, iv_id)) in &hdr_meta.induction_vars {
+        pre_inner
+            .regs
+            .insert(iv_reg.clone(), RegState::from_idx(IdxExpr::var(iv_id)));
+    }
+    let _ = walk_region(
+        cfg,
+        hdr_meta.body_entry,
+        Some(inner_hdr),
+        inner_loops,
+        &mut pre_inner,
+        probe_ctx,
+        depth + 1,
+    );
+    if probe_ctx.budget_exhausted {
+        return None;
+    }
+    let inner_tr = extract_loop_trip_range(inner_meta, &pre_inner, probe_ctx)?;
+    if !direct_ranked_loop(probe_ctx.lowered, inner_hdr, &inner_tr)
+        || inner_tr.step != 1
+        || !inner_tr.lo.normalize_atomic(vars).is_zero()
+    {
+        return None;
+    }
+    let cap = inner_tr.hi.normalize_atomic(vars);
+    if idx_mentions_var(&cap, tr.iv_var)
+        || !provably_idx_ge(
+            &cap,
+            &IdxExpr::constant(1),
+            &pre_inner.known_cmps,
+            vars,
+            probe_ctx.spec,
+        )
+    {
+        return None;
+    }
+    let j_expr = cap
+        .sub(&IdxExpr::constant(1))
+        .sub(&IdxExpr::var(inner_tr.iv_var).normalize_atomic(vars));
+
+    // Collect candidate shared-memory regions written inside `inner_hdr`.
+    let mut inner_smem_regions: BTreeSet<u32> = BTreeSet::new();
+    for &b in inner_nodes {
+        for inst in cfg.blocks[b].insts(&probe_ctx.lowered.entry) {
+            if let Some(sm) = probe_ctx.lowered.sites.shared_sites.get(&inst.site_id) {
+                inner_smem_regions.insert(sm.region_id);
+            }
+        }
+    }
+    if inner_smem_regions.is_empty() || inner_smem_regions.len() > 2 {
+        return None;
+    }
+
+    // Identify `best_region` from `pre.smem` (initialized to `-inf`/`+inf` or prior `TopKArray(Value)`).
+    let mut best_cand: Option<(u32, SmemSpan, SmemTopKInit)> = None;
+    for &rid in &inner_smem_regions {
+        if let Some(slices) = pre.smem.get(&rid) {
+            for entry in slices {
+                if let Some(init) = extract_smem_topk_init(&entry.content, vars)
+                    && !matches!(
+                        init,
+                        SmemTopKInit::PriorTopK {
+                            output: TopKOutputKind::Index,
+                            ..
+                        }
+                    )
+                {
+                    best_cand = Some((rid, entry.span, init));
+                    break;
+                }
+            }
+        }
+    }
+    let (best_rid, best_span, best_init) = best_cand?;
+    let (best_stride, best_base) = match &best_init {
+        SmemTopKInit::SentinelInf {
+            stride_bytes,
+            base_bytes,
+            ..
+        }
+        | SmemTopKInit::PriorTopK {
+            stride_bytes,
+            base_bytes,
+            ..
+        } => (*stride_bytes, *base_bytes),
+    };
+
+    // The companion index array must have its own shared region.
+    let out_rid_opt = inner_smem_regions.iter().copied().find(|&r| r != best_rid);
+    let out_init_owned: Option<(u32, SmemSpan, i64, i64, Option<SmemTopKInit>)> =
+        if let Some(out_rid) = out_rid_opt {
+            if let Some(slices) = pre.smem.get(&out_rid)
+                && let Some(entry) = slices.first()
+            {
+                let prior = extract_smem_topk_init(&entry.content, vars);
+                let (stride, base) = match &entry.content {
+                    SmemRegionContent::ThreadArray1D {
+                        stride_bytes,
+                        base_bytes,
+                        ..
+                    }
+                    | SmemRegionContent::TopKArray {
+                        stride_bytes,
+                        base_bytes,
+                        ..
+                    } => (*stride_bytes, *base_bytes),
+                    SmemRegionContent::ConstSlots {
+                        elem_bytes, slots, ..
+                    } => (*elem_bytes, slots.keys().next().copied().unwrap_or(0)),
+                    _ => (4, 0),
+                };
+                Some((out_rid, entry.span, stride, base, prior))
+            } else {
+                Some((out_rid, SmemSpan::whole(), 4, 0, None))
+            }
+        } else {
+            None
+        };
+
+    // Seed probe slots for `best_region` and optional `out_region` and probe inner loop once.
+    pre_inner.write_smem_slice(
+        best_rid,
+        best_span,
+        SmemRegionContent::TopKProbeSlot {
+            sym_expr: TensorExpr::ScalarParam(format!("{TOPK_SMEM_VAL_PREFIX}{best_rid}")),
+            sym_idx: None,
+            stride_bytes: best_stride,
+            base_bytes: best_base,
+            expected_idx: j_expr.clone(),
+        },
+    );
+    if let Some((out_rid, out_span, out_stride, out_base, _)) = &out_init_owned {
+        pre_inner.write_smem_slice(
+            *out_rid,
+            *out_span,
+            SmemRegionContent::TopKProbeSlot {
+                sym_expr: TensorExpr::Opaque(format!("smem idx `{out_rid}`")),
+                sym_idx: Some(IdxExpr::load_int(
+                    format!("{TOPK_SMEM_IDX_PREFIX}{out_rid}"),
+                    Vec::new(),
+                )),
+                stride_bytes: *out_stride,
+                base_bytes: *out_base,
+                expected_idx: j_expr,
+            },
+        );
+    }
+    for dest in inner_written {
+        pre_inner.regs.remove(&dest);
+        pre_inner.known_preds.remove(&dest);
+        pre_inner.float_preds.remove(&dest);
+        pre_inner.pred_cmps.remove(&dest);
+    }
+    pre_inner.smem_probe_stores = Some(Vec::new());
+    for (iv_reg, &(_, _, iv_id)) in &inner_meta.induction_vars {
+        pre_inner
+            .regs
+            .insert(iv_reg.clone(), RegState::from_idx(IdxExpr::var(iv_id)));
+    }
+    let mut nested_loops = inner_loops.clone();
+    nested_loops.insert(inner_hdr);
+    walk_loop_body_once(
+        cfg,
+        inner_hdr,
+        inner_meta,
+        &nested_loops,
+        &mut pre_inner,
+        probe_ctx,
+        depth + 1,
+    );
+    if probe_ctx.budget_exhausted {
+        return None;
+    }
+    let stores = pre_inner.smem_probe_stores.take()?;
+    let out_info_ref = out_init_owned
+        .as_ref()
+        .map(|(rid, _, stride, base, init)| (*rid, *stride, *base, init.as_ref()));
+    analyze_smem_topk_loop(
+        tr.iv_var,
+        &tr.lo,
+        &tr.hi,
+        tr.step,
+        inner_tr.iv_var,
+        &inner_tr.lo,
+        &cap,
+        inner_tr.step,
+        best_rid,
+        &best_init,
+        out_info_ref,
+        &stores,
+        &pre.known_cmps,
+        vars,
+        probe_ctx.spec,
+    )
 }
 
 fn try_fold_peer_reduce(

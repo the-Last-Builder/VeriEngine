@@ -38,7 +38,7 @@ struct OpParamLayout {
     sync_params: BTreeMap<String, ParamIdx>,
 }
 
-fn map_buffer_access_to_makos(access: BufferAccess) -> Access {
+pub(crate) fn map_buffer_access_to_makos(access: BufferAccess) -> Access {
     match access {
         BufferAccess::In => Access::In,
         BufferAccess::Out => Access::Out,
@@ -498,7 +498,7 @@ fn translate_shape_dim_expr(
     }
 }
 
-fn map_spec_dtype_to_makos(dtype: SpecDType) -> DType {
+pub(crate) fn map_spec_dtype_to_makos(dtype: SpecDType) -> DType {
     match dtype {
         SpecDType::U8 => DType::U8,
         SpecDType::U16 => DType::U16,

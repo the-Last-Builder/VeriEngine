@@ -12,17 +12,20 @@
     )
 )]
 
-//! `verikernel` CLI binary: formally verify `sm_120`/`sm_120a` PTX against `OpSpec` +
-//! `LaunchBinding` (`verify`) and gate `.cubin` compilation + `makos` `OpCandidate` emission
+//! `verikernel` CLI binary: formally verify Hopper/Blackwell PTX against `OpSpec` +
+//! `LaunchBinding` (`verify`), derive fused mathematical `OpSpec`s + `StepGraph` fusion plans
+//! (`fuse-spec`), and gate `.cubin` compilation + `makos` `OpCandidate`/`FusePatternSpec` emission
 //! (`compile`).
 
 use clap::error::ErrorKind;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use verikernel::smt::SolverMode;
+use verikernel::spec::CastElisionPolicy;
 use verikernel_cli::runner::{
-    CompileArgs, VerifyArgs, format_cli_arg_error, parse_domains_csv, run_compile, run_verify,
+    CompileArgs, FuseSpecArgs, FuseSpecMode, VerifyArgs, format_cli_arg_error, parse_domains_csv,
+    run_compile, run_fuse_spec, run_verify,
 };
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -42,11 +45,26 @@ impl From<SolverArg> for SolverMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CastElisionArg {
+    Mathematical,
+    Preserve,
+}
+
+impl From<CastElisionArg> for CastElisionPolicy {
+    fn from(value: CastElisionArg) -> Self {
+        match value {
+            CastElisionArg::Mathematical => CastElisionPolicy::Mathematical,
+            CastElisionArg::Preserve => CastElisionPolicy::Preserve,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "verikernel",
     version,
-    about = "Formal PTX verification and verified cubin/OpCandidate compilation for sm_120a"
+    about = "Formal PTX verification, mathematical OpSpec fusion, and verified cubin/makos compilation"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -73,7 +91,8 @@ enum Command {
         json: bool,
     },
     /// Verify a PTX kernel under full dual-SMT across all 5 domains, compile it to a zero-spill
-    /// .cubin for `launch.target_sm`, and optionally emit a makos OpCandidate.
+    /// .cubin for `launch.target_sm`, and optionally emit makos OpCandidate / FusePatternSpec /
+    /// OptRecipe artifacts.
     Compile {
         #[arg(long)]
         ptx: PathBuf,
@@ -86,11 +105,53 @@ enum Command {
         #[arg(long)]
         out_candidate: Option<PathBuf>,
         #[arg(long)]
+        fusion_plan: Option<PathBuf>,
+        #[arg(long)]
+        out_fuse_pattern: Option<PathBuf>,
+        #[arg(long)]
+        out_recipe: Option<PathBuf>,
+        #[arg(long)]
         op: Option<String>,
         #[arg(long)]
         module_name: Option<String>,
         #[arg(long, default_value_t = 5000)]
         timeout_ms: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deterministically fuse component OpSpecs under mathematical composition semantics
+    /// (standalone via `--request` or driven by a verified makos `StepGraph` via `--graph`).
+    FuseSpec {
+        /// Standalone Layer 1 JSON fusion request manifest.
+        #[arg(long, conflicts_with_all = ["graph", "program", "ops", "specs", "fused_op", "out_plan"])]
+        request: Option<PathBuf>,
+        /// Layer 2 makos `StepGraph` JSON file.
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        /// Target `Step` program name inside `--graph`.
+        #[arg(long)]
+        program: Option<String>,
+        /// Comma-separated contiguous op sequence to fuse (e.g. `residual_add,rmsnorm`).
+        #[arg(long)]
+        ops: Option<String>,
+        /// Directory of `<op>.json` / `<op>/spec.json` files or a JSON spec-map manifest.
+        #[arg(long)]
+        specs: Option<PathBuf>,
+        /// Resulting fused operator name (required with `--graph`).
+        #[arg(long)]
+        fused_op: Option<String>,
+        /// Fuse all matching occurrences in `--program` (default `true`).
+        #[arg(long, default_value_t = true, action = ArgAction::Set)]
+        all_occurrences: bool,
+        /// Policy for internal storage-epilogue casts (`mathematical` or `preserve`).
+        #[arg(long, value_enum, default_value_t = CastElisionArg::Mathematical)]
+        cast_elision: CastElisionArg,
+        /// Destination path for the machine-derived fused `OpSpec` JSON.
+        #[arg(long)]
+        out_spec: PathBuf,
+        /// Optional destination path for the tamper-evident `FusionPlan` JSON (with `--graph`).
+        #[arg(long)]
+        out_plan: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -112,6 +173,7 @@ fn main() -> ExitCode {
             let command = match raw_args.get(1).map(String::as_str) {
                 Some("compile") => "compile",
                 Some("verify") => "verify",
+                Some("fuse-spec") => "fuse-spec",
                 _ => "cli",
             };
             let outcome =
@@ -150,6 +212,9 @@ fn main() -> ExitCode {
             launch,
             out_cubin,
             out_candidate,
+            fusion_plan,
+            out_fuse_pattern,
+            out_recipe,
             op,
             module_name,
             timeout_ms,
@@ -160,11 +225,71 @@ fn main() -> ExitCode {
             launch_path: launch,
             out_cubin,
             out_candidate,
+            fusion_plan,
+            out_fuse_pattern,
+            out_recipe,
             op_name: op,
             module_name,
             timeout_ms,
             json,
         }),
+        Command::FuseSpec {
+            request,
+            graph,
+            program,
+            ops,
+            specs,
+            fused_op,
+            all_occurrences,
+            cast_elision,
+            out_spec,
+            out_plan,
+            json,
+        } => {
+            if let Some(request_path) = request {
+                run_fuse_spec(&FuseSpecArgs {
+                    mode: FuseSpecMode::Standalone { request_path },
+                    out_spec,
+                    json,
+                })
+            } else {
+                match (graph, program, ops, specs, fused_op) {
+                    (
+                        Some(graph_path),
+                        Some(program),
+                        Some(ops_csv),
+                        Some(specs_path),
+                        Some(fused_op),
+                    ) => {
+                        let op_sequence: Vec<String> = ops_csv
+                            .split(',')
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        run_fuse_spec(&FuseSpecArgs {
+                            mode: FuseSpecMode::StepGraph {
+                                graph_path,
+                                program,
+                                op_sequence,
+                                specs_path,
+                                fused_op,
+                                all_occurrences,
+                                cast_elision: CastElisionPolicy::from(cast_elision),
+                                out_plan,
+                            },
+                            out_spec,
+                            json,
+                        })
+                    }
+                    _ => format_cli_arg_error(
+                        "fuse-spec",
+                        None,
+                        "specify either `--request <manifest.json>` or all of `--graph`, `--program`, `--ops`, `--specs`, and `--fused-op`".to_owned(),
+                        json,
+                    ),
+                }
+            }
+        }
     };
 
     print!("{}", outcome.stdout);

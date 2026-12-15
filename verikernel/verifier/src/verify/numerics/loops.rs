@@ -18,7 +18,7 @@ use crate::hw_numerics::{
 };
 use crate::ptx::VarTable;
 use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst, WgmmaDescriptor};
-use crate::ptx::cfg::{CanonicalLoopShape, Cfg};
+use crate::ptx::cfg::{CanonicalLoopShape, Cfg, Terminator};
 use crate::ptx::lower::LoopHeaderMeta;
 use crate::ptx::sym::{expr_sub, expr_subst_var};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -524,6 +524,8 @@ pub(super) enum LoopRecurrence {
     },
     /// Register updated solely via `add`/`fma`/`mad`/`mma.sync` in must-execute blocks.
     AdditiveFold(Box<AdditiveFoldSpec>),
+    /// Interval only: optional tail steps cannot use a single tile's quantitative error tags.
+    GuardedSoftmax { abs_max: Dy, denominator: bool },
     /// Coupled online-softmax denominator `l = l * alpha + prob` (`alpha in [0, 1]`, `prob >= 0`).
     OnlineSoftmaxDenom {
         prob_hi: Dy,
@@ -854,6 +856,16 @@ fn summarize_by_recurrence(
 fn recurrence_subsumed(new_rec: &LoopRecurrence, old_rec: &LoopRecurrence) -> bool {
     match (new_rec, old_rec) {
         (
+            LoopRecurrence::GuardedSoftmax {
+                abs_max: a,
+                denominator: da,
+            },
+            LoopRecurrence::GuardedSoftmax {
+                abs_max: b,
+                denominator: db,
+            },
+        ) => da == db && a <= b,
+        (
             LoopRecurrence::IdempotentMinMax {
                 is_max: m1,
                 nan_prop: n1,
@@ -1056,6 +1068,19 @@ fn apply_recurrence_bounds(
     let min_t = if at_exit { trips.min_trips } else { 0 };
     for (reg, rec) in recurrences {
         let computed = match rec {
+            LoopRecurrence::GuardedSoftmax {
+                abs_max,
+                denominator,
+            } => {
+                let lo = if *denominator {
+                    if min_t > 0 { Dy::ONE } else { Dy::ZERO }
+                } else {
+                    abs_max.neg()
+                };
+                let mut est = FloatInterval::finite_interval(lo, *abs_max);
+                est.err = None;
+                wrap_float_reg(FloatFormat::F32, est)
+            }
             LoopRecurrence::IdempotentMinMax {
                 is_max,
                 nan_prop,
@@ -1373,9 +1398,49 @@ fn detect_loop_recurrences(
         }
     }
 
+    // Guarded unrolling: the first row's test repeats the loop test. Its fallthrough
+    // therefore executes on every body entry, even though it is not a CFG dominator.
+    let mut first_rows = BTreeSet::new();
+    if cfg.loops.len() == 1
+        && matches!(
+            cfg.loop_shapes.get(&header_bb),
+            Some(CanonicalLoopShape::PreTested { .. })
+        )
+        && let Some(cond) = ctx
+            .lowered
+            .sites
+            .loop_headers
+            .get(&header_bb)
+            .and_then(|m| m.cond.as_ref())
+    {
+        for &bb in &must_exec {
+            let block = &cfg.blocks[bb];
+            if bb != header_bb
+                && let Terminator::CondBranch {
+                    guard, fallthrough, ..
+                } = &block.term
+                && guard.negated
+                && let Some(test) = block.insts(&ctx.lowered.entry).last()
+                && test.guard.is_none()
+                && matches!(test.operands.first(), Some(Operand::Reg(dst)) if *dst == guard.pred_reg)
+                && ctx.lowered.sites.setp_cmps.get(&test.site_id) == Some(cond)
+            {
+                first_rows.insert(*fallthrough);
+            }
+        }
+    }
+
     // Pass 1: Detect `IdempotentMinMax` recurrences first so softmax denominator analysis can
     // verify whether `m_old` is a running `max` accumulator.
     for (reg, reg_writes) in &writes {
+        if reg_writes.len() > 1
+            && first_rows.contains(&reg_writes[0].0)
+            && let Some(rec) =
+                guarded_running_max(reg, reg_writes, &writes, pre_header, &pre_inst_states, ctx)
+        {
+            out.insert(reg.clone(), rec);
+            continue;
+        }
         if reg_writes.is_empty()
             || !pre_header.regs.contains_key(reg)
             || reg_writes.iter().any(|(_, i)| i.guard.is_some())
@@ -1403,6 +1468,23 @@ fn detect_loop_recurrences(
     // Pass 2: Detect bounded-trip softmax and additive/MMA fold recurrences.
     let detected_minmax = out.clone();
     for (reg, reg_writes) in &writes {
+        if reg_writes.len() > 1
+            && first_rows.contains(&reg_writes[0].0)
+            && let Some(rec) = guarded_softmax_bound(
+                reg,
+                reg_writes,
+                &writes,
+                pre_header,
+                &pre_inst_states,
+                &detected_minmax,
+                modified,
+                trips,
+                ctx,
+            )
+        {
+            out.insert(reg.clone(), rec);
+            continue;
+        }
         if out.contains_key(reg)
             || reg_writes.is_empty()
             || reg_writes.iter().any(|(_, i)| i.guard.is_some())
@@ -1438,6 +1520,154 @@ fn detect_loop_recurrences(
     }
 
     out
+}
+
+/// Each optional update commits its own `max(m, score)` in the same straight-line
+/// block. Joining the candidates bounds every prefix, including skipped tail rows.
+fn guarded_running_max(
+    reg: &str,
+    updates: &[(usize, &PtxInst)],
+    writes: &BTreeMap<String, Vec<(usize, &PtxInst)>>,
+    pre: &BlockState,
+    states: &BTreeMap<(usize, u32), BlockState>,
+    ctx: &TransferCtx<'_>,
+) -> Option<LoopRecurrence> {
+    let fmt = FloatFormat::F32;
+    let mut cand = None;
+    let initial = pre_header_float_est(pre, reg, fmt, false)?;
+    if !initial.is_strictly_finite() {
+        return None;
+    }
+    for &(bb, mov) in updates {
+        let [_, Operand::Reg(tmp)] = mov.operands.as_slice() else {
+            return None;
+        };
+        let &[(src_bb, max)] = writes.get(tmp)?.as_slice() else {
+            return None;
+        };
+        let [_, Operand::Reg(old), score] = max.operands.as_slice() else {
+            return None;
+        };
+        if mov.guard.is_some()
+            || mov.full_mnemonic() != "mov.f32"
+            || src_bb != bb
+            || max.site_id >= mov.site_id
+            || max.guard.is_some()
+            || max.full_mnemonic() != "max.f32"
+            || old != reg
+        {
+            return None;
+        }
+        let st = states.get(&(bb, max.site_id))?;
+        let score = eval_float_operand(score, fmt, st, ctx.spec_basis.as_ref());
+        if !score.is_strictly_finite() || initial.finite_range?.1 > score.finite_range?.0 {
+            return None;
+        }
+        cand = Some(match cand {
+            None => score,
+            Some(prev) => FloatInterval::join(&prev, &score),
+        });
+    }
+    Some(LoopRecurrence::IdempotentMinMax {
+        is_max: true,
+        nan_prop: false,
+        fmt,
+        ftz: false,
+        cand: Box::new(cand?),
+    })
+}
+
+/// Reuse the scalar alpha/probability proofs independently at each FMA. The
+/// required first update establishes `l >= 1`; optional updates preserve it
+/// because either alpha or the probability covering the new max is one.
+#[allow(clippy::too_many_arguments)]
+fn guarded_softmax_bound(
+    reg: &str,
+    updates: &[(usize, &PtxInst)],
+    writes: &BTreeMap<String, Vec<(usize, &PtxInst)>>,
+    pre: &BlockState,
+    states: &BTreeMap<(usize, u32), BlockState>,
+    maxima: &BTreeMap<String, LoopRecurrence>,
+    modified: &BTreeSet<String>,
+    trips: LoopTripBounds,
+    ctx: &TransferCtx<'_>,
+) -> Option<LoopRecurrence> {
+    let n = trips.max_trips?.checked_mul(updates.len() as u64)?;
+    // For n <= 2^22, (1 + 2^-24)^n <= 1/(1 - n*2^-24) < 2.
+    if n > 1 << 22 {
+        return None;
+    }
+    let mut step = Dy::ZERO;
+    let mut kind = None;
+    for (idx, &(bb, inst)) in updates.iter().enumerate() {
+        if inst.guard.is_some() || inst.full_mnemonic() != "fma.rn.f32" {
+            return None;
+        }
+        let rec = try_detect_softmax_recurrence(
+            reg,
+            &[(bb, inst)],
+            writes,
+            pre,
+            states,
+            maxima,
+            modified,
+            ctx,
+        )?;
+        let (bound, denom) = match rec {
+            LoopRecurrence::OnlineSoftmaxDenom {
+                prob_hi,
+                prob_unbounded,
+                valid_lb_one: true,
+                meta,
+                ..
+            } if meta.zero_init && prob_unbounded.is_empty() => {
+                let st = states.get(&(bb, inst.site_id))?;
+                let super::softmax::SoftmaxTag::MaxOf {
+                    m_old: Some(old), ..
+                } = st.tags.get(&meta.m_new)?
+                else {
+                    return None;
+                };
+                let commits = writes.get(old)?;
+                let &[(max_bb, max)] = writes.get(&meta.m_new)?.as_slice() else {
+                    return None;
+                };
+                if !matches!(
+                    maxima.get(old),
+                    Some(LoopRecurrence::IdempotentMinMax { is_max: true, .. })
+                ) || max_bb != bb
+                    || max.site_id >= inst.site_id
+                    || commits.len() != updates.len()
+                    || commits[idx].0 != bb
+                    || commits[idx].1.site_id <= inst.site_id
+                    || !matches!(commits[idx].1.operands.get(1), Some(Operand::Reg(src)) if src == &meta.m_new)
+                {
+                    return None;
+                }
+                (prob_hi, true)
+            }
+            LoopRecurrence::OnlineSoftmaxAccum {
+                step_abs_max,
+                unbounded,
+                meta,
+                ..
+            } if meta.zero_init && unbounded.is_empty() => (step_abs_max, false),
+            _ => return None,
+        };
+        if kind.replace(denom).is_some_and(|k| k != denom) {
+            return None;
+        }
+        step = step.max(bound);
+    }
+    let (_, eta) = FloatFormat::F32.round_error(FloatRoundMode::Rn, false);
+    let abs_max = Dy::normalize(i128::from(n), 1).mul_up(step.add_up(eta));
+    if abs_max > Dy::normalize(1, 127) {
+        return None;
+    }
+    Some(LoopRecurrence::GuardedSoftmax {
+        abs_max,
+        denominator: kind?,
+    })
 }
 
 fn try_detect_minmax_recurrence(

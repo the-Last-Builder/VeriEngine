@@ -420,11 +420,15 @@ pub fn verify_ptx(
     //    `OpSpec.math` equivalence and cancellation-free magnitude non-inflation proofs.
     let functional_ran = cfg.required_domains.contains(&Domain::Functional);
     let mut verified_outputs = BTreeMap::new();
+    let mut nonempty_tile_max = None;
     if functional_ran {
         let func_outcome =
             functional::check_functional(&lowered, spec, launch, cfg.solver_mode, cfg.timeout_ms);
         obligations_checked += func_outcome.extra_smt_checks;
         verified_outputs = func_outcome.verified_outputs;
+        if func_outcome.failures.is_empty() && func_outcome.inconclusives.is_empty() {
+            nonempty_tile_max = func_outcome.nonempty_tile_max;
+        }
         for d in func_outcome.failures {
             record_failure(
                 &mut domains,
@@ -451,13 +455,14 @@ pub fn verify_ptx(
     // 7. CFG fixed-point numerics checks (precision, ExactBitwise `.approx`, interval & finiteness,
     //    and quantitative `ErrorTolerance` certification).
     if cfg.required_domains.contains(&Domain::Numerics) {
-        let num_outcome = numerics::check_numerics(
+        let num_outcome = numerics::check_numerics_with_tile_max(
             &lowered,
             spec,
             launch,
             &verified_smem_regions,
             functional_ran,
             &verified_outputs,
+            nonempty_tile_max,
         );
         for d in num_outcome.failures {
             record_failure(

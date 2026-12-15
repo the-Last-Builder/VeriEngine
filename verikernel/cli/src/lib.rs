@@ -13,9 +13,10 @@
     )
 )]
 
-//! Library backing the `verikernel` CLI (`verify` and `compile`) and the sole `makos`
-//! `OpCandidate` adapter.
+//! Library backing the `verikernel` CLI (`verify`, `compile`, and `fuse-spec`) and the sole
+//! `makos` `OpCandidate` / `FusePatternSpec` adapter.
 
+pub mod fusion;
 pub mod makos_adapter;
 pub(crate) mod ptxas;
 pub mod runner;

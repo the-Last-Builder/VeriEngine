@@ -38,6 +38,7 @@ pub(super) struct TransferCtx<'a> {
     pub(super) spec_basis: Option<SpecBasis>,
     pub(super) const_tables: BTreeMap<String, RegVal>,
     pub(super) published_tma_smem: SmemSummary,
+    pub(super) nonempty_tile_max: Option<u32>,
 }
 
 impl<'a> TransferCtx<'a> {
@@ -103,6 +104,7 @@ impl<'a> TransferCtx<'a> {
             spec_basis,
             const_tables,
             published_tma_smem,
+            nonempty_tile_max: None,
         }
     }
 }
@@ -468,10 +470,20 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
             env.fmt,
             arith::transfer_minmax(inst, st, env.fmt, false, basis),
         ),
-        "max" if is_float_inst(inst) => wrap_float_reg(
-            env.fmt,
-            arith::transfer_max(inst, st, env.fmt, basis, &mut new_tag),
-        ),
+        "max" if is_float_inst(inst) => {
+            let mut est = arith::transfer_max(inst, st, env.fmt, basis, &mut new_tag);
+            // The paged MMA proof establishes that lane 0 of each four-lane
+            // row contributes column 0 (iv < length) through both butterflies.
+            // Discard only the exact -Inf mask, never overflow or NaN flags.
+            if ctx.nonempty_tile_max == Some(inst.site_id)
+                && est.finite_range.is_some()
+                && !est.may_be_nan()
+                && !est.overflow_neg_inf
+            {
+                est.intrinsic_neg_inf = false;
+            }
+            wrap_float_reg(env.fmt, est)
+        }
         "sub" if is_float_inst(inst) => wrap_float_reg(
             env.fmt,
             arith::transfer_sub(inst, st, env, basis, &mut new_tag, &mut new_exp_tag),
