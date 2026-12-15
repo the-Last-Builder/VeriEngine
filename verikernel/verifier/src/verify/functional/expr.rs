@@ -1481,6 +1481,7 @@ pub enum StoreOp {
 /// Symbolic global store record lifted from PTX for equivalence checking against `OpSpec`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecordedStore {
+    pub(super) execution: Option<super::lift::StoreExecution>,
     pub dst_coords: Vec<LinearExpr>,
     pub store_guards: Vec<LinearCmp>,
     pub op: StoreOp,
@@ -1492,6 +1493,7 @@ pub struct RecordedStore {
 impl Clone for RecordedStore {
     fn clone(&self) -> Self {
         Self {
+            execution: self.execution.clone(),
             dst_coords: self.dst_coords.iter().map(LinearExpr::duplicate).collect(),
             store_guards: self.store_guards.iter().map(LinearCmp::duplicate).collect(),
             op: self.op,

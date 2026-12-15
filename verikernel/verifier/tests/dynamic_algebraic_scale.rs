@@ -1113,6 +1113,33 @@ L_DONE:
         verify_ptxas_zero_spills("moe_gather_scatter_add", ptx);
         assert_dual_pass("moe_gather_scatter_add", ptx, &spec, &launch);
 
+        // Different tokens may target one expert, but every token contribution
+        // must be added exactly once, across both sites and launch instances.
+        let add = "atom.global.gpu.add.f32 %f3, [%rd12], %f2;";
+        let repeated = ptx.replace(add, &format!("{add}\n    {add}"));
+        let mut duplicate_threads = launch.clone();
+        duplicate_threads.block[1] = 2;
+        for (kernel, binding) in [(repeated.as_str(), &launch), (ptx, &duplicate_threads)] {
+            let report = verify_ptx(
+                kernel,
+                &spec,
+                binding,
+                &VerifyConfig::all_domains(SolverMode::Dual),
+            );
+            assert_eq!(
+                report.domain_status(Domain::Functional),
+                DomainStatus::Fail,
+                "{report:#?}"
+            );
+            assert!(
+                report
+                    .failures
+                    .iter()
+                    .any(|d| d.code == "UnexpectedScatterUpdate"),
+                "{report:#?}"
+            );
+        }
+
         let tokens = 5usize;
         let experts = 3usize;
         let expert_bias: Vec<f32> = (0..experts * 32).map(|i| (i as f32) * 0.03 - 0.5).collect();

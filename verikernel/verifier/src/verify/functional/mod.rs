@@ -9,6 +9,7 @@
 //!   `NumericsMode::ExactBitwise` or `NumericsMode::ExactAlgebraic` (`Z3 ∧ CVC5`).
 //! - Verifies dense `Out` buffer coverage (1D/2D/N-D, multi-warp MMA, TMA ranks `1..=5`) via
 //!   quantifier-free constructive inverse witnesses (`QF_LIA` in `Z3 ∧ CVC5`).
+//! - Verifies active `Scatter` source updates and guards, including in-place identity branches.
 //! - Verifies scalar/warp-dot, GQA/paged, and multi-warp Tensor-Core MMA tiled FlashAttention
 //!   via real K/V loop lifting and `QF_UFNRA` inductive proofs in `Z3 ∧ CVC5`.
 
@@ -20,6 +21,7 @@ pub(crate) mod expr;
 mod lift;
 mod mma;
 mod rat_poly;
+mod scatter;
 pub(crate) mod smt_equiv;
 pub(crate) mod spec_lower;
 
@@ -235,23 +237,19 @@ pub fn check_functional(
 
     let buf_ranks = spec_buffer_ranks(spec);
     let vars = &lowered.var_table;
-    let mut scatter_outs: BTreeSet<String> = BTreeSet::new();
     let mut lia_cache = smt_equiv::LiaEquivCache::default();
 
     for out_name in &output_param_names {
         let Some((node, _port)) = spec_ctx.producer_of(out_name) else {
             continue;
         };
-        if matches!(node, TensorNode::Scatter { .. }) {
-            scatter_outs.insert(out_name.clone());
-        }
         if verified_attention_outs.contains(out_name) {
             continue;
         }
         if matches!(node, TensorNode::Attention { .. }) {
             continue;
         }
-        let Some(store_list) = ctx.stores.get(out_name) else {
+        let Some(store_list) = ctx.stores.get(out_name).filter(|s| !s.is_empty()) else {
             if written_names.contains(out_name.as_str()) {
                 inconclusives.push(FailureDiagnostic {
                     domain: Domain::Functional,
@@ -267,10 +265,10 @@ pub fn check_functional(
         let need_mag = spec
             .effective_tolerance(out_name)
             .is_some_and(|t| t.scale == ToleranceScale::Magnitude);
-        let mut all_stores_proved =
-            !store_list.is_empty() && written_names.contains(out_name.as_str());
+        let mut all_stores_proved = written_names.contains(out_name.as_str());
         let mut all_mag_non_inflated = all_stores_proved && need_mag;
 
+        let mut scatter_sources = Vec::new();
         for st in store_list {
             if let Some(reason) = has_opaque(&st.val) {
                 all_stores_proved = false;
@@ -295,7 +293,7 @@ pub fn check_functional(
                 .collect();
 
             if let TensorNode::Scatter { .. } = node {
-                let (proved, mag_ok) = verify_scatter_store(
+                if let Some((source, mag_ok)) = verify_scatter_store(
                     out_name,
                     node,
                     st,
@@ -312,9 +310,12 @@ pub fn check_functional(
                     &mut lia_cache,
                     &mut failures,
                     &mut inconclusives,
-                );
-                all_stores_proved &= proved;
-                all_mag_non_inflated &= mag_ok;
+                ) {
+                    scatter_sources.push((st, source));
+                    all_mag_non_inflated &= mag_ok;
+                } else {
+                    all_stores_proved = false;
+                }
                 continue;
             }
 
@@ -421,6 +422,21 @@ pub fn check_functional(
             }
         }
 
+        // An in-place Scatter is dense over logical updates, not over the
+        // physical output: null slots and unchanged base elements need no store.
+        if all_stores_proved && matches!(node, TensorNode::Scatter { .. }) {
+            all_stores_proved = scatter::verify_scatter_coverage(
+                node,
+                &scatter_sources,
+                &mut spec_ctx,
+                lowered,
+                mode,
+                timeout_ms,
+                &mut extra_smt_checks,
+                &mut failures,
+                &mut inconclusives,
+            );
+        }
         if let Some(entry) = verified_outputs.get_mut(out_name) {
             entry.value_proved = all_stores_proved;
             entry.magnitude_non_inflated = all_stores_proved && all_mag_non_inflated;
@@ -430,7 +446,10 @@ pub fn check_functional(
     // 5. Quantifier-free constructive inverse output coverage (`QF_LIA` in `Z3 ∧ CVC5`) for dense `Out` buffers.
     let global_clean = failures.is_empty() && inconclusives.is_empty();
     for out_name in &dense_out_buffers {
-        if scatter_outs.contains(out_name) {
+        if matches!(
+            spec_ctx.producer_of(out_name),
+            Some((TensorNode::Scatter { .. }, _))
+        ) {
             continue;
         }
         if !global_clean {
@@ -737,7 +756,7 @@ fn verify_scatter_store(
     lia_cache: &mut smt_equiv::LiaEquivCache,
     failures: &mut Vec<FailureDiagnostic>,
     inconclusives: &mut Vec<FailureDiagnostic>,
-) -> (bool, bool) {
+) -> Option<(Vec<IdxExpr>, bool)> {
     let TensorNode::Scatter {
         base,
         indices,
@@ -748,7 +767,7 @@ fn verify_scatter_store(
         ..
     } = node
     else {
-        return (false, false);
+        return None;
     };
 
     let expected_op = match scatter_mode {
@@ -766,7 +785,7 @@ fn verify_scatter_store(
             ),
             witness: BTreeMap::new(),
         });
-        return (false, false);
+        return None;
     }
 
     let Some(base_sh) = spec_ctx.inferred_shape(base).cloned() else {
@@ -777,7 +796,7 @@ fn verify_scatter_store(
             message: format!("unknown Scatter `{out_name}` base shape `{base}`"),
             witness: BTreeMap::new(),
         });
-        return (false, false);
+        return None;
     };
     let rank = base_sh.dims.len();
     let Ok(ax) = normalize_axis(*axis, rank) else {
@@ -788,7 +807,7 @@ fn verify_scatter_store(
             message: format!("Scatter `{out_name}` axis {axis} out of bounds for rank {rank}"),
             witness: BTreeMap::new(),
         });
-        return (false, false);
+        return None;
     };
     if dst_coords.len() != rank {
         failures.push(FailureDiagnostic {
@@ -801,7 +820,7 @@ fn verify_scatter_store(
             ),
             witness: BTreeMap::new(),
         });
-        return (false, false);
+        return None;
     }
 
     // Destination coordinate along `axis` must be `LoadInt(indices, idx_coords)`.
@@ -825,7 +844,7 @@ fn verify_scatter_store(
             ),
             witness: BTreeMap::new(),
         });
-        return (false, false);
+        return None;
     };
     if idx_buf != indices || idx_c.len() < *batch_dims {
         failures.push(FailureDiagnostic {
@@ -837,14 +856,13 @@ fn verify_scatter_store(
             ),
             witness: BTreeMap::new(),
         });
-        return (false, false);
+        return None;
     }
 
     // Reconstruct source `values` coordinates from `(dst_coords, idx_c)`.
     let b = *batch_dims;
     let mut src_coords = Vec::new();
-    src_coords.extend_from_slice(&dst_coords[..b]);
-    src_coords.extend_from_slice(&dst_coords[b..ax]);
+    src_coords.extend_from_slice(&dst_coords[..ax]);
     src_coords.extend_from_slice(&idx_c[b..]);
     src_coords.extend_from_slice(&dst_coords[ax + 1..]);
 
@@ -858,9 +876,22 @@ fn verify_scatter_store(
                 message: format!("failed to lower Scatter `{out_name}`: {reason}"),
                 witness: BTreeMap::new(),
             });
-            return (false, false);
+            return None;
         }
     };
+
+    if scatter_spec.dst_coords != dst_coords {
+        failures.push(FailureDiagnostic {
+            domain: Domain::Functional,
+            code: "StoredExprMismatch".to_string(),
+            line: st.line,
+            message: format!(
+                "Scatter `{out_name}` index coordinates disagree with the destination batch"
+            ),
+            witness: BTreeMap::new(),
+        });
+        return None;
+    }
 
     // If `null_index` is configured, verify `store_guards` excludes `null_index`.
     if let Some(null_id) = *null_index {
@@ -900,7 +931,7 @@ fn verify_scatter_store(
                 ),
                 witness: BTreeMap::new(),
             });
-            return (false, false);
+            return None;
         }
     }
 
@@ -934,7 +965,7 @@ fn verify_scatter_store(
             } else {
                 false
             };
-            (true, mag_ok)
+            Some((src_coords, mag_ok))
         }
         EquivVerdict::Refuted { reason, witness } => {
             failures.push(FailureDiagnostic {
@@ -944,7 +975,7 @@ fn verify_scatter_store(
                 message: format!("Scatter `{out_name}` stores `{}`: {reason}", st.val),
                 witness,
             });
-            (false, false)
+            None
         }
         EquivVerdict::Inconclusive { reason } => {
             inconclusives.push(FailureDiagnostic {
@@ -954,7 +985,7 @@ fn verify_scatter_store(
                 message: format!("Scatter `{out_name}` equivalence inconclusive: {reason}"),
                 witness: BTreeMap::new(),
             });
-            (false, false)
+            None
         }
     }
 }

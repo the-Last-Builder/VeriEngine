@@ -1424,6 +1424,35 @@ fn sota_multigpu_w8_rollover_lockstep_simulation_parity() {
 }
 
 #[test]
+fn scatter_dispatch_requires_both_routes_even_when_values_broadcast() {
+    let art = emit_moe_nvlink_dispatch_bf16();
+    let mut lines: Vec<_> = art.ptx.lines().collect();
+    let last = lines
+        .iter()
+        .rposition(|line| line.trim_start().starts_with("st.global.v4."))
+        .unwrap();
+    lines.remove(last);
+    let report = verify_ptx(
+        &lines.join("\n"),
+        &art.spec,
+        &art.launch,
+        &VerifyConfig::all_domains(SolverMode::Dual),
+    );
+    assert_eq!(
+        report.domain_status(Domain::Functional),
+        DomainStatus::Fail,
+        "{report:#?}"
+    );
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|d| d.code == "IncompleteOutputCoverage" && d.message.contains("recv_buf")),
+        "{report:#?}"
+    );
+}
+
+#[test]
 fn nvls_incomplete_block_strided_unroll_rejected_for_coverage() {
     let art = emit_nvls_allreduce_bf16_multimem();
     // Drop the last of the 8 unrolled `multimem.st` chunks to confirm the generalized

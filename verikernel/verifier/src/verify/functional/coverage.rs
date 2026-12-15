@@ -1,6 +1,6 @@
 //! Quantifier-free constructive affine inverse output coverage verification (`QF_LIA` in
 //! `Z3 ∧ CVC5`) for 1D/2D/N-D dense global-store, multi-warp MMA tile-store, TMA-store
-//! (ranks `1..=5`), and `Scatter` source-domain outputs.
+//! (ranks `1..=5`). Scatter uses a separate logical source-domain inverse in `scatter`.
 
 use super::expr::{IdxAtom, IdxExpr};
 use crate::ptx::VarTable;
@@ -444,7 +444,7 @@ fn emit_lane_and_unused_bindings(
     Some(())
 }
 
-fn extract_const_coord_pins(
+pub(super) fn extract_const_coord_pins(
     guards: &[LinearCmp],
     bound_vars: &BTreeSet<u32>,
     vars: &VarTable,

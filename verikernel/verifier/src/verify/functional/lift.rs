@@ -20,7 +20,7 @@ use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::cfg::{CanonicalLoopShape, Cfg, Terminator, inst_at};
 use crate::ptx::lower::{LoopHeaderMeta, LoweredKernel, SharedSiteMeta, TmaSiteMeta};
 use crate::ptx::sym::{PredVal, filter_finite_domain_values, flip_cmp_op};
-use crate::spec::{BlockQuantFormat, OpSpec, SpecDType};
+use crate::spec::{BlockQuantFormat, OpSpec, SpecDType, TensorNode};
 use crate::verify::SmemSpan;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -227,7 +227,7 @@ struct PublishedTmaStream {
 
 /// Compound predicate formula tracked for `.pred` registers (`setp` + `and`/`or`/`not`/`mov`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PredFormula {
+pub(super) enum PredFormula {
     Atom(IdxGuard),
     And(Box<PredFormula>, Box<PredFormula>),
     Or(Box<PredFormula>, Box<PredFormula>),
@@ -330,8 +330,17 @@ impl PredFormula {
     }
 }
 
+/// Linear store guards are necessary conditions only: disjunctions and opaque
+/// predicates are dropped by the safety lowering. Coverage needs the entire path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct StoreExecution {
+    pub(super) predicates: Vec<Option<PredFormula>>,
+    pub(super) loop_headers: Vec<usize>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct LiftState {
+    execution: Option<StoreExecution>,
     regs: BTreeMap<String, RegState>,
     smem: BTreeMap<u32, Vec<SmemSliceEntry>>,
     published_tma_streams: Vec<PublishedTmaStream>,
@@ -378,6 +387,25 @@ fn compute_affine_span(
 }
 
 impl LiftState {
+    fn record_path_predicate(&mut self, reg: &str, negated: bool) {
+        if self.execution.is_none() {
+            return;
+        }
+        let pred = pred_to_pred_formula(reg, negated, self);
+        if let Some(path) = &mut self.execution {
+            path.predicates.push(pred);
+        }
+    }
+
+    fn store_execution(&self, inst: &PtxInst) -> Option<StoreExecution> {
+        let mut path = self.execution.clone()?;
+        if let Some(g) = &inst.guard {
+            path.predicates
+                .push(pred_to_pred_formula(&g.pred_reg, g.negated, self));
+        }
+        Some(path)
+    }
+
     fn apply_var_substs_idx(&self, idx: &IdxExpr) -> IdxExpr {
         let mut cur = idx.clone();
         for (&vid, repl) in &self.var_substs {
@@ -766,6 +794,14 @@ impl<'a> LiftCtx<'a> {
 
 /// Lifts the full CFG starting at block `0`, populating `ctx.stores`.
 pub(super) fn lift_cfg_region(cfg: &Cfg, state: &mut LiftState, ctx: &mut LiftCtx<'_>) {
+    if ctx
+        .spec
+        .math
+        .iter()
+        .any(|n| matches!(n, TensorNode::Scatter { .. }))
+    {
+        state.execution = Some(StoreExecution::default());
+    }
     if !cfg.blocks.is_empty() {
         let _ = walk_region(cfg, 0, None, &BTreeSet::new(), state, ctx, 0);
     }
@@ -856,6 +892,7 @@ fn walk_region(
                 }
                 // If branch predicate is already statically decided under `var_substs`, follow live branch only.
                 if let Some(decided) = eval_guard_known(&guard.pred_reg, guard.negated, state) {
+                    state.record_path_predicate(&guard.pred_reg, guard.negated == decided);
                     cur = if decided { *target } else { *fallthrough };
                     continue;
                 }
@@ -1278,6 +1315,19 @@ fn join_lift_states(
         published_tma_streams,
         async_proxy_clean: a.async_proxy_clean && b.async_proxy_clean,
         cluster_synced: a.cluster_synced && b.cluster_synced,
+        execution: pre.execution.clone().map(|mut path| {
+            // If an arm additionally returned some threads, reaching the join
+            // is not guaranteed by the incoming path alone.
+            let expected = path.predicates.len() + 1;
+            if [a, b].iter().any(|s| {
+                s.execution
+                    .as_ref()
+                    .is_none_or(|p| p.predicates.len() != expected)
+            }) {
+                path.predicates.push(None);
+            }
+            path
+        }),
         known_preds: pre.known_preds.clone(),
         known_cmps: pre.known_cmps.clone(),
         pred_cmps,
@@ -1747,6 +1797,7 @@ fn join_smem_slices(
 }
 
 fn record_branch_pred_facts(st: &mut LiftState, pred_reg: &str, truth: bool) {
+    st.record_path_predicate(pred_reg, !truth);
     st.known_preds.insert(pred_reg.to_string(), truth);
     let Some(base_formula) = st.pred_cmps.get(pred_reg).cloned() else {
         return;
@@ -1788,6 +1839,9 @@ fn walk_loop_body_once(
     ctx: &mut LiftCtx<'_>,
     depth: usize,
 ) {
+    if let Some(path) = &mut state.execution {
+        path.loop_headers.push(header);
+    }
     match cfg.loop_shapes.get(&header) {
         Some(CanonicalLoopShape::BottomTested {
             latch_cond_bb,
@@ -1828,6 +1882,9 @@ fn walk_loop_body_once(
                 depth + 1,
             );
         }
+    }
+    if let Some(path) = &mut state.execution {
+        path.loop_headers.pop();
     }
 }
 
@@ -3052,6 +3109,7 @@ fn emit_recorded_store(
     store_guards: Vec<LinearCmp>,
     op: StoreOp,
     per_item_elems: i64,
+    execution: Option<StoreExecution>,
     rv: RegState,
     ctx: &mut LiftCtx<'_>,
 ) {
@@ -3061,6 +3119,7 @@ fn emit_recorded_store(
         let (lo, hi) = *pack;
         let stores = ctx.stores.entry(buf_name.to_string()).or_default();
         stores.push(RecordedStore {
+            execution: execution.clone(),
             dst_coords: dst_coords.iter().map(LinearExpr::duplicate).collect(),
             store_guards: store_guards.iter().map(LinearCmp::duplicate).collect(),
             op,
@@ -3069,6 +3128,7 @@ fn emit_recorded_store(
             width_elems: 1,
         });
         stores.push(RecordedStore {
+            execution,
             dst_coords: add_const_to_last_linear(&dst_coords, 1),
             store_guards,
             op,
@@ -3082,6 +3142,7 @@ fn emit_recorded_store(
         .entry(buf_name.to_string())
         .or_default()
         .push(RecordedStore {
+            execution,
             dst_coords,
             store_guards,
             op,
@@ -3095,6 +3156,16 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
     let op = inst.opcode.as_str();
     let src_line = ctx.lowered.origins.source_line(inst.site_id);
     let vars = &ctx.lowered.var_table;
+    // Do not use an old predicate definition to establish that a store executes.
+    if let Some(path) = &mut state.execution
+        && (op == "setp" || inst.has_modifier("pred"))
+        && (inst.guard.is_some()
+            || inst.has_modifier("xor")
+            || !matches!(op, "setp" | "and" | "or" | "mov" | "not")
+            || !matches!(inst.operands.first(), Some(Operand::Reg(_))))
+    {
+        path.predicates.push(None);
+    }
     match op {
         "ld" if inst.has_modifier("param") => {
             if let (Some(Operand::Reg(dst)), Some(Operand::Mem { base, .. })) =
@@ -3346,6 +3417,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                 store_guards.iter().map(LinearCmp::duplicate).collect(),
                                 StoreOp::Write,
                                 per_item_elems,
+                                state.store_execution(inst),
                                 rv,
                                 ctx,
                             );
@@ -3365,6 +3437,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                             store_guards,
                             StoreOp::Write,
                             i64::from(site.width_elems.max(1)),
+                            state.store_execution(inst),
                             rv,
                             ctx,
                         );
@@ -3795,6 +3868,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                             .entry(buf_name.clone())
                             .or_default()
                             .push(RecordedStore {
+                                execution: state.store_execution(inst),
                                 dst_coords,
                                 store_guards,
                                 op: StoreOp::AtomicAdd,
@@ -4577,12 +4651,15 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
         "setp" => {
             if let Some(Operand::Reg(p)) = inst.operands.first() {
                 state.known_preds.remove(p);
+                state.pred_cmps.remove(p);
                 if let Some(pv) = ctx.lowered.sites.setp_preds.get(&inst.site_id)
                     && let Some(formula) = ctx.expand_pred_val(pv, state)
                 {
                     state.pred_cmps.insert(p.clone(), formula);
                     state.float_preds.remove(p);
-                } else if let Some(cmp) = ctx.lowered.sites.setp_cmps.get(&inst.site_id) {
+                } else if !ctx.lowered.sites.setp_preds.contains_key(&inst.site_id)
+                    && let Some(cmp) = ctx.lowered.sites.setp_cmps.get(&inst.site_id)
+                {
                     state
                         .pred_cmps
                         .insert(p.clone(), PredFormula::Atom(ctx.expand_cmp(cmp, state)));
@@ -4780,6 +4857,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                     store_guards.iter().map(LinearCmp::duplicate).collect(),
                                     StoreOp::Write,
                                     per_item_elems,
+                                    None,
                                     rv,
                                     ctx,
                                 );
@@ -4806,6 +4884,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                 store_guards.iter().map(LinearCmp::duplicate).collect(),
                                 StoreOp::Write,
                                 i64::from(width_elems.max(1)),
+                                None,
                                 rv,
                                 ctx,
                             );
@@ -4815,8 +4894,13 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 }
             }
         }
-        "mbarrier" | "griddepcontrol" | "elect" | "ret" | "exit" | "bra" | "cvta" | "mapa"
-        | "discard" | "setmaxnreg" | "call" => {}
+        "ret" | "exit" => {
+            if let Some(guard) = &inst.guard {
+                state.record_path_predicate(&guard.pred_reg, !guard.negated);
+            }
+        }
+        "mbarrier" | "griddepcontrol" | "elect" | "bra" | "cvta" | "mapa" | "discard"
+        | "setmaxnreg" | "call" => {}
         other => {
             if let Some(Operand::Reg(dst)) = inst.operands.first() {
                 write_reg(
@@ -5184,6 +5268,7 @@ fn lift_tma_store(
             .entry(tma.buf_name.clone())
             .or_default()
             .push(RecordedStore {
+                execution: None,
                 dst_coords: idx_coords_to_linear(&simp, vars),
                 store_guards: store_guards.iter().map(LinearCmp::duplicate).collect(),
                 op: StoreOp::Write,
@@ -5265,6 +5350,7 @@ fn lift_tma_store(
                 store_guards,
                 StoreOp::Write,
                 (*stride_bytes / elem_b).max(1),
+                None,
                 rv,
                 ctx,
             );
@@ -5339,6 +5425,7 @@ fn lift_tma_store(
                 store_guards,
                 StoreOp::Write,
                 (i64::from(*width_bytes) / elem_b).max(1),
+                None,
                 rv,
                 ctx,
             );
@@ -5477,6 +5564,7 @@ fn lift_tma_store(
                     guards_dup,
                     StoreOp::Write,
                     (i64::from(*width_bytes) / elem_b).max(1),
+                    None,
                     rv,
                     ctx,
                 );
@@ -5518,6 +5606,7 @@ fn lift_tma_store(
                     store_guards.iter().map(LinearCmp::duplicate).collect(),
                     StoreOp::Write,
                     (*slot_eb / elem_b).max(1),
+                    None,
                     RegState::from_expr(state.simplify_with_cta_eqs(expr, vars)),
                     ctx,
                 );
@@ -5568,6 +5657,7 @@ fn lift_tma_store(
                 .entry(tma.buf_name.clone())
                 .or_default()
                 .push(RecordedStore {
+                    execution: None,
                     dst_coords: idx_coords_to_linear(&simp_dst, vars),
                     store_guards,
                     op: StoreOp::Write,

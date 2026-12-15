@@ -69,7 +69,7 @@ fn canonical_idx_guards_key(guards: &[IdxGuard]) -> Vec<IdxGuard> {
     out
 }
 
-struct LiaEmitter<'a> {
+pub(super) struct LiaEmitter<'a> {
     var_table: &'a VarTable,
     extra_vars: BTreeSet<u32>,
     declared_bounds: BTreeSet<u32>,
@@ -81,7 +81,7 @@ struct LiaEmitter<'a> {
 }
 
 impl<'a> LiaEmitter<'a> {
-    fn new(var_table: &'a VarTable) -> Self {
+    pub(super) fn new(var_table: &'a VarTable) -> Self {
         Self {
             var_table,
             extra_vars: BTreeSet::new(),
@@ -100,7 +100,7 @@ impl<'a> LiaEmitter<'a> {
         id
     }
 
-    fn fmt_idx(&mut self, expr: &IdxExpr) -> Result<String, String> {
+    pub(super) fn fmt_idx(&mut self, expr: &IdxExpr) -> Result<String, String> {
         if expr.terms.is_empty() {
             return Ok(fmt_int(expr.constant));
         }
@@ -193,7 +193,7 @@ impl<'a> LiaEmitter<'a> {
         Ok((q, r))
     }
 
-    fn fmt_guard(&mut self, g: &IdxGuard) -> Result<String, String> {
+    pub(super) fn fmt_guard(&mut self, g: &IdxGuard) -> Result<String, String> {
         let l = self.fmt_idx(&g.lhs)?;
         let r = self.fmt_idx(&g.rhs)?;
         Ok(match g.op {
@@ -206,7 +206,7 @@ impl<'a> LiaEmitter<'a> {
         })
     }
 
-    fn fmt_guard_conj(&mut self, gs: &[IdxGuard]) -> Result<String, String> {
+    pub(super) fn fmt_guard_conj(&mut self, gs: &[IdxGuard]) -> Result<String, String> {
         if gs.is_empty() {
             return Ok("true".to_string());
         }
@@ -221,7 +221,17 @@ impl<'a> LiaEmitter<'a> {
         }
     }
 
-    fn build_preamble(&self, guards: &[LinearCmp], extra_guard_smts: &[String]) -> String {
+    pub(super) fn integer_loads(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.load_int_map
+            .iter()
+            .map(|((name, _), symbol)| (name.as_str(), symbol.as_str()))
+    }
+
+    pub(super) fn build_preamble(
+        &self,
+        guards: &[LinearCmp],
+        extra_guard_smts: &[String],
+    ) -> String {
         let mut out = emit_var_preamble(self.var_table, "QF_LIA", false);
         for &vid in &self.extra_vars {
             let _ = writeln!(out, "(declare-const v_{vid} Int)");
