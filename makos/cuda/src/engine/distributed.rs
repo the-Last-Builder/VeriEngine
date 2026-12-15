@@ -12,8 +12,8 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 
 use makos_step::{
-    BufId, BufferDecl, BufferKind, GroupId, LaunchAction, StepGraphIr, VarDecl, VerifiedStepGraph,
-    graph_ir,
+    BufId, BufferDecl, BufferKind, CallArg, GroupId, LaunchAction, StepGraphIr, VarDecl,
+    VerifiedStepGraph, graph_ir,
 };
 use makos_weights::RankAssignment;
 
@@ -273,6 +273,40 @@ fn validate_group_manifests(
     Ok(())
 }
 
+/// Returns the `Peer` buffers that can be read by a non-collective launch.
+///
+/// Reference collective ops declare peer-table parameters for recipe compatibility even when their
+/// `Collective` launch only consumes `src`/`dst`. Those tables are unused unless an op is replaced
+/// by a kernel launch (for example a verikernel P2P allreduce), so hosts without peer access (such
+/// as consumer GeForce GPUs) can run NCCL-only collectives without importing peer VMM handles.
+fn peer_tables_consumed_by_kernels(graph: &StepGraphIr) -> BTreeSet<BufId> {
+    let mut consumed = BTreeSet::new();
+    for program in &graph.programs {
+        for call in &program.calls {
+            let op = &graph.ops[call.op.index()];
+            let has_kernel_launch = op.launches.iter().any(|launch| {
+                !matches!(
+                    launch.action,
+                    LaunchAction::Collective { .. }
+                        | LaunchAction::Send { .. }
+                        | LaunchAction::Recv { .. }
+                )
+            });
+            if !has_kernel_launch {
+                continue;
+            }
+            for arg in &call.args {
+                if let CallArg::Buffer { buf, .. } = arg
+                    && matches!(graph.buffers[buf.index()].kind, BufferKind::Peer { .. })
+                {
+                    consumed.insert(*buf);
+                }
+            }
+        }
+    }
+    consumed
+}
+
 fn init_peer_tables(
     ctx: &Arc<CudaContext>,
     graph: &StepGraphIr,
@@ -280,13 +314,46 @@ fn init_peer_tables(
     exported_vmm: &BTreeMap<String, Arc<VmmRegion>>,
     bootstrap: &mut BTreeMap<String, UnixGroupBootstrap>,
 ) -> Result<BTreeMap<String, PeerTableEntry>, CudaError> {
+    let kernel_consumers = peer_tables_consumed_by_kernels(graph);
     let mut peer_tables: BTreeMap<String, PeerTableEntry> = BTreeMap::new();
-    for decl in &graph.buffers {
+    for (idx, decl) in graph.buffers.iter().enumerate() {
         let BufferKind::Peer { group, target } = decl.kind else {
             continue;
         };
         let g_decl = &graph.groups[group.index()];
         let (local_rank, world_size) = ranks.resolve(&g_decl.name)?;
+        let buf_id = BufId(u32::try_from(idx).map_err(|_| {
+            CudaError::verify("buffers", "index in u32", idx.to_string(), "overflow")
+        })?);
+        if !kernel_consumers.contains(&buf_id) {
+            let table_bytes = usize::try_from(world_size)
+                .map_err(|_| {
+                    CudaError::verify(
+                        format!("buffers.{}", decl.name),
+                        "world_size fitting in usize",
+                        world_size.to_string(),
+                        "peer table group size exceeds usize",
+                    )
+                })?
+                .checked_mul(8)
+                .ok_or_else(|| {
+                    CudaError::verify(
+                        format!("buffers.{}", decl.name),
+                        "non-overflowing peer table byte size",
+                        world_size.to_string(),
+                        "peer table byte size overflowed usize",
+                    )
+                })?;
+            let table_buf = DeviceBuffer::alloc_zeroed(Arc::clone(ctx), table_bytes)?;
+            peer_tables.insert(
+                decl.name.clone(),
+                PeerTableEntry {
+                    table_buf,
+                    _imported_peers: Vec::new(),
+                },
+            );
+            continue;
+        }
         let t_decl = &graph.buffers[target.index()];
         let target_vmm = exported_vmm.get(&t_decl.name).ok_or_else(|| {
             CudaError::verify(
