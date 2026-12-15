@@ -1287,6 +1287,32 @@ impl UfnraEmitter {
                     let _ = writeln!(out, "(assert (= (uf_exp2 {t}) (uf_exp (* {t} c_ln2))))");
                 }
             }
+            let exp2_vec: Vec<&String> = self.exp2_args.iter().take(MAX_EXP_PAIR_TERMS).collect();
+            for (i, a) in exp2_vec.iter().enumerate() {
+                for b in exp2_vec.iter().skip(i) {
+                    let sum_s = format!("(+ {a} {b})");
+                    if self.exp2_args.contains(&sum_s) {
+                        let _ = writeln!(
+                            out,
+                            "(assert (= (* (uf_exp2 {a}) (uf_exp2 {b})) (uf_exp2 {sum_s})))"
+                        );
+                    }
+                    let diff_ab = format!("(- {a} {b})");
+                    if self.exp2_args.contains(&diff_ab) {
+                        let _ = writeln!(
+                            out,
+                            "(assert (= (* (uf_exp2 {diff_ab}) (uf_exp2 {b})) (uf_exp2 {a})))"
+                        );
+                    }
+                    let diff_ba = format!("(- {b} {a})");
+                    if self.exp2_args.contains(&diff_ba) {
+                        let _ = writeln!(
+                            out,
+                            "(assert (= (* (uf_exp2 {diff_ba}) (uf_exp2 {a})) (uf_exp2 {b})))"
+                        );
+                    }
+                }
+            }
         }
 
         for t in &self.sigmoid_args {

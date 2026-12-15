@@ -20,6 +20,7 @@ use super::domain::{
     invalidate_stale_sq_lbs, min_pos_normal_f16, min_pos_normal_f32,
 };
 use super::error::{ErrorEnvelope, dy_abs_diff_up};
+use super::exp_range::{ExpRangeTag, invalidate_stale_exp_tags};
 use super::softmax::{SoftmaxTag, invalidate_stale_softmax_tags};
 use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode};
 use crate::ptx::ast::{Operand, PtxInst};
@@ -400,6 +401,7 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
     let computed_int_def = int_range::extract_int_def(inst);
 
     let mut new_tag: Option<SoftmaxTag> = None;
+    let mut new_exp_tag: Option<ExpRangeTag> = None;
     let mut new_sq_lbs: Option<BTreeMap<String, SqLowerBound>> = None;
     let mut new_rsqrt_lbs: Option<BTreeMap<String, RsqrtSqBound>> = None;
     let min_norm = min_pos_normal_for(inst);
@@ -426,22 +428,31 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
         }
         "ld" if inst.has_modifier("param") => mem::transfer_ld_param(inst, ctx),
         "mov" => {
-            if let Some(Operand::Reg(sr)) = inst.operands.get(1) {
-                if let Some(tag) = st.tags.get(sr) {
-                    new_tag = Some(tag.clone());
+            match inst.operands.get(1) {
+                Some(Operand::Reg(sr)) => {
+                    if let Some(tag) = st.tags.get(sr) {
+                        new_tag = Some(tag.clone());
+                    }
+                    if let Some(etag) = st.exp_tags.get(sr) {
+                        new_exp_tag = Some(etag.clone());
+                    }
+                    if let Some(lbs) = st.sq_sum_lbs.get(sr) {
+                        new_sq_lbs = Some(lbs.clone());
+                    }
+                    if let Some(lbs) = st.rsqrt_sq_lbs.get(sr) {
+                        new_rsqrt_lbs = Some(lbs.clone());
+                    }
                 }
-                if let Some(lbs) = st.sq_sum_lbs.get(sr) {
-                    new_sq_lbs = Some(lbs.clone());
+                Some(Operand::ImmF32Bits(bits)) => {
+                    new_exp_tag = Some(ExpRangeTag::ConstF32(*bits));
                 }
-                if let Some(lbs) = st.rsqrt_sq_lbs.get(sr) {
-                    new_rsqrt_lbs = Some(lbs.clone());
-                }
+                _ => {}
             }
             inst.operands
                 .get(1)
                 .map_or(RegVal::Unknown, |src| eval_operand_reg_val(src, st, basis))
         }
-        "cvt" => arith::transfer_cvt(inst, st, ctx, &mut new_tag),
+        "cvt" => arith::transfer_cvt(inst, st, ctx, &mut new_tag, &mut new_exp_tag),
         "copysign" if is_float_inst(inst) => {
             wrap_float_reg(env.fmt, arith::transfer_copysign(inst, st, env.fmt, basis))
         }
@@ -451,7 +462,7 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
         ),
         "neg" if is_float_inst(inst) => wrap_float_reg(
             env.fmt,
-            arith::transfer_neg(inst, st, env.fmt, env.ftz, basis),
+            arith::transfer_neg(inst, st, env.fmt, env.ftz, basis, &mut new_exp_tag),
         ),
         "min" if is_float_inst(inst) => wrap_float_reg(
             env.fmt,
@@ -463,11 +474,19 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
         ),
         "sub" if is_float_inst(inst) => wrap_float_reg(
             env.fmt,
-            arith::transfer_sub(inst, st, env, basis, &mut new_tag),
+            arith::transfer_sub(inst, st, env, basis, &mut new_tag, &mut new_exp_tag),
         ),
         "add" if is_float_inst(inst) => wrap_float_reg(
             env.fmt,
-            arith::transfer_add(inst, st, env, ctx, &mut new_tag, &mut new_sq_lbs),
+            arith::transfer_add(
+                inst,
+                st,
+                env,
+                ctx,
+                &mut new_tag,
+                &mut new_sq_lbs,
+                &mut new_exp_tag,
+            ),
         ),
         "mul" if is_float_inst(inst) => wrap_float_reg(
             env.fmt,
@@ -475,7 +494,15 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
         ),
         "fma" | "mad" if is_float_inst(inst) => wrap_float_reg(
             env.fmt,
-            arith::transfer_fma(inst, st, env, min_norm, ctx, &mut new_sq_lbs),
+            arith::transfer_fma(
+                inst,
+                st,
+                env,
+                min_norm,
+                ctx,
+                &mut new_sq_lbs,
+                &mut new_exp_tag,
+            ),
         ),
         "div" if is_float_inst(inst) => wrap_float_reg(
             env.fmt,
@@ -492,7 +519,15 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
         ),
         "ex2" => wrap_float_reg(
             env.fmt,
-            arith::transfer_ex2(inst, st, env.fmt, env.ftz, basis, &mut new_tag),
+            arith::transfer_ex2(
+                inst,
+                st,
+                env.fmt,
+                env.ftz,
+                basis,
+                &mut new_tag,
+                &mut new_exp_tag,
+            ),
         ),
         "lg2" => wrap_float_reg(
             env.fmt,
@@ -522,7 +557,7 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
             _ => RegVal::Unknown,
         },
         "xor" | "and" | "or" | "shl" | "shr" => {
-            arith::transfer_bitwise_float_idiom(inst, st, basis)
+            arith::transfer_bitwise_float_idiom(inst, st, basis, &mut new_exp_tag)
         }
         _ => RegVal::Unknown,
     };
@@ -530,6 +565,7 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
     if st.inexact_control {
         computed.clear_err();
         new_tag = None;
+        new_exp_tag = None;
         new_sq_lbs = None;
         new_rsqrt_lbs = None;
     }
@@ -539,8 +575,17 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
         .as_ref()
         .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
 
+    let issued_magic_id = if matches!(op, "fma" | "mad")
+        && let Some(ExpRangeTag::MagicExpInt { magic_id, .. }) = &new_exp_tag
+    {
+        Some(*magic_id)
+    } else {
+        None
+    };
+
     for &r in &dst_regs {
         invalidate_stale_softmax_tags(&mut st.tags, r);
+        invalidate_stale_exp_tags(&mut st.exp_tags, r, issued_magic_id);
         invalidate_stale_sq_lbs(&mut st.sq_sum_lbs, &mut st.rsqrt_sq_lbs, r);
         st.int_defs.retain(|k, def| k != r && def.src_reg() != r);
         st.int_preds.retain(|_, cmp| cmp.reg != r);
@@ -557,6 +602,7 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
             }
             st.regs.insert(r.to_string(), final_val);
             st.tags.remove(r);
+            st.exp_tags.remove(r);
             match (st.int_ranges.get(r).copied(), computed_int) {
                 (Some(pi), Some(ci)) => {
                     st.int_ranges.insert(r.to_string(), IntRange::join(pi, ci));
@@ -573,6 +619,14 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
                 }
                 None => {
                     st.tags.remove(r);
+                }
+            }
+            match &new_exp_tag {
+                Some(etag) if !etag.references_reg(r) => {
+                    st.exp_tags.insert(r.to_string(), etag.clone());
+                }
+                _ => {
+                    st.exp_tags.remove(r);
                 }
             }
             if let Some(lbs) = &new_sq_lbs

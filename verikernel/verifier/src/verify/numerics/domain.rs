@@ -2,6 +2,7 @@
 //! integer range bounds, slice-aware shared-memory summaries, and square-dominance bounds.
 
 use super::error::ErrorEnvelope;
+use super::exp_range::{ExpRangeTag, keep_const_exp_tags_only};
 use super::softmax::SoftmaxTag;
 use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS};
 use crate::spec::SpecDType;
@@ -1254,6 +1255,8 @@ pub(super) struct BlockState {
     pub(super) int_defs: BTreeMap<String, IntDef>,
     pub(super) int_preds: BTreeMap<String, IntPredCmp>,
     pub(super) tags: BTreeMap<String, SoftmaxTag>,
+    /// Flow-sensitive provenance tags for magic-integer range-reduced `exp2`/`exp` sequences.
+    pub(super) exp_tags: BTreeMap<String, ExpRangeTag>,
     /// Registers fed by `shfl`, `ld.shared`, or shared `atom` (cross-lane reduction inputs).
     pub(super) from_cross_lane: BTreeSet<String>,
     /// Flow-sensitive slice-aware shared-memory summary along CFG paths reaching this point.
@@ -1335,6 +1338,7 @@ impl BlockState {
         }
         self.smem.clear_all_err_envelopes();
         self.tags.clear();
+        self.exp_tags.clear();
         self.sq_sum_lbs.clear();
         self.rsqrt_sq_lbs.clear();
     }
@@ -1362,6 +1366,12 @@ impl BlockState {
         for (k, ta) in &a.tags {
             if b.tags.get(k) == Some(ta) {
                 tags.insert(k.clone(), ta.clone());
+            }
+        }
+        let mut exp_tags = BTreeMap::new();
+        for (k, ta) in &a.exp_tags {
+            if b.exp_tags.get(k) == Some(ta) {
+                exp_tags.insert(k.clone(), ta.clone());
             }
         }
         let from_cross_lane: BTreeSet<String> = a
@@ -1393,6 +1403,7 @@ impl BlockState {
             int_defs,
             int_preds,
             tags,
+            exp_tags,
             from_cross_lane,
             smem,
             inexact_preds,
@@ -1425,6 +1436,7 @@ impl BlockState {
                 tags.insert(k.clone(), ta.clone());
             }
         }
+        let exp_tags = keep_const_exp_tags_only(&prev.exp_tags, &incoming.exp_tags);
         let from_cross_lane: BTreeSet<String> = prev
             .from_cross_lane
             .union(&incoming.from_cross_lane)
@@ -1457,6 +1469,7 @@ impl BlockState {
             int_defs,
             int_preds,
             tags,
+            exp_tags,
             from_cross_lane,
             smem,
             inexact_preds,

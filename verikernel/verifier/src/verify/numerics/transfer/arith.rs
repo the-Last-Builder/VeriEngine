@@ -23,6 +23,11 @@ use crate::verify::numerics::error::{
     err_rcp_unrounded, err_rsqrt_unrounded, err_sqrt_unrounded, err_tanh_unrounded,
     err_trig_unrounded,
 };
+use crate::verify::numerics::exp_range::{
+    ExpRangeTag, tag_cvt_sat01, tag_ex2_reduced, try_eval_range_reduced_exp2_product,
+    try_transfer_magic_add_sub, try_transfer_magic_fma, try_transfer_magic_neg,
+    try_transfer_magic_shl23,
+};
 use crate::verify::numerics::softmax::{
     SoftmaxDenomUpdate, SoftmaxTag, apply_coupled_softmax_quotient, merge_log2e_scale_rel,
     online_softmax_l_init_valid, score_leaves_and_masks, try_online_softmax_denom_update,
@@ -42,6 +47,7 @@ pub(super) fn transfer_cvt(
     st: &BlockState,
     ctx: &TransferCtx<'_>,
     new_tag: &mut Option<SoftmaxTag>,
+    new_exp_tag: &mut Option<ExpRangeTag>,
 ) -> RegVal {
     let basis = ctx.spec_basis.as_ref();
     let dtypes: Vec<&str> = inst
@@ -243,6 +249,7 @@ pub(super) fn transfer_cvt(
 
     // `cvt.sat.f32.f32` (without integer rounding): clamps to `[0.0, 1.0]` with `NaN -> 0.0`.
     if sat && !rounds_to_int && dst_ty == "f32" && src_ty == "f32" {
+        *new_exp_tag = Some(tag_cvt_sat01(src, st));
         return RegVal::Scalar {
             fmt: FloatFormat::F32,
             est: apply_cvt_sat(src_est),
@@ -529,10 +536,14 @@ pub(super) fn transfer_neg(
     fmt: FloatFormat,
     ftz: bool,
     basis: Option<&SpecBasis>,
+    new_exp_tag: &mut Option<ExpRangeTag>,
 ) -> FloatInterval {
     let Some(src) = inst.operands.get(1) else {
         return FloatInterval::unknown();
     };
+    if let Some(exact_neg) = try_transfer_magic_neg(src, st, fmt, ftz, new_exp_tag) {
+        return exact_neg;
+    }
     neg_interval(eval_float_operand(src, fmt, st, basis).apply_input_ftz(fmt, ftz))
 }
 
@@ -803,10 +814,14 @@ pub(super) fn transfer_sub(
     env: FloatOpEnv,
     basis: Option<&SpecBasis>,
     new_tag: &mut Option<SoftmaxTag>,
+    new_exp_tag: &mut Option<ExpRangeTag>,
 ) -> FloatInterval {
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return FloatInterval::unknown();
     };
+    if let Some(exact_n) = try_transfer_magic_add_sub(true, a, b, st, env, new_exp_tag) {
+        return exact_n;
+    }
     let ba = eval_float_operand(a, env.fmt, st, basis);
     let bb = eval_float_operand(b, env.fmt, st, basis);
     let mut is_nonpos_diff = false;
@@ -963,10 +978,14 @@ pub(super) fn transfer_add(
     ctx: &TransferCtx<'_>,
     new_tag: &mut Option<SoftmaxTag>,
     new_sq_lbs: &mut Option<BTreeMap<String, SqLowerBound>>,
+    new_exp_tag: &mut Option<ExpRangeTag>,
 ) -> FloatInterval {
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return FloatInterval::unknown();
     };
+    if let Some(exact_n) = try_transfer_magic_add_sub(false, a, b, st, env, new_exp_tag) {
+        return exact_n;
+    }
     let basis = ctx.spec_basis.as_ref();
     let ba = eval_float_operand(a, env.fmt, st, basis);
     let bb = eval_float_operand(b, env.fmt, st, basis);
@@ -1317,6 +1336,11 @@ pub(super) fn transfer_mul(
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return FloatInterval::unknown();
     };
+    if env.fmt == FloatFormat::F32
+        && let Some(prod) = try_eval_range_reduced_exp2_product(a, b, st, ctx)
+    {
+        return prod.round_to_format(env.fmt, env.rmode, env.ftz, false);
+    }
     let basis = ctx.spec_basis.as_ref();
     let ba = eval_float_operand(a, env.fmt, st, basis);
     let bb = eval_float_operand(b, env.fmt, st, basis);
@@ -1563,6 +1587,7 @@ pub(super) fn transfer_fma(
     min_norm: Dy,
     ctx: &TransferCtx<'_>,
     new_sq_lbs: &mut Option<BTreeMap<String, SqLowerBound>>,
+    new_exp_tag: &mut Option<ExpRangeTag>,
 ) -> FloatInterval {
     let (Some(a), Some(b), Some(c)) = (
         inst.operands.get(1),
@@ -1571,10 +1596,19 @@ pub(super) fn transfer_fma(
     ) else {
         return FloatInterval::unknown();
     };
+    if let Some(magic_est) = try_transfer_magic_fma(inst, a, b, c, st, env, new_exp_tag) {
+        return magic_est;
+    }
     let basis = ctx.spec_basis.as_ref();
+    let bc = eval_float_operand(c, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
+    if env.fmt == FloatFormat::F32
+        && let Some(prod) = try_eval_range_reduced_exp2_product(a, b, st, ctx)
+    {
+        return eval_real_add_unrounded(&prod, &bc)
+            .round_to_format(env.fmt, env.rmode, env.ftz, false);
+    }
     let ba = eval_float_operand(a, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
     let bb = eval_float_operand(b, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
-    let bc = eval_float_operand(c, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
 
     if let Some(sb) = try_online_softmax_denom_update(
         SoftmaxDenomUpdate::Fma {
@@ -2216,10 +2250,12 @@ pub(super) fn transfer_ex2(
     ftz: bool,
     basis: Option<&SpecBasis>,
     new_tag: &mut Option<SoftmaxTag>,
+    new_exp_tag: &mut Option<ExpRangeTag>,
 ) -> FloatInterval {
     let Some(src) = inst.operands.get(1) else {
         return FloatInterval::unknown();
     };
+    tag_ex2_reduced(src, st, fmt, ftz, new_exp_tag);
     let b = eval_float_operand(src, fmt, st, basis).apply_input_ftz(fmt, ftz);
     if let Operand::Reg(sr) = src {
         match st.tags.get(sr) {
@@ -2537,12 +2573,19 @@ pub(super) fn transfer_bitwise_float_idiom(
     inst: &PtxInst,
     st: &BlockState,
     basis: Option<&SpecBasis>,
+    new_exp_tag: &mut Option<ExpRangeTag>,
 ) -> RegVal {
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return RegVal::Unknown;
     };
     match inst.opcode.as_str() {
         "shl" => {
+            if let Some(scale_est) = try_transfer_magic_shl23(inst, a, b, st, new_exp_tag) {
+                return RegVal::Scalar {
+                    fmt: FloatFormat::F32,
+                    est: scale_est,
+                };
+            }
             if matches!(b, Operand::ImmInt(16))
                 && let RegVal::Packed {
                     dtype: SpecDType::Bf16,

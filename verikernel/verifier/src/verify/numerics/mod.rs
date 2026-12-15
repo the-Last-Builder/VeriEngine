@@ -11,6 +11,7 @@
 
 mod domain;
 mod error;
+mod exp_range;
 mod loops;
 mod softmax;
 mod transfer;

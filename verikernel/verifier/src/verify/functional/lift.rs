@@ -164,6 +164,12 @@ struct RegState {
     peer_shift: Option<(u32, i64, Option<String>)>,
     idx_expr: Option<IdxExpr>,
     argmax_track: Option<ArgMaxTrack>,
+    /// True iff register holds a finite `f32` value unconditionally clamped to `[0.0, 1.0]` (`cvt.sat.f32.f32`).
+    sat01: bool,
+    /// When set, register holds an exact IEEE-754 magic-packed `f32` integer `1.5*2^23 + 127 + n`
+    /// in `[1.5*2^23 + 1, 1.5*2^23 + 254]` whose left-shift by 23 bits equals `2^n` bit-for-bit,
+    /// with `n` represented by the fresh universally quantified symbol stored here.
+    magic_exp_tag: Option<String>,
 }
 
 impl RegState {
@@ -178,6 +184,8 @@ impl RegState {
             peer_shift: None,
             idx_expr: None,
             argmax_track: None,
+            sat01: false,
+            magic_exp_tag: None,
         }
     }
 
@@ -685,6 +693,7 @@ pub(super) struct LiftCtx<'a> {
     pub(super) stores: BTreeMap<String, Vec<RecordedStore>>,
     emitted_tma_tiles: Vec<(u32, SmemRegionContent)>,
     pub(super) next_bound_id: u32,
+    next_magic_exp_id: u32,
     pub(super) budget_exhausted: bool,
 }
 
@@ -697,6 +706,7 @@ impl<'a> LiftCtx<'a> {
             stores: BTreeMap::new(),
             emitted_tma_tiles: Vec::new(),
             next_bound_id: 10_000,
+            next_magic_exp_id: 0,
             budget_exhausted: false,
         }
     }
@@ -705,6 +715,17 @@ impl<'a> LiftCtx<'a> {
         let id = self.next_bound_id;
         self.next_bound_id = self.next_bound_id.saturating_add(1);
         id
+    }
+
+    fn fresh_magic_exp_sym(&mut self) -> String {
+        loop {
+            let id = self.next_magic_exp_id;
+            self.next_magic_exp_id = self.next_magic_exp_id.saturating_add(1);
+            let sym = format!("__vk_magic_exp_{id}");
+            if !self.spec.params.iter().any(|p| p.name() == sym) {
+                return sym;
+            }
+        }
     }
 
     fn expand_linear(&self, e: &LinearExpr, state: &LiftState) -> IdxExpr {
@@ -1200,6 +1221,12 @@ fn join_lift_states(
                         peer_shift,
                         idx_expr: None,
                         argmax_track: None,
+                        sat01: va.sat01 && vb.sat01,
+                        magic_exp_tag: if va.magic_exp_tag == vb.magic_exp_tag {
+                            va.magic_exp_tag.clone()
+                        } else {
+                            None
+                        },
                     },
                 );
             }
@@ -2046,6 +2073,7 @@ fn lift_canonical_loop(
         stores: BTreeMap::new(),
         emitted_tma_tiles: Vec::new(),
         next_bound_id: ctx.next_bound_id,
+        next_magic_exp_id: ctx.next_magic_exp_id,
         budget_exhausted: false,
     };
 
@@ -2325,6 +2353,7 @@ fn try_lift_ring_buffered_loop(
         stores: BTreeMap::new(),
         emitted_tma_tiles: Vec::new(),
         next_bound_id: ctx.next_bound_id,
+        next_magic_exp_id: ctx.next_magic_exp_id,
         budget_exhausted: false,
     };
 
@@ -2900,6 +2929,14 @@ fn extract_binary_step(
         extract_binary_step(prev, rhs, target_op)
             .map(|sub_step| expr_binary(target_op, (**lhs).clone(), sub_step))
     }
+}
+
+fn const_exact_f32(expr: &TensorExpr) -> Option<f32> {
+    let TensorExpr::Const(sc) = expr else {
+        return None;
+    };
+    let v = f32::from_bits(sc.f32_bits);
+    (v.is_finite() && f64::from(v) == sc.to_f64()).then_some(v)
 }
 
 fn eval_operand(op: &Operand, state: &LiftState, vars: &VarTable) -> RegState {
@@ -4041,6 +4078,26 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                         sv.expr,
                         BlockQuantFormat::Nvfp4Ue4m3B16,
                     )),
+                    "f32"
+                        if inst.has_modifier("sat")
+                            && !inst
+                                .modifiers
+                                .iter()
+                                .any(|m| matches!(m.as_str(), "rni" | "rmi" | "rpi" | "rzi")) =>
+                    {
+                        let clamped = expr_binary(
+                            BinaryMathOp::Min,
+                            expr_binary(
+                                BinaryMathOp::Max,
+                                sv.expr,
+                                TensorExpr::Const(ScalarConst::from_int(0)),
+                            ),
+                            TensorExpr::Const(ScalarConst::from_int(1)),
+                        );
+                        let mut rv = RegState::from_expr(clamped);
+                        rv.sat01 = true;
+                        rv
+                    }
                     _ => sv,
                 };
                 write_reg(dst, out, inst, state);
@@ -4136,12 +4193,68 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 let va = eval_operand(a, state, vars);
                 let vb = eval_operand(b, state, vars);
                 let vc = eval_operand(c, state, vars);
+                if (op == "fma" || inst.has_modifier("f32"))
+                    && inst.has_modifier("f32")
+                    && !inst.has_modifier("ftz")
+                    && !inst.has_modifier("sat")
+                    && let Some(c_base) = const_exact_f32(&vc.expr)
+                    && let Some(c_scale) = if va.sat01 {
+                        const_exact_f32(&vb.expr)
+                    } else if vb.sat01 {
+                        const_exact_f32(&va.expr)
+                    } else {
+                        None
+                    }
+                {
+                    let e0 = f64::from(c_base);
+                    let e1 = f64::from(c_base) + f64::from(c_scale);
+                    let lo = e0.min(e1).floor();
+                    let hi = e0.max(e1).ceil();
+                    // In `[1.5 * 2^23 + 1, 1.5 * 2^23 + 254]`, every IEEE-754 f32 value is an
+                    // exact integer `0x4B400000 + k` (`1 <= k <= 254`), so `(bits << 23)` is
+                    // bit-for-bit `2^(k - 127)` for the exact same integer `n = k - 127`.
+                    if lo >= 12_582_913.0 && hi <= 12_583_166.0 {
+                        let n_sym = ctx.fresh_magic_exp_sym();
+                        let mut rv = RegState::from_expr(expr_add(
+                            TensorExpr::Const(ScalarConst::from_int(12_583_039)),
+                            TensorExpr::ScalarParam(n_sym.clone()),
+                        ));
+                        rv.magic_exp_tag = Some(n_sym);
+                        write_reg(dst, rv, inst, state);
+                        return;
+                    }
+                }
                 let expr = if op == "fma" || inst.has_modifier("f32") || inst.has_modifier("f64") {
                     expr_fma(va.expr, vb.expr, vc.expr)
                 } else {
                     expr_add(expr_mul(va.expr, vb.expr), vc.expr)
                 };
                 write_reg(dst, RegState::from_expr(expr), inst, state);
+            }
+        }
+        "shl" => {
+            if let (Some(Operand::Reg(dst)), Some(a), Some(b)) = (
+                inst.operands.first(),
+                inst.operands.get(1),
+                inst.operands.get(2),
+            ) {
+                let va = eval_operand(a, state, vars);
+                if (inst.has_modifier("b32") || inst.has_modifier("u32"))
+                    && matches!(b, Operand::ImmInt(23))
+                    && let Some(n_sym) = va.magic_exp_tag
+                {
+                    write_reg(
+                        dst,
+                        RegState::from_expr(expr_unary(
+                            UnaryMathOp::Exp2,
+                            TensorExpr::ScalarParam(n_sym),
+                        )),
+                        inst,
+                        state,
+                    );
+                } else {
+                    write_reg(dst, RegState::opaque("unmodeled `shl`"), inst, state);
+                }
             }
         }
         "div" => {

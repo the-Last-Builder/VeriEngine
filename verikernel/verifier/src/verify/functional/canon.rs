@@ -2044,6 +2044,65 @@ fn alpha_rename_inner(
     }
 }
 
+/// Extracts `(x, c)` from a product `x * c` or `c * x` where `c` is a raw finite dyadic literal.
+fn as_raw_dyadic_mul_pair<'a>(
+    a: &'a TensorExpr,
+    b: &'a TensorExpr,
+) -> Option<(&'a TensorExpr, &'a ScalarConst)> {
+    match (a, b) {
+        (x, TensorExpr::Const(c))
+            if matches!(c.exact, ExactAlg::Dyadic { .. }) && c.is_finite_f32() =>
+        {
+            Some((x, c))
+        }
+        (TensorExpr::Const(c), x)
+            if matches!(c.exact, ExactAlg::Dyadic { .. }) && c.is_finite_f32() =>
+        {
+            Some((x, c))
+        }
+        _ => None,
+    }
+}
+
+/// Combines a compensated double-single hi/lo literal pair `(c_hi, c_lo)` (where `|c_lo| < |c_hi| * 2^-16`)
+/// into their exact dyadic sum before `SpecBasis` snapping, preventing premature snapping of `c_hi`
+/// from double-counting the residual `c_lo`.
+fn try_combine_hilo_const_pair(c1: &ScalarConst, c2: &ScalarConst) -> Option<ScalarConst> {
+    let v1 = c1.to_f64();
+    let v2 = c2.to_f64();
+    if !v1.is_finite() || !v2.is_finite() || v1 == 0.0 || v2 == 0.0 {
+        return None;
+    }
+    let (hi_abs, lo_abs) = if v1.abs() >= v2.abs() {
+        (v1.abs(), v2.abs())
+    } else {
+        (v2.abs(), v1.abs())
+    };
+    if lo_abs >= hi_abs * (1.0 / 65536.0) {
+        return None;
+    }
+    let d1 = crate::hw_numerics::Dy::from_f32_bits(c1.f32_bits)?;
+    let d2 = crate::hw_numerics::Dy::from_f32_bits(c2.f32_bits)?;
+    if f64::from(f32::from_bits(c1.f32_bits)) != v1 || f64::from(f32::from_bits(c2.f32_bits)) != v2
+    {
+        return None;
+    }
+    let sum_lo = d1.add_down(d2);
+    let sum_hi = d1.add_up(d2);
+    if sum_lo != sum_hi {
+        return None;
+    }
+    let sum_f64 = v1 + v2;
+    if !sum_f64.is_finite() || sum_f64 == 0.0 {
+        return None;
+    }
+    let shift = i32::try_from(sum_lo.e).ok()?;
+    Some(ScalarConst {
+        f32_bits: (sum_f64 as f32).to_bits(),
+        exact: ExactAlg::normalized_dyadic(sum_lo.m, shift),
+    })
+}
+
 /// Algebraic preprocessing pass: snap constants against `SpecBasis`, elide `RoundTo`,
 /// decompose `Fma`, normalize `Sub` and `Neg` into `Add`/`Mul(-1, _)`, and factor
 /// `DequantElem.tensor_scale`.
@@ -2072,6 +2131,87 @@ fn preprocess_algebraic(expr: &TensorExpr, basis: &SpecBasis) -> TensorExpr {
             }
         }
         TensorExpr::Binary { op, lhs, rhs } => {
+            // Fold compensated double-single pair `x * c_lo + (x * c_hi + rest)` or `x * c_lo + x * c_hi`
+            // before snapping individual literals.
+            if *op == BinaryMathOp::Add {
+                let outer_pair = match lhs.as_ref() {
+                    TensorExpr::Binary {
+                        op: BinaryMathOp::Mul,
+                        lhs: ml,
+                        rhs: mr,
+                    } => as_raw_dyadic_mul_pair(ml, mr).map(|p| (p, rhs.as_ref())),
+                    _ => match rhs.as_ref() {
+                        TensorExpr::Binary {
+                            op: BinaryMathOp::Mul,
+                            lhs: ml,
+                            rhs: mr,
+                        } => as_raw_dyadic_mul_pair(ml, mr).map(|p| (p, lhs.as_ref())),
+                        _ => None,
+                    },
+                };
+                if let Some(((x1, c1), other)) = outer_pair {
+                    match other {
+                        TensorExpr::Fma {
+                            a: ia,
+                            b: ib,
+                            c: ic,
+                        } => {
+                            if let Some((x2, c2)) = as_raw_dyadic_mul_pair(ia, ib)
+                                && x1 == x2
+                                && let Some(c_sum) = try_combine_hilo_const_pair(c1, c2)
+                            {
+                                return expr_add(
+                                    expr_mul(preprocess_algebraic(x1, basis), basis.snap(&c_sum)),
+                                    preprocess_algebraic(ic, basis),
+                                );
+                            }
+                        }
+                        TensorExpr::Binary {
+                            op: BinaryMathOp::Mul,
+                            lhs: il,
+                            rhs: ir,
+                        } => {
+                            if let Some((x2, c2)) = as_raw_dyadic_mul_pair(il, ir)
+                                && x1 == x2
+                                && let Some(c_sum) = try_combine_hilo_const_pair(c1, c2)
+                            {
+                                return expr_mul(
+                                    preprocess_algebraic(x1, basis),
+                                    basis.snap(&c_sum),
+                                );
+                            }
+                        }
+                        TensorExpr::Binary {
+                            op: BinaryMathOp::Add,
+                            lhs: il,
+                            rhs: ir,
+                        } => {
+                            for (cand_mul, rest) in
+                                [(il.as_ref(), ir.as_ref()), (ir.as_ref(), il.as_ref())]
+                            {
+                                if let TensorExpr::Binary {
+                                    op: BinaryMathOp::Mul,
+                                    lhs: ml,
+                                    rhs: mr,
+                                } = cand_mul
+                                    && let Some((x2, c2)) = as_raw_dyadic_mul_pair(ml, mr)
+                                    && x1 == x2
+                                    && let Some(c_sum) = try_combine_hilo_const_pair(c1, c2)
+                                {
+                                    return expr_add(
+                                        expr_mul(
+                                            preprocess_algebraic(x1, basis),
+                                            basis.snap(&c_sum),
+                                        ),
+                                        preprocess_algebraic(rest, basis),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let l = preprocess_algebraic(lhs, basis);
             let r = preprocess_algebraic(rhs, basis);
             match op {
@@ -2086,6 +2226,64 @@ fn preprocess_algebraic(expr: &TensorExpr, basis: &SpecBasis) -> TensorExpr {
             }
         }
         TensorExpr::Fma { a, b, c } => {
+            // Fold compensated double-single FMA chain `fma(x, c_lo, fma(x, c_hi, rest))` (or
+            // `fma(x, c_lo, x * c_hi + rest)`) before `SpecBasis::snap` snaps `c_hi` alone.
+            if let Some((x1, c1)) = as_raw_dyadic_mul_pair(a, b) {
+                match c.as_ref() {
+                    TensorExpr::Fma {
+                        a: ia,
+                        b: ib,
+                        c: ic,
+                    } => {
+                        if let Some((x2, c2)) = as_raw_dyadic_mul_pair(ia, ib)
+                            && x1 == x2
+                            && let Some(c_sum) = try_combine_hilo_const_pair(c1, c2)
+                        {
+                            return expr_add(
+                                expr_mul(preprocess_algebraic(x1, basis), basis.snap(&c_sum)),
+                                preprocess_algebraic(ic, basis),
+                            );
+                        }
+                    }
+                    TensorExpr::Binary {
+                        op: BinaryMathOp::Mul,
+                        lhs: il,
+                        rhs: ir,
+                    } => {
+                        if let Some((x2, c2)) = as_raw_dyadic_mul_pair(il, ir)
+                            && x1 == x2
+                            && let Some(c_sum) = try_combine_hilo_const_pair(c1, c2)
+                        {
+                            return expr_mul(preprocess_algebraic(x1, basis), basis.snap(&c_sum));
+                        }
+                    }
+                    TensorExpr::Binary {
+                        op: BinaryMathOp::Add,
+                        lhs: il,
+                        rhs: ir,
+                    } => {
+                        for (cand_mul, rest) in
+                            [(il.as_ref(), ir.as_ref()), (ir.as_ref(), il.as_ref())]
+                        {
+                            if let TensorExpr::Binary {
+                                op: BinaryMathOp::Mul,
+                                lhs: ml,
+                                rhs: mr,
+                            } = cand_mul
+                                && let Some((x2, c2)) = as_raw_dyadic_mul_pair(ml, mr)
+                                && x1 == x2
+                                && let Some(c_sum) = try_combine_hilo_const_pair(c1, c2)
+                            {
+                                return expr_add(
+                                    expr_mul(preprocess_algebraic(x1, basis), basis.snap(&c_sum)),
+                                    preprocess_algebraic(rest, basis),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let ea = preprocess_algebraic(a, basis);
             let eb = preprocess_algebraic(b, basis);
             let ec = preprocess_algebraic(c, basis);
@@ -3709,6 +3907,13 @@ fn rewrite_transcendentals_and_divs(expr: &TensorExpr) -> TensorExpr {
                     }
                     expr_unary(UnaryMathOp::Rsqrt, a)
                 }
+                UnaryMathOp::Abs => {
+                    if is_manifestly_nonneg_alg(&a) {
+                        a
+                    } else {
+                        expr_unary(UnaryMathOp::Abs, a)
+                    }
+                }
                 other => expr_unary(*other, a),
             }
         }
@@ -3864,6 +4069,10 @@ fn rewrite_div(num: TensorExpr, den: TensorExpr) -> TensorExpr {
             let rest = build_mul_chain(factors);
             return expr_mul(expr_unary(UnaryMathOp::Silu, x), rest);
         }
+        // General identity `a / (1 + exp(-x)) == a * sigmoid(x)` (always defined since `1 + exp(-x) > 1`).
+        if let Some(pos_x) = extract_manifest_neg(&exp_arg) {
+            return expr_mul(num, expr_unary(UnaryMathOp::Sigmoid, pos_x));
+        }
     }
 
     // 5. Flatten nested divisions: `(a / b) / c -> a / (b * c)` and `a / (b / c) -> (a * c) / b`.
@@ -3909,6 +4118,31 @@ fn rewrite_mul_activations_and_divs(lhs: TensorExpr, rhs: TensorExpr) -> TensorE
         } else {
             num_factors.push(f);
         }
+    }
+
+    // Combine `Exp2` factors via `2^a * 2^b == 2^(a + b)` and `Exp` factors via `e^a * e^b == e^(a + b)`.
+    for exp_op in [UnaryMathOp::Exp2, UnaryMathOp::Exp] {
+        let mut exp_args = Vec::new();
+        let mut kept = Vec::with_capacity(num_factors.len());
+        for f in num_factors {
+            if let TensorExpr::Unary { op, arg } = f {
+                if op == exp_op {
+                    exp_args.push(*arg);
+                } else {
+                    kept.push(TensorExpr::Unary { op, arg });
+                }
+            } else {
+                kept.push(f);
+            }
+        }
+        if exp_args.len() >= 2 {
+            let combined_arg = normalize_ratpoly(&build_add_chain(exp_args));
+            let combined = rewrite_transcendentals_and_divs(&expr_unary(exp_op, combined_arg));
+            kept.push(combined);
+        } else if let Some(only) = exp_args.into_iter().next() {
+            kept.push(expr_unary(exp_op, only));
+        }
+        num_factors = kept;
     }
 
     // Pair `x * Sigmoid(x) -> Silu(x)` inside product factors.
@@ -4001,6 +4235,32 @@ fn rewrite_add_common_denom(lhs: TensorExpr, rhs: TensorExpr) -> TensorExpr {
         plain.push(rewrite_div(combined_num, den));
     }
     build_add_chain(plain)
+}
+
+fn is_manifestly_nonneg_alg(expr: &TensorExpr) -> bool {
+    match expr {
+        TensorExpr::Const(c) => match &c.exact {
+            ExactAlg::Dyadic { num, .. } => *num >= 0,
+            ExactAlg::Rational { num, den } => *den > 0 && *num >= 0,
+            ExactAlg::InvSqrt(_) | ExactAlg::Log2E | ExactAlg::Ln2 => true,
+        },
+        TensorExpr::Unary {
+            op:
+                UnaryMathOp::Abs
+                | UnaryMathOp::Exp
+                | UnaryMathOp::Exp2
+                | UnaryMathOp::Sigmoid
+                | UnaryMathOp::Sqrt
+                | UnaryMathOp::Rsqrt,
+            ..
+        } => true,
+        TensorExpr::Binary {
+            op: BinaryMathOp::Add | BinaryMathOp::Mul,
+            lhs,
+            rhs,
+        } => is_manifestly_nonneg_alg(lhs) && is_manifestly_nonneg_alg(rhs),
+        _ => false,
+    }
 }
 
 fn match_one_plus_exp(den: &TensorExpr) -> Option<TensorExpr> {
