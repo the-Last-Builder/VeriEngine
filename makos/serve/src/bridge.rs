@@ -20,6 +20,19 @@ use crate::frontend::TextFrontend;
 use crate::parser::ParserFactories;
 
 const DEFAULT_MAX_TOKENS: usize = 1024;
+const DEFAULT_PREFIX_CHECKPOINT_STRIDE: usize = 512;
+
+fn prefix_checkpoint_stride(value: Option<std::ffi::OsString>) -> Result<usize, ServeError> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_PREFIX_CHECKPOINT_STRIDE);
+    };
+    value.to_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
+        ServeError::config(format!(
+            "MAKOS_PREFIX_CHECKPOINT_STRIDE must be a non-negative token count, got {value:?}"
+        ))
+    })
+}
+
 /// Default HTTP request body size limit (64 MiB) supporting long-context multi-turn and tool payloads.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -44,7 +57,7 @@ pub struct ServeConfig {
     /// Unix timestamp (seconds) reported in `/v1/models`. Defaults to current wall time.
     pub created_timestamp: u64,
     /// When `true`, exposes administrative endpoints (`POST /admin/refresh_weights`,
-    /// `POST /admin/swap_graph`). Defaults to `false` (routes return 404).
+    /// `POST /admin/swap_graph`, loopback `POST /admin/reset_cache`). Defaults to `false` (404).
     pub enable_admin: bool,
     /// Optional attached [`RuntimeController`] supplying live `system_fingerprint`, memory/cache
     /// telemetry for `/health` and `/metrics`, and atomic admin mutations.
@@ -110,6 +123,7 @@ struct ServeEngineInner {
     model_id: String,
     created_timestamp: u64,
     default_max_tokens: usize,
+    prefix_checkpoint_stride: usize,
     max_body_bytes: usize,
     enable_admin: bool,
     runtime_controller: Option<RuntimeController>,
@@ -158,6 +172,11 @@ impl ServeEngine {
         }
 
         let capabilities = scheduler_handle.capabilities().clone();
+        let prefix_checkpoint_stride = if capabilities.requires_turn_boundaries {
+            prefix_checkpoint_stride(std::env::var_os("MAKOS_PREFIX_CHECKPOINT_STRIDE"))?
+        } else {
+            0
+        };
         let factories = ParserFactories::new();
 
         let reasoning_parser_name = config.reasoning_parser.filter(|s| !s.trim().is_empty());
@@ -182,6 +201,7 @@ impl ServeEngine {
             model_id: config.model_id,
             created_timestamp: config.created_timestamp,
             default_max_tokens: config.default_max_tokens.max(1),
+            prefix_checkpoint_stride,
             max_body_bytes: config.max_body_bytes.max(1),
             enable_admin: config.enable_admin,
             runtime_controller: config.runtime_controller,
@@ -290,6 +310,10 @@ impl ServeEngine {
     /// Most recently observed scheduler metrics snapshot.
     pub fn metrics(&self) -> SchedulerMetrics {
         *lock_unpoisoned(&self.inner.metrics)
+    }
+
+    pub(crate) fn prefix_checkpoint_stride(&self) -> usize {
+        self.inner.prefix_checkpoint_stride
     }
 
     /// Whether optional `/admin/*` endpoints are enabled on this server.
@@ -687,5 +711,19 @@ fn run_demux_loop(scheduler_handle: SchedulerHandle, inner: Arc<ServeEngineInner
         } else {
             let _ = inner.state_tx.send(EngineState::ShuttingDown);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_checkpoint_stride_defaults_and_validates_overrides() {
+        assert_eq!(prefix_checkpoint_stride(None).unwrap(), 512);
+        assert_eq!(prefix_checkpoint_stride(Some("128".into())).unwrap(), 128);
+        assert_eq!(prefix_checkpoint_stride(Some("0".into())).unwrap(), 0);
+        assert!(prefix_checkpoint_stride(Some("-1".into())).is_err());
+        assert!(prefix_checkpoint_stride(Some("invalid".into())).is_err());
     }
 }

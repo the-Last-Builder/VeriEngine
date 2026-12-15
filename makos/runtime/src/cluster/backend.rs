@@ -30,8 +30,8 @@ use crate::gpu_scheduler::{
 };
 use crate::pd::{PdBackendCmd, PdCmdRx, PdController, PdHandoffToken};
 use crate::runner::{
-    ShapeBucketingConfig, VerifyStepInput, max_speculative_k_from_graph,
-    settle_speculative_step_outputs,
+    PrefixTail, ShapeBucketingConfig, VerifyStepInput, max_speculative_k_from_graph,
+    settle_speculative_step_outputs, step_custom_inputs,
 };
 
 const PD_TRANSFER_TIMEOUT_MS: u64 = 15_000;
@@ -52,6 +52,7 @@ pub struct ClusterLease {
     pub(crate) tokens_per_page: u32,
     pub(crate) unpaged: bool,
     pub(crate) full_tokens: Vec<u32>,
+    prefix_tail: Option<PrefixTail>,
     pub(crate) media_spans: Vec<MediaSpan>,
     pub(crate) media_spans_gen: u64,
 }
@@ -75,6 +76,7 @@ impl ClusterLease {
             unpaged: primary.is_some_and(|m| m.unpaged),
             rank_metas,
             full_tokens: initial_tokens,
+            prefix_tail: None,
             media_spans: Vec::new(),
             media_spans_gen: 0,
         }
@@ -175,6 +177,9 @@ enum ClusterAdminOp {
 
 enum ClusterAdminState {
     Idle,
+    DrainingForReset {
+        reply: mpsc::SyncSender<Result<usize, Diagnostic>>,
+    },
     PreparingOnWorkers {
         op: ClusterAdminOp,
         reply: mpsc::SyncSender<Result<RuntimeStatusSnapshot, Diagnostic>>,
@@ -228,7 +233,7 @@ impl ClusterBackend<'_, '_> {
             mem.weight_epoch,
             mem.graph_generation,
             self.batch_invariant,
-            matches!(self.admin_state, ClusterAdminState::DrainingToCommit { .. }),
+            self.is_draining(),
             (mem.vram_used_bytes, mem.vram_total_bytes, mem.rss_bytes),
             (
                 stats.free_pages,
@@ -238,6 +243,34 @@ impl ClusterBackend<'_, '_> {
                 mem.nvme_cached_blocks,
             ),
         )
+    }
+
+    fn refresh_runtime_status(&mut self) -> Result<RuntimeStatusSnapshot, Diagnostic> {
+        self.refresh_cached_stats(&[]);
+        let mut cluster = lock_unpoisoned(&self.cluster);
+        let mem = cluster.sample_cluster_memory_status()?;
+        let snap = self.snapshot_from_worker_mem(mem, cluster.manifest_sha256.clone());
+        if let Some(ref ctrl) = self.runtime_controller {
+            ctrl.update_snapshot(snap.clone());
+        }
+        Ok(snap)
+    }
+
+    fn reset_cache(&mut self) -> Result<usize, Diagnostic> {
+        let mut cluster = lock_unpoisoned(&self.cluster);
+        let new_epoch = cluster.weight_epoch.saturating_add(1);
+        let acks = cluster.broadcast_command_timeout(
+            &WorkerCommand::ResetCache { new_epoch },
+            ADMIN_COMMIT_TIMEOUT,
+        )?;
+        let evicted = reset_cache_count(acks)?;
+        cluster.weight_epoch = new_epoch;
+        drop(cluster);
+        if let Some(ref pd) = self.pd_controller {
+            pd.set_weight_epoch(new_epoch);
+        }
+        let _ = self.refresh_runtime_status()?;
+        Ok(evicted)
     }
 
     fn drain_runtime_commands(&mut self) -> Result<(), FatalEngineError> {
@@ -253,24 +286,12 @@ impl ClusterBackend<'_, '_> {
         for cmd in received {
             match cmd {
                 RuntimeBackendCmd::RefreshStatus { reply } => {
-                    self.refresh_cached_stats(&[]);
-                    let res = {
-                        let mut cluster = lock_unpoisoned(&self.cluster);
-                        cluster
-                            .sample_cluster_memory_status()
-                            .map(|m| (m, cluster.manifest_sha256.clone()))
-                    };
-                    match res {
-                        Ok((mem, manifest)) => {
-                            let snap = self.snapshot_from_worker_mem(mem, manifest);
-                            if let Some(ref ctrl) = self.runtime_controller {
-                                ctrl.update_snapshot(snap.clone());
-                            }
-                            let _ = reply.send(Ok(snap));
-                        }
-                        Err(err) => {
-                            let _ = reply.send(Err(err));
-                        }
+                    let _ = reply.send(self.refresh_runtime_status());
+                }
+                RuntimeBackendCmd::ResetCache { reply } => {
+                    self.admin_state = ClusterAdminState::DrainingForReset { reply };
+                    if let Some(ref ctrl) = self.runtime_controller {
+                        ctrl.set_draining(true);
                     }
                 }
                 RuntimeBackendCmd::ClusterRefreshWeights { weights_dir, reply } => {
@@ -343,6 +364,24 @@ impl ClusterBackend<'_, '_> {
     fn advance_cluster_admin_state(&mut self) -> Result<(), FatalEngineError> {
         match std::mem::replace(&mut self.admin_state, ClusterAdminState::Idle) {
             ClusterAdminState::Idle => {}
+            ClusterAdminState::DrainingForReset { reply } => {
+                if self.active_user_leases > 0 {
+                    self.admin_state = ClusterAdminState::DrainingForReset { reply };
+                    return Ok(());
+                }
+                match self.reset_cache() {
+                    Ok(count) => {
+                        let _ = reply.send(Ok(count));
+                    }
+                    Err(diag) => {
+                        // A partially advanced namespace cannot be used in lockstep.
+                        lock_unpoisoned(&self.cluster).abort_all_workers();
+                        let fatal = FatalEngineError::new(diag.category, diag.to_string());
+                        let _ = reply.send(Err(diag));
+                        return Err(fatal);
+                    }
+                }
+            }
             ClusterAdminState::PreparingOnWorkers { op, reply } => {
                 let poll_res =
                     lock_unpoisoned(&self.cluster).broadcast_command(&WorkerCommand::PollPrepare);
@@ -684,6 +723,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
             };
             let mut lease =
                 ClusterLease::from_rank_metas(lease_id, metas, prompt_tokens[..hydrated].to_vec());
+            // The handoff suffix is already a generated token, not a resumed prompt chunk.
             lease.filled_len = hydrated;
             if !media_spans.is_empty() {
                 lease.set_media_spans(media_spans);
@@ -783,6 +823,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         let mut lease =
             ClusterLease::from_rank_metas(lease_id, metas, prompt_tokens[..agreed_tokens].to_vec());
         lease.filled_len = agreed_tokens;
+        lease.prefix_tail = PrefixTail::from_prefix(&lease.full_tokens);
         if !media_spans.is_empty() {
             lease.set_media_spans(media_spans);
             self.synced_media_gen
@@ -1028,6 +1069,9 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
         if let Some(e) = err {
             return Err(e);
         }
+        lease.prefix_tail = PrefixTail::from_prefix(
+            &lease.full_tokens[..ckpt_token_len.min(lease.full_tokens.len())],
+        );
         Ok(ClusterCheckpoint {
             token_len: ckpt_token_len,
             full_pages: max_full_pages,
@@ -1110,8 +1154,6 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
             .collect();
         let mut chunks: Vec<(&[u32], usize)> = Vec::with_capacity(items.len());
         let mut media_spans: Vec<&[MediaSpan]> = Vec::with_capacity(items.len());
-        let mut custom_inputs: Vec<&Arc<BTreeMap<String, Vec<u8>>>> =
-            Vec::with_capacity(items.len());
         let mut lease_ids: Vec<u64> = Vec::with_capacity(items.len());
         let mut tail_counts: Vec<usize> = Vec::with_capacity(items.len());
         let mut q_lens = Vec::with_capacity(items.len());
@@ -1122,7 +1164,6 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
             }
             chunks.push((item.chunk_tokens, item.start_pos));
             media_spans.push(item.media_spans);
-            custom_inputs.push(item.custom_inputs);
             lease_ids.push(item.lease.lease_id);
             tail_counts.push(item.draft_tokens.len().saturating_add(1));
             q_lens.push(u32::try_from(item.chunk_tokens.len()).unwrap_or(u32::MAX));
@@ -1145,7 +1186,7 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
                     rank_metas: &rank_metas,
                     chunks: &chunks,
                     media_spans: &media_spans,
-                    custom_inputs: &custom_inputs,
+                    custom_inputs: &step_custom_inputs(items, |lease| lease.prefix_tail),
                     tail_counts: &tail_counts,
                     bucketing: &self.bucketing,
                     read_sampled_tokens: allow_sampled_tokens,
@@ -1256,7 +1297,10 @@ impl ExecutionBackend for ClusterBackend<'_, '_> {
     }
 
     fn is_draining(&self) -> bool {
-        matches!(self.admin_state, ClusterAdminState::DrainingToCommit { .. })
+        matches!(
+            self.admin_state,
+            ClusterAdminState::DrainingToCommit { .. } | ClusterAdminState::DrainingForReset { .. }
+        )
     }
 
     fn has_pending_backend_work(&self) -> bool {
@@ -1506,6 +1550,18 @@ enum AdminCommitOutcome {
     SplitBrainFatal(Diagnostic),
 }
 
+fn reset_cache_count(acks: Vec<WorkerAck>) -> Result<usize, Diagnostic> {
+    acks.into_iter().try_fold(0usize, |total, ack| match ack {
+        WorkerAck::Count(count) => Ok(total.saturating_add(count)),
+        other => Err(Diagnostic::cuda_driver(
+            "ClusterBackend::reset_cache",
+            "unlinked block count from every rank",
+            format!("{other:?}"),
+            "unexpected worker acknowledgement during cache reset",
+        )),
+    })
+}
+
 fn parse_admin_committed_acks(acks: Vec<WorkerAck>) -> AdminCommitOutcome {
     if acks.is_empty() {
         return AdminCommitOutcome::RecoverableErr(Diagnostic::cuda_driver(
@@ -1579,6 +1635,15 @@ fn wire_tier_to_page_tier(tier: WireTier) -> PageTier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_cache_count_sums_ranks_and_rejects_missing_counts() {
+        assert_eq!(
+            reset_cache_count(vec![WorkerAck::Count(5), WorkerAck::Count(3)]).unwrap(),
+            8
+        );
+        assert!(reset_cache_count(vec![WorkerAck::Count(5), WorkerAck::Ok]).is_err());
+    }
 
     #[test]
     fn parse_admin_committed_acks_distinguishes_all_recoverable_and_split_brain() {

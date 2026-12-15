@@ -154,12 +154,15 @@ pub fn start_server_with_handle(
                 _ = wait_for_engine_stop(&mut state_rx) => {}
             }
         };
-        axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_signal)
-            .await
-            .map_err(|err| ServeError::Internal {
-                message: format!("HTTP server error: {err}"),
-            })
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal)
+        .await
+        .map_err(|err| ServeError::Internal {
+            message: format!("HTTP server error: {err}"),
+        })
     });
 
     Ok(RunningServer {
@@ -213,12 +216,15 @@ where
         }
     };
 
-    let res = axum::serve(listener, router)
-        .with_graceful_shutdown(combined_shutdown)
-        .await
-        .map_err(|err| ServeError::Internal {
-            message: format!("HTTP server error: {err}"),
-        });
+    let res = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(combined_shutdown)
+    .await
+    .map_err(|err| ServeError::Internal {
+        message: format!("HTTP server error: {err}"),
+    });
     engine.shutdown().await;
     res
 }

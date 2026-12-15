@@ -122,7 +122,18 @@ impl<'r, 'b> GpuBenchSide<'r, 'b> {
         // strictly independent physical pages per sequence (zero shared prefix pages!).
         let has_paged = !self.runner.state_layout().paged_states.is_empty();
         let tokens_per_page = self.runner.state_layout().primary_tpp.unwrap_or(1).max(1);
-        let pool_pages = (self.runner.bundle().kv_pool_pages as usize).max(1);
+        let pool_pages = match self
+            .runner
+            .cuda_engine()
+            .state_pools()
+            .paged_pool()
+            .map(makos_cuda::VmmStatePool::layout)
+        {
+            Some(makos_cuda::VmmStateLayout::Paged { total_pages, .. }) if *total_pages > 0 => {
+                *total_pages
+            }
+            _ => self.runner.bundle().kv_pool_pages.max(1),
+        } as usize;
         let ctx_tokens = if has_paged {
             let pages_needed_for_query = max_q_per_seq.div_ceil(tokens_per_page);
             if actual_seqs.saturating_mul(pages_needed_for_query) > pool_pages {

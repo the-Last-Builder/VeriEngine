@@ -166,18 +166,15 @@ pub(super) struct CompiledGraph {
     pub(super) buffer_index_map: BTreeMap<String, usize>,
     pub(super) programs: Vec<CompiledProgram>,
     pub(super) program_index_map: BTreeMap<String, usize>,
-    pub(super) max_lane_seen: usize,
-    pub(super) max_calls_in_any_prog: usize,
-    pub(super) needs_cublaslt: bool,
     pub(super) init_stagings: InitStagingMap,
     pub(super) init_liveness: InitLivenessMap,
 }
 
-pub(super) struct CompileGraphInput<'a> {
+pub(super) struct CompileGraphInput<'a, F> {
     pub(super) generation: u64,
     pub(super) ctx: Arc<CudaContext>,
     pub(super) verified: &'a VerifiedStepGraph,
-    pub(super) state_pools: &'a StatePools,
+    pub(super) bind_state_pools: F,
     pub(super) weights: &'a WeightStore,
     pub(super) distributed: &'a DistributedState,
     pub(super) ranks: &'a RankAssignment,
@@ -193,12 +190,14 @@ pub(super) struct CompileGraphInput<'a> {
 }
 
 impl CompiledGraph {
-    pub(super) fn compile(input: CompileGraphInput<'_>) -> Result<Self, CudaError> {
+    pub(super) fn compile<'a>(
+        input: CompileGraphInput<'_, impl FnOnce() -> Result<&'a StatePools, CudaError>>,
+    ) -> Result<Self, CudaError> {
         let CompileGraphInput {
             generation,
             ctx,
             verified,
-            state_pools,
+            bind_state_pools,
             weights,
             distributed,
             ranks,
@@ -289,7 +288,7 @@ impl CompiledGraph {
 
         // 4. Resolve functions & perform exhaustive `cuFuncGetParamInfo` ABI + Peer SASS +
         //    Multicast `.vkcert.json` admission checks.
-        let (resolved_funcs, needs_cublaslt) = resolve_and_configure_kernels(
+        let resolved_funcs = resolve_and_configure_kernels(
             &ctx,
             graph,
             &module_id_to_sha,
@@ -298,18 +297,19 @@ impl CompiledGraph {
             &module_resolved,
         )?;
 
-        // 5. Compile all programs into flat zero-lookup call tables and encode TMA TensorMaps.
-        let (programs, program_index_map, max_lane_seen, max_calls_in_any_prog) =
-            compile_programs(CompileProgramsInput {
-                ctx: &ctx,
-                graph,
-                group_ranks: &group_ranks,
-                state_pools,
-                distributed,
-                buffer_backings: &buffer_backings,
-                local_backings: &local_backings,
-                resolved_funcs: &resolved_funcs,
-            })?;
+        // Delay auto-sizing until all fixed allocations are live, but bind permanent state
+        // addresses before compiling launch arguments and TMA descriptors.
+        let state_pools = bind_state_pools()?;
+        let (programs, program_index_map) = compile_programs(CompileProgramsInput {
+            ctx: &ctx,
+            graph,
+            group_ranks: &group_ranks,
+            state_pools,
+            distributed,
+            buffer_backings: &buffer_backings,
+            local_backings: &local_backings,
+            resolved_funcs: &resolved_funcs,
+        })?;
 
         let (init_stagings, init_liveness) = extract_init_metadata(graph, weight_bindings)?;
 
@@ -330,9 +330,6 @@ impl CompiledGraph {
             buffer_index_map,
             programs,
             program_index_map,
-            max_lane_seen,
-            max_calls_in_any_prog,
-            needs_cublaslt,
             init_stagings,
             init_liveness,
         })
@@ -815,7 +812,7 @@ fn allocate_graph_buffers(
     ))
 }
 
-type ResolvedKernels = (BTreeMap<(OpId, usize), CudaFunction>, bool);
+type ResolvedKernels = BTreeMap<(OpId, usize), CudaFunction>;
 
 fn resolve_and_configure_kernels(
     ctx: &CudaContext,
@@ -858,7 +855,6 @@ fn resolve_and_configure_kernels(
     }
 
     let mut resolved_funcs: BTreeMap<(OpId, usize), CudaFunction> = BTreeMap::new();
-    let mut needs_cublaslt = false;
     let mut scanned_peer_kernels: BTreeSet<([u8; 32], usize, String)> = BTreeSet::new();
     let mut verified_mc_kernels: BTreeSet<([u8; 32], String)> = BTreeSet::new();
     let mut func_max_smem: BTreeMap<CudaFunction, (u32, String)> = BTreeMap::new();
@@ -993,10 +989,8 @@ fn resolve_and_configure_kernels(
 
                     resolved_funcs.insert((op_id, l_idx), func);
                 }
-                LaunchAction::Gemm { .. } => {
-                    needs_cublaslt = true;
-                }
-                LaunchAction::Collective { .. }
+                LaunchAction::Gemm { .. }
+                | LaunchAction::Collective { .. }
                 | LaunchAction::Send { .. }
                 | LaunchAction::Recv { .. } => {}
             }
@@ -1010,10 +1004,10 @@ fn resolve_and_configure_kernels(
         func.enable_non_portable_cluster_size(ctx, &label)?;
     }
 
-    Ok((resolved_funcs, needs_cublaslt))
+    Ok(resolved_funcs)
 }
 
-type CompiledProgramsOutput = (Vec<CompiledProgram>, BTreeMap<String, usize>, usize, usize);
+type CompiledProgramsOutput = (Vec<CompiledProgram>, BTreeMap<String, usize>);
 
 struct CompileProgramsInput<'a> {
     ctx: &'a CudaContext,
@@ -1039,8 +1033,6 @@ fn compile_programs(input: CompileProgramsInput<'_>) -> Result<CompiledProgramsO
     } = input;
     let mut programs = Vec::with_capacity(graph.programs.len());
     let mut program_index_map = BTreeMap::new();
-    let mut max_lane_seen = 0usize;
-    let mut max_calls_in_any_prog = 0usize;
     let num_vars = graph.vars.len();
 
     for (prog_idx, prog_decl) in graph.programs.iter().enumerate() {
@@ -1056,11 +1048,9 @@ fn compile_programs(input: CompileProgramsInput<'_>) -> Result<CompiledProgramsO
         let schedule = ScheduleAnalysis::from_verified(&prog_decl.calls);
         let mut compiled_calls = Vec::with_capacity(prog_decl.calls.len());
         let mut used_var_set: BTreeSet<usize> = BTreeSet::new();
-        max_calls_in_any_prog = max_calls_in_any_prog.max(prog_decl.calls.len());
 
         for (call_idx, call) in prog_decl.calls.iter().enumerate() {
             let lane = call.lane as usize;
-            max_lane_seen = max_lane_seen.max(lane);
             let op_decl = &graph.ops[call.op.index()];
 
             let dim_bindings: Vec<Option<&DimExpr>> = call
@@ -1412,10 +1402,5 @@ fn compile_programs(input: CompileProgramsInput<'_>) -> Result<CompiledProgramsO
         });
     }
 
-    Ok((
-        programs,
-        program_index_map,
-        max_lane_seen,
-        max_calls_in_any_prog,
-    ))
+    Ok((programs, program_index_map))
 }

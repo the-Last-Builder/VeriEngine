@@ -25,6 +25,7 @@
 pub mod cache_ops;
 pub mod cluster;
 pub mod controller;
+mod gpu_memory;
 pub mod gpu_scheduler;
 pub mod pd;
 pub mod runner;
@@ -49,6 +50,7 @@ pub use cluster::{
     try_run_worker_from_env,
 };
 pub use controller::{RuntimeController, RuntimeStatusSnapshot};
+pub use gpu_memory::compute_auto_kv_pool_pages;
 pub use gpu_scheduler::{
     GpuBackend, GpuSchedulerConfig, spawn_gpu_scheduler, spawn_gpu_scheduler_with,
 };

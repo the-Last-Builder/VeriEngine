@@ -5,7 +5,8 @@ use std::sync::Arc;
 use super::context::CudaContext;
 use super::cupti::GraphCaptureFlagGuard;
 use super::dlopen::{
-    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CUgraph, CUgraphExec, CUresult, CUstream, CudaDriver,
+    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CUDA_ERROR_OUT_OF_MEMORY, CUgraph, CUgraphExec, CUresult,
+    CUstream, CudaDriver,
 };
 use super::stream::CudaStream;
 use crate::error::CudaError;
@@ -44,28 +45,54 @@ impl Drop for CudaGraphExec {
     }
 }
 
-/// Captures work emitted by `emit_fn` onto `stream` using thread-local stream capture and
-/// instantiates an executable [`CudaGraphExec`].
-///
+fn destroy_graph(driver: &CudaDriver, graph: CUgraph) {
+    if !graph.is_null() {
+        // SAFETY: `graph` was returned by `cuStreamEndCapture` and is destroyed once.
+        let _ = unsafe { (driver.cuGraphDestroy)(graph) };
+    }
+}
+
+/// A finished capture. Instantiation can be retried without re-emitting any calls.
+pub(crate) struct CapturedGraph {
+    raw: CUgraph,
+    ctx: Arc<CudaContext>,
+}
+
+impl Drop for CapturedGraph {
+    fn drop(&mut self) {
+        let _lifecycle = self.ctx.lock_context_lifecycle();
+        if self.ctx.bind_current().is_ok() {
+            destroy_graph(self.ctx.driver(), self.raw);
+        }
+    }
+}
+
+impl CapturedGraph {
+    /// Only an out-of-memory result from instantiation is recoverable (`None`).
+    pub(crate) fn instantiate(&self) -> Result<Option<CudaGraphExec>, CudaError> {
+        let _lifecycle = self.ctx.lock_context_lifecycle();
+        self.ctx.bind_current()?;
+        let driver = self.ctx.driver();
+        let mut exec: CUgraphExec = std::ptr::null_mut();
+        // SAFETY: `self` owns the completed capture and `exec` is a writable out-pointer.
+        let rc = unsafe { (driver.cuGraphInstantiateWithFlags)(&mut exec, self.raw, 0) };
+        if rc == CUDA_ERROR_OUT_OF_MEMORY {
+            return Ok(None);
+        }
+        driver.check(rc, "cuGraphInstantiateWithFlags")?;
+        Ok(Some(CudaGraphExec {
+            ctx: Arc::clone(&self.ctx),
+            exec,
+        }))
+    }
+}
+
 /// Acquires the exclusive per-device capture lock across `cuStreamBeginCapture` ..
 /// `cuStreamEndCapture` and guarantees stream capture is cleanly ended even on error or unwind.
-pub(crate) fn capture_graph<F>(stream: &CudaStream, emit_fn: F) -> Result<CudaGraphExec, CudaError>
+pub(crate) fn capture_graph<F>(stream: &CudaStream, emit_fn: F) -> Result<CapturedGraph, CudaError>
 where
     F: FnOnce() -> Result<(), CudaError>,
 {
-    struct OwnedCuGraph {
-        driver: &'static CudaDriver,
-        raw: CUgraph,
-    }
-    impl Drop for OwnedCuGraph {
-        fn drop(&mut self) {
-            if !self.raw.is_null() {
-                // SAFETY: `self.raw` was returned by `cuStreamEndCapture` and is destroyed once.
-                let _ = unsafe { (self.driver.cuGraphDestroy)(self.raw) };
-            }
-        }
-    }
-
     struct StreamCaptureGuard<'a> {
         driver: &'static CudaDriver,
         stream: CUstream,
@@ -73,30 +100,19 @@ where
         _marker: std::marker::PhantomData<&'a ()>,
     }
     impl<'a> StreamCaptureGuard<'a> {
-        fn finish(mut self) -> (CUresult, OwnedCuGraph) {
+        fn finish(&mut self) -> (CUresult, CUgraph) {
             self.active = false;
             let mut graph: CUgraph = std::ptr::null_mut();
             // SAFETY: Always end stream capture on the active capturing stream.
             let end_rc = unsafe { (self.driver.cuStreamEndCapture)(self.stream, &mut graph) };
-            (
-                end_rc,
-                OwnedCuGraph {
-                    driver: self.driver,
-                    raw: graph,
-                },
-            )
+            (end_rc, graph)
         }
     }
     impl Drop for StreamCaptureGuard<'_> {
         fn drop(&mut self) {
             if self.active {
-                let mut graph: CUgraph = std::ptr::null_mut();
-                // SAFETY: End stream capture on unwind so `stream` never stays stuck capturing.
-                let _ = unsafe { (self.driver.cuStreamEndCapture)(self.stream, &mut graph) };
-                let _owned = OwnedCuGraph {
-                    driver: self.driver,
-                    raw: graph,
-                };
+                let (_, graph) = self.finish();
+                destroy_graph(self.driver, graph);
             }
         }
     }
@@ -113,7 +129,7 @@ where
             (driver.cuStreamBeginCapture)(stream.raw(), CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
         };
         driver.check(rc, "cuStreamBeginCapture")?;
-        let capture = StreamCaptureGuard {
+        let mut capture = StreamCaptureGuard {
             driver,
             stream: stream.raw(),
             active: true,
@@ -125,18 +141,11 @@ where
         (emit_res, end_rc, graph)
     };
 
-    let _lifecycle = ctx.lock_context_lifecycle();
+    let captured = CapturedGraph {
+        raw: graph,
+        ctx: Arc::clone(ctx),
+    };
     emit_res?;
     driver.check(end_rc, "cuStreamEndCapture")?;
-
-    let mut exec: CUgraphExec = std::ptr::null_mut();
-    // SAFETY: `graph.raw` is a valid captured `CUgraph` returned by `cuStreamEndCapture`.
-    let inst_rc = unsafe { (driver.cuGraphInstantiateWithFlags)(&mut exec, graph.raw, 0) };
-    drop(graph);
-    driver.check(inst_rc, "cuGraphInstantiateWithFlags")?;
-
-    Ok(CudaGraphExec {
-        ctx: Arc::clone(ctx),
-        exec,
-    })
+    Ok(captured)
 }

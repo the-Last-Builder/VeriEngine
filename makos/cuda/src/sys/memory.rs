@@ -360,6 +360,48 @@ impl VmmRegion {
         )
     }
 
+    pub(crate) fn state_granularity(ctx: &CudaContext) -> Result<usize, CudaError> {
+        let _lifecycle = ctx.lock_context_lifecycle();
+        ctx.bind_current()?;
+        Self::allocation_properties(ctx, false).map(|(_, granularity)| granularity)
+    }
+
+    fn allocation_properties(
+        ctx: &CudaContext,
+        export_posix_fd: bool,
+    ) -> Result<(CUmemAllocationProp, usize), CudaError> {
+        let driver = ctx.driver();
+        let handle_types = if export_posix_fd {
+            CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+        } else {
+            CU_MEM_HANDLE_TYPE_NONE
+        };
+        let prop = CUmemAllocationProp::pinned_device_vmm_with_handle_types(
+            ctx.device_ordinal(),
+            ctx.gdr_vmm_supported(),
+            handle_types,
+        );
+        let gran_opt = if export_posix_fd {
+            CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
+        } else {
+            CU_MEM_ALLOC_GRANULARITY_MINIMUM
+        };
+        let mut granularity: usize = 0;
+        // SAFETY: `granularity` and `prop` are valid stack values for `cuMemGetAllocationGranularity`.
+        let rc =
+            unsafe { (driver.cuMemGetAllocationGranularity)(&mut granularity, &prop, gran_opt) };
+        driver.check(rc, "cuMemGetAllocationGranularity")?;
+        if granularity == 0 {
+            return Err(CudaError::cuda_driver(
+                "cuMemGetAllocationGranularity",
+                "non-zero allocation granularity",
+                "0",
+                "CUDA driver returned zero VMM allocation granularity",
+            ));
+        }
+        Ok((prop, granularity))
+    }
+
     fn allocate_internal(
         ctx: Arc<CudaContext>,
         name: &str,
@@ -380,35 +422,7 @@ impl VmmRegion {
         let (base_ptr, reserved_bytes, phys_handle) = {
             let _lifecycle = ctx.lock_context_lifecycle();
             ctx.bind_current()?;
-            let handle_types = if export_posix_fd {
-                CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
-            } else {
-                CU_MEM_HANDLE_TYPE_NONE
-            };
-            let prop = CUmemAllocationProp::pinned_device_vmm_with_handle_types(
-                ctx.device_ordinal(),
-                ctx.gdr_vmm_supported(),
-                handle_types,
-            );
-            let gran_opt = if export_posix_fd {
-                CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
-            } else {
-                CU_MEM_ALLOC_GRANULARITY_MINIMUM
-            };
-            let mut granularity: usize = 0;
-            // SAFETY: `granularity` and `prop` are valid stack values for `cuMemGetAllocationGranularity`.
-            let rc = unsafe {
-                (driver.cuMemGetAllocationGranularity)(&mut granularity, &prop, gran_opt)
-            };
-            driver.check(rc, "cuMemGetAllocationGranularity")?;
-            if granularity == 0 {
-                return Err(CudaError::cuda_driver(
-                    "cuMemGetAllocationGranularity",
-                    "non-zero allocation granularity",
-                    "0",
-                    "CUDA driver returned zero VMM allocation granularity",
-                ));
-            }
+            let (prop, granularity) = Self::allocation_properties(&ctx, export_posix_fd)?;
             let effective_gran =
                 lcm_granularity(granularity, min_granularity.max(1)).ok_or_else(|| {
                     CudaError::caller_api(

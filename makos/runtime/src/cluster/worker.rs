@@ -23,9 +23,9 @@ use makos_contract::{
     StageRoleRequirements, state_specs_from_graph,
 };
 use makos_cuda::{
-    BufferHandle, CacheSession, CudaContext, Engine, EngineConfig, PreparedGraphSwap,
-    PreparedWeightRefresh, ProgramHandle, StatePoolCapacity, UnixGroupBootstrap, VarHandle,
-    exit_process_immediate, pin_current_process_to_device_numa, prepare_graph_swap_off_thread,
+    BufferHandle, CacheSession, Engine, EngineConfig, PreparedGraphSwap, PreparedWeightRefresh,
+    ProgramHandle, StatePoolCapacity, UnixGroupBootstrap, VarHandle, exit_process_immediate,
+    pin_current_process_to_device_numa, prepare_graph_swap_off_thread,
     prepare_weight_refresh_from_dir,
 };
 use makos_pool::{
@@ -35,7 +35,6 @@ use makos_step::{
     Access, BufferDecl, BufferKind, DType, Diagnostic, LaunchAction, ProgramKind, StepGraph,
     VerifiedStepGraph, graph_ir, verify,
 };
-use makos_weights::SafetensorsDir;
 
 use crate::cache_ops::{apply_and_fence_copy_plan, ensure_nvme_staging_slot, prepare_gpu_capacity};
 use crate::cluster::protocol::{
@@ -334,16 +333,6 @@ impl WorkerState {
         let specs = state_specs_from_graph(verified.graph());
         let state_layout = StateRuntimeLayout::from_specs(specs.clone(), init.max_context_tokens)?;
         let dist_ctx = distributed_key_context_from_graph(verified.graph(), &init.ranks);
-        let (pool, _) = state_layout.build_pool_distributed(
-            init.kv_pool_pages,
-            init.per_seq_slots,
-            &init.layout_tag,
-            &init.vericache_tenant_id,
-            &dist_ctx,
-        )?;
-
-        let ctx = CudaContext::new(init.device_ordinal)?;
-        let store = SafetensorsDir::open(&init.weights_path)?;
         let base_artifact_roots = init.artifact_roots.clone();
         let logits_dtype = projected.outputs.get(&OutputRole::Logits).and_then(|name| {
             let g_ir = graph_ir(verified.graph());
@@ -351,11 +340,17 @@ impl WorkerState {
                 .and_then(|id| g_ir.buf(id))
                 .map(|b| b.dtype)
         });
-        let engine = Engine::load(
-            ctx,
+        let bucket_count = init.single_token_batch_buckets.len();
+        let pad_tokens = if bucket_count == 0 {
+            0
+        } else {
+            init.pad_capacity_tokens.max(1)
+        };
+        let (engine, pages) = crate::gpu_memory::load_runtime_engine(
+            init.device_ordinal,
             verified,
-            &StatePoolCapacity::new(init.kv_pool_pages, init.per_seq_slots),
-            &store,
+            StatePoolCapacity::new(init.kv_pool_pages, init.per_seq_slots),
+            &init.weights_path,
             EngineConfig {
                 artifact_roots: init.artifact_roots,
                 ranks: init.ranks,
@@ -365,6 +360,15 @@ impl WorkerState {
                 weight_bindings: init.weight_bindings,
                 bootstrap,
             },
+            bucket_count,
+            state_layout.min_pool_pages(pad_tokens),
+        )?;
+        let (pool, _) = state_layout.build_pool_distributed(
+            pages,
+            init.per_seq_slots,
+            &init.layout_tag,
+            &init.vericache_tenant_id,
+            &dist_ctx,
         )?;
 
         let mut cache_cfg = StateRuntimeLayout::build_cache_config_with_per_seq(
@@ -399,7 +403,6 @@ impl WorkerState {
             None
         };
 
-        let pad_tokens = init.pad_capacity_tokens.max(1);
         let pad_lease = if !init.single_token_batch_buckets.is_empty()
             && !state_layout.paged_states.is_empty()
         {
@@ -427,6 +430,7 @@ impl WorkerState {
             primary_tpp: state_layout.primary_tpp,
             has_per_seq: !state_layout.per_seq_states.is_empty(),
             max_pages_per_seq: state_layout.max_pages_per_seq,
+            usable_pages: pool.stats(session.cache()).free_pages,
             state_specs: specs,
             pad_page_table: pad_lease
                 .as_ref()
@@ -520,6 +524,14 @@ impl WorkerState {
             WorkerCommand::PollCache => match self.pool.poll(self.session.cache_mut()) {
                 Ok(_) => WorkerAck::Ok,
                 Err(err) => WorkerAck::Fatal(map_pool_err(err).into()),
+            },
+            WorkerCommand::ResetCache { new_epoch } => match crate::cache_ops::reset_prefix_cache(
+                &mut self.pool,
+                self.session.cache_mut(),
+                new_epoch,
+            ) {
+                Ok(evicted) => WorkerAck::Count(evicted),
+                Err(err) => WorkerAck::Fatal(err.into()),
             },
             WorkerCommand::EvictCold {
                 target_pages,
@@ -1324,12 +1336,14 @@ impl WorkerState {
                 .into(),
             );
         };
-        self.hot.staged_vars.clear();
-        for (var_name, &val) in vars {
-            if let Some(&handle) = self.hot.vars.get(var_name) {
-                self.hot.staged_vars.push((handle, val));
-            }
-        }
+        let (kv_pages, per_seq_slots) = crate::gpu_memory::live_state_pool_capacity(&self.engine);
+        crate::gpu_memory::pack_vars_with_runtime_capacities(
+            vars,
+            &self.hot.vars,
+            kv_pages,
+            per_seq_slots,
+            &mut self.hot.staged_vars,
+        );
         let pending = match self.engine.enqueue_handles(prog, &self.hot.staged_vars) {
             Ok(p) => p,
             Err(err) => return WorkerAck::Fatal(err.into()),

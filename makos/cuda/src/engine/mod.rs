@@ -11,6 +11,7 @@ mod cublaslt;
 mod derive;
 mod distributed;
 mod executor;
+mod graph_cache;
 #[cfg(test)]
 mod tests;
 
@@ -20,9 +21,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use makos_pool::CopyPlan;
+use makos_pool::{CopyPlan, PagedFrameLayout};
 use makos_step::{
-    Access, BufferKind, ProgramKind, StepGraph, VerifiedStepGraph, verify_swap_graph_compatible,
+    Access, BufferKind, ProgramKind, StepGraph, VerifiedStepGraph, graph_ir,
+    verify_swap_graph_compatible,
 };
 use makos_weights::{RankAssignment, WeightBindings, resolve_weight_bind};
 
@@ -37,7 +39,7 @@ use executor::GraphExecutor;
 
 use crate::error::CudaError;
 use crate::state_pool::{ComputeStreamRef, StatePoolCapacity, StatePools};
-use crate::sys::{CudaContext, UnixGroupBootstrap};
+use crate::sys::{CudaContext, UnixGroupBootstrap, VmmRegion};
 use crate::weights::{PreparedWeightRefresh, Tensors, WeightRefreshSpec, WeightStore};
 
 // ============================================================================
@@ -131,6 +133,27 @@ pub struct Engine {
     peak_live_derive_source_bytes: usize,
 }
 
+/// Loads fixed allocations before asking the runtime for a page count, supplying the
+/// canonical merged frame layout and the device's physical VMM allocation granularity.
+pub fn load_with_auto_kv_pool(
+    ctx: Arc<CudaContext>,
+    verified: VerifiedStepGraph,
+    total_slots: u32,
+    tensors: &dyn Tensors,
+    config: EngineConfig,
+    size_pool: impl FnOnce(&PagedFrameLayout, usize) -> Result<u32, CudaError>,
+) -> Result<Engine, CudaError> {
+    let (pools, paged) = StatePools::allocate_fixed(ctx, &verified, total_slots)?;
+    Engine::load_inner(pools, verified, tensors, config, |pools| {
+        if let Some(layout) = paged {
+            let granularity = VmmRegion::state_granularity(pools.context())?;
+            let pages = size_pool(&layout, granularity)?;
+            pools.allocate_paged(layout, pages)?;
+        }
+        Ok(())
+    })
+}
+
 impl Engine {
     /// Allocates permanent [`StatePools`] and loads a [`VerifiedStepGraph`] onto `ctx`.
     pub fn load(
@@ -149,14 +172,27 @@ impl Engine {
         state_pools: Arc<StatePools>,
         verified: VerifiedStepGraph,
         tensors: &dyn Tensors,
-        mut config: EngineConfig,
+        config: EngineConfig,
     ) -> Result<Self, CudaError> {
-        let ctx = Arc::clone(state_pools.context());
+        Self::load_inner(state_pools, verified, tensors, config, |_| Ok(()))
+    }
+
+    // A preallocated pool is already shared; an auto-sized one stays exclusively owned
+    // until the last VMM mapping has been installed.
+    fn load_inner<P: std::borrow::Borrow<StatePools> + Into<Arc<StatePools>>>(
+        mut pools: P,
+        verified: VerifiedStepGraph,
+        tensors: &dyn Tensors,
+        mut config: EngineConfig,
+        allocate_paged: impl FnOnce(&mut P) -> Result<(), CudaError>,
+    ) -> Result<Self, CudaError> {
+        let graph_limit = graph_cache::graph_limit()?;
+        let ctx = Arc::clone(pools.borrow().context());
         let effective_ranks = config.ranks.validate_for_graph(verified.graph())?;
         let preloaded_modules = preverify_graph_artifacts(&ctx, &verified, &config.artifact_roots)?;
         let weights = WeightStore::allocate_and_load_bound(
             Arc::clone(&ctx),
-            &state_pools,
+            pools.borrow(),
             &verified,
             &config.weight_bindings,
             tensors,
@@ -164,11 +200,21 @@ impl Engine {
         )?;
         let distributed =
             DistributedState::init(&ctx, &verified, &effective_ranks, &mut config.bootstrap)?;
+        let mut executor = GraphExecutor::new(
+            Arc::clone(&ctx),
+            graph_ir(verified.graph()),
+            config.batch_invariant,
+            graph_limit,
+        )?;
+        let fixed = &mut pools;
         let compiled = CompiledGraph::compile(CompileGraphInput {
             generation: 1,
             ctx: Arc::clone(&ctx),
             verified: &verified,
-            state_pools: &state_pools,
+            bind_state_pools: move || {
+                allocate_paged(fixed)?;
+                Ok((*fixed).borrow())
+            },
             weights: &weights,
             distributed: &distributed,
             ranks: &effective_ranks,
@@ -178,12 +224,10 @@ impl Engine {
             disable_workspace_reuse: config.disable_workspace_reuse,
             reusable_workspace: None,
         })?;
-        let mut executor = GraphExecutor::new(Arc::clone(&ctx), &compiled, config.batch_invariant)?;
-
         let zero_vars = vec![0u64; compiled.var_names.len()];
         let (freed_derive_sources, peak_live_derive_source_bytes) = run_init_programs(
             &ctx,
-            &state_pools,
+            pools.borrow(),
             &compiled,
             &mut executor,
             tensors,
@@ -199,7 +243,7 @@ impl Engine {
             weights,
             ranks: effective_ranks,
             weight_bindings: config.weight_bindings,
-            state_pools,
+            state_pools: pools.into(),
             eager_mode: config.eager_mode,
             disable_workspace_reuse: config.disable_workspace_reuse,
             next_generation: 2,
@@ -244,7 +288,7 @@ impl Engine {
             generation: new_gen,
             ctx: Arc::clone(self.state_pools.context()),
             verified: &new_verified,
-            state_pools: &self.state_pools,
+            bind_state_pools: || Ok(self.state_pools.as_ref()),
             weights: &self.weights,
             distributed: &self.distributed,
             ranks: &self.ranks,

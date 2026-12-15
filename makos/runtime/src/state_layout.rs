@@ -82,6 +82,14 @@ impl StateRuntimeLayout {
         })
     }
 
+    /// Shape bucketing keeps its isolated padding lease for the whole session.
+    pub(crate) fn min_pool_pages(&self, pad_tokens: usize) -> Option<usize> {
+        self.primary_tpp.map(|tpp| {
+            self.max_pages_per_seq
+                .saturating_add(pad_tokens.div_ceil(tpp))
+        })
+    }
+
     /// Constructs a validated pure-CPU [`Pool`] and [`KeyNamespace`] for `tenant_id`.
     pub fn build_pool(
         &self,
@@ -246,6 +254,8 @@ mod tests {
         let layout = StateRuntimeLayout::from_specs(valid, 40).unwrap();
         assert_eq!(layout.primary_tpp, Some(16));
         assert_eq!(layout.max_pages_per_seq, 3);
+        assert_eq!(layout.min_pool_pages(0), Some(3));
+        assert_eq!(layout.min_pool_pages(17), Some(5));
         assert_eq!(layout.paged_states.len(), 2);
         assert_eq!(layout.per_seq_states, vec!["recurrent".to_owned()]);
 
@@ -264,6 +274,21 @@ mod tests {
         let err = StateRuntimeLayout::from_specs(mismatched, 40).unwrap_err();
         assert_eq!(err.category, makos_step::ErrorCategory::Verify);
         assert_eq!(err.subject, "state_specs.tokens_per_page");
+    }
+
+    #[test]
+    fn per_seq_only_layout_needs_no_kv_pages_even_with_bucketing() {
+        let layout = StateRuntimeLayout::from_specs(
+            vec![StateSpec::PerSeq {
+                name: "r".to_owned(),
+                bytes_per_seq: 128,
+            }],
+            4096,
+        )
+        .unwrap();
+        assert_eq!(layout.min_pool_pages(1), None);
+        let (pool, _) = layout.build_pool(0, 8, "r", "default").unwrap();
+        assert_eq!(pool.config().total_pages(), 0);
     }
 
     #[test]

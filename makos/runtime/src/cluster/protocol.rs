@@ -115,6 +115,7 @@ pub(crate) struct WorkerReadyInfo {
     pub(crate) primary_tpp: Option<usize>,
     pub(crate) has_per_seq: bool,
     pub(crate) max_pages_per_seq: usize,
+    pub(crate) usable_pages: usize,
     pub(crate) state_specs: Vec<StateSpec>,
     pub(crate) pad_page_table: Vec<u32>,
     pub(crate) pad_slot_id: Option<u32>,
@@ -247,6 +248,9 @@ pub(crate) enum WorkerCommand {
         max_tokens: usize,
     },
     PollCache,
+    ResetCache {
+        new_epoch: u64,
+    },
     EvictCold {
         target_pages: usize,
         target_slots: usize,

@@ -31,7 +31,9 @@ use makos_pool::{
 use makos_step::{Diagnostic, StepGraph, VerifiedStepGraph, graph_ir};
 
 use crate::ModelRuntimeBundle;
-use crate::cache_ops::{apply_and_fence_copy_plan, ensure_nvme_staging_slot, prepare_gpu_capacity};
+use crate::cache_ops::{
+    apply_and_fence_copy_plan, ensure_nvme_staging_slot, prepare_gpu_capacity, reset_prefix_cache,
+};
 use crate::controller::{
     RuntimeBackendCmd, RuntimeCmdRx, RuntimeController, RuntimeStatusSnapshot, SingleGpuAttachMeta,
     build_status_snapshot, sample_process_rss_bytes,
@@ -41,8 +43,8 @@ use crate::pd::{
     PdImportSyncParams, PdRankRuntime, query_peer_rank_addrs,
 };
 use crate::runner::{
-    GpuModelRunner, ShapeBucketingConfig, VerifyStepInput, map_pool_err,
-    max_speculative_k_from_graph, settle_speculative_step_outputs,
+    GpuModelRunner, PrefixTail, ShapeBucketingConfig, VerifyStepInput, map_pool_err,
+    max_speculative_k_from_graph, settle_speculative_step_outputs, step_custom_inputs,
 };
 use crate::state_layout::StateRuntimeLayout;
 
@@ -229,6 +231,9 @@ impl ParamsHotReloader {
 }
 
 enum PendingSingleGpuCommit {
+    ResetCache {
+        reply: mpsc::SyncSender<Result<usize, Diagnostic>>,
+    },
     Weights {
         prepared: Box<PreparedWeightRefresh>,
         reply: mpsc::SyncSender<Result<RuntimeStatusSnapshot, Diagnostic>>,
@@ -239,6 +244,14 @@ enum PendingSingleGpuCommit {
         new_graph: Box<StepGraph>,
         reply: mpsc::SyncSender<Result<RuntimeStatusSnapshot, Diagnostic>>,
     },
+}
+
+#[derive(Default)]
+struct LeaseTokens {
+    prefix_tail: Option<PrefixTail>,
+    recent_tail: Option<PrefixTail>,
+    // Only P/D exports need a copy of the complete token history.
+    captured: Vec<u32>,
 }
 
 /// Live GPU [`ExecutionBackend`] backed by an owned `CacheSession` and `GpuModelRunner`.
@@ -258,7 +271,7 @@ pub struct GpuBackend<'s, 'b> {
     pd_controller: Option<PdController>,
     pd_cmd_rx: Option<PdCmdRx>,
     pd_node_id: Option<u64>,
-    lease_tokens: BTreeMap<u64, Vec<u32>>,
+    lease_tokens: BTreeMap<u64, LeaseTokens>,
     lease_export_ctx: BTreeMap<u64, (RequestId, u64, Option<TokenOutput>)>,
     pending_draft_logits: BTreeMap<u64, (Vec<u32>, Vec<f32>)>,
     active_user_leases: usize,
@@ -332,6 +345,12 @@ impl GpuBackend<'_, '_> {
                     }
                     let _ = reply.send(Ok(snap));
                 }
+                RuntimeBackendCmd::ResetCache { reply } => {
+                    self.pending_admin_commit = Some(PendingSingleGpuCommit::ResetCache { reply });
+                    if let Some(ref ctrl) = self.runtime_controller {
+                        ctrl.set_draining(true);
+                    }
+                }
                 RuntimeBackendCmd::CommitSingleGpuWeights { prepared, reply } => {
                     self.pending_admin_commit =
                         Some(PendingSingleGpuCommit::Weights { prepared, reply });
@@ -370,6 +389,22 @@ impl GpuBackend<'_, '_> {
             && let Some(commit) = self.pending_admin_commit.take()
         {
             match commit {
+                PendingSingleGpuCommit::ResetCache { reply } => {
+                    let new_epoch = self.pool.weight_epoch().saturating_add(1);
+                    let result =
+                        reset_prefix_cache(&mut self.pool, self.session.cache_mut(), new_epoch);
+                    if result.is_ok() {
+                        if let Some(ref pd) = self.pd_controller {
+                            pd.set_weight_epoch(new_epoch);
+                        }
+                        if let Some(ref ctrl) = self.runtime_controller {
+                            ctrl.update_snapshot(self.sample_runtime_status());
+                        }
+                    } else if let Some(ref ctrl) = self.runtime_controller {
+                        ctrl.set_draining(false);
+                    }
+                    let _ = reply.send(result);
+                }
                 PendingSingleGpuCommit::Weights { prepared, reply } => {
                     let res = (|| -> Result<RuntimeStatusSnapshot, Diagnostic> {
                         makos_cuda::engine_commit_prepared_weights(
@@ -668,7 +703,6 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             .map_err(|err| PoolError::CacheBridge {
                 detail: err.to_string(),
             })?;
-        self.lease_tokens.insert(lease.lease_id(), Vec::new());
         self.active_user_leases = self.active_user_leases.saturating_add(1);
         Ok(lease)
     }
@@ -726,9 +760,14 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             .map_err(|err| PoolError::CacheBridge {
                 detail: err.to_string(),
             })?;
+            // The handoff suffix is already a generated token, not a resumed prompt chunk.
             self.lease_tokens.insert(
                 lease.lease_id(),
-                prompt_tokens[..hyd.hydrated_tokens].to_vec(),
+                LeaseTokens {
+                    prefix_tail: None,
+                    recent_tail: PrefixTail::from_prefix(&prompt_tokens[..hyd.hydrated_tokens]),
+                    captured: prompt_tokens[..hyd.hydrated_tokens].to_vec(),
+                },
             );
             self.active_user_leases = self.active_user_leases.saturating_add(1);
             return Ok((lease, hyd.hydrated_tokens));
@@ -764,9 +803,20 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         .map_err(|err| PoolError::CacheBridge {
             detail: err.to_string(),
         })?;
+        let prefix = &prompt_tokens[..hyd.hydrated_tokens];
+        let captured = if self.pd_controller.is_some() {
+            prefix.to_vec()
+        } else {
+            Vec::new()
+        };
+        let tail = PrefixTail::from_prefix(prefix);
         self.lease_tokens.insert(
             lease.lease_id(),
-            prompt_tokens[..hyd.hydrated_tokens].to_vec(),
+            LeaseTokens {
+                prefix_tail: tail,
+                recent_tail: tail,
+                captured,
+            },
         );
         self.active_user_leases = self.active_user_leases.saturating_add(1);
         Ok((lease, hyd.hydrated_tokens))
@@ -804,9 +854,28 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         .map_err(|err| PoolError::CacheBridge {
             detail: err.to_string(),
         })?;
-        if let Some(parent_toks) = self.lease_tokens.get(&src.lease_id()) {
-            let prefix = parent_toks[..prefix_tokens.min(parent_toks.len())].to_vec();
-            self.lease_tokens.insert(child.lease_id(), prefix);
+        if let Some(parent) = self.lease_tokens.get(&src.lease_id()) {
+            let captured = if self.pd_controller.is_some() {
+                parent.captured[..prefix_tokens.min(parent.captured.len())].to_vec()
+            } else {
+                Vec::new()
+            };
+            let tail = parent
+                .recent_tail
+                .and_then(|t| t.at_pos(prefix_tokens))
+                .or_else(|| {
+                    (captured.len() == prefix_tokens)
+                        .then(|| PrefixTail::from_prefix(&captured))
+                        .flatten()
+                });
+            self.lease_tokens.insert(
+                child.lease_id(),
+                LeaseTokens {
+                    captured,
+                    prefix_tail: tail,
+                    recent_tail: tail,
+                },
+            );
         }
         self.active_user_leases = self.active_user_leases.saturating_add(1);
         Ok(child)
@@ -851,6 +920,12 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             .map_err(|err| PoolError::CacheBridge {
                 detail: err.to_string(),
             })?;
+        // PerSeq checkpointing rotates the active lease to a fresh COW physical slot;
+        // surface the last two accepted tokens once at `token_len` so slot-indexed model
+        // state (e.g. n-gram token history) seamlessly re-seeds the rotated slot.
+        if let Some(entry) = self.lease_tokens.get_mut(&lease.lease_id()) {
+            entry.prefix_tail = entry.recent_tail.and_then(|t| t.at_pos(token_len));
+        }
         Ok(ckpt)
     }
 
@@ -862,7 +937,7 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         self.active_user_leases = self.active_user_leases.saturating_sub(1);
         let lid = lease.lease_id();
         self.pending_draft_logits.remove(&lid);
-        let captured_tokens = self.lease_tokens.remove(&lid).unwrap_or_default();
+        let captured_tokens = self.lease_tokens.remove(&lid).unwrap_or_default().captured;
         if let Some((req_id, peer_node_id, Some(first_token))) = self.lease_export_ctx.remove(&lid)
             && let (Some(pd_ctrl), Some(source_node_id)) =
                 (self.pd_controller.as_ref(), self.pd_node_id)
@@ -961,8 +1036,6 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         let mut lease_ids: Vec<u64> = Vec::with_capacity(items.len());
         let mut chunks: Vec<(&[u32], usize)> = Vec::with_capacity(items.len());
         let mut media_spans: Vec<&[MediaSpan]> = Vec::with_capacity(items.len());
-        let mut custom_inputs: Vec<&Arc<BTreeMap<String, Vec<u8>>>> =
-            Vec::with_capacity(items.len());
         let mut tail_counts: Vec<usize> = Vec::with_capacity(items.len());
         for item in items {
             let lid = item.lease.lease_id();
@@ -977,14 +1050,16 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             lease_ids.push(lid);
             chunks.push((item.chunk_tokens, item.start_pos));
             media_spans.push(item.media_spans);
-            custom_inputs.push(item.custom_inputs);
             tail_counts.push(item.draft_tokens.len().saturating_add(1));
         }
+        let custom_inputs = step_custom_inputs(items, |lease| {
+            self.lease_tokens.get(&lease.lease_id())?.prefix_tail
+        });
         let batch = self.side.build_multi_prompt_batch_with_media(
             &lease_refs,
             &chunks,
             &media_spans,
-            &custom_inputs,
+            custom_inputs,
         );
 
         let allow_sampled_tokens = self.side.supports_in_graph_sampled_tokens()
@@ -1033,18 +1108,24 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         )
         .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
 
-        // Track confirmed tokens and first sampled token for any lease marked for P/D export.
+        // Track recent two tokens per lease (for COW checkpoint slot rotation) and full
+        // confirmed tokens for any lease marked for P/D export.
         for ((item, &accepted_len), emitted) in items
             .iter()
             .zip(&settled.accepted_chunk_lens)
             .zip(&settled.emitted_tokens)
         {
             let lid = item.lease.lease_id();
-            if self.pd_controller.is_some() {
-                let toks = self.lease_tokens.entry(lid).or_default();
-                if toks.len() == item.start_pos {
-                    toks.extend_from_slice(&item.chunk_tokens[..accepted_len]);
-                }
+            let entry = self.lease_tokens.entry(lid).or_default();
+            entry.recent_tail = PrefixTail::advance(
+                entry.recent_tail,
+                item.start_pos,
+                &item.chunk_tokens[..accepted_len],
+            );
+            if self.pd_controller.is_some() && entry.captured.len() == item.start_pos {
+                entry
+                    .captured
+                    .extend_from_slice(&item.chunk_tokens[..accepted_len]);
             }
             if let Some(&first_tok) = emitted.first()
                 && let Some(entry) = self.lease_export_ctx.get_mut(&lid)
@@ -1230,11 +1311,20 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
     let handle = spawn_scheduler_with(caps, move |runner| {
         let pd_waker = wake_rx.recv().unwrap_or_else(|_| Arc::new(|| {}));
         let effective_batch_invariant = worker_caps.batch_invariant;
-        let mut side = match GpuModelRunner::load_with_opts(
+        let bucket_count = config.single_token_batch_buckets.len();
+        let pad_tokens = if bucket_count == 0 {
+            0
+        } else {
+            worker_caps.max_speculative_tokens.saturating_add(1)
+        };
+        let mut side = match GpuModelRunner::load_inner(
             &bundle,
             verified_override,
             config.eager_mode,
             effective_batch_invariant,
+            bundle.device_ordinal,
+            bucket_count,
+            pad_tokens,
         ) {
             Ok(s) => s,
             Err(err) => {
@@ -1246,7 +1336,7 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
         let primary_tpp = side.state_layout.primary_tpp;
         let has_per_seq = !side.state_layout.per_seq_states.is_empty();
         let (pool, _namespace) = match side.state_layout.build_pool(
-            bundle.kv_pool_pages,
+            side.pool.config().total_pages(),
             bundle.per_seq_slots,
             &bundle.layout_tag,
             &config.vericache_tenant_id,
@@ -1343,11 +1433,6 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
             let bucketing = ShapeBucketingConfig {
                 single_token_batch_buckets: config.single_token_batch_buckets.clone(),
             };
-            let pad_tokens = info
-                .capabilities
-                .max_speculative_tokens
-                .saturating_add(1)
-                .max(1);
             let pad_lease = if !bucketing.single_token_batch_buckets.is_empty()
                 && !side.state_layout.paged_states.is_empty()
             {

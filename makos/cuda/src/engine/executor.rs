@@ -10,24 +10,42 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use makos_step::CollectiveOp;
+use makos_step::{CollectiveOp, LaunchAction, StepGraphIr, graph_ir};
 
 use super::compile::CompiledGraph;
 use super::compiled::{
-    ArgStorage, CapturedGraph, CompiledCall, CompiledCollectiveLaunch, CompiledLaunch,
-    CompiledLaunchKind, InputStagingRing, LaunchErrCtx, LaunchEvalCtx, resolve_collective_launch,
-    resolve_gemm_launch, resolve_p2p_launch,
+    ArgStorage, CompiledCall, CompiledCollectiveLaunch, CompiledLaunch, CompiledLaunchKind,
+    InputStagingRing, LaunchErrCtx, LaunchEvalCtx, resolve_collective_launch, resolve_gemm_launch,
+    resolve_p2p_launch,
 };
 use super::cublaslt::{CublasLtState, EnqueueMatmulParams, GemmCacheKey};
+use super::graph_cache::GraphCache;
 use super::{PendingStep, VarHandle};
 use crate::cupti::{CallAttribution, CallScopeGuard, is_tracing_active};
 use crate::error::CudaError;
-use crate::sys::{CudaContext, CudaEvent, CudaStream, KernelLaunch, capture_graph};
+use crate::sys::{CudaContext, CudaEvent, CudaGraphExec, CudaStream, KernelLaunch, capture_graph};
 
 /// Initial pre-allocated step-completion event slots (grows dynamically up to `MAX_STEP_EVENTS`).
 const INITIAL_STEP_EVENTS: usize = 8;
 /// Upper bound on simultaneously live `PendingStep` handles to catch leaked handles cleanly.
 const MAX_STEP_EVENTS: usize = 256;
+
+fn execution_requirements(graph: &StepGraphIr) -> (usize, usize, bool) {
+    let mut lanes = 1;
+    let mut max_calls = 0;
+    for program in &graph.programs {
+        max_calls = max_calls.max(program.calls.len());
+        for call in &program.calls {
+            lanes = lanes.max(call.lane as usize + 1);
+        }
+    }
+    let needs_cublaslt = graph
+        .ops
+        .iter()
+        .flat_map(|op| &op.launches)
+        .any(|launch| matches!(launch.action, LaunchAction::Gemm { .. }));
+    (lanes, max_calls, needs_cublaslt)
+}
 
 pub(super) struct GraphExecutor {
     // Field drop order is critical for CUDA Driver API soundness:
@@ -36,7 +54,7 @@ pub(super) struct GraphExecutor {
     //   3. `cublaslt` and events drop before `lanes`;
     //   4. `input_staging` drops after streams are idle/destroyed;
     //   5. `ctx` releases the retained primary context last.
-    graphs: Vec<BTreeMap<Vec<u64>, CapturedGraph>>,
+    graphs: GraphCache<CudaGraphExec>,
     cublaslt: Option<CublasLtState>,
     step_events: Vec<(CudaEvent, Arc<AtomicBool>)>,
     join_events: Vec<CudaEvent>,
@@ -62,18 +80,19 @@ impl Drop for GraphExecutor {
 impl GraphExecutor {
     pub(super) fn new(
         ctx: Arc<CudaContext>,
-        compiled: &CompiledGraph,
+        graph: &StepGraphIr,
         batch_invariant: bool,
+        graph_limit: usize,
     ) -> Result<Self, CudaError> {
-        let num_lanes = compiled.max_lane_seen + 1;
+        let (num_lanes, max_calls, needs_cublaslt) = execution_requirements(graph);
         let mut lanes = Vec::with_capacity(num_lanes);
         let mut join_events = Vec::with_capacity(num_lanes);
         for _ in 0..num_lanes {
             lanes.push(CudaStream::new(Arc::clone(&ctx))?);
             join_events.push(CudaEvent::new(Arc::clone(&ctx))?);
         }
-        let mut call_events = Vec::with_capacity(compiled.max_calls_in_any_prog);
-        for _ in 0..compiled.max_calls_in_any_prog {
+        let mut call_events = Vec::with_capacity(max_calls);
+        for _ in 0..max_calls {
             call_events.push(CudaEvent::new(Arc::clone(&ctx))?);
         }
         let fork_event = CudaEvent::new(Arc::clone(&ctx))?;
@@ -85,7 +104,7 @@ impl GraphExecutor {
             ));
         }
 
-        let cublaslt = if compiled.needs_cublaslt {
+        let cublaslt = if needs_cublaslt {
             Some(CublasLtState::new(
                 Arc::clone(&ctx),
                 num_lanes,
@@ -95,10 +114,8 @@ impl GraphExecutor {
             None
         };
 
-        let num_vars = compiled.var_names.len();
-        let graphs = (0..compiled.programs.len())
-            .map(|_| BTreeMap::new())
-            .collect();
+        let num_vars = graph.vars.len();
+        let graphs = GraphCache::new(graph, graph_limit);
 
         Ok(Self {
             graphs,
@@ -125,7 +142,8 @@ impl GraphExecutor {
         &mut self,
         new_compiled: &CompiledGraph,
     ) -> Result<(), CudaError> {
-        let needed_lanes = new_compiled.max_lane_seen + 1;
+        let (needed_lanes, new_max_calls, needs_cublaslt) =
+            execution_requirements(graph_ir(&new_compiled.graph));
         // Allocate any extra streams/events/cuBLASLt workspaces BEFORE mutating live state so
         // failure leaves the previously active graph completely intact.
         let mut extra_lanes = Vec::new();
@@ -135,10 +153,10 @@ impl GraphExecutor {
             extra_join_events.push(CudaEvent::new(Arc::clone(&self.ctx))?);
         }
         let mut extra_call_events = Vec::new();
-        for _ in self.call_events.len()..new_compiled.max_calls_in_any_prog {
+        for _ in self.call_events.len()..new_max_calls {
             extra_call_events.push(CudaEvent::new(Arc::clone(&self.ctx))?);
         }
-        if new_compiled.needs_cublaslt {
+        if needs_cublaslt {
             match self.cublaslt.as_mut() {
                 Some(blas) => blas.ensure_lanes(&self.ctx, needed_lanes)?,
                 None => {
@@ -153,9 +171,7 @@ impl GraphExecutor {
 
         self.synchronize_all_lanes()?;
         // Drop all stale `CUgraphExec`s that reference the previous `CompiledGraph`'s modules/buffers.
-        self.graphs.clear();
-        self.graphs
-            .resize_with(new_compiled.programs.len(), BTreeMap::new);
+        self.graphs.reset(graph_ir(&new_compiled.graph));
         self.lanes.extend(extra_lanes);
         self.join_events.extend(extra_join_events);
         self.call_events.extend(extra_call_events);
@@ -182,7 +198,7 @@ impl GraphExecutor {
     }
 
     pub(super) fn captured_graph_count(&self) -> usize {
-        self.graphs.iter().map(BTreeMap::len).sum()
+        self.graphs.len()
     }
 
     pub(super) fn stage_input_to_ptr(
@@ -257,54 +273,9 @@ impl GraphExecutor {
     ) -> Result<PendingStep, CudaError> {
         let (event_slot, in_use) = self.acquire_step_event_slot()?;
 
-        let launch_res: Result<(), CudaError> = (|| {
-            let use_graph = !eager_mode && compiled.programs[prog_idx].graph_capture;
-
-            if use_graph {
-                self.bucket_vars_scratch.clear();
-                for &idx in &compiled.programs[prog_idx].used_var_indices {
-                    let v = self.var_vals_scratch[idx];
-                    self.bucket_vars_scratch.push(v);
-                }
-
-                let has_valid_cached = self.graphs[prog_idx]
-                    .get(self.bucket_vars_scratch.as_slice())
-                    .is_some_and(|existing| !is_tracing_active() || existing.cupti_attributed);
-
-                if has_valid_cached {
-                    self.seal_staged_inputs()?;
-                } else {
-                    let var_vals = self.var_vals_scratch.clone();
-                    self.pre_resolve_gemms_for_program(compiled, prog_idx, &var_vals)?;
-                    self.seal_staged_inputs()?;
-                    let empty_sources = BTreeMap::new();
-                    let captured =
-                        self.capture_graph_bucket(compiled, prog_idx, &var_vals, &empty_sources)?;
-                    let key = self.bucket_vars_scratch.clone();
-                    self.graphs[prog_idx].insert(key, captured);
-                }
-
-                let cached = self.graphs[prog_idx]
-                    .get(self.bucket_vars_scratch.as_slice())
-                    .ok_or_else(|| {
-                        CudaError::cuda_driver(
-                            "Engine::enqueue",
-                            "cached CUDA graph bucket",
-                            "missing",
-                            "captured CUDA graph missing from bucket cache",
-                        )
-                    })?;
-                cached.exec.launch(&self.lanes[0])?;
-            } else {
-                let var_vals = self.var_vals_scratch.clone();
-                self.pre_resolve_gemms_for_program(compiled, prog_idx, &var_vals)?;
-                self.seal_staged_inputs()?;
-                let empty_sources = BTreeMap::new();
-                self.emit_program_calls(compiled, prog_idx, &var_vals, &empty_sources)?;
-            }
-
-            self.step_events[event_slot].0.record(&self.lanes[0])
-        })();
+        let launch_res = self
+            .launch_step(compiled, prog_idx, eager_mode, event_slot)
+            .and_then(|()| self.step_events[event_slot].0.record(&self.lanes[0]));
 
         if let Err(err) = launch_res {
             in_use.store(false, Ordering::Release);
@@ -318,20 +289,67 @@ impl GraphExecutor {
         })
     }
 
-    fn capture_graph_bucket(
-        &self,
+    fn launch_step(
+        &mut self,
         compiled: &CompiledGraph,
         prog_idx: usize,
-        var_vals: &[u64],
-        derive_sources: &BTreeMap<String, u64>,
-    ) -> Result<CapturedGraph, CudaError> {
-        let exec = capture_graph(&self.lanes[0], || {
-            self.emit_program_calls(compiled, prog_idx, var_vals, derive_sources)
-        })?;
-        Ok(CapturedGraph {
-            exec,
-            cupti_attributed: is_tracing_active(),
-        })
+        eager_mode: bool,
+        event_slot: usize,
+    ) -> Result<(), CudaError> {
+        let program = &compiled.programs[prog_idx];
+        let use_graph = !eager_mode && program.graph_capture;
+        self.seal_staged_inputs()?;
+        if use_graph {
+            self.bucket_vars_scratch.clear();
+            for &idx in &program.used_var_indices {
+                self.bucket_vars_scratch.push(self.var_vals_scratch[idx]);
+            }
+            if let Some(exec) = self.graphs.get(
+                prog_idx,
+                &self.bucket_vars_scratch,
+                is_tracing_active(),
+                event_slot,
+            ) {
+                return exec.launch(&self.lanes[0]);
+            }
+        }
+
+        let var_vals = self.var_vals_scratch.clone();
+        self.pre_resolve_gemms_for_program(compiled, prog_idx, &var_vals)?;
+        let sources = BTreeMap::new();
+        if use_graph {
+            self.graphs.make_room(prog_idx, &self.bucket_vars_scratch);
+            let graph = capture_graph(&self.lanes[0], || {
+                self.emit_program_calls(compiled, prog_idx, &var_vals, &sources)
+            })?;
+            let exec = self.graphs.instantiate(
+                prog_idx,
+                || graph.instantiate(),
+                |slot| self.step_events[slot].0.is_complete(),
+            )?;
+            drop(graph);
+            if let Some(ref exec) = exec {
+                exec.launch(&self.lanes[0])?;
+            }
+            let launched = exec.is_some();
+            self.graphs.insert(
+                prog_idx,
+                self.bucket_vars_scratch.clone(),
+                exec,
+                is_tracing_active(),
+                event_slot,
+            );
+            if launched {
+                return Ok(());
+            }
+            eprintln!(
+                "[makos-cuda] warning: cuGraphInstantiateWithFlags: CUDA_ERROR_OUT_OF_MEMORY; executing program={} shape={:?} eagerly for this step",
+                program.name, self.bucket_vars_scratch
+            );
+        }
+        // Neither capture nor instantiation executes the program. Issue exactly one eager
+        // launch on a recoverable OOM.
+        self.emit_program_calls(compiled, prog_idx, &var_vals, &sources)
     }
 
     fn acquire_step_event_slot(&mut self) -> Result<(usize, Arc<AtomicBool>), CudaError> {

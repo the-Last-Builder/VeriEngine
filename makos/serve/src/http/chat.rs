@@ -199,6 +199,10 @@ pub(super) async fn chat_completions_handler(
         no_stop_trim: req.no_stop_trim,
     };
 
+    let mut custom_inputs = custom_inputs;
+    if req.ignore_eos {
+        custom_inputs.insert("makos_ignore_eos".to_owned(), vec![1]);
+    }
     let queued = QueuedRequest {
         id: RequestId(0),
         tenant_id,

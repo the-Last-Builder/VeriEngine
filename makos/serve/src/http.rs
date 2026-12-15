@@ -8,10 +8,11 @@ mod pd;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -36,7 +37,7 @@ use pd::{
 const TENANT_HEADER: &str = "x-makos-tenant";
 
 /// Builds the Axum router exposing `/health`, `/metrics`, `/v1/models`, `/v1/completions`,
-/// `/v1/chat/completions`, optional `/admin/{refresh_weights,swap_graph}` (only when
+/// `/v1/chat/completions`, optional `/admin/{refresh_weights,swap_graph,reset_cache}` (only when
 /// `ServeConfig.enable_admin == true`), and optional `/pd/{endpoint,connect_peer,export,revoke_export}`
 /// (only when `ServeConfig.pd_controller.is_some()`), enforcing [`ServeEngine::max_body_bytes`].
 pub fn build_router(engine: ServeEngine) -> Router {
@@ -53,7 +54,8 @@ pub fn build_router(engine: ServeEngine) -> Router {
                 "/admin/refresh_weights",
                 post(admin_refresh_weights_handler),
             )
-            .route("/admin/swap_graph", post(admin_swap_graph_handler));
+            .route("/admin/swap_graph", post(admin_swap_graph_handler))
+            .route("/admin/reset_cache", post(admin_reset_cache_handler));
     }
     if engine.pd_controller().is_some() {
         router = router
@@ -226,6 +228,29 @@ fn map_admin_diagnostic(diag: makos_contract::Diagnostic) -> ServeError {
             message: diag.to_string(),
         },
     }
+}
+
+async fn admin_reset_cache_handler(
+    State(engine): State<ServeEngine>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Result<Response, ServeError> {
+    // Trust the transport peer only, never forwarding headers or the requested host.
+    if !peer.is_some_and(|Extension(ConnectInfo(addr))| addr.ip().to_canonical().is_loopback()) {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+    let Some(ctrl) = engine.runtime_controller().cloned() else {
+        return Err(ServeError::ServiceUnavailable {
+            message: "no RuntimeController attached to this serving engine".to_owned(),
+        });
+    };
+    let evicted =
+        tokio::task::spawn_blocking(move || makos_runtime::controller::reset_cache(&ctrl))
+            .await
+            .map_err(|err| ServeError::Internal {
+                message: format!("admin reset_cache task join failed: {err}"),
+            })?
+            .map_err(map_admin_diagnostic)?;
+    Ok(Json(serde_json::json!({"ok": true, "evicted_checkpoints": evicted})).into_response())
 }
 
 async fn admin_refresh_weights_handler(
@@ -503,3 +528,6 @@ fn unix_timestamp_nanos() -> u64 {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(1)
 }
+
+#[cfg(test)]
+mod tests;

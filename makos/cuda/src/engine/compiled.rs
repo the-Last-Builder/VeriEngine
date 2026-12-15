@@ -12,18 +12,12 @@ use makos_step::{
 
 use crate::error::CudaError;
 use crate::sys::{
-    CUtensorMap, CudaContext, CudaEvent, CudaFunction, CudaGraphExec, CudaStream, DeviceBuffer,
-    NcclComm, PinnedHostBuffer, TiledTensorMapSpec, VmmRegion, encode_tiled_tensor_map,
+    CUtensorMap, CudaContext, CudaEvent, CudaFunction, CudaStream, DeviceBuffer, NcclComm,
+    PinnedHostBuffer, TiledTensorMapSpec, VmmRegion, encode_tiled_tensor_map,
 };
 
 /// Initial pinned host staging slot size for zero-stall `Engine::stage_input*` uploads (64 KiB).
 const INITIAL_INPUT_STAGING_BYTES: usize = 64 * 1024;
-
-pub(super) struct CapturedGraph {
-    pub(super) exec: CudaGraphExec,
-    /// `true` when this graph bucket was captured while CUPTI graph-node callbacks were active.
-    pub(super) cupti_attributed: bool,
-}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum CompiledScalarExpr {

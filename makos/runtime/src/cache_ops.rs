@@ -8,8 +8,22 @@
 use std::time::Duration;
 
 use makos_cuda::{CacheSession, CapacityOutcome, ComputeStreamRef};
-use makos_pool::{ArenaId, CopyPlan, PAGED_ARENA, PER_SEQ_ARENA, PollReport, StreamId, TierKind};
+use makos_pool::{
+    ArenaId, CopyPlan, PAGED_ARENA, PER_SEQ_ARENA, PollReport, Pool, StreamId, TierKind, VeriCache,
+};
 use makos_step::Diagnostic;
+
+/// Called after draining user leases. Retire completed seals before unlinking all local tiers;
+/// the new namespace also keeps any outstanding pinned exports out of future prefix probes.
+pub(crate) fn reset_prefix_cache(
+    pool: &mut Pool,
+    cache: &mut VeriCache,
+    new_epoch: u64,
+) -> Result<usize, Diagnostic> {
+    pool.poll(cache).map_err(crate::runner::map_pool_err)?;
+    pool.set_weight_epoch(cache, new_epoch)
+        .map_err(crate::runner::map_pool_err)
+}
 
 /// Enqueues `plan` asynchronously onto `stream_ref` and, whenever `plan` references pinned source
 /// blocks, records a compute stream watermark and attaches it to all pinned source reads.
@@ -247,6 +261,64 @@ pub fn evict_all_cold_pages_and_wipe_vmm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_prefix_cache_invalidates_hybrid_completion_checkpoints() {
+        use crate::StateRuntimeLayout;
+        use makos_contract::{History, plan_per_seq_snapshot_targets};
+        use makos_pool::{CpuSimCacheConfig, StateSpec, close_cpu_sim_cache, open_cpu_sim_cache};
+
+        let layout = StateRuntimeLayout::from_specs(
+            vec![
+                StateSpec::Paged {
+                    name: "pages".to_owned(),
+                    bytes_per_token: 32,
+                    tokens_per_page: 128,
+                },
+                StateSpec::PerSeq {
+                    name: "recurrent".to_owned(),
+                    bytes_per_seq: 1024,
+                },
+            ],
+            2048,
+        )
+        .unwrap();
+        let (mut pool, _) = layout.build_pool(16, 8, "hybrid", "default").unwrap();
+        let mut cache = open_cpu_sim_cache(&layout.specs, &CpuSimCacheConfig::new(16, 8)).unwrap();
+        let mut prompt: Vec<u32> = (0..1280).collect();
+        let history = History::Boundary {
+            turn_end_tokens: vec![512, 1024],
+        };
+        let (mut lease, _) = pool.lease(&mut cache, prompt.len()).unwrap();
+        for end in plan_per_seq_snapshot_targets(&history, prompt.len(), 0, 128) {
+            let start = lease.filled_len();
+            lease.advance_filled_tokens(&prompt[start..end]).unwrap();
+            pool.seal_full_pages(&mut cache, &mut lease, None).unwrap();
+            let (checkpoint, _) = pool.checkpoint(&mut cache, &mut lease, None).unwrap();
+            assert!(checkpoint.has_slot());
+        }
+        pool.abort(&mut cache, lease, None).unwrap();
+        pool.poll(&mut cache).unwrap();
+
+        // The last full page differs; only an intermediate recurrent snapshot can hit.
+        prompt[1024..].fill(7);
+        let max_hydrate = prompt.len() - 1;
+        assert_eq!(pool.probe_prefix(&cache, &prompt, max_hydrate).len(), 8);
+        let hit = pool
+            .hydrate_from_cache(&mut cache, None, &prompt, max_hydrate, prompt.len(), None)
+            .unwrap();
+        assert_eq!(hit.hydrated_tokens, 1024);
+        assert_eq!(hit.per_seq_hit_tier, Some(TierKind::Dram));
+        drop(hit);
+
+        // Ten paged blocks + three recurrent snapshots, not just the final checkpoint.
+        assert_eq!(reset_prefix_cache(&mut pool, &mut cache, 1).unwrap(), 13);
+        assert_eq!(pool.weight_epoch(), 1);
+        assert_eq!(pool.cached_tier_blocks(&cache, TierKind::Dram), 0);
+        assert!(pool.probe_prefix(&cache, &prompt, max_hydrate).is_empty());
+        assert_eq!(reset_prefix_cache(&mut pool, &mut cache, 2).unwrap(), 0);
+        close_cpu_sim_cache(cache).unwrap();
+    }
 
     fn empty_poll() -> PollReport {
         PollReport::default()

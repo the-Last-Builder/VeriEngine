@@ -59,7 +59,7 @@ pub(crate) struct PlannedStepRequest<'a> {
     pub(crate) rank_metas: &'a [Vec<&'a WorkerLeaseMeta>],
     pub(crate) chunks: &'a [(&'a [u32], usize)],
     pub(crate) media_spans: &'a [&'a [MediaSpan]],
-    pub(crate) custom_inputs: &'a [&'a Arc<BTreeMap<String, Vec<u8>>>],
+    pub(crate) custom_inputs: &'a [Arc<BTreeMap<String, Vec<u8>>>],
     pub(crate) tail_counts: &'a [usize],
     pub(crate) bucketing: &'a ShapeBucketingConfig,
     pub(crate) read_sampled_tokens: bool,
@@ -1089,16 +1089,8 @@ impl<'a> ClusterRunner<'a> {
         if has_media {
             seq_media_spans.resize_with(target_seqs, Vec::new);
         }
-        let has_custom = req.custom_inputs.iter().any(|m| !m.is_empty());
-        let mut seq_custom_inputs = if has_custom {
-            req.custom_inputs
-                .iter()
-                .map(|m| Arc::clone(m))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        if has_custom {
+        let mut seq_custom_inputs = req.custom_inputs.to_vec();
+        if !seq_custom_inputs.is_empty() {
             seq_custom_inputs.resize_with(target_seqs, || Arc::new(BTreeMap::new()));
         }
 
@@ -1225,7 +1217,6 @@ impl<'a> ClusterRunner<'a> {
         let max_chunk = self.bundle.max_batch_tokens.max(1);
         let mut cursor = 0usize;
         let mut first_logits = Vec::new();
-        let empty_custom = Arc::new(BTreeMap::new());
         while cursor < prompt.len() {
             let end = (cursor + max_chunk).min(prompt.len());
             let chunk = &prompt[cursor..end];
@@ -1234,7 +1225,7 @@ impl<'a> ClusterRunner<'a> {
                 rank_metas: &rank_refs,
                 chunks: &[(chunk, cursor)],
                 media_spans: &[&[]],
-                custom_inputs: &[&empty_custom],
+                custom_inputs: &[],
                 tail_counts: &[1],
                 bucketing: &ShapeBucketingConfig::default(),
                 read_sampled_tokens: false,
@@ -1268,7 +1259,7 @@ impl<'a> ClusterRunner<'a> {
                 rank_metas: &rank_refs,
                 chunks: &[(&tok_slice, pos)],
                 media_spans: &[&[]],
-                custom_inputs: &[&empty_custom],
+                custom_inputs: &[],
                 tail_counts: &[1],
                 bucketing: &ShapeBucketingConfig::default(),
                 read_sampled_tokens: false,
@@ -1355,15 +1346,13 @@ impl<'a> ClusterRunner<'a> {
                 slot.push(&lease.rank_metas[r]);
             }
         }
-        let empty_custom = Arc::new(BTreeMap::new());
         let media_spans = vec![&[][..]; leases.len()];
-        let custom_inputs = vec![&empty_custom; leases.len()];
         let tail_counts = vec![1usize; leases.len()];
         let step_out = self.execute_planned_step(PlannedStepRequest {
             rank_metas: &rank_metas,
             chunks,
             media_spans: &media_spans,
-            custom_inputs: &custom_inputs,
+            custom_inputs: &[],
             tail_counts: &tail_counts,
             bucketing: &ShapeBucketingConfig::default(),
             read_sampled_tokens: false,
@@ -1816,11 +1805,13 @@ pub fn cluster_plan_window_end(
     } else {
         usize::MAX
     };
-    let page_budget = if cluster.primary_tpp.is_some() {
-        usize::try_from(cluster.bundle().kv_pool_pages).unwrap_or(0)
-    } else {
-        usize::MAX
-    };
+    let page_budget = cluster
+        .workers
+        .iter()
+        .filter(|worker| worker.ready.primary_tpp.is_some())
+        .map(|worker| worker.ready.usable_pages)
+        .min()
+        .unwrap_or(usize::MAX);
     let tpp = cluster.primary_tpp.unwrap_or(1).max(1);
 
     let mut used_pages = 0usize;

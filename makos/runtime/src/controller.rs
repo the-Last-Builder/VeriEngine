@@ -36,14 +36,14 @@ pub struct RuntimeStatusSnapshot {
     pub system_fingerprint: String,
     /// Active compiled `StepGraph` SHA-256 hex digest.
     pub manifest_sha256: String,
-    /// Monotonic weight epoch incremented on every committed online weight refresh.
+    /// Monotonic cache namespace epoch incremented on weight refresh and prefix-cache reset.
     pub weight_epoch: u64,
     /// Monotonic compiled-graph generation incremented on every committed `swap_graph`.
     pub graph_generation: u64,
     /// Whether bitwise batch-invariant execution mode is active.
     pub batch_invariant: bool,
     /// Whether the backend is currently pausing new admissions to drain active requests before
-    /// committing a weight refresh or graph hot-swap.
+    /// committing a weight refresh, graph hot-swap or prefix-cache reset.
     pub draining: bool,
     /// Total GPU VRAM currently in use across local device(s) (`total - free` from `cuMemGetInfo_v2`).
     pub vram_used_bytes: u64,
@@ -83,6 +83,9 @@ pub(crate) fn sample_process_rss_bytes() -> u64 {
 }
 
 pub(crate) enum RuntimeBackendCmd {
+    ResetCache {
+        reply: mpsc::SyncSender<Result<usize, Diagnostic>>,
+    },
     RefreshStatus {
         reply: mpsc::SyncSender<Result<RuntimeStatusSnapshot, Diagnostic>>,
     },
@@ -543,6 +546,31 @@ impl RuntimeController {
     }
 }
 
+/// Drains active requests and invalidates all cached pages and recurrent checkpoints without
+/// reloading weights or graphs. Returns the number of resident blocks unlinked across ranks.
+pub fn reset_cache(controller: &RuntimeController) -> Result<usize, Diagnostic> {
+    let _op_guard = lock_unpoisoned(&controller.op_lock);
+    let (tx, waker) = controller.require_channel("reset_cache")?;
+    let (reply, rx) = mpsc::sync_channel(1);
+    controller.pending_cmds.fetch_add(1, Ordering::AcqRel);
+    if tx.send(RuntimeBackendCmd::ResetCache { reply }).is_err() {
+        controller.pending_cmds.fetch_sub(1, Ordering::AcqRel);
+        return Err(detached_err(
+            "reset_cache",
+            "backend exited before cache reset",
+        ));
+    }
+    waker();
+    rx.recv_timeout(ADMIN_OP_TIMEOUT).map_err(|err| {
+        Diagnostic::cuda_driver(
+            "reset_cache",
+            "cache reset reply after active leases drain",
+            err.to_string(),
+            "failed waiting for prefix-cache reset",
+        )
+    })?
+}
+
 pub(crate) fn build_status_snapshot(
     manifest_sha256: String,
     weight_epoch: u64,
@@ -590,11 +618,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reset_cache_wakes_idle_backend_and_returns_its_count() {
+        let ctrl = RuntimeController::new();
+        let (tx, rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        {
+            let mut state = lock_unpoisoned(&ctrl.inner);
+            state.cmd_tx = Some(tx);
+            state.waker = Some(Arc::new(move || wake_tx.send(()).unwrap()));
+        }
+        let client = ctrl.clone();
+        let task = std::thread::spawn(move || reset_cache(&client));
+        wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(ctrl.pending_cmds.load(Ordering::Acquire), 1);
+        let RuntimeBackendCmd::ResetCache { reply } = rx.try_recv().unwrap() else {
+            panic!("expected cache reset command");
+        };
+        reply.send(Ok(17)).unwrap();
+        assert_eq!(task.join().unwrap().unwrap(), 17);
+    }
+
+    #[test]
     fn detached_controller_reports_clean_errors_and_safe_rss() {
         let ctrl = RuntimeController::new();
         assert!(!ctrl.is_attached());
         assert_eq!(ctrl.status(), RuntimeStatusSnapshot::default());
         assert!(ctrl.refresh_status().is_err());
+        assert!(reset_cache(&ctrl).is_err());
         assert!(
             ctrl.refresh_weights_from_dir(Path::new("/nonexistent"))
                 .is_err()

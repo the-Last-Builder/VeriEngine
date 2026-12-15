@@ -52,7 +52,12 @@ impl ServeCliDefaults {
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "serve",
-    about = "Run an OpenAI-compatible HTTP/SSE server over a makos model runtime"
+    about = "Run an OpenAI-compatible HTTP/SSE server over a makos model runtime",
+    after_help = "MAKOS_PREFIX_CHECKPOINT_STRIDE: token spacing for completion checkpoints on models requiring turn boundaries (default 512, 0 disables extra checkpoints).\n\
+        With kv_pool_pages=0, Paged capacity is derived from free VRAM after fixed allocations.\n\
+        MAKOS_GPU_MEMORY_UTILIZATION: target fraction of total VRAM (default 0.90; >0.10 through 0.98).\n\
+        MAKOS_CUDAGRAPH_RESERVE_MIB: non-negative MiB to reserve (default 2560 + 160 per bucket, minimum one bucket; 512 without capture).\n\
+        MAKOS_MAX_CUDA_GRAPHS: maximum cached graphs per engine (default 32, 0 unbounded)."
 )]
 pub struct ServeCliArgs {
     /// Bind address for the HTTP listener.
@@ -137,7 +142,7 @@ pub struct ServeCliArgs {
     pub batch_invariant: bool,
 
     /// Expose administrative online control endpoints (`POST /admin/refresh_weights`,
-    /// `POST /admin/swap_graph`). Disabled by default.
+    /// `POST /admin/swap_graph`, loopback `POST /admin/reset_cache`). Disabled by default.
     #[arg(long)]
     pub enable_admin: bool,
 
@@ -356,7 +361,11 @@ pub fn run_serve_cli_with_scheduler<F: SchedulerFactory>(
         "[makos-serve] loading model `{model_id}` from {} (max_context={}, kv_pool_pages={}, dram_frames={})...",
         bundle.weights_path.display(),
         bundle.package.capabilities().max_context_tokens,
-        bundle.kv_pool_pages,
+        if bundle.kv_pool_pages == 0 {
+            "auto".to_owned()
+        } else {
+            bundle.kv_pool_pages.to_string()
+        },
         gpu_cfg.vericache_dram_frames,
     );
     let scheduler_handle = match spawn_gpu_scheduler_with(

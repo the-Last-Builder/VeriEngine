@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::cache_ops::{
     ensure_nvme_staging_slot, evict_all_cold_pages_and_wipe_vmm, prepare_gpu_capacity,
 };
-use crate::runner::{GpuModelRunner, map_pool_err};
+use crate::runner::{GpuModelRunner, PrefixTail, map_pool_err};
 use crate::state_layout::StateRuntimeLayout;
 
 /// Configuration for optional `VeriCache` Host DRAM + Local NVMe prefix caching during `run`.
@@ -88,7 +88,7 @@ impl GpuModelRunner<'_> {
 
         let frame_size = recommended_frame_size(&self.state_layout.specs).map_err(map_pool_err)?;
         let (turn_pool, _ns) = self.state_layout.build_pool(
-            self.bundle.kv_pool_pages,
+            self.pool.config().total_pages(),
             self.bundle.per_seq_slots,
             &self.bundle.layout_tag,
             &vc_cfg.tenant_id,
@@ -188,6 +188,7 @@ impl GpuModelRunner<'_> {
             }
 
             let hydrated_tokens = hyd.hydrated_tokens;
+            let prefix_tail = PrefixTail::from_prefix(&prompt[..hydrated_tokens]);
             let mut lease = hyd.lease;
             let copy_plan = hyd.copy_plan;
             let mut used_slots = std::collections::BTreeSet::new();
@@ -219,10 +220,11 @@ impl GpuModelRunner<'_> {
             {
                 // Ingest up to the exact full-page boundary first so PerSeq state is frozen
                 // natively on GPU aligned with the last full KV page.
-                let _ = self.ingest_prompt_chunks(
+                let _ = self.ingest_prompt_chunks_with_tail(
                     &mut lease,
                     &prompt[..full_prompt_tokens],
                     hydrated_tokens,
+                    prefix_tail,
                 )?;
                 let shared_before = lease.shared_pages();
                 let (ckpt, ckpt_plan) = match turn_pool.checkpoint(
@@ -257,7 +259,12 @@ impl GpuModelRunner<'_> {
                     lease.shared_pages().saturating_sub(shared_before) + usize::from(has_ckpt_slot);
                 self.ingest_prompt_chunks(&mut lease, prompt, full_prompt_tokens)?
             } else {
-                let logits = self.ingest_prompt_chunks(&mut lease, prompt, hydrated_tokens)?;
+                let logits = self.ingest_prompt_chunks_with_tail(
+                    &mut lease,
+                    prompt,
+                    hydrated_tokens,
+                    prefix_tail,
+                )?;
                 if has_per_seq
                     && prompt.len().is_multiple_of(primary_tpp)
                     && prompt.len() > hydrated_tokens

@@ -520,6 +520,33 @@ impl StatePools {
         verified: &VerifiedStepGraph,
         caps: &StatePoolCapacity,
     ) -> Result<Arc<Self>, CudaError> {
+        let (mut pools, paged) = Self::allocate_fixed(ctx, verified, caps.total_slots)?;
+        if let Some(layout) = paged {
+            pools.allocate_paged(layout, caps.total_pages)?;
+        }
+        Ok(Arc::new(pools))
+    }
+
+    pub(crate) fn allocate_paged(
+        &mut self,
+        layout: PagedFrameLayout,
+        pages: u32,
+    ) -> Result<(), CudaError> {
+        self.paged_pool = Some(VmmStatePool::allocate_paged_merged(
+            Arc::clone(&self.ctx),
+            "paged_frames",
+            layout,
+            pages,
+        )?);
+        Ok(())
+    }
+
+    /// Build the transfer lane and fixed PerSeq storage first, without binding Paged addresses.
+    pub(crate) fn allocate_fixed(
+        ctx: Arc<CudaContext>,
+        verified: &VerifiedStepGraph,
+        total_slots: u32,
+    ) -> Result<(Self, Option<PagedFrameLayout>), CudaError> {
         let graph = graph_ir(verified.graph());
         let transfer_stream = CudaStream::new(Arc::clone(&ctx))?;
         let pre_copy_event = CudaEvent::new(Arc::clone(&ctx))?;
@@ -553,32 +580,17 @@ impl StatePools {
             }
         }
 
-        let paged_pool = if paged_specs.is_empty() {
+        let paged = if paged_specs.is_empty() {
             None
         } else {
-            let layout = PagedFrameLayout::from_specs(&paged_specs)
-                .map_err(|err| {
-                    CudaError::verify(
-                        "states.paged",
-                        "valid merged Page-First state layout",
-                        err.to_string(),
-                        "failed to compute merged Page-First layout for Paged states",
-                    )
-                })?
-                .ok_or_else(|| {
-                    CudaError::verify(
-                        "states.paged",
-                        "non-empty PagedFrameLayout",
-                        "None",
-                        "missing PagedFrameLayout for non-empty Paged state set",
-                    )
-                })?;
-            Some(VmmStatePool::allocate_paged_merged(
-                Arc::clone(&ctx),
-                "paged_frames",
-                layout,
-                caps.total_pages,
-            )?)
+            PagedFrameLayout::from_specs(&paged_specs).map_err(|err| {
+                CudaError::verify(
+                    "states.paged",
+                    "valid merged Page-First state layout",
+                    err.to_string(),
+                    "failed to compute merged Page-First layout for Paged states",
+                )
+            })?
         };
 
         let per_seq_pool = if per_seq_specs.is_empty() {
@@ -605,23 +617,26 @@ impl StatePools {
                 Arc::clone(&ctx),
                 "per_seq_frames",
                 layout,
-                caps.total_slots,
+                total_slots,
             )?)
         };
 
-        Ok(Arc::new(Self {
-            transfer: Mutex::new(TransferLane {
-                pre_copy_event,
-                post_copy_event,
-                stream: transfer_stream,
-            }),
-            cache_session_active: AtomicBool::new(false),
-            paged_pool,
-            paged_plane_names,
-            per_seq_pool,
-            per_seq_plane_names,
-            ctx,
-        }))
+        Ok((
+            Self {
+                transfer: Mutex::new(TransferLane {
+                    pre_copy_event,
+                    post_copy_event,
+                    stream: transfer_stream,
+                }),
+                cache_session_active: AtomicBool::new(false),
+                paged_pool: None,
+                paged_plane_names,
+                per_seq_pool,
+                per_seq_plane_names,
+                ctx,
+            },
+            paged,
+        ))
     }
 
     /// Context owning these permanent VMM allocations.

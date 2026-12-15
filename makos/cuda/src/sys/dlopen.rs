@@ -57,7 +57,9 @@ pub(super) type CUmemGenericAllocationHandle = u64;
 
 pub(super) const CUDA_SUCCESS: CUresult = 0;
 pub(super) const CUDA_ERROR_INVALID_VALUE: CUresult = 1;
+pub(super) const CUDA_ERROR_OUT_OF_MEMORY: CUresult = 2;
 pub(super) const CUDA_ERROR_NOT_FOUND: CUresult = 500;
+pub(super) const CUDA_ERROR_NOT_READY: CUresult = 600;
 
 pub(super) const CU_DEVICE_ATTRIBUTE_PCI_BUS_ID: c_int = 33;
 pub(super) const CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID: c_int = 34;
@@ -616,6 +618,7 @@ pub(super) struct CudaDriver {
     pub(super) cuEventCreate: unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult,
     pub(super) cuEventDestroy: unsafe extern "C" fn(CUevent) -> CUresult,
     pub(super) cuEventRecord: unsafe extern "C" fn(CUevent, CUstream) -> CUresult,
+    pub(super) cuEventQuery: unsafe extern "C" fn(CUevent) -> CUresult,
     pub(super) cuEventSynchronize: unsafe extern "C" fn(CUevent) -> CUresult,
 
     pub(super) cuLaunchKernel: unsafe extern "C" fn(
@@ -717,6 +720,7 @@ impl CudaDriver {
             cuEventCreate: load_sym!(lib, "cuEventCreate"),
             cuEventDestroy: load_sym!(lib, "cuEventDestroy_v2"),
             cuEventRecord: load_sym!(lib, "cuEventRecord"),
+            cuEventQuery: load_sym!(lib, "cuEventQuery"),
             cuEventSynchronize: load_sym!(lib, "cuEventSynchronize"),
 
             cuLaunchKernel: load_sym!(lib, "cuLaunchKernel"),

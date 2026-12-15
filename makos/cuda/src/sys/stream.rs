@@ -4,7 +4,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use super::context::CudaContext;
-use super::dlopen::{CU_EVENT_DISABLE_TIMING, CU_STREAM_NON_BLOCKING, CUevent, CUstream};
+use super::dlopen::{
+    CU_EVENT_DISABLE_TIMING, CU_STREAM_NON_BLOCKING, CUDA_ERROR_NOT_READY, CUevent, CUstream,
+};
 use super::memory::PinnedHostBuffer;
 use crate::error::CudaError;
 
@@ -154,6 +156,18 @@ impl CudaEvent {
         // SAFETY: `self.raw` and `stream.raw` are valid live CUDA handles on `self.ctx`.
         let rc = unsafe { (self.ctx.driver().cuEventRecord)(self.raw, stream.raw) };
         self.ctx.driver().check(rc, "cuEventRecord")
+    }
+
+    /// Checks completion without stalling ahead-of-time enqueue.
+    pub(crate) fn is_complete(&self) -> Result<bool, CudaError> {
+        self.ctx.bind_current()?;
+        // SAFETY: `self.raw` is a live event owned by the current context.
+        let rc = unsafe { (self.ctx.driver().cuEventQuery)(self.raw) };
+        if rc == CUDA_ERROR_NOT_READY {
+            return Ok(false);
+        }
+        self.ctx.driver().check(rc, "cuEventQuery")?;
+        Ok(true)
     }
 
     /// Blocks the calling thread until this event completes on the GPU.

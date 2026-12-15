@@ -34,6 +34,17 @@ use super::{
     usage_from_counts, validate_common_options,
 };
 
+// Raw prompts have no chat turns. The scheduler rounds these checkpoints down to full
+// pages, skips already hydrated positions and leaves a token for computing final logits.
+fn completion_history(prompt_len: usize, stride: usize) -> History {
+    if stride == 0 || prompt_len < stride {
+        return History::Flat;
+    }
+    History::Boundary {
+        turn_end_tokens: (stride..=prompt_len).step_by(stride).collect(),
+    }
+}
+
 pub(super) async fn completions_handler(
     State(engine): State<ServeEngine>,
     headers: HeaderMap,
@@ -120,18 +131,22 @@ pub(super) async fn completions_handler(
         no_stop_trim: req.no_stop_trim,
     };
 
+    let mut custom_inputs = BTreeMap::new();
+    if req.ignore_eos {
+        custom_inputs.insert("makos_ignore_eos".to_owned(), vec![1]);
+    }
     let queued = QueuedRequest {
         id: RequestId(0),
         tenant_id,
+        history: completion_history(prompt_tokens.len(), engine.prefix_checkpoint_stride()),
         prompt_tokens,
         max_tokens,
-        history: History::Flat,
         sampling,
         want_logprobs: req.logprobs.is_some(),
         logit_mask,
         abort: AbortFlag::new(),
         media_spans: Vec::new(),
-        custom_inputs: Arc::new(BTreeMap::new()),
+        custom_inputs: Arc::new(custom_inputs),
     };
 
     let req_stream = if let Some(handoff) = pd_handoff {
@@ -367,5 +382,28 @@ pub(super) fn resolve_completion_prompt(
                 "batched prompts with more than one item are not supported",
             )),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_history_uses_full_strides_only() {
+        assert_eq!(completion_history(1024, 0), History::Flat);
+        assert_eq!(completion_history(511, 512), History::Flat);
+        assert_eq!(
+            completion_history(1024, 512),
+            History::Boundary {
+                turn_end_tokens: vec![512, 1024]
+            }
+        );
+        assert_eq!(
+            completion_history(260, 128),
+            History::Boundary {
+                turn_end_tokens: vec![128, 256]
+            }
+        );
     }
 }

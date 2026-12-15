@@ -11,19 +11,85 @@ use makos_contract::{
     state_specs_from_graph, validate_draft_logits_layout, verify_speculative_tokens,
 };
 use makos_cuda::{
-    BufferHandle, CacheSession, CacheSessionConfig, CudaContext, Engine, EngineConfig,
-    PreparedGraphSwap, ProgramHandle, RankAssignment, StatePoolCapacity, VarHandle,
+    BufferHandle, CacheSession, CacheSessionConfig, Engine, EngineConfig, PreparedGraphSwap,
+    ProgramHandle, RankAssignment, StatePoolCapacity, VarHandle,
 };
 use makos_pool::{Lease, MediaSpan, NULL_SLOT_ID, Pool, VeriCache};
 use makos_step::{
     Access, BufferDecl, BufferKind, CallArg, DType, Diagnostic, ProgramKind, StepGraphIr,
     VerifiedStepGraph, bf16_to_f32, f16_to_f32, graph_ir, sha256_hex, verify,
 };
-use makos_weights::SafetensorsDir;
 
 use crate::ModelRuntimeBundle;
 use crate::state_layout::StateRuntimeLayout;
 use crate::vericache::RunTurnOutput;
+
+/// Preceding token context for the first step on a newly hydrated or COW-rotated slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixTail {
+    start_pos: usize,
+    tokens: [u32; 2],
+}
+
+impl PrefixTail {
+    pub(crate) fn from_prefix(prefix: &[u32]) -> Option<Self> {
+        let (&last, preceding) = prefix.split_last()?;
+        Some(Self {
+            start_pos: prefix.len(),
+            tokens: [preceding.last().copied().unwrap_or(u32::MAX), last],
+        })
+    }
+
+    pub(crate) fn advance(cur: Option<Self>, start_pos: usize, accepted: &[u32]) -> Option<Self> {
+        let (&last, rest) = accepted.split_last()?;
+        let prev = if let Some(&penultimate) = rest.last() {
+            penultimate
+        } else {
+            cur.filter(|t| t.start_pos == start_pos)
+                .map_or(u32::MAX, |t| t.tokens[1])
+        };
+        Some(Self {
+            start_pos: start_pos.saturating_add(accepted.len()),
+            tokens: [prev, last],
+        })
+    }
+
+    pub(crate) fn at_pos(self, pos: usize) -> Option<Self> {
+        (self.start_pos == pos).then_some(self)
+    }
+
+    fn insert(self, inputs: &mut Arc<BTreeMap<String, Vec<u8>>>) {
+        // Two little-endian u32s, oldest first. A one-token prefix has no penultimate ID.
+        Arc::make_mut(inputs).insert(
+            "prefix_tail_tokens_u32".to_owned(),
+            self.tokens.into_iter().flat_map(u32::to_le_bytes).collect(),
+        );
+    }
+}
+
+pub(crate) fn step_custom_inputs<L>(
+    items: &[StepItem<'_, L>],
+    prefix_tail: impl Fn(&L) -> Option<PrefixTail>,
+) -> Vec<Arc<BTreeMap<String, Vec<u8>>>> {
+    let mut inputs = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        // Attached only on the exact transition step whose start_pos matches the recorded
+        // hydration or COW checkpoint slot-rotation cursor (`prefix_tail` is `None` for cold
+        // leases and P/D handoff decode, and `start_pos` advances past it on steady-state steps).
+        let tail = if item.start_pos > 0 {
+            prefix_tail(item.lease).filter(|tail| tail.start_pos == item.start_pos)
+        } else {
+            None
+        };
+        if inputs.is_empty() && (tail.is_some() || !item.custom_inputs.is_empty()) {
+            inputs.extend(items.iter().map(|item| Arc::clone(item.custom_inputs)));
+        }
+        if let Some(tail) = tail {
+            tail.insert(&mut inputs[index]);
+        }
+    }
+    inputs
+}
 
 /// Optional CUDA Graph shape bucketing configuration for pure single-token autoregressive steps.
 ///
@@ -115,7 +181,14 @@ fn eval_buffer_bytes(
             err.to_string(),
         )
     })?;
-    Ok(bytes as usize)
+    usize::try_from(bytes).map_err(|_| {
+        Diagnostic::verify(
+            format!("buffers.{}.shape", decl.name),
+            "byte size fitting in usize",
+            bytes.to_string(),
+            "active buffer byte size exceeds usize",
+        )
+    })
 }
 
 fn step_programs_writing_buf(graph: &StepGraphIr, buf_id: makos_step::BufId) -> BTreeSet<String> {
@@ -475,15 +548,19 @@ impl<'a> GpuModelRunner<'a> {
             eager_mode,
             batch_invariant,
             bundle.device_ordinal,
+            0,
+            0,
         )
     }
 
-    fn load_inner(
+    pub(crate) fn load_inner(
         bundle: &'a ModelRuntimeBundle,
         verified_override: Option<VerifiedStepGraph>,
         eager_mode: bool,
         batch_invariant: bool,
         device_ordinal: i32,
+        bucket_count: usize,
+        pad_tokens: usize,
     ) -> Result<Self, Diagnostic> {
         let verified = match verified_override {
             Some(v) => v,
@@ -555,20 +632,11 @@ impl<'a> GpuModelRunner<'a> {
             state_specs_from_graph(verified.graph()),
             caps.max_context_tokens,
         )?;
-        let (pool, _) = state_layout.build_pool(
-            bundle.kv_pool_pages,
-            bundle.per_seq_slots,
-            &bundle.layout_tag,
-            "default",
-        )?;
-
-        let ctx = CudaContext::new(device_ordinal)?;
-        let store = SafetensorsDir::open(&bundle.weights_path)?;
-        let engine = Engine::load(
-            ctx,
+        let (engine, pages) = crate::gpu_memory::load_runtime_engine(
+            device_ordinal,
             verified,
-            &StatePoolCapacity::new(bundle.kv_pool_pages, bundle.per_seq_slots),
-            &store,
+            StatePoolCapacity::new(bundle.kv_pool_pages, bundle.per_seq_slots),
+            &bundle.weights_path,
             EngineConfig {
                 artifact_roots: bundle.artifact_roots.clone(),
                 ranks: RankAssignment::single_gpu(),
@@ -578,7 +646,11 @@ impl<'a> GpuModelRunner<'a> {
                 weight_bindings,
                 ..EngineConfig::default()
             },
+            bucket_count,
+            state_layout.min_pool_pages(pad_tokens),
         )?;
+        let (pool, _) =
+            state_layout.build_pool(pages, bundle.per_seq_slots, &bundle.layout_tag, "default")?;
 
         let hot = HotPathCache::build(&engine, &serving, &logits_buf_name)?;
 
@@ -794,6 +866,16 @@ impl<'a> GpuModelRunner<'a> {
         prompt: &[u32],
         start_pos: usize,
     ) -> Result<Vec<f32>, Diagnostic> {
+        self.ingest_prompt_chunks_with_tail(lease, prompt, start_pos, None)
+    }
+
+    pub(crate) fn ingest_prompt_chunks_with_tail(
+        &mut self,
+        lease: &mut Lease,
+        prompt: &[u32],
+        start_pos: usize,
+        mut prefix_tail: Option<PrefixTail>,
+    ) -> Result<Vec<f32>, Diagnostic> {
         if start_pos >= prompt.len() {
             return Err(Diagnostic::caller_api(
                 "ingest_prompt_chunks",
@@ -807,7 +889,12 @@ impl<'a> GpuModelRunner<'a> {
         let mut last_logits = Vec::new();
         while cursor < prompt.len() {
             let end = (cursor + max_chunk).min(prompt.len());
-            let batch = self.build_single_prompt_batch(lease, &prompt[cursor..end], cursor);
+            let mut batch = self.build_single_prompt_batch(lease, &prompt[cursor..end], cursor);
+            if let Some(tail) = prefix_tail.take() {
+                let mut inputs = Arc::default();
+                tail.insert(&mut inputs);
+                batch.seq_custom_inputs.push(inputs);
+            }
             let mut rows = self.exec_batch_logits(&batch)?;
             lease
                 .advance_filled_tokens(&prompt[cursor..end])
@@ -879,15 +966,13 @@ impl<'a> GpuModelRunner<'a> {
         leases: &[&Lease],
         chunks: &[(&[u32], usize)],
         media_spans: &[&[MediaSpan]],
-        custom_inputs: &[&Arc<BTreeMap<String, Vec<u8>>>],
+        custom_inputs: Vec<Arc<BTreeMap<String, Vec<u8>>>>,
     ) -> StepBatch {
         let mut batch = self.build_multi_prompt_batch(leases, chunks);
         if media_spans.iter().any(|spans| !spans.is_empty()) {
             batch.seq_media_spans = media_spans.iter().map(|spans| spans.to_vec()).collect();
         }
-        if custom_inputs.iter().any(|map| !map.is_empty()) {
-            batch.seq_custom_inputs = custom_inputs.iter().map(|map| Arc::clone(map)).collect();
-        }
+        batch.seq_custom_inputs = custom_inputs;
         batch
     }
 
@@ -938,6 +1023,14 @@ impl<'a> GpuModelRunner<'a> {
             Some(&h) => h,
             None => self.engine.program_handle(&dispatch.program_name)?,
         };
+
+        let (kv_pages, per_seq_slots) = crate::gpu_memory::live_state_pool_capacity(&self.engine);
+        crate::gpu_memory::inject_runtime_capacity_vars(
+            &mut self.hot.staged_inputs.vars,
+            &self.hot.var_handles,
+            kv_pages,
+            per_seq_slots,
+        );
 
         self.hot.staged_vars.clear();
         for (var_name, &val) in &self.hot.staged_inputs.vars {
@@ -2233,7 +2326,15 @@ pub fn load_gpu_model_runner_on_device<'a>(
     eager_mode: bool,
     device_ordinal: i32,
 ) -> Result<GpuModelRunner<'a>, Diagnostic> {
-    GpuModelRunner::load_inner(bundle, verified_override, eager_mode, false, device_ordinal)
+    GpuModelRunner::load_inner(
+        bundle,
+        verified_override,
+        eager_mode,
+        false,
+        device_ordinal,
+        0,
+        0,
+    )
 }
 
 /// Decodes little-endian `F32`, `BF16`, or `F16` bytes into a reusable `Vec<f32>`.
@@ -2465,6 +2566,60 @@ mod tests {
             Some(&SampledTokensLayout::PerSeq)
         );
         assert!(!writers.contains_key("ingest_only_logits"));
+    }
+
+    #[test]
+    fn step_custom_inputs_attach_prefix_tail_only_at_the_hydration_cursor() {
+        let empty = Arc::default();
+        let media = Arc::new(BTreeMap::from([("payload".to_owned(), vec![4])]));
+        let short = PrefixTail::from_prefix(&[0x1234_5678]);
+        let long = PrefixTail::from_prefix(&[1, 0x0102_0304, 0x0506_0708]);
+        let cold = PrefixTail::from_prefix(&[]);
+        let item = |lease, start_pos, generated_so_far, custom_inputs| StepItem {
+            id: makos_contract::RequestId(1),
+            lease,
+            chunk_tokens: &[8],
+            start_pos,
+            produces_output: true,
+            sampling: SamplingParams::greedy(),
+            generated_so_far,
+            draft_tokens: &[],
+            media_spans: &[],
+            custom_inputs,
+        };
+        let batch = [
+            item(&cold, 0, 0, &empty),
+            item(&short, 1, 0, &empty),
+            item(&long, 3, 0, &media),
+            item(&long, 4, 1, &empty),
+        ];
+        let inputs = step_custom_inputs(&batch, |lease| *lease);
+        assert_eq!(inputs.len(), batch.len());
+        assert!(inputs[0].is_empty());
+        assert_eq!(
+            inputs[1]["prefix_tail_tokens_u32"],
+            [255, 255, 255, 255, 0x78, 0x56, 0x34, 0x12]
+        );
+        assert_eq!(
+            inputs[2]["prefix_tail_tokens_u32"],
+            [4, 3, 2, 1, 8, 7, 6, 5]
+        );
+        assert_eq!(inputs[2]["payload"], [4]);
+        assert_eq!(media.len(), 1);
+        assert!(inputs[3].is_empty());
+        let continued = [item(&long, 4, 0, &empty), item(&cold, 2, 0, &empty)];
+        assert!(step_custom_inputs(&continued, |lease| *lease).is_empty());
+        // Post-checkpoint COW slot rotation at start_pos == 3 attaches on that transition step,
+        // while subsequent steady-state decode (start_pos == 4) and P/D handoff (`cold` = None)
+        // stay empty to preserve decode CUDA Graph capture.
+        let rotated = [item(&long, 3, 1, &empty)];
+        let rotated_inputs = step_custom_inputs(&rotated, |lease| *lease);
+        assert_eq!(
+            rotated_inputs[0]["prefix_tail_tokens_u32"],
+            [4, 3, 2, 1, 8, 7, 6, 5]
+        );
+        let steady_decode = [item(&long, 4, 2, &empty), item(&cold, 3, 1, &empty)];
+        assert!(step_custom_inputs(&steady_decode, |lease| *lease).is_empty());
     }
 
     #[test]

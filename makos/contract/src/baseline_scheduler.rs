@@ -171,6 +171,8 @@ enum SeqPhase {
     },
 }
 
+const IGNORE_EOS_CUSTOM_KEY: &str = "makos_ignore_eos";
+
 struct ActiveSeq<L> {
     req: QueuedRequest,
     lease: L,
@@ -178,6 +180,7 @@ struct ActiveSeq<L> {
     generated: usize,
     filled_len: usize,
     cache_eligible: bool,
+    ignore_eos: bool,
     per_seq_snapshot_targets: BTreeSet<usize>,
 }
 
@@ -651,10 +654,21 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
                             .entry(entry.req.tenant_id.0.clone())
                             .or_insert(0) += 1;
                     }
+                    let mut req = entry.req;
+                    let ignore_eos = req.custom_inputs.contains_key(IGNORE_EOS_CUSTOM_KEY);
+                    if ignore_eos {
+                        if req.custom_inputs.len() == 1 {
+                            req.custom_inputs = Arc::default();
+                        } else {
+                            let mut stripped = (*req.custom_inputs).clone();
+                            stripped.remove(IGNORE_EOS_CUSTOM_KEY);
+                            req.custom_inputs = Arc::new(stripped);
+                        }
+                    }
                     self.active.insert(
                         req_id,
                         ActiveSeq {
-                            req: entry.req,
+                            req,
                             lease,
                             phase: SeqPhase::Ingesting {
                                 cursor: hydrated_tokens,
@@ -662,6 +676,7 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
                             generated: 0,
                             filled_len: hydrated_tokens,
                             cache_eligible,
+                            ignore_eos,
                             per_seq_snapshot_targets,
                         },
                     );
@@ -1099,7 +1114,7 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
                 ledger.emit_token(p.id, tok_out)?;
                 seq.generated = seq.generated.saturating_add(1);
                 last_emitted_id = tok_out.token_id;
-                if self.info.eos_token_ids.contains(&tok_out.token_id) {
+                if !seq.ignore_eos && self.info.eos_token_ids.contains(&tok_out.token_id) {
                     finish_reason = Some(FinishReason::Stop);
                     break;
                 }
