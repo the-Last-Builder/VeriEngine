@@ -592,6 +592,20 @@ pub(crate) fn resolve_cli_topology(
         groups.to_vec()
     };
     let topo = DistributedTopology::from_group_specs(devices.to_vec(), &effective_specs)?;
+    let topo = match std::env::var("MAKOS_STEP_TIMEOUT_MS") {
+        Ok(raw) => {
+            let ms = raw.trim().parse::<u64>().map_err(|_| {
+                Diagnostic::caller_api(
+                    "MAKOS_STEP_TIMEOUT_MS",
+                    "positive integer milliseconds",
+                    raw.clone(),
+                    "invalid distributed step timeout override",
+                )
+            })?;
+            topo.with_step_timeout(std::time::Duration::from_millis(ms))?
+        }
+        Err(_) => topo,
+    };
     Ok(Some(topo))
 }
 

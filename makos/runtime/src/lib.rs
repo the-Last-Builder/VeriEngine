@@ -284,7 +284,10 @@ pub fn resolve_topology_for_bundle(
                 "--group requires multi-GPU --devices selection",
             ));
         }
-        return Ok(bundle.topology.clone());
+        return Ok(match bundle.topology.clone() {
+            Some(topo) => Some(apply_step_timeout_override(topo)?),
+            None => None,
+        });
     }
     let world = devices.len();
     let effective_specs: Vec<String> = if groups.is_empty() {
@@ -322,7 +325,26 @@ pub fn resolve_topology_for_bundle(
         groups.to_vec()
     };
     let topo = DistributedTopology::from_group_specs(devices.to_vec(), &effective_specs)?;
-    Ok(Some(topo))
+    Ok(Some(apply_step_timeout_override(topo)?))
+}
+
+/// Applies the optional `MAKOS_STEP_TIMEOUT_MS` whole-group per-step watchdog override to a
+/// resolved cluster topology.
+fn apply_step_timeout_override(
+    topo: DistributedTopology,
+) -> Result<DistributedTopology, Diagnostic> {
+    let Ok(raw) = std::env::var("MAKOS_STEP_TIMEOUT_MS") else {
+        return Ok(topo);
+    };
+    let ms = raw.trim().parse::<u64>().map_err(|_| {
+        Diagnostic::caller_api(
+            "MAKOS_STEP_TIMEOUT_MS",
+            "positive integer milliseconds",
+            raw.clone(),
+            "invalid distributed step timeout override",
+        )
+    })?;
+    topo.with_step_timeout(std::time::Duration::from_millis(ms))
 }
 
 #[cfg(test)]
