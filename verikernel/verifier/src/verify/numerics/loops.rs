@@ -2329,7 +2329,7 @@ L_DONE:
         let module = parse_ptx(ptx).expect("parse dual_reg_loop PTX");
         let lowered = lower_entry_to_core(&module, &spec, &launch).expect("lower dual_reg_loop");
         let verified_smem = BTreeSet::new();
-        let ctx = TransferCtx::new(&lowered, &spec, &launch, &verified_smem);
+        let ctx = TransferCtx::new(&lowered, &spec, &launch, &verified_smem, None);
         let loop_nodes = lowered
             .cfg
             .loops

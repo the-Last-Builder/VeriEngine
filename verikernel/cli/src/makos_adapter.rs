@@ -17,6 +17,10 @@ use verikernel::spec::{
     SyncChannelKind, TensorMapInterleave, TensorMapOobFill, TensorMapSwizzle,
 };
 
+pub(crate) mod contract;
+pub(crate) mod graph;
+pub(crate) mod partition;
+
 /// Verified inputs needed to emit a content-addressed `makos_opt::OpCandidate`.
 #[derive(Clone, Debug)]
 pub struct CandidateBuildInput<'a> {
@@ -222,6 +226,22 @@ pub fn build_op_params(spec: &OpSpec, launch: &LaunchBinding) -> Result<Vec<OpPa
     compute_op_param_layout(spec, launch).map(|l| l.params)
 }
 
+fn dim_params(spec: &OpSpec) -> Result<BTreeMap<&str, ParamIdx>, String> {
+    let mut dims = BTreeMap::new();
+    for (idx, param) in spec.params.iter().enumerate() {
+        if let ParamSpec::Scalar {
+            binds_dim: Some(name),
+            ..
+        } = param
+        {
+            let index =
+                u16::try_from(idx).map_err(|_| format!("parameter index {idx} overflows u16"))?;
+            dims.entry(name.as_str()).or_insert(ParamIdx(index));
+        }
+    }
+    Ok(dims)
+}
+
 /// Builds a self-contained `makos_opt::OpCandidate` from verified `(PTX, OpSpec, LaunchBinding)`
 /// and `.cubin` provenance.
 pub fn build_op_candidate(input: &CandidateBuildInput<'_>) -> Result<OpCandidate, String> {
@@ -244,36 +264,56 @@ pub fn build_op_candidate(input: &CandidateBuildInput<'_>) -> Result<OpCandidate
         return Err("repro_cmd must not be empty".into());
     }
 
-    let module = parse_ptx(input.ptx_src)
+    let module_decl = ModuleDecl {
+        name: input.module_name.to_owned(),
+        sha256: input.cubin_sha256.to_owned(),
+        source: input.cubin_source.to_owned(),
+        kind: ModuleKind::Cubin,
+        target_sm: input.target_sm.to_owned(),
+    };
+
+    let launch_spec = LaunchSpec {
+        when: None,
+        action: kernel_action(input.ptx_src, input.spec, input.launch)?,
+    };
+
+    Ok(OpCandidate {
+        op: input.op_name.to_owned(),
+        patch: OpPatch {
+            provenance: PatchProvenance {
+                target_sm: input.target_sm.to_owned(),
+                repro_cmd: input.repro_cmd.to_owned(),
+            },
+            modules: vec![module_decl],
+            locals: Vec::new(),
+            launches: vec![launch_spec],
+        },
+    })
+}
+
+/// Use the same PTX argument order and launch geometry when emitting a candidate
+/// and when independently checking a final graph.
+pub(crate) fn kernel_action(
+    ptx_src: &str,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+) -> Result<LaunchAction, String> {
+    let module = parse_ptx(ptx_src)
         .map_err(|errs| format!("failed to parse PTX for OpCandidate ABI binding: {errs:?}"))?;
     let entry = module
         .entries
         .iter()
-        .find(|e| e.name == input.launch.entry)
-        .ok_or_else(|| format!("PTX module missing declared entry `{}`", input.launch.entry))?;
-    let layout = compute_op_param_layout(input.spec, input.launch)?;
-    let resolved_params = resolve_entry_params(entry, input.spec, input.launch)
+        .find(|e| e.name == launch.entry)
+        .ok_or_else(|| format!("PTX module missing declared entry `{}`", launch.entry))?;
+    let layout = compute_op_param_layout(spec, launch)?;
+    let resolved_params = resolve_entry_params(entry, spec, launch)
         .map_err(|e| format!("ABI parameter resolution failed: {}", e.message))?;
 
-    // Map symbolic dimension names bound to scalar `OpSpec.params` -> `ParamIdx(spec_idx)`.
-    let mut dim_to_param: BTreeMap<&str, ParamIdx> = BTreeMap::new();
-    for (spec_idx, param) in input.spec.params.iter().enumerate() {
-        let p_idx = u16::try_from(spec_idx)
-            .map(ParamIdx)
-            .map_err(|_| format!("parameter index {spec_idx} overflows u16"))?;
-        if let ParamSpec::Scalar {
-            binds_dim: Some(dim_name),
-            ..
-        } = param
-        {
-            dim_to_param.entry(dim_name.as_str()).or_insert(p_idx);
-        }
-    }
-
+    let dim_to_param = dim_params(spec)?;
     let grid = [
-        resolve_grid_dim_expr(&input.launch.grid[0], input.spec, &dim_to_param)?,
-        resolve_grid_dim_expr(&input.launch.grid[1], input.spec, &dim_to_param)?,
-        resolve_grid_dim_expr(&input.launch.grid[2], input.spec, &dim_to_param)?,
+        resolve_grid_dim_expr(&launch.grid[0], spec, &dim_to_param)?,
+        resolve_grid_dim_expr(&launch.grid[1], spec, &dim_to_param)?,
+        resolve_grid_dim_expr(&launch.grid[2], spec, &dim_to_param)?,
     ];
 
     // Emit `KernelArg`s in exact positional `entry.params` (.cubin ABI) order, referencing
@@ -295,7 +335,7 @@ pub fn build_op_candidate(input: &CandidateBuildInput<'_>) -> Result<OpCandidate
                 let p_idx = u16::try_from(*spec_idx)
                     .map(ParamIdx)
                     .map_err(|_| format!("parameter index {spec_idx} overflows u16"))?;
-                match &input.spec.params[*spec_idx] {
+                match &spec.params[*spec_idx] {
                     ParamSpec::Buffer { .. } => {
                         args.push(KernelArg::param(p_idx));
                     }
@@ -321,13 +361,7 @@ pub fn build_op_candidate(input: &CandidateBuildInput<'_>) -> Result<OpCandidate
                 }
             }
             ResolvedParamTarget::TensorMap { spec_idx, map_name } => {
-                let decl = build_tensor_map_decl(
-                    *spec_idx,
-                    map_name,
-                    input.spec,
-                    input.launch,
-                    &dim_to_param,
-                )?;
+                let decl = build_tensor_map_decl(*spec_idx, map_name, spec, launch, &dim_to_param)?;
                 args.push(KernelArg::TensorMap(decl));
             }
             ResolvedParamTarget::MultiGpuRank => {
@@ -365,41 +399,17 @@ pub fn build_op_candidate(input: &CandidateBuildInput<'_>) -> Result<OpCandidate
         }
     }
 
-    let cluster = (input.launch.cluster_ctas > 1).then_some([input.launch.cluster_ctas, 1, 1]);
+    let cluster = (launch.cluster_ctas > 1).then_some([launch.cluster_ctas, 1, 1]);
 
-    let module_decl = ModuleDecl {
-        name: input.module_name.to_owned(),
-        sha256: input.cubin_sha256.to_owned(),
-        source: input.cubin_source.to_owned(),
-        kind: ModuleKind::Cubin,
-        target_sm: input.target_sm.to_owned(),
-    };
-
-    let launch_spec = LaunchSpec {
-        when: None,
-        action: LaunchAction::Kernel {
-            module: ModuleId(0),
-            entry: input.launch.entry.clone(),
-            grid,
-            block: input.launch.block,
-            shared_mem: DimExpr::Const(u64::from(input.launch.dynamic_smem_bytes)),
-            cluster,
-            pdl: input.launch.pdl,
-            args,
-        },
-    };
-
-    Ok(OpCandidate {
-        op: input.op_name.to_owned(),
-        patch: OpPatch {
-            provenance: PatchProvenance {
-                target_sm: input.target_sm.to_owned(),
-                repro_cmd: input.repro_cmd.to_owned(),
-            },
-            modules: vec![module_decl],
-            locals: Vec::new(),
-            launches: vec![launch_spec],
-        },
+    Ok(LaunchAction::Kernel {
+        module: ModuleId(0),
+        entry: launch.entry.clone(),
+        grid,
+        block: launch.block,
+        shared_mem: DimExpr::Const(u64::from(launch.dynamic_smem_bytes)),
+        cluster,
+        pdl: launch.pdl,
+        args,
     })
 }
 

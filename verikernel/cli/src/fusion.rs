@@ -14,19 +14,20 @@
 //!   fused `OpSpec` and every component `OpSpec`, verified at `verikernel compile --fusion-plan`
 //!   before emitting a ready-to-apply `makos_opt::FusePatternSpec` / `OptRecipe`.
 
+use crate::makos_adapter::contract::{check_call_dim, validate_op_spec_matches_op_decl};
 use crate::makos_adapter::{build_op_params, map_buffer_access_to_makos, map_spec_dtype_to_makos};
 use makos_opt::{FusePatternSpec, GraphPass, OpCandidate, OptRecipe, PatternArgBinding};
 use makos_step::{
-    Access, BufId, BufferKind, CallArg, CallDecl, DimExpr, LaunchAction, OpDecl, OpParam,
-    ParamKind, ProgramKind, ScalarConst, ScheduleAnalysis, StateId, StepGraph, StepGraphIr,
-    VarDecl, graph_ir, sha256_hex, verify as verify_step_graph,
+    Access, BufId, BufferKind, CallArg, CallDecl, DimExpr, OpParam, ParamKind, ProgramKind,
+    ScalarConst, ScheduleAnalysis, StateId, StepGraph, StepGraphIr, graph_ir, sha256_hex,
+    verify as verify_step_graph,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use verikernel::spec::{
-    CastElisionPolicy, ErrorTolerance, FusionStage, LaunchBinding, OpSpec, ParamSpec, SpecDType,
+    CastElisionPolicy, ErrorTolerance, FusionStage, LaunchBinding, OpSpec, ParamSpec,
     SpecFusionRequest, SpecFusionResult, StageDimRef, fuse_op_specs,
 };
 
@@ -250,152 +251,6 @@ pub fn load_specs_for_ops(
 // StepGraph ABI, Dim Bounds, and Liveness Helpers
 // ============================================================================
 
-fn eval_dim_expr_bounds(expr: &DimExpr, vars: &[VarDecl]) -> Result<(u64, u64), String> {
-    match expr {
-        DimExpr::Const(v) => Ok((*v, *v)),
-        DimExpr::Var(id) => {
-            let v = vars
-                .get(id.index())
-                .ok_or_else(|| format!("unknown VarId `{id}` in StepGraph"))?;
-            Ok((v.min, v.max))
-        }
-        DimExpr::Param(p) => Err(format!(
-            "unexpected op-scoped DimExpr::Param({p}) in call-site argument"
-        )),
-        DimExpr::Rank(g) => Err(format!(
-            "multi-GPU DimExpr::Rank({g}) is not yet supported in single-GPU spec fusion"
-        )),
-        DimExpr::Add(a, b) => {
-            let (al, ah) = eval_dim_expr_bounds(a, vars)?;
-            let (bl, bh) = eval_dim_expr_bounds(b, vars)?;
-            let lo = al
-                .checked_add(bl)
-                .ok_or_else(|| "overflow computing min dim bound for Add".to_owned())?;
-            let hi = ah
-                .checked_add(bh)
-                .ok_or_else(|| "overflow computing max dim bound for Add".to_owned())?;
-            Ok((lo, hi))
-        }
-        DimExpr::Mul(a, b) => {
-            let (al, ah) = eval_dim_expr_bounds(a, vars)?;
-            let (bl, bh) = eval_dim_expr_bounds(b, vars)?;
-            let lo = al
-                .checked_mul(bl)
-                .ok_or_else(|| "overflow computing min dim bound for Mul".to_owned())?;
-            let hi = ah
-                .checked_mul(bh)
-                .ok_or_else(|| "overflow computing max dim bound for Mul".to_owned())?;
-            Ok((lo, hi))
-        }
-        DimExpr::CeilDiv(inner, d) => {
-            if *d == 0 {
-                return Err("zero divisor in DimExpr::CeilDiv".to_owned());
-            }
-            let (lo, hi) = eval_dim_expr_bounds(inner, vars)?;
-            Ok((lo.div_ceil(*d), hi.div_ceil(*d)))
-        }
-        DimExpr::Clamp { expr, start, len } => {
-            let (lo, hi) = eval_dim_expr_bounds(expr, vars)?;
-            let clamp_val = |v: u64| v.saturating_sub(*start).min(*len);
-            Ok((clamp_val(lo), clamp_val(hi)))
-        }
-    }
-}
-
-fn validate_op_spec_matches_op_decl(
-    op_name: &str,
-    op_decl: &OpDecl,
-    spec: &OpSpec,
-) -> Result<(), String> {
-    spec.validate()
-        .map_err(|e| format!("component OpSpec for `{op_name}` failed validation: {e}"))?;
-
-    for (l_idx, launch) in op_decl.launches.iter().enumerate() {
-        if matches!(
-            launch.action,
-            LaunchAction::Collective { .. } | LaunchAction::Send { .. } | LaunchAction::Recv { .. }
-        ) {
-            return Err(format!(
-                "op `{op_name}` launch[{l_idx}] is a multi-GPU collective/P2P action, which is outside single-GPU spec fusion scope"
-            ));
-        }
-    }
-
-    if spec.params.len() != op_decl.params.len() {
-        return Err(format!(
-            "op `{op_name}` parameter count mismatch: OpSpec has {}, StepGraph OpDecl has {}",
-            spec.params.len(),
-            op_decl.params.len()
-        ));
-    }
-
-    for (idx, (sp, op_p)) in spec.params.iter().zip(op_decl.params.iter()).enumerate() {
-        if sp.name() != op_p.name {
-            return Err(format!(
-                "op `{op_name}` param[{idx}] name mismatch: OpSpec `{}` vs StepGraph `{}`",
-                sp.name(),
-                op_p.name
-            ));
-        }
-        match sp {
-            ParamSpec::Buffer { dtype, access, .. } => {
-                let expected_acc = map_buffer_access_to_makos(*access);
-                if op_p.access != expected_acc {
-                    return Err(format!(
-                        "op `{op_name}` buffer param `{}` access mismatch: OpSpec `{expected_acc:?}` vs StepGraph `{:?}`",
-                        op_p.name, op_p.access
-                    ));
-                }
-                let expected_dt = map_spec_dtype_to_makos(*dtype);
-                match op_p.kind {
-                    ParamKind::Buffer { dtype: m_dt } if m_dt == expected_dt => {}
-                    ParamKind::State => {}
-                    other => {
-                        return Err(format!(
-                            "op `{op_name}` buffer param `{}` kind/dtype mismatch: OpSpec expects Buffer({expected_dt:?}) or State, StepGraph has `{other:?}`",
-                            op_p.name
-                        ));
-                    }
-                }
-            }
-            ParamSpec::Scalar {
-                dtype,
-                binds_dim: Some(_),
-                ..
-            } => {
-                if !matches!(dtype, SpecDType::U32 | SpecDType::I32 | SpecDType::U64) {
-                    return Err(format!(
-                        "op `{op_name}` dim scalar `{}` has non-integer dtype `{dtype:?}`",
-                        op_p.name
-                    ));
-                }
-                if op_p.kind != ParamKind::Dim || op_p.access != Access::In {
-                    return Err(format!(
-                        "op `{op_name}` dim scalar `{}` mismatch: StepGraph has ({:?}, {:?}), expected (Dim, In)",
-                        op_p.name, op_p.kind, op_p.access
-                    ));
-                }
-            }
-            ParamSpec::Scalar {
-                dtype,
-                binds_dim: None,
-                ..
-            } => {
-                let expected_dt = map_spec_dtype_to_makos(*dtype);
-                if op_p.kind != (ParamKind::Const { dtype: expected_dt })
-                    || op_p.access != Access::In
-                {
-                    return Err(format!(
-                        "op `{op_name}` const scalar `{}` mismatch: StepGraph has ({:?}, {:?}), expected (Const({expected_dt:?}), In)",
-                        op_p.name, op_p.kind, op_p.access
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Deterministic structural canonical key for a [`DimExpr`] (since `DimExpr` does not derive `Ord`).
 fn dim_expr_key(expr: &DimExpr) -> String {
     match expr {
@@ -608,46 +463,12 @@ fn analyze_occurrence(
                     } = sp
                         && let Some(bound) = spec.dims.get(dim_name)
                     {
-                        let (lo, hi) = eval_dim_expr_bounds(expr, &ir.vars).map_err(|e| {
+                        check_call_dim(expr, &ir.vars, dim_name, bound).map_err(|e| {
                             format!(
                                 "occurrence[{occ_idx}] step {step_offset} param `{}`: {e}",
                                 op_p.name
                             )
                         })?;
-                        if let Some(eq) = bound.eq
-                            && (lo != eq || hi != eq)
-                        {
-                            return Err(format!(
-                                "occurrence[{occ_idx}] step {step_offset} param `{}` dim range [{lo}, {hi}] violates OpSpec dim `{dim_name}` eq={eq}",
-                                op_p.name
-                            ));
-                        }
-                        if let Some(min_req) = bound.min
-                            && lo < min_req
-                        {
-                            return Err(format!(
-                                "occurrence[{occ_idx}] step {step_offset} param `{}` min dim {lo} < OpSpec dim `{dim_name}` min={min_req}",
-                                op_p.name
-                            ));
-                        }
-                        if let Some(max_req) = bound.max
-                            && hi > max_req
-                        {
-                            return Err(format!(
-                                "occurrence[{occ_idx}] step {step_offset} param `{}` max dim {hi} > OpSpec dim `{dim_name}` max={max_req}",
-                                op_p.name
-                            ));
-                        }
-                        if let Some(mult) = bound.multiple_of
-                            && mult > 0
-                            && lo == hi
-                            && lo % mult != 0
-                        {
-                            return Err(format!(
-                                "occurrence[{occ_idx}] step {step_offset} param `{}` constant dim {lo} is not divisible by OpSpec dim `{dim_name}` multiple_of={mult}",
-                                op_p.name
-                            ));
-                        }
                     }
                     SpanKey::Dim(dim_expr_key(expr))
                 }

@@ -42,6 +42,15 @@ fn reg_float_est(st: &BlockState, reg: &str, fmt: FloatFormat) -> Option<FloatIn
     st.regs.get(reg).and_then(|rv| rv.as_float_interval(fmt))
 }
 
+pub(super) fn cvt_types(inst: &PtxInst) -> Option<(&str, &str)> {
+    let mut dtypes = inst
+        .modifiers
+        .iter()
+        .map(String::as_str)
+        .filter(|m| ptx_ty_to_float_format(m).is_some() || int_width_bounds(m).is_some());
+    Some((dtypes.next()?, dtypes.next()?))
+}
+
 pub(super) fn transfer_cvt(
     inst: &PtxInst,
     st: &BlockState,
@@ -50,42 +59,7 @@ pub(super) fn transfer_cvt(
     new_exp_tag: &mut Option<ExpRangeTag>,
 ) -> RegVal {
     let basis = ctx.spec_basis.as_ref();
-    let dtypes: Vec<&str> = inst
-        .modifiers
-        .iter()
-        .map(String::as_str)
-        .filter(|m| {
-            matches!(
-                *m,
-                "f16"
-                    | "f16x2"
-                    | "bf16"
-                    | "bf16x2"
-                    | "f32"
-                    | "f64"
-                    | "u8"
-                    | "u16"
-                    | "u32"
-                    | "u64"
-                    | "s8"
-                    | "s16"
-                    | "s32"
-                    | "s64"
-                    | "e4m3"
-                    | "e4m3x2"
-                    | "e5m2"
-                    | "e5m2x2"
-                    | "e2m1"
-                    | "e2m1x2"
-                    | "ue4m3"
-                    | "ue8m0"
-                    | "ue8m0x2"
-            )
-        })
-        .collect();
-    let (Some(&dst_ty), Some(&src_ty), Some(src)) =
-        (dtypes.first(), dtypes.get(1), inst.operands.get(1))
-    else {
+    let (Some((dst_ty, src_ty)), Some(src)) = (cvt_types(inst), inst.operands.get(1)) else {
         return RegVal::Unknown;
     };
     let satfinite = inst.has_modifier("satfinite");
@@ -393,7 +367,7 @@ fn ptx_ty_to_float_format(ty: &str) -> Option<FloatFormat> {
     }
 }
 
-fn ptx_narrow_packed_dtype(ty: &str) -> Option<SpecDType> {
+pub(super) fn ptx_narrow_packed_dtype(ty: &str) -> Option<SpecDType> {
     match ty {
         "bf16" | "bf16x2" => Some(SpecDType::Bf16),
         "f16" | "f16x2" => Some(SpecDType::F16),

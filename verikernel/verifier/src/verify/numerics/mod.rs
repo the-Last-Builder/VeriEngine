@@ -12,6 +12,7 @@
 mod domain;
 mod error;
 mod exp_range;
+mod graph;
 mod loops;
 mod softmax;
 mod transfer;
@@ -20,6 +21,11 @@ use super::functional::VerifiedOutputEquiv;
 use super::{Domain, FailureDiagnostic};
 use domain::{BlockState, FloatInterval, SmemSummary, range_abs_max};
 use error::certify_error_tolerance;
+pub(super) use graph::StageBounds;
+pub(crate) use graph::verify_output_ranges;
+pub use graph::{
+    GraphNumerics, OutputBound, StateRange, check_graph_numerics, check_state_transition,
+};
 use loops::{eval_block_insts, extract_loop_trip_bounds, summarize_natural_loop};
 use transfer::{
     TransferCtx, eval_float_operand, eval_minmax_est, extract_global_store_value,
@@ -66,9 +72,11 @@ pub fn check_numerics(
         functional_ran,
         verified_outputs,
         None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_numerics_with_tile_max(
     lowered: &LoweredKernel,
     spec: &OpSpec,
@@ -77,6 +85,7 @@ pub(super) fn check_numerics_with_tile_max(
     functional_ran: bool,
     verified_outputs: &BTreeMap<String, VerifiedOutputEquiv>,
     nonempty_tile_max: Option<u32>,
+    graph: Option<&mut StageBounds>,
 ) -> NumericsOutcome {
     let mut failures = Vec::new();
     let mut inconclusives = Vec::new();
@@ -88,7 +97,11 @@ pub(super) fn check_numerics_with_tile_max(
         };
     }
 
-    let mut ctx = TransferCtx::new(lowered, spec, launch, verified_smem_regions);
+    let (inputs, mut stores) = match graph {
+        Some(flow) => (flow.inputs.as_ref(), Some(&mut flow.stores)),
+        None => (None, None),
+    };
+    let mut ctx = TransferCtx::new(lowered, spec, launch, verified_smem_regions, inputs);
     ctx.nonempty_tile_max = nonempty_tile_max;
 
     // Identify blocks inside any canonical non-spin loop (for 16-bit accumulator checks) and
@@ -168,6 +181,15 @@ pub(super) fn check_numerics_with_tile_max(
             let src_line = lowered.origins.source_line(inst.site_id);
             let min_norm = min_pos_normal_for(inst);
             let ftz = inst.has_modifier("ftz");
+
+            transfer::check_half_formats(
+                inst,
+                &st,
+                &ctx,
+                src_line,
+                &mut failures,
+                &mut inconclusives,
+            );
 
             // 1. ExactBitwise mode forbids `.approx` instructions.
             if exact_bitwise && inst.modifiers.iter().any(|m| m == "approx") {
@@ -382,6 +404,7 @@ pub(super) fn check_numerics_with_tile_max(
                 &ctx,
                 functional_ran,
                 verified_outputs,
+                stores.as_deref_mut(),
                 &mut reported_req_func,
                 &mut failures,
                 &mut inconclusives,
@@ -719,6 +742,7 @@ fn check_output_store(
     ctx: &TransferCtx<'_>,
     functional_ran: bool,
     verified_outputs: &BTreeMap<String, VerifiedOutputEquiv>,
+    stores: Option<&mut graph::Stores>,
     reported_req_func: &mut BTreeSet<String>,
     failures: &mut Vec<FailureDiagnostic>,
     inconclusives: &mut Vec<FailureDiagnostic>,
@@ -743,6 +767,13 @@ fn check_output_store(
         if inexact_cf {
             stored.err = None;
         }
+        if let Some(stores) = stores {
+            stores.record(
+                &site.buf_name,
+                &stored,
+                verified_outputs.get(&site.buf_name),
+            );
+        }
         if ctx.spec.numerics.require_finite {
             verify_stored_value(
                 &site.buf_name,
@@ -754,7 +785,11 @@ fn check_output_store(
                 failures,
             );
         }
-        if let Some(tol) = ctx.spec.effective_tolerance(&site.buf_name) {
+        // A replayed input carries upstream error relative to the model.
+        // Local tolerances apply only to the independent kernel proof.
+        if ctx.inputs.is_none()
+            && let Some(tol) = ctx.spec.effective_tolerance(&site.buf_name)
+        {
             verify_stored_tolerance(
                 &site.buf_name,
                 &stored,
@@ -771,6 +806,22 @@ fn check_output_store(
             );
         }
         return;
+    }
+
+    // A partial set of stores cannot certify a graph output.
+    if let Some(stores) = stores
+        && (lowered
+            .sites
+            .atomic_sites
+            .get(&inst.site_id)
+            .is_some_and(|s| s.is_global)
+            || lowered
+                .sites
+                .tma_sites
+                .get(&inst.site_id)
+                .is_some_and(|s| s.is_store))
+    {
+        stores.unsupported = true;
     }
 
     // (b) `atom.global` / `red.global`
@@ -1319,6 +1370,22 @@ fn verify_stored_value(
     });
 }
 
+fn output_envelope(
+    stored: &FloatInterval,
+    mode: NumericsMode,
+    root_cast: Option<SpecDType>,
+) -> Option<error::ErrorEnvelope> {
+    let env = stored.is_strictly_finite().then_some(stored.err)??;
+    if mode == NumericsMode::ExactAlgebraic
+        && let Some(dt) = root_cast
+    {
+        let (u, eta) = FloatFormat::from_spec_dtype(dt)?.round_error_rn();
+        env.against_rounded_spec(u, eta)
+    } else {
+        Some(env)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_stored_tolerance(
     buf_name: &str,
@@ -1378,15 +1445,11 @@ fn verify_stored_tolerance(
         return;
     }
 
-    let mut eff_env = stored.is_strictly_finite().then_some(stored.err).flatten();
-    if spec.numerics.mode == NumericsMode::ExactAlgebraic
-        && let Some(cast_dt) = verified_equiv.and_then(|v| v.root_cast_dtype)
-        && let Some(cast_fmt) = FloatFormat::from_spec_dtype(cast_dt)
-    {
-        let (u_cast, eta_cast) = cast_fmt.round_error_rn();
-        eff_env = eff_env.and_then(|e| e.against_rounded_spec(u_cast, eta_cast));
-    }
-
+    let eff_env = output_envelope(
+        stored,
+        spec.numerics.mode,
+        verified_equiv.and_then(|v| v.root_cast_dtype),
+    );
     let mag_non_inflated = verified_equiv.is_some_and(|v| v.magnitude_non_inflated);
     let allow_magnitude = tol.scale == ToleranceScale::Magnitude
         && (spec.numerics.mode == NumericsMode::ExactBitwise || mag_non_inflated);

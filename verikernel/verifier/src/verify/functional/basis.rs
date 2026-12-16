@@ -90,6 +90,7 @@ struct BasisEntry {
 
 pub(crate) struct SpecBasis {
     entries: Vec<BasisEntry>,
+    pub(super) preserve_rounding: bool,
 }
 
 impl SpecBasis {
@@ -276,7 +277,10 @@ impl SpecBasis {
             }
         }
 
-        let mut basis = Self { entries };
+        let mut basis = Self {
+            entries,
+            preserve_rounding: spec.has_explicit_rounding(),
+        };
         // Widen each entry's ideal enclosure to also cover any explicit `spec.math` `f64` constant
         // that snaps to the same replacement, closing potential `f64`-vs-basis collision gaps.
         for v in spec_f64_consts {

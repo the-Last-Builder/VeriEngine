@@ -23,9 +23,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use verikernel::smt::SolverMode;
 use verikernel::spec::CastElisionPolicy;
+use verikernel::verify::VerifyConfig;
 use verikernel_cli::runner::{
-    CompileArgs, FuseSpecArgs, FuseSpecMode, VerifyArgs, format_cli_arg_error, parse_domains_csv,
-    run_compile, run_fuse_spec, run_verify,
+    CompileArgs, FuseSpecArgs, FuseSpecMode, GraphVerifyArgs, VerifyArgs, format_cli_arg_error,
+    parse_domains_csv, run_compile, run_fuse_spec, run_graph_verify, run_partition_compile,
+    run_verify,
 };
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -73,14 +75,29 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Formally verify a PTX kernel against its OpSpec and LaunchBinding.
+    /// Verify a PTX kernel or check a final StepGraph against an independent model OpSpec.
     Verify {
-        #[arg(long)]
-        ptx: PathBuf,
+        #[arg(long, required_unless_present = "graph")]
+        ptx: Option<PathBuf>,
         #[arg(long)]
         spec: PathBuf,
-        #[arg(long)]
-        launch: PathBuf,
+        #[arg(long, required_unless_present = "graph")]
+        launch: Option<PathBuf>,
+        /// Check the completed graph, its launch bindings and its assembled modules.
+        #[arg(long, conflicts_with_all = ["ptx", "launch"])]
+        graph: Option<PathBuf>,
+        /// Select one Step program. Optional when the graph has a single Step.
+        #[arg(long, requires = "graph")]
+        program: Option<String>,
+        /// JSON mapping module names to PTX, specification and launch files.
+        #[arg(long, requires = "graph")]
+        evidence: Option<PathBuf>,
+        /// Also replay one concrete JSON input with the PTX simulator and f64 reference.
+        #[arg(long, requires = "graph")]
+        sample: Option<PathBuf>,
+        /// Require state ranges and output budgets to hold across repeated Step calls.
+        #[arg(long, requires = "graph")]
+        inductive: bool,
         #[arg(long, value_enum, default_value_t = SolverArg::Dual)]
         solver: SolverArg,
         #[arg(long, default_value = "contract,memory,sync,functional,numerics")]
@@ -94,14 +111,21 @@ enum Command {
     /// .cubin for `launch.target_sm`, and optionally emit makos OpCandidate / FusePatternSpec /
     /// OptRecipe artifacts.
     Compile {
-        #[arg(long)]
-        ptx: PathBuf,
+        #[arg(long, required_unless_present = "partition")]
+        ptx: Option<PathBuf>,
         #[arg(long)]
         spec: PathBuf,
-        #[arg(long)]
-        launch: PathBuf,
-        #[arg(long)]
-        out_cubin: PathBuf,
+        #[arg(long, required_unless_present = "partition")]
+        launch: Option<PathBuf>,
+        #[arg(long, required_unless_present = "partition")]
+        out_cubin: Option<PathBuf>,
+        /// Compile a named cut of --spec using two PTX/launch pairs from a JSON request.
+        #[arg(long, requires = "out_dir", conflicts_with_all = ["ptx", "launch", "out_cubin",
+            "out_candidate", "fusion_plan", "out_fuse_pattern", "out_recipe", "op", "module_name"])]
+        partition: Option<PathBuf>,
+        /// New directory for the checked partition, cubins, certificates and candidate.json.
+        #[arg(long, requires = "partition")]
+        out_dir: Option<PathBuf>,
         #[arg(long)]
         out_candidate: Option<PathBuf>,
         #[arg(long)]
@@ -187,14 +211,34 @@ fn main() -> ExitCode {
             ptx,
             spec,
             launch,
+            graph,
+            program,
+            evidence,
+            sample,
+            inductive,
             solver,
             require,
             timeout_ms,
             json,
         } => {
             let solver_mode = SolverMode::from(solver);
-            match parse_domains_csv(&require) {
-                Ok(domains) => run_verify(&VerifyArgs {
+            match (parse_domains_csv(&require), graph, ptx, launch) {
+                (Ok(domains), Some(path), None, None)
+                    if solver_mode == SolverMode::Dual
+                        && domains == VerifyConfig::default().required_domains =>
+                {
+                    run_graph_verify(&GraphVerifyArgs {
+                        spec,
+                        graph: path,
+                        program,
+                        evidence,
+                        sample,
+                        inductive,
+                        timeout_ms,
+                        json,
+                    })
+                }
+                (Ok(domains), None, Some(ptx), Some(launch)) => run_verify(&VerifyArgs {
                     ptx_path: ptx,
                     spec_path: spec,
                     launch_path: launch,
@@ -203,7 +247,13 @@ fn main() -> ExitCode {
                     timeout_ms,
                     json,
                 }),
-                Err(msg) => format_cli_arg_error("verify", Some(solver_mode), msg, json),
+                (Err(msg), ..) => format_cli_arg_error("verify", Some(solver_mode), msg, json),
+                _ => format_cli_arg_error(
+                    "verify",
+                    Some(solver_mode),
+                    "graph verification requires both solvers and all five domains".into(),
+                    json,
+                ),
             }
         }
         Command::Compile {
@@ -211,6 +261,8 @@ fn main() -> ExitCode {
             spec,
             launch,
             out_cubin,
+            partition,
+            out_dir,
             out_candidate,
             fusion_plan,
             out_fuse_pattern,
@@ -219,20 +271,33 @@ fn main() -> ExitCode {
             module_name,
             timeout_ms,
             json,
-        } => run_compile(&CompileArgs {
-            ptx_path: ptx,
-            spec_path: spec,
-            launch_path: launch,
-            out_cubin,
-            out_candidate,
-            fusion_plan,
-            out_fuse_pattern,
-            out_recipe,
-            op_name: op,
-            module_name,
-            timeout_ms,
-            json,
-        }),
+        } => match (partition, out_dir, ptx, launch, out_cubin) {
+            (Some(request), Some(dir), None, None, None) => {
+                run_partition_compile(&spec, &request, &dir, timeout_ms, json)
+            }
+            (None, None, Some(ptx_path), Some(launch_path), Some(out_cubin)) => {
+                run_compile(&CompileArgs {
+                    ptx_path,
+                    spec_path: spec,
+                    launch_path,
+                    out_cubin,
+                    out_candidate,
+                    fusion_plan,
+                    out_fuse_pattern,
+                    out_recipe,
+                    op_name: op,
+                    module_name,
+                    timeout_ms,
+                    json,
+                })
+            }
+            _ => format_cli_arg_error(
+                "compile",
+                Some(SolverMode::Dual),
+                "provide --ptx, --launch and --out-cubin or --partition and --out-dir".into(),
+                json,
+            ),
+        },
         Command::FuseSpec {
             request,
             graph,

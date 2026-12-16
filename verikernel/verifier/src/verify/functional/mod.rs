@@ -7,7 +7,7 @@
 //!   predication, and `selp` into pure `TensorExpr`.
 //! - Lowers all 14 `OpSpec.math` primitives via `SpecLowerCtx` and discharges equivalence in
 //!   `NumericsMode::ExactBitwise` or `NumericsMode::ExactAlgebraic` (`Z3 ∧ CVC5`).
-//! - Verifies dense `Out` buffer coverage (1D/2D/N-D, multi-warp MMA, TMA ranks `1..=5`) via
+//! - Verifies dense `Out` and `InOut` coverage (1D/2D/N-D, multi-warp MMA, TMA ranks `1..=5`) via
 //!   quantifier-free constructive inverse witnesses (`QF_LIA` in `Z3 ∧ CVC5`).
 //! - Verifies active `Scatter` source updates and guards, including in-place identity branches.
 //! - Verifies scalar/warp-dot, GQA/paged, and multi-warp Tensor-Core MMA tiled FlashAttention
@@ -21,9 +21,11 @@ pub(crate) mod expr;
 mod lift;
 mod mma;
 mod rat_poly;
+pub(crate) use rat_poly::RatPoly;
 mod scatter;
 pub(crate) mod smt_equiv;
 pub(crate) mod spec_lower;
+mod state;
 mod topk;
 
 use super::{Domain, FailureDiagnostic, collect_core_accessed_buffers};
@@ -112,8 +114,34 @@ pub fn check_functional(
             }
             if matches!(access, BufferAccess::Out | BufferAccess::InOut) {
                 output_param_names.insert(name.clone());
-                if matches!(access, BufferAccess::Out) {
+                // In-place dense updates also have to cover every element.
+                // Scatter has its own coverage proof. Atomic reductions have
+                // separate update semantics and cannot certify dense stores.
+                if *access == BufferAccess::Out
+                    || !lowered
+                        .sites
+                        .atomic_sites
+                        .values()
+                        .any(|site| site.buf_name.as_deref() == Some(name))
+                {
                     dense_out_buffers.push(name.clone());
+                    if *access == BufferAccess::InOut
+                        && let Err(reason) = state::check_read_order(
+                            name,
+                            lowered,
+                            mode,
+                            timeout_ms,
+                            &mut extra_smt_checks,
+                        )
+                    {
+                        inconclusives.push(FailureDiagnostic {
+                            domain: Domain::Functional,
+                            code: "UnprovedStateUpdate".into(),
+                            line: 1,
+                            message: reason,
+                            witness: BTreeMap::new(),
+                        });
+                    }
                 }
                 if !written_names.contains(name.as_str()) {
                     failures.push(FailureDiagnostic {
@@ -173,6 +201,27 @@ pub fn check_functional(
             });
         }
     }
+
+    let updates = match state::explicit_updates(spec, lowered) {
+        Ok(expanded) => expanded,
+        Err(reason) => {
+            inconclusives.push(FailureDiagnostic {
+                domain: Domain::Functional,
+                code: "UnprovedStateUpdate".into(),
+                line: 1,
+                message: reason,
+                witness: BTreeMap::new(),
+            });
+            return FunctionalOutcome {
+                failures,
+                inconclusives,
+                extra_smt_checks,
+                verified_outputs,
+                nonempty_tile_max,
+            };
+        }
+    };
+    let spec = updates.as_ref();
 
     // 2. Lift PTX CFG dataflow over the shared `SiteLoweringTable`.
     let cfg = &lowered.cfg;
@@ -531,7 +580,7 @@ pub fn check_functional(
         }
     }
 
-    // 5. Quantifier-free constructive inverse output coverage (`QF_LIA` in `Z3 ∧ CVC5`) for dense `Out` buffers.
+    // 5. Constructive inverse output coverage for dense stores, including updates.
     let global_clean = failures.is_empty() && inconclusives.is_empty();
     for out_name in &dense_out_buffers {
         if ranked_outputs.contains(out_name)

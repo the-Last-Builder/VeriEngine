@@ -75,6 +75,10 @@ DONE:
 "#;
 
 fn verify(ptx: &str, threads: u32) -> VerifyReport {
+    verify_update(ptx, threads, SPEC)
+}
+
+fn verify_update(ptx: &str, threads: u32, spec: &str) -> VerifyReport {
     let mut launch = LaunchBinding::from_json_str(
         r#"{"entry":"update_rows","target_sm":"sm_120a","block":[32,1,1],"grid":["1","1","1"]}"#,
     )
@@ -82,7 +86,7 @@ fn verify(ptx: &str, threads: u32) -> VerifyReport {
     launch.block[0] = threads;
     verify_ptx(
         ptx,
-        &OpSpec::from_json_str(SPEC).unwrap(),
+        &OpSpec::from_json_str(spec).unwrap(),
         &launch,
         &VerifyConfig::all_domains(SolverMode::Dual),
     )
@@ -101,6 +105,51 @@ fn assert_failure(report: VerifyReport, code: &str) {
             .iter()
             .any(|d| d.code == code && d.message.contains("state")),
         "{report:#?}"
+    );
+}
+
+#[test]
+fn dense_in_place_updates_must_cover_the_full_state() {
+    let spec = r#"{
+        "op_name":"update_rows",
+        "params":[{"kind":"buffer","name":"state","dtype":"f32","shape":["64"],"access":"in_out"}],
+        "numerics":{"mode":"exact_algebraic","min_acc_dtype":"f32","require_finite":true},
+        "math":[{"op":"pointwise","func":"add","out":"state","inputs":["state","state"]}]
+    }"#;
+    let ptx = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry update_rows(.param .u64 state) {
+    .reg .b32 %r;
+    .reg .b64 %rd<2>;
+    .reg .f32 %f;
+    ld.param.u64 %rd0, [state];
+    mov.u32 %r, %tid.x;
+    mad.wide.u32 %rd1, %r, 4, %rd0;
+    ld.global.f32 %f, [%rd1];
+    add.f32 %f, %f, %f;
+    st.global.f32 [%rd1], %f;
+    ret;
+}
+"#;
+    let report = verify_update(ptx, 64, spec);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:#?}");
+    assert_failure(verify_update(ptx, 32, spec), "IncompleteOutputCoverage");
+    // Even a derived quotient with a known range inside the launch must
+    // not constrain out-of-launch witnesses.
+    let extra = ptx.replace(".reg .b32 %r;", ".reg .b32 %r, %q;").replace(
+        "mov.u32 %r, %tid.x;",
+        "mov.u32 %r, %tid.x;\n    div.u32 %q, %r, 8;",
+    );
+    assert_failure(verify_update(&extra, 32, spec), "IncompleteOutputCoverage");
+    let strided = ptx.replace(
+        "mov.u32 %r, %tid.x;",
+        "mov.u32 %r, %tid.x;\n    mul.lo.u32 %r, %r, 2;",
+    );
+    assert_failure(
+        verify_update(&strided, 32, spec),
+        "IncompleteOutputCoverage",
     );
 }
 

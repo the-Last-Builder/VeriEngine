@@ -95,7 +95,10 @@ pub(super) fn direct_loop_test(lowered: &LoweredKernel, header: usize) -> bool {
                 && matches!(lowered.sites.setp_preds.get(&test.site_id), Some(PredVal::Cmp(_))))
 }
 
-fn loop_bounds(lowered: &LoweredKernel, header: usize) -> Result<(u32, i64, IdxGuard), String> {
+pub(super) fn loop_bounds(
+    lowered: &LoweredKernel,
+    header: usize,
+) -> Result<(u32, i64, IdxGuard), String> {
     let vars = &lowered.var_table;
     let hdr = lowered
         .sites
@@ -392,11 +395,13 @@ fn queries(
                 .is_ok_and(|e| e.as_const() == Some(1))
         })
     {
-        let unique = ctx.spec.params.iter().any(|p| matches!(p,
-            ParamSpec::Buffer { name, elem_invariant: Some(inv), .. } if name == indices && match inv {
+        let unique = ctx
+            .spec
+            .effective_elem_invariant(indices)
+            .is_some_and(|inv| match inv {
                 BufferElemInvariant::Unique => true,
-                BufferElemInvariant::UniqueExcept { value } => Some(*value) == *null_index,
-            }));
+                BufferElemInvariant::UniqueExcept { value } => Some(value) == *null_index,
+            });
         if !unique {
             return Err(format!(
                 "cannot prove unique active Write indices in `{indices}`"

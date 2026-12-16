@@ -16,25 +16,8 @@ use verikernel::spec::{
 };
 use verikernel_cli::fusion::{FusionPlan, StepGraphFusionRequest, plan_step_graph_fusion};
 
-fn flagship_dir(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../corpus/flagship")
-        .join(name)
-}
-
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "verikernel-cli-fusion-{label}-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
-
-fn cli_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_verikernel")
-}
+mod common;
+use common::{cli_bin, flagship_dir, temp_dir};
 
 fn buf_param(name: &str, dtype: SpecDType, shape: &[&str], access: BufferAccess) -> ParamSpec {
     ParamSpec::Buffer {

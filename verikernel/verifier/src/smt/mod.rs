@@ -1030,6 +1030,11 @@ fn cmp_mentions_coord(cmp: &LinearCmp, vars: &VarTable) -> bool {
 /// inside `(assert (not (and launch_bounds covered)))`.
 pub(crate) fn emit_non_launch_preamble(vars: &VarTable) -> String {
     let mut out = String::new();
+    // Ranges inferred from a legal thread are invalid assumptions for an
+    // inverse witness. In particular, constraining tid / 8 to [0, 3] rules
+    // out the very witness tid = 32 needed to detect a short launch. Keep
+    // the Euclidean remainder range and the exact quotient equation.
+    let quotients: BTreeSet<_> = vars.div_mod_entries().iter().map(|e| e.2).collect();
     out.push_str("(set-logic QF_LIA)\n");
     for v in vars.all() {
         let _ = writeln!(out, "(declare-const v_{} Int)", v.id);
@@ -1041,10 +1046,11 @@ pub(crate) fn emit_non_launch_preamble(vars: &VarTable) -> String {
             }
             continue;
         }
-        if let Some(mn) = v.min_val {
+        let derived = quotients.contains(&v.id) || v.linear_def.is_some() || v.ite_def.is_some();
+        if !derived && let Some(mn) = v.min_val {
             let _ = writeln!(out, "(assert (>= v_{} {}))", v.id, fmt_int(mn));
         }
-        if let Some(mx) = v.max_val {
+        if !derived && let Some(mx) = v.max_val {
             let _ = writeln!(out, "(assert (<= v_{} {}))", v.id, fmt_int(mx));
         }
         if let Some(m) = v.multiple_of

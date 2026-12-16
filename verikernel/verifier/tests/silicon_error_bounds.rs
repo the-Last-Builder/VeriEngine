@@ -22,7 +22,8 @@ use verikernel::smt::SolverMode;
 use verikernel::spec::{
     BufferAccess, ConcreteInputs, DimBound, ErrorTolerance, EvalOutputWithMagnitude, LaunchBinding,
     NumericsMode, NumericsPolicy, OpSpec, ParamSpec, PointwiseOp, ReduceKind, ShapeDimExpr,
-    SpecDType, TensorNode, ToleranceScale, ValueRange, eval_op_spec_with_magnitude,
+    SpecDType, TensorNode, ToleranceScale, ValueRange, eval_op_spec_encoded,
+    eval_op_spec_with_magnitude,
 };
 use verikernel::verify::{DomainStatus, Verdict, VerifyConfig, verify_ptx};
 
@@ -2295,6 +2296,20 @@ fn build_canonical_suite() -> Vec<KernelCase> {
     // 14. online_softmax_swa_attn_bf16
     {
         let (ptx, mut spec, launch) = load_flagship_artifacts("online_softmax_swa_attn_bf16");
+        // The silicon run used the former JSON decoder's binary64 value
+        // for 1/sqrt(32). Keep the calibrated reference reproducible and
+        // check the current decimal interpretation independently below.
+        let [TensorNode::Attention { scale, .. }] = spec.math.as_mut_slice() else {
+            panic!("expected a single attention node in the calibrated specification");
+        };
+        let calibrated_scale = std::f64::consts::FRAC_1_SQRT_2 / 4.0;
+        assert_eq!(*scale, 0.176_776_695_296_636_87_f64);
+        assert_eq!(scale.next_up(), calibrated_scale);
+        assert_eq!(
+            (*scale as f32).to_bits(),
+            (calibrated_scale as f32).to_bits()
+        );
+        *scale = calibrated_scale;
         set_param_range(&mut spec, "q", -4.0, 4.0);
         set_param_range(&mut spec, "k", -4.0, 4.0);
         set_param_range(&mut spec, "v", -4.0, 4.0);
@@ -5291,6 +5306,25 @@ fn calibration_artifact_path() -> PathBuf {
 // ============================================================================
 // Entrypoint 1: Automatic CPU Pre-Flight Gate (Dual-SMT + 114 Adversarial Sims)
 // ============================================================================
+
+#[test]
+fn attention_decimal_scale_preserves_calibration_trial_encodings() {
+    let mut case = build_canonical_suite()
+        .into_iter()
+        .find(|case| case.case_id == "online_softmax_swa_attn_bf16")
+        .expect("calibrated attention case");
+    let historical = case.spec.clone();
+    case.spec.math = load_flagship_artifacts(case.case_id).1.math;
+    assert_dual_smt_all_domains_pass(&case);
+    for trial in 0..TRIALS_PER_KERNEL {
+        let fixture = synthesize_trial(&case, trial);
+        assert_eq!(
+            eval_op_spec_encoded(&case.spec, &fixture.concrete).unwrap(),
+            eval_op_spec_encoded(&historical, &fixture.concrete).unwrap(),
+            "attention BF16 reference changed for calibration trial {trial}"
+        );
+    }
+}
 
 #[test]
 fn sm120_certified_error_bounds_cpu_preflight() {

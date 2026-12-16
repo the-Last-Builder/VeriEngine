@@ -23,7 +23,9 @@ use crate::ptx::ast::{
     Operand, PtxInst, PtxModule, PtxStmt, PtxTarget, ptx_elem_bytes, ptx_type_bytes, ptx_vec_len,
 };
 use crate::ptx::cfg::build_and_validate_cfg;
-use crate::ptx::lower::{ResolvedParamTarget, SyncParamRole, resolve_entry_params};
+use crate::ptx::lower::{
+    ResolvedEntryParam, ResolvedParamTarget, SyncParamRole, resolve_entry_params,
+};
 use crate::ptx::normalize::{normalize_entry, normalize_entry_with_externs};
 use crate::spec::{
     LaunchBinding, OpSpec, ParamSpec, ShapeDimExpr, SymmetricBufferView, SyncChannelKind,
@@ -32,7 +34,7 @@ use crate::verify::ExternTransportContract;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::memory::{
-    SimConfig, SimError, SimErrorKind, SimOutput, SimTensorMap, build_sim_tensor_maps,
+    SimConfig, SimError, SimErrorKind, SimOutput, SimTensorMap, tensor_maps_for_params,
 };
 
 /// Immutable per-CTA execution context pairing operand evaluation with parameter/label tables.
@@ -360,7 +362,7 @@ pub fn simulate_grid_with_spec(
 }
 
 /// Executes a parsed `PtxModule`'s target entry with full `OpSpec` + `LaunchBinding` ABI/TMA
-/// resolution while recording a read-only execution trace (remapped back to `OpSpec` buffer names).
+/// resolution while recording a read-only execution trace keyed by `OpSpec` buffer names.
 pub fn simulate_grid_with_spec_traced(
     module: &PtxModule,
     spec: &OpSpec,
@@ -385,7 +387,6 @@ fn simulate_grid_with_spec_inner(
         kind: SimErrorKind::InvalidOperand,
         message: format!("PTX module does not contain `.entry {}`", launch.entry),
     })?;
-    let tensor_maps = build_sim_tensor_maps(raw_entry, spec, launch, dims)?;
     let resolved = resolve_entry_params(raw_entry, spec, launch).map_err(|e| SimError {
         line: e.line,
         kind: SimErrorKind::InvalidOperand,
@@ -398,59 +399,15 @@ fn simulate_grid_with_spec_inner(
             message: "multi-GPU LaunchBinding requires `simulate_multigpu_with_spec`".to_string(),
         });
     }
-    if launch.arg_map.is_empty() {
-        return simulate_grid_core(module, &launch.entry, cfg, &tensor_maps, enable_trace);
-    }
-    // Remap `OpSpec`-keyed buffers/scalars onto PTX entry parameter names for `arg_map` kernels.
-    let mut remapped = cfg.clone();
-    let mut ptx_to_spec_buf: BTreeMap<String, String> = BTreeMap::new();
-    for rp in &resolved {
-        match &rp.target {
-            ResolvedParamTarget::SpecParam { spec_idx } => {
-                let sname = spec.params[*spec_idx].name();
-                if sname != rp.ptx_name {
-                    if let Some(bytes) = cfg.buffers.get(sname) {
-                        remapped.buffers.insert(rp.ptx_name.clone(), bytes.clone());
-                        ptx_to_spec_buf.insert(rp.ptx_name.clone(), sname.to_string());
-                    } else if let Some(&sv) = cfg.scalars.get(sname) {
-                        remapped.scalars.insert(rp.ptx_name.clone(), sv);
-                    }
-                    if cfg.pdl_dependent_params.contains(sname) {
-                        remapped.pdl_dependent_params.insert(rp.ptx_name.clone());
-                    }
-                }
-            }
-            ResolvedParamTarget::ZeroConst { .. } => {
-                remapped.scalars.insert(rp.ptx_name.clone(), 0);
-            }
-            ResolvedParamTarget::TensorMap { .. } => {}
-            ResolvedParamTarget::MultiGpuRank
-            | ResolvedParamTarget::MultiGpuView { .. }
-            | ResolvedParamTarget::MultiGpuSyncParam { .. } => {
-                return Err(SimError {
-                    line: 1,
-                    kind: SimErrorKind::InvalidOperand,
-                    message: "multi-GPU parameter binding requires `simulate_multigpu_with_spec`"
-                        .to_string(),
-                });
-            }
-        }
-    }
-    let (mut out, mut trace) =
-        simulate_grid_core(module, &launch.entry, &remapped, &tensor_maps, enable_trace)?;
-    if let Some(tr) = &mut trace {
-        for acc in &mut tr.global_accesses {
-            if let Some(spec_name) = ptx_to_spec_buf.get(&acc.buf_name) {
-                acc.buf_name = spec_name.clone();
-            }
-        }
-    }
-    for (ptx_name, spec_name) in ptx_to_spec_buf {
-        if let Some(bytes) = out.buffers.remove(&ptx_name) {
-            out.buffers.insert(spec_name, bytes);
-        }
-    }
-    Ok((out, trace))
+    let tensor_maps = tensor_maps_for_params(&resolved, spec, launch, dims)?;
+    simulate_grid_core(
+        module,
+        &launch.entry,
+        cfg,
+        &tensor_maps,
+        Some((spec, &resolved)),
+        enable_trace,
+    )
 }
 
 /// Executes a parsed `PtxModule`'s target entry deterministically across the configured grid/cluster
@@ -461,7 +418,7 @@ pub fn simulate_grid_with_tensor_maps(
     cfg: &SimConfig,
     tensor_maps: &BTreeMap<String, SimTensorMap>,
 ) -> Result<SimOutput, SimError> {
-    simulate_grid_core(module, entry_name, cfg, tensor_maps, false).map(|(out, _)| out)
+    simulate_grid_core(module, entry_name, cfg, tensor_maps, None, false).map(|(out, _)| out)
 }
 
 /// Executes a parsed `PtxModule`'s target entry with optional TMA `CUtensorMap` bindings while
@@ -472,7 +429,7 @@ pub fn simulate_grid_with_tensor_maps_traced(
     cfg: &SimConfig,
     tensor_maps: &BTreeMap<String, SimTensorMap>,
 ) -> Result<(SimOutput, SimTrace), SimError> {
-    let (out, trace) = simulate_grid_core(module, entry_name, cfg, tensor_maps, true)?;
+    let (out, trace) = simulate_grid_core(module, entry_name, cfg, tensor_maps, None, true)?;
     Ok((out, trace.unwrap_or_default()))
 }
 
@@ -481,6 +438,7 @@ fn simulate_grid_core(
     entry_name: &str,
     cfg: &SimConfig,
     tensor_maps: &BTreeMap<String, SimTensorMap>,
+    bindings: Option<(&OpSpec, &[ResolvedEntryParam])>,
     enable_trace: bool,
 ) -> Result<(SimOutput, Option<SimTrace>), SimError> {
     let raw_entry = module.entry(entry_name).ok_or_else(|| SimError {
@@ -614,15 +572,54 @@ fn simulate_grid_core(
 
     let data_syms = gmem.data_syms.clone();
     let mut param_vals: BTreeMap<String, u64> = BTreeMap::new();
-    for p in &entry.params {
-        if let Some(&tidx) = tmap_syms.get(&p.name) {
-            param_vals.insert(p.name.clone(), TMAP_PARAM_RAW_BASE + tidx as u64);
-        } else if let Some(&base) = gmem.name_to_base.get(&p.name) {
-            param_vals.insert(p.name.clone(), base);
-        } else if let Some(&v) = cfg.scalars.get(&p.name) {
-            param_vals.insert(p.name.clone(), v);
-        } else {
-            param_vals.insert(p.name.clone(), 0);
+    // Resolve PTX parameter names to addresses without renaming the memory image.
+    // A positional ABI may permute names or shadow a live buffer of another launch.
+    if let Some((spec, resolved)) = bindings {
+        for rp in resolved {
+            let value = match &rp.target {
+                ResolvedParamTarget::SpecParam { spec_idx } => match &spec.params[*spec_idx] {
+                    ParamSpec::Buffer { name, .. } => {
+                        *gmem.name_to_base.get(name).ok_or_else(|| SimError {
+                            line: 1,
+                            kind: SimErrorKind::InvalidOperand,
+                            message: format!(
+                                "buffer `{name}` bound to `{}` missing from SimConfig.buffers",
+                                rp.ptx_name
+                            ),
+                        })?
+                    }
+                    ParamSpec::Scalar { name, .. } => cfg.scalars.get(name).copied().unwrap_or(0),
+                },
+                ResolvedParamTarget::ZeroConst { .. } => 0,
+                ResolvedParamTarget::TensorMap { .. } => {
+                    TMAP_PARAM_RAW_BASE + tmap_syms[&rp.ptx_name] as u64
+                }
+                ResolvedParamTarget::MultiGpuRank
+                | ResolvedParamTarget::MultiGpuView { .. }
+                | ResolvedParamTarget::MultiGpuSyncParam { .. } => {
+                    return Err(SimError {
+                        line: 1,
+                        kind: SimErrorKind::InvalidOperand,
+                        message:
+                            "multi-GPU parameter binding requires `simulate_multigpu_with_spec`"
+                                .to_string(),
+                    });
+                }
+            };
+            param_vals.insert(rp.ptx_name.clone(), value);
+        }
+    } else {
+        for p in &entry.params {
+            let value = if let Some(&tidx) = tmap_syms.get(&p.name) {
+                TMAP_PARAM_RAW_BASE + tidx as u64
+            } else {
+                gmem.name_to_base
+                    .get(&p.name)
+                    .or_else(|| cfg.scalars.get(&p.name))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            param_vals.insert(p.name.clone(), value);
         }
     }
 
@@ -1266,7 +1263,7 @@ pub fn simulate_multigpu_with_spec(
     }
 
     // Optional TMA tensor-map bindings.
-    let tensor_maps = build_sim_tensor_maps(raw_entry, spec, launch, dims)?;
+    let tensor_maps = tensor_maps_for_params(&resolved, spec, launch, dims)?;
     let mut resolved_tmaps: Vec<ResolvedTensorMap> = Vec::new();
     let mut tmap_syms: BTreeMap<String, usize> = BTreeMap::new();
     for (param_name, tm) in &tensor_maps {

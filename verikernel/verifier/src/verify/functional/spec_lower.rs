@@ -597,31 +597,15 @@ impl<'a> SpecLowerCtx<'a> {
             .shapes
             .get(inp_name)
             .ok_or_else(|| format!("unknown input shape `{inp_name}`"))?;
-        let out_rank = dst_coords.len();
-        let in_rank = in_sh.dims.len();
-        if out_rank == 2 && in_rank == 1 && in_sh.axis0_broadcast_1d {
-            let d0 = in_sh.dims[0].simplify(&self.spec.dims);
-            return Ok(if d0 == ShapeDimExpr::Const(1) {
-                vec![IdxExpr::zero()]
-            } else {
-                vec![dst_coords[0].clone()]
-            });
-        }
-        if in_rank > out_rank {
-            return Err(format!(
-                "input `{inp_name}` rank ({in_rank}) exceeds output rank ({out_rank})"
-            ));
-        }
-        let pad = out_rank - in_rank;
-        let mut coords = Vec::with_capacity(in_rank);
-        for (i, dim) in in_sh.dims.iter().enumerate() {
-            if dim.simplify(&self.spec.dims) == ShapeDimExpr::Const(1) {
-                coords.push(IdxExpr::zero());
-            } else {
-                coords.push(dst_coords[pad + i].clone());
-            }
-        }
-        Ok(coords)
+        in_sh
+            .broadcast_coords(dst_coords, IdxExpr::zero(), &self.spec.dims)
+            .ok_or_else(|| {
+                format!(
+                    "input `{inp_name}` rank ({}) exceeds output rank ({})",
+                    in_sh.dims.len(),
+                    dst_coords.len()
+                )
+            })
     }
 
     fn lower_pointwise(

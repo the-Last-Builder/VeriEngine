@@ -86,7 +86,7 @@ pub(crate) struct EvalStageResult {
     pub encoded: BTreeMap<String, Vec<u8>>,
 }
 
-fn resolve_dim(expr: &str, dims: &BTreeMap<String, usize>) -> Result<usize, EvalError> {
+pub(crate) fn resolve_dim(expr: &str, dims: &BTreeMap<String, usize>) -> Result<usize, EvalError> {
     let parsed = ShapeDimExpr::parse(expr).map_err(|message| EvalError { message })?;
     parsed.eval(dims).map_err(|message| EvalError { message })
 }
@@ -150,7 +150,7 @@ fn read_le_u64(bytes: &[u8], elem_idx: usize) -> Result<u64, EvalError> {
     ]))
 }
 
-pub(super) fn decode_buffer_f64(
+pub(crate) fn decode_buffer_f64(
     bytes: &[u8],
     dtype: SpecDType,
     elems: usize,
@@ -230,7 +230,7 @@ pub(super) fn decode_buffer_f64(
     Ok(out)
 }
 
-fn encode_buffer_f64(
+pub(crate) fn encode_buffer_f64(
     name: &str,
     data: &[f64],
     dtype: SpecDType,

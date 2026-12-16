@@ -343,7 +343,16 @@ fn bind_const_eq_coord_guards(
     bound_vars: &mut BTreeSet<u32>,
     vars: &VarTable,
 ) {
+    // A bound physical warp already determines both parts of its ID.
+    // Reasserting a guard as a second definition could suppress holes.
     for (v, val) in extract_const_coord_pins(guards, bound_vars, vars) {
+        if vars
+            .id_of("warpid")
+            .is_some_and(|id| bound_vars.contains(&id))
+            && [vars.id_of("warpgroup_id"), vars.id_of("wg_warp")].contains(&Some(v))
+        {
+            continue;
+        }
         let _ = writeln!(out, "(assert (= v_{v} {}))", fmt_int(val));
         bound_vars.insert(v);
     }
@@ -355,99 +364,116 @@ fn emit_lane_and_unused_bindings(
     vars: &VarTable,
     launch: &LaunchBinding,
 ) -> Option<()> {
-    let tid_x = vars.id_of("tid.x")?;
-    let cta_x = vars.id_of("ctaid.x")?;
-    let cta_y = vars.id_of("ctaid.y")?;
-    let tid_y = vars.id_of("tid.y")?;
-    let tid_z = vars.id_of("tid.z")?;
-    let cta_z = vars.id_of("ctaid.z")?;
-    let lg = vars.id_of("lane_group")?;
-    let lb4 = vars.id_of("lane_bit4");
-    let lb3 = vars.id_of("lane_bit3");
-    let lb2 = vars.id_of("lane_bit2");
-    let lb1 = vars.id_of("lane_bit1")?;
-    let lb0 = vars.id_of("lane_bit0")?;
-    let wid = vars.id_of("warpid")?;
-    let wg_id = vars.id_of("warpgroup_id");
-    let wg_warp = vars.id_of("wg_warp");
-    let cluster_rank = vars.id_of("cluster_ctarank")?;
-
-    let tid_x_derived = bound_vars.contains(&wid)
-        || wg_id.is_some_and(|v| bound_vars.contains(&v))
-        || wg_warp.is_some_and(|v| bound_vars.contains(&v))
-        || bound_vars.contains(&lg)
-        || bound_vars.contains(&lb1)
-        || bound_vars.contains(&lb0);
-    let [rev_x, rev_y, rev_z] = crate::ptx::sym::CTA_AXIS_REV_NAMES;
-    for (v, rev_name) in [
-        (cta_x, Some(rev_x)),
-        (cta_y, Some(rev_y)),
-        (cta_z, Some(rev_z)),
-        (tid_y, None),
-        (tid_z, None),
-    ] {
-        let rev_bound = rev_name
-            .and_then(|rn| vars.id_of(rn))
-            .is_some_and(|rv| bound_vars.contains(&rv));
-        if !bound_vars.contains(&v) && !rev_bound {
-            let _ = writeln!(out, "(assert (= v_{v} 0))");
+    // A witness has to exist for *every* output coordinate, including
+    // coordinates beyond the launch. Here we may choose unused coordinates
+    // and decompose integers into digits. Hardware limits belong exclusively
+    // to the conclusion of the coverage query.
+    let bound = |id: u32| bound_vars.contains(&id);
+    if bound_vars
+        .iter()
+        .any(|&id| !vars.get(id).is_some_and(|v| v.is_coord()))
+    {
+        return None;
+    }
+    let zero = |out: &mut String, v: u32| {
+        let _ = writeln!(out, "(assert (= v_{v} 0))");
+    };
+    let digit = |out: &mut String, v: u32, radix: u32| {
+        let _ = writeln!(out, "(assert (and (<= 0 v_{v}) (< v_{v} {radix})))");
+    };
+    for (axis, rev) in ["ctaid.x", "ctaid.y", "ctaid.z"]
+        .into_iter()
+        .zip(crate::ptx::sym::CTA_AXIS_REV_NAMES)
+    {
+        let id = vars.id_of(axis)?;
+        let reversed = vars.id_of(rev).is_some_and(bound);
+        if reversed && bound(id) {
+            return None;
+        }
+        let direct = bound(id) || reversed;
+        if axis == "ctaid.x" {
+            let rank = vars.id_of("cluster_ctarank")?;
+            if let Some(cluster) = vars.id_of("cluster_id.x") {
+                if direct {
+                    if bound(cluster) || bound(rank) {
+                        return None;
+                    }
+                    digit(out, rank, launch.cluster_ctas);
+                } else {
+                    if !bound(cluster) {
+                        zero(out, cluster);
+                    }
+                    if !bound(rank) {
+                        zero(out, rank);
+                    }
+                }
+                continue;
+            } else if !bound(rank) {
+                zero(out, rank);
+            }
+        }
+        if !direct {
+            zero(out, id);
         }
     }
-    if !bound_vars.contains(&tid_x) && !tid_x_derived {
-        let _ = writeln!(out, "(assert (= v_{tid_x} 0))");
-    }
-    if let Some(rank_v) = vars.rank_var_id()
-        && !bound_vars.contains(&rank_v)
+    if let Some(rank) = vars.rank_var_id()
+        && !bound(rank)
     {
-        let _ = writeln!(out, "(assert (= v_{rank_v} 0))");
+        zero(out, rank);
     }
-    if !bound_vars.contains(&cluster_rank) {
-        if bound_vars.contains(&cta_x) && launch.cluster_ctas > 1 {
-            let _ = writeln!(
-                out,
-                "(assert (and (<= 0 v_{cluster_rank}) (< v_{cluster_rank} {})))",
-                launch.cluster_ctas
-            );
-        } else {
-            let _ = writeln!(out, "(assert (= v_{cluster_rank} 0))");
+    for name in ["tid.y", "tid.z"] {
+        let id = vars.id_of(name)?;
+        if !bound(id) {
+            zero(out, id);
         }
     }
-    if !bound_vars.contains(&lg) {
-        let _ = writeln!(out, "(assert (and (<= 0 v_{lg}) (<= v_{lg} 7)))");
-    }
-    for b in [lb4, lb3, lb2].into_iter().flatten() {
-        let _ = writeln!(out, "(assert (and (<= 0 v_{b}) (<= v_{b} 1)))");
-    }
-    if !bound_vars.contains(&lb1) {
-        let _ = writeln!(out, "(assert (and (<= 0 v_{lb1}) (<= v_{lb1} 1)))");
-    }
-    if !bound_vars.contains(&lb0) {
-        let _ = writeln!(out, "(assert (and (<= 0 v_{lb0}) (<= v_{lb0} 1)))");
-    }
-    let warps_in_cta = launch.block_threads().div_ceil(32).max(1);
-    let wgs_in_cta = launch.block_threads().div_ceil(128).max(1);
-    let wg_warp_max = warps_in_cta.min(4).saturating_sub(1);
-    if let Some(ww) = wg_warp
-        && !bound_vars.contains(&ww)
+    let tid = vars.id_of("tid.x")?;
+    let warp = vars.id_of("warpid")?;
+    let wg = vars.id_of("warpgroup_id")?;
+    let within = vars.id_of("wg_warp")?;
+    let lane = vars.id_of("laneid")?;
+    let group = vars.id_of("lane_group")?;
+    let high = [
+        vars.id_of("lane_bit4")?,
+        vars.id_of("lane_bit3")?,
+        vars.id_of("lane_bit2")?,
+    ];
+    let low = [vars.id_of("lane_bit1")?, vars.id_of("lane_bit0")?];
+    let high_bound = high.into_iter().any(bound);
+    let bits_bound = high_bound || low.into_iter().any(bound);
+    let lane_bound = bound(lane) || bound(group) || bits_bound;
+    let warp_bound = bound(warp) || bound(wg) || bound(within);
+    if bound(tid) && (warp_bound || lane_bound)
+        || bound(warp) && (bound(wg) || bound(within))
+        || bound(lane) && (bound(group) || bits_bound)
+        || bound(group) && high_bound
     {
-        let _ = writeln!(
-            out,
-            "(assert (and (<= 0 v_{ww}) (<= v_{ww} {wg_warp_max})))"
-        );
+        return None;
     }
-    if !bound_vars.contains(&wid)
-        && !wg_id.is_some_and(|v| bound_vars.contains(&v))
-        && !wg_warp.is_some_and(|v| bound_vars.contains(&v))
-    {
-        let _ = writeln!(
-            out,
-            "(assert (and (<= 0 v_{wid}) (< v_{wid} {warps_in_cta})))"
-        );
-    } else if let Some(wg) = wg_id
-        && !bound_vars.contains(&wg)
-        && !bound_vars.contains(&wid)
-    {
-        let _ = writeln!(out, "(assert (and (<= 0 v_{wg}) (< v_{wg} {wgs_in_cta})))");
+    // The hardware identities in VarTable determine all remaining digits
+    // from the flat thread index, or vice versa. Keep the most significant
+    // digit unrestricted, even in a partial warp or a single-warp block.
+    let direct_tid = bound(tid) || !(warp_bound || lane_bound);
+    if direct_tid && !bound(tid) {
+        zero(out, tid);
+    }
+    if direct_tid || bound(warp) {
+        digit(out, within, 4);
+    } else {
+        for id in [wg, within] {
+            if !bound(id) {
+                zero(out, id);
+            }
+        }
+    }
+    for id in high.into_iter().chain(low) {
+        if !bound(id) {
+            if direct_tid || bound(lane) || (bound(group) && high[1..].contains(&id)) {
+                digit(out, id, 2);
+            } else if !bound(group) || id != high[0] {
+                zero(out, id);
+            }
+        }
     }
     Some(())
 }
@@ -727,31 +753,24 @@ fn invert_single_axis_mixed_radix(
         }
         terms.push((*vid, coeff));
     }
-    if terms.is_empty() || ck.constant != 0 {
-        if terms.len() == 1 && w == 1 && terms[0].1 > 0 {
-            let (v, coeff) = terms[0];
-            let _ = writeln!(
-                out,
-                "(assert (= (+ (* {} v_{v}) {}) {cv}))",
-                fmt_int(coeff),
-                fmt_int(ck.constant)
-            );
-            bound_vars.insert(v);
-            return Some(());
-        }
+    if terms.is_empty() || terms.iter().any(|(v, _)| bound_vars.contains(v)) {
         return None;
     }
+    // A shifted or strided inverse is still defined at holes. The site
+    // predicate below must refute the uncovered coordinates, including
+    // negative indices and nonzero remainders.
+    if let [(v, coeff)] = terms.as_slice() {
+        let _ = writeln!(
+            out,
+            "(assert (= v_{v} (div (- {cv} {}) {})))",
+            fmt_int(ck.constant),
+            fmt_int(*coeff)
+        );
+        bound_vars.insert(*v);
+        return Some(());
+    }
     terms.sort_by_key(|&(_, c)| c);
-
-    // Verify mixed-radix divisibility chain: `w | c_0`, `c_0 | c_1`, ..., `c_{k-2} | c_{k-1}`.
-    if terms[0].1 != w {
-        // Allow `w == 1 && terms.len() == 1` strided case (`coeff * v == cv`, which SMT will refute if gaps exist).
-        if w == 1 && terms.len() == 1 {
-            let (v, coeff) = terms[0];
-            let _ = writeln!(out, "(assert (= (* {} v_{v}) {cv}))", fmt_int(coeff));
-            bound_vars.insert(v);
-            return Some(());
-        }
+    if ck.constant != 0 || terms[0].1 != w {
         return None;
     }
     for pair in terms.windows(2) {
@@ -820,6 +839,7 @@ fn try_invert_div_mod_pair(
         && *d1 > 0
         && e1 == e2
         && let Some((v, 1, 0)) = e1.single_var_affine()
+        && !bound_vars.contains(&v)
     {
         let _ = writeln!(
             out,
@@ -1093,7 +1113,9 @@ fn try_build_mma_row_multi_site_inverse(
             "(assert (and (>= mma_row_r1 0) (< mma_row_r1 {})))",
             fmt_int(br)
         );
-        bound_vars.insert(cv);
+        if !bound_vars.insert(cv) {
+            return None;
+        }
         "mma_row_r1".to_string()
     } else {
         cov.clone()
@@ -1110,7 +1132,9 @@ fn try_build_mma_row_multi_site_inverse(
             "(assert (and (>= mma_row_in_w 0) (< mma_row_in_w {})))",
             fmt_int(wm)
         );
-        bound_vars.insert(wid);
+        if !bound_vars.insert(wid) {
+            return None;
+        }
         "mma_row_in_w".to_string()
     } else {
         rem1
@@ -1127,12 +1151,15 @@ fn try_build_mma_row_multi_site_inverse(
     let _ = writeln!(out, "(assert (and (>= v_{lb2} 0) (<= v_{lb2} 1)))");
     let _ = writeln!(out, "(assert (= v_{lb1} 0))");
     let _ = writeln!(out, "(assert (= v_{lb0} 0))");
-    bound_vars.insert(lg);
-    bound_vars.insert(lb4);
-    bound_vars.insert(lb3);
-    bound_vars.insert(lb2);
-    bound_vars.insert(lb1);
-    bound_vars.insert(lb0);
+    if !bound_vars.insert(lg) {
+        return None;
+    }
+    if !bound_vars.insert(lb1) {
+        return None;
+    }
+    if !bound_vars.insert(lb0) {
+        return None;
+    }
     emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
     Some(out)
 }
@@ -1408,6 +1435,11 @@ fn build_mma_multi_site_inverse(
     let mut warp_r_step: Option<i64> = None;
     let mut warp_c_step: Option<i64> = None;
     let mut warp_2d_cols: Option<i64> = None;
+    let mut grouped_warps = false;
+    let warp_axis = |inner: &IdxExpr| match inner.single_var_affine() {
+        Some((v, 1, 0)) if v == wid || Some(v) == wg_warp => Some(v),
+        _ => None,
+    };
     let mut tile_warp_var = wid;
     let mut saw_mma_row_lane = false;
     let mut saw_mma_col_lane = false;
@@ -1438,10 +1470,11 @@ fn build_mma_multi_site_inverse(
                     tile_warp_var = *v;
                 }
                 IdxAtom::FloorDiv(inner, div)
-                    if *div > 0 && coeff > 0 && inner.single_var_affine() == Some((wid, 1, 0)) =>
+                    if *div > 0 && coeff > 0 && warp_axis(inner).is_some() =>
                 {
                     warp_r_step = Some(coeff);
                     warp_2d_cols = Some(*div);
+                    grouped_warps |= warp_axis(inner) == wg_warp;
                     tile_warp_var = wid;
                 }
                 IdxAtom::Var(v) if *v == lg && coeff == 1 => {
@@ -1477,10 +1510,11 @@ fn build_mma_multi_site_inverse(
                     tile_warp_var = *v;
                 }
                 IdxAtom::FloorMod(inner, div)
-                    if *div > 0 && coeff > 0 && inner.single_var_affine() == Some((wid, 1, 0)) =>
+                    if *div > 0 && coeff > 0 && warp_axis(inner).is_some() =>
                 {
                     warp_c_step = Some(coeff);
                     warp_2d_cols = Some(*div);
+                    grouped_warps |= warp_axis(inner) == wg_warp;
                     tile_warp_var = wid;
                 }
                 _ => {}
@@ -1527,7 +1561,9 @@ fn build_mma_multi_site_inverse(
             "(assert (= (+ (* {} v_{vr}) r_in_cta) {r_cov}))",
             fmt_int(bm)
         );
-        bound_vars.insert(vr);
+        if !bound_vars.insert(vr) {
+            return None;
+        }
     } else {
         let _ = writeln!(out, "(assert (= r_in_cta {r_cov}))");
     }
@@ -1543,7 +1579,9 @@ fn build_mma_multi_site_inverse(
             "(assert (= (+ (* {} v_{vc}) c_in_cta) {c_cov}))",
             fmt_int(bn)
         );
-        bound_vars.insert(vc);
+        if !bound_vars.insert(vc) {
+            return None;
+        }
     } else {
         let _ = writeln!(out, "(assert (= c_in_cta {c_cov}))");
     }
@@ -1586,20 +1624,29 @@ fn build_mma_multi_site_inverse(
             let _ = writeln!(out, "(assert (= r_in_warp r_in_cta))");
         }
         WarpTileLayout::Grid2D { wm, wn, w_cols } => {
-            let w_rows = (n_warps / w_cols).max(1);
             let _ = writeln!(
                 out,
                 "(declare-const wy_cov Int)\n(declare-const wx_cov Int)"
             );
             let _ = writeln!(
                 out,
-                "(assert (and (<= 0 wy_cov) (< wy_cov {}) (<= 0 wx_cov) (< wx_cov {})))",
-                fmt_int(w_rows),
+                "(assert (and (<= 0 wx_cov) (< wx_cov {})))",
                 fmt_int(w_cols)
             );
+            // A producer warpgroup may precede the groups writing the
+            // output tile. Use the guard to choose the first writer. The
+            // query still checks every guard and the actual coordinates.
+            let first_warp = if grouped_warps {
+                let group = vars.id_of("warpgroup_id")?;
+                let pins = extract_const_coord_pins(&s0.guards, &bound_vars, vars);
+                pins.get(&group).copied().unwrap_or(0).checked_mul(4)?
+            } else {
+                0
+            };
             let _ = writeln!(
                 out,
-                "(assert (= v_{tile_warp_var} (+ (* {} wy_cov) wx_cov)))",
+                "(assert (= v_{tile_warp_var} (+ {} (* {} wy_cov) wx_cov)))",
+                fmt_int(first_warp),
                 fmt_int(w_cols)
             );
             let _ = writeln!(
@@ -1624,7 +1671,9 @@ fn build_mma_multi_site_inverse(
             );
         }
     }
-    bound_vars.insert(tile_warp_var);
+    if !bound_vars.insert(tile_warp_var) {
+        return None;
+    }
 
     // MMA lane/register decomposition: `(r_in_warp, c_in_warp)` -> `(lane_group, lane_bit1, lane_bit0, c_pair)`.
     let _ = writeln!(
@@ -1642,9 +1691,15 @@ fn build_mma_multi_site_inverse(
         out,
         "(assert (= (+ (* 8 c_oct) (* 4 v_{lb1}) (* 2 v_{lb0}) c_pair) c_in_warp))"
     );
-    bound_vars.insert(lg);
-    bound_vars.insert(lb1);
-    bound_vars.insert(lb0);
+    if !bound_vars.insert(lg) {
+        return None;
+    }
+    if !bound_vars.insert(lb1) {
+        return None;
+    }
+    if !bound_vars.insert(lb0) {
+        return None;
+    }
 
     bind_const_eq_coord_guards(&s0.guards, &mut out, &mut bound_vars, vars);
     emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;

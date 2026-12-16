@@ -14,9 +14,9 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
 
 ## 2. ABI & Launch Contract
 
-1. Every kernel entry point MUST be declared `extern "C" __global__`.
-2. Kernel parameters MUST match the exact order and byte sizes declared in `OpDecl.params` and `LaunchAction::Kernel.args`:
-   - Device pointers (`KernelArg::Param` / `KernelArg::Local`) pass as 8-byte pointers (with optional `byte_offset`).
+1. Use `extern "C" __global__` for CUDA C++ kernels and `.visible .entry` for canonical PTX.
+2. Match each PTX entry's parameter order and byte sizes in `LaunchAction::Kernel.args`. Resolve each argument against the original `OpDecl.params` or `OpDecl.locals`.
+   - Device pointers (`KernelArg::Slice` with `OpResource::Param` or `OpResource::Local`) pass as 8-byte pointers (with optional `byte_offset`).
    - Scalar expressions pass as `U32`, `I32`, `U64`, or `F32` via `KernelArg::Dim { expr, dtype }` or `KernelArg::Const(ScalarConst)`.
    - Struct arguments (`KernelArg::Pack(PackStruct)`) MUST use explicit C layout matching `PackStruct` alignment and padding.
    - TMA descriptors (`KernelArg::TensorMap(TensorMapDecl)`) are created and cached once per shape by the runtime.
@@ -33,6 +33,39 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
    - `makos bench --workload workload.toml --candidate candidate.json` (8x L2 flush + CUPTI hardware/activity timing + `when` interval solve + greedy `confirm` + tail `guard`).
    - `makos logits check --profile profiles/optimized.toml --candidate candidate.json` (frozen `.logits` KL / flip-regret gate).
    - On numerical failure, localize immediately via `makos diff --profile-a profiles/reference.toml --candidate candidate.json`.
+
+### Two launches for one logical operator
+
+The [partition examples](../../../partition/) supply two `sm_120a` PTX kernels for one
+residual-add and RMSNorm formula. Run the [VeriGraph example](../../../../../verikernel/README.md#verigraph-partitioning)
+from the repository root. The request names the cut and optionally selects the dtype of each
+intermediate. The compiler derives both stage interfaces and binds the local temporary.
+Use `arg_map` when PTX names or positions differ. Feed the original StepGraph through the
+request's `graph` field to check call sites before benchmarking. Keep the separate numerical
+and performance gates for each implementation.
+
+For each BF16 or FP16 temporary, match both the producer conversion and the consumer
+decoder to the declared dtype. See [Lesson 55](../../../../../lessons.md#55-equal-width-bf16-and-fp16-reinterpretation-across-kernel-boundaries)
+for a counterexample where equal pointer and element widths hid a format mismatch.
+
+Check the final bindings with `verify --spec model.json --graph final.json --json` using
+the independent model contract. Preserve all observable outputs and state updates.
+Report per-output precision separately from the mathematical verdict.
+For a concrete discrepancy, add `--sample inputs.json` and preserve the sample,
+the model contract, the actual graph and the kernel evidence together.
+For repeated calls add `--inductive`. Preserve the state input ranges and per-output
+budgets. Check the resulting state relation and the obligations in every dispatch region.
+See the [replay examples](../../../../../verikernel/docs/model-verification.md)
+for independent, fused and repartitioned implementations of the same branched formula.
+
+Review the following regressions when changing model verification.
+- [Lesson 56](../../../../../lessons.md#56-swapped-inputs-across-verified-calls) covers per-call logical identity.
+- [Lesson 57](../../../../../lessons.md#57-hidden-history-updates) covers slot selection, preservation and loop-carried reads.
+- [Lesson 58](../../../../../lessons.md#58-explicit-rounding-and-intermediate-error) covers casts and branched error propagation.
+- [Lesson 59](../../../../../lessons.md#59-vacuous-dense-output-coverage) covers total inverse witnesses.
+- [Lesson 60](../../../../../lessons.md#60-json-rounding-of-bounds) covers binary64 contract round trips.
+- [Lesson 61](../../../../../lessons.md#61-positional-bindings-and-live-simulator-buffers) covers name permutations and live buffers during simulation.
+- [Lesson 62](../../../../../lessons.md#62-attention-after-a-rounded-residual) covers cancellation in attention and sample budgets.
 
 ## 4. Five Non-Negotiable Engineering Rules
 

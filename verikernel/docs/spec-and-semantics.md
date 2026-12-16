@@ -12,7 +12,7 @@ An `OpSpec` JSON document (`verikernel/verifier/src/spec/mod.rs`) defines the ma
 - `numerics`:
   - `mode`: `exact_bitwise` or `exact_algebraic`.
   - `min_acc_dtype`: Minimum floating-point accumulator precision (`f16` or `f32`).
-  - `require_finite`: Certifies `NaN`/`Inf`-free outputs across all legal inputs.
+  - `require_finite` checks for nonfinite outputs. An explicit input range or output tolerance activates strict overflow checks. With no explicit bounds, finiteness remains conditional on wide, unbounded inputs causing no overflow.
   - `tolerance`: Optional operator-wide `ErrorTolerance` (`abs_tol`, `rel_tol`, and `scale`: `exact` or `magnitude`, with per-output override via `OpSpec::effective_tolerance`).
 - `math`: Closed 14-primitive compositional pure-tensor DAG (`TensorNode`) validated via single-source `OpSpec::infer_shapes`, evaluated in FP64 by `eval_op_spec` (with lockstep cancellation-free term magnitudes via `eval_op_spec_with_magnitude` -> `EvalOutputWithMagnitude`, where epilogue `CastBf16`/`CastF16`/`CastF32` preserves `mag_x.max(v.abs())`, and to exact packed output bytes by `eval_op_spec_encoded`), and verified symbolically by `verify::functional`:
   - `pointwise`: `func` (`add`, `sub`, `mul`, `div`, `floor_div`, `mod`, `neg`, `abs`, `sqrt`, `rsqrt`, `exp`, `log`, `sin`, `cos`, `tanh`, `sigmoid`, `silu`, `gelu`, `max`, `min`, `where`, `cmp_eq`, `cmp_lt`, `cmp_le`, `cast_bf16`, `cast_f16`, `cast_f32`, `softcap`, `scale`), `inputs`, optional `const_f64`.
@@ -44,6 +44,147 @@ Multi-stage fused operator contracts are derived mechanically from trusted compo
   - `verikernel fuse-spec` supports both standalone Layer 1 manifests (`--request`) and verified `makos` `StepGraph` subgraphs (`--graph`, `--program`, `--ops`, `--specs`, `--fused-op`, `--out-spec`, `--out-plan`).
   - Validates every component `OpSpec` against its `StepGraph` `OpDecl` signature and call-site `VarDecl` bounds, computes whole-program buffer liveness via `makos_step::ScheduleAnalysis` (eliminating only dead `BufferKind::Workspace` buffers while preserving `Io`, `Carry`, `State`, exported, and downstream-read buffers), checks topological/liveness parity across all matched occurrences when `all_occurrences == true`, and emits a tamper-evident `FusionPlan` carrying canonical SHA-256 digests of the derived fused `OpSpec` and every component `OpSpec`.
   - `verikernel compile --fusion-plan <plan.json> --out-fuse-pattern <fp.json> --out-recipe <recipe.json>` verifies the canonical `OpSpec` SHA-256 against `FusionPlan` before Dual-SMT verification and 0-spill `.cubin` compilation, then atomically emits an ABI-aligned `makos_opt::FusePatternSpec` / `OptRecipe` ready for `makos_opt::compile_recipe`.
+
+## VeriGraph partitioning
+
+One immutable `OpSpec` defines the mathematical function. A kernel author chooses a cut
+and supplies two implementations. `verikernel::graph::partition_after` derives the two
+stage interfaces from the existing tensor DAG. It borrows the source for the lifetime
+of the checked `Partition`. The operation preserves the source parameter order at the
+Makos boundary.
+
+```rust
+use std::collections::BTreeMap;
+use verikernel::graph::partition_after;
+use verikernel::spec::{OpSpec, ParamSpec, SpecError};
+
+fn inspect(source: &OpSpec) -> Result<(), SpecError> {
+    let cut = partition_after(source, "inv_rms", &BTreeMap::new())?;
+    let names = cut.intermediates().map(ParamSpec::name).collect::<Vec<_>>();
+    assert_eq!(names, ["h", "inv_rms"]);
+    let [producer, consumer] = cut.stages();
+    assert_eq!(producer.math.len() + consumer.math.len(), source.math.len());
+    Ok(())
+}
+```
+
+### What the cut establishes
+
+The cut follows the named producer in the given topological order. Each stage keeps
+an unchanged slice of `math`, including every explicit cast. Private prefix results
+used in the suffix become local buffers in definition order. A public result
+produced before the cut retains its original storage. Its producer writes the
+external buffer and subsequent stages can read it. Each stage retains the
+scalar parameters it reads and the dimension bindings needed by its tensors.
+
+This is the same definition/use rule used by
+[PyTorch FX `split_module`](https://github.com/pytorch/pytorch/blob/v2.9.0/torch/fx/passes/split_module.py#L206-L250).
+The existing `OpSpec` supplies the node order, operands and symbolic dimensions.
+Makos handles dimension substitution, workspace planning and graph replacement.
+
+For [residual addition and RMSNorm](../corpus/flagship/residual_rmsnorm_bf16/spec.json),
+the cut determines which values need storage.
+
+| Cut after | Intermediate tensors | Reason |
+|---|---|---|
+| `h` | `h[rows, 32]` | The consumer computes the statistic and normalization. |
+| [`inv_rms`](../../templates/kernel/partition/request_inv_rms.json) | `h[rows, 32]`, `inv_rms[rows, 1]` | The normalization still needs the residual sum. |
+| `scaled` | `scaled[rows, 32]` | The final BF16 cast remains in the consumer. |
+
+A row statistic from an implicit last-axis reduction normally carries a row-broadcast
+flag. A conventional rank-one buffer instead aligns to the last axis. The extra unit
+dimension preserves the row index across storage. The checker compares symbolic
+operand coordinates using the PTX specification lowerer's broadcast rules and checks
+that reduction domains stay fixed. This catches row/column swaps even at `rows = 32`.
+The argument for composition is local to each node. Its operation and operands stay
+fixed, and each output coordinate reads the same input coordinates as in the source.
+
+In the [branched example](../../templates/kernel/partition/residual_branch.spec.json),
+cutting after `y` leaves only `h` private. The consumer reads both `h` and the
+external output `y` to compute `z = h + y`. Cutting the resulting producer again
+after `h` allocates no additional local. The caller already supplies its storage.
+
+The cut supports pure `exact_algebraic` graphs with pointwise operations,
+reductions, dense contractions and dense attention. Buffers use FP32, FP16 or
+BF16. Each dimension has at most one scalar binding. At least one value must
+cross the cut and the suffix must produce an external output. Mutable buffers,
+bitwise contracts and unsupported operations cause a diagnostic. Finding a
+profitable cut and generating PTX remain separate tasks.
+
+### Compile and replay
+
+Run [the CLI example](../README.md#verigraph-partitioning) with the
+[request](../../templates/kernel/partition/request.json) below. All file paths in
+the request resolve relative to its directory. The optional `storage` object maps
+private crossing tensor names to `f32` (default), `f16` or `bf16`. The
+[BF16 variant](../../templates/kernel/partition/request_bf16.json) pairs its storage
+choice with matching loads and stores.
+
+```json
+{
+  "after": "h",
+  "stages": [
+    {"ptx": "residual_add_f32.ptx", "launch": "residual_add.launch.json"},
+    {"ptx": "rmsnorm_f32.ptx", "launch": "rmsnorm.launch.json"}
+  ]
+}
+```
+
+Both launches must target the same SM and run sequentially on one GPU without
+PDL or tensor maps. The CLI verifies each PTX entry against its derived spec under
+Z3 and CVC5 across all five domains. It assembles the verified bytes, enforces the
+usual spill, stack and shared-memory checks, and binds the resolved PTX parameter
+order to external parameters and local buffers. It checks the emitted resource
+IDs against the original argument names. The final `OpPatch` uses one logical call
+with two launches. Makos plans the storage for `OpPatch.locals`.
+
+An optional `"graph": "baseline.json"` asks the compiler to check the existing
+`StepGraph` and every call to the source op. The graph must provide matching
+parameter names, order, access and types. Buffer arguments must be full, zero-offset
+buffers with matching shape expressions after dimension substitution. State,
+peer and multicast views, aliased outputs, constrained scalar constants and
+unproved dynamic divisibility are rejected. The CLI applies the patch with
+`makos_opt::apply_patch`, including static and graph-swap verification. Without
+a graph, checking the intended call sites remains the caller's responsibility.
+The source math and its input preconditions are supplied by the author. The compiler
+makes no claim about the implementation being replaced.
+
+Choose a new `--out-dir`. The compiler publishes the directory by one rename after
+all requested checks succeed. It contains the following files.
+
+| Files | Contents |
+|---|---|
+| `source.spec.json`, `request.json` | Original source and a replay request using local paths |
+| `producer.*`, `consumer.*` | PTX, launch binding, derived spec, cubin and sibling `.cubin.vkcert.json` with hashes |
+| `candidate.json` | The Makos candidate with final module paths and a reproduction command |
+| `baseline.json`, `graph.json` | Input and patched StepGraphs when a graph was supplied |
+
+To replay in a fresh directory, pass the saved `source.spec.json` as `--spec` and
+the saved `request.json` as `--partition`. The compiler derives the stage specs
+and wiring again. Keep the generated candidate with its modules at the published
+paths. Rebuild it if the directory moves.
+
+### Numerical guarantee
+
+Storage dtype describes a physical boundary. The numerical verifier checks half-precision
+register formats at conversions, scalar and packed arithmetic, and global stores even with `require_finite = false`.
+A BF16 producer paired with an FP16 decoder would reinterpret the stored bits.
+FP32 and BF16 materializations implement
+the same ideal DAG under this policy and can produce different output bits. A pass
+establishes the checked structural relation and the two per-kernel verification
+results. The graph checker runs in ordinary Rust. Only the existing VeriKernel core
+has a Verus proof. Simulator comparisons are regression tests on concrete inputs.
+
+The compiler keeps each `numerics.tolerance` or output `tolerance` on the original
+source. For a bounded source, `Partition::verify_producer` can attach a proved range
+to each consumer input. The numerical replay propagates both actual intervals and
+errors through the intermediate stores. If a requested bound remains unproved the
+CLI returns `INCONCLUSIVE` (exit 2, `PartitionToleranceUnproved`) and publishes no
+candidate. A malformed cut or a failed kernel check returns `FAIL` (exit 1).
+
+Use [model verification](model-verification.md) to validate the complete delivered
+Step program against an independent source. A locally correct split does not
+establish that a caller passed the intended residual, slot index or weight.
 
 ## Optimizer-Owned Launch Binding (`LaunchBinding`)
 

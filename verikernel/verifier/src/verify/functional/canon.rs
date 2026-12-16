@@ -156,6 +156,15 @@ pub fn check_tensor_expr_equiv_cached(
         return EquivVerdict::Proved { via_smt: used_smt };
     }
 
+    // The real-arithmetic fallback treats RoundTo as identity. It cannot
+    // discharge a contract that explicitly requires an intermediate cast.
+    if spec.has_explicit_rounding() {
+        return EquivVerdict::Inconclusive {
+            reason: format!(
+                "explicit rounding cannot be matched: actual `{a_small}`, expected `{e_small}`"
+            ),
+        };
+    }
     // 4. Tier-2 purified `QF_LIA -> QF_UFNRA` dual-SMT fallback with concrete witness validation.
     smt_equiv::check_equiv_smt_cached(
         &a_small,
@@ -2275,7 +2284,7 @@ fn try_combine_hilo_const_pair(c1: &ScalarConst, c2: &ScalarConst) -> Option<Sca
     })
 }
 
-/// Algebraic preprocessing pass: snap constants against `SpecBasis`, elide `RoundTo`,
+/// Algebraic preprocessing pass: snap constants against `SpecBasis`, elide implicit rounding,
 /// decompose `Fma`, normalize `Sub` and `Neg` into `Add`/`Mul(-1, _)`, and factor
 /// `DequantElem.tensor_scale`.
 fn preprocess_algebraic(expr: &TensorExpr, basis: &SpecBasis) -> TensorExpr {
@@ -2287,7 +2296,7 @@ fn preprocess_algebraic(expr: &TensorExpr, basis: &SpecBasis) -> TensorExpr {
         TensorExpr::Unary { op, arg } => {
             let a = preprocess_algebraic(arg, basis);
             match op {
-                UnaryMathOp::RoundTo(_) => a,
+                UnaryMathOp::RoundTo(_) if !basis.preserve_rounding => a,
                 UnaryMathOp::Neg => {
                     if let TensorExpr::Const(sc) = &a
                         && let Some(r) = ExactRat::from_exact_alg(&sc.exact)

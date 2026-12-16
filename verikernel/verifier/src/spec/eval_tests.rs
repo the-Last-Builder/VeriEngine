@@ -1475,6 +1475,22 @@ fn validation_rejects_empty_topk_outputs_and_duplicate_multi_outputs() {
 }
 
 #[test]
+fn graph_bounds_and_user_tolerances_round_trip_without_moving_one_ulp() {
+    let range = ValueRange {
+        min: -f64::from(f32::MAX),
+        max: f64::from(f32::MAX),
+    };
+    let tol = ErrorTolerance {
+        abs_tol: 1.6818448741256439e-6,
+        rel_tol: 8.434116966089385e-41,
+        scale: ToleranceScale::Exact,
+    };
+    let bytes = serde_json::to_vec(&(range, tol)).unwrap();
+    let decoded: (ValueRange, ErrorTolerance) = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(decoded, (range, tol));
+}
+
+#[test]
 fn value_range_and_error_tolerance_json_roundtrip_and_corpus_compat() {
     let mut dims = BTreeMap::new();
     dims.insert(

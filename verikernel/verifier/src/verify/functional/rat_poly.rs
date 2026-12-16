@@ -171,8 +171,8 @@ impl Monomial {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct RatPoly {
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RatPoly {
     terms: BTreeMap<Monomial, ExactRat>,
 }
 
@@ -191,7 +191,7 @@ impl RatPoly {
         Self { terms }
     }
 
-    fn atom(e: TensorExpr) -> Self {
+    pub(crate) fn atom(e: TensorExpr) -> Self {
         let mut terms = BTreeMap::new();
         terms.insert(Monomial::atom(e), ExactRat::one());
         Self { terms }
@@ -214,7 +214,7 @@ impl RatPoly {
         Self { terms }
     }
 
-    pub(super) fn add(&self, other: &Self) -> Option<Self> {
+    pub(crate) fn add(&self, other: &Self) -> Option<Self> {
         let mut terms = self.terms.clone();
         for (m, &c) in &other.terms {
             if let Some(&prev) = terms.get(m) {
@@ -234,7 +234,7 @@ impl RatPoly {
         Some(Self { terms })
     }
 
-    fn mul(&self, other: &Self) -> Option<Self> {
+    pub(crate) fn mul(&self, other: &Self) -> Option<Self> {
         if self.terms.is_empty() || other.terms.is_empty() {
             return Some(Self::zero());
         }

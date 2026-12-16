@@ -1046,6 +1046,35 @@ impl InferredShape {
             axis0_broadcast_1d: false,
         }
     }
+
+    /// Maps a pointwise result coordinate back to this operand. Both symbolic PTX
+    /// lowering and graph partition validation must use the same alignment rule.
+    pub(crate) fn broadcast_coords<T: Clone>(
+        &self,
+        dst: &[T],
+        zero: T,
+        dims: &BTreeMap<String, DimBound>,
+    ) -> Option<Vec<T>> {
+        let rank = self.dims.len();
+        let start = if dst.len() == 2 && rank == 1 && self.axis0_broadcast_1d {
+            0
+        } else {
+            dst.len().checked_sub(rank)?
+        };
+        Some(
+            self.dims
+                .iter()
+                .zip(&dst[start..])
+                .map(|(dim, coord)| {
+                    if dim.simplify(dims) == ShapeDimExpr::Const(1) {
+                        zero.clone()
+                    } else {
+                        coord.clone()
+                    }
+                })
+                .collect(),
+        )
+    }
 }
 
 pub(crate) fn broadcast_inferred_shapes(

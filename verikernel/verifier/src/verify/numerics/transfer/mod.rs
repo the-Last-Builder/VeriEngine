@@ -25,9 +25,28 @@ use super::softmax::{SoftmaxTag, invalidate_stale_softmax_tags};
 use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode};
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::lower::LoweredKernel;
-use crate::spec::{LaunchBinding, NumericsMode, OpSpec, SpecDType, TensorMapOobFill};
+use crate::spec::{LaunchBinding, NumericsMode, OpSpec, SpecDType, TensorMapOobFill, ValueRange};
 use crate::verify::functional::basis::SpecBasis;
+use crate::verify::{Domain, FailureDiagnostic};
 use std::collections::{BTreeMap, BTreeSet};
+
+// The graph carries already rounded values. Treating a reloaded intermediate
+// as a fresh exact parameter would discard all upstream error.
+fn buffer_est(
+    inputs: Option<&BTreeMap<String, FloatInterval>>,
+    name: &str,
+    dtype: SpecDType,
+    range: Option<ValueRange>,
+    require_finite: bool,
+) -> FloatInterval {
+    match inputs {
+        Some(values) => values
+            .get(name)
+            .cloned()
+            .unwrap_or_else(FloatInterval::unknown),
+        None => spec_float_param_est(name, dtype, range, false, require_finite),
+    }
+}
 
 /// Context shared by instruction transfer functions across CFG and loop passes.
 pub(super) struct TransferCtx<'a> {
@@ -39,6 +58,7 @@ pub(super) struct TransferCtx<'a> {
     pub(super) const_tables: BTreeMap<String, RegVal>,
     pub(super) published_tma_smem: SmemSummary,
     pub(super) nonempty_tile_max: Option<u32>,
+    pub(super) inputs: Option<&'a BTreeMap<String, FloatInterval>>,
 }
 
 impl<'a> TransferCtx<'a> {
@@ -47,6 +67,7 @@ impl<'a> TransferCtx<'a> {
         spec: &'a OpSpec,
         launch: &'a LaunchBinding,
         verified_smem_regions: &'a BTreeSet<u32>,
+        inputs: Option<&'a BTreeMap<String, FloatInterval>>,
     ) -> Self {
         let spec_basis = (spec.numerics.mode == NumericsMode::ExactAlgebraic)
             .then(|| SpecBasis::from_spec(spec));
@@ -64,13 +85,8 @@ impl<'a> TransferCtx<'a> {
             if let Some((dt, vr)) = mem::spec_buffer_info(spec, &tma.buf_name)
                 && dt.is_float_or_quant()
             {
-                let mut est = spec_float_param_est(
-                    &tma.buf_name,
-                    dt,
-                    vr,
-                    false,
-                    spec.numerics.require_finite,
-                );
+                let mut est =
+                    buffer_est(inputs, &tma.buf_name, dt, vr, spec.numerics.require_finite);
                 let oob = tma
                     .map_name
                     .as_ref()
@@ -105,6 +121,7 @@ impl<'a> TransferCtx<'a> {
             const_tables,
             published_tma_smem,
             nonempty_tile_max: None,
+            inputs,
         }
     }
 }
@@ -185,6 +202,91 @@ pub(super) fn ptx_float_mod_matches_dtype(inst: &PtxInst, dt: SpecDType) -> bool
         SpecDType::F16 => inst.has_modifier("f16") || inst.has_modifier("f16x2"),
         SpecDType::Bf16 => inst.has_modifier("bf16") || inst.has_modifier("bf16x2"),
         _ => false,
+    }
+}
+
+/// BF16 and FP16 have the same storage width. A wrong decoder or a wrong store
+/// changes the value even when the operator permits non-finite results.
+pub(super) fn check_half_formats(
+    inst: &PtxInst,
+    st: &BlockState,
+    ctx: &TransferCtx<'_>,
+    line: u32,
+    failures: &mut Vec<FailureDiagnostic>,
+    inconclusives: &mut Vec<FailureDiagnostic>,
+) {
+    let diag = |code: &str, detail: String| FailureDiagnostic {
+        domain: Domain::Numerics,
+        code: code.to_owned(),
+        line,
+        message: format!("`{}` {detail}", inst.full_mnemonic()),
+        witness: BTreeMap::new(),
+    };
+    let (expected, count) = match inst.opcode.as_str() {
+        "cvt" => (
+            arith::cvt_types(inst).and_then(|(_, src)| arith::ptx_narrow_packed_dtype(src)),
+            1,
+        ),
+        "ld" | "st" => {
+            let Some(site) = ctx.lowered.sites.global_sites.get(&inst.site_id) else {
+                return;
+            };
+            let Some((dtype @ (SpecDType::F16 | SpecDType::Bf16), _)) =
+                mem::spec_buffer_info(ctx.spec, &site.buf_name)
+            else {
+                return;
+            };
+            if is_float_inst(inst) && !ptx_float_mod_matches_dtype(inst, dtype) {
+                failures.push(diag(
+                    "FloatFormatMismatch",
+                    format!("accesses buffer `{}` declared as {dtype:?}", site.buf_name),
+                ));
+            }
+            if !site.is_store {
+                return;
+            }
+            (Some(dtype), 1)
+        }
+        "abs" | "neg" | "copysign" | "add" | "sub" | "mul" | "div" | "mad" | "fma" | "max"
+        | "min" | "rcp" | "rsqrt" | "sqrt" | "ex2" | "lg2" | "tanh" | "sin" | "cos" | "selp"
+        | "setp" => {
+            let dtype = match inst_float_format(inst) {
+                FloatFormat::Bf16 => SpecDType::Bf16,
+                FloatFormat::F16 => SpecDType::F16,
+                _ => return,
+            };
+            // selp and setp may have a trailing predicate operand.
+            let count = if matches!(inst.opcode.as_str(), "selp" | "setp") {
+                2
+            } else {
+                inst.operands.len()
+            };
+            (Some(dtype), count)
+        }
+        _ => return,
+    };
+    let Some(expected @ (SpecDType::F16 | SpecDType::Bf16)) = expected else {
+        return;
+    };
+    for src in inst.operands.iter().skip(1).take(count) {
+        src.for_each_defined_reg(|name| {
+            let actual = match st.regs.get(name) {
+                Some(RegVal::Packed { dtype, .. }) if *dtype == expected => return,
+                Some(RegVal::Packed { dtype, .. }) => format!("{dtype:?}"),
+                Some(RegVal::Scalar { fmt, .. }) => format!("{fmt:?}"),
+                Some(RegVal::Unknown) | None => {
+                    inconclusives.push(diag(
+                        "UnprovedFloatFormat",
+                        format!("expects {expected:?} in `{name}`, register format is unknown"),
+                    ));
+                    return;
+                }
+            };
+            failures.push(diag(
+                "FloatFormatMismatch",
+                format!("expects {expected:?} in `{name}`, got {actual}"),
+            ));
+        });
     }
 }
 
@@ -270,11 +372,11 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
         if let Some((dt, vr)) = mem::spec_buffer_info(ctx.spec, &cp.src_buf_name)
             && dt.is_float_or_quant()
         {
-            let mut est = spec_float_param_est(
+            let mut est = buffer_est(
+                ctx.inputs,
                 &cp.src_buf_name,
                 dt,
                 vr,
-                false,
                 ctx.spec.numerics.require_finite,
             );
             if cp.src_guard.is_some() || inst.operands.len() >= 4 {
@@ -308,11 +410,11 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
             if let Some((dt, vr)) = mem::spec_buffer_info(ctx.spec, &tma.buf_name)
                 && dt.is_float_or_quant()
             {
-                let mut est = spec_float_param_est(
+                let mut est = buffer_est(
+                    ctx.inputs,
                     &tma.buf_name,
                     dt,
                     vr,
-                    false,
                     ctx.spec.numerics.require_finite,
                 );
                 let oob = tma

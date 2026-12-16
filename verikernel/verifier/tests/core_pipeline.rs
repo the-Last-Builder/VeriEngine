@@ -140,10 +140,7 @@ fn ptx_parse_format_roundtrip_dual_reg_and_collect_all_errors() {
     );
 }
 
-#[test]
-fn lower_to_core_true_u64_vs_tainted_u32_and_null_slot() {
-    // 1. True 64-bit addressing (`mul.wide.u32` + `mad.wide.u32` + `add.u64`) -> 0 U32OffsetNoOverflow.
-    let ptx_u64 = r#"
+const COPY_PTX: &str = r#"
 .version 8.7
 .target sm_120a
 .address_size 64
@@ -174,7 +171,46 @@ L_DONE:
     ret;
 }
 "#;
-    let m = parse_ptx(ptx_u64).expect("parse");
+
+#[test]
+fn positional_simulation_keeps_logical_buffers_and_trace_names() {
+    use verikernel::sim::simulate_grid_with_spec_traced;
+
+    let spec = vec_add_spec();
+    let mut launch = simple_launch("k_u64", "sm_120a", 32);
+    let dims = BTreeMap::from([("rows".into(), 1)]);
+    let mut cfg = SimConfig {
+        buffers: BTreeMap::from([("x".into(), vec![1; 128]), ("y".into(), vec![0; 128])]),
+        scalars: BTreeMap::from([("n_rows".into(), 1)]),
+        ..Default::default()
+    };
+    let original = parse_ptx(COPY_PTX).unwrap();
+    let (out, trace) =
+        simulate_grid_with_spec_traced(&original, &spec, &launch, &dims, &cfg).unwrap();
+    assert_eq!(out.buffers["y"], cfg.buffers["x"]);
+    let swapped = parse_ptx(
+        &COPY_PTX
+            .replace("[x]", "[src]")
+            .replace("[y]", "[x]")
+            .replace("[src]", "[y]"),
+    )
+    .unwrap();
+    launch.arg_map = vec!["y".into(), "x".into(), "n_rows".into()];
+    let (mapped, mapped_trace) =
+        simulate_grid_with_spec_traced(&swapped, &spec, &launch, &dims, &cfg).unwrap();
+    assert_eq!(mapped.buffers, out.buffers);
+    assert_eq!(mapped_trace, trace);
+
+    cfg.buffers.remove("x");
+    let err = simulate_grid_with_spec(&swapped, &spec, &launch, &dims, &cfg).unwrap_err();
+    assert_eq!(err.kind, SimErrorKind::InvalidOperand);
+    assert!(err.message.contains("buffer `x`"));
+}
+
+#[test]
+fn lower_to_core_true_u64_vs_tainted_u32_and_null_slot() {
+    // 1. True 64-bit addressing (`mul.wide.u32` + `mad.wide.u32` + `add.u64`) -> 0 U32OffsetNoOverflow.
+    let m = parse_ptx(COPY_PTX).expect("parse");
     let launch = simple_launch("k_u64", "sm_120a", 32);
     let lowered = lower_entry_to_core(&m, &vec_add_spec(), &launch).expect("lower");
     let obs = emit_verified_obligations(&lowered.core_prog, &lowered.launch_contract)

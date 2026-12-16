@@ -84,6 +84,37 @@ For multi-op fusion over a verified `makos` `StepGraph`:
   --json
 ```
 
+### Partition one pure operator
+
+For a two-kernel implementation of a single logical op, keep the source `OpSpec` immutable.
+Use `verikernel::graph::partition_after` to inspect the derived interfaces before writing PTX.
+Pass the cut value, optional storage dtypes, two PTX/launch pairs and an optional baseline graph
+to `compile --partition`. Paths in the request resolve relative to the request file.
+
+```bash
+./script/verify exec cargo run --offline --locked -p verikernel-cli -- compile \
+  --spec verikernel/corpus/flagship/residual_rmsnorm_bf16/spec.json \
+  --partition templates/kernel/partition/request.json \
+  --out-dir target/residual_rmsnorm_split --json
+```
+
+Use a fresh directory. Inspect both stage reports and the generated `OpPatch.locals` and launch arguments.
+Preserve explicit casts and numerical budgets. An unsupported end-to-end tolerance gives `INCONCLUSIVE`.
+See [VeriGraph partitioning](../../../docs/spec-and-semantics.md#verigraph-partitioning).
+
+### Verify the delivered Step program
+
+Run `verify --spec model.json --graph final.json --json` on the actual program with the
+author's independent contract. Select `--program` for a graph with multiple Step programs.
+Keep PTX and its spec and launch binding next to each cubin or supply `--evidence modules.json`.
+Review the per-region math, named output budgets, state assumptions and module checks.
+Use `--sample inputs.json` for a separate concrete comparison between PTX simulation
+and the f64 model. Keep the sample result separate from the all-input bounds.
+For repeated calls, request `--inductive` and review the common state relation,
+input assumptions and each region's `state_transition` when present. Preserve
+the one-step verdict if a repeated-call bound remains open.
+For runnable examples and proof boundaries see [model verification](../../../docs/model-verification.md).
+
 ### 5. Run Repository Gates Before Committing
 ```bash
 just check verikernel-dual
@@ -91,4 +122,18 @@ just audit verikernel
 ```
 
 ## Permanent Engineering Lessons (`lessons.md`)
+Review the following regressions when changing model verification.
+- [Lesson 56](../../../../lessons.md#56-swapped-inputs-across-verified-calls) covers per-call logical identity.
+- [Lesson 57](../../../../lessons.md#57-hidden-history-updates) covers slot selection, preservation and loop-carried reads.
+- [Lesson 58](../../../../lessons.md#58-explicit-rounding-and-intermediate-error) covers casts and branched error propagation.
+- [Lesson 59](../../../../lessons.md#59-vacuous-dense-output-coverage) covers total inverse witnesses.
+- [Lesson 60](../../../../lessons.md#60-json-rounding-of-bounds) covers binary64 contract round trips.
+- [Lesson 61](../../../../lessons.md#61-positional-bindings-and-live-simulator-buffers) covers name permutations and live buffers during simulation.
+- [Lesson 62](../../../../lessons.md#62-attention-after-a-rounded-residual) covers the difference between a missing proof and a failed sample.
+- [Lesson 63](../../../../lessons.md#63-state-error-in-a-repeated-step) covers propagation of historical error into state updates and other outputs.
+
+Consult [Lesson 55](../../../../lessons.md#55-equal-width-bf16-and-fp16-reinterpretation-across-kernel-boundaries)
+when matching half-precision PTX conversions to buffer declarations. A 16-bit load or store
+alone does not identify the encoding. Keep the format check independent of `require_finite`.
+
 Consult `lessons.md` Lessons **24–30** and **32–42** before changing CFG lowering, Hopper/Blackwell MMA or TMA codegen, multi-warpgroup looped `mbarrier` rings, external `nvcc -O3` verification, SOTA warp-specialized kernels, or multi-GPU NVLink/NVSwitch device-side collectives (notably Lesson 34 on exact full-successor CFG post-dominators, Lesson 35 on symbolic `QF_UFNRA` catching CUDA epsilon drift missed by random sampling, Lesson 36 on N-stage ring wrap-parity toggles vs period-2 IV axioms and sibling warpgroup ring unification, Lesson 37 on two-consumer hardware TMA `Swizzle<B,4,3>` physical alignment and `.extern .shared` alignment preservation, Lesson 38 on Blackwell `regs * block_threads <= 65,536` / merge-free `setmaxnreg` CFG / `L2_PROMOTION_NONE` scale tensor maps, Lesson 39 on domain-verified affine quotients and Cartesian writer-grid coalescing, Lesson 40 on GQA-grouped reversed-Z LPT FlashAttention scheduling and live intra-tile causal masking, Lesson 41 on Hopper `multimem.st` typed `.v4.bf16x2`, CTA-uniform post-barrier `fence.proxy.alias`, CTA-injective sync channels, and wraparound-safe `spin_acquire_u32_at_least`, and Lesson 42 on guarded Euclidean `div_mod_const_guarded`, load-site `AuxTableLoad` bounds, N-D `ArrayReadOrigin`, mixed-radix `SiteShift` multi-site coverage, and symmetric `Multicast` `OpParam`s).

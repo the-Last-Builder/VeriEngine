@@ -24,6 +24,11 @@ use verikernel::verify::{
     Domain, DomainStatus, FailureDiagnostic, Verdict, VerifyConfig, VerifyReport, verify_ptx,
 };
 
+mod graph;
+pub use graph::{GraphVerifyArgs, run_graph_verify};
+mod partition;
+pub use partition::run_partition_compile;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Shared verification inputs for `verify`.
@@ -209,7 +214,9 @@ pub fn run_verify(args: &VerifyArgs) -> CliOutcome {
         }
     };
     let LoadedInputs {
-        ptx, spec, launch, ..
+        kernel: Kernel { ptx, launch, .. },
+        spec,
+        ..
     } = loaded;
     let cfg = VerifyConfig {
         solver_mode: args.solver,
@@ -287,11 +294,13 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
         }
     };
     let LoadedInputs {
-        ptx,
+        kernel: Kernel {
+            ptx,
+            launch_raw,
+            launch,
+        },
         spec_raw,
-        launch_raw,
         spec,
-        launch,
     } = loaded;
 
     // Gate 0: When compiling against a `FusionPlan`, fail fast if the plan is malformed or the
@@ -320,10 +329,8 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
     };
 
     // Gate 1: Unconditionally enforce full 5-domain dual-SMT verification before touching any file.
-    let mut cfg = VerifyConfig::all_domains(SolverMode::Dual);
-    cfg.timeout_ms = args.timeout_ms;
     let verify_start = Instant::now();
-    let report = verify_ptx(&ptx, &spec, &launch, &cfg);
+    let report = verify_for_compile(&ptx, &spec, &launch, args.timeout_ms);
     let verify_dur = verify_start.elapsed();
     if report.verdict != Verdict::Pass {
         return render_compile_outcome(
@@ -349,33 +356,8 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
     let target_sm = launch.target_sm.as_str();
     let tmp_cubin = make_temp_sibling(&args.out_cubin);
     let ptxas_start = Instant::now();
-    let cubin = match compile_ptx_to_cubin(&args.ptx_path, &tmp_cubin, &launch.entry, target_sm) {
-        Ok(info) => {
-            if info.smem_bytes > launch.static_smem_bytes {
-                let _ = fs::remove_file(&tmp_cubin);
-                let err = format!(
-                    "ptxas allocated {} bytes static smem > declared launch.static_smem_bytes ({})",
-                    info.smem_bytes, launch.static_smem_bytes
-                );
-                return render_compile_outcome(
-                    args,
-                    &spec,
-                    &launch,
-                    &CompileReportParts {
-                        report: &report,
-                        verify_dur,
-                        cubin: None,
-                        ptxas_dur: Some(ptxas_start.elapsed()),
-                        candidate_path: None,
-                        fuse_pattern_path: None,
-                        recipe_path: None,
-                        compile_error: Some(("PtxasCompileError", err)),
-                        total_dur: start.elapsed(),
-                    },
-                );
-            }
-            info
-        }
+    let cubin = match assemble(&args.ptx_path, &tmp_cubin, &launch) {
+        Ok(info) => info,
         Err(err) => {
             let _ = fs::remove_file(&tmp_cubin);
             return render_compile_outcome(
@@ -446,6 +428,29 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
             },
         ),
     }
+}
+
+fn verify_for_compile(
+    ptx: &str,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+    timeout_ms: u64,
+) -> VerifyReport {
+    let mut cfg = VerifyConfig::all_domains(SolverMode::Dual);
+    cfg.timeout_ms = timeout_ms;
+    verify_ptx(ptx, spec, launch, &cfg)
+}
+
+fn assemble(ptx: &Path, cubin: &Path, launch: &LaunchBinding) -> Result<CubinBuildInfo, String> {
+    let info = compile_ptx_to_cubin(ptx, cubin, &launch.entry, &launch.target_sm)?;
+    if info.smem_bytes > launch.static_smem_bytes {
+        let _ = fs::remove_file(cubin);
+        return Err(format!(
+            "ptxas allocated {} bytes static smem > declared launch.static_smem_bytes ({})",
+            info.smem_bytes, launch.static_smem_bytes
+        ));
+    }
+    Ok(info)
 }
 
 fn load_and_precheck_fusion_plan(
@@ -813,6 +818,38 @@ struct CommittedOutputs {
     recipe_path: Option<String>,
 }
 
+fn certificate(
+    ptx: &str,
+    spec_raw: &str,
+    launch_raw: &str,
+    launch: &LaunchBinding,
+    cubin: &CubinBuildInfo,
+) -> Result<String, String> {
+    let multicast_verified = launch.multi_gpu.as_ref().is_some_and(|mg| {
+        mg.buffer_views
+            .values()
+            .any(|v| matches!(v, SymmetricBufferView::Multicast { .. }))
+            || mg
+                .sync_channels
+                .values()
+                .any(|ch| matches!(ch.kind, SyncChannelKind::MulticastCounter { .. }))
+    });
+    let cert_json = serde_json::json!({
+        "format_version": 1u32,
+        "cubin_sha256": cubin.sha256,
+        "ptx_sha256": makos_step::sha256_hex(ptx.as_bytes()),
+        "spec_sha256": makos_step::sha256_hex(spec_raw.as_bytes()),
+        "launch_sha256": makos_step::sha256_hex(launch_raw.as_bytes()),
+        "entry": launch.entry,
+        "target_sm": launch.target_sm,
+        "solver": "dual",
+        "multicast_verified": multicast_verified,
+    });
+    serde_json::to_string_pretty(&cert_json)
+        .map(|b| format!("{b}\n"))
+        .map_err(|e| format!("failed to serialize vkcert certificate: {e}"))
+}
+
 fn stage_and_commit_compile_outputs(
     input: &StageOutputsInput<'_>,
 ) -> Result<CommittedOutputs, (&'static str, String)> {
@@ -830,35 +867,10 @@ fn stage_and_commit_compile_outputs(
     } = *input;
     let cert_path = PathBuf::from(format!("{}.vkcert.json", args.out_cubin.display()));
     let tmp_cert = make_temp_sibling(&cert_path);
-    let multicast_verified = launch.multi_gpu.as_ref().is_some_and(|mg| {
-        mg.buffer_views
-            .values()
-            .any(|v| matches!(v, SymmetricBufferView::Multicast { .. }))
-            || mg
-                .sync_channels
-                .values()
-                .any(|ch| matches!(ch.kind, SyncChannelKind::MulticastCounter { .. }))
-    });
-    let cert_json = serde_json::json!({
-        "format_version": 1u32,
-        "cubin_sha256": cubin.sha256,
-        "ptx_sha256": makos_step::sha256_hex(ptx.as_bytes()),
-        "spec_sha256": makos_step::sha256_hex(spec_raw.as_bytes()),
-        "launch_sha256": makos_step::sha256_hex(launch_raw.as_bytes()),
-        "entry": launch.entry,
-        "target_sm": target_sm,
-        "solver": "dual",
-        "multicast_verified": multicast_verified,
-    });
-    let cert_body = serde_json::to_string_pretty(&cert_json)
-        .map(|b| format!("{b}\n"))
-        .map_err(|e| {
-            let _ = fs::remove_file(tmp_cubin);
-            (
-                "MakosAdapterError",
-                format!("failed to serialize vkcert certificate: {e}"),
-            )
-        })?;
+    let cert_body = certificate(ptx, spec_raw, launch_raw, launch, cubin).map_err(|e| {
+        let _ = fs::remove_file(tmp_cubin);
+        ("MakosAdapterError", e)
+    })?;
     if let Err(e) = fs::write(&tmp_cert, cert_body) {
         let _ = fs::remove_file(tmp_cubin);
         let _ = fs::remove_file(&tmp_cert);
@@ -1225,37 +1237,23 @@ fn build_repro_cmd(args: &CompileArgs, op_name: &str, module_name: &str) -> Stri
 }
 
 struct LoadedInputs {
-    ptx: String,
+    kernel: Kernel,
     spec_raw: String,
-    launch_raw: String,
     spec: OpSpec,
+}
+
+struct Kernel {
+    ptx: String,
+    launch_raw: String,
     launch: LaunchBinding,
 }
 
-fn load_inputs(
-    ptx_path: &Path,
-    spec_path: &Path,
-    launch_path: &Path,
-) -> Result<LoadedInputs, FailureDiagnostic> {
-    let ptx = fs::read_to_string(ptx_path).map_err(|e| FailureDiagnostic {
-        domain: Domain::Contract,
-        code: "IoReadPtx".into(),
-        line: 0,
-        message: format!("failed to read PTX `{}`: {e}", ptx_path.display()),
-        witness: BTreeMap::new(),
-    })?;
+fn read_spec(spec_path: &Path) -> Result<(String, OpSpec), FailureDiagnostic> {
     let spec_raw = fs::read_to_string(spec_path).map_err(|e| FailureDiagnostic {
         domain: Domain::Contract,
         code: "IoReadSpec".into(),
         line: 0,
         message: format!("failed to read spec `{}`: {e}", spec_path.display()),
-        witness: BTreeMap::new(),
-    })?;
-    let launch_raw = fs::read_to_string(launch_path).map_err(|e| FailureDiagnostic {
-        domain: Domain::Contract,
-        code: "IoReadLaunch".into(),
-        line: 0,
-        message: format!("failed to read launch `{}`: {e}", launch_path.display()),
         witness: BTreeMap::new(),
     })?;
     let spec = OpSpec::from_json_str(&spec_raw).map_err(|e| FailureDiagnostic {
@@ -1265,6 +1263,24 @@ fn load_inputs(
         message: format!("invalid OpSpec `{}`: {e}", spec_path.display()),
         witness: BTreeMap::new(),
     })?;
+    Ok((spec_raw, spec))
+}
+
+fn read_kernel(ptx_path: &Path, launch_path: &Path) -> Result<Kernel, FailureDiagnostic> {
+    let ptx = fs::read_to_string(ptx_path).map_err(|e| FailureDiagnostic {
+        domain: Domain::Contract,
+        code: "IoReadPtx".into(),
+        line: 0,
+        message: format!("failed to read PTX `{}`: {e}", ptx_path.display()),
+        witness: BTreeMap::new(),
+    })?;
+    let launch_raw = fs::read_to_string(launch_path).map_err(|e| FailureDiagnostic {
+        domain: Domain::Contract,
+        code: "IoReadLaunch".into(),
+        line: 0,
+        message: format!("failed to read launch `{}`: {e}", launch_path.display()),
+        witness: BTreeMap::new(),
+    })?;
     let launch = LaunchBinding::from_json_str(&launch_raw).map_err(|e| FailureDiagnostic {
         domain: Domain::Contract,
         code: "InvalidLaunchJson".into(),
@@ -1272,12 +1288,23 @@ fn load_inputs(
         message: format!("invalid LaunchBinding `{}`: {e}", launch_path.display()),
         witness: BTreeMap::new(),
     })?;
-    Ok(LoadedInputs {
+    Ok(Kernel {
         ptx,
-        spec_raw,
         launch_raw,
-        spec,
         launch,
+    })
+}
+
+fn load_inputs(
+    ptx_path: &Path,
+    spec_path: &Path,
+    launch_path: &Path,
+) -> Result<LoadedInputs, FailureDiagnostic> {
+    let (spec_raw, spec) = read_spec(spec_path)?;
+    Ok(LoadedInputs {
+        kernel: read_kernel(ptx_path, launch_path)?,
+        spec_raw,
+        spec,
     })
 }
 
@@ -1366,8 +1393,8 @@ fn write_verify_summary_fact(
     let _ = writeln!(
         out,
         "verify · entry={} · op={} · solver={} · obligations={} · {} · {}",
-        launch.entry,
-        spec.op_name,
+        sanitize_inline(&launch.entry),
+        sanitize_inline(&spec.op_name),
         solver_label(solver),
         report.obligations_checked,
         domain_summary,

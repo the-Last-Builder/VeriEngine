@@ -6,7 +6,10 @@ pub(crate) mod functional;
 pub(crate) mod numerics;
 
 pub use functional::VerifiedOutputEquiv;
-pub use numerics::{NumericsOutcome, check_numerics};
+pub use numerics::{
+    GraphNumerics, NumericsOutcome, OutputBound, StateRange, check_graph_numerics, check_numerics,
+    check_state_transition,
+};
 
 /// Byte span `[start, end)` within a shared-memory region (`None` = whole region).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -238,6 +241,16 @@ pub fn verify_ptx(
     launch: &LaunchBinding,
     cfg: &VerifyConfig,
 ) -> VerifyReport {
+    verify_ptx_impl(ptx_src, spec, launch, cfg, None)
+}
+
+fn verify_ptx_impl(
+    ptx_src: &str,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+    cfg: &VerifyConfig,
+    graph: Option<&mut numerics::StageBounds>,
+) -> VerifyReport {
     let all_domains = [
         Domain::Contract,
         Domain::Memory,
@@ -463,6 +476,7 @@ pub fn verify_ptx(
             functional_ran,
             &verified_outputs,
             nonempty_tile_max,
+            graph,
         );
         for d in num_outcome.failures {
             record_failure(

@@ -523,6 +523,33 @@ fn sm120a_gated_delta_rule_step_certified() {
 }
 
 #[test]
+fn state_reads_must_not_alias_an_earlier_loop_iteration() {
+    let art = sota_dsl::sm120a::all_sm120a_kernels()
+        .into_iter()
+        .find(|k| k.name == "gated_delta_rule_step")
+        .expect("kernel");
+    // Truncate the block index to two bits, so the final four updates
+    // read the slots already written by the first four iterations.
+    let ptx = art
+        .ptx
+        .replace("and.b32 %r30, %r29, 7;", "and.b32 %r30, %r29, 3;");
+    assert_ne!(ptx, art.ptx);
+    let result = verify_ptx(
+        &ptx,
+        &art.spec,
+        &art.launch,
+        &VerifyConfig::all_domains(SolverMode::Dual),
+    );
+    assert_ne!(result.verdict, Verdict::Pass);
+    assert!(
+        result.failures.iter().any(|d| {
+            d.code == "UnprovedStateUpdate" && d.message.contains("across iterations")
+        }),
+        "{result:#?}"
+    );
+}
+
+#[test]
 fn sm120a_grouped_moe_gemm_bf16_mma_certified() {
     let art = sota_dsl::sm120a::all_sm120a_kernels()
         .into_iter()

@@ -523,7 +523,7 @@ struct LogicalScalarSummary {
 // TensorNode Rewriting Helpers (All 14 Primitives)
 // ============================================================================
 
-fn trailing_storage_cast_op(
+pub(crate) fn trailing_storage_cast_op(
     node: &TensorNode,
     out_param: &str,
     buf_dtype: SpecDType,
@@ -566,7 +566,7 @@ fn rewrite_dim_str(
     }
 }
 
-fn rewrite_node(
+pub(crate) fn rewrite_node(
     node: &TensorNode,
     resolve_in: &impl Fn(&str) -> String,
     resolve_out: &mut impl FnMut(&str) -> String,
@@ -1064,14 +1064,25 @@ fn fresh_ssa_name(
 ///
 /// Collects all structural, dimensional, aliasing, precondition, and validation errors fail-closed.
 pub fn fuse_op_specs(request: &SpecFusionRequest) -> Result<SpecFusionResult, FusionError> {
+    compose_stages(request, 2, |_, _| {})
+}
+
+/// Reconstruct the math of one or more launches. Keep the originating stage
+/// and node for each surviving definition, without adding optimizer-supplied
+/// metadata to the serialized specification.
+pub(crate) fn compose_stages(
+    request: &SpecFusionRequest,
+    minimum: usize,
+    mut record_origin: impl FnMut(usize, usize),
+) -> Result<SpecFusionResult, FusionError> {
     let mut errs: Vec<String> = Vec::new();
 
     if request.fused_op_name.trim().is_empty() {
         errs.push("fused_op_name must not be empty".to_owned());
     }
-    if request.stages.len() < 2 {
+    if request.stages.len() < minimum {
         errs.push(format!(
-            "spec fusion requires at least 2 stages, got {}",
+            "spec fusion requires at least {minimum} stages, got {}",
             request.stages.len()
         ));
     }
@@ -1658,6 +1669,7 @@ pub fn fuse_op_specs(request: &SpecFusionRequest) -> Result<SpecFusionResult, Fu
     #[derive(Clone, Debug)]
     struct EmittedNodeMeta {
         stage: usize,
+        index: usize,
         node: TensorNode,
     }
 
@@ -1782,6 +1794,7 @@ pub fn fuse_op_specs(request: &SpecFusionRequest) -> Result<SpecFusionResult, Fu
             }
             emitted.push(EmittedNodeMeta {
                 stage: s_idx,
+                index: n_idx,
                 node: rewritten,
             });
         }
@@ -1919,6 +1932,7 @@ pub fn fuse_op_specs(request: &SpecFusionRequest) -> Result<SpecFusionResult, Fu
     for (idx, item) in emitted.into_iter().enumerate() {
         if live_node_indices.contains(&idx) {
             live_stages.insert(item.stage);
+            record_origin(item.stage, item.index);
             fused_math.push(item.node);
         }
     }

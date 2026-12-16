@@ -1,10 +1,10 @@
 //! Immutable compositional-DAG `OpSpec`, symbolic `ShapeDimExpr`, and optimizer-owned `LaunchBinding`.
 
 mod dim_expr;
-mod eval;
+pub(crate) mod eval;
 #[cfg(test)]
 mod eval_tests;
-mod fuse;
+pub(crate) mod fuse;
 mod validate;
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ pub use validate::SpecError;
 
 /// Immutable mathematical and framing specification owned by the operator author.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpSpec {
     pub op_name: String,
     #[serde(default)]
@@ -37,13 +38,69 @@ pub struct OpSpec {
     pub math: Vec<TensorNode>,
 }
 
+impl OpSpec {
+    /// A cast consumed by another node, or targeting a different type than its
+    /// destination buffer, cannot be justified by the storage ABI alone.
+    pub(crate) fn has_explicit_rounding(&self) -> bool {
+        let is_cast = |node: &TensorNode| {
+            matches!(
+                node,
+                TensorNode::Pointwise {
+                    func: PointwiseOp::CastBf16 | PointwiseOp::CastF16 | PointwiseOp::CastF32,
+                    ..
+                }
+            )
+        };
+        if !self.math.iter().any(is_cast) {
+            return false;
+        }
+        let reads: std::collections::BTreeSet<_> =
+            self.math.iter().flat_map(TensorNode::input_names).collect();
+        self.math.iter().filter(|n| is_cast(n)).any(|node| {
+            let TensorNode::Pointwise { out, .. } = node else {
+                return false;
+            };
+            reads.contains(out.as_str()) || !self.params.iter().any(|p| {
+                matches!(
+                    p,
+                    ParamSpec::Buffer {
+                        name, dtype,
+                        access: BufferAccess::Out | BufferAccess::InOut,
+                        ..
+                    } if name == out && fuse::trailing_storage_cast_op(node, name, *dtype).is_some()
+                )
+            })
+        })
+    }
+}
+
 /// Symbolic dimension precondition on a named dimension (`min`, `max`, `eq`, `multiple_of`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DimBound {
     pub min: Option<u64>,
     pub max: Option<u64>,
     pub eq: Option<u64>,
     pub multiple_of: Option<u64>,
+}
+
+impl DimBound {
+    /// First and last admissible values, including divisibility and equality.
+    /// Interior values must still satisfy `multiple_of`.
+    pub fn admissible_bounds(&self) -> Option<(u64, u64)> {
+        let step = self.multiple_of.unwrap_or(1);
+        if step == 0 {
+            return None;
+        }
+        let min = self.min.unwrap_or(0).max(self.eq.unwrap_or(0));
+        let max = self
+            .max
+            .unwrap_or(u64::MAX)
+            .min(self.eq.unwrap_or(u64::MAX));
+        let first = min.checked_next_multiple_of(step)?;
+        let last = max - max % step;
+        (first <= last).then_some((first, last))
+    }
 }
 
 /// Element storage data type in `OpSpec`.
@@ -128,6 +185,7 @@ impl SpecDType {
 
 /// Closed finite element/scalar value precondition `[min, max]` (`min <= x <= max`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ValueRange {
     pub min: f64,
     pub max: f64,
@@ -152,6 +210,7 @@ impl ToleranceScale {
 
 /// Quantitative floating-point output error contract (`|hw - exact| <= abs_tol + rel_tol * scale`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErrorTolerance {
     #[serde(default)]
     pub abs_tol: f64,
@@ -173,6 +232,7 @@ pub enum BufferAccess {
 /// Element-level uniqueness precondition on an immutable `in` integer index buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum BufferElemInvariant {
     /// All elements are pairwise distinct (`i != j => buf[i] != buf[j]`).
     Unique,
@@ -187,6 +247,7 @@ pub enum BufferElemInvariant {
 /// Operator parameter declaration (`buffer` or `scalar`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum ParamSpec {
     Buffer {
         name: String,
@@ -230,6 +291,7 @@ impl ParamSpec {
 
 /// Numerical equivalence and safety policy for an operator.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NumericsPolicy {
     pub mode: NumericsMode,
     /// Minimum floating-point accumulator precision (`f16` or `f32`).
@@ -352,6 +414,7 @@ pub enum BlockQuantFormat {
 /// Quantized matrix products compose `Dequant` -> `Contract` without duplicating dequantization.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum TensorNode {
     Pointwise {
         out: String,

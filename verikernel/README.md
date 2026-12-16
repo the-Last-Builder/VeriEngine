@@ -71,6 +71,71 @@ verikernel compile \
   --out-recipe /tmp/residual_rmsnorm.recipe.json
 ```
 
+### VeriGraph partitioning
+
+Pick a value in the ordered `OpSpec.math` DAG and supply two PTX implementations with their launch bindings.
+VeriGraph derives both stage specifications, every intermediate buffer and the launch arguments for one
+Makos `OpCandidate`. In this example the first kernel adds the residual and the second applies RMSNorm.
+
+```bash
+./script/verify exec cargo run --offline --locked -p verikernel-cli -- compile \
+  --spec verikernel/corpus/flagship/residual_rmsnorm_bf16/spec.json \
+  --partition templates/kernel/partition/request.json \
+  --out-dir target/residual_rmsnorm_split --json
+```
+
+Choose a fresh output directory for each build. The [FP32 request](../templates/kernel/partition/request.json)
+stores `h = x + r` in FP32. The [BF16 request](../templates/kernel/partition/request_bf16.json) changes
+the physical store and load while keeping the same formula. The [later cut](../templates/kernel/partition/request_inv_rms.json)
+also moves the row reduction into the producer and materializes both `h` and `inv_rms`.
+All three use the original external ABI.
+Add a `graph` path to the request to check every call site and emit a patched `graph.json`.
+See [partition semantics](docs/spec-and-semantics.md#verigraph-partitioning) for the checks and numerical limits.
+
+### Verify a final StepGraph
+
+Use `verify --graph` to check an implementation against an independently authored model.
+The input is the final Makos graph, including its actual call arguments and deployed cubins.
+The checker needs the PTX, spec and launch binding for each reachable module. The optimizer's
+rewrite history is optional.
+
+The following CPU integration test builds six sets of replayable examples. Choose a fresh directory
+for `VERIGRAPH_EXAMPLES`. The second command verifies a branched residual and RMSNorm model
+with a cut after the row reduction and an absolute error budget on both outputs.
+
+```bash
+./script/verify exec env VERIGRAPH_EXAMPLES=/workspace/target/verigraph-review \
+  cargo test --locked --offline -p verikernel-cli --test graph_partition model::
+./script/verify exec target/debug/verikernel verify \
+  --spec target/verigraph-review/branch/bounded.json \
+  --graph target/verigraph-review/branch/recut.json --json
+```
+
+Keep the same `--spec` and try `independent.json`, `fused.json` or `bf16.json` in the same
+directory. The last graph preserves the mathematical function and leaves one output budget
+unproved. To inspect a specific numerical discrepancy, replay a concrete input as well.
+This example returns exit 1 because the rounded sum feeding attention exceeds the sample budget.
+
+```bash
+./script/verify exec target/debug/verikernel verify \
+  --spec target/verigraph-review/attention/value_sum.spec.json \
+  --graph target/verigraph-review/attention/value_sum.json \
+  --sample target/verigraph-review/attention/sample.json --json
+```
+
+To check repeated calls, use the [state induction example](docs/model-verification.md#repeated-calls).
+The following graph keeps the squared state and a separate readout within their respective
+budgets on every call under the reported input and state assumptions.
+
+```bash
+./script/verify exec target/debug/verikernel verify \
+  --spec target/verigraph-review/recurrence/smaller.json \
+  --graph target/verigraph-review/recurrence/step.json --inductive --json
+```
+
+See [model verification](docs/model-verification.md) for the evidence format,
+per-output diagnostics, state transitions, sample semantics and proof boundaries.
+
 ## Real Hopper (`sm_90a`) & Blackwell (`sm_120`) Hardware Validation
 
 Hardware calibration and SOTA parity artifacts are recorded on **`NVIDIA H20`** (Hopper, CC `9.0`, driver `13000`, `ptxas` 13.0) and **`NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition`** (Blackwell, CC `12.0`, driver `13020`, `ptxas` 13.0), and cryptographically SHA-256-pinned into offline CPU CI (`just check verikernel-dual`):

@@ -2,6 +2,7 @@
 //! verification library.
 //!
 //! Modules:
+//! - [`graph`]: VeriGraph decomposition of a mathematical DAG into kernel specifications.
 //! - [`hw_numerics`]: Hardware-accurate Hopper and Blackwell dyadic arithmetic, floating-point
 //!   formats, BFMA error bounds, SFU accuracy envelopes, and bit-exact codecs.
 //! - [`ptx`]: Canonical PTX parser, pretty-printer, reducible-CFG & affine lifter to `verikernel-core`.
@@ -27,6 +28,7 @@
     )
 )]
 
+pub mod graph;
 pub mod hw_numerics;
 pub mod ptx;
 pub mod sim;

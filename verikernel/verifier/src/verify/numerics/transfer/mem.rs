@@ -298,11 +298,11 @@ pub(super) fn transfer_ld_global(inst: &PtxInst, dst_count: u32, ctx: &TransferC
     if elem_b == 0 || load_bytes == 0 || load_bytes % elem_b != 0 {
         return RegVal::Unknown;
     }
-    let est = spec_float_param_est(
+    let est = super::buffer_est(
+        ctx.inputs,
         &site.buf_name,
         dt,
         vr,
-        false,
         ctx.spec.numerics.require_finite,
     );
     classify_typed_or_raw_load(inst, dst_count, dt, load_bytes, est)
@@ -341,11 +341,11 @@ pub(super) fn transfer_multimem_ld_reduce(
     else {
         return RegVal::Unknown;
     };
-    let elem_est = spec_float_param_est(
+    let elem_est = super::buffer_est(
+        ctx.inputs,
         &site.buf_name,
         dt,
         vr,
-        false,
         ctx.spec.numerics.require_finite,
     );
     let out_fmt = inst_float_format(inst);

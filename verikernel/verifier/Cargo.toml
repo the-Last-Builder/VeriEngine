@@ -10,7 +10,8 @@ name = "verikernel"
 [dependencies]
 verikernel-core.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# A tolerance or a proven interval endpoint must survive a JSON round trip.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [dev-dependencies]
 verikernel-dsl.workspace = true

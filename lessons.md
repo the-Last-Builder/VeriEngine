@@ -391,3 +391,67 @@ Permanent record of real GPU driver bugs, numerical discrepancies, multi-tier ca
 - **Root Cause**: `verikernel` functional verification only validated each recorded scatter store expression and guard independently; it did not prove that the union of scatter updates covers every required logical source update, did not reject overlapping stores/duplicate atomic contributions, and did not propagate compound execution predicates.
 - **Permanent Rule**: Any scatter verification MUST prove full update coverage across all required source indices, preserve compound execution predicates, permit omitted in-place writes only when the specification proves the destination remains unchanged, and reject overlapping stores and duplicate atomic contributions; unsupported predicates/loops/uniqueness proofs must fail closed as `OutputCoverageInconclusive` rather than pass.
 - **Regression Gate**: Workspace8 commit `adcf1b8`, including `verikernel/verifier/src/verify/functional/scatter.rs` and `verikernel/verifier/tests/scatter_coverage.rs`; QSA correct OR predicate PASS and mutated AND predicate FAIL with `IncompleteOutputCoverage` on both specializations; `just check verikernel` PASS (format/audit/clippy/dual-SMT gate/CPU tests).
+
+## 55. Equal-Width BF16 and FP16 Reinterpretation Across Kernel Boundaries
+
+- **Symptom** — With `require_finite = false`, two algebraically verified additions could disagree on a BF16 temporary's encoding. The PTX simulator decoded BF16 `1.0` (bits `0x3f80`) as FP16 `1.875`. The consumer then added zero and published the wrong value.
+- **Root cause** — A raw 16-bit memory access has the same width for both types. A mismatched conversion or store lost its numerical interval, and disabling output finiteness checks could hide the mismatch from the verifier.
+- **Permanent rule** — Check the register encoding at conversions, half-precision arithmetic and stores independently of numerical range and rounding policy. Preserve the declared buffer dtype when resolving each launch's arguments.
+- **Regression gate** — `verikernel/cli/tests/graph_partition.rs` exercises both valid and mismatched encoders and decoders under `require_finite = false`. Run `just check verikernel-dual`.
+
+## 56. Swapped Inputs Across Verified Calls
+
+- **Symptom** — Two residual and RMSNorm calls passed kernel verification and static graph checks after exchanging their residuals. With `x = w = 1`, `r0 = -1` and `r1 = 1`, the first output changed from zero to nearly one.
+- **Root cause** — The kernel contracts prove a function of formal parameters. The graph verifier checks resource safety. Neither supplied the author's intended argument for each call.
+- **Permanent rule** — Check the final launch arguments against an independently bound model. Preserve observable names and allow independent calls to move. Rebuild checked PTX and compare the result with the delivered cubin.
+- **Regression gate** — `verikernel/cli/tests/graph_partition/model.rs` checks both orders of the correct and swapped programs, single-shape dispatch mutations and a cubin with matching forged hashes.
+
+## 57. Hidden History Updates
+
+- **Symptom** — A causal convolution could store a weight into history or skip the first update and still pass its functional check. Writing input 3 into the wrong slot also preserved the first output. A later input 2 then produced 2 instead of 5.
+- **Root cause** — A store to a state buffer establishes neither its value nor the set of updated coordinates. A lifted load denotes the prior state only while earlier stores cannot alias it.
+- **Permanent rule** — Lower the implicit transition to a checked indexed update. Prove store values, coverage and preservation of untouched slots. Require a disjointness proof for a possible read after a write across loop iterations. Report the next input range separately from the current step's verdict.
+- **Regression gate** — `verikernel/cli/tests/graph_partition/state.rs` checks both state tensors and replays two steps in the PTX simulator. `verikernel/verifier/tests/sota_flagship_kernels.rs` checks disjoint iterations and a repeated four-tile index.
+
+## 58. Explicit Rounding and Intermediate Error
+
+- **Symptom** — Removing a required interior BF16 conversion could pass algebraic verification. In a branched residual computation, a BF16 temporary let the checker certify an absolute budget of 0.02 for the normalized output while the upper bound for the residual branch reached 0.02614.
+- **Root cause** — Algebraic simplification erased an explicit rounding operation. Checking the consumer in isolation treated a rounded temporary as an exact input.
+- **Permanent rule** — Preserve author-specified conversions. Distinguish a private storage choice from a mathematical cast. Propagate the producer's hardware interval and error to every use. Check the original output budgets independently. An insufficient bound leaves the quantitative result open.
+- **Regression gate** — `verikernel/cli/tests/graph_partition.rs` checks an explicit conversion with FP32 storage. `verikernel/cli/tests/graph_partition/branch.rs` checks both branches, a rounding-sensitive input, and publication only after all requested budgets pass.
+
+## 59. Vacuous Dense Output Coverage
+
+- **Symptom** — A 32-thread update of 64 elements could pass with half the state untouched. A stride of two hid the missing odd coordinates. Even an unused quotient of the thread index could erase a counterexample.
+- **Root cause** — The inverse mapping admitted only legal warps and exact divisions. Inferred quotient ranges and contradictory warpgroup pins could exclude the output coordinate being tested before the solver checked its writer.
+- **Permanent rule** — Construct a candidate writer for every output coordinate. Check launch limits, guards and actual addresses in the conclusion. Use Euclidean division at holes, keep derived quotient ranges out of the assumptions and avoid competing definitions of a physical warp. Apply dense coverage to in-place updates as well as fresh outputs.
+- **Regression gate** — `verikernel/verifier/tests/scatter_coverage.rs` checks full, short, strided and quotient-bearing writes. The NVFP4 producer and consumer warpgroups are covered by `sm120a_tiled_gemm_nvfp4_mma_certified`. Run `just check verikernel-dual`.
+
+## 60. JSON Rounding of Bounds
+
+- **Symptom** — Copying a graph with its evidence and replaying the checker produced identical verdicts but different serialized bounds. One absolute bound moved from `1.6818448741256439e-6` to `1.681844874125644e-6`.
+- **Root cause** — Parsing an emitted decimal with the default JSON float parser could select an adjacent binary64 value. This can affect authored tolerances and producer ranges as well as display values.
+- **Permanent rule** — Enable the JSON library's `float_roundtrip` feature at the verifier boundary. Use the internal dyadic values for certification and round displayed upper bounds outward.
+- **Calibration** — The old decoder read the attention scale `0.17677669529663687` as `0.1767766952966369`. Both map to the same binary32 instruction operand. Preserve the exact binary64 reference used for the recorded silicon trials and check the current specification separately. Never change a hardware digest to compensate for parser drift.
+- **Regression gate** — `graph_bounds_and_user_tolerances_round_trip_without_moving_one_ulp` in `verikernel/verifier/src/spec/eval_tests.rs` checks actual tolerance and state interval endpoints. In `verikernel/verifier/tests/silicon_error_bounds.rs`, `attention_decimal_scale_preserves_calibration_trial_encodings` checks both solvers on the current scale and compares BF16 reference bytes on all 256 attention trials.
+
+## 61. Positional Bindings and Live Simulator Buffers
+
+- **Symptom** — Simulating two verified kernels lost the final output `z` when an earlier launch used the PTX parameter `z` for the temporary `h`. Swapping two parameter names could also lose a buffer.
+- **Root cause** — Renaming memory regions into the PTX namespace and back overwrote live keys. A positional argument can shadow a different logical buffer.
+- **Permanent rule** — Keep memory, dependent reads and traces keyed by logical buffer. Resolve the entry ABI once and bind each PTX parameter to the corresponding address, scalar or descriptor. Reject a missing logical buffer.
+- **Regression gate** — `verikernel/verifier/tests/core_pipeline.rs` permutes argument names and compares all buffers and traced accesses. `verikernel/cli/tests/graph_partition/branch.rs` replays the shared-output cut at three row counts.
+
+## 62. Attention After a Rounded Residual
+
+- **Symptom** — The standalone attention kernel met its input-to-output budget. Precomputing V as a BF16 sum produced an absolute error of 0.00390625 on a two-row input with a budget of 0.0020390625 at that element.
+- **Root cause** — With two equal scores the second output averages 2.0078125 and -1.9921875. Only the first sum rounds in BF16. The small result after cancellation has little relative tolerance left to absorb that rounding.
+- **Permanent rule** — Propagate input errors through the online score and accumulator bounds. Preserve the all-input verdict alongside any concrete simulator comparison. An excessive upper bound alone leaves a proof open, and a passing sample cannot close it.
+- **Regression gate** — `verikernel/cli/tests/graph_partition/attention.rs` reuses the same input for Q and V residuals. The Q sample passes, the V sample fails and both static budgets remain open. Compilation and independent verification must recover the same bounds.
+
+## 63. State Error in a Repeated Step
+
+- **Symptom** — An FP32 update `s_next = s * s` keeps `s` in `[-0.4, 0.4]` and maintains a state error bound of `1e-6`. The readout `y = s + s` passes a one-step budget of `1e-6`, yet its bound with incoming error is about `2.048e-6`.
+- **Root cause** — Starting every call from exact inputs loses the distance between stored and ideal state. Range closure alone leaves that distance unconstrained.
+- **Permanent rule** — Require a common state relation across all dispatch regions. Establish it at entry and after each update. Propagate it into every readout under the original output budgets. Keep a conservative excess inconclusive.
+- **Regression gate** — `verikernel/cli/tests/graph_partition/recurrence.rs` varies the input range and readout tolerance independently. `state.rs` checks exact history across single-token and batch regions, an open next-input range and a wrong slot binding.

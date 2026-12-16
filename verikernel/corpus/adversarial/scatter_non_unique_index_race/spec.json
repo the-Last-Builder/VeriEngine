@@ -71,8 +71,7 @@
       "base": "accum",
       "indices": "dst_ids",
       "values": "vals",
-      "mode": "add",
-      "unique_indices": false
+      "mode": "add"
     }
   ]
 }

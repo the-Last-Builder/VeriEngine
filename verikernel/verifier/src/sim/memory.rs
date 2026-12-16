@@ -7,7 +7,7 @@ use crate::hw_numerics::{
 use crate::ptx::ast::{
     Operand, PtxDataDecl, PtxEntry, PtxInst, parse_atomic_dtype, parse_commutative_atomic_op,
 };
-use crate::ptx::lower::{ResolvedParamTarget, resolve_entry_params};
+use crate::ptx::lower::{ResolvedEntryParam, ResolvedParamTarget, resolve_entry_params};
 use crate::spec::{LaunchBinding, OpSpec, ParamSpec, ShapeDimExpr, TensorMapOobFill};
 use crate::verify::ExternTransportContract;
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,12 +235,21 @@ pub fn build_sim_tensor_maps(
         kind: SimErrorKind::InvalidOperand,
         message: e.message,
     })?;
+    tensor_maps_for_params(&resolved, spec, launch, dims)
+}
+
+pub(super) fn tensor_maps_for_params(
+    resolved: &[ResolvedEntryParam],
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+    dims: &BTreeMap<String, usize>,
+) -> Result<BTreeMap<String, SimTensorMap>, SimError> {
     let mut out = BTreeMap::new();
     for rp in resolved {
-        let ResolvedParamTarget::TensorMap { spec_idx, map_name } = rp.target else {
+        let ResolvedParamTarget::TensorMap { spec_idx, map_name } = &rp.target else {
             continue;
         };
-        let tmap = launch.tensor_maps.get(&map_name).ok_or_else(|| SimError {
+        let tmap = launch.tensor_maps.get(map_name).ok_or_else(|| SimError {
             line: 1,
             kind: SimErrorKind::InvalidOperand,
             message: format!("missing launch.tensor_maps entry `{map_name}`"),
@@ -250,7 +259,7 @@ pub fn build_sim_tensor_maps(
             dtype,
             shape,
             ..
-        } = &spec.params[spec_idx]
+        } = &spec.params[*spec_idx]
         else {
             return Err(SimError {
                 line: 1,
@@ -280,14 +289,14 @@ pub fn build_sim_tensor_maps(
             concrete_dims.push(v);
         }
         let geom = tmap
-            .validate_tile_geometry(&map_name, concrete_dims.len(), dtype.elem_bytes())
+            .validate_tile_geometry(map_name, concrete_dims.len(), dtype.elem_bytes())
             .map_err(|message| SimError {
                 line: 1,
                 kind: SimErrorKind::InvalidOperand,
                 message,
             })?;
         out.insert(
-            rp.ptx_name,
+            rp.ptx_name.clone(),
             SimTensorMap {
                 buf_name: buf_name.clone(),
                 elem_bytes: geom.elem_bytes,
