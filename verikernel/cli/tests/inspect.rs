@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
+mod copy;
+
+use copy::{COPY_MANIFEST, COPY_SOURCE};
 use std::fs;
 use std::process::Command;
 use verikernel_cli::inspect;
@@ -40,14 +43,23 @@ const PTX: &str = ".version 8.7
 
 #[test]
 fn inspect_binds_both_targets_and_preserves_instructions() -> Result<(), String> {
+    check_copy_inputs(MATH, SPEC)
+}
+
+#[test]
+fn inspect_singleton_f32_copy_on_both_targets() -> Result<(), String> {
+    check_copy_inputs(COPY_SOURCE, COPY_MANIFEST)
+}
+
+fn check_copy_inputs(math: &str, spec: &str) -> Result<(), String> {
     for (name, arch) in [
         ("sm_90a", TargetArch::Sm90a),
         ("sm_120a", TargetArch::Sm120a),
     ] {
         let inputs = inspect(
             &PTX.replace("sm_90a", name),
-            MATH,
-            SPEC,
+            math,
+            spec,
             &LAUNCH.replace("sm_90a", name),
         )?;
         assert_eq!(inputs.frozen().buffer_names(), ["x", "y"]);
@@ -215,15 +227,23 @@ fn inspect_never_discards_ambiguous_or_unsupported_ptx() {
 
 #[test]
 fn inspect_cli_reads_files_without_a_verdict_or_artifacts() -> std::io::Result<()> {
+    check_cli_output(MATH, SPEC, "sm_90a")?;
+    for name in ["sm_90a", "sm_120a"] {
+        check_cli_output(COPY_SOURCE, COPY_MANIFEST, name)?;
+    }
+    Ok(())
+}
+
+fn check_cli_output(math: &str, spec: &str, arch: &str) -> std::io::Result<()> {
     let dir = std::env::temp_dir().join(format!("inspect-{}", std::process::id()));
     fs::create_dir(&dir)?;
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_verikernel"));
     cmd.current_dir(&dir).arg("inspect");
     for (name, text) in [
-        ("ptx", PTX),
-        ("math", MATH),
-        ("spec", SPEC),
-        ("launch", LAUNCH),
+        ("ptx", PTX.replace("sm_90a", arch).as_str()),
+        ("math", math),
+        ("spec", spec),
+        ("launch", LAUNCH.replace("sm_90a", arch).as_str()),
     ] {
         fs::write(dir.join(name), text)?;
         cmd.arg(format!("--{name}")).arg(name);
@@ -241,6 +261,7 @@ fn inspect_cli_reads_files_without_a_verdict_or_artifacts() -> std::io::Result<(
     assert!(stdout.starts_with("INSPECT ONLY · not verified"));
     assert!(stdout.contains("LdGlobalF32"));
     assert!(!stdout.contains("PASS"));
+    assert!(!stdout.contains("FAIL"));
     Ok(())
 }
 

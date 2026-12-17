@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
+mod copy;
+
+use copy::{COPY_MANIFEST, COPY_SOURCE};
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
@@ -17,26 +20,6 @@ use verikernel_spec_model::opspec::{
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-const COPY_SOURCE: &str = "fn copy(x: &[f64]) -> f64 { x[0] }";
-const COPY_MANIFEST: &str = r#"
-{
-  "dims": [],
-  "scalars": [],
-  "buffers": [
-    {"name": "x", "dtype": "f32", "shape": [{"kind": "const", "value": 1}], "access": "in"},
-    {"name": "y", "dtype": "f32", "shape": [{"kind": "const", "value": 1}], "access": "out"}
-  ],
-  "constraints": [],
-  "outputs": [{"target": "y", "function": "copy"}],
-  "numerics": {
-    "mode": "exact_algebraic",
-    "min_acc_dtype": "f32",
-    "require_finite": true,
-    "default_tolerance": {"kind": "bounded", "abs_tol": 0.0, "rel_tol": 0.0, "scale": "exact"}
-  }
-}
-"#;
 
 #[test]
 fn copy_freezes_one_f32_read_with_zero_bounded_tolerance() -> TestResult {
