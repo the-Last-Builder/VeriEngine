@@ -13,9 +13,11 @@
     )
 )]
 
-//! Certified verification and compilation of VKIR or lifted PTX.
+//! Certified verification and compilation of VKIR or lifted PTX, plus the untrusted Rust
+//! math frontend that freezes the generic `OpSpec` data for inspection.
 
 pub mod certified;
 mod certified_backend;
+pub mod math_frontend;
 mod ptxas;
 mod veriengine_adapter;

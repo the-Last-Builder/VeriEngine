@@ -40,7 +40,7 @@ The seven [ast-grep rules](../rules/) use `tree-sitter-verus`. All seven apply t
 | `no-panicking-stubs` | Panicking placeholders and unchecked unwraps outside test code |
 | `no-allow-disallowed-lint` | Suppression of the required Clippy restrictions |
 
-`audit-tcb.sh` enforces the [nine-crate graph](architecture.md#nine-crate-dependency-graph) using Cargo metadata and resolved dependency trees, including target-specific, optional and test edges. It checks `float_roundtrip` on the boundary itself, rejects any workspace dependency on `verikernel-sim` and checks that the CLI and synthesizer cannot reach it transitively. It rejects native sources and build scripts inside the crates, checks the mandatory safety and Clippy attributes on Cargo target roots, and checks the dependency-free DSL's generated API against rustdoc.
+`audit-tcb.sh` enforces the [nine-crate graph](architecture.md#nine-crate-dependency-graph) using Cargo metadata and resolved dependency trees, including target-specific, optional and test edges. It checks `float_roundtrip` on the boundary itself, permits `syn` only as a CLI normal dependency with default features disabled and exactly `full,parsing` resolved, rejects any workspace dependency on `verikernel-sim` and checks that the CLI and synthesizer cannot reach it transitively. It rejects native sources and build scripts inside the crates, checks the mandatory safety and Clippy attributes on Cargo target roots, and checks the dependency-free DSL's generated API against rustdoc.
 
 ## Residual trust
 

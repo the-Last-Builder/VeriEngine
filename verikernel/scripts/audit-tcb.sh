@@ -31,7 +31,7 @@ required = {
     "dsl": set(),
     "synth": compiler,
     "sim": tier0 | serde | {"verikernel-spec-io", "verikernel-synth", "sha2", "fastrand"},
-    "cli": compiler | {"verikernel-synth", "clap", "veriengine-opt", "veriengine-step"},
+    "cli": compiler | {"verikernel-synth", "clap", "veriengine-opt", "veriengine-step", "syn"},
 }
 test_only = {
     "sim": {"verikernel-certified", "verikernel-dsl"},
@@ -82,9 +82,33 @@ for name, root in roots.items():
             errors.append(f"{manifest}: expected {key} from {roots[key]}, got {dep.get('path')}")
         if root.name == "spec_io" and key == "serde_json" and "float_roundtrip" not in dep["features"]:
             errors.append(f"{manifest}: serde_json must enable float_roundtrip")
+        if root.name == "cli" and key == "syn" and (
+            dep.get("uses_default_features", True)
+            or set(dep["features"]) != {"full", "parsing"}
+        ):
+            errors.append(f"{manifest}: syn must disable default features and enable exactly full and parsing")
     for kind, keys in missing.items():
         if keys:
             errors.append(f"{manifest}: missing {kind or 'normal'} dependencies {sorted(keys)}")
+
+    # Resolve feature unification for the CLI's direct normal dependencies under all features
+    # so a CLI feature forwarding syn defaults cannot escape the declaration check above.
+    if root.name == "cli":
+        resolved = subprocess.check_output([
+            "cargo", "tree", "--offline", "--locked", "--target", "all", "--all-features",
+            "-p", name, "--edges", "normal", "--depth", "1", "--prefix", "none",
+            "--format", "{p} {f}",
+        ], text=True)
+        syn_entries = [line.split() for line in resolved.splitlines()]
+        syn_entries = [parts for parts in syn_entries if parts and parts[0] == "syn"]
+        if len(syn_entries) != 1 or len(syn_entries[0]) not in (2, 3):
+            errors.append(f"{manifest}: expected one resolved direct syn dependency, got {syn_entries}")
+        else:
+            features = set(syn_entries[0][2].split(",")) if len(syn_entries[0]) == 3 else set()
+            if features != {"full", "parsing"}:
+                errors.append(
+                    f"{manifest}: resolved syn features must be exactly full and parsing, got {sorted(features)}"
+                )
 
     # Include build and test dependencies, all targets and optional features in the closure.
     tree = subprocess.check_output([

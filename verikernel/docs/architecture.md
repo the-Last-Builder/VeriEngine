@@ -22,7 +22,7 @@ The [audit](tcb-and-audit.md) enforces the following direct dependencies within 
 
 - `dsl` has no dependencies, including in tests.
 - `synth` uses `spec_model`, `ptx_semantics`, `spec_io` and `certified`.
-- `cli` uses the same four crates plus `synth`. Its integration tests also use `dsl`.
+- `cli` uses the same four crates plus `synth` and `syn` (the pinned `full,parsing` parser for the untrusted Rust math frontend). Its integration tests also use `dsl`.
 - `sim` uses Tier 0, `spec_io` and `synth`; its tests also use `certified` and `dsl`. It re-exports `synth::ptx` and the contract types through `sim::spec`. **Nothing depends on `sim`**, so neither compiler path builds the simulator.
 
 ## What acceptance means

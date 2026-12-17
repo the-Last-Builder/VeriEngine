@@ -193,6 +193,101 @@ constraint. `LaunchBinding` has no `maxnreg` field.
 | `tensor_maps` | TMA descriptor bindings; each `TensorMapBinding` has `buffer`, `box_dims`, `elem_strides`, `swizzle`, `interleave`, `oob_fill`. Geometry must validate against canonical buffer shape/storage. `interleave` other than `none` is rejected by tile-geometry validation; `swizzle` maps `none`/`b32`/`b64`/`b128`; `oob_fill` maps `zero`/`nan_request_zero_fma`. |
 | `multi_gpu` | Multi-GPU SPMD contract with `world_dim`, `rank_param`, `buffer_views` (`local_slice`/`peer_table`/`multicast` with their `buffer` binding) and `sync_channels` (`max_ctas`, `epoch_param`, and `peer_mailbox`/`multicast_counter` parameters). Outside single-kernel mathematical `OpSpec` proof; must be validated explicitly by the multi-GPU contract layer, and unsupported views/channels are rejected. |
 
+## Rust math frontend (`cli/src/math_frontend.rs`)
+
+`verikernel-cli` exposes a thin, untrusted Rust-source frontend that freezes the canonical
+generic `OpSpec` for author inspection. The frontend uses `syn` with default features
+disabled and exactly `full` and `parsing` enabled. It parses ordinary Rust functions; it
+never executes source text, never implements a replacement lexer or expression grammar, and
+never interprets legacy `spec_io` JSON. The JSON input to the frontend is a manifest of
+independent owner inputs, not a compatibility layer for the legacy operator schema.
+
+The manifest owns the non-math dimensions and the output bindings:
+
+- `dims`, `scalars` and `buffers` in declaration order define dense canonical IDs and the
+  declaration names retained for inspection. Names are strict ASCII snake_case, do not
+  collide with whitelisted primitive names, are unique per table, and buffers and scalars
+  are disjoint from each other and from function names. Dimension bounds are all explicit.
+- Buffer shapes use the tagged `ExtentSpec` spelling for every canonical extent variant
+  (`const`, `dim`, `div`, `cdiv`, `add`, `mul`, `ceil_div`); dimension references, positive
+  divisors and the dimension-divisibility guarantee for exact `div` are checked before
+  lowering. Range minimums round toward negative infinity and maximums toward positive
+  infinity; nonnegative tolerance values round down. This matches the directed conversion
+  rule in [the serialization boundary](tcb-and-audit.md).
+- Structural declaration, reference, range, uniqueness, protection, output-coverage and
+  numeric-policy rules mirror the canonical `well_formed` obligations. For example, an `in`
+  buffer cannot be an output target, `value_range` is rejected on `out`, protection is
+  rejected on non-`in_out` buffers, `UniqueExcept` sentinels must be representable, integer
+  outputs require `ExactBits`, `exact_bitwise` rejects bounded policies, and a missing
+  tolerance is never accepted as unbounded.
+- `outputs` maps each writable buffer to one Rust function; `constraints` names Rust
+  boolean functions evaluated over declared buffers and scalars.
+
+The Rust source accepts only top-level unqualified pure functions with explicit return types
+from the whitelist `Matrix`, `&Matrix`, `bool`, `i64` and `f64`. `Matrix` parameters bind
+rank-two manifest buffers; scalar parameters bind manifest scalars whose storage sort matches
+(`i64` for integer storage, `f64` for non-integer storage). Primitive type spellings select exact
+mathematical canonical sorts: integer expressions use unbounded canonical integers and
+floating expressions use ideal real arithmetic, not Rust machine overflow or rounding.
+Helper parameters may use the same whitelisted scalar types, including `bool`. Every source
+function must be reachable from a manifest output or constraint through acyclic direct calls;
+function and binding names that collide with whitelisted primitives or function names are
+rejected.
+
+Accepted expression forms are immutable `let` bindings without shadowing, blocks whose final
+expression yields the value, total `if`/`else` conditions, parentheses, boolean/integer/float
+literals (`i64`/unsuffixed integers and `f64`/unsuffixed floats only), direct binding and
+scalar references, rank-two matrix indexing `a[flat]` or row-major `a[(row, col)]`,
+`.rows()`/`.cols()` shape queries, unary `-`/`!`, binary arithmetic/comparison/`&&`/`||`,
+`sum(lo..hi, |k| body)`, `fold(lo..hi, init, |acc, k| body)`,
+`scan(lo..hi, init, |acc, k| body)`, and `Matrix::from_fn([rows, cols], |i, j| body)` as the
+tail of a `Matrix`-returning output function. `sum` lowers to finite `Expr::Reduce(Sum)`;
+`fold` and `scan` lower to finite `Expr::Fold`, binding index as `Local(0)` and accumulator
+as `Local(1)`, and `scan` returns the final recurrence accumulator. The `Matrix::from_fn`
+dimensions must structurally match the target buffer's declared shape extents; row and column
+callbacks bind `Coord(0)` and `Coord(1)`. A scalar-returning output function broadcasts its
+expression over the target buffer coordinates. Helper calls lower to nested `Expr::Let`
+bindings in source argument order, preserving call-by-value definedness; Matrix helper
+parameters must be passed declared buffer parameters.
+
+Whitelisted free math calls map to explicit canonical nodes: `abs`, `floor`, `to_real`,
+`to_int`, `sqrt`, `exp`, `tanh`, `silu`, `sigmoid`, `gelu`, `sin`, `cos`, `log`, `rsqrt`,
+`min`, `max`, `floor_div`, `floor_mod`, `cast_<storage>`, `quantize_<storage>` and
+`from_bits_<storage>` for the canonical storage spellings (`u8`, `u16`, `u32`, `i32`, `u64`,
+`f16`, `bf16`, `f32`, `e4m3`, `e5m2`, `e2m1x2`, `ue4m3`, `ue8m0`). `cast_*` and `quantize_*`
+take an integer or real operand; `from_bits_*` takes an integer bit word and yields the
+storage sort. Boolean arithmetic, non-boolean conditions, mismatched callback signatures,
+`as` casts, named constants (`const`/`static`/`use` and paths such as `PI`), qualified paths
+other than the `Matrix::from_fn` tail, field access, mutation, loops, `match`, macros, arrays
+and tuples outside their whitelisted positions are rejected. Integer `/` and `%` are rejected
+because Rust truncates them while canonical integer operations are explicit floor operations
+available through `floor_div` and `floor_mod`. Non-`f64` float suffixes, unsupported integer
+suffixes, out-of-range integer literals and non-finite float literals are rejected.
+
+The frontend preserves mathematical direction: operand order in binary nodes is the source
+order, comparison directions are not rewritten, unary negation and subtraction remain
+distinct, and Rust `f64` literals convert to the exact binary64 value in ideal-real
+arithmetic (for example `0.1` becomes `3602879701896397 * 2^-55`). All diagnostics for the
+source and manifest are collected deterministically and malformed source, malformed manifest
+JSON and semantic rejections are separate frontend errors; the frontend emits no `PASS`,
+`FAIL` or `INCONCLUSIVE` verdict and cannot authorize assembly or artifact attribution.
+
+`FrozenOpSpec` carries the canonical immutable `OpSpec` values plus declaration names.
+`to_json_value()` and `to_json_pretty()` render a deterministic inspection projection with
+all four dimensions (`domain`, `math`, `numerics`, `effects`) and the format tag
+`verikernel.opspec.frozen.v1`. That projection is for inspection and freezing only; it is not
+a proof-carrying wire format and is not read by the certified acceptance path.
+
+The syntax-to-`OpSpec` conversion remains a trusted boundary if a proof is attributed to the
+original Rust source: `syn` does not prove type inference, constant meaning, or helper
+inlining equivalence, and this frontend is not Verus-verified. Its accepted source subset is
+an untrusted frontend convenience, not a guarantee that every Rust program is accepted. Finite reduction and
+recurrence nonemptiness/definedness obligations (`sum` requires `lo < hi`, `fold`/`scan`
+require `lo <= hi`, and undefined operations such as division by zero are rejected by
+`formula_defined`) remain canonical specification obligations. Only the explicit subset above
+is accepted; other canonical expression variants (for example non-sum `ReduceKind`s or
+arbitrary-rank matrix indexing) are not produced by source syntax yet.
+
 ## Public cutover and residual trust
 
 The current repository still accepts the legacy CLI inputs (`--ir`, `--proof`) and
@@ -204,7 +299,7 @@ acceptance is not broadened to the generic `OpSpec` language in this change.
 The planned cutover — not yet enforced in this tree — is **PTX-only** input routed through the
 shared generic semantics, retiring legacy `--ir`, `--lifted` projection replay and the legacy
 proof protocol rather than wrapping them in a new façade. The remaining trusted links are the
-thin syntax-to-`OpSpec` frontend (if any), Verus/Z3, the checker/emitter proof and the
+untrusted syntax-to-`OpSpec` frontend boundary, Verus/Z3, the checker/emitter proof and the
 PTX/hardware semantics owners. The reviewed hardware component handoff and removal of the five
 remaining `spec_model` runtime helpers belong to the next hardware-owned change, not this
 specification seam. Other obsolete dependencies from the earlier architecture remain outside
