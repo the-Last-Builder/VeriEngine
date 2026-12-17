@@ -1575,15 +1575,8 @@ fn tagged_unique_and_exact_bits_reject_extra_fields() -> TestResult {
     Ok(())
 }
 
-// Exhaustive declaration/schema boundary for `prepare_manifest`: malformed JSON, missing or
-// unknown fields, duplicate dim/buffer/cross-table names, inverted/zero bounds, non-integer
-// `binds_dim`, invalid ranges or ranges on output-only buffers, unknown dims, zero divisors,
-// exact division not guaranteed by `multiple_of`, uniqueness only on read-only integer buffers
-// with representable sentinel, protection only on in-out, reserved-name collisions, output
-// coverage (missing/unknown/duplicate/empty), accumulator dtype restrictions, negative tolerances,
-// mode/policy incompatibility, bounded integer outputs, and output-tolerance override targets or
-// duplicates. Each case asserts a diagnostic substring so manifest validation cannot silently
-// accept a weakened or ambiguous contract.
+// Check rejection and a diagnostic substring for representative manifest schema and
+// declaration errors, including zero divisors and duplicate tolerance overrides.
 #[test]
 fn malformed_manifest_is_rejected_before_lowering() -> TestResult {
     let base = manifest_from_json(MATRIX_MANIFEST)?;

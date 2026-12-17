@@ -6,7 +6,7 @@
 //! Reading path: fixtures `MATH`/`SPEC`/`LAUNCH`/`PTX` model a matrix-shaped copy accepted by
 //! inspection, while `mod copy` supplies the slice-based `COPY_SOURCE`/`COPY_MANIFEST` fixture
 //! shared with `tests/math_frontend.rs`. Positive tests call `verikernel_cli::inspect` directly
-//! and assert the exact typed launch and `KernelProgram` output. Negative groups pin three
+//! and check selected `CoreLaunch` and `KernelProgram` fields. Negative groups pin three
 //! distinct boundaries: malformed launch JSON/schema, well-formed but unsupported launch or
 //! target metadata, and PTX text that deviates from the canonical straight-line subset. The last
 //! two tests run the compiled `verikernel` binary to check read-only behaviour, the fixed
@@ -184,9 +184,8 @@ fn inspect_does_not_infer_buffer_ids_or_repair_the_program() -> Result<(), Strin
     Ok(())
 }
 
-// Each rejected case checks the error class substring. Malformed launch/schema errors are
-// distinct from header/launch mismatches and from well-formed unsupported metadata, so a
-// negative test cannot pass by failing for the wrong reason.
+// Check that the error contains the expected substring. A match such as `PTX` does not
+// uniquely identify the reason for rejection.
 fn rejected(ptx: &str, launch: &str, reason: &str) {
     let error = inspect(ptx, MATH, SPEC, launch)
         .err()
