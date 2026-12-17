@@ -623,7 +623,7 @@ pub open spec fn eval_expr(
         },
         Expr::Quantize { to, arg } => {
             let n = value_to_number(eval_expr(s, inp, coords, locals, &*arg));
-            if n.valid {
+            if n.valid && to.nearest_ok(n.x) {
                 Value::Int(to.nearest(n.x))
             } else {
                 Value::Invalid

@@ -15,7 +15,7 @@ pub ghost struct InputState {
 }
 
 /// Concrete safe execution observation: accumulator storage, final bit patterns and physical
-/// write counts for every declared buffer coordinate.
+/// write counts. Undeclared buffer IDs and out-of-shape coordinates must have zero writes.
 pub ghost struct Execution {
     pub acc_dtype: Storage,
     pub bits: spec_fn(u32, Seq<int>) -> int,
@@ -110,6 +110,7 @@ pub open spec fn output_def_well_formed(s: &OpSpec, target: u32, body: &Expr) ->
 }
 
 pub open spec fn math_well_formed(s: &OpSpec) -> bool {
+    &&& s.math.outputs@.len() > 0
     &&& forall|oi: int|
         #![trigger s.math.outputs@[oi]]
         0 <= oi < s.math.outputs@.len() ==> {
@@ -206,9 +207,9 @@ pub open spec fn effects_well_formed(s: &OpSpec) -> bool {
             let b = &s.domain.buffers@[bid];
             match access_at(s, bid) {
                 Some(acc) => !null_slot_protected_at(s, bid) || (b.shape@.len() > 0
-                    && !matches!(
+                    && matches!(
                     acc,
-                    Access::In,
+                    Access::InOut,
                 )),
                 None => false,
             }
@@ -437,36 +438,40 @@ pub open spec fn old_bits(inp: &InputState, bid: int, coords: Shape) -> int {
     (inp.tensors)(bid as u32).get(coords)
 }
 
-/// Write-effect obligations: no out-of-bounds writes, no writes to read-only or protected
-/// locations (with protected state bits preserved), and exactly one physical write to every
-/// unprotected `Out`/`InOut` coordinate, including mathematically unchanged states and every
-/// secondary output of a multi-output specification.
+/// Write-effect obligations: no writes to undeclared buffer IDs or out-of-bounds coordinates,
+/// no writes to read-only or protected locations (with protected state bits preserved), and
+/// exactly one physical write to every unprotected `Out`/`InOut` coordinate, including
+/// mathematically unchanged states and every secondary output of a multi-output specification.
 pub open spec fn effects_satisfied(s: &OpSpec, inp: &InputState, exec: &Execution) -> bool {
     forall|bi: u32, coords: Shape|
         #![trigger (exec.writes)(bi, coords)]
-        (bi as int) < s.domain.buffers@.len() ==> {
-            let sh = buffer_shape(s, inp, bi as int);
+        {
             let w = (exec.writes)(bi, coords);
-            if inside(sh, coords) {
-                match access_at(s, bi as int) {
-                    Some(Access::In) => w == 0nat && (exec.bits)(bi, coords) == old_bits(
-                        inp,
-                        bi as int,
-                        coords,
-                    ),
-                    Some(Access::Out) => if null_slot_protected_at(s, bi as int) && coords.len() > 0
-                        && coords[0] == 0 {
-                        w == 0nat
-                    } else {
-                        w == 1nat
-                    },
-                    Some(Access::InOut) => if null_slot_protected_at(s, bi as int) && coords.len()
-                        > 0 && coords[0] == 0 {
-                        w == 0nat && (exec.bits)(bi, coords) == old_bits(inp, bi as int, coords)
-                    } else {
-                        w == 1nat
-                    },
-                    None => false,
+            if (bi as int) < s.domain.buffers@.len() {
+                let sh = buffer_shape(s, inp, bi as int);
+                if inside(sh, coords) {
+                    match access_at(s, bi as int) {
+                        Some(Access::In) => w == 0nat && (exec.bits)(bi, coords) == old_bits(
+                            inp,
+                            bi as int,
+                            coords,
+                        ),
+                        Some(Access::Out) => if null_slot_protected_at(s, bi as int) && coords.len()
+                            > 0 && coords[0] == 0 {
+                            w == 0nat
+                        } else {
+                            w == 1nat
+                        },
+                        Some(Access::InOut) => if null_slot_protected_at(s, bi as int)
+                            && coords.len() > 0 && coords[0] == 0 {
+                            w == 0nat && (exec.bits)(bi, coords) == old_bits(inp, bi as int, coords)
+                        } else {
+                            w == 1nat
+                        },
+                        None => false,
+                    }
+                } else {
+                    w == 0nat
                 }
             } else {
                 w == 0nat
@@ -489,8 +494,9 @@ pub open spec fn output_value_ok(
         match resolved_policy(s, bid) {
             Some(policy) => match policy {
                 TolerancePolicy::ExactBits => {
+                    &&& reference_bits_defined(b.dtype, ref_v)
                     &&& bits == reference_bits(b.dtype, ref_v)
-                    &&& (!s.numerics.require_finite || b.dtype.finite(bits))
+                    &&& b.dtype.finite(bits)
                     &&& (!s.numerics.require_finite || reference_finite_storable(b.dtype, ref_v))
                 },
                 TolerancePolicy::Bounded { abs_tol: _, rel_tol: _, scale: _ } => {
@@ -506,8 +512,9 @@ pub open spec fn output_value_ok(
     }
 }
 
-/// Per-output numeric obligation for every unprotected output coordinate, using each output's
-/// resolved tolerance policy and including exact-bit, bounded, finite and both-scale conditions.
+/// Per-output numeric obligation for every output coordinate, including protected `InOut`
+/// coordinates, using each output's resolved tolerance policy and including exact-bit, bounded,
+/// finite and both-scale conditions. Protected `Out` declarations are rejected by well-formedness.
 pub open spec fn outputs_numeric_satisfied(s: &OpSpec, inp: &InputState, exec: &Execution) -> bool {
     forall|oi: int|
         #![trigger s.math.outputs@[oi]]
@@ -516,14 +523,7 @@ pub open spec fn outputs_numeric_satisfied(s: &OpSpec, inp: &InputState, exec: &
             if 0 <= o.target < s.domain.buffers@.len() {
                 let sh = buffer_shape(s, inp, o.target as int);
                 forall|p: Shape|
-                    inside(sh, p) && !protected_location(s, o.target as int, p) ==> output_value_ok(
-                        s,
-                        inp,
-                        exec,
-                        o.target as int,
-                        p,
-                        &o.body,
-                    )
+                    inside(sh, p) ==> output_value_ok(s, inp, exec, o.target as int, p, &o.body)
             } else {
                 false
             }

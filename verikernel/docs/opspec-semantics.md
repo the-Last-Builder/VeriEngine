@@ -1,12 +1,15 @@
-# Declarative OpSpec semantics and legacy field mapping
+# Declarative OpSpec semantics and legacy schema coverage audit
 
 This document describes the immutable `OpSpec` model in
-[`spec_model/src/opspec`](../spec_model/src/opspec/) and maps every field of the legacy
-`spec_io` JSON specification and launch binding to its meaning or rejection rule. The
-mathematical definitions are independent pure Verus `spec fn`s over constructible Rust
-data; no checker, search procedure, witness hint, simulation, digest or structural-match
-predicate is part of the specification. This change does not broaden `certified`
-acceptance.
+[`spec_model/src/opspec`](../spec_model/src/opspec/) and audits every legacy
+`spec_io` JSON field against its canonical meaning or rejection rule. The audit is a semantic
+coverage check: it ensures that accepted fields cannot be silently ignored. It is **not** a
+compatibility layer or a promise that legacy inputs remain supported. The target verification
+input is PTX plus a caller-fixed canonical `OpSpec` and `LaunchBinding`.
+
+The mathematical definitions are independent pure Verus `spec fn`s over constructible Rust data.
+No checker, search procedure, witness hint, simulation, digest, structural match, or historical
+pass record is part of the specification. This change does not broaden `certified` acceptance.
 
 ## Canonical structure
 
@@ -14,43 +17,71 @@ acceptance.
 
 | Dimension | Canonical fields | Meaning |
 |---|---|---|
-| Domain | `Domain { dims, scalars, buffers, constraints }` | Symbolic dimension bounds, scalar declarations and bindings, buffer storage/shapes, input value ranges, uniqueness invariants and explicit boolean input constraints. |
-| Mathematics | `Math { outputs }` | One `OutputDef { target, body }` per output tensor. `body` is a typed generic `Expr` evaluated per output coordinate. |
-| Numerics | `Numerics { mode, min_acc_dtype, require_finite, default_tolerance, output_tolerance }` | Comparison mode, required accumulator precision, finiteness obligation, explicit default tolerance and per-buffer output overrides. |
-| Effects | `Effects { access, null_slot_protected }` | Per-buffer `In`/`Out`/`InOut` effect and protected outermost-axis slot predicate. |
+| Domain | `Domain { dims, scalars, buffers, constraints }` | Symbolic dimension bounds, scalar declarations and bindings, buffer storage/shapes, input value ranges, uniqueness invariants and explicit boolean input constraints. Every legal input must have positive buffer shapes and satisfy all constraints. |
+| Mathematics | `Math { outputs }` | At least one `OutputDef { target, body }`; `body` is a typed generic `Expr` evaluated per output coordinate. Every `Out`/`InOut` buffer has exactly one definition and `In` buffers are never targets. |
+| Numerics | `Numerics { mode, min_acc_dtype, require_finite, default_tolerance, output_tolerance }` | Comparison mode, required accumulator precision, finiteness obligation, explicit default tolerance and per-buffer output overrides. Missing default tolerance is rejected. |
+| Effects | `Effects { access, null_slot_protected }` | Per-buffer `In`/`Out`/`InOut` effect and outermost-axis slot-0 write protection. Protection is allowed only on `InOut` buffers. |
 
 `Expr` is generic expression data, not a fixed operator enum: exact `BoolLit`, `IntLit`,
-`RealLit` (dyadic ideal real), `Dim`, `Scalar`, `Coord`, de Bruijn `Local`, flat
-`Read` indexing into readable old-state tensors, `Length`, `If`, exact unary/binary
-arithmetic and boolean operators, analytic real unary functions, `Cast`, `Quantize`,
-`Decode`, finite `Reduce`, finite `Fold` recurrence and `Let`. Typing (`expr_sort`),
-well-formedness (`well_formed`), domain assumptions, formula definedness, numeric/effect
-obligations and satisfaction predicates are pure Verus definitions over this data. Value
-storage words are exact bit patterns; ideal reals carry a cancellation-free magnitude used
-by the `Magnitude` tolerance scale.
+`RealLit` (dyadic ideal real), `Dim`, `Scalar`, `Coord`, de Bruijn `Local`, flat `Read`
+indexing into readable old-state tensors, `Length`, `If`, exact unary/binary arithmetic and
+boolean operators, analytic real unary functions, `Cast`, `Quantize`, `Decode`, finite
+`Reduce`, finite `Fold` recurrence and `Let`. Typing (`expr_sort`), well-formedness
+(`well_formed`), domain assumptions, formula definedness, numeric/effect obligations and
+satisfaction predicates are pure Verus definitions over this data. Storage words are exact bit
+patterns; ideal reals carry a cancellation-free magnitude used by the `Magnitude` scale.
 
-Satisfaction is layered:
+### Quantization, casts and exact bits
 
-- `well_formed`: structural validity, bound/shape/constraint typing, unique output
-  definitions covering exactly all `Out`/`InOut` buffers, readable-reference restrictions,
-  valid numerics policies and effect declarations.
-- `input_domain_nonempty`: `well_formed` plus existence of a legal `InputState`
-  satisfying all dimension, scalar, tensor, range, uniqueness and explicit constraint
-  assumptions with positive buffer shapes.
-- `formula_defined`: `well_formed`, event-defined constraints and valid typed reference
-  values at every output coordinate for every legal input.
+- `Storage::E2m1x2` coordinates count individual four-bit logical nibbles in low-nibble-first
+  order inside each packed byte. It never counts packed bytes as coordinates.
+- Integer `Cast`/`Quantize` use an explicit total saturating code selection: nearest integer,
+  choosing the even integer on an exact midpoint, clamped to the storage range, then encoded as
+  the unsigned value or two's-complement bit pattern for `I32`. There is no empty choice: for
+  example `U8` preserves 200 and 255, negative real values saturate to code 0, and `I32` rounds
+  -0.25 to code 0.
+- Non-integer storage uses a nearest finite-code relation with sign preservation only for
+  signed-magnitude floating formats (`F16`, `Bf16`, `F32`, `E4m3`, `E5m2`, `E2m1x2`) and an
+  even-code tie-break. `nearest_ok` requires existence and uniqueness of that witness;
+  `Cast`, `Quantize` and exact-bit encoding return undefined/fail when `nearest_ok` does not
+  hold. Binary float casts separately reject overflow to infinity.
+- `TolerancePolicy::ExactBits` additionally requires `reference_bits_defined`: integer outputs
+  need a representable integer reference; non-integer outputs need a valid ideal real with a
+  defined unique nearest code. Exact-bit comparison also requires a finite observed bit word.
+
+## Satisfaction layers
+
+- `well_formed`: structural validity, bound/shape/constraint typing, nonempty output definitions,
+  unique output definitions covering exactly all `Out`/`InOut` buffers, readable-reference
+  restrictions, valid numerics policies and effect declarations. Protected `In`/`Out`
+  declarations are rejected; protected `InOut` is allowed on positive-rank shapes.
+- `input_domain_nonempty`: `well_formed` plus existence of a legal `InputState` satisfying all
+  dimension, scalar, tensor, range, uniqueness and explicit constraint assumptions with positive
+  buffer shapes.
+- `formula_defined`: `well_formed`, event-defined constraints and valid typed reference values at
+  every output coordinate for every legal input.
 - `satisfies(spec, input, execution)`: `spec_valid` (`well_formed` ∧
   `input_domain_nonempty` ∧ `formula_defined`), `input_valid`, and `run_obligations`
   (`effects_satisfied` ∧ `acc_dtype_satisfied` ∧ `outputs_numeric_satisfied`).
-- `behavior_satisfies_spec` is only a property of one fixed input-to-observation mapping.
-  It is not the final concrete-PTX program theorem over every permitted execution; that
-  theorem belongs to the PTX semantics layer.
+- `behavior_satisfies_spec` is only a property of one fixed input-to-observation mapping. It is
+  not the final concrete-PTX program theorem over every permitted execution; that theorem
+  belongs to the PTX semantics layer.
 
-## Legacy `OpSpec` field mapping
+For every output coordinate, including protected `InOut` coordinates, `output_value_ok` requires
+either exact canonical bits (`ExactBits`) or a finite decoded storage value satisfying
+`|observed - reference| <= abs_tol + rel_tol * scale` (`Bounded`). Both the `Exact` and
+`Magnitude` scales are defined and tested. When `require_finite` is set, reference values must
+also be finite-storable. For protected `InOut` coordinates, the independent physical obligations
+(zero writes and preserved old bits) and the mathematical new-state obligation are both checked;
+an execution cannot satisfy a formula that declares 9 for a protected coordinate whose preserved
+old bits are 4.
 
-The legacy JSON schema is in [`spec_io/src/lib.rs`](../spec_io/src/lib.rs). The table maps
-each field to the canonical model. Any unsupported construct is rejected by a thin
-frontend; it is never silently dropped.
+## Legacy `OpSpec` field mapping (coverage audit)
+
+The legacy JSON schema is in [`spec_io/src/lib.rs`](../spec_io/src/lib.rs). The tables below
+record, for every field of the old schema, either its canonical mathematical/contract meaning or
+the reason a thin frontend must reject it. Rejection is explicit; unsupported fields are never
+dropped silently.
 
 ### Top-level fields
 
@@ -60,7 +91,7 @@ frontend; it is never silently dropped.
 | `dims` | Mapped to `Domain.dims` as dense zero-based IDs in declaration order. |
 | `params` | Mapped to `Domain.buffers` and `Domain.scalars` in declaration order; dense IDs replace names. Buffer and scalar namespaces remain separate. |
 | `numerics` | Mapped to `Numerics`; see the numerics table. |
-| `math` | Mapped to `Math.outputs` by inlining the pure expression DAG into one output body/side-effect definition per output buffer, or rejected if it cannot be represented. Legacy intermediate node names do not become a trusted operator enum. |
+| `math` | Mapped to `Math.outputs` by inlining pure expression DAG nodes into output definitions and effects. Legacy intermediate node names never become a trusted operator enum. Missing outputs, duplicate outputs, or unsupported constructs are rejected. |
 
 ### `dim` bounds
 
@@ -77,9 +108,9 @@ frontend; it is never silently dropped.
 |---|---|
 | buffer `name` | Mapped to a dense buffer ID; duplicate/empty names are frontend rejection errors. |
 | `dtype` | `Storage` element encoding; integer storages yield exact integer reads and non-integer/quantized storages yield exact decoded ideal reals. |
-| `shape` | `Vec<Extent>` exact symbolic extent expressions (`Const`, `Dim`, exact `Div`, `Cdiv`, `Add`, `Mul`, `CeilDiv`). Referenced dimension IDs must exist; divisors must be positive; exact division requires the dimension's equality or `multiple_of` guarantee. Shapes must be positive on every legal input. |
+| `shape` | `Vec<Extent>` exact symbolic extent expressions (`Const`, `Dim`, exact `Div`, `Cdiv`, `Add`, `Mul`, `CeilDiv`). Referenced dimension IDs must exist; divisors must be positive; exact division requires the dimension's equality or `multiple_of` guarantee. Shapes must be positive on every legal input. **Packed `E2m1x2` exception:** legacy storage extents count packed bytes, with two four-bit logical lanes per byte. Canonical coordinates count logical nibbles (low lane first). A frontend must therefore expand an `E2m1x2` storage extent along its last axis to `2 * extent` for readable logical tensors; copying legacy extents would drop a lane. Legacy output shape checking instead converts a logical last extent `K` to `ceil(K/2)` packed bytes and does not define the high nibble for odd `K`. Until an explicit padding contract exists, reject any `E2m1x2` configuration whose logical last extent is odd; for even logical widths map to `2 * packed_extent` logical coordinates in low-nibble-first order. |
 | `access` | `Effects.access`: `In` read-only input/old state, `Out` write-only output, `InOut` read old state and complete write of new state. |
-| `null_slot_protected` | `Effects.null_slot_protected`; when true, physical writes to coordinates with outermost-axis index `0` are forbidden even when writing the old value. For `InOut` those protected bits must also remain equal to the old state bits. True on `In` is rejected as redundant. |
+| `null_slot_protected` | `Effects.null_slot_protected`; when true on `InOut`, physical writes to coordinates whose outermost-axis index is `0` are forbidden, old bits must be preserved, and the output formula remains checked at those coordinates. Legacy true on `In` is rejected as redundant; legacy true on `Out` is rejected because an unwritten `Out` location has no defined old-state justification or complete-write semantics. |
 | `elem_invariant` (`Unique`, `UniqueExcept{value}`) | Mapped to `BufferDecl.elem_invariant`; allowed only on integer `In` buffers. `UniqueExcept` checks the sentinel is representable in the storage dtype. It constrains decoded integer values at distinct coordinates. |
 | `value_range` | Mapped to `BufferDecl.value_range` exact dyadic closed range; allowed only on `In`/`InOut` buffers (rejected on `Out`, rejected if `lo > hi`). It constrains decoded input/old-state values. |
 | `tolerance` | Per-output override, mapped into `Numerics.output_tolerance[buffer_id]`; forbidden on `In` buffers. See numerics table. |
@@ -98,71 +129,79 @@ frontend; it is never silently dropped.
 
 | Legacy field | Canonical meaning / disposition |
 |---|---|
-| `mode: exact_bitwise` | `Mode::ExactBitwise`: every output compares equal to the determined canonical storage bit encoding (`reference_bits`). Resolved policies must be `ExactBits`; bounded overrides are rejected as ambiguous. |
+| `mode: exact_bitwise` | `Mode::ExactBitwise`: every resolved policy must be `ExactBits`; bounded overrides are rejected as ambiguous. |
 | `mode: exact_algebraic` | `Mode::ExactAlgebraic`: outputs use each resolved policy. `Bounded` is allowed only on non-integer output storages; integer outputs require `ExactBits` (a bounded tolerance on an integer output is rejected rather than ignored). |
-| `min_acc_dtype` | `Numerics.min_acc_dtype`; must be `F16`, `Bf16` or `F32`. `acc_dtype_ok` requires the execution accumulator dtype to equal or dominate both fraction and exponent width of the required dtype. |
-| `require_finite` | `Numerics.require_finite`; when true, every non-protected output bit word must be finite in its storage encoding and every reference value must be finite-storable (binary float references must fit finite range instead of overflowing on cast). |
+| `min_acc_dtype` | `Numerics.min_acc_dtype`; legacy validation accepts `F16` or `F32` (canonical `Storage` also supports `Bf16`). `acc_dtype_ok` requires the execution accumulator dtype to equal or dominate both fraction and exponent width of the required dtype. |
+| `require_finite` | `Numerics.require_finite`; when true, every output bit word must be finite in its storage encoding and every reference value must be finite-storable (binary float references must fit finite range instead of overflowing on cast). |
 | `tolerance` (absent/`null`) | **Rejected.** `Numerics.default_tolerance` must be `Some(policy)`; missing tolerance is never interpreted as an unbounded finite contract. |
 | `abs_tol`, `rel_tol` | Exact nonnegative dyadic values in `TolerancePolicy::Bounded`; negative values are rejected by `policy_well_formed`. |
 | `scale: exact` | `ToleranceScale::Exact`: `scale = |reference|`. |
 | `scale: magnitude` | `ToleranceScale::Magnitude`: `scale = cancellation-free reference magnitude` accumulated from operand magnitudes. |
 | `per-buffer tolerance` | `output_tolerance[buffer_id]` override; resolution is `override.or(default)`. Every output must resolve to a policy; no output obligation is skipped. |
 
-For each non-protected output coordinate, `output_value_ok` requires either exact canonical
-bits (`ExactBits`) or finite decoded storage value satisfying
-`|observed - reference| <= abs_tol + rel_tol * scale` (`Bounded`). Both scales are defined
-and tested.
+### `MathOp` variants (field-level coverage)
+
+Legacy variants are not retained as a trusted operator enum. Each row lists every legacy field
+and its canonical expression or contract obligation; unsupported field combinations must be
+rejected by the thin frontend rather than omitted.
+
+| Legacy `MathOp` | Fields | Generic representation / rejection rule |
+|---|---|---|
+| `Pointwise` | `out`, `func`, `inputs`, `const_f64` | `out` is the output buffer definition (`Out`/`InOut`). `func` expands to `Expr::Unary`/`Binary`/`If`; `CastBf16`/`CastF16`/`CastF32` map to `Expr::Cast`; `Softcap`/`Scale` use `const_f64`; `Where` uses `If`; comparisons produce booleans; integer-only `FloorDiv`/`Mod` require integer inputs. `inputs` cover every read; arity/type mismatches are rejected. `const_f64` must be finite and converts to an exact dyadic `RealLit`. |
+| `Reduce` | `out`, `input`, `kind`, `eps`, `axis`, `keepdims` | `kind` maps `Sum`/`Max`/`Min` to finite `Expr::Reduce`; `AbsMax` composes `Max` with `Abs`; `MeanSq` composes `Sum` of squares with division by extent and explicit `eps`. `axis` selects the reduced coordinate(s); `keepdims` determines the output shape mapping. Reduction ranges must be nonempty and positive under `Domain`; empty/undefined ranges and unsupported axes are rejected. |
+| `Contract` | `out`, `lhs`, `rhs`, `transpose_rhs`, `lhs_index`, `rhs_index` | `out` is defined by `Expr::Reduce(Sum)` over the contraction extent with `Expr::Read` indexing; `transpose_rhs` swaps index roles; optional `lhs_index`/`rhs_index` gate terms via explicit index-buffer reads and domain constraints. Non-rectangular or unsupported grouped layouts are rejected. |
+| `Dequant` | `out`, `codes`, `scales`, `format`, `tensor_scale` | `out` body expands `format` into per-element `Decode` of codes and scales with explicit block arithmetic. `Nvfp4Ue4m3B16` uses two logical `E2m1x2` nibbles per byte with `ue4m3` block scale per 16 elements; `Mxfp8Ue8m0B32` uses `e4m3` codes with `ue8m0` scale per 32 elements (`raw=0` denotes `2^-127`). Optional `tensor_scale` adds a read scale term. Packed widths/padding must satisfy the `E2m1x2` rule above; unsupported formats or odd padded widths are rejected. |
+| `Attention` | `out`, `q`, `k`, `v`, `scale`, `causal`, `swa_window`, `varlen_cu_seqlens`, `out_lse`, `page_table`, `kv_lens`, `score_softcap`, `score_bias`, `sinks` | `out` is the attention output; `q`/`k`/`v` are reads; `scale` is an exact `RealLit`; `causal` and `swa_window` become explicit `If` masks over indices; `varlen_cu_seqlens` supplies per-sequence bounds; `page_table` maps key indices through a read page-table buffer; `kv_lens` bounds legal key indices and masks; `score_softcap` is an explicit analytic expression; `score_bias` is an additive read term; `sinks` adds explicit denominator terms; `out_lse` adds an independent output definition with its own complete write and numeric obligations. No field may be ignored; unsupported layouts are rejected. |
+| `ChunkedWy` | `out`, `state_inout`, `u`, `w`, `q`, `a`, `k_tail_t`, `p`, `decay`, `seq_starts`, `seq_counts` | `out` is the primary output; `state_inout` must be `InOut` and has both old-state reads and a new-state output definition (including protected-coordinate agreement); recurrence maps to `Expr::Fold`; `u`/`w`/`q`/`a`/`k_tail_t`/`p`/`decay` are reads; `seq_starts`/`seq_counts` bound per-sequence recurrence ranges. Unsupported sequence/state layouts are rejected. |
+| `CausalConv1d` | `out`, `state_inout`, `input`, `weight`, `slot_ids`, `positions`, `window`, `scale`, `null_slot_id` | `out` is the convolution output built from indexed `Read`/`Fold`/`Reduce` terms; `state_inout` is `InOut` with explicit old/new state definitions; `input`/`weight`/`positions` are reads; `slot_ids` is an integer `In` index buffer with effective `UniqueExcept{null_slot_id}` invariant (explicit or CausalConv1d default). `window` must be `>= 1` and bounds the finite window; `scale` is an exact `RealLit`. `null_slot_id` is representable only when it equals `0`, mapping to outermost-axis slot-0 protection; any nonzero `null_slot_id` is rejected because canonical protection is slot 0 only. The `slot_ids` uniqueness sentinel must equal `null_slot_id`. |
+| `Gather` | `out`, `table`, `indices`, `axis`, `batch_dims` | `out` uses indexed `Expr::Read` into `table` selected by `indices`; `axis` is normalized, `batch_dims` fixes the leading batch coordinates. Index bounds must be encoded in `Domain` constraints or proved defined; unconstrained/out-of-range indices are rejected rather than silently allowed. |
+| `Reshape` | `out`, `input`, `shape` | `shape` entries parse to `Extent`; `out` uses flat-index arithmetic over `input`; element-count equality and all extents must be positive and provable under `Domain`, otherwise rejected. |
+| `Transpose` | `out`, `input`, `perm` | `perm` must be a complete permutation; `out` reads `input` with permuted coordinate order. Invalid permutations/rank mismatches are rejected. |
+| `Slice` | `out`, `input`, `axis`, `start`, `end` | `axis` is normalized; `start`/`end` are symbolic extents; output shape is the sliced difference; reads add the start offset. Out-of-bounds/non-positive slices or unrepresentable symbolic lengths are rejected. |
+| `Concat` | `out`, `inputs`, `axis` | `out` shape uses `Extent::Add` along `axis`; non-concat axes must match; each read applies the concatenation prefix offset. Empty inputs/rank mismatch are rejected. |
+| `Scatter` | `out`, `base`, `indices`, `values`, `axis`, `batch_dims`, `mode`, `null_index` | `out` is a complete output definition; `base`/`indices`/`values` are reads; `mode=write` stores `values`, `mode=add` adds to `base`; `axis`/`batch_dims` map coordinates. Optional `null_index` is an explicit sentinel guarded by `If` and an index `UniqueExcept`/uniqueness domain invariant; colliding writes must be excluded by `Domain` or rejected. In-place `out == base` requires old-state reads and complete effects. |
+| `TopK` | `out_values`, `out_indices`, `input`, `k`, `axis`, `largest` | `out_values` and `out_indices` are independent optional outputs with complete writes when present; `input` is read; `k` and `axis` bound the finite selection; `largest=true` selects descending order and `largest=false` ascending order via explicit reductions/folds. No stored top-k oracle is trusted; invalid `k`/`axis`/ordering combinations are rejected. At least one output must exist. |
+| `Quantize` | `out_codes`, `out_scales`, `out_tensor_scale`, `input`, `format` | `out_codes` and `out_scales` are complete outputs, and optional `out_tensor_scale` is a third complete output when present; `input` is read; `format` expands `Nvfp4Ue4m3B16` or `Mxfp8Ue8m0B32` into explicit `Quantize`/`Decode`/`Cast` and exact block-scale arithmetic. Block packing must obey the `E2m1x2` nibble/padding rule; unsupported formats or odd padded logical widths are rejected. |
 
 ### Effects and complete writes
 
 | Legacy field | Canonical meaning / disposition |
 |---|---|
-| `math` output names / multi-output ports | Every `Out`/`InOut` buffer has exactly one `OutputDef`; duplicate targets, missing writable output definitions and `In` targets are rejected by `math_well_formed`. Secondary outputs (for example indices/scales/LSE-style extra buffers) are independent complete outputs. |
-| `In` buffer | Readable old state; `effects_satisfied` requires physical write count `0` at every coordinate and final bits equal to input bits. |
-| `Out` buffer | Readable reference definition; every unprotected in-bounds coordinate requires physical write count exactly `1`; out-of-bounds write count must be `0`. |
-| `InOut` buffer | Readable old state and complete new state; every unprotected coordinate requires physical write count exactly `1` and numeric match to the new reference, even if the new mathematical value equals the old value. Protected coordinates require write count `0` and preserved old bits. |
-| Protected location | `In` buffers are fully protected. `null_slot_protected` protects outermost coordinate `0`; writes are forbidden even if the written value equals the old value. Protected output coordinates are excluded from output-value comparison and write coverage. |
-
-### Legacy `MathOp` variants
-
-Legacy variants are not retained as a trusted operator enum. They lower to generic
-expressions and output/effect declarations, or are rejected when the thin frontend cannot
-prove a lossless translation.
-
-| Legacy `MathOp` | Generic representation |
-|---|---|
-| `Pointwise` arithmetic/comparison/select | `Expr::Unary` / `Expr::Binary` / `Expr::If` over indexed reads and literals. `CastBf16/F16/F32` map to `Expr::Cast`; `Softcap`, `Scale`, analytic functions map to exact unary/binary expressions. |
-| `Reduce` (`Sum`, `Max`, `Min`, `MeanSq`, `AbsMax`) | `Expr::Reduce` over a finite integer range; `MeanSq` composes `Reduce(Sum)` over squared values with real division and explicit epsilon. Negative or empty ranges are undefined and rejected by formula definedness where required. |
-| `Contract` | `Expr::Reduce(Sum)` over the contraction axis with `Expr::Read` indexing of both operands and transposition expressed by index order; grouped/indexed contraction uses explicit index-buffer reads. |
-| `Dequant` / `Quantize` | Explicit `Expr::Decode` and `Expr::Quantize` (finite nearest storage bits) plus `Expr::Cast`; no implicit numeric conversion. Block formats are frontend concerns and must expand to exact per-element scale/code expressions or be rejected. |
-| `Attention` | Scaled dot-product attention expressed from `Read`, `Reduce`, `Fold`, `If` causal/window masks, analytic `Exp`, optional bias/sink terms and optional LSE output definition. No built-in operator oracle exists. |
-| `ChunkedWy` | Recurrence expressed with `Expr::Fold` and explicit state `InOut` buffer definitions; unsupported shapes/fields are rejected by the frontend. |
-| `CausalConv1d` | Sliding-window `Expr::Fold`/`Reduce` over indexed input/weight reads with explicit positions and `InOut`/protected null-slot effect semantics. |
-| `Gather` / `Scatter` | Indexed `Expr::Read` with checked index values; scatter writes are represented by explicit output definitions and complete-write effects (protected/index invariants must be stated in the domain). |
-| `Reshape` / `Transpose` / `Slice` / `Concat` | Symbolic `Extent` shape constraints plus flat index arithmetic in `Expr::Read` / `Expr::Length`; rank/shape mismatches are rejected by typing/definedness. |
-| `TopK` | Explicit per-output definitions for values and indices using bounded reductions/folds and integer comparison/order expressions; not a trusted top-k oracle. |
+| `math` output names / multi-output ports | Every `Out`/`InOut` buffer has exactly one `OutputDef`; duplicate targets, missing writable output definitions and `In` targets are rejected by `math_well_formed`. Secondary outputs (for example indices/scales/LSE-style extra buffers) are independent complete outputs. At least one output definition is required; an empty mathematical contract is rejected. |
+| `In` buffer | Readable old state; `effects_satisfied` requires physical write count `0` at every coordinate (and at every out-of-bounds coordinate) and final bits equal to input bits. |
+| `Out` buffer | Readable reference definition; every in-bounds coordinate requires physical write count exactly `1`; out-of-bounds write count must be `0`. `null_slot_protected` is rejected on `Out`. |
+| `InOut` buffer | Readable old state and complete new state; every unprotected coordinate requires physical write count exactly `1` and numeric match to the new reference, even if the new mathematical value equals the old value. |
+| Protected `InOut` location | `null_slot_protected` protects outermost coordinate `0`: physical writes are forbidden even if the new value equals the old value, old bits are preserved, and the mathematical output definition still must agree with the final bits (which are the old bits). |
+| Undeclared buffer ID | Physical write count must be `0` for every coordinate of every buffer ID outside the declared buffer table; undeclared writes make `effects_satisfied` false. |
 
 ### Legacy `LaunchBinding` fields
 
-Launch binding remains separate from the mathematical `OpSpec` and is not broadened by
-this change. The following fields are recorded so a thin frontend cannot silently drop a
-launch constraint:
+Launch binding remains separate from the mathematical `OpSpec` and is not broadened by this
+change. The following fields are audited so a thin frontend cannot silently drop a launch
+constraint. `LaunchBinding` has no `maxnreg` field.
 
 | Legacy field | Disposition |
 |---|---|
-| `entry`, `target_sm`, `block`, `grid` | Contract/launch data checked by the launch contract layer; not part of mathematical satisfaction. |
-| `cuda_minor_version`, `static_smem_bytes`, `dynamic_smem_bytes`, `max_smem_limit`, `maxnreg` | Resource/ABI contract values; unsupported values must be rejected by the launch frontend rather than ignored. |
-| `cluster_ctas`, `non_portable_cluster_optin`, `pdl`, `pdl_dependent` | Launch scheduling contract; must be validated by the contract layer and matched to the target hardware profile. |
-| `arg_map`, `tensor_maps` | Parameter ordering and TMA descriptor bindings; tensor map geometry must be validated against the canonical buffer shape/storage. |
-| `multi_gpu` | SPMD topology and symmetric view contract; outside the single-kernel mathematical `OpSpec` proof and must be validated explicitly by the multi-GPU contract layer. |
+| `entry`, `target_sm`, `cuda_minor_version`, `block`, `grid` | Contract/launch data checked by the launch contract layer; not part of mathematical satisfaction. Target architecture and ABI values must match the selected hardware profile. |
+| `static_smem_bytes`, `dynamic_smem_bytes`, `max_smem_limit` | Shared-memory and resource contract values; checked against the target profile; unsupported limits are rejected by the launch frontend rather than ignored. |
+| `cluster_ctas`, `non_portable_cluster_optin`, `pdl`, `pdl_dependent` | Cluster and scheduling contract; validated by the contract layer and matched to target hardware capabilities. |
+| `arg_map` | Positional parameter mapping from PTX parameters to `OpSpec` buffer/scalar names, `"zero"` or `tensor_maps` keys; complete coverage and ordering must match the program ABI or be rejected. |
+| `tensor_maps` | TMA descriptor bindings; each `TensorMapBinding` has `buffer`, `box_dims`, `elem_strides`, `swizzle`, `interleave`, `oob_fill`. Geometry must validate against canonical buffer shape/storage. `interleave` other than `none` is rejected by tile-geometry validation; `swizzle` maps `none`/`b32`/`b64`/`b128`; `oob_fill` maps `zero`/`nan_request_zero_fma`. |
+| `multi_gpu` | Multi-GPU SPMD contract with `world_dim`, `rank_param`, `buffer_views` (`local_slice`/`peer_table`/`multicast` with their `buffer` binding) and `sync_channels` (`max_ctas`, `epoch_param`, and `peer_mailbox`/`multicast_counter` parameters). Outside single-kernel mathematical `OpSpec` proof; must be validated explicitly by the multi-GPU contract layer, and unsupported views/channels are rejected. |
 
 ## Public cutover and residual trust
 
-The enforced verification path is **PTX-only**: the legacy `--ir` structured input,
-`--lifted` projection replay and legacy proof protocol are retired rather than wrapped in a
-new façade over the old verifier. `spec_model` now carries the independent generic
-specification semantics above; `certified` acceptance is not broadened to this generic
-language in this change. The remaining trusted links are the thin syntax-to-`OpSpec`
-frontend (if any), Verus/Z3, the checker/emitter proof and PTX/hardware semantics owners.
-The reviewed hardware component handoff and removal of the five remaining `spec_model`
-runtime helpers belong to the next hardware-owned change, not this specification seam.
+The current repository still accepts the legacy CLI inputs (`--ir`, `--proof`) and
+`verify --lifted`; those paths are unchanged by this specification change.
+`verify --lifted` only replays the safety, numeric and functional projections and its `PASS`
+does not authorize assembly, artifact attribution or a VeriEngine candidate. `certified`
+acceptance is not broadened to the generic `OpSpec` language in this change.
+
+The planned cutover — not yet enforced in this tree — is **PTX-only** input routed through the
+shared generic semantics, retiring legacy `--ir`, `--lifted` projection replay and the legacy
+proof protocol rather than wrapping them in a new façade. The remaining trusted links are the
+thin syntax-to-`OpSpec` frontend (if any), Verus/Z3, the checker/emitter proof and the
+PTX/hardware semantics owners. The reviewed hardware component handoff and removal of the five
+remaining `spec_model` runtime helpers belong to the next hardware-owned change, not this
+specification seam. Other obsolete dependencies from the earlier architecture remain outside
+this seam and must be retired explicitly rather than relied on here.

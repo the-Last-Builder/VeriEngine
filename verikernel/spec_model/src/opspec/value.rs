@@ -136,17 +136,95 @@ impl Storage {
         }
     }
 
-    /// Nearest finite code, even low bit on a midpoint, preserving the sign of underflow.
-    /// Quantization saturates. Ordinary casts separately reject overflow to infinity.
+    /// Signed-magnitude floating/quantized encodings reserve the high bit for sign.
+    pub open spec fn signed_magnitude(self) -> bool {
+        matches!(self, Self::F16 | Self::Bf16 | Self::F32 | Self::E4m3 | Self::E5m2 | Self::E2m1x2)
+    }
+
+    pub open spec fn min_int(self) -> int {
+        match self {
+            Self::I32 => -2147483648,
+            _ => 0,
+        }
+    }
+
+    pub open spec fn max_int(self) -> int {
+        match self {
+            Self::U8 => 255,
+            Self::U16 => 65535,
+            Self::U32 => 4294967295,
+            Self::U64 => 18446744073709551615,
+            Self::I32 => 2147483647,
+            _ => 0,
+        }
+    }
+
+    /// Round to the nearest integer, choosing the even integer on an exact midpoint.
+    pub open spec fn round_half_even(x: real) -> int {
+        let f = floor(x);
+        let r = x - f as real;
+        if r < 0.5real {
+            f
+        } else if r > 0.5real {
+            f + 1
+        } else if f == 2 * (f / 2) {
+            f
+        } else {
+            f + 1
+        }
+    }
+
+    /// Total saturating nearest-even code for integer storage formats.
+    pub open spec fn nearest_integer(self, x: real) -> int {
+        let r = Self::round_half_even(x);
+        let lo = self.min_int();
+        let hi = self.max_int();
+        let clamped = if r < lo {
+            lo
+        } else if r > hi {
+            hi
+        } else {
+            r
+        };
+        encode_int(self, clamped)
+    }
+
+    /// Candidate nearest finite code with sign preservation for signed floating formats and
+    /// even-code tie-break on exact midpoints.
+    pub open spec fn nearest_candidate(self, b: int, x: real) -> bool {
+        self.finite(b) && (!self.signed_magnitude() || (b >= self.sign_bit()) == (x < 0real))
+            && forall|c: int| #[trigger]
+            self.finite(c) ==> {
+                let db = abs(self.decode(b) - x);
+                let dc = abs(self.decode(c) - x);
+                db <= dc && (db == dc && c % 2 == 0 ==> b % 2 == 0)
+            }
+    }
+
+    /// Definedness and uniqueness of the nearest finite code relation for non-integer storage.
+    /// Integer storage uses the explicit total `nearest_integer` saturating formula.
+    pub open spec fn nearest_defined(self, x: real) -> bool {
+        exists|b: int|
+            self.nearest_candidate(b, x) && forall|c: int| #[trigger]
+                self.nearest_candidate(c, x) ==> c == b
+    }
+
+    pub open spec fn nearest_ok(self, x: real) -> bool {
+        if self.integer() {
+            true
+        } else {
+            self.nearest_defined(x)
+        }
+    }
+
+    /// Nearest finite code. Integer targets are total and saturating; non-integer targets are
+    /// only meaningful under `nearest_ok`.
     pub open spec fn nearest(self, x: real) -> int {
-        choose|b: int|
-            self.finite(b) && (!(self is Ue4m3 || self is Ue8m0) ==> (b >= self.sign_bit()) == (x
-                < 0real)) && forall|c: int| #[trigger]
-                self.finite(c) ==> {
-                    let db = abs(self.decode(b) - x);
-                    let dc = abs(self.decode(c) - x);
-                    db <= dc && (db == dc && c % 2 == 0 ==> b % 2 == 0)
-                }
+        if self.integer() {
+            self.nearest_integer(x)
+        } else {
+            choose|b: int| self.nearest_candidate(b, x)
+        }
     }
 
     pub open spec fn castable(self, x: real) -> bool {
@@ -196,8 +274,12 @@ impl Number {
     }
 
     pub open spec fn cast(self, t: Storage) -> Self {
-        let x = t.decode(t.nearest(self.x));
-        Self { x, mag: max(self.mag, abs(x)), valid: self.valid && t.castable(self.x) }
+        if self.valid && t.castable(self.x) && t.nearest_ok(self.x) {
+            let x = t.decode(t.nearest(self.x));
+            Self { x, mag: max(self.mag, abs(x)), valid: true }
+        } else {
+            invalid()
+        }
     }
 
     pub open spec fn integral(self) -> bool {
@@ -301,6 +383,20 @@ pub open spec fn reference_value_defined(dtype: Storage, v: Value) -> bool {
     } else {
         match v {
             Value::Real(n) => n.valid && abs(n.x) <= n.mag,
+            _ => false,
+        }
+    }
+}
+
+/// Whether the canonical exact-bit encoding of a reference value is defined: integer outputs
+/// require representable integer values; non-integer outputs require a valid ideal real and a
+/// defined unique nearest finite code.
+pub open spec fn reference_bits_defined(dtype: Storage, v: Value) -> bool {
+    if dtype.integer() {
+        reference_value_defined(dtype, v)
+    } else {
+        match v {
+            Value::Real(n) => reference_value_defined(dtype, v) && dtype.nearest_ok(n.x),
             _ => false,
         }
     }

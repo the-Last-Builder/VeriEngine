@@ -197,9 +197,11 @@ pub enum Expr {
     Unary { unary_op: UnaryOp, arg: Box<Expr> },
     Binary { binary_op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr> },
     /// Explicit storage cast: nearest finite code, reject overflow to infinity for binary floats,
-    /// and return the exact decoded real value.
+    /// require a defined unique nearest code for non-integer storage, and return the exact
+    /// decoded real value.
     Cast { to: Storage, arg: Box<Expr> },
-    /// Explicit quantization: nearest finite saturating storage bit pattern.
+    /// Explicit quantization: saturating nearest-even bit pattern for integer storage and a
+    /// defined unique nearest finite code for non-integer storage.
     Quantize { to: Storage, arg: Box<Expr> },
     /// Decode a finite storage bit pattern into its exact integer/ideal-real value.
     Decode { from: Storage, bits: Box<Expr> },
@@ -219,8 +221,9 @@ pub struct OutputDef {
     pub body: Expr,
 }
 
-/// Mathematical definitions of every output tensor. Every `Out`/`InOut` buffer must have exactly
-/// one output definition and `In` buffers must never be targets.
+/// Mathematical definitions of every output tensor. At least one output definition is required;
+/// every `Out`/`InOut` buffer must have exactly one output definition and `In` buffers must never
+/// be targets.
 #[derive(Debug)]
 pub struct Math {
     pub outputs: Vec<OutputDef>,
@@ -240,7 +243,8 @@ pub enum ToleranceScale {
 pub enum TolerancePolicy {
     /// `|decoded_observed - reference| <= abs_tol + rel_tol * scale`.
     Bounded { abs_tol: CoreDy, rel_tol: CoreDy, scale: ToleranceScale },
-    /// Exact equality with the determined canonical storage bit encoding of the reference.
+    /// Exact equality with the determined canonical storage bit encoding of the reference. The
+    /// canonical encoding must be defined for the reference value.
     ExactBits,
 }
 
@@ -267,7 +271,9 @@ pub struct Numerics {
 #[derive(Debug)]
 pub struct Effects {
     pub access: Vec<Access>,
-    /// When true, writes to coordinates whose outermost axis index is `0` are forbidden.
+    /// When true on an `InOut` buffer, writes to coordinates whose outermost axis index is `0`
+    /// are forbidden; old state bits are preserved and the output formula remains checked at
+    /// those coordinates. Protected `In`/`Out` declarations are rejected by well-formedness.
     pub null_slot_protected: Vec<bool>,
 }
 

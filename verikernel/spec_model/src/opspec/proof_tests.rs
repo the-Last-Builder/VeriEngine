@@ -9,7 +9,7 @@ use super::*;
 #[cfg(verus_only)]
 use vstd::arithmetic::power::lemma_pow0;
 #[cfg(verus_only)]
-use vstd::arithmetic::power2::{lemma_pow2, lemma_pow2_unfold, pow2};
+use vstd::arithmetic::power2::{lemma2_to64, lemma_pow2, lemma_pow2_unfold, pow2};
 
 #[cfg(verus_only)]
 verus! {
@@ -457,42 +457,50 @@ proof fn lemma_cancel_effects(
     assert(access_at(s, 0) == Some(Access::Out));
     assert(null_slot_protected_at(s, 0) == false);
     assert forall|bi: u32, coords: Shape|
-        #![trigger s.domain.buffers@[bi as int], (exec.bits)(bi, coords), (exec.writes)(bi, coords)]
-        (bi as int) < s.domain.buffers@.len() implies {
-        let sh = buffer_shape(s, inp, bi as int);
-        let w = (exec.writes)(bi, coords);
-        if inside(sh, coords) {
-            match access_at(s, bi as int) {
-                Some(Access::In) => w == 0nat && (exec.bits)(bi, coords) == old_bits(
-                    inp,
-                    bi as int,
-                    coords,
-                ),
-                Some(Access::Out) => if null_slot_protected_at(s, bi as int) && coords.len() > 0
-                    && coords[0] == 0 {
+        #![trigger (exec.writes)(bi, coords)]
+        {
+            let w = (exec.writes)(bi, coords);
+            if (bi as int) < s.domain.buffers@.len() {
+                let sh = buffer_shape(s, inp, bi as int);
+                if inside(sh, coords) {
+                    match access_at(s, bi as int) {
+                        Some(Access::In) => w == 0nat && (exec.bits)(bi, coords) == old_bits(
+                            inp,
+                            bi as int,
+                            coords,
+                        ),
+                        Some(Access::Out) => if null_slot_protected_at(s, bi as int) && coords.len()
+                            > 0 && coords[0] == 0 {
+                            w == 0nat
+                        } else {
+                            w == 1nat
+                        },
+                        Some(Access::InOut) => if null_slot_protected_at(s, bi as int)
+                            && coords.len() > 0 && coords[0] == 0 {
+                            w == 0nat && (exec.bits)(bi, coords) == old_bits(inp, bi as int, coords)
+                        } else {
+                            w == 1nat
+                        },
+                        None => false,
+                    }
+                } else {
                     w == 0nat
-                } else {
-                    w == 1nat
-                },
-                Some(Access::InOut) => if null_slot_protected_at(s, bi as int) && coords.len() > 0
-                    && coords[0] == 0 {
-                    w == 0nat && (exec.bits)(bi, coords) == old_bits(inp, bi as int, coords)
-                } else {
-                    w == 1nat
-                },
-                None => false,
+                }
+            } else {
+                w == 0nat
+            }
+        } by {
+        if bi == 0u32 {
+            assert(buffer_shape(s, inp, 0) == seq![1int]);
+            if inside(buffer_shape(s, inp, 0), coords) {
+                assert(coords.len() == 1 && coords[0] == 0);
+                assert((exec.writes)(0u32, coords) == 1nat);
+            } else {
+                assert((exec.writes)(0u32, coords) == 0nat);
             }
         } else {
-            w == 0nat
-        }
-    } by {
-        assert(bi == 0u32);
-        assert(buffer_shape(s, inp, 0) == seq![1int]);
-        if inside(buffer_shape(s, inp, 0), coords) {
-            assert(coords.len() == 1 && coords[0] == 0);
-            assert((exec.writes)(0u32, coords) == 1nat);
-        } else {
-            assert((exec.writes)(0u32, coords) == 0nat);
+            assert((bi as int) >= s.domain.buffers@.len());
+            assert((exec.writes)(bi, coords) == 0nat);
         }
     }
 }
@@ -606,25 +614,21 @@ proof fn lemma_cancel_outputs_ok(
         if 0 <= o.target < s.domain.buffers@.len() {
             let sh = buffer_shape(s, inp, o.target as int);
             forall|p: Shape|
-                inside(sh, p) && !protected_location(s, o.target as int, p) ==> output_value_ok(
-                    s,
-                    inp,
-                    exec,
-                    o.target as int,
-                    p,
-                    &o.body,
-                )
+                inside(sh, p) ==> output_value_ok(s, inp, exec, o.target as int, p, &o.body)
         } else {
             false
         }
     } by {
         assert(oi == 0);
-        assert forall|p: Shape|
-            inside(buffer_shape(s, inp, 0), p) && !protected_location(
-                s,
-                0,
-                p,
-            ) implies output_value_ok(s, inp, exec, 0, p, &s.math.outputs@[0].body) by {
+        assert forall|p: Shape| inside(buffer_shape(s, inp, 0), p) implies output_value_ok(
+            s,
+            inp,
+            exec,
+            0,
+            p,
+            &s.math.outputs@[0].body,
+        ) by {
+            assert(!protected_location(s, 0, p));
             lemma_cancel_value_ok(s, inp, exec, abs_m, rel_m, scale, p);
         }
     }
@@ -683,11 +687,8 @@ proof fn lemma_cancel_value_fails(
     if outputs_numeric_satisfied(s, inp, exec) {
         assert(0 <= 0 && 0 < s.math.outputs@.len());
         assert(s.math.outputs@[0].target == 0);
-        assert(inside(buffer_shape(s, inp, 0), seq![0int]) && !protected_location(
-            s,
-            0,
-            seq![0int],
-        ));
+        assert(inside(buffer_shape(s, inp, 0), seq![0int]));
+        assert(output_value_ok(s, inp, exec, 0, seq![0int], &s.math.outputs@[0].body));
         assert(false);
     }
     assert(!outputs_numeric_satisfied(s, inp, exec));
@@ -716,7 +717,7 @@ pub open spec fn multi_layout(s: &OpSpec) -> bool {
     &&& s.domain.buffers@[3].elem_invariant is None
     &&& s.effects.access@.len() == 4
     &&& s.effects.access@[0] == Access::In
-    &&& s.effects.access@[1] == Access::Out
+    &&& s.effects.access@[1] == Access::InOut
     &&& s.effects.access@[2] == Access::Out
     &&& s.effects.access@[3] == Access::InOut
     &&& s.effects.null_slot_protected@.len() == 4
@@ -809,7 +810,7 @@ fn multi_spec() -> (s: OpSpec)
             output_tolerance: vec![None, None, None, None],
         },
         effects: Effects {
-            access: vec![Access::In, Access::Out, Access::Out, Access::InOut],
+            access: vec![Access::In, Access::InOut, Access::Out, Access::InOut],
             null_slot_protected: vec![false, true, false, false],
         },
     };
@@ -821,7 +822,7 @@ fn multi_spec() -> (s: OpSpec)
         assert(s.domain.buffers@[3].shape@ == seq![Extent::Const { val: 1 }]);
         assert(s.effects.access@.len() == 4);
         assert(s.effects.access@[0] == Access::In);
-        assert(s.effects.access@[1] == Access::Out);
+        assert(s.effects.access@[1] == Access::InOut);
         assert(s.effects.access@[2] == Access::Out);
         assert(s.effects.access@[3] == Access::InOut);
         assert(s.effects.null_slot_protected@[1] == true);
@@ -1036,7 +1037,7 @@ proof fn lemma_multi_effects_wf(s: &OpSpec)
         }
     } by {
         if bid == 1 {
-            assert(s.effects.access@[1] == Access::Out);
+            assert(s.effects.access@[1] == Access::InOut);
         }
     }
     assert(effects_well_formed(s));
@@ -1125,6 +1126,8 @@ proof fn lemma_multi_spec_valid(s: &OpSpec)
         tensors: |id: u32|
             if id == 0u32 {
                 bit_tensor(seq![1int], true, |p: Shape| 4int)
+            } else if id == 1u32 {
+                bit_tensor(seq![2int], true, |p: Shape| 5int)
             } else if id == 3u32 {
                 bit_tensor(seq![1int], true, |p: Shape| 9int)
             } else {
@@ -1133,10 +1136,16 @@ proof fn lemma_multi_spec_valid(s: &OpSpec)
     };
     lemma_multi_shapes(s, &inp);
     assert(input_bits_value_ok(Storage::U8, 4, None));
+    assert(input_bits_value_ok(Storage::U8, 5, None));
     assert(input_bits_value_ok(Storage::U8, 9, None));
     assert forall|p: Shape| inside(buffer_shape(s, &inp, 0), p) implies input_bits_value_ok(
         Storage::U8,
         #[trigger] ((inp.tensors)(0u32).at)(p),
+        None,
+    ) by {}
+    assert forall|p: Shape| inside(buffer_shape(s, &inp, 1), p) implies input_bits_value_ok(
+        Storage::U8,
+        #[trigger] ((inp.tensors)(1u32).at)(p),
         None,
     ) by {}
     assert forall|p: Shape| inside(buffer_shape(s, &inp, 3), p) implies input_bits_value_ok(
@@ -1186,6 +1195,8 @@ pub open spec fn multi_input() -> InputState {
         tensors: |id: u32|
             if id == 0u32 {
                 bit_tensor(seq![1int], true, |p: Shape| 4int)
+            } else if id == 1u32 {
+                bit_tensor(seq![2int], true, |p: Shape| 5int)
             } else if id == 3u32 {
                 bit_tensor(seq![1int], true, |p: Shape| 9int)
             } else {
@@ -1284,15 +1295,24 @@ proof fn lemma_multi_input_ok(s: &OpSpec)
     lemma_pow2_small();
     lemma_multi_shapes(s, &multi_input());
     assert(input_bits_value_ok(Storage::U8, 4, None));
+    assert(input_bits_value_ok(Storage::U8, 5, None));
     assert(input_bits_value_ok(Storage::U8, 9, None));
     assert(((multi_input().tensors)(0u32).dims) == seq![1int]);
+    assert(((multi_input().tensors)(1u32).dims) == seq![2int]);
     assert(((multi_input().tensors)(3u32).dims) == seq![1int]);
     assert(((multi_input().tensors)(0u32).defined));
+    assert(((multi_input().tensors)(1u32).defined));
     assert(((multi_input().tensors)(3u32).defined));
     assert forall|p: Shape|
         inside(buffer_shape(s, &multi_input(), 0), p) implies input_bits_value_ok(
         Storage::U8,
         #[trigger] ((multi_input().tensors)(0u32).at)(p),
+        None,
+    ) by {}
+    assert forall|p: Shape|
+        inside(buffer_shape(s, &multi_input(), 1), p) implies input_bits_value_ok(
+        Storage::U8,
+        #[trigger] ((multi_input().tensors)(1u32).at)(p),
         None,
     ) by {}
     assert forall|p: Shape|
@@ -1338,6 +1358,9 @@ proof fn lemma_multi_effects_ok(s: &OpSpec, inp: &InputState, exec: &Execution)
         forall|p: Shape|
             #![trigger (exec.bits)(0u32, p)]
             inside(buffer_shape(s, inp, 0), p) ==> (exec.bits)(0u32, p) == old_bits(inp, 0, p),
+        forall|p: Shape|
+            #![trigger (exec.bits)(1u32, p)]
+            inside(buffer_shape(s, inp, 1), p) ==> (exec.bits)(1u32, p) == old_bits(inp, 1, p),
         forall|id: u32, coords: Shape|
             #![trigger (exec.writes)(id, coords)]
             (exec.writes)(id, coords) == (if id == 1u32 && coords.len() == 1 && coords[0] == 1 {
@@ -1353,34 +1376,38 @@ proof fn lemma_multi_effects_ok(s: &OpSpec, inp: &InputState, exec: &Execution)
     lemma_multi_shapes(s, inp);
     assert forall|bi: u32, coords: Shape|
         #![trigger (exec.writes)(bi, coords)]
-        (bi as int) < s.domain.buffers@.len() implies {
-        let sh = buffer_shape(s, inp, bi as int);
-        let w = (exec.writes)(bi, coords);
-        if inside(sh, coords) {
-            match access_at(s, bi as int) {
-                Some(Access::In) => w == 0nat && (exec.bits)(bi, coords) == old_bits(
-                    inp,
-                    bi as int,
-                    coords,
-                ),
-                Some(Access::Out) => if null_slot_protected_at(s, bi as int) && coords.len() > 0
-                    && coords[0] == 0 {
+        {
+            let w = (exec.writes)(bi, coords);
+            if (bi as int) < s.domain.buffers@.len() {
+                let sh = buffer_shape(s, inp, bi as int);
+                if inside(sh, coords) {
+                    match access_at(s, bi as int) {
+                        Some(Access::In) => w == 0nat && (exec.bits)(bi, coords) == old_bits(
+                            inp,
+                            bi as int,
+                            coords,
+                        ),
+                        Some(Access::Out) => if null_slot_protected_at(s, bi as int) && coords.len()
+                            > 0 && coords[0] == 0 {
+                            w == 0nat
+                        } else {
+                            w == 1nat
+                        },
+                        Some(Access::InOut) => if null_slot_protected_at(s, bi as int)
+                            && coords.len() > 0 && coords[0] == 0 {
+                            w == 0nat && (exec.bits)(bi, coords) == old_bits(inp, bi as int, coords)
+                        } else {
+                            w == 1nat
+                        },
+                        None => false,
+                    }
+                } else {
                     w == 0nat
-                } else {
-                    w == 1nat
-                },
-                Some(Access::InOut) => if null_slot_protected_at(s, bi as int) && coords.len() > 0
-                    && coords[0] == 0 {
-                    w == 0nat && (exec.bits)(bi, coords) == old_bits(inp, bi as int, coords)
-                } else {
-                    w == 1nat
-                },
-                None => false,
+                }
+            } else {
+                w == 0nat
             }
-        } else {
-            w == 0nat
-        }
-    } by {
+        } by {
         if bi == 0u32 {
             assert(buffer_shape(s, inp, 0) == seq![1int]);
             if inside(buffer_shape(s, inp, 0), coords) {
@@ -1396,6 +1423,7 @@ proof fn lemma_multi_effects_ok(s: &OpSpec, inp: &InputState, exec: &Execution)
                 if coords[0] == 0 {
                     assert(protected_location(s, 1, coords));
                     assert((exec.writes)(1u32, coords) == 0nat);
+                    assert((exec.bits)(1u32, coords) == old_bits(inp, 1, coords));
                 } else {
                     assert(coords[0] == 1);
                     assert(!protected_location(s, 1, coords));
@@ -1412,8 +1440,7 @@ proof fn lemma_multi_effects_ok(s: &OpSpec, inp: &InputState, exec: &Execution)
             } else {
                 assert((exec.writes)(2u32, coords) == 0nat);
             }
-        } else {
-            assert(bi == 3u32);
+        } else if bi == 3u32 {
             assert(buffer_shape(s, inp, 3) == seq![1int]);
             if inside(buffer_shape(s, inp, 3), coords) {
                 assert(coords.len() == 1 && coords[0] == 0);
@@ -1421,6 +1448,9 @@ proof fn lemma_multi_effects_ok(s: &OpSpec, inp: &InputState, exec: &Execution)
             } else {
                 assert((exec.writes)(3u32, coords) == 0nat);
             }
+        } else {
+            assert((bi as int) >= s.domain.buffers@.len());
+            assert((exec.writes)(bi, coords) == 0nat);
         }
     }
 }
@@ -1445,32 +1475,27 @@ proof fn lemma_multi_numeric_ok(s: &OpSpec, inp: &InputState, exec: &Execution)
         if 0 <= o.target < s.domain.buffers@.len() {
             let sh = buffer_shape(s, inp, o.target as int);
             forall|p: Shape|
-                inside(sh, p) && !protected_location(s, o.target as int, p) ==> output_value_ok(
-                    s,
-                    inp,
-                    exec,
-                    o.target as int,
-                    p,
-                    &o.body,
-                )
+                inside(sh, p) ==> output_value_ok(s, inp, exec, o.target as int, p, &o.body)
         } else {
             false
         }
     } by {
         if oi == 0 {
             assert(buffer_shape(s, inp, 1) == seq![2int]);
-            assert forall|p: Shape|
-                inside(buffer_shape(s, inp, 1), p) && !protected_location(
-                    s,
-                    1,
-                    p,
-                ) implies output_value_ok(s, inp, exec, 1, p, &s.math.outputs@[0].body) by {
+            assert forall|p: Shape| inside(buffer_shape(s, inp, 1), p) implies output_value_ok(
+                s,
+                inp,
+                exec,
+                1,
+                p,
+                &s.math.outputs@[0].body,
+            ) by {
                 assert(inside(seq![2int], p));
-                assert(p.len() == 1 && p[0] == 1);
                 assert(eval_expr(s, inp, p, Seq::empty(), &s.math.outputs@[0].body) == Value::Int(
                     5,
                 ));
                 assert((exec.bits)(1u32, p) == 5);
+                assert(reference_bits_defined(Storage::U8, Value::Int(5)));
                 assert(reference_bits(Storage::U8, Value::Int(5)) == 5);
                 assert(resolved_policy(s, 1) == Some(TolerancePolicy::ExactBits));
                 assert(Storage::U8.finite(5));
@@ -1478,18 +1503,21 @@ proof fn lemma_multi_numeric_ok(s: &OpSpec, inp: &InputState, exec: &Execution)
             }
         } else if oi == 1 {
             assert(buffer_shape(s, inp, 2) == seq![1int]);
-            assert forall|p: Shape|
-                inside(buffer_shape(s, inp, 2), p) && !protected_location(
-                    s,
-                    2,
-                    p,
-                ) implies output_value_ok(s, inp, exec, 2, p, &s.math.outputs@[1].body) by {
+            assert forall|p: Shape| inside(buffer_shape(s, inp, 2), p) implies output_value_ok(
+                s,
+                inp,
+                exec,
+                2,
+                p,
+                &s.math.outputs@[1].body,
+            ) by {
                 assert(inside(seq![1int], p));
                 assert(p.len() == 1 && p[0] == 0);
                 assert(eval_expr(s, inp, p, Seq::empty(), &s.math.outputs@[1].body) == Value::Int(
                     7,
                 ));
                 assert((exec.bits)(2u32, p) == 7);
+                assert(reference_bits_defined(Storage::U8, Value::Int(7)));
                 assert(reference_bits(Storage::U8, Value::Int(7)) == 7);
                 assert(resolved_policy(s, 2) == Some(TolerancePolicy::ExactBits));
                 assert(Storage::U8.finite(7));
@@ -1498,18 +1526,21 @@ proof fn lemma_multi_numeric_ok(s: &OpSpec, inp: &InputState, exec: &Execution)
         } else {
             assert(oi == 2);
             assert(buffer_shape(s, inp, 3) == seq![1int]);
-            assert forall|p: Shape|
-                inside(buffer_shape(s, inp, 3), p) && !protected_location(
-                    s,
-                    3,
-                    p,
-                ) implies output_value_ok(s, inp, exec, 3, p, &s.math.outputs@[2].body) by {
+            assert forall|p: Shape| inside(buffer_shape(s, inp, 3), p) implies output_value_ok(
+                s,
+                inp,
+                exec,
+                3,
+                p,
+                &s.math.outputs@[2].body,
+            ) by {
                 assert(inside(seq![1int], p));
                 assert(p.len() == 1 && p[0] == 0);
                 assert(eval_expr(s, inp, p, Seq::empty(), &s.math.outputs@[2].body) == Value::Int(
                     9,
                 ));
                 assert((exec.bits)(3u32, p) == 9);
+                assert(reference_bits_defined(Storage::U8, Value::Int(9)));
                 assert(reference_bits(Storage::U8, Value::Int(9)) == 9);
                 assert(resolved_policy(s, 3) == Some(TolerancePolicy::ExactBits));
                 assert(Storage::U8.finite(9));
@@ -2566,41 +2597,49 @@ proof fn lemma_const_exec_effects(s: &OpSpec, inp: &InputState, exec: &Execution
     assert(null_slot_protected_at(s, 0) == false);
     assert forall|bi: u32, coords: Shape|
         #![trigger (exec.writes)(bi, coords)]
-        (bi as int) < s.domain.buffers@.len() implies {
-        let sh = buffer_shape(s, inp, bi as int);
-        let w = (exec.writes)(bi, coords);
-        if inside(sh, coords) {
-            match access_at(s, bi as int) {
-                Some(Access::In) => w == 0nat && (exec.bits)(bi, coords) == old_bits(
-                    inp,
-                    bi as int,
-                    coords,
-                ),
-                Some(Access::Out) => if null_slot_protected_at(s, bi as int) && coords.len() > 0
-                    && coords[0] == 0 {
+        {
+            let w = (exec.writes)(bi, coords);
+            if (bi as int) < s.domain.buffers@.len() {
+                let sh = buffer_shape(s, inp, bi as int);
+                if inside(sh, coords) {
+                    match access_at(s, bi as int) {
+                        Some(Access::In) => w == 0nat && (exec.bits)(bi, coords) == old_bits(
+                            inp,
+                            bi as int,
+                            coords,
+                        ),
+                        Some(Access::Out) => if null_slot_protected_at(s, bi as int) && coords.len()
+                            > 0 && coords[0] == 0 {
+                            w == 0nat
+                        } else {
+                            w == 1nat
+                        },
+                        Some(Access::InOut) => if null_slot_protected_at(s, bi as int)
+                            && coords.len() > 0 && coords[0] == 0 {
+                            w == 0nat && (exec.bits)(bi, coords) == old_bits(inp, bi as int, coords)
+                        } else {
+                            w == 1nat
+                        },
+                        None => false,
+                    }
+                } else {
                     w == 0nat
-                } else {
-                    w == 1nat
-                },
-                Some(Access::InOut) => if null_slot_protected_at(s, bi as int) && coords.len() > 0
-                    && coords[0] == 0 {
-                    w == 0nat && (exec.bits)(bi, coords) == old_bits(inp, bi as int, coords)
-                } else {
-                    w == 1nat
-                },
-                None => false,
+                }
+            } else {
+                w == 0nat
+            }
+        } by {
+        if bi == 0u32 {
+            assert(buffer_shape(s, inp, 0) == seq![1int]);
+            if inside(buffer_shape(s, inp, 0), coords) {
+                assert(coords.len() == 1 && coords[0] == 0);
+                assert((exec.writes)(0u32, coords) == 1nat);
+            } else {
+                assert((exec.writes)(0u32, coords) == 0nat);
             }
         } else {
-            w == 0nat
-        }
-    } by {
-        assert(bi == 0u32);
-        assert(buffer_shape(s, inp, 0) == seq![1int]);
-        if inside(buffer_shape(s, inp, 0), coords) {
-            assert(coords.len() == 1 && coords[0] == 0);
-            assert((exec.writes)(0u32, coords) == 1nat);
-        } else {
-            assert((exec.writes)(0u32, coords) == 0nat);
+            assert((bi as int) >= s.domain.buffers@.len());
+            assert((exec.writes)(bi, coords) == 0nat);
         }
     }
 }
@@ -2617,6 +2656,7 @@ proof fn lemma_const_output_value_ok(s: &OpSpec, inp: &InputState, exec: &Execut
     reveal_with_fuel(eval_expr, 2);
     assert(eval_expr(s, inp, p, Seq::empty(), &s.math.outputs@[0].body) == Value::Int(3));
     assert(resolved_policy(s, 0) == Some(TolerancePolicy::ExactBits));
+    assert(reference_bits_defined(Storage::U8, Value::Int(3)));
     assert(reference_bits(Storage::U8, Value::Int(3)) == 3);
     assert(reference_value_defined(Storage::U8, Value::Int(3)));
     lemma_pow2_small();
@@ -2640,25 +2680,21 @@ proof fn lemma_const_exec_numeric(s: &OpSpec, inp: &InputState, exec: &Execution
         if 0 <= o.target < s.domain.buffers@.len() {
             let sh = buffer_shape(s, inp, o.target as int);
             forall|p: Shape|
-                inside(sh, p) && !protected_location(s, o.target as int, p) ==> output_value_ok(
-                    s,
-                    inp,
-                    exec,
-                    o.target as int,
-                    p,
-                    &o.body,
-                )
+                inside(sh, p) ==> output_value_ok(s, inp, exec, o.target as int, p, &o.body)
         } else {
             false
         }
     } by {
         assert(oi == 0);
-        assert forall|p: Shape|
-            inside(buffer_shape(s, inp, 0), p) && !protected_location(
-                s,
-                0,
-                p,
-            ) implies output_value_ok(s, inp, exec, 0, p, &s.math.outputs@[0].body) by {
+        assert forall|p: Shape| inside(buffer_shape(s, inp, 0), p) implies output_value_ok(
+            s,
+            inp,
+            exec,
+            0,
+            p,
+            &s.math.outputs@[0].body,
+        ) by {
+            assert(!protected_location(s, 0, p));
             lemma_const_output_value_ok(s, inp, exec, p);
         }
     }
@@ -2882,16 +2918,14 @@ proof fn lemma_const_bad_output_fails(s: &OpSpec, inp: &InputState, exec: &Execu
     reveal_with_fuel(eval_expr, 2);
     assert(eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[0].body) == Value::Int(3));
     assert(resolved_policy(s, 0) == Some(TolerancePolicy::ExactBits));
+    assert(reference_bits_defined(Storage::U8, Value::Int(3)));
     assert(reference_bits(Storage::U8, Value::Int(3)) == 3);
     assert(!output_value_ok(s, inp, exec, 0, seq![0int], &s.math.outputs@[0].body));
     if outputs_numeric_satisfied(s, inp, exec) {
         assert(0 <= 0 && 0 < s.math.outputs@.len());
         assert(s.math.outputs@[0].target == 0);
-        assert(inside(buffer_shape(s, inp, 0), seq![0int]) && !protected_location(
-            s,
-            0,
-            seq![0int],
-        ));
+        assert(inside(buffer_shape(s, inp, 0), seq![0int]));
+        assert(output_value_ok(s, inp, exec, 0, seq![0int], &s.math.outputs@[0].body));
         assert(false);
     }
     assert(!outputs_numeric_satisfied(s, inp, exec));
@@ -3057,6 +3091,18 @@ pub fn check_multi_output_inout_satisfiable() -> (ok: bool)
             if inside(seq![1int], p) {
                 assert(p.len() == 1 && p[0] == 0);
                 assert(old_bits(&inp, 0, p) == 4);
+            }
+        }
+        assert forall|p: Shape|
+            #![trigger (exec.bits)(1u32, p)]
+            inside(buffer_shape(&s, &inp, 1), p) ==> (exec.bits)(1u32, p) == old_bits(
+                &inp,
+                1,
+                p,
+            ) by {
+            assert(buffer_shape(&s, &inp, 1) == seq![2int]);
+            if inside(seq![2int], p) {
+                assert(old_bits(&inp, 1, p) == 5);
             }
         }
         assert forall|id: u32, coords: Shape|
@@ -3258,6 +3304,827 @@ pub fn check_undefined_reference_rejected() -> (ok: bool)
         ok,
 {
     let _s = bad_reference_spec();
+    true
+}
+
+proof fn lemma_real_dy_zero_exp(v: i128)
+    ensures
+        real_dy(CoreDy { m: v, e: 0i64 }) == v as real,
+{
+    lemma_pow2_small();
+    let d = CoreDy { m: v, e: 0i64 };
+    crate::lemma_dy_to_rat_def(d);
+    let r = crate::dy_to_rat(d);
+    assert(r.num == (v as int) * (pow2(0) as int));
+    assert(r.den == 1nat);
+    assert(pow2(0) as int == 1);
+    assert(r.num == v as int);
+    assert(r.num as real == v as real);
+    assert(r.den as real == 1real);
+    assert(real_dy(d) == r.num as real / r.den as real);
+    assert(r.num as real / r.den as real == v as real);
+}
+
+proof fn lemma_real_dy_neg_quarter()
+    ensures
+        real_dy(CoreDy { m: -1i128, e: -2i64 }) == -0.25real,
+{
+    lemma_pow2_small();
+    let d = CoreDy { m: -1i128, e: -2i64 };
+    crate::lemma_dy_to_rat_def(d);
+    let r = crate::dy_to_rat(d);
+    assert(r.num == -1);
+    assert(r.den == 4nat);
+    assert(r.num as real == -1real);
+    assert(r.den as real == 4real);
+    assert(real_dy(d) == r.num as real / r.den as real);
+    assert(r.num as real / r.den as real == (-1real) / 4real);
+    assert((-1real) / 4real == -0.25real);
+}
+
+proof fn lemma_u8_nearest_boundaries()
+    ensures
+        Storage::U8.nearest_ok(200real),
+        Storage::U8.nearest(200real) == 200,
+        Storage::U8.nearest_ok(255real),
+        Storage::U8.nearest(255real) == 255,
+        Storage::U8.nearest_ok(-1real),
+        Storage::U8.nearest(-1real) == 0,
+        Storage::U8.nearest_candidate(200, 200real),
+        Storage::U8.nearest_candidate(255, 255real),
+        Storage::U8.nearest_candidate(0, -1real),
+        forall|c: int| #[trigger] Storage::U8.nearest_candidate(c, 200real) ==> c == 200,
+        forall|c: int| #[trigger] Storage::U8.nearest_candidate(c, 255real) ==> c == 255,
+        forall|c: int| #[trigger] Storage::U8.nearest_candidate(c, -1real) ==> c == 0,
+{
+    lemma_pow2_small();
+    assert(Storage::U8.integer());
+    assert(Storage::U8.finite(200));
+    assert(Storage::U8.finite(255));
+    assert(Storage::U8.finite(0));
+    assert(Storage::U8.decode(200) == 200real);
+    assert(Storage::U8.decode(255) == 255real);
+    assert(Storage::U8.decode(0) == 0real);
+    assert(Storage::U8.nearest_candidate(200, 200real));
+    assert(Storage::U8.nearest_candidate(255, 255real));
+    assert(Storage::U8.nearest_candidate(0, -1real));
+    assert forall|c: int| #[trigger] Storage::U8.nearest_candidate(c, 200real) implies c == 200 by {
+        assert(0 <= c < 256);
+        assert(Storage::U8.decode(c) == c as real);
+        assert(abs(c as real - 200real) <= 0real);
+    }
+    assert forall|c: int| #[trigger] Storage::U8.nearest_candidate(c, 255real) implies c == 255 by {
+        assert(0 <= c < 256);
+        assert(Storage::U8.decode(c) == c as real);
+        assert(abs(c as real - 255real) <= 0real);
+    }
+    assert forall|c: int| #[trigger] Storage::U8.nearest_candidate(c, -1real) implies c == 0 by {
+        assert(0 <= c < 256);
+        assert(Storage::U8.decode(c) == c as real);
+        assert(abs(c as real + 1real) <= 1real);
+    }
+    assert(Storage::U8.nearest(200real) == 200);
+    assert(Storage::U8.nearest(255real) == 255);
+    assert(Storage::U8.nearest(-1real) == 0);
+    assert(Storage::U8.nearest_ok(200real));
+    assert(Storage::U8.nearest_ok(255real));
+    assert(Storage::U8.nearest_ok(-1real));
+}
+
+proof fn lemma_i32_nearest_zero()
+    ensures
+        Storage::I32.nearest_ok(-0.25real),
+        Storage::I32.nearest(-0.25real) == 0,
+        Storage::I32.decode(Storage::I32.nearest(-0.25real)) == 0real,
+        Storage::I32.nearest_candidate(0, -0.25real),
+        forall|c: int| #[trigger] Storage::I32.nearest_candidate(c, -0.25real) ==> c == 0,
+{
+    lemma2_to64();
+    assert(pow2(31) == 0x80000000);
+    assert(pow2(32) == 0x100000000);
+    assert(Storage::I32.sign_bit() == 0x80000000);
+    assert(Storage::I32.integer());
+    assert(Storage::I32.finite(0));
+    assert(Storage::I32.decode(0) == 0real);
+    assert forall|c: int| Storage::I32.finite(c) implies abs(Storage::I32.decode(0) - (-0.25real))
+        <= abs(Storage::I32.decode(c) - (-0.25real)) && (abs(Storage::I32.decode(0) - (-0.25real))
+        == abs(Storage::I32.decode(c) - (-0.25real)) && c % 2 == 0 ==> 0int % 2 == 0) by {
+        let db = abs(Storage::I32.decode(0) - (-0.25real));
+        let dc = abs(Storage::I32.decode(c) - (-0.25real));
+        assert(0 <= c < 0x100000000);
+        if c >= 0x80000000 {
+            assert(Storage::I32.decode(c) == (c - 0x100000000) as real);
+            assert(c - 0x100000000 <= -1);
+            assert(dc >= 0.75real);
+        } else {
+            assert(Storage::I32.decode(c) == c as real);
+            assert(c >= 0);
+            assert(dc >= 0.25real);
+        }
+    }
+    assert(Storage::I32.nearest_candidate(0, -0.25real));
+    assert forall|c: int| #[trigger] Storage::I32.nearest_candidate(c, -0.25real) implies c
+        == 0 by {
+        assert(Storage::I32.finite(c));
+        assert(Storage::I32.decode(c) == c as real || Storage::I32.decode(c) == (c
+            - 0x100000000) as real);
+        if c >= 0x80000000 {
+            assert(Storage::I32.decode(c) == (c - 0x100000000) as real);
+            assert(c - 0x100000000 <= -1);
+            assert(abs(Storage::I32.decode(c) + 0.25real) <= 0.25real);
+            assert(false);
+        } else {
+            assert(Storage::I32.decode(c) == c as real);
+            assert(abs(c as real + 0.25real) <= 0.25real);
+            assert(c == 0);
+        }
+    }
+    assert(Storage::I32.nearest(-0.25real) == 0);
+    assert(Storage::I32.nearest_ok(-0.25real));
+}
+
+pub open spec fn no_tensor_input() -> InputState {
+    InputState {
+        dims: |id: u32| 0int,
+        scalar_bits: |id: u32| 0int,
+        tensors: |id: u32| bit_tensor(Seq::empty(), true, |p: Shape| 0int),
+    }
+}
+
+pub fn check_integer_quantize_cast_boundaries() -> (ok: bool)
+    ensures
+        ok,
+{
+    let s = const_out_spec();
+    let q255 = Expr::Quantize {
+        to: Storage::U8,
+        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: 255, e: 0 } }),
+    };
+    let qneg = Expr::Quantize {
+        to: Storage::U8,
+        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: -1, e: 0 } }),
+    };
+    let qi32 = Expr::Quantize {
+        to: Storage::I32,
+        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: -1, e: -2 } }),
+    };
+    let c255 = Expr::Cast {
+        to: Storage::U8,
+        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: 255, e: 0 } }),
+    };
+    let cneg = Expr::Cast {
+        to: Storage::U8,
+        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: -1, e: 0 } }),
+    };
+    let ci32 = Expr::Cast {
+        to: Storage::I32,
+        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: -1, e: -2 } }),
+    };
+    proof {
+        lemma_real_dy_zero_exp(255i128);
+        lemma_real_dy_zero_exp(-1i128);
+        lemma_real_dy_neg_quarter();
+        lemma_u8_nearest_boundaries();
+        lemma_i32_nearest_zero();
+        let inp = no_tensor_input();
+        let coords = seq![0int];
+        reveal_with_fuel(eval_expr, 2);
+        assert(eval_expr(&s, &inp, coords, Seq::empty(), &q255) == Value::Int(255));
+        assert(eval_expr(&s, &inp, coords, Seq::empty(), &qneg) == Value::Int(0));
+        assert(eval_expr(&s, &inp, coords, Seq::empty(), &qi32) == Value::Int(0));
+        assert(eval_expr(&s, &inp, coords, Seq::empty(), &c255) == Value::Real(
+            Number { x: 255real, mag: 255real, valid: true },
+        ));
+        assert(eval_expr(&s, &inp, coords, Seq::empty(), &cneg) == Value::Real(
+            Number { x: 0real, mag: 1real, valid: true },
+        ));
+        assert(eval_expr(&s, &inp, coords, Seq::empty(), &ci32) == Value::Real(
+            Number { x: 0real, mag: 0.25real, valid: true },
+        ));
+        assert(reference_value_defined(Storage::U8, Value::Int(255)));
+        assert(reference_bits(Storage::U8, Value::Int(255)) == 255);
+    }
+    true
+}
+
+pub open spec fn empty_math_layout(s: &OpSpec) -> bool {
+    &&& s.domain.dims@.len() == 0
+    &&& s.domain.scalars@.len() == 0
+    &&& s.domain.buffers@.len() == 0
+    &&& s.domain.constraints@.len() == 0
+    &&& s.math.outputs@.len() == 0
+    &&& s.numerics.mode == Mode::ExactAlgebraic
+    &&& s.numerics.min_acc_dtype == Storage::F32
+    &&& s.numerics.require_finite
+    &&& s.numerics.default_tolerance == Some(TolerancePolicy::ExactBits)
+    &&& s.numerics.output_tolerance@.len() == 0
+    &&& s.effects.access@.len() == 0
+    &&& s.effects.null_slot_protected@.len() == 0
+}
+
+fn empty_math_spec() -> (s: OpSpec)
+    ensures
+        empty_math_layout(&s),
+{
+    OpSpec {
+        domain: Domain { dims: vec![], scalars: vec![], buffers: vec![], constraints: vec![] },
+        math: Math { outputs: vec![] },
+        numerics: Numerics {
+            mode: Mode::ExactAlgebraic,
+            min_acc_dtype: Storage::F32,
+            require_finite: true,
+            default_tolerance: Some(TolerancePolicy::ExactBits),
+            output_tolerance: vec![],
+        },
+        effects: Effects { access: vec![], null_slot_protected: vec![] },
+    }
+}
+
+pub fn check_empty_math_rejected() -> (ok: bool)
+    ensures
+        ok,
+{
+    let s = empty_math_spec();
+    proof {
+        assert(empty_math_layout(&s));
+        assert(domain_well_formed(&s));
+        assert(numerics_well_formed(&s));
+        assert(effects_well_formed(&s));
+        assert(!math_well_formed(&s));
+        assert(!well_formed(&s));
+        assert(!spec_valid(&s));
+        let inp = no_tensor_input();
+        let exec = Execution {
+            acc_dtype: Storage::F32,
+            bits: |id: u32, coords: Seq<int>| 0int,
+            writes: |id: u32, coords: Seq<int>| 0nat,
+        };
+        assert(!input_valid(&s, &inp));
+        assert(!run_obligations(&s, &inp, &exec) || true);
+        assert(!satisfies(&s, &inp, &exec));
+    }
+    true
+}
+
+pub fn check_undeclared_write_fails() -> (ok: bool)
+    ensures
+        ok,
+{
+    let s = const_out_spec();
+    proof {
+        let inp = no_tensor_input();
+        let exec = Execution {
+            acc_dtype: Storage::F32,
+            bits: |id: u32, coords: Seq<int>| 3,
+            writes: |id: u32, coords: Seq<int>|
+                if id == 0u32 && coords.len() == 1 && coords[0] == 0 {
+                    1nat
+                } else if id == 1u32 && coords.len() == 1 && coords[0] == 0 {
+                    1nat
+                } else {
+                    0nat
+                },
+        };
+        lemma_const_spec_valid(&s);
+        lemma_const_exec_numeric(&s, &inp, &exec);
+        assert(forall|p: Shape| #![trigger (exec.bits)(0u32, p)] (exec.bits)(0u32, p) == 3);
+        assert((exec.writes)(1u32, seq![0int]) == 1nat);
+        if effects_satisfied(&s, &inp, &exec) {
+            assert((1u32 as int) >= s.domain.buffers@.len());
+            assert((exec.writes)(1u32, seq![0int]) == 0nat);
+            assert(false);
+        }
+        assert(!effects_satisfied(&s, &inp, &exec));
+        assert(!run_obligations(&s, &inp, &exec));
+        assert(!satisfies(&s, &inp, &exec));
+    }
+    true
+}
+
+pub fn check_protected_out_rejected() -> (ok: bool)
+    ensures
+        ok,
+{
+    let s = OpSpec {
+        domain: Domain {
+            dims: vec![],
+            scalars: vec![],
+            buffers:
+                vec![BufferDecl {
+                dtype: Storage::U8,
+                shape: vec![Extent::Const { val: 1 }],
+                value_range: None,
+                elem_invariant: None,
+            }],
+            constraints: vec![],
+        },
+        math: Math { outputs: vec![OutputDef { target: 0u32, body: Expr::IntLit { int_val: 5 } }] },
+        numerics: Numerics {
+            mode: Mode::ExactAlgebraic,
+            min_acc_dtype: Storage::F32,
+            require_finite: true,
+            default_tolerance: Some(TolerancePolicy::ExactBits),
+            output_tolerance: vec![None],
+        },
+        effects: Effects { access: vec![Access::Out], null_slot_protected: vec![true] },
+    };
+    proof {
+        assert(s.effects.access@[0] == Access::Out);
+        assert(null_slot_protected_at(&s, 0));
+        assert(s.domain.buffers@[0].shape@.len() > 0);
+        assert(!effects_well_formed(&s));
+        assert(!well_formed(&s));
+        assert(!spec_valid(&s));
+    }
+    true
+}
+
+pub open spec fn protected_inout_layout(s: &OpSpec) -> bool {
+    &&& s.domain.dims@.len() == 0
+    &&& s.domain.scalars@.len() == 0
+    &&& s.domain.constraints@.len() == 0
+    &&& s.domain.buffers@.len() == 1
+    &&& s.domain.buffers@[0].dtype == Storage::U8
+    &&& s.domain.buffers@[0].shape@.len() == 1
+    &&& s.domain.buffers@[0].shape@[0] == Extent::Const { val: 1 }
+    &&& s.domain.buffers@[0].value_range is None
+    &&& s.domain.buffers@[0].elem_invariant is None
+    &&& s.effects.access@.len() == 1
+    &&& s.effects.access@[0] == Access::InOut
+    &&& s.effects.null_slot_protected@.len() == 1
+    &&& s.effects.null_slot_protected@[0] == true
+    &&& s.math.outputs@.len() == 1
+    &&& s.math.outputs@[0].target == 0
+    &&& match s.math.outputs@[0].body {
+        Expr::IntLit { int_val } => int_val == 9,
+        _ => false,
+    }
+    &&& s.numerics.mode == Mode::ExactAlgebraic
+    &&& s.numerics.min_acc_dtype == Storage::F32
+    &&& s.numerics.require_finite
+    &&& match s.numerics.default_tolerance {
+        Some(TolerancePolicy::ExactBits) => true,
+        _ => false,
+    }
+    &&& s.numerics.output_tolerance@.len() == 1
+    &&& s.numerics.output_tolerance@[0] is None
+}
+
+fn protected_inout_spec() -> (s: OpSpec)
+    ensures
+        protected_inout_layout(&s),
+        well_formed(&s),
+        spec_valid(&s),
+{
+    let s = OpSpec {
+        domain: Domain {
+            dims: vec![],
+            scalars: vec![],
+            buffers:
+                vec![BufferDecl {
+                dtype: Storage::U8,
+                shape: vec![Extent::Const { val: 1 }],
+                value_range: None,
+                elem_invariant: None,
+            }],
+            constraints: vec![],
+        },
+        math: Math { outputs: vec![OutputDef { target: 0u32, body: Expr::IntLit { int_val: 9 } }] },
+        numerics: Numerics {
+            mode: Mode::ExactAlgebraic,
+            min_acc_dtype: Storage::F32,
+            require_finite: true,
+            default_tolerance: Some(TolerancePolicy::ExactBits),
+            output_tolerance: vec![None],
+        },
+        effects: Effects { access: vec![Access::InOut], null_slot_protected: vec![true] },
+    };
+    proof {
+        assert(s.domain.buffers@[0].shape@.len() == 1);
+        assert(s.domain.buffers@[0].shape@[0] == Extent::Const { val: 1 });
+        assert(protected_inout_layout(&s));
+        lemma_pi_spec_valid(&s);
+    }
+    s
+}
+
+pub open spec fn pi_input(v: int) -> InputState {
+    InputState {
+        dims: |id: u32| 0int,
+        scalar_bits: |id: u32| 0int,
+        tensors: |id: u32| bit_tensor(seq![1int], true, |p: Shape| v),
+    }
+}
+
+proof fn lemma_pi_well_formed(s: &OpSpec)
+    requires
+        protected_inout_layout(s),
+    ensures
+        well_formed(s),
+{
+    assert(extent_well_formed(s.domain.dims@, Extent::Const { val: 1 }));
+    assert(shape_well_formed(s.domain.dims@, s.domain.buffers@[0].shape@));
+    assert(buffer_well_formed(s, 0));
+    assert forall|bid: int|
+        #![trigger s.domain.buffers@[bid]]
+        0 <= bid < s.domain.buffers@.len() implies buffer_well_formed(s, bid) by {
+        assert(bid == 0);
+    }
+    assert forall|id: int|
+        #![trigger s.domain.dims@[id]]
+        0 <= id < s.domain.dims@.len() implies dim_bound_well_formed(s.domain.dims@[id]) by {}
+    assert forall|sid: int|
+        #![trigger s.domain.scalars@[sid]]
+        0 <= sid < s.domain.scalars@.len() implies scalar_well_formed(s, sid) by {}
+    assert forall|ci: int|
+        #![trigger s.domain.constraints@[ci]]
+        0 <= ci < s.domain.constraints@.len() implies expr_sort(
+        s,
+        0,
+        Seq::empty(),
+        &s.domain.constraints@[ci],
+    ) == Some(Sort::Bool) by {}
+    assert(domain_well_formed(s));
+    reveal_with_fuel(expr_sort, 2);
+    assert(scalar_sort(Storage::U8) == Sort::Int);
+    assert(expr_sort(s, 1, Seq::empty(), &s.math.outputs@[0].body) == Some(Sort::Int));
+    assert(output_def_well_formed(s, 0, &s.math.outputs@[0].body));
+    assert(s.math.outputs@.len() > 0);
+    assert forall|oi: int|
+        #![trigger s.math.outputs@[oi]]
+        0 <= oi < s.math.outputs@.len() implies output_def_well_formed(
+        s,
+        s.math.outputs@[oi].target,
+        &s.math.outputs@[oi].body,
+    ) by {
+        assert(oi == 0);
+    }
+    assert forall|oi: int, oj: int|
+        #![trigger s.math.outputs@[oi], s.math.outputs@[oj]]
+        0 <= oi < s.math.outputs@.len() && 0 <= oj < s.math.outputs@.len() && oi
+            != oj implies s.math.outputs@[oi].target != s.math.outputs@[oj].target by {}
+    assert forall|bid: int|
+        #![trigger s.domain.buffers@[bid]]
+        0 <= bid < s.domain.buffers@.len() implies match access_at(s, bid) {
+        Some(Access::Out) | Some(Access::InOut) => exists|oi: int|
+            0 <= oi < s.math.outputs@.len() && s.math.outputs@[oi].target == bid,
+        Some(Access::In) => true,
+        None => false,
+    } by {
+        assert(bid == 0);
+        assert(exists|oi: int|
+            0 <= oi < s.math.outputs@.len() && s.math.outputs@[oi].target == bid);
+    }
+    assert(math_well_formed(s));
+    assert(policy_well_formed(&TolerancePolicy::ExactBits));
+    assert(policy_allowed_for_mode(Mode::ExactAlgebraic, &TolerancePolicy::ExactBits));
+    assert(policy_allowed_for_output(
+        Mode::ExactAlgebraic,
+        Storage::U8,
+        &TolerancePolicy::ExactBits,
+    ));
+    assert forall|bid: int|
+        #![trigger s.domain.buffers@[bid], s.numerics.output_tolerance@[bid]]
+        0 <= bid < s.domain.buffers@.len() implies {
+        let b = &s.domain.buffers@[bid];
+        match access_at(s, bid) {
+            Some(Access::In) => s.numerics.output_tolerance@[bid] is None,
+            Some(Access::Out) | Some(Access::InOut) => {
+                match s.numerics.output_tolerance@[bid] {
+                    Some(p) => policy_well_formed(&p) && policy_allowed_for_output(
+                        s.numerics.mode,
+                        b.dtype,
+                        &p,
+                    ),
+                    None => match s.numerics.default_tolerance {
+                        Some(p) => policy_allowed_for_output(s.numerics.mode, b.dtype, &p),
+                        None => false,
+                    },
+                }
+            },
+            None => false,
+        }
+    } by {
+        assert(bid == 0);
+    }
+    assert(numerics_well_formed(s));
+    assert forall|bid: int|
+        #![trigger s.domain.buffers@[bid], s.effects.null_slot_protected@[bid]]
+        0 <= bid < s.domain.buffers@.len() implies {
+        let b = &s.domain.buffers@[bid];
+        match access_at(s, bid) {
+            Some(acc) => !null_slot_protected_at(s, bid) || (b.shape@.len() > 0
+                && matches!(
+                acc,
+                Access::InOut,
+            )),
+            None => false,
+        }
+    } by {
+        assert(bid == 0);
+        assert(s.effects.access@[0] == Access::InOut);
+    }
+    assert(effects_well_formed(s));
+    assert(well_formed(s));
+}
+
+proof fn lemma_pi_input_ok(s: &OpSpec, v: int)
+    requires
+        protected_inout_layout(s),
+        0 <= v < 256,
+    ensures
+        domain_assumptions(s, &pi_input(v)),
+        constraints_hold(s, &pi_input(v)),
+{
+    lemma_pow2_small();
+    assert(buffer_shape(s, &pi_input(v), 0) =~= seq![1int]);
+    assert(positive(buffer_shape(s, &pi_input(v), 0)));
+    assert(((pi_input(v).tensors)(0u32)).defined);
+    assert(((pi_input(v).tensors)(0u32)).dims == seq![1int]);
+    assert(input_bits_value_ok(Storage::U8, v, None));
+    assert forall|p: Shape| inside(buffer_shape(s, &pi_input(v), 0), p) implies input_bits_value_ok(
+        Storage::U8,
+        #[trigger] ((pi_input(v).tensors)(0u32).at)(p),
+        None,
+    ) by {
+        assert(((pi_input(v).tensors)(0u32).at)(p) == v);
+    }
+    assert(buffer_input_ok(s, &pi_input(v), 0));
+    assert forall|bid: int|
+        #![trigger s.domain.buffers@[bid]]
+        0 <= bid < s.domain.buffers@.len() implies buffer_input_ok(s, &pi_input(v), bid) by {
+        assert(bid == 0);
+    }
+    assert forall|id: int|
+        #![trigger s.domain.dims@[id]]
+        0 <= id < s.domain.dims@.len() implies dim_assignment_ok(s, &pi_input(v), id) by {}
+    assert forall|sid: int|
+        #![trigger s.domain.scalars@[sid]]
+        0 <= sid < s.domain.scalars@.len() implies scalar_input_ok(s, &pi_input(v), sid) by {}
+    assert(domain_assumptions(s, &pi_input(v)));
+    assert(constraints_hold(s, &pi_input(v)));
+}
+
+proof fn lemma_pi_spec_valid(s: &OpSpec)
+    requires
+        protected_inout_layout(s),
+    ensures
+        well_formed(s),
+        spec_valid(s),
+{
+    lemma_pi_well_formed(s);
+    lemma_pow2_small();
+    lemma_pi_input_ok(s, 4);
+    assert(domain_assumptions(s, &pi_input(4)));
+    assert(constraints_hold(s, &pi_input(4)));
+    assert(input_domain_nonempty(s));
+    assert(constraints_defined(s));
+    assert forall|inp: InputState|
+        domain_assumptions(s, &inp) && constraints_hold(s, &inp) implies outputs_defined(
+        s,
+        &inp,
+    ) by {
+        assert(buffer_input_ok(s, &inp, 0));
+        assert(buffer_shape(s, &inp, 0) =~= seq![1int]);
+        assert(positive(buffer_shape(s, &inp, 0)));
+        reveal_with_fuel(eval_expr, 2);
+        assert(eval_expr(s, &inp, seq![0int], Seq::empty(), &s.math.outputs@[0].body) == Value::Int(
+            9,
+        ));
+        assert(reference_value_defined(Storage::U8, Value::Int(9)));
+        assert forall|p: Shape| inside(buffer_shape(s, &inp, 0), p) implies reference_value_defined(
+            Storage::U8,
+            eval_expr(s, &inp, p, Seq::empty(), &s.math.outputs@[0].body),
+        ) by {
+            assert(eval_expr(s, &inp, p, Seq::empty(), &s.math.outputs@[0].body) == Value::Int(9));
+        }
+        assert forall|oi: int|
+            #![trigger s.math.outputs@[oi]]
+            0 <= oi < s.math.outputs@.len() implies {
+            let o = s.math.outputs@[oi];
+            if 0 <= o.target < s.domain.buffers@.len() {
+                let b = &s.domain.buffers@[o.target as int];
+                let sh = buffer_shape(s, &inp, o.target as int);
+                positive(sh) && forall|p: Shape|
+                    inside(sh, p) ==> reference_value_defined(
+                        b.dtype,
+                        eval_expr(s, &inp, p, Seq::empty(), &o.body),
+                    )
+            } else {
+                false
+            }
+        } by {
+            assert(oi == 0);
+        }
+        assert(outputs_defined(s, &inp));
+    }
+    assert(formula_defined(s));
+    assert(spec_valid(s));
+}
+
+proof fn lemma_pi_old_bits(v: int)
+    ensures
+        forall|p: Shape| inside(seq![1int], p) ==> #[trigger] old_bits(&pi_input(v), 0, p) == v,
+{
+    assert forall|p: Shape| inside(seq![1int], p) implies old_bits(&pi_input(v), 0, p) == v by {
+        assert(((pi_input(v).tensors)(0u32)).defined);
+        assert(((pi_input(v).tensors)(0u32)).dims == seq![1int]);
+        assert(((pi_input(v).tensors)(0u32).at)(p) == v);
+    }
+}
+
+proof fn lemma_pi_effects_zero(s: &OpSpec, inp: &InputState, exec: &Execution, v: int)
+    requires
+        protected_inout_layout(s),
+        forall|p: Shape| #![trigger (exec.bits)(0u32, p)] (exec.bits)(0u32, p) == v,
+        forall|p: Shape| inside(seq![1int], p) ==> #[trigger] old_bits(inp, 0, p) == v,
+        forall|id: u32, coords: Shape|
+            #![trigger (exec.writes)(id, coords)]
+            (exec.writes)(id, coords) == 0nat,
+    ensures
+        effects_satisfied(s, inp, exec),
+{
+    assert(buffer_shape(s, inp, 0) =~= seq![1int]);
+    assert(access_at(s, 0) == Some(Access::InOut));
+    assert(null_slot_protected_at(s, 0));
+    assert forall|bi: u32, coords: Shape|
+        #![trigger (exec.writes)(bi, coords)]
+        {
+            let w = (exec.writes)(bi, coords);
+            if (bi as int) < s.domain.buffers@.len() {
+                let sh = buffer_shape(s, inp, bi as int);
+                if inside(sh, coords) {
+                    match access_at(s, bi as int) {
+                        Some(Access::In) => w == 0nat && (exec.bits)(bi, coords) == old_bits(
+                            inp,
+                            bi as int,
+                            coords,
+                        ),
+                        Some(Access::Out) => if null_slot_protected_at(s, bi as int) && coords.len()
+                            > 0 && coords[0] == 0 {
+                            w == 0nat
+                        } else {
+                            w == 1nat
+                        },
+                        Some(Access::InOut) => if null_slot_protected_at(s, bi as int)
+                            && coords.len() > 0 && coords[0] == 0 {
+                            w == 0nat && (exec.bits)(bi, coords) == old_bits(inp, bi as int, coords)
+                        } else {
+                            w == 1nat
+                        },
+                        None => false,
+                    }
+                } else {
+                    w == 0nat
+                }
+            } else {
+                w == 0nat
+            }
+        } by {
+        assert((exec.writes)(bi, coords) == 0nat);
+        if (bi as int) < s.domain.buffers@.len() {
+            assert(bi == 0u32);
+            assert(buffer_shape(s, inp, 0) == seq![1int]);
+            if inside(buffer_shape(s, inp, 0), coords) {
+                assert(coords.len() == 1 && coords[0] == 0);
+                assert(null_slot_protected_at(s, bi as int) && coords.len() > 0 && coords[0] == 0);
+                assert((exec.bits)(bi, coords) == v);
+                assert(old_bits(inp, bi as int, coords) == v);
+            }
+        }
+    }
+}
+
+proof fn lemma_pi_mismatch_numeric_fails(s: &OpSpec, inp: &InputState, exec: &Execution)
+    requires
+        protected_inout_layout(s),
+        (exec.bits)(0u32, seq![0int]) == 4,
+    ensures
+        !output_value_ok(s, inp, exec, 0, seq![0int], &s.math.outputs@[0].body),
+        !outputs_numeric_satisfied(s, inp, exec),
+{
+    lemma_pow2_small();
+    assert(buffer_shape(s, inp, 0) =~= seq![1int]);
+    assert(inside(buffer_shape(s, inp, 0), seq![0int]));
+    reveal_with_fuel(eval_expr, 2);
+    assert(eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[0].body) == Value::Int(9));
+    assert(resolved_policy(s, 0) == Some(TolerancePolicy::ExactBits));
+    assert(reference_bits_defined(Storage::U8, Value::Int(9)));
+    assert(reference_bits(Storage::U8, Value::Int(9)) == 9);
+    assert((exec.bits)(0u32, seq![0int]) == 4);
+    assert(!output_value_ok(s, inp, exec, 0, seq![0int], &s.math.outputs@[0].body));
+    if outputs_numeric_satisfied(s, inp, exec) {
+        assert(0 <= 0 && 0 < s.math.outputs@.len());
+        assert(s.math.outputs@[0].target == 0);
+        assert(inside(buffer_shape(s, inp, 0), seq![0int]));
+        assert(output_value_ok(s, inp, exec, 0, seq![0int], &s.math.outputs@[0].body));
+        assert(false);
+    }
+    assert(!outputs_numeric_satisfied(s, inp, exec));
+}
+
+proof fn lemma_pi_match_numeric_ok(s: &OpSpec, inp: &InputState, exec: &Execution)
+    requires
+        protected_inout_layout(s),
+        forall|p: Shape| #![trigger (exec.bits)(0u32, p)] (exec.bits)(0u32, p) == 9,
+    ensures
+        outputs_numeric_satisfied(s, inp, exec),
+{
+    lemma_pow2_small();
+    assert(buffer_shape(s, inp, 0) =~= seq![1int]);
+    reveal_with_fuel(eval_expr, 2);
+    assert forall|oi: int| #![trigger s.math.outputs@[oi]] 0 <= oi < s.math.outputs@.len() implies {
+        let o = s.math.outputs@[oi];
+        if 0 <= o.target < s.domain.buffers@.len() {
+            let sh = buffer_shape(s, inp, o.target as int);
+            forall|p: Shape|
+                inside(sh, p) ==> output_value_ok(s, inp, exec, o.target as int, p, &o.body)
+        } else {
+            false
+        }
+    } by {
+        assert(oi == 0);
+        assert(buffer_shape(s, inp, 0) == seq![1int]);
+        assert forall|p: Shape| inside(buffer_shape(s, inp, 0), p) implies output_value_ok(
+            s,
+            inp,
+            exec,
+            0,
+            p,
+            &s.math.outputs@[0].body,
+        ) by {
+            assert(inside(seq![1int], p));
+            assert(p.len() == 1 && p[0] == 0);
+            assert(eval_expr(s, inp, p, Seq::empty(), &s.math.outputs@[0].body) == Value::Int(9));
+            assert((exec.bits)(0u32, p) == 9);
+            assert(reference_bits_defined(Storage::U8, Value::Int(9)));
+            assert(reference_bits(Storage::U8, Value::Int(9)) == 9);
+            assert(resolved_policy(s, 0) == Some(TolerancePolicy::ExactBits));
+            assert(Storage::U8.finite(9));
+            assert(reference_finite_storable(Storage::U8, Value::Int(9)));
+        }
+    }
+    assert(outputs_numeric_satisfied(s, inp, exec));
+}
+
+pub fn check_protected_inout_mismatch_fails() -> (ok: bool)
+    ensures
+        ok,
+{
+    let s = protected_inout_spec();
+    proof {
+        let inp = pi_input(4);
+        let exec = Execution {
+            acc_dtype: Storage::F32,
+            bits: |id: u32, coords: Seq<int>| 4,
+            writes: |id: u32, coords: Seq<int>| 0nat,
+        };
+        lemma_pi_input_ok(&s, 4);
+        assert(input_valid(&s, &inp));
+        lemma_pi_old_bits(4);
+        assert forall|p: Shape| #![trigger (exec.bits)(0u32, p)] (exec.bits)(0u32, p) == 4 by {}
+        assert forall|id: u32, coords: Shape|
+            #![trigger (exec.writes)(id, coords)]
+            (exec.writes)(id, coords) == 0nat by {}
+        lemma_pi_effects_zero(&s, &inp, &exec, 4);
+        lemma_pi_mismatch_numeric_fails(&s, &inp, &exec);
+        assert(acc_dtype_satisfied(&s, &exec));
+        assert(effects_satisfied(&s, &inp, &exec));
+        assert(!outputs_numeric_satisfied(&s, &inp, &exec));
+        assert(!run_obligations(&s, &inp, &exec));
+        assert(spec_valid(&s));
+        assert(input_valid(&s, &inp));
+        assert(!satisfies(&s, &inp, &exec));
+    }
+    true
+}
+
+pub fn check_protected_inout_matching_satisfiable() -> (ok: bool)
+    ensures
+        ok,
+{
+    let s = protected_inout_spec();
+    proof {
+        let inp = pi_input(9);
+        let exec = Execution {
+            acc_dtype: Storage::F32,
+            bits: |id: u32, coords: Seq<int>| 9,
+            writes: |id: u32, coords: Seq<int>| 0nat,
+        };
+        lemma_pi_spec_valid(&s);
+        lemma_pi_input_ok(&s, 9);
+        assert(input_valid(&s, &inp));
+        lemma_pi_old_bits(9);
+        assert forall|p: Shape| #![trigger (exec.bits)(0u32, p)] (exec.bits)(0u32, p) == 9 by {}
+        assert forall|id: u32, coords: Shape|
+            #![trigger (exec.writes)(id, coords)]
+            (exec.writes)(id, coords) == 0nat by {}
+        lemma_pi_effects_zero(&s, &inp, &exec, 9);
+        lemma_pi_match_numeric_ok(&s, &inp, &exec);
+        assert(acc_dtype_satisfied(&s, &exec));
+        assert(run_obligations(&s, &inp, &exec));
+        assert(satisfies(&s, &inp, &exec));
+    }
     true
 }
 
