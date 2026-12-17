@@ -35,6 +35,14 @@ They succeed exactly when `spec_program_emittable` holds: valid PTX symbols and 
 
 `CoreLaunch` is the sole entry-name and target authority for both lowering and encoding; `KernelProgram` carries register counts and the structured body only. `AddRnF32`, `SubRnF32` and `MulRnF32` encode `add.rn.f32`, `sub.rn.f32` and `mul.rn.f32`. The old implicit-rounding variants were removed, not reinterpreted. Unqualified PTX may permit contraction and is not an alias for these instructions.
 
+[Label encoding](../ptx_semantics/src/encoding.rs) maps zero to `L_DONE` and positive IDs to `L_` followed by decimal digits without leading zeros. `lower_ptx` starts at one. `lemma_printed_label_namespace` lifts unique definitions and resolved branches from numeric IDs to these exact tokens and proves disjointness from entry, parameter and shared names. The encoder reserves `L_DONE` and `L_` followed solely by one or more digits, not every `L_` prefix. This proof concerns the structured module, not arbitrary PTX text.
+
+## Counted-loop execution
+
+[lemma_counted_loop](../ptx_semantics/src/counted_loop.rs) follows the flat `WhileLtU32` steps from the header through the exit label, not the instruction after it. It needs the lowered layout, unique labels, a well-formed header state with a declared predicate and initialized induction and limit registers, a positive stride and a mathematical final index within `u32`. For a nonempty body entered by the loop, prove `body_progress`: each reachable body entry must reach the increment in finitely many successful steps inside the body, preserving the induction and limit values in the same context.
+
+The negated branch falls through when `iv < limit`. Each trip costs three header steps and two back-edge steps plus the actual body steps. The final test and exit label cost four steps even for zero trips. These are model steps, not cycles. [Controls](../ptx_semantics/src/counted_loop/controls.rs) include a body that changes the predicate and divergent empty loops with zero or wrapping stride. The theorem does not establish body progress, memory permissions or a kernel return on its own.
+
 ## Local indexed F32 access search
 
 [access::find_access](../certified/src/access.rs) takes a launch, structured program, PTX bytes, independent `AccessQuery` (base, index register, stride and load/store direction) and optional candidates as `&[[u32; 6]]`. It has no caller preconditions. Structural emission errors precede search; `PtxMismatch` means the supplied bytes differ from the complete canonical encoding, including declarations and the final newline. It does not parse PTX.

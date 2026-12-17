@@ -20,7 +20,7 @@ The two `ld.param` rows and the constant precede the first address. This yields 
 
 ## Control-flow labels
 
-Guards, loops and waits share a one-based label counter (`L_1`, `L_2`, …). Each construct reserves its labels before emitting nested bodies. `return_if` still targets `L_DONE`. If a user symbol would collide with a numeric label, the builder changes the private label, not the symbol, even for late declarations. Avoid `L_` names for hints.
+Guards, loops and waits share a one-based label counter (`L_1`, `L_2`, …). Each construct reserves its labels before emitting nested bodies. `return_if` still targets `L_DONE`. At finish, the builder reserves entry, parameter and shared names, including late declarations. It trims ASCII whitespace only for collision checks and renames the private numeric label, never the supplied symbol. This does not protect `L_DONE` or validate names. Avoid `L_` names for hints.
 
 Use `if_then` for a guard with no else instructions. The structural encoder lowers an empty else to one label. An explicit `if_else` always retains both labels, the extra branch and the two body ranges, even when the else closure emits nothing. Its PTX therefore differs from that one-label encoding. Label numbering alone does not establish byte identity or correctness.
 
