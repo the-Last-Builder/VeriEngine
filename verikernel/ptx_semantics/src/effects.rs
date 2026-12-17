@@ -1,6 +1,13 @@
 //! Physical effects of one finite, normally returning PTX thread. The binding is deliberately
 //! narrow: one contiguous F32 vector per pointer parameter, in buffer order, with disjoint
 //! byte ranges. It says nothing about the remaining launch contract or other threads.
+//!
+//! Read `lemma_f32_trace_effects` from two directions. From the machine,
+//! `lemma_trace_byte` relates every final byte to the stores that actually ran.
+//! From the tensor contract, `lemma_f32_byte_writes` identifies those stores
+//! with the writes to a logical cell. `lemma_f32_cell_effect` combines the two
+//! to justify the counts and initialized words in `f32_observation`. What a
+//! newly written word should *mean* is a separate question in `kernel_return`.
 use crate::ir::*;
 use crate::operational::*;
 use verikernel_spec_model::opspec::expr::*;
@@ -17,6 +24,10 @@ pub open spec fn f32_cell(s: &OpSpec, inp: &InputState, b: u32, p: Shape) -> boo
     b < s.domain.buffers@.len() && inside(buffer_shape(s, inp, b as int), p)
 }
 
+// For a cell under f32_binding, b is both the buffer ID and the parameter
+// key, and p[0] is its only element index. These are mathematical
+// byte addresses, not the wrapped sums computed by a PTX AddU64. The end
+// is exclusive: a last word starting at 2^64 - 4 fits exactly.
 pub open spec fn f32_address(ctx: ThreadContext, b: u32, p: Shape) -> int {
     ctx.params_u64[b] as int + 4 * p[0]
 }
@@ -27,6 +38,9 @@ pub open spec fn f32_end(s: &OpSpec, inp: &InputState, ctx: ThreadContext, b: u3
 
 /// `params` is the pointer-only slice of the contract (CoreLaunch.params@ in its entirety).
 /// No assumption about the presence or initial contents of write-only bytes.
+/// The declared ranges must be disjoint even if the initial byte map is sparse.
+/// Conversely, a byte present in that map need not belong to any buffer. Only
+/// readable cells are tied to the logical input, bit for bit, not by F32 equality.
 pub open spec fn f32_binding(
     s: &OpSpec,
     inp: &InputState,
@@ -143,6 +157,10 @@ pub proof fn lemma_f32_overlap(
     hide(buffer_shape);
     lemma_f32_cell_bounds(s, inp, params, ctx, mem, b, p);
     lemma_f32_cell_bounds(s, inp, params, ctx, mem, c, q);
+    // Disjoint ranges exclude different buffers. Within one vector the
+    // offsets differ by a multiple of four, but strict overlap makes that
+    // difference smaller than four in magnitude. With rank one, equality
+    // of the first indices gives equal coordinates.
     if b != c {
         assert(f32_end(s, inp, ctx, b) <= ctx.params_u64[c] as int || f32_end(s, inp, ctx, c)
             <= ctx.params_u64[b] as int);
@@ -163,6 +181,9 @@ pub open spec fn f32_event_at(
     f32_cell(s, inp, b, p) && e.width == 4 && e.addr == f32_address(ctx, b, p)
 }
 
+// Permission is about the actual address and direction, not the register
+// used to compute it. An initialized Out cell still cannot be read. An In
+// cell or a protected InOut slot may be read but not written, even unchanged.
 pub open spec fn f32_permitted_at(
     s: &OpSpec,
     inp: &InputState,
@@ -194,6 +215,10 @@ pub open spec fn f32_accesses_allowed(
 
 /// Physical store obligations, independent of the observation: all required addresses occur
 /// and no two distinct dynamic stores target the same address.
+/// Permission asks for a cell for each event. Coverage goes the other way:
+/// find a write for each required cell. An empty trace passes permission;
+/// an extra store at a fresh unowned address can pass coverage. Both tests
+/// are needed, and neither compares the transferred data to a formula.
 pub open spec fn f32_store_coverage(
     s: &OpSpec,
     inp: &InputState,
@@ -213,6 +238,9 @@ pub open spec fn f32_store_coverage(
 }
 
 /// Indices preserve multiplicity, even for two stores of identical bytes.
+/// Keep positions in the full event sequence, including preceding loads.
+/// These differ from `step_index` and `pc`: many steps emit nothing, and
+/// a loop can revisit one store site.
 pub open spec fn f32_write_indices(
     s: &OpSpec,
     inp: &InputState,
@@ -314,6 +342,9 @@ pub open spec fn writes_byte(e: MemoryEvent, a: int) -> bool {
     e.is_write && e.addr <= a < e.addr + e.width
 }
 
+// Lack of a map entry means uninitialized, not a stored zero. Compare
+// membership in both directions before consulting the old byte's value.
+// Creating a zero at an absent address would violate this frame condition.
 pub open spec fn byte_unchanged(before: Map<int, int>, after: Map<int, int>, a: int) -> bool {
     &&& before.dom().contains(a) == after.dom().contains(a)
     &&& before.dom().contains(a) ==> before[a] == after[a]
@@ -338,6 +369,10 @@ proof fn lemma_step_byte(
             }
         }),
 {
+    // Derive the byte relation from the fetched instruction, not from an
+    // assumed event log. On a successful store, spec_step_mem_event and the
+    // memory update both use the pre-step address and source bits. A load
+    // emits bytes too, but writes_byte excludes it from the update case.
     match lines[state.pc as int] {
         FlatPtxLine::Inst { inst } => {
             match inst {
@@ -384,6 +419,9 @@ pub open spec fn trace_byte_effect(
     }
 }
 
+// This induction needs neither termination nor permission. Both projections
+// stop at the first non-Next step. If that happens immediately (or n is zero),
+// the collected sequence is empty and the original memory supplies the frame.
 pub proof fn lemma_trace_byte(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -411,6 +449,9 @@ pub proof fn lemma_trace_byte(
         lemma_step_byte(lines, ctx, state, base, a);
         lemma_trace_byte(lines, ctx, next, base + 1, (n - 1) as nat, a);
         assert(trace_byte_effect(next.mem, after, rest, a));
+        // The suffix starts one dynamic step later in all cases. Shift its
+        // event positions by one only if the head emitted an event. A store
+        // at the head determines the final byte only if the suffix spares it.
         if let Some(e) = spec_step_mem_event(lines, ctx, state, base) {
             assert(events == seq![e] + rest);
             if forall|i: int| 0 <= i < rest.len() ==> !writes_byte(#[trigger] rest[i], a) {
@@ -425,6 +466,8 @@ pub proof fn lemma_trace_byte(
                     assert(after[a] == events[0].bytes[a - events[0].addr]);
                 }
             } else {
+                // The induction hypothesis supplies the *last* covering
+                // store in rest. Reuse that witness in the longer sequence.
                 let i = choose|i: int|
                     {
                         &&& 0 <= i < rest.len()
@@ -506,6 +549,8 @@ proof fn lemma_f32_covered_store(
             b,
             p,
         );
+    // Coverage supplied an address match and rules out a second index.
+    // Permission supplies the width missing from the coverage witness.
     let e = events[i];
     let (c, q) = choose|c: u32, q: Shape| f32_permitted_at(s, inp, ctx, e, c, q);
     assert(e.width == 4);
@@ -527,6 +572,9 @@ pub open spec fn f32_observation(
 ) -> Execution {
     let mem = spec_trace_state_after(lines, ctx, state, n).mem;
     let events = spec_collect_trace_events(lines, ctx, state, n);
+    // Non-cells have no matching indices and a sentinel outside the word
+    // range. That projection would hide an unowned store. Even for a real
+    // cell the raw load here is not evidence that its bytes were present.
     Execution {
         acc_dtype,
         bits: |b: u32, p: Shape|
@@ -660,6 +708,9 @@ proof fn lemma_f32_cell_effect(
     hide(numerics_well_formed);
     let addr = f32_address(ctx, b, p);
     let mem = spec_trace_state_after(lines, ctx, state, n).mem;
+    // Protected cells inherit initialized input bits, so prove no byte
+    // changed. For writable cells use the required store instead: it supplies
+    // all four bytes, even when an Out cell was initially absent.
     let protected = protected_location(s, b as int, p);
     if protected {
         assert(readable_buffer(s, b as int));
@@ -736,6 +787,9 @@ pub proof fn lemma_f32_trace_effects(
                 4,
             ),
 {
+    // spec_trace_events fixes both the endpoint length and equality to the
+    // operational collector, so the events in the premises are exactly the
+    // ones reconstructed inside the observation, including all loads.
     lemma_return_state(lines, ctx, state, n);
     let ex = f32_observation(s, inp, lines, ctx, state, n, acc_dtype);
     let mem = spec_trace_state_after(lines, ctx, state, n).mem;
@@ -804,6 +858,8 @@ pub proof fn lemma_f32_write_violation(
             let i = choose|i: int| f32_store_at(events, i, addr);
             assert(indices.contains(i));
         } else {
+            // A singleton supplies a store, excluding the missing case.
+            // The remaining violation supplies two different members.
             assert(indices.is_singleton());
             assert(indices.contains(indices.choose()));
             assert(f32_store_at(events, indices.choose(), addr));

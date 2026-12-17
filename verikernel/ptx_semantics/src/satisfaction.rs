@@ -1,6 +1,14 @@
 //! Total correctness of a structured kernel for every single-thread PTX choice stream.
 //! The program supplies the body and register banks; the launch supplies its entire
 //! signature and target. This is not a claim about source bytes or assembled code.
+//!
+//! Start at `kernel_satisfies_spec`, a proposition, not a procedure for deciding it.
+//! Read `kernel_binding` back to `effects::f32_binding` for what a caller supplies.
+//! Then follow `kernel_execution` to `kernel_return`: `operational` determines the
+//! run, `effects` counts its accesses and reads its final bytes, and `ideal` follows
+//! its instructions without rounding the arithmetic. Neither observation gets to
+//! choose a different run. The launch has one thread in one CTA; this says nothing
+//! about interleavings, synchronization or warp collectives.
 use crate::effects::*;
 use crate::ideal::*;
 use crate::ir::*;
@@ -61,6 +69,9 @@ pub open spec fn f32_launch_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
         #[trigger] l.params@[j]).name@
 }
 
+// The 1 seeds the label namespace, not the program counter. Execution starts
+// at line zero. Appending Ret gives a fall-through endpoint, not a proof that
+// a loop ever reaches it.
 pub open spec fn kernel_lines(p: &KernelProgram) -> Seq<FlatPtxLine> {
     spec_lower_body(p.body@, 1) + seq![FlatPtxLine::Ret]
 }
@@ -90,6 +101,9 @@ pub open spec fn loop_registers_valid(body: Seq<KernelStmt>, p: &KernelProgram) 
 /// 32-bit words (two for a pointer); this does not predict assembler register allocation.
 pub open spec fn kernel_program_valid(p: &KernelProgram, l: &CoreLaunch) -> bool {
     let hw = spec_hw_profile(l.target_arch);
+    // Register legality alone does not give an instruction scalar semantics.
+    // Even the transport subset admits a U32 parameter load that this launch
+    // cannot supply: every parameter here is a pointer.
     let lines = kernel_lines(p);
     let words = p.reg_p_count as nat + p.reg_h_count as nat + p.reg_r_count as nat + 2
         * p.reg_rd_count as nat + p.reg_f_count as nat;
@@ -128,8 +142,9 @@ pub open spec fn single_thread_coords() -> ThreadCoords {
     }
 }
 
-/// Only initial readable cells are constrained. Other bytes, including output-only cells,
-/// may be absent or have arbitrary initial contents. No execution facts enter this relation.
+/// Only readable cells must match the input. Other bytes, including output-only cells,
+/// may be absent or have arbitrary byte values in a well-formed memory image.
+/// No execution facts enter this relation.
 pub open spec fn kernel_binding(
     s: &OpSpec,
     l: &CoreLaunch,
@@ -143,6 +158,11 @@ pub open spec fn kernel_binding(
 }
 
 /// Realizability and initial validity never depend on any numerical choice.
+/// A stream requests a code by dynamic scalar ordinal, not by PC. In
+/// `spec_resolve_scalar` every allowed code can be requested directly;
+/// a request outside a nonempty set cannot force an out-of-set result.
+/// The launch target fixes the numerical model defining that set. This
+/// quantification does not prove that a device implements the model.
 pub proof fn lemma_kernel_binding_choices(
     s: &OpSpec,
     l: &CoreLaunch,
@@ -176,7 +196,13 @@ pub open spec fn kernel_return(
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
     let events = spec_collect_trace_events(lines, ctx, init, n);
+    // For ExactAlgebraic, exact data flow must compute the formula even if
+    // the error budget is loose. Independently, run_obligations compares
+    // the physical result to the OpSpec reference, not to the ideal trace.
     let exec = f32_observation(s, inp, lines, ctx, init, n, Storage::F32);
+    // Count n successful Next steps, then demand Terminated at that state.
+    // The state projection alone stops advancing at a fault or Ret, so a
+    // final memory image cannot establish either normal return or its time.
     &&& spec_trace_ends(
         lines,
         ctx,
@@ -206,6 +232,15 @@ pub open spec fn kernel_execution(
 /// Physical realizability is an obligation, not a restriction on legal mathematical inputs.
 /// Independently quantify over *all* pointer bindings, initial memory images and streams.
 pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
+    // spec_valid rules out an empty domain and undefined output formulas.
+    // It does not show that the declared storage fits in physical memory.
+    // The first forall demands a realization per legal input; otherwise the
+    // implication in the second could silently discard impossible layouts.
+    //
+    // The second forall starts afresh, not with the witnesses just supplied.
+    // kernel_binding already implies input_valid. Only inside kernel_execution
+    // may we choose n. The initial register banks come from
+    // spec_initial_state_for_program, not a witness chosen by the proof.
     &&& spec_valid(s)
     &&& f32_launch_valid(s, l)
     &&& kernel_program_valid(p, l)
@@ -233,6 +268,9 @@ pub proof fn lemma_kernel_execution_choices(
         kernel_binding(s, l, inp, spec_with_choices(ctx, choices), mem),
         kernel_execution(s, p, inp, spec_with_choices(ctx, choices), mem),
 {
+    // No second termination proof is needed. Keep the definitions opaque
+    // with hide: once the changed context is a binding, the universal
+    // execution clause applies directly to it.
     hide(kernel_return);
     hide(kernel_binding);
     lemma_kernel_binding_choices(s, l, inp, ctx, mem, choices);
@@ -292,7 +330,12 @@ pub proof fn lemma_kernel_execution_intro(
     hide(spec_step);
     let init = spec_initial_state_for_program(p, mem);
     lemma_initial_state_well_formed(p, mem);
+    // spec_trace_events ties the supplied sequence to the collector. Given
+    // termination, permissions and coverage, this yields effects_satisfied
+    // and initialized cells. It does not prove the two value premises above.
     lemma_f32_trace_effects(s, inp, l.params@, kernel_lines(p), ctx, init, n, events, Storage::F32);
+    // The remaining part of run_obligations is acc_dtype_satisfied: F32
+    // covers the fraction and exponent widths of each legal minimum.
     assert(s.numerics.min_acc_dtype.is_acc_float());
     match s.numerics.min_acc_dtype {
         Storage::F32 | Storage::F16 | Storage::Bf16 => {},
@@ -326,6 +369,9 @@ pub proof fn lemma_kernel_outcome(
     hide(run_obligations);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
+    // Satisfaction supplies a good endpoint m. Compare it with the caller's
+    // possibly faulting endpoint n. Uniqueness is for complete traces from
+    // the same init and ctx, not for arbitrary prefixes with equal events.
     let m = choose|m: nat| kernel_return(s, p, inp, ctx, mem, m);
     let ret = StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, m));
     lemma_trace_ends_events_adequate_unique(lines, ctx, init, n, outcome);
@@ -381,6 +427,9 @@ proof fn lemma_return_prefix(
     } else {
         let next = spec_next_state(lines, ctx, init);
         assert(spec_step(lines, ctx, init) == StepOutcome::Next(next));
+        // Remove the same successful step from the whole run and the
+        // requested prefix. Their lengths shrink together even on a back edge
+        // where induction on the program counter would fail.
         lemma_step_result_well_formed(lines, ctx, init);
         lemma_return_prefix(lines, ctx, next, (n - 1) as nat, end, (k - 1) as nat);
     }
@@ -455,6 +504,9 @@ pub proof fn lemma_kernel_nonvacuous(s: &OpSpec, p: &KernelProgram, l: &CoreLaun
                 &&& #[trigger] kernel_return(s, p, &inp, ctx, mem, n)
             },
 {
+    // Each choose extracts a witness from a different existence claim:
+    // input_domain_nonempty, realization, then kernel_execution for this
+    // binding. None of these witnesses is an extra premise of satisfaction.
     hide(kernel_return);
     let inp = choose|inp: InputState| domain_assumptions(s, &inp) && constraints_hold(s, &inp);
     assert(input_valid(s, &inp));
@@ -576,6 +628,9 @@ pub proof fn lemma_f32_singleton_binding(s: &OpSpec, l: &CoreLaunch, inp: &Input
             assert(k == 4 || k == 5 || k == 6 || k == 7);
         }
     }
+    // [4, 8) is initialized from the input, [8, 12) is absent. A proof
+    // that relies on the output already holding zero would fail here; one
+    // that relies on its absence would fail for other legal bindings.
     let ctx = ThreadContext {
         target_arch: l.target_arch,
         scalar_choices: |_: nat| 0int,
@@ -738,6 +793,9 @@ proof fn lemma_identity_test_trace(
     assert(spec_trace_ends(lines, ctx, init, 4, StepOutcome::Terminated(d)));
 }
 
+// The bound is |result - reference| <= |reference|. At input one a
+// constant zero lands exactly on the boundary, despite losing the input.
+// At negative zero the algebraic comparison cannot see a sign change.
 spec fn identity_test_policy() -> TolerancePolicy {
     TolerancePolicy::Bounded {
         abs_tol: CoreDy { m: 0, e: 0 },
@@ -946,6 +1004,8 @@ proof fn lemma_identity_transport_control(
     assert(f32_store_coverage(s, inp, ctx, events));
     lemma_initial_state_well_formed(p, mem);
     lemma_f32_trace_effects(s, inp, l.params@, lines, ctx, init, 4, events, Storage::F32);
+    // Neither choice of source performs floating arithmetic. Only in this
+    // transport case can we now use decoded final bits for the ideal check.
     lemma_identity_test_transport(copy);
     lemma_transport_outputs_match(s, inp, l.params@, lines, ctx, init, 4);
     let result = if copy {
@@ -969,6 +1029,8 @@ proof fn lemma_identity_transport_control(
     if copy || word != 0x3f800000 {
         lemma_kernel_execution_intro(s, p, l, inp, ctx, mem, 4, events);
     } else if kernel_satisfies_spec(s, p, l) {
+        // One returning counterexample refutes the universal claim. A
+        // different length cannot avoid this failed algebraic comparison.
         lemma_kernel_outcome(s, p, l, inp, ctx, mem, 4, spec_trace_outcome(lines, ctx, init, 4));
     }
 }

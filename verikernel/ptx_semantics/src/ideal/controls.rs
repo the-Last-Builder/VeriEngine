@@ -1,4 +1,10 @@
 //! Exact transfer controls and fetched scalar arithmetic on concrete physical traces.
+//!
+//! Start with `operands`: the F32 bank holds `[1, 1, 2^-24, +0]`. Compare
+//! `lemma_half_ulp_steps` (physical states) with `lemma_half_ulp_trace`
+//! (ideal values along those states). The later transfer checks isolate aliasing
+//! and overwrites. These proofs start with prepared registers, not with a
+//! kernel binding; they do not establish whole-program satisfaction.
 use super::*;
 use crate::operational::scalar::*;
 use verikernel_hardware_numerics::scalar::rounding::*;
@@ -25,6 +31,8 @@ spec fn operands(bit: bool) -> ThreadState {
     }
 }
 
+// addend is a register ID, not an immediate: 2 supplies the half-ulp
+// increment, 3 removes it. Both versions overwrite their first operand.
 spec fn fma(addend: u32) -> KernelInst {
     KernelInst::FmaRnF32 {
         dst_f: RegF32 { id: 0 },
@@ -141,6 +149,10 @@ proof fn lemma_one_results(arch: TargetArch, request: int, c: int)
     ).f32_max_finite);
     lemma_operands();
     lemma_fma_exact(one, one, c);
+    // The computed rn_cell facts identify one as the nearest-even code:
+    // at the midpoint its low bit is 0 and the next code's is 1.
+    // Uniqueness connects that candidate to the model's result, rather
+    // than assuming a request for that particular code.
     let y = lemma_fma_singleton(arch, one, one, c);
     lemma_rn_cell_unique(y, one, fma_exact(one, one, c), false);
     lemma_resolve_scalar(fma_rn_f32(arch, one, one, c), request);
@@ -207,6 +219,9 @@ proof fn lemma_half_ulp_steps(ctx: ThreadContext, increment: bool)
     } else {
         0int
     };
+    // Equal register contents do not mean no work was done. FMA and Max
+    // advance the scalar ordinal once each, then the store advances only
+    // the PC. Even the memory image is unchanged because it already held one.
     lemma_one_results(ctx.target_arch, (ctx.scalar_choices)(0), c);
     lemma_one_results(ctx.target_arch, (ctx.scalar_choices)(1), c);
     assert(spec_supported_inst(fused) && spec_supported_inst(maximum) && !transport_lines(lines));
@@ -233,8 +248,9 @@ proof fn lemma_half_ulp_steps(ctx: ThreadContext, increment: bool)
     assert(spec_trace_state_after(lines, ctx, s, 3) == end);
 }
 
-/// Alias both destinations. Max sees equal physical words, but its right operand
-/// carries the exact increment, which must survive even a same-bits store.
+/// Each arithmetic destination aliases one of its own sources. Max sees
+/// equal physical words, but in the increment case its right operand carries
+/// the exact increment, which must survive even a same-bits store.
 proof fn lemma_half_ulp_trace(ctx: ThreadContext, increment: bool) {
     hide(spec_step);
     hide(Storage::finite);
@@ -260,6 +276,8 @@ proof fn lemma_half_ulp_trace(ctx: ThreadContext, increment: bool) {
     } else {
         1real
     };
+    // Follow x from FMA's f[0] through Max's f[1] to the word at byte 4.
+    // The zero-addend path propagates 1 along exactly the same route.
     let v = with_result(x);
     let m = IdealValues { regs: v.regs.insert(1, x), ..v };
     let stored = IdealValues { words: m.words.insert(4, x), ..m };
@@ -269,10 +287,14 @@ proof fn lemma_half_ulp_trace(ctx: ThreadContext, increment: bool) {
     assert(ideal_reg(a, v, left) == Some(1real));
     assert(ideal_after(lines, ctx, s, 2) == Some(m));
     assert(ideal_after(lines, ctx, s, 3) == Some(stored));
+    // Ret is the endpoint after three Next steps, not a fourth transfer.
     assert(ideal_after(lines, ctx, s, 4) is None);
     reveal_with_fuel(spec_bytes_initialized, 5);
     assert(ideal_word(end, stored, 4) == Some(x));
     assert(ideal_word(end, stored, 4) == Some(formula) <==> increment);
+    // Hold the reference fixed at 1 + 2^-24, including for the altered
+    // instruction. Both physical errors are exactly 2^-24. Tightening only
+    // the budget rejects even the version with the correct ideal value.
     let observed = Storage::F32.decode(spec_load_u32_le(end.mem, 4));
     assert(observed != formula);
     assert(tolerance_holds(&absolute_budget((-24) as i64), observed, exact(formula)));
@@ -356,6 +378,9 @@ proof fn lemma_binary_trace(base: ThreadContext) {
     reveal(spec_scalar_result);
     lemma_operands();
     lemma_binary_results();
+    // Unlike the arbitrary requests above, this example selects one stream
+    // on one target. lemma_binary_results checks that each requested raw
+    // code is allowed, including the two different signs of zero.
     let ctx = ThreadContext {
         target_arch: TargetArch::Sm90a,
         scalar_choices: |k: nat|
@@ -403,6 +428,9 @@ proof fn lemma_binary_trace(base: ThreadContext) {
     reveal_with_fuel(spec_trace_ends, 4);
     reveal_with_fuel(spec_trace_state_after, 4);
     assert(spec_trace_ends(lines, ctx, s, 3, StepOutcome::Terminated(end)));
+    // At subtraction the physical operands are equal but the ideal operands
+    // differ by d. Decoding f[0] anew after each instruction would erase d
+    // and incorrectly predict zero for the exact product.
     let d = two(-24);
     let va = with_result(1real + d);
     let vb = with_result(d);
@@ -452,6 +480,9 @@ proof fn lemma_binary_faults(ctx: ThreadContext) {
     lemma_scalar_step(overflow, ctx, s, mul, dst, 0);
     assert(spec_step(nan, ctx, s) == StepOutcome::Faulted(s, StepFault::UnsupportedScalar));
     assert(spec_step(overflow, ctx, s) == StepOutcome::Faulted(s, StepFault::ExceptionalScalar));
+    // NaN cannot supply a real addend. In contrast, twice the largest
+    // finite F32 exists as a real, so ideal_transfer alone succeeds. The
+    // physical Next check in ideal_after excludes both faulting steps.
     assert(ideal_transfer(add, s, empty_ideal()) is None);
     assert(ideal_transfer(mul, s, empty_ideal()) is Some);
     assert(ideal_after(nan, ctx, s, 1) is None);
@@ -507,6 +538,8 @@ proof fn lemma_chained_arithmetic()
     assert(ideal_transfer(fma(2), operands(true), v) == Some(with_result(x + two(-24))));
 }
 
+// Deliberately pair a register override with missing or infinite physical
+// data. Provenance can refine a finite value, not initialize the machine.
 proof fn lemma_undefined_operands()
     ensures
         ({
@@ -577,6 +610,13 @@ proof fn lemma_selected_operand(bit: bool)
 
 /// An InOut store of unchanged bytes followed by a reload through another pointer
 /// register must retain the increment. An ordinary word replacing either override clears it.
+///
+/// Read the last transfers as alternatives from `stored`, not one long run.
+/// Loading through b copies the address-4 override to dst, giving `loaded`.
+/// Instead, storing the still-plain dst through b clears the word back to `v`.
+/// Reloading from that plain word into src then clears its stale register
+/// override too. Neither pointer identity nor a byte comparison can tell
+/// these cases apart.
 proof fn lemma_inout_reload()
     ensures
         ({

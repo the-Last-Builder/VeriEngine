@@ -1,5 +1,12 @@
 //! Indexed F32 accesses on the scalar machine. The address arithmetic alone establishes
 //! neither a buffer binding nor permission to access the resulting bytes.
+//!
+//! `lemma_indexed_f32_access` starts at an already reached sequence: widen
+//! or multiply the index, add the base, then load or store. It proves the
+//! actual `spec_step` outcomes and `spec_step_mem_event` at those PCs. To
+//! identify the result with `effects::f32_address`, separately connect the
+//! base to a bound pointer, the stride to four bytes and the index to an
+//! in-bounds coordinate. `lemma_bounded_f32_address` then removes the wrap.
 use crate::ir::*;
 use crate::operational::*;
 use vstd::prelude::*;
@@ -16,6 +23,9 @@ proof fn lemma_wide_offset(index: int, stride: u32)
         0 <= index * stride < 18446744073709551616,
         spec_wrap64(index * stride) == index * stride,
 {
+    // Two unsigned 32-bit factors have product at most (2^32 - 1)^2.
+    // Isolate this nonlinear fact from the later modular addition, which
+    // has a full 64-bit base and no comparable headroom guarantee.
     let k = stride as int;
     assert(0 <= index * k < 18446744073709551616) by (nonlinear_arith)
         requires
@@ -25,6 +35,8 @@ proof fn lemma_wide_offset(index: int, stride: u32)
 }
 
 /// A separate extent bound suffices for non-wrapping, aligned four-byte addressing.
+/// `count` is in elements. Its exclusive byte end may be 2^64 because
+/// `index < count` leaves room for the entire last word, not just its start.
 pub proof fn lemma_bounded_f32_address(base: int, index: int, count: int)
     requires
         0 <= base,
@@ -41,6 +53,10 @@ pub proof fn lemma_bounded_f32_address(base: int, index: int, count: int)
 
 /// Exact postcondition at the access PC, including the machine's fault precedence.
 /// A store requires a source but no old bytes. A load requires all four old bytes.
+/// The caller has resolved the address and must supply a declared F32
+/// register (`false` outside that domain is not a modeled fault). Check
+/// the full span at the resolved address before alignment, then check the
+/// data. A failed access leaves the pre-access state intact and emits nothing.
 pub open spec fn f32_access_effects(
     s: ThreadState,
     addr: int,
@@ -87,6 +103,9 @@ pub open spec fn f32_access_effects(
             },
         }
     } else {
+        // Report the first missing byte, not necessarily the word base.
+        // Only a complete load can replace the destination and produce an
+        // event with the four pre-step bytes in increasing address order.
         match spec_first_uninit_byte(s.mem, addr, 4) {
             Some(bad) => {
                 &&& outcome == StepOutcome::Faulted(s, StepFault::UninitializedRead { addr: bad })
@@ -155,6 +174,9 @@ proof fn lemma_f32_step(
     hide(spec_mem_bytes_le);
     hide(spec_first_uninit_byte);
     hide(spec_bytes_initialized);
+    // Connect the diagnostic search (which can name a missing byte) to
+    // the all-four-bytes condition in the success equivalence. Neither
+    // condition tests whether the operator contract permits this access.
     lemma_first_uninit_byte_none_iff_initialized(s.mem, addr, 4);
     if is_write {
         assert(spec_step(lines, ctx, s) == match spec_store_global_f32(s, dst, word) {
@@ -171,6 +193,10 @@ proof fn lemma_f32_step(
 
 /// Execute the three fetched instructions from any PC. `n` is the starting dynamic
 /// step index, not the PC or the count of numerical choices consumed.
+/// The stride counts bytes per index unit: 1 calls for a plain widening
+/// conversion, not a one-F32 step. Even stride 0 matches the multiply form.
+/// Distinct 64-bit registers keep the base, offset and sum available together.
+/// Only the first two steps are guaranteed to advance. The third may fault.
 pub proof fn lemma_indexed_f32_access(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -259,6 +285,8 @@ pub proof fn lemma_indexed_f32_access(
     assert(s.r[index.id as int] == Some(i));
     assert(s.rd[base.id as int] == Some(b));
     lemma_wide_offset(i, stride);
+    // Record the two intermediate register files explicitly. A fault at
+    // the third instruction will retain both writes in u, not roll back to s.
     let addr = spec_wrap64(b + i * stride);
     let t = spec_with_pc(spec_set_rd(s, tmp.id, i * stride), s.pc + 1);
     let u = spec_with_pc(spec_set_rd(t, dst.id, addr), s.pc + 2);
@@ -283,6 +311,9 @@ pub proof fn lemma_indexed_f32_access(
     }
     lemma_step_result_well_formed(lines, ctx, t);
     assert(spec_current_rd(u, dst) == Ok(addr));
+    // Unfold just this fixed-length prefix. The address calculations
+    // consume two steps but no event slots; the first possible event is
+    // stamped n + 2. No endpoint beyond the triple is required.
     reveal_with_fuel(spec_trace_state_after, 3);
     reveal_with_fuel(spec_collect_trace_events_from, 4);
     lemma_f32_step(lines, ctx, u, n + 2, dst, addr, word, is_write);

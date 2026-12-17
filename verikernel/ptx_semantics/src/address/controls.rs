@@ -1,4 +1,9 @@
 //! Concrete three-instruction executions, with the PC distinct from the dynamic step index.
+//!
+//! Compare `nonzero_offset_load` and `unit_stride_same_value_store`: two
+//! different index calculations reach the same bytes. Then contrast a base
+//! addition wrapping to zero with a word crossing the address-space limit.
+//! These are local steps from a supplied state, not executions from entry.
 use super::*;
 
 verus! {
@@ -36,6 +41,10 @@ spec fn memory() -> Map<int, int> {
     spec_store_u32_le(Map::empty(), 8, 0x12345678)
 }
 
+// Return the state *before* the access, with the effect of its next step
+// specified by f32_access_effects. Start at PC 1 and dynamic step 11, so
+// the transfer is at PC 3 and step 13. Neither address instruction consumes
+// a scalar choice: the next scalar ordinal is still 5.
 proof fn access(
     ctx: ThreadContext,
     b: u64,
@@ -78,6 +87,8 @@ proof fn access(
         p: Seq::empty(),
         h: Seq::empty(),
         r: seq![Some(i as int)],
+        // Seed both scratch slots with old values. The access must use
+        // the newly calculated address, not a preloaded destination.
         rd: seq![Some(b as int), Some(99int), Some(100int)],
         f: seq![source],
         mem,
@@ -101,6 +112,12 @@ proof fn access(
     spec_trace_state_after(code, ctx, s, 2)
 }
 
+// 4 + 1 * 4 reaches byte 8; little-endian reconstruction puts 0x78 in
+// the low byte. Success says nothing about the intended vector extent.
+// For example, with singleton In and Out based at 4 and 8, index 1 would
+// read Out (if initialized), then a matching indexed store based at 8
+// would write [12, 16), outside both. Index 0 instead addresses 4 and 8.
+// effects::f32_accesses_allowed distinguishes these cases, not spec_step.
 proof fn nonzero_offset_load(ctx: ThreadContext) {
     hide(spec_step);
     hide(spec_step_mem_event);
@@ -124,6 +141,9 @@ proof fn nonzero_offset_load(ctx: ThreadContext) {
     ));
 }
 
+// 4 + 4 * 1 also reaches 8, using conversion rather than multiplication.
+// The memory maps compare equal, yet there is a write to count. A diff of
+// initial and final bytes would miss this event.
 proof fn unit_stride_same_value_store(ctx: ThreadContext) {
     hide(spec_step);
     hide(spec_step_mem_event);
@@ -143,6 +163,9 @@ proof fn unit_stride_same_value_store(ctx: ThreadContext) {
     ));
 }
 
+// (2^64 - 4) + 4 wraps before the store checks [0, 4). A zero stride
+// gives the same event without overflow, even at the largest index. The
+// event alone therefore cannot justify a non-wrapping address derivation.
 proof fn wrapped_store_and_zero_stride(ctx: ThreadContext) {
     hide(spec_step);
     hide(spec_step_mem_event);
@@ -180,6 +203,9 @@ proof fn faulting_accesses(ctx: ThreadContext) {
         StepFault::UninitializedRegister { bank: RegisterBank::F32, id: 0 },
     ));
     assert(spec_step_mem_event(store, ctx, no_source, 13) == None);
+    // Keep the source absent. Misalignment at 9 takes precedence over
+    // that missing source. At u64::MAX even alignment loses precedence:
+    // the four-byte span itself cannot wrap to finish at low addresses.
     let misaligned = access(ctx, 5, 1, 4, true, None, memory());
     assert(spec_step(store, ctx, misaligned) == StepOutcome::Faulted(
         misaligned,

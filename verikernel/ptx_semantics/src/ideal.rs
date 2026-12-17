@@ -1,5 +1,13 @@
-//! Exact values along the concrete thread's data flow. Only arithmetic introduces
-//! overrides. There is no ideal control flow, address calculation or event stream.
+//! Exact values along the concrete thread's data flow. Only arithmetic creates
+//! new real values to track. There is no ideal control flow, address calculation
+//! or event stream.
+//!
+//! Ask what the fetched instructions would compute if F32 arithmetic used
+//! exact reals but physical decisions stayed fixed. `ideal_after` obtains
+//! each pre-state from `spec_trace_state_after`; `ideal_transfer` propagates
+//! exact values through that step. `ideal_outputs_match` compares the result
+//! to the independent operator formula. It does not bound rounding error:
+//! `satisfaction::kernel_return` also checks the actual stored words.
 use crate::effects::*;
 use crate::ir::*;
 use crate::operational::*;
@@ -16,6 +24,9 @@ mod controls;
 verus! {
 
 /// F32 register IDs and aligned byte addresses, not pointer-register IDs or buffer IDs.
+/// A missing entry means to use the current physical bits, not zero or an
+/// unknown real. An entry records an arithmetic result or a copy of one,
+/// even if its exact value happens to equal the decoded physical result.
 pub ghost struct IdealValues {
     pub regs: Map<u32, real>,
     pub words: Map<int, real>,
@@ -25,6 +36,9 @@ pub open spec fn empty_ideal() -> IdealValues {
     IdealValues { regs: Map::empty(), words: Map::empty() }
 }
 
+// The two Options answer different questions. A missing override permits
+// decoding; a missing result means there is no usable ideal value. Even an
+// override cannot turn nonfinite bits into a valid arithmetic operand.
 pub open spec fn ideal_f32(bits: int, value: Option<real>) -> Option<real> {
     if !Storage::F32.finite(bits) {
         None
@@ -57,6 +71,9 @@ pub open spec fn operand_override(v: IdealValues, src: F32Operand) -> Option<rea
     }
 }
 
+// Assignment replaces provenance even when it does not change the bits.
+// Copying a plain word must remove an earlier arithmetic result, or a later
+// read could resurrect an increment that the new source never computed.
 pub open spec fn replace_override<K>(m: Map<K, real>, k: K, value: Option<real>) -> Map<K, real> {
     match value {
         Some(x) => m.insert(k, x),
@@ -73,6 +90,10 @@ pub open spec fn write_ideal_reg(v: IdealValues, dst: RegF32, value: Option<real
 pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValues) -> Option<
     IdealValues,
 > {
+    // All lookups use pre-step data, even when the destination is also
+    // a source. Selp copies only the provenance selected by the actual
+    // predicate, even on a tie in the physical bits. An immediate has no
+    // prior arithmetic history.
     match inst {
         KernelInst::MovF32 { dst_f, src_f32 } => Some(
             write_ideal_reg(v, dst_f, operand_override(v, src_f32)),
@@ -91,6 +112,8 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
                 ),
             ),
         },
+        // Both directions use the resolved byte address. Two different
+        // registers pointing at the same word must see the same override.
         KernelInst::LdGlobalF32 { dst_f, addr_rd } => match spec_current_rd(pre, addr_rd) {
             Ok(addr) => Some(write_ideal_reg(v, dst_f, v.words.get(addr))),
             Err(_) => None,
@@ -101,6 +124,9 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             ),
             Err(_) => None,
         },
+        // Arithmetic *consumes* values, unlike raw transport. Decode a
+        // finite immediate directly, but follow a register's override across
+        // earlier rounding steps. No rounding is applied to the result here.
         KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 }
         | KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => {
             let rhs = match rhs_f32 {
@@ -134,6 +160,8 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             (Some(a), Some(b), Some(c)) => Some(write_ideal_reg(v, dst_f, Some(a * b + c))),
             _ => None,
         },
+        // Max is arithmetic, not a predicate-controlled move. Two physical
+        // ones can stand for 1 and 1 + 2^-24; take the larger exact value.
         KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } => match (
             ideal_reg(pre, v, lhs_f),
             ideal_reg(pre, v, rhs_f),
@@ -162,6 +190,9 @@ pub open spec fn ideal_after(
     if n == 0 {
         Some(empty_ideal())
     } else {
+        // k counts steps, not lines. The physical PC can skip a branch arm
+        // or return to a loop body. A control step leaves v unchanged here
+        // but affects which instruction is fetched on the next iteration.
         let k = (n - 1) as nat;
         let pre = spec_trace_state_after(lines, ctx, init, k);
         match ideal_after(lines, ctx, init, k) {
@@ -211,6 +242,10 @@ pub open spec fn ideal_outputs_match(
     init: ThreadState,
     n: nat,
 ) -> bool {
+    // Both modes require a defined fold. Only the implication under Some
+    // is conditional: ExactBitwise compares canonical bits elsewhere, not
+    // exact reals here. For ExactAlgebraic, even a protected InOut position
+    // must match the formula; preserving the old bits alone is insufficient.
     match ideal_after(lines, ctx, init, n) {
         None => false,
         Some(v) => s.numerics.mode == Mode::ExactAlgebraic ==> forall|oi: int|
@@ -223,6 +258,9 @@ pub open spec fn ideal_outputs_match(
                 &&& ctx.params_u64.dom().contains(o.target)
                 &&& forall|pos: Shape| #[trigger]
                     inside(buffer_shape(s, inp, bid), pos) ==> {
+                        // Read the formula's operands from inp, never from
+                        // possibly overwritten memory. Compare its value x;
+                        // its magnitude for tolerance scaling is not a target.
                         let reference = eval_expr(s, inp, pos, Seq::empty(), &o.body);
                         let state = spec_trace_state_after(lines, ctx, init, n);
                         &&& pos.len() == 1
@@ -235,7 +273,8 @@ pub open spec fn ideal_outputs_match(
     }
 }
 
-/// The original syntax without floating arithmetic, including all untaken arms.
+/// Exclude floating arithmetic on every line, including untaken arms.
+/// Integer address calculations, predicates and F32 bit transfers can remain.
 pub open spec fn transport_lines(lines: Seq<FlatPtxLine>) -> bool {
     forall|i: int|
         0 <= i < lines.len() ==> match #[trigger] lines[i] {
@@ -251,6 +290,9 @@ proof fn lemma_transport_transfer(inst: KernelInst, ctx: ThreadContext, pre: Thr
     ensures
         ideal_transfer(inst, pre, empty_ideal()) == Some(empty_ideal()),
 {
+    // With no overrides to copy, every F32 transfer either leaves the maps
+    // alone or removes an absent key. Extensional equality (~=) proves the
+    // latter changes neither the domain nor any mapped value.
     let v = empty_ideal();
     assert forall|id: u32| v.regs.remove(id) == v.regs by {
         assert(v.regs.remove(id) =~= v.regs);
@@ -407,6 +449,10 @@ pub proof fn lemma_transport_outputs_match(
     let state = spec_trace_state_after(lines, ctx, init, n);
     lemma_trace_successful_prefix(lines, ctx, init, n, StepOutcome::Terminated(state));
     lemma_transport_shadow_agrees(lines, ctx, init, n);
+    // Empty maps alone do not justify decoding memory. Cell bounds give
+    // aligned addresses and the initialization premise (available from
+    // lemma_f32_trace_effects) makes the four-byte read meaningful. Both
+    // comparisons still reject nonfinite words in ExactAlgebraic mode.
     let exec = f32_observation(s, inp, lines, ctx, init, n, Storage::F32);
     assert forall|b: u32, pos: Shape|
         b < s.domain.buffers@.len() && #[trigger] inside(
