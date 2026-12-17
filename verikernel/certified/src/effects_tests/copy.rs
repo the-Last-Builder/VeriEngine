@@ -5,9 +5,10 @@ mod math;
 
 use self::execution::*;
 use self::math::*;
-use verikernel_ptx_semantics::effects::f32_observation;
+use verikernel_ptx_semantics::effects::*;
+use verikernel_ptx_semantics::ideal::*;
 use verikernel_ptx_semantics::ir::KernelProgram;
-use verikernel_ptx_semantics::operational::{spec_initial_state_for_program, ThreadContext};
+use verikernel_ptx_semantics::operational::*;
 use verikernel_ptx_semantics::satisfaction::*;
 use verikernel_spec_model::opspec::semantics::*;
 use verikernel_spec_model::opspec::{OpSpec, Storage};
@@ -76,6 +77,7 @@ proof fn lemma_copy_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch
     hide(kernel_program_valid);
     hide(kernel_execution);
     hide(f32_transport_algebraic);
+    hide(ideal_outputs_match);
     hide(outputs_numeric_satisfied);
     hide(f32_observation);
     lemma_copy_valid(s);
@@ -85,9 +87,14 @@ proof fn lemma_copy_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch
         kernel_binding(s, l, &inp, ctx, mem) implies kernel_execution(s, p, &inp, ctx, mem) by {
         lemma_copy_trace(s, p, l, &inp, ctx, mem);
         let init = spec_initial_state_for_program(p, mem);
-        let exec = f32_observation(s, &inp, kernel_lines(p), ctx, init, 4, Storage::F32);
+        let lines = kernel_lines(p);
+        let events = copy_events(ctx, mem);
+        let exec = f32_observation(s, &inp, lines, ctx, init, 4, Storage::F32);
         lemma_copy_observation(s, &inp, &exec);
-        lemma_kernel_execution_intro(s, p, l, &inp, ctx, mem, 4, copy_events(ctx, mem));
+        lemma_initial_state_well_formed(p, mem);
+        lemma_f32_trace_effects(s, &inp, l.params@, lines, ctx, init, 4, events, Storage::F32);
+        lemma_transport_outputs_match(s, &inp, l.params@, lines, ctx, init, 4);
+        lemma_kernel_execution_intro(s, p, l, &inp, ctx, mem, 4, events);
     }
     lemma_f32_singleton_kernel_intro(s, p, l);
 }

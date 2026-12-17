@@ -313,6 +313,28 @@ pub proof fn lemma_trace_successful_prefix(
     }
 }
 
+/// F32 transport has no rounding steps, so its final decoded value is also its ideal value.
+/// This equality is specific to transport, not a rule for rounded arithmetic. ExactBitwise
+/// still requires a defined canonical encoding and bit equality via `run_obligations`.
+pub open spec fn f32_transport_algebraic(s: &OpSpec, inp: &InputState, exec: &Execution) -> bool {
+    s.numerics.mode == Mode::ExactAlgebraic ==> forall|oi: int|
+        #![trigger s.math.outputs@[oi]]
+        0 <= oi < s.math.outputs@.len() ==> {
+            let o = s.math.outputs@[oi];
+            let bid = o.target as int;
+            &&& bid < s.domain.buffers@.len()
+            &&& s.domain.buffers@[bid].dtype == Storage::F32
+            &&& forall|pos: Shape| #[trigger]
+                inside(buffer_shape(s, inp, bid), pos) ==> {
+                    let bits = (exec.bits)(o.target, pos);
+                    let ideal = eval_expr(s, inp, pos, Seq::empty(), &o.body);
+                    &&& Storage::F32.finite(bits)
+                    &&& reference_value_defined(Storage::F32, ideal)
+                    &&& Storage::F32.decode(bits) == value_to_number(ideal).x
+                }
+        }
+}
+
 /// On transport traces, once physical effects establish initialization, ideal equality
 /// is equivalent to comparing the decoded final observation to the formula.
 pub proof fn lemma_transport_outputs_match(
@@ -341,25 +363,11 @@ pub proof fn lemma_transport_outputs_match(
                 4,
             ),
     ensures
-        ideal_outputs_match(s, inp, lines, ctx, init, n) == ({
-            let exec = f32_observation(s, inp, lines, ctx, init, n, Storage::F32);
-            s.numerics.mode == Mode::ExactAlgebraic ==> forall|oi: int|
-                #![trigger s.math.outputs@[oi]]
-                0 <= oi < s.math.outputs@.len() ==> {
-                    let o = s.math.outputs@[oi];
-                    let bid = o.target as int;
-                    &&& bid < s.domain.buffers@.len()
-                    &&& s.domain.buffers@[bid].dtype == Storage::F32
-                    &&& forall|pos: Shape| #[trigger]
-                        inside(buffer_shape(s, inp, bid), pos) ==> {
-                            let bits = (exec.bits)(o.target, pos);
-                            let reference = eval_expr(s, inp, pos, Seq::empty(), &o.body);
-                            &&& Storage::F32.finite(bits)
-                            &&& reference_value_defined(Storage::F32, reference)
-                            &&& Storage::F32.decode(bits) == value_to_number(reference).x
-                        }
-                }
-        }),
+        ideal_outputs_match(s, inp, lines, ctx, init, n) == f32_transport_algebraic(
+            s,
+            inp,
+            &f32_observation(s, inp, lines, ctx, init, n, Storage::F32),
+        ),
 {
     hide(input_valid);
     hide(spec_trace_state_after);

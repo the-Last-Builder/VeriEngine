@@ -1,7 +1,8 @@
-//! Total correctness of a structured kernel under the deterministic, single-thread PTX
-//! semantics. The program supplies the body and register banks; the launch supplies its
-//! entire signature and target. This is not a claim about source bytes or assembled code.
+//! Total correctness of a structured kernel for every single-thread PTX choice stream.
+//! The program supplies the body and register banks; the launch supplies its entire
+//! signature and target. This is not a claim about source bytes or assembled code.
 use crate::effects::*;
+use crate::ideal::*;
 use crate::ir::*;
 use crate::machine::*;
 use crate::operational::*;
@@ -103,7 +104,7 @@ pub open spec fn kernel_program_valid(p: &KernelProgram, l: &CoreLaunch) -> bool
     &&& spec_labels_unique(lines) && spec_branches_well_scoped(lines)
     &&& forall|i: int|
         0 <= i < lines.len() ==> match #[trigger] lines[i] {
-            FlatPtxLine::Inst { inst } => spec_transport_inst(inst) && match inst {
+            FlatPtxLine::Inst { inst } => spec_supported_inst(inst) && match inst {
                 KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
                 KernelInst::LoadParamU32 { .. } => false,
                 _ => true,
@@ -161,31 +162,9 @@ pub proof fn lemma_kernel_binding_choices(
 {
 }
 
-/// F32 transport has no rounding steps, so its final decoded value is also its ideal value.
-/// This equality is specific to transport, not a rule for rounded arithmetic. ExactBitwise
-/// still requires a defined canonical encoding and bit equality via `run_obligations`.
-pub open spec fn f32_transport_algebraic(s: &OpSpec, inp: &InputState, exec: &Execution) -> bool {
-    s.numerics.mode == Mode::ExactAlgebraic ==> forall|oi: int|
-        #![trigger s.math.outputs@[oi]]
-        0 <= oi < s.math.outputs@.len() ==> {
-            let o = s.math.outputs@[oi];
-            let bid = o.target as int;
-            &&& bid < s.domain.buffers@.len()
-            &&& s.domain.buffers@[bid].dtype == Storage::F32
-            &&& forall|pos: Shape| #[trigger]
-                inside(buffer_shape(s, inp, bid), pos) ==> {
-                    let bits = (exec.bits)(o.target, pos);
-                    let ideal = eval_expr(s, inp, pos, Seq::empty(), &o.body);
-                    &&& Storage::F32.finite(bits)
-                    &&& reference_value_defined(Storage::F32, ideal)
-                    &&& Storage::F32.decode(bits) == value_to_number(ideal).x
-                }
-        }
-}
-
-/// `spec_transport_inst` has no floating arithmetic or narrowing: the only floating data
-/// paths are F32 loads, moves, selects and stores. Thus no accumulator can be narrower
-/// than F32. The observation uses that fixed precision, not one supplied by a proof.
+/// Compare exact data flow and physical outputs on one normally returning trace.
+/// The only floating arithmetic is F32 FMA and maximum, without narrowing; the
+/// observation uses that fixed precision, not one supplied by a proof.
 pub open spec fn kernel_return(
     s: &OpSpec,
     p: &KernelProgram,
@@ -207,7 +186,7 @@ pub open spec fn kernel_return(
     )
     &&& f32_accesses_allowed(s, inp, ctx, events)
     &&& f32_store_coverage(s, inp, ctx, events)
-    &&& f32_transport_algebraic(s, inp, &exec)
+    &&& ideal_outputs_match(s, inp, lines, ctx, init, n)
     &&& run_obligations(s, inp, &exec)
 }
 
@@ -282,18 +261,13 @@ pub proof fn lemma_kernel_execution_intro(
         ) is Terminated,
         f32_accesses_allowed(s, inp, ctx, events),
         f32_store_coverage(s, inp, ctx, events),
-        f32_transport_algebraic(
+        ideal_outputs_match(
             s,
             inp,
-            &f32_observation(
-                s,
-                inp,
-                kernel_lines(p),
-                ctx,
-                spec_initial_state_for_program(p, mem),
-                n,
-                Storage::F32,
-            ),
+            kernel_lines(p),
+            ctx,
+            spec_initial_state_for_program(p, mem),
+            n,
         ),
         outputs_numeric_satisfied(
             s,
@@ -312,7 +286,7 @@ pub proof fn lemma_kernel_execution_intro(
         kernel_return(s, p, inp, ctx, mem, n),
         kernel_execution(s, p, inp, ctx, mem),
 {
-    hide(f32_transport_algebraic);
+    hide(ideal_outputs_match);
     hide(outputs_numeric_satisfied);
     hide(effects_satisfied);
     hide(spec_step);
@@ -490,7 +464,7 @@ pub proof fn lemma_kernel_nonvacuous(s: &OpSpec, p: &KernelProgram, l: &CoreLaun
     let n = choose|n: nat| kernel_return(s, p, &inp, ctx, mem, n);
 }
 
-/// Even unreachable instructions outside the transport subset are excluded from satisfaction.
+/// Even unreachable instructions outside the supported subset are excluded from satisfaction.
 /// This is a scope boundary, not evidence of a faulty hardware execution.
 pub proof fn lemma_unsupported_line_excluded(
     s: &OpSpec,
@@ -502,11 +476,11 @@ pub proof fn lemma_unsupported_line_excluded(
     requires
         0 <= i < kernel_lines(p).len(),
         kernel_lines(p)[i] == (FlatPtxLine::Inst { inst }),
-        !spec_transport_inst(inst),
+        !spec_supported_inst(inst),
     ensures
         !kernel_satisfies_spec(s, p, l),
 {
-    hide(spec_transport_inst);
+    hide(spec_supported_inst);
     hide(kernel_lines);
 }
 
@@ -671,6 +645,19 @@ spec fn identity_test_lines(copy: bool) -> Seq<FlatPtxLine> {
         FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { addr_rd: y, val_f: f } },
         FlatPtxLine::Ret,
     ]
+}
+
+proof fn lemma_identity_test_transport(copy: bool)
+    ensures
+        transport_lines(identity_test_lines(copy)),
+{
+    let lines = identity_test_lines(copy);
+    assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
+        FlatPtxLine::Inst { inst } => spec_transport_inst(inst),
+        _ => true,
+    } by {
+        assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4);
+    }
 }
 
 proof fn lemma_identity_test_trace(
@@ -892,6 +879,8 @@ proof fn lemma_identity_transport_control(
             &&& run_obligations(s, inp, &ex)
             &&& f32_transport_algebraic(s, inp, &ex) == (copy || word != 0x3f800000)
         }),
+        ideal_outputs_match(s, inp, kernel_lines(p), ctx, spec_initial_state_for_program(p, mem), 4)
+            == (copy || word != 0x3f800000),
         kernel_return(s, p, inp, ctx, mem, 4) == (copy || word != 0x3f800000),
         !copy && word == 0x3f800000 ==> !kernel_satisfies_spec(s, p, l),
 {
@@ -905,6 +894,7 @@ proof fn lemma_identity_transport_control(
     hide(resolved_policy);
     hide(spec_trace_ends);
     hide(f32_transport_algebraic);
+    hide(ideal_outputs_match);
     hide(outputs_numeric_satisfied);
     hide(spec_step);
     hide(spec_trace_state_after);
@@ -956,6 +946,8 @@ proof fn lemma_identity_transport_control(
     assert(f32_store_coverage(s, inp, ctx, events));
     lemma_initial_state_well_formed(p, mem);
     lemma_f32_trace_effects(s, inp, l.params@, lines, ctx, init, 4, events, Storage::F32);
+    lemma_identity_test_transport(copy);
+    lemma_transport_outputs_match(s, inp, l.params@, lines, ctx, init, 4);
     let result = if copy {
         word
     } else {

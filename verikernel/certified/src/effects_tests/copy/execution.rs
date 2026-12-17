@@ -2,6 +2,7 @@
 //! The proof starts with uninitialized register banks and the caller's actual byte map.
 use verikernel_hardware_numerics::spec_hw_profile;
 use verikernel_ptx_semantics::effects::*;
+use verikernel_ptx_semantics::ideal::*;
 use verikernel_ptx_semantics::ir::*;
 use verikernel_ptx_semantics::machine::*;
 use verikernel_ptx_semantics::operational::*;
@@ -85,6 +86,7 @@ pub(super) proof fn lemma_copy_program_valid(s: &OpSpec, p: &KernelProgram, l: &
         l.maxnreg is None,
     ensures
         kernel_program_valid(p, l),
+        transport_lines(kernel_lines(p)),
 {
     reveal_with_fuel(spec_label_need, 5);
     reveal_with_fuel(loop_registers_valid, 5);
@@ -97,7 +99,8 @@ pub(super) proof fn lemma_copy_program_valid(s: &OpSpec, p: &KernelProgram, l: &
     lemma_copy_lowering(p);
     let lines = kernel_lines(p);
     assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
-        FlatPtxLine::Inst { inst } => spec_transport_inst(inst) && match inst {
+        FlatPtxLine::Inst { inst } => spec_transport_inst(inst) && spec_supported_inst(inst)
+            && match inst {
             KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
             KernelInst::LoadParamU32 { .. } => false,
             _ => true,
