@@ -88,6 +88,83 @@ proof fn lemma_conflicting_writers(before: Map<int, int>, after: Map<int, int>, 
     assert(conflicts(traces[0][0], traces[1][0]));
 }
 
+/// Coverage alone does not preserve a word. A second store at a different
+/// address clears the sign byte of -0 without counting as a second cell write.
+proof fn lemma_overlapping_store(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    before: Map<int, int>,
+    b: u32,
+    p: Shape,
+)
+    requires
+        f32_binding(s, inp, params, ctx, before),
+        f32_cell(s, inp, b, p),
+        f32_address(ctx, b, p) == 16,
+        !protected_location(s, b as int, p),
+        forall|c: u32, q: Shape| #[trigger]
+            f32_cell(s, inp, c, q) && !protected_location(s, c as int, q) ==> c == b && q == p,
+    ensures
+        ({
+            let traces = seq![
+                seq![store(16, 0x80000000), MemoryEvent { step_index: 1, ..store(19, 0) }],
+            ];
+            &&& f32_store_coverage(s, inp, ctx, grid_events(traces))
+            &&& !f32_accesses_allowed(s, inp, ctx, grid_events(traces))
+            &&& exists|after: Map<int, int>|
+                {
+                    let ex = grid_f32_observation(s, inp, ctx, after, traces, Storage::F32);
+                    &&& #[trigger] grid_completion(before, after, traces)
+                    &&& (ex.writes)(b, p) == 1
+                    &&& (ex.bits)(b, p) == 0
+                }
+        }),
+{
+    hide(f32_binding);
+    let events = seq![store(16, 0x80000000), MemoryEvent { step_index: 1, ..store(19, 0) }];
+    let traces = seq![events];
+    lemma_single_thread(events);
+    assert(f32_store_at(traces[0], 0, f32_address(ctx, b, p)));
+    assert forall|t: int, i: int, u: int, j: int|
+        occurrence(traces, t, i) && occurrence(traces, u, j) && #[trigger] traces[t][i].is_write
+            && #[trigger] traces[u][j].is_write && traces[t][i].addr == traces[u][j].addr implies t
+        == u && i == j by {
+        assert(t == 0 && u == 0);
+        assert((i == 0 || i == 1) && (j == 0 || j == 1));
+    }
+    lemma_grid_store_coverage(s, inp, ctx, traces);
+    lemma_f32_write_index(s, inp, ctx, events, b, p);
+    let indices = f32_write_indices(s, inp, ctx, events, b, p);
+    assert(indices =~= set![0int]);
+    if f32_accesses_allowed(s, inp, ctx, events) {
+        lemma_f32_byte_writes(s, inp, params, ctx, before, events, b, p, 19);
+        assert(indices.contains(1));
+    }
+    assert forall|t: int, i: int| occurrence(traces, t, i) implies valid_event_data(
+        #[trigger] traces[t][i],
+    ) by {
+        assert(t == 0);
+        assert(i == 0 || i == 1);
+    }
+    lemma_grid_completion_exists(before, traces);
+    let after = choose|after: Map<int, int>| grid_completion(before, after, traces);
+    assert forall|a: int| 16 <= a < 20 implies #[trigger] after[a] == 0 by {
+        let i = if a == 19 {
+            1int
+        } else {
+            0int
+        };
+        assert(a == 16 || a == 17 || a == 18 || a == 19);
+        assert(latest_store(traces, 0, i, a));
+        assert(thread_writes_byte(traces, 0, a));
+        assert(grid_byte_effect(before, after, traces, a));
+    }
+    let ex = grid_f32_observation(s, inp, ctx, after, traces, Storage::F32);
+    assert((ex.bits)(b, p) == 0 && (ex.writes)(b, p) == 1);
+}
+
 /// Even on identical final images the counts distinguish absence, one store,
 /// and a repeated local store. The latter does not require a cross-thread race.
 proof fn lemma_equal_store_counts(

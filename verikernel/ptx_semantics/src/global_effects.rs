@@ -250,6 +250,55 @@ pub proof fn lemma_grid_trace_byte(
     }
 }
 
+/// Existence ranges over required cells; uniqueness ranges over all physical stores.
+/// With permissions, `lemma_grid_covered_store` and `lemma_grid_store_unique`
+/// recover these local facts from coverage.
+pub proof fn lemma_grid_store_coverage(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    traces: Seq<Seq<MemoryEvent>>,
+)
+    requires
+        forall|b: u32, p: Shape| #[trigger]
+            f32_cell(s, inp, b, p) && !protected_location(s, b as int, p) ==> exists|t: int, i: int|
+
+                {
+                    &&& 0 <= t < traces.len()
+                    &&& #[trigger] f32_store_at(traces[t], i, f32_address(ctx, b, p))
+                },
+        forall|t: int, i: int, u: int, j: int|
+            occurrence(traces, t, i) && occurrence(traces, u, j) && #[trigger] traces[t][i].is_write
+                && #[trigger] traces[u][j].is_write && traces[t][i].addr == traces[u][j].addr ==> t
+                == u && i == j,
+    ensures
+        f32_store_coverage(s, inp, ctx, grid_events(traces)),
+{
+    let events = grid_events(traces);
+    assert forall|b: u32, p: Shape| #[trigger]
+        f32_cell(s, inp, b, p) && !protected_location(s, b as int, p) implies exists|k: int|
+        0 <= k < events.len() && #[trigger] events[k].is_write && events[k].addr == f32_address(
+            ctx,
+            b,
+            p,
+        ) by {
+        let (t, i) = choose|t: int, i: int|
+            0 <= t < traces.len() && #[trigger] f32_store_at(traces[t], i, f32_address(ctx, b, p));
+        lemma_grid_index(traces, t, i);
+        assert(events[grid_index(traces, t, i)].is_write);
+    }
+    assert forall|k: int, l: int|
+        0 <= k < l < events.len() && #[trigger] events[k].is_write
+            && #[trigger] events[l].is_write implies events[k].addr != events[l].addr by {
+        lemma_grid_origin(traces, k);
+        lemma_grid_origin(traces, l);
+        let (t, i) = grid_origin(traces, k);
+        let (u, j) = grid_origin(traces, l);
+        assert(traces[t][i].is_write && traces[u][j].is_write);
+        assert((t, i) != (u, j));
+    }
+}
+
 /// Event multiplicity is taken from all threads; no thread is required to cover
 /// the entire output. Bits are read from the completed physical byte map.
 pub open spec fn grid_f32_observation(
@@ -261,6 +310,74 @@ pub open spec fn grid_f32_observation(
     acc_dtype: Storage,
 ) -> Execution {
     f32_image_observation(s, inp, ctx, after, grid_events(traces), acc_dtype)
+}
+
+/// A committed word supplies all four bytes, even if later events read them.
+/// The occurrence, not the value of the store, determines the write count.
+pub proof fn lemma_grid_f32_store_readback(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    before: Map<int, int>,
+    after: Map<int, int>,
+    traces: Seq<Seq<MemoryEvent>>,
+    acc_dtype: Storage,
+    b: u32,
+    p: Shape,
+    t: int,
+    i: int,
+    word: int,
+)
+    requires
+        f32_binding(s, inp, params, ctx, before),
+        grid_completion(before, after, traces),
+        f32_accesses_allowed(s, inp, ctx, grid_events(traces)),
+        f32_store_coverage(s, inp, ctx, grid_events(traces)),
+        f32_cell(s, inp, b, p),
+        occurrence(traces, t, i),
+        f32_store_at(traces[t], i, f32_address(ctx, b, p)),
+        traces[t][i].bytes == spec_u32_le_bytes(word),
+        0 <= word < 4294967296,
+    ensures
+        ({
+            let ex = grid_f32_observation(s, inp, ctx, after, traces, acc_dtype);
+            &&& spec_bytes_initialized(after, f32_address(ctx, b, p), 4)
+            &&& (ex.bits)(b, p) == word
+            &&& (ex.writes)(b, p) == 1
+        }),
+{
+    hide(f32_binding);
+    hide(f32_accesses_allowed);
+    let addr = f32_address(ctx, b, p);
+    let events = grid_events(traces);
+    let indices = f32_write_indices(s, inp, ctx, events, b, p);
+    lemma_grid_index(traces, t, i);
+    lemma_f32_write_index(s, inp, ctx, events, b, p);
+    assert(indices =~= set![grid_index(traces, t, i)]);
+    assert forall|a: int|
+        #![trigger after.dom().contains(a)]
+        #![trigger after[a]]
+        addr <= a < addr + 4 implies after.dom().contains(a) && after[a] == traces[t][i].bytes[a
+        - addr] by {
+        lemma_f32_byte_writes(s, inp, params, ctx, before, events, b, p, a);
+        assert forall|j: int| i < j < traces[t].len() implies !writes_byte(
+            #[trigger] traces[t][j],
+            a,
+        ) by {
+            lemma_grid_index(traces, t, j);
+            assert(!indices.contains(grid_index(traces, t, j)));
+        }
+        assert(latest_store(traces, t, i, a));
+        assert(thread_writes_byte(traces, t, a));
+        assert(grid_byte_effect(before, after, traces, a));
+    }
+    reveal_with_fuel(spec_bytes_initialized, 5);
+    crate::satisfaction::lemma_u32_store_readback(before, addr, word);
+    assert(spec_load_u32_le(after, addr) == spec_load_u32_le(
+        spec_store_u32_le(before, addr, word),
+        addr,
+    ));
 }
 
 pub proof fn lemma_grid_f32_effects(
