@@ -33,6 +33,7 @@ pub mod address;
 pub mod effects;
 pub mod encoding;
 pub mod fragments;
+pub mod geometry;
 pub mod ideal;
 pub mod ir;
 pub mod machine;
