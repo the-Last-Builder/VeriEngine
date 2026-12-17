@@ -9,6 +9,7 @@
 pub mod effects;
 pub mod encoding;
 pub mod fragments;
+pub mod ideal;
 pub mod ir;
 pub mod machine;
 pub mod operational;
