@@ -1,7 +1,14 @@
-//! Minimal canonical virtual-register PTX-IR shared by `ptx_semantics` and `certified`.
+//! Canonical virtual-register PTX IR shared by `ptx_semantics` and `certified`.
 //!
-//! Only instructions actually used by verified BF16 GEMM (`mma`/`wgmma`), Causal GQA
-//! FlashAttention (`mma`/`wgmma`), and 1D elementwise kernels are included — zero unused variants.
+//! Read from `KernelProgram` down to `KernelStmt` and `KernelInst` for the structured
+//! input, or from `VerifiedPtxModule` to `FlatPtxLine` for the lowered body. These
+//! types describe syntax. In particular, an instruction can have an encoding in
+//! `encoding::spec_encode_inst` but no single-thread step in the supported subset.
+//!
+//! A handle names a zero-based slot within one thread's typed virtual bank. For
+//! example, `%r2` and `%f2` have the same id but name different 32-bit words.
+//! Neither type guarantees slot 2 was declared or initialized. The indices are
+//! not physical register numbers assigned by an assembler.
 use verikernel_spec_model::{CmpOp, TargetArch};
 use vstd::prelude::*;
 
@@ -80,10 +87,13 @@ pub enum F32Operand {
     Bits { bits: u32 },
 }
 
-/// Minimal canonical virtual-register PTX instruction set (57 active instructions).
+/// Instruction operands and the metadata needed to describe them before encoding.
 #[derive(PartialEq, Eq, Debug)]
 pub enum KernelInst {
     // --- Parameters, special registers, constants, and shared symbols ---
+    // A param_id or region_id selects a launch declaration by id, not by byte
+    // offset. For example, LoadParamU64 names the parameter; its runtime value
+    // goes in dst_rd. The register id need not match the parameter id.
     LoadParamU32 { dst_r: Reg32, param_id: u32 },
     LoadParamU64 { dst_rd: Reg64, param_id: u32 },
     LoadParamTensorMap { dst_rd: Reg64, param_id: u32 },
@@ -110,6 +120,9 @@ pub enum KernelInst {
     // --- Predicates ---
     SetpU32 { dst_p: Pred, op: CmpOp, lhs_r: Reg32, rhs_u32: U32Operand },
     // --- Floating-point, SFU, conversion, and warp shuffle ---
+    // Rn denotes an explicit .rn qualifier. A MulRnF32 followed by AddRnF32
+    // has two rounding points; FmaRnF32 has one. An unqualified multiply/add
+    // pair cannot be imported as separately rounded on the basis of its types.
     AddRnF32 { dst_f: RegF32, lhs_f: RegF32, rhs_f32: F32Operand },
     SubRnF32 { dst_f: RegF32, lhs_f: RegF32, rhs_f: RegF32 },
     MulRnF32 { dst_f: RegF32, lhs_f: RegF32, rhs_f32: F32Operand },
@@ -123,11 +136,16 @@ pub enum KernelInst {
     // --- Global and matrix load/store ---
     LdGlobalF32 { dst_f: RegF32, addr_rd: Reg64 },
     StGlobalF32 { addr_rd: Reg64, val_f: RegF32 },
+    // tmp_h is a real operand in the emitted load/convert or convert/store
+    // pair. Counting only the F32 value and address misses a register use.
     LdGlobalBf16ToF32 { dst_f: RegF32, tmp_h: Reg16, addr_rd: Reg64 },
     StGlobalF32AsBf16 { addr_rd: Reg64, tmp_h: Reg16, val_f: RegF32 },
     LdMatrixX4B16 { dst_r4: [Reg32; 4], addr_r: Reg32, trans: bool },
     StMatrixX4B16 { addr_r: Reg32, vals_r4: [Reg32; 4], trans: bool },
     // --- TMA bulk async and proxy fences ---
+    // map_id is declaration metadata for rank checking. The PTX address
+    // operand uses desc_rd and the ordered coordinate registers, not map_id.
+    // Matching the rank does not establish what descriptor desc_rd holds.
     TmaLoadG2S {
         map_id: u32,
         desc_rd: Reg64,
@@ -148,6 +166,9 @@ pub enum KernelInst {
     MbarrierWaitParity { target: MbarTarget, parity: ParityOperand, pred: Pred },
     SetMaxNReg { regs: u32, is_inc: bool },
     // --- Tensor Core MMA (Blackwell/Hopper warp `mma.sync` and Hopper `wgmma.mma_async`) ---
+    // Arrays list operand positions within each lane, not consecutive ids.
+    // A and B pack two BF16 words per Reg32; C and D use one F32 per slot.
+    // fragments::mma_operands imposes distinct D ids but permits C/D overlap.
     MmaSyncBf16M16N8K16 {
         d_f4: [RegF32; 4],
         a_r4: [Reg32; 4],
@@ -176,6 +197,9 @@ pub enum KernelInst {
     WgmmaWaitGroup { max_pending: u32 },
 }
 
+// site_id identifies a source site, not a branch target or a dynamic visit.
+// Lowering ignores it and allocates labels from the shape of the tree. A single
+// statement can expand to several flat lines and be visited many times.
 /// Structured reducible control-flow statement tree (irreducible CFGs are unrepresentable).
 #[derive(PartialEq, Eq, Debug)]
 pub enum KernelStmt {
@@ -188,13 +212,17 @@ pub enum KernelStmt {
         limit: Reg32,
         step: u32,
         cond_pred: Pred,
+        // These annotations neither initialize registers nor save them across
+        // the back edge. satisfaction::loop_registers_valid checks their ids
+        // separately from the operands used by the comparison and increment.
         loop_state_u32: Vec<Reg32>,
         loop_state_f32: Vec<RegF32>,
         body: Vec<KernelStmt>,
     },
 }
 
-/// Canonical virtual-register kernel program shared by checker and verified emitter.
+/// Per-bank declaration counts and structured body. The entry name, target,
+/// parameters and optional register limit come from `CoreLaunch` instead.
 #[derive(PartialEq, Eq, Debug)]
 pub struct KernelProgram {
     pub reg_p_count: u32,
@@ -205,12 +233,16 @@ pub struct KernelProgram {
     pub body: Vec<KernelStmt>,
 }
 
-/// Register-count well-formedness bound.
+/// Per-bank ceiling only. A count of N declares ids 0 through N-1, not N.
+/// The combined word budget in `satisfaction::kernel_program_valid` is separate.
 pub open spec fn spec_reg_counts_valid(p: &KernelProgram) -> bool {
     p.reg_p_count <= 4096 && p.reg_h_count <= 4096 && p.reg_r_count <= 4096 && p.reg_rd_count
         <= 4096 && p.reg_f_count <= 4096
 }
 
+// A PC indexes the flat lines, including labels. A taken branch lands on the
+// label itself; operational::spec_step then advances past it. The label id
+// is a lookup key, not that PC or an offset into the encoded text.
 /// Flat canonical PTX statement emitted by structured lowering.
 #[derive(PartialEq, Eq, Debug)]
 pub enum FlatPtxLine {
@@ -221,6 +253,8 @@ pub enum FlatPtxLine {
     Ret,
 }
 
+// The data is constructible directly. Despite the type name, a caller needs
+// machine::spec_ast_refines_program to relate it to a particular input pair.
 /// Complete lowered flat PTX module before canonical ASCII byte encoding.
 #[derive(PartialEq, Eq, Debug)]
 pub struct VerifiedPtxModule {
@@ -233,6 +267,8 @@ pub struct VerifiedPtxModule {
     pub reg_rd: u32,
     pub reg_f: u32,
     pub lines: Vec<FlatPtxLine>,
+    // First unused id after allocation from 1. An empty body needs no labels
+    // but still lowers at module scope to one Ret, with next_label equal to 1.
     pub next_label: u32,
 }
 

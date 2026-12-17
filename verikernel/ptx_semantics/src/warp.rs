@@ -3,6 +3,12 @@
 //! used), and the 32 live, participating thread states in physical lane order. Equal PCs
 //! alone do not establish participation or convergence at the same dynamic instruction.
 //! Neither non-step outcome commits state. Only `NotMma` can defer to another instruction.
+//!
+//! Read `mma_step` as a predicate over a proposed outcome. To show a particular
+//! successor is possible, supply a joint write to `lemma_mma_commit`. To reason
+//! about every successor, start with an arbitrary `Next`, recover its write with
+//! `lemma_mma_success`, then use `lemma_mma_cell` and `lemma_mma_frame` for
+//! changed and preserved state. One successful choice is not a universal bound.
 use crate::fragments::*;
 use crate::ir::*;
 use crate::operational::*;
@@ -18,6 +24,10 @@ pub ghost enum MmaStep {
     Next(Seq<ThreadState>),
 }
 
+// Equal in-range PCs let us fetch once using lane 0. They do not identify
+// dynamic visits: two lanes might reach the same PC on different iterations
+// of a loop. Nor does the sequence length prove these are distinct live lanes
+// in physical order. Those facts must come from outside this predicate.
 pub open spec fn warp_ready(lines: Seq<FlatPtxLine>, pre: Seq<ThreadState>) -> bool {
     &&& pre.len() == 32
     &&& pre[0].pc < lines.len()
@@ -28,6 +38,8 @@ pub open spec fn warp_ready(lines: Seq<FlatPtxLine>, pre: Seq<ThreadState>) -> b
         }
 }
 
+// Recognize only the synchronous warp variant. This test does not read its
+// operands: a missing source can still block a recognized instruction.
 pub open spec fn at_mma(lines: Seq<FlatPtxLine>, pre: Seq<ThreadState>) -> bool {
     &&& warp_ready(lines, pre)
     &&& match lines[pre[0].pc as int] {
@@ -36,6 +48,9 @@ pub open spec fn at_mma(lines: Seq<FlatPtxLine>, pre: Seq<ThreadState>) -> bool 
     }
 }
 
+// ThreadState stores mathematical integers. Project initialized 32-bit
+// words without wrapping: a value one bit too wide must not become a valid
+// source by truncation. lemma_word gives both directions for each slot.
 pub open spec fn words(bank: Seq<Option<int>>) -> Seq<Option<u32>> {
     Seq::new(
         bank.len(),
@@ -64,6 +79,9 @@ pub open spec fn f_bank(pre: Seq<ThreadState>) -> WarpBank {
 }
 
 /// The fragment relation has already read *all* sources and requires four distinct D ids.
+/// This function only constructs the post-state; its shape recommendations do
+/// not establish those facts. For a permitted write at most one test below can
+/// match any id, so the order of the tests gives no priority among destinations.
 pub open spec fn commit(pre: Seq<ThreadState>, w: Seq<Seq<(RegF32, u32)>>) -> Seq<ThreadState>
     recommends
         w.len() == pre.len(),
@@ -98,6 +116,9 @@ pub open spec fn commit(pre: Seq<ThreadState>, w: Seq<Seq<(RegF32, u32)>>) -> Se
 }
 
 /// No per-lane choice or fallback: a successor is the image of one allowed joint write.
+/// Failure of `warp_ready` means `Unsupported`, not evidence that a different
+/// instruction should execute. For a ready MMA, the only way to be `Unsupported`
+/// is for *no* complete write to be possible.
 pub open spec fn mma_step(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -156,6 +177,9 @@ pub proof fn lemma_mma_commit(
         let (dst, bits) = #[trigger] w[lane][i];
         spec_current_f(commit(pre, w)[lane], dst) == Ok(bits as int)
     } by {
+        // The C read matches a trigger of mma_operands for this lane and
+        // position. Use the resulting D bound and the four destination
+        // equalities to identify the matching arm of commit.
         assert(readable(f_bank(pre), lane, inst->MmaSyncBf16M16N8K16_c_f4[i].id));
         assert(d[i].id < f_bank(pre)[lane].len());
         assert(d@.no_duplicates());
@@ -164,6 +188,9 @@ pub proof fn lemma_mma_commit(
     }
 }
 
+// Every input has an outcome, but neither progress nor uniqueness of Next
+// follows. The equivalence below excludes a silent dead end: if dispatch
+// cannot defer and there is no successor, Unsupported must hold.
 pub proof fn lemma_mma_step_total(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -194,6 +221,8 @@ pub proof fn lemma_mma_step_total(
             },
             MmaResult::Unsupported => {
                 assert(mma_step(lines, ctx, pre, MmaStep::Unsupported));
+                // Any proposed Next would expose a joint write. Committing
+                // that witness rules out the very Unsupported case we are in.
                 assert forall|post| !mma_step(lines, ctx, pre, MmaStep::Next(post)) by {
                     if mma_step(lines, ctx, pre, MmaStep::Next(post)) {
                         let w = lemma_mma_success(lines, ctx, pre, post);
@@ -206,6 +235,8 @@ pub proof fn lemma_mma_step_total(
 }
 
 /// Recover the joint result for the very instruction fetched by all lanes.
+/// The witness must also reproduce this specific `post`; choosing any permitted
+/// write without that equality would lose the link to the observed registers.
 pub proof fn lemma_mma_success(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -232,6 +263,9 @@ pub proof fn lemma_mma_success(
             == commit(pre, w)
 }
 
+// The frame lists what survives a step. The lane advances by one flat PC
+// without consuming a scalar arithmetic choice. All non-D F slots keep their
+// exact old option, including None. No memory synchronization is modeled.
 pub proof fn lemma_mma_frame(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -298,6 +332,9 @@ pub proof fn lemma_mma_cell(
     let (lane, i) = cd_slot(row, col);
     let d = inst->MmaSyncBf16M16N8K16_d_f4;
     let c = inst->MmaSyncBf16M16N8K16_c_f4[i];
+    // Use the same w twice: lemma_mma_output relates its bits to the dot,
+    // and lemma_mma_commit relates them to the lane's post-state. These bits
+    // witness the existential for this cell even if other words are allowed.
     lemma_fragment_coverage(row, col, 0);
     lemma_mma_output(ctx.target_arch, inst, r_bank(pre), f_bank(pre), w, row, col);
     assert(readable(f_bank(pre), lane, c.id));

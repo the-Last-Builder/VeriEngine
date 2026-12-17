@@ -1,10 +1,15 @@
-//! Human-audited canonical PTX 8.7 ASCII byte encoding specification (Theorem 2).
+//! Human-audited canonical PTX 8.7 ASCII byte encoding specification.
 //!
-//! Defines the exact canonical byte sequence `spec_encode_ptx_module(launch, ast)` for every
-//! declaration and every instruction in `ir::KernelInst` (57 active instructions).
-//! Any human auditor can inspect this compact table line-by-line against the NVIDIA PTX ISA 8.7
-//! manual. `verikernel-certified::emit` proves exact full-byte equality
-//! `bytes@ == spec_encode_ptx_module(launch, ast)`.
+//! Read `spec_encode_ptx_module` from the outside in: declarations, the flat
+//! body in order, then the closing brace and newline. `+` concatenates byte
+//! sequences; `@` takes a sequence view, with no implicit separator or NUL.
+//! Check operand order, widths and qualifiers in `spec_encode_inst` against the
+//! PTX ISA. `encode_ptx` in `certified::emit` proves agreement with this table
+//! on success, not that the table is accepted by an assembler.
+//!
+//! The encoder consumes the flat module, not a simulation trace. A branch arm
+//! appears in the bytes even if never taken. Neither a simulator run nor byte
+//! equality establishes how a device executes the text.
 use crate::ir::*;
 use verikernel_spec_model::{
     CmpOp, CoreLaunch, CoreParamDecl, CoreParamKind, CoreSharedDecl, SharedElemKind, TargetArch,
@@ -13,6 +18,9 @@ use vstd::prelude::*;
 
 verus! {
 
+// Both lookups select the first matching id in declaration order. An id is
+// not a vector subscript here. The name helpers below return empty bytes on
+// a miss; they do not report an error or prove the reference is valid.
 pub open spec fn spec_find_param_decl(l: &CoreLaunch, param_id: u32) -> Option<CoreParamDecl> {
     spec_find_param_rec(l.params@, param_id, 0)
 }
@@ -66,6 +74,9 @@ pub open spec fn spec_encode_u32_dec(v: u32) -> Seq<u8> {
     spec_encode_u64_dec(v as u64)
 }
 
+// Unlike decimal, recurse on digit count even after the quotient reaches
+// zero. This emits exactly the low `width` nibbles, most significant first.
+// The 8- and 16-digit wrappers retain every bit of their input types.
 pub open spec fn spec_encode_hex(v: u64, width: u32) -> Seq<u8>
     decreases width,
 {
@@ -99,6 +110,10 @@ pub open spec fn spec_header(arch: TargetArch) -> Seq<u8> {
     }
 }
 
+// For a valid prefix length n, filter without reordering. spec_encode_decls
+// makes two passes: unsized external byte arrays before the entry and typed
+// static arrays inside. Alignment is in bytes, static count in elements:
+// an array of four .b64 elements has count 4, not 32.
 pub open spec fn spec_encode_shared(l: CoreLaunch, external: bool, n: nat) -> Seq<u8>
     decreases n,
 {
@@ -125,6 +140,9 @@ pub open spec fn spec_encode_shared(l: CoreLaunch, external: bool, n: nat) -> Se
     }
 }
 
+// Emit the ordered launch signature, including unused parameters. A tensor
+// map is a 128-byte object aligned to 64 bytes here; the 64-bit operand of
+// LoadParamTensorMap is the register for its address, not the object itself.
 pub open spec fn spec_encode_params(l: CoreLaunch, n: nat) -> Seq<u8>
     decreases n,
 {
@@ -155,6 +173,9 @@ pub open spec fn spec_encode_registers(decl: Seq<u8>, count: u32) -> Seq<u8> {
     }
 }
 
+// The flat module carries the entry name, target and optional register limit.
+// machine::spec_ast_refines_program ties them to the same launch that supplies
+// the parameters and shared declarations. This formatter does not check that tie.
 pub open spec fn spec_encode_entry(l: CoreLaunch, ast: VerifiedPtxModule) -> Seq<u8> {
     let signature = b".visible .entry "@ + ast.entry_name@ + b"("@ + spec_encode_params(
         l,
@@ -178,6 +199,9 @@ pub open spec fn spec_encode_decls(l: CoreLaunch, ast: VerifiedPtxModule) -> Seq
         + spec_encode_entry(l, ast) + spec_encode_shared(l, false, l.shared_regions@.len())
 }
 
+// Emit positions in the supplied order, including repeated ids. Sorting a
+// fragment would change which cells it names. spec_words and spec_floats
+// supply the closing brace; the base case here supplies the opening one.
 pub open spec fn spec_encode_reg_list(prefix: Seq<u8>, ids: Seq<u32>, n: nat) -> Seq<u8>
     decreases n,
 {
@@ -229,6 +253,8 @@ pub open spec fn spec_uint(src: U32Operand) -> Seq<u8> {
     }
 }
 
+// The 0f prefix introduces raw F32 bits. Negative zero becomes 0f80000000,
+// distinct from 0f00000000, without a decimal conversion or finiteness check.
 pub open spec fn spec_float(src: F32Operand) -> Seq<u8> {
     match src {
         F32Operand::Reg { reg } => spec_f(reg),
@@ -267,6 +293,8 @@ pub open spec fn spec_special(reg: SpecialReg) -> Seq<u8> {
     }
 }
 
+// ld.param reads through a bracketed name; cvta.param takes the symbol
+// itself. Names are copied verbatim, so symbol validation belongs upstream.
 pub open spec fn spec_param_name(l: CoreLaunch, id: u32, bracketed: bool) -> Seq<u8> {
     match spec_find_param_decl(&l, id) {
         Some(p) => if bracketed {
@@ -342,6 +370,9 @@ pub open spec fn spec_matrix(load: bool, trans: bool, regs: Seq<Reg32>, addr: Re
     }
 }
 
+// Branches and label definitions share this spelling. The special spelling
+// for zero does not emit a return: module lowering allocates from 1 and
+// appends a separate Ret, with no implicit L_DONE definition.
 pub open spec fn spec_label(id: u32) -> Seq<u8> {
     if id == 0 {
         b"L_DONE"@
@@ -359,7 +390,9 @@ pub open spec fn spec_branch_if(pred: Pred, negated: bool, id: u32) -> Seq<u8> {
     guard + spec_p(pred) + b" bra "@ + spec_label(id)
 }
 
-/// Instruction bytes exclude leading indentation and trailing semicolon/newline.
+/// Instruction bytes exclude the outer indentation and final semicolon/newline.
+/// The opaque attribute keeps this table out of proofs until explicitly revealed;
+/// the cases below still define the exact bytes, including internal line breaks.
 #[verifier::opaque]
 pub open spec fn spec_encode_inst(l: CoreLaunch, inst: KernelInst) -> Seq<u8> {
     match inst {
@@ -493,6 +526,8 @@ pub open spec fn spec_encode_inst(l: CoreLaunch, inst: KernelInst) -> Seq<u8> {
             spec_r(lhs_r),
             spec_uint(rhs_u32),
         ),
+        // The .rn suffix is significant: separate operations in the scalar
+        // model each round, whereas fma rounds the combined expression once.
         KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 } => spec_three_operands(
             b"add.rn.f32"@,
             spec_f(dst_f),
@@ -567,6 +602,9 @@ pub open spec fn spec_encode_inst(l: CoreLaunch, inst: KernelInst) -> Seq<u8> {
             spec_pointer(addr_rd),
             spec_f(val_f),
         ),
+        // Each of these two variants occupies one flat position but prints
+        // two PTX rows. The internal separator belongs here so spec_encode_line
+        // can terminate the second row exactly like any other instruction.
         KernelInst::LdGlobalBf16ToF32 { dst_f, tmp_h, addr_rd } => spec_two_operands(
             b"ld.global.b16"@,
             spec_h(tmp_h),
@@ -589,6 +627,10 @@ pub open spec fn spec_encode_inst(l: CoreLaunch, inst: KernelInst) -> Seq<u8> {
             vals_r4@,
             addr_r,
         ),
+        // Rank in the mnemonic comes from the coordinate count. map_id is
+        // not printed; the descriptor register and ordered coordinates are.
+        // Check direction by the first operand: shared destination on load,
+        // tensor destination on store.
         KernelInst::TmaLoadG2S { desc_rd, dst_smem, coords, mbar, .. } => b"cp.async.bulk.tensor."@
             + spec_encode_u64_dec(coords@.len() as u64) + spec_three_operands(
             b"d.shared::cta.global.tile.mbarrier::complete_tx::bytes"@,
@@ -645,6 +687,9 @@ pub open spec fn spec_encode_inst(l: CoreLaunch, inst: KernelInst) -> Seq<u8> {
             spec_words(b_r2@),
         ) + b", "@ + spec_floats(c_f4@),
         KernelInst::WgmmaFence => b"wgmma.fence.sync.aligned"@,
+        // SS names both inputs by descriptor. RS substitutes the A register
+        // list and omits A's transpose flag. Both print fixed input scales
+        // of 1 after scale_d; neither case checks the D list against n_dim.
         KernelInst::WgmmaMmaAsyncSsBf16 {
             d_regs,
             desc_a,
@@ -676,6 +721,9 @@ pub open spec fn spec_encode_inst(l: CoreLaunch, inst: KernelInst) -> Seq<u8> {
     }
 }
 
+// A PC is a zero-based index into flat lines, not a text row or byte offset.
+// Declarations add rows before PC 0, and even two single-row instructions can
+// have different byte lengths (for example, register ids 9 and 10).
 pub open spec fn spec_encode_line(l: CoreLaunch, line: FlatPtxLine) -> Seq<u8> {
     match line {
         FlatPtxLine::Label { id } => spec_label(id) + b":\n"@,
@@ -705,7 +753,9 @@ pub open spec fn spec_close_bytes() -> Seq<u8> {
     b"}\n"@
 }
 
-/// Complete canonical PTX 8.7 ASCII byte sequence for `(launch, ast)`.
+/// Complete canonical PTX 8.7 byte sequence for `(launch, ast)`. Only the
+/// lines supplied are printed: the implicit return of a structured program
+/// must already be explicit in `ast.lines` before the closing bytes are added.
 pub open spec fn spec_encode_ptx_module(l: CoreLaunch, ast: VerifiedPtxModule) -> Seq<u8> {
     spec_encode_decls(l, ast) + spec_encode_lines(l, ast.lines@) + spec_close_bytes()
 }

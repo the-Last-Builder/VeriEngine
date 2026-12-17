@@ -4,6 +4,15 @@
 //! participation and apply the returned writes simultaneously, preserving all other registers.
 //! Unsupported must block certification, not discard the input or substitute a no-op.
 //! This relation does not schedule lanes or model WGMMA.
+//!
+//! To audit a cell, start at `cd_slot`, follow `mma_dot` through `a_slot` and
+//! `b_slot`, then check `mma_writes` and `warp::commit`. Coordinates are zero-based
+//! within one tile: A is 16 by 16, B is 16 by 8, C and D are 16 by 8. These maps
+//! describe register contents, not which global or shared addresses supplied them.
+//!
+//! For `D[9,5]`, C and D use lane 6, position 3. At k = 11, `A[9,11]` comes from
+//! lane 5, position 3, high half; `B[11,5]` comes from lane 21, position 1, high
+//! half. In general the output lane's own registers do not suffice.
 use crate::ir::*;
 use verikernel_hardware_numerics::tensor::Bf16Dot;
 use verikernel_spec_model::TargetArch;
@@ -11,6 +20,9 @@ use vstd::prelude::*;
 
 verus! {
 
+// A group of four lanes covers one row modulo 8. Each lane contributes an
+// adjacent pair of k values. Moving down eight rows advances one position;
+// moving right eight k values advances two, without changing the lane.
 /// Figure 78: (lane, A register position, low/high half) for A[row,k].
 pub open spec fn a_slot(row: int, k: int) -> (int, int, int) {
     (4 * (row % 8) + (k % 8) / 2, row / 8 + 2 * (k / 8), k % 2)
@@ -26,6 +38,8 @@ pub open spec fn cd_slot(row: int, col: int) -> (int, int) {
     (4 * (row % 8) + col / 2, 2 * (row / 8) + col % 2)
 }
 
+// The inverse maps take an operand position, not a register id. For example,
+// positions 0 and 1 can both name %r7 yet represent different A rows.
 pub open spec fn a_coord(lane: int, reg: int, half: int) -> (int, int) {
     (lane / 4 + 8 * (reg % 2), 2 * (lane % 4) + half + 8 * (reg / 2))
 }
@@ -38,6 +52,9 @@ pub open spec fn cd_coord(lane: int, reg: int) -> (int, int) {
     (lane / 4 + 8 * (reg / 2), 2 * (lane % 4) + reg % 2)
 }
 
+// Start from any legal matrix coordinate: the slot is in bounds and maps
+// back to it. Hence two different coordinates cannot share a slot. These
+// arithmetic identities need no assumptions about register contents.
 pub proof fn lemma_fragment_coverage(row: int, col: int, k: int)
     requires
         0 <= row < 16,
@@ -58,6 +75,9 @@ pub proof fn lemma_fragment_coverage(row: int, col: int, k: int)
 {
 }
 
+// The other direction rules out unused slots: every legal slot maps to an
+// in-tile coordinate that selects it again. The B conclusion is conditional
+// because B has only two packed registers per lane, versus four for A.
 pub proof fn lemma_lane_coverage(lane: int, reg: int, half: int)
     requires
         0 <= lane < 32,
@@ -75,6 +95,9 @@ pub proof fn lemma_lane_coverage(lane: int, reg: int, half: int)
 {
 }
 
+// Half 0 is the low 16 bits and half 1 the high 16 bits. Division and
+// remainder split a register word; neither converts its numerical value
+// to BF16 nor depends on host byte order.
 pub open spec fn bf16_half(word: u32, half: int) -> u16 {
     (if half == 0 {
         word as int % 65536
@@ -96,12 +119,17 @@ pub proof fn lemma_packed_pair(word: u32, lo: u16, hi: u16)
 /// Lane order, then register id; an uninitialized source is not an arbitrary word.
 pub type WarpBank = Seq<Seq<Option<u32>>>;
 
+// Writes is indexed by lane, then D position. Each entry carries the actual
+// destination handle and the F32 bit pattern to install there.
 pub ghost enum MmaResult {
     Unsupported,
     Writes(Seq<Seq<(RegF32, u32)>>),
 }
 
 /// Gather at the real register ids, not the fragment positions. C is always read before D.
+/// The `recommends` clauses describe where these selections make sense, not
+/// runtime guards. `mma_operands` supplies the initialized sources needed to
+/// project `Some`; the slot bounds follow from the coordinate ranges.
 pub open spec fn mma_dot(inst: KernelInst, r: WarpBank, f: WarpBank, row: int, col: int) -> Bf16Dot
     recommends
         mma_operands(inst, r, f),
@@ -138,6 +166,9 @@ pub open spec fn readable(bank: WarpBank, lane: int, id: u32) -> bool {
 }
 
 /// D ids must be distinct. A, B and C may repeat; C may overlap D.
+/// A destination needs space but no old value unless it is also a source.
+/// For example, if C position 1 names D position 0's register, its value
+/// still comes from the original F bank, never from the new D position 0.
 pub open spec fn mma_operands(inst: KernelInst, r: WarpBank, f: WarpBank) -> bool {
     match inst {
         KernelInst::MmaSyncBf16M16N8K16 { d_f4, a_r4, b_r2, c_f4 } => {
@@ -159,6 +190,10 @@ pub open spec fn mma_operands(inst: KernelInst, r: WarpBank, f: WarpBank) -> boo
 }
 
 /// All current targets support this sm_80+ instruction, independent of accelerated features.
+/// For a fixed snapshot, test a proposed 32-by-4 write. Every entry must name
+/// the right destination and satisfy `Bf16Dot::permits` for that cell. This
+/// uses the target profile's finite error enclosure, not an accumulation order
+/// or a proof that any particular device realizes each permitted combination.
 pub open spec fn mma_writes(
     arch: TargetArch,
     inst: KernelInst,
@@ -194,6 +229,8 @@ pub open spec fn mma_sync(
     }
 }
 
+// Totality means there is an outcome, not necessarily a write. Rejecting a
+// proposed write does not establish Unsupported: another one may work.
 pub proof fn lemma_mma_total(arch: TargetArch, inst: KernelInst, r: WarpBank, f: WarpBank)
     ensures
         exists|out| mma_sync(arch, inst, r, f, out),
@@ -218,6 +255,10 @@ pub proof fn lemma_mma_cells_compose(arch: TargetArch, inst: KernelInst, r: Warp
         exists|w| mma_writes(arch, inst, r, f, w),
         !mma_sync(arch, inst, r, f, MmaResult::Unsupported),
 {
+    // Each cell needs some permitted word, not one common word for every
+    // cell. Choosing inside both sequence constructors lets the witness depend
+    // on (row, col). lemma_lane_coverage puts that pair in range even though
+    // the construction starts from a lane and a register position.
     let writes = Seq::new(
         32,
         |lane: int|
@@ -245,7 +286,9 @@ pub proof fn lemma_mma_cells_compose(arch: TargetArch, inst: KernelInst, r: Warp
     assert(mma_writes(arch, inst, r, f, writes));
 }
 
-/// The write corresponding to any output coordinate uses the very same slot as its old C.
+/// Read the lane-indexed contract backwards for an arbitrary cell of an
+/// already accepted write. C and D share the lane and position, not necessarily
+/// the register id. The dummy k = 0 below only supplies a valid coverage input.
 pub proof fn lemma_mma_output(
     arch: TargetArch,
     inst: KernelInst,
@@ -275,7 +318,10 @@ pub proof fn lemma_mma_output(
 }
 
 /// In each prefix the only new summand is the product of the two physical halfwords at k.
-/// Together with the inverse maps this excludes omitted, repeated and mismatched K positions.
+/// Comparing with arbitrary j excludes repeated fragment positions, not repeated
+/// bits or register ids. `sums` starts from C and |C|; the second component adds
+/// absolute products so cancellation in the first cannot hide their size. This
+/// is exact reference arithmetic, not a sequence of hardware rounding steps.
 pub proof fn lemma_mma_term(
     inst: KernelInst,
     r: WarpBank,
@@ -328,7 +374,11 @@ pub proof fn lemma_mma_term(
     assert(readable(f, lc, inst->MmaSyncBf16M16N8K16_c_f4[ic].id));
 }
 
-// Packed (1,2) and (1,1): the two halves of K contribute 20 and 8; C adds 1.
+// In every lane x packs (1,2) low to high and y packs (1,1). In the baseline
+// the first eight k values give four copies of 1*1 + 2*2; the next eight give
+// four copies of 1*1 + 1*1. With old C = 1 this totals 29 (0x41e80000).
+// Swapping only A's halves of the k range gives 12 + 12 + 1 instead. Redirecting
+// only C position 0 to %f4 gives 30 at [0,0] while leaving the products intact.
 pub(crate) open spec fn sample_r() -> WarpBank {
     Seq::new(32, |_: int| seq![Some(0x40003f80u32), Some(0x3f803f80u32)])
 }
@@ -367,6 +417,8 @@ spec fn sample_dot(swap: bool, wrong_c: bool, row: int, col: int) -> Bf16Dot {
     mma_dot(inst, sample_r(), sample_f(), row, col)
 }
 
+// Evaluate the actual profile inequalities on concrete words. Excluding 29
+// for a changed input is different from excluding 30 for the original one.
 proof fn lemma_sample_numerics()
     ensures
         sample_dot(false, false, 0, 0).permits(TargetArch::Sm120, 0x41e80000),
@@ -390,6 +442,8 @@ proof fn lemma_sample_numerics()
     assert(!sample_dot(false, false, 0, 0).permits(TargetArch::Sm120, 0x41f00000))
         by (compute_only);
     // Even candidate C itself fails the guard without headroom for the profile error.
+    // Bf16Dot::permits checks the sum of magnitudes plus error, not just whether
+    // the proposed bits encode a finite value. Here C alone is maximal finite F32.
     assert(!(Bf16Dot { c: 0x7f7fffff, ..sample_dot(false, false, 0, 0) }).permits(
         TargetArch::Sm90,
         0x7f7fffff,
@@ -432,6 +486,10 @@ pub(crate) proof fn lemma_sample_warp()
         lemma_lane_coverage(lane, i, 0);
         let (row, col) = cd_coord(lane, i);
         let dot = mma_dot(inst, r, f, row, col);
+        // Uniform banks and the repeated A handles within each half of k
+        // make every baseline dot identical. Compare all 16 entries before
+        // reusing the calculation for [0,0]; checking one lane alone would
+        // not establish a joint write for general banks.
         let reference = sample_dot(false, false, 0, 0);
         assert forall|k: int| 0 <= k < 16 implies #[trigger] dot.a[k] == reference.a[k] && dot.b[k]
             == reference.b[k] by {

@@ -1,9 +1,17 @@
 //! Concrete preloaded lane states for the aliased fragment example, not a kernel trace.
+//!
+//! `sample_steps` holds the instruction, input and target fixed but constructs
+//! two different successors. `blocked_steps` separates malformed state, absent
+//! operands and nonfinite data. These are proofs about the transition relation,
+//! not evidence that hardware produces either result or reaches these states.
 use super::*;
 use verikernel_spec_model::*;
 
 verus! {
 
+// Match fragments::sample_r and sample_f in ThreadState's integer banks.
+// The first four F slots serve as both C and D. Slot 4 is initialized but
+// outside D, so its preservation can be checked independently.
 spec fn lanes() -> Seq<ThreadState> {
     let one = Some(0x3f800000int);
     let s = ThreadState {
@@ -14,7 +22,8 @@ spec fn lanes() -> Seq<ThreadState> {
     Seq::new(32, |_: int| s)
 }
 
-// Change only D[0,0] by one ulp. The enclosure allows both words but not 30.
+// The baseline dot is 29 (0x41e80000). At this exponent one F32 ulp is
+// 2^-19. The enclosure also permits the next word up, but not 30.
 proof fn sample_cell()
     ensures
         ({
@@ -42,6 +51,8 @@ proof fn sample_cell()
     )) by (compute_only);
 }
 
+// cd_coord(0, 0) is (0, 0). Replace only that lane/position and recheck
+// the entire write: the other 127 entries still have their original proof.
 proof fn alternative() -> (alt: Seq<Seq<(RegF32, u32)>>)
     ensures
         mma_sync(
@@ -86,11 +97,15 @@ proof fn sample_steps(base: ThreadContext) {
     assert(pre[0].f[0] == Some(0x3f800000int) && post[0].f[0] == Some(0x41e80000int));
     assert(post[31].pc == 1 && post[31].f[3] == Some(0x41e80000int) && post[31].f[4]
         == pre[31].f[4]);
+    // PC 1 points at Ret. NotMma leaves it to the caller; it does not
+    // consume the return. Both alternatives below start again from pre.
     assert(mma_step(lines, ctx, post, MmaStep::NotMma));
     let alt = alternative();
     lemma_mma_commit(lines, ctx, pre, alt);
     assert(commit(pre, alt)[0].f[0] == Some(0x41e80001int));
     assert(commit(pre, alt) != post);
+    // One forbidden cell refutes this proposed Next regardless of the
+    // witness used to justify it. It does not make the input Unsupported.
     let wrong = post.update(0, spec_set_f(post[0], 0, 0x41f00000));
     assert(!mma_step(lines, ctx, pre, MmaStep::Next(wrong))) by {
         if mma_step(lines, ctx, pre, MmaStep::Next(wrong)) {
@@ -110,10 +125,14 @@ proof fn blocked_steps(ctx: ThreadContext) {
     assert(mismatch[31].pc != mismatch[0].pc);
     assert(mma_step(lines, ctx, mismatch, MmaStep::Unsupported));
     assert(mma_step(Seq::empty(), ctx, pre, MmaStep::Unsupported));
+    // Low 32 bits alone would encode 1.0. The extra high bit violates the
+    // machine invariant before dispatch, even though all PCs still agree.
     let invalid = pre.update(31, spec_set_f(s, 0, 0x13f800000));
     assert(f_bank(invalid)[31][0] == None);
     assert(invalid[31].pc == 0 && !spec_state_well_formed(invalid[31]));
     assert(mma_step(lines, ctx, invalid, MmaStep::Unsupported));
+    // In contrast, None is a well-formed uninitialized slot. Dispatch
+    // succeeds, but A needs that slot, so no complete write can use it.
     let missing = pre.update(31, ThreadState { r: s.r.update(0, None), ..s });
     assert(at_mma(lines, missing));
     assert(!readable(r_bank(missing), 31, inst->MmaSyncBf16M16N8K16_a_r4[0].id));

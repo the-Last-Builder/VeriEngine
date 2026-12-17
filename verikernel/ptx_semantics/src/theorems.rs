@@ -1,4 +1,14 @@
 //! Structural correspondence only. The bytes need not implement any operator or be safe to run.
+//!
+//! Fix the launch, program and proposed bytes first. One and the same flat module
+//! must witness all clauses: a well-scoped lowering and a different module that
+//! happens to print the bytes would not suffice. `=~=` compares sequences by length
+//! and element, so even omitting the final newline fails the byte comparison.
+//!
+//! This is not a parser or a uniqueness claim about source programs. Changing
+//! only a statement's `site_id` leaves the lowering and hence the bytes unchanged.
+//! Emission checks such as `spec_program_emittable` in `certified::emit` are
+//! separate; no declaration or execution check is implicit in this existential.
 use crate::encoding::*;
 use crate::ir::*;
 use crate::machine::*;
@@ -29,7 +39,9 @@ pub open spec fn spec_ptx_refines_program(
         }
 }
 
-/// Structural lowering implies label uniqueness and branch scoping for the encoded module.
+/// Given a particular lowering and byte equality, use that module as the witness.
+/// The machine lemma supplies uniqueness, resolution and the final return;
+/// it does not establish the byte equality required of the caller.
 pub proof fn lemma_ptx_refines_program(
     launch: CoreLaunch,
     prog: KernelProgram,

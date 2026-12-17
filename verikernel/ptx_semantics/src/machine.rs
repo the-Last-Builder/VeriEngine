@@ -1,9 +1,14 @@
 //! Hardware launch/instruction-legality predicates, structured-to-flat control-flow lowering,
 //! and proved label disjointness and branch scoping for `verikernel-ptx-semantics`.
 //!
-//! Every definition in this module is pure (`open spec fn` / `proof fn`) with zero `axiom fn`,
-//! zero `uninterp spec fn`, zero `assume`, zero `external_body`, and verified under
-//! `cargo verus verify --no-cheating`.
+//! Read `spec_program_regs_and_arch_valid` for resource and register checks,
+//! then `spec_lower_body` for the control flow used by `operational::spec_step`.
+//! These are separate: lowering describes a sequence even when a source register
+//! is undeclared. The label proofs need space for the ids, not legal operands.
+//!
+//! For the full structural claim, compare `spec_ast_refines_program` with
+//! `theorems::spec_ptx_refines_program`. Neither compares two executions: the
+//! flat lines themselves are the program consumed by the execution model.
 use crate::ir::*;
 use verikernel_hardware_numerics::*;
 use verikernel_spec_model::*;
@@ -14,7 +19,9 @@ verus! {
 // ============================================================================
 // 1. Hardware Geometry, Arch Legality & Per-Instruction Register Checking
 // ============================================================================
-/// Hardware launch resource bounds checked against `HwNumericProfile.caps`.
+/// Per-CTA thread product and shared bytes, plus an optional per-thread limit.
+/// The casts to mathematical naturals precede multiplication and addition so a
+/// large declaration cannot wrap into range. No grid or occupancy check is made.
 pub open spec fn spec_launch_hw_bounds_ok(l: CoreLaunch, hw: HwNumericProfile) -> bool {
     let threads = (l.block[0] as nat) * (l.block[1] as nat) * (l.block[2] as nat);
     &&& 1 <= threads <= hw.caps.max_threads_per_cta
@@ -26,6 +33,9 @@ pub open spec fn spec_launch_hw_bounds_ok(l: CoreLaunch, hw: HwNumericProfile) -
     }
 }
 
+// These helpers ask only which bank slots the operand names. Immediate bits
+// need no register, even if they encode a nonfinite float. Likewise a static
+// barrier needs a declared shared symbol, but not an address register.
 pub open spec fn spec_u32_op_regs_ok(op: U32Operand, p: &KernelProgram) -> bool {
     match op {
         U32Operand::Reg { reg } => reg.id < p.reg_r_count,
@@ -54,6 +64,9 @@ pub open spec fn spec_parity_regs_ok(parity: ParityOperand, p: &KernelProgram) -
     }
 }
 
+// The trigger identifies a selection at which Verus can use the universal
+// bound. It adds no condition on i. An empty list passes this test; arity
+// and ordering requirements cannot be inferred from it.
 pub open spec fn spec_r_slice_ok(rs: Seq<Reg32>, p: &KernelProgram) -> bool {
     forall|i: int| 0 <= i < rs.len() ==> (#[trigger] rs[i]).id < p.reg_r_count
 }
@@ -64,6 +77,8 @@ pub open spec fn spec_f_slice_ok(fs: Seq<RegF32>, p: &KernelProgram) -> bool {
 
 /// Checks that every register operand in `inst` is within `p`'s declared register counts and that
 /// architecture-specific instructions (`wgmma`, `setmaxnreg`) are allowed by `hw.caps`.
+/// No launch symbol table or thread state is passed here. For example, a declared
+/// destination suffices for `LoadParamU64` even if the parameter does not exist.
 pub open spec fn spec_inst_regs_and_arch_ok(
     inst: KernelInst,
     p: &KernelProgram,
@@ -182,6 +197,8 @@ pub open spec fn spec_inst_regs_and_arch_ok(
                 p,
             )
         },
+        // No bank operands to check. In particular, true for BarSync says
+        // nothing about participation, progress or single-thread support.
         KernelInst::BulkCommitGroup
         | KernelInst::BulkWaitGroup { .. }
         | KernelInst::FenceProxyAsyncSharedCta
@@ -195,6 +212,8 @@ pub open spec fn spec_inst_regs_and_arch_ok(
                 < p.reg_p_count
         },
         KernelInst::SetMaxNReg { .. } => hw.caps.supports_setmaxnreg,
+        // All four D positions could name the same declared id and pass
+        // here. The joint write in fragments::mma_writes requires more.
         KernelInst::MmaSyncBf16M16N8K16 { d_f4, a_r4, b_r2, c_f4 } => {
             d_f4[0].id < p.reg_f_count && d_f4[1].id < p.reg_f_count && d_f4[2].id < p.reg_f_count
                 && d_f4[3].id < p.reg_f_count && a_r4[0].id < p.reg_r_count && a_r4[1].id
@@ -218,10 +237,10 @@ pub open spec fn spec_inst_regs_and_arch_ok(
     }
 }
 
-/// Structural check that every instruction operand and structured control-flow register
-/// (`iv`, `limit`, condition/branch predicate) in `body` is in bounds and uses instructions
-/// legal for `hw`. Loop-carried state annotations are not instruction operands and
-/// do not participate in this predicate.
+/// Visit both arms, every loop body and the remaining statements regardless of
+/// runtime predicates. Check the instruction registers and capability flags above,
+/// plus the registers used to generate branches and loop arithmetic. Loop state
+/// annotations are not instruction operands and do not participate here.
 pub open spec fn spec_body_regs_and_arch_ok(
     body: Seq<KernelStmt>,
     p: &KernelProgram,
@@ -238,6 +257,9 @@ pub open spec fn spec_body_regs_and_arch_ok(
                 cond.id < p.reg_p_count && spec_body_regs_and_arch_ok(then_body@, p, hw)
                     && spec_body_regs_and_arch_ok(else_body@, p, hw)
             },
+            // Positive step is not a termination argument: with u32 addition,
+            // starting at 0 and stepping by 2 never reaches the odd limit
+            // u32::MAX, even with an empty body and an unchanged limit.
             KernelStmt::WhileLtU32 { iv, limit, step, cond_pred, body: loop_body, .. } => {
                 iv.id < p.reg_r_count && limit.id < p.reg_r_count && cond_pred.id < p.reg_p_count
                     && step > 0 && spec_body_regs_and_arch_ok(loop_body@, p, hw)
@@ -247,7 +269,9 @@ pub open spec fn spec_body_regs_and_arch_ok(
     }
 }
 
-/// Combined modeled launch-resource, register-count, and instruction-legality check for `(p, l, hw)`.
+/// The profile is an argument, not selected by this predicate. In satisfaction,
+/// `kernel_program_valid` supplies `spec_hw_profile(l.target_arch)` and also
+/// checks every flat instruction against `operational::spec_supported_inst`.
 pub open spec fn spec_program_regs_and_arch_valid(
     p: &KernelProgram,
     l: &CoreLaunch,
@@ -261,7 +285,11 @@ pub open spec fn spec_program_regs_and_arch_valid(
 // ============================================================================
 // 2. Structured-to-Flat Control-Flow Lowering
 // ============================================================================
-/// Exact fresh-label count required to lower a statement sequence.
+/// Count label definitions, not references, emitted lines or dynamic visits.
+/// The enclosing statement reserves its own ids before its children. For an
+/// if/else starting at 1 with a parity wait in the then arm and a plain move
+/// in the else arm, the else and join ids are 1 and 2, the retry id is 3,
+/// and the next statement starts at 4. Label 3 is defined before 1 and 2.
 pub open spec fn spec_label_need(body: Seq<KernelStmt>) -> nat
     decreases body,
 {
@@ -287,7 +315,10 @@ pub open spec fn spec_label_need(body: Seq<KernelStmt>) -> nat
     }
 }
 
-/// Canonical flat lowering of `body` starting from label counter `start` (`>= 1`).
+/// Lower a body without a trailing return. Module lowering starts at 1 and
+/// appends `Ret` only once, not at the end of each nested body. Arithmetic on
+/// the counter uses `nat`; rely on the `u32` ids only with the capacity bound
+/// in `lemma_lower_body_labels_unique_and_scoped`.
 pub open spec fn spec_lower_body(body: Seq<KernelStmt>, start: nat) -> Seq<FlatPtxLine>
     decreases body,
 {
@@ -296,6 +327,8 @@ pub open spec fn spec_lower_body(body: Seq<KernelStmt>, start: nat) -> Seq<FlatP
     } else {
         let (first, need) = match body[0] {
             KernelStmt::Inst { inst, .. } => match inst {
+                // The encoded instruction is one try_wait. The surrounding
+                // label and negated branch express retry on a false predicate.
                 KernelInst::MbarrierWaitParity { target, parity, pred } => (
                     seq![
                         FlatPtxLine::Label { id: start as u32 },
@@ -309,6 +342,8 @@ pub open spec fn spec_lower_body(body: Seq<KernelStmt>, start: nat) -> Seq<FlatP
                 other => (seq![FlatPtxLine::Inst { inst: other }], 0nat),
             },
             KernelStmt::If { cond, then_body, else_body, .. } => {
+                // True falls through into the then arm. With no else, false
+                // jumps directly to the join, so no branch over an else is needed.
                 if else_body@.len() == 0 {
                     let end_lbl = start as u32;
                     let t_need = spec_label_need(then_body@);
@@ -347,6 +382,9 @@ pub open spec fn spec_lower_body(body: Seq<KernelStmt>, start: nat) -> Seq<FlatP
                 }
             },
             KernelStmt::WhileLtU32 { iv, limit, step, cond_pred, body: loop_body, .. } => {
+                // Test before the first iteration and again after each increment.
+                // Both the limit and the induction variable are register reads,
+                // not values frozen at loop entry.
                 let hdr_lbl = start as u32;
                 let exit_lbl = (start + 1) as u32;
                 let b_need = spec_label_need(loop_body@);
@@ -385,11 +423,18 @@ pub open spec fn spec_lower_body(body: Seq<KernelStmt>, start: nat) -> Seq<FlatP
     }
 }
 
-// Vec equality in Verus includes allocation identity. Compare every operand by value instead.
+// Vec equality in Verus includes allocation identity. A copy can therefore
+// have the same view (`v@`, a mathematical sequence) without being the same
+// vector. `choose` selects a representative as a function of that view alone.
+// At the call sites the original vector witnesses existence. Equal views get
+// the same representative, preserving order and repeated register ids.
 pub open spec fn spec_vec_value<T>(s: Seq<T>) -> Vec<T> {
     choose|v: Vec<T>| v@ == s
 }
 
+// Normalize only the variable-length operands. Fixed arrays already compare
+// by value. Even metadata omitted from the text, such as map_id, stays in
+// this comparison of instructions.
 pub open spec fn spec_inst_value(inst: KernelInst) -> KernelInst {
     match inst {
         KernelInst::TmaLoadG2S {
@@ -458,7 +503,10 @@ pub open spec fn spec_line_values(lines: Seq<FlatPtxLine>) -> Seq<FlatPtxLine> {
     lines.map_values(|line| spec_line_value(line))
 }
 
-/// Exact structural refinement between structured `KernelProgram` and lowered `VerifiedPtxModule`.
+/// Match the launch fields carried into the flat module, all five declaration
+/// counts, the next unused id and every line after operand normalization.
+/// The next id itself must fit, even though no label is emitted for it. Other
+/// launch data, such as the parameter list, goes directly to the byte encoder.
 pub open spec fn spec_ast_refines_program(
     launch: CoreLaunch,
     prog: KernelProgram,
@@ -482,7 +530,8 @@ pub open spec fn spec_ast_refines_program(
 // ============================================================================
 // 3. Label Disjointness & Branch Scoping
 // ============================================================================
-/// Every `FlatPtxLine::Label { id }` in `lines` lies strictly within `[lo, hi)`.
+/// Bound definitions by a half-open interval: `lo` is allowed, `hi` is not.
+/// This alone neither requires a definition for every id nor bounds references.
 pub open spec fn spec_labels_in_range(lines: Seq<FlatPtxLine>, lo: nat, hi: nat) -> bool {
     forall|i: int|
         0 <= i < lines.len() ==> match #[trigger] lines[i] {
@@ -515,7 +564,10 @@ pub open spec fn spec_branches_well_scoped(lines: Seq<FlatPtxLine>) -> bool {
         }
 }
 
-/// Concatenation preserves label disjointness and branch scoping across disjoint label ranges.
+/// Join two already self-contained blocks. The ranges separate ids across the
+/// boundary; uniqueness inside each half is a premise. For each branch the
+/// local scoping premise supplies a target position `j0`. A target in `b`
+/// shifts by `a.len()` lines, not by the number of label ids allocated to `a`.
 proof fn lemma_concat_labels(a: Seq<FlatPtxLine>, b: Seq<FlatPtxLine>, lo: nat, mid: nat, hi: nat)
     requires
         lo <= mid <= hi,
@@ -567,6 +619,9 @@ proof fn lemma_concat_labels(a: Seq<FlatPtxLine>, b: Seq<FlatPtxLine>, lo: nat, 
     }
 }
 
+// The generated opening branch is not scoped until the join is attached.
+// Its witness is the final line; a branch inside tb keeps its own witness
+// shifted by one. Only then can lemma_concat_labels attach the tail.
 proof fn lemma_if_no_else_labels(cond: Pred, tb: Seq<FlatPtxLine>, start: nat, t_need: nat)
     requires
         start + 1 + t_need <= u32::MAX as nat,
@@ -655,6 +710,9 @@ proof fn lemma_if_with_else_labels(
         FlatPtxLine::Branch { target_label: end_lbl },
         FlatPtxLine::Label { id: else_lbl },
     ] + eb + seq![FlatPtxLine::Label { id: end_lbl }];
+    // Distinguish the generated branches at 0 and bra_idx from nested ones.
+    // The former target the else and join labels respectively. Nested targets
+    // move by the starting line of their own arm (1 or eb_start).
     let bra_idx: int = 1 + tb.len() as int;
     let else_idx: int = bra_idx + 1;
     let eb_start: int = else_idx + 1;
@@ -773,6 +831,9 @@ proof fn lemma_while_labels(
         FlatPtxLine::Branch { target_label: hdr_lbl },
         FlatPtxLine::Label { id: exit_lbl },
     ];
+    // The header, compare and exit test take three lines. lb_end points at
+    // the increment even for an empty body. The back edge immediately after
+    // it targets line 0, while the exit test at line 2 targets exit_idx.
     let lb_end: int = 3 + lb.len() as int;
     let exit_idx: int = lb_end + 2;
     assert(block[0] == (FlatPtxLine::Label { id: hdr_lbl }));
@@ -807,8 +868,11 @@ proof fn lemma_while_labels(
     }
 }
 
-/// Proved structural theorem: `spec_lower_body(body, start)` allocates strictly unique labels in
-/// `[start, start + spec_label_need(body))` and resolves every branch target inside `lines`.
+/// For any starting counter with room, definitions are unique and in range and
+/// each branch has a target in this body. Generalizing the start lets each child
+/// use the same induction hypothesis at its own offset. `mid` separates the
+/// first statement's allocation from the tail's; `end` bounds both. Recursion
+/// decreases the syntax tree, not a runtime loop counter.
 pub proof fn lemma_lower_body_labels_unique_and_scoped(body: Seq<KernelStmt>, start: nat)
     requires
         start + spec_label_need(body) <= u32::MAX as nat,
@@ -935,6 +999,9 @@ pub proof fn lemma_ast_refines_labels_unique_and_scoped(
     lemma_lower_body_labels_unique_and_scoped(prog.body@, 1nat);
     let ret = seq![FlatPtxLine::Ret];
     let expected = body_lines + ret;
+    // Equality after normalization need not give raw equality of Inst lines.
+    // It does preserve the variant, so if either side is a control line we
+    // can recover that entire line, including label ids and branch targets.
     assert(flat.lines@.len() == expected.len());
     assert forall|i: int|
         0 <= i < flat.lines@.len() && (!(#[trigger] flat.lines@[i] is Inst) || !(
@@ -953,6 +1020,8 @@ pub proof fn lemma_ast_refines_labels_unique_and_scoped(
             assert(expected[i] == body_lines[i] && expected[j] == body_lines[j]);
         }
     }
+    // Appending Ret adds neither a label nor a branch. The witness for any
+    // branch in the body remains at exactly the same index in the module.
     assert(expected[body_lines.len() as int] == FlatPtxLine::Ret);
     assert(flat.lines@.last() == FlatPtxLine::Ret);
     assert forall|i: int| 0 <= i < flat.lines@.len() implies match #[trigger] flat.lines@[i] {
