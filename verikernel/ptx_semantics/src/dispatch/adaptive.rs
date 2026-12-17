@@ -278,23 +278,9 @@ pub proof fn lemma_no_infinite_adaptive_schedule(
 /// thread 0 stops just after consuming its first choice, and thread 2 never runs.
 proof fn example_independent_requests(base: ThreadContext) {
     hide(spec_exec_inst);
+    hide(spec_step);
     reveal_with_fuel(spec_projection, 4);
-    reveal(scalar::spec_scalar_result);
-    reveal(vstd::arithmetic::power::pow);
-    reveal(verikernel_spec_model::number::dy_int_to_rat);
-    reveal(verikernel_spec_model::number::dy_to_rat);
-    reveal(verikernel_spec_model::number::rat_mul);
-    reveal(verikernel_spec_model::number::rat_abs);
-    reveal(verikernel_spec_model::number::rat_le);
     let ctx = ThreadContext { target_arch: verikernel_spec_model::TargetArch::Sm90a, ..base };
-    assert({
-        let t = verikernel_spec_model::opspec::Storage::F32;
-        &&& t.finite(0)
-        &&& verikernel_hardware_numerics::spec_hw_f32_finite(
-            verikernel_hardware_numerics::spec_hw_profile(verikernel_spec_model::TargetArch::Sm90a),
-            verikernel_hardware_numerics::scalar::binary_value(t, 0),
-        )
-    }) by (compute);
     let f = RegF32 { id: 0 };
     let inst = KernelInst::MaxF32 { dst_f: f, lhs_f: f, rhs_f: f };
     let lines = seq![FlatPtxLine::Inst { inst }, FlatPtxLine::Ret];
@@ -305,6 +291,30 @@ proof fn example_independent_requests(base: ThreadContext) {
     scalar::lemma_scalar_step(lines, first, init, inst, f, 0);
     scalar::lemma_scalar_step(lines, second, init, inst, f, 0);
     let end = spec_next_state(lines, first, init);
+    // Establish the common outcome before reasoning about the two distinct requests.
+    assert(scalar::spec_scalar_word(inst, first, init) == Ok(0) && scalar::spec_scalar_word(
+        inst,
+        second,
+        init,
+    ) == Ok(0)) by {
+        reveal(scalar::spec_scalar_result);
+        reveal(vstd::arithmetic::power::pow);
+        reveal(verikernel_spec_model::number::dy_int_to_rat);
+        reveal(verikernel_spec_model::number::dy_to_rat);
+        reveal(verikernel_spec_model::number::rat_mul);
+        reveal(verikernel_spec_model::number::rat_abs);
+        reveal(verikernel_spec_model::number::rat_le);
+        assert({
+            let t = verikernel_spec_model::opspec::Storage::F32;
+            &&& t.finite(0)
+            &&& verikernel_hardware_numerics::spec_hw_f32_finite(
+                verikernel_hardware_numerics::spec_hw_profile(
+                    verikernel_spec_model::TargetArch::Sm90a,
+                ),
+                verikernel_hardware_numerics::scalar::binary_value(t, 0),
+            )
+        }) by (compute);
+    }
     assert(end.pc == 1 && end.scalar_ordinal == 1 && end.f[0] == Some(0));
     assert(spec_next_state(lines, second, init) == end);
     let contexts = seq![ctx, ctx, ctx];
@@ -319,7 +329,9 @@ proof fn example_independent_requests(base: ThreadContext) {
     assert(spec_projection(schedule, 0)[0] == init && spec_projection(schedule, 1)[0] == init);
     assert(choices(1, 0) == -1 && choices(0, 0) == 0);
     assert(spec_step(lines, replay[0], init) == StepOutcome::Next(end));
-    assert(spec_returned(lines, replay[1], spec_projection(schedule, 1)));
+    assert(spec_returned(lines, replay[1], spec_projection(schedule, 1))) by {
+        reveal(spec_step);
+    }
     assert(spec_projection(schedule, 2).len() == 0);
 }
 

@@ -479,6 +479,9 @@ proof fn example_open_load(ctx: ThreadContext, requests: spec_fn(nat) -> int) {
 proof fn example_refreshed_loads(base: ThreadContext) {
     hide(scalar::spec_scalar_word);
     hide(spec_collect_trace_events);
+    hide(spec_candidate_prefix);
+    hide(spec_same_control);
+    hide(spec_step);
     reveal_with_fuel(spec_first_uninit_byte, 5);
     reveal_with_fuel(spec_trace_state_after, 4);
     reveal_with_fuel(spec_trace_ends, 4);
@@ -496,34 +499,75 @@ proof fn example_refreshed_loads(base: ThreadContext) {
     let mem = spec_store_u32_le(Map::empty(), 4, 0);
     let init = spec_initial_state_for_counts(0, 0, 0, 1, 1, mem);
     let first = spec_next_state(lines, ctx, init);
-    assert(first.pc == 1 && first.rd[0] == Some(4));
     let second = spec_next_state(lines, ctx, first);
-    assert(second.pc == 2 && second.f[0] == Some(0));
     let end = spec_next_state(lines, ctx, second);
-    assert(end.pc == 3);
+    // Fix the isolated outcomes and the two pre-load views before changing memory.
+    assert({
+        &&& spec_is_next(lines, ctx, init)
+        &&& spec_is_next(lines, ctx, first)
+        &&& spec_is_next(lines, ctx, second)
+        &&& spec_step(lines, ctx, end) == StepOutcome::Terminated(end)
+        &&& first == spec_with_pc(spec_set_rd(init, 0, 4), 1)
+        &&& second == spec_with_pc(spec_set_f(first, 0, 0), 2)
+    }) by {
+        reveal(spec_step);
+        assert(first.pc == 1 && first.rd[0] == Some(4));
+        assert(second.pc == 2 && second.f[0] == Some(0));
+        assert(end.pc == 3);
+    }
     assert(spec_trace_state_after(lines, ctx, init, 3) == end);
     assert(spec_trace_ends(lines, ctx, init, 3, StepOutcome::Terminated(end)));
 
     let a = ThreadState { mem: mem.insert(4, 1), ..first };
     let b = ThreadState { mem: mem.remove(7), ..spec_next_state(lines, ctx, a) };
     let states = seq![init, a, b];
+    assert(spec_is_next(lines, ctx, a) && spec_next_state(lines, ctx, a) == spec_with_pc(
+        spec_set_f(a, 0, 1),
+        2,
+    )) by {
+        reveal(spec_step);
+    }
     assert(b.f[0] == Some(1));
     assert(spec_step(lines, ctx, b) == StepOutcome::Faulted(
         b,
         StepFault::UninitializedRead { addr: 7 },
-    ));
+    )) by {
+        reveal(spec_step);
+    }
     assert(spec_step_mem_event(lines, ctx, b, 2) == None);
-    assert(spec_candidate_prefix(lines, ctx, init, states));
+    assert(spec_candidate_prefix(lines, ctx, init, states)) by {
+        reveal(spec_candidate_prefix);
+        assert forall|i: nat| i + 1 < states.len() implies {
+            let s = #[trigger] states[i as int];
+            &&& spec_is_next(lines, ctx, s)
+            &&& spec_same_private(states[(i + 1) as int], spec_next_state(lines, ctx, s))
+        } by {
+            assert(i == 0 || i == 1);
+        }
+    }
+    assert(spec_with_choices(ctx, ctx.scalar_choices) == ctx);
+    assert(spec_trace_state_after(lines, ctx, init, 1) == first);
+    assert(spec_trace_state_after(lines, ctx, init, 2) == second);
     lemma_access_prefix(lines, ctx, init, 3, ctx.scalar_choices, states, 1);
     lemma_access_prefix(lines, ctx, init, 3, ctx.scalar_choices, states, 2);
-    assert(spec_step_mem_event(lines, ctx, a, 1) != spec_step_mem_event(lines, ctx, first, 1));
+    assert(spec_step_mem_event(lines, ctx, a, 1) != spec_step_mem_event(lines, ctx, first, 1)) by {
+        assert(spec_step_mem_event(lines, ctx, a, 1)->Some_0.bytes[0] == 1);
+        assert(spec_step_mem_event(lines, ctx, first, 1)->Some_0.bytes[0] == 0);
+    }
     assert(spec_step_mem_event(lines, ctx, second, 2) is Some);
     let e = spec_step_mem_event(lines, ctx, second, 2)->Some_0;
     assert(!e.is_write && e.addr == 4 && e.width == 4 && e.step_index == 2);
     assert(spec_collect_trace_events(lines, ctx, init, 3).contains(e));
     let altered = spec_set_rd(b, 0, 8);
     assert(!spec_matches_attempt(lines, altered, 2, e));
-    assert(!spec_candidate_prefix(lines, ctx, init, seq![init, a, altered]));
+    // A legal refresh would still match the isolated second load at address four.
+    assert(!spec_candidate_prefix(lines, ctx, init, seq![init, a, altered])) by {
+        let changed = seq![init, a, altered];
+        if spec_candidate_prefix(lines, ctx, init, changed) {
+            lemma_access_prefix(lines, ctx, init, 3, ctx.scalar_choices, changed, 2);
+            assert(changed[2] == altered);
+        }
+    }
 }
 
 } // verus!
