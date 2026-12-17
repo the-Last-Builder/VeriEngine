@@ -13,6 +13,8 @@ pub mod fragments;
 pub mod ir;
 pub mod machine;
 pub mod operational;
+#[cfg(verus_only)]
+pub mod satisfaction;
 pub mod theorems;
 
 pub use encoding::*;
