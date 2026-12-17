@@ -1,11 +1,17 @@
 //! Top-level Target Theorems (Theorem 1 & Theorem 2) of VeriKernel.
 //!
-//! A human auditor checking what a `PASS` from `verikernel-certified` guarantees only needs to
-//! inspect the three minimal Tier-0 crates:
-//!   1. `verikernel/spec_model/` — exact numbers + operator mathematics
-//!   2. `verikernel/hardware_numerics/` — per-GPU silicon-calibrated rounding profiles
+//! The mathematical definitions referenced by these theorem statements live in the three minimal
+//! Tier-0 crates:
+//!   1. `verikernel/spec_model/` — exact numbers and operator mathematics
+//!   2. `verikernel/hardware_numerics/` — per-GPU numerical and capability profiles
 //!   3. `verikernel/ptx_semantics/` — minimal PTX-IR, register/arch legality, proved label-unique
 //!      structured-to-flat lowering, full-byte PTX 8.7 canonical encoder, and this file
+//!
+//! What a `PASS` from `verikernel-certified` guarantees also depends on the checker and emitter
+//! postconditions in `verikernel/certified/` and on the trusted base documented in
+//! `verikernel/docs/tcb-and-audit.md`. These predicates cover the modeled contract, emission
+//! structure and canonical bytes; they are not a general execution-satisfaction theorem for
+//! arbitrary PTX or `OpSpec`.
 //!
 //! All four Verus crates (`spec_model`, `hardware_numerics`, `ptx_semantics`, and `certified`)
 //! verify under `cargo verus verify --no-cheating` with zero `axiom fn`, zero `uninterp`,
@@ -19,20 +25,25 @@ use vstd::prelude::*;
 
 verus! {
 
-/// **Theorem 1 — Certified Kernel Contract**:
+/// **Theorem 1 — Certified Program Contract**:
 ///
-/// For decoded contracts `(spec, launch)` and canonical program `prog`:
-/// 1. Under the sealed silicon-calibrated profile `hw = spec_hw_profile(launch.target_arch)`,
-///    `launch` respects hardware SMEM/thread/register ceilings and every instruction in `prog.body`
-///    uses in-bounds registers and legal instructions for `launch.target_arch`;
-/// 2. There exists a hardware-grounded `CoreErrorEnvelope` satisfying pointwise output tolerance
-///    `spec_tolerance_satisfied(tol, h, x, m)` and finiteness `|h| <= hw.f32_max_finite` (plus
-///    strictly positive attention denominator lower bound `0 < l_min` for `CausalGqaAttention`);
-/// 3. The launch grid and output tensor domain are non-empty for every valid dimension valuation.
+/// For `CoreOpSpec` `spec`, `CoreLaunch` `launch`, and `KernelProgram` `prog`, with
+/// `hw = spec_hw_profile(launch.target_arch)`:
+/// 1. `spec_program_regs_and_arch_valid(&prog, &launch, hw)` holds: instruction operands and
+///    structured control-flow registers checked by `spec_body_regs_and_arch_ok` are within the
+///    program's declared register counts, architecture-specific instructions are allowed by
+///    `hw.caps`, and the modeled launch SMEM/thread/per-thread-register bounds hold;
+/// 2. `spec_output_domain_valid(spec, launch)` holds: every valid dimension valuation gives a
+///    positive launch grid and positive extents for declared output buffers;
+/// 3. There exists a well-formed `CoreErrorEnvelope` `env` satisfying
+///    `spec_output_envelope_ok(spec, hw, env)` (the declared output tolerance when present for
+///    every value enclosed by `env`, plus finiteness when `spec.require_finite`), and for
+///    `CausalGqaAttention` a positive attention denominator lower bound
+///    `spec_attn_denom_lb_valid(hw, l_min)`.
 ///
-/// (`verikernel-certified::check_certified_kernel` proves this theorem alongside full DRF
-/// ring/mbarrier/wgmma/swizzle protocol soundness, exact N-D output coordinate bijectivity, and
-/// instruction-level GEMM/Attention/Elementwise functional+numeric soundness on `prog.body`.)
+/// (`verikernel-certified::check_certified_kernel` also establishes `spec_certified_kernel_sound`
+/// on the returned `CheckedProgram`, covering its validity predicates and family-specific
+/// synchronization, partition and arithmetic certificates.)
 pub open spec fn spec_theorem1_certified_program_contract(
     spec: CoreOpSpec,
     launch: CoreLaunch,
@@ -49,13 +60,13 @@ pub open spec fn spec_theorem1_certified_program_contract(
         }
 }
 
-/// **Theorem 2 — Semantic-Preserving Canonical PTX Emission (Full-Byte)**:
+/// **Theorem 2 — Structural Refinement and Canonical Full-Byte PTX Emission**:
 ///
-/// For a checked `(launch, prog)` and emitted PTX byte stream `ptx_bytes`:
-/// 1. There exists a canonical flat PTX module `ast` satisfying exact structured-to-flat
-///    control-flow lowering `spec_ast_refines_program(launch, prog, ast)`;
+/// For `CoreLaunch` `launch`, structured `KernelProgram` `prog`, and byte sequence `ptx_bytes`:
+/// 1. There exists a flat PTX module `ast` satisfying `spec_ast_refines_program(launch, prog, ast)`
+///    (exact structured-to-flat control-flow lowering, metadata and next-label accounting);
 /// 2. Every label in `ast.lines@` is unique, every branch resolves to a label in `ast.lines@`,
-///    and `ast.lines@` terminates with `FlatPtxLine::Ret`;
+///    and `ast.lines@` is non-empty and ends with `FlatPtxLine::Ret`;
 /// 3. `ptx_bytes` equals the **exact full byte sequence** `spec_encode_ptx_module(launch, ast)`
 ///    defined by the PTX 8.7 canonical syntax encoder in `encoding.rs`.
 pub open spec fn spec_theorem2_ptx_refines_program(

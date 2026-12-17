@@ -1,8 +1,8 @@
-//! Constructive GPU hardware model, structured-to-flat control-flow lowering, and proved
-//! control-flow refinement for `verikernel-ptx-semantics`.
+//! Hardware launch/instruction-legality predicates, structured-to-flat control-flow lowering,
+//! and proved label disjointness and branch scoping for `verikernel-ptx-semantics`.
 //!
-//! Every definition in this module is 100% constructive (`open spec fn` + `proof fn`, zero
-//! `axiom fn`, zero `uninterp spec fn`, zero `assume`, zero `external_body`) and verified under
+//! Every definition in this module is pure (`open spec fn` / `proof fn`) with zero `axiom fn`,
+//! zero `uninterp spec fn`, zero `assume`, zero `external_body`, and verified under
 //! `cargo verus verify --no-cheating`.
 use crate::ir::*;
 use verikernel_hardware_numerics::*;
@@ -217,8 +217,10 @@ pub open spec fn spec_inst_regs_and_arch_ok(
     }
 }
 
-/// Structural check that every statement and instruction in `body` uses in-bounds registers and
-/// legal instructions for `hw`.
+/// Structural check that every instruction operand and structured control-flow register
+/// (`iv`, `limit`, condition/branch predicate) in `body` is in bounds and uses instructions
+/// legal for `hw`. Loop-carried state registers are validated separately by the certified
+/// program well-formedness spec.
 pub open spec fn spec_body_regs_and_arch_ok(
     body: Seq<KernelStmt>,
     p: &KernelProgram,
@@ -244,7 +246,7 @@ pub open spec fn spec_body_regs_and_arch_ok(
     }
 }
 
-/// Full hardware resource, register-count, and instruction-legality check for `(p, l, hw)`.
+/// Combined modeled launch-resource, register-count, and instruction-legality check for `(p, l, hw)`.
 pub open spec fn spec_program_regs_and_arch_valid(
     p: &KernelProgram,
     l: &CoreLaunch,
@@ -256,151 +258,8 @@ pub open spec fn spec_program_regs_and_arch_valid(
 }
 
 // ============================================================================
-// 2. Mathematical Output Specification & Quantitative Envelope Predicates
+// 2. Output Envelope, Attention Denominator & Domain Predicates
 // ============================================================================
-/// Abstract hardware floating-point element (finite exact rational or non-finite NaN/Inf).
-#[cfg_attr(not(verus_only), allow(dead_code))]
-pub ghost enum HwFloat {
-    Finite(SpecRat),
-    NonFinite,
-}
-
-/// Global memory snapshot: element values and write counts per `(buf_id, coords)`.
-#[cfg_attr(not(verus_only), allow(dead_code))]
-pub ghost struct GpuGlobalState {
-    pub val: spec_fn(u32, Seq<int>) -> HwFloat,
-    pub write_count: spec_fn(u32, Seq<int>) -> nat,
-}
-
-/// In-bounds coordinate predicate for buffer `b` under dimension valuation `dim_env`.
-pub open spec fn spec_coords_in_bounds(
-    b: CoreBufferSpec,
-    dim_env: spec_fn(u32) -> int,
-    coords: Seq<int>,
-) -> bool {
-    coords.len() == b.dims@.len() && forall|a: int|
-        0 <= a < b.dims@.len() ==> 0 <= #[trigger] coords[a] < spec_eval_dim_expr(
-            b.dims@[a],
-            dim_env,
-        )
-}
-
-/// Legal caller input state: all dimensions satisfy `s.dims`, all readable buffers contain finite
-/// values within their declared `value_range`, and initial write counts are zero.
-pub open spec fn spec_valid_inputs(
-    s: CoreOpSpec,
-    dim_env: spec_fn(u32) -> int,
-    init: GpuGlobalState,
-) -> bool {
-    &&& spec_dim_env_valid(s, dim_env)
-    &&& (forall|bi: int, coords: Seq<int>|
-        #![trigger s.buffers@[bi], (init.write_count)(s.buffers@[bi].buf_id, coords)]
-        0 <= bi < s.buffers@.len() ==> {
-            let b = s.buffers@[bi];
-            &&& (init.write_count)(b.buf_id, coords) == 0nat
-            &&& (!b.writable && spec_coords_in_bounds(b, dim_env, coords) ==> {
-                match (init.val)(b.buf_id, coords) {
-                    HwFloat::Finite(r) => rat_wf(r) && match b.value_range {
-                        Some(vr) => rat_le(dy_to_rat(vr.lo), r) && rat_le(r, dy_to_rat(vr.hi)),
-                        None => true,
-                    },
-                    HwFloat::NonFinite => false,
-                }
-            })
-        })
-}
-
-pub open spec fn spec_unwrap_finite(v: HwFloat) -> SpecRat {
-    match v {
-        HwFloat::Finite(r) => r,
-        HwFloat::NonFinite => rat_zero(),
-    }
-}
-
-/// Positive, monotonic, homomorphic real exponential oracle used for causal attention semantics.
-pub open spec fn spec_exp_oracle_wf(exp_fn: spec_fn(SpecRat) -> SpecRat) -> bool {
-    &&& (forall|x: SpecRat|
-        rat_wf(x) ==> rat_wf(#[trigger] exp_fn(x)) && rat_lt(rat_zero(), exp_fn(x)))
-    &&& rat_eq(exp_fn(rat_zero()), rat_one())
-    &&& (forall|x: SpecRat, y: SpecRat|
-        rat_wf(x) && rat_wf(y) && rat_le(x, y) ==> rat_le(
-            #[trigger] exp_fn(x),
-            #[trigger] exp_fn(y),
-        ))
-    &&& (forall|x: SpecRat, y: SpecRat|
-        rat_wf(x) && rat_wf(y) ==> rat_eq(
-            exp_fn(rat_add(x, y)),
-            rat_mul(#[trigger] exp_fn(x), #[trigger] exp_fn(y)),
-        ))
-}
-
-/// Ideal mathematical `(exact, magnitude)` value for `CoreOpSpec` at output coordinate `coords`.
-pub open spec fn spec_ideal_output_at(
-    s: CoreOpSpec,
-    dim_env: spec_fn(u32) -> int,
-    init: GpuGlobalState,
-    exp_fn: spec_fn(SpecRat) -> SpecRat,
-    coords: Seq<int>,
-) -> (SpecRat, SpecRat) {
-    match s.op {
-        CoreOpKind::Contract { lhs_buf, rhs_buf, k_dim, transpose_rhs, .. } => {
-            let lhs = |r: int, c: int| spec_unwrap_finite((init.val)(lhs_buf, seq![r, c]));
-            let rhs = |r: int, c: int| spec_unwrap_finite((init.val)(rhs_buf, seq![r, c]));
-            let k_len = if dim_env(k_dim) >= 0 {
-                dim_env(k_dim) as nat
-            } else {
-                0nat
-            };
-            (
-                spec_ideal_contract_sum(lhs, rhs, transpose_rhs, coords[0], coords[1], k_len),
-                spec_ideal_contract_mag(lhs, rhs, transpose_rhs, coords[0], coords[1], k_len),
-            )
-        },
-        CoreOpKind::CausalGqaAttention { q_buf, k_buf, v_buf, gqa_group, head_dim, scale, .. } => {
-            let b = coords[0];
-            let h_q = coords[1];
-            let i = coords[2];
-            let d = coords[3];
-            let h_kv = if gqa_group == 0 {
-                0
-            } else {
-                h_q / (gqa_group as int)
-            };
-            let hd = if dim_env(head_dim) >= 0 {
-                dim_env(head_dim) as nat
-            } else {
-                0nat
-            };
-            let q_row = |_r: int, c: int| spec_unwrap_finite((init.val)(q_buf, seq![b, h_q, i, c]));
-            let k_mat = |j: int, c: int| spec_unwrap_finite((init.val)(k_buf, seq![b, h_kv, j, c]));
-            let weights = |j: int|
-                exp_fn(
-                    rat_mul(
-                        dy_to_rat(scale),
-                        spec_ideal_contract_sum(q_row, k_mat, true, 0, j, hd),
-                    ),
-                );
-            let vals = |j: int| spec_unwrap_finite((init.val)(v_buf, seq![b, h_kv, j, d]));
-            let qi = if i >= 0 {
-                i as nat
-            } else {
-                0nat
-            };
-            let exact = spec_ideal_causal_attn_ratio(weights, vals, qi);
-            (exact, rat_abs(exact))
-        },
-        CoreOpKind::ElementwiseScaleAdd { in_a_buf, in_b_buf, scale, .. } => {
-            let a = spec_unwrap_finite((init.val)(in_a_buf, seq![coords[0]]));
-            let b = match in_b_buf {
-                Some(bid) => Some(spec_unwrap_finite((init.val)(bid, seq![coords[0]]))),
-                None => None,
-            };
-            let exact = spec_ideal_elementwise(a, b, scale);
-            (exact, rat_abs(exact))
-        },
-    }
-}
-
 /// Concrete pointwise tolerance satisfaction for every value enclosed by `env`.
 pub open spec fn spec_envelope_satisfies_tolerance(
     env: CoreErrorEnvelope,
@@ -419,7 +278,8 @@ pub open spec fn spec_envelope_finite(env: CoreErrorEnvelope, hw: HwNumericProfi
     )
 }
 
-/// Concrete buffer-tolerance satisfaction for `s`'s output buffer under `env` and `hw`.
+/// Concrete output-buffer contract under `env` and `hw`: well-formed envelope, required
+/// finiteness, and pointwise tolerance for every writable output buffer that declares one.
 pub open spec fn spec_output_envelope_ok(
     s: CoreOpSpec,
     hw: HwNumericProfile,
@@ -437,8 +297,8 @@ pub open spec fn spec_output_envelope_ok(
         })
 }
 
-/// Hardware-grounded causal attention denominator lower bound (blocks FP32 softmax underflow):
-/// `0 < l_min <= 1 - (ex2_approx_rel + ex2_approx_abs)`.
+/// Attention denominator lower-bound constraint relative to the profile's `ex2.approx` error
+/// terms: `0 < l_min <= 1 - (ex2_approx_rel + ex2_approx_abs)`.
 pub open spec fn spec_attn_denom_lb_valid(hw: HwNumericProfile, l_min: CoreDy) -> bool {
     &&& l_min.m > 0
     &&& rat_lt(rat_zero(), dy_to_rat(l_min))
@@ -448,7 +308,7 @@ pub open spec fn spec_attn_denom_lb_valid(hw: HwNumericProfile, l_min: CoreDy) -
     )
 }
 
-/// Non-empty output tensor and launch grid domain for every valid dimension valuation.
+/// Positive launch grid and declared output buffer extents for every valid dimension valuation.
 pub open spec fn spec_output_domain_valid(s: CoreOpSpec, l: CoreLaunch) -> bool {
     forall|dim_env: spec_fn(u32) -> int|
         spec_dim_env_valid(s, dim_env) ==> {
@@ -465,62 +325,6 @@ pub open spec fn spec_output_domain_valid(s: CoreOpSpec, l: CoreLaunch) -> bool 
                         ) > 0
                 }
         }
-}
-
-/// Desired post-execution mathematical contract on a concrete final global memory state.
-#[cfg_attr(not(verus_only), allow(dead_code))]
-pub ghost enum ExecOutcome {
-    SafeTerminated(GpuGlobalState),
-    FaultOrDiverge,
-}
-
-pub open spec fn spec_outcome_satisfies_op_spec(
-    s: CoreOpSpec,
-    dim_env: spec_fn(u32) -> int,
-    init: GpuGlobalState,
-    exp_fn: spec_fn(SpecRat) -> SpecRat,
-    outcome: ExecOutcome,
-) -> bool {
-    match outcome {
-        ExecOutcome::FaultOrDiverge => false,
-        ExecOutcome::SafeTerminated(final_gmem) => {
-            forall|bi: int, coords: Seq<int>|
-                #![trigger s.buffers@[bi], (final_gmem.write_count)(s.buffers@[bi].buf_id, coords)]
-                0 <= bi < s.buffers@.len() ==> {
-                    let b = s.buffers@[bi];
-                    let wc = (final_gmem.write_count)(b.buf_id, coords);
-                    if !b.writable {
-                        wc == 0nat
-                    } else if b.buf_id == spec_output_buf_id(s.op) {
-                        if spec_coords_in_bounds(b, dim_env, coords) {
-                            &&& wc == 1nat
-                            &&& match (final_gmem.val)(b.buf_id, coords) {
-                                HwFloat::Finite(hw_val) => {
-                                    rat_wf(hw_val) && match b.tolerance {
-                                        Some(tol) => {
-                                            let (exact, mag) = spec_ideal_output_at(
-                                                s,
-                                                dim_env,
-                                                init,
-                                                exp_fn,
-                                                coords,
-                                            );
-                                            spec_tolerance_satisfied(tol, hw_val, exact, mag)
-                                        },
-                                        None => true,
-                                    }
-                                },
-                                HwFloat::NonFinite => !s.require_finite,
-                            }
-                        } else {
-                            wc == 0nat
-                        }
-                    } else {
-                        wc == 0nat
-                    }
-                }
-        },
-    }
 }
 
 // ============================================================================
@@ -745,7 +549,7 @@ pub open spec fn spec_ast_refines_program(
 }
 
 // ============================================================================
-// 4. Constructive Label Disjointness & Control-Flow Operational Semantics
+// 4. Label Disjointness & Branch Scoping
 // ============================================================================
 /// Every `FlatPtxLine::Label { id }` in `lines` lies strictly within `[lo, hi)`.
 pub open spec fn spec_labels_in_range(lines: Seq<FlatPtxLine>, lo: nat, hi: nat) -> bool {
@@ -765,7 +569,8 @@ pub open spec fn spec_labels_unique(lines: Seq<FlatPtxLine>) -> bool {
         }
 }
 
-/// Every `Branch` / `BranchIf` target label in `lines` resolves to a unique `Label` in `lines`.
+/// Every `Branch` / `BranchIf` target label in `lines` resolves to a `Label` in `lines`.
+/// Uniqueness of the resolved label is imposed separately by `spec_labels_unique`.
 pub open spec fn spec_branches_well_scoped(lines: Seq<FlatPtxLine>) -> bool {
     forall|i: int|
         0 <= i < lines.len() ==> match #[trigger] lines[i] {
