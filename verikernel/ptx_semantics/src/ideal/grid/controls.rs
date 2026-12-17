@@ -197,6 +197,9 @@ proof fn example_equal_bits(ctx: ThreadContext, clear: bool) {
     hide(Storage::finite);
     hide(Storage::decode);
     let lines = stores(clear);
+    // Even when the last store clears the override, Max is not transport.
+    assert(!spec_transport_inst(lines[2]->Inst_inst));
+    assert(!transport_lines(lines));
     let init = initial();
     let contexts = Seq::new(
         2,
@@ -266,6 +269,58 @@ proof fn example_equal_bits(ctx: ThreadContext, clear: bool) {
     assert(conflicts(repeated[0][1], repeated[1][1]));
     assert(forall|mem: Map<int, int>, overrides: Map<int, real>|
         !#[trigger] grid_ideal_completion(lines, duplicate, init, ns, mem, overrides));
+}
+
+/// Two idle returns preserve the protected InOut word's negative zero bits.
+/// Algebraic comparison still checks the formula there, using real zero.
+proof fn example_protected_transport(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+)
+    requires
+        f32_binding(s, inp, params, ctx, mem),
+        s.domain.buffers@.len() == 1,
+        buffer_shape(s, inp, 0) == seq![1int],
+        access_at(s, 0) == Some(verikernel_spec_model::opspec::Access::InOut),
+        protected_location(s, 0, seq![0int]),
+        old_bits(inp, 0, seq![0int]) == 0x80000000,
+        s.math.outputs@.len() == 1,
+        s.math.outputs@[0].target == 0,
+{
+    hide(input_valid);
+    hide(eval_expr);
+    hide(reference_value_defined);
+    hide(value_to_number);
+    hide(spec_load_u32_le);
+    hide(grid_ideal_outputs_match);
+    let lines = seq![FlatPtxLine::Ret];
+    let init = spec_initial_state_for_counts(0, 0, 0, 0, 0, mem);
+    let contexts = seq![ctx, ctx];
+    let ns = seq![0nat, 0nat];
+    let traces = isolated_traces(lines, contexts, init, ns);
+    assert(traces =~= seq![Seq::empty(), Seq::empty()]);
+    assert(grid_completion(mem, mem, traces));
+    let pos = seq![0int];
+    assert forall|p: Shape| #[trigger] inside(seq![1int], p) implies p == pos by {
+        assert(p[0] == 0);
+        assert(p =~= pos);
+    }
+    assert(f32_cell(s, inp, 0, pos));
+    lemma_f32_buffer_id(s, inp, params, ctx, mem, 0);
+    assert(s.domain.buffers@[0].dtype == Storage::F32);
+    lemma_grid_transport_outputs_match(s, inp, params, lines, contexts, init, ns, mem);
+    let exec = grid_f32_observation(s, inp, ctx, mem, traces, Storage::F32);
+    assert((exec.bits)(0, pos) == 0x80000000);
+    reveal(vstd::arithmetic::power::pow);
+    assert(Storage::F32.finite(0x80000000) && Storage::F32.decode(0x80000000) == 0real)
+        by (compute);
+    let reference = eval_expr(s, inp, pos, Seq::empty(), &s.math.outputs@[0].body);
+    assert(grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, mem) == (s.numerics.mode
+        == Mode::ExactBitwise || (reference_value_defined(Storage::F32, reference)
+        && value_to_number(reference).x == 0real)));
 }
 
 /// Even for an idle thread, counting Ret as one successful step makes the

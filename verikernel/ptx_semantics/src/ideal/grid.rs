@@ -487,6 +487,70 @@ pub proof fn lemma_grid_ideal_comparison(
     }
 }
 
+/// Transport introduces no local overrides, so the completed bytes alone
+/// determine the algebraic comparison. Bitwise checks remain separate.
+pub proof fn lemma_grid_transport_outputs_match(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    init: ThreadState,
+    ns: Seq<nat>,
+    after: Map<int, int>,
+)
+    requires
+        transport_lines(lines),
+        contexts.len() > 0,
+        isolated_returns(lines, contexts, init, ns),
+        f32_binding(s, inp, params, contexts[0], init.mem),
+        grid_completion(init.mem, after, isolated_traces(lines, contexts, init, ns)),
+        forall|b: u32, pos: Shape| #[trigger]
+            f32_cell(s, inp, b, pos) ==> spec_bytes_initialized(
+                after,
+                f32_address(contexts[0], b, pos),
+                4,
+            ),
+    ensures
+        ({
+            let traces = isolated_traces(lines, contexts, init, ns);
+            let exec = grid_f32_observation(s, inp, contexts[0], after, traces, Storage::F32);
+            grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after)
+                == f32_transport_algebraic(s, inp, &exec)
+        }),
+{
+    hide(f32_binding);
+    hide(spec_trace_ends);
+    hide(ideal_after);
+    hide(grid_completion);
+    hide(ideal_image_matches);
+    hide(f32_transport_algebraic);
+    assert forall|t: int| 0 <= t < contexts.len() implies #[trigger] ideal_after(
+        lines,
+        contexts[t],
+        init,
+        ns[t],
+    ) == Some(empty_ideal()) by {
+        let ctx = contexts[t];
+        let n = ns[t];
+        let state = spec_trace_state_after(lines, ctx, init, n);
+        lemma_trace_successful_prefix(lines, ctx, init, n, StepOutcome::Terminated(state));
+        lemma_transport_shadow_agrees(lines, ctx, init, n);
+    }
+    let words = empty_ideal().words;
+    assert(grid_ideal_completion(lines, contexts, init, ns, after, words));
+    lemma_grid_ideal_comparison(s, inp, lines, contexts, init, ns, after, words);
+    lemma_transport_image_matches(
+        s,
+        inp,
+        params,
+        contexts[0],
+        init.mem,
+        ThreadState { mem: after, ..init },
+        grid_events(isolated_traces(lines, contexts, init, ns)),
+    );
+}
+
 /// Each context stays paired with its successful prefix length. Multiplicities
 /// need not agree for this image theorem (unlike a coverage theorem).
 pub open spec fn includes_runs(

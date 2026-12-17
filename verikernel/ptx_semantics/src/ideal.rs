@@ -458,24 +458,64 @@ pub proof fn lemma_transport_outputs_match(
             &f32_observation(s, inp, lines, ctx, init, n, Storage::F32),
         ),
 {
-    hide(input_valid);
+    hide(f32_binding);
     hide(spec_trace_state_after);
     hide(spec_trace_ends);
     hide(ideal_after);
+    hide(ideal_image_matches);
+    hide(f32_transport_algebraic);
+    let state = spec_trace_state_after(lines, ctx, init, n);
+    lemma_trace_successful_prefix(lines, ctx, init, n, StepOutcome::Terminated(state));
+    lemma_transport_shadow_agrees(lines, ctx, init, n);
+    lemma_transport_image_matches(
+        s,
+        inp,
+        params,
+        ctx,
+        init.mem,
+        state,
+        spec_collect_trace_events(lines, ctx, init, n),
+    );
+}
+
+/// Without overrides, both algebraic checks use the same finite F32 decoding
+/// even for protected cells. Event counts do not enter this comparison.
+proof fn lemma_transport_image_matches(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    before: Map<int, int>,
+    state: ThreadState,
+    events: Seq<MemoryEvent>,
+)
+    requires
+        f32_binding(s, inp, params, ctx, before),
+        forall|b: u32, pos: Shape| #[trigger]
+            f32_cell(s, inp, b, pos) ==> spec_bytes_initialized(
+                state.mem,
+                f32_address(ctx, b, pos),
+                4,
+            ),
+    ensures
+        ideal_image_matches(s, inp, ctx, state, empty_ideal()) == f32_transport_algebraic(
+            s,
+            inp,
+            &f32_image_observation(s, inp, ctx, state.mem, events, Storage::F32),
+        ),
+{
+    hide(input_valid);
     hide(eval_expr);
     hide(reference_value_defined);
     hide(value_to_number);
     hide(Storage::finite);
     hide(Storage::decode);
     hide(spec_load_u32_le);
-    let state = spec_trace_state_after(lines, ctx, init, n);
-    lemma_trace_successful_prefix(lines, ctx, init, n, StepOutcome::Terminated(state));
-    lemma_transport_shadow_agrees(lines, ctx, init, n);
     // Empty maps alone do not justify decoding memory. Cell bounds give
     // aligned addresses and the initialization premise (available from
     // lemma_f32_trace_effects) makes the four-byte read meaningful. Both
     // comparisons still reject nonfinite words in ExactAlgebraic mode.
-    let exec = f32_observation(s, inp, lines, ctx, init, n, Storage::F32);
+    let exec = f32_image_observation(s, inp, ctx, state.mem, events, Storage::F32);
     assert forall|b: u32, pos: Shape|
         b < s.domain.buffers@.len() && #[trigger] inside(
             buffer_shape(s, inp, b as int),
@@ -486,7 +526,7 @@ pub proof fn lemma_transport_outputs_match(
         &&& ideal_word(state, empty_ideal(), f32_address(ctx, b, pos)) == ideal_f32(bits, None)
     } by {
         assert(f32_cell(s, inp, b, pos));
-        lemma_f32_cell_bounds(s, inp, params, ctx, init.mem, b, pos);
+        lemma_f32_cell_bounds(s, inp, params, ctx, before, b, pos);
     }
 }
 
