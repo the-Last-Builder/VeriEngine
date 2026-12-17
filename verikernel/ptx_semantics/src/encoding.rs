@@ -381,6 +381,114 @@ pub open spec fn spec_label(id: u32) -> Seq<u8> {
     }
 }
 
+proof fn lemma_decimal_digits(v: u64)
+    ensures
+        spec_encode_u64_dec(v).len() > 0,
+        v > 0 ==> spec_encode_u64_dec(v)[0] != b'0',
+        forall|i: int|
+            0 <= i < spec_encode_u64_dec(v).len() ==> b'0' <= #[trigger] spec_encode_u64_dec(v)[i]
+                <= b'9',
+    decreases v,
+{
+    if v >= 10 {
+        lemma_decimal_digits((v / 10) as u64);
+    }
+    let s = spec_encode_u64_dec(v);
+    assert forall|i: int| 0 <= i < s.len() implies b'0' <= #[trigger] s[i] <= b'9' by {
+        if i < s.len() - 1 {
+            assert(s[i] == spec_encode_u64_dec((v / 10) as u64)[i]);
+        }
+    }
+}
+
+// Equal last digits give equal remainders; the remaining prefixes encode the quotients.
+proof fn lemma_decimal_injective(a: u64, b: u64)
+    requires
+        spec_encode_u64_dec(a) == spec_encode_u64_dec(b),
+    ensures
+        a == b,
+    decreases a,
+{
+    let s = spec_encode_u64_dec(a);
+    assert(s[s.len() - 1] == b'0' + a % 10);
+    assert(s[s.len() - 1] == b'0' + b % 10);
+    let x = (a / 10) as u64;
+    let y = (b / 10) as u64;
+    if a >= 10 && b >= 10 {
+        assert(s.drop_last() =~= spec_encode_u64_dec(x));
+        assert(s.drop_last() =~= spec_encode_u64_dec(y));
+        lemma_decimal_injective(x, y);
+    } else if a >= 10 {
+        lemma_decimal_digits(x);
+    } else if b >= 10 {
+        lemma_decimal_digits(y);
+    }
+}
+
+pub proof fn lemma_label_form(id: u32)
+    ensures
+        id == 0 ==> spec_label(id) == b"L_DONE"@,
+        id != 0 ==> {
+            let s = spec_label(id);
+            &&& s.len() >= 3 && s[0] == b'L' && s[1] == b'_' && s[2] != b'0'
+            &&& forall|i: int| 2 <= i < s.len() ==> b'0' <= #[trigger] s[i] <= b'9'
+        },
+{
+    if id != 0 {
+        lemma_decimal_digits(id as u64);
+        let s = spec_label(id);
+        reveal_byteslit(b"L_");
+        assert(s[2] == spec_encode_u32_dec(id)[0]);
+        assert forall|i: int| 2 <= i < s.len() implies b'0' <= #[trigger] s[i] <= b'9' by {
+            assert(s[i] == spec_encode_u32_dec(id)[i - 2]);
+        }
+    }
+}
+
+pub proof fn lemma_label_injective(a: u32, b: u32)
+    ensures
+        spec_label(a) == spec_label(b) <==> a == b,
+{
+    if spec_label(a) == spec_label(b) {
+        if a == 0 || b == 0 {
+            reveal_byteslit(b"L_DONE");
+            lemma_label_form(a);
+            lemma_label_form(b);
+            assert(spec_label(a)[2] == spec_label(b)[2]);
+        } else {
+            b"L_"@.lemma_concat_injective(spec_encode_u32_dec(a), spec_encode_u32_dec(b));
+            lemma_decimal_injective(a as u64, b as u64);
+        }
+    }
+}
+
+/// The printed token is defined at exactly this line, not just by some matching ID.
+pub open spec fn spec_only_label_at(lines: Seq<FlatPtxLine>, name: Seq<u8>, j: int) -> bool {
+    &&& 0 <= j < lines.len()
+    &&& forall|k: int|
+        0 <= k < lines.len() ==> (k == j <==> match #[trigger] lines[k] {
+            FlatPtxLine::Label { id } => spec_label(id) == name,
+            _ => false,
+        })
+}
+
+pub open spec fn spec_unique_printed_target(lines: Seq<FlatPtxLine>, name: Seq<u8>) -> bool {
+    exists|j: int| #[trigger] spec_only_label_at(lines, name, j)
+}
+
+pub open spec fn spec_printed_labels_unique_and_scoped(lines: Seq<FlatPtxLine>) -> bool {
+    forall|i: int|
+        0 <= i < lines.len() ==> match #[trigger] lines[i] {
+            FlatPtxLine::Label { id } => spec_only_label_at(lines, spec_label(id), i),
+            FlatPtxLine::Branch { target_label }
+            | FlatPtxLine::BranchIf { target_label, .. } => spec_unique_printed_target(
+                lines,
+                spec_label(target_label),
+            ),
+            _ => true,
+        }
+}
+
 pub open spec fn spec_branch_if(pred: Pred, negated: bool, id: u32) -> Seq<u8> {
     let guard = if negated {
         b"@"@ + b"!"@

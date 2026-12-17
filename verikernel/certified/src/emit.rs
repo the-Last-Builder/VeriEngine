@@ -1018,6 +1018,72 @@ fn lower_stmt(
     }
 }
 
+pub open spec fn spec_label_disjoint_from_symbols(l: CoreLaunch, name: Seq<u8>) -> bool {
+    &&& name != l.entry_name@
+    &&& forall|i: int| 0 <= i < l.params@.len() ==> name != l.params@[i].name@
+    &&& forall|i: int| 0 <= i < l.shared_regions@.len() ==> name != l.shared_regions@[i].name@
+}
+
+proof fn lemma_printed_definition(lines: Seq<FlatPtxLine>, j: int, id: u32)
+    requires
+        machine::spec_labels_unique(lines),
+        0 <= j < lines.len(),
+        lines[j] == (FlatPtxLine::Label { id }),
+    ensures
+        spec_only_label_at(lines, spec_label(id), j),
+{
+    assert forall|k: int| 0 <= k < lines.len() implies (k == j <==> match #[trigger] lines[k] {
+        FlatPtxLine::Label { id: other } => spec_label(other) == spec_label(id),
+        _ => false,
+    }) by {
+        if let FlatPtxLine::Label { id: other } = lines[k] {
+            lemma_label_injective(other, id);
+        }
+    }
+}
+
+/// Lift numeric branch resolution to the actual canonical tokens and launch namespace.
+pub proof fn lemma_printed_label_namespace(l: CoreLaunch, p: KernelProgram, ast: VerifiedPtxModule)
+    requires
+        spec_program_emittable(l, p),
+        spec_ast_refines_program(l, p, ast),
+    ensures
+        machine::spec_labels_unique(ast.lines@),
+        machine::spec_branches_well_scoped(ast.lines@),
+        ast.lines@.len() > 0 && ast.lines@.last() == FlatPtxLine::Ret,
+        spec_printed_labels_unique_and_scoped(ast.lines@),
+        forall|id: u32| spec_label_disjoint_from_symbols(l, #[trigger] spec_label(id)),
+{
+    machine::lemma_ast_refines_labels_unique_and_scoped(l, p, ast);
+    assert forall|id: u32| spec_label_disjoint_from_symbols(l, #[trigger] spec_label(id)) by {
+        reveal_byteslit(b"L_DONE");
+        lemma_label_form(id);
+        assert(spec_label_name(spec_label(id)));
+    }
+    let lines = ast.lines@;
+    assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
+        FlatPtxLine::Label { id } => spec_only_label_at(lines, spec_label(id), i),
+        FlatPtxLine::Branch { target_label }
+        | FlatPtxLine::BranchIf { target_label, .. } => spec_unique_printed_target(
+            lines,
+            spec_label(target_label),
+        ),
+        _ => true,
+    } by {
+        match lines[i] {
+            FlatPtxLine::Label { id } => lemma_printed_definition(lines, i, id),
+            FlatPtxLine::Branch { target_label } | FlatPtxLine::BranchIf { target_label, .. } => {
+                let j = choose|j: int|
+                    0 <= j < lines.len() && #[trigger] lines[j] == (FlatPtxLine::Label {
+                        id: target_label,
+                    });
+                lemma_printed_definition(lines, j, target_label);
+            },
+            _ => {},
+        }
+    }
+}
+
 /// Lower the program to flat control flow. To bound recursion, accept at most
 /// `MAX_STMT_DEPTH` nested branches and loops. This does not check execution safety.
 pub fn lower_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<VerifiedPtxModule, EmitError>)
@@ -1026,6 +1092,9 @@ pub fn lower_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<VerifiedPtxM
         res.is_ok() ==> spec_ast_refines_program(*l, *p, res->Ok_0),
         res.is_ok() ==> machine::spec_labels_unique(res->Ok_0.lines@),
         res.is_ok() ==> machine::spec_branches_well_scoped(res->Ok_0.lines@),
+        res.is_ok() ==> spec_printed_labels_unique_and_scoped(res->Ok_0.lines@),
+        res.is_ok() ==> forall|id: u32|
+            spec_label_disjoint_from_symbols(*l, #[trigger] spec_label(id)),
         res.is_ok() ==> res->Ok_0.lines@.len() > 0 && res->Ok_0.lines@.last() == FlatPtxLine::Ret,
 {
     broadcast use {project_concat, Seq::add_empty_left};
@@ -1051,7 +1120,7 @@ pub fn lower_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<VerifiedPtxM
         next_label,
     };
     proof {
-        machine::lemma_ast_refines_labels_unique_and_scoped(*l, *p, ast);
+        lemma_printed_label_namespace(*l, *p, ast);
     }
     Ok(ast)
 }
@@ -2486,6 +2555,26 @@ mod tests {
     }
 
     #[test]
+    fn encoder_label_uses_reserved_decimal_tokens() {
+        let l = launch(TargetArch::Sm90);
+        for (id, token) in [
+            (0, "L_DONE"),
+            (1, "L_1"),
+            (9, "L_9"),
+            (10, "L_10"),
+            (u32::MAX, "L_4294967295"),
+        ] {
+            let mut enc = Encoder {
+                launch: &l,
+                bytes: vec![],
+            };
+            enc.label(id);
+            assert_eq!(enc.bytes, token.as_bytes());
+            assert!(!valid_symbol(&enc.bytes));
+        }
+    }
+
+    #[test]
     fn nested_control_flow_has_fresh_closed_labels() {
         let body = vec![KernelStmt::If {
             site_id: 0,
@@ -2540,6 +2629,16 @@ mod tests {
             )
             .as_bytes()
         );
+
+        let mut l = l;
+        l.entry_name = b"L_foo".to_vec();
+        l.params[0].name = b"L__1".to_vec();
+        let text = String::from_utf8(encode_ptx(&l, &prog).unwrap()).unwrap();
+        assert!(text.contains(".entry L_foo(.param .u64 L__1,"));
+        for id in targets {
+            assert_eq!(text.matches(&format!("\nL_{id}:\n")).count(), 1);
+            assert!(text.contains(&format!(" bra L_{id};\n")));
+        }
     }
 
     #[test]
@@ -2668,6 +2767,15 @@ mod tests {
         reject(l, vec![], EmitError::InvalidEntryName);
         let mut l = launch(TargetArch::Sm120);
         l.params[0].name = b"param;\nret".to_vec();
+        reject(l, vec![], EmitError::InvalidSymbolName);
+        let mut l = launch(TargetArch::Sm90);
+        l.entry_name = b"L_1".to_vec();
+        reject(l, vec![], EmitError::InvalidEntryName);
+        let mut l = launch(TargetArch::Sm90);
+        l.params[0].name = b"L_1".to_vec();
+        reject(l, vec![], EmitError::InvalidSymbolName);
+        let mut l = launch(TargetArch::Sm90);
+        l.shared_regions[1].name = b"L_1".to_vec();
         reject(l, vec![], EmitError::InvalidSymbolName);
         for reserved in [b"L_DONE".as_slice(), b"L_1", b"L_4294967294"] {
             let mut l = launch(TargetArch::Sm90);
