@@ -1,6 +1,7 @@
 //! Direct and indexed one-word F32 copies, through the implicit return.
 //! The proof starts with uninitialized register banks and the caller's actual byte map.
-use crate::access::{self, AccessMatch, AccessQuery, AccessSite};
+use crate::access::{self, AccessQuery, AccessSite};
+use crate::bind_ptx;
 use crate::emit::*;
 use verikernel_hardware_numerics::spec_hw_profile;
 use verikernel_ptx_semantics::address::*;
@@ -211,10 +212,15 @@ pub(super) fn indexed_copy_accesses(
         }
     }
     let bytes = encode_ptx(l, p)?;
-    let read = access::find_access(l, p, &bytes, READ, hints)?;
-    let write = access::find_access(l, p, &bytes, WRITE, hints)?;
-    assert(read == AccessMatch::Found(READ_SITE));
-    assert(write == AccessMatch::Found(WRITE_SITE));
+    let matched = bind_ptx(l, p, &bytes)?;
+    assert(matched.is_some());
+    if let Some(bound) = matched {
+        assert(bound.rep(l, p, bytes@));
+        let read = bound.find_access(READ, hints);
+        let write = bound.find_access(WRITE, hints);
+        assert(read == Some(READ_SITE));
+        assert(write == Some(WRITE_SITE));
+    }
     Ok(())
 }
 

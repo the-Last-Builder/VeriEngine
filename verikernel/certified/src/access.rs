@@ -126,25 +126,39 @@ pub proof fn lemma_access_at_steps(
 
 // The projection only normalizes instructions containing vectors. Each of the
 // scalar instructions in access_at is its own unique preimage.
-fn recognize(p: &KernelProgram, lines: &[FlatPtxLine], q: AccessQuery, k: usize) -> (res: Option<
-    AccessSite,
->)
-    requires
-        spec_line_values(lines@) == spec_line_values(kernel_lines(p)),
+fn recognize(m: &VerifiedPtxModule, q: AccessQuery, k: usize) -> (res: Option<AccessSite>)
     ensures
-        res.is_some() ==> res->Some_0.start == k && access_at(p, q, res->Some_0),
-        forall|w: AccessSite| #[trigger] access_at(p, q, w) && w.start == k ==> res == Some(w),
+        forall|l: CoreLaunch, p: KernelProgram| #[trigger]
+            spec_ast_refines_program(l, p, *m) ==> {
+                &&& res.is_some() ==> res->Some_0.start == k && access_at(&p, q, res->Some_0)
+                &&& forall|w: AccessSite| #[trigger]
+                    access_at(&p, q, w) && w.start == k ==> res == Some(w)
+            },
 {
-    assert(spec_line_values(lines@).len() == lines@.len());
-    assert(spec_line_values(kernel_lines(p)).len() == kernel_lines(p).len());
+    let lines = &m.lines;
+    proof {
+        assert forall|l: CoreLaunch, p: KernelProgram| #[trigger]
+            spec_ast_refines_program(l, p, *m) implies {
+            let original = kernel_lines(&p);
+            &&& lines@.len() == original.len()
+            &&& k + 2 < lines@.len() ==> {
+                &&& spec_line_value(lines@[k as int]) == spec_line_value(original[k as int])
+                &&& spec_line_value(lines@[k + 1]) == spec_line_value(original[k + 1])
+                &&& spec_line_value(lines@[k + 2]) == spec_line_value(original[k + 2])
+            }
+        } by {
+            let original = kernel_lines(&p);
+            assert(spec_line_values(lines@).len() == lines@.len());
+            assert(spec_line_values(original).len() == original.len());
+            if k + 2 < lines@.len() {
+                assert(spec_line_values(lines@)[k as int] == spec_line_values(original)[k as int]);
+                assert(spec_line_values(lines@)[k + 1] == spec_line_values(original)[k + 1]);
+                assert(spec_line_values(lines@)[k + 2] == spec_line_values(original)[k + 2]);
+            }
+        }
+    }
     if k >= lines.len() || lines.len() - k < 3 {
         return None;
-    }
-    proof {
-        let original = kernel_lines(p);
-        assert(spec_line_values(lines@)[k as int] == spec_line_values(original)[k as int]);
-        assert(spec_line_values(lines@)[k + 1] == spec_line_values(original)[k + 1]);
-        assert(spec_line_values(lines@)[k + 2] == spec_line_values(original)[k + 2]);
     }
     let tmp = match &lines[k] {
         FlatPtxLine::Inst { inst: KernelInst::CvtU64U32 { dst_rd, src_r } } if q.stride == 1
@@ -166,9 +180,8 @@ fn recognize(p: &KernelProgram, lines: &[FlatPtxLine], q: AccessQuery, k: usize)
             && addr_rd.id == dst.id => *val_f,
         _ => return None,
     };
-    if q.index.id >= p.reg_r_count || word.id >= p.reg_f_count || q.base.id >= p.reg_rd_count
-        || tmp.id >= p.reg_rd_count || dst.id >= p.reg_rd_count || tmp.id == q.base.id || dst.id
-        == q.base.id || dst.id == tmp.id {
+    if q.index.id >= m.reg_r || word.id >= m.reg_f || q.base.id >= m.reg_rd || tmp.id >= m.reg_rd
+        || dst.id >= m.reg_rd || tmp.id == q.base.id || dst.id == q.base.id || dst.id == tmp.id {
         return None;
     }
     Some(AccessSite { start: k, tmp, dst, word })
@@ -176,25 +189,24 @@ fn recognize(p: &KernelProgram, lines: &[FlatPtxLine], q: AccessQuery, k: usize)
 
 const MAX_HINTS: usize = 64;
 
-fn search(p: &KernelProgram, lines: &[FlatPtxLine], q: AccessQuery, hints: &[[u32; 6]]) -> (res:
-    Option<AccessSite>)
-    requires
-        spec_line_values(lines@) == spec_line_values(kernel_lines(p)),
+fn search(m: &VerifiedPtxModule, q: AccessQuery, hints: &[[u32; 6]]) -> (res: Option<AccessSite>)
     ensures
-        res.is_some() == (exists|w: AccessSite| access_at(p, q, w)),
-        res.is_some() ==> access_at(p, q, res->Some_0),
+        forall|l: CoreLaunch, p: KernelProgram| #[trigger]
+            spec_ast_refines_program(l, p, *m) ==> {
+                &&& res.is_some() == (exists|w: AccessSite| access_at(&p, q, w))
+                &&& res.is_some() ==> access_at(&p, q, res->Some_0)
+            },
 {
     if hints.len() <= MAX_HINTS {
         let mut i = 0;
         while i < hints.len()
             invariant
                 i <= hints.len() <= MAX_HINTS,
-                spec_line_values(lines@) == spec_line_values(kernel_lines(p)),
             decreases hints.len() - i,
         {
             let h = hints[i];
             if h[1] == q.base.id && h[2] == q.index.id && h[3] == q.stride {
-                if let Some(w) = recognize(p, lines, q, h[0] as usize) {
+                if let Some(w) = recognize(m, q, h[0] as usize) {
                     if h[4] == w.tmp.id && h[5] == w.dst.id {
                         return Some(w);
                     }
@@ -204,20 +216,27 @@ fn search(p: &KernelProgram, lines: &[FlatPtxLine], q: AccessQuery, hints: &[[u3
         }
     }
     let mut k = 0;
-    while k < lines.len()
+    while k < m.lines.len()
         invariant
-            k <= lines.len(),
-            spec_line_values(lines@) == spec_line_values(kernel_lines(p)),
-            forall|w: AccessSite| w.start < k ==> !(#[trigger] access_at(p, q, w)),
-        decreases lines.len() - k,
+            k <= m.lines.len(),
+            forall|l: CoreLaunch, p: KernelProgram, w: AccessSite| #[trigger]
+                spec_ast_refines_program(l, p, *m) && w.start < k ==> !(#[trigger] access_at(
+                    &p,
+                    q,
+                    w,
+                )),
+        decreases m.lines.len() - k,
     {
-        if let Some(w) = recognize(p, lines, q, k) {
+        if let Some(w) = recognize(m, q, k) {
             return Some(w);
         }
         k += 1;
     }
-    assert(spec_line_values(lines@).len() == lines@.len());
-    assert(spec_line_values(kernel_lines(p)).len() == kernel_lines(p).len());
+    assert forall|l: CoreLaunch, p: KernelProgram| #[trigger]
+        spec_ast_refines_program(l, p, *m) implies kernel_lines(&p).len() == k by {
+        assert(spec_line_values(m.lines@).len() == m.lines@.len());
+        assert(spec_line_values(kernel_lines(&p)).len() == kernel_lines(&p).len());
+    }
     None
 }
 
@@ -244,36 +263,50 @@ fn same_bytes(a: &[u8], b: &[u8]) -> (equal: bool)
     true
 }
 
-/// Only `Absent` and `Found` concern the supplied PTX. None is a kernel verdict.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum AccessMatch {
-    PtxMismatch,
-    Absent,
-    Found(AccessSite),
+/// The owned lowering used to encode the matched PTX, not a kernel verdict.
+pub struct BoundPtx {
+    module: VerifiedPtxModule,
 }
 
-/// Compare all supplied bytes with the canonical encoding before searching its lowering.
-/// Each optional candidate is `[start, base_rd, index_r, stride, tmp_rd, addr_rd]`.
-/// Skip batches exceeding 64 entries. Only a validated hit can bypass the complete scan.
-pub fn find_access(
-    l: &CoreLaunch,
-    p: &KernelProgram,
-    ptx: &[u8],
-    q: AccessQuery,
-    hints: &[[u32; 6]],
-) -> (res: Result<AccessMatch, EmitError>)
+impl BoundPtx {
+    /// Relate the same module to both the structured program and the complete bytes.
+    /// Different programs can share a lowering, for example after changing site IDs.
+    pub closed spec fn rep(&self, l: &CoreLaunch, p: &KernelProgram, ptx: Seq<u8>) -> bool {
+        &&& spec_ast_refines_program(*l, *p, self.module)
+        &&& ptx == spec_encode_ptx_module(*l, self.module)
+        &&& spec_labels_unique(kernel_lines(p))
+    }
+
+    /// Each optional candidate is `[start, base_rd, index_r, stride, tmp_rd, addr_rd]`.
+    /// Skip batches exceeding 64 entries. Only a validated hit can bypass the complete scan.
+    pub fn find_access(&self, q: AccessQuery, hints: &[[u32; 6]]) -> (res: Option<AccessSite>)
+        ensures
+            forall|l: &CoreLaunch, p: &KernelProgram, ptx: Seq<u8>| #[trigger]
+                self.rep(l, p, ptx) ==> {
+                    &&& res.is_some() == (exists|w: AccessSite| access_at(p, q, w))
+                    &&& res.is_some() ==> access_at(p, q, res->Some_0)
+                },
+    {
+        search(&self.module, q, hints)
+    }
+}
+
+/// Reject structural errors before comparing bytes. Only an exact match retains the lowering.
+pub fn bind_ptx(l: &CoreLaunch, p: &KernelProgram, ptx: &[u8]) -> (res: Result<
+    Option<BoundPtx>,
+    EmitError,
+>)
     ensures
         res.is_ok() == spec_program_emittable(*l, *p),
         res.is_ok() ==> ({
             let outcome = res->Ok_0;
             let bound = spec_ptx_refines_program(*l, *p, ptx@);
-            let occurs = exists|w: AccessSite| access_at(p, q, w);
-            &&& (outcome != AccessMatch::PtxMismatch) == bound
+            &&& outcome.is_some() == bound
             &&& forall|ast: VerifiedPtxModule|
                 spec_ast_refines_program(*l, *p, ast) ==> bound == (ptx@
                     == #[trigger] spec_encode_ptx_module(*l, ast))
-            &&& (outcome is Found) == (bound && occurs)
-            &&& (outcome is Found) ==> access_at(p, q, outcome->Found_0)
+            &&& outcome.is_some() ==> outcome->Some_0.rep(l, p, ptx@)
+            &&& outcome.is_some() ==> spec_labels_unique(kernel_lines(p))
         }),
 {
     let (module, canonical) = lower_and_encode_ptx(l, p)?;
@@ -285,12 +318,26 @@ pub fn find_access(
         }
     }
     if !same_bytes(ptx, &canonical) {
-        return Ok(AccessMatch::PtxMismatch);
+        return Ok(None);
     }
-    match search(p, &module.lines, q, hints) {
-        Some(w) => Ok(AccessMatch::Found(w)),
-        None => Ok(AccessMatch::Absent),
+    proof {
+        // The implicit return adds no label to the structured lowering.
+        lemma_lower_body_labels_unique_and_scoped(p.body@, 1);
+        let body = spec_lower_body(p.body@, 1);
+        let lines = kernel_lines(p);
+        assert forall|i: int, j: int| 0 <= i < j < lines.len() implies match (#[trigger]
+            lines[i],
+            #[trigger] lines[j],
+        ) {
+            (FlatPtxLine::Label { id: a }, FlatPtxLine::Label { id: b }) => a != b,
+            _ => true,
+        } by {
+            if j < body.len() {
+                assert(lines[i] == body[i] && lines[j] == body[j]);
+            }
+        }
     }
+    Ok(Some(BoundPtx { module }))
 }
 
 } // verus!
@@ -298,7 +345,6 @@ pub fn find_access(
 mod tests {
     use super::*;
     use verikernel_spec_model::{CoreParamDecl, CoreParamKind, DimExpr, TargetArch};
-    use AccessMatch::*;
     use KernelInst::*;
 
     const LOAD: AccessQuery = AccessQuery {
@@ -414,20 +460,13 @@ mod tests {
         }
     }
 
-    fn on_canonical_ptx(
-        l: &CoreLaunch,
-        p: &KernelProgram,
-        q: AccessQuery,
-        hints: &[[u32; 6]],
-    ) -> AccessMatch {
+    fn bind_canonical(l: &CoreLaunch, p: &KernelProgram) -> BoundPtx {
         let ptx = encode_ptx(l, p).unwrap();
-        find_access(l, p, &ptx, q, hints).unwrap()
+        bind_ptx(l, p, &ptx).unwrap().unwrap()
     }
 
     #[test]
     fn indexed_copy_load_and_store() {
-        let l = launch();
-        let p = indexed_copy();
         let store = AccessQuery {
             base: rd(1),
             store: true,
@@ -440,10 +479,34 @@ mod tests {
             ..FIRST
         };
         let hints = [HINT, [6, 1, 0, 4, 4, 5]];
-        for h in [&[][..], &hints, &hints[..1]] {
-            assert_eq!(on_canonical_ptx(&l, &p, LOAD, h), Found(FIRST));
-            assert_eq!(on_canonical_ptx(&l, &p, store, h), Found(second));
+        for target_arch in [TargetArch::Sm90a, TargetArch::Sm120a] {
+            let l = CoreLaunch {
+                target_arch,
+                ..launch()
+            };
+            let mut p = indexed_copy();
+            let bytes = encode_ptx(&l, &p).unwrap();
+            let bound = bind_ptx(&l, &p, &bytes).unwrap().unwrap();
+            // The out-of-bounds control has the same triples but needs its own binding.
+            p.body[2] = inst(MovU32 {
+                dst_r: LOAD.index,
+                src_u32: U32Operand::Imm { val: 1 },
+            });
+            assert!(bind_ptx(&l, &p, &bytes).unwrap().is_none());
+            let control = bind_canonical(&l, &p);
+            for module in [&bound, &control] {
+                for h in [&[][..], &hints, &hints[..1]] {
+                    assert_eq!(module.find_access(LOAD, h), Some(FIRST));
+                    assert_eq!(module.find_access(store, h), Some(second));
+                }
+            }
         }
+    }
+
+    #[test]
+    fn candidates_cannot_override_the_access_query() {
+        let bound = bind_canonical(&launch(), &indexed_copy());
+        let hints = [HINT, [6, 1, 0, 4, 4, 5]];
         for q in [
             AccessQuery {
                 store: true,
@@ -459,7 +522,7 @@ mod tests {
             },
             AccessQuery { stride: 8, ..LOAD },
         ] {
-            assert_eq!(on_canonical_ptx(&l, &p, q, &hints), Absent);
+            assert_eq!(bound.find_access(q, &hints), None);
         }
     }
 
@@ -476,30 +539,29 @@ mod tests {
         };
         p.reg_f_count = 2;
         p.body.extend(load(4, 5, 1));
-        assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[]), Found(FIRST));
-        assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[HINT, later]), Found(FIRST));
-        assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[later, HINT]), Found(site));
+        let bound = bind_canonical(&l, &p);
+        assert_eq!(bound.find_access(LOAD, &[]), Some(FIRST));
+        assert_eq!(bound.find_access(LOAD, &[HINT, later]), Some(FIRST));
+        assert_eq!(bound.find_access(LOAD, &[later, HINT]), Some(site));
         let huge = [u32::MAX, 0, 0, 4, 4, 5];
-        assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[huge, later]), Found(site));
+        assert_eq!(bound.find_access(LOAD, &[huge, later]), Some(site));
         for i in 0..6 {
             let mut stale = later;
             stale[i] = u32::MAX;
-            assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[stale]), Found(FIRST));
+            assert_eq!(bound.find_access(LOAD, &[stale]), Some(FIRST));
         }
+        assert_eq!(bound.find_access(LOAD, &[later; MAX_HINTS]), Some(site));
         assert_eq!(
-            on_canonical_ptx(&l, &p, LOAD, &[later; MAX_HINTS]),
-            Found(site)
-        );
-        assert_eq!(
-            on_canonical_ptx(&l, &p, LOAD, &[later; MAX_HINTS + 1]),
-            Found(FIRST)
+            bound.find_access(LOAD, &[later; MAX_HINTS + 1]),
+            Some(FIRST)
         );
         p.body[3] = mul(2, U32Operand::Imm { val: 8 });
-        assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[HINT, huge]), Found(site));
-        assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[]), Found(site));
+        let bound = bind_canonical(&l, &p);
+        assert_eq!(bound.find_access(LOAD, &[HINT, huge]), Some(site));
+        assert_eq!(bound.find_access(LOAD, &[]), Some(site));
         assert_eq!(
-            on_canonical_ptx(&l, &indexed_copy(), LOAD, &[later]),
-            Found(FIRST)
+            bind_canonical(&l, &indexed_copy()).find_access(LOAD, &[later]),
+            Some(FIRST)
         );
     }
 
@@ -509,15 +571,16 @@ mod tests {
         let mut p = indexed_copy();
         let unit = AccessQuery { stride: 1, ..LOAD };
         p.body[3] = mul(2, U32Operand::Imm { val: 1 });
-        assert_eq!(on_canonical_ptx(&l, &p, unit, &[]), Absent);
+        assert_eq!(bind_canonical(&l, &p).find_access(unit, &[]), None);
         p.body[3] = inst(CvtU64U32 {
             dst_rd: rd(2),
             src_r: LOAD.index,
         });
-        assert_eq!(on_canonical_ptx(&l, &p, unit, &[HINT]), Found(FIRST));
-        assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[HINT]), Absent);
+        let bound = bind_canonical(&l, &p);
+        assert_eq!(bound.find_access(unit, &[HINT]), Some(FIRST));
+        assert_eq!(bound.find_access(LOAD, &[HINT]), None);
         p.body[3] = mul(2, U32Operand::Reg { reg: LOAD.index });
-        assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[HINT]), Absent);
+        assert_eq!(bind_canonical(&l, &p).find_access(LOAD, &[HINT]), None);
     }
 
     #[test]
@@ -533,23 +596,23 @@ mod tests {
         ] {
             let mut p = indexed_copy();
             p.body.splice(3..6, load(tmp, dst, word));
-            assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[HINT]), Absent);
+            assert_eq!(bind_canonical(&l, &p).find_access(LOAD, &[HINT]), None);
         }
         for broken in [add(3, 0, 4), add(3, 1, 2), add(4, 0, 2)] {
             let mut p = indexed_copy();
             p.body[4] = broken;
-            assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[HINT]), Absent);
+            assert_eq!(bind_canonical(&l, &p).find_access(LOAD, &[HINT]), None);
         }
         let mut p = indexed_copy();
         p.reg_r_count = 0;
-        assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[HINT]), Absent);
+        assert_eq!(bind_canonical(&l, &p).find_access(LOAD, &[HINT]), None);
         let mut p = indexed_copy();
         p.body[4] = add(3, 6, 2);
         let undeclared = AccessQuery {
             base: rd(6),
             ..LOAD
         };
-        assert_eq!(on_canonical_ptx(&l, &p, undeclared, &[]), Absent);
+        assert_eq!(bind_canonical(&l, &p).find_access(undeclared, &[]), None);
     }
 
     #[test]
@@ -557,11 +620,11 @@ mod tests {
         let l = launch();
         let mut p = indexed_copy();
         p.body.insert(5, add(3, 1, 4));
-        assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[HINT]), Absent);
+        assert_eq!(bind_canonical(&l, &p).find_access(LOAD, &[HINT]), None);
         for end in 0..6 {
             let mut p = indexed_copy();
             p.body.truncate(end);
-            assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[HINT]), Absent);
+            assert_eq!(bind_canonical(&l, &p).find_access(LOAD, &[HINT]), None);
         }
         for range in [3..5, 4..6, 3..6] {
             let mut p = indexed_copy();
@@ -579,11 +642,11 @@ mod tests {
                 },
             );
             let expected = if complete {
-                Found(AccessSite { start: 4, ..FIRST })
+                Some(AccessSite { start: 4, ..FIRST })
             } else {
-                Absent
+                None
             };
-            assert_eq!(on_canonical_ptx(&l, &p, LOAD, &[HINT]), expected);
+            assert_eq!(bind_canonical(&l, &p).find_access(LOAD, &[HINT]), expected);
         }
     }
 
@@ -592,19 +655,21 @@ mod tests {
         let l = launch();
         let p = indexed_copy();
         let mut ptx = encode_ptx(&l, &p).unwrap();
+        let bound = bind_ptx(&l, &p, &ptx).unwrap().unwrap();
+        // Includes all declarations, the unrelated store, ret and final newline.
+        for i in 0..ptx.len() {
+            ptx[i] ^= 1;
+            assert!(
+                bind_ptx(&l, &p, &ptx).unwrap().is_none(),
+                "mutation at byte {i}"
+            );
+            ptx[i] ^= 1;
+        }
+        assert!(bind_ptx(&l, &p, &ptx[..ptx.len() - 1]).unwrap().is_none());
+        ptx.push(b'\n');
+        assert!(bind_ptx(&l, &p, &ptx).unwrap().is_none());
         for h in [&[][..], &[HINT][..], &[HINT; MAX_HINTS + 1][..]] {
-            let check = |bytes: &[u8]| find_access(&l, &p, bytes, LOAD, h).unwrap();
-            assert_eq!(check(&ptx), Found(FIRST));
-            // Includes all declarations, the unrelated store, ret and final newline.
-            for i in 0..ptx.len() {
-                ptx[i] ^= 1;
-                assert_eq!(check(&ptx), PtxMismatch, "mutation at byte {i}");
-                ptx[i] ^= 1;
-            }
-            assert_eq!(check(&ptx[..ptx.len() - 1]), PtxMismatch);
-            ptx.push(b'\n');
-            assert_eq!(check(&ptx), PtxMismatch);
-            ptx.pop();
+            assert_eq!(bound.find_access(LOAD, h), Some(FIRST));
         }
     }
 
@@ -613,8 +678,10 @@ mod tests {
         let l = launch();
         let mut p = indexed_copy();
         let old = encode_ptx(&l, &p).unwrap();
+        let original = bind_ptx(&l, &p, &old).unwrap().unwrap();
         p.body[3] = mul(2, U32Operand::Imm { val: 8 });
-        let new = encode_ptx(&l, &p).unwrap();
+        assert!(bind_ptx(&l, &p, &old).unwrap().is_none());
+        let revised = bind_canonical(&l, &p);
         let forged = [6, 0, 0, 4, 4, 5];
         for h in [
             &[][..],
@@ -622,10 +689,11 @@ mod tests {
             &[forged, HINT],
             &[HINT; MAX_HINTS + 1],
         ] {
-            assert_eq!(find_access(&l, &p, &old, LOAD, h), Ok(PtxMismatch));
-            assert_eq!(find_access(&l, &p, &new, LOAD, h), Ok(Absent));
             let updated = AccessQuery { stride: 8, ..LOAD };
-            assert_eq!(find_access(&l, &p, &new, updated, h), Ok(Found(FIRST)));
+            assert_eq!(original.find_access(LOAD, h), Some(FIRST));
+            assert_eq!(original.find_access(updated, h), None);
+            assert_eq!(revised.find_access(LOAD, h), None);
+            assert_eq!(revised.find_access(updated, h), Some(FIRST));
         }
     }
 
@@ -636,11 +704,9 @@ mod tests {
             dst_rd: rd(0),
             param_id: 2,
         }));
-        for h in [&[][..], &[HINT][..], &[HINT; MAX_HINTS + 1][..]] {
-            assert_eq!(
-                find_access(&launch(), &p, b"", LOAD, h),
-                Err(EmitError::UnknownParamId)
-            );
-        }
+        assert!(matches!(
+            bind_ptx(&launch(), &p, b""),
+            Err(EmitError::UnknownParamId)
+        ));
     }
 }

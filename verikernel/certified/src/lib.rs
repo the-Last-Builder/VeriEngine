@@ -43,4 +43,5 @@ pub mod spans;
 pub mod swizzle;
 pub mod sym_int;
 
+pub use access::{bind_ptx, BoundPtx};
 pub use emit::{encode_ptx, lower_ptx, EmitError};
