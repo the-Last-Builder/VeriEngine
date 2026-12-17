@@ -20,6 +20,7 @@ use verikernel_spec_model::CoreParamDecl;
 use vstd::prelude::*;
 
 mod controls;
+pub mod views;
 
 verus! {
 
@@ -177,6 +178,23 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
     }
 }
 
+/// Transfer at the physical fetch. Only a `Next` step may advance either fold.
+pub open spec fn ideal_step(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    v: IdealValues,
+) -> Option<IdealValues> {
+    if pre.pc >= lines.len() || !spec_is_next(lines, ctx, pre) {
+        None
+    } else {
+        match lines[pre.pc as int] {
+            FlatPtxLine::Inst { inst } => ideal_transfer(inst, pre, v),
+            _ => Some(v),
+        }
+    }
+}
+
 /// Fold only successful steps. A fault, early return or undefined arithmetic operand
 /// makes the prefix undefined, even if a later instruction would overwrite the value.
 pub open spec fn ideal_after(
@@ -197,14 +215,7 @@ pub open spec fn ideal_after(
         let pre = spec_trace_state_after(lines, ctx, init, k);
         match ideal_after(lines, ctx, init, k) {
             None => None,
-            Some(v) => if pre.pc >= lines.len() || !spec_is_next(lines, ctx, pre) {
-                None
-            } else {
-                match lines[pre.pc as int] {
-                    FlatPtxLine::Inst { inst } => ideal_transfer(inst, pre, v),
-                    _ => Some(v),
-                }
-            },
+            Some(v) => ideal_step(lines, ctx, pre, v),
         }
     }
 }
