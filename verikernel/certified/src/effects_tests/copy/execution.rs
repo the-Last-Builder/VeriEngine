@@ -9,7 +9,6 @@ use verikernel_ptx_semantics::operational::*;
 use verikernel_ptx_semantics::satisfaction::*;
 use verikernel_spec_model::opspec::expr::{access_at, readable_buffer};
 use verikernel_spec_model::opspec::semantics::*;
-use verikernel_spec_model::opspec::tensor::Shape;
 use verikernel_spec_model::opspec::{Access, OpSpec, Storage};
 use verikernel_spec_model::CoreLaunch;
 use vstd::prelude::*;
@@ -265,55 +264,10 @@ pub(super) proof fn lemma_copy_trace(
     lemma_u32_store_readback(mem, dst, word);
 
     assert(l.params@[1].param_id == 1);
-    lemma_copy_accesses(s, inp, ctx, mem);
-}
-
-proof fn lemma_copy_accesses(s: &OpSpec, inp: &InputState, ctx: ThreadContext, mem: Map<int, int>)
-    requires
-        effects_well_formed(s),
-        s.domain.buffers@.len() == 2,
-        s.domain.buffers@[1].shape@.len() == 1,
-        access_at(s, 0) == Some(Access::In),
-        access_at(s, 1) == Some(Access::Out),
-        buffer_shape(s, inp, 0) == seq![1int],
-        buffer_shape(s, inp, 1) == seq![1int],
-    ensures
-        f32_accesses_allowed(s, inp, ctx, copy_events(ctx, mem)),
-        f32_store_coverage(s, inp, ctx, copy_events(ctx, mem)),
-{
-    hide(buffer_shape);
-    hide(spec_load_u32_le);
-    let events = copy_events(ctx, mem);
-    let pos = seq![0int];
     assert(!s.effects.null_slot_protected@[1]);
-    assert forall|i: int| #![trigger events[i]] 0 <= i < events.len() implies exists|
-        b: u32,
-        q: Shape,
-    |
-        f32_permitted_at(s, inp, ctx, events[i], b, q) by {
-        if i == 0 {
-            assert(f32_permitted_at(s, inp, ctx, events[i], 0, pos));
-        } else {
-            assert(i == 1);
-            assert(f32_permitted_at(s, inp, ctx, events[i], 1, pos));
-        }
-    }
-    assert forall|b: u32, q: Shape| #[trigger]
-        f32_cell(s, inp, b, q) && !protected_location(s, b as int, q) implies exists|i: int|
-        0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == f32_address(
-            ctx,
-            b,
-            q,
-        ) by {
-        assert(b == 1);
-        assert(q[0] == 0);
-        assert(events[1].is_write && events[1].addr == f32_address(ctx, b, q));
-    }
-    assert forall|i: int, j: int|
-        0 <= i < j < events.len() && #[trigger] events[i].is_write
-            && #[trigger] events[j].is_write implies events[i].addr != events[j].addr by {
-        assert(i == 0);
-    }
+    let init = spec_initial_state_for_program(p, mem);
+    let events = spec_collect_trace_events(kernel_lines(p), ctx, init, 4);
+    super::super::lemma_singleton_accesses(s, inp, ctx, events);
 }
 
 } // verus!

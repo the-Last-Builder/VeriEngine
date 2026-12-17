@@ -11,7 +11,6 @@ use verikernel_ptx_semantics::operational::*;
 use verikernel_ptx_semantics::satisfaction::*;
 use verikernel_spec_model::opspec::expr::*;
 use verikernel_spec_model::opspec::semantics::*;
-use verikernel_spec_model::opspec::tensor::*;
 use verikernel_spec_model::opspec::{OpSpec, Storage};
 use verikernel_spec_model::CoreLaunch;
 use vstd::prelude::*;
@@ -306,54 +305,6 @@ proof fn lemma_fma_steps(
     y
 }
 
-proof fn lemma_accesses(
-    s: &OpSpec,
-    tight: bool,
-    inp: &InputState,
-    ctx: ThreadContext,
-    events: Seq<MemoryEvent>,
-)
-    requires
-        fma_spec(s, tight),
-        events.len() == 2,
-        !events[0].is_write && events[0].addr == ctx.params_u64[0] && events[0].width == 4,
-        events[1].is_write && events[1].addr == ctx.params_u64[1] && events[1].width == 4,
-    ensures
-        f32_accesses_allowed(s, inp, ctx, events),
-        f32_store_coverage(s, inp, ctx, events),
-{
-    hide(buffer_shape);
-    lemma_fma_shape(s, tight, inp);
-    let pos = seq![0int];
-    assert forall|i: int| #![trigger events[i]] 0 <= i < events.len() implies exists|
-        b: u32,
-        q: Shape,
-    |
-        f32_permitted_at(s, inp, ctx, events[i], b, q) by {
-        if i == 0 {
-            assert(f32_permitted_at(s, inp, ctx, events[i], 0, pos));
-        } else {
-            assert(f32_permitted_at(s, inp, ctx, events[i], 1, pos));
-        }
-    }
-    assert forall|b: u32, q: Shape| #[trigger]
-        f32_cell(s, inp, b, q) && !protected_location(s, b as int, q) implies exists|i: int|
-        0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == f32_address(
-            ctx,
-            b,
-            q,
-        ) by {
-        assert(b == 1);
-        assert(q[0] == 0);
-        assert(events[1].is_write && events[1].addr == f32_address(ctx, b, q));
-    }
-    assert forall|i: int, j: int|
-        0 <= i < j < events.len() && #[trigger] events[i].is_write
-            && #[trigger] events[j].is_write implies events[i].addr != events[j].addr by {
-        assert(i == 0);
-    }
-}
-
 /// Follow the fetched instructions, not a second computation with injected operands.
 pub(super) proof fn lemma_fma_trace(
     s: &OpSpec,
@@ -393,6 +344,8 @@ pub(super) proof fn lemma_fma_trace(
     hide(spec_step);
     hide(spec_trace_state_after);
     hide(spec_collect_trace_events);
+    hide(f32_accesses_allowed);
+    hide(f32_store_coverage);
     hide(spec_store_u32_le);
     hide(spec_load_u32_le);
     hide(fma_rn_f32);
@@ -415,7 +368,8 @@ pub(super) proof fn lemma_fma_trace(
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
     let end = spec_trace_state_after(lines, ctx, init, 7);
-    lemma_accesses(s, tight, inp, ctx, spec_collect_trace_events(lines, ctx, init, 7));
+    let events = spec_collect_trace_events(lines, ctx, init, 7);
+    super::super::lemma_singleton_accesses(s, inp, ctx, events);
     assert(0 <= y < 4294967296) by {
         reveal(vstd::arithmetic::power::pow);
         assert(vstd::arithmetic::power2::pow2(32) == 4294967296) by (compute);
