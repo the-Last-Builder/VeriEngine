@@ -1,0 +1,2966 @@
+//! Concrete single-thread operational semantics for the canonical flat PTX module.
+//!
+//! This module defines a pure, total step relation over `FlatPtxLine` and an explicit
+//! per-thread `ThreadState`. Operands are always taken from the instruction itself; no
+//! proposed trace, witness, or hint supplies values. Unsupported instructions fault with
+//! `StepFault::UnsupportedInstruction`, never with a silent no-op.
+//!
+//! # Supported subset
+//!
+//! Control flow: `Label`, `Branch`, `BranchIf` (`@p bra` when `!negated`, `@!p bra` when
+//! `negated`), and `Ret`. Successful non-branch lines advance the program counter by one;
+//! branches resolve their target from the actual `lines` sequence; executing `Ret` yields
+//! `Terminated`; fetching outside `[0, lines.len())` and a missing branch target fault.
+//!
+//! Register and predicate instructions: `LoadParamU32`, `LoadParamU64`, `ReadSpecial`,
+//! `MovU32`, `MovF32`, `AddU32`, `SubU32`, `MulLoU32`, `MadLoU32`, `MinU32`, `ShlB32`,
+//! `ShrU32`, `AndB32`, `XorB32`, `SelpU32`, `SelpF32`, `CvtU64U32`, `AddU64`, `AddU64Imm`,
+//! `MulWideU32`, and `SetpU32`. Arithmetic is exact modular wrapping on declared widths;
+//! bitwise operations are defined arithmetically over the 32 bits and are fully interpreted
+//! by the default SMT logic. `ShlB32` and `ShrU32` return zero for shifts of 32 or more.
+//! Reading an uninitialized register or predicate faults. Reading an out-of-range register
+//! operand faults.
+//!
+//! Memory instructions: `LdGlobalF32` reads four little-endian bytes from an aligned 64-bit
+//! address into raw F32 bits; `StGlobalF32` stores four little-endian bytes. Every loaded
+//! byte must already be present in the partial byte map; otherwise the first missing byte
+//! address is reported. Stores insert the four bytes, thereby initializing them. Every
+//! instruction in `KernelInst` outside this explicit subset faults with
+//! `UnsupportedInstruction`; `spec_supported_inst` names the exact coverage boundary.
+//!
+//! # Fault precedence and state preservation
+//!
+//! All faults return the input state unchanged: no partial register, predicate, memory, or
+//! program-counter update is committed. Destination register bounds are checked before
+//! source evaluation for instructions with a destination. Source operands are read in
+//! instruction field order, left to right. `BranchIf` resolves its target label before
+//! reading its predicate, so a missing label faults even when the predicate would skip the
+//! branch. `LdGlobalF32` checks address register validity, address range and 4-byte
+//! alignment, then byte initialization. `StGlobalF32` checks the address register, address
+//! range and alignment, then the value register.
+//!
+//! # Bridge for the whole-machine owner
+//!
+//! This layer intentionally does not define the final kernel contract, multi-thread
+//! interleavings, barriers, data-race freedom, authorization/buffer bounds, or operator
+//! satisfaction. To connect a canonical module:
+//!
+//! 1. Use `spec_initial_state_for_program` for each thread (all virtual registers and
+//!    predicates begin uninitialized; only `mem` carries initialized bytes) and
+//!    `ThreadContext` for that thread's coordinates and parameter bindings.
+//!    `lemma_initial_state_well_formed` establishes `spec_state_well_formed` and
+//!    `spec_state_reg_counts_match` from `spec_mem_well_formed`.
+//! 2. Use `spec_step`, `spec_step_is_next`, `spec_trace_ends`, and the soundness lemmas
+//!    `lemma_step_result_well_formed`, `lemma_exec_inst_result_well_formed`,
+//!    `lemma_step_next_state_unique`, and `lemma_trace_ends_deterministic`.
+//!    `spec_ast_refines_program` gives `spec_branches_well_scoped` (imported from
+//!    `machine`), so branch targets in a canonical module resolve; `lemma_find_label_sound`,
+//!    `lemma_find_label_from_complete`, and `lemma_branch_target_resolves` connect the two
+//!    layers without adding assumptions. `lemma_first_uninit_byte_none_iff_initialized`
+//!    states the exact load-initialization condition, and `spec_bytes_initialized` names
+//!    the byte set that a load requires before its values enter the trace.
+//! 3. Treat `StepFault::UnsupportedInstruction` as an uncovered semantics boundary
+//!    (`lemma_unsupported_inst_faults` proves that every instruction outside the subset
+//!    faults this way, and `spec_supported_inst` is the exact coverage predicate). Never
+//!    interpret unsupported instructions as no-ops or as PASS.
+//! 4. Compose per-thread results only after adding the required inter-thread memory,
+//!    synchronization, and specification obligations at a higher layer. This layer does
+//!    not assert final-kernel correctness or authorize `PASS`.
+use crate::ir::*;
+#[cfg(verus_only)]
+use crate::machine::spec_branches_well_scoped;
+use verikernel_spec_model::CmpOp;
+use vstd::prelude::*;
+
+verus! {
+
+// ============================================================================
+// 1. Faults, Context, Thread State & Step Outcomes
+// ============================================================================
+/// Typed register bank used in operand faults.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum RegisterBank {
+    Pred,
+    H16,
+    R32,
+    R64,
+    F32,
+}
+
+/// Explicit fault of one concrete single-thread step.
+pub ghost enum StepFault {
+    PcOutOfBounds,
+    MissingLabel { target_label: u32 },
+    OperandOutOfRange { bank: RegisterBank, id: u32 },
+    UninitializedRegister { bank: RegisterBank, id: u32 },
+    UnboundParam { param_id: u32 },
+    UnsupportedInstruction,
+    MisalignedAccess { addr: int, align_bytes: int },
+    AddressOutOfRange { addr: int, width_bytes: int },
+    UninitializedRead { addr: int },
+}
+
+/// Hardware-coordinate special-register values of one thread.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct ThreadCoords {
+    pub tid_x: u32,
+    pub tid_y: u32,
+    pub tid_z: u32,
+    pub lane_id: u32,
+    pub cta_x: u32,
+    pub cta_y: u32,
+    pub cta_z: u32,
+    pub ncta_x: u32,
+    pub ncta_y: u32,
+    pub ncta_z: u32,
+}
+
+/// Immutable per-thread environment: special-register coordinates and parameter bindings.
+pub ghost struct ThreadContext {
+    pub coords: ThreadCoords,
+    pub params_u32: Map<u32, u32>,
+    pub params_u64: Map<u32, u64>,
+}
+
+/// Mutable concrete per-thread state. Register values are mathematical integers constrained
+/// to their declared widths by `spec_state_well_formed`; `None` means uninitialized.
+/// `mem` maps each initialized byte address to its byte value in `[0, 256)`.
+pub ghost struct ThreadState {
+    pub pc: nat,
+    pub p: Seq<Option<bool>>,
+    pub h: Seq<Option<int>>,
+    pub r: Seq<Option<int>>,
+    pub rd: Seq<Option<int>>,
+    pub f: Seq<Option<int>>,
+    pub mem: Map<int, int>,
+}
+
+/// Outcome of one step of the single-thread operational semantics.
+pub ghost enum StepOutcome {
+    Next(ThreadState),
+    Terminated(ThreadState),
+    Faulted(ThreadState, StepFault),
+}
+
+pub open spec fn spec_fault_eq(a: StepFault, b: StepFault) -> bool {
+    match (a, b) {
+        (StepFault::PcOutOfBounds, StepFault::PcOutOfBounds) => true,
+        (
+            StepFault::MissingLabel { target_label: la },
+            StepFault::MissingLabel { target_label: lb },
+        ) => la == lb,
+        (
+            StepFault::OperandOutOfRange { bank: ba, id: ia },
+            StepFault::OperandOutOfRange { bank: bb, id: ib },
+        ) => ba == bb && ia == ib,
+        (
+            StepFault::UninitializedRegister { bank: ba, id: ia },
+            StepFault::UninitializedRegister { bank: bb, id: ib },
+        ) => ba == bb && ia == ib,
+        (StepFault::UnboundParam { param_id: pa }, StepFault::UnboundParam { param_id: pb }) => pa
+            == pb,
+        (StepFault::UnsupportedInstruction, StepFault::UnsupportedInstruction) => true,
+        (
+            StepFault::MisalignedAccess { addr: aa, align_bytes: la },
+            StepFault::MisalignedAccess { addr: ab, align_bytes: lb },
+        ) => aa == ab && la == lb,
+        (
+            StepFault::AddressOutOfRange { addr: aa, width_bytes: wa },
+            StepFault::AddressOutOfRange { addr: ab, width_bytes: wb },
+        ) => aa == ab && wa == wb,
+        (StepFault::UninitializedRead { addr: aa }, StepFault::UninitializedRead { addr: ab }) => aa
+            == ab,
+        _ => false,
+    }
+}
+
+pub open spec fn spec_state_eq(a: ThreadState, b: ThreadState) -> bool {
+    &&& a.pc == b.pc
+    &&& a.p =~= b.p
+    &&& a.h =~= b.h
+    &&& a.r =~= b.r
+    &&& a.rd =~= b.rd
+    &&& a.f =~= b.f
+    &&& a.mem =~= b.mem
+}
+
+pub open spec fn spec_outcome_eq(a: StepOutcome, b: StepOutcome) -> bool {
+    match (a, b) {
+        (StepOutcome::Next(x), StepOutcome::Next(y)) => spec_state_eq(x, y),
+        (StepOutcome::Terminated(x), StepOutcome::Terminated(y)) => spec_state_eq(x, y),
+        (StepOutcome::Faulted(x, fx), StepOutcome::Faulted(y, fy)) => spec_state_eq(x, y)
+            && spec_fault_eq(fx, fy),
+        _ => false,
+    }
+}
+
+// ============================================================================
+// 2. Concrete Arithmetic & Bitwise Semantics
+// ============================================================================
+pub open spec fn spec_wrap32(x: int) -> int {
+    x % 4294967296
+}
+
+pub open spec fn spec_wrap64(x: int) -> int {
+    x % 18446744073709551616
+}
+
+/// Low `bits` bits of the bitwise conjunction of two nonnegative integers, built from
+/// exact quotient/remainder by two so the default SMT logic interprets every bit.
+pub open spec fn spec_and_low(a: int, b: int, bits: nat) -> int
+    decreases bits,
+{
+    if bits == 0 {
+        0
+    } else {
+        let lo: int = if a % 2 == 1 && b % 2 == 1 {
+            1
+        } else {
+            0
+        };
+        lo + 2 * spec_and_low(a / 2, b / 2, (bits - 1) as nat)
+    }
+}
+
+pub open spec fn spec_xor_low(a: int, b: int, bits: nat) -> int
+    decreases bits,
+{
+    if bits == 0 {
+        0
+    } else {
+        let lo: int = if (a % 2) != (b % 2) {
+            1
+        } else {
+            0
+        };
+        lo + 2 * spec_xor_low(a / 2, b / 2, (bits - 1) as nat)
+    }
+}
+
+pub open spec fn spec_and_b32(a: int, mask: u32) -> int {
+    spec_and_low(a, mask as int, 32) % 4294967296
+}
+
+pub open spec fn spec_xor_b32(a: int, b: int) -> int {
+    spec_xor_low(a, b, 32) % 4294967296
+}
+
+pub open spec fn spec_shl_iter(a: int, steps: nat) -> int
+    decreases steps,
+{
+    if steps == 0 {
+        a
+    } else {
+        spec_shl_iter((a * 2) % 4294967296, (steps - 1) as nat)
+    }
+}
+
+pub open spec fn spec_shl_b32(a: int, shift: u32) -> int {
+    if shift >= 32 {
+        0
+    } else {
+        spec_shl_iter(a, shift as nat) % 4294967296
+    }
+}
+
+pub open spec fn spec_shr_iter(a: int, steps: nat) -> int
+    decreases steps,
+{
+    if steps == 0 {
+        a
+    } else {
+        spec_shr_iter(a / 2, (steps - 1) as nat)
+    }
+}
+
+pub open spec fn spec_shr_u32(a: int, shift: u32) -> int {
+    if shift >= 32 {
+        0
+    } else {
+        spec_shr_iter(a, shift as nat) % 4294967296
+    }
+}
+
+pub open spec fn spec_cmp(op: CmpOp, a: int, b: int) -> bool {
+    match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+    }
+}
+
+// ============================================================================
+// 3. Byte-Addressed Global Memory
+// ============================================================================
+/// First byte address in `[addr, addr + width)` missing from the partial byte map.
+pub open spec fn spec_first_uninit_byte(mem: Map<int, int>, addr: int, width: nat) -> Option<int>
+    decreases width,
+{
+    if width == 0 {
+        None
+    } else if !mem.dom().contains(addr) {
+        Some(addr)
+    } else {
+        spec_first_uninit_byte(mem, addr + 1, (width - 1) as nat)
+    }
+}
+
+/// Every byte in `[addr, addr + width)` is present in the partial byte map.
+pub open spec fn spec_bytes_initialized(mem: Map<int, int>, addr: int, width: nat) -> bool
+    decreases width,
+{
+    if width == 0 {
+        true
+    } else {
+        mem.dom().contains(addr) && spec_bytes_initialized(mem, addr + 1, (width - 1) as nat)
+    }
+}
+
+/// Little-endian 32-bit read from initialized bytes at `addr`.
+pub open spec fn spec_load_u32_le(mem: Map<int, int>, addr: int) -> int {
+    (mem[addr] % 256 + (mem[addr + 1] % 256) * 256 + (mem[addr + 2] % 256) * 65536 + (mem[addr + 3]
+        % 256) * 16777216) % 4294967296
+}
+
+/// Little-endian 32-bit store: each byte insertion initializes that byte address.
+pub open spec fn spec_store_u32_le(mem: Map<int, int>, addr: int, word: int) -> Map<int, int> {
+    let m0 = mem.insert(addr, word % 256);
+    let m1 = m0.insert(addr + 1, (word / 256) % 256);
+    let m2 = m1.insert(addr + 2, (word / 65536) % 256);
+    m2.insert(addr + 3, (word / 16777216) % 256)
+}
+
+pub open spec fn spec_mem_well_formed(mem: Map<int, int>) -> bool {
+    forall|k: int| #[trigger]
+        mem.dom().contains(k) ==> 0 <= k && k < 18446744073709551616 && 0 <= mem[k] && mem[k] < 256
+}
+
+// ============================================================================
+// 4. Initialization & State Invariants
+// ============================================================================
+pub open spec fn spec_uninit_ints(n: u32) -> Seq<Option<int>> {
+    Seq::new(n as nat, |_i: int| Option::<int>::None)
+}
+
+pub open spec fn spec_uninit_preds(n: u32) -> Seq<Option<bool>> {
+    Seq::new(n as nat, |_i: int| Option::<bool>::None)
+}
+
+pub open spec fn spec_initial_state_for_counts(
+    reg_p_count: u32,
+    reg_h_count: u32,
+    reg_r_count: u32,
+    reg_rd_count: u32,
+    reg_f_count: u32,
+    mem: Map<int, int>,
+) -> ThreadState {
+    ThreadState {
+        pc: 0,
+        p: spec_uninit_preds(reg_p_count),
+        h: spec_uninit_ints(reg_h_count),
+        r: spec_uninit_ints(reg_r_count),
+        rd: spec_uninit_ints(reg_rd_count),
+        f: spec_uninit_ints(reg_f_count),
+        mem,
+    }
+}
+
+pub open spec fn spec_initial_state_for_program(
+    prog: &KernelProgram,
+    mem: Map<int, int>,
+) -> ThreadState {
+    spec_initial_state_for_counts(
+        prog.reg_p_count,
+        prog.reg_h_count,
+        prog.reg_r_count,
+        prog.reg_rd_count,
+        prog.reg_f_count,
+        mem,
+    )
+}
+
+pub open spec fn spec_opt_seq_bounded(seq: Seq<Option<int>>, bound: int) -> bool {
+    forall|i: int|
+        0 <= i < seq.len() ==> match #[trigger] seq[i] {
+            Some(v) => 0 <= v && v < bound,
+            None => true,
+        }
+}
+
+pub open spec fn spec_state_well_formed(s: ThreadState) -> bool {
+    &&& spec_opt_seq_bounded(s.h, 65536)
+    &&& spec_opt_seq_bounded(s.r, 4294967296)
+    &&& spec_opt_seq_bounded(s.rd, 18446744073709551616)
+    &&& spec_opt_seq_bounded(s.f, 4294967296)
+    &&& spec_mem_well_formed(s.mem)
+}
+
+pub open spec fn spec_same_register_shape(a: ThreadState, b: ThreadState) -> bool {
+    &&& a.p.len() == b.p.len()
+    &&& a.h.len() == b.h.len()
+    &&& a.r.len() == b.r.len()
+    &&& a.rd.len() == b.rd.len()
+    &&& a.f.len() == b.f.len()
+}
+
+pub open spec fn spec_state_reg_counts_match(s: ThreadState, prog: &KernelProgram) -> bool {
+    &&& s.p.len() == prog.reg_p_count as nat
+    &&& s.h.len() == prog.reg_h_count as nat
+    &&& s.r.len() == prog.reg_r_count as nat
+    &&& s.rd.len() == prog.reg_rd_count as nat
+    &&& s.f.len() == prog.reg_f_count as nat
+}
+
+// ============================================================================
+// 5. Operand Readers & Per-Instruction Evaluation
+// ============================================================================
+pub open spec fn spec_result_int_in_range(res: Result<int, StepFault>, bound: int) -> bool {
+    match res {
+        Ok(v) => 0 <= v && v < bound,
+        Err(_) => true,
+    }
+}
+
+pub open spec fn spec_read_opt_int(seq: Seq<Option<int>>, id: u32, bank: RegisterBank) -> Result<
+    int,
+    StepFault,
+> {
+    if (id as nat) >= seq.len() {
+        Err(StepFault::OperandOutOfRange { bank, id })
+    } else {
+        match seq[id as int] {
+            Some(v) => Ok(v),
+            None => Err(StepFault::UninitializedRegister { bank, id }),
+        }
+    }
+}
+
+pub open spec fn spec_current_r(s: ThreadState, reg: Reg32) -> Result<int, StepFault> {
+    spec_read_opt_int(s.r, reg.id, RegisterBank::R32)
+}
+
+pub open spec fn spec_current_rd(s: ThreadState, reg: Reg64) -> Result<int, StepFault> {
+    spec_read_opt_int(s.rd, reg.id, RegisterBank::R64)
+}
+
+pub open spec fn spec_current_f(s: ThreadState, reg: RegF32) -> Result<int, StepFault> {
+    spec_read_opt_int(s.f, reg.id, RegisterBank::F32)
+}
+
+pub open spec fn spec_current_p(s: ThreadState, pred: Pred) -> Result<bool, StepFault> {
+    if (pred.id as nat) >= s.p.len() {
+        Err(StepFault::OperandOutOfRange { bank: RegisterBank::Pred, id: pred.id })
+    } else {
+        match s.p[pred.id as int] {
+            Some(bit) => Ok(bit),
+            None => Err(StepFault::UninitializedRegister { bank: RegisterBank::Pred, id: pred.id }),
+        }
+    }
+}
+
+pub open spec fn spec_read_u32_operand(op: U32Operand, r: Seq<Option<int>>) -> Result<
+    int,
+    StepFault,
+> {
+    match op {
+        U32Operand::Reg { reg } => spec_read_opt_int(r, reg.id, RegisterBank::R32),
+        U32Operand::Imm { val } => Ok(val as int),
+    }
+}
+
+pub open spec fn spec_read_f32_operand(op: F32Operand, f: Seq<Option<int>>) -> Result<
+    int,
+    StepFault,
+> {
+    match op {
+        F32Operand::Reg { reg } => spec_read_opt_int(f, reg.id, RegisterBank::F32),
+        F32Operand::Bits { bits } => Ok(bits as int),
+    }
+}
+
+pub open spec fn spec_read_special(coords: ThreadCoords, reg: SpecialReg) -> int {
+    match reg {
+        SpecialReg::TidX => coords.tid_x as int,
+        SpecialReg::TidY => coords.tid_y as int,
+        SpecialReg::TidZ => coords.tid_z as int,
+        SpecialReg::LaneId => coords.lane_id as int,
+        SpecialReg::CtaIdX => coords.cta_x as int,
+        SpecialReg::CtaIdY => coords.cta_y as int,
+        SpecialReg::CtaIdZ => coords.cta_z as int,
+        SpecialReg::NCtaIdX => coords.ncta_x as int,
+        SpecialReg::NCtaIdY => coords.ncta_y as int,
+        SpecialReg::NCtaIdZ => coords.ncta_z as int,
+    }
+}
+
+pub open spec fn spec_eval_add_u32(s: ThreadState, lhs_r: Reg32, rhs_u32: U32Operand) -> Result<
+    int,
+    StepFault,
+> {
+    match spec_current_r(s, lhs_r) {
+        Err(f) => Err(f),
+        Ok(a) => match spec_read_u32_operand(rhs_u32, s.r) {
+            Err(f) => Err(f),
+            Ok(b) => Ok(spec_wrap32(a + b)),
+        },
+    }
+}
+
+pub open spec fn spec_eval_sub_u32(s: ThreadState, lhs_r: Reg32, rhs_u32: U32Operand) -> Result<
+    int,
+    StepFault,
+> {
+    match spec_current_r(s, lhs_r) {
+        Err(f) => Err(f),
+        Ok(a) => match spec_read_u32_operand(rhs_u32, s.r) {
+            Err(f) => Err(f),
+            Ok(b) => Ok(spec_wrap32(a - b)),
+        },
+    }
+}
+
+pub open spec fn spec_eval_mul_lo_u32(s: ThreadState, lhs_r: Reg32, rhs_u32: U32Operand) -> Result<
+    int,
+    StepFault,
+> {
+    match spec_current_r(s, lhs_r) {
+        Err(f) => Err(f),
+        Ok(a) => match spec_read_u32_operand(rhs_u32, s.r) {
+            Err(f) => Err(f),
+            Ok(b) => Ok(spec_wrap32(a * b)),
+        },
+    }
+}
+
+pub open spec fn spec_eval_xor_b32(s: ThreadState, lhs_r: Reg32, rhs_u32: U32Operand) -> Result<
+    int,
+    StepFault,
+> {
+    match spec_current_r(s, lhs_r) {
+        Err(f) => Err(f),
+        Ok(a) => match spec_read_u32_operand(rhs_u32, s.r) {
+            Err(f) => Err(f),
+            Ok(b) => Ok(spec_xor_b32(a, b)),
+        },
+    }
+}
+
+pub open spec fn spec_eval_mad_lo_u32(
+    s: ThreadState,
+    a_r: Reg32,
+    b_u32: U32Operand,
+    c_r: Reg32,
+) -> Result<int, StepFault> {
+    match spec_current_r(s, a_r) {
+        Err(f) => Err(f),
+        Ok(a) => match spec_read_u32_operand(b_u32, s.r) {
+            Err(f) => Err(f),
+            Ok(b) => match spec_current_r(s, c_r) {
+                Err(f) => Err(f),
+                Ok(c) => Ok(spec_wrap32(a * b + c)),
+            },
+        },
+    }
+}
+
+pub open spec fn spec_eval_min_u32(s: ThreadState, lhs_r: Reg32, rhs_r: Reg32) -> Result<
+    int,
+    StepFault,
+> {
+    match spec_current_r(s, lhs_r) {
+        Err(f) => Err(f),
+        Ok(a) => match spec_current_r(s, rhs_r) {
+            Err(f) => Err(f),
+            Ok(b) => Ok(
+                if a <= b {
+                    a
+                } else {
+                    b
+                },
+            ),
+        },
+    }
+}
+
+pub open spec fn spec_eval_shl_b32(s: ThreadState, src_r: Reg32, shift: u32) -> Result<
+    int,
+    StepFault,
+> {
+    match spec_current_r(s, src_r) {
+        Err(f) => Err(f),
+        Ok(a) => Ok(spec_shl_b32(a, shift)),
+    }
+}
+
+pub open spec fn spec_eval_shr_u32(s: ThreadState, src_r: Reg32, shift: u32) -> Result<
+    int,
+    StepFault,
+> {
+    match spec_current_r(s, src_r) {
+        Err(f) => Err(f),
+        Ok(a) => Ok(spec_shr_u32(a, shift)),
+    }
+}
+
+pub open spec fn spec_eval_and_b32(s: ThreadState, src_r: Reg32, mask: u32) -> Result<
+    int,
+    StepFault,
+> {
+    match spec_current_r(s, src_r) {
+        Err(f) => Err(f),
+        Ok(a) => Ok(spec_and_b32(a, mask)),
+    }
+}
+
+pub open spec fn spec_eval_selp_u32(
+    s: ThreadState,
+    a_u32: U32Operand,
+    b_u32: U32Operand,
+    pred: Pred,
+) -> Result<int, StepFault> {
+    match spec_current_p(s, pred) {
+        Err(f) => Err(f),
+        Ok(bit) => match spec_read_u32_operand(a_u32, s.r) {
+            Err(f) => Err(f),
+            Ok(a) => match spec_read_u32_operand(b_u32, s.r) {
+                Err(f) => Err(f),
+                Ok(b) => Ok(
+                    if bit {
+                        a
+                    } else {
+                        b
+                    },
+                ),
+            },
+        },
+    }
+}
+
+pub open spec fn spec_eval_selp_f32(
+    s: ThreadState,
+    a_f32: F32Operand,
+    b_f: RegF32,
+    pred: Pred,
+) -> Result<int, StepFault> {
+    match spec_current_p(s, pred) {
+        Err(f) => Err(f),
+        Ok(bit) => match spec_read_f32_operand(a_f32, s.f) {
+            Err(f) => Err(f),
+            Ok(a) => match spec_current_f(s, b_f) {
+                Err(f) => Err(f),
+                Ok(b) => Ok(
+                    if bit {
+                        a
+                    } else {
+                        b
+                    },
+                ),
+            },
+        },
+    }
+}
+
+pub open spec fn spec_eval_add_u64(s: ThreadState, lhs_rd: Reg64, rhs_rd: Reg64) -> Result<
+    int,
+    StepFault,
+> {
+    match spec_current_rd(s, lhs_rd) {
+        Err(f) => Err(f),
+        Ok(a) => match spec_current_rd(s, rhs_rd) {
+            Err(f) => Err(f),
+            Ok(b) => Ok(spec_wrap64(a + b)),
+        },
+    }
+}
+
+pub open spec fn spec_eval_add_u64_imm(s: ThreadState, lhs_rd: Reg64, imm64: u64) -> Result<
+    int,
+    StepFault,
+> {
+    match spec_current_rd(s, lhs_rd) {
+        Err(f) => Err(f),
+        Ok(a) => Ok(spec_wrap64(a + imm64 as int)),
+    }
+}
+
+pub open spec fn spec_eval_mul_wide_u32(
+    s: ThreadState,
+    lhs_r: Reg32,
+    rhs_u32: U32Operand,
+) -> Result<int, StepFault> {
+    match spec_current_r(s, lhs_r) {
+        Err(f) => Err(f),
+        Ok(a) => match spec_read_u32_operand(rhs_u32, s.r) {
+            Err(f) => Err(f),
+            Ok(b) => Ok(spec_wrap64(a * b)),
+        },
+    }
+}
+
+pub open spec fn spec_eval_setp_u32(
+    s: ThreadState,
+    op: CmpOp,
+    lhs_r: Reg32,
+    rhs_u32: U32Operand,
+) -> Result<bool, StepFault> {
+    match spec_current_r(s, lhs_r) {
+        Err(f) => Err(f),
+        Ok(a) => match spec_read_u32_operand(rhs_u32, s.r) {
+            Err(f) => Err(f),
+            Ok(b) => Ok(spec_cmp(op, a, b)),
+        },
+    }
+}
+
+pub open spec fn spec_load_global_f32(s: ThreadState, addr_rd: Reg64) -> Result<int, StepFault> {
+    match spec_current_rd(s, addr_rd) {
+        Err(f) => Err(f),
+        Ok(addr) => if addr < 0 || addr > 18446744073709551616 - 4 {
+            Err(StepFault::AddressOutOfRange { addr, width_bytes: 4 })
+        } else if addr % 4 != 0 {
+            Err(StepFault::MisalignedAccess { addr, align_bytes: 4 })
+        } else {
+            match spec_first_uninit_byte(s.mem, addr, 4) {
+                Some(bad) => Err(StepFault::UninitializedRead { addr: bad }),
+                None => Ok(spec_load_u32_le(s.mem, addr)),
+            }
+        },
+    }
+}
+
+pub open spec fn spec_store_global_f32(s: ThreadState, addr_rd: Reg64, val_f: RegF32) -> Result<
+    ThreadState,
+    StepFault,
+> {
+    match spec_current_rd(s, addr_rd) {
+        Err(f) => Err(f),
+        Ok(addr) => if addr < 0 || addr > 18446744073709551616 - 4 {
+            Err(StepFault::AddressOutOfRange { addr, width_bytes: 4 })
+        } else if addr % 4 != 0 {
+            Err(StepFault::MisalignedAccess { addr, align_bytes: 4 })
+        } else {
+            match spec_current_f(s, val_f) {
+                Err(f) => Err(f),
+                Ok(word) => Ok(
+                    ThreadState {
+                        pc: s.pc,
+                        p: s.p,
+                        h: s.h,
+                        r: s.r,
+                        rd: s.rd,
+                        f: s.f,
+                        mem: spec_store_u32_le(s.mem, addr, word),
+                    },
+                ),
+            }
+        },
+    }
+}
+
+// ============================================================================
+// 6. Commit Helpers & Instruction Semantics
+// ============================================================================
+pub open spec fn spec_set_r(s: ThreadState, id: u32, val: int) -> ThreadState {
+    ThreadState {
+        pc: s.pc,
+        p: s.p,
+        h: s.h,
+        r: s.r.update(id as int, Some(val)),
+        rd: s.rd,
+        f: s.f,
+        mem: s.mem,
+    }
+}
+
+pub open spec fn spec_set_rd(s: ThreadState, id: u32, val: int) -> ThreadState {
+    ThreadState {
+        pc: s.pc,
+        p: s.p,
+        h: s.h,
+        r: s.r,
+        rd: s.rd.update(id as int, Some(val)),
+        f: s.f,
+        mem: s.mem,
+    }
+}
+
+pub open spec fn spec_set_f(s: ThreadState, id: u32, val: int) -> ThreadState {
+    ThreadState {
+        pc: s.pc,
+        p: s.p,
+        h: s.h,
+        r: s.r,
+        rd: s.rd,
+        f: s.f.update(id as int, Some(val)),
+        mem: s.mem,
+    }
+}
+
+pub open spec fn spec_set_p(s: ThreadState, id: u32, val: bool) -> ThreadState {
+    ThreadState {
+        pc: s.pc,
+        p: s.p.update(id as int, Some(val)),
+        h: s.h,
+        r: s.r,
+        rd: s.rd,
+        f: s.f,
+        mem: s.mem,
+    }
+}
+
+pub open spec fn spec_commit_r(
+    s: ThreadState,
+    dst: Reg32,
+    computed: Result<int, StepFault>,
+) -> Result<ThreadState, StepFault> {
+    if (dst.id as nat) >= s.r.len() {
+        Err(StepFault::OperandOutOfRange { bank: RegisterBank::R32, id: dst.id })
+    } else {
+        match computed {
+            Ok(val) => Ok(spec_set_r(s, dst.id, val)),
+            Err(f) => Err(f),
+        }
+    }
+}
+
+pub open spec fn spec_commit_rd(
+    s: ThreadState,
+    dst: Reg64,
+    computed: Result<int, StepFault>,
+) -> Result<ThreadState, StepFault> {
+    if (dst.id as nat) >= s.rd.len() {
+        Err(StepFault::OperandOutOfRange { bank: RegisterBank::R64, id: dst.id })
+    } else {
+        match computed {
+            Ok(val) => Ok(spec_set_rd(s, dst.id, val)),
+            Err(f) => Err(f),
+        }
+    }
+}
+
+pub open spec fn spec_commit_f(
+    s: ThreadState,
+    dst: RegF32,
+    computed: Result<int, StepFault>,
+) -> Result<ThreadState, StepFault> {
+    if (dst.id as nat) >= s.f.len() {
+        Err(StepFault::OperandOutOfRange { bank: RegisterBank::F32, id: dst.id })
+    } else {
+        match computed {
+            Ok(val) => Ok(spec_set_f(s, dst.id, val)),
+            Err(f) => Err(f),
+        }
+    }
+}
+
+pub open spec fn spec_commit_p(
+    s: ThreadState,
+    dst: Pred,
+    computed: Result<bool, StepFault>,
+) -> Result<ThreadState, StepFault> {
+    if (dst.id as nat) >= s.p.len() {
+        Err(StepFault::OperandOutOfRange { bank: RegisterBank::Pred, id: dst.id })
+    } else {
+        match computed {
+            Ok(val) => Ok(spec_set_p(s, dst.id, val)),
+            Err(f) => Err(f),
+        }
+    }
+}
+
+/// Exact set of `KernelInst` variants covered by `spec_exec_inst`.
+pub open spec fn spec_supported_inst(inst: KernelInst) -> bool {
+    match inst {
+        KernelInst::LoadParamU32 { .. }
+        | KernelInst::LoadParamU64 { .. }
+        | KernelInst::ReadSpecial { .. }
+        | KernelInst::MovU32 { .. }
+        | KernelInst::MovF32 { .. }
+        | KernelInst::AddU32 { .. }
+        | KernelInst::SubU32 { .. }
+        | KernelInst::MulLoU32 { .. }
+        | KernelInst::MadLoU32 { .. }
+        | KernelInst::MinU32 { .. }
+        | KernelInst::ShlB32 { .. }
+        | KernelInst::ShrU32 { .. }
+        | KernelInst::AndB32 { .. }
+        | KernelInst::XorB32 { .. }
+        | KernelInst::SelpU32 { .. }
+        | KernelInst::SelpF32 { .. }
+        | KernelInst::CvtU64U32 { .. }
+        | KernelInst::AddU64 { .. }
+        | KernelInst::AddU64Imm { .. }
+        | KernelInst::MulWideU32 { .. }
+        | KernelInst::SetpU32 { .. }
+        | KernelInst::LdGlobalF32 { .. }
+        | KernelInst::StGlobalF32 { .. } => true,
+        _ => false,
+    }
+}
+
+/// Executes one supported instruction without changing `pc`. Every unsupported variant
+/// returns `Err(StepFault::UnsupportedInstruction)`.
+pub open spec fn spec_exec_inst(inst: KernelInst, ctx: ThreadContext, s: ThreadState) -> Result<
+    ThreadState,
+    StepFault,
+> {
+    match inst {
+        KernelInst::LoadParamU32 { dst_r, param_id } => {
+            let computed: Result<int, StepFault> = if ctx.params_u32.dom().contains(param_id) {
+                Ok(ctx.params_u32[param_id] as int)
+            } else {
+                Err(StepFault::UnboundParam { param_id })
+            };
+            spec_commit_r(s, dst_r, computed)
+        },
+        KernelInst::LoadParamU64 { dst_rd, param_id } => {
+            let computed: Result<int, StepFault> = if ctx.params_u64.dom().contains(param_id) {
+                Ok(ctx.params_u64[param_id] as int)
+            } else {
+                Err(StepFault::UnboundParam { param_id })
+            };
+            spec_commit_rd(s, dst_rd, computed)
+        },
+        KernelInst::ReadSpecial { dst_r, reg } => {
+            spec_commit_r(s, dst_r, Ok(spec_read_special(ctx.coords, reg)))
+        },
+        KernelInst::MovU32 { dst_r, src_u32 } => {
+            spec_commit_r(s, dst_r, spec_read_u32_operand(src_u32, s.r))
+        },
+        KernelInst::MovF32 { dst_f, src_f32 } => {
+            spec_commit_f(s, dst_f, spec_read_f32_operand(src_f32, s.f))
+        },
+        KernelInst::AddU32 { dst_r, lhs_r, rhs_u32 } => {
+            spec_commit_r(s, dst_r, spec_eval_add_u32(s, lhs_r, rhs_u32))
+        },
+        KernelInst::SubU32 { dst_r, lhs_r, rhs_u32 } => {
+            spec_commit_r(s, dst_r, spec_eval_sub_u32(s, lhs_r, rhs_u32))
+        },
+        KernelInst::MulLoU32 { dst_r, lhs_r, rhs_u32 } => {
+            spec_commit_r(s, dst_r, spec_eval_mul_lo_u32(s, lhs_r, rhs_u32))
+        },
+        KernelInst::MadLoU32 { dst_r, a_r, b_u32, c_r } => {
+            spec_commit_r(s, dst_r, spec_eval_mad_lo_u32(s, a_r, b_u32, c_r))
+        },
+        KernelInst::MinU32 { dst_r, lhs_r, rhs_r } => {
+            spec_commit_r(s, dst_r, spec_eval_min_u32(s, lhs_r, rhs_r))
+        },
+        KernelInst::ShlB32 { dst_r, src_r, shift } => {
+            spec_commit_r(s, dst_r, spec_eval_shl_b32(s, src_r, shift))
+        },
+        KernelInst::ShrU32 { dst_r, src_r, shift } => {
+            spec_commit_r(s, dst_r, spec_eval_shr_u32(s, src_r, shift))
+        },
+        KernelInst::AndB32 { dst_r, src_r, mask } => {
+            spec_commit_r(s, dst_r, spec_eval_and_b32(s, src_r, mask))
+        },
+        KernelInst::XorB32 { dst_r, lhs_r, rhs_u32 } => {
+            spec_commit_r(s, dst_r, spec_eval_xor_b32(s, lhs_r, rhs_u32))
+        },
+        KernelInst::SelpU32 { dst_r, a_u32, b_u32, pred } => {
+            spec_commit_r(s, dst_r, spec_eval_selp_u32(s, a_u32, b_u32, pred))
+        },
+        KernelInst::SelpF32 { dst_f, a_f32, b_f, pred } => {
+            spec_commit_f(s, dst_f, spec_eval_selp_f32(s, a_f32, b_f, pred))
+        },
+        KernelInst::CvtU64U32 { dst_rd, src_r } => {
+            spec_commit_rd(s, dst_rd, spec_current_r(s, src_r))
+        },
+        KernelInst::AddU64 { dst_rd, lhs_rd, rhs_rd } => {
+            spec_commit_rd(s, dst_rd, spec_eval_add_u64(s, lhs_rd, rhs_rd))
+        },
+        KernelInst::AddU64Imm { dst_rd, lhs_rd, imm64 } => {
+            spec_commit_rd(s, dst_rd, spec_eval_add_u64_imm(s, lhs_rd, imm64))
+        },
+        KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => {
+            spec_commit_rd(s, dst_rd, spec_eval_mul_wide_u32(s, lhs_r, rhs_u32))
+        },
+        KernelInst::SetpU32 { dst_p, op, lhs_r, rhs_u32 } => {
+            spec_commit_p(s, dst_p, spec_eval_setp_u32(s, op, lhs_r, rhs_u32))
+        },
+        KernelInst::LdGlobalF32 { dst_f, addr_rd } => {
+            spec_commit_f(s, dst_f, spec_load_global_f32(s, addr_rd))
+        },
+        KernelInst::StGlobalF32 { addr_rd, val_f } => { spec_store_global_f32(s, addr_rd, val_f) },
+        _ => Err(StepFault::UnsupportedInstruction),
+    }
+}
+
+// ============================================================================
+// 7. Flat Control Flow & Concrete Step Relation
+// ============================================================================
+/// First line index carrying `Label { id: target }`, if any.
+pub open spec fn spec_find_label(lines: Seq<FlatPtxLine>, target: u32) -> Option<nat> {
+    spec_find_label_from(lines, target, 0)
+}
+
+pub open spec fn spec_find_label_from(lines: Seq<FlatPtxLine>, target: u32, idx: nat) -> Option<nat>
+    decreases lines.len() - idx,
+{
+    if idx >= lines.len() {
+        None
+    } else {
+        match lines[idx as int] {
+            FlatPtxLine::Label { id } => if id == target {
+                Some(idx)
+            } else {
+                spec_find_label_from(lines, target, (idx + 1) as nat)
+            },
+            _ => spec_find_label_from(lines, target, (idx + 1) as nat),
+        }
+    }
+}
+
+pub open spec fn spec_with_pc(s: ThreadState, pc: nat) -> ThreadState {
+    ThreadState { pc, p: s.p, h: s.h, r: s.r, rd: s.rd, f: s.f, mem: s.mem }
+}
+
+/// One concrete step of a single thread executing `lines` under `ctx`.
+pub open spec fn spec_step(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+) -> StepOutcome {
+    if s.pc >= lines.len() {
+        StepOutcome::Faulted(s, StepFault::PcOutOfBounds)
+    } else {
+        match lines[s.pc as int] {
+            FlatPtxLine::Label { .. } => StepOutcome::Next(spec_with_pc(s, s.pc + 1)),
+            FlatPtxLine::Inst { inst } => match spec_exec_inst(inst, ctx, s) {
+                Ok(t) => StepOutcome::Next(spec_with_pc(t, s.pc + 1)),
+                Err(f) => StepOutcome::Faulted(s, f),
+            },
+            FlatPtxLine::Branch { target_label } => match spec_find_label(lines, target_label) {
+                Some(j) => StepOutcome::Next(spec_with_pc(s, j)),
+                None => StepOutcome::Faulted(s, StepFault::MissingLabel { target_label }),
+            },
+            FlatPtxLine::BranchIf { pred, negated, target_label } => {
+                match spec_find_label(lines, target_label) {
+                    None => StepOutcome::Faulted(s, StepFault::MissingLabel { target_label }),
+                    Some(j) => match spec_current_p(s, pred) {
+                        Err(f) => StepOutcome::Faulted(s, f),
+                        Ok(bit) => if if negated {
+                            !bit
+                        } else {
+                            bit
+                        } {
+                            StepOutcome::Next(spec_with_pc(s, j))
+                        } else {
+                            StepOutcome::Next(spec_with_pc(s, s.pc + 1))
+                        },
+                    },
+                }
+            },
+            FlatPtxLine::Ret => StepOutcome::Terminated(s),
+        }
+    }
+}
+
+pub open spec fn spec_step_is_next(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    s_next: ThreadState,
+) -> bool {
+    match spec_step(lines, ctx, s) {
+        StepOutcome::Next(t) => spec_state_eq(t, s_next),
+        _ => false,
+    }
+}
+
+pub open spec fn spec_is_next(lines: Seq<FlatPtxLine>, ctx: ThreadContext, s: ThreadState) -> bool {
+    match spec_step(lines, ctx, s) {
+        StepOutcome::Next(_) => true,
+        _ => false,
+    }
+}
+
+pub open spec fn spec_is_terminated(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+) -> bool {
+    match spec_step(lines, ctx, s) {
+        StepOutcome::Terminated(_) => true,
+        _ => false,
+    }
+}
+
+pub open spec fn spec_fault_is(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    expected: StepFault,
+) -> bool {
+    match spec_step(lines, ctx, s) {
+        StepOutcome::Faulted(_, f) => spec_fault_eq(f, expected),
+        _ => false,
+    }
+}
+
+/// The successor state if the step is `Next`; otherwise returns `s`.
+pub open spec fn spec_next_state(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+) -> ThreadState {
+    match spec_step(lines, ctx, s) {
+        StepOutcome::Next(t) => t,
+        _ => s,
+    }
+}
+
+// ============================================================================
+// 8. Finite Trace Relation
+// ============================================================================
+/// Reaches a terminal or fault outcome after exactly `n` successful `Next` steps followed
+/// by one final step that is not `Next`.
+pub open spec fn spec_trace_ends(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    n: nat,
+    outcome: StepOutcome,
+) -> bool
+    decreases n,
+{
+    if n == 0 {
+        match spec_step(lines, ctx, s) {
+            StepOutcome::Next(_) => false,
+            o => spec_outcome_eq(o, outcome),
+        }
+    } else {
+        match spec_step(lines, ctx, s) {
+            StepOutcome::Next(s1) => spec_trace_ends(lines, ctx, s1, (n - 1) as nat, outcome),
+            _ => false,
+        }
+    }
+}
+
+// ============================================================================
+// 9. Sound Step Lemmas
+// ============================================================================
+proof fn lemma_state_eq_refl(a: ThreadState)
+    ensures
+        spec_state_eq(a, a),
+{
+    broadcast use vstd::map::group_map_lemmas, vstd::seq::group_seq_lemmas;
+
+    assert(a.mem =~= a.mem);
+    assert(a.r =~= a.r);
+    assert(a.rd =~= a.rd);
+    assert(a.f =~= a.f);
+    assert(a.p =~= a.p);
+    assert(a.h =~= a.h);
+}
+
+proof fn lemma_state_eq_sym(a: ThreadState, b: ThreadState)
+    requires
+        spec_state_eq(a, b),
+    ensures
+        spec_state_eq(b, a),
+{
+    broadcast use vstd::map::group_map_lemmas, vstd::seq::group_seq_lemmas;
+
+    assert(a.mem =~= b.mem);
+    assert(b.mem =~= a.mem);
+    assert(a.r =~= b.r);
+    assert(b.r =~= a.r);
+    assert(a.rd =~= b.rd);
+    assert(b.rd =~= a.rd);
+    assert(a.f =~= b.f);
+    assert(b.f =~= a.f);
+    assert(a.p =~= b.p);
+    assert(b.p =~= a.p);
+    assert(a.h =~= b.h);
+    assert(b.h =~= a.h);
+}
+
+proof fn lemma_state_eq_trans(a: ThreadState, b: ThreadState, c: ThreadState)
+    requires
+        spec_state_eq(a, b),
+        spec_state_eq(b, c),
+    ensures
+        spec_state_eq(a, c),
+{
+    broadcast use vstd::map::group_map_lemmas, vstd::seq::group_seq_lemmas;
+
+    assert(a.mem =~= c.mem);
+    assert(a.r =~= c.r);
+    assert(a.rd =~= c.rd);
+    assert(a.f =~= c.f);
+    assert(a.p =~= c.p);
+    assert(a.h =~= c.h);
+}
+
+proof fn lemma_fault_eq_refl(a: StepFault)
+    ensures
+        spec_fault_eq(a, a),
+{
+    match a {
+        StepFault::PcOutOfBounds => {},
+        StepFault::MissingLabel { .. } => {},
+        StepFault::OperandOutOfRange { .. } => {},
+        StepFault::UninitializedRegister { .. } => {},
+        StepFault::UnboundParam { .. } => {},
+        StepFault::UnsupportedInstruction => {},
+        StepFault::MisalignedAccess { .. } => {},
+        StepFault::AddressOutOfRange { .. } => {},
+        StepFault::UninitializedRead { .. } => {},
+    }
+}
+
+proof fn lemma_fault_eq_sym(a: StepFault, b: StepFault)
+    requires
+        spec_fault_eq(a, b),
+    ensures
+        spec_fault_eq(b, a),
+{
+    match a {
+        StepFault::PcOutOfBounds => {
+            assert(b == StepFault::PcOutOfBounds);
+        },
+        StepFault::MissingLabel { .. } => {},
+        StepFault::OperandOutOfRange { .. } => {},
+        StepFault::UninitializedRegister { .. } => {},
+        StepFault::UnboundParam { .. } => {},
+        StepFault::UnsupportedInstruction => {},
+        StepFault::MisalignedAccess { .. } => {},
+        StepFault::AddressOutOfRange { .. } => {},
+        StepFault::UninitializedRead { .. } => {},
+    }
+}
+
+proof fn lemma_fault_eq_trans(a: StepFault, b: StepFault, c: StepFault)
+    requires
+        spec_fault_eq(a, b),
+        spec_fault_eq(b, c),
+    ensures
+        spec_fault_eq(a, c),
+{
+    match a {
+        StepFault::PcOutOfBounds => {
+            assert(b == StepFault::PcOutOfBounds);
+        },
+        StepFault::MissingLabel { .. } => {},
+        StepFault::OperandOutOfRange { .. } => {},
+        StepFault::UninitializedRegister { .. } => {},
+        StepFault::UnboundParam { .. } => {},
+        StepFault::UnsupportedInstruction => {},
+        StepFault::MisalignedAccess { .. } => {},
+        StepFault::AddressOutOfRange { .. } => {},
+        StepFault::UninitializedRead { .. } => {},
+    }
+}
+
+proof fn lemma_outcome_eq_refl(o: StepOutcome)
+    ensures
+        spec_outcome_eq(o, o),
+{
+    match o {
+        StepOutcome::Next(s) => lemma_state_eq_refl(s),
+        StepOutcome::Terminated(s) => lemma_state_eq_refl(s),
+        StepOutcome::Faulted(s, f) => {
+            lemma_state_eq_refl(s);
+            lemma_fault_eq_refl(f);
+        },
+    }
+}
+
+proof fn lemma_outcome_eq_sym(a: StepOutcome, b: StepOutcome)
+    requires
+        spec_outcome_eq(a, b),
+    ensures
+        spec_outcome_eq(b, a),
+{
+    match a {
+        StepOutcome::Next(sa) => match b {
+            StepOutcome::Next(sb) => lemma_state_eq_sym(sa, sb),
+            _ => {},
+        },
+        StepOutcome::Terminated(sa) => match b {
+            StepOutcome::Terminated(sb) => lemma_state_eq_sym(sa, sb),
+            _ => {},
+        },
+        StepOutcome::Faulted(sa, fa) => match b {
+            StepOutcome::Faulted(sb, fb) => {
+                lemma_state_eq_sym(sa, sb);
+                lemma_fault_eq_sym(fa, fb);
+            },
+            _ => {},
+        },
+    }
+}
+
+proof fn lemma_outcome_eq_trans(a: StepOutcome, b: StepOutcome, c: StepOutcome)
+    requires
+        spec_outcome_eq(a, b),
+        spec_outcome_eq(b, c),
+    ensures
+        spec_outcome_eq(a, c),
+{
+    match a {
+        StepOutcome::Next(sa) => match b {
+            StepOutcome::Next(sb) => match c {
+                StepOutcome::Next(sc) => lemma_state_eq_trans(sa, sb, sc),
+                _ => {},
+            },
+            _ => {},
+        },
+        StepOutcome::Terminated(sa) => match b {
+            StepOutcome::Terminated(sb) => match c {
+                StepOutcome::Terminated(sc) => lemma_state_eq_trans(sa, sb, sc),
+                _ => {},
+            },
+            _ => {},
+        },
+        StepOutcome::Faulted(sa, fa) => match b {
+            StepOutcome::Faulted(sb, fb) => match c {
+                StepOutcome::Faulted(sc, fc) => {
+                    lemma_state_eq_trans(sa, sb, sc);
+                    lemma_fault_eq_trans(fa, fb, fc);
+                },
+                _ => {},
+            },
+            _ => {},
+        },
+    }
+}
+
+/// The step relation has at most one `Next` successor for a given `(lines, ctx, s)`.
+pub proof fn lemma_step_next_state_unique(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    s1: ThreadState,
+    s2: ThreadState,
+)
+    requires
+        spec_step_is_next(lines, ctx, s, s1),
+        spec_step_is_next(lines, ctx, s, s2),
+    ensures
+        spec_state_eq(s1, s2),
+{
+    let o = spec_step(lines, ctx, s);
+    match o {
+        StepOutcome::Next(t) => {
+            assert(spec_state_eq(t, s1));
+            assert(spec_state_eq(t, s2));
+            lemma_state_eq_sym(t, s1);
+            lemma_state_eq_trans(s1, t, s2);
+        },
+        _ => {},
+    }
+}
+
+/// A trace of a fixed length has at most one terminal or fault outcome.
+pub proof fn lemma_trace_ends_deterministic(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s0: ThreadState,
+    n: nat,
+    o1: StepOutcome,
+    o2: StepOutcome,
+)
+    requires
+        spec_trace_ends(lines, ctx, s0, n, o1),
+        spec_trace_ends(lines, ctx, s0, n, o2),
+    ensures
+        spec_outcome_eq(o1, o2),
+    decreases n,
+{
+    if n == 0 {
+        let o = spec_step(lines, ctx, s0);
+        match o {
+            StepOutcome::Next(_) => {},
+            _ => {
+                assert(spec_outcome_eq(o, o1));
+                assert(spec_outcome_eq(o, o2));
+                lemma_outcome_eq_sym(o, o1);
+                lemma_outcome_eq_trans(o1, o, o2);
+            },
+        }
+    } else {
+        let o = spec_step(lines, ctx, s0);
+        match o {
+            StepOutcome::Next(s1) => {
+                lemma_trace_ends_deterministic(lines, ctx, s1, (n - 1) as nat, o1, o2);
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Every finite trace outcome is either `Terminated` or `Faulted`, never `Next`.
+pub proof fn lemma_trace_ends_is_terminal_or_fault(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s0: ThreadState,
+    n: nat,
+    outcome: StepOutcome,
+)
+    requires
+        spec_trace_ends(lines, ctx, s0, n, outcome),
+    ensures
+        match outcome {
+            StepOutcome::Next(_) => false,
+            _ => true,
+        },
+    decreases n,
+{
+    if n == 0 {
+        let o = spec_step(lines, ctx, s0);
+        match o {
+            StepOutcome::Next(_) => {},
+            StepOutcome::Terminated(_) => {
+                match outcome {
+                    StepOutcome::Terminated(_) => {},
+                    _ => {},
+                }
+            },
+            StepOutcome::Faulted(_, _) => {
+                match outcome {
+                    StepOutcome::Faulted(_, _) => {},
+                    _ => {},
+                }
+            },
+        }
+    } else {
+        let o = spec_step(lines, ctx, s0);
+        match o {
+            StepOutcome::Next(s1) => {
+                lemma_trace_ends_is_terminal_or_fault(lines, ctx, s1, (n - 1) as nat, outcome);
+            },
+            _ => {},
+        }
+    }
+}
+
+/// A lookup returning `Some(idx)` points to an actual `Label` line with the requested id.
+pub proof fn lemma_find_label_from_sound(lines: Seq<FlatPtxLine>, target: u32, idx: nat, found: nat)
+    requires
+        spec_find_label_from(lines, target, idx) == Some(found),
+    ensures
+        idx <= found < lines.len(),
+        lines[found as int] == (FlatPtxLine::Label { id: target }),
+    decreases lines.len() - idx,
+{
+    if idx >= lines.len() {
+    } else {
+        match lines[idx as int] {
+            FlatPtxLine::Label { id } => {
+                if id == target {
+                    assert(found == idx);
+                } else {
+                    lemma_find_label_from_sound(lines, target, (idx + 1) as nat, found);
+                }
+            },
+            _ => {
+                lemma_find_label_from_sound(lines, target, (idx + 1) as nat, found);
+            },
+        }
+    }
+}
+
+pub proof fn lemma_find_label_sound(lines: Seq<FlatPtxLine>, target: u32, found: nat)
+    requires
+        spec_find_label(lines, target) == Some(found),
+    ensures
+        found < lines.len(),
+        lines[found as int] == (FlatPtxLine::Label { id: target }),
+{
+    lemma_find_label_from_sound(lines, target, 0, found);
+}
+
+/// Completeness: if the sequence contains a label with id `target`, lookup finds one.
+pub proof fn lemma_find_label_from_complete(
+    lines: Seq<FlatPtxLine>,
+    target: u32,
+    idx: nat,
+    present: nat,
+)
+    requires
+        idx <= present < lines.len(),
+        lines[present as int] == (FlatPtxLine::Label { id: target }),
+    ensures
+        spec_find_label_from(lines, target, idx) is Some,
+    decreases lines.len() - idx,
+{
+    if idx >= lines.len() {
+    } else {
+        if idx == present {
+            assert(lines[idx as int] == (FlatPtxLine::Label { id: target }));
+        } else {
+            match lines[idx as int] {
+                FlatPtxLine::Label { id } => {
+                    if id == target {
+                    } else {
+                        lemma_find_label_from_complete(lines, target, (idx + 1) as nat, present);
+                    }
+                },
+                _ => {
+                    lemma_find_label_from_complete(lines, target, (idx + 1) as nat, present);
+                },
+            }
+        }
+    }
+}
+
+/// Any branch line in a well-scoped sequence has a resolving label lookup.
+pub proof fn lemma_branch_target_resolves(lines: Seq<FlatPtxLine>, i: int, target: u32)
+    requires
+        spec_branches_well_scoped(lines),
+        0 <= i < lines.len(),
+        match lines[i] {
+            FlatPtxLine::Branch { target_label } => target_label == target,
+            FlatPtxLine::BranchIf { target_label, .. } => target_label == target,
+            _ => false,
+        },
+    ensures
+        spec_find_label(lines, target) is Some,
+{
+    match lines[i] {
+        FlatPtxLine::Branch { target_label } => {
+            assert(exists|j: int|
+                0 <= j < lines.len() && #[trigger] lines[j] == (FlatPtxLine::Label {
+                    id: target_label,
+                }));
+            let j = choose|j: int|
+                0 <= j < lines.len() && #[trigger] lines[j] == (FlatPtxLine::Label {
+                    id: target_label,
+                });
+            lemma_find_label_from_complete(lines, target_label, 0, j as nat);
+        },
+        FlatPtxLine::BranchIf { target_label, .. } => {
+            assert(exists|j: int|
+                0 <= j < lines.len() && #[trigger] lines[j] == (FlatPtxLine::Label {
+                    id: target_label,
+                }));
+            let j = choose|j: int|
+                0 <= j < lines.len() && #[trigger] lines[j] == (FlatPtxLine::Label {
+                    id: target_label,
+                });
+            lemma_find_label_from_complete(lines, target_label, 0, j as nat);
+        },
+        _ => {},
+    }
+}
+
+/// `spec_first_uninit_byte` returns `None` exactly when all requested bytes are initialized.
+pub proof fn lemma_first_uninit_byte_none_iff_initialized(mem: Map<int, int>, addr: int, width: nat)
+    ensures
+        (spec_first_uninit_byte(mem, addr, width) is None) <==> spec_bytes_initialized(
+            mem,
+            addr,
+            width,
+        ),
+    decreases width,
+{
+    if width == 0 {
+    } else if !mem.dom().contains(addr) {
+        assert(spec_first_uninit_byte(mem, addr, width) == Some(addr));
+    } else {
+        lemma_first_uninit_byte_none_iff_initialized(mem, addr + 1, (width - 1) as nat);
+    }
+}
+
+/// Initial thread state is well formed whenever the initial byte map is well formed.
+pub proof fn lemma_initial_state_well_formed(prog: &KernelProgram, mem: Map<int, int>)
+    requires
+        spec_mem_well_formed(mem),
+    ensures
+        spec_state_well_formed(spec_initial_state_for_program(prog, mem)),
+        spec_state_reg_counts_match(spec_initial_state_for_program(prog, mem), prog),
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+
+    let s = spec_initial_state_for_program(prog, mem);
+    assert(s.h.len() == prog.reg_h_count as nat);
+    assert(s.r.len() == prog.reg_r_count as nat);
+    assert(s.rd.len() == prog.reg_rd_count as nat);
+    assert(s.f.len() == prog.reg_f_count as nat);
+    assert forall|i: int| 0 <= i < s.h.len() implies match #[trigger] s.h[i] {
+        Some(v) => 0 <= v && v < 65536,
+        None => true,
+    } by {
+        assert(s.h[i] is None);
+    }
+    assert forall|i: int| 0 <= i < s.r.len() implies match #[trigger] s.r[i] {
+        Some(v) => 0 <= v && v < 4294967296,
+        None => true,
+    } by {
+        assert(s.r[i] is None);
+    }
+    assert forall|i: int| 0 <= i < s.rd.len() implies match #[trigger] s.rd[i] {
+        Some(v) => 0 <= v && v < 18446744073709551616,
+        None => true,
+    } by {
+        assert(s.rd[i] is None);
+    }
+    assert forall|i: int| 0 <= i < s.f.len() implies match #[trigger] s.f[i] {
+        Some(v) => 0 <= v && v < 4294967296,
+        None => true,
+    } by {
+        assert(s.f[i] is None);
+    }
+}
+
+// ============================================================================
+// 10. Arithmetic Bound Lemmas
+// ============================================================================
+proof fn lemma_wrap32_bounded(x: int)
+    ensures
+        0 <= spec_wrap32(x) && spec_wrap32(x) < 4294967296,
+{
+    vstd::arithmetic::div_mod::lemma_mod_bound(x, 4294967296);
+}
+
+proof fn lemma_wrap64_bounded(x: int)
+    ensures
+        0 <= spec_wrap64(x) && spec_wrap64(x) < 18446744073709551616,
+{
+    vstd::arithmetic::div_mod::lemma_mod_bound(x, 18446744073709551616);
+}
+
+proof fn lemma_shl_b32_bounded(a: int, shift: u32)
+    ensures
+        0 <= spec_shl_b32(a, shift) && spec_shl_b32(a, shift) < 4294967296,
+{
+    if shift >= 32 {
+    } else {
+        vstd::arithmetic::div_mod::lemma_mod_bound(spec_shl_iter(a, shift as nat), 4294967296);
+    }
+}
+
+proof fn lemma_shr_u32_bounded(a: int, shift: u32)
+    ensures
+        0 <= spec_shr_u32(a, shift) && spec_shr_u32(a, shift) < 4294967296,
+{
+    if shift >= 32 {
+    } else {
+        vstd::arithmetic::div_mod::lemma_mod_bound(spec_shr_iter(a, shift as nat), 4294967296);
+    }
+}
+
+proof fn lemma_and_b32_bounded(a: int, mask: u32)
+    ensures
+        0 <= spec_and_b32(a, mask) && spec_and_b32(a, mask) < 4294967296,
+{
+    vstd::arithmetic::div_mod::lemma_mod_bound(spec_and_low(a, mask as int, 32), 4294967296);
+}
+
+proof fn lemma_xor_b32_bounded(a: int, b: int)
+    ensures
+        0 <= spec_xor_b32(a, b) && spec_xor_b32(a, b) < 4294967296,
+{
+    vstd::arithmetic::div_mod::lemma_mod_bound(spec_xor_low(a, b, 32), 4294967296);
+}
+
+proof fn lemma_min_u32_bounded(a: int, b: int)
+    requires
+        0 <= a < 4294967296,
+        0 <= b < 4294967296,
+    ensures
+        0 <= (if a <= b {
+            a
+        } else {
+            b
+        }) < 4294967296,
+{
+}
+
+proof fn lemma_load_u32_le_bounded(mem: Map<int, int>, addr: int)
+    ensures
+        0 <= spec_load_u32_le(mem, addr) && spec_load_u32_le(mem, addr) < 4294967296,
+{
+    vstd::arithmetic::div_mod::lemma_mod_bound(
+        mem[addr] % 256 + (mem[addr + 1] % 256) * 256 + (mem[addr + 2] % 256) * 65536 + (mem[addr
+            + 3] % 256) * 16777216,
+        4294967296,
+    );
+}
+
+proof fn lemma_read_special_bounded(coords: ThreadCoords, reg: SpecialReg)
+    ensures
+        0 <= spec_read_special(coords, reg) && spec_read_special(coords, reg) < 4294967296,
+{
+    match reg {
+        SpecialReg::TidX => {},
+        SpecialReg::TidY => {},
+        SpecialReg::TidZ => {},
+        SpecialReg::LaneId => {},
+        SpecialReg::CtaIdX => {},
+        SpecialReg::CtaIdY => {},
+        SpecialReg::CtaIdZ => {},
+        SpecialReg::NCtaIdX => {},
+        SpecialReg::NCtaIdY => {},
+        SpecialReg::NCtaIdZ => {},
+    }
+}
+
+// ============================================================================
+// 11. Shape Preservation & Operand Bound Lemmas
+// ============================================================================
+proof fn lemma_read_opt_int_bounded(seq: Seq<Option<int>>, id: u32, bank: RegisterBank, bound: int)
+    requires
+        spec_opt_seq_bounded(seq, bound),
+    ensures
+        spec_result_int_in_range(spec_read_opt_int(seq, id, bank), bound),
+{
+    if (id as nat) < seq.len() {
+        match seq[id as int] {
+            Some(v) => {},
+            None => {},
+        }
+    }
+}
+
+proof fn lemma_read_u32_operand_bounded(op: U32Operand, r: Seq<Option<int>>)
+    requires
+        spec_opt_seq_bounded(r, 4294967296),
+    ensures
+        spec_result_int_in_range(spec_read_u32_operand(op, r), 4294967296),
+{
+    match op {
+        U32Operand::Reg { reg } => {
+            lemma_read_opt_int_bounded(r, reg.id, RegisterBank::R32, 4294967296);
+        },
+        U32Operand::Imm { val } => {
+            assert(0 <= val as int && (val as int) < 4294967296);
+        },
+    }
+}
+
+proof fn lemma_read_f32_operand_bounded(op: F32Operand, f: Seq<Option<int>>)
+    requires
+        spec_opt_seq_bounded(f, 4294967296),
+    ensures
+        spec_result_int_in_range(spec_read_f32_operand(op, f), 4294967296),
+{
+    match op {
+        F32Operand::Reg { reg } => {
+            lemma_read_opt_int_bounded(f, reg.id, RegisterBank::F32, 4294967296);
+        },
+        F32Operand::Bits { bits } => {
+            assert(0 <= bits as int && (bits as int) < 4294967296);
+        },
+    }
+}
+
+proof fn lemma_current_r_bounded(s: ThreadState, reg: Reg32)
+    requires
+        spec_state_well_formed(s),
+    ensures
+        spec_result_int_in_range(spec_current_r(s, reg), 4294967296),
+{
+    lemma_read_opt_int_bounded(s.r, reg.id, RegisterBank::R32, 4294967296);
+}
+
+proof fn lemma_current_rd_bounded(s: ThreadState, reg: Reg64)
+    requires
+        spec_state_well_formed(s),
+    ensures
+        spec_result_int_in_range(spec_current_rd(s, reg), 18446744073709551616),
+{
+    lemma_read_opt_int_bounded(s.rd, reg.id, RegisterBank::R64, 18446744073709551616);
+}
+
+proof fn lemma_current_f_bounded(s: ThreadState, reg: RegF32)
+    requires
+        spec_state_well_formed(s),
+    ensures
+        spec_result_int_in_range(spec_current_f(s, reg), 4294967296),
+{
+    lemma_read_opt_int_bounded(s.f, reg.id, RegisterBank::F32, 4294967296);
+}
+
+proof fn lemma_opt_seq_bounded_update(seq: Seq<Option<int>>, idx: int, val: int, bound: int)
+    requires
+        spec_opt_seq_bounded(seq, bound),
+        0 <= idx < seq.len(),
+        0 <= val < bound,
+    ensures
+        spec_opt_seq_bounded(seq.update(idx, Some(val)), bound),
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+
+    assert(seq.update(idx, Some(val)).len() == seq.len());
+    assert(seq.update(idx, Some(val))[idx] == Some(val));
+    assert forall|i: int|
+        0 <= i < seq.update(idx, Some(val)).len() implies match #[trigger] seq.update(
+        idx,
+        Some(val),
+    )[i] {
+        Some(v) => 0 <= v && v < bound,
+        None => true,
+    } by {
+        if i == idx {
+            assert(seq.update(idx, Some(val))[i] == Some(val));
+        } else {
+            assert(seq.update(idx, Some(val))[i] == seq[i]);
+        }
+    }
+}
+
+proof fn lemma_commit_r_preserves_shape(
+    s: ThreadState,
+    dst: Reg32,
+    computed: Result<int, StepFault>,
+)
+    requires
+        spec_state_well_formed(s),
+        spec_result_int_in_range(computed, 4294967296),
+    ensures
+        match spec_commit_r(s, dst, computed) {
+            Ok(t) => spec_state_well_formed(t) && spec_same_register_shape(s, t) && t.pc == s.pc,
+            Err(_) => true,
+        },
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+
+    if (dst.id as nat) < s.r.len() {
+        match computed {
+            Ok(v) => {
+                let t = spec_set_r(s, dst.id, v);
+                lemma_opt_seq_bounded_update(s.r, dst.id as int, v, 4294967296);
+            },
+            Err(_) => {},
+        }
+    }
+}
+
+proof fn lemma_commit_rd_preserves_shape(
+    s: ThreadState,
+    dst: Reg64,
+    computed: Result<int, StepFault>,
+)
+    requires
+        spec_state_well_formed(s),
+        spec_result_int_in_range(computed, 18446744073709551616),
+    ensures
+        match spec_commit_rd(s, dst, computed) {
+            Ok(t) => spec_state_well_formed(t) && spec_same_register_shape(s, t) && t.pc == s.pc,
+            Err(_) => true,
+        },
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+
+    if (dst.id as nat) < s.rd.len() {
+        match computed {
+            Ok(v) => {
+                let t = spec_set_rd(s, dst.id, v);
+                lemma_opt_seq_bounded_update(s.rd, dst.id as int, v, 18446744073709551616);
+            },
+            Err(_) => {},
+        }
+    }
+}
+
+proof fn lemma_commit_f_preserves_shape(
+    s: ThreadState,
+    dst: RegF32,
+    computed: Result<int, StepFault>,
+)
+    requires
+        spec_state_well_formed(s),
+        spec_result_int_in_range(computed, 4294967296),
+    ensures
+        match spec_commit_f(s, dst, computed) {
+            Ok(t) => spec_state_well_formed(t) && spec_same_register_shape(s, t) && t.pc == s.pc,
+            Err(_) => true,
+        },
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+
+    if (dst.id as nat) < s.f.len() {
+        match computed {
+            Ok(v) => {
+                let t = spec_set_f(s, dst.id, v);
+                lemma_opt_seq_bounded_update(s.f, dst.id as int, v, 4294967296);
+            },
+            Err(_) => {},
+        }
+    }
+}
+
+proof fn lemma_commit_p_preserves_shape(
+    s: ThreadState,
+    dst: Pred,
+    computed: Result<bool, StepFault>,
+)
+    requires
+        spec_state_well_formed(s),
+    ensures
+        match spec_commit_p(s, dst, computed) {
+            Ok(t) => spec_state_well_formed(t) && spec_same_register_shape(s, t) && t.pc == s.pc,
+            Err(_) => true,
+        },
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+
+    if (dst.id as nat) < s.p.len() {
+        match computed {
+            Ok(v) => {
+                let t = spec_set_p(s, dst.id, v);
+                assert(t.p.len() == s.p.len());
+                assert(t.p.update(dst.id as int, Some(v)).len() == s.p.len());
+            },
+            Err(_) => {},
+        }
+    }
+}
+
+proof fn lemma_store_u32_le_wf(mem: Map<int, int>, addr: int, word: int)
+    requires
+        spec_mem_well_formed(mem),
+        0 <= addr && addr + 4 <= 18446744073709551616,
+    ensures
+        spec_mem_well_formed(spec_store_u32_le(mem, addr, word)),
+{
+    broadcast use vstd::map::group_map_lemmas;
+
+    vstd::arithmetic::div_mod::lemma_mod_bound(word, 256);
+    vstd::arithmetic::div_mod::lemma_mod_bound(word / 256, 256);
+    vstd::arithmetic::div_mod::lemma_mod_bound(word / 65536, 256);
+    vstd::arithmetic::div_mod::lemma_mod_bound(word / 16777216, 256);
+    let m0 = mem.insert(addr, word % 256);
+    let m1 = m0.insert(addr + 1, (word / 256) % 256);
+    let m2 = m1.insert(addr + 2, (word / 65536) % 256);
+    let m3 = m2.insert(addr + 3, (word / 16777216) % 256);
+    assert forall|k: int| #[trigger] m3.dom().contains(k) implies 0 <= k && k < 18446744073709551616
+        && 0 <= m3[k] && m3[k] < 256 by {
+        if k == addr + 3 {
+            assert(m3.dom().contains(k));
+            assert(m3[k] == (word / 16777216) % 256);
+        } else if k == addr + 2 {
+            assert(m2.dom().contains(k));
+            assert(m3[k] == m2[k]);
+        } else if k == addr + 1 {
+            assert(m1.dom().contains(k));
+            assert(m2.dom().contains(k));
+            assert(m3[k] == m1[k]);
+        } else if k == addr {
+            assert(m0.dom().contains(k));
+            assert(m1.dom().contains(k));
+            assert(m2.dom().contains(k));
+            assert(m3[k] == m0[k]);
+        } else {
+            assert(mem.dom().contains(k));
+        }
+    }
+}
+
+proof fn lemma_store_global_f32_preserves_shape(s: ThreadState, addr_rd: Reg64, val_f: RegF32)
+    requires
+        spec_state_well_formed(s),
+    ensures
+        match spec_store_global_f32(s, addr_rd, val_f) {
+            Ok(t) => spec_state_well_formed(t) && spec_same_register_shape(s, t) && t.pc == s.pc,
+            Err(_) => true,
+        },
+{
+    match spec_current_rd(s, addr_rd) {
+        Err(_) => {},
+        Ok(addr) => {
+            if addr < 0 || addr > 18446744073709551616 - 4 {
+            } else if addr % 4 != 0 {
+            } else {
+                lemma_current_f_bounded(s, val_f);
+                match spec_current_f(s, val_f) {
+                    Err(_) => {},
+                    Ok(word) => {
+                        lemma_store_u32_le_wf(s.mem, addr, word);
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Executing any instruction from a well-formed state either faults or preserves state
+/// well-formedness, register lengths, and `pc`.
+pub proof fn lemma_exec_inst_result_well_formed(
+    inst: KernelInst,
+    ctx: ThreadContext,
+    s: ThreadState,
+)
+    requires
+        spec_state_well_formed(s),
+    ensures
+        match spec_exec_inst(inst, ctx, s) {
+            Ok(t) => spec_state_well_formed(t) && spec_same_register_shape(s, t) && t.pc == s.pc,
+            Err(_) => true,
+        },
+{
+    match inst {
+        KernelInst::LoadParamU32 { dst_r, param_id } => {
+            if ctx.params_u32.dom().contains(param_id) {
+                assert(0 <= (ctx.params_u32[param_id] as int));
+                assert((ctx.params_u32[param_id] as int) < 4294967296);
+            }
+            lemma_commit_r_preserves_shape(
+                s,
+                dst_r,
+                if ctx.params_u32.dom().contains(param_id) {
+                    Ok(ctx.params_u32[param_id] as int)
+                } else {
+                    Err(StepFault::UnboundParam { param_id })
+                },
+            );
+        },
+        KernelInst::LoadParamU64 { dst_rd, param_id } => {
+            if ctx.params_u64.dom().contains(param_id) {
+                assert(0 <= (ctx.params_u64[param_id] as int));
+                assert((ctx.params_u64[param_id] as int) < 18446744073709551616);
+            }
+            lemma_commit_rd_preserves_shape(
+                s,
+                dst_rd,
+                if ctx.params_u64.dom().contains(param_id) {
+                    Ok(ctx.params_u64[param_id] as int)
+                } else {
+                    Err(StepFault::UnboundParam { param_id })
+                },
+            );
+        },
+        KernelInst::ReadSpecial { dst_r, reg } => {
+            lemma_read_special_bounded(ctx.coords, reg);
+            lemma_commit_r_preserves_shape(s, dst_r, Ok(spec_read_special(ctx.coords, reg)));
+        },
+        KernelInst::MovU32 { dst_r, src_u32 } => {
+            lemma_read_u32_operand_bounded(src_u32, s.r);
+            lemma_commit_r_preserves_shape(s, dst_r, spec_read_u32_operand(src_u32, s.r));
+        },
+        KernelInst::MovF32 { dst_f, src_f32 } => {
+            lemma_read_f32_operand_bounded(src_f32, s.f);
+            lemma_commit_f_preserves_shape(s, dst_f, spec_read_f32_operand(src_f32, s.f));
+        },
+        KernelInst::AddU32 { dst_r, lhs_r, rhs_u32 } => {
+            lemma_current_r_bounded(s, lhs_r);
+            lemma_read_u32_operand_bounded(rhs_u32, s.r);
+            match spec_current_r(s, lhs_r) {
+                Err(_) => {},
+                Ok(a) => match spec_read_u32_operand(rhs_u32, s.r) {
+                    Err(_) => {},
+                    Ok(b) => {
+                        lemma_wrap32_bounded(a + b);
+                    },
+                },
+            }
+            lemma_commit_r_preserves_shape(s, dst_r, spec_eval_add_u32(s, lhs_r, rhs_u32));
+        },
+        KernelInst::SubU32 { dst_r, lhs_r, rhs_u32 } => {
+            lemma_current_r_bounded(s, lhs_r);
+            lemma_read_u32_operand_bounded(rhs_u32, s.r);
+            match spec_current_r(s, lhs_r) {
+                Err(_) => {},
+                Ok(a) => match spec_read_u32_operand(rhs_u32, s.r) {
+                    Err(_) => {},
+                    Ok(b) => {
+                        lemma_wrap32_bounded(a - b);
+                    },
+                },
+            }
+            lemma_commit_r_preserves_shape(s, dst_r, spec_eval_sub_u32(s, lhs_r, rhs_u32));
+        },
+        KernelInst::MulLoU32 { dst_r, lhs_r, rhs_u32 } => {
+            lemma_current_r_bounded(s, lhs_r);
+            lemma_read_u32_operand_bounded(rhs_u32, s.r);
+            match spec_current_r(s, lhs_r) {
+                Err(_) => {},
+                Ok(a) => match spec_read_u32_operand(rhs_u32, s.r) {
+                    Err(_) => {},
+                    Ok(b) => {
+                        lemma_wrap32_bounded(a * b);
+                    },
+                },
+            }
+            lemma_commit_r_preserves_shape(s, dst_r, spec_eval_mul_lo_u32(s, lhs_r, rhs_u32));
+        },
+        KernelInst::MadLoU32 { dst_r, a_r, b_u32, c_r } => {
+            lemma_current_r_bounded(s, a_r);
+            lemma_read_u32_operand_bounded(b_u32, s.r);
+            lemma_current_r_bounded(s, c_r);
+            match spec_current_r(s, a_r) {
+                Err(_) => {},
+                Ok(a) => match spec_read_u32_operand(b_u32, s.r) {
+                    Err(_) => {},
+                    Ok(b) => match spec_current_r(s, c_r) {
+                        Err(_) => {},
+                        Ok(c) => {
+                            lemma_wrap32_bounded(a * b + c);
+                        },
+                    },
+                },
+            }
+            lemma_commit_r_preserves_shape(s, dst_r, spec_eval_mad_lo_u32(s, a_r, b_u32, c_r));
+        },
+        KernelInst::MinU32 { dst_r, lhs_r, rhs_r } => {
+            lemma_current_r_bounded(s, lhs_r);
+            lemma_current_r_bounded(s, rhs_r);
+            match spec_current_r(s, lhs_r) {
+                Err(_) => {},
+                Ok(a) => match spec_current_r(s, rhs_r) {
+                    Err(_) => {},
+                    Ok(b) => {
+                        lemma_min_u32_bounded(a, b);
+                    },
+                },
+            }
+            lemma_commit_r_preserves_shape(s, dst_r, spec_eval_min_u32(s, lhs_r, rhs_r));
+        },
+        KernelInst::ShlB32 { dst_r, src_r, shift } => {
+            lemma_current_r_bounded(s, src_r);
+            match spec_current_r(s, src_r) {
+                Err(_) => {},
+                Ok(a) => {
+                    lemma_shl_b32_bounded(a, shift);
+                },
+            }
+            lemma_commit_r_preserves_shape(s, dst_r, spec_eval_shl_b32(s, src_r, shift));
+        },
+        KernelInst::ShrU32 { dst_r, src_r, shift } => {
+            lemma_current_r_bounded(s, src_r);
+            match spec_current_r(s, src_r) {
+                Err(_) => {},
+                Ok(a) => {
+                    lemma_shr_u32_bounded(a, shift);
+                },
+            }
+            lemma_commit_r_preserves_shape(s, dst_r, spec_eval_shr_u32(s, src_r, shift));
+        },
+        KernelInst::AndB32 { dst_r, src_r, mask } => {
+            lemma_current_r_bounded(s, src_r);
+            match spec_current_r(s, src_r) {
+                Err(_) => {},
+                Ok(a) => {
+                    lemma_and_b32_bounded(a, mask);
+                },
+            }
+            lemma_commit_r_preserves_shape(s, dst_r, spec_eval_and_b32(s, src_r, mask));
+        },
+        KernelInst::XorB32 { dst_r, lhs_r, rhs_u32 } => {
+            lemma_current_r_bounded(s, lhs_r);
+            lemma_read_u32_operand_bounded(rhs_u32, s.r);
+            match spec_current_r(s, lhs_r) {
+                Err(_) => {},
+                Ok(a) => match spec_read_u32_operand(rhs_u32, s.r) {
+                    Err(_) => {},
+                    Ok(b) => {
+                        lemma_xor_b32_bounded(a, b);
+                    },
+                },
+            }
+            lemma_commit_r_preserves_shape(s, dst_r, spec_eval_xor_b32(s, lhs_r, rhs_u32));
+        },
+        KernelInst::SelpU32 { dst_r, a_u32, b_u32, pred } => {
+            lemma_read_u32_operand_bounded(a_u32, s.r);
+            lemma_read_u32_operand_bounded(b_u32, s.r);
+            match spec_current_p(s, pred) {
+                Err(_) => {},
+                Ok(_) => match spec_read_u32_operand(a_u32, s.r) {
+                    Err(_) => {},
+                    Ok(a) => match spec_read_u32_operand(b_u32, s.r) {
+                        Err(_) => {},
+                        Ok(b) => {
+                            assert(0 <= a && a < 4294967296);
+                            assert(0 <= b && b < 4294967296);
+                        },
+                    },
+                },
+            }
+            lemma_commit_r_preserves_shape(s, dst_r, spec_eval_selp_u32(s, a_u32, b_u32, pred));
+        },
+        KernelInst::SelpF32 { dst_f, a_f32, b_f, pred } => {
+            lemma_read_f32_operand_bounded(a_f32, s.f);
+            lemma_current_f_bounded(s, b_f);
+            match spec_current_p(s, pred) {
+                Err(_) => {},
+                Ok(_) => match spec_read_f32_operand(a_f32, s.f) {
+                    Err(_) => {},
+                    Ok(a) => match spec_current_f(s, b_f) {
+                        Err(_) => {},
+                        Ok(b) => {
+                            assert(0 <= a && a < 4294967296);
+                            assert(0 <= b && b < 4294967296);
+                        },
+                    },
+                },
+            }
+            lemma_commit_f_preserves_shape(s, dst_f, spec_eval_selp_f32(s, a_f32, b_f, pred));
+        },
+        KernelInst::CvtU64U32 { dst_rd, src_r } => {
+            lemma_current_r_bounded(s, src_r);
+            match spec_current_r(s, src_r) {
+                Err(_) => {},
+                Ok(a) => {
+                    assert(0 <= a && a < 4294967296);
+                },
+            }
+            lemma_commit_rd_preserves_shape(s, dst_rd, spec_current_r(s, src_r));
+        },
+        KernelInst::AddU64 { dst_rd, lhs_rd, rhs_rd } => {
+            lemma_current_rd_bounded(s, lhs_rd);
+            lemma_current_rd_bounded(s, rhs_rd);
+            match spec_current_rd(s, lhs_rd) {
+                Err(_) => {},
+                Ok(a) => match spec_current_rd(s, rhs_rd) {
+                    Err(_) => {},
+                    Ok(b) => {
+                        lemma_wrap64_bounded(a + b);
+                    },
+                },
+            }
+            lemma_commit_rd_preserves_shape(s, dst_rd, spec_eval_add_u64(s, lhs_rd, rhs_rd));
+        },
+        KernelInst::AddU64Imm { dst_rd, lhs_rd, imm64 } => {
+            lemma_current_rd_bounded(s, lhs_rd);
+            match spec_current_rd(s, lhs_rd) {
+                Err(_) => {},
+                Ok(a) => {
+                    lemma_wrap64_bounded(a + imm64 as int);
+                },
+            }
+            lemma_commit_rd_preserves_shape(s, dst_rd, spec_eval_add_u64_imm(s, lhs_rd, imm64));
+        },
+        KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => {
+            lemma_current_r_bounded(s, lhs_r);
+            lemma_read_u32_operand_bounded(rhs_u32, s.r);
+            match spec_current_r(s, lhs_r) {
+                Err(_) => {},
+                Ok(a) => match spec_read_u32_operand(rhs_u32, s.r) {
+                    Err(_) => {},
+                    Ok(b) => {
+                        lemma_wrap64_bounded(a * b);
+                    },
+                },
+            }
+            lemma_commit_rd_preserves_shape(s, dst_rd, spec_eval_mul_wide_u32(s, lhs_r, rhs_u32));
+        },
+        KernelInst::SetpU32 { dst_p, op, lhs_r, rhs_u32 } => {
+            lemma_commit_p_preserves_shape(s, dst_p, spec_eval_setp_u32(s, op, lhs_r, rhs_u32));
+        },
+        KernelInst::LdGlobalF32 { dst_f, addr_rd } => {
+            lemma_current_rd_bounded(s, addr_rd);
+            match spec_current_rd(s, addr_rd) {
+                Err(_) => {},
+                Ok(addr) => {
+                    if addr < 0 || addr > 18446744073709551616 - 4 {
+                    } else if addr % 4 != 0 {
+                    } else {
+                        match spec_first_uninit_byte(s.mem, addr, 4) {
+                            Some(_) => {},
+                            None => {
+                                lemma_load_u32_le_bounded(s.mem, addr);
+                            },
+                        }
+                    }
+                },
+            }
+            lemma_commit_f_preserves_shape(s, dst_f, spec_load_global_f32(s, addr_rd));
+        },
+        KernelInst::StGlobalF32 { addr_rd, val_f } => {
+            lemma_store_global_f32_preserves_shape(s, addr_rd, val_f);
+        },
+        _ => {},
+    }
+}
+
+/// Every instruction outside the supported subset faults with `UnsupportedInstruction`.
+pub proof fn lemma_unsupported_inst_faults(inst: KernelInst, ctx: ThreadContext, s: ThreadState)
+    requires
+        !spec_supported_inst(inst),
+    ensures
+        spec_exec_inst(inst, ctx, s) is Err,
+        match spec_exec_inst(inst, ctx, s) {
+            Err(StepFault::UnsupportedInstruction) => true,
+            _ => false,
+        },
+{
+    match inst {
+        KernelInst::LoadParamTensorMap { .. }
+        | KernelInst::SmemBase { .. }
+        | KernelInst::OrB64Imm { .. }
+        | KernelInst::AddF32 { .. }
+        | KernelInst::SubF32 { .. }
+        | KernelInst::MulF32 { .. }
+        | KernelInst::FmaRnF32 { .. }
+        | KernelInst::MaxF32 { .. }
+        | KernelInst::Ex2ApproxF32 { .. }
+        | KernelInst::RcpApproxFtzF32 { .. }
+        | KernelInst::CvtRnBf16x2F32 { .. }
+        | KernelInst::ShflSyncBflyF32 { .. }
+        | KernelInst::LdGlobalBf16ToF32 { .. }
+        | KernelInst::StGlobalF32AsBf16 { .. }
+        | KernelInst::LdMatrixX4B16 { .. }
+        | KernelInst::StMatrixX4B16 { .. }
+        | KernelInst::TmaLoadG2S { .. }
+        | KernelInst::TmaStoreS2G { .. }
+        | KernelInst::BulkCommitGroup
+        | KernelInst::BulkWaitGroup { .. }
+        | KernelInst::FenceProxyAsyncSharedCta
+        | KernelInst::BarSync
+        | KernelInst::MbarrierInit { .. }
+        | KernelInst::FenceMbarrierInitReleaseCluster
+        | KernelInst::MbarrierArriveExpectTx { .. }
+        | KernelInst::MbarrierArrive { .. }
+        | KernelInst::MbarrierWaitParity { .. }
+        | KernelInst::SetMaxNReg { .. }
+        | KernelInst::MmaSyncBf16M16N8K16 { .. }
+        | KernelInst::WgmmaFence
+        | KernelInst::WgmmaMmaAsyncSsBf16 { .. }
+        | KernelInst::WgmmaMmaAsyncRsBf16 { .. }
+        | KernelInst::WgmmaCommitGroup
+        | KernelInst::WgmmaWaitGroup { .. } => {},
+        _ => {},
+    }
+}
+
+/// One concrete step preserves state well-formedness, register lengths, and the program
+/// counter bound whenever the input lies in `[0, lines.len()]`.
+pub proof fn lemma_step_result_well_formed(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+)
+    requires
+        spec_state_well_formed(s),
+        s.pc <= lines.len(),
+    ensures
+        match spec_step(lines, ctx, s) {
+            StepOutcome::Next(t) | StepOutcome::Terminated(t) | StepOutcome::Faulted(t, _) => {
+                &&& spec_state_well_formed(t)
+                &&& spec_same_register_shape(s, t)
+                &&& t.pc <= lines.len()
+            },
+        },
+{
+    if s.pc >= lines.len() {
+    } else {
+        match lines[s.pc as int] {
+            FlatPtxLine::Label { .. } => {},
+            FlatPtxLine::Inst { inst } => {
+                lemma_exec_inst_result_well_formed(inst, ctx, s);
+            },
+            FlatPtxLine::Branch { target_label } => {
+                match spec_find_label(lines, target_label) {
+                    Some(j) => {
+                        lemma_find_label_sound(lines, target_label, j);
+                    },
+                    None => {},
+                }
+            },
+            FlatPtxLine::BranchIf { pred, negated, target_label } => {
+                match spec_find_label(lines, target_label) {
+                    Some(j) => {
+                        lemma_find_label_sound(lines, target_label, j);
+                    },
+                    None => {},
+                }
+            },
+            FlatPtxLine::Ret => {},
+        }
+    }
+}
+
+// ============================================================================
+// 12. Concrete Verified Examples (Positive & Negative)
+// ============================================================================
+spec fn ex_reg(id: u32) -> Reg32 {
+    Reg32 { id }
+}
+
+spec fn ex_rd(id: u32) -> Reg64 {
+    Reg64 { id }
+}
+
+spec fn ex_f(id: u32) -> RegF32 {
+    RegF32 { id }
+}
+
+spec fn ex_pred(id: u32) -> Pred {
+    Pred { id }
+}
+
+spec fn ex_imm(val: u32) -> U32Operand {
+    U32Operand::Imm { val }
+}
+
+spec fn ex_inst(inst: KernelInst) -> FlatPtxLine {
+    FlatPtxLine::Inst { inst }
+}
+
+spec fn ex_zero_context() -> ThreadContext {
+    ThreadContext {
+        coords: ThreadCoords {
+            tid_x: 0,
+            tid_y: 0,
+            tid_z: 0,
+            lane_id: 0,
+            cta_x: 0,
+            cta_y: 0,
+            cta_z: 0,
+            ncta_x: 0,
+            ncta_y: 0,
+            ncta_z: 0,
+        },
+        params_u32: Map::<u32, u32>::empty(),
+        params_u64: Map::<u32, u64>::empty(),
+    }
+}
+
+spec fn ex_state(
+    pc: nat,
+    p: Seq<Option<bool>>,
+    r: Seq<Option<int>>,
+    rd: Seq<Option<int>>,
+    f: Seq<Option<int>>,
+    mem: Map<int, int>,
+) -> ThreadState {
+    ThreadState { pc, p, h: Seq::<Option<int>>::empty(), r, rd, f, mem }
+}
+
+/// Every special-register coordinate is read from the actual `ThreadCoords` value.
+proof fn example_special_register_coordinates() {
+    let coords = ThreadCoords {
+        tid_x: 11,
+        tid_y: 12,
+        tid_z: 13,
+        lane_id: 14,
+        cta_x: 15,
+        cta_y: 16,
+        cta_z: 17,
+        ncta_x: 18,
+        ncta_y: 19,
+        ncta_z: 20,
+    };
+    assert(spec_read_special(coords, SpecialReg::TidX) == 11);
+    assert(spec_read_special(coords, SpecialReg::TidY) == 12);
+    assert(spec_read_special(coords, SpecialReg::TidZ) == 13);
+    assert(spec_read_special(coords, SpecialReg::LaneId) == 14);
+    assert(spec_read_special(coords, SpecialReg::CtaIdX) == 15);
+    assert(spec_read_special(coords, SpecialReg::CtaIdY) == 16);
+    assert(spec_read_special(coords, SpecialReg::CtaIdZ) == 17);
+    assert(spec_read_special(coords, SpecialReg::NCtaIdX) == 18);
+    assert(spec_read_special(coords, SpecialReg::NCtaIdY) == 19);
+    assert(spec_read_special(coords, SpecialReg::NCtaIdZ) == 20);
+}
+
+/// Initial registers and predicates are uninitialized; a short concrete trace reaches
+/// `Ret` after two successful steps.
+proof fn example_initial_state_and_trace() {
+    reveal_with_fuel(spec_trace_ends, 4);
+    let lines: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::MovU32 { dst_r: ex_reg(0), src_u32: ex_imm(10) }),
+        ex_inst(
+            KernelInst::SetpU32 {
+                dst_p: ex_pred(0),
+                op: CmpOp::Lt,
+                lhs_r: ex_reg(0),
+                rhs_u32: ex_imm(20),
+            },
+        ),
+        FlatPtxLine::Ret,
+    ];
+    let ctx = ex_zero_context();
+    let s0 = spec_initial_state_for_counts(1, 0, 1, 0, 0, Map::empty());
+    assert(s0.r[0] is None && s0.p[0] is None);
+    assert(spec_is_next(lines, ctx, s0));
+    let s1 = spec_next_state(lines, ctx, s0);
+    assert(s1.pc == 1 && s1.r[0] == Some(10));
+    assert(spec_is_next(lines, ctx, s1));
+    let s2 = spec_next_state(lines, ctx, s1);
+    assert(s2.pc == 2 && s2.p[0] == Some(true));
+    assert(spec_is_terminated(lines, ctx, s2));
+    assert(spec_trace_ends(lines, ctx, s0, 2, StepOutcome::Terminated(s2)));
+}
+
+/// Parameter bindings supply concrete 32-bit and 64-bit values.
+proof fn example_param_binding() {
+    let lines: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::LoadParamU32 { dst_r: ex_reg(0), param_id: 3 }),
+        ex_inst(KernelInst::LoadParamU64 { dst_rd: ex_rd(0), param_id: 4 }),
+    ];
+    let ctx = ThreadContext {
+        coords: ex_zero_context().coords,
+        params_u32: Map::empty().insert(3, 17),
+        params_u64: Map::empty().insert(4, 1099511627776),
+    };
+    let s0 = spec_initial_state_for_counts(0, 0, 1, 1, 0, Map::empty());
+    assert(spec_is_next(lines, ctx, s0));
+    let s1 = spec_next_state(lines, ctx, s0);
+    assert(s1.pc == 1 && s1.r[0] == Some(17));
+    assert(spec_is_next(lines, ctx, s1));
+    let s2 = spec_next_state(lines, ctx, s1);
+    assert(s2.pc == 2 && s2.rd[0] == Some(1099511627776));
+}
+
+/// A taken branch skips intervening instructions and lands on the actual target label.
+proof fn example_branch_taken() {
+    reveal_with_fuel(spec_find_label_from, 10);
+    let lines: Seq<FlatPtxLine> = seq![
+        FlatPtxLine::BranchIf { pred: ex_pred(0), negated: false, target_label: 4 },
+        ex_inst(KernelInst::MovU32 { dst_r: ex_reg(1), src_u32: ex_imm(99) }),
+        ex_inst(KernelInst::MovU32 { dst_r: ex_reg(2), src_u32: ex_imm(88) }),
+        FlatPtxLine::Branch { target_label: 6 },
+        FlatPtxLine::Label { id: 4 },
+        ex_inst(KernelInst::MovU32 { dst_r: ex_reg(2), src_u32: ex_imm(42) }),
+        FlatPtxLine::Ret,
+    ];
+    let ctx = ex_zero_context();
+    let s = ex_state(
+        0,
+        seq![Some(true)],
+        seq![None, None, None],
+        Seq::empty(),
+        Seq::empty(),
+        Map::empty(),
+    );
+    assert(spec_is_next(lines, ctx, s));
+    let s1 = spec_next_state(lines, ctx, s);
+    assert(s1.pc == 4);
+    assert(s1.r[1] is None && s1.r[2] is None);
+    assert(spec_is_next(lines, ctx, s1));
+    let s2 = spec_next_state(lines, ctx, s1);
+    assert(s2.pc == 5);
+    assert(spec_is_next(lines, ctx, s2));
+    let s3 = spec_next_state(lines, ctx, s2);
+    assert(s3.pc == 6 && s3.r[2] == Some(42));
+    assert(spec_is_terminated(lines, ctx, s3));
+}
+
+/// A negated predicated branch with a true predicate falls through (predicated skip);
+/// with a false predicate it takes the branch.
+proof fn example_predicated_skip() {
+    reveal_with_fuel(spec_find_label_from, 6);
+    let lines: Seq<FlatPtxLine> = seq![
+        FlatPtxLine::BranchIf { pred: ex_pred(0), negated: true, target_label: 2 },
+        ex_inst(KernelInst::MovU32 { dst_r: ex_reg(0), src_u32: ex_imm(42) }),
+        FlatPtxLine::Label { id: 2 },
+    ];
+    let ctx = ex_zero_context();
+    let s_true = ex_state(
+        0,
+        seq![Some(true)],
+        seq![None],
+        Seq::empty(),
+        Seq::empty(),
+        Map::empty(),
+    );
+    assert(spec_is_next(lines, ctx, s_true));
+    let s1 = spec_next_state(lines, ctx, s_true);
+    assert(s1.pc == 1 && s1.r[0] is None);
+    assert(spec_is_next(lines, ctx, s1));
+    let s2 = spec_next_state(lines, ctx, s1);
+    assert(s2.pc == 2 && s2.r[0] == Some(42));
+    let s_false = ex_state(
+        0,
+        seq![Some(false)],
+        seq![None],
+        Seq::empty(),
+        Seq::empty(),
+        Map::empty(),
+    );
+    assert(spec_is_next(lines, ctx, s_false));
+    let s3 = spec_next_state(lines, ctx, s_false);
+    assert(s3.pc == 2 && s3.r[0] is None);
+}
+
+/// Special register read, shifts, and bitwise mask are concretely interpreted.
+proof fn example_bitwise_arithmetic() {
+    assert(spec_shl_b32(7, 4) == 112) by (compute_only);
+    assert(spec_and_b32(112, 255) == 112) by (compute_only);
+    let lines: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::ReadSpecial { dst_r: ex_reg(0), reg: SpecialReg::TidX }),
+        ex_inst(KernelInst::ShlB32 { dst_r: ex_reg(1), src_r: ex_reg(0), shift: 4 }),
+        ex_inst(KernelInst::AndB32 { dst_r: ex_reg(2), src_r: ex_reg(1), mask: 255 }),
+    ];
+    let ctx = ThreadContext {
+        coords: ThreadCoords {
+            tid_x: 7,
+            tid_y: 0,
+            tid_z: 0,
+            lane_id: 0,
+            cta_x: 0,
+            cta_y: 0,
+            cta_z: 0,
+            ncta_x: 0,
+            ncta_y: 0,
+            ncta_z: 0,
+        },
+        params_u32: Map::<u32, u32>::empty(),
+        params_u64: Map::<u32, u64>::empty(),
+    };
+    let s0 = spec_initial_state_for_counts(0, 0, 3, 0, 0, Map::empty());
+    assert(spec_is_next(lines, ctx, s0));
+    let s1 = spec_next_state(lines, ctx, s0);
+    assert(s1.r[0] == Some(7));
+    assert(spec_is_next(lines, ctx, s1));
+    let s2 = spec_next_state(lines, ctx, s1);
+    assert(s2.r[1] == Some(112));
+    assert(spec_is_next(lines, ctx, s2));
+    let s3 = spec_next_state(lines, ctx, s2);
+    assert(s3.r[2] == Some(112));
+}
+
+/// Shift-right, xor, minimum, comparison, and selection on concrete values.
+proof fn example_compare_select_and_min() {
+    assert(spec_shr_u32(112, 3) == 14) by (compute_only);
+    assert(spec_xor_b32(14, 3) == 13) by (compute_only);
+    let lines: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::ShrU32 { dst_r: ex_reg(1), src_r: ex_reg(0), shift: 3 }),
+        ex_inst(KernelInst::XorB32 { dst_r: ex_reg(2), lhs_r: ex_reg(1), rhs_u32: ex_imm(3) }),
+        ex_inst(KernelInst::MinU32 { dst_r: ex_reg(3), lhs_r: ex_reg(2), rhs_r: ex_reg(0) }),
+        ex_inst(
+            KernelInst::SetpU32 {
+                dst_p: ex_pred(0),
+                op: CmpOp::Eq,
+                lhs_r: ex_reg(3),
+                rhs_u32: ex_imm(13),
+            },
+        ),
+        ex_inst(
+            KernelInst::SelpU32 {
+                dst_r: ex_reg(4),
+                a_u32: ex_imm(100),
+                b_u32: ex_imm(200),
+                pred: ex_pred(0),
+            },
+        ),
+    ];
+    let ctx = ex_zero_context();
+    let s0 = ex_state(
+        0,
+        seq![None],
+        seq![Some(112), None, None, None, None],
+        Seq::empty(),
+        Seq::empty(),
+        Map::empty(),
+    );
+    assert(spec_is_next(lines, ctx, s0));
+    let s1 = spec_next_state(lines, ctx, s0);
+    assert(s1.r[1] == Some(14));
+    assert(spec_is_next(lines, ctx, s1));
+    let s2 = spec_next_state(lines, ctx, s1);
+    assert(s2.r[2] == Some(13));
+    assert(spec_is_next(lines, ctx, s2));
+    let s3 = spec_next_state(lines, ctx, s2);
+    assert(s3.r[3] == Some(13));
+    assert(spec_is_next(lines, ctx, s3));
+    let s4 = spec_next_state(lines, ctx, s3);
+    assert(s4.p[0] == Some(true));
+    assert(spec_is_next(lines, ctx, s4));
+    let s5 = spec_next_state(lines, ctx, s4);
+    assert(s5.r[4] == Some(100));
+}
+
+/// Wrapping subtraction and multiplication modulo 2^32.
+proof fn example_wrapping_u32() {
+    assert(spec_wrap32(7int - 8int) == 4294967295int) by (compute_only);
+    assert(spec_wrap32(4294967295int * 2int) == 4294967294int) by (compute_only);
+    let lines: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::SubU32 { dst_r: ex_reg(1), lhs_r: ex_reg(0), rhs_u32: ex_imm(8) }),
+        ex_inst(KernelInst::MulLoU32 { dst_r: ex_reg(2), lhs_r: ex_reg(1), rhs_u32: ex_imm(2) }),
+    ];
+    let ctx = ex_zero_context();
+    let s0 = ex_state(
+        0,
+        Seq::empty(),
+        seq![Some(7), None, None],
+        Seq::empty(),
+        Seq::empty(),
+        Map::empty(),
+    );
+    assert(spec_is_next(lines, ctx, s0));
+    let s1 = spec_next_state(lines, ctx, s0);
+    assert(s1.r[1] == Some(4294967295));
+    assert(spec_is_next(lines, ctx, s1));
+    let s2 = spec_next_state(lines, ctx, s1);
+    assert(s2.r[2] == Some(4294967294));
+}
+
+/// Widening, 64-bit addition, immediate addition, and wide multiply.
+proof fn example_wide_arithmetic() {
+    let lines: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::CvtU64U32 { dst_rd: ex_rd(0), src_r: ex_reg(0) }),
+        ex_inst(KernelInst::AddU64Imm { dst_rd: ex_rd(1), lhs_rd: ex_rd(0), imm64: 2 }),
+        ex_inst(KernelInst::AddU64 { dst_rd: ex_rd(2), lhs_rd: ex_rd(0), rhs_rd: ex_rd(1) }),
+        ex_inst(
+            KernelInst::MulWideU32 {
+                dst_rd: ex_rd(3),
+                lhs_r: ex_reg(0),
+                rhs_u32: ex_imm(4294967295),
+            },
+        ),
+    ];
+    let ctx = ex_zero_context();
+    let s0 = ex_state(
+        0,
+        Seq::empty(),
+        seq![Some(7)],
+        seq![None, None, None, None],
+        Seq::empty(),
+        Map::empty(),
+    );
+    assert(spec_is_next(lines, ctx, s0));
+    let s1 = spec_next_state(lines, ctx, s0);
+    assert(s1.rd[0] == Some(7));
+    assert(spec_is_next(lines, ctx, s1));
+    let s2 = spec_next_state(lines, ctx, s1);
+    assert(s2.rd[1] == Some(9));
+    assert(spec_is_next(lines, ctx, s2));
+    let s3 = spec_next_state(lines, ctx, s2);
+    assert(s3.rd[2] == Some(16));
+    assert(spec_is_next(lines, ctx, s3));
+    let s4 = spec_next_state(lines, ctx, s3);
+    assert(s4.rd[3] == Some(30064771065));
+}
+
+/// Store writes four little-endian bytes and initializes exactly those byte addresses.
+proof fn example_store_little_endian() {
+    let lines: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::StGlobalF32 { addr_rd: ex_rd(0), val_f: ex_f(0) }),
+    ];
+    let ctx = ex_zero_context();
+    let s0 = ex_state(
+        0,
+        Seq::empty(),
+        seq![Some(4)],
+        seq![Some(4)],
+        seq![Some(0x11223344)],
+        Map::empty(),
+    );
+    assert(spec_is_next(lines, ctx, s0));
+    let s1 = spec_next_state(lines, ctx, s0);
+    broadcast use vstd::map::group_map_lemmas;
+
+    assert(s1.pc == 1);
+    assert(s1.mem.dom().contains(4) && s1.mem[4] == 0x44);
+    assert(s1.mem.dom().contains(5) && s1.mem[5] == 0x33);
+    assert(s1.mem.dom().contains(6) && s1.mem[6] == 0x22);
+    assert(s1.mem.dom().contains(7) && s1.mem[7] == 0x11);
+    assert(!s1.mem.dom().contains(3) && !s1.mem.dom().contains(8));
+    assert(s1.f[0] == Some(0x11223344) && s1.rd[0] == Some(4));
+}
+
+/// Load reads four initialized little-endian bytes into the F32 register bits.
+proof fn example_load_little_endian() {
+    reveal_with_fuel(spec_first_uninit_byte, 6);
+    let lines: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::LdGlobalF32 { dst_f: ex_f(0), addr_rd: ex_rd(0) }),
+    ];
+    let ctx = ex_zero_context();
+    let mem = Map::empty().insert(4, 0x44).insert(5, 0x33).insert(6, 0x22).insert(7, 0x11);
+    let s0 = ex_state(0, Seq::empty(), seq![Some(4)], seq![Some(4)], seq![None], mem);
+    assert(spec_is_next(lines, ctx, s0));
+    let s1 = spec_next_state(lines, ctx, s0);
+    assert(s1.pc == 1 && s1.f[0] == Some(0x11223344));
+    assert(s1.mem =~= s0.mem);
+}
+
+/// F32 bit moves and selection: true selects `a`, false selects `b`.
+proof fn example_f32_move_and_select() {
+    let sel_lines: Seq<FlatPtxLine> = seq![
+        ex_inst(
+            KernelInst::SelpF32 {
+                dst_f: ex_f(0),
+                a_f32: F32Operand::Bits { bits: 0x3f800000 },
+                b_f: ex_f(1),
+                pred: ex_pred(0),
+            },
+        ),
+    ];
+    let ctx = ex_zero_context();
+    let s_false = ex_state(
+        0,
+        seq![Some(false)],
+        Seq::empty(),
+        Seq::empty(),
+        seq![None, Some(0x11223344)],
+        Map::empty(),
+    );
+    assert(spec_is_next(sel_lines, ctx, s_false));
+    let s1 = spec_next_state(sel_lines, ctx, s_false);
+    assert(s1.f[0] == Some(0x11223344));
+    let s_true = ex_state(
+        0,
+        seq![Some(true)],
+        Seq::empty(),
+        Seq::empty(),
+        seq![None, Some(0x11223344)],
+        Map::empty(),
+    );
+    assert(spec_is_next(sel_lines, ctx, s_true));
+    let s2 = spec_next_state(sel_lines, ctx, s_true);
+    assert(s2.f[0] == Some(0x3f800000));
+    let mov_lines: Seq<FlatPtxLine> = seq![
+        ex_inst(
+            KernelInst::MovF32 { dst_f: ex_f(0), src_f32: F32Operand::Bits { bits: 0x3f800000 } },
+        ),
+    ];
+    assert(spec_is_next(mov_lines, ctx, s_false));
+    let s3 = spec_next_state(mov_lines, ctx, s_false);
+    assert(s3.f[0] == Some(0x3f800000));
+}
+
+/// Explicit negative examples: operand range and uninitialized register/predicate reads.
+proof fn example_operand_faults() {
+    reveal_with_fuel(spec_find_label_from, 3);
+    let ctx = ex_zero_context();
+    let s0 = spec_initial_state_for_counts(1, 0, 2, 1, 1, Map::empty());
+
+    let bad_src: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::AddU32 { dst_r: ex_reg(0), lhs_r: ex_reg(5), rhs_u32: ex_imm(1) }),
+    ];
+    assert(spec_fault_is(
+        bad_src,
+        ctx,
+        s0,
+        StepFault::OperandOutOfRange { bank: RegisterBank::R32, id: 5 },
+    ));
+
+    let bad_dst: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::MovU32 { dst_r: ex_reg(3), src_u32: ex_imm(7) }),
+    ];
+    assert(spec_fault_is(
+        bad_dst,
+        ctx,
+        s0,
+        StepFault::OperandOutOfRange { bank: RegisterBank::R32, id: 3 },
+    ));
+
+    let uninit_reg: Seq<FlatPtxLine> = seq![
+        ex_inst(
+            KernelInst::MovU32 { dst_r: ex_reg(1), src_u32: U32Operand::Reg { reg: ex_reg(0) } },
+        ),
+    ];
+    assert(spec_fault_is(
+        uninit_reg,
+        ctx,
+        s0,
+        StepFault::UninitializedRegister { bank: RegisterBank::R32, id: 0 },
+    ));
+
+    let uninit_pred: Seq<FlatPtxLine> = seq![
+        FlatPtxLine::BranchIf { pred: ex_pred(0), negated: false, target_label: 0 },
+        FlatPtxLine::Label { id: 0 },
+    ];
+    assert(spec_fault_is(
+        uninit_pred,
+        ctx,
+        s0,
+        StepFault::UninitializedRegister { bank: RegisterBank::Pred, id: 0 },
+    ));
+}
+
+/// Explicit negative examples: missing parameter, unsupported instruction, missing label.
+proof fn example_binding_and_unsupported_faults() {
+    reveal_with_fuel(spec_find_label_from, 3);
+    let ctx = ex_zero_context();
+    let s0 = spec_initial_state_for_counts(1, 0, 2, 1, 1, Map::empty());
+
+    let unbound: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::LoadParamU32 { dst_r: ex_reg(0), param_id: 9 }),
+    ];
+    assert(spec_fault_is(unbound, ctx, s0, StepFault::UnboundParam { param_id: 9 }));
+
+    let unsupported: Seq<FlatPtxLine> = seq![
+        ex_inst(
+            KernelInst::AddF32 {
+                dst_f: ex_f(0),
+                lhs_f: ex_f(0),
+                rhs_f32: F32Operand::Bits { bits: 0 },
+            },
+        ),
+    ];
+    assert(spec_fault_is(unsupported, ctx, s0, StepFault::UnsupportedInstruction));
+
+    let bad_branch: Seq<FlatPtxLine> = seq![FlatPtxLine::Branch { target_label: 99 }];
+    assert(spec_fault_is(bad_branch, ctx, s0, StepFault::MissingLabel { target_label: 99 }));
+}
+
+/// Explicit negative examples: PC out of bounds, uninitialized reads, misalignment, and
+/// address range faults.
+proof fn example_memory_and_pc_faults() {
+    reveal_with_fuel(spec_first_uninit_byte, 6);
+    let ctx = ex_zero_context();
+    let load_line: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::LdGlobalF32 { dst_f: ex_f(0), addr_rd: ex_rd(0) }),
+    ];
+    let empty_mem = ex_state(
+        0,
+        Seq::empty(),
+        Seq::empty(),
+        seq![Some(4)],
+        seq![None],
+        Map::empty(),
+    );
+    assert(spec_fault_is(load_line, ctx, empty_mem, StepFault::UninitializedRead { addr: 4 }));
+
+    let partial_mem = ex_state(
+        0,
+        Seq::empty(),
+        Seq::empty(),
+        seq![Some(4)],
+        seq![None],
+        Map::empty().insert(4, 1).insert(5, 2).insert(6, 3),
+    );
+    assert(spec_fault_is(load_line, ctx, partial_mem, StepFault::UninitializedRead { addr: 7 }));
+
+    let misaligned = ex_state(
+        0,
+        Seq::empty(),
+        Seq::empty(),
+        seq![Some(6)],
+        seq![None],
+        Map::empty(),
+    );
+    assert(spec_fault_is(
+        load_line,
+        ctx,
+        misaligned,
+        StepFault::MisalignedAccess { addr: 6, align_bytes: 4 },
+    ));
+
+    let out_of_range = ex_state(
+        0,
+        Seq::empty(),
+        Seq::empty(),
+        seq![Some(18446744073709551615)],
+        seq![None],
+        Map::empty(),
+    );
+    assert(spec_fault_is(
+        load_line,
+        ctx,
+        out_of_range,
+        StepFault::AddressOutOfRange { addr: 18446744073709551615, width_bytes: 4 },
+    ));
+
+    let end_lines: Seq<FlatPtxLine> = seq![FlatPtxLine::Ret];
+    let past_end = ex_state(
+        1,
+        Seq::empty(),
+        Seq::empty(),
+        Seq::empty(),
+        Seq::empty(),
+        Map::empty(),
+    );
+    assert(spec_fault_is(end_lines, ctx, past_end, StepFault::PcOutOfBounds));
+}
+
+/// A missing branch target faults even when the predicate would skip the branch.
+proof fn example_branch_if_missing_label_faults() {
+    reveal_with_fuel(spec_find_label_from, 3);
+    let ctx = ex_zero_context();
+    let lines: Seq<FlatPtxLine> = seq![
+        FlatPtxLine::BranchIf { pred: ex_pred(0), negated: false, target_label: 7 },
+    ];
+    let s = ex_state(0, seq![Some(false)], Seq::empty(), Seq::empty(), Seq::empty(), Map::empty());
+    assert(spec_fault_is(lines, ctx, s, StepFault::MissingLabel { target_label: 7 }));
+}
+
+} // verus!

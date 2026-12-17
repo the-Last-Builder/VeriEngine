@@ -10,9 +10,11 @@
 pub mod encoding;
 pub mod ir;
 pub mod machine;
+pub mod operational;
 pub mod theorems;
 
 pub use encoding::*;
 pub use ir::*;
 pub use machine::*;
+pub use operational::*;
 pub use theorems::*;
