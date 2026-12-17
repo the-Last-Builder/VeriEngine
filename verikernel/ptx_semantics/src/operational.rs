@@ -46,8 +46,8 @@
 //! # Fault precedence and state preservation
 //!
 //! All faults return the input state unchanged: no partial register, predicate, memory, or
-//! program-counter update is committed. Destination register bounds are checked before
-//! source evaluation for instructions with a destination. Source operands are read in
+//! program-counter update is committed. For supported instructions with a destination,
+//! a destination bounds fault takes precedence over source faults. Sources are read in
 //! instruction field order, left to right, except that `SelpU32` and `SelpF32` validate the
 //! predicate operand first, then the `a` and `b` data operands. `BranchIf` resolves its target
 //! label before reading its predicate, so a missing label faults even when the predicate
@@ -104,6 +104,9 @@ pub enum RegisterBank {
     F32,
 }
 
+// These are reasons the model cannot advance, not predictions of hardware traps.
+// In particular, an unsupported opcode never reaches the numerical model; an
+// UnsupportedScalar comes from a recognized opcode with no modeled result to use.
 /// Explicit fault of one concrete single-thread step.
 pub ghost enum StepFault {
     PcOutOfBounds,
@@ -119,6 +122,10 @@ pub ghost enum StepFault {
     UninitializedRead { addr: int },
 }
 
+// tid is the thread index within its CTA, lane_id the lane within its warp.
+// cta gives the block index in the grid; ncta gives grid extents, not last indices.
+// spec_read_special projects these fields without deriving one from another or
+// checking launch geometry. Compare satisfaction::single_thread_coords.
 /// Hardware-coordinate special-register values of one thread.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ThreadCoords {
@@ -137,8 +144,12 @@ pub struct ThreadCoords {
 /// Immutable launch environment and unrestricted numerical choices for this thread.
 pub ghost struct ThreadContext {
     pub target_arch: TargetArch,
+    // Indexed by scalar_ordinal, not by line number. Even a negative request is
+    // legal input to scalar::spec_resolve_scalar, not necessarily a legal result.
     pub scalar_choices: spec_fn(nat) -> int,
     pub coords: ThreadCoords,
+    // Keys are parameter IDs, not byte offsets. Binding an ID at one width does
+    // not bind it at the other; a load consults only its own map.
     pub params_u32: Map<u32, u32>,
     pub params_u64: Map<u32, u64>,
 }
@@ -157,6 +168,10 @@ pub ghost struct ThreadState {
     pub pc: nat,
     /// Number of committed F32 arithmetic instructions, independent of the static PC.
     pub scalar_ordinal: nat,
+    // Zero-based IDs are local to each bank: r[0] and f[0] are independent.
+    // p holds predicates; h, r and rd hold 16-, 32- and 64-bit words. The f
+    // bank holds encodings, so Some(0) is +0, None is not a floating value,
+    // and moving a word need not establish that it encodes a finite number.
     pub p: Seq<Option<bool>>,
     pub h: Seq<Option<int>>,
     pub r: Seq<Option<int>>,
@@ -206,6 +221,9 @@ pub open spec fn spec_fault_eq(a: StepFault, b: StepFault) -> bool {
     }
 }
 
+// Extensional equality (=~=) compares sequences by length and elements and
+// maps by domain and values there. An absent byte differs from a stored zero.
+// Even with identical data and PC, different ordinals can read different requests.
 pub open spec fn spec_state_eq(a: ThreadState, b: ThreadState) -> bool {
     &&& a.pc == b.pc
     &&& a.scalar_ordinal == b.scalar_ordinal
@@ -230,6 +248,9 @@ pub open spec fn spec_outcome_eq(a: StepOutcome, b: StepOutcome) -> bool {
 // ============================================================================
 // 2. Concrete Arithmetic & Bitwise Semantics
 // ============================================================================
+// Intermediate products and differences use unbounded int. The positive modulus
+// gives an unsigned residue even for subtraction: 7 - 8 becomes 2^32 - 1.
+// Comparisons and right shifts then see this nonnegative word, not signed -1.
 pub open spec fn spec_wrap32(x: int) -> int {
     x % 4294967296
 }
@@ -255,6 +276,8 @@ pub open spec fn spec_and_low(a: int, b: int, bits: nat) -> int
     }
 }
 
+// As for conjunction, process the least significant pair first. Division drops
+// that pair; doubling the recursive answer puts the remaining bits back in place.
 pub open spec fn spec_xor_low(a: int, b: int, bits: nat) -> int
     decreases bits,
 {
@@ -278,6 +301,9 @@ pub open spec fn spec_xor_b32(a: int, b: int) -> int {
     spec_xor_low(a, b, 32) % 4294967296
 }
 
+// Each left shift discards the outgoing high bit; each unsigned right shift
+// drops the low bit by division. Neither wrapper masks the count to five bits:
+// shifting 1 left by 32 gives 0, whereas shifting it by 0 gives 1.
 pub open spec fn spec_shl_iter(a: int, steps: nat) -> int
     decreases steps,
 {
@@ -352,6 +378,9 @@ pub open spec fn spec_bytes_initialized(mem: Map<int, int>, addr: int, width: na
     }
 }
 
+// This is a decoder, not a checked load. Map indexing alone does not establish
+// membership. spec_load_global_f32 rules out holes first, so a missing byte is
+// never interpreted as padding. Bytes 44 33 22 11 (hex) decode to 0x11223344.
 /// Little-endian 32-bit read from initialized bytes at `addr`.
 pub open spec fn spec_load_u32_le(mem: Map<int, int>, addr: int) -> int {
     (mem[addr] % 256 + (mem[addr + 1] % 256) * 256 + (mem[addr + 2] % 256) * 65536 + (mem[addr + 3]
@@ -366,6 +395,8 @@ pub open spec fn spec_store_u32_le(mem: Map<int, int>, addr: int, word: int) -> 
     m2.insert(addr + 3, (word / 16777216) % 256)
 }
 
+// The implication constrains only present keys. Even the empty map qualifies;
+// neither allocated buffer ranges nor read/write permissions follow from it.
 pub open spec fn spec_mem_well_formed(mem: Map<int, int>) -> bool {
     forall|k: int| #[trigger]
         mem.dom().contains(k) ==> 0 <= k && k < 18446744073709551616 && 0 <= mem[k] && mem[k] < 256
@@ -416,6 +447,9 @@ pub open spec fn spec_initial_state_for_program(
     )
 }
 
+// The trigger tells the solver when to apply the universal bound: a lookup
+// seq[i] exposes the fact for that i, provided the index is in range. None
+// satisfies the invariant but still faults when read as an operand.
 pub open spec fn spec_opt_seq_bounded(seq: Seq<Option<int>>, bound: int) -> bool {
     forall|i: int|
         0 <= i < seq.len() ==> match #[trigger] seq[i] {
@@ -424,6 +458,9 @@ pub open spec fn spec_opt_seq_bounded(seq: Seq<Option<int>>, bound: int) -> bool
         }
 }
 
+// Representation only. Predicate values already have type bool. Register
+// counts, whether pc can fetch, and which operands are initialized are separate
+// questions, so preservation of this predicate alone does not imply progress.
 pub open spec fn spec_state_well_formed(s: ThreadState) -> bool {
     &&& spec_opt_seq_bounded(s.h, 65536)
     &&& spec_opt_seq_bounded(s.r, 4294967296)
@@ -451,6 +488,8 @@ pub open spec fn spec_state_reg_counts_match(s: ThreadState, prog: &KernelProgra
 // ============================================================================
 // 5. Operand Readers & Per-Instruction Evaluation
 // ============================================================================
+// A conditional guarantee: if evaluation succeeds, its value fits the bank.
+// An Err has no value to commit; the bound proves nothing about fault freedom.
 pub open spec fn spec_result_int_in_range(res: Result<int, StepFault>, bound: int) -> bool {
     match res {
         Ok(v) => 0 <= v && v < bound,
@@ -649,6 +688,8 @@ pub open spec fn spec_eval_and_b32(s: ThreadState, src_r: Reg32, mask: u32) -> R
     }
 }
 
+// Both select forms choose a value, not a control-flow path. Even when pred
+// is false, an invalid a faults before b can supply the selected value.
 /// Predicate-first fault precedence: `pred` is read before the `a_u32` and `b_u32` operands.
 pub open spec fn spec_eval_selp_u32(
     s: ThreadState,
@@ -722,6 +763,9 @@ pub open spec fn spec_eval_add_u64_imm(s: ThreadState, lhs_rd: Reg64, imm64: u64
     }
 }
 
+// Two unsigned 32-bit operands have product at most (2^32 - 1)^2, so the
+// wide result retains the high half discarded by MulLoU32. A later AddU64
+// of a base address can still wrap, as in the access sequence in address.rs.
 pub open spec fn spec_eval_mul_wide_u32(
     s: ThreadState,
     lhs_r: Reg32,
@@ -751,6 +795,9 @@ pub open spec fn spec_eval_setp_u32(
     }
 }
 
+// Arithmetic may already have wrapped the base, but the four-byte transfer
+// itself cannot straddle 2^64. The last possible start is 2^64 - 4. Starting
+// at 2^64 - 1 fails the range check before alignment or initialization matters.
 pub open spec fn spec_load_global_f32(s: ThreadState, addr_rd: Reg64) -> Result<int, StepFault> {
     match spec_current_rd(s, addr_rd) {
         Err(f) => Err(f),
@@ -767,6 +814,9 @@ pub open spec fn spec_load_global_f32(s: ThreadState, addr_rd: Reg64) -> Result<
     }
 }
 
+// A store needs the source word, not the old destination bytes. The four
+// insertions produce one new map only on success. Another address register
+// naming the same bytes sees the write until another store replaces them.
 pub open spec fn spec_store_global_f32(s: ThreadState, addr_rd: Reg64, val_f: RegF32) -> Result<
     ThreadState,
     StepFault,
@@ -805,6 +855,10 @@ pub open spec fn spec_set_p(s: ThreadState, id: u32, val: bool) -> ThreadState {
     ThreadState { p: s.p.update(id as int, Some(val)), ..s }
 }
 
+// The setters above perform no validation. Each commit helper checks the
+// destination before inspecting the pure result computed from the old state.
+// Thus an invalid destination wins even over Err, and an in-place add reads
+// the old destination as a source before replacing it.
 pub open spec fn spec_commit_r(
     s: ThreadState,
     dst: Reg32,
@@ -865,6 +919,9 @@ pub open spec fn spec_commit_p(
     }
 }
 
+// Transport refers to F32 data flow, not an absence of computation: integer
+// address arithmetic and comparisons can still change which word gets copied.
+// ideal::transport_lines checks this restriction across the entire flat body.
 /// Instructions without floating-point arithmetic or narrowing.
 pub open spec fn spec_transport_inst(inst: KernelInst) -> bool {
     match inst {
@@ -985,6 +1042,8 @@ pub open spec fn spec_exec_inst(inst: KernelInst, ctx: ThreadContext, s: ThreadS
             spec_commit_f(s, dst_f, spec_load_global_f32(s, addr_rd))
         },
         KernelInst::StGlobalF32 { addr_rd, val_f } => { spec_store_global_f32(s, addr_rd, val_f) },
+        // Resolve against s, not the incremented state. Only an Ok carries the
+        // new ordinal out; on Err, spec_step returns the original s unchanged.
         _ => match scalar::spec_scalar_dst(inst) {
             Some(dst) => spec_commit_f(
                 ThreadState { scalar_ordinal: s.scalar_ordinal + 1, ..s },
@@ -999,6 +1058,9 @@ pub open spec fn spec_exec_inst(inst: KernelInst, ctx: ThreadContext, s: ThreadS
 // ============================================================================
 // 7. Flat Control Flow & Concrete Step Relation
 // ============================================================================
+// A target is an ID, not a PC. Search starts at line zero even for backward
+// branches. It stops at the first match, without needing uniqueness as a
+// premise; proving the module has unique labels is a separate structural task.
 /// First line index carrying `Label { id: target }`, if any.
 pub open spec fn spec_find_label(lines: Seq<FlatPtxLine>, target: u32) -> Option<nat> {
     spec_find_label_from(lines, target, 0)
@@ -1025,6 +1087,9 @@ pub open spec fn spec_with_pc(s: ThreadState, pc: nat) -> ThreadState {
     ThreadState { pc, ..s }
 }
 
+// A taken branch lands on the label itself. Fetching that label changes no
+// data but consumes a Next step. Ret instead stops at its own PC; falling off
+// the last line is not an implicit Ret and faults on the next fetch.
 /// One concrete step of a single thread executing `lines` under `ctx`.
 pub open spec fn spec_step(
     lines: Seq<FlatPtxLine>,
@@ -1045,6 +1110,8 @@ pub open spec fn spec_step(
                 None => StepOutcome::Faulted(s, StepFault::MissingLabel { target_label }),
             },
             FlatPtxLine::BranchIf { pred, negated, target_label } => {
+                // Even fallthrough requires a resolvable label. Once found, the
+                // branch is taken exactly when the predicate differs from negated.
                 match spec_find_label(lines, target_label) {
                     None => StepOutcome::Faulted(s, StepFault::MissingLabel { target_label }),
                     Some(j) => match spec_current_p(s, pred) {
@@ -1108,6 +1175,8 @@ pub open spec fn spec_fault_is(
     }
 }
 
+// This total projection loses the outcome tag. Its fallback is not a no-op
+// transition: use spec_is_next or spec_step_is_next to justify advancing.
 /// The successor state if the step is `Next`; otherwise returns `s`.
 pub open spec fn spec_next_state(
     lines: Seq<FlatPtxLine>,
@@ -1123,6 +1192,9 @@ pub open spec fn spec_next_state(
 // ============================================================================
 // 8. Finite Trace Relation
 // ============================================================================
+// n is not a timeout. At zero the next fetch must already stop; at positive
+// n an early stop invalidates the proposed length. Thus an immediate fault and
+// an immediate return both have length zero but different outcome tags.
 /// Reaches a terminal or fault outcome after exactly `n` successful `Next` steps followed
 /// by one final step that is not `Next`.
 pub open spec fn spec_trace_ends(
@@ -1150,6 +1222,9 @@ pub open spec fn spec_trace_ends(
 // ============================================================================
 // 8b. Declarative Global Memory Event Trace
 // ============================================================================
+// Distinguish the zero-based position in the event list from step_index and
+// pc. A branch to a label at line 8 followed by a load at line 9 can make
+// event 0 occur at step 2, PC 9. None of these steps consumes a scalar choice.
 /// One committed global memory access observed by the concrete operational step relation.
 /// `step_index` counts successful steps, not accesses. `addr` is a byte address; `bytes`
 /// lists the `width` transferred bytes in increasing address order.
@@ -1172,6 +1247,9 @@ pub open spec fn spec_mem_bytes_le(mem: Map<int, int>, addr: int) -> Seq<int> {
     seq![mem[addr] % 256, mem[addr + 1] % 256, mem[addr + 2] % 256, mem[addr + 3] % 256]
 }
 
+// The caller supplies a step number here, not evidence that the state is
+// reachable then. The collector supplies consecutive numbers; the provenance
+// proof connects each recorded number back to its reached pre-state.
 /// Only the fetched instruction of a successful step can commit an access. Branches
 /// select which PCs are reached via `spec_step`; neither a skipped arm nor a failing
 /// instruction contributes an event. Operand reads use the state before the commit.
@@ -1232,7 +1310,9 @@ pub open spec fn spec_trace_outcome(
     spec_step(lines, ctx, spec_trace_state_after(lines, ctx, s, n))
 }
 
-/// Ordered event sequence generated step-by-step along the first `n` successful `Next` steps.
+/// Collect at most `n` steps. `step_base` advances on every `Next`, even when the
+/// event list gains no element. An early stop yields an empty suffix, so the
+/// collector alone cannot certify a run length or distinguish a fault from `Ret`.
 pub open spec fn spec_collect_trace_events_from(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -1288,6 +1368,9 @@ pub open spec fn spec_trace_events(
     &&& events == spec_collect_trace_events(lines, ctx, s0, n)
 }
 
+// If asked for more steps than exist, recursion stops at the first non-Next
+// state. Consequently spec_trace_outcome can repeat an endpoint at a larger
+// index, while spec_trace_ends accepts only its actual length.
 /// State reached after `steps` successful `Next` steps from `s0` when those steps exist.
 pub open spec fn spec_trace_state_after(
     lines: Seq<FlatPtxLine>,
@@ -1307,6 +1390,10 @@ pub open spec fn spec_trace_state_after(
     }
 }
 
+// Check each list position i by replaying from this suffix's starting state.
+// The event carries an absolute step number, so subtract step_base to obtain
+// the local replay length. Strict order rules out duplicates, not omissions;
+// lemma_trace_events_complete supplies the converse for committed accesses.
 /// Event indices are strictly increasing within the successful prefix. Each event
 /// identifies the instruction fetched in the state actually reached at that step.
 pub open spec fn spec_trace_events_have_provenance(
@@ -1331,6 +1418,9 @@ pub open spec fn spec_trace_events_have_provenance(
 // ============================================================================
 // 9. Sound Step Lemmas
 // ============================================================================
+// The relations compare a proposed state or outcome to a computed one. To
+// compare two proposals, reverse the first comparison and compose through the
+// computed value. The fault cases retain payloads such as the missing byte.
 proof fn lemma_state_eq_refl(a: ThreadState)
     ensures
         spec_state_eq(a, a),
@@ -1547,6 +1637,9 @@ pub proof fn lemma_step_next_state_unique(
     }
 }
 
+// Fixing ctx fixes the entire request stream. Both witnesses must follow
+// the same computed successor at each positive length. This does not supply
+// an endpoint or compare endpoints under different streams.
 /// A trace of a fixed length has at most one terminal or fault outcome.
 pub proof fn lemma_trace_ends_deterministic(
     lines: Seq<FlatPtxLine>,
@@ -1686,6 +1779,9 @@ pub proof fn lemma_trace_ends_events_adequate_unique(
             ),
         spec_outcome_eq(spec_trace_outcome(lines, ctx, s0, n), outcome),
 {
+    // First show spec_trace_outcome passes the exact-length test.
+    // Sequence uniqueness then follows from equality to the same collector;
+    // determinacy ties that endpoint to the supplied outcome, even for faults.
     lemma_trace_ends_with_outcome_fn(lines, ctx, s0, n, outcome);
     lemma_trace_ends_deterministic(
         lines,
@@ -1714,6 +1810,8 @@ proof fn lemma_trace_length_unique(
         n == m,
     decreases n,
 {
+    // If exactly one count were zero the same fetch would have to stop and
+    // advance. Otherwise strip a shared Next until both counts reach zero.
     if n > 0 && m > 0 {
         match spec_step(lines, ctx, s) {
             StepOutcome::Next(t) => lemma_trace_length_unique(
@@ -1843,6 +1941,9 @@ pub proof fn lemma_find_label_from_complete(
     }
 }
 
+// machine::spec_branches_well_scoped supplies a witness for each branch.
+// The chosen j need not be the first match: any witness in the unsearched
+// suffix suffices for completeness. Soundness separately bounds the actual PC.
 /// Any branch line in a well-scoped sequence has a resolving label lookup.
 pub proof fn lemma_branch_target_resolves(lines: Seq<FlatPtxLine>, i: int, target: u32)
     requires
@@ -1945,6 +2046,9 @@ pub proof fn lemma_initial_state_well_formed(prog: &KernelProgram, mem: Map<int,
 // ============================================================================
 // 10. Arithmetic Bound Lemmas
 // ============================================================================
+// These lemmas justify the representation invariant, not absence of overflow.
+// For wrapped results the outer modulus alone gives the bound. For a value
+// selected unchanged (e.g. MinU32) the proof needs bounds on the inputs.
 proof fn lemma_wrap32_bounded(x: int)
     ensures
         0 <= spec_wrap32(x) && spec_wrap32(x) < 4294967296,
@@ -2111,6 +2215,9 @@ proof fn lemma_current_f_bounded(s: ThreadState, reg: RegF32)
     lemma_read_opt_int_bounded(s.f, reg.id, RegisterBank::F32, 4294967296);
 }
 
+// Prove the new invariant at an arbitrary lookup in the updated sequence.
+// At idx use the computed value's bound; everywhere else rewrite to seq[i]
+// so the old invariant applies. No other slot must be initialized.
 proof fn lemma_opt_seq_bounded_update(seq: Seq<Option<int>>, idx: int, val: int, bound: int)
     requires
         spec_opt_seq_bounded(seq, bound),
@@ -2264,6 +2371,9 @@ proof fn lemma_store_u32_le_wf(mem: Map<int, int>, addr: int, word: int)
     let m1 = m0.insert(addr + 1, (word / 256) % 256);
     let m2 = m1.insert(addr + 2, (word / 65536) % 256);
     let m3 = m2.insert(addr + 3, (word / 16777216) % 256);
+    // Work backward from the final domain: each new key gets a bounded byte
+    // from its insertion, and every other key must already occur in mem. The
+    // address premise covers all four keys, including a newly added last byte.
     assert forall|k: int| #[trigger] m3.dom().contains(k) implies 0 <= k && k < 18446744073709551616
         && 0 <= m3[k] && m3[k] < 256 by {
         if k == addr + 3 {
@@ -2314,6 +2424,9 @@ proof fn lemma_store_global_f32_preserves_shape(s: ThreadState, addr_rd: Reg64, 
     }
 }
 
+// Read each register case in two parts: bound the successful evaluation,
+// then apply the bank's commit lemma. Empty error cases are intentional:
+// Err carries no replacement state. spec_step later pairs it with the old one.
 /// Executing any instruction from a well-formed state either faults or preserves state
 /// well-formedness, register lengths, and `pc`.
 pub proof fn lemma_exec_inst_result_well_formed(
@@ -2600,6 +2713,8 @@ pub proof fn lemma_exec_inst_result_well_formed(
             lemma_store_global_f32_preserves_shape(s, addr_rd, val_f);
         },
         _ => if let Some(dst) = scalar::spec_scalar_dst(inst) {
+            // A request can be any int. It is the resolved word, not the
+            // request, whose bound permits this update of the F32 bank.
             scalar::lemma_scalar_word(inst, ctx, s);
             lemma_commit_f_preserves_shape(
                 ThreadState { scalar_ordinal: s.scalar_ordinal + 1, ..s },
@@ -2655,6 +2770,9 @@ pub proof fn lemma_unsupported_inst_faults(inst: KernelInst, ctx: ThreadContext,
     }
 }
 
+// The upper bound is inclusive because fallthrough can reach lines.len().
+// Branches need lookup soundness only on a hit: a miss faults without moving
+// the PC. No assumption about well-scoped branches is needed for preservation.
 /// One concrete step preserves state well-formedness, register lengths, and the program
 /// counter bound whenever the input lies in `[0, lines.len()]`.
 pub proof fn lemma_step_result_well_formed(
@@ -2761,6 +2879,10 @@ proof fn lemma_mem_bytes_le_shape(mem: Map<int, int>, addr: int)
     }
 }
 
+// The two implications partition events by direction. A load explains both
+// its bytes and the new register from the old map. A store explains both its
+// bytes and the new map from the old register. Neither establishes ownership:
+// effects::f32_accesses_allowed checks the trace against declared buffers.
 /// Address, transferred bytes, and committed state are tied to the same fetched
 /// instruction. Reads use initialized memory; writes use the source register bits.
 pub open spec fn spec_mem_event_fields(
@@ -2843,6 +2965,9 @@ pub proof fn lemma_step_mem_event_fields(
 {
     match lines[s.pc as int] {
         FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { dst_f, addr_rd } } => {
+            // The event guard required Next. Work backward through commit to
+            // exclude every load error, then turn the failed search for a hole
+            // into positive evidence for all four byte lookups.
             assert(spec_load_global_f32(s, addr_rd) is Ok);
             assert(spec_first_uninit_byte(s.mem, e.addr, 4) == None);
             lemma_first_uninit_byte_none_iff_initialized(s.mem, e.addr, 4);
@@ -2910,6 +3035,9 @@ proof fn lemma_collect_trace_events_provenance_from(
         let rest = spec_collect_trace_events_from(lines, ctx, t, step_base + 1, (n - 1) as nat);
         lemma_collect_trace_events_provenance_from(lines, ctx, t, step_base + 1, (n - 1) as nat);
         let head = spec_step_mem_event(lines, ctx, s, step_base);
+        // Removing the first step always shifts the time origin by one but
+        // shifts list positions by offset (zero or one). Inducting with an
+        // arbitrary step_base keeps the tail's recorded step numbers intact.
         let offset: int = if head is Some {
             1
         } else {
@@ -2935,6 +3063,9 @@ proof fn lemma_collect_trace_events_provenance_from(
                 assert(e.step_index == step_base);
             } else {
                 assert(0 <= i - offset < rest.len());
+                // Naming the tail lookup instantiates the induction hypothesis
+                // for that event. Its lower bound justifies subtracting the
+                // new origin before converting the replay length to nat.
                 assert(e == rest[i - offset]);
                 assert(step_base + 1 <= e.step_index);
                 assert(spec_trace_state_after(lines, ctx, s, (e.step_index - step_base) as nat)
@@ -2947,6 +3078,8 @@ proof fn lemma_collect_trace_events_provenance_from(
             }
             assert forall|j: int| i < j < events.len() implies e.step_index
                 < #[trigger] events[j].step_index by {
+                // Since j > i, j is always in the tail. For a head event the
+                // tail's lower bound suffices; otherwise use its strict order.
                 assert(0 <= j - offset < rest.len());
                 assert(events[j] == rest[j - offset]);
             }
@@ -2988,6 +3121,9 @@ pub proof fn lemma_trace_events_provenance(
     }
 }
 
+// Induct on the distance k to the chosen step, not its unknown list position.
+// Increasing step_base and decreasing k preserves the absolute timestamp.
+// Only a preceding access shifts the witness index in the returned sequence.
 /// The converse: even a store of unchanged bytes cannot be omitted from a finite trace.
 proof fn lemma_collect_trace_events_complete(
     lines: Seq<FlatPtxLine>,
@@ -3137,6 +3273,9 @@ proof fn lemma_store_u32_le_same_bytes(mem: Map<int, int>, addr: int, word: int)
     broadcast use vstd::map::group_map_lemmas, vstd::seq::group_seq_lemmas;
 
     reveal_with_fuel(spec_bytes_initialized, 6);
+    // Unfolding the fixed four-byte check shows insertion adds no keys.
+    // Well-formedness is needed too: agreement modulo 256 implies agreement
+    // with the old map value only because that value is already a byte.
     assert(mem.dom().contains(addr));
     assert(mem.dom().contains(addr + 1));
     assert(mem.dom().contains(addr + 2));
@@ -3243,6 +3382,9 @@ proof fn lemma_loop2_no_trace_ends(
 
     reveal_with_fuel(spec_find_label_from, 5);
     assert(spec_find_label(lines, 0) == Some(0));
+    // Prove the claim at both PCs together. One step switches cases, so
+    // induction on the proposed finite length needs no parity argument.
+    // The decreasing measure belongs to the proof, not the looping thread.
     let s0_next = spec_with_pc(s0, 1);
     let s1_next = spec_with_pc(s1, 0);
     assert(spec_step(lines, ctx, s0) == StepOutcome::Next(s0_next));
@@ -3281,6 +3423,8 @@ spec fn ex_inst(inst: KernelInst) -> FlatPtxLine {
     FlatPtxLine::Inst { inst }
 }
 
+// A fixture for local step proofs, not a valid launch witness: even the
+// grid extents are zero. The proofs below supply just the data each step reads.
 spec fn ex_zero_context() -> ThreadContext {
     ThreadContext {
         target_arch: TargetArch::Sm90a,
@@ -3438,6 +3582,9 @@ proof fn lemma_example_branches_resolve()
 proof fn example_branch_taken() {
     reveal_with_fuel(spec_find_label_from, 5);
     reveal_with_fuel(spec_trace_ends, 5);
+    // The fetched PCs are 0, 4, 5, 6, 7. Both labels count toward the four
+    // Next steps; the final Ret does not. Fuel above unfolds the definitions
+    // for this proof, not a runtime limit on label search or execution.
     let lines = ex_two_branches();
     lemma_example_branches_resolve();
     assert(spec_branches_well_scoped(lines));
@@ -3856,6 +4003,8 @@ proof fn example_memory_and_pc_faults() {
         StepFault::MisalignedAccess { addr: 6, align_bytes: 4 },
     ));
 
+    // This address fits rd and is also misaligned. It is the transfer end,
+    // not the register value, that exceeds the address space.
     let out_of_range = ex_state(
         0,
         Seq::empty(),
@@ -3960,6 +4109,8 @@ proof fn example_selp_predicate_precedence() {
         s_f_pred_uninit,
         StepFault::UninitializedRegister { bank: RegisterBank::Pred, id: 0 },
     ));
+    // False would select f[0], itself uninitialized. The out-of-range f[5]
+    // still wins because the first data operand is checked even when unused.
     let s_f_pred_false = ex_state(
         0,
         seq![Some(false)],
@@ -3976,8 +4127,9 @@ proof fn example_selp_predicate_precedence() {
     ));
 }
 
-/// Protected same-value write: the target bytes already equal the stored bytes, yet the
-/// committed trace contains a write event with the actual operand address/width/bytes.
+/// A same-value write would matter even at a protected address: the committed
+/// trace contains the actual operand address, width and bytes. This example
+/// establishes observability, not a protection policy for address 16.
 proof fn example_trace_same_value_store_protected() {
     reveal_with_fuel(spec_trace_ends, 2);
     reveal_with_fuel(spec_collect_trace_events_from, 2);
@@ -4037,6 +4189,9 @@ proof fn example_trace_same_value_store_protected() {
     assert(events[0].bytes =~= seq![0x44, 0x33, 0x22, 0x11]);
 }
 
+// Compare the next two proofs: both executions return after two Next steps.
+// One spends the second step on a label, the other on a store. Neither the
+// length nor the presence of a store in the program determines its effects.
 spec fn ex_guarded_store() -> Seq<FlatPtxLine> {
     seq![
         FlatPtxLine::BranchIf { pred: ex_pred(0), negated: false, target_label: 3 },
@@ -4237,6 +4392,9 @@ proof fn example_divergence_no_trace_witness() {
     assert forall|n: nat, outcome: StepOutcome| !spec_trace_ends(lines, ctx, s0, n, outcome) by {
         lemma_loop2_no_trace_ends(lines, ctx, s0, s1, n, outcome);
     }
+    // Although every finite prefix is access-free, even the empty event
+    // sequence would require an endpoint. Contrast the fault at length zero
+    // in example_failed_store_no_committed_write.
     assert forall|n: nat, events: Seq<MemoryEvent>|
         !spec_trace_events(lines, ctx, s0, n, events) by {
         if spec_trace_events(lines, ctx, s0, n, events) {

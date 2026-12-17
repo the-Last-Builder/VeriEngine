@@ -1,5 +1,9 @@
 //! Scalar F32 outcomes of the fetched instruction. A stream requests codes; it cannot
-//! change the target, operands, allowed set, or whether an instruction can commit.
+//! change the target, operands, allowed set, or whether an instruction can commit
+//! from a fixed pre-state. Follow `spec_scalar_result` into the hardware numerical
+//! relations, then `spec_scalar_word` back to `spec_exec_inst` for the commit.
+//! `lemma_dynamic_replay` explains why one fixed stream per run suffices when
+//! `satisfaction::lemma_kernel_execution_choices` ranges over every stream.
 use super::*;
 use verikernel_hardware_numerics::scalar::*;
 use verikernel_hardware_numerics::*;
@@ -18,6 +22,9 @@ pub open spec fn spec_resolve_scalar(result: ScalarResult, request: int) -> Resu
         ScalarResult::Finite(codes) => if codes.contains(request) {
             Ok(request)
         } else if exists|y: int| codes.contains(y) {
+            // Logical choice gives a member because existence was established.
+            // No particular fallback (smallest code, nearest value, etc.) is
+            // promised. To obtain a specific allowed code, request it directly.
             Ok(choose|y: int| codes.contains(y))
         } else {
             Err(StepFault::UnsupportedScalar)
@@ -25,6 +32,10 @@ pub open spec fn spec_resolve_scalar(result: ScalarResult, request: int) -> Resu
     }
 }
 
+// For any result, varying the request reaches exactly the allowed codes:
+// every allowed request succeeds unchanged, and every success is allowed.
+// This is a membership guarantee, not a width or finiteness theorem about
+// arbitrary sets of integers. lemma_scalar_word uses the actual instruction.
 pub proof fn lemma_resolve_scalar(result: ScalarResult, request: int)
     ensures
         result.allows(request) ==> spec_resolve_scalar(result, request) == Ok(request),
@@ -55,6 +66,10 @@ pub open spec fn spec_scalar_dst(inst: KernelInst) -> Option<RegF32> {
     }
 }
 
+// There are two layers of failure. Err reports an operand or opcode fault;
+// Ok means evaluation reached the target relation, which can itself return
+// Exceptional or Unsupported. An initialized infinity is a readable encoding,
+// so a later missing source can still prevent numerical evaluation entirely.
 /// Left-to-right faults take precedence over numerical evaluation. All reads are from
 /// the same pre-state, including when the destination is also a source.
 #[verifier::opaque]
@@ -103,6 +118,9 @@ pub open spec fn spec_scalar_result(inst: KernelInst, arch: TargetArch, s: Threa
     }
 }
 
+// Only this lookup connects the numerical relation to the request stream.
+// The target comes from ctx and the operands from the instruction and s.
+// The request proposes raw bits, not an ideal value or a result list index.
 pub open spec fn spec_scalar_word(inst: KernelInst, ctx: ThreadContext, s: ThreadState) -> Result<
     int,
     StepFault,
@@ -128,6 +146,9 @@ pub proof fn lemma_scalar_word(inst: KernelInst, ctx: ThreadContext, s: ThreadSt
     if let Ok(result) = spec_scalar_result(inst, ctx.target_arch, s) {
         lemma_resolve_scalar(result, (ctx.scalar_choices)(s.scalar_ordinal));
         if let Ok(y) = spec_scalar_word(inst, ctx, s) {
+            // Expose the otherwise opaque dispatch only after success. Now
+            // membership refers to a concrete hardware_numerics relation, so
+            // its finite-code constraints apply even without a state invariant.
             reveal(spec_scalar_result);
             lemma2_to64();
             match inst {
@@ -150,6 +171,10 @@ pub proof fn lemma_scalar_word(inst: KernelInst, ctx: ThreadContext, s: ThreadSt
     }
 }
 
+// The last equivalence says that for a valid destination, a request is
+// allowed iff the step succeeds and writes that very code. A disallowed
+// request can still produce Next with a different value (see example_max_f32).
+// The index argument is an event timestamp, not the request ordinal.
 /// A committed scalar step updates only the destination, PC and dynamic ordinal.
 /// Invalid destinations precede source and numerical faults, none of which commit.
 pub proof fn lemma_scalar_step(
@@ -203,6 +228,10 @@ pub proof fn lemma_scalar_step(
     }
 }
 
+// Compare streams at the same state. If the ordinal stays put, even the
+// current entry may differ: success of resolution depends on nonemptiness,
+// not on the request. For a consuming step, agreement at just that entry
+// suffices. This local argument does not require equality of entire streams.
 /// Only a successful arithmetic step consumes a choice. All other steps, including
 /// numerical faults, are identical under arbitrary stream changes.
 pub proof fn lemma_step_choices(
@@ -282,6 +311,10 @@ proof fn lemma_trace_successor(
     }
 }
 
+// At step i, the constant function supplies requests(i) regardless of the
+// current ordinal. Compare the full outcome as well as the state: repeating
+// a terminal state alone would not distinguish a fault from a normal return.
+// spec_trace_outcome here can be Next; this is not an endpoint assertion.
 pub open spec fn spec_replays(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -301,6 +334,10 @@ pub open spec fn spec_replays(
         }
 }
 
+// Quantifier order: for each path and request history satisfying the local
+// recurrence, there exists a single stream that agrees at every index i.
+// It may depend on the whole history, but cannot be reselected for each prefix.
+// The recurrence is a premise, not permission to prescribe arbitrary states.
 /// Compress arbitrary per-step requests, possibly chosen adaptively, into one stream
 /// indexed only by successful arithmetic commits. The same stream replays *every*
 /// prefix, including infinite runs and repeated visits to the same PC. A finite run
@@ -331,6 +368,10 @@ pub proof fn lemma_dynamic_replay(
             ctx.scalar_choices,
         );
     }
+    // Several steps can start at ordinal k, but only one can leave it.
+    // For example, four successful steps (move, F32 add, store, F32 max)
+    // from ordinal zero use requests(1) and requests(3) at entries 0 and 1.
+    // Unconsumed entries may keep the original stream's values.
     let consumes = |i: nat, k: nat| path(i).scalar_ordinal == k && path(i + 1).scalar_ordinal > k;
     let choices = |k: nat|
         if exists|i: nat| #[trigger] consumes(i, k) {
@@ -348,6 +389,9 @@ pub proof fn lemma_dynamic_replay(
         let k = path(i).scalar_ordinal;
         if path(i + 1).scalar_ordinal > k {
             assert(consumes(i, k));
+            // The chosen consumer j must be i: after the earlier of two
+            // distinct consumers, monotonicity would force the later one to
+            // start above k. No analogous argument would work for a loop PC.
             let j = choose|j: nat| #[trigger] consumes(j, k);
             if i < j {
                 lemma_ordinal_monotone(path, i + 1, j);
@@ -359,6 +403,9 @@ pub proof fn lemma_dynamic_replay(
         }
         lemma_step_choices(lines, spec_with_choices(ctx, |_: nat| requests(i)), path(i), choices);
     }
+    // So far replay agrees when started at each supplied path(i). Convert
+    // that pointwise step equality into a recurrence, then induct from path(0)
+    // to show replay actually reaches each of those states.
     assert forall|i: nat| #[trigger] spec_next_state(lines, replay, path(i)) == path(i + 1) by {
         assert(path(i + 1) == spec_next_state(
             lines,
@@ -388,10 +435,16 @@ proof fn lemma_replay_prefix(
     hide(spec_step);
     if i > 0 {
         lemma_replay_prefix(lines, ctx, path, (i - 1) as nat);
+        // spec_trace_state_after recurses by removing the first step. The
+        // successor lemma instead exposes the last step, exactly where the
+        // induction hypothesis and the path recurrence meet.
         lemma_trace_successor(lines, ctx, path(0), (i - 1) as nat);
     }
 }
 
+// Two adjacent encodings around 1/3 both meet this profile's approximation
+// predicate. Requesting each checks that resolution does not collapse a set
+// to one preferred answer. RcpApproxFtzF32 is still absent from spec_scalar_dst.
 /// Reciprocal is a multi-result control for resolution, not an executable instruction.
 proof fn example_scalar_choices() {
     reveal(vstd::arithmetic::power::pow);
@@ -423,6 +476,10 @@ proof fn example_scalar_choices() {
     ));
 }
 
+// Separate the numerical facts from register execution. rn_cell tests the
+// rounding cell of each proposed encoding; the profile bounds are additional
+// conditions. The calculations use exact rationals, not host F32 arithmetic.
+// These checks are consequences of the model, not measurements of a device.
 proof fn lemma_fma_example_results()
     ensures
         ({
@@ -528,6 +585,10 @@ proof fn example_fma_rn_f32() {
         lhs_f: ex_f(0),
         rhs_f32: F32Operand::Reg { reg: ex_f(2) },
     };
+    // The exact product 1 - 2^-46 is much closer to 1 than to the preceding
+    // F32 value 1 - 2^-24. The split add reads that rounded 1, losing the
+    // residual that the fused operation retains. The two commits also use
+    // distinct stream entries even though the same initial registers are used.
     let split = seq![ex_inst(mul), ex_inst(add), FlatPtxLine::Ret];
     let requests = spec_with_choices(
         ctx,
@@ -596,6 +657,10 @@ proof fn example_max_f32() {
     assert(spec_next_state(lines, ctx, s).f[0] == Some(0int));
 }
 
+// With just f[0] and f[1] declared, a destination of f[2] fails first.
+// The FMA instead has a valid destination. Initializing its first operand
+// with infinity exposes the missing second operand, then the invalid third;
+// none of the three FMA attempts reaches the numerical relation.
 proof fn example_scalar_operand_precedence(ctx: ThreadContext) {
     reveal(spec_scalar_result);
     let s = spec_initial_state_for_counts(0, 0, 0, 0, 2, Map::empty());
