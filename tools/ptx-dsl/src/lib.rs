@@ -1,7 +1,8 @@
 //! Zero-dependency pure-`std` authoring eDSL for canonical NVIDIA Hopper (`sm_90`/`sm_90a`)
 //! and Blackwell (`sm_120a`) PTX kernels.
 //!
-//! The builder emits PTX only. Its output is untrusted and requires independent verification.
+//! Use `KernelBuilder::finish_with_hints` to retain optional expansion candidates alongside PTX.
+//! Both outputs are untrusted and require independent checking.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]

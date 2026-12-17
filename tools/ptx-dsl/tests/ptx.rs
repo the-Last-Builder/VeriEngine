@@ -9,7 +9,9 @@ use verikernel_dsl::{
 
 fn assert_sequence(kb: KernelBuilder, lines: &[&str]) {
     let (ptx, size) = kb.clone().finish();
-    assert_eq!(kb.finish(), (ptx.clone(), size));
+    assert_eq!(kb.clone().finish(), (ptx.clone(), size));
+    let (with_hints, bytes, _) = kb.finish_with_hints();
+    assert_eq!((&with_hints, bytes), (&ptx, size));
     let mut actual = ptx.lines().map(str::trim);
     for &line in lines {
         assert!(
@@ -40,6 +42,12 @@ fn nested_control_flow_preserves_label_order_and_signed_zero() {
         KernelBuilder::fence_proxy_async_shared_cta,
     );
     kb.bar_sync();
+    assert_eq!(
+        kb.clone().finish_with_hints().2.as_deref(),
+        Some(
+            r#"{"if_else":[[4,19,0,5,15,17,18]],"if_then":[[8,12,0,9,11]],"while_lt_u32_step":[[5,15,1,0,2,1,8,12]]}"#
+        )
+    );
     assert_sequence(
         kb,
         &[
@@ -68,6 +76,189 @@ fn nested_control_flow_preserves_label_order_and_signed_zero() {
             "ret;",
         ],
     );
+}
+
+fn indexed_copy(stride: u32, expand_manually: bool) -> KernelBuilder {
+    let mut kb = KernelBuilder::new("indexed_copy");
+    let src = kb.param_ptr("src");
+    let dst = kb.param_ptr("dst");
+    let i = kb.const_u32(0);
+    let address = |kb: &mut KernelBuilder, base| {
+        if expand_manually {
+            let off = kb.mul_wide_u32_imm(i, stride);
+            kb.add_u64(base, off)
+        } else {
+            kb.global_addr_1d(base, i, stride)
+        }
+    };
+    let read = address(&mut kb, src);
+    let value = kb.ld_global_f32(read);
+    let write = address(&mut kb, dst);
+    kb.st_global_f32(write, value);
+    kb
+}
+
+#[test]
+fn global_addr_1d_records_calls_not_matching_instruction_text() {
+    for (stride, first, second) in [
+        (
+            4,
+            "mul.wide.u32 %rd2, %r0, 4;",
+            "mul.wide.u32 %rd4, %r0, 4;",
+        ),
+        (1, "cvt.u64.u32 %rd2, %r0;", "cvt.u64.u32 %rd4, %r0;"),
+    ] {
+        let kb = indexed_copy(stride, false);
+        let (ptx, bytes, hints) = kb.clone().finish_with_hints();
+        assert_eq!(bytes, 0);
+        assert_eq!(
+            hints,
+            Some(format!(
+                r#"{{"global_addr_1d":[[3,0,0,{stride},2,3],[6,1,0,{stride},4,5]]}}"#
+            ))
+        );
+        assert_eq!(kb.clone().finish_with_hints(), (ptx.clone(), bytes, hints));
+        assert_eq!(
+            indexed_copy(stride, true).finish_with_hints(),
+            (ptx, bytes, None)
+        );
+        assert_sequence(
+            kb,
+            &[
+                ".target sm_120a",
+                first,
+                "add.u64 %rd3, %rd0, %rd2;",
+                "ld.global.f32 %f0, [%rd3];",
+                second,
+                "add.u64 %rd5, %rd1, %rd4;",
+                "st.global.f32 [%rd5], %f0;",
+                "ret;",
+            ],
+        );
+    }
+}
+
+#[test]
+fn nested_guards_count_labels_and_empty_bodies_but_not_declarations() {
+    let mut kb = KernelBuilder::new_sm90a("guards");
+    kb.declare_shared("tile", SmemAlign::B16, "b32", 8)
+        .expect("tile");
+    let base = kb.param_ptr("base");
+    let i = kb.tid_x();
+    let pred = kb.setp_lt_u32_imm(i, 1);
+    kb.if_then(pred, |kb| {
+        kb.if_then(pred, |_| {});
+        kb.global_addr_1d(base, i, 1);
+    });
+    kb.global_addr_1d(base, i, 4);
+    let (ptx, bytes, hints) = kb.clone().finish_with_hints();
+    assert_eq!(bytes, 32);
+    assert_eq!(
+        hints.as_deref(),
+        Some(
+            r#"{"global_addr_1d":[[6,0,0,1,1,2],[9,0,0,4,3,4]],"if_then":[[3,9,0,4,8],[4,6,0,5,5]]}"#
+        )
+    );
+    assert_eq!(kb.clone().finish(), (ptx, bytes));
+    assert_sequence(
+        kb,
+        &[
+            "@!%p0 bra L_ENDIF_0;",
+            "@!%p0 bra L_ENDIF_1;",
+            "L_ENDIF_1:",
+            "cvt.u64.u32 %rd1, %r0;",
+            "L_ENDIF_0:",
+            "mul.wide.u32 %rd3, %r0, 4;",
+        ],
+    );
+}
+
+#[test]
+fn while_lt_u32_step_reports_structure_even_without_progress() {
+    for overwrite in [false, true] {
+        let mut kb = KernelBuilder::new("loop_body");
+        let iv = kb.const_u32(0);
+        let bound = kb.const_u32(8);
+        kb.while_lt_u32_step(iv, bound, 0, |kb, i| {
+            if overwrite {
+                kb.assign_u32(i, bound);
+            }
+        });
+        let (ptx, _, hints) = kb.finish_with_hints();
+        assert!(ptx.contains("add.u32 %r0, %r0, 0;"));
+        assert_eq!(ptx.contains("mov.u32 %r0, %r1;"), overwrite);
+        let expected = if overwrite {
+            r#"{"while_lt_u32_step":[[2,9,0,1,0,0,5,6]]}"#
+        } else {
+            r#"{"while_lt_u32_step":[[2,8,0,1,0,0,5,5]]}"#
+        };
+        assert_eq!(hints.as_deref(), Some(expected));
+    }
+}
+
+fn assert_no_hints(kb: KernelBuilder) {
+    let (ptx, bytes) = kb.clone().finish();
+    assert_eq!(kb.finish_with_hints(), (ptx, bytes, None));
+}
+
+#[test]
+fn unfinished_or_replaced_control_flow_has_no_attribution() {
+    let mut kb = KernelBuilder::new("partial");
+    let i = kb.tid_x();
+    let pred = kb.setp_lt_u32_imm(i, 8);
+    kb.if_then(pred, |kb| {
+        let base = kb.param_ptr("base");
+        kb.global_addr_1d(base, i, 4);
+        assert_no_hints(kb.clone());
+        *kb = indexed_copy(4, false);
+    });
+    assert_no_hints(kb);
+}
+
+#[test]
+fn ambiguous_names_drop_all_candidates_without_changing_ptx() {
+    for name in [
+        "",
+        "_",
+        "L_DONE",
+        "0bad",
+        "x; ret;",
+        "x\r\nret;",
+        "x//",
+        "\u{e9}",
+    ] {
+        let mut kb = KernelBuilder::new(name);
+        let src = kb.param_ptr("src");
+        let i = kb.const_u32(0);
+        kb.global_addr_1d(src, i, 4);
+        assert_no_hints(kb);
+        let mut kb = indexed_copy(4, false);
+        kb.param_u32(name);
+        assert_no_hints(kb);
+    }
+    let mut kb = indexed_copy(4, false);
+    kb.param_tensor_map("src");
+    assert_no_hints(kb);
+    let mut invalid = indexed_copy(4, false);
+    let barrier = Mbarrier::declare(&mut invalid, "bad]").expect("layout");
+    assert_no_hints(invalid);
+    let mut kb = indexed_copy(4, false);
+    barrier.arrive_cta(&mut kb);
+    assert_no_hints(kb);
+}
+
+#[test]
+fn expansion_budget_discards_the_whole_set_not_a_prefix() {
+    let mut kb = KernelBuilder::new("many");
+    let base = kb.param_ptr("base");
+    let i = kb.const_u32(0);
+    for _ in 0..16_384 {
+        kb.global_addr_1d(base, i, 4);
+    }
+    assert!(kb.clone().finish_with_hints().2.is_some());
+    let pred = kb.setp_lt_u32_imm(i, 1);
+    kb.if_then(pred, |_| {});
+    assert_no_hints(kb);
 }
 
 #[test]

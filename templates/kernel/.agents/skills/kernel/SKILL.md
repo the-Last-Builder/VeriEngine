@@ -38,6 +38,8 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
 
 Read the [architecture](../../../../../verikernel/docs/architecture.md), [authoring API](../../../../../tools/ptx-dsl/PUBLIC_API.rs), and [development guide](../../../../../verikernel/docs/development.md). Keep the Rust math source and manifest independent of the implementation, and bind the exact entry, ABI, target, block, grid and pointer order in the launch JSON.
 
+Prefer the [Rust DSL](../../../../../tools/ptx-dsl/README.md) and `KernelBuilder::finish_with_hints()` for new kernels. It emits PTX and automatically preserves optional address, guard and loop candidates. Both are untrusted. Do not write proofs or hints by hand or pass the optional JSON to `inspect`.
+
 The current public VeriKernel command only inspects inputs. From the shared repository root, with the kernel inputs mounted in the container:
 
 ```bash
@@ -45,7 +47,7 @@ The current public VeriKernel command only inspects inputs. From the shared repo
   --ptx kernel.ptx --math spec.rs --spec spec.json --launch launch.json
 ```
 
-It prints `INSPECT ONLY · not verified` and exits 2 on input errors. It does not prove the kernel, assign a verdict, assemble a cubin, produce an in-toto attestation, or emit an `OpCandidate`; there is no authorization to deploy. The accepted example and current two-buffer, single-thread F32 PTX subset restrictions are in the [development guide](../../../../../verikernel/docs/development.md). `tools/ptx-dsl` emits untrusted PTX only. `tools/ptx-sim` is a CPU diagnostic simulator and experiment tool with no runtime or verifier dependency, not a proof. Keep the sandbox, logits and in-situ gates independent; inspection does not replace them.
+It prints `INSPECT ONLY · not verified` and exits 2 on input errors. It does not prove the kernel, assign a verdict, assemble a cubin, produce an in-toto attestation, or emit an `OpCandidate`; there is no authorization to deploy. The accepted example and current two-buffer, single-thread F32 PTX subset restrictions are in the [development guide](../../../../../verikernel/docs/development.md). `tools/ptx-sim` is a CPU diagnostic simulator and experiment tool with no runtime or verifier dependency, not a proof. Keep the sandbox, logits and in-situ gates independent; inspection does not replace them.
 
 Do not loosen tolerances to make a candidate pass. Match BF16 and FP16 conversions to the declared dtype, not just the element width ([Lesson 55](../../../../../lessons.md#55-equal-width-bf16-and-fp16-reinterpretation-across-kernel-boundaries)). Preserve range endpoints and budgets on JSON round trips ([Lesson 60](../../../../../lessons.md#60-json-rounding-of-bounds)). See [development](../../../../../verikernel/docs/development.md) for the current CPU checks and simulator experiments.
 

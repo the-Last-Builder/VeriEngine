@@ -2,7 +2,10 @@
 //! and Blackwell (`sm_120a`) with structured control flow and compile-time power-of-2
 //! shared-memory alignment.
 
+mod hints;
+
 use crate::primitives::SwizzleLayout;
+use hints::Expansion;
 use std::fmt::{self, Write as _};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,6 +311,8 @@ pub struct KernelBuilder {
     static_smem_bytes: u32,
     regs: RegCounts,
     body: Vec<String>,
+    expansions: Option<Vec<hints::Record>>,
+    open_body: Option<usize>,
     next_label: u32,
     done_label: String,
     has_done_label: bool,
@@ -324,6 +329,8 @@ impl KernelBuilder {
             static_smem_bytes: 0,
             regs: RegCounts::default(),
             body: Vec::new(),
+            expansions: Some(Vec::new()),
+            open_body: None,
             next_label: 0,
             done_label: "L_DONE".to_string(),
             has_done_label: false,
@@ -614,6 +621,7 @@ impl KernelBuilder {
     }
 
     fn smem_symbol(&mut self, name: &str) -> Reg32 {
+        self.note_shared_symbol(name);
         let r = self.alloc_r();
         self.emit_ptx(format!("mov.u32 {r}, {name};"));
         r
@@ -824,7 +832,7 @@ impl KernelBuilder {
         rd
     }
 
-    /// Computes reusable 64-bit byte offset `row * row_bytes + col * elem_bytes`.
+    /// Computes `row * row_bytes + col * elem_bytes` with wrapping `u64` addition.
     pub fn byte_offset_2d(
         &mut self,
         row: Reg32,
@@ -836,7 +844,7 @@ impl KernelBuilder {
         self.mad_wide_u32_imm(col, elem_bytes, r_off)
     }
 
-    /// Computes overflow-free 64-bit byte address `base + row * row_bytes + col * elem_bytes`.
+    /// Computes `base + row * row_bytes + col * elem_bytes` with wrapping `u64` additions.
     pub fn global_addr_2d(
         &mut self,
         base: Reg64,
@@ -849,10 +857,22 @@ impl KernelBuilder {
         self.add_u64(base, off)
     }
 
-    /// Computes overflow-free 64-bit byte address `base + idx * elem_bytes`.
+    /// Computes `base + idx * elem_bytes` with wrapping `u64` addition.
     pub fn global_addr_1d(&mut self, base: Reg64, idx: Reg32, elem_bytes: u32) -> Reg64 {
+        let start = self.body.len();
         let off = self.mul_wide_u32_imm(idx, elem_bytes);
-        self.add_u64(base, off)
+        let addr = self.add_u64(base, off);
+        self.record(
+            start,
+            Expansion::GlobalAddr1d {
+                base,
+                idx,
+                elem_bytes,
+                off,
+                addr,
+            },
+        );
+        addr
     }
 
     // --- Global & shared memory loads / stores ---
@@ -2016,10 +2036,12 @@ impl KernelBuilder {
 
     /// Emits a structured conditional block executed when `cond` is true.
     pub fn if_then(&mut self, cond: Pred, body: impl FnOnce(&mut Self)) {
+        let start = self.body.len();
         let end_lbl = self.fresh_label("ENDIF");
         self.emit_ptx(format!("@!{cond} bra {end_lbl};"));
-        body(self);
+        let body = self.emit_body(body);
         self.emit_label(&end_lbl);
+        self.record(start, Expansion::IfThen { cond, body });
     }
 
     /// Emits a structured two-branch conditional selecting `then_body` or `else_body` on `cond`.
@@ -2029,14 +2051,23 @@ impl KernelBuilder {
         then_body: impl FnOnce(&mut Self),
         else_body: impl FnOnce(&mut Self),
     ) {
+        let start = self.body.len();
         let else_lbl = self.fresh_label("ELSE");
         let end_lbl = self.fresh_label("ENDIF");
         self.emit_ptx(format!("@!{cond} bra {else_lbl};"));
-        then_body(self);
+        let then_body = self.emit_body(then_body);
         self.emit_ptx(format!("bra {end_lbl};"));
         self.emit_label(&else_lbl);
-        else_body(self);
+        let else_body = self.emit_body(else_body);
         self.emit_label(&end_lbl);
+        self.record(
+            start,
+            Expansion::IfElse {
+                cond,
+                then_body,
+                else_body,
+            },
+        );
     }
 
     /// Emits a canonical `while (iv <= bound)` signed loop with `iv += 1` back-edge.
@@ -2061,16 +2092,39 @@ impl KernelBuilder {
         step: u32,
         body: impl FnOnce(&mut Self, Reg32),
     ) {
+        let start = self.body.len();
         let hdr = self.fresh_label("LOOP");
         let exit = self.fresh_label("EXIT");
         let p_loop = self.alloc_p();
         self.emit_label(&hdr);
         self.emit_ptx(format!("setp.lt.u32 {p_loop}, {iv}, {bound};"));
         self.emit_ptx(format!("@!{p_loop} bra {exit};"));
-        body(self, iv);
+        let body = self.emit_body(|kb| body(kb, iv));
         self.emit_ptx(format!("add.u32 {iv}, {iv}, {step};"));
         self.emit_ptx(format!("bra {hdr};"));
         self.emit_label(&exit);
+        self.record(
+            start,
+            Expansion::WhileLtU32Step {
+                iv,
+                bound,
+                step,
+                p_loop,
+                body,
+            },
+        );
+    }
+
+    /// Returns the same PTX and static shared byte count as `finish`, plus optional untrusted
+    /// JSON candidates for address, guard and loop expansions. No annotations are needed.
+    /// Missing, ambiguous or over-budget metadata yields `None` without changing PTX.
+    ///
+    /// Static body rows count labels and branches. They are not execution steps or verified
+    /// program locations. Rematch every candidate against the final PTX before use.
+    pub fn finish_with_hints(mut self) -> (String, u32, Option<String>) {
+        let hints = self.hints_json();
+        let (ptx, bytes) = self.finish();
+        (ptx, bytes, hints)
     }
 
     /// Finishes construction and emits deterministic canonical `.version 8.7` PTX for the configured target.

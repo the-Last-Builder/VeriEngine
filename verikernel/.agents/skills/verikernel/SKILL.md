@@ -25,7 +25,9 @@ Inspection is not verification or approval. It proves no obligation, issues no a
 
 ## Author PTX with `tools/ptx-dsl`
 
-`tools/ptx-dsl` is a zero-dependency pure-`std` builder that emits PTX only; its output is untrusted and requires independent checking. `KernelBuilder::new`, `new_sm90` and `new_sm90a` select the entry and target. `declare_shared(name, align, elem_type, count)` derives element width from the PTX type (`b8`, `b16`, `b32`, `u32`, `f32`, `b64`) and checks products, alignment and cumulative footprint before mutating the builder; it returns `Result`, as do `Mbarrier::declare` and `SwizzledTile::declare`. Handle errors even for unused symbols. Do not trust builder metadata for launch binding; write the launch JSON from the intended contract.
+Prefer the [zero-dependency Rust builder](../../../../tools/ptx-dsl/README.md) and `finish_with_hints()` for new kernels. This returns the same PTX and static shared byte count as `finish()` plus optional untrusted JSON captured during address, guard and loop expansion. Do not write proofs or hints by hand. `inspect` does not read the JSON. Any consumer must rematch the provisional rows against final PTX and check all obligations independently.
+
+`KernelBuilder::new`, `new_sm90` and `new_sm90a` select the entry and target. `declare_shared(name, align, elem_type, count)` derives element width from the PTX type (`b8`, `b16`, `b32`, `u32`, `f32`, `b64`) and checks products, alignment and cumulative footprint before mutating the builder; it returns `Result`, as do `Mbarrier::declare` and `SwizzledTile::declare`. Handle errors even for unused symbols. Do not trust builder metadata for launch binding; write the launch JSON from the intended contract.
 
 `PUBLIC_API.rs` is generated from rustdoc JSON. Do not edit it by hand: regenerate with `just audit sync-api` and verify with `just audit api` (or use [tools/ptx-dsl/gen_dsl_api.py](../../../../tools/ptx-dsl/gen_dsl_api.py) directly).
 

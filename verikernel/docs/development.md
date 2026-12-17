@@ -116,6 +116,8 @@ This is inspection only. It proves no specification obligation, issues no verdic
 
 ## Tools and CPU experiments
 
+For new PTX, prefer the [Rust DSL](../../tools/ptx-dsl/README.md) and `KernelBuilder::finish_with_hints()` to preserve optional address, guard and loop candidates automatically. No handwritten proofs or hints are needed. `inspect` does not read the JSON or accept the broader DSL instruction set.
+
 `tools/ptx-dsl` and `tools/ptx-sim` are outside the five core crates and nothing in the core depends on them. The full gate includes their tests. To run them separately:
 
 ```bash

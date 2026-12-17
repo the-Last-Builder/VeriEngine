@@ -14,7 +14,7 @@ VeriKernel is a Verus/Z3 specification and proof workspace for NVIDIA Hopper and
 
 Optional tools live under `tools/` and have no core dependents:
 
-- [tools/ptx-dsl](../tools/ptx-dsl/): zero-dependency `verikernel-dsl` PTX-only authoring API. Its output is untrusted and requires independent checking. `PUBLIC_API.rs` is generated from rustdoc JSON.
+- [tools/ptx-dsl](../tools/ptx-dsl/): recommended zero-dependency Rust builder for PTX. `finish_with_hints()` automatically retains optional address and control-flow candidates. Both outputs are untrusted and require independent checking. `PUBLIC_API.rs` is generated from rustdoc JSON.
 - [tools/ptx-sim](../tools/ptx-sim/): pure-CPU PTX simulator, numerical codecs, historical calibration and CPU experiments. It has no VeriEngine runtime and no verifier dependency; simulation and calibration results are evidence about examples, not proofs or authorization.
 
 ## What is formalized

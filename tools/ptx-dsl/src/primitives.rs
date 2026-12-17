@@ -139,9 +139,12 @@ impl Mbarrier {
         }
     }
 
-    fn operand(&self) -> String {
+    fn operand(&self, kb: &mut KernelBuilder) -> String {
         match &self.backing {
-            MbarrierBacking::Static(region) => region.name.clone(),
+            MbarrierBacking::Static(region) => {
+                kb.note_shared_symbol(region.name());
+                region.name.clone()
+            }
             MbarrierBacking::Addr(reg) => reg.to_string(),
         }
     }
@@ -150,7 +153,7 @@ impl Mbarrier {
     /// (`mbarrier.init.shared::cta.b64`), for batching multiple initializations before one
     /// `KernelBuilder::fence_mbarrier_init_release_cluster`.
     pub fn init_cta_nofence(&self, kb: &mut KernelBuilder, expected_arrivals: u32) {
-        let op = self.operand();
+        let op = self.operand(kb);
         kb.emit_ptx(format!(
             "mbarrier.init.shared::cta.b64 [{op}], {expected_arrivals};"
         ));
@@ -179,7 +182,7 @@ impl Mbarrier {
 
     /// Arms this CTA mbarrier to expect `bytes` of asynchronous transaction completions (`mbarrier.arrive.expect_tx.shared::cta.b64`).
     pub fn expect_tx_cta(&self, kb: &mut KernelBuilder, bytes: u32) {
-        let op = self.operand();
+        let op = self.operand(kb);
         kb.emit_ptx(format!(
             "mbarrier.arrive.expect_tx.shared::cta.b64 _, [{op}], {bytes};"
         ));
@@ -187,7 +190,7 @@ impl Mbarrier {
 
     /// Signals a plain thread arrival on this CTA mbarrier without modifying expected transaction bytes (`mbarrier.arrive.shared::cta.b64`).
     pub fn arrive_cta(&self, kb: &mut KernelBuilder) {
-        let op = self.operand();
+        let op = self.operand(kb);
         kb.emit_ptx(format!("mbarrier.arrive.shared::cta.b64 _, [{op}];"));
     }
 
@@ -230,7 +233,7 @@ impl Mbarrier {
     fn wait(&self, kb: &mut KernelBuilder, parity: impl std::fmt::Display) {
         let lbl = kb.fresh_label("MBWAIT");
         let p_ok = kb.alloc_p();
-        let op = self.operand();
+        let op = self.operand(kb);
         kb.emit_label(&lbl);
         kb.emit_ptx(format!(
             "mbarrier.try_wait.parity.shared::cta.b64 {p_ok}, [{op}], {parity};"
@@ -265,7 +268,7 @@ impl TensorMapHandle {
             return Err("TMA tensor load rank must be in 1..=5");
         }
         let coord_list = format_tma_coords(coords);
-        let mbar_op = mbar.operand();
+        let mbar_op = mbar.operand(kb);
         kb.emit_ptx(format!(
             "cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{dst_smem}], [{}, {{{coord_list}}}], [{mbar_op}];",
             self.reg()
@@ -294,7 +297,7 @@ impl TensorMapHandle {
             return Err("TMA multicast cta_mask must be non-zero");
         }
         let coord_list = format_tma_coords(coords);
-        let mbar_op = mbar.operand();
+        let mbar_op = mbar.operand(kb);
         let h_mask = kb.alloc_h();
         kb.emit_ptx(format!("mov.b16 {h_mask}, {cta_mask};"));
         kb.emit_ptx(format!(
