@@ -25,12 +25,10 @@ members = [
     "verikernel/spec_model",
     "verikernel/hardware_numerics",
     "verikernel/ptx_semantics",
-    "verikernel/spec_io",
     "verikernel/certified",
-    "verikernel/synth",
-    "verikernel/sim",
-    "verikernel/dsl",
     "verikernel/cli",
+    "tools/ptx-dsl",
+    "tools/ptx-sim",
 ]
 # Keep the verified core fast to check by default; use --workspace for edge crates.
 default-members = [
@@ -65,12 +63,10 @@ veriengine-testing = { path = "veriengine/testing" }
 verikernel-spec-model = { path = "verikernel/spec_model" }
 verikernel-hardware-numerics = { path = "verikernel/hardware_numerics" }
 verikernel-ptx-semantics = { path = "verikernel/ptx_semantics" }
-verikernel-spec-io = { path = "verikernel/spec_io" }
 verikernel-certified = { path = "verikernel/certified" }
-verikernel-synth = { path = "verikernel/synth" }
-verikernel-sim = { path = "verikernel/sim" }
-verikernel-dsl = { path = "verikernel/dsl" }
 verikernel-cli = { path = "verikernel/cli" }
+verikernel-dsl = { path = "tools/ptx-dsl" }
+verikernel-sim = { path = "tools/ptx-sim" }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 libc = "0.2"

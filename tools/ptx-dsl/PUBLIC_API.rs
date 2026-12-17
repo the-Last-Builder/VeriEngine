@@ -1,5 +1,5 @@
-// AUTO-GENERATED PUBLIC INTERFACE HEADER for `verikernel-dsl` (`verikernel/dsl`) — DO NOT EDIT MANUALLY.
-// Regenerate via `python3 verikernel/scripts/gen_dsl_api.py write`.
+// AUTO-GENERATED PUBLIC INTERFACE HEADER for `verikernel-dsl` (`tools/ptx-dsl`) — DO NOT EDIT MANUALLY.
+// Regenerate via `python3 tools/ptx-dsl/gen_dsl_api.py write`.
 // Verified byte-for-byte in CI by `verikernel/scripts/audit-tcb.sh` against `rustdoc` JSON.
 //
 // Zero-dependency pure-`std` authoring eDSL for NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120a`) canonical PTX.

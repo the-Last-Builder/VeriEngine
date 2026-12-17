@@ -16,13 +16,13 @@ sync-clippy:
 sync-metrics:
     script/dev exec python3 veriengine/scripts/audit_core.py sync-metrics .
 
-# Regenerate role-scoped `veriengine/{sdk,testing}/api/*` headers/schemas and `verikernel/dsl/PUBLIC_API.rs` from compiler `rustdoc` JSON.
+# Regenerate role-scoped `veriengine/{sdk,testing}/api/*` headers/schemas and `tools/ptx-dsl/PUBLIC_API.rs` from compiler `rustdoc` JSON.
 sync-api:
-    script/dev exec bash -euo pipefail -c 'python3 veriengine/scripts/gen_public_api.py write . && python3 verikernel/scripts/gen_dsl_api.py write .'
+    script/dev exec bash -euo pipefail -c 'python3 veriengine/scripts/gen_public_api.py write . && python3 tools/ptx-dsl/gen_dsl_api.py write .'
 
-# Verify `veriengine/{sdk,testing}/api/*` and `verikernel/dsl/PUBLIC_API.rs` match compiler `rustdoc` JSON byte-for-byte with zero leaks, doc drift, or reachability gaps.
+# Verify `veriengine/{sdk,testing}/api/*` and `tools/ptx-dsl/PUBLIC_API.rs` match compiler `rustdoc` JSON byte-for-byte with zero leaks, doc drift, or reachability gaps.
 api:
-    script/dev exec bash -euo pipefail -c 'python3 veriengine/scripts/gen_public_api.py check . && python3 verikernel/scripts/gen_dsl_api.py check .'
+    script/dev exec bash -euo pipefail -c 'python3 veriengine/scripts/gen_public_api.py check . && python3 tools/ptx-dsl/gen_dsl_api.py check .'
 
 # Run tree-sitter-verus ast-grep rule tests and TCB whitelist audits across VeriCache (runs in veriengine-verify).
 vericache:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compiler-backed public interface generator and structural gate for `verikernel-dsl`.
 
-Generates and verifies `verikernel/dsl/PUBLIC_API.rs` directly from `rustdoc` JSON output
+Generates and verifies `tools/ptx-dsl/PUBLIC_API.rs` directly from `rustdoc` JSON output
 (stripping all implementation bodies and private details), keeping `verikernel-dsl` completely
 decoupled from `verikernel-core`, `verikernel`, `verikernel-cli`, and `veriengine`.
 
@@ -33,7 +33,7 @@ import sys
 
 CRATE_PKG = "verikernel-dsl"
 CRATE_NAME = "verikernel_dsl"
-HEADER_REL = pathlib.Path("verikernel/dsl/PUBLIC_API.rs")
+HEADER_REL = pathlib.Path("tools/ptx-dsl/PUBLIC_API.rs")
 MAX_TOP_LEVEL_TYPES = 16
 
 TOPOLOGICAL_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -160,7 +160,7 @@ TYPE_KINDS = frozenset({"struct", "enum", "trait", "type_alias"})
 
 
 def default_repo_root() -> pathlib.Path:
-    """Return the workspace root (parent directory of `verikernel/`)."""
+    """Return the workspace root (parent directory of `tools/`)."""
     return pathlib.Path(__file__).resolve().parent.parent.parent
 
 
@@ -245,7 +245,7 @@ def first_doc_paragraph(docs: str | None) -> list[str]:
 
 
 class DslApiRenderer:
-    """Renders `verikernel/dsl/PUBLIC_API.rs` and enforces structural & doc-hygiene invariants."""
+    """Renders `tools/ptx-dsl/PUBLIC_API.rs` and enforces structural & doc-hygiene invariants."""
 
     def __init__(self, crate: CrateDoc):
         self.crate = crate
@@ -1098,8 +1098,8 @@ class DslApiRenderer:
         self._check_docs(root_item.get("docs"), CRATE_NAME)
 
         out: list[str] = [
-            f"// AUTO-GENERATED PUBLIC INTERFACE HEADER for `{CRATE_PKG}` (`verikernel/dsl`) — DO NOT EDIT MANUALLY.",
-            "// Regenerate via `python3 verikernel/scripts/gen_dsl_api.py write`.",
+            f"// AUTO-GENERATED PUBLIC INTERFACE HEADER for `{CRATE_PKG}` (`tools/ptx-dsl`) — DO NOT EDIT MANUALLY.",
+            "// Regenerate via `python3 tools/ptx-dsl/gen_dsl_api.py write`.",
             "// Verified byte-for-byte in CI by `verikernel/scripts/audit-tcb.sh` against `rustdoc` JSON.",
             "//",
             "// Zero-dependency pure-`std` authoring eDSL for NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120a`) canonical PTX.",
@@ -1211,7 +1211,7 @@ def main(argv: list[str]) -> int:
     if not target_path.is_file():
         print(
             f"VERIKERNEL-DSL PUBLIC API CHECK FAILED: missing `{HEADER_REL}` "
-            "(run `python3 verikernel/scripts/gen_dsl_api.py write`)",
+            "(run `python3 tools/ptx-dsl/gen_dsl_api.py write`)",
             file=sys.stderr,
         )
         return 1
@@ -1228,7 +1228,7 @@ def main(argv: list[str]) -> int:
         )
         print(
             f"VERIKERNEL-DSL PUBLIC API CHECK FAILED: `{HEADER_REL}` is out of sync with "
-            "implementation (run `python3 verikernel/scripts/gen_dsl_api.py write`):\n"
+            "implementation (run `python3 tools/ptx-dsl/gen_dsl_api.py write`):\n"
             f"{diff}",
             file=sys.stderr,
         )

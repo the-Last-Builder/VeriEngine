@@ -2092,7 +2092,7 @@ def render_index_md(
         ),
         (
             "Kernel Blackwell PTX eDSL Author",
-            "[verikernel/dsl/PUBLIC_API.rs](../../../verikernel/dsl/PUBLIC_API.rs)",
+            "[tools/ptx-dsl/PUBLIC_API.rs](../../../tools/ptx-dsl/PUBLIC_API.rs)",
             "`verikernel-dsl` (zero-dep pure-`std`)",
             "`KernelBuilder`, `ExternSmemArena`, `Mbarrier`, `SwizzledTile`, `MmaAcc`",
             "flat root (see file)",
