@@ -2059,6 +2059,58 @@ pub open spec fn spec_header_prefix(bytes: Seq<u8>, arch: TargetArch) -> bool {
     prefix.len() <= bytes.len() && bytes.take(prefix.len() as int) == prefix
 }
 
+// Lowering compares vector operands by contents rather than allocation identity.
+// The encoder only reads those contents, so every refinement gives the same bytes.
+proof fn lemma_line_encoding(l: CoreLaunch, line: FlatPtxLine)
+    ensures
+        spec_encode_line(l, line) == spec_encode_line(l, spec_line_value(line)),
+{
+    reveal(spec_encode_inst);
+    if let FlatPtxLine::Inst { inst } = line {
+        match inst {
+            KernelInst::TmaLoadG2S { coords, .. } | KernelInst::TmaStoreS2G { coords, .. } => {
+                assert(exists|v: Vec<Reg32>| v@ == coords@);
+            },
+            KernelInst::WgmmaMmaAsyncSsBf16 { d_regs, .. }
+            | KernelInst::WgmmaMmaAsyncRsBf16 { d_regs, .. } => {
+                assert(exists|v: Vec<RegF32>| v@ == d_regs@);
+            },
+            _ => {},
+        }
+    }
+}
+
+proof fn lemma_lines_encoding(l: CoreLaunch, lines: Seq<FlatPtxLine>)
+    ensures
+        spec_encode_lines(l, lines) == spec_encode_lines(l, spec_line_values(lines)),
+    decreases lines.len(),
+{
+    let values = spec_line_values(lines);
+    assert(values.len() == lines.len());
+    if lines.len() > 0 {
+        assert(values.last() == spec_line_value(lines.last()));
+        assert(values.drop_last() =~= spec_line_values(lines.drop_last()));
+        lemma_line_encoding(l, lines.last());
+        lemma_lines_encoding(l, lines.drop_last());
+    }
+}
+
+pub(crate) proof fn lemma_same_encoding(
+    l: CoreLaunch,
+    p: KernelProgram,
+    a: VerifiedPtxModule,
+    b: VerifiedPtxModule,
+)
+    requires
+        spec_ast_refines_program(l, p, a),
+        spec_ast_refines_program(l, p, b),
+    ensures
+        spec_encode_ptx_module(l, a) == spec_encode_ptx_module(l, b),
+{
+    lemma_lines_encoding(l, a.lines@);
+    lemma_lines_encoding(l, b.lines@);
+}
+
 /// Encode the given launch and program. Success is structural, not authorization to assemble.
 pub fn encode_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<Vec<u8>, EmitError>)
     ensures
@@ -2071,6 +2123,25 @@ pub fn encode_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<Vec<u8>, Em
                 &&& spec_ast_refines_program(*l, *p, ast)
                 &&& (res->Ok_0)@ == #[trigger] spec_encode_ptx_module(*l, ast)
             },
+{
+    let (_, bytes) = lower_and_encode_ptx(l, p)?;
+    Ok(bytes)
+}
+
+// Return the very module that supplied the declarations and instructions to the encoder.
+pub(crate) fn lower_and_encode_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<
+    (VerifiedPtxModule, Vec<u8>),
+    EmitError,
+>)
+    ensures
+        res.is_ok() == spec_program_emittable(*l, *p),
+        res.is_ok() ==> ({
+            let (ast, bytes) = res->Ok_0;
+            &&& spec_ast_refines_program(*l, *p, ast)
+            &&& bytes@ == spec_encode_ptx_module(*l, ast)
+            &&& bytes@.len() > 0 && spec_header_prefix(bytes@, l.target_arch)
+            &&& spec_ptx_refines_program(*l, *p, bytes@)
+        }),
 {
     broadcast use Seq::add_empty_left;
 
@@ -2085,7 +2156,7 @@ pub fn encode_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<Vec<u8>, Em
     }
     let ghost prefix = spec_header(ast.target_arch);
     assert(enc.bytes@.take(prefix.len() as int) =~= prefix);
-    Ok(enc.bytes)
+    Ok((ast, enc.bytes))
 }
 
 } // verus!
