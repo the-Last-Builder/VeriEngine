@@ -206,11 +206,9 @@ pub open spec fn f32_accesses_allowed(
     ctx: ThreadContext,
     events: Seq<MemoryEvent>,
 ) -> bool {
-    forall|i: int|
-        0 <= i < events.len() ==> {
-            let e = #[trigger] events[i];
-            exists|b: u32, p: Shape| f32_permitted_at(s, inp, ctx, e, b, p)
-        }
+    // Keep the event visible to the index trigger even when disproving permission.
+    let allowed = |e: MemoryEvent| exists|b: u32, p: Shape| f32_permitted_at(s, inp, ctx, e, b, p);
+    forall|i: int| 0 <= i < events.len() ==> allowed(#[trigger] events[i])
 }
 
 /// Physical store obligations, independent of the observation: all required addresses occur
