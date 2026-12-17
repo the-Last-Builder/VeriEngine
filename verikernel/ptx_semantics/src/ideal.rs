@@ -20,6 +20,7 @@ use verikernel_spec_model::CoreParamDecl;
 use vstd::prelude::*;
 
 mod controls;
+pub mod grid;
 pub mod views;
 
 verus! {
@@ -259,29 +260,39 @@ pub open spec fn ideal_outputs_match(
     // must match the formula; preserving the old bits alone is insufficient.
     match ideal_after(lines, ctx, init, n) {
         None => false,
-        Some(v) => s.numerics.mode == Mode::ExactAlgebraic ==> forall|oi: int|
-            #![trigger s.math.outputs@[oi]]
-            0 <= oi < s.math.outputs@.len() ==> {
-                let o = s.math.outputs@[oi];
-                let bid = o.target as int;
-                &&& bid < s.domain.buffers@.len()
-                &&& s.domain.buffers@[bid].dtype == Storage::F32
-                &&& ctx.params_u64.dom().contains(o.target)
-                &&& forall|pos: Shape| #[trigger]
-                    inside(buffer_shape(s, inp, bid), pos) ==> {
-                        // Read the formula's operands from inp, never from
-                        // possibly overwritten memory. Compare its value x;
-                        // its magnitude for tolerance scaling is not a target.
-                        let reference = eval_expr(s, inp, pos, Seq::empty(), &o.body);
-                        let state = spec_trace_state_after(lines, ctx, init, n);
-                        &&& pos.len() == 1
-                        &&& reference_value_defined(Storage::F32, reference)
-                        &&& ideal_word(state, v, f32_address(ctx, o.target, pos)) == Some(
-                            value_to_number(reference).x,
-                        )
-                    }
-            },
+        Some(v) => ideal_image_matches(s, inp, ctx, spec_trace_state_after(lines, ctx, init, n), v),
     }
+}
+
+/// Compare all output coordinates, including protected InOut cells, on one image.
+pub open spec fn ideal_image_matches(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    state: ThreadState,
+    v: IdealValues,
+) -> bool {
+    s.numerics.mode == Mode::ExactAlgebraic ==> forall|oi: int|
+        #![trigger s.math.outputs@[oi]]
+        0 <= oi < s.math.outputs@.len() ==> {
+            let o = s.math.outputs@[oi];
+            let bid = o.target as int;
+            &&& bid < s.domain.buffers@.len()
+            &&& s.domain.buffers@[bid].dtype == Storage::F32
+            &&& ctx.params_u64.dom().contains(o.target)
+            &&& forall|pos: Shape| #[trigger]
+                inside(buffer_shape(s, inp, bid), pos) ==> {
+                    // Read the formula's operands from inp, never from
+                    // possibly overwritten memory. Compare its value x;
+                    // its magnitude for tolerance scaling is not a target.
+                    let reference = eval_expr(s, inp, pos, Seq::empty(), &o.body);
+                    &&& pos.len() == 1
+                    &&& reference_value_defined(Storage::F32, reference)
+                    &&& ideal_word(state, v, f32_address(ctx, o.target, pos)) == Some(
+                        value_to_number(reference).x,
+                    )
+                }
+        }
 }
 
 /// Exclude floating arithmetic on every line, including untaken arms.
