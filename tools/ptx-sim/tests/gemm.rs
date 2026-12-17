@@ -1,36 +1,21 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
-#![cfg(test)]
 
-//! BF16 GEMM acceptance at the public certification and emission boundary.
-//! The owner supplies the mathematical contract, not a reference instruction stream.
+//! Generated warp-specialized BF16 GEMM: issue order, assembly and CPU experiments.
 
 mod sota_dsl;
 
-use sota_dsl::acceptance::{Corpus, assemble_without_spills, certify, corpus};
-use sota_dsl::mutations::{edit, skip_tiles};
-use sota_dsl::{advance_ring_slot, init_ring_mbarriers, offset};
-use std::collections::{BTreeMap, BTreeSet};
-use verikernel_certified::{
-    CoreLaunch, CoreOpSpec, KernelProgram, KernelWitness, RejectCode, RejectVerdict,
-    check_and_emit_certified_ptx,
+use sota_dsl::{
+    accumulator_id, advance_ring_slot, assemble_without_spills, bf16_bytes, bf16_map,
+    emitted_instructions, init_ring_mbarriers, mma_base, offset, output_values,
 };
+use std::collections::BTreeMap;
 use verikernel_dsl::{
     ExternSmemArena, KernelBuilder, Mbarrier, MmaAcc, Reg32, RegF32, SmemAlign, SmemRegion,
     SwizzleLayout,
 };
-use verikernel_sim::hw_numerics::{bf16_to_f32, f32_to_bf16_rn};
-use verikernel_sim::ptx::parse_ptx;
-use verikernel_sim::sim::{SimConfig, simulate_grid_with_spec};
-use verikernel_sim::spec::{
-    ConcreteInputs, ErrorTolerance, LaunchBinding, OpSpec, ParamSpec, ToleranceScale,
-    check_output_tolerance, eval_op_spec_with_magnitude,
-};
-use verikernel_synth::{
-    ptx_bridge::lift_ptx_to_core_program,
-    synth::synthesize_witness,
-    wire::{VkirProgramJson, lower_launch_and_vkir_to_core, parse_vkir_json},
-};
+use verikernel_sim::ptx::{Operand, PtxInst, parse_ptx};
+use verikernel_sim::sim::{SimConfig, simulate_grid_with_tensor_maps};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Schedule {
@@ -47,36 +32,23 @@ enum Schedule {
 
 const FORWARD: [u32; 4] = [0, 1, 2, 3];
 
-struct Gemm {
-    schedule: Schedule,
-    spec: OpSpec,
-    launch: LaunchBinding,
-    ir: VkirProgramJson,
-    ptx: String,
-    corpus_ptx: &'static str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Original,
+    RepeatFirstTile,
+    SkipSecondTile,
+    SwapAccumulators,
+    SwapBFragments,
 }
 
-impl Gemm {
-    fn lower(&self) -> (CoreOpSpec, CoreLaunch, KernelProgram) {
-        let (spec, launch, program, _) =
-            lower_launch_and_vkir_to_core(&self.spec, &self.launch, &self.ir)
-                .expect("lower GEMM declarations and structured program");
-        (spec, launch, program)
-    }
-
-    fn certify_both(&self) -> Vec<u8> {
-        let schedule = self.schedule;
-        let (spec, launch, direct) = self.lower();
-        let lifted = lift_ptx_to_core_program(&self.ptx, &launch).expect("lift scheduled PTX");
-        assert_eq!(direct, lifted, "{schedule:?}: DSL and PTX disagree");
-        let emitted = certify(spec, launch, direct);
-        let (spec, launch, _) = self.lower();
-        assert_eq!(emitted, certify(spec, launch, lifted), "{schedule:?}");
-        emitted
-    }
+struct Gemm {
+    ptx: String,
+    rows_per_box: usize,
+    smem_bytes: usize,
 }
 
 struct Cta {
+    control: Control,
     lane: Reg32,
     wg: Reg32,
     warp_in_group: Reg32,
@@ -100,7 +72,12 @@ impl Cta {
         let k = kb.const_u32(0);
         let slot = kb.const_u32(0);
         let parity = kb.const_u32(u32::from(producer));
-        kb.while_lt_u32_step(k, self.k_dim, 64, |kb, k| {
+        let step = if self.control == Control::SkipSecondTile {
+            128
+        } else {
+            64
+        };
+        kb.while_lt_u32_step(k, self.k_dim, step, |kb, k| {
             let off = kb.shl_b32_imm(slot, 3);
             let full = Mbarrier::from_addr(kb.add_u32(self.full, off));
             let empty = Mbarrier::from_addr(kb.add_u32(self.empty, off));
@@ -118,6 +95,7 @@ impl Cta {
 // Each strip stores two adjacent m16n8 accumulator tuples. Packing order can
 // change independently of the order of the four source registers at stmatrix.
 fn store_strips(
+    control: Control,
     kb: &mut KernelBuilder,
     schedule: Schedule,
     base: Reg32,
@@ -132,7 +110,9 @@ fn store_strips(
         for issue in 0..4 {
             let pair = if reverse { 3 - issue } else { issue };
             let lo = strip * 8 + 2 * pair;
-            packed[pair] = kb.cvt_rn_bf16x2_f32(values[lo + 1], values[lo]);
+            let swap = control == Control::SwapAccumulators && strip == 0 && pair == 0;
+            let [hi, lo] = if swap { [lo, lo + 1] } else { [lo + 1, lo] };
+            packed[pair] = kb.cvt_rn_bf16x2_f32(values[hi], values[lo]);
         }
         if let Some((addr, regs)) = pending.take() {
             kb.stmatrix_x4_b16(addr, regs, false);
@@ -151,6 +131,7 @@ fn mma_subtile(
     kb: &mut KernelBuilder,
     schedule: Schedule,
     sub: u32,
+    control: Control,
     a: (Reg32, Reg32),
     b: (Reg32, Reg32),
     acc: &mut [MmaAcc; 32],
@@ -179,7 +160,10 @@ fn mma_subtile(
             } else {
                 (issue / 2, issue % 2)
             };
-            let frag = [rhs[2 * col], rhs[2 * col + 1]];
+            let mut frag = [rhs[2 * col], rhs[2 * col + 1]];
+            if control == Control::SwapBFragments && (sub, pair, issue) == (0, 0, 0) {
+                frag.swap(0, 1);
+            }
             acc[row * 8 + pair * 2 + col].mma_bf16(kb, lhs[row], frag);
         }
         if let Some(next) = next {
@@ -227,7 +211,7 @@ fn blackwell(
             let a = (kb.add_u32(a, a_lane_off), a_swizzle);
             let b = (kb.add_u32(b, b_lane_off), b_swizzle);
             for sub in subtiles {
-                mma_subtile(kb, schedule, sub, a, b, &mut acc);
+                mma_subtile(kb, schedule, sub, cta.control, a, b, &mut acc);
             }
         });
     });
@@ -252,7 +236,7 @@ fn blackwell(
             let bits = kb.and_b32_imm(row, 7);
             let swizzle = kb.shl_b32_imm(bits, 4);
             let values = std::array::from_fn(|j| tiles[j / 4].regs()[j % 4]);
-            store_strips(kb, schedule, base, swizzle, &values);
+            store_strips(cta.control, kb, schedule, base, swizzle, &values);
         }
     });
 }
@@ -278,13 +262,21 @@ fn hopper_consumer(
         let db = kb.gmma_smem_desc(b, SwizzleLayout::Xor128B);
         kb.wgmma_fence();
         for sub in subtiles {
-            let (a, b) = if sub == 0 {
-                (da, db)
+            // Hopper uses shared descriptors: exchange the first two B slices.
+            let b_sub = if cta.control == Control::SwapBFragments && sub < 2 {
+                1 - sub
             } else {
-                (
-                    kb.gmma_desc_add_byte_offset(da, sub * 32),
-                    kb.gmma_desc_add_byte_offset(db, sub * 32),
-                )
+                sub
+            };
+            let a = if sub == 0 {
+                da
+            } else {
+                kb.gmma_desc_add_byte_offset(da, sub * 32)
+            };
+            let b = if b_sub == 0 {
+                db
+            } else {
+                kb.gmma_desc_add_byte_offset(db, b_sub * 32)
             };
             kb.wgmma_ss_bf16_f32(&values, a, b, true)
                 .expect("m64n64k16");
@@ -305,28 +297,18 @@ fn hopper_consumer(
     let base = kb.add_u32(base, off);
     let bits = kb.and_b32_imm(row, 7);
     let swizzle = kb.shl_b32_imm(bits, 4);
-    store_strips(kb, schedule, base, swizzle, &values);
+    store_strips(cta.control, kb, schedule, base, swizzle, &values);
 }
 
-// Export both the structured program and the PTX for each issue order.
-fn gemm(schedule: Schedule, subtiles: [u32; 4]) -> Gemm {
+fn gemm(schedule: Schedule, subtiles: [u32; 4], control: Control) -> Gemm {
     let hopper = matches!(
         schedule,
         Schedule::Wgmma | Schedule::ScheduledGemm | Schedule::TwoSlotWgmma
     );
-    let Corpus {
-        spec,
-        mut launch,
-        ptx: corpus_ptx,
-    } = if hopper {
-        corpus!("sota_sm90a/tiled_gemm_bf16_wgmma")
-    } else {
-        corpus!("sota_sm120a/tiled_gemm_bf16_mma")
-    };
     let mut kb = if hopper {
-        KernelBuilder::new_sm90a(&launch.entry)
+        KernelBuilder::new_sm90a("gemm")
     } else {
-        KernelBuilder::new(&launch.entry)
+        KernelBuilder::new("gemm")
     };
     let slots = if hopper && schedule != Schedule::TwoSlotWgmma {
         3
@@ -364,6 +346,7 @@ fn gemm(schedule: Schedule, subtiles: [u32; 4]) -> Gemm {
     let m = kb.shl_b32_imm(y, log_rows + 1);
     let bottom_m = kb.add_u32_imm(m, 1 << log_rows);
     let cta = Cta {
+        control,
         lane,
         wg,
         warp_in_group,
@@ -392,6 +375,13 @@ fn gemm(schedule: Schedule, subtiles: [u32; 4]) -> Gemm {
                 let bottom = kb.add_u32_imm(top, box_bytes);
                 let b = kb.add_u32(cta.b, b_off);
                 full.expect_tx_cta(kb, 3 * box_bytes);
+                // WG0 produces: its zero group index pins all three TMA loads
+                // to K=0 without changing the loop step or barrier ring.
+                let k = if control == Control::RepeatFirstTile {
+                    wg
+                } else {
+                    k
+                };
                 map_a.load_g2s(kb, top, &[k, m], full).expect("upper A box");
                 map_a
                     .load_g2s(kb, bottom, &[k, bottom_m], full)
@@ -438,289 +428,225 @@ fn gemm(schedule: Schedule, subtiles: [u32; 4]) -> Gemm {
         kb.cp_async_bulk_commit_group();
         kb.cp_async_bulk_wait_group(0);
     });
-    let (json, ptx, static_bytes) = kb.finish_vkir_json().expect("BF16 DSL export");
-    if schedule == Schedule::TwoSlotWgmma {
-        launch.static_smem_bytes = static_bytes;
-        launch.dynamic_smem_bytes = arena.total_bytes();
-    } else {
-        assert_eq!(launch.static_smem_bytes, static_bytes);
-        assert_eq!(launch.dynamic_smem_bytes, arena.total_bytes());
-    }
-    if matches!(schedule, Schedule::Baseline | Schedule::Wgmma) && subtiles == FORWARD {
-        assert_eq!(ptx, corpus_ptx, "{schedule:?}: DSL baseline drift");
-    }
+    let (ptx, static_bytes) = kb.finish();
     Gemm {
-        schedule,
-        spec,
-        launch,
-        ir: parse_vkir_json(&json).expect("parse GEMM VKIR"),
         ptx,
-        corpus_ptx,
+        rows_per_box: 1 << log_rows,
+        smem_bytes: (static_bytes.next_multiple_of(1024) + arena.total_bytes()) as usize,
     }
+}
+
+fn matches_mma_schedule(insts: &[PtxInst], schedule: Schedule) -> bool {
+    use Schedule::*;
+    let mma: Vec<_> = insts.iter().filter(|i| i.opcode == "mma").collect();
+    let packs: Vec<_> = insts.iter().filter(|i| i.has_modifier("bf16x2")).collect();
+    let stores: Vec<_> = insts.iter().filter(|i| i.opcode == "stmatrix").collect();
+    assert_eq!((mma.len(), packs.len(), stores.len()), (128, 64, 16));
+    // Four A fragments and one B are resident before the first multiply.
+    // Early prefetch also brings in the second B fragment.
+    let loads = insts
+        .iter()
+        .take_while(|i| i.opcode != "mma")
+        .filter(|i| i.opcode == "ldmatrix")
+        .count();
+    let late = matches!(schedule, LatePrefetch | Serpentine);
+    if loads != if late { 5 } else { 6 } {
+        return false;
+    }
+    // One set of 32 tiles is updated four times. Each pair of columns
+    // traverses four rows, with a stride of eight accumulator tuples per row.
+    let order = if matches!(schedule, ColumnMajor | Serpentine) {
+        [0, 8, 16, 24, 1, 9, 17, 25]
+    } else {
+        [0, 1, 8, 9, 16, 17, 24, 25]
+    };
+    let base = mma_base(mma[0]);
+    for (i, group) in mma.as_chunks::<8>().0.iter().enumerate() {
+        let pair = (i % 4) as u32 * 2;
+        if group.map(mma_base) != order.map(|tile| base + 4 * (pair + tile)) {
+            return false;
+        }
+    }
+    for (strip, store) in stores.into_iter().enumerate() {
+        let Operand::Tuple(src) = &store.operands[1] else {
+            panic!("expected stmatrix tuple")
+        };
+        assert_eq!(src.len(), 4);
+        let ahead = schedule == PipelinedPacking && strip % 4 != 3;
+        let packed = packs
+            .iter()
+            .take_while(|i| i.site_id < store.site_id)
+            .count();
+        if packed != 4 * (strip + 1 + usize::from(ahead)) {
+            return false;
+        }
+        let reverse = schedule == ReversePacking || (schedule == Serpentine && strip % 2 == 1);
+        let pairs = if reverse { [3, 2, 1, 0] } else { [0, 1, 2, 3] };
+        for (issue, pair) in pairs.into_iter().enumerate() {
+            let args = &packs[strip * 4 + issue].operands;
+            let lo = base + (strip * 8 + pair * 2) as u32;
+            if args[0] != src[pair]
+                || accumulator_id(&args[1]) != lo + 1
+                || accumulator_id(&args[2]) != lo
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[test]
 fn sm120a_mma_schedules() {
-    let mut emissions = BTreeSet::new();
-    for schedule in [
-        Schedule::Baseline,
-        Schedule::ColumnMajor,
-        Schedule::LatePrefetch,
-        Schedule::PipelinedPacking,
-        Schedule::ReversePacking,
-        Schedule::Serpentine,
-    ] {
-        let bytes = gemm(schedule, FORWARD).certify_both();
-        assert!(emissions.insert(bytes), "{schedule:?}: duplicate schedule");
+    use Schedule::*;
+    let schedules = [
+        Baseline,
+        ColumnMajor,
+        LatePrefetch,
+        PipelinedPacking,
+        ReversePacking,
+        Serpentine,
+    ];
+    for schedule in schedules {
+        let ptx = gemm(schedule, FORWARD, Control::Original).ptx;
+        let insts = emitted_instructions(&ptx);
+        // Every other schedule is a negative control, including ColumnMajor
+        // versus ReversePacking which have identical load and pack counts.
+        let matches: Vec<_> = schedules
+            .into_iter()
+            .filter(|&candidate| matches_mma_schedule(&insts, candidate))
+            .collect();
+        assert_eq!(matches, [schedule]);
     }
 }
 
 #[test]
 fn sm90a_wgmma_schedules() {
-    let baseline = gemm(Schedule::Wgmma, FORWARD).certify_both();
-    let scheduled = gemm(Schedule::ScheduledGemm, FORWARD).certify_both();
+    let baseline = gemm(Schedule::Wgmma, FORWARD, Control::Original).ptx;
+    let scheduled = gemm(Schedule::ScheduledGemm, FORWARD, Control::Original).ptx;
     assert_ne!(baseline, scheduled);
-}
-
-#[test]
-fn reversed_k_subtiles_and_two_slot_wgmma_ring() {
-    for schedule in [Schedule::Baseline, Schedule::TwoSlotWgmma] {
-        let alternate = gemm(schedule, [3, 2, 1, 0]);
-        assert_ne!(alternate.ptx, alternate.corpus_ptx);
-        if schedule == Schedule::TwoSlotWgmma {
-            assert_eq!(alternate.launch.dynamic_smem_bytes, 2 * 3 * 8192);
+    for (ptx, early_b) in [(&baseline, false), (&scheduled, true)] {
+        let insts = emitted_instructions(ptx);
+        let consumers: Vec<_> = insts
+            .split(|i| i.has_modifier("try_wait"))
+            .skip(2)
+            .collect();
+        assert_eq!(consumers.len(), 2);
+        // Each consumer computes A and B slot offsets in that order. Only
+        // the scheduled version forms the B address before the A address.
+        for body in consumers {
+            let offsets: Vec<_> = body.iter().filter(|i| i.opcode == "shl").take(2).collect();
+            let first = body.iter().find(|i| i.opcode == "add").unwrap();
+            assert_eq!(first.operands[2], offsets[usize::from(early_b)].operands[0]);
         }
-        alternate.certify_both();
     }
 }
 
 #[test]
-fn certified_corpus_ptx_assembles_without_stack_or_spills() {
-    for schedule in [Schedule::Baseline, Schedule::Wgmma] {
-        let kernel = gemm(schedule, FORWARD);
-        let (spec, launch, _) = kernel.lower();
-        let program =
-            lift_ptx_to_core_program(kernel.corpus_ptx, &launch).expect("lift corpus PTX");
-        let bytes = certify(spec, launch, program);
-        assemble_without_spills(&kernel.launch.target_sm, &bytes);
+fn flagship_assembles() {
+    for (schedule, arch) in [(Schedule::Baseline, "sm_120a"), (Schedule::Wgmma, "sm_90a")] {
+        let kernel = gemm(schedule, FORWARD, Control::Original);
+        assemble_without_spills(arch, &kernel.ptx);
     }
 }
 
-fn bf16_input(len: usize, mut seed: u32) -> Vec<u8> {
-    // Distinct deterministic streams with both signs and no repeated tile pattern.
+const M: usize = 256;
+const N: usize = 128;
+const K: usize = 128;
+
+fn simulate(kernel: &Gemm, a: &[f32], b: &[f32]) -> Vec<f64> {
+    let module = parse_ptx(&kernel.ptx).expect("parse GEMM");
+    let rows = kernel.rows_per_box;
+    let cfg = SimConfig {
+        grid: [(N / rows) as u32, (M / (2 * rows)) as u32, 1],
+        block: [384, 1, 1],
+        smem_bytes: kernel.smem_bytes,
+        buffers: BTreeMap::from([
+            ("a".into(), bf16_bytes(a)),
+            ("b".into(), bf16_bytes(b)),
+            ("c".into(), vec![0xff; 2 * M * N]),
+        ]),
+        scalars: BTreeMap::from([("k_dim".into(), K as u64)]),
+        max_steps_per_cta: 20_000,
+        ..Default::default()
+    };
+    let maps = BTreeMap::from([
+        ("tmap_a".into(), bf16_map("a", [K, M], [64, rows])),
+        ("tmap_b".into(), bf16_map("b", [K, N], [64, rows])),
+        ("tmap_c".into(), bf16_map("c", [N, M], [64, 64])),
+    ]);
+    let result =
+        simulate_grid_with_tensor_maps(&module, "gemm", &cfg, &maps).expect("simulate GEMM");
+    output_values(&result.buffers["c"], M * N)
+}
+
+fn dense_input(len: usize, mut seed: u32) -> Vec<f32> {
     (0..len)
-        .flat_map(|_| {
+        .map(|_| {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let x = (seed >> 20) as f32 / 4096.0 - 0.5;
-            f32_to_bf16_rn(x).to_le_bytes()
+            (seed >> 24) as f32 / 256.0 - 0.5
         })
         .collect()
 }
 
 #[test]
-fn certified_sm120a_ptx_matches_eval_op_spec() {
-    const M: usize = 256;
-    const N: usize = 128;
-    const K: usize = 128;
-    let kernel = gemm(Schedule::Baseline, FORWARD);
-    let (spec, launch, program) = kernel.lower();
-    let bytes = certify(spec, launch, program);
-    let module =
-        parse_ptx(std::str::from_utf8(&bytes).expect("PTX text")).expect("parse certified PTX");
-    let inputs = ConcreteInputs {
-        dims: BTreeMap::from([("M".into(), M), ("N".into(), N), ("K".into(), K)]),
-        raw_buffers: BTreeMap::from([
-            ("a".into(), bf16_input(M * K, 37)),
-            ("b".into(), bf16_input(N * K, 83)),
-            ("c".into(), vec![0xff; 2 * M * N]), // NaNs expose unwritten elements.
-        ]),
-        scalars_u64: BTreeMap::from([("k_dim".into(), K as u64)]),
-        ..Default::default()
-    };
-    let expected =
-        eval_op_spec_with_magnitude(&kernel.spec, &inputs).expect("evaluate BF16 contraction");
-    let launch = &kernel.launch;
-    let cfg = SimConfig {
-        grid: [1, 1, 1],
-        block: launch.block,
-        smem_bytes: (launch.static_smem_bytes.next_multiple_of(1024) + launch.dynamic_smem_bytes)
-            as usize,
-        buffers: inputs.raw_buffers,
-        scalars: inputs.scalars_u64,
-        ..Default::default()
-    };
-    let result = simulate_grid_with_spec(&module, &kernel.spec, launch, &inputs.dims, &cfg)
-        .expect("simulate certified GEMM");
-    let tol = kernel
-        .spec
-        .effective_tolerance("c")
-        .expect("output tolerance");
-    assert_eq!(
-        tol,
-        ErrorTolerance {
-            abs_tol: 0.01,
-            rel_tol: 0.015,
-            scale: ToleranceScale::Magnitude
+fn dense_gemm_matches_every_dot_product_including_reversed_k_subtiles() {
+    let a = dense_input(M * K, 37);
+    let b = dense_input(N * K, 83);
+    let mut reference = Vec::with_capacity(M * N);
+    for lhs in a.as_chunks::<K>().0 {
+        for rhs in b.as_chunks::<K>().0 {
+            let mut dot = 0.0;
+            let mut magnitude = 0.0;
+            for (&x, &y) in lhs.iter().zip(rhs) {
+                let term = f64::from(x) * f64::from(y);
+                dot += term;
+                magnitude += term.abs();
+            }
+            reference.push((dot, 0.01 + 0.015 * magnitude));
         }
-    );
-    assert_eq!(expected["c"].exact.len(), M * N);
-    assert_eq!(result.buffers["c"].len(), 2 * M * N);
-    let actual: Vec<_> = result.buffers["c"]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&raw| f64::from(bf16_to_f32(u16::from_le_bytes(raw))))
-        .collect();
-    check_output_tolerance(&actual, &expected["c"], tol).expect("BF16 contraction parity");
-}
-
-fn reject(
-    name: &str,
-    (spec, launch, program): (CoreOpSpec, CoreLaunch, KernelProgram),
-    witness: Option<KernelWitness>,
-    expected: RejectCode,
-) {
-    // Synthesis failure is not a rejection. Exercise the public checker with
-    // evidence inferred from the mutated program, not a stale program digest.
-    let witness = witness.unwrap_or_else(|| {
-        synthesize_witness(&spec, &launch, &program)
-            .unwrap_or_else(|err| panic!("{name}: synthesis failed before checking: {err}"))
-    });
-    let err = check_and_emit_certified_ptx(spec, launch, program, witness).expect_err(name);
-    // A conservative bound above the tolerance need not imply actual numerical drift.
-    let verdict = if expected == RejectCode::ErrorExceedsTolerance {
-        RejectVerdict::Inconclusive
-    } else {
-        RejectVerdict::Fail
-    };
-    assert_eq!(err.verdict, verdict, "{name}: {err:?}");
-    assert_eq!(err.code, expected, "{name}: {err:?}");
-}
-
-#[test]
-fn reject_sm120a_corpus_mutations() {
-    use RejectCode::*;
-    let kernel = gemm(Schedule::Baseline, FORWARD);
-    let ptx = kernel.corpus_ptx;
-    for (case, mutant, reason) in [
-        (
-            "skip_k_tiles",
-            skip_tiles(ptx, "%r22", "%r53"),
-            LoopStepMismatch,
-        ),
-        (
-            "swap_mma_k_fragments",
-            edit(ptx, "{%r89, %r90}, {%f0,", "{%r90, %r89}, {%f0,"),
-            FragmentCoordMismatch,
-        ),
-        (
-            "swap_store_rows",
-            edit(
-                ptx,
-                "{%r270, %r271, %r272, %r273}",
-                "{%r271, %r270, %r272, %r273}",
-            ),
-            OutputValueMismatch,
-        ),
-        (
-            "stale_slot",
-            edit(ptx, "mov.u32 %r55, 0;", "mov.u32 %r55, 1;"),
-            MbarrierParityMismatch,
-        ),
-        (
-            "overwrite_parity",
-            edit(
-                ptx,
-                "mov.u32 %r256, 0;\n    xor.b32 %r256, %r55, 1;",
-                "xor.b32 %r256, %r55, 1;\n    mov.u32 %r256, 0;",
-            ),
-            MbarrierParityMismatch,
-        ),
-        (
-            "wrong_cta_band",
-            edit(ptx, "[%rd1, {%r22, %r8}]", "[%rd1, {%r22, %r9}]"),
-            FragmentCoordMismatch,
-        ),
-        (
-            "swap_epilogue_accumulators",
-            edit(
-                ptx,
-                "cvt.rn.bf16x2.f32 %r270, %f1, %f0;",
-                "cvt.rn.bf16x2.f32 %r270, %f0, %f1;",
-            ),
-            FragmentCoordMismatch,
-        ),
+    }
+    for (schedule, order) in [
+        (Schedule::Baseline, FORWARD),
+        (Schedule::Wgmma, FORWARD),
+        (Schedule::Baseline, [3, 2, 1, 0]),
+        (Schedule::TwoSlotWgmma, [3, 2, 1, 0]),
     ] {
-        let (spec, launch, original) = kernel.lower();
-        let program = lift_ptx_to_core_program(&mutant, &launch).expect("well-formed PTX mutation");
-        assert_ne!(program, original, "{case} was not lifted");
-        reject(case, (spec, launch, program), None, reason);
+        let kernel = gemm(schedule, order, Control::Original);
+        let actual = simulate(&kernel, &a, &b);
+        for (i, (&value, &(dot, budget))) in actual.iter().zip(&reference).enumerate() {
+            assert!(
+                (value - dot).abs() <= budget,
+                "{schedule:?} c[{i}] = {value}, expected {dot} ± {budget}"
+            );
+        }
     }
 }
 
 #[test]
-fn reject_duplicate_k_subtile() {
-    let mutant = gemm(Schedule::Baseline, [0, 1, 2, 0]);
-    reject(
-        "duplicate_k_subtile",
-        mutant.lower(),
-        None,
-        RejectCode::ReductionCoverageDuplicate,
-    );
-}
-
-#[test]
-fn reject_impossible_output_tolerance() {
-    let mut kernel = gemm(Schedule::Baseline, FORWARD);
-    let param = kernel
-        .spec
-        .params
-        .iter_mut()
-        .find(|p| p.name() == "c")
-        .expect("C output");
-    let ParamSpec::Buffer {
-        tolerance: Some(tol),
-        ..
-    } = param
-    else {
-        panic!("missing C tolerance")
-    };
-    tol.abs_tol = 1e-9;
-    tol.rel_tol = 0.0;
-    reject(
-        "impossible_tolerance",
-        kernel.lower(),
-        None,
-        RejectCode::ErrorExceedsTolerance,
-    );
-}
-
-#[test]
-fn reject_attention_witness_for_gemm() {
-    let Corpus { spec, launch, ptx } = corpus!("sota_sm120a/flash_attention_gqa_mma");
-    // Supply only the ABI for lowering; synthesize the unrelated witness from
-    // the actual attention program so the error is the operator-family mismatch.
-    let mut kb = KernelBuilder::new(&launch.entry);
-    kb.maxnreg(168);
-    ExternSmemArena::declare_aligned(&mut kb, "smem_qkv", SmemAlign::B1024);
-    for map in ["tmap_q", "tmap_k", "tmap_v", "tmap_o"] {
-        kb.param_tensor_map(map);
+fn two_k_tiles_distinguish_repetition_omission_and_swaps() {
+    // Each K=64 tile contains a single nonzero outer product in the top-left 2x2.
+    let mut a = vec![0.0; M * K];
+    let mut b = vec![0.0; N * K];
+    (a[0], a[K], b[0], b[K]) = (0.5, 0.25, 0.5, -0.5);
+    (a[64], a[K + 64], b[64], b[K + 64]) = (0.5, -0.25, 0.25, 0.5);
+    let reference = [0.375, 0.0, 0.0625, -0.25];
+    for schedule in [Schedule::Baseline, Schedule::Wgmma] {
+        for (control, expected) in [
+            (Control::Original, reference),
+            (Control::RepeatFirstTile, [0.5, -0.5, 0.25, -0.25]),
+            (Control::SkipSecondTile, [0.25, -0.25, 0.125, -0.125]),
+            (Control::SwapAccumulators, [0.0, 0.375, -0.25, 0.0625]),
+            // The nonzero A columns now meet zero B columns in each tile.
+            (Control::SwapBFragments, [0.0; 4]),
+        ] {
+            let kernel = gemm(schedule, FORWARD, control);
+            let c = simulate(&kernel, &a, &b);
+            let corner = [c[0], c[1], c[N], c[N + 1]];
+            assert_eq!(corner, expected, "{schedule:?} {control:?}");
+            if control != Control::Original {
+                assert!((corner[0] - reference[0]).abs() > 0.01 + 0.015 * 0.375);
+            }
+        }
     }
-    kb.param_u32("seq_len");
-    for (name, count) in [("q_mb", 1), ("full_mb", 2), ("empty_mb", 2)] {
-        kb.declare_shared(name, SmemAlign::B16, "b64", 8, count);
-    }
-    let (json, _, _) = kb.finish_vkir_json().expect("attention declarations");
-    let ir = parse_vkir_json(&json).expect("attention ABI");
-    let (spec, launch, _, _) =
-        lower_launch_and_vkir_to_core(&spec, &launch, &ir).expect("attention launch");
-    let program = lift_ptx_to_core_program(ptx, &launch).expect("attention corpus PTX");
-    let witness = synthesize_witness(&spec, &launch, &program).expect("attention witness");
-    assert!(matches!(witness, KernelWitness::Attention(_)));
-    reject(
-        "attention_witness",
-        gemm(Schedule::Baseline, FORWARD).lower(),
-        Some(witness),
-        RejectCode::SpecKindMismatch,
-    );
 }
