@@ -6,6 +6,7 @@
     allow(unused_variables, unused_imports, unused_mut, dead_code)
 )]
 
+pub mod address;
 pub mod effects;
 pub mod encoding;
 pub mod fragments;
