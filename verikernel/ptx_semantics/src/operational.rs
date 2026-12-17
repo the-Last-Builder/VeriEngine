@@ -28,14 +28,25 @@
 //! instruction in `KernelInst` outside this explicit subset faults with
 //! `UnsupportedInstruction`; `spec_supported_inst` names the exact coverage boundary.
 //!
+//! Successful global memory reads and writes are recorded as ordered `MemoryEvent` values by
+//! `spec_step_mem_event` and `spec_trace_events`. Events are derived only from the fetched
+//! instruction, the guard that selected it, and pre-state operands for steps that actually
+//! commit; no caller-supplied event list is trusted and a store is never inferred from a
+//! before/after memory diff. A successful store commits a write event even when it rewrites
+//! identical bytes. `spec_trace_events` is defined only for finite runs ending after `n`
+//! successful `Next` steps and one non-`Next` step, exactly like `spec_trace_ends`. A faulted
+//! step commits no event, and divergent runs without such a finite endpoint have no trace
+//! relation witness; no termination or progress assumption is made.
+//!
 //! # Fault precedence and state preservation
 //!
 //! All faults return the input state unchanged: no partial register, predicate, memory, or
 //! program-counter update is committed. Destination register bounds are checked before
 //! source evaluation for instructions with a destination. Source operands are read in
-//! instruction field order, left to right. `BranchIf` resolves its target label before
-//! reading its predicate, so a missing label faults even when the predicate would skip the
-//! branch. `LdGlobalF32` checks address register validity, address range and 4-byte
+//! instruction field order, left to right, except that `SelpU32` and `SelpF32` validate the
+//! predicate operand first, then the `a` and `b` data operands. `BranchIf` resolves its target
+//! label before reading its predicate, so a missing label faults even when the predicate
+//! would skip the branch. `LdGlobalF32` checks address register validity, address range and 4-byte
 //! alignment, then byte initialization. `StGlobalF32` checks the address register, address
 //! range and alignment, then the value register.
 //!
@@ -615,6 +626,7 @@ pub open spec fn spec_eval_and_b32(s: ThreadState, src_r: Reg32, mask: u32) -> R
     }
 }
 
+/// Predicate-first fault precedence: `pred` is read before the `a_u32` and `b_u32` operands.
 pub open spec fn spec_eval_selp_u32(
     s: ThreadState,
     a_u32: U32Operand,
@@ -639,6 +651,7 @@ pub open spec fn spec_eval_selp_u32(
     }
 }
 
+/// Predicate-first fault precedence: `pred` is read before the `a_f32` and `b_f` operands.
 pub open spec fn spec_eval_selp_f32(
     s: ThreadState,
     a_f32: F32Operand,
@@ -1141,6 +1154,187 @@ pub open spec fn spec_trace_ends(
 }
 
 // ============================================================================
+// 8b. Declarative Global Memory Event Trace
+// ============================================================================
+/// One committed global memory access observed by the concrete operational step relation.
+/// `step_index` counts successful steps, not accesses. `addr` is a byte address; `bytes`
+/// lists the `width` transferred bytes in increasing address order.
+pub ghost struct MemoryEvent {
+    pub step_index: nat,
+    pub pc: nat,
+    pub is_write: bool,
+    pub addr: int,
+    pub width: nat,
+    pub bytes: Seq<int>,
+}
+
+/// Little-endian byte decomposition of a 32-bit F32 raw bit pattern.
+pub open spec fn spec_u32_le_bytes(word: int) -> Seq<int> {
+    seq![word % 256, (word / 256) % 256, (word / 65536) % 256, (word / 16777216) % 256]
+}
+
+/// Little-endian bytes present at `addr` in the pre-state byte map.
+pub open spec fn spec_mem_bytes_le(mem: Map<int, int>, addr: int) -> Seq<int> {
+    seq![mem[addr] % 256, mem[addr + 1] % 256, mem[addr + 2] % 256, mem[addr + 3] % 256]
+}
+
+/// Only the fetched instruction of a successful step can commit an access. Branches
+/// select which PCs are reached via `spec_step`; neither a skipped arm nor a failing
+/// instruction contributes an event. Operand reads use the state before the commit.
+pub open spec fn spec_step_mem_event(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    step_index: nat,
+) -> Option<MemoryEvent> {
+    if s.pc >= lines.len() || !spec_is_next(lines, ctx, s) {
+        None
+    } else {
+        match lines[s.pc as int] {
+            FlatPtxLine::Inst {
+                inst: KernelInst::LdGlobalF32 { addr_rd, .. },
+            } => match spec_current_rd(s, addr_rd) {
+                Ok(addr) => Some(
+                    MemoryEvent {
+                        step_index,
+                        pc: s.pc,
+                        is_write: false,
+                        addr,
+                        width: 4,
+                        bytes: spec_mem_bytes_le(s.mem, addr),
+                    },
+                ),
+                Err(_) => None,
+            },
+            FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { addr_rd, val_f } } => match (
+                spec_current_rd(s, addr_rd),
+                spec_current_f(s, val_f),
+            ) {
+                (Ok(addr), Ok(word)) => Some(
+                    MemoryEvent {
+                        step_index,
+                        pc: s.pc,
+                        is_write: true,
+                        addr,
+                        width: 4,
+                        bytes: spec_u32_le_bytes(word),
+                    },
+                ),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Candidate endpoint only: `spec_trace_ends` must still establish the exact length
+/// and that the last step did not succeed with `Next`.
+pub open spec fn spec_trace_outcome(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    n: nat,
+) -> StepOutcome {
+    spec_step(lines, ctx, spec_trace_state_after(lines, ctx, s, n))
+}
+
+/// Ordered event sequence generated step-by-step along the first `n` successful `Next` steps.
+pub open spec fn spec_collect_trace_events_from(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    step_base: nat,
+    n: nat,
+) -> Seq<MemoryEvent>
+    decreases n,
+{
+    if n == 0 {
+        Seq::empty()
+    } else {
+        match spec_step(lines, ctx, s) {
+            StepOutcome::Next(s1) => {
+                let rest = spec_collect_trace_events_from(
+                    lines,
+                    ctx,
+                    s1,
+                    step_base + 1,
+                    (n - 1) as nat,
+                );
+                match spec_step_mem_event(lines, ctx, s, step_base) {
+                    Some(e) => seq![e] + rest,
+                    None => rest,
+                }
+            },
+            _ => Seq::empty(),
+        }
+    }
+}
+
+pub open spec fn spec_collect_trace_events(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s0: ThreadState,
+    n: nat,
+) -> Seq<MemoryEvent> {
+    spec_collect_trace_events_from(lines, ctx, s0, 0, n)
+}
+
+/// Pure declarative trace relation: `events` is exactly the ordered sequence of committed
+/// global memory events for a finite run of `n` successful `Next` steps followed by one
+/// non-`Next` step. It binds directly to `spec_trace_ends` and compares against the
+/// step-recursive collector, so a caller cannot supply events as facts.
+pub open spec fn spec_trace_events(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s0: ThreadState,
+    n: nat,
+    events: Seq<MemoryEvent>,
+) -> bool {
+    &&& spec_trace_ends(lines, ctx, s0, n, spec_trace_outcome(lines, ctx, s0, n))
+    &&& events == spec_collect_trace_events(lines, ctx, s0, n)
+}
+
+/// State reached after `steps` successful `Next` steps from `s0` when those steps exist.
+pub open spec fn spec_trace_state_after(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s0: ThreadState,
+    steps: nat,
+) -> ThreadState
+    decreases steps,
+{
+    if steps == 0 {
+        s0
+    } else {
+        match spec_step(lines, ctx, s0) {
+            StepOutcome::Next(s1) => spec_trace_state_after(lines, ctx, s1, (steps - 1) as nat),
+            _ => s0,
+        }
+    }
+}
+
+/// Event indices are strictly increasing within the successful prefix. Each event
+/// identifies the instruction fetched in the state actually reached at that step.
+pub open spec fn spec_trace_events_have_provenance(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    step_base: nat,
+    n: nat,
+    events: Seq<MemoryEvent>,
+) -> bool {
+    forall|i: int|
+        0 <= i < events.len() ==> {
+            let e = #[trigger] events[i];
+            let pre = spec_trace_state_after(lines, ctx, s, (e.step_index - step_base) as nat);
+            &&& step_base <= e.step_index < step_base + n
+            &&& spec_step_mem_event(lines, ctx, pre, e.step_index) == Some(e)
+            &&& forall|j: int|
+                i < j < events.len() ==> e.step_index < #[trigger] events[j].step_index
+        }
+}
+
+// ============================================================================
 // 9. Sound Step Lemmas
 // ============================================================================
 proof fn lemma_state_eq_refl(a: ThreadState)
@@ -1437,6 +1631,149 @@ pub proof fn lemma_trace_ends_is_terminal_or_fault(
             _ => {},
         }
     }
+}
+
+/// If a fixed-length trace ends in `outcome`, it also ends in the deterministic outcome
+/// selected by `spec_trace_outcome`.
+pub proof fn lemma_trace_ends_with_outcome_fn(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    n: nat,
+    outcome: StepOutcome,
+)
+    requires
+        spec_trace_ends(lines, ctx, s, n, outcome),
+    ensures
+        spec_trace_ends(lines, ctx, s, n, spec_trace_outcome(lines, ctx, s, n)),
+    decreases n,
+{
+    if n == 0 {
+        let o = spec_step(lines, ctx, s);
+        match o {
+            StepOutcome::Next(_) => {},
+            _ => {
+                lemma_outcome_eq_refl(o);
+            },
+        }
+    } else {
+        match spec_step(lines, ctx, s) {
+            StepOutcome::Next(s1) => {
+                lemma_trace_ends_with_outcome_fn(lines, ctx, s1, (n - 1) as nat, outcome);
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Every finite trace accepted by `spec_trace_ends` determines exactly one event sequence
+/// via `spec_collect_trace_events`, which satisfies `spec_trace_events`; any other sequence
+/// satisfying `spec_trace_events` for the same inputs is equal to it.
+pub proof fn lemma_trace_ends_events_adequate_unique(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s0: ThreadState,
+    n: nat,
+    outcome: StepOutcome,
+)
+    requires
+        spec_trace_ends(lines, ctx, s0, n, outcome),
+    ensures
+        spec_trace_events(lines, ctx, s0, n, spec_collect_trace_events(lines, ctx, s0, n)),
+        forall|events: Seq<MemoryEvent>|
+            spec_trace_events(lines, ctx, s0, n, events) ==> events == spec_collect_trace_events(
+                lines,
+                ctx,
+                s0,
+                n,
+            ),
+        spec_outcome_eq(spec_trace_outcome(lines, ctx, s0, n), outcome),
+{
+    lemma_trace_ends_with_outcome_fn(lines, ctx, s0, n, outcome);
+    lemma_trace_ends_deterministic(
+        lines,
+        ctx,
+        s0,
+        n,
+        spec_trace_outcome(lines, ctx, s0, n),
+        outcome,
+    );
+}
+
+/// A run cannot reach a non-Next outcome at two different lengths.
+proof fn lemma_trace_length_unique(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    n: nat,
+    m: nat,
+    a: StepOutcome,
+    b: StepOutcome,
+)
+    requires
+        spec_trace_ends(lines, ctx, s, n, a),
+        spec_trace_ends(lines, ctx, s, m, b),
+    ensures
+        n == m,
+    decreases n,
+{
+    if n > 0 && m > 0 {
+        match spec_step(lines, ctx, s) {
+            StepOutcome::Next(t) => lemma_trace_length_unique(
+                lines,
+                ctx,
+                t,
+                (n - 1) as nat,
+                (m - 1) as nat,
+                a,
+                b,
+            ),
+            _ => {},
+        }
+    }
+}
+
+/// Determinacy does not depend on a caller choosing the same trace length.
+pub proof fn lemma_trace_events_unique(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s0: ThreadState,
+    n: nat,
+    m: nat,
+    events1: Seq<MemoryEvent>,
+    events2: Seq<MemoryEvent>,
+)
+    requires
+        spec_trace_events(lines, ctx, s0, n, events1),
+        spec_trace_events(lines, ctx, s0, m, events2),
+    ensures
+        n == m,
+        events1 == events2,
+{
+    lemma_trace_length_unique(
+        lines,
+        ctx,
+        s0,
+        n,
+        m,
+        spec_trace_outcome(lines, ctx, s0, n),
+        spec_trace_outcome(lines, ctx, s0, m),
+    );
+}
+
+/// A trace-event relation witness always ends in a finite terminal or fault outcome.
+pub proof fn lemma_trace_events_implies_trace_ends(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s0: ThreadState,
+    n: nat,
+    events: Seq<MemoryEvent>,
+)
+    requires
+        spec_trace_events(lines, ctx, s0, n, events),
+    ensures
+        spec_trace_ends(lines, ctx, s0, n, spec_trace_outcome(lines, ctx, s0, n)),
+{
 }
 
 /// A lookup returning `Some(idx)` points to an actual `Label` line with the requested id.
@@ -2367,6 +2704,558 @@ pub proof fn lemma_step_result_well_formed(
 }
 
 // ============================================================================
+// 11b. Memory Event Soundness & Provenance Lemmas
+// ============================================================================
+proof fn lemma_u32_le_bytes_shape(word: int)
+    ensures
+        spec_u32_le_bytes(word).len() == 4,
+        forall|i: int|
+            0 <= i < 4 ==> 0 <= spec_u32_le_bytes(word)[i] && spec_u32_le_bytes(word)[i] < 256,
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+
+    vstd::arithmetic::div_mod::lemma_mod_bound(word, 256);
+    vstd::arithmetic::div_mod::lemma_mod_bound(word / 256, 256);
+    vstd::arithmetic::div_mod::lemma_mod_bound(word / 65536, 256);
+    vstd::arithmetic::div_mod::lemma_mod_bound(word / 16777216, 256);
+    assert(spec_u32_le_bytes(word).len() == 4);
+    assert forall|i: int| 0 <= i < 4 implies 0 <= spec_u32_le_bytes(word)[i] && spec_u32_le_bytes(
+        word,
+    )[i] < 256 by {
+        if i == 0 {
+            assert(spec_u32_le_bytes(word)[i] == word % 256);
+        } else if i == 1 {
+            assert(spec_u32_le_bytes(word)[i] == (word / 256) % 256);
+        } else if i == 2 {
+            assert(spec_u32_le_bytes(word)[i] == (word / 65536) % 256);
+        } else {
+            assert(spec_u32_le_bytes(word)[i] == (word / 16777216) % 256);
+        }
+    }
+}
+
+proof fn lemma_mem_bytes_le_shape(mem: Map<int, int>, addr: int)
+    ensures
+        spec_mem_bytes_le(mem, addr).len() == 4,
+        forall|i: int|
+            0 <= i < 4 ==> 0 <= spec_mem_bytes_le(mem, addr)[i] && spec_mem_bytes_le(mem, addr)[i]
+                < 256,
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+
+    vstd::arithmetic::div_mod::lemma_mod_bound(mem[addr], 256);
+    vstd::arithmetic::div_mod::lemma_mod_bound(mem[addr + 1], 256);
+    vstd::arithmetic::div_mod::lemma_mod_bound(mem[addr + 2], 256);
+    vstd::arithmetic::div_mod::lemma_mod_bound(mem[addr + 3], 256);
+    assert(spec_mem_bytes_le(mem, addr).len() == 4);
+    assert forall|i: int| 0 <= i < 4 implies 0 <= spec_mem_bytes_le(mem, addr)[i]
+        && spec_mem_bytes_le(mem, addr)[i] < 256 by {
+        if i == 0 {
+            assert(spec_mem_bytes_le(mem, addr)[i] == mem[addr] % 256);
+        } else if i == 1 {
+            assert(spec_mem_bytes_le(mem, addr)[i] == mem[addr + 1] % 256);
+        } else if i == 2 {
+            assert(spec_mem_bytes_le(mem, addr)[i] == mem[addr + 2] % 256);
+        } else {
+            assert(spec_mem_bytes_le(mem, addr)[i] == mem[addr + 3] % 256);
+        }
+    }
+}
+
+/// Address, transferred bytes, and committed state are tied to the same fetched
+/// instruction. Reads use initialized memory; writes use the source register bits.
+pub open spec fn spec_mem_event_fields(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    step_index: nat,
+    e: MemoryEvent,
+) -> bool {
+    &&& spec_is_next(lines, ctx, s)
+    &&& s.pc < lines.len()
+    &&& e.step_index == step_index
+    &&& e.pc == s.pc
+    &&& e.width == 4
+    &&& 0 <= e.addr && e.addr + 4 <= 18446744073709551616
+    &&& e.addr % 4 == 0
+    &&& e.bytes.len() == 4
+    &&& forall|i: int| 0 <= i < 4 ==> 0 <= e.bytes[i] && e.bytes[i] < 256
+    &&& (!e.is_write ==> match lines[s.pc as int] {
+        FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { dst_f, addr_rd } } => {
+            &&& spec_current_rd(s, addr_rd) == Ok(e.addr)
+            &&& spec_bytes_initialized(s.mem, e.addr, 4)
+            &&& e.bytes =~= spec_mem_bytes_le(s.mem, e.addr)
+            &&& match spec_step(lines, ctx, s) {
+                StepOutcome::Next(t) => {
+                    &&& t.pc == s.pc + 1
+                    &&& t.mem =~= s.mem
+                    &&& t.f =~= s.f.update(dst_f.id as int, Some(spec_load_u32_le(s.mem, e.addr)))
+                    &&& t.p =~= s.p
+                    &&& t.h =~= s.h
+                    &&& t.r =~= s.r
+                    &&& t.rd =~= s.rd
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    })
+    &&& (e.is_write ==> match lines[s.pc as int] {
+        FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { addr_rd, val_f } } => {
+            match spec_current_rd(s, addr_rd) {
+                Ok(addr) => {
+                    addr == e.addr && match spec_current_f(s, val_f) {
+                        Ok(word) => {
+                            e.bytes =~= spec_u32_le_bytes(word) && match spec_step(lines, ctx, s) {
+                                StepOutcome::Next(t) => {
+                                    &&& t.pc == s.pc + 1
+                                    &&& t.mem =~= spec_store_u32_le(s.mem, e.addr, word)
+                                    &&& t.p =~= s.p
+                                    &&& t.h =~= s.h
+                                    &&& t.r =~= s.r
+                                    &&& t.rd =~= s.rd
+                                    &&& t.f =~= s.f
+                                },
+                                _ => false,
+                            }
+                        },
+                        Err(_) => false,
+                    }
+                },
+                Err(_) => false,
+            }
+        },
+        _ => false,
+    })
+}
+
+pub proof fn lemma_step_mem_event_fields(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    step_index: nat,
+    e: MemoryEvent,
+)
+    requires
+        spec_step_mem_event(lines, ctx, s, step_index) == Some(e),
+    ensures
+        e.step_index == step_index,
+        spec_mem_event_fields(lines, ctx, s, step_index, e),
+{
+    match lines[s.pc as int] {
+        FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { dst_f, addr_rd } } => {
+            assert(spec_load_global_f32(s, addr_rd) is Ok);
+            assert(spec_first_uninit_byte(s.mem, e.addr, 4) == None);
+            lemma_first_uninit_byte_none_iff_initialized(s.mem, e.addr, 4);
+            lemma_mem_bytes_le_shape(s.mem, e.addr);
+        },
+        FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { addr_rd, val_f } } => {
+            match spec_current_f(s, val_f) {
+                Ok(word) => lemma_u32_le_bytes_shape(word),
+                Err(_) => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Completeness as well as soundness: every successful global access produces an event.
+pub proof fn lemma_step_mem_event_iff_access(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    step_index: nat,
+)
+    ensures
+        (spec_step_mem_event(lines, ctx, s, step_index) is Some) <==> (spec_is_next(lines, ctx, s)
+            && s.pc < lines.len() && match lines[s.pc as int] {
+            FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { .. } }
+            | FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { .. } } => true,
+            _ => false,
+        }),
+{
+    if s.pc < lines.len() {
+        match lines[s.pc as int] {
+            FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { .. } } => {},
+            FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { .. } } => {},
+            _ => {},
+        }
+    }
+}
+
+proof fn lemma_collect_trace_events_provenance_from(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    step_base: nat,
+    n: nat,
+)
+    ensures
+        spec_trace_events_have_provenance(
+            lines,
+            ctx,
+            s,
+            step_base,
+            n,
+            spec_collect_trace_events_from(lines, ctx, s, step_base, n),
+        ),
+    decreases n,
+{
+    hide(spec_step);
+    hide(spec_step_mem_event);
+    hide(spec_mem_event_fields);
+    let events = spec_collect_trace_events_from(lines, ctx, s, step_base, n);
+    if n > 0 && spec_is_next(lines, ctx, s) {
+        let t = spec_next_state(lines, ctx, s);
+        assert(spec_step(lines, ctx, s) == StepOutcome::Next(t));
+        let rest = spec_collect_trace_events_from(lines, ctx, t, step_base + 1, (n - 1) as nat);
+        lemma_collect_trace_events_provenance_from(lines, ctx, t, step_base + 1, (n - 1) as nat);
+        let head = spec_step_mem_event(lines, ctx, s, step_base);
+        let offset: int = if head is Some {
+            1
+        } else {
+            0
+        };
+        if let Some(e) = head {
+            lemma_step_mem_event_fields(lines, ctx, s, step_base, e);
+            assert(events == seq![e] + rest);
+        } else {
+            assert(events == rest);
+        }
+        assert(events.len() == offset + rest.len());
+        assert forall|i: int| 0 <= i < events.len() implies {
+            let e = #[trigger] events[i];
+            let pre = spec_trace_state_after(lines, ctx, s, (e.step_index - step_base) as nat);
+            &&& step_base <= e.step_index < step_base + n
+            &&& spec_step_mem_event(lines, ctx, pre, e.step_index) == Some(e)
+            &&& forall|j: int|
+                i < j < events.len() ==> e.step_index < #[trigger] events[j].step_index
+        } by {
+            let e = events[i];
+            if i < offset {
+                assert(e.step_index == step_base);
+            } else {
+                assert(0 <= i - offset < rest.len());
+                assert(e == rest[i - offset]);
+                assert(step_base + 1 <= e.step_index);
+                assert(spec_trace_state_after(lines, ctx, s, (e.step_index - step_base) as nat)
+                    == spec_trace_state_after(
+                    lines,
+                    ctx,
+                    t,
+                    (e.step_index - (step_base + 1)) as nat,
+                ));
+            }
+            assert forall|j: int| i < j < events.len() implies e.step_index
+                < #[trigger] events[j].step_index by {
+                assert(0 <= j - offset < rest.len());
+                assert(events[j] == rest[j - offset]);
+            }
+        }
+    }
+}
+
+/// Each recorded event identifies a distinct successful step, its pre-state operands
+/// and its committed update.
+pub proof fn lemma_trace_events_provenance(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s0: ThreadState,
+    n: nat,
+    events: Seq<MemoryEvent>,
+)
+    requires
+        spec_trace_events(lines, ctx, s0, n, events),
+    ensures
+        spec_trace_events_have_provenance(lines, ctx, s0, 0, n, events),
+        forall|i: int|
+            0 <= i < events.len() ==> {
+                let e = #[trigger] events[i];
+                let pre = spec_trace_state_after(lines, ctx, s0, e.step_index);
+                spec_mem_event_fields(lines, ctx, pre, e.step_index, e)
+            },
+{
+    hide(spec_step_mem_event);
+    hide(spec_mem_event_fields);
+    lemma_collect_trace_events_provenance_from(lines, ctx, s0, 0, n);
+    assert forall|i: int| 0 <= i < events.len() implies {
+        let e = #[trigger] events[i];
+        let pre = spec_trace_state_after(lines, ctx, s0, e.step_index);
+        spec_mem_event_fields(lines, ctx, pre, e.step_index, e)
+    } by {
+        let e = events[i];
+        let pre = spec_trace_state_after(lines, ctx, s0, e.step_index);
+        lemma_step_mem_event_fields(lines, ctx, pre, e.step_index, e);
+    }
+}
+
+/// The converse: even a store of unchanged bytes cannot be omitted from a finite trace.
+proof fn lemma_collect_trace_events_complete(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    step_base: nat,
+    n: nat,
+    k: nat,
+    e: MemoryEvent,
+    outcome: StepOutcome,
+)
+    requires
+        spec_trace_ends(lines, ctx, s, n, outcome),
+        k < n,
+        spec_step_mem_event(lines, ctx, spec_trace_state_after(lines, ctx, s, k), step_base + k)
+            == Some(e),
+    ensures
+        spec_collect_trace_events_from(lines, ctx, s, step_base, n).contains(e),
+    decreases k,
+{
+    hide(spec_step);
+    hide(spec_step_mem_event);
+    let events = spec_collect_trace_events_from(lines, ctx, s, step_base, n);
+    let t = spec_next_state(lines, ctx, s);
+    assert(spec_step(lines, ctx, s) == StepOutcome::Next(t));
+    if k == 0 {
+        assert(spec_step_mem_event(lines, ctx, s, step_base) == Some(e));
+        assert(events.len() > 0 && events[0] == e);
+    } else {
+        let rest = spec_collect_trace_events_from(lines, ctx, t, step_base + 1, (n - 1) as nat);
+        lemma_collect_trace_events_complete(
+            lines,
+            ctx,
+            t,
+            step_base + 1,
+            (n - 1) as nat,
+            (k - 1) as nat,
+            e,
+            outcome,
+        );
+        if let Some(head) = spec_step_mem_event(lines, ctx, s, step_base) {
+            assert(events == seq![head] + rest);
+            let i = choose|i: int| 0 <= i < rest.len() && rest[i] == e;
+            assert(i + 1 < events.len() && events[i + 1] == e);
+        }
+    }
+}
+
+/// No committed memory event from the successful prefix is missing from the trace.
+pub proof fn lemma_trace_events_complete(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s0: ThreadState,
+    n: nat,
+    events: Seq<MemoryEvent>,
+    k: nat,
+    e: MemoryEvent,
+)
+    requires
+        spec_trace_events(lines, ctx, s0, n, events),
+        k < n,
+        spec_step_mem_event(lines, ctx, spec_trace_state_after(lines, ctx, s0, k), k) == Some(e),
+    ensures
+        events.contains(e),
+{
+    lemma_collect_trace_events_complete(
+        lines,
+        ctx,
+        s0,
+        0,
+        n,
+        k,
+        e,
+        spec_trace_outcome(lines, ctx, s0, n),
+    );
+}
+
+/// A failed step commits no global memory event.
+pub proof fn lemma_faulted_step_no_event(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    step_index: nat,
+)
+    requires
+        spec_step(lines, ctx, s) is Faulted,
+    ensures
+        spec_step_mem_event(lines, ctx, s, step_index) == None,
+        match spec_step(lines, ctx, s) {
+            StepOutcome::Faulted(t, _) => spec_state_eq(t, s),
+            _ => false,
+        },
+{
+    lemma_state_eq_refl(s);
+}
+
+/// A valid store emits a write with its actual operand bytes, independently of whether
+/// any memory byte changes.
+pub proof fn lemma_write_event_from_store_operands(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    step_index: nat,
+    addr_rd: Reg64,
+    val_f: RegF32,
+    addr: int,
+    word: int,
+)
+    requires
+        s.pc < lines.len(),
+        lines[s.pc as int] == (FlatPtxLine::Inst {
+            inst: KernelInst::StGlobalF32 { addr_rd, val_f },
+        }),
+        spec_current_rd(s, addr_rd) == Ok(addr),
+        spec_current_f(s, val_f) == Ok(word),
+        0 <= addr && addr + 4 <= 18446744073709551616,
+        addr % 4 == 0,
+    ensures
+        spec_step_mem_event(lines, ctx, s, step_index) == Some(
+            MemoryEvent {
+                step_index,
+                pc: s.pc,
+                is_write: true,
+                addr,
+                width: 4,
+                bytes: spec_u32_le_bytes(word),
+            },
+        ),
+        match spec_step(lines, ctx, s) {
+            StepOutcome::Next(t) => t.mem =~= spec_store_u32_le(s.mem, addr, word),
+            _ => false,
+        },
+{
+    assert(spec_store_global_f32(s, addr_rd, val_f) is Ok);
+}
+
+/// Re-inserting the exact bytes already stored in a well-formed byte map leaves memory
+/// extensionally equal: a same-value store changes no byte yet still commits an event.
+proof fn lemma_store_u32_le_same_bytes(mem: Map<int, int>, addr: int, word: int)
+    requires
+        spec_mem_well_formed(mem),
+        spec_bytes_initialized(mem, addr, 4),
+        spec_u32_le_bytes(word) =~= spec_mem_bytes_le(mem, addr),
+    ensures
+        spec_store_u32_le(mem, addr, word) =~= mem,
+{
+    broadcast use vstd::map::group_map_lemmas, vstd::seq::group_seq_lemmas;
+
+    reveal_with_fuel(spec_bytes_initialized, 6);
+    assert(mem.dom().contains(addr));
+    assert(mem.dom().contains(addr + 1));
+    assert(mem.dom().contains(addr + 2));
+    assert(mem.dom().contains(addr + 3));
+    assert(0 <= mem[addr] && mem[addr] < 256);
+    assert(0 <= mem[addr + 1] && mem[addr + 1] < 256);
+    assert(0 <= mem[addr + 2] && mem[addr + 2] < 256);
+    assert(0 <= mem[addr + 3] && mem[addr + 3] < 256);
+    assert(spec_u32_le_bytes(word)[0] == mem[addr] % 256);
+    assert(spec_u32_le_bytes(word)[1] == mem[addr + 1] % 256);
+    assert(spec_u32_le_bytes(word)[2] == mem[addr + 2] % 256);
+    assert(spec_u32_le_bytes(word)[3] == mem[addr + 3] % 256);
+    assert(word % 256 == mem[addr]);
+    assert((word / 256) % 256 == mem[addr + 1]);
+    assert((word / 65536) % 256 == mem[addr + 2]);
+    assert((word / 16777216) % 256 == mem[addr + 3]);
+    let m0 = mem.insert(addr, word % 256);
+    let m1 = m0.insert(addr + 1, (word / 256) % 256);
+    let m2 = m1.insert(addr + 2, (word / 65536) % 256);
+    let m3 = m2.insert(addr + 3, (word / 16777216) % 256);
+    assert(spec_store_u32_le(mem, addr, word) =~= m3);
+    assert(m0 =~= mem);
+    assert(m1 =~= mem);
+    assert(m2 =~= mem);
+    assert(m3 =~= mem);
+}
+
+/// A successful store whose value bytes equal the pre-state memory bytes still produces a
+/// write event with the actual operand address/width/bytes, while committed memory stays
+/// extensionally equal to the pre-state.
+pub proof fn lemma_same_value_store_observable(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    step_index: nat,
+    addr_rd: Reg64,
+    val_f: RegF32,
+    addr: int,
+    word: int,
+)
+    requires
+        s.pc < lines.len(),
+        lines[s.pc as int] == (FlatPtxLine::Inst {
+            inst: KernelInst::StGlobalF32 { addr_rd, val_f },
+        }),
+        spec_current_rd(s, addr_rd) == Ok(addr),
+        spec_current_f(s, val_f) == Ok(word),
+        0 <= addr && addr + 4 <= 18446744073709551616,
+        addr % 4 == 0,
+        spec_mem_well_formed(s.mem),
+        spec_bytes_initialized(s.mem, addr, 4),
+        spec_u32_le_bytes(word) =~= spec_mem_bytes_le(s.mem, addr),
+    ensures
+        match spec_step_mem_event(lines, ctx, s, step_index) {
+            Some(e) => {
+                &&& e.step_index == step_index
+                &&& e.pc == s.pc
+                &&& e.is_write
+                &&& e.addr == addr
+                &&& e.width == 4
+                &&& e.bytes =~= spec_u32_le_bytes(word)
+                &&& e.bytes =~= spec_mem_bytes_le(s.mem, addr)
+            },
+            None => false,
+        },
+        match spec_step(lines, ctx, s) {
+            StepOutcome::Next(t) => t.mem =~= s.mem,
+            _ => false,
+        },
+{
+    lemma_write_event_from_store_operands(lines, ctx, s, step_index, addr_rd, val_f, addr, word);
+    lemma_store_u32_le_same_bytes(s.mem, addr, word);
+}
+
+/// An infinite two-line loop has no finite `spec_trace_ends` witness for any length or
+/// outcome; divergence is kept separate from fault and termination and no progress or
+/// termination assumption is introduced.
+proof fn lemma_loop2_no_trace_ends(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s0: ThreadState,
+    s1: ThreadState,
+    n: nat,
+    outcome: StepOutcome,
+)
+    requires
+        lines.len() == 2,
+        lines[0] == (FlatPtxLine::Label { id: 0 }),
+        lines[1] == (FlatPtxLine::Branch { target_label: 0 }),
+        s0.pc == 0,
+        s1.pc == 1,
+        s0.p =~= s1.p,
+        s0.h =~= s1.h,
+        s0.r =~= s1.r,
+        s0.rd =~= s1.rd,
+        s0.f =~= s1.f,
+        s0.mem =~= s1.mem,
+    ensures
+        !spec_trace_ends(lines, ctx, s0, n, outcome),
+        !spec_trace_ends(lines, ctx, s1, n, outcome),
+    decreases n,
+{
+    broadcast use vstd::seq::group_seq_lemmas;
+
+    reveal_with_fuel(spec_find_label_from, 5);
+    assert(spec_find_label(lines, 0) == Some(0));
+    let s0_next = spec_with_pc(s0, 1);
+    let s1_next = spec_with_pc(s1, 0);
+    assert(spec_step(lines, ctx, s0) == StepOutcome::Next(s0_next));
+    assert(spec_step(lines, ctx, s1) == StepOutcome::Next(s1_next));
+    if n == 0 {
+    } else {
+        lemma_loop2_no_trace_ends(lines, ctx, s0, s0_next, (n - 1) as nat, outcome);
+        lemma_loop2_no_trace_ends(lines, ctx, s1_next, s1, (n - 1) as nat, outcome);
+    }
+}
+
+// ============================================================================
 // 12. Concrete Verified Examples (Positive & Negative)
 // ============================================================================
 spec fn ex_reg(id: u32) -> Reg32 {
@@ -2498,18 +3387,57 @@ proof fn example_param_binding() {
     assert(s2.pc == 2 && s2.rd[0] == Some(1099511627776));
 }
 
-/// A taken branch skips intervening instructions and lands on the actual target label.
-proof fn example_branch_taken() {
-    reveal_with_fuel(spec_find_label_from, 10);
-    let lines: Seq<FlatPtxLine> = seq![
+spec fn ex_two_branches() -> Seq<FlatPtxLine> {
+    seq![
         FlatPtxLine::BranchIf { pred: ex_pred(0), negated: false, target_label: 4 },
         ex_inst(KernelInst::MovU32 { dst_r: ex_reg(1), src_u32: ex_imm(99) }),
         ex_inst(KernelInst::MovU32 { dst_r: ex_reg(2), src_u32: ex_imm(88) }),
         FlatPtxLine::Branch { target_label: 6 },
         FlatPtxLine::Label { id: 4 },
         ex_inst(KernelInst::MovU32 { dst_r: ex_reg(2), src_u32: ex_imm(42) }),
+        FlatPtxLine::Label { id: 6 },
         FlatPtxLine::Ret,
-    ];
+    ]
+}
+
+proof fn lemma_example_branches_resolve()
+    ensures
+        spec_branches_well_scoped(ex_two_branches()),
+{
+    let lines = ex_two_branches();
+    assert(spec_branches_well_scoped(lines)) by {
+        assert(lines[0] == (FlatPtxLine::BranchIf {
+            pred: ex_pred(0),
+            negated: false,
+            target_label: 4,
+        }));
+        assert(lines[3] == (FlatPtxLine::Branch { target_label: 6 }));
+        assert(lines[4] == (FlatPtxLine::Label { id: 4 }));
+        assert(lines[6] == (FlatPtxLine::Label { id: 6 }));
+        assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
+            FlatPtxLine::Branch { target_label }
+            | FlatPtxLine::BranchIf { target_label, .. } => exists|j: int|
+                0 <= j < lines.len() && #[trigger] lines[j] == (FlatPtxLine::Label {
+                    id: target_label,
+                }),
+            _ => true,
+        } by {
+            if i == 0 {
+                assert(lines[4] == (FlatPtxLine::Label { id: 4 }));
+            } else if i == 3 {
+                assert(lines[6] == (FlatPtxLine::Label { id: 6 }));
+            }
+        }
+    }
+}
+
+/// The taken branch skips intervening instructions in a well-scoped program.
+proof fn example_branch_taken() {
+    reveal_with_fuel(spec_find_label_from, 5);
+    reveal_with_fuel(spec_trace_ends, 5);
+    let lines = ex_two_branches();
+    lemma_example_branches_resolve();
+    assert(spec_branches_well_scoped(lines));
     let ctx = ex_zero_context();
     let s = ex_state(
         0,
@@ -2529,7 +3457,11 @@ proof fn example_branch_taken() {
     assert(spec_is_next(lines, ctx, s2));
     let s3 = spec_next_state(lines, ctx, s2);
     assert(s3.pc == 6 && s3.r[2] == Some(42));
-    assert(spec_is_terminated(lines, ctx, s3));
+    assert(spec_is_next(lines, ctx, s3));
+    let s4 = spec_next_state(lines, ctx, s3);
+    assert(s4.pc == 7);
+    assert(spec_is_terminated(lines, ctx, s4));
+    assert(spec_trace_ends(lines, ctx, s, 4, StepOutcome::Terminated(s4)));
 }
 
 /// A negated predicated branch with a true predicate falls through (predicated skip);
@@ -2961,6 +3893,358 @@ proof fn example_branch_if_missing_label_faults() {
     ];
     let s = ex_state(0, seq![Some(false)], Seq::empty(), Seq::empty(), Seq::empty(), Map::empty());
     assert(spec_fault_is(lines, ctx, s, StepFault::MissingLabel { target_label: 7 }));
+}
+
+/// Both select instructions use predicate-first fault precedence as documented.
+proof fn example_selp_predicate_precedence() {
+    let ctx = ex_zero_context();
+    let selp32: Seq<FlatPtxLine> = seq![
+        ex_inst(
+            KernelInst::SelpU32 {
+                dst_r: ex_reg(0),
+                a_u32: U32Operand::Reg { reg: ex_reg(5) },
+                b_u32: ex_imm(0),
+                pred: ex_pred(0),
+            },
+        ),
+    ];
+    let s_pred_uninit = ex_state(
+        0,
+        seq![None],
+        seq![None],
+        Seq::empty(),
+        Seq::empty(),
+        Map::empty(),
+    );
+    assert(spec_fault_is(
+        selp32,
+        ctx,
+        s_pred_uninit,
+        StepFault::UninitializedRegister { bank: RegisterBank::Pred, id: 0 },
+    ));
+    let s_pred_true = ex_state(
+        0,
+        seq![Some(true)],
+        seq![None],
+        Seq::empty(),
+        Seq::empty(),
+        Map::empty(),
+    );
+    assert(spec_fault_is(
+        selp32,
+        ctx,
+        s_pred_true,
+        StepFault::OperandOutOfRange { bank: RegisterBank::R32, id: 5 },
+    ));
+
+    let selpf32: Seq<FlatPtxLine> = seq![
+        ex_inst(
+            KernelInst::SelpF32 {
+                dst_f: ex_f(0),
+                a_f32: F32Operand::Reg { reg: ex_f(5) },
+                b_f: ex_f(0),
+                pred: ex_pred(0),
+            },
+        ),
+    ];
+    let s_f_pred_uninit = ex_state(
+        0,
+        seq![None],
+        Seq::empty(),
+        Seq::empty(),
+        seq![None],
+        Map::empty(),
+    );
+    assert(spec_fault_is(
+        selpf32,
+        ctx,
+        s_f_pred_uninit,
+        StepFault::UninitializedRegister { bank: RegisterBank::Pred, id: 0 },
+    ));
+    let s_f_pred_false = ex_state(
+        0,
+        seq![Some(false)],
+        Seq::empty(),
+        Seq::empty(),
+        seq![None],
+        Map::empty(),
+    );
+    assert(spec_fault_is(
+        selpf32,
+        ctx,
+        s_f_pred_false,
+        StepFault::OperandOutOfRange { bank: RegisterBank::F32, id: 5 },
+    ));
+}
+
+/// Protected same-value write: the target bytes already equal the stored bytes, yet the
+/// committed trace contains a write event with the actual operand address/width/bytes.
+proof fn example_trace_same_value_store_protected() {
+    reveal_with_fuel(spec_trace_ends, 2);
+    reveal_with_fuel(spec_collect_trace_events_from, 2);
+    reveal_with_fuel(spec_bytes_initialized, 5);
+    broadcast use vstd::map::group_map_lemmas, vstd::seq::group_seq_lemmas;
+
+    let lines: Seq<FlatPtxLine> = seq![
+        ex_inst(KernelInst::StGlobalF32 { addr_rd: ex_rd(0), val_f: ex_f(0) }),
+        FlatPtxLine::Ret,
+    ];
+    let ctx = ex_zero_context();
+    let mem0 = Map::empty().insert(16, 0x44).insert(17, 0x33).insert(18, 0x22).insert(19, 0x11);
+    let s0 = ex_state(0, Seq::empty(), Seq::empty(), seq![Some(16)], seq![Some(0x11223344)], mem0);
+    assert(mem0.dom().contains(16) && mem0.dom().contains(17));
+    assert(mem0.dom().contains(18) && mem0.dom().contains(19));
+    assert(mem0[16] == 0x44 && mem0[17] == 0x33);
+    assert(mem0[18] == 0x22 && mem0[19] == 0x11);
+    assert(spec_mem_well_formed(mem0)) by {
+        assert forall|k: int| #[trigger] mem0.dom().contains(k) implies 0 <= k && k
+            < 18446744073709551616 && 0 <= mem0[k] && mem0[k] < 256 by {
+            assert(k == 16 || k == 17 || k == 18 || k == 19);
+        }
+    }
+    assert(spec_bytes_initialized(mem0, 16, 4));
+    assert(spec_u32_le_bytes(0x11223344) =~= spec_mem_bytes_le(mem0, 16));
+    assert(spec_current_rd(s0, ex_rd(0)) == Ok(16));
+    assert(spec_current_f(s0, ex_f(0)) == Ok(0x11223344));
+
+    lemma_same_value_store_observable(lines, ctx, s0, 0, ex_rd(0), ex_f(0), 16, 0x11223344);
+    assert(spec_is_next(lines, ctx, s0));
+    let s1 = spec_next_state(lines, ctx, s0);
+    assert(s1.pc == 1);
+    assert(s1.mem =~= s0.mem);
+    assert(s1.mem[16] == 0x44 && s1.mem[17] == 0x33 && s1.mem[18] == 0x22 && s1.mem[19] == 0x11);
+    assert(spec_is_terminated(lines, ctx, s1));
+    assert(spec_trace_ends(lines, ctx, s0, 1, StepOutcome::Terminated(s1)));
+
+    let events: Seq<MemoryEvent> = seq![
+        MemoryEvent {
+            step_index: 0,
+            pc: 0,
+            is_write: true,
+            addr: 16,
+            width: 4,
+            bytes: seq![0x44, 0x33, 0x22, 0x11],
+        },
+    ];
+    assert(spec_step_mem_event(lines, ctx, s0, 0) == Some(events[0]));
+    assert(spec_collect_trace_events(lines, ctx, s0, 1) =~= events);
+    lemma_trace_ends_with_outcome_fn(lines, ctx, s0, 1, StepOutcome::Terminated(s1));
+    assert(spec_trace_events(lines, ctx, s0, 1, events));
+    assert(!spec_trace_events(lines, ctx, s0, 1, Seq::empty()));
+    assert(!spec_trace_events(lines, ctx, s0, 0, Seq::empty()));
+    assert(events.len() == 1);
+    assert(events[0].is_write && events[0].addr == 16 && events[0].width == 4);
+    assert(events[0].bytes =~= spec_mem_bytes_le(s0.mem, 16));
+    assert(events[0].bytes =~= seq![0x44, 0x33, 0x22, 0x11]);
+}
+
+spec fn ex_guarded_store() -> Seq<FlatPtxLine> {
+    seq![
+        FlatPtxLine::BranchIf { pred: ex_pred(0), negated: false, target_label: 3 },
+        ex_inst(KernelInst::StGlobalF32 { addr_rd: ex_rd(0), val_f: ex_f(0) }),
+        FlatPtxLine::Ret,
+        FlatPtxLine::Label { id: 3 },
+        FlatPtxLine::Ret,
+    ]
+}
+
+/// The taken branch skips the store and reaches Ret without committing a write.
+proof fn example_skipped_branch_no_store_event() {
+    reveal_with_fuel(spec_find_label_from, 5);
+    reveal_with_fuel(spec_trace_ends, 3);
+    reveal_with_fuel(spec_collect_trace_events_from, 3);
+    let lines = ex_guarded_store();
+    assert(spec_branches_well_scoped(lines)) by {
+        assert(lines[0] == (FlatPtxLine::BranchIf {
+            pred: ex_pred(0),
+            negated: false,
+            target_label: 3,
+        }));
+        assert(lines[3] == (FlatPtxLine::Label { id: 3 }));
+        assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
+            FlatPtxLine::Branch { target_label }
+            | FlatPtxLine::BranchIf { target_label, .. } => exists|j: int|
+                0 <= j < lines.len() && #[trigger] lines[j] == (FlatPtxLine::Label {
+                    id: target_label,
+                }),
+            _ => true,
+        } by {
+            if i == 0 {
+                assert(lines[3] == (FlatPtxLine::Label { id: 3 }));
+            }
+        }
+    }
+    let ctx = ex_zero_context();
+    let s_taken = ex_state(
+        0,
+        seq![Some(true)],
+        Seq::empty(),
+        seq![Some(4)],
+        seq![Some(0x11223344)],
+        Map::empty(),
+    );
+    assert(spec_is_next(lines, ctx, s_taken));
+    let t1 = spec_next_state(lines, ctx, s_taken);
+    assert(t1.pc == 3 && t1.mem =~= Map::<int, int>::empty());
+    assert(spec_is_next(lines, ctx, t1));
+    let t2 = spec_next_state(lines, ctx, t1);
+    assert(t2.pc == 4 && t2.mem =~= Map::<int, int>::empty());
+    assert(spec_is_terminated(lines, ctx, t2));
+    assert(spec_trace_ends(lines, ctx, s_taken, 2, StepOutcome::Terminated(t2)));
+    assert(spec_step_mem_event(lines, ctx, s_taken, 0) == None);
+    assert(spec_step_mem_event(lines, ctx, t1, 1) == None);
+    lemma_trace_ends_with_outcome_fn(lines, ctx, s_taken, 2, StepOutcome::Terminated(t2));
+    assert(spec_trace_events(lines, ctx, s_taken, 2, Seq::empty()));
+}
+
+/// Changing only the predicate makes the same program execute exactly one store.
+proof fn example_fallthrough_store_event() {
+    reveal_with_fuel(spec_find_label_from, 5);
+    reveal_with_fuel(spec_trace_ends, 3);
+    reveal_with_fuel(spec_collect_trace_events_from, 3);
+    let lines = ex_guarded_store();
+    let ctx = ex_zero_context();
+    let s_fall = ex_state(
+        0,
+        seq![Some(false)],
+        Seq::empty(),
+        seq![Some(4)],
+        seq![Some(0x11223344)],
+        Map::empty(),
+    );
+    assert(spec_is_next(lines, ctx, s_fall));
+    let f1 = spec_next_state(lines, ctx, s_fall);
+    assert(f1.pc == 1);
+    assert(spec_is_next(lines, ctx, f1));
+    let f2 = spec_next_state(lines, ctx, f1);
+    assert(f2.pc == 2);
+    assert(f2.mem.dom().contains(4) && f2.mem[4] == 0x44);
+    assert(f2.mem.dom().contains(7) && f2.mem[7] == 0x11);
+    assert(spec_is_terminated(lines, ctx, f2));
+    assert(spec_trace_ends(lines, ctx, s_fall, 2, StepOutcome::Terminated(f2)));
+    let fall_events: Seq<MemoryEvent> = seq![
+        MemoryEvent {
+            step_index: 1,
+            pc: 1,
+            is_write: true,
+            addr: 4,
+            width: 4,
+            bytes: seq![0x44, 0x33, 0x22, 0x11],
+        },
+    ];
+    assert(spec_step_mem_event(lines, ctx, s_fall, 0) == None);
+    assert(spec_step_mem_event(lines, ctx, f1, 1) == Some(fall_events[0]));
+    lemma_trace_ends_with_outcome_fn(lines, ctx, s_fall, 2, StepOutcome::Terminated(f2));
+    assert(spec_trace_events(lines, ctx, s_fall, 2, fall_events));
+    assert(fall_events.len() == 1);
+    assert(fall_events[0].is_write && fall_events[0].addr == 4);
+}
+
+/// Earlier events survive a later fault. The load supplies the store value, and
+/// the first store uses a different address register than the load and failed store.
+proof fn example_load_store_before_fault() {
+    reveal_with_fuel(spec_first_uninit_byte, 5);
+    reveal_with_fuel(spec_trace_ends, 3);
+    reveal_with_fuel(spec_collect_trace_events_from, 3);
+    let ctx = ex_zero_context();
+    let lines = seq![
+        ex_inst(KernelInst::LdGlobalF32 { dst_f: ex_f(1), addr_rd: ex_rd(0) }),
+        ex_inst(KernelInst::StGlobalF32 { addr_rd: ex_rd(1), val_f: ex_f(1) }),
+        ex_inst(KernelInst::StGlobalF32 { addr_rd: ex_rd(2), val_f: ex_f(1) }),
+    ];
+    let mem = Map::empty().insert(4, 0x44).insert(5, 0x33).insert(6, 0x22).insert(7, 0x11);
+    let s = ex_state(
+        0,
+        Seq::empty(),
+        Seq::empty(),
+        seq![Some(4), Some(16), Some(6)],
+        seq![Some(0), None],
+        mem,
+    );
+    assert(spec_is_next(lines, ctx, s));
+    let t = spec_next_state(lines, ctx, s);
+    assert(t.pc == 1 && t.f[1] == Some(0x11223344));
+    assert(spec_is_next(lines, ctx, t));
+    let u = spec_next_state(lines, ctx, t);
+    assert(u.pc == 2 && u.mem[16] == 0x44 && u.mem[19] == 0x11);
+    let outcome = StepOutcome::Faulted(u, StepFault::MisalignedAccess { addr: 6, align_bytes: 4 });
+    assert(spec_step(lines, ctx, u) == outcome);
+    lemma_faulted_step_no_event(lines, ctx, u, 2);
+    assert(spec_trace_ends(lines, ctx, s, 2, outcome));
+    lemma_trace_ends_events_adequate_unique(lines, ctx, s, 2, outcome);
+    let bytes: Seq<int> = seq![0x44, 0x33, 0x22, 0x11];
+    let load = MemoryEvent { step_index: 0, pc: 0, is_write: false, addr: 4, width: 4, bytes };
+    let store = MemoryEvent { step_index: 1, pc: 1, is_write: true, addr: 16, width: 4, bytes };
+    assert(spec_step_mem_event(lines, ctx, s, 0) == Some(load));
+    assert(spec_step_mem_event(lines, ctx, t, 1) == Some(store));
+    assert(spec_collect_trace_events(lines, ctx, s, 2) =~= seq![load, store]);
+    assert(spec_trace_events(lines, ctx, s, 2, seq![load, store]));
+    assert(!spec_trace_events(lines, ctx, s, 2, seq![store, load]));
+    assert(!spec_trace_events(lines, ctx, s, 2, seq![load]));
+}
+
+/// Failed stores preserve the pre-state and contribute no write, including unsupported
+/// instructions and invalid source operands.
+proof fn example_failed_store_no_committed_write() {
+    let ctx = ex_zero_context();
+    let lines = seq![ex_inst(KernelInst::StGlobalF32 { addr_rd: ex_rd(0), val_f: ex_f(0) })];
+    let mem = Map::empty().insert(4, 0x44).insert(5, 0x33).insert(6, 0x22).insert(7, 0x11);
+    let s = ex_state(0, Seq::empty(), Seq::empty(), seq![Some(4)], seq![None], mem);
+    let fault = StepFault::UninitializedRegister { bank: RegisterBank::F32, id: 0 };
+    assert(spec_step(lines, ctx, s) == StepOutcome::Faulted(s, fault));
+    lemma_faulted_step_no_event(lines, ctx, s, 0);
+    assert(spec_trace_ends(lines, ctx, s, 0, StepOutcome::Faulted(s, fault)));
+    assert(spec_trace_events(lines, ctx, s, 0, Seq::empty()));
+
+    let unsupported = seq![
+        ex_inst(
+            KernelInst::StGlobalF32AsBf16 {
+                addr_rd: ex_rd(0),
+                tmp_h: Reg16 { id: 0 },
+                val_f: ex_f(0),
+            },
+        ),
+    ];
+    let t = ex_state(
+        0,
+        Seq::empty(),
+        seq![None],
+        seq![Some(4)],
+        seq![Some(0x11223344)],
+        Map::empty(),
+    );
+    assert(spec_step(unsupported, ctx, t) == StepOutcome::Faulted(
+        t,
+        StepFault::UnsupportedInstruction,
+    ));
+    lemma_faulted_step_no_event(unsupported, ctx, t, 0);
+    assert(spec_trace_events(unsupported, ctx, t, 0, Seq::empty()));
+}
+
+/// A two-line infinite branch loop diverges without any finite trace-ends or trace-events
+/// witness, showing that fault, termination, and divergence stay distinct.
+proof fn example_divergence_no_trace_witness() {
+    reveal_with_fuel(spec_find_label_from, 5);
+    let lines: Seq<FlatPtxLine> = seq![
+        FlatPtxLine::Label { id: 0 },
+        FlatPtxLine::Branch { target_label: 0 },
+    ];
+    let ctx = ex_zero_context();
+    let s0 = ex_state(0, seq![Some(true)], Seq::empty(), seq![None], seq![None], Map::empty());
+    let s1 = spec_with_pc(s0, 1);
+    assert(spec_branches_well_scoped(lines));
+    assert(spec_step(lines, ctx, s0) == StepOutcome::Next(s1));
+    assert(spec_step(lines, ctx, s1) == StepOutcome::Next(s0));
+    assert forall|n: nat, outcome: StepOutcome| !spec_trace_ends(lines, ctx, s0, n, outcome) by {
+        lemma_loop2_no_trace_ends(lines, ctx, s0, s1, n, outcome);
+    }
+    assert forall|n: nat, events: Seq<MemoryEvent>|
+        !spec_trace_events(lines, ctx, s0, n, events) by {
+        if spec_trace_events(lines, ctx, s0, n, events) {
+            lemma_trace_events_implies_trace_ends(lines, ctx, s0, n, events);
+            assert(false);
+        }
+    }
 }
 
 } // verus!
