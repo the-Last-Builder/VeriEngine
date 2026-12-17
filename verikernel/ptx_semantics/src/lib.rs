@@ -36,6 +36,7 @@ pub mod footprint;
 pub mod fragments;
 pub mod geometry;
 pub mod ideal;
+pub mod interference;
 pub mod ir;
 pub mod machine;
 pub mod operational;
