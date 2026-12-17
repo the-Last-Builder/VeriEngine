@@ -3502,6 +3502,7 @@ pub fn check_integer_quantize_cast_boundaries() -> (ok: bool)
             Number { x: 0real, mag: 0.25real, valid: true },
         ));
         assert(reference_value_defined(Storage::U8, Value::Int(255)));
+        assert(reference_bits_defined(Storage::U8, Value::Int(255)));
         assert(reference_bits(Storage::U8, Value::Int(255)) == 255);
     }
     true

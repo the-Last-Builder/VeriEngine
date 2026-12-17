@@ -352,23 +352,28 @@ pub open spec fn encode_int(dtype: Storage, i: int) -> int {
     }
 }
 
-/// Determined canonical bit encoding of an output reference value.
+/// Determined canonical bit encoding of an output reference value, or `-1` when the reference
+/// value or its nearest-code encoding is undefined.
 pub open spec fn reference_bits(dtype: Storage, v: Value) -> int {
-    match v {
-        Value::Int(i) => if dtype.integer() && int_representable(dtype, i) {
-            encode_int(dtype, i)
-        } else {
-            dtype.nearest(i as real)
-        },
-        Value::Real(n) => if dtype.integer() && n.integral() && int_representable(
-            dtype,
-            floor(n.x),
-        ) {
-            encode_int(dtype, floor(n.x))
-        } else {
-            dtype.nearest(n.x)
-        },
-        _ => -1,
+    if !reference_bits_defined(dtype, v) {
+        -1
+    } else {
+        match v {
+            Value::Int(i) => if dtype.integer() && int_representable(dtype, i) {
+                encode_int(dtype, i)
+            } else {
+                dtype.nearest(i as real)
+            },
+            Value::Real(n) => if dtype.integer() && n.integral() && int_representable(
+                dtype,
+                floor(n.x),
+            ) {
+                encode_int(dtype, floor(n.x))
+            } else {
+                dtype.nearest(n.x)
+            },
+            _ => -1,
+        }
     }
 }
 
