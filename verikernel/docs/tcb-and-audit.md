@@ -8,10 +8,10 @@ The [audit script](../scripts/audit-tcb.sh) counts every physical line in each R
 
 | Scope | Lines | Review for |
 |---|---:|---|
-| [spec_model/src](../spec_model/src/) | 737 | Exact arithmetic, operators, input assumptions and launch definitions |
+| [spec_model/src](../spec_model/src/) | 6,184 | Exact arithmetic, generic expression semantics, domain/numeric/effect obligations and launch definitions |
 | [hardware_numerics/src](../hardware_numerics/src/) | 444 | Per-GPU capabilities and rounding, subnormal and approximation bounds |
 | [ptx_semantics/src](../ptx_semantics/src/) | 2,312 | IR, machine predicates, lowering, PTX encoding and theorem statements |
-| **Tier 0 total** | **3,493** | |
+| **Tier 0 total** | **8,940** | |
 | [spec_io/src](../spec_io/src/) (Tier 0.5) | 4,989 | Operator and launch JSON, symbolic validation, numeric conversion, declaration binding and lowering |
 
 ## Serialization is an explicit boundary
