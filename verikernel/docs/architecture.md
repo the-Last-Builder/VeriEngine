@@ -6,8 +6,8 @@ VeriKernel separates **finding a witness** from **checking it**. The author, par
 
 | Tier | Crate | Responsibility |
 |---|---|---|
-| 0 | `verikernel-spec-model` | Exact rational and dyadic arithmetic, operator definitions, dimension ranges, buffer declarations and launch contracts. |
-| 0 | `verikernel-hardware-numerics` | Sealed architecture dispatch, instruction capabilities, resource ceilings and error bounds. |
+| 0 | `verikernel-spec-model` | Declarative exact rational and dyadic arithmetic, generic `OpSpec` semantics, operator definitions, dimension ranges, buffer declarations and launch contracts. |
+| 0 | `verikernel-hardware-numerics` | Declarative sealed architecture dispatch, target-specific instruction capabilities, resource ceilings and error bounds. |
 | 0 | `verikernel-ptx-semantics` | Structured `KernelProgram`, machine predicates, flat control flow, PTX 8.7 byte encoding and theorem statements. |
 | 0.5 | `verikernel-spec-io` | Audited JSON schemas, validation, directed numeric conversion and lowering of operator and launch contracts. No proof or simulation logic. |
 | 1 | `verikernel-certified` | Sole Verus-verified proof engine: flagship witness checking + canonical PTX emission, general N-D safety VC/certificate checking (`general/`), CFG/loop numerics (`general_num`), and algebraic/specialized functional equivalence (`algebra/`, `func_dag`). |
@@ -16,7 +16,7 @@ VeriKernel separates **finding a witness** from **checking it**. The author, par
 | 2 | `verikernel-sim` | CPU reference evaluator, simulator and tests. Samples help diagnose a discrepancy; they do not certify a kernel. |
 | 3 | `verikernel-cli` | Orchestrates `verify` and `compile`, invokes `ptxas`, and handles artifact output and veriengine integration. |
 
-Only Tiers 0 and 1 are Verus-verified. Each Tier 0 crate depends on `vstd` and all earlier Tier 0 crates; `certified` depends on `vstd` and Tier 0, **not** on `spec_io`. The only dependencies of `spec_io` are `spec_model`, `serde` and `serde_json` with `float_roundtrip`.
+Only Tiers 0 and 1 are Verus-verified. Each Tier 0 crate depends on `vstd` and all earlier Tier 0 crates; `certified` depends on `vstd` and Tier 0, **not** on `spec_io`. The only dependencies of `spec_io` are `spec_model`, `serde` and `serde_json` with `float_roundtrip`. Tier 0 contains only data, pure specification and proof definitions; executable helpers and their refinement proofs against those target-specific models live in `certified`.
 
 The [audit](tcb-and-audit.md) enforces the following direct dependencies within VeriKernel:
 
@@ -27,7 +27,7 @@ The [audit](tcb-and-audit.md) enforces the following direct dependencies within 
 
 ## What acceptance means
 
-`--ir` supplies structured VKIR; `--ptx` supplies text to lift into a candidate program. `synth::wire` passes entry declarations to `spec_io` for binding and lowers the instruction tree separately. Both canonical paths submit the decoded specification, launch binding, program and untrusted witness to [the flagship checker](../certified/src/checker.rs). It chooses `hw_profile(launch.target_arch)` internally. Neither the witness nor the author can replace the [Hopper](../hardware_numerics/src/hopper_sm90.rs) or [Blackwell](../hardware_numerics/src/blackwell_sm120.rs) error bounds with more favorable ones.
+`--ir` supplies structured VKIR; `--ptx` supplies text to lift into a candidate program. `synth::wire` passes entry declarations to `spec_io` for binding and lowers the instruction tree separately. Both canonical paths submit the decoded specification, launch binding, program and untrusted witness to [the flagship checker](../certified/src/checker.rs). It derives `hw_profile(launch.target_arch)` in [profile.rs](../certified/src/profile.rs) solely from `TargetArch`, with a verified refinement proof against the declarative [Hopper](../hardware_numerics/src/hopper_sm90.rs) and [Blackwell](../hardware_numerics/src/blackwell_sm120.rs) target-specific models. Neither the witness nor the author can replace those error bounds with more favorable ones.
 
 The postconditions of `check_and_emit_certified_ptx` (`verification_mode = "certified_ir"`) refer to the **same** decoded inputs and program. Read the [formal predicates](../ptx_semantics/src/theorems.rs) for the precise scope:
 

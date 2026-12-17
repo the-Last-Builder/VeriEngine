@@ -552,8 +552,8 @@ pub fn err_mma_step(
     if step_rel.m < 0 || step_abs_eff.m < 0 {
         return None;
     }
-    let one = CoreDy::one();
-    let z = CoreDy::zero();
+    let one = core_dy_one();
+    let z = core_dy_zero();
     let q = match dy_add_up(one, step_rel) {
         Some(v) => v,
         None => return None,

@@ -652,7 +652,7 @@ pub fn compose_local_error(e: CoreErrorEnvelope, delta_rel: CoreDy, delta_abs: C
     if delta_rel.m < 0 || delta_abs.m < 0 {
         return None;
     }
-    let one = CoreDy::one();
+    let one = core_dy_one();
     let q = match dy_add_up(one, delta_rel) {
         Some(v) => v,
         None => return None,

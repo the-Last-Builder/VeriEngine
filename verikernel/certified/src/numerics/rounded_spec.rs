@@ -165,7 +165,7 @@ fn ars_compute_ideal_lo(ideal_lo: CoreDy, u_cast: CoreDy, eta_cast: CoreDy) -> (
             None => true,
         },
 {
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     let abs_ilo = match dy_abs(ideal_lo) {
         Some(v) => v,
         None => return None,
@@ -255,7 +255,7 @@ fn ars_compute_ideal_hi(ideal_hi: CoreDy, u_cast: CoreDy, eta_cast: CoreDy) -> (
             None => true,
         },
 {
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     let abs_ihi = match dy_abs(ideal_hi) {
         Some(v) => v,
         None => return None,
@@ -338,7 +338,7 @@ fn ars_compute_new_mag_hi(mag_hi: CoreDy, u_cast: CoreDy, eta_cast: CoreDy) -> (
             None => true,
         },
 {
-    let one = CoreDy::one();
+    let one = core_dy_one();
     let one_plus_u = match dy_add_up(one, u_cast) {
         Some(v) => v,
         None => return None,
@@ -395,7 +395,7 @@ fn ars_compute_r_ex(exact_rel: CoreDy, u_cast: CoreDy) -> (res: Option<CoreDy>)
             None => true,
         },
 {
-    let one = CoreDy::one();
+    let one = core_dy_one();
     let one_minus_u = match dy_sub_down(one, u_cast) {
         Some(v) => v,
         None => return None,
@@ -450,7 +450,7 @@ fn ars_compute_a_ex(exact_abs: CoreDy, r_ex: CoreDy, eta_cast: CoreDy) -> (res: 
             None => true,
         },
 {
-    let one = CoreDy::one();
+    let one = core_dy_one();
     let one_plus_rex = match dy_add_up(one, r_ex) {
         Some(v) => v,
         None => return None,
@@ -1307,7 +1307,7 @@ pub fn against_rounded_spec(e: CoreErrorEnvelope, u_cast: CoreDy, eta_cast: Core
     if u_cast.m < 0 || eta_cast.m < 0 {
         return None;
     }
-    let one = CoreDy::one();
+    let one = core_dy_one();
     if !dy_lt(u_cast, one) {
         return None;
     }

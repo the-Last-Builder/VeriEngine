@@ -3,7 +3,7 @@
 //! Pure mathematical foundations shared across the minimal human-audited axiom crates
 //! (`spec_model`, `hardware_numerics`, `ptx_semantics`) and the Verus-verified `certified` engine.
 #[cfg(verus_only)]
-use vstd::arithmetic::power2::{lemma2_to64, lemma_pow2_pos, pow2};
+use vstd::arithmetic::power2::{lemma_pow2_pos, pow2};
 use vstd::prelude::*;
 
 verus! {
@@ -198,59 +198,6 @@ pub proof fn lemma_dy_int_to_rat_def(m: int, e: int)
     reveal(dy_int_to_rat);
     if e < 0 {
         lemma_pow2_pos((-e) as nat);
-    }
-}
-
-impl CoreDy {
-    pub fn zero() -> (d: Self)
-        ensures
-            d.m == 0,
-            d.e == 0,
-            rat_wf(dy_to_rat(d)),
-            dy_to_rat(d) == rat_zero(),
-            rat_eq(dy_to_rat(d), rat_zero()),
-    {
-        let d = CoreDy { m: 0, e: 0 };
-        proof {
-            lemma2_to64();
-            lemma_dy_to_rat_def(d);
-            lemma_rat_defs(dy_to_rat(d), rat_zero());
-        }
-        d
-    }
-
-    pub fn one() -> (d: Self)
-        ensures
-            d.m == 1,
-            d.e == 0,
-            rat_wf(dy_to_rat(d)),
-            dy_to_rat(d) == rat_one(),
-            rat_eq(dy_to_rat(d), rat_one()),
-    {
-        let d = CoreDy { m: 1, e: 0 };
-        proof {
-            lemma2_to64();
-            lemma_dy_to_rat_def(d);
-            lemma_rat_defs(dy_to_rat(d), rat_one());
-        }
-        d
-    }
-
-    pub fn from_int(v: i64) -> (d: Self)
-        ensures
-            d.m == v as i128,
-            d.e == 0,
-            rat_wf(dy_to_rat(d)),
-            dy_to_rat(d) == rat_from_int(v as int),
-            rat_eq(dy_to_rat(d), rat_from_int(v as int)),
-    {
-        let d = CoreDy { m: v as i128, e: 0 };
-        proof {
-            lemma2_to64();
-            lemma_dy_to_rat_def(d);
-            lemma_rat_defs(dy_to_rat(d), rat_from_int(v as int));
-        }
-        d
     }
 }
 

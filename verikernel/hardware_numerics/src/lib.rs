@@ -1,6 +1,7 @@
-//! Minimal human-audited hardware numerical & architectural capability axioms, separated strictly
-//! by GPU architecture family (`hopper_sm90.rs`, `blackwell_sm120.rs`) so contributors can add
-//! new silicon-calibrated hardware profiles in one self-contained file.
+//! Minimal human-audited, declarative hardware numerical & architectural capability axioms,
+//! separated strictly by GPU architecture family (`hopper_sm90.rs`, `blackwell_sm120.rs`) so
+//! contributors can add new silicon-calibrated hardware profiles in one self-contained file.
+//! Executable profile construction and its verified refinement live in `verikernel-certified`.
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg_attr(
@@ -64,17 +65,6 @@ pub open spec fn spec_hw_profile(arch: TargetArch) -> HwNumericProfile {
     match arch {
         TargetArch::Sm90 | TargetArch::Sm90a => hopper_sm90::spec_hopper_profile(arch),
         TargetArch::Sm120 | TargetArch::Sm120a => blackwell_sm120::spec_blackwell_profile(arch),
-    }
-}
-
-/// Sealed architecture-to-profile dispatcher (executable).
-pub fn hw_profile(arch: TargetArch) -> (res: HwNumericProfile)
-    ensures
-        res == spec_hw_profile(arch),
-{
-    match arch {
-        TargetArch::Sm90 | TargetArch::Sm90a => hopper_sm90::hopper_profile(arch),
-        TargetArch::Sm120 | TargetArch::Sm120a => blackwell_sm120::blackwell_profile(arch),
     }
 }
 

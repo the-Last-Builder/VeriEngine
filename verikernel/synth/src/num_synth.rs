@@ -16,7 +16,9 @@ use verikernel_certified::general_num::{
     NumDType as Ty, NumInst as Inst, extended_join as interval_join,
     extended_subset as interval_subset, step,
 };
-use verikernel_certified::numerics::{CoreDy as Dy, dy_le, dy_lt, dy_max, dy_min};
+use verikernel_certified::numerics::{
+    CoreDy as Dy, core_dy_from_int, core_dy_one, core_dy_zero, dy_le, dy_lt, dy_max, dy_min,
+};
 use verikernel_certified::{CmpOp, CoreValueRange, HwNumericProfile, hw_profile};
 use verikernel_spec_io::{
     BufferAccess, LaunchBinding, OpSpec, ParamSpec, SpecDType, f64_to_dy_exact,
@@ -91,8 +93,8 @@ pub fn synthesize_cfg_numerics(
                     buf_ranges.push((
                         idx as u32,
                         Some(CoreValueRange {
-                            lo: Dy::from_int(lo.into()),
-                            hi: Dy::from_int(hi.into()),
+                            lo: core_dy_from_int(lo.into()),
+                            hi: core_dy_from_int(hi.into()),
                         }),
                         false,
                     ));
@@ -120,8 +122,8 @@ pub fn synthesize_cfg_numerics(
                     // The checker cannot infer readability from the writable bit alone.
                     let cap = if *ty == SpecDType::F16 { 65504 } else { 448 };
                     Some(CoreValueRange {
-                        lo: Dy::from_int(-cap),
-                        hi: Dy::from_int(cap),
+                        lo: core_dy_from_int(-cap),
+                        hi: core_dy_from_int(cap),
                     })
                 }
                 _ => None,
@@ -658,11 +660,11 @@ impl<'a> Lift<'a> {
             (_, Some(Fact::Uint(lo, hi))) => {
                 // The interval abstraction has no integer ALU. A choice of the endpoints
                 // gives exactly its unsigned range, including wraparound when unknown.
-                let a = self.constant(Dy::from_int(i64::from(lo)));
+                let a = self.constant(core_dy_from_int(i64::from(lo)));
                 if hi == lo {
                     return Ok(a);
                 }
-                let b = self.constant(Dy::from_int(i64::from(hi)));
+                let b = self.constant(core_dy_from_int(i64::from(hi)));
                 let dst = self.temp();
                 self.insts.push(Inst::Selp { dst, a, b });
                 Ok(dst)
@@ -871,7 +873,7 @@ impl<'a> Lift<'a> {
         if let [length] = rest {
             let full = matches!(self.fact(length), Some(Fact::Uint(lo, hi)) if lo == hi && i64::from(lo) == *size);
             if !full {
-                let src = self.constant(Dy::zero());
+                let src = self.constant(core_dy_zero());
                 self.insts.push(Inst::StoreShared { src, region_id });
             }
         } else if !rest.is_empty() {
@@ -1071,13 +1073,13 @@ impl<'a> Lift<'a> {
                 // for the subsequent integer exponent extraction.
                 let src = self.source(x, Ty::F32, 1)?;
                 let sat = self.temp();
-                let zero = self.constant(Dy::zero());
+                let zero = self.constant(core_dy_zero());
                 self.insts.push(Inst::Max {
                     dst: sat,
                     a: src,
                     b: zero,
                 });
-                let one = self.constant(Dy::one());
+                let one = self.constant(core_dy_one());
                 (
                     Inst::Min {
                         dst,
@@ -1136,7 +1138,7 @@ impl<'a> Lift<'a> {
                     (
                         Inst::ConstF32 {
                             dst,
-                            val: Dy::from_int(i64::from(lo)),
+                            val: core_dy_from_int(i64::from(lo)),
                         },
                         Fact::Literal((lo as f32).to_bits()),
                     )
@@ -1246,8 +1248,8 @@ impl<'a> Lift<'a> {
         let b = self.constant(literal(0x4b40_007f));
         let exp = self.temp();
         self.insts.push(Inst::Sub { dst: exp, a, b });
-        let lo = self.constant(Dy::from_int(-126));
-        let hi = self.constant(Dy::from_int(126));
+        let lo = self.constant(core_dy_from_int(-126));
+        let hi = self.constant(core_dy_from_int(126));
         self.insts.push(Inst::Max {
             dst: exp,
             a: exp,
@@ -1492,10 +1494,10 @@ fn propagate(
                 {
                     *min_exp = (-126..=126)
                         .rev()
-                        .find(|&k| dy_le(Dy::from_int(i64::from(k)), x.lo))
+                        .find(|&k| dy_le(core_dy_from_int(i64::from(k)), x.lo))
                         .unwrap_or(-126);
                     *max_exp = (-126..=126)
-                        .find(|&k| dy_le(x.hi, Dy::from_int(i64::from(k))))
+                        .find(|&k| dy_le(x.hi, core_dy_from_int(i64::from(k))))
                         .unwrap_or(126);
                 }
                 match *ins {
@@ -1734,8 +1736,8 @@ mod tests {
                 2
             );
             s.cert.smem_invariants[0] = Some(Iv {
-                lo: Dy::zero(),
-                hi: Dy::zero(),
+                lo: core_dy_zero(),
+                hi: core_dy_zero(),
                 allow_pos_inf: false,
                 allow_neg_inf: false,
             });
@@ -1782,7 +1784,7 @@ mod tests {
         let run = |s: &str| {
             let mut lifted = fixture(s, "f32").unwrap();
             // Enlarge the score interval so individual weights may underflow.
-            lifted.buf_ranges[0].1.as_mut().unwrap().hi = Dy::from_int(512);
+            lifted.buf_ranges[0].1.as_mut().unwrap().hi = core_dy_from_int(512);
             check(&lifted)
         };
         assert_eq!(run(body), Ok(()));

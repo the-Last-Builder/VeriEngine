@@ -316,7 +316,7 @@ fn exact_input(r: CoreValueRange) -> (res: Option<CoreErrorEnvelope>)
     if !dy_le(r.lo, r.hi) {
         return None;
     }
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     Some(
         CoreErrorEnvelope {
             ideal_lo: dy_min(r.lo, z),
@@ -571,7 +571,7 @@ fn accumulate(dot: CoreErrorEnvelope, steps: u64, ax: &HwNumericProfile) -> (res
         res is Some ==> spec_accumulation(res->Some_0, dot, steps as nat, *ax),
         res is Some && steps > 0 ==> env_wf(res->Some_0),
 {
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     let mut e = CoreErrorEnvelope {
         ideal_lo: z,
         ideal_hi: z,
@@ -822,7 +822,7 @@ pub fn certify_gemm_error_envelope(
         (e.exact_rel, e.exact_abs)
     };
     if !certify_affine_bound(
-        CoreDy::zero(),
+        core_dy_zero(),
         e.mag_hi,
         r,
         a,
@@ -2752,7 +2752,7 @@ pub fn check_gemm_mma_and_numerics(
             ),
 {
     if !matches!((launch.target_arch,profile.target_arch), (TargetArch::Sm90,TargetArch::Sm90) | (TargetArch::Sm90a,TargetArch::Sm90a) | (TargetArch::Sm120,TargetArch::Sm120) | (TargetArch::Sm120a,TargetArch::Sm120a))
-        || (witness.uses_wgmma && !launch.target_arch.supports_wgmma()) {
+        || (witness.uses_wgmma && !target_supports_wgmma(launch.target_arch)) {
         return Err(numerical(RejectCode::InvalidAxioms));
     }
     if witness.acc_bindings.len() > 1024 {
@@ -2844,7 +2844,7 @@ mod tests {
         let cast = Some(DType::BF16);
         let e = certify_gemm_error_envelope(range(), range(), 16384, 64, tolerance(), cast, &ax)
             .unwrap();
-        assert!(dy_le(CoreDy::from_int(4096), e.ideal_hi));
+        assert!(dy_le(core_dy_from_int(4096), e.ideal_hi));
         assert!(dy_le(dy(1, -7), e.mag_rel));
         assert!(dy_le(dy(1, -16), e.mag_abs));
         assert!(dy_le(e.mag_rel, tolerance().rel_tol));
@@ -2859,7 +2859,7 @@ mod tests {
                 .code,
             RejectCode::ErrorExceedsTolerance
         );
-        ax.f32_max_finite = CoreDy::from_int(15);
+        ax.f32_max_finite = core_dy_from_int(15);
         assert_eq!(
             certify_gemm_error_envelope(range(), range(), 64, 64, tolerance(), cast, &ax)
                 .unwrap_err()

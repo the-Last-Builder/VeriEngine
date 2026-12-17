@@ -81,39 +81,4 @@ pub open spec fn spec_hopper_profile(arch: TargetArch) -> HwNumericProfile {
     }
 }
 
-pub fn hopper_profile(arch: TargetArch) -> (res: HwNumericProfile)
-    ensures
-        res == spec_hopper_profile(arch),
-{
-    let accel = matches!(arch, TargetArch::Sm90a);
-    HwNumericProfile {
-        target_arch: arch,
-        caps: HwArchCaps {
-            supports_wgmma: accel,
-            supports_setmaxnreg: accel,
-            max_smem_bytes: 232_448,
-            max_regs_per_thread: 255,
-            max_regs_per_cta: 65_536,
-            max_threads_per_cta: 1024,
-        },
-        mma_bf16_step_rel: HOPPER_MMA_BF16_STEP_REL,
-        mma_bf16_step_abs: HOPPER_MMA_BF16_STEP_ABS,
-        bf16_subnormal_exp: -126,
-        f32_add_rel: CoreDy { m: 1, e: -24 },
-        f32_mul_rel: CoreDy { m: 1, e: -24 },
-        f32_fma_rel: CoreDy { m: 1, e: -24 },
-        f32_subnormal_abs: CoreDy { m: 1, e: -149 },
-        ex2_approx_rel: HOPPER_EX2_APPROX_REL,
-        ex2_approx_abs: HOPPER_EX2_APPROX_ABS,
-        rcp_approx_rel: HOPPER_RCP_APPROX_REL,
-        rcp_approx_abs: HOPPER_RCP_APPROX_ABS,
-        bf16_cast_rel: CoreDy { m: 1, e: -8 },
-        bf16_cast_abs: CoreDy { m: 1, e: -134 },
-        f32_max_finite: HOPPER_F32_MAX_FINITE,
-        log2_e_f32_bits: HOPPER_LOG2_E_F32_BITS,
-        log2_e_lo: HOPPER_LOG2_E_LO,
-        log2_e_hi: HOPPER_LOG2_E_HI,
-    }
-}
-
 } // verus!

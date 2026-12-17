@@ -1107,7 +1107,7 @@ fn certify_check_kink(
             ),
         )),
 {
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     let check_kink = if dy_lt(z, e_rel) && dy_lt(e_abs, max_e) {
         let prod_lo_dn = match dy_mul_down(e_rel, s_min) {
             Some(v) => v,

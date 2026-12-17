@@ -18,8 +18,6 @@ use crate::{CoreDy, CoreValueRange};
 use vstd::prelude::*;
 
 pub mod expr;
-#[cfg(verus_only)]
-pub mod proof_tests;
 pub mod semantics;
 pub mod tensor;
 pub mod value;

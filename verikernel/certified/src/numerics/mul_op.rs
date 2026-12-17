@@ -506,7 +506,7 @@ fn mul_quad_abs_term(aa: CoreDy, rb: CoreDy, sb_max: CoreDy) -> (res: Option<Cor
             None => true,
         },
 {
-    let one = CoreDy::one();
+    let one = core_dy_one();
     let one_plus_rb = match dy_add_up(one, rb) {
         Some(v) => v,
         None => return None,

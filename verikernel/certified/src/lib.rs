@@ -33,8 +33,11 @@ pub mod lifting;
 pub mod linear;
 pub mod mma_num;
 pub mod numerics;
+#[cfg(verus_only)]
+mod opspec_proof_tests;
 pub mod partition;
 pub mod partition_nd;
+pub mod profile;
 pub mod protocol;
 pub mod spec_sem;
 pub mod swizzle;

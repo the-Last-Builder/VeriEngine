@@ -204,7 +204,7 @@ fn valid_profile(a: &HwNumericProfile, arch: TargetArch) -> (ok: bool)
     ensures
         ok ==> spec_profile_valid(*a) && arch == a.target_arch,
 {
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     matches!((arch, a.target_arch), (TargetArch::Sm90, TargetArch::Sm90) | (TargetArch::Sm90a, TargetArch::Sm90a)
         | (TargetArch::Sm120, TargetArch::Sm120) | (TargetArch::Sm120a, TargetArch::Sm120a))
         && dy_le(z, a.mma_bf16_step_rel) && dy_le(z, a.mma_bf16_step_abs) && dy_le(z, a.f32_add_rel)
@@ -583,7 +583,7 @@ fn valid_buffer(s: &CoreOpSpec, b: &CoreBufferSpec) -> (ok: bool)
         }
     }
     if let Some(t) = b.tolerance {
-        if !dy_le(CoreDy::zero(), t.abs_tol) || !dy_le(CoreDy::zero(), t.rel_tol) {
+        if !dy_le(core_dy_zero(), t.abs_tol) || !dy_le(core_dy_zero(), t.rel_tol) {
             return false;
         }
     }
@@ -1628,7 +1628,7 @@ fn validate_inst(p: &KernelProgram, l: &CoreLaunch, inst: &KernelInst, site: u32
             }
         },
         KernelInst::SetMaxNReg { regs, .. } => {
-            if !l.target_arch.supports_setmaxnreg() {
+            if !target_supports_setmaxnreg(l.target_arch) {
                 return Err(contract_error(site, RejectCode::UnsupportedArchFeature));
             }
             if !(24..=256).contains(regs) || *regs % 8 != 0 {
@@ -1638,13 +1638,13 @@ fn validate_inst(p: &KernelProgram, l: &CoreLaunch, inst: &KernelInst, site: u32
         KernelInst::WgmmaFence
         | KernelInst::WgmmaCommitGroup
         | KernelInst::WgmmaWaitGroup { .. } => {
-            if !l.target_arch.supports_wgmma() {
+            if !target_supports_wgmma(l.target_arch) {
                 return Err(contract_error(site, RejectCode::UnsupportedArchFeature));
             }
         },
         KernelInst::WgmmaMmaAsyncSsBf16 { n_dim, d_regs, .. }
         | KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, d_regs, .. } => {
-            if !l.target_arch.supports_wgmma() {
+            if !target_supports_wgmma(l.target_arch) {
                 return Err(contract_error(site, RejectCode::UnsupportedArchFeature));
             }
             let kind = WgmmaKind { n_dim: *n_dim, input: WgmmaInputKind::Bf16 };
@@ -1851,11 +1851,11 @@ mod tests {
             dims,
             writable,
             value_range: (!writable).then_some(CoreValueRange {
-                lo: CoreDy::from_int(-1),
-                hi: CoreDy::one(),
+                lo: core_dy_from_int(-1),
+                hi: core_dy_one(),
             }),
             tolerance: writable.then_some(CoreTolerance {
-                abs_tol: CoreDy::zero(),
+                abs_tol: core_dy_zero(),
                 rel_tol: CoreDy { m: 1, e: -5 },
                 scale_by_magnitude: true,
             }),
@@ -2005,7 +2005,7 @@ mod tests {
                 gqa_group: 4,
                 seq_dim: 3,
                 head_dim: 4,
-                scale: CoreDy::one(),
+                scale: core_dy_one(),
                 causal: true,
                 out_cast: None,
             },
@@ -2035,7 +2035,7 @@ mod tests {
                 in_b_buf: Some(2),
                 out_buf: 3,
                 len_dim: 1,
-                scale: CoreDy::one(),
+                scale: core_dy_one(),
                 out_cast: None,
             },
             dims: vec![bound(1)],
@@ -2170,27 +2170,27 @@ mod tests {
         }
         s.dims[0] = bound(1);
         s.buffers[0].value_range = Some(CoreValueRange {
-            lo: CoreDy::one(),
-            hi: CoreDy::zero(),
+            lo: core_dy_one(),
+            hi: core_dy_zero(),
         });
         assert_eq!(rejection(&s, &l), RejectCode::InvalidBufferSpec);
         s.buffers[0].value_range = None;
         assert_eq!(rejection(&s, &l), RejectCode::SpecKindMismatch);
         let mut s = contract();
-        s.buffers[2].tolerance.as_mut().unwrap().abs_tol = CoreDy::from_int(-1);
+        s.buffers[2].tolerance.as_mut().unwrap().abs_tol = core_dy_from_int(-1);
         assert_eq!(rejection(&s, &l), RejectCode::InvalidBufferSpec);
         let s = contract();
         for a in [
             HwNumericProfile {
-                f32_max_finite: CoreDy::zero(),
+                f32_max_finite: core_dy_zero(),
                 ..profile()
             },
             HwNumericProfile {
-                log2_e_hi: CoreDy::zero(),
+                log2_e_hi: core_dy_zero(),
                 ..profile()
             },
             HwNumericProfile {
-                rcp_approx_abs: CoreDy::from_int(-1),
+                rcp_approx_abs: core_dy_from_int(-1),
                 ..profile()
             },
             HwNumericProfile {

@@ -355,7 +355,7 @@ fn minmax_compute_eff_abs(max_r_ex: CoreDy, max_a_ex: CoreDy, m_in: CoreDy) -> (
             None => true,
         },
 {
-    let one = CoreDy::one();
+    let one = core_dy_one();
     let r_excess = match dy_sub_up(max_r_ex, one) {
         Some(v) => v,
         None => return None,
@@ -1146,7 +1146,7 @@ pub fn err_minmax(a: CoreErrorEnvelope, b: CoreErrorEnvelope, is_max: bool) -> (
         || a.mag_rel.m < 0 || b.mag_rel.m < 0 {
         return None;
     }
-    let one = CoreDy::one();
+    let one = core_dy_one();
     let ideal_lo = if is_max {
         dy_max(a.ideal_lo, b.ideal_lo)
     } else {

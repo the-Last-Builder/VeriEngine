@@ -23,6 +23,7 @@ use crate::general::ir::{
     exprs_eq, guards_eq, linear_expr_eq, loop_bound_eq, loop_bound_valid, opt_linear_expr_eq,
 };
 use crate::lifting::check_shfl_collective;
+use crate::profile::{target_supports_setmaxnreg, target_supports_wgmma};
 use crate::swizzle::check_swizzle_layout;
 use vstd::prelude::*;
 
@@ -7685,8 +7686,8 @@ fn check_setmaxnreg_inst(
     st: &mut AbstractState,
 ) -> (res: Result<(), Violation>) {
     let regs_too_low = regs < 24;
-    if !launch.target_sm.supports_setmaxnreg() || launch.block_threads < 128 || launch.block_threads
-        % 128 != 0 || regs_too_low || regs > 256 || regs % 8 != 0 {
+    if !target_supports_setmaxnreg(launch.target_sm) || launch.block_threads < 128
+        || launch.block_threads % 128 != 0 || regs_too_low || regs > 256 || regs % 8 != 0 {
         return Err(
             Violation {
                 domain: CheckDomain::Contract,
@@ -7839,7 +7840,7 @@ fn check_wgmma_mma_async_inst(
                 obligations,
             )@[oi])),
 {
-    if !launch.target_sm.supports_wgmma() {
+    if !target_supports_wgmma(launch.target_sm) {
         return Err(
             Violation {
                 domain: CheckDomain::Contract,
@@ -7919,7 +7920,7 @@ fn check_wgmma_commit_group_inst(
     launch: &LaunchContract,
     st: &mut AbstractState,
 ) -> (res: Result<(), Violation>) {
-    if !launch.target_sm.supports_wgmma() {
+    if !target_supports_wgmma(launch.target_sm) {
         return Err(
             Violation {
                 domain: CheckDomain::Contract,
@@ -7951,7 +7952,7 @@ fn check_wgmma_wait_group_inst(
     launch: &LaunchContract,
     st: &mut AbstractState,
 ) -> (res: Result<(), Violation>) {
-    if !launch.target_sm.supports_wgmma() {
+    if !target_supports_wgmma(launch.target_sm) {
         return Err(
             Violation {
                 domain: CheckDomain::Contract,
@@ -9277,7 +9278,7 @@ fn check_sync_compute_inst(
             )?;
         },
         CoreInst::WgmmaFence => {
-            if !launch.target_sm.supports_wgmma() {
+            if !target_supports_wgmma(launch.target_sm) {
                 return Err(
                     Violation {
                         domain: CheckDomain::Contract,

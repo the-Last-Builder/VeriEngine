@@ -9,7 +9,10 @@ input is PTX plus a caller-fixed canonical `OpSpec` and `LaunchBinding`.
 
 The mathematical definitions are independent pure Verus `spec fn`s over constructible Rust data.
 No checker, search procedure, witness hint, simulation, digest, structural match, or historical
-pass record is part of the specification. This change does not broaden `certified` acceptance.
+pass record is part of the specification. Machine-checked satisfiable examples and rejected
+counterexamples for these definitions are verified in
+[`certified/src/opspec_proof_tests.rs`](../certified/src/opspec_proof_tests.rs). This change does
+not broaden `certified` acceptance.
 
 ## Canonical structure
 

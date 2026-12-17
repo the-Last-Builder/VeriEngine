@@ -1,10 +1,12 @@
 //! Machine-checked satisfiable examples and rejected counterexamples for the generic OpSpec
 //! semantics. These are verified constructible examples and focused proof checks.
-use super::expr::*;
-use super::semantics::*;
-use super::tensor::*;
-use super::value::*;
-use super::*;
+use verikernel_spec_model::opspec::expr::*;
+use verikernel_spec_model::opspec::semantics::*;
+use verikernel_spec_model::opspec::tensor::*;
+use verikernel_spec_model::opspec::value::*;
+use verikernel_spec_model::opspec::*;
+use verikernel_spec_model::CoreDy;
+use vstd::prelude::*;
 
 #[cfg(verus_only)]
 use vstd::arithmetic::power::lemma_pow0;
@@ -2212,12 +2214,12 @@ proof fn lemma_real_dy_small()
     let d0 = CoreDy { m: 0, e: 0 };
     let d1 = CoreDy { m: 1, e: 0 };
     let d2 = CoreDy { m: 2, e: 0 };
-    crate::lemma_dy_to_rat_def(d0);
-    crate::lemma_dy_to_rat_def(d1);
-    crate::lemma_dy_to_rat_def(d2);
-    let r0 = crate::dy_to_rat(d0);
-    let r1 = crate::dy_to_rat(d1);
-    let r2 = crate::dy_to_rat(d2);
+    verikernel_spec_model::lemma_dy_to_rat_def(d0);
+    verikernel_spec_model::lemma_dy_to_rat_def(d1);
+    verikernel_spec_model::lemma_dy_to_rat_def(d2);
+    let r0 = verikernel_spec_model::dy_to_rat(d0);
+    let r1 = verikernel_spec_model::dy_to_rat(d1);
+    let r2 = verikernel_spec_model::dy_to_rat(d2);
     assert(r0.num == 0 && r0.den == 1nat);
     assert(r1.num == 1 && r1.den == 1nat);
     assert(r2.num == 2 && r2.den == 1nat);
@@ -3313,8 +3315,8 @@ proof fn lemma_real_dy_zero_exp(v: i128)
 {
     lemma_pow2_small();
     let d = CoreDy { m: v, e: 0i64 };
-    crate::lemma_dy_to_rat_def(d);
-    let r = crate::dy_to_rat(d);
+    verikernel_spec_model::lemma_dy_to_rat_def(d);
+    let r = verikernel_spec_model::dy_to_rat(d);
     assert(r.num == (v as int) * (pow2(0) as int));
     assert(r.den == 1nat);
     assert(pow2(0) as int == 1);
@@ -3331,8 +3333,8 @@ proof fn lemma_real_dy_neg_quarter()
 {
     lemma_pow2_small();
     let d = CoreDy { m: -1i128, e: -2i64 };
-    crate::lemma_dy_to_rat_def(d);
-    let r = crate::dy_to_rat(d);
+    verikernel_spec_model::lemma_dy_to_rat_def(d);
+    let r = verikernel_spec_model::dy_to_rat(d);
     assert(r.num == -1);
     assert(r.den == 4nat);
     assert(r.num as real == -1real);

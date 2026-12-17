@@ -3,6 +3,8 @@ use super::rat::*;
 use crate::linear::pow2_u128_exec;
 #[cfg(verus_only)]
 pub use verikernel_spec_model::number::{dy_int_to_rat, dy_to_rat};
+#[cfg(verus_only)]
+use verikernel_spec_model::number::{lemma_dy_to_rat_def, lemma_rat_defs};
 pub use verikernel_spec_model::number::{
     CoreDy, CORE_DY_MAX_EXP, CORE_DY_MAX_MANTISSA_BITS, CORE_DY_MIN_EXP,
 };
@@ -94,6 +96,70 @@ pub proof fn lemma_dy_zero_one_rat()
     reveal(dy_int_to_rat);
     lemma2_to64();
     assert(pow2(0) == 1);
+}
+
+/// Executable zero constructor refining the declarative rational model.
+pub fn core_dy_zero() -> (d: CoreDy)
+    ensures
+        d.m == 0,
+        d.e == 0,
+        rat_wf(dy_to_rat(d)),
+        dy_to_rat(d) == rat_zero(),
+        rat_eq(dy_to_rat(d), rat_zero()),
+{
+    let d = CoreDy { m: 0, e: 0 };
+    proof {
+        lemma_dy_zero_one_rat();
+    }
+    d
+}
+
+/// Executable one constructor refining the declarative rational model.
+pub fn core_dy_one() -> (d: CoreDy)
+    ensures
+        d.m == 1,
+        d.e == 0,
+        rat_wf(dy_to_rat(d)),
+        dy_to_rat(d) == rat_one(),
+        rat_eq(dy_to_rat(d), rat_one()),
+{
+    let d = CoreDy { m: 1, e: 0 };
+    proof {
+        lemma_dy_zero_one_rat();
+    }
+    d
+}
+
+proof fn lemma_dy_from_int_rat(v: i64)
+    ensures
+        rat_wf(dy_to_rat(CoreDy { m: v as i128, e: 0 })),
+        dy_to_rat(CoreDy { m: v as i128, e: 0 }) == rat_from_int(v as int),
+        rat_eq(dy_to_rat(CoreDy { m: v as i128, e: 0 }), rat_from_int(v as int)),
+{
+    let d = CoreDy { m: v as i128, e: 0 };
+    lemma_dy_to_rat_def(d);
+    lemma_rat_defs(dy_to_rat(d), rat_from_int(v as int));
+    lemma2_to64();
+    assert(pow2(0) == 1);
+    assert((v as i128) as int == v as int);
+    assert(dy_to_rat(d) == SpecRat { num: v as int, den: 1nat });
+    assert(rat_from_int(v as int) == SpecRat { num: v as int, den: 1nat });
+}
+
+/// Executable integer constructor refining the declarative rational model.
+pub fn core_dy_from_int(v: i64) -> (d: CoreDy)
+    ensures
+        d.m == v as i128,
+        d.e == 0,
+        rat_wf(dy_to_rat(d)),
+        dy_to_rat(d) == rat_from_int(v as int),
+        rat_eq(dy_to_rat(d), rat_from_int(v as int)),
+{
+    let d = CoreDy { m: v as i128, e: 0 };
+    proof {
+        lemma_dy_from_int_rat(v);
+    }
+    d
 }
 
 pub proof fn lemma_dy_nonneg_iff(d: CoreDy)
@@ -659,7 +725,7 @@ fn dy_underflow_tiny(neg: bool, mag: u128, e: i128, max_bits: u32, round_up: boo
             e: CORE_DY_MIN_EXP,
         }
     } else {
-        CoreDy::zero()
+        core_dy_zero()
     };
     proof {
         reveal(dy_to_rat);
@@ -1027,7 +1093,7 @@ fn core_dy_from_sign_mag_directed(
         },
 {
     if mag_in == 0 {
-        let z = CoreDy::zero();
+        let z = core_dy_zero();
         proof {
             lemma_dy_int_wf(0, e_in as int);
             lemma_dy_int_zero(e_in as int);
@@ -2572,7 +2638,7 @@ fn dy_mul_directed(a: CoreDy, b: CoreDy, round_up: bool) -> (res: Option<CoreDy>
         },
 {
     if a.m == 0 || b.m == 0 {
-        let z = CoreDy::zero();
+        let z = core_dy_zero();
         proof {
             reveal(dy_to_rat);
             lemma_dy_to_rat_wf(a);
@@ -2883,7 +2949,7 @@ pub fn dy_div_up(a: CoreDy, b: CoreDy) -> (res: Option<CoreDy>)
         return None;
     }
     if a.m == 0 {
-        let z = CoreDy::zero();
+        let z = core_dy_zero();
         proof {
             reveal(dy_to_rat);
             lemma_dy_to_rat_wf(a);
@@ -3370,7 +3436,7 @@ pub fn dy_range_abs_min(lo: CoreDy, hi: CoreDy) -> (res: Option<CoreDy>)
     if !dy_le(lo, hi) {
         return None;
     }
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     if dy_le(lo, z) && dy_le(z, hi) {
         proof {
             assert forall|x: SpecRat| #[trigger]

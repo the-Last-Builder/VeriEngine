@@ -439,7 +439,7 @@ fn denominator_lower_bound(a: &HwNumericProfile) -> (res: Option<CoreDy>)
         res is Some ==> spec_denom_lower_bound_valid(*a, res->Some_0),
 {
     let loss = dy_add_up(a.ex2_approx_rel, a.ex2_approx_abs)?;
-    let d = dy_sub_down(CoreDy::one(), loss)?;
+    let d = dy_sub_down(core_dy_one(), loss)?;
     if d.m <= 0 {
         return None;
     }
@@ -513,9 +513,9 @@ fn input(r: CoreValueRange) -> (res: Option<CoreErrorEnvelope>)
     ensures
         res is Some ==> env_wf(res->Some_0),
 {
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     let mag = dy_range_abs_max(r.lo, r.hi)?;
-    if !dy_le(r.lo, r.hi) || !dy_le(z, mag) || !dy_le(mag, CoreDy::one()) {
+    if !dy_le(r.lo, r.hi) || !dy_le(z, mag) || !dy_le(mag, core_dy_one()) {
         return None;
     }
     Some(
@@ -573,13 +573,13 @@ fn score_error(
     scale: CoreDy,
     a: &HwNumericProfile,
 ) -> Option<CoreDy> {
-    if scale.m <= 0 || !dy_le(scale, CoreDy::one()) || dim == 0 || dim % 16 != 0 || dim > 4096 {
+    if scale.m <= 0 || !dy_le(scale, core_dy_one()) || dim == 0 || dim % 16 != 0 || dim > 4096 {
         return None;
     }
     let step_abs = bf16_step_abs(q, k, a)?;
     let prod = err_mul_unrounded(input(q)?, input(k)?, false)?;
     let chunk = err_mma_dot_scale(prod, 16)?;
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     let mut acc = input(CoreValueRange { lo: z, hi: z })?;
     let mut i = 0u32;
     while i < dim / 16
@@ -599,15 +599,15 @@ fn score_error(
     let radius = dy_add_up(origin.mag_hi, origin.max_abs_err)?;
     // Active differences in base two have magnitude at most 16. Mask sentinels are
     // below the FTZ cutoff; the initial alpha multiplies exact zero.
-    if !dy_le(dy_mul_up(radius, CoreDy::from_int(3))?, CoreDy::from_int(16)) {
+    if !dy_le(dy_mul_up(radius, core_dy_from_int(3))?, core_dy_from_int(16)) {
         return None;
     }
     dy_add_up(score.max_abs_err, origin.max_abs_err)
 }
 
 fn growth(rel: CoreDy, n: u64) -> Option<CoreDy> {
-    let mut x = dy_add_up(CoreDy::one(), rel)?;
-    let mut y = CoreDy::one();
+    let mut x = dy_add_up(core_dy_one(), rel)?;
+    let mut y = core_dy_one();
     let mut i = n;
     while i > 0
         decreases i,
@@ -632,7 +632,7 @@ fn mass_ratio(l_min: CoreDy, dl: CoreDy, al: CoreDy) -> (out: Option<CoreDy>)
                 #[trigger] rat_add(l, dy_to_rat(al)),
             ) ==> rat_le(mass, rat_mul(dy_to_rat(out->Some_0), l)),
 {
-    let one = CoreDy::one();
+    let one = core_dy_one();
     let extra = dy_div_up(al, l_min)?;
     let factor = dy_sub_down(one, dl)?;
     let upper = dy_add_up(one, extra)?;
@@ -761,16 +761,16 @@ fn coupled_error(
     }
     let base = input(v)?;
     let vmax = base.mag_hi;
-    let one = CoreDy::one();
-    let z = CoreDy::zero();
+    let one = core_dy_one();
+    let z = core_dy_zero();
     let trips = (n + 15) / 16;
     let sub = dy_max(a.f32_add_rel, a.f32_fma_rel);
     let log = CoreDy { m: 1, e: -22 };
     let beta = dy_mul_up(growth(sub, 1)?, dy_mul_up(growth(log, 1)?, growth(a.f32_mul_rel, 1)?)?)?;
     // Include subtraction, log2(e) conversion and input FTZ at the SFU boundary.
     let dz = dy_add_up(
-        dy_mul_up(CoreDy::from_int(16), dy_sub_up(beta, one)?)?,
-        dy_add_up(dy_mul_up(CoreDy::from_int(4), a.f32_subnormal_abs)?, CoreDy { m: 1, e: -126 })?,
+        dy_mul_up(core_dy_from_int(16), dy_sub_up(beta, one)?)?,
+        dy_add_up(dy_mul_up(core_dy_from_int(4), a.f32_subnormal_abs)?, CoreDy { m: 1, e: -126 })?,
     )?;
     // Convex chord: 2^x <= 1 + x for x in [0,1]. Also covers negative errors.
     if !dy_le(dz, one) || !dy_le(score_delta, one) {
@@ -796,14 +796,14 @@ fn coupled_error(
     // Charge absolute errors separately: each key can see T SFUs, T rescalings,
     // one cast and the MMA truncations. Both paths amplify by at most two.
 
-    let terms = CoreDy::from_int(n as i64);
-    let count = CoreDy::from_int(trips as i64);
+    let terms = core_dy_from_int(n as i64);
+    let count = core_dy_from_int(trips as i64);
     let scalar_abs = dy_add_up(
         weight.mag_abs,
-        dy_mul_up(CoreDy::from_int(4), a.f32_subnormal_abs)?,
+        dy_mul_up(core_dy_from_int(4), a.f32_subnormal_abs)?,
     )?;
     let path_abs = dy_mul_up(count, scalar_abs)?;
-    let twice_n = dy_mul_up(CoreDy::from_int(2), terms)?;
+    let twice_n = dy_mul_up(core_dy_from_int(2), terms)?;
     let al = dy_mul_up(twice_n, path_abs)?;
     let au = dy_mul_up(twice_n, dy_add_up(path_abs, dy_add_up(step.mag_abs, step_abs)?)?)?;
     // With ideal sum L and machine sum l, L/l <= (1 + al/l_min)/(1 - dl).
@@ -811,7 +811,7 @@ fn coupled_error(
     let rel = dy_mul_up(vmax, dy_add_up(dl, du)?)?;
     let abs = dy_add_up(au, dy_mul_up(vmax, al)?)?;
     let residual = normalized_residual(l_min, dl, al, rel, abs)?;
-    let score = dy_mul_up(score_delta, dy_mul_up(CoreDy::from_int(2), vmax)?)?;
+    let score = dy_mul_up(score_delta, dy_mul_up(core_dy_from_int(2), vmax)?)?;
     let mean = shift_abs_nonneg(base, dy_add_up(score, residual)?)?;
     // Absolute reciprocal error multiplies the unnormalized numerator, not the mean.
     let l_max = dy_add_up(dy_mul_up(terms, dy_add_up(one, dl)?)?, al)?;
@@ -832,7 +832,7 @@ fn output_error(
         out is Some ==> env_wf(out->Some_0),
 {
     let y = coupled_error(n, delta, v, l_min, a)?;
-    if !dy_le(y.max_abs_err, CoreDy::one()) || !dy_lt(a.bf16_cast_rel, CoreDy::one()) {
+    if !dy_le(y.max_abs_err, core_dy_one()) || !dy_lt(a.bf16_cast_rel, core_dy_one()) {
         return None;
     }
     // The physical store always narrows. Only an explicit reference cast adds a second rounding.
@@ -971,7 +971,7 @@ fn attention_bound(
         (e.exact_rel, e.exact_abs)
     };
     if !certify_affine_bound(
-        CoreDy::zero(),
+        core_dy_zero(),
         e.mag_hi,
         rel,
         abs,
@@ -2969,7 +2969,7 @@ mod tests {
     fn tolerance() -> CoreTolerance {
         CoreTolerance {
             abs_tol: CoreDy { m: 838_860, e: -24 },
-            rel_tol: CoreDy::zero(),
+            rel_tol: core_dy_zero(),
             scale_by_magnitude: false,
         }
     }
@@ -4020,7 +4020,7 @@ mod tests {
             let loss = dy_add_up(a.ex2_approx_rel, a.ex2_approx_abs).unwrap();
             assert_eq!(
                 cert.denom_lower_bound,
-                dy_sub_down(CoreDy::one(), loss).unwrap()
+                dy_sub_down(core_dy_one(), loss).unwrap()
             );
             assert!(dy_lt(half(), cert.denom_lower_bound));
         }
@@ -4044,7 +4044,7 @@ mod tests {
         assert!(dy_lt(stored.max_abs_err, rounded.max_abs_err));
         let uncast = coupled_error(
             16384,
-            CoreDy::zero(),
+            core_dy_zero(),
             inputs(),
             denominator_lower_bound(&a).unwrap(),
             &a,
@@ -4053,7 +4053,7 @@ mod tests {
         let cast = output_error(
             inputs(),
             16384,
-            CoreDy::zero(),
+            core_dy_zero(),
             denominator_lower_bound(&a).unwrap(),
             None,
             &a,
@@ -4118,12 +4118,12 @@ mod tests {
                     ex2_approx_abs: abs,
                     ..profile()
                 };
-                let expected = dy_sub_down(CoreDy::one(), dy_add_up(rel, abs).unwrap()).unwrap();
+                let expected = dy_sub_down(core_dy_one(), dy_add_up(rel, abs).unwrap()).unwrap();
                 assert_eq!(denominator_lower_bound(&a), Some(expected));
             }
         }
         let a = HwNumericProfile {
-            ex2_approx_rel: CoreDy::one(),
+            ex2_approx_rel: core_dy_one(),
             ..profile()
         };
         assert_eq!(denominator_lower_bound(&a), None);
@@ -4133,7 +4133,7 @@ mod tests {
     fn bf16_subnormal_anchor_tracks_operand_range() {
         let a = profile();
         let point = |x| CoreValueRange { lo: x, hi: x };
-        let zero = point(CoreDy::zero());
+        let zero = point(core_dy_zero());
         let normal = point(half());
         let tiny = point(pow(-133));
         assert_eq!(bf16_step_abs(zero, tiny, &a), Some(a.mma_bf16_step_abs));
@@ -4146,8 +4146,8 @@ mod tests {
         assert_eq!(bf16_step_abs(tiny, normal, &a), Some(extra));
         assert_eq!(bf16_step_abs(normal, inputs(), &a), Some(extra));
         let p = CoreValueRange {
-            lo: CoreDy::zero(),
-            hi: CoreDy::one(),
+            lo: core_dy_zero(),
+            hi: core_dy_one(),
         };
         assert!(dy_lt(extra, bf16_step_abs(p, tiny, &a).unwrap()));
     }

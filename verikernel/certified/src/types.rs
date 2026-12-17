@@ -1,8 +1,9 @@
 //! Untrusted witness schema and the checked capability issued by the verified checker.
 pub use crate::ir_aux::CheckDomain;
+pub use crate::profile::{hw_profile, target_supports_setmaxnreg, target_supports_wgmma};
 #[cfg(verus_only)]
 pub use verikernel_hardware_numerics::spec_hw_profile;
-pub use verikernel_hardware_numerics::{hw_profile, HwArchCaps, HwNumericProfile};
+pub use verikernel_hardware_numerics::{HwArchCaps, HwNumericProfile};
 pub use verikernel_ptx_semantics::ir::*;
 pub use verikernel_spec_model::SpecRat;
 pub use verikernel_spec_model::{

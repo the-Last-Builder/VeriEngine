@@ -446,7 +446,7 @@ fn exact_input(s: &CoreOpSpec, id: u32) -> (res: Option<CoreErrorEnvelope>)
     if b.writable || !dy_le(r.lo, r.hi) {
         return None;
     }
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     Some(
         CoreErrorEnvelope {
             ideal_lo: dy_min(r.lo, z),
@@ -593,7 +593,7 @@ fn check_tolerance(s: &CoreOpSpec, e: CoreErrorEnvelope) -> (ok: bool)
         (e.exact_rel, e.exact_abs)
     };
     if !b.writable || !certify_affine_bound(
-        CoreDy::zero(),
+        core_dy_zero(),
         e.mag_hi,
         rel,
         abs,
@@ -2070,7 +2070,7 @@ pub fn check_certified_kernel(
             launch.target_arch,
         ),
 {
-    let hw = verikernel_hardware_numerics::hw_profile(launch.target_arch);
+    let hw = crate::profile::hw_profile(launch.target_arch);
     spec_sem::validate_spec_and_launch(&spec, &launch, &hw)?;
     spec_sem::validate_program_regs_and_arch(&program, &launch)?;
     check_emittable(&spec, &launch, &program, &hw)?;
@@ -2713,8 +2713,8 @@ mod tests {
     fn check_certified_kernel_rejects_bad_tolerance_partition_and_reserved_symbols() {
         let mut x = elementwise(true);
         x.spec.buffers[1].tolerance = Some(CoreTolerance {
-            abs_tol: CoreDy::zero(),
-            rel_tol: CoreDy::zero(),
+            abs_tol: core_dy_zero(),
+            rel_tol: core_dy_zero(),
             scale_by_magnitude: true,
         });
         assert_eq!(

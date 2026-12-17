@@ -363,7 +363,7 @@ fn add_compute_c_cancel(a: CoreErrorEnvelope, b: CoreErrorEnvelope) -> (res: Opt
             None => true,
         },
 {
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     let a_pos = dy_max(a.ideal_hi, z);
     let a_lo_neg = match dy_neg(a.ideal_lo) {
         Some(v) => v,

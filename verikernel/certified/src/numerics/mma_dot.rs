@@ -833,7 +833,7 @@ fn mma_dot_mixed_exact_abs(
             None => true,
         },
 {
-    let two = CoreDy::from_int(2);
+    let two = core_dy_from_int(2);
     let two_er = match dy_mul_up(two, exact_rel) {
         Some(v) => v,
         None => return None,
@@ -1379,8 +1379,8 @@ pub fn err_mma_dot_scale(prod: CoreErrorEnvelope, k_len: i64) -> (res: Option<Co
     if k_len < 0 || prod.exact_rel.m < 0 || prod.mag_rel.m < 0 {
         return None;
     }
-    let z = CoreDy::zero();
-    let k_dy = CoreDy::from_int(k_len);
+    let z = core_dy_zero();
+    let k_dy = core_dy_from_int(k_len);
     let same_sign = dy_le(z, prod.ideal_lo) || dy_le(prod.ideal_hi, z);
     let p_pos = dy_max(prod.ideal_hi, z);
     let ilo_neg = match dy_neg(prod.ideal_lo) {

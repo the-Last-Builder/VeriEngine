@@ -29,20 +29,6 @@ impl TargetArch {
     pub open spec fn spec_supports_setmaxnreg(self) -> bool {
         matches!(self, TargetArch::Sm90a | TargetArch::Sm120a)
     }
-
-    pub fn supports_wgmma(self) -> (res: bool)
-        ensures
-            res == self.spec_supports_wgmma(),
-    {
-        matches!(self, TargetArch::Sm90a)
-    }
-
-    pub fn supports_setmaxnreg(self) -> (res: bool)
-        ensures
-            res == self.spec_supports_setmaxnreg(),
-    {
-        matches!(self, TargetArch::Sm90a | TargetArch::Sm120a)
-    }
 }
 
 /// Element and accumulator data types modeled by certified operators.

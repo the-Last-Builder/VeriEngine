@@ -30,9 +30,7 @@ pub use tensor_core::{
     mma_subnormal_anchor_abs, wgmma_step_error, wgmma_subnormal_anchor_abs,
 };
 
-pub use verikernel_hardware_numerics::{
-    HwArchCaps, HwNumericProfile as HwNumericsProfile, hw_profile,
-};
+pub use verikernel_hardware_numerics::{HwArchCaps, HwNumericProfile as HwNumericsProfile};
 
 /// Certified 96-bit dyadic lower/upper enclosures for `log2(e)` (`1.4426950408889634...`).
 const LOG2_E_95_LO: i128 = 57_151_038_579_037_013_201_318_837_968;

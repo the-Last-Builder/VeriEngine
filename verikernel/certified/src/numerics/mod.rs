@@ -17,9 +17,10 @@ pub use add_op::err_add_unrounded;
 pub use certify::certify_affine_bound;
 pub use compose::compose_local_error;
 pub use dyadic::{
-    dy_abs, dy_add_down, dy_add_up, dy_cap_down, dy_cap_up, dy_cmp, dy_div_up, dy_le, dy_lt,
-    dy_max, dy_min, dy_mul_down, dy_mul_up, dy_neg, dy_range_abs_max, dy_range_abs_min,
-    dy_sub_down, dy_sub_up, CoreDy, CORE_DY_MAX_EXP, CORE_DY_MAX_MANTISSA_BITS, CORE_DY_MIN_EXP,
+    core_dy_from_int, core_dy_one, core_dy_zero, dy_abs, dy_add_down, dy_add_up, dy_cap_down,
+    dy_cap_up, dy_cmp, dy_div_up, dy_le, dy_lt, dy_max, dy_min, dy_mul_down, dy_mul_up, dy_neg,
+    dy_range_abs_max, dy_range_abs_min, dy_sub_down, dy_sub_up, CoreDy, CORE_DY_MAX_EXP,
+    CORE_DY_MAX_MANTISSA_BITS, CORE_DY_MIN_EXP,
 };
 pub use envelope::{core_env_tighten, scale_const_nonneg, shift_abs_nonneg, CoreErrorEnvelope};
 pub use minmax_op::err_minmax;
@@ -68,14 +69,25 @@ mod tests {
     }
 
     #[test]
+    fn core_dy_constructors_match_declarative_zero_one_and_integers() {
+        assert_eq!(core_dy_zero(), dy(0, 0));
+        assert_eq!(core_dy_one(), dy(1, 0));
+        assert_eq!(core_dy_one(), core_dy_from_int(1));
+        assert_eq!(core_dy_zero(), core_dy_from_int(0));
+        for value in [i64::MIN, -1, 0, 1, 65504, i64::MAX] {
+            assert_eq!(core_dy_from_int(value), dy(i128::from(value), 0));
+        }
+    }
+
+    #[test]
     fn core_dy_arithmetic_and_ordering_outward_sound() {
-        assert_eq!(dy_cmp(dy(8, -3), CoreDy::one()), 0);
-        assert_eq!(dy_cmp(dy(0, 42), CoreDy::zero()), 0);
-        assert!(dy_lt(CoreDy::from_int(-3), CoreDy::zero()));
+        assert_eq!(dy_cmp(dy(8, -3), core_dy_one()), 0);
+        assert_eq!(dy_cmp(dy(0, 42), core_dy_zero()), 0);
+        assert!(dy_lt(core_dy_from_int(-3), core_dy_zero()));
         assert!(dy_lt(dy(1, -500), dy(1, -499)));
 
         // Huge exponent gap addition preserves strict outward enclosure.
-        let one = CoreDy::one();
+        let one = core_dy_one();
         let tiny = dy(1, -1000);
         let sum_lo = dy_add_down(one, tiny).expect("add_down");
         let sum_hi = dy_add_up(one, tiny).expect("add_up");
@@ -83,7 +95,7 @@ mod tests {
         assert!(dy_lt(one, sum_hi));
 
         // Outward division 1/3: `3 * div_up >= 1` and tight within 2^-94.
-        let three = CoreDy::from_int(3);
+        let three = core_dy_from_int(3);
         let q_up = dy_div_up(one, three).expect("div_up");
         let prod_dn = dy_mul_down(q_up, three).expect("mul_down");
         assert!(dy_le(one, prod_dn));
@@ -91,9 +103,9 @@ mod tests {
         assert!(dy_lt(err, dy(1, -92)));
 
         // Non-positive divisors or negative numerators return None on `dy_div_up`.
-        assert!(dy_div_up(one, CoreDy::zero()).is_none());
-        assert!(dy_div_up(one, CoreDy::from_int(-2)).is_none());
-        assert!(dy_div_up(CoreDy::from_int(-1), three).is_none());
+        assert!(dy_div_up(one, core_dy_zero()).is_none());
+        assert!(dy_div_up(one, core_dy_from_int(-2)).is_none());
+        assert!(dy_div_up(core_dy_from_int(-1), three).is_none());
 
         // `dy_sub_down` / `dy_sub_up` outward enclosure across wide exponent gaps.
         let sub_lo = dy_sub_down(one, tiny).expect("sub_down");
@@ -106,59 +118,59 @@ mod tests {
     fn certify_affine_bound_handles_endpoints_and_interior_kink() {
         // Kink at s = (10 - 2) / 4 = 2 in [0, 10]: min(10, 4*s + 2) <= 6 + 2*s (at s=2: 10 <= 10).
         assert!(certify_affine_bound(
-            CoreDy::from_int(0),
-            CoreDy::from_int(10),
-            CoreDy::from_int(4),
-            CoreDy::from_int(2),
-            CoreDy::from_int(10),
-            CoreDy::from_int(6),
-            CoreDy::from_int(2),
+            core_dy_from_int(0),
+            core_dy_from_int(10),
+            core_dy_from_int(4),
+            core_dy_from_int(2),
+            core_dy_from_int(10),
+            core_dy_from_int(6),
+            core_dy_from_int(2),
         ));
         // Violated strictly at the interior kink s = 2 (10 > 5 + 4 = 9) even though endpoints pass!
         // At s=0: min(10, 2) = 2 <= 5. At s=10: min(10, 42) = 10 <= 25. At s=2: 10 > 9!
         assert!(!certify_affine_bound(
-            CoreDy::from_int(0),
-            CoreDy::from_int(10),
-            CoreDy::from_int(4),
-            CoreDy::from_int(2),
-            CoreDy::from_int(10),
-            CoreDy::from_int(5),
-            CoreDy::from_int(2),
+            core_dy_from_int(0),
+            core_dy_from_int(10),
+            core_dy_from_int(4),
+            core_dy_from_int(2),
+            core_dy_from_int(10),
+            core_dy_from_int(5),
+            core_dy_from_int(2),
         ));
         // Monotone branch (`e_rel <= rel_tol`): endpoints suffice.
         assert!(certify_affine_bound(
-            CoreDy::from_int(1),
-            CoreDy::from_int(100),
-            CoreDy::from_int(2),
-            CoreDy::from_int(3),
-            CoreDy::from_int(1000),
-            CoreDy::from_int(3),
-            CoreDy::from_int(2),
+            core_dy_from_int(1),
+            core_dy_from_int(100),
+            core_dy_from_int(2),
+            core_dy_from_int(3),
+            core_dy_from_int(1000),
+            core_dy_from_int(3),
+            core_dy_from_int(2),
         ));
     }
 
     #[test]
     fn core_error_envelope_combinators_preserve_tightness() {
         let base = CoreErrorEnvelope {
-            ideal_lo: CoreDy::from_int(-4),
-            ideal_hi: CoreDy::from_int(4),
-            mag_lo: CoreDy::zero(),
-            mag_hi: CoreDy::from_int(4),
+            ideal_lo: core_dy_from_int(-4),
+            ideal_hi: core_dy_from_int(4),
+            mag_lo: core_dy_zero(),
+            mag_hi: core_dy_from_int(4),
             exact_rel: dy(1, -24),
-            exact_abs: CoreDy::zero(),
+            exact_abs: core_dy_zero(),
             mag_rel: dy(1, -24),
-            mag_abs: CoreDy::zero(),
+            mag_abs: core_dy_zero(),
             max_abs_err: dy(1, -22),
         };
         let pos = CoreErrorEnvelope {
-            ideal_lo: CoreDy::from_int(1),
-            ideal_hi: CoreDy::from_int(4),
-            mag_lo: CoreDy::from_int(1),
-            mag_hi: CoreDy::from_int(4),
+            ideal_lo: core_dy_from_int(1),
+            ideal_hi: core_dy_from_int(4),
+            mag_lo: core_dy_from_int(1),
+            mag_hi: core_dy_from_int(4),
             exact_rel: dy(1, -24),
-            exact_abs: CoreDy::zero(),
+            exact_abs: core_dy_zero(),
             mag_rel: dy(1, -24),
-            mag_abs: CoreDy::zero(),
+            mag_abs: core_dy_zero(),
             max_abs_err: dy(1, -22),
         };
         let composed = compose_local_error(base, dy(1, -24), dy(1, -150)).expect("compose");
@@ -167,39 +179,39 @@ mod tests {
         let shifted = shift_abs_nonneg(base, dy(1, -20)).expect("shift");
         assert!(dy_le(dy(1, -20), shifted.exact_abs));
 
-        let scaled = scale_const_nonneg(base, CoreDy::from_int(2)).expect("scale");
-        assert_eq!(dy_cmp(scaled.ideal_hi, CoreDy::from_int(8)), 0);
+        let scaled = scale_const_nonneg(base, core_dy_from_int(2)).expect("scale");
+        assert_eq!(dy_cmp(scaled.ideal_hi, core_dy_from_int(8)), 0);
 
         let sum = err_add_unrounded(base, base).expect("add");
-        assert_eq!(dy_cmp(sum.ideal_hi, CoreDy::from_int(8)), 0);
+        assert_eq!(dy_cmp(sum.ideal_hi, core_dy_from_int(8)), 0);
         // Same-sign addition has zero cancellation overhead in `exact_abs`.
         let sum_pos = err_add_unrounded(pos, pos).expect("add pos");
-        assert_eq!(dy_cmp(sum_pos.exact_abs, CoreDy::zero()), 0);
+        assert_eq!(dy_cmp(sum_pos.exact_abs, core_dy_zero()), 0);
 
         let prod_sq = err_mul_unrounded(base, base, true).expect("mul sq");
-        assert_eq!(dy_cmp(prod_sq.ideal_lo, CoreDy::zero()), 0);
-        assert_eq!(dy_cmp(prod_sq.ideal_hi, CoreDy::from_int(16)), 0);
+        assert_eq!(dy_cmp(prod_sq.ideal_lo, core_dy_zero()), 0);
+        assert_eq!(dy_cmp(prod_sq.ideal_hi, core_dy_from_int(16)), 0);
         let prod_gen = err_mul_unrounded(base, pos, false).expect("mul gen");
-        assert_eq!(dy_cmp(prod_gen.ideal_lo, CoreDy::from_int(-16)), 0);
-        assert_eq!(dy_cmp(prod_gen.ideal_hi, CoreDy::from_int(16)), 0);
+        assert_eq!(dy_cmp(prod_gen.ideal_lo, core_dy_from_int(-16)), 0);
+        assert_eq!(dy_cmp(prod_gen.ideal_hi, core_dy_from_int(16)), 0);
 
         let mm_max = err_minmax(base, pos, true).expect("minmax max");
-        assert_eq!(dy_cmp(mm_max.ideal_lo, CoreDy::from_int(1)), 0);
+        assert_eq!(dy_cmp(mm_max.ideal_lo, core_dy_from_int(1)), 0);
         let mm_min = err_minmax(base, pos, false).expect("minmax min");
-        assert_eq!(dy_cmp(mm_min.ideal_lo, CoreDy::from_int(-4)), 0);
+        assert_eq!(dy_cmp(mm_min.ideal_lo, core_dy_from_int(-4)), 0);
         // `exact_rel > 1` clamps to `1` and folds excess into `exact_abs`.
         let large_rel = CoreErrorEnvelope {
-            exact_rel: CoreDy::from_int(2),
+            exact_rel: core_dy_from_int(2),
             ..base
         };
         let mm_clamped = err_minmax(large_rel, base, true).expect("minmax clamp");
-        assert_eq!(dy_cmp(mm_clamped.exact_rel, CoreDy::one()), 0);
-        assert!(dy_le(CoreDy::from_int(4), mm_clamped.exact_abs));
+        assert_eq!(dy_cmp(mm_clamped.exact_rel, core_dy_one()), 0);
+        assert!(dy_le(core_dy_from_int(4), mm_clamped.exact_abs));
 
         let dot_mixed = err_mma_dot_scale(base, 16).expect("dot_scale mixed");
-        assert_eq!(dy_cmp(dot_mixed.ideal_hi, CoreDy::from_int(64)), 0);
+        assert_eq!(dy_cmp(dot_mixed.ideal_hi, core_dy_from_int(64)), 0);
         let dot_same = err_mma_dot_scale(pos, 16).expect("dot_scale same");
-        assert_eq!(dy_cmp(dot_same.exact_abs, CoreDy::zero()), 0);
+        assert_eq!(dy_cmp(dot_same.exact_abs, core_dy_zero()), 0);
 
         let step_mixed = err_mma_step(dot_mixed, dy(1, -23), dy(1, -149), false).expect("mma_step");
         assert!(dy_le(dy(1, -20), step_mixed.max_abs_err));
@@ -210,15 +222,15 @@ mod tests {
         let rounded = against_rounded_spec(base, dy(1, -11), dy(1, -15)).expect("rounded_spec");
         assert!(dy_lt(base.exact_rel, rounded.exact_rel));
         // `u_cast >= 1` fails closed to `None`.
-        assert!(against_rounded_spec(base, CoreDy::one(), CoreDy::zero()).is_none());
+        assert!(against_rounded_spec(base, core_dy_one(), core_dy_zero()).is_none());
     }
 
     #[test]
     fn public_numerics_apis_fail_closed_on_negative_or_inverted_inputs() {
-        let neg = CoreDy::from_int(-1);
-        let z = CoreDy::zero();
-        let one = CoreDy::one();
-        let two = CoreDy::from_int(2);
+        let neg = core_dy_from_int(-1);
+        let z = core_dy_zero();
+        let one = core_dy_one();
+        let two = core_dy_from_int(2);
 
         // `dy_cap_down` / `dy_cap_up` reject out-of-range `max_bits`; `dy_range_abs_min` rejects inverted range.
         assert!(dy_cap_down(one, 0).is_none());
@@ -238,10 +250,10 @@ mod tests {
         assert!(!certify_affine_bound(z, one, z, z, z, one, neg));
 
         let base = CoreErrorEnvelope {
-            ideal_lo: CoreDy::from_int(-2),
-            ideal_hi: CoreDy::from_int(2),
+            ideal_lo: core_dy_from_int(-2),
+            ideal_hi: core_dy_from_int(2),
             mag_lo: z,
-            mag_hi: CoreDy::from_int(2),
+            mag_hi: core_dy_from_int(2),
             exact_rel: dy(1, -24),
             exact_abs: z,
             mag_rel: dy(1, -24),

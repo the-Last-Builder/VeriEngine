@@ -2168,7 +2168,7 @@ mod tests {
             in_b_buf: None,
             out_buf: 4,
             len_dim: 11,
-            scale: CoreDy::one(),
+            scale: verikernel_certified::numerics::core_dy_one(),
             out_cast: None,
         });
         let mut launch = launch(

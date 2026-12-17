@@ -4,7 +4,7 @@ use verikernel_spec_model::CoreDy;
 
 fn normalize(m: i128, e: i64) -> CoreDy {
     if m == 0 {
-        return CoreDy::zero();
+        return CoreDy { m: 0, e: 0 };
     }
     let shift = m.trailing_zeros();
     CoreDy {

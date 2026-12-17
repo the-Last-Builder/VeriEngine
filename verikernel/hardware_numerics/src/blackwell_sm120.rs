@@ -90,39 +90,4 @@ pub open spec fn spec_blackwell_profile(arch: TargetArch) -> HwNumericProfile {
     }
 }
 
-pub fn blackwell_profile(arch: TargetArch) -> (res: HwNumericProfile)
-    ensures
-        res == spec_blackwell_profile(arch),
-{
-    let accel = matches!(arch, TargetArch::Sm120a);
-    HwNumericProfile {
-        target_arch: arch,
-        caps: HwArchCaps {
-            supports_wgmma: false,
-            supports_setmaxnreg: accel,
-            max_smem_bytes: 101_376,
-            max_regs_per_thread: 255,
-            max_regs_per_cta: 65_536,
-            max_threads_per_cta: 1024,
-        },
-        mma_bf16_step_rel: BLACKWELL_MMA_BF16_STEP_REL,
-        mma_bf16_step_abs: BLACKWELL_MMA_BF16_STEP_ABS,
-        bf16_subnormal_exp: -126,
-        f32_add_rel: CoreDy { m: 1, e: -24 },
-        f32_mul_rel: CoreDy { m: 1, e: -24 },
-        f32_fma_rel: CoreDy { m: 1, e: -24 },
-        f32_subnormal_abs: CoreDy { m: 1, e: -149 },
-        ex2_approx_rel: BLACKWELL_EX2_APPROX_REL,
-        ex2_approx_abs: BLACKWELL_EX2_APPROX_ABS,
-        rcp_approx_rel: BLACKWELL_RCP_APPROX_REL,
-        rcp_approx_abs: BLACKWELL_RCP_APPROX_ABS,
-        bf16_cast_rel: CoreDy { m: 1, e: -8 },
-        bf16_cast_abs: CoreDy { m: 1, e: -134 },
-        f32_max_finite: BLACKWELL_F32_MAX_FINITE,
-        log2_e_f32_bits: BLACKWELL_LOG2_E_F32_BITS,
-        log2_e_lo: BLACKWELL_LOG2_E_LO,
-        log2_e_hi: BLACKWELL_LOG2_E_HI,
-    }
-}
-
 } // verus!

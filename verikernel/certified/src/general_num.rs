@@ -13,10 +13,11 @@
 #[cfg(verus_only)]
 use crate::attn_num::{combine, lemma_bfly4_reduction};
 use crate::numerics::*;
+use crate::profile::hw_profile;
 use crate::types::{
     reject, CheckDomain, CheckRejection, CoreValueRange, RejectCode, RejectVerdict, TargetArch,
 };
-use verikernel_hardware_numerics::{hw_profile, HwNumericProfile};
+use verikernel_hardware_numerics::HwNumericProfile;
 #[cfg(verus_only)]
 use verikernel_hardware_numerics::{spec_hw_f32_finite, spec_hw_f32_round_axiom, spec_hw_profile};
 use vstd::prelude::*;
@@ -297,13 +298,13 @@ fn fits(hw: HwNumericProfile, ty: NumDType, iv: FiniteInterval) -> (ok: bool)
     let cap = match ty {
         NumDType::F32 => hw.f32_max_finite,
         NumDType::BF16 => CoreDy { m: 255, e: 120 },
-        NumDType::F16 => CoreDy::from_int(65504),
-        NumDType::E4M3 => CoreDy::from_int(448),
+        NumDType::F16 => core_dy_from_int(65504),
+        NumDType::E4M3 => core_dy_from_int(448),
         NumDType::U32 => {
             if iv.lo.m < 0 {
                 return false;
             }
-            CoreDy::from_int(u32::MAX as i64)
+            core_dy_from_int(u32::MAX as i64)
         },
     };
     within(iv.lo, cap) && within(iv.hi, cap)
@@ -418,7 +419,7 @@ fn rounded(x: FiniteInterval, rel: CoreDy, abs: CoreDy) -> (r: Option<FiniteInte
 {
     broadcast use group_rat_wf, group_dy_wf;
 
-    if !dy_le(CoreDy::zero(), rel) || !dy_le(rel, CoreDy::one()) {
+    if !dy_le(core_dy_zero(), rel) || !dy_le(rel, core_dy_one()) {
         return None;
     }
     let l = error_bound(x.lo, rel, abs)?;
@@ -634,7 +635,7 @@ fn product(a: FiniteInterval, b: FiniteInterval, square: bool) -> (r: Option<Fin
     let hh = corner(a.hi, b.hi)?;
     let diag = interval_join(ll, hh);
     let out = if square && a.lo.m <= 0 && a.hi.m >= 0 {
-        let zero = FiniteInterval { lo: CoreDy::zero(), hi: CoreDy::zero() };
+        let zero = FiniteInterval { lo: core_dy_zero(), hi: core_dy_zero() };
         interval_join(diag, zero)
     } else {
         let lh = corner(a.lo, b.hi)?;
@@ -772,18 +773,18 @@ fn reciprocal(hw: HwNumericProfile, x: FiniteInterval, infinite: bool) -> (r: Op
     } else {
         return None;
     };
-    let u = dy_div_up(CoreDy::one(), d)?;
+    let u = dy_div_up(core_dy_one(), d)?;
     let upper = padded_upper(u, hw.rcp_approx_rel, hw.rcp_approx_abs)?;
     let out = if x.lo.m > 0 {
-        let mut lo = CoreDy::zero();
+        let mut lo = core_dy_zero();
         if !infinite {
             // An upward quotient is not a lower bound. Step down one unit, verify
             // the direction by cross multiplication, and pay both rounding margins.
-            let q = dy_div_up(CoreDy::one(), x.hi)?;
+            let q = dy_div_up(core_dy_one(), x.hi)?;
             if q.m > 1 {
                 let l = CoreDy { m: q.m - 1, e: q.e };
                 let p = dy_mul_up(l, x.hi)?;
-                if dy_le(p, CoreDy::one()) {
+                if dy_le(p, core_dy_one()) {
                     proof {
                         broadcast use group_dy_wf, group_rat_wf;
 
@@ -799,7 +800,7 @@ fn reciprocal(hw: HwNumericProfile, x: FiniteInterval, infinite: bool) -> (r: Op
         }
         FiniteInterval { lo, hi: upper }
     } else {
-        FiniteInterval { lo: dy_neg(upper)?, hi: CoreDy::zero() }
+        FiniteInterval { lo: dy_neg(upper)?, hi: core_dy_zero() }
     };
     if finite(hw, out) {
         Some(out)
@@ -859,7 +860,7 @@ fn positive_floor(l: CoreDy, rel: CoreDy, abs: CoreDy) -> (r: Option<CoreDy>)
     broadcast use group_rat_wf;
 
     let low = rounded(FiniteInterval { lo: l, hi: l }, rel, abs)?.lo;
-    let zero = CoreDy::zero();
+    let zero = core_dy_zero();
     if dy_le(zero, low) {
         Some(low)
     } else {
@@ -928,7 +929,7 @@ fn root(hw: HwNumericProfile, x: FiniteInterval, inverse: bool) -> (r: Option<Fi
     // A ceiling on the inverse function gives a lower bound without division.
     let lo = match root_ceiling(x, !inverse) {
         Some(inv) => positive_floor(CoreDy { m: 1, e: -inv.e }, rel, abs)?,
-        None => CoreDy::zero(),
+        None => core_dy_zero(),
     };
     Some(FiniteInterval { lo, hi })
 }
@@ -941,11 +942,11 @@ fn exp_ceiling(x: CoreDy) -> (r: Option<CoreDy>)
     ensures
         r is Some ==> spec_exp_ceiling(x, r->Some_0) && rat_le(dy_to_rat(x), rat_from_int(126)),
 {
-    if !dy_le(x, CoreDy::from_int(126)) {
+    if !dy_le(x, core_dy_from_int(126)) {
         return None;
     }
     let mut k = -126i64;
-    while k < 126 && !dy_le(x, CoreDy::from_int(k))
+    while k < 126 && !dy_le(x, core_dy_from_int(k))
         invariant
             -126 <= k <= 126,
         decreases 126 - k,
@@ -969,7 +970,7 @@ fn exp_floor(x: CoreDy) -> (r: Option<CoreDy>)
             -127 <= k <= 126,
         decreases k + 127,
     {
-        if dy_le(CoreDy::from_int(k), x) {
+        if dy_le(core_dy_from_int(k), x) {
             return Some(CoreDy { m: 1, e: k });
         }
         k -= 1;
@@ -1002,7 +1003,7 @@ fn ex2(hw: HwNumericProfile, x: FiniteInterval) -> (r: Option<FiniteInterval>)
     let hi = padded_upper(u, hw.ex2_approx_rel, hw.ex2_approx_abs)?;
     let lo = match exp_floor(x.lo) {
         Some(l) => positive_floor(l, hw.ex2_approx_rel, hw.ex2_approx_abs)?,
-        None => CoreDy::zero(),
+        None => core_dy_zero(),
     };
     Some(FiniteInterval { lo, hi })
 }
@@ -1026,9 +1027,9 @@ fn scale(x: FiniteInterval, min_exp: i32, max_exp: i32) -> (r: Option<FiniteInte
         r is Some ==> spec_scale(x, min_exp, max_exp, r->Some_0),
 {
     if min_exp < -126 || min_exp > max_exp || max_exp > 126 || !dy_le(
-        CoreDy::from_int(min_exp as i64),
+        core_dy_from_int(min_exp as i64),
         x.lo,
-    ) || !dy_le(x.hi, CoreDy::from_int(max_exp as i64)) {
+    ) || !dy_le(x.hi, core_dy_from_int(max_exp as i64)) {
         return None;
     }
     let lo = CoreDy { m: 1, e: min_exp as i64 };
@@ -1063,15 +1064,15 @@ fn sfu(hw: HwNumericProfile, x: FiniteInterval, log: bool) -> (r: Option<FiniteI
     ensures
         r is Some ==> spec_sfu(hw, x, log, r->Some_0),
 {
-    if log && !dy_lt(CoreDy::zero(), x.lo) {
+    if log && !dy_lt(core_dy_zero(), x.lo) {
         return None;
     }
     let raw = if log {
-        FiniteInterval { lo: CoreDy::from_int(-149), hi: CoreDy::from_int(128) }
+        FiniteInterval { lo: core_dy_from_int(-149), hi: core_dy_from_int(128) }
     } else {
-        FiniteInterval { lo: CoreDy::from_int(-1), hi: CoreDy::one() }
+        FiniteInterval { lo: core_dy_from_int(-1), hi: core_dy_one() }
     };
-    let rel = dy_mul_up(CoreDy::from_int(4), hw.ex2_approx_rel)?;
+    let rel = dy_mul_up(core_dy_from_int(4), hw.ex2_approx_rel)?;
     rounded(raw, rel, hw.ex2_approx_abs)
 }
 
@@ -1133,7 +1134,7 @@ fn dot_bound(
     let mb = aligned_magnitude(hw, b)?;
     let mc = dy_range_abs_max(acc.lo, acc.hi)?;
     let p = dy_mul_up(ma, mb)?;
-    let dot = dy_mul_up(CoreDy::from_int(k as i64 + 1), p)?;
+    let dot = dy_mul_up(core_dy_from_int(k as i64 + 1), p)?;
     dy_add_up(dot, mc)
 }
 
@@ -1253,12 +1254,12 @@ fn load(hw: HwNumericProfile, bufs: &Vec<Buffer>, id: u32, ty: NumDType) -> (r: 
         None if bufs[i].2 => return None,
         None => match ty {
             NumDType::E4M3 => FiniteInterval {
-                lo: CoreDy::from_int(-448),
-                hi: CoreDy::from_int(448),
+                lo: core_dy_from_int(-448),
+                hi: core_dy_from_int(448),
             },
             NumDType::F16 => FiniteInterval {
-                lo: CoreDy::from_int(-65504),
-                hi: CoreDy::from_int(65504),
+                lo: core_dy_from_int(-65504),
+                hi: core_dy_from_int(65504),
             },
             _ => return None,
         },
@@ -1515,7 +1516,7 @@ fn finite_eval(hw: HwNumericProfile, regs: &Vec<Slot>, ins: NumInst) -> (r: Opti
         NumInst::LoadGlobal { .. } => return None,
         NumInst::CvtSat01 { dst, src } => {
             read(regs, src)?;
-            (dst, FiniteInterval { lo: CoreDy::zero(), hi: CoreDy::one() })
+            (dst, FiniteInterval { lo: core_dy_zero(), hi: core_dy_one() })
         },
         NumInst::CvtToBf16 { dst, src } => {
             let out = rounded(read(regs, src)?, hw.bf16_cast_rel, hw.bf16_cast_abs)?;
@@ -1526,15 +1527,15 @@ fn finite_eval(hw: HwNumericProfile, regs: &Vec<Slot>, ins: NumInst) -> (r: Opti
         },
         NumInst::CvtToE4m3Sat { dst, src } => {
             read(regs, src)?;
-            (dst, FiniteInterval { lo: CoreDy::from_int(-448), hi: CoreDy::from_int(448) })
+            (dst, FiniteInterval { lo: core_dy_from_int(-448), hi: core_dy_from_int(448) })
         },
         NumInst::CvtU32ToF32 { dst, lo, hi } => {
             if lo > hi {
                 return None;
             }
             let raw = FiniteInterval {
-                lo: CoreDy::from_int(lo as i64),
-                hi: CoreDy::from_int(hi as i64),
+                lo: core_dy_from_int(lo as i64),
+                hi: core_dy_from_int(hi as i64),
             };
             (dst, rounded(raw, hw.f32_add_rel, hw.f32_subnormal_abs)?)
         },
@@ -1717,8 +1718,8 @@ fn eval(hw: HwNumericProfile, regs: &Vec<Slot>, ins: NumInst) -> (r: Option<
             (
                 dst,
                 ExtendedInterval {
-                    lo: CoreDy::zero(),
-                    hi: CoreDy::zero(),
+                    lo: core_dy_zero(),
+                    hi: core_dy_zero(),
                     allow_neg_inf: true,
                     allow_pos_inf: false,
                 },
@@ -1756,8 +1757,8 @@ fn eval(hw: HwNumericProfile, regs: &Vec<Slot>, ins: NumInst) -> (r: Option<
             );
         },
         NumInst::Ex2 { dst, src, .. } => {
-            if !dy_le(read(regs, src)?.hi, CoreDy::from_int(126)) {
-                return Some((dst, unbounded(hw, CoreDy::zero())));
+            if !dy_le(read(regs, src)?.hi, core_dy_from_int(126)) {
+                return Some((dst, unbounded(hw, core_dy_zero())));
             }
         },
         NumInst::Mul { dst, a, b }
@@ -1773,7 +1774,7 @@ fn eval(hw: HwNumericProfile, regs: &Vec<Slot>, ins: NumInst) -> (r: Option<
                     } else {
                         x.lo
                     },
-                    _ => CoreDy::zero(),
+                    _ => core_dy_zero(),
                 };
                 if lo.m < 0 {
                     return None;
@@ -2357,14 +2358,14 @@ fn mass_floor(hw: HwNumericProfile, regs: &Vec<Slot>, w: SoftmaxTile, sum: u32) 
     broadcast use group_rat_wf;
 
     let prev = read(regs, sum)?;
-    let z = positive_floor(CoreDy::one(), hw.ex2_approx_rel, hw.ex2_approx_abs)?;
+    let z = positive_floor(core_dy_one(), hw.ex2_approx_rel, hw.ex2_approx_abs)?;
     if prev.lo.m < 0 || z.m <= 0 {
         return None;
     }
     if dy_le(read(regs, w.previous)?.hi, read(regs, w.scores[0])?.lo) {
         return Some(z);
     }
-    let zero = CoreDy::zero();
+    let zero = core_dy_zero();
     let carry = fma(
         hw,
         prev,
@@ -2417,7 +2418,7 @@ fn refine(
     match code[pc] {
         NumInst::Sub { a, b, .. } => {
             if dominated(code, pc, a, b, 20) {
-                return ExtendedInterval { hi: CoreDy::zero(), ..raw };
+                return ExtendedInterval { hi: core_dy_zero(), ..raw };
             }
         },
         NumInst::Fma { dst, a, .. } if dst == a => {
@@ -3120,9 +3121,9 @@ fn iterations(bufs: &Vec<Buffer>, bound: Option<LoopBound>) -> (r: Option<u32>)
     let x = bufs[i].1?;
     let end = b.max_iters.checked_mul(b.stride)?;
     if bufs[i].2 || b.stride == 0 || b.max_iters == 0 || b.max_iters > 512 || !dy_le(
-        CoreDy::one(),
+        core_dy_one(),
         x.lo,
-    ) || !dy_le(x.lo, x.hi) || !dy_le(x.hi, CoreDy::from_int(end as i64)) {
+    ) || !dy_le(x.lo, x.hi) || !dy_le(x.hi, core_dy_from_int(end as i64)) {
         return None;
     }
     Some(b.max_iters)
@@ -3468,8 +3469,8 @@ mod tests {
         ExtendedInterval {
             allow_pos_inf: false,
             allow_neg_inf: false,
-            lo: CoreDy::from_int(lo),
-            hi: CoreDy::from_int(hi),
+            lo: core_dy_from_int(lo),
+            hi: core_dy_from_int(hi),
         }
     }
 
@@ -3500,7 +3501,7 @@ mod tests {
     fn constant(dst: u32, val: i64) -> NumInst {
         ConstF32 {
             dst,
-            val: CoreDy::from_int(val),
+            val: core_dy_from_int(val),
         }
     }
 
@@ -3619,7 +3620,7 @@ mod tests {
         assert_eq!(
             run(EdgeGuard::RegGe {
                 reg: 0,
-                bound: CoreDy::from_int(-4)
+                bound: core_dy_from_int(-4)
             }),
             Ok(())
         );
@@ -3914,7 +3915,7 @@ mod tests {
             allow_pos_inf: false,
             allow_neg_inf: false,
             lo: CoreDy { m: 1, e: -21 },
-            hi: CoreDy::from_int(17),
+            hi: core_dy_from_int(17),
         };
         assert_eq!(
             check(
@@ -4052,7 +4053,7 @@ mod tests {
         if annotation {
             insts.push(AssumeLowerBound {
                 reg: 0,
-                lo: CoreDy::one(),
+                lo: core_dy_one(),
             });
         }
         insts.push(Div {
@@ -4077,7 +4078,7 @@ mod tests {
             guarded_division(
                 EdgeGuard::RegGe {
                     reg: 0,
-                    bound: CoreDy::one()
+                    bound: core_dy_one()
                 },
                 iv(1, 8),
                 true
@@ -4088,7 +4089,7 @@ mod tests {
             guarded_division(
                 EdgeGuard::RegLe {
                     reg: 0,
-                    bound: CoreDy::from_int(-1)
+                    bound: core_dy_from_int(-1)
                 },
                 iv(-8, -1),
                 false
@@ -4103,11 +4104,11 @@ mod tests {
             EdgeGuard::None,
             EdgeGuard::RegGe {
                 reg: 1,
-                bound: CoreDy::one(),
+                bound: core_dy_one(),
             },
             EdgeGuard::RegGe {
                 reg: 0,
-                bound: CoreDy::zero(),
+                bound: core_dy_zero(),
             },
         ] {
             assert!(guarded_division(g, iv(1, 8), false).is_err());
@@ -4118,7 +4119,7 @@ mod tests {
                 input(),
                 AssumeLowerBound {
                     reg: 0,
-                    lo: CoreDy::one()
+                    lo: core_dy_one()
                 }
             ],
             -1,

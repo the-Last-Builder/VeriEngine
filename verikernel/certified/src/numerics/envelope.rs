@@ -46,7 +46,7 @@ fn tighten_nonneg_cap_up(x: CoreDy) -> (res: Option<CoreDy>)
             None => true,
         },
 {
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     let x0 = dy_max(x, z);
     let r = match dy_cap_up(x0, CORE_DY_MAX_MANTISSA_BITS) {
         Some(v) => v,
@@ -133,7 +133,7 @@ fn tighten_max_cap(e_max: CoreDy, from_ex: CoreDy, from_mag: CoreDy) -> (res: Op
             None => true,
         },
 {
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     let me_z = dy_max(e_max, z);
     let me0 = dy_min(me_z, from_ex);
     let max_e0 = dy_min(me0, from_mag);
@@ -319,7 +319,7 @@ pub fn core_env_tighten(e: CoreErrorEnvelope) -> (res: Option<CoreErrorEnvelope>
             None => true,
         },
 {
-    let z = CoreDy::zero();
+    let z = core_dy_zero();
     proof {
         lemma_rat_order_props(dy_to_rat(e.ideal_lo), dy_to_rat(e.ideal_hi));
     }

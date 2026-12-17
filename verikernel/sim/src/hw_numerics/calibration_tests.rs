@@ -10,6 +10,7 @@ mod tests {
     use serde::Deserialize;
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
+    use verikernel_certified::hw_profile;
     use verikernel_spec_model::{CoreDy, TargetArch};
 
     #[derive(Deserialize)]
