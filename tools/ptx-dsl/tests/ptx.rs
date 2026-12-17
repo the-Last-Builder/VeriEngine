@@ -258,6 +258,95 @@ fn replacing_guard_body_keeps_wait_and_guard_labels_distinct() {
     assert_sequence(kb, &["L_1:", "@!%p1 bra L_1;", "L_1_0_0:", "ret;"]);
 }
 
+#[test]
+fn global_index_1d_vector_copy_matches_primitive_ptx_on_both_targets() {
+    for (mut kb, target) in [
+        (KernelBuilder::new_sm90a("vector_copy"), "sm_90a"),
+        (KernelBuilder::new("vector_copy"), "sm_120a"),
+    ] {
+        let src = kb.param_ptr("src");
+        let dst = kb.param_ptr("dst");
+        let mut manual = kb.clone();
+        let cta = manual.ctaid_x();
+        let tid = manual.tid_x();
+        let expected = manual.mad_lo_u32_imm(cta, 33, tid);
+        let i = kb.global_index_1d(33);
+        assert_eq!(i, expected);
+        for (builder, i) in [(&mut kb, i), (&mut manual, expected)] {
+            let read = builder.global_addr_1d(src, i, 4);
+            let value = builder.ld_global_f32(read);
+            let write = builder.global_addr_1d(dst, i, 4);
+            builder.st_global_f32(write, value);
+        }
+        let ptx = format!(
+            concat!(
+                ".version 8.7\n.target {}\n.address_size 64\n",
+                ".visible .entry vector_copy(.param .u64 src, .param .u64 dst)\n{{\n",
+                "    .reg .b32 %r<3>;\n    .reg .b64 %rd<6>;\n    .reg .f32 %f<1>;\n",
+                "    ld.param.u64 %rd0, [src];\n    ld.param.u64 %rd1, [dst];\n",
+                "    mov.u32 %r0, %ctaid.x;\n    mov.u32 %r1, %tid.x;\n",
+                "    mad.lo.u32 %r2, %r0, 33, %r1;\n",
+                "    mul.wide.u32 %rd2, %r2, 4;\n    add.u64 %rd3, %rd0, %rd2;\n",
+                "    ld.global.f32 %f0, [%rd3];\n",
+                "    mul.wide.u32 %rd4, %r2, 4;\n    add.u64 %rd5, %rd1, %rd4;\n",
+                "    st.global.f32 [%rd5], %f0;\n    ret;\n}}\n"
+            ),
+            target
+        );
+        let addresses = r#"{"global_addr_1d":[[5,0,2,4,2,3],[8,1,2,4,4,5]]}"#;
+        let hints =
+            r#"{"global_addr_1d":[[5,0,2,4,2,3],[8,1,2,4,4,5]],"global_index_1d":[[2,0,1,33,2]]}"#;
+        assert_eq!(kb.clone().finish(), (ptx.clone(), 0));
+        assert_eq!(
+            manual.finish_with_hints(),
+            (ptx.clone(), 0, Some(addresses.to_string()))
+        );
+        assert_eq!(kb.finish_with_hints(), (ptx, 0, Some(hints.to_string())));
+    }
+}
+
+#[test]
+fn global_index_1d_preserves_extreme_strides_and_nested_body_ranges() {
+    for (step, block_x) in [(0, u32::MAX), (u32::MAX, 0)] {
+        let mut kb = KernelBuilder::new("indices");
+        let iv = kb.const_u32(0);
+        let bound = kb.const_u32(8);
+        let cond = kb.setp_lt_u32(iv, bound);
+        kb.while_lt_u32_step(iv, bound, step, |kb, _| {
+            kb.if_then(cond, |kb| {
+                kb.global_index_1d(block_x);
+                assert_no_hints(kb.clone());
+            });
+        });
+        kb.global_index_1d(32);
+        let (ptx, bytes, hints) = kb.clone().finish_with_hints();
+        assert_eq!(kb.clone().finish(), (ptx.clone(), bytes));
+        assert!(ptx.contains(&format!("mad.lo.u32 %r4, %r2, {block_x}, %r3;")));
+        assert!(ptx.contains("L_2:\n    mov.u32 %r5, %ctaid.x;"));
+        assert_eq!(
+            hints,
+            Some(format!(
+                r#"{{"global_index_1d":[[7,2,3,{block_x},4],[14,5,6,32,7]],"if_then":[[6,11,0,7,10]],"while_lt_u32_step":[[3,14,0,1,{step},1,6,11]]}}"#
+            ))
+        );
+        kb.param_ptr("indices");
+        assert_no_hints(kb);
+    }
+}
+
+#[test]
+fn global_index_1d_shares_the_address_record_budget() {
+    let mut kb = KernelBuilder::new("many_indices");
+    let base = kb.param_ptr("base");
+    let i = kb.global_index_1d(33);
+    for _ in 1..16_384 {
+        kb.global_addr_1d(base, i, 4);
+    }
+    assert!(kb.clone().finish_with_hints().2.is_some());
+    kb.global_index_1d(33);
+    assert_no_hints(kb);
+}
+
 fn indexed_copy(stride: u32, expand_manually: bool) -> KernelBuilder {
     let mut kb = KernelBuilder::new("indexed_copy");
     let src = kb.param_ptr("src");

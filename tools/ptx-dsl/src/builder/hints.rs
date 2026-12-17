@@ -17,6 +17,12 @@ pub(super) struct Record {
 
 #[derive(Clone, Debug)]
 pub(super) enum Expansion {
+    GlobalIndex1d {
+        cta: Reg32,
+        tid: Reg32,
+        block_x: u32,
+        index: Reg32,
+    },
     GlobalAddr1d {
         base: Reg64,
         idx: Reg32,
@@ -116,6 +122,7 @@ impl KernelBuilder {
 impl Record {
     fn key(&self) -> &'static str {
         match self.expansion {
+            Expansion::GlobalIndex1d { .. } => "global_index_1d",
             Expansion::GlobalAddr1d { .. } => "global_addr_1d",
             Expansion::IfThen { .. } => "if_then",
             Expansion::IfElse { .. } => "if_else",
@@ -127,6 +134,14 @@ impl Record {
         let start = self.rows.start;
         let end = self.rows.end;
         match &self.expansion {
+            Expansion::GlobalIndex1d {
+                cta,
+                tid,
+                block_x,
+                index,
+            } => {
+                write!(out, "[{start},{},{},{block_x},{}]", cta.0, tid.0, index.0)
+            }
             Expansion::GlobalAddr1d {
                 base,
                 idx,

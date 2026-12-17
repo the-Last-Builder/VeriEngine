@@ -134,6 +134,9 @@ impl KernelBuilder {
     pub fn byte_offset_2d(&mut self, row: Reg32, row_bytes: u32, col: Reg32, elem_bytes: u32) -> Reg64;
     /// Computes `base + row * row_bytes + col * elem_bytes` with wrapping `u64` additions.
     pub fn global_addr_2d(&mut self, base: Reg64, row: Reg32, row_bytes: u32, col: Reg32, elem_bytes: u32) -> Reg64;
+    /// Computes the low 32 bits of `%ctaid.x * block_x + %tid.x` (`mad.lo.u32`).
+    /// `block_x` is an explicit stride in elements, not inferred from the launch.
+    pub fn global_index_1d(&mut self, block_x: u32) -> Reg32;
     /// Computes `base + idx * elem_bytes` with wrapping `u64` addition.
     pub fn global_addr_1d(&mut self, base: Reg64, idx: Reg32, elem_bytes: u32) -> Reg64;
     /// Loads one `f32` value from global memory (`ld.global.f32`).
@@ -420,7 +423,7 @@ impl KernelBuilder {
     /// Emits a canonical `while (iv < bound)` unsigned loop with `iv += step` back-edge.
     pub fn while_lt_u32_step(&mut self, iv: Reg32, bound: Reg32, step: u32, body: impl FnOnce(&mut Self, Reg32));
     /// Returns the same PTX and static shared byte count as `finish`, plus optional untrusted
-    /// JSON candidates for address, guard and loop expansions. No annotations are needed.
+    /// JSON candidates for index, address, guard and loop expansions. No annotations are needed.
     /// Missing, ambiguous or over-budget metadata yields `None` without changing PTX.
     pub fn finish_with_hints(self) -> (String, u32, Option<String>);
     /// Finishes construction and emits deterministic canonical `.version 8.7` PTX for the configured target.

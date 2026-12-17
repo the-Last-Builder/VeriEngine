@@ -1,14 +1,14 @@
 # Authoring PTX with `verikernel-dsl`
 
-Prefer the [typed Rust builder](PUBLIC_API.rs) for new kernels. It has no dependencies and can retain address, guard and loop structure as it emits PTX. Call `finish_with_hints()` to get PTX, the static shared byte count and optional JSON. Authors need not write proofs, supply hints or maintain another file. `finish()` returns just the same PTX and byte count.
+Prefer the [typed Rust builder](PUBLIC_API.rs) for new kernels. It has no dependencies and can retain index, address, guard and loop structure as it emits PTX. Call `finish_with_hints()` to get PTX, the static shared byte count and optional JSON. Authors need not write proofs, supply hints or maintain another file. `finish()` returns just the same PTX and byte count.
 
 ```rust
 use verikernel_dsl::KernelBuilder;
 
-let mut kb = KernelBuilder::new("indexed_copy"); // sm_120a
+let mut kb = KernelBuilder::new("vector_copy"); // sm_120a; use new_sm90a for Hopper
 let src = kb.param_ptr("src");
 let dst = kb.param_ptr("dst");
-let i = kb.const_u32(0);
+let i = kb.global_index_1d(33);
 let read = kb.global_addr_1d(src, i, 4);
 let value = kb.ld_global_f32(read);
 let write = kb.global_addr_1d(dst, i, 4);
@@ -16,7 +16,15 @@ kb.st_global_f32(write, value);
 let (ptx, shared_bytes, hints) = kb.finish_with_hints();
 ```
 
-The two `ld.param` rows and the constant precede the first address. This yields `{"global_addr_1d":[[3,0,0,4,2,3],[6,1,0,4,4,5]]}`. Spelling the same PTX with separate multiply and add calls does not produce these records.
+For example, two 1D CTAs of 33 threads copy 66 F32 elements between disjoint buffers. This example has no tail guard. `global_index_1d(33)` uses a CTA stride of 33 **elements**, not bytes. It neither infers nor sets the launch dimensions. A stride of 32 on that launch would give index 32 to both CTA 0 thread 32 and CTA 1 thread 0. Even with matching widths, `mad.lo.u32` wraps modulo 2³² before the address calculation widens the index. Check the launch, bounds and absence of wrap independently.
+
+After the two `ld.param` rows, the index starts at row 2. The source and destination address calculations start at rows 5 and 8, each with a 4-byte stride. `finish_with_hints()` returns this optional JSON:
+
+```json
+{"global_addr_1d":[[5,0,2,4,2,3],[8,1,2,4,4,5]],"global_index_1d":[[2,0,1,33,2]]}
+```
+
+Calling `ctaid_x`, `tid_x` and `mad_lo_u32_imm` directly gives the same PTX but only the two address records. Likewise, separate multiply and add calls produce no address record.
 
 ## Control-flow labels
 
@@ -30,6 +38,7 @@ The JSON groups numeric records by builder method, in static row order within ea
 
 | Key | Record |
 | --- | --- |
+| `global_index_1d` | `[start,cta_r,tid_r,block_x,index_r]` for reads of `%ctaid.x` and `%tid.x`, then `mad.lo.u32` |
 | `global_addr_1d` | `[start,base_rd,index_r,stride,tmp_rd,addr_rd]` for the two rows starting at `start`: `mul.wide.u32` (`cvt.u64.u32` for stride 1), then `add.u64` |
 | `if_then` | `[start,end,cond_p,body_start,body_end]` |
 | `if_else` | `[start,end,cond_p,then_start,then_end,else_start,else_end]` |
@@ -41,4 +50,4 @@ No records, an unfinished closure, ambiguous rows, duplicate or non-simple symbo
 
 [VeriKernel's `bind_ptx`](../../verikernel/docs/architecture.md#local-indexed-f32-access-search) requires an exact match with the complete canonical encoding of an independently supplied program and launch. Do not assume the builder emits those bytes. On a match, reuse `BoundPtx::find_access` for both queries. It takes optional typed six-word candidates, not JSON, and checks the adjacent load or store too. Both triples still match if `const_u32(0)` becomes `const_u32(1)` and the program is re-encoded accordingly. The latter can return after writing outside the singleton output; a match is not a safety proof.
 
-PTX and JSON are untrusted. The JSON is not a proof protocol or an input to `inspect`; the indexed instructions above are outside its [current subset](../../verikernel/docs/development.md#inspect-command). Keep the mathematical specification and launch binding independent of the builder.
+PTX and JSON are untrusted. No core crate consumes these candidates. The JSON is not a proof protocol or an input to `inspect`; the indexed instructions above are outside its [current subset](../../verikernel/docs/development.md#inspect-command). Keep the mathematical specification and launch binding independent of the builder.

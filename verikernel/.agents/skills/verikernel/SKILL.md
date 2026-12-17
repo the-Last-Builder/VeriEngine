@@ -25,7 +25,9 @@ Inspection is not verification or approval. It proves no obligation, issues no a
 
 ## Author PTX with `tools/ptx-dsl`
 
-Prefer the [zero-dependency Rust builder](../../../../tools/ptx-dsl/README.md) and `finish_with_hints()` for new kernels. This returns the same PTX and static shared byte count as `finish()` plus optional untrusted JSON captured during address, guard and loop expansion. Do not write proofs or hints by hand. `inspect` does not read the JSON. Any consumer must rematch the provisional rows against final PTX and check all obligations independently.
+Prefer the [zero-dependency Rust builder](../../../../tools/ptx-dsl/README.md) and `finish_with_hints()` for new kernels. This returns the same PTX and static shared byte count as `finish()` plus optional untrusted JSON captured during index, address, guard and loop expansion. Do not write proofs or hints by hand. `inspect` does not read the JSON. Any consumer must rematch the provisional rows against final PTX and check all obligations independently.
+
+In the DSL's `vector_copy` example, `global_index_1d(33)` computes the low 32 bits of `%ctaid.x * 33 + %tid.x`. Check the explicit stride against the launch and rule out wrap and duplicate indices independently. `global_addr_1d` widens only the resulting index. Neither the example's multi-thread launch nor its indexed PTX is supported by `inspect`.
 
 Use `if_then` when the else arm has no instructions. An explicit empty `if_else` still emits two labels and a branch over the else arm. Avoid `L_` symbols and compare complete bytes, not just the [control-flow labels](../../../../tools/ptx-dsl/README.md#control-flow-labels).
 

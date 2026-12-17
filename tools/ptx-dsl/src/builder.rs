@@ -929,6 +929,25 @@ impl KernelBuilder {
         self.add_u64(base, off)
     }
 
+    /// Computes the low 32 bits of `%ctaid.x * block_x + %tid.x` (`mad.lo.u32`).
+    /// `block_x` is an explicit stride in elements, not inferred from the launch.
+    pub fn global_index_1d(&mut self, block_x: u32) -> Reg32 {
+        let start = self.body.len();
+        let cta = self.ctaid_x();
+        let tid = self.tid_x();
+        let index = self.mad_lo_u32_imm(cta, block_x, tid);
+        self.record(
+            start,
+            Expansion::GlobalIndex1d {
+                cta,
+                tid,
+                block_x,
+                index,
+            },
+        );
+        index
+    }
+
     /// Computes `base + idx * elem_bytes` with wrapping `u64` addition.
     pub fn global_addr_1d(&mut self, base: Reg64, idx: Reg32, elem_bytes: u32) -> Reg64 {
         let start = self.body.len();
@@ -2188,7 +2207,7 @@ impl KernelBuilder {
     }
 
     /// Returns the same PTX and static shared byte count as `finish`, plus optional untrusted
-    /// JSON candidates for address, guard and loop expansions. No annotations are needed.
+    /// JSON candidates for index, address, guard and loop expansions. No annotations are needed.
     /// Missing, ambiguous or over-budget metadata yields `None` without changing PTX.
     ///
     /// Static body rows count labels and branches. They are not execution steps or verified
