@@ -1,0 +1,259 @@
+//! Return obligations for isolated threads. Relating these runs to schedules is
+//! a separate obligation; this relation neither selects nor validates a launch.
+use super::*;
+use crate::geometry::*;
+use crate::global_effects::*;
+use crate::ideal::grid::*;
+use crate::interference::*;
+
+verus! {
+
+/// `isolated_returns` enforces common parameter maps. Permissions are local,
+/// but coverage counts every occurrence across threads. Both output checks use
+/// the same completed bytes and the same physical prefixes from the program.
+pub open spec fn grid_return(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    ns: Seq<nat>,
+    after: Map<int, int>,
+) -> bool {
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    let traces = isolated_traces(lines, contexts, init, ns);
+    &&& contexts.len() > 0
+    &&& isolated_returns(lines, contexts, init, ns)
+    &&& conflict_free(traces)
+    &&& forall|t: int|
+        0 <= t < contexts.len() ==> f32_accesses_allowed(
+            s,
+            inp,
+            #[trigger] contexts[t],
+            spec_collect_trace_events(lines, contexts[t], init, ns[t]),
+        )
+    &&& f32_store_coverage(s, inp, contexts[0], grid_events(traces))
+    &&& grid_completion(mem, after, traces)
+    &&& grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after)
+    &&& run_obligations(
+        s,
+        inp,
+        &grid_f32_observation(s, inp, contexts[0], after, traces, Storage::F32),
+    )
+}
+
+/// Given conflict-free returns, permissions and coverage, derive completion
+/// and effects. Only the ideal and numeric comparisons remain for that image.
+pub proof fn lemma_grid_return_intro(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    ns: Seq<nat>,
+)
+    requires
+        contexts.len() > 0,
+        f32_binding(s, inp, l.params@, contexts[0], mem),
+        ({
+            let lines = kernel_lines(p);
+            let init = spec_initial_state_for_program(p, mem);
+            let traces = isolated_traces(lines, contexts, init, ns);
+            &&& isolated_returns(lines, contexts, init, ns)
+            &&& conflict_free(traces)
+            &&& forall|t: int|
+                0 <= t < contexts.len() ==> f32_accesses_allowed(
+                    s,
+                    inp,
+                    #[trigger] contexts[t],
+                    spec_collect_trace_events(lines, contexts[t], init, ns[t]),
+                )
+            &&& f32_store_coverage(s, inp, contexts[0], grid_events(traces))
+            &&& forall|after: Map<int, int>| #[trigger]
+                grid_completion(mem, after, traces) ==> {
+                    &&& grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after)
+                    &&& outputs_numeric_satisfied(
+                        s,
+                        inp,
+                        &grid_f32_observation(s, inp, contexts[0], after, traces, Storage::F32),
+                    )
+                }
+        }),
+    ensures
+        exists|after: Map<int, int>| grid_return(s, p, inp, contexts, mem, ns, after),
+{
+    hide(grid_ideal_outputs_match);
+    hide(grid_completion);
+    hide(outputs_numeric_satisfied);
+    hide(effects_satisfied);
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    let traces = isolated_traces(lines, contexts, init, ns);
+    lemma_initial_state_well_formed(p, mem);
+    lemma_isolated_f32_effects(s, inp, l.params@, lines, contexts, init, ns, Storage::F32);
+    let after = choose|after: Map<int, int>| grid_completion(mem, after, traces);
+    // The binding includes input validity, so F32 meets every legal accumulator minimum.
+    assert(s.numerics.min_acc_dtype.is_acc_float());
+    match s.numerics.min_acc_dtype {
+        Storage::F32 | Storage::F16 | Storage::Bf16 => {},
+        _ => {},
+    }
+    assert(grid_return(s, p, inp, contexts, mem, ns, after));
+}
+
+/// No binding hypothesis: even for an arbitrary context, the only possible
+/// completion of a singleton return is the thread's actual final byte map.
+pub proof fn lemma_singleton_grid_return(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    n: nat,
+    after: Map<int, int>,
+)
+    ensures
+        grid_return(s, p, inp, seq![ctx], mem, seq![n], after) <==> {
+            let init = spec_initial_state_for_program(p, mem);
+            &&& kernel_return(s, p, inp, ctx, mem, n)
+            &&& after == spec_trace_state_after(kernel_lines(p), ctx, init, n).mem
+        },
+{
+    hide(spec_trace_ends);
+    hide(ideal_outputs_match);
+    hide(grid_ideal_outputs_match);
+    hide(run_obligations);
+    hide(f32_accesses_allowed);
+    hide(f32_store_coverage);
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    let end = spec_trace_state_after(lines, ctx, init, n);
+    let traces = isolated_traces(lines, seq![ctx], init, seq![n]);
+    if spec_trace_ends(lines, ctx, init, n, StepOutcome::Terminated(end)) {
+        lemma_singleton_completion(s, inp, lines, ctx, init, n, Storage::F32);
+        lemma_singleton_ideal(s, inp, lines, ctx, init, n);
+        if grid_completion(mem, after, traces) {
+            lemma_grid_completion_unique(mem, after, end.mem, traces);
+        }
+    }
+}
+
+/// A singleton's length vector has exactly one entry. Neither the vector
+/// nor the existential completion introduces any additional execution.
+pub proof fn lemma_singleton_grid_execution(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+)
+    ensures
+        kernel_execution(s, p, inp, ctx, mem) <==> exists|ns: Seq<nat>, after: Map<int, int>|
+            grid_return(s, p, inp, seq![ctx], mem, ns, after),
+{
+    hide(kernel_return);
+    if kernel_execution(s, p, inp, ctx, mem) {
+        let n = choose|n: nat| kernel_return(s, p, inp, ctx, mem, n);
+        let after = spec_trace_state_after(
+            kernel_lines(p),
+            ctx,
+            spec_initial_state_for_program(p, mem),
+            n,
+        ).mem;
+        lemma_singleton_grid_return(s, p, inp, ctx, mem, n, after);
+    } else if exists|ns: Seq<nat>, after: Map<int, int>|
+        grid_return(s, p, inp, seq![ctx], mem, ns, after) {
+        let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
+            grid_return(s, p, inp, seq![ctx], mem, ns, after);
+        assert(ns =~= seq![ns[0]]);
+        lemma_singleton_grid_return(s, p, inp, ctx, mem, ns[0], after);
+    }
+}
+
+/// A joint stream supplies the lone thread's stream. Conversely, lift any
+/// original stream by ignoring the thread index, preserving the entire context.
+pub proof fn lemma_unit_grid_execution(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
+    requires
+        grid_geometry(l),
+        grid_threads(l) == 1,
+    ensures
+        (forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
+            kernel_binding(s, l, &inp, ctx, mem) ==> kernel_execution(s, p, &inp, ctx, mem)) <==> (
+        forall|
+            inp: InputState,
+            base: ThreadContext,
+            mem: Map<int, int>,
+            choices: spec_fn(nat, nat) -> int,
+        | #[trigger]
+            f32_binding(s, &inp, l.params@, base, mem) ==> {
+                let ctx = #[trigger] grid_context(l, base, 0, choices);
+                exists|ns: Seq<nat>, after: Map<int, int>|
+                    grid_return(s, p, &inp, seq![ctx], mem, ns, after)
+            }),
+{
+    hide(kernel_execution);
+    hide(grid_return);
+    hide(f32_binding);
+    if forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
+        kernel_binding(s, l, &inp, ctx, mem) ==> kernel_execution(s, p, &inp, ctx, mem) {
+        assert forall|
+            inp: InputState,
+            base: ThreadContext,
+            mem: Map<int, int>,
+            choices: spec_fn(nat, nat) -> int,
+        | #[trigger]
+            f32_binding(s, &inp, l.params@, base, mem) implies {
+            let ctx = #[trigger] grid_context(l, base, 0, choices);
+            exists|ns: Seq<nat>, after: Map<int, int>|
+                grid_return(s, p, &inp, seq![ctx], mem, ns, after)
+        } by {
+            lemma_unit_grid_binding(s, l, &inp, base, mem, choices);
+            lemma_singleton_grid_execution(s, p, &inp, grid_context(l, base, 0, choices), mem);
+        }
+    } else {
+        let (inp, ctx, mem) = choose|inp: InputState, ctx: ThreadContext, mem: Map<int, int>|
+         #[trigger]
+            kernel_binding(s, l, &inp, ctx, mem) && !kernel_execution(s, p, &inp, ctx, mem);
+        let choices = |_: nat, i: nat| (ctx.scalar_choices)(i);
+        lemma_unit_grid_binding(s, l, &inp, ctx, mem, choices);
+        assert(grid_context(l, ctx, 0, choices) == ctx);
+        lemma_singleton_grid_execution(s, p, &inp, ctx, mem);
+    }
+}
+
+/// Realizability uses only the shared maps and initial bytes. A fixed stream
+/// suffices here because this clause places no conditions on execution.
+pub proof fn lemma_unit_grid_realization(s: &OpSpec, l: &CoreLaunch)
+    requires
+        grid_geometry(l),
+        grid_threads(l) == 1,
+    ensures
+        (forall|inp: InputState|
+            input_valid(s, &inp) ==> exists|ctx: ThreadContext, mem: Map<int, int>|
+                kernel_binding(s, l, &inp, ctx, mem)) <==> (forall|inp: InputState|
+            input_valid(s, &inp) ==> exists|base: ThreadContext, mem: Map<int, int>|
+                f32_binding(s, &inp, l.params@, base, mem)),
+{
+    hide(input_valid);
+    hide(f32_binding);
+    assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies {
+        (exists|ctx: ThreadContext, mem: Map<int, int>| kernel_binding(s, l, &inp, ctx, mem)) <==> (
+        exists|base: ThreadContext, mem: Map<int, int>| f32_binding(s, &inp, l.params@, base, mem))
+    } by {
+        if exists|base: ThreadContext, mem: Map<int, int>|
+            f32_binding(s, &inp, l.params@, base, mem) {
+            let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
+                f32_binding(s, &inp, l.params@, base, mem);
+            lemma_unit_grid_binding(s, l, &inp, base, mem, |_: nat, _: nat| 0int);
+        } else if exists|ctx: ThreadContext, mem: Map<int, int>|
+            kernel_binding(s, l, &inp, ctx, mem) {
+            let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
+                kernel_binding(s, l, &inp, ctx, mem);
+            assert(f32_binding(s, &inp, l.params@, ctx, mem));
+        }
+    }
+}
+
+} // verus!

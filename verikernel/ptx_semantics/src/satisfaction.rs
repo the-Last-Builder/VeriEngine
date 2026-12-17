@@ -26,6 +26,8 @@ use verikernel_spec_model::{CoreDy, CoreLaunch, CoreParamKind, DimExpr};
 use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
 
+pub mod grid;
+
 verus! {
 
 /// Reserve the generated `L_` label namespace and the PTX discard operand `_`.
