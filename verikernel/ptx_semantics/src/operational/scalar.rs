@@ -2,6 +2,8 @@
 //! change the target, operands, allowed set, or whether an instruction can commit.
 use super::*;
 use verikernel_hardware_numerics::scalar::*;
+use verikernel_hardware_numerics::*;
+use verikernel_spec_model::number::*;
 use verikernel_spec_model::opspec::Storage;
 use vstd::arithmetic::power2::*;
 
@@ -152,6 +154,16 @@ pub proof fn lemma_scalar_step(
         spec_scalar_result(inst, ctx.target_arch, s) matches Ok(result) && result.allows(
             (ctx.scalar_choices)(s.scalar_ordinal),
         ) ==> spec_scalar_word(inst, ctx, s) == Ok((ctx.scalar_choices)(s.scalar_ordinal)),
+        dst.id < s.f.len() ==> {
+            let y = (ctx.scalar_choices)(s.scalar_ordinal);
+            let allowed = spec_scalar_result(inst, ctx.target_arch, s) matches Ok(result)
+                && result.allows(y);
+            allowed <==> spec_is_next(lines, ctx, s) && spec_next_state(
+                lines,
+                ctx,
+                s,
+            ).f[dst.id as int] == Some(y)
+        },
 {
     if let Ok(result) = spec_scalar_result(inst, ctx.target_arch, s) {
         lemma_resolve_scalar(result, (ctx.scalar_choices)(s.scalar_ordinal));
@@ -345,6 +357,173 @@ proof fn lemma_replay_prefix(
         lemma_replay_prefix(lines, ctx, path, (i - 1) as nat);
         lemma_trace_successor(lines, ctx, path(0), (i - 1) as nat);
     }
+}
+
+/// Reciprocal is a multi-result control for resolution, not an executable instruction.
+proof fn example_scalar_choices() {
+    reveal(vstd::arithmetic::power::pow);
+    reveal(dy_int_to_rat);
+    reveal(dy_to_rat);
+    reveal(rat_mul);
+    reveal(rat_add);
+    reveal(rat_sub);
+    reveal(rat_abs);
+    reveal(rat_le);
+    reveal(rat_lt);
+    assert({
+        let t = Storage::F32;
+        let three = binary_value(t, 0x40400000);
+        let p = spec_hw_profile(TargetArch::Sm120);
+        &&& t.sign_bit() == 0x80000000 && t.finite(0x40400000)
+        &&& spec_hw_rcp_ftz_axiom(p, three, binary_value(t, 0x3eaaaaaa))
+        &&& spec_hw_rcp_ftz_axiom(p, three, binary_value(t, 0x3eaaaaab))
+    }) by (compute);
+    vstd::set_lib::lemma_int_range(0x00800000, 0x7f800000);
+    broadcast use ScalarResult::lemma_from_codes;
+
+    let r = rcp_approx_ftz_f32(TargetArch::Sm120, 0x40400000);
+    assert(r.allows(0x3eaaaaaa) && r.allows(0x3eaaaaab));
+    assert(spec_resolve_scalar(r, 0x3eaaaaaa) == Ok(0x3eaaaaaa));
+    assert(spec_resolve_scalar(r, 0x3eaaaaab) == Ok(0x3eaaaaab));
+    assert(spec_resolve_scalar(ScalarResult::Finite(Set::empty()), 0) == Err(
+        StepFault::UnsupportedScalar,
+    ));
+}
+
+/// (1+2^-23)(1-2^-23)-1 is -2^-46, not the +0 of separate rounding. The
+/// destination aliases the addend. Overflow is a different fault from infinity input.
+proof fn example_fma_rn_f32() {
+    reveal(spec_scalar_result);
+    reveal(vstd::arithmetic::power::pow);
+    reveal(dy_int_to_rat);
+    reveal(dy_to_rat);
+    reveal(rat_mul);
+    reveal(rat_add);
+    reveal(rat_sub);
+    reveal(rat_abs);
+    reveal(rat_le);
+    reveal(rat_lt);
+    assert({
+        let t = Storage::F32;
+        let p = spec_hw_profile(TargetArch::Sm120a);
+        let fused = rat_add(
+            rat_mul(binary_value(t, 0x3f800001), binary_value(t, 0x3f7ffffe)),
+            binary_value(t, 0xbf800000),
+        );
+        let large = rat_add(
+            rat_mul(binary_value(t, 0x7f7fffff), binary_value(t, 0x40000000)),
+            binary_value(t, 0),
+        );
+        &&& t.sign_bit() == 0x80000000 && t.finite(0x3f800001) && t.finite(0x3f7ffffe) && t.finite(
+            0xbf800000,
+        )
+        &&& t.castable(fused.num as real / fused.den as real)
+        &&& rn_cell(t, 0xa8800000, fused, false) && !rn_cell(t, 0, fused, false)
+        &&& spec_hw_f32_round_axiom(
+            binary_value(t, 0xa8800000),
+            fused,
+            p.f32_fma_rel,
+            p.f32_subnormal_abs,
+        )
+        &&& t.finite(0x7f7fffff) && t.finite(0x40000000) && t.finite(0)
+        &&& !t.castable(large.num as real / large.den as real) && !t.finite(0x7f800000)
+    }) by (compute);
+    vstd::set_lib::lemma_int_range(0, 0x100000000);
+    broadcast use ScalarResult::lemma_from_codes;
+
+    let ctx = ThreadContext {
+        target_arch: TargetArch::Sm120a,
+        scalar_choices: |_: nat| 0xa8800000int,
+        ..ex_zero_context()
+    };
+    let inst = KernelInst::FmaRnF32 { dst_f: ex_f(2), a_f: ex_f(0), b_f: ex_f(1), c_f: ex_f(2) };
+    let lines = seq![ex_inst(inst), FlatPtxLine::Ret];
+    let init = spec_initial_state_for_counts(0, 0, 0, 0, 3, Map::empty());
+    let s = ThreadState {
+        f: seq![Some(0x3f800001int), Some(0x3f7ffffeint), Some(0xbf800000int)],
+        ..init
+    };
+    let r = fma_rn_f32(ctx.target_arch, 0x3f800001, 0x3f7ffffe, 0xbf800000);
+    assert(r.allows(0xa8800000) && !r.allows(0));
+    assert(spec_scalar_result(inst, ctx.target_arch, s) == Ok(r));
+    lemma_scalar_step(lines, ctx, s, inst, ex_f(2), 0);
+    let t = spec_next_state(lines, ctx, s);
+    assert(spec_step(lines, ctx, s) == StepOutcome::Next(t));
+    assert(t.pc == 1 && t.scalar_ordinal == 1 && t.f[2] == Some(0xa8800000int));
+    assert(spec_step(lines, ctx, t) == StepOutcome::Terminated(t));
+    let overflow = ThreadState {
+        f: seq![Some(0x7f7fffffint), Some(0x40000000int), Some(0int)],
+        ..init
+    };
+    assert(spec_step(lines, ctx, overflow) == StepOutcome::Faulted(
+        overflow,
+        StepFault::ExceptionalScalar,
+    ));
+    let infinity = spec_set_f(overflow, 0, 0x7f800000);
+    assert(spec_step(lines, ctx, infinity) == StepOutcome::Faulted(
+        infinity,
+        StepFault::UnsupportedScalar,
+    ));
+}
+
+/// A request for the wrong signed zero cannot force an illegal maximum.
+proof fn example_max_f32() {
+    reveal(spec_scalar_result);
+    reveal(vstd::arithmetic::power::pow);
+    reveal(dy_int_to_rat);
+    reveal(dy_to_rat);
+    reveal(rat_mul);
+    reveal(rat_le);
+    assert({
+        let t = Storage::F32;
+        &&& t.sign_bit() == 0x80000000 && t.finite(0x80000000) && t.finite(0)
+        &&& spec_hw_f32_finite(spec_hw_profile(TargetArch::Sm90a), binary_value(t, 0))
+    }) by (compute);
+    let ctx = spec_with_choices(ex_zero_context(), |_: nat| 0x80000000int);
+    let inst = KernelInst::MaxF32 { dst_f: ex_f(0), lhs_f: ex_f(0), rhs_f: ex_f(1) };
+    let lines = seq![ex_inst(inst)];
+    let s = ex_state(
+        0,
+        Seq::empty(),
+        Seq::empty(),
+        Seq::empty(),
+        seq![Some(0x80000000int), Some(0int)],
+        Map::empty(),
+    );
+    let r = max_f32(ctx.target_arch, 0x80000000, 0);
+    assert(r.allows(0) && !r.allows(0x80000000));
+    assert(spec_scalar_result(inst, ctx.target_arch, s) == Ok(r));
+    lemma_resolve_scalar(r, 0x80000000);
+    lemma_scalar_word(inst, ctx, s);
+    lemma_scalar_step(lines, ctx, s, inst, ex_f(0), 0);
+    assert(spec_is_next(lines, ctx, s));
+    assert(spec_next_state(lines, ctx, s).f[0] == Some(0int));
+}
+
+proof fn example_scalar_operand_precedence(ctx: ThreadContext) {
+    reveal(spec_scalar_result);
+    let s = spec_initial_state_for_counts(0, 0, 0, 0, 2, Map::empty());
+    let bad_dst = KernelInst::MaxF32 { dst_f: ex_f(2), lhs_f: ex_f(0), rhs_f: ex_f(1) };
+    assert(spec_step(seq![ex_inst(bad_dst)], ctx, s) == StepOutcome::Faulted(
+        s,
+        StepFault::OperandOutOfRange { bank: RegisterBank::F32, id: 2 },
+    ));
+    let inst = KernelInst::FmaRnF32 { dst_f: ex_f(0), a_f: ex_f(1), b_f: ex_f(0), c_f: ex_f(2) };
+    let lines = seq![ex_inst(inst)];
+    assert(spec_step(lines, ctx, s) == StepOutcome::Faulted(
+        s,
+        StepFault::UninitializedRegister { bank: RegisterBank::F32, id: 1 },
+    ));
+    let t = spec_set_f(s, 1, 0x7f800000);
+    assert(spec_step(lines, ctx, t) == StepOutcome::Faulted(
+        t,
+        StepFault::UninitializedRegister { bank: RegisterBank::F32, id: 0 },
+    ));
+    let u = spec_set_f(t, 0, 0);
+    assert(spec_step(lines, ctx, u) == StepOutcome::Faulted(
+        u,
+        StepFault::OperandOutOfRange { bank: RegisterBank::F32, id: 2 },
+    ));
 }
 
 } // verus!
