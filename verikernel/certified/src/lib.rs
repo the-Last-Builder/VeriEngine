@@ -20,6 +20,7 @@
     )
 )]
 
+pub mod access;
 pub mod algebra;
 pub mod attention;
 pub mod concurrency;
