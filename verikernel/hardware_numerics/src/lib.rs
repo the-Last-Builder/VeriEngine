@@ -1,6 +1,15 @@
-//! Minimal human-audited, declarative hardware numerical & architectural capability axioms,
-//! separated strictly by GPU architecture family (`hopper_sm90.rs`, `blackwell_sm120.rs`) so
-//! contributors can add new silicon-calibrated hardware profiles in one self-contained file.
+//! Which result words does the model permit for a given target and operands?
+//! Start at `spec_hw_profile`, then read `hopper_sm90` or `blackwell_sm120` for the
+//! assumed capabilities and error budgets. The predicates below compare exact numbers;
+//! they do not by themselves impose an encoding, select a word or run an instruction.
+//!
+//! Follow `scalar::fma_rn_f32` from input bits to a set of codes, then `scalar::rounding`
+//! for the proof that its guards leave exactly one result. For a warp dot, start at
+//! `tensor::Bf16Dot::permits` instead: the enclosure need not pick a unique F32.
+//! A Verus `spec fn` defines a mathematical object or condition. In particular,
+//! an `axiom` predicate below is a test, not a fact granted about any result.
+//! A `proof fn` establishes its `ensures` from its `requires` within that model.
+//! Neither establishes that a device implements the model.
 //! Executable profile construction and its verified refinement live in `verikernel-certified`.
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
@@ -20,7 +29,10 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Architecture-level instruction and resource capability ceiling.
+/// Architecture-level instruction and resource capability ceilings. Shared memory is
+/// in bytes per CTA (thread block); register budgets count 32-bit words. For example,
+/// `kernel_program_valid` charges two words per virtual pointer. Meeting a ceiling
+/// does not predict physical allocation or occupancy.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct HwArchCaps {
     pub supports_wgmma: bool,
@@ -31,17 +43,20 @@ pub struct HwArchCaps {
     pub max_threads_per_cta: u32,
 }
 
-/// Complete silicon-calibrated hardware rounding and capability profile for one `TargetArch`.
-///
-/// Sealed inside `verikernel-hardware-numerics`: callers cannot supply arbitrary zero-error axioms
-/// to `verikernel-certified`.
+/// Numerical assumptions for one target. Each `CoreDy` denotes exactly m times 2^e.
+/// Relative coefficients are dimensionless; absolute terms have the units of the
+/// result. These are local instruction budgets, not an operator's output tolerance.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct HwNumericProfile {
     pub target_arch: TargetArch,
     pub caps: HwArchCaps,
+    // One 16-product update, not a per-product charge. bf16_subnormal_exp
+    // sets the normal threshold, not the exponent of the smallest subnormal.
     pub mma_bf16_step_rel: CoreDy,
     pub mma_bf16_step_abs: CoreDy,
     pub bf16_subnormal_exp: i64,
+    // The three single-rounding bounds share one additive subnormal allowance.
+    // Subtraction uses addition's bound after a sign flip.
     pub f32_add_rel: CoreDy,
     pub f32_mul_rel: CoreDy,
     pub f32_fma_rel: CoreDy,
@@ -53,12 +68,15 @@ pub struct HwNumericProfile {
     pub bf16_cast_rel: CoreDy,
     pub bf16_cast_abs: CoreDy,
     pub f32_max_finite: CoreDy,
+    // Distinguish the rounded F32 operand from the two bounds on log2(e) itself.
     pub log2_e_f32_bits: u32,
     pub log2_e_lo: CoreDy,
     pub log2_e_hi: CoreDy,
 }
 
-/// Sealed architecture-to-profile dispatcher (specification).
+/// The target, not an arbitrary profile record, selects the assumptions. Family
+/// constructors copy their argument into the tag; this match is what pairs each
+/// tag with the right table. Checking a supplied tag alone would not fix the bounds.
 pub open spec fn spec_hw_profile(arch: TargetArch) -> HwNumericProfile {
     match arch {
         TargetArch::Sm90 | TargetArch::Sm90a => hopper_sm90::spec_hopper_profile(arch),
@@ -66,15 +84,15 @@ pub open spec fn spec_hw_profile(arch: TargetArch) -> HwNumericProfile {
     }
 }
 
-// ============================================================================
-// Hardware Floating-Point, Tensor Core & SFU Axioms (Human-Audited Truth)
-// ============================================================================
-/// Finite-value range predicate under `p.f32_max_finite`.
+/// Magnitude check on a rational, not a test for exact representability. For
+/// example, 1 + 2^-24 is in range but lies between adjacent F32 words.
 pub open spec fn spec_hw_f32_finite(p: HwNumericProfile, x: SpecRat) -> bool {
     rat_wf(x) && rat_le(rat_abs(x), dy_to_rat(p.f32_max_finite))
 }
 
-/// Scalar IEEE-754 F32 operation rounding axiom: `|hw - exact| <= rel * |exact| + abs`.
+/// Given well-formed inputs, does this result meet `|hw - exact| <= rel * |exact| + abs`?
+/// Even a zero error cannot distinguish +0 from -0. `scalar::rn_cell` separately
+/// constrains the rounding direction, ties and sign.
 pub open spec fn spec_hw_f32_round_axiom(
     hw: SpecRat,
     exact: SpecRat,
@@ -87,12 +105,14 @@ pub open spec fn spec_hw_f32_round_axiom(
     )
 }
 
-/// Range-dependent BF16 subnormal alignment-anchor extra error (Lesson 25).
-/// Zero when either operand range is identically zero or both are strictly normal (`>= 2^-126`).
+/// Largest possible magnitude in a closed signed interval, not its width.
 pub open spec fn spec_range_abs_max(r: CoreValueRange) -> SpecRat {
     rat_max(rat_abs(dy_to_rat(r.lo)), rat_abs(dy_to_rat(r.hi)))
 }
 
+// Does the interval intersect (-min_norm, min_norm)? Endpoints exactly at
+// either threshold are normal. A range spanning -1 and +1 passes even if the
+// actual vector contains only those two values: this is not a subnormal scan.
 pub open spec fn spec_range_may_subnormal(p: HwNumericProfile, r: CoreValueRange) -> bool {
     let min_norm = dy_int_to_rat(1, p.bf16_subnormal_exp as int);
     rat_lt(dy_to_rat(r.lo), min_norm) && rat_lt(
@@ -101,6 +121,11 @@ pub open spec fn spec_range_may_subnormal(p: HwNumericProfile, r: CoreValueRange
     )
 }
 
+// Extra absolute allowance for BF16 product alignment (Lesson 25). A zero
+// vector makes every product zero; two ranges clear of the small interval also
+// incur no extra charge. Otherwise keep the larger of two product scales:
+// one anchored at the nominal normal threshold even for tiny inputs, the
+// other at 2^-24 times the largest product the two ranges could admit.
 pub open spec fn spec_bf16_subnormal_anchor_bound(
     p: HwNumericProfile,
     a: CoreValueRange,
@@ -122,7 +147,10 @@ pub open spec fn spec_bf16_subnormal_anchor_bound(
     }
 }
 
-/// Hardware BF16 MMA / WGMMA 16-element dot-accumulate step rounding axiom.
+/// BF16 MMA / WGMMA 16-element dot-accumulate error predicate. The caller must
+/// connect both ranges and both sums to the same operands. `Bf16Dot::permits`
+/// does this for warp MMA and checks overflow separately. The relative term
+/// scales with the sum of magnitudes, not the magnitude after cancellation.
 pub open spec fn spec_hw_bf16_mma_step_axiom(
     p: HwNumericProfile,
     a_range: CoreValueRange,
@@ -141,7 +169,9 @@ pub open spec fn spec_hw_bf16_mma_step_axiom(
     )
 }
 
-/// Hardware `ex2.approx.ftz.f32` axiom (nonnegativity, exact-zero lower bound, and error enclosure).
+/// `ex2.approx.ftz.f32` enclosure. The caller supplies the ideal power; this
+/// predicate does not derive it from x. For all nonnegative x there is also a
+/// floor of 1 - rel - abs. Exact +1 at flushed zero is imposed in `scalar`.
 pub open spec fn spec_hw_ex2_ftz_axiom(
     p: HwNumericProfile,
     x_hw: SpecRat,
@@ -160,7 +190,9 @@ pub open spec fn spec_hw_ex2_ftz_axiom(
     )
 }
 
-/// Hardware `rcp.approx.ftz.f32` axiom for strictly positive denominator `denom_hw > 0`.
+/// `rcp.approx.ftz.f32` compares against the exact reciprocal of the actual
+/// positive denominator, not an ideal value from before denominator rounding.
+/// Nonnegativity here permits zero; `scalar::ftz_outputs` restricts the bits.
 pub open spec fn spec_hw_rcp_ftz_axiom(
     p: HwNumericProfile,
     denom_hw: SpecRat,
@@ -173,7 +205,8 @@ pub open spec fn spec_hw_rcp_ftz_axiom(
     )
 }
 
-/// Hardware `cvt.rn.bf16x2.f32` / `cvt.rn.bf16.f32` rounding axiom.
+/// Per-component bound for `cvt.rn.bf16x2.f32` / `cvt.rn.bf16.f32`. Reusing
+/// the inequality does not mean reusing F32 precision or comparing packed words.
 pub open spec fn spec_hw_bf16_cast_axiom(
     p: HwNumericProfile,
     x_hw: SpecRat,

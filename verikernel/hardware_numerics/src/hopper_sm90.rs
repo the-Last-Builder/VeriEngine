@@ -1,10 +1,12 @@
-//! Hopper (`sm_90` / `sm_90a`) silicon-calibrated hardware capability and numerical error axioms.
+//! Hopper (`sm_90` / `sm_90a`) capability and error assumptions. The calibration
+//! context below motivates the constants; proofs using them do not establish
+//! how silicon orders the products or handles every subnormal or cancellation.
 //!
 //! Calibration provenance:
 //! - GPU SKU: NVIDIA H20 (Hopper, Compute Capability 9.0)
 //! - Toolchain: CUDA 13.0 / `ptxas` 13.0
-//! - Tensor Core BF16 (`mma.m16n8k16` & `wgmma.m64nNk16`): 16-term FMA group, 25-bit internal
-//!   alignment accumulator, final RZ rounding to IEEE F32, BF16 subnormal nominal exponent `-126`.
+//! - BF16 model for `mma.m16n8k16` and `wgmma.m64nNk16`: 16 terms, 25-bit
+//!   alignment, rounding toward zero (RZ) to F32, subnormal nominal exponent `-126`.
 //! - SFU: PTX ISA §9.7.3 (`ex2.approx.ftz.f32`: 2 ULP + FTZ; `rcp.approx.ftz.f32`: 1 ULP + FTZ).
 use crate::{HwArchCaps, HwNumericProfile};
 use verikernel_spec_model::{CoreDy, TargetArch};
@@ -12,19 +14,25 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Certified 96-bit dyadic lower/upper enclosures for `log2(e)` (`1.4426950408889634...`).
+/// Bounds on the real base-change factor `log2(e)` (`1.4426950408889634...`).
+/// The adjacent 96-bit mantissas give a width of 2^-95, not the error of
+/// using the separately encoded F32 constant in an instruction.
 pub const HOPPER_LOG2_E_LO: CoreDy = CoreDy { m: 57_151_038_579_037_013_201_318_837_968, e: -95 };
 
 pub const HOPPER_LOG2_E_HI: CoreDy = CoreDy { m: 57_151_038_579_037_013_201_318_837_969, e: -95 };
 
 pub const HOPPER_LOG2_E_F32_BITS: u32 = 0x3fb8_aa3b;
 
-/// Outward-sound per-step BF16 MMA / WGMMA error bounds (16-term, 25-bit aligner, RZ F32).
+/// Error coefficients for one 16-term BF16 update. ABS = REL times 2^-126.
+/// `spec_hw_bf16_mma_step_axiom` adds the alignment allowance separately;
+/// neither coefficient is a bound for an arbitrary chain of updates.
 pub const HOPPER_MMA_BF16_STEP_REL: CoreDy = CoreDy { m: 176_160_785, e: -48 };
 
 pub const HOPPER_MMA_BF16_STEP_ABS: CoreDy = CoreDy { m: 176_160_785, e: -174 };
 
-/// Outward-sound FTZ-inclusive SFU error envelopes for `ex2.approx` (2 ULP) and `rcp.approx` (1 ULP).
+/// SFU envelopes for the final, possibly flushed value. The relative term
+/// scales with the ideal result. Near underflow a purely relative budget
+/// that small could not cover losing an entire nonzero result to zero.
 pub const HOPPER_EX2_APPROX_REL: CoreDy = CoreDy {
     m: 49_517_613_377_334_232_920_516_198_561,
     e: -117,
@@ -48,6 +56,9 @@ pub const HOPPER_RCP_APPROX_ABS: CoreDy = CoreDy {
 /// Exact IEEE-754 F32 maximum finite value `(2^24 - 1) * 2^104`.
 pub const HOPPER_F32_MAX_FINITE: CoreDy = CoreDy { m: 16_777_215, e: 104 };
 
+// Both Hopper tags use 227 KiB per CTA and the same error coefficients.
+// Only Sm90a enables the two accelerated features here. The WGMMA flag is
+// not a warp-group execution model; tensor.rs describes a warp MMA dot.
 pub open spec fn spec_hopper_profile(arch: TargetArch) -> HwNumericProfile {
     let accel = matches!(arch, TargetArch::Sm90a);
     HwNumericProfile {
@@ -63,6 +74,9 @@ pub open spec fn spec_hopper_profile(arch: TargetArch) -> HwNumericProfile {
         mma_bf16_step_rel: HOPPER_MMA_BF16_STEP_REL,
         mma_bf16_step_abs: HOPPER_MMA_BF16_STEP_ABS,
         bf16_subnormal_exp: -126i64,
+        // One rounding of a 24-bit significand per operation, including FMA.
+        // The binary proofs use equality of these coefficients, not equality
+        // of a fused result and a product rounded before addition.
         f32_add_rel: CoreDy { m: 1i128, e: -24i64 },
         f32_mul_rel: CoreDy { m: 1i128, e: -24i64 },
         f32_fma_rel: CoreDy { m: 1i128, e: -24i64 },
@@ -71,6 +85,8 @@ pub open spec fn spec_hopper_profile(arch: TargetArch) -> HwNumericProfile {
         ex2_approx_abs: HOPPER_EX2_APPROX_ABS,
         rcp_approx_rel: HOPPER_RCP_APPROX_REL,
         rcp_approx_abs: HOPPER_RCP_APPROX_ABS,
+        // Half the spacing at one (2^-8) and half a subnormal step (2^-134)
+        // for a BF16 destination with seven stored fraction bits.
         bf16_cast_rel: CoreDy { m: 1i128, e: -8i64 },
         bf16_cast_abs: CoreDy { m: 1i128, e: -134i64 },
         f32_max_finite: HOPPER_F32_MAX_FINITE,

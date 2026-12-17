@@ -2,6 +2,15 @@
 //! these relations do not cover contraction or reassociation of unqualified add/sub/mul.
 //! The PTX arithmetic rules and the selected profile's error bounds are model assumptions,
 //! not a proof about the assembler or silicon.
+//!
+//! Read a scalar relation as a question about a proposed output word, not as a
+//! recipe for computing it. Fix the launch target and source words first. Show
+//! some result is allowed, then account for every allowed result. In PTX execution
+//! `spec_resolve_scalar` can honor any allowed request. Only explicit F32 RN
+//! add/sub/mul/FMA and F32 max feed that path, not the conversions or SFUs below.
+//!
+//! The examples at the end check particular bit patterns. For general F32 proofs
+//! follow `rn_cell` into `rounding` (geometry and FMA) and `rounding::binary`.
 use crate::*;
 use verikernel_spec_model::opspec::value::*;
 use verikernel_spec_model::opspec::Storage;
@@ -20,6 +29,9 @@ pub ghost enum ScalarResult {
 }
 
 impl ScalarResult {
+    // An inconsistent filter is a gap, not success with no outcomes to check.
+    // The enum alone does not enforce this: the PTX resolver also rejects a
+    // directly constructed empty Finite. Neither fault variant allows a word.
     pub open spec fn from_codes(bits: Set<int>) -> Self {
         if exists|b: int| bits.contains(b) {
             Self::Finite(bits)
@@ -32,6 +44,8 @@ impl ScalarResult {
         self matches Self::Finite(codes) && codes.contains(bits)
     }
 
+    // When enabled by `broadcast use`, the trigger rewrites a membership
+    // question back to the filter, including when that filter accepts nothing.
     pub broadcast proof fn lemma_from_codes(codes: Set<int>, y: int)
         ensures
             #[trigger] Self::from_codes(codes).allows(y) == codes.contains(y),
@@ -41,6 +55,10 @@ impl ScalarResult {
 
 /// Rational view of `Storage::decode` for the two binary formats with bias 127. The
 /// profile predicates operate on rationals; no floating arithmetic occurs in this view.
+/// For a finite word, `unit` is 2^23 (F32) or 2^7 (BF16). Strip the sign,
+/// split off the fraction by remainder, and restore the leading one only for
+/// normals. Exponent fields 0 and 1 use the same scale, 2^-126. Thus code 1
+/// means 2^-149 or 2^-133, not the real number one. Both zeros decode to zero.
 pub open spec fn binary_value(t: Storage, bits: int) -> SpecRat {
     let unit = pow2(t.fraction_bits()) as int;
     let mag = bits % t.sign_bit();
@@ -103,6 +121,8 @@ pub proof fn lemma_binary_value(t: Storage, bits: int)
         unit
     };
     let r = binary_value(t, bits);
+    // Negative k contributes a power of two to the denominator. Its positivity
+    // and unit > 0 justify interpreting the product as a quotient of reals.
     let scale = dy_int_to_rat(1, k);
     assert(scale.num as real / scale.den as real == two(k)) by {
         if k >= 0 {
@@ -163,6 +183,10 @@ pub proof fn lemma_binary_value(t: Storage, bits: int)
 /// Signed-magnitude codes are ordered by magnitude within a sign. A code owns the interval
 /// between its two adjacent midpoints, including either tie exactly when even. The outer
 /// midpoint (overflow) is handled by `Storage::castable`, not by saturation to max finite.
+/// Skip the predecessor at either zero and the successor at either last finite
+/// magnitude. For a negative word b + 1 moves farther *below* zero. The sign of
+/// nonzero x survives even when rounded to zero; `negative_zero` only breaks
+/// the ambiguity when the exact rational itself is zero.
 pub open spec fn rn_cell(t: Storage, b: int, x: SpecRat, negative_zero: bool) -> bool {
     let d = rat_abs(rat_sub(binary_value(t, b), x));
     let lo = rat_abs(rat_sub(binary_value(t, b - 1), x));
@@ -173,6 +197,10 @@ pub open spec fn rn_cell(t: Storage, b: int, x: SpecRat, negative_zero: bool) ->
     &&& !t.finite(b + 1) || rat_lt(d, hi) || (b % 2 == 0 && rat_le(d, hi))
 }
 
+// Follow 1 + 2^-24 in `rounding_and_contraction`. Both inputs are finite
+// and the exact sum is castable. The two neighbors 0x3f800000 and 0x3f800001
+// are each 2^-24 away: both fit the error budget, but only the first is even.
+// A word must pass both the cell test and the budget test.
 pub open spec fn add_rn_f32(arch: TargetArch, a: int, b: int) -> ScalarResult {
     let t = Storage::F32;
     let p = spec_hw_profile(arch);
@@ -197,6 +225,8 @@ pub open spec fn add_rn_f32(arch: TargetArch, a: int, b: int) -> ScalarResult {
     }
 }
 
+// Negate the word, not just its rational value: -0 minus +0 adds two
+// negative zeros, whereas -0 minus -0 adds opposite signs and returns +0.
 pub open spec fn sub_rn_f32(arch: TargetArch, a: int, b: int) -> ScalarResult {
     let sign = Storage::F32.sign_bit();
     if !Storage::F32.finite(b) {
@@ -223,6 +253,7 @@ pub open spec fn mul_rn_f32(arch: TargetArch, a: int, b: int) -> ScalarResult {
     } else if !t.castable(x.num as real / x.den as real) {
         ScalarResult::Exceptional
     } else {
+        // With an exact zero factor, XOR retains the sign that the rational lost.
         let neg_zero = (a >= t.sign_bit()) != (b >= t.sign_bit());
         ScalarResult::from_codes(
             Set::range(0, 0x100000000).filter(
@@ -239,6 +270,9 @@ pub open spec fn mul_rn_f32(arch: TargetArch, a: int, b: int) -> ScalarResult {
 }
 
 /// `fma.rn.f32` has no intermediate rounding or product overflow check.
+/// For example, twice the largest finite F32 minus that same value fits,
+/// though a separate multiply by two would already be Exceptional. For exact
+/// zero, use -0 only when both product and addend have negative signs.
 pub open spec fn fma_rn_f32(arch: TargetArch, a: int, b: int, c: int) -> ScalarResult {
     let t = Storage::F32;
     let p = spec_hw_profile(arch);
@@ -280,6 +314,9 @@ pub open spec fn max_f32(arch: TargetArch, a: int, b: int) -> ScalarResult {
     }
 }
 
+// Narrowing changes the grid and its outer midpoint. A finite F32 can
+// overflow BF16 despite the shared exponent width. The sign of an input
+// zero comes from the original F32 word, not the decoded rational.
 pub open spec fn cvt_rn_bf16_f32(arch: TargetArch, a: int) -> ScalarResult {
     let t = Storage::Bf16;
     let x = binary_value(Storage::F32, a);
@@ -315,6 +352,8 @@ pub open spec fn cvt_f32_bf16(arch: TargetArch, a: int) -> ScalarResult {
 }
 
 /// `cvt.rn.bf16x2.f32` packs the first source into the high half.
+/// Check the halves independently, not as one F32 number. Unsupported on
+/// either side takes precedence over a known overflow on the other side.
 pub open spec fn cvt_rn_bf16x2_f32(arch: TargetArch, hi: int, lo: int) -> ScalarResult {
     match (cvt_rn_bf16_f32(arch, hi), cvt_rn_bf16_f32(arch, lo)) {
         (ScalarResult::Unsupported, _)
@@ -330,13 +369,17 @@ pub open spec fn cvt_rn_bf16x2_f32(arch: TargetArch, hi: int, lo: int) -> Scalar
 
 /// The SFU profiles enclose the final (flushed) result. Keep every +0 or positive normal
 /// in the enclosure; the additive error is not permission to return a subnormal.
+/// This half-open range starts at the smallest normal and excludes +infinity.
+/// Flush-to-zero (FTZ) on the *input* is handled separately by each operation.
 pub open spec fn ftz_outputs() -> Set<int> {
     Set::range(0x00800000, 0x7f800000).insert(0)
 }
 
 /// `rcp.approx.ftz.f32`: zero and flushed inputs yield signed infinity. The target bound
 /// covers only positive denominators. Even the smallest positive normal has inverse 2^126,
-/// so this range stays clear of overflow.
+/// so this range stays clear of overflow. Test magnitude before sign: a
+/// negative subnormal flushes to -0 (Exceptional reciprocal), whereas a
+/// negative normal lies outside the profile (Unsupported).
 pub open spec fn rcp_approx_ftz_f32(arch: TargetArch, a: int) -> ScalarResult {
     let t = Storage::F32;
     if !t.finite(a) {
@@ -360,9 +403,12 @@ pub open spec fn rcp_approx_ftz_f32(arch: TargetArch, a: int) -> ScalarResult {
 }
 
 /// `ex2.approx.ftz.f32`: for integral flushed operands the ideal is exactly dyadic. A
-/// nonintegral power of two cannot in general be passed to the rational profile. Do not
+/// nonintegral exponent generally gives an irrational ideal. Do not
 /// approximate the ideal, or apply a finite-only bound in the overflow region. PTX's
 /// special-value rule for `ex2` maps either signed zero to exactly +1.
+/// The remainder test checks integrality after flushing; division alone would
+/// turn 0.5 into exponent 0. Exponent 128 and above are Unsupported here,
+/// not classified by the explicit RN instructions' overflow rule.
 pub open spec fn ex2_approx_ftz_f32(arch: TargetArch, a: int) -> ScalarResult {
     let t = Storage::F32;
     let x = if a % t.sign_bit() < 0x00800000 {
@@ -388,6 +434,9 @@ pub open spec fn ex2_approx_ftz_f32(arch: TargetArch, a: int) -> ScalarResult {
     }
 }
 
+// This direction unpacks the filter for a given allowed y. It does not prove
+// that such a y exists. `rounding::lemma_fma_singleton` supplies that step
+// and uniqueness under the finite-input and castable-sum hypotheses.
 pub proof fn lemma_fma_target_bound(arch: TargetArch, a: int, b: int, c: int, y: int)
     requires
         fma_rn_f32(arch, a, b, c).allows(y),
@@ -437,12 +486,17 @@ proof fn rounding_and_contraction()
     reveal(rat_lt);
     assert({
         let t = Storage::F32;
+        // The reveals above let Verus compute the exact rational comparisons
+        // on concrete words. Range membership and lemma_from_codes below then
+        // lift those checks to allows, without enumerating 2^32 candidates.
         let p = spec_hw_profile(TargetArch::Sm90);
         let q = spec_hw_profile(TargetArch::Sm120a);
         let one = binary_value(t, 0x3f800000);
         let neg = binary_value(t, 0xbf800000);
         let sum = rat_add(one, binary_value(t, 0x33800000));
         let prod = rat_mul(binary_value(t, 0x3f800001), binary_value(t, 0x3f7ffffe));
+        // -2^-149 times one half is midway between -0 and the first negative
+        // subnormal. Even selects zero; the negative exact value excludes +0.
         let tiny = rat_mul(binary_value(t, 0x80000001), binary_value(t, 0x3f000000));
         let diff = rat_add(one, neg);
         let fused = rat_add(prod, neg);
@@ -482,6 +536,9 @@ proof fn rounding_and_contraction()
 
 }
 
+// 0x3f808000 as F32 is 1 + 2^-8, a BF16 tie rounding to 0x3f80. Packing
+// that result above BF16 -0 gives the same hex digits as the first source
+// but now they encode two components. Swapping those halves must fail.
 proof fn signed_zero_and_conversion()
     ensures
         max_f32(TargetArch::Sm90a, 0x80000000, 0).allows(0),
@@ -532,6 +589,9 @@ proof fn signed_zero_and_conversion()
     assert(cvt_rn_bf16_f32(TargetArch::Sm90a, 0x80000000).allows(0x8000));
 }
 
+// For 1/3 the Sm120 envelope admits the two indicated neighbors, not every
+// nearby code. For the reciprocal of max finite, zero passes but a subnormal
+// approximation fails the output-class test regardless of numerical closeness.
 proof fn sfu_enclosures()
     ensures
         rcp_approx_ftz_f32(TargetArch::Sm120, 0x40400000).allows(0x3eaaaaaa),

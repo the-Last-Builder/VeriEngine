@@ -3,6 +3,13 @@
 //! here is that in the guarded range the device produces a finite F32 within the profile bound.
 //! Calibration must check that assumption per target, including cancellation, subnormal anchors,
 //! signed zeros, large C, and the overflow boundary. This is not a proof about silicon.
+//!
+//! Read `Bf16Dot::permits` for one proposed output cell. `fragments::mma_dot`
+//! in PTX semantics gathers its inputs from a snapshot; `mma_writes` requires
+//! this relation for all 16 by 8 cells of one joint write. Given valid operands,
+//! one witness per cell suffices to construct a write, not to prove a property
+//! of every possible write.
+//! With no joint witness, `mma_sync` gives Unsupported, not a successful no-op.
 use crate::*;
 use verikernel_spec_model::opspec::value::*;
 use verikernel_spec_model::opspec::Storage;
@@ -11,6 +18,10 @@ use vstd::arithmetic::power2::*;
 verus! {
 
 /// Exact dyadic form of the independent finite BF16/F32 storage decoding.
+/// As in `scalar::binary_value`, the exponent bias is 127. Here the fraction
+/// denominator 2^f moves into the exponent instead. With field zero there is
+/// no hidden one: BF16 word 1 has m = 1 and e = 1 - 127 - 7 = -133.
+/// This conversion itself does not reject an all-ones exponent.
 pub open spec fn mma_dy(t: Storage, bits: int) -> CoreDy {
     let unit = pow2(t.fraction_bits()) as int;
     let mag = bits % t.sign_bit();
@@ -34,6 +45,9 @@ pub open spec fn mma_dy(t: Storage, bits: int) -> CoreDy {
     }
 }
 
+// Moving the binary point must preserve the value. `pow2` uses natural
+// exponents, so split according to which of e and e - f need reciprocals.
+// Positivity permits cancellation even when both powers are denominators.
 #[verifier::nonlinear]
 proof fn scale_exponent(e: int, f: nat)
     ensures
@@ -84,6 +98,9 @@ pub proof fn lemma_mma_decode(t: Storage, bits: int)
     } else {
         unit
     };
+    // Check that the bounded fields retain the mathematical integers.
+    // For these finite formats |m| < 2^24, and e before shifting ranges
+    // from -126 to 127. Subtracting at most 23 fits easily in i64.
     assert(d.e == e - f && d.m == if bits >= t.sign_bit() {
         -m
     } else {
@@ -104,13 +121,19 @@ pub proof fn lemma_mma_decode(t: Storage, bits: int)
 }
 
 /// A row of A and a column of B in ascending contraction order, plus the old F32 C word.
+/// Index k pairs `A[row,k]` with `B[k,col]`, not lane k with lane k. The sequences
+/// hold raw BF16 halves, not F32 values awaiting conversion. Their lengths
+/// and the finiteness of all three sources are obligations of `permits`.
 pub ghost struct Bf16Dot {
     pub a: Seq<u16>,
     pub b: Seq<u16>,
     pub c: u32,
 }
 
-/// Tight signed interval of a nonempty operand vector, including zeros and subnormals.
+/// Tight signed interval of the first n words, including zeros and subnormals.
+/// None means an empty or missing prefix or a nonfinite member, not `[0,0]`.
+/// Extend the interval by comparing decoded values: unsigned word order would
+/// put a negative BF16 above every positive BF16.
 pub open spec fn bf16_range(v: Seq<u16>, n: nat) -> Option<CoreValueRange>
     decreases n,
 {
@@ -167,6 +190,10 @@ pub proof fn lemma_bf16_range(v: Seq<u16>, n: nat, i: int)
     decreases n,
 {
     let d = mma_dy(Storage::Bf16, v[n - 1] as int);
+    // Success for n > 1 requires success for the shorter prefix. Its bounds
+    // only widen. Recurse for an old index; for the new last index, the two
+    // endpoint comparisons already place d inside. dy_order translates those
+    // rational comparisons to the real order used by the postcondition.
     if n > 1 {
         let r = bf16_range(v, (n - 1) as nat)->Some_0;
         dy_order(d, r.lo);
@@ -180,6 +207,10 @@ pub proof fn lemma_bf16_range(v: Seq<u16>, n: nat, i: int)
 
 impl Bf16Dot {
     /// Exact C + sum(A*B) and |C| + sum(|A*B|). No intermediate rounding.
+    /// Start both sums with C's contribution, even for n = 0. With C = 0,
+    /// products +1 and -1 and all other products zero, the pair is (0, 2).
+    /// The relative error term therefore survives perfect cancellation.
+    /// Prefix recursion defines the reference, not a hardware reduction order.
     pub open spec fn sums(self, n: nat) -> (SpecRat, SpecRat)
         recommends
             n <= self.a.len(),
@@ -200,11 +231,16 @@ impl Bf16Dot {
     }
 
     /// All finite output words in the enclosure, not an implementation of a rounding mode.
+    /// Fix the target and input words before testing d. The ranges, exact sum x,
+    /// magnitude sum m and error radius err are independent of that candidate.
     pub open spec fn permits(self, arch: TargetArch, d: u32) -> bool {
         let p = spec_hw_profile(arch);
         match (bf16_range(self.a, 16), bf16_range(self.b, 16)) {
             (Some(a), Some(b)) => {
                 let (x, m) = self.sums(16);
+                // Use the same radius as spec_hw_bf16_mma_step_axiom, but
+                // here to test headroom. The alignment term depends on the
+                // two signed input intervals, not on the rounded output.
                 let err = rat_add(
                     rat_mul(dy_to_rat(p.mma_bf16_step_rel), m),
                     rat_add(
@@ -212,6 +248,12 @@ impl Bf16Dot {
                         spec_bf16_subnormal_anchor_bound(p, a, b),
                     ),
                 );
+                // Successful ranges cover the first 16 words; reject extra
+                // words too. The triangle inequality gives |x| <= m, so
+                // checking m + err is stricter than just checking |x| or d.
+                // Even C = max finite with zero products fails: the positive
+                // allowance extends past the limit. This is a model exclusion,
+                // not a prediction that such an instruction overflows.
                 &&& self.a.len() == 16 && self.b.len() == 16
                 &&& Storage::F32.finite(self.c as int)
                 &&& spec_hw_f32_finite(p, rat_add(m, err))
@@ -230,6 +272,9 @@ impl Bf16Dot {
     }
 }
 
+// Both zero words give the same dyadic. Unlike scalar rn_cell, the dot
+// enclosure cannot distinguish their signs. Equivalence does not require
+// that either zero is actually allowed for this dot.
 proof fn lemma_signed_zero(dot: Bf16Dot, arch: TargetArch)
     ensures
         dot.permits(arch, 0) == dot.permits(arch, 0x80000000),

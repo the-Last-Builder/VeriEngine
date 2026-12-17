@@ -1,10 +1,19 @@
 //! Finite F32 code geometry and round-to-nearest-even proofs.
+//!
+//! To audit `lemma_fma_singleton`, separate three questions. Does a local
+//! `rn_cell` exist on the finite grid (`lemma_bracket`)? Can any other cell win
+//! (`lemma_same_sign`)? Does the winner pass the selected profile's extra error
+//! filter (`lemma_cell_error` and `lemma_rn_cell_fma_bound`)? Only the last of
+//! these needs a guard against overflow. `binary` reuses the geometry for one
+//! rounding at a time; `lemma_max_singleton` instead reasons about selection.
 use super::*;
 
 pub mod binary;
 
 verus! {
 
+// Codes are mathematical integers. The two finite intervals exclude the
+// all-ones exponent and out-of-width values; b + 1 never wraps to code zero.
 proof fn lemma_layout(b: int)
     ensures
         Storage::F32.sign_bit() == 0x80000000,
@@ -29,6 +38,8 @@ proof fn lemma_scale(k: int)
         lemma_pow2_pos(k as nat);
         lemma_pow2_unfold((k + 1) as nat);
     } else {
+        // For k < 0, doubling cancels one factor in the denominator. At -1
+        // the next scale is 2^0, defined by the nonnegative branch of two.
         let n = (-(k + 1)) as nat;
         lemma_pow2_pos(n);
         lemma_pow2_unfold((-k) as nat);
@@ -52,6 +63,10 @@ spec fn magnitude(b: int) -> real {
     abs(Storage::F32.decode(b))
 }
 
+// e is the stored exponent field, not the unbiased exponent. In units of
+// this gap the magnitude is an integer significand s: 0 <= s < 2^23 for
+// field zero, 2^23 <= s < 2^24 for a normal. The normal lower bound gives
+// the relative error estimate in lemma_cell_error.
 spec fn spacing(e: int) -> real {
     two(
         if e == 0 {
@@ -122,6 +137,7 @@ proof fn lemma_significand(b: int)
     ;
 }
 
+/// A normal binade spans magnitudes from 2^k up to but not including 2^(k+1).
 /// The step out of a binade has the old spacing. The first normal binade
 /// continues the subnormal grid without a change in spacing.
 proof fn lemma_spacing(b: int)
@@ -148,6 +164,9 @@ proof fn lemma_spacing(b: int)
         8388608
     };
     assert((b + 1) % 0x80000000 == m + 1);
+    // A carry resets the fraction. For two normal binades the new leading
+    // one weighs 2^23 * 2 old steps, just one above the old 2^24 - 1.
+    // At field 0 -> 1 it weighs 2^23 old steps instead, after 2^23 - 1.
     if f == 8388607 {
         assert((m + 1) % 8388608 == 0 && (m + 1) / 8388608 == e + 1);
         assert(magnitude(b + 1) == 8388608real * spacing(e + 1));
@@ -171,6 +190,9 @@ proof fn lemma_spacing(b: int)
     }
 }
 
+// Same-sign finite codes form one contiguous interval. Induction on the
+// code difference lifts strict growth across a single gap to any two points.
+// Without the sign premise, the two zero words alone refute strict growth.
 pub proof fn lemma_f32_magnitude_order(a: int, b: int)
     requires
         Storage::F32.finite(a),
@@ -190,7 +212,10 @@ pub proof fn lemma_f32_magnitude_order(a: int, b: int)
     }
 }
 
-/// Real interpretation of a well-formed exact rational.
+/// Real interpretation of a well-formed exact rational. The cell tests use
+/// `SpecRat` operations, while `Storage::nearest_candidate` compares reals.
+/// The following lemmas transfer signs, order and distances between the two;
+/// positive denominators preserve the direction of each cross multiplication.
 pub open spec fn rat_real(x: SpecRat) -> real {
     x.num as real / x.den as real
 }
@@ -276,6 +301,8 @@ proof fn lemma_distance(b: int, x: SpecRat)
     lemma_significand(b);
 }
 
+// On a tie this checks only b's parity. Neighbors have opposite parity;
+// the predicate alone would not break a tie between the two even zero codes.
 spec fn wins(b: int, c: int, x: SpecRat) -> bool {
     distance(b, x) < distance(c, x) || (b % 2 == 0 && distance(b, x) <= distance(c, x))
 }
@@ -300,6 +327,10 @@ proof fn lemma_comparison(b: int, c: int, x: SpecRat)
     );
 }
 
+// Compare b with the immediate neighbor toward c. If b is no farther from
+// |x| than that neighbor, |x| lies on b's side of their midpoint. Beyond
+// the neighbor, strict magnitude order then gives strictly larger distance.
+// Thus equality for distinct codes can occur only across one step.
 proof fn lemma_same_sign(b: int, c: int, x: SpecRat, negative_zero: bool)
     requires
         rat_wf(x),
@@ -375,6 +406,9 @@ pub proof fn lemma_rn_cell_nearest(b: int, c: int, x: SpecRat, negative_zero: bo
             lemma_same_sign(b, c, x, negative_zero);
         }
     } else {
+        // Zero on b's side is no farther from x than any opposite-sign c.
+        // If b differs from that zero, it must beat it strictly: zero is
+        // already even, so it cannot be the losing neighbor in a tie.
         let z = if b >= t.sign_bit() {
             t.sign_bit()
         } else {
@@ -390,6 +424,8 @@ pub proof fn lemma_rn_cell_nearest(b: int, c: int, x: SpecRat, negative_zero: bo
     }
 }
 
+// Fixing the same exact-zero convention forces both codes onto the same
+// side. Distinct winners would each have to be the even one in the same tie.
 pub proof fn lemma_rn_cell_unique(b: int, c: int, x: SpecRat, negative_zero: bool)
     requires
         rat_wf(x),
@@ -405,6 +441,9 @@ pub proof fn lemma_rn_cell_unique(b: int, c: int, x: SpecRat, negative_zero: boo
 }
 
 /// Find adjacent magnitudes bracketing the exact magnitude, or the last finite code.
+/// This is an existence proof, not an executable search. Each recursive call
+/// preserves the lower bound and increases b toward the end of its finite run;
+/// the distance to 2^32 is a strictly decreasing nonnegative integer.
 proof fn lemma_bracket(b: int, m: real) -> (lo: int)
     requires
         Storage::F32.finite(b),
@@ -451,6 +490,9 @@ pub proof fn lemma_rn_cell_exists(x: SpecRat, negative_zero: bool) -> (b: int)
         lemma_comparison(lo, hi, x);
     }
     if !t.finite(hi) || wins(lo, hi, x) {
+        // The lower endpoint also beats its predecessor: moving below lo
+        // strictly increases the distance to |x|. The upper endpoint has
+        // the symmetric argument against its successor in the other branch.
         if lo % t.sign_bit() != 0 {
             lemma_layout(lo - 1);
             lemma_distance(lo - 1, x);
@@ -475,6 +517,9 @@ pub proof fn lemma_rn_cell_exists(x: SpecRat, negative_zero: bool) -> (b: int)
 
 /// Mathematical casts use positive zero for exact zero. The instruction's
 /// separate negative-zero rule must not change that canonical reference.
+/// First compare b against every finite c. Then show that any c satisfying
+/// the global candidate relation equals b. Only then does `nearest`'s choice
+/// identify a specific word. This proves `nearest_defined`, not `castable`.
 pub proof fn lemma_rn_cell_canonical(x: SpecRat, b: int)
     requires
         rat_wf(x),
@@ -544,6 +589,8 @@ pub proof fn lemma_f32_range(b: int)
 
 /// In a normal binade half the spacing is at most 2^-24 times the
 /// magnitude. Below it, the fixed subnormal spacing bounds the error.
+/// The scale here is the exact magnitude, not the rounded one. The conclusion
+/// is a disjunction: either a relative estimate or an absolute one suffices.
 proof fn lemma_cell_error(b: int, x: SpecRat, negative_zero: bool)
     requires
         rat_wf(x),
@@ -572,9 +619,15 @@ proof fn lemma_cell_error(b: int, x: SpecRat, negative_zero: bool)
         lemma_distance(lo + 1, x);
         lemma_rn_cell_nearest(b, lo + 1, x, negative_zero);
         assert(distance(b, x) <= magnitude(lo + 1) - m);
+        // Add the two distance inequalities: twice the error is at most
+        // the gap. For a normal lower endpoint, 2^23 times the gap is at
+        // most magnitude(lo), so 2^24 times the error is at most m.
+        // Otherwise even a full 2^-149 step suffices.
         lemma_spacing(lo);
     } else {
-        // At the open overflow midpoint only the finite endpoint is a candidate.
+        // Beyond max finite there is no upper neighbor to compare against.
+        // Castability puts m strictly below max finite + 2^103. This last
+        // half-step still fits the relative estimate by lemma_max_finite.
         lemma_max_finite(lo);
     }
 }
@@ -628,6 +681,9 @@ pub proof fn lemma_rn_cell_fma_bound(arch: TargetArch, b: int, x: SpecRat, negat
         ),
 {
     let p = spec_hw_profile(arch);
+    // Splitting on the target exposes the actual dyadics in each table.
+    // Neither coefficient is a free proof parameter. Both terms are
+    // nonnegative, so their sum covers either case of lemma_cell_error.
     let rel = dy_to_rat(p.f32_fma_rel);
     let sub = dy_to_rat(p.f32_subnormal_abs);
     match arch {
@@ -710,6 +766,9 @@ pub proof fn lemma_fma_singleton(arch: TargetArch, a: int, b: int, c: int) -> (y
     lemma_fma_exact(a, b, c);
     let x = fma_exact(a, b, c);
     let neg_zero = ((a >= t.sign_bit()) != (b >= t.sign_bit())) && c >= t.sign_bit();
+    // Construct y before considering any other word. Cell membership
+    // gives finiteness; the bound and 32-bit range discharge the remaining
+    // filter conditions. Uniqueness alone would also hold for an empty set.
     let y = lemma_rn_cell_exists(x, neg_zero);
     lemma_rn_cell_fma_bound(arch, y, x, neg_zero);
     lemma_layout(y);
@@ -770,6 +829,8 @@ proof fn fma_half_ulp_at_one(arch: TargetArch, a: int) -> (y: int)
             t.decode(0x3f800000) == 1real,
     ;
     let y = lemma_fma_singleton(arch, a, 0x3f800000, 0x33800000);
+    // The candidate a is exactly 2^-24 from the shifted ideal. Nearest
+    // cannot do worse; this is not a claim that every a has the spacing at one.
     lemma_fma_nearest(arch, a, 0x3f800000, 0x33800000, y, a);
     y
 }
@@ -819,6 +880,9 @@ proof fn fma_boundaries(arch: TargetArch)
         &&& t.castable(rat_real(last)) && rn_cell(t, 0x7f7fffff, last, false)
         &&& !t.castable(rat_real(fma_exact(0x7f7fffff, one, 0x73000000)))
     }) by (compute);
+    // Computation above checks the proposed cells without choosing a target.
+    // For each case, the singleton theorem supplies an allowed word on arch;
+    // uniqueness identifies that word with the concrete cell just checked.
     let one = 0x3f800000int;
     lemma_fma_exact(one, one, 0x33800000);
     let tie = lemma_fma_singleton(arch, one, one, 0x33800000);
@@ -892,6 +956,8 @@ pub proof fn lemma_max_singleton(arch: TargetArch, a: int, b: int) -> (y: int)
     } else {
         a
     };
+    // y is an operand, so it already lies on the finite grid. Relating the
+    // grid endpoint to the profile constant rules out max_f32's failure branch.
     lemma_f32_profile_range(arch, y);
     y
 }

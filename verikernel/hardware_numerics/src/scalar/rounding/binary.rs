@@ -1,8 +1,17 @@
 //! Explicitly rounded F32 addition, subtraction and multiplication.
+//!
+//! For each target and pair of finite inputs, first ask whether the exact
+//! operation is `castable`. If so, the corresponding singleton lemma returns
+//! a proof witness y. Every allowed word equals y, and y is no farther from
+//! the exact value than any finite competitor. Those are different comparisons:
+//! a competitor need not be an allowed result. See `lemma_binary_overflow`
+//! for the other branch and `lemma_binary_nonfinite` for excluded inputs.
 use super::*;
 
 verus! {
 
+// Transfer the guards expressed on real decodes to the rationals used by
+// the instruction filters. A product can be exact here yet not fit in F32.
 proof fn lemma_binary_exact(a: int, b: int)
     requires
         Storage::F32.finite(a),
@@ -53,6 +62,9 @@ proof fn lemma_subtrahend(arch: TargetArch, a: int, b: int) -> (neg: int)
     };
     lemma_layout(b);
     lemma_layout(neg);
+    // The fraction and exponent survive unchanged, including for subnormals.
+    // Thus the rational has the same denominator and negated numerator. This
+    // proves equality of the SpecRat records, not only of their real values.
     assert(neg % t.sign_bit() == b % t.sign_bit());
     broadcast use vstd::arithmetic::mul::lemma_mul_unary_negation;
 
@@ -96,6 +108,8 @@ proof fn lemma_binary_cell(arch: TargetArch, x: SpecRat, negative_zero: bool) ->
         TargetArch::Sm90 | TargetArch::Sm90a => {},
         TargetArch::Sm120 | TargetArch::Sm120a => {},
     }
+    // Check the coefficients in both target families before applying the FMA
+    // bound to x. That lemma takes any castable rational, not three operands.
     assert(p.f32_add_rel == p.f32_fma_rel && p.f32_mul_rel == p.f32_fma_rel);
     let y = lemma_rn_cell_exists(x, negative_zero);
     lemma_rn_cell_fma_bound(arch, y, x, negative_zero);
@@ -109,6 +123,8 @@ proof fn lemma_binary_cell(arch: TargetArch, x: SpecRat, negative_zero: bool) ->
     } by {
         lemma_rn_cell_nearest(y, c, x, negative_zero);
     }
+    // The zero with the required sign has distance zero. A distinct winner
+    // with that sign would have strictly positive magnitude, a contradiction.
     if rat_real(x) == 0real {
         let z = if negative_zero {
             Storage::F32.sign_bit()
@@ -134,6 +150,8 @@ proof fn lemma_singleton_result(result: ScalarResult, y: int)
         assert forall|c: int| #[trigger] codes.contains(c) implies c == y by {
             assert(result.allows(c));
         }
+        // Extensional equality compares membership. The universal premise
+        // excludes extra words; allows(y) supplies the reverse inclusion.
         assert(codes =~= set![y]);
     }
 }
@@ -214,6 +232,8 @@ pub proof fn lemma_sub_singleton(arch: TargetArch, a: int, b: int) -> (y: int)
                 }
         }),
 {
+    // Addition's two-negative test now requires a set sign bit on a and a
+    // clear sign bit on the original b. The real difference loses that detail.
     let neg = lemma_subtrahend(arch, a, b);
     lemma_add_singleton(arch, a, neg)
 }
@@ -338,6 +358,8 @@ proof fn binary_midpoints(arch: TargetArch)
         let t = Storage::F32;
         let half = binary_value(t, 0x3f000000);
         let down = rat_add(binary_value(t, 0x3f800000), binary_value(t, 0x33800000));
+        // Subtracting -2^-24 adds half a step to the odd code just above
+        // one. This time the even endpoint is the higher one, 0x3f800002.
         let up = rat_sub(binary_value(t, 0x3f800001), binary_value(t, 0xb3800000));
         &&& t.sign_bit() == 0x80000000
         &&& t.finite(0x3f800000) && t.finite(0x33800000)
@@ -383,6 +405,9 @@ proof fn binary_midpoints(arch: TargetArch)
 
 /// A separate multiply loses half a subnormal step. The fused sum instead
 /// lands exactly on a midpoint and rounds up to the smallest normal.
+/// Count in units of 2^-149: the product is 1/2 and the addend is 2^23 - 1.
+/// Round first and the product ties to 0, leaving the odd addend unchanged.
+/// Fuse and 2^23 - 1/2 ties to even 2^23. No input or output flush is involved.
 proof fn separate_and_fused(arch: TargetArch)
     ensures
         mul_rn_f32(arch, 1, 0x3f000000) == ScalarResult::Finite(set![0int]),
@@ -397,6 +422,8 @@ proof fn separate_and_fused(arch: TargetArch)
     lemma_significand(0x007fffff);
     lemma_f32_range(0x007fffff);
     lemma_scale(103);
+    // The addend itself competes at zero distance. Either strict ordering
+    // of the same-sign codes would contradict that exact match.
     let y = lemma_add_singleton(arch, 0, 0x007fffff);
     if y < 0x007fffff {
         lemma_f32_magnitude_order(y, 0x007fffff);
@@ -407,6 +434,9 @@ proof fn separate_and_fused(arch: TargetArch)
 
 /// Max finite plus a quarter spacing still rounds to max finite. The
 /// midpoint itself is outside the castable interval on either side.
+/// The last step is 2^104; 0x72800000 contributes 2^102 and 0x73000000
+/// contributes 2^103. This distinguishes overflow of finite arithmetic
+/// from an infinity or NaN already present in an input.
 proof fn binary_limits(arch: TargetArch)
     ensures
         add_rn_f32(arch, 0x7f7fffff, 0x72800000) == ScalarResult::Finite(set![0x7f7fffffint]),
