@@ -21,6 +21,10 @@
 //! Reading an uninitialized register or predicate faults. Reading an out-of-range register
 //! operand faults.
 //!
+//! F32 arithmetic: `FmaRnF32` and `MaxF32` use the target's scalar relations. Each
+//! successful arithmetic step consumes one dynamic choice, even on a loop revisit. A
+//! definite exceptional result and an unsupported numerical case are distinct faults.
+//!
 //! Memory instructions: `LdGlobalF32` reads four little-endian bytes from an aligned 64-bit
 //! address into raw F32 bits; `StGlobalF32` stores four little-endian bytes. Every loaded
 //! byte must already be present in the partial byte map; otherwise the first missing byte
@@ -77,6 +81,8 @@
 //! 4. Compose per-thread results only after adding the required inter-thread memory,
 //!    synchronization, and specification obligations at a higher layer. This layer does
 //!    not assert final-kernel correctness or authorize `PASS`.
+pub mod scalar;
+
 use crate::ir::*;
 use crate::machine::*;
 use verikernel_spec_model::{CmpOp, TargetArch};
@@ -105,6 +111,8 @@ pub ghost enum StepFault {
     UninitializedRegister { bank: RegisterBank, id: u32 },
     UnboundParam { param_id: u32 },
     UnsupportedInstruction,
+    ExceptionalScalar,
+    UnsupportedScalar,
     MisalignedAccess { addr: int, align_bytes: int },
     AddressOutOfRange { addr: int, width_bytes: int },
     UninitializedRead { addr: int },
@@ -181,6 +189,8 @@ pub open spec fn spec_fault_eq(a: StepFault, b: StepFault) -> bool {
         (StepFault::UnboundParam { param_id: pa }, StepFault::UnboundParam { param_id: pb }) => pa
             == pb,
         (StepFault::UnsupportedInstruction, StepFault::UnsupportedInstruction) => true,
+        (StepFault::ExceptionalScalar, StepFault::ExceptionalScalar)
+        | (StepFault::UnsupportedScalar, StepFault::UnsupportedScalar) => true,
         (
             StepFault::MisalignedAccess { addr: aa, align_bytes: la },
             StepFault::MisalignedAccess { addr: ab, align_bytes: lb },
@@ -854,8 +864,8 @@ pub open spec fn spec_commit_p(
     }
 }
 
-/// Exact set of `KernelInst` variants covered by `spec_exec_inst`.
-pub open spec fn spec_supported_inst(inst: KernelInst) -> bool {
+/// Instructions without floating-point arithmetic or narrowing.
+pub open spec fn spec_transport_inst(inst: KernelInst) -> bool {
     match inst {
         KernelInst::LoadParamU32 { .. }
         | KernelInst::LoadParamU64 { .. }
@@ -882,6 +892,11 @@ pub open spec fn spec_supported_inst(inst: KernelInst) -> bool {
         | KernelInst::StGlobalF32 { .. } => true,
         _ => false,
     }
+}
+
+/// Operational coverage is broader than the non-rounding satisfaction contract.
+pub open spec fn spec_supported_inst(inst: KernelInst) -> bool {
+    spec_transport_inst(inst) || inst is FmaRnF32 || inst is MaxF32
 }
 
 /// Executes one supported instruction without changing `pc`. Every unsupported variant
@@ -915,6 +930,13 @@ pub open spec fn spec_exec_inst(inst: KernelInst, ctx: ThreadContext, s: ThreadS
         },
         KernelInst::MovF32 { dst_f, src_f32 } => {
             spec_commit_f(s, dst_f, spec_read_f32_operand(src_f32, s.f))
+        },
+        KernelInst::FmaRnF32 { dst_f, .. } | KernelInst::MaxF32 { dst_f, .. } => {
+            spec_commit_f(
+                ThreadState { scalar_ordinal: s.scalar_ordinal + 1, ..s },
+                dst_f,
+                scalar::spec_scalar_word(inst, ctx, s),
+            )
         },
         KernelInst::AddU32 { dst_r, lhs_r, rhs_u32 } => {
             spec_commit_r(s, dst_r, spec_eval_add_u32(s, lhs_r, rhs_u32))
@@ -1371,6 +1393,7 @@ proof fn lemma_fault_eq_refl(a: StepFault)
         StepFault::UninitializedRegister { .. } => {},
         StepFault::UnboundParam { .. } => {},
         StepFault::UnsupportedInstruction => {},
+        StepFault::ExceptionalScalar | StepFault::UnsupportedScalar => {},
         StepFault::MisalignedAccess { .. } => {},
         StepFault::AddressOutOfRange { .. } => {},
         StepFault::UninitializedRead { .. } => {},
@@ -1392,6 +1415,7 @@ proof fn lemma_fault_eq_sym(a: StepFault, b: StepFault)
         StepFault::UninitializedRegister { .. } => {},
         StepFault::UnboundParam { .. } => {},
         StepFault::UnsupportedInstruction => {},
+        StepFault::ExceptionalScalar | StepFault::UnsupportedScalar => {},
         StepFault::MisalignedAccess { .. } => {},
         StepFault::AddressOutOfRange { .. } => {},
         StepFault::UninitializedRead { .. } => {},
@@ -1414,6 +1438,7 @@ proof fn lemma_fault_eq_trans(a: StepFault, b: StepFault, c: StepFault)
         StepFault::UninitializedRegister { .. } => {},
         StepFault::UnboundParam { .. } => {},
         StepFault::UnsupportedInstruction => {},
+        StepFault::ExceptionalScalar | StepFault::UnsupportedScalar => {},
         StepFault::MisalignedAccess { .. } => {},
         StepFault::AddressOutOfRange { .. } => {},
         StepFault::UninitializedRead { .. } => {},
@@ -2569,6 +2594,14 @@ pub proof fn lemma_exec_inst_result_well_formed(
             }
             lemma_commit_f_preserves_shape(s, dst_f, spec_load_global_f32(s, addr_rd));
         },
+        KernelInst::FmaRnF32 { dst_f, .. } | KernelInst::MaxF32 { dst_f, .. } => {
+            scalar::lemma_scalar_word(inst, ctx, s);
+            lemma_commit_f_preserves_shape(
+                ThreadState { scalar_ordinal: s.scalar_ordinal + 1, ..s },
+                dst_f,
+                scalar::spec_scalar_word(inst, ctx, s),
+            );
+        },
         KernelInst::StGlobalF32 { addr_rd, val_f } => {
             lemma_store_global_f32_preserves_shape(s, addr_rd, val_f);
         },
@@ -2594,8 +2627,6 @@ pub proof fn lemma_unsupported_inst_faults(inst: KernelInst, ctx: ThreadContext,
         | KernelInst::AddF32 { .. }
         | KernelInst::SubF32 { .. }
         | KernelInst::MulF32 { .. }
-        | KernelInst::FmaRnF32 { .. }
-        | KernelInst::MaxF32 { .. }
         | KernelInst::Ex2ApproxF32 { .. }
         | KernelInst::RcpApproxFtzF32 { .. }
         | KernelInst::CvtRnBf16x2F32 { .. }

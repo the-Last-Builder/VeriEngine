@@ -103,7 +103,7 @@ pub open spec fn kernel_program_valid(p: &KernelProgram, l: &CoreLaunch) -> bool
     &&& spec_labels_unique(lines) && spec_branches_well_scoped(lines)
     &&& forall|i: int|
         0 <= i < lines.len() ==> match #[trigger] lines[i] {
-            FlatPtxLine::Inst { inst } => spec_supported_inst(inst) && match inst {
+            FlatPtxLine::Inst { inst } => spec_transport_inst(inst) && match inst {
                 KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
                 KernelInst::LoadParamU32 { .. } => false,
                 _ => true,
@@ -183,7 +183,7 @@ pub open spec fn f32_transport_algebraic(s: &OpSpec, inp: &InputState, exec: &Ex
         }
 }
 
-/// `spec_supported_inst` has no floating arithmetic or narrowing: the only floating data
+/// `spec_transport_inst` has no floating arithmetic or narrowing: the only floating data
 /// paths are F32 loads, moves, selects and stores. Thus no accumulator can be narrower
 /// than F32. The observation uses that fixed precision, not one supplied by a proof.
 pub open spec fn kernel_return(
@@ -490,7 +490,7 @@ pub proof fn lemma_kernel_nonvacuous(s: &OpSpec, p: &KernelProgram, l: &CoreLaun
     let n = choose|n: nat| kernel_return(s, p, &inp, ctx, mem, n);
 }
 
-/// Even an unreachable instruction without operational semantics is outside this contract.
+/// Even unreachable instructions outside the transport subset are excluded from satisfaction.
 /// This is a scope boundary, not evidence of a faulty hardware execution.
 pub proof fn lemma_unsupported_line_excluded(
     s: &OpSpec,
@@ -502,11 +502,11 @@ pub proof fn lemma_unsupported_line_excluded(
     requires
         0 <= i < kernel_lines(p).len(),
         kernel_lines(p)[i] == (FlatPtxLine::Inst { inst }),
-        !spec_supported_inst(inst),
+        !spec_transport_inst(inst),
     ensures
         !kernel_satisfies_spec(s, p, l),
 {
-    hide(spec_supported_inst);
+    hide(spec_transport_inst);
     hide(kernel_lines);
 }
 
@@ -897,6 +897,7 @@ proof fn lemma_identity_transport_control(
 {
     hide(kernel_lines);
     hide(identity_test_lines);
+    hide(buffer_input_ok);
     hide(kernel_satisfies_spec);
     hide(math_well_formed);
     hide(domain_well_formed);

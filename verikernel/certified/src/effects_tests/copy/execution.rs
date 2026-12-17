@@ -97,7 +97,7 @@ pub(super) proof fn lemma_copy_program_valid(s: &OpSpec, p: &KernelProgram, l: &
     lemma_copy_lowering(p);
     let lines = kernel_lines(p);
     assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
-        FlatPtxLine::Inst { inst } => spec_supported_inst(inst) && match inst {
+        FlatPtxLine::Inst { inst } => spec_transport_inst(inst) && match inst {
             KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
             KernelInst::LoadParamU32 { .. } => false,
             _ => true,
