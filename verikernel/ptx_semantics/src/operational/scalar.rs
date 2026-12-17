@@ -429,6 +429,8 @@ proof fn lemma_fma_example_results()
             let arch = TargetArch::Sm120a;
             let fused = fma_rn_f32(arch, 0x3f800001, 0x3f7ffffe, 0xbf800000);
             &&& fused.allows(0xa8800000) && !fused.allows(0)
+            &&& mul_rn_f32(arch, 0x3f800001, 0x3f7ffffe).allows(0x3f800000)
+            &&& add_rn_f32(arch, 0x3f800000, 0xbf800000).allows(0)
             &&& fma_rn_f32(arch, 0x7f7fffff, 0x40000000, 0) is Exceptional
             &&& fma_rn_f32(arch, 0x7f800000, 0x40000000, 0) is Unsupported
         }),
@@ -445,16 +447,31 @@ proof fn lemma_fma_example_results()
     assert({
         let t = Storage::F32;
         let p = spec_hw_profile(TargetArch::Sm120a);
-        let fused = rat_add(
-            rat_mul(binary_value(t, 0x3f800001), binary_value(t, 0x3f7ffffe)),
-            binary_value(t, 0xbf800000),
-        );
+        let prod = rat_mul(binary_value(t, 0x3f800001), binary_value(t, 0x3f7ffffe));
+        let one = binary_value(t, 0x3f800000);
+        let separate = rat_add(one, binary_value(t, 0xbf800000));
+        let fused = rat_add(prod, binary_value(t, 0xbf800000));
         let large = rat_add(
             rat_mul(binary_value(t, 0x7f7fffff), binary_value(t, 0x40000000)),
             binary_value(t, 0),
         );
         &&& t.sign_bit() == 0x80000000 && t.finite(0x3f800001) && t.finite(0x3f7ffffe) && t.finite(
             0xbf800000,
+        )
+        &&& t.finite(0x3f800000) && t.castable(prod.num as real / prod.den as real)
+        &&& rn_cell(t, 0x3f800000, prod, false)
+        &&& spec_hw_f32_round_axiom(one, prod, p.f32_mul_rel, p.f32_subnormal_abs)
+        &&& t.castable(separate.num as real / separate.den as real) && rn_cell(
+            t,
+            0,
+            separate,
+            false,
+        )
+        &&& spec_hw_f32_round_axiom(
+            binary_value(t, 0),
+            separate,
+            p.f32_add_rel,
+            p.f32_subnormal_abs,
         )
         &&& t.castable(fused.num as real / fused.den as real)
         &&& rn_cell(t, 0xa8800000, fused, false) && !rn_cell(t, 0, fused, false)
@@ -476,6 +493,8 @@ proof fn lemma_fma_example_results()
 /// destination aliases the addend. Overflow is a different fault from infinity input.
 proof fn example_fma_rn_f32() {
     hide(fma_rn_f32);
+    hide(add_rn_f32);
+    hide(mul_rn_f32);
     reveal(spec_scalar_result);
     lemma_fma_example_results();
     let ctx = ThreadContext {
@@ -498,6 +517,36 @@ proof fn example_fma_rn_f32() {
     assert(spec_step(lines, ctx, s) == StepOutcome::Next(t));
     assert(t.pc == 1 && t.scalar_ordinal == 1 && t.f[2] == Some(0xa8800000int));
     assert(spec_step(lines, ctx, t) == StepOutcome::Terminated(t));
+
+    let mul = KernelInst::MulRnF32 {
+        dst_f: ex_f(0),
+        lhs_f: ex_f(0),
+        rhs_f32: F32Operand::Reg { reg: ex_f(1) },
+    };
+    let add = KernelInst::AddRnF32 {
+        dst_f: ex_f(2),
+        lhs_f: ex_f(0),
+        rhs_f32: F32Operand::Reg { reg: ex_f(2) },
+    };
+    let split = seq![ex_inst(mul), ex_inst(add), FlatPtxLine::Ret];
+    let requests = spec_with_choices(
+        ctx,
+        |k: nat|
+            if k == 0 {
+                0x3f800000int
+            } else {
+                0int
+            },
+    );
+    lemma_scalar_step(split, requests, s, mul, ex_f(0), 0);
+    let product = spec_next_state(split, requests, s);
+    assert(spec_is_next(split, requests, s) && product.f[0] == Some(0x3f800000int));
+    lemma_scalar_step(split, requests, product, add, ex_f(2), 1);
+    let sum = spec_next_state(split, requests, product);
+    assert(spec_is_next(split, requests, product) && sum.scalar_ordinal == 2);
+    assert(sum.f[2] == Some(0int) && sum.f[2] != t.f[2] && !r.allows(sum.f[2]->Some_0));
+    assert(spec_step(split, requests, sum) == StepOutcome::Terminated(sum));
+
     let overflow = ThreadState {
         f: seq![Some(0x7f7fffffint), Some(0x40000000int), Some(0int)],
         ..init

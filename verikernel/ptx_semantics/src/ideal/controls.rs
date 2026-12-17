@@ -1,4 +1,4 @@
-//! Exact transfer controls and a fetched FMA, maximum and store on one physical trace.
+//! Exact transfer controls and fetched scalar arithmetic on concrete physical traces.
 use super::*;
 use crate::operational::scalar::*;
 use verikernel_hardware_numerics::scalar::rounding::*;
@@ -277,6 +277,190 @@ proof fn lemma_half_ulp_trace(ctx: ThreadContext, increment: bool) {
     assert(observed != formula);
     assert(tolerance_holds(&absolute_budget((-24) as i64), observed, exact(formula)));
     assert(!tolerance_holds(&absolute_budget((-25) as i64), observed, exact(formula)));
+}
+
+proof fn lemma_binary_results()
+    ensures
+        ({
+            let arch = TargetArch::Sm90a;
+            &&& add_rn_f32(arch, 0x3f800000, 0x33800000).allows(0x3f800000)
+            &&& !add_rn_f32(arch, 0x3f800000, 0x33800000).allows(0x3f800001)
+            &&& sub_rn_f32(arch, 0x3f800000, 0x3f800000).allows(0)
+            &&& !sub_rn_f32(arch, 0x3f800000, 0x3f800000).allows(0x80000000)
+            &&& mul_rn_f32(arch, 0, 0xbf800000).allows(0x80000000)
+            &&& !mul_rn_f32(arch, 0, 0xbf800000).allows(0)
+        }),
+        Storage::F32.finite(0xbf800000),
+        Storage::F32.decode(0xbf800000) == -1real,
+        Storage::F32.finite(0x80000000),
+        Storage::F32.decode(0x80000000) == 0real,
+{
+    reveal(vstd::arithmetic::power::pow);
+    reveal(dy_int_to_rat);
+    reveal(dy_to_rat);
+    reveal(rat_mul);
+    reveal(rat_add);
+    reveal(rat_sub);
+    reveal(rat_abs);
+    reveal(rat_lt);
+    reveal(rat_le);
+    assert({
+        let t = Storage::F32;
+        let p = spec_hw_profile(TargetArch::Sm90a);
+        let one = binary_value(t, 0x3f800000);
+        let neg = binary_value(t, 0xbf800000);
+        let sum = rat_add(one, binary_value(t, 0x33800000));
+        let diff = rat_add(one, neg);
+        let prod = rat_mul(binary_value(t, 0), neg);
+        &&& t.sign_bit() == 0x80000000 && t.finite(0xbf800000) && t.decode(0xbf800000) == -1real
+        &&& t.finite(0x80000000) && t.decode(0x80000000) == 0real
+        &&& t.castable(rat_real(sum)) && rn_cell(t, 0x3f800000, sum, false)
+        &&& !rn_cell(t, 0x3f800001, sum, false)
+        &&& spec_hw_f32_round_axiom(one, sum, p.f32_add_rel, p.f32_subnormal_abs)
+        &&& t.castable(rat_real(diff)) && rn_cell(t, 0, diff, false) && !rn_cell(
+            t,
+            0x80000000,
+            diff,
+            false,
+        )
+        &&& spec_hw_f32_round_axiom(binary_value(t, 0), diff, p.f32_add_rel, p.f32_subnormal_abs)
+        &&& t.castable(rat_real(prod)) && rn_cell(t, 0x80000000, prod, true) && !rn_cell(
+            t,
+            0,
+            prod,
+            true,
+        )
+        &&& spec_hw_f32_round_axiom(
+            binary_value(t, 0x80000000),
+            prod,
+            p.f32_mul_rel,
+            p.f32_subnormal_abs,
+        )
+    }) by (compute);
+    lemma_operands();
+    vstd::set_lib::lemma_int_range(0, 0x100000000);
+    broadcast use ScalarResult::lemma_from_codes;
+
+}
+
+/// (1 + 2^-24 - 1) * -1. A tie rounds to one, cancellation yields +0 and the
+/// product is -0. The ideal prefix retains the increment across both aliased reads.
+proof fn lemma_binary_trace(base: ThreadContext) {
+    hide(spec_exec_inst);
+    hide(spec_scalar_word);
+    hide(add_rn_f32);
+    hide(sub_rn_f32);
+    hide(mul_rn_f32);
+    hide(Storage::finite);
+    hide(Storage::decode);
+    reveal(spec_scalar_result);
+    lemma_operands();
+    lemma_binary_results();
+    let ctx = ThreadContext {
+        target_arch: TargetArch::Sm90a,
+        scalar_choices: |k: nat|
+            if k == 0 {
+                0x3f800000int
+            } else if k == 1 {
+                0int
+            } else {
+                0x80000000int
+            },
+        ..base
+    };
+    let dst = RegF32 { id: 0 };
+    let add = KernelInst::AddRnF32 {
+        dst_f: dst,
+        lhs_f: dst,
+        rhs_f32: F32Operand::Bits { bits: 0x33800000 },
+    };
+    let sub = KernelInst::SubRnF32 { dst_f: dst, lhs_f: dst, rhs_f: RegF32 { id: 1 } };
+    let mul = KernelInst::MulRnF32 {
+        dst_f: dst,
+        lhs_f: dst,
+        rhs_f32: F32Operand::Bits { bits: 0xbf800000 },
+    };
+    let lines = seq![
+        FlatPtxLine::Inst { inst: add },
+        FlatPtxLine::Inst { inst: sub },
+        FlatPtxLine::Inst { inst: mul },
+        FlatPtxLine::Ret,
+    ];
+    assert(spec_supported_inst(add) && spec_supported_inst(sub) && spec_supported_inst(mul));
+    assert(!transport_lines(lines));
+    let s = operands(true);
+    assert(spec_state_well_formed(s));
+    lemma_scalar_step(lines, ctx, s, add, dst, 0);
+    let a = spec_next_state(lines, ctx, s);
+    assert(spec_is_next(lines, ctx, s) && a.f[0] == Some(0x3f800000int) && a.scalar_ordinal == 1);
+    lemma_scalar_step(lines, ctx, a, sub, dst, 1);
+    let b = spec_next_state(lines, ctx, a);
+    assert(spec_is_next(lines, ctx, a) && b.f[0] == Some(0int) && b.scalar_ordinal == 2);
+    lemma_scalar_step(lines, ctx, b, mul, dst, 2);
+    let end = spec_next_state(lines, ctx, b);
+    assert(spec_is_next(lines, ctx, b) && end.f[0] == Some(0x80000000int) && end.scalar_ordinal
+        == 3);
+    reveal_with_fuel(spec_trace_ends, 4);
+    reveal_with_fuel(spec_trace_state_after, 4);
+    assert(spec_trace_ends(lines, ctx, s, 3, StepOutcome::Terminated(end)));
+    let d = two(-24);
+    let va = with_result(1real + d);
+    let vb = with_result(d);
+    let vc = with_result(-d);
+    assert(ideal_after(lines, ctx, s, 0) == Some(empty_ideal()));
+    assert(ideal_transfer(add, s, empty_ideal()) == Some(va));
+    assert(ideal_after(lines, ctx, s, 1) == Some(va));
+    assert(va.regs.insert(0, d) =~= vb.regs);
+    assert(ideal_transfer(sub, a, va) == Some(vb));
+    assert(ideal_after(lines, ctx, s, 2) == Some(vb));
+    assert(vb.regs.insert(0, -d) =~= vc.regs);
+    assert(d * -1real == -d) by (nonlinear_arith);
+    assert(ideal_transfer(mul, b, vb) == Some(vc));
+    assert(ideal_after(lines, ctx, s, 3) == Some(vc));
+    assert(ideal_reg(end, vc, dst) == Some(-d));
+    assert(Storage::F32.decode(end.f[0]->Some_0) != -d);
+}
+
+/// Nonfinite immediates and overflow are different faults. Neither commits a
+/// value or choice, and even a defined exact product cannot rescue the prefix.
+proof fn lemma_binary_faults(ctx: ThreadContext) {
+    reveal(spec_scalar_result);
+    reveal(vstd::arithmetic::power::pow);
+    reveal(dy_int_to_rat);
+    reveal(rat_mul);
+    assert({
+        let t = Storage::F32;
+        let large = rat_mul(binary_value(t, 0x7f7fffff), binary_value(t, 0x40000000));
+        &&& !t.finite(0x7fc00000) && t.finite(0x7f7fffff) && t.finite(0x40000000)
+        &&& !t.castable(rat_real(large))
+    }) by (compute);
+    let s = spec_set_f(operands(true), 0, 0x7f7fffff);
+    let dst = RegF32 { id: 0 };
+    let add = KernelInst::AddRnF32 {
+        dst_f: dst,
+        lhs_f: dst,
+        rhs_f32: F32Operand::Bits { bits: 0x7fc00000 },
+    };
+    let mul = KernelInst::MulRnF32 {
+        dst_f: dst,
+        lhs_f: dst,
+        rhs_f32: F32Operand::Bits { bits: 0x40000000 },
+    };
+    let nan = seq![FlatPtxLine::Inst { inst: add }];
+    let overflow = seq![FlatPtxLine::Inst { inst: mul }];
+    lemma_scalar_step(nan, ctx, s, add, dst, 0);
+    lemma_scalar_step(overflow, ctx, s, mul, dst, 0);
+    assert(spec_step(nan, ctx, s) == StepOutcome::Faulted(s, StepFault::UnsupportedScalar));
+    assert(spec_step(overflow, ctx, s) == StepOutcome::Faulted(s, StepFault::ExceptionalScalar));
+    assert(ideal_transfer(add, s, empty_ideal()) is None);
+    assert(ideal_transfer(mul, s, empty_ideal()) is Some);
+    assert(ideal_after(nan, ctx, s, 1) is None);
+    assert(ideal_after(overflow, ctx, s, 1) is None);
+    let uninit = ThreadState { f: s.f.update(0, None), ..s };
+    assert(spec_step(nan, ctx, uninit) == StepOutcome::Faulted(
+        uninit,
+        StepFault::UninitializedRegister { bank: RegisterBank::F32, id: 0 },
+    ));
 }
 
 /// The next FMA accumulates both increments. Max must distinguish two different
