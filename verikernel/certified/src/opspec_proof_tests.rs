@@ -13,7 +13,6 @@ use vstd::arithmetic::power::lemma_pow0;
 #[cfg(verus_only)]
 use vstd::arithmetic::power2::{lemma2_to64, lemma_pow2, lemma_pow2_unfold, pow2};
 
-#[cfg(verus_only)]
 verus! {
 
 pub open spec fn is_one_real_expr(e: &Expr) -> bool {

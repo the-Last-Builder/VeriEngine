@@ -1854,7 +1854,7 @@ mod tests {
 
     #[test]
     fn expr_normalize_and_algebra_exact() {
-        let raw = LinearExpr {
+        let unsorted = LinearExpr {
             terms: vec![
                 LinearTerm {
                     coeff: 3,
@@ -1884,7 +1884,7 @@ mod tests {
             ],
             constant: 7,
         };
-        let norm = expr_normalize(&raw).expect("normalizes");
+        let norm = expr_normalize(&unsorted).expect("normalizes");
         assert_eq!(norm.constant, 7);
         assert_eq!(
             norm.terms,

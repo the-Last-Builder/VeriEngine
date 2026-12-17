@@ -411,8 +411,8 @@ fn increment(x: &SymInt, id: u32) -> (ok: bool)
     proof {
         reveal_with_fuel(eval_sym_int, 2);
     }
-    matches!(&**lhs,SymInt::RingStage {ring_id} if *ring_id == id)
-        && matches!(&**rhs,SymInt::Const {val:1})
+    let same_ring = matches!(&**lhs, SymInt::RingStage {ring_id} if *ring_id == id);
+    same_ring && matches!(&**rhs, SymInt::Const {val:1})
 }
 
 fn wrap(p: &PredFact, n: u32, id: u32) -> (ok: bool)
