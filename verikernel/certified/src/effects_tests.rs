@@ -1,0 +1,577 @@
+//! Construct a Vec-backed OpSpec and pointer declaration under Verus only. The program
+//! broadcasts the protected first element of a two-word InOut vector to its second element.
+use verikernel_ptx_semantics::effects::*;
+use verikernel_ptx_semantics::ir::*;
+use verikernel_ptx_semantics::operational::*;
+use verikernel_spec_model::opspec::expr::expr_sort;
+use verikernel_spec_model::opspec::semantics::*;
+use verikernel_spec_model::opspec::tensor::*;
+use verikernel_spec_model::opspec::*;
+use verikernel_spec_model::{CoreParamDecl, CoreParamKind};
+use vstd::arithmetic::power2::{lemma2_to64, pow2};
+use vstd::prelude::*;
+
+verus! {
+
+spec fn context() -> ThreadContext {
+    ThreadContext {
+        coords: ThreadCoords {
+            tid_x: 0,
+            tid_y: 0,
+            tid_z: 0,
+            lane_id: 0,
+            cta_x: 0,
+            cta_y: 0,
+            cta_z: 0,
+            ncta_x: 1,
+            ncta_y: 1,
+            ncta_z: 1,
+        },
+        params_u32: Map::empty(),
+        params_u64: Map::empty().insert(0u32, 16u64),
+    }
+}
+
+spec fn initial(low: u8) -> ThreadState {
+    let mem = Map::empty().insert(16, low as int).insert(17, 0).insert(18, 128).insert(19, 63);
+    spec_initial_state_for_counts(0, 0, 0, 3, 1, spec_store_u32_le(mem, 20, 0))
+}
+
+spec fn input(low: u8) -> InputState {
+    InputState {
+        dims: |_: u32| 0int,
+        scalar_bits: |_: u32| 0int,
+        tensors: |_: u32|
+            bit_tensor(
+                seq![2int],
+                true,
+                |p: Shape|
+                    if p[0] == 0 {
+                        0x3f800000 + low as int
+                    } else {
+                        0
+                    },
+            ),
+    }
+}
+
+proof fn lemma_initial(low: u8)
+    ensures
+        spec_state_well_formed(initial(low)),
+        spec_bytes_initialized(initial(low).mem, 16, 4),
+        spec_bytes_initialized(initial(low).mem, 20, 4),
+        spec_load_u32_le(initial(low).mem, 16) == 0x3f800000 + low as int,
+        spec_load_u32_le(initial(low).mem, 20) == 0,
+{
+    reveal_with_fuel(spec_bytes_initialized, 5);
+    let mem = initial(low).mem;
+    assert forall|a: int| #[trigger] mem.dom().contains(a) implies 0 <= a < 18446744073709551616
+        && 0 <= mem[a] < 256 by {
+        assert(16 <= a < 24);
+    }
+}
+
+proof fn lemma_binding(s: &OpSpec, params: Seq<CoreParamDecl>, low: u8)
+    requires
+        well_formed(s),
+        s.domain.dims@.len() == 0,
+        s.domain.scalars@.len() == 0,
+        s.domain.constraints@.len() == 0,
+        s.domain.buffers@.len() == 1,
+        s.domain.buffers@[0].dtype == Storage::F32,
+        s.domain.buffers@[0].shape@ == seq![Extent::Const { val: 2 }],
+        s.domain.buffers@[0].value_range is None,
+        s.domain.buffers@[0].elem_invariant is None,
+        s.effects.access@ == seq![Access::InOut],
+        params.len() == 1,
+        params[0].param_id == 0,
+        params[0].kind == (CoreParamKind::Ptr { buf_id: 0 }),
+    ensures
+        f32_binding(s, &input(low), params, context(), initial(low).mem),
+        buffer_shape(s, &input(low), 0) == seq![2int],
+{
+    let inp = input(low);
+    let ctx = context();
+    let mem = initial(low).mem;
+    lemma_initial(low);
+    assert(buffer_shape(s, &inp, 0) =~= seq![2int]);
+    lemma2_to64();
+    assert(pow2(31) == 0x80000000);
+    assert(pow2(32) == 0x100000000);
+    assert(Storage::F32.sign_bit() == 0x80000000);
+    assert((0x3f800000 + low as int) % 0x80000000 == 0x3f800000 + low as int);
+    assert(Storage::F32.finite(0x3f800000 + low as int));
+    assert(Storage::F32.finite(0));
+    assert(buffer_input_ok(s, &inp, 0));
+    assert(input_valid(s, &inp));
+    assert forall|b: u32, p: Shape| #[trigger] f32_cell(s, &inp, b, p) implies {
+        let addr = f32_address(ctx, b, p);
+        &&& spec_bytes_initialized(mem, addr, 4)
+        &&& spec_load_u32_le(mem, addr) == old_bits(&inp, b as int, p)
+    } by {
+        assert(b == 0 && (p[0] == 0 || p[0] == 1));
+    }
+}
+
+// Omitting the store skips the required update; a second store can target either word or the
+// first unowned address. All variants execute the same load from the bound parameter.
+spec fn broadcast_lines(stores: nat, extra: u64) -> Seq<FlatPtxLine> {
+    let base = Reg64 { id: 0 };
+    let dst = Reg64 { id: 1 };
+    let other = Reg64 { id: 2 };
+    let value = RegF32 { id: 0 };
+    let prefix = seq![
+        FlatPtxLine::Inst { inst: KernelInst::LoadParamU64 { dst_rd: base, param_id: 0 } },
+        FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { dst_f: value, addr_rd: base } },
+        FlatPtxLine::Inst { inst: KernelInst::AddU64Imm { dst_rd: dst, lhs_rd: base, imm64: 4 } },
+        FlatPtxLine::Inst {
+            inst: KernelInst::AddU64Imm { dst_rd: other, lhs_rd: base, imm64: extra },
+        },
+    ];
+    let store = FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { addr_rd: dst, val_f: value } };
+    let second = FlatPtxLine::Inst {
+        inst: KernelInst::StGlobalF32 { addr_rd: other, val_f: value },
+    };
+    prefix + if stores == 0 {
+        seq![FlatPtxLine::Ret]
+    } else if stores == 1 {
+        seq![store, FlatPtxLine::Ret]
+    } else {
+        seq![store, second, FlatPtxLine::Ret]
+    }
+}
+
+proof fn lemma_load_prefix(low: u8, stores: nat, extra: u64)
+    requires
+        stores <= 2,
+        extra == 0 || extra == 4 || extra == 8,
+    ensures
+        ({
+            let lines = broadcast_lines(stores, extra);
+            let ctx = context();
+            let s = initial(low);
+            let t = spec_next_state(lines, ctx, s);
+            let u = spec_next_state(lines, ctx, t);
+            let v = spec_next_state(lines, ctx, u);
+            let w = spec_next_state(lines, ctx, v);
+            &&& spec_is_next(lines, ctx, s) && spec_step_mem_event(lines, ctx, s, 0) == None
+            &&& spec_is_next(lines, ctx, t) && spec_step_mem_event(lines, ctx, t, 1) == Some(
+                MemoryEvent {
+                    step_index: 1,
+                    pc: 1,
+                    addr: 16,
+                    width: 4,
+                    is_write: false,
+                    bytes: spec_mem_bytes_le(s.mem, 16),
+                },
+            )
+            &&& spec_is_next(lines, ctx, u) && spec_step_mem_event(lines, ctx, u, 2) == None
+            &&& spec_is_next(lines, ctx, v) && spec_step_mem_event(lines, ctx, v, 3) == None
+            &&& w.pc == 4 && w.mem == s.mem
+            &&& spec_current_rd(w, Reg64 { id: 1 }) == Ok(20int)
+            &&& spec_current_rd(w, Reg64 { id: 2 }) == Ok(16 + extra as int)
+            &&& spec_current_f(w, RegF32 { id: 0 }) == Ok(0x3f800000 + low as int)
+        }),
+{
+    reveal_with_fuel(spec_first_uninit_byte, 5);
+    let lines = broadcast_lines(stores, extra);
+    let ctx = context();
+    let s = initial(low);
+    let word = 0x3f800000 + low as int;
+    lemma_initial(low);
+    assert(spec_first_uninit_byte(s.mem, 16, 4) == None);
+    let t = spec_next_state(lines, ctx, s);
+    assert(t.pc == 1 && t.rd[0] == Some(16int));
+    let u = spec_next_state(lines, ctx, t);
+    assert(u.pc == 2 && u.f[0] == Some(word));
+    let v = spec_next_state(lines, ctx, u);
+    assert(v.pc == 3 && v.rd[1] == Some(20int));
+    let w = spec_next_state(lines, ctx, v);
+    assert(w.pc == 4 && w.rd[2] == Some(16 + extra as int));
+}
+
+proof fn lemma_copy_bytes(low: u8, extra: u64)
+    requires
+        extra == 0 || extra == 4 || extra == 8,
+    ensures
+        ({
+            let word = 0x3f800000 + low as int;
+            let mem = initial(low).mem;
+            let first = spec_store_u32_le(mem, 20, word);
+            let second = spec_store_u32_le(first, 16 + extra as int, word);
+            &&& spec_u32_le_bytes(word) == spec_mem_bytes_le(mem, 16)
+            &&& spec_load_u32_le(first, 16) == word && spec_load_u32_le(first, 20) == word
+            &&& spec_load_u32_le(second, 16) == word && spec_load_u32_le(second, 20) == word
+            &&& extra == 0 ==> first == second
+        }),
+{
+    let word = 0x3f800000 + low as int;
+    let mem = initial(low).mem;
+    let first = spec_store_u32_le(mem, 20, word);
+    assert(spec_u32_le_bytes(word) =~= spec_mem_bytes_le(mem, 16));
+    assert(word % 256 == low as int);
+    assert((word / 256) % 256 == 0);
+    assert((word / 65536) % 256 == 128);
+    assert((word / 16777216) % 256 == 63);
+    if extra == 0 {
+        assert(spec_store_u32_le(first, 16, word) =~= first);
+    } else if extra == 4 {
+        assert(spec_store_u32_le(first, 20, word) =~= first);
+    }
+}
+
+proof fn lemma_store_suffix(low: u8, stores: nat, extra: u64, w: ThreadState)
+    requires
+        stores <= 2,
+        extra == 0 || extra == 4 || extra == 8,
+        w.pc == 4,
+        w.mem == initial(low).mem,
+        spec_current_rd(w, Reg64 { id: 1 }) == Ok(20int),
+        spec_current_rd(w, Reg64 { id: 2 }) == Ok(16 + extra as int),
+        spec_current_f(w, RegF32 { id: 0 }) == Ok(0x3f800000 + low as int),
+    ensures
+        ({
+            let lines = broadcast_lines(stores, extra);
+            let ctx = context();
+            let after = spec_trace_state_after(lines, ctx, w, stores);
+            let events = spec_collect_trace_events_from(lines, ctx, w, 4, stores);
+            &&& spec_trace_ends(lines, ctx, w, stores, StepOutcome::Terminated(after))
+            &&& spec_step(lines, ctx, after) == StepOutcome::Terminated(after)
+            &&& events.len() == stores
+            &&& stores > 0 ==> f32_store_at(events, 0, 20)
+            &&& stores == 2 ==> f32_store_at(events, 1, 16 + extra as int)
+            &&& stores > 0 ==> spec_load_u32_le(after.mem, 20) == 0x3f800000 + low as int
+            &&& spec_load_u32_le(after.mem, 16) == 0x3f800000 + low as int
+            &&& stores == 2 && extra == 0 ==> events[1].bytes == spec_mem_bytes_le(w.mem, 16)
+        }),
+{
+    hide(initial);
+    hide(spec_store_u32_le);
+    hide(spec_load_u32_le);
+    hide(spec_u32_le_bytes);
+    hide(spec_mem_bytes_le);
+    lemma_copy_bytes(low, extra);
+    reveal_with_fuel(spec_trace_ends, 3);
+    reveal_with_fuel(spec_trace_state_after, 3);
+    reveal_with_fuel(spec_collect_trace_events_from, 3);
+    let lines = broadcast_lines(stores, extra);
+    let ctx = context();
+    let s = initial(low);
+    let word = 0x3f800000 + low as int;
+    lemma_initial(low);
+    assert(spec_u32_le_bytes(word) =~= spec_mem_bytes_le(s.mem, 16));
+    let after = spec_trace_state_after(lines, ctx, w, stores);
+    if stores > 0 {
+        let x = spec_next_state(lines, ctx, w);
+        assert(x.pc == 5 && x.mem == spec_store_u32_le(s.mem, 20, word));
+        assert(spec_load_u32_le(x.mem, 20) == word);
+        if stores == 2 {
+            let y = spec_next_state(lines, ctx, x);
+            assert(y.pc == 6 && y.mem == spec_store_u32_le(x.mem, 16 + extra as int, word));
+            assert(after == y);
+        }
+    }
+    assert(spec_step(lines, ctx, after) == StepOutcome::Terminated(after));
+}
+
+proof fn lemma_broadcast_trace(low: u8, stores: nat, extra: u64)
+    requires
+        stores <= 2,
+        extra == 0 || extra == 4 || extra == 8,
+    ensures
+        ({
+            let lines = broadcast_lines(stores, extra);
+            let ctx = context();
+            let state = initial(low);
+            let n = 4 + stores;
+            let events = spec_collect_trace_events(lines, ctx, state, n);
+            let mem = spec_trace_state_after(lines, ctx, state, n).mem;
+            &&& spec_trace_events(lines, ctx, state, n, events)
+            &&& spec_trace_outcome(lines, ctx, state, n) is Terminated
+            &&& events.len() == stores + 1
+            &&& !events[0].is_write && events[0].addr == 16 && events[0].width == 4
+            &&& stores > 0 ==> f32_store_at(events, 1, 20)
+            &&& stores == 2 ==> f32_store_at(events, 2, 16 + extra as int)
+            &&& stores > 0 ==> spec_load_u32_le(mem, 20) == 0x3f800000 + low as int
+            &&& spec_load_u32_le(mem, 16) == 0x3f800000 + low as int
+            &&& stores == 2 && extra == 0 ==> events[2].bytes == events[0].bytes
+        }),
+{
+    hide(spec_step);
+    hide(spec_step_mem_event);
+    hide(broadcast_lines);
+    hide(initial);
+    reveal_with_fuel(spec_trace_ends, 5);
+    reveal_with_fuel(spec_trace_state_after, 5);
+    reveal_with_fuel(spec_collect_trace_events_from, 5);
+    let lines = broadcast_lines(stores, extra);
+    let ctx = context();
+    let s = initial(low);
+    let t = spec_next_state(lines, ctx, s);
+    let u = spec_next_state(lines, ctx, t);
+    let v = spec_next_state(lines, ctx, u);
+    let w = spec_next_state(lines, ctx, v);
+    lemma_load_prefix(low, stores, extra);
+    lemma_store_suffix(low, stores, extra, w);
+    let after = spec_trace_state_after(lines, ctx, w, stores);
+    assert(spec_trace_state_after(lines, ctx, s, 4 + stores) == after);
+    assert(spec_trace_ends(lines, ctx, s, 4 + stores, StepOutcome::Terminated(after)));
+    let events = spec_collect_trace_events(lines, ctx, s, 4 + stores);
+    let rest = spec_collect_trace_events_from(lines, ctx, w, 4, stores);
+    assert(events == seq![spec_step_mem_event(lines, ctx, t, 1)->Some_0] + rest);
+}
+
+proof fn lemma_broadcast_accesses(s: &OpSpec, inp: InputState, events: Seq<MemoryEvent>)
+    requires
+        s.domain.buffers@.len() == 1,
+        buffer_shape(s, &inp, 0) == seq![2int],
+        s.effects.access@ == seq![Access::InOut],
+        s.effects.null_slot_protected@ == seq![true],
+        events.len() == 2,
+        !events[0].is_write,
+        events[0].addr == 16,
+        events[0].width == 4,
+        f32_store_at(events, 1, 20),
+    ensures
+        f32_accesses_allowed(s, &inp, context(), events),
+{
+    hide(buffer_shape);
+    let ctx = context();
+    assert(inside(seq![2int], seq![0int]));
+    assert(inside(seq![2int], seq![1int]));
+    assert(f32_permitted_at(s, &inp, ctx, events[0], 0, seq![0int]));
+    assert(f32_permitted_at(s, &inp, ctx, events[1], 0, seq![1int]));
+    assert forall|i: int| #![trigger events[i]] 0 <= i < events.len() implies exists|
+        b: u32,
+        p: Shape,
+    |
+        f32_permitted_at(s, &inp, ctx, events[i], b, p) by {
+        if i == 0 {
+            assert(f32_permitted_at(s, &inp, ctx, events[i], 0, seq![0int]));
+        } else {
+            assert(i == 1);
+            assert(f32_permitted_at(s, &inp, ctx, events[i], 0, seq![1int]));
+        }
+    }
+    assert(f32_accesses_allowed(s, &inp, ctx, events));
+}
+
+proof fn lemma_broadcast_coverage(s: &OpSpec, inp: InputState, events: Seq<MemoryEvent>)
+    requires
+        s.domain.buffers@.len() == 1,
+        buffer_shape(s, &inp, 0) == seq![2int],
+        s.effects.access@ == seq![Access::InOut],
+        s.effects.null_slot_protected@ == seq![true],
+        events.len() == 2,
+        !events[0].is_write,
+        events[0].addr == 16,
+        events[0].width == 4,
+        f32_store_at(events, 1, 20),
+    ensures
+        f32_store_coverage(s, &inp, context(), events),
+{
+    hide(buffer_shape);
+    let ctx = context();
+    assert forall|b: u32, p: Shape| #[trigger]
+        f32_cell(s, &inp, b, p) && !protected_location(s, b as int, p) implies exists|i: int|
+        0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == f32_address(
+            ctx,
+            b,
+            p,
+        ) by {
+        assert(b == 0);
+        assert(inside(seq![2int], p));
+        assert(0 <= p[0] < 2);
+        assert(p[0] == 1);
+        assert(events[1].addr == f32_address(ctx, b, p));
+    }
+    assert forall|i: int, j: int|
+        0 <= i < j < events.len() && #[trigger] events[i].is_write
+            && #[trigger] events[j].is_write implies events[i].addr != events[j].addr by {
+        assert(i == 0);
+    }
+    assert(f32_store_coverage(s, &inp, ctx, events));
+}
+
+proof fn lemma_broadcast_effects(s: &OpSpec, params: Seq<CoreParamDecl>, low: u8)
+    requires
+        f32_binding(s, &input(low), params, context(), initial(low).mem),
+        params.len() == 1,
+        buffer_shape(s, &input(low), 0) == seq![2int],
+        s.effects.access@ == seq![Access::InOut],
+        s.effects.null_slot_protected@ == seq![true],
+    ensures
+        ({
+            let ex = f32_observation(
+                s,
+                &input(low),
+                broadcast_lines(1, 0),
+                context(),
+                initial(low),
+                5,
+                Storage::F32,
+            );
+            &&& effects_satisfied(s, &input(low), &ex)
+            &&& (ex.bits)(0, seq![0int]) == 0x3f800000 + low as int
+            &&& (ex.bits)(0, seq![1int]) == 0x3f800000 + low as int
+            &&& (ex.writes)(0, seq![0int]) == 0 && (ex.writes)(0, seq![1int]) == 1
+        }),
+{
+    hide(spec_step);
+    hide(spec_trace_state_after);
+    hide(spec_collect_trace_events);
+    hide(broadcast_lines);
+    hide(initial);
+    hide(spec_load_u32_le);
+    hide(input_valid);
+    hide(f32_write_indices);
+    hide(f32_store_coverage);
+    hide(f32_accesses_allowed);
+    let lines = broadcast_lines(1, 0);
+    let inp = input(low);
+    let ctx = context();
+    let state = initial(low);
+    let events = spec_collect_trace_events(lines, ctx, state, 5);
+    lemma_initial(low);
+    lemma_broadcast_trace(low, 1, 0);
+    lemma_broadcast_accesses(s, inp, events);
+    lemma_broadcast_coverage(s, inp, events);
+    lemma_f32_trace_effects(s, &inp, params, lines, ctx, state, 5, events, Storage::F32);
+}
+
+proof fn lemma_broadcast_violations(
+    s: &OpSpec,
+    params: Seq<CoreParamDecl>,
+    low: u8,
+    stores: nat,
+    extra: u64,
+)
+    requires
+        f32_binding(s, &input(low), params, context(), initial(low).mem),
+        params.len() == 1,
+        buffer_shape(s, &input(low), 0) == seq![2int],
+        s.effects.access@ == seq![Access::InOut],
+        s.effects.null_slot_protected@ == seq![true],
+        stores == 0 || stores == 2,
+        extra == 0 || extra == 4 || extra == 8,
+{
+    hide(spec_step);
+    hide(spec_trace_state_after);
+    hide(spec_collect_trace_events);
+    hide(broadcast_lines);
+    hide(initial);
+    hide(spec_load_u32_le);
+    hide(input_valid);
+    let lines = broadcast_lines(stores, extra);
+    let inp = input(low);
+    let ctx = context();
+    let state = initial(low);
+    let n = 4 + stores;
+    let events = spec_collect_trace_events(lines, ctx, state, n);
+    let ex = f32_observation(s, &inp, lines, ctx, state, n, Storage::F32);
+    lemma_broadcast_trace(low, stores, extra);
+    assert(spec_trace_outcome(lines, ctx, state, n) is Terminated);
+    if stores == 0 || extra == 4 {
+        if stores == 0 {
+            assert forall|i: int| !f32_store_at(events, i, 20) by {
+                if 0 <= i < events.len() {
+                    assert(i == 0);
+                }
+            }
+        } else {
+            assert(f32_store_at(events, 1, 20) && f32_store_at(events, 2, 20));
+        }
+        lemma_f32_write_violation(
+            s,
+            &inp,
+            lines,
+            ctx,
+            state,
+            n,
+            events,
+            Storage::F32,
+            0,
+            seq![1int],
+        );
+        assert(!effects_satisfied(s, &inp, &ex));
+        assert(!f32_store_coverage(s, &inp, ctx, events)) by {
+            assert(f32_cell(s, &inp, 0, seq![1int]));
+        }
+    } else if extra == 0 {
+        assert(events[2].bytes == events[0].bytes);
+        assert((ex.bits)(0, seq![0int]) == old_bits(&inp, 0, seq![0int]));
+        assert(f32_store_at(events, 2, 16));
+        lemma_f32_write_violation(
+            s,
+            &inp,
+            lines,
+            ctx,
+            state,
+            n,
+            events,
+            Storage::F32,
+            0,
+            seq![0int],
+        );
+        assert(!effects_satisfied(s, &inp, &ex));
+        assert(!f32_accesses_allowed(s, &inp, ctx, events)) by {
+            if f32_accesses_allowed(s, &inp, ctx, events) {
+                let (b, p) = choose|b: u32, p: Shape|
+                    f32_permitted_at(s, &inp, ctx, events[2], b, p);
+                assert(b == 0 && p[0] == 0);
+            }
+        }
+    } else {
+        assert(events[2].addr == 24 && f32_end(s, &inp, ctx, 0) == 24);
+        lemma_f32_unowned_byte(s, &inp, params, ctx, state.mem, events, 2, 24);
+        assert(!f32_accesses_allowed(s, &inp, ctx, events));
+    }
+}
+
+/// All 256 low bytes give distinct positive, finite F32 inputs starting at 1.0.
+fn protected_broadcast(low: u8) {
+    let s = OpSpec {
+        domain: Domain {
+            dims: vec![],
+            scalars: vec![],
+            constraints: vec![],
+            buffers:
+                vec![BufferDecl { dtype: Storage::F32, shape: vec![Extent::Const { val: 2 }],
+                value_range: None, elem_invariant: None }],
+        },
+        effects: Effects { access: vec![Access::InOut], null_slot_protected: vec![true] },
+        math: Math {
+            outputs:
+                vec![OutputDef { target: 0, body: Expr::Read { buf: 0, index: Box::new(Expr::IntLit { int_val: 0 }) } }],
+        },
+        numerics: Numerics {
+            mode: Mode::ExactBitwise,
+            min_acc_dtype: Storage::F32,
+            require_finite: true,
+            default_tolerance: Some(TolerancePolicy::ExactBits),
+            output_tolerance: vec![None],
+        },
+    };
+    let params =
+        vec![CoreParamDecl { param_id: 0, name: vec![b'p'], kind: CoreParamKind::Ptr { buf_id: 0 } }];
+    proof {
+        reveal_with_fuel(expr_sort, 2);
+        assert(s.domain.buffers@[0].shape@ =~= seq![Extent::Const { val: 2 }]);
+        assert(s.effects.access@ =~= seq![Access::InOut]);
+        assert(buffer_well_formed(&s, 0));
+        assert(domain_well_formed(&s));
+        assert(effects_well_formed(&s));
+        assert(numerics_well_formed(&s));
+        assert(output_def_well_formed(&s, 0, &s.math.outputs@[0].body));
+        assert(math_well_formed(&s));
+        lemma_binding(&s, params@, low);
+        assert(s.effects.null_slot_protected@ =~= seq![true]);
+        lemma_broadcast_effects(&s, params@, low);
+        lemma_broadcast_violations(&s, params@, low, 0, 0);
+        lemma_broadcast_violations(&s, params@, low, 2, 4);
+        lemma_broadcast_violations(&s, params@, low, 2, 0);
+        lemma_broadcast_violations(&s, params@, low, 2, 8);
+    }
+}
+
+} // verus!

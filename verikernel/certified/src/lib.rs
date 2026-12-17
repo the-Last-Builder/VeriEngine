@@ -24,6 +24,8 @@ pub mod algebra;
 pub mod attn_num;
 pub mod checker;
 pub mod concurrency;
+#[cfg(verus_only)]
+mod effects_tests;
 pub mod emit;
 pub mod func_dag;
 pub mod general;
