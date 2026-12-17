@@ -658,4 +658,91 @@ pub proof fn lemma_rn_cell_fma_bound(arch: TargetArch, b: int, x: SpecRat, negat
     lemma_rat_compare(rat_abs(rat_sub(binary_value(Storage::F32, b), x)), bound);
 }
 
+/// Exact fused value before any rounding or overflow check.
+pub open spec fn fma_exact(a: int, b: int, c: int) -> SpecRat {
+    let t = Storage::F32;
+    rat_add(rat_mul(binary_value(t, a), binary_value(t, b)), binary_value(t, c))
+}
+
+pub proof fn lemma_fma_exact(a: int, b: int, c: int)
+    requires
+        Storage::F32.finite(a),
+        Storage::F32.finite(b),
+        Storage::F32.finite(c),
+    ensures
+        rat_wf(fma_exact(a, b, c)),
+        rat_real(fma_exact(a, b, c)) == Storage::F32.decode(a) * Storage::F32.decode(b)
+            + Storage::F32.decode(c),
+{
+    let t = Storage::F32;
+    lemma_binary_value(t, a);
+    lemma_binary_value(t, b);
+    lemma_binary_value(t, c);
+    lemma_rat_mul(binary_value(t, a), binary_value(t, b));
+    lemma_rat_add(rat_mul(binary_value(t, a), binary_value(t, b)), binary_value(t, c));
+}
+
+/// Under the model's finite and castable guards the allowed set is inhabited
+/// and has exactly one member, even when the exact result is zero.
+pub proof fn lemma_fma_singleton(arch: TargetArch, a: int, b: int, c: int) -> (y: int)
+    requires
+        Storage::F32.finite(a),
+        Storage::F32.finite(b),
+        Storage::F32.finite(c),
+        Storage::F32.castable(
+            Storage::F32.decode(a) * Storage::F32.decode(b) + Storage::F32.decode(c),
+        ),
+    ensures
+        fma_rn_f32(arch, a, b, c).allows(y),
+        Storage::F32.finite(y),
+        rn_cell(
+            Storage::F32,
+            y,
+            fma_exact(a, b, c),
+            ((a >= Storage::F32.sign_bit()) != (b >= Storage::F32.sign_bit())) && c
+                >= Storage::F32.sign_bit(),
+        ),
+        forall|other: int| #[trigger] fma_rn_f32(arch, a, b, c).allows(other) ==> other == y,
+{
+    let t = Storage::F32;
+    lemma_fma_exact(a, b, c);
+    let x = fma_exact(a, b, c);
+    let neg_zero = ((a >= t.sign_bit()) != (b >= t.sign_bit())) && c >= t.sign_bit();
+    let y = lemma_rn_cell_exists(x, neg_zero);
+    lemma_rn_cell_fma_bound(arch, y, x, neg_zero);
+    lemma_layout(y);
+    vstd::set_lib::lemma_int_range(0, 0x100000000);
+    broadcast use ScalarResult::lemma_from_codes;
+
+    assert(fma_rn_f32(arch, a, b, c).allows(y));
+    assert forall|other: int| #[trigger] fma_rn_f32(arch, a, b, c).allows(other) implies other
+        == y by {
+        lemma_rn_cell_unique(y, other, x, neg_zero);
+    }
+    y
+}
+
+/// Any allowed output, compared with an arbitrary finite approximation of
+/// the same fused value. The approximation need not have the result's sign.
+pub proof fn lemma_fma_nearest(arch: TargetArch, a: int, b: int, c: int, y: int, candidate: int)
+    requires
+        fma_rn_f32(arch, a, b, c).allows(y),
+        Storage::F32.finite(candidate),
+    ensures
+        Storage::F32.finite(y),
+        ({
+            let t = Storage::F32;
+            let exact = t.decode(a) * t.decode(b) + t.decode(c);
+            &&& t.castable(exact)
+            &&& abs(t.decode(y) - exact) <= abs(t.decode(candidate) - exact)
+            &&& abs(t.decode(y) - exact) == abs(t.decode(candidate) - exact) && candidate % 2 == 0
+                ==> y % 2 == 0
+        }),
+{
+    let t = Storage::F32;
+    lemma_fma_exact(a, b, c);
+    let neg_zero = ((a >= t.sign_bit()) != (b >= t.sign_bit())) && c >= t.sign_bit();
+    lemma_rn_cell_nearest(y, candidate, fma_exact(a, b, c), neg_zero);
+}
+
 } // verus!
