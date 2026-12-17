@@ -110,32 +110,53 @@ pub fn target_supports_setmaxnreg(arch: TargetArch) -> (res: bool)
 #[cfg(test)]
 mod tests {
     use super::{hw_profile, target_supports_setmaxnreg, target_supports_wgmma};
-    use verikernel_spec_model::TargetArch;
+    use verikernel_hardware_numerics::{HwArchCaps, HwNumericProfile};
+    use verikernel_spec_model::{CoreDy, TargetArch};
 
     #[test]
     fn hw_profile_dispatches_all_target_architectures() {
+        // Pin the independent simulator calibration (BF16 K16, full-range FTZ SFUs,
+        // IEEE rounding and 96-bit log2(e) bounds), not shared spec constants.
+        let dy = |m, e| CoreDy { m, e };
         for arch in [
             TargetArch::Sm90,
             TargetArch::Sm90a,
             TargetArch::Sm120,
             TargetArch::Sm120a,
         ] {
-            assert_eq!(hw_profile(arch).target_arch, arch);
+            let expected = HwNumericProfile {
+                target_arch: arch,
+                caps: HwArchCaps {
+                    supports_wgmma: arch == TargetArch::Sm90a,
+                    supports_setmaxnreg: matches!(arch, TargetArch::Sm90a | TargetArch::Sm120a),
+                    max_smem_bytes: match arch {
+                        TargetArch::Sm90 | TargetArch::Sm90a => 227 * 1024,
+                        TargetArch::Sm120 | TargetArch::Sm120a => 99 * 1024,
+                    },
+                    max_regs_per_thread: 255,
+                    max_regs_per_cta: 65_536,
+                    max_threads_per_cta: 1024,
+                },
+                mma_bf16_step_rel: dy(176_160_785, -48),
+                mma_bf16_step_abs: dy(176_160_785, -174),
+                bf16_subnormal_exp: -126,
+                f32_add_rel: dy(1, -24),
+                f32_mul_rel: dy(1, -24),
+                f32_fma_rel: dy(1, -24),
+                f32_subnormal_abs: dy(1, -149),
+                ex2_approx_rel: dy(49_517_613_377_334_232_920_516_198_561, -117),
+                ex2_approx_abs: dy(39_614_093_063_051_190_721_323_204_769, -221),
+                rcp_approx_rel: dy(59_421_128_969_248_821_924_656_578_573, -118),
+                rcp_approx_abs: dy(39_614_088_340_682_737_526_270_590_989, -221),
+                bf16_cast_rel: dy(1, -8),
+                bf16_cast_abs: dy(1, -134),
+                f32_max_finite: dy((1 << 24) - 1, 104),
+                log2_e_f32_bits: std::f32::consts::LOG2_E.to_bits(),
+                log2_e_lo: dy(57_151_038_579_037_013_201_318_837_968, -95),
+                log2_e_hi: dy(57_151_038_579_037_013_201_318_837_969, -95),
+            };
+            assert_eq!(hw_profile(arch), expected, "calibration drift for {arch:?}");
         }
-        let hopper = hw_profile(TargetArch::Sm90);
-        assert!(!hopper.caps.supports_wgmma);
-        assert!(!hopper.caps.supports_setmaxnreg);
-        assert_eq!(hopper.caps.max_smem_bytes, 232_448);
-        let hopper_accel = hw_profile(TargetArch::Sm90a);
-        assert!(hopper_accel.caps.supports_wgmma);
-        assert!(hopper_accel.caps.supports_setmaxnreg);
-        let blackwell = hw_profile(TargetArch::Sm120);
-        assert!(!blackwell.caps.supports_wgmma);
-        assert!(!blackwell.caps.supports_setmaxnreg);
-        assert_eq!(blackwell.caps.max_smem_bytes, 101_376);
-        let blackwell_accel = hw_profile(TargetArch::Sm120a);
-        assert!(!blackwell_accel.caps.supports_wgmma);
-        assert!(blackwell_accel.caps.supports_setmaxnreg);
     }
 
     #[test]
