@@ -19,12 +19,15 @@ use verikernel_sim::sim::{SimConfig, simulate_grid_with_tensor_maps};
 fn pv_order_after_qk(ptx: &str, schedule: AttentionSchedule) -> Vec<[u32; 16]> {
     use AttentionSchedule::*;
     let insts = emitted_instructions(ptx);
-    let mma: Vec<_> = insts.iter().filter(|i| i.opcode == "mma").collect();
+    let (mma_positions, mma): (Vec<_>, Vec<_>) = insts
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.opcode == "mma")
+        .unzip();
     assert_eq!(mma.len(), 128);
     // Eight resident query loads, then one or two prefetched key pairs.
-    let loads = insts
+    let loads = insts[..mma_positions[0]]
         .iter()
-        .take_while(|i| i.site_id < mma[0].site_id)
         .filter(|i| i.opcode == "ldmatrix")
         .count();
     assert_eq!(
@@ -45,9 +48,8 @@ fn pv_order_after_qk(ptx: &str, schedule: AttentionSchedule) -> Vec<[u32; 16]> {
         let columns = group.map(mma_base);
         assert_eq!(columns, order.map(|column| mma_base(mma[0]) + 4 * column));
     }
-    let rescaled = insts
+    let rescaled = insts[..mma_positions[64]]
         .iter()
-        .take_while(|i| i.site_id < mma[64].site_id)
         .filter(|i| i.full_mnemonic() == "mul.f32" && i.operands[0] == i.operands[1])
         .count();
     assert_eq!(

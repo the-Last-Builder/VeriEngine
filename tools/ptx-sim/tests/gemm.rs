@@ -446,8 +446,16 @@ fn gemm(schedule: Schedule, subtiles: [u32; 4], control: Control) -> Gemm {
 fn matches_mma_schedule(insts: &[PtxInst], schedule: Schedule) -> bool {
     use Schedule::*;
     let mma: Vec<_> = insts.iter().filter(|i| i.opcode == "mma").collect();
-    let packs: Vec<_> = insts.iter().filter(|i| i.has_modifier("bf16x2")).collect();
-    let stores: Vec<_> = insts.iter().filter(|i| i.opcode == "stmatrix").collect();
+    let (pack_positions, packs): (Vec<_>, Vec<_>) = insts
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.has_modifier("bf16x2"))
+        .unzip();
+    let stores: Vec<_> = insts
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.opcode == "stmatrix")
+        .collect();
     assert_eq!((mma.len(), packs.len(), stores.len()), (128, 64, 16));
     // Four A fragments and one B are resident before the first multiply.
     // Early prefetch also brings in the second B fragment.
@@ -474,16 +482,13 @@ fn matches_mma_schedule(insts: &[PtxInst], schedule: Schedule) -> bool {
             return false;
         }
     }
-    for (strip, store) in stores.into_iter().enumerate() {
+    for (strip, (store_position, store)) in stores.into_iter().enumerate() {
         let Operand::Tuple(src) = &store.operands[1] else {
             panic!("expected stmatrix tuple")
         };
         assert_eq!(src.len(), 4);
         let ahead = schedule == PipelinedPacking && strip % 4 != 3;
-        let packed = packs
-            .iter()
-            .take_while(|i| i.site_id < store.site_id)
-            .count();
+        let packed = pack_positions.partition_point(|&position| position < store_position);
         if packed != 4 * (strip + 1 + usize::from(ahead)) {
             return false;
         }
