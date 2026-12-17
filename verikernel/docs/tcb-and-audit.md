@@ -10,11 +10,11 @@ The [audit script](../scripts/audit-tcb.sh) counts every physical line in each R
 |---|---:|---|
 | [spec_model/src](../spec_model/src/) | 2,964 | Declarative exact arithmetic, generic expression semantics, domain/numeric/effect obligations and launch definitions |
 | [hardware_numerics/src](../hardware_numerics/src/) | 364 | Declarative per-target capabilities and rounding, subnormal and approximation bounds |
-| [ptx_semantics/src](../ptx_semantics/src/) | 2,312 | IR, machine predicates, lowering, PTX encoding and theorem statements |
-| **Tier 0 total** | **5,640** | |
+| [ptx_semantics/src](../ptx_semantics/src/) | 7,242 | IR, machine predicates, lowering, concrete single-thread operational semantics, finite F32 effects observation, PTX encoding and theorem statements |
+| **Tier 0 total** | **10,570** | |
 | [spec_io/src](../spec_io/src/) (Tier 0.5) | 4,989 | Operator and launch JSON, symbolic validation, numeric conversion, declaration binding and lowering |
 
-Tier 0 is declarative only: it contains no executable functions or methods. Executable `CoreDy` constructors, target capability helpers and `hw_profile` construction live in `certified` (`numerics/dyadic.rs` and `profile.rs`), each with a Verus refinement proof against the independent `spec_model` and target-specific `hardware_numerics` specifications. Constructible `OpSpec` witnesses and rejected counterexamples are verified in `certified/src/opspec_proof_tests.rs` rather than a specification crate.
+Tier 0 is declarative only: it contains no executable functions or methods. Executable `CoreDy` constructors, target capability helpers and `hw_profile` construction live in `certified` (`numerics/dyadic.rs` and `profile.rs`), each with a Verus refinement proof against the independent `spec_model` and target-specific `hardware_numerics` specifications. Constructible `OpSpec` witnesses and rejected counterexamples are verified in `certified/src/opspec_proof_tests.rs` rather than a specification crate. The concrete single-thread operational semantics and conditional F32 effects observation in `ptx_semantics` are pure specification and proof definitions for a narrow subset; they do not alter `certified` acceptance or establish a general kernel-satisfaction theorem.
 
 ## Serialization is an explicit boundary
 

@@ -8,7 +8,7 @@ VeriKernel separates **finding a witness** from **checking it**. The author, par
 |---|---|---|
 | 0 | `verikernel-spec-model` | Declarative exact rational and dyadic arithmetic, generic `OpSpec` semantics, operator definitions, dimension ranges, buffer declarations and launch contracts. |
 | 0 | `verikernel-hardware-numerics` | Declarative sealed architecture dispatch, target-specific instruction capabilities, resource ceilings and error bounds. |
-| 0 | `verikernel-ptx-semantics` | Structured `KernelProgram`, machine predicates, flat control flow, PTX 8.7 byte encoding and theorem statements. |
+| 0 | `verikernel-ptx-semantics` | Structured `KernelProgram`, machine predicates, concrete single-thread operational semantics, finite F32 effects observation, flat control flow, PTX 8.7 byte encoding and theorem statements. |
 | 0.5 | `verikernel-spec-io` | Audited JSON schemas, validation, directed numeric conversion and lowering of operator and launch contracts. No proof or simulation logic. |
 | 1 | `verikernel-certified` | Sole Verus-verified proof engine: flagship witness checking + canonical PTX emission, general N-D safety VC/certificate checking (`general/`), CFG/loop numerics (`general_num`), and algebraic/specialized functional equivalence (`algebra/`, `func_dag`). |
 | 2 | `verikernel-dsl` | Dependency-free Rust builder that exports VKIR or PTX. Neither output is trusted. |

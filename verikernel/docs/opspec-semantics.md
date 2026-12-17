@@ -301,6 +301,7 @@ shared generic semantics, retiring legacy `--ir`, `--lifted` projection replay a
 proof protocol rather than wrapping them in a new façade. The remaining trusted links are the
 untrusted syntax-to-`OpSpec` frontend boundary, Verus/Z3, the checker/emitter proof and the
 PTX/hardware semantics owners. The reviewed hardware component handoff and removal of the five
-remaining `spec_model` runtime helpers belong to the next hardware-owned change, not this
-specification seam. Other obsolete dependencies from the earlier architecture remain outside
-this seam and must be retired explicitly rather than relied on here.
+remaining `spec_model` runtime helpers have landed: executable helpers and their refinement
+proofs live in `certified`, and the specification crates remain declarative. Other obsolete
+dependencies from the earlier architecture remain outside this seam and must be retired
+explicitly rather than relied on here.
