@@ -5,6 +5,8 @@ use crate::ir::*;
 use crate::operational::*;
 use vstd::prelude::*;
 
+pub mod adaptive;
+
 verus! {
 
 pub ghost struct Service {
