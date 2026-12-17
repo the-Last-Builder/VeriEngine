@@ -1,6 +1,6 @@
 # VeriKernel architecture
 
-VeriKernel separates human-reviewed declarative specifications from Verus-verified algorithms and untrusted input tools. There is no acceptance checker, verdict issuer or assembly path in the current tree: `verikernel-certified` exposes verified components and a structural PTX encoder, and `verikernel-cli` only inspects frozen inputs.
+VeriKernel separates human-reviewed declarative specifications from Verus-verified algorithms and untrusted input tools. There is no acceptance checker, verdict issuer or assembly path in the core API: `verikernel-certified` exposes verified components and a structural PTX encoder, and `verikernel-cli` only inspects frozen inputs.
 
 ## Core crate graph
 
@@ -42,10 +42,14 @@ They succeed exactly when `spec_program_emittable` holds: valid PTX symbols and 
 - `spec_valid(s)`: `well_formed`, a nonempty legal input domain, and defined output formulas on every legal input.
 - `f32_launch_valid(s, l)`: a supported target profile, a valid ASCII symbol not using the reserved `L_` namespace or `_`, block and grid `[1,1,1]`, zero static/dynamic shared memory, no shared regions or tensor maps, no symbolic dimensions or scalars, and ordered pointer parameters matching the F32 buffers in declaration order, under the 32,764-byte argument ceiling.
 - `kernel_program_valid(p, l)`: register/instruction legality for the target, conservative virtual-register word budget, valid loop register annotations, unique scoped labels, and every line in the lowered body (including untaken paths) within `spec_supported_inst`.
-- Physical realizability: every legal `InputState` has some `ThreadContext` and memory image satisfying `kernel_binding` with 4-byte-aligned, positive-rank contiguous F32 buffers in disjoint byte ranges and readable cells initialized to their input bits. This is an existence obligation, not a restriction on legal inputs.
-- Universal execution: for every `kernel_binding`, the deterministic trace reaches a finite normal return and that run satisfies `f32_accesses_allowed`, `f32_store_coverage` (exactly one physical store per unprotected required output coordinate and none elsewhere), accumulator precision and every output's numeric policy from `OpSpec`.
+- Physical realizability: every legal `InputState` has some `ThreadContext` and memory image satisfying `kernel_binding` with 4-byte-aligned, rank-one contiguous F32 buffers in disjoint byte ranges and readable cells initialized to their input bits. This is an existence obligation, not a restriction on legal inputs.
+- Universal execution: for every `kernel_binding`, the deterministic trace reaches a finite normal return with permitted accesses and exactly one store per unprotected required output coordinate and none elsewhere. `kernel_return` checks two obligations on the **same** observation of final memory and trace events:
+  - For `ExactAlgebraic`, `f32_transport_algebraic` requires finite output bits that decode to the defined ideal formula at every coordinate, including protected `InOut` state. This equality is specific to non-rounding F32 transport, not a rule for rounded arithmetic.
+  - `run_obligations` independently requires effects, accumulator precision and each output's numeric policy. `ExactBitwise` requires `ExactBits` and equality to the defined canonical encoding.
 
-The operational subset has one thread in one CTA, no interleavings, collectives, synchronization, shared memory, TMA or symbolic dimensions. It admits pointer-only rank-one F32 buffers and has no floating arithmetic or narrowing: F32 is fixed for bit transport, not selected by a caller. `lemma_kernel_progress` rules out faults and divergence at the finite bound, `lemma_kernel_outcome` fixes the unique endpoint, and non-vacuity lemmas construct legal inputs and executions. Exclusion from the modeled subset is a scope boundary, not a hardware counterexample. No issuer or CLI route consumes `kernel_satisfies_spec`, and no copy checker or complete operator proof is claimed.
+For `y[0] = x[0]`, storing constant `+0` at input `+1` meets a budget of `abs_tol = 0`, `rel_tol = 1`, `scale = Exact`, but violates the formula. At input `−0`, storing `+0` preserves the algebraic value but changes the bits; copying preserves both zero encodings. These are trace controls, not a general copy theorem.
+
+The operational subset has one thread in one CTA, no interleavings, collectives, synchronization, shared memory, TMA or symbolic dimensions. Unlike CLI inspection, which also accepts matrix examples, satisfaction requires pointer-only rank-one F32 buffers. There is no floating arithmetic or narrowing: F32 is fixed for bit transport, not selected by a caller. `lemma_kernel_progress` rules out faults and divergence at the finite bound, `lemma_kernel_outcome` fixes the unique endpoint, and non-vacuity lemmas construct legal inputs and executions. Exclusion from the modeled subset is a scope boundary, not a hardware counterexample. No issuer or CLI route consumes `kernel_satisfies_spec`, and no copy checker or complete operator proof is claimed.
 
 ## Numerical assumptions and target profiles
 

@@ -32,20 +32,22 @@ The audit enforces the workspace and dependency layout:
 - Five core crates under `verikernel/`: `verikernel-spec-model`, `verikernel-hardware-numerics`, `verikernel-ptx-semantics`, `verikernel-certified`, `verikernel-cli`.
 - Optional tools under `tools/`: `verikernel-dsl` (**zero** dependencies, including tests) and `verikernel-sim` (normal dependency only `verikernel-spec-model`; dev-dependencies `verikernel-dsl`, `serde`, `serde_json` with `float_roundtrip`, and `sha2`). Neither tool may depend on a VeriEngine runtime or on `verikernel-certified`; no core crate may depend on either tool.
 - Direct core dependencies: `spec_model` uses `vstd`; `hardware_numerics` uses `vstd` and `spec_model`; `ptx_semantics` uses `vstd`, `spec_model` and `hardware_numerics`; `certified` uses `vstd` and the three declarative crates; `cli` uses `spec_model`, `ptx_semantics`, `clap`, `serde`, `serde_json` (`float_roundtrip`, `raw_value`) and `syn` (`full,parsing` with default features disabled).
-- No native sources or custom build scripts in the audited crates; every registered Cargo target root declares `#![forbid(unsafe_code)]` and `#![deny(clippy::disallowed_types, clippy::disallowed_methods)]`; no hand-written lint suppressions bypass the disallowed-lint rule.
+- No custom build scripts. The only native source allowed is the standalone `tools/ptx-sim/sota_driver_cublaslt_runner.cu`, built but not run by `check-hw-harness`. Only regular native objects (`.so`, `.a`, `.o`) in the old `verikernel/target/focus/` are exempt from the native artifact check. Links, source and manifests there remain subject to audit.
+- Every registered Cargo target root declares `#![forbid(unsafe_code)]` and `#![deny(clippy::disallowed_types, clippy::disallowed_methods)]`; no hand-written lint suppressions bypass the disallowed-lint rule.
 - The generated `tools/ptx-dsl/PUBLIC_API.rs` matches rustdoc JSON byte-for-byte, with the documented module-depth, top-level item-count, signature-closure and doc-hygiene invariants enforced by [gen_dsl_api.py](../../tools/ptx-dsl/gen_dsl_api.py). Regenerate via `just audit sync-api`; verify via `just audit api`.
 
-The ast-grep rules in [verikernel/rules/](../rules/) reject proof shortcuts and unsafe or unverified code:
+The audit compares physical Rust sources with AST coverage, including hidden files. It applies ten [local rules](../rules/) and one shared rule:
 
-| Rule | Rejects |
+| Scope | Rules |
 |---|---|
-| `no-assume-admit-truncate` | Assumptions, admissions and directives that bypass proof obligations |
-| `no-external-escape` | External items or specifications that bypass verification |
-| `no-external-body` | Trusted function bodies |
-| `no-unverified-code` | Executable items outside `verus!`, runtime-only replacements and source injection |
-| `no-unsafe` | Unsafe Rust and foreign ABI blocks |
-| `no-panicking-stubs` | Panicking placeholders and unchecked unwraps outside test code |
-| `no-allow-disallowed-lint` | Suppression of the required Clippy restrictions |
+| Three declarative crates | `spec-purity` rejects executable functions and test code even under `cfg`. |
+| Four verified crates | `no-assume-admit-truncate`, `no-external-escape`, `no-external-body` reject proof escapes. `no-unverified-code` restricts items outside `verus!`, macros and public executable preconditions. `verified-attributes` limits attributes, including `verifier::nonlinear` to proof functions. |
+| All seven `src/` trees | `no-panicking-stubs` outside test code and the shared [no-model-or-buffer-literals](../../veriengine/rules/no-model-or-buffer-literals.yml). |
+| All seven `src/` trees and CLI/tool integration tests | `no-code-injection`, `no-unsafe`, `no-allow-disallowed-lint`. |
+
+In verified sources, `#[cfg(test)]` is reserved for private inline `mod tests` at file scope and `#[test]` for functions inside it; `spec-purity` excludes both from specifications. `#[cfg(verus_only)]` is limited to file-level named imports (no aliases or globs), four module declarations and `LoopKind` in a top-level `verus!`. The audit compares the sorted multiset of file paths and declaration text against [verus-only.tsv](../rules/verus-only.tsv). Review every change, including moves and grouped names, for shadowing or changed executable behavior. `cfg_attr` is restricted to specific lint contexts. These are syntactic checks, not a proof of equivalent macro expansion, name resolution or compiler behavior across builds.
+
+The audit reads Just's parsed JSON to check the root `audit`/`check` routes, local gate dependencies, rule and audit commands, and all four offline, locked Verus commands with `--fwd-verus-args-to roots` and `-V spinoff-all --no-cheating`. It does not pin the bodies of the formatting or Cargo test recipes. [Negative controls](../rule-tests/audit-negative.sh) mutate private copies to exercise recipe changes, hidden sources, manifest and dependency violations, missing target attributes and conditional bindings.
 
 ## Residual trust
 

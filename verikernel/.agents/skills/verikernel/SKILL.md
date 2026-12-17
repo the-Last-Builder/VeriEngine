@@ -21,7 +21,7 @@ The only public CLI subcommand is `inspect`:
 
 The exact accepted example files are in [development](../../../docs/development.md#inspect-command). `inspect` reads the four files, freezes the Rust math and manifest into an immutable `OpSpec`, binds the ordered pointer parameters in the launch JSON, parses the straight-line PTX subset, and prints `INSPECT ONLY · not verified` to stdout. It is read-only, writes no files, exits 2 on input errors and never prints a verdict token.
 
-Inspection is not verification or approval. It proves no obligation, issues no authorization, invokes no assembler, produces no cubin or attestation and emits no VeriEngine candidate. The current inspection subset is deliberately narrow: two rank-one F32 buffers, no declared dimensions or scalars, block and grid `[1,1,1]`, target `sm_90a` or `sm_120a`, matching PTX header/entry/parameter order, and only `ld.param.u64`, `ld.global.f32`, `st.global.f32` followed by one `ret`. Keep the manifest and Rust math independent of the implementation; do not relax tolerances or restrict the input domain to make an input appear acceptable.
+Inspection is not verification or approval. It proves no obligation, issues no authorization, invokes no assembler, produces no cubin or attestation and emits no VeriEngine candidate. The current inspection subset is deliberately narrow: two F32 buffers (including `Matrix` examples; only the separate satisfaction predicate requires rank one), no declared dimensions or scalars, block and grid `[1,1,1]`, target `sm_90a` or `sm_120a`, matching PTX header/entry/parameter order, and only `ld.param.u64`, `ld.global.f32`, `st.global.f32` followed by one `ret`. Keep the manifest and Rust math independent of the implementation; do not relax tolerances or restrict the input domain to make an input appear acceptable.
 
 ## Author PTX with `tools/ptx-dsl`
 
@@ -46,7 +46,7 @@ just check verikernel
 ./script/verify exec bash -lc 'cd verikernel && just focus verikernel-spec-model number'
 ```
 
-`just audit verikernel` runs rule tests and the TCB audit over the five core crates and optional tools, including generated API consistency. `just check verikernel` adds full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the four verified crates, formatting, Clippy and CPU tests. `focus` is a diagnostic shortcut only and cannot replace full verification. Format Verus sources with `verusfmt` and ordinary Rust packages with package-scoped `cargo fmt` (never workspace-wide `cargo fmt` across Verus sources). The simulator and tools tests must be run explicitly because no core crate depends on them:
+`just audit verikernel` runs rule tests and the TCB audit over the five core crates and optional tools, including generated API consistency. `just check verikernel` adds full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the four verified crates, formatting, Clippy and CPU tests. `focus` is a diagnostic shortcut only and cannot replace full verification. Format Verus sources with `verusfmt` and ordinary Rust packages with package-scoped `cargo fmt` (never workspace-wide `cargo fmt` across Verus sources). The full gate includes the optional tools and compiles the standalone runner for both targets without executing it. To run the tools tests separately:
 
 ```bash
 ./script/verify exec bash -lc '
