@@ -2959,14 +2959,8 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 3.0.10",
- "veriengine-opt",
- "veriengine-step",
- "verikernel-certified",
- "verikernel-dsl",
  "verikernel-ptx-semantics",
- "verikernel-spec-io",
  "verikernel-spec-model",
- "verikernel-synth",
 ]
 
 [[package]]
@@ -2994,25 +2988,10 @@ dependencies = [
 name = "verikernel-sim"
 version = "0.1.0"
 dependencies = [
- "fastrand",
  "serde",
  "serde_json",
  "sha2",
- "verikernel-certified",
  "verikernel-dsl",
- "verikernel-hardware-numerics",
- "verikernel-ptx-semantics",
- "verikernel-spec-io",
- "verikernel-spec-model",
- "verikernel-synth",
-]
-
-[[package]]
-name = "verikernel-spec-io"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
  "verikernel-spec-model",
 ]
 
@@ -3021,18 +3000,6 @@ name = "verikernel-spec-model"
 version = "0.1.0"
 dependencies = [
  "vstd",
-]
-
-[[package]]
-name = "verikernel-synth"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "verikernel-certified",
- "verikernel-ptx-semantics",
- "verikernel-spec-io",
- "verikernel-spec-model",
 ]
 
 [[package]]
