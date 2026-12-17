@@ -502,4 +502,160 @@ pub proof fn lemma_rn_cell_canonical(x: SpecRat, b: int)
     assert(t.nearest_candidate(t.nearest(r), r));
 }
 
+proof fn lemma_max_finite(b: int)
+    requires
+        Storage::F32.finite(b),
+        !Storage::F32.finite(b + 1),
+    ensures
+        magnitude(b) == two(128) - two(104),
+        magnitude(b) + two(103) == two(128) - two(103),
+        magnitude(b) >= 16777216real * two(103),
+{
+    lemma_layout(b);
+    lemma_layout(b + 1);
+    reveal(vstd::arithmetic::power::pow);
+    assert(magnitude(0x7f7fffff) == two(128) - two(104) && magnitude(0xff7fffff) == magnitude(
+        0x7f7fffff,
+    ) && two(104) == 2real * two(103) && two(128) - two(104) >= 16777216real * two(103))
+        by (compute);
+}
+
+pub proof fn lemma_f32_range(b: int)
+    requires
+        Storage::F32.finite(b),
+    ensures
+        abs(Storage::F32.decode(b)) <= two(128) - two(104),
+{
+    let last = if b >= Storage::F32.sign_bit() {
+        0xff7fffffint
+    } else {
+        0x7f7fffff
+    };
+    lemma_layout(b);
+    lemma_layout(last);
+    lemma_layout(last + 1);
+    lemma_max_finite(last);
+    if b != last {
+        lemma_f32_magnitude_order(b, last);
+    }
+}
+
+/// In a normal binade half the spacing is at most 2^-24 times the
+/// magnitude. Below it, the fixed subnormal spacing bounds the error.
+proof fn lemma_cell_error(b: int, x: SpecRat, negative_zero: bool)
+    requires
+        rat_wf(x),
+        Storage::F32.castable(rat_real(x)),
+        rn_cell(Storage::F32, b, x, negative_zero),
+    ensures
+        16777216real * distance(b, x) <= abs(rat_real(x)) || distance(b, x) <= two(-149),
+{
+    let t = Storage::F32;
+    let neg = b >= t.sign_bit();
+    let z = if neg {
+        t.sign_bit()
+    } else {
+        0
+    };
+    lemma_zero(neg);
+    lemma_layout(z);
+    let m = abs(rat_real(x));
+    let lo = lemma_bracket(z, m);
+    lemma_layout(lo);
+    lemma_distance(lo, x);
+    lemma_rn_cell_nearest(b, lo, x, negative_zero);
+    assert(distance(b, x) <= m - magnitude(lo));
+    if t.finite(lo + 1) {
+        lemma_layout(lo + 1);
+        lemma_distance(lo + 1, x);
+        lemma_rn_cell_nearest(b, lo + 1, x, negative_zero);
+        assert(distance(b, x) <= magnitude(lo + 1) - m);
+        lemma_spacing(lo);
+    } else {
+        // At the open overflow midpoint only the finite endpoint is a candidate.
+        lemma_max_finite(lo);
+    }
+}
+
+proof fn lemma_rat_add(a: SpecRat, b: SpecRat)
+    requires
+        rat_wf(a),
+        rat_wf(b),
+    ensures
+        rat_wf(rat_add(a, b)),
+        rat_real(rat_add(a, b)) == rat_real(a) + rat_real(b),
+{
+    reveal(rat_add);
+    assert(a.den * b.den > 0 && (a.num * b.den + b.num * a.den) as real / (a.den * b.den) as real
+        == a.num as real / a.den as real + b.num as real / b.den as real) by (nonlinear_arith)
+        requires
+            a.den > 0,
+            b.den > 0,
+    ;
+}
+
+proof fn lemma_rat_mul(a: SpecRat, b: SpecRat)
+    requires
+        rat_wf(a),
+        rat_wf(b),
+    ensures
+        rat_wf(rat_mul(a, b)),
+        rat_real(rat_mul(a, b)) == rat_real(a) * rat_real(b),
+{
+    reveal(rat_mul);
+    assert(a.den * b.den > 0 && (a.num * b.num) as real / (a.den * b.den) as real == (a.num as real
+        / a.den as real) * (b.num as real / b.den as real)) by (nonlinear_arith)
+        requires
+            a.den > 0,
+            b.den > 0,
+    ;
+}
+
+/// The actual target's FMA enclosure contains the nearest-even cell result.
+pub proof fn lemma_rn_cell_fma_bound(arch: TargetArch, b: int, x: SpecRat, negative_zero: bool)
+    requires
+        rat_wf(x),
+        Storage::F32.castable(rat_real(x)),
+        rn_cell(Storage::F32, b, x, negative_zero),
+    ensures
+        spec_hw_f32_round_axiom(
+            binary_value(Storage::F32, b),
+            x,
+            spec_hw_profile(arch).f32_fma_rel,
+            spec_hw_profile(arch).f32_subnormal_abs,
+        ),
+{
+    let p = spec_hw_profile(arch);
+    let rel = dy_to_rat(p.f32_fma_rel);
+    let sub = dy_to_rat(p.f32_subnormal_abs);
+    match arch {
+        TargetArch::Sm90 | TargetArch::Sm90a => {},
+        TargetArch::Sm120 | TargetArch::Sm120a => {},
+    }
+    assert(rat_wf(rel) && rat_wf(sub) && rat_real(rel) == 1real / 16777216real && rat_real(sub)
+        == two(-149) && two(-149) > 0real) by {
+        reveal(dy_to_rat);
+        reveal(dy_int_to_rat);
+        reveal(vstd::arithmetic::power::pow);
+        assert(pow2(24) == 16777216 && pow2(149) > 0 && two(-149) > 0real) by (compute);
+    }
+    lemma_cell_error(b, x, negative_zero);
+    lemma_distance(b, x);
+    lemma_binary_value(Storage::F32, b);
+    lemma_rat_abs(x);
+    lemma_rat_mul(rel, rat_abs(x));
+    lemma_rat_add(rat_mul(rel, rat_abs(x)), sub);
+    let bound = rat_add(rat_mul(rel, rat_abs(x)), sub);
+    let m = abs(rat_real(x));
+    let d = distance(b, x);
+    assert(d <= rat_real(rel) * m + rat_real(sub)) by (nonlinear_arith)
+        requires
+            rat_real(rel) == 1real / 16777216real,
+            rat_real(sub) > 0real,
+            m >= 0real,
+            16777216real * d <= m || d <= rat_real(sub),
+    ;
+    lemma_rat_compare(rat_abs(rat_sub(binary_value(Storage::F32, b), x)), bound);
+}
+
 } // verus!
