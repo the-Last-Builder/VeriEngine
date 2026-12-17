@@ -188,4 +188,218 @@ pub proof fn lemma_f32_magnitude_order(a: int, b: int)
     }
 }
 
+/// Real interpretation of a well-formed exact rational.
+pub open spec fn rat_real(x: SpecRat) -> real {
+    x.num as real / x.den as real
+}
+
+proof fn lemma_rat_abs(x: SpecRat)
+    requires
+        rat_wf(x),
+    ensures
+        rat_wf(rat_abs(x)),
+        rat_real(rat_abs(x)) == abs(rat_real(x)),
+        (x.num < 0) == (rat_real(x) < 0real),
+        (x.num == 0) == (rat_real(x) == 0real),
+{
+    reveal(rat_abs);
+    let n = x.num as real;
+    let d = x.den as real;
+    assert((-n) / d == -(n / d) && (n < 0real) == (n / d < 0real) && (n == 0real) == (n / d
+        == 0real)) by (nonlinear_arith)
+        requires
+            d > 0real,
+    ;
+}
+
+proof fn lemma_rat_compare(a: SpecRat, b: SpecRat)
+    requires
+        rat_wf(a),
+        rat_wf(b),
+    ensures
+        rat_le(a, b) == (rat_real(a) <= rat_real(b)),
+        rat_lt(a, b) == (rat_real(a) < rat_real(b)),
+{
+    reveal(rat_le);
+    reveal(rat_lt);
+    assert((a.num * b.den <= b.num * a.den) == (a.num as real / a.den as real <= b.num as real
+        / b.den as real) && (a.num * b.den < b.num * a.den) == (a.num as real / (a.den as real)
+        < b.num as real / b.den as real)) by (nonlinear_arith)
+        requires
+            a.den > 0,
+            b.den > 0,
+    ;
+}
+
+proof fn lemma_rat_sub(a: SpecRat, b: SpecRat)
+    requires
+        rat_wf(a),
+        rat_wf(b),
+    ensures
+        rat_wf(rat_sub(a, b)),
+        rat_real(rat_sub(a, b)) == rat_real(a) - rat_real(b),
+{
+    reveal(rat_sub);
+    assert(a.den * b.den > 0 && (a.num * b.den - b.num * a.den) as real / (a.den * b.den) as real
+        == a.num as real / a.den as real - b.num as real / b.den as real) by (nonlinear_arith)
+        requires
+            a.den > 0,
+            b.den > 0,
+    ;
+}
+
+spec fn distance(b: int, x: SpecRat) -> real {
+    abs(Storage::F32.decode(b) - rat_real(x))
+}
+
+proof fn lemma_distance(b: int, x: SpecRat)
+    requires
+        Storage::F32.finite(b),
+        rat_wf(x),
+    ensures
+        ({
+            let d = rat_abs(rat_sub(binary_value(Storage::F32, b), x));
+            &&& rat_wf(d)
+            &&& rat_real(d) == distance(b, x)
+            &&& (x.num == 0 || (b >= Storage::F32.sign_bit()) == (x.num < 0)) ==> distance(b, x)
+                == abs(magnitude(b) - abs(rat_real(x)))
+        }),
+{
+    let v = binary_value(Storage::F32, b);
+    lemma_binary_value(Storage::F32, b);
+    lemma_rat_sub(v, x);
+    lemma_rat_abs(rat_sub(v, x));
+    lemma_rat_abs(x);
+    lemma_layout(b);
+    lemma_significand(b);
+}
+
+spec fn wins(b: int, c: int, x: SpecRat) -> bool {
+    distance(b, x) < distance(c, x) || (b % 2 == 0 && distance(b, x) <= distance(c, x))
+}
+
+proof fn lemma_comparison(b: int, c: int, x: SpecRat)
+    requires
+        Storage::F32.finite(b),
+        Storage::F32.finite(c),
+        rat_wf(x),
+    ensures
+        ({
+            let db = rat_abs(rat_sub(binary_value(Storage::F32, b), x));
+            let dc = rat_abs(rat_sub(binary_value(Storage::F32, c), x));
+            wins(b, c, x) == (rat_lt(db, dc) || (b % 2 == 0 && rat_le(db, dc)))
+        }),
+{
+    lemma_distance(b, x);
+    lemma_distance(c, x);
+    lemma_rat_compare(
+        rat_abs(rat_sub(binary_value(Storage::F32, b), x)),
+        rat_abs(rat_sub(binary_value(Storage::F32, c), x)),
+    );
+}
+
+proof fn lemma_same_sign(b: int, c: int, x: SpecRat, negative_zero: bool)
+    requires
+        rat_wf(x),
+        rn_cell(Storage::F32, b, x, negative_zero),
+        Storage::F32.finite(c),
+        (b >= Storage::F32.sign_bit()) == (c >= Storage::F32.sign_bit()),
+        b != c,
+    ensures
+        distance(b, x) <= distance(c, x),
+        distance(b, x) == distance(c, x) ==> b % 2 == 0 && c % 2 != 0,
+{
+    lemma_layout(b);
+    lemma_layout(c);
+    lemma_distance(b, x);
+    lemma_distance(c, x);
+    if b < c {
+        lemma_layout(b + 1);
+        lemma_comparison(b, b + 1, x);
+        lemma_distance(b + 1, x);
+        lemma_spacing(b);
+        if b + 1 < c {
+            lemma_f32_magnitude_order(b + 1, c);
+        }
+    } else {
+        lemma_layout(b - 1);
+        lemma_comparison(b, b - 1, x);
+        lemma_distance(b - 1, x);
+        lemma_spacing(b - 1);
+        if c < b - 1 {
+            lemma_f32_magnitude_order(c, b - 1);
+        }
+    }
+}
+
+proof fn lemma_zero(negative: bool)
+    ensures
+        ({
+            let t = Storage::F32;
+            let z = if negative {
+                t.sign_bit()
+            } else {
+                0
+            };
+            &&& t.finite(z)
+            &&& t.decode(z) == 0real
+            &&& z % 2 == 0
+        }),
+{
+    reveal(vstd::arithmetic::power::pow);
+    assert(Storage::F32.finite(0) && Storage::F32.decode(0) == 0real && Storage::F32.sign_bit()
+        == 0x80000000 && Storage::F32.finite(0x80000000) && Storage::F32.decode(0x80000000)
+        == 0real) by (compute);
+}
+
+/// The local midpoint tests imply the global nearest-even inequalities,
+/// including against finite candidates on the opposite side of zero.
+pub proof fn lemma_rn_cell_nearest(b: int, c: int, x: SpecRat, negative_zero: bool)
+    requires
+        rat_wf(x),
+        rn_cell(Storage::F32, b, x, negative_zero),
+        Storage::F32.finite(c),
+    ensures
+        ({
+            let db = abs(Storage::F32.decode(b) - rat_real(x));
+            let dc = abs(Storage::F32.decode(c) - rat_real(x));
+            &&& db <= dc
+            &&& db == dc && c % 2 == 0 ==> b % 2 == 0
+        }),
+{
+    let t = Storage::F32;
+    if (b >= t.sign_bit()) == (c >= t.sign_bit()) {
+        if b != c {
+            lemma_same_sign(b, c, x, negative_zero);
+        }
+    } else {
+        let z = if b >= t.sign_bit() {
+            t.sign_bit()
+        } else {
+            0
+        };
+        lemma_zero(b >= t.sign_bit());
+        lemma_layout(c);
+        if b != z {
+            lemma_same_sign(b, z, x, negative_zero);
+        }
+        lemma_significand(c);
+        lemma_rat_abs(x);
+    }
+}
+
+pub proof fn lemma_rn_cell_unique(b: int, c: int, x: SpecRat, negative_zero: bool)
+    requires
+        rat_wf(x),
+        rn_cell(Storage::F32, b, x, negative_zero),
+        rn_cell(Storage::F32, c, x, negative_zero),
+    ensures
+        b == c,
+{
+    if b != c {
+        lemma_same_sign(b, c, x, negative_zero);
+        lemma_same_sign(c, b, x, negative_zero);
+    }
+}
+
 } // verus!
