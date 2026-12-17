@@ -335,6 +335,7 @@ struct LabelNames<'a> {
 
 impl<'a> LabelNames<'a> {
     fn reserve(&mut self, name: &'a str) {
+        let name = name.trim_ascii();
         if name.starts_with("L_") {
             self.reserved.insert(name);
         }

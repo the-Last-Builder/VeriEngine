@@ -212,6 +212,40 @@ fn late_declarations_reserve_user_symbols_including_fallback_names() {
 }
 
 #[test]
+fn ascii_padding_is_ignored_only_when_reserving_label_names() {
+    let mut kb = KernelBuilder::new("\tL_2 ");
+    let i = kb.tid_x();
+    let p = kb.setp_lt_u32_imm(i, 1);
+    kb.if_then(p, |_| {});
+    kb.if_then(p, |_| {});
+    kb.param_u32("L_1 ");
+    kb.param_ptr("\tL_1_0_0");
+    kb.param_tensor_map(" L_1_0_1\t");
+    kb.declare_shared("\r\nL_2_0_0 ", SmemAlign::B4, "b32", 1)
+        .expect("word");
+    ExternSmemArena::declare(&mut kb, " L_2_0_1\x0c");
+    kb.return_if(p);
+
+    let ptx = concat!(
+        ".version 8.7\n.target sm_120a\n.address_size 64\n",
+        ".extern .shared .align 128 .b8  L_2_0_1\x0c[];\n",
+        ".visible .entry \tL_2 (.param .u32 L_1 , .param .u64 \tL_1_0_0, ",
+        ".param .align 64 .b8  L_1_0_1\t[128])\n{\n",
+        "    .reg .pred %p<1>;\n    .reg .b32 %r<2>;\n    .reg .b64 %rd<2>;\n",
+        "    .shared .align 4 .b32 \r\nL_2_0_0 [1];\n",
+        "    mov.u32 %r0, %tid.x;\n    setp.lt.u32 %p0, %r0, 1;\n",
+        "    @!%p0 bra L_1_0_2;\nL_1_0_2:\n",
+        "    @!%p0 bra L_2_0_2;\nL_2_0_2:\n",
+        "    ld.param.u32 %r1, [L_1 ];\n",
+        "    ld.param.u64 %rd0, [\tL_1_0_0];\n",
+        "    cvta.param.u64 %rd1,  L_1_0_1\t;\n",
+        "    @%p0 bra L_DONE;\nL_DONE:\n    ret;\n}\n"
+    );
+    assert_eq!(kb.clone().finish(), (ptx.to_string(), 4));
+    assert_eq!(kb.finish_with_hints(), (ptx.to_string(), 4, None));
+}
+
+#[test]
 fn replacing_guard_body_keeps_wait_and_guard_labels_distinct() {
     let mut kb = KernelBuilder::new("replace");
     let i = kb.const_u32(0);
