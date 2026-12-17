@@ -2,6 +2,10 @@ id: no-external-body
 language: verus
 severity: error
 message: "`verifier::external_body` is forbidden in all verified VeriKernel crates."
+# A caller could rely on a function's ensures clause while Verus skips
+# checking that its body establishes it. Reject this even for a private
+# helper: its contract could support a public result transitively.
+# The identifier check also matches the bare name without a verifier path.
 rule:
   any:
     - kind: attribute

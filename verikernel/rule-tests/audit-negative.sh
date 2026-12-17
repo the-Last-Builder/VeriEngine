@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Run only after a clean audit. Mutate private copies, never workspace inputs.
+# Unlike the individual ast-grep rule tests, these controls exercise the
+# audit's choice of files, commands and rules together. The linked workspace
+# directories supply context for Cargo and the shared rule; do not edit them.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 tmp=$(mktemp -d)
@@ -11,6 +14,9 @@ cp -R tools/ptx-{dsl,sim} "$tmp/tools/"
 cp -R verikernel/{Justfile,spec_model,hardware_numerics,ptx_semantics,certified,cli,scripts,rules,sgconfig.yml} "$tmp/verikernel/"
 cd "$tmp/verikernel"
 
+# Require both failure and the expected diagnostic. For example, a Cargo error
+# in the temporary workspace is not evidence that the scanner rejected an
+# impl. Run the script directly rather than the recipe that calls this test.
 reject() {
   if ./scripts/audit-tcb.sh >"$tmp/log" 2>&1 || ! grep -Fq "$1" "$tmp/log"; then
     cat "$tmp/log" >&2
@@ -20,6 +26,9 @@ reject() {
 }
 
 # The retired local focus target may contain objects, never author sources.
+# First require success with inert objects in the exact exempt directory.
+# Then vary the file kind or the directory. Pruning every target/focus tree
+# would miss both the hidden source and the object in a crate-local tree.
 mkdir -p target/focus/debug/deps
 touch target/focus/debug/deps/libfixture.{so,a,o}
 ./scripts/audit-tcb.sh >"$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
@@ -34,6 +43,10 @@ echo 'fn hidden() {}' >target/focus/.hidden.rs
 reject 'incomplete Rust AST coverage'
 rm target/focus/.hidden.rs
 
+# Test the command, its execution environment and its callers independently.
+# A leading minus leaves the displayed verifier command looking right while
+# allowing Just to continue after failure. A redirected root route could
+# skip even a perfectly intact local recipe.
 reject_recipe() {
   local file=${2:-Justfile}
   cp "$file" "$tmp/original"
@@ -55,6 +68,9 @@ for route in audit check; do
   reject_recipe "s|verikernel/Justfile $route\$|verikernel/Justfile fmt|" "../just/$route.just"
 done
 
+# The two extra manifests need not be workspace members. In contrast, the
+# extra src/bin file below changes Cargo's targets without adding a manifest.
+# Neither a workspace member count nor a disk manifest count catches both.
 mkdir -p .sixth/src
 touch .sixth/src/lib.rs
 printf '[package]\nname = "verikernel-sixth"\nversion = "0.1.0"\n' >.sixth/Cargo.toml
@@ -86,6 +102,8 @@ echo 'fn main() {}' >certified/src/bin/extra.rs
 reject 'unexpected Cargo target'
 rm certified/src/bin/extra.rs
 
+# The exact required text still appears, but an inner attribute in a nested
+# module does not cover its enclosing integration-test crate.
 mv ../tools/ptx-dsl/tests/ptx.rs "$tmp/original"
 echo 'mod nested { #![forbid(unsafe_code)] }' >../tools/ptx-dsl/tests/ptx.rs
 reject 'missing #![forbid(unsafe_code)]'
@@ -101,6 +119,9 @@ echo 'verus! { pub fn exposed(x: u32) requires x > 0, {} }' >certified/src/.hidd
 reject 'no-unverified-code'
 
 # Even a single conditional binding can change the compiled return value.
+# In the verifier's view the second binding shadows the first, so the result
+# equals x. Ordinary Rust sees only the negation. These controls require a
+# source-level rejection, not compilation or execution of the examples.
 cat >certified/src/.hidden.rs <<'RS'
 use vstd::prelude::*;
 verus! {
@@ -155,6 +176,8 @@ for file in attention.rs lifting.rs numerics/mod.rs; do
 done
 
 # The same shadowing problem applies to a conditional executable enum.
+# While and DoWhile name distinct variants in one view but aliases of Both
+# in the fallback. The unchanged matches! expression would flip its answer.
 cp certified/src/ir_aux.rs "$tmp/original"
 sed -i '/^pub ghost enum LoopKind/i #[cfg(verus_only)]\n#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 s/^pub ghost enum LoopKind/pub enum LoopKind/' certified/src/ir_aux.rs
@@ -178,6 +201,8 @@ mv "$tmp/original" certified/src/ir_aux.rs
 
 # An inherent eq in a private suite wins over the derived PartialEq only
 # during verification, without any production reference to the suite.
+# Comparing x to false gives !x via PartialEq, but the injected method tests
+# inequality and returns x. Vary the impl's location, not the call site.
 cp certified/src/attention.rs "$tmp/attention.rs"
 cat >>certified/src/attention.rs <<'RS'
 verus! {
@@ -233,6 +258,8 @@ reject 'unexpected or missing private proof suite module declaration'
 mv "$tmp/original" certified/src/opspec_proof_tests.rs
 
 # The two gated suites must stay reachable from the certified root.
+# Moving a declaration preserves its name and count across scanned files,
+# but an unlinked file cannot bring the suite into the verification build.
 sed -i '/^#\[cfg(verus_only)\]$/{N; /mod effects_tests;/d;}' certified/src/lib.rs
 echo '#[cfg(verus_only)] mod effects_tests;' >certified/src/.hidden.rs
 reject 'expected only the two private proof suites'

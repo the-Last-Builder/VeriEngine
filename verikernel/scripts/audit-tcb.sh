@@ -2,6 +2,10 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# Read these scopes from narrowest to widest. Humans review the meaning of
+# the three specifications. Verus also checks certified, which may implement
+# executable algorithms. Including the CLI and tools in source checks does
+# not extend any proof to their parsers, generated PTX or simulation results.
 specs=(spec_model hardware_numerics ptx_semantics)
 verified=("${specs[@]}" certified)
 crates=("${verified[@]}" cli ../tools/ptx-dsl ../tools/ptx-sim)
@@ -10,6 +14,11 @@ sources+=(cli/tests ../tools/ptx-{dsl,sim}/tests)
 
 # Inspect just's parsed recipes: --dry-run hides the '-' ignore-failure prefix.
 # Only focus may select a partial proof; it is not a gate dependency.
+# Trace both root routes to the local recipes. Correct command text alone
+# would not catch a shell that ignores its arguments or a check that no
+# longer depends on audit. The dependency list pins the presence of
+# fmt-check and cargo-check, not their bodies. This inspects how check
+# invokes Verus; running audit alone does not discharge proof obligations.
 local_gate=$(just --justfile Justfile --dump --dump-format json)
 workspace_gate=$(cd .. && just --dump --dump-format json)
 if ! jq -es --args '
@@ -59,6 +68,18 @@ fi
 
 # Cargo expands workspace inheritance, renames, optional and target-specific edges.
 # Check physical inventory too: --no-deps alone misses unregistered manifests.
+# Read the checks below in three passes:
+#   * Compare files on disk with the expected package roots. Then compare
+#     Cargo's targets with explicit entries, including auto-discovered tests.
+#     Each target is a separate crate root that needs its own lint attributes.
+#   * Check declared edges in both directions (missing as well as extra),
+#     then inspect resolved trees across platforms. A direct declaration
+#     alone cannot show which features Cargo unified for the CLI's syn.
+#   * Compare every physical Rust path except the generated API with the
+#     files yielding a source_file node. A disconnected file inside src must
+#     still be scanned; a file outside the scan roots must fail coverage.
+#     A root node says nothing about parse errors deeper in the tree; see
+#     no-unverified-code for the separate check on verified sources.
 python3 - "${crates[@]}" <<'PY'
 import json
 from pathlib import Path
@@ -214,6 +235,8 @@ for path, attrs in targets.items():
 PY
 
 # Check source references as well as resolved packages (including renamed dependencies).
+# These are intentionally textual checks: even a comment can carry a scanner
+# suppression. Only ripgrep's no-match status is clean, not a read error.
 reject_matches() {
   if rg -ain --no-ignore --hidden "$@"; then
     echo "TCB AUDIT FAILED: forbidden references above" >&2
@@ -228,6 +251,8 @@ reject_matches -g '*.rs' -e '--(lifted|ir|proof)\b' cli/src
 reject_matches -g '*.rs' -g Cargo.toml '\bverikernel[-_]sim\b|(verikernel|\.\.)/sim\b|\bptx-sim\b' "${verified[@]}" cli ../tools/ptx-dsl
 reject_matches -g '*.rs' '\bverikernel[-_](certified|cli)\b' ../tools/ptx-sim ../tools/ptx-dsl
 
+# Keep file discovery consistent with the coverage scan above. Running a rule
+# with default ignore filters could silently skip a file counted as covered.
 scan_args=(--custom-languages allow -c sgconfig.yml --no-ignore hidden --no-ignore vcs --no-ignore dot --no-ignore global --no-ignore exclude)
 scan() {
   ast-grep scan "${scan_args[@]}" --error -r "$@"
@@ -238,7 +263,10 @@ for rule in no-assume-admit-truncate no-external-escape no-external-body no-unve
 done
 
 # Keep both private proof suites reachable from the verified crate root.
-# verified-attributes rejects conditional imports, types and executable code.
+# verified-attributes restricts the shape of each conditional declaration.
+# That local rule cannot detect a missing declaration or one copied into a
+# disconnected file. Compare the entire sorted list and check every path:
+# order is immaterial, but a duplicate or an empty result must fail.
 verus_only='
 id: verus-only
 language: verus
@@ -268,6 +296,8 @@ done
 scan rules/private-proof-suites.yml "${suites[@]}"
 
 # Only the six private out-of-line declarations may link suite modules.
+# Check the declaring file as well as the text. Both copy and fma declare
+# a module named math; two occurrences alone would not establish both links.
 suite_modules='
 id: suite-modules
 language: verus
@@ -289,6 +319,9 @@ if ! ast-grep scan "${scan_args[@]}" --inline-rules "$suite_modules" --json=comp
   exit 1
 fi
 
+# Integration tests are separate targets, not production code. The last
+# three rules also cover them: test code must not load unchecked sources,
+# introduce unsafe operations or weaken the required Clippy settings.
 scan rules/no-panicking-stubs.yml "${crates[@]/%//src}"
 scan ../veriengine/rules/no-model-or-buffer-literals.yml "${crates[@]/%//src}"
 scan rules/no-code-injection.yml "${sources[@]}"
@@ -296,6 +329,10 @@ scan rules/no-unsafe.yml "${sources[@]}"
 scan rules/no-allow-disallowed-lint.yml "${sources[@]}"
 python3 ../tools/ptx-dsl/gen_dsl_api.py check ..
 
+# This is a reading inventory, not a measure of proof coverage. The audit
+# relies on the pinned parsers. It cannot prove that Verus and ordinary Rust
+# resolve names identically, that the formulas express the intended operator,
+# or that the numerical profiles describe the device.
 printf '\nHuman-Auditable TCB Summary (Rust source lines, including comments and blanks)\n'
 for dir in "${specs[@]/%//src}"; do
   lines="$(find "$dir" -type f -name '*.rs' -exec cat {} + | wc -l)"

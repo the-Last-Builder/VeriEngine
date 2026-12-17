@@ -2,6 +2,9 @@ id: no-code-injection
 language: verus
 severity: error
 message: "Only conventional Rust module paths are audited. Do not load code or link native objects."
+# The physical inventory assumes conventional module lookup. A path
+# override or include! could make the compiler read a file outside those
+# roots; link attributes can involve objects with no Rust source to scan.
 rule:
   any:
     - kind: attribute
@@ -11,6 +14,8 @@ rule:
         stopBy: end
     - kind: macro_invocation
       has: {field: macro, regex: '\binclude$'}
+    # At a renamed call site the original macro name may appear only in
+    # the import. Macro definitions also need a text check before expansion.
     - kind: use_as_clause
       has: {field: path, regex: '\binclude$'}
     - kind: macro_definition

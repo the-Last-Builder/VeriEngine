@@ -2,6 +2,10 @@ id: no-external-escape
 language: verus
 severity: error
 message: "External verifier escapes (`external`, `external_fn_specification`, `external_type_specification`, `external_trait_specification`, `external_trait_extension`, `allow_in_spec`, `auto_spec`, `uninterp`) are forbidden everywhere."
+# In the four verified crates, review what a specification refers to as
+# well as which bodies Verus checks. An external specification can assign
+# a contract to code outside the proof; automatic substitution can change
+# the function a spec call denotes. See no-external-body for skipped bodies.
 rule:
   any:
     - kind: attribute

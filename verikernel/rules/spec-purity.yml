@@ -2,6 +2,10 @@ id: spec-purity
 language: verus
 severity: error
 message: "Specifications allow data and verified spec/proof functions only, including under cfg."
+# Apply to spec_model, hardware_numerics and ptx_semantics before cfg
+# selection. A spec function defines mathematical meaning; a proof function
+# establishes facts about it. An unmarked fn is executable even inside
+# verus!, so rejecting only an explicit exec keyword would be insufficient.
 rule:
   any:
     - kind: function_item
@@ -11,6 +15,8 @@ rule:
           regex: '^(spec|proof)$'
     - kind: function_signature_item
     - kind: function_modifiers
+    # A function-only check misses computations in initializers. Inside a
+    # function the mode check above already constrains the enclosing item.
     - any:
         - kind: call_expression
         - kind: closure_expression
@@ -29,6 +35,8 @@ rule:
           - has: {field: macro, regex: '^(seq|set|map|matches)$'}
           - inside: {kind: function_item, stopBy: end}
     # Data constants are literals, not calls, computations, closures or blocks.
+    # Search all descendants for a disallowed node: permitting the outer
+    # struct expression must not exempt the value of a nested field.
     - kind: const_assign_or_spec
       has:
         stopBy: end
@@ -46,5 +54,7 @@ rule:
             - kind: field_identifier
             - kind: line_comment
             - kind: block_comment
+    # The inline CPU test exception in verified-attributes is not available
+    # here. These sources stay declarative in test builds too.
     - kind: attribute
       regex: '^(test\b|cfg\s*\(\s*test\b)'

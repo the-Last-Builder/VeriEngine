@@ -4,8 +4,10 @@ severity: error
 message: "Verified sources must not inject unchecked code or require caller proofs on exported executable functions."
 rule:
   any:
-    # Clients can supply arbitrary input. Only private helpers and ghost
-    # functions may require their callers to establish preconditions.
+    # Ordinary Rust callers need not prove a requires clause. For example,
+    # encode_ptx must handle malformed inputs, not assume emittability.
+    # Check trait methods even without a pub token. A proof or spec function
+    # can still state premises; it is not an executable entry point.
     - kind: function_item
       has:
         kind: fn_qualifier
@@ -19,6 +21,9 @@ rule:
             kind: impl_item
             has: {field: trait, regex: '.'}
             stopBy: end
+    # A signature alone supplies no body to inspect. Likewise, keep item
+    # generation and rebinding of these familiar macro names out of the
+    # source: the scanner sees the spelling, not the resolved expansion.
     - kind: function_signature_item
     - kind: macro_definition
     - kind: use_as_clause
@@ -33,6 +38,10 @@ rule:
       regex: '^(r#)?(effects_tests|opspec_proof_tests)$'
       not:
         inside: {kind: mod_item, field: name}
+    # The compiler can accept ordinary Rust beside a verus! block. Being
+    # in the same file does not put a helper under verification. Exempt
+    # only the inline test context here; verified-attributes checks its
+    # contents and spec-purity disallows even that context in specifications.
     - any:
         - kind: function_item
         - kind: impl_item
@@ -60,6 +69,8 @@ rule:
           - has:
               field: macro
               regex: '^(matches|seq|map|set|vec|vstd::assert_sets_equal|assert|assert_eq|assert_ne|panic|format)$'
+    # An allowed outer invocation does not make its arguments transparent
+    # to item rules. Screen token text as well, even for nested invocations.
     - kind: token_tree
       inside: {kind: macro_invocation, stopBy: end}
       regex: '\b(fn|impl|mod|trait|static|unsafe|include|include_str|include_bytes|cfg|cfg_attr|effects_tests|opspec_proof_tests|assume|admit|verifier|verus|macro_rules)\b'

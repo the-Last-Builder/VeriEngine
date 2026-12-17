@@ -2,7 +2,14 @@ id: verified-attributes
 language: verus
 severity: error
 message: "Unreviewed verifier, cfg or code-generating attribute. Conditional code must not change executable behavior."
+# Ask whether the same executable expression could mean something else
+# after proof erasure. A conditional named import can outrank a glob only
+# during verification, even if no function body uses cfg. See the competing
+# result functions in rule-tests/audit-negative.sh.
 utils:
+  # The CPU test exception in no-unverified-code must not hide a Verus
+  # obligation from normal verification. Require a private inline module
+  # and search its body for verus! blocks, function modes or nested modules.
   unit-tests:
     kind: declaration_with_attrs
     inside: {kind: source_file}
@@ -20,13 +27,17 @@ utils:
                   - kind: verus_block
                   - kind: function_mode
                   - kind: mod_item
-  # Only the two private verification suites may be absent from ordinary Rust.
+  # Match the local form, not the file path. audit-tcb.sh separately
+  # requires both declarations in certified/src/lib.rs and private-proof-suites
+  # limits what can appear in the files they bring into verification.
   proof-suite:
     kind: declaration_with_attrs
     inside: {kind: source_file}
     has:
       kind: mod_item
       regex: "^mod (effects_tests|opspec_proof_tests);$"
+# Report an attribute unless both its spelling and any required enclosing
+# context match one alternative. New attributes are not presumed inert.
 rule:
   kind: attribute
   not:
@@ -47,6 +58,9 @@ rule:
             kind: declaration_with_attrs
             has: {kind: function_item}
             inside: {matches: unit-tests, stopBy: end}
+      # The conditional exceptions below select lint settings, not items
+      # or alternative implementations. no-allow-disallowed-lint still
+      # applies independently to the surrounding attribute.
       - regex: '^cfg_attr\s*\(\s*not\s*\(\s*verus_only\s*\)\s*,\s*allow\s*\([\w\s,:]+\)\s*,?\s*\)$'
         inside:
           kind: inner_attribute_item
@@ -65,6 +79,8 @@ rule:
                   has: {kind: data_mode, regex: '^ghost$'}
       - regex: '^(allow|deny|forbid)\s*\([\w\s,:]+\)$'
       - regex: '^(trigger|verifier::opaque|verifier::loop_isolation\(false\))$'
+      # Nonlinear arithmetic is a proof strategy here. Merely being inside
+      # verus! is insufficient: the annotated function must be in proof mode.
       - regex: '^verifier::nonlinear$'
         inside:
           kind: attribute_item

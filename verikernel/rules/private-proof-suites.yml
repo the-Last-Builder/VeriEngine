@@ -5,7 +5,12 @@ message: "Private verification suites cannot define impls or nest module declara
 rule:
   any:
     # An inherent method can override trait dispatch without naming the suite.
+    # In audit-negative.sh the same a.eq(&b) calls an inequality test with
+    # the suite present and derived equality without it. Privacy of the
+    # enclosing module is not enough to keep the two builds equivalent.
     - kind: impl_item
+    # File scope is necessary, not sufficient. The audit separately checks
+    # the exact parent files and declarations of the six allowed links.
     - kind: mod_item
       not:
         inside:

@@ -2,6 +2,10 @@ id: no-unsafe
 language: verus
 severity: error
 message: "`unsafe` and foreign ABI blocks are strictly forbidden across `verikernel`."
+# Complement each target's forbid(unsafe_code) with a source scan even
+# where cfg or module reachability keeps rustc from seeing the item.
+# An unsafe contract can be declared without a local unsafe block; foreign
+# declarations are excluded even before anyone calls them.
 rule:
   any:
     - kind: unsafe_block
