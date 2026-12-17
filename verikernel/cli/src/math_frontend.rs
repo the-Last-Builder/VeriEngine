@@ -2,7 +2,8 @@
 //!
 //! `syn` parses ordinary Rust functions. The frontend accepts only an explicit pure subset:
 //! immutable bindings without shadowing, closures used only by whitelisted combinators,
-//! rank-two matrix indexing/shape queries, `Matrix::from_fn`, finite half-open `sum`, `fold`
+//! rank-one F32 input slices indexed by unsuffixed integer literals, rank-two matrix
+//! indexing/shape queries, `Matrix::from_fn`, finite half-open `sum`, `fold`
 //! and `scan` recurrences over exact scalar expressions, total `if`/`else` conditions,
 //! whitelisted unary/binary math calls, explicit storage casts/quantization/bit-pattern reads,
 //! and acyclic direct helper calls. It never executes source text and never uses a custom
@@ -17,17 +18,16 @@
 //! `floor_mod`.
 //!
 //! The frozen result contains the canonical immutable `OpSpec` data and a deterministic JSON
-//! rendering for author inspection. This conversion is an untrusted frontend boundary: it is
-//! not a Verus theorem and is not connected to any `PASS`, assembly or artifact-attribution
-//! path. No proof obligation is discharged by the frontend.
+//! rendering for author inspection. This conversion is an unverified frontend boundary:
+//! it discharges no proof obligations and cannot authorize assembly or issue a verdict.
 
+use crate::dyadic::{
+    f64_to_dy_exact, f64_to_dy_round_down, f64_to_dy_round_neg_inf, f64_to_dy_round_up,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use verikernel_spec_io::{
-    f64_to_dy_exact, f64_to_dy_round_down, f64_to_dy_round_neg_inf, f64_to_dy_round_up,
-};
 use verikernel_spec_model::CoreDy;
 use verikernel_spec_model::CoreValueRange;
 use verikernel_spec_model::opspec::{
@@ -92,7 +92,7 @@ pub struct ScalarSpec {
     pub value_range: Option<RangeSpec>,
 }
 
-/// Buffer declaration bound to a Rust `Matrix`/`&Matrix` parameter by name.
+/// Buffer declaration bound to a Rust `Matrix`, `&Matrix` or `&[f64]` parameter by name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BufferSpec {
@@ -186,14 +186,15 @@ impl AccessSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UniquenessSpec {
-    Unique,
+    // Empty structs enforce deny_unknown_fields; internally tagged unit variants do not.
+    Unique {},
     UniqueExcept { value: i64 },
 }
 
 impl UniquenessSpec {
     fn uniqueness(self) -> Uniqueness {
         match self {
-            Self::Unique => Uniqueness::Unique,
+            Self::Unique {} => Uniqueness::Unique,
             Self::UniqueExcept { value } => Uniqueness::UniqueExcept(value),
         }
     }
@@ -274,7 +275,7 @@ pub enum ToleranceSpec {
         rel_tol: f64,
         scale: ScaleSpec,
     },
-    ExactBits,
+    ExactBits {},
 }
 
 /// Per-output tolerance override bound to a writable buffer name.
@@ -297,22 +298,30 @@ pub struct NumericsSpec {
     pub output_tolerance: Vec<OutputToleranceSpec>,
 }
 
-/// Exact scalar sort used while translating checked Rust expressions.
+/// Source types distinguish buffer bindings even when their element sorts agree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ValueSort {
     Bool,
     Int,
     Real,
     Matrix,
+    MatrixRef,
+    SliceRef,
 }
 
 impl ValueSort {
+    fn is_buffer(self) -> bool {
+        matches!(self, Self::Matrix | Self::MatrixRef | Self::SliceRef)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Bool => "boolean (`bool`)",
             Self::Int => "integer (`i64`)",
             Self::Real => "real (`f64`)",
             Self::Matrix => "matrix (`Matrix`)",
+            Self::MatrixRef => "borrowed matrix (`&Matrix`)",
+            Self::SliceRef => "borrowed slice (`&[f64]`)",
         }
     }
 }
@@ -1049,7 +1058,7 @@ fn resolve_policy(
     site: &str,
 ) -> Option<TolerancePolicy> {
     match spec {
-        ToleranceSpec::ExactBits => Some(TolerancePolicy::ExactBits),
+        ToleranceSpec::ExactBits {} => Some(TolerancePolicy::ExactBits),
         ToleranceSpec::Bounded {
             abs_tol,
             rel_tol,
@@ -1100,7 +1109,35 @@ fn policy_allowed_for_output(mode: Mode, dtype: Storage, policy: &TolerancePolic
         }
 }
 
+fn check_declaration_capacity(
+    dims: usize,
+    scalars: usize,
+    buffers: usize,
+) -> Result<(), Vec<FrontendError>> {
+    let mut errors = Vec::new();
+    for (table, len) in [("dims", dims), ("scalars", scalars), ("buffers", buffers)] {
+        if u32::try_from(len.saturating_sub(1)).is_err() {
+            errors.push(FrontendError {
+                function: None,
+                site: format!("manifest {table}"),
+                message: format!("{len} declarations exceed the u32 ID capacity"),
+            });
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 fn prepare_manifest(manifest: &Manifest) -> Result<PreparedManifest, Vec<FrontendError>> {
+    // Check the last ID of each table before converting any declaration index to u32.
+    check_declaration_capacity(
+        manifest.dims.len(),
+        manifest.scalars.len(),
+        manifest.buffers.len(),
+    )?;
     let mut errors = Vec::new();
     let mut dim_names = Vec::new();
     let mut dims_by_name = BTreeMap::new();
@@ -1142,7 +1179,7 @@ fn prepare_manifest(manifest: &Manifest) -> Result<PreparedManifest, Vec<Fronten
                 ),
             });
         }
-        let id = u32::try_from(index).unwrap_or(u32::MAX);
+        let id = index as u32;
         dims_by_name.entry(dim.name.clone()).or_insert(id);
         dim_names.push(dim.name.clone());
         dim_bounds.push(DimBound {
@@ -1210,7 +1247,7 @@ fn prepare_manifest(manifest: &Manifest) -> Result<PreparedManifest, Vec<Fronten
             .value_range
             .as_ref()
             .and_then(|range| resolve_range(range, &mut errors, &site));
-        let id = u32::try_from(index).unwrap_or(u32::MAX);
+        let id = index as u32;
         scalars_by_name.entry(scalar.name.clone()).or_insert(id);
         scalar_names.push(scalar.name.clone());
         scalar_decls.push(ScalarDecl {
@@ -1321,7 +1358,7 @@ fn prepare_manifest(manifest: &Manifest) -> Result<PreparedManifest, Vec<Fronten
                 ),
             });
         }
-        let id = u32::try_from(index).unwrap_or(u32::MAX);
+        let id = index as u32;
         buffers_by_name.entry(buffer.name.clone()).or_insert(id);
         buffer_names.push(buffer.name.clone());
         buffer_dtypes.push(dtype);
@@ -1828,7 +1865,7 @@ fn describe_expr(expr: &syn::Expr) -> &'static str {
 
 fn parse_type(
     ty: &syn::Type,
-    allow_ref_matrix: bool,
+    allow_buffer_ref: bool,
     expectation: &str,
     function: &str,
     site: &str,
@@ -1893,7 +1930,7 @@ fn parse_type(
             if reference.mutability.is_some() {
                 error(errors, "mutable reference types are unsupported".to_owned());
             }
-            if !allow_ref_matrix {
+            if !allow_buffer_ref {
                 error(
                     errors,
                     format!("reference types are unsupported here (expected {expectation})"),
@@ -1905,11 +1942,19 @@ fn parse_type(
                 && type_path.qself.is_none()
                 && single_path_ident(&type_path.path).as_deref() == Some("Matrix")
             {
-                Some(ValueSort::Matrix)
+                Some(ValueSort::MatrixRef)
+            } else if let syn::Type::Slice(slice) = reference.elem.as_ref()
+                && slice.attrs.is_empty()
+                && let syn::Type::Path(element) = slice.elem.as_ref()
+                && element.attrs.is_empty()
+                && element.qself.is_none()
+                && single_path_ident(&element.path).as_deref() == Some("f64")
+            {
+                Some(ValueSort::SliceRef)
             } else {
                 error(
                     errors,
-                    "only `&Matrix` is allowed as a reference type".to_owned(),
+                    "only `&Matrix` and `&[f64]` are allowed as reference types".to_owned(),
                 );
                 None
             }
@@ -2184,7 +2229,7 @@ fn parse_signatures<'a>(
                     let sort = parse_type(
                         &pat_type.ty,
                         true,
-                        "`Matrix`, `&Matrix`, `bool`, `i64`, or `f64`",
+                        "`Matrix`, `&Matrix`, `&[f64]`, `bool`, `i64`, or `f64`",
                         name,
                         &label,
                         errors,
@@ -2303,8 +2348,8 @@ fn parse_signatures<'a>(
 struct BufferBinding {
     id: u32,
     access: Access,
-    sort: ValueSort,
-    rank: usize,
+    element_sort: ValueSort,
+    param_sort: ValueSort,
     shape: Vec<ExtentIr>,
 }
 
@@ -2354,7 +2399,11 @@ impl Env {
     fn local(&self, name: &str) -> Option<(u32, ValueSort, Option<ExtentIr>)> {
         for (rev_index, frame) in self.frames.iter().rev().enumerate() {
             if frame.name.as_deref() == Some(name) {
-                return Some((rev_index as u32, frame.sort, frame.extent.clone()));
+                return Some((
+                    u32::try_from(rev_index).ok()?,
+                    frame.sort,
+                    frame.extent.clone(),
+                ));
             }
         }
         None
@@ -2674,7 +2723,7 @@ impl<'a> Translator<'a> {
                         self.error(
                             Some(function),
                             site,
-                            "matrix value is not a scalar; index it or query `.rows()`/`.cols()`",
+                            "buffer value is not a scalar; index it to read an element",
                         );
                         None
                     }
@@ -2908,7 +2957,7 @@ impl<'a> Translator<'a> {
             }
             syn::BinOp::Eq(_) | syn::BinOp::Ne(_) => (
                 ValueSort::Bool,
-                left_sort == right_sort && left_sort != ValueSort::Matrix,
+                left_sort == right_sort && !left_sort.is_buffer(),
             ),
             syn::BinOp::Lt(_) | syn::BinOp::Le(_) | syn::BinOp::Gt(_) | syn::BinOp::Ge(_) => (
                 ValueSort::Bool,
@@ -3045,7 +3094,7 @@ impl<'a> Translator<'a> {
                             Some(function),
                             site,
                             format!(
-                                "{context} requires a `Matrix` receiver, found {}",
+                                "{context} requires a buffer parameter, found {}",
                                 sort.name()
                             ),
                         );
@@ -3055,9 +3104,7 @@ impl<'a> Translator<'a> {
                         self.error(
                             Some(function),
                             site,
-                            format!(
-                                "{context} requires a `Matrix` receiver, found integer (`i64`)"
-                            ),
+                            format!("{context} requires a buffer parameter, found integer (`i64`)"),
                         );
                         None
                     }
@@ -3076,7 +3123,7 @@ impl<'a> Translator<'a> {
                     Some(function),
                     site,
                     format!(
-                        "{context} requires a buffer parameter receiver, found {}",
+                        "{context} requires a buffer parameter, found {}",
                         describe_expr(other)
                     ),
                 );
@@ -3094,7 +3141,7 @@ impl<'a> Translator<'a> {
     ) -> Option<(ValueSort, Expr)> {
         self.reject_attrs(&expr_index.attrs, function, site, "index expression");
         let binding =
-            self.resolve_buffer_receiver(&expr_index.expr, env, function, site, "matrix indexing")?;
+            self.resolve_buffer_receiver(&expr_index.expr, env, function, site, "indexing")?;
         if !matches!(binding.access, Access::In | Access::InOut) {
             let name = self
                 .manifest
@@ -3109,7 +3156,47 @@ impl<'a> Translator<'a> {
             );
         }
         let index_expr = strip_parens(&expr_index.index);
+        // Rust slice indices are usize; a typed i64 expression cannot be coerced to one.
+        if binding.param_sort == ValueSort::SliceRef
+            && !matches!(
+                index_expr,
+                syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(int), .. }) if int.suffix().is_empty()
+            )
+        {
+            self.error(
+                Some(function),
+                site,
+                "slice indexing requires an unsuffixed integer literal",
+            );
+            return None;
+        }
+        let mut index_part = |element: &syn::Expr, env: &mut Env| {
+            let (sort, expr) = self.translate_scalar_expr(element, env, function, site)?;
+            if sort == ValueSort::Int {
+                Some(expr)
+            } else {
+                self.error(
+                    Some(function),
+                    site,
+                    format!(
+                        "matrix index expects an integer index scalar, found {}",
+                        sort.name()
+                    ),
+                );
+                None
+            }
+        };
         let flat = if let syn::Expr::Tuple(tuple) = index_expr {
+            let mut parts = tuple.elems.iter();
+            let row = parts.next().and_then(|part| index_part(part, env));
+            // The column is evaluated inside the row Let, shifting all enclosing locals.
+            let base = env.frames.len();
+            env.push_dummy(1);
+            let col = parts.next().and_then(|part| index_part(part, env));
+            env.truncate_frames(base);
+            for extra in parts {
+                let _ = index_part(extra, env);
+            }
             self.reject_attrs(&tuple.attrs, function, site, "index tuple");
             let count = tuple.elems.len();
             if count != 2 {
@@ -3120,71 +3207,20 @@ impl<'a> Translator<'a> {
                         "matrix index tuple must contain exactly two index expressions, got {count}"
                     ),
                 );
+                return None;
             }
-            let mut parts = Vec::new();
-            for element in &tuple.elems {
-                let translated = self.translate_scalar_expr(element, env, function, site);
-                match translated {
-                    Some((ValueSort::Int, expr)) => parts.push(Some(expr)),
-                    Some((sort, _)) => {
-                        self.error(
-                            Some(function),
-                            site,
-                            format!(
-                                "matrix index expects an integer index scalar, found {}",
-                                sort.name()
-                            ),
-                        );
-                        parts.push(None);
-                    }
-                    None => parts.push(None),
-                }
-            }
-            if count == 2 {
-                let mut parts = parts.into_iter();
-                match (parts.next().flatten(), parts.next().flatten()) {
-                    (Some(row), Some(col)) => Some(Expr::Binary {
-                        binary_op: BinaryOp::Add,
-                        lhs: Box::new(Expr::Binary {
-                            binary_op: BinaryOp::Mul,
-                            lhs: Box::new(row),
-                            rhs: Box::new(Expr::Length {
-                                buf: binding.id,
-                                axis: 1,
-                            }),
-                        }),
-                        rhs: Box::new(col),
-                    }),
-                    _ => None,
-                }
-            } else {
-                None
-            }
+            matrix_index(binding.id, row?, col?)
         } else {
-            match self.translate_scalar_expr(&expr_index.index, env, function, site) {
-                Some((ValueSort::Int, expr)) => Some(expr),
-                Some((sort, _)) => {
-                    self.error(
-                        Some(function),
-                        site,
-                        format!(
-                            "matrix index expects an integer index scalar, found {}",
-                            sort.name()
-                        ),
-                    );
-                    None
-                }
-                None => None,
-            }
+            index_part(&expr_index.index, env)?
         };
         if !matches!(binding.access, Access::In | Access::InOut) {
             return None;
         }
         Some((
-            binding.sort,
+            binding.element_sort,
             Expr::Read {
                 buf: binding.id,
-                index: Box::new(flat?),
+                index: Box::new(flat),
             },
         ))
     }
@@ -3238,7 +3274,7 @@ impl<'a> Translator<'a> {
             return None;
         }
         let axis = if method == "rows" { 0 } else { 1 };
-        if binding.rank <= axis {
+        if binding.shape.len() != 2 {
             self.error(
                 Some(function),
                 site,
@@ -3250,18 +3286,23 @@ impl<'a> Translator<'a> {
             ValueSort::Int,
             Expr::Length {
                 buf: binding.id,
-                axis: axis as u32,
+                axis,
             },
         ))
     }
 
     fn try_shape_extent(&self, expr: &syn::Expr, env: &Env) -> Option<ExtentIr> {
         match expr {
-            syn::Expr::Paren(paren) => self.try_shape_extent(&paren.expr, env),
-            syn::Expr::Group(group) => self.try_shape_extent(&group.expr, env),
-            syn::Expr::Lit(expr_lit) => match &expr_lit.lit {
+            syn::Expr::Paren(paren) if paren.attrs.is_empty() => {
+                self.try_shape_extent(&paren.expr, env)
+            }
+            syn::Expr::Group(group) if group.attrs.is_empty() => {
+                self.try_shape_extent(&group.expr, env)
+            }
+            syn::Expr::Lit(expr_lit) if expr_lit.attrs.is_empty() => match &expr_lit.lit {
                 syn::Lit::Int(int) if int.suffix().is_empty() || int.suffix() == "i64" => {
-                    int.base10_parse::<u64>().ok().map(ExtentIr::Const)
+                    let value = int.base10_parse::<i64>().ok()?;
+                    Some(ExtentIr::Const(u64::try_from(value).ok()?))
                 }
                 _ => None,
             },
@@ -3310,6 +3351,9 @@ impl<'a> Translator<'a> {
                     }
                     _ => return None,
                 };
+                if binding.shape.len() != 2 {
+                    return None;
+                }
                 binding.shape.get(axis).cloned()
             }
             syn::Expr::Binary(binary) => match binary.op {
@@ -4140,64 +4184,6 @@ impl<'a> Translator<'a> {
         }
     }
 
-    fn resolve_matrix_arg(
-        &mut self,
-        expr: &syn::Expr,
-        env: &Env,
-        function: &str,
-        site: &str,
-        label: &str,
-    ) -> Option<BufferBinding> {
-        match expr {
-            syn::Expr::Path(path) => {
-                self.reject_attrs(&path.attrs, function, site, label);
-                match self.resolve_single_path(path, env, function, site)? {
-                    ResolvedValue::Buffer(binding) => Some(binding),
-                    ResolvedValue::Local { sort, .. } | ResolvedValue::Scalar { sort, .. } => {
-                        self.error(
-                            Some(function),
-                            site,
-                            format!(
-                                "{label} expects a buffer parameter for a Matrix argument, found {}",
-                                sort.name()
-                            ),
-                        );
-                        None
-                    }
-                    ResolvedValue::Coord { .. } => {
-                        self.error(
-                            Some(function),
-                            site,
-                            format!(
-                                "{label} expects a buffer parameter for a Matrix argument, found integer (`i64`)"
-                            ),
-                        );
-                        None
-                    }
-                }
-            }
-            syn::Expr::Paren(paren) => {
-                self.reject_attrs(&paren.attrs, function, site, label);
-                self.resolve_matrix_arg(&paren.expr, env, function, site, label)
-            }
-            syn::Expr::Group(group) => {
-                self.reject_attrs(&group.attrs, function, site, label);
-                self.resolve_matrix_arg(&group.expr, env, function, site, label)
-            }
-            other => {
-                self.error(
-                    Some(function),
-                    site,
-                    format!(
-                        "{label} expects a buffer parameter for a Matrix argument, found {}",
-                        describe_expr(other)
-                    ),
-                );
-                None
-            }
-        }
-    }
-
     fn translate_user_call(
         &mut self,
         call: &syn::ExprCall,
@@ -4249,7 +4235,7 @@ impl<'a> Translator<'a> {
                 ),
             );
         }
-        let mut matrix_args: BTreeMap<String, BufferBinding> = BTreeMap::new();
+        let mut buffer_args: BTreeMap<String, BufferBinding> = BTreeMap::new();
         let mut scalar_args: Vec<Expr> = Vec::new();
         let mut scalar_index = 0usize;
         for (index, param) in signature.params.iter().enumerate() {
@@ -4257,11 +4243,23 @@ impl<'a> Translator<'a> {
             let Some(argument) = args.get(index) else {
                 continue;
             };
-            if param.sort == ValueSort::Matrix {
+            if param.sort.is_buffer() {
                 if let Some(binding) =
-                    self.resolve_matrix_arg(argument, env, function, site, &label)
+                    self.resolve_buffer_receiver(argument, env, function, site, &label)
                 {
-                    matrix_args.insert(param.name.clone(), binding);
+                    if binding.param_sort != param.sort {
+                        self.error(
+                            Some(function),
+                            site,
+                            format!(
+                                "{label} expects {}, found {}",
+                                param.sort.name(),
+                                binding.param_sort.name()
+                            ),
+                        );
+                    } else {
+                        buffer_args.insert(param.name.clone(), binding);
+                    }
                 }
             } else {
                 let base_frames = env.frames.len();
@@ -4293,14 +4291,14 @@ impl<'a> Translator<'a> {
         }
         if self.errors.len() > start_errors
             || args.len() != signature.params.len()
-            || scalar_args.len() + matrix_args.len() != signature.params.len()
+            || scalar_args.len() + buffer_args.len() != signature.params.len()
         {
             return None;
         }
         let mut callee_env = Env::default();
         for param in &signature.params {
-            if param.sort == ValueSort::Matrix {
-                let binding = matrix_args.get(&param.name)?;
+            if param.sort.is_buffer() {
+                let binding = buffer_args.get(&param.name)?;
                 callee_env
                     .globals
                     .insert(param.name.clone(), GlobalBinding::Buffer(binding.clone()));
@@ -4756,40 +4754,52 @@ impl<'a> Translator<'a> {
         let mut env = Env::default();
         for param in &info.params {
             match param.sort {
-                ValueSort::Matrix => match self.manifest.buffers_by_name.get(&param.name) {
-                    Some(&buffer_id) => {
-                        let shape = self.manifest.buffer_shapes[buffer_id as usize].clone();
-                        if shape.len() != 2 {
+                ValueSort::Matrix | ValueSort::MatrixRef | ValueSort::SliceRef => {
+                    let Some(&buffer_id) = self.manifest.buffers_by_name.get(&param.name) else {
+                        self.error(
+                            Some(function_name),
+                            "parameter",
+                            format!("parameter `{}` is not declared as a manifest buffer", param.name),
+                        );
+                        continue;
+                    };
+                    let shape = self.manifest.buffer_shapes[buffer_id as usize].clone();
+                    let access = self.manifest.buffer_access[buffer_id as usize];
+                    let dtype = self.manifest.buffer_dtypes[buffer_id as usize];
+                    if param.sort == ValueSort::SliceRef {
+                        if shape.len() != 1 || dtype != Storage::F32 || access != Access::In {
                             self.error(
                                 Some(function_name),
                                 "parameter",
                                 format!(
-                                    "buffer `{}` must have exactly two axes to bind a Matrix parameter",
+                                    "buffer `{}` must be a read-only rank-one F32 input to bind `&[f64]`",
                                     param.name
                                 ),
                             );
                             continue;
                         }
-                        env.globals.insert(
-                            param.name.clone(),
-                            GlobalBinding::Buffer(BufferBinding {
-                                id: buffer_id,
-                                access: self.manifest.buffer_access[buffer_id as usize],
-                                sort: storage_sort(self.manifest.buffer_dtypes[buffer_id as usize]),
-                                rank: 2,
-                                shape,
-                            }),
+                    } else if shape.len() != 2 {
+                        self.error(
+                            Some(function_name),
+                            "parameter",
+                            format!(
+                                "buffer `{}` must have exactly two axes to bind a Matrix parameter",
+                                param.name
+                            ),
                         );
+                        continue;
                     }
-                    None => self.error(
-                        Some(function_name),
-                        "parameter",
-                        format!(
-                            "parameter `{}` is not declared as a manifest buffer",
-                            param.name
-                        ),
-                    ),
-                },
+                    env.globals.insert(
+                        param.name.clone(),
+                        GlobalBinding::Buffer(BufferBinding {
+                            id: buffer_id,
+                            access,
+                            element_sort: storage_sort(dtype),
+                            param_sort: param.sort,
+                            shape,
+                        }),
+                    );
+                }
                 ValueSort::Int => match self.manifest.scalars_by_name.get(&param.name) {
                     Some(&scalar_id) => {
                         let dtype = self.manifest.scalar_decls[scalar_id as usize].dtype;
@@ -4956,6 +4966,18 @@ impl<'a> Translator<'a> {
                 return None;
             }
             let (sort, body) = body?;
+            if sort != info.return_sort {
+                self.error(
+                    Some(function_name),
+                    "function body",
+                    format!(
+                        "function `{function_name}` body expects {}, found {}",
+                        info.return_sort.name(),
+                        sort.name()
+                    ),
+                );
+                return None;
+            }
             if sort != output_sort {
                 let name = self
                     .manifest
@@ -4984,6 +5006,42 @@ impl<'a> Translator<'a> {
             target: buffer_id,
             body,
         })
+    }
+}
+
+// A flat Read alone would alias (0, width) to (1, 0). Keep both bounds in the
+// expression, not the input domain: an invalid tuple must yield an undefined Read.
+fn matrix_index(buf: u32, row: Expr, col: Expr) -> Expr {
+    let binary = |binary_op, lhs, rhs| Expr::Binary {
+        binary_op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    };
+    let local = |depth| Expr::Local { depth };
+    let length = |axis| Expr::Length { buf, axis };
+    let in_bounds = |depth, axis| {
+        binary(
+            BinaryOp::And,
+            binary(BinaryOp::Le, Expr::IntLit { int_val: 0 }, local(depth)),
+            binary(BinaryOp::Lt, local(depth), length(axis)),
+        )
+    };
+    let valid = binary(BinaryOp::And, in_bounds(1, 0), in_bounds(0, 1));
+    let flat = binary(
+        BinaryOp::Add,
+        binary(BinaryOp::Mul, local(1), length(1)),
+        local(0),
+    );
+    Expr::Let {
+        value: Box::new(row),
+        body: Box::new(Expr::Let {
+            value: Box::new(col),
+            body: Box::new(Expr::If {
+                cond: Box::new(valid),
+                then_expr: Box::new(flat),
+                else_expr: Box::new(Expr::IntLit { int_val: -1 }),
+            }),
+        }),
     }
 }
 
@@ -5126,4 +5184,23 @@ fn freeze_parsed(
         buffer_names: manifest.buffer_names,
         spec,
     })
+}
+
+#[cfg(test)]
+#[cfg(target_pointer_width = "64")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declaration_capacity_allows_the_last_u32_id_but_not_an_alias() {
+        let capacity = u32::MAX as usize + 1;
+        assert!(check_declaration_capacity(0, 0, 0).is_ok());
+        assert!(check_declaration_capacity(capacity, capacity, capacity).is_ok());
+        let too_many = capacity + 1;
+        let errors = check_declaration_capacity(too_many, too_many, too_many).unwrap_err();
+        assert_eq!(
+            errors.iter().map(|e| e.site.as_str()).collect::<Vec<_>>(),
+            ["manifest dims", "manifest scalars", "manifest buffers"]
+        );
+    }
 }

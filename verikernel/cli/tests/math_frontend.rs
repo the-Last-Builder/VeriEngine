@@ -11,11 +11,73 @@ use verikernel_cli::math_frontend::{
     AccessSpec, ExtentSpec, FrozenOpSpec, Manifest, ModeSpec, ScaleSpec, StorageSpec,
     ToleranceSpec, UniquenessSpec, freeze_op_spec, freeze_op_spec_json,
 };
-use verikernel_spec_io::{
-    f64_to_dy_exact, f64_to_dy_round_down, f64_to_dy_round_neg_inf, f64_to_dy_round_up,
+use verikernel_spec_model::CoreDy;
+use verikernel_spec_model::opspec::{
+    Access, Expr, Extent, Mode, OutputDef, Storage, TolerancePolicy, ToleranceScale,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const COPY_SOURCE: &str = "fn copy(x: &[f64]) -> f64 { x[0] }";
+const COPY_MANIFEST: &str = r#"
+{
+  "dims": [],
+  "scalars": [],
+  "buffers": [
+    {"name": "x", "dtype": "f32", "shape": [{"kind": "const", "value": 1}], "access": "in"},
+    {"name": "y", "dtype": "f32", "shape": [{"kind": "const", "value": 1}], "access": "out"}
+  ],
+  "constraints": [],
+  "outputs": [{"target": "y", "function": "copy"}],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true,
+    "default_tolerance": {"kind": "bounded", "abs_tol": 0.0, "rel_tol": 0.0, "scale": "exact"}
+  }
+}
+"#;
+
+#[test]
+fn copy_freezes_one_f32_read_with_zero_bounded_tolerance() -> TestResult {
+    rustc_accepts("slice copy", COPY_SOURCE)?;
+    let frozen =
+        freeze_op_spec_json(COPY_SOURCE, COPY_MANIFEST).map_err(|errors| format!("{errors:#?}"))?;
+    assert_eq!(frozen.buffer_names(), ["x", "y"]);
+    let spec = frozen.spec();
+    assert!(spec.domain.dims.is_empty());
+    assert!(spec.domain.scalars.is_empty());
+    assert!(spec.domain.constraints.is_empty());
+    assert_eq!(spec.domain.buffers.len(), 2);
+    for buffer in &spec.domain.buffers {
+        assert_eq!(buffer.dtype, Storage::F32);
+        assert!(matches!(
+            buffer.shape.as_slice(),
+            [Extent::Const { val: 1 }]
+        ));
+        assert_eq!(buffer.value_range, None);
+        assert_eq!(buffer.elem_invariant, None);
+    }
+    assert!(matches!(spec.math.outputs.as_slice(),
+        [OutputDef { target: 1, body: Expr::Read { buf: 0, index } }]
+            if matches!(**index, Expr::IntLit { int_val: 0 })
+    ));
+    assert_eq!(spec.numerics.mode, Mode::ExactAlgebraic);
+    assert_eq!(spec.numerics.min_acc_dtype, Storage::F32);
+    assert!(spec.numerics.require_finite);
+    assert_eq!(
+        spec.numerics.default_tolerance,
+        Some(TolerancePolicy::Bounded {
+            abs_tol: CoreDy { m: 0, e: 0 },
+            rel_tol: CoreDy { m: 0, e: 0 },
+            scale: ToleranceScale::Exact,
+        })
+    );
+    assert_eq!(spec.numerics.output_tolerance, [None, None]);
+    assert_eq!(spec.effects.access, [Access::In, Access::Out]);
+    assert_eq!(spec.effects.null_slot_protected, [false, false]);
+    Ok(())
+}
 
 const GEMM_EXAMPLE: &str = r#"
 fn gemm(a: &Matrix, b: &Matrix) -> Matrix {
@@ -80,6 +142,56 @@ fn assert_rejected(source: &str, manifest: &Manifest, needle: &str) {
     );
 }
 
+fn tuple_read(buf: u32, row: Value, col: Value) -> Value {
+    let row_local = json!({"kind": "local", "depth": 1});
+    let col_local = json!({"kind": "local", "depth": 0});
+    let length = |axis| json!({"kind": "length", "buf": buf, "axis": axis});
+    let bounds = |index: &Value, axis| {
+        json!({
+            "kind": "binary", "op": "and",
+            "lhs": {"kind": "binary", "op": "le", "lhs": {"kind": "int", "value": 0}, "rhs": index},
+            "rhs": {"kind": "binary", "op": "lt", "lhs": index, "rhs": length(axis)}
+        })
+    };
+    let checked = json!({
+        "kind": "if",
+        "cond": {"kind": "binary", "op": "and", "lhs": bounds(&row_local, 0), "rhs": bounds(&col_local, 1)},
+        "then": {
+            "kind": "binary", "op": "add",
+            "lhs": {"kind": "binary", "op": "mul", "lhs": row_local, "rhs": length(1)},
+            "rhs": col_local
+        },
+        "else": {"kind": "int", "value": -1}
+    });
+    json!({"kind": "read", "buf": buf, "index": {
+        "kind": "let", "value": row, "body": {"kind": "let", "value": col, "body": checked}
+    }})
+}
+
+#[test]
+fn tuple_index_guards_each_axis_without_restricting_the_input_domain() -> TestResult {
+    let mut manifest = manifest_from_json(MATRIX_MANIFEST)?;
+    manifest.buffers[0].shape = vec![ExtentSpec::Const { value: 2 }; 2];
+    // Both flat offsets would be in range without per-axis checks.
+    for (indices, row, col) in [
+        ("0, 2", 0, json!({"kind": "int", "value": 2})),
+        (
+            "1, -1",
+            1,
+            json!({"kind": "unary", "op": "neg", "arg": {"kind": "int", "value": 1}}),
+        ),
+    ] {
+        let source = format!("fn f(a: &Matrix) -> f64 {{ a[({indices})] }}");
+        let frozen = freeze_ok(&source, &manifest)?;
+        assert!(frozen.spec().domain.constraints.is_empty());
+        assert_eq!(
+            frozen.to_json_value()["math"]["outputs"][0]["body"],
+            tuple_read(0, json!({"kind": "int", "value": row}), col)
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn gemm_example_freezes_exact_structure() -> TestResult {
     let frozen = freeze_op_spec_json(GEMM_EXAMPLE, GEMM_MANIFEST)
@@ -101,50 +213,15 @@ fn gemm_example_freezes_exact_structure() -> TestResult {
                 "body": {
                     "kind": "binary",
                     "op": "mul",
-                    "lhs": {
-                        "kind": "read",
-                        "buf": 0,
-                        "index": {
-                            "kind": "binary",
-                            "op": "add",
-                            "lhs": {
-                                "kind": "binary",
-                                "op": "mul",
-                                "lhs": {"kind": "coord", "axis": 0},
-                                "rhs": {"kind": "length", "buf": 0, "axis": 1}
-                            },
-                            "rhs": {"kind": "local", "depth": 0}
-                        }
-                    },
-                    "rhs": {
-                        "kind": "read",
-                        "buf": 1,
-                        "index": {
-                            "kind": "binary",
-                            "op": "add",
-                            "lhs": {
-                                "kind": "binary",
-                                "op": "mul",
-                                "lhs": {"kind": "coord", "axis": 1},
-                                "rhs": {"kind": "length", "buf": 1, "axis": 1}
-                            },
-                            "rhs": {"kind": "local", "depth": 0}
-                        }
-                    }
+                    "lhs": tuple_read(0, json!({"kind": "coord", "axis": 0}), json!({"kind": "local", "depth": 1})),
+                    "rhs": tuple_read(1, json!({"kind": "coord", "axis": 1}), json!({"kind": "local", "depth": 1}))
                 }
             }
         })
     );
     assert_eq!(
         value["numerics"]["default_tolerance"]["abs_tol"],
-        dy(
-            verikernel_spec_io::f64_to_dy_round_down(1e-5)
-                .ok_or("missing tolerance dyadic")?
-                .m,
-            verikernel_spec_io::f64_to_dy_round_down(1e-5)
-                .ok_or("missing tolerance dyadic")?
-                .e
-        )
+        dy(368_934_881_474_191, -65)
     );
     Ok(())
 }
@@ -367,13 +444,7 @@ fn feature_example_freezes_all_four_dimensions() -> TestResult {
     assert_eq!(scalars[0]["dtype"], "f32");
     assert_eq!(scalars[0]["binds_dim"], Value::Null);
     assert_eq!(scalars[0]["positive"], true);
-    assert_eq!(
-        scalars[0]["value_range"]["lo"],
-        dy(
-            f64_to_dy_round_neg_inf(0.25).ok_or("range lo")?.m,
-            f64_to_dy_round_neg_inf(0.25).ok_or("range lo")?.e
-        )
-    );
+    assert_eq!(scalars[0]["value_range"]["lo"], dy(1, -2));
     assert_eq!(scalars[1]["dtype"], "i32");
     assert_eq!(scalars[1]["binds_dim"], 3);
 
@@ -388,13 +459,7 @@ fn feature_example_freezes_all_four_dimensions() -> TestResult {
             {"kind": "dim", "dim_id": 2}
         ])
     );
-    assert_eq!(
-        buffers[0]["value_range"]["lo"],
-        dy(
-            f64_to_dy_round_neg_inf(-2.5).ok_or("range lo")?.m,
-            f64_to_dy_round_neg_inf(-2.5).ok_or("range lo")?.e
-        )
-    );
+    assert_eq!(buffers[0]["value_range"]["lo"], dy(-5, -1));
     assert_eq!(
         buffers[2]["elem_invariant"],
         json!({"kind": "unique_except", "value": 0})
@@ -438,17 +503,11 @@ fn feature_example_freezes_all_four_dimensions() -> TestResult {
     assert_eq!(value["numerics"]["default_tolerance"]["scale"], "magnitude");
     assert_eq!(
         value["numerics"]["default_tolerance"]["abs_tol"],
-        dy(
-            f64_to_dy_round_down(0.1).ok_or("abs tol")?.m,
-            f64_to_dy_round_down(0.1).ok_or("abs tol")?.e
-        )
+        dy(7_205_759_403_792_793, -56)
     );
     assert_eq!(
         value["numerics"]["default_tolerance"]["rel_tol"],
-        dy(
-            f64_to_dy_round_down(0.01).ok_or("rel tol")?.m,
-            f64_to_dy_round_down(0.01).ok_or("rel tol")?.e
-        )
+        dy(2_882_303_761_517_117, -58)
     );
     assert_eq!(
         value["numerics"]["output_tolerance"],
@@ -458,10 +517,7 @@ fn feature_example_freezes_all_four_dimensions() -> TestResult {
             null,
             null,
             {"kind": "exact_bits"},
-            {"kind": "bounded", "abs_tol": dy(
-                f64_to_dy_round_down(0.25).ok_or("state tol")?.m,
-                f64_to_dy_round_down(0.25).ok_or("state tol")?.e
-            ), "rel_tol": dy(0, 0), "scale": "exact"},
+            {"kind": "bounded", "abs_tol": dy(1, -2), "rel_tol": dy(0, 0), "scale": "exact"},
             null
         ])
     );
@@ -829,37 +885,13 @@ fn numeric_direction_rounds_bounds_outward_and_tolerances_inward() -> TestResult
     let frozen = freeze_ok(source, &manifest)?;
     let value = frozen.to_json_value();
     let range = &value["domain"]["scalars"][0]["value_range"];
-    let expected_lo = f64_to_dy_round_neg_inf(-0.1).ok_or("lo")?;
-    let expected_hi = f64_to_dy_round_up(0.1).ok_or("hi")?;
-    assert_eq!(range["lo"], dy(expected_lo.m, expected_lo.e));
-    assert_eq!(range["hi"], dy(expected_hi.m, expected_hi.e));
-    assert_ne!(
-        range["lo"],
-        dy(
-            f64_to_dy_exact(-0.1).ok_or("exact lo")?.m,
-            f64_to_dy_exact(-0.1).ok_or("exact lo")?.e
-        )
-    );
-    assert_ne!(
-        range["hi"],
-        dy(
-            f64_to_dy_exact(0.1).ok_or("exact hi")?.m,
-            f64_to_dy_exact(0.1).ok_or("exact hi")?.e
-        )
-    );
-
+    // Binary64 0.1 is 3602879701896397 * 2^-55. Pin the adjacent dyadics
+    // independently of the frontend conversion helpers.
+    assert_eq!(range["lo"], dy(-7_205_759_403_792_795, -56));
+    assert_eq!(range["hi"], dy(7_205_759_403_792_795, -56));
     let tol = &value["numerics"]["default_tolerance"];
-    let abs_tol = f64_to_dy_round_down(0.1).ok_or("abs")?;
-    let rel_tol = f64_to_dy_round_down(0.3).ok_or("rel")?;
-    assert_eq!(tol["abs_tol"], dy(abs_tol.m, abs_tol.e));
-    assert_eq!(tol["rel_tol"], dy(rel_tol.m, rel_tol.e));
-    assert_ne!(
-        tol["abs_tol"],
-        dy(
-            f64_to_dy_exact(0.1).ok_or("exact abs")?.m,
-            f64_to_dy_exact(0.1).ok_or("exact abs")?.e
-        )
-    );
+    assert_eq!(tol["abs_tol"], dy(7_205_759_403_792_793, -56));
+    assert_eq!(tol["rel_tol"], dy(2_702_159_776_422_297, -53));
 
     let body = &value["math"]["outputs"][0]["body"];
     assert_eq!(body["kind"], "if");
@@ -1005,6 +1037,113 @@ fn constraint_expression_and_shape_alias_are_structured() -> TestResult {
     );
     assert_eq!(body["body"]["kind"], "binary");
     assert_eq!(body["body"]["op"], "mul");
+    Ok(())
+}
+
+#[test]
+fn slice_binding_requires_read_only_rank_one_f32_and_literal_indexing() -> TestResult {
+    let manifest = manifest_from_json(COPY_MANIFEST)?;
+    for (input, needle) in [
+        ("&mut [f64]", "mutable reference"),
+        ("&[f32]", "allowed as reference types"),
+        ("&[f64; 1]", "allowed as reference types"),
+        ("&Matrix", "must have exactly two axes"),
+    ] {
+        assert_rejected(&COPY_SOURCE.replace("&[f64]", input), &manifest, needle);
+    }
+    for index in ["(0, 0)", "0i64", "-1", "0.0"] {
+        assert_rejected(
+            &COPY_SOURCE.replace("x[0]", &format!("x[{index}]")),
+            &manifest,
+            "slice indexing requires an unsuffixed integer literal",
+        );
+    }
+    assert_rejected(
+        &COPY_SOURCE.replace("x[0]", "x[#[cfg(any())] 0]"),
+        &manifest,
+        "attributes on literal",
+    );
+    assert_rejected(
+        &COPY_SOURCE.replace("x[0]", "x[9223372036854775808]"),
+        &manifest,
+        "outside the supported `i64` range",
+    );
+    assert_rejected(
+        &COPY_SOURCE.replace("x[0]", "to_real(x.rows())"),
+        &manifest,
+        "requires a matrix",
+    );
+    assert_rejected(
+        "fn first(a: &Matrix) -> f64 { a[0] } fn copy(x: &[f64]) -> f64 { first(x) }",
+        &manifest,
+        "expects borrowed matrix",
+    );
+    freeze_ok(
+        "fn first(a: &[f64]) -> f64 { a[0] } fn copy(x: &[f64]) -> f64 { first(x) }",
+        &manifest,
+    )?;
+    let mut wrong_rank = manifest.clone();
+    wrong_rank.buffers[0]
+        .shape
+        .push(ExtentSpec::Const { value: 1 });
+    let mut wrong_dtype = manifest.clone();
+    wrong_dtype.buffers[0].dtype = StorageSpec::F16;
+    for invalid in [wrong_rank, wrong_dtype] {
+        assert_rejected(COPY_SOURCE, &invalid, "read-only rank-one F32 input");
+    }
+    let mut writable = manifest;
+    writable.buffers[1].access = AccessSpec::InOut;
+    assert_rejected(
+        "fn copy(y: &[f64]) -> f64 { y[0] }",
+        &writable,
+        "read-only rank-one F32 input",
+    );
+    Ok(())
+}
+
+#[test]
+fn scalar_output_and_matrix_helpers_must_match_declared_types() -> TestResult {
+    let scalar = manifest_from_json(SCALAR_MANIFEST)?;
+    assert_rejected(
+        "fn f(x: f64) -> bool { x }",
+        &scalar,
+        "body expects boolean (`bool`), found real (`f64`)",
+    );
+    let matrix = manifest_from_json(MATRIX_MANIFEST)?;
+    assert_rejected(
+        "fn h(m: Matrix) -> f64 { m[0] } fn f(a: &Matrix) -> f64 { h(a) }",
+        &matrix,
+        "expects matrix (`Matrix`), found borrowed matrix (`&Matrix`)",
+    );
+    assert_rejected(
+        "fn h(m: &Matrix) -> f64 { m[0] } fn f(a: Matrix) -> f64 { h(a) }",
+        &matrix,
+        "expects borrowed matrix (`&Matrix`), found matrix (`Matrix`)",
+    );
+    freeze_ok(
+        "fn h(m: Matrix) -> f64 { m[0] } fn f(a: Matrix) -> f64 { h(a) }",
+        &matrix,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn from_fn_dimensions_reject_attributes_and_out_of_range_literals() -> TestResult {
+    let mut manifest = manifest_from_json(SCALAR_MANIFEST)?;
+    for dimension in ["#[cfg(any())] 1", "#[cfg(any())] (1)", "(#[cfg(any())] 1)"] {
+        let source = format!("fn f() -> Matrix {{ Matrix::from_fn([{dimension}, 1], |i,j| 0.0) }}");
+        assert_rejected(
+            &source,
+            &manifest,
+            "dimension expression must be an integer constant",
+        );
+    }
+    manifest.buffers[0].shape[0] = ExtentSpec::Const { value: 1 << 63 };
+    assert_rejected(
+        "fn f() -> Matrix { Matrix::from_fn([9223372036854775808i64, 1], |i,j| 0.0) }",
+        &manifest,
+        "dimension expression must be an integer constant",
+    );
     Ok(())
 }
 
@@ -1320,6 +1459,18 @@ fn assert_manifest_json_rejected(raw: &str, needle: &str) {
 }
 
 #[test]
+fn tagged_unique_and_exact_bits_reject_extra_fields() -> TestResult {
+    let mut manifest: Value = serde_json::from_str(FEATURE_MANIFEST)?;
+    manifest["buffers"][3]["elem_invariant"] = json!({"kind": "unique", "value": -1});
+    assert_manifest_json_rejected(&manifest.to_string(), "unknown field `value`");
+    let mut manifest: Value = serde_json::from_str(FEATURE_MANIFEST)?;
+    manifest["numerics"]["output_tolerance"][0]["policy"] =
+        json!({"kind": "exact_bits", "abs_tol": 1});
+    assert_manifest_json_rejected(&manifest.to_string(), "unknown field `abs_tol`");
+    Ok(())
+}
+
+#[test]
 fn malformed_manifest_is_rejected_before_lowering() -> TestResult {
     let base = manifest_from_json(MATRIX_MANIFEST)?;
     assert_manifest_json_rejected("{", "invalid manifest JSON");
@@ -1406,7 +1557,7 @@ fn malformed_manifest_is_rejected_before_lowering() -> TestResult {
 
     let mut bad_invariant = base.clone();
     bad_invariant.buffers[0].elem_invariant =
-        Some(verikernel_cli::math_frontend::UniquenessSpec::Unique);
+        Some(verikernel_cli::math_frontend::UniquenessSpec::Unique {});
     assert_manifest_rejected(
         &bad_invariant,
         "elem_invariant requires a read-only integer buffer",
@@ -1478,7 +1629,7 @@ fn malformed_manifest_is_rejected_before_lowering() -> TestResult {
     override_on_input.numerics.output_tolerance.push(
         verikernel_cli::math_frontend::OutputToleranceSpec {
             buffer: "a".to_owned(),
-            policy: verikernel_cli::math_frontend::ToleranceSpec::ExactBits,
+            policy: verikernel_cli::math_frontend::ToleranceSpec::ExactBits {},
         },
     );
     assert_manifest_rejected(&override_on_input, "must target an out or in-out buffer");
@@ -1486,11 +1637,11 @@ fn malformed_manifest_is_rejected_before_lowering() -> TestResult {
     duplicate_override.numerics.output_tolerance = vec![
         verikernel_cli::math_frontend::OutputToleranceSpec {
             buffer: "c".to_owned(),
-            policy: verikernel_cli::math_frontend::ToleranceSpec::ExactBits,
+            policy: verikernel_cli::math_frontend::ToleranceSpec::ExactBits {},
         },
         verikernel_cli::math_frontend::OutputToleranceSpec {
             buffer: "c".to_owned(),
-            policy: verikernel_cli::math_frontend::ToleranceSpec::ExactBits,
+            policy: verikernel_cli::math_frontend::ToleranceSpec::ExactBits {},
         },
     ];
     assert_manifest_rejected(&duplicate_override, "duplicate output tolerance override");
@@ -1697,11 +1848,11 @@ fn manifest_json_spellings_match_canonical_storage_and_policy_names() -> TestRes
     );
     assert_eq!(
         serde_json::from_str::<UniquenessSpec>("{\"kind\":\"unique\"}")?,
-        UniquenessSpec::Unique
+        UniquenessSpec::Unique {}
     );
     assert_eq!(
         serde_json::from_str::<ToleranceSpec>("{\"kind\":\"exact_bits\"}")?,
-        ToleranceSpec::ExactBits
+        ToleranceSpec::ExactBits {}
     );
     let _: ExtentSpec = serde_json::from_str(
         "{\"kind\":\"ceil_div\",\"expr\":{\"kind\":\"dim\",\"dim\":\"k\"},\"divisor\":3}",

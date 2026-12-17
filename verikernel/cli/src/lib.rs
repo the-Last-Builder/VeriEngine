@@ -18,6 +18,7 @@
 
 pub mod certified;
 mod certified_backend;
+mod dyadic;
 pub mod math_frontend;
 mod ptxas;
 mod veriengine_adapter;
