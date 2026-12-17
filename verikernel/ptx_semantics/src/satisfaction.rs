@@ -881,15 +881,20 @@ proof fn lemma_identity_test_values(
     hide(Storage::finite);
     hide(Storage::castable);
     hide(tolerance_holds);
+    hide(buffer_input_ok);
+    hide(eval_expr);
     let pos = seq![0int];
-    reveal_with_fuel(size, 2);
-    reveal_with_fuel(eval_expr, 2);
-    assert(coord(seq![1int], 0) =~= pos);
-    assert(Storage::F32.finite(word));
     let body = &s.math.outputs@[0].body;
     assert(eval_expr(s, inp, pos, Seq::empty(), body) == Value::Real(
         exact(Storage::F32.decode(word)),
-    ));
+    )) by {
+        reveal(buffer_input_ok);
+        reveal_with_fuel(size, 2);
+        reveal_with_fuel(eval_expr, 2);
+        assert(coord(seq![1int], 0) =~= pos);
+        assert(Storage::F32.finite(word));
+    }
+    assert(inside(buffer_shape(s, inp, 1), pos));
     lemma_identity_test_budget(word, result);
     assert(output_value_ok(s, inp, ex, 1, pos, body));
     assert forall|q: Shape| inside(seq![1int], q) implies q == pos by {
