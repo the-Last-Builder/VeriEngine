@@ -1,6 +1,8 @@
 //! Finite F32 code geometry and round-to-nearest-even proofs.
 use super::*;
 
+pub mod binary;
+
 verus! {
 
 proof fn lemma_layout(b: int)
