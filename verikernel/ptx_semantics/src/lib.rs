@@ -32,6 +32,7 @@
 pub mod address;
 pub mod effects;
 pub mod encoding;
+pub mod footprint;
 pub mod fragments;
 pub mod geometry;
 pub mod ideal;
