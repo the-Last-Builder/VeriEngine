@@ -1,7 +1,9 @@
 //! Exact integer-polynomial rationals (`SpecRat`) and dyadic numbers (`CoreDy`).
 //!
-//! Pure mathematical foundations shared across the minimal human-audited axiom crates
-//! (`spec_model`, `hardware_numerics`, `ptx_semantics`) and the Verus-verified `certified` engine.
+//! `CoreDy` stores a finite pair of machine integers. `dy_to_rat` interprets it in
+//! unbounded Verus `int` and `nat` arithmetic; `opspec::value::real_dy` embeds the
+//! fraction in the reals. No intermediate floating-point rounding is implied. The
+//! same definitions are available to hardware profiles, PTX semantics and proofs.
 use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
 
@@ -14,6 +16,9 @@ pub ghost struct SpecRat {
     pub den: nat,
 }
 
+// `nat` includes zero. Check this invariant before reading the cross products
+// below as rational comparisons: a denominator of zero would make even 0/0
+// compare equal to every fraction. No reduction to lowest terms is required.
 pub open spec fn rat_wf(r: SpecRat) -> bool {
     r.den > 0
 }
@@ -30,6 +35,9 @@ pub open spec fn rat_from_int(n: int) -> SpecRat {
     SpecRat { num: n, den: 1nat }
 }
 
+// For example, 1/2 and 2/4 have different fields but satisfy `rat_eq`.
+// Positive denominators also let `rat_le` and `rat_lt` clear both denominators
+// without reversing the inequality.
 #[verifier::opaque]
 pub open spec fn rat_eq(a: SpecRat, b: SpecRat) -> bool {
     a.num * (b.den as int) == b.num * (a.den as int)
@@ -77,7 +85,10 @@ pub open spec fn rat_mul(a: SpecRat, b: SpecRat) -> SpecRat {
     SpecRat { num: a.num * b.num, den: a.den * b.den }
 }
 
-/// Exact rational division `a / b` (meaningful when `rat_wf(b) && b.num != 0`).
+/// Exact rational division for well-formed operands and a nonzero divisor.
+/// Move a negative divisor's sign into the numerator to keep the denominator
+/// positive. The zero case makes this function total; its result is not a
+/// mathematical quotient. Expression division rejects zero in `eval_binary`.
 pub open spec fn rat_div(a: SpecRat, b: SpecRat) -> SpecRat {
     if b.num > 0 {
         SpecRat { num: a.num * (b.den as int), den: a.den * (b.num as nat) }
@@ -113,6 +124,9 @@ pub const CORE_DY_MAX_EXP: i64 = 1_000_000_000;
 /// Safe negative exponent floor (`2^(-10^9) << f64::MIN_POSITIVE`).
 pub const CORE_DY_MIN_EXP: i64 = -1_000_000_000;
 
+// The constants above describe bounds for rounding, not restrictions enforced
+// by this type or by `dy_to_rat`. For example, (3, -2) and (6, -3) both
+// denote 3/4 despite unequal fields.
 /// Exact dyadic rational `m * 2^e`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CoreDy {
@@ -134,6 +148,9 @@ pub open spec fn dy_to_rat(d: CoreDy) -> SpecRat {
     dy_int_to_rat(d.m as int, d.e as int)
 }
 
+// `opaque` keeps nonlinear products out of automatic unfolding. `reveal`
+// exposes each definition locally; the postconditions let callers use these
+// particular equations without unfolding every rational in their proof.
 pub proof fn lemma_rat_defs(a: SpecRat, b: SpecRat)
     ensures
         rat_eq(a, b) == (a.num * (b.den as int) == b.num * (a.den as int)),
@@ -168,6 +185,8 @@ pub proof fn lemma_rat_defs(a: SpecRat, b: SpecRat)
     reveal(rat_mul);
 }
 
+// Only negative exponents need a denominator proof: the other branch uses
+// one. `lemma_pow2_pos` rules out zero regardless of the significand.
 pub proof fn lemma_dy_to_rat_def(d: CoreDy)
     ensures
         dy_to_rat(d) == dy_int_to_rat(d.m as int, d.e as int),
@@ -214,7 +233,9 @@ pub struct CoreErrorEnvelope {
     pub max_abs_err: CoreDy,
 }
 
-/// Structural well-formedness of a `CoreErrorEnvelope`.
+/// Structural well-formedness of a `CoreErrorEnvelope`. The sign of the
+/// significand suffices for nonnegativity since every power of two is positive.
+/// Ordered endpoints and nonnegative budgets alone say nothing about a run.
 pub open spec fn env_wf(e: CoreErrorEnvelope) -> bool {
     rat_le(dy_to_rat(e.ideal_lo), dy_to_rat(e.ideal_hi)) && e.mag_lo.m >= 0 && rat_le(
         dy_to_rat(e.mag_lo),
@@ -223,7 +244,12 @@ pub open spec fn env_wf(e: CoreErrorEnvelope) -> bool {
         && e.max_abs_err.m >= 0
 }
 
-/// Five-clause concrete execution soundness invariant for `CoreErrorEnvelope`.
+/// For one observed value `h`, enclose the ideal `x_star` and a magnitude
+/// `m_star` at least as large as its absolute value. The same absolute error
+/// must meet all three bounds: a fixed cap and two affine bounds, one per
+/// scale. At cancellation (`x_star` zero but `m_star` positive), the exact
+/// scale contributes no relative allowance. This predicate does not assert
+/// that any particular algorithm produces such an envelope.
 pub open spec fn env_sound(
     e: CoreErrorEnvelope,
     h: SpecRat,

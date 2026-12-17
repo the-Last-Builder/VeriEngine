@@ -1,5 +1,14 @@
 //! Well-formedness, input domain, defined formula evaluation and complete effect/numeric
 //! satisfaction for the generic `OpSpec` semantics.
+//!
+//! Read `spec_valid` before `satisfies`. The first refers only to the contract;
+//! the second additionally fixes one legal input and one observation. A good
+//! result on that input cannot excuse an undefined formula on another input.
+//!
+//! In Verus, `v@` views a vector as a mathematical sequence. In a `forall`,
+//! read `==>` as restricting the cases that need proof. A `trigger` helps the
+//! solver instantiate the quantifier; it does not restrict the quantified set.
+//! The leading `&&&` clauses must all hold, regardless of the proof strategy.
 use super::expr::*;
 use super::tensor::*;
 use super::value::*;
@@ -7,14 +16,20 @@ use super::*;
 
 verus! {
 
-/// Legal caller input: dimension valuation, scalar bit patterns and initial storage bit tensors.
+// These functions have values even for undeclared IDs. Bounds checks in
+// `expr_sort` and `eval_expr` keep those values out of a legal formula.
+// Legality is a predicate on a candidate state, not part of its type.
+/// Caller input: dimension valuation, scalar bit patterns and initial storage bit tensors.
 pub ghost struct InputState {
     pub dims: spec_fn(u32) -> int,
     pub scalar_bits: spec_fn(u32) -> int,
     pub tensors: spec_fn(u32) -> BitTensor,
 }
 
-/// Concrete safe execution observation: accumulator storage, final bit patterns and physical
+// This summary has no instruction trace, addresses or read events. Relating
+// it to an actual execution and establishing access permissions are separate
+// obligations; see `kernel_return` and `f32_observation` in PTX semantics.
+/// Execution observation: accumulator storage, final bit patterns and physical
 /// write counts. Undeclared buffer IDs and out-of-shape coordinates must have zero writes.
 pub ghost struct Execution {
     pub acc_dtype: Storage,
@@ -54,6 +69,10 @@ pub open spec fn scalar_well_formed(s: &OpSpec, sid: int) -> bool {
     }
 }
 
+// Check the declaration, not the contents. `value_range` needs an old value
+// to constrain. Uniqueness is narrower: only integer In buffers, and any
+// repeatable sentinel must itself be encodable. `buffer_input_ok` checks the
+// actual elements after dimensions have fixed the shape.
 pub open spec fn buffer_well_formed(s: &OpSpec, bid: int) -> bool {
     if 0 <= bid < s.domain.buffers@.len() {
         let b = &s.domain.buffers@[bid];
@@ -83,6 +102,8 @@ pub open spec fn buffer_well_formed(s: &OpSpec, bid: int) -> bool {
 pub open spec fn domain_well_formed(s: &OpSpec) -> bool {
     // `InputState` and expressions address declarations by `u32` IDs. Each declaration table
     // is capped at the `u32` address space so admitted int indices cannot alias distinct entries.
+    // The bound is on length: exactly 2^32 entries end at ID 2^32 - 1. One
+    // more entry would have no distinct u32 ID for `inp.dims` or its peers.
     &&& s.domain.dims@.len() <= 4294967296
     &&& s.domain.scalars@.len() <= 4294967296
     &&& s.domain.buffers@.len() <= 4294967296
@@ -114,6 +135,9 @@ pub open spec fn output_def_well_formed(s: &OpSpec, target: u32, body: &Expr) ->
     }
 }
 
+// Check both directions. Each definition must target a writable buffer and
+// no pair may share a target. Conversely, each writable buffer needs some
+// definition. Distinct targets alone would allow a missing secondary output.
 pub open spec fn math_well_formed(s: &OpSpec) -> bool {
     &&& s.math.outputs@.len() > 0
     &&& forall|oi: int|
@@ -161,6 +185,9 @@ pub open spec fn policy_allowed_for_output(
     }
 }
 
+// An empty entry inherits the default; a missing table position does not.
+// `numerics_well_formed` checks the default even if all outputs override it,
+// then checks the selected policy against each writable buffer's dtype.
 pub open spec fn resolved_policy(s: &OpSpec, bid: int) -> Option<TolerancePolicy> {
     if 0 <= bid < s.numerics.output_tolerance@.len() {
         match s.numerics.output_tolerance@[bid] {
@@ -221,6 +248,9 @@ pub open spec fn effects_well_formed(s: &OpSpec) -> bool {
         }
 }
 
+// Structural checks cannot establish existence. For example, an integer
+// scalar can be bound to a dimension fixed at 300 even if its U8 storage
+// makes `scalar_input_ok` impossible for every candidate bit pattern.
 pub open spec fn well_formed(s: &OpSpec) -> bool {
     &&& domain_well_formed(s)
     &&& math_well_formed(s)
@@ -289,6 +319,9 @@ pub open spec fn scalar_input_ok(s: &OpSpec, inp: &InputState, sid: int) -> bool
     }
 }
 
+// Compare every distinct pair, including pairs in different rows. For an
+// I32 sentinel of -1, [-1, 3, -1] is allowed but [-1, 3, 3] is not. Exempt
+// elements still have to pass the range test in `buffer_input_ok`.
 pub open spec fn elem_invariant_ok(
     inv: Uniqueness,
     dtype: Storage,
@@ -313,6 +346,9 @@ pub open spec fn elem_invariant_ok(
     }
 }
 
+// All buffers need positive extents, including Out. Only readable buffers
+// must supply a defined initial tensor with exactly those extents and finite
+// codes. An Out shape is available to `Length` without any initial data.
 pub open spec fn buffer_input_ok(s: &OpSpec, inp: &InputState, bid: int) -> bool {
     if 0 <= bid < s.domain.buffers@.len() {
         let b = &s.domain.buffers@[bid];
@@ -368,6 +404,10 @@ pub open spec fn constraints_hold(s: &OpSpec, inp: &InputState) -> bool {
         ) == Value::Bool(true)
 }
 
+// Every constraint must produce a Boolean on every assignment satisfying
+// the declarations, even if another constraint is false. If zero is allowed,
+// a separate nonzero constraint cannot guard division in a second constraint.
+// A short-circuiting And inside one expression can guard its right operand.
 pub open spec fn constraints_defined(s: &OpSpec) -> bool {
     forall|inp: InputState|
         domain_assumptions(s, &inp) ==> forall|ci: int|
@@ -388,11 +428,16 @@ pub open spec fn input_valid(s: &OpSpec, inp: &InputState) -> bool {
     well_formed(s) && domain_assumptions(s, inp) && constraints_hold(s, inp)
 }
 
+// One witness must satisfy all declarations and constraints simultaneously.
+// This rules out vacuous success of the implication in `formula_defined`.
 pub open spec fn input_domain_nonempty(s: &OpSpec) -> bool {
     well_formed(s) && exists|inp: InputState|
         domain_assumptions(s, &inp) && constraints_hold(s, &inp)
 }
 
+// Fix an input, then quantify over every definition and every coordinate of
+// its own shape. Integer answers must already fit; a valid real ideal need
+// not be exactly representable. Encoding and error checks come later.
 pub open spec fn outputs_defined(s: &OpSpec, inp: &InputState) -> bool {
     forall|oi: int|
         #![trigger s.math.outputs@[oi]]
@@ -412,6 +457,9 @@ pub open spec fn outputs_defined(s: &OpSpec, inp: &InputState) -> bool {
         }
 }
 
+// In contrast to the constraints themselves, output bodies may rely on all
+// constraints being true. A failing Read or singular operation in a required
+// output invalidates the formula; it cannot silently exclude that input.
 pub open spec fn formula_defined(s: &OpSpec) -> bool {
     &&& well_formed(s)
     &&& constraints_defined(s)
@@ -427,6 +475,9 @@ pub open spec fn spec_valid(s: &OpSpec) -> bool {
     &&& formula_defined(s)
 }
 
+// For shape [2, 3], protecting slot zero covers [0, 0], [0, 1] and [0, 2].
+// This helper classifies protection, not bounds: `effects_satisfied` also
+// excludes every coordinate outside the buffer, protected or not.
 pub open spec fn protected_location(s: &OpSpec, bid: int, coords: Shape) -> bool {
     if 0 <= bid < s.domain.buffers@.len() {
         match access_at(s, bid) {
@@ -443,6 +494,12 @@ pub open spec fn old_bits(inp: &InputState, bid: int, coords: Shape) -> int {
     (inp.tensors)(bid as u32).get(coords)
 }
 
+// Consider a protected two-element InOut vector whose formula returns the
+// old values. The required counts are [0, 1]: rewriting the first element
+// with identical bits fails, as does skipping the second. If the formula
+// instead changes the first element, the preserved bits must still satisfy
+// its numeric policy. The protected Out branch is unreachable for a
+// well-formed contract: only InOut buffers may request protection.
 /// Write-effect obligations: no writes to undeclared buffer IDs or out-of-bounds coordinates,
 /// no writes to read-only or protected locations (with protected state bits preserved), and
 /// exactly one physical write to every unprotected `Out`/`InOut` coordinate, including
@@ -484,6 +541,10 @@ pub open spec fn effects_satisfied(s: &OpSpec, inp: &InputState, exec: &Executio
         }
 }
 
+// Evaluate the reference from `inp`, never from the final bits. Both policies
+// require a finite observed code. `require_finite` adds a cast overflow check
+// on F16, Bf16 and F32 references; turning it off never admits observed NaNs.
+// ExactBits compares the code itself, whereas Bounded decodes before comparing.
 pub open spec fn output_value_ok(
     s: &OpSpec,
     inp: &InputState,
@@ -539,6 +600,10 @@ pub open spec fn acc_dtype_satisfied(s: &OpSpec, exec: &Execution) -> bool {
     acc_dtype_ok(exec.acc_dtype, s.numerics.min_acc_dtype)
 }
 
+// These checks do not inspect ideal instruction results. For example, with
+// reference 1, absolute tolerance 0 and relative tolerance 1 on Exact scale,
+// observing 0 passes the bound. In ExactAlgebraic mode the PTX `kernel_return`
+// separately requires `ideal_outputs_match` on the same returning trace.
 pub open spec fn run_obligations(s: &OpSpec, inp: &InputState, exec: &Execution) -> bool {
     &&& effects_satisfied(s, inp, exec)
     &&& acc_dtype_satisfied(s, exec)

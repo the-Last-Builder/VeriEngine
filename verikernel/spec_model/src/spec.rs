@@ -1,4 +1,10 @@
 //! Physical PTX launch declarations and dyadic input ranges.
+//!
+//! Read `CoreLaunch` alongside, not as part of, `opspec::OpSpec`. A tensor's
+//! axes describe elements; block and grid describe threads per block and blocks
+//! per grid in x, y, z order. No mapping from threads to elements follows from
+//! the declarations. The PTX `f32_launch_valid` predicate admits only a subset,
+//! including a single thread, pointer parameters and no tensor maps or shared regions.
 use crate::number::*;
 use vstd::prelude::*;
 
@@ -13,6 +19,9 @@ pub enum TargetArch {
     Sm120a,
 }
 
+// Family membership is weaker than instruction support: both Sm90 variants
+// satisfy `spec_is_hopper`, but only Sm90a satisfies `spec_supports_wgmma`.
+// The launch target also selects the numerical assumptions in `spec_hw_profile`.
 impl TargetArch {
     pub open spec fn spec_is_hopper(self) -> bool {
         matches!(self, TargetArch::Sm90 | TargetArch::Sm90a)
@@ -70,6 +79,8 @@ pub enum DimExpr {
     CdivConst { dim_id: u32, divisor: u64 },
 }
 
+// `scalar_input_ok` and `input_bits_value_ok` compare decoded values, not
+// storage codes. The interval [0, 0] admits both signs of floating-point zero.
 /// Closed dyadic input value range `[lo, hi]`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CoreValueRange {
@@ -85,6 +96,9 @@ pub enum CoreParamKind {
     TensorMap { map_id: u32 },
 }
 
+// Distinguish the parameter position from the object named by its kind.
+// `f32_launch_valid` requires position i to have `param_id` i and point at
+// buffer i; the Rust types alone do not impose that correspondence.
 /// Declared entry parameter matching PTX `.param` signature order.
 #[derive(PartialEq, Eq, Debug)]
 pub struct CoreParamDecl {
@@ -93,6 +107,9 @@ pub struct CoreParamDecl {
     pub kind: CoreParamKind,
 }
 
+// A `TensorMap` parameter names the descriptor by `map_id`; `buf_id` names
+// its backing buffer. `oob_zero` is not permission for an out-of-range
+// `Expr::Read` in the mathematical formula.
 /// Declared TMA tensor-map descriptor bound to a global buffer.
 #[derive(PartialEq, Eq, Debug)]
 pub struct CoreTensorMapDecl {
@@ -104,6 +121,8 @@ pub struct CoreTensorMapDecl {
     pub oob_zero: bool,
 }
 
+// `count` is in elements, unlike byte alignment and element width. Keep the
+// region declaration separate from the launch's aggregate byte budgets.
 /// Declared static or dynamic `.extern .shared` memory region.
 #[derive(PartialEq, Eq, Debug)]
 pub struct CoreSharedDecl {
@@ -132,6 +151,10 @@ pub struct CoreLaunch {
     pub shared_regions: Vec<CoreSharedDecl>,
 }
 
+// For a dimension of 17 and divisor 8, DivConst gives 2 and CdivConst gives
+// 3. Unlike tensor::extent for Extent::Div, DivConst does not demand an exact
+// quotient. Zero divisors return a fallback zero; evaluating this function
+// establishes neither a declared dimension ID nor a legal grid size.
 pub open spec fn spec_eval_dim_expr(e: DimExpr, dim_env: spec_fn(u32) -> int) -> int {
     match e {
         DimExpr::Const { val } => val as int,

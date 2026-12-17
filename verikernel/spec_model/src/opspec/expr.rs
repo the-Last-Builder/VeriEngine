@@ -1,5 +1,11 @@
 //! Expression typing and independent pure evaluation over exact integers, booleans and reals.
 //! Tensor input reads consume storage bit patterns through the declared storage decoder.
+//!
+//! Compare matching arms of `expr_sort` and `eval_expr`. The former sees a rank
+//! and local sorts; the latter sees a coordinate, local values and a fixed input.
+//! An integer index passes the sort check even when its value is out of bounds.
+//! Evaluation reports such failures as `Value::Invalid`; `formula_defined` asks
+//! whether every required evaluation succeeds, not just whether the tree is well typed.
 use super::semantics::InputState;
 use super::tensor::*;
 use super::value::*;
@@ -45,6 +51,10 @@ pub open spec fn buffer_dtype_at(s: &OpSpec, id: int) -> Storage {
     }
 }
 
+// Constraint typing starts at rank zero, output typing at the target rank.
+// Neither starts with locals. A Length needs only a declared axis, whereas
+// a Read also needs permission to inspect the old tensor. Both branches of
+// an If must type-check, regardless of the condition's value.
 /// Static type of an expression, or `None` for an unbound/invalid reference or ill-typed node.
 pub open spec fn expr_sort(s: &OpSpec, rank: int, locals: Seq<Sort>, e: &Expr) -> Option<Sort>
     decreases *e,
@@ -224,6 +234,8 @@ pub open spec fn expr_sort(s: &OpSpec, rank: int, locals: Seq<Sort>, e: &Expr) -
                 }
             }
         },
+        // Only the step sees the new bindings. Its result must be usable as
+        // the next accumulator, so it cannot change the initializer's sort.
         Expr::Fold { init, lo, hi, step } => {
             if expr_sort(s, rank, locals, &*lo) != Some(Sort::Int) || expr_sort(
                 s,
@@ -256,6 +268,10 @@ pub open spec fn expr_sort(s: &OpSpec, rank: int, locals: Seq<Sort>, e: &Expr) -
     }
 }
 
+// ToInt requires an exact integer: -1.5 fails, while Floor returns -2.
+// Sqrt transforms both the value and its magnitude. The other analytic
+// results below start a new magnitude at |result| via `exact`; a missing
+// limit, root or inverse becomes Invalid, not a distinguished real number.
 pub open spec fn eval_unary(op: UnaryOp, v: Value) -> Value {
     match (op, v) {
         (UnaryOp::Neg, Value::Int(i)) => Value::Int(-i),
@@ -320,6 +336,8 @@ pub open spec fn eval_unary(op: UnaryOp, v: Value) -> Value {
     }
 }
 
+// `eval_binary` guards both uses against zero. With (-5, 2) the quotient
+// is -3 and the remainder is 1, not the truncating pair (-2, -1).
 pub open spec fn int_floor_div(a: int, b: int) -> int {
     floor(a as real / b as real)
 }
@@ -346,6 +364,8 @@ pub open spec fn eval_binary(op: BinaryOp, l: Value, r: Value) -> Value {
         (BinaryOp::Add, Value::Real(a), Value::Real(b)) => Value::Real(a.plus(b)),
         (BinaryOp::Sub, Value::Real(a), Value::Real(b)) => Value::Real(a.plus(b.neg())),
         (BinaryOp::Mul, Value::Real(a), Value::Real(b)) => Value::Real(a.times(b)),
+        // Order ideals by x alone. On equality keep the entire left Number,
+        // including its magnitude, which may differ after cancellation.
         (BinaryOp::Min, Value::Real(a), Value::Real(b)) => if a.x <= b.x {
             Value::Real(a)
         } else {
@@ -432,6 +452,14 @@ pub open spec fn combine_reduce(kind: ReduceKind, acc: Value, v: Value) -> Value
     }
 }
 
+// On entry, acc summarizes [lo, i); the caller seeds it with the first term.
+// Even All and Any require each remaining term to be defined. A false All
+// prefix does not suppress an invalid later term as a binary And would.
+//
+// The `decreases` pairs explain termination of both loops and `eval_expr`.
+// Entering a loop moves to a smaller expression. Evaluating its body keeps
+// that expression but drops the second component to zero; continuing the
+// loop instead decreases the number of remaining indices.
 pub open spec fn eval_reduce_steps(
     s: &OpSpec,
     inp: &InputState,
@@ -468,6 +496,12 @@ pub open spec fn eval_reduce_steps(
     }
 }
 
+// Each iteration prepends the index and previous accumulator to the same
+// outer locals. In directly nested fold steps, depths 0 through 3 name the
+// inner index, inner accumulator, outer index and outer accumulator, in that
+// order. `coords` stays fixed throughout both loops.
+// The math frontend's scan also lowers to Fold: the result is the final
+// accumulator, not a tensor containing every intermediate value.
 pub open spec fn eval_fold_steps(
     s: &OpSpec,
     inp: &InputState,
@@ -531,6 +565,10 @@ pub open spec fn eval_expr(
         } else {
             Value::Invalid
         },
+        // Read resolves a flat element index against the declared shape and
+        // the old tensor. Check the index before `coord` uses remainders.
+        // Decode instead interprets its integer operand as a code; it does
+        // not itself look up a tensor or require a buffer ID.
         Expr::Read { buf, index } => {
             let iv = eval_expr(s, inp, coords, locals, &*index);
             match iv {
@@ -572,6 +610,9 @@ pub open spec fn eval_expr(
         } else {
             Value::Invalid
         },
+        // Only the selected branch needs a value. Similarly, false And and
+        // true Or below never demand the right operand. An invalid condition
+        // cannot select a branch; it is not equivalent to false.
         Expr::If { cond, then_expr, else_expr } => match eval_expr(s, inp, coords, locals, &*cond) {
             Value::Bool(b) => if b {
                 eval_expr(s, inp, coords, locals, &*then_expr)
@@ -592,6 +633,10 @@ pub open spec fn eval_expr(
                 _ => eval_binary(binary_op, left, eval_expr(s, inp, coords, locals, &*rhs)),
             }
         },
+        // Cast returns a decoded Real, even for an integer target. Quantize
+        // returns a code as Int. For I32 and input -1 these give real -1 and
+        // integer 4294967295 respectively; Decode of the latter gives Int -1.
+        // Only Cast applies `castable` in addition to the nearest-code check.
         Expr::Cast { to, arg } => {
             let n = value_to_number(eval_expr(s, inp, coords, locals, &*arg));
             if n.valid {
@@ -617,6 +662,9 @@ pub open spec fn eval_expr(
             Value::Int(b) => decode_bits_value(from, b),
             _ => Value::Invalid,
         },
+        // No implicit identity, even for Sum: [l, l) is invalid. Fold has
+        // an explicit seed, so an empty range returns that seed if valid.
+        // Both operations reject reversed bounds.
         Expr::Reduce { kind, lo, hi, body } => match (
             eval_expr(s, inp, coords, locals, &*lo),
             eval_expr(s, inp, coords, locals, &*hi),
@@ -654,6 +702,8 @@ pub open spec fn eval_expr(
                 _ => Value::Invalid,
             }
         },
+        // Strict binding: an unused argument still has to be defined. Inlining
+        // by substituting only at use sites could drop that obligation.
         Expr::Let { value, body } => {
             let v = eval_expr(s, inp, coords, locals, &*value);
             if !value_valid(v) {
@@ -685,6 +735,10 @@ proof fn exponential_output_is_limit(s: &OpSpec, inp: &InputState, oi: int, p: S
             _ => false,
         },
 {
+    // Specialize the universal obligation first to this legal input, then to
+    // this output and point. A defined Exp cannot have taken the None branch.
+    // `series_is_limit` identifies its value; this is not a convergence proof
+    // for arbitrary arguments independent of `formula_defined`.
     assert(semantics::outputs_defined(s, inp));
     let o = s.math.outputs@[oi];
     let v = eval_expr(s, inp, p, Seq::empty(), &o.body);
@@ -708,6 +762,8 @@ proof fn analytic_closed_forms(s: &OpSpec, inp: &InputState) {
     sqrt_is_principal_root(0real, 0real);
     sqrt_is_principal_root(4real, 2real);
     let two = Value::Real(exact(2real));
+    // Subtraction cancels 2 - 2 but adds the magnitudes to 4. The next
+    // assertion checks that Sqrt preserves that distinction as (0, 2).
     let cancelled = eval_binary(BinaryOp::Sub, two, two);
     assert(eval_unary(UnaryOp::Sqrt, cancelled) == Value::Real(
         Number { x: 0real, mag: 2real, valid: true },
@@ -732,6 +788,8 @@ proof fn singular_operations_are_invalid(s: &OpSpec, inp: &InputState) {
     assert(eval_binary(BinaryOp::Div, z, z) == Value::Invalid);
     assert(eval_binary(BinaryOp::FloorDiv, Value::Int(1), Value::Int(0)) == Value::Invalid);
     assert(eval_binary(BinaryOp::Mod, Value::Int(1), Value::Int(0)) == Value::Invalid);
+    // Exp cannot recover a value from Log(0). The final If succeeds only
+    // because it never selects that expression, not by simplifying exp(log x).
     let bad = Expr::Unary { unary_op: UnaryOp::Log, arg: Box::new(Expr::Local { depth: 0 }) };
     let composed = Expr::Unary { unary_op: UnaryOp::Exp, arg: Box::new(bad) };
     assert(eval_expr(s, inp, seq![], seq![z], &Expr::Local { depth: 0 }) == z);

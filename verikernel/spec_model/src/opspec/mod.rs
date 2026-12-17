@@ -10,10 +10,14 @@
 //! * `Effects`: read-only, write-only and read-write buffers, multiple outputs and protected
 //!   write locations; physical write coverage is separate from mathematical result equality.
 //!
-//! The data types are ordinary immutable Rust values. All evaluation, definedness, domain and
-//! satisfaction decisions live in pure `spec fn` definitions over that data. No checker predicate
-//! appears in the specification, and every accepted field participates in a precondition or
-//! conclusion.
+//! `OpSpec` joins these tables by position, not by name. For buffer i, start with
+//! `domain.buffers[i]`, read `effects.access[i]` and `effects.null_slot_protected[i]`,
+//! then look for a definition whose `target` is i. Its position in `math.outputs`
+//! need not be i. The policy override in `numerics.output_tolerance` uses i again.
+//!
+//! These Rust values can express inconsistent contracts. `semantics::well_formed`
+//! checks their structure; `semantics::spec_valid` also asks whether there is a
+//! legal input and whether the formulas are defined throughout the domain.
 use crate::{CoreDy, CoreValueRange};
 use vstd::prelude::*;
 
@@ -24,7 +28,10 @@ pub mod value;
 
 verus! {
 
-/// Element storage type. Quantized formats decode to finite exact ideal reals.
+// Storage describes codes, not expression types. `expr::scalar_sort` maps
+// integer formats to Int and other formats to Real. `Storage::finite` in
+// `value` excludes out-of-width codes and reserved patterns before decoding.
+/// Element storage type. Finite quantized codes decode to exact ideal reals.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Storage {
     U8,
@@ -57,6 +64,8 @@ pub enum Uniqueness {
     UniqueExcept(i64),
 }
 
+// A nonempty interval need not contain a legal dimension: [5, 7] with
+// multiple_of 4 passes `dim_bound_well_formed` but admits no assignment.
 /// Symbolic dimension precondition: `min <= d <= max`, `min <= max`, `multiple_of > 0`, and
 /// `d % multiple_of == 0`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -98,6 +107,9 @@ pub struct BufferDecl {
     pub elem_invariant: Option<Uniqueness>,
 }
 
+// Dimension, scalar and buffer IDs index separate declaration tables. A
+// scalar sharing a dimension's numeric ID need not equal it; `binds_dim`
+// makes that equality explicit. Constraints have no output coordinates.
 /// Domain dimension of an operator specification.
 #[derive(Debug)]
 pub struct Domain {
@@ -117,7 +129,7 @@ pub enum Sort {
 }
 
 /// Exact scalar unary operations. `ToInt` is only defined for integral real values; `Floor`
-/// explicitly truncates toward negative infinity. Analytic functions are exact real series.
+/// rounds toward negative infinity. Analytic operations use partial real definitions.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
@@ -171,6 +183,10 @@ pub enum ReduceKind {
     Any,
 }
 
+// `Coord` and `Local` have different scopes. A row coordinate stays axis 0
+// through any number of nested reductions; the outer reduction index moves
+// from depth 0 to depth 1 when an inner reduction binds its own index.
+// `expr_sort` and `eval_expr` must extend their local environments in lockstep.
 /// Generic expression over exact integers, booleans and ideal reals with explicit tensor
 /// indexing, conditionals, finite reductions, finite recurrences, storage casts and quantization.
 /// Local binders use de Bruijn indices: local `0` is the innermost binder.
@@ -211,8 +227,10 @@ pub enum Expr {
     Let { value: Box<Expr>, body: Box<Expr> },
 }
 
-/// Definition of one output tensor. The body is evaluated for every coordinate of `target`'
-/// declared shape with `Coord(axis)` bound to that coordinate and no local binders.
+// Each definition sees the same initial state. In particular, a read of an
+// InOut buffer refers to its old contents, never another definition's result.
+/// Definition of one output tensor. The body is evaluated for every coordinate of the
+/// declared target shape with `Coord(axis)` bound to that coordinate and no local binders.
 #[derive(Debug)]
 pub struct OutputDef {
     pub target: u32,
@@ -246,7 +264,11 @@ pub enum TolerancePolicy {
     ExactBits,
 }
 
-/// Numerical mode and per-output policy.
+// Mode constrains which policies may be used. ExactAlgebraic permits a
+// bounded comparison for non-integer outputs; it can also use ExactBits.
+// ExactBitwise requires ExactBits. The ideal PTX data-flow check for
+// ExactAlgebraic lives in `ideal_outputs_match`, not in a tolerance test.
+/// Numerical mode governing per-output policy selection.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Mode {
     ExactAlgebraic,
@@ -275,6 +297,9 @@ pub struct Effects {
     pub null_slot_protected: Vec<bool>,
 }
 
+// The contract specifies answers and allowed observations, not how to
+// compute them. No launch, execution order or hardware profile is an input
+// to `semantics::spec_valid`.
 /// Immutable operator specification.
 #[derive(Debug)]
 pub struct OpSpec {

@@ -1,5 +1,12 @@
 //! Exact reals, finite storage encodings, explicit casts/quantization and exact scalar values.
 //! E2M1 is indexed by logical nibble (low lane first), never by packed byte.
+//!
+//! Follow a code through `Storage::finite` and `decode_bits_value` to a `Value`.
+//! Arithmetic on a `Number` tracks both the ideal answer and a scale for error
+//! budgets. In the opposite direction `reference_bits_defined` asks whether a
+//! canonical output code exists. `tolerance_holds` instead compares decoded
+//! values. The analytic definitions below `sum` use mathematical limits and
+//! roots, not target instructions or a fixed number of approximation steps.
 use super::*;
 use vstd::arithmetic::power2::*;
 
@@ -91,6 +98,10 @@ impl Storage {
         pow2((self.bits() - 1) as nat) as int
     }
 
+    // Codes are unsigned integers even when the decoded value is negative.
+    // Check width as well as the format's reserved encodings. For example,
+    // 31744 is the F16 all-ones exponent with zero fraction; testing the
+    // magnitude excludes infinity and NaNs of either sign from that point on.
     pub open spec fn finite(self, bits: int) -> bool {
         let mag = bits % self.sign_bit();
         &&& 0 <= bits < pow2(self.bits())
@@ -115,8 +126,12 @@ impl Storage {
                 bits as real
             }
         } else if self is Ue8m0 {
+            // This exponent-only format has no zero: code 0 means 2^-127.
             two(bits - 127)
         } else {
+            // One exponent step spans `unit` codes. For exponent field zero
+            // omit the leading one and use the smallest normal exponent.
+            // Both zero signs then denote the same mathematical real.
             let unit = pow2(self.fraction_bits()) as int;
             let mag = bits % self.sign_bit();
             let e = mag / unit;
@@ -173,6 +188,9 @@ impl Storage {
         }
     }
 
+    // Round in the value domain, clamp, then encode. Thus -1.5 rounds to -2
+    // (the even neighbor), which becomes code 0 in U8 and 4294967294 in I32.
+    // U8 at 255.5 rounds to 256 before clamping to 255, not wrapping to 0.
     /// Total saturating nearest-even code for integer storage formats.
     pub open spec fn nearest_integer(self, x: real) -> int {
         let r = Self::round_half_even(x);
@@ -188,6 +206,10 @@ impl Storage {
         encode_int(self, clamped)
     }
 
+    // Compare against every finite competitor, not just adjacent codes. A
+    // tie with any even competitor requires b itself to be even. This alone
+    // cannot distinguish the two even F32 zero codes: the sign condition
+    // selects +0 for exact zero, but -0 for a tiny negative x nearest zero.
     /// Candidate nearest finite code with sign preservation for signed floating formats and
     /// even-code tie-break on exact midpoints.
     pub open spec fn nearest_candidate(self, b: int, x: real) -> bool {
@@ -200,6 +222,9 @@ impl Storage {
             }
     }
 
+    // `choose` in `nearest` is not a search algorithm or an existence proof.
+    // Require a witness and rule out every different witness before treating
+    // its choice as the canonical encoding. Uniqueness is of codes, not reals.
     /// Definedness and uniqueness of the nearest finite code relation for non-integer storage.
     /// Integer storage uses the explicit total `nearest_integer` saturating formula.
     pub open spec fn nearest_defined(self, x: real) -> bool {
@@ -226,6 +251,10 @@ impl Storage {
         }
     }
 
+    // A nearest *finite* code need not be the result of a non-overflowing
+    // cast. F16's largest finite value is 65504; 65520 is the excluded
+    // midpoint to 65536. `Number::cast` checks this strict bound, whereas
+    // `Expr::Quantize` asks only for a unique nearest finite code.
     pub open spec fn castable(self, x: real) -> bool {
         match self {
             Self::F32 => abs(x) < two(128) - two(103),
@@ -247,6 +276,9 @@ pub open spec fn exact(x: real) -> Number {
     Number { x, mag: abs(x), valid: true }
 }
 
+// The zero fields are placeholders, not a numeric fallback. `value_valid`
+// requires both the flag and the magnitude bound for a Real; `eval_expr`
+// rejects an invalid cast rather than returning the placeholder as zero.
 pub open spec fn invalid() -> Number {
     Number { x: 0real, mag: 0real, valid: false }
 }
@@ -264,6 +296,9 @@ impl Number {
         Self { x: self.x * b.x, mag: self.mag * b.mag, valid: self.valid && b.valid }
     }
 
+    // Divide the numerator scale by the actual divisor's absolute value.
+    // A large `b.mag` after cancellation would understate this quotient's
+    // scale. `eval_binary` rejects zero before using the quotient.
     pub open spec fn over(self, b: Self) -> Self {
         Self {
             x: self.x / b.x,
@@ -272,6 +307,8 @@ impl Number {
         }
     }
 
+    // Rounding can increase |x|. Keep the previous scale for cancellation
+    // but enlarge it if necessary to cover the rounded result itself.
     pub open spec fn cast(self, t: Storage) -> Self {
         if self.valid && t.castable(self.x) && t.nearest_ok(self.x) {
             let x = t.decode(t.nearest(self.x));
@@ -376,8 +413,10 @@ pub open spec fn reference_bits(dtype: Storage, v: Value) -> int {
     }
 }
 
-/// Whether the reference formula has a defined exact representation for this output storage:
-/// integral values must fit integer storage; real values must be valid magic-carrying ideals.
+/// Is the formula a valid answer before encoding? Integer results must fit;
+/// a U8 formula yielding 256 fails rather than implicitly saturating. For a
+/// non-integer output the ideal and magnitude must be valid, but the ideal
+/// need not be exactly representable or even pass `castable` here.
 pub open spec fn reference_value_defined(dtype: Storage, v: Value) -> bool {
     if dtype.integer() {
         match v {
@@ -392,6 +431,9 @@ pub open spec fn reference_value_defined(dtype: Storage, v: Value) -> bool {
     }
 }
 
+// A Read of F32 -0 yields the real zero. Encoding it for F32 ExactBits
+// selects +0, so copying the negative zero code fails `output_value_ok`
+// even though it would have zero decoded error under a bounded policy.
 /// Whether the canonical exact-bit encoding of a reference value is defined: integer outputs
 /// require representable integer values; non-integer outputs require a valid ideal real and a
 /// defined unique nearest finite code.
@@ -406,8 +448,9 @@ pub open spec fn reference_bits_defined(dtype: Storage, v: Value) -> bool {
     }
 }
 
-/// Finite-storage condition used by `require_finite`: integer values are exact; binary float
-/// references must fit their finite range instead of overflowing on quantization.
+/// Extra reference check used by `require_finite`. For F16, Bf16 and F32
+/// reject overflow at the cast threshold, independently of whether the
+/// nearest finite code exists. Observed codes are checked separately.
 pub open spec fn reference_finite_storable(dtype: Storage, v: Value) -> bool {
     match v {
         Value::Int(i) => dtype.integer() && int_representable(dtype, i),
@@ -488,6 +531,10 @@ pub open spec fn policy_well_formed(policy: &TolerancePolicy) -> bool {
     }
 }
 
+// For an ideal subtraction 2 - 2, `plus` and `neg` give x = 0 and mag = 4.
+// With no absolute allowance and relative tolerance 1/4, Exact permits no
+// error; Magnitude permits error up to 1. Neither scale tests bit identity:
+// `output_value_ok` handles ExactBits without decoding the observed word.
 pub open spec fn tolerance_holds(
     policy: &TolerancePolicy,
     observed: real,
@@ -505,6 +552,8 @@ pub open spec fn tolerance_holds(
     }
 }
 
+// F16 and Bf16 each occupy 16 bits but neither dominates the other: F16
+// has more fraction bits, Bf16 more exponent bits. F32 dominates both.
 /// Minimum accumulator precision: an accumulator must dominate both significand and exponent
 /// width of the required floating format.
 pub open spec fn acc_dtype_ok(actual: Storage, required: Storage) -> bool {
@@ -513,6 +562,8 @@ pub open spec fn acc_dtype_ok(actual: Storage, required: Storage) -> bool {
         >= required.exponent_bits())
 }
 
+// This helper sums n Numbers with a zero identity. Do not infer an empty
+// `Expr::Reduce` rule from it: that evaluator requires a first term.
 pub open spec fn sum(n: nat, f: spec_fn(int) -> Number) -> Number
     decreases n,
 {
@@ -523,7 +574,7 @@ pub open spec fn sum(n: nat, f: spec_fn(int) -> Number) -> Number
     }
 }
 
-/// Analytic functions are defined by convergent real series, not by a caller's oracle.
+/// Natural powers for series terms. The constant term uses x^0 = 1 even at x = 0.
 pub open spec fn pow(x: real, n: nat) -> real
     decreases n,
 {
@@ -567,6 +618,10 @@ pub proof fn series_denominators_positive(n: nat)
     ;
 }
 
+// `partial(f, n)` sums terms 0 through n-1. Read `limit` from the outside
+// in: for every positive epsilon there exists a cutoff n, possibly depending
+// on epsilon, after which *every* partial sum is close to the same s. A
+// single accurate truncation, or even a convergent subsequence, is not enough.
 pub open spec fn partial(f: spec_fn(nat) -> real, n: nat) -> real
     decreases n,
 {
@@ -611,6 +666,9 @@ pub proof fn series_is_limit(f: spec_fn(nat) -> real, s: real)
             assert(converges(f, t, eps));
             let i = choose|i: nat| within(f, s, eps, i);
             let j = choose|j: nat| within(f, t, eps, j);
+            // The two cutoffs may differ. Their sum is at least both, so
+            // the same approximation would lie strictly within half the
+            // separation of each candidate. The strict inequalities matter.
             assert(abs(partial(f, i + j) - s) < eps);
             assert(abs(partial(f, i + j) - t) < eps);
             assert(false);
@@ -660,6 +718,9 @@ pub open spec fn sqrt(x: real) -> Option<real> {
     }
 }
 
+// Equal squares alone would also admit opposite signs. Nonnegativity of
+// both witnesses removes that ambiguity. The equivalence identifies any
+// returned root; it does not supply a root for every nonnegative input.
 pub proof fn sqrt_is_principal_root(x: real, y: real)
     ensures
         (sqrt(x) == Some(y)) == (y >= 0real && y * y == x),
@@ -683,6 +744,9 @@ pub open spec fn trig(x: real, odd: nat) -> Option<real> {
     series(|n: nat| pow(-1real, n) * pow(x, 2 * n + odd) / factorial(2 * n + odd))
 }
 
+// Compose the Leibniz series for pi/4 with the error-function series at
+// z = x / sqrt(2). The latter still needs its 2 / sqrt(pi) factor. Neither
+// convergence nor a nonzero divisor is supplied by the name of the function.
 pub open spec fn gelu(x: real) -> Option<real> {
     let quarter_pi = series(|n: nat| pow(-1real, n) / (2 * n + 1) as real);
     match (quarter_pi, sqrt(2real)) {
@@ -715,6 +779,9 @@ proof fn constant_partial_sum(f: spec_fn(nat) -> real, n: nat)
     }
 }
 
+// A concrete existence proof: when all terms after the first vanish,
+// cutoff 1 works for every positive epsilon. `series_at_zero` proves that
+// premise for the exponential and both trigonometric series at zero.
 proof fn series_with_zero_tail(f: spec_fn(nat) -> real)
     requires
         forall|i: nat| i > 0 ==> #[trigger] f(i) == 0real,
@@ -767,6 +834,8 @@ pub proof fn series_at_zero()
     }
 }
 
+// Conversely, consecutive sums of ones differ by exactly one. They cannot
+// both lie strictly within 1/2 of any proposed limit, however late the cutoff.
 proof fn divergent_series_has_no_value()
     ensures
         series(|n: nat| 1real) == None::<real>,

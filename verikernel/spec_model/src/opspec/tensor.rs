@@ -1,12 +1,25 @@
 //! Finite row-major shapes, exact extent evaluation, checked linear indexing and bit tensors.
+//!
+//! Follow one `BufferDecl` from symbolic `Extent` through `shape` under the
+//! caller's dimension assignment. `semantics::buffer_input_ok` checks the
+//! resulting shape; `expr::eval_expr` uses it to turn a flat `Read` into a
+//! coordinate. All indices count logical elements, not bytes. In particular,
+//! two adjacent E2m1x2 lanes can occupy the same physical byte.
 use super::*;
 
 verus! {
 
+// Both shapes and coordinates use sequences of mathematical integers.
+// For shape [2, 3], [1, 2] is a coordinate, not another list of extents.
+// `inside` checks both rank and each axis; the type alone does neither.
 pub type Shape = Seq<int>;
 
 pub type Dims = Seq<int>;
 
+// Exact division of 5 by 2 fails (-1); ceiling division yields 3. Add and
+// Mul check their children before combining them so even multiplication by
+// zero cannot hide a failed subexpression. Zero is a valid arithmetic result
+// but still fails `positive` when used as a buffer extent.
 pub open spec fn extent(e: Extent, dim_env: spec_fn(u32) -> int) -> int
     decreases e,
 {
@@ -61,6 +74,8 @@ pub open spec fn extent(e: Extent, dim_env: spec_fn(u32) -> int) -> int
     }
 }
 
+// This structural test uses only a fixed value or the declared multiple.
+// It does not infer divisibility by solving the boolean input constraints.
 pub open spec fn dim_divisible_by(b: DimBound, divisor: u64) -> bool {
     if divisor == 0 {
         false
@@ -104,6 +119,9 @@ pub open spec fn inside(s: Shape, p: Shape) -> bool {
     s.len() == p.len() && forall|i: int| 0 <= i < s.len() ==> 0 <= #[trigger] p[i] < s[i]
 }
 
+// The empty suffix has product one, giving the last axis unit stride.
+// This recursion base does not admit rank-zero buffers: `buffer_well_formed`
+// separately requires at least one axis.
 pub open spec fn size(s: Shape) -> nat
     decreases s.len(),
 {
@@ -114,6 +132,9 @@ pub open spec fn size(s: Shape) -> nat
     }
 }
 
+// For positive shapes and in-bounds coordinates, each axis skips whole
+// suffixes. In shape [2, 3], [1, 2] has offset 1 * 3 + 2 = 5. Checking the
+// axes first matters: [0, 3] would alias [1, 0] if only the sum were checked.
 pub open spec fn offset(s: Shape, p: Shape) -> int
     decreases s.len(),
 {
@@ -124,10 +145,16 @@ pub open spec fn offset(s: Shape, p: Shape) -> int
     }
 }
 
+// Divide out faster axes, then take this axis modulo its extent. The caller
+// must establish positive extents and 0 <= i < size(s) before interpreting
+// the result: in shape [2, 3], index 6 would wrap to [0, 0].
 pub open spec fn coord(s: Shape, i: int) -> Shape {
     Seq::new(s.len(), |j: int| (i / size(s.skip(j + 1)) as int) % s[j])
 }
 
+// `at` is a mathematical function on all coordinate sequences, not an
+// allocated array. Only `get` guards the domain. Its sentinel -1 is never a
+// storage code: even I32 minus one has the unsigned code 4294967295.
 /// Row-major finite tensor of exact storage bit patterns. Undefined tensors read as `-1`.
 pub ghost struct BitTensor {
     pub dims: Shape,
