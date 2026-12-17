@@ -7,6 +7,8 @@
     allow(unused_variables, unused_imports, unused_mut, dead_code)
 )]
 
+#[cfg(verus_only)]
+pub mod effects;
 pub mod encoding;
 pub mod ir;
 pub mod machine;
