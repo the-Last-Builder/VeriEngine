@@ -334,6 +334,84 @@ pub open spec fn spec_replays(
         }
 }
 
+pub open spec fn spec_replays_attempt(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    i: nat,
+    requests: spec_fn(nat) -> int,
+    choices: spec_fn(nat) -> int,
+) -> bool {
+    let local = spec_with_choices(ctx, |_: nat| requests(i));
+    let replay = spec_with_choices(ctx, choices);
+    &&& spec_step(lines, replay, s) == spec_step(lines, local, s)
+    &&& spec_step_mem_event(lines, replay, s, i) == spec_step_mem_event(lines, local, s, i)
+    &&& spec_next_state(lines, local, s).scalar_ordinal > s.scalar_ordinal ==> choices(
+        s.scalar_ordinal,
+    ) == requests(i)
+}
+
+/// Select one stream for all attempts, even on unbounded paths with refreshed memory.
+/// Only the dynamic ordinal must carry over. Preserve the request itself on consumption,
+/// not just the resolved code, which may be the same for many different requests.
+pub proof fn lemma_ordinal_choices(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    path: spec_fn(nat) -> ThreadState,
+    requests: spec_fn(nat) -> int,
+) -> (choices: spec_fn(nat) -> int)
+    requires
+        forall|i: nat|
+            (#[trigger] path(i + 1)).scalar_ordinal == spec_next_state(
+                lines,
+                spec_with_choices(ctx, |_: nat| requests(i)),
+                path(i),
+            ).scalar_ordinal,
+    ensures
+        forall|i: nat| spec_replays_attempt(lines, ctx, #[trigger] path(i), i, requests, choices),
+{
+    hide(spec_step);
+    assert forall|i: nat| (#[trigger] path(i + 1)).scalar_ordinal >= path(i).scalar_ordinal by {
+        lemma_step_choices(
+            lines,
+            spec_with_choices(ctx, |_: nat| requests(i)),
+            path(i),
+            ctx.scalar_choices,
+        );
+    }
+    // Several steps can start at ordinal k, but only one can leave it.
+    // For example, four successful steps (move, F32 add, store, F32 max)
+    // from ordinal zero use requests(1) and requests(3) at entries 0 and 1.
+    // Unconsumed entries may keep the original stream's values.
+    let consumes = |i: nat, k: nat| path(i).scalar_ordinal == k && path(i + 1).scalar_ordinal > k;
+    let choices = |k: nat|
+        if exists|i: nat| #[trigger] consumes(i, k) {
+            requests(choose|i: nat| #[trigger] consumes(i, k))
+        } else {
+            (ctx.scalar_choices)(k)
+        };
+    assert forall|i: nat|
+        spec_replays_attempt(lines, ctx, #[trigger] path(i), i, requests, choices) by {
+        let k = path(i).scalar_ordinal;
+        if path(i + 1).scalar_ordinal > k {
+            assert(consumes(i, k));
+            // The chosen consumer j must be i: after the earlier of two
+            // distinct consumers, monotonicity would force the later one to
+            // start above k. No analogous argument would work for a loop PC.
+            let j = choose|j: nat| #[trigger] consumes(j, k);
+            if i < j {
+                lemma_ordinal_monotone(path, i + 1, j);
+            } else if j < i {
+                lemma_ordinal_monotone(path, j + 1, i);
+            }
+            assert(j == i);
+            assert(choices(k) == requests(i));
+        }
+        lemma_step_choices(lines, spec_with_choices(ctx, |_: nat| requests(i)), path(i), choices);
+    }
+    choices
+}
+
 // Quantifier order: for each path and request history satisfying the local
 // recurrence, there exists a single stream that agrees at every index i.
 // It may depend on the whole history, but cannot be reselected for each prefix.
@@ -360,49 +438,8 @@ pub proof fn lemma_dynamic_replay(
         exists|choices: spec_fn(nat) -> int| spec_replays(lines, ctx, path, requests, choices),
 {
     hide(spec_step);
-    assert forall|i: nat| (#[trigger] path(i + 1)).scalar_ordinal >= path(i).scalar_ordinal by {
-        lemma_step_choices(
-            lines,
-            spec_with_choices(ctx, |_: nat| requests(i)),
-            path(i),
-            ctx.scalar_choices,
-        );
-    }
-    // Several steps can start at ordinal k, but only one can leave it.
-    // For example, four successful steps (move, F32 add, store, F32 max)
-    // from ordinal zero use requests(1) and requests(3) at entries 0 and 1.
-    // Unconsumed entries may keep the original stream's values.
-    let consumes = |i: nat, k: nat| path(i).scalar_ordinal == k && path(i + 1).scalar_ordinal > k;
-    let choices = |k: nat|
-        if exists|i: nat| #[trigger] consumes(i, k) {
-            requests(choose|i: nat| #[trigger] consumes(i, k))
-        } else {
-            (ctx.scalar_choices)(k)
-        };
+    let choices = lemma_ordinal_choices(lines, ctx, path, requests);
     let replay = spec_with_choices(ctx, choices);
-    assert forall|i: nat| #[trigger]
-        spec_step(lines, replay, path(i)) == spec_step(
-            lines,
-            spec_with_choices(ctx, |_: nat| requests(i)),
-            path(i),
-        ) by {
-        let k = path(i).scalar_ordinal;
-        if path(i + 1).scalar_ordinal > k {
-            assert(consumes(i, k));
-            // The chosen consumer j must be i: after the earlier of two
-            // distinct consumers, monotonicity would force the later one to
-            // start above k. No analogous argument would work for a loop PC.
-            let j = choose|j: nat| #[trigger] consumes(j, k);
-            if i < j {
-                lemma_ordinal_monotone(path, i + 1, j);
-            } else if j < i {
-                lemma_ordinal_monotone(path, j + 1, i);
-            }
-            assert(j == i);
-            assert(choices(k) == requests(i));
-        }
-        lemma_step_choices(lines, spec_with_choices(ctx, |_: nat| requests(i)), path(i), choices);
-    }
     // So far replay agrees when started at each supplied path(i). Convert
     // that pointwise step equality into a recurrence, then induct from path(0)
     // to show replay actually reaches each of those states.

@@ -28,6 +28,77 @@ pub open spec fn spec_candidate_prefix(
         }
 }
 
+/// Rebind adaptive requests without changing any view. Only transitions between
+/// entries must succeed; the final attempt can commit, fault, or return.
+pub proof fn lemma_candidate_choices(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    init: ThreadState,
+    states: Seq<ThreadState>,
+    requests: spec_fn(nat) -> int,
+) -> (choices: spec_fn(nat) -> int)
+    requires
+        states.len() > 0,
+        spec_same_private(states[0], init),
+        forall|i: nat|
+            i + 1 < states.len() ==> {
+                let s = #[trigger] states[i as int];
+                let local = spec_with_choices(ctx, |_: nat| requests(i));
+                &&& spec_is_next(lines, local, s)
+                &&& spec_same_private(states[(i + 1) as int], spec_next_state(lines, local, s))
+            },
+    ensures
+        spec_candidate_prefix(lines, spec_with_choices(ctx, choices), init, states),
+        forall|i: nat|
+            i < states.len() ==> scalar::spec_replays_attempt(
+                lines,
+                ctx,
+                #[trigger] states[i as int],
+                i,
+                requests,
+                choices,
+            ),
+{
+    hide(spec_exec_inst);
+    let last = (states.len() - 1) as nat;
+    let local = spec_with_choices(ctx, |_: nat| requests(last));
+    // Carry the last attempt's *post*-ordinal into an inert tail. Repeating the
+    // last view instead would drop a successful arithmetic request at the boundary.
+    let tail = spec_with_pc(spec_next_state(lines, local, states.last()), lines.len());
+    let path = |i: nat|
+        if i < states.len() {
+            states[i as int]
+        } else {
+            tail
+        };
+    assert forall|i: nat|
+        (#[trigger] path(i + 1)).scalar_ordinal == spec_next_state(
+            lines,
+            spec_with_choices(ctx, |_: nat| requests(i)),
+            path(i),
+        ).scalar_ordinal by {
+        if i < last {
+            assert(path(i) == states[i as int]);
+        } else if i == last {
+            assert(path(i) == states.last());
+        } else {
+            assert(path(i).pc == lines.len());
+        }
+    }
+    let choices = scalar::lemma_ordinal_choices(lines, ctx, path, requests);
+    assert forall|i: nat| i < states.len() implies scalar::spec_replays_attempt(
+        lines,
+        ctx,
+        #[trigger] states[i as int],
+        i,
+        requests,
+        choices,
+    ) by {
+        assert(path(i) == states[i as int]);
+    }
+    choices
+}
+
 /// Floating-point data can affect success, but never a branch or address in this subset.
 pub open spec fn spec_same_control(a: ThreadState, b: ThreadState) -> bool {
     &&& a == ThreadState { f: a.f, mem: a.mem, ..b }
@@ -327,9 +398,87 @@ pub proof fn lemma_replay_step(
     }
 }
 
+/// Two visits to one maximum, with different requests. The second visit is the
+/// open end of the prefix and must still contribute a request, even when rejected
+/// as a result code. A fault at that instruction consumes nothing.
+proof fn example_candidate_choices(base: ThreadContext) {
+    hide(spec_exec_inst);
+    reveal(scalar::spec_scalar_result);
+    reveal(vstd::arithmetic::power::pow);
+    reveal(verikernel_spec_model::number::dy_int_to_rat);
+    reveal(verikernel_spec_model::number::dy_to_rat);
+    reveal(verikernel_spec_model::number::rat_mul);
+    reveal(verikernel_spec_model::number::rat_abs);
+    reveal(verikernel_spec_model::number::rat_le);
+    let ctx = ThreadContext { target_arch: verikernel_spec_model::TargetArch::Sm90a, ..base };
+    assert({
+        let t = verikernel_spec_model::opspec::Storage::F32;
+        &&& t.finite(0)
+        &&& verikernel_hardware_numerics::spec_hw_f32_finite(
+            verikernel_hardware_numerics::spec_hw_profile(verikernel_spec_model::TargetArch::Sm90a),
+            verikernel_hardware_numerics::scalar::binary_value(t, 0),
+        )
+    }) by (compute);
+    let f = RegF32 { id: 0 };
+    let inst = KernelInst::MaxF32 { dst_f: f, lhs_f: f, rhs_f: f };
+    let lines = seq![
+        FlatPtxLine::Label { id: 0 },
+        FlatPtxLine::Inst { inst },
+        FlatPtxLine::Branch { target_label: 0 },
+    ];
+    let empty = spec_with_pc(spec_initial_state_for_counts(0, 0, 0, 0, 1, Map::empty()), 1);
+    let s = spec_set_f(empty, 0, 0);
+    let requests = |i: nat| -(i as int);
+    let first = spec_with_choices(ctx, |_: nat| requests(0));
+    scalar::lemma_scalar_step(lines, first, s, inst, f, 0);
+    let branch = ThreadState { mem: Map::empty().insert(0, 1), ..spec_next_state(lines, first, s) };
+    assert(branch.pc == 2 && branch.scalar_ordinal == 1 && branch.f[0] == Some(0));
+    let label = spec_with_pc(branch, 0);
+    let again = spec_with_pc(label, 1);
+    let states = seq![s, branch, label, again];
+    let last = spec_with_choices(ctx, |_: nat| requests(3));
+    scalar::lemma_scalar_step(lines, last, again, inst, f, 3);
+    assert(spec_is_next(lines, last, again));
+    let choices = lemma_candidate_choices(lines, ctx, s, states, requests);
+    assert(states[0] == s && states[3] == again);
+    let replay = spec_with_choices(ctx, choices);
+    assert(spec_candidate_prefix(lines, replay, s, states));
+    assert(spec_is_next(lines, replay, again));
+    assert(spec_next_state(lines, replay, again).scalar_ordinal == 2);
+    assert(choices(0) == 0 && choices(1) == -3);
+
+    scalar::lemma_scalar_step(lines, first, empty, inst, f, 0);
+    let failed = lemma_candidate_choices(lines, ctx, empty, seq![empty], requests);
+    let fault = spec_with_choices(ctx, failed);
+    assert(spec_step(lines, fault, empty) is Faulted);
+    assert(spec_next_state(lines, fault, empty).scalar_ordinal == 0);
+}
+
+/// The initial refresh supplies the bytes of a load. Rebinding must keep its
+/// committed event, including the data, even with no following view.
+proof fn example_open_load(ctx: ThreadContext, requests: spec_fn(nat) -> int) {
+    reveal_with_fuel(spec_first_uninit_byte, 5);
+    let lines = seq![
+        FlatPtxLine::Inst {
+            inst: KernelInst::LdGlobalF32 { addr_rd: Reg64 { id: 0 }, dst_f: RegF32 { id: 0 } },
+        },
+        FlatPtxLine::Ret,
+    ];
+    let init = spec_set_rd(spec_initial_state_for_counts(0, 0, 0, 1, 1, Map::empty()), 0, 4);
+    let s = ThreadState { mem: spec_store_u32_le(init.mem, 4, 1), ..init };
+    let choices = lemma_candidate_choices(lines, ctx, init, seq![s], requests);
+    let replay = spec_with_choices(ctx, choices);
+    assert(spec_step_mem_event(lines, ctx, init, 0) == None);
+    let event = spec_step_mem_event(lines, replay, s, 0);
+    assert(event is Some && event->Some_0.bytes[0] == 1);
+    assert(event == spec_step_mem_event(lines, spec_with_choices(ctx, |_: nat| requests(0)), s, 0));
+}
+
 /// Two reads of the same address. The first sees different bits, the second
 /// lacks a byte. A change of address instead of memory is not a valid prefix.
 proof fn example_refreshed_loads(base: ThreadContext) {
+    hide(scalar::spec_scalar_word);
+    hide(spec_collect_trace_events);
     reveal_with_fuel(spec_first_uninit_byte, 5);
     reveal_with_fuel(spec_trace_state_after, 4);
     reveal_with_fuel(spec_trace_ends, 4);
