@@ -12,6 +12,7 @@
 pub mod blackwell_sm120;
 pub mod hopper_sm90;
 pub mod scalar;
+pub mod tensor;
 
 #[cfg(verus_only)]
 use verikernel_spec_model::{
