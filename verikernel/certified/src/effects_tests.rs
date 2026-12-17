@@ -1,5 +1,7 @@
 //! Construct a Vec-backed OpSpec and pointer declaration under Verus only. The program
 //! broadcasts the protected first element of a two-word InOut vector to its second element.
+mod copy;
+
 use verikernel_ptx_semantics::effects::*;
 use verikernel_ptx_semantics::ir::*;
 use verikernel_ptx_semantics::operational::*;
