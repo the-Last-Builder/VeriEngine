@@ -570,6 +570,18 @@ pub open spec fn f32_observation(
 ) -> Execution {
     let mem = spec_trace_state_after(lines, ctx, state, n).mem;
     let events = spec_collect_trace_events(lines, ctx, state, n);
+    f32_image_observation(s, inp, ctx, mem, events, acc_dtype)
+}
+
+/// Read final bits from the image and count physical occurrences, not changed bytes.
+pub open spec fn f32_image_observation(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    events: Seq<MemoryEvent>,
+    acc_dtype: Storage,
+) -> Execution {
     // Non-cells have no matching indices and a sentinel outside the word
     // range. That projection would hide an unowned store. Even for a real
     // cell the raw load here is not evidence that its bytes were present.
@@ -614,13 +626,51 @@ pub proof fn lemma_f32_final_byte(
             }
         }),
 {
-    hide(spec_step);
+    lemma_trace_byte(lines, ctx, state, 0, n, a);
+    lemma_f32_image_byte(
+        s,
+        inp,
+        params,
+        ctx,
+        state.mem,
+        spec_trace_state_after(lines, ctx, state, n).mem,
+        events,
+        b,
+        p,
+        a,
+    );
+}
+
+proof fn lemma_f32_image_byte(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    before: Map<int, int>,
+    mem: Map<int, int>,
+    events: Seq<MemoryEvent>,
+    b: u32,
+    p: Shape,
+    a: int,
+)
+    requires
+        f32_binding(s, inp, params, ctx, before),
+        trace_byte_effect(before, mem, events, a),
+        f32_accesses_allowed(s, inp, ctx, events),
+        f32_cell(s, inp, b, p),
+        f32_address(ctx, b, p) <= a < f32_address(ctx, b, p) + 4,
+    ensures
+        if f32_write_indices(s, inp, ctx, events, b, p).len() == 0 {
+            byte_unchanged(before, mem, a)
+        } else {
+            mem.dom().contains(a)
+        },
+{
     hide(f32_binding);
     hide(f32_accesses_allowed);
     hide(f32_write_indices);
     let indices = f32_write_indices(s, inp, ctx, events, b, p);
-    lemma_trace_byte(lines, ctx, state, 0, n, a);
-    lemma_f32_byte_writes(s, inp, params, ctx, state.mem, events, b, p, a);
+    lemma_f32_byte_writes(s, inp, params, ctx, before, events, b, p, a);
     if indices.len() == 0 {
         indices.lemma_len0_is_empty();
         assert forall|i: int| 0 <= i < events.len() implies !writes_byte(
@@ -665,23 +715,21 @@ proof fn lemma_f32_cell_effect(
     s: &OpSpec,
     inp: &InputState,
     params: Seq<CoreParamDecl>,
-    lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
-    state: ThreadState,
-    n: nat,
+    before: Map<int, int>,
+    mem: Map<int, int>,
     events: Seq<MemoryEvent>,
     b: u32,
     p: Shape,
 )
     requires
-        f32_binding(s, inp, params, ctx, state.mem),
-        spec_trace_events(lines, ctx, state, n, events),
+        f32_binding(s, inp, params, ctx, before),
+        forall|a: int| #[trigger] trace_byte_effect(before, mem, events, a),
         f32_accesses_allowed(s, inp, ctx, events),
         f32_store_coverage(s, inp, ctx, events),
         f32_cell(s, inp, b, p),
     ensures
         ({
-            let mem = spec_trace_state_after(lines, ctx, state, n).mem;
             let addr = f32_address(ctx, b, p);
             let count = f32_write_indices(s, inp, ctx, events, b, p).len();
             &&& spec_bytes_initialized(mem, addr, 4)
@@ -692,8 +740,6 @@ proof fn lemma_f32_cell_effect(
             }
         }),
 {
-    hide(spec_trace_events);
-    hide(spec_trace_state_after);
     hide(f32_accesses_allowed);
     hide(f32_store_coverage);
     hide(f32_write_indices);
@@ -705,27 +751,68 @@ proof fn lemma_f32_cell_effect(
     hide(math_well_formed);
     hide(numerics_well_formed);
     let addr = f32_address(ctx, b, p);
-    let mem = spec_trace_state_after(lines, ctx, state, n).mem;
     // Protected cells inherit initialized input bits, so prove no byte
     // changed. For writable cells use the required store instead: it supplies
     // all four bytes, even when an Out cell was initially absent.
     let protected = protected_location(s, b as int, p);
     if protected {
         assert(readable_buffer(s, b as int));
-        assert(spec_bytes_initialized(state.mem, addr, 4));
-        lemma_f32_byte_writes(s, inp, params, ctx, state.mem, events, b, p, addr);
+        assert(spec_bytes_initialized(before, addr, 4));
+        lemma_f32_byte_writes(s, inp, params, ctx, before, events, b, p, addr);
     } else {
         lemma_f32_covered_store(s, inp, ctx, events, b, p);
     }
-    lemma_f32_final_byte(s, inp, params, lines, ctx, state, n, events, b, p, addr);
-    lemma_f32_final_byte(s, inp, params, lines, ctx, state, n, events, b, p, addr + 1);
-    lemma_f32_final_byte(s, inp, params, lines, ctx, state, n, events, b, p, addr + 2);
-    lemma_f32_final_byte(s, inp, params, lines, ctx, state, n, events, b, p, addr + 3);
+    lemma_f32_image_byte(s, inp, params, ctx, before, mem, events, b, p, addr);
+    lemma_f32_image_byte(s, inp, params, ctx, before, mem, events, b, p, addr + 1);
+    lemma_f32_image_byte(s, inp, params, ctx, before, mem, events, b, p, addr + 2);
+    lemma_f32_image_byte(s, inp, params, ctx, before, mem, events, b, p, addr + 3);
     if protected {
-        lemma_word_frame(state.mem, mem, addr);
+        lemma_word_frame(before, mem, addr);
     } else {
         lemma_word_initialized(mem, addr);
     }
+}
+
+pub(crate) proof fn lemma_f32_image_effects(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    before: Map<int, int>,
+    mem: Map<int, int>,
+    events: Seq<MemoryEvent>,
+    acc_dtype: Storage,
+)
+    requires
+        f32_binding(s, inp, params, ctx, before),
+        forall|a: int| #[trigger] trace_byte_effect(before, mem, events, a),
+        f32_accesses_allowed(s, inp, ctx, events),
+        f32_store_coverage(s, inp, ctx, events),
+    ensures
+        effects_satisfied(s, inp, &f32_image_observation(s, inp, ctx, mem, events, acc_dtype)),
+        forall|b: u32, p: Shape| #[trigger]
+            f32_cell(s, inp, b, p) ==> spec_bytes_initialized(mem, f32_address(ctx, b, p), 4),
+{
+    let ex = f32_image_observation(s, inp, ctx, mem, events, acc_dtype);
+    assert forall|b: u32, p: Shape|
+        #![trigger f32_cell(s, inp, b, p)]
+        #![trigger (ex.writes)(b, p)]
+        f32_cell(s, inp, b, p) implies {
+        &&& spec_bytes_initialized(mem, f32_address(ctx, b, p), 4)
+        &&& if protected_location(s, b as int, p) {
+            (ex.writes)(b, p) == 0 && (ex.bits)(b, p) == old_bits(inp, b as int, p)
+        } else {
+            (ex.writes)(b, p) == 1
+        }
+    } by {
+        lemma_f32_cell_effect(s, inp, params, ctx, before, mem, events, b, p);
+    }
+    assert forall|b: u32, p: Shape| #![trigger (ex.writes)(b, p)] !f32_cell(s, inp, b, p) implies (
+    ex.writes)(b, p) == 0 by {
+        lemma_f32_write_index(s, inp, ctx, events, b, p);
+        assert(f32_write_indices(s, inp, ctx, events, b, p) =~= Set::<int>::empty());
+    }
+    assert(effects_satisfied(s, inp, &ex));
 }
 
 proof fn lemma_return_state(lines: Seq<FlatPtxLine>, ctx: ThreadContext, state: ThreadState, n: nat)
@@ -789,24 +876,11 @@ pub proof fn lemma_f32_trace_effects(
     // operational collector, so the events in the premises are exactly the
     // ones reconstructed inside the observation, including all loads.
     lemma_return_state(lines, ctx, state, n);
-    let ex = f32_observation(s, inp, lines, ctx, state, n, acc_dtype);
     let mem = spec_trace_state_after(lines, ctx, state, n).mem;
-    assert forall|b: u32, p: Shape| #[trigger] f32_cell(s, inp, b, p) implies {
-        &&& spec_bytes_initialized(mem, f32_address(ctx, b, p), 4)
-        &&& if protected_location(s, b as int, p) {
-            (ex.writes)(b, p) == 0 && (ex.bits)(b, p) == old_bits(inp, b as int, p)
-        } else {
-            (ex.writes)(b, p) == 1
-        }
-    } by {
-        lemma_f32_cell_effect(s, inp, params, lines, ctx, state, n, events, b, p);
+    assert forall|a: int| #[trigger] trace_byte_effect(state.mem, mem, events, a) by {
+        lemma_trace_byte(lines, ctx, state, 0, n, a);
     }
-    assert forall|b: u32, p: Shape| #![trigger (ex.writes)(b, p)] !f32_cell(s, inp, b, p) implies (
-    ex.writes)(b, p) == 0 by {
-        lemma_f32_write_index(s, inp, ctx, events, b, p);
-        assert(f32_write_indices(s, inp, ctx, events, b, p) =~= Set::<int>::empty());
-    }
-    assert(effects_satisfied(s, inp, &ex));
+    lemma_f32_image_effects(s, inp, params, ctx, state.mem, mem, events, acc_dtype);
 }
 
 pub open spec fn f32_store_at(events: Seq<MemoryEvent>, i: int, addr: int) -> bool {
