@@ -78,7 +78,7 @@ mod tests {
         let r_tile = tile.addr(&mut kb);
         let r_mbar = mbar_slice.addr(&mut kb);
         let mbar_dyn = Mbarrier::from_addr(r_mbar);
-        let mbar_static = Mbarrier::declare(&mut kb, "mb_static");
+        let mbar_static = Mbarrier::declare(&mut kb, "mb_static").expect("static barrier");
 
         let c0 = kb.const_u32(0);
         let c1 = kb.ctaid_x();
@@ -168,7 +168,9 @@ mod tests {
 
         let mut kb = KernelBuilder::new("k_atomics");
         let g_ptr = kb.param_ptr("g");
-        let s_reg = kb.declare_shared("s", SmemAlign::B16, "b32", 4, 4);
+        let s_reg = kb
+            .declare_shared("s", SmemAlign::B16, "b32", 4)
+            .expect("shared words");
         let s_addr = kb.smem_base(&s_reg);
         let f_val = kb.const_f32(1.5);
         let u_val = kb.const_u32(7);
@@ -201,7 +203,9 @@ mod tests {
     fn remaining_builder_primitives_and_smem_region_getters_emit_canonical_ptx() {
         let mut kb = KernelBuilder::new("k_primitives");
         let g_ptr = kb.param_ptr("g");
-        let smem = kb.declare_shared("tile", SmemAlign::B128, "b8", 256, 1);
+        let smem = kb
+            .declare_shared("tile", SmemAlign::B128, "b8", 256)
+            .expect("shared tile");
         assert_eq!(smem.name(), "tile");
         assert_eq!(smem.align(), 128);
         assert_eq!(smem.size_bytes(), 256);
@@ -229,7 +233,8 @@ mod tests {
         let m4t = kb.ldmatrix_x4_trans_b16(s_addr);
 
         let (ptx, static_smem) = kb.finish();
-        assert_eq!(static_smem, 256);
+        assert_eq!(static_smem, smem.size_bytes());
+        assert!(ptx.contains(".shared .align 128 .b8 tile[256];"));
         assert!(ptx.contains(&format!("mov.u32 {cz}, %ctaid.z;")));
         assert!(ptx.contains(&format!("mov.u32 {nx}, %nctaid.x;")));
         assert!(ptx.contains(&format!("mov.u32 {ny}, %nctaid.y;")));

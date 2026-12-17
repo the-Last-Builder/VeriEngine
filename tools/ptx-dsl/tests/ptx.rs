@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
-use verikernel_dsl::{ExternSmemArena, KernelBuilder, Mbarrier, MmaAcc, SmemAlign, SwizzleLayout};
+use verikernel_dsl::{
+    ExternSmemArena, KernelBuilder, Mbarrier, MmaAcc, SmemAlign, SwizzleLayout, SwizzledTile,
+};
 
 fn assert_sequence(kb: KernelBuilder, lines: &[&str]) {
     let (ptx, size) = kb.clone().finish();
@@ -69,13 +71,67 @@ fn nested_control_flow_preserves_label_order_and_signed_zero() {
 }
 
 #[test]
+fn static_shared_types_determine_array_size_and_aligned_footprint() {
+    let mut kb = KernelBuilder::new("layout");
+    for (ty, size, end) in [
+        ("b8", 3, 3),
+        ("b16", 6, 22),
+        ("b32", 12, 44),
+        ("u32", 12, 60),
+        ("f32", 12, 76),
+        ("b64", 24, 104),
+    ] {
+        let region = kb
+            .declare_shared(format!("s_{ty}"), SmemAlign::B16, ty, 3)
+            .expect("array");
+        assert_eq!(region.size_bytes(), size);
+        assert_eq!(kb.static_smem_bytes(), end);
+    }
+    SwizzledTile::declare(&mut kb, "tile", 2, SwizzleLayout::Xor128B).expect("swizzled tile");
+    let (ptx, bytes) = kb.finish();
+    assert_eq!(bytes, 128 + 256);
+    for ty in ["b8", "b16", "b32", "u32", "f32", "b64"] {
+        assert!(ptx.contains(&format!(".shared .align 16 .{ty} s_{ty}[3];")));
+    }
+    assert!(ptx.contains(".shared .align 128 .b8 tile[256];"));
+}
+
+#[test]
+fn invalid_static_shared_declarations_leave_no_symbols_or_padding() {
+    let mut kb = KernelBuilder::new("invalid");
+    let before = kb.clone().finish();
+    for (ty, count) in [("unknown", 1), ("b8", 0), ("b64", u32::MAX / 8 + 1)] {
+        assert!(kb.declare_shared("bad", SmemAlign::B16, ty, count).is_err());
+    }
+    for rows in [0, u32::MAX / 128 + 1] {
+        assert!(SwizzledTile::declare(&mut kb, "bad_tile", rows, SwizzleLayout::Xor128B).is_err());
+    }
+    assert_eq!(kb.clone().finish(), before);
+
+    kb.declare_shared("first", SmemAlign::B4, "b8", 1)
+        .expect("first byte");
+    let first = kb.clone().finish();
+    assert!(
+        kb.declare_shared("padded", SmemAlign::B4, "b8", u32::MAX - 3)
+            .is_err()
+    );
+    assert_eq!(kb.clone().finish(), first);
+    kb.declare_shared("last", SmemAlign::B4, "b8", u32::MAX - 4)
+        .expect("exact fit");
+    assert_eq!(kb.static_smem_bytes(), u32::MAX);
+    let full = kb.clone().finish();
+    assert!(Mbarrier::declare(&mut kb, "overflow").is_err());
+    assert_eq!(kb.finish(), full);
+}
+
+#[test]
 fn tensor_map_positions_and_barrier_operands() {
     let mut kb = KernelBuilder::new("transfer");
     kb.param_ptr("ptr");
     let src = kb.param_tensor_map("src");
     let x = kb.param_u32("x");
     let dst = kb.param_tensor_map("dst");
-    let ready = Mbarrier::declare(&mut kb, "ready");
+    let ready = Mbarrier::declare(&mut kb, "ready").expect("static barrier");
     let mut arena = ExternSmemArena::declare(&mut kb, "arena");
     let barrier = arena.alloc(8, SmemAlign::B16);
     let tile = arena.alloc(128, SmemAlign::B256);
@@ -131,7 +187,9 @@ fn tensor_map_positions_and_barrier_operands() {
 #[test]
 fn matrix_fragments_and_shuffle_keep_exact_operands() {
     let mut kb = KernelBuilder::new("fragments");
-    let tile = kb.declare_shared("tile", SmemAlign::B128, "b8", 1, 2048);
+    let tile = kb
+        .declare_shared("tile", SmemAlign::B128, "b8", 2048)
+        .expect("shared tile");
     let addr = kb.smem_base(&tile);
     let iv = kb.const_u32(0);
     let end = kb.param_u32("end");

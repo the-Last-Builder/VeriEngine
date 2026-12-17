@@ -32,8 +32,10 @@ impl KernelBuilder {
     /// and materializes its generic 64-bit pointer into a `%rd` register via `cvta.param.u64`
     /// for `cp.async.bulk.tensor`.
     pub fn param_tensor_map(&mut self, name: impl Into<String>) -> TensorMapHandle;
-    /// Declares a static `.shared` array of `count` elements (`elem_bytes` each) with power-of-2 alignment.
-    pub fn declare_shared(&mut self, name: impl Into<String>, align: SmemAlign, elem_type: impl Into<String>, elem_bytes: u32, count: u32) -> SmemRegion;
+    /// Declares a static `.shared` array of `count` elements of PTX type `b8`, `b16`, `b32`,
+    /// `b64`, `u32` or `f32`. Unsupported types, zero counts and layouts exceeding `u32`
+    /// bytes return an error without changing the builder.
+    pub fn declare_shared(&mut self, name: impl Into<String>, align: SmemAlign, elem_type: impl Into<String>, count: u32) -> Result<SmemRegion, &'static str>;
     /// Returns the cumulative aligned byte footprint of all statically declared `.shared` regions.
     pub fn static_smem_bytes(&self) -> u32;
     /// Reads thread X coordinate (`mov.u32 %r, %tid.x`).
@@ -500,8 +502,8 @@ impl TensorMapHandle {
 // traits: Clone, Debug, Send, Sync
 pub struct Mbarrier { /* opaque */ }
 impl Mbarrier {
-    /// Declares a static `.shared .align 16 .b64 <name>[1];` barrier.
-    pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>) -> Self;
+    /// Declares a static `.shared .align 16 .b64 <name>[1];` barrier unless the layout overflows.
+    pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>) -> Result<Self, &'static str>;
     /// Wraps a CTA shared-memory address register (e.g., from `SmemSlice::addr`) as an `Mbarrier`.
     pub fn from_addr(addr: Reg32) -> Self;
     /// Initializes the barrier with `expected_arrivals` without issuing a cluster release fence
@@ -527,13 +529,12 @@ impl Mbarrier {
     pub fn wait_parity_reg(&self, kb: &mut KernelBuilder, parity: Reg32);
 }
 
-/// Shared-memory tile carrying compile-time verified alignment (`align == layout.row_bytes()`)
-/// and byte extent (`rows * layout.row_bytes()`).
+/// Shared-memory tile aligned to its row pitch with byte extent `rows * layout.row_bytes()`.
 // traits: Clone, Debug, Send, Sync
 pub struct SwizzledTile { /* opaque */ }
 impl SwizzledTile {
-    /// Declares a swizzled shared-memory tile with alignment guaranteed >= swizzle period.
-    pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>, rows: u32, layout: SwizzleLayout) -> Self;
+    /// Declares a swizzled tile, rejecting zero rows or an overflowing static shared layout.
+    pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>, rows: u32, layout: SwizzleLayout) -> Result<Self, &'static str>;
     /// Emits canonical swizzled address `(base + row * row_bytes) ^ ((row & mask) << 4)`.
     /// Sound because `region.align == layout.row_bytes()` guarantees the low swizzle bits of `base` are zero.
     pub fn swizzled_addr(&self, kb: &mut KernelBuilder, row: Reg32) -> Reg32;

@@ -63,8 +63,7 @@ impl SwizzleLayout {
     }
 }
 
-/// Shared-memory tile carrying compile-time verified alignment (`align == layout.row_bytes()`)
-/// and byte extent (`rows * layout.row_bytes()`).
+/// Shared-memory tile aligned to its row pitch with byte extent `rows * layout.row_bytes()`.
 #[derive(Clone, Debug)]
 pub struct SwizzledTile {
     region: SmemRegion,
@@ -72,16 +71,18 @@ pub struct SwizzledTile {
 }
 
 impl SwizzledTile {
-    /// Declares a swizzled shared-memory tile with alignment guaranteed >= swizzle period.
+    /// Declares a swizzled tile, rejecting zero rows or an overflowing static shared layout.
     pub fn declare(
         kb: &mut KernelBuilder,
         name: impl Into<String>,
         rows: u32,
         layout: SwizzleLayout,
-    ) -> Self {
-        let total_bytes = rows.saturating_mul(layout.row_bytes());
-        let region = kb.declare_shared(name, layout.align(), "b8", 1, total_bytes);
-        Self { region, layout }
+    ) -> Result<Self, &'static str> {
+        let total_bytes = rows
+            .checked_mul(layout.row_bytes())
+            .ok_or("swizzled tile size exceeds u32 bytes")?;
+        let region = kb.declare_shared(name, layout.align(), "b8", total_bytes)?;
+        Ok(Self { region, layout })
     }
 
     /// Emits canonical swizzled address `(base + row * row_bytes) ^ ((row & mask) << 4)`.
@@ -123,12 +124,12 @@ pub struct Mbarrier {
 }
 
 impl Mbarrier {
-    /// Declares a static `.shared .align 16 .b64 <name>[1];` barrier.
-    pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>) -> Self {
-        let region = kb.declare_shared(name, SmemAlign::B16, "b64", 8, 1);
-        Self {
+    /// Declares a static `.shared .align 16 .b64 <name>[1];` barrier unless the layout overflows.
+    pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>) -> Result<Self, &'static str> {
+        let region = kb.declare_shared(name, SmemAlign::B16, "b64", 1)?;
+        Ok(Self {
             backing: MbarrierBacking::Static(region),
-        }
+        })
     }
 
     /// Wraps a CTA shared-memory address register (e.g., from `SmemSlice::addr`) as an `Mbarrier`.

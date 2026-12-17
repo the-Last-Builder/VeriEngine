@@ -408,29 +408,46 @@ impl KernelBuilder {
         }
     }
 
-    /// Declares a static `.shared` array of `count` elements (`elem_bytes` each) with power-of-2 alignment.
+    /// Declares a static `.shared` array of `count` elements of PTX type `b8`, `b16`, `b32`,
+    /// `b64`, `u32` or `f32`. Unsupported types, zero counts and layouts exceeding `u32`
+    /// bytes return an error without changing the builder.
     pub fn declare_shared(
         &mut self,
         name: impl Into<String>,
         align: SmemAlign,
         elem_type: impl Into<String>,
-        elem_bytes: u32,
         count: u32,
-    ) -> SmemRegion {
-        let a = align.bytes();
-        let size_bytes = count.saturating_mul(elem_bytes);
-        let aligned = (self.static_smem_bytes.saturating_add(a - 1)) & !(a - 1);
-        self.static_smem_bytes = aligned.saturating_add(size_bytes);
+    ) -> Result<SmemRegion, &'static str> {
+        let elem_type = elem_type.into();
+        let width = match elem_type.as_str() {
+            "b8" => 1,
+            "b16" => 2,
+            "b32" | "u32" | "f32" => 4,
+            "b64" => 8,
+            _ => return Err("unsupported static shared element type"),
+        };
+        if count == 0 {
+            return Err("static shared element count must be nonzero");
+        }
+        let size_bytes = count
+            .checked_mul(width)
+            .ok_or("static shared array size exceeds u32 bytes")?;
+        let end = self
+            .static_smem_bytes
+            .checked_next_multiple_of(align.bytes())
+            .and_then(|start| start.checked_add(size_bytes))
+            .ok_or("aligned static shared footprint exceeds u32 bytes")?;
         let reg = SmemRegion {
             name: name.into(),
             align,
-            elem_type: elem_type.into(),
+            elem_type,
             count,
             size_bytes,
             is_extern: false,
         };
         self.shared.push(reg.clone());
-        reg
+        self.static_smem_bytes = end;
+        Ok(reg)
     }
 
     /// Returns the cumulative aligned byte footprint of all statically declared `.shared` regions.
