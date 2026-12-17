@@ -191,7 +191,7 @@ verus! {
     }
 }
 RS
-for file in certified/src/{effects_tests,opspec_proof_tests,effects_tests/copy/math}.rs; do
+for file in certified/src/{effects_tests,opspec_proof_tests,effects_tests/copy/math,effects_tests/fma,effects_tests/fma/math}.rs; do
   cp "$file" "$tmp/original"
   cat >>"$file" <<'RS'
 verus! {
@@ -216,10 +216,13 @@ rm certified/src/opspec_proof_tests/nested/.hidden.rs
 mv certified/src/opspec_proof_tests.rs "$tmp/original"
 reject 'missing private proof suite file'
 mv "$tmp/original" certified/src/opspec_proof_tests.rs
-cp certified/src/effects_tests/copy.rs "$tmp/original"
-sed -i '/^mod math;$/d' certified/src/effects_tests/copy.rs
-reject 'unexpected or missing private proof suite module declaration'
-mv "$tmp/original" certified/src/effects_tests/copy.rs
+for file in certified/src/{effects_tests,effects_tests/copy,effects_tests/fma}.rs; do
+  cp "$file" "$tmp/original"
+  # Keep a nonempty source for AST coverage even when this is the only declaration.
+  sed -i -E 's#^mod (fma|math);$#// Missing link.#' "$file"
+  reject 'unexpected or missing private proof suite module declaration'
+  mv "$tmp/original" "$file"
+done
 cp certified/src/opspec_proof_tests.rs "$tmp/original"
 echo 'mod extra;' >>certified/src/opspec_proof_tests.rs
 reject 'unexpected or missing private proof suite module declaration'
