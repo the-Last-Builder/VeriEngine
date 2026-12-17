@@ -43,6 +43,7 @@ pub mod machine;
 pub mod operational;
 pub mod satisfaction;
 pub mod theorems;
+pub mod visibility;
 pub mod warp;
 
 pub use encoding::*;
