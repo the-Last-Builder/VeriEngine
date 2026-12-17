@@ -277,60 +277,44 @@ pub open spec fn eval_unary(op: UnaryOp, v: Value) -> Value {
         } else {
             Value::Invalid
         },
-        (UnaryOp::Floor, Value::Real(n)) => if n.valid {
-            Value::Int(floor(n.x))
-        } else {
-            Value::Invalid
+        (_, Value::Real(n)) if !n.valid => Value::Invalid,
+        (UnaryOp::Floor, Value::Real(n)) => Value::Int(floor(n.x)),
+        (UnaryOp::Sqrt, Value::Real(n)) => match (sqrt(n.x), sqrt(n.mag)) {
+            (Some(x), Some(mag)) => Value::Real(Number { x, mag, valid: true }),
+            _ => Value::Invalid,
         },
-        (UnaryOp::Sqrt, Value::Real(n)) => if n.valid && n.x >= 0real {
-            Value::Real(Number { x: sqrt(n.x), mag: sqrt(n.mag), valid: true })
-        } else {
-            Value::Invalid
-        },
-        (UnaryOp::Exp, Value::Real(n)) => if n.valid {
-            Value::Real(exact(exp(n.x)))
-        } else {
-            Value::Invalid
-        },
-        (UnaryOp::Tanh, Value::Real(n)) => if n.valid {
-            Value::Real(exact(tanh(n.x)))
-        } else {
-            Value::Invalid
-        },
-        (UnaryOp::Silu, Value::Real(n)) => if n.valid {
-            Value::Real(exact(n.x / (1real + exp(-n.x))))
-        } else {
-            Value::Invalid
-        },
-        (UnaryOp::Sigmoid, Value::Real(n)) => if n.valid {
-            Value::Real(exact(1real / (1real + exp(-n.x))))
-        } else {
-            Value::Invalid
-        },
-        (UnaryOp::Gelu, Value::Real(n)) => if n.valid {
-            Value::Real(exact(gelu(n.x)))
-        } else {
-            Value::Invalid
-        },
-        (UnaryOp::Sin, Value::Real(n)) => if n.valid {
-            Value::Real(exact(trig(n.x, 1)))
-        } else {
-            Value::Invalid
-        },
-        (UnaryOp::Cos, Value::Real(n)) => if n.valid {
-            Value::Real(exact(trig(n.x, 0)))
-        } else {
-            Value::Invalid
-        },
-        (UnaryOp::Log, Value::Real(n)) => if n.valid && n.x > 0real {
-            Value::Real(exact(log(n.x)))
-        } else {
-            Value::Invalid
-        },
-        (UnaryOp::Rsqrt, Value::Real(n)) => if n.valid && n.x > 0real {
-            Value::Real(exact(1real / sqrt(n.x)))
-        } else {
-            Value::Invalid
+        (_, Value::Real(n)) => {
+            let result = match op {
+                UnaryOp::Exp => exp(n.x),
+                UnaryOp::Tanh => match exp(2real * n.x) {
+                    Some(e) if e + 1real != 0real => Some(1real - 2real / (e + 1real)),
+                    _ => None,
+                },
+                UnaryOp::Silu | UnaryOp::Sigmoid => match exp(-n.x) {
+                    Some(e) if 1real + e != 0real => {
+                        let numerator = if op is Silu {
+                            n.x
+                        } else {
+                            1real
+                        };
+                        Some(numerator / (1real + e))
+                    },
+                    _ => None,
+                },
+                UnaryOp::Gelu => gelu(n.x),
+                UnaryOp::Sin => trig(n.x, 1),
+                UnaryOp::Cos => trig(n.x, 0),
+                UnaryOp::Log => log(n.x),
+                UnaryOp::Rsqrt => match sqrt(n.x) {
+                    Some(r) if n.x > 0real && r != 0real => Some(1real / r),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match result {
+                Some(x) => Value::Real(exact(x)),
+                None => Value::Invalid,
+            }
         },
         _ => Value::Invalid,
     }
@@ -679,6 +663,88 @@ pub open spec fn eval_expr(
             }
         },
     }
+}
+
+/// A defined exponential output denotes a Taylor limit at every legal input and coordinate.
+proof fn exponential_output_is_limit(s: &OpSpec, inp: &InputState, oi: int, p: Shape, arg: Expr)
+    requires
+        semantics::formula_defined(s),
+        semantics::input_valid(s, inp),
+        0 <= oi < s.math.outputs@.len(),
+        s.math.outputs@[oi].body == (Expr::Unary { unary_op: UnaryOp::Exp, arg: Box::new(arg) }),
+        inside(semantics::buffer_shape(s, inp, s.math.outputs@[oi].target as int), p),
+    ensures
+        match (
+            eval_expr(s, inp, p, Seq::empty(), &arg),
+            eval_expr(s, inp, p, Seq::empty(), &s.math.outputs@[oi].body),
+        ) {
+            (Value::Real(a), Value::Real(y)) => a.valid && y == exact(y.x) && limit(
+                |n: nat| pow(a.x, n) / factorial(n),
+                y.x,
+            ),
+            _ => false,
+        },
+{
+    assert(semantics::outputs_defined(s, inp));
+    let o = s.math.outputs@[oi];
+    let v = eval_expr(s, inp, p, Seq::empty(), &o.body);
+    assert(reference_value_defined(s.domain.buffers@[o.target as int].dtype, v));
+    let input = eval_expr(s, inp, p, Seq::empty(), &arg);
+    assert(v == eval_unary(UnaryOp::Exp, input));
+    if let (Value::Real(a), Value::Real(y)) = (input, v) {
+        series_is_limit(|n: nat| pow(a.x, n) / factorial(n), y.x);
+    }
+}
+
+proof fn analytic_closed_forms(s: &OpSpec, inp: &InputState) {
+    series_at_zero();
+    sqrt_is_principal_root(1real, 1real);
+    let z = Value::Real(exact(0real));
+    assert(eval_unary(UnaryOp::Tanh, z) == z);
+    assert(eval_unary(UnaryOp::Silu, z) == z);
+    assert(eval_unary(UnaryOp::Sigmoid, z) == Value::Real(exact(0.5real)));
+    assert(eval_unary(UnaryOp::Sin, z) == z);
+    assert(eval_unary(UnaryOp::Cos, z) == Value::Real(exact(1real)));
+    sqrt_is_principal_root(0real, 0real);
+    sqrt_is_principal_root(4real, 2real);
+    let two = Value::Real(exact(2real));
+    let cancelled = eval_binary(BinaryOp::Sub, two, two);
+    assert(eval_unary(UnaryOp::Sqrt, cancelled) == Value::Real(
+        Number { x: 0real, mag: 2real, valid: true },
+    ));
+    let zero = Expr::Unary {
+        unary_op: UnaryOp::ToReal,
+        arg: Box::new(Expr::IntLit { int_val: 0 }),
+    };
+    let e = Expr::Unary { unary_op: UnaryOp::Exp, arg: Box::new(zero) };
+    let composed = Expr::Unary { unary_op: UnaryOp::Rsqrt, arg: Box::new(e) };
+    assert(eval_expr(s, inp, seq![], seq![], &Expr::IntLit { int_val: 0 }) == Value::Int(0));
+    assert(eval_expr(s, inp, seq![], seq![], &zero) == z);
+    assert(eval_expr(s, inp, seq![], seq![], &e) == Value::Real(exact(1real)));
+    assert(eval_expr(s, inp, seq![], seq![], &composed) == Value::Real(exact(1real)));
+}
+
+proof fn singular_operations_are_invalid(s: &OpSpec, inp: &InputState) {
+    let z = Value::Real(exact(0real));
+    assert(eval_unary(UnaryOp::Sqrt, Value::Real(exact(-1real))) == Value::Invalid);
+    assert(eval_unary(UnaryOp::Rsqrt, z) == Value::Invalid);
+    assert(eval_unary(UnaryOp::Log, z) == Value::Invalid);
+    assert(eval_binary(BinaryOp::Div, z, z) == Value::Invalid);
+    assert(eval_binary(BinaryOp::FloorDiv, Value::Int(1), Value::Int(0)) == Value::Invalid);
+    assert(eval_binary(BinaryOp::Mod, Value::Int(1), Value::Int(0)) == Value::Invalid);
+    let bad = Expr::Unary { unary_op: UnaryOp::Log, arg: Box::new(Expr::Local { depth: 0 }) };
+    let composed = Expr::Unary { unary_op: UnaryOp::Exp, arg: Box::new(bad) };
+    assert(eval_expr(s, inp, seq![], seq![z], &Expr::Local { depth: 0 }) == z);
+    assert(eval_expr(s, inp, seq![], seq![z], &bad) == Value::Invalid);
+    assert(eval_expr(s, inp, seq![], seq![z], &composed) == Value::Invalid);
+    let cond = Expr::BoolLit { bool_val: false };
+    let guarded = Expr::If {
+        cond: Box::new(cond),
+        then_expr: Box::new(composed),
+        else_expr: Box::new(Expr::Local { depth: 0 }),
+    };
+    assert(eval_expr(s, inp, seq![], seq![z], &cond) == Value::Bool(false));
+    assert(eval_expr(s, inp, seq![], seq![z], &guarded) == z);
 }
 
 } // verus!

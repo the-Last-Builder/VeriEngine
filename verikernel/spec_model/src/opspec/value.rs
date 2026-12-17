@@ -545,6 +545,29 @@ pub open spec fn factorial(n: nat) -> real
     }
 }
 
+/// The Taylor and Leibniz coefficients never divide by zero, including at index zero.
+pub proof fn series_denominators_positive(n: nat)
+    ensures
+        factorial(n) > 0real,
+        (2 * n + 1) as real > 0real,
+        factorial(n) * (2 * n + 1) as real > 0real,
+    decreases n,
+{
+    if n > 0 {
+        series_denominators_positive((n - 1) as nat);
+        assert(n as real * factorial((n - 1) as nat) > 0real) by (nonlinear_arith)
+            requires
+                n as real > 0real,
+                factorial((n - 1) as nat) > 0real,
+        ;
+    }
+    assert(factorial(n) * (2 * n + 1) as real > 0real) by (nonlinear_arith)
+        requires
+            factorial(n) > 0real,
+            (2 * n + 1) as real > 0real,
+    ;
+}
+
 pub open spec fn partial(f: spec_fn(nat) -> real, n: nat) -> real
     decreases n,
 {
@@ -555,49 +578,209 @@ pub open spec fn partial(f: spec_fn(nat) -> real, n: nat) -> real
     }
 }
 
-pub open spec fn within(f: spec_fn(nat) -> real, s: real, k: nat, n: nat) -> bool {
-    forall|m: nat| m >= n ==> abs(#[trigger] partial(f, m) - s) < two(-(k as int))
+pub open spec fn within(f: spec_fn(nat) -> real, s: real, eps: real, n: nat) -> bool {
+    forall|m: nat| m >= n ==> abs(#[trigger] partial(f, m) - s) < eps
 }
 
-pub open spec fn converges(f: spec_fn(nat) -> real, s: real, k: nat) -> bool {
-    exists|n: nat| #[trigger] within(f, s, k, n)
+pub open spec fn converges(f: spec_fn(nat) -> real, s: real, eps: real) -> bool {
+    exists|n: nat| #[trigger] within(f, s, eps, n)
 }
 
 pub open spec fn limit(f: spec_fn(nat) -> real, s: real) -> bool {
-    forall|k: nat| #[trigger] converges(f, s, k)
+    forall|eps: real| eps > 0real ==> #[trigger] converges(f, s, eps)
 }
 
-pub open spec fn series(f: spec_fn(nat) -> real) -> real {
-    choose|s: real| limit(f, s)
+/// Existence is an obligation of the formula, not an assumption on its inputs.
+pub open spec fn series(f: spec_fn(nat) -> real) -> Option<real> {
+    if exists|s: real| limit(f, s) {
+        Some(choose|s: real| limit(f, s))
+    } else {
+        None
+    }
 }
 
-pub open spec fn exp(x: real) -> real {
+/// Two distinct limits would give disjoint open intervals containing a common partial sum.
+pub proof fn series_is_limit(f: spec_fn(nat) -> real, s: real)
+    ensures
+        (series(f) == Some(s)) == limit(f, s),
+{
+    if exists|t: real| limit(f, t) {
+        let t = choose|t: real| limit(f, t);
+        if limit(f, s) && s != t {
+            let eps = abs(s - t) / 2real;
+            assert(converges(f, s, eps));
+            assert(converges(f, t, eps));
+            let i = choose|i: nat| within(f, s, eps, i);
+            let j = choose|j: nat| within(f, t, eps, j);
+            assert(abs(partial(f, i + j) - s) < eps);
+            assert(abs(partial(f, i + j) - t) < eps);
+            assert(false);
+        }
+    }
+}
+
+pub open spec fn exp(x: real) -> Option<real> {
     series(|n: nat| pow(x, n) / factorial(n))
 }
 
-pub open spec fn log(x: real) -> real {
-    choose|y: real| exp(y) == x
+/// Invert only the graph of the defined exponential. Uniqueness of this preimage is
+/// required separately from uniqueness of each series limit.
+pub open spec fn log(x: real) -> Option<real> {
+    if x > 0real && (exists|y: real| exp(y) == Some(x)) {
+        let y = choose|y: real| exp(y) == Some(x);
+        if forall|z: real| exp(z) == Some(x) ==> z == y {
+            Some(y)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
-pub open spec fn sqrt(x: real) -> real {
-    choose|y: real| y >= 0real && pow(y, 2) == x
+pub proof fn log_is_unique_inverse(x: real, y: real)
+    ensures
+        (log(x) == Some(y)) == (x > 0real && exp(y) == Some(x) && forall|z: real|
+            exp(z) == Some(x) ==> z == y),
+{
+    if x > 0real && (exists|z: real| exp(z) == Some(x)) {
+        let z = choose|z: real| exp(z) == Some(x);
+        assert(exp(z) == Some(x));
+    }
 }
 
-pub open spec fn tanh(x: real) -> real {
-    1real - 2real / (exp(2real * x) + 1real)
+pub open spec fn principal_root(x: real, y: real) -> bool {
+    y >= 0real && y * y == x
 }
 
-pub open spec fn trig(x: real, odd: nat) -> real {
+pub open spec fn sqrt(x: real) -> Option<real> {
+    if x >= 0real && (exists|y: real| principal_root(x, y)) {
+        Some(choose|y: real| principal_root(x, y))
+    } else {
+        None
+    }
+}
+
+pub proof fn sqrt_is_principal_root(x: real, y: real)
+    ensures
+        (sqrt(x) == Some(y)) == (y >= 0real && y * y == x),
+{
+    assert(y * y >= 0real) by (nonlinear_arith);
+    assert(principal_root(x, y) == (y >= 0real && y * y == x));
+    if exists|z: real| principal_root(x, z) {
+        let z = choose|z: real| principal_root(x, z);
+        if principal_root(x, y) {
+            assert(z == y) by (nonlinear_arith)
+                requires
+                    z >= 0real,
+                    y >= 0real,
+                    z * z == y * y,
+            ;
+        }
+    }
+}
+
+pub open spec fn trig(x: real, odd: nat) -> Option<real> {
     series(|n: nat| pow(-1real, n) * pow(x, 2 * n + odd) / factorial(2 * n + odd))
 }
 
-pub open spec fn gelu(x: real) -> real {
-    let pi = 4real * series(|n: nat| pow(-1real, n) / (2 * n + 1) as real);
-    let z = x / sqrt(2real);
-    let erf = 2real / sqrt(pi) * series(
-        |n: nat| pow(-1real, n) * pow(z, 2 * n + 1) / (factorial(n) * (2 * n + 1) as real),
-    );
-    x * (1real + erf) / 2real
+pub open spec fn gelu(x: real) -> Option<real> {
+    let quarter_pi = series(|n: nat| pow(-1real, n) / (2 * n + 1) as real);
+    match (quarter_pi, sqrt(2real)) {
+        (Some(p), Some(r)) if r != 0real => {
+            let z = x / r;
+            let sum = series(
+                |n: nat| pow(-1real, n) * pow(z, 2 * n + 1) / (factorial(n) * (2 * n + 1) as real),
+            );
+            match (sqrt(4real * p), sum) {
+                (Some(d), Some(s)) if d != 0real => Some(x * (1real + 2real / d * s) / 2real),
+                _ => None,
+            }
+        },
+        _ => None,
+    }
+}
+
+proof fn constant_partial_sum(f: spec_fn(nat) -> real, n: nat)
+    requires
+        n > 0,
+        forall|i: nat| i > 0 ==> #[trigger] f(i) == 0real,
+    ensures
+        partial(f, n) == f(0),
+    decreases n,
+{
+    if n > 1 {
+        constant_partial_sum(f, (n - 1) as nat);
+    } else {
+        assert(partial(f, 0) == 0real);
+    }
+}
+
+proof fn series_with_zero_tail(f: spec_fn(nat) -> real)
+    requires
+        forall|i: nat| i > 0 ==> #[trigger] f(i) == 0real,
+    ensures
+        series(f) == Some(f(0)),
+{
+    assert forall|eps: real| eps > 0real implies #[trigger] converges(f, f(0), eps) by {
+        assert forall|n: nat| n >= 1 implies abs(#[trigger] partial(f, n) - f(0)) < eps by {
+            constant_partial_sum(f, n);
+        }
+        assert(within(f, f(0), eps, 1));
+    }
+    series_is_limit(f, f(0));
+}
+
+pub proof fn series_at_zero()
+    ensures
+        exp(0real) == Some(1real),
+        trig(0real, 0) == Some(1real),
+        trig(0real, 1) == Some(0real),
+{
+    let e = |n: nat| pow(0real, n) / factorial(n);
+    assert forall|n: nat| n > 0 implies #[trigger] e(n) == 0real by {
+        series_denominators_positive(n);
+        assert(pow(0real, n) == 0real);
+    }
+    series_with_zero_tail(e);
+    assert forall|odd: nat| odd <= 1 implies #[trigger] trig(0real, odd) == Some(
+        if odd == 0 {
+            1real
+        } else {
+            0real
+        },
+    ) by {
+        let f = |n: nat| pow(-1real, n) * pow(0real, 2 * n + odd) / factorial(2 * n + odd);
+        assert forall|n: nat| n > 0 || odd > 0 implies #[trigger] f(n) == 0real by {
+            series_denominators_positive(2 * n + odd);
+            assert(pow(0real, 2 * n + odd) == 0real);
+            assert(pow(-1real, n) * pow(0real, 2 * n + odd) == 0real) by (nonlinear_arith)
+                requires
+                    pow(0real, 2 * n + odd) == 0real,
+            ;
+        }
+        series_with_zero_tail(f);
+        if odd == 0 {
+            assert(f(0) == 1real);
+        } else {
+            assert(f(0) == 0real);
+        }
+    }
+}
+
+proof fn divergent_series_has_no_value()
+    ensures
+        series(|n: nat| 1real) == None::<real>,
+{
+    let f = |n: nat| 1real;
+    if exists|s: real| limit(f, s) {
+        let s = choose|s: real| limit(f, s);
+        assert(converges(f, s, 0.5real));
+        let n = choose|n: nat| within(f, s, 0.5real, n);
+        assert(abs(partial(f, n) - s) < 0.5real);
+        assert(abs(partial(f, n + 1) - s) < 0.5real);
+        assert(partial(f, n + 1) == partial(f, n) + 1real);
+    }
 }
 
 } // verus!
