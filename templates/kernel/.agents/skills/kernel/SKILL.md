@@ -38,7 +38,7 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
 
 Read the [architecture](../../../../../verikernel/docs/architecture.md), [authoring API](../../../../../tools/ptx-dsl/PUBLIC_API.rs), and [development guide](../../../../../verikernel/docs/development.md). Keep the Rust math source and manifest independent of the implementation, and bind the exact entry, ABI, target, block, grid and pointer order in the launch JSON.
 
-Prefer the [Rust DSL](../../../../../tools/ptx-dsl/README.md) and `KernelBuilder::finish_with_hints()` for new kernels. It emits PTX and automatically preserves optional address, guard and loop candidates. Both are untrusted. Do not write proofs or hints by hand or pass the optional JSON to `inspect`.
+Prefer the [Rust DSL](../../../../../tools/ptx-dsl/README.md) and `KernelBuilder::finish_with_hints()` for new kernels. It emits PTX and automatically preserves optional address, guard and loop candidates. Both are untrusted. Do not write proofs or hints by hand or pass the optional JSON to `inspect`. VeriKernel's local indexed F32 search accepts typed candidates, not JSON. Even an exact canonical byte match and a recognized access do not prove bounds, coverage or kernel correctness.
 
 The current public VeriKernel command only inspects inputs. From the shared repository root, with the kernel inputs mounted in the container:
 

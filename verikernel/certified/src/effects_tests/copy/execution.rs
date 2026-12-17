@@ -1,5 +1,7 @@
 //! Direct and indexed one-word F32 copies, through the implicit return.
 //! The proof starts with uninitialized register banks and the caller's actual byte map.
+use crate::access::{self, AccessMatch, AccessQuery, AccessSite};
+use crate::emit::*;
 use verikernel_hardware_numerics::spec_hw_profile;
 use verikernel_ptx_semantics::address::*;
 use verikernel_ptx_semantics::effects::*;
@@ -102,6 +104,14 @@ const ADD_DST: KernelInst = KernelInst::AddU64 {
 
 const INDEXED_STORE: KernelInst = KernelInst::StGlobalF32 { addr_rd: DST_ADDR, val_f: DATA };
 
+const READ: AccessQuery = AccessQuery { base: SRC, index: INDEX, stride: 4, store: false };
+
+const WRITE: AccessQuery = AccessQuery { base: DST, index: INDEX, stride: 4, store: true };
+
+const READ_SITE: AccessSite = AccessSite { start: 3, tmp: SRC_OFFSET, dst: SRC_ADDR, word: DATA };
+
+const WRITE_SITE: AccessSite = AccessSite { start: 6, tmp: DST_OFFSET, dst: DST_ADDR, word: DATA };
+
 /// Only the immediate changes between the copy and its out-of-bounds control.
 pub(super) closed spec fn indexed_copy_program(p: &KernelProgram, index: u32) -> bool {
     &&& p.reg_p_count == 0 && p.reg_h_count == 0 && p.reg_r_count == 1
@@ -152,6 +162,8 @@ proof fn lemma_indexed_copy_lowering(p: &KernelProgram, index: u32)
     requires
         indexed_copy_program(p, index),
     ensures
+        access::access_at(p, READ, READ_SITE),
+        access::access_at(p, WRITE, WRITE_SITE),
         kernel_lines(p) =~= seq![
             FlatPtxLine::Inst { inst: LOAD_SRC },
             FlatPtxLine::Inst { inst: LOAD_DST },
@@ -166,6 +178,44 @@ proof fn lemma_indexed_copy_lowering(p: &KernelProgram, index: u32)
         ],
 {
     reveal_with_fuel(spec_lower_body, 10);
+}
+
+/// The same two sites are found for every index immediate and candidate batch.
+pub(super) fn indexed_copy_accesses(
+    l: &CoreLaunch,
+    p: &KernelProgram,
+    index: u32,
+    hints: &[[u32; 6]],
+) -> (res: Result<(), EmitError>)
+    requires
+        super::indexed_copy_launch(l),
+        indexed_copy_program(p, index),
+    ensures
+        res == Ok(()),
+{
+    proof {
+        reveal_with_fuel(spec_label_need, 10);
+        reveal_with_fuel(spec_body_valid, 10);
+        assert(spec_symbol(l.entry_name@));
+        assert(spec_param_decl(*l, l.params@[0]));
+        assert(spec_param_decl(*l, l.params@[1]));
+        assert(spec_param(*l, 0) && spec_param(*l, 1));
+        assert(spec_program_emittable(*l, *p));
+        lemma_indexed_copy_lowering(p, index);
+        assert forall|q: AccessQuery, w: AccessSite| #[trigger] access::access_at(p, q, w) implies {
+            &&& q == READ ==> w == READ_SITE
+            &&& q == WRITE ==> w == WRITE_SITE
+        } by {
+            let k = w.start;
+            assert(k == 0 || k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 7);
+        }
+    }
+    let bytes = encode_ptx(l, p)?;
+    let read = access::find_access(l, p, &bytes, READ, hints)?;
+    let write = access::find_access(l, p, &bytes, WRITE, hints)?;
+    assert(read == AccessMatch::Found(READ_SITE));
+    assert(write == AccessMatch::Found(WRITE_SITE));
+    Ok(())
 }
 
 proof fn lemma_copy_lowering(p: &KernelProgram)
@@ -392,43 +442,23 @@ proof fn lemma_indexed_copy_steps(
     lemma_step_result_well_formed(lines, ctx, init);
     lemma_step_result_well_formed(lines, ctx, a);
     lemma_step_result_well_formed(lines, ctx, b);
-    lemma_indexed_f32_access(
-        lines,
-        ctx,
-        load,
-        3,
-        SRC,
-        INDEX,
-        SRC_OFFSET,
-        SRC_ADDR,
-        4,
-        DATA,
-        false,
-        x,
-        index as int,
-    );
+    access::lemma_access_at_steps(p, READ, READ_SITE, ctx, load, 3, x, index as int);
     let read = spec_trace_state_after(lines, ctx, load, 2);
+    assert(index * READ.stride == 4 * index) by (nonlinear_arith)
+        requires
+            READ.stride == 4,
+    ;
     lemma_first_uninit_byte_none_iff_initialized(mem, src, 4);
     assert(spec_step_mem_event(lines, ctx, read, 5) == Some(events[0]));
     let store = spec_next_state(lines, ctx, read);
     assert(store.pc == 6 && store.f[0] == Some(word));
     assert(store.rd[1] == Some(y) && store.r[0] == Some(index as int));
-    lemma_indexed_f32_access(
-        lines,
-        ctx,
-        store,
-        6,
-        DST,
-        INDEX,
-        DST_OFFSET,
-        DST_ADDR,
-        4,
-        DATA,
-        true,
-        y,
-        index as int,
-    );
+    lemma_step_result_well_formed(lines, ctx, load);
+    lemma_step_result_well_formed(lines, ctx, spec_next_state(lines, ctx, load));
+    lemma_step_result_well_formed(lines, ctx, read);
+    access::lemma_access_at_steps(p, WRITE, WRITE_SITE, ctx, store, 6, y, index as int);
     let write = spec_trace_state_after(lines, ctx, store, 2);
+    assert(index * WRITE.stride == 4 * index);
     assert(spec_step_mem_event(lines, ctx, write, 8) == Some(events[1]));
     let end = spec_next_state(lines, ctx, write);
     assert(end.pc == 9 && end.mem == spec_store_u32_le(mem, dst, word));

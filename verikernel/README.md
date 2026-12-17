@@ -9,7 +9,7 @@ VeriKernel is a Verus/Z3 specification and proof workspace for NVIDIA Hopper and
 | [spec_model](spec_model/) | Human-audited declarative `OpSpec` data and semantics, exact rational/dyadic numbers, and physical launch declarations (`CoreLaunch`). No executable code. |
 | [hardware_numerics](hardware_numerics/) | Human-audited declarative per-target capability and rounding profiles, finite scalar PTX outcome relations and the conditional finite BF16 dot enclosure. No executable code. |
 | [ptx_semantics](ptx_semantics/) | Human-audited declarative canonical PTX IR, register/architecture legality, single-thread operational semantics, finite F32 memory-effect observation, `kernel_satisfies_spec`, PTX 8.7 byte encoding, structural-correspondence predicate and BF16 warp-fragment semantics. No executable code. |
-| [certified](certified/) | Verus-verified numerical, algebraic, layout and validation components, plus `lower_ptx` and `encode_ptx` for structural lowering and canonical PTX 8.7 encoding. Neither entrypoint has caller preconditions or issues an authorization. |
+| [certified](certified/) | Verus-verified numerical, algebraic, layout and validation components, plus `lower_ptx`, `encode_ptx` and `access::find_access` for structural lowering, canonical PTX 8.7 encoding and local indexed F32 access search. These entrypoints have no caller preconditions and issue no authorization. |
 | [cli](cli/) | Thin, untrusted input parsing and I/O. `verikernel inspect --ptx --math --spec --launch` freezes Rust math and a manifest into an `OpSpec`, binds a launch, parses a straight-line PTX subset and prints `INSPECT ONLY · not verified`. There is no `ptxas`, cubin, attestation or candidate path. |
 
 Optional tools live under `tools/` and have no core dependents:
@@ -19,9 +19,10 @@ Optional tools live under `tools/` and have no core dependents:
 
 ## What is formalized
 
-Two independent formal statements exist, and neither is connected to a verdict or artifact-issuing CLI:
+These results do not issue a verdict or authorize an artifact:
 
 - **Structural encoding.** `verikernel_certified::lower_ptx` and `encode_ptx` succeed exactly when a `KernelProgram` is structurally emittable and produce canonical PTX 8.7 bytes satisfying `spec_ptx_refines_program`: exact structured-to-flat control-flow lowering, unique resolved labels, a final `ret`, and exact byte equality with the encoder specification. This is a statement about encoding, not operator correctness, execution safety or permission to assemble.
+- **Local access search.** [find_access](certified/src/access.rs) compares every supplied byte with the canonical encoding before looking for an adjacent address calculation and F32 load or store. Optional typed candidates can change which occurrence is found, not whether one exists. The function does not parse PTX or DSL JSON. A match alone does not prove safety: both the private singleton indexed copy and its returning out-of-bounds variant have the same two sites.
 - **Narrow kernel satisfaction.** `verikernel_ptx_semantics::satisfaction::kernel_satisfies_spec` is an independent proposition for one thread in one CTA with pointer-only, rank-one F32 buffers. It requires `spec_valid`, launch and program legality, a physical realization for every legal input, and a finite normal return for every binding, initial memory image and scalar choice stream. The supported floating operations are `add.rn.f32`, `sub.rn.f32`, `mul.rn.f32`, `fma.rn.f32` and `max.f32`. Exact algebraic data flow and physical numerical policies are checked separately on the same trace. Shared memory, synchronization, TMA, symbolic dimensions and scalar parameters remain excluded. `inspect` accepts none of these arithmetic instructions.
 
 Numerical profiles are explicit model assumptions, not proofs about `ptxas` or silicon. See the architecture and TCB documents for exact scope and residual trust.

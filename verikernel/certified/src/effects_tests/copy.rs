@@ -212,7 +212,7 @@ fn indexed_copy_launch_example(arch: TargetArch) -> (l: CoreLaunch)
 }
 
 /// The same specification and launches distinguish the two index immediates.
-fn indexed_copy_examples()
+fn indexed_copy_examples(hints: &[[u32; 6]])
     ensures
         exists|s: OpSpec, p: KernelProgram, bad: KernelProgram, h: CoreLaunch, b: CoreLaunch|
             {
@@ -230,6 +230,10 @@ fn indexed_copy_examples()
     let bad = indexed_copy_program_example(1);
     let hopper = indexed_copy_launch_example(TargetArch::Sm90a);
     let blackwell = indexed_copy_launch_example(TargetArch::Sm120a);
+    let _ = indexed_copy_accesses(&hopper, &p, 0, hints);
+    let _ = indexed_copy_accesses(&blackwell, &p, 0, hints);
+    let _ = indexed_copy_accesses(&hopper, &bad, 1, hints);
+    let _ = indexed_copy_accesses(&blackwell, &bad, 1, hints);
     proof {
         lemma_indexed_copy_satisfies_spec(&s, &p, &hopper);
         lemma_indexed_copy_satisfies_spec(&s, &p, &blackwell);

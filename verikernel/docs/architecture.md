@@ -9,7 +9,7 @@ VeriKernel separates human-reviewed declarative specifications from Verus-verifi
 | `verikernel-spec-model` | Exact integer-polynomial rationals and dyadics, generic `OpSpec` data with independent `well_formed`, domain, definedness, effect and numeric semantics, and physical launch declarations (`CoreLaunch`, `CoreParamKind`, `DimExpr`, tensor-map and shared-memory declarations). |
 | `verikernel-hardware-numerics` | Sealed per-target capability and rounding profiles selected by `TargetArch`, conditional scalar PTX outcome relations on finite operands, and the conditional finite BF16 dot enclosure. |
 | `verikernel-ptx-semantics` | Canonical virtual-register IR, target/register legality and structured-to-flat lowering, single-thread operational semantics with target-bound scalar outcomes, trace-derived ideal values, finite F32 memory-effect observation, the narrow `kernel_satisfies_spec` proposition, PTX 8.7 byte encoding, the structural-correspondence predicate, and BF16 warp-fragment register semantics. |
-| `verikernel-certified` | Verus-verified numerical, algebraic, partition/swizzle/span, operand-validation, hardware-profile and conditional attention-denominator components, plus `lower_ptx` and `encode_ptx`. |
+| `verikernel-certified` | Verus-verified numerical, algebraic, partition/swizzle/span, operand-validation, hardware-profile and conditional attention-denominator components, plus `lower_ptx`, `encode_ptx` and local indexed F32 access search. |
 | `verikernel-cli` | Thin, untrusted input parsing and I/O: Rust math + manifest freezing, launch binding, straight-line PTX parsing and `INSPECT ONLY · not verified` output. |
 
 The three specification crates (`spec_model`, `hardware_numerics`, `ptx_semantics`) are strictly declarative: data types, pure `spec fn`s and `proof fn`s only, with no executable `fn` even under `cfg`. `certified` contains the verified executable algorithms and structural encoder. `cli` owns file reading, `serde_json`/`syn` input parsing and stdout/stderr output.
@@ -35,6 +35,14 @@ They succeed exactly when `spec_program_emittable` holds: valid PTX symbols and 
 
 `CoreLaunch` is the sole entry-name and target authority for both lowering and encoding; `KernelProgram` carries register counts and the structured body only. `AddRnF32`, `SubRnF32` and `MulRnF32` encode `add.rn.f32`, `sub.rn.f32` and `mul.rn.f32`. The old implicit-rounding variants were removed, not reinterpreted. Unqualified PTX may permit contraction and is not an alias for these instructions.
 
+## Local indexed F32 access search
+
+[access::find_access](../certified/src/access.rs) takes a launch, structured program, PTX bytes, independent `AccessQuery` (base, index register, stride and load/store direction) and optional candidates as `&[[u32; 6]]`. It has no caller preconditions. Structural emission errors precede search; `PtxMismatch` means the supplied bytes differ from the complete canonical encoding, including declarations and the final newline. It does not parse PTX.
+
+On identical bytes, `Found` is equivalent to the existence of an `access_at` site in the lowering; otherwise the result is `Absent`. The three adjacent instructions convert the index for unit stride or multiply it wide by an immediate, add a base and load or store one global F32. Registers must be declared and the three 64-bit registers distinct. Each `[start, base_rd, index_r, stride, tmp_rd, addr_rd]` suggests a zero-based flat line and operands. A validated candidate can select a later occurrence. Empty, unsuccessful or oversized batches (more than 64 records) leave a complete scan.
+
+`lemma_access_at_steps` requires execution at the site with a well-formed state, matching register counts and initialized base and index. The [scalar steps](../ptx_semantics/src/address.rs) compute the address modulo 2⁶⁴. The third step can fault on range, alignment or missing data without committing an event. A successful access does not establish reachability, non-wrapping arithmetic, buffer permission or coverage.
+
 ## Single-thread satisfaction subset
 
 [ptx_semantics/src/satisfaction.rs](../ptx_semantics/src/satisfaction.rs) defines `kernel_satisfies_spec(s, p, l)` independently of the CLI and of `encode_ptx`. It requires:
@@ -55,9 +63,10 @@ The subset has one thread in one CTA, no interleavings, collectives, synchroniza
 
 In [trace controls](../ptx_semantics/src/ideal/controls.rs), `(1 + 2⁻²⁴ − 1) × (−1)` rounds first to one, then to `+0`, then to `−0`, while its ideal value is `−2⁻²⁴`. In the [contraction control](../ptx_semantics/src/operational/scalar.rs), separately rounded `(1 + 2⁻²³) × (1 − 2⁻²³)` followed by adding `−1` produces `+0`, which the fused instruction excludes. In another control, `1 × 1 + 2⁻²⁴` rounds to one. A following maximum with one and a store preserve the ideal increment even though the physical operands tie. Replacing the addend with zero gives the same stored bits and still meets the absolute budget `2⁻²⁴`, but loses the required ideal value. These controls start with initialized registers, not complete arithmetic kernels.
 
-Two private singleton F32 theorems prove `kernel_satisfies_spec` for every legal input, binding and choice stream. `copy_examples` and `fma_examples` construct the structured specifications, programs and launches for both SM90a and SM120a. Neither theorem verifies source parsing or hardware behavior, and no CLI or issuer consumes them.
+Private singleton F32 theorems prove `kernel_satisfies_spec` for every legal input, binding and choice stream. `copy_examples`, `indexed_copy_examples` and `fma_examples` construct the structured specifications, programs and launches for both SM90a and SM120a. They do not verify source parsing or hardware behavior, and no CLI or issuer consumes them.
 
 - [Copy](../certified/src/effects_tests/copy.rs): `lemma_copy_satisfies_spec` proves `y[0] = x[0]`. The four instructions copy the input bits unchanged, including either signed zero.
+- [Indexed copy](../certified/src/effects_tests/copy/execution.rs): `lemma_indexed_copy_satisfies_spec` proves the same formula at index zero. For arbitrary candidates, `encode_ptx` followed by `find_access` finds the triples starting at lines 3 and 6 for either immediate. The execution proof uses those sites to establish events at steps 5 and 8. With index one, a legal binding with initialized words at 4 and 8 reads at 8, writes outside both buffers at 12 and returns. This disproves satisfaction despite both local matches.
 - [Shift](../certified/src/effects_tests/fma.rs): `lemma_fma_satisfies_spec` proves `y[0] = x[0] + 2⁻²⁴` with absolute error at most `2⁻²⁴`. Seven instructions load both pointers and the input, set two constants, compute `fma.rn.f32` and store the result. Replacing the addend with zero still meets that budget on every input but violates the ideal formula. At input one both programs return after storing one. Tightening only the budget to `2⁻²⁵` rejects the original program there despite its correct ideal result.
 
 ## Numerical assumptions and target profiles
@@ -74,7 +83,7 @@ Two private singleton F32 theorems prove `kernel_satisfies_spec` for every legal
 
 ## Optional tools
 
-[tools/ptx-dsl](../../tools/ptx-dsl/README.md) is the zero-dependency `verikernel-dsl` authoring API. `finish_with_hints()` returns the PTX and static shared byte count of `finish()` plus optional untrusted JSON captured during address, guard and loop expansion. Any consumer must rematch provisional body rows against final PTX. No core crate consumes the hints.
+[tools/ptx-dsl](../../tools/ptx-dsl/README.md) is the zero-dependency `verikernel-dsl` authoring API. `finish_with_hints()` returns the PTX and static shared byte count of `finish()` plus optional untrusted JSON captured during address, guard and loop expansion. Any consumer must rematch provisional body rows against final PTX. No core crate consumes the JSON. Only the typed address candidates above are supported by local search.
 
 Shared-memory declarations derive element width from the PTX type (`b8`, `b16`, `b32`, `u32`, `f32`, `b64`) and check size, alignment and cumulative footprint before mutating the builder; `declare_shared`, `Mbarrier::declare` and `SwizzledTile::declare` return errors on invalid or overflowing layouts. Its output is untrusted, and launch metadata must not be trusted from builder counters. [PUBLIC_API.rs](../../tools/ptx-dsl/PUBLIC_API.rs) is generated from rustdoc JSON by [gen_dsl_api.py](../../tools/ptx-dsl/gen_dsl_api.py).
 
