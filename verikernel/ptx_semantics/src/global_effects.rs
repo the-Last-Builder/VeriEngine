@@ -299,19 +299,12 @@ pub open spec fn isolated_returns(
     state: ThreadState,
     ns: Seq<nat>,
 ) -> bool {
-    &&& contexts.len() == ns.len()
+    &&& crate::dispatch::spec_isolated_returns(lines, contexts, state, ns)
     &&& forall|t: int|
         0 <= t < contexts.len() ==> {
             let ctx = #[trigger] contexts[t];
             &&& ctx.params_u32 == contexts[0].params_u32
             &&& ctx.params_u64 == contexts[0].params_u64
-            &&& spec_trace_ends(
-                lines,
-                ctx,
-                state,
-                ns[t],
-                StepOutcome::Terminated(spec_trace_state_after(lines, ctx, state, ns[t])),
-            )
         }
 }
 
