@@ -74,10 +74,8 @@ fn inspect_singleton_f32_copy_on_both_targets() -> Result<(), String> {
     check_copy_inputs(COPY_SOURCE, COPY_MANIFEST)
 }
 
-// Assert the full typed result for `sm_90a` and `sm_120a`: manifest names, entry bytes, target
-// enum, unit block and grid (grid extents lower to `DimExpr::Const`), parameter-to-buffer IDs,
-// register counts, and the four `KernelStmt::Inst` entries with sequential zero-based `site_id`
-// values.
+// For both targets check buffer names, entry bytes, target, unit block and grid, pointer
+// buffer IDs, `%rd` and `%f` counts, and the four instructions with sequential `site_id`s.
 // Notice there is no return statement in `program.body`: the final PTX `ret;` is implicit in
 // `KernelProgram` and supplied later by semantics/lowering. `Reg64`/`RegF32` handles are compared
 // by ID so the expected instruction sequence is independent of register bank layout beyond IDs.
@@ -281,12 +279,10 @@ fn inspect_never_discards_ambiguous_or_unsupported_ptx() {
     );
 }
 
-// End-to-end binary test: run `verikernel inspect` in a fresh directory containing only the four
-// input files, then verify success, that the directory still contains exactly those four files
-// (no cubin/attestation/other artifacts written), that stdout begins with the fixed
-// `INSPECT ONLY · not verified` banner and includes parsed data, and that stdout never contains
-// `PASS` or `FAIL` verdict tokens. Both target spellings and both matrix/slice fixtures are
-// covered; the helper removes its temporary directory on exit.
+// Run `inspect` on the matrix fixture for `sm_90a` and the slice fixture for both targets.
+// Check success, the inspection banner, `LdGlobalF32` and the absence of `PASS` and `FAIL`
+// on stdout. The directory check counts four entries after the run, not their identities
+// or contents.
 #[test]
 fn inspect_cli_reads_files_without_a_verdict_or_artifacts() -> std::io::Result<()> {
     check_cli_output(MATH, SPEC, "sm_90a")?;

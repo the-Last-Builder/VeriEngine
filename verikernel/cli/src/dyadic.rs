@@ -8,15 +8,14 @@
 //! (`resolve_range`), `f64_to_dy_round_down` for nonnegative tolerances (`resolve_policy`), and
 //! `f64_to_dy_exact` for Rust `f64` literals in source expressions.
 //!
-//! `serde_json` (built with `float_roundtrip`) parses a manifest decimal literal into the
-//! nearest IEEE binary64 value. For a non-dyadic decimal such as `0.1`, that binary64 is slightly
-//! offset from the written decimal (`0.1_f64 = 3602879701896397 * 2^-55`), so direction matters:
-//! range minima round toward negative infinity and maxima toward positive infinity (the admitted
-//! range must not shrink), while nonnegative tolerances round toward negative infinity (the error
-//! budget must not grow). Exact shortest-decimal values that are themselves dyadic (for example
-//! `0.125`, `42.75` or `1e20`) are preserved unchanged. Rust source literals, in contrast, denote
-//! the exact binary64 value in ideal-real arithmetic, so `f64_to_dy_exact` is used without
-//! adjustment. Both signed zeros normalize to canonical zero; nonfinite values yield `None`.
+//! `serde_json` with `float_roundtrip` supplies a binary64 value, not the original JSON token.
+//! Outward range bounds and inward nonnegative tolerances are relative to its shortest
+//! round-trip decimal, not necessarily the authored number. For example, `0.99999999999999999`
+//! parses as `1`, whose shortest decimal is also `1`, so the conversion preserves `1`.
+//! Preservation requires the shortest decimal to equal the exact binary64 value after dyadic
+//! normalization. Being dyadic is not enough: `1e23` is an integer, but its odd factor `5^23`
+//! needs more than 53 bits. Rust source literals use the exact binary64 value without adjustment.
+//! Both signed zeros normalize to canonical zero; nonfinite values yield `None`.
 
 use verikernel_spec_model::CoreDy;
 
@@ -69,10 +68,8 @@ pub(crate) fn f64_to_dy_exact(x: f64) -> Option<CoreDy> {
 // `coefficient * 10^power`: for `power >= 0`, `10^power = 5^power * 2^power`, so the dyadic is
 // `(coefficient * 5^power) * 2^power`; for `power < 0`, `10^power = 1 / (5^-power * 2^-power)`,
 // so it is dyadic only if `5^-power` divides `coefficient`, giving
-// `(coefficient / 5^-power) * 2^power`. `checked_pow`/`checked_mul` return `None` when the exact
-// mantissa does not fit `i128`; that `None` means "not represented as an exact dyadic here" and
-// makes `f64_to_dy_round_up` take its one-ULP neighbor branch. Normalization makes the
-// `Some(d)` comparison against `f64_to_dy_exact(x)` an exact value comparison.
+// `(coefficient / 5^-power) * 2^power`. Overflow in the power of five or product also returns
+// `None`. Only a normalized match with `f64_to_dy_exact(x)` avoids a directional adjustment.
 fn shortest_decimal_dy(x: f64) -> Option<CoreDy> {
     let text = format!("{x:e}");
     let (digits, exponent) = text.split_once('e')?;
@@ -90,17 +87,12 @@ fn shortest_decimal_dy(x: f64) -> Option<CoreDy> {
     Some(normalize(mantissa, i64::from(power)))
 }
 
-/// Inward bound for a nonnegative tolerance. Preserve exact shortest decimals and
-/// subtract one binary64 ULP otherwise, so rounding to nearest cannot loosen the bound.
+/// Inward bound for a nonnegative tolerance interpreted as its shortest round-trip decimal.
 ///
-/// For positive binary64 `x` whose shortest decimal is non-dyadic, nearest parsing means the
-/// authored decimal `D` lies strictly between `x.next_down()` and `x.next_up()`. Rounding toward
-/// negative infinity selects `x.next_down()`, which is below `D` whichever side of `x` the
-/// decimal fell on, so the exact dyadic budget cannot exceed the authored one. Exact
-/// shortest-decimal values (including zero) take the preserving branch; for non-exact values,
-/// `x.next_down()` also handles subnormal underflow to `+0.0`. `-0.0` passes the `x < 0.0` check
-/// and becomes canonical zero, while any negative tolerance returns `None` so
-/// `math_frontend::resolve_policy` can emit a diagnostic.
+/// Preserve the value on exact equality, mapping both signed zeros to canonical zero.
+/// Otherwise the decimal rounds back to `x`, so `x.next_down()` lies below it even if `x`
+/// rounded up. For the smallest positive subnormal this gives zero. Negative or nonfinite
+/// tolerances return `None`.
 pub(crate) fn f64_to_dy_round_down(x: f64) -> Option<CoreDy> {
     if x < 0.0 {
         return None;
@@ -110,20 +102,16 @@ pub(crate) fn f64_to_dy_round_down(x: f64) -> Option<CoreDy> {
 
 /// Outward upper bound for a finite range endpoint interpreted as its shortest decimal.
 ///
-/// If the shortest round-trip decimal is exactly dyadic (for example `0.125`, `42.75` or
-/// `1e20`), `shortest_decimal_dy(x) == Some(d)` and `d` is returned unchanged. Otherwise the
-/// shortest decimal is non-dyadic: the authored decimal `D` lies strictly between
-/// `x.next_down()` and `x.next_up()`, so `x.next_up()` (toward positive infinity, not magnitude
-/// away from zero) is converted exactly as a conservative upper bound. `f64::MAX` has no finite
-/// binary64 `next_up()`; the next finite dyadic is `2^1024` (`CoreDy { m: 1, e: 1024 }`), which
-/// exceeds every finite decimal that rounds to `f64::MAX`. Nonfinite inputs return `None` from
-/// `f64_to_dy_exact`.
+/// Preserve `d`, the normalized exact dyadic for `x`, only if `shortest_decimal_dy(x)` is
+/// `Some(d)`. Otherwise `x.next_up()` bounds the round-trip decimal from above, even for
+/// negative `x`. At `f64::MAX` this would give infinity; `2^1024` is a finite dyadic bound
+/// above every decimal that rounds to `f64::MAX`. Nonfinite inputs return `None`.
 pub(crate) fn f64_to_dy_round_up(x: f64) -> Option<CoreDy> {
     let d = f64_to_dy_exact(x)?;
     if shortest_decimal_dy(x) == Some(d) {
         Some(d)
     } else if x == f64::MAX {
-        // The successor overflows binary64, but is representable as a finite dyadic.
+        // Use a finite upper bound outside the binary64 range.
         Some(CoreDy { m: 1, e: 1024 })
     } else {
         f64_to_dy_exact(x.next_up())
@@ -170,11 +158,9 @@ mod tests {
         }
     }
 
-    // Exact shortest decimals (0.125, 0.5, 1.0, 42.75, 1e20) need no directional adjustment;
-    // non-dyadic JSON literals (0.1, 0.3, 1e-6, 1.0000000000000002, 5e-324) move one binary64 ULP
-    // outward for bounds and inward for tolerances, including min-subnormal underflow to zero.
-    // `f64::MAX`/`f64::MIN` pin the finite 2^1024 endpoint special case and negative tolerances
-    // are rejected by `f64_to_dy_round_down`.
+    // Each value in the first group equals its shortest decimal. For the mismatches in the
+    // second group, check adjacent binary64 bounds, including the step down to zero. At the
+    // finite extremes check the outward bounds ±2^1024.
     #[test]
     fn f64_to_dy_directed_bounds_distinguish_exact_decimals_and_rounded_literals() {
         for x in [0.0, -0.0, 0.125, 0.5, 1.0, 42.75, 1.0e20] {

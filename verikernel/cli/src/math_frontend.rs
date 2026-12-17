@@ -1075,9 +1075,8 @@ fn resolve_range(
         });
         return None;
     }
-    // The JSON token has already become binary64. dyadic.rs compares against
-    // its shortest decimal, not the original spelling. Keep exact matches and
-    // move other endpoints outward so rounding does not narrow the input range.
+    // Bound the shortest round-trip decimal of each binary64 endpoint, not the
+    // original JSON token. Keep exact matches and move other endpoints outward.
     let lo = f64_to_dy_round_neg_inf(spec.min);
     let hi = f64_to_dy_round_up(spec.max);
     match (lo, hi) {
@@ -1114,8 +1113,8 @@ fn resolve_policy(
                     });
                 }
             }
-            // A tolerance is permission for error, not an input bound. Round
-            // both terms inward; rounding either up could relax the contract.
+            // Keep each tolerance at or below its shortest round-trip decimal;
+            // rounding up could relax the error budget.
             let abs_dy = f64_to_dy_round_down(*abs_tol);
             let rel_dy = f64_to_dy_round_down(*rel_tol);
             match (abs_dy, rel_dy) {
@@ -4272,8 +4271,8 @@ impl<'a> Translator<'a> {
             }
             // Keep three questions separate: Cast returns a rounded real value
             // even for integer storage; Quantize returns the integer code;
-            // FromBits decodes a code to the storage's element sort. Checking
-            // the argument sort does not establish a valid encoding.
+            // FreeCall::FromBits lowers to Expr::Decode with the storage's element
+            // sort. Checking the argument sort does not establish a valid encoding.
             FreeCall::Cast(storage) => {
                 let (sort, expr) = typed_args(&mut typed)?;
                 if !expect_same_numeric(self, sort, &format!("`{name}`")) {

@@ -131,14 +131,13 @@ fn manifest_from_json(raw: &str) -> TestResult<Manifest> {
     Ok(serde_json::from_str(raw)?)
 }
 
-// Freeze a source/manifest pair and render all `FrontendError` diagnostics on failure so negative
-// tests show the full collected set rather than only the first error.
+// Render all returned diagnostics if a fixture expected to freeze successfully fails.
 fn freeze_ok(source: &str, manifest: &Manifest) -> TestResult<FrozenOpSpec> {
     freeze_op_spec(source, manifest).map_err(|errors| format!("{errors:#?}").into())
 }
 
-// Collect every diagnostic string from a rejected input. The frontend is single-pass and can report
-// multiple independent errors for one source, which tests check in a few combined cases.
+// Diagnostics can accumulate within a phase. Manifest errors stop Rust parsing, and
+// signature errors stop body translation; collect what the failing phase returned.
 fn errors(source: &str, manifest: &Manifest) -> Vec<String> {
     match freeze_op_spec(source, manifest) {
         Ok(_) => Vec::new(),
@@ -220,9 +219,9 @@ fn tuple_index_guards_each_axis_without_restricting_the_input_domain() -> TestRe
     Ok(())
 }
 
-// Pin the complete JSON projection for GEMM: format tag, declaration-name order, one `Expr::Reduce`
-// with `hi = Length(buf 0, axis 1)`, guarded tuple reads with `Coord(0)`/`Coord(1)` and callback
-// `Local` depth 1, and the exact directed `abs_tol` dyadic value `368934881474191 * 2^-65`.
+// Check selected GEMM fields: format, dimension and buffer names in order, the first output
+// and default `abs_tol`. The sum runs to `Length(buf 0, axis 1)`; each guarded tuple read
+// uses an output coordinate and the reduction index at `Local` depth 1.
 #[test]
 fn gemm_example_freezes_exact_structure() -> TestResult {
     let frozen = freeze_op_spec_json(GEMM_EXAMPLE, GEMM_MANIFEST)
@@ -861,10 +860,9 @@ fn helper_call_argument_lets_preserve_evaluation_order_and_depths() -> TestResul
     Ok(())
 }
 
-// Storage operations must remain explicit canonical nodes rather than implicit numeric casts:
-// `cast_bf16` lowers to `Expr::Cast { to: Bf16 }`, `quantize_e4m3` to `Expr::Quantize { to: E4m3 }`
-// and `from_bits_e4m3` to `Expr::FromBits { from: E4m3 }`. The test also preserves the exact
-// unary expression nesting (`abs(-x)` inside cast, `sqrt(exp(x))` inside quantize).
+// Check the JSON nesting of `abs(-x)` under `Expr::Cast` and `sqrt(exp(x))` under
+// `Expr::Quantize`. The enclosing `from_bits_e4m3` call lowers to `Expr::Decode`,
+// rendered with kind `from_bits` and source storage `e4m3`.
 #[test]
 fn cast_quantize_and_from_bits_lower_to_explicit_nodes() -> TestResult {
     let manifest = manifest_from_json(SCALAR_MANIFEST)?;
@@ -915,14 +913,10 @@ fn cast_quantize_and_from_bits_lower_to_explicit_nodes() -> TestResult {
     Ok(())
 }
 
-// Directed binary64-to-dyadic conversion at the manifest boundary. `serde_json` with
-// `float_roundtrip` maps decimal `0.1` to nearest binary64 `3602879701896397 * 2^-55` (slightly
-// above `1/10`); the frontend widens range endpoints one ULP outward (lo = -7205759403792795 *
-// 2^-56, hi = +7205759403792795 * 2^-56) and shrinks tolerances one ULP inward (abs_tol =
-// 7205759403792793 * 2^-56, rel_tol = 2702159776422297 * 2^-53), so authors' intervals are not
-// narrowed and error budgets are not loosened. In contrast, the Rust source literal `0.1` is
-// exact binary64 `3602879701896397 * 2^-55` in ideal-real arithmetic. This test adds `y` to the
-// parsed manifest in memory to keep the JSON fixture minimal and pins adjacent dyadics directly.
+// Here the manifest decimals `±0.1` and `0.3` are the shortest round-trip decimals for
+// their parsed binary64 values, but do not equal those values. Check the adjacent values
+// outward for the range and downward for tolerances. The Rust literal `0.1` instead
+// contributes its exact binary64 value, slightly above `1/10`, to the ideal expression.
 #[test]
 fn numeric_direction_rounds_bounds_outward_and_tolerances_inward() -> TestResult {
     let manifest = manifest_from_json(
@@ -1224,10 +1218,10 @@ fn scalar_output_and_matrix_helpers_must_match_declared_types() -> TestResult {
     Ok(())
 }
 
-// `Matrix::from_fn` dimension expressions must be structural integer constants: attributes
-// (`#[cfg(...)]`) are rejected at every parenthesized position rather than stripped or evaluated
-// by rustc/cfg, and a literal outside the supported `i64` range is rejected even if the manifest's
-// `u64` shape constant can represent `1 << 63`.
+// `Matrix::from_fn` matches shape expressions structurally: constants, row or column queries,
+// local shape aliases, sums and products. Here we check only constants: attributes on the
+// literal or its parentheses are rejected, and the literal for 2^63 fits the manifest's
+// `u64` extent but not the required source `i64`.
 #[test]
 fn from_fn_dimensions_reject_attributes_and_out_of_range_literals() -> TestResult {
     let mut manifest = manifest_from_json(SCALAR_MANIFEST)?;
@@ -1248,22 +1242,9 @@ fn from_fn_dimensions_reject_attributes_and_out_of_range_literals() -> TestResul
     Ok(())
 }
 
-// Single-pass fail-closed syntax and typing policy. Categories covered by `cases`: shadowing a
-// visible binding or whitelisted primitive; unsupported top-level items; unbound identifiers and
-// unknown calls; mutable bindings, assignment, `return`, `match`, loops, missing `else` and
-// `if let`; `as` casts; closures outside whitelisted callbacks; non-whitelisted operators,
-// paths, methods and field access; arrays/tuples outside allowed positions; literal suffix rules
-// (`f32`, `u64`, nondecimal with `f64`); duplicate parameter/function names and collisions with
-// primitive names; ambiguous integer `/` and `%` (rejected because Rust truncates while canonical
-// operations are explicit `floor_div`/`floor_mod`); mixed scalar sorts; malformed combinator
-// arity/ranges and callback signatures; `move` closures; raw identifiers; unreachable helpers;
-// shape/helper-call rules; and reading a write-only buffer. Exclusions are fail-closed because the
-// construct has no canonical `Expr` representation (casts, paths, mutation, loops, `match`,
-// non-callback closures), would make binder resolution or scalar sort ambiguous (shadowing, mixed
-// sorts, integer `/`/`%`, literal suffix/radix rules), or is unreachable/dead. Duplicate sources
-// in the table assert that multiple independent diagnostics are collected in one pass (for
-// example arity plus unknown call target, or arity plus recursive cycle) instead of stopping at
-// the first error.
+// Check one diagnostic substring per case across syntax, binding, typing and shape checks.
+// Repeated sources check independent diagnostics within body translation: wrong `sum` arity
+// and an unknown call target, or wrong callback arity and a recursive call.
 #[test]
 fn ambiguous_and_unsupported_source_is_rejected() -> TestResult {
     let scalar = manifest_from_json(SCALAR_MANIFEST)?;
@@ -1891,11 +1872,9 @@ fn helper_bool_parameters_and_conditions_lower_with_expected_depths() -> TestRes
     Ok(())
 }
 
-// Exhaustively pins all 13 canonical storage spellings (`u8`, `u16`, `u32`, `i32`, `u64`, `f16`,
-// `bf16`, `f32`, `e4m3`, `e5m2`, `e2m1x2`, `ue4m3`, `ue8m0`) and the three call families:
-// `cast_<storage>` -> `Expr::Cast { to }`, `quantize_<storage>` -> `Expr::Quantize { to }`, and
-// `from_bits_<storage>` -> `Expr::FromBits { from }`. Float storages take integer bit-pattern
-// input through a real-output manifest, while integer storages use the integer-output manifest.
+// For each storage, check the JSON kind and `to` field for Cast and Quantize, and the
+// `from_bits` kind and `from` field for Decode. The bit word is always an integer;
+// the decoded result determines whether to use a real or integer output.
 #[test]
 fn every_whitelisted_storage_call_name_lowers_to_its_storage() -> TestResult {
     let scalar = manifest_from_json(SCALAR_MANIFEST)?;
