@@ -7,6 +7,7 @@ mod hints;
 use crate::primitives::SwizzleLayout;
 use hints::Expansion;
 use std::fmt::{self, Write as _};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParamType {
@@ -312,7 +313,7 @@ pub struct KernelBuilder {
     regs: RegCounts,
     body: Vec<String>,
     expansions: Option<Vec<hints::Record>>,
-    open_body: Option<usize>,
+    open_body: Option<Arc<()>>,
     next_label: u32,
     done_label: String,
     has_done_label: bool,
@@ -2078,7 +2079,7 @@ impl KernelBuilder {
         self.emit_label(&hdr);
         self.emit_ptx(format!("setp.gt.s32 {p_exit}, {iv}, {bound};"));
         self.emit_ptx(format!("@{p_exit} bra {exit};"));
-        body(self, iv);
+        self.emit_body(|kb| body(kb, iv));
         self.emit_ptx(format!("add.s32 {iv}, {iv}, 1;"));
         self.emit_ptx(format!("bra {hdr};"));
         self.emit_label(&exit);

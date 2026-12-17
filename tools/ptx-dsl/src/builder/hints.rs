@@ -4,6 +4,7 @@ use super::{KernelBuilder, Pred, Reg32, Reg64};
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::ops::Range;
+use std::sync::Arc;
 
 const MAX_RECORDS: usize = 16_384;
 const MAX_BYTES: usize = 1 << 20;
@@ -61,10 +62,11 @@ impl KernelBuilder {
 
     pub(super) fn emit_body(&mut self, body: impl FnOnce(&mut Self)) -> Range<usize> {
         let start = self.body.len();
-        // A closure can clone the unfinished builder or replace it through `&mut Self`.
-        let outer = self.open_body.replace(start);
+        // A closure can replace the builder with a clone from another callback at the same row.
+        let marker = Arc::new(());
+        let outer = self.open_body.replace(Arc::clone(&marker));
         body(self);
-        if self.open_body != Some(start) {
+        if !matches!(&self.open_body, Some(current) if Arc::ptr_eq(current, &marker)) {
             self.expansions = None;
         }
         self.open_body = outer;

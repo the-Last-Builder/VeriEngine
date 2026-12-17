@@ -216,6 +216,55 @@ fn unfinished_or_replaced_control_flow_has_no_attribution() {
 }
 
 #[test]
+fn if_then_rejects_another_unfinished_body_at_the_same_row() {
+    let mut kb = KernelBuilder::new("guards");
+    let i = kb.tid_x();
+    let p0 = kb.setp_lt_u32_imm(i, 8);
+    let p1 = kb.setp_lt_u32_imm(i, 16);
+    let mut peer = kb.clone();
+    let mut snapshot = None;
+    kb.if_then(p0, |kb| snapshot = Some(kb.clone()));
+    peer.if_then(p1, |peer| *peer = snapshot.expect("unfinished guard"));
+    let (ptx, bytes, hints) = kb.finish_with_hints();
+    assert!(ptx.contains("@!%p0 bra L_ENDIF_0;"));
+    assert_eq!(hints.as_deref(), Some(r#"{"if_then":[[3,5,0,4,4]]}"#));
+    assert_eq!(peer.finish_with_hints(), (ptx, bytes, None));
+}
+
+#[test]
+fn if_then_drops_hints_on_both_sides_of_a_live_swap() {
+    let mut kb = KernelBuilder::new("swap");
+    let i = kb.tid_x();
+    let p0 = kb.setp_lt_u32_imm(i, 8);
+    let p1 = kb.setp_lt_u32_imm(i, 16);
+    let mut peer = kb.clone();
+    kb.if_then(p0, |kb| peer.if_then(p1, |peer| std::mem::swap(kb, peer)));
+    assert_no_hints(kb);
+    assert_no_hints(peer);
+}
+
+#[test]
+fn while_le_s32_keeps_address_hints_only_after_the_body_closes() {
+    let mut kb = KernelBuilder::new("signed_loop");
+    let base = kb.param_ptr("base");
+    let iv = kb.const_u32(0);
+    let bound = kb.const_u32(8);
+    kb.while_le_s32(iv, bound, |kb, i| {
+        kb.global_addr_1d(base, i, 4);
+        assert_no_hints(kb.clone());
+    });
+    let (ptx, bytes) = kb.clone().finish();
+    assert!(ptx.contains("L_EXIT_1:"));
+    let expected = (
+        ptx,
+        bytes,
+        Some(r#"{"global_addr_1d":[[6,0,0,4,1,2]]}"#.to_string()),
+    );
+    assert_eq!(kb.clone().finish_with_hints(), expected);
+    assert_eq!(kb.finish_with_hints(), expected);
+}
+
+#[test]
 fn ambiguous_names_drop_all_candidates_without_changing_ptx() {
     for name in [
         "",
