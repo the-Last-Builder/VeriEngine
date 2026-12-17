@@ -13,6 +13,8 @@ use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
+pub mod index;
+
 verus! {
 
 /// Zero excludes symbolic extents. Keep the entire u64 constant until after validation.
