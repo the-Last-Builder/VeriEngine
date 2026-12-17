@@ -6,12 +6,17 @@ use crate::ir::*;
 use crate::machine::*;
 use crate::operational::*;
 use verikernel_hardware_numerics::spec_hw_profile;
-use verikernel_spec_model::opspec::expr::{access_at, readable_buffer};
+use verikernel_spec_model::opspec::expr::{access_at, eval_expr, readable_buffer};
 use verikernel_spec_model::opspec::semantics::*;
-use verikernel_spec_model::opspec::tensor::Shape;
-use verikernel_spec_model::opspec::{Access, OpSpec, Storage};
-use verikernel_spec_model::{CoreLaunch, CoreParamKind, DimExpr};
-use vstd::arithmetic::power2::lemma2_to64;
+use verikernel_spec_model::opspec::tensor::{coord, inside, size, Shape};
+use verikernel_spec_model::opspec::value::{
+    exact, reference_value_defined, tolerance_holds, two, value_to_number, Value,
+};
+use verikernel_spec_model::opspec::{
+    Access, Expr, Mode, OpSpec, Storage, TolerancePolicy, ToleranceScale,
+};
+use verikernel_spec_model::{lemma_dy_to_rat_def, CoreDy, CoreLaunch, CoreParamKind, DimExpr};
+use vstd::arithmetic::power2::{lemma2_to64, lemma_pow2_strictly_increases, pow2};
 use vstd::prelude::*;
 
 verus! {
@@ -136,6 +141,28 @@ pub open spec fn kernel_binding(
     ctx.coords == single_thread_coords() && f32_binding(s, inp, l.params@, ctx, mem)
 }
 
+/// F32 transport has no rounding steps, so its final decoded value is also its ideal value.
+/// This equality is specific to transport, not a rule for rounded arithmetic. ExactBitwise
+/// still requires a defined canonical encoding and bit equality via `run_obligations`.
+pub open spec fn f32_transport_algebraic(s: &OpSpec, inp: &InputState, exec: &Execution) -> bool {
+    s.numerics.mode == Mode::ExactAlgebraic ==> forall|oi: int|
+        #![trigger s.math.outputs@[oi]]
+        0 <= oi < s.math.outputs@.len() ==> {
+            let o = s.math.outputs@[oi];
+            let bid = o.target as int;
+            &&& bid < s.domain.buffers@.len()
+            &&& s.domain.buffers@[bid].dtype == Storage::F32
+            &&& forall|pos: Shape| #[trigger]
+                inside(buffer_shape(s, inp, bid), pos) ==> {
+                    let bits = (exec.bits)(o.target, pos);
+                    let ideal = eval_expr(s, inp, pos, Seq::empty(), &o.body);
+                    &&& Storage::F32.finite(bits)
+                    &&& reference_value_defined(Storage::F32, ideal)
+                    &&& Storage::F32.decode(bits) == value_to_number(ideal).x
+                }
+        }
+}
+
 /// `spec_supported_inst` has no floating arithmetic or narrowing: the only floating data
 /// paths are F32 loads, moves, selects and stores. Thus no accumulator can be narrower
 /// than F32. The observation uses that fixed precision, not one supplied by a proof.
@@ -150,6 +177,7 @@ pub open spec fn kernel_return(
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
     let events = spec_collect_trace_events(lines, ctx, init, n);
+    let exec = f32_observation(s, inp, lines, ctx, init, n, Storage::F32);
     &&& spec_trace_ends(
         lines,
         ctx,
@@ -159,7 +187,8 @@ pub open spec fn kernel_return(
     )
     &&& f32_accesses_allowed(s, inp, ctx, events)
     &&& f32_store_coverage(s, inp, ctx, events)
-    &&& run_obligations(s, inp, &f32_observation(s, inp, lines, ctx, init, n, Storage::F32))
+    &&& f32_transport_algebraic(s, inp, &exec)
+    &&& run_obligations(s, inp, &exec)
 }
 
 /// One finite normal return suffices only because `spec_step` is deterministic. The
@@ -188,8 +217,8 @@ pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLa
         kernel_binding(s, l, &inp, ctx, mem) ==> kernel_execution(s, p, &inp, ctx, mem)
 }
 
-/// To introduce one execution, prove the actual trace, permissions, coverage and numerical
-/// formula. Physical effects follow from the trace, not an extra observation supplied by the caller.
+/// Prove permissions and coverage for the actual trace, then functional and numerical
+/// correctness for the same final observation. Physical effects follow from the trace.
 pub proof fn lemma_kernel_execution_intro(
     s: &OpSpec,
     p: &KernelProgram,
@@ -211,6 +240,19 @@ pub proof fn lemma_kernel_execution_intro(
         ) is Terminated,
         f32_accesses_allowed(s, inp, ctx, events),
         f32_store_coverage(s, inp, ctx, events),
+        f32_transport_algebraic(
+            s,
+            inp,
+            &f32_observation(
+                s,
+                inp,
+                kernel_lines(p),
+                ctx,
+                spec_initial_state_for_program(p, mem),
+                n,
+                Storage::F32,
+            ),
+        ),
         outputs_numeric_satisfied(
             s,
             inp,
@@ -228,6 +270,7 @@ pub proof fn lemma_kernel_execution_intro(
         kernel_return(s, p, inp, ctx, mem, n),
         kernel_execution(s, p, inp, ctx, mem),
 {
+    hide(f32_transport_algebraic);
     hide(outputs_numeric_satisfied);
     hide(effects_satisfied);
     hide(spec_step);
@@ -564,6 +607,332 @@ pub proof fn lemma_f32_singleton_kernel_intro(s: &OpSpec, p: &KernelProgram, l: 
     |
         kernel_binding(s, l, &inp, ctx, mem) by {
         lemma_f32_singleton_binding(s, l, &inp);
+    }
+}
+
+// Compare a copy with a constant store that never reads the input tensor.
+spec fn identity_test_lines(copy: bool) -> Seq<FlatPtxLine> {
+    let x = Reg64 { id: 0 };
+    let y = Reg64 { id: 1 };
+    let f = RegF32 { id: 0 };
+    let source = if copy {
+        KernelInst::LdGlobalF32 { dst_f: f, addr_rd: x }
+    } else {
+        KernelInst::MovF32 { dst_f: f, src_f32: F32Operand::Bits { bits: 0 } }
+    };
+    seq![
+        FlatPtxLine::Inst { inst: KernelInst::LoadParamU64 { dst_rd: x, param_id: 0 } },
+        FlatPtxLine::Inst { inst: KernelInst::LoadParamU64 { dst_rd: y, param_id: 1 } },
+        FlatPtxLine::Inst { inst: source },
+        FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { addr_rd: y, val_f: f } },
+        FlatPtxLine::Ret,
+    ]
+}
+
+proof fn lemma_identity_test_trace(
+    p: &KernelProgram,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    copy: bool,
+)
+    requires
+        kernel_lines(p) == identity_test_lines(copy),
+        p.reg_rd_count >= 2,
+        p.reg_f_count >= 1,
+        ctx.params_u64.dom().contains(0),
+        ctx.params_u64.dom().contains(1),
+        ctx.params_u64[0] % 4 == 0,
+        ctx.params_u64[1] % 4 == 0,
+        spec_bytes_initialized(mem, ctx.params_u64[0] as int, 4),
+    ensures
+        ({
+            let lines = kernel_lines(p);
+            let init = spec_initial_state_for_program(p, mem);
+            let events = spec_collect_trace_events(lines, ctx, init, 4);
+            let x = ctx.params_u64[0] as int;
+            let y = ctx.params_u64[1] as int;
+            &&& spec_trace_events(lines, ctx, init, 4, events)
+            &&& spec_trace_outcome(lines, ctx, init, 4) is Terminated
+            &&& events.len() == (if copy {
+                2nat
+            } else {
+                1nat
+            })
+            &&& copy ==> !events[0].is_write && events[0].addr == x && events[0].width == 4
+            &&& f32_store_at(events, events.len() - 1, y)
+            &&& spec_trace_state_after(lines, ctx, init, 4).mem == spec_store_u32_le(
+                mem,
+                y,
+                if copy {
+                    spec_load_u32_le(mem, x)
+                } else {
+                    0
+                },
+            )
+        }),
+{
+    hide(kernel_lines);
+    hide(spec_load_u32_le);
+    hide(spec_store_u32_le);
+    hide(spec_mem_bytes_le);
+    hide(spec_u32_le_bytes);
+    hide(spec_first_uninit_byte);
+    reveal_with_fuel(spec_trace_state_after, 5);
+    reveal_with_fuel(spec_trace_ends, 5);
+    reveal_with_fuel(spec_collect_trace_events_from, 5);
+    let x = ctx.params_u64[0] as int;
+    let y = ctx.params_u64[1] as int;
+    lemma_first_uninit_byte_none_iff_initialized(mem, x, 4);
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    assert(spec_is_next(lines, ctx, init));
+    let a = spec_next_state(lines, ctx, init);
+    assert(a.pc == 1 && a.rd[0] == Some(x));
+    assert(spec_is_next(lines, ctx, a));
+    let b = spec_next_state(lines, ctx, a);
+    assert(b.pc == 2 && b.rd[1] == Some(y));
+    assert(spec_is_next(lines, ctx, b));
+    let c = spec_next_state(lines, ctx, b);
+    let word = if copy {
+        spec_load_u32_le(mem, x)
+    } else {
+        0
+    };
+    assert(c.pc == 3 && c.f[0] == Some(word));
+    assert(spec_is_next(lines, ctx, c));
+    let d = spec_next_state(lines, ctx, c);
+    assert(d.pc == 4 && d.mem == spec_store_u32_le(mem, y, word));
+    assert(spec_step(lines, ctx, d) == StepOutcome::Terminated(d));
+    assert(spec_trace_state_after(lines, ctx, init, 4) == d);
+    assert(spec_trace_ends(lines, ctx, init, 4, StepOutcome::Terminated(d)));
+}
+
+spec fn identity_test_policy() -> TolerancePolicy {
+    TolerancePolicy::Bounded {
+        abs_tol: CoreDy { m: 0, e: 0 },
+        rel_tol: CoreDy { m: 1, e: 0 },
+        scale: ToleranceScale::Exact,
+    }
+}
+
+proof fn lemma_identity_test_budget(word: int, result: int)
+    requires
+        word == 0x3f800000 || word == 0x80000000 || word == 0,
+        result == word || result == 0,
+    ensures
+        Storage::F32.finite(result),
+        Storage::F32.castable(Storage::F32.decode(word)),
+        tolerance_holds(
+            &identity_test_policy(),
+            Storage::F32.decode(result),
+            exact(Storage::F32.decode(word)),
+        ),
+        (Storage::F32.decode(result) == Storage::F32.decode(word)) == (result == word || word
+            != 0x3f800000),
+{
+    lemma2_to64();
+    lemma_pow2_strictly_increases(103, 104);
+    lemma_pow2_strictly_increases(104, 128);
+    lemma_dy_to_rat_def(CoreDy { m: 0, e: 0 });
+    lemma_dy_to_rat_def(CoreDy { m: 1, e: 0 });
+    let unit = pow2(Storage::F32.fraction_bits()) as int;
+    assert(unit == 8388608);
+    assert(Storage::F32.sign_bit() == 2147483648);
+    assert(2 * unit == 16777216);
+    assert(2147483648int / 16777216int == 128);
+    assert(Storage::F32.sign_bit() / (2 * unit) - 1 == 127);
+    assert(0x3f800000int % Storage::F32.sign_bit() == 0x3f800000int);
+    assert(0x3f800000int / unit == 127);
+    assert(0x3f800000int % unit == 0);
+    assert(0real / unit as real == 0real);
+    assert(0real * two(-126) == 0real);
+    assert(two(0) == 1real);
+    assert(Storage::F32.decode(0) == 0real);
+    assert(Storage::F32.decode(0x80000000) == 0real);
+    assert(Storage::F32.decode(0x3f800000) == 1real);
+}
+
+spec fn identity_test_spec(s: &OpSpec, inp: &InputState, word: int) -> bool {
+    &&& s.domain.buffers@.len() == 2
+    &&& access_at(s, 0) == Some(Access::In)
+    &&& access_at(s, 1) == Some(Access::Out)
+    &&& buffer_shape(s, inp, 0) == seq![1int]
+    &&& buffer_shape(s, inp, 1) == seq![1int]
+    &&& s.math.outputs@.len() == 1
+    &&& s.math.outputs@[0].target == 1
+    &&& match s.math.outputs@[0].body {
+        Expr::Read { buf, index } => buf == 0 && *index == (Expr::IntLit { int_val: 0 }),
+        _ => false,
+    }
+    &&& s.numerics.mode == Mode::ExactAlgebraic
+    &&& resolved_policy(s, 1) == Some(identity_test_policy())
+    &&& old_bits(inp, 0, seq![0int]) == word
+    &&& word == 0x3f800000 || word == 0x80000000 || word == 0
+}
+
+proof fn lemma_identity_test_values(
+    s: &OpSpec,
+    inp: &InputState,
+    ex: &Execution,
+    word: int,
+    result: int,
+)
+    requires
+        identity_test_spec(s, inp, word),
+        s.domain.buffers@[0].dtype == Storage::F32,
+        s.domain.buffers@[1].dtype == Storage::F32,
+        buffer_input_ok(s, inp, 0),
+        (ex.bits)(1, seq![0int]) == result,
+        result == word || result == 0,
+    ensures
+        outputs_numeric_satisfied(s, inp, ex),
+        f32_transport_algebraic(s, inp, ex) == (result == word || word != 0x3f800000),
+{
+    hide(resolved_policy);
+    hide(Storage::decode);
+    hide(Storage::finite);
+    hide(Storage::castable);
+    hide(tolerance_holds);
+    let pos = seq![0int];
+    reveal_with_fuel(size, 2);
+    reveal_with_fuel(eval_expr, 2);
+    assert(coord(seq![1int], 0) =~= pos);
+    assert(Storage::F32.finite(word));
+    let body = &s.math.outputs@[0].body;
+    assert(eval_expr(s, inp, pos, Seq::empty(), body) == Value::Real(
+        exact(Storage::F32.decode(word)),
+    ));
+    lemma_identity_test_budget(word, result);
+    assert(output_value_ok(s, inp, ex, 1, pos, body));
+    assert forall|q: Shape| inside(seq![1int], q) implies q == pos by {
+        assert(q[0] == 0);
+        assert(q =~= pos);
+    }
+}
+
+/// For y[0] = x[0] and relative tolerance one, both programs meet every numerical
+/// and physical obligation. Only the constant store at +1 fails the formula. Copying -0
+/// preserves its sign bit; replacing -0 by +0 also preserves the algebraic value.
+proof fn lemma_identity_transport_control(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    inp: &InputState,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    copy: bool,
+    word: int,
+)
+    requires
+        kernel_binding(s, l, inp, ctx, mem),
+        kernel_lines(p) == identity_test_lines(copy),
+        p.reg_rd_count >= 2,
+        p.reg_f_count >= 1,
+        identity_test_spec(s, inp, word),
+    ensures
+        ({
+            let ex = f32_observation(
+                s,
+                inp,
+                kernel_lines(p),
+                ctx,
+                spec_initial_state_for_program(p, mem),
+                4,
+                Storage::F32,
+            );
+            &&& (ex.bits)(1, seq![0int]) == (if copy {
+                word
+            } else {
+                0
+            })
+            &&& run_obligations(s, inp, &ex)
+            &&& f32_transport_algebraic(s, inp, &ex) == (copy || word != 0x3f800000)
+        }),
+        kernel_return(s, p, inp, ctx, mem, 4) == (copy || word != 0x3f800000),
+        !copy && word == 0x3f800000 ==> !kernel_satisfies_spec(s, p, l),
+{
+    hide(kernel_lines);
+    hide(identity_test_lines);
+    hide(kernel_satisfies_spec);
+    hide(math_well_formed);
+    hide(domain_well_formed);
+    hide(constraints_hold);
+    hide(resolved_policy);
+    hide(spec_trace_ends);
+    hide(f32_transport_algebraic);
+    hide(outputs_numeric_satisfied);
+    hide(spec_step);
+    hide(spec_trace_state_after);
+    hide(spec_collect_trace_events);
+    hide(spec_load_u32_le);
+    hide(spec_store_u32_le);
+    hide(effects_satisfied);
+    let pos = seq![0int];
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    let events = spec_collect_trace_events(lines, ctx, init, 4);
+    let ex = f32_observation(s, inp, lines, ctx, init, 4, Storage::F32);
+    assert(f32_cell(s, inp, 0, pos) && f32_cell(s, inp, 1, pos));
+    lemma_f32_cell_bounds(s, inp, l.params@, ctx, mem, 0, pos);
+    lemma_f32_cell_bounds(s, inp, l.params@, ctx, mem, 1, pos);
+    lemma_identity_test_trace(p, ctx, mem, copy);
+    let last = events.len() - 1;
+    assert(!null_slot_protected_at(s, 1));
+    assert(f32_permitted_at(s, inp, ctx, events[last], 1, pos));
+    if copy {
+        assert(f32_permitted_at(s, inp, ctx, events[0], 0, pos));
+    }
+    assert forall|i: int| #![trigger events[i]] 0 <= i < events.len() implies exists|
+        b: u32,
+        q: Shape,
+    |
+        f32_permitted_at(s, inp, ctx, events[i], b, q) by {
+        if i == last {
+            assert(f32_permitted_at(s, inp, ctx, events[i], 1, pos));
+        } else {
+            assert(f32_permitted_at(s, inp, ctx, events[i], 0, pos));
+        }
+    }
+    assert forall|b: u32, q: Shape| #[trigger]
+        f32_cell(s, inp, b, q) && !protected_location(s, b as int, q) implies exists|i: int|
+        0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == f32_address(
+            ctx,
+            b,
+            q,
+        ) by {
+        assert(b == 1 && q[0] == 0);
+        assert(events[last].addr == f32_address(ctx, b, q));
+    }
+    assert forall|i: int, j: int|
+        0 <= i < j < events.len() && #[trigger] events[i].is_write
+            && #[trigger] events[j].is_write implies events[i].addr != events[j].addr by {
+        assert(i == 0 && copy);
+    }
+    assert(f32_store_coverage(s, inp, ctx, events));
+    lemma_initial_state_well_formed(p, mem);
+    lemma_f32_trace_effects(s, inp, l.params@, lines, ctx, init, 4, events, Storage::F32);
+    let result = if copy {
+        word
+    } else {
+        0
+    };
+    lemma_u32_store_readback(mem, ctx.params_u64[1] as int, result);
+    assert((ex.bits)(1, pos) == result);
+    assert(s.numerics.min_acc_dtype.is_acc_float());
+    match s.numerics.min_acc_dtype {
+        Storage::F32 | Storage::F16 | Storage::Bf16 => {},
+        _ => {},
+    }
+    assert(acc_dtype_satisfied(s, &ex));
+    assert(l.params@[0].param_id == 0 && l.params@[1].param_id == 1);
+    assert(buffer_input_ok(s, inp, 0));
+    assert(s.domain.buffers@[0].dtype == Storage::F32 && s.domain.buffers@[1].dtype
+        == Storage::F32);
+    lemma_identity_test_values(s, inp, &ex, word, result);
+    if copy || word != 0x3f800000 {
+        lemma_kernel_execution_intro(s, p, l, inp, ctx, mem, 4, events);
+    } else if kernel_satisfies_spec(s, p, l) {
+        lemma_kernel_outcome(s, p, l, inp, ctx, mem, 4, spec_trace_outcome(lines, ctx, init, 4));
     }
 }
 
