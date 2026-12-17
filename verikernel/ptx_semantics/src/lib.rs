@@ -30,6 +30,7 @@
 )]
 
 pub mod address;
+pub mod dispatch;
 pub mod effects;
 pub mod encoding;
 pub mod footprint;
