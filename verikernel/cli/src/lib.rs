@@ -13,12 +13,11 @@
     )
 )]
 
-//! Certified verification and compilation of VKIR or lifted PTX, plus the untrusted Rust
-//! math frontend that freezes the generic `OpSpec` data for inspection.
+//! Untrusted input conversion only. Inspection is not a certification or emission capability.
 
-pub mod certified;
-mod certified_backend;
 mod dyadic;
+mod inspect;
 pub mod math_frontend;
-mod ptxas;
-mod veriengine_adapter;
+mod ptx;
+
+pub use inspect::{Inspection, inspect};

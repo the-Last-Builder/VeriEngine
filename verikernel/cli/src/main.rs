@@ -12,88 +12,78 @@
     )
 )]
 
-//! Command-line interface to the certified checker and PTX emitter.
-
-use clap::Parser;
-use clap::error::ErrorKind;
+use clap::{Parser, Subcommand};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use verikernel_cli::certified::{Command, argument_error};
+use verikernel_cli::inspect;
 
 #[derive(Parser)]
-#[command(
-    name = "verikernel",
-    version,
-    about = "Certify VKIR or lifted PTX and emit canonical PTX or a zero-spill cubin"
-)]
+#[command(name = "verikernel", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
 
-fn main() -> ExitCode {
-    let outcome = match Cli::try_parse() {
-        Ok(cli) => cli.command.run(),
-        Err(err)
-            if matches!(
-                err.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            ) =>
-        {
-            eprint!("{err}");
-            return ExitCode::SUCCESS;
-        }
-        Err(err) => {
-            let command = match std::env::args_os()
-                .nth(1)
-                .as_deref()
-                .and_then(|s| s.to_str())
-            {
-                Some("compile") => "compile",
-                Some("verify") => "verify",
-                _ => "cli",
-            };
-            argument_error(
-                command,
-                err.to_string().trim().to_owned(),
-                std::env::args_os().any(|s| s == "--json"),
-            )
-        }
-    };
-    print!("{}", outcome.stdout);
-    ExitCode::from(outcome.exit_code)
+#[derive(Subcommand)]
+enum Command {
+    /// Parse inputs for inspection only. Does not verify, assemble or publish a kernel.
+    Inspect {
+        /// Canonical straight-line PTX 8.7 source.
+        #[arg(long)]
+        ptx: PathBuf,
+        /// Rust math functions (parsed, not executed).
+        #[arg(long)]
+        math: PathBuf,
+        /// Operator manifest JSON for the Rust functions.
+        #[arg(long)]
+        spec: PathBuf,
+        /// Launch JSON with entry, target_sm, block, grid and ordered {name, buffer} params.
+        #[arg(long)]
+        launch: PathBuf,
+    },
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn read(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))
+}
 
-    fn parse(args: &str) -> Result<Cli, clap::Error> {
-        Cli::try_parse_from(std::iter::once("verikernel").chain(args.split_ascii_whitespace()))
+fn run() -> Result<(), String> {
+    let Command::Inspect {
+        ptx,
+        math,
+        spec,
+        launch,
+    } = Cli::parse().command;
+    let inputs = inspect(&read(&ptx)?, &read(&math)?, &read(&spec)?, &read(&launch)?)?;
+    let launch = inputs.launch();
+    let spec = inputs.frozen().to_json_value();
+    println!("INSPECT ONLY · not verified");
+    println!(
+        "entry={} target={:?} block={:?} grid={:?}",
+        String::from_utf8_lossy(&launch.entry_name),
+        launch.target_arch,
+        launch.block,
+        launch.grid
+    );
+    for param in &launch.params {
+        println!(
+            "param[{}] {}: {:?}",
+            param.param_id,
+            String::from_utf8_lossy(&param.name),
+            param.kind
+        );
     }
+    println!("{:#?}\n{spec:#}", inputs.program());
+    Ok(())
+}
 
-    #[test]
-    fn both_commands_require_one_kernel_and_a_contract() {
-        for command in ["verify", "compile --out-cubin c"] {
-            let base = format!("{command} --spec s --launch l");
-            assert!(parse(&base).is_err());
-            assert!(parse(&format!("{base} --ptx p --ir i")).is_err());
-            for kernel in ["--ir i", "--ptx p"] {
-                assert!(parse(&format!("{command} {kernel} --spec s")).is_err());
-                assert!(parse(&format!("{command} {kernel} --launch l")).is_err());
-                parse(&format!(
-                    "{base} {kernel} --proof w --out-proof o --out-ptx p --json"
-                ))
-                .unwrap();
-            }
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("input error: {error}");
+            ExitCode::from(2)
         }
-        let projections = "verify --lifted --ptx p --spec s --launch l";
-        parse(projections).unwrap();
-        for flag in ["--proof", "--out-proof", "--out-ptx"] {
-            assert!(parse(&format!("{projections} {flag} path")).is_err());
-        }
-        assert!(parse("verify --lifted --ir i --spec s --launch l").is_err());
-        assert!(parse("compile --lifted --ptx p --spec s --launch l --out-cubin c").is_err());
-        assert!(parse("compile --ir i --spec s --launch l").is_err());
-        assert!(parse("verify --ir i --spec s --launch l --out-attestation a").is_err());
     }
 }
