@@ -1,0 +1,29 @@
+id: spec-purity
+valid:
+  - |
+    verus! {
+      #[derive(Debug, Copy, Clone)]
+      pub struct Dy { pub m: u32, pub e: i32 }
+      pub const HALF: Dy = Dy { m: 1, e: -1 };
+      impl Dy { pub open spec fn zero(self) -> bool { self.m == 0 } }
+      pub proof fn identity(x: int) ensures x + 0 == x {}
+      pub open spec fn values() -> Seq<int> { seq![1, 2] }
+    }
+invalid:
+  - 'pub fn run() {}'
+  - 'verus! { fn run() {} }'
+  - 'verus! { pub exec fn run() {} }'
+  - 'verus! { impl A { pub const fn new() -> Self { A } } }'
+  - 'verus! { impl A { fn hidden(&self) {} } }'
+  - 'verus! { impl Marker for A {} }'
+  - 'trait T { fn invoke(); }'
+  - 'verus! { pub const X: u64 = f(); }'
+  - 'verus! { const X: u32 = { 1 }; }'
+  - 'verus! { static X: u64 = 0; }'
+  - '#[cfg(test)] mod tests { fn hidden() {} }'
+  - 'verus! { #[cfg(any())] pub fn hidden() {} }'
+  - 'verus! { generate_code!(); }'
+  - 'verus! { pub open spec fn f() -> int { include!("ignored.rs") } }'
+  - 'macro_rules! run { () => { fn hidden() {} } }'
+  - 'verus! { enum E { X = compute() } }'
+  - 'verus! { pub const X: Dy = Dy { m: call(), e: 0 }; }'

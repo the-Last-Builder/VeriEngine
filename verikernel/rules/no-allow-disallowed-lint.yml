@@ -5,8 +5,8 @@ message: "Suppressing or downgrading required clippy redline lints (disallowed_t
 rule:
   any:
     - kind: attribute_item
-      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy::(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'
+      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy\s*::\s*(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'
     - kind: inner_attribute_item
-      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy::(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'
+      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy\s*::\s*(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'
     - kind: macro_definition
-      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy::(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'
+      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy\s*::\s*(disallowed[_-]types|disallowed[_-]methods|style|restriction|all)|warnings)\b'

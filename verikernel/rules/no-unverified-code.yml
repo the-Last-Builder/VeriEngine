@@ -4,51 +4,60 @@ severity: error
 message: "Verified sources must not inject unchecked code or require caller proofs on exported executable functions."
 rule:
   any:
-    # Executable clients can supply arbitrary input; only proof functions and
-    # non-exported helpers may require their callers to establish preconditions.
-    - all:
+    # Clients can supply arbitrary input. Only private helpers and ghost
+    # functions may require their callers to establish preconditions.
+    - kind: function_item
+      has:
+        kind: fn_qualifier
+        has: {kind: requires_clause}
+      not:
+        has: {kind: function_mode, regex: '^(proof|spec)$'}
+      any:
+        - has: {kind: visibility_modifier, regex: '^pub$'}
+        - inside: {kind: trait_item, stopBy: end}
+        - inside:
+            kind: impl_item
+            has: {field: trait, regex: '.'}
+            stopBy: end
+    - kind: function_signature_item
+    - kind: macro_definition
+    - kind: use_as_clause
+      has: {field: alias, regex: '^(verus|matches|seq|vec|map|set)$'}
+    - any:
         - kind: function_item
-        - has:
-            kind: visibility_modifier
-            regex: '^pub$'
-        - not:
-            has:
-              kind: function_mode
-              regex: '\b(proof|spec)\b'
-        - has:
-            kind: fn_qualifier
-            has:
-              kind: requires_clause
-    - all:
-        - any:
-            - kind: function_item
-            - kind: impl_item
-            - kind: trait_item
-            - kind: foreign_mod_item
-            - kind: static_item
-        - not:
-            inside:
-              kind: verus_block
-              stopBy: end
-        - not:
-            inside:
+        - kind: impl_item
+        - kind: trait_item
+        - kind: foreign_mod_item
+        - kind: static_item
+        - kind: const_item
+        - kind: macro_invocation
+      not:
+        any:
+          - inside: {kind: verus_block, stopBy: end}
+          - inside:
               kind: declaration_with_attrs
               has:
                 kind: attribute_item
                 regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
               stopBy: end
-    - all:
-        - kind: declaration_with_attrs
-        - has:
-            kind: attribute_item
-            regex: '^#\[\s*cfg\s*\([^)]*not\s*\(\s*(verus_only|verus_keep_ghost|verus_keep_ghost_body)\s*\)'
-        - not:
-            has:
-              kind: use_declaration
-    - kind: inner_attribute_item
-      regex: '^#!\[\s*cfg\s*\([^)]*not\s*\(\s*(verus_only|verus_keep_ghost|verus_keep_ghost_body)\s*\)'
-    - kind: macro_definition
+    # Verus must be a parsed verus_block, not an opaque token tree. Permit
+    # only value/proof macros inside functions, never item generators.
     - kind: macro_invocation
-      has:
-        field: macro
-        regex: '^(?:[A-Za-z_][A-Za-z0-9_]*::)?(include|include_str|include_bytes)$'
+      not:
+        all:
+          - inside: {kind: function_item, stopBy: end}
+          - has:
+              field: macro
+              regex: '^(matches|seq|map|set|vec|vstd::assert_sets_equal|assert|assert_eq|assert_ne|panic|format)$'
+    - kind: token_tree
+      inside: {kind: macro_invocation, stopBy: end}
+      regex: '\b(fn|impl|mod|trait|static|unsafe|include|include_str|include_bytes|cfg|cfg_attr|assume|admit|verifier|verus|macro_rules)\b'
+    # The pinned grammar splits real literal suffixes and broadcast braces.
+    # Reject all other unparsed verified syntax rather than skip coverage.
+    - kind: ERROR
+      not:
+        any:
+          - regex: '^([0-9]+(\.[0-9]+)?|real)$'
+            inside: {kind: function_item, stopBy: end}
+          - regex: '^[{}]$'
+            inside: {kind: broadcast_use}

@@ -8,7 +8,7 @@ rule:
     - kind: call_expression
       regex: '^(?:[A-Za-z_][A-Za-z0-9_]*::)*(assume|assume_|admit)\s*\('
     - kind: identifier
-      regex: '^(assume|assume_|admit)$'
+      regex: '^(r#)?(assume|assume_|admit|assume_specification)$'
     - pattern: assume_specification
     - kind: attribute
       regex: '(?:verifier|verus)\s*::\s*(?:(?:truncate|inline_air_stmt|skip|axiom|internal)\b|rlimit\s*\(\s*infinity\s*\))'

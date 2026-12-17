@@ -1,0 +1,50 @@
+id: spec-purity
+language: verus
+severity: error
+message: "Specifications allow data and verified spec/proof functions only, including under cfg."
+rule:
+  any:
+    - kind: function_item
+      not:
+        has:
+          kind: function_mode
+          regex: '^(spec|proof)$'
+    - kind: function_signature_item
+    - kind: function_modifiers
+    - any:
+        - kind: call_expression
+        - kind: closure_expression
+        - kind: block
+      not:
+        inside: {kind: function_item, stopBy: end}
+    - kind: static_item
+    - kind: foreign_mod_item
+    - kind: trait_item
+    - kind: impl_item
+      has: {field: trait, regex: '.'}
+    - kind: macro_definition
+    - kind: macro_invocation
+      not:
+        all:
+          - has: {field: macro, regex: '^(seq|set|map|matches)$'}
+          - inside: {kind: function_item, stopBy: end}
+    # Data constants are literals, not calls, computations, closures or blocks.
+    - kind: const_assign_or_spec
+      has:
+        stopBy: end
+        not:
+          any:
+            - regex: '^[=,:;{}-]$'
+            - kind: integer_literal
+            - kind: boolean_literal
+            - kind: unary_expression
+              regex: '^-\s*[0-9]'
+            - kind: struct_expression
+            - kind: type_identifier
+            - kind: field_initializer_list
+            - kind: field_initializer
+            - kind: field_identifier
+            - kind: line_comment
+            - kind: block_comment
+    - kind: attribute
+      regex: '^(test\b|cfg\s*\(\s*test\b)'

@@ -1,0 +1,17 @@
+id: no-code-injection
+language: verus
+severity: error
+message: "Only conventional Rust module paths are audited. Do not load code or link native objects."
+rule:
+  any:
+    - kind: attribute
+      has:
+        kind: identifier
+        regex: '^(r#)?(path|link|link_name|link_section)$'
+        stopBy: end
+    - kind: macro_invocation
+      has: {field: macro, regex: '\binclude$'}
+    - kind: use_as_clause
+      has: {field: path, regex: '\binclude$'}
+    - kind: macro_definition
+      regex: '(?s)\binclude\s*!|\bpath\s*='

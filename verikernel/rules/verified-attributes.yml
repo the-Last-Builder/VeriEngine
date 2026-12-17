@@ -1,0 +1,13 @@
+id: verified-attributes
+language: verus
+severity: error
+message: "Unreviewed verifier, cfg or code-generating attribute. Only structural data derives are audited."
+rule:
+  kind: attribute
+  not:
+    any:
+      - regex: '^derive\s*\(\s*(?:(?:Clone|Copy|Debug|Eq|PartialEq)\s*,\s*)*(?:Clone|Copy|Debug|Eq|PartialEq)\s*,?\s*\)$'
+      - regex: '^cfg\s*\(\s*(verus_only|test)\s*\)$'
+      - regex: '^cfg_attr\s*\(\s*not\s*\(\s*verus_only\s*\)\s*,\s*allow\s*\([\w\s,:]+\)\s*,?\s*\)$'
+      - regex: '^(allow|deny|forbid)\s*\([\w\s,:]+\)$'
+      - regex: '^(test|trigger|verifier::opaque|verifier::loop_isolation\(false\))$'

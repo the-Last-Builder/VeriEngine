@@ -1,0 +1,15 @@
+id: verified-attributes
+valid:
+  - |
+    #![forbid(unsafe_code)]
+    #![cfg_attr(not(verus_only), allow(dead_code, unused_imports,))]
+    #[cfg(verus_only)] mod lemmas;
+    verus! { #[derive(Debug,Copy, Clone, Eq, PartialEq)] pub struct Data; }
+invalid:
+  - '#[derive(Default)] struct Runtime;'
+  - '#[derive(MyMacro)] struct Runtime;'
+  - '#[cfg_attr(not(verus_only), verifier::external)] fn outside() {}'
+  - '#[cfg(any(test,not(verus_only)))] fn hidden() {}'
+  - '#[cfg(not(verus_keep_ghost))] mod alternate;'
+  - '#[verifier::ignore] pub fn hidden() {}'
+  - '#[verifier::external_body] pub fn check() {}'

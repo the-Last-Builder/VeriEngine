@@ -9,6 +9,12 @@ valid:
       pub proof fn lemma(x: int) requires x > 0, {}
       pub(crate) fn helper(x: u32) requires x > 0, {}
     }
+  - |
+    verus! {
+      broadcast use {law1, law2};
+      pub open spec fn half() -> real { 0.5real }
+    }
+  - '#[cfg(test)] mod tests { #[test] fn ordinary_unit_test() {} }'
 invalid:
   - |
     verus! {
@@ -21,3 +27,12 @@ invalid:
     pub fn outside_verus(x: u32) -> u32 { x }
   - |
     macro_rules! bad_macro { () => {} }
+  - 'verus! { impl A { pub exec fn check(x: int) requires x > 0, {} } }'
+  - 'verus! { pub trait T { fn check(x: int) requires x > 0; } }'
+  - 'verus! { impl T for A { fn check(x: int) requires x > 0, {} } }'
+  - 'const INJECT: u64 = hidden();'
+  - 'verus! { generate!(); }'
+  - '#[cfg(verus_only)] verus! { pub fn opaque() {} }'
+  - 'use std::include as verus;'
+  - 'verus! { pub fn f() { let v = vec![include!("foo.rs")]; } }'
+  - 'verus! { pub fn broken( { }'

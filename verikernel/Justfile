@@ -1,7 +1,7 @@
 # Run inside the pinned verification container, or use `just check verikernel` from the root.
 
 verus_sources := "spec_model/src hardware_numerics/src ptx_semantics/src certified/src"
-rust_packages := "-p verikernel-spec-io -p verikernel-synth -p verikernel-dsl -p verikernel-sim -p verikernel-cli"
+rust_packages := "-p verikernel-dsl -p verikernel-sim -p verikernel-cli"
 all_packages := "-p verikernel-spec-model -p verikernel-hardware-numerics -p verikernel-ptx-semantics -p verikernel-certified " + rust_packages
 
 default:
@@ -9,20 +9,21 @@ default:
 
 # Verify each specification and the certified checker with Z3.
 verify:
-    cargo verus verify --offline --fwd-verus-args-to roots -p verikernel-spec-model -- -V spinoff-all --no-cheating
-    cargo verus verify --offline --fwd-verus-args-to roots -p verikernel-hardware-numerics -- -V spinoff-all --no-cheating
-    cargo verus verify --offline --fwd-verus-args-to roots -p verikernel-ptx-semantics -- -V spinoff-all --no-cheating
-    cargo verus verify --offline --fwd-verus-args-to roots -p verikernel-certified -- -V spinoff-all --no-cheating
+    cargo verus verify --locked --offline --fwd-verus-args-to roots -p verikernel-spec-model -- -V spinoff-all --no-cheating
+    cargo verus verify --locked --offline --fwd-verus-args-to roots -p verikernel-hardware-numerics -- -V spinoff-all --no-cheating
+    cargo verus verify --locked --offline --fwd-verus-args-to roots -p verikernel-ptx-semantics -- -V spinoff-all --no-cheating
+    cargo verus verify --locked --offline --fwd-verus-args-to roots -p verikernel-certified -- -V spinoff-all --no-cheating
 
 # Diagnostic only: Verus rejects --verify-module with --no-cheating.
 focus crate mod *args:
-    cargo verus focus --offline --target-dir target/focus -p {{crate}} -- -V spinoff-all --time-expanded --verify-module {{mod}} {{args}}
+    cargo verus focus --locked --offline --target-dir ../target/verikernel-focus -p {{crate}} -- -V spinoff-all --time-expanded --verify-module {{mod}} {{args}}
 
 audit-rules:
     ast-grep test --custom-languages allow --skip-snapshot-tests
 
 audit: audit-rules
     ./scripts/audit-tcb.sh
+    bash rule-tests/audit-negative.sh
 
 fmt:
     find {{verus_sources}} -name '*.rs' -exec verusfmt {} +
@@ -34,12 +35,26 @@ fmt-check:
 
 # Compile the flagship cubins and runner without a GPU; the harness uses temporary directories.
 check-hw-harness:
-    PYTHONDONTWRITEBYTECODE=1 python3 scripts/sota_flagship_bench.py --arch sm_90a --compile-only
-    PYTHONDONTWRITEBYTECODE=1 python3 scripts/sota_flagship_bench.py --arch sm_120a --compile-only
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    for suite in gemm attention; do
+        cargo test --offline --locked -p verikernel-sim --test "$suite" flagship_assembles -- --format pretty | tee "$tmp/$suite.log"
+        grep -Eq '^test [^ ]*flagship_assembles[^ ]* \.\.\. ok$' "$tmp/$suite.log" || {
+            echo "No flagship_assembles test passed in $suite" >&2
+            exit 1
+        }
+    done
+    cuda_root=$(dirname "$(dirname "$(realpath "$(command -v nvcc)")")")
+    for arch in sm_90a sm_120a; do
+        nvcc -O3 -std=c++17 -arch="$arch" ../tools/ptx-sim/sota_driver_cublaslt_runner.cu \
+            -o "$tmp/runner_$arch" -L"$cuda_root/lib64/stubs" -lcuda -lcublasLt
+    done
 
 cargo-check: check-hw-harness
-    cargo clippy --offline {{all_packages}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
-    cargo test --offline {{all_packages}}
+    cargo clippy --offline --locked {{all_packages}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
+    cargo test --offline --locked {{all_packages}}
 
 # Full formal and CPU gate.
-check: verify audit fmt-check cargo-check
+check: audit verify fmt-check cargo-check
