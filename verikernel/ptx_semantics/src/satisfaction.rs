@@ -26,6 +26,7 @@ use verikernel_spec_model::{CoreDy, CoreLaunch, CoreParamKind, DimExpr};
 use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
 
+pub mod binding;
 pub mod grid;
 
 verus! {
@@ -599,8 +600,8 @@ pub proof fn lemma_u32_store_readback(mem: Map<int, int>, addr: int, word: int)
     assert(0 <= word / 16777216 < 256);
 }
 
-/// Construct one binding for any legal one-word input and one-word output. The particular
-/// addresses here are used only for existence; execution still ranges over every binding.
+/// Specialize the vector realization to one input and one output word. The particular
+/// addresses are used only for existence; execution still ranges over every binding.
 pub proof fn lemma_f32_singleton_binding(s: &OpSpec, l: &CoreLaunch, inp: &InputState)
     requires
         f32_launch_valid(s, l),
@@ -613,42 +614,20 @@ pub proof fn lemma_f32_singleton_binding(s: &OpSpec, l: &CoreLaunch, inp: &Input
     ensures
         exists|ctx: ThreadContext, mem: Map<int, int>| kernel_binding(s, l, inp, ctx, mem),
 {
-    let pos = seq![0int];
-    let word = old_bits(inp, 0, pos);
-    assert(l.params@[0].param_id == 0 && l.params@[1].param_id == 1);
-    assert(buffer_input_ok(s, inp, 0));
-    let t = (inp.tensors)(0);
-    assert(word == (t.at)(pos));
-    assert(Storage::F32.finite(word));
-    lemma2_to64();
-    lemma_u32_store_readback(Map::empty(), 4, word);
-    let mem = spec_store_u32_le(Map::empty(), 4, word);
-    assert(spec_mem_well_formed(mem)) by {
-        assert forall|k: int| #[trigger] mem.dom().contains(k) implies 0 <= k < 18446744073709551616
-            && 0 <= mem[k] < 256 by {
-            assert(k == 4 || k == 5 || k == 6 || k == 7);
-        }
-    }
     // [4, 8) is initialized from the input, [8, 12) is absent. A proof
     // that relies on the output already holding zero would fail here; one
     // that relies on its absence would fail for other legal bindings.
-    let ctx = ThreadContext {
-        target_arch: l.target_arch,
-        scalar_choices: |_: nat| 0int,
-        coords: single_thread_coords(),
-        params_u32: Map::empty(),
-        params_u64: Map::empty().insert(0u32, 4u64).insert(1u32, 8u64),
-    };
-    assert forall|b: u32, pos2: Shape| #[trigger]
-        f32_cell(s, inp, b, pos2) && readable_buffer(s, b as int) implies {
-        let addr = f32_address(ctx, b, pos2);
-        &&& spec_bytes_initialized(mem, addr, 4)
-        &&& spec_load_u32_le(mem, addr) == old_bits(inp, b as int, pos2)
-    } by {
-        assert(b == 0);
-        assert(pos2[0] == 0);
-        assert(pos2 =~= pos);
-    }
+    let (ctx, mem) = binding::lemma_f32_vector_binding(
+        s,
+        inp,
+        l.params@,
+        0,
+        1,
+        1,
+        l.target_arch,
+        single_thread_coords(),
+        |_: nat| 0int,
+    );
     assert(kernel_binding(s, l, inp, ctx, mem));
 }
 
