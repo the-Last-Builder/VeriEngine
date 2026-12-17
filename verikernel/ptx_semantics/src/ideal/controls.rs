@@ -1,7 +1,12 @@
-//! Transfer facts, independent of whether an arithmetic instruction can physically step.
+//! Exact transfer controls and a fetched FMA, maximum and store on one physical trace.
 use super::*;
+use crate::operational::scalar::*;
+use verikernel_hardware_numerics::scalar::rounding::*;
+use verikernel_hardware_numerics::scalar::*;
+use verikernel_hardware_numerics::{spec_hw_f32_finite, spec_hw_profile};
+use verikernel_spec_model::number::*;
 use verikernel_spec_model::opspec::{TolerancePolicy, ToleranceScale};
-use verikernel_spec_model::CoreDy;
+use verikernel_spec_model::{CoreDy, TargetArch};
 
 verus! {
 
@@ -99,6 +104,179 @@ proof fn lemma_half_ulp_transfer(bit: bool)
     assert(ideal_transfer(fma(3), s, empty_ideal()) == Some(with_result(1real)));
     assert(with_result(1real).regs[0] == 1real);
     assert(with_result(1real + two(-24)).regs[0] == 1real + two(-24));
+}
+
+/// Both the half-ulp tie and adding zero round to one, regardless of the request.
+proof fn lemma_one_results(arch: TargetArch, request: int, c: int)
+    requires
+        c == 0x33800000 || c == 0,
+    ensures
+        spec_resolve_scalar(fma_rn_f32(arch, 0x3f800000, 0x3f800000, c), request) == Ok(
+            0x3f800000int,
+        ),
+        spec_resolve_scalar(max_f32(arch, 0x3f800000, 0x3f800000), request) == Ok(0x3f800000int),
+{
+    reveal(vstd::arithmetic::power::pow);
+    reveal(dy_int_to_rat);
+    reveal(dy_to_rat);
+    reveal(rat_mul);
+    reveal(rat_add);
+    reveal(rat_sub);
+    reveal(rat_abs);
+    reveal(rat_lt);
+    reveal(rat_le);
+    assert({
+        let t = Storage::F32;
+        let one = 0x3f800000int;
+        let tie = fma_exact(one, one, 0x33800000);
+        let unchanged = fma_exact(one, one, 0);
+        &&& t.sign_bit() == 0x80000000
+        &&& t.castable(rat_real(tie)) && rn_cell(t, one, tie, false)
+        &&& t.castable(rat_real(unchanged)) && rn_cell(t, one, unchanged, false)
+        &&& spec_hw_f32_finite(spec_hw_profile(TargetArch::Sm90a), binary_value(t, one))
+    }) by (compute);
+    let one = 0x3f800000int;
+    assert(spec_hw_profile(arch).f32_max_finite == spec_hw_profile(
+        TargetArch::Sm90a,
+    ).f32_max_finite);
+    lemma_operands();
+    lemma_fma_exact(one, one, c);
+    let y = lemma_fma_singleton(arch, one, one, c);
+    lemma_rn_cell_unique(y, one, fma_exact(one, one, c), false);
+    lemma_resolve_scalar(fma_rn_f32(arch, one, one, c), request);
+    let maximum = max_f32(arch, one, one);
+    assert(maximum.allows(one));
+    lemma_resolve_scalar(maximum, request);
+    assert(spec_resolve_scalar(maximum, request) is Ok);
+}
+
+spec fn arithmetic_lines(increment: bool) -> Seq<FlatPtxLine> {
+    let left = RegF32 { id: 1 };
+    let right = RegF32 { id: 0 };
+    let fused = fma(
+        if increment {
+            2
+        } else {
+            3
+        },
+    );
+    let maximum = KernelInst::MaxF32 { dst_f: left, lhs_f: left, rhs_f: right };
+    let store = KernelInst::StGlobalF32 { addr_rd: Reg64 { id: 0 }, val_f: left };
+    seq![
+        FlatPtxLine::Inst { inst: fused },
+        FlatPtxLine::Inst { inst: maximum },
+        FlatPtxLine::Inst { inst: store },
+        FlatPtxLine::Ret,
+    ]
+}
+
+proof fn lemma_half_ulp_steps(ctx: ThreadContext, increment: bool)
+    ensures
+        ({
+            let lines = arithmetic_lines(increment);
+            let s = operands(true);
+            let end = spec_trace_state_after(lines, ctx, s, 3);
+            &&& spec_trace_ends(lines, ctx, s, 3, StepOutcome::Terminated(end))
+            &&& spec_trace_state_after(lines, ctx, s, 1) == (ThreadState {
+                pc: 1,
+                scalar_ordinal: 1,
+                ..s
+            })
+            &&& spec_trace_state_after(lines, ctx, s, 2) == (ThreadState {
+                pc: 2,
+                scalar_ordinal: 2,
+                ..s
+            })
+            &&& end == (ThreadState { pc: 3, scalar_ordinal: 2, ..s })
+        }),
+{
+    hide(fma_rn_f32);
+    hide(max_f32);
+    hide(spec_resolve_scalar);
+    hide(spec_store_u32_le);
+    reveal(spec_scalar_result);
+    let s = operands(true);
+    let lines = arithmetic_lines(increment);
+    let fused = lines[0]->Inst_inst;
+    let maximum = lines[1]->Inst_inst;
+    let left = RegF32 { id: 1 };
+    let right = RegF32 { id: 0 };
+    let one = 0x3f800000int;
+    let c = if increment {
+        0x33800000int
+    } else {
+        0int
+    };
+    lemma_one_results(ctx.target_arch, (ctx.scalar_choices)(0), c);
+    lemma_one_results(ctx.target_arch, (ctx.scalar_choices)(1), c);
+    assert(spec_supported_inst(fused) && spec_supported_inst(maximum) && !transport_lines(lines));
+    lemma_scalar_step(lines, ctx, s, fused, right, 0);
+    let a = spec_next_state(lines, ctx, s);
+    assert(spec_step(lines, ctx, s) == StepOutcome::Next(a));
+    assert(a.pc == 1 && a.scalar_ordinal == 1 && a.f[0] == Some(one));
+    lemma_scalar_step(lines, ctx, a, maximum, left, 1);
+    let b = spec_next_state(lines, ctx, a);
+    assert(spec_step(lines, ctx, a) == StepOutcome::Next(b));
+    assert(b.pc == 2 && b.scalar_ordinal == 2 && b.f[1] == Some(one));
+    let end = spec_next_state(lines, ctx, b);
+    assert(spec_step(lines, ctx, b) == StepOutcome::Next(end));
+    assert(spec_step(lines, ctx, end) == StepOutcome::Terminated(end));
+    assert(a.f =~= s.f);
+    assert(b.f =~= s.f);
+    assert(end.mem == s.mem) by {
+        reveal(spec_store_u32_le);
+        assert(spec_store_u32_le(s.mem, 4, one) =~= s.mem);
+    }
+    reveal_with_fuel(spec_trace_ends, 4);
+    reveal_with_fuel(spec_trace_state_after, 4);
+    assert(spec_trace_ends(lines, ctx, s, 3, StepOutcome::Terminated(end)));
+    assert(spec_trace_state_after(lines, ctx, s, 3) == end);
+}
+
+/// Alias both destinations. Max sees equal physical words, but its right operand
+/// carries the exact increment, which must survive even a same-bits store.
+proof fn lemma_half_ulp_trace(ctx: ThreadContext, increment: bool) {
+    hide(spec_step);
+    hide(Storage::finite);
+    hide(Storage::decode);
+    let lines = arithmetic_lines(increment);
+    let s = operands(true);
+    let a = spec_trace_state_after(lines, ctx, s, 1);
+    let end = spec_trace_state_after(lines, ctx, s, 3);
+    let left = RegF32 { id: 1 };
+    let right = RegF32 { id: 0 };
+    lemma_half_ulp_steps(ctx, increment);
+    lemma_trace_successful_prefix(lines, ctx, s, 3, StepOutcome::Terminated(end));
+    assert(!spec_is_next(lines, ctx, end)) by {
+        reveal(spec_step);
+    }
+    assert(spec_state_well_formed(s));
+    assert(spec_load_u32_le(end.mem, 4) == 0x3f800000);
+    lemma_operands();
+    lemma_half_ulp_transfer(true);
+    let formula = 1real + two(-24);
+    let x = if increment {
+        formula
+    } else {
+        1real
+    };
+    let v = with_result(x);
+    let m = IdealValues { regs: v.regs.insert(1, x), ..v };
+    let stored = IdealValues { words: m.words.insert(4, x), ..m };
+    assert(ideal_after(lines, ctx, s, 0) == Some(empty_ideal()));
+    assert(ideal_after(lines, ctx, s, 1) == Some(v));
+    assert(ideal_reg(a, v, right) == Some(x));
+    assert(ideal_reg(a, v, left) == Some(1real));
+    assert(ideal_after(lines, ctx, s, 2) == Some(m));
+    assert(ideal_after(lines, ctx, s, 3) == Some(stored));
+    assert(ideal_after(lines, ctx, s, 4) is None);
+    reveal_with_fuel(spec_bytes_initialized, 5);
+    assert(ideal_word(end, stored, 4) == Some(x));
+    assert(ideal_word(end, stored, 4) == Some(formula) <==> increment);
+    let observed = Storage::F32.decode(spec_load_u32_le(end.mem, 4));
+    assert(observed != formula);
+    assert(tolerance_holds(&absolute_budget((-24) as i64), observed, exact(formula)));
+    assert(!tolerance_holds(&absolute_budget((-25) as i64), observed, exact(formula)));
 }
 
 /// The next FMA accumulates both increments. Max must distinguish two different
