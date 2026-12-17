@@ -1,4 +1,4 @@
-//! Mathematical contract of the singleton F32 copy. No machine or launch assumptions.
+//! Mathematical contracts of singleton and vector F32 copies. No machine or launch assumptions.
 use verikernel_spec_model::opspec::expr::*;
 use verikernel_spec_model::opspec::semantics::*;
 use verikernel_spec_model::opspec::tensor::*;
@@ -10,26 +10,31 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(super) open spec fn copy_buffer(b: &BufferDecl) -> bool {
+pub(super) open spec fn copy_buffer_at_length(b: &BufferDecl, count: u64) -> bool {
     &&& b.dtype == Storage::F32
-    &&& b.shape@ == seq![Extent::Const { val: 1 }]
+    &&& b.shape@ == seq![Extent::Const { val: count }]
     &&& b.value_range is None
     &&& b.elem_invariant is None
 }
 
-pub(super) open spec fn copy_spec(s: &OpSpec) -> bool {
+pub(super) open spec fn copy_buffer(b: &BufferDecl) -> bool {
+    copy_buffer_at_length(b, 1)
+}
+
+pub(super) open spec fn copy_fields(s: &OpSpec, count: u64, read_index: Expr) -> bool {
     let zero = CoreDy { m: 0, e: 0 };
     &&& s.domain.dims@.len() == 0
     &&& s.domain.scalars@.len() == 0
     &&& s.domain.constraints@.len() == 0
     &&& s.domain.buffers@.len() == 2
-    &&& copy_buffer(&s.domain.buffers@[0]) && copy_buffer(&s.domain.buffers@[1])
+    &&& copy_buffer_at_length(&s.domain.buffers@[0], count)
+    &&& copy_buffer_at_length(&s.domain.buffers@[1], count)
     &&& s.effects.access@ == seq![Access::In, Access::Out]
     &&& s.effects.null_slot_protected@ == seq![false, false]
     &&& s.math.outputs@.len() == 1
     &&& s.math.outputs@[0].target == 1
     &&& match s.math.outputs@[0].body {
-        Expr::Read { buf, index } => buf == 0 && *index == (Expr::IntLit { int_val: 0 }),
+        Expr::Read { buf, index } => buf == 0 && *index == read_index,
         _ => false,
     }
     &&& s.numerics.mode == Mode::ExactAlgebraic
@@ -39,6 +44,20 @@ pub(super) open spec fn copy_spec(s: &OpSpec) -> bool {
         TolerancePolicy::Bounded { abs_tol: zero, rel_tol: zero, scale: ToleranceScale::Exact },
     )
     &&& s.numerics.output_tolerance@ == seq![None, None]
+}
+
+pub(super) open spec fn copy_spec(s: &OpSpec) -> bool {
+    copy_fields(s, 1, Expr::IntLit { int_val: 0 })
+}
+
+pub(super) open spec fn vector_copy_spec(s: &OpSpec, count: u64) -> bool {
+    &&& 1 <= count <= 4294967296
+    &&& copy_fields(s, count, Expr::Coord { axis: 0 })
+}
+
+// Both index expressions select the current position on their respective domains.
+spec fn copy_at_length(s: &OpSpec, count: u64) -> bool {
+    (count == 1 && copy_spec(s)) || vector_copy_spec(s, count)
 }
 
 proof fn lemma_zero_dyadic()
@@ -56,20 +75,20 @@ proof fn lemma_zero_dyadic()
     ;
 }
 
-proof fn lemma_copy_shape(s: &OpSpec, inp: &InputState)
+proof fn lemma_copy_shape(s: &OpSpec, count: u64, inp: &InputState)
     requires
-        copy_spec(s),
+        copy_at_length(s, count),
     ensures
-        buffer_shape(s, inp, 0) == seq![1int],
-        buffer_shape(s, inp, 1) == seq![1int],
+        buffer_shape(s, inp, 0) == seq![count as int],
+        buffer_shape(s, inp, 1) == seq![count as int],
 {
-    assert(buffer_shape(s, inp, 0) =~= seq![1int]);
-    assert(buffer_shape(s, inp, 1) =~= seq![1int]);
+    assert(buffer_shape(s, inp, 0) =~= seq![count as int]);
+    assert(buffer_shape(s, inp, 1) =~= seq![count as int]);
 }
 
-proof fn lemma_copy_well_formed(s: &OpSpec)
+proof fn lemma_copy_well_formed(s: &OpSpec, count: u64)
     requires
-        copy_spec(s),
+        copy_at_length(s, count),
     ensures
         well_formed(s),
 {
@@ -86,12 +105,31 @@ proof fn lemma_copy_well_formed(s: &OpSpec)
     assert(math_well_formed(s));
 }
 
-spec fn copy_input(bits: int) -> InputState {
+spec fn copy_tensor_input(count: u64, at: spec_fn(Shape) -> int) -> InputState {
     InputState {
         dims: |_: u32| 0int,
         scalar_bits: |_: u32| 0int,
-        tensors: |_: u32| bit_tensor(seq![1int], true, |_: Shape| bits),
+        tensors: |_: u32| bit_tensor(seq![count as int], true, at),
     }
+}
+
+proof fn lemma_copy_tensor_input(s: &OpSpec, count: u64, at: spec_fn(Shape) -> int)
+    requires
+        copy_at_length(s, count),
+        forall|p: Shape| inside(seq![count as int], p) ==> Storage::F32.finite(#[trigger] at(p)),
+    ensures
+        input_valid(s, &copy_tensor_input(count, at)),
+{
+    let inp = copy_tensor_input(count, at);
+    lemma_copy_well_formed(s, count);
+    lemma_copy_shape(s, count, &inp);
+    assert(buffer_input_ok(s, &inp, 0));
+    assert(buffer_input_ok(s, &inp, 1));
+    assert(domain_assumptions(s, &inp));
+}
+
+spec fn copy_input(bits: int) -> InputState {
+    copy_tensor_input(1, |_: Shape| bits)
 }
 
 proof fn lemma_copy_input(s: &OpSpec, bits: int)
@@ -102,13 +140,38 @@ proof fn lemma_copy_input(s: &OpSpec, bits: int)
         input_valid(s, &copy_input(bits)),
         old_bits(&copy_input(bits), 0, seq![0int]) == bits,
 {
-    lemma_copy_well_formed(s);
-    lemma_copy_shape(s, &copy_input(bits));
-    assert(buffer_input_ok(s, &copy_input(bits), 0));
-    assert(buffer_input_ok(s, &copy_input(bits), 1));
-    assert(domain_assumptions(s, &copy_input(bits)));
+    lemma_copy_tensor_input(s, 1, |_: Shape| bits);
 }
 
+proof fn lemma_copy_read_at(s: &OpSpec, count: u64, inp: &InputState, pos: Shape)
+    requires
+        copy_at_length(s, count),
+        input_valid(s, inp),
+        inside(seq![count as int], pos),
+    ensures
+        Storage::F32.finite(old_bits(inp, 0, pos)),
+        eval_expr(s, inp, pos, seq![], &s.math.outputs@[0].body) == Value::Real(
+            exact(Storage::F32.decode(old_bits(inp, 0, pos))),
+        ),
+{
+    lemma_copy_shape(s, count, inp);
+    let sh = seq![count as int];
+    assert(buffer_input_ok(s, inp, 0));
+    assert(0 <= pos[0] < count);
+    assert(old_bits(inp, 0, pos) == ((inp.tensors)(0).at)(pos));
+    assert(Storage::F32.finite(old_bits(inp, 0, pos)));
+    reveal_with_fuel(size, 2);
+    assert(size(sh.skip(1)) == 1);
+    vstd::arithmetic::mul::lemma_mul_basics(count as int);
+    assert(size(sh) == count);
+    vstd::arithmetic::div_mod::lemma_small_mod(pos[0] as nat, count as nat);
+    assert(pos[0] % (count as int) == pos[0]);
+    assert(coord(sh, pos[0])[0] == pos[0]);
+    assert(coord(sh, pos[0]) =~= pos);
+    reveal_with_fuel(eval_expr, 2);
+}
+
+// The singleton's literal index is independent of the evaluation coordinates.
 proof fn lemma_copy_read(s: &OpSpec, inp: &InputState, p: Shape)
     requires
         copy_spec(s),
@@ -119,35 +182,70 @@ proof fn lemma_copy_read(s: &OpSpec, inp: &InputState, p: Shape)
             exact(Storage::F32.decode(old_bits(inp, 0, seq![0int]))),
         ),
 {
-    lemma_copy_shape(s, inp);
-    let sh = seq![1int];
-    let pos = seq![0int];
-    assert(buffer_input_ok(s, inp, 0));
-    assert(inside(sh, pos));
-    assert(old_bits(inp, 0, pos) == ((inp.tensors)(0).at)(pos));
-    assert(Storage::F32.finite(old_bits(inp, 0, pos)));
-    reveal_with_fuel(size, 2);
-    assert(size(sh.skip(1)) == 1);
-    vstd::arithmetic::mul::lemma_mul_basics(1);
-    assert(size(sh) == 1);
-    assert(coord(sh, 0) =~= pos);
+    lemma_copy_read_at(s, 1, inp, seq![0int]);
     reveal_with_fuel(eval_expr, 2);
 }
 
-proof fn lemma_copy_defined(s: &OpSpec, inp: &InputState)
+pub(super) proof fn lemma_vector_copy_read(s: &OpSpec, count: u64, inp: &InputState, pos: Shape)
     requires
-        copy_spec(s),
+        vector_copy_spec(s, count),
+        input_valid(s, inp),
+        inside(seq![count as int], pos),
+    ensures
+        Storage::F32.finite(old_bits(inp, 0, pos)),
+        eval_expr(s, inp, pos, seq![], &s.math.outputs@[0].body) == Value::Real(
+            exact(Storage::F32.decode(old_bits(inp, 0, pos))),
+        ),
+{
+    lemma_copy_read_at(s, count, inp, pos);
+}
+
+proof fn lemma_copy_defined(s: &OpSpec, count: u64, inp: &InputState)
+    requires
+        copy_at_length(s, count),
         input_valid(s, inp),
     ensures
         outputs_defined(s, inp),
 {
-    lemma_copy_shape(s, inp);
+    lemma_copy_shape(s, count, inp);
     assert(positive(buffer_shape(s, inp, 1)));
-    assert forall|p: Shape| #[trigger] inside(seq![1int], p) implies reference_value_defined(
+    assert forall|p: Shape| #[trigger]
+        inside(seq![count as int], p) implies reference_value_defined(
         Storage::F32,
         eval_expr(s, inp, p, seq![], &s.math.outputs@[0].body),
     ) by {
-        lemma_copy_read(s, inp, p);
+        lemma_copy_read_at(s, count, inp, p);
+    }
+}
+
+proof fn lemma_copy_at_length_valid(s: &OpSpec, count: u64)
+    requires
+        copy_at_length(s, count),
+    ensures
+        spec_valid(s),
+        forall|inp: InputState| #[trigger]
+            input_valid(s, &inp) ==> buffer_shape(s, &inp, 0) == seq![count as int] && buffer_shape(
+                s,
+                &inp,
+                1,
+            ) == seq![count as int],
+{
+    hide(well_formed);
+    hide(domain_assumptions);
+    hide(outputs_defined);
+    lemma2_to64();
+    lemma_copy_tensor_input(s, count, |_: Shape| 0int);
+    assert(input_domain_nonempty(s));
+    assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies buffer_shape(s, &inp, 0)
+        == seq![count as int] && buffer_shape(s, &inp, 1) == seq![count as int] by {
+        lemma_copy_shape(s, count, &inp);
+    }
+    assert forall|inp: InputState|
+        domain_assumptions(s, &inp) && constraints_hold(s, &inp) implies outputs_defined(
+        s,
+        &inp,
+    ) by {
+        lemma_copy_defined(s, count, &inp);
     }
 }
 
@@ -166,23 +264,25 @@ pub(super) proof fn lemma_copy_valid(s: &OpSpec)
                 1,
             ) == seq![1int],
 {
-    hide(well_formed);
-    hide(domain_assumptions);
-    hide(outputs_defined);
-    lemma2_to64();
-    lemma_copy_input(s, 0);
-    assert(input_domain_nonempty(s));
-    assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies buffer_shape(s, &inp, 0)
-        == seq![1int] && buffer_shape(s, &inp, 1) == seq![1int] by {
-        lemma_copy_shape(s, &inp);
-    }
-    assert forall|inp: InputState|
-        domain_assumptions(s, &inp) && constraints_hold(s, &inp) implies outputs_defined(
-        s,
-        &inp,
-    ) by {
-        lemma_copy_defined(s, &inp);
-    }
+    lemma_copy_at_length_valid(s, 1);
+}
+
+pub(super) proof fn lemma_vector_copy_valid(s: &OpSpec, count: u64)
+    requires
+        vector_copy_spec(s, count),
+    ensures
+        spec_valid(s),
+        well_formed(s),
+        input_domain_nonempty(s),
+        formula_defined(s),
+        forall|inp: InputState| #[trigger]
+            input_valid(s, &inp) ==> buffer_shape(s, &inp, 0) == seq![count as int] && buffer_shape(
+                s,
+                &inp,
+                1,
+            ) == seq![count as int],
+{
+    lemma_copy_at_length_valid(s, count);
 }
 
 proof fn lemma_f32_scale(e: int)
@@ -277,6 +377,56 @@ pub(super) proof fn lemma_singleton_position()
 }
 
 /// The zero bounded budget compares decoded values, so it allows either sign of zero.
+proof fn lemma_copy_value_ok(s: &OpSpec, count: u64, inp: &InputState, exec: &Execution, pos: Shape)
+    requires
+        copy_at_length(s, count),
+        input_valid(s, inp),
+        inside(seq![count as int], pos),
+    ensures
+        output_value_ok(s, inp, exec, 1, pos, &s.math.outputs@[0].body) == {
+            let observed = (exec.bits)(1, pos);
+            Storage::F32.finite(observed) && Storage::F32.decode(observed) == Storage::F32.decode(
+                old_bits(inp, 0, pos),
+            )
+        },
+{
+    lemma_copy_read_at(s, count, inp, pos);
+    lemma_finite_f32_castable(old_bits(inp, 0, pos));
+    lemma_zero_dyadic();
+    assert(reference_finite_storable(
+        Storage::F32,
+        eval_expr(s, inp, pos, seq![], &s.math.outputs@[0].body),
+    ));
+}
+
+pub(super) proof fn lemma_vector_copy_outputs(
+    s: &OpSpec,
+    count: u64,
+    inp: &InputState,
+    exec: &Execution,
+)
+    requires
+        vector_copy_spec(s, count),
+        input_valid(s, inp),
+        forall|p: Shape|
+            inside(seq![count as int], p) ==> #[trigger] (exec.bits)(1, p) == old_bits(inp, 0, p),
+    ensures
+        outputs_numeric_satisfied(s, inp, exec),
+{
+    lemma_copy_shape(s, count, inp);
+    assert forall|p: Shape| #[trigger] inside(seq![count as int], p) implies output_value_ok(
+        s,
+        inp,
+        exec,
+        1,
+        p,
+        &s.math.outputs@[0].body,
+    ) by {
+        lemma_vector_copy_read(s, count, inp, p);
+        lemma_copy_value_ok(s, count, inp, exec, p);
+    }
+}
+
 proof fn lemma_copy_numeric_iff(s: &OpSpec, inp: &InputState, exec: &Execution)
     requires
         copy_spec(s),
@@ -291,15 +441,8 @@ proof fn lemma_copy_numeric_iff(s: &OpSpec, inp: &InputState, exec: &Execution)
 {
     let pos = seq![0int];
     let body = &s.math.outputs@[0].body;
-    let bits = old_bits(inp, 0, pos);
-    let observed = (exec.bits)(1, pos);
-    lemma_copy_shape(s, inp);
-    lemma_copy_read(s, inp, pos);
-    lemma_finite_f32_castable(bits);
-    lemma_zero_dyadic();
-    assert(reference_finite_storable(Storage::F32, eval_expr(s, inp, pos, seq![], body)));
-    assert(output_value_ok(s, inp, exec, 1, pos, body) == (Storage::F32.finite(observed)
-        && Storage::F32.decode(observed) == Storage::F32.decode(bits)));
+    lemma_copy_shape(s, 1, inp);
+    lemma_copy_value_ok(s, 1, inp, exec, pos);
     if output_value_ok(s, inp, exec, 1, pos, body) {
         lemma_singleton_position();
         assert(outputs_numeric_satisfied(s, inp, exec));
@@ -387,34 +530,45 @@ proof fn lemma_copy_numeric_examples(s: &OpSpec)
     assert(!outputs_numeric_satisfied(s, &inp, &one));
 }
 
-fn copy_buffer_example() -> (b: BufferDecl)
+fn vector_copy_buffer_example(count: u64) -> (b: BufferDecl)
     ensures
-        copy_buffer(&b),
+        copy_buffer_at_length(&b, count),
 {
-    let shape = vec![Extent::Const { val: 1 }];
+    let shape = vec![Extent::Const { val: count }];
     proof {
-        assert(shape@ =~= seq![Extent::Const { val: 1 }]);
+        assert(shape@ =~= seq![Extent::Const { val: count }]);
     }
     BufferDecl { dtype: Storage::F32, shape, value_range: None, elem_invariant: None }
 }
 
-// Verus-only construction exercises the actual Vec and Box representation of the frozen spec.
-pub(super) fn copy_spec_example() -> (s: OpSpec)
+fn copy_buffer_example() -> (b: BufferDecl)
     ensures
-        copy_spec(&s),
-        spec_valid(&s),
+        copy_buffer(&b),
+{
+    vector_copy_buffer_example(1)
+}
+
+// Verus-only construction exercises the actual Vec and Box representation of the frozen spec.
+fn copy_fields_example(
+    src: BufferDecl,
+    dst: BufferDecl,
+    index: Expr,
+    Ghost(count): Ghost<u64>,
+) -> (s: OpSpec)
+    requires
+        copy_buffer_at_length(&src, count),
+        copy_buffer_at_length(&dst, count),
+    ensures
+        copy_fields(&s, count, index),
 {
     let zero = CoreDy { m: 0, e: 0 };
-    let output = OutputDef {
-        target: 1,
-        body: Expr::Read { buf: 0, index: Box::new(Expr::IntLit { int_val: 0 }) },
-    };
+    let output = OutputDef { target: 1, body: Expr::Read { buf: 0, index: Box::new(index) } };
     let s = OpSpec {
         domain: Domain {
             dims: vec![],
             scalars: vec![],
             constraints: vec![],
-            buffers: vec![copy_buffer_example(), copy_buffer_example()],
+            buffers: vec![src, dst],
         },
         effects: Effects {
             access: vec![Access::In, Access::Out],
@@ -439,11 +593,115 @@ pub(super) fn copy_spec_example() -> (s: OpSpec)
         assert(s.effects.access@ =~= seq![Access::In, Access::Out]);
         assert(s.effects.null_slot_protected@ =~= seq![false, false]);
         assert(s.numerics.output_tolerance@ =~= seq![None, None]);
+    }
+    s
+}
+
+pub(super) fn copy_spec_example() -> (s: OpSpec)
+    ensures
+        copy_spec(&s),
+        spec_valid(&s),
+{
+    let s = copy_fields_example(
+        copy_buffer_example(),
+        copy_buffer_example(),
+        Expr::IntLit { int_val: 0 },
+        Ghost(1),
+    );
+    proof {
         assert(copy_spec(&s));
         lemma_copy_valid(&s);
         lemma_copy_numeric_examples(&s);
     }
     s
+}
+
+pub(super) fn vector_copy_spec_example(count: u64) -> (s: OpSpec)
+    requires
+        1 <= count <= 4294967296,
+    ensures
+        vector_copy_spec(&s, count),
+        spec_valid(&s),
+{
+    let s = copy_fields_example(
+        vector_copy_buffer_example(count),
+        vector_copy_buffer_example(count),
+        Expr::Coord { axis: 0 },
+        Ghost(count),
+    );
+    proof {
+        lemma_vector_copy_valid(&s, count);
+    }
+    s
+}
+
+/// A read from index zero instead of the final cell must fail even if the prefix is exact.
+proof fn lemma_vector_copy_numeric_example(s: &OpSpec)
+    requires
+        vector_copy_spec(s, 66),
+{
+    hide(input_valid);
+    hide(output_value_ok);
+    hide(Storage::decode);
+    let first = seq![0int];
+    let second = seq![1int];
+    let last = seq![65int];
+    assert(first[0] == 0 && second[0] == 1 && last[0] == 65);
+    let at = |p: Shape|
+        if p == last {
+            0x3f800000int
+        } else if p == first {
+            0x80000000int
+        } else {
+            0int
+        };
+    lemma2_to64();
+    assert(Storage::F32.finite(0));
+    assert(Storage::F32.finite(0x80000000));
+    assert(Storage::F32.finite(0x3f800000));
+    assert forall|p: Shape| Storage::F32.finite(#[trigger] at(p)) by {
+        assert(at(p) == 0 || at(p) == 0x80000000 || at(p) == 0x3f800000);
+    }
+    lemma_copy_tensor_input(s, 66, at);
+    let inp = copy_tensor_input(66, at);
+    let good = Execution {
+        acc_dtype: Storage::F32,
+        bits: |_: u32, p: Shape| at(p),
+        writes: |id: u32, p: Shape|
+            if id == 1 && inside(seq![66int], p) {
+                1nat
+            } else {
+                0nat
+            },
+    };
+    assert(input_valid(s, &inp));
+    lemma_vector_copy_outputs(s, 66, &inp, &good);
+    assert(outputs_numeric_satisfied(s, &inp, &good));
+    assert((good.bits)(1, first) == 0x80000000);
+    assert((good.bits)(1, second) == 0);
+    assert((good.bits)(1, last) == 0x3f800000);
+    let wrong = Execution {
+        bits: |id: u32, p: Shape|
+            if id == 1 && p == last {
+                at(first)
+            } else {
+                at(p)
+            },
+        ..good
+    };
+    lemma_f32_zero_and_one();
+    lemma_copy_value_ok(s, 66, &inp, &wrong, last);
+    assert(!output_value_ok(s, &inp, &wrong, 1, last, &s.math.outputs@[0].body));
+    lemma_copy_shape(s, 66, &inp);
+    assert(inside(buffer_shape(s, &inp, 1), last));
+    assert(!outputs_numeric_satisfied(s, &inp, &wrong));
+}
+
+fn vector_copy_numeric_example() {
+    let s = vector_copy_spec_example(66);
+    proof {
+        lemma_vector_copy_numeric_example(&s);
+    }
 }
 
 } // verus!
