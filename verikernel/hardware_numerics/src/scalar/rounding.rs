@@ -745,4 +745,94 @@ pub proof fn lemma_fma_nearest(arch: TargetArch, a: int, b: int, c: int, y: int,
     lemma_rn_cell_nearest(y, candidate, fma_exact(a, b, c), neg_zero);
 }
 
+/// Adding half an ulp at one never overflows, even at the largest input.
+/// The unmodified input is a finite candidate regardless of cancellation.
+proof fn fma_half_ulp_at_one(arch: TargetArch, a: int) -> (y: int)
+    requires
+        Storage::F32.finite(a),
+    ensures
+        fma_rn_f32(arch, a, 0x3f800000, 0x33800000).allows(y),
+        forall|r: int| #[trigger]
+            fma_rn_f32(arch, a, 0x3f800000, 0x33800000).allows(r) ==> abs(
+                Storage::F32.decode(r) - (Storage::F32.decode(a) + two(-24)),
+            ) <= two(-24),
+{
+    let t = Storage::F32;
+    reveal(vstd::arithmetic::power::pow);
+    assert(Storage::F32.finite(0x3f800000) && Storage::F32.finite(0x33800000)
+        && Storage::F32.decode(0x3f800000) == 1real && Storage::F32.decode(0x33800000) == two(-24)
+        && 0real < two(-24) < two(103) && two(104) == 2real * two(103)) by (compute);
+    lemma_f32_range(a);
+    assert(t.decode(a) * t.decode(0x3f800000) == t.decode(a)) by (nonlinear_arith)
+        requires
+            t.decode(0x3f800000) == 1real,
+    ;
+    let y = lemma_fma_singleton(arch, a, 0x3f800000, 0x33800000);
+    lemma_fma_nearest(arch, a, 0x3f800000, 0x33800000, y, a);
+    y
+}
+
+/// Midpoints at one and the subnormal/normal boundary, exact cancellation,
+/// negative zero and the last half-spacing before overflow.
+proof fn fma_boundaries(arch: TargetArch)
+    ensures
+        fma_rn_f32(arch, 0x3f800000, 0x3f800000, 0x33800000).allows(0x3f800000),
+        !fma_rn_f32(arch, 0x3f800000, 0x3f800000, 0x33800000).allows(0x3f800001),
+        fma_rn_f32(arch, 1, 0x3f000000, 0x007fffff).allows(0x00800000),
+        !fma_rn_f32(arch, 1, 0x3f000000, 0x007fffff).allows(0x007fffff),
+        fma_rn_f32(arch, 0x3f800000, 0x3f800000, 0xbf800000).allows(0),
+        !fma_rn_f32(arch, 0x3f800000, 0x3f800000, 0xbf800000).allows(0x80000000),
+        fma_rn_f32(arch, 0x80000000, 0x3f800000, 0x80000000).allows(0x80000000),
+        !fma_rn_f32(arch, 0x80000000, 0x3f800000, 0x80000000).allows(0),
+        fma_rn_f32(arch, 0x7f7fffff, 0x3f800000, 0x72800000).allows(0x7f7fffff),
+        fma_rn_f32(arch, 0x7f7fffff, 0x3f800000, 0x73000000) is Exceptional,
+        fma_rn_f32(arch, 0x7f800000, 0x3f800000, 0) is Unsupported,
+{
+    reveal(vstd::arithmetic::power::pow);
+    reveal(dy_int_to_rat);
+    reveal(rat_mul);
+    reveal(rat_add);
+    reveal(rat_sub);
+    reveal(rat_abs);
+    reveal(rat_le);
+    reveal(rat_lt);
+    assert({
+        let t = Storage::F32;
+        let one = 0x3f800000int;
+        let tie = fma_exact(one, one, 0x33800000);
+        let transition = fma_exact(1, 0x3f000000, 0x007fffff);
+        let cancel = fma_exact(one, one, 0xbf800000);
+        let neg = fma_exact(0x80000000, one, 0x80000000);
+        let last = fma_exact(0x7f7fffff, one, 0x72800000);
+        &&& t.sign_bit() == 0x80000000 && t.finite(one) && t.finite(0x33800000)
+        &&& t.finite(1) && t.finite(0x3f000000) && t.finite(0x007fffff)
+        &&& t.finite(0xbf800000) && t.finite(0x80000000)
+        &&& t.finite(0x7f7fffff) && t.finite(0x72800000) && t.finite(0x73000000) && !t.finite(
+            0x7f800000,
+        )
+        &&& t.castable(rat_real(tie)) && rn_cell(t, one, tie, false)
+        &&& t.castable(rat_real(transition)) && rn_cell(t, 0x00800000, transition, false)
+        &&& t.castable(rat_real(cancel)) && rn_cell(t, 0, cancel, false)
+        &&& t.castable(rat_real(neg)) && rn_cell(t, 0x80000000, neg, true)
+        &&& t.castable(rat_real(last)) && rn_cell(t, 0x7f7fffff, last, false)
+        &&& !t.castable(rat_real(fma_exact(0x7f7fffff, one, 0x73000000)))
+    }) by (compute);
+    let one = 0x3f800000int;
+    lemma_fma_exact(one, one, 0x33800000);
+    let tie = lemma_fma_singleton(arch, one, one, 0x33800000);
+    lemma_rn_cell_unique(tie, one, fma_exact(one, one, 0x33800000), false);
+    lemma_fma_exact(1, 0x3f000000, 0x007fffff);
+    let transition = lemma_fma_singleton(arch, 1, 0x3f000000, 0x007fffff);
+    lemma_rn_cell_unique(transition, 0x00800000, fma_exact(1, 0x3f000000, 0x007fffff), false);
+    lemma_fma_exact(one, one, 0xbf800000);
+    let cancel = lemma_fma_singleton(arch, one, one, 0xbf800000);
+    lemma_rn_cell_unique(cancel, 0, fma_exact(one, one, 0xbf800000), false);
+    lemma_fma_exact(0x80000000, one, 0x80000000);
+    let neg = lemma_fma_singleton(arch, 0x80000000, one, 0x80000000);
+    lemma_rn_cell_unique(neg, 0x80000000, fma_exact(0x80000000, one, 0x80000000), true);
+    lemma_fma_exact(0x7f7fffff, one, 0x72800000);
+    let last = lemma_fma_singleton(arch, 0x7f7fffff, one, 0x72800000);
+    lemma_rn_cell_unique(last, 0x7f7fffff, fma_exact(0x7f7fffff, one, 0x72800000), false);
+}
+
 } // verus!
