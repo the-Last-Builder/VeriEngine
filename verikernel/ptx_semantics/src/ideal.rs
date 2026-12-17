@@ -101,6 +101,31 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             ),
             Err(_) => None,
         },
+        KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 }
+        | KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => {
+            let rhs = match rhs_f32 {
+                F32Operand::Reg { reg } => ideal_reg(pre, v, reg),
+                F32Operand::Bits { bits } => ideal_f32(bits as int, None),
+            };
+            match (ideal_reg(pre, v, lhs_f), rhs) {
+                (Some(a), Some(b)) => {
+                    let x = if inst is AddRnF32 {
+                        a + b
+                    } else {
+                        a * b
+                    };
+                    Some(write_ideal_reg(v, dst_f, Some(x)))
+                },
+                _ => None,
+            }
+        },
+        KernelInst::SubRnF32 { dst_f, lhs_f, rhs_f } => match (
+            ideal_reg(pre, v, lhs_f),
+            ideal_reg(pre, v, rhs_f),
+        ) {
+            (Some(a), Some(b)) => Some(write_ideal_reg(v, dst_f, Some(a - b))),
+            _ => None,
+        },
         KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => match (
             ideal_reg(pre, v, a_f),
             ideal_reg(pre, v, b_f),

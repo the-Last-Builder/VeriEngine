@@ -298,10 +298,10 @@ fn valid_inst_regs(p: &KernelProgram, inst: &KernelInst, Ghost(l): Ghost<&CoreLa
             < p.reg_r_count && valid_u32_operand(p, *rhs_u32),
         KernelInst::SetpU32 { dst_p, lhs_r, rhs_u32, .. } => dst_p.id < p.reg_p_count && lhs_r.id
             < p.reg_r_count && valid_u32_operand(p, *rhs_u32),
-        KernelInst::AddF32 { dst_f, lhs_f, rhs_f32 }
-        | KernelInst::MulF32 { dst_f, lhs_f, rhs_f32 } => dst_f.id < p.reg_f_count && lhs_f.id
+        KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 }
+        | KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => dst_f.id < p.reg_f_count && lhs_f.id
             < p.reg_f_count && valid_f32_operand(p, *rhs_f32),
-        KernelInst::SubF32 { dst_f, lhs_f, rhs_f }
+        KernelInst::SubRnF32 { dst_f, lhs_f, rhs_f }
         | KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } => dst_f.id < p.reg_f_count && lhs_f.id
             < p.reg_f_count && rhs_f.id < p.reg_f_count,
         KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => dst_f.id < p.reg_f_count && a_f.id

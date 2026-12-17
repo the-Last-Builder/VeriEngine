@@ -482,17 +482,17 @@ fn copy_inst(inst: &KernelInst) -> (out: KernelInst)
             lhs_r: *lhs_r,
             rhs_u32: *rhs_u32,
         },
-        KernelInst::AddF32 { dst_f, lhs_f, rhs_f32 } => KernelInst::AddF32 {
+        KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 } => KernelInst::AddRnF32 {
             dst_f: *dst_f,
             lhs_f: *lhs_f,
             rhs_f32: *rhs_f32,
         },
-        KernelInst::SubF32 { dst_f, lhs_f, rhs_f } => KernelInst::SubF32 {
+        KernelInst::SubRnF32 { dst_f, lhs_f, rhs_f } => KernelInst::SubRnF32 {
             dst_f: *dst_f,
             lhs_f: *lhs_f,
             rhs_f: *rhs_f,
         },
-        KernelInst::MulF32 { dst_f, lhs_f, rhs_f32 } => KernelInst::MulF32 {
+        KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => KernelInst::MulRnF32 {
             dst_f: *dst_f,
             lhs_f: *lhs_f,
             rhs_f32: *rhs_f32,
@@ -1805,20 +1805,20 @@ impl<'a> Encoder<'a> {
                 self.compare(*op);
                 self.three_operands(b".u32", P(*dst_p), R(*lhs_r), Uint(*rhs_u32));
             },
-            KernelInst::AddF32 { dst_f, lhs_f, rhs_f32 } => self.three_operands(
-                b"add.f32",
+            KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 } => self.three_operands(
+                b"add.rn.f32",
                 F(*dst_f),
                 F(*lhs_f),
                 Float(*rhs_f32),
             ),
-            KernelInst::SubF32 { dst_f, lhs_f, rhs_f } => self.three_operands(
-                b"sub.f32",
+            KernelInst::SubRnF32 { dst_f, lhs_f, rhs_f } => self.three_operands(
+                b"sub.rn.f32",
                 F(*dst_f),
                 F(*lhs_f),
                 F(*rhs_f),
             ),
-            KernelInst::MulF32 { dst_f, lhs_f, rhs_f32 } => self.three_operands(
-                b"mul.f32",
+            KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => self.three_operands(
+                b"mul.rn.f32",
                 F(*dst_f),
                 F(*lhs_f),
                 Float(*rhs_f32),
@@ -2507,6 +2507,36 @@ mod tests {
         let second = String::from_utf8(encode_ptx(&l, &prog).unwrap()).unwrap();
         assert!(second.contains("ld.param.u64 %rd1, [other_ptr];"));
         assert!(!second.contains("out_ptr"));
+    }
+
+    #[test]
+    fn encode_ptx_preserves_explicit_f32_rounding() {
+        let body = vec![
+            inst(MulRnF32 {
+                dst_f: f(0),
+                lhs_f: f(0),
+                rhs_f32: F32Operand::Bits { bits: 0x3f7ffffe },
+            }),
+            inst(AddRnF32 {
+                dst_f: f(1),
+                lhs_f: f(0),
+                rhs_f32: F32Operand::Reg { reg: f(2) },
+            }),
+            inst(SubRnF32 {
+                dst_f: f(2),
+                lhs_f: f(1),
+                rhs_f: f(0),
+            }),
+        ];
+        let bytes = encode_ptx(&launch(TargetArch::Sm120a), &program(body)).unwrap();
+        assert!(bytes.ends_with(
+            concat!(
+                "    mul.rn.f32 %f0, %f0, 0f3f7ffffe;\n",
+                "    add.rn.f32 %f1, %f0, %f2;\n",
+                "    sub.rn.f32 %f2, %f1, %f0;\n    ret;\n}\n"
+            )
+            .as_bytes()
+        ));
     }
 
     #[test]

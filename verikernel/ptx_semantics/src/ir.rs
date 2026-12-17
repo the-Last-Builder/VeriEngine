@@ -110,9 +110,9 @@ pub enum KernelInst {
     // --- Predicates ---
     SetpU32 { dst_p: Pred, op: CmpOp, lhs_r: Reg32, rhs_u32: U32Operand },
     // --- Floating-point, SFU, conversion, and warp shuffle ---
-    AddF32 { dst_f: RegF32, lhs_f: RegF32, rhs_f32: F32Operand },
-    SubF32 { dst_f: RegF32, lhs_f: RegF32, rhs_f: RegF32 },
-    MulF32 { dst_f: RegF32, lhs_f: RegF32, rhs_f32: F32Operand },
+    AddRnF32 { dst_f: RegF32, lhs_f: RegF32, rhs_f32: F32Operand },
+    SubRnF32 { dst_f: RegF32, lhs_f: RegF32, rhs_f: RegF32 },
+    MulRnF32 { dst_f: RegF32, lhs_f: RegF32, rhs_f32: F32Operand },
     FmaRnF32 { dst_f: RegF32, a_f: RegF32, b_f: RegF32, c_f: RegF32 },
     MaxF32 { dst_f: RegF32, lhs_f: RegF32, rhs_f: RegF32 },
     SelpF32 { dst_f: RegF32, a_f32: F32Operand, b_f: RegF32, pred: Pred },

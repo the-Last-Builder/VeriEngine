@@ -493,20 +493,20 @@ pub open spec fn spec_encode_inst(l: CoreLaunch, inst: KernelInst) -> Seq<u8> {
             spec_r(lhs_r),
             spec_uint(rhs_u32),
         ),
-        KernelInst::AddF32 { dst_f, lhs_f, rhs_f32 } => spec_three_operands(
-            b"add.f32"@,
+        KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 } => spec_three_operands(
+            b"add.rn.f32"@,
             spec_f(dst_f),
             spec_f(lhs_f),
             spec_float(rhs_f32),
         ),
-        KernelInst::SubF32 { dst_f, lhs_f, rhs_f } => spec_three_operands(
-            b"sub.f32"@,
+        KernelInst::SubRnF32 { dst_f, lhs_f, rhs_f } => spec_three_operands(
+            b"sub.rn.f32"@,
             spec_f(dst_f),
             spec_f(lhs_f),
             spec_f(rhs_f),
         ),
-        KernelInst::MulF32 { dst_f, lhs_f, rhs_f32 } => spec_three_operands(
-            b"mul.f32"@,
+        KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => spec_three_operands(
+            b"mul.rn.f32"@,
             spec_f(dst_f),
             spec_f(lhs_f),
             spec_float(rhs_f32),

@@ -163,7 +163,7 @@ pub proof fn lemma_kernel_binding_choices(
 }
 
 /// Compare exact data flow and physical outputs on one normally returning trace.
-/// The only floating arithmetic is F32 FMA and maximum, without narrowing; the
+/// All supported floating arithmetic uses F32 without narrowing. The
 /// observation uses that fixed precision, not one supplied by a proof.
 pub open spec fn kernel_return(
     s: &OpSpec,

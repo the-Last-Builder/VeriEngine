@@ -43,6 +43,18 @@ pub proof fn lemma_resolve_scalar(result: ScalarResult, request: int)
     }
 }
 
+/// Only these instructions consume a scalar choice on commit.
+pub open spec fn spec_scalar_dst(inst: KernelInst) -> Option<RegF32> {
+    match inst {
+        KernelInst::AddRnF32 { dst_f, .. }
+        | KernelInst::SubRnF32 { dst_f, .. }
+        | KernelInst::MulRnF32 { dst_f, .. }
+        | KernelInst::FmaRnF32 { dst_f, .. }
+        | KernelInst::MaxF32 { dst_f, .. } => Some(dst_f),
+        _ => None,
+    }
+}
+
 /// Left-to-right faults take precedence over numerical evaluation. All reads are from
 /// the same pre-state, including when the destination is also a source.
 #[verifier::opaque]
@@ -51,6 +63,27 @@ pub open spec fn spec_scalar_result(inst: KernelInst, arch: TargetArch, s: Threa
     StepFault,
 > {
     match inst {
+        KernelInst::AddRnF32 { lhs_f, rhs_f32, .. }
+        | KernelInst::MulRnF32 { lhs_f, rhs_f32, .. } => match (
+            spec_current_f(s, lhs_f),
+            spec_read_f32_operand(rhs_f32, s.f),
+        ) {
+            (Err(f), _) | (_, Err(f)) => Err(f),
+            (Ok(a), Ok(b)) => Ok(
+                if inst is AddRnF32 {
+                    add_rn_f32(arch, a, b)
+                } else {
+                    mul_rn_f32(arch, a, b)
+                },
+            ),
+        },
+        KernelInst::SubRnF32 { lhs_f, rhs_f, .. } => match (
+            spec_current_f(s, lhs_f),
+            spec_current_f(s, rhs_f),
+        ) {
+            (Err(f), _) | (_, Err(f)) => Err(f),
+            (Ok(a), Ok(b)) => Ok(sub_rn_f32(arch, a, b)),
+        },
         KernelInst::FmaRnF32 { a_f, b_f, c_f, .. } => match (
             spec_current_f(s, a_f),
             spec_current_f(s, b_f),
@@ -107,7 +140,10 @@ pub proof fn lemma_scalar_word(inst: KernelInst, ctx: ThreadContext, s: ThreadSt
                         y,
                     );
                 },
-                KernelInst::MaxF32 { .. } => {},
+                KernelInst::AddRnF32 { .. }
+                | KernelInst::SubRnF32 { .. }
+                | KernelInst::MulRnF32 { .. }
+                | KernelInst::MaxF32 { .. } => {},
                 _ => {},
             }
         }
@@ -127,10 +163,7 @@ pub proof fn lemma_scalar_step(
     requires
         s.pc < lines.len(),
         lines[s.pc as int] == (FlatPtxLine::Inst { inst }),
-        match inst {
-            KernelInst::FmaRnF32 { dst_f, .. } | KernelInst::MaxF32 { dst_f, .. } => dst == dst_f,
-            _ => false,
-        },
+        spec_scalar_dst(inst) == Some(dst),
     ensures
         spec_step_mem_event(lines, ctx, s, index) == None,
         spec_step(lines, ctx, s) == if dst.id >= s.f.len() {
@@ -182,7 +215,7 @@ pub proof fn lemma_step_choices(
         ({
             let t = spec_next_state(lines, ctx, s);
             let scalar = s.pc < lines.len() && match lines[s.pc as int] {
-                FlatPtxLine::Inst { inst } => inst is FmaRnF32 || inst is MaxF32,
+                FlatPtxLine::Inst { inst } => spec_scalar_dst(inst) is Some,
                 _ => false,
             };
             &&& t.scalar_ordinal == s.scalar_ordinal + (if scalar && spec_is_next(lines, ctx, s) {
@@ -200,7 +233,7 @@ pub proof fn lemma_step_choices(
 {
     if s.pc < lines.len() {
         if let FlatPtxLine::Inst { inst } = lines[s.pc as int] {
-            if inst is FmaRnF32 || inst is MaxF32 {
+            if spec_scalar_dst(inst) is Some {
                 if let Ok(result) = spec_scalar_result(inst, ctx.target_arch, s) {
                     lemma_resolve_scalar(result, (ctx.scalar_choices)(s.scalar_ordinal));
                     lemma_resolve_scalar(result, other(s.scalar_ordinal));
@@ -390,10 +423,16 @@ proof fn example_scalar_choices() {
     ));
 }
 
-/// (1+2^-23)(1-2^-23)-1 is -2^-46, not the +0 of separate rounding. The
-/// destination aliases the addend. Overflow is a different fault from infinity input.
-proof fn example_fma_rn_f32() {
-    reveal(spec_scalar_result);
+proof fn lemma_fma_example_results()
+    ensures
+        ({
+            let arch = TargetArch::Sm120a;
+            let fused = fma_rn_f32(arch, 0x3f800001, 0x3f7ffffe, 0xbf800000);
+            &&& fused.allows(0xa8800000) && !fused.allows(0)
+            &&& fma_rn_f32(arch, 0x7f7fffff, 0x40000000, 0) is Exceptional
+            &&& fma_rn_f32(arch, 0x7f800000, 0x40000000, 0) is Unsupported
+        }),
+{
     reveal(vstd::arithmetic::power::pow);
     reveal(dy_int_to_rat);
     reveal(dy_to_rat);
@@ -431,6 +470,14 @@ proof fn example_fma_rn_f32() {
     vstd::set_lib::lemma_int_range(0, 0x100000000);
     broadcast use ScalarResult::lemma_from_codes;
 
+}
+
+/// (1+2^-23)(1-2^-23)-1 is -2^-46, not the +0 of separate rounding. The
+/// destination aliases the addend. Overflow is a different fault from infinity input.
+proof fn example_fma_rn_f32() {
+    hide(fma_rn_f32);
+    reveal(spec_scalar_result);
+    lemma_fma_example_results();
     let ctx = ThreadContext {
         target_arch: TargetArch::Sm120a,
         scalar_choices: |_: nat| 0xa8800000int,

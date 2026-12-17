@@ -21,8 +21,9 @@
 //! Reading an uninitialized register or predicate faults. Reading an out-of-range register
 //! operand faults.
 //!
-//! F32 arithmetic: `FmaRnF32` and `MaxF32` use the target's scalar relations. Each
-//! successful arithmetic step consumes one dynamic choice, even on a loop revisit. A
+//! F32 arithmetic: explicit `.rn` add, subtract, multiply and fused multiply-add,
+//! plus `max.f32`, use the target's scalar relations. Each successful arithmetic
+//! step consumes one dynamic choice, even on a loop revisit. A
 //! definite exceptional result and an unsupported numerical case are distinct faults.
 //!
 //! Memory instructions: `LdGlobalF32` reads four little-endian bytes from an aligned 64-bit
@@ -894,9 +895,10 @@ pub open spec fn spec_transport_inst(inst: KernelInst) -> bool {
     }
 }
 
-/// Operational coverage is broader than the non-rounding satisfaction contract.
+/// Transport and scalar arithmetic. `kernel_program_valid` additionally restricts
+/// parameter loads to the pointer-only launch contract, even on untaken paths.
 pub open spec fn spec_supported_inst(inst: KernelInst) -> bool {
-    spec_transport_inst(inst) || inst is FmaRnF32 || inst is MaxF32
+    spec_transport_inst(inst) || scalar::spec_scalar_dst(inst) is Some
 }
 
 /// Executes one supported instruction without changing `pc`. Every unsupported variant
@@ -930,13 +932,6 @@ pub open spec fn spec_exec_inst(inst: KernelInst, ctx: ThreadContext, s: ThreadS
         },
         KernelInst::MovF32 { dst_f, src_f32 } => {
             spec_commit_f(s, dst_f, spec_read_f32_operand(src_f32, s.f))
-        },
-        KernelInst::FmaRnF32 { dst_f, .. } | KernelInst::MaxF32 { dst_f, .. } => {
-            spec_commit_f(
-                ThreadState { scalar_ordinal: s.scalar_ordinal + 1, ..s },
-                dst_f,
-                scalar::spec_scalar_word(inst, ctx, s),
-            )
         },
         KernelInst::AddU32 { dst_r, lhs_r, rhs_u32 } => {
             spec_commit_r(s, dst_r, spec_eval_add_u32(s, lhs_r, rhs_u32))
@@ -990,7 +985,14 @@ pub open spec fn spec_exec_inst(inst: KernelInst, ctx: ThreadContext, s: ThreadS
             spec_commit_f(s, dst_f, spec_load_global_f32(s, addr_rd))
         },
         KernelInst::StGlobalF32 { addr_rd, val_f } => { spec_store_global_f32(s, addr_rd, val_f) },
-        _ => Err(StepFault::UnsupportedInstruction),
+        _ => match scalar::spec_scalar_dst(inst) {
+            Some(dst) => spec_commit_f(
+                ThreadState { scalar_ordinal: s.scalar_ordinal + 1, ..s },
+                dst,
+                scalar::spec_scalar_word(inst, ctx, s),
+            ),
+            None => Err(StepFault::UnsupportedInstruction),
+        },
     }
 }
 
@@ -2594,18 +2596,17 @@ pub proof fn lemma_exec_inst_result_well_formed(
             }
             lemma_commit_f_preserves_shape(s, dst_f, spec_load_global_f32(s, addr_rd));
         },
-        KernelInst::FmaRnF32 { dst_f, .. } | KernelInst::MaxF32 { dst_f, .. } => {
-            scalar::lemma_scalar_word(inst, ctx, s);
-            lemma_commit_f_preserves_shape(
-                ThreadState { scalar_ordinal: s.scalar_ordinal + 1, ..s },
-                dst_f,
-                scalar::spec_scalar_word(inst, ctx, s),
-            );
-        },
         KernelInst::StGlobalF32 { addr_rd, val_f } => {
             lemma_store_global_f32_preserves_shape(s, addr_rd, val_f);
         },
-        _ => {},
+        _ => if let Some(dst) = scalar::spec_scalar_dst(inst) {
+            scalar::lemma_scalar_word(inst, ctx, s);
+            lemma_commit_f_preserves_shape(
+                ThreadState { scalar_ordinal: s.scalar_ordinal + 1, ..s },
+                dst,
+                scalar::spec_scalar_word(inst, ctx, s),
+            );
+        },
     }
 }
 
@@ -2624,9 +2625,6 @@ pub proof fn lemma_unsupported_inst_faults(inst: KernelInst, ctx: ThreadContext,
         KernelInst::LoadParamTensorMap { .. }
         | KernelInst::SmemBase { .. }
         | KernelInst::OrB64Imm { .. }
-        | KernelInst::AddF32 { .. }
-        | KernelInst::SubF32 { .. }
-        | KernelInst::MulF32 { .. }
         | KernelInst::Ex2ApproxF32 { .. }
         | KernelInst::RcpApproxFtzF32 { .. }
         | KernelInst::CvtRnBf16x2F32 { .. }
@@ -3807,13 +3805,7 @@ proof fn example_binding_and_unsupported_faults() {
     assert(spec_fault_is(unbound, ctx, s0, StepFault::UnboundParam { param_id: 9 }));
 
     let unsupported: Seq<FlatPtxLine> = seq![
-        ex_inst(
-            KernelInst::AddF32 {
-                dst_f: ex_f(0),
-                lhs_f: ex_f(0),
-                rhs_f32: F32Operand::Bits { bits: 0 },
-            },
-        ),
+        ex_inst(KernelInst::RcpApproxFtzF32 { dst_f: ex_f(0), src_f: ex_f(0) }),
     ];
     assert(spec_fault_is(unsupported, ctx, s0, StepFault::UnsupportedInstruction));
 

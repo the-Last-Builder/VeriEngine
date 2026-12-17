@@ -126,11 +126,12 @@ pub open spec fn spec_inst_regs_and_arch_ok(
         KernelInst::SetpU32 { dst_p, lhs_r, rhs_u32, .. } => {
             dst_p.id < p.reg_p_count && lhs_r.id < p.reg_r_count && spec_u32_op_regs_ok(rhs_u32, p)
         },
-        KernelInst::AddF32 { dst_f, lhs_f, rhs_f32 }
-        | KernelInst::MulF32 { dst_f, lhs_f, rhs_f32 } => {
+        KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 }
+        | KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => {
             dst_f.id < p.reg_f_count && lhs_f.id < p.reg_f_count && spec_f32_op_regs_ok(rhs_f32, p)
         },
-        KernelInst::SubF32 { dst_f, lhs_f, rhs_f } | KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } => {
+        KernelInst::SubRnF32 { dst_f, lhs_f, rhs_f }
+        | KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } => {
             dst_f.id < p.reg_f_count && lhs_f.id < p.reg_f_count && rhs_f.id < p.reg_f_count
         },
         KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => {
