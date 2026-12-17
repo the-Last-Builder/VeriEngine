@@ -1,7 +1,0 @@
-{
-  "after": "h",
-  "stages": [
-    {"ptx": "residual_add_f32.ptx", "launch": "residual_add.launch.json"},
-    {"ptx": "rmsnorm_f32.ptx", "launch": "rmsnorm.launch.json"}
-  ]
-}

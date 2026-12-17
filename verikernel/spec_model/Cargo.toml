@@ -1,0 +1,17 @@
+[package]
+name = "verikernel-spec-model"
+version.workspace = true
+edition.workspace = true
+description = "Minimal human-audited mathematical operator specifications, launch contracts, and canonical JSON grammar axioms for VeriKernel."
+
+[package.metadata.verus]
+verify = true
+
+[lib]
+name = "verikernel_spec_model"
+
+[dependencies]
+vstd.workspace = true
+
+[lints]
+workspace = true

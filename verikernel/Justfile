@@ -1,48 +1,45 @@
-# All verification commands run inside the pinned verification container (`./script/verify exec ...`).
+# Run inside the pinned verification container, or use `just check verikernel` from the root.
+
+verus_sources := "spec_model/src hardware_numerics/src ptx_semantics/src certified/src"
+rust_packages := "-p verikernel-spec-io -p verikernel-synth -p verikernel-dsl -p verikernel-sim -p verikernel-cli"
+all_packages := "-p verikernel-spec-model -p verikernel-hardware-numerics -p verikernel-ptx-semantics -p verikernel-certified " + rust_packages
 
 default:
     @just --list
 
-# Verify verikernel-core under Z3 4.16.0 with --no-cheating.
+# Verify each specification and the certified checker with Z3.
 verify:
-    cargo verus verify --fwd-verus-args-to roots -p verikernel-core -- -V spinoff-all --no-cheating
+    cargo verus verify --offline --fwd-verus-args-to roots -p verikernel-spec-model -- -V spinoff-all --no-cheating
+    cargo verus verify --offline --fwd-verus-args-to roots -p verikernel-hardware-numerics -- -V spinoff-all --no-cheating
+    cargo verus verify --offline --fwd-verus-args-to roots -p verikernel-ptx-semantics -- -V spinoff-all --no-cheating
+    cargo verus verify --offline --fwd-verus-args-to roots -p verikernel-certified -- -V spinoff-all --no-cheating
 
-# Verify verikernel-core under CVC5 1.3.4 with --no-cheating (isolated target dir).
-verify-cvc5:
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p verikernel-core -- -V cvc5 -V spinoff-all --rlimit 160 --no-cheating
+# Diagnostic only: Verus rejects --verify-module with --no-cheating.
+focus crate mod *args:
+    cargo verus focus --offline --target-dir target/focus -p {{crate}} -- -V spinoff-all --time-expanded --verify-module {{mod}} {{args}}
 
-# Dual-SMT AND cross-verification (Z3 AND CVC5).
-verify-dual: verify verify-cvc5
-
-# Run tree-sitter-verus ast-grep rule regression tests.
 audit-rules:
     ast-grep test --custom-languages allow --skip-snapshot-tests
 
-# Run full AST-level Zero-TCB & isolation audit.
 audit: audit-rules
     ./scripts/audit-tcb.sh
 
-# Format verikernel-core with verusfmt and verifier/dsl/cli with rustfmt.
 fmt:
-    find core/src -name '*.rs' -exec verusfmt {} +
-    cargo fmt -p verikernel -p verikernel-dsl -p verikernel-cli
+    find {{verus_sources}} -name '*.rs' -exec verusfmt {} +
+    cargo fmt {{rust_packages}}
 
-# Check formatting across all four verikernel crates.
 fmt-check:
-    find core/src -name '*.rs' -exec verusfmt --check {} +
-    cargo fmt -p verikernel -p verikernel-dsl -p verikernel-cli -- --check
+    find {{verus_sources}} -name '*.rs' -exec verusfmt --check {} +
+    cargo fmt {{rust_packages}} -- --check
 
-# Compile-check the sm_90a and sm_120a hardware validation harnesses (zero GPU required, zero residue).
+# Compile the flagship cubins and runner without a GPU; the harness uses temporary directories.
 check-hw-harness:
-    bash -euo pipefail -c 'tmp="$(mktemp -d)"; trap "rm -rf \"$tmp\"" EXIT; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sm90a_silicon_calibrate.py --compile-only --work-dir "$tmp/sm90a"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sm120_flagship_bench.py --compile-only --work-dir "$tmp/flagship"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sm120_hw_harness.py --compile-only --work-dir "$tmp/hw"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sm120_error_bounds_hw.py --compile-only --work-dir "$tmp/err_bounds"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sota_flagship_bench.py --arch sm_90a --compile-only --work-dir "$tmp/sota_sm90a"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sota_flagship_bench.py --arch sm_120a --compile-only --work-dir "$tmp/sota_sm120a"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sota_multigpu_bench.py --compile-only --work-dir "$tmp/sota_multigpu"'
+    PYTHONDONTWRITEBYTECODE=1 python3 scripts/sota_flagship_bench.py --arch sm_90a --compile-only
+    PYTHONDONTWRITEBYTECODE=1 python3 scripts/sota_flagship_bench.py --arch sm_120a --compile-only
 
-# Erased Rust compile, clippy, hardware-harness compile check, and CPU tests for verikernel crates.
 cargo-check: check-hw-harness
-    cargo clippy --offline -p verikernel-core -p verikernel -p verikernel-dsl -p verikernel-cli --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
-    cargo test --offline -p verikernel-core -p verikernel -p verikernel-dsl -p verikernel-cli
+    cargo clippy --offline {{all_packages}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
+    cargo test --offline {{all_packages}}
 
-# Fast daily gate: Z3 verify + --no-cheating + audit + fmt-check + clippy + CPU tests.
+# Full formal and CPU gate.
 check: verify audit fmt-check cargo-check
-
-# High-assurance dual-SMT gate: (Z3 AND CVC5) verify + --no-cheating + audit + fmt-check + clippy + CPU tests.
-check-dual: verify-dual audit fmt-check cargo-check

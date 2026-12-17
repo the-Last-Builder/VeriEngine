@@ -19,23 +19,23 @@
 //!
 //! [`StarterScheduler<B>`] owns the full request queue, active sequence map, prefix-hit scoring,
 //! state-pool lease lifecycle, and its own hot-reloadable [`StarterParams`] schema directly over
-//! [`makos::policy::ExecutionBackend`]. The exact same implementation executes identically in
-//! live GPU serving (`makos::serve::run_serve_cli_with_scheduler`) and in pure-CPU calibrated
-//! simulation (`makos_testing::sim`).
+//! [`veriengine::policy::ExecutionBackend`]. The exact same implementation executes identically in
+//! live GPU serving (`veriengine::serve::run_serve_cli_with_scheduler`) and in pure-CPU calibrated
+//! simulation (`veriengine_testing::sim`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use makos::model::Capabilities;
-use makos::policy::{
+use veriengine::model::Capabilities;
+use veriengine::policy::{
     BackendPoolStats, Denied, ExecutionBackend, FatalEngineError, FinishReason, LedgerError,
     PageTier, PoolError, PrefixProbe, QueuedRequest, RejectReason, RequestId, RequestLedger,
     Scheduler, SchedulerFactory, SchedulerMetrics, StateLease, StepItem,
     plan_per_seq_snapshot_targets,
 };
-use makos::{Diagnostic, ErrorCategory};
+use veriengine::{Diagnostic, ErrorCategory};
 
 /// Embedded starter `params.toml` loaded by [`StarterSchedulerFactory::default_starter`].
 pub const STARTER_PARAMS_TOML: &str = include_str!("params.toml");

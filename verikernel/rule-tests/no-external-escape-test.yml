@@ -6,6 +6,13 @@ valid:
     }
 invalid:
   - |
+    verus! { pub uninterp spec fn hidden(x: int) -> int; }
+  - |
+    verus! {
+      #[verifier::auto_spec(unchecked)]
+      pub fn unchecked_impl(x: u32) -> u32 { x }
+    }
+  - |
     verus! {
       #[verifier::external]
       pub fn bad(x: u32) -> u32 { x }

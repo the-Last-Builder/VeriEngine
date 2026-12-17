@@ -2,11 +2,21 @@
 //! and Blackwell (`sm_120a`) with structured control flow and compile-time power-of-2
 //! shared-memory alignment.
 
+use crate::ir_export::{CmpOp, DslInst, DslProgram, DslStmt, F32Operand, SpecialReg, U32Operand};
 use crate::primitives::SwizzleLayout;
 use std::fmt::{self, Write as _};
 
+impl fmt::Display for U32Operand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reg(r) => write!(f, "{r}"),
+            Self::Imm(v) => write!(f, "{v}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ParamType {
+pub(crate) enum ParamType {
     U64,
     U32,
     TensorMap,
@@ -17,6 +27,7 @@ enum ParamType {
 /// Hopper (`sm_90a`) and Blackwell (`sm_120a`) `cp.async.bulk.tensor`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TensorMapHandle {
+    pub(crate) map_id: u32,
     name: String,
     reg: Reg64,
 }
@@ -65,8 +76,7 @@ impl SmemSlice {
         if let Some(align) = self.promote_align {
             kb.declare_extern_shared(self.arena_name.clone(), align);
         }
-        let base = kb.alloc_r();
-        kb.emit_raw(format!("mov.u32 {base}, {};", self.arena_name));
+        let base = kb.smem_symbol(&self.arena_name);
         if self.offset == 0 {
             base
         } else {
@@ -147,9 +157,7 @@ impl ExternSmemArena {
         if self.auto_promote_align {
             kb.declare_extern_shared(self.name.clone(), self.max_alloc_align);
         }
-        let r = kb.alloc_r();
-        kb.emit_raw(format!("mov.u32 {r}, {};", self.name));
-        r
+        kb.smem_symbol(&self.name)
     }
 }
 
@@ -231,7 +239,7 @@ macro_rules! define_reg {
     ($(#[$meta:meta])* $vis:vis $name:ident, $prefix:literal) => {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-        $vis struct $name(u32);
+        $vis struct $name(pub(crate) u32);
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -268,6 +276,8 @@ pub struct SmemRegion {
     pub(crate) name: String,
     pub(crate) align: SmemAlign,
     pub(crate) elem_type: String,
+    pub(crate) elem_bytes: u32,
+    pub(crate) is_extern: bool,
     pub(crate) count: u32,
     pub(crate) size_bytes: u32,
 }
@@ -293,19 +303,11 @@ impl SmemRegion {
 /// (`sm_120a`) PTX kernels.
 #[derive(Clone, Debug)]
 pub struct KernelBuilder {
-    entry_name: String,
-    target_sm: &'static str,
-    maxnreg: Option<u32>,
-    params: Vec<(ParamType, String)>,
-    shared: Vec<SmemRegion>,
-    extern_shared: Vec<(SmemAlign, String)>,
-    static_smem_bytes: u32,
+    program: DslProgram,
+    scopes: Vec<Vec<DslStmt>>,
+    next_site: u32,
+    ir_complete: bool,
     body: Vec<String>,
-    next_p: u32,
-    next_h: u32,
-    next_r: u32,
-    next_rd: u32,
-    next_f: u32,
     next_label: u32,
     done_label: String,
     has_done_label: bool,
@@ -314,19 +316,15 @@ pub struct KernelBuilder {
 impl KernelBuilder {
     fn with_target(entry_name: impl Into<String>, target_sm: &'static str) -> Self {
         Self {
-            entry_name: entry_name.into(),
-            target_sm,
-            maxnreg: None,
-            params: Vec::new(),
-            shared: Vec::new(),
-            extern_shared: Vec::new(),
-            static_smem_bytes: 0,
+            program: DslProgram {
+                entry: entry_name.into(),
+                target_sm,
+                ..DslProgram::default()
+            },
+            scopes: Vec::new(),
+            next_site: 1, // Site zero is reserved for program-level diagnostics.
+            ir_complete: true,
             body: Vec::new(),
-            next_p: 0,
-            next_h: 0,
-            next_r: 0,
-            next_rd: 0,
-            next_f: 0,
             next_label: 0,
             done_label: "L_DONE".to_string(),
             has_done_label: false,
@@ -355,24 +353,35 @@ impl KernelBuilder {
             (24..=255).contains(&max_regs) && max_regs.is_multiple_of(8),
             "PTX register budget must be a multiple of 8 in 24..=255, got {max_regs}"
         );
-        self.maxnreg = Some(max_regs);
+        self.program.maxnreg = Some(max_regs);
     }
 
     /// Declares a `.param .u64` pointer parameter and loads it into a [`Reg64`] via `ld.param.u64`.
     pub fn param_ptr(&mut self, name: impl Into<String>) -> Reg64 {
         let name = name.into();
-        self.params.push((ParamType::U64, name.clone()));
+        let param_id = self.program.params.len() as u32;
+        self.program.params.push((ParamType::U64, name.clone()));
         let r = self.alloc_rd();
-        self.emit_raw(format!("ld.param.u64 {r}, [{name}];"));
+        self.emit_inst(
+            DslInst::LoadParamU64 {
+                dst_rd: r,
+                param_id,
+            },
+            format!("ld.param.u64 {r}, [{name}];"),
+        );
         r
     }
 
     /// Declares a `.param .u32` scalar parameter and loads it into a [`Reg32`] via `ld.param.u32`.
     pub fn param_u32(&mut self, name: impl Into<String>) -> Reg32 {
         let name = name.into();
-        self.params.push((ParamType::U32, name.clone()));
+        let param_id = self.program.params.len() as u32;
+        self.program.params.push((ParamType::U32, name.clone()));
         let r = self.alloc_r();
-        self.emit_raw(format!("ld.param.u32 {r}, [{name}];"));
+        self.emit_inst(
+            DslInst::LoadParamU32 { dst_r: r, param_id },
+            format!("ld.param.u32 {r}, [{name}];"),
+        );
         r
     }
 
@@ -381,10 +390,25 @@ impl KernelBuilder {
     /// for `cp.async.bulk.tensor`.
     pub fn param_tensor_map(&mut self, name: impl Into<String>) -> TensorMapHandle {
         let name = name.into();
-        self.params.push((ParamType::TensorMap, name.clone()));
+        let map_id = self
+            .program
+            .params
+            .iter()
+            .filter(|(kind, _)| *kind == ParamType::TensorMap)
+            .count() as u32;
+        let param_id = self.program.params.len() as u32;
+        self.program
+            .params
+            .push((ParamType::TensorMap, name.clone()));
         let reg = self.alloc_rd();
-        self.emit_raw(format!("cvta.param.u64 {reg}, {name};"));
-        TensorMapHandle { name, reg }
+        self.emit_inst(
+            DslInst::LoadParamTensorMap {
+                dst_rd: reg,
+                param_id,
+            },
+            format!("cvta.param.u64 {reg}, {name};"),
+        );
+        TensorMapHandle { name, reg, map_id }
     }
 
     /// Declares a module-scope `.extern .shared .align <align> .b8 <name>[];` dynamic arena.
@@ -393,14 +417,23 @@ impl KernelBuilder {
     /// symbol is silently dropped.
     pub(crate) fn declare_extern_shared(&mut self, name: impl Into<String>, align: SmemAlign) {
         let name = name.into();
-        if let Some((existing_align, _)) = self
-            .extern_shared
+        if let Some(region) = self
+            .program
+            .shared
             .iter_mut()
-            .find(|(_, existing_name)| *existing_name == name)
+            .find(|s| s.is_extern && s.name == name)
         {
-            *existing_align = (*existing_align).max(align);
+            region.align = region.align.max(align);
         } else {
-            self.extern_shared.push((align, name));
+            self.program.shared.push(SmemRegion {
+                name,
+                align,
+                elem_type: "b8".into(),
+                elem_bytes: 1,
+                count: 0,
+                size_bytes: 0,
+                is_extern: true,
+            });
         }
     }
 
@@ -415,51 +448,56 @@ impl KernelBuilder {
     ) -> SmemRegion {
         let a = align.bytes();
         let size_bytes = count.saturating_mul(elem_bytes);
-        let aligned = (self.static_smem_bytes.saturating_add(a - 1)) & !(a - 1);
-        self.static_smem_bytes = aligned.saturating_add(size_bytes);
+        let aligned = (self.program.static_smem_bytes.saturating_add(a - 1)) & !(a - 1);
+        self.program.static_smem_bytes = aligned.saturating_add(size_bytes);
         let reg = SmemRegion {
             name: name.into(),
             align,
             elem_type: elem_type.into(),
+            elem_bytes,
             count,
             size_bytes,
+            is_extern: false,
         };
-        self.shared.push(reg.clone());
+        if !matches!(reg.elem_type.as_str(), "b8" | "b64" | "f32" | "u32") {
+            self.ir_complete = false;
+        }
+        self.program.shared.push(reg.clone());
         reg
     }
 
     /// Returns the cumulative aligned byte footprint of all statically declared `.shared` regions.
     pub fn static_smem_bytes(&self) -> u32 {
-        self.static_smem_bytes
+        self.program.static_smem_bytes
     }
 
     pub(crate) fn alloc_p(&mut self) -> Pred {
-        let id = self.next_p;
-        self.next_p += 1;
+        let id = self.program.regs.p;
+        self.program.regs.p += 1;
         Pred(id)
     }
 
     pub(crate) fn alloc_h(&mut self) -> Reg16 {
-        let id = self.next_h;
-        self.next_h += 1;
+        let id = self.program.regs.h;
+        self.program.regs.h += 1;
         Reg16(id)
     }
 
     pub(crate) fn alloc_r(&mut self) -> Reg32 {
-        let id = self.next_r;
-        self.next_r += 1;
+        let id = self.program.regs.r;
+        self.program.regs.r += 1;
         Reg32(id)
     }
 
     pub(crate) fn alloc_rd(&mut self) -> Reg64 {
-        let id = self.next_rd;
-        self.next_rd += 1;
+        let id = self.program.regs.rd;
+        self.program.regs.rd += 1;
         Reg64(id)
     }
 
     pub(crate) fn alloc_f(&mut self) -> RegF32 {
-        let id = self.next_f;
-        self.next_f += 1;
+        let id = self.program.regs.f;
+        self.program.regs.f += 1;
         RegF32(id)
     }
 
@@ -469,8 +507,43 @@ impl KernelBuilder {
         format!("L_{prefix}_{id}")
     }
 
+    // Raw PTX is never silently omitted from a successful IR export.
     pub(crate) fn emit_raw(&mut self, line: impl Into<String>) {
+        self.ir_complete = false;
+        self.emit_ptx(line);
+    }
+
+    // For additional lines of a single canonical instruction or control-flow statement.
+    pub(crate) fn emit_ptx(&mut self, line: impl Into<String>) {
         self.body.push(format!("    {}", line.into()));
+    }
+
+    fn site_id(&mut self) -> u32 {
+        let id = self.next_site;
+        self.next_site += 1;
+        id
+    }
+
+    fn record(&mut self, stmt: DslStmt) {
+        self.scopes
+            .last_mut()
+            .unwrap_or(&mut self.program.body)
+            .push(stmt);
+    }
+
+    pub(crate) fn emit_inst(&mut self, inst: DslInst, line: impl Into<String>) {
+        let site_id = self.site_id();
+        self.record(DslStmt::Inst { site_id, inst });
+        self.emit_ptx(line);
+    }
+
+    fn scope(&mut self, emit: impl FnOnce(&mut Self)) -> Vec<DslStmt> {
+        self.scopes.push(Vec::new());
+        emit(self);
+        self.scopes.pop().unwrap_or_else(|| {
+            self.ir_complete = false;
+            Vec::new()
+        })
     }
 
     pub(crate) fn emit_label(&mut self, label: &str) {
@@ -479,18 +552,33 @@ impl KernelBuilder {
 
     // --- Hardware coordinate readers ---
 
+    fn read_special(&mut self, reg: SpecialReg) -> Reg32 {
+        let source = match reg {
+            SpecialReg::TidX => "%tid.x",
+            SpecialReg::TidY => "%tid.y",
+            SpecialReg::TidZ => "%tid.z",
+            SpecialReg::LaneId => "%laneid",
+            SpecialReg::CtaIdX => "%ctaid.x",
+            SpecialReg::CtaIdY => "%ctaid.y",
+            SpecialReg::CtaIdZ => "%ctaid.z",
+            SpecialReg::NCtaIdX => "%nctaid.x",
+            SpecialReg::NCtaIdY => "%nctaid.y",
+            SpecialReg::NCtaIdZ => "%nctaid.z",
+        };
+        let dst_r = self.alloc_r();
+        let inst = DslInst::ReadSpecial { dst_r, reg };
+        self.emit_inst(inst, format!("mov.u32 {dst_r}, {source};"));
+        dst_r
+    }
+
     /// Reads thread X coordinate (`mov.u32 %r, %tid.x`).
     pub fn tid_x(&mut self) -> Reg32 {
-        let r = self.alloc_r();
-        self.emit_raw(format!("mov.u32 {r}, %tid.x;"));
-        r
+        self.read_special(SpecialReg::TidX)
     }
 
     /// Reads warp lane index (`mov.u32 %r, %laneid`).
     pub fn laneid(&mut self) -> Reg32 {
-        let r = self.alloc_r();
-        self.emit_raw(format!("mov.u32 {r}, %laneid;"));
-        r
+        self.read_special(SpecialReg::LaneId)
     }
 
     /// Computes the 32-thread warp index within a 1D CTA (`%tid.x >> 5`).
@@ -515,14 +603,28 @@ impl KernelBuilder {
     /// Computes bitwise predicate conjunction (`and.pred`).
     pub fn and_pred(&mut self, a: Pred, b: Pred) -> Pred {
         let p = self.alloc_p();
-        self.emit_raw(format!("and.pred {p}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::AndPred {
+                dst_p: p,
+                lhs_p: a,
+                rhs_p: b,
+            },
+            format!("and.pred {p}, {a}, {b};"),
+        );
         p
     }
 
     /// Computes bitwise predicate disjunction (`or.pred`).
     pub fn or_pred(&mut self, a: Pred, b: Pred) -> Pred {
         let p = self.alloc_p();
-        self.emit_raw(format!("or.pred {p}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::OrPred {
+                dst_p: p,
+                lhs_p: a,
+                rhs_p: b,
+            },
+            format!("or.pred {p}, {a}, {b};"),
+        );
         p
     }
 
@@ -535,44 +637,32 @@ impl KernelBuilder {
 
     /// Reads CTA X coordinate (`mov.u32 %r, %ctaid.x`).
     pub fn ctaid_x(&mut self) -> Reg32 {
-        let r = self.alloc_r();
-        self.emit_raw(format!("mov.u32 {r}, %ctaid.x;"));
-        r
+        self.read_special(SpecialReg::CtaIdX)
     }
 
     /// Reads CTA Y coordinate (`mov.u32 %r, %ctaid.y`).
     pub fn ctaid_y(&mut self) -> Reg32 {
-        let r = self.alloc_r();
-        self.emit_raw(format!("mov.u32 {r}, %ctaid.y;"));
-        r
+        self.read_special(SpecialReg::CtaIdY)
     }
 
     /// Reads CTA Z coordinate (`mov.u32 %r, %ctaid.z`).
     pub fn ctaid_z(&mut self) -> Reg32 {
-        let r = self.alloc_r();
-        self.emit_raw(format!("mov.u32 {r}, %ctaid.z;"));
-        r
+        self.read_special(SpecialReg::CtaIdZ)
     }
 
     /// Reads grid X dimension (`mov.u32 %r, %nctaid.x`).
     pub fn nctaid_x(&mut self) -> Reg32 {
-        let r = self.alloc_r();
-        self.emit_raw(format!("mov.u32 {r}, %nctaid.x;"));
-        r
+        self.read_special(SpecialReg::NCtaIdX)
     }
 
     /// Reads grid Y dimension (`mov.u32 %r, %nctaid.y`).
     pub fn nctaid_y(&mut self) -> Reg32 {
-        let r = self.alloc_r();
-        self.emit_raw(format!("mov.u32 {r}, %nctaid.y;"));
-        r
+        self.read_special(SpecialReg::NCtaIdY)
     }
 
     /// Reads grid Z dimension (`mov.u32 %r, %nctaid.z`).
     pub fn nctaid_z(&mut self) -> Reg32 {
-        let r = self.alloc_r();
-        self.emit_raw(format!("mov.u32 {r}, %nctaid.z;"));
-        r
+        self.read_special(SpecialReg::NCtaIdZ)
     }
 
     /// Reads this CTA's linear rank within its cluster (`mov.u32 %r, %cluster_ctarank`).
@@ -587,40 +677,98 @@ impl KernelBuilder {
     /// Materializes a 32-bit unsigned immediate (`mov.u32`).
     pub fn const_u32(&mut self, v: u32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("mov.u32 {r}, {v};"));
+        self.emit_inst(
+            DslInst::MovU32 {
+                dst_r: r,
+                src_u32: U32Operand::Imm(v),
+            },
+            format!("mov.u32 {r}, {v};"),
+        );
         r
     }
 
     /// Overwrites an existing 32-bit integer register `dst` with `src` (`mov.u32`).
     pub fn assign_u32(&mut self, dst: Reg32, src: Reg32) {
-        self.emit_raw(format!("mov.u32 {dst}, {src};"));
+        self.emit_inst(
+            DslInst::MovU32 {
+                dst_r: dst,
+                src_u32: U32Operand::Reg(src),
+            },
+            format!("mov.u32 {dst}, {src};"),
+        );
     }
 
     /// Loads the 32-bit CTA shared-memory base address of `region` (`mov.u32 %r, <symbol>`).
     pub fn smem_base(&mut self, region: &SmemRegion) -> Reg32 {
+        self.smem_symbol(region.name())
+    }
+
+    pub(crate) fn region_id(&mut self, name: &str) -> u32 {
+        if let Some(i) = self
+            .program
+            .shared
+            .iter()
+            .position(|region| region.name == name)
+        {
+            i as u32
+        } else {
+            self.ir_complete = false;
+            0
+        }
+    }
+
+    fn smem_symbol(&mut self, name: &str) -> Reg32 {
+        let region_id = self.region_id(name);
         let r = self.alloc_r();
-        self.emit_raw(format!("mov.u32 {r}, {};", region.name));
+        self.emit_inst(
+            DslInst::SmemBase {
+                dst_r: r,
+                region_id,
+            },
+            format!("mov.u32 {r}, {name};"),
+        );
         r
     }
 
     /// Adds two 32-bit unsigned registers (`add.u32`).
     pub fn add_u32(&mut self, a: Reg32, b: Reg32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("add.u32 {r}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::AddU32 {
+                dst_r: r,
+                lhs_r: a,
+                rhs_u32: U32Operand::Reg(b),
+            },
+            format!("add.u32 {r}, {a}, {b};"),
+        );
         r
     }
 
     /// Adds a 32-bit unsigned immediate to `a` (`add.u32`).
     pub fn add_u32_imm(&mut self, a: Reg32, c: u32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("add.u32 {r}, {a}, {c};"));
+        self.emit_inst(
+            DslInst::AddU32 {
+                dst_r: r,
+                lhs_r: a,
+                rhs_u32: U32Operand::Imm(c),
+            },
+            format!("add.u32 {r}, {a}, {c};"),
+        );
         r
     }
 
     /// Subtracts `b` from `a` (`sub.u32`).
     pub fn sub_u32(&mut self, a: Reg32, b: Reg32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("sub.u32 {r}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::SubU32 {
+                dst_r: r,
+                lhs_r: a,
+                rhs_u32: U32Operand::Reg(b),
+            },
+            format!("sub.u32 {r}, {a}, {b};"),
+        );
         r
     }
 
@@ -641,75 +789,154 @@ impl KernelBuilder {
     /// Computes the unsigned minimum of `a` and `b` (`min.u32`).
     pub fn min_u32(&mut self, a: Reg32, b: Reg32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("min.u32 {r}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::MinU32 {
+                dst_r: r,
+                lhs_r: a,
+                rhs_r: b,
+            },
+            format!("min.u32 {r}, {a}, {b};"),
+        );
         r
     }
 
     /// Computes the low 32 bits of `a * b` (`mul.lo.u32`).
     pub fn mul_lo_u32(&mut self, a: Reg32, b: Reg32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("mul.lo.u32 {r}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::MulLoU32 {
+                dst_r: r,
+                lhs_r: a,
+                rhs_u32: U32Operand::Reg(b),
+            },
+            format!("mul.lo.u32 {r}, {a}, {b};"),
+        );
         r
     }
 
     /// Computes the low 32 bits of `a * c` (`mul.lo.u32`).
     pub fn mul_lo_u32_imm(&mut self, a: Reg32, c: u32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("mul.lo.u32 {r}, {a}, {c};"));
+        self.emit_inst(
+            DslInst::MulLoU32 {
+                dst_r: r,
+                lhs_r: a,
+                rhs_u32: U32Operand::Imm(c),
+            },
+            format!("mul.lo.u32 {r}, {a}, {c};"),
+        );
         r
     }
 
     /// Computes the low 32 bits of `a * b + c` (`mad.lo.u32`).
     pub fn mad_lo_u32(&mut self, a: Reg32, b: Reg32, c: Reg32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("mad.lo.u32 {r}, {a}, {b}, {c};"));
+        self.emit_inst(
+            DslInst::MadLoU32 {
+                dst_r: r,
+                a_r: a,
+                b_u32: U32Operand::Reg(b),
+                c_r: c,
+            },
+            format!("mad.lo.u32 {r}, {a}, {b}, {c};"),
+        );
         r
     }
 
     /// Computes the low 32 bits of `a * c + b` (`mad.lo.u32`).
     pub fn mad_lo_u32_imm(&mut self, a: Reg32, c: u32, b: Reg32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("mad.lo.u32 {r}, {a}, {c}, {b};"));
+        self.emit_inst(
+            DslInst::MadLoU32 {
+                dst_r: r,
+                a_r: a,
+                b_u32: U32Operand::Imm(c),
+                c_r: b,
+            },
+            format!("mad.lo.u32 {r}, {a}, {c}, {b};"),
+        );
         r
     }
 
     /// Logical right-shifts `a` by `bits` (`shr.u32`).
     pub fn shr_u32_imm(&mut self, a: Reg32, bits: u32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("shr.u32 {r}, {a}, {bits};"));
+        self.emit_inst(
+            DslInst::ShrU32 {
+                dst_r: r,
+                src_r: a,
+                shift: bits,
+            },
+            format!("shr.u32 {r}, {a}, {bits};"),
+        );
         r
     }
 
     /// Left-shifts `a` by `bits` (`shl.b32`).
     pub fn shl_b32_imm(&mut self, a: Reg32, bits: u32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("shl.b32 {r}, {a}, {bits};"));
+        self.emit_inst(
+            DslInst::ShlB32 {
+                dst_r: r,
+                src_r: a,
+                shift: bits,
+            },
+            format!("shl.b32 {r}, {a}, {bits};"),
+        );
         r
     }
 
     /// Bitwise-ANDs `a` with immediate `mask` (`and.b32`).
     pub fn and_b32_imm(&mut self, a: Reg32, mask: u32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("and.b32 {r}, {a}, {mask};"));
+        self.emit_inst(
+            DslInst::AndB32 {
+                dst_r: r,
+                src_r: a,
+                mask,
+            },
+            format!("and.b32 {r}, {a}, {mask};"),
+        );
         r
     }
 
     /// Bitwise-XORs `a` and `b` (`xor.b32`).
     pub fn xor_b32(&mut self, a: Reg32, b: Reg32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("xor.b32 {r}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::XorB32 {
+                dst_r: r,
+                lhs_r: a,
+                rhs_u32: U32Operand::Reg(b),
+            },
+            format!("xor.b32 {r}, {a}, {b};"),
+        );
         r
     }
 
     /// Bitwise-XORs `a` with immediate `mask` in place (`xor.b32`).
     pub fn xor_b32_imm_into(&mut self, dst: Reg32, a: Reg32, mask: u32) {
-        self.emit_raw(format!("xor.b32 {dst}, {a}, {mask};"));
+        self.emit_inst(
+            DslInst::XorB32 {
+                dst_r: dst,
+                lhs_r: a,
+                rhs_u32: U32Operand::Imm(mask),
+            },
+            format!("xor.b32 {dst}, {a}, {mask};"),
+        );
     }
 
     /// Widening unsigned multiply `u32 * u32 -> u64` (`mul.wide.u32`).
     pub fn mul_wide_u32(&mut self, a: Reg32, b: Reg32) -> Reg64 {
         let rd = self.alloc_rd();
-        self.emit_raw(format!("mul.wide.u32 {rd}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::MulWideU32 {
+                dst_rd: rd,
+                lhs_r: a,
+                rhs_u32: U32Operand::Reg(b),
+            },
+            format!("mul.wide.u32 {rd}, {a}, {b};"),
+        );
         rd
     }
 
@@ -717,9 +944,22 @@ impl KernelBuilder {
     pub fn mul_wide_u32_imm(&mut self, a: Reg32, c: u32) -> Reg64 {
         let rd = self.alloc_rd();
         if c == 1 {
-            self.emit_raw(format!("cvt.u64.u32 {rd}, {a};"));
+            self.emit_inst(
+                DslInst::CvtU64U32 {
+                    dst_rd: rd,
+                    src_r: a,
+                },
+                format!("cvt.u64.u32 {rd}, {a};"),
+            );
         } else {
-            self.emit_raw(format!("mul.wide.u32 {rd}, {a}, {c};"));
+            self.emit_inst(
+                DslInst::MulWideU32 {
+                    dst_rd: rd,
+                    lhs_r: a,
+                    rhs_u32: U32Operand::Imm(c),
+                },
+                format!("mul.wide.u32 {rd}, {a}, {c};"),
+            );
         }
         rd
     }
@@ -745,34 +985,54 @@ impl KernelBuilder {
         rd
     }
 
+    fn select_u32(&mut self, dst_r: Reg32, a_u32: U32Operand, b_u32: U32Operand, pred: Pred) {
+        self.emit_inst(
+            DslInst::SelpU32 {
+                dst_r,
+                a_u32,
+                b_u32,
+                pred,
+            },
+            format!("selp.u32 {dst_r}, {a_u32}, {b_u32}, {pred};"),
+        );
+    }
+
     /// Selects `a` when predicate `p` is true, else `b` (`selp.u32`).
     pub fn selp_u32(&mut self, a: Reg32, b: Reg32, p: Pred) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("selp.u32 {r}, {a}, {b}, {p};"));
+        self.selp_u32_into(r, a, b, p);
         r
     }
 
     /// Selects immediate `a` when predicate `p` is true, else `b` (`selp.u32`).
     pub fn selp_u32_imm(&mut self, a: u32, b: u32, p: Pred) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("selp.u32 {r}, {a}, {b}, {p};"));
+        self.select_u32(r, U32Operand::Imm(a), U32Operand::Imm(b), p);
         r
     }
 
     /// Writes `a` into `dst` when predicate `p` is true, else `b` (`selp.u32`).
     pub fn selp_u32_into(&mut self, dst: Reg32, a: Reg32, b: Reg32, p: Pred) {
-        self.emit_raw(format!("selp.u32 {dst}, {a}, {b}, {p};"));
+        self.select_u32(dst, U32Operand::Reg(a), U32Operand::Reg(b), p);
     }
 
     /// Writes immediate `a` into `dst` when predicate `p` is true, else register `b` (`selp.u32`).
     pub fn selp_u32_imm_into(&mut self, dst: Reg32, a: u32, b: Reg32, p: Pred) {
-        self.emit_raw(format!("selp.u32 {dst}, {a}, {b}, {p};"));
+        self.select_u32(dst, U32Operand::Imm(a), U32Operand::Reg(b), p);
     }
 
     /// Selects `a` when predicate `p` is true, else `b` (`selp.f32`).
     pub fn selp_f32(&mut self, a: RegF32, b: RegF32, p: Pred) -> RegF32 {
         let f = self.alloc_f();
-        self.emit_raw(format!("selp.f32 {f}, {a}, {b}, {p};"));
+        self.emit_inst(
+            DslInst::SelpF32 {
+                dst_f: f,
+                a_f32: F32Operand::Reg(a),
+                b_f: b,
+                pred: p,
+            },
+            format!("selp.f32 {f}, {a}, {b}, {p};"),
+        );
         f
     }
 
@@ -780,21 +1040,43 @@ impl KernelBuilder {
     pub fn selp_f32_imm(&mut self, a: f32, b: RegF32, p: Pred) -> RegF32 {
         let f = self.alloc_f();
         let bits = a.to_bits();
-        self.emit_raw(format!("selp.f32 {f}, 0f{bits:08x}, {b}, {p};"));
+        self.emit_inst(
+            DslInst::SelpF32 {
+                dst_f: f,
+                a_f32: F32Operand::Bits(bits),
+                b_f: b,
+                pred: p,
+            },
+            format!("selp.f32 {f}, 0f{bits:08x}, {b}, {p};"),
+        );
         f
     }
 
     /// Adds two 64-bit unsigned registers (`add.u64`).
     pub fn add_u64(&mut self, a: Reg64, b: Reg64) -> Reg64 {
         let rd = self.alloc_rd();
-        self.emit_raw(format!("add.u64 {rd}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::AddU64 {
+                dst_rd: rd,
+                lhs_rd: a,
+                rhs_rd: b,
+            },
+            format!("add.u64 {rd}, {a}, {b};"),
+        );
         rd
     }
 
     /// Adds a 64-bit unsigned immediate to `a` (`add.u64`).
     pub fn add_u64_imm(&mut self, a: Reg64, c: u64) -> Reg64 {
         let rd = self.alloc_rd();
-        self.emit_raw(format!("add.u64 {rd}, {a}, {c};"));
+        self.emit_inst(
+            DslInst::AddU64Imm {
+                dst_rd: rd,
+                lhs_rd: a,
+                imm64: c,
+            },
+            format!("add.u64 {rd}, {a}, {c};"),
+        );
         rd
     }
 
@@ -834,7 +1116,13 @@ impl KernelBuilder {
     /// Loads one `f32` value from global memory (`ld.global.f32`).
     pub fn ld_global_f32(&mut self, addr: Reg64) -> RegF32 {
         let f = self.alloc_f();
-        self.emit_raw(format!("ld.global.f32 {f}, [{addr}];"));
+        self.emit_inst(
+            DslInst::LdGlobalF32 {
+                dst_f: f,
+                addr_rd: addr,
+            },
+            format!("ld.global.f32 {f}, [{addr}];"),
+        );
         f
     }
 
@@ -842,8 +1130,15 @@ impl KernelBuilder {
     pub fn ld_global_bf16_as_f32(&mut self, addr: Reg64) -> RegF32 {
         let h = self.alloc_h();
         let f = self.alloc_f();
-        self.emit_raw(format!("ld.global.b16 {h}, [{addr}];"));
-        self.emit_raw(format!("cvt.f32.bf16 {f}, {h};"));
+        self.emit_inst(
+            DslInst::LdGlobalBf16ToF32 {
+                dst_f: f,
+                tmp_h: h,
+                addr_rd: addr,
+            },
+            format!("ld.global.b16 {h}, [{addr}];"),
+        );
+        self.emit_ptx(format!("cvt.f32.bf16 {f}, {h};"));
         f
     }
 
@@ -948,13 +1243,25 @@ impl KernelBuilder {
     /// Loads one `u32` value from CTA shared memory (`ld.shared.u32`).
     pub fn ld_shared_u32(&mut self, addr: Reg32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("ld.shared.u32 {r}, [{addr}];"));
+        self.emit_inst(
+            DslInst::LdSharedU32 {
+                dst_r: r,
+                addr_r: addr,
+            },
+            format!("ld.shared.u32 {r}, [{addr}];"),
+        );
         r
     }
 
     /// Stores one `u32` value to CTA shared memory (`st.shared.u32`).
     pub fn st_shared_u32(&mut self, addr: Reg32, val: Reg32) {
-        self.emit_raw(format!("st.shared.u32 [{addr}], {val};"));
+        self.emit_inst(
+            DslInst::StSharedU32 {
+                addr_r: addr,
+                val_r: val,
+            },
+            format!("st.shared.u32 [{addr}], {val};"),
+        );
     }
 
     /// Loads one zero-extended `u8` byte from CTA shared memory into a [`Reg32`] (`ld.shared.u8`).
@@ -966,7 +1273,13 @@ impl KernelBuilder {
 
     /// Stores one `f32` value to global memory (`st.global.f32`).
     pub fn st_global_f32(&mut self, addr: Reg64, val: RegF32) {
-        self.emit_raw(format!("st.global.f32 [{addr}], {val};"));
+        self.emit_inst(
+            DslInst::StGlobalF32 {
+                addr_rd: addr,
+                val_f: val,
+            },
+            format!("st.global.f32 [{addr}], {val};"),
+        );
     }
 
     /// Stores one 32-bit word to global memory (`st.global.b32`).
@@ -982,15 +1295,29 @@ impl KernelBuilder {
     /// Packs two `f32` values into a `bf16x2` 32-bit register with round-to-nearest-even (`cvt.rn.bf16x2.f32`).
     pub fn cvt_rn_bf16x2_f32(&mut self, hi: RegF32, lo: RegF32) -> Reg32 {
         let r = self.alloc_r();
-        self.emit_raw(format!("cvt.rn.bf16x2.f32 {r}, {hi}, {lo};"));
+        self.emit_inst(
+            DslInst::CvtRnBf16x2F32 {
+                dst_r: r,
+                hi_f: hi,
+                lo_f: lo,
+            },
+            format!("cvt.rn.bf16x2.f32 {r}, {hi}, {lo};"),
+        );
         r
     }
 
     /// Converts `val` to `bf16` with round-to-nearest-even and stores to global memory (`cvt.rn.bf16.f32` + `st.global.b16`).
     pub fn st_global_f32_as_bf16(&mut self, addr: Reg64, val: RegF32) {
         let h = self.alloc_h();
-        self.emit_raw(format!("cvt.rn.bf16.f32 {h}, {val};"));
-        self.emit_raw(format!("st.global.b16 [{addr}], {h};"));
+        self.emit_inst(
+            DslInst::StGlobalF32AsBf16 {
+                addr_rd: addr,
+                tmp_h: h,
+                val_f: val,
+            },
+            format!("cvt.rn.bf16.f32 {h}, {val};"),
+        );
+        self.emit_ptx(format!("st.global.b16 [{addr}], {h};"));
     }
 
     /// Packs two `f32` values into `e4m3x2` with finite saturation and stores 2 bytes to global memory (`cvt.rn.satfinite.e4m3x2.f32` + `st.global.b16`).
@@ -1081,19 +1408,33 @@ impl KernelBuilder {
     /// Stores two `m8n8` `b16` matrices from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x2[.trans].shared.b16`).
     pub fn stmatrix_x2_b16(&mut self, smem_addr: Reg32, regs: [Reg32; 2], trans: bool) {
         let tr = if trans { ".trans" } else { "" };
-        self.emit_raw(format!(
-            "stmatrix.sync.aligned.m8n8.x2{tr}.shared.b16 [{smem_addr}], {{{}, {}}};",
-            regs[0], regs[1]
-        ));
+        self.emit_inst(
+            DslInst::StMatrixX2B16 {
+                addr_r: smem_addr,
+                vals_r2: regs,
+                trans,
+            },
+            format!(
+                "stmatrix.sync.aligned.m8n8.x2{tr}.shared.b16 [{smem_addr}], {{{}, {}}};",
+                regs[0], regs[1]
+            ),
+        );
     }
 
     /// Stores four `m8n8` `b16` matrices from registers to shared memory across the warp (`stmatrix.sync.aligned.m8n8.x4[.trans].shared.b16`).
     pub fn stmatrix_x4_b16(&mut self, smem_addr: Reg32, regs: [Reg32; 4], trans: bool) {
         let tr = if trans { ".trans" } else { "" };
-        self.emit_raw(format!(
-            "stmatrix.sync.aligned.m8n8.x4{tr}.shared.b16 [{smem_addr}], {{{}, {}, {}, {}}};",
-            regs[0], regs[1], regs[2], regs[3]
-        ));
+        self.emit_inst(
+            DslInst::StMatrixX4B16 {
+                addr_r: smem_addr,
+                vals_r4: regs,
+                trans,
+            },
+            format!(
+                "stmatrix.sync.aligned.m8n8.x4{tr}.shared.b16 [{smem_addr}], {{{}, {}, {}, {}}};",
+                regs[0], regs[1], regs[2], regs[3]
+            ),
+        );
     }
 
     /// Encodes a 64-bit Hopper GMMA shared-memory matrix descriptor from CTA shared address `smem_addr`
@@ -1104,12 +1445,25 @@ impl KernelBuilder {
         let sh = self.shr_u32_imm(smem_addr, 4);
         let lo = self.and_b32_imm(sh, 0x3fff);
         let rd_lo = self.alloc_rd();
-        self.emit_raw(format!("cvt.u64.u32 {rd_lo}, {lo};"));
+        self.emit_inst(
+            DslInst::CvtU64U32 {
+                dst_rd: rd_lo,
+                src_r: lo,
+            },
+            format!("cvt.u64.u32 {rd_lo}, {lo};"),
+        );
         let upper = ((u64::from(lbo_bytes >> 4) & 0x3fff) << 16)
             | ((u64::from(sbo_bytes >> 4) & 0x3fff) << 32)
             | (swizzle.gmma_layout_type() << 62);
         let rd = self.alloc_rd();
-        self.emit_raw(format!("or.b64 {rd}, {rd_lo}, 0x{upper:016x};"));
+        self.emit_inst(
+            DslInst::OrB64Imm {
+                dst_rd: rd,
+                src_rd: rd_lo,
+                imm64: upper,
+            },
+            format!("or.b64 {rd}, {rd_lo}, 0x{upper:016x};"),
+        );
         rd
     }
 
@@ -1120,17 +1474,23 @@ impl KernelBuilder {
 
     /// Enforces warpgroup register-to-async-MMA ordering (`wgmma.fence.sync.aligned`).
     pub fn wgmma_fence(&mut self) {
-        self.emit_raw("wgmma.fence.sync.aligned;");
+        self.emit_inst(DslInst::WgmmaFence, "wgmma.fence.sync.aligned;");
     }
 
     /// Commits all preceding `wgmma.mma_async` instructions into a FIFO group (`wgmma.commit_group.sync.aligned`).
     pub fn wgmma_commit_group(&mut self) {
-        self.emit_raw("wgmma.commit_group.sync.aligned;");
+        self.emit_inst(
+            DslInst::WgmmaCommitGroup,
+            "wgmma.commit_group.sync.aligned;",
+        );
     }
 
     /// Waits until at most `max_pending` committed `wgmma` groups remain in flight (`wgmma.wait_group.sync.aligned`).
     pub fn wgmma_wait_group(&mut self, max_pending: u32) {
-        self.emit_raw(format!("wgmma.wait_group.sync.aligned {max_pending};"));
+        self.emit_inst(
+            DslInst::WgmmaWaitGroup { max_pending },
+            format!("wgmma.wait_group.sync.aligned {max_pending};"),
+        );
     }
 
     fn format_wgmma_f32_tuple(d: &[RegF32]) -> Result<(u32, String), &'static str> {
@@ -1178,8 +1538,43 @@ impl KernelBuilder {
         let sd = u32::from(scale_d);
         let ta = u32::from(trans_a);
         let tb = u32::from(trans_b);
-        self.emit_raw(format!(
+        let inst = DslInst::WgmmaMmaAsyncSsBf16 {
+            d_regs: d.to_vec(),
+            desc_a: a_desc,
+            desc_b: b_desc,
+            n_dim: n,
+            scale_d,
+            trans_a,
+            trans_b,
+        };
+        self.emit_inst(inst, format!(
             "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16 {{{d_list}}}, {a_desc}, {b_desc}, {sd}, 1, 1, {ta}, {tb};"
+        ));
+        Ok(())
+    }
+
+    fn emit_wgmma_rs_bf16(
+        &mut self,
+        d: &[RegF32],
+        a_r4: [Reg32; 4],
+        desc_b: Reg64,
+        scale_d: bool,
+        trans_b: bool,
+    ) -> Result<(), &'static str> {
+        let (n_dim, d_list) = Self::format_wgmma_f32_tuple(d)?;
+        let sd = u32::from(scale_d);
+        let tb = u32::from(trans_b);
+        let inst = DslInst::WgmmaMmaAsyncRsBf16 {
+            d_regs: d.to_vec(),
+            a_r4,
+            desc_b,
+            n_dim,
+            scale_d,
+            trans_b,
+        };
+        self.emit_inst(inst, format!(
+            "wgmma.mma_async.sync.aligned.m64n{n_dim}k16.f32.bf16.bf16 {{{d_list}}}, {{{}, {}, {}, {}}}, {desc_b}, {sd}, 1, 1, {tb};",
+            a_r4[0], a_r4[1], a_r4[2], a_r4[3]
         ));
         Ok(())
     }
@@ -1192,13 +1587,7 @@ impl KernelBuilder {
         b_desc: Reg64,
         scale_d: bool,
     ) -> Result<(), &'static str> {
-        let (n, d_list) = Self::format_wgmma_f32_tuple(d)?;
-        let sd = u32::from(scale_d);
-        self.emit_raw(format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16 {{{d_list}}}, {{{}, {}, {}, {}}}, {b_desc}, {sd}, 1, 1, 0;",
-            a_regs[0], a_regs[1], a_regs[2], a_regs[3]
-        ));
-        Ok(())
+        self.emit_wgmma_rs_bf16(d, a_regs, b_desc, scale_d, false)
     }
 
     /// Issues Hopper RS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16` with register A fragment and transposed (MN-major) shared B descriptor (`n = d.len() * 2`).
@@ -1209,13 +1598,7 @@ impl KernelBuilder {
         b_desc: Reg64,
         scale_d: bool,
     ) -> Result<(), &'static str> {
-        let (n, d_list) = Self::format_wgmma_f32_tuple(d)?;
-        let sd = u32::from(scale_d);
-        self.emit_raw(format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16 {{{d_list}}}, {{{}, {}, {}, {}}}, {b_desc}, {sd}, 1, 1, 1;",
-            a_regs[0], a_regs[1], a_regs[2], a_regs[3]
-        ));
-        Ok(())
+        self.emit_wgmma_rs_bf16(d, a_regs, b_desc, scale_d, true)
     }
 
     /// Issues Hopper SS `wgmma.mma_async.sync.aligned.m64n{n}k16.f32.f16.f16` with shared A and B descriptors (`n = d.len() * 2`).
@@ -1324,48 +1707,53 @@ impl KernelBuilder {
         Ok(())
     }
 
+    fn ld_matrix_x2(&mut self, addr_r: Reg32, trans: bool) -> [Reg32; 2] {
+        let dst_r2 = std::array::from_fn(|_| self.alloc_r());
+        let [r0, r1] = dst_r2;
+        let tr = if trans { ".trans" } else { "" };
+        let inst = DslInst::LdMatrixX2B16 {
+            dst_r2,
+            addr_r,
+            trans,
+        };
+        self.emit_inst(
+            inst,
+            format!("ldmatrix.sync.aligned.m8n8.x2{tr}.shared.b16 {{{r0}, {r1}}}, [{addr_r}];"),
+        );
+        dst_r2
+    }
+
     /// Loads two `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x2.shared.b16`).
     pub fn ldmatrix_x2_b16(&mut self, smem_addr: Reg32) -> [Reg32; 2] {
-        let r0 = self.alloc_r();
-        let r1 = self.alloc_r();
-        self.emit_raw(format!(
-            "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{r0}, {r1}}}, [{smem_addr}];"
-        ));
-        [r0, r1]
+        self.ld_matrix_x2(smem_addr, false)
     }
 
     /// Loads two transposed `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16`).
     pub fn ldmatrix_x2_trans_b16(&mut self, smem_addr: Reg32) -> [Reg32; 2] {
-        let r0 = self.alloc_r();
-        let r1 = self.alloc_r();
-        self.emit_raw(format!(
-            "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {{{r0}, {r1}}}, [{smem_addr}];"
-        ));
-        [r0, r1]
+        self.ld_matrix_x2(smem_addr, true)
+    }
+
+    fn ld_matrix_x4(&mut self, addr_r: Reg32, trans: bool) -> [Reg32; 4] {
+        let dst_r4 = std::array::from_fn(|_| self.alloc_r());
+        let [r0, r1, r2, r3] = dst_r4;
+        let tr = if trans { ".trans" } else { "" };
+        let inst = DslInst::LdMatrixX4B16 {
+            dst_r4,
+            addr_r,
+            trans,
+        };
+        self.emit_inst(inst, format!("ldmatrix.sync.aligned.m8n8.x4{tr}.shared.b16 {{{r0}, {r1}, {r2}, {r3}}}, [{addr_r}];"));
+        dst_r4
     }
 
     /// Loads four `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x4.shared.b16`).
     pub fn ldmatrix_x4_b16(&mut self, smem_addr: Reg32) -> [Reg32; 4] {
-        let r0 = self.alloc_r();
-        let r1 = self.alloc_r();
-        let r2 = self.alloc_r();
-        let r3 = self.alloc_r();
-        self.emit_raw(format!(
-            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{r0}, {r1}, {r2}, {r3}}}, [{smem_addr}];"
-        ));
-        [r0, r1, r2, r3]
+        self.ld_matrix_x4(smem_addr, false)
     }
 
     /// Loads four transposed `m8n8` `b16` matrices from shared memory across the warp (`ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16`).
     pub fn ldmatrix_x4_trans_b16(&mut self, smem_addr: Reg32) -> [Reg32; 4] {
-        let r0 = self.alloc_r();
-        let r1 = self.alloc_r();
-        let r2 = self.alloc_r();
-        let r3 = self.alloc_r();
-        self.emit_raw(format!(
-            "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{r0}, {r1}, {r2}, {r3}}}, [{smem_addr}];"
-        ));
-        [r0, r1, r2, r3]
+        self.ld_matrix_x4(smem_addr, true)
     }
 
     /// Issues a 16-byte cache-global async copy with dynamic `src_size` zero-fill (`cp.async.cg.shared.global`).
@@ -1425,19 +1813,31 @@ impl KernelBuilder {
     pub fn const_f32(&mut self, val: f32) -> RegF32 {
         let f = self.alloc_f();
         let bits = val.to_bits();
-        self.emit_raw(format!("mov.f32 {f}, 0f{bits:08x};"));
+        self.emit_inst(
+            DslInst::MovF32 {
+                dst_f: f,
+                src_f32: F32Operand::Bits(bits),
+            },
+            format!("mov.f32 {f}, 0f{bits:08x};"),
+        );
         f
     }
 
     /// Overwrites an existing `f32` register `dst` with `src` (`mov.f32`).
     pub fn assign_f32(&mut self, dst: RegF32, src: RegF32) {
-        self.emit_raw(format!("mov.f32 {dst}, {src};"));
+        self.emit_inst(
+            DslInst::MovF32 {
+                dst_f: dst,
+                src_f32: F32Operand::Reg(src),
+            },
+            format!("mov.f32 {dst}, {src};"),
+        );
     }
 
     /// Adds two `f32` registers (`add.f32`).
     pub fn add_f32(&mut self, a: RegF32, b: RegF32) -> RegF32 {
         let f = self.alloc_f();
-        self.emit_raw(format!("add.f32 {f}, {a}, {b};"));
+        self.add_f32_into(f, a, b);
         f
     }
 
@@ -1445,52 +1845,95 @@ impl KernelBuilder {
     pub fn add_f32_imm(&mut self, a: RegF32, c: f32) -> RegF32 {
         let f = self.alloc_f();
         let bits = c.to_bits();
-        self.emit_raw(format!("add.f32 {f}, {a}, 0f{bits:08x};"));
+        self.emit_inst(
+            DslInst::AddF32 {
+                dst_f: f,
+                lhs_f: a,
+                rhs_f32: F32Operand::Bits(bits),
+            },
+            format!("add.f32 {f}, {a}, 0f{bits:08x};"),
+        );
         f
     }
 
     /// Adds `a` and `b` in place into `dst` (`add.f32`).
     pub fn add_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32) {
-        self.emit_raw(format!("add.f32 {dst}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::AddF32 {
+                dst_f: dst,
+                lhs_f: a,
+                rhs_f32: F32Operand::Reg(b),
+            },
+            format!("add.f32 {dst}, {a}, {b};"),
+        );
     }
 
     /// Subtracts `b` from `a` (`sub.f32`).
     pub fn sub_f32(&mut self, a: RegF32, b: RegF32) -> RegF32 {
         let f = self.alloc_f();
-        self.emit_raw(format!("sub.f32 {f}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::SubF32 {
+                dst_f: f,
+                lhs_f: a,
+                rhs_f: b,
+            },
+            format!("sub.f32 {f}, {a}, {b};"),
+        );
         f
     }
 
     /// Multiplies two `f32` registers (`mul.f32`).
     pub fn mul_f32(&mut self, a: RegF32, b: RegF32) -> RegF32 {
         let f = self.alloc_f();
-        self.emit_raw(format!("mul.f32 {f}, {a}, {b};"));
+        self.mul_f32_into(f, a, b);
         f
     }
 
     /// Multiplies `a` and `b` in place into `dst` (`mul.f32`).
     pub fn mul_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32) {
-        self.emit_raw(format!("mul.f32 {dst}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::MulF32 {
+                dst_f: dst,
+                lhs_f: a,
+                rhs_f32: F32Operand::Reg(b),
+            },
+            format!("mul.f32 {dst}, {a}, {b};"),
+        );
     }
 
     /// Multiplies `a` by a bit-exact `f32` immediate (`mul.f32`).
     pub fn mul_f32_imm(&mut self, a: RegF32, c: f32) -> RegF32 {
         let f = self.alloc_f();
         let bits = c.to_bits();
-        self.emit_raw(format!("mul.f32 {f}, {a}, 0f{bits:08x};"));
+        self.emit_inst(
+            DslInst::MulF32 {
+                dst_f: f,
+                lhs_f: a,
+                rhs_f32: F32Operand::Bits(bits),
+            },
+            format!("mul.f32 {f}, {a}, 0f{bits:08x};"),
+        );
         f
     }
 
     /// Computes fused multiply-add `a * b + c` with round-to-nearest-even (`fma.rn.f32`).
     pub fn fma_f32(&mut self, a: RegF32, b: RegF32, c: RegF32) -> RegF32 {
         let f = self.alloc_f();
-        self.emit_raw(format!("fma.rn.f32 {f}, {a}, {b}, {c};"));
+        self.fma_f32_into(f, a, b, c);
         f
     }
 
     /// Computes fused multiply-add `dst = a * b + c` in place (`fma.rn.f32`).
     pub fn fma_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32, c: RegF32) {
-        self.emit_raw(format!("fma.rn.f32 {dst}, {a}, {b}, {c};"));
+        self.emit_inst(
+            DslInst::FmaRnF32 {
+                dst_f: dst,
+                a_f: a,
+                b_f: b,
+                c_f: c,
+            },
+            format!("fma.rn.f32 {dst}, {a}, {b}, {c};"),
+        );
     }
 
     /// Computes fused multiply-add `a * b + c` with round-toward-negative-infinity (`fma.rm.f32`).
@@ -1538,14 +1981,28 @@ impl KernelBuilder {
     /// Computes IEEE `f32` minimum of `a` and `b` (`min.f32`).
     pub fn min_f32(&mut self, a: RegF32, b: RegF32) -> RegF32 {
         let f = self.alloc_f();
-        self.emit_raw(format!("min.f32 {f}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::MinF32 {
+                dst_f: f,
+                lhs_f: a,
+                rhs_f: b,
+            },
+            format!("min.f32 {f}, {a}, {b};"),
+        );
         f
     }
 
     /// Computes IEEE `f32` maximum of `a` and `b` (`max.f32`).
     pub fn max_f32(&mut self, a: RegF32, b: RegF32) -> RegF32 {
         let f = self.alloc_f();
-        self.emit_raw(format!("max.f32 {f}, {a}, {b};"));
+        self.emit_inst(
+            DslInst::MaxF32 {
+                dst_f: f,
+                lhs_f: a,
+                rhs_f: b,
+            },
+            format!("max.f32 {f}, {a}, {b};"),
+        );
         f
     }
 
@@ -1601,14 +2058,28 @@ impl KernelBuilder {
     /// Computes hardware approximate base-2 exponential (`ex2.approx.f32`).
     pub fn ex2_approx_f32(&mut self, a: RegF32) -> RegF32 {
         let f = self.alloc_f();
-        self.emit_raw(format!("ex2.approx.f32 {f}, {a};"));
+        self.emit_inst(
+            DslInst::Ex2ApproxF32 {
+                dst_f: f,
+                src_f: a,
+                ftz: false,
+            },
+            format!("ex2.approx.f32 {f}, {a};"),
+        );
         f
     }
 
     /// Computes hardware approximate flush-to-zero base-2 exponential (`ex2.approx.ftz.f32`).
     pub fn ex2_approx_ftz_f32(&mut self, a: RegF32) -> RegF32 {
         let f = self.alloc_f();
-        self.emit_raw(format!("ex2.approx.ftz.f32 {f}, {a};"));
+        self.emit_inst(
+            DslInst::Ex2ApproxF32 {
+                dst_f: f,
+                src_f: a,
+                ftz: true,
+            },
+            format!("ex2.approx.ftz.f32 {f}, {a};"),
+        );
         f
     }
 
@@ -1657,16 +2128,30 @@ impl KernelBuilder {
     /// Computes hardware approximate flush-to-zero reciprocal (`rcp.approx.ftz.f32`).
     pub fn rcp_approx_ftz_f32(&mut self, a: RegF32) -> RegF32 {
         let f = self.alloc_f();
-        self.emit_raw(format!("rcp.approx.ftz.f32 {f}, {a};"));
+        self.emit_inst(
+            DslInst::RcpApproxFtzF32 { dst_f: f, src_f: a },
+            format!("rcp.approx.ftz.f32 {f}, {a};"),
+        );
         f
+    }
+
+    fn shfl_bfly_f32_into(&mut self, dst_f: RegF32, src_f: RegF32, offset: u32) {
+        self.emit_inst(
+            DslInst::ShflSyncBflyF32 {
+                dst_f,
+                src_f,
+                offset,
+                clamp: 31,
+                membermask: u32::MAX,
+            },
+            format!("shfl.sync.bfly.b32 {dst_f}, {src_f}, {offset}, 31, 0xffffffff;"),
+        );
     }
 
     /// Exchanges one `f32` value with the warp lane at XOR distance `offset` (`shfl.sync.bfly.b32`).
     pub fn shfl_bfly_f32(&mut self, val: RegF32, offset: u32) -> RegF32 {
         let peer = self.alloc_f();
-        self.emit_raw(format!(
-            "shfl.sync.bfly.b32 {peer}, {val}, {offset}, 31, 0xffffffff;"
-        ));
+        self.shfl_bfly_f32_into(peer, val, offset);
         peer
     }
 
@@ -1721,9 +2206,7 @@ impl KernelBuilder {
     pub fn warp_reduce_sum_f32(&mut self, mut val: RegF32) -> RegF32 {
         let peer = self.alloc_f();
         for offset in [16u32, 8, 4, 2, 1] {
-            self.emit_raw(format!(
-                "shfl.sync.bfly.b32 {peer}, {val}, {offset}, 31, 0xffffffff;"
-            ));
+            self.shfl_bfly_f32_into(peer, val, offset);
             val = self.add_f32(val, peer);
         }
         val
@@ -1742,12 +2225,18 @@ impl KernelBuilder {
     /// Issues `fence.proxy.async.shared::cta;` to make prior generic shared-memory writes visible
     /// to subsequent `cp.async.bulk` / `cp.async.bulk.tensor` shared-to-global transfers.
     pub fn fence_proxy_async_shared_cta(&mut self) {
-        self.emit_raw("fence.proxy.async.shared::cta;");
+        self.emit_inst(
+            DslInst::FenceProxyAsyncSharedCta,
+            "fence.proxy.async.shared::cta;",
+        );
     }
 
     /// Issues `fence.mbarrier_init.release.cluster;` to publish preceding `mbarrier.init` calls.
     pub fn fence_mbarrier_init_release_cluster(&mut self) {
-        self.emit_raw("fence.mbarrier_init.release.cluster;");
+        self.emit_inst(
+            DslInst::FenceMbarrierInitReleaseCluster,
+            "fence.mbarrier_init.release.cluster;",
+        );
     }
 
     /// Issues `fence.proxy.alias;` to order aliased multicast (`multimem`) and unicast generic proxies.
@@ -1828,18 +2317,30 @@ impl KernelBuilder {
 
     /// Commits all prior `bulk_group` TMA S2G transfers into one FIFO completion group.
     pub fn cp_async_bulk_commit_group(&mut self) {
-        self.emit_raw("cp.async.bulk.commit_group;");
+        self.emit_inst(DslInst::BulkCommitGroup, "cp.async.bulk.commit_group;");
     }
 
     /// Waits until at most `max_pending` committed `bulk_group` TMA S2G transfers remain in flight.
     pub fn cp_async_bulk_wait_group(&mut self, max_pending: u32) {
-        self.emit_raw(format!("cp.async.bulk.wait_group {max_pending};"));
+        self.emit_inst(
+            DslInst::BulkWaitGroup {
+                max_pending,
+                read_only: false,
+            },
+            format!("cp.async.bulk.wait_group {max_pending};"),
+        );
     }
 
     /// Waits until shared-memory reads for all but `max_pending` committed `bulk_group` S2G
     /// transfers have completed, allowing safe shared-memory reuse.
     pub fn cp_async_bulk_wait_group_read(&mut self, max_pending: u32) {
-        self.emit_raw(format!("cp.async.bulk.wait_group.read {max_pending};"));
+        self.emit_inst(
+            DslInst::BulkWaitGroup {
+                max_pending,
+                read_only: true,
+            },
+            format!("cp.async.bulk.wait_group.read {max_pending};"),
+        );
     }
 
     /// Waits for prior Programmatic Dependent Launch grid dependencies (`griddepcontrol.wait`).
@@ -1854,12 +2355,18 @@ impl KernelBuilder {
 
     /// Synchronizes all threads within the CTA at barrier 0 (`bar.sync 0`).
     pub fn bar_sync(&mut self) {
-        self.emit_raw("bar.sync 0;");
+        self.emit_inst(DslInst::BarSync, "bar.sync 0;");
     }
 
     /// Synchronizes `thread_count` threads on named barrier `bar_id` (`bar.sync {bar_id}, {thread_count}`).
     pub fn bar_sync_named(&mut self, bar_id: u32, thread_count: u32) {
-        self.emit_raw(format!("bar.sync {bar_id}, {thread_count};"));
+        self.emit_inst(
+            DslInst::NamedBarSync {
+                bar_id,
+                thread_count,
+            },
+            format!("bar.sync {bar_id}, {thread_count};"),
+        );
     }
 
     /// Arrives without waiting on named barrier `bar_id` for `thread_count` participating threads (`bar.arrive {bar_id}, {thread_count}`).
@@ -1873,7 +2380,13 @@ impl KernelBuilder {
             (24..=255).contains(&reg_count) && reg_count.is_multiple_of(8),
             "PTX register budget must be a multiple of 8 in 24..=255, got {reg_count}"
         );
-        self.emit_raw(format!("setmaxnreg.inc.sync.aligned.u32 {reg_count};"));
+        self.emit_inst(
+            DslInst::SetMaxNReg {
+                regs: reg_count,
+                is_inc: true,
+            },
+            format!("setmaxnreg.inc.sync.aligned.u32 {reg_count};"),
+        );
     }
 
     /// Decreases the calling warpgroup's register budget to `reg_count` (`setmaxnreg.dec.sync.aligned.u32`).
@@ -1882,7 +2395,13 @@ impl KernelBuilder {
             (24..=255).contains(&reg_count) && reg_count.is_multiple_of(8),
             "PTX register budget must be a multiple of 8 in 24..=255, got {reg_count}"
         );
-        self.emit_raw(format!("setmaxnreg.dec.sync.aligned.u32 {reg_count};"));
+        self.emit_inst(
+            DslInst::SetMaxNReg {
+                regs: reg_count,
+                is_inc: false,
+            },
+            format!("setmaxnreg.dec.sync.aligned.u32 {reg_count};"),
+        );
     }
 
     /// Arrives at and waits on the cluster-wide CTA barrier (`barrier.cluster.arrive` + `barrier.cluster.wait`).
@@ -1893,53 +2412,67 @@ impl KernelBuilder {
 
     // --- Predicates & structured control flow ---
 
+    fn compare_u32(&mut self, cmp: CmpOp, lhs_r: Reg32, rhs_u32: U32Operand) -> Pred {
+        let dst_p = self.alloc_p();
+        self.emit_inst(
+            DslInst::SetpU32 {
+                dst_p,
+                cmp,
+                lhs_r,
+                rhs_u32,
+            },
+            format!("setp.{}.u32 {dst_p}, {lhs_r}, {rhs_u32};", cmp.as_str()),
+        );
+        dst_p
+    }
+
+    fn compare_f32(&mut self, cmp: CmpOp, lhs_f: RegF32, rhs_f: RegF32) -> Pred {
+        let dst_p = self.alloc_p();
+        self.emit_inst(
+            DslInst::SetpF32 {
+                dst_p,
+                cmp,
+                lhs_f,
+                rhs_f,
+            },
+            format!("setp.{}.f32 {dst_p}, {lhs_f}, {rhs_f};", cmp.as_str()),
+        );
+        dst_p
+    }
+
     /// Compares `f32` `a > b` into a predicate register (`setp.gt.f32`).
     pub fn setp_gt_f32(&mut self, a: RegF32, b: RegF32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.gt.f32 {p}, {a}, {b};"));
-        p
+        self.compare_f32(CmpOp::Gt, a, b)
     }
 
     /// Compares `f32` `a >= b` into a predicate register (`setp.ge.f32`).
     pub fn setp_ge_f32(&mut self, a: RegF32, b: RegF32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.ge.f32 {p}, {a}, {b};"));
-        p
+        self.compare_f32(CmpOp::Ge, a, b)
     }
 
     /// Compares `f32` `a < b` into a predicate register (`setp.lt.f32`).
     pub fn setp_lt_f32(&mut self, a: RegF32, b: RegF32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.lt.f32 {p}, {a}, {b};"));
-        p
+        self.compare_f32(CmpOp::Lt, a, b)
     }
 
     /// Compares `f32` `a <= b` into a predicate register (`setp.le.f32`).
     pub fn setp_le_f32(&mut self, a: RegF32, b: RegF32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.le.f32 {p}, {a}, {b};"));
-        p
+        self.compare_f32(CmpOp::Le, a, b)
     }
 
     /// Compares `f32` `a == b` into a predicate register (`setp.eq.f32`).
     pub fn setp_eq_f32(&mut self, a: RegF32, b: RegF32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.eq.f32 {p}, {a}, {b};"));
-        p
+        self.compare_f32(CmpOp::Eq, a, b)
     }
 
     /// Compares `f32` `a != b` into a predicate register (`setp.ne.f32`).
     pub fn setp_ne_f32(&mut self, a: RegF32, b: RegF32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.ne.f32 {p}, {a}, {b};"));
-        p
+        self.compare_f32(CmpOp::Ne, a, b)
     }
 
     /// Compares unsigned `a >= b` into a predicate register (`setp.ge.u32`).
     pub fn setp_ge_u32(&mut self, a: Reg32, b: Reg32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.ge.u32 {p}, {a}, {b};"));
-        p
+        self.compare_u32(CmpOp::Ge, a, U32Operand::Reg(b))
     }
 
     /// Compares signed `a >= imm` into a predicate register (`setp.ge.s32`).
@@ -1951,59 +2484,57 @@ impl KernelBuilder {
 
     /// Compares unsigned `a < b` into a predicate register (`setp.lt.u32`).
     pub fn setp_lt_u32(&mut self, a: Reg32, b: Reg32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.lt.u32 {p}, {a}, {b};"));
-        p
+        self.compare_u32(CmpOp::Lt, a, U32Operand::Reg(b))
     }
 
     /// Compares unsigned `a < c` into a predicate register (`setp.lt.u32`).
     pub fn setp_lt_u32_imm(&mut self, a: Reg32, c: u32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.lt.u32 {p}, {a}, {c};"));
-        p
+        self.compare_u32(CmpOp::Lt, a, U32Operand::Imm(c))
     }
 
     /// Compares unsigned `a > b` into a predicate register (`setp.gt.u32`).
     pub fn setp_gt_u32(&mut self, a: Reg32, b: Reg32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.gt.u32 {p}, {a}, {b};"));
-        p
+        self.compare_u32(CmpOp::Gt, a, U32Operand::Reg(b))
     }
 
     /// Compares unsigned `a == b` into a predicate register (`setp.eq.u32`).
     pub fn setp_eq_u32(&mut self, a: Reg32, b: Reg32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.eq.u32 {p}, {a}, {b};"));
-        p
+        self.compare_u32(CmpOp::Eq, a, U32Operand::Reg(b))
     }
 
     /// Compares unsigned `a == c` into a predicate register (`setp.eq.u32`).
     pub fn setp_eq_u32_imm(&mut self, a: Reg32, c: u32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.eq.u32 {p}, {a}, {c};"));
-        p
+        self.compare_u32(CmpOp::Eq, a, U32Operand::Imm(c))
     }
 
     /// Compares unsigned `a != c` into a predicate register (`setp.ne.u32`).
     pub fn setp_ne_u32_imm(&mut self, a: Reg32, c: u32) -> Pred {
-        let p = self.alloc_p();
-        self.emit_raw(format!("setp.ne.u32 {p}, {a}, {c};"));
-        p
+        self.compare_u32(CmpOp::Ne, a, U32Operand::Imm(c))
     }
 
     /// Branches to the kernel exit label `L_DONE` when `cond` is true.
     pub fn return_if(&mut self, cond: Pred) {
         self.has_done_label = true;
         let done = self.done_label.clone();
-        self.emit_raw(format!("@{cond} bra {done};"));
+        self.emit_inst(
+            DslInst::ReturnIf { pred: cond },
+            format!("@{cond} bra {done};"),
+        );
     }
 
     /// Emits a structured conditional block executed when `cond` is true.
     pub fn if_then(&mut self, cond: Pred, body: impl FnOnce(&mut Self)) {
+        let site_id = self.site_id();
         let end_lbl = self.fresh_label("ENDIF");
-        self.emit_raw(format!("@!{cond} bra {end_lbl};"));
-        body(self);
+        self.emit_ptx(format!("@!{cond} bra {end_lbl};"));
+        let then_body = self.scope(body);
         self.emit_label(&end_lbl);
+        self.record(DslStmt::If {
+            site_id,
+            cond,
+            then_body,
+            else_body: Vec::new(),
+        });
     }
 
     /// Emits a structured two-branch conditional selecting `then_body` or `else_body` on `cond`.
@@ -2013,14 +2544,21 @@ impl KernelBuilder {
         then_body: impl FnOnce(&mut Self),
         else_body: impl FnOnce(&mut Self),
     ) {
+        let site_id = self.site_id();
         let else_lbl = self.fresh_label("ELSE");
         let end_lbl = self.fresh_label("ENDIF");
-        self.emit_raw(format!("@!{cond} bra {else_lbl};"));
-        then_body(self);
-        self.emit_raw(format!("bra {end_lbl};"));
+        self.emit_ptx(format!("@!{cond} bra {else_lbl};"));
+        let then_body = self.scope(then_body);
+        self.emit_ptx(format!("bra {end_lbl};"));
         self.emit_label(&else_lbl);
-        else_body(self);
+        let else_body = self.scope(else_body);
         self.emit_label(&end_lbl);
+        self.record(DslStmt::If {
+            site_id,
+            cond,
+            then_body,
+            else_body,
+        });
     }
 
     /// Emits a canonical `while (iv <= bound)` signed loop with `iv += 1` back-edge.
@@ -2047,34 +2585,53 @@ impl KernelBuilder {
     ) {
         let hdr = self.fresh_label("LOOP");
         let exit = self.fresh_label("EXIT");
+        let site_id = self.site_id();
+        let before = self.program.regs;
         let p_loop = self.alloc_p();
         self.emit_label(&hdr);
-        self.emit_raw(format!("setp.lt.u32 {p_loop}, {iv}, {bound};"));
-        self.emit_raw(format!("@!{p_loop} bra {exit};"));
-        body(self, iv);
-        self.emit_raw(format!("add.u32 {iv}, {iv}, {step};"));
-        self.emit_raw(format!("bra {hdr};"));
+        self.emit_ptx(format!("setp.lt.u32 {p_loop}, {iv}, {bound};"));
+        self.emit_ptx(format!("@!{p_loop} bra {exit};"));
+        let body = self.scope(|kb| body(kb, iv));
+        self.emit_ptx(format!("add.u32 {iv}, {iv}, {step};"));
+        self.emit_ptx(format!("bra {hdr};"));
         self.emit_label(&exit);
+        self.record(DslStmt::counted_loop(
+            site_id, iv, bound, step, p_loop, before, body,
+        ));
+    }
+
+    /// Finishes construction and returns `(vkir_json, canonical_ptx, static_smem_bytes)`
+    /// when every emitted operation is representable in certified IR.
+    pub fn finish_vkir_json(self) -> Result<(String, String, u32), &'static str> {
+        if !self.ir_complete || !self.scopes.is_empty() {
+            return Err(
+                "kernel contains an operation or open scope not representable in certified IR",
+            );
+        }
+        let json = self.program.to_vkir_json()?;
+        let (ptx, bytes) = self.finish();
+        Ok((json, ptx, bytes))
     }
 
     /// Finishes construction and emits deterministic canonical `.version 8.7` PTX for the configured target.
     pub fn finish(self) -> (String, u32) {
-        let static_smem = self.static_smem_bytes;
+        let static_smem = self.program.static_smem_bytes;
         let mut out = String::new();
         let _ = writeln!(
             out,
             ".version 8.7\n.target {}\n.address_size 64",
-            self.target_sm
+            self.program.target_sm
         );
-        for (align, name) in &self.extern_shared {
+        for sm in self.program.shared.iter().filter(|sm| sm.is_extern) {
             let _ = writeln!(
                 out,
-                ".extern .shared .align {} .b8 {name}[];",
-                align.bytes()
+                ".extern .shared .align {} .b8 {}[];",
+                sm.align(),
+                sm.name
             );
         }
-        let _ = write!(out, ".visible .entry {}(", self.entry_name);
-        for (idx, (ty, name)) in self.params.iter().enumerate() {
+        let _ = write!(out, ".visible .entry {}(", self.program.entry);
+        for (idx, (ty, name)) in self.program.params.iter().enumerate() {
             if idx > 0 {
                 out.push_str(", ");
             }
@@ -2090,28 +2647,28 @@ impl KernelBuilder {
                 }
             }
         }
-        if let Some(max_regs) = self.maxnreg {
+        if let Some(max_regs) = self.program.maxnreg {
             let _ = write!(out, ")\n.maxnreg {max_regs}\n{{\n");
         } else {
             out.push_str(")\n{\n");
         }
 
-        if self.next_p > 0 {
-            let _ = writeln!(out, "    .reg .pred %p<{}>;", self.next_p);
+        if self.program.regs.p > 0 {
+            let _ = writeln!(out, "    .reg .pred %p<{}>;", self.program.regs.p);
         }
-        if self.next_h > 0 {
-            let _ = writeln!(out, "    .reg .b16 %h<{}>;", self.next_h);
+        if self.program.regs.h > 0 {
+            let _ = writeln!(out, "    .reg .b16 %h<{}>;", self.program.regs.h);
         }
-        if self.next_r > 0 {
-            let _ = writeln!(out, "    .reg .b32 %r<{}>;", self.next_r);
+        if self.program.regs.r > 0 {
+            let _ = writeln!(out, "    .reg .b32 %r<{}>;", self.program.regs.r);
         }
-        if self.next_rd > 0 {
-            let _ = writeln!(out, "    .reg .b64 %rd<{}>;", self.next_rd);
+        if self.program.regs.rd > 0 {
+            let _ = writeln!(out, "    .reg .b64 %rd<{}>;", self.program.regs.rd);
         }
-        if self.next_f > 0 {
-            let _ = writeln!(out, "    .reg .f32 %f<{}>;", self.next_f);
+        if self.program.regs.f > 0 {
+            let _ = writeln!(out, "    .reg .f32 %f<{}>;", self.program.regs.f);
         }
-        for sm in &self.shared {
+        for sm in self.program.shared.iter().filter(|sm| !sm.is_extern) {
             let _ = writeln!(
                 out,
                 "    .shared .align {} .{} {}[{}];",

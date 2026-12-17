@@ -1,9 +1,24 @@
 id: no-unverified-code
 language: verus
 severity: error
-message: "Executable items outside `verus!`, runtime-only `cfg(not(verus_only))` logic, `macro_rules!`, and `include!` are forbidden in verified sources."
+message: "Verified sources must not inject unchecked code or require caller proofs on exported executable functions."
 rule:
   any:
+    # Executable clients can supply arbitrary input; only proof functions and
+    # non-exported helpers may require their callers to establish preconditions.
+    - all:
+        - kind: function_item
+        - has:
+            kind: visibility_modifier
+            regex: '^pub$'
+        - not:
+            has:
+              kind: function_mode
+              regex: '\b(proof|spec)\b'
+        - has:
+            kind: fn_qualifier
+            has:
+              kind: requires_clause
     - all:
         - any:
             - kind: function_item

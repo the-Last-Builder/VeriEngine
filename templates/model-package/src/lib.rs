@@ -24,15 +24,14 @@ pub mod state;
 pub mod steps;
 pub mod weights;
 
-use makos::Diagnostic;
-use makos::model::{
+use veriengine::Diagnostic;
+use veriengine::model::{
     Capabilities, ModelPackage, ServingBindings, StepBatch, StepDispatch, StepInputs,
 };
-use makos::step::StepGraph;
-use makos::weights::WeightBindings;
+use veriengine::step::StepGraph;
+use veriengine::weights::WeightBindings;
 
 pub use config::ToyModelConfig;
-pub use makos::model::pack_page_tables;
 pub use oracle::ToyOracle;
 pub use state::{KV_STATE_NAME, REC_STATE_NAME};
 pub use steps::{
@@ -40,6 +39,7 @@ pub use steps::{
     BUF_TOK_IN, TOY_STEP_PROGRAM, ToyKernelArtifact, ToyKernelBundle, build_toy_step_graph,
     plan_toy_step, toy_serving_bindings,
 };
+pub use veriengine::model::pack_page_tables;
 pub use weights::{ToyWeights, toy_weight_bindings};
 
 /// Concrete [`ModelPackage`] implementation for the 2-layer exact-oracle Toy model.
@@ -103,15 +103,15 @@ impl ModelPackage for ToyModelPackage {
 mod tests {
     use std::fs;
 
-    use makos::model::{History, InputRole, OutputRole, SamplingParams};
-    use makos::policy::{AbortFlag, QueuedRequest, RequestId, TenantId, TerminalState};
-    use makos::step::{DimExpr, KernelArg, ModuleId, ModuleKind, ParamIdx, verify};
-    use makos::weights::RankAssignment;
-    use makos_testing::opt::{
+    use veriengine::model::{History, InputRole, OutputRole, SamplingParams};
+    use veriengine::policy::{AbortFlag, QueuedRequest, RequestId, TenantId, TerminalState};
+    use veriengine::step::{DimExpr, KernelArg, ModuleId, ModuleKind, ParamIdx, verify};
+    use veriengine::weights::RankAssignment;
+    use veriengine_testing::opt::{
         GraphRoleBindings, LaunchAction, LaunchSpec, ModuleDecl, OpCandidate, OpPatch,
         PatchProvenance, WeightPlan, apply_patch,
     };
-    use makos_testing::sim::{
+    use veriengine_testing::sim::{
         SafetensorsDir, SchedulerDriver, SimConfig, SimScheduler, resolve_weight_bind,
     };
 
@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(wp.weights.len(), 7);
         assert_eq!(wp.stagings.len(), 1);
 
-        let tmp = std::env::temp_dir().join(format!("makos-toy-cpu-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("veriengine-toy-cpu-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let st_path = tmp.join("model.safetensors");

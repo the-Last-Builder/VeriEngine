@@ -1,0 +1,13 @@
+[package]
+name = "veriengine-bench"
+version.workspace = true
+edition.workspace = true
+description = "Pure-CPU benchmarking, JSONL step-trace recording, workload synthesis, minimal when-interval DP, and objective CUPTI profiling."
+
+[dependencies]
+veriengine-contract.workspace = true
+veriengine-opt.workspace = true
+veriengine-step.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

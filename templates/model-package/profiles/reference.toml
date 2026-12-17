@@ -1,7 +1,7 @@
 [profile]
 name = "reference"
 kind = "reference"
-package = "makos-model-package-template"
+package = "veriengine-model-package-template"
 target_sm = "sm_120"
 
 [metadata]

@@ -1,0 +1,208 @@
+//! Exact reals, finite storage encodings and explicit mathematical casts.
+//! E2M1 is indexed by logical nibble (low lane first), never by packed byte.
+use super::*;
+#[cfg(verus_only)]
+use vstd::arithmetic::power2::pow2;
+
+verus! {
+
+pub open spec fn real_dy(x: CoreDy) -> real {
+    let r = crate::dy_to_rat(x);
+    r.num as real / r.den as real
+}
+
+pub open spec fn abs(x: real) -> real { if x < 0real { -x } else { x } }
+
+pub open spec fn max(x: real, y: real) -> real { if x > y { x } else { y } }
+
+pub open spec fn floor(x: real) -> int {
+    x.floor()
+}
+
+pub open spec fn two(e: int) -> real {
+    if e >= 0 { pow2(e as nat) as real } else { 1real / pow2((-e) as nat) as real }
+}
+
+impl Storage {
+    pub open spec fn integer(self) -> bool {
+        matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::I32 | Self::U64)
+    }
+
+    pub open spec fn bits(self) -> nat {
+        match self {
+            Self::U64 => 64,
+            Self::U32 | Self::I32 | Self::F32 => 32,
+            Self::U16 | Self::F16 | Self::Bf16 => 16,
+            Self::E2m1x2 => 4,
+            Self::U8 | Self::E4m3 | Self::E5m2 | Self::Ue4m3 | Self::Ue8m0 => 8,
+        }
+    }
+
+    pub open spec fn fraction_bits(self) -> nat {
+        match self {
+            Self::F32 => 23,
+            Self::F16 => 10,
+            Self::Bf16 => 7,
+            Self::E4m3 | Self::Ue4m3 => 3,
+            Self::E5m2 => 2,
+            Self::E2m1x2 => 1,
+            _ => 0,
+        }
+    }
+
+    pub open spec fn sign_bit(self) -> int { pow2((self.bits() - 1) as nat) as int }
+
+    pub open spec fn finite(self, bits: int) -> bool {
+        let mag = bits % self.sign_bit();
+        &&& 0 <= bits < pow2(self.bits())
+        &&& match self {
+            Self::F16 => mag < 31744,
+            Self::Bf16 => mag < 32640,
+            Self::F32 => mag < 2139095040,
+            Self::E4m3 => mag < 127,
+            Self::Ue4m3 => bits < 127,
+            Self::Ue8m0 => bits < 255,
+            Self::E5m2 => mag < 124,
+            Self::E2m1x2 | Self::U8 | Self::U16 | Self::U32 | Self::I32 | Self::U64 => true,
+        }
+    }
+
+    /// Only interpreted for finite bit patterns.
+    pub open spec fn decode(self, bits: int) -> real {
+        if self.integer() {
+            if self is I32 && bits >= self.sign_bit() { (bits - 4294967296) as real }
+            else { bits as real }
+        } else if self is Ue8m0 {
+            two(bits - 127)
+        } else {
+            let unit = pow2(self.fraction_bits()) as int;
+            let mag = bits % self.sign_bit();
+            let e = mag / unit;
+            let bias = self.sign_bit() / (2 * unit) - 1;
+            let significand = (mag % unit) as real / unit as real;
+            let v = if e == 0 { significand * two(1 - bias) }
+                    else { (1real + significand) * two(e - bias) };
+            if bits >= self.sign_bit() { -v } else { v }
+        }
+    }
+
+    /// Nearest finite code, even low bit on a midpoint, preserving the sign of underflow.
+    /// Quantization saturates. Ordinary casts separately reject overflow to infinity.
+    pub open spec fn nearest(self, x: real) -> int {
+        choose|b: int| self.finite(b)
+            && (!(self is Ue4m3 || self is Ue8m0) ==> (b >= self.sign_bit()) == (x < 0real))
+            && forall|c: int| #[trigger] self.finite(c) ==> {
+                let db = abs(self.decode(b) - x);
+                let dc = abs(self.decode(c) - x);
+                db <= dc && (db == dc && c % 2 == 0 ==> b % 2 == 0)
+            }
+    }
+
+    pub open spec fn castable(self, x: real) -> bool {
+        match self {
+            Self::F32 => abs(x) < two(128) - two(103),
+            Self::Bf16 => abs(x) < two(128) - two(119),
+            Self::F16 => abs(x) < 65520real,
+            _ => true,
+        }
+    }
+}
+
+/// The reference value and its cancellation-free magnitude travel together.
+pub ghost struct Number {
+    pub x: real,
+    pub mag: real,
+    pub valid: bool,
+}
+
+pub open spec fn exact(x: real) -> Number { Number { x, mag:abs(x), valid:true } }
+
+pub open spec fn invalid() -> Number { Number { x:0real, mag:0real, valid:false } }
+
+impl Number {
+    pub open spec fn plus(self, b: Self) -> Self {
+        Self { x:self.x + b.x, mag:self.mag + b.mag, valid:self.valid && b.valid }
+    }
+
+    pub open spec fn neg(self) -> Self { Self { x:-self.x, ..self } }
+
+    pub open spec fn times(self, b: Self) -> Self {
+        Self { x:self.x * b.x, mag:self.mag * b.mag, valid:self.valid && b.valid }
+    }
+
+    pub open spec fn over(self, b: Self) -> Self {
+        Self { x:self.x / b.x, mag:self.mag / abs(b.x), valid:self.valid && b.valid && b.x != 0real }
+    }
+
+    pub open spec fn cast(self, t: Storage) -> Self {
+        let x = t.decode(t.nearest(self.x));
+        Self { x, mag:max(self.mag, abs(x)), valid:self.valid && t.castable(self.x) }
+    }
+
+    pub open spec fn integral(self) -> bool { self.valid && self.x == floor(self.x) as real }
+}
+
+pub open spec fn sum(n: nat, f: spec_fn(int) -> Number) -> Number
+    decreases n,
+{
+    if n == 0 { exact(0real) } else { sum((n - 1) as nat, f).plus(f(n - 1)) }
+}
+
+/// Analytic functions are defined by convergent real series, not by a caller's oracle.
+pub open spec fn pow(x: real, n: nat) -> real
+    decreases n,
+{
+    if n == 0 { 1real } else { x * pow(x, (n - 1) as nat) }
+}
+
+pub open spec fn factorial(n: nat) -> real
+    decreases n,
+{
+    if n == 0 { 1real } else { n as real * factorial((n - 1) as nat) }
+}
+
+pub open spec fn partial(f: spec_fn(nat) -> real, n: nat) -> real
+    decreases n,
+{
+    if n == 0 { 0real } else { partial(f, (n - 1) as nat) + f((n - 1) as nat) }
+}
+
+pub open spec fn within(f: spec_fn(nat) -> real, s: real, k: nat, n: nat) -> bool {
+    forall|m: nat| m >= n ==> abs(#[trigger] partial(f,m) - s) < two(-(k as int))
+}
+
+pub open spec fn converges(f: spec_fn(nat) -> real, s: real, k: nat) -> bool {
+    exists|n: nat| #[trigger] within(f,s,k,n)
+}
+
+pub open spec fn limit(f: spec_fn(nat) -> real, s: real) -> bool {
+    forall|k: nat| #[trigger] converges(f,s,k)
+}
+
+pub open spec fn series(f: spec_fn(nat) -> real) -> real {
+    choose|s: real| limit(f,s)
+}
+
+pub open spec fn exp(x: real) -> real {
+    series(|n: nat| pow(x,n) / factorial(n))
+}
+
+pub open spec fn log(x: real) -> real { choose|y: real| exp(y) == x }
+
+pub open spec fn sqrt(x: real) -> real { choose|y: real| y >= 0real && pow(y,2) == x }
+
+pub open spec fn tanh(x: real) -> real { 1real - 2real / (exp(2real*x) + 1real) }
+
+pub open spec fn trig(x: real, odd: nat) -> real {
+    series(|n: nat| pow(-1real,n) * pow(x,2*n + odd) / factorial(2*n + odd))
+}
+
+pub open spec fn gelu(x: real) -> real {
+    let pi = 4real * series(|n: nat| pow(-1real,n) / (2*n + 1) as real);
+    let z = x / sqrt(2real);
+    let erf = 2real / sqrt(pi) * series(|n: nat|
+        pow(-1real,n) * pow(z,2*n + 1) / (factorial(n) * (2*n + 1) as real));
+    x * (1real + erf) / 2real
+}
+
+} // verus!

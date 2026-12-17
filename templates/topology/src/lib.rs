@@ -16,26 +16,26 @@
 )]
 
 //! Multi-GPU parallelism (`TP`, `EP`, heterogeneous `PP`) and single-channel RDMA P/D handoff
-//! reference template built strictly on the public `makos` SDK.
+//! reference template built strictly on the public `veriengine` SDK.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use makos::Diagnostic;
-use makos::app::{
+use veriengine::Diagnostic;
+use veriengine::app::{
     DistributedTopology, PdController, PdEndpointConfig, PdHandoffToken, RankStageSpec,
 };
-use makos::model::{
+use veriengine::model::{
     BatchRole, Capabilities, History, InputRole, ModelPackage, OutputRole, ServingBindings,
     StepBatch, StepDispatch, StepInputs,
 };
-use makos::step::{
+use veriengine::step::{
     Access, CollectiveOp, DType, DimExpr, KernelArg, ModuleId, ModuleKind, OpId, ResourceSlice,
     StateKind, StateShardDecl, StepBuilder, StepGraph,
 };
-use makos::weights::{RankAssignment, WeightBind, WeightBindings, write_safetensors};
+use veriengine::weights::{RankAssignment, WeightBind, WeightBindings, write_safetensors};
 
 /// Canonical step program name for all topology graphs.
 pub const TOPO_STEP_PROGRAM: &str = "forward_step";

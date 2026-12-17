@@ -1,6 +1,0 @@
-{
-  "entry": "residual_stats",
-  "target_sm": "sm_120a",
-  "block": [32, 1, 1],
-  "grid": ["rows", "1", "1"]
-}

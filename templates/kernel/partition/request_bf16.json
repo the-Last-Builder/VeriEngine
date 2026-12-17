@@ -1,8 +1,0 @@
-{
-  "after": "h",
-  "storage": {"h": "bf16"},
-  "stages": [
-    {"ptx": "residual_add_bf16.ptx", "launch": "residual_add.launch.json"},
-    {"ptx": "rmsnorm_bf16.ptx", "launch": "rmsnorm.launch.json"}
-  ]
-}

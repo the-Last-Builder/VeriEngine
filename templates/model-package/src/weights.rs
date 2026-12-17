@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use makos::Diagnostic;
-use makos::step::DType;
-use makos::weights::{WeightBind, WeightBindings, write_safetensors};
+use veriengine::Diagnostic;
+use veriengine::step::DType;
+use veriengine::weights::{WeightBind, WeightBindings, write_safetensors};
 
 use crate::config::ToyModelConfig;
 

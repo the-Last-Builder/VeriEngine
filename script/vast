@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated Vast.AI GPU runner for makos.
+"""Automated Vast.AI GPU runner for VeriEngine.
 
 Enforces high-reliability (> 0.99) verified offers, tracks active instance state
 under `.cache/vast-state.json`, detects target `sm_xx`, syncs workspace code, runs
@@ -374,8 +374,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     remote_dir = args.remote_dir or state.get("remote_dir", DEFAULT_REMOTE_DIR)
     gpu = state["gpu"]
     env_prefix = (
-        f"export MAKOS_TARGET_ARCH={shlex.quote(gpu['sm'])} "
-        f"MAKOS_CUDA_SM={shlex.quote(gpu['sm_num'])} "
+        f"export VERIENGINE_TARGET_ARCH={shlex.quote(gpu['sm'])} "
+        f"VERIENGINE_CUDA_SM={shlex.quote(gpu['sm_num'])} "
         f"CUDA_HOME=/usr/local/cuda "
         f"PATH=$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"
     )
@@ -439,7 +439,7 @@ def cmd_down(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Vast.AI automation helper for makos")
+    parser = argparse.ArgumentParser(description="Vast.AI automation helper for VeriEngine")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     p_offers = sub.add_parser("offers", help="List compliant Vast.AI offers (reliability > 0.99)")
@@ -465,7 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--min-ram", type=int, default=None)
     p_up.add_argument("--image", default=DEFAULT_IMAGE)
     p_up.add_argument("--template-hash", default=None)
-    p_up.add_argument("--label", default="makos-gpu")
+    p_up.add_argument("--label", default="veriengine-gpu")
     p_up.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
     p_up.add_argument("--offer-id", type=int, default=None)
     p_up.add_argument("--wait-secs", type=int, default=300)

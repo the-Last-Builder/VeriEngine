@@ -1,0 +1,19 @@
+[package]
+name = "veriengine"
+version.workspace = true
+edition.workspace = true
+description = "Curated public SDK facade for standalone VeriEngine model packages and pure-CPU scheduling policies."
+
+[features]
+default = []
+cli = ["dep:veriengine-cli", "dep:veriengine-runtime"]
+serve = ["cli", "dep:veriengine-serve"]
+
+[dependencies]
+veriengine-contract.workspace = true
+veriengine-pool.workspace = true
+veriengine-step.workspace = true
+veriengine-weights.workspace = true
+veriengine-cli = { workspace = true, optional = true }
+veriengine-runtime = { workspace = true, optional = true }
+veriengine-serve = { workspace = true, optional = true }

@@ -9,5 +9,7 @@ name = "verikernel_dsl"
 
 [dependencies]
 
+[dev-dependencies]
+
 [lints]
 workspace = true

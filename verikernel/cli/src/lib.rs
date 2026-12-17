@@ -13,10 +13,9 @@
     )
 )]
 
-//! Library backing the `verikernel` CLI (`verify`, `compile`, and `fuse-spec`) and the sole
-//! `makos` `OpCandidate` / `FusePatternSpec` adapter.
+//! Certified verification and compilation of VKIR or lifted PTX.
 
-pub mod fusion;
-pub mod makos_adapter;
-pub(crate) mod ptxas;
-pub mod runner;
+pub mod certified;
+mod certified_backend;
+mod ptxas;
+mod veriengine_adapter;

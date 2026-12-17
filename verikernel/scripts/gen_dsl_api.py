@@ -3,7 +3,7 @@
 
 Generates and verifies `verikernel/dsl/PUBLIC_API.rs` directly from `rustdoc` JSON output
 (stripping all implementation bodies and private details), keeping `verikernel-dsl` completely
-decoupled from `verikernel-core`, `verikernel`, `verikernel-cli`, and `makos`.
+decoupled from `verikernel-core`, `verikernel`, `verikernel-cli`, and `veriengine`.
 
 Hard structural invariants enforced (fail-closed):
   1. `module_depth == 0`: zero `pub mod` items exported by `verikernel_dsl`.

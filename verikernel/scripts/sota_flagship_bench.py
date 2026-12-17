@@ -2,10 +2,10 @@
 """Production-scale SOTA flagship kernel benchmark & silicon verification harness.
 
 Supports both Hopper (`sm_90a`) and Blackwell (`sm_120a`) checked-in certified corpora:
-- `--compile-only`: pure-stdlib mode compiling all 5 certified PTX kernels (`ptxas -O3 -v --warn-on-spills`,
+- `--compile-only`: pure-stdlib mode compiling both PTX kernels for the target (`ptxas -O3 -v --warn-on-spills`,
   asserting 0 spills) and compiling `sota_driver_cublaslt_runner.cu` against CUDA Driver + cuBLASLt
   headers/stubs with zero GPU or PyTorch dependency.
-- Live mode: runs `sota_driver_cublaslt_runner` for GEMM/MoE/Gated-Delta-Rule kernels plus
+- Live mode: runs `sota_driver_cublaslt_runner` for BF16 GEMM plus
   4D TMA `flash_attention_gqa_{wgmma,mma}` via `ctypes` `libcuda.so.1` against FlashInfer /
   PyTorch FA3 SDPA, emitting a SHA-256-pinned JSON report and enforcing `parity_ok` and
   `sota_ratio >= 0.95`.
@@ -31,17 +31,11 @@ sys.dont_write_bytecode = True
 ARCH_KERNEL_ORDER: dict[str, list[str]] = {
     "sm_90a": [
         "tiled_gemm_bf16_wgmma",
-        "tiled_gemm_fp8_wgmma",
         "flash_attention_gqa_wgmma",
-        "gated_delta_rule_step",
-        "grouped_moe_gemm_bf16_wgmma",
     ],
     "sm_120a": [
         "tiled_gemm_bf16_mma",
-        "tiled_gemm_nvfp4_mma",
         "flash_attention_gqa_mma",
-        "gated_delta_rule_step",
-        "grouped_moe_gemm_bf16_mma",
     ],
 }
 
@@ -360,6 +354,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", choices=("sm_90a", "sm_120a"), required=True)
     ap.add_argument("--compile-only", action="store_true")
+    ap.add_argument("--corpus-dir", type=pathlib.Path, default=None)
     ap.add_argument("--work-dir", type=pathlib.Path, default=None)
     ap.add_argument("--out", type=pathlib.Path, default=None)
     ap.add_argument("--allow-below-target", action="store_true")
@@ -367,7 +362,11 @@ def main() -> None:
 
     script_dir = pathlib.Path(__file__).resolve().parent
     verikernel_root = script_dir.parent
-    corpus_dir = verikernel_root / "corpus" / f"sota_{args.arch.replace('_', '')}"
+    corpus_dir = (
+        args.corpus_dir
+        if args.corpus_dir is not None
+        else verikernel_root / "corpus" / f"sota_{args.arch.replace('_', '')}"
+    )
     runner_src = script_dir / "sota_driver_cublaslt_runner.cu"
     cuda_root = resolve_cuda_root()
     kernel_names = ARCH_KERNEL_ORDER[args.arch]
@@ -479,7 +478,7 @@ def main() -> None:
                 rec = json.loads(line.split(" ", 1)[1])
                 results_by_name[rec["name"]] = rec
 
-        fa_name = "flash_attention_gqa_wgmma" if args.arch == "sm_90a" else "flash_attention_gqa_mma"
+        _, fa_name = kernel_names
         results_by_name[fa_name] = benchmark_flash_attention_live(
             args.arch, fa_name, cubin_dir / f"{fa_name}.cubin", launches[fa_name]
         )

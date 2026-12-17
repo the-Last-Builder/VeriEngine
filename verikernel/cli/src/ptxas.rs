@@ -1,10 +1,10 @@
 //! Fail-closed `ptxas` compilation and strict per-function resource/zero-spill parsing.
 
-use makos_step::sha256_hex;
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use veriengine_step::sha256_hex;
 
 /// Verified `.cubin` compilation metadata produced by `ptxas -O3 -arch=<arch> -v --warn-on-spills`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

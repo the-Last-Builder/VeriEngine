@@ -2,19 +2,26 @@
 name = "verikernel-cli"
 version.workspace = true
 edition.workspace = true
-description = "Thin CLI and makos OpCandidate adapter for verikernel sm_120a PTX verification."
+description = "Certified VKIR and PTX verification, cubin compilation, and VeriEngine OpCandidate emission."
 
 [[bin]]
 name = "verikernel"
 path = "src/main.rs"
 
 [dependencies]
-verikernel.workspace = true
-makos-step.workspace = true
-makos-opt.workspace = true
+verikernel-spec-model.workspace = true
+verikernel-ptx-semantics.workspace = true
+verikernel-spec-io.workspace = true
+verikernel-certified.workspace = true
+verikernel-synth.workspace = true
+veriengine-step.workspace = true
+veriengine-opt.workspace = true
 clap.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+verikernel-dsl.workspace = true
 
 [lints]
 workspace = true

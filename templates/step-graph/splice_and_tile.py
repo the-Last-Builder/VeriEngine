@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert `makos bench --json` minimal `when_intervals` output into a declarative
+"""Convert `veriengine bench --json` minimal `when_intervals` output into a declarative
 `OptRecipe` (`tile_op`) TOML file.
 """
 
@@ -13,13 +13,13 @@ import sys
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Emit a declarative `tile_when` OptRecipe TOML from `makos bench --json` output."
+        description="Emit a declarative `tile_when` OptRecipe TOML from `veriengine bench --json` output."
     )
     parser.add_argument(
         "--bench-json",
         type=pathlib.Path,
         required=True,
-        help="Path to JSON output from `makos bench --json`.",
+        help="Path to JSON output from `veriengine bench --json`.",
     )
     parser.add_argument(
         "--op",

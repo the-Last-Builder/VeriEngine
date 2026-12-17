@@ -1,0 +1,18 @@
+[package]
+name = "verikernel-hardware-numerics"
+version.workspace = true
+edition.workspace = true
+description = "Minimal human-audited per-architecture silicon-calibrated hardware numerics and capability axioms for VeriKernel."
+
+[package.metadata.verus]
+verify = true
+
+[lib]
+name = "verikernel_hardware_numerics"
+
+[dependencies]
+vstd.workspace = true
+verikernel-spec-model.workspace = true
+
+[lints]
+workspace = true

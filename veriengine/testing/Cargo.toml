@@ -1,0 +1,25 @@
+[package]
+name = "veriengine-testing"
+version.workspace = true
+edition.workspace = true
+description = "Dev-only integration, verification, benchmarking, simulation, and whitebox testing facade for standalone VeriEngine model packages and policies."
+
+[features]
+default = []
+gpu = ["dep:veriengine-cli", "dep:veriengine-cuda", "dep:veriengine-runtime"]
+serve = ["gpu", "dep:veriengine-serve"]
+
+[dependencies]
+veriengine-bench.workspace = true
+veriengine-contract.workspace = true
+veriengine-opt.workspace = true
+veriengine-pool.workspace = true
+veriengine-sim.workspace = true
+veriengine-step.workspace = true
+veriengine-verify.workspace = true
+veriengine-weights.workspace = true
+vericache.workspace = true
+veriengine-cli = { workspace = true, optional = true }
+veriengine-cuda = { workspace = true, optional = true }
+veriengine-runtime = { workspace = true, optional = true }
+veriengine-serve = { workspace = true, optional = true }

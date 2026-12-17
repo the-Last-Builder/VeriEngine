@@ -1,4 +1,4 @@
-FROM localhost/makos-dev:13.0.2
+FROM localhost/veriengine-dev:13.0.2
 
 ARG http_proxy
 ARG https_proxy
@@ -7,18 +7,17 @@ ARG HTTPS_PROXY
 
 ENV DEBIAN_FRONTEND=noninteractive \
     VERUS_Z3_PATH=/opt/vericache/z3/bin/z3 \
-    VERUS_CVC5_PATH=/opt/vericache/cvc5/bin/cvc5 \
-    MAKOS_RUST_NIGHTLY=nightly-2026-12-05 \
-    PATH=/opt/makos/bin:/opt/makos/cargo/bin:/opt/vericache/verus/bin:/opt/vericache/z3/bin:/opt/vericache/cvc5/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    VERIENGINE_RUST_NIGHTLY=nightly-2026-12-05 \
+    PATH=/opt/veriengine/bin:/opt/veriengine/cargo/bin:/opt/vericache/verus/bin:/opt/vericache/z3/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         clang lld jq \
     && rm -rf /var/lib/apt/lists/*
 
-COPY image/artifacts.env image/install-verify-toolchains.sh /opt/makos/image/
-RUN chmod +x /opt/makos/image/install-verify-toolchains.sh \
-    && bash /opt/makos/image/install-verify-toolchains.sh
+COPY image/artifacts.env image/install-verify-toolchains.sh /opt/veriengine/image/
+RUN chmod +x /opt/veriengine/image/install-verify-toolchains.sh \
+    && bash /opt/veriengine/image/install-verify-toolchains.sh
 
 WORKDIR /workspace
 CMD ["bash"]

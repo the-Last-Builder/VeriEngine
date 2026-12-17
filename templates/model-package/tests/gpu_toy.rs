@@ -17,24 +17,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use makos::model::{ModelPackage, StepBatch, StepInputs};
-use makos::step::{DType, DimExpr, KernelArg, ModuleId, ModuleKind, ParamIdx, sha256_hex, verify};
-use makos::weights::RankAssignment;
-use makos::{Diagnostic, ErrorCategory};
-use makos_model_package_template::{
+use veriengine::model::{ModelPackage, StepBatch, StepInputs};
+use veriengine::step::{
+    DType, DimExpr, KernelArg, ModuleId, ModuleKind, ParamIdx, sha256_hex, verify,
+};
+use veriengine::weights::RankAssignment;
+use veriengine::{Diagnostic, ErrorCategory};
+use veriengine_model_package_template::{
     BUF_LOGITS_OUT, KV_STATE_NAME, REC_STATE_NAME, TOY_STEP_PROGRAM, ToyKernelArtifact,
     ToyKernelBundle, ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights, build_toy_step_graph,
     pack_page_tables,
 };
-use makos_testing::opt::{
+use veriengine_testing::opt::{
     LaunchAction, LaunchSpec, ModuleDecl, OpCandidate, OpPatch, PatchProvenance, apply_patch,
     mutate_op_launches,
 };
-use makos_testing::pool::{
+use veriengine_testing::pool::{
     KeyNamespace, Pool, PoolConfig, TierKind, layout_fingerprint, recommended_frame_size,
     state_specs_from_graph,
 };
-use makos_testing::whitebox::{
+use veriengine_testing::whitebox::{
     CacheSession, CacheSessionConfig, CudaContext, Engine, EngineConfig, EngineDebug,
     SafetensorsDir, StatePoolCapacity, StatePoolDebug, StateSpan,
 };
@@ -86,7 +88,7 @@ fn build_alt_residual_candidate(
 }
 
 fn work_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("makos-toy-gpu-{}-{tag}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("veriengine-toy-gpu-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp work dir");
     dir
@@ -803,7 +805,7 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
     drop(ckpt);
     let _ = pool.poll(session.cache_mut()).unwrap();
     let all_pages: Vec<u32> = (0..16).collect();
-    let evicted = makos_testing::gpu::evict_all_cold_pages_and_wipe_vmm(
+    let evicted = veriengine_testing::gpu::evict_all_cold_pages_and_wipe_vmm(
         &mut session,
         &all_pages,
         &[src_slot],
@@ -884,14 +886,14 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
 
 #[test]
 fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
-    use makos::Diagnostic;
-    use makos::app::ModelRuntimeBundle;
-    use makos::model::{ChatMessage, ModelTokenizer, SamplingParams};
-    use makos_testing::gpu::{
+    use veriengine::Diagnostic;
+    use veriengine::app::ModelRuntimeBundle;
+    use veriengine::model::{ChatMessage, ModelTokenizer, SamplingParams};
+    use veriengine_testing::gpu::{
         GpuLogitsRunner, GpuModelRunner, GpuSpanDiffRunner, VeriCacheRunConfig,
         dump_prompt_call_tensors,
     };
-    use makos_testing::verify::{
+    use veriengine_testing::verify::{
         BatchInvariantConfig, CorpusTier, LogitsEvalConfig, RecordConfig, RecordSampling,
         SpanDiffConfig, Verdict, evaluate_batch_invariant, evaluate_logits, load_builtin_corpus,
         read_logits_baseline, record_baseline, run_span_diff, write_logits_baseline,
@@ -1270,7 +1272,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     };
     assert_eq!(bi_report.verdict, expected_bi_verdict);
 
-    // 9. Exercise extracted `makos_cli::dump_prompt_call_tensors` free function on GPU.
+    // 9. Exercise extracted `veriengine_cli::dump_prompt_call_tensors` free function on GPU.
     let dump_prompt: Vec<u32> = vec![3, 7, 11, 15, 19];
     let dump_baseline = ref_side
         .run_single_turn(&dump_prompt, 1, &greedy)
@@ -1306,15 +1308,15 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
 fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink() {
     use std::sync::{Arc, Mutex};
 
-    use makos::app::ModelRuntimeBundle;
-    use makos::model::{History, SamplingParams};
-    use makos::policy::{
+    use veriengine::app::ModelRuntimeBundle;
+    use veriengine::model::{History, SamplingParams};
+    use veriengine::policy::{
         AbortFlag, BackendInfo, BackendPoolStats, BaselineParams, BaselineScheduler,
         ExecutionBackend, FatalEngineError, FinishReason, PoolError, PrefixProbe, QueuedRequest,
         RequestId, SchedulerFactory, StepExecOutput, StepItem, TenantId, TerminalState,
     };
-    use makos_testing::bench::{StepTraceSink, StepTraceWriter, read_step_trace};
-    use makos_testing::gpu::{GpuModelRunner, GpuSchedulerConfig, spawn_gpu_scheduler_with};
+    use veriengine_testing::bench::{StepTraceSink, StepTraceWriter, read_step_trace};
+    use veriengine_testing::gpu::{GpuModelRunner, GpuSchedulerConfig, spawn_gpu_scheduler_with};
 
     struct ProbeSpyBackend<B> {
         inner: B,
@@ -1336,7 +1338,7 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
         fn probe_prefix(
             &self,
             prompt_tokens: &[u32],
-            media_spans: &[makos::model::MediaSpan],
+            media_spans: &[veriengine::model::MediaSpan],
             max_tokens: usize,
         ) -> PrefixProbe {
             let probe = self
@@ -1367,7 +1369,7 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
         fn hydrate_prefix(
             &mut self,
             prompt_tokens: &[u32],
-            media_spans: &[makos::model::MediaSpan],
+            media_spans: &[veriengine::model::MediaSpan],
             max_hydrate_tokens: usize,
             capacity_tokens: usize,
         ) -> Result<(Self::Lease, usize), PoolError> {
@@ -1658,21 +1660,21 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
 
 #[test]
 fn toy_workspace_reuse_bucketing_policy_hot_reload_workload_bench_and_sandbox() {
-    use makos::app::ModelRuntimeBundle;
-    use makos::model::{History, SamplingParams};
-    use makos::policy::{
+    use veriengine::app::ModelRuntimeBundle;
+    use veriengine::model::{History, SamplingParams};
+    use veriengine::policy::{
         AbortFlag, FinishReason, QueuedRequest, RequestId, TenantId, TerminalState,
     };
-    use makos::step::verify_swap_graph_compatible;
-    use makos_testing::bench::{
+    use veriengine::step::verify_swap_graph_compatible;
+    use veriengine_testing::bench::{
         BenchConfig, StepTraceSink, StepTraceWriter, WorkloadSynthConfig, format_workload_toml,
         parse_workload_toml, read_step_trace, run_bench_suite, synthesize_workload,
     };
-    use makos_testing::gpu::{
+    use veriengine_testing::gpu::{
         GpuBenchSide, GpuModelRunner, GpuSchedulerConfig, SandboxOutcome,
         run_candidate_sandbox_subprocess, spawn_gpu_scheduler,
     };
-    use makos_testing::opt::{GraphPass, OptRecipe, compile_recipe};
+    use veriengine_testing::opt::{GraphPass, OptRecipe, compile_recipe};
 
     let ctx = CudaContext::new(0).expect("CUDA device 0 required");
     let target_sm = ctx.sm_tag();
@@ -1956,7 +1958,7 @@ evict_batch_pages = 8
     assert_eq!(wl_roundtrip.buckets.len(), workload.buckets.len());
 
     // 3. Real `templates/kernel/build.py` -> real `.cubin` + `candidate.json` -> subprocess sandbox
-    //    (using `env!("CARGO_BIN_EXE_makos")`) -> `makos bench` (8x L2 flush + CUPTI + confirm + guard)!
+    //    (using `env!("CARGO_BIN_EXE_veriengine")`) -> `veriengine bench` (8x L2 flush + CUPTI + confirm + guard)!
     let templates_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("templates parent");
@@ -1994,14 +1996,14 @@ evict_batch_pages = 8
         String::from_utf8_lossy(&build_out.stderr)
     );
 
-    let makos_bin = Path::new(env!("CARGO_BIN_EXE_makos"));
+    let veriengine_bin = Path::new(env!("CARGO_BIN_EXE_veriengine"));
     let good_sb = run_candidate_sandbox_subprocess(
         base_graph.graph(),
         &cand_json_path,
         &[dir.clone(), cand_blobs_dir.clone()],
         0,
         20,
-        Some(makos_bin),
+        Some(veriengine_bin),
     )
     .expect("run good candidate in sandbox subprocess");
     assert!(
@@ -2174,7 +2176,7 @@ extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* 
         std::slice::from_ref(&dir),
         0,
         15,
-        Some(makos_bin),
+        Some(veriengine_bin),
     )
     .expect("sandbox trap subprocess");
     assert!(
@@ -2192,7 +2194,7 @@ extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* 
         std::slice::from_ref(&dir),
         0,
         2,
-        Some(makos_bin),
+        Some(veriengine_bin),
     )
     .expect("sandbox hang subprocess");
     assert!(
@@ -2207,7 +2209,7 @@ extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* 
         std::slice::from_ref(&dir),
         0,
         15,
-        Some(makos_bin),
+        Some(veriengine_bin),
     )
     .expect("sandbox nan subprocess");
     assert!(
@@ -2235,7 +2237,7 @@ extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* 
 
 #[test]
 fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
-    use makos_testing::opt::baseline_patch_for_op;
+    use veriengine_testing::opt::baseline_patch_for_op;
 
     let ctx = CudaContext::new(0).expect("CUDA device 0 required");
     let target_sm = ctx.sm_tag();
@@ -2268,12 +2270,12 @@ fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
     )
     .unwrap();
 
-    let makos_bin = Path::new(env!("CARGO_BIN_EXE_makos"));
+    let veriengine_bin = Path::new(env!("CARGO_BIN_EXE_veriengine"));
     let templates_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("templates parent");
 
-    // 1. Stateful op sandboxing via real `makos sandbox` CLI binary:
+    // 1. Stateful op sandboxing via real `veriengine sandbox` CLI binary:
     //    `paged_attn` (Paged KV + SeqLens) and `recurrent_mix` (PerSeq + SlotIds).
     let attn_cand = OpCandidate {
         op: "paged_attn".to_owned(),
@@ -2285,9 +2287,9 @@ fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
         serde_json::to_string_pretty(&attn_cand).unwrap(),
     )
     .unwrap();
-    let sb_attn = Command::new(makos_bin)
-        .env("MAKOS_TARGET_ARCH", &target_sm)
-        .env("MAKOS_TOY_ARTIFACTS", &dir)
+    let sb_attn = Command::new(veriengine_bin)
+        .env("VERIENGINE_TARGET_ARCH", &target_sm)
+        .env("VERIENGINE_TOY_ARTIFACTS", &dir)
         .args([
             "sandbox",
             "--graph",
@@ -2300,10 +2302,10 @@ fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
             "20",
         ])
         .output()
-        .expect("run makos sandbox paged_attn");
+        .expect("run veriengine sandbox paged_attn");
     assert!(
         sb_attn.status.success(),
-        "stateful paged_attn must pass makos sandbox:\nstdout: {}\nstderr: {}",
+        "stateful paged_attn must pass veriengine sandbox:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&sb_attn.stdout),
         String::from_utf8_lossy(&sb_attn.stderr)
     );
@@ -2318,9 +2320,9 @@ fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
         serde_json::to_string_pretty(&rec_cand).unwrap(),
     )
     .unwrap();
-    let sb_rec = Command::new(makos_bin)
-        .env("MAKOS_TARGET_ARCH", &target_sm)
-        .env("MAKOS_TOY_ARTIFACTS", &dir)
+    let sb_rec = Command::new(veriengine_bin)
+        .env("VERIENGINE_TARGET_ARCH", &target_sm)
+        .env("VERIENGINE_TOY_ARTIFACTS", &dir)
         .args([
             "sandbox",
             "--graph",
@@ -2333,10 +2335,10 @@ fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
             "20",
         ])
         .output()
-        .expect("run makos sandbox recurrent_mix");
+        .expect("run veriengine sandbox recurrent_mix");
     assert!(
         sb_rec.status.success(),
-        "stateful recurrent_mix must pass makos sandbox:\nstdout: {}\nstderr: {}",
+        "stateful recurrent_mix must pass veriengine sandbox:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&sb_rec.stdout),
         String::from_utf8_lossy(&sb_rec.stderr)
     );
@@ -2407,9 +2409,9 @@ extern "C" __global__ void bad_rec_active(
         serde_json::to_string_pretty(&bad_rec_cand).unwrap(),
     )
     .unwrap();
-    let sb_bad_rec = Command::new(makos_bin)
-        .env("MAKOS_TARGET_ARCH", &target_sm)
-        .env("MAKOS_TOY_ARTIFACTS", &dir)
+    let sb_bad_rec = Command::new(veriengine_bin)
+        .env("VERIENGINE_TARGET_ARCH", &target_sm)
+        .env("VERIENGINE_TOY_ARTIFACTS", &dir)
         .args([
             "sandbox",
             "--graph",
@@ -2422,7 +2424,7 @@ extern "C" __global__ void bad_rec_active(
             "20",
         ])
         .output()
-        .expect("run makos sandbox bad_rec");
+        .expect("run veriengine sandbox bad_rec");
     assert_eq!(
         sb_bad_rec.status.code(),
         Some(1),
@@ -2430,8 +2432,8 @@ extern "C" __global__ void bad_rec_active(
         String::from_utf8_lossy(&sb_bad_rec.stdout)
     );
 
-    // 2. End-to-end `makos bench --json` CLI invocation -> `splice_and_tile.py` -> `makos recipe`
-    //    AND verify multi-sequence grid-truncation bug (exact on seq 0, broken on seq >= 1) FAILS `makos bench`!
+    // 2. End-to-end `veriengine bench --json` CLI invocation -> `splice_and_tile.py` -> `veriengine recipe`
+    //    AND verify multi-sequence grid-truncation bug (exact on seq 0, broken on seq >= 1) FAILS `veriengine bench`!
     let cand_blobs_dir = dir.join("cand_blobs");
     let vec4_cand_path = dir.join("vec4_add.json");
     let build_out = Command::new("python3")
@@ -2461,7 +2463,7 @@ extern "C" __global__ void bad_rec_active(
         .expect("build vec4 candidate");
     assert!(build_out.status.success());
 
-    // Copy vec4 blob into `dir` so `MAKOS_TOY_ARTIFACTS` resolves it cleanly.
+    // Copy vec4 blob into `dir` so `VERIENGINE_TOY_ARTIFACTS` resolves it cleanly.
     let vec4_parsed: OpCandidate =
         serde_json::from_str(&fs::read_to_string(&vec4_cand_path).unwrap()).unwrap();
     let vec4_sha = &vec4_parsed.patch.modules[0].sha256;
@@ -2469,10 +2471,10 @@ extern "C" __global__ void bad_rec_active(
 
     let table_path = dir.join("bench_table.json");
     let out_graph_path = dir.join("confirmed_graph.json");
-    let bench_ok = Command::new(makos_bin)
-        .env("MAKOS_TARGET_ARCH", &target_sm)
-        .env("MAKOS_TOY_ARTIFACTS", &dir)
-        .env("MAKOS_TOY_WEIGHTS", &st_path)
+    let bench_ok = Command::new(veriengine_bin)
+        .env("VERIENGINE_TARGET_ARCH", &target_sm)
+        .env("VERIENGINE_TOY_ARTIFACTS", &dir)
+        .env("VERIENGINE_TOY_WEIGHTS", &st_path)
         .args([
             "--json",
             "bench",
@@ -2490,10 +2492,10 @@ extern "C" __global__ void bad_rec_active(
             out_graph_path.to_str().unwrap(),
         ])
         .output()
-        .expect("run makos bench CLI");
+        .expect("run veriengine bench CLI");
     assert!(
         bench_ok.status.success(),
-        "makos bench CLI failed:\nstdout: {}\nstderr: {}",
+        "veriengine bench CLI failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&bench_ok.stdout),
         String::from_utf8_lossy(&bench_ok.stderr)
     );
@@ -2502,7 +2504,7 @@ extern "C" __global__ void bad_rec_active(
     let bench_json_path = dir.join("bench_out.json");
     fs::write(&bench_json_path, &bench_ok.stdout).unwrap();
 
-    // Feed real `makos bench --json` output into `templates/step-graph/splice_and_tile.py` -> `makos recipe`!
+    // Feed real `veriengine bench --json` output into `templates/step-graph/splice_and_tile.py` -> `veriengine recipe`!
     let cand_map_path = dir.join("cand_map.json");
     fs::write(
         &cand_map_path,
@@ -2529,9 +2531,9 @@ extern "C" __global__ void bad_rec_active(
         "splice_and_tile.py failed:\nstderr: {}",
         String::from_utf8_lossy(&st_out.stderr)
     );
-    let rec_cli = Command::new(makos_bin)
-        .env("MAKOS_TARGET_ARCH", &target_sm)
-        .env("MAKOS_TOY_ARTIFACTS", &dir)
+    let rec_cli = Command::new(veriengine_bin)
+        .env("VERIENGINE_TARGET_ARCH", &target_sm)
+        .env("VERIENGINE_TOY_ARTIFACTS", &dir)
         .args([
             "verify",
             "--graph",
@@ -2540,10 +2542,10 @@ extern "C" __global__ void bad_rec_active(
             tiled_recipe_path.to_str().unwrap(),
         ])
         .output()
-        .expect("run makos verify --recipe on splice_and_tile output");
+        .expect("run veriengine verify --recipe on splice_and_tile output");
     assert!(
         rec_cli.status.success(),
-        "makos verify --recipe on splice_and_tile output failed:\nstdout: {}\nstderr: {}",
+        "veriengine verify --recipe on splice_and_tile output failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&rec_cli.stdout),
         String::from_utf8_lossy(&rec_cli.stderr)
     );
@@ -2621,10 +2623,10 @@ extern "C" __global__ void trunc_residual_add(const float* a, const float* b, fl
         serde_json::to_string_pretty(&trunc_cand).unwrap(),
     )
     .unwrap();
-    let bench_trunc = Command::new(makos_bin)
-        .env("MAKOS_TARGET_ARCH", &target_sm)
-        .env("MAKOS_TOY_ARTIFACTS", &dir)
-        .env("MAKOS_TOY_WEIGHTS", &st_path)
+    let bench_trunc = Command::new(veriengine_bin)
+        .env("VERIENGINE_TARGET_ARCH", &target_sm)
+        .env("VERIENGINE_TOY_ARTIFACTS", &dir)
+        .env("VERIENGINE_TOY_WEIGHTS", &st_path)
         .args([
             "bench",
             "--graph",
@@ -2638,11 +2640,11 @@ extern "C" __global__ void trunc_residual_add(const float* a, const float* b, fl
             "1",
         ])
         .output()
-        .expect("run makos bench trunc_cand");
+        .expect("run veriengine bench trunc_cand");
     assert_eq!(
         bench_trunc.status.code(),
         Some(1),
-        "makos bench MUST fail (exit 1) when seq >= 1 logits are corrupted:\nstdout: {}",
+        "veriengine bench MUST fail (exit 1) when seq >= 1 logits are corrupted:\nstdout: {}",
         String::from_utf8_lossy(&bench_trunc.stdout)
     );
 
@@ -2653,16 +2655,16 @@ extern "C" __global__ void trunc_residual_add(const float* a, const float* b, fl
 fn toy_gpu_backend_grow_fork_evict_nvme_and_request_trace() {
     use std::sync::{Arc, Mutex};
 
-    use makos::app::ModelRuntimeBundle;
-    use makos::model::{Capabilities, History, SamplingParams};
-    use makos::policy::{
+    use veriengine::app::ModelRuntimeBundle;
+    use veriengine::model::{Capabilities, History, SamplingParams};
+    use veriengine::policy::{
         AbortFlag, BackendInfo, BackendPoolStats, BaselineParams, BaselineScheduler,
         ExecutionBackend, FatalEngineError, FinishReason, PageTier, PoolError, PrefixProbe,
         QueuedRequest, RequestId, RequestLedger, Scheduler, SchedulerFactory, SchedulerMetrics,
         StateLease, StepExecOutput, StepItem, TenantId, TerminalState,
     };
-    use makos_testing::gpu::{GpuModelRunner, GpuSchedulerConfig, spawn_gpu_scheduler_with};
-    use makos_testing::sim::{
+    use veriengine_testing::gpu::{GpuModelRunner, GpuSchedulerConfig, spawn_gpu_scheduler_with};
+    use veriengine_testing::sim::{
         AnonymizedRequestTraceWriter, RequestTraceSink, parse_request_trace_jsonl,
     };
 
@@ -3060,7 +3062,7 @@ fn toy_gpu_backend_grow_fork_evict_nvme_and_request_trace() {
         fn probe_prefix(
             &self,
             prompt_tokens: &[u32],
-            media_spans: &[makos::model::MediaSpan],
+            media_spans: &[veriengine::model::MediaSpan],
             max_tokens: usize,
         ) -> PrefixProbe {
             let p = self
@@ -3091,7 +3093,7 @@ fn toy_gpu_backend_grow_fork_evict_nvme_and_request_trace() {
         fn hydrate_prefix(
             &mut self,
             prompt_tokens: &[u32],
-            media_spans: &[makos::model::MediaSpan],
+            media_spans: &[veriengine::model::MediaSpan],
             max_hydrate_tokens: usize,
             capacity_tokens: usize,
         ) -> Result<(Self::Lease, usize), PoolError> {
@@ -3514,19 +3516,21 @@ extern "C" __global__ void hybrid_step_k3(
 fn toy_hybrid_mtp_speculative_and_multimodal_media_span_gpu_gate() {
     use std::sync::{Arc, Mutex};
 
-    use makos::app::ModelRuntimeBundle;
-    use makos::model::{
+    use veriengine::app::ModelRuntimeBundle;
+    use veriengine::model::{
         BatchRole, Capabilities, History, InputRole, MediaModality, MediaSpan, OutputRole,
         SamplingParams, ServingBindings, StepDispatch,
     };
-    use makos::policy::{
+    use veriengine::policy::{
         AbortFlag, BackendInfo, BackendPoolStats, BaselineParams, BaselineScheduler,
         ExecutionBackend, FatalEngineError, FinishReason, PoolError, PrefixProbe, QueuedRequest,
         RequestId, SchedulerFactory, StepExecOutput, StepItem, TenantId, TerminalState,
     };
-    use makos::step::{Access, StepBuilder, StepGraph};
-    use makos::weights::{WeightBindings, write_safetensors};
-    use makos_testing::gpu::{GpuSchedulerConfig, spawn_gpu_scheduler, spawn_gpu_scheduler_with};
+    use veriengine::step::{Access, StepBuilder, StepGraph};
+    use veriengine::weights::{WeightBindings, write_safetensors};
+    use veriengine_testing::gpu::{
+        GpuSchedulerConfig, spawn_gpu_scheduler, spawn_gpu_scheduler_with,
+    };
 
     let ctx =
         CudaContext::new(0).expect("GPU 0 must be available for hybrid MTP + multimodal test");
@@ -4201,7 +4205,7 @@ fn write_malformed_toy_checkpoints(
     bad_weight_dir: &Path,
     bad_staging_dir: &Path,
 ) {
-    use makos::weights::write_safetensors;
+    use veriengine::weights::write_safetensors;
     fs::create_dir_all(bad_weight_dir).expect("create bad_weight_dir");
     fs::create_dir_all(bad_staging_dir).expect("create bad_staging_dir");
 
@@ -4322,10 +4326,10 @@ fn verify_toy_workspace_ptr_invariance(
 }
 
 fn collect_toy_requests(
-    handle: &makos_testing::sim::SchedulerHandle,
+    handle: &veriengine_testing::sim::SchedulerHandle,
     ids: &[u64],
-    abort_after_first: Option<(u64, makos::policy::AbortFlag)>,
-) -> BTreeMap<u64, (Vec<u32>, makos::policy::TerminalState)> {
+    abort_after_first: Option<(u64, veriengine::policy::AbortFlag)>,
+) -> BTreeMap<u64, (Vec<u32>, veriengine::policy::TerminalState)> {
     let mut toks: BTreeMap<u64, Vec<u32>> = ids.iter().map(|&id| (id, Vec::new())).collect();
     let mut terms = BTreeMap::new();
     let mut aborted_once = false;
@@ -4357,17 +4361,17 @@ fn make_toy_req(
     tenant: &str,
     prompt: Vec<u32>,
     max_tokens: usize,
-    history: makos::model::History,
-    abort: makos::policy::AbortFlag,
-) -> makos::policy::QueuedRequest {
+    history: veriengine::model::History,
+    abort: veriengine::policy::AbortFlag,
+) -> veriengine::policy::QueuedRequest {
     use std::sync::Arc;
-    makos::policy::QueuedRequest {
-        id: makos::policy::RequestId(id),
-        tenant_id: makos::policy::TenantId(tenant.to_owned()),
+    veriengine::policy::QueuedRequest {
+        id: veriengine::policy::RequestId(id),
+        tenant_id: veriengine::policy::TenantId(tenant.to_owned()),
         prompt_tokens: prompt,
         max_tokens,
         history,
-        sampling: makos::model::SamplingParams::greedy(),
+        sampling: veriengine::model::SamplingParams::greedy(),
         want_logprobs: false,
         logit_mask: None,
         abort,
@@ -4385,22 +4389,22 @@ struct ToyResilienceFixtures<'a> {
     refreshed_dir: &'a Path,
     bad_weight_dir: &'a Path,
     bad_staging_dir: &'a Path,
-    ref_graph: &'a makos::step::VerifiedStepGraph,
-    alt_graph: &'a makos::step::VerifiedStepGraph,
-    bad_caps_graph: &'a makos::step::VerifiedStepGraph,
+    ref_graph: &'a veriengine::step::VerifiedStepGraph,
+    alt_graph: &'a veriengine::step::VerifiedStepGraph,
+    bad_caps_graph: &'a veriengine::step::VerifiedStepGraph,
     prompt_a: &'a [u32],
     expected_base_a: &'a [u32],
     expected_refreshed_a: &'a [u32],
 }
 
 fn verify_toy_refresh_and_swap(
-    handle: &makos_testing::sim::SchedulerHandle,
-    rt_ctrl: &makos::app::RuntimeController,
+    handle: &veriengine_testing::sim::SchedulerHandle,
+    rt_ctrl: &veriengine::app::RuntimeController,
     fx: &ToyResilienceFixtures<'_>,
-    clean_status: &makos::app::RuntimeStatusSnapshot,
+    clean_status: &veriengine::app::RuntimeStatusSnapshot,
 ) {
-    use makos::model::History;
-    use makos::policy::AbortFlag;
+    use veriengine::model::History;
+    use veriengine::policy::AbortFlag;
 
     let pre_refresh_status = rt_ctrl.refresh_status().expect("pre-refresh status");
     assert_eq!(pre_refresh_status.weight_epoch, 0);
@@ -4535,13 +4539,13 @@ fn verify_toy_refresh_and_swap(
 }
 
 fn verify_toy_multi_wave_soak(
-    handle: &makos_testing::sim::SchedulerHandle,
-    rt_ctrl: &makos::app::RuntimeController,
+    handle: &veriengine_testing::sim::SchedulerHandle,
+    rt_ctrl: &veriengine::app::RuntimeController,
     fx: &ToyResilienceFixtures<'_>,
-    clean_status: &makos::app::RuntimeStatusSnapshot,
+    clean_status: &veriengine::app::RuntimeStatusSnapshot,
 ) {
-    use makos::model::History;
-    use makos::policy::{AbortFlag, FinishReason, TerminalState};
+    use veriengine::model::History;
+    use veriengine::policy::{AbortFlag, FinishReason, TerminalState};
 
     let vram_baseline = rt_ctrl
         .refresh_status()
@@ -4631,12 +4635,12 @@ fn verify_toy_multi_wave_soak(
 
 #[test]
 fn toy_gpu_resilience_rl_refresh_hot_swap_batch_invariant_and_soak() {
-    use makos::app::{ModelRuntimeBundle, RuntimeController};
-    use makos::model::History;
-    use makos::policy::{
+    use veriengine::app::{ModelRuntimeBundle, RuntimeController};
+    use veriengine::model::History;
+    use veriengine::policy::{
         AbortFlag, BaselineParams, BaselineSchedulerFactory, FinishReason, TerminalState,
     };
-    use makos_testing::gpu::{GpuSchedulerConfig, spawn_gpu_scheduler_with};
+    use veriengine_testing::gpu::{GpuSchedulerConfig, spawn_gpu_scheduler_with};
 
     let ctx = CudaContext::new(0).expect("GPU 0 must be available for resilience/RL gate");
     let target_sm = ctx.sm_tag();

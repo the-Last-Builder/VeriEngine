@@ -15,7 +15,7 @@
 )]
 
 //! Minimal standalone CLI binary entrypoint wiring the 2-layer exact-oracle Toy model
-//! into the frontend-free `makos-cli` runner (`verify`, `logits`, `diff`, `sandbox`, `workload`,
+//! into the frontend-free `veriengine-cli` runner (`verify`, `logits`, `diff`, `sandbox`, `workload`,
 //! `bench`, `run`).
 
 use std::collections::BTreeMap;
@@ -23,13 +23,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use makos::Diagnostic;
-use makos::app::{
+use veriengine::Diagnostic;
+use veriengine::app::{
     ModelRuntimeBundle, run_cli_args, run_weightless_with_package, try_parse_cli_env,
 };
-use makos::model::{ChatMessage, ModelTokenizer};
-use makos::step::{DType, ModuleKind, sha256_hex};
-use makos_model_package_template::{
+use veriengine::model::{ChatMessage, ModelTokenizer};
+use veriengine::step::{DType, ModuleKind, sha256_hex};
+use veriengine_model_package_template::{
     KV_STATE_NAME, REC_STATE_NAME, ToyKernelArtifact, ToyKernelBundle, ToyModelConfig,
     ToyModelPackage, ToyWeights,
 };
@@ -103,8 +103,8 @@ fn main() -> ExitCode {
         max_context_tokens: 128,
         ..ToyModelConfig::default()
     };
-    let target_sm = std::env::var("MAKOS_TARGET_ARCH").unwrap_or_else(|_| "sm_120".to_owned());
-    let artifact_dir = std::env::var("MAKOS_TOY_ARTIFACTS")
+    let target_sm = std::env::var("VERIENGINE_TARGET_ARCH").unwrap_or_else(|_| "sm_120".to_owned());
+    let artifact_dir = std::env::var("VERIENGINE_TOY_ARTIFACTS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("kernels/out"));
 
@@ -128,7 +128,7 @@ fn main() -> ExitCode {
     }
 
     // Stage 3: Materialize deterministic weights on demand and execute GPU/runtime subcommands.
-    let weights_path = std::env::var("MAKOS_TOY_WEIGHTS")
+    let weights_path = std::env::var("VERIENGINE_TOY_WEIGHTS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| artifact_dir.join("toy.safetensors"));
 

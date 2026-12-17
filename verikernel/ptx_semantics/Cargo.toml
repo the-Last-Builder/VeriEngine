@@ -1,0 +1,19 @@
+[package]
+name = "verikernel-ptx-semantics"
+version.workspace = true
+edition.workspace = true
+description = "Minimal human-audited canonical PTX IR, hardware operational semantics axioms, PTX 8.7 syntax encoding axioms, and target soundness theorems for VeriKernel."
+
+[package.metadata.verus]
+verify = true
+
+[lib]
+name = "verikernel_ptx_semantics"
+
+[dependencies]
+vstd.workspace = true
+verikernel-spec-model.workspace = true
+verikernel-hardware-numerics.workspace = true
+
+[lints]
+workspace = true

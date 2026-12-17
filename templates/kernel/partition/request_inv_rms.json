@@ -1,7 +1,0 @@
-{
-  "after": "inv_rms",
-  "stages": [
-    {"ptx": "residual_stats.ptx", "launch": "residual_stats.launch.json"},
-    {"ptx": "normalize.ptx", "launch": "normalize.launch.json"}
-  ]
-}

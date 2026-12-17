@@ -2,7 +2,7 @@
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 //! Explicit live 4-GPU 2D orthogonal mesh (`TP=2 x EP=2`) hardware verification test for
-//! `makos-topology-template`.
+//! `veriengine-topology-template`.
 //!
 //! Verifies that `DistributedTopology::from_group_specs(vec![0, 1, 2, 3], &["tp=2@1", "ep=2@2"])`
 //! bootstraps 4 independent subgroup NCCL communicators (`tp`, `tp__sub1`, `ep`, `ep__sub1`)
@@ -15,17 +15,17 @@ use std::fs;
 use std::process::Command;
 use std::time::Duration;
 
-use makos::app::{DistributedTopology, ModelRuntimeBundle};
-use makos::model::{
+use veriengine::app::{DistributedTopology, ModelRuntimeBundle};
+use veriengine::model::{
     BatchRole, Capabilities, InputRole, ModelPackage, OutputRole, ServingBindings, StepBatch,
     StepDispatch, StepInputs,
 };
-use makos::step::{
+use veriengine::step::{
     Access, CollectiveOp, DType, DimExpr, KernelArg, ModuleKind, ResourceSlice, StepBuilder,
     StepGraph, sha256_hex,
 };
-use makos::weights::{WeightBind, WeightBindings, write_safetensors};
-use makos_testing::gpu::ClusterRunner;
+use veriengine::weights::{WeightBind, WeightBindings, write_safetensors};
+use veriengine_testing::gpu::ClusterRunner;
 
 const MESH_4GPU_CU: &str = r#"
 #include <stdint.h>
@@ -66,7 +66,7 @@ extern "C" __global__ void square_f32(
 "#;
 
 fn detect_target_sm() -> String {
-    if let Ok(sm) = std::env::var("MAKOS_TARGET_ARCH")
+    if let Ok(sm) = std::env::var("VERIENGINE_TARGET_ARCH")
         && !sm.trim().is_empty()
     {
         return sm.trim().to_owned();
@@ -278,7 +278,7 @@ impl ModelPackage for Mesh2dModelPackage {
 #[test]
 fn mesh_2d_orthogonal_tp2_ep2_subgroup_bootstrap_and_parity() {
     let target_sm = detect_target_sm();
-    let dir = std::env::temp_dir().join(format!("makos-topo-mesh4-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("veriengine-topo-mesh4-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
 

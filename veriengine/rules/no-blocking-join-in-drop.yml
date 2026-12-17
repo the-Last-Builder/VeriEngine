@@ -1,0 +1,11 @@
+id: no-blocking-join-in-drop
+language: rust
+severity: error
+message: "Do not call blocking `.join()` inside `impl Drop` in async edge crates (`veriengine-serve`); signal shutdown non-blockingly in `Drop` and join OS threads via `tokio::task::spawn_blocking` in an `async fn shutdown`."
+rule:
+  kind: impl_item
+  regex: '(?s)\bimpl\b[^{]*\bDrop\b\s+for\b'
+  has:
+    kind: field_identifier
+    regex: '^join$'
+    stopBy: end

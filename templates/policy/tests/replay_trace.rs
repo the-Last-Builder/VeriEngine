@@ -3,11 +3,11 @@
 
 //! Deterministic trace-replay benchmark gate comparing tuned `src/params.toml`
 //! ([`StarterSchedulerFactory`]) against an unchunked [`BaselineSchedulerFactory`] configuration
-//! via [`makos_testing::sim::run_trace_replay`].
+//! via [`veriengine_testing::sim::run_trace_replay`].
 
-use makos::policy::{BaselineParams, BaselineSchedulerFactory, StateSpec};
-use makos_policy_template::StarterSchedulerFactory;
-use makos_testing::sim::{
+use veriengine::policy::{BaselineParams, BaselineSchedulerFactory, StateSpec};
+use veriengine_policy_template::StarterSchedulerFactory;
+use veriengine_testing::sim::{
     BenchLatencyTable, SimRunConfig, VeriCacheCurve, parse_request_trace_jsonl, run_trace_replay,
 };
 

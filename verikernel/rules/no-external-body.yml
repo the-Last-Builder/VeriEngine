@@ -1,7 +1,7 @@
 id: no-external-body
 language: verus
 severity: error
-message: "`verifier::external_body` is strictly forbidden in Zero-TCB `verikernel-core`."
+message: "`verifier::external_body` is forbidden in all verified VeriKernel crates."
 rule:
   any:
     - kind: attribute

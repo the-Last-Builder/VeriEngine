@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generic HuggingFace PyTorch Eager (GPU) alignment template for standalone makos model packages.
+"""Generic HuggingFace PyTorch Eager (GPU) alignment template for standalone VeriEngine model packages.
 
 Compares official HF PyTorch Eager per-layer hidden states and final next-token logits against
 outputs dumped by `<model-cli> run --prompt-tokens ... --dump-logits ... --dump-call-tensors ...`.
@@ -52,9 +52,9 @@ def find_last_decoder_layer(model: torch.nn.Module) -> torch.nn.Module | None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Align standalone makos model package vs HF PyTorch Eager GPU")
+    parser = argparse.ArgumentParser(description="Align standalone VeriEngine model package vs HF PyTorch Eager GPU")
     parser.add_argument("--model-dir", required=True, help="Local HF model directory containing config.json + safetensors")
-    parser.add_argument("--makos-bin", required=True, help="Path to compiled standalone `makos` CLI binary")
+    parser.add_argument("--veriengine-bin", required=True, help="Path to compiled standalone `veriengine` CLI binary")
     parser.add_argument("--prompt-tokens", default="", help="Optional comma-separated token IDs (overrides --prompt)")
     parser.add_argument(
         "--prompt",
@@ -65,7 +65,7 @@ def main() -> int:
     parser.add_argument("--final-norm-call-index", type=int, default=None, help="Optional StepGraph call index for final norm output")
     parser.add_argument("--min-cosine", type=float, default=0.999)
     parser.add_argument("--max-logits-mae", type=float, default=0.15)
-    parser.add_argument("--max-kl", type=float, default=5e-3, help="Maximum allowed KL(HF || makos) in nats")
+    parser.add_argument("--max-kl", type=float, default=5e-3, help="Maximum allowed KL(HF || veriengine) in nats")
     parser.add_argument("--extra-cli-arg", action="append", default=[])
     args = parser.parse_args()
 
@@ -118,12 +118,12 @@ def main() -> int:
     del out, model
     torch.cuda.empty_cache()
 
-    with tempfile.TemporaryDirectory(prefix="makos-hf-align-") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="veriengine-hf-align-") as tmpdir:
         tmp = Path(tmpdir)
-        logits_bin = tmp / "makos_logits.f32.bin"
+        logits_bin = tmp / "veriengine_logits.f32.bin"
         dump_dir = tmp / "calls"
         cmd = [
-            args.makos_bin,
+            args.veriengine_bin,
             *args.extra_cli_arg,
             "--eager",
             "run",
@@ -147,25 +147,25 @@ def main() -> int:
 
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
-            print(f"error: makos CLI exited with {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}", file=sys.stderr)
+            print(f"error: VeriEngine CLI exited with {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}", file=sys.stderr)
             return 2
 
-        makos_logits = np.fromfile(logits_bin, dtype=np.float32)
-        if makos_logits.shape != hf_logits.shape:
-            print(f"FAIL · logits shape mismatch: expected {hf_logits.shape}, got {makos_logits.shape}")
+        veriengine_logits = np.fromfile(logits_bin, dtype=np.float32)
+        if veriengine_logits.shape != hf_logits.shape:
+            print(f"FAIL · logits shape mismatch: expected {hf_logits.shape}, got {veriengine_logits.shape}")
             return 1
 
-        if not np.all(np.isfinite(makos_logits)):
-            print("FAIL · non-finite values in makos logits")
+        if not np.all(np.isfinite(veriengine_logits)):
+            print("FAIL · non-finite values in veriengine logits")
             return 1
 
-        diff = np.abs(hf_logits - makos_logits)
+        diff = np.abs(hf_logits - veriengine_logits)
         max_abs = float(np.max(diff))
         mean_abs = float(np.mean(diff))
-        cos = cosine_sim(hf_logits, makos_logits)
-        kl = kl_divergence_logits(hf_logits, makos_logits)
+        cos = cosine_sim(hf_logits, veriengine_logits)
+        kl = kl_divergence_logits(hf_logits, veriengine_logits)
         hf_top1 = int(np.argmax(hf_logits))
-        makos_top1 = int(np.argmax(makos_logits))
+        veriengine_top1 = int(np.argmax(veriengine_logits))
 
         ok = True
         if dump_call_list and (dump_dir / "manifest.json").exists():
@@ -228,11 +228,11 @@ def main() -> int:
                         ok = False
 
         print(
-            f"logits · top1_hf={hf_top1} top1_makos={makos_top1} cosine={cos:.6f} "
+            f"logits · top1_hf={hf_top1} top1_veriengine={veriengine_top1} cosine={cos:.6f} "
             f"kl={kl:.6e} mean_abs={mean_abs:.5f} max_abs={max_abs:.5f}"
         )
         if (
-            hf_top1 != makos_top1
+            hf_top1 != veriengine_top1
             or not math.isfinite(cos)
             or cos < args.min_cosine
             or not math.isfinite(kl)

@@ -4,7 +4,19 @@ valid:
     verus! {
       pub fn ok(x: u32) -> u32 { x }
     }
+  - |
+    verus! {
+      pub proof fn lemma(x: int) requires x > 0, {}
+      pub(crate) fn helper(x: u32) requires x > 0, {}
+    }
 invalid:
+  - |
+    verus! {
+      pub fn exposed(x: u32) -> (y: u32)
+        requires x > 0,
+        ensures y == x,
+      { x }
+    }
   - |
     pub fn outside_verus(x: u32) -> u32 { x }
   - |

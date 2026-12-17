@@ -1,0 +1,713 @@
+//! Human-audited canonical PTX 8.7 ASCII byte encoding specification (Theorem 2).
+//!
+//! Defines the exact canonical byte sequence `spec_encode_ptx_module(launch, ast)` for every
+//! declaration and every instruction in `ir::KernelInst` (57 active instructions).
+//! Any human auditor can inspect this compact table line-by-line against the NVIDIA PTX ISA 8.7
+//! manual. `verikernel-certified::emit` proves exact full-byte equality
+//! `bytes@ == spec_encode_ptx_module(launch, ast)`.
+use crate::ir::*;
+use verikernel_spec_model::{
+    CmpOp, CoreLaunch, CoreParamDecl, CoreParamKind, CoreSharedDecl, SharedElemKind, TargetArch,
+};
+use vstd::prelude::*;
+
+verus! {
+
+pub open spec fn spec_find_param_decl(l: &CoreLaunch, param_id: u32) -> Option<CoreParamDecl> {
+    spec_find_param_rec(l.params@, param_id, 0)
+}
+
+pub open spec fn spec_find_param_rec(params: Seq<CoreParamDecl>, param_id: u32, idx: int) -> Option<
+    CoreParamDecl,
+>
+    decreases params.len() - idx,
+{
+    if idx < 0 || idx >= params.len() {
+        None
+    } else if params[idx].param_id == param_id {
+        Some(params[idx])
+    } else {
+        spec_find_param_rec(params, param_id, idx + 1)
+    }
+}
+
+pub open spec fn spec_find_shared_decl(l: &CoreLaunch, region_id: u32) -> Option<CoreSharedDecl> {
+    spec_find_shared_rec(l.shared_regions@, region_id, 0)
+}
+
+pub open spec fn spec_find_shared_rec(
+    regions: Seq<CoreSharedDecl>,
+    region_id: u32,
+    idx: int,
+) -> Option<CoreSharedDecl>
+    decreases regions.len() - idx,
+{
+    if idx < 0 || idx >= regions.len() {
+        None
+    } else if regions[idx].region_id == region_id {
+        Some(regions[idx])
+    } else {
+        spec_find_shared_rec(regions, region_id, idx + 1)
+    }
+}
+
+pub open spec fn spec_encode_u64_dec(v: u64) -> Seq<u8>
+    decreases v,
+{
+    let head = if v < 10 {
+        Seq::empty()
+    } else {
+        spec_encode_u64_dec((v / 10) as u64)
+    };
+    head.push((b'0' + v % 10) as u8)
+}
+
+pub open spec fn spec_encode_u32_dec(v: u32) -> Seq<u8> {
+    spec_encode_u64_dec(v as u64)
+}
+
+pub open spec fn spec_encode_hex(v: u64, width: u32) -> Seq<u8>
+    decreases width,
+{
+    if width == 0 {
+        Seq::empty()
+    } else {
+        let digit = v % 16;
+        let byte = if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        };
+        spec_encode_hex((v / 16) as u64, (width - 1) as u32).push(byte as u8)
+    }
+}
+
+pub open spec fn spec_encode_hex8(v: u32) -> Seq<u8> {
+    spec_encode_hex(v as u64, 8)
+}
+
+pub open spec fn spec_encode_hex16(v: u64) -> Seq<u8> {
+    spec_encode_hex(v, 16)
+}
+
+pub open spec fn spec_header(arch: TargetArch) -> Seq<u8> {
+    match arch {
+        TargetArch::Sm90 => b".version 8.7\n.target sm_90\n.address_size 64\n"@,
+        TargetArch::Sm90a => b".version 8.7\n.target sm_90a\n.address_size 64\n"@,
+        TargetArch::Sm120 => b".version 8.7\n.target sm_120\n.address_size 64\n"@,
+        TargetArch::Sm120a => b".version 8.7\n.target sm_120a\n.address_size 64\n"@,
+    }
+}
+
+pub open spec fn spec_encode_shared(l: CoreLaunch, external: bool, n: nat) -> Seq<u8>
+    decreases n,
+{
+    if n == 0 || n > l.shared_regions@.len() {
+        Seq::empty()
+    } else {
+        let pre = spec_encode_shared(l, external, (n - 1) as nat);
+        let r = l.shared_regions@[n - 1];
+        if r.is_extern != external {
+            pre
+        } else if external {
+            pre + b".extern .shared .align "@ + spec_encode_u32_dec(r.align_bytes) + b" .b8 "@
+                + r.name@ + b"[];\n"@
+        } else {
+            let kind = match r.elem_kind {
+                SharedElemKind::B8 => b" .b8 "@,
+                SharedElemKind::B64 => b" .b64 "@,
+                SharedElemKind::F32 => b" .f32 "@,
+                SharedElemKind::U32 => b" .u32 "@,
+            };
+            pre + b"    .shared .align "@ + spec_encode_u32_dec(r.align_bytes) + kind + r.name@
+                + b"["@ + spec_encode_u32_dec(r.count) + b"];\n"@
+        }
+    }
+}
+
+pub open spec fn spec_encode_params(l: CoreLaunch, n: nat) -> Seq<u8>
+    decreases n,
+{
+    if n == 0 || n > l.params@.len() {
+        Seq::empty()
+    } else {
+        let pre = spec_encode_params(l, (n - 1) as nat);
+        let pre = if n == 1 {
+            pre
+        } else {
+            pre + b", "@
+        };
+        let p = l.params@[n - 1];
+        match p.kind {
+            CoreParamKind::Ptr { .. } => pre + b".param .u64 "@ + p.name@,
+            CoreParamKind::ScalarDim { .. } => pre + b".param .u32 "@ + p.name@,
+            CoreParamKind::TensorMap { .. } => pre + b".param .align 64 .b8 "@ + p.name@
+                + b"[128]"@,
+        }
+    }
+}
+
+pub open spec fn spec_encode_registers(decl: Seq<u8>, count: u32) -> Seq<u8> {
+    if count == 0 {
+        Seq::empty()
+    } else {
+        b"    .reg ."@ + decl + spec_encode_u32_dec(count) + b">;\n"@
+    }
+}
+
+pub open spec fn spec_encode_entry(l: CoreLaunch, ast: VerifiedPtxModule) -> Seq<u8> {
+    let signature = b".visible .entry "@ + ast.entry_name@ + b"("@ + spec_encode_params(
+        l,
+        l.params@.len(),
+    ) + b")\n"@;
+    let entry = match ast.maxnreg {
+        Some(max) => signature + b".maxnreg "@ + spec_encode_u32_dec(max) + b"\n"@,
+        None => signature,
+    };
+    entry + b"{\n"@ + spec_encode_registers(b"pred %p<"@, ast.reg_p) + spec_encode_registers(
+        b"b16 %h<"@,
+        ast.reg_h,
+    ) + spec_encode_registers(b"b32 %r<"@, ast.reg_r) + spec_encode_registers(
+        b"b64 %rd<"@,
+        ast.reg_rd,
+    ) + spec_encode_registers(b"f32 %f<"@, ast.reg_f)
+}
+
+pub open spec fn spec_encode_decls(l: CoreLaunch, ast: VerifiedPtxModule) -> Seq<u8> {
+    spec_header(ast.target_arch) + spec_encode_shared(l, true, l.shared_regions@.len())
+        + spec_encode_entry(l, ast) + spec_encode_shared(l, false, l.shared_regions@.len())
+}
+
+pub open spec fn spec_encode_reg_list(prefix: Seq<u8>, ids: Seq<u32>, n: nat) -> Seq<u8>
+    decreases n,
+{
+    if n == 0 || n > ids.len() {
+        b"{"@
+    } else {
+        let pre = spec_encode_reg_list(prefix, ids, (n - 1) as nat);
+        let pre = if n == 1 {
+            pre
+        } else {
+            pre + b", "@
+        };
+        pre + prefix + spec_encode_u32_dec(ids[n - 1])
+    }
+}
+
+pub open spec fn spec_words(regs: Seq<Reg32>) -> Seq<u8> {
+    spec_encode_reg_list(b"%r"@, regs.map_values(|r: Reg32| r.id), regs.len()) + b"}"@
+}
+
+pub open spec fn spec_floats(regs: Seq<RegF32>) -> Seq<u8> {
+    spec_encode_reg_list(b"%f"@, regs.map_values(|r: RegF32| r.id), regs.len()) + b"}"@
+}
+
+pub open spec fn spec_r(reg: Reg32) -> Seq<u8> {
+    b"%r"@ + spec_encode_u32_dec(reg.id)
+}
+
+pub open spec fn spec_rd(reg: Reg64) -> Seq<u8> {
+    b"%rd"@ + spec_encode_u32_dec(reg.id)
+}
+
+pub open spec fn spec_h(reg: Reg16) -> Seq<u8> {
+    b"%h"@ + spec_encode_u32_dec(reg.id)
+}
+
+pub open spec fn spec_f(reg: RegF32) -> Seq<u8> {
+    b"%f"@ + spec_encode_u32_dec(reg.id)
+}
+
+pub open spec fn spec_p(reg: Pred) -> Seq<u8> {
+    b"%p"@ + spec_encode_u32_dec(reg.id)
+}
+
+pub open spec fn spec_uint(src: U32Operand) -> Seq<u8> {
+    match src {
+        U32Operand::Reg { reg } => spec_r(reg),
+        U32Operand::Imm { val } => spec_encode_u32_dec(val),
+    }
+}
+
+pub open spec fn spec_float(src: F32Operand) -> Seq<u8> {
+    match src {
+        F32Operand::Reg { reg } => spec_f(reg),
+        F32Operand::Bits { bits } => b"0f"@ + spec_encode_hex8(bits),
+    }
+}
+
+pub open spec fn spec_flag(flag: bool) -> Seq<u8> {
+    if flag {
+        b"1"@
+    } else {
+        b"0"@
+    }
+}
+
+pub open spec fn spec_pointer(reg: Reg64) -> Seq<u8> {
+    b"[%rd"@ + spec_encode_u32_dec(reg.id) + b"]"@
+}
+
+pub open spec fn spec_shared(reg: Reg32) -> Seq<u8> {
+    b"[%r"@ + spec_encode_u32_dec(reg.id) + b"]"@
+}
+
+pub open spec fn spec_special(reg: SpecialReg) -> Seq<u8> {
+    match reg {
+        SpecialReg::TidX => b"%tid.x"@,
+        SpecialReg::TidY => b"%tid.y"@,
+        SpecialReg::TidZ => b"%tid.z"@,
+        SpecialReg::LaneId => b"%laneid"@,
+        SpecialReg::CtaIdX => b"%ctaid.x"@,
+        SpecialReg::CtaIdY => b"%ctaid.y"@,
+        SpecialReg::CtaIdZ => b"%ctaid.z"@,
+        SpecialReg::NCtaIdX => b"%nctaid.x"@,
+        SpecialReg::NCtaIdY => b"%nctaid.y"@,
+        SpecialReg::NCtaIdZ => b"%nctaid.z"@,
+    }
+}
+
+pub open spec fn spec_param_name(l: CoreLaunch, id: u32, bracketed: bool) -> Seq<u8> {
+    match spec_find_param_decl(&l, id) {
+        Some(p) => if bracketed {
+            b"["@ + p.name@ + b"]"@
+        } else {
+            p.name@
+        },
+        None => Seq::empty(),
+    }
+}
+
+pub open spec fn spec_region_name(l: CoreLaunch, id: u32) -> Seq<u8> {
+    match spec_find_shared_decl(&l, id) {
+        Some(r) => r.name@,
+        None => Seq::empty(),
+    }
+}
+
+pub open spec fn spec_barrier(l: CoreLaunch, target: MbarTarget) -> Seq<u8> {
+    let addr = match target {
+        MbarTarget::StaticRegion { region_id } => spec_region_name(l, region_id),
+        MbarTarget::AddrReg { addr } => spec_r(addr),
+    };
+    b"["@ + addr + b"]"@
+}
+
+pub open spec fn spec_parity(parity: ParityOperand) -> Seq<u8> {
+    match parity {
+        ParityOperand::Reg { reg } => spec_r(reg),
+        ParityOperand::Imm { val } => spec_encode_u32_dec(val),
+    }
+}
+
+pub open spec fn spec_tensor(desc: Reg64, coords: Seq<Reg32>) -> Seq<u8> {
+    b"[%rd"@ + spec_encode_u32_dec(desc.id) + b", "@ + spec_words(coords) + b"]"@
+}
+
+pub open spec fn spec_compare(cmp: CmpOp) -> Seq<u8> {
+    b"setp."@ + match cmp {
+        CmpOp::Eq => b"eq"@,
+        CmpOp::Ne => b"ne"@,
+        CmpOp::Lt => b"lt"@,
+        CmpOp::Le => b"le"@,
+        CmpOp::Gt => b"gt"@,
+        CmpOp::Ge => b"ge"@,
+    }
+}
+
+pub open spec fn spec_two_operands(op: Seq<u8>, a: Seq<u8>, b: Seq<u8>) -> Seq<u8> {
+    op + b" "@ + a + b", "@ + b
+}
+
+pub open spec fn spec_three_operands(op: Seq<u8>, a: Seq<u8>, b: Seq<u8>, c: Seq<u8>) -> Seq<u8> {
+    spec_two_operands(op, a, b) + b", "@ + c
+}
+
+pub open spec fn spec_matrix(load: bool, trans: bool, regs: Seq<Reg32>, addr: Reg32) -> Seq<u8> {
+    let op = if load {
+        b"ldmatrix"@
+    } else {
+        b"stmatrix"@
+    };
+    let op = op + b".sync.aligned.m8n8.x"@ + spec_encode_u64_dec(regs.len() as u64);
+    let op = if trans {
+        op + b".trans"@
+    } else {
+        op
+    };
+    if load {
+        op + spec_two_operands(b".shared.b16"@, spec_words(regs), spec_shared(addr))
+    } else {
+        op + spec_two_operands(b".shared.b16"@, spec_shared(addr), spec_words(regs))
+    }
+}
+
+pub open spec fn spec_label(id: u32) -> Seq<u8> {
+    if id == 0 {
+        b"L_DONE"@
+    } else {
+        b"L_"@ + spec_encode_u32_dec(id)
+    }
+}
+
+pub open spec fn spec_branch_if(pred: Pred, negated: bool, id: u32) -> Seq<u8> {
+    let guard = if negated {
+        b"@"@ + b"!"@
+    } else {
+        b"@"@
+    };
+    guard + spec_p(pred) + b" bra "@ + spec_label(id)
+}
+
+/// Instruction bytes exclude leading indentation and trailing semicolon/newline.
+#[verifier::opaque]
+pub open spec fn spec_encode_inst(l: CoreLaunch, inst: KernelInst) -> Seq<u8> {
+    match inst {
+        KernelInst::LoadParamU32 { dst_r, param_id } => spec_two_operands(
+            b"ld.param.u32"@,
+            spec_r(dst_r),
+            spec_param_name(l, param_id, true),
+        ),
+        KernelInst::LoadParamU64 { dst_rd, param_id } => spec_two_operands(
+            b"ld.param.u64"@,
+            spec_rd(dst_rd),
+            spec_param_name(l, param_id, true),
+        ),
+        KernelInst::LoadParamTensorMap { dst_rd, param_id } => spec_two_operands(
+            b"cvta.param.u64"@,
+            spec_rd(dst_rd),
+            spec_param_name(l, param_id, false),
+        ),
+        KernelInst::ReadSpecial { dst_r, reg } => spec_two_operands(
+            b"mov.u32"@,
+            spec_r(dst_r),
+            spec_special(reg),
+        ),
+        KernelInst::MovU32 { dst_r, src_u32 } => spec_two_operands(
+            b"mov.u32"@,
+            spec_r(dst_r),
+            spec_uint(src_u32),
+        ),
+        KernelInst::MovF32 { dst_f, src_f32 } => spec_two_operands(
+            b"mov.f32"@,
+            spec_f(dst_f),
+            spec_float(src_f32),
+        ),
+        KernelInst::SmemBase { dst_r, region_id } => spec_two_operands(
+            b"mov.u32"@,
+            spec_r(dst_r),
+            spec_region_name(l, region_id),
+        ),
+        KernelInst::AddU32 { dst_r, lhs_r, rhs_u32 } => spec_three_operands(
+            b"add.u32"@,
+            spec_r(dst_r),
+            spec_r(lhs_r),
+            spec_uint(rhs_u32),
+        ),
+        KernelInst::SubU32 { dst_r, lhs_r, rhs_u32 } => spec_three_operands(
+            b"sub.u32"@,
+            spec_r(dst_r),
+            spec_r(lhs_r),
+            spec_uint(rhs_u32),
+        ),
+        KernelInst::MulLoU32 { dst_r, lhs_r, rhs_u32 } => spec_three_operands(
+            b"mul.lo.u32"@,
+            spec_r(dst_r),
+            spec_r(lhs_r),
+            spec_uint(rhs_u32),
+        ),
+        KernelInst::MadLoU32 { dst_r, a_r, b_u32, c_r } => spec_three_operands(
+            b"mad.lo.u32"@,
+            spec_r(dst_r),
+            spec_r(a_r),
+            spec_uint(b_u32),
+        ) + b", "@ + spec_r(c_r),
+        KernelInst::MinU32 { dst_r, lhs_r, rhs_r } => spec_three_operands(
+            b"min.u32"@,
+            spec_r(dst_r),
+            spec_r(lhs_r),
+            spec_r(rhs_r),
+        ),
+        KernelInst::ShlB32 { dst_r, src_r, shift } => spec_three_operands(
+            b"shl.b32"@,
+            spec_r(dst_r),
+            spec_r(src_r),
+            spec_encode_u32_dec(shift),
+        ),
+        KernelInst::ShrU32 { dst_r, src_r, shift } => spec_three_operands(
+            b"shr.u32"@,
+            spec_r(dst_r),
+            spec_r(src_r),
+            spec_encode_u32_dec(shift),
+        ),
+        KernelInst::AndB32 { dst_r, src_r, mask } => spec_three_operands(
+            b"and.b32"@,
+            spec_r(dst_r),
+            spec_r(src_r),
+            spec_encode_u32_dec(mask),
+        ),
+        KernelInst::XorB32 { dst_r, lhs_r, rhs_u32 } => spec_three_operands(
+            b"xor.b32"@,
+            spec_r(dst_r),
+            spec_r(lhs_r),
+            spec_uint(rhs_u32),
+        ),
+        KernelInst::SelpU32 { dst_r, a_u32, b_u32, pred } => spec_three_operands(
+            b"selp.u32"@,
+            spec_r(dst_r),
+            spec_uint(a_u32),
+            spec_uint(b_u32),
+        ) + b", "@ + spec_p(pred),
+        KernelInst::CvtU64U32 { dst_rd, src_r } => spec_two_operands(
+            b"cvt.u64.u32"@,
+            spec_rd(dst_rd),
+            spec_r(src_r),
+        ),
+        KernelInst::OrB64Imm { dst_rd, src_rd, imm64 } => spec_three_operands(
+            b"or.b64"@,
+            spec_rd(dst_rd),
+            spec_rd(src_rd),
+            b"0x"@ + spec_encode_hex16(imm64),
+        ),
+        KernelInst::AddU64 { dst_rd, lhs_rd, rhs_rd } => spec_three_operands(
+            b"add.u64"@,
+            spec_rd(dst_rd),
+            spec_rd(lhs_rd),
+            spec_rd(rhs_rd),
+        ),
+        KernelInst::AddU64Imm { dst_rd, lhs_rd, imm64 } => spec_three_operands(
+            b"add.u64"@,
+            spec_rd(dst_rd),
+            spec_rd(lhs_rd),
+            spec_encode_u64_dec(imm64),
+        ),
+        KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => spec_three_operands(
+            b"mul.wide.u32"@,
+            spec_rd(dst_rd),
+            spec_r(lhs_r),
+            spec_uint(rhs_u32),
+        ),
+        KernelInst::SetpU32 { dst_p, op, lhs_r, rhs_u32 } => spec_compare(op) + spec_three_operands(
+            b".u32"@,
+            spec_p(dst_p),
+            spec_r(lhs_r),
+            spec_uint(rhs_u32),
+        ),
+        KernelInst::AddF32 { dst_f, lhs_f, rhs_f32 } => spec_three_operands(
+            b"add.f32"@,
+            spec_f(dst_f),
+            spec_f(lhs_f),
+            spec_float(rhs_f32),
+        ),
+        KernelInst::SubF32 { dst_f, lhs_f, rhs_f } => spec_three_operands(
+            b"sub.f32"@,
+            spec_f(dst_f),
+            spec_f(lhs_f),
+            spec_f(rhs_f),
+        ),
+        KernelInst::MulF32 { dst_f, lhs_f, rhs_f32 } => spec_three_operands(
+            b"mul.f32"@,
+            spec_f(dst_f),
+            spec_f(lhs_f),
+            spec_float(rhs_f32),
+        ),
+        KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => spec_three_operands(
+            b"fma.rn.f32"@,
+            spec_f(dst_f),
+            spec_f(a_f),
+            spec_f(b_f),
+        ) + b", "@ + spec_f(c_f),
+        KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } => spec_three_operands(
+            b"max.f32"@,
+            spec_f(dst_f),
+            spec_f(lhs_f),
+            spec_f(rhs_f),
+        ),
+        KernelInst::SelpF32 { dst_f, a_f32, b_f, pred } => spec_three_operands(
+            b"selp.f32"@,
+            spec_f(dst_f),
+            spec_float(a_f32),
+            spec_f(b_f),
+        ) + b", "@ + spec_p(pred),
+        KernelInst::Ex2ApproxF32 { dst_f, src_f, ftz } => spec_two_operands(
+            if ftz {
+                b"ex2.approx.ftz.f32"@
+            } else {
+                b"ex2.approx.f32"@
+            },
+            spec_f(dst_f),
+            spec_f(src_f),
+        ),
+        KernelInst::RcpApproxFtzF32 { dst_f, src_f } => spec_two_operands(
+            b"rcp.approx.ftz.f32"@,
+            spec_f(dst_f),
+            spec_f(src_f),
+        ),
+        KernelInst::CvtRnBf16x2F32 { dst_r, hi_f, lo_f } => spec_three_operands(
+            b"cvt.rn.bf16x2.f32"@,
+            spec_r(dst_r),
+            spec_f(hi_f),
+            spec_f(lo_f),
+        ),
+        KernelInst::ShflSyncBflyF32 { dst_f, src_f, offset, clamp, membermask } => {
+            spec_three_operands(
+                b"shfl.sync.bfly.b32"@,
+                spec_f(dst_f),
+                spec_f(src_f),
+                spec_encode_u32_dec(offset),
+            ) + b", "@ + spec_encode_u32_dec(clamp) + b", "@ + b"0x"@ + spec_encode_hex8(membermask)
+        },
+        KernelInst::LdGlobalF32 { dst_f, addr_rd } => spec_two_operands(
+            b"ld.global.f32"@,
+            spec_f(dst_f),
+            spec_pointer(addr_rd),
+        ),
+        KernelInst::StGlobalF32 { addr_rd, val_f } => spec_two_operands(
+            b"st.global.f32"@,
+            spec_pointer(addr_rd),
+            spec_f(val_f),
+        ),
+        KernelInst::LdGlobalBf16ToF32 { dst_f, tmp_h, addr_rd } => spec_two_operands(
+            b"ld.global.b16"@,
+            spec_h(tmp_h),
+            spec_pointer(addr_rd),
+        ) + spec_two_operands(b";\n    cvt.f32.bf16"@, spec_f(dst_f), spec_h(tmp_h)),
+        KernelInst::StGlobalF32AsBf16 { addr_rd, tmp_h, val_f } => spec_two_operands(
+            b"cvt.rn.bf16.f32"@,
+            spec_h(tmp_h),
+            spec_f(val_f),
+        ) + spec_two_operands(b";\n    st.global.b16"@, spec_pointer(addr_rd), spec_h(tmp_h)),
+        KernelInst::LdMatrixX4B16 { dst_r4, addr_r, trans } => spec_matrix(
+            true,
+            trans,
+            dst_r4@,
+            addr_r,
+        ),
+        KernelInst::StMatrixX4B16 { vals_r4, addr_r, trans } => spec_matrix(
+            false,
+            trans,
+            vals_r4@,
+            addr_r,
+        ),
+        KernelInst::TmaLoadG2S { desc_rd, dst_smem, coords, mbar, .. } => b"cp.async.bulk.tensor."@
+            + spec_encode_u64_dec(coords@.len() as u64) + spec_three_operands(
+            b"d.shared::cta.global.tile.mbarrier::complete_tx::bytes"@,
+            spec_shared(dst_smem),
+            spec_tensor(desc_rd, coords@),
+            spec_barrier(l, mbar),
+        ),
+        KernelInst::TmaStoreS2G { desc_rd, coords, src_smem, .. } => b"cp.async.bulk.tensor."@
+            + spec_encode_u64_dec(coords@.len() as u64) + spec_two_operands(
+            b"d.global.shared::cta.tile.bulk_group"@,
+            spec_tensor(desc_rd, coords@),
+            spec_shared(src_smem),
+        ),
+        KernelInst::BulkCommitGroup => b"cp.async.bulk.commit_group"@,
+        KernelInst::BulkWaitGroup { max_pending, read_only } => {
+            let op = b"cp.async.bulk.wait_group"@;
+            let op = if read_only {
+                op + b".read"@
+            } else {
+                op
+            };
+            op + b" "@ + spec_encode_u32_dec(max_pending)
+        },
+        KernelInst::FenceProxyAsyncSharedCta => b"fence.proxy.async.shared::cta"@,
+        KernelInst::BarSync => b"bar.sync 0"@,
+        KernelInst::MbarrierInit { target, expected_arrivals } => spec_two_operands(
+            b"mbarrier.init.shared::cta.b64"@,
+            spec_barrier(l, target),
+            spec_encode_u32_dec(expected_arrivals),
+        ),
+        KernelInst::FenceMbarrierInitReleaseCluster => b"fence.mbarrier_init.release.cluster"@,
+        KernelInst::MbarrierArriveExpectTx { target, tx_bytes } => spec_two_operands(
+            b"mbarrier.arrive.expect_tx.shared::cta.b64 _,"@,
+            spec_barrier(l, target),
+            spec_encode_u32_dec(tx_bytes),
+        ),
+        KernelInst::MbarrierArrive { target } => b"mbarrier.arrive.shared::cta.b64 _, "@
+            + spec_barrier(l, target),
+        KernelInst::MbarrierWaitParity { target, parity, pred } => spec_three_operands(
+            b"mbarrier.try_wait.parity.shared::cta.b64"@,
+            spec_p(pred),
+            spec_barrier(l, target),
+            spec_parity(parity),
+        ),
+        KernelInst::SetMaxNReg { regs, is_inc } => (if is_inc {
+            b"setmaxnreg.inc"@
+        } else {
+            b"setmaxnreg.dec"@
+        }) + b".sync.aligned.u32 "@ + spec_encode_u32_dec(regs),
+        KernelInst::MmaSyncBf16M16N8K16 { d_f4, a_r4, b_r2, c_f4 } => spec_three_operands(
+            b"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"@,
+            spec_floats(d_f4@),
+            spec_words(a_r4@),
+            spec_words(b_r2@),
+        ) + b", "@ + spec_floats(c_f4@),
+        KernelInst::WgmmaFence => b"wgmma.fence.sync.aligned"@,
+        KernelInst::WgmmaMmaAsyncSsBf16 {
+            d_regs,
+            desc_a,
+            desc_b,
+            n_dim,
+            scale_d,
+            trans_a,
+            trans_b,
+        } => b"wgmma.mma_async.sync.aligned.m64n"@ + spec_encode_u32_dec(n_dim)
+            + spec_three_operands(
+            b"k16.f32.bf16.bf16"@,
+            spec_floats(d_regs@),
+            spec_rd(desc_a),
+            spec_rd(desc_b),
+        ) + b", "@ + spec_flag(scale_d) + b", 1, 1"@ + b", "@ + spec_flag(trans_a) + b", "@
+            + spec_flag(trans_b),
+        KernelInst::WgmmaMmaAsyncRsBf16 { d_regs, a_r4, desc_b, n_dim, scale_d, trans_b } => {
+            b"wgmma.mma_async.sync.aligned.m64n"@ + spec_encode_u32_dec(n_dim)
+                + spec_three_operands(
+                b"k16.f32.bf16.bf16"@,
+                spec_floats(d_regs@),
+                spec_words(a_r4@),
+                spec_rd(desc_b),
+            ) + b", "@ + spec_flag(scale_d) + b", 1, 1"@ + b", "@ + spec_flag(trans_b)
+        },
+        KernelInst::WgmmaCommitGroup => b"wgmma.commit_group.sync.aligned"@,
+        KernelInst::WgmmaWaitGroup { max_pending } => b"wgmma.wait_group.sync.aligned "@
+            + spec_encode_u32_dec(max_pending),
+    }
+}
+
+pub open spec fn spec_encode_line(l: CoreLaunch, line: FlatPtxLine) -> Seq<u8> {
+    match line {
+        FlatPtxLine::Label { id } => spec_label(id) + b":\n"@,
+        FlatPtxLine::Inst { inst } => b"    "@ + spec_encode_inst(l, inst) + b";\n"@,
+        FlatPtxLine::Branch { target_label } => b"    "@ + b"bra "@ + spec_label(target_label)
+            + b";\n"@,
+        FlatPtxLine::BranchIf { pred, negated, target_label } => b"    "@ + spec_branch_if(
+            pred,
+            negated,
+            target_label,
+        ) + b";\n"@,
+        FlatPtxLine::Ret => b"    "@ + b"ret"@ + b";\n"@,
+    }
+}
+
+pub open spec fn spec_encode_lines(l: CoreLaunch, lines: Seq<FlatPtxLine>) -> Seq<u8>
+    decreases lines.len(),
+{
+    if lines.len() == 0 {
+        Seq::empty()
+    } else {
+        spec_encode_lines(l, lines.drop_last()) + spec_encode_line(l, lines.last())
+    }
+}
+
+pub open spec fn spec_close_bytes() -> Seq<u8> {
+    b"}\n"@
+}
+
+/// Complete canonical PTX 8.7 ASCII byte sequence for `(launch, ast)`.
+pub open spec fn spec_encode_ptx_module(l: CoreLaunch, ast: VerifiedPtxModule) -> Seq<u8> {
+    spec_encode_decls(l, ast) + spec_encode_lines(l, ast.lines@) + spec_close_bytes()
+}
+
+} // verus!

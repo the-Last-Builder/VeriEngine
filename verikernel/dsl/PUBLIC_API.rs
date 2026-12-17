@@ -417,6 +417,9 @@ impl KernelBuilder {
     pub fn while_le_s32(&mut self, iv: Reg32, bound: Reg32, body: impl FnOnce(&mut Self, Reg32));
     /// Emits a canonical `while (iv < bound)` unsigned loop with `iv += step` back-edge.
     pub fn while_lt_u32_step(&mut self, iv: Reg32, bound: Reg32, step: u32, body: impl FnOnce(&mut Self, Reg32));
+    /// Finishes construction and returns `(vkir_json, canonical_ptx, static_smem_bytes)`
+    /// when every emitted operation is representable in certified IR.
+    pub fn finish_vkir_json(self) -> Result<(String, String, u32), &'static str>;
     /// Finishes construction and emits deterministic canonical `.version 8.7` PTX for the configured target.
     pub fn finish(self) -> (String, u32);
 }

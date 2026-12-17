@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compile a CUDA kernel source file into a content-addressed `.cubin` blob and emit a
-`makos::opt::OpCandidate` JSON ready for `makos sandbox`, `makos bench`, and `makos verify`.
+`veriengine::opt::OpCandidate` JSON ready for `veriengine sandbox`, `veriengine bench`, and `veriengine verify`.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import tempfile
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Compile a CUDA kernel into a content-addressed blob and makos Candidate JSON."
+        description="Compile a CUDA kernel into a content-addressed blob and VeriEngine Candidate JSON."
     )
     parser.add_argument(
         "--arch",
@@ -68,7 +68,7 @@ def parse_args() -> argparse.Namespace:
         "--candidate-out",
         type=pathlib.Path,
         default=pathlib.Path("candidate.json"),
-        help="Output path for generated makos Candidate JSON.",
+        help="Output path for generated VeriEngine Candidate JSON.",
     )
     parser.add_argument(
         "--dry-run",
@@ -166,7 +166,7 @@ def main() -> int:
         return 2
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="makos-kernel-build-") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="veriengine-kernel-build-") as tmp_dir:
         tmp_cubin = pathlib.Path(tmp_dir) / "kernel.cubin"
         full_cmd = nvcc_cmd + [str(tmp_cubin)]
         proc = subprocess.run(full_cmd, capture_output=True, text=True)

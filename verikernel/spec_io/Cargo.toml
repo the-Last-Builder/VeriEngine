@@ -1,0 +1,14 @@
+[package]
+name = "verikernel-spec-io"
+version.workspace = true
+edition.workspace = true
+description = "Audited JSON decoding and lowering of VeriKernel operator and launch contracts."
+
+[dependencies]
+verikernel-spec-model.workspace = true
+serde.workspace = true
+# Preserve tolerances and interval endpoints across JSON round trips.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

@@ -1,4 +1,4 @@
-FROM localhost/makos-dev:13.0.2
+FROM localhost/veriengine-dev:13.0.2
 
 ARG http_proxy
 ARG https_proxy
@@ -6,11 +6,11 @@ ARG HTTP_PROXY
 ARG HTTPS_PROXY
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    PATH=/opt/makos/bin:/opt/makos/cargo/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    PATH=/opt/veriengine/bin:/opt/veriengine/cargo/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-COPY image/artifacts.env /opt/makos/image/artifacts.env
+COPY image/artifacts.env /opt/veriengine/image/artifacts.env
 
-RUN . /opt/makos/image/artifacts.env \
+RUN . /opt/veriengine/image/artifacts.env \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         "$NSIGHT_SYSTEMS_PKG" \
@@ -19,9 +19,9 @@ RUN . /opt/makos/image/artifacts.env \
         linux-tools-common linux-tools-generic \
     && rm -rf /var/lib/apt/lists/*
 
-COPY image/install-perf-toolchains.sh /opt/makos/image/install-perf-toolchains.sh
-RUN chmod +x /opt/makos/image/install-perf-toolchains.sh \
-    && bash /opt/makos/image/install-perf-toolchains.sh
+COPY image/install-perf-toolchains.sh /opt/veriengine/image/install-perf-toolchains.sh
+RUN chmod +x /opt/veriengine/image/install-perf-toolchains.sh \
+    && bash /opt/veriengine/image/install-perf-toolchains.sh
 
 WORKDIR /workspace
 CMD ["bash"]

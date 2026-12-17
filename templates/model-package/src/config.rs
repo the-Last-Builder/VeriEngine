@@ -1,8 +1,8 @@
 //! Toy model configuration parsing and northbound [`Capabilities`] advertisement.
 
-use makos::Diagnostic;
-use makos::model::Capabilities;
 use serde::{Deserialize, Serialize};
+use veriengine::Diagnostic;
+use veriengine::model::Capabilities;
 
 /// Configuration for the 2-layer exact-oracle Toy reference model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

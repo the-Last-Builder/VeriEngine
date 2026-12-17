@@ -1,13 +1,13 @@
 [package]
-name = "makos-policy-template"
+name = "veriengine-policy-template"
 version.workspace = true
 edition.workspace = true
-description = "Pure-CPU Sans-IO scheduling and VeriCache policy template evaluated by makos-sim."
+description = "Pure-CPU Sans-IO scheduling and VeriCache policy template evaluated by veriengine-sim."
 
 [dependencies]
-makos.workspace = true
+veriengine.workspace = true
 serde.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-makos-testing.workspace = true
+veriengine-testing.workspace = true

@@ -7,13 +7,13 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use makos::app::DistributedTopology;
-use makos::model::{History, ModelPackage};
-use makos::step::verify;
-use makos::weights::RankAssignment;
-use makos_testing::opt::{GraphRoleBindings, StageRoleRequirements};
-use makos_testing::sim::{SafetensorsDir, resolve_weight_bind};
-use makos_topology_template::{
+use veriengine::app::DistributedTopology;
+use veriengine::model::{History, ModelPackage};
+use veriengine::step::verify;
+use veriengine::weights::RankAssignment;
+use veriengine_testing::opt::{GraphRoleBindings, StageRoleRequirements};
+use veriengine_testing::sim::{SafetensorsDir, resolve_weight_bind};
+use veriengine_topology_template::{
     TopologyKernelArtifact, TopologyModelConfig, TopologyModelPackage, TopologyWeights,
     build_ep_step_graph, build_pd_pair, build_pp2_stage_specs, build_pp2_topology,
     build_spmd_step_graph, build_tp_topology, decode_pd_handoff_for_consumer,
@@ -102,7 +102,7 @@ fn tp2_weight_sharding_partitions_qkv_and_o_deterministically_across_ranks() {
         include_per_seq: true,
         ..TopologyModelConfig::default()
     };
-    let dir = std::env::temp_dir().join(format!("makos-topo-cpu-gate-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("veriengine-topo-cpu-gate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let wt_path = dir.join("model.safetensors");
@@ -129,7 +129,7 @@ fn tp2_weight_sharding_partitions_qkv_and_o_deterministically_across_ranks() {
         let plan0 = resolve_weight_bind(
             name,
             bind,
-            makos::step::DType::F32,
+            veriengine::step::DType::F32,
             expected_bytes,
             &store,
             &r0,
@@ -138,7 +138,7 @@ fn tp2_weight_sharding_partitions_qkv_and_o_deterministically_across_ranks() {
         let plan1 = resolve_weight_bind(
             name,
             bind,
-            makos::step::DType::F32,
+            veriengine::step::DType::F32,
             expected_bytes,
             &store,
             &r1,

@@ -2,7 +2,7 @@
 //!
 //! Splitting the `submit` inductive step by invariant group keeps each SMT
 //! query small and avoids boolean case-split blowups across unrelated
-//! invariants under both Z3 and CVC5.
+//! invariants under Z3.
 #[cfg(verus_only)]
 use super::lemmas::{
     adding_submitted_is_submit, closure_from_is_with_predecessors, waiting_orders_predecessors,

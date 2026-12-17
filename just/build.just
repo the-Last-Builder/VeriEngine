@@ -4,19 +4,19 @@ set working-directory := '..'
 default:
     @just --list build
 
-# Build the pinned rootless-Podman development image (makos-dev).
+# Build the pinned rootless-Podman development image (veriengine-dev).
 dev:
     script/dev build
 
-# Build the formal verification and deep soundness CI image (makos-verify, FROM makos-dev).
+# Build the formal verification and deep soundness CI image (veriengine-verify, FROM veriengine-dev).
 verify:
     script/verify build
 
-# Build the GPU/CPU/RDMA profiling and observability image (makos-perf, FROM makos-dev).
+# Build the GPU/CPU/RDMA profiling and observability image (veriengine-perf, FROM veriengine-dev).
 perf:
     script/perf build
 
-# Build the heavyweight Python/vLLM benchmark image (makos-bench, FROM makos-perf).
+# Build the heavyweight Python/vLLM benchmark image (veriengine-bench, FROM veriengine-perf).
 bench:
     script/bench build
 

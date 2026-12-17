@@ -1,194 +1,188 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
-
+verified=(spec_model hardware_numerics ptx_semantics certified)
+crates=("${verified[@]}" spec_io synth dsl sim cli)
+sources=("${crates[@]/%//src}")
 fail=0
 
-# 1. Zero FFI Rust files anywhere under verikernel/
-actual_ffi="$(find . \( -path './target' -o -path './.git' \) -prune -o -type f -name '*ffi*.rs' -print | LC_ALL=C sort)"
-if [[ -n "$actual_ffi" ]]; then
-  echo "TCB AUDIT FAILED [ffi-rust-files]: expected 0 FFI files, found:" >&2
-  echo "$actual_ffi" >&2
-  fail=1
-fi
+# Cargo expands workspace inheritance, renames, optional and target-specific edges.
+# Audit exactly these nine package roots, including the standalone serialization boundary.
+if ! python3 - "${crates[@]}" <<'PY'
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
 
-# 2. Zero native C/C++/CUDA/assembly files inside Rust crate trees (only scripts/ or corpus/ may hold external benchmark harnesses)
-actual_native="$(
-  find core verifier dsl cli 2>/dev/null \
-    -type f \( -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cu' -o -name '*.s' -o -name '*.S' \) \
-    | LC_ALL=C sort || true
-)"
-if [[ -n "$actual_native" ]]; then
-  echo "TCB AUDIT FAILED [native-files-in-crates]: expected 0 native files inside crates, found:" >&2
-  echo "$actual_native" >&2
-  fail=1
-fi
+roots = {"verikernel-" + d.replace("_", "-"): Path(d).resolve() for d in sys.argv[1:]}
+tier0 = {"verikernel-spec-model", "verikernel-hardware-numerics", "verikernel-ptx-semantics"}
+verified = tier0 | {"verikernel-certified"}
+serde = {"serde", "serde_json"}
+compiler = serde | {"verikernel-spec-model", "verikernel-ptx-semantics", "verikernel-spec-io", "verikernel-certified"}
+required = {
+    "spec_model": {"vstd"},
+    "hardware_numerics": {"vstd", "verikernel-spec-model"},
+    "ptx_semantics": {"vstd", "verikernel-spec-model", "verikernel-hardware-numerics"},
+    "spec_io": serde | {"verikernel-spec-model"},
+    "certified": {"vstd"} | tier0,
+    "dsl": set(),
+    "synth": compiler,
+    "sim": tier0 | serde | {"verikernel-spec-io", "verikernel-synth", "sha2", "fastrand"},
+    "cli": compiler | {"verikernel-synth", "clap", "veriengine-opt", "veriengine-step"},
+}
+test_only = {
+    "sim": {"verikernel-certified", "verikernel-dsl"},
+    "cli": {"verikernel-dsl"},
+}
+metadata = json.loads(subprocess.check_output([
+    "cargo", "metadata", "--offline", "--locked", "--no-deps", "--format-version=1",
+]))
+packages = {Path(p["manifest_path"]): p for p in metadata["packages"]}
+errors = []
+targets = {}
+for manifest, pkg in packages.items():
+    if (manifest.is_relative_to(Path.cwd()) or pkg["name"].startswith("verikernel")) and manifest.parent != roots.get(pkg["name"]):
+        errors.append(f"{manifest}: unexpected VeriKernel workspace member {pkg['name']}")
+    if any(dep["name"] == "verikernel-sim" for dep in pkg["dependencies"]):
+        errors.append(f"{manifest}: verikernel-sim must have no dependents")
 
-# 3. Zero build.rs files across verikernel/
-actual_build="$(find . \( -path './target' -o -path './.git' \) -prune -o -type f -name 'build.rs' -print | LC_ALL=C sort)"
-if [[ -n "$actual_build" ]]; then
-  echo "TCB AUDIT FAILED [build-scripts]: expected 0 build.rs files, found:" >&2
-  echo "$actual_build" >&2
-  fail=1
-fi
-
-# 4. Zero custom Cargo build keys across verikernel/
-actual_custom_build="$(
-  python3 - <<'PY'
-import pathlib, re
-bad = []
-for toml in sorted(pathlib.Path(".").glob("**/Cargo.toml")):
-    if any(p in ("target", ".git") for p in toml.parts):
+for name, root in roots.items():
+    manifest = root / "Cargo.toml"
+    doc = tomllib.loads(manifest.read_text())
+    pkg = packages.get(manifest)
+    if not pkg or pkg["name"] != name:
+        errors.append(f"{manifest}: expected workspace package {name}")
         continue
-    for i, line in enumerate(toml.read_text().splitlines(), 1):
-        stripped = line.split("#", 1)[0].strip()
-        if re.match(r"^build\s*=", stripped):
-            bad.append(f"{toml}:{i}: custom build key not allowed: {stripped}")
-if bad:
-    print("\n".join(bad))
+    if "build" in doc["package"]:
+        errors.append(f"{manifest}: custom build key is forbidden")
+    if name in verified and doc["package"].get("metadata", {}).get("verus", {}).get("verify") is not True:
+        errors.append(f"{manifest}: expected package.metadata.verus.verify = true")
+    for target in pkg["targets"]:
+        path = Path(target["src_path"])
+        dirs = ("src", "tests", "examples", "benches")
+        if "custom-build" in target["kind"] or not any(path.is_relative_to(root / d) for d in dirs):
+            errors.append(f"{manifest}: unexpected Cargo target {path}")
+        else:
+            targets[path] = set()
+
+    direct = required[root.name]
+    dev = test_only.get(root.name, set())
+    missing = {None: direct.copy(), "dev": dev.copy()}
+    for dep in pkg["dependencies"]:
+        key = dep["name"]
+        kind = dep["kind"]
+        if dep["optional"] or dep["target"] or key not in missing.get(kind, set()):
+            errors.append(f"{manifest}: forbidden {kind or 'normal'} dependency {key}")
+            continue
+        missing[kind].remove(key)
+        if key in roots and dep.get("path") != str(roots[key]):
+            errors.append(f"{manifest}: expected {key} from {roots[key]}, got {dep.get('path')}")
+        if root.name == "spec_io" and key == "serde_json" and "float_roundtrip" not in dep["features"]:
+            errors.append(f"{manifest}: serde_json must enable float_roundtrip")
+    for kind, keys in missing.items():
+        if keys:
+            errors.append(f"{manifest}: missing {kind or 'normal'} dependencies {sorted(keys)}")
+
+    # Include build and test dependencies, all targets and optional features in the closure.
+    tree = subprocess.check_output([
+        "cargo", "tree", "--offline", "--locked", "--target", "all", "--all-features",
+        "-p", name, "--edges", "normal,dev,build", "--prefix", "none", "--format", "{p}",
+    ], text=True)
+    closure = {line.split()[0] for line in tree.splitlines()}
+    if root.name == "dsl" and closure != {name}:
+        errors.append(f"{manifest}: expected zero dependencies, got {sorted(closure - {name})}")
+    # Cargo includes normal dependencies of dependencies, not their test-only edges.
+    permitted = direct | dev
+    pending = list(permitted & roots.keys())
+    while pending:
+        indirect = required[roots[pending.pop()].name] - permitted
+        pending.extend(indirect & roots.keys())
+        permitted.update(indirect)
+    for key in sorted(closure - {name}):
+        if (key in {"verikernel", "rand", "getrandom"}
+                or re.search(r"cuda|cvc[0-9]|^vericache", key, re.I)
+                or (key.startswith(("verikernel-", "veriengine-")) and key not in permitted)
+                or (name in verified and key.startswith("serde"))):
+            errors.append(f"{manifest}: forbidden package in dependency tree: {key}")
+
+# Only attributes at the file root count, not nested modules, comments or strings.
+root_attrs = """
+id: crate-attributes
+language: verus
+severity: info
+rule:
+  kind: inner_attribute_item
+  inside:
+    kind: declaration_with_attrs
+    inside: {kind: source_file}
+"""
+attrs = json.loads(subprocess.check_output([
+    "ast-grep", "scan", "--custom-languages", "allow", "-c", "sgconfig.yml",
+    "--inline-rules", root_attrs, "--json=compact", *targets,
+]))
+for attr in attrs:
+    targets[Path(attr["file"])].add(attr["text"])
+for path, attrs in targets.items():
+    for lint in ("#![forbid(unsafe_code)]", "#![deny(clippy::disallowed_types, clippy::disallowed_methods)]"):
+        if lint not in attrs:
+            errors.append(f"{path}: missing {lint}")
+for error in errors:
+    print(f"TCB AUDIT FAILED: {error}", file=sys.stderr)
+sys.exit(bool(errors))
 PY
-)"
-if [[ -n "$actual_custom_build" ]]; then
-  echo "TCB AUDIT FAILED [cargo-custom-build]:" >&2
-  echo "$actual_custom_build" >&2
+then
   fail=1
 fi
 
-# 5. Enforce 4-crate Cargo DAG isolation (TOML + cargo tree --offline --locked)
-# 5a. verikernel-dsl: strictly zero dependencies across all edge kinds
-if [[ -f "dsl/Cargo.toml" ]]; then
-  dsl_leak="$(
-    python3 - <<'PY'
-import pathlib, tomllib
-doc = tomllib.loads(pathlib.Path("dsl/Cargo.toml").read_text())
-bad = []
-for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
-    for dep in doc.get(sec, {}):
-        bad.append(f"dsl/Cargo.toml [{sec}]: dependency `{dep}` violates zero-dependency isolation")
-for target_cfg, tbl in doc.get("target", {}).items():
-    if isinstance(tbl, dict):
-        for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
-            for dep in tbl.get(sec, {}):
-                bad.append(f"dsl/Cargo.toml [target.{target_cfg}.{sec}]: dependency `{dep}` violates zero-dependency isolation")
-if bad:
-    print("\n".join(bad))
-PY
-  )"
-  if [[ -n "$dsl_leak" ]]; then
-    echo "TCB AUDIT FAILED [dsl-isolation-toml]:" >&2
-    echo "$dsl_leak" >&2
+native="$(find "${crates[@]}" -type f \( -name '*ffi*.rs' -o -name build.rs -o -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cu' -o -name '*.s' -o -name '*.S' \) -print)"
+if [[ -n "$native" ]]; then
+  printf 'TCB AUDIT FAILED: unexpected FFI, native source or build script:\n%s\n' "$native" >&2
+  fail=1
+fi
+
+# Check source references as well as resolved packages (including renamed dependencies).
+reject_matches() {
+  if rg -in --no-ignore --hidden "$@"; then
+    echo "TCB AUDIT FAILED: forbidden references above" >&2
     fail=1
+  else
+    [[ $? == 1 ]] || exit 1
   fi
-  tree_pkgs="$(cargo tree --offline --locked -p verikernel-dsl --edges all --prefix none --format '{p}' | LC_ALL=C sort -u)"
-  tree_count="$(printf '%s\n' "$tree_pkgs" | grep -c . || true)"
-  if [[ "$tree_count" -ne 1 ]] || [[ "$tree_pkgs" != verikernel-dsl\ * ]]; then
-    echo "TCB AUDIT FAILED [dsl-isolation-cargo-tree]: expected sole package verikernel-dsl, got:" >&2
-    echo "$tree_pkgs" >&2
-    fail=1
-  fi
-fi
+}
+reject_matches -g '*.rs' -g Cargo.toml 'cvc[0-9]|\bverikernel[-_]core\b|\bverikernel::|(verikernel|\.\.)/(core|verifier)\b' "${crates[@]}"
+reject_matches -g '*.rs' -g Cargo.toml '\bverikernel[-_]sim\b|(verikernel|\.\.)/sim\b' "${verified[@]}" spec_io synth dsl cli
+reject_matches '\bharvest_[a-z0-9_]+' "${crates[@]}" corpus docs scripts
 
-# 5b. verikernel-core: direct normal dependency must be solely `vstd`, zero runtime/IO/makos/serde/rng deps
-core_direct="$(cargo tree --offline --locked -p verikernel-core --edges normal --depth 1 --prefix none --format '{p}' | awk '{print $1}' | LC_ALL=C sort -u)"
-core_expected="$(printf 'verikernel-core\nvstd\n')"
-if [[ "$core_direct" != "$core_expected" ]]; then
-  echo "TCB AUDIT FAILED [core-dag-direct]: expected only verikernel-core + vstd, got:" >&2
-  echo "$core_direct" >&2
-  fail=1
-fi
-core_bad="$(cargo tree --offline --locked -p verikernel-core --edges normal --prefix none --format '{p}' | awk '{print $1}' | grep -E '^(makos-|vericache|serde|toml|rand|getrandom|cuda|cudarc|libc|verikernel-dsl|verikernel-cli)$' || true)"
-if [[ -n "$core_bad" ]]; then
-  echo "TCB AUDIT FAILED [core-dag-forbidden]: forbidden transitive dependencies in verikernel-core:" >&2
-  echo "$core_bad" >&2
-  fail=1
-fi
-
-# 5c. verikernel: pure-CPU verifier library must stay decoupled from dsl, makos, vericache, toml, cuda, and unseeded rng
-verifier_bad="$(cargo tree --offline --locked -p verikernel --edges normal --prefix none --format '{p}' | awk '{print $1}' | grep -E '^(verikernel-dsl|verikernel-cli|makos-|vericache|toml|cuda|cudarc|rand|getrandom)$' || true)"
-if [[ -n "$verifier_bad" ]]; then
-  echo "TCB AUDIT FAILED [verifier-dag-forbidden]: forbidden normal dependencies in verikernel:" >&2
-  echo "$verifier_bad" >&2
-  fail=1
-fi
-
-# 5d. verikernel-cli: sole makos-step/makos-opt adapter; must never depend on dsl, cuda/runtime/pool/serve, vericache, or unseeded rng
-if [[ -f "cli/Cargo.toml" ]]; then
-  cli_bad="$(cargo tree --offline --locked -p verikernel-cli --edges normal --prefix none --format '{p}' | awk '{print $1}' | grep -E '^(verikernel-dsl|makos-cuda|makos-runtime|makos-pool|makos-serve|vericache|cuda|cudarc|rand|getrandom)$' || true)"
-  if [[ -n "$cli_bad" ]]; then
-    echo "TCB AUDIT FAILED [cli-dag-forbidden]: forbidden normal dependencies in verikernel-cli:" >&2
-    echo "$cli_bad" >&2
-    fail=1
-  fi
-fi
-
-# 6. Run tree-sitter-verus ast-grep security scans across verikernel-core (Zero TCB, zero exclusions)
-for rule in no-assume-admit-truncate no-external-escape no-external-body no-unsafe no-unverified-code no-panicking-stubs no-allow-disallowed-lint; do
-  ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/${rule}.yml" core/src
+scan() {
+  ast-grep scan --custom-languages allow -c sgconfig.yml --no-ignore hidden --no-ignore vcs --no-ignore dot -r "$@" || fail=1
+}
+for rule in no-assume-admit-truncate no-external-escape no-external-body no-unverified-code; do
+  scan "rules/$rule.yml" "${verified[@]/%//src}"
 done
-
-# 7. Enforce zero `unsafe`, AST no-allow-disallowed-lint, and mandatory root lints across ALL 4 crates and recursive test/example/bench targets
-for dir in core verifier dsl cli; do
-  if [[ -d "${dir}/src" ]]; then
-    if [[ "$dir" != "core" ]]; then
-      ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-unsafe.yml" "${dir}/src"
-      ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-allow-disallowed-lint.yml" "${dir}/src"
-    fi
-    for root_rs in "${dir}/src/lib.rs" "${dir}/src/main.rs" "${dir}"/src/bin/*.rs; do
-      [[ -f "$root_rs" ]] || continue
-      if ! grep -q '^#!\[forbid(unsafe_code)\]' "$root_rs"; then
-        echo "TCB AUDIT FAILED [missing-forbid-unsafe]: $root_rs missing #![forbid(unsafe_code)]" >&2
-        fail=1
-      fi
-      if ! grep -q '^#!\[deny(clippy::disallowed_types, clippy::disallowed_methods)\]' "$root_rs"; then
-        echo "TCB AUDIT FAILED [missing-disallowed-deny]: $root_rs missing #![deny(clippy::disallowed_types, clippy::disallowed_methods)]" >&2
-        fail=1
-      fi
-    done
-  fi
-  for sub in tests examples benches; do
-    if [[ -d "${dir}/${sub}" ]]; then
-      ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-unsafe.yml" "${dir}/${sub}"
-      ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-allow-disallowed-lint.yml" "${dir}/${sub}"
-      while IFS= read -r tf; do
-        [[ -f "$tf" ]] || continue
-        if ! grep -q '^#!\[forbid(unsafe_code)\]' "$tf"; then
-          echo "TCB AUDIT FAILED [missing-forbid-unsafe]: $tf missing #![forbid(unsafe_code)]" >&2
-          fail=1
-        fi
-        if ! grep -q '^#!\[deny(clippy::disallowed_types, clippy::disallowed_methods)\]' "$tf"; then
-          echo "TCB AUDIT FAILED [missing-disallowed-deny]: $tf missing #![deny(clippy::disallowed_types, clippy::disallowed_methods)]" >&2
-          fail=1
-        fi
-      done < <(find "${dir}/${sub}" -type f -name '*.rs' | LC_ALL=C sort)
+scan rules/no-panicking-stubs.yml "${sources[@]}"
+scan ../veriengine/rules/no-model-or-buffer-literals.yml "${sources[@]}"
+for crate in "${crates[@]}"; do
+  for dir in tests examples benches; do
+    if [[ -d "$crate/$dir" ]]; then
+      sources+=("$crate/$dir")
     fi
   done
 done
+scan rules/no-unsafe.yml "${sources[@]}"
+scan rules/no-allow-disallowed-lint.yml "${sources[@]}"
+python3 scripts/gen_dsl_api.py check .. || fail=1
 
-# 8. Enforce strict kernel-neutral & model-neutral hygiene across all verikernel sources, corpus, docs, and scripts
-neutral_hits="$(
-  grep -rnEi \
-    --exclude-dir=target \
-    --exclude-dir=.git \
-    --exclude='audit-tcb.sh' \
-    '\b(inkling[0-9_]*|frankengine|qwen[0-9_]*|llama[0-9_]*|deepseek[0-9_]*|mistral[0-9_]*|gemma[0-9_]*)\b|\bharvest_[a-z0-9_]+' \
-    core verifier dsl cli corpus docs scripts 2>/dev/null || true
-)"
-if [[ -n "$neutral_hits" ]]; then
-  echo "TCB AUDIT FAILED [kernel-neutral]: concrete model or benchmark kernel identifiers found under verikernel/:" >&2
-  echo "$neutral_hits" >&2
-  fail=1
-fi
-
-# 9. Verify verikernel-dsl PUBLIC_API.rs byte-for-byte & structural invariants
-if ! python3 "$ROOT/scripts/gen_dsl_api.py" check "$ROOT/.."; then
-  echo "TCB AUDIT FAILED [dsl-public-api]: verikernel/dsl/PUBLIC_API.rs check failed" >&2
-  fail=1
-fi
-
-if [[ "$fail" -ne 0 ]]; then
+printf '\nHuman-Auditable TCB Summary (Rust source lines, including comments and blanks)\n'
+for dir in spec_model/src hardware_numerics/src ptx_semantics/src; do
+  lines="$(find "$dir" -type f -name '*.rs' -exec cat {} + | wc -l)"
+  printf '  Tier 0          %-28s %6d\n' "$dir" "$lines"
+done
+lines="$(find spec_io/src -type f -name '*.rs' -exec cat {} + | wc -l)"
+printf '  Tier 0.5        %-28s %6d\n' spec_io/src "$lines"
+if (( fail )); then
   exit 1
 fi
-
-echo "TCB audit OK: 4-crate DAG isolated, kernel-neutral clean, verikernel-core Zero-TCB (0 ffi.rs, 0 external_body, 0 unsafe, 0 build.rs, zero-dep pure-std dsl isolation, PUBLIC_API.rs verified)"
+echo 'TCB audit OK: nine crates, audited spec_io, verified-source rules, isolated DSL API and no dependents of verikernel-sim (including cli and synth).'

@@ -20,7 +20,7 @@ for name in ("reference.toml", "optimized.toml", "batch_invariant.toml"):
     assert "profile" in prof
 
 # Exercise splice_and_tile.py end-to-end on a multi-tile bench JSON with a baseline fallback tile.
-with tempfile.TemporaryDirectory(prefix="makos-sg-gate-") as tmp:
+with tempfile.TemporaryDirectory(prefix="veriengine-sg-gate-") as tmp:
     tmp_dir = pathlib.Path(tmp)
     bench_json = tmp_dir / "bench.json"
     cand_map = tmp_dir / "cand_map.json"
