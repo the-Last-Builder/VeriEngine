@@ -10,6 +10,7 @@ verus! {
 spec fn operands(bit: bool) -> ThreadState {
     ThreadState {
         pc: 0,
+        scalar_ordinal: 0,
         p: seq![Some(bit)],
         h: Seq::empty(),
         r: Seq::empty(),

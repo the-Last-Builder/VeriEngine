@@ -116,7 +116,7 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             (Some(a), Some(b)) => Some(write_ideal_reg(v, dst_f, Some(max(a, b)))),
             _ => None,
         },
-        _ => if spec_supported_inst(inst) {
+        _ => if spec_transport_inst(inst) {
             Some(v)
         } else {
             None
@@ -214,14 +214,14 @@ pub open spec fn ideal_outputs_match(
 pub open spec fn transport_lines(lines: Seq<FlatPtxLine>) -> bool {
     forall|i: int|
         0 <= i < lines.len() ==> match #[trigger] lines[i] {
-            FlatPtxLine::Inst { inst } => spec_supported_inst(inst),
+            FlatPtxLine::Inst { inst } => spec_transport_inst(inst),
             _ => true,
         }
 }
 
 proof fn lemma_transport_transfer(inst: KernelInst, ctx: ThreadContext, pre: ThreadState)
     requires
-        spec_supported_inst(inst),
+        spec_transport_inst(inst),
         spec_exec_inst(inst, ctx, pre) is Ok,
     ensures
         ideal_transfer(inst, pre, empty_ideal()) == Some(empty_ideal()),
