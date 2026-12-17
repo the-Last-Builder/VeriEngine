@@ -31,6 +31,7 @@
 
 pub mod address;
 pub mod coherence;
+pub mod counted_loop;
 pub mod dispatch;
 pub mod effects;
 pub mod encoding;
