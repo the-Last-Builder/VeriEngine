@@ -8,6 +8,8 @@ use crate::ir::*;
 use crate::operational::*;
 use vstd::prelude::*;
 
+mod controls;
+
 verus! {
 
 pub ghost enum MmaStep {

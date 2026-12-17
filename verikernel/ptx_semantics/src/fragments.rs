@@ -329,16 +329,16 @@ pub proof fn lemma_mma_term(
 }
 
 // Packed (1,2) and (1,1): the two halves of K contribute 20 and 8; C adds 1.
-spec fn sample_r() -> WarpBank {
+pub(crate) open spec fn sample_r() -> WarpBank {
     Seq::new(32, |_: int| seq![Some(0x40003f80u32), Some(0x3f803f80u32)])
 }
 
-spec fn sample_f() -> WarpBank {
+pub(crate) open spec fn sample_f() -> WarpBank {
     let one = Some(0x3f800000u32);
     Seq::new(32, |_: int| seq![one, one, one, one, Some(0x40000000u32)])
 }
 
-spec fn sample_inst(swap: bool, wrong_c: bool) -> KernelInst {
+pub(crate) open spec fn sample_inst(swap: bool, wrong_c: bool) -> KernelInst {
     let x = Reg32 { id: 0 };
     let y = Reg32 { id: 1 };
     let d = [RegF32 { id: 0 }, RegF32 { id: 1 }, RegF32 { id: 2 }, RegF32 { id: 3 }];
@@ -358,7 +358,7 @@ spec fn sample_inst(swap: bool, wrong_c: bool) -> KernelInst {
     }
 }
 
-spec fn sample_writes(d: u32) -> Seq<Seq<(RegF32, u32)>> {
+pub(crate) open spec fn sample_writes(d: u32) -> Seq<Seq<(RegF32, u32)>> {
     Seq::new(32, |_: int| Seq::new(4, |i: int| (RegF32 { id: i as u32 }, d)))
 }
 
@@ -396,7 +396,7 @@ proof fn lemma_sample_numerics()
     )) by (compute_only);
 }
 
-proof fn lemma_sample_warp()
+pub(crate) proof fn lemma_sample_warp()
     ensures
         ({
             let arch = TargetArch::Sm120;
