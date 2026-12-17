@@ -16,7 +16,7 @@ kb.st_global_f32(write, value);
 let (ptx, shared_bytes, hints) = kb.finish_with_hints();
 ```
 
-The two `ld.param` rows and the constant precede the first address. This yields `{"global_addr_1d":[[3,0,0,4,2,3],[6,1,0,4,5]]}`. Spelling the same PTX with separate multiply and add calls does not produce these records.
+The two `ld.param` rows and the constant precede the first address. This yields `{"global_addr_1d":[[3,0,0,4,2,3],[6,1,0,4,4,5]]}`. Spelling the same PTX with separate multiply and add calls does not produce these records.
 
 ## Reading the optional candidates
 
