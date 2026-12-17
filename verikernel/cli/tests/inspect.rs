@@ -1,6 +1,18 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
+//! Integration tests for the untrusted `inspect` API and binary.
+//!
+//! Reading path: fixtures `MATH`/`SPEC`/`LAUNCH`/`PTX` model a matrix-shaped copy accepted by
+//! inspection, while `mod copy` supplies the slice-based `COPY_SOURCE`/`COPY_MANIFEST` fixture
+//! shared with `tests/math_frontend.rs`. Positive tests call `verikernel_cli::inspect` directly
+//! and assert the exact typed launch and `KernelProgram` output. Negative groups pin three
+//! distinct boundaries: malformed launch JSON/schema, well-formed but unsupported launch or
+//! target metadata, and PTX text that deviates from the canonical straight-line subset. The last
+//! two tests run the compiled `verikernel` binary to check read-only behaviour, the fixed
+//! `INSPECT ONLY · not verified` banner, absence of verdict tokens, and rejection of removed
+//! command/flag routes. None of these tests claims verification or proves operator behaviour.
+
 mod copy;
 
 use copy::{COPY_MANIFEST, COPY_SOURCE};
@@ -10,6 +22,9 @@ use verikernel_cli::inspect;
 use verikernel_ptx_semantics::{KernelInst, KernelStmt, Reg64, RegF32};
 use verikernel_spec_model::{CoreParamKind, DimExpr, TargetArch};
 
+// `MATH` is the rank-two matrix copy form accepted by the frontend and by inspection; this is
+// intentionally broader than the rank-one F32 requirement of the separate satisfaction predicate.
+// `SPEC` declares two 1x1 F32 buffers (`x` input, `y` output) and exact-algebraic zero tolerance.
 const MATH: &str =
     "fn copy(x: &Matrix) -> Matrix { Matrix::from_fn([x.rows(), x.cols()], |i, j| x[(i, j)]) }";
 const SPEC: &str = r#"{
@@ -22,10 +37,16 @@ const SPEC: &str = r#"{
     "numerics":{"mode":"exact_algebraic","min_acc_dtype":"f32","require_finite":true,
                 "default_tolerance":{"kind":"bounded","abs_tol":0,"rel_tol":0,"scale":"exact"}}
 }"#;
+// Launch binds PTX parameter 0 `src` to manifest buffer 0 `x` and parameter 1 `dst` to buffer 1
+// `y`. Parameter order here is the `.param` header order checked against the PTX text; buffer
+// names are resolved independently against manifest declaration order.
 const LAUNCH: &str = r#"{
     "entry":"copy", "target_sm":"sm_90a", "block":[1,1,1], "grid":[1,1,1],
     "params":[{"name":"src","buffer":"x"},{"name":"dst","buffer":"y"}]
 }"#;
+// Canonical PTX 8.7 framing for the two pointer parameters: register banks `%rd<2>` and `%f<1>`,
+// two `ld.param.u64` loads, one global F32 load and store, and the single final `ret;`. Tests
+// replace `sm_90a` in both `PTX` and `LAUNCH` to run the same body for `sm_120a`.
 const PTX: &str = ".version 8.7
 .target sm_90a
 .address_size 64
@@ -41,6 +62,8 @@ const PTX: &str = ".version 8.7
 }
 ";
 
+// The matrix fixture and the shared slice fixture both run through the same assertion helper,
+// proving that inspection accepts both frontend output shapes on both targets.
 #[test]
 fn inspect_binds_both_targets_and_preserves_instructions() -> Result<(), String> {
     check_copy_inputs(MATH, SPEC)
@@ -51,6 +74,13 @@ fn inspect_singleton_f32_copy_on_both_targets() -> Result<(), String> {
     check_copy_inputs(COPY_SOURCE, COPY_MANIFEST)
 }
 
+// Assert the full typed result for `sm_90a` and `sm_120a`: manifest names, entry bytes, target
+// enum, unit block and grid (grid extents lower to `DimExpr::Const`), parameter-to-buffer IDs,
+// register counts, and the four `KernelStmt::Inst` entries with sequential zero-based `site_id`
+// values.
+// Notice there is no return statement in `program.body`: the final PTX `ret;` is implicit in
+// `KernelProgram` and supplied later by semantics/lowering. `Reg64`/`RegF32` handles are compared
+// by ID so the expected instruction sequence is independent of register bank layout beyond IDs.
 fn check_copy_inputs(math: &str, spec: &str) -> Result<(), String> {
     for (name, arch) in [
         ("sm_90a", TargetArch::Sm90a),
@@ -112,6 +142,13 @@ fn check_copy_inputs(math: &str, spec: &str) -> Result<(), String> {
     Ok(())
 }
 
+// Inspection reports what is written instead of inferring intent or repairing suspicious but
+// parseable input. Here the launch swaps the two buffer bindings (`src` -> `y` buffer ID 1,
+// `dst` -> `x` buffer ID 0), adds unused register banks (`%p<3>`, `%h<4>`, `%r<5>`, `%rd<8>`,
+// `%f<3>`), and changes the store address from `%rd1` to `%rd0`. All of it is accepted and
+// preserved: parameter 0 gets `buf_id: 1`, unused counts survive, and the store still targets
+// `Reg64 { id: 0 }`. Checking access direction, address aliasing, or buffer order would require
+// semantics/verification, which inspection deliberately does not perform.
 #[test]
 fn inspect_does_not_infer_buffer_ids_or_repair_the_program() -> Result<(), String> {
     let launch = LAUNCH
@@ -149,6 +186,9 @@ fn inspect_does_not_infer_buffer_ids_or_repair_the_program() -> Result<(), Strin
     Ok(())
 }
 
+// Each rejected case checks the error class substring. Malformed launch/schema errors are
+// distinct from header/launch mismatches and from well-formed unsupported metadata, so a
+// negative test cannot pass by failing for the wrong reason.
 fn rejected(ptx: &str, launch: &str, reason: &str) {
     let error = inspect(ptx, MATH, SPEC, launch)
         .err()
@@ -156,6 +196,13 @@ fn rejected(ptx: &str, launch: &str, reason: &str) {
     assert!(error.contains(reason), "{error}: expected {reason}");
 }
 
+// Launch parsing must reject ambiguity and repair attempts rather than choosing the last value or
+// inferring order: duplicate/unknown fields, duplicate parameter names or buffers, unknown buffer
+// names, identifier injection characters, positional parameter arrays, a missing second param, and
+// zero block extents are all `malformed launch`. Header mismatches (`entry`, target and parameter
+// name differences between launch and PTX) report `launch mismatch`; positive non-unit block or
+// an unsupported target is `unsupported launch`. Invalid math/manifest inputs also fail before
+// PTX parsing (the final two assertions only check that an error is returned).
 #[test]
 fn inspect_requires_an_unambiguous_launch_and_matching_ptx_signature() {
     for (old, new) in [
@@ -189,6 +236,15 @@ fn inspect_requires_an_unambiguous_launch_and_matching_ptx_signature() {
     assert!(inspect(PTX, MATH, r#"{"op":"copy"}"#, LAUNCH).is_err());
 }
 
+// Every textual deviation from the accepted straight-line PTX subset must fail closed: the
+// parser never skips comments/directives/guards/labels and never normalizes register spellings.
+// The mutations cover: register counts out of range or noncanonical (`%rd<1>`, u32 overflow,
+// leading zero, `%f<0>`), leading-zero register IDs (`%f00`), extra qualifiers/directives/opcodes,
+// guarded or branching instructions, unknown or offset operands, ret placement and count
+// (`ret;` earlier, duplicated, missing, sharing a line), duplicate header param/register banks,
+// trailing text after `}`, a repeated PTX module, and `ld.global.b16` as an unsupported opcode.
+// `PTX.repeat(2)` and the `.b16` case assert error substrings; the first loop only requires any
+// error because several distinct parser guards reject those spellings.
 #[test]
 fn inspect_never_discards_ambiguous_or_unsupported_ptx() {
     for (old, new) in [
@@ -225,6 +281,12 @@ fn inspect_never_discards_ambiguous_or_unsupported_ptx() {
     );
 }
 
+// End-to-end binary test: run `verikernel inspect` in a fresh directory containing only the four
+// input files, then verify success, that the directory still contains exactly those four files
+// (no cubin/attestation/other artifacts written), that stdout begins with the fixed
+// `INSPECT ONLY · not verified` banner and includes parsed data, and that stdout never contains
+// `PASS` or `FAIL` verdict tokens. Both target spellings and both matrix/slice fixtures are
+// covered; the helper removes its temporary directory on exit.
 #[test]
 fn inspect_cli_reads_files_without_a_verdict_or_artifacts() -> std::io::Result<()> {
     check_cli_output(MATH, SPEC, "sm_90a")?;
@@ -265,6 +327,10 @@ fn check_cli_output(math: &str, spec: &str, arch: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+// Pin that the public binary has no removed verification, compilation, proof-output, cubin or
+// attestation route: subcommand-like words are rejected as unrecognized subcommands, and flags
+// passed after `inspect` are rejected as unexpected arguments. Clap usage errors exit with code
+// 2, the same status the binary uses for input errors, and the error names the offending token.
 #[test]
 fn inspect_cli_rejects_removed_commands_and_flags() -> std::io::Result<()> {
     for arg in [
