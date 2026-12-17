@@ -10,6 +10,7 @@
 #[cfg(verus_only)]
 pub mod effects;
 pub mod encoding;
+pub mod fragments;
 pub mod ir;
 pub mod machine;
 pub mod operational;
