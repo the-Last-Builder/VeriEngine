@@ -17,6 +17,77 @@ mod tests {
     use crate::sim::{SimConfig, SimErrorKind, simulate_grid};
 
     #[test]
+    fn parse_ptx_rejects_unsupported_statements_without_skipping_instructions() {
+        for (body, message) in [
+            (".loc 1 1 0 xor.b32 %r, %r, 1;", ".loc"),
+            (".loc 1 1 0\nxor.b32 %r, %r, 1;", ".loc"),
+            ("mov.f32 %f, -1.0;", "-1.0"),
+            ("mov.f32 %f, 1.0;", "1.0"),
+            ("mov.u32 %r, 09;", "09"),
+            (";", "instruction mnemonic"),
+            (",", "instruction mnemonic"),
+        ] {
+            let src = format!(
+                ".version 8.7\n.target sm_120a\n.address_size 64\n.entry run() {{ {body} ret; }}"
+            );
+            let errors = parse_ptx(&src).expect_err(body);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.line == 4 && e.message.contains(message)),
+                "{body}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_ptx_decodes_integer_radices_and_rejects_unmodeled_headers() {
+        let src = ".version 8.7\n.target sm_120a\n.address_size 0100\n.entry run() .reqntid 0600,0b1,0x1 { ret; }";
+        let module = parse_ptx(src).expect("octal, binary and hexadecimal");
+        assert_eq!(module.address_size, Some(64));
+        assert_eq!(module.entries[0].reqntid, Some([384, 1, 1]));
+        for bad in [
+            src.replace("0100", "064"),
+            src.replace("8.7", "8.6"),
+            src.replace("sm_120a", "sm_120a, unknown"),
+            src.replace("sm_120a", "sm_100a"),
+            src.replace(".entry", ".file 1 \"x\" .entry"),
+            src.replace("run()", "run(.param .u64 .ptr .global buf)"),
+            src.replace("{ ret; }", ".maxclusterrank 2 .maxclusterrank 4 { ret; }"),
+            src.replace("8.7", "9.0").replace(
+                "{ ret; }",
+                ".reqnctapercluster 1,1,1 .blocksareclusters { ret; }",
+            ),
+            src.replace(".entry", ".global .f32 x = 0fzzzzzzzz; .entry"),
+        ] {
+            assert!(parse_ptx(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_ptx_runs_generated_hopper_and_blackwell_stores() {
+        use verikernel_dsl::KernelBuilder;
+
+        for mut kb in [
+            KernelBuilder::new_sm90a("store"),
+            KernelBuilder::new("store"),
+        ] {
+            let out = kb.param_ptr("out");
+            let value = kb.const_f32(-1.0);
+            kb.st_global_f32(out, value);
+            let (ptx, _) = kb.finish();
+            let module = parse_ptx(&ptx).expect("generated PTX");
+            let mut cfg = SimConfig {
+                block: [1, 1, 1],
+                ..Default::default()
+            };
+            cfg.buffers.insert("out".into(), vec![0; 4]);
+            let output = simulate_grid(&module, "store", &cfg).expect("generated store");
+            assert_eq!(output.buffers["out"], (-1.0f32).to_le_bytes());
+        }
+    }
+
+    #[test]
     fn parse_ptx_and_execute_scoped_call() {
         let ptx = r#"
 .version 8.7

@@ -134,7 +134,6 @@ pub struct PtxParam {
     pub name: String,
     pub align: Option<u32>,
     pub array_len: Option<u32>,
-    pub is_ptr: bool,
 }
 
 /// `.reg` declaration inside an entry or nested lexical scope.
@@ -299,7 +298,6 @@ pub struct PtxScopeBlock {
     pub regs: Vec<PtxRegDecl>,
     pub shared: Vec<PtxSmemDecl>,
     pub local_params: Vec<PtxParam>,
-    pub local_syms: Vec<String>,
     pub stmts: Vec<PtxStmt>,
 }
 
@@ -307,7 +305,6 @@ pub struct PtxScopeBlock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PtxStmt {
     Label { line: u32, name: String },
-    Pragma { line: u32, text: String },
     Scope(PtxScopeBlock),
     Inst(PtxInst),
 }
@@ -332,14 +329,9 @@ pub struct PtxEntry {
     pub reqntid: Option<[u32; 3]>,
     pub minnctapersm: Option<u32>,
     pub maxnreg: Option<u32>,
-    pub explicit_cluster: bool,
-    pub reqnctapercluster: Option<[u32; 3]>,
-    pub maxclusterrank: Option<u32>,
-    pub blocks_are_clusters: bool,
     pub regs: Vec<PtxRegDecl>,
     pub shared: Vec<PtxSmemDecl>,
     pub local_params: Vec<PtxParam>,
-    pub local_syms: Vec<String>,
     pub stmts: Vec<PtxStmt>,
 }
 

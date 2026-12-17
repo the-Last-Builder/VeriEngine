@@ -462,7 +462,7 @@ fn simulate_grid_core(
                 }
             }
             PtxStmt::Inst(inst) => insts.push(inst),
-            PtxStmt::Pragma { .. } | PtxStmt::Scope(_) => {}
+            PtxStmt::Scope(_) => {}
         }
     }
 
