@@ -222,7 +222,7 @@ proof fn lemma_rat_compare(a: SpecRat, b: SpecRat)
 {
     reveal(rat_le);
     reveal(rat_lt);
-    assert((a.num * b.den <= b.num * a.den) == (a.num as real / a.den as real <= b.num as real
+    assert((a.num * b.den <= b.num * a.den) == (a.num as real / (a.den as real) <= b.num as real
         / b.den as real) && (a.num * b.den < b.num * a.den) == (a.num as real / (a.den as real)
         < b.num as real / b.den as real)) by (nonlinear_arith)
         requires
