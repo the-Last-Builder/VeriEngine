@@ -11,6 +11,8 @@ use verikernel_spec_model::opspec::{Mode, OpSpec, Storage};
 use verikernel_spec_model::CoreParamDecl;
 use vstd::prelude::*;
 
+mod controls;
+
 verus! {
 
 /// F32 register IDs and aligned byte addresses, not pointer-register IDs or buffer IDs.
