@@ -2,8 +2,13 @@
 //! never to order accesses or select a winning store.
 use crate::effects::*;
 use crate::operational::*;
+use verikernel_spec_model::opspec::semantics::*;
+use verikernel_spec_model::opspec::tensor::*;
+use verikernel_spec_model::opspec::OpSpec;
 use vstd::prelude::*;
 use vstd::seq_lib::*;
+
+mod controls;
 
 verus! {
 
@@ -180,6 +185,138 @@ pub proof fn lemma_single_thread(events: Seq<MemoryEvent>)
         conflict_free(seq![events]),
 {
     seq![events].lemma_flatten_singleton();
+}
+
+pub proof fn lemma_grid_byte(traces: Seq<Seq<MemoryEvent>>, a: int)
+    ensures
+        (exists|t: int| thread_writes_byte(traces, t, a)) <==> (exists|k: int|
+            0 <= k < grid_events(traces).len() && writes_byte(
+                #[trigger] grid_events(traces)[k],
+                a,
+            )),
+{
+    let events = grid_events(traces);
+    if exists|t: int| thread_writes_byte(traces, t, a) {
+        let t = choose|t: int| thread_writes_byte(traces, t, a);
+        let i = choose|i: int| occurrence(traces, t, i) && writes_byte(#[trigger] traces[t][i], a);
+        lemma_grid_index(traces, t, i);
+    } else if exists|k: int| 0 <= k < events.len() && writes_byte(#[trigger] events[k], a) {
+        let k = choose|k: int| 0 <= k < events.len() && writes_byte(#[trigger] events[k], a);
+        lemma_grid_origin(traces, k);
+        let (t, i) = grid_origin(traces, k);
+        assert(thread_writes_byte(traces, t, a));
+    }
+}
+
+/// All threads use the same buffer addresses. Only permissions distribute over threads.
+pub proof fn lemma_grid_accesses_allowed(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    traces: Seq<Seq<MemoryEvent>>,
+)
+    ensures
+        f32_accesses_allowed(s, inp, ctx, grid_events(traces)) <==> forall|t: int|
+            0 <= t < traces.len() ==> f32_accesses_allowed(s, inp, ctx, #[trigger] traces[t]),
+{
+    let events = grid_events(traces);
+    if f32_accesses_allowed(s, inp, ctx, events) {
+        assert forall|t: int| 0 <= t < traces.len() implies f32_accesses_allowed(
+            s,
+            inp,
+            ctx,
+            #[trigger] traces[t],
+        ) by {
+            let local = traces[t];
+            assert forall|i: int| 0 <= i < local.len() implies {
+                let k = grid_index(traces, t, i);
+                0 <= k < events.len() && events[k] == #[trigger] local[i]
+            } by {
+                lemma_grid_index(traces, t, i);
+            }
+        }
+    } else if forall|t: int|
+        0 <= t < traces.len() ==> f32_accesses_allowed(s, inp, ctx, #[trigger] traces[t]) {
+        assert forall|k: int| 0 <= k < events.len() implies {
+            let (t, i) = grid_origin(traces, k);
+            occurrence(traces, t, i) && traces[t][i] == #[trigger] events[k]
+        } by {
+            lemma_grid_origin(traces, k);
+        }
+    }
+}
+
+/// Coverage rules out a repeated store even in a single, conflict-free thread.
+pub proof fn lemma_grid_store_unique(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    traces: Seq<Seq<MemoryEvent>>,
+    t: int,
+    i: int,
+    u: int,
+    j: int,
+)
+    requires
+        f32_store_coverage(s, inp, ctx, grid_events(traces)),
+        occurrence(traces, t, i),
+        occurrence(traces, u, j),
+        traces[t][i].is_write,
+        traces[u][j].is_write,
+        traces[t][i].addr == traces[u][j].addr,
+    ensures
+        t == u && i == j,
+{
+    lemma_grid_index(traces, t, i);
+    lemma_grid_index(traces, u, j);
+    assert(grid_index(traces, t, i) == grid_index(traces, u, j));
+}
+
+/// The global count for a required cell comes from one concrete local store.
+pub proof fn lemma_grid_covered_store(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    traces: Seq<Seq<MemoryEvent>>,
+    b: u32,
+    p: Shape,
+)
+    requires
+        f32_accesses_allowed(s, inp, ctx, grid_events(traces)),
+        f32_store_coverage(s, inp, ctx, grid_events(traces)),
+        f32_cell(s, inp, b, p),
+        !protected_location(s, b as int, p),
+    ensures
+        exists|t: int, i: int|
+            {
+                &&& 0 <= t < traces.len()
+                &&& #[trigger] f32_store_at(traces[t], i, f32_address(ctx, b, p))
+                &&& f32_write_indices(s, inp, ctx, grid_events(traces), b, p)
+                    == set![grid_index(traces, t, i)]
+                &&& forall|u: int, j: int|
+                    0 <= u < traces.len() && #[trigger] f32_store_at(
+                        traces[u],
+                        j,
+                        f32_address(ctx, b, p),
+                    ) ==> u == t && j == i
+            },
+{
+    let events = grid_events(traces);
+    let addr = f32_address(ctx, b, p);
+    let k = choose|k: int|
+        0 <= k < events.len() && #[trigger] events[k].is_write && events[k].addr == addr;
+    let (c, q) = choose|c: u32, q: Shape| f32_permitted_at(s, inp, ctx, events[k], c, q);
+    assert(events[k].width == 4);
+    lemma_grid_origin(traces, k);
+    let (t, i) = grid_origin(traces, k);
+    assert(f32_store_at(traces[t], i, addr));
+    lemma_f32_write_index(s, inp, ctx, events, b, p);
+    assert(f32_write_indices(s, inp, ctx, events, b, p) =~= set![k]);
+    assert forall|u: int, j: int|
+        0 <= u < traces.len() && #[trigger] f32_store_at(traces[u], j, addr) implies u == t && j
+        == i by {
+        lemma_grid_store_unique(s, inp, ctx, traces, t, i, u, j);
+    }
 }
 
 } // verus!
