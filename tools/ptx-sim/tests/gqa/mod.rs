@@ -53,11 +53,18 @@ fn declarations(hopper: bool, slots: u32) -> (KernelBuilder, Storage) {
     let maps = ["tmap_q", "tmap_k", "tmap_v", "tmap_o"].map(|name| kb.param_tensor_map(name));
     let seq_len = kb.param_u32("seq_len");
     let output = (0..if hopper { 4 } else { 0 })
-        .map(|i| kb.declare_shared(format!("s_o{i}"), SmemAlign::B128, "b8", 1, TILE))
+        .map(|i| {
+            kb.declare_shared(format!("s_o{i}"), SmemAlign::B128, "b8", TILE)
+                .expect("attention output tile")
+        })
         .collect();
-    let ready = Mbarrier::declare(&mut kb, "q_mb");
-    let full = kb.declare_shared("full_mb", SmemAlign::B16, "b64", 8, slots);
-    let empty = kb.declare_shared("empty_mb", SmemAlign::B16, "b64", 8, slots);
+    let ready = Mbarrier::declare(&mut kb, "q_mb").expect("query barrier");
+    let full = kb
+        .declare_shared("full_mb", SmemAlign::B16, "b64", slots)
+        .expect("full slot barriers");
+    let empty = kb
+        .declare_shared("empty_mb", SmemAlign::B16, "b64", slots)
+        .expect("empty slot barriers");
     (
         kb,
         Storage {

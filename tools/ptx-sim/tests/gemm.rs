@@ -331,10 +331,17 @@ fn gemm(schedule: Schedule, subtiles: [u32; 4], control: Control) -> Gemm {
     let map_c = kb.param_tensor_map("tmap_c");
     let k_dim = kb.param_u32("k_dim");
     let outputs = hopper.then(|| {
-        ["s_c0", "s_c2"].map(|name| kb.declare_shared(name, SmemAlign::B128, "b8", 1, 8192))
+        ["s_c0", "s_c2"].map(|name| {
+            kb.declare_shared(name, SmemAlign::B128, "b8", 8192)
+                .expect("GEMM output tile")
+        })
     });
-    let full = kb.declare_shared("full_mb", SmemAlign::B16, "b64", 8, slots);
-    let empty = kb.declare_shared("empty_mb", SmemAlign::B16, "b64", 8, slots);
+    let full = kb
+        .declare_shared("full_mb", SmemAlign::B16, "b64", slots)
+        .expect("full slot barriers");
+    let empty = kb
+        .declare_shared("empty_mb", SmemAlign::B16, "b64", slots)
+        .expect("empty slot barriers");
     let tid = kb.tid_x();
     let lane = kb.laneid();
     let warp = kb.shr_u32_imm(tid, 5);
