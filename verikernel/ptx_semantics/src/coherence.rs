@@ -8,6 +8,8 @@ use crate::operational::*;
 use crate::visibility::*;
 use vstd::prelude::*;
 
+pub mod observation;
+
 verus! {
 
 pub open spec fn spec_coherent_schedule(
