@@ -1,16 +1,78 @@
 id: verified-attributes
 language: verus
 severity: error
-message: "Unreviewed verifier, cfg or code-generating attribute. Only structural data derives are audited."
+message: "Unreviewed verifier, cfg or code-generating attribute. Conditional code must not change executable behavior."
+utils:
+  unit-tests:
+    kind: declaration_with_attrs
+    inside: {kind: source_file}
+    all:
+      - has: {kind: attribute_item, regex: '^#\[cfg\(test\)\]$'}
+      - has:
+          kind: mod_item
+          regex: '^mod tests\s*\{'
+          has: {kind: declaration_list}
+  # audit-tcb.sh also pins the exact declarations and their source files.
+  verus-only:
+    kind: declaration_with_attrs
+    any:
+      - inside: {kind: source_file}
+        has:
+          any:
+            - kind: mod_item
+              regex: '^(mod (effects_tests|opspec_proof_tests)|pub mod (effects|satisfaction));$'
+            - kind: use_declaration
+              regex: '^(pub )?use (crate|verikernel_(hardware_numerics|ptx_semantics|spec_model)|vstd|idx|magnitude|math|poly|dyadic|envelope|mma_dot|rat)::'
+              not:
+                has:
+                  stopBy: end
+                  any:
+                    - kind: use_as_clause
+                    - kind: use_wildcard
+      - inside:
+          kind: verus_block
+          inside: {kind: source_file}
+        has:
+          kind: enum_item
+          has: {field: name, regex: '^LoopKind$'}
 rule:
   kind: attribute
   not:
     any:
       - regex: '^derive\s*\(\s*(?:(?:Clone|Copy|Debug|Eq|PartialEq)\s*,\s*)*(?:Clone|Copy|Debug|Eq|PartialEq)\s*,?\s*\)$'
-      - regex: '^cfg\s*\(\s*(verus_only|test)\s*\)$'
+      - regex: '^cfg\(verus_only\)$'
+        inside:
+          kind: attribute_item
+          inside: {matches: verus-only}
+      - regex: '^cfg\(test\)$'
+        inside:
+          kind: attribute_item
+          inside: {matches: unit-tests}
+      - regex: '^test$'
+        inside:
+          kind: attribute_item
+          inside:
+            kind: declaration_with_attrs
+            has: {kind: function_item}
+            inside: {matches: unit-tests, stopBy: end}
       - regex: '^cfg_attr\s*\(\s*not\s*\(\s*verus_only\s*\)\s*,\s*allow\s*\([\w\s,:]+\)\s*,?\s*\)$'
+        inside:
+          kind: inner_attribute_item
+          inside:
+            kind: declaration_with_attrs
+            inside: {kind: source_file}
+      - regex: '^cfg_attr\(not\(verus_only\), allow\(dead_code\)\)$'
+        inside:
+          kind: attribute_item
+          inside:
+            kind: declaration_with_attrs
+            has:
+              any:
+                - kind: broadcast_group
+                - kind: struct_item
+                  has: {kind: data_mode, regex: '^ghost$'}
       - regex: '^(allow|deny|forbid)\s*\([\w\s,:]+\)$'
-      - regex: '^(test|trigger|verifier::opaque|verifier::loop_isolation\(false\))$'
+      - regex: '^(trigger|verifier::opaque|verifier::loop_isolation\(false\))$'
       - regex: '^verifier::nonlinear$'
         inside:
           kind: attribute_item

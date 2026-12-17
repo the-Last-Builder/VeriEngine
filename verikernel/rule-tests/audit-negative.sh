@@ -99,4 +99,27 @@ reject 'spec-purity'
 rm spec_model/src/.hidden.rs
 echo 'verus! { pub fn exposed(x: u32) requires x > 0, {} }' >certified/src/.hidden.rs
 reject 'no-unverified-code'
+
+# Exercise both the AST context checks and the file-scoped ghost inventory.
+cat >certified/src/.hidden.rs <<'RS'
+use vstd::prelude::*;
+verus! {
+    pub fn checked(x: bool) -> (r: bool) ensures r == x, {
+        let result = !x;
+        #[cfg(verus_only)] let result = x;
+        result
+    }
+}
+RS
+reject 'verified-attributes'
+echo 'use b::*; #[cfg(verus_only)] use a::result;' >certified/src/.hidden.rs
+reject 'verified-attributes'
+echo 'use b::*; #[cfg(verus_only)] use crate::a::alternate;' >certified/src/.hidden.rs
+reject 'unreviewed verus_only declarations'
+# Moving an otherwise approved import must also fail, even with identical text.
+mv certified/src/attention.rs certified/src/.hidden.rs
+reject 'unreviewed verus_only declarations'
+mv certified/src/.hidden.rs certified/src/attention.rs
+sed -i 's/{eval_linear_expr, eval_linear_terms}/{eval_linear_expr, eval_linear_terms, check_shfl_collective}/' certified/src/linear.rs
+reject 'unreviewed verus_only declarations'
 echo 'TCB negative controls OK'

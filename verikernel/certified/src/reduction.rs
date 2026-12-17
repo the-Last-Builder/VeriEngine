@@ -2,9 +2,8 @@
 #[cfg(verus_only)]
 use crate::ir_aux::LoopKind;
 #[cfg(verus_only)]
-use crate::lifting::*;
+use crate::lifting::{lemma_loop_bound_terminates, loop_cond_holds, loop_iv_at};
 use crate::numerics::*;
-#[cfg(verus_only)]
 use verikernel_spec_model::CmpOp;
 #[cfg(verus_only)]
 use vstd::arithmetic::mul::{

@@ -23,6 +23,16 @@ rule:
     - kind: macro_definition
     - kind: use_as_clause
       has: {field: alias, regex: '^(verus|matches|seq|vec|map|set)$'}
+    # A renamed cfg! could otherwise hide in an allowed macro's token tree.
+    - kind: identifier
+      regex: '^(r#)?cfg$'
+      inside: {kind: use_declaration, stopBy: end}
+    # Private verification suites contain executable test builders. They must
+    # not be referenced as a conditional implementation by production code.
+    - kind: identifier
+      regex: '^(r#)?(effects_tests|opspec_proof_tests)$'
+      not:
+        inside: {kind: mod_item, field: name}
     - any:
         - kind: function_item
         - kind: impl_item
@@ -36,9 +46,10 @@ rule:
           - inside: {kind: verus_block, stopBy: end}
           - inside:
               kind: declaration_with_attrs
-              has:
-                kind: attribute_item
-                regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
+              inside: {kind: source_file}
+              all:
+                - has: {kind: attribute_item, regex: '^#\[cfg\(test\)\]$'}
+                - has: {kind: mod_item, regex: '^mod tests\s*\{'}
               stopBy: end
     # Verus must be a parsed verus_block, not an opaque token tree. Permit
     # only value/proof macros inside functions, never item generators.
@@ -51,7 +62,7 @@ rule:
               regex: '^(matches|seq|map|set|vec|vstd::assert_sets_equal|assert|assert_eq|assert_ne|panic|format)$'
     - kind: token_tree
       inside: {kind: macro_invocation, stopBy: end}
-      regex: '\b(fn|impl|mod|trait|static|unsafe|include|include_str|include_bytes|cfg|cfg_attr|assume|admit|verifier|verus|macro_rules)\b'
+      regex: '\b(fn|impl|mod|trait|static|unsafe|include|include_str|include_bytes|cfg|cfg_attr|effects_tests|opspec_proof_tests|assume|admit|verifier|verus|macro_rules)\b'
     # The pinned grammar splits real literal suffixes and broadcast braces.
     # Reject all other unparsed verified syntax rather than skip coverage.
     - kind: ERROR

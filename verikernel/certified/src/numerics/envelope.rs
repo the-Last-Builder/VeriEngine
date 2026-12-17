@@ -5,7 +5,6 @@ use super::rat::*;
 pub use verikernel_spec_model::number::CoreErrorEnvelope;
 #[cfg(verus_only)]
 pub use verikernel_spec_model::number::{env_sound, env_wf};
-#[cfg(verus_only)]
 use verikernel_spec_model::opspec::ToleranceScale;
 use vstd::prelude::*;
 

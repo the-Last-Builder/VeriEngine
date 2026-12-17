@@ -231,13 +231,34 @@ reject_matches -g '*.rs' -e '--(lifted|ir|proof)\b' cli/src
 reject_matches -g '*.rs' -g Cargo.toml '\bverikernel[-_]sim\b|(verikernel|\.\.)/sim\b|\bptx-sim\b' "${verified[@]}" cli ../tools/ptx-dsl
 reject_matches -g '*.rs' '\bverikernel[-_](certified|cli)\b' ../tools/ptx-sim ../tools/ptx-dsl
 
+scan_args=(--custom-languages allow -c sgconfig.yml --no-ignore hidden --no-ignore vcs --no-ignore dot --no-ignore global --no-ignore exclude)
 scan() {
-  ast-grep scan --custom-languages allow -c sgconfig.yml --error --no-ignore hidden --no-ignore vcs --no-ignore dot --no-ignore global --no-ignore exclude -r "$@"
+  ast-grep scan "${scan_args[@]}" --error -r "$@"
 }
 scan rules/spec-purity.yml "${specs[@]/%//src}"
 for rule in no-assume-admit-truncate no-external-escape no-external-body no-unverified-code verified-attributes; do
   scan "rules/$rule.yml" "${verified[@]/%//src}"
 done
+
+# Even a file-level import can shadow a runtime binding from a glob. Pin each
+# reviewed declaration, including every grouped name, to its source file.
+# Keep duplicates: moving, adding or dropping a binding requires review.
+verus_only='
+id: verus-only
+language: verus
+severity: info
+rule:
+  kind: declaration_with_attrs
+  has:
+    kind: attribute_item
+    has: {kind: attribute, regex: "^cfg\\(verus_only\\)$"}
+'
+if ! ast-grep scan "${scan_args[@]}" --inline-rules "$verus_only" --json=compact "${verified[@]/%//src}" |
+  jq -r '.[] | [.file, .text] | @tsv' | LC_ALL=C sort | diff -u rules/verus-only.tsv -; then
+  echo 'TCB AUDIT FAILED: unreviewed verus_only declarations' >&2
+  exit 1
+fi
+
 scan rules/no-panicking-stubs.yml "${crates[@]/%//src}"
 scan ../veriengine/rules/no-model-or-buffer-literals.yml "${crates[@]/%//src}"
 scan rules/no-code-injection.yml "${sources[@]}"

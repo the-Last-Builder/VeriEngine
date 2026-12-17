@@ -1,7 +1,6 @@
 //! Verified sub-warp shuffles, MMA fragment mappings, online softmax and loop bounds.
 #[cfg(verus_only)]
 pub use crate::ir_aux::LoopKind;
-#[cfg(verus_only)]
 use crate::ir_aux::{LinearExpr, LinearTerm};
 use verikernel_spec_model::CmpOp;
 #[cfg(verus_only)]

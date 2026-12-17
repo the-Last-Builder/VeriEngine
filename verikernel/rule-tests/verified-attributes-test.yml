@@ -3,10 +3,54 @@ valid:
   - |
     #![forbid(unsafe_code)]
     #![cfg_attr(not(verus_only), allow(dead_code, unused_imports,))]
-    #[cfg(verus_only)] mod lemmas;
+    #[cfg(verus_only)] mod opspec_proof_tests;
     verus! { #[derive(Debug,Copy, Clone, Eq, PartialEq)] pub struct Data; }
   - 'verus! { #[verifier::nonlinear] pub proof fn lemma() {} }'
+  - '#[cfg(test)] mod tests { #[test] fn check() {} }'
+  - '#[cfg(verus_only)] pub mod effects;'
+  - '#[cfg(verus_only)] use crate::lifting::{eval_linear_expr, eval_linear_terms};'
+  - '#[cfg(verus_only)] pub use verikernel_spec_model::number::rat_div;'
+  - 'verus! { #[cfg(verus_only)] pub enum LoopKind { While, DoWhile } }'
+  - 'verus! { #[cfg_attr(not(verus_only), allow(dead_code))] pub ghost struct SpecRat { pub num: int } }'
 invalid:
+  - |
+    use vstd::prelude::*;
+    verus! {
+      pub fn checked(x: bool) -> (r: bool) ensures r == x, {
+        let result = !x;
+        #[cfg(verus_only)] let result = x;
+        result
+      }
+    }
+  - |
+    use vstd::prelude::*;
+    mod a { use vstd::prelude::*; verus! { pub fn result(x: bool) -> (r: bool) ensures r == x, { x } } }
+    mod b { use vstd::prelude::*; verus! { pub fn result(x: bool) -> (r: bool) ensures r == !x, { !x } } }
+    use b::*;
+    #[cfg(verus_only)] use a::result;
+    verus! { pub fn checked(x: bool) -> (r: bool) ensures r == x, { result(x) } }
+  - 'verus! { fn f() { #[cfg(verus_only)] use crate::lifting::eval_linear_expr; } }'
+  - 'mod inner { #[cfg(verus_only)] use crate::lifting::eval_linear_expr; }'
+  - '#[cfg(verus_only)] use crate::lifting::{eval_linear_expr, other as shadow};'
+  - '#[cfg(verus_only)] use crate::lifting::{eval_linear_expr, nested::*};'
+  - '#[cfg(verus_only)] use crate::lifting::*;'
+  - '#[cfg(verus_only)] use crate::lifting::check_shfl_collective as check;'
+  - '#[cfg(verus_only)] mod lemmas;'
+  - '#[cfg(verus_only)] pub mod effects_tests;'
+  - '#[cfg(verus_only)] mod effects_tests { verus! { pub fn run() {} } }'
+  - '#![cfg(verus_only)]'
+  - 'verus! { #[cfg(verus_only)] pub fn run() {} }'
+  - 'verus! { #[cfg(verus_only)] const FLAG: bool = true; }'
+  - 'verus! { struct S { #[cfg(verus_only)] x: bool } }'
+  - 'verus! { fn f() { #[cfg(verus_only)] return; } }'
+  - 'verus! { fn f(x: bool) -> bool { match x { #[cfg(verus_only)] true => true, _ => false } } }'
+  - 'verus! { fn f() { #[cfg(test)] let hidden = 0; } }'
+  - 'verus! { #[test] fn alternate() {} }'
+  - '#[cfg(test)] use crate::lifting::eval_linear_expr;'
+  - '#[cfg(test)] pub mod tests {}'
+  - '#[cfg(test)] mod tests;'
+  - '#[cfg(test)] fn unchecked() {}'
+  - '#[cfg_attr(not(verus_only), allow(dead_code))] fn alternate() {}'
   - 'verus! { #[verifier::nonlinear] pub fn run() {} }'
   - 'verus! { #[verifier::nonlinear] pub open spec fn one() -> int { 1 } }'
   - 'verus! { #[verifier::nonlinear(extra)] proof fn lemma() {} }'
