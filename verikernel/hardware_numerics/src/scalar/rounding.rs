@@ -835,4 +835,95 @@ proof fn fma_boundaries(arch: TargetArch)
     lemma_rn_cell_unique(last, 0x7f7fffff, fma_exact(0x7f7fffff, one, 0x72800000), false);
 }
 
+/// The target's rational range includes both endpoints of the finite F32 grid.
+proof fn lemma_f32_profile_range(arch: TargetArch, b: int)
+    requires
+        Storage::F32.finite(b),
+    ensures
+        spec_hw_f32_finite(spec_hw_profile(arch), binary_value(Storage::F32, b)),
+{
+    let limit = spec_hw_profile(arch).f32_max_finite;
+    match arch {
+        TargetArch::Sm90 | TargetArch::Sm90a => {},
+        TargetArch::Sm120 | TargetArch::Sm120a => {},
+    }
+    lemma_dy_to_rat_def(limit);
+    assert(rat_real(dy_to_rat(limit)) == two(128) - two(104)) by {
+        reveal(dy_int_to_rat);
+        reveal(vstd::arithmetic::power::pow);
+        assert(rat_real(dy_int_to_rat(16777215, 104)) == two(128) - two(104)) by (compute);
+    }
+    let x = binary_value(Storage::F32, b);
+    lemma_f32_range(b);
+    lemma_binary_value(Storage::F32, b);
+    lemma_rat_abs(x);
+    lemma_rat_compare(rat_abs(x), dy_to_rat(limit));
+}
+
+/// No rounding or castability premise is needed for `max.f32`. The real
+/// maximum alone does not distinguish the two encodings of zero.
+pub proof fn lemma_max_singleton(arch: TargetArch, a: int, b: int) -> (y: int)
+    requires
+        Storage::F32.finite(a),
+        Storage::F32.finite(b),
+    ensures
+        max_f32(arch, a, b) == ScalarResult::Finite(set![y]),
+        max_f32(arch, a, b).allows(y),
+        forall|other: int| #[trigger] max_f32(arch, a, b).allows(other) ==> other == y,
+        Storage::F32.finite(y),
+        spec_hw_f32_finite(spec_hw_profile(arch), binary_value(Storage::F32, y)),
+        y == a || y == b,
+        Storage::F32.decode(y) == max(Storage::F32.decode(a), Storage::F32.decode(b)),
+        a == 0x80000000 && b == 0 ==> y == 0,
+        a == 0 && b == 0x80000000 ==> y == 0,
+        a == 0x80000000 && b == 0x80000000 ==> y == 0x80000000,
+{
+    let t = Storage::F32;
+    lemma_binary_value(t, a);
+    lemma_binary_value(t, b);
+    lemma_rat_compare(binary_value(t, a), binary_value(t, b));
+    lemma_layout(a);
+    lemma_zero(false);
+    lemma_zero(true);
+    let y = if t.decode(a) < t.decode(b) || (a == t.sign_bit() && b == 0) {
+        b
+    } else {
+        a
+    };
+    lemma_f32_profile_range(arch, y);
+    y
+}
+
+pub proof fn lemma_max_nonfinite(arch: TargetArch, a: int, b: int)
+    requires
+        !Storage::F32.finite(a) || !Storage::F32.finite(b),
+    ensures
+        max_f32(arch, a, b) == ScalarResult::Unsupported,
+{
+}
+
+proof fn max_boundaries(arch: TargetArch)
+    ensures
+        max_f32(arch, 0xff7fffff, 0x7f7fffff).allows(0x7f7fffff),
+        !max_f32(arch, 0xff7fffff, 0x7f7fffff).allows(0xff7fffff),
+        max_f32(arch, 0x80000001, 0x80000000).allows(0x80000000),
+        !max_f32(arch, 0x80000001, 0x80000000).allows(0),
+        max_f32(arch, 0x7f800000, 0) is Unsupported,
+        max_f32(arch, 0, 0x7fc00000) is Unsupported,
+{
+    reveal(vstd::arithmetic::power::pow);
+    assert({
+        let t = Storage::F32;
+        &&& t.finite(0xff7fffff) && t.finite(0x7f7fffff)
+        &&& t.decode(0xff7fffff) < t.decode(0x7f7fffff)
+        &&& t.finite(0x80000001) && t.finite(0x80000000)
+        &&& t.decode(0x80000001) < t.decode(0x80000000)
+        &&& !t.finite(0x7f800000) && !t.finite(0x7fc00000)
+    }) by (compute);
+    lemma_max_singleton(arch, 0xff7fffff, 0x7f7fffff);
+    lemma_max_singleton(arch, 0x80000001, 0x80000000);
+    lemma_max_nonfinite(arch, 0x7f800000, 0);
+    lemma_max_nonfinite(arch, 0, 0x7fc00000);
+}
+
 } // verus!
