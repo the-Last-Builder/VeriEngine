@@ -1,10 +1,7 @@
 //! Zero-dependency pure-`std` authoring eDSL for canonical NVIDIA Hopper (`sm_90`/`sm_90a`)
 //! and Blackwell (`sm_120a`) PTX kernels.
 //!
-//! Mechanically enforced by `verikernel/scripts/audit-tcb.sh` (`cargo tree` + manifest audit)
-//! to carry **zero** dependencies — sharing neither verification code nor JSON schemas with
-//! any verifier, simulator, CLI, or runtime crate. Emitted `.ptx` and `.vkir.json` files are
-//! untrusted artifacts for independent verification.
+//! The builder emits PTX only. Its output is untrusted and requires independent verification.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
@@ -22,7 +19,6 @@
 )]
 
 mod builder;
-mod ir_export;
 mod primitives;
 
 pub use builder::{

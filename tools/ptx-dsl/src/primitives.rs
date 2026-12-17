@@ -3,7 +3,6 @@
 use crate::builder::{
     KernelBuilder, Pred, Reg32, Reg64, RegF32, SmemAlign, SmemRegion, TensorMapHandle,
 };
-use crate::ir_export::{DslInst, MbarTarget, U32Operand};
 
 /// Bank-conflict-free shared-memory XOR swizzle geometries and GMMA descriptor layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +97,7 @@ impl SwizzledTile {
 
     /// Issues a 16-byte cache-global async copy from `src_global` to swizzled shared address `dst_swiz_addr`.
     pub fn cp_async_16b(&self, kb: &mut KernelBuilder, dst_swiz_addr: Reg32, src_global: Reg64) {
-        kb.emit_raw(format!(
+        kb.emit_ptx(format!(
             "cp.async.cg.shared.global [{dst_swiz_addr}], [{src_global}], 16;"
         ));
     }
@@ -139,15 +138,6 @@ impl Mbarrier {
         }
     }
 
-    fn target(&self, kb: &mut KernelBuilder) -> MbarTarget {
-        match &self.backing {
-            MbarrierBacking::Static(region) => {
-                MbarTarget::StaticRegion(kb.region_id(region.name()))
-            }
-            MbarrierBacking::Addr(reg) => MbarTarget::AddrReg(*reg),
-        }
-    }
-
     fn operand(&self) -> String {
         match &self.backing {
             MbarrierBacking::Static(region) => region.name.clone(),
@@ -160,14 +150,9 @@ impl Mbarrier {
     /// `KernelBuilder::fence_mbarrier_init_release_cluster`.
     pub fn init_cta_nofence(&self, kb: &mut KernelBuilder, expected_arrivals: u32) {
         let op = self.operand();
-        let target = self.target(kb);
-        kb.emit_inst(
-            DslInst::MbarrierInit {
-                target,
-                expected_arrivals,
-            },
-            format!("mbarrier.init.shared::cta.b64 [{op}], {expected_arrivals};"),
-        );
+        kb.emit_ptx(format!(
+            "mbarrier.init.shared::cta.b64 [{op}], {expected_arrivals};"
+        ));
     }
 
     /// Initializes the barrier with `expected_arrivals` and issues
@@ -194,24 +179,15 @@ impl Mbarrier {
     /// Arms this CTA mbarrier to expect `bytes` of asynchronous transaction completions (`mbarrier.arrive.expect_tx.shared::cta.b64`).
     pub fn expect_tx_cta(&self, kb: &mut KernelBuilder, bytes: u32) {
         let op = self.operand();
-        let target = self.target(kb);
-        kb.emit_inst(
-            DslInst::MbarrierArriveExpectTx {
-                target,
-                tx_bytes: bytes,
-            },
-            format!("mbarrier.arrive.expect_tx.shared::cta.b64 _, [{op}], {bytes};"),
-        );
+        kb.emit_ptx(format!(
+            "mbarrier.arrive.expect_tx.shared::cta.b64 _, [{op}], {bytes};"
+        ));
     }
 
     /// Signals a plain thread arrival on this CTA mbarrier without modifying expected transaction bytes (`mbarrier.arrive.shared::cta.b64`).
     pub fn arrive_cta(&self, kb: &mut KernelBuilder) {
         let op = self.operand();
-        let target = self.target(kb);
-        kb.emit_inst(
-            DslInst::MbarrierArrive { target },
-            format!("mbarrier.arrive.shared::cta.b64 _, [{op}];"),
-        );
+        kb.emit_ptx(format!("mbarrier.arrive.shared::cta.b64 _, [{op}];"));
     }
 
     /// Remaps both `local_dst_addr` and `self` to `peer_rank` via `mapa.shared::cluster.u32`
@@ -224,7 +200,7 @@ impl Mbarrier {
         peer_rank: Reg32,
     ) {
         let remote_buf = kb.alloc_r();
-        kb.emit_raw(format!(
+        kb.emit_ptx(format!(
             "mapa.shared::cluster.u32 {remote_buf}, {local_dst_addr}, {peer_rank};"
         ));
         let local_mb = match &self.backing {
@@ -232,38 +208,32 @@ impl Mbarrier {
             MbarrierBacking::Addr(reg) => *reg,
         };
         let remote_mb = kb.alloc_r();
-        kb.emit_raw(format!(
+        kb.emit_ptx(format!(
             "mapa.shared::cluster.u32 {remote_mb}, {local_mb}, {peer_rank};"
         ));
-        kb.emit_raw(format!(
+        kb.emit_ptx(format!(
             "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.f32 [{remote_buf}], {val}, [{remote_mb}];"
         ));
     }
 
     /// Spins until this CTA mbarrier completes phase `parity` (`mbarrier.try_wait.parity.shared::cta.b64`).
     pub fn wait_parity(&self, kb: &mut KernelBuilder, parity: u32) {
-        self.wait(kb, U32Operand::Imm(parity));
+        self.wait(kb, parity);
     }
 
     /// Spins until this CTA mbarrier completes the dynamic phase held in `parity` (`mbarrier.try_wait.parity.shared::cta.b64`).
     pub fn wait_parity_reg(&self, kb: &mut KernelBuilder, parity: Reg32) {
-        self.wait(kb, U32Operand::Reg(parity));
+        self.wait(kb, parity);
     }
 
-    fn wait(&self, kb: &mut KernelBuilder, parity: U32Operand) {
+    fn wait(&self, kb: &mut KernelBuilder, parity: impl std::fmt::Display) {
         let lbl = kb.fresh_label("MBWAIT");
         let p_ok = kb.alloc_p();
         let op = self.operand();
-        let target = self.target(kb);
         kb.emit_label(&lbl);
-        kb.emit_inst(
-            DslInst::MbarrierWaitParity {
-                target,
-                parity,
-                pred: p_ok,
-            },
-            format!("mbarrier.try_wait.parity.shared::cta.b64 {p_ok}, [{op}], {parity};"),
-        );
+        kb.emit_ptx(format!(
+            "mbarrier.try_wait.parity.shared::cta.b64 {p_ok}, [{op}], {parity};"
+        ));
         kb.emit_ptx(format!("@!{p_ok} bra {lbl};"));
     }
 }
@@ -295,15 +265,7 @@ impl TensorMapHandle {
         }
         let coord_list = format_tma_coords(coords);
         let mbar_op = mbar.operand();
-        let mbar = mbar.target(kb);
-        let inst = DslInst::TmaLoadG2S {
-            map_id: self.map_id,
-            desc_rd: self.reg(),
-            dst_smem,
-            coords: coords.to_vec(),
-            mbar,
-        };
-        kb.emit_inst(inst, format!(
+        kb.emit_ptx(format!(
             "cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{dst_smem}], [{}, {{{coord_list}}}], [{mbar_op}];",
             self.reg()
         ));
@@ -333,8 +295,8 @@ impl TensorMapHandle {
         let coord_list = format_tma_coords(coords);
         let mbar_op = mbar.operand();
         let h_mask = kb.alloc_h();
-        kb.emit_raw(format!("mov.b16 {h_mask}, {cta_mask};"));
-        kb.emit_raw(format!(
+        kb.emit_ptx(format!("mov.b16 {h_mask}, {cta_mask};"));
+        kb.emit_ptx(format!(
             "cp.async.bulk.tensor.{rank}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster [{dst_smem}], [{}, {{{coord_list}}}], [{mbar_op}], {h_mask};",
             self.reg()
         ));
@@ -356,13 +318,7 @@ impl TensorMapHandle {
             return Err("TMA tensor store rank must be in 1..=5");
         }
         let coord_list = format_tma_coords(coords);
-        let inst = DslInst::TmaStoreS2G {
-            map_id: self.map_id,
-            desc_rd: self.reg(),
-            coords: coords.to_vec(),
-            src_smem,
-        };
-        kb.emit_inst(inst, format!(
+        kb.emit_ptx(format!(
             "cp.async.bulk.tensor.{rank}d.global.shared::cta.tile.bulk_group [{}, {{{coord_list}}}], [{src_smem}];",
             self.reg()
         ));
@@ -433,13 +389,7 @@ impl MmaAcc {
     /// Accumulates `D += A * B^T` via `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`.
     pub fn mma_bf16(&mut self, kb: &mut KernelBuilder, a: [Reg32; 4], b: [Reg32; 2]) {
         let d = self.regs;
-        let inst = DslInst::MmaSyncBf16M16N8K16 {
-            d_f4: d,
-            a_r4: a,
-            b_r2: b,
-            c_f4: d,
-        };
-        kb.emit_inst(inst, format!(
+        kb.emit_ptx(format!(
             "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}};",
             d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b[0], b[1], d[0], d[1], d[2], d[3]
         ));
@@ -457,7 +407,7 @@ impl MmaAcc {
         let d = self.regs;
         let a_ty = if a_is_e5m2 { "e5m2" } else { "e4m3" };
         let b_ty = if b_is_e5m2 { "e5m2" } else { "e4m3" };
-        kb.emit_raw(format!(
+        kb.emit_ptx(format!(
             "mma.sync.aligned.m16n8k32.row.col.f32.{a_ty}.{b_ty}.f32 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}};",
             d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b[0], b[1], d[0], d[1], d[2], d[3]
         ));
@@ -473,7 +423,7 @@ impl MmaAcc {
         sfb: Reg32,
     ) {
         let d = self.regs;
-        kb.emit_raw(format!(
+        kb.emit_ptx(format!(
             "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}}, {sfa}, {{0, 0}}, {sfb}, {{0, 0}};",
             d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b[0], b[1], d[0], d[1], d[2], d[3]
         ));
@@ -489,7 +439,7 @@ impl MmaAcc {
         sfb: Reg32,
     ) {
         let d = self.regs;
-        kb.emit_raw(format!(
+        kb.emit_ptx(format!(
             "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}}, {sfa}, {{0, 0}}, {sfb}, {{0, 0}};",
             d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b[0], b[1], d[0], d[1], d[2], d[3]
         ));

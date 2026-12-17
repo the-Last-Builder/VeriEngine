@@ -1,0 +1,318 @@
+//! PTX operand and control-flow regressions for the typed builder.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
+
+use verikernel_dsl::{ExternSmemArena, KernelBuilder, Mbarrier, MmaAcc, SmemAlign, SwizzleLayout};
+
+fn assert_sequence(kb: KernelBuilder, lines: &[&str]) {
+    let (ptx, size) = kb.clone().finish();
+    assert_eq!(kb.finish(), (ptx.clone(), size));
+    let mut actual = ptx.lines().map(str::trim);
+    for &line in lines {
+        assert!(
+            actual.any(|s| s == line),
+            "missing or reordered `{line}` in {ptx}"
+        );
+    }
+}
+
+#[test]
+fn nested_control_flow_preserves_label_order_and_signed_zero() {
+    let mut kb = KernelBuilder::new("nested");
+    kb.maxnreg(168);
+    let limit = kb.param_u32("end");
+    let iv = kb.const_u32(0);
+    let acc = kb.const_f32(-0.0);
+    let cond = kb.setp_lt_u32(iv, limit);
+    kb.if_else(
+        cond,
+        |kb| {
+            kb.while_lt_u32_step(iv, limit, 2, |kb, _| {
+                kb.if_then(cond, |kb| {
+                    let next = kb.add_f32_imm(acc, 1.0);
+                    kb.assign_f32(acc, next);
+                });
+            });
+        },
+        KernelBuilder::fence_proxy_async_shared_cta,
+    );
+    kb.bar_sync();
+    assert_sequence(
+        kb,
+        &[
+            ".visible .entry nested(.param .u32 end)",
+            ".maxnreg 168",
+            "ld.param.u32 %r0, [end];",
+            "mov.u32 %r1, 0;",
+            "mov.f32 %f0, 0f80000000;",
+            "setp.lt.u32 %p0, %r1, %r0;",
+            "@!%p0 bra L_ELSE_0;",
+            "L_LOOP_2:",
+            "setp.lt.u32 %p1, %r1, %r0;",
+            "@!%p1 bra L_EXIT_3;",
+            "@!%p0 bra L_ENDIF_4;",
+            "add.f32 %f1, %f0, 0f3f800000;",
+            "mov.f32 %f0, %f1;",
+            "L_ENDIF_4:",
+            "add.u32 %r1, %r1, 2;",
+            "bra L_LOOP_2;",
+            "L_EXIT_3:",
+            "bra L_ENDIF_1;",
+            "L_ELSE_0:",
+            "fence.proxy.async.shared::cta;",
+            "L_ENDIF_1:",
+            "bar.sync 0;",
+            "ret;",
+        ],
+    );
+}
+
+#[test]
+fn tensor_map_positions_and_barrier_operands() {
+    let mut kb = KernelBuilder::new("transfer");
+    kb.param_ptr("ptr");
+    let src = kb.param_tensor_map("src");
+    let x = kb.param_u32("x");
+    let dst = kb.param_tensor_map("dst");
+    let ready = Mbarrier::declare(&mut kb, "ready");
+    let mut arena = ExternSmemArena::declare(&mut kb, "arena");
+    let barrier = arena.alloc(8, SmemAlign::B16);
+    let tile = arena.alloc(128, SmemAlign::B256);
+    let base = arena.base_addr(&mut kb);
+    let done = Mbarrier::from_addr(barrier.addr(&mut kb));
+    let addr = tile.addr(&mut kb);
+    ready.init_cta(&mut kb, 1);
+    done.init_cta_nofence(&mut kb, 1);
+    ready.expect_tx_cta(&mut kb, 128);
+    assert!(src.load_g2s(&mut kb, addr, &[], &ready).is_err());
+    src.load_g2s(&mut kb, addr, &[x, base], &ready)
+        .expect("load");
+    ready.wait_parity(&mut kb, 1);
+    done.arrive_cta(&mut kb);
+    done.wait_parity_reg(&mut kb, x);
+    kb.fence_proxy_async_shared_cta();
+    dst.store_s2g(&mut kb, &[x], addr).expect("store");
+    kb.cp_async_bulk_commit_group();
+    kb.cp_async_bulk_wait_group_read(1);
+    kb.cp_async_bulk_wait_group(0);
+    assert_eq!(kb.static_smem_bytes(), 8);
+    assert_sequence(
+        kb,
+        &[
+            ".extern .shared .align 256 .b8 arena[];",
+            ".visible .entry transfer(.param .u64 ptr, .param .align 64 .b8 src[128], .param .u32 x, .param .align 64 .b8 dst[128])",
+            ".shared .align 16 .b64 ready[1];",
+            "ld.param.u64 %rd0, [ptr];",
+            "cvta.param.u64 %rd1, src;",
+            "ld.param.u32 %r0, [x];",
+            "cvta.param.u64 %rd2, dst;",
+            "mov.u32 %r1, arena;",
+            "mov.u32 %r2, arena;",
+            "mov.u32 %r3, arena;",
+            "add.u32 %r4, %r3, 256;",
+            "mbarrier.init.shared::cta.b64 [ready], 1;",
+            "fence.mbarrier_init.release.cluster;",
+            "mbarrier.init.shared::cta.b64 [%r2], 1;",
+            "mbarrier.arrive.expect_tx.shared::cta.b64 _, [ready], 128;",
+            "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r0, %r1}], [ready];",
+            "mbarrier.try_wait.parity.shared::cta.b64 %p0, [ready], 1;",
+            "mbarrier.arrive.shared::cta.b64 _, [%r2];",
+            "mbarrier.try_wait.parity.shared::cta.b64 %p1, [%r2], %r0;",
+            "fence.proxy.async.shared::cta;",
+            "cp.async.bulk.tensor.1d.global.shared::cta.tile.bulk_group [%rd2, {%r0}], [%r4];",
+            "cp.async.bulk.commit_group;",
+            "cp.async.bulk.wait_group.read 1;",
+            "cp.async.bulk.wait_group 0;",
+        ],
+    );
+}
+
+#[test]
+fn matrix_fragments_and_shuffle_keep_exact_operands() {
+    let mut kb = KernelBuilder::new("fragments");
+    let tile = kb.declare_shared("tile", SmemAlign::B128, "b8", 1, 2048);
+    let addr = kb.smem_base(&tile);
+    let iv = kb.const_u32(0);
+    let end = kb.param_u32("end");
+    let mut acc = MmaAcc::zero(&mut kb);
+    kb.while_lt_u32_step(iv, end, 16, |kb, _| {
+        let a = kb.ldmatrix_x4_b16(addr);
+        let [b0, b1, ..] = kb.ldmatrix_x4_trans_b16(addr);
+        acc.mma_bf16(kb, a, [b0, b1]);
+        kb.stmatrix_x4_b16(addr, a, true);
+    });
+    let shuffled = kb.shfl_bfly_f32(acc.regs()[2], 8);
+    kb.cvt_rn_bf16x2_f32(shuffled, acc.regs()[0]);
+    assert_sequence(
+        kb,
+        &[
+            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r3, %r4, %r5, %r6}, [%r0];",
+            "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r7, %r8, %r9, %r10}, [%r0];",
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f0, %f1, %f2, %f3}, {%r3, %r4, %r5, %r6}, {%r7, %r8}, {%f0, %f1, %f2, %f3};",
+            "stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%r0], {%r3, %r4, %r5, %r6};",
+            "shfl.sync.bfly.b32 %f4, %f2, 8, 31, 0xffffffff;",
+            "cvt.rn.bf16x2.f32 %r11, %f4, %f0;",
+        ],
+    );
+}
+
+#[test]
+fn wgmma_tracks_both_accumulators_and_descriptor_flags() {
+    let mut kb = KernelBuilder::new_sm90a("warpgroup");
+    let iv = kb.const_u32(0);
+    let end = kb.param_u32("end");
+    let arena = ExternSmemArena::declare(&mut kb, "arena");
+    let addr = arena.base_addr(&mut kb);
+    let a = kb.gmma_smem_desc(addr, SwizzleLayout::Xor128B);
+    let b = kb.gmma_desc_add_byte_offset(a, 32);
+    let ss = MmaAcc::zero(&mut kb).regs();
+    let rs = MmaAcc::zero(&mut kb).regs();
+    assert!(kb.wgmma_ss_bf16_f32(&ss[..3], a, b, true).is_err());
+    kb.setmaxnreg_inc(168);
+    kb.while_lt_u32_step(iv, end, 16, |kb, _| {
+        let regs = kb.ldmatrix_x4_trans_b16(addr);
+        kb.wgmma_fence();
+        kb.wgmma_ss_bf16_f32_trans(&ss, a, b, false, true, false)
+            .expect("shared operands");
+        kb.wgmma_rs_bf16_f32_trans_b(&rs, regs, b, true)
+            .expect("register operand");
+        kb.wgmma_commit_group();
+        kb.wgmma_wait_group(0);
+    });
+    kb.bar_sync();
+    assert_sequence(
+        kb,
+        &[
+            ".target sm_90a",
+            "shr.u32 %r3, %r2, 4;",
+            "and.b32 %r4, %r3, 16383;",
+            "cvt.u64.u32 %rd0, %r4;",
+            "or.b64 %rd1, %rd0, 0x4000004000010000;",
+            "add.u64 %rd2, %rd1, 2;",
+            "setmaxnreg.inc.sync.aligned.u32 168;",
+            "wgmma.fence.sync.aligned;",
+            "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3}, %rd1, %rd2, 0, 1, 1, 1, 0;",
+            "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f4, %f5, %f6, %f7}, {%r5, %r6, %r7, %r8}, %rd2, 1, 1, 1, 1;",
+            "wgmma.commit_group.sync.aligned;",
+            "wgmma.wait_group.sync.aligned 0;",
+        ],
+    );
+}
+
+#[test]
+fn elementwise_memory_and_comparison_preserve_typed_operands() {
+    let mut kb = KernelBuilder::new("elementwise");
+    let ptr = kb.param_ptr("data");
+    let tid = kb.tid_x();
+    let addr = kb.global_addr_1d(ptr, tid, 2);
+    let x = kb.ld_global_bf16_as_f32(addr);
+    let y = kb.ld_global_f32(ptr);
+    let pred = kb.setp_lt_u32_imm(tid, 32);
+    let selected = kb.selp_f32_imm(f32::from_bits(0x7fc00001), x, pred);
+    let sum = kb.add_f32(selected, y);
+    kb.st_global_f32_as_bf16(addr, sum);
+    kb.st_global_f32(ptr, x);
+    assert_sequence(
+        kb,
+        &[
+            ".reg .pred %p<1>;",
+            ".reg .b16 %h<2>;",
+            ".reg .b32 %r<1>;",
+            ".reg .b64 %rd<3>;",
+            ".reg .f32 %f<4>;",
+            "mov.u32 %r0, %tid.x;",
+            "mul.wide.u32 %rd1, %r0, 2;",
+            "add.u64 %rd2, %rd0, %rd1;",
+            "ld.global.b16 %h0, [%rd2];",
+            "cvt.f32.bf16 %f0, %h0;",
+            "ld.global.f32 %f1, [%rd0];",
+            "setp.lt.u32 %p0, %r0, 32;",
+            "selp.f32 %f2, 0f7fc00001, %f0, %p0;",
+            "add.f32 %f3, %f2, %f1;",
+            "cvt.rn.bf16.f32 %h1, %f3;",
+            "st.global.b16 [%rd2], %h1;",
+            "st.global.f32 [%rd0], %f0;",
+        ],
+    );
+}
+
+#[test]
+fn arithmetic_preserves_typed_operands() {
+    let mut kb = KernelBuilder::new("arithmetic");
+    let i = kb.tid_x();
+    let n = kb.param_u32("n");
+    let remaining = kb.sub_u32(n, i);
+    let pair = kb.mul_lo_u32_imm(i, 2);
+    let offset = kb.mad_lo_u32(pair, n, i);
+    let count = kb.min_u32(remaining, pair);
+    let bytes = kb.shl_b32_imm(count, 2);
+    let mask = kb.xor_b32(bytes, offset);
+    let pred = kb.setp_lt_u32(i, n);
+    kb.selp_u32(mask, i, pred);
+
+    let x = kb.const_f32(1.0);
+    let y = kb.const_f32(2.0);
+    let diff = kb.sub_f32(y, x);
+    let product = kb.mul_f32(diff, x);
+    let sum = kb.fma_f32(x, y, product);
+    let max = kb.max_f32(diff, sum);
+    let exp = kb.ex2_approx_f32(max);
+    kb.rcp_approx_ftz_f32(exp);
+    assert_sequence(
+        kb,
+        &[
+            "sub.u32 %r2, %r1, %r0;",
+            "mul.lo.u32 %r3, %r0, 2;",
+            "mad.lo.u32 %r4, %r3, %r1, %r0;",
+            "min.u32 %r5, %r2, %r3;",
+            "shl.b32 %r6, %r5, 2;",
+            "xor.b32 %r7, %r6, %r4;",
+            "selp.u32 %r8, %r7, %r0, %p0;",
+            "sub.f32 %f2, %f1, %f0;",
+            "mul.f32 %f3, %f2, %f0;",
+            "fma.rn.f32 %f4, %f0, %f1, %f3;",
+            "max.f32 %f5, %f2, %f4;",
+            "ex2.approx.f32 %f6, %f5;",
+            "rcp.approx.ftz.f32 %f7, %f6;",
+        ],
+    );
+}
+
+#[test]
+fn emits_predicates_shared_memory_named_barriers_and_early_returns() {
+    let mut kb = KernelBuilder::new("ptx_only");
+    let addr = kb.const_u32(0);
+    let limit = kb.const_u32(8);
+    let pred = kb.setp_lt_u32(addr, limit);
+    let x = kb.const_f32(1.0);
+    kb.setp_ge_f32(x, x);
+    kb.and_pred(pred, pred);
+    kb.or_pred(pred, pred);
+    kb.min_f32(x, x);
+    kb.ld_shared_u32(addr);
+    kb.st_shared_u32(addr, limit);
+    kb.ldmatrix_x2_trans_b16(addr);
+    kb.stmatrix_x2_b16(addr, [addr, limit], false);
+    kb.bar_sync_named(1, 128);
+    kb.if_else(pred, KernelBuilder::bar_sync, |kb| {
+        kb.while_lt_u32_step(addr, limit, 1, |kb, _| kb.return_if(pred));
+    });
+    kb.bar_sync();
+    let (ptx, _) = kb.finish();
+    for op in [
+        "setp.ge.f32",
+        "and.pred",
+        "or.pred",
+        "min.f32",
+        "ld.shared.u32",
+        "st.shared.u32",
+        "ldmatrix.sync.aligned.m8n8.x2",
+        "stmatrix.sync.aligned.m8n8.x2",
+        "bar.sync 1, 128",
+        "bra L_DONE",
+        "L_DONE:",
+    ] {
+        assert!(ptx.contains(op), "missing {op} in {ptx}");
+    }
+}
