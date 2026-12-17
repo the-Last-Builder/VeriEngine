@@ -1,14 +1,98 @@
 //! Checked integer combinations. A row always denotes an expression bounded above by zero.
-use super::ir::*;
 #[cfg(verus_only)]
 use crate::lifting::{eval_linear_expr, eval_linear_terms};
 #[cfg(verus_only)]
 use crate::linear::{eval_linear_cmp, vars_within_bounds};
+use crate::linear::{LinearCmp, LinearExpr, LinearTerm, VarIntervalBound, VarScope};
+use verikernel_spec_model::CmpOp;
 #[cfg(verus_only)]
 use vstd::arithmetic::mul::{lemma_mul_is_associative, lemma_mul_is_distributive_add};
 use vstd::prelude::*;
 
 verus! {
+
+pub open spec fn linear_expr_eq(a: LinearExpr, b: LinearExpr) -> bool {
+    a.constant == b.constant && a.terms@ == b.terms@
+}
+
+impl LinearExpr {
+    fn constant(c: i64) -> (res: Self)
+        ensures
+            res.constant == c,
+            res.terms@.len() == 0,
+    {
+        LinearExpr { terms: Vec::new(), constant: c }
+    }
+
+    fn single_var(var_id: u32, scope: VarScope) -> (res: Self)
+        ensures
+            res.constant == 0,
+            res.terms@.len() == 1,
+            res.terms@[0] == (LinearTerm { coeff: 1, var_id, scope }),
+    {
+        let mut terms = Vec::new();
+        terms.push(LinearTerm { coeff: 1, var_id, scope });
+        LinearExpr { terms, constant: 0 }
+    }
+
+    fn duplicate(&self) -> (res: Self)
+        ensures
+            linear_expr_eq(res, *self),
+    {
+        let mut out: Vec<LinearTerm> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.terms.len()
+            invariant
+                0 <= i <= self.terms@.len(),
+                out@.len() == i,
+                forall|j: int| 0 <= j < i ==> #[trigger] out@[j] == self.terms@[j],
+            decreases self.terms@.len() - i,
+        {
+            out.push(self.terms[i]);
+            i = i + 1;
+        }
+        proof {
+            assert(out@ =~= self.terms@);
+        }
+        LinearExpr { terms: out, constant: self.constant }
+    }
+}
+
+pub open spec fn spec_negate(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq => CmpOp::Ne,
+        CmpOp::Ne => CmpOp::Eq,
+        CmpOp::Lt => CmpOp::Ge,
+        CmpOp::Le => CmpOp::Gt,
+        CmpOp::Gt => CmpOp::Le,
+        CmpOp::Ge => CmpOp::Lt,
+    }
+}
+
+fn negate(op: CmpOp) -> (res: CmpOp)
+    ensures
+        res == spec_negate(op),
+{
+    match op {
+        CmpOp::Eq => CmpOp::Ne,
+        CmpOp::Ne => CmpOp::Eq,
+        CmpOp::Lt => CmpOp::Ge,
+        CmpOp::Le => CmpOp::Gt,
+        CmpOp::Gt => CmpOp::Le,
+        CmpOp::Ge => CmpOp::Lt,
+    }
+}
+
+impl LinearCmp {
+    fn negated(&self) -> (res: Self)
+        ensures
+            linear_expr_eq(res.lhs, self.lhs),
+            res.op == spec_negate(self.op),
+            linear_expr_eq(res.rhs, self.rhs),
+    {
+        LinearCmp { lhs: self.lhs.duplicate(), op: negate(self.op), rhs: self.rhs.duplicate() }
+    }
+}
 
 pub open spec fn holds(rows: Seq<LinearCmp>, env: spec_fn(u32) -> int) -> bool {
     forall|i: int| 0 <= i < rows.len() ==> eval_linear_cmp(#[trigger] rows[i], env)
@@ -294,7 +378,8 @@ proof fn lemma_farkas_unsat(s: Sum, env: spec_fn(u32) -> int)
     lemma_zero_dot(s.coefficients@, env);
 }
 
-pub(super) fn check_farkas(
+/// A true result proves the goal under the premises and bounds. False means no proof.
+pub fn check_farkas(
     premises: &Vec<LinearCmp>,
     bounds: &Vec<VarIntervalBound>,
     goal: &LinearCmp,
@@ -368,3 +453,23 @@ pub(super) fn check_farkas(
 }
 
 } // verus!
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weighted_rows_prove_transitivity_but_not_with_a_missing_premise() {
+        let le = |x, y| LinearCmp {
+            lhs: LinearExpr::single_var(x, VarScope::ThreadLocal),
+            op: CmpOp::Le,
+            rhs: LinearExpr::single_var(y, VarScope::ThreadLocal),
+        };
+        let premises = vec![le(0, 1), le(1, 2)];
+        let goal = le(0, 2);
+        let proves =
+            |weights| check_farkas(&premises, &vec![], &goal, &weights, 1, &vec![], &vec![]);
+        assert!(proves(vec![(0, 1), (1, 1)]));
+        assert!(!proves(vec![(0, 1)]));
+        assert!(!proves(vec![(0, 1), (2, 1)]));
+    }
+}

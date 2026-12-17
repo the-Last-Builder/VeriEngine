@@ -2,7 +2,7 @@
 name = "verikernel-certified"
 version.workspace = true
 edition.workspace = true
-description = "Verus-verified kernel certification and canonical PTX emission for VeriKernel."
+description = "Verus-verified proof components and structural PTX encoding for VeriKernel."
 
 [package.metadata.verus]
 verify = true

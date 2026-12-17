@@ -1,7 +1,5 @@
-//! Verified interval, modular and swizzle-envelope discharge and shared writer pruning.
-#[cfg(verus_only)]
-use crate::general::ir::shared_write_spec_eq;
-use crate::general::ir::{ArithObligation, LinearExpr, LinearTerm, SharedWriteSpec, SwizzleKind};
+//! Arithmetic proofs for affine spans and physical swizzle envelopes. Failure to prove
+//! separation does not imply overlap.
 #[cfg(verus_only)]
 use crate::lifting::{eval_linear_expr, eval_linear_terms};
 use crate::linear::{
@@ -10,11 +8,13 @@ use crate::linear::{
 };
 #[cfg(verus_only)]
 use crate::linear::{lemma_eval_linear_terms_push, vars_within_bounds};
+use crate::linear::{LinearExpr, LinearTerm};
 #[cfg(verus_only)]
 use crate::swizzle::{
     lemma_horner_step_disjoint, lemma_xor1_bijective, lemma_xor2_bijective, lemma_xor3_bijective,
     xor1, xor2, xor3,
 };
+use verikernel_spec_model::SwizzleKind;
 #[cfg(verus_only)]
 use vstd::arithmetic::div_mod::{
     lemma_fundamental_div_mod, lemma_mod_bound, lemma_mod_multiples_basic,
@@ -62,19 +62,6 @@ pub open spec fn spec_swizzle_phys_offset(base: int, swizzle: SwizzleKind, row: 
             128 * q + 16 * xor3(c, row % 8) + rem
         },
         SwizzleKind::Pad16B => base,
-    }
-}
-
-/// Looks up the first matching region size limit in `region_limits` for `region_id`.
-pub open spec fn spec_region_limit(region_limits: Seq<(u32, u32)>, region_id: u32) -> Option<u32>
-    decreases region_limits.len(),
-{
-    if region_limits.len() == 0 {
-        None
-    } else if region_limits[0].0 == region_id {
-        Some(region_limits[0].1)
-    } else {
-        spec_region_limit(region_limits.subrange(1, region_limits.len() as int), region_id)
     }
 }
 
@@ -159,110 +146,6 @@ pub proof fn lemma_phys_spans_disjoint_sound(
     reveal(spec_phys_spans_disjoint_any_env);
 }
 
-/// Soundness specification for obligations discharged directly by `fast_is_proved`.
-pub open spec fn spec_fast_obligation_sound(
-    ob: ArithObligation,
-    var_bounds: Seq<VarIntervalBound>,
-    region_limits: Seq<(u32, u32)>,
-) -> bool {
-    match ob {
-        ArithObligation::SharedInBounds {
-            region_id,
-            byte_offset,
-            width_bytes,
-            smem_limit,
-            ..
-        } => match spec_region_limit(region_limits, region_id) {
-            Some(reg_lim) => {
-                let lim = if reg_lim < smem_limit {
-                    reg_lim
-                } else {
-                    smem_limit
-                };
-                forall|env: spec_fn(u32) -> int|
-                    vars_within_bounds(env, var_bounds) ==> 0 <= #[trigger] eval_linear_expr(
-                        byte_offset,
-                        env,
-                    ) && eval_linear_expr(byte_offset, env) + (width_bytes as int) <= (lim as int)
-            },
-            None => false,
-        },
-        ArithObligation::TmaAligned { expr, align_bytes, .. } => align_bytes >= 1 && (forall|
-            env: spec_fn(u32) -> int,
-        |
-            vars_within_bounds(env, var_bounds) ==> 0 <= #[trigger] eval_linear_expr(expr, env)
-                && eval_linear_expr(expr, env) % (align_bytes as int) == 0),
-        ArithObligation::GlobalInBounds { dims, coords, box_dims, elem_strides, .. } => {
-            dims@.len() >= 1 && coords@.len() == dims@.len() && box_dims@.len() == dims@.len()
-                && elem_strides@.len() == dims@.len() && (forall|a: int|
-                0 <= a < dims@.len() ==> box_dims@[a] >= 1 && elem_strides@[a] >= 1 && (forall|
-                    env: spec_fn(u32) -> int,
-                |
-                    vars_within_bounds(env, var_bounds) ==> 0 <= #[trigger] eval_linear_expr(
-                        coords@[a],
-                        env,
-                    ) && eval_linear_expr(coords@[a], env) + (((box_dims@[a] as int) - 1) / (
-                    elem_strides@[a] as int)) * (elem_strides@[a] as int) < eval_linear_expr(
-                        dims@[a],
-                        env,
-                    )))
-        },
-        ArithObligation::GlobalAccessDisjoint {
-            dims,
-            coords,
-            box_dims,
-            elem_strides,
-            other_coords,
-            other_box_dims,
-            other_elem_strides,
-            broadcast_rank_axis,
-            other_broadcast_rank_axis,
-            ..
-        } => {
-            let eff_axes: int = if broadcast_rank_axis || other_broadcast_rank_axis {
-                dims@.len() - 1
-            } else {
-                dims@.len() as int
-            };
-            dims@.len() >= 1 && coords@.len() == dims@.len() && box_dims@.len() == dims@.len()
-                && elem_strides@.len() == dims@.len() && other_coords@.len() == dims@.len()
-                && other_box_dims@.len() == dims@.len() && other_elem_strides@.len() == dims@.len()
-                && (forall|d: int|
-                0 <= d < dims@.len() ==> box_dims@[d] >= 1 && elem_strides@[d] >= 1
-                    && other_box_dims@[d] >= 1 && other_elem_strides@[d] >= 1) && (exists|d: int|
-                0 <= d < eff_axes && #[trigger] spec_axis_spans_disjoint(
-                    coords@,
-                    box_dims@,
-                    other_coords@,
-                    other_box_dims@,
-                    var_bounds,
-                    d,
-                ))
-        },
-        ArithObligation::SharedAccessDisjoint {
-            byte_offset,
-            width_bytes,
-            swizzle,
-            other_byte_offset,
-            other_width_bytes,
-            other_swizzle,
-            is_cluster,
-            ..
-        } => {
-            !is_cluster && spec_phys_spans_disjoint_any_env(
-                byte_offset,
-                width_bytes,
-                swizzle,
-                other_byte_offset,
-                other_width_bytes,
-                other_swizzle,
-                var_bounds,
-            )
-        },
-        _ => false,
-    }
-}
-
 /// Verifies that every interval `[lo, hi]` in `var_bounds` is non-empty (`lo <= hi`).
 pub fn var_bounds_valid(var_bounds: &Vec<VarIntervalBound>) -> (res: bool)
     ensures
@@ -281,49 +164,6 @@ pub fn var_bounds_valid(var_bounds: &Vec<VarIntervalBound>) -> (res: bool)
         i = i + 1;
     }
     true
-}
-
-fn lookup_region_limit(region_limits: &Vec<(u32, u32)>, region_id: u32) -> (res: Option<u32>)
-    ensures
-        res == spec_region_limit(region_limits@, region_id),
-{
-    let mut i: usize = 0;
-    proof {
-        assert(region_limits@.subrange(0, region_limits@.len() as int) =~= region_limits@);
-    }
-    while i < region_limits.len()
-        invariant
-            0 <= i <= region_limits@.len(),
-            spec_region_limit(region_limits@, region_id) == spec_region_limit(
-                region_limits@.subrange(i as int, region_limits@.len() as int),
-                region_id,
-            ),
-        decreases region_limits@.len() - i,
-    {
-        let ghost tail = region_limits@.subrange(i as int, region_limits@.len() as int);
-        if region_limits[i].0 == region_id {
-            proof {
-                assert(tail[0] == region_limits@[i as int]);
-            }
-            return Some(region_limits[i].1);
-        }
-        proof {
-            assert(tail[0] == region_limits@[i as int]);
-            assert(tail.subrange(1, tail.len() as int) =~= region_limits@.subrange(
-                (i + 1) as int,
-                region_limits@.len() as int,
-            ));
-        }
-        i = i + 1;
-    }
-    proof {
-        let empty_tail = region_limits@.subrange(
-            region_limits@.len() as int,
-            region_limits@.len() as int,
-        );
-        assert(empty_tail.len() == 0);
-    }
-    None
 }
 
 /// Checked Euclidean division of `x` by `m > 0` returning `(q, r)` with `0 <= r < m` and
@@ -883,7 +723,7 @@ pub fn swizzle_aligned_envelope(
     Some((env_lo, env_hi))
 }
 
-fn spans_phys_disjoint_any_env(
+pub fn spans_phys_disjoint_any_env(
     off_a: &LinearExpr,
     w_a: u32,
     sw_a: SwizzleKind,
@@ -924,7 +764,7 @@ fn spans_phys_disjoint_any_env(
     false
 }
 
-fn try_prove_global_in_bounds(
+pub fn try_prove_global_in_bounds(
     dims: &Vec<LinearExpr>,
     coords: &Vec<LinearExpr>,
     box_dims: &Vec<u32>,
@@ -1022,7 +862,7 @@ fn try_prove_global_in_bounds(
     true
 }
 
-fn try_prove_global_access_disjoint(
+pub fn try_prove_global_access_disjoint(
     dims: &Vec<LinearExpr>,
     coords: &Vec<LinearExpr>,
     box_dims: &Vec<u32>,
@@ -1134,269 +974,11 @@ fn try_prove_global_access_disjoint(
     false
 }
 
-/// Zero-copy verified pre-discharger check on a borrowed `ArithObligation`.
-pub fn fast_is_proved(
-    ob: &ArithObligation,
-    var_bounds: &Vec<VarIntervalBound>,
-    region_limits: &Vec<(u32, u32)>,
-) -> (res: bool)
-    ensures
-        res ==> spec_var_bounds_valid(var_bounds@) && spec_fast_obligation_sound(
-            *ob,
-            var_bounds@,
-            region_limits@,
-        ),
-{
-    if !var_bounds_valid(var_bounds) {
-        return false;
-    }
-    match ob {
-        ArithObligation::SharedInBounds { region_id, byte_offset, width_bytes, smem_limit, .. } => {
-            if let Some(reg_lim) = lookup_region_limit(region_limits, *region_id) {
-                let lim = if reg_lim < *smem_limit {
-                    reg_lim
-                } else {
-                    *smem_limit
-                };
-                if let Some((lo, hi)) = expr_interval_bounds(byte_offset, var_bounds) {
-                    if lo >= 0 {
-                        if let Some(end) = hi.checked_add(*width_bytes as i64) {
-                            if end <= (lim as i64) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            false
-        },
-        ArithObligation::TmaAligned { expr, align_bytes, .. } => {
-            if *align_bytes >= 1 {
-                if let Some((lo, _)) = expr_interval_bounds(expr, var_bounds) {
-                    if lo >= 0 {
-                        if *align_bytes == 1 {
-                            return true;
-                        }
-                        if let Some(q_expr) = expr_div_exact_checked(expr, *align_bytes as i64) {
-                            proof {
-                                assert forall|env: spec_fn(u32) -> int|
-                                    vars_within_bounds(env, var_bounds@) implies 0
-                                    <= #[trigger] eval_linear_expr(*expr, env) && eval_linear_expr(
-                                    *expr,
-                                    env,
-                                ) % (*align_bytes as int) == 0 by {
-                                    assert(eval_linear_expr(q_expr, env) * (*align_bytes as int)
-                                        == eval_linear_expr(*expr, env));
-                                    lemma_mod_multiples_basic(
-                                        eval_linear_expr(q_expr, env),
-                                        *align_bytes as int,
-                                    );
-                                }
-                            }
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        },
-        ArithObligation::GlobalInBounds {
-            dims,
-            coords,
-            box_dims,
-            elem_strides,
-            ..
-        } => try_prove_global_in_bounds(dims, coords, box_dims, elem_strides, var_bounds),
-        ArithObligation::GlobalAccessDisjoint {
-            dims,
-            coords,
-            box_dims,
-            elem_strides,
-            other_coords,
-            other_box_dims,
-            other_elem_strides,
-            broadcast_rank_axis,
-            other_broadcast_rank_axis,
-            ..
-        } => try_prove_global_access_disjoint(
-            dims,
-            coords,
-            box_dims,
-            elem_strides,
-            other_coords,
-            other_box_dims,
-            other_elem_strides,
-            *broadcast_rank_axis || *other_broadcast_rank_axis,
-            var_bounds,
-        ),
-        ArithObligation::SharedAccessDisjoint {
-            byte_offset,
-            width_bytes,
-            swizzle,
-            other_byte_offset,
-            other_width_bytes,
-            other_swizzle,
-            is_cluster,
-            ..
-        } => {
-            !*is_cluster && spans_phys_disjoint_any_env(
-                byte_offset,
-                *width_bytes,
-                *swizzle,
-                other_byte_offset,
-                *other_width_bytes,
-                *other_swizzle,
-                var_bounds,
-            )
-        },
-        _ => false,
-    }
-}
-
-/// Soundness specification for pruning provably disjoint local-CTA writers from
-/// `SharedReadInitialized`.
-pub open spec fn spec_writers_pruned_sound(
-    byte_offset: LinearExpr,
-    width_bytes: u32,
-    swizzle: SwizzleKind,
-    orig: Seq<SharedWriteSpec>,
-    kept: Seq<SharedWriteSpec>,
-    var_bounds: Seq<VarIntervalBound>,
-) -> bool {
-    forall|k: int|
-        #![trigger orig[k]]
-        0 <= k < orig.len() ==> ((exists|j: int|
-            0 <= j < kept.len() && shared_write_spec_eq(#[trigger] kept[j], orig[k])) || (
-        spec_var_bounds_valid(var_bounds) && !orig[k].is_cluster
-            && spec_phys_spans_disjoint_any_env(
-            byte_offset,
-            width_bytes,
-            swizzle,
-            orig[k].byte_offset,
-            orig[k].width_bytes,
-            orig[k].swizzle,
-            var_bounds,
-        )))
-}
-
-/// Prunes provably disjoint local-CTA writers from a `SharedReadInitialized` writer list.
-pub fn fast_prune_shared_writers(
-    byte_offset: &LinearExpr,
-    width_bytes: u32,
-    swizzle: SwizzleKind,
-    writers: &Vec<SharedWriteSpec>,
-    var_bounds: &Vec<VarIntervalBound>,
-) -> (kept: Vec<SharedWriteSpec>)
-    ensures
-        spec_writers_pruned_sound(*byte_offset, width_bytes, swizzle, writers@, kept@, var_bounds@),
-{
-    let valid = var_bounds_valid(var_bounds);
-    let mut kept: Vec<SharedWriteSpec> = Vec::new();
-    let mut i: usize = 0;
-    while i < writers.len()
-        invariant
-            valid == spec_var_bounds_valid(var_bounds@),
-            0 <= i <= writers@.len(),
-            spec_writers_pruned_sound(
-                *byte_offset,
-                width_bytes,
-                swizzle,
-                writers@.subrange(0, i as int),
-                kept@,
-                var_bounds@,
-            ),
-        decreases writers@.len() - i,
-    {
-        let w = &writers[i];
-        let ghost prev_prefix = writers@.subrange(0, i as int);
-        let ghost next_prefix = writers@.subrange(0, (i + 1) as int);
-        let disjoint = valid && !w.is_cluster && spans_phys_disjoint_any_env(
-            byte_offset,
-            width_bytes,
-            swizzle,
-            &w.byte_offset,
-            w.width_bytes,
-            w.swizzle,
-            var_bounds,
-        );
-        if !disjoint {
-            let dup_w = w.duplicate();
-            let ghost prev_kept = kept@;
-            kept.push(dup_w);
-            proof {
-                assert(next_prefix[i as int] == writers@[i as int]);
-                assert(shared_write_spec_eq(kept@[prev_kept.len() as int], next_prefix[i as int]));
-                assert forall|k: int|
-                    #![trigger next_prefix[k]]
-                    0 <= k < next_prefix.len() implies (exists|j: int|
-                    0 <= j < kept@.len() && shared_write_spec_eq(
-                        #[trigger] kept@[j],
-                        next_prefix[k],
-                    )) || (spec_var_bounds_valid(var_bounds@) && !next_prefix[k].is_cluster
-                    && spec_phys_spans_disjoint_any_env(
-                    *byte_offset,
-                    width_bytes,
-                    swizzle,
-                    next_prefix[k].byte_offset,
-                    next_prefix[k].width_bytes,
-                    next_prefix[k].swizzle,
-                    var_bounds@,
-                )) by {
-                    if k < i as int {
-                        assert(next_prefix[k] == prev_prefix[k]);
-                        if exists|j: int|
-                            0 <= j < prev_kept.len() && shared_write_spec_eq(
-                                #[trigger] prev_kept[j],
-                                prev_prefix[k],
-                            ) {
-                            let j = choose|j: int|
-                                0 <= j < prev_kept.len() && shared_write_spec_eq(
-                                    #[trigger] prev_kept[j],
-                                    prev_prefix[k],
-                                );
-                            assert(kept@[j] == prev_kept[j]);
-                        }
-                    }
-                }
-            }
-        } else {
-            proof {
-                assert(next_prefix[i as int] == writers@[i as int]);
-                assert forall|k: int|
-                    #![trigger next_prefix[k]]
-                    0 <= k < next_prefix.len() implies (exists|j: int|
-                    0 <= j < kept@.len() && shared_write_spec_eq(
-                        #[trigger] kept@[j],
-                        next_prefix[k],
-                    )) || (spec_var_bounds_valid(var_bounds@) && !next_prefix[k].is_cluster
-                    && spec_phys_spans_disjoint_any_env(
-                    *byte_offset,
-                    width_bytes,
-                    swizzle,
-                    next_prefix[k].byte_offset,
-                    next_prefix[k].width_bytes,
-                    next_prefix[k].swizzle,
-                    var_bounds@,
-                )) by {
-                    if k < i as int {
-                        assert(next_prefix[k] == prev_prefix[k]);
-                    }
-                }
-            }
-        }
-        i = i + 1;
-    }
-    proof {
-        assert(writers@.subrange(0, writers@.len() as int) =~= writers@);
-    }
-    kept
-}
-
 } // verus!
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::general::ir::{SharedHazardKind, VarScope};
+    use crate::linear::VarScope;
 
     fn term(coeff: i64, var_id: u32, scope: VarScope) -> LinearTerm {
         LinearTerm {
@@ -1455,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn swizzle_envelope_separates_stages_and_prunes_disjoint_writers() {
+    fn swizzle_envelope_separates_stages() {
         let bounds = vec![VarIntervalBound {
             var_id: 0,
             scope: VarScope::ThreadLocal,
@@ -1483,118 +1065,23 @@ mod tests {
             swizzle_aligned_envelope(&s0, 16, SwizzleKind::Pad16B, &bounds),
             None
         );
-
-        let disj_ob = ArithObligation::SharedAccessDisjoint {
-            site_id: 1,
-            hazard: SharedHazardKind::WriteDisjoint,
-            region_id: 0,
-            byte_offset: s0.duplicate(),
-            width_bytes: 16,
-            swizzle: SwizzleKind::Xor128B,
-            swizzle_row: None,
-            guards: Vec::new(),
-            other_site_id: 2,
-            other_byte_offset: s1.duplicate(),
-            other_width_bytes: 16,
-            other_swizzle: SwizzleKind::Xor128B,
-            other_swizzle_row: None,
-            other_guards: Vec::new(),
-            is_cluster: false,
-            require_distinct_threads: false,
-            atomic_same_addr_ok: false,
-        };
-        assert!(fast_is_proved(&disj_ob, &bounds, &vec![(0, 32768)]));
-
-        let writers = vec![
-            SharedWriteSpec {
-                site_id: 1,
-                byte_offset: s0.duplicate(),
-                width_bytes: 16,
-                swizzle: SwizzleKind::Xor128B,
-                swizzle_row: None,
-                guards: Vec::new(),
-                is_cluster: false,
-                dest_rank: None,
-            },
-            SharedWriteSpec {
-                site_id: 2,
-                byte_offset: s1.duplicate(),
-                width_bytes: 16,
-                swizzle: SwizzleKind::Xor128B,
-                swizzle_row: None,
-                guards: Vec::new(),
-                is_cluster: false,
-                dest_rank: None,
-            },
-        ];
-        let pruned = fast_prune_shared_writers(&s0, 16, SwizzleKind::Xor128B, &writers, &bounds);
-        assert_eq!(pruned.len(), 1);
-        assert_eq!(pruned[0].site_id, 1);
-    }
-
-    #[test]
-    fn shared_in_bounds_tma_aligned_and_global_in_bounds_discharge_and_fail_closed() {
-        let bounds = vec![
-            VarIntervalBound {
-                var_id: 0,
-                scope: VarScope::ThreadLocal,
-                lo: 0,
-                hi: 127,
-            },
-            VarIntervalBound {
-                var_id: 1,
-                scope: VarScope::CtaUniform,
-                lo: 256,
-                hi: 1024,
-            },
-        ];
-        let off = LinearExpr {
-            terms: vec![term(16, 0, VarScope::ThreadLocal)],
-            constant: 64,
-        };
-        let smem_ok = ArithObligation::SharedInBounds {
-            site_id: 1,
-            region_id: 0,
-            byte_offset: off.duplicate(),
-            width_bytes: 16,
-            smem_limit: 4096,
-            guards: Vec::new(),
-        };
-        assert!(fast_is_proved(&smem_ok, &bounds, &vec![(0, 4096)]));
-        // Unknown region must remain unproved (fail closed).
-        let smem_unknown = ArithObligation::SharedInBounds {
-            site_id: 1,
-            region_id: 99,
-            byte_offset: off.duplicate(),
-            width_bytes: 16,
-            smem_limit: 4096,
-            guards: Vec::new(),
-        };
-        assert!(!fast_is_proved(&smem_unknown, &bounds, &vec![(0, 4096)]));
-        let align_ok = ArithObligation::TmaAligned {
-            site_id: 2,
-            expr: off.duplicate(),
-            align_bytes: 16,
-            guards: Vec::new(),
-        };
-        assert!(fast_is_proved(&align_ok, &bounds, &vec![(0, 4096)]));
-        let align_bad = ArithObligation::TmaAligned {
-            site_id: 3,
-            expr: off.duplicate(),
-            align_bytes: 32,
-            guards: Vec::new(),
-        };
-        assert!(!fast_is_proved(&align_bad, &bounds, &vec![(0, 4096)]));
-        // Symbolic GlobalInBounds: coord = var0 (0..=127), dim = var1 (256..=1024), box=4, stride=1.
-        let gib_ok = ArithObligation::GlobalInBounds {
-            site_id: 4,
-            buf_id: 0,
-            dims: vec![LinearExpr::single_var(1, VarScope::CtaUniform)],
-            coords: vec![LinearExpr::single_var(0, VarScope::ThreadLocal)],
-            box_dims: vec![4],
-            elem_strides: vec![1],
-            guards: Vec::new(),
-        };
-        assert!(fast_is_proved(&gib_ok, &bounds, &vec![]));
+        assert!(spans_phys_disjoint_any_env(
+            &s0,
+            16,
+            SwizzleKind::Xor128B,
+            &s1,
+            16,
+            SwizzleKind::Xor128B,
+            &bounds
+        ));
+        assert!(!spans_phys_disjoint_any_env(
+            &s0,
+            16,
+            SwizzleKind::Xor128B,
+            &s0,
+            16,
+            SwizzleKind::Xor128B,
+            &bounds
+        ));
     }
 }

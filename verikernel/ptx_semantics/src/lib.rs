@@ -1,5 +1,4 @@
-//! Minimal human-audited canonical PTX-IR, operational execution axioms, PTX 8.7 byte syntax
-//! axioms, and top-level Target Theorems (Theorem 1 & Theorem 2) for VeriKernel.
+//! Canonical PTX IR, execution semantics, structural lowering and PTX 8.7 byte syntax.
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg_attr(

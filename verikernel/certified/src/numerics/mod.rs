@@ -22,7 +22,10 @@ pub use dyadic::{
     dy_range_abs_max, dy_range_abs_min, dy_sub_down, dy_sub_up, CoreDy, CORE_DY_MAX_EXP,
     CORE_DY_MAX_MANTISSA_BITS, CORE_DY_MIN_EXP,
 };
-pub use envelope::{core_env_tighten, scale_const_nonneg, shift_abs_nonneg, CoreErrorEnvelope};
+pub use envelope::{
+    core_env_tighten, envelope_within_limit, scale_const_nonneg, shift_abs_nonneg,
+    CoreErrorEnvelope,
+};
 pub use minmax_op::err_minmax;
 pub use mma_dot::err_mma_dot_scale;
 pub use mma_step::err_mma_step;
@@ -35,7 +38,7 @@ pub use dyadic::{
     lemma_dy_to_rat_wf, lemma_dy_zero_one_rat,
 };
 #[cfg(verus_only)]
-pub use envelope::{env_sound, env_wf};
+pub use envelope::{env_sound, env_wf, lemma_pointwise_tolerance};
 #[cfg(verus_only)]
 pub use mma_dot::{rat_sum, seq_env_sound};
 #[cfg(verus_only)]
@@ -173,6 +176,15 @@ mod tests {
             mag_abs: core_dy_zero(),
             max_abs_err: dy(1, -22),
         };
+        assert!(envelope_within_limit(base, core_dy_from_int(5)));
+        assert!(!envelope_within_limit(base, core_dy_from_int(4)));
+        assert!(!envelope_within_limit(
+            CoreErrorEnvelope {
+                max_abs_err: core_dy_from_int(-1),
+                ..base
+            },
+            core_dy_from_int(5)
+        ));
         let composed = compose_local_error(base, dy(1, -24), dy(1, -150)).expect("compose");
         assert!(dy_le(composed.exact_rel, dy(3, -24)));
 

@@ -219,8 +219,8 @@ pub open spec fn spec_inst_regs_and_arch_ok(
 
 /// Structural check that every instruction operand and structured control-flow register
 /// (`iv`, `limit`, condition/branch predicate) in `body` is in bounds and uses instructions
-/// legal for `hw`. Loop-carried state registers are validated separately by the certified
-/// program well-formedness spec.
+/// legal for `hw`. Loop-carried state annotations are not instruction operands and
+/// do not participate in this predicate.
 pub open spec fn spec_body_regs_and_arch_ok(
     body: Seq<KernelStmt>,
     p: &KernelProgram,
@@ -258,77 +258,7 @@ pub open spec fn spec_program_regs_and_arch_valid(
 }
 
 // ============================================================================
-// 2. Output Envelope, Attention Denominator & Domain Predicates
-// ============================================================================
-/// Concrete pointwise tolerance satisfaction for every value enclosed by `env`.
-pub open spec fn spec_envelope_satisfies_tolerance(
-    env: CoreErrorEnvelope,
-    tol: CoreTolerance,
-) -> bool {
-    env_wf(env) && forall|h: SpecRat, x: SpecRat, m: SpecRat| #[trigger]
-        env_sound(env, h, x, m) ==> spec_tolerance_satisfied(tol, h, x, m)
-}
-
-/// Concrete finiteness enclosure: every hardware value in `env` lies within `hw.f32_max_finite`.
-pub open spec fn spec_envelope_finite(env: CoreErrorEnvelope, hw: HwNumericProfile) -> bool {
-    let ideal_max = rat_max(rat_abs(dy_to_rat(env.ideal_lo)), rat_abs(dy_to_rat(env.ideal_hi)));
-    env_wf(env) && rat_le(
-        rat_add(ideal_max, dy_to_rat(env.max_abs_err)),
-        dy_to_rat(hw.f32_max_finite),
-    )
-}
-
-/// Concrete output-buffer contract under `env` and `hw`: well-formed envelope, required
-/// finiteness, and pointwise tolerance for every writable output buffer that declares one.
-pub open spec fn spec_output_envelope_ok(
-    s: CoreOpSpec,
-    hw: HwNumericProfile,
-    env: CoreErrorEnvelope,
-) -> bool {
-    &&& env_wf(env)
-    &&& (!s.require_finite || spec_envelope_finite(env, hw))
-    &&& (forall|bi: int|
-        0 <= bi < s.buffers@.len() ==> {
-            let b = #[trigger] s.buffers@[bi];
-            b.writable && b.buf_id == spec_output_buf_id(s.op) ==> match b.tolerance {
-                Some(tol) => spec_envelope_satisfies_tolerance(env, tol),
-                None => true,
-            }
-        })
-}
-
-/// Attention denominator lower-bound constraint relative to the profile's `ex2.approx` error
-/// terms: `0 < l_min <= 1 - (ex2_approx_rel + ex2_approx_abs)`.
-pub open spec fn spec_attn_denom_lb_valid(hw: HwNumericProfile, l_min: CoreDy) -> bool {
-    &&& l_min.m > 0
-    &&& rat_lt(rat_zero(), dy_to_rat(l_min))
-    &&& rat_le(
-        dy_to_rat(l_min),
-        rat_sub(rat_one(), rat_add(dy_to_rat(hw.ex2_approx_rel), dy_to_rat(hw.ex2_approx_abs))),
-    )
-}
-
-/// Positive launch grid and declared output buffer extents for every valid dimension valuation.
-pub open spec fn spec_output_domain_valid(s: CoreOpSpec, l: CoreLaunch) -> bool {
-    forall|dim_env: spec_fn(u32) -> int|
-        spec_dim_env_valid(s, dim_env) ==> {
-            &&& spec_eval_dim_expr(l.grid[0], dim_env) > 0
-            &&& spec_eval_dim_expr(l.grid[1], dim_env) > 0
-            &&& spec_eval_dim_expr(l.grid[2], dim_env) > 0
-            &&& forall|bi: int|
-                0 <= bi < s.buffers@.len() ==> {
-                    let b = #[trigger] s.buffers@[bi];
-                    b.writable && b.buf_id == spec_output_buf_id(s.op) ==> forall|a: int|
-                        0 <= a < b.dims@.len() ==> spec_eval_dim_expr(
-                            #[trigger] b.dims@[a],
-                            dim_env,
-                        ) > 0
-                }
-        }
-}
-
-// ============================================================================
-// 3. Structured-to-Flat Control-Flow Lowering Spec (Theorem 2)
+// 2. Structured-to-Flat Control-Flow Lowering
 // ============================================================================
 /// Exact fresh-label count required to lower a statement sequence.
 pub open spec fn spec_label_need(body: Seq<KernelStmt>) -> nat
@@ -549,7 +479,7 @@ pub open spec fn spec_ast_refines_program(
 }
 
 // ============================================================================
-// 4. Label Disjointness & Branch Scoping
+// 3. Label Disjointness & Branch Scoping
 // ============================================================================
 /// Every `FlatPtxLine::Label { id }` in `lines` lies strictly within `[lo, hi)`.
 pub open spec fn spec_labels_in_range(lines: Seq<FlatPtxLine>, lo: nat, hi: nat) -> bool {

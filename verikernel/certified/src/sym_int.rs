@@ -1,5 +1,4 @@
 //! Checked unsigned register expressions and exact coordinate recovery.
-use super::types::*;
 use crate::ir_aux::{LinearExpr, LinearTerm, VarScope};
 #[cfg(verus_only)]
 use crate::lifting::eval_linear_expr;
@@ -11,6 +10,10 @@ use crate::linear::{lemma_eval_linear_terms_push, vars_within_bounds};
 use crate::swizzle::check_swizzle_layout;
 #[cfg(verus_only)]
 use crate::swizzle::*;
+use verikernel_ptx_semantics::ir::*;
+use verikernel_spec_model::{
+    opspec::DimBound, CmpOp, CoreLaunch, CoreParamKind, DimExpr, SwizzleKind,
+};
 #[cfg(verus_only)]
 use vstd::arithmetic::{div_mod::*, mul::*, power2::*};
 use vstd::prelude::*;
@@ -585,7 +588,7 @@ pub open spec fn grid_axis(e: IntEvalEnv, i: SpecialReg, n: SpecialReg, d: DimEx
 
 /// The valuation represents one thread of the launch. The grid id and extent
 /// are correlated even when the symbolic dimension has a non-singleton range.
-pub open spec fn launch_valuation(e: IntEvalEnv, l: CoreLaunch, o: CoreOpSpec) -> bool {
+pub open spec fn launch_valuation(e: IntEvalEnv, l: CoreLaunch, dims: Vec<DimBound>) -> bool {
     &&& 0 <= (e.special)(SpecialReg::TidX) < l.block[0]
     &&& 0 <= (e.special)(SpecialReg::TidY) < l.block[1]
     &&& 0 <= (e.special)(SpecialReg::TidZ) < l.block[2]
@@ -594,9 +597,9 @@ pub open spec fn launch_valuation(e: IntEvalEnv, l: CoreLaunch, o: CoreOpSpec) -
     &&& grid_axis(e, SpecialReg::CtaIdY, SpecialReg::NCtaIdY, l.grid[1])
     &&& grid_axis(e, SpecialReg::CtaIdZ, SpecialReg::NCtaIdZ, l.grid[2])
     &&& forall|i: int|
-        0 <= i < o.dims@.len() ==> {
-            let d = #[trigger] o.dims@[i];
-            d.min <= (e.dim)(d.dim_id) <= d.max
+        0 <= i < dims@.len() && i <= u32::MAX ==> {
+            let d = #[trigger] dims@[i];
+            d.min <= (e.dim)(i as u32) <= d.max
         }
     &&& forall|i: int|
         0 <= i < l.shared_regions@.len() ==> {
@@ -612,37 +615,29 @@ pub open spec fn launch_valuation(e: IntEvalEnv, l: CoreLaunch, o: CoreOpSpec) -
         }
 }
 
-fn dim_bounds(o: &CoreOpSpec, id: u32) -> (res: Option<(i64, i64)>)
+fn dim_bounds(dims: &Vec<DimBound>, id: u32) -> (res: Option<(i64, i64)>)
     ensures
         match res {
             Some((lo, hi)) => 0 <= lo <= hi <= u32::MAX && (forall|e: IntEvalEnv, l: CoreLaunch|
              #[trigger]
-                launch_valuation(e, l, *o) ==> lo <= (e.dim)(id) <= hi),
+                launch_valuation(e, l, *dims) ==> lo <= (e.dim)(id) <= hi),
             None => true,
         },
 {
-    let mut i = 0;
-    while i < o.dims.len()
-        invariant
-            i <= o.dims@.len(),
-        decreases o.dims@.len() - i,
-    {
-        let d = o.dims[i];
-        if d.dim_id == id {
-            if d.min > d.max || d.max > u32::MAX as u64 || d.multiple_of == 0 {
-                return None;
-            }
-            return Some((d.min as i64, d.max as i64));
-        }
-        i = i + 1;
+    if id as usize >= dims.len() {
+        return None;
     }
-    None
+    let d = dims[id as usize];
+    if d.min > d.max || d.max > u32::MAX as u64 || d.multiple_of == 0 {
+        return None;
+    }
+    Some((d.min as i64, d.max as i64))
 }
 
-fn grid_max(o: &CoreOpSpec, d: DimExpr) -> (res: Option<i64>)
+fn grid_max(dims: &Vec<DimBound>, d: DimExpr) -> (res: Option<i64>)
     ensures
         res is Some ==> (forall|e: IntEvalEnv, l: CoreLaunch| #[trigger]
-            launch_valuation(e, l, *o) ==> grid_extent(d, e) <= res->Some_0),
+            launch_valuation(e, l, *dims) ==> grid_extent(d, e) <= res->Some_0),
 {
     match d {
         DimExpr::Const { val } => if val <= u32::MAX as u64 {
@@ -650,12 +645,12 @@ fn grid_max(o: &CoreOpSpec, d: DimExpr) -> (res: Option<i64>)
         } else {
             None
         },
-        DimExpr::Dim { dim_id } => Some(dim_bounds(o, dim_id)?.1),
+        DimExpr::Dim { dim_id } => Some(dim_bounds(dims, dim_id)?.1),
         DimExpr::DivConst { dim_id, divisor } | DimExpr::CdivConst { dim_id, divisor } => {
             if divisor == 0 || divisor > u32::MAX as u64 {
                 return None;
             }
-            let hi = dim_bounds(o, dim_id)?.1;
+            let hi = dim_bounds(dims, dim_id)?.1;
             let div = divisor as i64;
             let bump = if matches!(d,DimExpr::CdivConst {..}) {
                 div - 1
@@ -664,7 +659,7 @@ fn grid_max(o: &CoreOpSpec, d: DimExpr) -> (res: Option<i64>)
             };
             proof {
                 assert forall|e: IntEvalEnv, l: CoreLaunch| #[trigger]
-                    launch_valuation(e, l, *o) implies grid_extent(d, e) <= (hi + bump)
+                    launch_valuation(e, l, *dims) implies grid_extent(d, e) <= (hi + bump)
                     / div as int by {
                     lemma_div_is_ordered((e.dim)(dim_id) + bump, hi + bump, div as int);
                 }
@@ -689,24 +684,24 @@ fn source(expr: SymInt, lo: i64, hi: i64, align: u32) -> (res: Option<IntFact>)
     Some(IntFact { expr, lo, hi, align_pow2: align })
 }
 
-fn special(l: &CoreLaunch, o: &CoreOpSpec, s: SpecialReg) -> (res: Option<IntFact>)
+fn special(l: &CoreLaunch, dims: &Vec<DimBound>, s: SpecialReg) -> (res: Option<IntFact>)
     ensures
         res is Some ==> unsigned(res->Some_0) && res->Some_0.expr == SymInt::Special(s) && (forall|
             e: IntEvalEnv,
         |
-            launch_valuation(e, *l, *o) ==> #[trigger] spec_int_fact_sound(res->Some_0, e)),
+            launch_valuation(e, *l, *dims) ==> #[trigger] spec_int_fact_sound(res->Some_0, e)),
 {
     let (lo, extent) = match s {
         SpecialReg::TidX => (0, l.block[0] as i64),
         SpecialReg::TidY => (0, l.block[1] as i64),
         SpecialReg::TidZ => (0, l.block[2] as i64),
         SpecialReg::LaneId => (0, 32),
-        SpecialReg::CtaIdX => (0, grid_max(o, l.grid[0])?),
-        SpecialReg::CtaIdY => (0, grid_max(o, l.grid[1])?),
-        SpecialReg::CtaIdZ => (0, grid_max(o, l.grid[2])?),
-        SpecialReg::NCtaIdX => (1, grid_max(o, l.grid[0])?),
-        SpecialReg::NCtaIdY => (1, grid_max(o, l.grid[1])?),
-        SpecialReg::NCtaIdZ => (1, grid_max(o, l.grid[2])?),
+        SpecialReg::CtaIdX => (0, grid_max(dims, l.grid[0])?),
+        SpecialReg::CtaIdY => (0, grid_max(dims, l.grid[1])?),
+        SpecialReg::CtaIdZ => (0, grid_max(dims, l.grid[2])?),
+        SpecialReg::NCtaIdX => (1, grid_max(dims, l.grid[0])?),
+        SpecialReg::NCtaIdY => (1, grid_max(dims, l.grid[1])?),
+        SpecialReg::NCtaIdZ => (1, grid_max(dims, l.grid[2])?),
     };
     if extent <= 0 {
         return None;
@@ -747,8 +742,8 @@ fn smem(l: &CoreLaunch, id: u32) -> (res: Option<IntFact>)
     ensures
         res is Some ==> unsigned(res->Some_0) && res->Some_0.expr == (SymInt::SmemRegionBase {
             region_id: id,
-        }) && (forall|e: IntEvalEnv, o: CoreOpSpec| #[trigger]
-            launch_valuation(e, *l, o) ==> spec_int_fact_sound(res->Some_0, e)),
+        }) && (forall|e: IntEvalEnv, dims: Vec<DimBound>| #[trigger]
+            launch_valuation(e, *l, dims) ==> spec_int_fact_sound(res->Some_0, e)),
 {
     let mut i = 0;
     while i < l.shared_regions.len()
@@ -998,9 +993,9 @@ fn subtract(a: IntFact, b: IntFact) -> (res: Option<IntFact>)
         res is Some ==> unsigned(res->Some_0) && (forall|
             e: IntEvalEnv,
             l: CoreLaunch,
-            o: CoreOpSpec,
+            dims: Vec<DimBound>,
         | #[trigger]
-            launch_valuation(e, l, o) && spec_int_fact_sound(a, e) && spec_int_fact_sound(b, e)
+            launch_valuation(e, l, dims) && spec_int_fact_sound(a, e) && spec_int_fact_sound(b, e)
                 ==> spec_int_fact_sound(res->Some_0, e) && eval_sym_int(res->Some_0.expr, e)
                 == eval_sym_int(a.expr, e) - eval_sym_int(b.expr, e)),
 {
@@ -1450,35 +1445,33 @@ fn predicate(s: &SymIntEnv, inst: &KernelInst) -> (res: Option<PredFact>)
     }
 }
 
-fn scalar(l: &CoreLaunch, o: &CoreOpSpec, id: u32) -> (res: Option<IntFact>)
+fn scalar(l: &CoreLaunch, dims: &Vec<DimBound>, id: u32) -> (res: Option<IntFact>)
     ensures
         res is Some ==> unsigned(res->Some_0) && (forall|e: IntEvalEnv|
-            launch_valuation(e, *l, *o) ==> #[trigger] spec_int_fact_sound(res->Some_0, e)),
+            launch_valuation(e, *l, *dims) ==> #[trigger] spec_int_fact_sound(res->Some_0, e)),
 {
     let CoreParamKind::ScalarDim { dim_id } = binding(l, id)? else {
         return None;
     };
-    let (lo, hi) = dim_bounds(o, dim_id)?;
+    let (lo, hi) = dim_bounds(dims, dim_id)?;
     source(SymInt::DimParam { dim_id }, lo, hi, 1)
 }
 
-fn transfer(s: &SymIntEnv, inst: &KernelInst, l: &CoreLaunch, o: &CoreOpSpec) -> (res: Option<
+fn transfer(s: &SymIntEnv, inst: &KernelInst, l: &CoreLaunch, dims: &Vec<DimBound>) -> (res: Option<
     IntFact,
 >)
     ensures
         res is Some ==> unsigned(res->Some_0) && (forall|e: IntEvalEnv|
-            spec_env_sound(*s, e) && launch_valuation(e, *l, *o) ==> #[trigger] spec_int_fact_sound(
-                res->Some_0,
-                e,
-            )),
+            spec_env_sound(*s, e) && launch_valuation(e, *l, *dims)
+                ==> #[trigger] spec_int_fact_sound(res->Some_0, e)),
 {
     hide(spec_env_sound);
     hide(launch_valuation);
     hide(spec_int_fact_sound);
     hide(eval_sym_int);
     match inst {
-        KernelInst::ReadSpecial { reg, .. } => special(l, o, *reg),
-        KernelInst::LoadParamU32 { param_id, .. } => scalar(l, o, *param_id),
+        KernelInst::ReadSpecial { reg, .. } => special(l, dims, *reg),
+        KernelInst::LoadParamU32 { param_id, .. } => scalar(l, dims, *param_id),
         KernelInst::SmemBase { region_id, .. } => smem(l, *region_id),
         KernelInst::MovU32 { src_u32, .. } => operand(s, *src_u32),
         KernelInst::AddU32 { lhs_r, rhs_u32, .. } => add(read_r(s, *lhs_r)?, operand(s, *rhs_u32)?),
@@ -1512,20 +1505,13 @@ fn transfer(s: &SymIntEnv, inst: &KernelInst, l: &CoreLaunch, o: &CoreOpSpec) ->
     }
 }
 
-fn invalid_reg() -> CheckRejection {
-    reject(RejectVerdict::Fail, CheckDomain::Contract, 0, RejectCode::InvalidRegisterIndex)
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum TransferError {
+    InvalidRegisterIndex,
+    UnsupportedInstruction,
 }
 
-fn unsupported() -> CheckRejection {
-    reject(
-        RejectVerdict::Inconclusive,
-        CheckDomain::Functional,
-        0,
-        RejectCode::UnsupportedInstructionPattern,
-    )
-}
-
-fn write_r(s: &mut SymIntEnv, dst: Reg32, x: Option<IntFact>) -> (res: Result<(), CheckRejection>)
+fn write_r(s: &mut SymIntEnv, dst: Reg32, x: Option<IntFact>) -> (res: Result<(), TransferError>)
     ensures
         final(s).r@.len() == old(s).r@.len(),
         final(s).p@ == old(s).p@,
@@ -1541,7 +1527,7 @@ fn write_r(s: &mut SymIntEnv, dst: Reg32, x: Option<IntFact>) -> (res: Result<()
             )) ==> #[trigger] spec_env_sound(*final(s), e),
 {
     if dst.id as usize >= s.r.len() {
-        return Err(invalid_reg());
+        return Err(TransferError::InvalidRegisterIndex);
     }
     s.r.set(dst.id as usize, x);
     proof {
@@ -1569,14 +1555,14 @@ pub fn step_int_inst(
     env: &mut SymIntEnv,
     inst: &KernelInst,
     launch: &CoreLaunch,
-    spec: &CoreOpSpec,
-) -> (res: Result<(), CheckRejection>)
+    dims: &Vec<DimBound>,
+) -> (res: Result<(), TransferError>)
     ensures
         final(env).r@.len() == old(env).r@.len(),
         final(env).rd@.len() == old(env).rd@.len(),
         final(env).p@.len() == old(env).p@.len(),
         forall|e: IntEvalEnv|
-            spec_env_sound(*old(env), e) && launch_valuation(e, *launch, *spec)
+            spec_env_sound(*old(env), e) && launch_valuation(e, *launch, *dims)
                 ==> #[trigger] spec_env_sound(*final(env), e),
         res is Ok ==> match *inst {
             KernelInst::SetpU32 { dst_p, op, .. } => dst_p.id < final(env).p@.len()
@@ -1600,8 +1586,8 @@ pub fn step_int_inst(
         | KernelInst::AndB32 { dst_r, .. }
         | KernelInst::XorB32 { dst_r, .. }
         | KernelInst::SelpU32 { dst_r, .. } => {
-            let Some(x) = transfer(env, inst, launch, spec) else {
-                return Err(unsupported());
+            let Some(x) = transfer(env, inst, launch, dims) else {
+                return Err(TransferError::UnsupportedInstruction);
             };
             write_r(env, *dst_r, Some(x))
         },
@@ -1613,21 +1599,21 @@ pub fn step_int_inst(
         | KernelInst::AddU64Imm { dst_rd, .. }
         | KernelInst::MulWideU32 { dst_rd, .. } => {
             if dst_rd.id as usize >= env.rd.len() {
-                return Err(invalid_reg());
+                return Err(TransferError::InvalidRegisterIndex);
             }
             let Some(x) = wide(env, inst, launch) else {
-                return Err(unsupported());
+                return Err(TransferError::UnsupportedInstruction);
             };
             env.rd.set(dst_rd.id as usize, Some(x));
             Ok(())
         },
         KernelInst::SetpU32 { dst_p, .. } | KernelInst::MbarrierWaitParity { pred: dst_p, .. } => {
             if dst_p.id as usize >= env.p.len() {
-                return Err(invalid_reg());
+                return Err(TransferError::InvalidRegisterIndex);
             }
             let x = predicate(env, inst);
             if x.is_none() && !matches!(inst,KernelInst::MbarrierWaitParity {..}) {
-                return Err(unsupported());
+                return Err(TransferError::UnsupportedInstruction);
             }
             env.p.set(dst_p.id as usize, x);
             Ok(())
@@ -1703,7 +1689,8 @@ proof fn lemma_xor_field(x: u32, m: u32)
             y == x ^ (m << 4),
     ;
     let a = (x / 16 % 8) as u32;
-    assert(y / 16 % 8 == a ^ m) by (bit_vector)
+    assert(y / 16 % 8 == a ^ m && y / 16 % 4 == (a ^ m) % 4 && y / 16 % 2 == (a ^ m) % 2 && x / 16
+        % 4 == a % 4 && x / 16 % 2 == a % 2) by (bit_vector)
         requires
             m < 8,
             y == x ^ (m << 4),
@@ -1712,7 +1699,7 @@ proof fn lemma_xor_field(x: u32, m: u32)
     lemma_small_xor(a, m);
 }
 
-pub(super) open spec fn spec_tma_align(kind: SwizzleKind) -> u32 {
+spec fn spec_tma_align(kind: SwizzleKind) -> u32 {
     match kind {
         SwizzleKind::Xor32B => 256,
         SwizzleKind::Xor64B => 512,
@@ -1721,7 +1708,7 @@ pub(super) open spec fn spec_tma_align(kind: SwizzleKind) -> u32 {
     }
 }
 
-pub(super) fn tma_align(kind: SwizzleKind) -> (align: u32)
+fn tma_align(kind: SwizzleKind) -> (align: u32)
     ensures
         align > 0,
     returns
@@ -2547,12 +2534,11 @@ pub fn verify_xor_swizzle_recovery(
         return None;
     }
     if region_align == 0 || region_align % align != 0 || addr_fact.lo < 0 || addr_fact.hi
-        < addr_fact.lo || addr_fact.hi > u32::MAX as i64 || check_swizzle_layout(
+        < addr_fact.lo || addr_fact.hi > u32::MAX as i64 || !check_swizzle_layout(
         swizzle,
         1,
         row_bytes,
-        0,
-    ).is_err() {
+    ) {
         return None;
     }
     let d = decode_flat(&addr_fact.expr, swizzle, row_bytes, align as i64)?;
@@ -2579,8 +2565,7 @@ pub fn verify_xor_swizzle_recovery(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::numerics::CoreDy;
-    use verikernel_spec_model::{DType, TargetArch};
+    use verikernel_spec_model::{CoreParamDecl, CoreSharedDecl, SharedElemKind, TargetArch};
     use KernelInst::*;
 
     fn r(id: u32) -> Reg32 {
@@ -2644,8 +2629,8 @@ mod tests {
         s.r[i].as_ref().unwrap()
     }
 
-    fn run(s: &mut SymIntEnv, code: &[KernelInst]) -> Result<(), CheckRejection> {
-        let dim_id = 4;
+    fn run(s: &mut SymIntEnv, code: &[KernelInst]) -> Result<(), TransferError> {
+        let dim_id = 0;
         let launch = CoreLaunch {
             entry_name: b"test".to_vec(),
             target_arch: TargetArch::Sm90a,
@@ -2678,27 +2663,13 @@ mod tests {
                 elem_kind: SharedElemKind::B8,
             }],
         };
-        let spec = CoreOpSpec {
-            op: CoreOpKind::ElementwiseScaleAdd {
-                in_a_buf: 0,
-                in_b_buf: None,
-                out_buf: 1,
-                len_dim: dim_id,
-                scale: CoreDy { m: 1, e: 0 },
-                out_cast: None,
-            },
-            dims: vec![CoreDimBound {
-                dim_id,
-                min: 128,
-                max: 16384,
-                multiple_of: 128,
-            }],
-            buffers: vec![],
-            min_acc_dtype: DType::F32,
-            require_finite: true,
-        };
+        let dims = vec![DimBound {
+            min: 128,
+            max: 16384,
+            multiple_of: 128,
+        }];
         for inst in code {
-            step_int_inst(s, inst, &launch, &spec)?;
+            step_int_inst(s, inst, &launch, &dims)?;
         }
         Ok(())
     }
@@ -2778,13 +2749,13 @@ mod tests {
         assert_eq!(fact(&s, 9).hi, 15);
         assert!(verify_causal_bound_expr(
             fact(&s, 8),
-            4,
+            0,
             &fact(&s, 5).expr,
             128
         ));
         assert!(!verify_causal_bound_expr(
             fact(&s, 8),
-            4,
+            0,
             &fact(&s, 5).expr,
             64
         ));

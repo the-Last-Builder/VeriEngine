@@ -519,6 +519,8 @@ proof fn lemma_err_mma_step_finalize(
 
 /// Applies one `mma.sync` BFMA step's pre-cancellation truncation and output rounding
 /// error `|h - z| <= step_rel * (m_star + |z - x_star|) + step_abs_eff` to unrounded `sum`.
+/// This is conditional arithmetic: the coefficients do not establish a hardware bound.
+/// A physical step must independently justify both terms, including subnormal error.
 /// Fails closed to `None` when `step_rel < 0` or `step_abs_eff < 0`.
 pub fn err_mma_step(
     sum: CoreErrorEnvelope,

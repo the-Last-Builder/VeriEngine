@@ -1,6 +1,6 @@
 //! Verified 2D-to-1D row-major flattening and byte-denominated conflict-free shared-memory
 //! swizzle theorems for all four non-linear canonical layouts (`Pad16B`, `Xor32B`, `Xor64B`, `Xor128B`).
-use crate::types::{reject, CheckDomain, CheckRejection, RejectCode, RejectVerdict, SwizzleKind};
+use verikernel_spec_model::SwizzleKind;
 #[cfg(verus_only)]
 use vstd::arithmetic::mul::{
     lemma_mul_inequality, lemma_mul_is_associative, lemma_mul_is_commutative,
@@ -574,20 +574,19 @@ pub open spec fn swizzle_geometry_valid(kind: SwizzleKind, rows: int, row_bytes:
 
 /// Verified executable check validating byte-denominated swizzle geometry and linking every
 /// layout directly to its bank-conflict-freedom and bijectivity theorem.
-pub fn check_swizzle_layout(kind: SwizzleKind, rows: u32, row_bytes: u32, site_id: u32) -> (res:
-    Result<(), CheckRejection>)
+pub fn check_swizzle_layout(kind: SwizzleKind, rows: u32, row_bytes: u32) -> (res: bool)
     ensures
-        res is Ok <==> swizzle_geometry_valid(kind, rows as int, row_bytes as int),
-        res is Ok && matches!(kind, SwizzleKind::Linear) ==> (forall|r1: int, r2: int|
+        res <==> swizzle_geometry_valid(kind, rows as int, row_bytes as int),
+        res && matches!(kind, SwizzleKind::Linear) ==> (forall|r1: int, r2: int|
             0 <= r1 < 8 && 0 <= r2 < 8 && r1 != r2 ==> #[trigger] linear_bank_group(
                 r1,
                 row_bytes as int,
             ) != #[trigger] linear_bank_group(r2, row_bytes as int)),
-        res is Ok && matches!(kind, SwizzleKind::Xor32B) ==> (forall|r1: int, r2: int, c: int|
+        res && matches!(kind, SwizzleKind::Xor32B) ==> (forall|r1: int, r2: int, c: int|
             0 <= r1 < 2 && 0 <= r2 < 2 && r1 != r2 && 0 <= c < 2 ==> xor1(c, r1) != xor1(c, r2)),
-        res is Ok && matches!(kind, SwizzleKind::Xor64B) ==> (forall|r1: int, r2: int, c: int|
+        res && matches!(kind, SwizzleKind::Xor64B) ==> (forall|r1: int, r2: int, c: int|
             0 <= r1 < 4 && 0 <= r2 < 4 && r1 != r2 && 0 <= c < 4 ==> xor2(c, r1) != xor2(c, r2)),
-        res is Ok && matches!(kind, SwizzleKind::Xor128B) ==> (forall|r1: int, r2: int, c: int|
+        res && matches!(kind, SwizzleKind::Xor128B) ==> (forall|r1: int, r2: int, c: int|
             0 <= r1 < 8 && 0 <= r2 < 8 && r1 != r2 && 0 <= c < 8 ==> xor3(c, r1) != xor3(c, r2))
             && (forall|r1: int, c1: int, r2: int, c2: int|
             0 <= r1 < rows as int && 0 <= c1 < (row_bytes as int) / 16 && 0 <= r2 < rows as int && 0
@@ -597,21 +596,14 @@ pub fn check_swizzle_layout(kind: SwizzleKind, rows: u32, row_bytes: u32, site_i
                 (row_bytes as int) / 16,
             ) == #[trigger] swizzle_xor128b_chunk(r2, c2, (row_bytes as int) / 16) ==> (r1 == r2
                 && c1 == c2))),
-        res is Ok && matches!(kind, SwizzleKind::Pad16B) ==> (forall|r1: int, r2: int|
+        res && matches!(kind, SwizzleKind::Pad16B) ==> (forall|r1: int, r2: int|
             0 <= r1 < 8 && 0 <= r2 < 8 && r1 != r2 ==> #[trigger] pad16b_bank_group(
                 r1,
                 row_bytes as int,
             ) != #[trigger] pad16b_bank_group(r2, row_bytes as int)),
 {
     if rows == 0 || row_bytes == 0 {
-        return Err(
-            reject(
-                RejectVerdict::Fail,
-                CheckDomain::Memory,
-                site_id,
-                RejectCode::SwizzleLayoutMismatch,
-            ),
-        );
+        return false;
     }
     let ok = match kind {
         SwizzleKind::Linear => row_bytes % 32 == 16,
@@ -621,14 +613,7 @@ pub fn check_swizzle_layout(kind: SwizzleKind, rows: u32, row_bytes: u32, site_i
         SwizzleKind::Xor128B => row_bytes % 128 == 0,
     };
     if !ok {
-        return Err(
-            reject(
-                RejectVerdict::Fail,
-                CheckDomain::Memory,
-                site_id,
-                RejectCode::SwizzleLayoutMismatch,
-            ),
-        );
+        return false;
     }
     proof {
         match kind {
@@ -691,7 +676,7 @@ pub fn check_swizzle_layout(kind: SwizzleKind, rows: u32, row_bytes: u32, site_i
             },
         }
     }
-    Ok(())
+    true
 }
 
 } // verus!

@@ -1,6 +1,6 @@
 //! Verified checked affine expression algebra, interval bounds, Granlund-Montgomery
 //! magic-division certification, and mixed-radix bounded equality folding.
-use crate::ir_aux::{LinearExpr, LinearTerm, VarScope};
+pub use crate::ir_aux::{LinearExpr, LinearTerm, VarScope};
 #[cfg(verus_only)]
 use crate::lifting::{eval_linear_expr, eval_linear_terms};
 use verikernel_spec_model::CmpOp;

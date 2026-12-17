@@ -1,8 +1,6 @@
 //! Exact rational scalar expressions (`CoreMathExpr`), checked rational arithmetic (`CoreRat`),
 //! rational division over `crate::numerics::rat::SpecRat`, and abstract mathematical environment
 //! (`MathEnv`) with focused, quantifier-free soundness lemmas.
-#[cfg(verus_only)]
-pub use self::eval_math as eval_tensor_expr;
 use crate::numerics::rat::*;
 #[cfg(verus_only)]
 pub use verikernel_spec_model::number::rat_div;

@@ -3,15 +3,13 @@
 mod canon;
 mod canon_add_reduce;
 mod canon_mul_div;
-pub(crate) mod canon_seq;
+mod canon_seq;
 mod idx;
 mod magnitude;
 pub mod math;
-pub(crate) mod poly;
+mod poly;
 
-pub use canon::canonicalize_algebraic_core as canonicalize;
 pub use canon::{canonicalize_algebraic_core, canonicalize_bitwise_core};
-pub use math::CoreMathExpr as TensorExpr;
 
 pub use idx::{
     checked_div_rem_euclid_i64, idx_expr_in_mod_range, simplify_idx_floor_div,

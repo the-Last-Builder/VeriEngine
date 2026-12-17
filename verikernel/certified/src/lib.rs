@@ -1,4 +1,4 @@
-//! Verified proof engine for structured kernel programs and canonical PTX emission.
+//! Verified proof components and structural PTX encoding. No operation here authorizes assembly.
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg_attr(
@@ -21,33 +21,25 @@
 )]
 
 pub mod algebra;
-pub mod attn_num;
-pub mod checker;
+pub mod attention;
 pub mod concurrency;
 #[cfg(verus_only)]
 mod effects_tests;
 pub mod emit;
-pub mod func_dag;
-pub mod general;
-pub mod general_num;
+pub mod farkas;
 mod ir_aux;
 pub mod lifting;
 pub mod linear;
-pub mod mma_num;
 pub mod numerics;
+pub mod operands;
 #[cfg(verus_only)]
 mod opspec_proof_tests;
 pub mod partition;
 pub mod partition_nd;
 pub mod profile;
-pub mod protocol;
-pub mod spec_sem;
+pub mod reduction;
+pub mod spans;
 pub mod swizzle;
 pub mod sym_int;
-pub mod types;
 
-#[cfg(verus_only)]
-pub use checker::spec_certified_kernel_sound;
-pub use checker::{check_and_emit_certified_ptx, check_certified_kernel};
-pub use emit::{emit_verified_ptx_ast, emit_verified_ptx_bytes, EmitError};
-pub use types::*;
+pub use emit::{encode_ptx, lower_ptx, EmitError};

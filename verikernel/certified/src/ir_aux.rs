@@ -1,16 +1,7 @@
-//! Auxiliary domains for affine reasoning, loop bounds and warpgroup shapes.
+//! Auxiliary domains for affine reasoning and loop bounds.
 use vstd::prelude::*;
 
 verus! {
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum CheckDomain {
-    Contract,
-    Memory,
-    Sync,
-    Functional,
-    Numerics,
-}
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum VarScope {
@@ -50,34 +41,6 @@ pub enum LoopKind {
     While,
     /// Bottom-tested `do-while` loop (`1+` trips).
     DoWhile,
-}
-
-/// Input operand format family for Hopper (`sm_90a`) warpgroup `wgmma.mma_async`.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum WgmmaInputKind {
-    Bf16,
-}
-
-/// Hopper (`sm_90a`) warpgroup MMA instruction shape (`m64nNk16`) and operand precision.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct WgmmaKind {
-    pub n_dim: u32,
-    pub input: WgmmaInputKind,
-}
-
-impl WgmmaKind {
-    pub open spec fn spec_valid_shape(self) -> bool {
-        self.n_dim == 8 || self.n_dim == 16 || self.n_dim == 32 || self.n_dim == 64 || self.n_dim
-            == 128 || self.n_dim == 256
-    }
-
-    pub fn is_valid_shape(self) -> (res: bool)
-        ensures
-            res == self.spec_valid_shape(),
-    {
-        self.n_dim == 8 || self.n_dim == 16 || self.n_dim == 32 || self.n_dim == 64 || self.n_dim
-            == 128 || self.n_dim == 256
-    }
 }
 
 } // verus!

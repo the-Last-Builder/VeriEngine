@@ -1,12 +1,16 @@
 //! Verified structured control-flow lowering and canonical PTX emission.
 use self::Operand::*;
-use super::types::*;
+use crate::operands::MAX_STMT_DEPTH;
 #[cfg(verus_only)]
 use verikernel_ptx_semantics::encoding::*;
+use verikernel_ptx_semantics::ir::*;
 #[cfg(verus_only)]
 use verikernel_ptx_semantics::{
-    lemma_establish_theorem2, machine, spec_ast_refines_program, spec_inst_value, spec_line_value,
-    spec_line_values, spec_theorem2_ptx_refines_program,
+    lemma_ptx_refines_program, machine, spec_ast_refines_program, spec_inst_value, spec_line_value,
+    spec_line_values, spec_ptx_refines_program,
+};
+use verikernel_spec_model::{
+    CmpOp, CoreLaunch, CoreParamDecl, CoreParamKind, CoreSharedDecl, SharedElemKind, TargetArch,
 };
 use vstd::prelude::*;
 
@@ -14,6 +18,7 @@ verus! {
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum EmitError {
+    NestingLimit,
     LabelSpaceExhausted,
     InvalidEntryName,
     InvalidSymbolName,
@@ -658,7 +663,7 @@ fn copy_inst(inst: &KernelInst) -> (out: KernelInst)
     }
 }
 
-// Use the machine label count for both the checker walk and the actual lowering.
+// Count all labels owned by this statement, including its nested control flow.
 pub open spec fn spec_stmt_need(stmt: KernelStmt) -> nat {
     machine::spec_label_need(seq![stmt])
 }
@@ -675,38 +680,38 @@ pub proof fn lemma_label_step(body: Seq<KernelStmt>)
     reveal_with_fuel(machine::spec_label_need, 2);
 }
 
-pub open spec fn spec_body_valid(l: CoreLaunch, body: Vec<KernelStmt>, n: nat) -> bool
+pub open spec fn spec_body_valid(l: CoreLaunch, body: Vec<KernelStmt>, n: nat, depth: u32) -> bool
     decreases body, n,
 {
-    n == 0 || (n <= body@.len() && spec_body_valid(l, body, (n - 1) as nat) && spec_stmt_valid(
-        l,
-        body@[n - 1],
-    ))
+    n == 0 || (n <= body@.len() && spec_body_valid(l, body, (n - 1) as nat, depth)
+        && spec_stmt_valid(l, body@[n - 1], depth))
 }
 
-pub open spec fn spec_stmt_valid(l: CoreLaunch, stmt: KernelStmt) -> bool
+pub open spec fn spec_stmt_valid(l: CoreLaunch, stmt: KernelStmt, depth: u32) -> bool
     decreases stmt, 0nat,
 {
     match stmt {
         KernelStmt::Inst { inst, .. } => spec_inst_emittable(l, inst),
-        KernelStmt::If { then_body, else_body, .. } => spec_body_valid(
+        KernelStmt::If { then_body, else_body, .. } => depth > 0 && spec_body_valid(
             l,
             then_body,
             then_body@.len(),
-        ) && spec_body_valid(l, else_body, else_body@.len()),
-        KernelStmt::WhileLtU32 { body, .. } => spec_body_valid(l, body, body@.len()),
+            (depth - 1) as u32,
+        ) && spec_body_valid(l, else_body, else_body@.len(), (depth - 1) as u32),
+        KernelStmt::WhileLtU32 { body, .. } => depth > 0 && spec_body_valid(
+            l,
+            body,
+            body@.len(),
+            (depth - 1) as u32,
+        ),
     }
 }
 
 /// The launch and program, rather than the mathematical operator, determine encodability.
-pub open spec fn spec_program_emittable(
-    _spec: CoreOpSpec,
-    launch: CoreLaunch,
-    prog: KernelProgram,
-) -> bool {
+pub open spec fn spec_program_emittable(launch: CoreLaunch, prog: KernelProgram) -> bool {
     &&& spec_symbols_valid(launch)
     &&& machine::spec_label_need(prog.body@) < u32::MAX
-    &&& spec_body_valid(launch, prog.body, prog.body@.len())
+    &&& spec_body_valid(launch, prog.body, prog.body@.len(), MAX_STMT_DEPTH)
 }
 
 // Compare copied operand vectors by value, without changing any control-flow lines.
@@ -794,12 +799,16 @@ proof fn lemma_lower_step(body: Seq<KernelStmt>, start: nat)
     reveal_with_fuel(machine::spec_lower_body, 2);
 }
 
-fn lower_body(l: &CoreLaunch, body: &Vec<KernelStmt>, start: u32, out: &mut Lowering) -> (res:
-    Result<u32, EmitError>)
+fn lower_body(
+    l: &CoreLaunch,
+    body: &Vec<KernelStmt>,
+    start: u32,
+    depth: u32,
+    out: &mut Lowering,
+) -> (res: Result<u32, EmitError>)
     ensures
-        res.is_ok() == (spec_body_valid(*l, *body, body@.len()) && start + machine::spec_label_need(
-            body@,
-        ) <= u32::MAX),
+        res.is_ok() == (spec_body_valid(*l, *body, body@.len(), depth) && start
+            + machine::spec_label_need(body@) <= u32::MAX),
         res.is_ok() ==> res->Ok_0 == start + machine::spec_label_need(body@),
         res.is_ok() ==> final(out).view() == old(out).view() + spec_line_values(
             machine::spec_lower_body(body@, start as nat),
@@ -814,9 +823,9 @@ fn lower_body(l: &CoreLaunch, body: &Vec<KernelStmt>, start: u32, out: &mut Lowe
     while i < body.len()
         invariant
             i <= body.len(),
-            res.is_err() ==> !spec_body_valid(*l, *body, i as nat) || start
+            res.is_err() ==> !spec_body_valid(*l, *body, i as nat, depth) || start
                 + machine::spec_label_need(body@) > u32::MAX,
-            res.is_ok() ==> spec_body_valid(*l, *body, i as nat),
+            res.is_ok() ==> spec_body_valid(*l, *body, i as nat, depth),
             res.is_ok() ==> res->Ok_0 + machine::spec_label_need(body@.skip(i as int)) == start
                 + machine::spec_label_need(body@),
             res.is_ok() ==> out.view() + spec_line_values(
@@ -832,7 +841,7 @@ fn lower_body(l: &CoreLaunch, body: &Vec<KernelStmt>, start: u32, out: &mut Lowe
                 lemma_label_step(rest);
                 lemma_lower_step(rest, next as nat);
             }
-            res = lower_stmt(l, &body[i], next, out);
+            res = lower_stmt(l, &body[i], next, depth, out);
             proof {
                 if res.is_ok() {
                     let first = machine::spec_lower_body(seq![rest[0]], next as nat);
@@ -852,12 +861,16 @@ fn lower_body(l: &CoreLaunch, body: &Vec<KernelStmt>, start: u32, out: &mut Lowe
     res
 }
 
-fn lower_stmt(l: &CoreLaunch, stmt: &KernelStmt, start: u32, out: &mut Lowering) -> (res: Result<
-    u32,
-    EmitError,
->)
+fn lower_stmt(
+    l: &CoreLaunch,
+    stmt: &KernelStmt,
+    start: u32,
+    depth: u32,
+    out: &mut Lowering,
+) -> (res: Result<u32, EmitError>)
     ensures
-        res.is_ok() == (spec_stmt_valid(*l, *stmt) && start + spec_stmt_need(*stmt) <= u32::MAX),
+        res.is_ok() == (spec_stmt_valid(*l, *stmt, depth) && start + spec_stmt_need(*stmt)
+            <= u32::MAX),
         res.is_ok() ==> res->Ok_0 == start + spec_stmt_need(*stmt),
         res.is_ok() ==> final(out).view() == old(out).view() + spec_line_values(
             machine::spec_lower_body(seq![*stmt], start as nat),
@@ -912,6 +925,9 @@ fn lower_stmt(l: &CoreLaunch, stmt: &KernelStmt, start: u32, out: &mut Lowering)
             Ok(start)
         },
         KernelStmt::If { cond, then_body, else_body, .. } => {
+            if depth == 0 {
+                return Err(EmitError::NestingLimit);
+            }
             let local = if else_body.is_empty() {
                 1u32
             } else {
@@ -921,7 +937,7 @@ fn lower_stmt(l: &CoreLaunch, stmt: &KernelStmt, start: u32, out: &mut Lowering)
                 return Err(EmitError::LabelSpaceExhausted);
             }
             out.push(FlatPtxLine::BranchIf { pred: *cond, negated: true, target_label: start });
-            let next = lower_body(l, then_body, start + local, out)?;
+            let next = lower_body(l, then_body, start + local, depth - 1, out)?;
             if else_body.is_empty() {
                 out.push(FlatPtxLine::Label { id: start });
                 assert(out.view() == expected);
@@ -936,13 +952,16 @@ fn lower_stmt(l: &CoreLaunch, stmt: &KernelStmt, start: u32, out: &mut Lowering)
                         FlatPtxLine::Label { id: start },
                     );
                 }
-                let next = lower_body(l, else_body, next, out)?;
+                let next = lower_body(l, else_body, next, depth - 1, out)?;
                 out.push(FlatPtxLine::Label { id: end });
                 assert(out.view() == expected);
                 Ok(next)
             }
         },
         KernelStmt::WhileLtU32 { iv, limit, step, cond_pred, body, .. } => {
+            if depth == 0 {
+                return Err(EmitError::NestingLimit);
+            }
             if start > u32::MAX - 2 {
                 return Err(EmitError::LabelSpaceExhausted);
             }
@@ -984,7 +1003,7 @@ fn lower_stmt(l: &CoreLaunch, stmt: &KernelStmt, start: u32, out: &mut Lowering)
                     FlatPtxLine::Label { id: exit },
                 );
             }
-            let next = lower_body(l, body, start + 2, out)?;
+            let next = lower_body(l, body, start + 2, depth - 1, out)?;
             out.push(
                 FlatPtxLine::Inst {
                     inst: KernelInst::AddU32 {
@@ -1002,49 +1021,42 @@ fn lower_stmt(l: &CoreLaunch, stmt: &KernelStmt, start: u32, out: &mut Lowering)
     }
 }
 
-/// Lower a checked program to a closed control-flow graph.
-pub fn emit_verified_ptx_ast(checked: &CheckedProgram) -> (res: Result<
-    VerifiedPtxModule,
-    EmitError,
->)
+/// Lower the program to flat control flow. To bound recursion, accept at most
+/// `MAX_STMT_DEPTH` nested branches and loops. This does not check execution safety.
+pub fn lower_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<VerifiedPtxModule, EmitError>)
     ensures
-        res.is_ok() == spec_program_emittable(
-            checked.spec_view(),
-            checked.launch_view(),
-            checked.program_view(),
-        ),
-        res.is_ok() ==> spec_ast_refines_program(
-            checked.launch_view(),
-            checked.program_view(),
-            res->Ok_0,
-        ),
+        res.is_ok() == spec_program_emittable(*l, *p),
+        res.is_ok() ==> spec_ast_refines_program(*l, *p, res->Ok_0),
+        res.is_ok() ==> machine::spec_labels_unique(res->Ok_0.lines@),
+        res.is_ok() ==> machine::spec_branches_well_scoped(res->Ok_0.lines@),
+        res.is_ok() ==> res->Ok_0.lines@.len() > 0 && res->Ok_0.lines@.last() == FlatPtxLine::Ret,
 {
     broadcast use {project_concat, Seq::add_empty_left};
 
-    let l = checked.launch();
-    let p = checked.program();
     check_symbols(l)?;
     let mut out = Lowering { lines: Vec::new() };
     assert(out.view() =~= Seq::empty());
-    let next_label = lower_body(l, &p.body, 1, &mut out)?;
+    let next_label = lower_body(l, &p.body, 1, MAX_STMT_DEPTH, &mut out)?;
     out.push(FlatPtxLine::Ret);
     assert(out.view() =~= spec_line_values(
         machine::spec_lower_body(p.body@, 1) + seq![FlatPtxLine::Ret],
     ));
-    Ok(
-        VerifiedPtxModule {
-            target_arch: l.target_arch,
-            entry_name: copy_values(&l.entry_name),
-            maxnreg: l.maxnreg,
-            reg_p: p.reg_p_count,
-            reg_h: p.reg_h_count,
-            reg_r: p.reg_r_count,
-            reg_rd: p.reg_rd_count,
-            reg_f: p.reg_f_count,
-            lines: out.lines,
-            next_label,
-        },
-    )
+    let ast = VerifiedPtxModule {
+        target_arch: l.target_arch,
+        entry_name: copy_values(&l.entry_name),
+        maxnreg: l.maxnreg,
+        reg_p: p.reg_p_count,
+        reg_h: p.reg_h_count,
+        reg_r: p.reg_r_count,
+        reg_rd: p.reg_rd_count,
+        reg_f: p.reg_f_count,
+        lines: out.lines,
+        next_label,
+    };
+    proof {
+        machine::lemma_ast_refines_labels_unique_and_scoped(*l, *p, ast);
+    }
+    Ok(ast)
 }
 
 fn push_bytes(out: &mut Vec<u8>, src: &[u8])
@@ -2050,37 +2062,29 @@ pub open spec fn spec_header_prefix(bytes: Seq<u8>, arch: TargetArch) -> bool {
     prefix.len() <= bytes.len() && bytes.take(prefix.len() as int) == prefix
 }
 
-/// Serialize exactly the flat module produced by the checked lowering path.
-pub fn emit_verified_ptx_bytes(checked: &CheckedProgram) -> (res: Result<Vec<u8>, EmitError>)
+/// Encode the given launch and program. Success is structural, not authorization to assemble.
+pub fn encode_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<Vec<u8>, EmitError>)
     ensures
-        res.is_ok() == spec_program_emittable(
-            checked.spec_view(),
-            checked.launch_view(),
-            checked.program_view(),
-        ),
+        res.is_ok() == spec_program_emittable(*l, *p),
         res.is_ok() ==> (res->Ok_0)@.len() > 0,
-        res.is_ok() ==> spec_header_prefix((res->Ok_0)@, checked.launch_view().target_arch),
-        res is Ok ==> spec_theorem2_ptx_refines_program(
-            checked.launch_view(),
-            checked.program_view(),
-            res->Ok_0@,
-        ),
+        res.is_ok() ==> spec_header_prefix((res->Ok_0)@, l.target_arch),
+        res is Ok ==> spec_ptx_refines_program(*l, *p, res->Ok_0@),
         res.is_ok() ==> exists|ast: VerifiedPtxModule|
             {
-                &&& spec_ast_refines_program(checked.launch_view(), checked.program_view(), ast)
-                &&& (res->Ok_0)@ == #[trigger] spec_encode_ptx_module(checked.launch_view(), ast)
+                &&& spec_ast_refines_program(*l, *p, ast)
+                &&& (res->Ok_0)@ == #[trigger] spec_encode_ptx_module(*l, ast)
             },
 {
     broadcast use Seq::add_empty_left;
 
-    let ast = emit_verified_ptx_ast(checked)?;
-    let mut enc = Encoder { launch: checked.launch(), bytes: Vec::new() };
+    let ast = lower_ptx(l, p)?;
+    let mut enc = Encoder { launch: l, bytes: Vec::new() };
     enc.declarations(&ast);
     enc.lines(&ast.lines);
     enc.text(b"}\n");
-    assert(enc.bytes@ == spec_encode_ptx_module(checked.launch_view(), ast));
+    assert(enc.bytes@ == spec_encode_ptx_module(*l, ast));
     proof {
-        lemma_establish_theorem2(checked.launch_view(), checked.program_view(), ast, enc.bytes@);
+        lemma_ptx_refines_program(*l, *p, ast, enc.bytes@);
     }
     let ghost prefix = spec_header(ast.target_arch);
     assert(enc.bytes@.take(prefix.len() as int) =~= prefix);
@@ -2091,11 +2095,10 @@ pub fn emit_verified_ptx_bytes(checked: &CheckedProgram) -> (res: Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::numerics::CoreDy;
     use std::collections::BTreeSet;
     use std::io::Write;
     use std::process::{Command, Stdio};
-    use verikernel_spec_model::{DType, SwizzleKind};
+    use verikernel_spec_model::{CoreTensorMapDecl, DimExpr, SwizzleKind};
     use KernelInst::*;
 
     fn r(id: u32) -> Reg32 {
@@ -2172,37 +2175,19 @@ mod tests {
         }
     }
 
-    fn checked(launch: CoreLaunch, body: Vec<KernelStmt>) -> CheckedProgram {
-        let hw = hw_profile(launch.target_arch);
-        let spec = CoreOpSpec {
-            op: CoreOpKind::Contract {
-                lhs_buf: 0,
-                rhs_buf: 1,
-                out_buf: 2,
-                m_dim: 0,
-                n_dim: 1,
-                k_dim: 2,
-                transpose_rhs: true,
-                out_cast: None,
-            },
-            dims: vec![],
-            buffers: vec![],
-            min_acc_dtype: DType::F32,
-            require_finite: true,
-        };
-        let program = KernelProgram {
+    fn program(body: Vec<KernelStmt>) -> KernelProgram {
+        KernelProgram {
             reg_p_count: 3,
             reg_h_count: 1,
             reg_r_count: 12,
             reg_rd_count: 5,
             reg_f_count: 8,
             body,
-        };
-        CheckedProgram::new_checked(spec, launch, program, hw, 0)
+        }
     }
 
-    fn assemble(checked: &CheckedProgram, arch: &str) -> String {
-        let bytes = emit_verified_ptx_bytes(checked).unwrap();
+    fn assemble(l: &CoreLaunch, p: &KernelProgram, arch: &str) -> String {
+        let bytes = encode_ptx(l, p).unwrap();
         assert!(bytes.is_ascii());
         let mut child = Command::new("ptxas")
             .args(["-v", "-arch", arch, "/dev/stdin", "-o", "/dev/null"])
@@ -2368,7 +2353,7 @@ mod tests {
                 else_body: vec![],
             },
         ]);
-        let text = assemble(&checked(launch(TargetArch::Sm120a), body), "sm_120a");
+        let text = assemble(&launch(TargetArch::Sm120a), &program(body), "sm_120a");
         assert!(text.starts_with(".version 8.7\n.target sm_120a\n.address_size 64\n.extern .shared .align 1024 .b8 tile[];\n.visible .entry contract_tile(.param .u64 out_ptr, .param .u32 tiles, .param .align 64 .b8 tmap[128])\n.maxnreg 96\n{\n"));
         assert!(text.contains("mov.f32 %f4, 0f3f800000;"));
         assert!(text.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f0, %f1, %f2, %f3}, {%r4, %r5, %r6, %r7}, {%r8, %r9}, {%f4, %f5, %f6, %f7};"));
@@ -2425,7 +2410,7 @@ mod tests {
                 val_f: f(0),
             }),
         ]);
-        let text = assemble(&checked(launch(TargetArch::Sm90a), body), "sm_90a");
+        let text = assemble(&launch(TargetArch::Sm90a), &program(body), "sm_90a");
         assert!(text.starts_with(".version 8.7\n.target sm_90a\n.address_size 64\n"));
         assert!(text.contains("or.b64 %rd2, %rd2, 0x4000004000010000;"));
         assert!(text.contains("wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3}, %rd2, %rd3, 0, 1, 1, 0, 1;"));
@@ -2453,8 +2438,9 @@ mod tests {
             }],
             else_body: vec![inst(BarSync)],
         }];
-        let c = checked(launch(TargetArch::Sm90), body);
-        let ast = emit_verified_ptx_ast(&c).unwrap();
+        let l = launch(TargetArch::Sm90);
+        let prog = program(body);
+        let ast = lower_ptx(&l, &prog).unwrap();
         let mut labels = BTreeSet::new();
         let mut targets = BTreeSet::new();
         for line in &ast.lines {
@@ -2470,7 +2456,7 @@ mod tests {
         assert_eq!(labels, targets);
         assert_eq!(labels.len(), 5);
         assert_eq!(
-            emit_verified_ptx_bytes(&c).unwrap(),
+            encode_ptx(&l, &prog).unwrap(),
             concat!(
                 ".version 8.7\n.target sm_90\n.address_size 64\n",
                 ".extern .shared .align 1024 .b8 tile[];\n",
@@ -2489,6 +2475,44 @@ mod tests {
     }
 
     #[test]
+    fn lowering_bounds_nested_control_flow_without_a_prior_validation_pass() {
+        let l = launch(TargetArch::Sm90);
+        let mut prog = program(vec![inst(BarSync)]);
+        for site_id in 0..=MAX_STMT_DEPTH {
+            prog.body = vec![KernelStmt::If {
+                site_id,
+                cond: p(0),
+                then_body: vec![],
+                else_body: prog.body,
+            }];
+            if site_id + 1 == MAX_STMT_DEPTH {
+                assert!(encode_ptx(&l, &prog).is_ok());
+            }
+        }
+        assert_eq!(lower_ptx(&l, &prog), Err(EmitError::NestingLimit));
+        assert_eq!(encode_ptx(&l, &prog), Err(EmitError::NestingLimit));
+    }
+
+    #[test]
+    fn encoding_tracks_the_supplied_launch_and_instruction() {
+        let mut l = launch(TargetArch::Sm90);
+        let mut prog = program(vec![inst(LoadParamU64 {
+            dst_rd: rd(0),
+            param_id: 5,
+        })]);
+        let first = String::from_utf8(encode_ptx(&l, &prog).unwrap()).unwrap();
+        assert!(first.contains("ld.param.u64 %rd0, [out_ptr];"));
+        l.params[0].name = b"other_ptr".to_vec();
+        prog.body[0] = inst(LoadParamU64 {
+            dst_rd: rd(1),
+            param_id: 5,
+        });
+        let second = String::from_utf8(encode_ptx(&l, &prog).unwrap()).unwrap();
+        assert!(second.contains("ld.param.u64 %rd1, [other_ptr];"));
+        assert!(!second.contains("out_ptr"));
+    }
+
+    #[test]
     fn literal_widths_and_label_exhaustion() {
         let l = launch(TargetArch::Sm120);
         let mut out = Lowering { lines: vec![] };
@@ -2497,9 +2521,12 @@ mod tests {
             parity: ParityOperand::Imm { val: 1 },
             pred: p(0),
         });
-        assert_eq!(lower_stmt(&l, &wait, u32::MAX - 1, &mut out), Ok(u32::MAX));
         assert_eq!(
-            lower_stmt(&l, &wait, u32::MAX, &mut out),
+            lower_stmt(&l, &wait, u32::MAX - 1, MAX_STMT_DEPTH, &mut out),
+            Ok(u32::MAX)
+        );
+        assert_eq!(
+            lower_stmt(&l, &wait, u32::MAX, MAX_STMT_DEPTH, &mut out),
             Err(EmitError::LabelSpaceExhausted)
         );
         let body = vec![
@@ -2522,7 +2549,7 @@ mod tests {
                 imm64: 0xcdef,
             }),
         ];
-        let text = String::from_utf8(emit_verified_ptx_bytes(&checked(l, body)).unwrap()).unwrap();
+        let text = String::from_utf8(encode_ptx(&l, &program(body)).unwrap()).unwrap();
         assert!(text.starts_with(".version 8.7\n.target sm_120\n.address_size 64\n"));
         assert!(text.ends_with(concat!(
             "    mov.u32 %r0, 4294967295;\n    mov.f32 %f0, 0f000000ab;\n",
@@ -2534,9 +2561,9 @@ mod tests {
     #[test]
     fn reject_unencodable_input() {
         let reject = |l, body, err| {
-            let c = checked(l, body);
-            assert_eq!(emit_verified_ptx_ast(&c), Err(err));
-            assert_eq!(emit_verified_ptx_bytes(&c), Err(err));
+            let prog = program(body);
+            assert_eq!(lower_ptx(&l, &prog), Err(err));
+            assert_eq!(encode_ptx(&l, &prog), Err(err));
         };
         let mut l = launch(TargetArch::Sm120);
         l.entry_name = b"1invalid".to_vec();

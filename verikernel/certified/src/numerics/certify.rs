@@ -1193,9 +1193,9 @@ fn certify_check_kink(
     true
 }
 
-/// Exact necessary-and-sufficient 3-point concave piecewise-linear certifier:
+/// Three-point sufficient check for a concave piecewise-linear bound:
 /// `forall s in [s_min, s_max]: min(max_e, e_rel * s + e_abs) <= abs_tol + rel_tol * s`.
-/// Fails closed (`false`) if any input is negative or `s_min > s_max`.
+/// A false result can also reflect rounding or arithmetic limits, not a violated bound.
 pub fn certify_affine_bound(
     s_min: CoreDy,
     s_max: CoreDy,

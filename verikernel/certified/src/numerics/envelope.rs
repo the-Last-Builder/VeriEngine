@@ -5,6 +5,8 @@ use super::rat::*;
 pub use verikernel_spec_model::number::CoreErrorEnvelope;
 #[cfg(verus_only)]
 pub use verikernel_spec_model::number::{env_sound, env_wf};
+#[cfg(verus_only)]
+use verikernel_spec_model::opspec::ToleranceScale;
 use vstd::prelude::*;
 
 verus! {
@@ -840,6 +842,123 @@ pub fn shift_abs_nonneg(e: CoreErrorEnvelope, delta: CoreDy) -> (res: Option<Cor
         lemma_shift_abs_finalize(e, unnorm, out, delta);
     }
     Some(out)
+}
+
+/// Lift a uniform affine budget to each rational value enclosed by this envelope.
+/// This does not establish that a physical execution is enclosed, or compare storage bits.
+pub proof fn lemma_pointwise_tolerance(
+    e: CoreErrorEnvelope,
+    abs_tol: CoreDy,
+    rel_tol: CoreDy,
+    scale: ToleranceScale,
+)
+    requires
+        ({
+            let (rel, abs) = match scale {
+                ToleranceScale::Magnitude => (e.mag_rel, e.mag_abs),
+                ToleranceScale::Exact => (e.exact_rel, e.exact_abs),
+            };
+            forall|s: SpecRat| #[trigger]
+                rat_wf(s) && rat_le(rat_zero(), s) && rat_le(s, dy_to_rat(e.mag_hi)) ==> rat_le(
+                    rat_min(
+                        dy_to_rat(e.max_abs_err),
+                        rat_add(rat_mul(dy_to_rat(rel), s), dy_to_rat(abs)),
+                    ),
+                    rat_add(dy_to_rat(abs_tol), rat_mul(dy_to_rat(rel_tol), s)),
+                )
+        }),
+    ensures
+        forall|h: SpecRat, x: SpecRat, m: SpecRat| #[trigger]
+            env_sound(e, h, x, m) ==> rat_le(
+                rat_abs(rat_sub(h, x)),
+                rat_add(
+                    dy_to_rat(abs_tol),
+                    rat_mul(
+                        dy_to_rat(rel_tol),
+                        if scale is Magnitude {
+                            m
+                        } else {
+                            rat_abs(x)
+                        },
+                    ),
+                ),
+            ),
+{
+    let (rel, abs) = match scale {
+        ToleranceScale::Magnitude => (e.mag_rel, e.mag_abs),
+        ToleranceScale::Exact => (e.exact_rel, e.exact_abs),
+    };
+    assert forall|h: SpecRat, x: SpecRat, m: SpecRat| #[trigger]
+        env_sound(e, h, x, m) implies rat_le(
+        rat_abs(rat_sub(h, x)),
+        rat_add(
+            dy_to_rat(abs_tol),
+            rat_mul(
+                dy_to_rat(rel_tol),
+                if scale is Magnitude {
+                    m
+                } else {
+                    rat_abs(x)
+                },
+            ),
+        ),
+    ) by {
+        let s = if scale is Magnitude {
+            m
+        } else {
+            rat_abs(x)
+        };
+        lemma_rat_abs_props(x, m);
+        lemma_rat_le_trans(rat_zero(), rat_abs(x), m);
+        lemma_rat_le_trans(rat_abs(x), m, dy_to_rat(e.mag_hi));
+        let bound = rat_min(
+            dy_to_rat(e.max_abs_err),
+            rat_add(rat_mul(dy_to_rat(rel), s), dy_to_rat(abs)),
+        );
+        let limit = rat_add(dy_to_rat(abs_tol), rat_mul(dy_to_rat(rel_tol), s));
+        assert(rat_le(bound, limit));
+        lemma_rat_le_trans(rat_abs(rat_sub(h, x)), bound, limit);
+    }
+}
+
+/// Check the sum of the ideal magnitude bound and worst-case error against a given limit.
+/// A negative answer is not evidence that any enclosed value exceeds the limit.
+pub fn envelope_within_limit(e: CoreErrorEnvelope, limit: CoreDy) -> (ok: bool)
+    ensures
+        ok ==> env_wf(e),
+        ok ==> rat_le(
+            rat_add(
+                rat_max(rat_abs(dy_to_rat(e.ideal_lo)), rat_abs(dy_to_rat(e.ideal_hi))),
+                dy_to_rat(e.max_abs_err),
+            ),
+            dy_to_rat(limit),
+        ),
+{
+    if !dy_le(e.ideal_lo, e.ideal_hi) || e.mag_lo.m < 0 || !dy_le(e.mag_lo, e.mag_hi)
+        || e.exact_rel.m < 0 || e.exact_abs.m < 0 || e.mag_rel.m < 0 || e.mag_abs.m < 0
+        || e.max_abs_err.m < 0 {
+        return false;
+    }
+    let Some(b) = dy_range_abs_max(e.ideal_lo, e.ideal_hi) else {
+        return false;
+    };
+    let Some(upper) = dy_add_up(b, e.max_abs_err) else {
+        return false;
+    };
+    if !dy_le(upper, limit) {
+        return false;
+    }
+    proof {
+        let ideal = rat_max(rat_abs(dy_to_rat(e.ideal_lo)), rat_abs(dy_to_rat(e.ideal_hi)));
+        let err = dy_to_rat(e.max_abs_err);
+        let cap = dy_to_rat(limit);
+        lemma_rat_le_trans(rat_add(dy_to_rat(b), err), dy_to_rat(upper), cap);
+        lemma_rat_eq_refl(err);
+        lemma_rat_eq_refl(cap);
+        lemma_rat_add_congr(dy_to_rat(b), ideal, err, err);
+        lemma_rat_eq_le_congr(rat_add(dy_to_rat(b), err), rat_add(ideal, err), cap, cap);
+    }
+    true
 }
 
 } // verus!

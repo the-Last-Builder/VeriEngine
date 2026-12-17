@@ -1,7 +1,9 @@
 //! Verified sub-warp shuffles, MMA fragment mappings, online softmax and loop bounds.
 #[cfg(verus_only)]
-use crate::ir_aux::{LinearExpr, LinearTerm, LoopKind};
-use crate::types::{reject, CheckDomain, CheckRejection, CmpOp, RejectCode, RejectVerdict};
+pub use crate::ir_aux::LoopKind;
+#[cfg(verus_only)]
+use crate::ir_aux::{LinearExpr, LinearTerm};
+use verikernel_spec_model::CmpOp;
 #[cfg(verus_only)]
 use vstd::arithmetic::mul::{
     lemma_mul_basics, lemma_mul_inequality, lemma_mul_is_commutative, lemma_mul_is_distributive_add,
@@ -31,29 +33,18 @@ pub proof fn lemma_subwarp_partition_closed(width: int, lane: int)
 }
 
 /// Verified executable check for `shfl.sync` ITS active-lane mask equality and partition closure.
-pub fn check_shfl_collective(
-    membermask: u32,
-    active_lanes_mask: u32,
-    subwarp_width: u32,
-    site_id: u32,
-) -> (res: Result<(), CheckRejection>)
+pub fn check_shfl_collective(membermask: u32, active_lanes_mask: u32, subwarp_width: u32) -> (res:
+    bool)
     ensures
-        res is Ok <==> (membermask == active_lanes_mask && (subwarp_width == 4 || subwarp_width == 8
+        res <==> (membermask == active_lanes_mask && (subwarp_width == 4 || subwarp_width == 8
             || subwarp_width == 16 || subwarp_width == 32)),
-        res is Ok ==> (forall|lane: int|
+        res ==> (forall|lane: int|
             0 <= lane < 32 ==> #[trigger] subwarp_lane_closed(subwarp_width as int, lane)),
 {
     let valid_width = subwarp_width == 4 || subwarp_width == 8 || subwarp_width == 16
         || subwarp_width == 32;
     if membermask != active_lanes_mask || !valid_width {
-        return Err(
-            reject(
-                RejectVerdict::Fail,
-                CheckDomain::Sync,
-                site_id,
-                RejectCode::UniformBarrierDivergence,
-            ),
-        );
+        return false;
     }
     proof {
         assert forall|lane: int| 0 <= lane < 32 implies #[trigger] subwarp_lane_closed(
@@ -63,7 +54,7 @@ pub fn check_shfl_collective(
             lemma_subwarp_partition_closed(subwarp_width as int, lane);
         }
     }
-    Ok(())
+    true
 }
 
 /// Output accumulator row for `mma.sync.aligned.m16n8k*` fragment element `elem in 0..4`.
