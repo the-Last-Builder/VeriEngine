@@ -1,24 +1,11 @@
 //! Verified structured control-flow lowering and canonical PTX emission.
 use self::Operand::*;
 use crate::operands::MAX_STMT_DEPTH;
-#[cfg(verus_only)]
-use verikernel_ptx_semantics::encoding::{
-    spec_barrier, spec_branch_if, spec_compare, spec_encode_decls, spec_encode_entry,
-    spec_encode_hex, spec_encode_hex16, spec_encode_hex8, spec_encode_inst, spec_encode_line,
-    spec_encode_lines, spec_encode_params, spec_encode_ptx_module, spec_encode_reg_list,
-    spec_encode_registers, spec_encode_shared, spec_encode_u32_dec, spec_encode_u64_dec, spec_f,
-    spec_find_param_decl, spec_find_param_rec, spec_find_shared_decl, spec_find_shared_rec,
-    spec_flag, spec_float, spec_floats, spec_h, spec_header, spec_label, spec_matrix, spec_p,
-    spec_param_name, spec_parity, spec_pointer, spec_r, spec_rd, spec_region_name, spec_shared,
-    spec_special, spec_tensor, spec_three_operands, spec_two_operands, spec_uint, spec_words,
-};
+use verikernel_ptx_semantics::encoding::*;
 use verikernel_ptx_semantics::ir::*;
 use verikernel_ptx_semantics::machine;
-#[cfg(verus_only)]
-use verikernel_ptx_semantics::{
-    lemma_ptx_refines_program, spec_ast_refines_program, spec_inst_value, spec_line_value,
-    spec_line_values, spec_ptx_refines_program,
-};
+use verikernel_ptx_semantics::machine::*;
+use verikernel_ptx_semantics::theorems::*;
 use verikernel_spec_model::{
     CmpOp, CoreLaunch, CoreParamDecl, CoreParamKind, CoreSharedDecl, SharedElemKind, TargetArch,
 };

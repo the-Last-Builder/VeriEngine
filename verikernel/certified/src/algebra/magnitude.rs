@@ -1,8 +1,7 @@
 //! Certified cancellation-free magnitude dual (`magnitude_dual_core`) over [`CoreMathExpr`].
 use super::math::*;
 use crate::numerics::rat::*;
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::lemma_mul_basics;
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

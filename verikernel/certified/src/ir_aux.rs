@@ -34,9 +34,7 @@ pub struct LinearExpr {
 }
 
 /// Canonical natural loop evaluation shape.
-#[cfg(verus_only)]
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum LoopKind {
+pub ghost enum LoopKind {
     /// Pre-tested `while` loop (`0+` trips).
     While,
     /// Bottom-tested `do-while` loop (`1+` trips).

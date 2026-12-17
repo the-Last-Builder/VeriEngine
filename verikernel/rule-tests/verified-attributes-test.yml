@@ -7,12 +7,28 @@ valid:
     verus! { #[derive(Debug,Copy, Clone, Eq, PartialEq)] pub struct Data; }
   - 'verus! { #[verifier::nonlinear] pub proof fn lemma() {} }'
   - '#[cfg(test)] mod tests { #[test] fn check() {} }'
-  - '#[cfg(verus_only)] pub mod effects;'
-  - '#[cfg(verus_only)] use crate::lifting::{eval_linear_expr, eval_linear_terms};'
-  - '#[cfg(verus_only)] pub use verikernel_spec_model::number::rat_div;'
-  - 'verus! { #[cfg(verus_only)] pub enum LoopKind { While, DoWhile } }'
+  - '#[cfg(verus_only)] mod effects_tests;'
+  - 'pub mod effects; pub mod satisfaction; use crate::lifting::*;'
+  - 'verus! { pub ghost enum LoopKind { While, DoWhile } }'
   - 'verus! { #[cfg_attr(not(verus_only), allow(dead_code))] pub ghost struct SpecRat { pub num: int } }'
 invalid:
+  - '#[cfg(verus_only)] pub mod effects;'
+  - '#[cfg(verus_only)] pub mod satisfaction;'
+  - '#[cfg(verus_only)] use crate::lifting::{eval_linear_expr, eval_linear_terms};'
+  - '#[cfg(verus_only)] pub use verikernel_spec_model::number::rat_div;'
+  - '#[cfg(verus_only)] use vstd::arithmetic::power2::pow2;'
+  - '#[cfg(verus_only)] pub use crate::ir_aux::LoopKind;'
+  - '#[cfg(verus_only)] use crate::ir_aux::LoopKind;'
+  - 'verus! { #[cfg(verus_only)] pub enum LoopKind { While, DoWhile } }'
+  - |
+    #[cfg(verus_only)]
+    use crate::lifting::lemma_online_softmax_step_sound;
+    use crate::numerics::*;
+    verus! {
+      pub fn checked(x: bool) -> (r: bool) ensures r == x, {
+        lemma_online_softmax_step_sound::result(x)
+      }
+    }
   - |
     use vstd::prelude::*;
     verus! {
@@ -52,6 +68,9 @@ invalid:
   - '#[cfg(test)] use crate::lifting::eval_linear_expr;'
   - '#[cfg(test)] pub mod tests {}'
   - '#[cfg(test)] mod tests;'
+  - '#[cfg(test)] mod tests { mod opspec_proof_tests; }'
+  - '#[cfg(test)] mod tests { verus! { proof fn obligation() ensures false, {} } }'
+  - '#[cfg(test)] mod tests { verus! { #[test] proof fn obligation() ensures false, {} } }'
   - '#[cfg(test)] fn unchecked() {}'
   - '#[cfg_attr(not(verus_only), allow(dead_code))] fn alternate() {}'
   - 'verus! { #[verifier::nonlinear] pub fn run() {} }'

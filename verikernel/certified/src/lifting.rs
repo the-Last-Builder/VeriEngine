@@ -1,12 +1,8 @@
 //! Verified sub-warp shuffles, MMA fragment mappings, online softmax and loop bounds.
-#[cfg(verus_only)]
 pub use crate::ir_aux::LoopKind;
 use crate::ir_aux::{LinearExpr, LinearTerm};
 use verikernel_spec_model::CmpOp;
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{
-    lemma_mul_basics, lemma_mul_inequality, lemma_mul_is_commutative, lemma_mul_is_distributive_add,
-};
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

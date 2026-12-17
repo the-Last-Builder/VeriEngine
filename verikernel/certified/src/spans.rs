@@ -1,29 +1,11 @@
 //! Arithmetic proofs for affine spans and physical swizzle envelopes. Failure to prove
 //! separation does not imply overlap.
-#[cfg(verus_only)]
-use crate::lifting::{eval_linear_expr, eval_linear_terms};
-use crate::linear::{
-    checked_exact_div_i64, expr_div_exact_checked, expr_interval_bounds, expr_sub_checked,
-    VarIntervalBound,
-};
-#[cfg(verus_only)]
-use crate::linear::{lemma_eval_linear_terms_push, vars_within_bounds};
-use crate::linear::{LinearExpr, LinearTerm};
-#[cfg(verus_only)]
-use crate::swizzle::{
-    lemma_horner_step_disjoint, lemma_xor1_bijective, lemma_xor2_bijective, lemma_xor3_bijective,
-    xor1, xor2, xor3,
-};
+use crate::lifting::*;
+use crate::linear::*;
+use crate::swizzle::*;
 use verikernel_spec_model::SwizzleKind;
-#[cfg(verus_only)]
-use vstd::arithmetic::div_mod::{
-    lemma_fundamental_div_mod, lemma_mod_bound, lemma_mod_multiples_basic,
-};
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{
-    lemma_mul_inequality, lemma_mul_is_associative, lemma_mul_is_commutative,
-    lemma_mul_is_distributive_add, lemma_mul_is_distributive_add_other_way,
-};
+use vstd::arithmetic::div_mod::*;
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

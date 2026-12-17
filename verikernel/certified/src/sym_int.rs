@@ -1,34 +1,14 @@
 //! Checked unsigned register expressions and exact coordinate recovery.
-use crate::ir_aux::{LinearExpr, LinearTerm, VarScope};
-#[cfg(verus_only)]
-use crate::lifting::eval_linear_expr;
-use crate::linear::{
-    expr_add_checked, expr_interval_bounds, expr_scale_checked, pow2_u128_exec, VarIntervalBound,
-};
-#[cfg(verus_only)]
-use crate::linear::{lemma_eval_linear_terms_push, vars_within_bounds};
-use crate::swizzle::check_swizzle_layout;
-#[cfg(verus_only)]
-use crate::swizzle::{
-    lemma_xor1_bijective, lemma_xor2_bijective, lemma_xor3_bijective, swizzle_geometry_valid,
-    swizzle_xor128b_chunk, xor1, xor2, xor3,
-};
+use crate::lifting::*;
+use crate::linear::*;
+use crate::swizzle::*;
 use verikernel_ptx_semantics::ir::*;
 use verikernel_spec_model::{
     opspec::DimBound, CmpOp, CoreLaunch, CoreParamKind, DimExpr, SwizzleKind,
 };
-#[cfg(verus_only)]
-use vstd::arithmetic::div_mod::{
-    lemma_div_is_ordered, lemma_div_nonincreasing, lemma_fundamental_div_mod,
-    lemma_fundamental_div_mod_converse, lemma_mod_adds, lemma_mod_bound, lemma_mod_multiples_basic,
-    lemma_mod_multiples_vanish, lemma_mod_pos_bound, lemma_mod_self_0, lemma_small_mod,
-};
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{
-    lemma_mul_inequality, lemma_mul_is_associative, lemma_mul_is_commutative,
-};
-#[cfg(verus_only)]
-use vstd::arithmetic::power2::{lemma2_to64, lemma_pow2_pos, lemma_pow2_strictly_increases, pow2};
+use vstd::arithmetic::div_mod::*;
+use vstd::arithmetic::mul::*;
+use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
 
 verus! {

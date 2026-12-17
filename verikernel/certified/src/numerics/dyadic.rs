@@ -1,29 +1,9 @@
 //! Verified outward-rounded dyadic rational arithmetic (`CoreDy`) without bit-vector shifts.
 use super::rat::*;
 use crate::linear::pow2_u128_exec;
-#[cfg(verus_only)]
-pub use verikernel_spec_model::number::{dy_int_to_rat, dy_to_rat};
-#[cfg(verus_only)]
-use verikernel_spec_model::number::{lemma_dy_to_rat_def, lemma_rat_defs};
-pub use verikernel_spec_model::number::{
-    CoreDy, CORE_DY_MAX_EXP, CORE_DY_MAX_MANTISSA_BITS, CORE_DY_MIN_EXP,
-};
-#[cfg(verus_only)]
-use vstd::arithmetic::div_mod::{
-    lemma_div_denominator, lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse,
-};
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{
-    lemma_mul_basics, lemma_mul_inequality, lemma_mul_is_associative, lemma_mul_is_commutative,
-    lemma_mul_is_distributive_add, lemma_mul_is_distributive_add_other_way,
-    lemma_mul_is_distributive_sub, lemma_mul_is_distributive_sub_other_way,
-    lemma_mul_strictly_positive, lemma_mul_unary_negation,
-};
-#[cfg(verus_only)]
-use vstd::arithmetic::power2::{
-    lemma2_to64, lemma_pow2_adds, lemma_pow2_pos, lemma_pow2_strictly_increases, lemma_pow2_unfold,
-    pow2,
-};
+use vstd::arithmetic::div_mod::*;
+use vstd::arithmetic::mul::*;
+use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
 
 verus! {

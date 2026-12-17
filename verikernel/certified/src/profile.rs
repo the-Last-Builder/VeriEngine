@@ -1,7 +1,5 @@
 //! Executable construction of the sealed per-architecture hardware numerical profile.
-#[cfg(verus_only)]
-use verikernel_hardware_numerics::spec_hw_profile;
-use verikernel_hardware_numerics::{blackwell_sm120, hopper_sm90, HwArchCaps, HwNumericProfile};
+use verikernel_hardware_numerics::*;
 use verikernel_spec_model::{CoreDy, TargetArch};
 use vstd::prelude::*;
 

@@ -2,8 +2,7 @@
 //!
 //! Pure mathematical foundations shared across the minimal human-audited axiom crates
 //! (`spec_model`, `hardware_numerics`, `ptx_semantics`) and the Verus-verified `certified` engine.
-#[cfg(verus_only)]
-use vstd::arithmetic::power2::{lemma_pow2_pos, pow2};
+use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
 
 verus! {

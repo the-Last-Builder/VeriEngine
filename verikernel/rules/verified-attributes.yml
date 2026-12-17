@@ -11,30 +11,22 @@ utils:
       - has:
           kind: mod_item
           regex: '^mod tests\s*\{'
-          has: {kind: declaration_list}
-  # audit-tcb.sh also pins the exact declarations and their source files.
-  verus-only:
+          has:
+            kind: declaration_list
+            not:
+              has:
+                stopBy: end
+                any:
+                  - kind: verus_block
+                  - kind: function_mode
+                  - kind: mod_item
+  # Only the two private verification suites may be absent from ordinary Rust.
+  proof-suite:
     kind: declaration_with_attrs
-    any:
-      - inside: {kind: source_file}
-        has:
-          any:
-            - kind: mod_item
-              regex: '^(mod (effects_tests|opspec_proof_tests)|pub mod (effects|satisfaction));$'
-            - kind: use_declaration
-              regex: '^(pub )?use (crate|verikernel_(hardware_numerics|ptx_semantics|spec_model)|vstd|idx|magnitude|math|poly|dyadic|envelope|mma_dot|rat)::'
-              not:
-                has:
-                  stopBy: end
-                  any:
-                    - kind: use_as_clause
-                    - kind: use_wildcard
-      - inside:
-          kind: verus_block
-          inside: {kind: source_file}
-        has:
-          kind: enum_item
-          has: {field: name, regex: '^LoopKind$'}
+    inside: {kind: source_file}
+    has:
+      kind: mod_item
+      regex: "^mod (effects_tests|opspec_proof_tests);$"
 rule:
   kind: attribute
   not:
@@ -43,7 +35,7 @@ rule:
       - regex: '^cfg\(verus_only\)$'
         inside:
           kind: attribute_item
-          inside: {matches: verus-only}
+          inside: {matches: proof-suite}
       - regex: '^cfg\(test\)$'
         inside:
           kind: attribute_item

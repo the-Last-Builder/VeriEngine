@@ -4,8 +4,8 @@
 //! Calibration provenance:
 //! - GPU SKU: NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (Compute Capability 12.0)
 //! - Toolchain: CUDA 13.0 / `ptxas` 13.0
-//! - Reference vectors: `verikernel/corpus/hw_calibration/sm120_error_bounds_calibration.json`
-//!   & `sm120_silicon_vectors.json`
+//! - Calibration data: see `sm120_error_bounds_calibration.json` in the optional simulator.
+//!   The repository path is listed in `verikernel/docs/tcb-and-audit.md`.
 //! - Tensor Core BF16 (`mma.m16n8k16`): 16-term FMA group, 25-bit internal alignment accumulator,
 //!   final RZ rounding to IEEE F32, BF16 subnormal nominal exponent `-126`.
 //! - Note: Workstation Blackwell (`sm_120`/`sm_120a`) does NOT support Hopper `wgmma` or datacenter

@@ -1,14 +1,7 @@
 //! A compact inverse certificate for a family of affine row maps.
 //! The certificate only grows with the number of unrolled stores per thread.
-#[cfg(verus_only)]
-use vstd::arithmetic::div_mod::{
-    lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse, lemma_mod_bound,
-};
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{
-    lemma_mul_basics, lemma_mul_inequality, lemma_mul_is_commutative,
-    lemma_mul_is_distributive_add_other_way,
-};
+use vstd::arithmetic::div_mod::*;
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

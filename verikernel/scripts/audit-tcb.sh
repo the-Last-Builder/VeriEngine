@@ -158,10 +158,7 @@ for name, root in roots.items():
         source = str(local[key]) if key in local else "registry+https://github.com/rust-lang/crates.io-index"
         require((dep.get("path") or dep["source"]) == source, f"{manifest}: expected {key} from {source}")
     deps = {dep["name"] for dep in pkg["dependencies"]}
-    if name in verified:
-        require("vstd" in deps, f"{manifest}: missing vstd")
-    else:
-        require(deps == allowed[name] | dev, f"{manifest}: expected dependencies {sorted(allowed[name] | dev)}")
+    require(deps == allowed[name] | dev, f"{manifest}: expected dependencies {sorted(allowed[name] | dev)}")
     if name == cli:
         resolved = tree(name, "--all-features", "--edges", "normal", "--depth", "1")
         require([line.split("|")[1] for line in resolved if line.startswith("syn ")] == ["full,parsing"],
@@ -240,9 +237,8 @@ for rule in no-assume-admit-truncate no-external-escape no-external-body no-unve
   scan "rules/$rule.yml" "${verified[@]/%//src}"
 done
 
-# Even a file-level import can shadow a runtime binding from a glob. Pin each
-# reviewed declaration, including every grouped name, to its source file.
-# Keep duplicates: moving, adding or dropping a binding requires review.
+# Keep both private proof suites reachable from the verified crate root.
+# verified-attributes rejects conditional imports, types and executable code.
 verus_only='
 id: verus-only
 language: verus
@@ -254,8 +250,9 @@ rule:
     has: {kind: attribute, regex: "^cfg\\(verus_only\\)$"}
 '
 if ! ast-grep scan "${scan_args[@]}" --inline-rules "$verus_only" --json=compact "${verified[@]/%//src}" |
-  jq -r '.[] | [.file, .text] | @tsv' | LC_ALL=C sort | diff -u rules/verus-only.tsv -; then
-  echo 'TCB AUDIT FAILED: unreviewed verus_only declarations' >&2
+  jq -e 'all(.[]; .file == "certified/src/lib.rs") and
+    (map(.text) | sort) == ["#[cfg(verus_only)]\nmod effects_tests;", "#[cfg(verus_only)]\nmod opspec_proof_tests;"]' >/dev/null; then
+  echo 'TCB AUDIT FAILED: expected only the two private proof suites in certified/src/lib.rs' >&2
   exit 1
 fi
 

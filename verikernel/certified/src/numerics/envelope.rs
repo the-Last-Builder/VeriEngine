@@ -2,9 +2,6 @@
 //! and scaling/shift combinators (`scale_const_nonneg`, `shift_abs_nonneg`).
 use super::dyadic::*;
 use super::rat::*;
-pub use verikernel_spec_model::number::CoreErrorEnvelope;
-#[cfg(verus_only)]
-pub use verikernel_spec_model::number::{env_sound, env_wf};
 use verikernel_spec_model::opspec::ToleranceScale;
 use vstd::prelude::*;
 

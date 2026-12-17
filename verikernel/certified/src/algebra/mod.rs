@@ -21,21 +21,6 @@ pub use math::{
     CORE_LOG2E_ATOM_ID,
 };
 
-#[cfg(verus_only)]
-pub use idx::idx_expr_bounded_in_mod_range;
-#[cfg(verus_only)]
-pub use magnitude::{lemma_magnitude_dual_sound, mag_dual_spec};
-#[cfg(verus_only)]
-pub use math::{
-    core_rat_to_spec, core_rat_wf, env_bind, eval_bin_op, eval_math, eval_reduce_max,
-    eval_reduce_min, eval_reduce_sum, eval_unary_op, expr_wf, math_env_wf, rat_div, MathEnv,
-};
-#[cfg(verus_only)]
-pub use poly::{
-    eval_mono_factors, eval_poly, eval_poly_terms, eval_pow, mono_factors_wf, poly_terms_wf,
-    poly_wf,
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,8 +2,7 @@
 //! algebra, and certified bitwise canonicalization (`canonicalize_bitwise_core`).
 use super::math::*;
 use crate::numerics::rat::*;
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::lemma_mul_basics;
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

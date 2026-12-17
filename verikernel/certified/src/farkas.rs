@@ -1,12 +1,8 @@
 //! Checked integer combinations. A row always denotes an expression bounded above by zero.
-#[cfg(verus_only)]
-use crate::lifting::{eval_linear_expr, eval_linear_terms};
-#[cfg(verus_only)]
-use crate::linear::{eval_linear_cmp, vars_within_bounds};
-use crate::linear::{LinearCmp, LinearExpr, LinearTerm, VarIntervalBound, VarScope};
+use crate::lifting::*;
+use crate::linear::*;
 use verikernel_spec_model::CmpOp;
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{lemma_mul_is_associative, lemma_mul_is_distributive_add};
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

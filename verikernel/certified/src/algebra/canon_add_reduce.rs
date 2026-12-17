@@ -4,8 +4,7 @@ use super::canon_mul_div::*;
 use super::canon_seq::*;
 use super::math::*;
 use crate::numerics::rat::*;
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::lemma_mul_basics;
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

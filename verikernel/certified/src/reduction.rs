@@ -1,14 +1,8 @@
 //! Exact rational reductions, interval coverage and loop induction.
-#[cfg(verus_only)]
-use crate::ir_aux::LoopKind;
-#[cfg(verus_only)]
-use crate::lifting::{lemma_loop_bound_terminates, loop_cond_holds, loop_iv_at};
+use crate::lifting::*;
 use crate::numerics::*;
 use verikernel_spec_model::CmpOp;
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{
-    lemma_mul_is_commutative, lemma_mul_is_distributive_add, lemma_mul_strict_inequality,
-};
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

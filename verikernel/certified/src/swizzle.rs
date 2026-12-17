@@ -1,11 +1,7 @@
 //! Verified 2D-to-1D row-major flattening and byte-denominated conflict-free shared-memory
 //! swizzle theorems for all four non-linear canonical layouts (`Pad16B`, `Xor32B`, `Xor64B`, `Xor128B`).
 use verikernel_spec_model::SwizzleKind;
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{
-    lemma_mul_inequality, lemma_mul_is_associative, lemma_mul_is_commutative,
-    lemma_mul_is_distributive_add, lemma_mul_is_distributive_sub_other_way,
-};
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

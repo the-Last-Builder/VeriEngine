@@ -3,13 +3,13 @@
 //! byte ranges. It says nothing about the remaining launch contract or other threads.
 use crate::ir::*;
 use crate::operational::*;
-use verikernel_spec_model::opspec::expr::readable_buffer;
+use verikernel_spec_model::opspec::expr::*;
 use verikernel_spec_model::opspec::semantics::*;
-use verikernel_spec_model::opspec::tensor::{inside, Shape};
+use verikernel_spec_model::opspec::tensor::*;
 use verikernel_spec_model::opspec::{OpSpec, Storage};
 use verikernel_spec_model::{CoreParamDecl, CoreParamKind};
 use vstd::prelude::*;
-use vstd::set_lib::{lemma_int_range, set_int_range};
+use vstd::set_lib::*;
 
 verus! {
 

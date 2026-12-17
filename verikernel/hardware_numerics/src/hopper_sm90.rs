@@ -3,7 +3,6 @@
 //! Calibration provenance:
 //! - GPU SKU: NVIDIA H20 (Hopper, Compute Capability 9.0)
 //! - Toolchain: CUDA 13.0 / `ptxas` 13.0
-//! - Reference vectors: `verikernel/corpus/hw_calibration/` & `sm90a_silicon_vectors.json`
 //! - Tensor Core BF16 (`mma.m16n8k16` & `wgmma.m64nNk16`): 16-term FMA group, 25-bit internal
 //!   alignment accumulator, final RZ rounding to IEEE F32, BF16 subnormal nominal exponent `-126`.
 //! - SFU: PTX ISA §9.7.3 (`ex2.approx.ftz.f32`: 2 ULP + FTZ; `rcp.approx.ftz.f32`: 1 ULP + FTZ).

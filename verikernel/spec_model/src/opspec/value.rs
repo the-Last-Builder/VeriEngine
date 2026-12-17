@@ -1,8 +1,7 @@
 //! Exact reals, finite storage encodings, explicit casts/quantization and exact scalar values.
 //! E2M1 is indexed by logical nibble (low lane first), never by packed byte.
 use super::*;
-#[cfg(verus_only)]
-use vstd::arithmetic::power2::pow2;
+use vstd::arithmetic::power2::*;
 
 verus! {
 

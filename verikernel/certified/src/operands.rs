@@ -1,14 +1,9 @@
 //! Structural operand and target checks. An error indicates an invalid or unsupported operand,
 //! not a counterexample to an operator specification.
 use crate::profile::{target_supports_setmaxnreg, target_supports_wgmma};
-#[cfg(verus_only)]
-use verikernel_hardware_numerics::spec_hw_profile;
+use verikernel_hardware_numerics::*;
 use verikernel_ptx_semantics::ir::*;
-#[cfg(verus_only)]
-use verikernel_ptx_semantics::machine::{
-    spec_body_regs_and_arch_ok, spec_f32_op_regs_ok, spec_f_slice_ok, spec_inst_regs_and_arch_ok,
-    spec_mbar_regs_ok, spec_parity_regs_ok, spec_r_slice_ok, spec_u32_op_regs_ok,
-};
+use verikernel_ptx_semantics::machine::*;
 use verikernel_spec_model::{
     CoreLaunch, CoreParamDecl, CoreParamKind, CoreSharedDecl, CoreTensorMapDecl,
 };

@@ -3,11 +3,9 @@
 //! The PTX arithmetic rules and the selected profile's error bounds are model assumptions,
 //! not a proof about the assembler or silicon.
 use crate::*;
-#[cfg(verus_only)]
-use verikernel_spec_model::opspec::value::two;
+use verikernel_spec_model::opspec::value::*;
 use verikernel_spec_model::opspec::Storage;
-#[cfg(verus_only)]
-use vstd::arithmetic::power2::{lemma_pow2_pos, pow2};
+use vstd::arithmetic::power2::*;
 
 verus! {
 

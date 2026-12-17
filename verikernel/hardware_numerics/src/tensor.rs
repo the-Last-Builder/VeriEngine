@@ -4,11 +4,9 @@
 //! Calibration must check that assumption per target, including cancellation, subnormal anchors,
 //! signed zeros, large C, and the overflow boundary. This is not a proof about silicon.
 use crate::*;
-#[cfg(verus_only)]
-use verikernel_spec_model::opspec::value::{real_dy, two};
+use verikernel_spec_model::opspec::value::*;
 use verikernel_spec_model::opspec::Storage;
-#[cfg(verus_only)]
-use vstd::arithmetic::power2::{lemma_pow2_adds, lemma_pow2_pos, pow2};
+use vstd::arithmetic::power2::*;
 
 verus! {
 

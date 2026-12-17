@@ -2,15 +2,7 @@
 //! rational division over `crate::numerics::rat::SpecRat`, and abstract mathematical environment
 //! (`MathEnv`) with focused, quantifier-free soundness lemmas.
 use crate::numerics::rat::*;
-#[cfg(verus_only)]
-pub use verikernel_spec_model::number::rat_div;
-use verikernel_spec_model::SpecRat;
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{
-    lemma_mul_basics, lemma_mul_inequality, lemma_mul_is_associative, lemma_mul_is_commutative,
-    lemma_mul_is_distributive_add, lemma_mul_is_distributive_add_other_way,
-    lemma_mul_strictly_positive, lemma_mul_unary_negation,
-};
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

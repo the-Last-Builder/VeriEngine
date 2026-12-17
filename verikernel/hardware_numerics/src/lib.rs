@@ -14,12 +14,8 @@ pub mod hopper_sm90;
 pub mod scalar;
 pub mod tensor;
 
-#[cfg(verus_only)]
-use verikernel_spec_model::{
-    dy_int_to_rat, dy_to_rat, rat_abs, rat_add, rat_div, rat_le, rat_lt, rat_max, rat_mul, rat_one,
-    rat_sub, rat_wf, rat_zero, SpecRat,
-};
-use verikernel_spec_model::{CoreDy, CoreValueRange, TargetArch};
+use verikernel_spec_model::number::*;
+use verikernel_spec_model::{CoreValueRange, TargetArch};
 use vstd::prelude::*;
 
 verus! {

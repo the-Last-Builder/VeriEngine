@@ -8,9 +8,7 @@ use verikernel_spec_model::opspec::*;
 use verikernel_spec_model::CoreDy;
 use vstd::prelude::*;
 
-#[cfg(verus_only)]
 use vstd::arithmetic::power::lemma_pow0;
-#[cfg(verus_only)]
 use vstd::arithmetic::power2::{lemma2_to64, lemma_pow2, lemma_pow2_unfold, pow2};
 
 verus! {

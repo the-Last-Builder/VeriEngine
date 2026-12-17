@@ -1,7 +1,6 @@
 //! Verus-verified named warpgroup barrier partition exactness and `mbarrier` epoch/ring
 //! progress checkers for `verikernel-certified`.
-#[cfg(verus_only)]
-use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse};
+use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
 verus! {

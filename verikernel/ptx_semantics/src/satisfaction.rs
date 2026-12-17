@@ -5,18 +5,16 @@ use crate::effects::*;
 use crate::ir::*;
 use crate::machine::*;
 use crate::operational::*;
-use verikernel_hardware_numerics::spec_hw_profile;
-use verikernel_spec_model::opspec::expr::{access_at, eval_expr, readable_buffer};
+use verikernel_hardware_numerics::*;
+use verikernel_spec_model::opspec::expr::*;
 use verikernel_spec_model::opspec::semantics::*;
-use verikernel_spec_model::opspec::tensor::{coord, inside, size, Shape};
-use verikernel_spec_model::opspec::value::{
-    exact, reference_value_defined, tolerance_holds, two, value_to_number, Value,
-};
+use verikernel_spec_model::opspec::tensor::*;
+use verikernel_spec_model::opspec::value::*;
 use verikernel_spec_model::opspec::{
     Access, Expr, Mode, OpSpec, Storage, TolerancePolicy, ToleranceScale,
 };
-use verikernel_spec_model::{lemma_dy_to_rat_def, CoreDy, CoreLaunch, CoreParamKind, DimExpr};
-use vstd::arithmetic::power2::{lemma2_to64, lemma_pow2_strictly_increases, pow2};
+use verikernel_spec_model::{CoreDy, CoreLaunch, CoreParamKind, DimExpr};
+use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
 
 verus! {
@@ -733,8 +731,8 @@ proof fn lemma_identity_test_budget(word: int, result: int)
     lemma2_to64();
     lemma_pow2_strictly_increases(103, 104);
     lemma_pow2_strictly_increases(104, 128);
-    lemma_dy_to_rat_def(CoreDy { m: 0, e: 0 });
-    lemma_dy_to_rat_def(CoreDy { m: 1, e: 0 });
+    verikernel_spec_model::lemma_dy_to_rat_def(CoreDy { m: 0, e: 0 });
+    verikernel_spec_model::lemma_dy_to_rat_def(CoreDy { m: 1, e: 0 });
     let unit = pow2(Storage::F32.fraction_bits()) as int;
     assert(unit == 8388608);
     assert(Storage::F32.sign_bit() == 2147483648);

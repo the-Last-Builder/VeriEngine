@@ -1,16 +1,7 @@
 //! Two-sided inverses for tile coordinates and Cartesian products of axes.
-use crate::partition::{check_row_partition, RowMap};
-#[cfg(verus_only)]
-use crate::partition::{exact_partition, row_at, writer};
-#[cfg(verus_only)]
-use crate::swizzle::lemma_flatten_2d_in_bounds;
-#[cfg(verus_only)]
-use vstd::arithmetic::div_mod::{
-    lemma_div_pos_is_pos, lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse,
-    lemma_mod_bound, lemma_mod_mod, lemma_multiply_divide_lt,
-};
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{lemma_mul_is_commutative, lemma_mul_is_distributive_sub_other_way};
+use crate::partition::*;
+use vstd::arithmetic::div_mod::*;
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {
@@ -181,7 +172,7 @@ pub proof fn lemma_cta_tile_bijection(dim: int, n: int, tile: int, rev: bool)
     } by {
         lemma_reversed_cta_bijection(n, p.0);
         let q = tile_index(n, rev, p.0);
-        lemma_flatten_2d_in_bounds(q, p.1, 1, n, tile);
+        crate::swizzle::lemma_flatten_2d_in_bounds(q, p.1, 1, n, tile);
         lemma_mul_is_commutative(q, tile);
         lemma_fundamental_div_mod_converse(cta_coord(n, tile, rev, p), tile, q, p.1);
     }

@@ -16,52 +16,14 @@ mod rounded_spec;
 pub use add_op::err_add_unrounded;
 pub use certify::certify_affine_bound;
 pub use compose::compose_local_error;
-pub use dyadic::{
-    core_dy_from_int, core_dy_one, core_dy_zero, dy_abs, dy_add_down, dy_add_up, dy_cap_down,
-    dy_cap_up, dy_cmp, dy_div_up, dy_le, dy_lt, dy_max, dy_min, dy_mul_down, dy_mul_up, dy_neg,
-    dy_range_abs_max, dy_range_abs_min, dy_sub_down, dy_sub_up, CoreDy, CORE_DY_MAX_EXP,
-    CORE_DY_MAX_MANTISSA_BITS, CORE_DY_MIN_EXP,
-};
-pub use envelope::{
-    core_env_tighten, envelope_within_limit, scale_const_nonneg, shift_abs_nonneg,
-    CoreErrorEnvelope,
-};
+pub use dyadic::*;
+pub use envelope::*;
 pub use minmax_op::err_minmax;
-pub use mma_dot::err_mma_dot_scale;
+pub use mma_dot::*;
 pub use mma_step::err_mma_step;
 pub use mul_op::err_mul_unrounded;
+pub use rat::*;
 pub use rounded_spec::against_rounded_spec;
-
-#[cfg(verus_only)]
-pub use dyadic::{
-    dy_int_to_rat, dy_to_rat, group_dy_wf, lemma_dy_int_wf, lemma_dy_nonneg_iff,
-    lemma_dy_to_rat_wf, lemma_dy_zero_one_rat,
-};
-#[cfg(verus_only)]
-pub use envelope::{env_sound, env_wf, lemma_pointwise_tolerance};
-#[cfg(verus_only)]
-pub use mma_dot::{rat_sum, seq_env_sound};
-#[cfg(verus_only)]
-pub use rat::{
-    group_rat_wf, lemma_rat_abs_add_opp_sign, lemma_rat_abs_add_same_sign, lemma_rat_abs_congr,
-    lemma_rat_abs_le_band_iff, lemma_rat_abs_props, lemma_rat_abs_sign, lemma_rat_abs_sq,
-    lemma_rat_abs_sub_ordered, lemma_rat_abs_sub_triangle, lemma_rat_abs_triangle,
-    lemma_rat_add_assoc, lemma_rat_add_comm, lemma_rat_add_congr, lemma_rat_add_le_compat,
-    lemma_rat_add_rot3, lemma_rat_add_shuffle4, lemma_rat_add_sub_comm, lemma_rat_add_zero,
-    lemma_rat_diff_prod_expand, lemma_rat_eq_le_congr, lemma_rat_eq_refl, lemma_rat_eq_sym,
-    lemma_rat_eq_trans, lemma_rat_f_lo_hi_monotone, lemma_rat_from_int_add,
-    lemma_rat_from_int_order, lemma_rat_le_add_shift, lemma_rat_le_antisym, lemma_rat_le_refl,
-    lemma_rat_le_trans, lemma_rat_lin_combine_same_r, lemma_rat_lin_combine_same_x,
-    lemma_rat_max_min_props, lemma_rat_mul_assoc, lemma_rat_mul_cancel_pos, lemma_rat_mul_comm,
-    lemma_rat_mul_congr, lemma_rat_mul_distrib_add_left, lemma_rat_mul_distrib_add_right,
-    lemma_rat_mul_distrib_sub_left, lemma_rat_mul_distrib_sub_right, lemma_rat_mul_err_poly_group,
-    lemma_rat_mul_le_compat_nonneg, lemma_rat_mul_le_nonneg, lemma_rat_mul_le_nonpos,
-    lemma_rat_mul_one_zero, lemma_rat_mul_swap_left, lemma_rat_neg_add, lemma_rat_neg_props,
-    lemma_rat_order_props, lemma_rat_sub_add_cancel, lemma_rat_sub_add_shuffle,
-    lemma_rat_sub_as_add_neg, lemma_rat_sub_congr, lemma_rat_sub_le_compat,
-    lemma_rat_sub_self_zero, lemma_rat_wf_ops, rat_abs, rat_add, rat_eq, rat_from_int, rat_le,
-    rat_lt, rat_max, rat_min, rat_mul, rat_neg, rat_one, rat_sub, rat_wf, rat_zero, SpecRat,
-};
 
 #[cfg(test)]
 mod tests {

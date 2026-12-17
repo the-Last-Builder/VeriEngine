@@ -2,8 +2,7 @@
 //! with checked `i128`/`u128` arithmetic and machine-checked `SpecRat` value preservation.
 use super::math::*;
 use crate::numerics::rat::*;
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::lemma_mul_basics;
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

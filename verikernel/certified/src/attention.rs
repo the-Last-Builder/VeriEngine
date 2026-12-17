@@ -1,11 +1,7 @@
 //! Conditional reduction, masking and denominator lemmas, not a PTX execution or error bound.
-#[cfg(verus_only)]
-use crate::lifting::lemma_online_softmax_step_sound;
 use crate::numerics::*;
 use crate::profile::hw_profile;
-#[cfg(verus_only)]
-use verikernel_hardware_numerics::spec_hw_profile;
-use verikernel_hardware_numerics::HwNumericProfile;
+use verikernel_hardware_numerics::*;
 use verikernel_spec_model::TargetArch;
 use vstd::prelude::*;
 
@@ -428,7 +424,7 @@ pub proof fn lemma_grounded_update(
                 == num + exp(s) * v
         }),
 {
-    lemma_online_softmax_step_sound(
+    crate::lifting::lemma_online_softmax_step_sound(
         exp,
         active_max(scores, q),
         scores[q as int + 1],

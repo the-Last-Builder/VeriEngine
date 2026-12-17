@@ -1,21 +1,9 @@
 //! Verified Euclidean index simplifier (`simplify_idx_floor_div` and `simplify_idx_floor_mod`)
 //! over canonical [`LinearExpr`] expressions with optional static [`VarIntervalBound`] intervals.
-use crate::ir_aux::{LinearExpr, LinearTerm};
-#[cfg(verus_only)]
-use crate::lifting::{eval_linear_expr, eval_linear_terms};
-#[cfg(verus_only)]
-use crate::linear::vars_within_bounds;
-use crate::linear::{expr_interval_bounds, VarIntervalBound};
-#[cfg(verus_only)]
-use vstd::arithmetic::div_mod::{
-    lemma_div_multiples_vanish, lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse,
-    lemma_mod_multiples_vanish,
-};
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{
-    lemma_mul_basics, lemma_mul_is_associative, lemma_mul_is_commutative,
-    lemma_mul_is_distributive_add, lemma_mul_is_distributive_add_other_way,
-};
+use crate::lifting::*;
+use crate::linear::*;
+use vstd::arithmetic::div_mod::*;
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {

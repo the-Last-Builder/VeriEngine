@@ -78,8 +78,7 @@
 //!    synchronization, and specification obligations at a higher layer. This layer does
 //!    not assert final-kernel correctness or authorize `PASS`.
 use crate::ir::*;
-#[cfg(verus_only)]
-use crate::machine::spec_branches_well_scoped;
+use crate::machine::*;
 use verikernel_spec_model::CmpOp;
 use vstd::prelude::*;
 

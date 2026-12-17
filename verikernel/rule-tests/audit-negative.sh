@@ -45,7 +45,7 @@ reject_recipe '/-p verikernel-certified /s/ --no-cheating$//'
 reject_recipe '/^    cargo verus verify .* -p verikernel-hardware-numerics /d'
 reject_recipe '/^    cargo verus verify /s/$/ --verify-module example/'
 reject_recipe '/^    cargo verus verify /s/$/ --rlimit 20/'
-reject_recipe '/^    cargo verus verify /s/$/ --use-cvc5/'
+reject_recipe '/^    cargo verus verify /s/$/ --solver alternate/'
 reject_recipe 's/^    cargo verus verify /    -cargo verus verify /'
 reject_recipe '1i export VERUS_ARGS := "--verify-module example"'
 reject_recipe '1i set shell := ["true"]'
@@ -100,7 +100,7 @@ rm spec_model/src/.hidden.rs
 echo 'verus! { pub fn exposed(x: u32) requires x > 0, {} }' >certified/src/.hidden.rs
 reject 'no-unverified-code'
 
-# Exercise both the AST context checks and the file-scoped ghost inventory.
+# Even a single conditional binding can change the compiled return value.
 cat >certified/src/.hidden.rs <<'RS'
 use vstd::prelude::*;
 verus! {
@@ -115,11 +115,69 @@ reject 'verified-attributes'
 echo 'use b::*; #[cfg(verus_only)] use a::result;' >certified/src/.hidden.rs
 reject 'verified-attributes'
 echo 'use b::*; #[cfg(verus_only)] use crate::a::alternate;' >certified/src/.hidden.rs
-reject 'unreviewed verus_only declarations'
-# Moving an otherwise approved import must also fail, even with identical text.
-mv certified/src/attention.rs certified/src/.hidden.rs
-reject 'unreviewed verus_only declarations'
-mv certified/src/.hidden.rs certified/src/attention.rs
-sed -i 's/{eval_linear_expr, eval_linear_terms}/{eval_linear_expr, eval_linear_terms, check_shfl_collective}/' certified/src/linear.rs
-reject 'unreviewed verus_only declarations'
+reject 'verified-attributes'
+echo '#[cfg(verus_only)] use crate::lifting::{eval_linear_expr, eval_linear_terms, check_shfl_collective};' >certified/src/.hidden.rs
+reject 'verified-attributes'
+echo 'verus! { #[cfg(test)] proof fn obligation() ensures false, {} }' >certified/src/.hidden.rs
+reject 'verified-attributes'
+echo 'verus! { #[test] proof fn obligation() ensures false, {} }' >certified/src/.hidden.rs
+reject 'verified-attributes'
+rm certified/src/.hidden.rs
+
+# Restore the original attention import verbatim. A module and the proof
+# function can share a name; the explicit import outranks the numerics glob.
+for file in attention.rs lifting.rs numerics/mod.rs; do
+  cp "certified/src/$file" "$tmp/${file##*/}"
+done
+sed -i '/^use crate::numerics::/i #[cfg(verus_only)]\nuse crate::lifting::lemma_online_softmax_step_sound;' certified/src/attention.rs
+cat >>certified/src/lifting.rs <<'RS'
+pub mod lemma_online_softmax_step_sound {
+    use vstd::prelude::*;
+    verus! { pub fn result(x: bool) -> (r: bool) ensures r == x, { x } }
+}
+RS
+cat >>certified/src/numerics/mod.rs <<'RS'
+pub mod lemma_online_softmax_step_sound {
+    use vstd::prelude::*;
+    verus! { pub fn result(x: bool) -> (r: bool) ensures r == !x, { !x } }
+}
+RS
+cat >>certified/src/attention.rs <<'RS'
+verus! {
+    pub fn checked(x: bool) -> (r: bool) ensures r == x, {
+        lemma_online_softmax_step_sound::result(x)
+    }
+}
+RS
+reject 'verified-attributes'
+for file in attention.rs lifting.rs numerics/mod.rs; do
+  mv "$tmp/${file##*/}" "certified/src/$file"
+done
+
+# The same shadowing problem applies to a conditional executable enum.
+cp certified/src/ir_aux.rs "$tmp/original"
+sed -i '/^pub ghost enum LoopKind/i #[cfg(verus_only)]\n#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+s/^pub ghost enum LoopKind/pub enum LoopKind/' certified/src/ir_aux.rs
+cat >>certified/src/ir_aux.rs <<'RS'
+use fallback::*;
+mod fallback {
+    pub enum Same { Both }
+    pub mod LoopKind {
+        pub use super::Same::Both as While;
+        pub use super::Same::Both as DoWhile;
+    }
+}
+verus! {
+    pub fn checked(x: bool) -> (r: bool) ensures r == x, {
+        if matches!(LoopKind::While, LoopKind::DoWhile) { !x } else { x }
+    }
+}
+RS
+reject 'verified-attributes'
+mv "$tmp/original" certified/src/ir_aux.rs
+
+# The two gated suites must stay reachable from the certified root.
+sed -i '/^#\[cfg(verus_only)\]$/{N; /mod effects_tests;/d;}' certified/src/lib.rs
+echo '#[cfg(verus_only)] mod effects_tests;' >certified/src/.hidden.rs
+reject 'expected only the two private proof suites'
 echo 'TCB negative controls OK'

@@ -1,16 +1,6 @@
 //! Exact integer-polynomial rational specification domain (`SpecRat`) and ring-algebra lemmas.
-#[cfg(verus_only)]
-pub use verikernel_spec_model::number::{
-    rat_abs, rat_add, rat_eq, rat_from_int, rat_le, rat_lt, rat_max, rat_min, rat_mul, rat_neg,
-    rat_one, rat_sub, rat_wf, rat_zero, SpecRat,
-};
-#[cfg(verus_only)]
-use vstd::arithmetic::mul::{
-    lemma_mul_basics, lemma_mul_inequality, lemma_mul_is_associative, lemma_mul_is_commutative,
-    lemma_mul_is_distributive_add, lemma_mul_is_distributive_add_other_way,
-    lemma_mul_is_distributive_sub, lemma_mul_is_distributive_sub_other_way,
-    lemma_mul_strictly_positive, lemma_mul_unary_negation,
-};
+pub use verikernel_spec_model::number::*;
+use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 verus! {
