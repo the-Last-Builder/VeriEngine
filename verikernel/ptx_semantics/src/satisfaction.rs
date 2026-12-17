@@ -136,7 +136,29 @@ pub open spec fn kernel_binding(
     ctx: ThreadContext,
     mem: Map<int, int>,
 ) -> bool {
-    ctx.coords == single_thread_coords() && f32_binding(s, inp, l.params@, ctx, mem)
+    &&& ctx.target_arch == l.target_arch
+    &&& ctx.coords == single_thread_coords()
+    &&& f32_binding(s, inp, l.params@, ctx, mem)
+}
+
+/// Realizability and initial validity never depend on any numerical choice.
+pub proof fn lemma_kernel_binding_choices(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    inp: &InputState,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    choices: spec_fn(nat) -> int,
+)
+    ensures
+        kernel_binding(s, l, inp, ctx, mem) <==> kernel_binding(
+            s,
+            l,
+            inp,
+            spec_with_choices(ctx, choices),
+            mem,
+        ),
+{
 }
 
 /// F32 transport has no rounding steps, so its final decoded value is also its ideal value.
@@ -189,7 +211,7 @@ pub open spec fn kernel_return(
     &&& run_obligations(s, inp, &exec)
 }
 
-/// One finite normal return suffices only because `spec_step` is deterministic. The
+/// One finite normal return suffices for a fixed context, including its choice stream. The
 /// prefix and outcome lemmas below show progress, exclude divergence and cover every
 /// possible endpoint, including attempts to end at a different step count.
 pub open spec fn kernel_execution(
@@ -203,7 +225,7 @@ pub open spec fn kernel_execution(
 }
 
 /// Physical realizability is an obligation, not a restriction on legal mathematical inputs.
-/// Independently quantify over *all* pointer bindings and initial memory images.
+/// Independently quantify over *all* pointer bindings, initial memory images and streams.
 pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
     &&& spec_valid(s)
     &&& f32_launch_valid(s, l)
@@ -213,6 +235,28 @@ pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLa
             kernel_binding(s, l, &inp, ctx, mem)
     &&& forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
         kernel_binding(s, l, &inp, ctx, mem) ==> kernel_execution(s, p, &inp, ctx, mem)
+}
+
+/// Every stream must return on the same physical binding. Its step count can vary.
+pub proof fn lemma_kernel_execution_choices(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    inp: &InputState,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    choices: spec_fn(nat) -> int,
+)
+    requires
+        kernel_satisfies_spec(s, p, l),
+        kernel_binding(s, l, inp, ctx, mem),
+    ensures
+        kernel_binding(s, l, inp, spec_with_choices(ctx, choices), mem),
+        kernel_execution(s, p, inp, spec_with_choices(ctx, choices), mem),
+{
+    hide(kernel_return);
+    hide(kernel_binding);
+    lemma_kernel_binding_choices(s, l, inp, ctx, mem, choices);
 }
 
 /// Prove permissions and coverage for the actual trace, then functional and numerical
@@ -559,6 +603,8 @@ pub proof fn lemma_f32_singleton_binding(s: &OpSpec, l: &CoreLaunch, inp: &Input
         }
     }
     let ctx = ThreadContext {
+        target_arch: l.target_arch,
+        scalar_choices: |_: nat| 0int,
         coords: single_thread_coords(),
         params_u32: Map::empty(),
         params_u64: Map::empty().insert(0u32, 4u64).insert(1u32, 8u64),

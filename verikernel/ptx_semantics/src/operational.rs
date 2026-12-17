@@ -79,7 +79,7 @@
 //!    not assert final-kernel correctness or authorize `PASS`.
 use crate::ir::*;
 use crate::machine::*;
-use verikernel_spec_model::CmpOp;
+use verikernel_spec_model::{CmpOp, TargetArch};
 use vstd::prelude::*;
 
 verus! {
@@ -125,11 +125,20 @@ pub struct ThreadCoords {
     pub ncta_z: u32,
 }
 
-/// Immutable per-thread environment: special-register coordinates and parameter bindings.
+/// Immutable launch environment and unrestricted numerical choices for this thread.
 pub ghost struct ThreadContext {
+    pub target_arch: TargetArch,
+    pub scalar_choices: spec_fn(nat) -> int,
     pub coords: ThreadCoords,
     pub params_u32: Map<u32, u32>,
     pub params_u64: Map<u32, u64>,
+}
+
+pub open spec fn spec_with_choices(
+    ctx: ThreadContext,
+    choices: spec_fn(nat) -> int,
+) -> ThreadContext {
+    ThreadContext { scalar_choices: choices, ..ctx }
 }
 
 /// Mutable concrete per-thread state. Register values are mathematical integers constrained
@@ -137,6 +146,8 @@ pub ghost struct ThreadContext {
 /// `mem` maps each initialized byte address to its byte value in `[0, 256)`.
 pub ghost struct ThreadState {
     pub pc: nat,
+    /// Number of committed F32 arithmetic instructions, independent of the static PC.
+    pub scalar_ordinal: nat,
     pub p: Seq<Option<bool>>,
     pub h: Seq<Option<int>>,
     pub r: Seq<Option<int>>,
@@ -186,6 +197,7 @@ pub open spec fn spec_fault_eq(a: StepFault, b: StepFault) -> bool {
 
 pub open spec fn spec_state_eq(a: ThreadState, b: ThreadState) -> bool {
     &&& a.pc == b.pc
+    &&& a.scalar_ordinal == b.scalar_ordinal
     &&& a.p =~= b.p
     &&& a.h =~= b.h
     &&& a.r =~= b.r
@@ -369,6 +381,7 @@ pub open spec fn spec_initial_state_for_counts(
 ) -> ThreadState {
     ThreadState {
         pc: 0,
+        scalar_ordinal: 0,
         p: spec_uninit_preds(reg_p_count),
         h: spec_uninit_ints(reg_h_count),
         r: spec_uninit_ints(reg_r_count),
@@ -756,17 +769,7 @@ pub open spec fn spec_store_global_f32(s: ThreadState, addr_rd: Reg64, val_f: Re
         } else {
             match spec_current_f(s, val_f) {
                 Err(f) => Err(f),
-                Ok(word) => Ok(
-                    ThreadState {
-                        pc: s.pc,
-                        p: s.p,
-                        h: s.h,
-                        r: s.r,
-                        rd: s.rd,
-                        f: s.f,
-                        mem: spec_store_u32_le(s.mem, addr, word),
-                    },
-                ),
+                Ok(word) => Ok(ThreadState { mem: spec_store_u32_le(s.mem, addr, word), ..s }),
             }
         },
     }
@@ -776,51 +779,19 @@ pub open spec fn spec_store_global_f32(s: ThreadState, addr_rd: Reg64, val_f: Re
 // 6. Commit Helpers & Instruction Semantics
 // ============================================================================
 pub open spec fn spec_set_r(s: ThreadState, id: u32, val: int) -> ThreadState {
-    ThreadState {
-        pc: s.pc,
-        p: s.p,
-        h: s.h,
-        r: s.r.update(id as int, Some(val)),
-        rd: s.rd,
-        f: s.f,
-        mem: s.mem,
-    }
+    ThreadState { r: s.r.update(id as int, Some(val)), ..s }
 }
 
 pub open spec fn spec_set_rd(s: ThreadState, id: u32, val: int) -> ThreadState {
-    ThreadState {
-        pc: s.pc,
-        p: s.p,
-        h: s.h,
-        r: s.r,
-        rd: s.rd.update(id as int, Some(val)),
-        f: s.f,
-        mem: s.mem,
-    }
+    ThreadState { rd: s.rd.update(id as int, Some(val)), ..s }
 }
 
 pub open spec fn spec_set_f(s: ThreadState, id: u32, val: int) -> ThreadState {
-    ThreadState {
-        pc: s.pc,
-        p: s.p,
-        h: s.h,
-        r: s.r,
-        rd: s.rd,
-        f: s.f.update(id as int, Some(val)),
-        mem: s.mem,
-    }
+    ThreadState { f: s.f.update(id as int, Some(val)), ..s }
 }
 
 pub open spec fn spec_set_p(s: ThreadState, id: u32, val: bool) -> ThreadState {
-    ThreadState {
-        pc: s.pc,
-        p: s.p.update(id as int, Some(val)),
-        h: s.h,
-        r: s.r,
-        rd: s.rd,
-        f: s.f,
-        mem: s.mem,
-    }
+    ThreadState { p: s.p.update(id as int, Some(val)), ..s }
 }
 
 pub open spec fn spec_commit_r(
@@ -1027,7 +998,7 @@ pub open spec fn spec_find_label_from(lines: Seq<FlatPtxLine>, target: u32, idx:
 }
 
 pub open spec fn spec_with_pc(s: ThreadState, pc: nat) -> ThreadState {
-    ThreadState { pc, p: s.p, h: s.h, r: s.r, rd: s.rd, f: s.f, mem: s.mem }
+    ThreadState { pc, ..s }
 }
 
 /// One concrete step of a single thread executing `lines` under `ctx`.
@@ -3283,6 +3254,8 @@ spec fn ex_inst(inst: KernelInst) -> FlatPtxLine {
 
 spec fn ex_zero_context() -> ThreadContext {
     ThreadContext {
+        target_arch: TargetArch::Sm90a,
+        scalar_choices: |_: nat| 0int,
         coords: ThreadCoords {
             tid_x: 0,
             tid_y: 0,
@@ -3308,7 +3281,7 @@ spec fn ex_state(
     f: Seq<Option<int>>,
     mem: Map<int, int>,
 ) -> ThreadState {
-    ThreadState { pc, p, h: Seq::<Option<int>>::empty(), r, rd, f, mem }
+    ThreadState { pc, scalar_ordinal: 0, p, h: Seq::<Option<int>>::empty(), r, rd, f, mem }
 }
 
 /// Every special-register coordinate is read from the actual `ThreadCoords` value.
@@ -3373,6 +3346,8 @@ proof fn example_param_binding() {
         ex_inst(KernelInst::LoadParamU64 { dst_rd: ex_rd(0), param_id: 4 }),
     ];
     let ctx = ThreadContext {
+        target_arch: TargetArch::Sm90a,
+        scalar_choices: |_: nat| 0int,
         coords: ex_zero_context().coords,
         params_u32: Map::empty().insert(3, 17),
         params_u64: Map::empty().insert(4, 1099511627776),
@@ -3510,6 +3485,8 @@ proof fn example_bitwise_arithmetic() {
         ex_inst(KernelInst::AndB32 { dst_r: ex_reg(2), src_r: ex_reg(1), mask: 255 }),
     ];
     let ctx = ThreadContext {
+        target_arch: TargetArch::Sm90a,
+        scalar_choices: |_: nat| 0int,
         coords: ThreadCoords {
             tid_x: 7,
             tid_y: 0,

@@ -17,6 +17,8 @@ verus! {
 
 spec fn context() -> ThreadContext {
     ThreadContext {
+        target_arch: verikernel_spec_model::TargetArch::Sm90a,
+        scalar_choices: |_: nat| 0int,
         coords: ThreadCoords {
             tid_x: 0,
             tid_y: 0,
