@@ -18,6 +18,12 @@ let (ptx, shared_bytes, hints) = kb.finish_with_hints();
 
 The two `ld.param` rows and the constant precede the first address. This yields `{"global_addr_1d":[[3,0,0,4,2,3],[6,1,0,4,4,5]]}`. Spelling the same PTX with separate multiply and add calls does not produce these records.
 
+## Control-flow labels
+
+Guards, loops and waits share a one-based label counter (`L_1`, `L_2`, …). Each construct reserves its labels before emitting nested bodies. `return_if` still targets `L_DONE`. If a user symbol would collide with a numeric label, the builder changes the private label, not the symbol, even for late declarations. Avoid `L_` names for hints.
+
+Use `if_then` for a guard with no else instructions. The structural encoder lowers an empty else to one label. An explicit `if_else` always retains both labels, the extra branch and the two body ranges, even when the else closure emits nothing. Its PTX therefore differs from that one-label encoding. Label numbering alone does not establish byte identity or correctness.
+
 ## Reading the optional candidates
 
 The JSON groups numeric records by builder method, in static row order within each group. Register numbers are suffixes of `%rd`, `%r` or `%p`. Ranges are half-open. The outer range includes the expansion's branches and labels; each body range covers just the rows emitted by that closure, including nested calls.

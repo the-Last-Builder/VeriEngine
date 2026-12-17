@@ -4,7 +4,8 @@
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use verikernel_dsl::{
-    ExternSmemArena, KernelBuilder, Mbarrier, MmaAcc, SmemAlign, SwizzleLayout, SwizzledTile,
+    AtomicScope, ExternSmemArena, KernelBuilder, Mbarrier, MmaAcc, SmemAlign, SwizzleLayout,
+    SwizzledTile,
 };
 
 fn assert_sequence(kb: KernelBuilder, lines: &[&str]) {
@@ -57,25 +58,170 @@ fn nested_control_flow_preserves_label_order_and_signed_zero() {
             "mov.u32 %r1, 0;",
             "mov.f32 %f0, 0f80000000;",
             "setp.lt.u32 %p0, %r1, %r0;",
-            "@!%p0 bra L_ELSE_0;",
-            "L_LOOP_2:",
+            "@!%p0 bra L_1;",
+            "L_3:",
             "setp.lt.u32 %p1, %r1, %r0;",
-            "@!%p1 bra L_EXIT_3;",
-            "@!%p0 bra L_ENDIF_4;",
+            "@!%p1 bra L_4;",
+            "@!%p0 bra L_5;",
             "add.f32 %f1, %f0, 0f3f800000;",
             "mov.f32 %f0, %f1;",
-            "L_ENDIF_4:",
+            "L_5:",
             "add.u32 %r1, %r1, 2;",
-            "bra L_LOOP_2;",
-            "L_EXIT_3:",
-            "bra L_ENDIF_1;",
-            "L_ELSE_0:",
+            "bra L_3;",
+            "L_4:",
+            "bra L_2;",
+            "L_1:",
             "fence.proxy.async.shared::cta;",
-            "L_ENDIF_1:",
+            "L_2:",
             "bar.sync 0;",
             "ret;",
         ],
     );
+}
+
+#[test]
+fn guards_and_loops_reserve_labels_before_both_arms() {
+    for mut kb in [
+        KernelBuilder::new_sm90a("nested"),
+        KernelBuilder::new("nested"),
+    ] {
+        let i = kb.const_u32(0);
+        let limit = kb.const_u32(8);
+        let p = kb.setp_lt_u32(i, limit);
+        kb.if_else(
+            p,
+            |kb| kb.while_lt_u32_step(i, limit, 2, |kb, _| kb.if_then(p, |_| {})),
+            |kb| {
+                kb.if_then(p, |kb| {
+                    kb.add_u32(i, limit);
+                })
+            },
+        );
+        kb.if_then(p, |_| {});
+        let (ptx, bytes, hints) = kb.clone().finish_with_hints();
+        assert_eq!(
+            hints.as_deref(),
+            Some(
+                r#"{"if_else":[[3,18,0,4,12,14,17]],"if_then":[[7,9,0,8,8],[14,17,0,15,16],[18,20,0,19,19]],"while_lt_u32_step":[[4,12,0,1,2,1,7,9]]}"#
+            )
+        );
+        assert!(ptx.ends_with(concat!(
+            "    @!%p0 bra L_1;\nL_3:\n    setp.lt.u32 %p1, %r0, %r1;\n",
+            "    @!%p1 bra L_4;\n    @!%p0 bra L_5;\nL_5:\n",
+            "    add.u32 %r0, %r0, 2;\n    bra L_3;\nL_4:\n    bra L_2;\nL_1:\n",
+            "    @!%p0 bra L_6;\n    add.u32 %r2, %r0, %r1;\nL_6:\nL_2:\n",
+            "    @!%p0 bra L_7;\nL_7:\n    ret;\n}\n"
+        )));
+        assert_eq!(kb.finish(), (ptx, bytes));
+    }
+}
+
+#[test]
+fn explicit_empty_else_keeps_both_labels_and_callback_effects() {
+    let mut kb = KernelBuilder::new("guard");
+    let i = kb.const_u32(0);
+    let p = kb.setp_lt_u32_imm(i, 1);
+    let mut single = kb.clone();
+    let then_body = |kb: &mut KernelBuilder| kb.if_then(p, |_| {});
+    single.maxnreg(96);
+    single.if_then(p, then_body);
+    kb.if_else(p, then_body, |kb| kb.maxnreg(96));
+    let (one, bytes) = single.clone().finish();
+    let (two, shared, hints) = kb.clone().finish_with_hints();
+    assert_eq!(single.finish_with_hints().0, one);
+    assert_eq!(kb.finish(), (two.clone(), shared));
+    assert_eq!(bytes, shared);
+    assert_ne!(one, two);
+    assert!(one.contains("@!%p0 bra L_1;\n    @!%p0 bra L_2;\nL_2:\nL_1:"));
+    assert!(two.contains(".maxnreg 96\n"));
+    assert!(two.contains("@!%p0 bra L_1;\n    @!%p0 bra L_3;\nL_3:\n    bra L_2;\nL_1:\nL_2:"));
+    assert_eq!(
+        hints.as_deref(),
+        Some(r#"{"if_else":[[2,8,0,3,5,7,7]],"if_then":[[3,5,0,4,4]]}"#)
+    );
+}
+
+#[test]
+fn nested_waits_share_labels_but_return_if_uses_done() {
+    let mut kb = KernelBuilder::new("waits");
+    let ready = Mbarrier::declare(&mut kb, "ready").expect("barrier");
+    let ptr = kb.param_ptr("ptr");
+    let i = kb.const_u32(0);
+    let p = kb.setp_lt_u32_imm(i, 1);
+    kb.if_then(p, |kb| {
+        ready.wait_parity(kb, 0);
+        kb.return_if(p);
+        kb.spin_acquire_u32_at_least(AtomicScope::Sys, ptr, i);
+    });
+    kb.if_then(p, |_| {});
+    assert_sequence(
+        kb,
+        &[
+            "@!%p0 bra L_1;",
+            "L_2:",
+            "mbarrier.try_wait.parity.shared::cta.b64 %p1, [ready], 0;",
+            "@!%p1 bra L_2;",
+            "@%p0 bra L_DONE;",
+            "L_3:",
+            "ld.acquire.sys.global.u32 %r1, [%rd0];",
+            "@%p2 bra L_3;",
+            "L_1:",
+            "@!%p0 bra L_4;",
+            "L_4:",
+            "L_DONE:",
+            "ret;",
+        ],
+    );
+}
+
+#[test]
+fn late_declarations_reserve_user_symbols_including_fallback_names() {
+    let mut kb = KernelBuilder::new("L_1");
+    let i = kb.const_u32(0);
+    let p = kb.setp_lt_u32_imm(i, 1);
+    for _ in 0..5 {
+        kb.if_then(p, |_| {});
+    }
+    kb.param_ptr("L_2");
+    kb.declare_shared("L_3", SmemAlign::B4, "b32", 1)
+        .expect("word");
+    ExternSmemArena::declare(&mut kb, "L_4");
+    kb.param_u32("L_1_0_0");
+    kb.param_u32("L_1_0_1");
+    kb.param_u32("L__5");
+    assert_no_hints(kb.clone());
+    assert_sequence(
+        kb,
+        &[
+            ".extern .shared .align 128 .b8 L_4[];",
+            ".visible .entry L_1(.param .u64 L_2, .param .u32 L_1_0_0, .param .u32 L_1_0_1, .param .u32 L__5)",
+            ".shared .align 4 .b32 L_3[1];",
+            "@!%p0 bra L_1_0_2;",
+            "L_1_0_2:",
+            "@!%p0 bra L_2_0_0;",
+            "L_2_0_0:",
+            "@!%p0 bra L_3_0_0;",
+            "L_3_0_0:",
+            "@!%p0 bra L_4_0_0;",
+            "L_4_0_0:",
+            "@!%p0 bra L_5;",
+            "L_5:",
+            "ld.param.u64 %rd0, [L_2];",
+        ],
+    );
+}
+
+#[test]
+fn replacing_guard_body_keeps_wait_and_guard_labels_distinct() {
+    let mut kb = KernelBuilder::new("replace");
+    let i = kb.const_u32(0);
+    let p = kb.setp_lt_u32_imm(i, 1);
+    let mut peer = kb.clone();
+    let ready = Mbarrier::declare(&mut peer, "ready").expect("barrier");
+    ready.wait_parity(&mut peer, 0);
+    kb.if_then(p, |kb| *kb = peer);
+    assert_no_hints(kb.clone());
+    assert_sequence(kb, &["L_1:", "@!%p1 bra L_1;", "L_1_0_0:", "ret;"]);
 }
 
 fn indexed_copy(stride: u32, expand_manually: bool) -> KernelBuilder {
@@ -163,11 +309,11 @@ fn nested_guards_count_labels_and_empty_bodies_but_not_declarations() {
     assert_sequence(
         kb,
         &[
-            "@!%p0 bra L_ENDIF_0;",
-            "@!%p0 bra L_ENDIF_1;",
-            "L_ENDIF_1:",
+            "@!%p0 bra L_1;",
+            "@!%p0 bra L_2;",
+            "L_2:",
             "cvt.u64.u32 %rd1, %r0;",
-            "L_ENDIF_0:",
+            "L_1:",
             "mul.wide.u32 %rd3, %r0, 4;",
         ],
     );
@@ -226,7 +372,7 @@ fn if_then_rejects_another_unfinished_body_at_the_same_row() {
     kb.if_then(p0, |kb| snapshot = Some(kb.clone()));
     peer.if_then(p1, |peer| *peer = snapshot.expect("unfinished guard"));
     let (ptx, bytes, hints) = kb.finish_with_hints();
-    assert!(ptx.contains("@!%p0 bra L_ENDIF_0;"));
+    assert!(ptx.contains("@!%p0 bra L_1;"));
     assert_eq!(hints.as_deref(), Some(r#"{"if_then":[[3,5,0,4,4]]}"#));
     assert_eq!(peer.finish_with_hints(), (ptx, bytes, None));
 }
@@ -254,7 +400,7 @@ fn while_le_s32_keeps_address_hints_only_after_the_body_closes() {
         assert_no_hints(kb.clone());
     });
     let (ptx, bytes) = kb.clone().finish();
-    assert!(ptx.contains("L_EXIT_1:"));
+    assert!(ptx.contains("L_2:"));
     let expected = (
         ptx,
         bytes,

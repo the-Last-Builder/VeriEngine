@@ -140,7 +140,8 @@ mod tests {
             "cp.async.bulk.tensor.1d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{r_tile}], [{}, {{{c0}}}], [mb_static];",
             tmap_in.reg()
         )));
-        assert!(ptx.contains("L_MBWAIT_0:"));
+        assert!(ptx.contains("L_1:"));
+        assert!(ptx.contains("@!%p0 bra L_1;"));
         assert!(ptx.contains(&format!(
             "mbarrier.try_wait.parity.shared::cta.b64 %p0, [{r_mbar}], 0;"
         )));

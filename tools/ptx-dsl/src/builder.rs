@@ -6,6 +6,7 @@ mod hints;
 
 use crate::primitives::SwizzleLayout;
 use hints::Expansion;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
@@ -300,6 +301,67 @@ struct RegCounts {
     f: u32,
 }
 
+// A callback can splice together builders that allocated the same number for different roles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LabelRole {
+    EndIf,
+    Else,
+    Header,
+    Exit,
+    Spin,
+    Wait,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Label {
+    id: usize,
+    role: LabelRole,
+}
+
+#[derive(Clone, Debug)]
+enum Row {
+    Text(String),
+    Label(Label),
+    Branch(Label),
+    BranchIf(Pred, Label),
+    BranchIfNot(Pred, Label),
+}
+
+// Symbols can be declared after a branch, even in its body. Resolve names only at emission.
+struct LabelNames<'a> {
+    reserved: BTreeSet<&'a str>,
+    first_roles: Option<BTreeMap<usize, LabelRole>>,
+}
+
+impl<'a> LabelNames<'a> {
+    fn reserve(&mut self, name: &'a str) {
+        if name.starts_with("L_") {
+            self.reserved.insert(name);
+        }
+    }
+
+    fn name(&mut self, Label { id, role }: Label) -> String {
+        let canonical = format!("L_{id}");
+        if self
+            .first_roles
+            .as_mut()
+            .is_none_or(|roles| *roles.entry(id).or_insert(role) == role)
+            && !self.reserved.contains(canonical.as_str())
+        {
+            return canonical;
+        }
+        // Distinct (id, role) pairs have disjoint fallbacks. At most reserved.len() are taken.
+        let mut salt = 0usize;
+        loop {
+            let candidate = format!("L_{id}_{}_{salt}", role as u8);
+            if !self.reserved.contains(candidate.as_str()) {
+                return candidate;
+            }
+            salt = salt.strict_add(1);
+        }
+    }
+}
+
 /// Deterministic structured builder for canonical Hopper (`sm_90`/`sm_90a`) and Blackwell
 /// (`sm_120a`) PTX kernels.
 #[derive(Clone, Debug)]
@@ -311,10 +373,11 @@ pub struct KernelBuilder {
     shared: Vec<SmemRegion>,
     static_smem_bytes: u32,
     regs: RegCounts,
-    body: Vec<String>,
+    body: Vec<Row>,
     expansions: Option<Vec<hints::Record>>,
     open_body: Option<Arc<()>>,
-    next_label: u32,
+    replaced_body: bool,
+    last_label: usize,
     done_label: String,
     has_done_label: bool,
 }
@@ -332,7 +395,8 @@ impl KernelBuilder {
             body: Vec::new(),
             expansions: Some(Vec::new()),
             open_body: None,
-            next_label: 0,
+            replaced_body: false,
+            last_label: 0,
             done_label: "L_DONE".to_string(),
             has_done_label: false,
         }
@@ -493,18 +557,24 @@ impl KernelBuilder {
         RegF32(id)
     }
 
-    pub(crate) fn fresh_label(&mut self, prefix: &str) -> String {
-        let id = self.next_label;
-        self.next_label += 1;
-        format!("L_{prefix}_{id}")
+    pub(crate) fn fresh_label(&mut self, role: LabelRole) -> Label {
+        self.last_label = self.last_label.strict_add(1);
+        Label {
+            id: self.last_label,
+            role,
+        }
     }
 
     pub(crate) fn emit_ptx(&mut self, line: impl Into<String>) {
-        self.body.push(format!("    {}", line.into()));
+        self.body.push(Row::Text(line.into()));
     }
 
-    pub(crate) fn emit_label(&mut self, label: &str) {
-        self.body.push(format!("{label}:"));
+    pub(crate) fn emit_label(&mut self, label: Label) {
+        self.body.push(Row::Label(label));
+    }
+
+    pub(crate) fn branch_if_not(&mut self, pred: Pred, label: Label) {
+        self.body.push(Row::BranchIfNot(pred, label));
     }
 
     // --- Hardware coordinate readers ---
@@ -1815,15 +1885,15 @@ impl KernelBuilder {
     /// Emits a wraparound-safe modular `ld.acquire.<scope>.global.u32` spin-wait until `(*addr - target) >= 0` in signed 32-bit arithmetic.
     pub fn spin_acquire_u32_at_least(&mut self, scope: AtomicScope, addr: Reg64, target: Reg32) {
         let sc = scope.scope_name();
-        let lbl = self.fresh_label("SPIN");
+        let lbl = self.fresh_label(LabelRole::Spin);
         let cur = self.alloc_r();
         let diff = self.alloc_r();
         let pred = self.alloc_p();
-        self.emit_label(&lbl);
+        self.emit_label(lbl);
         self.emit_ptx(format!("ld.acquire.{sc}.global.u32 {cur}, [{addr}];"));
         self.emit_ptx(format!("sub.u32 {diff}, {cur}, {target};"));
         self.emit_ptx(format!("setp.lt.s32 {pred}, {diff}, 0;"));
-        self.emit_ptx(format!("@{pred} bra {lbl};"));
+        self.body.push(Row::BranchIf(pred, lbl));
     }
 
     /// Performs a Hopper `sm_90a` NVSwitch release-ordered multicast `u32` add reduction (`multimem.red.release.<scope>.global.add.u32`).
@@ -2038,10 +2108,10 @@ impl KernelBuilder {
     /// Emits a structured conditional block executed when `cond` is true.
     pub fn if_then(&mut self, cond: Pred, body: impl FnOnce(&mut Self)) {
         let start = self.body.len();
-        let end_lbl = self.fresh_label("ENDIF");
-        self.emit_ptx(format!("@!{cond} bra {end_lbl};"));
+        let end_lbl = self.fresh_label(LabelRole::EndIf);
+        self.branch_if_not(cond, end_lbl);
         let body = self.emit_body(body);
-        self.emit_label(&end_lbl);
+        self.emit_label(end_lbl);
         self.record(start, Expansion::IfThen { cond, body });
     }
 
@@ -2053,14 +2123,14 @@ impl KernelBuilder {
         else_body: impl FnOnce(&mut Self),
     ) {
         let start = self.body.len();
-        let else_lbl = self.fresh_label("ELSE");
-        let end_lbl = self.fresh_label("ENDIF");
-        self.emit_ptx(format!("@!{cond} bra {else_lbl};"));
+        let else_lbl = self.fresh_label(LabelRole::Else);
+        let end_lbl = self.fresh_label(LabelRole::EndIf);
+        self.branch_if_not(cond, else_lbl);
         let then_body = self.emit_body(then_body);
-        self.emit_ptx(format!("bra {end_lbl};"));
-        self.emit_label(&else_lbl);
+        self.body.push(Row::Branch(end_lbl));
+        self.emit_label(else_lbl);
         let else_body = self.emit_body(else_body);
-        self.emit_label(&end_lbl);
+        self.emit_label(end_lbl);
         self.record(
             start,
             Expansion::IfElse {
@@ -2073,16 +2143,16 @@ impl KernelBuilder {
 
     /// Emits a canonical `while (iv <= bound)` signed loop with `iv += 1` back-edge.
     pub fn while_le_s32(&mut self, iv: Reg32, bound: Reg32, body: impl FnOnce(&mut Self, Reg32)) {
-        let hdr = self.fresh_label("LOOP");
-        let exit = self.fresh_label("EXIT");
+        let hdr = self.fresh_label(LabelRole::Header);
+        let exit = self.fresh_label(LabelRole::Exit);
         let p_exit = self.alloc_p();
-        self.emit_label(&hdr);
+        self.emit_label(hdr);
         self.emit_ptx(format!("setp.gt.s32 {p_exit}, {iv}, {bound};"));
-        self.emit_ptx(format!("@{p_exit} bra {exit};"));
+        self.body.push(Row::BranchIf(p_exit, exit));
         self.emit_body(|kb| body(kb, iv));
         self.emit_ptx(format!("add.s32 {iv}, {iv}, 1;"));
-        self.emit_ptx(format!("bra {hdr};"));
-        self.emit_label(&exit);
+        self.body.push(Row::Branch(hdr));
+        self.emit_label(exit);
     }
 
     /// Emits a canonical `while (iv < bound)` unsigned loop with `iv += step` back-edge.
@@ -2094,16 +2164,16 @@ impl KernelBuilder {
         body: impl FnOnce(&mut Self, Reg32),
     ) {
         let start = self.body.len();
-        let hdr = self.fresh_label("LOOP");
-        let exit = self.fresh_label("EXIT");
+        let hdr = self.fresh_label(LabelRole::Header);
+        let exit = self.fresh_label(LabelRole::Exit);
         let p_loop = self.alloc_p();
-        self.emit_label(&hdr);
+        self.emit_label(hdr);
         self.emit_ptx(format!("setp.lt.u32 {p_loop}, {iv}, {bound};"));
-        self.emit_ptx(format!("@!{p_loop} bra {exit};"));
+        self.branch_if_not(p_loop, exit);
         let body = self.emit_body(|kb| body(kb, iv));
         self.emit_ptx(format!("add.u32 {iv}, {iv}, {step};"));
-        self.emit_ptx(format!("bra {hdr};"));
-        self.emit_label(&exit);
+        self.body.push(Row::Branch(hdr));
+        self.emit_label(exit);
         self.record(
             start,
             Expansion::WhileLtU32Step {
@@ -2131,6 +2201,11 @@ impl KernelBuilder {
     /// Finishes construction and emits deterministic canonical `.version 8.7` PTX for the configured target.
     pub fn finish(self) -> (String, u32) {
         let static_smem = self.static_smem_bytes;
+        let mut labels = LabelNames {
+            reserved: BTreeSet::new(),
+            first_roles: self.replaced_body.then(BTreeMap::new),
+        };
+        labels.reserve(&self.entry);
         let mut out = String::new();
         let _ = writeln!(
             out,
@@ -2138,6 +2213,7 @@ impl KernelBuilder {
             self.target_sm
         );
         for sm in self.shared.iter().filter(|sm| sm.is_extern) {
+            labels.reserve(sm.name());
             let _ = writeln!(
                 out,
                 ".extern .shared .align {} .b8 {}[];",
@@ -2147,6 +2223,7 @@ impl KernelBuilder {
         }
         let _ = write!(out, ".visible .entry {}(", self.entry);
         for (idx, (ty, name)) in self.params.iter().enumerate() {
+            labels.reserve(name);
             if idx > 0 {
                 out.push_str(", ");
             }
@@ -2184,6 +2261,7 @@ impl KernelBuilder {
             let _ = writeln!(out, "    .reg .f32 %f<{}>;", self.regs.f);
         }
         for sm in self.shared.iter().filter(|sm| !sm.is_extern) {
+            labels.reserve(sm.name());
             let _ = writeln!(
                 out,
                 "    .shared .align {} .{} {}[{}];",
@@ -2193,9 +2271,16 @@ impl KernelBuilder {
                 sm.count
             );
         }
-        for line in &self.body {
-            out.push_str(line);
-            out.push('\n');
+        for row in self.body {
+            let _ = match row {
+                Row::Text(text) => writeln!(out, "    {text}"),
+                Row::Label(label) => writeln!(out, "{}:", labels.name(label)),
+                Row::Branch(label) => writeln!(out, "    bra {};", labels.name(label)),
+                Row::BranchIf(p, label) => writeln!(out, "    @{p} bra {};", labels.name(label)),
+                Row::BranchIfNot(p, label) => {
+                    writeln!(out, "    @!{p} bra {};", labels.name(label))
+                }
+            };
         }
         if self.has_done_label {
             let _ = writeln!(out, "{}:", self.done_label);

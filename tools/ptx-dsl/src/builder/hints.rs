@@ -67,6 +67,7 @@ impl KernelBuilder {
         let outer = self.open_body.replace(Arc::clone(&marker));
         body(self);
         if !matches!(&self.open_body, Some(current) if Arc::ptr_eq(current, &marker)) {
+            self.replaced_body = true;
             self.expansions = None;
         }
         self.open_body = outer;
@@ -92,7 +93,10 @@ impl KernelBuilder {
         u32::try_from(self.body.len()).ok()?;
         if records.is_empty()
             || self.open_body.is_some()
-            || self.body.iter().any(|row| row.contains(['\r', '\n']))
+            || self
+                .body
+                .iter()
+                .any(|row| matches!(row, super::Row::Text(text) if text.contains(['\r', '\n'])))
         {
             return None;
         }

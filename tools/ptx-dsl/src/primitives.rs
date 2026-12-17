@@ -1,7 +1,7 @@
 //! Invariant-carrying Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120a`) hardware handles (`SwizzledTile`, `Mbarrier`, `TensorMapHandle` TMA ops, `MmaAcc`, `MmaLaneCoords`).
 
 use crate::builder::{
-    KernelBuilder, Pred, Reg32, Reg64, RegF32, SmemAlign, SmemRegion, TensorMapHandle,
+    KernelBuilder, LabelRole, Pred, Reg32, Reg64, RegF32, SmemAlign, SmemRegion, TensorMapHandle,
 };
 
 /// Bank-conflict-free shared-memory XOR swizzle geometries and GMMA descriptor layouts.
@@ -231,14 +231,14 @@ impl Mbarrier {
     }
 
     fn wait(&self, kb: &mut KernelBuilder, parity: impl std::fmt::Display) {
-        let lbl = kb.fresh_label("MBWAIT");
+        let lbl = kb.fresh_label(LabelRole::Wait);
         let p_ok = kb.alloc_p();
         let op = self.operand(kb);
-        kb.emit_label(&lbl);
+        kb.emit_label(lbl);
         kb.emit_ptx(format!(
             "mbarrier.try_wait.parity.shared::cta.b64 {p_ok}, [{op}], {parity};"
         ));
-        kb.emit_ptx(format!("@!{p_ok} bra {lbl};"));
+        kb.branch_if_not(p_ok, lbl);
     }
 }
 
