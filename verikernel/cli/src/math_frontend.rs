@@ -4,7 +4,7 @@
 //! immutable bindings without shadowing, closures used only by whitelisted combinators,
 //! rank-one F32 input slices indexed by unsuffixed integer literals, rank-two matrix
 //! indexing/shape queries, `Matrix::from_fn`, finite half-open `sum`, `fold`
-//! and `scan` recurrences over exact scalar expressions, total `if`/`else` conditions,
+//! and `scan` recurrences over exact scalar expressions, `if` with a required `else`,
 //! whitelisted unary/binary math calls, explicit storage casts/quantization/bit-pattern reads,
 //! and acyclic direct helper calls. It never executes source text and never uses a custom
 //! lexer or expression grammar. Unsupported or ambiguous syntax is rejected with diagnostics.
@@ -16,6 +16,14 @@
 //! real arithmetic. Integer `/` and `%` are rejected because Rust truncates them while the
 //! canonical integer operations are explicit floor operations available as `floor_div` and
 //! `floor_mod`.
+//!
+//! To audit a formula, start at `freeze_op_spec`. `prepare_manifest` fixes IDs and
+//! policies before any body is read. `freeze_parsed` collects signatures, then follows
+//! constraint and output functions through `Translator` to build scalar `Expr` trees.
+//! Compare the result with `expr_sort` and `eval_expr` in `spec_model/src/opspec/expr.rs`:
+//! `syn` supplies syntax, not Rust name resolution, type inference or execution semantics.
+//! In particular, `i64` and `f64` in signatures denote mathematical integers and reals;
+//! they do not insert machine overflow or rounding after each operation.
 //!
 //! The frozen result contains the canonical immutable `OpSpec` data and a deterministic JSON
 //! rendering for author inspection. This conversion is an unverified frontend boundary:
@@ -62,6 +70,8 @@ pub struct Manifest {
     pub dims: Vec<DimSpec>,
     pub scalars: Vec<ScalarSpec>,
     pub buffers: Vec<BufferSpec>,
+    // These names select functions, not expressions to parse inside the JSON.
+    // Constraints restrict inputs; outputs define values on the resulting domain.
     #[serde(default)]
     pub constraints: Vec<String>,
     pub outputs: Vec<OutputSpec>,
@@ -84,6 +94,8 @@ pub struct DimSpec {
 pub struct ScalarSpec {
     pub name: String,
     pub dtype: StorageSpec,
+    // `scalar_input_ok` requires the decoded integer to equal the named dimension.
+    // This does not replace the scalar with a dimension in the source expression.
     #[serde(default)]
     pub binds_dim: Option<String>,
     #[serde(default)]
@@ -98,12 +110,16 @@ pub struct ScalarSpec {
 pub struct BufferSpec {
     pub name: String,
     pub dtype: StorageSpec,
+    // Axes count logical elements, not bytes. Even for packed E2m1x2 each lane
+    // has its own coordinate; a matrix lists rows first, then columns.
     pub shape: Vec<ExtentSpec>,
     pub access: AccessSpec,
     #[serde(default)]
     pub value_range: Option<RangeSpec>,
     #[serde(default)]
     pub elem_invariant: Option<UniquenessSpec>,
+    // Protect the entire slice at outer index zero, not just flat element zero.
+    // Its old bits must survive without a write and still meet the output formula.
     #[serde(default)]
     pub null_slot_protected: bool,
 }
@@ -253,6 +269,9 @@ impl ModeSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScaleSpec {
+    // In abs_tol + rel_tol * scale, Exact uses the absolute reference value.
+    // Magnitude tracks contributions before cancellation, so even a zero result
+    // can have a nonzero relative error allowance.
     Exact,
     Magnitude,
 }
@@ -291,6 +310,7 @@ pub struct OutputToleranceSpec {
 #[serde(deny_unknown_fields)]
 pub struct NumericsSpec {
     pub mode: ModeSpec,
+    // An obligation on execution precision, not the type of intermediate Expr nodes.
     pub min_acc_dtype: StorageSpec,
     pub require_finite: bool,
     pub default_tolerance: ToleranceSpec,
@@ -471,6 +491,8 @@ fn reduce_name(kind: ReduceKind) -> &'static str {
     }
 }
 
+// CoreDy means m * 2^e. Stringify the signed mantissa here and in RealLit so
+// a reader need not round it through a JSON number backed by binary64.
 fn dy_json(d: CoreDy) -> Value {
     json!({"m": d.m.to_string(), "e": d.e})
 }
@@ -501,6 +523,9 @@ fn extent_json(extent: &Extent) -> Value {
     }
 }
 
+// Render the lowered tree, including generated Lets and guards. This match
+// covers model variants, not a list of allowed source forms: for example,
+// reduce_name can print Product, but translate_sum builds only Sum.
 fn expr_json(expr: &Expr) -> Value {
     match expr {
         Expr::BoolLit { bool_val } => json!({"kind": "bool", "value": bool_val}),
@@ -621,8 +646,7 @@ impl FrozenOpSpec {
     }
 
     /// Deterministic JSON projection of all four `OpSpec` dimensions and declaration names.
-    /// This rendering is for author inspection and freezing; it is not a proof-carrying wire
-    /// format and is not consumed by the certified acceptance path.
+    /// This is an inspection projection, not a manifest to parse back or a proof input.
     pub fn to_json_value(&self) -> Value {
         let dims: Vec<Value> = self
             .spec
@@ -696,6 +720,8 @@ impl FrozenOpSpec {
                 })
             })
             .collect();
+        // Keep null entries: tolerances and effects share buffer IDs, not output
+        // positions. If buffer 0 is an input, the first output can have ID 1.
         let output_tolerance: Vec<Value> = self
             .spec
             .numerics
@@ -747,6 +773,9 @@ pub fn freeze_op_spec_json(
     source: &str,
     manifest_json: &str,
 ) -> Result<FrozenOpSpec, Vec<FrontendError>> {
+    // Decode directly into the schema so duplicate fields cannot disappear
+    // into an intermediate map. Only explicitly optional or defaulted fields
+    // may be absent; in particular the default tolerance itself is required.
     let manifest: Manifest = serde_json::from_str(manifest_json).map_err(|error| {
         vec![FrontendError {
             function: None,
@@ -762,6 +791,8 @@ pub fn freeze_op_spec(
     source: &str,
     manifest: &Manifest,
 ) -> Result<FrozenOpSpec, Vec<FrontendError>> {
+    // Diagnostics accumulate within a phase. An invalid manifest stops before
+    // Rust parsing, and a syntax error stops before any subset checks.
     let prepared = prepare_manifest(manifest)?;
     let file = syn::parse_file(source).map_err(|error| {
         vec![FrontendError {
@@ -809,6 +840,9 @@ impl ExtentIr {
     }
 }
 
+// Dimensions, scalars and buffers have separate zero-based ID spaces. The
+// maps resolve names; declaration order, not key order, assigns IDs. For
+// buffer b, all buffer_* vectors and both Effects vectors agree on slot b.
 struct PreparedManifest {
     dim_names: Vec<String>,
     dim_bounds: Vec<DimBound>,
@@ -908,6 +942,10 @@ fn validate_lower_identifier(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+// Div must be exact for every allowed dimension, not just for one sample.
+// A fixed value or a sufficiently strong multiple_of supplies that guarantee.
+// For example, [8, 16] with multiple_of 4 admits 12, so division by 8 fails
+// despite both endpoints being divisible. Cdiv and CeilDiv round up instead.
 fn dim_divisible_by(bound: &DimBound, divisor: u64) -> bool {
     divisor > 0
         && ((bound.min == bound.max && bound.min.is_multiple_of(divisor))
@@ -1037,6 +1075,9 @@ fn resolve_range(
         });
         return None;
     }
+    // The JSON token has already become binary64. dyadic.rs compares against
+    // its shortest decimal, not the original spelling. Keep exact matches and
+    // move other endpoints outward so rounding does not narrow the input range.
     let lo = f64_to_dy_round_neg_inf(spec.min);
     let hi = f64_to_dy_round_up(spec.max);
     match (lo, hi) {
@@ -1073,6 +1114,8 @@ fn resolve_policy(
                     });
                 }
             }
+            // A tolerance is permission for error, not an input bound. Round
+            // both terms inward; rounding either up could relax the contract.
             let abs_dy = f64_to_dy_round_down(*abs_tol);
             let rel_dy = f64_to_dy_round_down(*rel_tol);
             match (abs_dy, rel_dy) {
@@ -1132,7 +1175,8 @@ fn check_declaration_capacity(
 }
 
 fn prepare_manifest(manifest: &Manifest) -> Result<PreparedManifest, Vec<FrontendError>> {
-    // Check the last ID of each table before converting any declaration index to u32.
+    // Check the last ID before narrowing any index: 2^32 entries fit because
+    // IDs start at zero. One more would alias the first declaration.
     check_declaration_capacity(
         manifest.dims.len(),
         manifest.scalars.len(),
@@ -1162,6 +1206,8 @@ fn prepare_manifest(manifest: &Manifest) -> Result<PreparedManifest, Vec<Fronten
                 message: format!("duplicate dimension name `{}`", dim.name),
             });
         }
+        // These are structural checks, not a witness. Bounds [3, 3] and
+        // multiple_of 2 pass these two tests but admit no dimension value.
         if dim.multiple_of == 0 {
             errors.push(FrontendError {
                 function: None,
@@ -1278,6 +1324,8 @@ fn prepare_manifest(manifest: &Manifest) -> Result<PreparedManifest, Vec<Fronten
                 ),
             });
         }
+        // Buffers and scalars share the entry parameter namespace. Dimension
+        // names resolve separately in extents and binds_dim, not as bare values.
         if buffer_names.contains(&buffer.name) || scalar_names.contains(&buffer.name) {
             errors.push(FrontendError {
                 function: None,
@@ -1300,6 +1348,8 @@ fn prepare_manifest(manifest: &Manifest) -> Result<PreparedManifest, Vec<Fronten
         }
         for (axis, extent) in buffer.shape.iter().enumerate() {
             let axis_site = format!("{site} shape[{axis}]");
+            // On failure keep later axes at their original positions while
+            // collecting errors. The final error check discards the entire shape.
             match resolve_extent(extent, &dims_by_name, &dim_bounds, &mut errors, &axis_site) {
                 Some(extent) => shape.push(extent),
                 None => shape.push(ExtentIr::Const(1)),
@@ -1319,6 +1369,8 @@ fn prepare_manifest(manifest: &Manifest) -> Result<PreparedManifest, Vec<Fronten
                 ),
             });
         }
+        // UniqueExcept permits repeated copies of one decoded integer. Check
+        // that it can actually occur: -1 is not a U8 sentinel for the word 255.
         let elem_invariant = match &buffer.elem_invariant {
             Some(invariant) => {
                 if !matches!(access, Access::In) || !storage_is_integer(dtype) {
@@ -1382,6 +1434,9 @@ fn prepare_manifest(manifest: &Manifest) -> Result<PreparedManifest, Vec<Fronten
     }
 
     let mut outputs = Vec::new();
+    // Check both directions: every definition targets a distinct writable
+    // buffer, and every writable buffer has a definition. Key coverage by
+    // target ID, since one function can supply multiple outputs.
     let mut covered = BTreeSet::new();
     if manifest.outputs.is_empty() {
         errors.push(FrontendError {
@@ -1532,6 +1587,10 @@ fn prepare_manifest(manifest: &Manifest) -> Result<PreparedManifest, Vec<Fronten
             });
         }
     }
+    // Store only overrides but check the effective policy for every output.
+    // Under ExactAlgebraic a bounded default can cover float outputs while
+    // an integer output needs its own ExactBits override. None for a writable
+    // buffer means inherit the default, never skip comparison.
     let mut output_tolerance = Vec::new();
     for (buffer_id, &dtype) in buffer_dtypes.iter().enumerate() {
         match buffer_access[buffer_id] {
@@ -1611,6 +1670,9 @@ struct FunctionInfo {
     return_sort: ValueSort,
 }
 
+// Diagnostic spelling only: this drops generic arguments. Recognition uses
+// the actual segments in single_path_ident or the dedicated call checks, so
+// neither a qualified name nor a generic call is accepted by its final name.
 fn path_text(path: &syn::Path) -> String {
     let mut text = String::new();
     if path.leading_colon.is_some() {
@@ -1695,6 +1757,9 @@ impl FreeCall {
     }
 }
 
+// Use the same exact spellings for reserving names and dispatching calls.
+// A prefix alone does not identify a conversion; the suffix selects a known
+// storage format. translate_free_call checks the operand and result sorts.
 fn parse_free_call(name: &str) -> Option<FreeCall> {
     let call = match name {
         "abs" => FreeCall::Abs,
@@ -2062,6 +2127,10 @@ fn parse_binding_pat(
     }
 }
 
+// Collect all function names before checking parameters, then all signatures
+// before translating bodies. Forward calls and collisions with later definitions
+// are therefore handled alike regardless of source order. Keep the syntax trees
+// alongside the signatures to translate each helper in its call site's context.
 fn parse_signatures<'a>(
     file: &'a syn::File,
     manifest: &PreparedManifest,
@@ -2291,6 +2360,8 @@ fn parse_signatures<'a>(
         );
         items.insert(name.clone(), *item_fn);
     }
+    // Only an output binding supplies a target shape for a Matrix result.
+    // Constraints have no output coordinates and must yield a single boolean.
     let mut output_functions = BTreeSet::new();
     for (_, function) in &manifest.outputs {
         output_functions.insert(function.clone());
@@ -2344,6 +2415,9 @@ fn parse_signatures<'a>(
     (functions, items)
 }
 
+// A buffer parameter names a declaration; it is not itself an Expr value.
+// param_sort controls how the handle can be passed or indexed, whereas
+// element_sort describes the decoded result of one Read.
 #[derive(Clone)]
 struct BufferBinding {
     id: u32,
@@ -2363,11 +2437,16 @@ enum GlobalBinding {
 struct Frame {
     name: Option<String>,
     sort: ValueSort,
+    // Optional structural shape alias, independent of the scalar's value.
+    // Not every integer expression can stand for a declared output extent.
     extent: Option<ExtentIr>,
 }
 
 #[derive(Clone, Default)]
 struct Env {
+    // Only frames contribute to de Bruijn depth: Local(0) means the innermost
+    // binder, not the first declaration. Coord refers to an output axis and
+    // globals to manifest IDs; neither shifts when entering a Let or reduction.
     frames: Vec<Frame>,
     coord_scopes: Vec<BTreeMap<String, u32>>,
     globals: BTreeMap<String, GlobalBinding>,
@@ -2378,6 +2457,9 @@ impl Env {
         self.frames.push(Frame { name, sort, extent });
     }
 
+    // Generated Lets occupy slots even where the source has no names for
+    // them. Their sorts are never looked up: Env::local counts past unnamed frames
+    // but cannot match one. See tuple columns and later helper arguments.
     fn push_dummy(&mut self, count: usize) {
         for _ in 0..count {
             self.push_frame(None, ValueSort::Int, None);
@@ -2396,6 +2478,8 @@ impl Env {
         self.coord_scopes.push(scope);
     }
 
+    // We append binders; expr_sort and eval_expr prepend them to their locals
+    // sequences. Reverse enumeration turns stack distance into the model index.
     fn local(&self, name: &str) -> Option<(u32, ValueSort, Option<ExtentIr>)> {
         for (rev_index, frame) in self.frames.iter().rev().enumerate() {
             if frame.name.as_deref() == Some(name) {
@@ -2449,6 +2533,8 @@ struct Translator<'a> {
     functions: &'a BTreeMap<String, FunctionInfo>,
     items: &'a BTreeMap<String, &'a syn::ItemFn>,
     errors: Vec<FrontendError>,
+    // The stack detects cycles on this expansion path. The set remembers all
+    // visits for the unused-function check, not for memoizing helper bodies.
     active_calls: Vec<String>,
     reached: BTreeSet<String>,
 }
@@ -2481,6 +2567,8 @@ impl<'a> Translator<'a> {
         }
     }
 
+    // A callback's parameters are checked together before entering its body.
+    // env catches shadowing of an outer name; extra catches repeats like |i, i|.
     fn check_binding_name(
         &mut self,
         name: &str,
@@ -2594,6 +2682,9 @@ impl<'a> Translator<'a> {
         None
     }
 
+    // No contextual promotion: 1 is an integer even where a real is expected.
+    // For 0.1 we freeze the exact parsed binary64, 3602879701896397 * 2^-55,
+    // not 1/10 or an outward bound. Only the literal goes through binary64.
     fn translate_literal(
         &mut self,
         lit: &syn::Lit,
@@ -2622,6 +2713,8 @@ impl<'a> Translator<'a> {
                         }
                     }
                 } else if suffix == "f64" && is_decimal_int_token(int) {
+                    // syn can present 1f64 as an integer token. Check its radix
+                    // before using normalized base-ten digits, which erase that detail.
                     match int.base10_digits().parse::<f64>() {
                         Ok(value) if value.is_finite() => match f64_to_dy_exact(value) {
                             Some(real_val) => Some((ValueSort::Real, Expr::RealLit { real_val })),
@@ -2701,6 +2794,9 @@ impl<'a> Translator<'a> {
         }
     }
 
+    // This is the scalar subset, not a generic traversal of Rust children.
+    // Constructs such as tuples and closures acquire meaning only when the
+    // enclosing primitive consumes them directly (translate_index, translate_callback).
     fn translate_scalar_expr(
         &mut self,
         expr: &syn::Expr,
@@ -2892,6 +2988,9 @@ impl<'a> Translator<'a> {
         site: &str,
     ) -> Option<(ValueSort, Expr)> {
         self.reject_attrs(&expr_binary.attrs, function, site, "binary expression");
+        // Translate and type-check both operands even for && and ||. Keep
+        // their order: eval_expr can skip the right operand when the left
+        // decides the result, which matters if the right side is undefined.
         let left = self.translate_scalar_expr(&expr_binary.left, env, function, site);
         let right = self.translate_scalar_expr(&expr_binary.right, env, function, site);
         let op_name = bin_op_text(&expr_binary.op);
@@ -2945,6 +3044,8 @@ impl<'a> Translator<'a> {
                 if left_sort == ValueSort::Real && right_sort == ValueSort::Real {
                     (ValueSort::Real, true)
                 } else if left_sort == ValueSort::Int && right_sort == ValueSort::Int {
+                    // Rust gives -3 / 2 = -1 and -3 % 2 = -1. The model's
+                    // floor_div and floor_mod give -2 and 1 respectively.
                     self.error(
                         Some(function),
                         site,
@@ -3024,6 +3125,9 @@ impl<'a> Translator<'a> {
                 None => None,
             }
         };
+        // Both branches must supply the same sort, but only the selected
+        // expression must yield a value on this input. An explicit If can
+        // guard a division by zero; matching branch types alone cannot.
         let then_result = self.translate_scalar_block(&expr_if.then_branch, env, function, site);
         let else_result = match &expr_if.else_branch {
             None => {
@@ -3132,6 +3236,9 @@ impl<'a> Translator<'a> {
         }
     }
 
+    // Read always addresses the original input tensor, including for InOut.
+    // A single integer is already a flat logical index. A pair carries two
+    // independent bounds, so it must go through matrix_index before the Read.
     fn translate_index(
         &mut self,
         expr_index: &syn::ExprIndex,
@@ -3190,6 +3297,8 @@ impl<'a> Translator<'a> {
             let mut parts = tuple.elems.iter();
             let row = parts.next().and_then(|part| index_part(part, env));
             // The column is evaluated inside the row Let, shifting all enclosing locals.
+            // For a[(k + 1, k)] in a sum, the first k is Local(0), the second
+            // Local(1). Using zero twice would also select column k + 1.
             let base = env.frames.len();
             env.push_dummy(1);
             let col = parts.next().and_then(|part| index_part(part, env));
@@ -3225,6 +3334,8 @@ impl<'a> Translator<'a> {
         ))
     }
 
+    // Length queries use the declared shape, not a tensor element. Even a
+    // write-only matrix has extents; querying one does not grant read access.
     fn translate_method_call(
         &mut self,
         call: &syn::ExprMethodCall,
@@ -3291,6 +3402,10 @@ impl<'a> Translator<'a> {
         ))
     }
 
+    // For shape matching, replace each query with its declared extent tree.
+    // Two buffers can therefore agree on rows without sharing a buffer ID.
+    // No algebraic simplification: rows + 0 differs from rows, and an integer
+    // scalar bound to a dimension is not itself a shape alias.
     fn try_shape_extent(&self, expr: &syn::Expr, env: &Env) -> Option<ExtentIr> {
         match expr {
             syn::Expr::Paren(paren) if paren.attrs.is_empty() => {
@@ -3404,6 +3519,8 @@ impl<'a> Translator<'a> {
                         "`let ... else` is unsupported",
                     );
                 }
+                // Both views see only earlier bindings. Failure to recognize a
+                // shape is harmless here unless a Matrix tail later needs it.
                 let extent = self.try_shape_extent(&init.expr, env);
                 let translated = self.translate_scalar_expr(&init.expr, env, function, site);
                 match translated {
@@ -3539,6 +3656,9 @@ impl<'a> Translator<'a> {
             return None;
         }
         let (sort, mut expr) = tail_result?;
+        // Wrap from the inside out. The first initializer becomes the outermost
+        // Let, enclosing every later initializer and the tail, exactly as when
+        // we assigned their Local depths. An unused initializer still evaluates.
         for value in let_values.into_iter().rev() {
             expr = Expr::Let {
                 value: Box::new(value),
@@ -3548,6 +3668,10 @@ impl<'a> Translator<'a> {
         Some((sort, expr))
     }
 
+    // Both endpoints live outside the callback. Check integer sorts here,
+    // not whether lo <= hi on every input. In eval_expr reversed ranges are
+    // invalid for both Reduce and Fold. Equal bounds return Fold's initial
+    // value but leave Reduce without a first term, even for Sum.
     fn translate_range(
         &mut self,
         expr: &syn::Expr,
@@ -3726,6 +3850,10 @@ impl<'a> Translator<'a> {
                 bindings.push((binding.name, bound_sort));
             }
         }
+        // A Matrix callback names axes 0 and 1; it introduces no local slots.
+        // A sum pushes k. A fold pushes acc then k, so its step sees Local(0)
+        // for k and Local(1) for acc, matching eval_fold_steps. A sum nested
+        // in that step shifts them to 1 and 2 but leaves both axes unchanged.
         let mut coord_entries = Vec::new();
         if coord {
             let mut coord_count = 0;
@@ -3839,6 +3967,9 @@ impl<'a> Translator<'a> {
         ))
     }
 
+    // Both names denote the final scalar accumulator, not a sequence of
+    // prefixes. The initial value fixes the sort each step must return so
+    // the next step can consume it under the same callback contract.
     fn translate_fold_or_scan(
         &mut self,
         call: &syn::ExprCall,
@@ -4034,6 +4165,8 @@ impl<'a> Translator<'a> {
                 unary(ValueSort::Real, expr, UnaryOp::ToReal)
             }
             FreeCall::ToInt => {
+                // Like floor, this maps Real to Int. Unlike floor, eval_unary
+                // requires an integral value: to_int(1.5) is undefined, not 1.
                 let (sort, expr) = typed_args(&mut typed)?;
                 if sort != ValueSort::Real {
                     self.error(
@@ -4048,6 +4181,9 @@ impl<'a> Translator<'a> {
                 }
                 unary(ValueSort::Int, expr, UnaryOp::ToInt)
             }
+            // Emit a mathematical operation, not a call to a host math library.
+            // A real operand suffices for translation, not for definedness:
+            // log still needs a positive argument wherever it is evaluated.
             FreeCall::Sqrt
             | FreeCall::Exp
             | FreeCall::Tanh
@@ -4134,6 +4270,10 @@ impl<'a> Translator<'a> {
                 };
                 binary(ValueSort::Int, left_expr, right_expr, op)
             }
+            // Keep three questions separate: Cast returns a rounded real value
+            // even for integer storage; Quantize returns the integer code;
+            // FromBits decodes a code to the storage's element sort. Checking
+            // the argument sort does not establish a valid encoding.
             FreeCall::Cast(storage) => {
                 let (sort, expr) = typed_args(&mut typed)?;
                 if !expect_same_numeric(self, sort, &format!("`{name}`")) {
@@ -4235,6 +4375,9 @@ impl<'a> Translator<'a> {
                 ),
             );
         }
+        // Inline by binding, not textual replacement. A buffer parameter
+        // aliases its argument's declaration (same ID, access and shape) and
+        // consumes no Local slot. Each scalar argument gets one generated Let.
         let mut buffer_args: BTreeMap<String, BufferBinding> = BTreeMap::new();
         let mut scalar_args: Vec<Expr> = Vec::new();
         let mut scalar_index = 0usize;
@@ -4263,6 +4406,10 @@ impl<'a> Translator<'a> {
                 }
             } else {
                 let base_frames = env.frames.len();
+                // Translate in caller scope but underneath all preceding
+                // scalar Lets. In h(k + 1, a, k) inside a sum, buffer a adds
+                // no slot: the first k has depth 0 and the second 1.
+                // Unnamed frames shift references without exposing formals.
                 let mut shifted_env = env.clone();
                 shifted_env.push_dummy(scalar_index);
                 let translated =
@@ -4295,6 +4442,9 @@ impl<'a> Translator<'a> {
         {
             return None;
         }
+        // The helper body can see only its parameters, not the caller's
+        // locals or coordinates by name. Push scalar formals in order so
+        // the last one denotes the innermost Let assembled below.
         let mut callee_env = Env::default();
         for param in &signature.params {
             if param.sort.is_buffer() {
@@ -4325,6 +4475,9 @@ impl<'a> Translator<'a> {
             );
             return None;
         }
+        // Bind the first scalar outermost. This preserves call-by-value
+        // definedness: even if a helper ignores a scalar parameter, an invalid
+        // Read passed for it must still invalidate the call when evaluated.
         for argument in scalar_args.into_iter().rev() {
             expr = Expr::Let {
                 value: Box::new(argument),
@@ -4469,6 +4622,9 @@ impl<'a> Translator<'a> {
         }
     }
 
+    // Matrix::from_fn is output notation, not an allocation in the model.
+    // Check dimensions in axis order (2 by 3 and 3 by 2 have the same size
+    // but different shapes), then keep only the per-coordinate body.
     fn translate_matrix_tail_expr(
         &mut self,
         expr: &syn::Expr,
@@ -4749,6 +4905,10 @@ impl<'a> Translator<'a> {
         Some(expr)
     }
 
+    // Manifest roots bind parameters by name, not by argument position as
+    // helpers do. Only listed parameters become visible. In particular the
+    // f64 in &[f64] denotes real math over a rank-one F32 input, not an
+    // eight-byte memory layout inferred from Rust.
     fn build_entry_env(&mut self, function_name: &str, info: &FunctionInfo) -> Option<Env> {
         let start_errors = self.errors.len();
         let mut env = Env::default();
@@ -4928,6 +5088,9 @@ impl<'a> Translator<'a> {
         let mut env = self.build_entry_env(function_name, &info)?;
         let target_dtype = self.manifest.buffer_dtypes[buffer_id as usize];
         let output_sort = storage_sort(target_dtype);
+        // Both forms produce one scalar Expr. The matrix callback can refer
+        // to Coord; a scalar root has no coordinates in scope, so applying its
+        // body at every target coordinate broadcasts the same value.
         let body = if info.return_sort == ValueSort::Matrix {
             let target_shape = &self.manifest.buffer_shapes[buffer_id as usize];
             if target_shape.len() != 2 {
@@ -5026,6 +5189,10 @@ fn matrix_index(buf: u32, row: Expr, col: Expr) -> Expr {
             binary(BinaryOp::Lt, local(depth), length(axis)),
         )
     };
+    // Inside both Lets, depth 1 is the row (axis 0) and depth 0 the column
+    // (axis 1). Test lower bounds too: (1, -1) would otherwise name the
+    // preceding row's last element. -1 as a flat index is outside every
+    // shape, so eval_expr rejects the enclosing Read if this path is taken.
     let valid = binary(BinaryOp::And, in_bounds(1, 0), in_bounds(0, 1));
     let flat = binary(
         BinaryOp::Add,
@@ -5095,6 +5262,8 @@ fn typed_args(args: &mut Vec<(ValueSort, Expr)>) -> Option<(ValueSort, Expr)> {
     }
 }
 
+// A helper can be expanded from several roots. Keep the first occurrence
+// of each diagnostic in traversal order, not the sorted order of the set.
 fn deduplicate_errors(errors: Vec<FrontendError>) -> Vec<FrontendError> {
     let mut seen: BTreeSet<(Option<String>, String, String)> = BTreeSet::new();
     let mut unique = Vec::new();
@@ -5140,6 +5309,8 @@ fn freeze_parsed(
                 outputs.push(output);
             }
         }
+        // Bodies are visited via direct calls from manifest roots. Reject
+        // leftover definitions rather than silently accepting unexamined math.
         for name in functions.keys() {
             if !translator.reached.contains(name) {
                 translator.errors.push(FrontendError {
@@ -5167,6 +5338,11 @@ fn freeze_parsed(
             elem_invariant: manifest.buffer_invariants[index],
         })
         .collect();
+    // This constructs data, not a proof of spec_valid. In opspec/semantics.rs,
+    // input_domain_nonempty needs at least one legal input. Separately,
+    // formula_defined requires defined constraints on all inputs satisfying
+    // domain_assumptions, even those later excluded by a constraint, and a
+    // defined reference at every output coordinate of every legal input.
     let spec = OpSpec {
         domain: Domain {
             dims: manifest.dim_bounds,
@@ -5193,6 +5369,8 @@ mod tests {
 
     #[test]
     fn declaration_capacity_allows_the_last_u32_id_but_not_an_alias() {
+        // Exercise the index boundary with lengths alone, without allocating
+        // the tables. The extra entry must fail independently for all three.
         let capacity = u32::MAX as usize + 1;
         assert!(check_declaration_capacity(0, 0, 0).is_ok());
         assert!(check_declaration_capacity(capacity, capacity, capacity).is_ok());
