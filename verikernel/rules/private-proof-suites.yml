@@ -10,7 +10,7 @@ rule:
     # enclosing module is not enough to keep the two builds equivalent.
     - kind: impl_item
     # File scope is necessary, not sufficient. The audit separately checks
-    # the exact parent files and declarations of the six allowed links.
+    # the exact parent files and declarations of the seven allowed links.
     - kind: mod_item
       not:
         inside:

@@ -2,6 +2,7 @@
 //! the frozen slice example; neither source parsing nor assembly is part of the theorem.
 mod execution;
 mod math;
+mod vector;
 
 use self::execution::*;
 use self::math::*;
