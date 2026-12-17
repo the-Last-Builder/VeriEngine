@@ -81,6 +81,11 @@ pub open spec fn buffer_well_formed(s: &OpSpec, bid: int) -> bool {
 }
 
 pub open spec fn domain_well_formed(s: &OpSpec) -> bool {
+    // `InputState` and expressions address declarations by `u32` IDs. Each declaration table
+    // is capped at the `u32` address space so admitted int indices cannot alias distinct entries.
+    &&& s.domain.dims@.len() <= 4294967296
+    &&& s.domain.scalars@.len() <= 4294967296
+    &&& s.domain.buffers@.len() <= 4294967296
     &&& forall|id: int|
         0 <= id < s.domain.dims@.len() ==> dim_bound_well_formed(#[trigger] s.domain.dims@[id])
     &&& forall|sid: int|
