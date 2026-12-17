@@ -57,6 +57,8 @@ In a [trace control](../ptx_semantics/src/ideal/controls.rs), `1 × 1 + 2⁻²�
 
 In the private [singleton F32 copy proof](../certified/src/effects_tests/copy.rs), `lemma_copy_satisfies_spec` proves `kernel_satisfies_spec` for the structured specification, program and launch of `y[0] = x[0]`. The proof covers every legal input and binding. `copy_examples` constructs one `OpSpec` and one `KernelProgram` with a `CoreLaunch` for each of SM90a and SM120a, showing that both instances are inhabited. This is not a general checker or a proof of source parsing or hardware behavior. No CLI or issuer consumes the theorem.
 
+The private [singleton F32 FMA proof](../certified/src/effects_tests/fma.rs) establishes `kernel_satisfies_spec` for `shift` on SM90a and SM120a. The formula is `y[0] = x[0] + 2⁻²⁴`. For every finite input, binding and choice stream, seven instructions load both pointers and the input, set the two constants, compute `fma.rn.f32` and store the result before returning. The exact data flow implements the formula; the stored F32 is within `2⁻²⁴` of it. Replacing the addend with zero still meets that physical budget on every input but violates the ideal formula. At input one both programs store one. Tightening only the budget to `2⁻²⁵` rejects the original program there despite its correct ideal result. These are structured kernel proofs, not CLI verification or hardware measurements.
+
 ## Numerical assumptions and target profiles
 
 `hardware_numerics` contains declarative model assumptions selected only by `TargetArch` through `spec_hw_profile`:

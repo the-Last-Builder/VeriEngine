@@ -191,7 +191,7 @@ verus! {
     }
 }
 RS
-for file in certified/src/{effects_tests,opspec_proof_tests,effects_tests/copy/math,effects_tests/fma,effects_tests/fma/math}.rs; do
+for file in certified/src/{effects_tests,opspec_proof_tests,effects_tests/copy/math,effects_tests/fma,effects_tests/fma/execution,effects_tests/fma/math}.rs; do
   cp "$file" "$tmp/original"
   cat >>"$file" <<'RS'
 verus! {
@@ -223,6 +223,10 @@ for file in certified/src/{effects_tests,effects_tests/copy,effects_tests/fma}.r
   reject 'unexpected or missing private proof suite module declaration'
   mv "$tmp/original" "$file"
 done
+cp certified/src/effects_tests/fma.rs "$tmp/original"
+sed -i '/^mod execution;$/d' certified/src/effects_tests/fma.rs
+reject 'unexpected or missing private proof suite module declaration'
+mv "$tmp/original" certified/src/effects_tests/fma.rs
 cp certified/src/opspec_proof_tests.rs "$tmp/original"
 echo 'mod extra;' >>certified/src/opspec_proof_tests.rs
 reject 'unexpected or missing private proof suite module declaration'

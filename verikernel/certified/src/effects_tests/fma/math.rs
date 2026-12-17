@@ -314,11 +314,15 @@ pub(super) proof fn lemma_fma_tie(arch: TargetArch)
         fma_rn_f32(arch, 0x3f800000, 0x3f800000, 0x33800000).allows(0x3f800000),
         forall|y: int| #[trigger]
             fma_rn_f32(arch, 0x3f800000, 0x3f800000, 0x33800000).allows(y) ==> y == 0x3f800000,
+        forall|y: int| #[trigger]
+            fma_rn_f32(arch, 0x3f800000, 0x3f800000, 0).allows(y) ==> y == 0x3f800000,
 {
     let one = 0x3f800000int;
     lemma_fma_constants();
     lemma_fma_exact(one, one, 0x33800000);
+    lemma_fma_exact(one, one, 0);
     let y = lemma_fma_result(arch, one, 0x33800000);
+    let unchanged = lemma_fma_result(arch, one, 0);
     reveal(vstd::arithmetic::power::pow);
     reveal(dy_int_to_rat);
     reveal(rat_mul);
@@ -331,8 +335,10 @@ pub(super) proof fn lemma_fma_tie(arch: TargetArch)
         let one = 0x3f800000int;
         &&& Storage::F32.sign_bit() == 0x80000000
         &&& rn_cell(Storage::F32, one, fma_exact(one, one, 0x33800000), false)
+        &&& rn_cell(Storage::F32, one, fma_exact(one, one, 0), false)
     }) by (compute);
     lemma_rn_cell_unique(y, one, fma_exact(one, one, 0x33800000), false);
+    lemma_rn_cell_unique(unchanged, one, fma_exact(one, one, 0), false);
 }
 
 pub(super) proof fn lemma_fma_at_one(s: &OpSpec, tight: bool, exec: &Execution)
