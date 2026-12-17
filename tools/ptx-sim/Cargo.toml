@@ -2,22 +2,16 @@
 name = "verikernel-sim"
 version.workspace = true
 edition.workspace = true
-description = "Pure-CPU Hopper and Blackwell operator reference evaluator and PTX simulator."
+description = "Pure-CPU Hopper and Blackwell PTX simulator and numerical codecs."
 
 [dependencies]
 verikernel-spec-model.workspace = true
-verikernel-hardware-numerics.workspace = true
-verikernel-ptx-semantics.workspace = true
-verikernel-spec-io.workspace = true
-verikernel-synth.workspace = true
+
+[dev-dependencies]
+verikernel-dsl.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
-fastrand.workspace = true
-
-[dev-dependencies]
-verikernel-certified.workspace = true
-verikernel-dsl.workspace = true
 
 [lints]
 workspace = true

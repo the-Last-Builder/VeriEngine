@@ -4,20 +4,15 @@
 use crate::hw_numerics::{
     bf16_to_f32, bf16x2_binop, f16_to_f32, f16x2_binop, f32_to_bf16_rn, f32_to_f16_rn,
 };
-use crate::ptx::abi::{ResolvedEntryParam, ResolvedParamTarget, resolve_entry_params};
-use crate::ptx::ast::AtomicOp;
 use crate::ptx::ast::{
-    Operand, PtxDataDecl, PtxEntry, PtxInst, parse_atomic_dtype, parse_commutative_atomic_op,
+    AtomicOp, Operand, PtxDataDecl, PtxInst, parse_atomic_dtype, parse_commutative_atomic_op,
 };
-use crate::spec::{LaunchBinding, OpSpec, ParamSpec, ShapeDimExpr, TensorMapOobFill};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use verikernel_spec_model::SwizzleKind;
 
 /// Simulated behavior of an external device transport call.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExternTransportContract {
     /// Copy from a local pointer to a symmetric buffer on the selected rank.
     PutNbi {
@@ -27,7 +22,7 @@ pub enum ExternTransportContract {
         src_ptr_arg: usize,
         bytes_arg: usize,
     },
-    /// Make all prior remote writes visible before signaling or exiting.
+    /// No-op because the simulator makes remote writes visible immediately.
     Quiet,
 }
 
@@ -64,19 +59,30 @@ impl Default for SimConfig {
     }
 }
 
-/// Simulated launch configuration and concrete memory/parameter image for lockstep multi-GPU execution.
+/// Concrete PTX parameter supplied separately for each rank. A symmetric buffer
+/// is one `SimConfig.buffers` entry split into equal, contiguous rank slices.
+#[derive(Clone, Debug)]
+pub enum RankParam {
+    /// Zero-based rank number.
+    Rank,
+    /// Pointer to this rank's slice of the named buffer.
+    LocalSlice(String),
+    /// Pointer to a read-only array of 64-bit slice pointers in rank order.
+    PeerTable(String),
+    /// Multicast address for `multimem` operations on the named buffer.
+    Multicast(String),
+}
+
+/// Scheduling and rank-dependent arguments for a shared concrete launch.
 #[derive(Clone, Debug)]
 pub struct MultiGpuSimConfig {
-    pub smem_bytes: usize,
-    pub pdl_enabled: bool,
-    pub pdl_dependent_params: BTreeSet<String>,
-    /// `OpSpec` buffer name -> full unified `[W, ...]` or `[W*C, ...]` global buffer bytes.
-    pub buffers: BTreeMap<String, Vec<u8>>,
-    /// `OpSpec` scalar parameter values encoded as raw 64-bit little-endian bits.
-    pub scalars: BTreeMap<String, u64>,
+    pub world_size: usize,
+    /// PTX parameter name -> rank-specific value. A view replaces direct binding
+    /// to a same-named buffer. Other arguments use `SimConfig`.
+    pub params: BTreeMap<String, RankParam>,
     /// Instruction steps per `(rank, cluster)` quantum before rotating to the next rank.
     pub quantum_steps: usize,
-    /// Maximum round-robin scheduling rounds before trapping with `StepLimitExceeded` (deadlock detection).
+    /// Round-robin scheduling budget. Exhaustion is not evidence of deadlock.
     pub max_rounds: usize,
     /// Optional symbol-keyed RDC external transport contracts (`PutNbi` / `Quiet`).
     pub extern_transports: BTreeMap<String, ExternTransportContract>,
@@ -85,67 +91,12 @@ pub struct MultiGpuSimConfig {
 impl Default for MultiGpuSimConfig {
     fn default() -> Self {
         Self {
-            smem_bytes: 65_536,
-            pdl_enabled: false,
-            pdl_dependent_params: BTreeSet::new(),
-            buffers: BTreeMap::new(),
-            scalars: BTreeMap::new(),
+            world_size: 2,
+            params: BTreeMap::new(),
             quantum_steps: 64,
             max_rounds: 200_000,
             extern_transports: BTreeMap::new(),
         }
-    }
-}
-
-/// Persistent cross-launch multi-GPU synchronization state (`Epoch` and `PeerMailbox` / `MulticastCounter`
-/// backing arrays retained across consecutive kernel launches, including `u32` rollover tests).
-#[derive(Clone, Debug, Default)]
-pub struct MultiGpuSimState {
-    /// Channel name -> `[W, max_ctas]` `u32` little-endian bytes for per-CTA step epoch counters.
-    pub channel_epochs: BTreeMap<String, Vec<u8>>,
-    /// Channel name -> `[W, max_ctas * W]` (`PeerMailbox`) or `[W, max_ctas]` (`MulticastCounter`) `u32` bytes.
-    pub channel_flags: BTreeMap<String, Vec<u8>>,
-}
-
-impl MultiGpuSimState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Initializes a channel's persistent epoch and flag/counter state to `epoch_val` across all
-    /// `world_size` ranks and `max_ctas` slots (e.g., `u32::MAX - 2` to verify `2^32` rollover).
-    pub fn set_channel_epoch(
-        &mut self,
-        channel: &str,
-        world_size: usize,
-        max_ctas: usize,
-        is_multicast_counter: bool,
-        epoch_val: u32,
-    ) {
-        let ep_words = world_size.saturating_mul(max_ctas);
-        let mut ep_bytes = Vec::with_capacity(ep_words.saturating_mul(4));
-        for _ in 0..ep_words {
-            ep_bytes.extend_from_slice(&epoch_val.to_le_bytes());
-        }
-        self.channel_epochs.insert(channel.to_string(), ep_bytes);
-
-        let flag_val = if is_multicast_counter {
-            epoch_val.wrapping_mul(world_size as u32)
-        } else {
-            epoch_val
-        };
-        let flag_words = if is_multicast_counter {
-            world_size.saturating_mul(max_ctas)
-        } else {
-            world_size
-                .saturating_mul(max_ctas)
-                .saturating_mul(world_size)
-        };
-        let mut flag_bytes = Vec::with_capacity(flag_words.saturating_mul(4));
-        for _ in 0..flag_words {
-            flag_bytes.extend_from_slice(&flag_val.to_le_bytes());
-        }
-        self.channel_flags.insert(channel.to_string(), flag_bytes);
     }
 }
 
@@ -239,95 +190,6 @@ pub(crate) fn apply_tma_swizzle(byte_off: usize, swizzle: SwizzleKind) -> usize 
     byte_off ^ (row_in_atom << 4)
 }
 
-/// Builds PTX-parameter-keyed `SimTensorMap` descriptors from `launch.tensor_maps` via
-/// `resolve_entry_params` and concrete dimension sizes.
-pub fn build_sim_tensor_maps(
-    entry: &PtxEntry,
-    spec: &OpSpec,
-    launch: &LaunchBinding,
-    dims: &BTreeMap<String, usize>,
-) -> Result<BTreeMap<String, SimTensorMap>, SimError> {
-    let resolved = resolve_entry_params(entry, spec, launch).map_err(|e| SimError {
-        line: e.line,
-        kind: SimErrorKind::InvalidOperand,
-        message: e.message,
-    })?;
-    tensor_maps_for_params(&resolved, spec, launch, dims)
-}
-
-pub(super) fn tensor_maps_for_params(
-    resolved: &[ResolvedEntryParam],
-    spec: &OpSpec,
-    launch: &LaunchBinding,
-    dims: &BTreeMap<String, usize>,
-) -> Result<BTreeMap<String, SimTensorMap>, SimError> {
-    let mut out = BTreeMap::new();
-    for rp in resolved {
-        let ResolvedParamTarget::TensorMap { spec_idx, map_name } = &rp.target else {
-            continue;
-        };
-        let tmap = launch.tensor_maps.get(map_name).ok_or_else(|| SimError {
-            line: 1,
-            kind: SimErrorKind::InvalidOperand,
-            message: format!("missing launch.tensor_maps entry `{map_name}`"),
-        })?;
-        let ParamSpec::Buffer {
-            name: buf_name,
-            dtype,
-            shape,
-            ..
-        } = &spec.params[*spec_idx]
-        else {
-            return Err(SimError {
-                line: 1,
-                kind: SimErrorKind::InvalidOperand,
-                message: format!("tensor map `{map_name}` target param {spec_idx} is not a buffer"),
-            });
-        };
-        // Innermost axis first (reversed `OpSpec` shape).
-        let mut full_dims = dims.clone();
-        for (dname, bound) in &spec.dims {
-            if let Some(eq_v) = bound.eq {
-                full_dims.entry(dname.clone()).or_insert(eq_v as usize);
-            }
-        }
-        let mut concrete_dims = Vec::with_capacity(shape.len());
-        for tok in shape.iter().rev() {
-            let trimmed = tok.trim();
-            let v = ShapeDimExpr::parse(trimmed)
-                .and_then(|e| e.eval(&full_dims))
-                .map_err(|msg| SimError {
-                    line: 1,
-                    kind: SimErrorKind::InvalidOperand,
-                    message: format!(
-                        "tensor map `{map_name}` buffer `{buf_name}` dimension `{trimmed}` has no concrete value ({msg})"
-                    ),
-                })?;
-            concrete_dims.push(v);
-        }
-        let geom = tmap
-            .validate_tile_geometry(map_name, concrete_dims.len(), dtype.elem_bytes())
-            .map_err(|message| SimError {
-                line: 1,
-                kind: SimErrorKind::InvalidOperand,
-                message,
-            })?;
-        out.insert(
-            rp.ptx_name.clone(),
-            SimTensorMap {
-                buf_name: buf_name.clone(),
-                elem_bytes: geom.elem_bytes,
-                dims: concrete_dims,
-                box_dims: geom.box_dims.into_iter().map(|d| d as usize).collect(),
-                elem_strides: geom.elem_strides.into_iter().map(|s| s as usize).collect(),
-                swizzle: tmap.swizzle.to_core_swizzle(),
-                oob_zero_fill: matches!(tmap.oob_fill, TensorMapOobFill::Zero),
-            },
-        );
-    }
-    Ok(out)
-}
-
 pub(super) struct GlobalRegion {
     base: u64,
     pub(super) name: String,
@@ -355,6 +217,57 @@ pub(super) struct GlobalMemory {
 }
 
 impl GlobalMemory {
+    pub(super) fn rank_slice(
+        &self,
+        name: &str,
+        world_size: usize,
+    ) -> Result<(usize, usize), SimError> {
+        let &idx = self.name_to_idx.get(name).ok_or_else(|| SimError {
+            line: 1,
+            kind: SimErrorKind::InvalidOperand,
+            message: format!("missing symmetric buffer `{name}`"),
+        })?;
+        let bytes = self.regions[idx].data.len();
+        if !bytes.is_multiple_of(world_size) {
+            return Err(SimError {
+                line: 1,
+                kind: SimErrorKind::InvalidOperand,
+                message: format!(
+                    "symmetric buffer `{name}` length ({bytes}B) is not divisible by world size ({world_size})"
+                ),
+            });
+        }
+        Ok((idx, bytes / world_size))
+    }
+
+    /// Bind each rank's value as `base + rank * stride` in the simulated address space.
+    pub(super) fn rank_param(
+        &mut self,
+        param: &RankParam,
+        world_size: usize,
+    ) -> Result<(u64, u64), SimError> {
+        match param {
+            RankParam::Rank => Ok((0, 1)),
+            RankParam::LocalSlice(name) => {
+                let (idx, bytes) = self.rank_slice(name, world_size)?;
+                Ok((self.regions[idx].base, bytes as u64))
+            }
+            RankParam::PeerTable(name) => {
+                let (idx, bytes) = self.rank_slice(name, world_size)?;
+                let base = self.regions[idx].base;
+                let table = (0..world_size)
+                    .flat_map(|rank| (base + (rank * bytes) as u64).to_le_bytes())
+                    .collect();
+                let addr = self.add_peer_table(format!("__peer_table_{name}"), table);
+                Ok((addr, 0))
+            }
+            RankParam::Multicast(name) => {
+                let (idx, bytes) = self.rank_slice(name, world_size)?;
+                Ok((self.add_multicast(idx, world_size, bytes), 0))
+            }
+        }
+    }
+
     pub(super) fn from_config(
         cfg: &SimConfig,
         data_decls: &[PtxDataDecl],
@@ -455,32 +368,21 @@ impl GlobalMemory {
         })
     }
 
-    pub(super) fn add_internal_region(
-        &mut self,
-        name: String,
-        data: Vec<u8>,
-        read_only: bool,
-    ) -> (usize, u64) {
+    fn add_peer_table(&mut self, name: String, data: Vec<u8>) -> u64 {
         let base = INTERNAL_ADDR_BASE + self.next_internal_slot * BUF_ADDR_STRIDE;
         self.next_internal_slot += 1;
-        let idx = self.regions.len();
         self.regions.push(GlobalRegion {
             base,
             name,
             data,
             pdl_dep: false,
-            read_only,
+            read_only: true,
             is_user_buf: false,
         });
-        (idx, base)
+        base
     }
 
-    pub(super) fn add_multicast(
-        &mut self,
-        region_idx: usize,
-        world_size: usize,
-        slice_bytes: usize,
-    ) -> u64 {
+    fn add_multicast(&mut self, region_idx: usize, world_size: usize, slice_bytes: usize) -> u64 {
         let base = MULTICAST_ADDR_BASE + (self.multicasts.len() as u64) * BUF_ADDR_STRIDE;
         self.multicasts.push(MulticastMapping {
             base,

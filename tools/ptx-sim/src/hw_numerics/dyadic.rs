@@ -1,5 +1,6 @@
 //! Exact outward-capped dyadic rational arithmetic (`m * 2^e`).
 
+use super::{FloatRoundMode, round_dy_to_f64_signed};
 use std::cmp::Ordering;
 
 /// Maximum retained significand bit width for outward-capped [`Dy`] arithmetic.
@@ -87,13 +88,20 @@ impl Dy {
     /// Constructs an exact [`Dy`] from an IEEE-754 `f64` bit pattern (`None` on `Inf`/`NaN`).
     #[must_use]
     pub fn from_f64_bits(bits: u64) -> Option<Self> {
-        Self::from_f64_exact(f64::from_bits(bits))
+        let exp = ((bits >> 52) & 0x7ff) as i64;
+        if exp == 0x7ff {
+            return None;
+        }
+        let frac = bits & 0x000f_ffff_ffff_ffff;
+        let mag = i128::from(if exp == 0 { frac } else { (1 << 52) | frac });
+        let mantissa = if bits >> 63 == 0 { mag } else { -mag };
+        Some(Self::normalize(mantissa, exp.max(1) - 1023 - 52))
     }
 
     /// Constructs an exact [`Dy`] from a finite `f64` (`None` on `Inf`/`NaN`).
     #[must_use]
     pub fn from_f64_exact(v: f64) -> Option<Self> {
-        verikernel_spec_io::f64_to_dy_exact(v).map(|d| Self { m: d.m, e: d.e })
+        Self::from_f64_bits(v.to_bits())
     }
 
     /// Exact negation (`-self`).
@@ -217,24 +225,16 @@ impl Dy {
         self.cap_directed(max_bits, true)
     }
 
-    fn to_f64_directed(self, round_up: bool) -> f64 {
-        let n = self.normalized();
-        verikernel_spec_io::dy_to_f64_directed(
-            verikernel_spec_model::CoreDy { m: n.m, e: n.e },
-            round_up,
-        )
-    }
-
     /// Converts `self` to `f64` rounded toward `-Inf` (never exceeds `self`).
     #[must_use]
     pub fn to_f64_down(self) -> f64 {
-        self.to_f64_directed(false)
+        f64::from_bits(round_dy_to_f64_signed(self, false, FloatRoundMode::Rm))
     }
 
     /// Converts `self` to `f64` rounded toward `+Inf` (never less than `self`).
     #[must_use]
     pub fn to_f64_up(self) -> f64 {
-        self.to_f64_directed(true)
+        f64::from_bits(round_dy_to_f64_signed(self, false, FloatRoundMode::Rp))
     }
 
     fn add_directed(self, rhs: Self, round_up: bool) -> Self {
@@ -668,6 +668,27 @@ fn mul_u128_wide(x: u128, y: u128) -> (u128, u128) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_f64_bits_round_trips_finite_extremes_and_rejects_nonfinite() {
+        for v in [
+            f64::from_bits(1),
+            f64::MIN_POSITIVE.next_down(),
+            f64::MIN_POSITIVE,
+            1.0,
+            f64::MAX,
+        ] {
+            for x in [v, -v] {
+                let d = Dy::from_f64_bits(x.to_bits()).expect("finite");
+                assert_eq!(d.to_f64_down().to_bits(), x.to_bits());
+                assert_eq!(d.to_f64_up().to_bits(), x.to_bits());
+            }
+        }
+        assert_eq!(Dy::from_f64_exact(-0.0), Some(Dy::ZERO));
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(Dy::from_f64_exact(x), None);
+        }
+    }
 
     #[test]
     fn dy_outward_rounding_invariants_and_exact_ordering() {

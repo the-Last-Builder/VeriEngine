@@ -3,7 +3,7 @@
 use super::alu::{EvalCtx, RegState, read_store_operand, try_execute_alu, write_loaded_operand};
 use super::memory::{
     AtomicAccess, AtomicOutcome, ExternTransportContract, GlobalMemory, MultiGpuSimConfig,
-    MultiGpuSimState, ResolvedTensorMap, SMEM_CLUSTER_GENERIC_BASE, SMEM_GENERIC_BASE, SmemState,
+    ResolvedTensorMap, SMEM_CLUSTER_GENERIC_BASE, SMEM_GENERIC_BASE, SmemState,
     TMAP_PARAM_RAW_BASE, decode_smem_addr, eval_cvta, eval_mapa, eval_smem_addr_u32,
     execute_atomic_or_red, has_shared_modifier, req_op, req_reg,
 };
@@ -16,30 +16,20 @@ use super::warp::{
     execute_stmatrix, execute_wgmma,
 };
 use crate::hw_numerics::{bf16_to_f32, f16_to_f32, f32_to_bf16_rn, f32_to_f16_rn};
-use crate::ptx::abi::{
-    ResolvedEntryParam, ResolvedParamTarget, SyncParamRole, resolve_entry_params,
-};
 use crate::ptx::ast::{
     Operand, PtxInst, PtxModule, PtxStmt, PtxTarget, ptx_elem_bytes, ptx_type_bytes, ptx_vec_len,
 };
-use crate::ptx::cfg::validate_cfg;
-use crate::ptx::normalize::{normalize_entry, normalize_entry_with_externs};
-use crate::spec::{
-    LaunchBinding, OpSpec, ParamSpec, ShapeDimExpr, SymmetricBufferView, SyncChannelKind,
-};
+use crate::ptx::normalize::normalize_entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::memory::{
-    SimConfig, SimError, SimErrorKind, SimOutput, SimTensorMap, tensor_maps_for_params,
-};
+use super::memory::{SimConfig, SimError, SimErrorKind, SimOutput, SimTensorMap};
 
 /// Immutable per-CTA execution context pairing operand evaluation with parameter/label tables.
 struct ExecCtx<'a> {
     eval: EvalCtx<'a>,
     param_vals: &'a BTreeMap<String, u64>,
     labels: &'a BTreeMap<String, usize>,
-    extern_transports: Option<&'a BTreeMap<String, ExternTransportContract>>,
-    multigpu_slice_bytes: Option<&'a BTreeMap<String, (usize, usize)>>,
+    ranks: Option<&'a MultiGpuSimConfig>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -94,7 +84,7 @@ pub struct SimSharedAccess {
     pub tid: [u32; 3],
 }
 
-/// Read-only execution trace emitted by `simulate_grid_traced` and its spec/tensor-map variants.
+/// Read-only execution trace emitted by `simulate_grid_traced` and its tensor-map variant.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SimTrace {
     pub global_accesses: Vec<SimGlobalAccess>,
@@ -345,65 +335,28 @@ pub fn simulate_grid_traced(
     simulate_grid_with_tensor_maps_traced(module, entry_name, cfg, &BTreeMap::new())
 }
 
-/// Executes a parsed `PtxModule`'s target entry with full `OpSpec` + `LaunchBinding` ABI/TMA
-/// resolution (`launch.tensor_maps` and `launch.arg_map`).
-pub fn simulate_grid_with_spec(
+/// Runs one SPMD entry with round-robin scheduling over all ranks and clusters.
+/// Memory is coherent in this deterministic schedule. To retain epochs, mailboxes
+/// or counters across launches, reuse the corresponding `SimOutput.buffers`.
+/// `ranks.max_rounds` bounds scheduling instead of `cfg.max_steps_per_cta`.
+pub fn simulate_multigpu(
     module: &PtxModule,
-    spec: &OpSpec,
-    launch: &LaunchBinding,
-    dims: &BTreeMap<String, usize>,
+    entry_name: &str,
     cfg: &SimConfig,
+    tensor_maps: &BTreeMap<String, SimTensorMap>,
+    ranks: &MultiGpuSimConfig,
 ) -> Result<SimOutput, SimError> {
-    simulate_grid_with_spec_inner(module, spec, launch, dims, cfg, false).map(|(out, _)| out)
-}
-
-/// Executes a parsed `PtxModule`'s target entry with full `OpSpec` + `LaunchBinding` ABI/TMA
-/// resolution while recording a read-only execution trace keyed by `OpSpec` buffer names.
-pub fn simulate_grid_with_spec_traced(
-    module: &PtxModule,
-    spec: &OpSpec,
-    launch: &LaunchBinding,
-    dims: &BTreeMap<String, usize>,
-    cfg: &SimConfig,
-) -> Result<(SimOutput, SimTrace), SimError> {
-    let (out, trace) = simulate_grid_with_spec_inner(module, spec, launch, dims, cfg, true)?;
-    Ok((out, trace.unwrap_or_default()))
-}
-
-fn simulate_grid_with_spec_inner(
-    module: &PtxModule,
-    spec: &OpSpec,
-    launch: &LaunchBinding,
-    dims: &BTreeMap<String, usize>,
-    cfg: &SimConfig,
-    enable_trace: bool,
-) -> Result<(SimOutput, Option<SimTrace>), SimError> {
-    let raw_entry = module.entry(&launch.entry).ok_or_else(|| SimError {
-        line: 1,
-        kind: SimErrorKind::InvalidOperand,
-        message: format!("PTX module does not contain `.entry {}`", launch.entry),
-    })?;
-    let resolved = resolve_entry_params(raw_entry, spec, launch).map_err(|e| SimError {
-        line: e.line,
-        kind: SimErrorKind::InvalidOperand,
-        message: e.message,
-    })?;
-    if launch.multi_gpu.is_some() {
+    if ranks.world_size < 2 || ranks.quantum_steps == 0 {
         return Err(SimError {
             line: 1,
             kind: SimErrorKind::InvalidOperand,
-            message: "multi-GPU LaunchBinding requires `simulate_multigpu_with_spec`".to_string(),
+            message: format!(
+                "expected at least two ranks and a positive scheduling quantum, got {} ranks and {} steps",
+                ranks.world_size, ranks.quantum_steps
+            ),
         });
     }
-    let tensor_maps = tensor_maps_for_params(&resolved, spec, launch, dims)?;
-    simulate_grid_core(
-        module,
-        &launch.entry,
-        cfg,
-        &tensor_maps,
-        Some((spec, &resolved)),
-        enable_trace,
-    )
+    simulate_grid_core(module, entry_name, cfg, tensor_maps, Some(ranks), false).map(|(out, _)| out)
 }
 
 /// Executes a parsed `PtxModule`'s target entry deterministically across the configured grid/cluster
@@ -434,7 +387,7 @@ fn simulate_grid_core(
     entry_name: &str,
     cfg: &SimConfig,
     tensor_maps: &BTreeMap<String, SimTensorMap>,
-    bindings: Option<(&OpSpec, &[ResolvedEntryParam])>,
+    ranks: Option<&MultiGpuSimConfig>,
     enable_trace: bool,
 ) -> Result<(SimOutput, Option<SimTrace>), SimError> {
     let raw_entry = module.entry(entry_name).ok_or_else(|| SimError {
@@ -454,11 +407,15 @@ fn simulate_grid_core(
         }
     }
 
-    let normalized = normalize_entry(module, raw_entry).map_err(|e| SimError {
-        line: e.line,
-        kind: SimErrorKind::InvalidOperand,
-        message: e.message,
-    })?;
+    let allowed_externs = ranks
+        .map(|r| r.extern_transports.keys().cloned().collect())
+        .unwrap_or_default();
+    let normalized =
+        normalize_entry(module, raw_entry, &allowed_externs).map_err(|e| SimError {
+            line: e.line,
+            kind: SimErrorKind::InvalidOperand,
+            message: e.message,
+        })?;
     let entry = &normalized.entry;
 
     // Validate `.reqntid` and `.maxntid` launch geometry against `cfg.block`.
@@ -490,19 +447,19 @@ fn simulate_grid_core(
         }
     }
 
-    validate_cfg(entry).map_err(|e| SimError {
-        line: e.line,
-        kind: SimErrorKind::InvalidOperand,
-        message: e.message,
-    })?;
-
     let mut gmem = GlobalMemory::from_config(cfg, &normalized.data_decls)?;
     let mut insts: Vec<&PtxInst> = Vec::new();
     let mut labels: BTreeMap<String, usize> = BTreeMap::new();
     for st in &entry.stmts {
         match st {
-            PtxStmt::Label { name, .. } => {
-                labels.insert(name.clone(), insts.len());
+            PtxStmt::Label { name, line } => {
+                if labels.insert(name.clone(), insts.len()).is_some() {
+                    return Err(SimError {
+                        line: *line,
+                        kind: SimErrorKind::InvalidOperand,
+                        message: format!("duplicate branch label `{name}`"),
+                    });
+                }
             }
             PtxStmt::Inst(inst) => insts.push(inst),
             PtxStmt::Pragma { .. } | PtxStmt::Scope(_) => {}
@@ -513,6 +470,22 @@ fn simulate_grid_core(
     let mut resolved_tmaps: Vec<ResolvedTensorMap> = Vec::new();
     let mut tmap_syms: BTreeMap<String, usize> = BTreeMap::new();
     for (param_name, tm) in tensor_maps {
+        let rank = tm.dims.len();
+        if !seen_params.contains(param_name.as_str())
+            || !(1..=5).contains(&rank)
+            || tm.elem_bytes == 0
+            || tm.dims.contains(&0)
+            || tm.box_dims.len() != rank
+            || tm.box_dims.contains(&0)
+            || (!tm.elem_strides.is_empty() && tm.elem_strides.len() != rank)
+            || tm.elem_strides.contains(&0)
+        {
+            return Err(SimError {
+                line: 1,
+                kind: SimErrorKind::InvalidOperand,
+                message: format!("invalid PTX parameter or geometry for tensor map `{param_name}`"),
+            });
+        }
         let &buf_idx = gmem.name_to_idx.get(&tm.buf_name).ok_or_else(|| SimError {
             line: 1,
             kind: SimErrorKind::InvalidOperand,
@@ -524,7 +497,7 @@ fn simulate_grid_core(
         let idx = resolved_tmaps.len();
         resolved_tmaps.push(ResolvedTensorMap {
             buf_idx,
-            elem_bytes: tm.elem_bytes.max(1) as usize,
+            elem_bytes: tm.elem_bytes as usize,
             dims: tm.dims.clone(),
             box_dims: tm.box_dims.clone(),
             elem_strides: if tm.elem_strides.is_empty() {
@@ -568,54 +541,26 @@ fn simulate_grid_core(
 
     let data_syms = gmem.data_syms.clone();
     let mut param_vals: BTreeMap<String, u64> = BTreeMap::new();
-    // Resolve PTX parameter names to addresses without renaming the memory image.
-    // A positional ABI may permute names or shadow a live buffer of another launch.
-    if let Some((spec, resolved)) = bindings {
-        for rp in resolved {
-            let value = match &rp.target {
-                ResolvedParamTarget::SpecParam { spec_idx } => match &spec.params[*spec_idx] {
-                    ParamSpec::Buffer { name, .. } => {
-                        *gmem.name_to_base.get(name).ok_or_else(|| SimError {
-                            line: 1,
-                            kind: SimErrorKind::InvalidOperand,
-                            message: format!(
-                                "buffer `{name}` bound to `{}` missing from SimConfig.buffers",
-                                rp.ptx_name
-                            ),
-                        })?
-                    }
-                    ParamSpec::Scalar { name, .. } => cfg.scalars.get(name).copied().unwrap_or(0),
-                },
-                ResolvedParamTarget::ZeroConst => 0,
-                ResolvedParamTarget::TensorMap { .. } => {
-                    TMAP_PARAM_RAW_BASE + tmap_syms[&rp.ptx_name] as u64
-                }
-                ResolvedParamTarget::MultiGpuRank
-                | ResolvedParamTarget::MultiGpuView { .. }
-                | ResolvedParamTarget::MultiGpuSyncParam { .. } => {
-                    return Err(SimError {
-                        line: 1,
-                        kind: SimErrorKind::InvalidOperand,
-                        message:
-                            "multi-GPU parameter binding requires `simulate_multigpu_with_spec`"
-                                .to_string(),
-                    });
-                }
-            };
-            param_vals.insert(rp.ptx_name.clone(), value);
-        }
-    } else {
-        for p in &entry.params {
-            let value = if let Some(&tidx) = tmap_syms.get(&p.name) {
-                TMAP_PARAM_RAW_BASE + tidx as u64
-            } else {
-                gmem.name_to_base
-                    .get(&p.name)
-                    .or_else(|| cfg.scalars.get(&p.name))
-                    .copied()
-                    .unwrap_or(0)
-            };
+    for p in &entry.params {
+        if let Some(&tidx) = tmap_syms.get(&p.name) {
+            param_vals.insert(p.name.clone(), TMAP_PARAM_RAW_BASE + tidx as u64);
+        } else if let Some(&value) = cfg.scalars.get(&p.name) {
             param_vals.insert(p.name.clone(), value);
+        } else if let Some(&addr) = gmem.name_to_base.get(&p.name)
+            && !ranks.is_some_and(|r| r.params.contains_key(&p.name))
+        {
+            param_vals.insert(p.name.clone(), addr);
+        }
+    }
+    if let Some(ranks) = ranks {
+        for name in ranks.params.keys() {
+            if !seen_params.contains(name.as_str()) || param_vals.contains_key(name) {
+                return Err(SimError {
+                    line: 1,
+                    kind: SimErrorKind::InvalidOperand,
+                    message: format!("rank parameter `{name}` is absent or already bound"),
+                });
+            }
         }
     }
 
@@ -644,9 +589,19 @@ fn simulate_grid_core(
         resolved_tmaps: &resolved_tmaps,
         labels: &labels,
         target: &module.target,
-        extern_transports: None,
-        multigpu_slice_bytes: None,
+        ranks,
     };
+    if let Some(ranks) = ranks {
+        let out = run_ranks(
+            ranks,
+            gmem,
+            &step_env,
+            param_vals,
+            all_ctas.chunks(cluster_size as usize),
+            smem_alloc_bytes,
+        )?;
+        return Ok((out, None));
+    }
     let mut total_instructions = 0usize;
     for cluster_chunk in all_ctas.chunks(cluster_size as usize) {
         let mut cluster = init_cluster_state(cluster_chunk, cfg.block, smem_alloc_bytes);
@@ -712,8 +667,7 @@ struct ClusterStepEnv<'a> {
     resolved_tmaps: &'a [ResolvedTensorMap],
     labels: &'a BTreeMap<String, usize>,
     target: &'a PtxTarget,
-    extern_transports: Option<&'a BTreeMap<String, ExternTransportContract>>,
-    multigpu_slice_bytes: Option<&'a BTreeMap<String, (usize, usize)>>,
+    ranks: Option<&'a MultiGpuSimConfig>,
 }
 
 /// Executes a single deterministic lockstep tick of one CTA cluster, returning `true` iff any
@@ -760,8 +714,7 @@ fn step_cluster_once(
             },
             param_vals,
             labels: env.labels,
-            extern_transports: env.extern_transports,
-            multigpu_slice_bytes: env.multigpu_slice_bytes,
+            ranks: env.ranks,
         };
 
         if try_advance_warpgroup_wgmma(
@@ -958,450 +911,31 @@ fn step_cluster_once(
     Ok(any_progress)
 }
 
-/// Executes a multi-GPU SPMD PTX entry deterministically across all `W` ranks in round-robin
-/// lockstep quanta, persisting `.sys` epoch and flag/counter state in `state` across launches.
-pub fn simulate_multigpu_with_spec(
-    module: &PtxModule,
-    spec: &OpSpec,
-    launch: &LaunchBinding,
-    dims: &BTreeMap<String, usize>,
+fn run_ranks(
     cfg: &MultiGpuSimConfig,
-    state: &mut MultiGpuSimState,
+    mut gmem: GlobalMemory,
+    step_env: &ClusterStepEnv<'_>,
+    common_params: BTreeMap<String, u64>,
+    clusters: std::slice::Chunks<'_, [u32; 3]>,
+    smem_alloc_bytes: usize,
 ) -> Result<SimOutput, SimError> {
-    launch.validate_multi_gpu(spec).map_err(|e| SimError {
-        line: 1,
-        kind: SimErrorKind::InvalidOperand,
-        message: e.message,
-    })?;
-    let Some(mg) = &launch.multi_gpu else {
-        return Err(SimError {
-            line: 1,
-            kind: SimErrorKind::InvalidOperand,
-            message: "simulate_multigpu_with_spec requires LaunchBinding.multi_gpu".to_string(),
-        });
-    };
-
-    let mut full_dims = dims.clone();
-    for (dname, bound) in &spec.dims {
-        if let Some(eq_v) = bound.eq {
-            full_dims.entry(dname.clone()).or_insert(eq_v as usize);
-        }
-    }
-    let world_size = full_dims
-        .get(&mg.world_dim)
-        .copied()
-        .filter(|&w| w >= 2)
-        .ok_or_else(|| SimError {
-            line: 1,
-            kind: SimErrorKind::InvalidOperand,
-            message: format!(
-                "multi-GPU world_dim `{}` requires a concrete value >= 2 in dims",
-                mg.world_dim
-            ),
-        })?;
-
-    let mut grid = [1u32; 3];
-    for (axis, g_expr) in launch.grid.iter().enumerate() {
-        let v = ShapeDimExpr::parse(g_expr)
-            .and_then(|e| e.eval(&full_dims))
-            .map_err(|msg| SimError {
-                line: 1,
-                kind: SimErrorKind::InvalidOperand,
-                message: format!(
-                    "failed to evaluate LaunchBinding.grid[{axis}] (`{g_expr}`): {msg}"
-                ),
-            })?;
-        grid[axis] = u32::try_from(v).map_err(|_| SimError {
-            line: 1,
-            kind: SimErrorKind::InvalidOperand,
-            message: format!("LaunchBinding.grid[{axis}] value {v} overflows u32"),
-        })?;
-    }
-
-    let raw_entry = module.entry(&launch.entry).ok_or_else(|| SimError {
-        line: 1,
-        kind: SimErrorKind::InvalidOperand,
-        message: format!("PTX module does not contain `.entry {}`", launch.entry),
-    })?;
-    let mut seen_params: BTreeSet<&str> = BTreeSet::new();
-    for p in &raw_entry.params {
-        if !seen_params.insert(p.name.as_str()) {
-            return Err(SimError {
-                line: 1,
-                kind: SimErrorKind::ParameterAlias,
-                message: format!("duplicate PTX entry parameter `{}`", p.name),
-            });
-        }
-    }
-
-    let resolved = resolve_entry_params(raw_entry, spec, launch).map_err(|e| SimError {
-        line: e.line,
-        kind: SimErrorKind::InvalidOperand,
-        message: e.message,
-    })?;
-    let allowed_externs: BTreeSet<String> = cfg.extern_transports.keys().cloned().collect();
-    let normalized =
-        normalize_entry_with_externs(module, raw_entry, &allowed_externs).map_err(|e| {
-            SimError {
-                line: e.line,
-                kind: SimErrorKind::InvalidOperand,
-                message: e.message,
-            }
-        })?;
-    let entry = &normalized.entry;
-
-    if let Some([rx, ry, rz]) = entry.reqntid
-        && [rx, ry, rz] != launch.block
-    {
-        return Err(SimError {
-            line: 1,
-            kind: SimErrorKind::InvalidOperand,
-            message: format!(
-                "PTX `.reqntid {rx},{ry},{rz}` disagrees with launch block {:?}",
-                launch.block
-            ),
-        });
-    }
-    if let Some([mx, my, mz]) = entry.maxntid {
-        let block_threads = launch.block[0]
-            .saturating_mul(launch.block[1])
-            .saturating_mul(launch.block[2]);
-        let max_threads = mx.saturating_mul(my).saturating_mul(mz);
-        if block_threads > max_threads {
-            return Err(SimError {
-                line: 1,
-                kind: SimErrorKind::InvalidOperand,
-                message: format!(
-                    "launch block threads ({block_threads}) exceed PTX `.maxntid` ({max_threads})"
-                ),
-            });
-        }
-    }
-    validate_cfg(entry).map_err(|e| SimError {
-        line: e.line,
-        kind: SimErrorKind::InvalidOperand,
-        message: e.message,
-    })?;
-
-    let base_sim_cfg = SimConfig {
-        grid,
-        block: launch.block,
-        cluster_ctas: launch.cluster_ctas.max(1),
-        smem_bytes: cfg.smem_bytes,
-        pdl_enabled: cfg.pdl_enabled,
-        pdl_dependent_params: cfg.pdl_dependent_params.clone(),
-        buffers: cfg.buffers.clone(),
-        scalars: cfg.scalars.clone(),
-        max_steps_per_cta: cfg.max_rounds,
-    };
-    let mut gmem = GlobalMemory::from_config(&base_sim_cfg, &normalized.data_decls)?;
-
-    let mut insts: Vec<&PtxInst> = Vec::new();
-    let mut labels: BTreeMap<String, usize> = BTreeMap::new();
-    for st in &entry.stmts {
-        match st {
-            PtxStmt::Label { name, .. } => {
-                labels.insert(name.clone(), insts.len());
-            }
-            PtxStmt::Inst(inst) => insts.push(inst),
-            PtxStmt::Pragma { .. } | PtxStmt::Scope(_) => {}
-        }
-    }
-
-    // Build symmetric per-rank slice table for all symmetric buffer views and RDC `PutNbi` targets.
-    let mut symmetric_bufs: BTreeSet<String> = BTreeSet::new();
-    for view in mg.buffer_views.values() {
-        symmetric_bufs.insert(view.buffer_name().to_string());
-    }
-    for contract in cfg.extern_transports.values() {
-        if let ExternTransportContract::PutNbi { dst_buf, .. } = contract {
-            symmetric_bufs.insert(dst_buf.clone());
-        }
-    }
-    let mut multigpu_slice_bytes: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for bname in &symmetric_bufs {
-        let Some(&ridx) = gmem.name_to_idx.get(bname) else {
-            return Err(SimError {
-                line: 1,
-                kind: SimErrorKind::InvalidOperand,
-                message: format!(
-                    "symmetric buffer `{bname}` missing from MultiGpuSimConfig.buffers"
-                ),
-            });
-        };
-        let total_len = gmem.regions[ridx].data.len();
-        if !total_len.is_multiple_of(world_size) {
-            return Err(SimError {
-                line: 1,
-                kind: SimErrorKind::InvalidOperand,
-                message: format!(
-                    "symmetric buffer `{bname}` length ({total_len}B) is not divisible by world_size ({world_size})"
-                ),
-            });
-        }
-        multigpu_slice_bytes.insert(bname.clone(), (world_size, total_len / world_size));
-    }
-
-    let mut peer_table_bases: BTreeMap<String, u64> = BTreeMap::new();
-    let mut multicast_bases: BTreeMap<String, u64> = BTreeMap::new();
-    for view in mg.buffer_views.values() {
-        let bname = view.buffer_name();
-        let (_, slice_bytes) = multigpu_slice_bytes[bname];
-        match view {
-            SymmetricBufferView::LocalSlice { .. } => {}
-            SymmetricBufferView::PeerTable { .. } => {
-                if !peer_table_bases.contains_key(bname) {
-                    let buf_base = gmem.name_to_base[bname];
-                    let mut table = Vec::with_capacity(world_size * 8);
-                    for p in 0..world_size {
-                        let ptr = buf_base + (p as u64) * (slice_bytes as u64);
-                        table.extend_from_slice(&ptr.to_le_bytes());
-                    }
-                    let (_, tbase) =
-                        gmem.add_internal_region(format!("__peer_table_{bname}"), table, true);
-                    peer_table_bases.insert(bname.to_string(), tbase);
-                }
-            }
-            SymmetricBufferView::Multicast { .. } => {
-                if !multicast_bases.contains_key(bname) {
-                    let ridx = gmem.name_to_idx[bname];
-                    let mc_base = gmem.add_multicast(ridx, world_size, slice_bytes);
-                    multicast_bases.insert(bname.to_string(), mc_base);
-                }
-            }
-        }
-    }
-
-    // Allocate persistent sync-channel backing memory initialized from `MultiGpuSimState`.
-    struct ChannelBacking {
-        ep_ridx: usize,
-        ep_base: u64,
-        ep_slice_bytes: usize,
-        flag_ridx: usize,
-        flag_base: u64,
-        flag_slice_bytes: usize,
-        mb_table_base: Option<u64>,
-        mc_cnt_base: Option<u64>,
-    }
-    let mut channel_backings: BTreeMap<String, ChannelBacking> = BTreeMap::new();
-    for (ch_name, ch_decl) in &mg.sync_channels {
-        let max_ctas = ch_decl.max_ctas as usize;
-        let ep_slice_bytes = max_ctas.saturating_mul(4);
-        let ep_total = world_size.saturating_mul(ep_slice_bytes);
-        let ep_bytes = match state.channel_epochs.get(ch_name) {
-            Some(existing) if existing.len() == ep_total => existing.clone(),
-            Some(existing) => {
-                return Err(SimError {
-                    line: 1,
-                    kind: SimErrorKind::InvalidOperand,
-                    message: format!(
-                        "MultiGpuSimState.channel_epochs[`{ch_name}`] length ({}) disagrees with expected {ep_total} bytes",
-                        existing.len()
-                    ),
-                });
-            }
-            None => vec![0u8; ep_total],
-        };
-        let (ep_ridx, ep_base) =
-            gmem.add_internal_region(format!("__sync_epoch_{ch_name}"), ep_bytes, false);
-
-        let is_mc = matches!(ch_decl.kind, SyncChannelKind::MulticastCounter { .. });
-        let flag_slice_bytes = if is_mc {
-            max_ctas.saturating_mul(4)
-        } else {
-            max_ctas.saturating_mul(world_size).saturating_mul(4)
-        };
-        let flag_total = world_size.saturating_mul(flag_slice_bytes);
-        let flag_bytes = match state.channel_flags.get(ch_name) {
-            Some(existing) if existing.len() == flag_total => existing.clone(),
-            Some(existing) => {
-                return Err(SimError {
-                    line: 1,
-                    kind: SimErrorKind::InvalidOperand,
-                    message: format!(
-                        "MultiGpuSimState.channel_flags[`{ch_name}`] length ({}) disagrees with expected {flag_total} bytes",
-                        existing.len()
-                    ),
-                });
-            }
-            None => vec![0u8; flag_total],
-        };
-        let (flag_ridx, flag_base) =
-            gmem.add_internal_region(format!("__sync_flags_{ch_name}"), flag_bytes, false);
-
-        let (mb_table_base, mc_cnt_base) = if is_mc {
-            let mc = gmem.add_multicast(flag_ridx, world_size, flag_slice_bytes);
-            (None, Some(mc))
-        } else {
-            let mut table = Vec::with_capacity(world_size * 8);
-            for p in 0..world_size {
-                let ptr = flag_base + (p as u64) * (flag_slice_bytes as u64);
-                table.extend_from_slice(&ptr.to_le_bytes());
-            }
-            let (_, tb) =
-                gmem.add_internal_region(format!("__sync_mb_table_{ch_name}"), table, true);
-            (Some(tb), None)
-        };
-
-        channel_backings.insert(
-            ch_name.clone(),
-            ChannelBacking {
-                ep_ridx,
-                ep_base,
-                ep_slice_bytes,
-                flag_ridx,
-                flag_base,
-                flag_slice_bytes,
-                mb_table_base,
-                mc_cnt_base,
-            },
-        );
-    }
-
-    // Optional TMA tensor-map bindings.
-    let tensor_maps = tensor_maps_for_params(&resolved, spec, launch, dims)?;
-    let mut resolved_tmaps: Vec<ResolvedTensorMap> = Vec::new();
-    let mut tmap_syms: BTreeMap<String, usize> = BTreeMap::new();
-    for (param_name, tm) in &tensor_maps {
-        let &buf_idx = gmem.name_to_idx.get(&tm.buf_name).ok_or_else(|| SimError {
-            line: 1,
-            kind: SimErrorKind::InvalidOperand,
-            message: format!(
-                "tensor map `{param_name}` references unmapped buffer `{}`",
-                tm.buf_name
-            ),
-        })?;
-        let idx = resolved_tmaps.len();
-        resolved_tmaps.push(ResolvedTensorMap {
-            buf_idx,
-            elem_bytes: tm.elem_bytes.max(1) as usize,
-            dims: tm.dims.clone(),
-            box_dims: tm.box_dims.clone(),
-            elem_strides: if tm.elem_strides.is_empty() {
-                vec![1; tm.dims.len()]
-            } else {
-                tm.elem_strides.clone()
-            },
-            swizzle: tm.swizzle,
-            oob_zero_fill: tm.oob_zero_fill,
-        });
-        tmap_syms.insert(param_name.clone(), idx);
-    }
-
-    // Shared memory layout.
-    let mut smem_syms: BTreeMap<String, u32> = BTreeMap::new();
-    let mut smem_cursor: u32 = 0;
-    let mut extern_decl: Option<(String, u32)> = None;
-    for sm in &entry.shared {
-        if sm.is_extern {
-            extern_decl = Some((sm.name.clone(), sm.align.max(16)));
-            continue;
-        }
-        let align = sm.align.max(1);
-        smem_cursor = (smem_cursor.saturating_add(align - 1)) & !(align - 1);
-        smem_syms.insert(sm.name.clone(), smem_cursor);
-        let elem_sz = ptx_type_bytes(&sm.elem_type).unwrap_or(4);
-        let bytes = sm.count.unwrap_or(0).saturating_mul(elem_sz);
-        smem_cursor = smem_cursor.saturating_add(bytes);
-    }
-    let dyn_align = extern_decl.as_ref().map_or(16, |(_, a)| *a);
-    let dyn_smem_base = (smem_cursor.saturating_add(dyn_align - 1)) & !(dyn_align - 1);
-    let smem_alloc_bytes = cfg.smem_bytes.max(dyn_smem_base as usize + 4096);
-    if let Some((ext_name, _)) = extern_decl {
-        smem_syms.insert(ext_name, dyn_smem_base);
-    }
-
-    // Build per-rank entry parameter maps (`0..world_size`).
-    let mut param_vals_per_rank: Vec<BTreeMap<String, u64>> = Vec::with_capacity(world_size);
-    for r in 0..world_size {
-        let mut pvals: BTreeMap<String, u64> = BTreeMap::new();
-        for rp in &resolved {
-            let val = match &rp.target {
-                ResolvedParamTarget::SpecParam { spec_idx } => match &spec.params[*spec_idx] {
-                    ParamSpec::Buffer { name, .. } => {
-                        *gmem.name_to_base.get(name).ok_or_else(|| SimError {
-                            line: 1,
-                            kind: SimErrorKind::InvalidOperand,
-                            message: format!(
-                                "buffer `{name}` missing from MultiGpuSimConfig.buffers"
-                            ),
-                        })?
-                    }
-                    ParamSpec::Scalar { name, .. } => cfg
-                        .scalars
-                        .get(name)
-                        .copied()
-                        .or_else(|| full_dims.get(name).map(|&v| v as u64))
-                        .unwrap_or(0),
-                },
-                ResolvedParamTarget::ZeroConst => 0,
-                ResolvedParamTarget::TensorMap { .. } => {
-                    let tidx = tmap_syms.get(&rp.ptx_name).copied().unwrap_or(0);
-                    TMAP_PARAM_RAW_BASE + tidx as u64
-                }
-                ResolvedParamTarget::MultiGpuRank => r as u64,
-                ResolvedParamTarget::MultiGpuView { spec_idx, view } => {
-                    let bname = spec.params[*spec_idx].name();
-                    let (_, slice_bytes) = multigpu_slice_bytes[bname];
-                    match view {
-                        SymmetricBufferView::LocalSlice { .. } => {
-                            gmem.name_to_base[bname] + (r as u64) * (slice_bytes as u64)
-                        }
-                        SymmetricBufferView::PeerTable { .. } => peer_table_bases[bname],
-                        SymmetricBufferView::Multicast { .. } => multicast_bases[bname],
-                    }
-                }
-                ResolvedParamTarget::MultiGpuSyncParam { channel_name, role } => {
-                    let cb = &channel_backings[channel_name];
-                    match role {
-                        SyncParamRole::Epoch => {
-                            cb.ep_base + (r as u64) * (cb.ep_slice_bytes as u64)
-                        }
-                        SyncParamRole::MailboxPeerTable => cb.mb_table_base.unwrap_or(0),
-                        SyncParamRole::MailboxLocalBuf | SyncParamRole::MulticastLocalBuf => {
-                            cb.flag_base + (r as u64) * (cb.flag_slice_bytes as u64)
-                        }
-                        SyncParamRole::MulticastCounter => cb.mc_cnt_base.unwrap_or(0),
-                    }
-                }
-            };
-            pvals.insert(rp.ptx_name.clone(), val);
-        }
-        param_vals_per_rank.push(pvals);
-    }
-
-    let data_syms = gmem.data_syms.clone();
-    let step_env = ClusterStepEnv {
-        insts: &insts,
-        grid,
-        block: launch.block,
-        smem_syms: &smem_syms,
-        data_syms: &data_syms,
-        tmap_syms: &tmap_syms,
-        resolved_tmaps: &resolved_tmaps,
-        labels: &labels,
-        target: &module.target,
-        extern_transports: Some(&cfg.extern_transports),
-        multigpu_slice_bytes: Some(&multigpu_slice_bytes),
-    };
-
-    let cluster_size = launch.cluster_ctas.max(1) as usize;
-    let mut all_ctas = Vec::new();
-    for bz in 0..grid[2] {
-        for by in 0..grid[1] {
-            for bx in 0..grid[0] {
-                all_ctas.push([bx, by, bz]);
-            }
+    let mut param_vals_per_rank = vec![common_params; cfg.world_size];
+    for (name, param) in &cfg.params {
+        let (base, stride) = gmem.rank_param(param, cfg.world_size)?;
+        for (rank, vals) in param_vals_per_rank.iter_mut().enumerate() {
+            vals.insert(name.clone(), base + rank as u64 * stride);
         }
     }
     let mut rank_clusters: Vec<(usize, ClusterState)> = Vec::new();
-    for r in 0..world_size {
-        for chunk in all_ctas.chunks(cluster_size) {
-            rank_clusters.push((r, init_cluster_state(chunk, launch.block, smem_alloc_bytes)));
+    for r in 0..cfg.world_size {
+        for chunk in clusters.clone() {
+            rank_clusters.push((
+                r,
+                init_cluster_state(chunk, step_env.block, smem_alloc_bytes),
+            ));
         }
     }
 
-    let quantum = cfg.quantum_steps.max(1);
     let mut rounds = 0usize;
     let mut total_instructions = 0usize;
     while rank_clusters
@@ -1414,13 +948,13 @@ pub fn simulate_multigpu_with_spec(
                 line: 0,
                 kind: SimErrorKind::StepLimitExceeded,
                 message: format!(
-                    "multi-GPU lockstep simulation exceeded {} rounds (possible cross-rank deadlock)",
+                    "multi-GPU lockstep simulation exceeded {} rounds",
                     cfg.max_rounds
                 ),
             });
         }
         for (rank_idx, cluster) in &mut rank_clusters {
-            for _ in 0..quantum {
+            for _ in 0..cfg.quantum_steps {
                 if !cluster.ctas.iter().any(|c| c.ctrl.iter().any(|t| !t.done)) {
                     break;
                 }
@@ -1428,7 +962,7 @@ pub fn simulate_multigpu_with_spec(
                     cluster,
                     &param_vals_per_rank[*rank_idx],
                     &mut gmem,
-                    &step_env,
+                    step_env,
                     None,
                     &mut total_instructions,
                 )?;
@@ -1438,7 +972,7 @@ pub fn simulate_multigpu_with_spec(
                         .iter()
                         .flat_map(|c| c.ctrl.iter())
                         .find(|t| !t.done)
-                        .and_then(|t| insts.get(t.pc))
+                        .and_then(|t| step_env.insts.get(t.pc))
                         .map(|i| i.line)
                         .unwrap_or(0);
                     return Err(SimError {
@@ -1451,16 +985,6 @@ pub fn simulate_multigpu_with_spec(
                 }
             }
         }
-    }
-
-    // Persist updated epoch and sync-flag arrays back into `MultiGpuSimState` for subsequent launches.
-    for (ch_name, cb) in &channel_backings {
-        state
-            .channel_epochs
-            .insert(ch_name.clone(), gmem.regions[cb.ep_ridx].data.clone());
-        state
-            .channel_flags
-            .insert(ch_name.clone(), gmem.regions[cb.flag_ridx].data.clone());
     }
 
     Ok(SimOutput {
@@ -1964,7 +1488,11 @@ fn execute_load(
                 message: "ld.param requires `[param]` operand".to_string(),
             });
         };
-        let val = ctx.param_vals.get(base).copied().unwrap_or(0);
+        let val = ctx.param_vals.get(base).copied().ok_or_else(|| SimError {
+            line: inst.line,
+            kind: SimErrorKind::InvalidOperand,
+            message: format!("unbound PTX parameter `{base}`"),
+        })?;
         regs.set_u64(&dst, val.wrapping_add(*offset as u64));
         return Ok(());
     }
@@ -2553,7 +2081,11 @@ fn execute_extern_call(
             message: format!("malformed external call `{}`", inst.full_mnemonic()),
         });
     };
-    let Some(contract) = ctx.extern_transports.and_then(|m| m.get(callee_name)) else {
+    let Some((world_size, contract)) = ctx.ranks.and_then(|r| {
+        r.extern_transports
+            .get(callee_name)
+            .map(|c| (r.world_size, c))
+    }) else {
         return Err(SimError {
             line: inst.line,
             kind: SimErrorKind::UnsupportedInstruction,
@@ -2593,23 +2125,7 @@ fn execute_extern_call(
             let payload =
                 gmem.read_bytes_region(src_idx, src_off, nbytes, pdl_waited, inst.line)?;
 
-            let &(world_size, slice_bytes) = ctx
-                .multigpu_slice_bytes
-                .and_then(|m| m.get(dst_buf))
-                .ok_or_else(|| SimError {
-                    line: inst.line,
-                    kind: SimErrorKind::InvalidOperand,
-                    message: format!(
-                        "extern PutNbi `{callee_name}` dst_buf `{dst_buf}` has no symmetric slice geometry"
-                    ),
-                })?;
-            let &dst_idx = gmem.name_to_idx.get(dst_buf).ok_or_else(|| SimError {
-                line: inst.line,
-                kind: SimErrorKind::GlobalOob,
-                message: format!(
-                    "extern PutNbi `{callee_name}` dst_buf `{dst_buf}` not found in GlobalMemory"
-                ),
-            })?;
+            let (dst_idx, slice_bytes) = gmem.rank_slice(dst_buf, world_size)?;
             if dst_rank >= world_size {
                 return Err(SimError {
                     line: inst.line,
@@ -2643,11 +2159,133 @@ fn execute_extern_call(
 mod tests {
     use super::*;
     use crate::ptx::parse_ptx;
+    use crate::sim::RankParam;
 
     #[test]
-    fn simulate_grid_with_spec_resolves_tensor_map_and_matches_encoded_reference() {
-        use crate::spec::{ConcreteInputs, eval_op_spec_encoded};
+    fn simulate_multigpu_reads_peers_reduces_and_reuses_wrapping_counters() {
+        let module = parse_ptx(
+            r#"
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry exchange(.param .u32 rank, .param .u64 peers, .param .u64 values,
+                         .param .u64 output, .param .u64 flags) {
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<6>;
+    ld.param.u32 %r0, [rank];
+    ld.param.u64 %rd0, [peers];
+    ld.param.u64 %rd1, [values];
+    ld.param.u64 %rd2, [output];
+    ld.param.u64 %rd3, [flags];
+    xor.b32 %r1, %r0, 1;
+    mad.wide.u32 %rd4, %r1, 8, %rd0;
+    ld.global.u64 %rd5, [%rd4];
+    ld.global.u32 %r2, [%rd5];
+    multimem.ld_reduce.relaxed.sys.global.add.u32 %r3, [%rd1];
+    add.u32 %r4, %r2, %r3;
+    st.global.u32 [%rd2], %r4;
+    multimem.red.release.sys.global.add.u32 [%rd3], 1;
+    ret;
+}"#,
+        )
+        .expect("parse peer exchange");
+        let words = |a: u32, b: u32| [a.to_le_bytes(), b.to_le_bytes()].concat();
+        let mut cfg = SimConfig {
+            block: [1, 1, 1],
+            buffers: BTreeMap::from([
+                ("input".into(), words(11, 19)),
+                ("output".into(), words(0, 0)),
+                ("counters".into(), words(u32::MAX - 1, 7)),
+            ]),
+            ..Default::default()
+        };
+        let mut ranks = MultiGpuSimConfig {
+            quantum_steps: 1,
+            params: BTreeMap::from([
+                ("rank".into(), RankParam::Rank),
+                ("peers".into(), RankParam::PeerTable("input".into())),
+                ("values".into(), RankParam::Multicast("input".into())),
+                ("output".into(), RankParam::LocalSlice("output".into())),
+                ("flags".into(), RankParam::Multicast("counters".into())),
+            ]),
+            ..Default::default()
+        };
+        let run = |cfg: &SimConfig, ranks: &MultiGpuSimConfig| {
+            simulate_multigpu(&module, "exchange", cfg, &BTreeMap::new(), ranks)
+        };
+        let out = run(&cfg, &ranks).expect("two ranks");
+        assert_eq!(out.buffers["output"], words(49, 41));
+        assert_eq!(out.buffers["counters"], words(0, 9));
+        cfg.buffers = out.buffers;
+        let out = run(&cfg, &ranks).expect("reuse counters");
+        assert_eq!(out.buffers["counters"], words(2, 11));
+        ranks.max_rounds = 1;
+        assert_eq!(
+            run(&cfg, &ranks).unwrap_err().kind,
+            SimErrorKind::StepLimitExceeded
+        );
+        ranks.world_size = 3;
+        assert_eq!(
+            run(&cfg, &ranks).unwrap_err().kind,
+            SimErrorKind::InvalidOperand
+        );
+    }
 
+    #[test]
+    fn simulate_multigpu_external_put_respects_destination_slice() {
+        let module = parse_ptx(
+            r#"
+.version 8.7
+.target sm_90a
+.address_size 64
+.extern .func put(.param .u32 rank, .param .u32 offset, .param .u64 src, .param .u32 bytes);
+.visible .entry send(.param .u32 rank, .param .u64 src, .param .u32 offset) {
+    .reg .b32 %r<2>;
+    .reg .b64 %rd;
+    ld.param.u32 %r0, [rank];
+    ld.param.u32 %r1, [offset];
+    ld.param.u64 %rd, [src];
+    xor.b32 %r0, %r0, 1;
+    call.uni put, (%r0, %r1, %rd, 2);
+    ret;
+}"#,
+        )
+        .expect("parse external call");
+        let mut cfg = SimConfig {
+            block: [1, 1, 1],
+            buffers: BTreeMap::from([
+                ("input".into(), vec![1, 2, 3, 4]),
+                ("output".into(), vec![0; 4]),
+            ]),
+            scalars: BTreeMap::from([("offset".into(), 0)]),
+            ..Default::default()
+        };
+        let ranks = MultiGpuSimConfig {
+            params: BTreeMap::from([
+                ("rank".into(), RankParam::Rank),
+                ("src".into(), RankParam::LocalSlice("input".into())),
+            ]),
+            extern_transports: BTreeMap::from([(
+                "put".into(),
+                ExternTransportContract::PutNbi {
+                    dst_buf: "output".into(),
+                    dst_rank_arg: 0,
+                    dst_byte_off_arg: 1,
+                    src_ptr_arg: 2,
+                    bytes_arg: 3,
+                },
+            )]),
+            ..Default::default()
+        };
+        let run =
+            |cfg: &SimConfig| simulate_multigpu(&module, "send", cfg, &BTreeMap::new(), &ranks);
+        assert_eq!(run(&cfg).expect("peer put").buffers["output"], [3, 4, 1, 2]);
+        cfg.scalars.insert("offset".into(), 1);
+        assert_eq!(run(&cfg).unwrap_err().kind, SimErrorKind::GlobalOob);
+    }
+
+    #[test]
+    fn simulate_grid_with_tensor_maps_traces_scaled_store() {
         let module = parse_ptx(
             r#".version 8.7
 .target sm_120a
@@ -2694,66 +2332,47 @@ L_DONE:
 "#,
         )
         .expect("parse TMA store");
-        let spec = OpSpec::from_json_str(
-            r#"{
-  "op_name": "tma_scale_s2g",
-  "dims": { "rows": { "min": 1, "max": 4096 } },
-  "params": [
-    { "kind": "buffer", "name": "x", "dtype": "f32", "shape": ["rows", "32"], "access": "in", "null_slot_protected": false },
-    { "kind": "buffer", "name": "y", "dtype": "f32", "shape": ["rows", "32"], "access": "out", "null_slot_protected": false },
-    { "kind": "scalar", "name": "n_rows", "dtype": "u32", "binds_dim": "rows", "positive": true }
-  ],
-  "numerics": { "mode": "exact_algebraic", "min_acc_dtype": "f32", "require_finite": true },
-  "math": [{ "op": "pointwise", "out": "y", "func": "scale", "inputs": ["x"], "const_f64": 2.0 }]
-}"#,
-        )
-        .expect("parse scale specification");
-        let mut launch = LaunchBinding::from_json_str(
-            r#"{
-  "entry": "k",
-  "target_sm": "sm_120a",
-  "cuda_minor_version": 0,
-  "block": [32, 1, 1],
-  "grid": ["rows", "1", "1"],
-  "static_smem_bytes": 128,
-  "dynamic_smem_bytes": 0,
-  "max_smem_limit": 49152,
-  "cluster_ctas": 1,
-  "non_portable_cluster_optin": false,
-  "pdl": false,
-  "pdl_dependent": [],
-  "arg_map": ["x", "tmap_y", "n_rows"],
-  "tensor_maps": {
-    "tmap_y": { "buffer": "y", "box_dims": [32, 1], "swizzle": "none" }
-  }
-}"#,
-        )
-        .expect("parse tensor map");
-        let inputs = ConcreteInputs {
-            dims: BTreeMap::from([("rows".into(), 2)]),
-            scalars_u64: BTreeMap::from([("n_rows".into(), 2)]),
-            raw_buffers: BTreeMap::from([(
-                "x".into(),
-                (0..64).flat_map(|i| (i as f32).to_le_bytes()).collect(),
-            )]),
-            ..Default::default()
-        };
-        let expected = eval_op_spec_encoded(&spec, &inputs).expect("evaluate scale");
-        let mut cfg = SimConfig {
+        let cfg = SimConfig {
             grid: [2, 1, 1],
-            block: launch.block,
-            buffers: inputs.raw_buffers.clone(),
-            scalars: inputs.scalars_u64.clone(),
+            buffers: BTreeMap::from([
+                (
+                    "x".into(),
+                    (0..64).flat_map(|i| (i as f32).to_le_bytes()).collect(),
+                ),
+                ("y".into(), vec![0; 256]),
+            ]),
+            scalars: BTreeMap::from([("n_rows".into(), 2)]),
             ..Default::default()
         };
-        cfg.buffers.insert("y".into(), vec![0; 256]);
-        let result = simulate_grid_with_spec(&module, &spec, &launch, &inputs.dims, &cfg)
+        let mut maps = BTreeMap::from([(
+            "tmap_y".into(),
+            SimTensorMap {
+                buf_name: "y".into(),
+                elem_bytes: 4,
+                dims: vec![32, 2],
+                box_dims: vec![32, 1],
+                elem_strides: vec![],
+                swizzle: verikernel_spec_model::SwizzleKind::Linear,
+                oob_zero_fill: true,
+            },
+        )]);
+        let (result, trace) = simulate_grid_with_tensor_maps_traced(&module, "k", &cfg, &maps)
             .expect("simulate TMA store");
-        assert_eq!(result.buffers["y"], expected["y"]);
-
-        launch.arg_map.swap(0, 1);
-        let err = simulate_grid_with_spec(&module, &spec, &launch, &inputs.dims, &cfg)
-            .expect_err("a pointer cannot bind a by-value tensor map");
+        let expected: Vec<u8> = (0..64)
+            .flat_map(|i| (2.0 * i as f32).to_le_bytes())
+            .collect();
+        assert_eq!(result.buffers["y"], expected);
+        assert_eq!(
+            trace
+                .global_accesses
+                .iter()
+                .filter(|a| a.is_write && a.buf_name == "y")
+                .count(),
+            64
+        );
+        maps.get_mut("tmap_y").expect("output map").box_dims.pop();
+        let err = simulate_grid_with_tensor_maps(&module, "k", &cfg, &maps)
+            .expect_err("inconsistent tensor map rank");
         assert_eq!(err.kind, SimErrorKind::InvalidOperand);
         assert!(err.message.contains("tmap_y"));
     }

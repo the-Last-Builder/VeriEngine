@@ -2,7 +2,6 @@
 
 use super::dyadic::Dy;
 pub use crate::ptx::FloatRoundMode;
-use crate::spec::SpecDType;
 
 /// IEEE-754 and NVIDIA Blackwell (`sm_120a`) floating-point / block-scale formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,24 +150,6 @@ impl FloatFormat {
         )
     }
 
-    /// Maps an `OpSpec` storage dtype to its corresponding [`FloatFormat`], if floating/quantized.
-    #[must_use]
-    pub fn from_spec_dtype(dtype: SpecDType) -> Option<Self> {
-        match dtype {
-            SpecDType::F32 => Some(Self::F32),
-            SpecDType::Bf16 => Some(Self::Bf16),
-            SpecDType::F16 => Some(Self::F16),
-            SpecDType::E4m3 => Some(Self::E4m3),
-            SpecDType::E5m2 => Some(Self::E5m2),
-            SpecDType::E2m1x2 => Some(Self::E2m1),
-            SpecDType::Ue4m3 => Some(Self::Ue4m3),
-            SpecDType::Ue8m0 => Some(Self::Ue8m0),
-            SpecDType::U8 | SpecDType::U16 | SpecDType::U32 | SpecDType::I32 | SpecDType::U64 => {
-                None
-            }
-        }
-    }
-
     /// Returns `(rel_err, abs_err)` for rounding into `self` under `mode` and optional `.ftz`.
     pub fn round_error(self, mode: FloatRoundMode, ftz: bool) -> (Dy, Dy) {
         let (u, mut eta) = match mode {
@@ -213,10 +194,5 @@ mod tests {
             FloatFormat::F32.round_error_rz(),
             (Dy::pow2(-23), Dy::pow2(-149))
         );
-        assert_eq!(
-            FloatFormat::from_spec_dtype(SpecDType::F32),
-            Some(FloatFormat::F32)
-        );
-        assert_eq!(FloatFormat::from_spec_dtype(SpecDType::U32), None);
     }
 }
