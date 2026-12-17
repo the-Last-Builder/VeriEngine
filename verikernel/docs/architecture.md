@@ -8,7 +8,7 @@ VeriKernel separates human-reviewed declarative specifications from Verus-verifi
 |---|---|
 | `verikernel-spec-model` | Exact integer-polynomial rationals and dyadics, generic `OpSpec` data with independent `well_formed`, domain, definedness, effect and numeric semantics, and physical launch declarations (`CoreLaunch`, `CoreParamKind`, `DimExpr`, tensor-map and shared-memory declarations). |
 | `verikernel-hardware-numerics` | Sealed per-target capability and rounding profiles selected by `TargetArch`, conditional scalar PTX outcome relations on finite operands, and the conditional finite BF16 dot enclosure. |
-| `verikernel-ptx-semantics` | Canonical virtual-register IR, target/register legality and structured-to-flat lowering, single-thread operational semantics with target-bound scalar outcomes, trace-derived ideal values, finite F32 memory-effect observation, the narrow `kernel_satisfies_spec` proposition, PTX 8.7 byte encoding, the structural-correspondence predicate, and BF16 warp-fragment register semantics. |
+| `verikernel-ptx-semantics` | Canonical virtual-register IR, target/register legality and structured-to-flat lowering, single-thread operational semantics with target-bound scalar outcomes, trace-derived ideal values, finite F32 memory-effect observation, conditional grid replay and completion, the narrow `kernel_satisfies_spec` proposition, PTX 8.7 byte encoding, the structural-correspondence predicate, and BF16 warp-fragment register semantics. |
 | `verikernel-certified` | Verus-verified numerical, algebraic, partition/swizzle/span, operand-validation, hardware-profile and conditional attention-denominator components, plus `lower_ptx`, `encode_ptx`, `bind_ptx` and local indexed F32 access search. |
 | `verikernel-cli` | Thin, untrusted input parsing and I/O: Rust math + manifest freezing, launch binding, straight-line PTX parsing and `INSPECT ONLY · not verified` output. |
 
@@ -77,6 +77,14 @@ Private singleton F32 theorems prove `kernel_satisfies_spec` for every legal inp
 - [Indexed copy](../certified/src/effects_tests/copy/execution.rs): `lemma_indexed_copy_satisfies_spec` proves the same formula at index zero. For either immediate, the example binds the `encode_ptx` output once and finds the triples starting at lines 3 and 6 on that same binding for arbitrary candidates. The execution proof uses those sites to establish events at steps 5 and 8. With index one, a legal binding with initialized words at 4 and 8 reads at 8, writes outside both buffers at 12 and returns. This disproves satisfaction despite both local matches.
 - [Shift](../certified/src/effects_tests/fma.rs): `lemma_fma_satisfies_spec` proves `y[0] = x[0] + 2⁻²⁴` with absolute error at most `2⁻²⁴`. Seven instructions load both pointers and the input, set two constants, compute `fma.rn.f32` and store the result. Replacing the addend with zero still meets that budget on every input but violates the ideal formula. At input one both programs return after storing one. Tightening only the budget to `2⁻²⁵` rejects the original program there despite its correct ideal result.
 
+## Conditional grid results
+
+[grid_return](../ptx_semantics/src/satisfaction/grid.rs) requires conflict-free isolated returns with common parameter maps, local permissions and global store coverage. The ideal and physical comparisons use the same completed bytes. For a single thread the relation agrees with `kernel_return`. It neither validates a multi-thread launch nor extends `kernel_satisfies_spec`.
+
+For fixed or adaptive requests, [conditional visibility](../ptx_semantics/src/hazards/conditional.rs) concerns attempted loads, including faults. Given independent conflict-free isolated returns, replay preserves the actual requests consumed by each thread. [Eventual termination](../ptx_semantics/src/coherence.rs) requires service progress. [Returned projections](../ptx_semantics/src/coherence/observation.rs) preserve event multiplicity and the ideal folds before `ret`; a terminal thread view need not equal the synchronized image.
+
+The private [vector copy proof](../certified/src/effects_tests/copy/vector.rs) assumes an F32 binding and one element per launched thread. With a matching CTA stride and at most 2³² threads, each thread loads its own input at step 7, stores the same bits at step 10 and returns at step 11. Local permission alone cannot exclude collisions: with two CTAs of 33 threads and stride 32, threads 32 and 33 both store to element 32. The [binding construction](../ptx_semantics/src/satisfaction/binding.rs) and [pointwise math](../certified/src/effects_tests/copy/math.rs) are separate from this trace proof.
+
 ## Numerical assumptions and target profiles
 
 `hardware_numerics` contains declarative model assumptions selected only by `TargetArch` through `spec_hw_profile`:
@@ -91,7 +99,7 @@ Private singleton F32 theorems prove `kernel_satisfies_spec` for every legal inp
 
 ## Optional tools
 
-[tools/ptx-dsl](../../tools/ptx-dsl/README.md) is the zero-dependency `verikernel-dsl` authoring API. `finish_with_hints()` returns the PTX and static shared byte count of `finish()` plus optional untrusted JSON captured during address, guard and loop expansion. Any consumer must rematch provisional body rows against final PTX. No core crate consumes the JSON. Only the typed address candidates above are supported by local search.
+[tools/ptx-dsl](../../tools/ptx-dsl/README.md) is the zero-dependency `verikernel-dsl` authoring API. `finish_with_hints()` returns the PTX and static shared byte count of `finish()` plus optional untrusted JSON captured during index, address, guard and loop expansion. Any consumer must rematch provisional body rows against final PTX. No core crate consumes the JSON. Only the typed address candidates above are supported by local search.
 
 Shared-memory declarations derive element width from the PTX type (`b8`, `b16`, `b32`, `u32`, `f32`, `b64`) and check size, alignment and cumulative footprint before mutating the builder; `declare_shared`, `Mbarrier::declare` and `SwizzledTile::declare` return errors on invalid or overflowing layouts. Its output is untrusted, and launch metadata must not be trusted from builder counters. [PUBLIC_API.rs](../../tools/ptx-dsl/PUBLIC_API.rs) is generated from rustdoc JSON by [gen_dsl_api.py](../../tools/ptx-dsl/gen_dsl_api.py).
 
