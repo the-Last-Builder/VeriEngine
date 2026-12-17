@@ -7,6 +7,8 @@ use verikernel_spec_model::opspec::value::*;
 use verikernel_spec_model::opspec::Storage;
 use vstd::arithmetic::power2::*;
 
+pub mod rounding;
+
 verus! {
 
 /// A finite result admits **every** member, not a preferred witness. Exceptional means a
