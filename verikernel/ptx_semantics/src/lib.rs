@@ -37,6 +37,7 @@ pub mod footprint;
 pub mod fragments;
 pub mod geometry;
 pub mod global_effects;
+pub mod hazards;
 pub mod ideal;
 pub mod interference;
 pub mod ir;
