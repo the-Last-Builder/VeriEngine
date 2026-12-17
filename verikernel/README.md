@@ -1,33 +1,42 @@
 # VeriKernel
 
-VeriKernel is a proof-carrying code (PCC) compiler for NVIDIA Hopper and Blackwell. It checks a kernel against an operator specification and a launch binding, then emits canonical PTX. **Only the checked emitter's bytes go to `ptxas`.** A supplied PTX file inherits that guarantee only if its bytes match the emission exactly.
+VeriKernel is a Verus/Z3 specification and proof workspace for NVIDIA Hopper and Blackwell PTX. Its declarative crates define operator specifications, target numerical assumptions, PTX execution semantics and structural encoding. The current CLI only parses and prints frozen inputs: it does not verify a kernel, assign a verdict, assemble PTX, create attestations or authorize deployment.
 
-The nine crates separate what reviewers must read from what the checker must prove:
+## Crates and tools
 
-| Tier | Crates | Responsibility |
-|---|---|---|
-| 0 | [spec_model](spec_model/), [hardware_numerics](hardware_numerics/), [ptx_semantics](ptx_semantics/) | Human-audited contracts, GPU profiles, semantics and target theorems |
-| 0.5 | [spec_io](spec_io/) | Audited operator and launch JSON decoding, validation, directed rounding and lowering |
-| 1 | [certified](certified/) | Verus-verified witness checking and PTX emission |
-| 2 | [dsl](dsl/), [synth](synth/) | Dependency-free authoring; untrusted VKIR and proof decoding, PTX parsing and witness generation |
-| 2 | [sim](sim/) | CPU simulation, reference evaluation and tests only; no crate depends on it |
-| 3 | [cli](cli/) | Verification, assembly, optional in-toto attestation and veriengine integration |
+| Location | Responsibility |
+|---|---|
+| [spec_model](spec_model/) | Human-audited declarative `OpSpec` data and semantics, exact rational/dyadic numbers, and physical launch declarations (`CoreLaunch`). No executable code. |
+| [hardware_numerics](hardware_numerics/) | Human-audited declarative per-target capability and rounding profiles, finite scalar PTX outcome relations and the conditional finite BF16 dot enclosure. No executable code. |
+| [ptx_semantics](ptx_semantics/) | Human-audited declarative canonical PTX IR, register/architecture legality, single-thread operational semantics, finite F32 memory-effect observation, `kernel_satisfies_spec`, PTX 8.7 byte encoding, structural-correspondence predicate and BF16 warp-fragment semantics. No executable code. |
+| [certified](certified/) | Verus-verified numerical, algebraic, layout and validation components, plus `lower_ptx` and `encode_ptx` for structural lowering and canonical PTX 8.7 encoding. Neither entrypoint has caller preconditions or issues an authorization. |
+| [cli](cli/) | Thin, untrusted input parsing and I/O. `verikernel inspect --ptx --math --spec --launch` freezes Rust math and a manifest into an `OpSpec`, binds a launch, parses a straight-line PTX subset and prints `INSPECT ONLY · not verified`. There is no `ptxas`, cubin, attestation or candidate path. |
 
-The CLI uses `spec_io` and `synth` directly, never `sim`. All certificate checking runs inside Verus-verified `verikernel-certified` on the CPU without an online solver (Verus uses Z3 ahead of time to verify the checker itself). VeriKernel supports two explicitly labeled verification modes:
+Optional tools live under `tools/` and have no core dependents:
 
-- **`certified_ir`**: canonical VKIR and flagship PTX (`elementwise`, BF16 GEMM, causal GQA FlashAttention) checked for Theorem 1 (contract + numerics) and Theorem 2 (byte-exact canonical PTX emission).
-- **`certified_general`**: general production PTX kernels checked by Verus-verified certificate checkers for N-D memory/sync/loop safety (`general/`), CFG/loop extended-real numerics (`general_num`), and algebraic/specialized functional equivalence (`algebra/`, `func_dag`, including TopK networks, paged attention, chunked WY recurrence, and grouped MMA tiles).
+- [tools/ptx-dsl](../tools/ptx-dsl/): zero-dependency `verikernel-dsl` PTX-only authoring API. Its output is untrusted and requires independent checking. `PUBLIC_API.rs` is generated from rustdoc JSON.
+- [tools/ptx-sim](../tools/ptx-sim/): pure-CPU PTX simulator, numerical codecs, historical calibration and CPU experiments. It has no VeriEngine runtime and no verifier dependency; simulation and calibration results are evidence about examples, not proofs or authorization.
+
+## What is formalized
+
+Two independent formal statements exist, and neither is connected to a verdict or artifact-issuing CLI:
+
+- **Structural encoding.** `verikernel_certified::lower_ptx` and `encode_ptx` succeed exactly when a `KernelProgram` is structurally emittable and produce canonical PTX 8.7 bytes satisfying `spec_ptx_refines_program`: exact structured-to-flat control-flow lowering, unique resolved labels, a final `ret`, and exact byte equality with the encoder specification. This is a statement about encoding, not operator correctness, execution safety or permission to assemble.
+- **Narrow kernel satisfaction.** `verikernel_ptx_semantics::satisfaction::kernel_satisfies_spec` is an independent declarative proposition for a deterministic single-thread, one-CTA, pointer-only F32 subset. It requires `spec_valid`, explicit launch and program legality, a physical realization for every legal input, and a finite normal return satisfying all `OpSpec` obligations for every concrete binding and initial memory image. It excludes shared memory, synchronization, TMA, symbolic dimensions, scalars and floating arithmetic.
+
+Numerical profiles are explicit model assumptions, not proofs about `ptxas` or silicon. See the architecture and TCB documents for exact scope and residual trust.
 
 ## Start here
 
 From the repository root:
 
 ```bash
+just audit verikernel        # Rule tests, core/tool DAG audit, source rules and generated DSL API check
 just check verikernel        # Full formal and CPU gate, no GPU required
-just audit verikernel        # Dependency, source and public API checks only
 ```
 
-- [Architecture](docs/architecture.md): how `--ir` and `--ptx` reach the same checker and what its two theorems mean.
-- [TCB and audit](docs/tcb-and-audit.md): source inventory, serialization boundary and residual assumptions.
-- [Development](docs/development.md): CLI examples, proof iteration, formatting and flagship benchmarks.
-- [Authoring API](dsl/PUBLIC_API.rs) and [kernel workflow](.agents/skills/verikernel/SKILL.md).
+- [Architecture](docs/architecture.md): crate graph, structural encoding, satisfaction subset and tools.
+- [OpSpec semantics](docs/opspec-semantics.md): canonical specification, directed rounding, frontend and counterexamples.
+- [TCB and audit](docs/tcb-and-audit.md): human-audited sources, mechanical checks and residual assumptions.
+- [Development](docs/development.md): `inspect` example, formatting, focus diagnostics and CPU experiments.
+- [Authoring API](../tools/ptx-dsl/PUBLIC_API.rs) and [kernel workflow](.agents/skills/verikernel/SKILL.md).

@@ -1,43 +1,65 @@
-# Proof-carrying PTX architecture
+# VeriKernel architecture
 
-VeriKernel separates **finding a witness** from **checking it**. The author, parser and synthesizer can propose any program and evidence. They cannot issue a `CheckedProgram`. Verus and Z3 verify the checker ahead of time; accepting an individual kernel does not require a solver.
+VeriKernel separates human-reviewed declarative specifications from Verus-verified algorithms and untrusted input tools. There is no acceptance checker, verdict issuer or assembly path in the current tree: `verikernel-certified` exposes verified components and a structural PTX encoder, and `verikernel-cli` only inspects frozen inputs.
 
-## Nine-crate dependency graph
+## Core crate graph
 
-| Tier | Crate | Responsibility |
-|---|---|---|
-| 0 | `verikernel-spec-model` | Declarative exact rational and dyadic arithmetic, generic `OpSpec` semantics, operator definitions, dimension ranges, buffer declarations and launch contracts. |
-| 0 | `verikernel-hardware-numerics` | Declarative sealed architecture dispatch, target-specific instruction capabilities, resource ceilings and error bounds. |
-| 0 | `verikernel-ptx-semantics` | Structured `KernelProgram`, machine predicates, concrete single-thread operational semantics, finite F32 effects observation, flat control flow, PTX 8.7 byte encoding and theorem statements. |
-| 0.5 | `verikernel-spec-io` | Audited JSON schemas, validation, directed numeric conversion and lowering of operator and launch contracts. No proof or simulation logic. |
-| 1 | `verikernel-certified` | Sole Verus-verified proof engine: flagship witness checking + canonical PTX emission, general N-D safety VC/certificate checking (`general/`), CFG/loop numerics (`general_num`), and algebraic/specialized functional equivalence (`algebra/`, `func_dag`). |
-| 2 | `verikernel-dsl` | Dependency-free Rust builder that exports VKIR or PTX. Neither output is trusted. |
-| 2 | `verikernel-synth` | Decodes VKIR and proof JSON, parses and lifts PTX, synthesizes witnesses and compares original and emitted bytes. |
-| 2 | `verikernel-sim` | CPU reference evaluator, simulator and tests. Samples help diagnose a discrepancy; they do not certify a kernel. |
-| 3 | `verikernel-cli` | Orchestrates `verify` and `compile`, invokes `ptxas`, and handles artifact output and veriengine integration. |
+| Crate | Responsibility |
+|---|---|
+| `verikernel-spec-model` | Exact integer-polynomial rationals and dyadics, generic `OpSpec` data with independent `well_formed`, domain, definedness, effect and numeric semantics, and physical launch declarations (`CoreLaunch`, `CoreParamKind`, `DimExpr`, tensor-map and shared-memory declarations). |
+| `verikernel-hardware-numerics` | Sealed per-target capability and rounding profiles selected by `TargetArch`, conditional scalar PTX outcome relations on finite operands, and the conditional finite BF16 dot enclosure. |
+| `verikernel-ptx-semantics` | Canonical virtual-register IR, target/register legality and structured-to-flat lowering, deterministic single-thread operational semantics, finite F32 memory-effect observation, the narrow `kernel_satisfies_spec` proposition, PTX 8.7 byte encoding, the structural-correspondence predicate, and BF16 warp-fragment register semantics. |
+| `verikernel-certified` | Verus-verified numerical, algebraic, partition/swizzle/span, operand-validation, hardware-profile and conditional attention-denominator components, plus `lower_ptx` and `encode_ptx`. |
+| `verikernel-cli` | Thin, untrusted input parsing and I/O: Rust math + manifest freezing, launch binding, straight-line PTX parsing and `INSPECT ONLY · not verified` output. |
 
-Only Tiers 0 and 1 are Verus-verified. Each Tier 0 crate depends on `vstd` and all earlier Tier 0 crates; `certified` depends on `vstd` and Tier 0, **not** on `spec_io`. The only dependencies of `spec_io` are `spec_model`, `serde` and `serde_json` with `float_roundtrip`. Tier 0 contains only data, pure specification and proof definitions; executable helpers and their refinement proofs against those target-specific models live in `certified`.
+The three specification crates (`spec_model`, `hardware_numerics`, `ptx_semantics`) are strictly declarative: data types, pure `spec fn`s and `proof fn`s only, with no executable `fn` even under `cfg`. `certified` contains the verified executable algorithms and structural encoder. `cli` owns file reading, `serde_json`/`syn` input parsing and stdout/stderr output.
 
-The [audit](tcb-and-audit.md) enforces the following direct dependencies within VeriKernel:
+Direct dependencies are:
 
-- `dsl` has no dependencies, including in tests.
-- `synth` uses `spec_model`, `ptx_semantics`, `spec_io` and `certified`.
-- `cli` uses the same four crates plus `synth` and `syn` (the pinned `full,parsing` parser for the untrusted Rust math frontend). Its integration tests also use `dsl`.
-- `sim` uses Tier 0, `spec_io` and `synth`; its tests also use `certified` and `dsl`. It re-exports `synth::ptx` and the contract types through `sim::spec`. **Nothing depends on `sim`**, so neither compiler path builds the simulator.
+- `spec_model` uses `vstd` only.
+- `hardware_numerics` uses `vstd` and `spec_model`.
+- `ptx_semantics` uses `vstd`, `spec_model` and `hardware_numerics`.
+- `certified` uses `vstd` and the three declarative crates.
+- `cli` uses `spec_model`, `ptx_semantics`, `clap`, `serde`, `serde_json` (with `float_roundtrip` and `raw_value`) and `syn` (default features disabled, `full,parsing`). It does not depend on `certified`, on either optional tool, or on VeriEngine.
+- `tools/ptx-dsl` has no dependencies, including in tests.
+- `tools/ptx-sim` depends normally only on `spec_model`; its dev-dependencies are `verikernel-dsl`, `serde`, `serde_json` (with `float_roundtrip`) and `sha2`. It has no runtime or verifier dependency, and no core crate depends on it.
 
-## What acceptance means
+## Structural lowering and canonical encoding
 
-`--ir` supplies structured VKIR; `--ptx` supplies text to lift into a candidate program. `synth::wire` passes entry declarations to `spec_io` for binding and lowers the instruction tree separately. Both canonical paths submit the decoded specification, launch binding, program and untrusted witness to [the flagship checker](../certified/src/checker.rs). It derives `hw_profile(launch.target_arch)` in [profile.rs](../certified/src/profile.rs) solely from `TargetArch`, with a verified refinement proof against the declarative [Hopper](../hardware_numerics/src/hopper_sm90.rs) and [Blackwell](../hardware_numerics/src/blackwell_sm120.rs) target-specific models. Neither the witness nor the author can replace those error bounds with more favorable ones.
+[certified/src/emit.rs](../certified/src/emit.rs) exports two executable functions with no caller preconditions:
 
-The postconditions of `check_and_emit_certified_ptx` (`verification_mode = "certified_ir"`) refer to the **same** decoded inputs and program. Read the [formal predicates](../ptx_semantics/src/theorems.rs) for the precise scope:
+- `lower_ptx(&CoreLaunch, &KernelProgram) -> Result<VerifiedPtxModule, EmitError>`
+- `encode_ptx(&CoreLaunch, &KernelProgram) -> Result<Vec<u8>, EmitError>`
 
-- **Theorem 1 — certified program contract.** Register references, instruction eligibility and launch resources satisfy the target model. Grid and output extents are positive for valid dimensions. An error envelope meets the output tolerance and any requested finiteness condition; causal attention requires a positive denominator bound. The checker also validates family-specific evidence for synchronization, output partitioning and arithmetic.
-- **Theorem 2 — canonical PTX emission.** The emitted bytes equal the complete encoding of a flat module refining the structured program. Labels are unique, branches resolve and the final instruction is `ret`. This is a statement about the emitted PTX, not about machine code produced later.
+They succeed exactly when `spec_program_emittable` holds: valid PTX symbols and launch declarations, label space below `u32::MAX`, and structured control flow within `MAX_STMT_DEPTH` (64 nested branches or loops). `lower_ptx` proves `spec_ast_refines_program` (exact structured-to-flat lowering, metadata and label accounting), unique labels, resolved branch targets, and a non-empty line sequence ending in `ret`. `encode_ptx` returns the exact PTX 8.7 bytes of `spec_encode_ptx_module` and proves the `spec_ptx_refines_program` correspondence. Rejection is structural and does not assert anything about execution safety or operator correctness. Successful encoding is not authorization to assemble or deploy.
 
-For external PTX outside the canonical flagship subset (no explicit `--proof` and no `tensor_maps`), the CLI falls back to **`certified_general`** (`ptx_attribution = "lifted_input_ptx"`): `verikernel-synth` lifts the PTX and synthesizes untrusted certificates, which are then independently checked inside Verus-verified `verikernel-certified` across all three domains — general N-D safety (`check_general_program_with_context_and_certs`), CFG/loop numerics (`check_cfg_numerics_cert`), and algebraic/specialized functional equivalence (`check_batch_func_cert`, covering pointwise/gather/scatter/reduce/contract/MMA, TopK sorting networks, paged attention, and chunked WY recurrence). Unlike `certified_ir`, `certified_general` does not pass through the canonical PTX emitter and is conditional on PTX lifting fidelity plus any declared `value_ranges` / `elem_invariants` echoed in the attestation's `verified_contract`.
+`CoreLaunch` is the sole entry-name and target authority for both lowering and encoding; `KernelProgram` carries register counts and the structured body only.
 
-For external PTX in `certified_ir` mode, a byte mismatch, even in comments or whitespace, prevents attributing the guarantee to the original file. Compile the checked emission, never a separately edited copy.
+## Single-thread satisfaction subset
 
-## Artifacts and provenance
+[ptx_semantics/src/satisfaction.rs](../ptx_semantics/src/satisfaction.rs) defines `kernel_satisfies_spec(s, p, l)` independently of the CLI and of `encode_ptx`. It requires:
 
-`compile` passes only the emitted PTX to `ptxas`. Request `--out-attestation PATH` to record an **in-toto Statement** with the compiled artifact as its subject. The statement is opt-in provenance, not a witness, a signature or a proof about the CUDA toolchain. Compilation does not require a separate attestation file.
+- `spec_valid(s)`: `well_formed`, a nonempty legal input domain, and defined output formulas on every legal input.
+- `f32_launch_valid(s, l)`: a supported target profile, a valid ASCII symbol not using the reserved `L_` namespace or `_`, block and grid `[1,1,1]`, zero static/dynamic shared memory, no shared regions or tensor maps, no symbolic dimensions or scalars, and ordered pointer parameters matching the F32 buffers in declaration order, under the 32,764-byte argument ceiling.
+- `kernel_program_valid(p, l)`: register/instruction legality for the target, conservative virtual-register word budget, valid loop register annotations, unique scoped labels, and every line in the lowered body (including untaken paths) within `spec_supported_inst`.
+- Physical realizability: every legal `InputState` has some `ThreadContext` and memory image satisfying `kernel_binding` with 4-byte-aligned, positive-rank contiguous F32 buffers in disjoint byte ranges and readable cells initialized to their input bits. This is an existence obligation, not a restriction on legal inputs.
+- Universal execution: for every `kernel_binding`, the deterministic trace reaches a finite normal return and that run satisfies `f32_accesses_allowed`, `f32_store_coverage` (exactly one physical store per unprotected required output coordinate and none elsewhere), accumulator precision and every output's numeric policy from `OpSpec`.
+
+The operational subset has one thread in one CTA, no interleavings, collectives, synchronization, shared memory, TMA or symbolic dimensions. It admits pointer-only rank-one F32 buffers and has no floating arithmetic or narrowing: F32 is fixed for bit transport, not selected by a caller. `lemma_kernel_progress` rules out faults and divergence at the finite bound, `lemma_kernel_outcome` fixes the unique endpoint, and non-vacuity lemmas construct legal inputs and executions. Exclusion from the modeled subset is a scope boundary, not a hardware counterexample. No issuer or CLI route consumes `kernel_satisfies_spec`, and no copy checker or complete operator proof is claimed.
+
+## Numerical assumptions and target profiles
+
+`hardware_numerics` contains declarative model assumptions selected only by `TargetArch` through `spec_hw_profile`:
+
+- [scalar.rs](../hardware_numerics/src/scalar.rs) defines PTX scalar outcomes on finite operands. Rounding relations require an explicit `.rn`; they do not model contraction or reassociation of unqualified add/sub/mul. Nonfinite or unsupported inputs and overflow yield explicit `Unsupported`/`Exceptional` outcomes, not silently rounded values.
+- [tensor.rs](../hardware_numerics/src/tensor.rs) defines the finite BF16 dot enclosure conditional on the selected profile. PTX 8.7 does not specify accumulation order, rounding or subnormal handling for this operation, so the physical assumption is that in the guarded range the device produces a finite F32 within the profile bound. Calibration must check cancellation, subnormal anchors, signed zeros, large C and the overflow boundary per target; this is not a proof about silicon.
+- [fragments.rs](../ptx_semantics/src/fragments.rs) relates one converged warp's `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` banks to simultaneous F32 register writes, with explicit coverage and term lemmas. It does not schedule lanes or model WGMMA.
+- [attention.rs](../certified/src/attention.rs) provides conditional reduction, masking and denominator lemmas, not a PTX execution or error-bound proof.
+
+[certified/src/profile.rs](../certified/src/profile.rs) constructs the executable profile and proves it equals `spec_hw_profile` for the target. The verified components in `certified` support numerical envelopes, affine/Farkas bounds, partition/swizzle/span facts, operand checks and related algebra, but there is no end-to-end theorem from a CLI input to kernel satisfaction or assembly authorization.
+
+## Optional tools
+
+`tools/ptx-dsl` is the zero-dependency `verikernel-dsl` authoring API. It emits PTX only. Shared-memory declarations derive element width from the PTX type (`b8`, `b16`, `b32`, `u32`, `f32`, `b64`) and check size, alignment and cumulative footprint before mutating the builder; `declare_shared`, `Mbarrier::declare` and `SwizzledTile::declare` return errors on invalid or overflowing layouts. Its output is untrusted, and launch metadata must not be trusted from builder counters. [PUBLIC_API.rs](../../tools/ptx-dsl/PUBLIC_API.rs) is generated from rustdoc JSON by [gen_dsl_api.py](../../tools/ptx-dsl/gen_dsl_api.py).
+
+`tools/ptx-sim` is a CPU PTX simulator and numerical codec/experiment package. It simulates concrete PTX and tensor-map launches, includes scoped-call and multi-rank view models over reusable buffers, and checks historical calibration data. Its parser rejects lossy directives, decimal floating literals and unsupported headers/qualifiers rather than silently dropping instructions. CPU experiments in `tools/ptx-sim/tests/` assemble generated Hopper and Blackwell GEMM and causal GQA kernels with `ptxas` and compare simulated outputs against independent `f64` references and mutation controls. Simulator, calibration and experiment results diagnose examples; they cannot establish a proof, issue a verdict or authorize a kernel.

@@ -1,57 +1,129 @@
-# Development and hardware checks
+# Development and CPU checks
 
-## Verification loop
+Run commands from the repository root; the root recipes and `./script/verify` use the pinned containers rather than host Rust or SMT toolchains.
 
-Run these commands from the repository root. The root recipes use the pinned `script/verify` container; do not substitute a host Rust or SMT toolchain.
+## Gates and diagnostics
 
 ```bash
-just check verikernel
 just audit verikernel
+just check verikernel
+```
+
+`just audit verikernel` runs the ast-grep rule self-tests and [the TCB audit script](../scripts/audit-tcb.sh). The audit checks the five core crates and the two optional tools, the dependency graph, source rules and the generated `tools/ptx-dsl/PUBLIC_API.rs` header. `just check verikernel` runs full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the four verified crates (`spec_model`, `hardware_numerics`, `ptx_semantics`, `certified`), the audit, formatting checks, Clippy and CPU tests for the core crates and tools. No GPU is required; the CPU tests use `ptxas` from the verification container for generated-PTX syntax and spill checks.
+
+`focus` is a diagnostic shortcut only. Verus does not combine module focus with `--no-cheating`, so a focused result cannot replace the full verification:
+
+```bash
 ./script/verify exec bash -lc 'cd verikernel && just focus verikernel-spec-model number'
-./script/verify exec bash -lc 'cd verikernel && just verify'
 ```
 
-`focus` checks one module for quick feedback. Verus does not allow `--no-cheating` with module selection, so a focused result cannot replace `verify`. The latter verifies all four Verus crates with Z3 only. The full `check` recipe adds the [audit](tcb-and-audit.md), formatting, harness builds, strict Clippy and CPU tests for all nine crates.
+## Formatting and generated API
 
-Use `./script/verify exec bash -lc 'cd verikernel && just fmt'` to format, or `just fmt-check` in the same container directory to check. The recipes use `verusfmt` for `spec_model`, `hardware_numerics`, `ptx_semantics` and `certified`, and package-scoped `cargo fmt` for `spec_io`, `synth`, `dsl`, `sim` and `cli`. Never run workspace-wide `cargo fmt` on Verus sources.
-
-For operator and launch JSON changes, run `cargo test --offline -p verikernel-spec-io` inside the verification container. This exercises the audited boundary without linking the PTX parser, checker or simulator. Keep parsing and lifting tests in `synth` and simulator comparisons in `sim`. The simulator has no dependents: run its tests explicitly, since testing `cli` or `synth` alone cannot exercise it.
-
-```bash
-./script/verify exec bash -lc 'cargo test --offline -p verikernel-sim --test certified_gemm --test certified_attention'
-```
-
-## Verify and compile
-
-Prepare an independent `spec.json` and the matching `launch.json`. Select **one** input per command: `--ir` for VKIR from the [builder](../dsl/PUBLIC_API.rs), or `--ptx` for a supported external PTX file. For example, with inputs in your repository's `kernels/` directory:
+The four verified crates use `verusfmt`; do not run workspace-wide `cargo fmt` over them. The ordinary Rust crates (`cli`, `tools/ptx-dsl`, `tools/ptx-sim`) use package-scoped `cargo fmt`.
 
 ```bash
 ./script/verify exec bash -lc '
-  cargo run --offline --locked -p verikernel-cli -- verify \
-    --ir kernels/kernel.vkir.json --spec kernels/spec.json --launch kernels/launch.json
+  cd verikernel &&
+  find spec_model/src hardware_numerics/src ptx_semantics/src certified/src \
+    -name "*.rs" -exec verusfmt --check {} + &&
+  cargo fmt -p verikernel-cli -p verikernel-dsl -p verikernel-sim -- --check
 '
+```
+
+[PUBLIC_API.rs](../../tools/ptx-dsl/PUBLIC_API.rs) is generated from rustdoc JSON. Regenerate with `just audit sync-api` and verify byte-for-byte with `just audit api`; the DSL generator is [tools/ptx-dsl/gen_dsl_api.py](../../tools/ptx-dsl/gen_dsl_api.py). Do not edit the generated header by hand.
+
+## Inspect command
+
+The public binary is `verikernel` in package `verikernel-cli`. Its only subcommand is `inspect`, which reads four inputs and prints frozen structures without proving or validating kernel behavior:
+
+```bash
 ./script/verify exec bash -lc '
-  cargo run --offline --locked -p verikernel-cli -- compile \
-    --ptx kernels/kernel.ptx --spec kernels/spec.json --launch kernels/launch.json \
-    --out-cubin kernels/kernel.cubin --out-attestation kernels/statement.json
+  cargo run --offline --locked -p verikernel-cli -- inspect \
+    --ptx kernels/copy.ptx \
+    --math kernels/copy.rs \
+    --spec kernels/copy.spec.json \
+    --launch kernels/copy.launch.json
 '
 ```
 
-Both commands check the witness. `compile` can also take `--ir kernels/kernel.vkir.json` instead of `--ptx`. It assembles the checked emission, not the input file. Inspect byte attribution before making claims about the original PTX. Omit `--out-attestation` when no in-toto provenance is needed. If checking fails or is inconclusive, fix the program, binding or witness rather than widening the contract.
+The exact accepted example uses these four files.
 
-## Flagship benchmarks
+`kernels/copy.rs` (parsed by the untrusted `syn` frontend, never executed):
 
-The [SOTA harness](../scripts/sota_flagship_bench.py) builds BF16 tiled GEMM and causal GQA FlashAttention for each architecture. Check assembly, registers, shared memory, spills and runner compilation without a GPU:
-
-```bash
-./script/verify exec bash -lc 'cd verikernel && just check-hw-harness'
+```rust
+fn copy(x: &[f64]) -> f64 { x[0] }
 ```
 
-For a live measurement, first reserve the matching GPU through the lab scheduler. Use an environment with PyTorch, CUDA and cuBLASLt. Set `GPU_ID` to the allocated index and choose `sm_90a` for Hopper WGMMA or `sm_120a` for Blackwell MMA:
+`kernels/copy.spec.json` (operator manifest; `x` and `y` are rank-one F32 buffers of extent one):
 
-```bash
-./script/verify gpu "$GPU_ID" python3 verikernel/scripts/sota_flagship_bench.py \
-  --arch sm_120a --out target/flagship-sm120a.json
+```json
+{
+  "dims": [],
+  "scalars": [],
+  "buffers": [
+    {"name": "x", "dtype": "f32", "shape": [{"kind": "const", "value": 1}], "access": "in"},
+    {"name": "y", "dtype": "f32", "shape": [{"kind": "const", "value": 1}], "access": "out"}
+  ],
+  "constraints": [],
+  "outputs": [{"target": "y", "function": "copy"}],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true,
+    "default_tolerance": {"kind": "bounded", "abs_tol": 0.0, "rel_tol": 0.0, "scale": "exact"}
+  }
+}
 ```
 
-The harness compares GEMM with autotuned cuBLASLt and attention with PyTorch SDPA, also timing FlashInfer if available. Review numerical parity and the baseline-to-kernel median time ratio (target at least `0.95`). These are measurements on the selected device, not substitutes for certification.
+`kernels/copy.launch.json` (launch binding for the single-thread inspection subset):
+
+```json
+{
+  "entry": "copy",
+  "target_sm": "sm_90a",
+  "block": [1, 1, 1],
+  "grid": [1, 1, 1],
+  "params": [
+    {"name": "src", "buffer": "x"},
+    {"name": "dst", "buffer": "y"}
+  ]
+}
+```
+
+`kernels/copy.ptx` (canonical straight-line PTX 8.7 subset; `sm_120a` is also accepted when the launch and `.target` agree):
+
+```ptx
+.version 8.7
+.target sm_90a
+.address_size 64
+.visible .entry copy(.param .u64 src, .param .u64 dst)
+{
+    .reg .b64 %rd<2>;
+    .reg .f32 %f<1>;
+    ld.param.u64 %rd0, [src];
+    ld.param.u64 %rd1, [dst];
+    ld.global.f32 %f0, [%rd0];
+    st.global.f32 [%rd1], %f0;
+    ret;
+}
+```
+
+`inspect` freezes the math source and manifest into an immutable `OpSpec`, binds `src` to buffer 0 and `dst` to buffer 1 in launch parameter order, and parses the PTX body into a `KernelProgram`; the read-only parser is implemented in [cli/src/inspect.rs](../cli/src/inspect.rs) and [cli/src/ptx.rs](../cli/src/ptx.rs). It accepts only two rank-one F32 buffers with no declared dimensions or scalars, block and grid `[1,1,1]`, target `sm_90a` or `sm_120a`, and the exact PTX 8.7 header/entry/parameter signature above. Optional register declarations may appear in bank order (`%p`, `%h`, `%r`, `%rd`, `%f`) with nonzero decimal counts; the only instructions are `ld.param.u64`, `ld.global.f32` and `st.global.f32`, followed by one final `ret;`. Unknown fields, duplicate JSON fields, mismatched header parameters, extra instructions, directives or comments are input errors; nothing is dropped or repaired.
+
+On success, stdout starts with `INSPECT ONLY · not verified` and then prints the bound entry/target/block/grid, parameters, parsed program and frozen `OpSpec` projection. The command is read-only, writes no files and exits 0. Input errors go to stderr and exit 2. The command emits no verification verdict.
+
+This is inspection only. It proves no specification obligation, issues no verdict or authorization, invokes no assembler, produces no cubin or attestation and emits no VeriEngine candidate. The frozen `verikernel.opspec.frozen.v1` JSON and parsed program are for author review; neither is a proof wire format.
+
+## Tools and CPU experiments
+
+`tools/ptx-dsl` and `tools/ptx-sim` are outside the five core crates and nothing in the core depends on them. Run their checks explicitly in addition to the core package checks:
+
+```bash
+./script/verify exec bash -lc '
+  cargo test --offline --locked -p verikernel-dsl &&
+  cargo test --offline --locked -p verikernel-sim --lib &&
+  cargo test --offline --locked -p verikernel-sim --test gemm --test attention
+'
+```
+
+The `tools/ptx-sim` library tests cover PTX syntax rejection of lossy directives, decimal floats, qualifiers and malformed punctuation, integer radices, scoped calls, tensor-map traces, multi-rank views over reusable buffers and numerical codecs. The `gemm` and `attention` integration tests generate Hopper `sm_90a` and Blackwell `sm_120a` kernels with `tools/ptx-dsl`; they include assembly checks with `ptxas` (asserting zero stack frame, spill loads and spill stores) and simulations of concrete launches against independent `f64` magnitude budgets. Negative controls distinguish repeated and skipped K tiles, reversed subtiles, swapped fragments and accumulators, alternate issue orders, missing diagonal masks, skipped K/V tiles and omitted QK slices; for example, omitting the causal diagonal mask changes the first attention output from `0.5` to `0.0078125`, beyond the `0.05` budget. These are CPU experiments, not a proof or an authorization path. Historical calibration data in [tools/ptx-sim/calibration/](../../tools/ptx-sim/calibration/sm120_error_bounds_calibration.json) and the manual [cuBLASLt calibration runner](../../tools/ptx-sim/sota_driver_cublaslt_runner.cu) are calibration evidence (the runner requires a GPU and is not part of the CPU gate); they do not establish hardware correctness.

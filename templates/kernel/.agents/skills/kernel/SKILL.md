@@ -1,6 +1,6 @@
 ---
 name: kernel
-description: Kernel authoring, VeriKernel certification, ABI checks and sandbox screening for VeriEngine model packages.
+description: Kernel authoring, VeriKernel input inspection, ABI checks and sandbox screening for VeriEngine model packages.
 ---
 
 # Kernel Engineering Skill (`templates/kernel/`)
@@ -20,13 +20,13 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
    - Scalar expressions pass as `U32`, `I32`, `U64`, or `F32` via `KernelArg::Dim { expr, dtype }` or `KernelArg::Const(ScalarConst)`.
    - Struct arguments (`KernelArg::Pack(PackStruct)`) MUST use explicit C layout matching `PackStruct` alignment and padding.
    - TMA descriptors (`KernelArg::TensorMap(TensorMapDecl)`) are created and cached once per shape by the runtime.
-3. **Architecture specificity**: Tag every `.cubin` module with its exact `target_sm` (`sm_90a` for Hopper WGMMA, `sm_120a` for Blackwell MMA in the VeriKernel flagship corpus). Never deploy `sm_100a`-only instructions (`tcgen05` / 2-CTA clusters) onto `sm_120` or `sm_90a`.
+3. **Architecture specificity**: Tag every `.cubin` module with its exact `target_sm` (`sm_90a` for Hopper WGMMA, `sm_120a` for Blackwell MMA). Never deploy `sm_100a`-only instructions (`tcgen05` / 2-CTA clusters) onto `sm_120` or `sm_90a`.
 4. **No dynamic GPU allocations**: Never call `malloc` / `cuMemAlloc` / device-side heap allocation inside kernels. Request temporary memory via `OpPatch.locals` (`LocalTempDecl`) so the runtime allocates it inside the static workspace arena.
 
 ## 3. Authoring & Verification Workflow
 
 1. **Inspect contract & hotspot**: Read `op_contract.json` and CUPTI `ProfileSummary` from `veriengine bench` to verify target shapes, dominant bottleneck (bandwidth vs compute vs launch bubble), and required numerical tolerances.
-2. **Compile to `.cubin`**: For proof-carrying PTX follow the VeriKernel workflow below. For a standalone CUDA C++ build, use `python3 build.py --arch sm_120 --src src/residual_add.cu --out-dir blobs`. A standalone build is not a VeriKernel certification. Package the exact cubin at `blobs/<sha256>` with its matching `candidate.json` (`OpCandidate`).
+2. **Compile to `.cubin`**: For VeriKernel inputs, follow the inspection workflow below; inspection does not certify a kernel. For a standalone CUDA C++ build, use `python3 build.py --arch sm_120 --src src/residual_add.cu --out-dir blobs`. A standalone build is not a VeriKernel proof or authorization. Package the exact cubin at `blobs/<sha256>` with its matching `candidate.json` (`OpCandidate`).
 3. **Static & Local Gate** (budget: <= 2 min): Run `python3 checks/local_unit.py` and `veriengine verify --candidate candidate.json`.
 4. **Subprocess Sandbox Screen** (budget: <= 30 s): Run `veriengine sandbox --candidate candidate.json --timeout-secs 30`. The disposable worker validates ELF/ABI/SASS and tests boundary shapes (`1`, mid, `max`) for crashes, illegal memory accesses, hangs, and `NaN`/`Inf` without loading model weights.
 5. **In-Situ Benchmark & Numerical Gate** (budget: <= 5 min):
@@ -34,23 +34,20 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
    - `veriengine logits check --profile profiles/optimized.toml --candidate candidate.json` (frozen `.logits` KL / flip-regret gate).
    - On numerical failure, localize immediately via `veriengine diff --profile-a profiles/reference.toml --candidate candidate.json`.
 
-### Proof-carrying PTX with VeriKernel
+### VeriKernel inputs and inspection
 
-Read the [architecture](../../../../../verikernel/docs/architecture.md) and [authoring API](../../../../../verikernel/dsl/PUBLIC_API.rs). Keep `spec.json` independent of the implementation and bind the exact entry, ABI, target, grid, block, shared memory and tensor maps in `launch.json`.
+Read the [architecture](../../../../../verikernel/docs/architecture.md), [authoring API](../../../../../tools/ptx-dsl/PUBLIC_API.rs), and [development guide](../../../../../verikernel/docs/development.md). Keep the Rust math source and manifest independent of the implementation, and bind the exact entry, ABI, target, block, grid and pointer order in the launch JSON.
 
-Use one source per invocation: `--ir` for VKIR or `--ptx` for liftable PTX. Both `verify` and `compile` accept either form. From the shared repository root, with the kernel inputs mounted in the container:
+The current public VeriKernel command only inspects inputs. From the shared repository root, with the kernel inputs mounted in the container:
 
 ```bash
-./script/verify exec cargo run --offline --locked -p verikernel-cli -- verify \
-  --ptx kernel.ptx --spec spec.json --launch launch.json
-./script/verify exec cargo run --offline --locked -p verikernel-cli -- compile \
-  --ir kernel.vkir.json --spec spec.json --launch launch.json \
-  --out-cubin kernel.cubin --out-attestation statement.json
+./script/verify exec cargo run --offline --locked -p verikernel-cli -- inspect \
+  --ptx kernel.ptx --math spec.rs --spec spec.json --launch launch.json
 ```
 
-The dependency-free `dsl` produces candidates, `sim` evaluates examples, and `synth` proposes witnesses. Only `certified` checks the program against `spec_model`, `hardware_numerics` and `ptx_semantics`. The `cli` assembles only the checked PTX emission. Claim verification of an input PTX file only when it matches that emission byte for byte. `--out-attestation` is optional in-toto provenance; it never replaces checking. Keep the sandbox and in-situ gates even after successful certification.
+It prints `INSPECT ONLY · not verified` and exits 2 on input errors. It does not prove the kernel, assign a verdict, assemble a cubin, produce an in-toto attestation, or emit an `OpCandidate`; there is no authorization to deploy. The accepted example and current two-buffer, single-thread F32 PTX subset restrictions are in the [development guide](../../../../../verikernel/docs/development.md). `tools/ptx-dsl` emits untrusted PTX only. `tools/ptx-sim` is a CPU diagnostic simulator and experiment tool with no runtime or verifier dependency, not a proof. Keep the sandbox, logits and in-situ gates independent; inspection does not replace them.
 
-Do not loosen tolerances to make a candidate pass. Match BF16 and FP16 conversions to the declared dtype, not just the element width ([Lesson 55](../../../../../lessons.md#55-equal-width-bf16-and-fp16-reinterpretation-across-kernel-boundaries)). Preserve range endpoints and budgets on JSON round trips ([Lesson 60](../../../../../lessons.md#60-json-rounding-of-bounds)). See [development](../../../../../verikernel/docs/development.md) for the full Z3 gate and flagship benchmarks.
+Do not loosen tolerances to make a candidate pass. Match BF16 and FP16 conversions to the declared dtype, not just the element width ([Lesson 55](../../../../../lessons.md#55-equal-width-bf16-and-fp16-reinterpretation-across-kernel-boundaries)). Preserve range endpoints and budgets on JSON round trips ([Lesson 60](../../../../../lessons.md#60-json-rounding-of-bounds)). See [development](../../../../../verikernel/docs/development.md) for the current CPU checks and simulator experiments.
 
 ## 4. Five Non-Negotiable Engineering Rules
 
