@@ -36,18 +36,21 @@ The audit enforces the workspace and dependency layout:
 - Every registered Cargo target root declares `#![forbid(unsafe_code)]` and `#![deny(clippy::disallowed_types, clippy::disallowed_methods)]`; no hand-written lint suppressions bypass the disallowed-lint rule.
 - The generated `tools/ptx-dsl/PUBLIC_API.rs` matches rustdoc JSON byte-for-byte, with the documented module-depth, top-level item-count, signature-closure and doc-hygiene invariants enforced by [gen_dsl_api.py](../../tools/ptx-dsl/gen_dsl_api.py). Regenerate via `just audit sync-api`; verify via `just audit api`.
 
-The audit compares physical Rust sources with AST coverage, including hidden files. It applies ten [local rules](../rules/) and one shared rule:
+The audit compares physical Rust sources with AST coverage, including hidden files. It applies eleven [local rules](../rules/) and one shared rule:
 
 | Scope | Rules |
 |---|---|
 | Three declarative crates | `spec-purity` rejects executable functions and test code even under `cfg`. |
 | Four verified crates | `no-assume-admit-truncate`, `no-external-escape`, `no-external-body` reject proof escapes. `no-unverified-code` restricts items outside `verus!`, macros and public executable preconditions. `verified-attributes` limits attributes, including `verifier::nonlinear` to proof functions. |
+| Both private verification suites | `private-proof-suites` rejects every `impl` and any module declaration below file scope, including inside `verus!`. |
 | All seven `src/` trees | `no-panicking-stubs` outside test code and the shared [no-model-or-buffer-literals](../../veriengine/rules/no-model-or-buffer-literals.yml). |
 | All seven `src/` trees and CLI/tool integration tests | `no-code-injection`, `no-unsafe`, `no-allow-disallowed-lint`. |
 
 In verified sources, `#[cfg(test)]` is reserved for private inline `mod tests` at file scope and `#[test]` for ordinary Rust tests inside it. Test modules may not contain `verus!` blocks, function modes or nested modules; `spec-purity` excludes tests from specifications. `cfg_attr` is restricted to specific lint contexts.
 
-The only `#[cfg(verus_only)]` declarations are the private `effects_tests` and `opspec_proof_tests` modules in `certified/src/lib.rs`. The audit requires both there and rejects references to their names from production code. Conditional imports, re-exports and enums are forbidden: even an unchanged named import can shadow a module from a glob in just one build. `LoopKind` is an unconditional ghost enum; `effects` and `satisfaction` are unconditional modules. Refer to erased proofs by qualified paths or unconditional module globs. The unused proof-only aliases at the `algebra` root were removed rather than re-exporting executable helpers; `algebra::math` remains public and `poly` stays private. These are syntactic checks, not a proof of equivalent macro expansion, name resolution or compiler behavior across builds.
+The only `#[cfg(verus_only)]` declarations are the private `effects_tests` and `opspec_proof_tests` modules in `certified/src/lib.rs`. The audit requires both `.rs` roots and the three private links to `effects_tests/copy.rs` and its `execution.rs` and `math.rs` children. It rejects other suite module declarations and production references to the suite names. Even without such a reference, a verification-only inherent method could override a production trait method, so the `impl` ban covers both roots and their entire subtrees.
+
+Conditional imports, re-exports and enums are forbidden: even an unchanged named import can shadow a module from a glob in just one build. `LoopKind` is an unconditional ghost enum; `effects` and `satisfaction` are unconditional modules. Refer to erased proofs by qualified paths or unconditional module globs. The unused proof-only aliases at the `algebra` root were removed rather than re-exporting executable helpers; `algebra::math` remains public and `poly` stays private. These are syntactic checks, not a proof of equivalent macro expansion, name resolution or compiler behavior across builds.
 
 The audit reads Just's parsed JSON to check the root `audit`/`check` routes, local gate dependencies, rule and audit commands, and all four offline, locked Verus commands with `--fwd-verus-args-to roots` and `-V spinoff-all --no-cheating`. It does not pin the bodies of the formatting or Cargo test recipes. [Negative controls](../rule-tests/audit-negative.sh) mutate private copies to exercise recipe changes, hidden sources, manifest and dependency violations, missing target attributes and conditional bindings.
 

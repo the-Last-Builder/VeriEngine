@@ -176,6 +176,55 @@ RS
 reject 'verified-attributes'
 mv "$tmp/original" certified/src/ir_aux.rs
 
+# An inherent eq in a private suite wins over the derived PartialEq only
+# during verification, without any production reference to the suite.
+cp certified/src/attention.rs "$tmp/attention.rs"
+cat >>certified/src/attention.rs <<'RS'
+verus! {
+    #[derive(PartialEq, Eq)]
+    pub struct Bit { pub b: bool }
+
+    pub fn checked(x: bool) -> (r: bool) ensures r == x, {
+        let a = Bit { b: x };
+        let b = Bit { b: false };
+        a.eq(&b)
+    }
+}
+RS
+for file in certified/src/{effects_tests,opspec_proof_tests,effects_tests/copy/math}.rs; do
+  cp "$file" "$tmp/original"
+  cat >>"$file" <<'RS'
+verus! {
+    impl crate::attention::Bit {
+        pub(crate) fn eq(&self, other: &Self) -> (r: bool)
+            ensures r == (self.b != other.b),
+        { self.b != other.b }
+    }
+}
+RS
+  reject 'private-proof-suites'
+  mv "$tmp/original" "$file"
+done
+mv "$tmp/attention.rs" certified/src/attention.rs
+
+# A future child must be scanned even before it is linked.
+mkdir -p certified/src/opspec_proof_tests/nested
+echo 'verus! { impl T for Bit {} }' >certified/src/opspec_proof_tests/nested/.hidden.rs
+reject 'private-proof-suites'
+rm certified/src/opspec_proof_tests/nested/.hidden.rs
+
+mv certified/src/opspec_proof_tests.rs "$tmp/original"
+reject 'missing private proof suite file'
+mv "$tmp/original" certified/src/opspec_proof_tests.rs
+cp certified/src/effects_tests/copy.rs "$tmp/original"
+sed -i '/^mod math;$/d' certified/src/effects_tests/copy.rs
+reject 'unexpected or missing private proof suite module declaration'
+mv "$tmp/original" certified/src/effects_tests/copy.rs
+cp certified/src/opspec_proof_tests.rs "$tmp/original"
+echo 'mod extra;' >>certified/src/opspec_proof_tests.rs
+reject 'unexpected or missing private proof suite module declaration'
+mv "$tmp/original" certified/src/opspec_proof_tests.rs
+
 # The two gated suites must stay reachable from the certified root.
 sed -i '/^#\[cfg(verus_only)\]$/{N; /mod effects_tests;/d;}' certified/src/lib.rs
 echo '#[cfg(verus_only)] mod effects_tests;' >certified/src/.hidden.rs

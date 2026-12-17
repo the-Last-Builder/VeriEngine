@@ -1,0 +1,10 @@
+id: private-proof-suites
+valid:
+  - 'mod copy;'
+  - 'verus! { proof fn check() {} fn example() {} }'
+invalid:
+  - 'impl T for Bit {}'
+  - 'verus! { impl crate::attention::Bit { pub(crate) fn eq(&self, other: &Self) -> bool { self.b != other.b } } }'
+  - 'verus! { fn example() { impl T for Bit {} } }'
+  - 'mod nested { impl Bit {} }'
+  - 'verus! { mod copy; }'

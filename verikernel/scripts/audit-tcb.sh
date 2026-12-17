@@ -256,6 +256,36 @@ if ! ast-grep scan "${scan_args[@]}" --inline-rules "$verus_only" --json=compact
   exit 1
 fi
 
+# Scan the roots and both complete subtrees, not just the linked files.
+# A verification-only impl could change method resolution in production code.
+suites=(certified/src/{effects_tests,opspec_proof_tests}.rs)
+for file in "${suites[@]}" certified/src/effects_tests/{copy,copy/execution,copy/math}.rs; do
+  [[ -f $file ]] || { echo "TCB AUDIT FAILED: missing private proof suite file: $file" >&2; exit 1; }
+done
+for dir in "${suites[@]%.rs}"; do
+  if [[ -d $dir ]]; then suites+=("$dir"); fi
+done
+scan rules/private-proof-suites.yml "${suites[@]}"
+
+# Only the three private out-of-line declarations may link suite modules.
+suite_modules='
+id: suite-modules
+language: verus
+severity: info
+rule:
+  kind: declaration_with_attrs
+  has: {kind: mod_item}
+'
+if ! ast-grep scan "${scan_args[@]}" --inline-rules "$suite_modules" --json=compact "${suites[@]}" |
+  jq -e 'map([.file, .text]) | sort == [
+    ["certified/src/effects_tests.rs", "mod copy;"],
+    ["certified/src/effects_tests/copy.rs", "mod execution;"],
+    ["certified/src/effects_tests/copy.rs", "mod math;"]
+  ]' >/dev/null; then
+  echo 'TCB AUDIT FAILED: unexpected or missing private proof suite module declaration' >&2
+  exit 1
+fi
+
 scan rules/no-panicking-stubs.yml "${crates[@]/%//src}"
 scan ../veriengine/rules/no-model-or-buffer-literals.yml "${crates[@]/%//src}"
 scan rules/no-code-injection.yml "${sources[@]}"
