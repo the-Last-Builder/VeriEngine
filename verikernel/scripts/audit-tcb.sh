@@ -8,15 +8,50 @@ crates=("${verified[@]}" cli ../tools/ptx-dsl ../tools/ptx-sim)
 sources=("${crates[@]/%//src}")
 sources+=(cli/tests ../tools/ptx-{dsl,sim}/tests)
 
+# Inspect just's parsed recipes: --dry-run hides the '-' ignore-failure prefix.
+# Only focus may select a partial proof; it is not a gate dependency.
+local_gate=$(just --justfile Justfile --dump --dump-format json)
+workspace_gate=$(cd .. && just --dump --dump-format json)
+if ! jq -es --args '
+  def environment($cwd):
+    .settings.working_directory == $cwd and .settings.shell == null and
+    (.settings | .no_cd or .default_script or .export or .dotenv_load or .dotenv_required or
+      .dotenv_override or .dotenv_filename or .dotenv_path or (.dotenv_command != []) | not) and
+    all(.assignments[]; .export == false) and .unexports == [];
+  def recipe($deps; $commands):
+    .attributes == [] and .parameters == [] and .shebang == false and
+    .priors == ($deps | length) and
+    .dependencies == ($deps | map({recipe: ., arguments: [], star: null})) and
+    .body == ($commands | map([.]));
+  .[0] as $vk | .[1] as $root |
+  ($vk | environment(null)) and ($root | environment(null)) and
+  all("check", "audit"; . as $route | $root.modules[$route] |
+    environment("..") and (.recipes.verikernel |
+      recipe([]; ["script/verify exec just --justfile verikernel/Justfile \($route)"]))) and
+  ($vk.recipes.check | recipe(["audit", "verify", "fmt-check", "cargo-check"]; [])) and
+  ($vk.recipes.audit | recipe(["audit-rules"]; ["./scripts/audit-tcb.sh", "bash rule-tests/audit-negative.sh"])) and
+  ($vk.recipes["audit-rules"] | recipe([]; ["ast-grep test --custom-languages allow --skip-snapshot-tests"])) and
+  ($vk.recipes.verify | recipe([]; $ARGS.positional | map(
+    "cargo verus verify --locked --offline --fwd-verus-args-to roots -p verikernel-\(gsub("_"; "-")) -- -V spinoff-all --no-cheating"))) and
+  ($vk | tostring | contains("--rlimit") | not)
+' "${verified[@]}" <<<"$local_gate
+$workspace_gate" >/dev/null; then
+  echo 'TCB AUDIT FAILED: mandatory VeriKernel gate recipes changed' >&2
+  exit 1
+fi
+
 # No out-of-tree sources, Cargo overrides, suppression directives or native
 # builds. The standalone GPU runner is compiled only by check-hw-harness.
 for dir in spec_io synth corpus sim dsl; do
   [[ ! -e $dir ]] || { echo "TCB AUDIT FAILED: obsolete path $dir" >&2; exit 1; }
 done
+# Old focus runs wrote native objects here. Never prune the directory: links,
+# native sources, Rust files and manifests remain subject to the full inventory.
 bad=$(find . ../tools/ptx-{dsl,sim} \( -type l -o -name .cargo -o -name '*ffi*.rs' -o -name build.rs \
   -o -iname '*.vkir.json' -o -iname '*.proof.json' \
-  -o \( -iregex '.*\.\(c\|cc\|cpp\|cxx\|cu\|cuh\|h\|hpp\|s\|asm\|so\|a\|o\)' \
-        ! -path ../tools/ptx-sim/sota_driver_cublaslt_runner.cu \) \) -print)
+  -o \( -iregex '.*\.\(c\|cc\|cpp\|cxx\|cu\|cuh\|h\|hpp\|s\|asm\)' \
+        ! -path ../tools/ptx-sim/sota_driver_cublaslt_runner.cu \) \
+  -o \( -iregex '.*\.\(so\|a\|o\)' ! \( -type f -path './target/focus/*' \) \) \) -print)
 if [[ -n $bad || -L ../tools ]]; then
   printf 'TCB AUDIT FAILED: unexpected link, config, FFI, native source or build script:\n%s\n' "$bad" >&2
   exit 1

@@ -11,3 +11,11 @@ rule:
       - regex: '^cfg_attr\s*\(\s*not\s*\(\s*verus_only\s*\)\s*,\s*allow\s*\([\w\s,:]+\)\s*,?\s*\)$'
       - regex: '^(allow|deny|forbid)\s*\([\w\s,:]+\)$'
       - regex: '^(test|trigger|verifier::opaque|verifier::loop_isolation\(false\))$'
+      - regex: '^verifier::nonlinear$'
+        inside:
+          kind: attribute_item
+          inside:
+            kind: declaration_with_attrs
+            has:
+              kind: function_item
+              has: {kind: function_mode, regex: '^proof$'}

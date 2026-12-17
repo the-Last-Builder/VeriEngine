@@ -5,7 +5,12 @@ valid:
     #![cfg_attr(not(verus_only), allow(dead_code, unused_imports,))]
     #[cfg(verus_only)] mod lemmas;
     verus! { #[derive(Debug,Copy, Clone, Eq, PartialEq)] pub struct Data; }
+  - 'verus! { #[verifier::nonlinear] pub proof fn lemma() {} }'
 invalid:
+  - 'verus! { #[verifier::nonlinear] pub fn run() {} }'
+  - 'verus! { #[verifier::nonlinear] pub open spec fn one() -> int { 1 } }'
+  - 'verus! { #[verifier::nonlinear(extra)] proof fn lemma() {} }'
+  - 'verus! { #[verifier::rlimit(10)] proof fn lemma() {} }'
   - '#[derive(Default)] struct Runtime;'
   - '#[derive(MyMacro)] struct Runtime;'
   - '#[cfg_attr(not(verus_only), verifier::external)] fn outside() {}'

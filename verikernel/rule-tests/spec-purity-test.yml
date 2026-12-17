@@ -22,6 +22,7 @@ invalid:
   - 'verus! { static X: u64 = 0; }'
   - '#[cfg(test)] mod tests { fn hidden() {} }'
   - 'verus! { #[cfg(any())] pub fn hidden() {} }'
+  - 'verus! { #[cfg(verus_only)] pub exec fn hidden() {} }'
   - 'verus! { generate_code!(); }'
   - 'verus! { pub open spec fn f() -> int { include!("ignored.rs") } }'
   - 'macro_rules! run { () => { fn hidden() {} } }'
