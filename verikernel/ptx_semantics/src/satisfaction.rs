@@ -105,8 +105,7 @@ pub open spec fn kernel_program_valid(p: &KernelProgram, l: &CoreLaunch) -> bool
     // Even the transport subset admits a U32 parameter load that this launch
     // cannot supply: every parameter here is a pointer.
     let lines = kernel_lines(p);
-    let words = p.reg_p_count as nat + p.reg_h_count as nat + p.reg_r_count as nat + 2
-        * p.reg_rd_count as nat + p.reg_f_count as nat;
+    let words = virtual_register_words(p);
     &&& spec_program_regs_and_arch_valid(p, l, hw)
     &&& words <= hw.caps.max_regs_per_thread && words <= hw.caps.max_regs_per_cta
     &&& match l.maxnreg {

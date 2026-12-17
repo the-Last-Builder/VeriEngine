@@ -33,6 +33,12 @@ pub open spec fn spec_launch_hw_bounds_ok(l: CoreLaunch, hw: HwNumericProfile) -
     }
 }
 
+/// Conservative virtual 32-bit words, not assembler allocation or occupancy.
+pub open spec fn virtual_register_words(p: &KernelProgram) -> nat {
+    p.reg_p_count as nat + p.reg_h_count as nat + p.reg_r_count as nat + 2 * p.reg_rd_count as nat
+        + p.reg_f_count as nat
+}
+
 // These helpers ask only which bank slots the operand names. Immediate bits
 // need no register, even if they encode a nonfinite float. Likewise a static
 // barrier needs a declared shared symbol, but not an address register.

@@ -2,6 +2,7 @@
 //! pointer maps and initial bytes do not. This layer imposes no inter-thread access policy.
 use crate::effects::*;
 use crate::ir::*;
+use crate::machine::*;
 use crate::operational::*;
 use crate::satisfaction::*;
 use verikernel_hardware_numerics::*;
@@ -293,12 +294,6 @@ pub proof fn lemma_unit_grid_binding(
     lemma_grid_context_binding(s, l, inp, base, mem, 0, choices, base.scalar_choices);
     let ctx = grid_context(l, base, 0, |_: nat, i: nat| (base.scalar_choices)(i));
     assert(ctx.scalar_choices =~= base.scalar_choices);
-}
-
-/// Conservative virtual 32-bit words, not assembler allocation or occupancy.
-pub open spec fn virtual_register_words(p: &KernelProgram) -> nat {
-    p.reg_p_count as nat + p.reg_h_count as nat + p.reg_r_count as nat + 2 * p.reg_rd_count as nat
-        + p.reg_f_count as nat
 }
 
 /// Additional CTA charge for a one-dimensional grid. The per-thread and maxnreg
