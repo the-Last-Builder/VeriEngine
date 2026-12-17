@@ -15,6 +15,7 @@ pub mod machine;
 pub mod operational;
 pub mod satisfaction;
 pub mod theorems;
+pub mod warp;
 
 pub use encoding::*;
 pub use ir::*;
