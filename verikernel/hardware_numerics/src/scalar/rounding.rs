@@ -402,4 +402,104 @@ pub proof fn lemma_rn_cell_unique(b: int, c: int, x: SpecRat, negative_zero: boo
     }
 }
 
+/// Find adjacent magnitudes bracketing the exact magnitude, or the last finite code.
+proof fn lemma_bracket(b: int, m: real) -> (lo: int)
+    requires
+        Storage::F32.finite(b),
+        magnitude(b) <= m,
+    ensures
+        Storage::F32.finite(lo),
+        (lo >= Storage::F32.sign_bit()) == (b >= Storage::F32.sign_bit()),
+        magnitude(lo) <= m,
+        Storage::F32.finite(lo + 1) ==> m < magnitude(lo + 1),
+    decreases 0x100000000 - b,
+{
+    lemma_layout(b);
+    lemma_layout(b + 1);
+    if Storage::F32.finite(b + 1) && magnitude(b + 1) <= m {
+        lemma_bracket(b + 1, m)
+    } else {
+        b
+    }
+}
+
+/// This concerns the finite grid only. `castable` still guards actual scalar operations.
+pub proof fn lemma_rn_cell_exists(x: SpecRat, negative_zero: bool) -> (b: int)
+    requires
+        rat_wf(x),
+    ensures
+        rn_cell(Storage::F32, b, x, negative_zero),
+{
+    let t = Storage::F32;
+    let neg = x.num < 0 || (x.num == 0 && negative_zero);
+    let z = if neg {
+        t.sign_bit()
+    } else {
+        0
+    };
+    lemma_zero(neg);
+    lemma_layout(z);
+    let lo = lemma_bracket(z, abs(rat_real(x)));
+    let hi = lo + 1;
+    lemma_layout(lo);
+    lemma_layout(hi);
+    lemma_distance(lo, x);
+    if t.finite(hi) {
+        lemma_distance(hi, x);
+        lemma_comparison(lo, hi, x);
+    }
+    if !t.finite(hi) || wins(lo, hi, x) {
+        if lo % t.sign_bit() != 0 {
+            lemma_layout(lo - 1);
+            lemma_distance(lo - 1, x);
+            lemma_spacing(lo - 1);
+            assert(wins(lo, lo - 1, x));
+            lemma_comparison(lo, lo - 1, x);
+        }
+        lo
+    } else {
+        assert(wins(hi, lo, x));
+        lemma_comparison(hi, lo, x);
+        if t.finite(hi + 1) {
+            lemma_layout(hi + 1);
+            lemma_distance(hi + 1, x);
+            lemma_spacing(hi);
+            assert(wins(hi, hi + 1, x));
+            lemma_comparison(hi, hi + 1, x);
+        }
+        hi
+    }
+}
+
+/// Mathematical casts use positive zero for exact zero. The instruction's
+/// separate negative-zero rule must not change that canonical reference.
+pub proof fn lemma_rn_cell_canonical(x: SpecRat, b: int)
+    requires
+        rat_wf(x),
+        rn_cell(Storage::F32, b, x, false),
+    ensures
+        Storage::F32.nearest_defined(rat_real(x)),
+        Storage::F32.nearest(rat_real(x)) == b,
+{
+    let t = Storage::F32;
+    let r = rat_real(x);
+    lemma_rat_abs(x);
+    assert(t.nearest_candidate(b, r)) by {
+        assert forall|c: int| #[trigger] t.finite(c) implies {
+            let db = abs(t.decode(b) - r);
+            let dc = abs(t.decode(c) - r);
+            db <= dc && (db == dc && c % 2 == 0 ==> b % 2 == 0)
+        } by {
+            lemma_rn_cell_nearest(b, c, x, false);
+        }
+    }
+    assert forall|c: int| #[trigger] t.nearest_candidate(c, r) implies c == b by {
+        if b != c {
+            lemma_same_sign(b, c, x, false);
+            assert(t.finite(b));
+        }
+    }
+    assert(t.nearest_candidate(t.nearest(r), r));
+}
+
 } // verus!
