@@ -318,8 +318,28 @@ proof fn lemma_zero_max(ctx: ThreadContext)
     lemma_scalar_step(lines, ctx, init, lines[0]->Inst_inst, RegF32 { id: 0 }, 0);
 }
 
-// Resolve the concrete bytes once, before unfolding the trace or the
-// candidate's quantified continuity and visibility obligations.
+// Settle the two reads (before and after an unrelated byte changes) and
+// the equal-bit store before instantiating the instruction transition.
+proof fn lemma_overwrite_bytes()
+    ensures
+        ({
+            let views = overwrite_views();
+            let init = views[0];
+            let reload = ThreadState { pc: 3, ..views[1] };
+            &&& init.f.update(0, Some(0int)) == init.f
+            &&& spec_store_u32_le(init.mem, 4, 0) == init.mem
+            &&& spec_load_global_f32(reload, Reg64 { id: 0 }) == Ok(0int)
+            &&& spec_load_global_f32(views[3], Reg64 { id: 0 }) == Ok(0int)
+        }),
+{
+    hide(spec_uninit_ints);
+    hide(spec_uninit_preds);
+    let init = overwrite_views()[0];
+    reveal_with_fuel(spec_first_uninit_byte, 5);
+    assert(init.f.update(0, Some(0int)) =~= init.f);
+    assert(spec_store_u32_le(init.mem, 4, 0) =~= init.mem);
+}
+
 proof fn lemma_overwrite_steps(ctx: ThreadContext)
     ensures
         ({
@@ -337,18 +357,15 @@ proof fn lemma_overwrite_steps(ctx: ThreadContext)
         }),
 {
     hide(spec_store_u32_le);
+    hide(spec_load_global_f32);
+    hide(spec_uninit_ints);
+    hide(spec_uninit_preds);
+    lemma_overwrite_bytes();
+    let lines = overwrite_lines();
     let states = overwrite_views();
-    let init = states[0];
-    assert(init.f.update(0, Some(0int)) =~= init.f);
-    assert({
-        &&& spec_store_u32_le(init.mem, 4, 0) == init.mem
-        &&& spec_load_global_f32(init, Reg64 { id: 0 }) == Ok(0int)
-        &&& spec_load_global_f32(states[3], Reg64 { id: 0 }) == Ok(0int)
-    }) by {
-        reveal(spec_store_u32_le);
-        reveal_with_fuel(spec_first_uninit_byte, 5);
-        assert(spec_store_u32_le(init.mem, 4, 0) =~= init.mem);
-    }
+    assert(spec_step(lines, ctx, states[1]) == StepOutcome::Next(states[2]));
+    let reload = ThreadState { pc: 3, ..states[1] };
+    assert(spec_step(lines, ctx, states[2]) == StepOutcome::Next(reload));
 }
 
 proof fn lemma_overwrite_run(ctx: ThreadContext)
