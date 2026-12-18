@@ -4,6 +4,7 @@ use super::*;
 use verimath_model::analysis::exponential::weighted as sums;
 
 mod controls;
+pub mod operand;
 
 verus! {
 
