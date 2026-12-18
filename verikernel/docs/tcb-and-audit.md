@@ -48,8 +48,8 @@ The audit compares physical Rust sources with AST coverage, including hidden fil
 | Two declarative models | `spec-purity` rejects executable functions and test code even under `cfg`. |
 | Five verified crates | `no-assume-admit-truncate`, `no-external-escape`, `no-external-body` reject proof escapes. `no-unverified-code` restricts items outside `verus!`, macros and public executable preconditions. `verified-attributes` limits attributes, including `verifier::nonlinear` to proof functions. |
 | Both private verification suites | `private-proof-suites` rejects every `impl` and any module declaration below file scope, including inside `verus!`. |
-| All ten `src/` trees | `no-panicking-stubs` outside test code and the shared [no-model-or-buffer-literals](../../veriengine/rules/no-model-or-buffer-literals.yml). |
-| All ten `src/` trees and author/CLI/tool integration tests | `no-code-injection`, `no-unsafe`, `no-allow-disallowed-lint`. |
+| All eleven `src/` trees | `no-panicking-stubs` outside test code and the shared [no-model-or-buffer-literals](../../veriengine/rules/no-model-or-buffer-literals.yml). |
+| All eleven `src/` trees and author/CLI/tool integration tests | `no-code-injection`, `no-unsafe`, `no-allow-disallowed-lint`. |
 
 In verified sources, `#[cfg(test)]` is reserved for private inline `mod tests` at file scope and `#[test]` for ordinary Rust tests inside it. Test modules may not contain `verus!` blocks, function modes or nested modules; `spec-purity` excludes tests from specifications. `cfg_attr` is restricted to specific lint contexts.
 

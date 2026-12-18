@@ -80,6 +80,7 @@ pub enum Error {
     Capacity,
     ScalarParameters,
     NotF32(Storage),
+    Projection(verimath::Error),
     Superseded { definition: u32, replacement: u32 },
     Contract(WireError),
     Program(WireError),
@@ -172,11 +173,13 @@ pub fn build<F: Function>(
     author: impl for<'k> FnOnce(&mut Kernel<'k>, F::Op<'k>) -> Result<()>,
 ) -> Result<Submission> {
     let bound = launch.bind(op.data())?;
-    let (program, observations) = op.with(|ports| {
-        let mut k = Kernel::new();
-        author(&mut k, ports)?;
-        Ok(k.finish())
-    })?;
+    let (program, observations) = op
+        .with(|ports| {
+            let mut k = Kernel::new();
+            author(&mut k, ports)?;
+            Ok(k.finish())
+        })
+        .map_err(Error::Projection)??;
     Ok(Submission {
         contract: freeze_spec(op.data()).map_err(Error::Contract)?,
         program: freeze_program(&program).map_err(Error::Program)?,

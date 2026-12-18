@@ -170,3 +170,61 @@ fn real_element_type_is_not_a_storage_width() {
         Err(Error::NotF32(verimath::Storage::Bf16))
     ));
 }
+
+// Expansion support is public so generated code can use it from another crate.
+// Even a hand-written projection cannot relabel or import another graph's field.
+#[test]
+fn projections_read_only_the_open_graph() {
+    use verimath::definition::{self, Function, Scope};
+    use verimath::{Input, Port, Storage};
+    struct Select<const I: usize>;
+    impl<const I: usize> Function for Select<I> {
+        type Op<'id> = Port<'id, Input, Real, 1>;
+        fn project<'id>(scope: Scope<'id>) -> verimath::Result<Self::Op<'id>> {
+            scope.input(I)
+        }
+    }
+    fn new<const I: usize>(t: Tensor<Real, 1>) -> verimath::Frozen<Select<I>> {
+        definition::define(Contract::exact_bits(), |m| {
+            let x = m.input(t)?;
+            m.output(t, x)
+        })
+        .unwrap()
+    }
+    let launch = Launch::scalar("identity", TargetArch::Sm90a);
+    let x = new::<0>(Tensor::f32([1]));
+    let y = new::<0>(Tensor::bf16([1]));
+    let storage = x.with(|p| p.storage()).unwrap();
+    assert_eq!(storage, Storage::F32);
+    assert_eq!(y.with(|p| p.storage()).unwrap(), Storage::Bf16);
+    let result = build(&y, launch, |k, p| pointer(k, p).map(|_| ()));
+    assert!(matches!(result, Err(Error::NotF32(Storage::Bf16))));
+    for (slot, result) in [
+        (
+            1,
+            build(&new::<1>(Tensor::f32([1])), launch, |k, p| {
+                pointer(k, p).map(|_| ())
+            }),
+        ),
+        (
+            2,
+            build(&new::<2>(Tensor::f32([1])), launch, |k, p| {
+                pointer(k, p).map(|_| ())
+            }),
+        ),
+    ] {
+        assert_eq!(
+            result.err(),
+            Some(Error::Projection(verimath::Error::InvalidPosition { slot }))
+        );
+    }
+    let wrong_rank = definition::define::<Select<0>>(Contract::exact_bits(), |m| {
+        let x = m.input(Tensor::f32([1, 1]))?;
+        m.output(Tensor::f32([1, 1]), x)
+    })
+    .unwrap();
+    assert_eq!(
+        wrong_rank.with(|p| p.storage()).err(),
+        Some(verimath::Error::InvalidPosition { slot: 0 })
+    );
+}

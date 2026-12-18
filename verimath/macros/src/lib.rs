@@ -154,7 +154,6 @@ fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -
         projections.push(quote! {
             impl ::verimath::definition::Slot<#i> for #function::Definition {
                 type Tensor = ::verimath::Tensor<#shape>;
-                type Field = ::verimath::definition::Field<#role, #shape>;
                 type Port<'id> = ::verimath::Port<'id, #role, #shape>;
                 type Reference<'id> = ::verimath::Reference<'id, #shape>;
             }
@@ -162,6 +161,8 @@ fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -
         slots.push(quote!(<Definition as ::verimath::definition::Slot<#i>>));
     }
     let (inputs, results) = slots.split_at(types.len());
+    let arg_index = 0..inputs.len();
+    let ret_index = inputs.len()..slots.len();
     let mut layouts = Vec::new();
     let mut writes = Vec::new();
     for (i, Output { name, old }) in outputs.iter().enumerate() {
@@ -180,11 +181,11 @@ fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -
                 return Err(Error::new(old.span(), "an input has at most one update"));
             }
             let prev = &args[pos];
-            quote!(#name: __module.update(#prev.0, #val)?)
+            quote!(__module.update(#prev, #val)?;)
         } else {
             let shape = &results[i];
             layouts.push(quote!(pub #name: #shape::Tensor));
-            quote!(#name: __module.output(__tensors.#name, #val)?)
+            quote!(__module.output(__tensors.#name, #val)?;)
         });
     }
     let out: Vec<_> = outputs.iter().map(|o| &o.name).collect();
@@ -196,10 +197,7 @@ fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -
                 #(pub #names: #inputs::Tensor,)*
                 #(#layouts,)*
             }
-            pub struct Definition {
-                #(#names: #inputs::Field,)*
-                #(#out: #results::Field,)*
-            }
+            pub struct Definition;
             #[derive(Clone, Copy)]
             pub struct Ports<'id> {
                 #(pub #names: #inputs::Port<'id>,)*
@@ -218,15 +216,19 @@ fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -
             }
             impl ::verimath::definition::Function for Definition {
                 type Op<'id> = Op<'id>;
-                fn project<'id>(&self, scope: ::verimath::definition::Scope<'id>) -> Op<'id> {
-                    Op(Ports { #(#names: self.#names.bind(scope),)* #(#out: self.#out.bind(scope),)* })
+                fn project<'id>(scope: ::verimath::definition::Scope<'id>) -> ::verimath::Result<Op<'id>> {
+                    ::core::result::Result::Ok(Op(Ports {
+                        #(#names: scope.input(#arg_index)?,)*
+                        #(#out: scope.output(#ret_index)?,)*
+                    }))
                 }
             }
             pub fn freeze(__tensors: Tensors, contract: ::verimath::Contract) -> ::verimath::Result<::verimath::Frozen<Definition>> {
                 ::verimath::definition::define(contract, |__module| {
                     #(let #args = __module.input(__tensors.#names)?;)*
-                    let #pattern = super::#function(#(#args.0),*);
-                    ::core::result::Result::Ok(Definition { #(#names: #args.1,)* #(#writes,)* })
+                    let #pattern = super::#function(#(#args),*);
+                    #(#writes)*
+                    ::core::result::Result::Ok(())
                 })
             }
         }

@@ -13,7 +13,7 @@
 //! let v = Tensor::f32([16]);
 //! let op = pair::freeze(pair::Tensors { x: v, y: v, sum: v, square: v },
 //!                       Contract::exact_bits())?;
-//! op.with(|p| assert_eq!(p.math().square.id(), op.data().math.outputs[1].body));
+//! op.with(|p| assert_eq!(p.math().square.id(), op.data().math.outputs[1].body))?;
 //! # Ok(())
 //! # }
 //! ```
@@ -28,7 +28,7 @@
 //! let v = Tensor::f32([1]);
 //! let make = || copy::freeze(copy::Tensors { x: v, y: v }, Contract::exact_bits()).unwrap();
 //! let (a, b) = (make(), make());
-//! a.with(|a| b.with(|b| { let mut ports = *a.ports(); ports.x = b.ports().x; }));
+//! a.with(|a| b.with(|b| { let mut ports = *a.ports(); ports.x = b.ports().x; }).unwrap()).unwrap();
 //! # }
 //! ```
 #![forbid(unsafe_code)]
@@ -49,6 +49,9 @@ pub use verimath_model::{CoreDy, CoreValueRange};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Capacity,
+    InvalidPosition {
+        slot: usize,
+    },
     InvalidElement {
         storage: Storage,
     },
@@ -167,7 +170,8 @@ type Brand<'id> = PhantomData<fn(&'id ()) -> &'id ()>;
 /// A typed interface position. Input and output may share one storage location.
 #[derive(Clone, Copy)]
 pub struct Port<'id, A, D, const R: usize> {
-    field: definition::Field<A, D, R>,
+    field: &'id definition::Position,
+    types: PhantomData<(A, D)>,
     brand: Brand<'id>,
 }
 
@@ -201,10 +205,11 @@ impl<D, const R: usize> Reference<'_, D, R> {
     }
 }
 
-/// The definition is private to the generated module. Access never runs the body again.
+/// Opening an immutable interface never runs the math body again.
 pub struct Frozen<F> {
     data: OpSpec,
-    definition: F,
+    positions: Vec<definition::Position>,
+    definition: PhantomData<fn() -> F>,
 }
 
 impl<F: definition::Function> Frozen<F> {
@@ -215,8 +220,13 @@ impl<F: definition::Function> Frozen<F> {
         self.data
     }
 
-    /// Open the typed ports and math under a fresh, invariant owner lifetime.
-    pub fn with<T>(&self, use_op: impl for<'id> FnOnce(F::Op<'id>) -> T) -> T {
-        use_op(self.definition.project(definition::Scope(PhantomData)))
+    /// Open only positions belonging to this graph. A custom interface that
+    /// projects a missing slot, wrong direction, rank or element is rejected.
+    pub fn with<T>(&self, use_op: impl for<'id> FnOnce(F::Op<'id>) -> T) -> Result<T> {
+        let scope = definition::Scope {
+            positions: &self.positions,
+            brand: PhantomData,
+        };
+        Ok(use_op(F::project(scope)?))
     }
 }

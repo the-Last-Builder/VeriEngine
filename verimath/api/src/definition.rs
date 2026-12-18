@@ -7,23 +7,49 @@ use verimath_model::opspec::{
     ScalarDecl,
 };
 
-#[derive(Clone, Copy)]
-pub struct Field<A, D, const R: usize> {
+// Positions are appended by Module, never returned to expansion code. In
+// particular, there is no unbranded field another definition can rebind.
+pub(crate) struct Position {
     pub(crate) location: Location,
     pub(crate) storage: Storage,
     pub(crate) id: ValueId,
-    types: PhantomData<(A, D)>,
+    rank: usize,
+    output: bool,
 }
 
 #[derive(Clone, Copy)]
-pub struct Scope<'id>(pub(crate) Brand<'id>);
+pub struct Scope<'id> {
+    pub(crate) positions: &'id [Position],
+    pub(crate) brand: Brand<'id>,
+}
 
-impl<A, D, const R: usize> Field<A, D, R> {
-    pub fn bind<'id>(self, scope: Scope<'id>) -> Port<'id, A, D, R> {
-        Port {
-            field: self,
-            brand: scope.0,
-        }
+impl<'id> Scope<'id> {
+    fn project<A, D: Element, const R: usize>(
+        self,
+        slot: usize,
+        output: bool,
+    ) -> Result<Port<'id, A, D, R>> {
+        let field = self
+            .positions
+            .get(slot)
+            .filter(|p| p.output == output && p.rank == R && D::accepts(p.storage))
+            .ok_or(Error::InvalidPosition { slot })?;
+        Ok(Port {
+            field,
+            brand: self.brand,
+            types: PhantomData,
+        })
+    }
+
+    pub fn input<D: Element, const R: usize>(self, slot: usize) -> Result<Port<'id, Input, D, R>> {
+        self.project(slot, false)
+    }
+
+    pub fn output<D: Element, const R: usize>(
+        self,
+        slot: usize,
+    ) -> Result<Port<'id, Output, D, R>> {
+        self.project(slot, true)
     }
 }
 
@@ -31,26 +57,26 @@ impl<A, D, const R: usize> Field<A, D, R> {
 /// The generated module does not reinterpret element types or const expressions.
 pub trait Slot<const I: usize> {
     type Tensor;
-    type Field;
     type Port<'id>: Copy;
     type Reference<'id>;
 }
 
 pub trait Function {
     type Op<'id>;
-    fn project<'id>(&self, scope: Scope<'id>) -> Self::Op<'id>;
+    fn project<'id>(scope: Scope<'id>) -> Result<Self::Op<'id>>;
 }
 
 #[derive(Clone, Copy)]
 pub struct Module<'m> {
     data: &'m RefCell<OpSpec>,
+    positions: &'m RefCell<Vec<Position>>,
     _brand: Brand<'m>,
 }
 
 /// Keep all mutation local, including when a Rust helper exits early.
 pub fn define<F: Function>(
     contract: Contract,
-    body: impl for<'m> FnOnce(Module<'m>) -> Result<F>,
+    body: impl for<'m> FnOnce(Module<'m>) -> Result<()>,
 ) -> Result<Frozen<F>> {
     let data = RefCell::new(OpSpec {
         domain: Domain {
@@ -75,8 +101,10 @@ pub fn define<F: Function>(
             null_slot_protected: vec![],
         },
     });
-    let definition = body(Module {
+    let positions = RefCell::new(Vec::new());
+    body(Module {
         data: &data,
+        positions: &positions,
         _brand: PhantomData,
     })?;
     let data = data.into_inner();
@@ -88,7 +116,11 @@ pub fn define<F: Function>(
             return Err(Error::InvalidProtection);
         }
     }
-    Ok(Frozen { data, definition })
+    Ok(Frozen {
+        data,
+        positions: positions.into_inner(),
+        definition: PhantomData,
+    })
 }
 
 fn ordinal(n: usize) -> Result<u32> {
@@ -156,7 +188,7 @@ impl<'m> Module<'m> {
     pub fn input<D: Element, const R: usize>(
         self,
         tensor: Tensor<D, R>,
-    ) -> Result<(Value<'m, D, R>, Field<Input, D, R>)> {
+    ) -> Result<Value<'m, D, R>> {
         tensor.validate()?;
         let (location, id) = if R == 0 {
             if tensor.protected {
@@ -181,22 +213,21 @@ impl<'m> Module<'m> {
             let buf = self.buffer(tensor, Access::In)?;
             (Location::Buffer(buf), self.read(buf, R)?)
         };
-        Ok((
-            Value::new(self, tensor.shape, Ok(id)),
-            Field {
-                location,
-                storage: tensor.storage,
-                id,
-                types: PhantomData,
-            },
-        ))
+        self.positions.borrow_mut().push(Position {
+            location,
+            storage: tensor.storage,
+            id,
+            rank: R,
+            output: false,
+        });
+        Ok(Value::new(self, tensor.shape, Ok(id)))
     }
 
     pub fn output<D: Element, const R: usize>(
         self,
         tensor: Tensor<D, R>,
         result: Value<'m, D, R>,
-    ) -> Result<Field<Output, D, R>> {
+    ) -> Result<()> {
         tensor.validate()?;
         if R == 0 {
             return Err(Error::ScalarOutput);
@@ -212,19 +243,21 @@ impl<'m> Module<'m> {
             .math
             .outputs
             .push(OutputDef { target, body });
-        Ok(Field {
+        self.positions.borrow_mut().push(Position {
             location: Location::Buffer(target),
             storage: tensor.storage,
             id: body,
-            types: PhantomData,
-        })
+            rank: R,
+            output: true,
+        });
+        Ok(())
     }
 
     pub fn update<D: Element, const R: usize>(
         self,
         old: Value<'m, D, R>,
         result: Value<'m, D, R>,
-    ) -> Result<Field<Output, D, R>> {
+    ) -> Result<()> {
         let body = result.id?;
         same_shape(old.shape, result.shape)?;
         let mut s = self.data.borrow_mut();
@@ -237,11 +270,13 @@ impl<'m> Module<'m> {
         }
         *access = Access::InOut;
         s.math.outputs.push(OutputDef { target: buf, body });
-        Ok(Field {
+        self.positions.borrow_mut().push(Position {
             location: Location::Buffer(buf),
             storage: s.domain.buffers[buf as usize].dtype,
             id: body,
-            types: PhantomData,
-        })
+            rank: R,
+            output: true,
+        });
+        Ok(())
     }
 }

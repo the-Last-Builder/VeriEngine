@@ -75,7 +75,7 @@ The verified examples in `verimath/check/src/opspec_proof_tests.rs` establish bo
 
 ## Typed Rust functions
 
-Use [`verimath`](../../verimath/api/src/lib.rs) for static pointwise functions. The attribute derives interface fields from the arguments and return positions. Rust compiles the body, so helpers are ordinary function calls. `freeze` executes the function once and owns the resulting `OpSpec`. A call to `with` borrows its interface under a fresh lifetime. Ports identify storage positions; `math()` projects the actual old and result nodes, even when storage is shared.
+Use [`verimath`](../../verimath/api/src/lib.rs) for static pointwise functions. The attribute derives interface fields from the arguments and return positions. Rust compiles the body, so helpers are ordinary function calls. `freeze` executes the function once and owns the resulting `OpSpec`. A call to `with` borrows only that graph’s positions under a fresh lifetime. Custom projections with a missing position, wrong direction, rank or element return an error before the callback runs. Ports identify storage positions; `math()` projects the actual old and result nodes, even when storage is shared.
 
 ```rust
 use verimath::{function, Contract, Real, Tensor, Value};
@@ -88,7 +88,7 @@ fn advance(x: Value<Real, 1>, state: Value<Real, 1>) -> (Value<Real, 1>, Value<R
 
 let v = Tensor::f32([16]);
 let op = advance::freeze(advance::Tensors { x: v, state: v, y: v }, Contract::exact_bits())?;
-op.with(|p| assert_eq!(p.ports().state.location(), p.ports().next.location()));
+op.with(|p| assert_eq!(p.ports().state.location(), p.ports().next.location()))?;
 ```
 
 `next = state` binds two values to one `InOut` buffer, not two pointer arguments. Other results have independent declarations. Shapes are checked before a pointwise operation is published. Rank-zero inputs are scalar parameters; use `broadcast_like` explicitly to share one over a tensor. A tensor format and the ideal element kind are distinct. Construction does not prove that an output is exactly encodable, that an input domain is inhabited or that any program implements the function.

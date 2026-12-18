@@ -80,7 +80,8 @@ fn old_and_new_share_storage_but_not_values() {
                     rhs: math.next.id(),
                 }
             );
-        });
+        })
+        .unwrap();
     }
     assert_eq!(BUILDS.get(), 1);
 }
@@ -135,7 +136,8 @@ fn scalar_and_buffer_ordinals_are_distinct_and_indexing_is_row_major() {
                 real_val: CoreDy { m: 1, e: -24 }
             }
         );
-    });
+    })
+    .unwrap();
 }
 
 #[test]
@@ -252,7 +254,8 @@ fn shape_sources_propagate_errors_across_broadcasts_and_literals() {
         policy,
     )
     .unwrap();
-    sum.with(|op| assert_eq!(op.ports().sum.location(), Location::Buffer(4)));
+    sum.with(|op| assert_eq!(op.ports().sum.location(), Location::Buffer(4)))
+        .unwrap();
     let inputs = |a| freeze::Tensors {
         x,
         a,
@@ -260,7 +263,9 @@ fn shape_sources_propagate_errors_across_broadcasts_and_literals() {
         y: x,
     };
     let projected = freeze::freeze(inputs(x), policy).unwrap();
-    projected.with(|p| assert_eq!(p.math().bias.id(), p.math().y.id()));
+    projected
+        .with(|p| assert_eq!(p.math().bias.id(), p.math().y.id()))
+        .unwrap();
     let a = Tensor::f32([4]);
     assert_eq!(freeze::freeze(inputs(a), policy).err(), wrong);
     assert_eq!(
