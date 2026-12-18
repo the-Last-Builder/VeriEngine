@@ -106,6 +106,7 @@ pub(super) fn advance(k: &Prepared, a: &mut Warp, shared: &mut Shared, epoch: us
 pub(super) proof fn lemma_step(
     k: &Prepared,
     b: Cta,
+    front: int,
     g: int,
     a: &Warp,
     d: &Warp,
@@ -122,11 +123,11 @@ pub(super) proof fn lemma_step(
     requires
         transfer(k, a, d, before, after, epoch),
         b.lines == k.module.lines@,
-        0 <= g < b.warps,
+        0 <= front <= g < b.warps,
         placement::admissible(&k.launch, p),
         execute(&k.launch, p, b, q, s) == Some(z),
         service::fresh(z),
-        epochs::frontier(b, z.xs, epoch as nat, g, end),
+        epochs::frontier(b, z.xs, epoch as nat, front, end),
         participants(joint::members(b.contexts, g)),
         joint::members(b.contexts, g)[0].target_arch == k.launch.target_arch,
         a.ready(
@@ -143,7 +144,7 @@ pub(super) proof fn lemma_step(
     ensures
         execute(&k.launch, p, b, q, s.push(g)) == Some(t),
         service::fresh(t),
-        epochs::frontier(b, t.xs, epoch as nat, g, end),
+        epochs::frontier(b, t.xs, epoch as nat, front, end),
         events::represents(&k.launch, p, after.view(), t.seen, epoch, old_at(inp)),
         forall|h: int|
             0 <= h < b.warps && h != g ==> (#[trigger] t.xs[h]) == z.xs[h] && (
@@ -173,7 +174,7 @@ pub(super) proof fn lemma_step(
     hide(clear);
     hide(record);
     let n = epoch as nat;
-    service::lemma_selected(b, n, g, end, z);
+    epochs::lemma_peer(b, z.xs, n, front, end, g);
     let x = z.xs[g];
     let w = x.group.warp;
     let inst = k.module.lines@[a.pc as int]->Inst_inst;
@@ -231,7 +232,7 @@ pub(super) proof fn lemma_step(
         assert(values::represents(next, y.warp, y.packed, old_at(inp)));
     }
     assert(d.ready(&k.contract, inp, &k.launch, p, c, y.warp, y.packed));
-    service::lemma_work(b, &k.launch, p, q, s, n, g, end, z, y)
+    service::lemma_work(b, &k.launch, p, q, s, n, front, g, end, z, y)
 }
 
 } // verus!

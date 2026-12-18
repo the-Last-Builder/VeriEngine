@@ -120,6 +120,7 @@ pub(super) fn advance(guide: &mut Guide, k: &Prepared, a: &mut Warp, Ghost(u): G
 pub(super) proof fn lemma_step(
     k: &Prepared,
     b: Cta,
+    front: int,
     g: int,
     u: int,
     a: &Warp,
@@ -139,8 +140,8 @@ pub(super) proof fn lemma_step(
         placement::admissible(&k.launch, p),
         execute(&k.launch, p, b, q, s) == Some(z),
         service::fresh(z),
-        epochs::frontier(b, z.xs, epoch, g, end),
-        0 <= g < b.warps,
+        epochs::frontier(b, z.xs, epoch, front, end),
+        0 <= front <= g < b.warps,
         ({
             let contexts = joint::members(b.contexts, g);
             &&& rounds::participants(contexts)
@@ -158,7 +159,7 @@ pub(super) proof fn lemma_step(
     ensures
         execute(&k.launch, p, b, q, s.push(g)) == Some(t),
         service::fresh(t),
-        epochs::frontier(b, t.xs, epoch, g, end),
+        epochs::frontier(b, t.xs, epoch, front, end),
         t.seen == z.seen,
         forall|h: int|
             0 <= h < b.warps && h != g ==> #[trigger] t.xs[h] == z.xs[h] && t.views[h]
@@ -191,7 +192,7 @@ pub(super) proof fn lemma_step(
     hide(rounds::collective);
     hide(bits);
     hide(ideals);
-    service::lemma_selected(b, epoch, g, end, z);
+    epochs::lemma_peer(b, z.xs, epoch, front, end, g);
     let l = &k.launch;
     let c = joint::members(b.contexts, g);
     let x = z.xs[g];
@@ -256,7 +257,7 @@ pub(super) proof fn lemma_step(
             };
             assert(d.ready(&k.contract, inp, l, p, c, y.warp, y.packed));
             assert(clear(z.seen, epoch, Set::empty(), Set::empty()));
-            service::lemma_work(b, l, p, q, s, epoch, g, end, z, y)
+            service::lemma_work(b, l, p, q, s, epoch, front, g, end, z, y)
         },
         _ => {
             let post = group::placed::lemma_step(
@@ -277,7 +278,7 @@ pub(super) proof fn lemma_step(
                 v,
             );
             assert(d.ready(&k.contract, inp, l, p, c, post, words::advance(b.lines, w, v)));
-            service::lemma_regular(b, l, p, q, s, epoch, g, end, z, post)
+            service::lemma_regular(b, l, p, q, s, epoch, front, g, end, z, post)
         },
     }
 }
