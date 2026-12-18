@@ -19,6 +19,7 @@ pub proof fn lemma_bound_family(
     requires
         kernel_satisfies_spec(s, p, l),
         has_joint_site(kernel_lines(p)),
+        !needs_cta(kernel_lines(p)),
         grid_threads(l) > 1,
         f32_binding(s, inp, l.params@, base, mem),
     ensures

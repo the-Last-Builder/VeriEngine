@@ -153,26 +153,105 @@ pub open spec fn warp_service(p: &KernelProgram, contexts: Seq<ThreadContext>) -
     contexts.len() > 1 && has_joint_site(kernel_lines(p))
 }
 
+/// A successful witness is available for *each* configured environment, not
+/// only the one used to instantiate the non-vacuity theorem.
+pub proof fn lemma_block_return(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    inp: &InputState,
+    base: ThreadContext,
+    mem: Map<int, int>,
+    choices: spec_fn(nat, nat) -> int,
+    e: cta::Environment,
+) -> (r: (
+    Seq<cta::Return>,
+    Seq<nat>,
+    Map<int, int>,
+    Seq<crate::warp::rounds::WarpState>,
+    Map<int, real>,
+))
+    requires
+        kernel_satisfies_spec(s, p, l),
+        needs_cta(kernel_lines(p)),
+        f32_binding(s, inp, l.params@, base, mem),
+        cta::configured(l, e),
+    ensures
+        cta::completed(
+            s,
+            p,
+            l,
+            inp,
+            grid_contexts(l, base, choices),
+            mem,
+            e,
+            r.0,
+            r.1,
+            r.2,
+            r.3,
+            r.4,
+        ),
+{
+    hide(cta::completed);
+    hide(f32_binding);
+    hide(kernel_program_valid);
+    hide(kernel_abi_valid);
+    hide(spec_valid);
+    let contexts = grid_contexts(l, base, choices);
+    assert(cta::execution(s, p, l, inp, contexts, mem, e));
+    choose|
+        blocks: Seq<cta::Return>,
+        ns: Seq<nat>,
+        after: Map<int, int>,
+        ends: Seq<crate::warp::rounds::WarpState>,
+        words: Map<int, real>,
+    | #[trigger]
+        cta::completed(s, p, l, inp, contexts, mem, e, blocks, ns, after, ends, words)
+}
+
 pub open spec fn executed(
     s: &OpSpec,
     p: &KernelProgram,
+    l: &CoreLaunch,
     inp: &InputState,
     contexts: Seq<ThreadContext>,
     mem: Map<int, int>,
     ns: Seq<nat>,
     after: Map<int, int>,
 ) -> bool {
-    if warp_service(p, contexts) {
+    if needs_cta(kernel_lines(p)) {
+        exists|
+            e: cta::Environment,
+            blocks: Seq<cta::Return>,
+            ends: Seq<crate::warp::rounds::WarpState>,
+            words: Map<int, real>,
+        |
+            cta::configured(l, e) && #[trigger] cta::completed(
+                s,
+                p,
+                l,
+                inp,
+                contexts,
+                mem,
+                e,
+                blocks,
+                ns,
+                after,
+                ends,
+                words,
+            )
+    } else if warp_service(p, contexts) {
         joint::returned(s, p, inp, contexts, mem, ns, after)
     } else {
         grid_return(s, p, inp, contexts, mem, ns, after)
     }
 }
 
-/// Both forms of execution compare the actual observed physical result.
+/// Every service domain compares the actual observed physical result.
 pub proof fn lemma_observation(
     s: &OpSpec,
     p: &KernelProgram,
+    l: &CoreLaunch,
     inp: &InputState,
     contexts: Seq<ThreadContext>,
     mem: Map<int, int>,
@@ -180,7 +259,7 @@ pub proof fn lemma_observation(
     after: Map<int, int>,
 ) -> (events: Seq<Seq<MemoryEvent>>)
     requires
-        executed(s, p, inp, contexts, mem, ns, after),
+        executed(s, p, l, inp, contexts, mem, ns, after),
     ensures
         contexts.len() > 0,
         grid_completion(mem, after, events),
@@ -192,7 +271,38 @@ pub proof fn lemma_observation(
 {
     hide(run_obligations);
     hide(grid_completion);
-    if !warp_service(p, contexts) {
+    hide(f32_accesses_allowed);
+    hide(f32_store_coverage);
+    hide(joint::merged_words);
+    hide(ideal_image_matches);
+    hide(cta::returned);
+    hide(crate::warp::rounds::returned);
+    hide(isolated_returns);
+    hide(kernel_lines);
+    if needs_cta(kernel_lines(p)) {
+        let (e, blocks, ends, words) = choose|
+            e: cta::Environment,
+            blocks: Seq<cta::Return>,
+            ends: Seq<crate::warp::rounds::WarpState>,
+            words: Map<int, real>,
+        |
+            cta::configured(l, e) && #[trigger] cta::completed(
+                s,
+                p,
+                l,
+                inp,
+                contexts,
+                mem,
+                e,
+                blocks,
+                ns,
+                after,
+                ends,
+                words,
+            );
+        lemma_grid_threads(l);
+        joint::traces(ends)
+    } else if !warp_service(p, contexts) {
         isolated_traces(kernel_lines(p), contexts, spec_initial_state_for_program(p, mem), ns)
     } else {
         let (ends, words) = choose|ends: Seq<crate::warp::rounds::WarpState>, words: Map<int, real>|
@@ -367,6 +477,11 @@ pub proof fn lemma_unit_satisfaction(s: &OpSpec, p: &KernelProgram, l: &CoreLaun
     hide(f32_binding);
     hide(grid_execution);
     hide(kernel_execution);
+    if kernel_program_valid(p, l) {
+        assert(!needs_cta(kernel_lines(p))) by {
+            reveal(kernel_program_valid);
+        }
+    }
     if f32_launch_valid(s, l) && kernel_program_valid(p, l) {
         lemma_single_thread_launch(s, p, l);
         lemma_unit_grid_execution(s, p, l);
