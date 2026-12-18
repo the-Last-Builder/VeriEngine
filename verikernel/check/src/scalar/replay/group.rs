@@ -496,7 +496,7 @@ proof fn lemma_advance_group(
     }
 }
 
-spec fn extracted(a: &State, r: &Run, n: usize) -> bool {
+pub(super) open spec fn extracted(a: &State, r: &Run, n: usize) -> bool {
     &&& r.steps == n
     &&& r.writes@ == a.writes@
     &&& r.values@ == a.values@
@@ -681,7 +681,10 @@ fn advance(
     }
 }
 
-fn finish(mut lanes: Vec<State>, steps: usize, pc: usize) -> (out: Result<Vec<Run>, Stop>)
+pub(super) fn finish(mut lanes: Vec<State>, steps: usize, pc: usize) -> (out: Result<
+    Vec<Run>,
+    Stop,
+>)
     requires
         lanes@.len() == 32,
     ensures
@@ -719,6 +722,76 @@ fn finish(mut lanes: Vec<State>, steps: usize, pc: usize) -> (out: Result<Vec<Ru
     Ok(rows)
 }
 
+pub(super) fn initialize(k: &Prepared, g: u64) -> (out: Result<
+    (Vec<State>, [ThreadCoords; 32]),
+    Stop,
+>)
+    ensures
+        out is Ok ==> {
+            let (lanes, coords) = out->Ok_0;
+            let l = &k.launch;
+            let p = &k.program;
+            &&& grid_geometry(l)
+            &&& l.block[0] % 32 == 0
+            &&& g * 32 + 32 <= grid_threads(l)
+            &&& lanes@.len() == 32
+            &&& forall|i: int|
+                0 <= i < 32 ==> #[trigger] coords@[i] == thread_coords(l, (g * 32 + i) as nat)
+            &&& forall|i: int|
+                0 <= i < 32 ==> {
+                    let a = #[trigger] lanes@[i];
+                    &&& address::blank(&a.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count)
+                    &&& static_f32(&k.contract) ==> a.prefix(&k.contract, p, l, coords@[i], 0, 0)
+                }
+        },
+{
+    let l = &k.launch;
+    let Ok(count) = crate::scalar::threads(l) else {
+        return Err(Stop::Control { pc: 0 });
+    };
+    if l.block[0] % 32 != 0 || g > u64::MAX / 32 || g * 32 >= count {
+        return Err(Stop::Control { pc: 0 });
+    }
+    proof {
+        joint::lemma_members(l, arbitrary(), |_: nat, _: nat| 0int, g as int);
+    }
+    let mut coords = [unit_coords();32];
+    let mut lanes = Vec::<State>::with_capacity(32);
+    let p = &k.program;
+    while lanes.len() < 32
+        invariant
+            lanes@.len() <= 32,
+            l == &k.launch,
+            p == &k.program,
+            grid_geometry(l),
+            l.block[0] % 32 == 0,
+            g * 32 + 32 <= grid_threads(l) <= u64::MAX,
+            forall|j: int|
+                0 <= j < lanes@.len() ==> #[trigger] coords@[j] == thread_coords(
+                    l,
+                    (g * 32 + j) as nat,
+                ),
+            forall|j: int|
+                0 <= j < lanes@.len() ==> {
+                    let a = #[trigger] lanes@[j];
+                    &&& address::blank(&a.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count)
+                    &&& static_f32(&k.contract) ==> a.prefix(&k.contract, p, l, coords@[j], 0, 0)
+                },
+        decreases 32 - lanes.len(),
+    {
+        let i = lanes.len();
+        let Some(c) = coordinates(l, g * 32 + i as u64) else {
+            return Err(Stop::Control { pc: 0 });
+        };
+        let Some(a) = State::new(&k.contract, p, l, c) else {
+            return Err(Stop::RegisterLimit);
+        };
+        coords[i] = c;
+        lanes.push(a);
+    }
+    Ok((lanes, coords))
+}
+
 /// `g` is the global warp number. Fuel is the common per-lane fetch limit,
 /// so no product of the fetched count and the width is needed here.
 pub(in crate::scalar) fn replay(guide: &mut Guide, k: &Prepared, g: u64, limit: usize) -> (out:
@@ -745,49 +818,8 @@ pub(in crate::scalar) fn replay(guide: &mut Guide, k: &Prepared, g: u64, limit: 
             &&& returned(&k.contract, &k.program, &k.launch, g as int, rows)
         },
 {
-    let l = &k.launch;
     let lines = &k.module.lines;
-    proof {
-        lemma_grid_threads(l);
-        joint::lemma_members(l, arbitrary(), |_: nat, _: nat| 0int, g as int);
-    }
-    let mut coords = [unit_coords();32];
-    let mut lanes = Vec::<State>::with_capacity(32);
-    let mut i = 0usize;
-    while i < 32
-        invariant
-            i == lanes@.len() <= 32,
-            l == &k.launch,
-            lines == &k.module.lines,
-            lines@ == kernel_lines(&k.program),
-            k.jumps.bound(lines@),
-            guide.sound(&k.contract),
-            grid_geometry(l),
-            l.block[0] % 32 == 0,
-            g * 32 + 32 <= grid_threads(l) <= u64::MAX,
-            static_f32(&k.contract),
-            forall|j: int|
-                0 <= j < i ==> #[trigger] coords@[j] == thread_coords(l, (g * 32 + j) as nat),
-            forall|j: int|
-                0 <= j < i ==> #[trigger] lanes@[j].prefix(
-                    &k.contract,
-                    &k.program,
-                    l,
-                    thread_coords(l, (g * 32 + j) as nat),
-                    0,
-                    0,
-                ),
-        decreases 32 - i,
-    {
-        if let Some(c) = coordinates(l, g * 32 + i as u64) {
-            let Some(a) = State::new(&k.contract, &k.program, l, c) else {
-                return Err(Stop::RegisterLimit);
-            };
-            coords[i] = c;
-            lanes.push(a);
-        }
-        i += 1;
-    }
+    let (mut lanes, coords) = initialize(k, g)?;
     proof {
         lemma_begin(k, g as int, lanes@);
     }
