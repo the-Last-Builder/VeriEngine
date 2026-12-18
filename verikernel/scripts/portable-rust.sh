@@ -411,11 +411,94 @@ fn grid_decisions() {
     }
 }
 
+#[function(outputs(total, dot, through))]
+fn reductions(x: Value<Real, 1>, weights: Value<Real, 1>) -> (Value<Real, 1>, Value<Real, 1>, Value<Real, 1>) {
+    (x.sum(), (x * weights).sum(), x.prefix_sum())
+}
+
+fn accumulations(target: TargetArch, len: u32, trips: u32, bounded: bool, tol: Contract) -> Submission {
+    let v = Tensor::f32([u64::from(len)]);
+    let single = Tensor::f32([1]);
+    let r = CoreValueRange { lo: CoreDy { m: -1, e: 0 }, hi: CoreDy { m: 1, e: 0 } };
+    let spec = reductions::freeze(reductions::Tensors {
+        x: v.range(r), weights: if bounded { v.range(r) } else { v },
+        total: single, dot: single, through: v,
+    }, tol).unwrap();
+    build(&spec, Launch::scalar("accumulations", target), |k, op| {
+        let (x, weights, prefix) = (k.rd()?, k.rd()?, k.rd()?);
+        let x = k.ld_param_u64(x, op.ports().x)?;
+        let weights = k.ld_param_u64(weights, op.ports().weights)?;
+        let prefix = k.ld_param_u64(prefix, op.ports().through)?;
+        let (iv, limit) = (k.r()?, k.r()?);
+        let iv = k.mov_u32(iv, 0)?;
+        let limit = k.mov_u32(limit, trips)?;
+        let (total, dot, one) = (k.f32()?, k.f32()?, k.f32()?);
+        let one = k.mov_f32(one, 0x3f80_0000)?;
+        let a = k.mov_f32(total, 0)?;
+        let b = k.mov_f32(dot, 0)?;
+        let (_, ([], [a, b])) = k.while_lt_u32(iv, limit, 1, ([], [a, b]), |k, i, ([], [a, b])| {
+            let (off, addr) = (k.rd()?, k.rd()?);
+            let off = k.mul_wide_u32(off, i, 4)?;
+            let (u, w) = (k.f32()?, k.f32()?);
+            let p = k.add_u64(addr, x, off)?;
+            let u = k.ld_global_f32(u, p)?;
+            let p = k.add_u64(addr, weights, off)?;
+            let w = k.ld_global_f32(w, p)?;
+            let a = k.fma_rn_f32(total, u, one, a)?;
+            let b = k.fma_rn_f32(dot, u, w, b)?;
+            let p = k.add_u64(addr, prefix, off)?;
+            k.st_global_f32(p, a)?;
+            Ok(([], [a, b]))
+        })?;
+        let (left, right) = (k.rd()?, k.rd()?);
+        let left = k.ld_param_u64(left, op.ports().total)?;
+        let right = k.ld_param_u64(right, op.ports().dot)?;
+        k.st_global_f32(right, b)?;
+        k.st_global_f32(left, a)
+    }).unwrap()
+}
+
+fn accumulation_decisions() {
+    use verikernel_check::Pending;
+    let empty = Tensor::f32([0]);
+    let scalar = Tensor::f32([1]);
+    assert!(matches!(reductions::freeze(reductions::Tensors {
+        x: empty, weights: empty, total: scalar, dot: scalar, through: empty,
+    }, budget(-13)), Err(verimath::Error::EmptyAxis { axis: 0 })));
+    for target in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
+        let submit = |n, trips| accumulations(target, n, trips, true, budget(-13));
+        for n in [1, 16, 17, 33] {
+            let good = submit(n, n);
+            let (_, work) = accepted(&good, false);
+            assert!(work.expanded_nodes > 0);
+        }
+        let good = submit(17, 17);
+        let (s, p, l) = good.frames();
+        let short = submit(17, 16);
+        let (_, q, _) = short.frames();
+        assert!(matches!(verify(s, q, l, None).verdict,
+            Verdict::Fail(Violation::MissingStore { cell, .. }) if cell.index == 16));
+        let long = submit(17, 18);
+        assert!(matches!(verify(s, long.frames().1, l, None).verdict,
+            Verdict::Inconclusive(Pending::Execution(_))));
+        let unbounded = accumulations(target, 17, 17, false, budget(-13));
+        let tight = accumulations(target, 17, 17, true, budget(-25));
+        for other in [&unbounded, &tight] {
+            assert_eq!((p, l), (other.frames().1, other.frames().2));
+        }
+        assert!(matches!(verify(unbounded.frames().0, p, l, None).verdict,
+            Verdict::Inconclusive(Pending::Execution(_))));
+        assert!(matches!(verify(tight.frames().0, p, l, None).verdict,
+            Verdict::Inconclusive(Pending::Output(_))));
+    }
+}
+
 fn main() {
     decisions();
     grid_decisions();
     control_decisions();
     recurrences();
+    accumulation_decisions();
     compare_work(std::env::args().nth(1).as_deref() == Some("--measure"));
     let at = |m| {
         let x = CoreDy { m, e: 0 };

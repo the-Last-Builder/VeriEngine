@@ -172,11 +172,12 @@ pub fn fma_radius(bound: CoreDy) -> (out: Option<CoreDy>)
             lemma_pow2_strictly_increases(127, n);
             reveal(vstd::arithmetic::power::pow);
             assert(pow2(127) == i128::MAX as int + 1) by (compute);
+            let m = bound.m as real;
             assert(real_dy(bound) <= two(-125)) by (nonlinear_arith)
                 requires
-                    bound.m as real <= pow2(n) as real,
+                    m <= pow2(n) as real,
                     two(bound.e as int) > 0real,
-                    real_dy(bound) == bound.m as real * two(bound.e as int),
+                    real_dy(bound) == m * two(bound.e as int),
                     two(-125) == pow2(n) as real * two(bound.e as int),
             ;
         }

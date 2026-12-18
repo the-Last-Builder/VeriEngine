@@ -1308,12 +1308,11 @@ mod tests {
         assert!(affine::equivalent(
             value.unwrap(),
             Affine {
-                variable: Some(Cell {
+                bias: CoreDy { m: 9, e: -2 },
+                ..affine::variable(Cell {
                     buffer: 1,
                     index: 6
-                }),
-                scale: CoreDy { m: 1, e: 0 },
-                bias: CoreDy { m: 9, e: -2 },
+                })
             }
         ));
         let outer = project(&s, id(8), 6, 16).0.unwrap();
@@ -1469,10 +1468,22 @@ mod tests {
                 index: 0
             })
         ));
-        // The sum needs two different old cells, which a single Affine cannot represent.
         let (multi, used) = project(&s, id(15), 5, 200);
-        assert!(multi.is_none());
-        assert_eq!(used, 7);
+        let multi = multi.unwrap();
+        assert_eq!(
+            multi.variable,
+            Some(Cell {
+                buffer: 0,
+                index: 0
+            })
+        );
+        assert_eq!(multi.run.last, 6);
+        assert_eq!(multi.run.stride, 1);
+        assert_eq!(multi.run.pair, None);
+        // The seventh term is necessary; an exhausted walk must not
+        // return a six-cell prefix as the complete sum.
+        assert_eq!(used, 17);
+        assert!(project(&s, id(15), 5, used - 1).0.is_none());
     }
 
     #[test]

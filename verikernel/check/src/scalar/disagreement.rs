@@ -1,7 +1,6 @@
 //! A single exact-algebraic counterexample on the all-zero input. Distinct
 //! affine expressions need not disagree there; only unequal values count.
 use super::float::Float;
-use super::guidance::Guide;
 use super::{coverage, image};
 use verikernel_model::effects::*;
 use verikernel_model::ideal::*;
@@ -72,7 +71,7 @@ fn zero_source(s: &OpSpec, v: Affine) -> (ok: bool)
 /// A false result is inconclusive, including an unsupported projection or
 /// coefficient overflow. Physical tolerance does not relax the ideal equation.
 pub(super) fn differs(
-    guide: &mut Guide,
+    projection: Option<Affine>,
     s: &OpSpec,
     oi: usize,
     c: Cell,
@@ -80,9 +79,13 @@ pub(super) fn differs(
     f: &Vec<Float>,
 ) -> (yes: bool)
     requires
-        old(guide).sound(s),
+        projection is Some && oi < s.math.outputs@.len() ==> projects(
+            s,
+            s.math.outputs@[oi as int].body,
+            c.index,
+            projection->Some_0,
+        ),
     ensures
-        final(guide).sound(s),
         yes && spec_valid(s) && static_f32(s) && oi < s.math.outputs@.len()
             && s.math.outputs@[oi as int].target == c.buffer && coverage::declared(s, c)
             ==> mismatch(s, oi as int, c, w@, f@),
@@ -95,7 +98,7 @@ pub(super) fn differs(
         return false;
     };
     let body = s.math.outputs[oi].body;
-    let Some(reference) = guide.reference(s, body, c.index, None) else {
+    let Some(reference) = projection else {
         return false;
     };
     if exact::cmp(reference.bias, x.ideal.bias) == 0 || !zero_source(s, reference) || !zero_source(
@@ -254,11 +257,32 @@ mod tests {
         .unwrap();
         let w = vec![C, other];
         let f = vec![identity, correct];
-        assert!(differs(&mut Guide::empty(), &s, 0, C, &w, &f));
-        assert!(!differs(&mut Guide::empty(), &s, 0, other, &w, &f));
+        assert!(differs(
+            formula(&s, s.math.outputs[0].body, C.index),
+            &s,
+            0,
+            C,
+            &w,
+            &f
+        ));
+        assert!(!differs(
+            formula(&s, s.math.outputs[0].body, C.index),
+            &s,
+            0,
+            other,
+            &w,
+            &f
+        ));
         s.numerics.mode = Mode::ExactBitwise;
         s.numerics.default_tolerance = Some(TolerancePolicy::ExactBits);
-        assert!(!differs(&mut Guide::empty(), &s, 0, C, &w, &f));
+        assert!(!differs(
+            formula(&s, s.math.outputs[0].body, C.index),
+            &s,
+            0,
+            C,
+            &w,
+            &f
+        ));
     }
 
     #[test]
@@ -267,7 +291,7 @@ mod tests {
         s.math.outputs[0].body = id(1);
         let other = float::input(Cell { index: 0, ..X }, None);
         assert!(!differs(
-            &mut Guide::empty(),
+            formula(&s, s.math.outputs[0].body, C.index),
             &s,
             0,
             C,
@@ -281,23 +305,51 @@ mod tests {
         let mut s = increment();
         let w = vec![C];
         let f = vec![float::input(Cell { index: 2, ..X }, None)];
-        assert!(!differs(&mut Guide::empty(), &s, 0, C, &w, &f));
+        assert!(!differs(
+            formula(&s, s.math.outputs[0].body, C.index),
+            &s,
+            0,
+            C,
+            &w,
+            &f
+        ));
         let mut x = float::input(X, None);
         x.ideal = affine::add(x.ideal, f[0].ideal).unwrap();
-        assert!(!differs(&mut Guide::empty(), &s, 0, C, &w, &vec![x]));
+        assert!(!differs(
+            formula(&s, s.math.outputs[0].body, C.index),
+            &s,
+            0,
+            C,
+            &w,
+            &vec![x]
+        ));
         s.math.nodes[3] = Expr::Binary {
             binary_op: BinaryOp::Mul,
             lhs: id(1),
             rhs: id(1),
         };
         let one = vec![float::immediate(0x3f800000).unwrap()];
-        assert!(!differs(&mut Guide::empty(), &s, 0, C, &w, &one));
+        assert!(!differs(
+            formula(&s, s.math.outputs[0].body, C.index),
+            &s,
+            0,
+            C,
+            &w,
+            &one
+        ));
         s.math.nodes[1] = Expr::RealLit {
             real_val: CoreDy {
                 m: (1 << 70) + 1,
                 e: 0,
             },
         };
-        assert!(!differs(&mut Guide::empty(), &s, 0, C, &w, &one));
+        assert!(!differs(
+            formula(&s, s.math.outputs[0].body, C.index),
+            &s,
+            0,
+            C,
+            &w,
+            &one
+        ));
     }
 }

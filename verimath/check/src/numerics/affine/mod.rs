@@ -65,7 +65,7 @@ pub open spec fn eval(v: Affine, at: spec_fn(Cell) -> real) -> real {
 pub fn singleton(v: Affine) -> (ok: bool)
     ensures
         ok && v.variable.is_some() ==> forall|at: spec_fn(Cell) -> real| #[trigger]
-            eval(v, at) == real_dy(v.scale) * at(v.variable.unwrap()) + real_dy(v.bias),
+            eval(v, at) == real_dy(v.scale) * at(v.variable->Some_0) + real_dy(v.bias),
         ok && v.variable.is_some() ==> v.run.last == 0 && v.run.pair == None,
 {
     proof {
@@ -178,7 +178,7 @@ spec fn adjacent(c: Cell, s: u32, m: u32, d: Cell, t: u32, n: u32, step: u32) ->
 
 fn join_axis(c: Cell, s: u32, m: u32, d: Cell, t: u32, n: u32) -> (out: Option<u32>)
     ensures
-        out is Some ==> adjacent(c, s, m, d, t, n, out.unwrap()),
+        out is Some ==> adjacent(c, s, m, d, t, n, out->Some_0),
 {
     if c.buffer != d.buffer || c.index >= d.index {
         return None;
@@ -272,7 +272,7 @@ proof fn split(c: Cell, a: Run, d: Cell, b: Run, r: Run, i: nat, at: spec_fn(Cel
 
 fn join(c: Cell, a: Run, d: Cell, b: Run) -> (out: Option<Run>)
     ensures
-        out is Some ==> joined(c, a, d, b, out.unwrap()),
+        out is Some ==> joined(c, a, d, b, out->Some_0),
 {
     let last = a.last.checked_add(1)?.checked_add(b.last)?;
     let stride = join_axis(c, a.stride, a.last, d, b.stride, b.last)?;
@@ -284,17 +284,15 @@ fn join(c: Cell, a: Run, d: Cell, b: Run) -> (out: Option<Run>)
     Some(Run { last, stride, pair })
 }
 
-fn concatenate(x: Affine, y: Affine, bias: CoreDy) -> (out: Option<Affine>)
+fn concatenate(x: Affine, c: Cell, y: Affine, d: Cell, bias: CoreDy) -> (out: Option<Affine>)
     requires
-        x.variable is Some,
-        y.variable is Some,
+        x.variable == Some(c),
+        y.variable == Some(d),
         real_dy(bias) == real_dy(x.bias) + real_dy(y.bias),
     ensures
         out is Some ==> forall|at: spec_fn(Cell) -> real| #[trigger]
-            eval(out.unwrap(), at) == eval(x, at) + eval(y, at),
+            eval(out->Some_0, at) == eval(x, at) + eval(y, at),
 {
-    let c = x.variable.unwrap();
-    let d = y.variable.unwrap();
     let run = join(c, x.run, d, y.run)?;
     let sum = Affine { run, bias, ..x };
     if exact::cmp(x.scale, y.scale) != 0 || !valid(sum) {
@@ -331,9 +329,9 @@ pub fn add(a: Affine, b: Affine) -> (out: Option<Affine>)
         (Some(c), Some(d)) => {
             if !same_cell(c, d) {
                 return if c.index < d.index {
-                    concatenate(x, y, bias)
+                    concatenate(x, c, y, d, bias)
                 } else {
-                    concatenate(y, x, bias)
+                    concatenate(y, d, x, c, bias)
                 };
             }
             if !same_run(x.run, y.run) {

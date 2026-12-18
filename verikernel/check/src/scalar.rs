@@ -1309,6 +1309,147 @@ mod tests {
         ));
     }
 
+    fn protected_outputs(count: u32) -> (OpSpec, CoreLaunch) {
+        let (mut s, mut l) = inputs(TargetArch::Sm90);
+        s.domain.buffers = (0..count).map(|_| buffer()).collect();
+        s.effects.access = vec![Access::InOut; count as usize];
+        s.effects.null_slot_protected = vec![true; count as usize];
+        s.numerics.mode = Mode::ExactAlgebraic;
+        s.numerics.default_tolerance = Some(bounded(-24));
+        s.numerics.output_tolerance = vec![None; count as usize];
+        l.params = (0..count)
+            .map(|i| CoreParamDecl {
+                param_id: i,
+                name: format!("x{i}").into_bytes(),
+                kind: CoreParamKind::Ptr { buf_id: i },
+            })
+            .collect();
+        s.math.outputs.clear();
+        (s, l)
+    }
+
+    #[test]
+    fn a_late_mismatch_does_not_reproject_the_valid_prefix() {
+        use truth::Violation;
+        use verdict::{verify, Verdict};
+        let (mut s, l) = protected_outputs(512);
+        let id = |node| ValueId { node, output: 0 };
+        s.math.nodes = vec![Expr::Coord { axis: 0 }, Expr::IntLit { int_val: 0 }];
+        for i in 0..30_000 {
+            s.math.nodes.push(Expr::Binary {
+                binary_op: BinaryOp::Add,
+                lhs: id(if i == 0 { 0 } else { i + 1 }),
+                rhs: id(1),
+            });
+        }
+        for target in 0..512 {
+            let body = id(s.math.nodes.len() as u32);
+            s.math.nodes.push(if target == 511 {
+                Expr::RealLit {
+                    real_val: CoreDy { m: 1, e: 0 },
+                }
+            } else {
+                Expr::Read {
+                    buf: target,
+                    index: id(30_001),
+                }
+            });
+            s.math.outputs.push(OutputDef { target, body });
+        }
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&program(vec![])).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let report = verify(&sb, &pb, &lb, None);
+        assert!(matches!(
+            report.verdict,
+            Verdict::Fail(Violation::IdealAtZero {
+                output: 511,
+                cell: Cell {
+                    buffer: 511,
+                    index: 0
+                },
+                ..
+            })
+        ));
+        assert_eq!(report.work.dense_nodes, (30_003..=30_514).sum::<u64>());
+        assert_eq!(report.work.expanded_nodes, 0);
+    }
+
+    #[test]
+    fn remaining_outputs_must_be_defined_before_reporting_a_witness() {
+        use verdict::{verify, Pending, Verdict};
+        let (mut s, l) = protected_outputs(2);
+        let id = |node| ValueId { node, output: 0 };
+        s.math.nodes.push(Expr::RealLit {
+            real_val: CoreDy { m: 1, e: 0 },
+        });
+        s.math.nodes.push(Expr::IntLit { int_val: 1 });
+        s.math.nodes.push(Expr::At {
+            value: id(1),
+            extent: 1,
+            index: id(3),
+        });
+        s.math.outputs = vec![
+            OutputDef {
+                target: 1,
+                body: id(4),
+            },
+            OutputDef {
+                target: 0,
+                body: id(2),
+            },
+        ];
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&program(vec![])).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Output(outputs::Issue::Mismatch {
+                cell: Cell {
+                    buffer: 0,
+                    index: 0
+                },
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn an_indexed_identity_fold_can_spend_the_exact_projection_budget() {
+        use verdict::{verify, Verdict};
+        let (mut s, l) = protected_outputs(1);
+        let id = |node| ValueId { node, output: 0 };
+        s.math.nodes.extend([
+            Expr::IntLit { int_val: 0 },
+            Expr::IntLit {
+                int_val: 16_777_209,
+            },
+            Expr::Local { depth: 1 },
+            Expr::Fold {
+                init: id(1),
+                lo: id(2),
+                hi: id(3),
+                step: id(4),
+            },
+            Expr::At {
+                value: id(5),
+                extent: 1,
+                index: id(2),
+            },
+        ]);
+        s.math.outputs.push(OutputDef {
+            target: 0,
+            body: id(6),
+        });
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&program(vec![])).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let report = verify(&sb, &pb, &lb, None);
+        assert!(matches!(report.verdict, Verdict::Pass(_)));
+        assert_eq!(report.work.dense_nodes, 0);
+        assert_eq!(report.work.expanded_nodes, WORK_LIMIT as u64);
+    }
+
     #[test]
     fn an_unproved_domain_is_not_a_missing_write_witness() {
         use crate::{verify, Pending, Verdict};

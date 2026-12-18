@@ -1,5 +1,4 @@
 //! A reference outside every F32 result's closed tolerance interval at all ones.
-use super::guidance::Guide;
 use super::{coverage, gap};
 use verikernel_model::geometry::*;
 use verikernel_model::global_effects::*;
@@ -9,7 +8,7 @@ use verikernel_model::operational::*;
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::{
-    affine::{self, Cell},
+    affine::{self, Affine, Cell},
     core_dy_one, exact, policy,
 };
 use verimath_model::opspec::expr::*;
@@ -128,11 +127,15 @@ pub open spec fn impossible(s: &OpSpec, oi: int, c: Cell) -> bool {
 
 /// False is inconclusive. In particular, a relative allowance cannot simply be
 /// dropped when proving a violation, regardless of which scale it uses.
-pub(super) fn excludes(guide: &mut Guide, s: &OpSpec, oi: usize, c: Cell) -> (ok: bool)
+pub(super) fn excludes(projection: Option<Affine>, s: &OpSpec, oi: usize, c: Cell) -> (ok: bool)
     requires
-        old(guide).sound(s),
+        projection is Some && oi < s.math.outputs@.len() ==> projects(
+            s,
+            s.math.outputs@[oi as int].body,
+            c.index,
+            projection->Some_0,
+        ),
     ensures
-        final(guide).sound(s),
         ok && spec_valid(s) && static_f32(s) && oi < s.math.outputs@.len()
             && s.math.outputs@[oi as int].target == c.buffer && coverage::declared(s, c)
             ==> impossible(s, oi as int, c),
@@ -153,7 +156,7 @@ pub(super) fn excludes(guide: &mut Guide, s: &OpSpec, oi: usize, c: Cell) -> (ok
         return false;
     }
     let body = s.math.outputs[oi].body;
-    let Some(v) = guide.reference(s, body, c.index, None) else {
+    let Some(v) = projection else {
         return false;
     };
     if !affine::singleton(v) {
@@ -343,22 +346,36 @@ mod tests {
             binary(BinaryOp::Add, 8, 7),
         ]);
         s.math.outputs[0].body = id(9);
-        let mut guide = Guide::empty();
-        let value = guide.reference(&s, id(9), CELL.index, None).unwrap();
+        let value = formula(&s, id(9), CELL.index).unwrap();
         assert_eq!(value.run.last, 1);
         // 1 + (1 + 1)*2^-24 is 0x3f800001. Counting only one term
         // instead would refute an exactly representable all-ones result.
-        assert!(!excludes(&mut guide, &s, 0, CELL));
+        assert!(!excludes(Some(value), &s, 0, CELL));
     }
 
     #[test]
     fn halfway_requires_strict_exclusion_from_the_resolved_budget() {
         let mut s = increment();
-        assert!(excludes(&mut Guide::empty(), &s, 0, CELL));
+        assert!(excludes(
+            formula(&s, s.math.outputs[0].body, CELL.index),
+            &s,
+            0,
+            CELL
+        ));
         s.numerics.output_tolerance[1] = Some(budget(-24, 0));
-        assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
+        assert!(!excludes(
+            formula(&s, s.math.outputs[0].body, CELL.index),
+            &s,
+            0,
+            CELL
+        ));
         s.numerics.output_tolerance[1] = Some(budget(-25, 1));
-        assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
+        assert!(!excludes(
+            formula(&s, s.math.outputs[0].body, CELL.index),
+            &s,
+            0,
+            CELL
+        ));
     }
 
     #[test]
@@ -373,18 +390,38 @@ mod tests {
             hi: CoreDy { m: 1, e: -1 },
         };
         s.domain.buffers[0].value_range = Some(unit);
-        assert!(excludes(&mut Guide::empty(), &s, 0, CELL));
+        assert!(excludes(
+            formula(&s, s.math.outputs[0].body, CELL.index),
+            &s,
+            0,
+            CELL
+        ));
         s.domain.buffers[0].value_range = Some(half);
         assert!(supports_static_f32(&s));
-        assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
+        assert!(!excludes(
+            formula(&s, s.math.outputs[0].body, CELL.index),
+            &s,
+            0,
+            CELL
+        ));
 
         s.domain.buffers[0].value_range = None;
         s.effects.access[1] = Access::InOut;
         s.domain.buffers[1].value_range = Some(unit);
-        assert!(excludes(&mut Guide::empty(), &s, 0, CELL));
+        assert!(excludes(
+            formula(&s, s.math.outputs[0].body, CELL.index),
+            &s,
+            0,
+            CELL
+        ));
         s.domain.buffers[1].value_range = Some(half);
         assert!(supports_static_f32(&s));
-        assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
+        assert!(!excludes(
+            formula(&s, s.math.outputs[0].body, CELL.index),
+            &s,
+            0,
+            CELL
+        ));
     }
 
     #[test]
@@ -394,22 +431,32 @@ mod tests {
             let zero = super::super::rounding::decode_f32(bits).unwrap();
             s.domain.buffers[0].value_range = Some(CoreValueRange { lo: zero, hi: zero });
             assert!(supports_static_f32(&s));
-            assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
+            assert!(!excludes(
+                formula(&s, s.math.outputs[0].body, CELL.index),
+                &s,
+                0,
+                CELL
+            ));
         }
     }
 
     #[test]
     fn only_an_actual_output_cell_can_witness_failure() {
         let s = increment();
-        assert!(!excludes(&mut Guide::empty(), &s, 1, CELL));
         assert!(!excludes(
-            &mut Guide::empty(),
+            formula(&s, s.math.outputs[0].body, CELL.index),
+            &s,
+            1,
+            CELL
+        ));
+        assert!(!excludes(
+            formula(&s, s.math.outputs[0].body, CELL.index),
             &s,
             0,
             Cell { buffer: 0, ..CELL }
         ));
         assert!(!excludes(
-            &mut Guide::empty(),
+            formula(&s, s.math.outputs[0].body, CELL.index),
             &s,
             0,
             Cell { index: 3, ..CELL }

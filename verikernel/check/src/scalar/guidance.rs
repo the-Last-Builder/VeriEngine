@@ -196,14 +196,14 @@ impl Guide {
         if body.output != 0 || body.node as usize >= s.math.nodes.len() {
             return None;
         }
-        // A top-level recurrence cannot be evaluated with empty locals at
-        // every node. A composed expression may need a bound evaluation too.
+        // An application changes coordinates; a recurrence binds locals.
+        // Neither root can succeed in the pointwise flat evaluator.
 
         let mut remaining = (super::WORK_LIMIT as u64).saturating_sub(
             self.work.dense_nodes,
         ).saturating_sub(self.work.expanded_nodes) as u32;
         if body.node < remaining
-            && !matches!(s.math.nodes[body.node as usize], Expr::Fold { .. } | Expr::Reduce { .. }) {
+            && !matches!(s.math.nodes[body.node as usize], Expr::At { .. } | Expr::Fold { .. } | Expr::Reduce { .. }) {
             let visits = body.node + 1;
             remaining -= visits;
             self.work.dense_nodes = self.work.dense_nodes.saturating_add(visits as u64);
