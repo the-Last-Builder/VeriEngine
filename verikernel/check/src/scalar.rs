@@ -21,6 +21,7 @@ use vstd::prelude::*;
 pub mod address;
 pub mod float;
 pub mod coverage;
+pub mod image;
 pub mod rounding;
 
 verus! {
