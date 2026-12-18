@@ -21,6 +21,7 @@ pub mod fragments;
 pub mod group;
 pub mod epochs;
 mod shuffle;
+pub(super) mod numerical;
 
 verus! {
 
