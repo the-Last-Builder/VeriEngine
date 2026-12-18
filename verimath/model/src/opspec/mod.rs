@@ -117,7 +117,7 @@ pub struct Domain {
     pub scalars: Vec<ScalarDecl>,
     pub buffers: Vec<BufferDecl>,
     /// Explicit boolean input constraints evaluated over dimensions, scalars and readable buffers.
-    pub constraints: Vec<Expr>,
+    pub constraints: Vec<ValueId>,
 }
 
 /// Exact scalar value sort used for expression typing.
@@ -183,14 +183,23 @@ pub enum ReduceKind {
     Any,
 }
 
+/// One result of a node in the enclosing mathematical definition. IDs are
+/// table positions, not ABI slots, source names or addresses. Each current
+/// primitive produces one result; any other projection is invalid.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ValueId {
+    pub node: u32,
+    pub output: u32,
+}
+
 // `Coord` and `Local` have different scopes. A row coordinate stays axis 0
 // through any number of nested reductions; the outer reduction index moves
 // from depth 0 to depth 1 when an inner reduction binds its own index.
 // `expr_sort` and `eval_expr` must extend their local environments in lockstep.
-/// Generic expression over exact integers, booleans and ideal reals with explicit tensor
+/// One node over exact integers, booleans and ideal reals with explicit tensor
 /// indexing, conditionals, finite reductions, finite recurrences, storage casts and quantization.
 /// Local binders use de Bruijn indices: local `0` is the innermost binder.
-#[derive(Debug)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Expr {
     BoolLit { bool_val: bool },
     IntLit { int_val: i64 },
@@ -204,27 +213,27 @@ pub enum Expr {
     /// Bound local variable; `depth` counts binders from innermost outwards.
     Local { depth: u32 },
     /// Row-major flat indexing into a declared readable (`In` or `InOut`) buffer's old tensor.
-    Read { buf: u32, index: Box<Expr> },
+    Read { buf: u32, index: ValueId },
     /// Exact extent of a buffer shape axis.
     Length { buf: u32, axis: u32 },
-    If { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
-    Unary { unary_op: UnaryOp, arg: Box<Expr> },
-    Binary { binary_op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr> },
+    If { cond: ValueId, then_expr: ValueId, else_expr: ValueId },
+    Unary { unary_op: UnaryOp, arg: ValueId },
+    Binary { binary_op: BinaryOp, lhs: ValueId, rhs: ValueId },
     /// Explicit storage cast: nearest finite code, reject overflow to infinity for binary floats,
     /// require a defined unique nearest code for non-integer storage, and return the exact
     /// decoded real value.
-    Cast { to: Storage, arg: Box<Expr> },
+    Cast { to: Storage, arg: ValueId },
     /// Explicit quantization: saturating nearest-even bit pattern for integer storage and a
     /// defined unique nearest finite code for non-integer storage.
-    Quantize { to: Storage, arg: Box<Expr> },
+    Quantize { to: Storage, arg: ValueId },
     /// Decode a finite storage bit pattern into its exact integer/ideal-real value.
-    Decode { from: Storage, bits: Box<Expr> },
+    Decode { from: Storage, bits: ValueId },
     /// Finite reduction over `[lo, hi)`; body binds the exact integer index as local `0`.
-    Reduce { kind: ReduceKind, lo: Box<Expr>, hi: Box<Expr>, body: Box<Expr> },
+    Reduce { kind: ReduceKind, lo: ValueId, hi: ValueId, body: ValueId },
     /// Finite recurrence over `[lo, hi)`; step binds index as local `0` and accumulator as `1`.
-    Fold { init: Box<Expr>, lo: Box<Expr>, hi: Box<Expr>, step: Box<Expr> },
+    Fold { init: ValueId, lo: ValueId, hi: ValueId, step: ValueId },
     /// Explicit pure let binding; body binds `value` as local `0`.
-    Let { value: Box<Expr>, body: Box<Expr> },
+    Let { value: ValueId, body: ValueId },
 }
 
 // Each definition sees the same initial state. In particular, a read of an
@@ -234,7 +243,7 @@ pub enum Expr {
 #[derive(Debug)]
 pub struct OutputDef {
     pub target: u32,
-    pub body: Expr,
+    pub body: ValueId,
 }
 
 /// Mathematical definitions of every output tensor. At least one output definition is required;
@@ -242,6 +251,9 @@ pub struct OutputDef {
 /// be targets.
 #[derive(Debug)]
 pub struct Math {
+    /// One topological table shared by constraints and all output formulas.
+    /// Each edge selects a result of a strictly earlier node.
+    pub nodes: Vec<Expr>,
     pub outputs: Vec<OutputDef>,
 }
 
