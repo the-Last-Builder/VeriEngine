@@ -9,6 +9,7 @@ use verikernel_model::ir::KernelInst;
 use verikernel_model::warp::retirement::{proxy::*, *};
 use vstd::prelude::*;
 
+pub mod streams;
 pub mod table;
 
 verus! {
