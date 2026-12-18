@@ -20,6 +20,7 @@ use verimath_model::rounding::*;
 pub mod envelope;
 pub mod ex2;
 pub mod packed;
+pub mod residual;
 pub mod rounding;
 
 verus! {
