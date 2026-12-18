@@ -47,6 +47,66 @@ pub open spec fn two(e: int) -> real {
     }
 }
 
+proof fn lemma_pow2_product(a: nat, b: nat)
+    ensures
+        pow2(a + b) as real == pow2(a) as real * pow2(b) as real,
+{
+    lemma_pow2_adds(a, b);
+    assert((pow2(a) * pow2(b)) as real == pow2(a) as real * pow2(b) as real) by (nonlinear_arith);
+}
+
+/// Shift a signed binary exponent by a natural number of places.
+pub proof fn lemma_two_shift(k: int, n: nat)
+    ensures
+        two(k) > 0real,
+        two(k + n) == pow2(n) as real * two(k),
+{
+    lemma_pow2_pos(n);
+    if k >= 0 {
+        lemma_pow2_pos(k as nat);
+        lemma_pow2_product(n, k as nat);
+    } else {
+        lemma_pow2_pos((-k) as nat);
+        let a = pow2((-k) as nat) as real;
+        let b = pow2(n) as real;
+        if k + n >= 0 {
+            lemma_pow2_product((-k) as nat, (k + n) as nat);
+            let c = pow2((k + n) as nat) as real;
+            assert(1real / a > 0real && c == b * (1real / a)) by (nonlinear_arith)
+                requires
+                    a > 0real,
+                    b == a * c,
+            ;
+        } else {
+            lemma_pow2_product(n, (-(k + n)) as nat);
+            let c = pow2((-(k + n)) as nat) as real;
+            assert(1real / a > 0real && 1real / c == b * (1real / a)) by (nonlinear_arith)
+                requires
+                    a > 0real,
+                    a == b * c,
+            ;
+        }
+    }
+}
+
+/// Interpret a finite dyadic by its signed significand and exact binary scale.
+pub proof fn lemma_dy_scale(d: CoreDy)
+    ensures
+        real_dy(d) == d.m as real * two(d.e as int),
+{
+    crate::lemma_dy_to_rat_def(d);
+    if d.e < 0 {
+        let p = pow2((-d.e) as nat) as real;
+        assert(d.m as real / p == d.m as real * (1real / p)) by (nonlinear_arith)
+            requires
+                p > 0real,
+        ;
+    } else {
+        let p = pow2(d.e as nat);
+        assert((d.m * p) as real / 1real == d.m as real * p as real) by (nonlinear_arith);
+    }
+}
+
 impl Storage {
     pub open spec fn integer(self) -> bool {
         matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::I32 | Self::U64)

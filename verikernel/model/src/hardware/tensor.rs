@@ -45,27 +45,6 @@ pub open spec fn mma_dy(t: Storage, bits: int) -> CoreDy {
     }
 }
 
-// Moving the binary point must preserve the value. `pow2` uses natural
-// exponents, so split according to which of e and e - f need reciprocals.
-// Positivity permits cancellation even when both powers are denominators.
-#[verifier::nonlinear]
-proof fn scale_exponent(e: int, f: nat)
-    ensures
-        two(e - f) * pow2(f) as real == two(e),
-{
-    lemma_pow2_pos(f);
-    if e < 0 {
-        lemma_pow2_pos((-e) as nat);
-        lemma_pow2_adds((-e) as nat, f);
-    } else if e < f {
-        lemma_pow2_pos((f - e) as nat);
-        lemma_pow2_adds((f - e) as nat, e as nat);
-    } else {
-        lemma_pow2_adds((e - f) as nat, f);
-    }
-}
-
-#[verifier::nonlinear]
 pub proof fn lemma_mma_decode(t: Storage, bits: int)
     requires
         t == Storage::Bf16 || t == Storage::F32,
@@ -80,7 +59,7 @@ pub proof fn lemma_mma_decode(t: Storage, bits: int)
         assert(Storage::F32.sign_bit() == 2147483648 && pow2(23) == 8388608) by (compute_only);
     }
     let d = mma_dy(t, bits);
-    verimath_model::lemma_dy_to_rat_def(d);
+    lemma_dy_scale(d);
     assert(real_dy(d) == d.m as real * two(d.e as int));
     let f = t.fraction_bits();
     let unit = pow2(f) as int;
@@ -91,8 +70,20 @@ pub proof fn lemma_mma_decode(t: Storage, bits: int)
     } else {
         exp
     }) - 127;
-    scale_exponent(e, f);
+    lemma_two_shift(e - f, f);
     let fraction = mag % unit;
+    // The eight exponent bits have field 255 reserved for nonfinite
+    // values. Establish field bounds independently of real arithmetic.
+    let sign = t.sign_bit();
+    assert(0 < unit <= 8388608 && sign == 256 * unit && mag < 255 * unit);
+    vstd::arithmetic::div_mod::lemma_mod_bound(bits, sign);
+    vstd::arithmetic::div_mod::lemma_mod_bound(mag, unit);
+    assert(0 <= exp <= 254) by (nonlinear_arith)
+        requires
+            exp == mag / unit,
+            0 < unit,
+            0 <= mag < 255 * unit,
+    ;
     let m = fraction + if exp == 0 {
         0int
     } else {
@@ -106,13 +97,39 @@ pub proof fn lemma_mma_decode(t: Storage, bits: int)
     } else {
         m
     });
-    assert(t.sign_bit() / (2 * unit) == 128 && unit > 0);
+    assert(sign / (2 * unit) == 128) by (nonlinear_arith)
+        requires
+            unit > 0,
+            sign == 256 * unit,
+    ;
     let s = if exp == 0 {
         fraction as real / unit as real
     } else {
         1real + fraction as real / unit as real
     };
-    assert(m as real * two(e - f) == s * two(e));
+    let low = two(e - f);
+    let high = two(e);
+    assert(m as real * low == s * high) by (nonlinear_arith)
+        requires
+            unit > 0,
+            high == unit as real * low,
+            m == fraction + if exp == 0 {
+                0int
+            } else {
+                unit
+            },
+            s == if exp == 0 {
+                fraction as real / unit as real
+            } else {
+                1real + fraction as real / unit as real
+            },
+    ;
+    if bits >= t.sign_bit() {
+        assert(d.m as real * low == -(m as real * low)) by (nonlinear_arith)
+            requires
+                d.m == -m,
+        ;
+    }
     assert(t.decode(bits) == if bits >= t.sign_bit() {
         -(s * two(e))
     } else {

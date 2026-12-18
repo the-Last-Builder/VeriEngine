@@ -14,48 +14,6 @@ use vstd::prelude::*;
 
 verus! {
 
-proof fn lemma_pow2_product(a: nat, b: nat)
-    ensures
-        pow2(a + b) as real == pow2(a) as real * pow2(b) as real,
-{
-    lemma_pow2_adds(a, b);
-    assert((pow2(a) * pow2(b)) as real == pow2(a) as real * pow2(b) as real) by (nonlinear_arith);
-}
-
-// Move the binary point across the fraction field, or by one bit for a midpoint.
-proof fn lemma_shift(k: int, n: nat)
-    ensures
-        two(k) > 0real,
-        two(k + n) == pow2(n) as real * two(k),
-{
-    lemma_pow2_pos(n);
-    if k >= 0 {
-        lemma_pow2_pos(k as nat);
-        lemma_pow2_product(n, k as nat);
-    } else {
-        lemma_pow2_pos((-k) as nat);
-        let a = pow2((-k) as nat) as real;
-        let b = pow2(n) as real;
-        if k + n >= 0 {
-            lemma_pow2_product((-k) as nat, (k + n) as nat);
-            let c = pow2((k + n) as nat) as real;
-            assert(1real / a > 0real && c == b * (1real / a)) by (nonlinear_arith)
-                requires
-                    a > 0real,
-                    b == a * c,
-            ;
-        } else {
-            lemma_pow2_product(n, (-(k + n)) as nat);
-            let c = pow2((-(k + n)) as nat) as real;
-            assert(1real / a > 0real && 1real / c == b * (1real / a)) by (nonlinear_arith)
-                requires
-                    a > 0real,
-                    a == b * c,
-            ;
-        }
-    }
-}
-
 proof fn lemma_decode(b: int)
     requires
         0 <= b <= 0x7f7fffff,
@@ -89,7 +47,7 @@ proof fn lemma_decode(b: int)
     } else {
         e - 150
     };
-    lemma_shift(k, 23);
+    lemma_two_shift(k, 23);
     assert(two(k + 23) == 8388608real * two(k));
     let a = if e == 0 {
         f / 8388608real
@@ -107,23 +65,6 @@ proof fn lemma_decode(b: int)
             8388608real * a == s as real,
             two(k + 23) == 8388608real * two(k),
     ;
-}
-
-proof fn lemma_dy_scale(d: CoreDy)
-    ensures
-        real_dy(d) == d.m as real * two(d.e as int),
-{
-    lemma_dy_to_rat_def(d);
-    if d.e < 0 {
-        let p = pow2((-d.e) as nat) as real;
-        assert(d.m as real / p == d.m as real * (1real / p)) by (nonlinear_arith)
-            requires
-                p > 0real,
-        ;
-    } else {
-        let p = pow2(d.e as nat);
-        assert((d.m * p) as real / 1real == d.m as real * p as real) by (nonlinear_arith);
-    }
 }
 
 // Use the spacing of the *lower* word. On a carry the successor has a new
@@ -162,13 +103,13 @@ fn midpoint(b: u32) -> (d: CoreDy)
         lemma_decode(b as int);
         lemma_decode(b + 1);
         lemma_dy_scale(d);
-        lemma_shift(d.e as int, 1);
+        lemma_two_shift(d.e as int, 1);
         lemma2_to64();
         assert(t.decode(b as int) == s as real * two(k));
         if f == 8388607 {
             assert((b + 1) % 8388608 == 0 && (b + 1) / 8388608 == e + 1);
             if e != 0 {
-                lemma_shift(k, 1);
+                lemma_two_shift(k, 1);
                 assert(t.decode(b + 1) == 8388608real * two(k + 1));
                 assert(two(k + 1) == 2real * two(k));
                 assert((s + 1) as real == 16777216real);
