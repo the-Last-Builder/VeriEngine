@@ -32,6 +32,7 @@ pub(super) mod issue;
 pub(super) mod issue_memory;
 pub(super) mod issued;
 pub(super) mod matrix;
+pub(super) mod monitor;
 pub(super) mod numerical;
 pub(super) mod operand_rows;
 pub(super) mod packet;

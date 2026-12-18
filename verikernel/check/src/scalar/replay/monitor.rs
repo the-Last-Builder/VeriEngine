@@ -1,0 +1,190 @@
+//! Bind one CTA's bounded register streams and physical row table to every
+//! extension of the service prefix. No future instruction is an input.
+use super::{
+    fragments::shared::Key,
+    operand_rows::coverage as rows,
+    retirement::proxy::{streams::Streams, table::Table, Error, Release},
+    witness::Invocation,
+    *,
+};
+use verikernel_model::{
+    launch::placement::Placement,
+    satisfaction::grouped::{
+        barrier::Cta,
+        publication::{Access, Issue},
+        realization::{
+            self,
+            dispatch::{
+                self, run,
+                timeline::{self, extension::*, *},
+            },
+        },
+    },
+    warp::retirement::{proxy::*, *},
+};
+
+pub(super) mod selection;
+
+verus! {
+
+pub(super) struct Monitor {
+    streams: Streams,
+    table: Table,
+}
+
+pub(super) open spec fn aligned_positions(ss: &Streams, b: Cta, r: run::Trace) -> bool {
+    &&& ss.view().len() == r.live.xs.len() == histories(b, r).len()
+    &&& forall|h: int|
+        0 <= h < r.live.xs.len() ==> {
+            let (w, i, e) = #[trigger] ss.position(h);
+            &&& w == h && i == histories(b, r)[h].ops.len() && e == r.live.xs[h].visits.len()
+        }
+}
+
+impl Monitor {
+    pub(super) closed spec fn bound(
+        &self,
+        l: &CoreLaunch,
+        p: Placement,
+        b: Cta,
+        r: run::Trace,
+    ) -> bool {
+        &&& dispatch::coherent(r.live) && stamped(b, r)
+        &&& aligned_positions(&self.streams, b, r)
+        &&& forall|hs: Seq<History>| #[trigger]
+            extends(histories(b, r), hs) ==> {
+                &&& self.streams.represents(hs)
+                &&& rows::covered(l, p, &self.table, hs, histories(b, r))
+            }
+    }
+
+    pub(super) open spec fn follows(
+        &self,
+        k: &Prepared,
+        c: int,
+        done: Seq<int>,
+        x: Invocation,
+    ) -> bool {
+        let b = x.block(k, c);
+        let t = realization::trace(&k.launch, x.place, b, x.requests, done);
+        t is Some && self.bound(&k.launch, x.place, b, t->Some_0)
+    }
+
+    pub(super) fn new(n: usize) -> (out: Option<Self>)
+        ensures
+            out is Some ==> forall|l: &CoreLaunch, p: Placement, b: Cta|
+                b.warps == n ==> #[trigger] out->Some_0.bound(
+                    l,
+                    p,
+                    b,
+                    run::empty(realization::initial(b)),
+                ),
+    {
+        let ss = Streams::new(n)?;
+        let table = Table::empty();
+        let m = Monitor { streams: ss, table };
+        proof {
+            assert forall|l: &CoreLaunch, p: Placement, b: Cta|
+                b.warps == n implies #[trigger] m.bound(
+                l,
+                p,
+                b,
+                run::empty(realization::initial(b)),
+            ) by {
+                let z = realization::initial(b);
+                let r = run::empty(z);
+                timeline::lemma_start(b, z);
+                assert(z.seen == Map::<Issue, Access>::empty());
+                assert(aligned_positions(&ss, b, r));
+                let ps = histories(b, r);
+                assert forall|a: u32, s: Site| !#[trigger] attempted(ps, a, s) by {
+                    if s.warp < n {
+                        assert(ps[s.warp as int] == blank());
+                    }
+                }
+                assert forall|hs: Seq<History>| #[trigger] extends(ps, hs) implies ss.represents(hs)
+                    && rows::covered(l, p, &table, hs, ps) by {
+                    rows::lemma_empty(l, p, &table, hs, ps);
+                }
+            }
+        }
+        Some(m)
+    }
+
+    /// Close the generation even when no row was touched in this sweep.
+    pub(super) fn release(&mut self, epoch: usize, pc: usize) -> (out: Result<(), Error>)
+        ensures
+            out is Ok ==> forall|l: &CoreLaunch, p: Placement, b: Cta, r: run::Trace| #[trigger]
+                old(self).bound(l, p, b, r) ==> final(self).bound(l, p, b, r),
+    {
+        hide(stamped);
+        hide(dispatch::coherent);
+        hide(aligned_positions);
+        let ss = self.streams.as_slice();
+        let Some(cut) = Release::check(ss, epoch, pc) else { return Err(Error::Position) };
+        let ghost before = *self;
+        self.table.close(&cut)?;
+        proof {
+            assert forall|l: &CoreLaunch, p: Placement, b: Cta, r: run::Trace| #[trigger]
+                before.bound(l, p, b, r) implies self.bound(l, p, b, r) by {
+                let ps = histories(b, r);
+                assert forall|hs: Seq<History>| #[trigger]
+                    extends(ps, hs) implies self.streams.represents(hs) && rows::covered(
+                    l,
+                    p,
+                    &self.table,
+                    hs,
+                    ps,
+                ) by {
+                    assert(before.streams.represents(hs));
+                    assert(cut.represents(hs));
+                    assert forall|past: spec_fn(Key) -> Seq<Site>, active: Set<Key>| #[trigger]
+                        before.table.represents(
+                            hs,
+                            rows::row_map(l, p),
+                            past,
+                            active,
+                        ) implies self.table.represents(
+                        hs,
+                        rows::row_map(l, p),
+                        past,
+                        Set::empty(),
+                    ) by {}
+                    rows::lemma_close(l, p, &before.table, &self.table, hs, ps);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn drained(&self) -> (ok: bool)
+        ensures
+            ok ==> forall|l: &CoreLaunch, p: Placement, b: Cta, r: run::Trace| #[trigger]
+                self.bound(l, p, b, r) ==> timeline::ordered(b, r),
+    {
+        hide(stamped);
+        hide(dispatch::coherent);
+        if !self.streams.drained() {
+            return false;
+        }
+        proof {
+            assert forall|l: &CoreLaunch, p: Placement, b: Cta, r: run::Trace| #[trigger]
+                self.bound(l, p, b, r) implies timeline::ordered(b, r) by {
+                let hs = histories(b, r);
+                lemma_self(b, r);
+                assert(self.streams.represents(hs));
+                assert forall|h: int| 0 <= h < hs.len() implies {
+                    let ops = (#[trigger] hs[h]).ops;
+                    &&& register_order(ops)
+                    &&& forall|j: int| #[trigger] issued(ops, j) ==> guaranteed(ops, j)
+                } by {
+                    assert(self.streams.position(h).1 == hs[h].ops.len());
+                }
+                rows::lemma_ordered(l, p, &self.table, hs);
+            }
+        }
+        true
+    }
+}
+
+} // verus!

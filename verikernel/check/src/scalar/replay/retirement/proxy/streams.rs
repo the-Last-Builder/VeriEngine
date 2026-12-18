@@ -309,6 +309,77 @@ mod tests {
     }
 
     #[test]
+    fn idle_release_preserves_the_last_producers_obligation_and_a_commit_is_not_a_wait() {
+        use crate::scalar::replay::monitor::Monitor;
+        use verikernel_model::ir::{FlatPtxLine::Inst, Reg32};
+
+        fn handoff(last_proxy: bool, wait: bool) -> Result<bool, Error> {
+            let mut ws = group();
+            let mut m = Monitor::new(ws.len()).unwrap();
+            let rows: Vec<_> = (0..128).map(|i| (0, 16 * i)).collect();
+            let store = Inst {
+                inst: StMatrixX4B16 {
+                    addr_r: Reg32 { id: 4 },
+                    vals_r4: [0, 1, 2, 3].map(|id| Reg32 { id }),
+                    trans: false,
+                },
+            };
+            let bar = Inst { inst: BarSync };
+            for h in 0..4 {
+                m.observe(&ws, h, 1, 0, &bar)?;
+                ws[h].steps += 1;
+            }
+            m.release(0, 0)?;
+            for h in 0..4 {
+                let a = m.observe(&ws, h, 1, 1, &store)?;
+                m.record(&a, &rows[32 * h..32 * (h + 1)], &[])?;
+                ws[h].steps += 1;
+                if h != 3 || last_proxy {
+                    m.observe(
+                        &ws,
+                        h,
+                        1,
+                        2,
+                        &Inst {
+                            inst: FenceProxyAsyncSharedCta,
+                        },
+                    )?;
+                    ws[h].steps += 1;
+                }
+                m.observe(&ws, h, 1, 3, &bar)?;
+                ws[h].steps += 1;
+            }
+            m.release(1, 3)?;
+            let mut collective = |pc, inst| {
+                let event = m.observe(&ws, 0, 4, pc, &Inst { inst })?;
+                if event.is_some() {
+                    m.record(&event, &rows, &rows[112..])?;
+                }
+                for w in &mut ws {
+                    w.steps += 1;
+                }
+                Ok::<(), Error>(())
+            };
+            collective(4, WgmmaFence)?;
+            collective(5, ss())?;
+            collective(6, WgmmaCommitGroup)?;
+            if wait {
+                collective(7, WgmmaWaitGroup { max_pending: 0 })?;
+            }
+            let done = m.drained();
+            for h in 0..4 {
+                m.observe(&ws, h, 1, 8, &bar)?;
+            }
+            m.release(2, 8)?;
+            Ok(done)
+        }
+
+        assert_eq!(handoff(true, true), Ok(true));
+        assert_eq!(handoff(false, true), Err(Error::MissingProxy));
+        assert_eq!(handoff(true, false), Err(Error::Pending));
+    }
+
+    #[test]
     fn each_round_is_local_and_commit_is_not_retirement() {
         let mut ws = group();
         let mut streams = Streams::new(ws.len()).unwrap();
