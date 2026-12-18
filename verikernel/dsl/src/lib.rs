@@ -66,11 +66,14 @@
 
 mod instructions;
 
-pub use instructions::{Def, Hint, Kernel, LoopState, Reg, SharedB8, Source, WgmmaAcc};
+pub use instructions::{
+    Def, Hint, Kernel, LoopState, Mbarrier, Reg, SharedB8, Source, TensorDescriptor, TensorMap,
+    WgmmaAcc,
+};
 pub use verikernel_format::hint::{Hints, Represents};
 use verikernel_format::{WireError, freeze_launch, freeze_program, freeze_spec};
 pub use verikernel_model::ir::{Pred, Reg32, Reg64, RegF32, SpecialReg};
-pub use verikernel_model::launch::{CmpOp, TargetArch};
+pub use verikernel_model::launch::{CmpOp, SwizzleKind, TargetArch};
 use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr};
 use verimath::{Frozen, OpSpec, Storage, definition::Function};
 
@@ -86,6 +89,13 @@ pub enum Error {
     InvalidWgmmaPending(u32),
     DuplicateDestination,
     NestedSharedDeclaration,
+    NestedTensorMapDeclaration,
+    InvalidTensorMapShape,
+    ShortBarrierRegion,
+    InvalidArrivalCount(u32),
+    InvalidTransactionSize(u32),
+    InvalidParity(u32),
+    InvalidBulkPending(u32),
     EmptySharedRegion,
     InvalidLoopState,
     LoopInvariant,
@@ -127,15 +137,11 @@ impl<'a> Launch<'a> {
         let mut params = Vec::with_capacity(s.domain.buffers.len());
         for i in 0..s.domain.buffers.len() {
             let param_id = u32::try_from(i).map_err(|_| Error::Capacity)?;
-            let mut name = format!("arg_{param_id}");
-            if name == self.entry {
-                name.push('_');
-            }
-            params.push(CoreParamDecl {
+            params.push(parameter(
+                self.entry.as_bytes(),
                 param_id,
-                name: name.into_bytes(),
-                kind: CoreParamKind::Ptr { buf_id: param_id },
-            });
+                CoreParamKind::Ptr { buf_id: param_id },
+            ));
         }
         Ok(CoreLaunch {
             entry_name: self.entry.as_bytes().to_vec(),
@@ -150,6 +156,18 @@ impl<'a> Launch<'a> {
             tensor_maps: vec![],
             shared_regions: vec![],
         })
+    }
+}
+
+fn parameter(entry: &[u8], param_id: u32, kind: CoreParamKind) -> CoreParamDecl {
+    let mut name = format!("arg_{param_id}");
+    if name.as_bytes() == entry {
+        name.push('_');
+    }
+    CoreParamDecl {
+        param_id,
+        name: name.into_bytes(),
+        kind,
     }
 }
 
