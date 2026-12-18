@@ -15,9 +15,9 @@
 //! Register and predicate instructions: `LoadParamU32`, `LoadParamU64`, `ReadSpecial`,
 //! `MovU32`, `MovF32`, `AddU32`, `SubU32`, `MulLoU32`, `MadLoU32`, `MinU32`, `ShlB32`,
 //! `ShrU32`, `AndB32`, `XorB32`, `SelpU32`, `SelpF32`, `CvtU64U32`, `AddU64`, `AddU64Imm`,
-//! `MulWideU32`, and `SetpU32`. Arithmetic is exact modular wrapping on declared widths;
-//! bitwise operations are defined arithmetically over the 32 bits and are fully interpreted
-//! by the default SMT logic. `ShlB32` and `ShrU32` return zero for shifts of 32 or more.
+//! `OrB64Imm`, `MulWideU32`, and `SetpU32`. Arithmetic is exact modular wrapping on declared
+//! widths; bitwise operations are defined arithmetically over 32 or 64 bits and are fully
+//! interpreted by the default SMT logic. `ShlB32` and `ShrU32` return zero for shifts of 32 or more.
 //! Reading an uninitialized register or predicate faults. Reading an out-of-range register
 //! operand faults.
 //!
@@ -291,6 +291,21 @@ pub open spec fn spec_xor_low(a: int, b: int, bits: nat) -> int
             0
         };
         lo + 2 * spec_xor_low(a / 2, b / 2, (bits - 1) as nat)
+    }
+}
+
+pub open spec fn spec_or_low(a: int, b: int, bits: nat) -> int
+    decreases bits,
+{
+    if bits == 0 {
+        0
+    } else {
+        let lo: int = if a % 2 == 1 || b % 2 == 1 {
+            1
+        } else {
+            0
+        };
+        lo + 2 * spec_or_low(a / 2, b / 2, (bits - 1) as nat)
     }
 }
 
@@ -764,6 +779,16 @@ pub open spec fn spec_eval_add_u64_imm(s: ThreadState, lhs_rd: Reg64, imm64: u64
     }
 }
 
+pub open spec fn spec_eval_or_b64_imm(s: ThreadState, src_rd: Reg64, imm64: u64) -> Result<
+    int,
+    StepFault,
+> {
+    match spec_current_rd(s, src_rd) {
+        Err(f) => Err(f),
+        Ok(a) => Ok(spec_or_low(a, imm64 as int, 64)),
+    }
+}
+
 // Two unsigned 32-bit operands have product at most (2^32 - 1)^2, so the
 // wide result retains the high half discarded by MulLoU32. A later AddU64
 // of a base address can still wrap, as in the access sequence in address.rs.
@@ -945,6 +970,7 @@ pub open spec fn spec_transport_inst(inst: KernelInst) -> bool {
         | KernelInst::CvtU64U32 { .. }
         | KernelInst::AddU64 { .. }
         | KernelInst::AddU64Imm { .. }
+        | KernelInst::OrB64Imm { .. }
         | KernelInst::MulWideU32 { .. }
         | KernelInst::SetpU32 { .. }
         | KernelInst::LdGlobalF32 { .. }
@@ -1032,6 +1058,9 @@ pub open spec fn spec_exec_inst(inst: KernelInst, ctx: ThreadContext, s: ThreadS
         },
         KernelInst::AddU64Imm { dst_rd, lhs_rd, imm64 } => {
             spec_commit_rd(s, dst_rd, spec_eval_add_u64_imm(s, lhs_rd, imm64))
+        },
+        KernelInst::OrB64Imm { dst_rd, src_rd, imm64 } => {
+            spec_commit_rd(s, dst_rd, spec_eval_or_b64_imm(s, src_rd, imm64))
         },
         KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => {
             spec_commit_rd(s, dst_rd, spec_eval_mul_wide_u32(s, lhs_r, rhs_u32))
@@ -2098,6 +2127,73 @@ proof fn lemma_xor_b32_bounded(a: int, b: int)
     vstd::arithmetic::div_mod::lemma_mod_bound(spec_xor_low(a, b, 32), 4294967296);
 }
 
+// Use a wider bound so 2^64 itself is representable. Dropping the low pair
+// leaves two words that fit in one fewer bit, even when bit 63 was set.
+proof fn lemma_or_low(a: u64, b: u64, bits: u32)
+    requires
+        bits <= 64,
+        a < (1u128 << bits),
+        b < (1u128 << bits),
+    ensures
+        (a | b) == spec_or_low(a as int, b as int, bits as nat),
+    decreases bits,
+{
+    if bits == 0 {
+        assert(1u128 << 0 == 1) by (bit_vector);
+        assert((0u64 | 0u64) == 0) by (bit_vector);
+    } else {
+        let hi_a = (a / 2) as u64;
+        let hi_b = (b / 2) as u64;
+        let rest = (bits - 1) as u32;
+        assert(hi_a < (1u128 << rest) && hi_b < (1u128 << rest)) by (bit_vector)
+            requires
+                1 <= bits <= 64,
+                rest == bits - 1,
+                a < (1u128 << bits),
+                b < (1u128 << bits),
+                hi_a == a / 2,
+                hi_b == b / 2,
+        ;
+        lemma_or_low(hi_a, hi_b, rest);
+        assert((a | b) / 2 == (hi_a | hi_b)) by (bit_vector)
+            requires
+                hi_a == a / 2,
+                hi_b == b / 2,
+        ;
+        assert(((a | b) % 2 == 1) == (a % 2 == 1 || b % 2 == 1)) by (bit_vector);
+    }
+}
+
+proof fn lemma_or_b64(a: u64, b: u64)
+    ensures
+        (a | b) == spec_or_low(a as int, b as int, 64),
+{
+    assert(1u128 << 64 == 18446744073709551616) by (bit_vector);
+    lemma_or_low(a, b, 64);
+}
+
+/// Relate native OR to the complete register update. The source names a
+/// pre-state value, including when the destination is the same register.
+pub proof fn lemma_exec_or_b64_imm(
+    ctx: ThreadContext,
+    s: ThreadState,
+    dst_rd: Reg64,
+    src_rd: Reg64,
+    x: u64,
+    imm64: u64,
+)
+    requires
+        dst_rd.id < s.rd.len(),
+        src_rd.id < s.rd.len(),
+        s.rd[src_rd.id as int] == Some(x as int),
+    ensures
+        spec_exec_inst(KernelInst::OrB64Imm { dst_rd, src_rd, imm64 }, ctx, s) == Ok(
+            spec_set_rd(s, dst_rd.id, (x | imm64) as int),
+        ),
+{
+    lemma_or_b64(x, imm64);
+}
+
 proof fn lemma_min_u32_bounded(a: int, b: int)
     requires
         0 <= a < 4294967296,
@@ -2674,6 +2770,13 @@ pub proof fn lemma_exec_inst_result_well_formed(
             }
             lemma_commit_rd_preserves_shape(s, dst_rd, spec_eval_add_u64_imm(s, lhs_rd, imm64));
         },
+        KernelInst::OrB64Imm { dst_rd, src_rd, imm64 } => {
+            lemma_current_rd_bounded(s, src_rd);
+            if let Ok(a) = spec_current_rd(s, src_rd) {
+                lemma_or_b64(a as u64, imm64);
+            }
+            lemma_commit_rd_preserves_shape(s, dst_rd, spec_eval_or_b64_imm(s, src_rd, imm64));
+        },
         KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => {
             lemma_current_r_bounded(s, lhs_r);
             lemma_read_u32_operand_bounded(rhs_u32, s.r);
@@ -2740,7 +2843,6 @@ pub proof fn lemma_unsupported_inst_faults(inst: KernelInst, ctx: ThreadContext,
     match inst {
         KernelInst::LoadParamTensorMap { .. }
         | KernelInst::SmemBase { .. }
-        | KernelInst::OrB64Imm { .. }
         | KernelInst::Ex2ApproxF32 { .. }
         | KernelInst::RcpApproxFtzF32 { .. }
         | KernelInst::CvtRnBf16x2F32 { .. }
@@ -3802,6 +3904,100 @@ proof fn example_wide_arithmetic() {
     assert(spec_is_next(lines, ctx, s3));
     let s4 = spec_next_state(lines, ctx, s3);
     assert(s4.rd[3] == Some(30064771065));
+}
+
+spec fn ex_or_stmt(site_id: u32, dst: u32, src: u32, imm64: u64) -> KernelStmt {
+    KernelStmt::Inst {
+        site_id,
+        inst: KernelInst::OrB64Imm { dst_rd: ex_rd(dst), src_rd: ex_rd(src), imm64 },
+    }
+}
+
+// Start with no initialized registers. The second OR overlaps both the
+// high and low bits of its source, distinguishing OR from addition and XOR.
+proof fn example_or_b64_imm() {
+    hide(spec_lower_body);
+    hide(spec_exec_inst);
+    let body = seq![
+        KernelStmt::Inst {
+            site_id: 0,
+            inst: KernelInst::MovU32 { dst_r: ex_reg(0), src_u32: ex_imm(0) },
+        },
+        KernelStmt::Inst {
+            site_id: 1,
+            inst: KernelInst::CvtU64U32 { dst_rd: ex_rd(0), src_r: ex_reg(0) },
+        },
+        ex_or_stmt(2, 1, 0, 0x8000000000000003),
+        ex_or_stmt(3, 1, 1, 0x8000000000000005),
+        ex_or_stmt(4, 0, 1, u64::MAX),
+        ex_or_stmt(5, 1, 0, 0),
+    ];
+    let lines = spec_lower_body(body, 1) + seq![FlatPtxLine::Ret];
+    assert(lines =~= seq![
+        ex_inst(body[0]->Inst_inst),
+        ex_inst(body[1]->Inst_inst),
+        ex_inst(body[2]->Inst_inst),
+        ex_inst(body[3]->Inst_inst),
+        ex_inst(body[4]->Inst_inst),
+        ex_inst(body[5]->Inst_inst),
+        FlatPtxLine::Ret,
+    ]) by {
+        reveal_with_fuel(spec_lower_body, 7);
+    }
+    let ctx = ex_zero_context();
+    let s0 = spec_initial_state_for_counts(0, 0, 1, 2, 0, Map::empty());
+    let s1 = spec_with_pc(spec_set_r(s0, 0, 0), 1);
+    let s2 = spec_with_pc(spec_set_rd(s1, 0, 0), 2);
+    assert(spec_step(lines, ctx, s0) == StepOutcome::Next(s1)) by {
+        reveal(spec_exec_inst);
+    }
+    assert(spec_step(lines, ctx, s1) == StepOutcome::Next(s2)) by {
+        reveal(spec_exec_inst);
+    }
+
+    assert((0u64 | 0x8000000000000003u64) == 0x8000000000000003) by (bit_vector);
+    lemma_exec_or_b64_imm(ctx, s2, ex_rd(1), ex_rd(0), 0, 0x8000000000000003);
+    let s3 = spec_with_pc(spec_set_rd(s2, 1, 0x8000000000000003), 3);
+    assert(spec_step(lines, ctx, s2) == StepOutcome::Next(s3));
+    assert(spec_step_mem_event(lines, ctx, s2, 2) == None);
+
+    assert((0x8000000000000003u64 | 0x8000000000000005u64) == 0x8000000000000007) by (bit_vector);
+    lemma_exec_or_b64_imm(ctx, s3, ex_rd(1), ex_rd(1), 0x8000000000000003, 0x8000000000000005);
+    let s4 = spec_with_pc(spec_set_rd(s3, 1, 0x8000000000000007), 4);
+    assert(spec_step(lines, ctx, s3) == StepOutcome::Next(s4));
+    assert(spec_step_mem_event(lines, ctx, s3, 3) == None);
+
+    assert((0x8000000000000007u64 | u64::MAX) == u64::MAX) by (bit_vector);
+    lemma_exec_or_b64_imm(ctx, s4, ex_rd(0), ex_rd(1), 0x8000000000000007, u64::MAX);
+    let s5 = spec_with_pc(spec_set_rd(s4, 0, u64::MAX as int), 5);
+    assert(spec_step(lines, ctx, s4) == StepOutcome::Next(s5));
+    assert((u64::MAX | 0u64) == u64::MAX) by (bit_vector);
+    lemma_exec_or_b64_imm(ctx, s5, ex_rd(1), ex_rd(0), u64::MAX, 0);
+    let s6 = spec_with_pc(spec_set_rd(s5, 1, u64::MAX as int), 6);
+    assert(spec_step(lines, ctx, s5) == StepOutcome::Next(s6));
+    assert(spec_step(lines, ctx, s6) == StepOutcome::Terminated(s6));
+}
+
+proof fn example_or_b64_faults() {
+    reveal_with_fuel(spec_lower_body, 2);
+    let ctx = ex_zero_context();
+    let s = spec_initial_state_for_counts(0, 0, 0, 1, 0, Map::empty());
+    let uninit = spec_lower_body(seq![ex_or_stmt(0, 0, 0, u64::MAX)], 1);
+    assert(spec_step(uninit, ctx, s) == StepOutcome::Faulted(
+        s,
+        StepFault::UninitializedRegister { bank: RegisterBank::R64, id: 0 },
+    ));
+    let bad_src = spec_lower_body(seq![ex_or_stmt(0, 0, 1, 0)], 1);
+    assert(spec_step(bad_src, ctx, s) == StepOutcome::Faulted(
+        s,
+        StepFault::OperandOutOfRange { bank: RegisterBank::R64, id: 1 },
+    ));
+    // Destination validity takes precedence over an uninitialized source.
+    let bad_dst = spec_lower_body(seq![ex_or_stmt(0, 2, 0, 0)], 1);
+    assert(spec_step(bad_dst, ctx, s) == StepOutcome::Faulted(
+        s,
+        StepFault::OperandOutOfRange { bank: RegisterBank::R64, id: 2 },
+    ));
 }
 
 /// Store writes four little-endian bytes and initializes exactly those byte addresses.

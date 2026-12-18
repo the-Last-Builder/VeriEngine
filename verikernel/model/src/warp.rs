@@ -15,8 +15,10 @@ use crate::operational::*;
 use vstd::prelude::*;
 
 mod controls;
+pub mod descriptor;
 pub mod matrix;
 pub mod product;
+pub mod retirement;
 pub mod rounds;
 pub mod shuffle;
 

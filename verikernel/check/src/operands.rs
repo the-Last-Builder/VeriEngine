@@ -1,7 +1,7 @@
 //! Structural operand and target checks. An error indicates an invalid or unsupported operand,
 //! not a counterexample to an operator specification.
 use crate::profile::{target_supports_setmaxnreg, target_supports_wgmma};
-use verikernel_format::emit::{find_shared_decl, MAX_STMT_DEPTH};
+use verikernel_format::emit::{find_shared_decl, wgmma_bf16_shape, MAX_STMT_DEPTH};
 use verikernel_model::hardware::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, CoreTensorMapDecl};
@@ -362,18 +362,6 @@ fn valid_tma_rank(l: &CoreLaunch, id: u32, rank: usize) -> (ok: bool)
     }
 }
 
-/// Widths supported by the BF16 warpgroup operand model.
-pub open spec fn spec_supported_wgmma_width(n: u32) -> bool {
-    matches!(n, 8 | 16 | 32 | 64 | 128 | 256)
-}
-
-fn supported_wgmma_width(n: u32) -> (ok: bool)
-    ensures
-        ok == spec_supported_wgmma_width(n),
-{
-    matches!(n, 8 | 16 | 32 | 64 | 128 | 256)
-}
-
 pub open spec fn spec_inst_contract_valid(l: &CoreLaunch, inst: &KernelInst) -> bool {
     match inst {
         KernelInst::LoadParamU32 { param_id, .. } => match spec_find_param_decl(l, *param_id) {
@@ -416,12 +404,12 @@ pub open spec fn spec_inst_contract_valid(l: &CoreLaunch, inst: &KernelInst) -> 
         KernelInst::SetMaxNReg { regs, .. } => l.target_arch.spec_supports_setmaxnreg() && 24
             <= *regs <= 256 && *regs % 8 == 0,
         KernelInst::WgmmaFence
-        | KernelInst::WgmmaCommitGroup
-        | KernelInst::WgmmaWaitGroup { .. } => l.target_arch.spec_supports_wgmma(),
+        | KernelInst::WgmmaCommitGroup => l.target_arch.spec_supports_wgmma(),
+        KernelInst::WgmmaWaitGroup { max_pending } => l.target_arch.spec_supports_wgmma()
+            && *max_pending <= WGMMA_MAX_PENDING,
         KernelInst::WgmmaMmaAsyncSsBf16 { n_dim, d_regs, .. }
         | KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, d_regs, .. } => {
-            l.target_arch.spec_supports_wgmma() && spec_supported_wgmma_width(*n_dim)
-                && d_regs@.len() * 2 == *n_dim
+            l.target_arch.spec_supports_wgmma() && spec_wgmma_bf16_shape(*n_dim, d_regs@.len())
         },
         _ => true,
     }
@@ -508,15 +496,16 @@ fn validate_inst(p: &KernelProgram, l: &CoreLaunch, inst: &KernelInst, site: u32
             if !target_supports_wgmma(l.target_arch) {
                 return Err(operand_error(site, OperandIssue::UnsupportedArchFeature));
             }
+            if matches!(inst, KernelInst::WgmmaWaitGroup { max_pending } if *max_pending > WGMMA_MAX_PENDING) {
+                return Err(operand_error(site, OperandIssue::UnsupportedInstructionPattern));
+            }
         },
         KernelInst::WgmmaMmaAsyncSsBf16 { n_dim, d_regs, .. }
         | KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, d_regs, .. } => {
             if !target_supports_wgmma(l.target_arch) {
                 return Err(operand_error(site, OperandIssue::UnsupportedArchFeature));
             }
-            if !supported_wgmma_width(*n_dim) || d_regs.len().checked_mul(2) != Some(
-                *n_dim as usize,
-            ) {
+            if !wgmma_bf16_shape(*n_dim, d_regs.len()) {
                 return Err(operand_error(site, OperandIssue::UnsupportedInstructionPattern));
             }
         },
@@ -804,6 +793,36 @@ mod tests {
         }
         l.target_arch = TargetArch::Sm90a;
         assert_eq!(check_inst(&l, mma(8, 4)), Ok(()));
+        for n in (8..=256).step_by(8) {
+            let regs = (0..n / 2).rev().map(|id| RegF32 { id }).collect();
+            let mut p = program(KernelInst::WgmmaMmaAsyncRsBf16 {
+                d_regs: regs,
+                a_r4: std::array::from_fn(|id| Reg32 { id: id as u32 }),
+                desc_b: Reg64 { id: 1 },
+                n_dim: n,
+                scale_d: false,
+                trans_b: false,
+            });
+            p.reg_f_count = n / 2;
+            assert_eq!(validate_program_regs_and_arch(&p, &l), Ok(()));
+        }
+        for (width, count) in [(0, 0), (264, 132), (24, 11), (24, 13)] {
+            assert_eq!(
+                check_inst(&l, mma(width, count)),
+                Err(OperandIssue::UnsupportedInstructionPattern)
+            );
+        }
+        for (count, expected) in [
+            (0, Ok(())),
+            (7, Ok(())),
+            (8, Err(OperandIssue::UnsupportedInstructionPattern)),
+            (u32::MAX, Err(OperandIssue::UnsupportedInstructionPattern)),
+        ] {
+            assert_eq!(
+                check_inst(&l, KernelInst::WgmmaWaitGroup { max_pending: count }),
+                expected
+            );
+        }
         assert_eq!(
             check_inst(&l, mma(12, 6)),
             Err(OperandIssue::UnsupportedInstructionPattern)

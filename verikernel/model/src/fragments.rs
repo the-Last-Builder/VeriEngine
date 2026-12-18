@@ -18,6 +18,8 @@ use crate::ir::*;
 use crate::launch::TargetArch;
 use vstd::prelude::*;
 
+pub mod warpgroup;
+
 verus! {
 
 // A group of four lanes covers one row modulo 8. Each lane contributes an

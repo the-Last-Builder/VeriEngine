@@ -201,14 +201,15 @@ pub open spec fn transfer(
     after: &AddrBank,
     inst: KernelInst,
 ) -> bool {
-    &&& (inst is MovU32 || inst is AddU32 || inst is MadLoU32)
+    &&& (inst is MovU32 || inst is AddU32 || inst is MadLoU32 || inst is AndB32 || inst is ShrU32
+        || inst is CvtU64U32 || inst is OrB64Imm)
     &&& forall|v: IdealValues, pre: ThreadState| #[trigger] ideal_transfer(inst, pre, v) == Some(v)
     &&& forall|s: &OpSpec, p: Placement, ctx: ThreadContext, pre: ThreadState| #[trigger]
         placed(s, l, p, before, ctx, pre) && admissible(l, p) ==> {
             let result = spec_exec_inst(inst, ctx, pre);
             &&& result is Ok
             &&& placed(s, l, p, after, ctx, result->Ok_0)
-            &&& result->Ok_0 == (ThreadState { r: result->Ok_0.r, ..pre })
+            &&& result->Ok_0 == (ThreadState { r: result->Ok_0.r, rd: result->Ok_0.rd, ..pre })
         }
 }
 
@@ -251,7 +252,7 @@ fn compute(bank: &AddrBank, inst: &KernelInst) -> (out: Option<(Reg32, u32, u32)
                 let Slot::Shared { region, offset } = slot(bank, *reg)? else { return None };
                 (*dst_r, region, offset, n)
             },
-            Slot::Packed => return None,
+            Slot::Packed | Slot::Encoded { .. } => return None,
         },
         KernelInst::MadLoU32 { dst_r, a_r, b_u32, c_r } => {
             let (a, b) = operands(bank, *a_r, *b_u32)?;
@@ -274,6 +275,10 @@ pub fn step(l: &CoreLaunch, bank: &mut AddrBank, inst: &KernelInst) -> (ok: bool
     hide(ideal_transfer);
     hide(binding);
     hide(admissible);
+    if matches!(inst, KernelInst::AndB32 { .. } | KernelInst::ShrU32 { .. }
+        | KernelInst::CvtU64U32 { .. } | KernelInst::OrB64Imm { .. }) {
+        return encoding::step(l, bank, inst);
+    }
     let Some((dst, region, offset)) = compute(bank, inst) else { return false };
     if !in_bounds(l, region, offset, 1) {
         return false;

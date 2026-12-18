@@ -277,6 +277,14 @@ fn check_tma(l: &CoreLaunch, id: u32, coords: Option<usize>) -> (res: Result<(),
     )
 }
 
+/// Check the common operand arity of the shared and register A forms.
+pub fn wgmma_bf16_shape(n: u32, slots: usize) -> (ok: bool)
+    ensures
+        ok == spec_wgmma_bf16_shape(n, slots as nat),
+{
+    (8..=256).contains(&n) && n % 8 == 0 && slots == (n / 2) as usize
+}
+
 pub open spec fn spec_inst_emittable(l: CoreLaunch, inst: KernelInst) -> bool {
     match inst {
         KernelInst::LoadParamU32 { param_id, .. }
@@ -294,8 +302,10 @@ pub open spec fn spec_inst_emittable(l: CoreLaunch, inst: KernelInst) -> bool {
         ) && spec_mbar(l, mbar),
         KernelInst::TmaStoreS2G { map_id, coords, .. } => spec_tma(l, map_id, Some(coords.len())),
         KernelInst::WgmmaMmaAsyncSsBf16 { n_dim, d_regs, .. }
-        | KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, d_regs, .. } => 8 <= n_dim <= 256 && n_dim % 8
-            == 0 && d_regs@.len() == n_dim / 2,
+        | KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, d_regs, .. } => spec_wgmma_bf16_shape(
+            n_dim,
+            d_regs@.len(),
+        ),
         _ => true,
     }
 }
@@ -338,10 +348,11 @@ fn check_inst(l: &CoreLaunch, inst: &KernelInst) -> (res: Result<(), EmitError>)
         ),
         KernelInst::WgmmaMmaAsyncSsBf16 { n_dim, d_regs, .. }
         | KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, d_regs, .. } => {
-            let n = *n_dim;
-            if !(8..=256).contains(&n) || n % 8 != 0 || d_regs.len() != (n / 2) as usize {
-                return Err(EmitError::InvalidWgmmaShape);
-            }
+            return if wgmma_bf16_shape(*n_dim, d_regs.len()) {
+                Ok(())
+            } else {
+                Err(EmitError::InvalidWgmmaShape)
+            };
         },
         _ => {},
     }
@@ -2553,6 +2564,34 @@ mod tests {
         assert!(text.contains("or.b64 %rd2, %rd2, 0x4000004000010000;"));
         assert!(text.contains("wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3}, %rd2, %rd3, 0, 1, 1, 0, 1;"));
         assert!(text.contains("{%r4, %r5, %r6, %r7}, %rd3, 1, 1, 1, 0;"));
+    }
+
+    #[test]
+    fn assemble_wgmma_non_power_of_two_width() {
+        let mut body = load_tile();
+        body.extend([
+            inst(WgmmaFence),
+            inst(WgmmaMmaAsyncRsBf16 {
+                d_regs: (0..12).rev().map(f).collect(),
+                a_r4: [r(4), r(5), r(6), r(7)],
+                desc_b: rd(1),
+                n_dim: 24,
+                scale_d: false,
+                trans_b: false,
+            }),
+            inst(WgmmaCommitGroup),
+            inst(WgmmaWaitGroup { max_pending: 7 }),
+            inst(WgmmaWaitGroup { max_pending: 0 }),
+            inst(StGlobalF32 {
+                addr_rd: rd(0),
+                val_f: f(11),
+            }),
+        ]);
+        let mut p = program(body);
+        p.reg_f_count = 12;
+        let text = assemble(&launch(TargetArch::Sm90a), &p, "sm_90a");
+        assert!(text.contains("m64n24k16.f32.bf16.bf16 {%f11, %f10, %f9"));
+        assert!(text.contains("wgmma.wait_group.sync.aligned 7;"));
     }
 
     #[test]

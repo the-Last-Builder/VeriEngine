@@ -37,6 +37,7 @@ fn supported(inst: &KernelInst) -> (ok: bool)
         | KernelInst::CvtU64U32 { .. }
         | KernelInst::AddU64 { .. }
         | KernelInst::AddU64Imm { .. }
+        | KernelInst::OrB64Imm { .. }
         | KernelInst::MulWideU32 { .. }
         | KernelInst::SetpU32 { .. }
         | KernelInst::LdGlobalF32 { .. }
