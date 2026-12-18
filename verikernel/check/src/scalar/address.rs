@@ -1,5 +1,5 @@
 //! Exact integers, predicates, relative pointers and opaque packed words for one thread.
-//! Pointers need not be aligned until a word access. No absolute base is chosen.
+//! Intermediate pointers can be unaligned. Resolution uses the declared element width.
 use verikernel_model::effects::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
@@ -8,6 +8,7 @@ use verikernel_model::operational::*;
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::domain::*;
 use verimath_check::numerics::affine::Cell;
+use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{Extent, OpSpec, Storage};
 use vstd::prelude::*;
@@ -46,11 +47,17 @@ pub struct AddrBank {
     p: Vec<Option<bool>>,
 }
 
+spec fn span(s: &OpSpec, b: u32) -> int {
+    element::address(buffer_dtype_at(s, b as int), 0, vector_len(s, b as int))
+}
+
 spec fn valid(s: &OpSpec, w: Word) -> bool {
     match w {
         Word::Integer(_) => true,
-        Word::Pointer { buffer, offset } => buffer < s.domain.buffers@.len() && offset < 4
-            * vector_len(s, buffer as int),
+        Word::Pointer { buffer, offset } => buffer < s.domain.buffers@.len() && offset < span(
+            s,
+            buffer,
+        ),
     }
 }
 
@@ -66,8 +73,7 @@ spec fn bases(s: &OpSpec, ctx: ThreadContext) -> bool {
     &&& forall|b: u32|
         b < s.domain.buffers@.len() ==> {
             &&& ctx.params_u64.dom().contains(b)
-            &&& (#[trigger] ctx.params_u64[b]) as int + 4 * vector_len(s, b as int)
-                <= 18446744073709551616
+            &&& (#[trigger] ctx.params_u64[b]) as int + span(s, b) <= 18446744073709551616
         }
 }
 
@@ -269,26 +275,45 @@ pub(super) proof fn lemma_predicate(
 {
 }
 
-pub closed spec fn resolves(bank: &AddrBank, reg: Reg64, c: Cell) -> bool {
+pub closed spec fn resolves(s: &OpSpec, bank: &AddrBank, reg: Reg64, d: Storage, c: Cell) -> bool {
+    &&& c.buffer < s.domain.buffers@.len()
+    &&& element::supported(d)
+    &&& buffer_dtype_at(s, c.buffer as int) == d
     &&& reg.id < bank.rd@.len()
     &&& bank.rd@[reg.id as int] == Some(
-        Wide::Plain(Word::Pointer { buffer: c.buffer, offset: (4 * c.index) as u64 }),
+        Wide::Plain(
+            Word::Pointer {
+                buffer: c.buffer,
+                offset: element::address(d, 0, c.index as int) as u64,
+            },
+        ),
     )
 }
 
-/// Resolution alone says nothing about access permissions or initialization.
-pub fn cell(bank: &AddrBank, reg: Reg64) -> (res: Option<Cell>)
+/// Resolve a pointer in the storage requested by the instruction. Byte
+/// alignment alone cannot distinguish formats or justify permissions.
+pub fn cell(s: &OpSpec, bank: &AddrBank, reg: Reg64, d: Storage) -> (res: Option<Cell>)
     ensures
-        res is Some ==> resolves(bank, reg, res->Some_0),
+        res is Some ==> resolves(s, bank, reg, d, res->Some_0),
 {
     if reg.id as usize >= bank.rd.len() {
         return None;
     }
-    match bank.rd[reg.id as usize] {
-        Some(Wide::Plain(Word::Pointer { buffer, offset })) if offset % 4 == 0 && offset / 4
-            <= u32::MAX as u64 => { Some(Cell { buffer, index: (offset / 4) as u32 }) },
-        _ => None,
+    let Some(Wide::Plain(Word::Pointer { buffer, offset })) = bank.rd[reg.id as usize] else {
+        return None;
+    };
+    if buffer as usize >= s.domain.buffers.len() {
+        return None;
     }
+    let index = match (s.domain.buffers[buffer as usize].dtype, d) {
+        (Storage::F32, Storage::F32) if offset % 4 == 0 => offset / 4,
+        (Storage::Bf16, Storage::Bf16) if offset % 2 == 0 => offset / 2,
+        _ => return None,
+    };
+    if index > u32::MAX as u64 {
+        return None;
+    }
+    Some(Cell { buffer, index: index as u32 })
 }
 
 pub proof fn lemma_cell(
@@ -297,18 +322,26 @@ pub proof fn lemma_cell(
     ctx: ThreadContext,
     pre: ThreadState,
     reg: Reg64,
+    d: Storage,
     c: Cell,
 )
     requires
-        static_f32(s),
+        static_vectors(s),
         represented(s, bank, ctx, pre),
-        resolves(bank, reg, c),
+        resolves(s, bank, reg, d, c),
     ensures
         c.buffer < s.domain.buffers@.len(),
         c.index < vector_len(s, c.buffer as int),
-        spec_current_rd(pre, reg) == Ok(f32_address(ctx, c.buffer, seq![c.index as int])),
+        element::supported(d),
+        buffer_dtype_at(s, c.buffer as int) == d,
+        spec_current_rd(pre, reg) == Ok(element::at(s, ctx, c.buffer, seq![c.index as int])),
 {
-    assert(valid(s, Word::Pointer { buffer: c.buffer, offset: (4 * c.index) as u64 }));
+    let offset = element::address(d, 0, c.index as int);
+    assert(valid(s, Word::Pointer { buffer: c.buffer, offset: offset as u64 }));
+    if d is F32 {
+    } else {
+        assert(d is Bf16);
+    }
 }
 
 fn slot(bank: &AddrBank, reg: Reg32) -> (res: Option<Slot>)
@@ -380,13 +413,18 @@ fn pointer(s: &OpSpec, buffer: u32, offset: u64) -> (res: Option<Word>)
         return None;
     }
     let decl = &s.domain.buffers[buffer as usize];
-    if !matches!(decl.dtype, Storage::F32) || decl.shape.len() != 1 {
+    if decl.shape.len() != 1 {
         return None;
     }
-    match decl.shape[0] {
-        Extent::Const { val } if val <= 4294967296 && offset / 4 < val => Some(
-            Word::Pointer { buffer, offset },
-        ),
+    let Extent::Const { val } = decl.shape[0] else {
+        return None;
+    };
+    if val > 4294967296 {
+        return None;
+    }
+    match decl.dtype {
+        Storage::F32 if offset / 4 < val => Some(Word::Pointer { buffer, offset }),
+        Storage::Bf16 if offset / 2 < val => Some(Word::Pointer { buffer, offset }),
         _ => None,
     }
 }
@@ -570,7 +608,8 @@ pub closed spec fn transfer(
     coords: ThreadCoords,
     inst: KernelInst,
 ) -> bool {
-    &&& !(inst is LdGlobalF32 || inst is StGlobalF32)
+    &&& !(inst is LdGlobalF32 || inst is StGlobalF32 || inst is LdGlobalBf16ToF32
+        || inst is StGlobalF32AsBf16)
     &&& forall|v: IdealValues, pre: ThreadState| #[trigger] ideal_transfer(inst, pre, v) == Some(v)
     &&& forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
         represented(s, before, ctx, pre) && bases(s, ctx) && ctx.coords == coords ==> {
@@ -740,12 +779,13 @@ pub proof fn lemma_step(
     v: IdealValues,
 )
     requires
-        static_f32(s),
-        f32_binding(s, inp, params, ctx, mem),
+        static_vectors(s),
+        element::ownership::binding(s, inp, params, ctx, mem),
         represented(s, before, ctx, pre),
         transfer(s, before, after, ctx.coords, inst),
     ensures
-        !(inst is LdGlobalF32 || inst is StGlobalF32),
+        !(inst is LdGlobalF32 || inst is StGlobalF32 || inst is LdGlobalBf16ToF32
+            || inst is StGlobalF32AsBf16),
         ideal_transfer(inst, pre, v) == Some(v),
         spec_exec_inst(inst, ctx, pre) is Ok,
         ({
@@ -762,13 +802,11 @@ pub proof fn lemma_step(
     hide(input_valid);
     assert forall|b: u32| b < s.domain.buffers@.len() implies {
         &&& ctx.params_u64.dom().contains(b)
-        &&& (#[trigger] ctx.params_u64[b]) as int + 4 * vector_len(s, b as int)
-            <= 18446744073709551616
+        &&& (#[trigger] ctx.params_u64[b]) as int + span(s, b) <= 18446744073709551616
     } by {
         lemma_vector_shape(s, inp, b as int);
-        lemma_f32_buffer_id(s, inp, params, ctx, mem, b as int);
-        assert(params[b as int].param_id == b);
-        assert(f32_end(s, inp, ctx, b) <= 18446744073709551616);
+        assert(binding::interval(s, inp, ctx, b));
+        assert(element::end(s, inp, ctx, b) == ctx.params_u64[b] as int + span(s, b));
     }
     assert(bases(s, ctx));
     let post = spec_exec_inst(inst, ctx, pre)->Ok_0;
@@ -806,8 +844,8 @@ pub proof fn lemma_next(
     index: nat,
 )
     requires
-        static_f32(s),
-        f32_binding(s, inp, params, ctx, mem),
+        static_vectors(s),
+        element::ownership::binding(s, inp, params, ctx, mem),
         represented(s, before, ctx, pre),
         transfer(s, before, after, ctx.coords, inst),
         pre.pc < lines.len(),
@@ -967,7 +1005,7 @@ mod tests {
             assert_eq!(lookup(&b, TMP, 63, 15), Some((7, 2096)));
             assert_eq!(lookup(&b, TMP, 64, 0), None);
             assert_eq!(lookup(&b, BASE, 0, 0), None);
-            assert_eq!(cell(&b, TMP), None);
+            assert_eq!(cell(&s, &b, TMP, Storage::F32), None);
             assert!(read_rd(&b, TMP).is_none());
             let load = LoadParamU64 {
                 dst_rd: TMP,
@@ -976,7 +1014,7 @@ mod tests {
             step(&s, &mut b, unit_coords(), &load).unwrap();
             assert_eq!(lookup(&b, TMP, 0, 0), None);
             assert_eq!(
-                cell(&b, TMP),
+                cell(&s, &b, TMP, Storage::F32),
                 Some(Cell {
                     buffer: 0,
                     index: 0
@@ -988,7 +1026,7 @@ mod tests {
                 &fields(TMP, (16 << 32) | (1 << 63))
             ));
             assert_eq!(lookup(&b, TMP, 0, 0), None);
-            assert_eq!(cell(&b, TMP), None);
+            assert_eq!(cell(&s, &b, TMP, Storage::F32), None);
         }
     }
 
@@ -1088,7 +1126,7 @@ mod tests {
             assert_eq!(predicate(&bank, pred), Some(true));
             assert_eq!(predicate(&bank, Pred { id: 1 }), None);
             assert_eq!(
-                cell(&bank, BASE),
+                cell(&s, &bank, BASE, Storage::F32),
                 Some(Cell {
                     buffer: 1,
                     index: 0
@@ -1236,10 +1274,10 @@ mod tests {
             Ok(())
         );
         assert_eq!(step(&s, &mut bank, unit_coords(), &advance(3)), Ok(()));
-        assert_eq!(cell(&bank, BASE), None);
+        assert_eq!(cell(&s, &bank, BASE, Storage::F32), None);
         assert_eq!(step(&s, &mut bank, unit_coords(), &advance(1)), Ok(()));
         assert_eq!(
-            cell(&bank, BASE),
+            cell(&s, &bank, BASE, Storage::F32),
             Some(Cell {
                 buffer: 0,
                 index: 1
@@ -1253,6 +1291,123 @@ mod tests {
             step(&s, &mut bank, unit_coords(), &advance(u64::MAX - 3)),
             Err(Issue::Unresolved)
         );
+    }
+
+    #[test]
+    fn declared_storage_governs_the_last_byte_and_last_cell() {
+        let mut s = vectors();
+        let mut bank = empty(0, 3, 0);
+        let load = LoadParamU64 {
+            dst_rd: BASE,
+            param_id: 1,
+        };
+        let advance = |imm64| AddU64Imm {
+            dst_rd: BASE,
+            lhs_rd: BASE,
+            imm64,
+        };
+        for (d, other, width) in [
+            (Storage::F32, Storage::Bf16, 4u64),
+            (Storage::Bf16, Storage::F32, 2),
+        ] {
+            s.domain.buffers[1].dtype = d;
+            step(&s, &mut bank, unit_coords(), &load).unwrap();
+            assert_eq!(cell(&s, &bank, BASE, other), None);
+            let last = Cell {
+                buffer: 1,
+                index: u32::MAX,
+            };
+            step(
+                &s,
+                &mut bank,
+                unit_coords(),
+                &advance(width * u32::MAX as u64),
+            )
+            .unwrap();
+            assert_eq!(cell(&s, &bank, BASE, d), Some(last));
+            assert_eq!(
+                step(&s, &mut bank, unit_coords(), &advance(width)),
+                Err(Issue::Unresolved)
+            );
+            assert_eq!(
+                step(&s, &mut bank, unit_coords(), &advance(u64::MAX)),
+                Err(Issue::Unresolved)
+            );
+            assert_eq!(cell(&s, &bank, BASE, d), Some(last));
+            step(&s, &mut bank, unit_coords(), &advance(width - 1)).unwrap();
+            assert_eq!(cell(&s, &bank, BASE, d), None);
+            assert_eq!(
+                step(&s, &mut bank, unit_coords(), &advance(1)),
+                Err(Issue::Unresolved)
+            );
+            assert_eq!(cell(&s, &bank, BASE, d), None);
+        }
+        s.domain.buffers[1].dtype = Storage::F16;
+        assert_eq!(
+            step(&s, &mut bank, unit_coords(), &load),
+            Err(Issue::Unresolved)
+        );
+        s.domain.buffers[1].dtype = Storage::Bf16;
+        for val in [0, 4294967297, u64::MAX] {
+            s.domain.buffers[1].shape[0] = Extent::Const { val };
+            assert_eq!(
+                step(&s, &mut bank, unit_coords(), &load),
+                Err(Issue::Unresolved)
+            );
+        }
+    }
+
+    #[test]
+    fn halfword_resolution_uses_declared_format_and_full_offset() {
+        let mut s = vectors();
+        s.domain.buffers[0].dtype = Storage::Bf16;
+        let mut bank = empty(0, 1, 0);
+        let mut raw = |w| {
+            bank.rd[0] = Some(w);
+            for d in [Storage::Bf16, Storage::F16, Storage::F32] {
+                assert_eq!(cell(&s, &bank, TMP, d), None);
+            }
+        };
+        raw(Wide::Plain(Word::Integer(2)));
+        raw(Wide::Descriptor {
+            region: 0,
+            relative: 0,
+        });
+        for offset in [1, 2u64 << 32, u64::MAX - 1] {
+            raw(Wide::Plain(Word::Pointer { buffer: 0, offset }));
+        }
+        step(
+            &s,
+            &mut bank,
+            unit_coords(),
+            &LoadParamU64 {
+                dst_rd: TMP,
+                param_id: 0,
+            },
+        )
+        .unwrap();
+        for expected in [
+            None,
+            Some(Cell {
+                buffer: 0,
+                index: 1,
+            }),
+        ] {
+            step(
+                &s,
+                &mut bank,
+                unit_coords(),
+                &AddU64Imm {
+                    dst_rd: TMP,
+                    lhs_rd: TMP,
+                    imm64: 1,
+                },
+            )
+            .unwrap();
+            assert_eq!(cell(&s, &bank, TMP, Storage::Bf16), expected);
+            assert_eq!(cell(&s, &bank, TMP, Storage::F16), None);
+            assert_eq!(cell(&s, &bank, TMP, Storage::F32), None);
+        }
     }
 
     #[test]
@@ -1307,7 +1462,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            cell(&bank, TMP),
+            cell(&s, &bank, TMP, Storage::F32),
             Some(Cell {
                 buffer: 1,
                 index: u32::MAX
@@ -1351,7 +1506,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(step(&s, &mut bank, unit_coords(), &product), Ok(()));
-        assert_eq!(cell(&bank, TMP), None);
+        assert_eq!(cell(&s, &bank, TMP, Storage::F32), None);
         assert_eq!(
             step(
                 &s,
@@ -1366,7 +1521,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            cell(&bank, BASE),
+            cell(&s, &bank, BASE, Storage::F32),
             Some(Cell {
                 buffer: 0,
                 index: 1
@@ -1792,7 +1947,7 @@ mod tests {
             ),
             Err(Issue::Unresolved)
         );
-        assert_eq!(cell(&bank, TMP), None);
-        assert_eq!(cell(&bank, BASE), None);
+        assert_eq!(cell(&s, &bank, TMP, Storage::F32), None);
+        assert_eq!(cell(&s, &bank, BASE, Storage::F32), None);
     }
 }

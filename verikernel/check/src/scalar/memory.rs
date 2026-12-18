@@ -11,7 +11,7 @@ use verikernel_model::operational::*;
 use verimath_check::graph::{domain::*, formula};
 use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::semantics::*;
-use verimath_model::opspec::OpSpec;
+use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
 verus! {
@@ -31,7 +31,7 @@ spec fn access(
     match inst {
         KernelInst::LdGlobalF32 { dst_f, addr_rd } => {
             let i = dst_f.id as int;
-            &&& address::resolves(addr, addr_rd, c)
+            &&& address::resolves(s, addr, addr_rd, Storage::F32, c)
             &&& coverage::recorded(s, beforew, c, false, afterw)
             &&& afterf == beforef
             &&& i < beforebank.len() && i < afterbank.len()
@@ -41,7 +41,7 @@ spec fn access(
         },
         KernelInst::StGlobalF32 { addr_rd, val_f } => {
             let i = val_f.id as int;
-            &&& address::resolves(addr, addr_rd, c)
+            &&& address::resolves(s, addr, addr_rd, Storage::F32, c)
             &&& coverage::recorded(s, beforew, c, true, afterw)
             &&& i < beforebank.len() && beforebank[i] is Some
             &&& afterbank == beforebank
@@ -91,7 +91,7 @@ pub fn step(
 {
     let c = match inst {
         KernelInst::LdGlobalF32 { dst_f, addr_rd } => {
-            let Some(c) = address::cell(addr, *addr_rd) else {
+            let Some(c) = address::cell(s, addr, *addr_rd, Storage::F32) else {
                 return false;
             };
             if !coverage::record(s, writes, c, false) {
@@ -106,7 +106,7 @@ pub fn step(
             c
         },
         KernelInst::StGlobalF32 { addr_rd, val_f } => {
-            let Some(c) = address::cell(addr, *addr_rd) else {
+            let Some(c) = address::cell(s, addr, *addr_rd, Storage::F32) else {
                 return false;
             };
             let Some(x) = registers::read(bank, *val_f) else {
@@ -175,6 +175,18 @@ pub proof fn lemma_next(
             let e = spec_step_mem_event(lines, ctx, pre, index)->Some_0;
             &&& post.pc == pre.pc + 1
             &&& address::represented(s, addr, ctx, post)
+            &&& forall|
+                l: &verikernel_model::launch::CoreLaunch,
+                p: verikernel_model::launch::placement::Placement,
+            | #[trigger]
+                address::placed(s, l, p, addr, ctx, pre) ==> address::placed(
+                    s,
+                    l,
+                    p,
+                    addr,
+                    ctx,
+                    post,
+                )
             &&& registers::represented(afterbank, formula::old_at(s, inp), post, u)
             &&& image::represented(s, inp, ctx, post, u, afterw, afterf)
             &&& coverage::tracking(s, inp, ctx, events.push(e), afterw)
@@ -193,7 +205,7 @@ pub proof fn lemma_next(
         | KernelInst::StGlobalF32 { addr_rd, .. } => addr_rd,
         _ => return,
     };
-    address::lemma_cell(s, addr, ctx, pre, rd, c);
+    address::lemma_cell(s, addr, ctx, pre, rd, Storage::F32, c);
     let p = seq![c.index as int];
     let a = f32_address(ctx, c.buffer, p);
     lemma_vector_index(s, inp, c.buffer as int, c.index as int);
@@ -260,7 +272,7 @@ mod tests {
     use super::*;
     use verikernel_model::ir::KernelInst::*;
     use verimath_model::opspec::{
-        Access, BufferDecl, Domain, Effects, Extent, Math, Mode, Numerics, Storage,
+        Access, BufferDecl, Domain, Effects, Extent, Math, Mode, Numerics,
     };
 
     const X: RegF32 = RegF32 { id: 0 };
