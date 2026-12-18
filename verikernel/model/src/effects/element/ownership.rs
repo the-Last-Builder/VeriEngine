@@ -6,6 +6,7 @@ use crate::launch::TargetArch;
 use crate::satisfaction::binding::*;
 
 mod controls;
+pub mod image;
 
 verus! {
 
