@@ -12,6 +12,8 @@ use verikernel_model::satisfaction::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
+pub mod rounding;
+
 verus! {
 
 /// Locations are zero-based declaration indices or source site IDs. Unsupported
