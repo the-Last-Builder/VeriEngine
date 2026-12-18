@@ -6,6 +6,7 @@ use verimath_model::opspec::expr::weighted::application;
 
 mod controls;
 pub mod trace;
+pub mod weight;
 
 verus! {
 
