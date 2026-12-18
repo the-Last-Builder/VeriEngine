@@ -84,7 +84,8 @@ pub proof fn lemma_realize(
 }
 
 /// One placement for the ABI's pointer count and vectors with u32 indices.
-/// These slot sizes are sufficient for existence, not restrictions on binding.
+/// The witness also aligns every base for tensor maps. These slot sizes and
+/// alignments are sufficient for existence, not restrictions on binding.
 pub proof fn lemma_binding_exists(
     s: &OpSpec,
     inp: &InputState,
@@ -108,6 +109,8 @@ pub proof fn lemma_binding_exists(
             let (ctx, mem) = witness;
             &&& ctx.target_arch == target && ctx.coords == coords && ctx.scalar_choices == choices
             &&& binding(s, inp, params, ctx, mem)
+            &&& forall|b: u32|
+                b < params.len() ==> #[trigger] ctx.params_u64[b] > 0 && ctx.params_u64[b] % 16 == 0
         }),
 {
     hide(input_valid);
@@ -119,14 +122,14 @@ pub proof fn lemma_binding_exists(
         coords,
         scalar_choices: choices,
         params_u32: Map::empty(),
-        params_u64: Map::new(Set::range(0u32, n as u32), |b: u32| (4 + 17179869184 * b) as u64),
+        params_u64: Map::new(Set::range(0u32, n as u32), |b: u32| (16 + 17179869184 * b) as u64),
     };
     assert forall|b: u32| b < n implies {
-        &&& #[trigger] ctx.params_u64[b] as int == 4 + 17179869184 * b
-        &&& end(s, inp, ctx, b) <= 4 + 17179869184 * (b + 1)
+        &&& #[trigger] ctx.params_u64[b] as int == 16 + 17179869184 * b
+        &&& end(s, inp, ctx, b) <= 16 + 17179869184 * (b + 1)
         &&& interval(s, inp, ctx, b)
     } by {
-        assert(4 + 17179869184 * b <= u64::MAX);
+        assert(16 + 17179869184 * b <= u64::MAX);
         assert(1 <= buffer_shape(s, inp, b as int)[0] <= 4294967296);
         if buffer_dtype_at(s, b as int) is Bf16 {
         } else {
@@ -138,7 +141,7 @@ pub proof fn lemma_binding_exists(
         inp,
         b as int,
     )[0] > 0 by {
-        assert(ctx.params_u64[b] as int == 4 + 17179869184 * b);
+        assert(ctx.params_u64[b] as int == 16 + 17179869184 * b);
     }
     (ctx, lemma_realize(s, inp, params, ctx))
 }
