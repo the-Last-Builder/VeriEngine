@@ -12,6 +12,7 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{Extent, OpSpec, Storage};
 use vstd::prelude::*;
 
+mod bits;
 pub mod shared;
 
 verus! {
@@ -612,6 +613,30 @@ pub(super) fn step(
             };
             write_integer(s, bank, *dst_r, low(wide(a, b) + c as u64))
         },
+        KernelInst::ShlB32 { dst_r, src_r, shift } => {
+            let Some(a) = read_r(bank, U32Operand::Reg { reg: *src_r }) else {
+                return Err(Issue::Unresolved);
+            };
+            write_integer(s, bank, *dst_r, bits::shl(a, *shift))
+        },
+        KernelInst::ShrU32 { dst_r, src_r, shift } => {
+            let Some(a) = read_r(bank, U32Operand::Reg { reg: *src_r }) else {
+                return Err(Issue::Unresolved);
+            };
+            write_integer(s, bank, *dst_r, bits::shr(a, *shift))
+        },
+        KernelInst::AndB32 { dst_r, src_r, mask } => {
+            let Some(a) = read_r(bank, U32Operand::Reg { reg: *src_r }) else {
+                return Err(Issue::Unresolved);
+            };
+            write_integer(s, bank, *dst_r, bits::and(a, *mask))
+        },
+        KernelInst::XorB32 { dst_r, lhs_r, rhs_u32 } => {
+            let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
+                return Err(Issue::Unresolved);
+            };
+            write_integer(s, bank, *dst_r, bits::xor(a, b))
+        },
         KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => {
             let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
                 return Err(Issue::Unresolved);
@@ -842,15 +867,43 @@ mod tests {
         ] {
             step(&s, &mut bank, unit_coords(), inst).unwrap();
         }
+        let integer = Reg32 { id: 0 };
+        assert!(write_integer(&s, &mut bank, integer, 3));
         for packed in [false, true] {
             if packed {
                 assert!(shared::install_packed(&mut bank, R));
-                assert_eq!(shared::relative(&l, &bank, R), None);
+                assert_eq!(shared::relative(&l, &bank, R, 1), None);
             } else {
                 assert!(shared::install_base(&l, &mut bank, R, 7));
-                assert_eq!(shared::relative(&l, &bank, R), Some((7, 0)));
+                assert_eq!(shared::relative(&l, &bank, R, 1), Some((7, 0)));
             }
+            let before = slot(&bank, R);
             for inst in [
+                AndB32 {
+                    dst_r: R,
+                    src_r: R,
+                    mask: 0,
+                },
+                ShlB32 {
+                    dst_r: R,
+                    src_r: R,
+                    shift: 32,
+                },
+                ShrU32 {
+                    dst_r: R,
+                    src_r: R,
+                    shift: 0,
+                },
+                XorB32 {
+                    dst_r: R,
+                    lhs_r: R,
+                    rhs_u32: one,
+                },
+                XorB32 {
+                    dst_r: integer,
+                    lhs_r: integer,
+                    rhs_u32: reg,
+                },
                 SetpU32 {
                     dst_p: pred,
                     op: CmpOp::Ne,
@@ -877,6 +930,8 @@ mod tests {
                     Err(Issue::Unresolved)
                 );
             }
+            assert_eq!(slot(&bank, R), before);
+            assert_eq!(slot(&bank, integer), Some(Slot::Integer(3)));
             assert_eq!(predicate(&bank, pred), Some(true));
             assert_eq!(predicate(&bank, Pred { id: 1 }), None);
             assert_eq!(
@@ -901,7 +956,7 @@ mod tests {
         assert_eq!(read_r(&bank, reg), None);
         assert!(shared::install_base(&l, &mut bank, R, 91));
         step(&s, &mut bank, unit_coords(), &init).unwrap();
-        assert_eq!(shared::relative(&l, &bank, R), None);
+        assert_eq!(shared::relative(&l, &bank, R, 1), None);
         assert_eq!(read_r(&bank, reg), Some(1));
     }
 
@@ -945,7 +1000,7 @@ mod tests {
             (add(imm(1)), 13),
         ] {
             assert!(shared::step(&l, &mut bank, &inst));
-            assert_eq!(shared::relative(&l, &bank, R), Some((91, offset)));
+            assert_eq!(shared::relative(&l, &bank, R, 1), Some((91, offset)));
         }
         let reverse = AddU32 {
             dst_r: index,
@@ -953,7 +1008,7 @@ mod tests {
             rhs_u32: reg(R),
         };
         assert!(shared::step(&l, &mut bank, &reverse));
-        assert_eq!(shared::relative(&l, &bank, index), Some((91, 15)));
+        assert_eq!(shared::relative(&l, &bank, index, 1), Some((91, 15)));
         assert_eq!(read_r(&bank, reg(index)), None);
         assert!(shared::step(
             &l,
@@ -967,7 +1022,7 @@ mod tests {
         load_index(&mut bank, 1 << 31);
         for inst in [add(imm(1)), add(imm(u32::MAX)), mad(imm(2)), mad(imm(1))] {
             assert!(!shared::step(&l, &mut bank, &inst));
-            assert_eq!(shared::relative(&l, &bank, R), Some((91, 15)));
+            assert_eq!(shared::relative(&l, &bank, R, 1), Some((91, 15)));
         }
         assert!(shared::install_packed(&mut bank, index));
         assert!(!shared::step(&l, &mut bank, &add(reg(index))));
@@ -979,7 +1034,7 @@ mod tests {
         let mut l = launch();
         let mut bank = empty(2, 0, 0);
         let bad = Reg32 { id: 2 };
-        assert_eq!(shared::relative(&l, &bank, bad), None);
+        assert_eq!(shared::relative(&l, &bank, bad, 1), None);
         assert!(!shared::install_packed(&mut bank, bad));
         assert!(!shared::install_base(&l, &mut bank, bad, 91));
         assert!(shared::install_base(&l, &mut bank, R, 91));
@@ -992,7 +1047,9 @@ mod tests {
             }
         ));
         assert!(!shared::install_base(&l, &mut bank, R, 1));
-        assert_eq!(shared::relative(&l, &bank, R), Some((91, 0)));
+        assert_eq!(shared::relative(&l, &bank, R, 1), Some((91, 0)));
+        assert_eq!(shared::relative(&l, &bank, R, 0), None);
+        assert_eq!(shared::relative(&l, &bank, R, u32::MAX), None);
         l.shared_regions[0].is_extern = true;
         assert!(!shared::install_base(&l, &mut bank, R, 91));
         l.shared_regions[0].is_extern = false;
@@ -1001,7 +1058,7 @@ mod tests {
         l.shared_regions[0].elem_kind = SharedElemKind::B8;
         l.shared_regions[0].count = 0;
         assert!(!shared::install_base(&l, &mut bank, R, 91));
-        assert_eq!(shared::relative(&l, &bank, R), None);
+        assert_eq!(shared::relative(&l, &bank, R, 1), None);
     }
 
     #[test]
@@ -1385,6 +1442,81 @@ mod tests {
     }
 
     #[test]
+    fn shifts_discard_bits_and_do_not_mask_the_count() {
+        let s = vectors();
+        let mut bank = empty(2, 0, 0);
+        let word = 0x8000_0003;
+        for (shift, left, right) in [
+            (0, word, word),
+            (1, 6, 0x4000_0001),
+            (31, 0x8000_0000, 1),
+            (32, 0, 0),
+            (33, 0, 0),
+            (u32::MAX, 0, 0),
+        ] {
+            for (inst, expected) in [
+                (
+                    ShlB32 {
+                        dst_r: R,
+                        src_r: R,
+                        shift,
+                    },
+                    left,
+                ),
+                (
+                    ShrU32 {
+                        dst_r: R,
+                        src_r: R,
+                        shift,
+                    },
+                    right,
+                ),
+            ] {
+                assert!(write_integer(&s, &mut bank, R, word));
+                step(&s, &mut bank, unit_coords(), &inst).unwrap();
+                assert_eq!(slot(&bank, R), Some(Slot::Integer(expected)));
+            }
+        }
+    }
+
+    #[test]
+    fn masks_and_xor_read_old_words_before_overwriting() {
+        let s = vectors();
+        let mut bank = empty(2, 0, 0);
+        let src = Reg32 { id: 0 };
+        let reg = U32Operand::Reg { reg: R };
+        assert!(write_integer(&s, &mut bank, src, 0xdead_beef));
+        for (mask, expected) in [
+            (0, 0),
+            (u32::MAX, 0xdead_beef),
+            (0x8000_0001, 0x8000_0001),
+            (0x0f0f_f0f0, 0x0e0d_b0e0),
+        ] {
+            let inst = AndB32 {
+                dst_r: R,
+                src_r: src,
+                mask,
+            };
+            step(&s, &mut bank, unit_coords(), &inst).unwrap();
+            assert_eq!(read_r(&bank, reg), Some(expected));
+        }
+        for (lhs_r, rhs_u32, expected) in [
+            (src, reg, 0xd0a0_0e0f),
+            (R, U32Operand::Imm { val: 0xffff_ffff }, 0x2f5f_f1f0),
+            (R, reg, 0),
+        ] {
+            let inst = XorB32 {
+                dst_r: R,
+                lhs_r,
+                rhs_u32,
+            };
+            step(&s, &mut bank, unit_coords(), &inst).unwrap();
+            assert_eq!(read_r(&bank, reg), Some(expected));
+            assert_eq!(slot(&bank, src), Some(Slot::Integer(0xdead_beef)));
+        }
+    }
+
+    #[test]
     fn missing_operands_are_not_zeros_or_unsupported_opcodes() {
         let s = vectors();
         let mut bank = empty(2, 0, 0);
@@ -1401,6 +1533,31 @@ mod tests {
         )
         .unwrap();
         for inst in [
+            AndB32 {
+                dst_r: R,
+                src_r: undef,
+                mask: 0,
+            },
+            ShlB32 {
+                dst_r: R,
+                src_r: undef,
+                shift: 33,
+            },
+            ShrU32 {
+                dst_r: Reg32 { id: 2 },
+                src_r: R,
+                shift: 1,
+            },
+            XorB32 {
+                dst_r: R,
+                lhs_r: R,
+                rhs_u32: U32Operand::Reg { reg: undef },
+            },
+            XorB32 {
+                dst_r: R,
+                lhs_r: Reg32 { id: 2 },
+                rhs_u32: one,
+            },
             AddU32 {
                 dst_r: R,
                 lhs_r: undef,

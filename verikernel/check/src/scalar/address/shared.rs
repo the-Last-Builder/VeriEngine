@@ -12,13 +12,15 @@ spec fn inside(l: &CoreLaunch, region: u32, offset: u32) -> bool {
         names(l.shared_regions@, region, i) && offset < l.shared_regions@[i].count
 }
 
-fn in_bounds(l: &CoreLaunch, region: u32, offset: u32) -> (ok: bool)
+fn in_bounds(l: &CoreLaunch, region: u32, offset: u32, width: u32) -> (ok: bool)
     ensures
         ok ==> inside(l, region, offset),
+        ok ==> exists|i: int| #[trigger]
+            names(l.shared_regions@, region, i) && offset + width <= l.shared_regions@[i].count,
 {
     let Some(d) = find_shared_decl(l, region) else { return false };
     if d.is_extern || !matches!(d.elem_kind, SharedElemKind::B8) || d.elem_bytes != 1
-        || d.align_bytes != 16 || offset >= d.count {
+        || d.align_bytes != 16 || width == 0 || offset as u64 + width as u64 > d.count as u64 {
         return false;
     }
     proof {
@@ -72,7 +74,7 @@ pub fn install_base(l: &CoreLaunch, bank: &mut AddrBank, dst: Reg32, region: u32
         ok ==> base_write(l, old(bank), final(bank), dst, region),
         !ok ==> *final(bank) == *old(bank),
 {
-    in_bounds(l, region, 0) && write_r(bank, dst, Slot::Shared { region, offset: 0 })
+    in_bounds(l, region, 0, 1) && write_r(bank, dst, Slot::Shared { region, offset: 0 })
 }
 
 pub proof fn lemma_base(
@@ -151,13 +153,18 @@ pub closed spec fn resolves(bank: &AddrBank, reg: Reg32, region: u32, offset: u3
     reg.id < bank.r@.len() && bank.r@[reg.id as int] == Some(Slot::Shared { region, offset })
 }
 
-/// Byte address only; alignment and the full access width belong to the consumer.
-pub fn relative(l: &CoreLaunch, bank: &AddrBank, reg: Reg32) -> (out: Option<(u32, u32)>)
+/// Resolve a nonempty byte span inside one declaration. The instruction owns alignment.
+pub fn relative(l: &CoreLaunch, bank: &AddrBank, reg: Reg32, width: u32) -> (out: Option<
+    (u32, u32),
+>)
     ensures
         out is Some ==> resolves(bank, reg, out->Some_0.0, out->Some_0.1),
+        out is Some ==> exists|i: int| #[trigger]
+            names(l.shared_regions@, out->Some_0.0, i) && out->Some_0.1 + width
+                <= l.shared_regions@[i].count,
 {
     match slot(bank, reg) {
-        Some(Slot::Shared { region, offset }) if in_bounds(l, region, offset) => Some(
+        Some(Slot::Shared { region, offset }) if in_bounds(l, region, offset, width) => Some(
             (region, offset),
         ),
         _ => None,
@@ -269,7 +276,7 @@ pub fn step(l: &CoreLaunch, bank: &mut AddrBank, inst: &KernelInst) -> (ok: bool
     hide(binding);
     hide(admissible);
     let Some((dst, region, offset)) = compute(bank, inst) else { return false };
-    if !in_bounds(l, region, offset) {
+    if !in_bounds(l, region, offset, 1) {
         return false;
     }
     proof {

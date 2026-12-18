@@ -319,7 +319,7 @@ mod tests {
         for region in [7, 91] {
             assert!(advance(&l, &mut warp, &mut pairs, &base(dst.id, region)));
             for (lane, row) in warp.iter().zip(&pairs) {
-                assert_eq!(shared::relative(&l, &lane.addr, dst), Some((region, 0)));
+                assert_eq!(shared::relative(&l, &lane.addr, dst, 1), Some((region, 0)));
                 assert!(row[dst.id as usize].is_none());
                 assert!(row[1].is_some());
             }

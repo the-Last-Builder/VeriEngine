@@ -804,13 +804,13 @@ mod tests {
                 inst
             ));
             assert!(pairs.iter().all(Option::is_none));
-            assert_eq!(shared::relative(&launch, &tags, addr), Some((7, 0)));
+            assert_eq!(shared::relative(&launch, &tags, addr, 1), Some((7, 0)));
         }
         let mut tags = address::empty(4, 0, 0);
         let mut pairs = vec![None; 4];
         assert!(shared::install_base(&launch, &mut tags, addr, 7));
         assert!(load_lane(&mut tags, &mut pairs, &rows, 31, &good));
-        assert_eq!(shared::relative(&launch, &tags, addr), None);
+        assert_eq!(shared::relative(&launch, &tags, addr, 1), None);
         for pair in pairs {
             for x in pair.unwrap() {
                 assert!(affine::equivalent(x.ideal, number(42).ideal));
