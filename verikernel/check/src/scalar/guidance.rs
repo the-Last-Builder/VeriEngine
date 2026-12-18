@@ -7,7 +7,7 @@ use verikernel_format::hint::Represents;
 use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::affine::{self, Affine};
 use verimath_model::opspec::expr::*;
-use verimath_model::opspec::{OpSpec, ValueId};
+use verimath_model::opspec::{Expr, OpSpec, ValueId};
 use vstd::prelude::*;
 
 verus! {
@@ -20,19 +20,28 @@ pub struct Work {
     pub issue: Option<Issue>,
     pub unresolved: Option<Represents>,
     pub discarded: Option<Represents>,
+    /// Bounded suggestion work. Never deducted from the base calculation.
     pub sparse_nodes: u64,
+    /// Ordinary flat prefixes visited, including inconclusive projections.
     pub dense_nodes: u64,
+    /// Visits when expanding scoped formulas, including skipped-step sorts.
+    pub expanded_nodes: u64,
     pub reused: u64,
 }
 
 impl Work {
-    pub(super) fn empty() -> Self {
+    pub(super) fn empty() -> (out: Self)
+        ensures
+            out.dense_nodes == 0,
+            out.expanded_nodes == 0,
+    {
         Self {
             issue: None,
             unresolved: None,
             discarded: None,
             sparse_nodes: 0,
             dense_nodes: 0,
+            expanded_nodes: 0,
             reused: 0,
         }
     }
@@ -54,7 +63,8 @@ pub(super) struct Guide {
 
 impl Guide {
     pub(super) closed spec fn sound(&self, s: &OpSpec) -> bool {
-        graph_ordered(s.math.nodes@) && static_f32(s) ==> forall|i: int|
+        &&& self.work.dense_nodes + self.work.expanded_nodes <= super::WORK_LIMIT
+        &&& graph_ordered(s.math.nodes@) && static_f32(s) ==> forall|i: int|
             0 <= i < self.checked@.len() ==> {
                 let item = #[trigger] self.checked@[i];
                 projects(s, item.row.value, item.row.index, item.reference)
@@ -162,6 +172,8 @@ impl Guide {
             invariant
                 i <= self.checked.len(),
                 self.checked@ == old(self).checked@,
+                self.work.dense_nodes == old(self).work.dense_nodes,
+                self.work.expanded_nodes == old(self).work.expanded_nodes,
             decreases self.checked.len() - i,
         {
             let item = self.checked[i];
@@ -181,10 +193,27 @@ impl Guide {
             }
             i += 1;
         }
-        if body.output == 0 && (body.node as usize) < s.math.nodes.len() {
-            self.work.dense_nodes = self.work.dense_nodes.saturating_add(body.node as u64 + 1);
+        if body.output != 0 || body.node as usize >= s.math.nodes.len() {
+            return None;
         }
-        formula(s, body, index)
+        // A top-level recurrence cannot be evaluated with empty locals at
+        // every node. A composed expression may need a bound evaluation too.
+
+        let mut remaining = (super::WORK_LIMIT as u64).saturating_sub(
+            self.work.dense_nodes,
+        ).saturating_sub(self.work.expanded_nodes) as u32;
+        if body.node < remaining
+            && !matches!(s.math.nodes[body.node as usize], Expr::Fold { .. } | Expr::Reduce { .. }) {
+            let visits = body.node + 1;
+            remaining -= visits;
+            self.work.dense_nodes = self.work.dense_nodes.saturating_add(visits as u64);
+            if let Some(v) = formula(s, body, index) {
+                return Some(v);
+            }
+        }
+        let (candidate, cost) = project(s, body, index, remaining);
+        self.work.expanded_nodes = self.work.expanded_nodes.saturating_add(cost as u64);
+        candidate
     }
 }
 
