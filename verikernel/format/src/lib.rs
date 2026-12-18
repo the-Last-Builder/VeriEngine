@@ -22,8 +22,10 @@
 
 pub mod emit;
 pub mod launch;
+pub mod operator;
 mod wire;
 
 pub use emit::{encode_ptx, lower_ptx, EmitError};
 pub use launch::{freeze_launch, read_launch};
+pub use operator::{freeze_spec, read_spec};
 pub use wire::WireError;
