@@ -8,6 +8,8 @@ use verikernel_model::launch::TargetArch;
 use verikernel_model::warp::matrix::*;
 use vstd::prelude::*;
 
+pub mod values;
+
 verus! {
 
 /// A and B sources for term `k` of an m16n8k16 output. `dst` is the D operand
