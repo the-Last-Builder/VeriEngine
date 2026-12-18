@@ -13,6 +13,8 @@ just check verikernel
 
 `just audit verikernel` runs the ast-grep rule self-tests and [the TCB audit script](../scripts/audit-tcb.sh). The audit checks the five core crates and the two optional tools, the dependency graph, source rules and the generated `tools/ptx-dsl/PUBLIC_API.rs` header. `just check verikernel` runs full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the four verified crates (`spec_model`, `hardware_numerics`, `ptx_semantics`, `certified`), the audit, formatting checks, Clippy and CPU tests for the core crates and tools. No GPU is required; the CPU tests use `ptxas` from the verification container for generated-PTX syntax and spill checks.
 
+Use the recipes, not repeated `cargo verus` commands in a reused build directory. Cargo can report success without rerunning a proof after the selected module or even `--no-cheating` changes. Each gate starts in an empty temporary target and checks the roots in dependency order. Each `focus` invocation also starts clean. Set `--log-dir` outside the temporary build if you need to retain verifier logs.
+
 `focus` is a diagnostic shortcut only. Verus does not combine module focus with `--no-cheating`, so a focused result cannot replace the full verification:
 
 ```bash

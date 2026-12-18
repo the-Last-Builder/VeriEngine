@@ -7,16 +7,27 @@ all_packages := "-p verikernel-spec-model -p verikernel-hardware-numerics -p ver
 default:
     @just --list
 
-# Verify each specification and the certified checker with Z3.
+# Cargo can reuse a build across changes to forwarded Verus arguments.
+# Start clean, then share only already verified roots in dependency order.
 verify:
-    cargo verus verify --locked --offline --fwd-verus-args-to roots -p verikernel-spec-model -- -V spinoff-all --no-cheating
-    cargo verus verify --locked --offline --fwd-verus-args-to roots -p verikernel-hardware-numerics -- -V spinoff-all --no-cheating
-    cargo verus verify --locked --offline --fwd-verus-args-to roots -p verikernel-ptx-semantics -- -V spinoff-all --no-cheating
-    cargo verus verify --locked --offline --fwd-verus-args-to roots -p verikernel-certified -- -V spinoff-all --no-cheating
+    #!/usr/bin/env bash
+    set -euo pipefail
+    proof=$(mktemp -d)
+    trap 'rm -rf "$proof"' EXIT
+    set -x
+    cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p verikernel-spec-model -- -V spinoff-all --no-cheating
+    cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p verikernel-hardware-numerics -- -V spinoff-all --no-cheating
+    cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p verikernel-ptx-semantics -- -V spinoff-all --no-cheating
+    cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p verikernel-certified -- -V spinoff-all --no-cheating
 
 # Diagnostic only: Verus rejects --verify-module with --no-cheating.
+[positional-arguments]
 focus crate mod *args:
-    cargo verus focus --locked --offline --target-dir ../target/verikernel-focus -p {{crate}} -- -V spinoff-all --time-expanded --verify-module {{mod}} {{args}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    proof=$(mktemp -d)
+    trap 'rm -rf "$proof"' EXIT
+    cargo verus focus --locked --offline --target-dir "$proof" -p "$1" -- -V spinoff-all --time-expanded --verify-module "$2" "${@:3}"
 
 audit-rules:
     ast-grep test --custom-languages allow --skip-snapshot-tests

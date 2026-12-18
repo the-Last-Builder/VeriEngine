@@ -55,6 +55,9 @@ reject_recipe() {
   reject 'mandatory VeriKernel gate recipes changed'
   mv "$tmp/original" "$file"
 }
+reject_recipe '/^    proof=/c\    proof=../target'
+reject_recipe '/^    set -euo pipefail$/s/-euo/-uo/'
+reject_recipe '/^    cargo verus verify /s/ --target-dir "$proof"//'
 reject_recipe '/-p verikernel-certified /s/ --no-cheating$//'
 reject_recipe '/^    cargo verus verify .* -p verikernel-hardware-numerics /d'
 reject_recipe '/^    cargo verus verify /s/$/ --verify-module example/'

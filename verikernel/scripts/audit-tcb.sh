@@ -27,11 +27,12 @@ if ! jq -es --args '
     (.settings | .no_cd or .default_script or .export or .dotenv_load or .dotenv_required or
       .dotenv_override or .dotenv_filename or .dotenv_path or (.dotenv_command != []) | not) and
     all(.assignments[]; .export == false) and .unexports == [];
-  def recipe($deps; $commands):
-    .attributes == [] and .parameters == [] and .shebang == false and
+  def recipe($deps; $commands; $script):
+    .attributes == [] and .parameters == [] and .shebang == $script and
     .priors == ($deps | length) and
     .dependencies == ($deps | map({recipe: ., arguments: [], star: null})) and
     .body == ($commands | map([.]));
+  def recipe($deps; $commands): recipe($deps; $commands; false);
   .[0] as $vk | .[1] as $root |
   ($vk | environment(null)) and ($root | environment(null)) and
   all("check", "audit"; . as $route | $root.modules[$route] |
@@ -40,8 +41,11 @@ if ! jq -es --args '
   ($vk.recipes.check | recipe(["audit", "verify", "fmt-check", "cargo-check"]; [])) and
   ($vk.recipes.audit | recipe(["audit-rules"]; ["./scripts/audit-tcb.sh", "bash rule-tests/audit-negative.sh"])) and
   ($vk.recipes["audit-rules"] | recipe([]; ["ast-grep test --custom-languages allow --skip-snapshot-tests"])) and
-  ($vk.recipes.verify | recipe([]; $ARGS.positional | map(
-    "cargo verus verify --locked --offline --fwd-verus-args-to roots -p verikernel-\(gsub("_"; "-")) -- -V spinoff-all --no-cheating"))) and
+  ($vk.recipes.verify | recipe([]; [
+    "#!/usr/bin/env bash", "set -euo pipefail", "proof=$(mktemp -d)",
+    "trap \u0027rm -rf \"$proof\"\u0027 EXIT", "set -x"
+  ] + ($ARGS.positional | map(
+    "cargo verus verify --locked --offline --target-dir \"$proof\" --fwd-verus-args-to roots -p verikernel-\(gsub("_"; "-")) -- -V spinoff-all --no-cheating")); true)) and
   ($vk | tostring | contains("--rlimit") | not)
 ' "${verified[@]}" <<<"$local_gate
 $workspace_gate" >/dev/null; then
