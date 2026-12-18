@@ -1,0 +1,559 @@
+//! Relative rows attempted by one prospective SS or RS issue. The caller
+//! binds the four consecutive warps to the same dynamic group. No shared
+//! contents, visibility, participation or completion are inferred here.
+use super::*;
+use address::descriptor;
+use banks::Warp;
+use fragments::shared::{addresses::*, Key};
+use verikernel_model::launch::placement::{descriptor::*, *};
+use verikernel_model::warp::descriptor::{operands::*, *};
+
+verus! {
+
+pub(super) struct Rows {
+    pub a: Vec<Key>,
+    pub b: Vec<Key>,
+}
+
+spec fn full(warps: Seq<Warp>) -> bool {
+    &&& warps.len() == 4
+    &&& forall|i: int| 0 <= i < 4 ==> (#[trigger] warps[i]).lanes@.len() == 32
+}
+
+/// Group-local thread order, independent of where this group starts in the CTA.
+pub(super) open spec fn placed(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    p: Placement,
+    warps: Seq<Warp>,
+    contexts: Seq<ThreadContext>,
+    x: Snapshot,
+) -> bool {
+    &&& contexts.len() == 128 && x.threads.len() == 128
+    &&& forall|t: int|
+        0 <= t < 128 ==> address::placed(
+            s,
+            l,
+            p,
+            &warps[t / 32].lanes@[t % 32].addr,
+            contexts[t],
+            #[trigger] x.threads[t],
+        )
+}
+
+spec fn symbol(warps: Seq<Warp>, reg: Reg64, t: int) -> Option<(u32, u64)> {
+    descriptor::symbol(&warps[t / 32].lanes@[t % 32].addr, reg)
+}
+
+spec fn uniform(warps: Seq<Warp>, reg: Reg64) -> bool {
+    &&& symbol(warps, reg, 0) is Some
+    &&& forall|t: int| 0 <= t < 128 ==> #[trigger] symbol(warps, reg, t) == symbol(warps, reg, 0)
+}
+
+fn check_uniform(warps: &[Warp], reg: Reg64) -> (ok: bool)
+    requires
+        full(warps@),
+    ensures
+        ok ==> uniform(warps@, reg),
+{
+    let Some((region, word)) = descriptor::current(&warps[0].lanes[0].addr, reg) else { return false
+    };
+    let mut t = 1usize;
+    while t < 128
+        invariant
+            full(warps@),
+            1 <= t <= 128,
+            forall|i: int| 0 <= i < t ==> #[trigger] symbol(warps@, reg, i) == Some((region, word)),
+        decreases 128 - t,
+    {
+        let lane = &warps[t / 32].lanes[t % 32];
+        let Some((r, w)) = descriptor::current(&lane.addr, reg) else { return false };
+        if r != region || w != word {
+            return false;
+        }
+        assert(symbol(warps@, reg, t as int) == Some((region, word)));
+        t += 1;
+    }
+    true
+}
+
+// Check only one representative k per eight halves. The descriptor's
+// row_address depends on k / 8, not k % 8.
+spec fn derived(
+    l: &CoreLaunch,
+    bank: &address::AddrBank,
+    reg: Reg64,
+    n: int,
+    i: int,
+    key: Key,
+) -> bool {
+    forall|s: &OpSpec, p: Placement, ctx: ThreadContext, t: ThreadState| #[trigger]
+        address::placed(s, l, p, bank, ctx, t) && admissible(l, p) ==> {
+            let w = spec_current_rd(t, reg);
+            &&& valid(l, p, key) && w is Ok
+            &&& resolve(l, p, w->Ok_0, n, i / 2, 8 * (i % 2)) == Some(base(l, p, key))
+        }
+}
+
+fn gather(l: &CoreLaunch, bank: &address::AddrBank, reg: Reg64, n: u32) -> (out: Option<Vec<Key>>)
+    requires
+        spec_wgmma_bf16_width(n as int),
+    ensures
+        out is Some ==> {
+            let keys = out->Some_0@;
+            &&& keys.len() == 2 * n
+            &&& forall|i: int|
+                0 <= i < keys.len() ==> derived(l, bank, reg, n as int, i, #[trigger] keys[i])
+        },
+{
+    hide(resolve);
+    hide(admissible);
+    hide(address::placed);
+    let mut keys = Vec::with_capacity(2 * n as usize);
+    while keys.len() < 2 * n as usize
+        invariant
+            spec_wgmma_bf16_width(n as int),
+            keys.len() <= 2 * n,
+            forall|i: int|
+                0 <= i < keys.len() ==> derived(l, bank, reg, n as int, i, #[trigger] keys@[i]),
+        decreases 2 * n - keys.len(),
+    {
+        let i = keys.len() as u32;
+        let key = descriptor::bound_row(l, bank, reg, n, i / 2, 8 * (i % 2))?;
+        assert(derived(l, bank, reg, n as int, i as int, key));
+        keys.push(key);
+    }
+    Some(keys)
+}
+
+proof fn lemma_tile(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    p: Placement,
+    warps: Seq<Warp>,
+    contexts: Seq<ThreadContext>,
+    x: Snapshot,
+    reg: Reg64,
+    n: int,
+    keys: Seq<Key>,
+)
+    requires
+        full(warps),
+        placed(s, l, p, warps, contexts, x),
+        admissible(l, p),
+        uniform(warps, reg),
+        spec_wgmma_bf16_width(n),
+        keys.len() == 2 * n,
+        forall|i: int|
+            0 <= i < keys.len() ==> derived(
+                l,
+                &warps[0].lanes@[0].addr,
+                reg,
+                n,
+                i,
+                #[trigger] keys[i],
+            ),
+    ensures
+        tile(l, p, x, reg, n),
+        forall|i: int| 0 <= i < keys.len() ==> valid(l, p, #[trigger] keys[i]),
+        forall|line: int, k: int|
+            coordinate(n, line, k) ==> #[trigger] half(l, p, x, reg, n, line, k) == base(
+                l,
+                p,
+                keys[2 * line + k / 8],
+            ) + 2 * (k % 8),
+{
+    hide(address::placed);
+    hide(admissible);
+    let bank = &warps[0].lanes@[0].addr;
+    descriptor::lemma_current(s, l, p, bank, contexts[0], x.threads[0], reg);
+    assert forall|t: int| 0 <= t < 128 implies #[trigger] spec_current_rd(x.threads[t], reg) == Ok(
+        word(x, reg),
+    ) by {
+        assert(symbol(warps, reg, t) == symbol(warps, reg, 0));
+        descriptor::lemma_current(
+            s,
+            l,
+            p,
+            &warps[t / 32].lanes@[t % 32].addr,
+            contexts[t],
+            x.threads[t],
+            reg,
+        );
+    }
+    assert forall|line: int, k: int| coordinate(n, line, k) implies #[trigger] resolve(
+        l,
+        p,
+        word(x, reg),
+        n,
+        line,
+        k,
+    ) == Some(base(l, p, keys[2 * line + k / 8])) by {
+        let i = 2 * line + k / 8;
+        assert(i / 2 == line && i % 2 == k / 8);
+        assert(derived(l, bank, reg, n, i, keys[i]));
+        assert(resolve(l, p, word(x, reg), n, line, 8 * (i % 2)) == Some(base(l, p, keys[i])));
+    }
+}
+
+impl Rows {
+    pub(super) open spec fn exact(
+        &self,
+        l: &CoreLaunch,
+        p: Placement,
+        x: Snapshot,
+        op: KernelInst,
+    ) -> bool {
+        &&& addressable(l, p, x, op)
+        &&& self.b@.len() == 2 * width(op)
+        &&& self.a@.len() == if op is WgmmaMmaAsyncSsBf16 {
+            128nat
+        } else {
+            0nat
+        }
+        &&& forall|i: int| 0 <= i < self.a@.len() ==> valid(l, p, #[trigger] self.a@[i])
+        &&& forall|i: int| 0 <= i < self.b@.len() ==> valid(l, p, #[trigger] self.b@[i])
+        &&& forall|row: int, k: int|
+            op is WgmmaMmaAsyncSsBf16 && 0 <= row < 64 && 0 <= k < 16 ==> #[trigger] a_key(
+                l,
+                p,
+                x,
+                op,
+                row,
+                k,
+            ) == base(l, p, self.a@[2 * row + k / 8]) + 2 * (k % 8)
+        &&& forall|col: int, k: int|
+            0 <= col < width(op) && 0 <= k < 16 ==> #[trigger] b_key(l, p, x, op, col, k) == base(
+                l,
+                p,
+                self.b@[2 * col + k / 8],
+            ) + 2 * (k % 8)
+    }
+
+    /// Every attempted half is covered, including absent data. The converse
+    /// uses the logical slot, so duplicate keys are allowed.
+    pub(super) proof fn lemma_coverage(
+        &self,
+        l: &CoreLaunch,
+        p: Placement,
+        x: Snapshot,
+        op: KernelInst,
+        h: int,
+    )
+        requires
+            self.exact(l, p, x, op),
+        ensures
+            footprint(l, p, x, op).contains(h) <==> exists|i: int, j: int|
+                self.selects(l, p, i, j, h),
+    {
+        hide(footprint);
+        if footprint(l, p, x, op).contains(h) {
+            let (r, c, k) = lemma_footprint(l, p, x, op, h);
+            if h == b_key(l, p, x, op, c, k) {
+                assert(self.selects(l, p, 2 * c + k / 8, k % 8, h));
+            } else {
+                assert(self.selects(l, p, 2 * r + k / 8, k % 8, h));
+            }
+        } else if exists|i: int, j: int| self.selects(l, p, i, j, h) {
+            let (i, j) = choose|i: int, j: int| self.selects(l, p, i, j, h);
+            let k = 8 * (i % 2) + j;
+            assert(2 * (i / 2) + k / 8 == i && k % 8 == j);
+            if i < self.b@.len() && h == base(l, p, self.b@[i]) + 2 * j {
+                lemma_addresses(l, p, x, op, 0, i / 2, k);
+            } else {
+                lemma_addresses(l, p, x, op, i / 2, 0, k);
+            }
+        }
+    }
+
+    pub(super) open spec fn selects(
+        &self,
+        l: &CoreLaunch,
+        p: Placement,
+        i: int,
+        j: int,
+        h: int,
+    ) -> bool {
+        &&& 0 <= j < 8
+        &&& (0 <= i < self.a@.len() && h == base(l, p, self.a@[i]) + 2 * j) || (0 <= i
+            < self.b@.len() && h == base(l, p, self.b@[i]) + 2 * j)
+    }
+}
+
+pub(super) fn plan(l: &CoreLaunch, warps: &[Warp], op: &KernelInst) -> (out: Option<Rows>)
+    ensures
+        out is Some ==> {
+            &&& warps.len() == 4
+            &&& forall|i: int| 0 <= i < 4 ==> (#[trigger] warps@[i]).lanes@.len() == 32
+            &&& *op is WgmmaMmaAsyncSsBf16 || *op is WgmmaMmaAsyncRsBf16
+            &&& spec_wgmma_bf16_width(width(*op))
+            &&& 2 * destinations(*op).len() == width(*op)
+            &&& out->Some_0.b@.len() == 2 * width(*op)
+            &&& out->Some_0.a@.len() == if *op is WgmmaMmaAsyncSsBf16 {
+                128nat
+            } else {
+                0nat
+            }
+            &&& forall|s: &OpSpec, p: Placement, contexts: Seq<ThreadContext>, x: Snapshot|
+             #[trigger]
+                placed(s, l, p, warps@, contexts, x) && admissible(l, p) ==> out->Some_0.exact(
+                    l,
+                    p,
+                    x,
+                    *op,
+                )
+        },
+{
+    hide(address::placed);
+    hide(admissible);
+    hide(resolve);
+    hide(derived);
+    if warps.len() != 4 || !crate::profile::target_supports_wgmma(l.target_arch) {
+        return None;
+    }
+    if warps[0].lanes.len() != 32 || warps[1].lanes.len() != 32 || warps[2].lanes.len() != 32
+        || warps[3].lanes.len() != 32 {
+        return None;
+    }
+    let (a_reg, b_reg, n, slots) = match op {
+        KernelInst::WgmmaMmaAsyncSsBf16 {
+            desc_a,
+            desc_b,
+            n_dim,
+            d_regs,
+            trans_a: false,
+            trans_b: false,
+            ..
+        } => (Some(*desc_a), *desc_b, *n_dim, d_regs.len()),
+        KernelInst::WgmmaMmaAsyncRsBf16 { desc_b, n_dim, d_regs, trans_b: false, .. } => (
+            None,
+            *desc_b,
+            *n_dim,
+            d_regs.len(),
+        ),
+        _ => return None,
+    };
+    if !verikernel_format::emit::wgmma_bf16_shape(n, slots) || !check_uniform(warps, b_reg) {
+        return None;
+    }
+    let bank = &warps[0].lanes[0].addr;
+    let a = if let Some(reg) = a_reg {
+        if !check_uniform(warps, reg) {
+            return None;
+        }
+        gather(l, bank, reg, 64)?
+    } else {
+        Vec::new()
+    };
+    let b = gather(l, bank, b_reg, n)?;
+    let rows = Rows { a, b };
+    proof {
+        assert forall|s: &OpSpec, p: Placement, contexts: Seq<ThreadContext>, x: Snapshot|
+         #[trigger]
+            placed(s, l, p, warps@, contexts, x) && admissible(l, p) implies rows.exact(
+            l,
+            p,
+            x,
+            *op,
+        ) by {
+            lemma_tile(s, l, p, warps@, contexts, x, b_reg, n as int, rows.b@);
+            if let Some(reg) = a_reg {
+                lemma_tile(s, l, p, warps@, contexts, x, reg, 64, rows.a@);
+            }
+        }
+    }
+    Some(rows)
+}
+
+} // verus!
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scalar::{
+        prepare,
+        tests::{inputs, program},
+    };
+    use verikernel_format::{
+        launch::freeze_launch, operator::freeze_spec, program::freeze_program,
+    };
+    use verikernel_model::launch::{CoreSharedDecl, SharedElemKind, TargetArch};
+
+    const A: Reg64 = Reg64 { id: 0 };
+    const B: Reg64 = Reg64 { id: 1 };
+    const R: Reg32 = Reg32 { id: 0 };
+    const DENSE: u64 = 0x0010_0008_0000;
+
+    fn group() -> (CoreLaunch, Vec<Warp>) {
+        let (s, mut l) = inputs(TargetArch::Sm90a);
+        l.block[0] = 128;
+        l.shared_regions = [91, 7]
+            .into_iter()
+            .map(|region_id| CoreSharedDecl {
+                region_id,
+                name: format!("x{region_id}").into_bytes(),
+                align_bytes: 16,
+                elem_bytes: 1,
+                count: 8208,
+                is_extern: false,
+                elem_kind: SharedElemKind::B8,
+            })
+            .collect();
+        l.static_smem_bytes = 16416;
+        let mut p = program(vec![KernelInst::SmemBase {
+            dst_r: R,
+            region_id: 7,
+        }]);
+        p.reg_f_count = 128;
+        let k = prepare(
+            &freeze_spec(&s).unwrap(),
+            &freeze_program(&p).unwrap(),
+            &freeze_launch(&l).unwrap(),
+        )
+        .unwrap();
+        let warps = (0..4).map(|i| Warp::new(&k, i).unwrap()).collect();
+        (l, warps)
+    }
+
+    fn install(l: &CoreLaunch, lane: &mut State, reg: Reg64, region: u32, fields: u64) {
+        use KernelInst::*;
+        let bank = &mut lane.addr;
+        assert!(address::shared::install_base(l, bank, R, region));
+        for op in [
+            AddU32 {
+                dst_r: R,
+                lhs_r: R,
+                rhs_u32: U32Operand::Imm { val: 16 },
+            },
+            ShrU32 {
+                dst_r: R,
+                src_r: R,
+                shift: 4,
+            },
+            AndB32 {
+                dst_r: R,
+                src_r: R,
+                mask: 0x3fff,
+            },
+            CvtU64U32 {
+                dst_rd: reg,
+                src_r: R,
+            },
+            OrB64Imm {
+                dst_rd: reg,
+                src_rd: reg,
+                imm64: fields,
+            },
+        ] {
+            assert!(address::shared::step(l, bank, &op));
+        }
+    }
+
+    fn fill(l: &CoreLaunch, warps: &mut [Warp], reg: Reg64, region: u32, fields: u64) {
+        for warp in warps {
+            for lane in &mut warp.lanes {
+                install(l, lane, reg, region, fields);
+            }
+        }
+    }
+
+    fn op(n_dim: u32, ss: bool) -> KernelInst {
+        let d_regs = (0..n_dim / 2).map(|id| RegF32 { id }).collect();
+        if ss {
+            KernelInst::WgmmaMmaAsyncSsBf16 {
+                d_regs,
+                desc_a: A,
+                desc_b: B,
+                n_dim,
+                scale_d: false,
+                trans_a: false,
+                trans_b: false,
+            }
+        } else {
+            KernelInst::WgmmaMmaAsyncRsBf16 {
+                d_regs,
+                a_r4: [R; 4],
+                desc_b: B,
+                n_dim,
+                scale_d: false,
+                trans_b: false,
+            }
+        }
+    }
+
+    #[test]
+    fn every_width_including_upper_planes_and_permuted_origins() {
+        let (l, mut warps) = group();
+        fill(&l, &mut warps, A, 91, DENSE);
+        fill(&l, &mut warps, B, 7, DENSE);
+        for n in (8..=256).step_by(8) {
+            let rows = plan(&l, &warps, &op(n, true)).unwrap();
+            assert_eq!(rows.a.len(), 128);
+            assert_eq!(rows.b.len(), 2 * n as usize);
+            // Decode actual words independently at two different orders and origins.
+            for (a, b) in [(0, 8208), (24592, 16384)] {
+                for (keys, id, start, lines) in [(&rows.a, 91, a, 64), (&rows.b, 7, b, n)] {
+                    let word = DENSE | u64::from(start / 16 + 1u32);
+                    for line in 0..lines {
+                        for k in [0, 7, 8, 15] {
+                            let absolute =
+                                descriptor::row(word, start, 8208, lines, line, k).unwrap();
+                            assert_eq!(keys[(2 * line + k / 8) as usize], (id, absolute - start));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn current_symbol_and_full_word_must_agree_even_on_the_last_lane() {
+        let (l, mut warps) = group();
+        fill(&l, &mut warps, A, 91, DENSE);
+        fill(&l, &mut warps, B, 7, DENSE);
+        let ss = op(24, true);
+        // Same first row and legal but different leading offsets.
+        install(&l, &mut warps[3].lanes[31], A, 91, 0x0010_0009_0000);
+        assert!(plan(&l, &warps, &ss).is_none());
+        install(&l, &mut warps[3].lanes[31], A, 91, DENSE);
+        install(&l, &mut warps[2].lanes[0], B, 91, DENSE);
+        assert!(plan(&l, &warps, &ss).is_none());
+        install(&l, &mut warps[2].lanes[0], B, 7, DENSE);
+        assert!(plan(&l, &warps, &ss).is_some());
+        assert!(plan(&l, &warps[..3], &ss).is_none());
+        warps[1].lanes.pop();
+        assert!(plan(&l, &warps, &ss).is_none());
+    }
+
+    #[test]
+    fn rs_omits_a_but_checks_fields_and_last_row() {
+        let (mut l, mut warps) = group();
+        let rs = op(256, false);
+        for fields in [DENSE | (1 << 63), 8 << 16, 16 << 32] {
+            fill(&l, &mut warps, B, 7, fields);
+            assert!(plan(&l, &warps, &rs).is_none());
+        }
+        fill(&l, &mut warps, B, 7, DENSE);
+        assert!(plan(&l, &warps, &op(256, true)).is_none());
+        let rows = plan(&l, &warps, &rs).unwrap();
+        assert!(rows.a.is_empty());
+        assert_eq!(rows.b[511], (7, 8192));
+        for n in [0, 7, 9, 264] {
+            assert!(plan(&l, &warps, &op(n, false)).is_none());
+        }
+        l.shared_regions[1].count -= 1;
+        assert!(plan(&l, &warps, &rs).is_none());
+    }
+
+    #[test]
+    fn overlapping_reads_retain_each_logical_slot() {
+        let (l, mut warps) = group();
+        // The second K plane of line zero is also the first plane of line eight.
+        for reg in [A, B] {
+            fill(&l, &mut warps, reg, 7, 0x0008_0008_0000);
+        }
+        let rows = plan(&l, &warps, &op(24, true)).unwrap();
+        assert_eq!(rows.a[1], (7, 144));
+        assert_eq!(rows.a[16], rows.a[1]);
+        assert_eq!(rows.b, rows.a[..48]);
+    }
+}

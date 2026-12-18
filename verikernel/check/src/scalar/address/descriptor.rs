@@ -122,6 +122,52 @@ pub fn relative_row(relative: u64, bytes: u32, rows: u32, line: u32, k: u32) -> 
     Some(off)
 }
 
+/// Keep both the symbol and the entire relative word for group comparison.
+pub(in crate::scalar) closed spec fn symbol(bank: &AddrBank, reg: Reg64) -> Option<(u32, u64)> {
+    let i = reg.id as int;
+    if i < bank.rd@.len() {
+        match bank.rd@[i] {
+            Some(Wide::Descriptor { region, relative }) => Some((region, relative)),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+pub(in crate::scalar) fn current(bank: &AddrBank, reg: Reg64) -> (out: Option<(u32, u64)>)
+    ensures
+        out == symbol(bank, reg),
+{
+    if reg.id as usize >= bank.rd.len() {
+        return None;
+    }
+    let Wide::Descriptor { region, relative } = bank.rd[reg.id as usize]? else { return None };
+    Some((region, relative))
+}
+
+pub(in crate::scalar) proof fn lemma_current(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    p: placement::Placement,
+    bank: &AddrBank,
+    ctx: ThreadContext,
+    t: ThreadState,
+    reg: Reg64,
+)
+    requires
+        super::placed(s, l, p, bank, ctx, t),
+        symbol(bank, reg) is Some,
+    ensures
+        ({
+            let (region, relative) = symbol(bank, reg)->Some_0;
+            let r = placement::binding(l, p, region);
+            &&& r is Some
+            &&& spec_current_rd(t, reg) == Ok(placed::placed_word(r->Some_0.base, relative as int))
+        }),
+{
+}
+
 /// Read the *current* symbol-relative descriptor. The same offset applies in
 /// every legal declaration order, even if the absolute start wraps at bit 18.
 pub fn bound_row(l: &CoreLaunch, bank: &AddrBank, reg: Reg64, rows: u32, line: u32, k: u32) -> (out:
@@ -144,10 +190,7 @@ pub fn bound_row(l: &CoreLaunch, bank: &AddrBank, reg: Reg64, rows: u32, line: u
                 )
             },
 {
-    if reg.id as usize >= bank.rd.len() {
-        return None;
-    }
-    let Wide::Descriptor { region, relative } = bank.rd[reg.id as usize]? else { return None };
+    let (region, relative) = current(bank, reg)?;
     let decl = verikernel_format::emit::find_shared_decl(l, region)?;
     let off = relative_row(relative, decl.count, rows, line, k)?;
     proof {
