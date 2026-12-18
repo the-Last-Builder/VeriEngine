@@ -161,9 +161,8 @@ fn reused_address_and_f32_registers_never_read_an_old_definition() {
 
 #[test]
 fn bf16_pairs_and_approximate_operations_keep_exact_operands_and_observations() {
-    // Exercise physical byte addresses, not a claim that the candidate
-    // implements the F32 copy contract or that its suggestions are true.
-    let t = Tensor::f32([1]);
+    // Authoring does not establish the copy contract or prove the suggestions.
+    let t = Tensor::bf16([1]);
     let op = copy::freeze(copy::Tensors { x: t, y: t }, Contract::exact_bits()).unwrap();
     for target in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120a] {
         let author = |suggest: bool| {
@@ -426,16 +425,79 @@ fn failed_sibling_discards_inner_pairs_writes_and_observations() {
 }
 
 #[test]
-fn real_element_type_is_not_a_storage_width() {
-    let v = Tensor::bf16([1]);
-    let op = copy::freeze(copy::Tensors { x: v, y: v }, Contract::exact_bits()).unwrap();
-    let result = build(&op, Launch::scalar("narrow", TargetArch::Sm90a), |k, op| {
-        pointer(k, op.ports().x).map(|_| ())
-    });
-    assert!(matches!(
-        result,
-        Err(Error::NotF32(verimath::Storage::Bf16))
-    ));
+fn mixed_pointers_keep_buffer_order_and_explicit_byte_offsets() {
+    let narrow = Tensor::bf16([2]);
+    let op = pair::freeze(
+        pair::Tensors {
+            x: Tensor::f32([2]),
+            state: narrow,
+            y: narrow,
+        },
+        Contract::exact_bits(),
+    )
+    .unwrap();
+    let candidate = build(&op, Launch::scalar("mixed", TargetArch::Sm90a), |k, op| {
+        let ports = op.ports();
+        let y = pointer(k, ports.y)?;
+        let state = pointer(k, ports.state)?;
+        let x = pointer(k, ports.x)?;
+        let y = k.add_u64_imm(y.reg(), y, 2)?;
+        let at = k.add_u64_imm(state.reg(), state, 2)?;
+        let x = k.add_u64_imm(x.reg(), x, 4)?;
+        let f = k.f32()?;
+        assert!(matches!(
+            k.ld_global_bf16_to_f32(f, state),
+            Err(Error::Superseded {
+                definition: 1,
+                replacement: 4
+            })
+        ));
+        let old = k.ld_global_bf16_to_f32(f, at)?;
+        k.st_global_f32_as_bf16(y, old)?;
+        let input = k.ld_global_f32(f, x)?;
+        k.st_global_f32_as_bf16(at, input)
+    })
+    .unwrap();
+    let (s, p, l) = candidate.frames();
+    let spec = read_spec(s).unwrap();
+    use verimath::Storage::{Bf16, F32};
+    assert!(
+        spec.domain
+            .buffers
+            .iter()
+            .map(|b| b.dtype)
+            .eq([F32, Bf16, Bf16])
+    );
+    let launch = read_launch(l).unwrap();
+    assert!(
+        launch
+            .params
+            .iter()
+            .map(|p| (p.param_id, p.kind))
+            .eq((0..3).map(|id| (id, CoreParamKind::Ptr { buf_id: id })))
+    );
+    assert_eq!(read_program(p).unwrap().reg_h_count, 1);
+    let text = String::from_utf8(ptx(&candidate)).unwrap();
+    assert!(text.contains(".entry mixed(.param .u64 arg_0, .param .u64 arg_1, .param .u64 arg_2)"));
+    assert!(text.contains(".reg .b16 %h<1>;"));
+    assert!(
+        text.contains(concat!(
+            "ld.param.u64 %rd0, [arg_2];\n",
+            "    ld.param.u64 %rd1, [arg_1];\n",
+            "    ld.param.u64 %rd2, [arg_0];\n",
+            "    add.u64 %rd0, %rd0, 2;\n",
+            "    add.u64 %rd1, %rd1, 2;\n",
+            "    add.u64 %rd2, %rd2, 4;\n",
+            "    ld.global.b16 %h0, [%rd1];\n",
+            "    cvt.f32.bf16 %f0, %h0;\n",
+            "    cvt.rn.bf16.f32 %h0, %f0;\n",
+            "    st.global.b16 [%rd0], %h0;\n",
+            "    ld.global.f32 %f0, [%rd2];\n",
+            "    cvt.rn.bf16.f32 %h0, %f0;\n",
+            "    st.global.b16 [%rd1], %h0;"
+        )),
+        "{text}"
+    );
 }
 
 // Expansion support is public so generated code can use it from another crate.
@@ -464,8 +526,29 @@ fn projections_read_only_the_open_graph() {
     let storage = x.with(|p| p.storage()).unwrap();
     assert_eq!(storage, Storage::F32);
     assert_eq!(y.with(|p| p.storage()).unwrap(), Storage::Bf16);
-    let result = build(&y, launch, |k, p| pointer(k, p).map(|_| ()));
-    assert!(matches!(result, Err(Error::NotF32(Storage::Bf16))));
+    for (graph, dtype) in [(&y, Storage::Bf16), (&x, Storage::F32)] {
+        let candidate = build(graph, launch, |k, p| pointer(k, p).map(drop)).unwrap();
+        let spec = read_spec(candidate.frames().0).unwrap();
+        assert_eq!(spec.domain.buffers[0].dtype, dtype);
+    }
+    for storage in [Storage::F16, Storage::E4m3, Storage::E2m1x2] {
+        let graph = new::<0>(Tensor::new(storage, [1]));
+        let result = build(&graph, launch, |k, p| pointer(k, p).map(drop));
+        assert_eq!(
+            result.err(),
+            Some(Error::UnsupportedPointerStorage(storage))
+        );
+    }
+    let scalar = definition::define::<Select<0>>(Contract::exact_bits(), |m| {
+        let x = m.input(Tensor::bf16([1]))?;
+        let bias = m.input(Tensor::bf16([]))?;
+        m.output(Tensor::bf16([1]), x + bias.broadcast_like(x))
+    })
+    .unwrap();
+    assert_eq!(
+        build(&scalar, launch, |k, p| pointer(k, p).map(drop)).err(),
+        Some(Error::ScalarParameters)
+    );
     for (slot, result) in [
         (
             1,

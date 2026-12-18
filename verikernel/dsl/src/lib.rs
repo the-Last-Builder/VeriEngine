@@ -101,7 +101,7 @@ pub enum Error {
     LoopInvariant,
     NestedObservation,
     ScalarParameters,
-    NotF32(Storage),
+    UnsupportedPointerStorage(Storage),
     Projection(verimath::Error),
     Superseded { definition: u32, replacement: u32 },
     Contract(WireError),
