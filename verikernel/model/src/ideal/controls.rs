@@ -679,7 +679,8 @@ proof fn lemma_bf16_samples()
         Storage::F32.finite(0x3f808000),
         Storage::F32.decode(0x3f808000) == 1real + two(-8),
         two(-8) > 0real,
-        Storage::Bf16.decode(0x3f80) == 1real,
+        Storage::Bf16.finite(0x3f80) && Storage::Bf16.decode(0x3f80) == 1real,
+        Storage::Bf16.finite(0x8000),
         Storage::F32.finite(0x80000000),
         Storage::F32.decode(0x80000000) == 0real,
 {
@@ -756,6 +757,7 @@ proof fn lemma_round_trip_steps(ctx: ThreadContext, bits: int, h: int)
             let mid = spec_next_state(lines, ctx, s);
             let end = spec_next_state(lines, ctx, mid);
             &&& spec_step(lines, ctx, s) == StepOutcome::Next(mid)
+            &&& spec_bytes_initialized(mid.mem, 6, 2)
             &&& spec_load_u16_le(mid.mem, 6) == h
             &&& mid.pc == 1 && mid.rd == s.rd
             &&& spec_step(lines, ctx, mid) == StepOutcome::Next(end)
@@ -772,6 +774,7 @@ proof fn lemma_round_trip_steps(ctx: ThreadContext, bits: int, h: int)
     let mid = spec_next_state(round_trip_lines(), ctx, round_trip_start(bits));
     assert(spec_load_u16_le(mid.mem, 6) == h);
     reveal_with_fuel(spec_first_uninit_byte, 3);
+    reveal_with_fuel(spec_bytes_initialized, 3);
 }
 
 /// Two pointers name the upper halfword. A plain source still needs a
@@ -812,6 +815,8 @@ proof fn lemma_bf16_round_trip(base: ThreadContext, negative_zero: bool) {
     assert(ideal_after(lines, ctx, s, 0) == Some(empty_ideal()));
     assert(ideal_after(lines, ctx, s, 1) == Some(stored));
     assert(ideal_after(lines, ctx, s, 2) == Some(loaded));
+    assert(ideal_cell(mid, stored, Storage::Bf16, 6) == Some(x));
+    assert(ideal_cell(mid, empty_ideal(), Storage::Bf16, 6) == Some(Storage::Bf16.decode(h)));
     assert(ideal_reg(end, loaded, dst) == Some(x));
     if negative_zero {
         assert(end.f[0] == Some(0x80000000int) && x == 0real);
@@ -835,6 +840,29 @@ proof fn lemma_bf16_round_trip(base: ThreadContext, negative_zero: bool) {
     assert(i is Some && events[i->Some_0].is_write);
     assert(i == Some(0int) && events[0].width == 2 && events[0].addr == 6);
     assert(views::store_override(lines, ctx, states, events[0], Some(x)));
+}
+
+// Equal width is not type equivalence. The high byte, a valid base and a
+// finite physical operand are required even when an override is present.
+proof fn halfword_image() {
+    lemma_bf16_samples();
+    reveal_with_fuel(spec_bytes_initialized, 3);
+    let d = Storage::Bf16;
+    let mem = Map::<int, int>::empty().insert(4, 0x80).insert(5, 0x3f).insert(6, 0x80).insert(
+        7,
+        0x3f,
+    );
+    let image = ThreadState { mem, ..operands(true) };
+    let v = IdealValues { words: Map::empty().insert(6, 2real), ..empty_ideal() };
+    assert(ideal_cell(image, v, d, 4) == Some(1real));
+    assert(ideal_cell(image, v, d, 6) == Some(2real));
+    assert(ideal_cell(image, v, d, 5) is None);
+    assert(ideal_cell(image, v, Storage::F16, 6) is None);
+    let hole = ThreadState { mem: mem.remove(7), ..image };
+    assert(ideal_cell(hole, v, d, 6) is None);
+    let inf = ThreadState { mem: mem.insert(7, 0x7f), ..image };
+    assert(!Storage::Bf16.finite(0x7f80)) by (compute);
+    assert(ideal_cell(inf, v, d, 6) is None);
 }
 
 /// The FMA physically rounds to one before narrowing. The store must use

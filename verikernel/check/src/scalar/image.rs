@@ -122,7 +122,13 @@ pub proof fn lemma_empty(
         let p = seq![c.index as int];
         lemma_static_f32_index(s, inp, c.buffer as int, c.index as int);
         lemma_f32_cell_bounds(s, inp, params, ctx, initial, c.buffer, p);
-        assert(empty_ideal().words.get(f32_address(ctx, c.buffer, p)) == None);
+        let a = f32_address(ctx, c.buffer, p);
+        let bits = old_bits(inp, c.buffer as int, p);
+        assert(f32_cell(s, inp, c.buffer, p));
+        assert(spec_load_u32_le(initial, a) == bits);
+        assert(empty_ideal().words.get(a) == None);
+        assert(Storage::F32.finite(bits));
+        assert(ideal_f32(bits, None) == Some(Storage::F32.decode(bits)));
     }
 }
 

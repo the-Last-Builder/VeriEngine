@@ -42,14 +42,18 @@ pub open spec fn empty_ideal() -> IdealValues {
 // The two Options answer different questions. A missing override permits
 // decoding; a missing result means there is no usable ideal value. Even an
 // override cannot turn nonfinite bits into a valid arithmetic operand.
-pub open spec fn ideal_f32(bits: int, value: Option<real>) -> Option<real> {
-    if !Storage::F32.finite(bits) {
+pub open spec fn ideal_scalar(d: Storage, bits: int, value: Option<real>) -> Option<real> {
+    if !element::supported(d) || !d.finite(bits) {
         None
     } else if value is Some {
         value
     } else {
-        Some(Storage::F32.decode(bits))
+        Some(d.decode(bits))
     }
+}
+
+pub open spec fn ideal_f32(bits: int, value: Option<real>) -> Option<real> {
+    ideal_scalar(Storage::F32, bits, value)
 }
 
 pub open spec fn ideal_reg(pre: ThreadState, v: IdealValues, reg: RegF32) -> Option<real> {
@@ -64,6 +68,20 @@ pub open spec fn ideal_word(state: ThreadState, v: IdealValues, addr: int) -> Op
         ideal_f32(spec_load_u32_le(state.mem, addr), v.words.get(addr))
     } else {
         None
+    }
+}
+
+/// The output declaration, not the producer's register type, fixes both the
+/// span that must exist and the interpretation of unmodified input bits.
+pub open spec fn ideal_cell(state: ThreadState, v: IdealValues, d: Storage, a: int) -> Option<
+    real,
+> {
+    match d {
+        Storage::F32 => ideal_word(state, v, a),
+        Storage::Bf16 if a % 2 == 0 && spec_bytes_initialized(state.mem, a, 2) => {
+            ideal_scalar(d, element::load(d, state.mem, a), v.words.get(a))
+        },
+        _ => None,
     }
 }
 
@@ -304,8 +322,9 @@ pub open spec fn ideal_image_matches(
         0 <= oi < s.math.outputs@.len() ==> {
             let o = s.math.outputs@[oi];
             let bid = o.target as int;
+            let d = buffer_dtype_at(s, bid);
             &&& bid < s.domain.buffers@.len()
-            &&& s.domain.buffers@[bid].dtype == Storage::F32
+            &&& element::supported(d)
             &&& ctx.params_u64.dom().contains(o.target)
             &&& forall|pos: Shape| #[trigger]
                 inside(buffer_shape(s, inp, bid), pos) ==> {
@@ -314,10 +333,10 @@ pub open spec fn ideal_image_matches(
                     // its magnitude for tolerance scaling is not a target.
                     let reference = eval_expr(s, inp, pos, Seq::empty(), &o.body);
                     &&& pos.len() == 1
-                    &&& reference_value_defined(Storage::F32, reference)
+                    &&& reference_value_defined(d, reference)
                     &&& quantity::agrees(
                         reference,
-                        ideal_word(state, v, f32_address(ctx, o.target, pos)),
+                        ideal_cell(state, v, d, element::at(s, ctx, o.target, pos)),
                     )
                 }
         }
@@ -542,6 +561,10 @@ proof fn lemma_transport_image_matches(
     // aligned addresses and the initialization premise (available from
     // lemma_f32_trace_effects) makes the four-byte read meaningful. Both
     // comparisons still reject nonfinite words in ExactAlgebraic mode.
+    assert forall|i: int| 0 <= i < s.domain.buffers@.len() implies #[trigger] buffer_dtype_at(s, i)
+        == Storage::F32 by {
+        lemma_f32_buffer_id(s, inp, params, ctx, before, i);
+    }
     let exec = f32_image_observation(s, inp, ctx, state.mem, events, Storage::F32);
     assert forall|b: u32, pos: Shape|
         b < s.domain.buffers@.len() && #[trigger] inside(
