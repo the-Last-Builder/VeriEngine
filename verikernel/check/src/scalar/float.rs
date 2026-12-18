@@ -130,7 +130,7 @@ pub fn immediate(bits: u32) -> (out: Option<Float>)
             proof {
                 lemma_f32_range(bits as int);
             }
-            full_range()
+            power_of_two(128)
         },
     };
     let error = core_dy_zero();
@@ -140,17 +140,17 @@ pub fn immediate(bits: u32) -> (out: Option<Float>)
     Some(Float { ideal, error, bound })
 }
 
-fn full_range() -> (v: CoreDy)
+fn power_of_two(e: i64) -> (v: CoreDy)
     ensures
-        real_dy(v) == two(128),
+        real_dy(v) == two(e as int),
 {
-    let v = CoreDy { m: 1, e: 128 };
+    let v = CoreDy { m: 1, e };
     proof {
         lemma_dy_scale(v);
-        assert(real_dy(v) == two(128)) by (nonlinear_arith)
+        assert(real_dy(v) == two(e as int)) by (nonlinear_arith)
             requires
                 v.m == 1,
-                real_dy(v) == v.m as real * two(128),
+                real_dy(v) == v.m as real * two(e as int),
         ;
     }
     v
@@ -171,7 +171,7 @@ fn envelope(range: Option<CoreValueRange>) -> (v: CoreDy)
                 Storage::F32.decode(bits),
             ) <= real_dy(v),
 {
-    let full = full_range();
+    let full = power_of_two(128);
     proof {
         assert forall|bits: int| #[trigger] Storage::F32.finite(bits) implies abs(
             Storage::F32.decode(bits),
@@ -509,7 +509,7 @@ pub fn fma(a: Float, b: Float, c: Float) -> (out: Option<Float>)
         None => None,
     };
     let radius = smaller(trial_radius, relative)?;
-    let full = full_range();
+    let full = power_of_two(128);
     let bound = match fused_size {
         Some(b) => match add_up(b, radius) {
             Some(z) => if exact::cmp(z, full) < 0 {
@@ -588,24 +588,67 @@ pub fn fma(a: Float, b: Float, c: Float) -> (out: Option<Float>)
     Some(r)
 }
 
-/// Sufficient for an absolute tolerance and for castability of the ideal.
-pub fn eligible(v: Float, abs_tol: CoreDy) -> (ok: bool)
+// Widening preserves the value, but only every 65536th F32 code is reachable.
+proof fn lemma_bf16_range(bits: int)
+    requires
+        Storage::Bf16.finite(bits),
     ensures
-        ok <==> 0real <= real_dy(v.error) < two(103) && real_dy(v.error) <= real_dy(abs_tol),
+        abs(Storage::Bf16.decode(bits)) <= two(128) - 2real * two(119),
+{
+    let wide = lemma_widen_value(bits);
+    lemma_layout(wide);
+    let last = if wide >= 0x80000000 {
+        0xff7f0000int
+    } else {
+        0x7f7f0000
+    };
+    lemma_layout(last);
+    assert(wide <= last);
+    if wide < last {
+        lemma_f32_magnitude_order(wide, last);
+    }
+    reveal(vstd::arithmetic::power::pow);
+    assert(abs(Storage::F32.decode(0x7f7f0000)) == two(128) - 2real * two(119) && abs(
+        Storage::F32.decode(0xff7f0000),
+    ) == two(128) - 2real * two(119)) by (compute);
+}
+
+/// The total error (including inherited error) must fit the absolute budget
+/// and stay strictly below the gap from the largest finite code to overflow.
+pub fn eligible(v: Float, d: Storage, abs_tol: CoreDy) -> (ok: bool)
+    ensures
+        ok <==> 0real <= real_dy(v.error) <= real_dy(abs_tol) && match d {
+            Storage::F32 => real_dy(v.error) < two(103),
+            Storage::Bf16 => real_dy(v.error) < two(119),
+            _ => false,
+        },
         ok ==> forall|at: spec_fn(Cell) -> real, bits: int, ideal: Option<real>| #[trigger]
-            models(v, at, bits, ideal) ==> Storage::F32.castable(ideal->Some_0) && abs(
-                Storage::F32.decode(bits) - ideal->Some_0,
+            stored(v, at, d, bits, ideal) ==> d.castable(ideal->Some_0) && abs(
+                d.decode(bits) - ideal->Some_0,
             ) <= real_dy(abs_tol),
 {
-    if !admissible_radius(v.error) || exact::cmp(v.error, abs_tol) > 0 {
+    let gap = match d {
+        Storage::F32 => power_of_two(103),
+        Storage::Bf16 => power_of_two(119),
+        _ => return false,
+    };
+    proof {
+        lemma_dy_nonneg_iff(v.error);
+        lemma_rat_abs(rat_zero());
+        lemma_rat_compare(rat_zero(), dy_to_rat(v.error));
+    }
+    if v.error.m < 0 || exact::cmp(v.error, gap) >= 0 || exact::cmp(v.error, abs_tol) > 0 {
         return false;
     }
     proof {
-        reveal(vstd::arithmetic::power::pow);
-        assert(two(104) == 2real * two(103)) by (compute);
         assert forall|at: spec_fn(Cell) -> real, bits: int, ideal: Option<real>| #[trigger]
-            models(v, at, bits, ideal) implies Storage::F32.castable(ideal->Some_0) by {
-            lemma_f32_range(bits);
+            stored(v, at, d, bits, ideal) implies d.castable(ideal->Some_0) by {
+            if d == Storage::F32 {
+                lemma_f32_range(bits);
+                lemma_scale(103);
+            } else {
+                lemma_bf16_range(bits);
+            }
         }
     }
     true
@@ -641,8 +684,8 @@ mod tests {
                 affine::add(x().ideal, imm(bias).ideal).unwrap()
             ));
             assert_eq!(exact::cmp(r.error, half), 0);
-            assert!(eligible(r, half));
-            assert!(!eligible(r, CoreDy { m: 1, e: -25 }));
+            assert!(eligible(r, Storage::F32, half));
+            assert!(!eligible(r, Storage::F32, CoreDy { m: 1, e: -25 }));
         }
     }
 
@@ -651,7 +694,7 @@ mod tests {
         let neg_zero = imm(0x80000000);
         let r = fma(neg_zero, x(), neg_zero).unwrap();
         assert!(affine::equivalent(r.ideal, imm(0).ideal));
-        assert!(eligible(r, core_dy_zero()));
+        assert!(eligible(r, Storage::F32, core_dy_zero()));
         let minus_one = imm(0xbf800000);
         let r = fma(x(), minus_one, x()).unwrap();
         assert!(affine::equivalent(r.ideal, imm(0).ideal));
@@ -707,7 +750,7 @@ mod tests {
             ),
             0
         );
-        assert!(!eligible(p, CoreDy { m: 1, e: -25 }));
+        assert!(!eligible(p, Storage::F32, CoreDy { m: 1, e: -25 }));
         assert!(fma(p, b, zero).is_none());
         assert!(fma(x(), b, zero).is_none());
         let ex = CoreDy { m: 1, e: -20 };
