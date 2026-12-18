@@ -391,6 +391,7 @@ proof fn lemma_at(
 fn visit(s: &OpSpec, i: u32, id: ValueId, budget: u32, depth: u32, env: &mut Vec<Slot>) -> (out: (
     Slot,
     u32,
+    bool,
 ))
     requires
         id.output == 0,
@@ -403,76 +404,60 @@ fn visit(s: &OpSpec, i: u32, id: ValueId, budget: u32, depth: u32, env: &mut Vec
     decreases depth, 1nat,
 {
     if budget == 0 || depth == 0 {
-        return (Slot::Unknown, 0);
+        return (Slot::Unknown, 0, false);
     }
     let op = s.math.nodes[id.node as usize];
     if !super::ordered(op, id.node as usize) {
-        return (Slot::Unknown, 1);
+        return (Slot::Unknown, 1, false);
     }
-    let (left, right, used) = match op {
+    let (left, right, used, scoped) = match op {
         Expr::Read { index, .. } => {
-            let (arg, count) = visit(s, i, index, budget - 1, depth - 1, env);
-            (arg, Slot::Unknown, 1 + count)
+            let (arg, count, nested) = visit(s, i, index, budget - 1, depth - 1, env);
+            (arg, Slot::Unknown, 1 + count, nested)
         },
         Expr::Binary { lhs, rhs, .. } => {
-            let (a, count) = visit(s, i, lhs, budget - 1, depth - 1, env);
+            let (a, count, first) = visit(s, i, lhs, budget - 1, depth - 1, env);
             if matches!(a, Slot::Unknown) {
-                return (Slot::Unknown, 1 + count);
+                return (Slot::Unknown, 1 + count, false);
             }
             if lhs.node == rhs.node {
-                (a, a, 1 + count)
+                (a, a, 1 + count, first)
             } else {
-                let (b, more) = visit(s, i, rhs, budget - 1 - count, depth - 1, env);
-                (a, b, 1 + count + more)
+                let (b, more, second) = visit(s, i, rhs, budget - 1 - count, depth - 1, env);
+                (a, b, 1 + count + more, first || second)
             }
         },
         Expr::At { value, extent, index } => {
-            let (coordinate, n) = visit(s, i, index, budget - 1, depth - 1, env);
+            let (coordinate, n, _) = visit(s, i, index, budget - 1, depth - 1, env);
             let Slot::Int(j) = coordinate else {
-                return (Slot::Unknown, 1 + n);
+                return (Slot::Unknown, 1 + n, false);
             };
             if j < 0 || j >= extent as i128 || j > u32::MAX as i128 {
-                return (Slot::Unknown, 1 + n);
+                return (Slot::Unknown, 1 + n, false);
             }
-            let (selected, m) = visit(s, j as u32, value, budget - 1 - n, depth - 1, env);
+            let (selected, m, _) = visit(s, j as u32, value, budget - 1 - n, depth - 1, env);
             proof {
                 if static_f32(s) {
                     lemma_at(s, i, env@, id, selected, j as u32, value, index, extent);
                 }
             }
-            return (selected, 1 + n + m);
+            return (selected, 1 + n + m, true);
         },
         Expr::Local { depth: d } if (d as usize) < env.len() => {
             let value = env[env.len() - 1 - d as usize];
-            return (value, 1);
+            return (value, 1, true);
         },
-        Expr::Fold { init, lo, hi, step } => return iterate(
-            s,
-            i,
-            id,
-            lo,
-            hi,
-            Some(init),
-            step,
-            budget,
-            depth,
-            env,
-        ),
-        Expr::Reduce { kind: ReduceKind::Sum, lo, hi, body } => return iterate(
-            s,
-            i,
-            id,
-            lo,
-            hi,
-            None,
-            body,
-            budget,
-            depth,
-            env,
-        ),
-        _ => (Slot::Unknown, Slot::Unknown, 1),
+        Expr::Fold { init, lo, hi, step } => {
+            let (res, n) = iterate(s, i, id, lo, hi, Some(init), step, budget, depth, env);
+            return (res, n, true);
+        },
+        Expr::Reduce { kind: ReduceKind::Sum, lo, hi, body } => {
+            let (res, n) = iterate(s, i, id, lo, hi, None, body, budget, depth, env);
+            return (res, n, true);
+        },
+        _ => (Slot::Unknown, Slot::Unknown, 1, false),
     };
-    (step(s, i, Ghost(env@), Ghost(id), op, left, right), used)
+    (step(s, i, Ghost(env@), Ghost(id), op, left, right), used, scoped)
 }
 
 // A zero-trip fold needs only the sort of its step. Reuse the stack and
@@ -1000,11 +985,11 @@ fn iterate(
         out.1 > 0,
     decreases depth, 0nat,
 {
-    let (lower, n) = visit(s, i, lo, budget - 1, depth - 1, env);
+    let (lower, n, _) = visit(s, i, lo, budget - 1, depth - 1, env);
     let Slot::Int(l) = lower else {
         return (Slot::Unknown, 1 + n);
     };
-    let (upper, m) = visit(s, i, hi, budget - 1 - n, depth - 1, env);
+    let (upper, m, _) = visit(s, i, hi, budget - 1 - n, depth - 1, env);
     let mut used = 1 + n + m;
     let Slot::Int(h) = upper else {
         return (Slot::Unknown, used);
@@ -1021,7 +1006,7 @@ fn iterate(
     if trips > (budget - used) as i128 {
         return (Slot::Unknown, used);
     }
-    let (initial, count) = match seed {
+    let (initial, count, _) = match seed {
         Some(init) => visit(s, i, init, budget - used, depth - 1, env),
         None => {
             env.push(Slot::Int(l));
@@ -1083,7 +1068,7 @@ fn iterate(
             env.push(Slot::Real(acc));
         }
         env.push(Slot::Int(k));
-        let (value, cost) = visit(s, i, body, budget - used, depth - 1, env);
+        let (value, cost, _) = visit(s, i, body, budget - used, depth - 1, env);
         assert(env@ == frame(
             old(env)@,
             k,
@@ -1134,16 +1119,18 @@ fn iterate(
 /// Identical operands of one binary node share a visit. The same budget pays for
 /// bounds, seed, each executed step, and typing any skipped step. Exhaustion is
 /// inconclusive; this function never consumes another traversal's allowance.
-pub fn project(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (Option<Affine>, u32))
+/// The final flag on success records whether the dependency walk used a
+/// coordinate change or a binder. Only scheduling uses it, never evidence.
+pub fn project(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (Option<Affine>, u32, bool))
     ensures
         out.1 <= budget,
         static_f32(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
 {
     if body.output != 0 || body.node as usize >= s.math.nodes.len() {
-        return (None, 0);
+        return (None, 0, false);
     }
     let mut env = Vec::new();
-    let (slot, used) = visit(s, i, body, budget, 32, &mut env);
+    let (slot, used, scoped) = visit(s, i, body, budget, 32, &mut env);
     match slot {
         Slot::Real(v) => {
             proof {
@@ -1151,9 +1138,9 @@ pub fn project(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (Option<
                     lemma_project(s, i, body, v);
                 }
             }
-            (Some(v), used)
+            (Some(v), used, scoped)
         },
-        _ => (None, used),
+        _ => (None, used, false),
     }
 }
 
@@ -1299,11 +1286,11 @@ mod tests {
             binary(BinaryOp::Sub, 7, 5),
         ]);
         for budget in 0..14 {
-            let (value, used) = project(&s, id(7), 6, budget);
+            let (value, used, _) = project(&s, id(7), 6, budget);
             assert!(value.is_none());
             assert_eq!(used, if (3..6).contains(&budget) { 3 } else { budget });
         }
-        let (value, used) = project(&s, id(7), 6, 14);
+        let (value, used, _) = project(&s, id(7), 6, 14);
         assert_eq!(used, 14);
         assert!(affine::equivalent(
             value.unwrap(),
@@ -1349,7 +1336,7 @@ mod tests {
             binary(BinaryOp::Add, 1, 2),
             fold(1, 0, 0, 10),
         ]);
-        let (value, used) = project(&s, id(5), 0, 6);
+        let (value, used, _) = project(&s, id(5), 0, 6);
         assert_eq!(used, 6);
         assert!(affine::equivalent(
             value.unwrap(),
@@ -1382,7 +1369,7 @@ mod tests {
             sum(0, 12, 4),
         ]);
         for i in [0, 1, 5] {
-            let (value, used) = project(&s, id(5), i, 50);
+            let (value, used, _) = project(&s, id(5), i, 50);
             assert_eq!(used, 6 + i);
             assert!(affine::equivalent(
                 value.unwrap(),
@@ -1395,7 +1382,7 @@ mod tests {
         for node in [6, 7, 8, 9, 10, 11] {
             assert!(project(&s, id(node), 1, 100).0.is_none());
         }
-        let (limited, used) = project(&s, id(13), 0, u32::MAX);
+        let (limited, used, _) = project(&s, id(13), 0, u32::MAX);
         assert!(limited.is_none());
         assert_eq!(used, 3);
     }
@@ -1427,7 +1414,7 @@ mod tests {
         for node in 7..47 {
             s.math.nodes.push(binary(BinaryOp::Add, node, node));
         }
-        let (limited, used) = project(&s, id(47), 3, u32::MAX);
+        let (limited, used, _) = project(&s, id(47), 3, u32::MAX);
         assert!(limited.is_none());
         assert_eq!(used, 32);
     }
@@ -1468,7 +1455,7 @@ mod tests {
                 index: 0
             })
         ));
-        let (multi, used) = project(&s, id(15), 5, 200);
+        let (multi, used, _) = project(&s, id(15), 5, 200);
         let multi = multi.unwrap();
         assert_eq!(
             multi.variable,
@@ -1503,12 +1490,12 @@ mod tests {
         let s = graph(nodes);
         let body = id(4099);
         for budget in [0, 1, 2, 3] {
-            let (value, used) = project(&s, body, 6, budget);
+            let (value, used, _) = project(&s, body, 6, budget);
             assert!(value.is_none());
             assert_eq!(used, budget);
         }
         for budget in [4, u32::MAX] {
-            let (value, used) = project(&s, body, 6, budget);
+            let (value, used, _) = project(&s, body, 6, budget);
             assert_eq!(used, 4);
             let value = value.unwrap();
             assert!(affine::equivalent(value, formula(&s, body, 6).unwrap()));
@@ -1534,7 +1521,7 @@ mod tests {
             binary(BinaryOp::Add, 0, 0),
             binary(BinaryOp::Add, 1, 0),
         ]);
-        let (value, used) = project(&s, id(2), 0, 4);
+        let (value, used, _) = project(&s, id(2), 0, 4);
         assert_eq!(used, 4);
         assert!(affine::equivalent(
             value.unwrap(),
@@ -1543,7 +1530,7 @@ mod tests {
         for node in 3..=30 {
             s.math.nodes.push(binary(BinaryOp::Add, node - 1, node - 2));
         }
-        let (value, used) = project(&s, id(30), 0, 97);
+        let (value, used, _) = project(&s, id(30), 0, 97);
         assert!(value.is_none());
         assert_eq!(used, 97);
     }
@@ -1566,12 +1553,12 @@ mod tests {
             },
         ]);
         for node in [0, 1, 2, 3, 4, 6] {
-            let (value, used) = project(&s, id(node), 0, u32::MAX);
+            let (value, used, _) = project(&s, id(node), 0, u32::MAX);
             assert!(value.is_none());
             assert_eq!(used, if node == 2 { 2 } else { 1 });
         }
         for body in [id(u32::MAX), ValueId { node: 5, output: 1 }] {
-            let (value, used) = project(&s, body, 0, u32::MAX);
+            let (value, used, _) = project(&s, body, 0, u32::MAX);
             assert!(value.is_none());
             assert_eq!(used, 0);
         }
@@ -1601,7 +1588,7 @@ mod tests {
             s.math.nodes.push(binary(BinaryOp::Add, node, node));
         }
         let v = formula(&s, id(47), u32::MAX).unwrap();
-        let (limited, used) = project(&s, id(47), u32::MAX, u32::MAX);
+        let (limited, used, _) = project(&s, id(47), u32::MAX, u32::MAX);
         assert!(limited.is_none());
         assert_eq!(used, 32);
         assert!(affine::equivalent(
@@ -1676,7 +1663,7 @@ mod tests {
         assert!(formula(&s, id(3), 0).is_none());
         assert!(formula(&s, id(3), 8).is_none());
         for i in [0, 8] {
-            let (value, used) = project(&s, id(3), i, 4);
+            let (value, used, _) = project(&s, id(3), i, 4);
             assert!(value.is_none());
             assert_eq!(used, 4);
         }
