@@ -82,7 +82,8 @@ spec fn issued_at(g: Projection, a: Fetch, q: Request) -> bool {
     &&& spec_state_well_formed(s) && s.pc == 9 && s.mem == source()
     &&& spec_current_r(s, Reg32 { id: 2 }) == Ok(144int)
     &&& spec_current_r(s, Reg32 { id: 3 }) == Ok(0int) && spec_current_p(s, pred()) == Ok(true)
-    &&& g.lines.len() == 16 && g.lines[10] == (FlatPtxLine::Inst {
+    &&& fetch::peer_path(g, a)
+    &&& g.lines.len() == 17 && g.lines[10] == (FlatPtxLine::Inst {
         inst: KernelInst::MbarrierArriveExpectTx { target: target(), tx_bytes: 16 },
     })
     &&& wait_layout(g.lines, 11) && g.lines[12] == (FlatPtxLine::Inst {
