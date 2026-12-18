@@ -71,8 +71,13 @@ pub proof fn lemma_frame(
     let w = x.group.warp;
     let lines = b.lines;
     let inst = lines[w.threads[0].pc as int]->Inst_inst;
-    assert forall|i: int| 0 <= i < 32 implies {
-        let s = #[trigger] w.threads[i];
+    // The global shape is available at the fetched prestate. Consumers
+    // select an arbitrary lane from the result, not from that prestate.
+    assert forall|i: int|
+        #![trigger w.threads[i]]
+        #![trigger y.warp.threads[i]]
+        0 <= i < 32 implies {
+        let s = w.threads[i];
         &&& full(y.warp) && y.packed.len() == 32 && y.warp.traces == w.traces
         &&& {
             let t = y.warp.threads[i];
