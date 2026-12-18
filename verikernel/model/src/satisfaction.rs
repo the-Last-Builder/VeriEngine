@@ -615,21 +615,15 @@ pub proof fn lemma_f32_singleton_binding(s: &OpSpec, l: &CoreLaunch, inp: &Input
     ensures
         exists|ctx: ThreadContext, mem: Map<int, int>| kernel_binding(s, l, inp, ctx, mem),
 {
-    // [4, 8) is initialized from the input, [8, 12) is absent. A proof
-    // that relies on the output already holding zero would fail here; one
-    // that relies on its absence would fail for other legal bindings.
-    let (ctx, mem) = binding::lemma_f32_vector_binding(
+    hide(buffer_shape);
+    assert forall|i: int| 0 <= i < s.domain.buffers@.len() implies #[trigger] buffer_shape(
         s,
         inp,
-        l.params@,
-        0,
-        1,
-        1,
-        l.target_arch,
-        single_thread_coords(),
-        |_: nat| 0int,
-    );
-    assert(kernel_binding(s, l, inp, ctx, mem));
+        i,
+    ) == seq![1int] by {
+        assert(i == 0 || i == 1);
+    }
+    binding::lemma_f32_buffers_binding(s, l, inp);
 }
 
 /// For two singleton buffers, the physical existence clause follows from the domain and
