@@ -260,10 +260,7 @@ pub(super) proof fn lemma_vector_copy_grid_return(
         f32_binding(s, inp, l.params@, base, mem),
     ensures
         ({
-            let contexts = Seq::new(
-                grid_threads(l),
-                |i: int| grid_context(l, base, i as nat, choices),
-            );
+            let contexts = grid_contexts(l, base, choices);
             exists|ns: Seq<nat>, after: Map<int, int>|
                 grid_return(s, p, inp, contexts, mem, ns, after)
         }),
@@ -287,7 +284,7 @@ pub(super) proof fn lemma_vector_copy_grid_return(
     hide(f32_transport_algebraic);
     hide(outputs_numeric_satisfied);
     hide(grid_return);
-    let contexts = Seq::new(grid_threads(l), |i: int| grid_context(l, base, i as nat, choices));
+    let contexts = grid_contexts(l, base, choices);
     let ns = Seq::new(grid_threads(l), |_: int| 11nat);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
@@ -415,10 +412,7 @@ pub(super) proof fn lemma_vector_copy_stride_no_return(
         l.block[0] == 33,
     ensures
         ({
-            let contexts = Seq::new(
-                grid_threads(l),
-                |i: int| grid_context(l, base, i as nat, choices),
-            );
+            let contexts = grid_contexts(l, base, choices);
             !(exists|ns: Seq<nat>, after: Map<int, int>|
                 grid_return(s, p, inp, contexts, mem, ns, after))
         }),
@@ -438,7 +432,7 @@ pub(super) proof fn lemma_vector_copy_stride_no_return(
     hide(run_obligations);
     hide(f32_accesses_allowed);
     hide(f32_store_coverage);
-    let contexts = Seq::new(grid_threads(l), |i: int| grid_context(l, base, i as nat, choices));
+    let contexts = grid_contexts(l, base, choices);
     if exists|ns: Seq<nat>, after: Map<int, int>| grid_return(s, p, inp, contexts, mem, ns, after) {
         let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
             grid_return(s, p, inp, contexts, mem, ns, after);
@@ -473,10 +467,7 @@ pub(super) proof fn lemma_vector_copy_stride_omits_last(
         l.block[0] == 33,
     ensures
         ({
-            let contexts = Seq::new(
-                grid_threads(l),
-                |i: int| grid_context(l, base, i as nat, choices),
-            );
+            let contexts = grid_contexts(l, base, choices);
             let ns = Seq::new(grid_threads(l), |_: int| 11nat);
             let lines = kernel_lines(p);
             let init = spec_initial_state_for_program(p, mem);
@@ -499,7 +490,7 @@ pub(super) proof fn lemma_vector_copy_stride_omits_last(
     hide(spec_mem_bytes_le);
     hide(spec_u32_le_bytes);
     hide(f32_accesses_allowed);
-    let contexts = Seq::new(grid_threads(l), |i: int| grid_context(l, base, i as nat, choices));
+    let contexts = grid_contexts(l, base, choices);
     let ns = Seq::new(grid_threads(l), |_: int| 11nat);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);

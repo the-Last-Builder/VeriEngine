@@ -1,11 +1,11 @@
 //! Adaptive prefixes need not share a replay stream or even a request record.
 use super::adaptive::*;
 use super::*;
-use crate::global_effects::isolated_traces;
+use crate::global_effects::*;
 use crate::hazards::conditional::*;
 use crate::hazards::*;
-use crate::interference::conflict_free;
-use crate::visibility::spec_attempted_load;
+use crate::interference::*;
+use crate::visibility::*;
 
 verus! {
 

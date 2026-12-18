@@ -362,7 +362,7 @@ fi
 # Scan the roots and both complete subtrees, not just the linked files.
 # A verification-only impl could change method resolution in production code.
 suites=(check/src/effects_tests.rs ../verimath/check/src/opspec_proof_tests.rs)
-for file in "${suites[@]}" check/src/effects_tests/{copy,copy/execution,copy/math,copy/vector,fma,fma/execution,fma/math}.rs; do
+for file in "${suites[@]}" check/src/effects_tests/{copy,copy/execution,copy/formation,copy/grid,copy/math,copy/vector,fma,fma/execution,fma/math}.rs; do
   [[ -f $file ]] || { echo "TCB AUDIT FAILED: missing private proof suite file: $file" >&2; exit 1; }
 done
 for dir in "${suites[@]%.rs}"; do
@@ -370,7 +370,7 @@ for dir in "${suites[@]%.rs}"; do
 done
 scan rules/private-proof-suites.yml "${suites[@]}"
 
-# Only the seven private out-of-line declarations may link suite modules.
+# Only the nine private out-of-line declarations may link suite modules.
 # Check the declaring file as well as the text. Both copy and fma declare
 # a module named math; two occurrences alone would not establish both links.
 suite_modules='
@@ -386,6 +386,8 @@ if ! ast-grep scan "${scan_args[@]}" --inline-rules "$suite_modules" --json=comp
     ["check/src/effects_tests.rs", "mod copy;"],
     ["check/src/effects_tests.rs", "mod fma;"],
     ["check/src/effects_tests/copy.rs", "mod execution;"],
+    ["check/src/effects_tests/copy.rs", "mod formation;"],
+    ["check/src/effects_tests/copy.rs", "mod grid;"],
     ["check/src/effects_tests/copy.rs", "mod math;"],
     ["check/src/effects_tests/copy.rs", "mod vector;"],
     ["check/src/effects_tests/fma.rs", "mod execution;"],

@@ -75,16 +75,14 @@ pub proof fn lemma_grid_rebinding(
     choices: spec_fn(nat, nat) -> int,
 )
     ensures
-        spec_rebound_contexts(
-            Seq::new(grid_threads(l), |i: int| grid_context(l, base, i as nat, original)),
+        spec_rebound_contexts(grid_contexts(l, base, original), choices) == grid_contexts(
+            l,
+            base,
             choices,
-        ) == Seq::new(grid_threads(l), |i: int| grid_context(l, base, i as nat, choices)),
+        ),
 {
-    let contexts = Seq::new(grid_threads(l), |i: int| grid_context(l, base, i as nat, original));
-    assert(spec_rebound_contexts(contexts, choices) =~= Seq::new(
-        grid_threads(l),
-        |i: int| grid_context(l, base, i as nat, choices),
-    ));
+    let contexts = grid_contexts(l, base, original);
+    assert(spec_rebound_contexts(contexts, choices) =~= grid_contexts(l, base, choices));
 }
 
 pub open spec fn spec_replays_projection(

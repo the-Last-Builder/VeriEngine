@@ -3,9 +3,9 @@
 use super::*;
 use crate::coherence::observation::adaptive::*;
 use crate::coherence::observation::*;
-use crate::coherence::spec_coherent_schedule;
+use crate::coherence::*;
 use crate::dispatch::adaptive::*;
-use crate::dispatch::{spec_projection, Service};
+use crate::dispatch::*;
 
 verus! {
 

@@ -1,11 +1,11 @@
 //! Safety of the attempts already serviced, without requiring a complete schedule.
 use super::*;
-use crate::coherence::observation::adaptive::requested_traces;
+use crate::coherence::observation::adaptive::*;
 use crate::coherence::*;
 use crate::dispatch::adaptive::*;
 use crate::dispatch::*;
-use crate::footprint::spec_same_private;
-use crate::hazards::conditional::lemma_requested_events_replay;
+use crate::footprint::*;
+use crate::hazards::conditional::*;
 use crate::visibility::*;
 
 verus! {

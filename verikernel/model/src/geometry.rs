@@ -181,6 +181,16 @@ pub open spec fn grid_context(
     }
 }
 
+/// Materialize every launched coordinate from one physical binding. Only
+/// the choice stream and coordinates vary with the linear thread index.
+pub open spec fn grid_contexts(
+    l: &CoreLaunch,
+    base: ThreadContext,
+    choices: spec_fn(nat, nat) -> int,
+) -> Seq<ThreadContext> {
+    Seq::new(grid_threads(l), |i: int| grid_context(l, base, i as nat, choices))
+}
+
 proof fn lemma_common_maps(
     s: &OpSpec,
     l: &CoreLaunch,

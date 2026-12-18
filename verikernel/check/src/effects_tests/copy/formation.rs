@@ -1,8 +1,7 @@
-//! Vector launch formation and isolated returns, before schedule composition.
+//! The same launch contract accepts vector copies and rejects a colliding stride.
 use super::grid::*;
 use super::math::*;
 use super::vector::*;
-use super::ONE;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;
 use verikernel_model::global_effects::*;
@@ -35,7 +34,7 @@ proof fn lemma_vector_formation(
     ensures
         spec_valid(s),
         input_domain_nonempty(s),
-        f32_launch_valid(s, &CoreLaunch { block: [1, 1, 1], grid: [ONE, ONE, ONE], ..*l }),
+        f32_abi_valid(s, l),
         kernel_program_valid(p, l),
         grid_geometry(l),
         grid_register_budget(p, l),
@@ -72,14 +71,6 @@ proof fn lemma_vector_formation(
     }
 }
 
-pub(super) open spec fn vector_contexts(
-    l: &CoreLaunch,
-    base: ThreadContext,
-    choices: spec_fn(nat, nat) -> int,
-) -> Seq<ThreadContext> {
-    Seq::new(grid_threads(l), |i: int| grid_context(l, base, i as nat, choices))
-}
-
 /// The realization witness does not restrict which initial memories must work.
 pub(super) proof fn lemma_vector_copy_launch(
     s: &OpSpec,
@@ -93,31 +84,12 @@ pub(super) proof fn lemma_vector_copy_launch(
         vector_copy_launch(l),
         count == grid_threads(l),
     ensures
-        spec_valid(s),
-        f32_launch_valid(s, &CoreLaunch { block: [1, 1, 1], grid: [ONE, ONE, ONE], ..*l }),
-        kernel_program_valid(p, l),
-        grid_geometry(l),
-        grid_register_budget(p, l),
-        forall|inp: InputState| #[trigger]
-            input_valid(s, &inp) ==> exists|base: ThreadContext, mem: Map<int, int>|
-                f32_binding(s, &inp, l.params@, base, mem),
-        forall|
-            inp: InputState,
-            base: ThreadContext,
-            mem: Map<int, int>,
-            choices: spec_fn(nat, nat) -> int,
-        | #[trigger]
-            f32_binding(s, &inp, l.params@, base, mem) ==> {
-                let contexts = #[trigger] vector_contexts(l, base, choices);
-                &&& contexts.len() == count
-                &&& exists|ns: Seq<nat>, after: Map<int, int>|
-                    grid_return(s, p, &inp, contexts, mem, ns, after)
-            },
+        kernel_satisfies_spec(s, p, l),
 {
     hide(spec_valid);
     hide(input_valid);
     hide(f32_binding);
-    hide(f32_launch_valid);
+    hide(f32_abi_valid);
     hide(kernel_program_valid);
     hide(grid_return);
     lemma_vector_formation(s, p, l, count, l.block[0]);
@@ -128,16 +100,12 @@ pub(super) proof fn lemma_vector_copy_launch(
         choices: spec_fn(nat, nat) -> int,
     | #[trigger]
         f32_binding(s, &inp, l.params@, base, mem) implies {
-        let contexts = #[trigger] vector_contexts(l, base, choices);
+        let contexts = #[trigger] grid_contexts(l, base, choices);
         &&& contexts.len() == count
         &&& exists|ns: Seq<nat>, after: Map<int, int>|
             grid_return(s, p, &inp, contexts, mem, ns, after)
     } by {
         lemma_vector_copy_grid_return(s, p, l, count, &inp, base, mem, choices);
-        let contexts = Seq::new(grid_threads(l), |i: int| grid_context(l, base, i as nat, choices));
-        let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
-            grid_return(s, p, &inp, contexts, mem, ns, after);
-        assert(grid_return(s, p, &inp, vector_contexts(l, base, choices), mem, ns, after));
     }
 }
 
@@ -154,8 +122,9 @@ pub(super) proof fn lemma_vector_copy_bad_stride(
         grid_ctas(l) == 2,
         l.block[0] == 33,
     ensures
+        !kernel_satisfies_spec(s, p, l),
         spec_valid(s),
-        f32_launch_valid(s, &CoreLaunch { block: [1, 1, 1], grid: [ONE, ONE, ONE], ..*l }),
+        f32_abi_valid(s, l),
         kernel_program_valid(p, l),
         grid_geometry(l),
         grid_threads(l) == 66,
@@ -169,7 +138,7 @@ pub(super) proof fn lemma_vector_copy_bad_stride(
             &&& f32_binding(s, &inp, l.params@, base, mem)
             &&& forall|choices: spec_fn(nat, nat) -> int|
                 {
-                    let contexts = #[trigger] vector_contexts(l, base, choices);
+                    let contexts = #[trigger] grid_contexts(l, base, choices);
                     let lengths = Seq::new(grid_threads(l), |_: int| 11nat);
                     let lines = kernel_lines(p);
                     let init = spec_initial_state_for_program(p, mem);
@@ -187,7 +156,7 @@ pub(super) proof fn lemma_vector_copy_bad_stride(
     hide(domain_assumptions);
     hide(constraints_hold);
     hide(f32_binding);
-    hide(f32_launch_valid);
+    hide(f32_abi_valid);
     hide(kernel_program_valid);
     hide(grid_return);
     hide(isolated_returns);
@@ -200,7 +169,7 @@ pub(super) proof fn lemma_vector_copy_bad_stride(
         f32_binding(s, &inp, l.params@, base, mem);
     assert forall|choices: spec_fn(nat, nat) -> int|
         {
-            let contexts = #[trigger] vector_contexts(l, base, choices);
+            let contexts = #[trigger] grid_contexts(l, base, choices);
             let lengths = Seq::new(grid_threads(l), |_: int| 11nat);
             let lines = kernel_lines(p);
             let init = spec_initial_state_for_program(p, mem);
@@ -213,6 +182,11 @@ pub(super) proof fn lemma_vector_copy_bad_stride(
         } by {
         lemma_vector_copy_stride_no_return(s, p, l, &inp, base, mem, choices);
         lemma_vector_copy_stride_omits_last(s, p, l, &inp, base, mem, choices);
+    }
+    if kernel_satisfies_spec(s, p, l) {
+        let contexts = grid_contexts(l, base, |_: nat, _: nat| 0int);
+        assert(exists|ns: Seq<nat>, after: Map<int, int>|
+            grid_return(s, p, &inp, contexts, mem, ns, after));
     }
     (inp, base, mem)
 }

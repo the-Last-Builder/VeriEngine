@@ -2,8 +2,8 @@
 //! preserves these observations without replacing any pre-attempt view.
 use super::*;
 use crate::dispatch::adaptive::*;
-use crate::footprint::spec_same_private;
-use crate::hazards::conditional::{lemma_requested_events_replay, spec_requested_events_before};
+use crate::footprint::*;
+use crate::hazards::conditional::*;
 
 verus! {
 

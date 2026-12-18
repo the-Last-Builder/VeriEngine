@@ -2,10 +2,10 @@
 //! Existence of such extensions imposes no service obligation on a device.
 use super::*;
 use crate::dispatch::adaptive::*;
-use crate::footprint::spec_same_private;
-use crate::global_effects::isolated_traces;
+use crate::footprint::*;
+use crate::global_effects::*;
 use crate::hazards::conditional::*;
-use crate::interference::conflict_free;
+use crate::interference::*;
 
 verus! {
 
