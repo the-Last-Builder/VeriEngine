@@ -5,6 +5,9 @@
 use super::{rows, Float};
 use vstd::prelude::*;
 
+pub mod addresses;
+pub mod events;
+
 verus! {
 
 pub type Key = (u32, u32);
