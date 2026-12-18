@@ -1,7 +1,7 @@
 # Run inside the pinned verification container, or use `just check verikernel` from the root.
 
 verus_sources := "../verimath/model/src ../verimath/check/src model/src format/src check/src"
-rust_packages := "-p verikernel-dsl -p verikernel-sim -p verikernel-cli"
+rust_packages := "-p verimath -p verimath-macros -p verikernel-dsl -p verikernel-sim -p verikernel-cli"
 all_packages := "-p verimath-model -p verimath-check -p verikernel-model -p verikernel-format -p verikernel-check " + rust_packages
 
 default:

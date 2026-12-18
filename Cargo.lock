@@ -2996,11 +2996,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "verimath"
+version = "0.1.0"
+dependencies = [
+ "verimath-macros",
+ "verimath-model",
+]
+
+[[package]]
 name = "verimath-check"
 version = "0.1.0"
 dependencies = [
  "verimath-model",
  "vstd",
+]
+
+[[package]]
+name = "verimath-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

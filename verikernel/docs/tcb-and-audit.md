@@ -27,13 +27,14 @@ The syntax-to-`OpSpec` conversion and manifest decoding are trusted boundaries i
 
 ## Mechanical checks
 
-`just audit verikernel` runs the ast-grep rule self-tests and [the TCB audit script](../scripts/audit-tcb.sh). `just check verikernel` additionally runs Verus with Z3 (`-V spinoff-all --no-cheating`) on all five verified roots (`verimath-model`, `verimath-check`, `verikernel-model`, `verikernel-format`, `verikernel-check`), formatting checks, Clippy with disallowed-type/method denies, and CPU tests for the six core crates and optional tools.
+`just audit verikernel` runs the ast-grep rule self-tests and [the TCB audit script](../scripts/audit-tcb.sh). `just check verikernel` additionally runs Verus with Z3 (`-V spinoff-all --no-cheating`) on all five verified roots (`verimath-model`, `verimath-check`, `verikernel-model`, `verikernel-format`, `verikernel-check`), formatting checks, Clippy with disallowed-type/method denies, and CPU tests for the five roots, math authoring crates, CLI and optional tools.
 
 The audit enforces the workspace and dependency layout:
 
 - Five verified roots: `verimath-model`, `verimath-check`, `verikernel-model`, `verikernel-format`, `verikernel-check`. Input inspection belongs to the unverified `verikernel-cli`.
 - Optional tools under `tools/`: `verikernel-dsl` (**zero** dependencies, including tests) and `verikernel-sim` (normal dependency only `verikernel-model`; dev-dependencies `verikernel-dsl`, `serde`, `serde_json` with `float_roundtrip`, and `sha2`). Neither tool may depend on a VeriEngine runtime or on a checker or `verikernel-format`; no core crate may depend on either tool.
-- Direct dependencies are checked for each of the eight packages, including missing edges. See the [exact dependencies](architecture.md#core-crate-graph). The graph disallows kernel dependencies in VeriMath, checker dependencies in either model or format, and authoring or simulation dependencies in the core.
+- The unverified `verimath` API and its signature macro are outside the five verified roots. Only `verimath-macros` may declare a procedural macro target; neither author package can depend on a checker, physical model or simulator.
+- Direct dependencies are checked for each of the ten packages, including missing edges. See the [exact dependencies](architecture.md#core-crate-graph). The graph disallows kernel dependencies in VeriMath, checker dependencies in either model or format, and authoring or simulation dependencies in the core.
 - The workspace pins `vstd` and `verus_state_machines_macros` to crates.io `=0.0.0-2026-11-01-0251` for the [pinned Verus release](../../image/artifacts.env). Together with `verus_builtin`, `verus_builtin_macros`, `verus_syn` and `verus_prettyplease` they must resolve once each, with the audited source, version, lockfile SHA-256 and feature set. No source overrides, aliases or extra support features. These are Rust dependencies, not a local verifier installation.
 - No custom build scripts. The only native source allowed is the standalone `tools/ptx-sim/sota_driver_cublaslt_runner.cu`, built but not run by `check-hw-harness`. Only regular native objects (`.so`, `.a`, `.o`) in the old `verikernel/target/focus/` are exempt from the native artifact check. Links, source and manifests there remain subject to audit.
 - Every registered Cargo target root declares `#![forbid(unsafe_code)]` and `#![deny(clippy::disallowed_types, clippy::disallowed_methods)]`; no hand-written lint suppressions bypass the disallowed-lint rule.
@@ -46,8 +47,8 @@ The audit compares physical Rust sources with AST coverage, including hidden fil
 | Two declarative models | `spec-purity` rejects executable functions and test code even under `cfg`. |
 | Five verified crates | `no-assume-admit-truncate`, `no-external-escape`, `no-external-body` reject proof escapes. `no-unverified-code` restricts items outside `verus!`, macros and public executable preconditions. `verified-attributes` limits attributes, including `verifier::nonlinear` to proof functions. |
 | Both private verification suites | `private-proof-suites` rejects every `impl` and any module declaration below file scope, including inside `verus!`. |
-| All eight `src/` trees | `no-panicking-stubs` outside test code and the shared [no-model-or-buffer-literals](../../veriengine/rules/no-model-or-buffer-literals.yml). |
-| All eight `src/` trees and CLI/tool integration tests | `no-code-injection`, `no-unsafe`, `no-allow-disallowed-lint`. |
+| All ten `src/` trees | `no-panicking-stubs` outside test code and the shared [no-model-or-buffer-literals](../../veriengine/rules/no-model-or-buffer-literals.yml). |
+| All ten `src/` trees and author/CLI/tool integration tests | `no-code-injection`, `no-unsafe`, `no-allow-disallowed-lint`. |
 
 In verified sources, `#[cfg(test)]` is reserved for private inline `mod tests` at file scope and `#[test]` for ordinary Rust tests inside it. Test modules may not contain `verus!` blocks, function modes or nested modules; `spec-purity` excludes tests from specifications. `cfg_attr` is restricted to specific lint contexts.
 

@@ -10,6 +10,8 @@ VeriKernel separates human-reviewed declarative specifications from Verus-verifi
 |---|---|
 | `verimath-model` | Exact numbers and completed reals, `OpSpec`, legality, definedness, effects, numeric semantics and general rounding theory. |
 | `verimath-check` | Finite arithmetic and bounds, rounding cells and algebraic algorithms, with their refinement proofs. |
+| `verimath` | Ordinary Rust functions over typed values. Freezes an `OpSpec` and exposes input, output and math positions without running the body again. |
+| `verimath-macros` | Generates the typed interface from a Rust signature and the output names. No interpretation of function bodies. |
 | `verikernel-model` | `launch::CoreLaunch`, `hardware` profiles and scalar and BF16 outcomes, virtual registers, target legality, lowering and encoding relations, execution and observations, satisfaction and warp fragments. |
 | `verikernel-format` | Structural `lower_ptx`, `encode_ptx` and `emit::lower_and_encode_ptx` with correspondence proofs. |
 | `verikernel-check` | Access binding, physical integer reasoning, layout, resource, span, operand and concurrency checks, target profile construction and conditional reduction bounds. |
@@ -20,6 +22,7 @@ Only the two models are declarative: data, `spec fn`s, `proof fn`s and ghost dec
 Direct dependencies:
 
 - Each verified root uses `vstd`. `verimath-model` has no other dependency.
+- `verimath` uses `verimath-model` and `verimath-macros`. The macro crate uses `proc-macro2`, `quote` and `syn` 2 with `full`, `parsing`, `printing` and `proc-macro`, without defaults. No verified root consumes either author crate.
 - `verimath-check` and `verikernel-model` each add only `verimath-model`. Neither may depend on the other.
 - `verikernel-format` adds only `verikernel-model`. It cannot call either checker.
 - `verikernel-check` consumes both models, `verimath-check` and `verikernel-format`.

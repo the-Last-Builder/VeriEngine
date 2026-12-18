@@ -1,0 +1,16 @@
+[package]
+name = "verimath-macros"
+version.workspace = true
+edition.workspace = true
+description = "Project typed ports and values from Rust function signatures."
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "proc-macro"] }
+
+[lints]
+workspace = true

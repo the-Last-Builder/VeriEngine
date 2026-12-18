@@ -157,6 +157,12 @@ reject_edge() {
 }
 reject_edge ../verimath/model verikernel-dsl
 reject_edge ../verimath/check verikernel-model
+reject_edge ../verimath/check verimath
+reject_edge ../verimath/model verimath-macros
+reject_edge ../verimath/api verimath-check
+reject_edge ../verimath/api verikernel-model dev-dependencies
+reject_edge ../verimath/macros verikernel-format
+reject_edge check verimath dev-dependencies
 reject_edge model verimath-check
 reject_edge format verimath-check
 reject_edge check verikernel-dsl
@@ -164,6 +170,13 @@ reject_edge ../tools/ptx-dsl verikernel-check
 reject_edge ../verimath/model verikernel-model dev-dependencies
 reject_edge format verimath-check dev-dependencies
 reject_edge check verikernel-dsl dev-dependencies
+
+cp ../verimath/macros/Cargo.toml "$tmp/original"
+sed -i 's/^proc-macro = true/proc-macro = false/' ../verimath/macros/Cargo.toml
+reject 'custom target'
+sed 's/"printing"/"printing", "visit"/' "$tmp/original" >../verimath/macros/Cargo.toml
+reject 'forbidden dependency or features'
+mv "$tmp/original" ../verimath/macros/Cargo.toml
 
 cp check/Cargo.toml "$tmp/original"
 sed -i 's/verify = true/verify = false/' check/Cargo.toml

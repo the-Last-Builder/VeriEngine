@@ -6,9 +6,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # after its dependencies. Scanning the tools does not verify their behavior.
 specs=(../verimath/model model)
 verified=(../verimath/model ../verimath/check model format check)
-crates=("${verified[@]}" cli ../tools/ptx-dsl ../tools/ptx-sim)
+crates=("${verified[@]}" cli ../tools/ptx-dsl ../tools/ptx-sim ../verimath/api ../verimath/macros)
 sources=("${crates[@]/%//src}")
-sources+=(cli/tests ../tools/ptx-{dsl,sim}/tests)
+sources+=(cli/tests ../tools/ptx-{dsl,sim}/tests ../verimath/api/tests)
 
 # Inspect just's parsed recipes: --dry-run hides the '-' ignore-failure prefix.
 # Only focus may select a partial proof; it is not a gate dependency.
@@ -98,6 +98,7 @@ math, arithmetic, kernel, encoding, checker, cli, dsl, sim = (
     "verikernel-check", "verikernel-cli", "verikernel-dsl", "verikernel-sim",
 )
 verified = {math, arithmetic, kernel, encoding, checker}
+author, macros = "verimath", "verimath-macros"
 serde = {"serde", "serde_json"}
 allowed = {
     math: {"vstd"},
@@ -108,6 +109,8 @@ allowed = {
     cli: {math, kernel, "clap", "syn"} | serde,
     dsl: set(),
     sim: {kernel},
+    author: {math, macros},
+    macros: {"proc-macro2", "quote", "syn"},
 }
 roots = dict(zip(allowed, paths, strict=True))
 features = {"serde": {"derive"}, "clap": {"derive"}, "serde_json": {"float_roundtrip"},
@@ -130,7 +133,8 @@ support_features = {
     "verus_syn": {"clone-impls", "default", "derive", "extra-traits", "full", "parsing",
                   "printing", "proc-macro", "visit", "visit-mut"},
 }
-tests = {cli: ("inspect", "math_frontend"), dsl: ("ptx",), sim: ("gemm", "attention")}
+tests = {cli: ("inspect", "math_frontend"), dsl: ("ptx",), sim: ("gemm", "attention"),
+         author: ("function",)}
 
 def require(condition, error):
     if not condition:
@@ -220,8 +224,11 @@ for name, root in roots.items():
             f"{manifest}: expected metadata {verus}")
     lib = name.replace("-", "_")
     bins = [{"name": "verikernel", "path": "src/main.rs"}] if name == cli else []
-    require(doc.get("lib", {}).keys() <= {"name"} and doc.get("bin", []) == bins, f"{manifest}: custom target")
-    entries = {("lib", lib, root / "src/lib.rs")}
+    library = doc.get("lib", {})
+    valid_lib = library == {"proc-macro": True} if name == macros else library.keys() <= {"name"}
+    require(valid_lib and doc.get("bin", []) == bins, f"{manifest}: custom target")
+    kind = "proc-macro" if name == macros else "lib"
+    entries = {(kind, lib, root / "src/lib.rs")}
     if name == cli:
         entries.add(("bin", "verikernel", root / "src/main.rs"))
     entries.update(("test", t, root / f"tests/{t}.rs") for t in tests.get(name, ()))
@@ -240,8 +247,13 @@ for name, root in roots.items():
         expected_features = features.get(key, set())
         if (name, key) == (cli, "serde_json"):
             expected_features = {"float_roundtrip", "raw_value"}
+        if (name, key) == (macros, "syn"):
+            expected_features = {"full", "parsing", "printing", "proc-macro"}
+        if name == macros:
+            require(dep["req"] == ("^2" if key == "syn" else "^1"),
+                    f"{manifest}: unexpected macro dependency version: {dep}")
         require(key in direct.get(dep["kind"], set()) and not dep["optional"] and not dep["target"] and not dep["rename"]
-                and set(dep["features"]) == expected_features and (key != "syn" or dep["req"] == "^3")
+                and set(dep["features"]) == expected_features and (name != cli or key != "syn" or dep["req"] == "^3")
                 and dep["uses_default_features"] == (key != "syn"),
                 f"{manifest}: forbidden dependency or features: {dep}")
         source = str(roots[key]) if key in roots else registry
@@ -414,4 +426,4 @@ for dir in "${specs[@]/%//src}"; do
   lines="$(find "$dir" -type f -name '*.rs' -exec cat {} + | wc -l)"
   printf '  Specification   %-28s %6d\n' "$dir" "$lines"
 done
-echo 'TCB audit OK: five verified roots, two declarative models, isolated CLI, DSL and simulator.'
+echo 'TCB audit OK: five verified roots, two declarative models, isolated authors, CLI and simulator.'
