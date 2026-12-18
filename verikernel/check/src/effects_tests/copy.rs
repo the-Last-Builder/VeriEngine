@@ -8,6 +8,7 @@ mod vector;
 
 use self::execution::*;
 use self::math::*;
+use super::{cells, lemma_f32_pair, lemma_unit_words};
 use verikernel_model::effects::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::KernelProgram;
@@ -122,8 +123,10 @@ proof fn lemma_copy_transport(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
     lemma_copy_valid(s);
     lemma_copy_launch_valid(s, l);
     lemma_copy_program_valid(s, p, l, 0);
+    lemma_f32_pair(s);
     assert forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
         kernel_binding(s, l, &inp, ctx, mem) implies kernel_execution(s, p, &inp, ctx, mem) by {
+        cells::lemma_f32_binding(s, &inp, l.params@, ctx, mem);
         lemma_copy_trace(s, p, l, &inp, ctx, mem);
         let init = spec_initial_state_for_program(p, mem);
         let lines = kernel_lines(p);
@@ -134,6 +137,7 @@ proof fn lemma_copy_transport(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
         lemma_initial_state_well_formed(p, mem);
         lemma_f32_trace_effects(s, &inp, l.params@, lines, ctx, init, n, events, Storage::F32);
         lemma_transport_outputs_match(s, &inp, l.params@, lines, ctx, init, n);
+        lemma_unit_words(s, &inp, lines, ctx, init, n);
         lemma_kernel_execution_intro(s, p, l, &inp, ctx, mem, n, events);
     }
     lemma_singleton_kernel_intro(s, p, l);
@@ -257,7 +261,7 @@ proof fn lemma_adjacent_words(s: &OpSpec, l: &CoreLaunch) -> (binding: (
         assert(buffer_input_ok(s, &inp, 0));
         assert(buffer_input_ok(s, &inp, 1));
     }
-    assert(kernel_binding(s, l, &inp, ctx, mem)) by {
+    assert(f32_binding(s, &inp, l.params@, ctx, mem)) by {
         assert(l.params@[0].param_id == 0 && l.params@[1].param_id == 1);
         assert forall|b: u32, pos: Shape| #[trigger]
             f32_cell(s, &inp, b, pos) && readable_buffer(s, b as int) implies {
@@ -268,6 +272,7 @@ proof fn lemma_adjacent_words(s: &OpSpec, l: &CoreLaunch) -> (binding: (
             assert(b == 0 && pos[0] == 0);
         }
     }
+    cells::lemma_f32_binding(s, &inp, l.params@, ctx, mem);
     (inp, ctx, mem)
 }
 
@@ -298,12 +303,16 @@ proof fn lemma_index_one_violation(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch
     lemma_copy_launch_valid(s, l);
     lemma_copy_program_valid(s, p, l, 1);
     let (inp, ctx, mem) = lemma_adjacent_words(s, l);
+    lemma_f32_pair(s);
+    cells::lemma_f32_binding(s, &inp, l.params@, ctx, mem);
     lemma_indexed_copy_steps(p, ctx, mem, 1);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
     let events = spec_collect_trace_events(lines, ctx, init, 9);
     assert(events[0].addr == 8 && f32_store_at(events, 1, 12));
     lemma_f32_unowned_byte(s, &inp, l.params@, ctx, mem, events, 1, 12);
+    cells::words::lemma_permissions(s, &inp, ctx, events);
+    assert(!cells::accesses_allowed(s, &inp, ctx, events));
     if kernel_satisfies_spec(s, p, l) {
         lemma_kernel_outcome(s, p, l, &inp, ctx, mem, 9, spec_trace_outcome(lines, ctx, init, 9));
     }
