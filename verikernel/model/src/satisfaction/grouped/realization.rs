@@ -14,6 +14,7 @@ use vstd::prelude::*;
 pub mod history;
 pub mod origin;
 pub mod completion;
+pub mod inversion;
 
 verus! {
 
