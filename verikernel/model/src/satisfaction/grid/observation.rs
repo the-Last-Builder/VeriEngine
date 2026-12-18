@@ -60,6 +60,43 @@ proof fn lemma_observation_params(
     assert(left.writes =~= right.writes);
 }
 
+pub open spec fn requested_result(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    schedule: Seq<Service>,
+    requests: spec_fn(nat, nat) -> int,
+    reference_after: Map<int, int>,
+) -> bool {
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    let actual = requested_traces(lines, contexts, schedule, requests);
+    &&& grid_completion(mem, reference_after, actual)
+    &&& f32_store_coverage(s, inp, contexts[0], grid_events(actual))
+    &&& forall|after: Map<int, int>| #[trigger]
+        grid_completion(mem, after, actual) ==> {
+            &&& after == reference_after
+            &&& run_obligations(
+                s,
+                inp,
+                &grid_f32_observation(s, inp, contexts[0], after, actual, Storage::F32),
+            )
+            &&& exists|words: Map<int, real>|
+                requested_ideal_completion(lines, contexts, init, schedule, requests, after, words)
+            &&& forall|words: Map<int, real>| #[trigger]
+                requested_ideal_completion(lines, contexts, init, schedule, requests, after, words)
+                    ==> ideal_image_matches(
+                    s,
+                    inp,
+                    contexts[0],
+                    ThreadState { mem: after, ..init },
+                    IdealValues { words, ..empty_ideal() },
+                )
+        }
+}
+
 /// The same replay witnesses the physical trace and the ideal fold. The
 /// reference supplies a completion; uniqueness fixes every synchronized image.
 pub proof fn lemma_requested_observation(
@@ -93,48 +130,7 @@ pub proof fn lemma_requested_observation(
             &&& spec_all_requested_returned(lines, contexts, schedule, requests)
         }),
     ensures
-        ({
-            let lines = kernel_lines(p);
-            let init = spec_initial_state_for_program(p, mem);
-            let actual = requested_traces(lines, contexts, schedule, requests);
-            &&& grid_completion(mem, reference_after, actual)
-            &&& f32_store_coverage(s, inp, contexts[0], grid_events(actual))
-            &&& forall|after: Map<int, int>| #[trigger]
-                grid_completion(mem, after, actual) ==> {
-                    &&& after == reference_after
-                    &&& run_obligations(
-                        s,
-                        inp,
-                        &grid_f32_observation(s, inp, contexts[0], after, actual, Storage::F32),
-                    )
-                    &&& exists|words: Map<int, real>|
-                        requested_ideal_completion(
-                            lines,
-                            contexts,
-                            init,
-                            schedule,
-                            requests,
-                            after,
-                            words,
-                        )
-                    &&& forall|words: Map<int, real>| #[trigger]
-                        requested_ideal_completion(
-                            lines,
-                            contexts,
-                            init,
-                            schedule,
-                            requests,
-                            after,
-                            words,
-                        ) ==> ideal_image_matches(
-                            s,
-                            inp,
-                            contexts[0],
-                            ThreadState { mem: after, ..init },
-                            IdealValues { words, ..empty_ideal() },
-                        )
-                }
-        }),
+        requested_result(s, p, inp, contexts, mem, schedule, requests, reference_after),
 {
     hide(grid_completion);
     hide(f32_store_coverage);

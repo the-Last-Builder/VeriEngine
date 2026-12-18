@@ -70,6 +70,46 @@ proof fn lemma_permitted_prefix(
     }
 }
 
+pub open spec fn requested_prefix_safe(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    schedule: Seq<Service>,
+    requests: spec_fn(nat, nat) -> int,
+    choices: spec_fn(nat, nat) -> int,
+    ns: Seq<nat>,
+) -> bool {
+    let family = spec_rebound_contexts(contexts, choices);
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    let actual = requested_traces(lines, contexts, schedule, requests);
+    let isolated = isolated_traces(lines, family, init, ns);
+    &&& conflict_free(actual)
+    &&& forall|t: int|
+        0 <= t < contexts.len() ==> {
+            let events = #[trigger] actual[t];
+            &&& events.len() <= isolated[t].len()
+            &&& events == isolated[t].take(events.len() as int)
+            &&& f32_accesses_allowed(s, inp, contexts[t], events)
+        }
+    &&& forall|i: int|
+        0 <= i < schedule.len() ==> {
+            let service = #[trigger] schedule[i];
+            let t = service.thread;
+            let k = spec_projection(schedule.take(i), t).len();
+            let ctx = spec_with_choices(contexts[t as int], |_: nat| requests(t, k));
+            let reference = spec_trace_state_after(lines, family[t as int], init, k);
+            &&& t < contexts.len()
+            &&& k <= ns[t as int]
+            &&& spec_same_private(service.state, reference)
+            &&& !(spec_step(lines, ctx, service.state) is Faulted)
+            &&& spec_attempted_load(lines, service.state) matches Some(addr)
+                ==> spec_same_load_bytes(service.state, reference, addr)
+        }
+}
+
 /// Use the joint replay from adaptive coherence. An open Next contributes its
 /// event, a Ret contributes none, and an absent thread has the empty prefix.
 /// Memory views may differ from isolation except at the bytes actually loaded.
@@ -103,35 +143,7 @@ pub proof fn lemma_requested_prefix_safety(
                 )
         }),
     ensures
-        ({
-            let family = spec_rebound_contexts(contexts, choices);
-            let lines = kernel_lines(p);
-            let init = spec_initial_state_for_program(p, mem);
-            let actual = requested_traces(lines, contexts, schedule, requests);
-            let isolated = isolated_traces(lines, family, init, ns);
-            &&& conflict_free(actual)
-            &&& forall|t: int|
-                0 <= t < contexts.len() ==> {
-                    let events = #[trigger] actual[t];
-                    &&& events.len() <= isolated[t].len()
-                    &&& events == isolated[t].take(events.len() as int)
-                    &&& f32_accesses_allowed(s, inp, contexts[t], events)
-                }
-            &&& forall|i: int|
-                0 <= i < schedule.len() ==> {
-                    let service = #[trigger] schedule[i];
-                    let t = service.thread;
-                    let k = spec_projection(schedule.take(i), t).len();
-                    let ctx = spec_with_choices(contexts[t as int], |_: nat| requests(t, k));
-                    let reference = spec_trace_state_after(lines, family[t as int], init, k);
-                    &&& t < contexts.len()
-                    &&& k <= ns[t as int]
-                    &&& spec_same_private(service.state, reference)
-                    &&& !(spec_step(lines, ctx, service.state) is Faulted)
-                    &&& spec_attempted_load(lines, service.state) matches Some(addr)
-                        ==> spec_same_load_bytes(service.state, reference, addr)
-                }
-        }),
+        requested_prefix_safe(s, p, inp, contexts, mem, schedule, requests, choices, ns),
 {
     hide(grid_ideal_outputs_match);
     hide(grid_completion);
