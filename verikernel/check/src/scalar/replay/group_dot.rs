@@ -5,7 +5,7 @@ use super::banks::Warp;
 use crate::profile::target_supports_wgmma;
 use crate::scalar::{float::*, registers, tensor, tensor::warpgroup::Fragments};
 use verikernel_format::emit;
-use verikernel_model::fragments::warpgroup as map;
+use verikernel_model::fragments::warpgroup as layout;
 use verikernel_model::ir::*;
 use verikernel_model::launch::TargetArch;
 use verimath_check::numerics::affine::Cell;
@@ -56,7 +56,7 @@ pub(super) open spec fn register_at(
     k: int,
     x: Float,
 ) -> bool {
-    let (t, slot, half) = map::a_slot(row, k);
+    let (t, slot, half) = layout::a_slot(row, k);
     let bank = warps[t / 32].pairs@[t % 32]@;
     let id = regs[slot].id as int;
     &&& 0 <= t < 128 && t / 32 == row / 16
@@ -77,7 +77,7 @@ pub(super) open spec fn cell(
     slot: int,
     value: Float,
 ) -> bool {
-    let (row, col) = map::d_coord(thread, slot);
+    let (row, col) = layout::d_coord(thread, slot);
     let bank = warps[thread / 32].lanes@[thread % 32].bank@;
     let id = f.destinations()[slot].id as int;
     &&& 0 <= thread < 128 && 0 <= slot < f.destinations().len()
@@ -166,7 +166,7 @@ fn load_registers(f: &Fragments, warps: &[Warp], row: usize, x: &mut [Float; 16]
         };
         x[k] = pair[src.half];
         proof {
-            map::lemma_a_slot(row as int, k as int);
+            layout::lemma_a_slot(row as int, k as int);
             assert(register_at(warps, f.sources()->Some_0, row as int, k as int, x@[k as int]));
         }
         k += 1;
@@ -353,7 +353,8 @@ mod tests {
             .map(|s| RegF32 {
                 id: 2 + (s + 1) % (n_dim / 2),
             })
-            .collect::<Vec<_>>().into();
+            .collect::<Vec<_>>()
+            .into();
         let desc_b = Reg64 { id: 1 };
         if rs {
             KernelInst::WgmmaMmaAsyncRsBf16 {

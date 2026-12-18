@@ -92,7 +92,7 @@ pub(in crate::scalar::replay) proof fn lemma_operands(
     ensures
         ({
             let (u, v, c) = w;
-            let (row, col) = map::d_coord(thread, slot);
+            let (row, col) = layout::d_coord(thread, slot);
             let bank = warps[thread / 32].lanes@[thread % 32].bank@;
             &&& tensor::dot_correct(arch, u, v, c, value)
             &&& if f.accumulates() {
@@ -112,7 +112,7 @@ pub(in crate::scalar::replay) proof fn lemma_operands(
     hide(register_at);
     hide(zero);
     hide(shared_line);
-    let (row, col) = map::d_coord(thread, slot);
+    let (row, col) = layout::d_coord(thread, slot);
     let bank = warps[thread / 32].lanes@[thread % 32].bank@;
     choose|u: Seq<Float>, v: Seq<Float>, c: Float|
         {
@@ -165,7 +165,7 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
         cell(l.target_arch, f, warps, a, b, thread, slot, value),
     ensures
         ({
-            let (row, col) = map::d_coord(thread, slot);
+            let (row, col) = layout::d_coord(thread, slot);
             let words = dot(l, p, issue::snapshot(x), op, row, col);
             let ideal = issue::ideal(l, p, x, op, row, col);
             &&& affine::eval(value.ideal, old_at(inp)) == ideal
@@ -188,20 +188,20 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
     hide(ideal_reg);
     hide(registers::represented);
     hide(values::represents);
-    hide(map::d_coord);
-    hide(map::d_slot);
-    hide(map::a_slot);
+    hide(layout::d_coord);
+    hide(layout::d_slot);
+    hide(layout::a_slot);
     let arch = l.target_arch;
     let at = old_at(inp);
     let s = issue::snapshot(x);
-    let (row, col) = map::d_coord(thread, slot);
+    let (row, col) = layout::d_coord(thread, slot);
     let words = dot(l, p, s, op, row, col);
     let w = x.warps[thread / 32];
     let lane = thread % 32;
     let bank = warps[thread / 32].lanes@[lane].bank@;
     let reg = f.destinations()[slot];
     let (u, v, c) = lemma_operands(arch, f, warps, a, b, thread, slot, value);
-    map::lemma_d_coord(f.width(), thread, slot);
+    layout::lemma_d_coord(f.width(), thread, slot);
     issue::lemma_term(l, p, x, op, row, col, 0);
     if f.accumulates() {
         assert(s.threads[thread] == w.threads[lane]);
@@ -224,7 +224,7 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
     } by {
         issue::lemma_term(l, p, x, op, row, col, k);
         if let KernelInst::WgmmaMmaAsyncRsBf16 { a_r4, .. } = op {
-            let (t, i, h) = map::a_slot(row, k);
+            let (t, i, h) = layout::a_slot(row, k);
             let g = t / 32;
             assert(register_at(warps, a_r4@, row, k, u[k]));
             let pairs = choose|pairs: &[Vec<Option<[Float; 2]>>]| #[trigger]

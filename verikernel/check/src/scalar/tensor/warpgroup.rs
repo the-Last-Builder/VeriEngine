@@ -5,7 +5,7 @@
 //! addresses, uniformity, participation, state binding and completion are separate.
 use crate::profile::target_supports_wgmma;
 use verikernel_format::emit;
-use verikernel_model::fragments::warpgroup as map;
+use verikernel_model::fragments::warpgroup as layout;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreLaunch, TargetArch};
 use verikernel_model::{hardware, machine};
@@ -44,7 +44,7 @@ pub struct Fragments<'a> {
 /// checker supports every emittable width. In particular N=24 is legal here.
 pub open spec fn valid(p: &KernelProgram, l: &CoreLaunch, group: u32, inst: &KernelInst) -> bool {
     &&& l.target_arch == TargetArch::Sm90a
-    &&& map::group_fits(l, group as int)
+    &&& layout::group_fits(l, group as int)
     &&& machine::spec_inst_regs_and_arch_ok(*inst, p, hardware::spec_hw_profile(l.target_arch))
     &&& emit::spec_inst_emittable(*l, *inst)
     &&& match inst {
@@ -58,7 +58,7 @@ pub open spec fn valid(p: &KernelProgram, l: &CoreLaunch, group: u32, inst: &Ker
 // maximal u32 dimensions fit in u128, and the accepted CTA has at most 1024 threads.
 fn group_base(l: &CoreLaunch, group: u32) -> (out: Option<u16>)
     ensures
-        out is Some <==> l.target_arch == TargetArch::Sm90a && map::group_fits(l, group as int),
+        out is Some <==> l.target_arch == TargetArch::Sm90a && layout::group_fits(l, group as int),
         out is Some ==> out->Some_0 == 128 * group,
 {
     if !target_supports_wgmma(l.target_arch) {
@@ -177,7 +177,7 @@ pub fn decode<'a>(p: &KernelProgram, l: &CoreLaunch, group: u32, inst: &'a Kerne
         &&& tid / 128 == group && tid % 128 == t
         &&& tid / 32 == 4 * group + t / 32 && tid % 32 == t % 32
     } by {
-        map::lemma_group_thread(l, group as int, t);
+        layout::lemma_group_thread(l, group as int, t);
     }
     Some(f)
 }
@@ -190,21 +190,21 @@ proof fn lemma_d_width(n: int, row: int, col: int)
         0 <= col < 256,
     ensures
         ({
-            let (thread, slot) = map::d_slot(row, col);
+            let (thread, slot) = layout::d_slot(row, col);
             &&& 0 <= thread < 128 && 0 <= slot < 128
-            &&& map::d_coord(thread, slot) == (row, col)
+            &&& layout::d_coord(thread, slot) == (row, col)
             &&& spec_wgmma_bf16_width(n) ==> (col < n <==> slot < n / 2)
         }),
 {
-    hide(map::d_coord);
-    hide(map::d_slot);
-    map::lemma_d_slot(256, row, col);
-    let (thread, slot) = map::d_slot(row, col);
+    hide(layout::d_coord);
+    hide(layout::d_slot);
+    layout::lemma_d_slot(256, row, col);
+    let (thread, slot) = layout::d_slot(row, col);
     if spec_wgmma_bf16_width(n) {
         if col < n {
-            map::lemma_d_slot(n, row, col);
+            layout::lemma_d_slot(n, row, col);
         } else if slot < n / 2 {
-            map::lemma_d_coord(n, thread, slot);
+            layout::lemma_d_coord(n, thread, slot);
         }
     }
 }
@@ -259,8 +259,8 @@ impl<'a> Fragments<'a> {
                 &&& c.tid == self.tid(thread as int)
                 &&& c.row < 64 && c.col < 256
                 &&& spec_wgmma_bf16_width(self.width()) ==> c.col < self.width()
-                &&& (c.row as int, c.col as int) == map::d_coord(thread as int, slot as int)
-                &&& map::d_slot(c.row as int, c.col as int) == (thread as int, slot as int)
+                &&& (c.row as int, c.col as int) == layout::d_coord(thread as int, slot as int)
+                &&& layout::d_slot(c.row as int, c.col as int) == (thread as int, slot as int)
                 &&& c.d == self.destinations()[slot as int]
                 &&& c.c == (if self.accumulates() {
                     Some(c.d)
@@ -273,9 +273,9 @@ impl<'a> Fragments<'a> {
             return None;
         }
         proof {
-            map::lemma_d_coord(256, thread as int, slot as int);
+            layout::lemma_d_coord(256, thread as int, slot as int);
             if spec_wgmma_bf16_width(self.width()) {
-                map::lemma_d_coord(self.width(), thread as int, slot as int);
+                layout::lemma_d_coord(self.width(), thread as int, slot as int);
             }
         }
         let row = 16 * (thread / 32) + (thread % 32) / 4 + 8 * ((slot % 4) / 2);
@@ -297,8 +297,8 @@ impl<'a> Fragments<'a> {
             out is Some ==> {
                 let (thread, slot) = out->Some_0;
                 &&& thread < 128 && slot < self.destinations().len()
-                &&& (thread as int, slot as int) == map::d_slot(row as int, col as int)
-                &&& map::d_coord(thread as int, slot as int) == (row as int, col as int)
+                &&& (thread as int, slot as int) == layout::d_slot(row as int, col as int)
+                &&& layout::d_coord(thread as int, slot as int) == (row as int, col as int)
             },
     {
         if row >= 64 || col >= 256 {
@@ -307,7 +307,7 @@ impl<'a> Fragments<'a> {
         let thread = 32 * (row / 16) + 4 * (row % 8) + (col % 8) / 2;
         let slot = 4 * (col / 8) + 2 * ((row % 16) / 8) + col % 2;
         proof {
-            assert((thread as int, slot as int) == map::d_slot(row as int, col as int));
+            assert((thread as int, slot as int) == layout::d_slot(row as int, col as int));
             lemma_d_width(self.width(), row as int, col as int);
         }
         if slot >= self.d.len() {
@@ -324,11 +324,11 @@ impl<'a> Fragments<'a> {
                 let a = out->Some_0;
                 &&& a.thread < 128 && a.slot < 4 && a.half == k % 2
                 &&& a.tid == self.tid(a.thread as int)
-                &&& (a.thread as int, a.slot as int, a.half as int) == map::a_slot(
+                &&& (a.thread as int, a.slot as int, a.half as int) == layout::a_slot(
                     row as int,
                     k as int,
                 )
-                &&& map::a_coord(a.thread as int, a.slot as int, a.half as int) == (
+                &&& layout::a_coord(a.thread as int, a.slot as int, a.half as int) == (
                     row as int,
                     k as int,
                 )
@@ -340,7 +340,7 @@ impl<'a> Fragments<'a> {
             return None;
         }
         proof {
-            map::lemma_a_slot(row as int, k as int);
+            layout::lemma_a_slot(row as int, k as int);
         }
         let thread = 32 * (row / 16) + 4 * (row % 8) + (k % 8) / 2;
         let slot = (row % 16) / 8 + 2 * (k / 8);
@@ -355,15 +355,15 @@ pub fn a_coord(thread: usize, slot: usize, half: usize) -> (out: Option<(usize, 
         out is Some ==> {
             let (row, k) = out->Some_0;
             &&& row < 64 && k < 16 && k % 2 == half
-            &&& (row as int, k as int) == map::a_coord(thread as int, slot as int, half as int)
-            &&& map::a_slot(row as int, k as int) == (thread as int, slot as int, half as int)
+            &&& (row as int, k as int) == layout::a_coord(thread as int, slot as int, half as int)
+            &&& layout::a_slot(row as int, k as int) == (thread as int, slot as int, half as int)
         },
 {
     if thread >= 128 || slot >= 4 || half >= 2 {
         return None;
     }
     proof {
-        map::lemma_a_coord(thread as int, slot as int, half as int);
+        layout::lemma_a_coord(thread as int, slot as int, half as int);
     }
     let row = 16 * (thread / 32) + (thread % 32) / 4 + 8 * (slot % 2);
     let k = 2 * (thread % 4) + half + 8 * (slot / 2);
@@ -408,7 +408,8 @@ mod tests {
             .map(|i| RegF32 {
                 id: 9 + (i + 1) % count,
             })
-            .collect::<Vec<_>>().into();
+            .collect::<Vec<_>>()
+            .into();
         let desc_b = Reg64 { id: 1 };
         if rs {
             KernelInst::WgmmaMmaAsyncRsBf16 {

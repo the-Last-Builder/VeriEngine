@@ -160,7 +160,6 @@ mod tests {
         (k, ws)
     }
 
-    // Lower the packet program separately: scalar admission does not accept WGMMA.
     fn module(k: &Prepared) -> VerifiedPtxModule {
         let mut p = program(vec![
             FenceProxyAsyncSharedCta,

@@ -99,6 +99,7 @@ pub(in crate::scalar) fn collect(guide: &mut Guide, k: &Prepared) -> (out: Resul
     let mut ledger = Ledger { writes: Vec::new(), values: Vec::new() };
     let ghost mut runs = Seq::<Run>::empty();
     let mut remaining = k.fetch_limit;
+    let mut used_rows = 0u64;
     let mut c = 0u64;
     let mut start = 0u64;
     while start < k.threads
@@ -119,7 +120,7 @@ pub(in crate::scalar) fn collect(guide: &mut Guide, k: &Prepared) -> (out: Resul
             assert(c < grid_ctas(&k.launch));
             lemma_grid_index(&k.launch, c as nat, (k.launch.block[0] - 1) as nat);
         }
-        let batch = match replay::block::replay(guide, k, c, &mut remaining) {
+        let batch = match replay::block::replay(guide, k, c, &mut remaining, &mut used_rows) {
             Ok(r) => r,
             Err((g, stop)) => return Err(Error::Replay { thread: start + g as u64 * 32, stop }),
         };
@@ -180,9 +181,10 @@ mod tests {
         .unwrap();
         assert_eq!(k.fetch_limit, 256);
         let mut fuel = k.fetch_limit;
+        let mut used_rows = 0;
         let mut guide = Guide::empty();
         for c in 0..2 {
-            let runs = replay::block::replay(&mut guide, &k, c, &mut fuel).unwrap();
+            let runs = replay::block::replay(&mut guide, &k, c, &mut fuel, &mut used_rows).unwrap();
             assert_eq!(runs.len(), 64);
             assert!(runs.iter().all(|r| r.steps == 1));
             assert_eq!(fuel, (1 - c as usize) * 128);

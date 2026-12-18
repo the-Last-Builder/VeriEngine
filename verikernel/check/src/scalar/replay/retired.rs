@@ -64,6 +64,7 @@ proof fn lemma_return(
         witness::running(k, c, ws, shared, epoch, ws.len() as int, Some(None), done),
         extracted(ws, rows, ws.len() as int),
         x.valid(k),
+        monitor::safe(k, c, done, x),
     ensures
         block::returned_for(
             &k.contract,
@@ -135,6 +136,7 @@ pub(super) fn finish(
 ) -> (out: Result<Vec<Run>, Stop>)
     requires
         witness::running(k, c as int, ws@, shared, epoch, ws.len() as int, Some(None), done),
+        forall|x: Invocation| x.valid(k) ==> #[trigger] monitor::safe(k, c as int, done, x),
     ensures
         out is Ok ==> block::returned(&k.contract, &k.program, &k.launch, c as int, out->Ok_0@),
 {
@@ -177,6 +179,7 @@ pub(super) fn finish(
             rows@,
         ) by {
             let x = Invocation { inp, base, mem, choices, place, requests: q };
+            assert(monitor::safe(k, c as int, done, x));
             lemma_return(k, c as int, before, shared, epoch, done, rows@, x);
         }
     }

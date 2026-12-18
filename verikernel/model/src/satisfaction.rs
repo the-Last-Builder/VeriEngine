@@ -144,7 +144,7 @@ pub open spec fn needs_packet(lines: Seq<FlatPtxLine>) -> bool {
 }
 
 pub open spec fn cta_instruction(inst: KernelInst) -> bool {
-    inst is BarSync || work_instruction(inst)
+    inst is BarSync || work_instruction(inst) || packet_instruction(inst)
 }
 
 pub open spec fn spec_grid_inst(inst: KernelInst) -> bool {

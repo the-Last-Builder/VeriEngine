@@ -24,6 +24,7 @@ use verikernel_model::{
 };
 
 pub(super) mod selection;
+pub(super) mod service;
 
 verus! {
 
@@ -184,6 +185,76 @@ impl Monitor {
             }
         }
         true
+    }
+}
+
+/// Empty replay attaches to the unique initial physical trace for each
+/// invocation. No invocation or completion is assumed to exist.
+pub(super) proof fn lemma_start(
+    k: &Prepared,
+    c: int,
+    ws: Seq<banks::Warp>,
+    shared: &fragments::shared::Shared,
+    m: &Monitor,
+)
+    requires
+        witness::running(k, c, ws, shared, 0, 0, None, Seq::empty()),
+        forall|l: &CoreLaunch, p: Placement, b: Cta|
+            b.warps == ws.len() ==> #[trigger] m.bound(
+                l,
+                p,
+                b,
+                run::empty(realization::initial(b)),
+            ),
+    ensures
+        forall|x: Invocation| x.valid(k) ==> #[trigger] m.follows(k, c, Seq::empty(), x),
+{
+    hide(Invocation::valid);
+    hide(witness::projected);
+    hide(witness::positioned);
+    hide(Monitor::bound);
+    hide(realization::initial);
+    hide(fragments::shared::events::represents);
+    hide(verikernel_model::satisfaction::grouped::barrier::fixed);
+    assert forall|x: Invocation| x.valid(k) implies #[trigger] m.follows(k, c, Seq::empty(), x) by {
+        let b = x.block(k, c);
+        assert(witness::reached(k, c, ws, shared, 0, 0, None, Seq::empty(), x));
+        assert(b.warps == ws.len());
+        assert(realization::trace(&k.launch, x.place, b, x.requests, Seq::empty()) == Some(
+            run::empty(realization::initial(b)),
+        ));
+    }
+}
+
+pub(super) open spec fn safe(k: &Prepared, c: int, done: Seq<int>, x: Invocation) -> bool {
+    let b = x.block(k, c);
+    let log = realization::trace(&k.launch, x.place, b, x.requests, done);
+    needs_packet(b.lines) ==> log is Some && timeline::ordered(b, log->Some_0)
+}
+
+pub(super) proof fn lemma_finish(k: &Prepared, c: int, done: Seq<int>, m: Option<Monitor>)
+    requires
+        k.module.lines@ == kernel_lines(&k.program),
+        m is Some <==> needs_packet(k.module.lines@),
+        m is Some ==> forall|x: Invocation|
+            x.valid(k) ==> #[trigger] m->Some_0.follows(k, c, done, x),
+        m is Some ==> forall|l: &CoreLaunch, p: Placement, b: Cta, r: run::Trace| #[trigger]
+            m->Some_0.bound(l, p, b, r) ==> timeline::ordered(b, r),
+    ensures
+        forall|x: Invocation| x.valid(k) ==> #[trigger] safe(k, c, done, x),
+{
+    hide(Invocation::valid);
+    hide(Monitor::bound);
+    hide(kernel_lines);
+    hide(needs_packet);
+    hide(timeline::ordered);
+    hide(realization::trace);
+    assert forall|x: Invocation| x.valid(k) implies #[trigger] safe(k, c, done, x) by {
+        let b = x.block(k, c);
+        assert(b.lines == k.module.lines@);
+        if m is Some {
+            assert(m->Some_0.follows(k, c, done, x));
+        }
     }
 }
 

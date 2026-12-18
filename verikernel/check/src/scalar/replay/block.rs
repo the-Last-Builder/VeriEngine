@@ -77,14 +77,40 @@ pub open spec fn returned(
         )
 }
 
-/// One warp at a time up to its next collective stop. This is a witness
-/// schedule, not a scheduling assumption about the device. Charge each
-/// fetched lane, including the terminal fetch, against the grid allowance.
+/// Every shared probe can scan all previously populated 16-byte rows.
+/// Count occurrences (not unique keys) over the entire launch and bound
+/// their square before servicing a selection, including loop revisits.
+fn charge_rows(k: &Prepared, pc: usize, used: &mut u64) -> (res: Result<(), Stop>) {
+    if pc >= k.module.lines.len() {
+        return Err(Stop::MissingReturn);
+    }
+    let FlatPtxLine::Inst { inst } = &k.module.lines[pc] else { return Ok(()) };
+    let requested = match inst {
+        KernelInst::StMatrixX4B16 { .. } | KernelInst::LdMatrixX4B16 { .. } => 32u64,
+        KernelInst::WgmmaMmaAsyncSsBf16 { n_dim, .. } => 128 + 2 * (*n_dim as u64),
+        KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, .. } => 2 * (*n_dim as u64),
+        _ => return Ok(()),
+    };
+    if let Some(next) = used.checked_add(requested) {
+        if let Some(work) = next.checked_mul(next) {
+            if work <= crate::scalar::WORK_LIMIT as u64 {
+                *used = next;
+                return Ok(());
+            }
+        }
+    }
+    Err(Stop::RowLimit { pc, used: *used, requested })
+}
+
+/// A witness schedule, not a device scheduling assumption. A collective
+/// holds the frontier while lagging peers catch up. Charge all fetched lanes,
+/// including every member of a joint selection and every terminal fetch.
 pub(in crate::scalar) fn replay(
     guide: &mut Guide,
     k: &Prepared,
     c: u64,
     remaining: &mut usize,
+    used_rows: &mut u64,
 ) -> (out: Result<Vec<Run>, (usize, Stop)>)
     requires
         grid_geometry(&k.launch),
@@ -102,9 +128,21 @@ pub(in crate::scalar) fn replay(
     hide(witness::reached);
     hide(witness::positioned);
     hide(returned_for);
+    hide(witness::Invocation::valid);
+    hide(needs_packet);
+    hide(verikernel_model::satisfaction::grouped::realization::trace);
     let (mut ws, mut shared) = match witness::begin(k, c) {
         Ok(state) => state,
         Err(stop) => return Err((0, stop)),
+    };
+    let mut monitor = if k.jumps.has_packet() {
+        let Some(m) = monitor::Monitor::new(ws.len()) else { return Err((0, Stop::RegisterLimit)) };
+        proof {
+            monitor::lemma_start(k, c as int, ws@, &shared, &m);
+        }
+        Some(m)
+    } else {
+        None
     };
     let mut cur = issue::Cursor { g: 0, barrier: None };
     let mut epoch = 0usize;
@@ -113,36 +151,82 @@ pub(in crate::scalar) fn replay(
         invariant
             guide.sound(&k.contract),
             cur.g < ws.len(),
+            monitor is Some <==> needs_packet(k.module.lines@),
+            monitor is Some ==> forall|x: witness::Invocation|
+                x.valid(k) ==> #[trigger] monitor->Some_0.follows(k, c as int, done, x),
             epoch + *remaining <= usize::MAX,
             witness::running(k, c as int, ws@, &shared, epoch, cur.g as int, cur.boundary(), done),
         decreases *remaining,
     {
-        let active = cur.g;
-        if *remaining < 32 {
-            let a = &ws[active];
-            return Err((active, Stop::Budget { pc: a.pc, steps: a.steps }));
+        let active;
+        if let Some(ref mut m) = monitor {
+            let pick = picks::select(k, ws.as_slice(), cur.g, remaining)?;
+            active = pick.active;
+            if let Err(stop) = charge_rows(k, ws[active].pc, used_rows) {
+                return Err((active, stop));
+            }
+            cur =
+            match m.serve(
+                guide,
+                k,
+                &mut ws,
+                &mut shared,
+                epoch,
+                cur,
+                &pick,
+                Ghost(c as int),
+                Ghost(done),
+            ) {
+                Ok(next) => next,
+                Err(stop) => return Err((active, stop)),
+            };
+        } else {
+            active = cur.g;
+            if *remaining < 32 {
+                let a = &ws[active];
+                return Err((active, Stop::Budget { pc: a.pc, steps: a.steps }));
+            }
+            *remaining -= 32;
+            if let Err(stop) = charge_rows(k, ws[active].pc, used_rows) {
+                return Err((active, stop));
+            }
+            cur =
+            match issue::serve(
+                guide,
+                k,
+                &mut ws,
+                &mut shared,
+                epoch,
+                cur,
+                active,
+                Ghost(c as int),
+                Ghost(done),
+            ) {
+                Ok((next, _)) => next,
+                Err(stop) => return Err((active, stop)),
+            };
         }
-        *remaining -= 32;
-        cur =
-        match issue::serve(
-            guide,
-            k,
-            &mut ws,
-            &mut shared,
-            epoch,
-            cur,
-            active,
-            Ghost(c as int),
-            Ghost(done),
-        ) {
-            Ok((next, _)) => next,
-            Err(stop) => return Err((active, stop)),
-        };
         proof {
             done = done.push(active as int);
         }
         if cur.g == ws.len() {
             let Some(pc) = cur.barrier else {
+                if let Some(ref m) = monitor {
+                    if !m.drained() {
+                        return Err(
+                            (
+                                active,
+                                Stop::Ordering {
+                                    pc: ws[active].pc,
+                                    reason: retirement::proxy::Error::Pending,
+                                },
+                            ),
+                        );
+                    }
+                };
+                proof {
+                    monitor::lemma_finish(k, c as int, done, monitor);
+                }
                 return match retired::finish(
                     Ghost(k),
                     Ghost(c),
@@ -155,6 +239,22 @@ pub(in crate::scalar) fn replay(
                     Err(stop) => Err((0, stop)),
                 };
             };
+            if let Some(ref mut m) = monitor {
+                let ghost prior = *m;
+                if let Err(reason) = m.release(epoch, pc) {
+                    return Err((active, Stop::Ordering { pc, reason }));
+                }
+                proof {
+                    assert forall|x: witness::Invocation| x.valid(k) implies #[trigger] m.follows(
+                        k,
+                        c as int,
+                        done,
+                        x,
+                    ) by {
+                        assert(prior.follows(k, c as int, done, x));
+                    }
+                }
+            }
             proof {
                 witness::lemma_release(k, c as int, ws@, &shared, epoch, pc as nat, done);
             }

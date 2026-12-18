@@ -56,23 +56,23 @@ match report.verdict {
 }
 ```
 
-For [indexed functions](opspec-semantics.md#typed-rust-functions), state the seed and mathematical step independently of the register loop. The [external example](../scripts/portable-rust.sh) compares 17 additions of `2^-48` to 17 FMA steps. Reducing only the physical count to 16 violates the ideal formula even with a loose tolerance. An observation uses the same scoped evaluator, not a second interpretation of the step.
+For [indexed functions](opspec-semantics.md#typed-rust-functions), state the seed and mathematical step independently of the register loop. The [external example](../scripts/consumer/main.rs) compares 17 additions of `2^-48` to 17 FMA steps. Reducing only the physical count to 16 violates the ideal formula even with a loose tolerance. An observation uses the same scoped evaluator, not a second interpretation of the step.
 
 The same consumer checks `(x.sum(), (x * weights).sum(), x.prefix_sum())` against two FMA accumulators and a store on every iteration. It declares `[-1, 1]` on both readable inputs with `Tensor::range`, not on the outputs. A zero extent is an invalid tensor, distinct from a zero-trip seeded fold. Changing only the bounds or the tolerance need not change PTX, but requires a new check.
 
-The handlers belong to the caller. `None` instead of `Some(...)` runs without hints. The [ordinary Rust consumer](../scripts/portable-rust.sh) exercises both paths, direct and indexed addressing, reordered stores, reuse of a physical register and independent changes to the implementation and specification. See [what the verdict covers](architecture.md#scalar-verdict). Never authorize a different submission from an enum tag or a digest.
+The handlers belong to the caller. `None` instead of `Some(...)` runs without hints. The [ordinary Rust consumer](../scripts/consumer/main.rs) exercises both paths, direct and indexed addressing, reordered stores, reuse of a physical register and independent changes to the implementation and specification. See [what the verdict covers](architecture.md#scalar-verdict). Never authorize a different submission from an enum tag or a digest.
 
 The [causal grouped-query references](../../verimath/api/tests/attention/mod.rs) define softmax over the inclusive prefix with exact real weights. For example, `s384_kv2::freeze()` exposes Q, K, V and the output as contiguous head-major buffers. Four query heads share two KV heads; each adjacent pair of query heads uses one KV head. The two folds read the same weight producer. These are math inputs, not verified attention implementations.
 
 For a one-dimensional launch use `Launch { entry, target, grid: [2, 1, 1], block: [33, 1, 1] }`. Read `CtaIdX` and `TidX` into register definitions. The consumer checks a 66-element vector using `cta * 33 + tid` on all four tags. Changing only the stride to 32 yields two stores at index 32; changing only the extent to 67 leaves index 66 unwritten. A stride of 34 instead stops at an out-of-range address on thread 65. The successful copy uses zero algebraic tolerance, not a claim that real zero preserves the sign bit of a loaded word.
 
-Use `k.while_lt_u32(iv, limit, step, (words, floats), body)` with a positive step. Pass `([], [])` for no carries. The body receives fresh definitions for the induction variable and the carried values and must return current definitions of the same registers, in order. Read the returned exit definitions, not stale pre-loop handles. In the [consumer](../scripts/portable-rust.sh), a 16-thread tile processes 17 words by guarding both memory operations. A bound of 16 on that guard misses the last word. A bound of 18 instead attempts an unsupported address. For an observation after a loop, name a defining instruction outside the body, not a loop boundary.
+Use `k.while_lt_u32(iv, limit, step, (words, floats), body)` with a positive step. Pass `([], [])` for no carries. The body receives fresh definitions for the induction variable and the carried values and must return current definitions of the same registers, in order. Read the returned exit definitions, not stale pre-loop handles. In the [consumer](../scripts/consumer/main.rs), a 16-thread tile processes 17 words by guarding both memory operations. A bound of 16 on that guard misses the last word. A bound of 18 instead attempts an unsupported address. For an observation after a loop, name a defining instruction outside the body, not a loop boundary.
 
 ### Full-warp exchange
 
 Use `let peer = k.shfl_bfly_f32(dst, word, delta)?;` for a full 32-lane butterfly with `delta < 32`. The result in lane `i` is the **pre-instruction** word of lane `i ^ delta`. In-place writes are legal. Describe the reference independently: `let i = x.indices(); let lane = i.floor_mod(i.integer_like(32));` gives `x.at(i - lane + (i.integer_like(31) - lane))` for the mirror permutation. A hint such as `k.hint(peer).represents(op.math().partner, [0]);` names an actual result, not a schedule or a synchronization promise.
 
-The [external consumer](../scripts/portable-rust.sh) checks that permutation through a loop and a full row sum through a five-stage FMA butterfly. The specification folds the row in coordinate order. For each target it compares emitted bytes with and without the shortcut, requires actual reuse, and changes the XOR distance, trip parity, numerical allowance and CTA width independently. `2 × 16` and `32 × 33` do not become legal by pooling lanes across CTAs.
+The [external consumer](../scripts/consumer/main.rs) checks that permutation through a loop and a full row sum through a five-stage FMA butterfly. The specification folds the row in coordinate order. For each target it compares emitted bytes with and without the shortcut, requires actual reuse, and changes the XOR distance, trip parity, numerical allowance and CTA width independently. `2 × 16` and `32 × 33` do not become legal by pooling lanes across CTAs.
 
 ### Synchronous blocks
 
@@ -80,13 +80,13 @@ Use `[32, 1, 1]` for one warp and `[64, 1, 1]` for two. In [typed Rust](../dsl/t
 
 `k.cvt_rn_bf16x2_f32(dst, hi, lo)?` packs the high and low F32 operands. `k.stmatrix_x4_b16` writes four packed words per lane. Put `k.bar_sync()?` where **all** warps arrive before reading the rows with `k.ldmatrix_x4_b16`; synchronize readers before allowing another producer to overwrite them. Equal PCs or checking only the producer's iteration count do not establish participation. The checker tracks each warp through release or retirement and checks the [common completed image](architecture.md#synchronous-blocks).
 
-For `k.mma_sync_bf16_m16n8k16(d, a, b, c)?` use four destination registers, four A words, two B words and four F32 accumulators in PTX slot order. Compare all required output coordinates to the formula on the original inputs. Internal BF16 rounding and Tensor Core error still count against that formula. Static construction and emission alone certify neither the result nor hardware conformance. This path does not support asynchronous groups or WGMMA.
+For `k.mma_sync_bf16_m16n8k16(d, a, b, c)?` use four destination registers, four A words, two B words and four F32 accumulators in PTX slot order. Compare all required output coordinates to the formula on the original inputs. Internal BF16 rounding and Tensor Core error still count against that formula. Static construction and emission alone certify neither the result nor hardware conformance.
 
-For a partial tile, never mask an invalid load after the fact. The [public consumer](../scripts/portable-rust.sh) loads the last valid element of each row at K=17 and uses `k.selp_f32(dst, element, zero, active)?` to zero the unused lanes before packing. Both operands must be defined. This preserves a common PC at the next MMA. A lane-divergent loop reaching the MMA is not interchangeable with that proof. At K=32 the same two-input formula covers either order of the two adjacent 16-term segments; the real sum may regroup, but the physical bound follows the actual C chain.
+For a partial tile, never mask an invalid load after the fact. The [public consumer](../scripts/consumer/main.rs) loads the last valid element of each row at K=17 and uses `k.selp_f32(dst, element, zero, active)?` to zero the unused lanes before packing. Both operands must be defined. This preserves a common PC at the next MMA. A lane-divergent loop reaching the MMA is not interchangeable with that proof. At K=32 the same two-input formula covers either order of the two adjacent 16-term segments; the real sum may regroup, but the physical bound follows the actual C chain.
 
 `counted_product` uses that same K=32 specification and launch with one static MMA inside `while_lt_u32`. Start four distinct F32 carries at zero and advance both operand panels by `16 * 4` bytes at the backedge. To suggest four live-outs, bind the fresh moves from the returned carries, not the body definitions. Changing the operand stride to zero repeats the first panel and fails the ideal comparison even with those suggestions.
 
-The [ordinary Rust consumer](../scripts/portable-rust.sh) checks three synchronous examples on all four target tags, with and without suggestions:
+The [ordinary Rust consumer](../scripts/consumer/main.rs) checks three synchronous examples on all four target tags, with and without suggestions:
 
 - A full 16 × 8 × 16 contraction checks 128 outputs against a mathematical fold. It changes A or B fragment order, output placement and the error allowance independently.
 - Two warps exchange a tile and compute `y = x + 16` for `x` in `[-1, 1]` with absolute error at most `2^-10`. Missing publication, one-sided synchronization, missing or aliased rows, corrupted values and early reuse do not pass.
@@ -103,6 +103,14 @@ for (value, cell) in d.into_iter().zip([0, 1, 64, 65]) {
 This names physical definitions, not registers at kernel exit. Reversing the order of the four suggestions does not change the observations. Swapping one coordinate leaves the other three usable; swapping all four restores the ordinary projection path. The comparison checks the complete output and emitted PTX independently of this feedback.
 
 These tests exercise verification and checked emission on the CPU. A matching verdict with suggestions does not establish that any suggestion saved proof work. Inspect `Work` separately.
+
+### Warpgroup publication and reuse
+
+The [ordinary Rust author](../scripts/consumer/warpgroup.rs) uses four full warps in one `sm_90a` CTA. For `m64n8k16`, `k.wgmma_mma_async_ss_bf16` takes two shared descriptors. `k.wgmma_mma_async_rs_bf16` instead takes four packed A words and a B descriptor. `WgmmaAcc::New` starts without a prior accumulator; `WgmmaAcc::InPlace` consumes the live definitions in the same four F32 slots.
+
+After `stmatrix`, publish shared writes with `k.fence_proxy_async_shared_cta()?` and synchronize participants with `k.bar_sync()?`. Order ordinary register writes with `k.wgmma_fence()?` before the async group. After issue, `k.wgmma_commit_group()?` closes the group but does **not** release its destinations. Use `k.wgmma_wait_group(0)?` before ordinary reads. Release readers across the block before reusing a slot.
+
+`ring_submission` fills slot zero before the loop. Each iteration issues from one slot while filling the other, then waits and synchronizes before swapping roles. The loop advances by 32 along K; the drain consumes the two final panels. A reused descriptor is not evidence that the new contents have been published. Check the [ordering diagnostics](architecture.md#warpgroup-ordering) at the reached instruction, not just the final bytes.
 
 ## Formatting and generated API
 

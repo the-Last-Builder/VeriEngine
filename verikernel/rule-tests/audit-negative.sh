@@ -45,6 +45,15 @@ echo 'fn hidden() {}' >target/focus/.hidden.rs
 reject 'incomplete Rust AST coverage'
 rm target/focus/.hidden.rs
 
+# Both standalone sources are audited; their directory is not a wildcard.
+echo 'fn hidden() {}' >scripts/consumer/.hidden.rs
+reject 'incomplete Rust AST coverage'
+rm scripts/consumer/.hidden.rs
+cp scripts/consumer/warpgroup.rs "$tmp/original"
+echo '#[cfg(any())] unsafe fn hidden() {}' >>scripts/consumer/warpgroup.rs
+reject 'no-unsafe'
+mv "$tmp/original" scripts/consumer/warpgroup.rs
+
 # Test the command, its execution environment and its callers independently.
 # A leading minus leaves the displayed verifier command looking right while
 # allowing Just to continue after failure. A redirected root route could

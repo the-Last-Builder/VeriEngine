@@ -108,9 +108,11 @@ pub enum Stop {
     /// `None` denotes a return, not a barrier PC.
     Barrier { pc: usize, expected: Option<usize> },
     Budget { pc: usize, steps: usize },
+    RowLimit { pc: usize, used: u64, requested: u64 },
     Address { pc: usize },
     Unsupported { pc: usize },
     Memory { pc: usize },
+    Ordering { pc: usize, reason: retirement::proxy::Error },
     Float { pc: usize },
     MissingReturn,
 }

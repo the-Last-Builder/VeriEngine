@@ -462,7 +462,10 @@ mod tests {
     }
 
     fn op(n_dim: u32, ss: bool) -> KernelInst {
-        let d_regs = (0..n_dim / 2).map(|id| RegF32 { id }).collect::<Vec<_>>().into();
+        let d_regs = (0..n_dim / 2)
+            .map(|id| RegF32 { id })
+            .collect::<Vec<_>>()
+            .into();
         if ss {
             KernelInst::WgmmaMmaAsyncSsBf16 {
                 d_regs,
@@ -571,7 +574,10 @@ mod tests {
         // One common image, two logical operands. A same-generation read
         // cannot succeed even though every attempted byte was just written.
         let ss = op(16, true);
-        assert!(group_issue::advance(&p, &l, 0, &ss, &mut warps, &mut shared, 0).is_none());
+        assert!(matches!(
+            group_issue::advance(&p, &l, 0, &ss, &mut warps, &mut shared, 0),
+            Err(Stop::Memory { pc: 0 })
+        ));
         let r = group_issue::advance(&p, &l, 0, &ss, &mut warps, &mut shared, 1).unwrap();
         assert_eq!(r.b, r.a[..32]);
         for w in &mut warps {
@@ -580,7 +586,11 @@ mod tests {
             }
         }
         let rs = KernelInst::WgmmaMmaAsyncRsBf16 {
-            d_regs: (0..8).rev().map(|id| RegF32 { id }).collect::<Vec<_>>().into(),
+            d_regs: (0..8)
+                .rev()
+                .map(|id| RegF32 { id })
+                .collect::<Vec<_>>()
+                .into(),
             a_r4: [1, 2, 3, 4].map(|id| Reg32 { id }),
             desc_b: B,
             n_dim: 16,
@@ -602,7 +612,10 @@ mod tests {
         }
         assert!(!shared.store(&rows(0), &[[two; 8]; 32], 1));
         warps[3].pairs[31][4] = None;
-        assert!(group_issue::advance(&p, &l, 0, &rs, &mut warps, &mut shared, 1).is_none());
+        assert!(matches!(
+            group_issue::advance(&p, &l, 0, &rs, &mut warps, &mut shared, 1),
+            Err(Stop::Float { pc: 2 })
+        ));
         assert!(warps.iter().all(|w| (w.pc, w.steps) == (2, 2)));
     }
 

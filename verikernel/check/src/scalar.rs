@@ -325,7 +325,7 @@ fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
     };
     proof {
         lemma_ast_refines_labels_unique_and_scoped(*l, *p, ast);
-        body::lemma_exact(p, l, ast);
+        body::lemma_allowed(p, l);
     }
     Ok((ast, bytes))
 }
@@ -1979,7 +1979,7 @@ mod tests {
         assert!(cost(k.fetch_limit) <= WORK_LIMIT);
         assert!(cost(k.fetch_limit + 1) > WORK_LIMIT);
         let KernelStmt::WhileLtU32 { body, .. } = &mut p.body[2] else {
-            unreachable!()
+            panic!("expected a counted loop after the two initializers")
         };
         body.push(KernelStmt::If {
             site_id: 42,

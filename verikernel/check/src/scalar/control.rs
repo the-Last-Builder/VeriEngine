@@ -74,6 +74,13 @@ pub(super) fn block_instruction(inst: &KernelInst) -> (yes: bool)
     ensures
         yes == verikernel_model::satisfaction::cta_instruction(*inst),
 {
+    synchronous(inst) || classify(inst).is_some()
+}
+
+fn synchronous(inst: &KernelInst) -> (yes: bool)
+    ensures
+        yes == (*inst is BarSync || satisfaction::work_instruction(*inst)),
+{
     matches!(inst, KernelInst::BarSync | KernelInst::SmemBase { .. }
         | KernelInst::CvtRnBf16x2F32 { .. } | KernelInst::LdMatrixX4B16 { .. }
         | KernelInst::StMatrixX4B16 { .. } | KernelInst::MmaSyncBf16M16N8K16 { .. })
@@ -93,6 +100,7 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
     while i < lines.len()
         invariant
             count <= i <= lines.len(),
+            packet ==> cta,
             packet == (exists|j: int|
                 0 <= j < i && match #[trigger] lines@[j] {
                     FlatPtxLine::Inst { inst } => satisfaction::packet_instruction(inst),
@@ -116,11 +124,11 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
                 if let KernelInst::ShflSyncBflyF32 { .. } = inst {
                     shuffle = true;
                 }
-                if !cta && block_instruction(inst) {
-                    cta = true;
-                }
                 if !packet && classify(inst).is_some() {
                     packet = true;
+                    cta = true;
+                } else if !cta && synchronous(inst) {
+                    cta = true;
                 }
             },
             _ => {},
@@ -328,9 +336,7 @@ mod tests {
             assert!(skip > 3 && matches!(lines[skip], Label { .. }));
             assert_eq!(next(&table, &lines, 2, Some(true)), Some(3));
             assert_eq!(next(&table, &lines, skip, None), Some(skip + 1));
-            if matches!(lines[3], Inst { inst: BarSync }) {
-                assert!(table.cta() && table.joint());
-            }
+            assert!(table.cta() && table.joint());
         }
     }
 

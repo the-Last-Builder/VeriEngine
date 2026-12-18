@@ -361,14 +361,13 @@ proof fn lemma_lowered(p: &KernelProgram, l: &CoreLaunch, body: Seq<KernelStmt>,
     }
 }
 
-pub(super) proof fn lemma_exact(p: &KernelProgram, l: &CoreLaunch, ast: VerifiedPtxModule)
+pub(super) proof fn lemma_allowed(p: &KernelProgram, l: &CoreLaunch)
     requires
         admissible(&p.body, l),
         spec_program_well_formed(p, l),
-        spec_ast_refines_program(*l, *p, ast),
+        1 + spec_label_need(p.body@) <= u32::MAX,
     ensures
         loop_registers_valid(p.body@, p),
-        ast.lines@ == kernel_lines(p),
         forall|i: int|
             0 <= i < kernel_lines(p).len() ==> match #[trigger] kernel_lines(p)[i] {
                 FlatPtxLine::Inst { inst } => allowed(inst, l) && spec_inst_contract_valid(
@@ -380,13 +379,6 @@ pub(super) proof fn lemma_exact(p: &KernelProgram, l: &CoreLaunch, ast: Verified
 {
     lemma_lowered(p, l, p.body@, 1);
     lemma_concat(l, spec_lower_body(p.body@, 1), seq![FlatPtxLine::Ret]);
-    let lines = kernel_lines(p);
-    assert(spec_line_values(ast.lines@) == spec_line_values(lines));
-    assert forall|i: int| 0 <= i < lines.len() implies ast.lines@[i] == #[trigger] lines[i] by {
-        assert(spec_line_values(ast.lines@)[i] == spec_line_values(lines)[i]);
-        assert(spec_line_value(ast.lines@[i]) == spec_line_value(lines[i]));
-    }
-    assert(ast.lines@ =~= lines);
 }
 
 } // verus!

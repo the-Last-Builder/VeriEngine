@@ -63,12 +63,13 @@ pub(super) fn advance(
     warps: &mut [Warp],
     shared: &mut Shared,
     k: usize,
-) -> (out: Option<Rows>)
+) -> (out: Result<Rows, Stop>)
     requires
+        old(warps).len() == 4,
         old(shared).valid(),
     ensures
         final(shared).valid(),
-        out is Some ==> {
+        out is Ok ==> {
             &&& crate::scalar::tensor::warpgroup::valid(p, l, group, op)
             &&& transfer(
                 l,
@@ -78,7 +79,7 @@ pub(super) fn advance(
                 old(shared).view(),
                 final(shared).view(),
                 k,
-                &out->Some_0,
+                &out->Ok_0,
             )
             &&& old(warps).len() == 4 && final(warps).len() == 4
             &&& forall|g: int|
@@ -90,17 +91,28 @@ pub(super) fn advance(
                 }
         },
 {
-    let f = decode(p, l, group, op)?;
+    let pc = warps[0].pc;
+    let Some(f) = decode(p, l, group, op) else {
+        return Err(Stop::Unsupported { pc });
+    };
     assert(decoded(&f, *op));
-    let rows = operand_rows::plan(l, warps, op)?;
-    let a = shared.gather(rows.a.as_slice(), k)?;
+    let Some(rows) = operand_rows::plan(l, warps, op) else {
+        return Err(Stop::Memory { pc });
+    };
+    let Some(a) = shared.gather(rows.a.as_slice(), k) else {
+        return Err(Stop::Memory { pc });
+    };
     let ghost mid = shared.view();
-    let b = shared.gather(rows.b.as_slice(), k)?;
+    let Some(b) = shared.gather(rows.b.as_slice(), k) else {
+        return Err(Stop::Memory { pc });
+    };
     let a = a.as_slice();
     let b = b.as_slice();
-    let results = group_dot::stage(l.target_arch, &f, warps, a, b)?;
+    let Some(results) = group_dot::stage(l.target_arch, &f, warps, a, b) else {
+        return Err(Stop::Float { pc });
+    };
     if !writeback::install(warps, &f, results.as_slice()) {
-        return None;
+        return Err(Stop::Control { pc });
     }
     assert(prepared(
         l,
@@ -117,7 +129,7 @@ pub(super) fn advance(
         b,
         results@,
     ));
-    Some(rows)
+    Ok(rows)
 }
 
 /// The issuer binds the snapshot and leader to a reached, ordered CTA

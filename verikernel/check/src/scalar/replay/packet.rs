@@ -160,9 +160,7 @@ fn step(
     }
     assert(fetched(l, m, g as int, old(ws)));
     if matches!(inst, KernelInst::WgmmaMmaAsyncSsBf16 { .. } | KernelInst::WgmmaMmaAsyncRsBf16 { .. }) {
-        let Some(rows) = group_issue::advance(p, l, (g / 4) as u32, inst, ws, shared, epoch) else {
-            return Err(Stop::Memory { pc });
-        };
+        let rows = group_issue::advance(p, l, (g / 4) as u32, inst, ws, shared, epoch)?;
         Ok(Some(rows))
     } else {
         if !packet_controls::advance(ws, inst) {

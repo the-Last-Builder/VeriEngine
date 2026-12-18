@@ -40,10 +40,12 @@ audit: audit-rules
 fmt:
     find {{verus_sources}} -name '*.rs' -exec verusfmt {} +
     cargo fmt {{rust_packages}}
+    rustfmt --edition 2024 scripts/consumer/main.rs
 
 fmt-check:
     find {{verus_sources}} -name '*.rs' -exec verusfmt --check {} +
     cargo fmt {{rust_packages}} -- --check
+    rustfmt --edition 2024 --check scripts/consumer/main.rs
 
 # Compile the flagship cubins and runner without a GPU; the harness uses temporary directories.
 check-hw-harness:

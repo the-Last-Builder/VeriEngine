@@ -1,12 +1,23 @@
-use super::{budget, ordered_product, panel, Word};
+use super::{Word, accepted, bind_ptx, budget, ordered_product, panel, pending_projection};
 use verikernel::{
-    build, CmpOp, Def, Kernel, Launch, Pred, Reg64, RegF32, Result, SpecialReg, Submission,
-    TargetArch, WgmmaAcc,
+    CmpOp, Def, Kernel, Launch, Pred, Reg64, RegF32, Result, SpecialReg, Submission, TargetArch,
+    WgmmaAcc, build,
+};
+use verikernel_check::{
+    Pending,
+    scalar::{
+        compare::Mismatch,
+        outputs::Issue,
+        replay::{
+            Stop,
+            retirement::{RegisterError, proxy::Error},
+        },
+    },
 };
 use verikernel_format::{freeze_spec, lower_ptx, read_launch, read_program};
 use verikernel_model::ir::{FlatPtxLine, KernelInst};
 use verikernel_model::launch::{CoreParamKind, DimExpr};
-use verimath::{function, Frozen, Real, Tensor, Value};
+use verimath::{Frozen, Real, Tensor, Value, function};
 use verimath_model::{CoreDy, CoreValueRange};
 
 #[function(outputs(y))]
@@ -246,7 +257,60 @@ fn inspect(candidate: &Submission, mode: Mode, case: Case) {
     assert_eq!(ops.next(), None);
 }
 
-pub(super) fn constructions() {
+fn checked(candidate: &Submission) {
+    let (plain, _) = accepted(candidate, false);
+    let (guided, _) = accepted(candidate, true);
+    let (_, p, l) = candidate.frames();
+    let bytes = plain.emit();
+    assert_eq!(bytes, guided.emit());
+    assert!(
+        bind_ptx(&read_launch(l).unwrap(), &read_program(p).unwrap(), bytes)
+            .unwrap()
+            .is_some()
+    );
+}
+
+fn expect_order(candidate: &Submission, reason: Error) {
+    let failure = pending_projection(candidate);
+    let Pending::Warp {
+        stop: Stop::Ordering { pc, reason: actual },
+        ..
+    } = failure
+    else {
+        panic!("expected {reason:?}, got {failure:?}");
+    };
+    assert_eq!(actual, reason);
+    let (_, p, l) = candidate.frames();
+    let m = lower_ptx(&read_launch(l).unwrap(), &read_program(p).unwrap()).unwrap();
+    let FlatPtxLine::Inst { inst } = &m.lines[pc] else {
+        panic!("ordering stop at non-instruction {pc}")
+    };
+    assert!(
+        match actual {
+            Error::MissingProxy => matches!(
+                inst,
+                KernelInst::WgmmaMmaAsyncSsBf16 { .. } | KernelInst::WgmmaMmaAsyncRsBf16 { .. }
+            ),
+            Error::Register(RegisterError::MissingWait) =>
+                matches!(inst, KernelInst::StGlobalF32 { .. }),
+            Error::Pending => matches!(inst, KernelInst::BarSync),
+            _ => false,
+        },
+        "wrong attribution: {pc} {inst:?}"
+    );
+}
+
+fn expect_wrong_value(candidate: &Submission, index: u32) {
+    let failure = pending_projection(candidate);
+    assert!(
+        matches!(failure, Pending::Output(Issue::Mismatch {
+        cell, mismatch: Mismatch::IdealMismatch,
+    }) if cell.buffer == 2 && cell.index == index),
+        "{failure:?}"
+    );
+}
+
+pub(super) fn decisions() {
     let spec = spec();
     let approved = freeze_spec(spec.data()).unwrap();
     for mode in [Mode::Ss, Mode::Rs] {
@@ -254,6 +318,7 @@ pub(super) fn constructions() {
         let (s, p, l) = good.frames();
         assert_eq!(s, approved);
         inspect(&good, mode, Case::Ordered);
+        checked(&good);
         for case in [
             Case::MissingWait,
             Case::MissingProxy,
@@ -265,9 +330,17 @@ pub(super) fn constructions() {
             assert_eq!((contract, launch), (s, l));
             assert_ne!(program, p);
             inspect(&twin, mode, case);
+            match case {
+                Case::MissingProxy => expect_order(&twin, Error::MissingProxy),
+                Case::MissingWait | Case::EarlyUse => {
+                    expect_order(&twin, Error::Register(RegisterError::MissingWait))
+                }
+                Case::SwapOutputs => expect_wrong_value(&twin, 64),
+                Case::Ordered => unreachable!(),
+            }
         }
     }
-    ring_constructions();
+    ring_decisions();
 }
 
 #[function(outputs(y))]
@@ -296,6 +369,7 @@ pub(super) enum RingCase {
     Ordered,
     MissingReuseProxy,
     MissingReuseWait,
+    OmitLastPair,
     RepeatPanel4,
 }
 
@@ -412,7 +486,14 @@ pub(super) fn ring_submission(spec: &Frozen<product96::Definition>, case: RingCa
 
         let (iv, limit) = (k.r()?, k.r()?);
         let iv = k.mov_u32(iv, 0)?;
-        let limit = k.mov_u32(limit, 64)?;
+        let limit = k.mov_u32(
+            limit,
+            if case == RingCase::OmitLastPair {
+                32
+            } else {
+                64
+            },
+        )?;
         inputs.produce(k, even, iv)?;
         k.fence_proxy_async_shared_cta()?;
         k.bar_sync()?;
@@ -476,8 +557,8 @@ pub(super) fn ring_submission(spec: &Frozen<product96::Definition>, case: RingCa
 // Inspect the counted backedge and the static prologue, pair and drain in
 // the submitted program. These checks do not establish a checker verdict.
 fn inspect_ring(candidate: &Submission, case: RingCase) {
-    use verikernel_model::ir::{KernelStmt, U32Operand};
     use KernelInst::*;
+    use verikernel_model::ir::{KernelStmt, U32Operand};
 
     let (_, p, l) = candidate.frames();
     let launch = read_launch(l).unwrap();
@@ -547,7 +628,7 @@ fn inspect_ring(candidate: &Submission, case: RingCase) {
                 scale_d: true,
                 trans_a: false,
                 trans_b: false,
-            }) if d_regs == d => (*desc_a, *desc_b),
+            }) if d_regs.as_slice() == d.as_slice() => (*desc_a, *desc_b),
             other => panic!("{case:?}: unexpected issue at stage {stage}: {other:?}"),
         };
         assert_eq!(ops.next(), Some(&WgmmaCommitGroup));
@@ -585,15 +666,17 @@ fn inspect_ring(candidate: &Submission, case: RingCase) {
     assert_eq!(delta, Some(expected));
 }
 
-fn ring_constructions() {
+fn ring_decisions() {
     let spec = ring_spec();
     let good = ring_submission(&spec, RingCase::Ordered);
     let (s, p, l) = good.frames();
     assert_eq!(s, freeze_spec(spec.data()).unwrap());
     inspect_ring(&good, RingCase::Ordered);
+    checked(&good);
     for case in [
         RingCase::MissingReuseProxy,
         RingCase::MissingReuseWait,
+        RingCase::OmitLastPair,
         RingCase::RepeatPanel4,
     ] {
         let twin = ring_submission(&spec, case);
@@ -601,5 +684,37 @@ fn ring_constructions() {
         assert_eq!((contract, launch), (s, l), "{case:?}");
         assert_ne!(program, p, "{case:?}");
         inspect_ring(&twin, case);
+        match case {
+            RingCase::MissingReuseProxy => expect_order(&twin, Error::MissingProxy),
+            RingCase::MissingReuseWait => expect_order(&twin, Error::Pending),
+            RingCase::OmitLastPair => expect_wrong_value(&twin, 0),
+            RingCase::RepeatPanel4 => {
+                // [0,80) + [64,80) cannot be one uniform paired run.
+                // All the shared reads are legal; fail at the last dot.
+                let m = lower_ptx(
+                    &read_launch(launch).unwrap(),
+                    &read_program(program).unwrap(),
+                )
+                .unwrap();
+                let last = m
+                    .lines
+                    .iter()
+                    .rposition(|line| {
+                        matches!(
+                            line,
+                            FlatPtxLine::Inst {
+                                inst: KernelInst::WgmmaMmaAsyncSsBf16 { .. }
+                            }
+                        )
+                    })
+                    .unwrap();
+                let pending = pending_projection(&twin);
+                assert!(
+                    matches!(pending, Pending::Warp { first_thread: 0, stop: Stop::Float { pc } } if pc == last),
+                    "{pending:?}, expected arithmetic stop at {last}"
+                );
+            }
+            RingCase::Ordered => unreachable!(),
+        }
     }
 }

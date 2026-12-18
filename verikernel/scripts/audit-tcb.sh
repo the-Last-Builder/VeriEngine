@@ -8,7 +8,7 @@ specs=(../verimath/model model)
 verified=(../verimath/model ../verimath/check model format check)
 crates=("${verified[@]}" cli ../tools/ptx-dsl ../tools/ptx-sim ../verimath/api ../verimath/macros dsl)
 sources=("${crates[@]/%//src}")
-sources+=(cli/tests ../tools/ptx-{dsl,sim}/tests ../verimath/api/tests dsl/tests)
+sources+=(cli/tests ../tools/ptx-{dsl,sim}/tests ../verimath/api/tests dsl/tests scripts/consumer)
 
 # Inspect just's parsed recipes: --dry-run hides the '-' ignore-failure prefix.
 # Only focus may select a partial proof; it is not a gate dependency.
@@ -135,7 +135,7 @@ support_features = {
                   "printing", "proc-macro", "visit", "visit-mut"},
 }
 tests = {cli: ("inspect", "math_frontend"), dsl: ("ptx",), sim: ("gemm", "attention"),
-         author: ("function",), typed: ("fragments", "grid", "guard", "loops", "scalar")}
+         author: ("function",), typed: ("fragments", "grid", "guard", "loops", "scalar", "wgmma")}
 
 def require(condition, error):
     if not condition:
@@ -300,6 +300,11 @@ for name, root in roots.items():
 # header is not a Rust module; check it separately against rustdoc JSON.
 rust = {p for root in inventory for p in root.rglob("*.rs")} - {roots[dsl] / "PUBLIC_API.rs"}
 source_dirs = [p / "src" for p in paths] + [roots[k] / "tests" for k in tests]
+# The consumer is built as a separate Cargo root by portable-rust.sh. It
+# imports both author and checker; neither is a dependency of the other.
+consumer = core / "scripts/consumer/main.rs"
+targets[consumer] = set()
+source_dirs.extend([consumer, consumer.with_name("warpgroup.rs")])
 scan = ["ast-grep", "scan", "--custom-languages", "allow", "-c", "sgconfig.yml"]
 coverage = subprocess.check_output([
     *scan, "--inline-rules", "{id: coverage, language: verus, severity: info, rule: {kind: source_file}}",
@@ -342,7 +347,7 @@ reject_matches() {
     [[ $? == 1 ]] || exit 1
   fi
 }
-reject_matches -g '*.rs' -g Cargo.toml 'cvc[0-9]|\bverikernel[-_](core|spec[-_]io|synth)\b|(verikernel|\.\.)/(core|verifier)\b|vkir|\bproof\.json\b|\bharvest_[a-z0-9_]+|ast-grep-ignore' "${crates[@]}"
+reject_matches -g '*.rs' -g Cargo.toml 'cvc[0-9]|\bverikernel[-_](core|spec[-_]io|synth)\b|(verikernel|\.\.)/(core|verifier)\b|vkir|\bproof\.json\b|\bharvest_[a-z0-9_]+|ast-grep-ignore' "${crates[@]}" scripts/consumer
 # Only its examples and integration tests may consume the typed author API here.
 reject_matches -g '*.rs' -g Cargo.toml '\bverikernel::' "${verified[@]}" cli ../verimath ../tools/ptx-{dsl,sim}
 reject_matches -g '*.rs' '\b(veri(kernel|math)[-_]check|verikernel[-_](cli|dsl|sim))\b' dsl

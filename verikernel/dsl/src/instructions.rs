@@ -266,9 +266,9 @@ impl<T: Copy> Bank<T> {
         reg: Reg<'k, T>,
         inst: KernelInst,
     ) -> Result<Def<'k, T>> {
-        let slot = self.writable(reg, body)?;
+        self.writable(reg, body)?;
         let site = append(body, inst)?;
-        Ok(self.result(body, site, reg, slot))
+        Ok(self.result(body, site, reg))
     }
 
     fn define_many<'k, const N: usize>(
@@ -292,13 +292,10 @@ impl<T: Copy> Bank<T> {
             *word |= bit;
         }
         let site = append(body, instruction(&dst))?;
-        Ok(dst.map(|reg| {
-            let slot = self.slots[reg.id as usize].expect("validated distinct destination");
-            self.result(body, site, reg, slot)
-        }))
+        Ok(dst.map(|reg| self.result(body, site, reg)))
     }
 
-    fn result<'k>(&mut self, body: &Body, site: u32, reg: Reg<'k, T>, slot: Slot) -> Def<'k, T> {
+    fn result<'k>(&mut self, body: &Body, site: u32, reg: Reg<'k, T>) -> Def<'k, T> {
         let statement = (body.scope == 0).then(|| (body.stmts.len() - 1) as u32);
         let write = Write {
             scope: body.scope,
@@ -306,10 +303,14 @@ impl<T: Copy> Bank<T> {
         };
         // Local slots disappear on exit. For an inherited slot, consecutive
         // writes in this arm only need the value preceding the first one.
-        if slot.scope != body.scope && slot.latest.is_none_or(|w| w.scope != body.scope) {
+        if let Some(slot) = self.slots[reg.id as usize]
+            && slot.scope != body.scope
+            && slot.latest.is_none_or(|w| w.scope != body.scope)
+        {
             self.changes.push((reg.id, slot));
         }
-        self.bind(reg, write, slot.writable_in, statement)
+        // Every destination was checked writable in this loop before append.
+        self.bind(reg, write, body.loop_scope, statement)
     }
 }
 

@@ -201,7 +201,8 @@ impl Table {
                 old(self).represents(hs, addr, past, active) && cut.represents(hs)
                     ==> final(self).represents(hs, addr, past, final(self).open@.to_set()),
     {
-        let key = self.open.pop().unwrap();
+        let last = self.open.len() - 1;
+        let key = self.open.remove(last);
         let Some(row) = self.rows.get_mut(&key) else { return Err(Error::Position) };
         row.close(cut)?;
         proof {
