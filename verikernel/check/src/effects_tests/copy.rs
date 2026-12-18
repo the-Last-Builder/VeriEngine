@@ -1,6 +1,8 @@
 //! Total correctness of the singleton copy over structured inputs. The fixtures match
 //! the frozen slice example; neither source parsing nor assembly is part of the theorem.
 mod execution;
+mod formation;
+mod grid;
 mod math;
 mod vector;
 
