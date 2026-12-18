@@ -8,6 +8,7 @@ use fragments::shared::{addresses::*, Key};
 use verikernel_model::launch::placement::{descriptor::*, *};
 use verikernel_model::warp::descriptor::{operands::*, *};
 
+pub(super) mod coverage;
 pub(super) mod projection;
 pub(super) mod record;
 
