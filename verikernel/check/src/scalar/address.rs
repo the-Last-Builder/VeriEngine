@@ -919,7 +919,7 @@ mod tests {
         l.static_smem_bytes = 2128;
         l.max_smem_limit = 2128;
         let lookup =
-            |bank: &AddrBank, reg, row, k| descriptor::bound_row(&l, bank, reg, 64, row, k);
+            |bank: &AddrBank, reg, row, k| descriptor::bind(&l, bank, reg, 64)?.key(row, k);
         let mask = |mask| AndB32 {
             dst_r: R,
             src_r: R,

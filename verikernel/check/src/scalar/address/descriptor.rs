@@ -1,5 +1,5 @@
 //! Resolve one 16-byte K-major BF16 row. `row` and `register_row` use absolute
-//! addresses. `bound_row` returns a symbol-relative result valid at every
+//! addresses. `bind` selects the current symbol and its extent for every
 //! placement. No lookup establishes initialization or visibility.
 use super::*;
 use verikernel_model::launch::placement::descriptor as placed;
@@ -168,50 +168,75 @@ pub(in crate::scalar) proof fn lemma_current(
 {
 }
 
-/// Read the *current* symbol-relative descriptor. The same offset applies in
-/// every legal declaration order, even if the absolute start wraps at bit 18.
-pub fn bound_row(l: &CoreLaunch, bank: &AddrBank, reg: Reg64, rows: u32, line: u32, k: u32) -> (out:
-    Option<(u32, u32)>)
+/// Only scalar fields survive erasure. Row resolution cannot inspect the
+/// declaration table or re-read a register.
+pub(in crate::scalar) struct Bound {
+    region: u32,
+    relative: u64,
+    bytes: u32,
+    rows: u32,
+}
+
+impl Bound {
+    pub(in crate::scalar) closed spec fn matches_operand(
+        &self,
+        l: &CoreLaunch,
+        bank: &AddrBank,
+        reg: Reg64,
+        rows: u32,
+    ) -> bool {
+        &&& self.rows == rows
+        &&& symbol(bank, reg) == Some((self.region, self.relative))
+        &&& forall|p: placement::Placement| #[trigger]
+            placement::admissible(l, p) ==> {
+                let r = placement::binding(l, p, self.region);
+                &&& r is Some && r->Some_0.bytes == self.bytes
+            }
+    }
+
+    pub(in crate::scalar) fn key(&self, line: u32, k: u32) -> (out: Option<(u32, u32)>)
+        ensures
+            out is Some ==> out->Some_0.1 % 16 == 0,
+            out is Some ==> forall|l: &CoreLaunch, bank: &AddrBank, reg: Reg64, rows: u32|
+             #[trigger]
+                self.matches_operand(l, bank, reg, rows) ==> forall|
+                    s: &OpSpec,
+                    p: placement::Placement,
+                    ctx: ThreadContext,
+                    t: ThreadState,
+                | #[trigger]
+                    super::placed(s, l, p, bank, ctx, t) && placement::admissible(l, p) ==> {
+                        let r = placement::binding(l, p, out->Some_0.0);
+                        let word = spec_current_rd(t, reg);
+                        &&& word is Ok && r is Some
+                        &&& out->Some_0.1 + 16 <= r->Some_0.bytes
+                        &&& placed::resolve(l, p, word->Ok_0, rows as int, line as int, k as int)
+                            == Some(r->Some_0.base + out->Some_0.1)
+                    },
+    {
+        let off = relative_row(self.relative, self.bytes, self.rows, line, k)?;
+        Some((self.region, off))
+    }
+}
+
+pub(in crate::scalar) fn bind(l: &CoreLaunch, bank: &AddrBank, reg: Reg64, rows: u32) -> (out:
+    Option<Bound>)
     ensures
-        out is Some ==> out->Some_0.1 % 16 == 0,
-        out is Some ==> forall|
-            s: &OpSpec,
-            p: placement::Placement,
-            ctx: ThreadContext,
-            t: ThreadState,
-        | #[trigger]
-            super::placed(s, l, p, bank, ctx, t) && placement::admissible(l, p) ==> {
-                let r = placement::binding(l, p, out->Some_0.0);
-                let word = spec_current_rd(t, reg);
-                &&& word is Ok && r is Some
-                &&& out->Some_0.1 + 16 <= r->Some_0.bytes
-                &&& placed::resolve(l, p, word->Ok_0, rows as int, line as int, k as int) == Some(
-                    r->Some_0.base + out->Some_0.1,
-                )
-            },
+        out is Some ==> out->Some_0.matches_operand(l, bank, reg, rows),
 {
     let (region, relative) = current(bank, reg)?;
     let decl = verikernel_format::emit::find_shared_decl(l, region)?;
-    let off = relative_row(relative, decl.count, rows, line, k)?;
     proof {
         let i = choose|i: int|
             0 <= i < l.shared_regions@.len() && #[trigger] l.shared_regions@[i] == *decl;
         assert forall|p: placement::Placement| #[trigger] placement::admissible(l, p) implies {
             let r = placement::binding(l, p, region);
             &&& r is Some && r->Some_0.bytes == decl.count
-            &&& placed::resolve(
-                l,
-                p,
-                placed::placed_word(r->Some_0.base, relative as int),
-                rows as int,
-                line as int,
-                k as int,
-            ) == Some(r->Some_0.base + off)
         } by {
             placement::lemma_binding(l, p, i);
         }
     }
-    Some((region, off))
+    Some(Bound { region, relative, bytes: decl.count, rows })
 }
 
 /// A symbolic global pointer cannot supply descriptor bits. For every state
