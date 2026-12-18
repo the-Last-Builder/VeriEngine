@@ -9,7 +9,7 @@ use verikernel_model::warp::rounds::{self, WarpState};
 
 verus! {
 
-spec fn observed(
+pub(super) open spec fn observed(
     s: &OpSpec,
     inp: &InputState,
     contexts: Seq<ThreadContext>,
@@ -108,6 +108,32 @@ proof fn lemma_endpoints(
         assert(ends[g] == end);
     }
     assert(joint::family(lines, contexts, init, ns, ends));
+    lemma_lanes(s, inp, contexts, runs, ends);
+    (ns, ends)
+}
+
+pub(super) proof fn lemma_lanes(
+    s: &OpSpec,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    runs: Seq<Run>,
+    ends: Seq<WarpState>,
+)
+    requires
+        contexts.len() == runs.len() == 32 * ends.len(),
+        forall|g: int|
+            0 <= g < ends.len() ==> replay::represents(
+                s,
+                inp,
+                joint::members(contexts, g),
+                ledger::rows(runs, g),
+                #[trigger] ends[g],
+            ),
+    ensures
+        observed(s, inp, contexts, runs, ends),
+{
+    hide(tracking);
+    hide(image::represented);
     assert forall|t: int| 0 <= t < runs.len() implies {
         let r = #[trigger] runs[t];
         &&& tracking(s, inp, contexts[t], joint::traces(ends)[t], r.writes@)
@@ -123,7 +149,7 @@ proof fn lemma_endpoints(
     } by {
         let g = t / 32;
         let lane = t % 32;
-        assert(0 <= g < n);
+        assert(0 <= g < ends.len());
         assert(replay::represents(
             s,
             inp,
@@ -135,7 +161,6 @@ proof fn lemma_endpoints(
         assert(ledger::rows(runs, g)[lane] == runs[t]);
         assert(joint::traces(ends)[t] == ends[g].traces[lane]);
     }
-    (ns, ends)
 }
 
 proof fn lemma_writers(
@@ -189,6 +214,91 @@ proof fn lemma_writers(
     }
 }
 
+pub(super) proof fn lemma_observation(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    inp: &InputState,
+    base: ThreadContext,
+    mem: Map<int, int>,
+    choices: spec_fn(nat, nat) -> int,
+    runs: Seq<Run>,
+    w: Seq<Cell>,
+    f: Seq<Float>,
+    ns: Seq<nat>,
+    ends: Seq<WarpState>,
+) -> (out: (Map<int, int>, Map<int, real>))
+    requires
+        spec_valid(s),
+        static_f32(s),
+        f32_binding(s, inp, l.params@, base, mem),
+        forall|b: int|
+            0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
+        observed(s, inp, grid_contexts(l, base, choices), runs, ends),
+        joint::memory::framed(spec_initial_state_for_program(p, mem), ns, ends),
+        paired(runs, w, f),
+        covered(s, w),
+        outputs::verified(s, w, f),
+    ensures
+        joint::observed(s, p, inp, grid_contexts(l, base, choices), mem, out.0, ends, out.1),
+{
+    hide(spec_valid);
+    hide(spec_initial_state_for_program);
+    hide(image::represented);
+    hide(ideal_image_matches);
+    hide(merge::writer_models);
+    hide(outputs_numeric_satisfied);
+    hide(effects_satisfied);
+    hide(grid_completion);
+    hide(joint::merged_words);
+    let contexts = grid_contexts(l, base, choices);
+    let init = spec_initial_state_for_program(p, mem);
+    lemma_grid_initial_state(s, p, l, inp, base, mem);
+    let ts = joint::traces(ends);
+    let events = grid_events(ts);
+    let ctx = contexts[0];
+    lemma_grid_context_binding(s, l, inp, base, mem, 0, choices, base.scalar_choices);
+    assert forall|t: int| 0 <= t < contexts.len() implies (#[trigger] contexts[t]).params_u64
+        == ctx.params_u64 by {};
+    assert forall|t: int| 0 <= t < runs.len() implies tracking(
+        s,
+        inp,
+        contexts[t],
+        #[trigger] ts[t],
+        runs[t].writes@,
+    ) by {};
+    assert forall|t: int|
+        0 <= t < runs.len() implies #[trigger] runs[t].writes@.no_duplicates() by {
+        assert(tracking(s, inp, contexts[t], ts[t], runs[t].writes@));
+    }
+    assert(locally_unique(runs));
+    lemma_grid_tracking(s, inp, l.params@, contexts, mem, ts, runs, w);
+    lemma_complete(s, inp, ctx, events, w);
+    lemma_writers(s, inp, contexts, runs, ends, w, f);
+    let (after, words) = joint::memory::lemma_completion(init, ns, ends);
+    merge::lemma_merged_image(s, inp, l.params@, ctx, init, ns, ends, after, words, w, f);
+    outputs::lemma_image(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+        ThreadState { mem: after, ..init },
+        IdealValues { words, ..empty_ideal() },
+        events,
+        w,
+        f,
+    );
+    lemma_grid_f32_effects(s, inp, l.params@, ctx, mem, after, ts, Storage::F32);
+    assert(s.numerics.min_acc_dtype.is_acc_float());
+    match s.numerics.min_acc_dtype {
+        Storage::F32 | Storage::F16 | Storage::Bf16 => {},
+        _ => {},
+    }
+    assert(run_obligations(s, inp, &grid_f32_observation(s, inp, ctx, after, ts, Storage::F32)));
+    (after, words)
+}
+
 pub(super) proof fn lemma_execution(
     s: &OpSpec,
     p: &KernelProgram,
@@ -217,63 +327,17 @@ pub(super) proof fn lemma_execution(
 {
     hide(spec_valid);
     hide(spec_initial_state_for_program);
-    hide(image::represented);
-    hide(ideal_image_matches);
-    hide(merge::writer_models);
-    hide(outputs_numeric_satisfied);
-    hide(effects_satisfied);
-    hide(grid_completion);
+    hide(observed);
+    hide(joint::observed);
     hide(rounds::returned);
-    hide(joint::merged_words);
     hide(joint::memory::framed);
     let contexts = grid_contexts(l, base, choices);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
     lemma_grid_initial_state(s, p, l, inp, base, mem);
     let (ns, ends) = lemma_endpoints(s, p, l, inp, base, mem, choices, runs);
-    let ts = joint::traces(ends);
-    let events = grid_events(ts);
-    let ctx = contexts[0];
-    lemma_grid_context_binding(s, l, inp, base, mem, 0, choices, base.scalar_choices);
-    assert forall|t: int| 0 <= t < contexts.len() implies (#[trigger] contexts[t]).params_u64
-        == ctx.params_u64 by {};
-    assert forall|t: int| 0 <= t < runs.len() implies tracking(
-        s,
-        inp,
-        contexts[t],
-        #[trigger] ts[t],
-        runs[t].writes@,
-    ) by {};
-    assert forall|t: int|
-        0 <= t < runs.len() implies #[trigger] runs[t].writes@.no_duplicates() by {
-        assert(tracking(s, inp, contexts[t], ts[t], runs[t].writes@));
-    }
-    assert(locally_unique(runs));
-    lemma_grid_tracking(s, inp, l.params@, contexts, mem, ts, runs, w);
-    lemma_complete(s, inp, ctx, events, w);
-    lemma_writers(s, inp, contexts, runs, ends, w, f);
     joint::memory::lemma_framed(lines, contexts, init, ns, ends);
-    let (after, words) = joint::memory::lemma_completion(init, ns, ends);
-    merge::lemma_merged_image(s, inp, l.params@, ctx, init, ns, ends, after, words, w, f);
-    outputs::lemma_image(
-        s,
-        inp,
-        l.params@,
-        ctx,
-        mem,
-        ThreadState { mem: after, ..init },
-        IdealValues { words, ..empty_ideal() },
-        events,
-        w,
-        f,
-    );
-    lemma_grid_f32_effects(s, inp, l.params@, ctx, mem, after, ts, Storage::F32);
-    assert(s.numerics.min_acc_dtype.is_acc_float());
-    match s.numerics.min_acc_dtype {
-        Storage::F32 | Storage::F16 | Storage::Bf16 => {},
-        _ => {},
-    }
-    assert(run_obligations(s, inp, &grid_f32_observation(s, inp, ctx, after, ts, Storage::F32)));
+    let (after, words) = lemma_observation(s, p, l, inp, base, mem, choices, runs, w, f, ns, ends);
     assert(joint::completed(s, p, inp, contexts, mem, ns, after, ends, words));
     assert(joint::returned(s, p, inp, contexts, mem, ns, after));
 }
