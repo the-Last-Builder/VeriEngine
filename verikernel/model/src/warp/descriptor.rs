@@ -8,6 +8,7 @@ use super::matrix::SharedRange;
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
+pub mod issue;
 pub mod operands;
 
 verus! {
