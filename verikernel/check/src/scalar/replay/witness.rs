@@ -13,6 +13,8 @@ use verikernel_model::satisfaction::{
 use verikernel_model::warp::rounds;
 use verimath_check::graph::formula::*;
 
+pub(super) mod observation;
+
 verus! {
 
 /// The complete quantified input to a block, independent of the service log.
