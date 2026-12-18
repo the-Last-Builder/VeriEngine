@@ -6,6 +6,7 @@ use crate::operational::*;
 use vstd::prelude::*;
 
 pub mod adaptive;
+pub mod history;
 
 verus! {
 
