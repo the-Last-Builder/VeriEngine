@@ -1,6 +1,7 @@
 use super::{budget, ordered_product, panel, Word};
 use verikernel::{
-    build, CmpOp, Def, Kernel, Launch, Reg64, Result, SpecialReg, Submission, TargetArch, WgmmaAcc,
+    build, CmpOp, Def, Kernel, Launch, Pred, Reg64, RegF32, Result, SpecialReg, Submission,
+    TargetArch, WgmmaAcc,
 };
 use verikernel_format::{freeze_spec, lower_ptx, read_launch, read_program};
 use verikernel_model::ir::{FlatPtxLine, KernelInst};
@@ -265,5 +266,340 @@ pub(super) fn constructions() {
             assert_ne!(program, p);
             inspect(&twin, mode, case);
         }
+    }
+    ring_constructions();
+}
+
+#[function(outputs(y))]
+pub(super) fn product96(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> {
+    ordered_product(a, b, 64, 96)
+}
+
+pub(super) fn ring_spec() -> Frozen<product96::Definition> {
+    let r = CoreValueRange {
+        lo: CoreDy { m: -1, e: -3 },
+        hi: CoreDy { m: 1, e: -3 },
+    };
+    product96::freeze(
+        product96::Tensors {
+            a: Tensor::f32([64 * 96]).range(r),
+            b: Tensor::f32([8 * 96]).range(r),
+            y: Tensor::f32([64 * 8]),
+        },
+        budget(-5),
+    )
+    .unwrap()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RingCase {
+    Ordered,
+    MissingReuseProxy,
+    MissingReuseWait,
+    RepeatPanel4,
+}
+
+type Acc<'k> = [Def<'k, RegF32>; 4];
+
+#[derive(Clone, Copy)]
+struct Slot<'k> {
+    store_a: Word<'k>,
+    store_b: Word<'k>,
+    desc_a: Def<'k, Reg64>,
+    desc_b: Def<'k, Reg64>,
+}
+
+impl<'k> Slot<'k> {
+    fn new(k: &mut Kernel<'k>, tid: Word<'k>, lane: Word<'k>) -> Result<Self> {
+        // Each warp supplies four 8x8 BF16 matrices in provider order.
+        // Only the first warp stores B, with two unused matrices as in SS.
+        let mut region = |warps: u32, provider| -> Result<_> {
+            let tile = k.shared_b8(warps * 32 * 16)?;
+            let (base, addr) = (k.r()?, k.r()?);
+            let base = k.smem_base(base, tile)?;
+            let addr = k.mad_lo_u32(addr, provider, 16, base)?;
+            Ok((addr, descriptor(k, base)?))
+        };
+        let (store_a, desc_a) = region(4, tid)?;
+        let (store_b, desc_b) = region(1, lane)?;
+        Ok(Self {
+            store_a,
+            store_b,
+            desc_a,
+            desc_b,
+        })
+    }
+
+    fn issue(self, k: &mut Kernel<'k>, d: Acc<'k>) -> Result<Acc<'k>> {
+        let d = k.wgmma_mma_async_ss_bf16(
+            WgmmaAcc::InPlace(d),
+            self.desc_a,
+            self.desc_b,
+            false,
+            false,
+        )?;
+        k.wgmma_commit_group()?;
+        Ok(d)
+    }
+}
+
+struct Inputs<'k> {
+    top: Def<'k, Reg64>,
+    bottom: Def<'k, Reg64>,
+    b: Def<'k, Reg64>,
+    producer: Def<'k, Pred>,
+}
+
+impl<'k> Inputs<'k> {
+    fn produce(&self, k: &mut Kernel<'k>, slot: Slot<'k>, start: Word<'k>) -> Result<()> {
+        let delta = k.rd()?;
+        let delta = k.mul_wide_u32(delta, start, 4)?;
+        let [top_lo, top_hi] = panel(k, self.top, delta)?;
+        let [bottom_lo, bottom_hi] = panel(k, self.bottom, delta)?;
+        k.stmatrix_x4_b16(slot.store_a, [top_lo, top_hi, bottom_lo, bottom_hi], false)?;
+        k.if_else(
+            self.producer,
+            |k| {
+                let [lo, hi] = panel(k, self.b, delta)?;
+                k.stmatrix_x4_b16(slot.store_b, [lo, hi, lo, hi], false)
+            },
+            |_| Ok(()),
+        )
+    }
+}
+
+pub(super) fn ring_submission(spec: &Frozen<product96::Definition>, case: RingCase) -> Submission {
+    let launch = Launch {
+        entry: "product96",
+        target: TargetArch::Sm90a,
+        grid: [1; 3],
+        block: [128, 1, 1],
+    };
+    build(spec, launch, |k, op| {
+        let (a, b, y) = (k.rd()?, k.rd()?, k.rd()?);
+        let a = k.ld_param_u64(a, op.ports().a)?;
+        let b = k.ld_param_u64(b, op.ports().b)?;
+        let y = k.ld_param_u64(y, op.ports().y)?;
+
+        let (tid, lane, quad, row, pair) = (k.r()?, k.r()?, k.r()?, k.r()?, k.r()?);
+        let tid = k.read_special(tid, SpecialReg::TidX)?;
+        let lane = k.read_special(lane, SpecialReg::LaneId)?;
+        let quad = k.shr_u32(quad, lane, 2)?;
+        let warp = k.shr_u32(row, tid, 5)?;
+        let row = k.mad_lo_u32(row, warp, 16, quad)?;
+        let local = k.and_b32(pair, lane, 3)?;
+        let pair = k.shl_b32(pair, local, 1)?;
+        let even = Slot::new(k, tid, lane)?;
+        let odd = Slot::new(k, tid, lane)?;
+
+        // Hoist the lane's row and pair offsets. Only the K displacement
+        // changes when the same two descriptors acquire a new generation.
+        let (index, bytes, lower, pred) = (k.r()?, k.rd()?, k.rd()?, k.pred()?);
+        let first = k.mad_lo_u32(index, row, 96, pair)?;
+        let offset = k.mul_wide_u32(bytes, first, 4)?;
+        let top = k.add_u64(a.reg(), a, offset)?;
+        let bottom = k.add_u64_imm(lower, top, 8 * 96 * 4)?;
+        let first = k.mad_lo_u32(index, quad, 96, pair)?;
+        let offset = k.mul_wide_u32(bytes, first, 4)?;
+        let b = k.add_u64(b.reg(), b, offset)?;
+        let producer = k.setp_u32(pred, CmpOp::Lt, tid, 32)?;
+        let inputs = Inputs {
+            top,
+            bottom,
+            b,
+            producer,
+        };
+
+        let (iv, limit) = (k.r()?, k.r()?);
+        let iv = k.mov_u32(iv, 0)?;
+        let limit = k.mov_u32(limit, 64)?;
+        inputs.produce(k, even, iv)?;
+        k.fence_proxy_async_shared_cta()?;
+        k.bar_sync()?;
+        let dst = [k.f32()?, k.f32()?, k.f32()?, k.f32()?];
+        let [p, q, r, s] = dst.map(|reg| k.mov_f32(reg, 0));
+        k.wgmma_fence()?;
+
+        // At the head, even holds panel i/16 and D covers [0, i).
+        // Publish the other slot while the current group is outstanding.
+        let (exit, ([], d)) =
+            k.while_lt_u32(iv, limit, 32, ([], [p?, q?, r?, s?]), |k, i, ([], d)| {
+                let next = k.r()?;
+                let d = even.issue(k, d)?;
+                let odd_start = k.add_u32(next, i, 16)?;
+                inputs.produce(k, odd, odd_start)?;
+                k.fence_proxy_async_shared_cta()?;
+                if case != RingCase::MissingReuseWait {
+                    k.wgmma_wait_group(0)?;
+                }
+                k.bar_sync()?;
+
+                let d = odd.issue(k, d)?;
+                let even_start = k.add_u32(next, i, 32)?;
+                inputs.produce(k, even, even_start)?;
+                if case != RingCase::MissingReuseProxy {
+                    k.fence_proxy_async_shared_cta()?;
+                }
+                k.wgmma_wait_group(0)?;
+                k.bar_sync()?;
+                Ok(([], d))
+            })?;
+
+        // Exit at K=64 with panel 4 ready. Refill odd one last time.
+        let d = even.issue(k, d)?;
+        let step = if case == RingCase::RepeatPanel4 {
+            0
+        } else {
+            16
+        };
+        let last = k.add_u32(index, exit, step)?;
+        inputs.produce(k, odd, last)?;
+        k.fence_proxy_async_shared_cta()?;
+        k.wgmma_wait_group(0)?;
+        k.bar_sync()?;
+        let d = odd.issue(k, d)?;
+        k.wgmma_wait_group(0)?;
+
+        let first = k.mad_lo_u32(index, row, 8, pair)?;
+        let offset = k.mul_wide_u32(bytes, first, 4)?;
+        let out = k.add_u64(y.reg(), y, offset)?;
+        k.st_global_f32(out, d[0])?;
+        for (cell, value) in [(1, d[1]), (64, d[2]), (65, d[3])] {
+            let addr = k.add_u64_imm(bytes, out, 4 * cell)?;
+            k.st_global_f32(addr, value)?;
+        }
+        Ok(())
+    })
+    .unwrap()
+}
+
+// Inspect the counted backedge and the static prologue, pair and drain in
+// the submitted program. These checks do not establish a checker verdict.
+fn inspect_ring(candidate: &Submission, case: RingCase) {
+    use verikernel_model::ir::{KernelStmt, U32Operand};
+    use KernelInst::*;
+
+    let (_, p, l) = candidate.frames();
+    let launch = read_launch(l).unwrap();
+    assert_eq!(launch.target_arch, TargetArch::Sm90a);
+    assert_eq!(launch.grid, [DimExpr::Const { val: 1 }; 3]);
+    assert_eq!(launch.block, [128, 1, 1]);
+    assert_eq!(launch.static_smem_bytes, 2 * (2048 + 512));
+    let p = read_program(p).unwrap();
+    let words = p.reg_p_count + p.reg_h_count + p.reg_r_count + 2 * p.reg_rd_count + p.reg_f_count;
+    assert!(words <= 255, "{case:?}: {words} virtual register words");
+    let (iv, d) = p
+        .body
+        .iter()
+        .find_map(|stmt| match stmt {
+            KernelStmt::WhileLtU32 {
+                iv,
+                step: 32,
+                loop_state_f32,
+                ..
+            } => Some((*iv, loop_state_f32)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(d.len(), 4);
+    let module = lower_ptx(&launch, &p).unwrap();
+    let mut ops = module.lines.iter().filter_map(|line| match line {
+        FlatPtxLine::Inst { inst } => match inst {
+            StMatrixX4B16 { .. }
+            | FenceProxyAsyncSharedCta
+            | BarSync
+            | WgmmaFence
+            | WgmmaMmaAsyncSsBf16 { .. }
+            | WgmmaCommitGroup
+            | WgmmaWaitGroup { .. }
+            | StGlobalF32 { .. } => Some(inst),
+            _ => None,
+        },
+        _ => None,
+    });
+    let mut slots = [None; 2];
+    for stage in 0..4 {
+        let mut provider = || match ops.next() {
+            Some(StMatrixX4B16 {
+                addr_r,
+                trans: false,
+                ..
+            }) => *addr_r,
+            other => panic!("{case:?}: expected provider at stage {stage}, got {other:?}"),
+        };
+        let stores = (provider(), provider());
+        if !(stage == 2 && case == RingCase::MissingReuseProxy) {
+            assert_eq!(ops.next(), Some(&FenceProxyAsyncSharedCta));
+        }
+        if stage != 0 && !(stage == 1 && case == RingCase::MissingReuseWait) {
+            assert_eq!(ops.next(), Some(&WgmmaWaitGroup { max_pending: 0 }));
+        }
+        assert_eq!(ops.next(), Some(&BarSync));
+        if stage == 0 {
+            assert_eq!(ops.next(), Some(&WgmmaFence));
+        }
+        let desc = match ops.next() {
+            Some(WgmmaMmaAsyncSsBf16 {
+                d_regs,
+                desc_a,
+                desc_b,
+                n_dim: 8,
+                scale_d: true,
+                trans_a: false,
+                trans_b: false,
+            }) if d_regs == d => (*desc_a, *desc_b),
+            other => panic!("{case:?}: unexpected issue at stage {stage}: {other:?}"),
+        };
+        assert_eq!(ops.next(), Some(&WgmmaCommitGroup));
+        let slot = (stores, desc);
+        assert_eq!(*slots[stage % 2].get_or_insert(slot), slot);
+    }
+    let [((a, b), (da, db)), ((c, e), (dc, de))] = slots.map(Option::unwrap);
+    assert_ne!(a, c);
+    assert_ne!(b, e);
+    assert_ne!(da, dc);
+    assert_ne!(db, de);
+    assert_eq!(ops.next(), Some(&WgmmaWaitGroup { max_pending: 0 }));
+    for reg in d {
+        assert!(matches!(ops.next(), Some(StGlobalF32 { val_f, .. }) if val_f == reg));
+    }
+    assert_eq!(ops.next(), None);
+
+    // The final producer adds its displacement to the actual exit IV.
+    let delta = p.body.iter().find_map(|stmt| match stmt {
+        KernelStmt::Inst {
+            inst:
+                AddU32 {
+                    lhs_r,
+                    rhs_u32: U32Operand::Imm { val },
+                    ..
+                },
+            ..
+        } if *lhs_r == iv => Some(*val),
+        _ => None,
+    });
+    let expected = match case {
+        RingCase::RepeatPanel4 => 0,
+        _ => 16,
+    };
+    assert_eq!(delta, Some(expected));
+}
+
+fn ring_constructions() {
+    let spec = ring_spec();
+    let good = ring_submission(&spec, RingCase::Ordered);
+    let (s, p, l) = good.frames();
+    assert_eq!(s, freeze_spec(spec.data()).unwrap());
+    inspect_ring(&good, RingCase::Ordered);
+    for case in [
+        RingCase::MissingReuseProxy,
+        RingCase::MissingReuseWait,
+        RingCase::RepeatPanel4,
+    ] {
+        let twin = ring_submission(&spec, case);
+        let (contract, program, launch) = twin.frames();
+        assert_eq!((contract, launch), (s, l), "{case:?}");
+        assert_ne!(program, p, "{case:?}");
+        inspect_ring(&twin, case);
     }
 }
