@@ -3,9 +3,9 @@
 use super::super as grouped;
 use super::*;
 use crate::effects::*;
+use crate::footprint::*;
 use crate::global_effects::*;
 use crate::ideal::*;
-use crate::interference::*;
 use crate::ir::FlatPtxLine;
 use crate::operational::*;
 use crate::warp::rounds::{self, memory, WarpState};
@@ -219,7 +219,7 @@ proof fn lemma_reached(
     assert(tracks(f.paths[g], run(f.cta, s)[g]));
 }
 
-/// A byte frame at any address and the source of the last F32 store starting
+/// A byte frame at any address and the source of the last store starting
 /// there, even if the source clears the ideal override. No inter-lane merge.
 pub proof fn lemma_lane_memory(
     l: &CoreLaunch,
@@ -246,30 +246,19 @@ pub proof fn lemma_lane_memory(
             &&& x.round < states(f, g).len() && end == states(f, g)[x.round as int]
             &&& spec_state_well_formed(end.threads[lane])
             &&& trace_byte_effect(b.init.mem, end.threads[lane].mem, end.traces[lane], a)
-            &&& forall|i: int|
-                0 <= i < end.traces[lane].len() ==> {
-                    let e = #[trigger] end.traces[lane][i];
-                    &&& valid_event_data(e)
-                    &&& e.width == 4 && e.addr % 4 == 0 && e.step_index < x.round
-                }
+            &&& memory::lane_events(end.traces[lane], x.round)
+            &&& cell::last_start(end.traces[lane], a, last)
             &&& match last {
-                None => !end.ideals[lane].words.dom().contains(a) && (a % 4 == 0
-                    ==> !thread_writes_byte(end.traces, lane, a)),
-                Some(i) => {
-                    let e = end.traces[lane][i];
-                    &&& a % 4 == 0 && e.step_index < x.round
-                    &&& f32_store_at(end.traces[lane], i, a)
-                    &&& latest_store(end.traces, lane, i, a)
-                    &&& memory::history_store_source(
-                        b.lines,
-                        grouped::members(b.contexts, g),
-                        states(f, g),
-                        lane,
-                        i,
-                        e,
-                        end.ideals[lane].words.get(a),
-                    )
-                },
+                None => !end.ideals[lane].words.dom().contains(a),
+                Some(i) => memory::history_store_source(
+                    b.lines,
+                    grouped::members(b.contexts, g),
+                    states(f, g),
+                    lane,
+                    i,
+                    end.traces[lane][i],
+                    end.ideals[lane].words.get(a),
+                ),
             }
         }),
 {
@@ -312,6 +301,7 @@ pub open spec fn origin(
     &&& spec_step(b.lines, c[lane], pre.threads[lane]) == StepOutcome::Next(post.threads[lane])
     &&& spec_step_mem_event(b.lines, c[lane], pre.threads[lane], e.step_index) == Some(e)
     &&& spec_mem_event_fields(b.lines, c[lane], pre.threads[lane], e.step_index, e)
+    &&& spec_matches_attempt(b.lines, pre.threads[lane], e.step_index, e)
     &&& i == pre.traces[lane].len()
     &&& post.traces[lane] == pre.traces[lane].push(e)
 }
@@ -356,6 +346,7 @@ proof fn lemma_origin(b: Cta, g: int, ws: Seq<WarpState>, n: nat, lane: int, i: 
         } else {
             assert(event == Some(e));
             lemma_step_mem_event_fields(b.lines, c[lane], pre.threads[lane], k, e);
+            reveal(spec_mem_event_fields);
             reveal(origin);
         }
     }

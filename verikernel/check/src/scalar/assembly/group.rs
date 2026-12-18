@@ -190,6 +190,7 @@ proof fn lemma_writers(
             },
 {
     hide(tracking);
+    hide(merge::writer_models);
     hide(ideal_word);
     hide(spec_load_u32_le);
     hide(spec_bytes_initialized);
@@ -201,8 +202,10 @@ proof fn lemma_writers(
         #[trigger] ts[t],
         runs[t].writes@,
     ) by {};
-    assert forall|i: int| 0 <= i < w.len() implies {
-        let c = #[trigger] w[i];
+    // The existential mentions the value projection as well as the cell.
+    // Keep its witness opaque outside the proof for that pair.
+    assert forall|i: int| #![trigger w[i]] #![trigger f[i]] 0 <= i < w.len() implies {
+        let c = w[i];
         let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
         &&& required(s, c)
         &&& exists|t: int, j: int| #[trigger]

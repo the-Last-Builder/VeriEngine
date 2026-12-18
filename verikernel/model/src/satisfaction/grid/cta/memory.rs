@@ -6,7 +6,7 @@ use vstd::arithmetic::div_mod::*;
 
 verus! {
 
-proof fn lemma_lane_frame(
+pub proof fn lemma_lane_frame(
     l: &CoreLaunch,
     p: &KernelProgram,
     contexts: Seq<ThreadContext>,
@@ -17,7 +17,7 @@ proof fn lemma_lane_frame(
     ends: Seq<WarpState>,
     t: int,
     a: int,
-)
+) -> (last: Option<int>)
     requires
         family(l, p, contexts, mem, e, blocks, ns, ends),
         spec_state_well_formed(spec_initial_state_for_program(p, mem)),
@@ -30,19 +30,37 @@ proof fn lemma_lane_frame(
             &&& rounds::full(ends[g])
             &&& spec_state_well_formed(ends[g].threads[lane])
             &&& trace_byte_effect(mem, ends[g].threads[lane].mem, ts[t], a)
-            &&& forall|i: int|
-                0 <= i < ts[t].len() ==> {
-                    let event = #[trigger] ts[t][i];
-                    &&& valid_event_data(event)
-                    &&& event.width == 4 && event.addr % 4 == 0 && event.step_index < ns[g]
-                }
-            &&& joint::lane_ideal(ends, t).words.dom().contains(a) ==> a % 4 == 0
-                && thread_writes_byte(ts, t, a)
-            &&& a % 4 == 0 && thread_writes_byte(ts, t, a) ==> exists|i: int| #[trigger]
-                latest_store(ts, t, i, a) && f32_store_at(ts[t], i, a)
+            &&& rounds::memory::lane_events(ts[t], ns[g])
+            &&& joint::lane_ideal(ends, t).words.dom().contains(a) ==> thread_writes_byte(ts, t, a)
+            &&& cell::last_start(ts[t], a, last)
+            &&& match last {
+                None => !joint::lane_ideal(ends, t).words.dom().contains(a),
+                Some(i) => {
+                    let c = g / warps(l);
+                    let b = launch(l, p, members(l, contexts, c), mem);
+                    let r = realization::trace(
+                        l,
+                        (e.placements)(c),
+                        b,
+                        (e.requests)(c),
+                        blocks[c].done,
+                    );
+                    &&& r is Some
+                    &&& outcome::logged_source(
+                        b,
+                        r->Some_0,
+                        g % warps(l),
+                        lane,
+                        i,
+                        ts[t][i],
+                        joint::lane_ideal(ends, t).words.get(a),
+                    )
+                },
+            }
         }),
 {
-    hide(realization::execute);
+    hide(realization::trace);
+    hide(outcome::logged_source);
     hide(trace_byte_effect);
     let g = t / 32;
     let lane = t % 32;
@@ -65,11 +83,10 @@ proof fn lemma_lane_frame(
     let ts = joint::traces(ends);
     assert(ts[t] == ends[g].traces[lane]);
     if let Some(i) = last {
-        assert(latest_store(ts, t, i, a));
+        assert(writes_byte(ts[t][i], a));
         assert(thread_writes_byte(ts, t, a));
-    } else if thread_writes_byte(ts, t, a) {
-        assert(thread_writes_byte(ends[g].traces, lane, a));
     }
+    last
 }
 
 /// The same frame used by the joint image merge, including for warps that
@@ -113,21 +130,16 @@ pub proof fn lemma_framed(
     ) by {
         lemma_lane_frame(l, p, contexts, mem, e, blocks, ns, ends, t, a);
     }
-    assert forall|t: int, i: int| occurrence(ts, t, i) implies {
-        let event = #[trigger] ts[t][i];
-        &&& valid_event_data(event)
-        &&& event.width == 4 && event.addr % 4 == 0 && event.step_index < ns[t / 32]
-    } by {
+    assert forall|t: int| 0 <= t < ts.len() implies rounds::memory::lane_events(
+        #[trigger] ts[t],
+        ns[t / 32],
+    ) by {
         lemma_lane_frame(l, p, contexts, mem, e, blocks, ns, ends, t, 0);
     }
     assert forall|t: int, a: int|
-        0 <= t < ts.len() && #[trigger] joint::lane_ideal(ends, t).words.dom().contains(a) implies a
-        % 4 == 0 && thread_writes_byte(ts, t, a) by {
-        lemma_lane_frame(l, p, contexts, mem, e, blocks, ns, ends, t, a);
-    }
-    assert forall|t: int, a: int|
-        a % 4 == 0 && #[trigger] thread_writes_byte(ts, t, a) implies exists|i: int| #[trigger]
-        latest_store(ts, t, i, a) && f32_store_at(ts[t], i, a) by {
+        0 <= t < ts.len() && #[trigger] joint::lane_ideal(ends, t).words.dom().contains(
+            a,
+        ) implies thread_writes_byte(ts, t, a) by {
         lemma_lane_frame(l, p, contexts, mem, e, blocks, ns, ends, t, a);
     }
 }
