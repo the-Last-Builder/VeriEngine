@@ -33,16 +33,20 @@ VERIENGINE_ONLINE=1 ./script/verify exec cargo fetch --locked
 VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.sh
 ```
 
+## Typed PTX from Rust
+
+`./script/verify exec cargo test --offline --locked -p verikernel` runs the [typed examples](../dsl/tests/scalar.rs) and the `build` usage and ownership doctests. Use the `verikernel` library, not the CLI binary of the same name. The examples use canonical Rust data only. Reading or encoding that data does not establish satisfaction.
+
 ## Formatting and generated API
 
-The five verified roots use `verusfmt`; do not run workspace-wide `cargo fmt` over them. The ordinary Rust crates (`verimath`, `verimath-macros`, `cli`, `tools/ptx-dsl`, `tools/ptx-sim`) use package-scoped `cargo fmt`.
+The five verified roots use `verusfmt`; do not run workspace-wide `cargo fmt` over them. The ordinary Rust crates (`verimath`, `verimath-macros`, `verikernel`, `cli`, `tools/ptx-dsl`, `tools/ptx-sim`) use package-scoped `cargo fmt`.
 
 ```bash
 ./script/verify exec bash -lc '
   cd verikernel &&
   find ../verimath/{model,check}/src {model,format,check}/src \
     -name "*.rs" -exec verusfmt --check {} + &&
-  cargo fmt -p verimath -p verimath-macros -p verikernel-cli -p verikernel-dsl -p verikernel-sim -- --check
+  cargo fmt -p verimath -p verimath-macros -p verikernel -p verikernel-cli -p verikernel-dsl -p verikernel-sim -- --check
 '
 ```
 

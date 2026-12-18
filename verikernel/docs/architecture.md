@@ -12,6 +12,7 @@ VeriKernel separates human-reviewed declarative specifications from Verus-verifi
 | `verimath-check` | Finite arithmetic and bounds, rounding cells and algebraic algorithms, with their refinement proofs. |
 | `verimath` | Ordinary Rust functions over typed values. Freezes an `OpSpec` and exposes input, output and math positions without running the body again. |
 | `verimath-macros` | Generates the typed interface from a Rust signature and the output names. No interpretation of function bodies. |
+| `verikernel` | Ordinary Rust construction of `KernelProgram` and `CoreLaunch` against typed math ports. No checker or simulator. |
 | `verikernel-model` | `launch::CoreLaunch`, `hardware` profiles and scalar and BF16 outcomes, virtual registers, target legality, lowering and encoding relations, execution and observations, satisfaction and warp fragments. |
 | `verikernel-format` | Canonical math, program and launch bytes and structural `lower_ptx`, `encode_ptx` and `emit::lower_and_encode_ptx` with correspondence proofs. |
 | `verikernel-check` | Access binding, physical integer reasoning, layout, resource, span, operand and concurrency checks, target profile construction and conditional reduction bounds. |
@@ -24,11 +25,29 @@ Direct dependencies:
 - Each verified root uses `vstd`. `verimath-model` has no other dependency.
 - `verimath` uses `verimath-model` and `verimath-macros`. The macro crate uses `proc-macro2`, `quote` and `syn` 2 with `full`, `parsing`, `printing` and `proc-macro`, without defaults. No verified root consumes either author crate.
 - `verimath-check` and `verikernel-model` each add only `verimath-model`. Neither may depend on the other.
+- `verikernel` depends only on `verimath`, `verikernel-model` and `verikernel-format`. It is not a verified root.
 - `verikernel-format` depends directly on both models. It cannot call either checker.
 - `verikernel-check` consumes both models, `verimath-check` and `verikernel-format`.
 - `cli` uses `verimath-model`, `verikernel-model`, `clap`, `serde`, `serde_json` (with `float_roundtrip` and `raw_value`) and `syn` (default features disabled, `full,parsing`). It does not depend on the checkers, format crate, either optional tool or VeriEngine.
 - `tools/ptx-dsl` has no dependencies, including in tests.
 - `tools/ptx-sim` depends normally only on `verikernel-model`; its dev-dependencies are `verikernel-dsl`, `serde`, `serde_json` (with `float_roundtrip`) and `sha2`. It has no runtime or verifier dependency, and no core crate depends on it.
+
+## Typed PTX
+
+`verikernel::build` opens a [frozen function](opspec-semantics.md#typed-rust-functions) and a fresh kernel together. `op.ports()` supplies typed ABI positions. `op.math()` supplies immutable graph references, not a second copy of the formula. `Launch::scalar` binds one pointer per buffer by ordinal; writing a result back to an input keeps its parameter. Only the external entry symbol is a user-provided string.
+
+A register is a reusable destination. A definition is its value immediately after a particular instruction. Pass a definition as a source, or reuse `def.reg()` as a destination. An in-place instruction reads all operands before replacing the destination. Reusing an old definition as an operand reports both statement positions; observing it later still refers to its original definition. Ordinary Rust helpers can take the same owner lifetime as the builder.
+
+```rust
+let word = k.ld_global_f32(dst, addr)?;
+k.hint(word).represents(op.math().x, [0]);
+let result = k.fma_rn_f32(word.reg(), word, one, eps)?;
+k.hint(result).represents(op.math().y, [0]);
+```
+
+`Submission::frames()` gives the canonical operator, program and launch slices. `hints()` borrows those exact bytes and a separate ordered list of suggestions about ideal scalar results. Removing or changing the suggestions cannot change the submitted instructions or their encoding. A suggestion is neither an assumption nor proof. See the [complete examples](../dsl/tests/scalar.rs).
+
+This path currently authors straight-line rank-one F32 loads, stores, moves, arithmetic and address calculations. Instruction legality, launch resources, permissions, input domains and output accuracy remain separate obligations. The standalone `tools/ptx-dsl` exercises additional schedules for experiments; it is not a second source of certification inputs.
 
 ## Structural lowering and canonical encoding
 

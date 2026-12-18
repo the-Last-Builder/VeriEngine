@@ -2942,6 +2942,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "verikernel"
+version = "0.1.0"
+dependencies = [
+ "verikernel-format",
+ "verikernel-model",
+ "verimath",
+]
+
+[[package]]
 name = "verikernel-check"
 version = "0.1.0"
 dependencies = [

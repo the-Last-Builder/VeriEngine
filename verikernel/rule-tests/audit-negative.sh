@@ -12,7 +12,7 @@ cp -R Cargo.toml Cargo.lock Justfile just "$tmp/"
 ln -s "$PWD"/{vericache,veriengine,templates} "$tmp/"
 cp -R tools/ptx-{dsl,sim} "$tmp/tools/"
 cp -R verimath "$tmp/"
-cp -R verikernel/{Justfile,model,format,check,cli,scripts,rules,sgconfig.yml} "$tmp/verikernel/"
+cp -R verikernel/{Justfile,model,format,check,dsl,cli,scripts,rules,sgconfig.yml} "$tmp/verikernel/"
 cd "$tmp/verikernel"
 
 # Require both failure and the expected diagnostic. For example, a Cargo error
@@ -159,6 +159,10 @@ reject_edge ../verimath/model verikernel-dsl
 reject_edge ../verimath/check verikernel-model
 reject_edge ../verimath/check verimath
 reject_edge ../verimath/model verimath-macros
+reject_edge dsl verikernel-check
+reject_edge dsl verikernel-dsl dev-dependencies
+reject_edge check verikernel
+reject_edge ../verimath/api verikernel
 reject_edge ../verimath/api verimath-check
 reject_edge ../verimath/api verikernel-model dev-dependencies
 reject_edge ../verimath/macros verikernel-format
@@ -171,6 +175,9 @@ reject_edge ../verimath/model verikernel-model dev-dependencies
 reject_edge format verimath-check dev-dependencies
 reject_edge check verikernel-dsl dev-dependencies
 
+mv dsl/clippy.toml "$tmp/original"
+reject 'missing or ambiguous author lint policy'
+mv "$tmp/original" dsl/clippy.toml
 mv ../verimath/api/clippy.toml "$tmp/original"
 reject 'missing or ambiguous author lint policy'
 mv "$tmp/original" ../verimath/api/clippy.toml

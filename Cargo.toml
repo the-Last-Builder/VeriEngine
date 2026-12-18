@@ -29,6 +29,7 @@ members = [
     "verikernel/model",
     "verikernel/format",
     "verikernel/check",
+    "verikernel/dsl",
     "verikernel/cli",
     "tools/ptx-dsl",
     "tools/ptx-sim",
@@ -70,6 +71,7 @@ verimath-macros = { path = "verimath/macros" }
 verikernel-model = { path = "verikernel/model" }
 verikernel-format = { path = "verikernel/format" }
 verikernel-check = { path = "verikernel/check" }
+verikernel = { path = "verikernel/dsl" }
 verikernel-cli = { path = "verikernel/cli" }
 verikernel-dsl = { path = "tools/ptx-dsl" }
 verikernel-sim = { path = "tools/ptx-sim" }

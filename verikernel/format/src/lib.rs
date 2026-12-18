@@ -22,6 +22,7 @@
 )]
 
 pub mod emit;
+pub mod hint;
 pub mod launch;
 pub mod operator;
 pub mod program;

@@ -11,6 +11,7 @@ VeriKernel is a Verus/Z3 specification and proof workspace for NVIDIA Hopper and
 | [verimath-model](../verimath/model/) | Declarative `OpSpec`, exact numbers, completed reals, storage decoding and nearest-even rounding. |
 | [verimath-check](../verimath/check/) | Verified algebra, finite arithmetic, numerical bounds and rounding certificates. |
 | [verimath](../verimath/api/) and [verimath-macros](../verimath/macros/) | [Typed Rust math](docs/opspec-semantics.md#typed-rust-functions) with `#[function]`, indexed ports and frozen graph values. Not a checker. |
+| [verikernel](dsl/) | [Typed PTX](docs/architecture.md#typed-ptx) over a frozen math interface. Produces canonical inputs and optional observations, not verdicts. |
 | [verikernel-model](model/) | Declarative physical launch, target profiles, PTX IR, operational semantics, F32 effects, `kernel_satisfies_spec`, BF16 collective semantics and the canonical encoding relation. |
 | [verikernel-format](format/) | Verified canonical codecs for `OpSpec`, `KernelProgram` and `CoreLaunch`, structural lowering and PTX 8.7 byte emission. No verdict. |
 | [verikernel-check](check/) | Verified layout, addressing, resource, operand and concurrency components, `bind_ptx` and local `BoundPtx::find_access` queries. No end-to-end checker yet. |

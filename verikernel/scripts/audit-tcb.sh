@@ -6,9 +6,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # after its dependencies. Scanning the tools does not verify their behavior.
 specs=(../verimath/model model)
 verified=(../verimath/model ../verimath/check model format check)
-crates=("${verified[@]}" cli ../tools/ptx-dsl ../tools/ptx-sim ../verimath/api ../verimath/macros)
+crates=("${verified[@]}" cli ../tools/ptx-dsl ../tools/ptx-sim ../verimath/api ../verimath/macros dsl)
 sources=("${crates[@]/%//src}")
-sources+=(cli/tests ../tools/ptx-{dsl,sim}/tests ../verimath/api/tests)
+sources+=(cli/tests ../tools/ptx-{dsl,sim}/tests ../verimath/api/tests dsl/tests)
 
 # Inspect just's parsed recipes: --dry-run hides the '-' ignore-failure prefix.
 # Only focus may select a partial proof; it is not a gate dependency.
@@ -54,7 +54,7 @@ fi
 
 # No out-of-tree sources, Cargo overrides, suppression directives or native
 # builds. The standalone GPU runner is compiled only by check-hw-harness.
-for dir in spec_io synth corpus sim dsl spec_model hardware_numerics ptx_semantics certified; do
+for dir in spec_io synth corpus sim spec_model hardware_numerics ptx_semantics certified; do
   [[ ! -e $dir ]] || { echo "TCB AUDIT FAILED: obsolete path $dir" >&2; exit 1; }
 done
 # Old focus runs wrote native objects here. Never prune the directory: links,
@@ -98,7 +98,7 @@ math, arithmetic, kernel, encoding, checker, cli, dsl, sim = (
     "verikernel-check", "verikernel-cli", "verikernel-dsl", "verikernel-sim",
 )
 verified = {math, arithmetic, kernel, encoding, checker}
-author, macros = "verimath", "verimath-macros"
+author, macros, typed = "verimath", "verimath-macros", "verikernel"
 serde = {"serde", "serde_json"}
 allowed = {
     math: {"vstd"},
@@ -111,6 +111,7 @@ allowed = {
     sim: {kernel},
     author: {math, macros},
     macros: {"proc-macro2", "quote", "syn"},
+    typed: {author, kernel, encoding},
 }
 roots = dict(zip(allowed, paths, strict=True))
 features = {"serde": {"derive"}, "clap": {"derive"}, "serde_json": {"float_roundtrip"},
@@ -134,13 +135,13 @@ support_features = {
                   "printing", "proc-macro", "visit", "visit-mut"},
 }
 tests = {cli: ("inspect", "math_frontend"), dsl: ("ptx",), sim: ("gemm", "attention"),
-         author: ("function",)}
+         author: ("function",), typed: ("scalar",)}
 
 def require(condition, error):
     if not condition:
         sys.exit(f"TCB AUDIT FAILED: {error}")
 
-for name in (author, macros):
+for name in (author, macros, typed):
     root = roots[name]
     conf = root / "clippy.toml"
     require(conf.is_file() and not (root / ".clippy.toml").exists(), f"{root}: missing or ambiguous author lint policy")
@@ -341,7 +342,10 @@ reject_matches() {
     [[ $? == 1 ]] || exit 1
   fi
 }
-reject_matches -g '*.rs' -g Cargo.toml 'cvc[0-9]|\bverikernel[-_](core|spec[-_]io|synth)\b|\bverikernel::|(verikernel|\.\.)/(core|verifier)\b|vkir|\bproof\.json\b|\bharvest_[a-z0-9_]+|ast-grep-ignore' "${crates[@]}"
+reject_matches -g '*.rs' -g Cargo.toml 'cvc[0-9]|\bverikernel[-_](core|spec[-_]io|synth)\b|(verikernel|\.\.)/(core|verifier)\b|vkir|\bproof\.json\b|\bharvest_[a-z0-9_]+|ast-grep-ignore' "${crates[@]}"
+# Only its examples and integration tests may consume the typed author API here.
+reject_matches -g '*.rs' -g Cargo.toml '\bverikernel::' "${verified[@]}" cli ../verimath ../tools/ptx-{dsl,sim}
+reject_matches -g '*.rs' '\b(veri(kernel|math)[-_]check|verikernel[-_](cli|dsl|sim))\b' dsl
 # Rejection tests may mention obsolete CLI flags.
 reject_matches -g '*.rs' -e '--(lifted|ir|proof)\b' cli/src
 reject_matches -g '*.rs' -g Cargo.toml '\bverikernel[-_]sim\b|(verikernel|\.\.)/sim\b|\bptx-sim\b' "${verified[@]}" cli ../tools/ptx-dsl
