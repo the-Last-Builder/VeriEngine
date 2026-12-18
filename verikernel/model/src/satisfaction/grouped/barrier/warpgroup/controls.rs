@@ -5,6 +5,27 @@ use super::*;
 
 verus! {
 
+// No reachability premise: a malformed wait in a zero-trip loop is still
+// an unsupported line even though the scheduler can identify the opcode.
+proof fn skipped_wait(
+    s: &verimath_model::opspec::OpSpec,
+    p: &crate::ir::KernelProgram,
+    l: &crate::launch::CoreLaunch,
+    i: int,
+)
+    requires
+        0 <= i < crate::satisfaction::kernel_lines(p).len(),
+        crate::satisfaction::kernel_lines(p)[i] == (FlatPtxLine::Inst {
+            inst: KernelInst::WgmmaWaitGroup { max_pending: 8 },
+        }),
+    ensures
+        !crate::satisfaction::kernel_satisfies_spec(s, p, l),
+{
+    let invalid = KernelInst::WgmmaWaitGroup { max_pending: 8 };
+    assert(collective(invalid));
+    crate::satisfaction::lemma_unsupported_line_excluded(s, p, l, i, invalid);
+}
+
 spec fn example(base: ThreadContext) -> Cta {
     Cta {
         lines: seq![FlatPtxLine::Inst { inst: KernelInst::WgmmaFence }, FlatPtxLine::Ret],

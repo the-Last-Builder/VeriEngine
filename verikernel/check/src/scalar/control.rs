@@ -38,10 +38,7 @@ pub(super) fn block_instruction(inst: &KernelInst) -> (yes: bool)
 {
     matches!(inst, KernelInst::BarSync | KernelInst::SmemBase { .. }
         | KernelInst::CvtRnBf16x2F32 { .. } | KernelInst::LdMatrixX4B16 { .. }
-        | KernelInst::StMatrixX4B16 { .. } | KernelInst::MmaSyncBf16M16N8K16 { .. }
-        | KernelInst::FenceProxyAsyncSharedCta | KernelInst::WgmmaFence
-        | KernelInst::WgmmaCommitGroup | KernelInst::WgmmaWaitGroup { .. }
-        | KernelInst::WgmmaMmaAsyncSsBf16 { .. } | KernelInst::WgmmaMmaAsyncRsBf16 { .. })
+        | KernelInst::StMatrixX4B16 { .. } | KernelInst::MmaSyncBf16M16N8K16 { .. })
 }
 
 /// Count declarations, not the maximum ID. Distinct IDs in 1..=count fill

@@ -124,11 +124,10 @@ pub open spec fn loop_registers_valid(body: Seq<KernelStmt>, p: &KernelProgram) 
 }
 
 /// A block-local execution is required for each of these sites, even
-/// inside an untaken arm. The same classifier gates a reached work request.
+/// inside an untaken arm. Scheduler-only work is not static support.
 pub open spec fn work_instruction(inst: KernelInst) -> bool {
     inst is SmemBase || inst is CvtRnBf16x2F32 || inst is LdMatrixX4B16 || inst is StMatrixX4B16
-        || inst is MmaSyncBf16M16N8K16 || inst is FenceProxyAsyncSharedCta
-        || grouped::barrier::warpgroup::collective(inst)
+        || inst is MmaSyncBf16M16N8K16
 }
 
 pub open spec fn cta_instruction(inst: KernelInst) -> bool {
