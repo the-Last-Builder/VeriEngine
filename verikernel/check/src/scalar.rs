@@ -402,7 +402,7 @@ mod tests {
     use verikernel_model::launch::{CoreParamDecl, TargetArch};
     use verimath_model::opspec::{
         Access, BufferDecl, Domain, Effects, Expr, Extent, Math, Mode, Numerics, OutputDef,
-        TolerancePolicy,
+        TolerancePolicy, ValueId,
     };
 
     const RD: Reg64 = Reg64 { id: 1 };
@@ -425,12 +425,16 @@ mod tests {
                 constraints: vec![],
             },
             math: Math {
+                nodes: vec![
+                    Expr::Coord { axis: 0 },
+                    Expr::Read {
+                        buf: 0,
+                        index: ValueId { node: 0, output: 0 },
+                    },
+                ],
                 outputs: vec![OutputDef {
                     target: 1,
-                    body: Expr::Read {
-                        buf: 0,
-                        index: Box::new(Expr::Coord { axis: 0 }),
-                    },
+                    body: ValueId { node: 1, output: 0 },
                 }],
             },
             numerics: Numerics {

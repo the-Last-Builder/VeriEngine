@@ -36,6 +36,8 @@ The current expression evaluator returns native Verus `real` witnesses. [Native-
 
 ## Satisfaction layers
 
+[`index_outputs`](../../verimath/check/src/graph.rs) checks the node order, projections, effects and output coverage once. The result maps each writable buffer to its definition in the submitted output table, including protected `InOut` buffers. A structural error rules out `well_formed`; success still leaves scoped typing, input and numerical declarations and semantic obligations to prove.
+
 - `well_formed`: structural validity, typed bounds/shapes/constraints, declaration-table `u32` capacity, nonempty output definitions, unique definitions covering exactly all `Out`/`InOut` buffers, readable-reference restrictions, valid numeric policies and effect declarations. Protected `In`/`Out` declarations are rejected; protected `InOut` is allowed on positive-rank shapes.
 - `input_domain_nonempty`: `well_formed` plus existence of a legal `InputState` satisfying all dimension, scalar, tensor, range, uniqueness and explicit constraint assumptions with positive buffer shapes.
 - `formula_defined`: `well_formed`, defined constraints, and a defined typed reference value at every output coordinate for every legal input.

@@ -57,6 +57,10 @@ Reuse `bound.find_access(query, hints)` without lowering or encoding again. Neit
 
 ## Single-thread satisfaction subset
 
+For straight-line programs, [`scalar::lower`](../check/src/scalar.rs) checks the launch, register use, supported instructions and target restrictions. On success, the returned module refines the submitted program and its lines are exactly those used by the execution model. This does not prove that an access is safe, a formula is defined or the program implements it.
+
+[`lemma_f32_buffers_binding`](../model/src/satisfaction/binding.rs) constructs a binding for each valid input and valid scalar launch when every buffer has rank one and length `1..=2^32`. Lengths may differ. Existence of a layout does not limit the execution proof to that layout.
+
 [model/src/satisfaction.rs](../model/src/satisfaction.rs) defines `kernel_satisfies_spec(s, p, l)` independently of the CLI and of `encode_ptx`. It requires:
 
 - `spec_valid(s)`: `well_formed`, a nonempty legal input domain, and defined output formulas on every legal input.
