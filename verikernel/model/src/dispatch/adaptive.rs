@@ -364,6 +364,11 @@ proof fn example_independent_requests(base: ThreadContext) {
 /// at the same address even though both isolated reads succeed.
 proof fn example_open_fault(ctx: ThreadContext, requests: spec_fn(nat, nat) -> int) {
     hide(spec_step);
+    // Only F32 loads are fetched. Keep unrelated result sets out of the
+    // symbolic memory views and event comparisons.
+    hide(scalar::spec_scalar_word);
+    hide(bf16::spec_load);
+    hide(bf16::spec_store);
     reveal_with_fuel(spec_projection, 3);
     reveal_with_fuel(spec_first_uninit_byte, 5);
     let load = FlatPtxLine::Inst {

@@ -6,8 +6,8 @@
 //! Read a scalar relation as a question about a proposed output word, not as a
 //! recipe for computing it. Fix the launch target and source words first. Show
 //! some result is allowed, then account for every allowed result. In PTX execution
-//! `spec_resolve_scalar` can honor any allowed request. Only explicit F32 RN
-//! add/sub/mul/FMA and F32 max feed that path, not the conversions or SFUs below.
+//! `spec_resolve_scalar` can honor any allowed request for explicit F32 RN
+//! add/sub/mul/FMA, F32 max, FTZ ex2 and reciprocal, and BF16 store narrowing.
 //!
 //! The examples at the end check particular bit patterns. For general F32 proofs
 //! see `verimath_model::rounding` for `rn_cell` and finite code geometry,
@@ -537,7 +537,7 @@ proof fn signed_zero_and_conversion()
 // For 1/3 the Sm120 envelope admits the two indicated neighbors, not every
 // nearby code. For the reciprocal of max finite, zero passes but a subnormal
 // approximation fails the output-class test regardless of numerical closeness.
-proof fn sfu_enclosures()
+pub(crate) proof fn sfu_enclosures()
     ensures
         rcp_approx_ftz_f32(TargetArch::Sm120, 0x40400000).allows(0x3eaaaaaa),
         rcp_approx_ftz_f32(TargetArch::Sm120, 0x40400000).allows(0x3eaaaaab),

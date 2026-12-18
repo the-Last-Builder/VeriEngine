@@ -22,7 +22,8 @@
 //! operand faults.
 //!
 //! F32 arithmetic: explicit `.rn` add, subtract, multiply and fused multiply-add,
-//! plus `max.f32`, use the target's scalar relations. Each successful arithmetic
+//! plus `max.f32`, `ex2.approx.ftz.f32` and `rcp.approx.ftz.f32`, use the
+//! target's scalar relations. Non-FTZ `ex2` is unsupported. Each successful arithmetic
 //! step consumes one dynamic choice, even on a loop revisit. A
 //! definite exceptional result and an unsupported numerical case are distinct faults.
 //!
@@ -2922,8 +2923,7 @@ pub proof fn lemma_unsupported_inst_faults(inst: KernelInst, ctx: ThreadContext,
     match inst {
         KernelInst::LoadParamTensorMap { .. }
         | KernelInst::SmemBase { .. }
-        | KernelInst::Ex2ApproxF32 { .. }
-        | KernelInst::RcpApproxFtzF32 { .. }
+        | KernelInst::Ex2ApproxF32 { ftz: false, .. }
         | KernelInst::CvtRnBf16x2F32 { .. }
         | KernelInst::ShflSyncBflyF32 { .. }
         | KernelInst::LdMatrixX4B16 { .. }
@@ -4277,9 +4277,17 @@ proof fn example_binding_and_unsupported_faults() {
     assert(spec_fault_is(unbound, ctx, s0, StepFault::UnboundParam { param_id: 9 }));
 
     let unsupported: Seq<FlatPtxLine> = seq![
-        ex_inst(KernelInst::RcpApproxFtzF32 { dst_f: ex_f(0), src_f: ex_f(0) }),
+        ex_inst(KernelInst::Ex2ApproxF32 { dst_f: ex_f(0), src_f: ex_f(0), ftz: false }),
     ];
     assert(spec_fault_is(unsupported, ctx, s0, StepFault::UnsupportedInstruction));
+    let rcp = KernelInst::RcpApproxFtzF32 { dst_f: ex_f(0), src_f: ex_f(0) };
+    reveal(scalar::spec_scalar_result);
+    assert(spec_fault_is(
+        seq![ex_inst(rcp)],
+        ctx,
+        s0,
+        StepFault::UninitializedRegister { bank: RegisterBank::F32, id: 0 },
+    ));
 
     let bad_branch: Seq<FlatPtxLine> = seq![FlatPtxLine::Branch { target_label: 99 }];
     assert(spec_fault_is(bad_branch, ctx, s0, StepFault::MissingLabel { target_label: 99 }));
