@@ -13,6 +13,7 @@ use vstd::prelude::*;
 
 mod controls;
 mod radius;
+pub mod warpgroup;
 
 verus! {
 
