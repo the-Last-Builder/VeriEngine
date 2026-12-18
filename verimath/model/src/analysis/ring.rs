@@ -5,6 +5,8 @@ use super::multiplication::*;
 use super::positive::*;
 use super::*;
 
+pub mod quotient;
+
 verus! {
 
 impl Cut {
