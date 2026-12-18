@@ -673,6 +673,14 @@ fn expansion_cannot_export_an_open_body_or_update_via_a_gather() {
         assert_eq!(m.output(v, escaped), Err(Error::InvalidBinding));
         let literal = escaped.dyadic_like(CoreDy { m: 1, e: 0 });
         assert_eq!(m.output(v, literal), Err(Error::InvalidBinding));
+        assert_eq!(
+            m.output(v, x.at(escaped.indices())),
+            Err(Error::InvalidBinding)
+        );
+        assert_eq!(
+            m.update(x.at(x.indices()), result),
+            Err(Error::InvalidUpdate)
+        );
         assert_eq!(m.update(x.at(x.floor()), result), Err(Error::InvalidUpdate));
         m.output(v, result)
     })
@@ -709,4 +717,33 @@ fn sums_inside_a_fold_lift_the_capture_but_share_the_closed_producer() {
         y = applied(nodes, body, 1, 0);
     }
     assert_eq!(y, init);
+}
+
+#[function(outputs(y))]
+fn pairwise(x: Value<Real, 1>, bias: Value<Real, 1>) -> Value<Real, 1> {
+    let i = bias.indices();
+    x.at(i + i) + bias
+}
+
+#[test]
+fn a_gather_uses_the_index_shape_not_the_source_extent() {
+    let v = Tensor::f32([4]);
+    let op = pairwise::freeze(
+        pairwise::Tensors {
+            x: Tensor::f32([8]),
+            bias: v,
+            y: v,
+        },
+        Contract::exact_bits(),
+    )
+    .unwrap();
+    let math = &op.data().math;
+    let (a, _) = binary(&math.nodes, math.outputs[0].body, BinaryOp::Add);
+    let Expr::At { extent, index, .. } = math.nodes[a.node as usize] else {
+        panic!("expected finite gather")
+    };
+    assert_eq!(extent, 8);
+    let (i, j) = binary(&math.nodes, index, BinaryOp::Add);
+    assert_eq!(i, j);
+    assert_eq!(math.nodes[i.node as usize], Expr::Coord { axis: 0 });
 }
