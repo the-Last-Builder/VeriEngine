@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
+mod causal;
 mod transfer;
 mod warpgroup;
 use verikernel::{Launch, SpecialReg, Submission, build};
@@ -2088,6 +2089,7 @@ fn exchange_decisions() {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--assemble") {
         transfer::assemble_controls();
+        causal::assemble_controls();
     }
     decisions();
     warpgroup::decisions();
