@@ -176,13 +176,16 @@ impl<'k> Kernel<'k> {
         self.f.allocate()
     }
 
+    fn word_reg(&self, src: Def<'k, Reg32>) -> Result<Reg32> {
+        Ok(Reg32 {
+            id: self.r.current(src)?,
+        })
+    }
     fn word(&self, src: Source<'k, Reg32>) -> Result<U32Operand> {
         Ok(match src {
             Source::Bits(val) => U32Operand::Imm { val },
             Source::Def(val) => U32Operand::Reg {
-                reg: Reg32 {
-                    id: self.r.current(val)?,
-                },
+                reg: self.word_reg(val)?,
             },
         })
     }
@@ -243,15 +246,88 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    pub fn add_u32(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        a: Def<'k, Reg32>,
+        b: impl Into<Source<'k, Reg32>>,
+    ) -> Result<Def<'k, Reg32>> {
+        let lhs_r = self.word_reg(a)?;
+        let rhs_u32 = self.word(b.into())?;
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::AddU32 {
+                dst_r: Reg32 { id: dst.id },
+                lhs_r,
+                rhs_u32,
+            },
+        )
+    }
+    pub fn sub_u32(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        a: Def<'k, Reg32>,
+        b: impl Into<Source<'k, Reg32>>,
+    ) -> Result<Def<'k, Reg32>> {
+        let lhs_r = self.word_reg(a)?;
+        let rhs_u32 = self.word(b.into())?;
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::SubU32 {
+                dst_r: Reg32 { id: dst.id },
+                lhs_r,
+                rhs_u32,
+            },
+        )
+    }
+    pub fn mul_lo_u32(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        a: Def<'k, Reg32>,
+        b: impl Into<Source<'k, Reg32>>,
+    ) -> Result<Def<'k, Reg32>> {
+        let lhs_r = self.word_reg(a)?;
+        let rhs_u32 = self.word(b.into())?;
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::MulLoU32 {
+                dst_r: Reg32 { id: dst.id },
+                lhs_r,
+                rhs_u32,
+            },
+        )
+    }
+    pub fn mad_lo_u32(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        a: Def<'k, Reg32>,
+        b: impl Into<Source<'k, Reg32>>,
+        c: Def<'k, Reg32>,
+    ) -> Result<Def<'k, Reg32>> {
+        let a_r = self.word_reg(a)?;
+        let b_u32 = self.word(b.into())?;
+        let c_r = self.word_reg(c)?;
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::MadLoU32 {
+                dst_r: Reg32 { id: dst.id },
+                a_r,
+                b_u32,
+                c_r,
+            },
+        )
+    }
     pub fn mul_wide_u32(
         &mut self,
         dst: Reg<'k, Reg64>,
         a: Def<'k, Reg32>,
         b: impl Into<Source<'k, Reg32>>,
     ) -> Result<Def<'k, Reg64>> {
-        let lhs_r = Reg32 {
-            id: self.r.current(a)?,
-        };
+        let lhs_r = self.word_reg(a)?;
         let rhs_u32 = self.word(b.into())?;
         self.rd.define(
             &mut self.body,
