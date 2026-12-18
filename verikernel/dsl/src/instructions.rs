@@ -11,6 +11,9 @@ use verikernel_model::ir::{
 use verikernel_model::launch::{CoreLaunch, CoreSharedDecl, SharedElemKind};
 use verimath::{Location, Port, Real, Reference};
 
+mod transfer;
+pub use transfer::{Mbarrier, TensorDescriptor, TensorMap};
+
 type Owner<'k> = PhantomData<fn(&'k ()) -> &'k ()>;
 
 /// A static, 16-byte-aligned `.shared .b8` array in one kernel opening.
@@ -643,10 +646,10 @@ impl<'k> Kernel<'k> {
         })
     }
 
-    pub fn ld_param_u64<A>(
+    pub fn ld_param_u64<A, const R: usize>(
         &mut self,
         dst: Reg<'k, Reg64>,
-        port: Port<'k, A, Real, 1>,
+        port: Port<'k, A, Real, R>,
     ) -> Result<Def<'k, Reg64>> {
         if port.storage() != Storage::F32 {
             return Err(Error::NotF32(port.storage()));
