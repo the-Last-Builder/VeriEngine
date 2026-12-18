@@ -6,6 +6,7 @@ use crate::global_effects::*;
 use crate::ideal::grid::*;
 use crate::interference::*;
 
+pub mod cta;
 pub mod joint;
 pub mod observation;
 pub mod prefix;

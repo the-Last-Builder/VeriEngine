@@ -71,9 +71,25 @@ pub open spec fn completed(
     words: Map<int, real>,
 ) -> bool {
     let init = spec_initial_state_for_program(p, mem);
+    &&& family(kernel_lines(p), contexts, init, ns, ends)
+    &&& observed(s, p, inp, contexts, mem, after, ends, words)
+}
+
+/// Every grouped execution, regardless of its local synchronization rules,
+/// owes the same conflict check, ideal stores and completed byte observation.
+pub open spec fn observed(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    after: Map<int, int>,
+    ends: Seq<WarpState>,
+    words: Map<int, real>,
+) -> bool {
+    let init = spec_initial_state_for_program(p, mem);
     let events = traces(ends);
     let ctx = contexts[0];
-    &&& family(kernel_lines(p), contexts, init, ns, ends)
     &&& conflict_free(events)
     &&& f32_accesses_allowed(s, inp, ctx, grid_events(events))
     &&& f32_store_coverage(s, inp, ctx, grid_events(events))
