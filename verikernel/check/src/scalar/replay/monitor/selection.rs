@@ -44,6 +44,42 @@ pub(in crate::scalar::replay) closed spec fn observed(
 }
 
 impl Monitor {
+    pub(super) fn select(&mut self, k: &Prepared, ws: &[Warp], g: usize, n: usize) -> (out: Result<
+        Option<Attempt>,
+        Stop,
+    >)
+        requires
+            old(self).sized(ws.len() as int),
+            0 < n && g + n <= ws.len(),
+            ws@[g as int].lanes.len() == 32,
+            ws@[g as int].pc < k.module.lines.len(),
+            k.jumps.bound(k.module.lines@),
+        ensures
+            out is Ok ==> {
+                let pc = ws@[g as int].pc;
+                &&& observed(
+                    old(self),
+                    final(self),
+                    clocks(ws@),
+                    g,
+                    n,
+                    pc,
+                    k.module.lines@[pc as int],
+                    out->Ok_0,
+                )
+                &&& old(self).decisions.captured(k, ws@, g, n, &final(self).decisions)
+                &&& final(self).sized(ws.len() as int)
+            },
+    {
+        let pc = ws[g].pc;
+        let event = match self.observe(ws, g, n, pc, &k.module.lines[pc]) {
+            Ok(a) => a,
+            Err(reason) => return Err(Stop::Ordering { pc, reason }),
+        };
+        self.decisions.observe(k, ws, g, n)?;
+        Ok(event)
+    }
+
     pub(in crate::scalar::replay) fn observe(
         &mut self,
         ws: &[Warp],
@@ -53,6 +89,7 @@ impl Monitor {
         line: &FlatPtxLine,
     ) -> (out: Result<Option<Attempt>, Error>)
         ensures
+            out is Ok ==> old(self).same_decisions(final(self)),
             out is Ok ==> observed(old(self), final(self), clocks(ws@), g, n, pc, *line, out->Ok_0),
     {
         match line {
@@ -96,6 +133,7 @@ impl Monitor {
         second: &[Key],
     ) -> (out: Result<(), Error>)
         ensures
+            out is Ok ==> old(self).same_decisions(final(self)),
             out is Ok ==> applied(old(self), final(self), *a, first@ + second@),
     {
         match a {

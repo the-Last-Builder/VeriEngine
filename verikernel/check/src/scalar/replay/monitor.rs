@@ -23,6 +23,7 @@ use verikernel_model::{
     warp::retirement::{proxy::*, *},
 };
 
+mod convergence;
 pub(super) mod selection;
 pub(super) mod service;
 
@@ -31,6 +32,7 @@ verus! {
 pub(super) struct Monitor {
     streams: Streams,
     table: Table,
+    decisions: convergence::Decisions,
 }
 
 pub(super) open spec fn aligned_positions(ss: &Streams, b: Cta, r: run::Trace) -> bool {
@@ -43,7 +45,25 @@ pub(super) open spec fn aligned_positions(ss: &Streams, b: Cta, r: run::Trace) -
 }
 
 impl Monitor {
+    pub(super) closed spec fn same_decisions(&self, other: &Self) -> bool {
+        self.decisions == other.decisions
+    }
+
+    pub(super) closed spec fn sized(&self, n: int) -> bool {
+        self.decisions.valid(n)
+    }
+
     pub(super) closed spec fn bound(
+        &self,
+        l: &CoreLaunch,
+        p: Placement,
+        b: Cta,
+        r: run::Trace,
+    ) -> bool {
+        self.memory(l, p, b, r) && self.decisions.tracks(b, r)
+    }
+
+    pub(super) closed spec fn memory(
         &self,
         l: &CoreLaunch,
         p: Placement,
@@ -73,6 +93,7 @@ impl Monitor {
 
     pub(super) fn new(n: usize) -> (out: Option<Self>)
         ensures
+            out is Some ==> out->Some_0.sized(n as int),
             out is Some ==> forall|l: &CoreLaunch, p: Placement, b: Cta|
                 b.warps == n ==> #[trigger] out->Some_0.bound(
                     l,
@@ -83,7 +104,8 @@ impl Monitor {
     {
         let ss = Streams::new(n)?;
         let table = Table::empty();
-        let m = Monitor { streams: ss, table };
+        let decisions = convergence::Decisions::new(n);
+        let m = Monitor { streams: ss, table, decisions };
         proof {
             assert forall|l: &CoreLaunch, p: Placement, b: Cta|
                 b.warps == n implies #[trigger] m.bound(
@@ -115,6 +137,7 @@ impl Monitor {
     /// Close the generation even when no row was touched in this sweep.
     pub(super) fn release(&mut self, epoch: usize, pc: usize) -> (out: Result<(), Error>)
         ensures
+            out is Ok ==> forall|n: int| #[trigger] old(self).sized(n) ==> final(self).sized(n),
             out is Ok ==> forall|l: &CoreLaunch, p: Placement, b: Cta, r: run::Trace| #[trigger]
                 old(self).bound(l, p, b, r) ==> final(self).bound(l, p, b, r),
     {
@@ -158,10 +181,24 @@ impl Monitor {
         Ok(())
     }
 
+    pub(super) closed spec fn consensus(&self) -> bool {
+        forall|b: Cta, r: run::Trace| #[trigger]
+            self.decisions.tracks(b, r) ==> participation::aligned_guards(b, r)
+    }
+
+    pub(super) fn consistent(&self, Ghost(n): Ghost<int>) -> (ok: bool)
+        requires
+            self.sized(n),
+        ensures
+            ok ==> self.consensus(),
+    {
+        self.decisions.consistent(Ghost(n))
+    }
+
     pub(super) fn drained(&self) -> (ok: bool)
         ensures
             ok ==> forall|l: &CoreLaunch, p: Placement, b: Cta, r: run::Trace| #[trigger]
-                self.bound(l, p, b, r) ==> timeline::ordered(b, r),
+                self.bound(l, p, b, r) ==> timeline::memory_ordered(b, r),
     {
         hide(stamped);
         hide(dispatch::coherent);
@@ -170,7 +207,7 @@ impl Monitor {
         }
         proof {
             assert forall|l: &CoreLaunch, p: Placement, b: Cta, r: run::Trace| #[trigger]
-                self.bound(l, p, b, r) implies timeline::ordered(b, r) by {
+                self.bound(l, p, b, r) implies timeline::memory_ordered(b, r) by {
                 let hs = histories(b, r);
                 lemma_self(b, r);
                 assert(self.streams.represents(hs));
@@ -238,16 +275,18 @@ pub(super) proof fn lemma_finish(k: &Prepared, c: int, done: Seq<int>, m: Option
         m is Some <==> needs_packet(k.module.lines@),
         m is Some ==> forall|x: Invocation|
             x.valid(k) ==> #[trigger] m->Some_0.follows(k, c, done, x),
+        m is Some ==> m->Some_0.consensus(),
         m is Some ==> forall|l: &CoreLaunch, p: Placement, b: Cta, r: run::Trace| #[trigger]
-            m->Some_0.bound(l, p, b, r) ==> timeline::ordered(b, r),
+            m->Some_0.bound(l, p, b, r) ==> timeline::memory_ordered(b, r),
     ensures
         forall|x: Invocation| x.valid(k) ==> #[trigger] safe(k, c, done, x),
 {
     hide(Invocation::valid);
-    hide(Monitor::bound);
+    hide(Monitor::memory);
     hide(kernel_lines);
     hide(needs_packet);
-    hide(timeline::ordered);
+    hide(timeline::memory_ordered);
+    hide(participation::aligned_guards);
     hide(realization::trace);
     assert forall|x: Invocation| x.valid(k) implies #[trigger] safe(k, c, done, x) by {
         let b = x.block(k, c);

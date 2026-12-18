@@ -152,6 +152,7 @@ pub(in crate::scalar) fn replay(
             guide.sound(&k.contract),
             cur.g < ws.len(),
             monitor is Some <==> needs_packet(k.module.lines@),
+            monitor is Some ==> monitor->Some_0.sized(ws.len() as int),
             monitor is Some ==> forall|x: witness::Invocation|
                 x.valid(k) ==> #[trigger] monitor->Some_0.follows(k, c as int, done, x),
             epoch + *remaining <= usize::MAX,
@@ -212,6 +213,9 @@ pub(in crate::scalar) fn replay(
         if cur.g == ws.len() {
             let Some(pc) = cur.barrier else {
                 if let Some(ref m) = monitor {
+                    if !m.consistent(Ghost(ws.len() as int)) {
+                        return Err((active, Stop::Control { pc: ws[active].pc }));
+                    }
                     if !m.drained() {
                         return Err(
                             (

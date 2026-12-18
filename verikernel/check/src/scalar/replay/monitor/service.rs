@@ -163,6 +163,7 @@ proof fn lemma_follow(
         src.supplied(k, c, done, g as int, n as int, pc, x),
         observed(before, mid, clocks(ws), g, n, pc, k.module.lines@[pc as int], a),
         applied(mid, after, a, src.keys()),
+        before.decisions.captured(k, ws, g, n, &after.decisions),
     ensures
         after.follows(k, c, done.push(g as int), x),
 {
@@ -192,6 +193,7 @@ proof fn lemma_follow(
     let step = witness::Selection { b, pre: r, y, rounds: clocks(ws), g, n, pc };
     assert(step.issued_at(l, x.place, x.requests));
     advance::lemma_step(l, x.place, x.requests, step, before, mid, after, a, src.keys());
+    convergence::lemma_selection(k, x, c, ws, step, &before.decisions, &after.decisions);
 }
 
 impl Monitor {
@@ -209,6 +211,7 @@ impl Monitor {
     ) -> (out: Result<issue::Cursor, Stop>)
         requires
             old(guide).sound(&k.contract),
+            old(self).sized(old(ws)@.len() as int),
             witness::running(
                 k,
                 c,
@@ -227,6 +230,7 @@ impl Monitor {
                 let next = out->Ok_0;
                 let prefix = done.push(pick.active as int);
                 &&& final(ws)@.len() == old(ws)@.len()
+                &&& final(self).sized(final(ws)@.len() as int)
                 &&& witness::running(
                     k,
                     c,
@@ -249,10 +253,12 @@ impl Monitor {
         let g = pick.active;
         let n = pick.width;
         let pc = ws[g].pc;
-        let event = match self.observe(ws.as_slice(), g, n, pc, &k.module.lines[pc]) {
-            Ok(a) => a,
-            Err(reason) => return Err(Stop::Ordering { pc, reason }),
-        };
+        assert(witness::positioned(&k.launch, c, g as int, &ws@[g as int]) && k.jumps.bound(
+            k.module.lines@,
+        )) by {
+            reveal(witness::running);
+        }
+        let event = self.select(k, ws.as_slice(), g, n)?;
         let ghost mid = *self;
         let (next, src) = if pick.packet {
             let r = joint::serve(k, ws, shared, epoch, cur, g, n, Ghost(c), Ghost(done))?;

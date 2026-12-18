@@ -9,6 +9,7 @@ use crate::warp::{
 };
 
 pub mod extension;
+pub mod participation;
 
 verus! {
 
@@ -102,6 +103,10 @@ pub open spec fn complete(hs: Seq<History>) -> bool {
 }
 
 pub open spec fn ordered(b: Cta, r: run::Trace) -> bool {
+    memory_ordered(b, r) && participation::aligned_guards(b, r)
+}
+
+pub open spec fn memory_ordered(b: Cta, r: run::Trace) -> bool {
     stamped(b, r) && complete(histories(b, r))
 }
 

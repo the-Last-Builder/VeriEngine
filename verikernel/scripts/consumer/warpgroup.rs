@@ -54,6 +54,8 @@ pub(super) enum Case {
     MissingProxy,
     SwapOutputs,
     EarlyUse,
+    SameTrip,
+    OppositeTrips,
 }
 
 // Unswizzled K-major cores. Advancing K by eight skips 128 bytes; advancing
@@ -140,7 +142,23 @@ pub(super) fn submission(
         let offset = k.mul_wide_u32(bytes, first, 4)?;
         let out = k.add_u64(y.reg(), y, offset)?;
         let dst = WgmmaAcc::New([k.f32()?, k.f32()?, k.f32()?, k.f32()?]);
-        k.wgmma_fence()?;
+        if matches!(case, Case::SameTrip | Case::OppositeTrips) {
+            // Every warp reaches this same fence exactly once. In the bad
+            // case the low half reaches it on trip 0 and the high half on 1.
+            let (iv, limit, trip) = (k.r()?, k.r()?, k.r()?);
+            let iv = k.mov_u32(iv, 0)?;
+            let limit = k.mov_u32(limit, 2)?;
+            let shift = if case == Case::OppositeTrips { 6 } else { 7 };
+            let trip = k.shr_u32(trip, tid, shift)?;
+            k.while_lt_u32(iv, limit, 1, ([], []), |k, i, state| {
+                let p = k.pred()?;
+                let guard = k.setp_u32(p, CmpOp::Eq, i, trip)?;
+                k.if_else(guard, |k| k.wgmma_fence(), |_| Ok(()))?;
+                Ok(state)
+            })?;
+        } else {
+            k.wgmma_fence()?;
+        }
         let mut d = match desc_a {
             Some(a) => k.wgmma_mma_async_ss_bf16(dst, a, desc_b, false, false)?,
             None => {
@@ -324,6 +342,8 @@ pub(super) fn decisions() {
             Case::MissingProxy,
             Case::SwapOutputs,
             Case::EarlyUse,
+            Case::SameTrip,
+            Case::OppositeTrips,
         ] {
             let twin = submission(&spec, mode, case);
             let (contract, program, launch) = twin.frames();
@@ -336,6 +356,26 @@ pub(super) fn decisions() {
                     expect_order(&twin, Error::Register(RegisterError::MissingWait))
                 }
                 Case::SwapOutputs => expect_wrong_value(&twin, 64),
+                Case::SameTrip => checked(&twin),
+                Case::OppositeTrips => {
+                    let failure = pending_projection(&twin);
+                    let Pending::Warp {
+                        stop: Stop::Control { pc },
+                        ..
+                    } = failure
+                    else {
+                        panic!("expected divergent guard, got {failure:?}")
+                    };
+                    let m = lower_ptx(&read_launch(l).unwrap(), &read_program(program).unwrap())
+                        .unwrap();
+                    assert!(matches!(m.lines[pc], FlatPtxLine::BranchIf { .. }));
+                    assert!(matches!(
+                        m.lines[pc + 1],
+                        FlatPtxLine::Inst {
+                            inst: KernelInst::WgmmaFence
+                        }
+                    ));
+                }
                 Case::Ordered => unreachable!(),
             }
         }
