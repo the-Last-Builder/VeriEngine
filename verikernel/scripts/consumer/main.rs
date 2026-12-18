@@ -1200,6 +1200,25 @@ fn counted_product(
     .unwrap()
 }
 
+// Only the private assembly run creates this directory. Write the exact
+// checked bytes, never a second lowering of the input or a patched module.
+fn save_panel(kind: &str, storage: Storage, kernel: &verikernel_check::CheckedKernel<'_>) {
+    if std::env::args().nth(1).as_deref() != Some("--assemble") {
+        return;
+    }
+    let arch = match verikernel_format::read_launch(kernel.frames().2)
+        .unwrap()
+        .target_arch
+    {
+        TargetArch::Sm90 => "sm_90",
+        TargetArch::Sm90a => "sm_90a",
+        TargetArch::Sm120 => "sm_120",
+        TargetArch::Sm120a => "sm_120a",
+    };
+    let path = format!("panels/{kind}.{storage:?}.{arch}.ptx");
+    std::fs::write(path, kernel.emit()).unwrap();
+}
+
 fn counted_decisions(target: TargetArch, storage: Storage, unrolled: &Submission) {
     use verikernel_check::{
         Pending,
@@ -1216,6 +1235,7 @@ fn counted_decisions(target: TargetArch, storage: Storage, unrolled: &Submission
     let (with_hints, work) = accepted(&guided, true);
     assert_eq!(work.reused, 4);
     assert_eq!(checked.emit(), with_hints.emit());
+    save_panel("mma", storage, &checked);
     let ptx = std::str::from_utf8(checked.emit()).unwrap();
     assert_eq!(ptx.matches("mma.sync.").count(), 1);
     if storage == Storage::Bf16 {

@@ -25,12 +25,13 @@ Use the recipes, not repeated `cargo verus` commands in a reused build directory
 
 A separate Rust 2024 package can depend by path on `verimath/{model,check}` and `verikernel/{model,format,check}` in this checkout. Cargo fetches the pinned Verus support libraries from crates.io. Use `verikernel_model::{launch::CoreLaunch, KernelProgram}`, `verikernel_format::encode_ptx` and `verikernel_check::bind_ptx` on the CPU. No local Verus installation, Z3, CUDA or GPU is needed. Compiling and running these functions does not prove the program correct or authorize assembly.
 
-The [external consumer test](../scripts/portable-rust.sh) creates a private project and fresh build directory. It exercises positive and negative rounding cases through `verimath_check::numerics::rounding`, checks the exact canonical bytes of an F32 copy, accepts those bytes and rejects an extra trailing byte. It also exercises the public scalar decision, compares work on two live outputs and requires identical checked PTX with or without hints. The [mixed copy](../scripts/consumer/main.rs) uses `Tensor::bf16` and `Tensor::f32` on opposite ports of the same identity function. Use two bytes per BF16 index and four per F32 index. Widening meets zero absolute tolerance; narrowing a bounded input needs a rounding allowance. The audit runs it automatically. To run it alone with the repository's Rust toolchain:
+The [external consumer test](../scripts/portable-rust.sh) creates a private project and fresh build directory. It exercises positive and negative rounding cases through `verimath_check::numerics::rounding`, checks the exact canonical bytes of an F32 copy, accepts those bytes and rejects an extra trailing byte. It also exercises the public scalar decision, compares work on two live outputs and requires identical checked PTX with or without hints. The [mixed copy](../scripts/consumer/main.rs) uses `Tensor::bf16` and `Tensor::f32` on opposite ports of the same identity function. Use two bytes per BF16 index and four per F32 index. Widening meets zero absolute tolerance; narrowing a bounded input needs a rounding allowance. The audit uses `--assemble`: it also assembles the exact checked F32 and BF16 counted MMA programs on all four targets and the two six-panel WGMMA programs on `sm_90a`. A missing program, a mismatched target, local memory use or a register spill fails the check. This requires `ptxas`, not a GPU. The default consumer still needs only Rust:
 
 ```bash
 # Populate the Cargo cache once if needed.
 VERIENGINE_ONLINE=1 ./script/verify exec cargo fetch --locked
 VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.sh
+VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.sh --assemble
 # Optional CPU measurement, not an acceptance threshold:
 VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.sh --measure
 ```
