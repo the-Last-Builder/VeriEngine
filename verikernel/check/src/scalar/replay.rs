@@ -374,18 +374,13 @@ proof fn lemma_step(
             n,
             events,
         );
-        assert(post.r == pre.r && post.rd == pre.rd && post.p == pre.p) by {
-            reveal(spec_step_mem_event);
-            assert(inst is LdGlobalF32 || inst is StGlobalF32);
-            reveal(spec_step);
-        }
-        address::lemma_frame(s, &a.addr, ctx, pre, post);
     } else {
         if registers::transfer(&a.addr, a.bank@, b.bank@, inst) && a.addr == b.addr && a.writes@
             == b.writes@ && a.values@ == b.values@ {
             registers::lemma_next(s, &a.addr, a.bank@, b.bank@, inst, inp, ctx, pre, v, lines, n);
             address::lemma_frame(s, &a.addr, ctx, pre, post);
         } else {
+            element::ownership::lemma_f32_binding(s, inp, l.params@, ctx, mem);
             address::lemma_next(
                 s,
                 &a.addr,
