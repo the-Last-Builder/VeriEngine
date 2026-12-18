@@ -21,6 +21,7 @@
 )]
 
 pub mod access;
+pub mod advice;
 pub mod attention;
 pub mod concurrency;
 #[cfg(verus_only)]
