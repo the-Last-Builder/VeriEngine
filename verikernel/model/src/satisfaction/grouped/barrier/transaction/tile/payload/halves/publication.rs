@@ -23,6 +23,7 @@ use crate::satisfaction::grouped::{
                 },
             },
             publication as init_log,
+            tile::binding::arguments,
         },
     },
     publication::{self as shared_log, Issue},
@@ -108,7 +109,9 @@ impl Cut {
         ) && post == t[self.lane]
     }
 
-    pub open spec fn ready(self, g: Projection, a: Fetch, q: Request) -> bool {
+    /// The reached control and storage interval, independent of how the
+    /// initial global bytes were realized.
+    pub open spec fn interval(self, g: Projection, a: Fetch, q: Request) -> bool {
         let h = self.wait.history;
         &&& a.request(g) == Some(q) && q.dtype == Storage::Bf16
         &&& h.len() > 0 && h[0] == a.step() && generation::complete(g, h) && self.observed(g, a)
@@ -119,8 +122,11 @@ impl Cut {
         &&& release::preserved(q, self.prior, self.before)
         &&& self.before[0].global == a.publication.cta.init.mem
         &&& self.before[self.prior.len() as int] == self.images[0]
-        &&& initialized(q, &g.inp, a.publication.cta.init.mem)
         &&& vacant(a, q, self.live)
+    }
+
+    pub open spec fn ready(self, g: Projection, a: Fetch, q: Request) -> bool {
+        self.interval(g, a, q) && initialized(q, &g.inp, a.publication.cta.init.mem)
     }
 
     /// The access belongs to the old issue round, not the polling thread or
@@ -154,6 +160,48 @@ impl Cut {
         &&& forall|i: int|
             0 <= i < q.count() ==> #[trigger] cell(q, &g.inp, self.images[0], now, post, e, i)
     }
+}
+
+/// For a typed vector launch the original source image is a consequence of
+/// the pointer binding. No separate assertion about the tile payload is needed.
+pub proof fn lemma_bound(g: Projection, a: Fetch, q: Request, c: Cut)
+    requires
+        c.interval(g, a, q),
+        arguments::bound(&g.op, &g.inp, &g.launch, g.binding, a.ctx(), a.publication.cta.init.mem),
+    ensures
+        c.ready(g, a, q),
+        c.publish(g, a, q) is Some && c.delivered(g, a, q),
+        q.allocation.base == a.ctx().params_u64[q.desc.map.buf_id],
+{
+    hide(Fetch::request);
+    hide(Fetch::ctx);
+    hide(Fetch::thread);
+    hide(Cut::observed);
+    hide(Cut::publish);
+    hide(Cut::delivered);
+    hide(operation::interval);
+    hide(release::preserved);
+    hide(generation::complete);
+    hide(vacant);
+    hide(arguments::bound);
+    hide(initialized);
+    hide(input_valid);
+    hide(readable_buffer);
+    hide(request);
+    operation::lemma_issue(g, a, q);
+    arguments::input::lemma_source(
+        &g.op,
+        &g.inp,
+        &g.launch,
+        g.binding,
+        g.placement,
+        a.ctx(),
+        a.publication.cta.init.mem,
+        g.lines,
+        a.thread(),
+        q,
+    );
+    lemma_publish(g, a, q, c);
 }
 
 proof fn lemma_insert(a: Fetch, q: Request, z: Live, e: Access)
