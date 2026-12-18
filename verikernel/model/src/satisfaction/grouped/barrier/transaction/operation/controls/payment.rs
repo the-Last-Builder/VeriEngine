@@ -125,6 +125,7 @@ pub(super) proof fn split(g: Projection, a: Fetch, q: Request) -> (h: Seq<Step>)
         pred: pred(),
     };
     assert(visit.waiting(g));
+    progress::observation::controls::lemma_last_byte(g, visit, 7);
     let paid = progress::lemma_ready(g, visit);
     assert(paid.len() == 4) by {
         if paid.len() == 3 {
