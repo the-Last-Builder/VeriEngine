@@ -13,7 +13,7 @@ The remaining sections describe the **present checkout**. Read the [current arch
 
 ## Check typed scalar kernels
 
-Use the [public Rust path](../../../docs/development.md#scalar-verification) for straight-line rank-one F32 transport and scalar FMA. Approve the `verimath` definition independently, build with `verikernel::build`, and call `verikernel_check::verify` on all three frames. Pass `Some(&candidate.hints())` or `None` to compare proof work. A `represents` suggestion names a real definition, not the last value of a physical register. Keep statements and budgets identical in the comparison. Report rejected or inconclusive inputs separately from proved violations. Only `Pass` yields checked PTX for the exact frames. No result approves assembly or deployment.
+Use the [public Rust path](../../../docs/development.md#scalar-verification) for bounded one-dimensional grids of straight-line rank-one F32 transport and scalar FMA. For multi-thread success use distinct input and output buffers. Derive indices from the actual CTA and thread definitions; changing a hint cannot repair a wrong stride. Typed branches construct frames, but are not yet checked. Approve the `verimath` definition independently, build with `verikernel::build`, and call `verikernel_check::verify` on all three frames. Pass `Some(&candidate.hints())` or `None` to compare proof work. A `represents` suggestion names a real definition, not the last value of a physical register. Keep statements and budgets identical in the comparison. Report rejected or inconclusive inputs separately from proved violations. Only `Pass` yields checked PTX for the exact frames. No result approves assembly or deployment.
 
 ## Inspect inputs
 

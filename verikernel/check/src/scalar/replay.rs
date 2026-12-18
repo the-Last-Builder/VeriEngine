@@ -37,24 +37,19 @@ pub(super) fn unit_coords() -> (c: ThreadCoords)
     }
 }
 
-/// Reject symbolic and out-of-range dimensions before multiplying or narrowing.
 /// Lane numbers restart at each CTA, including after a partial warp.
 pub(super) fn coordinates(l: &CoreLaunch, t: u64) -> (out: Option<ThreadCoords>)
+    requires
+        grid_geometry(l),
     ensures
-        out is Some <==> grid_geometry(l) && t < grid_threads(l),
+        out is Some <==> t < grid_threads(l),
         out is Some ==> out == Some(thread_coords(l, t as nat)),
 {
     let DimExpr::Const { val: count } = l.grid[0] else {
         return None;
     };
     let b = l.block[0] as u64;
-    if count == 0 || count > 2_147_483_647 || b == 0 || b > 1024 || l.block[1] != 1 || l.block[2]
-        != 1 || !matches!(l.grid[1], DimExpr::Const { val: 1 })
-        || !matches!(l.grid[2], DimExpr::Const { val: 1 }) {
-        return None;
-    }
     proof {
-        assert(grid_geometry(l));
         lemma_grid_threads(l);
     }
     if t >= count * b {
@@ -602,16 +597,16 @@ mod tests {
             (4_294_967_297, 1),
             (u64::MAX, u32::MAX),
         ] {
-            assert_eq!(coordinates(&grid(count, block), 0), None);
+            assert!(super::super::threads(&grid(count, block)).is_err());
         }
         let mut l = grid(1, 1);
         l.grid[0] = DimExpr::Dim { dim_id: 0 };
-        assert_eq!(coordinates(&l, 0), None);
+        assert!(super::super::threads(&l).is_err());
         let mut l = grid(1, 1);
         l.grid[2] = DimExpr::Const { val: 2 };
-        assert_eq!(coordinates(&l, 0), None);
+        assert!(super::super::threads(&l).is_err());
         let mut l = grid(1, 1);
         l.block[1] = 2;
-        assert_eq!(coordinates(&l, 0), None);
+        assert!(super::super::threads(&l).is_err());
     }
 }

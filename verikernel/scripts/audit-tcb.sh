@@ -135,7 +135,7 @@ support_features = {
                   "printing", "proc-macro", "visit", "visit-mut"},
 }
 tests = {cli: ("inspect", "math_frontend"), dsl: ("ptx",), sim: ("gemm", "attention"),
-         author: ("function",), typed: ("scalar",)}
+         author: ("function",), typed: ("grid", "guard", "scalar")}
 
 def require(condition, error):
     if not condition:

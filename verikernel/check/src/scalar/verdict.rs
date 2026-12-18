@@ -3,6 +3,7 @@
 use super::compare::Mismatch;
 use super::guidance::{Guide, Work};
 use super::truth::*;
+use super::{assembly, ledger, refutation};
 use super::{
     coverage, disagreement, outputs, prepare, replay, spacing, LowerError, PrepareError, Prepared,
 };
@@ -10,13 +11,18 @@ use crate::advice;
 use crate::operands::{OperandError, OperandIssue};
 use verikernel_format::hint::Hints;
 use verikernel_format::{emit::EmitError, launch::*, operator::*, program::*, WireError};
+use verikernel_model::effects::*;
+use verikernel_model::geometry::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::CoreLaunch;
-use verikernel_model::satisfaction::*;
+use verikernel_model::operational::*;
+use verikernel_model::satisfaction::{grid::*, *};
 use verikernel_model::theorems::*;
 use verimath_check::graph::{domain::*, *};
+use verimath_check::numerics::affine::Cell;
+use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
-use verimath_model::opspec::OpSpec;
+use verimath_model::opspec::{Access, OpSpec};
 use vstd::prelude::*;
 
 verus! {
@@ -89,6 +95,10 @@ impl<'a> CheckedKernel<'a> {
 pub enum Pending {
     Preparation(PrepareError),
     Execution(replay::Stop),
+    Thread { thread: u64, stop: replay::Stop },
+    ThreadLedger { thread: u64 },
+    GridInOut { buffer: usize },
+    Collision { thread: u64, cell: Cell },
     Coverage(coverage::Gap),
     Output(outputs::Issue),
 }
@@ -138,6 +148,9 @@ fn counterexample(guide: &mut Guide, k: &Prepared, r: &replay::Run, issue: outpu
     ensures
         w is Some ==> w->Some_0.refutes(&k.contract, &k.program, &k.launch),
 {
+    proof {
+        lemma_single_thread_launch(&k.contract, &k.program, &k.launch);
+    }
     let outputs::Issue::Mismatch { cell, mismatch } = issue else {
         return None;
     };
@@ -187,6 +200,176 @@ impl<'a> Verdict<'a> {
     }
 }
 
+// This rule derives read/write exclusion from access roles. A required
+// load journal for InOut must not be approximated by a store ledger.
+fn inout_buffer(s: &OpSpec) -> (found: Option<usize>)
+    ensures
+        found is None ==> forall|b: int|
+            0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
+{
+    let mut b = 0;
+    while b < s.effects.access.len()
+        invariant
+            b <= s.effects.access.len(),
+            forall|i: int| 0 <= i < b ==> #[trigger] access_at(s, i) != Some(Access::InOut),
+        decreases s.effects.access.len() - b,
+    {
+        if matches!(s.effects.access[b], Access::InOut) {
+            return Some(b);
+        }
+        b += 1;
+    }
+    None
+}
+
+proof fn lemma_zero_binding(s: &OpSpec, l: &CoreLaunch)
+    requires
+        spec_valid(s),
+        static_f32(s),
+        f32_abi_valid(s, l),
+    ensures
+        exists|base: ThreadContext, mem: Map<int, int>|
+            f32_binding(s, &static_f32_zero_input(s), l.params@, base, mem),
+{
+    hide(f32_binding);
+    lemma_static_f32_nonempty(s);
+    let inp = static_f32_zero_input(s);
+    lemma_realization(s, l, &inp);
+    let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
+        kernel_binding(s, l, &inp, base, mem);
+    assert(f32_binding(s, &inp, l.params@, base, mem));
+}
+
+proof fn lemma_collision(k: &Prepared, cell: Cell, thread: nat)
+    requires
+        spec_valid(&k.contract),
+        static_f32(&k.contract),
+        f32_abi_valid(&k.contract, &k.launch),
+        grid_geometry(&k.launch),
+        kernel_program_valid(&k.program, &k.launch),
+        grid_register_budget(&k.program, &k.launch),
+        ledger::collision(&k.contract, &k.program, &k.launch, cell, thread),
+    ensures
+        refutation::duplicate(&k.contract, &k.program, &k.launch, cell, thread),
+        !kernel_satisfies_spec(&k.contract, &k.program, &k.launch),
+{
+    hide(replay::Run::returned);
+    hide(refutation::duplicate);
+    hide(kernel_satisfies_spec);
+    let (s, p, l) = (&k.contract, &k.program, &k.launch);
+    lemma_zero_binding(s, l);
+    let later = choose|r: replay::Run| #[trigger]
+        r.returned(s, p, l, thread_coords(l, thread)) && r.writes@.contains(cell);
+    let (u, earlier) = choose|u: nat, r: replay::Run|
+        u < thread && #[trigger] r.returned(s, p, l, thread_coords(l, u)) && r.writes@.contains(
+            cell,
+        );
+    refutation::lemma_duplicate(s, p, l, cell, thread, u, &earlier, &later);
+}
+
+proof fn lemma_missing(k: &Prepared, data: &ledger::Ledger, cell: Cell)
+    requires
+        spec_valid(&k.contract),
+        static_f32(&k.contract),
+        f32_abi_valid(&k.contract, &k.launch),
+        grid_geometry(&k.launch),
+        kernel_program_valid(&k.program, &k.launch),
+        grid_register_budget(&k.program, &k.launch),
+        coverage::required(&k.contract, cell),
+        !data.writes@.contains(cell),
+        exists|runs: Seq<replay::Run>| #[trigger]
+            ledger::joined(&k.contract, &k.program, &k.launch, runs, data.writes@, data.values@),
+    ensures
+        refutation::omitted(&k.contract, &k.program, &k.launch, cell),
+        !kernel_satisfies_spec(&k.contract, &k.program, &k.launch),
+{
+    hide(replay::Run::returned);
+    hide(refutation::omitted);
+    hide(kernel_satisfies_spec);
+    let (s, p, l) = (&k.contract, &k.program, &k.launch);
+    lemma_zero_binding(s, l);
+    let runs = choose|runs: Seq<replay::Run>| #[trigger]
+        ledger::joined(s, p, l, runs, data.writes@, data.values@);
+    assert forall|t: int| 0 <= t < runs.len() implies {
+        &&& (#[trigger] runs[t]).returned(s, p, l, thread_coords(l, t as nat))
+        &&& !runs[t].writes@.contains(cell)
+    } by {
+        if runs[t].writes@.contains(cell) {
+            assert(data.writes@.contains(cell));
+        }
+    }
+    refutation::lemma_omitted(s, p, l, cell, runs);
+}
+
+fn accept<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared) -> (result: Verdict<'a>)
+    requires
+        k.bound(s@, p@, l@),
+        kernel_satisfies_spec(&k.contract, &k.program, &k.launch),
+    ensures
+        result.justified(s@, p@, l@),
+{
+    assert(certified(s@, p@, l@, k.ptx@));
+    Verdict::Pass(CheckedKernel { s, p, l, ptx: k.ptx })
+}
+
+fn decide_grid<'a>(
+    s: &'a [u8],
+    p: &'a [u8],
+    l: &'a [u8],
+    k: Prepared,
+    guide: &mut Guide,
+) -> (result: Verdict<'a>)
+    requires
+        k.bound(s@, p@, l@),
+        old(guide).sound(&k.contract),
+    ensures
+        result.justified(s@, p@, l@),
+{
+    let data = match ledger::collect(guide, &k, k.threads) {
+        Ok(data) => data,
+        Err(ledger::Error::Replay { thread, stop }) => return Verdict::Inconclusive(
+            Pending::Thread { thread, stop },
+        ),
+        Err(ledger::Error::Inconsistent { thread }) => return Verdict::Inconclusive(
+            Pending::ThreadLedger { thread },
+        ),
+        Err(ledger::Error::Collision { thread, cell }) => {
+            if !outputs::valid(guide, &k.contract, &k.outputs, k.max_cells) {
+                return Verdict::Inconclusive(Pending::Collision { thread, cell });
+            }
+            let w = Violation::DuplicateStore { cell, thread };
+            proof {
+                lemma_collision(&k, cell, thread as nat);
+                assert(violated(s@, p@, l@, w));
+            }
+            return Verdict::Fail(w);
+        },
+    };
+    if let Err(gap) = coverage::complete(&k.contract, &data.writes) {
+        if let coverage::Gap::Missing(cell) = gap {
+            if outputs::valid(guide, &k.contract, &k.outputs, k.max_cells) {
+                let w = Violation::MissingGridStore { cell };
+                proof {
+                    lemma_missing(&k, &data, cell);
+                    assert(violated(s@, p@, l@, w));
+                }
+                return Verdict::Fail(w);
+            }
+        }
+        return Verdict::Inconclusive(Pending::Coverage(gap));
+    }
+    if let Some(buffer) = inout_buffer(&k.contract) {
+        return Verdict::Inconclusive(Pending::GridInOut { buffer });
+    }
+    if let Err(issue) = outputs::check(guide, &k.contract, &k.outputs, &data.writes, &data.values) {
+        return Verdict::Inconclusive(Pending::Output(issue));
+    }
+    proof {
+        assembly::lemma_satisfied(&k.contract, &k.program, &k.launch, data.writes@, data.values@);
+    }
+    accept(s, p, l, k)
+}
+
 fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Guide) -> (result:
     Verdict<'a>)
     requires
@@ -195,13 +378,14 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
     ensures
         result.justified(s@, p@, l@),
 {
-    let Some(coords) = replay::coordinates(&k.launch, 0) else {
-        return Verdict::Inconclusive(
-            Pending::Preparation(PrepareError::Lower(LowerError::UnsupportedGrid { axis: 0 })),
-        );
-    };
-    assert(coords == single_thread_coords());
-    let r = match replay::replay(guide, &k, coords) {
+    if k.threads != 1 {
+        return decide_grid(s, p, l, k, guide);
+    }
+    proof {
+        lemma_grid_threads(&k.launch);
+        assert(unit_launch(&k.launch));
+    }
+    let r = match replay::replay(guide, &k, replay::unit_coords()) {
         Ok(r) => r,
         Err(e) => return Verdict::Inconclusive(Pending::Execution(e)),
     };
@@ -227,9 +411,8 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
     }
     proof {
         lemma_satisfied(&k.contract, &k.program, &k.launch, &r);
-        assert(certified(s@, p@, l@, k.ptx@));
     }
-    Verdict::Pass(CheckedKernel { s, p, l, ptx: k.ptx })
+    accept(s, p, l, k)
 }
 
 /// Check the three authoritative frames. Suggestions borrow independently:

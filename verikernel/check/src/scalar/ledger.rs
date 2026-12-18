@@ -367,19 +367,19 @@ mod tests {
     const F: RegF32 = RegF32 { id: 0 };
 
     fn grid(insts: Vec<KernelInst>, ctas: u64, block: u32) -> Result<Ledger, Error> {
-        let (mut s, l) = inputs(TargetArch::Sm90a);
+        let (mut s, mut l) = inputs(TargetArch::Sm90a);
+        l.grid[0] = DimExpr::Const { val: ctas };
+        l.block[0] = block;
         for b in &mut s.domain.buffers {
             b.shape[0] = Extent::Const { val: 2 };
         }
-        let mut k = prepare(
+        let k = prepare(
             &freeze_spec(&s).unwrap(),
             &freeze_program(&program(insts)).unwrap(),
             &freeze_launch(&l).unwrap(),
         )
         .unwrap();
-        k.launch.grid[0] = DimExpr::Const { val: ctas };
-        k.launch.block[0] = block;
-        collect(&mut Guide::empty(), &k, ctas * u64::from(block))
+        collect(&mut Guide::empty(), &k, k.threads)
     }
 
     fn indexed_copy() -> Vec<KernelInst> {
@@ -420,6 +420,46 @@ mod tests {
                 val_f: F,
             },
         ]
+    }
+
+    #[test]
+    fn a_collision_does_not_refute_an_undefined_reference() {
+        use crate::{verify, Pending, Verdict};
+        let (mut s, mut l) = inputs(TargetArch::Sm120a);
+        s.domain.buffers[1].shape[0] = Extent::Const { val: 2 };
+        l.grid[0] = DimExpr::Const { val: 2 };
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&program(indexed_copy())).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Collision {
+                thread: 1,
+                cell: Cell {
+                    buffer: 1,
+                    index: 0
+                }
+            })
+        ));
+    }
+
+    #[test]
+    fn inout_needs_read_exclusion_not_just_unique_stores() {
+        use crate::{verify, Pending, Verdict};
+        use verimath_model::opspec::Access;
+        let (mut s, mut l) = inputs(TargetArch::Sm90);
+        for b in &mut s.domain.buffers {
+            b.shape[0] = Extent::Const { val: 2 };
+        }
+        s.effects.access[1] = Access::InOut;
+        l.block[0] = 2;
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&program(indexed_copy())).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::GridInOut { buffer: 1 })
+        ));
     }
 
     #[test]

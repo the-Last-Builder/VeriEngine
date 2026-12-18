@@ -1,10 +1,11 @@
-//! Single-thread F32 checker. Only `verdict::verify` decides a complete submission.
+//! Bounded F32 checker. Only `verdict::verify` decides a complete submission.
 use crate::access::same_bytes;
 use crate::operands::{validate_program_regs_and_arch, OperandError};
 use crate::profile::hw_profile;
 use verikernel_format::emit::{byte_in_range, lower_and_encode_ptx, EmitError};
 use verikernel_format::{launch::*, operator::*, program::*, WireError};
 use verikernel_model::encoding::*;
+use verikernel_model::geometry::*;
 use verikernel_model::hardware::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreLaunch, CoreParamKind, DimExpr};
@@ -48,6 +49,8 @@ verus! {
 pub enum LowerError {
     UnsupportedDimensions,
     UnsupportedScalars,
+    InvalidBlock { axis: usize },
+    InvalidGrid { axis: usize },
     UnsupportedBlock { axis: usize },
     UnsupportedGrid { axis: usize },
     UnsupportedSharedMemory,
@@ -103,9 +106,64 @@ fn valid_name(name: &[u8]) -> (ok: bool)
     true
 }
 
-fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(), LowerError>)
+/// Validate extents before multiplication or narrowing. The result bounds
+/// work for the entire grid, not just the block of the first thread.
+pub(super) fn threads(l: &CoreLaunch) -> (out: Result<u64, LowerError>)
     ensures
-        res is Ok ==> f32_launch_valid(s, l),
+        out is Ok <==> grid_geometry(l),
+        out is Ok ==> 1 <= out->Ok_0 && out->Ok_0 == grid_threads(l),
+{
+    let DimExpr::Const { val: count } = l.grid[0] else {
+        return Err(LowerError::UnsupportedGrid { axis: 0 });
+    };
+    if count == 0 || count > 2_147_483_647 {
+        return Err(LowerError::InvalidGrid { axis: 0 });
+    }
+    let b = l.block[0] as u64;
+    if b == 0 || b > 1024 {
+        return Err(LowerError::InvalidBlock { axis: 0 });
+    }
+    let mut axis = 1;
+    while axis < 3
+        invariant
+            1 <= axis <= 3,
+            forall|j: int|
+                1 <= j < axis ==> l.block[j] == 1 && l.grid[j] == (DimExpr::Const { val: 1 }),
+        decreases 3 - axis,
+    {
+        if l.block[axis] != 1 {
+            return Err(
+                if l.block[axis] == 0 {
+                    LowerError::InvalidBlock { axis }
+                } else {
+                    LowerError::UnsupportedBlock { axis }
+                },
+            );
+        }
+        if !matches!(l.grid[axis], DimExpr::Const { val: 1 }) {
+            return Err(
+                if matches!(l.grid[axis], DimExpr::Const { val: 0 }) {
+                    LowerError::InvalidGrid { axis }
+                } else {
+                    LowerError::UnsupportedGrid { axis }
+                },
+            );
+        }
+        axis += 1;
+    }
+    proof {
+        assert(grid_geometry(l));
+        lemma_grid_threads(l);
+    }
+    Ok(count * b)
+}
+
+fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(), LowerError>)
+    requires
+        grid_geometry(l),
+    ensures
+        res is Ok ==> f32_abi_valid(s, l),
+        res is Ok ==> grid_register_budget(p, l),
         res is Ok ==> spec_launch_hw_bounds_ok(*l, spec_hw_profile(l.target_arch)),
         res is Ok ==> virtual_register_words(p) <= spec_hw_profile(
             l.target_arch,
@@ -120,22 +178,6 @@ fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(
     }
     if !s.domain.scalars.is_empty() {
         return Err(LowerError::UnsupportedScalars);
-    }
-    let mut axis = 0;
-    while axis < 3
-        invariant
-            axis <= 3,
-            forall|j: int|
-                0 <= j < axis ==> l.block[j] == 1 && l.grid[j] == (DimExpr::Const { val: 1 }),
-        decreases 3 - axis,
-    {
-        if l.block[axis] != 1 {
-            return Err(LowerError::UnsupportedBlock { axis });
-        }
-        if !matches!(l.grid[axis], DimExpr::Const { val: 1 }) {
-            return Err(LowerError::UnsupportedGrid { axis });
-        }
-        axis += 1;
     }
     if l.static_smem_bytes != 0 || l.dynamic_smem_bytes != 0 || !l.shared_regions.is_empty() {
         return Err(LowerError::UnsupportedSharedMemory);
@@ -155,8 +197,22 @@ fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(
     if words > caps.max_regs_per_thread as u64 {
         return Err(LowerError::RegisterBudget { words, limit: caps.max_regs_per_thread });
     }
-    if words > caps.max_regs_per_cta as u64 {
-        return Err(LowerError::RegisterBudget { words, limit: caps.max_regs_per_cta });
+    proof {
+        // The per-thread limit fits in u32. Bound the product before
+        // computing it, independently of the selected target's CTA limit.
+        vstd::arithmetic::mul::lemma_mul_inequality(
+            words as int,
+            u32::MAX as int,
+            l.block[0] as int,
+        );
+    }
+    let block_words = words * l.block[0] as u64;
+    if block_words > caps.max_regs_per_cta as u64 {
+        return Err(LowerError::RegisterBudget { words: block_words, limit: caps.max_regs_per_cta });
+    }
+    proof {
+        vstd::arithmetic::mul::lemma_mul_inequality(1, l.block[0] as int, words as int);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(l.block[0] as int, words as int);
     }
     if let Some(limit) = l.maxnreg {
         if limit < 24 || limit > caps.max_regs_per_thread || limit % 8 != 0 {
@@ -396,10 +452,13 @@ fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
     (VerifiedPtxModule, Vec<u8>),
     LowerError,
 >)
+    requires
+        grid_geometry(l),
     ensures
         res is Ok ==> {
             let (ast, bytes) = res->Ok_0;
-            &&& f32_launch_valid(s, l)
+            &&& f32_abi_valid(s, l)
+            &&& grid_register_budget(p, l)
             &&& kernel_program_valid(p, l)
             &&& spec_ast_refines_program(*l, *p, ast)
             &&& ast.lines@ == kernel_lines(p)
@@ -439,14 +498,25 @@ const WORK_LIMIT: usize = 16_777_216;
 // Bound output visits and frame-to-text growth *before* repeated name
 // comparisons, PTX encoding, register allocation or replay. All accepted
 // bodies are flat; one source statement emits one line, plus the final Ret.
-fn capacity(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (out: Result<usize, Limit>) {
+fn capacity(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, threads: u64) -> (out: Result<
+    usize,
+    Limit,
+>) {
     let Some(lines) = p.body.len().checked_add(1) else {
         return Err(Limit::Projection);
     };
-    let Some(visits) = lines.checked_add(s.domain.buffers.len()) else {
+    // The merged store ledger may be scanned for each new store. Count
+    // all thread visits in both factors, including threads without stores.
+    if threads > WORK_LIMIT as u64 {
+        return Err(Limit::Projection);
+    }
+    let Some(steps) = lines.checked_mul(threads as usize) else {
         return Err(Limit::Projection);
     };
-    let Some(width) = lines.checked_add(s.math.nodes.len()) else {
+    let Some(visits) = steps.checked_add(s.domain.buffers.len()) else {
+        return Err(Limit::Projection);
+    };
+    let Some(width) = steps.checked_add(s.math.nodes.len()) else {
         return Err(Limit::Projection);
     };
     let Some(work) = visits.checked_mul(width) else {
@@ -502,6 +572,8 @@ pub enum PrepareError {
 
 /// Decoded inputs and their derived views. This is ordinary data, not a verdict.
 pub struct Prepared {
+    /// Total declared threads, charged before lowering and replay.
+    pub threads: u64,
     /// Maximum cells for a separate all-output definedness check.
     pub max_cells: usize,
     pub contract: OpSpec,
@@ -520,7 +592,10 @@ impl Prepared {
         &&& indexed(&self.contract, self.outputs@)
         &&& numerics_well_formed(&self.contract)
         &&& static_f32(&self.contract)
-        &&& f32_launch_valid(&self.contract, &self.launch)
+        &&& f32_abi_valid(&self.contract, &self.launch)
+        &&& grid_geometry(&self.launch)
+        &&& self.threads == grid_threads(&self.launch)
+        &&& grid_register_budget(&self.program, &self.launch)
         &&& kernel_program_valid(&self.program, &self.launch)
         &&& spec_ast_refines_program(self.launch, self.program, self.module)
         &&& self.module.lines@ == kernel_lines(&self.program)
@@ -566,7 +641,11 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
     if !supports_static_f32(&contract) {
         return Err(PrepareError::UnsupportedDomain);
     }
-    let max_cells = match capacity(&contract, &program, &launch) {
+    let threads = match threads(&launch) {
+        Ok(n) => n,
+        Err(e) => return Err(PrepareError::Lower(e)),
+    };
+    let max_cells = match capacity(&contract, &program, &launch, threads) {
         Ok(n) => n,
         Err(limit) => return Err(PrepareError::WorkLimit(limit)),
     };
@@ -574,7 +653,7 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
         Ok(pair) => pair,
         Err(e) => return Err(PrepareError::Lower(e)),
     };
-    Ok(Prepared { max_cells, contract, program, launch, outputs, module, ptx })
+    Ok(Prepared { threads, max_cells, contract, program, launch, outputs, module, ptx })
 }
 
 } // verus!
@@ -1055,9 +1134,10 @@ mod tests {
         let wide = freeze_launch(&l).unwrap();
         assert!(matches!(
             verify(&sb, &pb, &wide, None).verdict,
-            Verdict::Inconclusive(Pending::Preparation(PrepareError::Lower(
-                LowerError::UnsupportedBlock { axis: 0 }
-            )))
+            Verdict::Inconclusive(Pending::Thread {
+                thread: 1,
+                stop: replay::Stop::Address { pc: 3 }
+            })
         ));
         p.body.pop();
         let missing = freeze_program(&p).unwrap();
@@ -1388,6 +1468,58 @@ mod tests {
         assert_eq!(
             lower(&s, &p, &l),
             Err(LowerError::UnsupportedRank { index: 1 })
+        );
+    }
+
+    #[test]
+    fn whole_grid_limits_precede_replay() {
+        use crate::{verify, Pending, Verdict};
+        let (s, mut l) = inputs(TargetArch::Sm120a);
+        let mut p = program(vec![]);
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&p).unwrap();
+        l.grid[0] = DimExpr::Const { val: 4_294_967_297 };
+        assert!(matches!(
+            verify(&sb, &pb, &freeze_launch(&l).unwrap(), None).verdict,
+            Verdict::Invalid(PrepareError::Lower(LowerError::InvalidGrid { axis: 0 }))
+        ));
+        l.grid[0] = DimExpr::Const { val: 2_147_483_647 };
+        l.block[0] = 1024;
+        assert!(matches!(
+            verify(&sb, &pb, &freeze_launch(&l).unwrap(), None).verdict,
+            Verdict::Inconclusive(Pending::Preparation(PrepareError::WorkLimit(
+                Limit::Projection
+            )))
+        ));
+        l.grid[0] = DimExpr::Const { val: 1 };
+        l.block[2] = 2;
+        assert!(matches!(
+            verify(&sb, &pb, &freeze_launch(&l).unwrap(), None).verdict,
+            Verdict::Inconclusive(Pending::Preparation(PrepareError::Lower(
+                LowerError::UnsupportedBlock { axis: 2 }
+            )))
+        ));
+        l.block[2] = 1;
+        p.reg_rd_count = 30;
+        let valid = prepare(
+            &sb,
+            &freeze_program(&p).unwrap(),
+            &freeze_launch(&l).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(valid.threads, 1024);
+        p.reg_h_count = 1;
+        assert_eq!(
+            prepare(
+                &sb,
+                &freeze_program(&p).unwrap(),
+                &freeze_launch(&l).unwrap()
+            )
+            .err(),
+            Some(PrepareError::Lower(LowerError::RegisterBudget {
+                words: 65 * 1024,
+                limit: 65_536
+            }))
         );
     }
 

@@ -196,8 +196,77 @@ fn compare_work(measure: bool) {
     }
 }
 
+#[function(outputs(y))]
+fn identity(x: Value<Real, 1>) -> Value<Real, 1> { x }
+
+fn vector(target: TargetArch, n: u64, stride: u32, contract: Contract, suggest: bool) -> Submission {
+    let t = Tensor::f32([n]);
+    let op = identity::freeze(identity::Tensors { x: t, y: t }, contract).unwrap();
+    let launch = Launch { entry: "grid_copy", target, grid: [2, 1, 1], block: [33, 1, 1] };
+    build(&op, launch, |k, op| {
+        let (a, b, off) = (k.rd()?, k.rd()?, k.rd()?);
+        let (ct, th, f) = (k.r()?, k.r()?, k.f32()?);
+        let x = k.ld_param_u64(a, op.ports().x)?;
+        let y = k.ld_param_u64(b, op.ports().y)?;
+        let cta = k.read_special(ct, SpecialReg::CtaIdX)?;
+        let tid = k.read_special(th, SpecialReg::TidX)?;
+        let id = k.mad_lo_u32(th, cta, stride, tid)?;
+        let offset = k.mul_wide_u32(off, id, 4)?;
+        let dst = k.add_u64(b, y, offset)?;
+        let src = k.add_u64(a, x, offset)?;
+        let word = k.ld_global_f32(f, src)?;
+        if suggest { k.hint(word).represents(op.math().y, [0]); }
+        k.st_global_f32(dst, word)?;
+        Ok(())
+    }).unwrap()
+}
+
+fn grid_decisions() {
+    use verikernel_check::Pending;
+    let exact_reals = || Contract::algebraic(TolerancePolicy::Bounded {
+        abs_tol: CoreDy { m: 0, e: 0 },
+        rel_tol: CoreDy { m: 0, e: 0 },
+        scale: ToleranceScale::Exact,
+    });
+    for arch in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
+        let plain = vector(arch, 66, 33, exact_reals(), false);
+        let hinted = vector(arch, 66, 33, exact_reals(), true);
+        assert_eq!(plain.frames(), hinted.frames());
+        let (a, _) = accepted(&plain, false);
+        let (b, _) = accepted(&hinted, true);
+        assert_eq!(a.emit(), b.emit());
+
+        let overlap = vector(arch, 66, 32, exact_reals(), true);
+        let (s, p, l) = overlap.frames();
+        assert_eq!((s, l), (a.frames().0, a.frames().2));
+        assert_ne!(p, a.frames().1);
+        for h in [None, Some(&overlap.hints())] {
+            assert!(matches!(verify(s, p, l, h).verdict,
+                Verdict::Fail(Violation::DuplicateStore { cell, thread: 33 })
+                    if cell.buffer == 1 && cell.index == 32));
+        }
+
+        let gap = vector(arch, 67, 33, exact_reals(), false);
+        let (s, p, l) = gap.frames();
+        assert_eq!((p, l), (a.frames().1, a.frames().2));
+        assert!(matches!(verify(s, p, l, None).verdict,
+            Verdict::Fail(Violation::MissingGridStore { cell }) if cell.buffer == 1 && cell.index == 66));
+
+        let overrun = vector(arch, 66, 34, exact_reals(), true);
+        let (s, p, l) = overrun.frames();
+        assert!(matches!(verify(s, p, l, Some(&overrun.hints())).verdict,
+            Verdict::Inconclusive(Pending::Thread { thread: 65, .. })));
+
+        let bits = vector(arch, 66, 33, Contract::exact_bits(), false);
+        let (s, p, l) = bits.frames();
+        assert_eq!((p, l), (a.frames().1, a.frames().2));
+        assert!(matches!(verify(s, p, l, None).verdict, Verdict::Inconclusive(Pending::Output(_))));
+    }
+}
+
 fn main() {
     decisions();
+    grid_decisions();
     compare_work(std::env::args().nth(1).as_deref() == Some("--measure"));
     let at = |m| {
         let x = CoreDy { m, e: 0 };

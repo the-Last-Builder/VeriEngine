@@ -3,6 +3,7 @@
 use super::{coverage, disagreement, image, outputs, replay::Run, spacing};
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::*;
+use verikernel_model::geometry::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::CoreLaunch;
@@ -108,13 +109,15 @@ pub proof fn lemma_satisfied(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, r: &
     verikernel_model::satisfaction::grid::lemma_unit_satisfaction(s, p, l);
 }
 
-/// Each case names a legal input and location. Execution witnesses carry
-/// the terminal step count; a spacing witness excludes every return word.
+/// The store witnesses use the valid zero input. Unit witnesses include the
+/// terminal step count; a grid collision identifies the later thread.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Violation {
     IdealAtZero { output: usize, cell: Cell, steps: usize },
     NoWordAtOne { output: usize, cell: Cell },
     MissingStore { cell: Cell, steps: usize },
+    MissingGridStore { cell: Cell },
+    DuplicateStore { cell: Cell, thread: u64 },
 }
 
 /// Independent of replay state and affine projections. The named output,
@@ -218,11 +221,13 @@ pub proof fn lemma_missing_store(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, 
 impl Violation {
     pub open spec fn refutes(self, s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
         &&& spec_valid(s)
-        &&& f32_launch_valid(s, l)
+        &&& f32_abi_valid(s, l)
+        &&& grid_geometry(l)
+        &&& grid_register_budget(p, l)
         &&& kernel_program_valid(p, l)
         &&& !kernel_satisfies_spec(s, p, l)
         &&& match self {
-            Self::IdealAtZero { output, cell, steps } => wrong_at_zero(
+            Self::IdealAtZero { output, cell, steps } => unit_launch(l) && wrong_at_zero(
                 s,
                 p,
                 l,
@@ -230,8 +235,23 @@ impl Violation {
                 cell,
                 steps as nat,
             ),
-            Self::MissingStore { cell, steps } => missing_store(s, p, l, cell, steps as nat),
+            Self::MissingStore { cell, steps } => unit_launch(l) && missing_store(
+                s,
+                p,
+                l,
+                cell,
+                steps as nat,
+            ),
+            Self::MissingGridStore { cell } => super::refutation::omitted(s, p, l, cell),
+            Self::DuplicateStore { cell, thread } => super::refutation::duplicate(
+                s,
+                p,
+                l,
+                cell,
+                thread as nat,
+            ),
             Self::NoWordAtOne { output, cell } => {
+                &&& unit_launch(l)
                 &&& spacing::impossible(s, output as int, cell)
                 &&& exists|ctx: ThreadContext, mem: Map<int, int>|
                     kernel_binding(s, l, &spacing::ones(s), ctx, mem)

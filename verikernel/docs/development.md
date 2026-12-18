@@ -39,7 +39,7 @@ The measurement uses the release build and the same frozen inputs in both orders
 
 ## Typed PTX from Rust
 
-`./script/verify exec cargo test --offline --locked -p verikernel` runs the [typed examples](../dsl/tests/scalar.rs) and the `build` usage and ownership doctests. Use the `verikernel` library, not the CLI binary of the same name. The examples use canonical Rust data only. Reading or encoding that data does not establish satisfaction.
+`./script/verify exec cargo test --offline --locked -p verikernel` runs the typed [scalar](../dsl/tests/scalar.rs), [grid](../dsl/tests/grid.rs) and [guard](../dsl/tests/guard.rs) examples plus the `build` usage and ownership doctests. Use the `verikernel` library, not the CLI binary of the same name. Reading or encoding canonical Rust data does not establish satisfaction.
 
 ## Scalar verification
 
@@ -57,6 +57,8 @@ match report.verdict {
 ```
 
 The handlers belong to the caller. `None` instead of `Some(...)` runs without hints. The [ordinary Rust consumer](../scripts/portable-rust.sh) exercises both paths, direct and indexed addressing, reordered stores, reuse of a physical register and independent changes to the implementation and specification. See [what the verdict covers](architecture.md#scalar-verdict). Never authorize a different submission from an enum tag or a digest.
+
+For a one-dimensional launch use `Launch { entry, target, grid: [2, 1, 1], block: [33, 1, 1] }`. Read `CtaIdX` and `TidX` into register definitions. The consumer checks a 66-element vector using `cta * 33 + tid` on all four tags. Changing only the stride to 32 yields two stores at index 32; changing only the extent to 67 leaves index 66 unwritten. A stride of 34 instead stops at an out-of-range address on thread 65. The successful copy uses zero algebraic tolerance, not a claim that real zero preserves the sign bit of a loaded word.
 
 ## Formatting and generated API
 
