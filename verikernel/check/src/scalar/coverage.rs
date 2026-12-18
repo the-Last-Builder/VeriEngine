@@ -21,7 +21,7 @@ pub fn empty() -> (writes: Vec<Cell>)
     Vec::new()
 }
 
-fn contains(writes: &Vec<Cell>, cell: Cell) -> (found: bool)
+pub(super) fn contains(writes: &Vec<Cell>, cell: Cell) -> (found: bool)
     ensures
         found == writes@.contains(cell),
 {

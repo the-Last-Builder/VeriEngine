@@ -1,0 +1,492 @@
+//! Replay in launch order. Only the sparse store image survives each thread;
+//! the corresponding ordered sequence of returned runs is a proof witness.
+use super::replay::{self, Run, Stop};
+use super::{coverage, float::Float, guidance::Guide, Prepared};
+use verikernel_model::geometry::*;
+use verikernel_model::ir::KernelProgram;
+use verikernel_model::launch::CoreLaunch;
+use verikernel_model::satisfaction::*;
+use verimath_check::graph::domain::*;
+use verimath_check::numerics::affine::Cell;
+use verimath_model::opspec::OpSpec;
+use vstd::prelude::*;
+
+verus! {
+
+pub struct Ledger {
+    pub writes: Vec<Cell>,
+    pub values: Vec<Float>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Replay { thread: u64, stop: Stop },
+    Collision { thread: u64, cell: Cell },
+    Inconsistent { thread: u64 },
+}
+
+pub open spec fn collision(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    cell: Cell,
+    thread: nat,
+) -> bool {
+    &&& thread < grid_threads(l)
+    &&& exists|r: Run| #[trigger]
+        r.returned(s, p, l, thread_coords(l, thread)) && r.writes@.contains(cell)
+    &&& exists|t: nat, r: Run|
+        t < thread && #[trigger] r.returned(s, p, l, thread_coords(l, t)) && r.writes@.contains(
+            cell,
+        )
+}
+
+pub open spec fn in_order(runs: Seq<Run>) -> (Seq<Cell>, Seq<Float>)
+    decreases runs.len(),
+{
+    if runs.len() == 0 {
+        (Seq::empty(), Seq::empty())
+    } else {
+        let (w, f) = in_order(runs.drop_last());
+        (w + runs.last().writes@, f + runs.last().values@)
+    }
+}
+
+pub open spec fn cross_disjoint(runs: Seq<Run>) -> bool {
+    forall|t: int, u: int, c: Cell|
+        0 <= t < u < runs.len() && (#[trigger] runs[t].writes@.contains(c)) ==> !(
+        #[trigger] runs[u].writes@.contains(c))
+}
+
+pub open spec fn membership(runs: Seq<Run>, w: Seq<Cell>) -> bool {
+    forall|c: Cell| #[trigger]
+        w.contains(c) <==> exists|t: int|
+            0 <= t < runs.len() && #[trigger] runs[t].writes@.contains(c)
+}
+
+pub open spec fn supplied(runs: Seq<Run>, c: Cell, x: Float) -> bool {
+    exists|t: int, i: int|
+        0 <= t < runs.len() && 0 <= i < runs[t].writes@.len() && i < runs[t].values@.len()
+            && #[trigger] runs[t].writes@[i] == c && runs[t].values@[i] == x
+}
+
+pub open spec fn locally_unique(runs: Seq<Run>) -> bool {
+    forall|t: int| 0 <= t < runs.len() ==> #[trigger] runs[t].writes@.no_duplicates()
+}
+
+pub open spec fn prefix(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    runs: Seq<Run>,
+    w: Seq<Cell>,
+    f: Seq<Float>,
+) -> bool {
+    &&& in_order(runs) == (w, f)
+    &&& w.len() == f.len()
+    &&& forall|t: int|
+        0 <= t < runs.len() ==> {
+            let r = #[trigger] runs[t];
+            &&& r.returned(s, p, l, thread_coords(l, t as nat))
+            &&& r.writes@.len() == r.values@.len()
+        }
+    &&& cross_disjoint(runs)
+    &&& membership(runs, w)
+    &&& forall|j: int| 0 <= j < w.len() ==> supplied(runs, #[trigger] w[j], f[j])
+    &&& locally_unique(runs) ==> w.no_duplicates()
+}
+
+pub open spec fn joined(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    runs: Seq<Run>,
+    w: Seq<Cell>,
+    f: Seq<Float>,
+) -> bool {
+    runs.len() == grid_threads(l) && prefix(s, p, l, runs, w, f)
+}
+
+// Compare against earlier threads only. A repeated store within a thread is
+// handled by replay, not evidence of a collision with another thread.
+fn overlap(w: &Vec<Cell>, local: &Vec<Cell>) -> (out: Option<Cell>)
+    ensures
+        out is Some ==> w@.contains(out->Some_0) && local@.contains(out->Some_0),
+        out is None ==> forall|c: Cell| #[trigger] local@.contains(c) ==> !w@.contains(c),
+{
+    if w.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    while i < local.len()
+        invariant
+            i <= local.len(),
+            forall|j: int| 0 <= j < i ==> !w@.contains(#[trigger] local@[j]),
+        decreases local.len() - i,
+    {
+        let c = local[i];
+        if coverage::contains(w, c) {
+            return Some(c);
+        }
+        i += 1;
+    }
+    None
+}
+
+proof fn lemma_unique(w: Seq<Cell>, local: Seq<Cell>)
+    requires
+        w.no_duplicates(),
+        local.no_duplicates(),
+        forall|c: Cell| #[trigger] local.contains(c) ==> !w.contains(c),
+    ensures
+        (w + local).no_duplicates(),
+{
+    let all = w + local;
+    assert forall|i: int, j: int|
+        0 <= i < all.len() && 0 <= j < all.len() && i != j implies #[trigger] all[i]
+        != #[trigger] all[j] by {
+        if i < w.len() {
+            assert(w[i] == all[i]);
+            assert(w.contains(all[i]));
+        } else {
+            assert(local[i - w.len()] == all[i]);
+            assert(local.contains(all[i]));
+        }
+        if j < w.len() {
+            assert(w[j] == all[j]);
+            assert(w.contains(all[j]));
+        } else {
+            assert(local[j - w.len()] == all[j]);
+            assert(local.contains(all[j]));
+        }
+    }
+}
+
+proof fn lemma_extend(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    runs: Seq<Run>,
+    w: Seq<Cell>,
+    f: Seq<Float>,
+    r: Run,
+)
+    requires
+        prefix(s, p, l, runs, w, f),
+        r.returned(s, p, l, thread_coords(l, runs.len())),
+        r.writes@.len() == r.values@.len(),
+        forall|c: Cell| #[trigger] r.writes@.contains(c) ==> !w.contains(c),
+    ensures
+        prefix(s, p, l, runs.push(r), w + r.writes@, f + r.values@),
+{
+    hide(Run::returned);
+    hide(thread_coords);
+    let next = runs.push(r);
+    let all = w + r.writes@;
+    let values = f + r.values@;
+    assert(next.drop_last() =~= runs);
+    assert(next.last() == r);
+    assert(in_order(next) == (all, values));
+    assert(all.len() == values.len());
+    assert forall|t: int| 0 <= t < next.len() implies {
+        let a = #[trigger] next[t];
+        &&& a.returned(s, p, l, thread_coords(l, t as nat))
+        &&& a.writes@.len() == a.values@.len()
+    } by {
+        if t < runs.len() {
+            assert(next[t] == runs[t]);
+        } else {
+            assert(next[t] == r);
+        }
+    }
+    assert forall|t: int, u: int, c: Cell|
+        0 <= t < u < next.len() && (#[trigger] next[t].writes@.contains(c)) implies !(
+    #[trigger] next[u].writes@.contains(c)) by {
+        assert(runs[t].writes@.contains(c));
+        if u == runs.len() {
+            assert(w.contains(c));
+        } else {
+            assert(next[u] == runs[u]);
+        }
+    }
+    assert(cross_disjoint(next));
+    assert forall|c: Cell| #[trigger]
+        all.contains(c) <==> exists|t: int|
+            0 <= t < next.len() && #[trigger] next[t].writes@.contains(c) by {
+        vstd::seq_lib::lemma_seq_concat_contains_all_elements(w, r.writes@, c);
+        if w.contains(c) {
+            let t = choose|t: int| 0 <= t < runs.len() && #[trigger] runs[t].writes@.contains(c);
+            assert(next[t].writes@.contains(c));
+        } else if r.writes@.contains(c) {
+            assert(next[runs.len() as int].writes@.contains(c));
+        } else {
+            assert forall|t: int| 0 <= t < next.len() implies !(#[trigger] next[t].writes@.contains(
+                c,
+            )) by {
+                if t < runs.len() {
+                    assert(!runs[t].writes@.contains(c));
+                }
+            }
+        }
+    }
+    assert(membership(next, all));
+    assert forall|j: int| 0 <= j < all.len() implies supplied(
+        next,
+        #[trigger] all[j],
+        values[j],
+    ) by {
+        if j < w.len() {
+            assert(all[j] == w[j]);
+            let (t, i) = choose|t: int, i: int|
+                0 <= t < runs.len() && 0 <= i < runs[t].writes@.len() && i < runs[t].values@.len()
+                    && #[trigger] runs[t].writes@[i] == w[j] && runs[t].values@[i] == f[j];
+            assert(next[t].writes@[i] == all[j]);
+        } else {
+            let i = j - w.len();
+            assert(next[runs.len() as int].writes@[i] == all[j]);
+            assert(next[runs.len() as int].values@[i] == values[j]);
+        }
+    }
+    if locally_unique(next) {
+        assert forall|t: int|
+            0 <= t < runs.len() implies #[trigger] runs[t].writes@.no_duplicates() by {
+            assert(next[t].writes@.no_duplicates());
+        }
+        assert(next[runs.len() as int].writes@.no_duplicates());
+        lemma_unique(w, r.writes@);
+    }
+    assert(locally_unique(next) ==> all.no_duplicates());
+}
+
+pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Result<Ledger, Error>)
+    requires
+        grid_geometry(&k.launch),
+        threads == grid_threads(&k.launch),
+        static_f32(&k.contract),
+        k.module.lines@ == kernel_lines(&k.program),
+        old(guide).sound(&k.contract),
+    ensures
+        final(guide).sound(&k.contract),
+        out is Ok ==> exists|runs: Seq<Run>| #[trigger]
+            joined(&k.contract, &k.program, &k.launch, runs, out->Ok_0.writes@, out->Ok_0.values@),
+        out matches Err(Error::Collision { thread, cell }) ==> collision(
+            &k.contract,
+            &k.program,
+            &k.launch,
+            cell,
+            thread as nat,
+        ),
+        out matches Err(Error::Replay { thread, .. }) ==> thread < threads,
+        out matches Err(Error::Inconsistent { thread }) ==> thread < threads,
+{
+    let mut ledger = Ledger { writes: Vec::new(), values: Vec::new() };
+    let ghost mut runs = Seq::<Run>::empty();
+    let mut thread = 0u64;
+    while thread < threads
+        invariant
+            grid_geometry(&k.launch),
+            thread == runs.len() <= threads == grid_threads(&k.launch),
+            static_f32(&k.contract),
+            k.module.lines@ == kernel_lines(&k.program),
+            guide.sound(&k.contract),
+            prefix(&k.contract, &k.program, &k.launch, runs, ledger.writes@, ledger.values@),
+        decreases threads - thread,
+    {
+        let Some(coords) = replay::coordinates(&k.launch, thread) else {
+            return Err(Error::Inconsistent { thread });
+        };
+        let mut r = match replay::replay(guide, k, coords) {
+            Ok(r) => r,
+            Err(stop) => return Err(Error::Replay { thread, stop }),
+        };
+        if r.writes.len() != r.values.len() {
+            return Err(Error::Inconsistent { thread });
+        }
+        if let Some(cell) = overlap(&ledger.writes, &r.writes) {
+            proof {
+                let t = choose|t: int|
+                    0 <= t < runs.len() && #[trigger] runs[t].writes@.contains(cell);
+                assert(runs[t].returned(
+                    &k.contract,
+                    &k.program,
+                    &k.launch,
+                    thread_coords(&k.launch, t as nat),
+                ));
+                assert(collision(&k.contract, &k.program, &k.launch, cell, thread as nat));
+            }
+            return Err(Error::Collision { thread, cell });
+        }
+        proof {
+            lemma_extend(
+                &k.contract,
+                &k.program,
+                &k.launch,
+                runs,
+                ledger.writes@,
+                ledger.values@,
+                r,
+            );
+            runs = runs.push(r);
+        }
+        if ledger.writes.is_empty() {
+            assert(ledger.writes@ + r.writes@ =~= r.writes@);
+            assert(ledger.values@ + r.values@ =~= r.values@);
+            ledger = Ledger { writes: r.writes, values: r.values };
+        } else {
+            ledger.writes.append(&mut r.writes);
+            ledger.values.append(&mut r.values);
+        }
+        thread += 1;
+    }
+    let out: Result<Ledger, Error> = Ok(ledger);
+    assert(joined(&k.contract, &k.program, &k.launch, runs, out->Ok_0.writes@, out->Ok_0.values@));
+    out
+}
+
+} // verus!
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scalar::{
+        prepare,
+        tests::{inputs, program},
+    };
+    use verikernel_format::{
+        launch::freeze_launch, operator::freeze_spec, program::freeze_program,
+    };
+    use verikernel_model::ir::{
+        KernelInst::{self, *},
+        Reg32, Reg64, RegF32, SpecialReg, U32Operand,
+    };
+    use verikernel_model::launch::{DimExpr, TargetArch};
+    use verimath_model::opspec::Extent;
+
+    const R: Reg32 = Reg32 { id: 0 };
+    const PTR: Reg64 = Reg64 { id: 0 };
+    const OFFSET: Reg64 = Reg64 { id: 1 };
+    const F: RegF32 = RegF32 { id: 0 };
+
+    fn grid(insts: Vec<KernelInst>, ctas: u64, block: u32) -> Result<Ledger, Error> {
+        let (mut s, l) = inputs(TargetArch::Sm90a);
+        for b in &mut s.domain.buffers {
+            b.shape[0] = Extent::Const { val: 2 };
+        }
+        let mut k = prepare(
+            &freeze_spec(&s).unwrap(),
+            &freeze_program(&program(insts)).unwrap(),
+            &freeze_launch(&l).unwrap(),
+        )
+        .unwrap();
+        k.launch.grid[0] = DimExpr::Const { val: ctas };
+        k.launch.block[0] = block;
+        collect(&mut Guide::empty(), &k, ctas * u64::from(block))
+    }
+
+    fn indexed_copy() -> Vec<KernelInst> {
+        vec![
+            ReadSpecial {
+                dst_r: R,
+                reg: SpecialReg::TidX,
+            },
+            MulWideU32 {
+                dst_rd: OFFSET,
+                lhs_r: R,
+                rhs_u32: U32Operand::Imm { val: 4 },
+            },
+            LoadParamU64 {
+                dst_rd: PTR,
+                param_id: 0,
+            },
+            AddU64 {
+                dst_rd: PTR,
+                lhs_rd: PTR,
+                rhs_rd: OFFSET,
+            },
+            LdGlobalF32 {
+                dst_f: F,
+                addr_rd: PTR,
+            },
+            LoadParamU64 {
+                dst_rd: PTR,
+                param_id: 1,
+            },
+            AddU64 {
+                dst_rd: PTR,
+                lhs_rd: PTR,
+                rhs_rd: OFFSET,
+            },
+            StGlobalF32 {
+                addr_rd: PTR,
+                val_f: F,
+            },
+        ]
+    }
+
+    #[test]
+    fn pairs_store_cells_with_their_own_thread_values() {
+        let ledger = grid(indexed_copy(), 1, 2).unwrap();
+        assert_eq!(ledger.writes, [0, 1].map(|index| Cell { buffer: 1, index }));
+        assert_eq!(ledger.values.len(), 2);
+        for (index, x) in ledger.values.iter().enumerate() {
+            assert_eq!(
+                x.ideal.variable,
+                Some(Cell {
+                    buffer: 0,
+                    index: index as u32
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_tid_collides_at_the_first_thread_of_the_next_cta() {
+        assert_eq!(
+            grid(indexed_copy(), 2, 2).err(),
+            Some(Error::Collision {
+                thread: 2,
+                cell: Cell {
+                    buffer: 1,
+                    index: 0
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn preserves_the_first_stop_and_its_thread() {
+        assert_eq!(
+            grid(indexed_copy(), 2, 3).err(),
+            Some(Error::Replay {
+                thread: 2,
+                stop: Stop::Address { pc: 3 }
+            })
+        );
+        let unsupported = MinU32 {
+            dst_r: R,
+            lhs_r: R,
+            rhs_r: R,
+        };
+        assert_eq!(
+            grid(vec![unsupported], 1, 2).err(),
+            Some(Error::Replay {
+                thread: 0,
+                stop: Stop::Unsupported { pc: 0 }
+            })
+        );
+    }
+
+    #[test]
+    fn empty_local_images_contribute_no_stores() {
+        let ledger = grid(
+            vec![ReadSpecial {
+                dst_r: R,
+                reg: SpecialReg::TidX,
+            }],
+            2,
+            3,
+        )
+        .unwrap();
+        assert!(ledger.writes.is_empty());
+        assert!(ledger.values.is_empty());
+    }
+}
