@@ -84,6 +84,9 @@ pub(super) open spec fn admissible(body: &Vec<KernelStmt>, l: &CoreLaunch) -> bo
 pub struct Shape {
     pub lines: usize,
     pub cyclic: bool,
+    pub(super) joint: bool,
+    // Sum both arms, even dead code. Any store within a loop loses the bound.
+    pub(super) stores_per_lane: Option<usize>,
     pub shifts: Vec<(usize, usize)>,
 }
 
@@ -98,7 +101,10 @@ fn add(lines: &mut usize, width: usize) -> (result: Result<(), LowerError>) {
     Ok(())
 }
 
-fn measure(stmt: &KernelStmt, l: &CoreLaunch, shape: &mut Shape) -> (res: Result<(), LowerError>)
+fn measure(stmt: &KernelStmt, l: &CoreLaunch, shape: &mut Shape, in_loop: bool) -> (res: Result<
+    (),
+    LowerError,
+>)
     ensures
         res is Ok ==> supported_stmt(l, stmt),
     decreases *stmt,
@@ -108,10 +114,22 @@ fn measure(stmt: &KernelStmt, l: &CoreLaunch, shape: &mut Shape) -> (res: Result
             if !supported(inst) {
                 return Err(LowerError::UnsupportedOpcode { site_id: *site_id });
             }
-            if l.block[0] % 32 != 0 && super::control::block_instruction(inst) {
+            let block = super::control::block_instruction(inst);
+            if l.block[0] % 32 != 0 && block {
                 return Err(LowerError::UnsupportedBlock { axis: 0 });
             }
+            if block || matches!(inst, KernelInst::ShflSyncBflyF32 { .. }) {
+                shape.joint = true;
+            }
             match inst {
+                KernelInst::StGlobalF32 { .. } => {
+                    if in_loop {
+                        shape.stores_per_lane = None;
+                    } else if let Some(mut stores) = shape.stores_per_lane {
+                        add(&mut stores, 1)?;
+                        shape.stores_per_lane = Some(stores);
+                    }
+                },
                 KernelInst::LoadParamU32 { param_id, .. } => return Err(
                     LowerError::InvalidParameterLoad { site_id: *site_id, param_id: *param_id },
                 ),
@@ -132,21 +150,24 @@ fn measure(stmt: &KernelStmt, l: &CoreLaunch, shape: &mut Shape) -> (res: Result
                     4
                 },
             )?;
-            walk(then_body, l, shape, false)?;
-            walk(else_body, l, shape, false)
+            walk(then_body, l, shape, false, in_loop)?;
+            walk(else_body, l, shape, false, in_loop)
         },
         KernelStmt::WhileLtU32 { body, .. } => {
             shape.cyclic = true;
             add(&mut shape.lines, 6)?;
-            walk(body, l, shape, false)
+            walk(body, l, shape, false, true)
         },
     }
 }
 
-fn walk(body: &Vec<KernelStmt>, l: &CoreLaunch, shape: &mut Shape, top: bool) -> (res: Result<
-    (),
-    LowerError,
->)
+fn walk(
+    body: &Vec<KernelStmt>,
+    l: &CoreLaunch,
+    shape: &mut Shape,
+    top: bool,
+    in_loop: bool,
+) -> (res: Result<(), LowerError>)
     ensures
         res is Ok ==> admissible(body, l),
     decreases *body,
@@ -158,7 +179,7 @@ fn walk(body: &Vec<KernelStmt>, l: &CoreLaunch, shape: &mut Shape, top: bool) ->
             forall|j: int| #![trigger body@[j]] 0 <= j < i ==> supported_stmt(l, &body@[j]),
         decreases body.len() - i,
     {
-        measure(&body[i], l, shape)?;
+        measure(&body[i], l, shape, in_loop)?;
         if top && !matches!(body[i], KernelStmt::Inst { .. }) {
             shape.shifts.push((i + 1, shape.lines));
         }
@@ -171,8 +192,14 @@ pub(super) fn check(p: &KernelProgram, l: &CoreLaunch) -> (res: Result<Shape, Lo
     ensures
         res is Ok ==> admissible(&p.body, l),
 {
-    let mut shape = Shape { lines: 0, shifts: Vec::new(), cyclic: false };
-    walk(&p.body, l, &mut shape, true)?;
+    let mut shape = Shape {
+        lines: 0,
+        shifts: Vec::new(),
+        cyclic: false,
+        joint: false,
+        stores_per_lane: Some(0),
+    };
+    walk(&p.body, l, &mut shape, true, false)?;
     add(&mut shape.lines, 1)?;
     Ok(shape)
 }
