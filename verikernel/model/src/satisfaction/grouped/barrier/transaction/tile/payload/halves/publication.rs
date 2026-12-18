@@ -17,12 +17,12 @@ use crate::satisfaction::grouped::{
             phase::{
                 self,
                 credit::history::generation::{
-                    complete, reached,
+                    self,
                     reuse::{self, Visit},
                     Projection,
                 },
             },
-            publication::reserved,
+            publication as init_log,
         },
     },
     publication::{self as shared_log, Issue},
@@ -73,7 +73,7 @@ pub open spec fn vacant(a: Fetch, q: Request, z: Live) -> bool {
             b,
         )) ==> 0 <= b && b % 2 == 0 && b + 2 <= 4294967296
     &&& !z.seen.dom().contains(key(a))
-    &&& reserved(z.seen, a.publication.init.phase.address)
+    &&& init_log::reserved(z.seen, a.publication.init.phase.address)
     &&& shared_log::clear(z.seen, k, Set::empty(), keys(q))
 }
 
@@ -98,7 +98,7 @@ impl Cut {
     /// a phase for which a retry *could* have succeeded.
     pub open spec fn observed(self, g: Projection, a: Fetch) -> bool {
         let v = self.wait;
-        let x = reached(g, v.history)->Some_0;
+        let x = generation::reached(g, v.history)->Some_0;
         let t = self.live.xs[self.warp].group.warp.threads;
         &&& v.waiting(g) && 0 <= self.warp < self.live.xs.len() && 0 <= self.lane < 32
         &&& 32 * self.warp + self.lane < a.publication.cta.contexts.len() && t.len() == 32
@@ -111,7 +111,7 @@ impl Cut {
     pub open spec fn ready(self, g: Projection, a: Fetch, q: Request) -> bool {
         let h = self.wait.history;
         &&& a.request(g) == Some(q) && q.dtype == Storage::Bf16
-        &&& h.len() > 0 && h[0] == a.step() && complete(g, h) && self.observed(g, a)
+        &&& h.len() > 0 && h[0] == a.step() && generation::complete(g, h) && self.observed(g, a)
         &&& input_valid(&g.op, &g.inp) && readable_buffer(&g.op, q.desc.map.buf_id as int)
         &&& operation::interval(g, q, h, self.events, self.images)
         &&& self.images[0].global == a.thread().mem && self.images[0].bounded()
@@ -170,7 +170,7 @@ proof fn lemma_insert(a: Fetch, q: Request, z: Live, e: Access)
         ({
             let s = z.seen.insert(key(a), e);
             &&& !z.seen.dom().contains(key(a))
-            &&& dispatch::coherent(Live { seen: s, ..z }) && reserved(
+            &&& dispatch::coherent(Live { seen: s, ..z }) && init_log::reserved(
                 s,
                 a.publication.init.phase.address,
             )
@@ -212,7 +212,7 @@ proof fn lemma_insert(a: Fetch, q: Request, z: Live, e: Access)
 proof fn lemma_observation(g: Projection, a: Fetch, q: Request, c: Cut)
     requires
         a.request(g) == Some(q),
-        complete(g, c.wait.history),
+        generation::complete(g, c.wait.history),
         c.observed(g, a),
     ensures
         g.initial.generation == 0 && reuse::linked(g, c.wait, reuse::at(g, 1).initial),
@@ -222,13 +222,13 @@ proof fn lemma_observation(g: Projection, a: Fetch, q: Request, c: Cut)
     hide(Fetch::request);
     hide(Fetch::thread);
     hide(Fetch::step);
-    hide(barrier::transaction::publication::available);
+    hide(init_log::available);
     hide(phase::credit::outstanding);
     hide(phase::credit::history::paid);
-    hide(phase::credit::history::generation::funded);
-    hide(phase::credit::history::generation::suffix);
+    hide(generation::funded);
+    hide(generation::suffix);
     hide(set_int_range);
-    hide(reached);
+    hide(generation::reached);
     hide(reuse::linked);
     hide(Visit::waiting);
     hide(phase::poll);
@@ -247,7 +247,7 @@ proof fn lemma_delivery(g: Projection, a: Fetch, q: Request, c: Cut)
         q.supported() && q.dtype == Storage::Bf16 && q.barrier == Some(g.initial.address),
         0 <= q.shared && q.shared + q.bytes() <= 4294967296,
         c.delivered(g, a, q),
-        a.request(g) == Some(q) && complete(g, c.wait.history),
+        a.request(g) == Some(q) && generation::complete(g, c.wait.history),
         c.observed(g, a) && vacant(a, q, c.live),
 {
     hide(Fetch::request);
@@ -255,7 +255,7 @@ proof fn lemma_delivery(g: Projection, a: Fetch, q: Request, c: Cut)
     hide(Fetch::thread);
     hide(Fetch::ctx);
     hide(Cut::observed);
-    hide(complete);
+    hide(generation::complete);
     hide(vacant);
     hide(stable);
     hide(permitted);
@@ -317,7 +317,7 @@ pub proof fn lemma_publish(g: Projection, a: Fetch, q: Request, c: Cut)
             &&& c.delivered(g, a, q) && c.publish(g, a, q) == Some(y)
             &&& !z.seen.dom().contains(key(a)) && y.seen.get(key(a)) == Some(e)
             &&& e.generation == k && e.reads == Set::<int>::empty() && e.writes.dom() == keys(q)
-            &&& dispatch::coherent(y) && reserved(y.seen, g.initial.address)
+            &&& dispatch::coherent(y) && init_log::reserved(y.seen, g.initial.address)
             &&& shared_log::bits(y.seen, k) == shared_log::bits(z.seen, k)
             &&& shared_log::ideals(y.seen, k) == shared_log::ideals(z.seen, k)
         }),
@@ -329,7 +329,7 @@ pub proof fn lemma_publish(g: Projection, a: Fetch, q: Request, c: Cut)
     hide(Cut::observed);
     hide(reuse::linked);
     hide(reuse::at);
-    hide(complete);
+    hide(generation::complete);
     hide(vacant);
     hide(Request::supported);
     hide(Request::bytes);
@@ -339,7 +339,7 @@ pub proof fn lemma_publish(g: Projection, a: Fetch, q: Request, c: Cut)
     hide(epoch);
     hide(key);
     hide(dispatch::coherent);
-    hide(reserved);
+    hide(init_log::reserved);
     hide(shared_log::bits);
     hide(shared_log::ideals);
     lemma_delivery(g, a, q, c);

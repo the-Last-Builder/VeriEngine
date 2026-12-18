@@ -158,7 +158,7 @@ pub open spec fn reads(
     &&& dispatch::apply(&g.launch, g.placement, w.cta, w.choices, u, warp) == Some(next)
     &&& 0 <= warp < u.xs.len() && u.xs[warp].visits.len() == epoch(a) + 1
     &&& next.seen.get((warp, u.xs[warp].group.round)) matches Some(r) && r.reads.contains(b)
-    &&& reserved(next.seen, g.initial.address)
+    &&& init_log::reserved(next.seen, g.initial.address)
 }
 
 proof fn lemma_dispatch(
@@ -200,7 +200,7 @@ proof fn lemma_dispatch(
     hide(run::empty);
     hide(dispatch::apply);
     hide(barrier::released);
-    hide(reserved);
+    hide(init_log::reserved);
     hide(shared_log::separated);
     hide(shared_log::bits);
     hide(shared_log::ideals);
@@ -279,7 +279,7 @@ pub proof fn lemma_read(
     hide(key);
     hide(reads);
     hide(barrier::released);
-    hide(reserved);
+    hide(init_log::reserved);
     hide(Request::supported);
     hide(keys);
     hide(after);
