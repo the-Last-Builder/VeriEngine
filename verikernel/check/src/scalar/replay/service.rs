@@ -77,6 +77,7 @@ pub(super) proof fn lemma_frame(
         execute(l, p, b, q, s.push(g)) == Some(t),
         0 <= g < z.xs.len() == z.views.len(),
     ensures
+        service(l, p, b, q, z, g) == Some(t),
         t.xs == z.xs.update(g, t.xs[g]),
         t.views == z.views.update(g, t.views[g]),
 {
