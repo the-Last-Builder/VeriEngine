@@ -21,6 +21,7 @@ use tile::{
 };
 use vstd::set_lib::*;
 
+pub mod arrival;
 mod controls;
 
 verus! {

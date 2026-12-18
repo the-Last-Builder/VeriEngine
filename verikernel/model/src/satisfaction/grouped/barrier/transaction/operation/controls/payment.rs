@@ -4,11 +4,6 @@ use credit::Fragment;
 
 verus! {
 
-pub(super) open spec fn arrival(a: Fetch) -> Step {
-    let s = spec_with_pc(a.thread(), a.thread().pc + 1);
-    Step::Arrive(s, spec_with_pc(s, s.pc + 1))
-}
-
 pub(super) open spec fn fragment(a: Fetch, lo: int, hi: int) -> Fragment {
     Fragment {
         ticket: Ticket { issuer: a.ctx().coords, ordinal: 0, address: 144, generation: 0 },
@@ -19,7 +14,7 @@ pub(super) open spec fn fragment(a: Fetch, lo: int, hi: int) -> Fragment {
 pub(super) open spec fn history_of(a: Fetch) -> Seq<Step> {
     seq![
         a.step(),
-        arrival(a),
+        arrival::step(a),
         Step::Complete(fragment(a, 0, 15)),
         Step::Complete(fragment(a, 15, 16)),
     ]
@@ -48,17 +43,11 @@ proof fn replay(g: Projection, a: Fetch, q: Request)
     hide(placement::binding);
     hide(credit::issue_load);
     hide(wait_layout);
-    let x = lemma_issue(g, a, q);
-    let first = seq![a.step()];
-    let t = spec_with_pc(a.thread(), 10);
-    assert(spec_state_well_formed(t));
-    assert(resolve_target(&g.launch, g.placement, t, target()) == Some(144int));
-    assert(phase::arrival(&g.launch, g.placement, t, g.lines[10]->Inst_inst, 144) == Some(
-        phase::Change::Arrive(16),
-    ));
-    let expect = first.push(arrival(a));
-    assert(expect.drop_last() =~= first);
-    let y = reached(g, expect)->Some_0;
+    let ticket = lemma_issue(g, a, q);
+    let r = fetch::dispatch(g, a, q);
+    assert(r.ledger.loads == ticket.loads);
+    let expect = seq![a.step(), arrival::step(a)];
+    let y = r.ledger;
     assert(reached(g, expect) == Some(y) && y.phase.pending == 0 && y.phase.debt == 16);
     let f = fragment(a, 0, 15);
     let last = fragment(a, 15, 16);
@@ -71,7 +60,6 @@ proof fn replay(g: Projection, a: Fetch, q: Request)
     let pre = h.take(3);
     assert(pre.drop_last() =~= expect);
     let z = reached(g, pre)->Some_0;
-    reveal_with_fuel(suffix, 3);
     assert(funded(g, expect));
     let partial = progress::lemma_advance(g, expect, y, f);
     assert(expect.push(Step::Complete(f)) =~= pre);
@@ -87,6 +75,7 @@ proof fn replay(g: Projection, a: Fetch, q: Request)
     assert(complete(g, h));
     let cut = lemma_prefix(g, h, 3);
     assert(cut == z && credit::outstanding(z.loads) == 1);
+    assert(expect.drop_last() =~= seq![a.step()]);
     assert(history::paid(expect, 0) == (Set::<int>::empty(), 0nat));
     assert(history::paid(pre, 0).0 =~= f.bytes);
 }

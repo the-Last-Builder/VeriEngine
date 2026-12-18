@@ -15,6 +15,7 @@ use crate::satisfaction::{
     },
 };
 use crate::warp::rounds::{self, words};
+use publication::producer;
 
 verus! {
 
@@ -59,11 +60,12 @@ spec fn program(coords: Arc<Vec<Reg32>>) -> Seq<FlatPtxLine> {
         inst(KernelInst::MbarrierWaitParity { target: target(), parity: parity(), pred: pred() }),
         FlatPtxLine::BranchIf { pred: pred(), negated: true, target_label: 11 },
         FlatPtxLine::Label { id: 14 },
+        FlatPtxLine::BranchIf { pred: pred(), negated: true, target_label: 11 },
         FlatPtxLine::Ret,
     ]
 }
 
-spec fn state(pc: nat, leader: bool) -> ThreadState {
+pub(super) open spec fn state(pc: nat, leader: bool) -> ThreadState {
     ThreadState {
         pc,
         p: seq![Some(leader)],
@@ -97,7 +99,7 @@ spec fn cta(coords: Arc<Vec<Reg32>>) -> Cta {
     }
 }
 
-spec fn live(leader: nat, peers: nat, round: nat) -> Live {
+pub(super) open spec fn live(leader: nat, peers: nat, round: nat) -> Live {
     let x = barrier::start(state(peers, false));
     let warp = rounds::WarpState {
         threads: x.group.warp.threads.update(0, state(leader, true)),
@@ -155,6 +157,7 @@ proof fn labels(coords: Arc<Vec<Reg32>>)
             let ls = program(coords);
             &&& spec_find_label(ls, 4) == Some(4nat) && spec_find_label(ls, 6) == Some(6nat)
             &&& spec_find_label(ls, 14) == Some(14nat) && wait_layout(ls, 11)
+            &&& spec_find_label(ls, 11) == Some(11nat)
         }),
 {
     reveal_with_fuel(spec_find_label_from, 16);
@@ -394,6 +397,70 @@ pub(super) proof fn published_load(
     assert(tile::request(op, inp, l, binding(), place(), g.lines, a.ctx(), t) == Some(q));
     assert(a.request(g) == Some(q));
     (g, a, q)
+}
+
+// At the load, peers take label 14. At the arrival they retain a
+// false predicate and take the back edge to 11. After a successful
+// test the same branch falls through to Ret for all lanes.
+pub(super) open spec fn peer_path(g: Projection, a: Fetch) -> bool {
+    &&& a.live == live(9, 14, 7)
+    &&& g.lines[14] == (FlatPtxLine::Label { id: 14 })
+    &&& g.lines[15] == (FlatPtxLine::BranchIf { pred: pred(), negated: true, target_label: 11 })
+    &&& g.lines[16] == FlatPtxLine::Ret
+    &&& spec_find_label(g.lines, 11) == Some(11nat)
+}
+
+pub(super) proof fn dispatch(g: Projection, a: Fetch, q: Request) -> (r: producer::Round)
+    requires
+        issued_at(g, a, q),
+    ensures
+        ({
+            let h = seq![a.step(), arrival::step(a)];
+            &&& r.live == live(11, 11, 9) && r.step == arrival::step(a)
+            &&& funded(g, h) && reached(g, h) == Some(r.ledger) && !complete(g, h)
+            &&& reached(g, seq![a.step()]) matches Some(first) && r.ledger == (Ledger {
+                phase: phase::Phase { pending: 0, debt: 16, ..g.initial },
+                ..first
+            })
+        }),
+{
+    hide(publication::request);
+    hide(spec_exec_inst);
+    hide(tile::request);
+    hide(placement::binding);
+    hide(payload::permitted);
+    hide(history::replay);
+    hide(suffix);
+    hide(wait_layout);
+    hide(barrier::fixed);
+    hide(producer::produce);
+    hide(credit::outstanding);
+    let b = a.publication.cta;
+    let s = spec_with_pc(a.thread(), 10);
+    assert(resolve_target(&g.launch, g.placement, s, target()) == Some(144int));
+    assert(phase::arrival(&g.launch, g.placement, s, g.lines[10]->Inst_inst, 144) == Some(
+        phase::Change::Arrive(16),
+    ));
+    lemma_int_range(4096, 4112);
+    assert(spec_state_well_formed(state(14, false)) && spec_state_well_formed(state(15, false)));
+    assert(producer::peers(b, a.live, 0, 0));
+    let r = producer::lemma_first(g, a.publication, a.prefix, a.live, 0, 0, q);
+    producer::lemma_produce(g, b, a.live, 0, 0, Seq::empty(), r);
+    assert(r.live.xs[0].group.warp.threads =~= live(10, 15, 8).xs[0].group.warp.threads);
+    assert(r.live.xs =~= live(10, 15, 8).xs);
+    assert(r.live == live(10, 15, 8));
+    assert(producer::peers(b, r.live, 0, 0));
+    // A peer that already reached Ret cannot supply the second edge.
+    let stopped = live(10, 16, 8);
+    assert(stopped.xs[0].group.warp.threads[1].pc == 16);
+    assert(!producer::peers(b, stopped, 0, 0));
+    let (first, next) = arrival::lemma_dispatch(g, a, q);
+    assert(first == r);
+    assert(reached(g, seq![a.step()]) == Some(first.ledger));
+    producer::lemma_produce(g, b, r.live, 0, 0, seq![a.step()], next);
+    assert(next.live.xs[0].group.warp.threads =~= live(11, 11, 9).xs[0].group.warp.threads);
+    assert(next.live.xs =~= live(11, 11, 9).xs);
+    next
 }
 
 } // verus!
