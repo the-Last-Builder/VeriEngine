@@ -225,6 +225,7 @@ pub(super) proof fn lemma_execution(
     hide(grid_completion);
     hide(rounds::returned);
     hide(joint::merged_words);
+    hide(joint::memory::framed);
     let contexts = grid_contexts(l, base, choices);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
@@ -251,21 +252,9 @@ pub(super) proof fn lemma_execution(
     lemma_grid_tracking(s, inp, l.params@, contexts, mem, ts, runs, w);
     lemma_complete(s, inp, ctx, events, w);
     lemma_writers(s, inp, contexts, runs, ends, w, f);
-    let (after, words) = joint::memory::lemma_completion(lines, contexts, init, ns, ends);
-    merge::lemma_merged_image(
-        s,
-        inp,
-        l.params@,
-        contexts,
-        lines,
-        init,
-        ns,
-        ends,
-        after,
-        words,
-        w,
-        f,
-    );
+    joint::memory::lemma_framed(lines, contexts, init, ns, ends);
+    let (after, words) = joint::memory::lemma_completion(init, ns, ends);
+    merge::lemma_merged_image(s, inp, l.params@, ctx, init, ns, ends, after, words, w, f);
     outputs::lemma_image(
         s,
         inp,
