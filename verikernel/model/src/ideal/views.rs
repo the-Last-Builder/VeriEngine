@@ -331,6 +331,10 @@ proof fn lemma_overwrite_run(ctx: ThreadContext)
         }),
 {
     hide(spec_step);
+    hide(spec_uninit_ints);
+    hide(spec_uninit_preds);
+    // Only the concrete steps and the byte comparison need the four map inserts.
+    hide(spec_store_u32_le);
     let lines = overwrite_lines();
     let states = overwrite_views();
     let init = states[0];
@@ -347,6 +351,7 @@ proof fn lemma_overwrite_run(ctx: ThreadContext)
         &&& spec_step(lines, ctx, end) == StepOutcome::Terminated(end)
     }) by {
         reveal(spec_step);
+        reveal(spec_store_u32_le);
         reveal_with_fuel(spec_first_uninit_byte, 5);
         assert(init.f.update(0, Some(0int)) =~= init.f);
         assert(spec_store_u32_le(init.mem, 4, 0) =~= init.mem);
@@ -369,6 +374,7 @@ proof fn lemma_overwrite_run(ctx: ThreadContext)
         events,
         a,
     ) by {
+        reveal(spec_store_u32_le);
         assert(writes_byte(events[1], a));
         assert(a == 4 || a == 5 || a == 6 || a == 7);
         assert(states[3].mem[a] == events[1].bytes[a - 4]);
