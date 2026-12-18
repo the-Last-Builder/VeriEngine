@@ -141,6 +141,68 @@ spec fn state(x: int) -> ThreadState {
     }
 }
 
+// Keep the signed tile coordinates and exact row arithmetic independent of
+// the register-map construction and the lookup of a placed descriptor.
+proof fn load_cells(q: Request)
+    requires
+        q.desc.map.box_dims@ == seq![8u32, 2u32],
+        q.desc.map.elem_strides@ == seq![1u32, 1u32],
+        q.desc.map.swizzle == SwizzleKind::Linear && q.desc.map.oob_zero,
+        q.barrier == Some(160int),
+        q.allocation.bytes == 32,
+        q.shape == seq![2int, 8int],
+        q.dtype == Storage::Bf16,
+        q.x == -1,
+        q.y == 0,
+        q.shared == 128,
+        q.allocation.base == 4096,
+    ensures
+        q.supported(),
+        q.bytes() == 32,
+{
+    assert(q.rows() == 2 && q.cols() == 8 && q.height() == 2 && q.pitch() == 8);
+    assert(q.supported());
+    assert(q.count() == 16);
+    assert(q.pitch() == 8 && q.width() == 2);
+    assert(footprint::position(q, 0)[1] == -1 && footprint::position(q, 8)[1] == -1);
+    assert(!inside(q.shape, footprint::position(q, 0)) && !inside(
+        q.shape,
+        footprint::position(q, 8),
+    ));
+    assert(footprint::global(q, 0) is None && footprint::global(q, 8) is None);
+    footprint::lemma_element(q, 1);
+    footprint::lemma_element(q, 15);
+    assert(inside(q.shape, footprint::position(q, 1)));
+    let last = footprint::lemma_box(q, 7, 1);
+    assert(q.cols() == 8 && last == 15);
+    assert(footprint::position(q, last) =~= seq![1int, 6int]);
+    assert(inside(q.shape, footprint::position(q, 15)));
+    assert(q.width() == 2 && q.pitch() == 8 && q.cols() == 8);
+    assert(footprint::global(q, 1) is Some && footprint::global(q, 15) is Some);
+    assert(1int / q.cols() == 0 && 1int % q.cols() == 1);
+    assert(15int / q.cols() == 1 && 15int % q.cols() == 7);
+    assert(footprint::global(q, 1) == Some(4096int));
+    assert(footprint::shared(q, 15) == 158 && footprint::global(q, 15) == Some(4124int));
+}
+
+proof fn store_cells(q: Request)
+    requires
+        q.supported(),
+        q.cols() == 8 && q.rows() == 2,
+        q.shape == seq![2int, 8int],
+        q.dtype == Storage::Bf16,
+        q.x == 0,
+        q.y == 0,
+        q.allocation.base == 4096,
+{
+    hide(Request::supported);
+    assert(q.count() == 16);
+    footprint::lemma_element(q, 15);
+    assert(q.pitch() == 8 && q.width() == 2);
+    assert(inside(q.shape, footprint::position(q, 15)));
+    assert(footprint::global(q, 15) == Some(4126int));
+}
+
 proof fn cells(
     op: &OpSpec,
     inp: &InputState,
@@ -188,6 +250,8 @@ proof fn cells(
         shared: 128,
         barrier: Some(160int),
     };
+    assert(q.desc.map == l.tensor_maps@[0]);
+    load_cells(q);
     assert(q.supported());
     assert(q.bytes() == 32);
     assert(owns(b, 2, q.allocation));
@@ -202,22 +266,11 @@ proof fn cells(
     assert(!(Request { shape: seq![2int, 4294967297int], ..q }).supported());
     let strict = Descriptor { map: CoreTensorMapDecl { oob_zero: false, ..q.desc.map }, ..q.desc };
     assert(!(Request { desc: strict, ..q }).supported());
-    assert(footprint::global(q, 0) is None && footprint::global(q, 8) is None);
-    footprint::lemma_element(q, 1);
-    footprint::lemma_element(q, 15);
-    assert(inside(q.shape, footprint::position(q, 1)));
-    let last = footprint::lemma_box(q, 7, 1);
-    assert(q.cols() == 8 && last == 15);
-    assert(footprint::position(q, last) =~= seq![1int, 6int]);
-    assert(inside(q.shape, footprint::position(q, 15)));
-    assert(footprint::global(q, 1) == Some(4096int));
-    assert(footprint::shared(q, 15) == 158 && footprint::global(q, 15) == Some(4124int));
     let out = seq![cvta(), store(coords)];
     assert(request(op, inp, l, b, p, out, ctx, s) is None);
     let store = request(op, inp, l, b, p, out, ctx, state(0));
     assert(store is Some && store->Some_0.barrier is None);
-    footprint::lemma_element(store->Some_0, 15);
-    assert(footprint::global(store->Some_0, 15) == Some(4126int));
+    store_cells(store->Some_0);
 }
 
 proof fn rank_one(m: CoreTensorMapDecl)

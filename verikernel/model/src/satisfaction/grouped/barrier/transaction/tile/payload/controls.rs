@@ -278,6 +278,10 @@ proof fn store_bytes(
     let out = service(op, inp, l, buffers(), place(), ls, ctx, s, smem, now);
     footprint::lemma_element(q, 0);
     lemma_byte(q, now, now, 0, 0);
+    assert(q.width() == 4 && q.cols() == 4 && q.pitch() == 8);
+    assert(inside(q.shape, position(q, 0)));
+    assert(global(q, 0) is Some);
+    assert(0int / q.cols() == 0 && 0int % q.cols() == 0);
     assert(global(q, 0) == Some(4100int));
     assert(writes(q, now).get(4100) == Some(17int) && g[4100] == 17);
     assert(effects_well_formed(op));
