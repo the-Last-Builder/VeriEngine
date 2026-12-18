@@ -11,6 +11,8 @@ use crate::warp::matrix::values::MatrixValues;
 use crate::warp::rounds::words::{self, Packed};
 use vstd::prelude::*;
 
+pub mod history;
+
 verus! {
 
 pub type Requests = spec_fn(Issue) -> Request;
