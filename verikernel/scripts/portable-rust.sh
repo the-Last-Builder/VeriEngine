@@ -38,13 +38,20 @@ case ${1-} in
         # Require every expected artifact. A missing target must fail, not
         # disappear from a glob or be assembled for a fallback architecture.
         for storage in F32 Bf16; do
-            for kernel in mma.sm_90 mma.sm_90a mma.sm_120 mma.sm_120a wgmma.sm_90a; do
+            for kernel in mma.sm_90 mma.sm_90a mma.sm_120 mma.sm_120a wgmma.sm_90a wgmma-split.sm_90a; do
                 arch=${kernel#*.}
                 file=panels/${kernel%%.*}.$storage.$arch.ptx
                 grep -Fqx ".target $arch" "$file"
                 echo "Assembling $file"
                 ptxas -arch="$arch" --warn-on-spills --warn-on-local-memory-usage \
-                    --warning-as-error -v -o /dev/null "$file"
+                    --warning-as-error -v -o /dev/null "$file" 2>&1 | tee "$file.log"
+                if [[ $kernel == wgmma-split.sm_90a ]]; then
+                    if grep -Fq C7520 "$file.log"; then
+                        echo "Unexpected WGMMA serialization in $file" >&2
+                        exit 1
+                    fi
+                    grep -Eq '^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' "$file.log"
+                fi
             done
         done
         ;;

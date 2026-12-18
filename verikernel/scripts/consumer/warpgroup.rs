@@ -568,6 +568,15 @@ pub(super) enum RingCase {
     MissingReuseWait,
     OmitLastPair,
     RepeatPanel4,
+    WaitBeforeB,
+    WaitBeforeBMissingReuseWait,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    None,
+    BeforeB,
+    AfterProxy,
 }
 
 type Acc<'k> = [Def<'k, RegF32>; 4];
@@ -601,7 +610,12 @@ impl<'k> Slot<'k> {
         })
     }
 
-    fn issue(self, k: &mut Kernel<'k>, d: Acc<'k>) -> Result<Acc<'k>> {
+    fn issue(self, k: &mut Kernel<'k>, d: Acc<'k>, fence: bool) -> Result<Acc<'k>> {
+        // Fence at the common issue site after reconvergence, rather than
+        // leaving ptxas to inject warpgroup.arrive across the producer branch.
+        if fence {
+            k.wgmma_fence()?;
+        }
         let d = k.wgmma_mma_async_ss_bf16(
             WgmmaAcc::InPlace(d),
             self.desc_a,
@@ -623,12 +637,24 @@ struct Inputs<'k> {
 }
 
 impl<'k> Inputs<'k> {
-    fn produce(&self, k: &mut Kernel<'k>, slot: Slot<'k>, start: Word<'k>) -> Result<()> {
+    fn publish(
+        &self,
+        k: &mut Kernel<'k>,
+        slot: Slot<'k>,
+        start: Word<'k>,
+        wait: Wait,
+        proxy: bool,
+    ) -> Result<()> {
         let delta = k.rd()?;
         let delta = k.mul_wide_u32(delta, start, element_bytes(self.storage))?;
         let [top_lo, top_hi] = panel(k, self.storage, self.top, delta)?;
         let [bottom_lo, bottom_hi] = panel(k, self.storage, self.bottom, delta)?;
         k.stmatrix_x4_b16(slot.store_a, [top_lo, top_hi, bottom_lo, bottom_hi], false)?;
+        // All four warps load, pack and store A. In the split schedule,
+        // retire the previous slot before branching to B's sole producer.
+        if wait == Wait::BeforeB {
+            k.wgmma_wait_group(0)?;
+        }
         k.if_else(
             self.producer,
             |k| {
@@ -636,11 +662,22 @@ impl<'k> Inputs<'k> {
                 k.stmatrix_x4_b16(slot.store_b, [lo, hi, lo, hi], false)
             },
             |_| Ok(()),
-        )
+        )?;
+        if proxy {
+            k.fence_proxy_async_shared_cta()?;
+        }
+        if wait == Wait::AfterProxy {
+            k.wgmma_wait_group(0)?;
+        }
+        k.bar_sync()
     }
 }
 
 pub(super) fn ring_submission(spec: &Frozen<product96::Definition>, case: RingCase) -> Submission {
+    build_ring(spec, case, true)
+}
+
+fn build_ring(spec: &Frozen<product96::Definition>, case: RingCase, suggest: bool) -> Submission {
     let launch = Launch {
         entry: "product96",
         target: TargetArch::Sm90a,
@@ -697,53 +734,60 @@ pub(super) fn ring_submission(spec: &Frozen<product96::Definition>, case: RingCa
                 64
             },
         )?;
-        inputs.produce(k, even, iv)?;
-        k.fence_proxy_async_shared_cta()?;
-        k.bar_sync()?;
+        inputs.publish(k, even, iv, Wait::None, true)?;
         let dst = [k.f32()?, k.f32()?, k.f32()?, k.f32()?];
         let [p, q, r, s] = dst.map(|reg| k.mov_f32(reg, 0));
-        k.wgmma_fence()?;
-
+        let split = matches!(
+            case,
+            RingCase::WaitBeforeB | RingCase::WaitBeforeBMissingReuseWait
+        );
+        let wait = if split {
+            Wait::BeforeB
+        } else {
+            k.wgmma_fence()?;
+            Wait::AfterProxy
+        };
         // At the head, even holds panel i/16 and D covers [0, i).
-        // Publish the other slot while the current group is outstanding.
+        // Fill at least A in the other slot while the group is outstanding.
         let (exit, ([], d)) =
             k.while_lt_u32(iv, limit, 32, ([], [p?, q?, r?, s?]), |k, i, ([], d)| {
                 let next = k.r()?;
-                let d = even.issue(k, d)?;
+                let d = even.issue(k, d, split)?;
                 let odd_start = k.add_u32(next, i, 16)?;
-                inputs.produce(k, odd, odd_start)?;
-                k.fence_proxy_async_shared_cta()?;
-                if case != RingCase::MissingReuseWait {
-                    k.wgmma_wait_group(0)?;
-                }
-                k.bar_sync()?;
+                let odd_wait = match case {
+                    RingCase::MissingReuseWait | RingCase::WaitBeforeBMissingReuseWait => {
+                        Wait::None
+                    }
+                    _ => wait,
+                };
+                inputs.publish(k, odd, odd_start, odd_wait, true)?;
 
-                let d = odd.issue(k, d)?;
+                let d = odd.issue(k, d, split)?;
                 let even_start = k.add_u32(next, i, 32)?;
-                inputs.produce(k, even, even_start)?;
-                if case != RingCase::MissingReuseProxy {
-                    k.fence_proxy_async_shared_cta()?;
-                }
-                k.wgmma_wait_group(0)?;
-                k.bar_sync()?;
+                inputs.publish(
+                    k,
+                    even,
+                    even_start,
+                    wait,
+                    case != RingCase::MissingReuseProxy,
+                )?;
                 Ok(([], d))
             })?;
 
         // Exit at K=64 with panel 4 ready. Refill odd one last time.
-        let d = even.issue(k, d)?;
+        let d = even.issue(k, d, split)?;
         let step = if case == RingCase::RepeatPanel4 {
             0
         } else {
             16
         };
         let last = k.add_u32(index, exit, step)?;
-        inputs.produce(k, odd, last)?;
-        k.fence_proxy_async_shared_cta()?;
+        inputs.publish(k, odd, last, wait, true)?;
+        let d = odd.issue(k, d, split)?;
         k.wgmma_wait_group(0)?;
-        k.bar_sync()?;
-        let d = odd.issue(k, d)?;
-        k.wgmma_wait_group(0)?;
-        k.hint(d[0]).represents(op.math().y, [0]);
+        if suggest {
+            k.hint(d[0]).represents(op.math().y, [0]);
+        }
 
         let first = k.mad_lo_u32(index, row, 8, pair)?;
         let offset = k.mul_wide_u32(bytes, first, width)?;
@@ -803,9 +847,28 @@ fn inspect_ring(candidate: &Submission, case: RingCase, storage: Storage) {
         },
         _ => None,
     });
+    let split = matches!(
+        case,
+        RingCase::WaitBeforeB | RingCase::WaitBeforeBMissingReuseWait
+    );
+    if case == RingCase::WaitBeforeB {
+        let mut pending = false;
+        for line in &module.lines {
+            match line {
+                FlatPtxLine::Inst {
+                    inst: WgmmaCommitGroup,
+                } => pending = true,
+                FlatPtxLine::Inst {
+                    inst: WgmmaWaitGroup { max_pending: 0 },
+                } => pending = false,
+                FlatPtxLine::BranchIf { .. } => assert!(!pending, "branch with outstanding group"),
+                _ => {}
+            }
+        }
+    }
     let mut slots = [None; 2];
     for stage in 0..4 {
-        let mut provider = || match ops.next() {
+        let provider = |op: Option<&KernelInst>| match op {
             Some(StMatrixX4B16 {
                 addr_r,
                 trans: false,
@@ -813,15 +876,25 @@ fn inspect_ring(candidate: &Submission, case: RingCase, storage: Storage) {
             }) => *addr_r,
             other => panic!("{case:?}: expected provider at stage {stage}, got {other:?}"),
         };
-        let stores = (provider(), provider());
+        let wait = stage != 0
+            && !(stage == 1
+                && matches!(
+                    case,
+                    RingCase::MissingReuseWait | RingCase::WaitBeforeBMissingReuseWait
+                ));
+        let a = provider(ops.next());
+        if wait && split {
+            assert_eq!(ops.next(), Some(&WgmmaWaitGroup { max_pending: 0 }));
+        }
+        let stores = (a, provider(ops.next()));
         if !(stage == 2 && case == RingCase::MissingReuseProxy) {
             assert_eq!(ops.next(), Some(&FenceProxyAsyncSharedCta));
         }
-        if stage != 0 && !(stage == 1 && case == RingCase::MissingReuseWait) {
+        if wait && !split {
             assert_eq!(ops.next(), Some(&WgmmaWaitGroup { max_pending: 0 }));
         }
         assert_eq!(ops.next(), Some(&BarSync));
-        if stage == 0 {
+        if stage == 0 || split {
             assert_eq!(ops.next(), Some(&WgmmaFence));
         }
         let desc = match ops.next() {
@@ -882,6 +955,23 @@ fn ring_decisions(storage: Storage) {
     assert_eq!(s, freeze_spec(spec.data()).unwrap());
     inspect_ring(&good, RingCase::Ordered, storage);
     super::save_panel("wgmma", storage, &checked_product(&good));
+
+    let split = ring_submission(&spec, RingCase::WaitBeforeB);
+    let (contract, program, launch) = split.frames();
+    assert_eq!((contract, launch), (s, l));
+    assert_ne!(program, p);
+    inspect_ring(&split, RingCase::WaitBeforeB, storage);
+    let plain = build_ring(&spec, RingCase::WaitBeforeB, false);
+    assert!(plain.hints().observations.is_empty());
+    assert_eq!(plain.frames(), split.frames());
+    super::save_panel("wgmma-split", storage, &checked_product(&split));
+
+    let missing = ring_submission(&spec, RingCase::WaitBeforeBMissingReuseWait);
+    assert_eq!((missing.frames().0, missing.frames().2), (s, l));
+    assert_ne!(missing.frames().1, program);
+    inspect_ring(&missing, RingCase::WaitBeforeBMissingReuseWait, storage);
+    expect_order(&missing, Error::Pending);
+
     // The two drain issues reuse D. The earlier definition covers only
     // [0, 80), even though the same register holds the full sum at exit.
     let mut hints = good.hints();
@@ -948,7 +1038,9 @@ fn ring_decisions(storage: Storage) {
                     "{pending:?}, expected arithmetic stop at {last}"
                 );
             }
-            RingCase::Ordered => unreachable!(),
+            RingCase::Ordered | RingCase::WaitBeforeB | RingCase::WaitBeforeBMissingReuseWait => {
+                unreachable!()
+            }
         }
     }
 }
