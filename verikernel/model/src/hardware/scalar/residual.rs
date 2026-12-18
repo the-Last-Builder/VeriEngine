@@ -7,6 +7,7 @@ use verimath_model::analysis::limits::*;
 use verimath_model::analysis::ring::{quotient::*, *};
 use verimath_model::analysis::*;
 
+pub mod accumulation;
 mod controls;
 
 verus! {
