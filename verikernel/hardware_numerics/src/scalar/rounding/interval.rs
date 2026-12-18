@@ -2,6 +2,8 @@
 //! enclosed value need not be rational. Ties are excluded at both ends.
 use super::*;
 
+pub mod completed;
+
 verus! {
 
 /// The exact adjacent midpoints of a positive finite code with two neighbors.
