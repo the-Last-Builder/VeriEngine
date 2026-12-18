@@ -43,18 +43,18 @@ pub(super) fn contains(writes: &Vec<Cell>, cell: Cell) -> (found: bool)
 
 fn supported(s: &OpSpec) -> (ok: bool)
     ensures
-        ok ==> static_f32(s) && effects_well_formed(s),
+        ok ==> static_vectors(s) && effects_well_formed(s),
 {
     let n = s.domain.buffers.len();
     let e = &s.effects;
     if e.access.len() != n || e.null_slot_protected.len() != n
-        || !matches!(vector_domain(s), VectorDomain::F32) {
+        || matches!(vector_domain(s), VectorDomain::Unsupported) {
         return false;
     }
     let mut b = 0;
     while b < n
         invariant
-            static_f32(s),
+            static_vectors(s),
             e == &s.effects,
             b <= n == s.domain.buffers.len() == e.access.len() == e.null_slot_protected.len(),
             forall|j: int|
@@ -71,7 +71,7 @@ fn supported(s: &OpSpec) -> (ok: bool)
 }
 
 pub open spec fn declared(s: &OpSpec, c: Cell) -> bool {
-    &&& static_f32(s)
+    &&& static_vectors(s)
     &&& c.buffer < s.domain.buffers@.len()
     &&& c.index < vector_len(s, c.buffer as int)
 }
@@ -80,7 +80,7 @@ pub open spec fn declared(s: &OpSpec, c: Cell) -> bool {
 // may be substituted only at a declared coordinate.
 pub(super) fn in_vector(s: &OpSpec, c: Cell) -> (ok: bool)
     ensures
-        static_f32(s) && ok ==> declared(s, c),
+        static_vectors(s) && ok ==> declared(s, c),
 {
     let b = c.buffer as usize;
     if b >= s.domain.buffers.len() {
@@ -144,7 +144,7 @@ pub fn record(s: &OpSpec, writes: &mut Vec<Cell>, cell: Cell, is_write: bool) ->
 }
 
 pub open spec fn covered(s: &OpSpec, writes: Seq<Cell>) -> bool {
-    &&& static_f32(s)
+    &&& static_vectors(s)
     &&& forall|c: Cell| required(s, c) ==> #[trigger] writes.contains(c)
 }
 
@@ -184,7 +184,7 @@ pub enum Gap {
 }
 
 /// Search at most one coordinate past the remaining number of stores, even
-/// when an output declares 2^32 words. A missing address is not a verdict.
+/// when an output declares 2^32 cells. A missing address is not a verdict.
 pub fn complete(s: &OpSpec, writes: &Vec<Cell>) -> (res: Result<(), Gap>)
     ensures
         res is Ok ==> covered(s, writes@),
@@ -197,7 +197,7 @@ pub fn complete(s: &OpSpec, writes: &Vec<Cell>) -> (res: Result<(), Gap>)
     let mut b = 0;
     while b < s.domain.buffers.len()
         invariant
-            static_f32(s),
+            static_vectors(s),
             effects_well_formed(s),
             b <= s.domain.buffers.len(),
             forall|c: Cell| c.buffer < b && required(s, c) ==> #[trigger] writes@.contains(c),
@@ -524,6 +524,26 @@ mod tests {
         assert!(record(&s, &mut w, cell(2, 1), true));
         assert_eq!(w, [cell(2, 2), cell(1, 1), cell(1, 0), cell(2, 1)]);
         assert_eq!(complete(&s, &w), Ok(()));
+    }
+
+    #[test]
+    fn mixed_storage_counts_cells_not_bytes() {
+        let mut s = spec();
+        s.domain.buffers[0].dtype = Storage::Bf16;
+        s.domain.buffers[2].dtype = Storage::Bf16;
+        let mut w = empty();
+        assert!(record(&s, &mut w, cell(0, u32::MAX), false));
+        assert!(!record(&s, &mut w, cell(2, 0), true));
+        for c in [cell(2, 1), cell(1, 0), cell(2, 2)] {
+            assert!(record(&s, &mut w, c, true));
+        }
+        assert!(!record(&s, &mut w, cell(2, 1), true));
+        assert_eq!(complete(&s, &w), Err(Gap::Missing(cell(1, 1))));
+        assert!(record(&s, &mut w, cell(1, 1), true));
+        assert_eq!(complete(&s, &w), Ok(()));
+        s.domain.buffers[0].dtype = Storage::F16;
+        assert!(!record(&s, &mut w, cell(0, 0), false));
+        assert_eq!(complete(&s, &w), Err(Gap::Inconsistent));
     }
 
     #[test]
