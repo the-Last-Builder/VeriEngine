@@ -135,7 +135,7 @@ pub(in crate::scalar) fn replay(
             Ghost(c as int),
             Ghost(done),
         ) {
-            Ok(next) => next,
+            Ok((next, _)) => next,
             Err(stop) => return Err((active, stop)),
         };
         proof {

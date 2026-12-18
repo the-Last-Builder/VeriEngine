@@ -130,8 +130,9 @@ pub(super) closed spec fn transfer(
     after: &Shared,
     k: usize,
     inst: KernelInst,
+    keys: Seq<Key>,
 ) -> bool {
-    exists|keys: Seq<Key>, data: &[[Float; 8]]| #[trigger]
+    exists|data: &[[Float; 8]]| #[trigger]
         issued(l, a, b, bank, next, before, after, k, inst, keys, data)
 }
 
@@ -149,8 +150,9 @@ pub(super) fn advance(
     ensures
         final(shared).valid(),
         out is Some ==> final(lanes).len() == 32 && final(pairs).len() == 32,
-        out is Some ==> (placement::matrix::address(FlatPtxLine::Inst { inst: *inst })
-            matches Some(addr) && providers::collected(l, old(lanes)@, addr, out->Some_0@)),
+        out is Some ==> (placement::matrix::address(FlatPtxLine::Inst { inst: *inst }) matches Some(
+            addr,
+        ) && providers::collected(l, old(lanes)@, addr, out->Some_0@)),
         out is Some ==> forall|bank: &[Vec<Option<[Float; 2]>>], next: &[Vec<Option<[Float; 2]>>]|
             bank@ == old(pairs)@ && next@ == final(pairs)@ ==> #[trigger] transfer(
                 l,
@@ -162,18 +164,7 @@ pub(super) fn advance(
                 final(shared),
                 k,
                 *inst,
-            ) && exists|data: &[[Float; 8]]| #[trigger] issued(
-                l,
-                old(lanes)@,
-                final(lanes)@,
-                bank,
-                next,
-                old(shared),
-                final(shared),
-                k,
-                *inst,
                 out->Some_0@,
-                data,
             ),
 {
     let (addr, store) = match inst {
@@ -217,22 +208,18 @@ pub(super) fn advance(
     }
     proof {
         assert forall|bank: &[Vec<Option<[Float; 2]>>], next: &[Vec<Option<[Float; 2]>>]|
-            bank@ == old(pairs)@ && next@ == pairs@ implies {
-            &&& #[trigger] transfer(l, old(lanes)@, lanes@, bank, next, old(shared), shared, k, *inst)
-            &&& exists|rows: &[[Float; 8]]| #[trigger] issued(
-                l,
-                old(lanes)@,
-                lanes@,
-                bank,
-                next,
-                old(shared),
-                shared,
-                k,
-                *inst,
-                keys@,
-                rows,
-            )
-        } by {
+            bank@ == old(pairs)@ && next@ == pairs@ implies #[trigger] transfer(
+            l,
+            old(lanes)@,
+            lanes@,
+            bank,
+            next,
+            old(shared),
+            shared,
+            k,
+            *inst,
+            keys@,
+        ) by {
             if store {
                 assert(transfer::gathered(bank, *inst, data@));
             } else {
@@ -442,6 +429,26 @@ proof fn lemma_frame(
     }
 }
 
+pub(super) open spec fn effect(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    line: FlatPtxLine,
+    keys: Seq<Key>,
+    e: Access,
+) -> bool {
+    let area = matrix::footprint(addresses::addrs(l, p, keys));
+    &&& addresses::located(l, p, keys)
+    &&& match line {
+        FlatPtxLine::Inst { inst: KernelInst::LdMatrixX4B16 { .. } } => {
+            e.reads == area && e.writes.dom() == Set::empty()
+        },
+        FlatPtxLine::Inst { inst: KernelInst::StMatrixX4B16 { .. } } => {
+            e.reads == Set::empty() && e.writes.dom() == area
+        },
+        _ => false,
+    }
+}
+
 /// The same transfer witnesses the placed instruction and the newly recorded
 /// issue. The incoming image is the one published *before* generation k.
 pub(super) proof fn lemma_step(
@@ -463,9 +470,10 @@ pub(super) proof fn lemma_step(
     i: Issue,
     k: usize,
     inst: KernelInst,
+    keys: Seq<Key>,
 ) -> (t: ValueTransfer)
     requires
-        transfer(l, a, b, bank, next, before, after, k, inst),
+        transfer(l, a, b, bank, next, before, after, k, inst, keys),
         placement::admissible(l, p),
         participants(contexts),
         contexts[0].target_arch == l.target_arch,
@@ -496,6 +504,13 @@ pub(super) proof fn lemma_step(
     ensures
         placement::matrix::step(l, p, lines, contexts, pre, bits(seen, k as nat), v) == Some(t),
         clear(seen, k as nat, footprint_at(inst, pre).0, footprint_at(inst, pre).1),
+        effect(
+            l,
+            p,
+            FlatPtxLine::Inst { inst },
+            keys,
+            record(k as nat, t.physical, t.values.shared),
+        ),
         events::represents(
             l,
             p,
@@ -539,7 +554,7 @@ pub(super) proof fn lemma_step(
     assert(full(pre)) by {
         reveal(values::represents);
     }
-    let (keys, data) = choose|keys: Seq<Key>, data: &[[Float; 8]]| #[trigger]
+    let data = choose|data: &[[Float; 8]]| #[trigger]
         issued(l, a, b, bank, next, before, after, k, inst, keys, data);
     let read = inst is LdMatrixX4B16;
     let addr = placement::matrix::address(FlatPtxLine::Inst { inst })->Some_0;
