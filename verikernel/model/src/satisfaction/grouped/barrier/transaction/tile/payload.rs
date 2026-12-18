@@ -11,6 +11,7 @@ use verimath_model::opspec::expr::*;
 use vstd::set_lib::*;
 
 mod controls;
+pub mod halves;
 pub mod lifetime;
 
 verus! {
