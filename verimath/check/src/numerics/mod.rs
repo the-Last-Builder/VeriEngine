@@ -11,6 +11,7 @@ mod minmax_op;
 mod mma_dot;
 mod mma_step;
 mod mul_op;
+pub mod policy;
 mod power;
 pub(crate) mod rat;
 mod rounded_spec;
