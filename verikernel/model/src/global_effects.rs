@@ -11,6 +11,7 @@ use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 use vstd::set_lib::*;
 
+pub mod cell;
 mod controls;
 
 verus! {
