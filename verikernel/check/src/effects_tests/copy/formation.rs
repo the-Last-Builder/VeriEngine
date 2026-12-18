@@ -2,6 +2,7 @@
 use super::grid::*;
 use super::math::*;
 use super::vector::*;
+use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;
 use verikernel_model::global_effects::*;
@@ -12,6 +13,7 @@ use verikernel_model::operational::*;
 use verikernel_model::satisfaction::binding::lemma_f32_vector_binding;
 use verikernel_model::satisfaction::grid::grid_return;
 use verikernel_model::satisfaction::*;
+use verimath_model::opspec::expr::buffer_dtype_at;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
@@ -39,9 +41,13 @@ proof fn lemma_vector_formation(
         !has_joint_site(kernel_lines(p)),
         grid_geometry(l),
         grid_register_budget(p, l),
+        cells::words::all(s),
         forall|inp: InputState| #[trigger]
             input_valid(s, &inp) ==> exists|base: ThreadContext, mem: Map<int, int>|
                 f32_binding(s, &inp, l.params@, base, mem),
+        forall|inp: InputState| #[trigger]
+            input_valid(s, &inp) ==> exists|base: ThreadContext, mem: Map<int, int>|
+                cells::binding(s, &inp, l.params@, base, mem),
 {
     hide(input_valid);
     hide(f32_binding);
@@ -49,6 +55,10 @@ proof fn lemma_vector_formation(
     hide(kernel_program_valid);
     lemma_vector_copy_valid(s, count);
     lemma_vector_copy_program_valid(p, l, stride);
+    assert forall|i: int| 0 <= i < s.domain.buffers@.len() implies #[trigger] buffer_dtype_at(s, i)
+        == verimath_model::opspec::Storage::F32 by {
+        assert(i == 0 || i == 1);
+    }
     assert(kernel_symbol(l.entry_name@));
     assert(kernel_symbol(l.params@[0].name@));
     assert(kernel_symbol(l.params@[1].name@));
@@ -69,6 +79,15 @@ proof fn lemma_vector_formation(
             thread_coords(l, 0),
             |_: nat| 0int,
         );
+    }
+    assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies exists|
+        base: ThreadContext,
+        mem: Map<int, int>,
+    |
+        cells::binding(s, &inp, l.params@, base, mem) by {
+        let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
+            f32_binding(s, &inp, l.params@, base, mem);
+        cells::lemma_f32_binding(s, &inp, l.params@, base, mem);
     }
 }
 
@@ -100,12 +119,13 @@ pub(super) proof fn lemma_vector_copy_launch(
         mem: Map<int, int>,
         choices: spec_fn(nat, nat) -> int,
     | #[trigger]
-        f32_binding(s, &inp, l.params@, base, mem) implies {
+        cells::binding(s, &inp, l.params@, base, mem) implies {
         let contexts = #[trigger] grid_contexts(l, base, choices);
         &&& contexts.len() == count
         &&& exists|ns: Seq<nat>, after: Map<int, int>|
             grid_return(s, p, &inp, contexts, mem, ns, after)
     } by {
+        cells::lemma_f32_binding(s, &inp, l.params@, base, mem);
         lemma_vector_copy_grid_return(s, p, l, count, &inp, base, mem, choices);
     }
 }
@@ -137,6 +157,7 @@ pub(super) proof fn lemma_vector_copy_bad_stride(
             let (inp, base, mem) = witness;
             &&& input_valid(s, &inp)
             &&& f32_binding(s, &inp, l.params@, base, mem)
+            &&& cells::binding(s, &inp, l.params@, base, mem)
             &&& forall|choices: spec_fn(nat, nat) -> int|
                 {
                     let contexts = #[trigger] grid_contexts(l, base, choices);
@@ -168,6 +189,7 @@ pub(super) proof fn lemma_vector_copy_bad_stride(
     assert(input_valid(s, &inp));
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
         f32_binding(s, &inp, l.params@, base, mem);
+    cells::lemma_f32_binding(s, &inp, l.params@, base, mem);
     assert forall|choices: spec_fn(nat, nat) -> int|
         {
             let contexts = #[trigger] grid_contexts(l, base, choices);
