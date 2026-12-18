@@ -1,4 +1,6 @@
-# VeriKernel architecture
+# VeriKernel architecture in this checkout
+
+For changes to the architecture, start with the [approved target](../../docs/verikernel.md) and [acceptance plan](../../docs/verikernel-execution.md). The package graph, local search and CLI below describe existing behavior. They are not the design for the new checker.
 
 VeriKernel separates human-reviewed declarative specifications from Verus-verified algorithms and untrusted input tools. There is no acceptance checker, verdict issuer or assembly path in the core API: `verikernel-certified` exposes verified components and a structural PTX encoder, and `verikernel-cli` only inspects frozen inputs.
 

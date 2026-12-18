@@ -5,6 +5,8 @@ description: Kernel authoring, VeriKernel input inspection, ABI checks and sandb
 
 # Kernel Engineering Skill (`templates/kernel/`)
 
+For VeriKernel work, start with the [approved authoring contract](../../../../../docs/verikernel.md#typed-ptx-and-hints). The [checkout guide](../../../../../verikernel/docs/development.md) describes the available tools. The standalone CUDA template is a separate development path, not a source of formally approved kernels.
+
 **Read the compiler-verified wire schema reference first**:
 - `veriengine/sdk/api/schemas.md` — Section 1 (`OpCandidate` / `OpPatch`) and Section 4 (embedded `StepGraph` IR wire types: `ModuleDecl`, `LocalTempDecl`, `LaunchSpec`, `LaunchAction`, `KernelArg`, `DimExpr`).
 
@@ -26,7 +28,7 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
 ## 3. Authoring & Verification Workflow
 
 1. **Inspect contract & hotspot**: Read `op_contract.json` and CUPTI `ProfileSummary` from `veriengine bench` to verify target shapes, dominant bottleneck (bandwidth vs compute vs launch bubble), and required numerical tolerances.
-2. **Compile to `.cubin`**: For VeriKernel inputs, follow the inspection workflow below; inspection does not certify a kernel. For a standalone CUDA C++ build, use `python3 build.py --arch sm_120 --src src/residual_add.cu --out-dir blobs`. A standalone build is not a VeriKernel proof or authorization. Package the exact cubin at `blobs/<sha256>` with its matching `candidate.json` (`OpCandidate`).
+2. **Compile to `.cubin`**: For a standalone CUDA C++ build, use `python3 build.py --arch sm_120 --src src/residual_add.cu --out-dir blobs`. Package the exact cubin at `blobs/<sha256>` with its matching `candidate.json` (`OpCandidate`). The current VeriKernel inspection command does not build or approve this artifact.
 3. **Static & Local Gate** (budget: <= 2 min): Run `python3 checks/local_unit.py` and `veriengine verify --candidate candidate.json`.
 4. **Subprocess Sandbox Screen** (budget: <= 30 s): Run `veriengine sandbox --candidate candidate.json --timeout-secs 30`. The disposable worker validates ELF/ABI/SASS and tests boundary shapes (`1`, mid, `max`) for crashes, illegal memory accesses, hangs, and `NaN`/`Inf` without loading model weights.
 5. **In-Situ Benchmark & Numerical Gate** (budget: <= 5 min):
@@ -36,9 +38,11 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
 
 ### VeriKernel inputs and inspection
 
-Read the [architecture](../../../../../verikernel/docs/architecture.md), [authoring API](../../../../../tools/ptx-dsl/PUBLIC_API.rs), and [development guide](../../../../../verikernel/docs/development.md). Keep the Rust math source and manifest independent of the implementation, and bind the exact entry, ABI, target, block, grid and pointer order in the launch JSON.
+**Target workflow:** bind the independently approved math definition and actual launch, then implement the kernel with Typed PTX and ordinary Rust helpers. Authors may attach readable, untrusted hints to explain mathematical correspondence, producer identity and relations worth tracking. No handwritten proofs, duplicate spec, external PTX certification or checker edits. Removing hints must leave the same program, launch, obligations and emitted PTX.
 
-Prefer the [Rust DSL](../../../../../tools/ptx-dsl/README.md) and `KernelBuilder::finish_with_hints()` for new kernels. It emits PTX and automatically preserves optional index, address, guard and loop candidates. Both are untrusted. Avoid `L_` symbols and use `if_then` for a guard without an else body: an explicit empty `if_else` emits an extra branch and label. Do not write proofs or hints by hand or pass the optional JSON to `inspect`. VeriKernel's `bind_ptx` checks complete canonical bytes once. On a match, reuse `BoundPtx::find_access` for indexed F32 queries with optional typed candidates, not JSON. Even an exact canonical byte match and a recognized access do not prove bounds, coverage or kernel correctness.
+**Current tools:** read the [generated authoring API](../../../../../tools/ptx-dsl/PUBLIC_API.rs) and [builder guide](../../../../../tools/ptx-dsl/README.md). `KernelBuilder::finish_with_hints()` automatically retains optional index, address, guard and loop candidates. The JSON is not the target typed hint API and is not an input to `inspect`. For the inspection fixture only, keep the Rust math source and manifest independent of the implementation, and bind the exact entry, ABI, target, block, grid and pointer order in the launch JSON.
+
+Avoid `L_` symbols and use `if_then` for a guard without an else body: an explicit empty `if_else` emits an extra branch and label. VeriKernel's `bind_ptx` checks complete canonical bytes once. On a match, reuse `BoundPtx::find_access` for indexed F32 queries with optional typed candidates, not JSON. Even an exact canonical byte match and a recognized access do not prove bounds, coverage or kernel correctness.
 
 For one element per thread in a 1D launch, pass the actual block width to `global_index_1d(block_x)` and the element size in bytes to `global_addr_1d`. The builder does not set or check the launch. Rule out duplicate indices and 32-bit wrap before widening, and guard the tail. The DSL's `vector_copy` example is outside the `inspect` subset.
 

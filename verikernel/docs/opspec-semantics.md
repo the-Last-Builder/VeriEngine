@@ -1,5 +1,7 @@
 # Declarative OpSpec semantics and Rust math frontend
 
+This is the **current reference** for semantic preservation and the inspection frontend. The [approved math authoring contract](../../docs/verikernel.md#verimath-and-authoring) replaces source interpretation with ordinary Rust construction. Preserve the obligations and counterexamples below, not a second authoring language.
+
 The mathematical contract is the immutable `OpSpec` data in [spec_model/src/opspec](../spec_model/src/opspec/) together with pure Verus `spec fn` definitions. No checker predicate, search procedure, simulation, digest or historical pass record is part of the specification. Machine-checked satisfiable examples and rejected counterexamples are in [certified/src/opspec_proof_tests.rs](../certified/src/opspec_proof_tests.rs); single-thread trace and memory-effect examples are in [certified/src/effects_tests.rs](../certified/src/effects_tests.rs). The current CLI freezes this data for inspection only; no executable verification or issuance path consumes it.
 
 ## Canonical structure

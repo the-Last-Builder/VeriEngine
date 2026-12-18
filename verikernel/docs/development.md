@@ -1,5 +1,7 @@
 # Development and CPU checks
 
+These commands apply to the **current checkout**. For migration tasks, read the [approved target](../../docs/verikernel.md) and [acceptance plan](../../docs/verikernel-execution.md) first. The inspection example is a diagnostic fixture, not a production path for external PTX.
+
 Run commands from the repository root; the root recipes and `./script/verify` use the pinned containers rather than host Rust or SMT toolchains.
 
 ## Gates and diagnostics
@@ -116,7 +118,7 @@ This is inspection only. It proves no specification obligation, issues no verdic
 
 ## Tools and CPU experiments
 
-For new PTX, prefer the [Rust DSL](../../tools/ptx-dsl/README.md) and `KernelBuilder::finish_with_hints()` to preserve optional address, guard and loop candidates automatically. No handwritten proofs or hints are needed. `inspect` does not read the JSON or accept the broader DSL instruction set.
+Use the [current Rust DSL](../../tools/ptx-dsl/README.md) for PTX development. `KernelBuilder::finish_with_hints()` captures optional index, address, guard and loop records automatically. `inspect` does not read the JSON or accept the broader DSL instruction set. The [target typed hints](../../docs/verikernel.md#typed-ptx-and-hints) may be supplied by authors or helpers; do not extend the row-based JSON protocol to implement them.
 
 `tools/ptx-dsl` and `tools/ptx-sim` are outside the five core crates and nothing in the core depends on them. The full gate includes their tests. To run them separately:
 

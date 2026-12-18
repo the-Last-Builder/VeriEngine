@@ -1,5 +1,7 @@
 # VeriKernel
 
+**Implementers:** read the [approved target](../docs/verikernel.md) and [migration and acceptance rules](../docs/verikernel-execution.md) first. This page describes the **current checkout**, not a requirement to preserve its parser, package names or hint format. The target uses VeriMath, Typed PTX only and optional author-written hints. Do not assume the target APIs are available here.
+
 VeriKernel is a Verus/Z3 specification and proof workspace for NVIDIA Hopper and Blackwell PTX. Its declarative crates define operator specifications, target numerical assumptions, PTX execution semantics and structural encoding. The current CLI only parses and prints frozen inputs: it does not verify a kernel, assign a verdict, assemble PTX, create attestations or authorize deployment.
 
 ## Crates and tools

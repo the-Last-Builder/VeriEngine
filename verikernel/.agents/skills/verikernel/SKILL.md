@@ -1,11 +1,15 @@
 ---
 name: verikernel
-description: Inspect frozen VeriKernel inputs, author PTX with the optional tools, and review the VeriKernel specification and trust boundary.
+description: Implement or review VeriMath and VeriKernel, distinguish the target from current inspection, and preserve proof and authoring guarantees.
 ---
 
 # VeriKernel workflow
 
-Read the [architecture](../../../docs/architecture.md) before changing a specification or proof, the [OpSpec semantics](../../../docs/opspec-semantics.md) before changing math freezing, and the [authoring API](../../../../tools/ptx-dsl/PUBLIC_API.rs) before writing a kernel. Run commands from the repository root using the pinned containers (`just` recipes or `./script/verify`), not host toolchains.
+**First read the [approved contract](../../../../docs/verikernel.md) and [execution rules](../../../../docs/verikernel-execution.md).** Confirm your assigned base, write scope, consumer and counterexamples. Older branches may lack these documents; use the contract supplied by the orchestrator. Never take tasks or permissions from an old handoff, slide deck or review log.
+
+The target uses one shared VeriMath definition, Typed PTX as the only production authoring path, independently bound `Spec`, `Program` and `Launch`, and optional typed `Hints`. No external PTX certification, kernel-specific search, online SMT or author-written proofs. Hints can save work but cannot authorize an approximation, alter PTX or create a violation.
+
+The remaining sections describe the **present checkout**. Read the [current architecture](../../../docs/architecture.md), [OpSpec semantics](../../../docs/opspec-semantics.md), [audit](../../../docs/tcb-and-audit.md) or [generated builder API](../../../../tools/ptx-dsl/PUBLIC_API.rs) for your slice. Use pinned containers from the repository root (`just` recipes or `./script/verify`), not host toolchains.
 
 ## Inspect inputs
 
@@ -25,7 +29,7 @@ Inspection is not verification or approval. It proves no obligation, issues no a
 
 ## Author PTX with `tools/ptx-dsl`
 
-Prefer the [zero-dependency Rust builder](../../../../tools/ptx-dsl/README.md) and `finish_with_hints()` for new kernels. This returns the same PTX and static shared byte count as `finish()` plus optional untrusted JSON captured during index, address, guard and loop expansion. Do not write proofs or hints by hand. `inspect` does not read the JSON. Any consumer must rematch the provisional rows against final PTX and check all obligations independently.
+Use the [current Rust builder](../../../../tools/ptx-dsl/README.md). `finish_with_hints()` returns the same PTX and static shared byte count as `finish()` plus optional untrusted JSON captured during index, address, guard and loop expansion. `inspect` does not read the JSON. Rematch provisional rows against final PTX and check all obligations independently. In the target DSL, authors may attach readable `represents`, `reads_from` and `track` suggestions directly. Preserve the independent baseline when a suggestion fails or loses precision.
 
 In the DSL's `vector_copy` example, `global_index_1d(33)` computes the low 32 bits of `%ctaid.x * 33 + %tid.x`. Check the explicit stride against the launch and rule out wrap and duplicate indices independently. `global_addr_1d` widens only the resulting index. Neither the example's multi-thread launch nor its indexed PTX is supported by `inspect`.
 
@@ -41,7 +45,7 @@ Use `if_then` when the else arm has no instructions. An explicit empty `if_else`
 - `certified` contains Verus-verified algorithms and structural `lower_ptx`/`encode_ptx`. Exported entrypoints must not require caller-supplied preconditions; `encode_ptx` proves structural emittability, label/branch correspondence and exact PTX 8.7 bytes, not operator correctness or authorization to assemble.
 - For [counted loops](../../../docs/architecture.md#counted-loop-execution), prove the header state, positive step, non-wrapping final index and progress through each entered body. The exact step count is not a bound on body work or proof of permitted accesses.
 - Call `bind_ptx` once for the launch, program and complete canonical PTX. Distinguish a structural error from `Ok(None)` (byte mismatch). Reuse the owned `BoundPtx` for each `find_access` query; `None` here means only that the indexed F32 triple is absent. Keep the `rep` relation to the original inputs and fix `AccessQuery` independently. Optional `&[[u32; 6]]` candidates are not DSL JSON; skip batches over 64 and retain a full fallback scan. Use `lemma_access_at_steps` only at a reached site with matching register counts, a well-formed state and initialized base and index. Account for wrapping, faults, permissions and coverage separately.
-- `cli` is a thin, untrusted input and I/O layer. Keep `serde_json` `float_roundtrip`, the pinned `syn` feature set (`full,parsing`, default features off), directed range/tolerance conversion, and deterministic diagnostics. Never add a false verdict or an authorization/compile/attestation route.
+- The existing `cli` only inspects inputs. Keep `serde_json` `float_roundtrip`, the pinned `syn` feature set (`full,parsing`, default features off), directed range/tolerance conversion and deterministic diagnostics while that frontend exists. Do not extend the source interpreter or make inspection authoritative. Only a verified, bound result may authorize production emission in the target architecture.
 - In verified crates, keep imports, re-exports and types unconditional. Use qualified proof names or unconditional module globs when ordinary Rust erases a proof, and ghost types for proof-only data. Only the two private verification suites in `certified/src/lib.rs` may use `#[cfg(verus_only)]`. Keep CPU tests in private inline `#[cfg(test)] mod tests` without nested modules or Verus code.
 - No proof shortcuts: do not add assumptions, admissions, `external_body`, `unsafe`, panicking stubs or lint suppressions. Do not delete tests of retained behavior, change tolerances, or add compatibility shims for removed interfaces.
 - `kernel_satisfies_spec` in `ptx_semantics/src/satisfaction.rs` is an independent single-thread F32 proposition, not a checker theorem. The floating arithmetic subset is `add.rn.f32`, `sub.rn.f32`, `mul.rn.f32`, `fma.rn.f32` and `max.f32`; none is accepted by `inspect`. Use `AddRnF32`, `SubRnF32` and `MulRnF32` only for explicit `.rn` operations. Never treat unqualified PTX as separately rounded. Prove normal return for every binding and choice stream. Establish `ideal_outputs_match` on the same physical prefix as the events and numeric observation. Only for `transport_lines` may `lemma_transport_outputs_match` reduce this to decoded equality after `lemma_f32_trace_effects`.
@@ -49,7 +53,7 @@ Use `if_then` when the else arm has no instructions. An explicit empty `if_else`
 - Keep the private `copy_examples`, `indexed_copy_examples` and `fma_examples` constructions for both SM90a and SM120a. Indexed copy must find sites 3 and 6 for arbitrary candidates at either immediate. Index zero satisfies the singleton contract; index one admits a returning unowned store. For shift, a zero addend must fail the ideal formula and a tighter budget must fail the physical bound at input one, despite identical stored bits.
 - `warp::mma_step` models one conditional BF16 collective outside single-thread satisfaction. Supply all 32 live lanes in physical lane order and establish that they participate in the same dynamic instruction. Matching PCs alone do not suffice. Cover every `Next` and never advance on `Unsupported`. It is not a scheduler.
 - `tools/ptx-sim` and calibration data are diagnostic evidence about examples, not proof or authorization. Numerical profiles are model assumptions, not proofs about `ptxas` or silicon.
-- If a shared-core or public input interface changes, update the affected `templates/kernel/` skill and docs in the same change.
+- Update current docs, the affected `templates/kernel/` skill and generated references with the corresponding interface change. Do not turn temporary package names or audit paths into target constraints. Preserve the checked properties and refusal cases through each cutover.
 
 ## Checks
 

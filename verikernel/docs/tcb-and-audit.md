@@ -1,5 +1,7 @@
 # Trusted boundary and audit
 
+This describes the **current** audit. The [target dependency boundaries](../../docs/verikernel.md#target-packages-and-trust-boundary) do not exempt new code from it. Migrate package and path checks with the corresponding sources and negative controls under the [integration rules](../../docs/verikernel-execution.md#integration-and-release).
+
 The audit separates **what is specified** from **how it is proved** and from what remains trusted. A successful proof cannot establish that a specification matches the intended mathematics or that physical hardware matches the model.
 
 ## Human-audited declarative sources

@@ -1,5 +1,7 @@
 # Authoring PTX with `verikernel-dsl`
 
+This is the **current builder**, not the target production format. For migration, see the [Typed PTX and hint contract](../../docs/verikernel.md#typed-ptx-and-hints). Retain instruction and scheduling freedom. Replace provisional row records with optional, readable suggestions attached to typed definitions; do not add a second emitter or a JSON proof protocol.
+
 Prefer the [typed Rust builder](PUBLIC_API.rs) for new kernels. It has no dependencies and can retain index, address, guard and loop structure as it emits PTX. Call `finish_with_hints()` to get PTX, the static shared byte count and optional JSON. Authors need not write proofs, supply hints or maintain another file. `finish()` returns just the same PTX and byte count.
 
 ```rust
