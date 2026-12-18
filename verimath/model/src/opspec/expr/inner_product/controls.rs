@@ -38,7 +38,15 @@ spec fn product() -> ProductSum {
 }
 
 spec fn factors() -> Factors {
-    Factors { left: |_: int| 3real, right: |i: int| if i == 0 { -1real } else { 2real } }
+    Factors {
+        left: |_: int| 3real,
+        right: |i: int|
+            if i == 0 {
+                -1real
+            } else {
+                2real
+            },
+    }
 }
 
 spec fn env(s: &OpSpec, input: &InputState) -> Environment {
@@ -72,7 +80,13 @@ proof fn operands(s: &OpSpec, input: &InputState)
         assert(e.at(f, result(4)) == Value::Int(i));
         assert(e.at(f, result(6)) == Value::Real(exact(3real)));
         assert(e.at(f, result(7)) == Value::Bool(i > 0));
-        assert(e.at(f, result(8)) == Value::Int(if i == 0 { -1 } else { 2 }));
+        assert(e.at(f, result(8)) == Value::Int(
+            if i == 0 {
+                -1
+            } else {
+                2
+            },
+        ));
     }
     assert(p.paired(e, xs, 0, 2));
     assert(e.at(e.locals, result(0)) == Value::Int(0));
@@ -94,7 +108,17 @@ proof fn signed_score(s: &OpSpec, input: &InputState) {
     assert(xs.prefix(0, 2) == (Number { x: 3real, mag: 9real, valid: true }));
     assert(e.at(e.locals, result(13)) == Value::Int(128));
     lemma_scaled_score(
-        e, p, xs, 0, 2, result(12), 128, result(13), result(14), result(15), result(16),
+        e,
+        p,
+        xs,
+        0,
+        2,
+        result(12),
+        128,
+        result(13),
+        result(14),
+        result(15),
+        result(16),
     );
     assert(e.at(e.locals, result(12)) == Value::Real(Number { x: 3real, mag: 9real, valid: true }));
     let r = Cut::point(128real).sqrt();

@@ -52,9 +52,21 @@ proof fn product_scale(x: real, y: real)
 {
     assert(abs(x * y) == abs(x) * abs(y)) by (nonlinear_arith)
         requires
-            abs(x) == (if x < 0real { -x } else { x }),
-            abs(y) == (if y < 0real { -y } else { y }),
-            abs(x * y) == (if x * y < 0real { -(x * y) } else { x * y }),
+            abs(x) == (if x < 0real {
+                -x
+            } else {
+                x
+            }),
+            abs(y) == (if y < 0real {
+                -y
+            } else {
+                y
+            }),
+            abs(x * y) == (if x * y < 0real {
+                -(x * y)
+            } else {
+                x * y
+            }),
     ;
 }
 
@@ -66,7 +78,9 @@ proof fn walk(e: Environment, p: ProductSum, xs: Factors, lo: int, i: int, end: 
         lo <= i <= end,
         value_valid(Value::Real(xs.prefix(lo, i))),
     ensures
-        e.steps(p.sum.step, i, end, Value::Real(xs.prefix(lo, i))) == Value::Real(xs.prefix(lo, end)),
+        e.steps(p.sum.step, i, end, Value::Real(xs.prefix(lo, i))) == Value::Real(
+            xs.prefix(lo, end),
+        ),
         value_valid(Value::Real(xs.prefix(lo, end))),
     decreases end - i,
 {
@@ -83,7 +97,12 @@ proof fn walk(e: Environment, p: ProductSum, xs: Factors, lo: int, i: int, end: 
         assert(xs.prefix(lo, i + 1) == acc.plus(exact(x * y)));
         assert(e.at(frame, p.sum.step) == next);
         assert(value_valid(next));
-        assert(e.steps(p.sum.step, i, end, Value::Real(acc)) == e.steps(p.sum.step, i + 1, end, next));
+        assert(e.steps(p.sum.step, i, end, Value::Real(acc)) == e.steps(
+            p.sum.step,
+            i + 1,
+            end,
+            next,
+        ));
         walk(e, p, xs, lo, i + 1, end);
     }
 }
@@ -170,7 +189,9 @@ pub proof fn lemma_scaled_score(
         e.seeded(fold, p.sum.step, lo, hi),
         width > 0,
         e.at(e.locals, width_id) == Value::Int(width),
-        node_at(e.nodes, dimension) == Some(Expr::Unary { unary_op: UnaryOp::ToReal, arg: width_id }),
+        node_at(e.nodes, dimension) == Some(
+            Expr::Unary { unary_op: UnaryOp::ToReal, arg: width_id },
+        ),
         node_at(e.nodes, divisor) == Some(Expr::Unary { unary_op: UnaryOp::Sqrt, arg: dimension }),
         node_at(e.nodes, score) == Some(
             Expr::Binary { binary_op: BinaryOp::Div, lhs: fold, rhs: divisor },
@@ -191,7 +212,9 @@ pub proof fn lemma_scaled_score(
     assert(e.at(e.locals, dimension) == d);
     assert(e.at(e.locals, divisor) == eval_unary(UnaryOp::Sqrt, d));
     assert(e.at(e.locals, score) == eval_binary(
-        BinaryOp::Div, e.at(e.locals, fold), e.at(e.locals, divisor),
+        BinaryOp::Div,
+        e.at(e.locals, fold),
+        e.at(e.locals, divisor),
     ));
     scale(xs.prefix(lo, hi), width as real);
 }
