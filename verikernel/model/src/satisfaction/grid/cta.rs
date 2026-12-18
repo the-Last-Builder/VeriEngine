@@ -6,7 +6,7 @@ use crate::launch::placement::{self, Placement};
 use crate::satisfaction::grouped::{
     self,
     barrier::{self, service, Cta},
-    realization::{self, Live, Requests},
+    realization::{self, dispatch::timeline, Live, Requests},
 };
 use crate::warp::rounds::WarpState;
 
@@ -146,6 +146,10 @@ pub open spec fn returned(
     &&& realization::execute(l, place, b, q, r.done) == Some(r.end)
     &&& grouped::finished(service::groups(r.end.xs))
     &&& r.end.xs.len() == warps(l)
+    &&& needs_packet(b.lines) ==> timeline::ordered(
+        b,
+        realization::trace(l, place, b, q, r.done)->Some_0,
+    )
 }
 
 pub open spec fn family(
