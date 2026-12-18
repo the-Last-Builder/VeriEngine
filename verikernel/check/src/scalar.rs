@@ -23,6 +23,7 @@ pub mod compare;
 pub mod float;
 pub mod coverage;
 pub mod image;
+pub mod gap;
 pub mod rounding;
 pub mod registers;
 
