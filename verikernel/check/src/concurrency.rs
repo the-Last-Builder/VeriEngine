@@ -1,7 +1,8 @@
-//! Verus-verified named warpgroup barrier partition exactness and `mbarrier` epoch/ring
-//! progress checkers for `verikernel-check`.
+//! Named barrier partitions and transaction-barrier phase progress.
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
+
+pub mod transaction;
 
 verus! {
 
@@ -13,20 +14,6 @@ pub struct NamedBarrierEpoch {
     pub expected_threads: u32,
     pub partition_counts: Vec<u32>,
     pub all_warp_uniform: bool,
-}
-
-/// Single `mbarrier` phase-parity, arrival-count, and transaction-byte completion obligation.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct MbarrierEpoch {
-    pub mb_id: u32,
-    pub initialized: bool,
-    pub fenced: bool,
-    pub active_parity: u8,
-    pub waited_parity: u8,
-    pub expected_arrivals: u32,
-    pub submitted_arrivals: u32,
-    pub expected_tx_bytes: u32,
-    pub submitted_tx_bytes: u32,
 }
 
 /// Pure specification sum of a sequence of `u32` partition thread counts.
@@ -54,13 +41,6 @@ pub open spec fn spec_named_barrier_progress(
         0 <= k < partition_counts.len() ==> (#[trigger] partition_counts[k]) > 0
             && partition_counts[k] % 32 == 0) && spec_sum_u32(partition_counts) == (
     expected_threads as int)
-}
-
-/// Well-formedness and progress condition for an `mbarrier.try_wait.parity` epoch.
-pub open spec fn spec_mbarrier_progress(ep: MbarrierEpoch) -> bool {
-    ep.initialized && ep.fenced && (ep.active_parity == 0 || ep.active_parity == 1)
-        && ep.active_parity == ep.waited_parity && ep.expected_arrivals > 0 && ep.submitted_arrivals
-        == ep.expected_arrivals && ep.submitted_tx_bytes == ep.expected_tx_bytes
 }
 
 /// Executable verified checker for named warpgroup/warp barrier partition exactness.
@@ -154,16 +134,6 @@ proof fn lemma_sum_monotone_suffix(s: Seq<u32>, k: int)
     }
 }
 
-/// Executable verified checker for `mbarrier` phase-parity, arrival-count, and tx-byte progress.
-pub fn check_mbarrier_epoch_progress(ep: &MbarrierEpoch) -> (res: bool)
-    ensures
-        res == spec_mbarrier_progress(*ep),
-{
-    ep.initialized && ep.fenced && (ep.active_parity == 0 || ep.active_parity == 1)
-        && ep.active_parity == ep.waited_parity && ep.expected_arrivals > 0 && ep.submitted_arrivals
-        == ep.expected_arrivals && ep.submitted_tx_bytes == ep.expected_tx_bytes
-}
-
 /// Computes the circular stage index `iter % stages` for an N-stage `mbarrier` pipeline ring.
 pub open spec fn mbarrier_ring_slot(iter: nat, stages: nat) -> nat {
     iter % stages
@@ -174,15 +144,14 @@ pub open spec fn mbarrier_ring_phase(iter: nat, stages: nat) -> nat {
     (iter / stages) % 2
 }
 
-/// Proves that consecutive wraps onto the same `mbarrier` ring slot (`iter` and `iter + stages`)
-/// land on the exact same slot with strictly opposite phase parities (preventing premature
-/// consumer reuse across ring wraps).
+/// Consecutive uses invert parity. Two wraps can still alias; parity is not an identity.
 pub proof fn lemma_mbarrier_ring_slot_phase_alternates(iter: nat, stages: nat)
     requires
         stages >= 1,
     ensures
         mbarrier_ring_slot(iter + stages, stages) == mbarrier_ring_slot(iter, stages),
         mbarrier_ring_phase(iter + stages, stages) != mbarrier_ring_phase(iter, stages),
+        (iter + stages) / stages == iter / stages + 1,
 {
     let q: int = (iter as int) / (stages as int);
     let r: int = (iter as int) % (stages as int);
@@ -196,13 +165,26 @@ pub proof fn lemma_mbarrier_ring_slot_phase_alternates(iter: nat, stages: nat)
     assert(((iter + stages) / stages) == (iter / stages) + 1);
 }
 
+/// The third visit to a slot must not consume the first visit's receipt.
+pub proof fn lemma_ring_reuses_bit(iter: nat, stages: nat)
+    requires
+        stages >= 1,
+    ensures
+        mbarrier_ring_slot(iter + stages + stages, stages) == mbarrier_ring_slot(iter, stages),
+        mbarrier_ring_phase(iter + stages + stages, stages) == mbarrier_ring_phase(iter, stages),
+        (iter + stages + stages) / stages == iter / stages + 2,
+{
+    lemma_mbarrier_ring_slot_phase_alternates(iter, stages);
+    lemma_mbarrier_ring_slot_phase_alternates(iter + stages, stages);
+}
+
 } // verus!
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn named_warpgroup_barrier_and_mbarrier_progress_checkers() {
+    fn named_warpgroup_barrier_partitions() {
         // 3 warpgroups = 384 threads: 1 TMA producer warpgroup (128) + 2 consumer warpgroups (256).
         assert!(check_named_barrier_partition(
             1,
@@ -249,36 +231,5 @@ mod tests {
             &vec![128, 128],
             false
         ));
-
-        // Mbarrier progress requires initialized, fenced, matching parity, arrival, and tx_bytes.
-        let good_mb = MbarrierEpoch {
-            mb_id: 0,
-            initialized: true,
-            fenced: true,
-            active_parity: 0,
-            waited_parity: 0,
-            expected_arrivals: 1,
-            submitted_arrivals: 1,
-            expected_tx_bytes: 16384,
-            submitted_tx_bytes: 16384,
-        };
-        assert!(check_mbarrier_epoch_progress(&good_mb));
-        assert!(!check_mbarrier_epoch_progress(&MbarrierEpoch {
-            waited_parity: 1,
-            ..good_mb
-        }));
-        assert!(!check_mbarrier_epoch_progress(&MbarrierEpoch {
-            submitted_arrivals: 0,
-            ..good_mb
-        }));
-        assert!(!check_mbarrier_epoch_progress(&MbarrierEpoch {
-            expected_arrivals: 0,
-            submitted_arrivals: 0,
-            ..good_mb
-        }));
-        assert!(!check_mbarrier_epoch_progress(&MbarrierEpoch {
-            submitted_tx_bytes: 8192,
-            ..good_mb
-        }));
     }
 }
