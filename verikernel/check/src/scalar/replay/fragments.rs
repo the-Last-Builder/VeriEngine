@@ -12,6 +12,7 @@ pub mod contraction;
 pub mod rows;
 pub mod exchange;
 pub mod values;
+pub mod accumulator;
 
 verus! {
 
