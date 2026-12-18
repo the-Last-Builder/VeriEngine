@@ -6,6 +6,9 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::*;
 use vstd::prelude::*;
 
+pub mod domain;
+pub mod formula;
+
 verus! {
 
 /// Indices refer to the submitted tables, not traversal or sorted positions.

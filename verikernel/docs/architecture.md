@@ -89,7 +89,7 @@ Reuse `bound.find_access(query, hints)` without lowering or encoding again. Neit
 
 ## Single-thread satisfaction subset
 
-For straight-line programs, [`scalar::lower`](../check/src/scalar.rs) checks the launch, register use, supported instructions and target restrictions. On success, the returned module refines the submitted program and its lines are exactly those used by the execution model. This does not prove that an access is safe, a formula is defined or the program implements it.
+For straight-line programs, [`scalar::prepare`](../check/src/scalar.rs) reads the three exact frames, indexes the outputs and checks the static F32 domain, numerical declarations, launch, register use and target restrictions. The returned module supplies both the execution lines and the canonical PTX bytes. Its binding includes the submitted objects: different site IDs can produce the same PTX, and changing the numerical contract need not change a single instruction. Preparation does not prove safe accesses, defined formulas or functional correctness. Its output is ordinary data, not assembly authorization.
 
 [`lemma_f32_buffers_binding`](../model/src/satisfaction/binding.rs) constructs a binding for each valid input and valid scalar launch when every buffer has rank one and length `1..=2^32`. Lengths may differ. Existence of a layout does not limit the execution proof to that layout.
 

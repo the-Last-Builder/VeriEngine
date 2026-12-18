@@ -2,15 +2,30 @@
 use crate::access::same_bytes;
 use crate::operands::{validate_program_regs_and_arch, OperandError};
 use crate::profile::hw_profile;
-use verikernel_format::emit::{byte_in_range, lower_ptx, EmitError};
+use verikernel_format::emit::{byte_in_range, lower_and_encode_ptx, EmitError};
+use verikernel_format::{launch::*, operator::*, program::*, WireError};
+use verikernel_model::encoding::*;
 use verikernel_model::hardware::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreLaunch, CoreParamKind, DimExpr};
 use verikernel_model::machine::*;
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::*;
+use verikernel_model::theorems::*;
+use verimath_check::graph::{domain::*, *};
+use verimath_check::numerics::policy::valid_policies;
+use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
+
+pub mod address;
+pub mod compare;
+pub mod float;
+pub mod coverage;
+pub mod image;
+pub mod gap;
+pub mod rounding;
+pub mod registers;
 
 verus! {
 
@@ -362,20 +377,21 @@ proof fn lemma_exact(p: &KernelProgram, l: &CoreLaunch, ast: VerifiedPtxModule)
     assert(ast.lines@ =~= lines);
 }
 
-/// Check static launch, operand and scalar support obligations and return the
-/// original PTX lowering. Success does not establish initialized reads, safe
-/// addresses, a well-formed math specification, or functional correctness.
-pub fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
-    VerifiedPtxModule,
+/// Check static scalar legality once, retaining exactly the lines encoded.
+/// No safety or functional judgment follows from this structural check.
+fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
+    (VerifiedPtxModule, Vec<u8>),
     LowerError,
 >)
     ensures
         res is Ok ==> {
-            let ast = res->Ok_0;
+            let (ast, bytes) = res->Ok_0;
             &&& f32_launch_valid(s, l)
             &&& kernel_program_valid(p, l)
             &&& spec_ast_refines_program(*l, *p, ast)
             &&& ast.lines@ == kernel_lines(p)
+            &&& bytes@ == spec_encode_ptx_module(*l, ast)
+            &&& spec_ptx_refines_program(*l, *p, bytes@)
         },
 {
     check_launch(s, l, p)?;
@@ -383,14 +399,90 @@ pub fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
     if let Err(e) = validate_program_regs_and_arch(p, l) {
         return Err(LowerError::Operand(e));
     }
-    let ast = match lower_ptx(l, p) {
-        Ok(ast) => ast,
+    let (ast, bytes) = match lower_and_encode_ptx(l, p) {
+        Ok(pair) => pair,
         Err(e) => return Err(LowerError::Emit(e)),
     };
     proof {
+        lemma_ast_refines_labels_unique_and_scoped(*l, *p, ast);
         lemma_exact(p, l, ast);
     }
-    Ok(ast)
+    Ok((ast, bytes))
+}
+
+/// The source of a preparation failure. Resource limits and missing support
+/// are not evidence of a malformed input or a behavior that violates the spec.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum PrepareError {
+    Spec(WireError),
+    Program(WireError),
+    Launch(WireError),
+    Graph(GraphError),
+    InvalidPolicies,
+    UnsupportedDomain,
+    Lower(LowerError),
+}
+
+/// Decoded inputs and their derived views. This is ordinary data, not a verdict.
+pub struct Prepared {
+    pub contract: OpSpec,
+    pub program: KernelProgram,
+    pub launch: CoreLaunch,
+    pub outputs: Vec<Option<usize>>,
+    pub module: VerifiedPtxModule,
+    pub ptx: Vec<u8>,
+}
+
+impl Prepared {
+    pub open spec fn bound(&self, s: Seq<u8>, p: Seq<u8>, l: Seq<u8>) -> bool {
+        &&& canonical_spec(self.contract, s)
+        &&& canonical_program(self.program, p)
+        &&& canonical_launch(self.launch, l)
+        &&& indexed(&self.contract, self.outputs@)
+        &&& numerics_well_formed(&self.contract)
+        &&& static_f32(&self.contract)
+        &&& f32_launch_valid(&self.contract, &self.launch)
+        &&& kernel_program_valid(&self.program, &self.launch)
+        &&& spec_ast_refines_program(self.launch, self.program, self.module)
+        &&& self.module.lines@ == kernel_lines(&self.program)
+        &&& self.ptx@ == spec_encode_ptx_module(self.launch, self.module)
+        &&& spec_ptx_refines_program(self.launch, self.program, self.ptx@)
+    }
+}
+
+/// Read each exact frame, including any trailing bytes, before inspecting the
+/// operator or launch. No Rust author code, PTX text or hint is an input here.
+pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareError>)
+    ensures
+        res is Ok ==> res->Ok_0.bound(s@, p@, l@),
+{
+    let contract = match read_spec(s) {
+        Ok(v) => v,
+        Err(e) => return Err(PrepareError::Spec(e)),
+    };
+    let program = match read_program(p) {
+        Ok(v) => v,
+        Err(e) => return Err(PrepareError::Program(e)),
+    };
+    let launch = match read_launch(l) {
+        Ok(v) => v,
+        Err(e) => return Err(PrepareError::Launch(e)),
+    };
+    let outputs = match index_outputs(&contract) {
+        Ok(v) => v,
+        Err(e) => return Err(PrepareError::Graph(e)),
+    };
+    if !valid_policies(&contract) {
+        return Err(PrepareError::InvalidPolicies);
+    }
+    if !supports_static_f32(&contract) {
+        return Err(PrepareError::UnsupportedDomain);
+    }
+    let (module, ptx) = match lower(&contract, &program, &launch) {
+        Ok(pair) => pair,
+        Err(e) => return Err(PrepareError::Lower(e)),
+    };
+    Ok(Prepared { contract, program, launch, outputs, module, ptx })
 }
 
 } // verus!
@@ -489,6 +581,64 @@ mod tests {
     }
 
     #[test]
+    fn exact_frames_do_not_substitute_for_each_other_or_for_the_contract() {
+        let (mut s, mut l) = inputs(TargetArch::Sm90a);
+        let mut p = program(vec![LoadParamU64 {
+            dst_rd: RD,
+            param_id: 1,
+        }]);
+        let (sb, pb, lb) = (
+            freeze_spec(&s).unwrap(),
+            freeze_program(&p).unwrap(),
+            freeze_launch(&l).unwrap(),
+        );
+        assert_eq!(
+            prepare(&lb, &pb, &sb).err(),
+            Some(PrepareError::Spec(WireError::InvalidTag))
+        );
+        assert_eq!(
+            prepare(&sb, &pb[..pb.len() - 1], &lb).err(),
+            Some(PrepareError::Program(WireError::Truncated))
+        );
+        let mut trailing = lb.clone();
+        trailing.push(0);
+        assert_eq!(
+            prepare(&sb, &pb, &trailing).err(),
+            Some(PrepareError::Launch(WireError::TrailingBytes))
+        );
+
+        let first = prepare(&sb, &pb, &lb).unwrap();
+        p.body[0] = KernelStmt::Inst {
+            site_id: 12,
+            inst: LoadParamU64 {
+                dst_rd: RD,
+                param_id: 1,
+            },
+        };
+        let revised = freeze_program(&p).unwrap();
+        let second = prepare(&sb, &revised, &lb).unwrap();
+        assert_ne!(pb, revised);
+        assert_eq!(first.ptx, second.ptx);
+        assert_ne!(first.program, second.program);
+
+        l.params.swap(0, 1);
+        assert_eq!(
+            prepare(&sb, &pb, &freeze_launch(&l).unwrap()).err(),
+            Some(PrepareError::Lower(LowerError::ParameterId { index: 0 }))
+        );
+        s.numerics.default_tolerance = None;
+        assert_eq!(
+            prepare(&freeze_spec(&s).unwrap(), &pb, &lb).err(),
+            Some(PrepareError::InvalidPolicies)
+        );
+        s.math.outputs[0].body.output = 1;
+        assert_eq!(
+            prepare(&freeze_spec(&s).unwrap(), &pb, &lb).err(),
+            Some(PrepareError::Graph(GraphError::OutputValue { index: 0 }))
+        );
+    }
+
+    #[test]
     fn direct_and_indexed_with_reuse_and_fma() {
         for arch in [
             TargetArch::Sm90,
@@ -560,7 +710,15 @@ mod tests {
                     val_f: F,
                 });
                 let p = program(body);
-                let ast = lower(&s, &p, &l).unwrap();
+                let frozen = prepare(
+                    &freeze_spec(&s).unwrap(),
+                    &freeze_program(&p).unwrap(),
+                    &freeze_launch(&l).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(frozen.outputs, [None, Some(0)]);
+                assert_eq!(frozen.ptx, verikernel_format::encode_ptx(&l, &p).unwrap());
+                let ast = frozen.module;
                 assert_eq!(ast.target_arch, arch);
                 assert_eq!(ast.entry_name, l.entry_name);
                 let expected = p
@@ -625,7 +783,7 @@ mod tests {
         }
         l.maxnreg = Some(24);
         p.reg_rd_count = 10;
-        assert_eq!(lower(&s, &p, &l).unwrap().maxnreg, Some(24));
+        assert_eq!(lower(&s, &p, &l).unwrap().0.maxnreg, Some(24));
         p.reg_h_count = 1;
         assert_eq!(
             lower(&s, &p, &l),
