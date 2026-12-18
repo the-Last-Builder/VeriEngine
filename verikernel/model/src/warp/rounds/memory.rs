@@ -1,6 +1,7 @@
 //! Lane-local global memory along a single history, before any conflict check or merge.
 use super::*;
 use crate::effects::*;
+use crate::footprint::*;
 use crate::global_effects::*;
 use crate::ideal::views::*;
 use crate::interference::*;
@@ -101,7 +102,49 @@ proof fn lemma_append_byte(
     }
 }
 
-/// A plain register clears the override at the resolved address.
+/// Event indices count accesses; step indices also count intervening rounds.
+pub open spec fn lane_events(events: Seq<MemoryEvent>, n: nat) -> bool {
+    forall|i: int|
+        0 <= i < events.len() ==> {
+            let e = #[trigger] events[i];
+            &&& valid_event_data(e)
+            &&& (e.width == 2 && e.addr % 2 == 0) || (e.width == 4 && e.addr % 4 == 0)
+            &&& e.step_index < n
+            &&& forall|j: int|
+                i < j < events.len() ==> e.step_index < #[trigger] events[j].step_index
+        }
+}
+
+proof fn lemma_append_event(prior: Seq<MemoryEvent>, e: MemoryEvent)
+    requires
+        lane_events(prior, e.step_index),
+        valid_event_data(e),
+        (e.width == 2 && e.addr % 2 == 0) || (e.width == 4 && e.addr % 4 == 0),
+    ensures
+        lane_events(prior.push(e), e.step_index + 1),
+{
+    let events = prior.push(e);
+    assert forall|i: int| 0 <= i < events.len() implies {
+        let f = #[trigger] events[i];
+        &&& valid_event_data(f)
+        &&& (f.width == 2 && f.addr % 2 == 0) || (f.width == 4 && f.addr % 4 == 0)
+        &&& f.step_index < e.step_index + 1
+        &&& forall|j: int| i < j < events.len() ==> f.step_index < #[trigger] events[j].step_index
+    } by {
+        if i < prior.len() {
+            assert(events[i] == prior[i]);
+            assert forall|j: int| i < j < events.len() implies events[i].step_index
+                < #[trigger] events[j].step_index by {
+                if j < prior.len() {
+                    assert(events[j] == prior[j]);
+                }
+            }
+        }
+    }
+}
+
+/// The original lane supplies both the fetched instruction and its operand.
+/// A plain F32 copy can clear the override; a narrowing store cannot.
 pub open spec fn store_source_at(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
@@ -114,9 +157,11 @@ pub open spec fn store_source_at(
     &&& e.is_write
     &&& spec_step_mem_event(lines, contexts[l], pre.threads[l], e.step_index) == Some(e)
     &&& spec_mem_event_fields(lines, contexts[l], pre.threads[l], e.step_index, e)
-    &&& match lines[e.pc as int] {
-        FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { val_f, .. } } => value
-            == pre.ideals[l].regs.get(val_f.id),
+    &&& spec_matches_attempt(lines, pre.threads[l], e.step_index, e)
+    &&& match lines[pre.threads[l].pc as int] {
+        FlatPtxLine::Inst { inst } => store_provenance(inst, pre.threads[l], pre.ideals[l]) == Some(
+            value,
+        ),
         _ => false,
     }
 }
@@ -160,31 +205,21 @@ pub proof fn lemma_history_lane_memory(
     ensures
         ({
             let end = states[n as int];
-            &&& spec_state_well_formed(end.threads[l])
+            &&& full(end) && spec_state_well_formed(end.threads[l])
             &&& trace_byte_effect(init.mem, end.threads[l].mem, end.traces[l], a)
-            &&& forall|i: int|
-                0 <= i < end.traces[l].len() ==> {
-                    let e = #[trigger] end.traces[l][i];
-                    &&& valid_event_data(e)
-                    &&& e.width == 4 && e.addr % 4 == 0 && e.step_index < n
-                }
+            &&& lane_events(end.traces[l], n)
+            &&& cell::last_start(end.traces[l], a, last)
             &&& match last {
-                None => !end.ideals[l].words.dom().contains(a) && (a % 4 == 0
-                    ==> !thread_writes_byte(end.traces, l, a)),
-                Some(i) => {
-                    &&& a % 4 == 0
-                    &&& f32_store_at(end.traces[l], i, a)
-                    &&& latest_store(end.traces, l, i, a)
-                    &&& history_store_source(
-                        lines,
-                        contexts,
-                        states,
-                        l,
-                        i,
-                        end.traces[l][i],
-                        end.ideals[l].words.get(a),
-                    )
-                },
+                None => !end.ideals[l].words.dom().contains(a),
+                Some(i) => history_store_source(
+                    lines,
+                    contexts,
+                    states,
+                    l,
+                    i,
+                    end.traces[l][i],
+                    end.ideals[l].words.get(a),
+                ),
             }
         }),
     decreases n,
@@ -193,6 +228,7 @@ pub proof fn lemma_history_lane_memory(
     hide(ideal_step);
     hide(spec_step_mem_event);
     hide(history_store_source);
+    hide(store_provenance);
     // Keep the same history throughout induction, exposing only the current
     // edge so that indexing a state cannot recursively unfold later edges.
     hide(history);
@@ -226,15 +262,8 @@ pub proof fn lemma_history_lane_memory(
             if let Some(e) = spec_step_mem_event(lines, ctx, s, k) {
                 let j = prior.len() as int;
                 assert(events[j] == e);
-                assert forall|i: int| 0 <= i < events.len() implies {
-                    let f = #[trigger] events[i];
-                    &&& valid_event_data(f)
-                    &&& f.width == 4 && f.addr % 4 == 0 && f.step_index < n
-                } by {
-                    if i < j {
-                        assert(events[i] == prior[i]);
-                    }
-                }
+                lemma_append_event(prior, e);
+                cell::lemma_append(prior, a, last, e);
                 if e.is_write && e.addr == a {
                     assert(history_store_source(
                         lines,
@@ -249,13 +278,8 @@ pub proof fn lemma_history_lane_memory(
                     }
                     Some(j)
                 } else {
-                    // A different aligned word cannot overlap any part of this word.
-                    assert(a % 4 == 0 ==> !writes_byte(e, a));
                     if let Some(i) = last {
                         assert(events[i] == prior[i]);
-                        lemma_append_suffix(prior, e, a, i + 1);
-                    } else if a % 4 == 0 {
-                        lemma_append_suffix(prior, e, a, 0);
                     }
                     last
                 }
@@ -351,31 +375,18 @@ pub proof fn lemma_lane_memory(
     ensures
         spec_state_well_formed(end.threads[l]),
         trace_byte_effect(init.mem, end.threads[l].mem, end.traces[l], a),
-        forall|i: int|
-            0 <= i < end.traces[l].len() ==> {
-                let e = #[trigger] end.traces[l][i];
-                &&& valid_event_data(e)
-                &&& e.width == 4 && e.addr % 4 == 0 && e.step_index < n
-            },
+        lane_events(end.traces[l], n),
+        cell::last_start(end.traces[l], a, last),
         match last {
-            None => !end.ideals[l].words.dom().contains(a) && (a % 4 == 0 ==> !thread_writes_byte(
-                end.traces,
+            None => !end.ideals[l].words.dom().contains(a),
+            Some(i) => store_source(
+                lines,
+                contexts,
+                init,
                 l,
-                a,
-            )),
-            Some(i) => {
-                &&& a % 4 == 0
-                &&& f32_store_at(end.traces[l], i, a)
-                &&& latest_store(end.traces, l, i, a)
-                &&& store_source(
-                    lines,
-                    contexts,
-                    init,
-                    l,
-                    end.traces[l][i],
-                    end.ideals[l].words.get(a),
-                )
-            },
+                end.traces[l][i],
+                end.ideals[l].words.get(a),
+            ),
         },
 {
     hide(path);
@@ -422,12 +433,11 @@ pub proof fn lemma_prefix_memory(
                 a,
             ),
         forall|l: int, a: int|
-            0 <= l < 32 && #[trigger] end.ideals[l].words.dom().contains(a) ==> {
-                &&& a % 4 == 0
-                &&& thread_writes_byte(end.traces, l, a)
-                &&& exists|i: int| #[trigger]
-                    latest_store(end.traces, l, i, a) && f32_store_at(end.traces[l], i, a)
-            },
+            0 <= l < 32 && #[trigger] end.ideals[l].words.dom().contains(a) ==> thread_writes_byte(
+                end.traces,
+                l,
+                a,
+            ),
 {
     hide(trace_byte_effect);
     hide(store_source);
@@ -448,15 +458,14 @@ pub proof fn lemma_prefix_memory(
         lemma_lane_memory(lines, contexts, init, n, end, l, a);
     }
     assert forall|l: int, a: int|
-        0 <= l < 32 && #[trigger] end.ideals[l].words.dom().contains(a) implies {
-        &&& a % 4 == 0
-        &&& thread_writes_byte(end.traces, l, a)
-        &&& exists|i: int| #[trigger]
-            latest_store(end.traces, l, i, a) && f32_store_at(end.traces[l], i, a)
-    } by {
+        0 <= l < 32 && #[trigger] end.ideals[l].words.dom().contains(a) implies thread_writes_byte(
+        end.traces,
+        l,
+        a,
+    ) by {
         let last = lemma_lane_memory(lines, contexts, init, n, end, l, a);
         assert(last is Some);
-        assert(latest_store(end.traces, l, last->Some_0, a));
+        assert(writes_byte(end.traces[l][last->Some_0], a));
     }
 }
 

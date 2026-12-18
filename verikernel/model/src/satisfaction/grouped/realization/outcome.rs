@@ -5,8 +5,6 @@ use super::{dispatch as physical, history, *};
 use crate::dispatch::*;
 use crate::effects::*;
 use crate::global_effects::*;
-use crate::ideal::*;
-use crate::interference::*;
 use crate::operational::*;
 use crate::warp::rounds::{self, memory, WarpState};
 
@@ -136,68 +134,6 @@ pub proof fn lemma_eventual_return(
     }
 }
 
-/// Only an ordinary step can append an event. Its round is strictly later
-/// than every prior event, even across intervening transparent rounds.
-proof fn lemma_order(b: Cta, g: int, ws: Seq<WarpState>, lane: int, n: nat)
-    requires
-        memory::history(b.lines, grouped::members(b.contexts, g), b.init, ws),
-        0 <= lane < 32,
-        n < ws.len(),
-    ensures
-        rounds::full(ws[n as int]),
-        ({
-            let events = ws[n as int].traces[lane];
-            &&& forall|i: int| 0 <= i < events.len() ==> #[trigger] events[i].step_index < n
-            &&& forall|i: int, j: int|
-                0 <= i < j < events.len() ==> #[trigger] events[i].step_index
-                    < #[trigger] events[j].step_index
-        }),
-    decreases n,
-{
-    hide(memory::history);
-    hide(spec_step);
-    hide(ideal_step);
-    hide(spec_step_mem_event);
-    hide(spec_mem_event_fields);
-    let post = ws[n as int];
-    if n == 0 {
-        assert(post == rounds::start(b.init)) by {
-            reveal(memory::history);
-        }
-    } else {
-        let k = (n - 1) as nat;
-        let pre = ws[k as int];
-        let c = grouped::members(b.contexts, g);
-        lemma_order(b, g, ws, lane, k);
-        assert(rounds::ordinary(b.lines, c, k, pre, post) || memory::transparent(pre, post)) by {
-            reveal(memory::history);
-        }
-        if !memory::transparent(pre, post) {
-            let s = pre.threads[lane];
-            assert(spec_step(b.lines, c[lane], s) is Next);
-            if let Some(e) = spec_step_mem_event(b.lines, c[lane], s, k) {
-                lemma_step_mem_event_fields(b.lines, c[lane], s, k, e);
-                let prior = pre.traces[lane];
-                let events = post.traces[lane];
-                assert forall|i: int| 0 <= i < events.len() implies #[trigger] events[i].step_index
-                    < n by {
-                    if i < prior.len() {
-                        assert(events[i] == prior[i]);
-                    }
-                }
-                assert forall|i: int, j: int|
-                    0 <= i < j < events.len() implies #[trigger] events[i].step_index
-                    < #[trigger] events[j].step_index by {
-                    assert(events[i] == prior[i]);
-                    if j < prior.len() {
-                        assert(events[j] == prior[j]);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// The byte frame, ordered accesses and last store are all for the same
 /// reached warp, before any grid merge.
 pub open spec fn lane_memory(
@@ -212,22 +148,9 @@ pub open spec fn lane_memory(
     &&& rounds::full(w)
     &&& spec_state_well_formed(w.threads[lane])
     &&& trace_byte_effect(b.init.mem, w.threads[lane].mem, events, a)
-    &&& forall|i: int|
-        0 <= i < events.len() ==> {
-            let e = #[trigger] events[i];
-            &&& valid_event_data(e)
-            &&& e.width == 4 && e.addr % 4 == 0 && e.step_index < x.round
-            &&& forall|j: int|
-                i < j < events.len() ==> e.step_index < #[trigger] events[j].step_index
-        }
-    &&& match last {
-        None => !w.ideals[lane].words.dom().contains(a) && (a % 4 == 0 ==> !thread_writes_byte(
-            w.traces,
-            lane,
-            a,
-        )),
-        Some(i) => a % 4 == 0 && f32_store_at(events, i, a) && latest_store(w.traces, lane, i, a),
-    }
+    &&& memory::lane_events(events, x.round)
+    &&& cell::last_start(events, a, last)
+    &&& last is None ==> !w.ideals[lane].words.dom().contains(a)
 }
 
 pub(super) proof fn lemma_project(
@@ -246,11 +169,19 @@ pub(super) proof fn lemma_project(
         0 <= lane < 32,
     ensures
         lane_memory(b, x, lane, a, last),
+        last matches Some(i) ==> memory::history_store_source(
+            b.lines,
+            grouped::members(b.contexts, g),
+            ws,
+            lane,
+            i,
+            x.warp.traces[lane][i],
+            x.warp.ideals[lane].words.get(a),
+        ),
 {
     hide(memory::history);
     hide(memory::history_store_source);
     hide(trace_byte_effect);
-    lemma_order(b, g, ws, lane, x.round);
     memory::lemma_history_lane_memory(
         b.lines,
         grouped::members(b.contexts, g),
@@ -262,8 +193,101 @@ pub(super) proof fn lemma_project(
     )
 }
 
+/// Match committed snapshots to the recorded service prestates, including
+/// nonleader rounds. A terminal service adds a record but not a round.
+proof fn lemma_recorded(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    b: Cta,
+    q: Requests,
+    s: Seq<int>,
+    t: physical::run::Trace,
+    g: int,
+) -> (ws: Seq<WarpState>)
+    requires
+        physical::run::steps(l, p, b, q, physical::run::empty(initial(b)), s) == Some(t),
+        0 <= g < b.warps,
+    ensures
+        t.live.xs.len() == t.paths.len() == b.warps,
+        memory::history(b.lines, grouped::members(b.contexts, g), b.init, ws),
+        ({
+            let x = t.live.xs[g].group;
+            &&& !(x.status is Fault)
+            &&& ws.len() == x.round + 1 && ws.last() == x.warp
+            &&& t.paths[g].len() == x.round + if x.status is Retired {
+                1int
+            } else {
+                0int
+            }
+            &&& forall|k: int|
+                0 <= k < x.round ==> {
+                    let pre = (#[trigger] t.paths[g][k]).group;
+                    pre.round == k && pre.warp == ws[k]
+                }
+        }),
+    decreases s.len(),
+{
+    hide(memory::history);
+    hide(packet::handles);
+    hide(packet::service);
+    hide(service);
+    hide(grouped::terminal);
+    hide(rounds::ordinary);
+    hide(memory::transparent);
+    hide(warpgroup::width);
+    if s.len() == 0 {
+        let ws = seq![rounds::start(b.init)];
+        reveal(memory::history);
+        ws
+    } else {
+        let r = physical::run::steps(
+            l,
+            p,
+            b,
+            q,
+            physical::run::empty(initial(b)),
+            s.drop_last(),
+        )->Some_0;
+        let prior = lemma_recorded(l, p, b, q, s.drop_last(), r, g);
+        let y = t.live;
+        let h = s.last();
+        history::transition::lemma_step(l, p, b, q, r.live, h, y, g);
+        let ws = history::transition::lemma_extend(l, p, b, q, r.live, h, y, g, prior);
+        assert forall|k: int| 0 <= k < y.xs[g].group.round implies {
+            let pre = (#[trigger] t.paths[g][k]).group;
+            pre.round == k && pre.warp == ws[k]
+        } by {
+            if k < r.live.xs[g].group.round {
+                assert(t.paths[g][k] == r.paths[g][k]);
+                assert(ws[k] == prior[k]);
+            } else {
+                assert(k == r.live.xs[g].group.round);
+                assert(t.paths[g][k] == r.live.xs[g]);
+                assert(ws[k] == prior.last());
+            }
+        }
+        ws
+    }
+}
+
+pub open spec fn logged_source(
+    b: Cta,
+    t: physical::run::Trace,
+    g: int,
+    lane: int,
+    i: int,
+    e: MemoryEvent,
+    value: Option<real>,
+) -> bool {
+    let k = e.step_index as int;
+    let pre = t.paths[g][k].group;
+    &&& 0 <= g < t.paths.len() && k < t.paths[g].len()
+    &&& pre.round == k && pre.warp.traces[lane].len() == i
+    &&& memory::store_source_at(b.lines, grouped::members(b.contexts, g), pre.warp, lane, e, value)
+}
+
 /// The final lane's global bytes and ordered accesses, before any grid merge.
-/// `last` identifies the last F32 store starting at `a`, if there was one.
+/// `last` identifies the last store starting at `a`, if there was one.
 pub proof fn lemma_lane_memory(
     l: &CoreLaunch,
     p: placement::Placement,
@@ -284,14 +308,32 @@ pub proof fn lemma_lane_memory(
     ensures
         end.xs.len() == b.warps,
         lane_memory(b, end.xs[g].group, lane, a, last),
+        last matches Some(i) ==> logged_source(
+            b,
+            trace(l, p, b, q, done)->Some_0,
+            g,
+            lane,
+            i,
+            end.xs[g].group.warp.traces[lane][i],
+            end.xs[g].group.warp.ideals[lane].words.get(a),
+        ),
 {
     hide(physical::run::steps);
     hide(memory::history);
-    hide(lane_memory);
+    hide(memory::store_source_at);
+    hide(rounds::ordinary);
     hide(placement::admissible);
     hide(fixed);
     let t = trace(l, p, b, q, done)->Some_0;
-    history::transition::lemma_lane_memory(l, p, b, q, initial(b), done, t, g, lane, a)
+    let ws = lemma_recorded(l, p, b, q, done, t, g);
+    let x = end.xs[g].group;
+    let last = lemma_project(b, g, ws, x, lane, a);
+    if let Some(i) = last {
+        let k = x.warp.traces[lane][i].step_index as int;
+        assert(k < x.round);
+        assert(t.paths[g][k].group.warp == ws[k]);
+    }
+    last
 }
 
 } // verus!

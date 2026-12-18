@@ -31,31 +31,23 @@ pub proof fn lemma_lane_frame(
             &&& spec_state_well_formed(ends[g].threads[l])
             &&& forall|b: int| #[trigger]
                 trace_byte_effect(init.mem, ends[g].threads[l].mem, events, b)
-            &&& forall|i: int|
-                0 <= i < events.len() ==> {
-                    let e = #[trigger] events[i];
-                    &&& valid_event_data(e)
-                    &&& e.width == 4 && e.addr % 4 == 0 && e.step_index < ns[g]
-                }
-            &&& lane_ideal(ends, t).words.dom().contains(a) ==> a % 4 == 0 && thread_writes_byte(
+            &&& lane_events(events, ns[g])
+            &&& lane_ideal(ends, t).words.dom().contains(a) ==> thread_writes_byte(
                 traces(ends),
                 t,
                 a,
             )
+            &&& cell::last_start(events, a, last)
             &&& match last {
-                None => a % 4 == 0 ==> !thread_writes_byte(traces(ends), t, a),
-                Some(i) => {
-                    &&& latest_store(traces(ends), t, i, a)
-                    &&& f32_store_at(events, i, a)
-                    &&& store_source(
-                        lines,
-                        members(contexts, g),
-                        init,
-                        l,
-                        events[i],
-                        lane_ideal(ends, t).words.get(a),
-                    )
-                },
+                None => !lane_ideal(ends, t).words.dom().contains(a),
+                Some(i) => store_source(
+                    lines,
+                    members(contexts, g),
+                    init,
+                    l,
+                    events[i],
+                    lane_ideal(ends, t).words.get(a),
+                ),
             }
         }),
 {
@@ -91,18 +83,10 @@ pub open spec fn framed(init: ThreadState, ns: Seq<nat>, ends: Seq<WarpState>) -
             ts[t],
             a,
         )
-    &&& forall|t: int, i: int|
-        occurrence(ts, t, i) ==> {
-            let e = #[trigger] ts[t][i];
-            &&& valid_event_data(e)
-            &&& e.width == 4 && e.addr % 4 == 0 && e.step_index < ns[t / 32]
-        }
+    &&& forall|t: int| 0 <= t < ts.len() ==> lane_events(#[trigger] ts[t], ns[t / 32])
     &&& forall|t: int, a: int|
-        0 <= t < ts.len() && #[trigger] lane_ideal(ends, t).words.dom().contains(a) ==> a % 4 == 0
-            && thread_writes_byte(ts, t, a)
-    &&& forall|t: int, a: int|
-        a % 4 == 0 && #[trigger] thread_writes_byte(ts, t, a) ==> exists|i: int| #[trigger]
-            latest_store(ts, t, i, a) && f32_store_at(ts[t], i, a)
+        0 <= t < ts.len() && #[trigger] lane_ideal(ends, t).words.dom().contains(a)
+            ==> thread_writes_byte(ts, t, a)
 }
 
 pub proof fn lemma_framed(
@@ -135,24 +119,14 @@ pub proof fn lemma_framed(
     ) by {
         lemma_lane_frame(lines, contexts, init, ns, ends, t, a);
     }
-    assert forall|t: int, i: int| occurrence(ts, t, i) implies {
-        let e = #[trigger] ts[t][i];
-        &&& valid_event_data(e)
-        &&& e.width == 4 && e.addr % 4 == 0 && e.step_index < ns[t / 32]
-    } by {
+    assert forall|t: int| 0 <= t < ts.len() implies lane_events(#[trigger] ts[t], ns[t / 32]) by {
         lemma_lane_frame(lines, contexts, init, ns, ends, t, 0);
     }
     assert forall|t: int, a: int|
-        0 <= t < ts.len() && #[trigger] lane_ideal(ends, t).words.dom().contains(a) implies a % 4
-        == 0 && thread_writes_byte(ts, t, a) by {
+        0 <= t < ts.len() && #[trigger] lane_ideal(ends, t).words.dom().contains(
+            a,
+        ) implies thread_writes_byte(ts, t, a) by {
         lemma_lane_frame(lines, contexts, init, ns, ends, t, a);
-    }
-    assert forall|t: int, a: int|
-        a % 4 == 0 && #[trigger] thread_writes_byte(ts, t, a) implies exists|i: int| #[trigger]
-        latest_store(ts, t, i, a) && f32_store_at(ts[t], i, a) by {
-        let last = lemma_lane_frame(lines, contexts, init, ns, ends, t, a);
-        assert(last is Some);
-        assert(latest_store(ts, t, last->Some_0, a));
     }
 }
 
@@ -168,7 +142,6 @@ proof fn lemma_supplier(
         supplied(ends, a, x),
     ensures
         0 <= t < 32 * ends.len(),
-        a % 4 == 0,
         thread_writes_byte(traces(ends), t, a),
         lane_ideal(ends, t).words.contains_pair(a, x),
 {
@@ -248,8 +221,39 @@ pub proof fn lemma_completion_unique(
     assert(words =~= more);
 }
 
-// With aligned word accesses the latest writer at a is latest at every byte.
-// Both images therefore satisfy the same lane-local byte effect.
+/// A supplier must write this byte. Conflict freedom therefore selects the
+/// same lane for the optional entry, even for a write starting elsewhere.
+pub proof fn lemma_framed_value(
+    init: ThreadState,
+    ns: Seq<nat>,
+    ends: Seq<WarpState>,
+    after: Map<int, int>,
+    words: Map<int, real>,
+    t: int,
+    a: int,
+)
+    requires
+        framed(init, ns, ends),
+        grid_completion(init.mem, after, traces(ends)),
+        merged_words(ends, words),
+        thread_writes_byte(traces(ends), t, a),
+    ensures
+        words.get(a) == lane_ideal(ends, t).words.get(a),
+{
+    hide(framed);
+    let v = lane_ideal(ends, t);
+    assert(0 <= t < traces(ends).len());
+    if words.dom().contains(a) {
+        assert(words.contains_pair(a, words[a]));
+        let u = lemma_supplier(init, ns, ends, a, words[a]);
+        lemma_unique_writing_thread(traces(ends), t, u, a);
+    } else if v.words.dom().contains(a) {
+        assert(supplied(ends, a, v.words[a]));
+        assert(words.contains_pair(a, v.words[a]));
+    }
+}
+
+// Both images satisfy the same lane-local byte effect for each covered byte.
 proof fn lemma_writer_bytes(
     before: Map<int, int>,
     mem: Map<int, int>,
@@ -261,14 +265,8 @@ proof fn lemma_writer_bytes(
 )
     requires
         grid_completion(before, after, ts),
-        a % 4 == 0,
-        latest_store(ts, t, i, a),
         f32_store_at(ts[t], i, a),
-        forall|j: int|
-            0 <= j < ts[t].len() ==> {
-                let e = #[trigger] ts[t][j];
-                e.width == 4 && e.addr % 4 == 0
-            },
+        forall|b: int| a <= b < a + 4 ==> #[trigger] latest_store(ts, t, i, b),
         forall|b: int| #[trigger] trace_byte_effect(before, mem, ts[t], b),
     ensures
         forall|b: int| a <= b < a + 4 ==> #[trigger] after[b] == ts[t][i].bytes[b - a],
@@ -285,9 +283,6 @@ proof fn lemma_writer_bytes(
         &&& after[b] == ts[t][i].bytes[b - a]
         &&& mem[b] == after[b]
     } by {
-        assert forall|j: int| i < j < ts[t].len() implies !writes_byte(#[trigger] ts[t][j], b) by {
-            assert(ts[t][j].addr % 4 == 0);
-        }
         assert(latest_store(ts, t, i, b));
         assert(thread_writes_byte(ts, t, b));
         assert(grid_byte_effect(before, after, ts, b));
@@ -338,10 +333,12 @@ pub proof fn lemma_framed_writer(
         framed(init, ns, ends),
         grid_completion(init.mem, after, traces(ends)),
         merged_words(ends, words),
-        a % 4 == 0,
+        cell::whole(traces(ends), a, 4),
         thread_writes_byte(traces(ends), t, a),
     ensures
         writer_image(init, ns, ends, after, words, t, i, a),
+        forall|last: Option<int>| #[trigger]
+            cell::last_start(traces(ends)[t], a, last) ==> last == Some(i),
 {
     hide(ideal_f32);
     hide(spec_load_u32_le);
@@ -351,21 +348,12 @@ pub proof fn lemma_framed_writer(
     let g = t / 32;
     let l = t % 32;
     let mem = ends[g].threads[l].mem;
-    let v = lane_ideal(ends, t);
-    assert(0 <= t < ts.len());
-    let i = choose|i: int| #[trigger] latest_store(ts, t, i, a) && f32_store_at(ts[t], i, a);
+    let i = cell::lemma_written(ts, t, a, 4);
+    assert(latest_store(ts, t, i, a));
     assert forall|u: int, j: int| #[trigger] latest_store(ts, u, j, a) implies u == t && j == i by {
         lemma_writer_exclusive(ts, t, i, u, j, a);
     }
-    if words.dom().contains(a) {
-        assert(words.contains_pair(a, words[a]));
-        let u = lemma_supplier(init, ns, ends, a, words[a]);
-        lemma_unique_writing_thread(ts, t, u, a);
-    } else if v.words.dom().contains(a) {
-        assert(supplied(ends, a, v.words[a]));
-        assert(words.contains_pair(a, v.words[a]));
-    }
-    assert(v.words.get(a) == words.get(a));
+    lemma_framed_value(init, ns, ends, after, words, t, a);
     lemma_writer_bytes(init.mem, mem, after, ts, t, i, a);
     i
 }
@@ -388,7 +376,7 @@ pub proof fn lemma_writer(
         spec_state_well_formed(init),
         grid_completion(init.mem, after, traces(ends)),
         merged_words(ends, words),
-        a % 4 == 0,
+        cell::whole(traces(ends), a, 4),
         thread_writes_byte(traces(ends), t, a),
     ensures
         writer_image(init, ns, ends, after, words, t, i, a),
@@ -407,13 +395,11 @@ pub proof fn lemma_writer(
     lemma_framed(lines, contexts, init, ns, ends);
     let i = lemma_framed_writer(init, ns, ends, after, words, t, a);
     let last = lemma_lane_frame(lines, contexts, init, ns, ends, t, a);
-    assert(last is Some);
-    assert(latest_store(traces(ends), t, last->Some_0, a));
-    assert(last->Some_0 == i);
+    assert(last == Some(i));
     i
 }
 
-/// No store at an aligned address excludes overlap with the entire word.
+/// With cell integrity, an unwritten first byte excludes overlap with the word.
 /// Missing bytes stay missing and no lane can supply an ideal entry there.
 pub proof fn lemma_unwritten(
     init: ThreadState,
@@ -427,7 +413,7 @@ pub proof fn lemma_unwritten(
         framed(init, ns, ends),
         grid_completion(init.mem, after, traces(ends)),
         merged_words(ends, words),
-        a % 4 == 0,
+        cell::whole(traces(ends), a, 4),
         !(exists|t: int| thread_writes_byte(traces(ends), t, a)),
     ensures
         !words.dom().contains(a),
@@ -441,16 +427,7 @@ pub proof fn lemma_unwritten(
         assert(words.contains_pair(a, words[a]));
         lemma_supplier(init, ns, ends, a, words[a]);
     }
-    let ts = traces(ends);
-    assert forall|b: int| a <= b < a + 4 implies #[trigger] byte_unchanged(init.mem, after, b) by {
-        assert(grid_byte_effect(init.mem, after, ts, b));
-        if exists|t: int| thread_writes_byte(ts, t, b) {
-            let t = choose|t: int| thread_writes_byte(ts, t, b);
-            let j = choose|j: int| occurrence(ts, t, j) && writes_byte(#[trigger] ts[t][j], b);
-            assert(ts[t][j].addr == a);
-            assert(thread_writes_byte(ts, t, a));
-        }
-    }
+    cell::lemma_unwritten(init.mem, after, traces(ends), a, 4);
     reveal_with_fuel(spec_bytes_initialized, 5);
     assert(byte_unchanged(init.mem, after, a));
     assert(byte_unchanged(init.mem, after, a + 1));

@@ -74,6 +74,7 @@ pub proof fn lemma_merged_image(
     hide(spec_load_u32_le);
     hide(spec_bytes_initialized);
     let ts = traces(ends);
+    cell::lemma_words(s, inp, params, ctx, init.mem, ts);
     assert forall|i: int| 0 <= i < w.len() implies {
         let c = #[trigger] w[i];
         let a = f32_address(ctx, c.buffer, seq![c.index as int]);
