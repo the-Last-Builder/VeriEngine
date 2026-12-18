@@ -6,6 +6,7 @@ use verimath_model::opspec::expr::{self, weighted};
 use verimath_model::opspec::{BinaryOp, Expr, ValueId};
 
 mod controls;
+pub mod execution;
 pub mod pairing;
 
 verus! {
