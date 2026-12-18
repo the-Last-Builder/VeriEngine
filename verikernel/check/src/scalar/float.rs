@@ -1,4 +1,4 @@
-//! Single-cell ideal values with absolute bounds on their finite F32 realizations.
+//! Algebraic sums and products with bounds on the realization and its error.
 //! Arithmetic failure or an insufficient rounding certificate is inconclusive.
 use super::rounding::*;
 use verikernel_model::hardware::scalar::*;
@@ -8,6 +8,7 @@ use verimath_check::numerics::*;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
 use verimath_model::rounding::*;
+use verimath_model::CoreValueRange;
 use vstd::prelude::*;
 
 verus! {
@@ -16,6 +17,7 @@ verus! {
 pub struct Float {
     pub ideal: Affine,
     pub error: CoreDy,
+    pub bound: CoreDy,
 }
 
 pub open spec fn models(
@@ -27,6 +29,7 @@ pub open spec fn models(
     let x = affine::eval(v.ideal, at);
     &&& Storage::F32.finite(bits)
     &&& ideal == Some(x)
+    &&& abs(Storage::F32.decode(bits)) <= real_dy(v.bound)
     &&& real_dy(v.error) >= 0real
     &&& abs(Storage::F32.decode(bits) - x) <= real_dy(v.error)
 }
@@ -52,31 +55,93 @@ pub fn immediate(bits: u32) -> (out: Option<Float>)
         out is Some ==> forall|at: spec_fn(Cell) -> real| #[trigger]
             models(out->Some_0, at, bits as int, Some(Storage::F32.decode(bits as int))),
 {
-    let ideal = affine::constant(decode_f32(bits)?);
+    let decoded = decode_f32(bits)?;
+    let ideal = affine::constant(decoded);
+    let bound = match magnitude(decoded) {
+        Some(d) => d,
+        None => {
+            proof {
+                lemma_f32_range(bits as int);
+            }
+            full_range()
+        },
+    };
     let error = core_dy_zero();
     proof {
         lemma_zero(error);
     }
-    Some(Float { ideal, error })
+    Some(Float { ideal, error, bound })
 }
 
-pub fn input(c: Cell) -> (v: Float)
+fn full_range() -> (v: CoreDy)
+    ensures
+        real_dy(v) == two(128),
+{
+    let v = CoreDy { m: 1, e: 128 };
+    proof {
+        lemma_dy_scale(v);
+        assert(real_dy(v) == two(128)) by (nonlinear_arith)
+            requires
+                v.m == 1,
+                real_dy(v) == v.m as real * two(128),
+        ;
+    }
+    v
+}
+
+pub open spec fn in_range(r: Option<CoreValueRange>, x: real) -> bool {
+    match r {
+        Some(b) => real_dy(b.lo) <= x <= real_dy(b.hi),
+        None => true,
+    }
+}
+
+// A failed endpoint magnitude loses precision, never a possible input word.
+fn envelope(range: Option<CoreValueRange>) -> (v: CoreDy)
+    ensures
+        forall|bits: int| #[trigger]
+            Storage::F32.finite(bits) && in_range(range, Storage::F32.decode(bits)) ==> abs(
+                Storage::F32.decode(bits),
+            ) <= real_dy(v),
+{
+    let full = full_range();
+    proof {
+        assert forall|bits: int| #[trigger] Storage::F32.finite(bits) implies abs(
+            Storage::F32.decode(bits),
+        ) <= real_dy(full) by {
+            lemma_f32_range(bits);
+        }
+    }
+    if let Some(r) = range {
+        if let (Some(a), Some(b)) = (magnitude(r.lo), magnitude(r.hi)) {
+            let m = if exact::cmp(a, b) >= 0 {
+                a
+            } else {
+                b
+            };
+            if exact::cmp(m, full) < 0 {
+                return m;
+            }
+        }
+    }
+    full
+}
+
+pub fn input(c: Cell, range: Option<CoreValueRange>) -> (v: Float)
     ensures
         real_dy(v.error) == 0real,
         forall|at: spec_fn(Cell) -> real| #[trigger] affine::eval(v.ideal, at) == at(c),
         forall|at: spec_fn(Cell) -> real, bits: int|
-            Storage::F32.finite(bits) && Storage::F32.decode(bits) == at(c) ==> #[trigger] models(
-                v,
-                at,
-                bits,
-                Some(at(c)),
-            ),
+            Storage::F32.finite(bits) && Storage::F32.decode(bits) == at(c) && in_range(
+                range,
+                at(c),
+            ) ==> #[trigger] models(v, at, bits, Some(at(c))),
 {
     let error = core_dy_zero();
     proof {
         lemma_zero(error);
     }
-    Float { ideal: affine::variable(c), error }
+    Float { ideal: affine::variable(c), error, bound: envelope(range) }
 }
 
 // Coefficients must be exact, but upper bounds can be rounded outward.
@@ -124,17 +189,17 @@ fn magnitude(a: CoreDy) -> (out: Option<CoreDy>)
     Some(r)
 }
 
-// A constant bounds its ideal value exactly. For a variable, bound its
-// *realization* instead: the ideal need not itself be in the F32 range.
-spec fn weight(v: Affine) -> real {
-    if v.variable is Some {
-        two(128)
+// Use the actual (bounded) operand on the variable side, the ideal on
+// the constant side. Like kinds require the product of the two errors.
+spec fn weight(v: Float) -> real {
+    if v.ideal.variable is Some {
+        real_dy(v.bound)
     } else {
-        abs(real_dy(v.bias))
+        abs(real_dy(v.ideal.bias))
     }
 }
 
-fn weighted(v: Affine, error: CoreDy) -> (out: Option<CoreDy>)
+fn weighted(v: Float, error: CoreDy) -> (out: Option<CoreDy>)
     ensures
         out is Some ==> real_dy(out->Some_0) >= weight(v) * real_dy(error),
 {
@@ -144,46 +209,31 @@ fn weighted(v: Affine, error: CoreDy) -> (out: Option<CoreDy>)
         }
         return Some(error);
     }
-    let w = if v.variable.is_some() {
-        let limit = CoreDy { m: 1, e: 128 };
-        proof {
-            lemma_dy_scale(limit);
-            assert(real_dy(limit) == two(128)) by (nonlinear_arith)
-                requires
-                    limit.m == 1,
-                    real_dy(limit) == limit.m as real * two(128),
-            ;
-        }
-        limit
+    let w = if v.ideal.variable.is_some() {
+        v.bound
     } else {
-        magnitude(v.bias)?
+        magnitude(v.ideal.bias)?
     };
     mul_up(w, error)
 }
 
 spec fn propagated(a: Float, b: Float, c: Float) -> real {
-    let cross = if a.ideal.variable is None && b.ideal.variable is None {
+    let cross = if (a.ideal.variable is Some) == (b.ideal.variable is Some) {
         real_dy(a.error) * real_dy(b.error)
     } else {
         0real
     };
-    weight(a.ideal) * real_dy(b.error) + weight(b.ideal) * real_dy(a.error) + cross + real_dy(
-        c.error,
-    )
+    weight(a) * real_dy(b.error) + weight(b) * real_dy(a.error) + cross + real_dy(c.error)
 }
 
 fn propagation(a: Float, b: Float, c: Float) -> (out: Option<CoreDy>)
     ensures
-        out is Some ==> a.ideal.variable is None || b.ideal.variable is None,
         out is Some ==> real_dy(out->Some_0) >= propagated(a, b, c),
 {
-    if a.ideal.variable.is_some() && b.ideal.variable.is_some() {
-        return None;
-    }
-    let ab = weighted(a.ideal, b.error)?;
-    let ba = weighted(b.ideal, a.error)?;
+    let ab = weighted(a, b.error)?;
+    let ba = weighted(b, a.error)?;
     let mut p = add_up(ab, ba)?;
-    if a.ideal.variable.is_none() && b.ideal.variable.is_none() {
+    if a.ideal.variable.is_some() == b.ideal.variable.is_some() {
         p = add_up(p, mul_up(a.error, b.error)?)?;
     }
     add_up(p, c.error)
@@ -216,7 +266,6 @@ proof fn lemma_propagation(
     k: int,
 )
     requires
-        a.ideal.variable is None || b.ideal.variable is None,
         models(a, at, i, Some(affine::eval(a.ideal, at))),
         models(b, at, j, Some(affine::eval(b.ideal, at))),
         models(c, at, k, Some(affine::eval(c.ideal, at))),
@@ -236,13 +285,20 @@ proof fn lemma_propagation(
     let v = Storage::F32.decode(j);
     let ex = real_dy(a.error);
     let ey = real_dy(b.error);
-    if b.ideal.variable is Some {
-        lemma_f32_range(j);
-        lemma_product(y, x, v, u, ey, ex, two(128));
+    if a.ideal.variable is Some && b.ideal.variable is Some {
+        let wa = real_dy(a.bound);
+        let wb = real_dy(b.bound);
+        lemma_product(x, y, u, v, ex, ey, wa);
+        assert(abs(y) * ex <= wb * ex + ex * ey) by (nonlinear_arith)
+            requires
+                abs(y) <= wb + ey,
+                ex >= 0real,
+        ;
+    } else if b.ideal.variable is Some {
+        lemma_product(y, x, v, u, ey, ex, real_dy(b.bound));
         assert(u * v == v * u && x * y == y * x) by (nonlinear_arith);
     } else if a.ideal.variable is Some {
-        lemma_f32_range(i);
-        lemma_product(x, y, u, v, ex, ey, two(128));
+        lemma_product(x, y, u, v, ex, ey, real_dy(a.bound));
     } else {
         lemma_product(x, y, u, v, ex, ey, abs(x) + ex);
         assert((abs(x) + ex) * ey == abs(x) * ey + ex * ey) by (nonlinear_arith);
@@ -286,6 +342,20 @@ fn smaller(x: Option<CoreDy>, y: Option<CoreDy>) -> (r: Option<CoreDy>)
     }
 }
 
+// A failed trial does not disqualify an independent scale certificate.
+fn trial_bound(d: Option<CoreDy>, p: CoreDy) -> (out: Option<CoreDy>)
+    ensures
+        out is Some ==> d is Some && 0real <= real_dy(out->Some_0) < two(103) && real_dy(d->Some_0)
+            + real_dy(p) <= real_dy(out->Some_0),
+{
+    let radius = add_up(d?, p)?;
+    if admissible_radius(radius) {
+        Some(radius)
+    } else {
+        None
+    }
+}
+
 /// A successful transfer covers every target and every modeled combination
 /// of input words, not just the witness establishing that execution can step.
 pub open spec fn fma_correct(a: Float, b: Float, c: Float, r: Float) -> bool {
@@ -307,6 +377,33 @@ pub open spec fn fma_correct(a: Float, b: Float, c: Float, r: Float) -> bool {
         }
 }
 
+// The magnitude bound is independent of the ideal. Reuse a tighter trial
+// when cancellation makes it informative, including on unrestricted inputs.
+fn fused_bound(a: Float, b: Float, c: Float) -> (out: Option<CoreDy>)
+    ensures
+        out is Some ==> real_dy(out->Some_0) >= real_dy(a.bound) * real_dy(b.bound) + real_dy(
+            c.bound,
+        ),
+{
+    add_up(mul_up(a.bound, b.bound)?, c.bound)
+}
+
+proof fn lemma_fused(u: real, v: real, w: real, a: real, b: real, c: real)
+    requires
+        abs(u) <= a,
+        abs(v) <= b,
+        abs(w) <= c,
+    ensures
+        abs(u * v + w) <= a * b + c,
+{
+    assert(abs(u * v + w) <= a * b + c) by (nonlinear_arith)
+        requires
+            abs(u) <= a,
+            abs(v) <= b,
+            abs(w) <= c,
+    ;
+}
+
 pub fn fma(a: Float, b: Float, c: Float) -> (out: Option<Float>)
     ensures
         out is Some ==> fma_correct(a, b, c, out->Some_0),
@@ -320,12 +417,27 @@ pub fn fma(a: Float, b: Float, c: Float) -> (out: Option<Float>)
     let da = distance(ideal, a);
     let db = distance(ideal, b);
     let dc = distance(ideal, c);
-    let d = smaller(smaller(da, db), dc)?;
-    let radius = add_up(d, p)?;
-    if !admissible_radius(radius) {
-        return None;
-    }
-    let r = Float { ideal, error: add_up(radius, p)? };
+    let distance = smaller(smaller(da, db), dc);
+    let trial_radius = trial_bound(distance, p);
+    let fused_size = fused_bound(a, b, c);
+    let relative = match fused_size {
+        Some(b) => fma_radius(b),
+        None => None,
+    };
+    let radius = smaller(trial_radius, relative)?;
+    let full = full_range();
+    let bound = match fused_size {
+        Some(b) => match add_up(b, radius) {
+            Some(z) => if exact::cmp(z, full) < 0 {
+                z
+            } else {
+                full
+            },
+            None => full,
+        },
+        None => full,
+    };
+    let r = Float { ideal, error: add_up(radius, p)?, bound };
     proof {
         assert forall|at: spec_fn(Cell) -> real| #[trigger]
             affine::eval(ideal, at) == affine::eval(a.ideal, at) * affine::eval(b.ideal, at)
@@ -348,21 +460,44 @@ pub fn fma(a: Float, b: Float, c: Float) -> (out: Option<Float>)
             &&& forall|word: int| #[trigger]
                 result.allows(word) ==> models(r, at, word, Some(affine::eval(r.ideal, at)))
         } by {
-            let trial = if da == Some(d) {
-                i
-            } else if db == Some(d) {
-                j
-            } else {
-                k
-            };
             let t = Storage::F32;
             let x = affine::eval(ideal, at);
             let fused = t.decode(i) * t.decode(j) + t.decode(k);
-            assert(abs(x - t.decode(trial)) <= real_dy(d));
+            lemma_fused(
+                t.decode(i),
+                t.decode(j),
+                t.decode(k),
+                real_dy(a.bound),
+                real_dy(b.bound),
+                real_dy(c.bound),
+            );
             lemma_propagation(a, b, c, at, i, j, k);
             assert(abs(fused - x) <= real_dy(p));
-            let word = lemma_fma_trial_radius(arch, i, j, k, trial, real_dy(radius));
+            let word = if trial_radius == Some(radius) {
+                let d = distance->Some_0;
+                let trial = if da == Some(d) {
+                    i
+                } else if db == Some(d) {
+                    j
+                } else {
+                    k
+                };
+                assert(abs(x - t.decode(trial)) <= real_dy(d));
+                lemma_fma_trial_radius(arch, i, j, k, trial, real_dy(radius))
+            } else {
+                lemma_fma_radius(arch, i, j, k, real_dy(fused_size->Some_0), real_dy(radius))
+            };
             assert(fma_rn_f32(arch, i, j, k).allows(word));
+            assert forall|y: int| #[trigger] fma_rn_f32(arch, i, j, k).allows(y) implies models(
+                r,
+                at,
+                y,
+                Some(affine::eval(r.ideal, at)),
+            ) by {
+                assert(t.finite(y) && abs(t.decode(y) - fused) <= real_dy(radius));
+                lemma_f32_range(y);
+                assert(abs(t.decode(y)) <= real_dy(bound));
+            }
         }
         assert(fma_correct(a, b, c, r));
     }
@@ -398,10 +533,13 @@ mod tests {
     use super::*;
 
     fn x() -> Float {
-        input(Cell {
-            buffer: 1,
-            index: 0,
-        })
+        input(
+            Cell {
+                buffer: 1,
+                index: 0,
+            },
+            None,
+        )
     }
 
     fn imm(bits: u32) -> Float {
@@ -451,6 +589,85 @@ mod tests {
             assert!(affine::equivalent(r.ideal, x().ideal));
             assert_eq!(exact::cmp(r.error, CoreDy { m: 5, e: -3 }), 0);
         }
+    }
+
+    #[test]
+    fn products_need_actual_operand_bounds_and_keep_their_realization_error() {
+        let lo = CoreDy { m: -1, e: 0 };
+        let hi = CoreDy { m: 1, e: 0 };
+        let range = Some(CoreValueRange { lo, hi });
+        let a = input(
+            Cell {
+                buffer: 0,
+                index: 7,
+            },
+            range,
+        );
+        let b = input(
+            Cell {
+                buffer: 1,
+                index: 4,
+            },
+            range,
+        );
+        let zero = imm(0);
+        let p = fma(a, b, zero).unwrap();
+        assert_eq!(exact::cmp(p.error, CoreDy { m: 1, e: -24 }), 0);
+        assert_eq!(
+            exact::cmp(
+                p.bound,
+                CoreDy {
+                    m: 16777217,
+                    e: -24
+                }
+            ),
+            0
+        );
+        assert!(!eligible(p, CoreDy { m: 1, e: -25 }));
+        assert!(fma(p, b, zero).is_none());
+        assert!(fma(x(), b, zero).is_none());
+        let ex = CoreDy { m: 1, e: -20 };
+        let noisy = fma(Float { error: ex, ..a }, Float { error: ex, ..b }, zero).unwrap();
+        // Both realized operands can be one, with both ideal inputs at 1+ex.
+        assert!(exact::cmp(noisy.error, CoreDy { m: 2097153, e: -40 }) >= 0);
+        let narrow = input(
+            Cell {
+                buffer: 2,
+                index: 5,
+            },
+            Some(CoreValueRange {
+                lo: CoreDy { m: -3, e: -4 },
+                hi: CoreDy { m: 1, e: -4 },
+            }),
+        );
+        assert_eq!(exact::cmp(narrow.bound, CoreDy { m: 3, e: -4 }), 0);
+        // Zero is an exact trial word for the product of two known minimum
+        // subnormals. For two variable inputs only the cell bound applies.
+        let tiny = imm(1);
+        assert_eq!(
+            exact::cmp(
+                fma(tiny, tiny, zero).unwrap().error,
+                CoreDy { m: 1, e: -298 }
+            ),
+            0
+        );
+        let bounded = input(
+            Cell {
+                buffer: 0,
+                index: 0,
+            },
+            Some(CoreValueRange {
+                lo: core_dy_zero(),
+                hi: CoreDy { m: 1, e: -149 },
+            }),
+        );
+        assert_eq!(
+            exact::cmp(
+                fma(bounded, bounded, zero).unwrap().error,
+                CoreDy { m: 1, e: -149 }
+            ),
+            0
+        );
     }
 
     #[test]

@@ -156,6 +156,9 @@ pub(super) fn excludes(guide: &mut Guide, s: &OpSpec, oi: usize, c: Cell) -> (ok
     let Some(v) = guide.reference(s, body, c.index, None) else {
         return false;
     };
+    if !affine::singleton(v) {
+        return false;
+    }
     let x = if let Some(source) = v.variable {
         if !coverage::in_vector(s, source) {
             return false;
@@ -313,6 +316,39 @@ mod tests {
                 output_tolerance: vec![None, None],
             },
         }
+    }
+
+    #[test]
+    fn two_scaled_unit_inputs_reach_the_next_float_not_the_midpoint() {
+        let mut s = increment();
+        let id = |node| ValueId { node, output: 0 };
+        let binary = |binary_op, a, b| Expr::Binary {
+            binary_op,
+            lhs: id(a),
+            rhs: id(b),
+        };
+        s.math.nodes.truncate(3);
+        s.math.nodes.extend([
+            Expr::IntLit { int_val: 1 },
+            binary(BinaryOp::Add, 0, 3),
+            Expr::Read {
+                buf: 0,
+                index: id(4),
+            },
+            binary(BinaryOp::Add, 1, 5),
+            binary(BinaryOp::Mul, 2, 6),
+            Expr::RealLit {
+                real_val: CoreDy { m: 1, e: 0 },
+            },
+            binary(BinaryOp::Add, 8, 7),
+        ]);
+        s.math.outputs[0].body = id(9);
+        let mut guide = Guide::empty();
+        let value = guide.reference(&s, id(9), CELL.index, None).unwrap();
+        assert_eq!(value.run.last, 1);
+        // 1 + (1 + 1)*2^-24 is 0x3f800001. Counting only one term
+        // instead would refute an exactly representable all-ones result.
+        assert!(!excludes(&mut guide, &s, 0, CELL));
     }
 
     #[test]
