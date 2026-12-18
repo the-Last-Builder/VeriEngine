@@ -11,7 +11,7 @@ just audit verikernel
 just check verikernel
 ```
 
-`just audit verikernel` runs the ast-grep rule self-tests and [the TCB audit script](../scripts/audit-tcb.sh). The audit checks the six core crates and the two optional tools, the dependency graph, source rules and the generated `tools/ptx-dsl/PUBLIC_API.rs` header. `just check verikernel` runs full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the five verified roots (`verimath-model`, `verimath-check`, `verikernel-model`, `verikernel-format`, `verikernel-check`), the audit, formatting checks, Clippy and CPU tests for the core crates and tools. No GPU is required; the CPU tests use `ptxas` from the verification container for generated-PTX syntax and spill checks.
+`just audit verikernel` runs the ast-grep rule self-tests and [the TCB audit script](../scripts/audit-tcb.sh). The audit checks the five verified roots, math authoring crates, CLI and two optional tools, the dependency graph, source rules and the generated `tools/ptx-dsl/PUBLIC_API.rs` header. `just check verikernel` runs full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the five verified roots (`verimath-model`, `verimath-check`, `verikernel-model`, `verikernel-format`, `verikernel-check`), the audit, formatting checks, Clippy and CPU tests for the core crates and tools. No GPU is required; the CPU tests use `ptxas` from the verification container for generated-PTX syntax and spill checks.
 
 Use the recipes, not repeated `cargo verus` commands in a reused build directory. Cargo can report success without rerunning a proof after the selected module or even `--no-cheating` changes. Each gate starts in an empty temporary target and checks the roots in dependency order. Each `focus` invocation also starts clean. Set `--log-dir` outside the temporary build if you need to retain verifier logs.
 
@@ -134,7 +134,7 @@ This is inspection only. It proves no specification obligation, issues no verdic
 
 Use the [current Rust DSL](../../tools/ptx-dsl/README.md) for PTX development. `KernelBuilder::finish_with_hints()` captures optional index, address, guard and loop records automatically. `inspect` does not read the JSON or accept the broader DSL instruction set. The [target typed hints](../../docs/verikernel.md#typed-ptx-and-hints) may be supplied by authors or helpers; do not extend the row-based JSON protocol to implement them.
 
-`tools/ptx-dsl` and `tools/ptx-sim` are outside the six core crates and nothing in the core depends on them. The full gate includes their tests. To run them separately:
+`tools/ptx-dsl` and `tools/ptx-sim` are outside the core and neither the verified roots nor math authoring depends on them. The full gate includes their tests. To run them separately:
 
 ```bash
 ./script/verify exec bash -lc '

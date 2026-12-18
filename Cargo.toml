@@ -24,6 +24,8 @@ members = [
     "templates/topology",
     "verimath/model",
     "verimath/check",
+    "verimath/api",
+    "verimath/macros",
     "verikernel/model",
     "verikernel/format",
     "verikernel/check",
@@ -63,6 +65,8 @@ veriengine = { path = "veriengine/sdk" }
 veriengine-testing = { path = "veriengine/testing" }
 verimath-model = { path = "verimath/model" }
 verimath-check = { path = "verimath/check" }
+verimath = { path = "verimath/api" }
+verimath-macros = { path = "verimath/macros" }
 verikernel-model = { path = "verikernel/model" }
 verikernel-format = { path = "verikernel/format" }
 verikernel-check = { path = "verikernel/check" }

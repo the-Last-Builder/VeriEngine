@@ -73,6 +73,28 @@ The verified examples in `verimath/check/src/opspec_proof_tests.rs` establish bo
 
 `check/src/effects_tests.rs` verifies a protected first element of a two-word `InOut` vector broadcast to the second element: the correct single store satisfies access and coverage, while omitting the store, writing the protected target twice, writing the protected target again with identical bytes and writing the first unowned byte are all rejected. Each example is named by its `check_*` or `lemma_*` function in the corresponding file.
 
+## Typed Rust functions
+
+Use [`verimath`](../../verimath/api/src/lib.rs) for static pointwise functions. The attribute derives interface fields from the arguments and return positions. Rust compiles the body, so helpers are ordinary function calls. `freeze` executes the function once and owns the resulting `OpSpec`. A call to `with` borrows its interface under a fresh lifetime. Ports identify storage positions; `math()` projects the actual old and result nodes, even when storage is shared.
+
+```rust
+use verimath::{function, Contract, Real, Tensor, Value};
+
+#[function(outputs(y, next = state))]
+fn advance(x: Value<Real, 1>, state: Value<Real, 1>) -> (Value<Real, 1>, Value<Real, 1>) {
+    let sum = x + state;
+    (sum * sum, sum)
+}
+
+let v = Tensor::f32([16]);
+let op = advance::freeze(advance::Tensors { x: v, state: v, y: v }, Contract::exact_bits())?;
+op.with(|p| assert_eq!(p.ports().state.location(), p.ports().next.location()));
+```
+
+`next = state` binds two values to one `InOut` buffer, not two pointer arguments. Other results have independent declarations. Shapes are checked before a pointwise operation is published. Rank-zero inputs are scalar parameters; use `broadcast_like` explicitly to share one over a tensor. A tensor format and the ideal element kind are distinct. Construction does not prove that an output is exactly encodable, that an input domain is inhabited or that any program implements the function.
+
+The inspector below is separate. Its manifest language is not an alternative source of approval for a typed function.
+
 ## Rust math frontend and manifest
 
 `verikernel-cli` exposes a thin, untrusted frontend in [cli/src/math_frontend.rs](../cli/src/math_frontend.rs) that freezes the canonical `OpSpec` for inspection. It uses `syn` with default features disabled and exactly `full` and `parsing`; it never executes source text and never implements a custom lexer or expression parser. The manifest is the operator input schema and is decoded directly into the canonical types.
