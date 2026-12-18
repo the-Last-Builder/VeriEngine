@@ -4,15 +4,14 @@
 //! arithmetic rows. The arithmetic, mask and weight premises remain separate.
 use super::*;
 use crate::effects::{
-    byte_unchanged,
+    self,
     element::{self, ownership},
-    f32_cell,
 };
 use crate::ir::*;
 use crate::launch::CoreParamDecl;
 use crate::operational::*;
-use verimath_model::opspec::semantics::{buffer_input_ok, buffer_shape, input_valid, old_bits};
-use verimath_model::opspec::tensor::{coord, size};
+use verimath_model::opspec::semantics::*;
+use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::value::quantity::Quantity;
 
 mod controls;
@@ -86,8 +85,8 @@ impl Run {
         &&& expr::readable_buffer(&e.op, c.buf as int)
         &&& self.event(k) matches Some(ev) && {
             &&& ownership::event_at(&e.op, &e.input, self.ctx, ev, c.buf, seq![c.index])
-            &&& byte_unchanged(self.init.mem, s.mem, ev.addr)
-            &&& byte_unchanged(self.init.mem, s.mem, ev.addr + 1)
+            &&& effects::byte_unchanged(self.init.mem, s.mem, ev.addr)
+            &&& effects::byte_unchanged(self.init.mem, s.mem, ev.addr + 1)
         }
     }
 
@@ -109,7 +108,7 @@ proof fn lemma_direct(e: weighted::Environment, frame: Seq<Value>, id: ValueId, 
         direct(e, frame, id) == Some(c),
         expr::buffer_dtype_at(&e.op, c.buf as int) == Storage::Bf16,
         expr::readable_buffer(&e.op, c.buf as int),
-        f32_cell(&e.op, &e.input, c.buf, seq![c.index]),
+        effects::f32_cell(&e.op, &e.input, c.buf, seq![c.index]),
     ensures
         ({
             let h = old_bits(&e.input, c.buf as int, seq![c.index]);
@@ -143,7 +142,7 @@ proof fn lemma_read(e: weighted::Environment, frame: Seq<Value>, id: ValueId, c:
         source(e, frame, id) == Some(c),
         expr::buffer_dtype_at(&e.op, c.buf as int) == Storage::Bf16,
         expr::readable_buffer(&e.op, c.buf as int),
-        f32_cell(&e.op, &e.input, c.buf, seq![c.index]),
+        effects::f32_cell(&e.op, &e.input, c.buf, seq![c.index]),
     ensures
         ({
             let h = old_bits(&e.input, c.buf as int, seq![c.index]);
@@ -175,7 +174,7 @@ proof fn lemma_fetched(r: Run, e: weighted::Environment, k: nat, word: int, c: C
     let s = r.before(k);
     let a = element::at(&e.op, r.ctx, c.buf, seq![c.index]);
     let h = old_bits(&e.input, c.buf as int, seq![c.index]);
-    assert(f32_cell(&e.op, &e.input, c.buf, seq![c.index]));
+    assert(effects::f32_cell(&e.op, &e.input, c.buf, seq![c.index]));
     assert(element::load(Storage::Bf16, r.init.mem, a) == h);
     reveal_with_fuel(spec_bytes_initialized, 3);
     assert(spec_bytes_initialized(r.init.mem, a, 2));

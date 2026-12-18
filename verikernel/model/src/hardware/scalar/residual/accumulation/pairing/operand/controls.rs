@@ -1,7 +1,7 @@
 //! All three cells below hold BF16 one. A single load can serve both
 //! iterations of a constant read, not both iterations of an indexed read.
 use super::*;
-use verimath_model::analysis::exponential::lemma_exp_zero;
+use verimath_model::analysis::exponential;
 use verimath_model::opspec::UnaryOp;
 
 verus! {
@@ -123,7 +123,7 @@ proof fn load(e: weighted::Environment, params: Seq<CoreParamDecl>, ctx: ThreadC
     let mem = ownership::lemma_realize(&e.op, &e.input, params, ctx);
     let a = ctx.params_u64[0u32] as int;
     let p = seq![0int];
-    assert(f32_cell(&e.op, &e.input, 0, p));
+    assert(effects::f32_cell(&e.op, &e.input, 0, p));
     ownership::lemma_cell_bounds(&e.op, &e.input, params, ctx, mem, 0, p);
     assert(element::at(&e.op, ctx, 0, p) == a);
     assert(element::load(Storage::Bf16, mem, a) == 0x3f80);
@@ -284,7 +284,7 @@ proof fn reuse(e: weighted::Environment, params: Seq<CoreParamDecl>, ctx: Thread
     lemma_point(1real);
     lemma_sub(z, z);
     lemma_add_zero(z.sub(z));
-    lemma_exp_zero();
+    exponential::lemma_exp_zero();
     lemma_abs_point(1real);
     assert forall|i: int, acc: Value|
         0 <= i < steps.len() && value_valid(acc) implies #[trigger] r.supplies(
