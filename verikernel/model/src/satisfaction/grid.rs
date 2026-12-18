@@ -144,9 +144,14 @@ pub proof fn lemma_singleton_grid_return(
     }
 }
 
-/// A scalar return has one length per thread. Only a collective site on a
-/// grid with a full warp can also justify a joint return. Scalar stepping
-/// still faults on a reached collective; no local interpretation is added.
+/// Select the service domain before any return is chosen. A skipped site
+/// is not permission to mix independent lane lengths with warp rounds.
+/// A singleton still has its original scalar semantics: reaching a
+/// collective faults, even though an untaken branch may contain one.
+pub open spec fn warp_service(p: &KernelProgram, contexts: Seq<ThreadContext>) -> bool {
+    contexts.len() > 1 && has_joint_site(kernel_lines(p))
+}
+
 pub open spec fn executed(
     s: &OpSpec,
     p: &KernelProgram,
@@ -156,9 +161,11 @@ pub open spec fn executed(
     ns: Seq<nat>,
     after: Map<int, int>,
 ) -> bool {
-    grid_return(s, p, inp, contexts, mem, ns, after) || (contexts.len() >= 32 && has_joint_site(
-        kernel_lines(p),
-    ) && joint::returned(s, p, inp, contexts, mem, ns, after))
+    if warp_service(p, contexts) {
+        joint::returned(s, p, inp, contexts, mem, ns, after)
+    } else {
+        grid_return(s, p, inp, contexts, mem, ns, after)
+    }
 }
 
 /// Both forms of execution compare the actual observed physical result.
@@ -184,7 +191,7 @@ pub proof fn lemma_observation(
 {
     hide(run_obligations);
     hide(grid_completion);
-    if grid_return(s, p, inp, contexts, mem, ns, after) {
+    if !warp_service(p, contexts) {
         isolated_traces(kernel_lines(p), contexts, spec_initial_state_for_program(p, mem), ns)
     } else {
         let (ends, words) = choose|ends: Seq<crate::warp::rounds::WarpState>, words: Map<int, real>|
@@ -203,12 +210,12 @@ pub open spec fn grid_execution(
     contexts: Seq<ThreadContext>,
     mem: Map<int, int>,
 ) -> bool {
-    (exists|ns: Seq<nat>, after: Map<int, int>| grid_return(s, p, inp, contexts, mem, ns, after))
-        || (contexts.len() >= 32 && has_joint_site(kernel_lines(p)) && exists|
-        ns: Seq<nat>,
-        after: Map<int, int>,
-    |
-        joint::returned(s, p, inp, contexts, mem, ns, after))
+    if warp_service(p, contexts) {
+        exists|ns: Seq<nat>, after: Map<int, int>|
+            joint::returned(s, p, inp, contexts, mem, ns, after)
+    } else {
+        exists|ns: Seq<nat>, after: Map<int, int>| grid_return(s, p, inp, contexts, mem, ns, after)
+    }
 }
 
 /// A singleton's length vector has exactly one entry. Neither the vector

@@ -4,6 +4,54 @@ use super::*;
 
 verus! {
 
+/// Recover the service bound and the *same* physical and ideal endpoints
+/// from satisfaction, for an arbitrary legal binding and joint stream.
+/// No schedule, progress assumption or successful replay is supplied.
+pub proof fn lemma_bound_family(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    inp: &InputState,
+    base: ThreadContext,
+    mem: Map<int, int>,
+    choices: spec_fn(nat, nat) -> int,
+) -> (witness: (Seq<nat>, Map<int, int>, Seq<WarpState>, Map<int, real>))
+    requires
+        kernel_satisfies_spec(s, p, l),
+        has_joint_site(kernel_lines(p)),
+        grid_threads(l) > 1,
+        f32_binding(s, inp, l.params@, base, mem),
+    ensures
+        spec_mem_well_formed(mem),
+        ({
+            let (ns, after, ends, words) = witness;
+            joint::completed(
+                s,
+                p,
+                inp,
+                grid_contexts(l, base, choices),
+                mem,
+                ns,
+                after,
+                ends,
+                words,
+            )
+        }),
+{
+    hide(joint::completed);
+    hide(spec_valid);
+    hide(f32_abi_valid);
+    hide(kernel_program_valid);
+    let contexts = grid_contexts(l, base, choices);
+    assert(grid::warp_service(p, contexts));
+    assert(grid::grid_execution(s, p, inp, contexts, mem));
+    let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
+        joint::returned(s, p, inp, contexts, mem, ns, after);
+    let (ends, words) = choose|ends: Seq<WarpState>, words: Map<int, real>| #[trigger]
+        joint::completed(s, p, inp, contexts, mem, ns, after, ends, words);
+    (ns, after, ends, words)
+}
+
 /// Recover an actual pre-service frontier, including the empty prefix.
 pub proof fn lemma_before(
     lines: Seq<FlatPtxLine>,
