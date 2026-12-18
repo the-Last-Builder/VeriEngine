@@ -1,9 +1,9 @@
 //! Shared symbols are relative until the caller supplies a placement. Installs
 //! reflect an already committed write; only `step` evaluates an instruction.
 use super::*;
-use crate::operands::find_shared_decl;
+use verikernel_format::emit::find_shared_decl;
 use verikernel_model::launch::placement::*;
-use verikernel_model::launch::{CoreSharedDecl, SharedElemKind};
+use verikernel_model::launch::SharedElemKind;
 
 verus! {
 
@@ -24,9 +24,8 @@ fn in_bounds(l: &CoreLaunch, region: u32, offset: u32, width: u32) -> (ok: bool)
         return false;
     }
     proof {
-        let ids = l.shared_regions@.map_values(|x: CoreSharedDecl| x.region_id);
-        ids.index_of_first_ensures(region);
-        let i = ids.index_of_first(region)->Some_0;
+        let i = choose|i: int|
+            0 <= i < l.shared_regions@.len() && #[trigger] l.shared_regions@[i] == *d;
         assert(names(l.shared_regions@, region, i));
     }
     true

@@ -178,6 +178,10 @@ pub open spec fn kernel_program_valid(p: &KernelProgram, l: &CoreLaunch) -> bool
             FlatPtxLine::Inst { inst } => spec_grid_inst(inst) && match inst {
                 KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
                 KernelInst::LoadParamU32 { .. } => false,
+                KernelInst::SmemBase { region_id, .. } => crate::encoding::spec_find_shared_decl(
+                    l,
+                    region_id,
+                ) is Some,
                 _ => true,
             },
             _ => true,

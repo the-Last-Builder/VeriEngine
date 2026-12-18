@@ -1792,6 +1792,35 @@ mod tests {
     }
 
     #[test]
+    fn zero_trip_loop_cannot_reference_an_undeclared_shared_symbol() {
+        let (_, mut l) = inputs(TargetArch::Sm90a);
+        l.block[0] = 32;
+        let p = counted(
+            0,
+            0,
+            1,
+            vec![KernelStmt::Inst {
+                site_id: 736,
+                inst: SmemBase {
+                    dst_r: R,
+                    region_id: 7,
+                },
+            }],
+        );
+        assert_eq!(
+            validate_program_regs_and_arch(&p, &l),
+            Err(OperandError {
+                site_id: 736,
+                code: OperandIssue::InvalidSharedDecl,
+            })
+        );
+        assert_eq!(
+            lower_and_encode_ptx(&l, &p).err(),
+            Some(EmitError::UnknownRegionId)
+        );
+    }
+
+    #[test]
     fn dynamic_return_and_faults_are_not_flat_line_counts() {
         use crate::{verify, Pending, Verdict, Violation};
         let (s, l) = inputs(TargetArch::Sm90a);

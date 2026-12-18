@@ -183,29 +183,26 @@ fn param_name(l: &CoreLaunch, id: u32) -> (res: Option<&Vec<u8>>)
     None
 }
 
-pub open spec fn spec_region(l: CoreLaunch, id: u32) -> bool {
-    exists|i: int| 0 <= i < l.shared_regions@.len() && l.shared_regions@[i].region_id == id
-}
-
-fn region_name(l: &CoreLaunch, id: u32) -> (res: Option<&Vec<u8>>)
+/// Resolve the first matching declaration, even before symbol uniqueness has been established.
+pub fn find_shared_decl(l: &CoreLaunch, id: u32) -> (res: Option<&CoreSharedDecl>)
     ensures
-        res.is_some() == spec_region(*l, id),
-        res == match spec_find_shared_decl(l, id) {
-            Some(d) => Some(&d.name),
+        spec_find_shared_decl(l, id) == match res {
+            Some(d) => Some(*d),
             None => None,
         },
+        res is Some ==> res->Some_0.region_id == id && (exists|i: int|
+            0 <= i < l.shared_regions@.len() && #[trigger] l.shared_regions@[i] == *res->Some_0),
 {
     let mut i = 0;
     while i < l.shared_regions.len()
         invariant
             i <= l.shared_regions.len(),
-            forall|j: int| 0 <= j < i ==> (#[trigger] l.shared_regions@[j]).region_id != id,
             spec_find_shared_decl(l, id) == spec_find_shared_rec(l.shared_regions@, id, i as int),
         decreases l.shared_regions.len() - i,
     {
         let d = &l.shared_regions[i];
         if d.region_id == id {
-            return Some(&d.name);
+            return Some(d);
         }
         i += 1;
     }
@@ -215,7 +212,7 @@ fn region_name(l: &CoreLaunch, id: u32) -> (res: Option<&Vec<u8>>)
 pub open spec fn spec_mbar(l: CoreLaunch, m: MbarTarget) -> bool {
     match m {
         MbarTarget::AddrReg { .. } => true,
-        MbarTarget::StaticRegion { region_id } => spec_region(l, region_id),
+        MbarTarget::StaticRegion { region_id } => spec_find_shared_decl(&l, region_id) is Some,
     }
 }
 
@@ -225,7 +222,7 @@ fn known_mbar(l: &CoreLaunch, m: MbarTarget) -> (ok: bool)
 {
     match m {
         MbarTarget::AddrReg { .. } => true,
-        MbarTarget::StaticRegion { region_id } => region_name(l, region_id).is_some(),
+        MbarTarget::StaticRegion { region_id } => find_shared_decl(l, region_id).is_some(),
     }
 }
 
@@ -285,7 +282,7 @@ pub open spec fn spec_inst_emittable(l: CoreLaunch, inst: KernelInst) -> bool {
         KernelInst::LoadParamU32 { param_id, .. }
         | KernelInst::LoadParamU64 { param_id, .. }
         | KernelInst::LoadParamTensorMap { param_id, .. } => spec_param(l, param_id),
-        KernelInst::SmemBase { region_id, .. } => spec_region(l, region_id),
+        KernelInst::SmemBase { region_id, .. } => spec_find_shared_decl(&l, region_id) is Some,
         KernelInst::MbarrierInit { target, .. }
         | KernelInst::MbarrierArrive { target }
         | KernelInst::MbarrierArriveExpectTx { target, .. }
@@ -316,7 +313,7 @@ fn check_inst(l: &CoreLaunch, inst: &KernelInst) -> (res: Result<(), EmitError>)
             }
         },
         KernelInst::SmemBase { region_id, .. } => {
-            if region_name(l, *region_id).is_none() {
+            if find_shared_decl(l, *region_id).is_none() {
                 return Err(EmitError::UnknownRegionId);
             }
         },
@@ -1526,8 +1523,8 @@ impl<'a> Encoder<'a> {
         broadcast use Seq::add_empty_right;
 
         let l = self.launch;
-        if let Some(name) = region_name(l, id) {
-            self.text(name);
+        if let Some(d) = find_shared_decl(l, id) {
+            self.text(&d.name);
         }
     }
 

@@ -1,12 +1,10 @@
 //! Structural operand and target checks. An error indicates an invalid or unsupported operand,
 //! not a counterexample to an operator specification.
 use crate::profile::{target_supports_setmaxnreg, target_supports_wgmma};
-use verikernel_format::emit::MAX_STMT_DEPTH;
+use verikernel_format::emit::{find_shared_decl, MAX_STMT_DEPTH};
 use verikernel_model::hardware::*;
 use verikernel_model::ir::*;
-use verikernel_model::launch::{
-    CoreLaunch, CoreParamDecl, CoreParamKind, CoreSharedDecl, CoreTensorMapDecl,
-};
+use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, CoreTensorMapDecl};
 use verikernel_model::machine::*;
 use vstd::prelude::*;
 
@@ -91,44 +89,6 @@ pub fn find_tensor_map(s: &CoreLaunch, map_id: u32) -> (res: Option<&CoreTensorM
     }
     proof {
         lemma_lookup(s.tensor_maps@, ids, map_id, i as int);
-    }
-    None
-}
-
-pub open spec fn spec_find_shared_decl(s: &CoreLaunch, region_id: u32) -> Option<CoreSharedDecl> {
-    spec_lookup(
-        s.shared_regions@,
-        s.shared_regions@.map_values(|x: CoreSharedDecl| x.region_id),
-        region_id,
-    )
-}
-
-pub fn find_shared_decl(s: &CoreLaunch, region_id: u32) -> (res: Option<&CoreSharedDecl>)
-    ensures
-        spec_find_shared_decl(s, region_id) == match res {
-            Some(v) => Some(*v),
-            None => None,
-        },
-{
-    let ghost ids = s.shared_regions@.map_values(|x: CoreSharedDecl| x.region_id);
-    let mut i = 0;
-    while i < s.shared_regions.len()
-        invariant
-            ids == s.shared_regions@.map_values(|x: CoreSharedDecl| x.region_id),
-            i <= s.shared_regions@.len(),
-            forall|j: int| 0 <= j < i ==> ids[j] != region_id,
-        decreases s.shared_regions@.len() - i,
-    {
-        if s.shared_regions[i].region_id == region_id {
-            proof {
-                lemma_lookup(s.shared_regions@, ids, region_id, i as int);
-            }
-            return Some(&s.shared_regions[i]);
-        }
-        i += 1;
-    }
-    proof {
-        lemma_lookup(s.shared_regions@, ids, region_id, i as int);
     }
     None
 }
@@ -366,7 +326,10 @@ fn valid_inst_regs(p: &KernelProgram, inst: &KernelInst, Ghost(l): Ghost<&CoreLa
 
 pub open spec fn spec_mbar_declared(l: &CoreLaunch, target: MbarTarget) -> bool {
     match target {
-        MbarTarget::StaticRegion { region_id } => spec_find_shared_decl(l, region_id) is Some,
+        MbarTarget::StaticRegion { region_id } => verikernel_model::encoding::spec_find_shared_decl(
+            l,
+            region_id,
+        ) is Some,
         MbarTarget::AddrReg { .. } => true,
     }
 }
@@ -431,7 +394,10 @@ pub open spec fn spec_inst_contract_valid(l: &CoreLaunch, inst: &KernelInst) -> 
             },
             None => false,
         },
-        KernelInst::SmemBase { region_id, .. } => spec_find_shared_decl(l, *region_id) is Some,
+        KernelInst::SmemBase { region_id, .. } => verikernel_model::encoding::spec_find_shared_decl(
+            l,
+            *region_id,
+        ) is Some,
         KernelInst::TmaLoadG2S { map_id, coords, mbar, .. } => spec_tma_rank_valid(
             l,
             *map_id,
@@ -726,7 +692,9 @@ pub fn validate_program_regs_and_arch(prog: &KernelProgram, launch: &CoreLaunch)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verikernel_model::launch::{CmpOp, DimExpr, SharedElemKind, SwizzleKind, TargetArch};
+    use verikernel_model::launch::{
+        CmpOp, CoreSharedDecl, DimExpr, SharedElemKind, SwizzleKind, TargetArch,
+    };
     fn param(param_id: u32, kind: CoreParamKind) -> CoreParamDecl {
         CoreParamDecl {
             param_id,

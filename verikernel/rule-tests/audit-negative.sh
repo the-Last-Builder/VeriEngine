@@ -336,7 +336,7 @@ verus! {
 }
 RS
 done
-for file in ../verimath/check/src/opspec_proof_tests.rs check/src/{effects_tests,effects_tests/copy,effects_tests/copy/execution,effects_tests/copy/formation,effects_tests/copy/grid,effects_tests/copy/math,effects_tests/copy/vector,effects_tests/fma,effects_tests/fma/execution,effects_tests/fma/math}.rs; do
+for file in ../verimath/check/src/opspec_proof_tests.rs check/src/{effects_tests,effects_tests/copy,effects_tests/copy/execution,effects_tests/copy/formation,effects_tests/copy/grid,effects_tests/copy/math,effects_tests/copy/vector,effects_tests/fma,effects_tests/fma/execution,effects_tests/fma/math,effects_tests/shared}.rs; do
   cp "$file" "$tmp/original"
   cat >>"$file" <<'RS'
 verus! {
@@ -365,6 +365,13 @@ mv "$tmp/original" ../verimath/check/src/opspec_proof_tests.rs
 mv check/src/effects_tests/copy/vector.rs "$tmp/original"
 reject 'missing private proof suite file: check/src/effects_tests/copy/vector.rs'
 mv "$tmp/original" check/src/effects_tests/copy/vector.rs
+mv check/src/effects_tests/shared.rs "$tmp/original"
+reject 'missing private proof suite file: check/src/effects_tests/shared.rs'
+mv "$tmp/original" check/src/effects_tests/shared.rs
+cp check/src/effects_tests.rs "$tmp/original"
+sed -i '/^mod shared;$/d' check/src/effects_tests.rs
+reject 'unexpected or missing private proof suite module declaration'
+mv "$tmp/original" check/src/effects_tests.rs
 cp check/src/effects_tests/copy.rs "$tmp/original"
 sed -i '/^mod vector;$/d' check/src/effects_tests/copy.rs
 reject 'unexpected or missing private proof suite module declaration'
