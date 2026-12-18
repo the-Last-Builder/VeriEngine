@@ -66,7 +66,7 @@
 
 mod instructions;
 
-pub use instructions::{Def, Hint, Kernel, Reg, Source};
+pub use instructions::{Def, Hint, Kernel, LoopState, Reg, Source};
 pub use verikernel_format::hint::{Hints, Represents};
 use verikernel_format::{WireError, freeze_launch, freeze_program, freeze_spec};
 pub use verikernel_model::ir::{Pred, Reg32, Reg64, RegF32, SpecialReg};
@@ -79,6 +79,9 @@ use verimath::{Frozen, OpSpec, Storage, definition::Function};
 pub enum Error {
     Capacity,
     OutOfScope,
+    ZeroStep,
+    InvalidLoopState,
+    LoopInvariant,
     NestedObservation,
     ScalarParameters,
     NotF32(Storage),

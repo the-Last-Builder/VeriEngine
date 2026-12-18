@@ -31,6 +31,10 @@ impl<'k, T> Def<'k, T> {
     }
 }
 
+/// Live U32 and F32 definitions, in the same order at entry, backedge and exit.
+pub type LoopState<'k, const U: usize, const F: usize> =
+    ([Def<'k, Reg32>; U], [Def<'k, RegF32>; F]);
+
 /// A register value or an immediate word in the instruction's actual bank.
 #[derive(Clone, Copy)]
 pub enum Source<'k, T> {
@@ -61,6 +65,9 @@ struct Write {
 #[derive(Clone, Copy)]
 struct Slot {
     scope: u32,
+    // Only declarations local to the innermost loop and its explicit
+    // carries are writable, including through branches and inner loops.
+    writable_in: u32,
     latest: Option<Write>,
 }
 
@@ -79,7 +86,7 @@ enum Exit {
 
 struct Bank<T> {
     slots: Vec<Option<Slot>>,
-    changes: Vec<(u32, Option<Write>)>,
+    changes: Vec<(u32, Slot)>,
     kind: PhantomData<T>,
 }
 
@@ -104,7 +111,10 @@ impl<T: Copy> Bank<T> {
     fn exit(&mut self, start: Checkpoint, exit: Exit, outermost: bool) {
         for &(id, old) in self.changes[start.changes..].iter().rev() {
             if let Some(slot) = &mut self.slots[id as usize] {
-                slot.latest = if exit == Exit::Join { None } else { old };
+                *slot = old;
+                if exit == Exit::Join {
+                    slot.latest = None;
+                }
             }
         }
         if exit == Exit::Rollback || (exit == Exit::Join && outermost) {
@@ -118,18 +128,19 @@ impl<T: Copy> Bank<T> {
         }
     }
 
-    fn allocate<'k>(&mut self, scope: u32) -> Result<Reg<'k, T>> {
+    fn allocate<'k>(&mut self, body: &Body) -> Result<Reg<'k, T>> {
         let id = self.slots.len() as u32;
         if id >= 4096 {
             return Err(Error::Capacity);
         }
         self.slots.push(Some(Slot {
-            scope,
+            scope: body.scope,
+            writable_in: body.loop_scope,
             latest: None,
         }));
         Ok(Reg {
             id,
-            scope,
+            scope: body.scope,
             owner: PhantomData,
             kind: PhantomData,
         })
@@ -158,13 +169,70 @@ impl<T: Copy> Bank<T> {
         Ok(source.reg.id)
     }
 
+    fn writable(&self, reg: Reg<'_, T>, body: &Body) -> Result<Slot> {
+        let slot = self.slot(reg)?;
+        if slot.writable_in != body.loop_scope {
+            return Err(Error::LoopInvariant);
+        }
+        Ok(slot)
+    }
+
+    // Loop boundaries define values at the loop site, not by inserting
+    // copies. They have no instruction ordinal for a scalar observation.
+    fn bind<'k>(
+        &mut self,
+        reg: Reg<'k, T>,
+        write: Write,
+        writable_in: u32,
+        statement: Option<u32>,
+    ) -> Def<'k, T> {
+        self.slots[reg.id as usize] = Some(Slot {
+            scope: reg.scope,
+            writable_in,
+            latest: Some(write),
+        });
+        Def {
+            reg,
+            write,
+            statement,
+        }
+    }
+
+    fn loop_head<'k>(
+        &mut self,
+        incoming: Def<'k, T>,
+        parent: &Body,
+        head: Write,
+        carried: bool,
+    ) -> Result<Def<'k, T>> {
+        // Rebinding also invalidates a duplicate incoming definition.
+        let id = self.current(incoming)?;
+        let slot = self.writable(incoming.reg, parent)?;
+        self.changes.push((id, slot));
+        let writable_in = if carried {
+            head.scope
+        } else {
+            slot.writable_in
+        };
+        Ok(self.bind(incoming.reg, head, writable_in, None))
+    }
+
+    fn backedge(&self, heads: &[Def<'_, T>], next: &[Def<'_, T>]) -> Result<()> {
+        for (head, value) in heads.iter().zip(next) {
+            if self.current(*value)? != head.reg.id {
+                return Err(Error::InvalidLoopState);
+            }
+        }
+        Ok(())
+    }
+
     fn define<'k>(
         &mut self,
         body: &mut Body,
         reg: Reg<'k, T>,
         inst: KernelInst,
     ) -> Result<Def<'k, T>> {
-        let mut slot = self.slot(reg)?;
+        let slot = self.writable(reg, body)?;
         let statement = (body.scope == 0).then_some(body.stmts.len() as u32);
         let write = Write {
             scope: body.scope,
@@ -173,21 +241,16 @@ impl<T: Copy> Bank<T> {
         // Local slots disappear on exit. For an inherited slot, consecutive
         // writes in this arm only need the value preceding the first one.
         if slot.scope != body.scope && slot.latest.is_none_or(|w| w.scope != body.scope) {
-            self.changes.push((reg.id, slot.latest));
+            self.changes.push((reg.id, slot));
         }
-        slot.latest = Some(write);
-        self.slots[reg.id as usize] = Some(slot);
-        Ok(Def {
-            reg,
-            write,
-            statement,
-        })
+        Ok(self.bind(reg, write, slot.writable_in, statement))
     }
 }
 
 #[derive(Default)]
 struct Body {
     scope: u32,
+    loop_scope: u32,
     stmts: Vec<KernelStmt>,
     next: u32,
     depth: u32,
@@ -225,7 +288,7 @@ impl<'k> Hint<'_, 'k> {
     }
 }
 
-/// Typed PTX with structured guards. Hints never mutate the physical body.
+/// Typed PTX with structured control flow. Hints never mutate the physical body.
 pub struct Kernel<'k> {
     owner: Owner<'k>,
     body: Body,
@@ -239,7 +302,7 @@ pub struct Kernel<'k> {
 }
 
 // The guard owns the parent body while callbacks append into an empty body.
-// Drop restores it even when an author catches a panic outside if_else.
+// Drop restores it even when an author catches a panic outside the callback.
 struct Guard<'a, 'k> {
     kernel: &'a mut Kernel<'k>,
     parent: Body,
@@ -306,9 +369,9 @@ impl<'k> Kernel<'k> {
         Ok((program, self.observations))
     }
 
-    /// Only top-level results have observation ordinals. Suggesting a
-    /// relation for a nested result fails finalization with `NestedObservation`,
-    /// not the enclosing `if_else`.
+    /// Only top-level instruction results have observation ordinals. Suggesting
+    /// a relation for a nested result or a loop boundary fails finalization
+    /// with `NestedObservation`, not the enclosing control-flow operation.
     pub fn hint(&mut self, result: Def<'k, RegF32>) -> Hint<'_, 'k> {
         Hint {
             result,
@@ -318,7 +381,7 @@ impl<'k> Kernel<'k> {
     }
 
     pub fn pred(&mut self) -> Result<Reg<'k, Pred>> {
-        self.p.allocate(self.body.scope)
+        self.p.allocate(&self.body)
     }
 
     pub fn setp_u32(
@@ -342,6 +405,34 @@ impl<'k> Kernel<'k> {
         )
     }
 
+    fn nested(&mut self, scopes: u32) -> Result<Guard<'_, 'k>> {
+        if self.body.depth >= MAX_STMT_DEPTH {
+            return Err(Error::Capacity);
+        }
+        let site_id = self.body.next;
+        let next = site_id.checked_add(1).ok_or(Error::Capacity)?;
+        let scope = self.next_scope;
+        self.next_scope = scope.checked_add(scopes).ok_or(Error::Capacity)?;
+        let child = Body {
+            scope,
+            loop_scope: self.body.loop_scope,
+            depth: self.body.depth + 1,
+            next,
+            stmts: vec![],
+        };
+        Ok(Guard {
+            parent: mem::replace(&mut self.body, child),
+            p: self.p.checkpoint(),
+            f: self.f.checkpoint(),
+            r: self.r.checkpoint(),
+            rd: self.rd.checkpoint(),
+            observations: self.observations.len(),
+            nested_observation: self.nested_observation,
+            committed: false,
+            kernel: self,
+        })
+    }
+
     /// Author both arms from the same incoming definitions. Local declarations
     /// stay local; write an incoming register again after the join if either
     /// arm changed it. A failed arm commits neither branch nor its hints.
@@ -354,34 +445,12 @@ impl<'k> Kernel<'k> {
         let cond = Pred {
             id: self.p.current(cond)?,
         };
-        if self.body.depth >= MAX_STMT_DEPTH {
-            return Err(Error::Capacity);
-        }
-        let site_id = self.body.next;
-        let next = site_id.checked_add(1).ok_or(Error::Capacity)?;
-        let scope = self.next_scope;
-        self.next_scope = scope.checked_add(2).ok_or(Error::Capacity)?;
-        let child = Body {
-            scope,
-            depth: self.body.depth + 1,
-            next,
-            stmts: vec![],
-        };
-        let mut guard = Guard {
-            parent: mem::replace(&mut self.body, child),
-            p: self.p.checkpoint(),
-            f: self.f.checkpoint(),
-            r: self.r.checkpoint(),
-            rd: self.rd.checkpoint(),
-            observations: self.observations.len(),
-            nested_observation: self.nested_observation,
-            committed: false,
-            kernel: self,
-        };
+        let mut guard = self.nested(2)?;
+        let site_id = guard.parent.next;
         then_arm(guard.kernel)?;
         let then_body = mem::take(&mut guard.kernel.body.stmts);
         guard.exit(Exit::Sibling);
-        guard.kernel.body.scope = scope + 1;
+        guard.kernel.body.scope += 1;
         else_arm(guard.kernel)?;
         let else_body = mem::take(&mut guard.kernel.body.stmts);
         guard.parent.stmts.push(KernelStmt::If {
@@ -393,14 +462,86 @@ impl<'k> Kernel<'k> {
         guard.committed = true;
         Ok(())
     }
+
+    /// Author `while iv < limit { body; iv += step; }` once. The step must
+    /// be positive; construction does not prove absence of wrap or termination.
+    ///
+    /// Pass `([], [])` for no carries. The callback receives fresh definitions
+    /// of the induction variable and carries. Only the carries and body locals
+    /// are writable. Return the current definitions of the same carry registers
+    /// in order: the backedge performs no moves. The returned induction variable
+    /// and carries are fresh at exit, including when the body runs zero times.
+    pub fn while_lt_u32<const U: usize, const F: usize>(
+        &mut self,
+        iv: Def<'k, Reg32>,
+        limit: Def<'k, Reg32>,
+        step: u32,
+        (mut words, mut floats): LoopState<'k, U, F>,
+        body: impl FnOnce(&mut Self, Def<'k, Reg32>, LoopState<'k, U, F>) -> Result<LoopState<'k, U, F>>,
+    ) -> Result<(Def<'k, Reg32>, LoopState<'k, U, F>)> {
+        if step == 0 {
+            return Err(Error::ZeroStep);
+        }
+        let limit = self.word_reg(limit)?;
+        if iv.reg.id == limit.id || words.iter().any(|w| w.reg.id == limit.id) {
+            return Err(Error::InvalidLoopState);
+        }
+        let mut guard = self.nested(1)?;
+        let k = &mut *guard.kernel;
+        let head = Write {
+            scope: k.body.scope,
+            site: guard.parent.next,
+        };
+        k.body.loop_scope = head.scope;
+        let cond_pred = Pred { id: k.pred()?.id };
+        let iv = k.r.loop_head(iv, &guard.parent, head, false)?;
+        for word in &mut words {
+            *word = k.r.loop_head(*word, &guard.parent, head, true)?;
+        }
+        for float in &mut floats {
+            *float = k.f.loop_head(*float, &guard.parent, head, true)?;
+        }
+        let (next_words, next_floats) = body(k, iv, (words, floats))?;
+        k.r.backedge(&words, &next_words)?;
+        k.f.backedge(&floats, &next_floats)?;
+        guard.parent.stmts.push(KernelStmt::WhileLtU32 {
+            site_id: head.site,
+            iv: Reg32 { id: iv.reg.id },
+            limit,
+            step,
+            cond_pred,
+            loop_state_u32: words.iter().map(|w| Reg32 { id: w.reg.id }).collect(),
+            loop_state_f32: floats.iter().map(|f| RegF32 { id: f.reg.id }).collect(),
+            body: mem::take(&mut k.body.stmts),
+        });
+        guard.committed = true;
+        drop(guard);
+
+        // Joining retires all body definitions. The head entries already
+        // journaled these slots for any enclosing rollback or branch join.
+        let exit = Write {
+            scope: self.body.scope,
+            site: head.site,
+        };
+        let outer = self.body.loop_scope;
+        let iv = self.r.bind(iv.reg, exit, outer, None);
+        for word in &mut words {
+            *word = self.r.bind(word.reg, exit, outer, None);
+        }
+        for float in &mut floats {
+            *float = self.f.bind(float.reg, exit, outer, None);
+        }
+        Ok((iv, (words, floats)))
+    }
+
     pub fn r(&mut self) -> Result<Reg<'k, Reg32>> {
-        self.r.allocate(self.body.scope)
+        self.r.allocate(&self.body)
     }
     pub fn rd(&mut self) -> Result<Reg<'k, Reg64>> {
-        self.rd.allocate(self.body.scope)
+        self.rd.allocate(&self.body)
     }
     pub fn f32(&mut self) -> Result<Reg<'k, RegF32>> {
-        self.f.allocate(self.body.scope)
+        self.f.allocate(&self.body)
     }
 
     fn word_reg(&self, src: Def<'k, Reg32>) -> Result<Reg32> {
