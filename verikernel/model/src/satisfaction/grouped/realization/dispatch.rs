@@ -8,6 +8,7 @@ use crate::warp::retirement;
 pub mod progress;
 pub mod run;
 pub mod swap;
+pub mod timeline;
 
 verus! {
 
