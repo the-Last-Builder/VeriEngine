@@ -19,11 +19,12 @@ use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
 pub mod address;
+pub mod assembly;
 pub mod compare;
 pub mod completion;
 pub mod coverage;
 pub mod disagreement;
- pub mod events;
+pub mod events;
 pub mod float;
 pub mod gap;
 pub mod guidance;
