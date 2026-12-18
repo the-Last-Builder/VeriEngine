@@ -22,6 +22,7 @@ use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{Access, OpSpec, Storage};
 use vstd::prelude::*;
+pub(super) mod block;
 pub mod group;
 
 verus! {
