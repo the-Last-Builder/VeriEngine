@@ -14,6 +14,7 @@ use crate::warp::rounds::{
 use vstd::prelude::*;
 
 pub mod choices;
+pub mod frame;
 
 verus! {
 
