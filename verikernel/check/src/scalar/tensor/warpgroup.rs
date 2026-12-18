@@ -233,6 +233,14 @@ impl<'a> Fragments<'a> {
         self.scale_d
     }
 
+    /// Borrow the original operand order for staged register writeback.
+    pub(in crate::scalar) fn d_regs(&self) -> (out: &'a [RegF32])
+        ensures
+            out@ == self.destinations(),
+    {
+        self.d
+    }
+
     /// D slots per thread and whether A comes from registers.
     pub(in crate::scalar) fn layout(&self) -> (out: (usize, bool))
         ensures
