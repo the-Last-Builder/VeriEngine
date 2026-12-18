@@ -17,6 +17,7 @@ use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
 use verimath_model::rounding::*;
 
+pub mod packed;
 pub mod rounding;
 
 verus! {
