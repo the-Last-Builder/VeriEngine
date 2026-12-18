@@ -9,6 +9,8 @@ use verikernel_model::ir::KernelInst;
 use verikernel_model::warp::retirement::{proxy::*, *};
 use vstd::prelude::*;
 
+pub mod table;
+
 verus! {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -382,6 +384,10 @@ pub struct Row {
 }
 
 impl Row {
+    pub closed spec fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub closed spec fn represents(&self, hs: Seq<History>, a: u32, past: Seq<Site>) -> bool {
         &&& safe(hs, a, past)
         &&& self.writer is Some ==> latest(hs, past, self.writer->Some_0)
@@ -410,6 +416,7 @@ impl Row {
     pub fn attempt(&mut self, event: &Attempt) -> (out: Result<Site, Error>)
         ensures
             out is Err ==> *final(self) == *old(self),
+            out is Ok ==> final(self).is_open(),
             out is Ok ==> forall|hs: Seq<History>, a: u32, past: Seq<Site>| #[trigger]
                 old(self).represents(hs, a, past) && attempted(hs, a, event.id())
                     && event.describes(hs[event.id().warp as int]) ==> {
@@ -546,6 +553,7 @@ impl Row {
     pub fn close(&mut self, cut: &Release) -> (out: Result<(), Error>)
         ensures
             out is Err ==> *final(self) == *old(self),
+            out is Ok ==> !final(self).is_open(),
             out is Ok ==> forall|hs: Seq<History>, a: u32, past: Seq<Site>| #[trigger]
                 old(self).represents(hs, a, past) && cut.represents(hs) ==> {
                     &&& final(self).represents(hs, a, past)
