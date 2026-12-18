@@ -4,6 +4,8 @@
 use crate::ir::*;
 use vstd::prelude::*;
 
+pub mod proxy;
+
 verus! {
 
 pub open spec fn issue(op: KernelInst) -> bool {

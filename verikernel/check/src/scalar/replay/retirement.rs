@@ -5,6 +5,8 @@ use verikernel_model::ir::*;
 use verikernel_model::warp::retirement::*;
 use vstd::prelude::*;
 
+pub mod proxy;
+
 verus! {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
