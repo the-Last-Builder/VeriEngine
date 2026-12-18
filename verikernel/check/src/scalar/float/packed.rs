@@ -322,7 +322,11 @@ mod tests {
                 for bits in [1, 0x8000, 0x3f80_0001, 0x3f80_8000] {
                     let v = immediate(sign | bits).unwrap();
                     let r = cast(arch, v).unwrap();
+                    assert!(affine::equivalent(r.ideal, v.ideal));
                     assert!(exact::cmp(r.error, CoreDy { m: 1, e: -134 }) >= 0);
+                    if bits < 0x10000 {
+                        assert!(exact::cmp(r.error, CoreDy { m: 1, e: -133 }) < 0);
+                    }
                 }
             }
             let noisy = Float {
