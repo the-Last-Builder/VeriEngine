@@ -105,6 +105,7 @@ pub(super) fn advance(guide: &mut Guide, k: &Prepared, a: &mut Warp, Ghost(u): G
             if !numerical::advance(k.launch.target_arch, &mut a.lanes, &mut a.pairs, inst) {
                 return Err(Stop::Float { pc });
             }
+            guide.observe(&k.contract, pc, &k.shifts, &a.lanes[0].bank);
             pc + 1
         },
         _ => group::placed::advance(guide, k, &mut a.lanes, &mut a.pairs, &a.coords, pc, Ghost(u))?,

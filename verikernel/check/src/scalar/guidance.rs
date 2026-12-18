@@ -146,10 +146,33 @@ impl Guide {
         if pc < base || site < start || pc - base != site - start {
             return;
         }
-        self.next += 1;
+        // All results of one simultaneous write must use this one post-state.
+        // Share the 64 × 64 visit allowance equally, never borrowing from the
+        // no-hint path or letting one bad row consume its neighbors' allowance.
+
+        let budget = 4096 / self.requests.len();
+        while self.next < self.requests.len() && self.requests[self.next].statement
+            == row.statement
+            invariant
+                self.next <= self.requests.len(),
+                old(self).sound(s) ==> self.sound(s),
+            decreases self.requests.len() - self.next,
+        {
+            let suggestion = self.requests[self.next];
+            self.next += 1;
+            self.check(s, suggestion, bank, budget as u32);
+        }
+    }
+
+    fn check(&mut self, s: &OpSpec, row: Represents, bank: &Vec<Option<Float>>, budget: u32)
+        ensures
+            old(self).sound(s) ==> final(self).sound(s),
+            final(self).requests == old(self).requests,
+            final(self).next == old(self).next,
+            final(self).region == old(self).region,
+    {
         if let Some(value) = registers::read(bank, row.result) {
-            // At most 64 requests, with a separate allowance per request.
-            let (candidate, cost, scoped) = project(s, row.value, row.index, 64);
+            let (candidate, cost, scoped) = project(s, row.value, row.index, budget);
             self.work.sparse_nodes = self.work.sparse_nodes.saturating_add(cost as u64);
             if let Some(reference) = candidate {
                 if affine::equivalent(reference, value.ideal) {

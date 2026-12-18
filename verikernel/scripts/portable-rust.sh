@@ -567,7 +567,9 @@ fn ring_decisions() {
         let good = pipeline(target, Ring::Ordered);
         let (s, _, l) = good.frames();
         let (proof, _) = accepted(&good, false);
-        assert_eq!(proof.emit(), accepted(&good, true).0.emit());
+        let (guided, work) = accepted(&good, true);
+        assert_eq!(proof.emit(), guided.emit());
+        assert_eq!((work.issue, work.unresolved, work.reused), (None, None, 1));
         for mode in [Ring::NoRelease, Ring::LostGeneration, Ring::OldDrain] {
             let changed = pipeline(target, mode);
             let (other, q, launch) = changed.frames();
@@ -691,7 +693,10 @@ fn contraction(target: TargetArch, layout: TileLayout, tol: Contract) -> Submiss
         let zero = k.mov_f32(lo, 0)?;
         let dst = [lo, hi, k.f32()?, k.f32()?];
         let mut d = k.mma_sync_bf16_m16n8k16(dst, a, b, [zero; 4])?;
-        k.hint(d[0]).represents(op.math().y, [0]);
+        // Lane zero's four results at the same definition, in reverse slot order.
+        for (value, index) in d.into_iter().zip([0, 1, 64, 65]).rev() {
+            k.hint(value).represents(op.math().y, [index]);
+        }
         if matches!(layout, TileLayout::SwapOutputs) { d.swap(2, 3); }
         let first = k.mad_lo_u32(index, group, 8, pair)?;
         let bytes = k.mul_wide_u32(offset, first, 4)?;
@@ -712,9 +717,18 @@ fn contraction_decisions() {
         let good = contraction(target, Correct, budget(-8));
         let (s, p, l) = good.frames();
         let (plain, _) = accepted(&good, false);
-        let (guided, _) = accepted(&good, true);
+        let (guided, work) = accepted(&good, true);
         let bytes = plain.emit();
         assert_eq!(bytes, guided.emit());
+        assert_eq!((work.issue, work.unresolved, work.discarded, work.reused), (None, None, None, 4));
+        let mut hints = good.hints();
+        let mut rows = hints.observations.to_vec();
+        rows[0].index = 64; // d[3] represents 65, not d[2]'s cell.
+        hints.observations = &rows;
+        let changed = verify(s, p, l, Some(&hints));
+        assert_eq!((changed.work.unresolved, changed.work.reused), (Some(rows[0]), 3));
+        let Verdict::Pass(checked) = changed.verdict else { panic!("wrong hint changed proof") };
+        assert_eq!(bytes, checked.emit());
         let mma = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
         assert_eq!(std::str::from_utf8(&bytes).unwrap().matches(mma).count(), 1);
 
@@ -729,8 +743,7 @@ fn contraction_decisions() {
                 assert_eq!(s, spec);
                 assert_ne!(p, program);
             }
-            // The only observation names d[0]'s producer. In this straight-line
-            // program its statement index is the MMA's instruction PC.
+            // All four results name the same MMA in this straight-line program.
             let hints = other.hints();
             let mma_pc = hints.observations[0].statement;
             for h in [None, Some(&hints)] {
