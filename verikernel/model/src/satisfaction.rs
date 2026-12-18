@@ -1,6 +1,6 @@
 //! Total correctness of the structured F32 kernel on its declared one-dimensional grid.
 //! `kernel_satisfies_spec` quantifies over every joint stream, caller binding and
-//! memory image. `grid::grid_return` checks permissions locally, but counts all
+//! memory image. `grid::executed` checks access permissions, counts all
 //! store occurrences and compares ideal and physical results on one completion.
 //! Unit launches recover the original thread execution by `grid::lemma_unit_satisfaction`.
 //! This is a program relation, not a claim about assembled code or hardware.
@@ -108,6 +108,19 @@ pub open spec fn loop_registers_valid(body: Seq<KernelStmt>, p: &KernelProgram) 
     }
 }
 
+/// Full-width butterfly is a collective, never a locally executable instruction.
+pub open spec fn spec_grid_inst(inst: KernelInst) -> bool {
+    spec_supported_inst(inst) || crate::warp::shuffle::supported(inst)
+}
+
+pub open spec fn has_joint_site(lines: Seq<FlatPtxLine>) -> bool {
+    exists|i: int|
+        0 <= i < lines.len() && match #[trigger] lines[i] {
+            FlatPtxLine::Inst { inst } => inst is ShflSyncBflyF32,
+            _ => false,
+        }
+}
+
 /// Static support includes even untaken paths. Charge each virtual bank conservatively in
 /// 32-bit words (two for a pointer); this does not predict assembler register allocation.
 pub open spec fn kernel_program_valid(p: &KernelProgram, l: &CoreLaunch) -> bool {
@@ -128,7 +141,7 @@ pub open spec fn kernel_program_valid(p: &KernelProgram, l: &CoreLaunch) -> bool
     &&& spec_labels_unique(lines) && spec_branches_well_scoped(lines)
     &&& forall|i: int|
         0 <= i < lines.len() ==> match #[trigger] lines[i] {
-            FlatPtxLine::Inst { inst } => spec_supported_inst(inst) && match inst {
+            FlatPtxLine::Inst { inst } => spec_grid_inst(inst) && match inst {
                 KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
                 KernelInst::LoadParamU32 { .. } => false,
                 _ => true,
@@ -283,7 +296,7 @@ pub proof fn lemma_kernel_realization(
         ({
             let (base, mem, ns, after) = witness;
             &&& f32_binding(s, inp, l.params@, base, mem)
-            &&& grid::grid_return(s, p, inp, grid_contexts(l, base, choices), mem, ns, after)
+            &&& grid::executed(s, p, inp, grid_contexts(l, base, choices), mem, ns, after)
         }),
 {
     hide(input_valid);
@@ -291,9 +304,17 @@ pub proof fn lemma_kernel_realization(
     hide(grid::grid_return);
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
         f32_binding(s, inp, l.params@, base, mem);
-    let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
-        grid::grid_return(s, p, inp, grid_contexts(l, base, choices), mem, ns, after);
-    (base, mem, ns, after)
+    let contexts = grid_contexts(l, base, choices);
+    if exists|ns: Seq<nat>, after: Map<int, int>|
+        grid::grid_return(s, p, inp, contexts, mem, ns, after) {
+        let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
+            grid::grid_return(s, p, inp, contexts, mem, ns, after);
+        (base, mem, ns, after)
+    } else {
+        let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
+            grid::joint::returned(s, p, inp, contexts, mem, ns, after);
+        (base, mem, ns, after)
+    }
 }
 
 /// Every stream must return on the same physical binding. Its step count can vary.
@@ -560,7 +581,7 @@ pub proof fn lemma_kernel_nonvacuous(
             {
                 &&& input_valid(s, &inp)
                 &&& f32_binding(s, &inp, l.params@, base, mem)
-                &&& #[trigger] grid::grid_return(
+                &&& #[trigger] grid::executed(
                     s,
                     p,
                     &inp,
@@ -604,11 +625,11 @@ pub proof fn lemma_unsupported_line_excluded(
     requires
         0 <= i < kernel_lines(p).len(),
         kernel_lines(p)[i] == (FlatPtxLine::Inst { inst }),
-        !spec_supported_inst(inst),
+        !spec_grid_inst(inst),
     ensures
         !kernel_satisfies_spec(s, p, l),
 {
-    hide(spec_supported_inst);
+    hide(spec_grid_inst);
     hide(kernel_lines);
 }
 
@@ -645,6 +666,7 @@ pub proof fn lemma_empty_body_misses_store(
         let contexts = grid_contexts(l, base, choices);
         let init = spec_initial_state_for_program(p, mem);
         let lines = kernel_lines(p);
+        assert(!has_joint_site(lines));
         let traces = isolated_traces(lines, contexts, init, ns);
         let events = grid_events(traces);
         let k = choose|k: int|
@@ -1011,6 +1033,16 @@ proof fn lemma_constant_store_unit(
     hide(run_obligations);
     lemma_grid_threads(l);
     if grid_threads(l) > 1 {
+        assert(!has_joint_site(kernel_lines(p))) by {
+            reveal(identity_test_lines);
+            assert forall|i: int|
+                0 <= i < kernel_lines(p).len() implies match #[trigger] kernel_lines(p)[i] {
+                FlatPtxLine::Inst { inst } => !(inst is ShflSyncBflyF32),
+                _ => true,
+            } by {
+                assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4);
+            }
+        }
         let choices = |_: nat, _: nat| 0int;
         let contexts = grid_contexts(l, base, choices);
         let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|

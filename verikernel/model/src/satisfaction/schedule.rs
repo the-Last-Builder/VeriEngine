@@ -1,4 +1,4 @@
-//! Consequences of the launch contract for actual service requests. Raw
+//! Independent-thread service for programs without collective sites. Raw
 //! attempted accesses need no visibility premise. Completion and progress
 //! have independent visibility and service assumptions.
 use super::grid::observation::*;
@@ -28,6 +28,7 @@ proof fn lemma_launch_returns(
 )
     requires
         kernel_satisfies_spec(s, p, l),
+        !has_joint_site(kernel_lines(p)),
         f32_binding(s, inp, l.params@, base, mem),
     ensures
         ({
@@ -86,6 +87,7 @@ pub proof fn lemma_raw_services(
 ) -> (ns: Seq<nat>)
     requires
         kernel_satisfies_spec(s, p, l),
+        !has_joint_site(kernel_lines(p)),
         f32_binding(s, inp, l.params@, base, mem),
         spec_adaptive_schedule(
             kernel_lines(p),
@@ -159,6 +161,7 @@ pub proof fn lemma_visible_services(
 ) -> (witness: (spec_fn(nat, nat) -> int, Seq<nat>, Map<int, int>))
     requires
         kernel_satisfies_spec(s, p, l),
+        !has_joint_site(kernel_lines(p)),
         f32_binding(s, inp, l.params@, base, mem),
         ({
             let lines = kernel_lines(p);
@@ -233,6 +236,7 @@ pub proof fn lemma_service_completion(
 ) -> (done: Seq<Service>)
     requires
         kernel_satisfies_spec(s, p, l),
+        !has_joint_site(kernel_lines(p)),
         f32_binding(s, inp, l.params@, base, mem),
         schedule.len() > 0 ==> {
             let lines = kernel_lines(p);
@@ -293,6 +297,7 @@ pub proof fn lemma_service_progress(
 ) -> (k: nat)
     requires
         kernel_satisfies_spec(s, p, l),
+        !has_joint_site(kernel_lines(p)),
         f32_binding(s, inp, l.params@, base, mem),
         ({
             let lines = kernel_lines(p);

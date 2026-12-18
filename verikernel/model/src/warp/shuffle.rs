@@ -34,15 +34,22 @@ pub proof fn lemma_shuffle_peer(lane: int, offset: u32)
     assert(((l ^ offset) ^ offset) == l) by (bit_vector);
 }
 
+pub open spec fn supported(inst: KernelInst) -> bool {
+    match inst {
+        KernelInst::ShflSyncBflyF32 { offset, clamp, membermask, .. } => {
+            offset < 32 && clamp == 31 && membermask == u32::MAX
+        },
+        _ => false,
+    }
+}
+
 /// Check the actual fetch and every bank before projecting any source word.
 /// A destination need not be initialized unless it is also the source.
 pub open spec fn shuffle_ready(lines: Seq<FlatPtxLine>, pre: Seq<ThreadState>) -> bool {
     &&& warp_ready(lines, pre)
     &&& match lines[pre[0].pc as int] {
-        FlatPtxLine::Inst {
-            inst: KernelInst::ShflSyncBflyF32 { dst_f, src_f, offset, clamp, membermask },
-        } => {
-            &&& offset < 32 && clamp == 31 && membermask == u32::MAX
+        FlatPtxLine::Inst { inst: KernelInst::ShflSyncBflyF32 { dst_f, src_f, .. } } => {
+            &&& supported(lines[pre[0].pc as int]->Inst_inst)
             &&& forall|l: int|
                 0 <= l < 32 ==> {
                     &&& dst_f.id < #[trigger] pre[l].f.len()

@@ -1,4 +1,4 @@
-//! Return obligations for isolated threads. Relating these runs to schedules is
+//! Return obligations for isolated threads and joint warp histories. Scheduling is
 //! a separate obligation; this relation neither selects nor validates a launch.
 use super::*;
 use crate::geometry::*;
@@ -6,6 +6,7 @@ use crate::global_effects::*;
 use crate::ideal::grid::*;
 use crate::interference::*;
 
+pub mod joint;
 pub mod observation;
 pub mod prefix;
 
@@ -143,6 +144,56 @@ pub proof fn lemma_singleton_grid_return(
     }
 }
 
+/// A scalar return has one length per thread. Only a collective site on a
+/// grid with a full warp can also justify a joint return. Scalar stepping
+/// still faults on a reached collective; no local interpretation is added.
+pub open spec fn executed(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    ns: Seq<nat>,
+    after: Map<int, int>,
+) -> bool {
+    grid_return(s, p, inp, contexts, mem, ns, after) || (contexts.len() >= 32 && has_joint_site(
+        kernel_lines(p),
+    ) && joint::returned(s, p, inp, contexts, mem, ns, after))
+}
+
+/// Both forms of execution compare the actual observed physical result.
+pub proof fn lemma_observation(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    ns: Seq<nat>,
+    after: Map<int, int>,
+) -> (events: Seq<Seq<MemoryEvent>>)
+    requires
+        executed(s, p, inp, contexts, mem, ns, after),
+    ensures
+        contexts.len() > 0,
+        grid_completion(mem, after, events),
+        run_obligations(
+            s,
+            inp,
+            &grid_f32_observation(s, inp, contexts[0], after, events, Storage::F32),
+        ),
+{
+    hide(run_obligations);
+    hide(grid_completion);
+    if grid_return(s, p, inp, contexts, mem, ns, after) {
+        isolated_traces(kernel_lines(p), contexts, spec_initial_state_for_program(p, mem), ns)
+    } else {
+        let (ends, words) = choose|ends: Seq<crate::warp::rounds::WarpState>, words: Map<int, real>|
+
+            joint::completed(s, p, inp, contexts, mem, ns, after, ends, words);
+        joint::traces(ends)
+    }
+}
+
 /// The endpoints may depend on the entire joint family, but not on
 /// which output, ideal value or physical effect is being inspected.
 pub open spec fn grid_execution(
@@ -152,7 +203,12 @@ pub open spec fn grid_execution(
     contexts: Seq<ThreadContext>,
     mem: Map<int, int>,
 ) -> bool {
-    exists|ns: Seq<nat>, after: Map<int, int>| grid_return(s, p, inp, contexts, mem, ns, after)
+    (exists|ns: Seq<nat>, after: Map<int, int>| grid_return(s, p, inp, contexts, mem, ns, after))
+        || (contexts.len() >= 32 && has_joint_site(kernel_lines(p)) && exists|
+        ns: Seq<nat>,
+        after: Map<int, int>,
+    |
+        joint::returned(s, p, inp, contexts, mem, ns, after))
 }
 
 /// A singleton's length vector has exactly one entry. Neither the vector
