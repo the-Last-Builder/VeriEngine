@@ -22,6 +22,8 @@ pub mod address;
 pub mod compare;
 pub mod coverage;
 pub mod float;
+ pub mod disagreement;
+pub mod image;
 pub mod gap;
 pub mod image;
 pub mod memory;
