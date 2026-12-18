@@ -84,7 +84,7 @@ For `k.mma_sync_bf16_m16n8k16(d, a, b, c)?` use four destination registers, four
 
 For a partial tile, never mask an invalid load after the fact. The [public consumer](../scripts/consumer/main.rs) loads the last valid element of each row at K=17 and uses `k.selp_f32(dst, element, zero, active)?` to zero the unused lanes before packing. Both operands must be defined. This preserves a common PC at the next MMA. A lane-divergent loop reaching the MMA is not interchangeable with that proof. At K=32 the same two-input formula covers either order of the two adjacent 16-term segments; the real sum may regroup, but the physical bound follows the actual C chain.
 
-`counted_product` uses that same K=32 specification and launch with one static MMA inside `while_lt_u32`. Start four distinct F32 carries at zero and advance both operand panels by `16 * 4` bytes at the backedge. To suggest four live-outs, bind the fresh moves from the returned carries, not the body definitions. Changing the operand stride to zero repeats the first panel and fails the ideal comparison even with those suggestions.
+`counted_product` uses that same K=32 specification and launch with one static MMA inside `while_lt_u32`. Start four distinct F32 carries at zero. Advance both operand panels by `16 * 2` bytes for BF16 ports or `16 * 4` bytes for F32 ports, even though accumulation uses F32 in both cases. The K=17 masked tail, reversed K=32 panels and counted product use the same formulas and absolute budgets for either storage type. To suggest four live-outs, bind the fresh moves from the returned carries, not the body definitions. Changing the operand stride to zero repeats the first panel and fails the ideal comparison even with those suggestions.
 
 The [ordinary Rust consumer](../scripts/consumer/main.rs) checks three synchronous examples on all four target tags, with and without suggestions:
 
@@ -114,7 +114,7 @@ A controlling branch must agree on each visit across the participants of the ins
 
 Use `k.hint(d[0]).represents(op.math().y, [0])` for a top-level destination that denotes that output coordinate in the leader’s lane zero. Check that the suggestion is reused and the emitted bytes match. The [consumer](../scripts/consumer/warpgroup.rs) requires fewer projection visits on the matrix product. An identity copy can reuse a coordinate without reducing the total visit count.
 
-`ring_submission` fills slot zero before the loop. Each iteration issues from one slot while filling the other, then waits and synchronizes before swapping roles. The loop advances by 32 along K; the drain consumes the two final panels. A reused descriptor is not evidence that the new contents have been published. Check the [ordering diagnostics](architecture.md#warpgroup-ordering) at the reached instruction, not just the final bytes.
+`ring_submission` fills slot zero before the loop. Each iteration issues from one slot while filling the other, then waits and synchronizes before swapping roles. The loop advances by 32 along K; the drain consumes the two final panels. The same six-panel schedule runs with F32 or BF16 global tensors. Only global addressing and conversions change; shared descriptors always refer to BF16 halves. A reused descriptor is not evidence that the new contents have been published. Check the [ordering diagnostics](architecture.md#warpgroup-ordering) at the reached instruction, not just the final bytes.
 
 ## Formatting and generated API
 
