@@ -227,8 +227,8 @@ impl State {
     spec fn transfer(&self, s: &OpSpec, t: &State, coords: ThreadCoords, inst: KernelInst) -> bool {
         ||| (address::transfer(s, &self.addr, &t.addr, coords, inst) && self.bank@ == t.bank@
             && self.writes@ == t.writes@ && self.values@ == t.values@)
-        ||| (registers::transfer(self.bank@, t.bank@, inst) && self.addr == t.addr && self.writes@
-            == t.writes@ && self.values@ == t.values@)
+        ||| (registers::transfer(&self.addr, self.bank@, t.bank@, inst) && self.addr == t.addr
+            && self.writes@ == t.writes@ && self.values@ == t.values@)
         ||| (memory::transfer(
             s,
             &self.addr,
@@ -260,8 +260,10 @@ impl State {
                     return Err(Stop::Memory { pc });
                 }
             },
-            KernelInst::MovF32 { .. } | KernelInst::FmaRnF32 { .. } => {
-                if !registers::step(&mut self.bank, inst) {
+            KernelInst::MovF32 { .. }
+            | KernelInst::SelpF32 { .. }
+            | KernelInst::FmaRnF32 { .. } => {
+                if !registers::step(&self.addr, &mut self.bank, inst) {
                     return Err(Stop::Float { pc });
                 }
             },
@@ -369,9 +371,9 @@ proof fn lemma_step(
         }
         address::lemma_frame(s, &a.addr, ctx, pre, post);
     } else {
-        if registers::transfer(a.bank@, b.bank@, inst) && a.addr == b.addr && a.writes@ == b.writes@
-            && a.values@ == b.values@ {
-            registers::lemma_next(a.bank@, b.bank@, inst, inp, ctx, pre, v, lines, n);
+        if registers::transfer(&a.addr, a.bank@, b.bank@, inst) && a.addr == b.addr && a.writes@
+            == b.writes@ && a.values@ == b.values@ {
+            registers::lemma_next(s, &a.addr, a.bank@, b.bank@, inst, inp, ctx, pre, v, lines, n);
             address::lemma_frame(s, &a.addr, ctx, pre, post);
         } else {
             address::lemma_next(

@@ -80,6 +80,8 @@ Use `[32, 1, 1]` for one warp and `[64, 1, 1]` for two. In [typed Rust](../dsl/t
 
 For `k.mma_sync_bf16_m16n8k16(d, a, b, c)?` use four destination registers, four A words, two B words and four F32 accumulators in PTX slot order. Compare all required output coordinates to the formula on the original inputs. Internal BF16 rounding and Tensor Core error still count against that formula. Static construction and emission alone certify neither the result nor hardware conformance. This path does not support asynchronous groups or WGMMA.
 
+For a partial tile, never mask an invalid load after the fact. The [public consumer](../scripts/portable-rust.sh) loads the last valid element of each row at K=17 and uses `k.selp_f32(dst, element, zero, active)?` to zero the unused lanes before packing. Both operands must be defined. This preserves a common PC at the next MMA. A lane-divergent loop reaching the MMA is not interchangeable with that proof. At K=32 the same two-input formula covers either order of the two adjacent 16-term segments; the real sum may regroup, but the physical bound follows the actual C chain.
+
 The [ordinary Rust consumer](../scripts/portable-rust.sh) checks three synchronous examples on all four target tags, with and without suggestions:
 
 - A full 16 × 8 × 16 contraction checks 128 outputs against a mathematical fold. It changes A or B fragment order, output placement and the error allowance independently.

@@ -646,14 +646,31 @@ fn butterflies(target: TargetArch, blocks: u32, width: u32, offset: u32, trips: 
 // One mathematical contraction, independent of the lane, register, and load order.
 #[function(outputs(y))]
 fn product(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> {
-    let i = b.indices();
-    let row = i.floor_div(i.integer_like(8)) * i.integer_like(16);
-    let col = i.floor_mod(i.integer_like(8)) * i.integer_like(16);
-    (a.at(row) * b.at(col)).fold(1..16, |k, sum| sum + a.at(row + k) * b.at(col + k))
+    ordered_product(a, b, 16)
+}
+
+#[function(outputs(y))]
+fn product32(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> {
+    ordered_product(a, b, 32)
+}
+
+#[function(outputs(y))]
+fn product17(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> {
+    ordered_product(a, b, 17)
+}
+
+fn ordered_product<'m>(a: Value<'m, Real, 1>, b: Value<'m, Real, 1>, depth: i64) -> Value<'m, Real, 1> {
+    let i = a.indices_in(128);
+    let row = i.floor_div(i.integer_like(8)) * i.integer_like(depth);
+    let col = i.floor_mod(i.integer_like(8)) * i.integer_like(depth);
+    (a.at(row) * b.at(col)).fold(1..depth, |k, sum| sum + a.at(row + k) * b.at(col + k))
 }
 
 #[derive(Clone, Copy, Debug)]
-enum TileLayout { Correct, SwapB, RepeatA, SwapOutputs }
+enum TileLayout {
+    Correct, SwapB, RepeatA, SwapOutputs, OmitTile, RepeatTile, WrongBTile, SwapAcc,
+    ReverseTiles, DuplicateTail, Divergent,
+}
 
 fn contraction(target: TargetArch, layout: TileLayout, tol: Contract) -> Submission {
     let r = CoreValueRange { lo: CoreDy { m: -1, e: -3 }, hi: CoreDy { m: 1, e: -3 } };
@@ -662,54 +679,254 @@ fn contraction(target: TargetArch, layout: TileLayout, tol: Contract) -> Submiss
     }, tol).unwrap();
     let launch = Launch { entry: "product", target, grid: [1; 3], block: [32, 1, 1] };
     build(&spec, launch, |k, op| {
-        let (a, b, y) = (k.rd()?, k.rd()?, k.rd()?);
-        let a = k.ld_param_u64(a, op.ports().a)?;
-        let b = k.ld_param_u64(b, op.ports().b)?;
-        let y = k.ld_param_u64(y, op.ports().y)?;
-        let (lane, group, pair, index) = (k.r()?, k.r()?, k.r()?, k.r()?);
-        let lane = k.read_special(lane, SpecialReg::LaneId)?;
-        let group = k.shr_u32(group, lane, 2)?;
-        let local = k.and_b32(pair, lane, 3)?;
-        let pair = k.shl_b32(pair, local, 1)?;
+        tiles(k, [op.ports().a, op.ports().b], op.ports().y, op.math().y, 16, &[0], layout)
+    }).unwrap()
+}
 
-        // The quad selects an A row and a B column. Each lane supplies
-        // adjacent K values in both halves of the contraction.
-        let first = k.mad_lo_u32(index, group, 16, pair)?;
-        let (offset, addr) = (k.rd()?, k.rd()?);
-        let bytes = k.mul_wide_u32(offset, first, 4)?;
-        let a = k.add_u64(a.reg(), a, bytes)?;
-        let b = k.add_u64(b.reg(), b, bytes)?;
-        let (lo, hi) = (k.f32()?, k.f32()?);
-        let mut pack = |base, start: u64| -> verikernel::Result<_> {
-            let p = k.add_u64_imm(addr, base, 4 * start)?;
-            let low = k.ld_global_f32(lo, p)?;
-            let q = k.add_u64_imm(addr, p, 4)?;
-            let high = k.ld_global_f32(hi, q)?;
-            let word = k.r()?;
-            k.cvt_rn_bf16x2_f32(word, high, low)
-        };
-        let mut a = [pack(a, 0)?, pack(a, 8 * 16)?, pack(a, 8)?, pack(a, 8 * 16 + 8)?];
-        let mut b = [pack(b, 0)?, pack(b, 8)?];
+fn chained(target: TargetArch, depth: u32, layout: TileLayout) -> Submission {
+    let r = CoreValueRange { lo: CoreDy { m: -1, e: -3 }, hi: CoreDy { m: 1, e: -3 } };
+    let a = Tensor::f32([16 * u64::from(depth)]).range(r);
+    let b = Tensor::f32([8 * u64::from(depth)]).range(r);
+    let y = Tensor::f32([128]);
+    let launch = Launch { entry: "product", target, grid: [1; 3], block: [32, 1, 1] };
+    let tol = budget(-7);
+    match depth {
+        32 => {
+            let order = if matches!(layout, TileLayout::ReverseTiles) { [16, 0] } else { [0, 16] };
+            let spec = product32::freeze(product32::Tensors { a, b, y }, tol).unwrap();
+            build(&spec, launch, |k, op| {
+                tiles(k, [op.ports().a, op.ports().b], op.ports().y, op.math().y, depth, &order, layout)
+            }).unwrap()
+        }
+        17 => {
+            let spec = product17::freeze(product17::Tensors { a, b, y }, tol).unwrap();
+            build(&spec, launch, |k, op| {
+                tiles(k, [op.ports().a, op.ports().b], op.ports().y, op.math().y, depth, &[0, 16], layout)
+            }).unwrap()
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn tiles<'k>(k: &mut verikernel::Kernel<'k>,
+             [a, b]: [verimath::Port<'k, verimath::Input, Real, 1>; 2],
+             y: verimath::Port<'k, verimath::Output, Real, 1>,
+             result: verimath::Reference<'k, Real, 1>, depth: u32, order: &[u64],
+             layout: TileLayout) -> verikernel::Result<()> {
+    let (ra, rb, ry) = (k.rd()?, k.rd()?, k.rd()?);
+    let a = k.ld_param_u64(ra, a)?;
+    let b = k.ld_param_u64(rb, b)?;
+    let y = k.ld_param_u64(ry, y)?;
+    let (lane, group, pair, index) = (k.r()?, k.r()?, k.r()?, k.r()?);
+    let lane = k.read_special(lane, SpecialReg::LaneId)?;
+    let group = k.shr_u32(group, lane, 2)?;
+    let local = k.and_b32(pair, lane, 3)?;
+    let pair = k.shl_b32(pair, local, 1)?;
+
+    // The quad selects an A row and a B column. Each lane supplies
+    // adjacent K values in both halves of the contraction.
+    let first = k.mad_lo_u32(index, group, depth, pair)?;
+    let (offset, addr) = (k.rd()?, k.rd()?);
+    let bytes = k.mul_wide_u32(offset, first, 4)?;
+    let a = k.add_u64(a.reg(), a, bytes)?;
+    let b = k.add_u64(b.reg(), b, bytes)?;
+    let (lo, hi) = (k.f32()?, k.f32()?);
+    let dst = [k.f32()?, k.f32()?, k.f32()?, k.f32()?];
+    let zero = k.mov_f32(dst[0], 0)?;
+    let mut d = [zero; 4];
+    let stride = 8 * u64::from(depth);
+    for (step, &start) in order.iter().enumerate() {
+        let (mut ai, mut bi) = (start, start);
+        if step == 1 {
+            match layout {
+                TileLayout::OmitTile => break,
+                TileLayout::RepeatTile => (ai, bi) = (order[0], order[0]),
+                TileLayout::WrongBTile => bi = order[0],
+                TileLayout::SwapAcc => d.swap(0, 1),
+                _ => {}
+            }
+        }
+        let (mut a, mut b) = if depth == 17 && start == 16 {
+            if matches!(layout, TileLayout::Divergent) {
+                guarded_tail(k, pair, a, b)
+            } else {
+                masked_tail(k, pair, a, b, layout)
+            }
+        } else {
+            let mut pack = |base, start: u64| -> verikernel::Result<_> {
+                let p = k.add_u64_imm(addr, base, 4 * start)?;
+                let low = k.ld_global_f32(lo, p)?;
+                let q = k.add_u64_imm(addr, p, 4)?;
+                let high = k.ld_global_f32(hi, q)?;
+                let word = k.r()?;
+                k.cvt_rn_bf16x2_f32(word, high, low)
+            };
+            Ok(([pack(a, ai)?, pack(a, stride + ai)?, pack(a, ai + 8)?, pack(a, stride + ai + 8)?],
+                [pack(b, bi)?, pack(b, bi + 8)?]))
+        }?;
         if matches!(layout, TileLayout::SwapB) { b.swap(0, 1); }
         if matches!(layout, TileLayout::RepeatA) { a[3] = a[1]; }
+        d = k.mma_sync_bf16_m16n8k16(dst, a, b, d)?;
+    }
+    // Lane zero's four results at the same definition, in reverse slot order.
+    for (value, index) in d.into_iter().zip([0, 1, 64, 65]).rev() {
+        k.hint(value).represents(result, [index]);
+    }
+    if matches!(layout, TileLayout::SwapOutputs) { d.swap(2, 3); }
+    let first = k.mad_lo_u32(index, group, 8, pair)?;
+    let bytes = k.mul_wide_u32(offset, first, 4)?;
+    let y = k.add_u64(y.reg(), y, bytes)?;
+    for (value, cell) in d.into_iter().zip([0, 1, 64, 65]) {
+        let out = k.add_u64_imm(addr, y, 4 * cell)?;
+        k.st_global_f32(out, value)?;
+    }
+    Ok(())
+}
 
-        let zero = k.mov_f32(lo, 0)?;
-        let dst = [lo, hi, k.f32()?, k.f32()?];
-        let mut d = k.mma_sync_bf16_m16n8k16(dst, a, b, [zero; 4])?;
-        // Lane zero's four results at the same definition, in reverse slot order.
-        for (value, index) in d.into_iter().zip([0, 1, 64, 65]).rev() {
-            k.hint(value).represents(op.math().y, [index]);
+type Word<'k> = verikernel::Def<'k, verikernel::Reg32>;
+
+fn masked_tail<'k>(k: &mut verikernel::Kernel<'k>, pair: Word<'k>,
+                   a: verikernel::Def<'k, Reg64>, b: verikernel::Def<'k, Reg64>, layout: TileLayout)
+                   -> verikernel::Result<([Word<'k>; 4], [Word<'k>; 2])> {
+    // Each lane's base already includes pair. Address K=16 on every lane;
+    // masking an out-of-bounds load afterwards would not make it legal.
+    let (at, delta, pred) = (k.r()?, k.r()?, k.pred()?);
+    let at = k.add_u32(at, pair, 16)?;
+    let limit = if matches!(layout, TileLayout::DuplicateTail) { 19 } else { 17 };
+    let active = k.setp_u32(pred, verikernel::CmpOp::Lt, at, limit)?;
+    let delta = k.mov_u32(delta, 16)?;
+    let delta = k.sub_u32(delta.reg(), delta, pair)?;
+    let (off, addr) = (k.rd()?, k.rd()?);
+    let bytes = k.mul_wide_u32(off, delta, 4)?;
+    let (zero, value) = (k.f32()?, k.f32()?);
+    let zero = k.mov_f32(zero, 0)?;
+    let empty = k.r()?;
+    let empty = k.cvt_rn_bf16x2_f32(empty, zero, zero)?;
+    let mut low = |base, displacement| -> verikernel::Result<_> {
+        let last = k.add_u64(addr, base, bytes)?;
+        let last = k.add_u64_imm(addr, last, displacement)?;
+        let x = k.ld_global_f32(value, last)?;
+        let x = k.selp_f32(value, x, zero, active)?;
+        let slot = k.r()?;
+        k.cvt_rn_bf16x2_f32(slot, zero, x)
+    };
+    Ok(([low(a, 0)?, low(a, 4 * 8 * 17)?, empty, empty], [low(b, 0)?, empty]))
+}
+
+fn guarded_tail<'k>(k: &mut verikernel::Kernel<'k>, pair: Word<'k>,
+                    a: verikernel::Def<'k, Reg64>, b: verikernel::Def<'k, Reg64>)
+                    -> verikernel::Result<([Word<'k>; 4], [Word<'k>; 2])> {
+    // A zero- or one-trip loop gives typed live-outs at the join.
+    // Only pair == 0 has even a low half in the last tile.
+    let (iv, end) = (k.r()?, k.r()?);
+    let iv = k.add_u32(iv, pair, 16)?;
+    let end = k.mov_u32(end, 17)?;
+    let (x, y, z) = (k.f32()?, k.f32()?, k.f32()?);
+    let init = [k.mov_f32(x, 0)?, k.mov_f32(y, 0)?, k.mov_f32(z, 0)?];
+    let (_, ([], lows)) = k.while_lt_u32(iv, end, 1, ([], init), |k, _, ([], mut values)| {
+        let tmp = k.rd()?;
+        for (v, (base, at)) in values.iter_mut().zip([(a, 16), (a, 8 * 17 + 16), (b, 16)]) {
+            let p = k.add_u64_imm(tmp, base, 4 * at)?;
+            *v = k.ld_global_f32(v.reg(), p)?;
         }
-        if matches!(layout, TileLayout::SwapOutputs) { d.swap(2, 3); }
-        let first = k.mad_lo_u32(index, group, 8, pair)?;
-        let bytes = k.mul_wide_u32(offset, first, 4)?;
-        let y = k.add_u64(y.reg(), y, bytes)?;
-        for (value, cell) in d.into_iter().zip([0, 1, 64, 65]) {
-            let out = k.add_u64_imm(addr, y, 4 * cell)?;
-            k.st_global_f32(out, value)?;
-        }
-        Ok(())
-    }).unwrap()
+        Ok(([], values))
+    })?;
+    let f = k.f32()?;
+    let f = k.mov_f32(f, 0)?;
+    let mut low = |v| {
+        let word = k.r()?;
+        k.cvt_rn_bf16x2_f32(word, f, v)
+    };
+    let zero = low(f)?;
+    Ok(([low(lows[0])?, low(lows[1])?, zero, zero], [low(lows[2])?, zero]))
+}
+
+fn pending_projection(candidate: &Submission) -> verikernel_check::Pending {
+    let (s, p, l) = candidate.frames();
+    let hints = candidate.hints();
+    let check = |h| match verify(s, p, l, h).verdict {
+        Verdict::Inconclusive(r) => r,
+        Verdict::Fail(v) => panic!("unexpected violation: {v:?}"),
+        Verdict::Invalid(e) => panic!("invalid: {e:?}"),
+        Verdict::Pass(_) => panic!("unexpectedly accepted contraction"),
+    };
+    let pending = check(None);
+    assert_eq!(pending, check(Some(&hints)));
+    pending
+}
+
+fn checked_tiles(submission: &Submission) -> verikernel_check::CheckedKernel<'_> {
+    let (plain, _) = accepted(submission, false);
+    let (guided, work) = accepted(submission, true);
+    assert_eq!((work.issue, work.unresolved, work.discarded, work.reused), (None, None, None, 4));
+    let bytes = plain.emit();
+    assert_eq!(bytes, guided.emit());
+    let mma = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
+    assert_eq!(std::str::from_utf8(&bytes).unwrap().matches(mma).count(), 2);
+    plain
+}
+
+fn chained_decisions(target: TargetArch) {
+    use verikernel_check::Pending;
+    use verikernel_check::scalar::{compare::Mismatch, outputs::Issue, replay::Stop};
+    use TileLayout::*;
+    let good = chained(target, 32, Correct);
+    let (s, p, l) = good.frames();
+    let plain = checked_tiles(&good);
+    let reversed = chained(target, 32, ReverseTiles);
+    let (rs, rp, rl) = reversed.frames();
+    assert_eq!((s, l), (rs, rl));
+    assert_ne!(p, rp);
+    let other = checked_tiles(&reversed);
+    assert_ne!(plain.emit(), other.emit());
+    for layout in [OmitTile, RepeatTile, WrongBTile, SwapAcc, SwapOutputs] {
+        let bad = chained(target, 32, layout);
+        let (spec, program, launch) = bad.frames();
+        assert_eq!((spec, launch), (s, l));
+        assert_ne!(program, p);
+        let pending = pending_projection(&bad);
+        let expected = match layout {
+            OmitTile | RepeatTile | SwapOutputs => matches!(pending,
+                Pending::Output(Issue::Mismatch { cell, mismatch: Mismatch::IdealMismatch })
+                    if cell.buffer == 2 && cell.index == if matches!(layout, SwapOutputs) { 64 } else { 0 }),
+            WrongBTile | SwapAcc => matches!(pending,
+                Pending::Warp { first_thread: 0, stop: Stop::Float { pc } }
+                    if pc == bad.hints().observations[0].statement as usize),
+            _ => unreachable!(),
+        };
+        assert!(expected, "{target:?} {layout:?}: {pending:?}");
+    }
+}
+
+// In the negative control the zero- or one-trip loop diverges before any
+// tail load. A common-PC proof must not ignore that branch.
+fn guarded_tail_boundary(target: TargetArch) {
+    use verikernel_check::{Pending, scalar::replay::Stop};
+    use verikernel_format::{lower_ptx, read_launch, read_program};
+    use verikernel_model::ir::FlatPtxLine;
+    let legal = chained(target, 17, TileLayout::Correct);
+    let masked = checked_tiles(&legal);
+    assert_eq!(std::str::from_utf8(masked.emit()).unwrap().matches("selp.f32").count(), 3);
+    let (spec, program, launch) = legal.frames();
+    let doubled = chained(target, 17, TileLayout::DuplicateTail);
+    let (s, p, l) = doubled.frames();
+    assert_eq!((spec, launch), (s, l));
+    assert_ne!(program, p);
+    assert!(matches!(pending_projection(&doubled),
+        Pending::Warp { first_thread: 0, stop: Stop::Float { pc } }
+            if pc == doubled.hints().observations[0].statement as usize));
+    let missing = chained(target, 17, TileLayout::OmitTile);
+    assert!(matches!(pending_projection(&missing),
+        Pending::Output(verikernel_check::scalar::outputs::Issue::Mismatch { cell,
+            mismatch: verikernel_check::scalar::compare::Mismatch::IdealMismatch })
+            if cell.buffer == 2 && cell.index == 0));
+    let tail = chained(target, 17, TileLayout::Divergent);
+    let (s, p, l) = tail.frames();
+    assert_eq!((spec, launch), (s, l));
+    assert_ne!(program, p);
+    let module = lower_ptx(&read_launch(l).unwrap(), &read_program(p).unwrap()).unwrap();
+    let pc = module.lines.iter().position(|line| matches!(line, FlatPtxLine::BranchIf { .. })).unwrap();
+    assert_eq!(pending_projection(&tail), Pending::Warp { first_thread: 0, stop: Stop::Control { pc } });
 }
 
 fn contraction_decisions(measure: bool) {
@@ -786,10 +1003,13 @@ fn contraction_decisions(measure: bool) {
                     Correct => matches!(pending,
                         Pending::Output(Issue::Mismatch { cell, mismatch: Mismatch::InsufficientBound })
                             if cell.buffer == 2 && cell.index == 0),
+                    _ => unreachable!(),
                 };
                 assert!(expected, "{target:?} {layout:?}: {pending:?}");
             }
         }
+        chained_decisions(target);
+        guarded_tail_boundary(target);
     }
 }
 

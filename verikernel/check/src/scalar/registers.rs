@@ -1,4 +1,5 @@
 //! F32 registers track both the ideal data flow and every allowed physical result.
+use super::address;
 use super::float::*;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::ideal::*;
@@ -7,7 +8,7 @@ use verikernel_model::operational::{scalar::*, *};
 use verimath_check::graph::formula::*;
 use verimath_check::numerics::affine::{self, Cell};
 use verimath_model::opspec::semantics::*;
-use verimath_model::opspec::Storage;
+use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
 verus! {
@@ -159,7 +160,55 @@ spec fn writes(before: Seq<Option<Float>>, after: Seq<Option<Float>>, dst: RegF3
     &&& after == before.update(dst.id as int, after[dst.id as int])
 }
 
+// Both sides of a select must be readable before the destination is replaced.
+spec fn copied(bank: Seq<Option<Float>>, src: F32Operand, x: Float) -> bool {
+    match src {
+        F32Operand::Reg { reg } => reg.id < bank.len() && bank[reg.id as int] == Some(x),
+        F32Operand::Bits { bits } => forall|at: spec_fn(Cell) -> real| #[trigger]
+            models(x, at, bits as int, Some(Storage::F32.decode(bits as int))),
+    }
+}
+
+fn operand(bank: &Vec<Option<Float>>, src: &F32Operand) -> (out: Option<Float>)
+    ensures
+        out is Some ==> copied(bank@, *src, out->Some_0),
+{
+    match src {
+        F32Operand::Reg { reg } => read(bank, *reg),
+        F32Operand::Bits { bits } => immediate(*bits),
+    }
+}
+
+proof fn lemma_operand(
+    bank: Seq<Option<Float>>,
+    inp: &InputState,
+    pre: ThreadState,
+    v: IdealValues,
+    src: F32Operand,
+    x: Float,
+)
+    requires
+        represented(bank, inp, pre, v),
+        copied(bank, src, x),
+    ensures
+        spec_read_f32_operand(src, pre.f) is Ok,
+        models(
+            x,
+            old_at(inp),
+            spec_read_f32_operand(src, pre.f)->Ok_0,
+            ideal_f32(spec_read_f32_operand(src, pre.f)->Ok_0, operand_override(v, src)),
+        ),
+{
+    match src {
+        F32Operand::Reg { reg } => lemma_read(bank, inp, pre, v, reg, x),
+        F32Operand::Bits { bits } => {
+            assert(models(x, old_at(inp), bits as int, Some(Storage::F32.decode(bits as int))));
+        },
+    }
+}
+
 pub closed spec fn transfer(
+    addr: &address::AddrBank,
     before: Seq<Option<Float>>,
     after: Seq<Option<Float>>,
     inst: KernelInst,
@@ -167,16 +216,21 @@ pub closed spec fn transfer(
     match inst {
         KernelInst::MovF32 { dst_f, src_f32 } => {
             &&& writes(before, after, dst_f)
-            &&& match src_f32 {
-                F32Operand::Reg { reg } => initialized(before, reg) && after[dst_f.id as int]
-                    == before[reg.id as int],
-                F32Operand::Bits { bits } => forall|at: spec_fn(Cell) -> real| #[trigger]
-                    models(
-                        after[dst_f.id as int]->Some_0,
-                        at,
-                        bits as int,
-                        Some(Storage::F32.decode(bits as int)),
-                    ),
+            &&& copied(before, src_f32, after[dst_f.id as int]->Some_0)
+        },
+        KernelInst::SelpF32 { dst_f, a_f32, b_f, pred } => {
+            let condition = address::predicate_value(addr, pred);
+            &&& condition is Some
+            &&& writes(before, after, dst_f)
+            &&& initialized(before, b_f)
+            &&& match a_f32 {
+                F32Operand::Reg { reg } => initialized(before, reg),
+                F32Operand::Bits { .. } => true,
+            }
+            &&& if condition->Some_0 {
+                copied(before, a_f32, after[dst_f.id as int]->Some_0)
+            } else {
+                after[dst_f.id as int] == before[b_f.id as int]
             }
         },
         KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => {
@@ -194,18 +248,34 @@ pub closed spec fn transfer(
 }
 
 /// All operands are read from the old bank, including aliased sources and destinations.
-pub fn step(bank: &mut Vec<Option<Float>>, inst: &KernelInst) -> (ok: bool)
+pub fn step(addr: &address::AddrBank, bank: &mut Vec<Option<Float>>, inst: &KernelInst) -> (ok:
+    bool)
     ensures
-        ok ==> transfer(old(bank)@, final(bank)@, *inst),
+        ok ==> transfer(addr, old(bank)@, final(bank)@, *inst),
 {
     let (dst, result) = match inst {
-        KernelInst::MovF32 { dst_f, src_f32 } => (
-            *dst_f,
-            match src_f32 {
-                F32Operand::Reg { reg } => read(bank, *reg),
-                F32Operand::Bits { bits } => immediate(*bits),
-            },
-        ),
+        KernelInst::MovF32 { dst_f, src_f32 } => (*dst_f, operand(bank, src_f32)),
+        KernelInst::SelpF32 { dst_f, a_f32, b_f, pred } => {
+            let Some(bit) = address::predicate(addr, *pred) else {
+                return false;
+            };
+            let Some(a) = operand(bank, a_f32) else {
+                return false;
+            };
+            let Some(b) = read(bank, *b_f) else {
+                return false;
+            };
+            (
+                *dst_f,
+                Some(
+                    if bit {
+                        a
+                    } else {
+                        b
+                    },
+                ),
+            )
+        },
         KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => {
             let Some(a) = read(bank, *a_f) else {
                 return false;
@@ -229,6 +299,7 @@ pub fn step(bank: &mut Vec<Option<Float>>, inst: &KernelInst) -> (ok: bool)
 // Nonemptiness ensures progress for any request. Membership then bounds the
 // actual chosen word, not just the witness of nonemptiness.
 proof fn lemma_fma_word(
+    addr: &address::AddrBank,
     before: Seq<Option<Float>>,
     after: Seq<Option<Float>>,
     inp: &InputState,
@@ -242,7 +313,7 @@ proof fn lemma_fma_word(
 )
     requires
         represented(before, inp, pre, v),
-        transfer(before, after, KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f }),
+        transfer(addr, before, after, KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f }),
     ensures
         ({
             let inst = KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f };
@@ -272,6 +343,8 @@ proof fn lemma_fma_word(
 }
 
 pub proof fn lemma_next(
+    s: &OpSpec,
+    addr: &address::AddrBank,
     before: Seq<Option<Float>>,
     after: Seq<Option<Float>>,
     inst: KernelInst,
@@ -284,7 +357,8 @@ pub proof fn lemma_next(
 )
     requires
         represented(before, inp, pre, v),
-        transfer(before, after, inst),
+        address::represented(s, addr, ctx, pre),
+        transfer(addr, before, after, inst),
         pre.pc < lines.len(),
         lines[pre.pc as int] == (FlatPtxLine::Inst { inst }),
     ensures
@@ -302,22 +376,22 @@ pub proof fn lemma_next(
 {
     let (dst, word) = match inst {
         KernelInst::MovF32 { dst_f, src_f32 } => {
-            let f = after[dst_f.id as int]->Some_0;
-            match src_f32 {
-                F32Operand::Reg { reg } => lemma_read(before, inp, pre, v, reg, f),
-                F32Operand::Bits { bits } => {
-                    assert(models(
-                        f,
-                        old_at(inp),
-                        bits as int,
-                        Some(Storage::F32.decode(bits as int)),
-                    ));
-                },
-            }
+            lemma_operand(before, inp, pre, v, src_f32, after[dst_f.id as int]->Some_0);
             (dst_f, spec_read_f32_operand(src_f32, pre.f)->Ok_0)
         },
+        KernelInst::SelpF32 { dst_f, a_f32, b_f, pred } => {
+            address::lemma_predicate(s, addr, ctx, pre, pred);
+            lemma_read(before, inp, pre, v, b_f, before[b_f.id as int]->Some_0);
+            if let F32Operand::Reg { reg } = a_f32 {
+                lemma_read(before, inp, pre, v, reg, before[reg.id as int]->Some_0);
+            }
+            if address::predicate_value(addr, pred)->Some_0 {
+                lemma_operand(before, inp, pre, v, a_f32, after[dst_f.id as int]->Some_0);
+            }
+            (dst_f, spec_eval_selp_f32(pre, a_f32, b_f, pred)->Ok_0)
+        },
         KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => {
-            lemma_fma_word(before, after, inp, ctx, pre, v, dst_f, a_f, b_f, c_f);
+            lemma_fma_word(addr, before, after, inp, ctx, pre, v, dst_f, a_f, b_f, c_f);
             lemma_scalar_step(lines, ctx, pre, inst, dst_f, index);
             (dst_f, spec_scalar_word(inst, ctx, pre)->Ok_0)
         },
@@ -348,6 +422,7 @@ mod tests {
 
     #[test]
     fn copying_an_in_place_fma_survives_source_replacement() {
+        let addr = address::empty(0, 0, 0);
         let mut bank = empty(3);
         let x = input(
             Cell {
@@ -357,10 +432,11 @@ mod tests {
             None,
         );
         assert!(put(&mut bank, X, x));
-        assert!(step(&mut bank, &mov(Y, 0x3f800000)));
-        assert!(step(&mut bank, &mov(Z, 0x33800000)));
+        assert!(step(&addr, &mut bank, &mov(Y, 0x3f800000)));
+        assert!(step(&addr, &mut bank, &mov(Z, 0x33800000)));
         let half = read(&bank, Z).unwrap();
         assert!(step(
+            &addr,
             &mut bank,
             &FmaRnF32 {
                 dst_f: X,
@@ -370,13 +446,14 @@ mod tests {
             }
         ));
         assert!(step(
+            &addr,
             &mut bank,
             &MovF32 {
                 dst_f: Z,
                 src_f32: F32Operand::Reg { reg: X }
             }
         ));
-        assert!(step(&mut bank, &mov(X, 0x80000000)));
+        assert!(step(&addr, &mut bank, &mov(X, 0x80000000)));
         let copy = read(&bank, Z).unwrap();
         assert!(affine::equivalent(
             copy.ideal,
@@ -391,6 +468,7 @@ mod tests {
 
     #[test]
     fn all_sources_can_alias_the_destination_but_must_be_modeled() {
+        let addr = address::empty(0, 0, 0);
         let mut bank = empty(1);
         let op = FmaRnF32 {
             dst_f: X,
@@ -398,18 +476,19 @@ mod tests {
             b_f: X,
             c_f: X,
         };
-        assert!(!step(&mut bank, &op));
-        assert!(!step(&mut bank, &mov(X, 0x7fc00000)));
-        assert!(!step(&mut bank, &mov(Y, 0x3f800000)));
+        assert!(!step(&addr, &mut bank, &op));
+        assert!(!step(&addr, &mut bank, &mov(X, 0x7fc00000)));
+        assert!(!step(&addr, &mut bank, &mov(Y, 0x3f800000)));
         assert!(!step(
+            &addr,
             &mut bank,
             &MovF32 {
                 dst_f: X,
                 src_f32: F32Operand::Reg { reg: Y }
             }
         ));
-        assert!(step(&mut bank, &mov(X, 0x3f800000)));
-        assert!(step(&mut bank, &op));
+        assert!(step(&addr, &mut bank, &mov(X, 0x3f800000)));
+        assert!(step(&addr, &mut bank, &op));
         assert!(affine::equivalent(
             read(&bank, X).unwrap().ideal,
             immediate(0x40000000).unwrap().ideal
@@ -425,6 +504,6 @@ mod tests {
                 None
             )
         ));
-        assert!(!step(&mut bank, &op));
+        assert!(!step(&addr, &mut bank, &op));
     }
 }

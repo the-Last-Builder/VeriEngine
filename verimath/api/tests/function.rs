@@ -747,3 +747,39 @@ fn a_gather_uses_the_index_shape_not_the_source_extent() {
     assert_eq!(i, j);
     assert_eq!(math.nodes[i.node as usize], Expr::Coord { axis: 0 });
 }
+
+#[function(outputs(y))]
+fn even(x: Value<Real, 1>) -> Value<Real, 1> {
+    let i = x.indices_in(4);
+    x.at(i + i)
+}
+
+#[test]
+fn rectangular_gather_needs_no_shape_only_input() {
+    let freeze = |n| {
+        even::freeze(
+            even::Tensors {
+                x: Tensor::f32([8]),
+                y: Tensor::f32([n]),
+            },
+            Contract::exact_bits(),
+        )
+    };
+    let op = freeze(4).unwrap();
+    let math = &op.data().math;
+    let Expr::At { extent, index, .. } = math.nodes[math.outputs[0].body.node as usize] else {
+        panic!("expected finite gather")
+    };
+    assert_eq!(extent, 8);
+    let (i, j) = binary(&math.nodes, index, BinaryOp::Add);
+    assert_eq!(i, j);
+    assert_eq!(math.nodes[i.node as usize], Expr::Coord { axis: 0 });
+    assert_eq!(
+        freeze(8).err(),
+        Some(Error::Shape {
+            axis: 0,
+            expected: 8,
+            actual: 4,
+        })
+    );
+}
