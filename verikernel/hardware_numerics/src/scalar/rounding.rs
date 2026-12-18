@@ -9,6 +9,7 @@
 use super::*;
 
 pub mod binary;
+pub mod interval;
 
 verus! {
 
