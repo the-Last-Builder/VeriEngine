@@ -1,0 +1,668 @@
+//! Exact integer registers and buffer-relative addresses for a unit launch.
+//! Pointers need not be aligned until a word access. No absolute base is chosen.
+use verikernel_model::effects::*;
+use verikernel_model::ideal::*;
+use verikernel_model::ir::*;
+use verikernel_model::launch::CoreParamDecl;
+use verikernel_model::operational::*;
+use verikernel_model::satisfaction::*;
+use verimath_check::graph::domain::*;
+use verimath_check::numerics::affine::Cell;
+use verimath_model::opspec::semantics::*;
+use verimath_model::opspec::{Extent, OpSpec, Storage};
+use vstd::prelude::*;
+
+verus! {
+
+#[derive(Copy, Clone)]
+enum Word {
+    Integer(u64),
+    Pointer { buffer: u32, offset: u64 },
+}
+
+pub struct AddrBank {
+    r: Vec<Option<u32>>,
+    rd: Vec<Option<Word>>,
+}
+
+spec fn valid(s: &OpSpec, w: Word) -> bool {
+    match w {
+        Word::Integer(_) => true,
+        Word::Pointer { buffer, offset } => buffer < s.domain.buffers@.len() && offset < 4
+            * static_f32_len(s, buffer as int),
+    }
+}
+
+spec fn value(ctx: ThreadContext, w: Word) -> int {
+    match w {
+        Word::Integer(n) => n as int,
+        Word::Pointer { buffer, offset } => ctx.params_u64[buffer] as int + offset as int,
+    }
+}
+
+/// The initial binding fixes these facts even after the kernel has changed memory.
+spec fn bases(s: &OpSpec, ctx: ThreadContext) -> bool {
+    &&& ctx.coords == single_thread_coords()
+    &&& forall|b: u32|
+        b < s.domain.buffers@.len() ==> {
+            &&& ctx.params_u64.dom().contains(b)
+            &&& (#[trigger] ctx.params_u64[b]) as int + 4 * static_f32_len(s, b as int)
+                <= 18446744073709551616
+        }
+}
+
+/// Exact projection, including uninitialized slots and both bank lengths.
+pub closed spec fn represented(
+    s: &OpSpec,
+    bank: &AddrBank,
+    ctx: ThreadContext,
+    pre: ThreadState,
+) -> bool {
+    &&& bank.r@.len() == pre.r.len()
+    &&& bank.rd@.len() == pre.rd.len()
+    &&& forall|i: int|
+        0 <= i < bank.r@.len() ==> match #[trigger] bank.r@[i] {
+            Some(n) => pre.r[i] == Some(n as int),
+            None => pre.r[i] == None,
+        }
+    &&& forall|i: int|
+        0 <= i < bank.rd@.len() ==> match #[trigger] bank.rd@[i] {
+            Some(w) => valid(s, w) && pre.rd[i] == Some(value(ctx, w)),
+            None => pre.rd[i] == None,
+        }
+}
+
+pub proof fn lemma_frame(
+    s: &OpSpec,
+    bank: &AddrBank,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    post: ThreadState,
+)
+    requires
+        represented(s, bank, ctx, pre),
+        post.r == pre.r,
+        post.rd == pre.rd,
+    ensures
+        represented(s, bank, ctx, post),
+{
+}
+
+pub closed spec fn blank(bank: &AddrBank, r: u32, rd: u32) -> bool {
+    &&& bank.r@.len() == r
+    &&& bank.rd@.len() == rd
+    &&& forall|i: int| 0 <= i < r ==> #[trigger] bank.r@[i] == None
+    &&& forall|i: int| 0 <= i < rd ==> #[trigger] bank.rd@[i] == None
+}
+
+fn slots<T>(n: u32) -> (v: Vec<Option<T>>)
+    ensures
+        v@.len() == n,
+        forall|i: int| 0 <= i < n ==> #[trigger] v@[i] == None,
+{
+    let mut v = Vec::new();
+    while v.len() < n as usize
+        invariant
+            v.len() <= n,
+            forall|i: int| 0 <= i < v.len() ==> #[trigger] v@[i] == None,
+        decreases n - v.len(),
+    {
+        v.push(None);
+    }
+    v
+}
+
+/// Allocate after checking the program's register budget.
+pub fn empty(r: u32, rd: u32) -> (bank: AddrBank)
+    ensures
+        blank(&bank, r, rd),
+{
+    AddrBank { r: slots(r), rd: slots(rd) }
+}
+
+pub proof fn lemma_empty(
+    s: &OpSpec,
+    bank: &AddrBank,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    r: u32,
+    rd: u32,
+)
+    requires
+        blank(bank, r, rd),
+        pre.r == spec_uninit_ints(r),
+        pre.rd == spec_uninit_ints(rd),
+    ensures
+        represented(s, bank, ctx, pre),
+{
+}
+
+pub closed spec fn resolves(bank: &AddrBank, reg: Reg64, c: Cell) -> bool {
+    &&& reg.id < bank.rd@.len()
+    &&& bank.rd@[reg.id as int] == Some(
+        Word::Pointer { buffer: c.buffer, offset: (4 * c.index) as u64 },
+    )
+}
+
+/// Resolution alone says nothing about access permissions or initialization.
+pub fn cell(bank: &AddrBank, reg: Reg64) -> (res: Option<Cell>)
+    ensures
+        res is Some ==> resolves(bank, reg, res->Some_0),
+{
+    if reg.id as usize >= bank.rd.len() {
+        return None;
+    }
+    match bank.rd[reg.id as usize] {
+        Some(Word::Pointer { buffer, offset }) if offset % 4 == 0 && offset / 4
+            <= u32::MAX as u64 => { Some(Cell { buffer, index: (offset / 4) as u32 }) },
+        _ => None,
+    }
+}
+
+pub proof fn lemma_cell(
+    s: &OpSpec,
+    bank: &AddrBank,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    reg: Reg64,
+    c: Cell,
+)
+    requires
+        static_f32(s),
+        represented(s, bank, ctx, pre),
+        resolves(bank, reg, c),
+    ensures
+        c.buffer < s.domain.buffers@.len(),
+        c.index < static_f32_len(s, c.buffer as int),
+        spec_current_rd(pre, reg) == Ok(f32_address(ctx, c.buffer, seq![c.index as int])),
+{
+    assert(valid(s, Word::Pointer { buffer: c.buffer, offset: (4 * c.index) as u64 }));
+}
+
+fn read_r(bank: &AddrBank, op: U32Operand) -> (res: Option<u32>)
+    ensures
+        res is Some ==> match op {
+            U32Operand::Imm { val } => res == Some(val),
+            U32Operand::Reg { reg } => reg.id < bank.r@.len() && bank.r@[reg.id as int] == res,
+        },
+{
+    match op {
+        U32Operand::Imm { val } => Some(val),
+        U32Operand::Reg { reg } if (reg.id as usize) < bank.r.len() => bank.r[reg.id as usize],
+        _ => None,
+    }
+}
+
+fn read_rd(bank: &AddrBank, reg: Reg64) -> (res: Option<Word>)
+    ensures
+        res is Some ==> reg.id < bank.rd@.len() && bank.rd@[reg.id as int] == res,
+{
+    if (reg.id as usize) < bank.rd.len() {
+        bank.rd[reg.id as usize]
+    } else {
+        None
+    }
+}
+
+fn special(reg: SpecialReg) -> (n: u32)
+    ensures
+        n == spec_read_special(single_thread_coords(), reg),
+{
+    match reg {
+        SpecialReg::NCtaIdX | SpecialReg::NCtaIdY | SpecialReg::NCtaIdZ => 1,
+        _ => 0,
+    }
+}
+
+fn pointer(s: &OpSpec, buffer: u32, offset: u64) -> (res: Option<Word>)
+    ensures
+        res is Some ==> valid(s, res->Some_0) && res->Some_0 == (Word::Pointer { buffer, offset }),
+{
+    if buffer as usize >= s.domain.buffers.len() {
+        return None;
+    }
+    let decl = &s.domain.buffers[buffer as usize];
+    if !matches!(decl.dtype, Storage::F32) || decl.shape.len() != 1 {
+        return None;
+    }
+    match decl.shape[0] {
+        Extent::Const { val } if val <= 4294967296 && offset / 4 < val => Some(
+            Word::Pointer { buffer, offset },
+        ),
+        _ => None,
+    }
+}
+
+fn add(s: &OpSpec, a: Word, b: Word) -> (res: Option<Word>)
+    ensures
+        res is Some ==> valid(s, res->Some_0),
+        res is Some ==> forall|ctx: ThreadContext| #[trigger]
+            bases(s, ctx) ==> value(ctx, res->Some_0) == spec_wrap64(value(ctx, a) + value(ctx, b)),
+{
+    let (base, n) = match (a, b) {
+        (Word::Pointer { .. }, Word::Pointer { .. }) => return None,
+        (x, Word::Integer(n)) | (Word::Integer(n), x) => (x, n),
+    };
+    let result = match base {
+        Word::Integer(x) => Word::Integer(x.checked_add(n)?),
+        Word::Pointer { buffer, offset } => pointer(s, buffer, offset.checked_add(n)?)?,
+    };
+    proof {
+        assert forall|ctx: ThreadContext| #[trigger] bases(s, ctx) implies value(ctx, result)
+            == spec_wrap64(value(ctx, a) + value(ctx, b)) by {
+            let sum = value(ctx, a) + value(ctx, b);
+            assert(sum == value(ctx, result));
+            assert(0 <= sum < 18446744073709551616);
+            vstd::arithmetic::div_mod::lemma_small_mod(sum as nat, 18446744073709551616);
+        }
+    }
+    Some(result)
+}
+
+fn wide(a: u32, b: u32) -> (n: u64)
+    ensures
+        n == spec_wrap64(a * b),
+{
+    proof {
+        assert(0 <= a * b < 18446744073709551616) by (nonlinear_arith)
+            requires
+                0 <= a <= 4294967295,
+                0 <= b <= 4294967295,
+        ;
+        vstd::arithmetic::div_mod::lemma_small_mod((a * b) as nat, 18446744073709551616);
+    }
+    a as u64 * b as u64
+}
+
+fn write_r(s: &OpSpec, bank: &mut AddrBank, dst: Reg32, n: u32) -> (ok: bool)
+    ensures
+        ok ==> dst.id < old(bank).r@.len(),
+        ok ==> forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
+            represented(s, old(bank), ctx, pre) ==> represented(
+                s,
+                final(bank),
+                ctx,
+                spec_set_r(pre, dst.id, n as int),
+            ),
+{
+    if dst.id as usize >= bank.r.len() {
+        return false;
+    }
+    bank.r.set(dst.id as usize, Some(n));
+    true
+}
+
+fn write_rd(s: &OpSpec, bank: &mut AddrBank, dst: Reg64, w: Word) -> (ok: bool)
+    requires
+        valid(s, w),
+    ensures
+        ok ==> dst.id < old(bank).rd@.len(),
+        ok ==> forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
+            represented(s, old(bank), ctx, pre) ==> represented(
+                s,
+                final(bank),
+                ctx,
+                spec_set_rd(pre, dst.id, value(ctx, w)),
+            ),
+{
+    if dst.id as usize >= bank.rd.len() {
+        return false;
+    }
+    bank.rd.set(dst.id as usize, Some(w));
+    true
+}
+
+pub closed spec fn transfer(
+    s: &OpSpec,
+    before: &AddrBank,
+    after: &AddrBank,
+    inst: KernelInst,
+) -> bool {
+    &&& !(inst is LdGlobalF32 || inst is StGlobalF32)
+    &&& forall|v: IdealValues, pre: ThreadState| #[trigger] ideal_transfer(inst, pre, v) == Some(v)
+    &&& forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
+        represented(s, before, ctx, pre) && bases(s, ctx) ==> {
+            let result = spec_exec_inst(inst, ctx, pre);
+            &&& result is Ok
+            &&& represented(s, after, ctx, result->Ok_0)
+            &&& result->Ok_0 == (ThreadState { r: result->Ok_0.r, rd: result->Ok_0.rd, ..pre })
+        }
+}
+
+/// Read all sources before replacing the destination. False is inconclusive.
+pub fn step(s: &OpSpec, bank: &mut AddrBank, inst: &KernelInst) -> (ok: bool)
+    ensures
+        ok ==> transfer(s, old(bank), final(bank), *inst),
+{
+    match inst {
+        KernelInst::LoadParamU64 { dst_rd, param_id } => {
+            let Some(w) = pointer(s, *param_id, 0) else {
+                return false;
+            };
+            write_rd(s, bank, *dst_rd, w)
+        },
+        KernelInst::ReadSpecial { dst_r, reg } => write_r(s, bank, *dst_r, special(*reg)),
+        KernelInst::MovU32 { dst_r, src_u32 } => {
+            let Some(n) = read_r(bank, *src_u32) else {
+                return false;
+            };
+            write_r(s, bank, *dst_r, n)
+        },
+        KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => {
+            let Some(a) = read_r(bank, U32Operand::Reg { reg: *lhs_r }) else {
+                return false;
+            };
+            let Some(b) = read_r(bank, *rhs_u32) else {
+                return false;
+            };
+            write_rd(s, bank, *dst_rd, Word::Integer(wide(a, b)))
+        },
+        KernelInst::AddU64Imm { dst_rd, lhs_rd, imm64 } => {
+            let Some(a) = read_rd(bank, *lhs_rd) else {
+                return false;
+            };
+            let Some(w) = add(s, a, Word::Integer(*imm64)) else {
+                return false;
+            };
+            write_rd(s, bank, *dst_rd, w)
+        },
+        KernelInst::AddU64 { dst_rd, lhs_rd, rhs_rd } => {
+            let Some(a) = read_rd(bank, *lhs_rd) else {
+                return false;
+            };
+            let Some(b) = read_rd(bank, *rhs_rd) else {
+                return false;
+            };
+            let Some(w) = add(s, a, b) else {
+                return false;
+            };
+            write_rd(s, bank, *dst_rd, w)
+        },
+        _ => false,
+    }
+}
+
+pub proof fn lemma_step(
+    s: &OpSpec,
+    before: &AddrBank,
+    after: &AddrBank,
+    inst: KernelInst,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    pre: ThreadState,
+    v: IdealValues,
+)
+    requires
+        static_f32(s),
+        f32_binding(s, inp, params, ctx, mem),
+        ctx.coords == single_thread_coords(),
+        represented(s, before, ctx, pre),
+        transfer(s, before, after, inst),
+    ensures
+        !(inst is LdGlobalF32 || inst is StGlobalF32),
+        ideal_transfer(inst, pre, v) == Some(v),
+        spec_exec_inst(inst, ctx, pre) is Ok,
+        ({
+            let post = spec_exec_inst(inst, ctx, pre)->Ok_0;
+            &&& represented(s, after, ctx, post)
+            &&& post.pc == pre.pc
+            &&& post.scalar_ordinal == pre.scalar_ordinal
+            &&& post.f == pre.f && post.p == pre.p && post.h == pre.h && post.mem == pre.mem
+        }),
+{
+    hide(input_valid);
+    assert forall|b: u32| b < s.domain.buffers@.len() implies {
+        &&& ctx.params_u64.dom().contains(b)
+        &&& (#[trigger] ctx.params_u64[b]) as int + 4 * static_f32_len(s, b as int)
+            <= 18446744073709551616
+    } by {
+        lemma_static_f32_shape(s, inp, b as int);
+        lemma_f32_buffer_id(s, inp, params, ctx, mem, b as int);
+        assert(params[b as int].param_id == b);
+        assert(f32_end(s, inp, ctx, b) <= 18446744073709551616);
+    }
+    assert(bases(s, ctx));
+}
+
+pub proof fn lemma_next(
+    s: &OpSpec,
+    before: &AddrBank,
+    after: &AddrBank,
+    inst: KernelInst,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    pre: ThreadState,
+    v: IdealValues,
+    lines: Seq<FlatPtxLine>,
+    index: nat,
+)
+    requires
+        static_f32(s),
+        f32_binding(s, inp, params, ctx, mem),
+        ctx.coords == single_thread_coords(),
+        represented(s, before, ctx, pre),
+        transfer(s, before, after, inst),
+        pre.pc < lines.len(),
+        lines[pre.pc as int] == (FlatPtxLine::Inst { inst }),
+    ensures
+        spec_step(lines, ctx, pre) is Next,
+        spec_step_mem_event(lines, ctx, pre, index) == None,
+        ideal_step(lines, ctx, pre, v) == Some(v),
+        ({
+            let post = spec_step(lines, ctx, pre)->Next_0;
+            &&& represented(s, after, ctx, post)
+            &&& post.pc == pre.pc + 1
+            &&& post.scalar_ordinal == pre.scalar_ordinal
+            &&& post.f == pre.f && post.p == pre.p && post.h == pre.h && post.mem == pre.mem
+        }),
+{
+    lemma_step(s, before, after, inst, inp, params, ctx, mem, pre, v);
+    lemma_frame(
+        s,
+        after,
+        ctx,
+        spec_exec_inst(inst, ctx, pre)->Ok_0,
+        spec_step(lines, ctx, pre)->Next_0,
+    );
+}
+
+} // verus!
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verikernel_model::ir::KernelInst::*;
+    use verimath_model::opspec::{Access, BufferDecl, Domain, Effects, Math, Mode, Numerics};
+
+    const BASE: Reg64 = Reg64 { id: 2 };
+    const TMP: Reg64 = Reg64 { id: 0 };
+    const R: Reg32 = Reg32 { id: 1 };
+
+    fn vectors() -> OpSpec {
+        OpSpec {
+            domain: Domain {
+                dims: vec![],
+                scalars: vec![],
+                constraints: vec![],
+                buffers: [2, 1 << 32]
+                    .into_iter()
+                    .map(|val| BufferDecl {
+                        dtype: Storage::F32,
+                        shape: vec![Extent::Const { val }],
+                        value_range: None,
+                        elem_invariant: None,
+                    })
+                    .collect(),
+            },
+            effects: Effects {
+                access: vec![Access::In, Access::Out],
+                null_slot_protected: vec![false, false],
+            },
+            math: Math {
+                nodes: vec![],
+                outputs: vec![],
+            },
+            numerics: Numerics {
+                mode: Mode::ExactBitwise,
+                min_acc_dtype: Storage::F32,
+                require_finite: true,
+                default_tolerance: None,
+                output_tolerance: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn partial_word_and_wrapping_offsets_do_not_resolve() {
+        let s = vectors();
+        let mut bank = empty(0, 3);
+        let advance = |imm64| AddU64Imm {
+            dst_rd: BASE,
+            lhs_rd: BASE,
+            imm64,
+        };
+        assert!(step(
+            &s,
+            &mut bank,
+            &LoadParamU64 {
+                dst_rd: BASE,
+                param_id: 0
+            }
+        ));
+        assert!(step(&s, &mut bank, &advance(3)));
+        assert_eq!(cell(&bank, BASE), None);
+        assert!(step(&s, &mut bank, &advance(1)));
+        assert_eq!(
+            cell(&bank, BASE),
+            Some(Cell {
+                buffer: 0,
+                index: 1
+            })
+        );
+        assert!(!step(&s, &mut bank, &advance(4)));
+        assert!(!step(&s, &mut bank, &advance(u64::MAX - 3)));
+    }
+
+    #[test]
+    fn reuse_across_banks_and_both_add_orders() {
+        let s = vectors();
+        let mut bank = empty(2, 3);
+        let product = MulWideU32 {
+            dst_rd: TMP,
+            lhs_r: R,
+            rhs_u32: U32Operand::Imm { val: 4 },
+        };
+        assert!(!step(&s, &mut bank, &product));
+        assert!(step(
+            &s,
+            &mut bank,
+            &LoadParamU64 {
+                dst_rd: BASE,
+                param_id: 1
+            }
+        ));
+        assert!(step(
+            &s,
+            &mut bank,
+            &MovU32 {
+                dst_r: R,
+                src_u32: U32Operand::Imm { val: u32::MAX }
+            }
+        ));
+        assert!(step(&s, &mut bank, &product));
+        assert!(step(
+            &s,
+            &mut bank,
+            &AddU64 {
+                dst_rd: TMP,
+                lhs_rd: TMP,
+                rhs_rd: BASE
+            }
+        ));
+        assert_eq!(
+            cell(&bank, TMP),
+            Some(Cell {
+                buffer: 1,
+                index: u32::MAX
+            })
+        );
+        assert!(step(
+            &s,
+            &mut bank,
+            &LoadParamU64 {
+                dst_rd: BASE,
+                param_id: 0
+            }
+        ));
+        assert!(!step(
+            &s,
+            &mut bank,
+            &AddU64 {
+                dst_rd: BASE,
+                lhs_rd: BASE,
+                rhs_rd: TMP
+            }
+        ));
+        assert!(step(
+            &s,
+            &mut bank,
+            &ReadSpecial {
+                dst_r: R,
+                reg: SpecialReg::NCtaIdZ
+            }
+        ));
+        assert!(step(&s, &mut bank, &product));
+        assert_eq!(cell(&bank, TMP), None);
+        assert!(step(
+            &s,
+            &mut bank,
+            &AddU64 {
+                dst_rd: BASE,
+                lhs_rd: BASE,
+                rhs_rd: TMP
+            }
+        ));
+        assert_eq!(
+            cell(&bank, BASE),
+            Some(Cell {
+                buffer: 0,
+                index: 1
+            })
+        );
+    }
+
+    #[test]
+    fn foreign_parameters_and_registers_are_not_rebound() {
+        let s = vectors();
+        let mut bank = empty(1, 1);
+        assert!(!step(
+            &s,
+            &mut bank,
+            &LoadParamU64 {
+                dst_rd: TMP,
+                param_id: 2
+            }
+        ));
+        assert!(!step(
+            &s,
+            &mut bank,
+            &LoadParamU64 {
+                dst_rd: BASE,
+                param_id: 0
+            }
+        ));
+        assert!(!step(
+            &s,
+            &mut bank,
+            &MovU32 {
+                dst_r: Reg32 { id: 0 },
+                src_u32: U32Operand::Reg { reg: R }
+            }
+        ));
+        assert_eq!(cell(&bank, TMP), None);
+        assert_eq!(cell(&bank, BASE), None);
+    }
+}
