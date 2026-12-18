@@ -18,7 +18,7 @@ use vstd::arithmetic::power2::*;
 verus! {
 
 /// Exact dyadic form of the independent finite BF16/F32 storage decoding.
-/// As in `scalar::binary_value`, the exponent bias is 127. Here the fraction
+/// As in `verikernel_spec_model::rounding::binary_value`, the exponent bias is 127. Here the fraction
 /// denominator 2^f moves into the exponent instead. With field zero there is
 /// no hidden one: BF16 word 1 has m = 1 and e = 1 - 127 - 7 = -133.
 /// This conversion itself does not reject an all-ones exponent.
@@ -272,7 +272,7 @@ impl Bf16Dot {
     }
 }
 
-// Both zero words give the same dyadic. Unlike scalar rn_cell, the dot
+// Both zero words give the same dyadic. Unlike `rn_cell`, the dot
 // enclosure cannot distinguish their signs. Equivalence does not require
 // that either zero is actually allowed for this dot.
 proof fn lemma_signed_zero(dot: Bf16Dot, arch: TargetArch)

@@ -10,11 +10,12 @@
 //! add/sub/mul/FMA and F32 max feed that path, not the conversions or SFUs below.
 //!
 //! The examples at the end check particular bit patterns. For general F32 proofs
-//! follow `rn_cell` into `rounding` (geometry and FMA) and `rounding::binary`.
+//! see `verikernel_spec_model::rounding` for `rn_cell` and finite code geometry,
+//! then `rounding` for FMA and max and `rounding::binary` for add/sub/mul.
 use crate::*;
 use verikernel_spec_model::opspec::value::*;
 use verikernel_spec_model::opspec::Storage;
-use vstd::arithmetic::power2::*;
+use verikernel_spec_model::rounding::*;
 
 pub mod rounding;
 
@@ -51,150 +52,6 @@ impl ScalarResult {
             #[trigger] Self::from_codes(codes).allows(y) == codes.contains(y),
     {
     }
-}
-
-/// Rational view of `Storage::decode` for the two binary formats with bias 127. The
-/// profile predicates operate on rationals; no floating arithmetic occurs in this view.
-/// For a finite word, `unit` is 2^23 (F32) or 2^7 (BF16). Strip the sign,
-/// split off the fraction by remainder, and restore the leading one only for
-/// normals. Exponent fields 0 and 1 use the same scale, 2^-126. Thus code 1
-/// means 2^-149 or 2^-133, not the real number one. Both zeros decode to zero.
-pub open spec fn binary_value(t: Storage, bits: int) -> SpecRat {
-    let unit = pow2(t.fraction_bits()) as int;
-    let mag = bits % t.sign_bit();
-    let e = mag / unit;
-    let sig = mag % unit + if e == 0 {
-        0
-    } else {
-        unit
-    };
-    let num = if bits >= t.sign_bit() {
-        -sig
-    } else {
-        sig
-    };
-    rat_mul(
-        SpecRat { num, den: unit as nat },
-        dy_int_to_rat(
-            1,
-            if e == 0 {
-                -126
-            } else {
-                e - 127
-            },
-        ),
-    )
-}
-
-pub proof fn lemma_binary_value(t: Storage, bits: int)
-    requires
-        t == Storage::F32 || t == Storage::Bf16,
-        t.finite(bits),
-    ensures
-        rat_wf(binary_value(t, bits)),
-        binary_value(t, bits).num as real / binary_value(t, bits).den as real == t.decode(bits),
-{
-    reveal(vstd::arithmetic::power::pow);
-    reveal(rat_mul);
-    reveal(dy_int_to_rat);
-    lemma_pow2_pos(t.fraction_bits());
-    let unit = pow2(t.fraction_bits()) as int;
-    assert(Storage::F32.sign_bit() / (2 * pow2(Storage::F32.fraction_bits()) as int) == 128)
-        by (compute);
-    assert(Storage::Bf16.sign_bit() / (2 * pow2(Storage::Bf16.fraction_bits()) as int) == 128)
-        by (compute);
-    assert(t.sign_bit() / (2 * unit) == 128);
-    assert(unit > 0);
-    let e = (bits % t.sign_bit()) / unit;
-    let k = if e == 0 {
-        -126
-    } else {
-        e - 127
-    };
-    if k < 0 {
-        lemma_pow2_pos((-k) as nat);
-    }
-    let frac = (bits % t.sign_bit()) % unit;
-    let sig = frac + if e == 0 {
-        0
-    } else {
-        unit
-    };
-    let r = binary_value(t, bits);
-    // Negative k contributes a power of two to the denominator. Its positivity
-    // and unit > 0 justify interpreting the product as a quotient of reals.
-    let scale = dy_int_to_rat(1, k);
-    assert(scale.num as real / scale.den as real == two(k)) by {
-        if k >= 0 {
-            assert(scale.num == pow2(k as nat) && scale.den == 1);
-            assert(scale.num as real / 1real == scale.num as real) by (nonlinear_arith);
-        } else {
-            assert(scale.num == 1 && scale.den == pow2((-k) as nat));
-        }
-    }
-    let s = if bits >= t.sign_bit() {
-        -sig
-    } else {
-        sig
-    };
-    let f = frac as real / unit as real;
-    let a = if e == 0 {
-        f
-    } else {
-        1real + f
-    };
-    let b = two(k);
-    let negative = bits >= t.sign_bit();
-    assert(t.decode(bits) == if negative {
-        -(a * b)
-    } else {
-        a * b
-    });
-    assert(r.den > 0 && r.num as real / r.den as real == if negative {
-        -(a * b)
-    } else {
-        a * b
-    }) by (nonlinear_arith)
-        requires
-            unit > 0,
-            scale.den > 0,
-            r.num == s * scale.num,
-            r.den == unit * scale.den,
-            b == scale.num as real / scale.den as real,
-            s == if negative {
-                -sig
-            } else {
-                sig
-            },
-            sig == frac + if e == 0 {
-                0
-            } else {
-                unit
-            },
-            f == frac as real / unit as real,
-            a == if e == 0 {
-                f
-            } else {
-                1real + f
-            },
-    ;
-}
-
-/// Signed-magnitude codes are ordered by magnitude within a sign. A code owns the interval
-/// between its two adjacent midpoints, including either tie exactly when even. The outer
-/// midpoint (overflow) is handled by `Storage::castable`, not by saturation to max finite.
-/// Skip the predecessor at either zero and the successor at either last finite
-/// magnitude. For a negative word b + 1 moves farther *below* zero. The sign of
-/// nonzero x survives even when rounded to zero; `negative_zero` only breaks
-/// the ambiguity when the exact rational itself is zero.
-pub open spec fn rn_cell(t: Storage, b: int, x: SpecRat, negative_zero: bool) -> bool {
-    let d = rat_abs(rat_sub(binary_value(t, b), x));
-    let lo = rat_abs(rat_sub(binary_value(t, b - 1), x));
-    let hi = rat_abs(rat_sub(binary_value(t, b + 1), x));
-    &&& t.finite(b)
-    &&& (b >= t.sign_bit()) == (x.num < 0 || (x.num == 0 && negative_zero))
-    &&& b % t.sign_bit() == 0 || rat_lt(d, lo) || (b % 2 == 0 && rat_le(d, lo))
-    &&& !t.finite(b + 1) || rat_lt(d, hi) || (b % 2 == 0 && rat_le(d, hi))
 }
 
 // Follow 1 + 2^-24 in `rounding_and_contraction`. Both inputs are finite

@@ -311,7 +311,7 @@ proof fn example_independent_requests(base: ThreadContext) {
                 verikernel_hardware_numerics::spec_hw_profile(
                     verikernel_spec_model::TargetArch::Sm90a,
                 ),
-                verikernel_hardware_numerics::scalar::binary_value(t, 0),
+                verikernel_spec_model::rounding::binary_value(t, 0),
             )
         }) by (compute);
     }

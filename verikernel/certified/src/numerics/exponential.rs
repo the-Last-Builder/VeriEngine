@@ -1,13 +1,13 @@
 //! Finite, outward-rounded enclosures of the nonnegative cut exponential.
 use super::dyadic::*;
 use super::rat::*;
-use verikernel_hardware_numerics::scalar::rounding::*;
 use verikernel_spec_model::analysis::exponential::*;
 use verikernel_spec_model::analysis::series::*;
 use verikernel_spec_model::analysis::*;
 use verikernel_spec_model::opspec::semantics::*;
 use verikernel_spec_model::opspec::value::exponential::*;
 use verikernel_spec_model::opspec::value::*;
+use verikernel_spec_model::rounding::*;
 use verikernel_spec_model::CoreValueRange;
 use vstd::arithmetic::power2::*;
 use vstd::prelude::*;

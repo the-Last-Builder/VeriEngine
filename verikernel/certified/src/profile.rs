@@ -1,5 +1,4 @@
 //! Executable construction of the sealed per-architecture hardware numerical profile.
-use verikernel_hardware_numerics::scalar::rounding::interval::completed;
 use verikernel_hardware_numerics::*;
 use verikernel_spec_model::{CoreDy, TargetArch};
 use vstd::prelude::*;
@@ -10,10 +9,10 @@ verus! {
 pub fn hw_profile(arch: TargetArch) -> (res: HwNumericProfile)
     ensures
         res == spec_hw_profile(arch),
-        completed::profile_log2_e(res),
+        profile_log2_e(res),
 {
     proof {
-        completed::lemma_profile_log2_e(arch);
+        lemma_profile_log2_e(arch);
     }
     match arch {
         TargetArch::Sm90 | TargetArch::Sm90a => hopper_profile(arch),

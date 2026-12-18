@@ -24,6 +24,7 @@
 pub mod analysis;
 pub mod number;
 pub mod opspec;
+pub mod rounding;
 pub mod spec;
 
 pub use number::*;

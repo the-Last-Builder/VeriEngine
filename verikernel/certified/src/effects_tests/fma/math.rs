@@ -1,11 +1,12 @@
 //! Singleton F32 addition of half an ulp at one. Only the absolute budget varies.
+use verikernel_hardware_numerics::scalar::fma_rn_f32;
 use verikernel_hardware_numerics::scalar::rounding::*;
-use verikernel_hardware_numerics::scalar::{fma_rn_f32, rn_cell};
 use verikernel_spec_model::opspec::expr::*;
 use verikernel_spec_model::opspec::semantics::*;
 use verikernel_spec_model::opspec::tensor::*;
 use verikernel_spec_model::opspec::value::*;
 use verikernel_spec_model::opspec::*;
+use verikernel_spec_model::rounding::*;
 use verikernel_spec_model::*;
 use vstd::prelude::*;
 
