@@ -302,6 +302,8 @@ pub proof fn lemma_grid_ideal_writer(
     let last = lemma_isolated_override(lines, contexts, init, ns, t, a, v);
     let i = cell::lemma_written(traces, t, a, n);
     assert(last == Some(i));
+    assert(n == 2 || n == 4);
+    assert(latest_store(traces, t, i, a));
     if words.dom().contains(a) {
         assert(words.contains_pair(a, words[a]));
         let u = lemma_supplier(lines, contexts, init, ns, a, words[a]);
@@ -315,13 +317,17 @@ pub proof fn lemma_grid_ideal_writer(
         == i by {
         lemma_writer_exclusive(traces, t, i, u, j, a);
     }
-    assert forall|b: int| a <= b < a + n implies #[trigger] after.dom().contains(b) && after[b]
-        == traces[t][i].bytes[b - a] by {
+    // Initialization queries membership; reconstruction queries the value.
+    assert forall|b: int|
+        #![trigger after.dom().contains(b)]
+        #![trigger after[b]]
+        a <= b < a + n implies after.dom().contains(b) && after[b] == traces[t][i].bytes[b - a] by {
         assert(latest_store(traces, t, i, b));
         assert(thread_writes_byte(traces, t, b));
         assert(grid_byte_effect(init.mem, after, traces, b));
     }
     reveal_with_fuel(spec_bytes_initialized, 5);
+    assert(spec_bytes_initialized(after, a, n));
     i
 }
 
