@@ -4,6 +4,8 @@
 use super::*;
 use reuse::Visit;
 
+pub mod observation;
+
 verus! {
 
 proof fn owed(loads: Seq<Load>) -> (i: int)
