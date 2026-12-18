@@ -104,7 +104,7 @@ pub open spec fn same_image(
         }
 }
 
-/// Selection logs may differ. For packet code, each warp's instructions,
+/// Selection logs may differ. For guarded barriers and packet code, each warp's instructions,
 /// sites and published rows still form a prefix of the ordered return.
 pub proof fn lemma_prefix(
     l: &CoreLaunch,
@@ -132,7 +132,7 @@ pub proof fn lemma_prefix(
                 &&& s[c].len() <= blocks[c].done.len()
                 &&& grouped::finished(service::groups(z.xs)) == full
                 &&& (z == blocks[c].end) == full
-                &&& needs_packet(b.lines) ==> {
+                &&& needs_monitor(b.lines) ==> {
                     let place = (e.placements)(c);
                     let q = (e.requests)(c);
                     let t = realization::trace(l, place, b, q, s[c]);
@@ -160,7 +160,7 @@ pub proof fn lemma_prefix(
             },
 {
     hide(realization::trace);
-    hide(needs_packet);
+    hide(needs_monitor);
     hide(timeline::ordered);
     hide(timeline::stamped);
     hide(timeline::extension::extends);
@@ -174,7 +174,7 @@ pub proof fn lemma_prefix(
         &&& s[c].len() <= blocks[c].done.len()
         &&& grouped::finished(service::groups(z.xs)) == full
         &&& (z == blocks[c].end) == full
-        &&& needs_packet(b.lines) ==> {
+        &&& needs_monitor(b.lines) ==> {
             let place = (e.placements)(c);
             let q = (e.requests)(c);
             let t = realization::trace(l, place, b, q, s[c]);
@@ -206,7 +206,7 @@ pub proof fn lemma_prefix(
         let place = (e.placements)(c);
         let q = (e.requests)(c);
         outcome::lemma_prefix(l, place, b, q, r.done, r.end, s[c], z);
-        if needs_packet(b.lines) {
+        if needs_monitor(b.lines) {
             let t = realization::trace(l, place, b, q, s[c])->Some_0;
             let end = realization::trace(l, place, b, q, r.done)->Some_0;
             outcome::prefix::lemma_ordered_prefix(l, place, b, q, r.done, end, s[c], t);

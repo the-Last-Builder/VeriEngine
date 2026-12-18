@@ -8,7 +8,8 @@ use verikernel_model::satisfaction::grouped::barrier::warpgroup;
 use verikernel_model::satisfaction::grouped::realization::dispatch::timeline::participation as physical;
 
 mod stream;
-pub(super) use stream::Decisions;
+use guards::Scope;
+use stream::Series;
 
 verus! {
 
@@ -43,51 +44,89 @@ fn ballot(a: &Warp, p: Pred) -> (out: Option<bool>)
     Some(bit)
 }
 
-spec fn sampled(k: &Prepared, a: &Warp, e: Option<Decision>) -> bool {
+spec fn sampled(scope: Scope, k: &Prepared, a: &Warp, e: Option<Decision>) -> bool {
     let pc = a.pc;
     match k.module.lines@[pc as int] {
-        FlatPtxLine::BranchIf { pred, .. } if guards::controls(k.module.lines@, pc as int) => {
+        FlatPtxLine::BranchIf { pred, .. } if guards::controls(
+            k.module.lines@,
+            pc as int,
+            scope,
+        ) => {
             &&& e is Some && e->Some_0.pc == pc && e->Some_0.predicate is Some
             &&& read(a, pred, e->Some_0.predicate->Some_0)
         },
-        FlatPtxLine::Inst { inst } if warpgroup::collective(inst) => e == Some(
+        FlatPtxLine::Inst { .. } if guards::aligned(k.module.lines@[pc as int], scope) => e == Some(
             Decision { pc, predicate: None },
         ),
         _ => e is None,
     }
 }
 
-fn sample(k: &Prepared, a: &Warp) -> (out: Result<Option<Decision>, Stop>)
+/// A branch enclosing both domains reads its predicate bank just once.
+fn sample(k: &Prepared, a: &Warp) -> (out: Result<(Option<Decision>, Option<Decision>), Stop>)
     requires
         a.lanes.len() == 32,
         a.pc < k.module.lines.len(),
         k.jumps.bound(k.module.lines@),
     ensures
-        out is Ok ==> sampled(k, a, out->Ok_0),
+        out is Ok ==> sampled(Scope::Block, k, a, out->Ok_0.0) && sampled(
+            Scope::Warpgroup,
+            k,
+            a,
+            out->Ok_0.1,
+        ),
 {
     let pc = a.pc;
     match &k.module.lines[pc] {
-        FlatPtxLine::BranchIf { pred, .. } if k.jumps.controls(&k.module.lines, pc) => {
+        FlatPtxLine::BranchIf { pred, .. } => {
+            let block = k.jumps.controls(&k.module.lines, pc, Scope::Block);
+            let group = k.jumps.controls(&k.module.lines, pc, Scope::Warpgroup);
+            if !block && !group {
+                return Ok((None, None));
+            }
             let Some(bit) = ballot(a, *pred) else { return Err(Stop::Control { pc }) };
-            Ok(Some(Decision { pc, predicate: Some(bit) }))
+            let d = Some(Decision { pc, predicate: Some(bit) });
+            Ok(
+                (
+                    if block {
+                        d
+                    } else {
+                        None
+                    },
+                    if group {
+                        d
+                    } else {
+                        None
+                    },
+                ),
+            )
         },
-        FlatPtxLine::Inst { inst } if matches!(control::classify(inst),Some(true)) => Ok(
-            Some(Decision { pc, predicate: None }),
-        ),
-        _ => Ok(None),
+        FlatPtxLine::Inst { inst } => {
+            let marker = Some(Decision { pc, predicate: None });
+            if matches!(inst,KernelInst::BarSync) {
+                Ok((marker, None))
+            } else if matches!(control::classify(inst),Some(true)) {
+                Ok((None, marker))
+            } else {
+                Ok((None, None))
+            }
+        },
+        _ => Ok((None, None)),
     }
 }
 
-impl Decisions {
-    pub(super) closed spec fn tracks(&self, b: Cta, r: run::Trace) -> bool {
+impl Series {
+    closed spec fn tracks(&self, b: Cta, r: run::Trace) -> bool {
         &&& self.valid(r.paths.len() as int)
         &&& forall|h: int|
-            0 <= h < r.paths.len() ==> physical::project(b.lines, #[trigger] r.paths[h]) == Some(
-                self.seen(h),
-            )
+            0 <= h < r.paths.len() ==> physical::project(
+                self.scope(),
+                b.lines,
+                #[trigger] r.paths[h],
+            ) == Some(self.seen(h))
     }
 
-    pub(super) closed spec fn captured(
+    closed spec fn captured(
         &self,
         k: &Prepared,
         ws: Seq<Warp>,
@@ -95,9 +134,10 @@ impl Decisions {
         n: usize,
         after: &Self,
     ) -> bool {
+        &&& self.scope() == after.scope()
         &&& after.valid(ws.len() as int)
         &&& exists|e: Option<Decision>| #[trigger]
-            sampled(k, &ws[g as int], e) && forall|h: int|
+            sampled(self.scope(), k, &ws[g as int], e) && forall|h: int|
                 0 <= h < ws.len() ==> #[trigger] after.seen(h) == if g <= h < g + n && e is Some {
                     self.seen(h).push(e->Some_0)
                 } else {
@@ -105,44 +145,49 @@ impl Decisions {
                 }
     }
 
-    pub(super) fn observe(&mut self, k: &Prepared, ws: &[Warp], g: usize, n: usize) -> (res: Result<
-        (),
-        Stop,
-    >)
+    fn observe(
+        &mut self,
+        k: &Prepared,
+        ws: &[Warp],
+        g: usize,
+        n: usize,
+        e: Option<Decision>,
+    ) -> (res: Result<(), Stop>)
         requires
             old(self).valid(ws.len() as int),
             0 < n && g + n <= ws.len(),
-            ws@[g as int].lanes.len() == 32,
-            ws@[g as int].pc < k.module.lines.len(),
-            k.jumps.bound(k.module.lines@),
+            sampled(old(self).scope(), k, &ws@[g as int], e),
         ensures
             res is Ok ==> old(self).captured(k, ws@, g, n, final(self)) && final(self).valid(
                 ws.len() as int,
             ),
     {
-        let e = sample(k, &ws[g])?;
         if let Some(d) = e {
             if !self.record(g, n, d, Ghost(ws.len() as int)) {
                 return Err(Stop::Control { pc: d.pc });
             }
         }
-        assert(sampled(k, &ws@[g as int], e));
+        assert(sampled(self.scope(), k, &ws@[g as int], e));
         Ok(())
     }
 
-    pub(super) fn new(n: usize) -> (out: Self)
+    fn new(n: usize, scope: Scope) -> (out: Self)
+        requires
+            n <= 32,
         ensures
+            out.scope() == scope,
             out.valid(n as int),
             forall|b: Cta|
                 b.warps == n ==> #[trigger] out.tracks(b, run::empty(realization::initial(b))),
     {
-        let out = Self::empty(n);
+        let out = Self::empty(n, scope);
         assert forall|b: Cta| b.warps == n implies #[trigger] out.tracks(
             b,
             run::empty(realization::initial(b)),
         ) by {
             let r = run::empty(realization::initial(b));
             assert forall|h: int| 0 <= h < n implies physical::project(
+                scope,
                 b.lines,
                 #[trigger] r.paths[h],
             ) == Some(out.seen(h)) by {}
@@ -150,27 +195,31 @@ impl Decisions {
         out
     }
 
-    pub(super) fn consistent(&self, Ghost(count): Ghost<int>) -> (yes: bool)
+    fn consistent(&self, Ghost(count): Ghost<int>) -> (yes: bool)
         requires
             self.valid(count),
         ensures
             yes ==> forall|b: Cta, r: run::Trace| #[trigger]
-                self.tracks(b, r) ==> physical::aligned_guards(b, r),
+                self.tracks(b, r) ==> physical::agreement(self.scope(), b, r),
     {
         if !self.agreed(Ghost(count)) {
             return false;
         }
         assert forall|b: Cta, r: run::Trace| #[trigger]
-            self.tracks(b, r) implies physical::aligned_guards(b, r) by {
+            self.tracks(b, r) implies physical::agreement(self.scope(), b, r) by {
             self.lemma_length(count, r.paths.len() as int);
             assert forall|h: int| 0 <= h < r.paths.len() implies {
                 let path = #[trigger] r.paths[h];
-                let seen = physical::project(b.lines, path);
+                let seen = physical::project(self.scope(), b.lines, path);
                 &&& seen is Some
-                &&& seen == physical::project(b.lines, r.paths[warpgroup::leader(h)])
+                &&& seen == physical::project(
+                    self.scope(),
+                    b.lines,
+                    r.paths[guards::leader(self.scope(), h)],
+                )
             } by {
-                assert(0 <= warpgroup::leader(h) < count);
-                assert(self.seen(h) == self.seen(warpgroup::leader(h)));
+                assert(0 <= guards::leader(self.scope(), h) < count);
+                assert(self.seen(h) == self.seen(guards::leader(self.scope(), h)));
             }
         }
         true
@@ -178,6 +227,7 @@ impl Decisions {
 }
 
 proof fn lemma_sample(
+    scope: Scope,
     k: &Prepared,
     x: Invocation,
     c: int,
@@ -193,10 +243,10 @@ proof fn lemma_sample(
         s.issued_at(&k.launch, x.place, x.requests),
         witness::projected(k, c, x, ws, s.pre.live),
         s.g <= h < s.g + s.n,
-        sampled(k, &ws[s.g as int], e),
+        sampled(scope, k, &ws[s.g as int], e),
         ws[s.g as int].pc == s.pc,
     ensures
-        physical::next(s.b.lines, s.pre.live.xs[h], prior) == Some(
+        physical::next(scope, s.b.lines, s.pre.live.xs[h], prior) == Some(
             if e is Some {
                 prior.push(e->Some_0)
             } else {
@@ -217,7 +267,7 @@ proof fn lemma_sample(
     if let FlatPtxLine::BranchIf { pred, .. } = s.b.lines[s.pc as int] {
         assert(!warpgroup::together(s.b, i, s.pre.live.xs[i]));
         assert(h == i);
-        if guards::controls(s.b.lines, s.pc as int) {
+        if guards::controls(s.b.lines, s.pc as int, scope) {
             let bit = e->Some_0.predicate->Some_0;
             assert(read(a, pred, bit));
             assert forall|l: int| 0 <= l < 32 implies spec_current_p(#[trigger] ts[l], pred) == Ok(
@@ -230,6 +280,134 @@ proof fn lemma_sample(
             }
             assert(physical::uniform(pre, pred, bit));
         }
+    }
+}
+
+proof fn lemma_series(
+    k: &Prepared,
+    x: Invocation,
+    c: int,
+    ws: Seq<Warp>,
+    s: Selection,
+    before: &Series,
+    after: &Series,
+)
+    requires
+        s.b == x.block(k, c),
+        s.b.lines == k.module.lines@,
+        s.issued_at(&k.launch, x.place, x.requests),
+        witness::projected(k, c, x, ws, s.pre.live),
+        ws[s.g as int].pc == s.pc,
+        s.pre.paths.len() == ws.len(),
+        before.tracks(s.b, s.pre),
+        before.captured(k, ws, s.g, s.n, after),
+    ensures
+        after.tracks(s.b, run::record(s.b, s.pre, s.g as int, s.y)),
+{
+    hide(dispatch::apply);
+    hide(kernel_lines);
+    hide(physical::next);
+    hide(physical::project);
+    hide(Warp::ready);
+    let g = s.g as int;
+    let e = choose|e: Option<Decision>| #[trigger]
+        sampled(before.scope(), k, &ws[g], e) && forall|h: int|
+            0 <= h < ws.len() ==> #[trigger] after.seen(h) == if g <= h < g + s.n && e is Some {
+                before.seen(h).push(e->Some_0)
+            } else {
+                before.seen(h)
+            };
+    let r = run::record(s.b, s.pre, g, s.y);
+    assert forall|h: int| 0 <= h < r.paths.len() implies physical::project(
+        before.scope(),
+        s.b.lines,
+        #[trigger] r.paths[h],
+    ) == Some(after.seen(h)) by {
+        let path = s.pre.paths[h];
+        assert(physical::project(before.scope(), s.b.lines, path) == Some(before.seen(h)));
+        if g <= h < g + s.n {
+            lemma_sample(before.scope(), k, x, c, ws, s, h, e, before.seen(h));
+            assert(r.paths[h] == path.push(s.pre.live.xs[h]));
+            assert(r.paths[h].drop_last() =~= path);
+            reveal(physical::project);
+        } else {
+            assert(r.paths[h] == path);
+        }
+    }
+}
+
+pub(super) struct Decisions {
+    block: Series,
+    group: Series,
+}
+
+impl Decisions {
+    pub(super) closed spec fn valid(&self, n: int) -> bool {
+        &&& self.block.valid(n) && self.block.scope() is Block
+        &&& self.group.valid(n) && self.group.scope() is Warpgroup
+    }
+
+    pub(super) closed spec fn tracks(&self, b: Cta, r: run::Trace) -> bool {
+        &&& self.block.scope() is Block && self.group.scope() is Warpgroup
+        &&& self.block.tracks(b, r) && self.group.tracks(b, r)
+    }
+
+    pub(super) closed spec fn captured(
+        &self,
+        k: &Prepared,
+        ws: Seq<Warp>,
+        g: usize,
+        n: usize,
+        after: &Self,
+    ) -> bool {
+        self.block.captured(k, ws, g, n, &after.block) && self.group.captured(
+            k,
+            ws,
+            g,
+            n,
+            &after.group,
+        )
+    }
+
+    pub(super) fn new(n: usize) -> (out: Self)
+        requires
+            n <= 32,
+        ensures
+            out.valid(n as int),
+            forall|b: Cta|
+                b.warps == n ==> #[trigger] out.tracks(b, run::empty(realization::initial(b))),
+    {
+        Self { block: Series::new(n, Scope::Block), group: Series::new(n, Scope::Warpgroup) }
+    }
+
+    pub(super) fn observe(&mut self, k: &Prepared, ws: &[Warp], g: usize, n: usize) -> (res: Result<
+        (),
+        Stop,
+    >)
+        requires
+            old(self).valid(ws.len() as int),
+            0 < n && g + n <= ws.len(),
+            ws@[g as int].lanes.len() == 32,
+            ws@[g as int].pc < k.module.lines.len(),
+            k.jumps.bound(k.module.lines@),
+        ensures
+            res is Ok ==> old(self).captured(k, ws@, g, n, final(self)) && final(self).valid(
+                ws.len() as int,
+            ),
+    {
+        let (block, group) = sample(k, &ws[g])?;
+        self.block.observe(k, ws, g, n, block)?;
+        self.group.observe(k, ws, g, n, group)
+    }
+
+    pub(super) fn consistent(&self, Ghost(count): Ghost<int>) -> (yes: bool)
+        requires
+            self.valid(count),
+        ensures
+            yes ==> forall|b: Cta, r: run::Trace| #[trigger]
+                self.tracks(b, r) ==> physical::aligned_guards(b, r),
+    {
+        self.block.consistent(Ghost(count)) && self.group.consistent(Ghost(count))
     }
 }
 
@@ -254,35 +432,8 @@ pub(super) proof fn lemma_selection(
     ensures
         after.tracks(s.b, run::record(s.b, s.pre, s.g as int, s.y)),
 {
-    hide(dispatch::apply);
-    hide(kernel_lines);
-    hide(physical::next);
-    hide(physical::project);
-    hide(Warp::ready);
-    let g = s.g as int;
-    let e = choose|e: Option<Decision>| #[trigger]
-        sampled(k, &ws[g], e) && forall|h: int|
-            0 <= h < ws.len() ==> #[trigger] after.seen(h) == if g <= h < g + s.n && e is Some {
-                before.seen(h).push(e->Some_0)
-            } else {
-                before.seen(h)
-            };
-    let r = run::record(s.b, s.pre, g, s.y);
-    assert forall|h: int| 0 <= h < r.paths.len() implies physical::project(
-        s.b.lines,
-        #[trigger] r.paths[h],
-    ) == Some(after.seen(h)) by {
-        let path = s.pre.paths[h];
-        assert(physical::project(s.b.lines, path) == Some(before.seen(h)));
-        if g <= h < g + s.n {
-            lemma_sample(k, x, c, ws, s, h, e, before.seen(h));
-            assert(r.paths[h] == path.push(s.pre.live.xs[h]));
-            assert(r.paths[h].drop_last() =~= path);
-            reveal(physical::project);
-        } else {
-            assert(r.paths[h] == path);
-        }
-    }
+    lemma_series(k, x, c, ws, s, &before.block, &after.block);
+    lemma_series(k, x, c, ws, s, &before.group, &after.group);
 }
 
 } // verus!

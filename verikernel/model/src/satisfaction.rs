@@ -136,8 +136,10 @@ pub open spec fn packet_instruction(inst: KernelInst) -> bool {
     grouped::barrier::warpgroup::collective(inst) || inst is FenceProxyAsyncSharedCta
 }
 
-pub open spec fn needs_packet(lines: Seq<FlatPtxLine>) -> bool {
-    exists|i: int|
+/// Straight-line CTA barriers already compare every arrival. A guarded
+/// one additionally needs the actual predicates of its enclosing regions.
+pub open spec fn needs_monitor(lines: Seq<FlatPtxLine>) -> bool {
+    guards::guarded_barrier(lines) || exists|i: int|
         0 <= i < lines.len() && match #[trigger] lines[i] {
             FlatPtxLine::Inst { inst } => packet_instruction(inst),
             _ => false,
