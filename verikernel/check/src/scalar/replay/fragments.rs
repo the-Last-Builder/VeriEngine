@@ -14,6 +14,7 @@ pub mod exchange;
 pub mod transfer;
 pub mod values;
 pub mod conversion;
+pub mod accumulator;
 
 verus! {
 
