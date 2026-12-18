@@ -968,7 +968,7 @@ mod tests {
                     assert_eq!(r.values.len(), 1);
                     assert!(affine::equivalent(
                         r.values[0].ideal,
-                        float::input(source).ideal
+                        float::input(source, None).ideal
                     ));
                 }
             }

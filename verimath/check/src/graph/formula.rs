@@ -152,13 +152,16 @@ proof fn lemma_floor_pair(a: int, b: int, q: int, r: int)
         int_floor_div(a, b) == q,
         a - b * int_floor_div(a, b) == r,
 {
-    assert(q as real <= (a as real / b as real) < q as real + 1real) by (nonlinear_arith)
+    let estimate = q as real;
+    assert(estimate <= (a as real / b as real) < estimate + 1real) by (nonlinear_arith)
         requires
+            estimate == q as real,
             a == b * q + r,
             0 <= r < b || b < r <= 0,
     ;
     let z = a as real / b as real;
-    assert(floor(z) as real <= z < floor(z) as real + 1real);
+    let actual = floor(z) as real;
+    assert(actual <= z < actual + 1real);
     assert(int_floor_div(a, b) == q);
 }
 

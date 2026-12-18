@@ -359,6 +359,7 @@ proof fn lemma_execution(
         f32_binding(s, inp, l.params@, base, mem),
         forall|b: int|
             0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
+        !has_joint_site(kernel_lines(p)),
         joined(s, p, l, runs, w, f),
         covered(s, w),
         outputs::verified(s, w, f),

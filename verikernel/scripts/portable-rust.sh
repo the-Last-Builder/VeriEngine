@@ -493,12 +493,121 @@ fn accumulation_decisions() {
     }
 }
 
+// The reference is row-major mathematics, not an unrolled copy of the
+// physical XOR/FMA tree. Every coordinate receives the whole warp's sum.
+#[function(outputs(partner, total))]
+fn warp_row(x: Value<Real, 1>) -> (Value<Real, 1>, Value<Real, 1>) {
+    let i = x.indices();
+    let lane = i.floor_mod(i.integer_like(32));
+    let start = i - lane;
+    let partner = x.at(start + (i.integer_like(31) - lane));
+    let sum = x.at(start).fold(1..32, |j, acc| acc + x.at(start + j));
+    (partner, sum)
+}
+
+fn butterflies(target: TargetArch, blocks: u32, width: u32, offset: u32, trips: u32, tol: Contract) -> Submission {
+    let v = Tensor::f32([u64::from(blocks) * u64::from(width)]);
+    let r = CoreValueRange { lo: CoreDy { m: -1, e: 0 }, hi: CoreDy { m: 1, e: 0 } };
+    let spec = warp_row::freeze(warp_row::Tensors { x: v.range(r), partner: v, total: v }, tol).unwrap();
+    let launch = Launch { entry: "warp_row", target, grid: [u64::from(blocks), 1, 1], block: [width, 1, 1] };
+    build(&spec, launch, |k, op| {
+        let (x, left, right, off) = (k.rd()?, k.rd()?, k.rd()?, k.rd()?);
+        let x = k.ld_param_u64(x, op.ports().x)?;
+        let left = k.ld_param_u64(left, op.ports().partner)?;
+        let right = k.ld_param_u64(right, op.ports().total)?;
+        let (ct, th, iv, end) = (k.r()?, k.r()?, k.r()?, k.r()?);
+        let cta = k.read_special(ct, SpecialReg::CtaIdX)?;
+        let tid = k.read_special(th, SpecialReg::TidX)?;
+        let id = k.mad_lo_u32(th, cta, width, tid)?;
+        let off = k.mul_wide_u32(off, id, 4)?;
+        let src = k.add_u64(x.reg(), x, off)?;
+        let left = k.add_u64(left.reg(), left, off)?;
+        let right = k.add_u64(right.reg(), right, off)?;
+        let (total, other, one) = (k.f32()?, k.f32()?, k.f32()?);
+        let mut sum = k.ld_global_f32(total, src)?;
+        let one = k.mov_f32(one, 0x3f80_0000)?;
+        let initial = k.shfl_bfly_f32(other, sum, 0)?;
+        let iv = k.mov_u32(iv, 0)?;
+        let end = k.mov_u32(end, trips)?;
+        let (_, ([], [peer])) = k.while_lt_u32(iv, end, 1, ([], [initial]), |k, _, ([], [old])| {
+            let exchanged = k.shfl_bfly_f32(old.reg(), old, offset)?;
+            Ok(([], [exchanged]))
+        })?;
+        // A real definition at the loop exit, not the loop marker or a
+        // stale carry. The reference is independent of the exchange tree.
+        let peer = k.shfl_bfly_f32(other, peer, offset)?;
+        k.hint(peer).represents(op.math().partner, [0]);
+        k.st_global_f32(left, peer)?;
+        for delta in [1, 2, 4, 8, 16] {
+            let peer = k.shfl_bfly_f32(other, sum, delta)?;
+            sum = k.fma_rn_f32(total, peer, one, sum)?;
+        }
+        k.st_global_f32(right, sum)
+    }).unwrap()
+}
+
+fn warp_decisions() {
+    use verikernel_check::Pending;
+    for target in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
+        let run = |blocks, width, offset, trips| butterflies(target, blocks, width, offset, trips, budget(-10));
+        for (blocks, width, trips) in [(1, 32, 0), (1, 64, 2), (2, 32, 4)] {
+            let good = run(blocks, width, 31, trips);
+            let (a, _) = accepted(&good, false);
+            let (b, work) = accepted(&good, true);
+            assert_eq!(work.reused, 1);
+            assert_eq!(a.emit(), b.emit());
+            assert!(a.emit().windows(b"shfl.sync.bfly.b32".len()).any(|w| w == b"shfl.sync.bfly.b32"));
+        }
+        let good = run(1, 32, 31, 2);
+        let (s, p, l) = good.frames();
+        for wrong in [run(1, 32, 30, 2), run(1, 32, 31, 1)] {
+            let (other, q, launch) = wrong.frames();
+            assert_eq!((s, l), (other, launch));
+            let hints = wrong.hints();
+            for hints in [None, Some(&hints)] {
+                assert!(matches!(verify(s, q, l, hints).verdict, Verdict::Inconclusive(Pending::Output(_))));
+            }
+        }
+        let tight = butterflies(target, 1, 32, 31, 2, budget(-25));
+        assert_eq!((p, l), (tight.frames().1, tight.frames().2));
+        assert!(matches!(verify(tight.frames().0, p, l, None).verdict, Verdict::Inconclusive(Pending::Output(_))));
+        // Two partial CTAs do not make one physical warp. Nor can a tail
+        // borrow 31 members from the next CTA when the total is divisible by 32.
+        for (blocks, width) in [(2, 16), (1, 33), (2, 48)] {
+            let short = run(blocks, width, 31, 2);
+            let (s, p, l) = short.frames();
+            assert!(matches!(verify(s, p, l, None).verdict,
+                Verdict::Inconclusive(Pending::PartialWarp { width: n }) if n == width));
+        }
+        // Separate preflight exhaustion from participation. Keep the same
+        // 1,056 lanes and shorten the body to reach the second gate.
+        use verikernel_check::scalar::{Limit, PrepareError};
+        let large = run(32, 33, 31, 2);
+        let (s, p, l) = large.frames();
+        assert!(matches!(verify(s, p, l, None).verdict,
+            Verdict::Inconclusive(Pending::Preparation(PrepareError::WorkLimit(Limit::Projection)))));
+        let v = Tensor::f32([1056]);
+        let r = CoreValueRange { lo: CoreDy { m: -1, e: 0 }, hi: CoreDy { m: 1, e: 0 } };
+        let op = warp_row::freeze(warp_row::Tensors { x: v.range(r), partner: v, total: v }, budget(-10)).unwrap();
+        let short = build(&op, Launch { entry: "warp_row", target, grid: [32, 1, 1], block: [33, 1, 1] }, |k, _| {
+            let f = k.f32()?;
+            let src = k.mov_f32(f, 0)?;
+            k.shfl_bfly_f32(f, src, 31)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(s, short.frames().0);
+        assert!(matches!(verify(s, short.frames().1, short.frames().2, None).verdict,
+            Verdict::Inconclusive(Pending::PartialWarp { width: 33 })));
+    }
+}
+
 fn main() {
     decisions();
     grid_decisions();
     control_decisions();
     recurrences();
     accumulation_decisions();
+    warp_decisions();
     compare_work(std::env::args().nth(1).as_deref() == Some("--measure"));
     let at = |m| {
         let x = CoreDy { m, e: 0 };

@@ -66,6 +66,14 @@ For a one-dimensional launch use `Launch { entry, target, grid: [2, 1, 1], block
 
 Use `k.while_lt_u32(iv, limit, step, (words, floats), body)` with a positive step. Pass `([], [])` for no carries. The body receives fresh definitions for the induction variable and the carried values and must return current definitions of the same registers, in order. Read the returned exit definitions, not stale pre-loop handles. In the [consumer](../scripts/portable-rust.sh), a 16-thread tile processes 17 words by guarding both memory operations. A bound of 16 on that guard misses the last word. A bound of 18 instead attempts an unsupported address. For an observation after a loop, name a defining instruction outside the body, not a loop boundary.
 
+### Full-warp exchange
+
+Use `let peer = k.shfl_bfly_f32(dst, word, delta)?;` for a full 32-lane butterfly with `delta < 32`. The result in lane `i` is the **pre-instruction** word of lane `i ^ delta`. In-place writes are legal. Describe the reference independently: `let i = x.indices(); let lane = i.floor_mod(i.integer_like(32));` gives `x.at(i - lane + (i.integer_like(31) - lane))` for the mirror permutation. A hint such as `k.hint(peer).represents(op.math().partner, [0]);` names an actual result, not a schedule or a synchronization promise.
+
+The [external consumer](../scripts/portable-rust.sh) checks that permutation through a loop and a full row sum through a five-stage FMA butterfly. The specification folds the row in coordinate order. For each target it compares emitted bytes with and without the shortcut, requires actual reuse, and changes the XOR distance, trip parity, numerical allowance and CTA width independently. `2 × 16` and `32 × 33` do not become legal by pooling lanes across CTAs.
+
+The [fragment example](../dsl/tests/fragments.rs) also constructs aligned shared regions, packed BF16 conversions, matrix stores, a CTA barrier, matrix loads and MMA. These typed operands and their serialized order are **authoring only**; they do not establish collective execution, synchronization, hardware conformance or `Pass`.
+
 ## Formatting and generated API
 
 The five verified roots use `verusfmt`; do not run workspace-wide `cargo fmt` over them. The ordinary Rust crates (`verimath`, `verimath-macros`, `verikernel`, `cli`, `tools/ptx-dsl`, `tools/ptx-sim`) use package-scoped `cargo fmt`.
