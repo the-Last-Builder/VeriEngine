@@ -3,6 +3,7 @@
 //! base and byte count. A successful lookup does not establish initialization,
 //! visibility, or that a different placement would give the same result.
 use super::*;
+use verikernel_model::launch::placement::descriptor as placed;
 use verikernel_model::warp::descriptor::{self as model, Descriptor};
 use verikernel_model::warp::matrix::SharedRange;
 
@@ -67,6 +68,59 @@ pub fn row(word: u64, base: u32, bytes: u32, rows: u32, line: u32, k: u32) -> (o
         model::lemma_row(word as int, range, rows as int, line as int, k as int, a as int);
     }
     Some(a)
+}
+
+/// A relative word retains the symbol displacement in its start field. An
+/// accepted offset denotes an entire row of the same declaration for every
+/// placement, not just for one chosen origin. Interpret a fetched word with
+/// this result only after proving it equals `placed_word` for that binding.
+pub fn relative_row(relative: u64, bytes: u32, rows: u32, line: u32, k: u32) -> (out: Option<u32>)
+    ensures
+        out is Some ==> out->Some_0 % 16 == 0 && out->Some_0 + 16 <= bytes,
+        out is Some ==> forall|l: &CoreLaunch, p: placement::Placement, id: u32|
+            (#[trigger] placement::binding(l, p, id)) is Some && placement::binding(
+                l,
+                p,
+                id,
+            )->Some_0.bytes == bytes ==> {
+                let r = placement::binding(l, p, id)->Some_0;
+                let word = placed::placed_word(r.base, relative as int);
+                &&& placed::resolve(l, p, word, rows as int, line as int, k as int) == Some(
+                    r.base + out->Some_0,
+                )
+                &&& r.base + out->Some_0 + 16 <= 4294967296
+            },
+{
+    let off = row(relative, 0, bytes, rows, line, k)?;
+    proof {
+        assert forall|l: &CoreLaunch, p: placement::Placement, id: u32|
+            (#[trigger] placement::binding(l, p, id)) is Some && placement::binding(
+                l,
+                p,
+                id,
+            )->Some_0.bytes == bytes implies {
+            let r = placement::binding(l, p, id)->Some_0;
+            let word = placed::placed_word(r.base, relative as int);
+            &&& placed::resolve(l, p, word, rows as int, line as int, k as int) == Some(
+                r.base + off,
+            )
+            &&& r.base + off + 16 <= 4294967296
+        } by {
+            let r = placement::binding(l, p, id)->Some_0;
+            placed::lemma_resolve(
+                l,
+                p,
+                id,
+                r,
+                relative as int,
+                rows as int,
+                line as int,
+                k as int,
+                off as int,
+            );
+        }
+    }
+    Some(off)
 }
 
 /// A symbolic global pointer cannot supply descriptor bits. For every state
@@ -166,6 +220,19 @@ mod tests {
             })
         );
         assert_eq!(row(0x3fff_3fff_3fff, 0, 262144, 256, 255, 15), None);
+    }
+
+    #[test]
+    fn relative_rows_never_spill_into_a_neighbor() {
+        // Base plus 16 bytes of padding, 64x16 BF16 in core order.
+        let word = 0x0010_0008_0001;
+        assert_eq!(relative_row(word, 2064, 64, 0, 0), Some(16));
+        assert_eq!(relative_row(word, 2064, 64, 63, 15), Some(2048));
+        assert_eq!(relative_row(word, 2063, 64, 63, 15), None);
+        assert_eq!(relative_row(word, 2064, 64, 64, 0), None);
+        // A later row cannot borrow low bits from a nearby declaration.
+        assert_eq!(relative_row(0x0010_0008_3fff, 2064, 64, 1, 0), None);
+        assert_eq!(relative_row(0x0010_0008_4000, 2064, 64, 0, 0), None);
     }
 
     #[test]
