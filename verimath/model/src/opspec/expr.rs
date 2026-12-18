@@ -17,6 +17,8 @@ use crate::analysis::{
     Cut,
 };
 
+pub mod weighted;
+
 verus! {
 
 pub open spec fn scalar_sort(dtype: Storage) -> Sort {
