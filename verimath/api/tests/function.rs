@@ -679,3 +679,34 @@ fn expansion_cannot_export_an_open_body_or_update_via_a_gather() {
     .unwrap();
     assert_eq!(op.data().effects.access, [Access::In, Access::Out]);
 }
+
+#[function(outputs(y))]
+fn closed_chain(x: Value<Real, 1>) -> Value<Real, 1> {
+    x.fold(0..1, |_, acc| {
+        let mut y = x;
+        for _ in 0..256 {
+            y = y.sum();
+        }
+        (y + acc).sum()
+    })
+}
+
+#[test]
+fn sums_inside_a_fold_lift_the_capture_but_share_the_closed_producer() {
+    let v = Tensor::f32([1]);
+    let op =
+        closed_chain::freeze(closed_chain::Tensors { x: v, y: v }, Contract::exact_bits()).unwrap();
+    let math = &op.data().math;
+    let nodes = &math.nodes;
+    let Expr::Fold { step, init, .. } = nodes[math.outputs[0].body.node as usize] else {
+        panic!("expected outer fold")
+    };
+    let (_, body) = reduction(nodes, step);
+    let (mut y, acc) = binary(nodes, applied(nodes, body, 1, 0), BinaryOp::Add);
+    assert_eq!(nodes[acc.node as usize], Expr::Local { depth: 2 });
+    for _ in 0..256 {
+        let (_, body) = reduction(nodes, y);
+        y = applied(nodes, body, 1, 0);
+    }
+    assert_eq!(y, init);
+}

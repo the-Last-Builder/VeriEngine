@@ -269,15 +269,8 @@ impl<'m> Module<'m> {
         let Expr::Read { buf, .. } = s.math.nodes[id.node as usize] else {
             return Err(Error::InvalidUpdate);
         };
-        // A reindexed read is not the original input position.
-        if !self
-            .positions
-            .borrow()
-            .iter()
-            .any(|p| !p.output && p.id == id)
-        {
-            return Err(Error::InvalidUpdate);
-        }
+        // Only input creation produces a direct read. A computed selection,
+        // even one with the identity index, is an At rather than a port.
         let access = &mut s.effects.access[buf as usize];
         if *access != Access::In {
             return Err(Error::InvalidUpdate);

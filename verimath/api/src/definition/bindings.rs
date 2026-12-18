@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct Bindings {
     frames: Vec<Frame>,
+    /// Minimum length of a local environment needed by each node, computed
+    /// on demand in topological order and reused across every lift.
+    required: Vec<u32>,
     rewritten: BTreeMap<(u32, Lift), ValueId>,
 }
 
@@ -28,6 +31,59 @@ struct Lift {
     /// Locals introduced *inside* the producer are not free to shift.
     cutoff: u32,
     shift: u32,
+}
+
+// The second argument counts binders introduced on this edge, not at the
+// parent as a whole. Bounds and initial values stay in the enclosing scope.
+fn edges(expr: &mut Expr, mut edge: impl FnMut(&mut ValueId, u32) -> Result<()>) -> Result<()> {
+    match expr {
+        Expr::At { value, index, .. } => {
+            edge(value, 0)?;
+            edge(index, 0)?;
+        }
+        Expr::Read { index, .. } => edge(index, 0)?,
+        Expr::Unary { arg, .. } | Expr::Cast { arg, .. } | Expr::Quantize { arg, .. } => {
+            edge(arg, 0)?;
+        }
+        Expr::Decode { bits, .. } => edge(bits, 0)?,
+        Expr::Binary { lhs, rhs, .. } => {
+            edge(lhs, 0)?;
+            edge(rhs, 0)?;
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            edge(cond, 0)?;
+            edge(then_expr, 0)?;
+            edge(else_expr, 0)?;
+        }
+        Expr::Let { value, body } => {
+            edge(value, 0)?;
+            edge(body, 1)?;
+        }
+        Expr::Reduce { lo, hi, body, .. } => {
+            edge(lo, 0)?;
+            edge(hi, 0)?;
+            edge(body, 1)?;
+        }
+        Expr::Fold { init, lo, hi, step } => {
+            edge(init, 0)?;
+            edge(lo, 0)?;
+            edge(hi, 0)?;
+            edge(step, 2)?;
+        }
+        Expr::Local { .. }
+        | Expr::Coord { .. }
+        | Expr::BoolLit { .. }
+        | Expr::IntLit { .. }
+        | Expr::RealLit { .. }
+        | Expr::Dim { .. }
+        | Expr::Scalar { .. }
+        | Expr::Length { .. } => {}
+    }
+    Ok(())
 }
 
 impl Module<'_> {
@@ -68,8 +124,27 @@ impl Module<'_> {
         if shift == 0 {
             return Ok(id);
         }
+        let Bindings {
+            required,
+            rewritten: cache,
+            ..
+        } = &mut *self.bindings.borrow_mut();
+        while required.len() <= id.node as usize {
+            let mut expr = self.data.borrow().math.nodes[required.len()];
+            let mut need = match expr {
+                Expr::Local { depth } => depth.checked_add(1).ok_or(Error::Capacity)?,
+                _ => 0,
+            };
+            edges(&mut expr, |arg, bound| {
+                need = need.max(required[arg.node as usize].saturating_sub(bound));
+                Ok(())
+            })?;
+            required.push(need);
+        }
+        if required[id.node as usize] == 0 {
+            return Ok(id);
+        }
         let root = (id.node, Lift { cutoff: 0, shift });
-        let cache = &mut self.bindings.borrow_mut().rewritten;
         if let Some(&result) = cache.get(&root) {
             return Ok(result);
         }
@@ -81,79 +156,25 @@ impl Module<'_> {
                 pending.pop();
                 continue;
             }
-            let before = self.data.borrow().math.nodes[node as usize];
-            let mut expr = before;
+            let mut expr = self.data.borrow().math.nodes[node as usize];
             let count = pending.len();
-            let mut visit = |id: &mut ValueId, change: Lift| {
-                let key = (id.node, change);
-                if let Some(&mapped) = cache.get(&key) {
-                    *id = mapped;
-                } else {
-                    pending.push(key);
-                }
-            };
-            let mut edge = |arg: &mut ValueId, bound: u32| -> Result<()> {
+            if let Expr::Local { depth } = &mut expr {
+                *depth = depth.checked_add(sub.shift).ok_or(Error::Capacity)?;
+            }
+            edges(&mut expr, |arg, bound| {
                 let cutoff = sub.cutoff.checked_add(bound).ok_or(Error::Capacity)?;
-                visit(arg, Lift { cutoff, ..sub });
-                Ok(())
-            };
-            match &mut expr {
-                Expr::At { value, index, .. } => {
-                    edge(value, 0)?;
-                    edge(index, 0)?;
-                }
-                Expr::Local { depth } => {
-                    if *depth >= sub.cutoff {
-                        *depth = depth.checked_add(sub.shift).ok_or(Error::Capacity)?;
+                if required[arg.node as usize] > cutoff {
+                    let key = (arg.node, Lift { cutoff, ..sub });
+                    if let Some(&mapped) = cache.get(&key) {
+                        *arg = mapped;
+                    } else {
+                        pending.push(key);
                     }
                 }
-                Expr::Read { index, .. } => edge(index, 0)?,
-                Expr::Unary { arg, .. } | Expr::Cast { arg, .. } | Expr::Quantize { arg, .. } => {
-                    edge(arg, 0)?;
-                }
-                Expr::Decode { bits, .. } => edge(bits, 0)?,
-                Expr::Binary { lhs, rhs, .. } => {
-                    edge(lhs, 0)?;
-                    edge(rhs, 0)?;
-                }
-                Expr::If {
-                    cond,
-                    then_expr,
-                    else_expr,
-                } => {
-                    edge(cond, 0)?;
-                    edge(then_expr, 0)?;
-                    edge(else_expr, 0)?;
-                }
-                Expr::Let { value, body } => {
-                    edge(value, 0)?;
-                    edge(body, 1)?;
-                }
-                Expr::Reduce { lo, hi, body, .. } => {
-                    edge(lo, 0)?;
-                    edge(hi, 0)?;
-                    edge(body, 1)?;
-                }
-                Expr::Fold { init, lo, hi, step } => {
-                    edge(init, 0)?;
-                    edge(lo, 0)?;
-                    edge(hi, 0)?;
-                    edge(step, 2)?;
-                }
-                Expr::Coord { .. }
-                | Expr::BoolLit { .. }
-                | Expr::IntLit { .. }
-                | Expr::RealLit { .. }
-                | Expr::Dim { .. }
-                | Expr::Scalar { .. }
-                | Expr::Length { .. } => {}
-            }
+                Ok(())
+            })?;
             if count == pending.len() {
-                let mapped = if expr == before {
-                    ValueId { node, output: 0 }
-                } else {
-                    self.push(expr)?
-                };
+                let mapped = self.push(expr)?;
                 cache.insert((node, sub), mapped);
                 pending.pop();
             }
