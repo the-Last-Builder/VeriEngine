@@ -9,6 +9,7 @@ use super::*;
 use vstd::set_lib::*;
 
 mod controls;
+pub mod values;
 
 verus! {
 
