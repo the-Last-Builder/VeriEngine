@@ -35,6 +35,7 @@ pub mod partition;
 pub mod partition_nd;
 pub mod profile;
 pub mod reduction;
+pub mod scalar;
 pub mod spans;
 pub mod swizzle;
 pub mod sym_int;

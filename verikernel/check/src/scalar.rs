@@ -1,0 +1,711 @@
+//! Static single-thread F32 launch and program checks, not a runtime or math verdict.
+use crate::access::same_bytes;
+use crate::operands::{validate_program_regs_and_arch, OperandError};
+use crate::profile::hw_profile;
+use verikernel_format::emit::{byte_in_range, lower_ptx, EmitError};
+use verikernel_model::hardware::*;
+use verikernel_model::ir::*;
+use verikernel_model::launch::{CoreLaunch, CoreParamKind, DimExpr};
+use verikernel_model::machine::*;
+use verikernel_model::operational::*;
+use verikernel_model::satisfaction::*;
+use verimath_model::opspec::{OpSpec, Storage};
+use vstd::prelude::*;
+
+verus! {
+
+/// Locations are zero-based declaration indices or source site IDs. Unsupported
+/// features are outside this checker, not counterexamples to the specification.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum LowerError {
+    UnsupportedDimensions,
+    UnsupportedScalars,
+    UnsupportedBlock { axis: usize },
+    UnsupportedGrid { axis: usize },
+    UnsupportedSharedMemory,
+    UnsupportedTensorMaps,
+    SharedMemoryLimit,
+    InvalidEntryName,
+    ParameterCount,
+    ParameterAreaLimit,
+    ParameterId { index: usize },
+    PointerBinding { index: usize },
+    InvalidParameterName { index: usize },
+    EntryNameAlias { index: usize },
+    ParameterNameAlias { first: usize, second: usize },
+    UnsupportedStorage { index: usize },
+    UnsupportedRank { index: usize },
+    InvalidMaxNReg,
+    RegisterBudget { words: u64, limit: u32 },
+    UnsupportedControlFlow { site_id: u32 },
+    UnsupportedOpcode { site_id: u32 },
+    InvalidParameterLoad { site_id: u32, param_id: u32 },
+    Operand(OperandError),
+    Emit(EmitError),
+}
+
+// Stricter than the emitter: no '$', discard operand, or generated label prefix.
+fn valid_name(name: &[u8]) -> (ok: bool)
+    ensures
+        ok == kernel_symbol(name@),
+{
+    if name.is_empty() || (name.len() == 1 && name[0] == b'_') || (name.len() >= 2 && name[0]
+        == b'L' && name[1] == b'_') {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len()
+        invariant
+            i <= name.len(),
+            forall|j: int|
+                0 <= j < i ==> {
+                    let c = #[trigger] name@[j];
+                    b'A' <= c <= b'Z' || b'a' <= c <= b'z' || c == b'_' || (j > 0 && b'0' <= c
+                        <= b'9')
+                },
+        decreases name.len() - i,
+    {
+        let c = name[i];
+        if !(byte_in_range(c, b'A', b'Z') || byte_in_range(c, b'a', b'z') || c == b'_' || (i > 0
+            && byte_in_range(c, b'0', b'9'))) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(), LowerError>)
+    ensures
+        res is Ok ==> f32_launch_valid(s, l),
+        res is Ok ==> spec_launch_hw_bounds_ok(*l, spec_hw_profile(l.target_arch)),
+        res is Ok ==> virtual_register_words(p) <= spec_hw_profile(
+            l.target_arch,
+        ).caps.max_regs_per_thread,
+        res is Ok ==> virtual_register_words(p) <= spec_hw_profile(
+            l.target_arch,
+        ).caps.max_regs_per_cta,
+        res is Ok ==> l.maxnreg is Some ==> virtual_register_words(p) <= l.maxnreg->Some_0,
+{
+    if !s.domain.dims.is_empty() {
+        return Err(LowerError::UnsupportedDimensions);
+    }
+    if !s.domain.scalars.is_empty() {
+        return Err(LowerError::UnsupportedScalars);
+    }
+    let mut axis = 0;
+    while axis < 3
+        invariant
+            axis <= 3,
+            forall|j: int|
+                0 <= j < axis ==> l.block[j] == 1 && l.grid[j] == (DimExpr::Const { val: 1 }),
+        decreases 3 - axis,
+    {
+        if l.block[axis] != 1 {
+            return Err(LowerError::UnsupportedBlock { axis });
+        }
+        if !matches!(l.grid[axis], DimExpr::Const { val: 1 }) {
+            return Err(LowerError::UnsupportedGrid { axis });
+        }
+        axis += 1;
+    }
+    if l.static_smem_bytes != 0 || l.dynamic_smem_bytes != 0 || !l.shared_regions.is_empty() {
+        return Err(LowerError::UnsupportedSharedMemory);
+    }
+    if !l.tensor_maps.is_empty() {
+        return Err(LowerError::UnsupportedTensorMaps);
+    }
+    let caps = hw_profile(l.target_arch).caps;
+    if l.max_smem_limit > caps.max_smem_bytes {
+        return Err(LowerError::SharedMemoryLimit);
+    }
+    // Count in u64 even for malformed bank declarations. Check before the
+    // operand walk so a declaration error cannot masquerade as site zero.
+
+    let words = p.reg_p_count as u64 + p.reg_h_count as u64 + p.reg_r_count as u64 + 2
+        * p.reg_rd_count as u64 + p.reg_f_count as u64;
+    if words > caps.max_regs_per_thread as u64 {
+        return Err(LowerError::RegisterBudget { words, limit: caps.max_regs_per_thread });
+    }
+    if words > caps.max_regs_per_cta as u64 {
+        return Err(LowerError::RegisterBudget { words, limit: caps.max_regs_per_cta });
+    }
+    if let Some(limit) = l.maxnreg {
+        if limit < 24 || limit > caps.max_regs_per_thread || limit % 8 != 0 {
+            return Err(LowerError::InvalidMaxNReg);
+        }
+        if words > limit as u64 {
+            return Err(LowerError::RegisterBudget { words, limit });
+        }
+    }
+    if !valid_name(&l.entry_name) {
+        return Err(LowerError::InvalidEntryName);
+    }
+    if l.params.len() != s.domain.buffers.len() {
+        return Err(LowerError::ParameterCount);
+    }
+    if l.params.len() > 32764 / 8 {
+        return Err(LowerError::ParameterAreaLimit);
+    }
+    let mut i = 0;
+    while i < l.params.len()
+        invariant
+            i <= l.params.len() == s.domain.buffers.len(),
+            8 * l.params.len() <= 32764,
+            forall|j: int|
+                0 <= j < i ==> {
+                    let param = #[trigger] l.params@[j];
+                    &&& param.param_id == j && param.kind == (CoreParamKind::Ptr {
+                        buf_id: j as u32,
+                    })
+                    &&& kernel_symbol(param.name@) && param.name@ != l.entry_name@
+                    &&& s.domain.buffers@[j].dtype == Storage::F32
+                    &&& s.domain.buffers@[j].shape@.len() == 1
+                },
+            forall|j: int, k: int|
+                0 <= j < k < i ==> (#[trigger] l.params@[j]).name@ != (
+                #[trigger] l.params@[k]).name@,
+        decreases l.params.len() - i,
+    {
+        let param = &l.params[i];
+        if param.param_id != i as u32 {
+            return Err(LowerError::ParameterId { index: i });
+        }
+        if !matches!(param.kind, CoreParamKind::Ptr { buf_id } if buf_id == i as u32) {
+            return Err(LowerError::PointerBinding { index: i });
+        }
+        let buffer = &s.domain.buffers[i];
+        if !matches!(buffer.dtype, Storage::F32) {
+            return Err(LowerError::UnsupportedStorage { index: i });
+        }
+        if buffer.shape.len() != 1 {
+            return Err(LowerError::UnsupportedRank { index: i });
+        }
+        if !valid_name(&param.name) {
+            return Err(LowerError::InvalidParameterName { index: i });
+        }
+        if same_bytes(&param.name, &l.entry_name) {
+            return Err(LowerError::EntryNameAlias { index: i });
+        }
+        let mut j = 0;
+        while j < i
+            invariant
+                j <= i < l.params.len(),
+                forall|k: int| 0 <= k < j ==> (#[trigger] l.params@[k]).name@ != param.name@,
+            decreases i - j,
+        {
+            if same_bytes(&l.params[j].name, &param.name) {
+                return Err(LowerError::ParameterNameAlias { first: j, second: i });
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn supported(inst: &KernelInst) -> (ok: bool)
+    ensures
+        ok == spec_supported_inst(*inst),
+{
+    matches!(inst, KernelInst::LoadParamU32 { .. }
+        | KernelInst::LoadParamU64 { .. }
+        | KernelInst::ReadSpecial { .. }
+        | KernelInst::MovU32 { .. }
+        | KernelInst::MovF32 { .. }
+        | KernelInst::AddU32 { .. }
+        | KernelInst::SubU32 { .. }
+        | KernelInst::MulLoU32 { .. }
+        | KernelInst::MadLoU32 { .. }
+        | KernelInst::MinU32 { .. }
+        | KernelInst::ShlB32 { .. }
+        | KernelInst::ShrU32 { .. }
+        | KernelInst::AndB32 { .. }
+        | KernelInst::XorB32 { .. }
+        | KernelInst::SelpU32 { .. }
+        | KernelInst::SelpF32 { .. }
+        | KernelInst::CvtU64U32 { .. }
+        | KernelInst::AddU64 { .. }
+        | KernelInst::AddU64Imm { .. }
+        | KernelInst::MulWideU32 { .. }
+        | KernelInst::SetpU32 { .. }
+        | KernelInst::LdGlobalF32 { .. }
+        | KernelInst::StGlobalF32 { .. }
+        | KernelInst::AddRnF32 { .. }
+        | KernelInst::SubRnF32 { .. }
+        | KernelInst::MulRnF32 { .. }
+        | KernelInst::FmaRnF32 { .. }
+        | KernelInst::MaxF32 { .. })
+}
+
+spec fn allowed(inst: KernelInst, l: &CoreLaunch) -> bool {
+    spec_supported_inst(inst) && match inst {
+        KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
+        KernelInst::LoadParamU32 { .. } => false,
+        _ => true,
+    }
+}
+
+spec fn straight(stmt: KernelStmt, l: &CoreLaunch) -> bool {
+    match stmt {
+        KernelStmt::Inst { inst, .. } => allowed(inst, l),
+        _ => false,
+    }
+}
+
+fn check_body(p: &KernelProgram, l: &CoreLaunch) -> (res: Result<(), LowerError>)
+    ensures
+        res is Ok ==> forall|i: int| 0 <= i < p.body@.len() ==> straight(#[trigger] p.body@[i], l),
+{
+    let mut i = 0;
+    while i < p.body.len()
+        invariant
+            i <= p.body.len(),
+            forall|j: int| 0 <= j < i ==> straight(#[trigger] p.body@[j], l),
+        decreases p.body.len() - i,
+    {
+        match &p.body[i] {
+            KernelStmt::Inst { site_id, inst } => {
+                if !supported(inst) {
+                    return Err(LowerError::UnsupportedOpcode { site_id: *site_id });
+                }
+                match inst {
+                    KernelInst::LoadParamU32 { param_id, .. } => return Err(
+                        LowerError::InvalidParameterLoad { site_id: *site_id, param_id: *param_id },
+                    ),
+                    KernelInst::LoadParamU64 { param_id, .. } if *param_id as usize
+                        >= l.params.len() => return Err(
+                        LowerError::InvalidParameterLoad { site_id: *site_id, param_id: *param_id },
+                    ),
+                    _ => {},
+                }
+            },
+            KernelStmt::If { site_id, .. } | KernelStmt::WhileLtU32 { site_id, .. } => return Err(
+                LowerError::UnsupportedControlFlow { site_id: *site_id },
+            ),
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+proof fn lemma_straight(body: Seq<KernelStmt>, p: &KernelProgram, l: &CoreLaunch)
+    requires
+        forall|i: int| 0 <= i < body.len() ==> straight(#[trigger] body[i], l),
+    ensures
+        loop_registers_valid(body, p),
+        forall|i: int|
+            0 <= i < spec_lower_body(body, 1).len() ==> match #[trigger] spec_lower_body(
+                body,
+                1,
+            )[i] {
+                FlatPtxLine::Inst { inst } => allowed(inst, l),
+                _ => false,
+            },
+    decreases body,
+{
+    if body.len() > 0 {
+        let rest = body.skip(1);
+        assert forall|i: int| 0 <= i < rest.len() implies straight(#[trigger] rest[i], l) by {
+            assert(rest[i] == body[i + 1]);
+        }
+        lemma_straight(rest, p, l);
+        assert(straight(body[0], l));
+        let head = body[0]->Inst_inst;
+        assert(!(head is MbarrierWaitParity));
+        let lines = spec_lower_body(body, 1);
+        assert(lines == seq![FlatPtxLine::Inst { inst: head }] + spec_lower_body(rest, 1));
+        assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
+            FlatPtxLine::Inst { inst } => allowed(inst, l),
+            _ => false,
+        } by {
+            if i > 0 {
+                assert(lines[i] == spec_lower_body(rest, 1)[i - 1]);
+            }
+        }
+    }
+}
+
+// Refinement compares normalized variable-length operands. No such instruction
+// belongs to scalar semantics, so we can recover actual line equality here.
+proof fn lemma_exact(p: &KernelProgram, l: &CoreLaunch, ast: VerifiedPtxModule)
+    requires
+        forall|i: int| 0 <= i < p.body@.len() ==> straight(#[trigger] p.body@[i], l),
+        spec_ast_refines_program(*l, *p, ast),
+    ensures
+        loop_registers_valid(p.body@, p),
+        ast.lines@ == kernel_lines(p),
+        forall|i: int|
+            0 <= i < kernel_lines(p).len() ==> match #[trigger] kernel_lines(p)[i] {
+                FlatPtxLine::Inst { inst } => allowed(inst, l),
+                _ => true,
+            },
+{
+    lemma_straight(p.body@, p, l);
+    let body = spec_lower_body(p.body@, 1);
+    let lines = kernel_lines(p);
+    assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
+        FlatPtxLine::Inst { inst } => allowed(inst, l),
+        _ => true,
+    } by {
+        if i < body.len() {
+            assert(lines[i] == body[i]);
+        } else {
+            assert(lines[i] == FlatPtxLine::Ret);
+        }
+    }
+    assert(spec_line_values(ast.lines@) == spec_line_values(lines));
+    assert forall|i: int| 0 <= i < lines.len() implies ast.lines@[i] == #[trigger] lines[i] by {
+        assert(spec_line_values(ast.lines@)[i] == spec_line_values(lines)[i]);
+        assert(spec_line_value(ast.lines@[i]) == spec_line_value(lines[i]));
+    }
+    assert(ast.lines@ =~= lines);
+}
+
+/// Check static launch, operand and scalar support obligations and return the
+/// original PTX lowering. Success does not establish initialized reads, safe
+/// addresses, a well-formed math specification, or functional correctness.
+pub fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
+    VerifiedPtxModule,
+    LowerError,
+>)
+    ensures
+        res is Ok ==> {
+            let ast = res->Ok_0;
+            &&& f32_launch_valid(s, l)
+            &&& kernel_program_valid(p, l)
+            &&& spec_ast_refines_program(*l, *p, ast)
+            &&& ast.lines@ == kernel_lines(p)
+        },
+{
+    check_launch(s, l, p)?;
+    check_body(p, l)?;
+    if let Err(e) = validate_program_regs_and_arch(p, l) {
+        return Err(LowerError::Operand(e));
+    }
+    let ast = match lower_ptx(l, p) {
+        Ok(ast) => ast,
+        Err(e) => return Err(LowerError::Emit(e)),
+    };
+    proof {
+        lemma_exact(p, l, ast);
+    }
+    Ok(ast)
+}
+
+} // verus!
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operands::OperandIssue;
+    use verikernel_model::ir::KernelInst::*;
+    use verikernel_model::launch::{CoreParamDecl, TargetArch};
+    use verimath_model::opspec::{
+        Access, BufferDecl, Domain, Effects, Expr, Extent, Math, Mode, Numerics, OutputDef,
+        TolerancePolicy,
+    };
+
+    const RD: Reg64 = Reg64 { id: 1 };
+    const TMP: Reg64 = Reg64 { id: 0 };
+    const F: RegF32 = RegF32 { id: 2 };
+    const R: Reg32 = Reg32 { id: 0 };
+
+    fn inputs(arch: TargetArch) -> (OpSpec, CoreLaunch) {
+        let buffer = || BufferDecl {
+            dtype: Storage::F32,
+            shape: vec![Extent::Const { val: 1 }],
+            value_range: None,
+            elem_invariant: None,
+        };
+        let s = OpSpec {
+            domain: Domain {
+                dims: vec![],
+                scalars: vec![],
+                buffers: vec![buffer(), buffer()],
+                constraints: vec![],
+            },
+            math: Math {
+                outputs: vec![OutputDef {
+                    target: 1,
+                    body: Expr::Read {
+                        buf: 0,
+                        index: Box::new(Expr::Coord { axis: 0 }),
+                    },
+                }],
+            },
+            numerics: Numerics {
+                mode: Mode::ExactBitwise,
+                min_acc_dtype: Storage::F32,
+                require_finite: true,
+                default_tolerance: Some(TolerancePolicy::ExactBits),
+                output_tolerance: vec![None, None],
+            },
+            effects: Effects {
+                access: vec![Access::In, Access::Out],
+                null_slot_protected: vec![false, false],
+            },
+        };
+        let param = |i, name: &[u8]| CoreParamDecl {
+            param_id: i,
+            name: name.to_vec(),
+            kind: CoreParamKind::Ptr { buf_id: i },
+        };
+        let l = CoreLaunch {
+            entry_name: b"_scatter42".to_vec(),
+            target_arch: arch,
+            block: [1; 3],
+            grid: [DimExpr::Const { val: 1 }; 3],
+            static_smem_bytes: 0,
+            dynamic_smem_bytes: 0,
+            max_smem_limit: hw_profile(arch).caps.max_smem_bytes,
+            maxnreg: None,
+            params: vec![param(0, b"a_9"), param(1, b"a_90")],
+            tensor_maps: vec![],
+            shared_regions: vec![],
+        };
+        (s, l)
+    }
+
+    fn program(insts: Vec<KernelInst>) -> KernelProgram {
+        KernelProgram {
+            reg_p_count: 0,
+            reg_h_count: 0,
+            reg_r_count: 1,
+            reg_rd_count: 2,
+            reg_f_count: 3,
+            body: insts
+                .into_iter()
+                .enumerate()
+                .map(|(i, inst)| KernelStmt::Inst {
+                    site_id: 100 + i as u32,
+                    inst,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn direct_and_indexed_with_reuse_and_fma() {
+        for arch in [
+            TargetArch::Sm90,
+            TargetArch::Sm90a,
+            TargetArch::Sm120,
+            TargetArch::Sm120a,
+        ] {
+            let (s, l) = inputs(arch);
+            let a = RegF32 { id: 0 };
+            let b = RegF32 { id: 1 };
+            for indexed in [false, true] {
+                let mut body = vec![LoadParamU64 {
+                    dst_rd: RD,
+                    param_id: 0,
+                }];
+                if indexed {
+                    body.extend([
+                        ReadSpecial {
+                            dst_r: R,
+                            reg: SpecialReg::TidX,
+                        },
+                        MulWideU32 {
+                            dst_rd: TMP,
+                            lhs_r: R,
+                            rhs_u32: U32Operand::Imm { val: 4 },
+                        },
+                        AddU64 {
+                            dst_rd: RD,
+                            lhs_rd: RD,
+                            rhs_rd: TMP,
+                        },
+                    ]);
+                }
+                body.extend([
+                    LdGlobalF32 {
+                        dst_f: F,
+                        addr_rd: RD,
+                    },
+                    LoadParamU64 {
+                        dst_rd: RD,
+                        param_id: 1,
+                    },
+                ]);
+                if indexed {
+                    body.extend([
+                        AddU64 {
+                            dst_rd: RD,
+                            lhs_rd: RD,
+                            rhs_rd: TMP,
+                        },
+                        MovF32 {
+                            dst_f: a,
+                            src_f32: F32Operand::Bits { bits: 0x3f80_0000 },
+                        },
+                        MovF32 {
+                            dst_f: b,
+                            src_f32: F32Operand::Bits { bits: 0 },
+                        },
+                        FmaRnF32 {
+                            dst_f: F,
+                            a_f: F,
+                            b_f: a,
+                            c_f: b,
+                        },
+                    ]);
+                }
+                body.push(StGlobalF32 {
+                    addr_rd: RD,
+                    val_f: F,
+                });
+                let p = program(body);
+                let ast = lower(&s, &p, &l).unwrap();
+                assert_eq!(ast.target_arch, arch);
+                assert_eq!(ast.entry_name, l.entry_name);
+                let expected = p
+                    .body
+                    .into_iter()
+                    .map(|stmt| match stmt {
+                        KernelStmt::Inst { inst, .. } => FlatPtxLine::Inst { inst },
+                        _ => unreachable!(),
+                    })
+                    .chain([FlatPtxLine::Ret])
+                    .collect::<Vec<_>>();
+                assert_eq!(ast.lines, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn name_namespace_and_abi_are_checked_by_position() {
+        let (mut s, mut l) = inputs(TargetArch::Sm90a);
+        let p = program(vec![]);
+        l.params[1].name = l.params[0].name.clone();
+        assert_eq!(
+            lower(&s, &p, &l),
+            Err(LowerError::ParameterNameAlias {
+                first: 0,
+                second: 1
+            })
+        );
+        l.params[1].name = l.entry_name.clone();
+        assert_eq!(
+            lower(&s, &p, &l),
+            Err(LowerError::EntryNameAlias { index: 1 })
+        );
+        for name in ["", "_", "L_", "L_1", "L_DONE", "L_user", "9x", "x$", "x-"] {
+            l.params[1].name = name.as_bytes().to_vec();
+            assert_eq!(
+                lower(&s, &p, &l),
+                Err(LowerError::InvalidParameterName { index: 1 })
+            );
+        }
+        l.params[1].name = b"L1".to_vec();
+        l.params[1].kind = CoreParamKind::Ptr { buf_id: 0 };
+        assert_eq!(
+            lower(&s, &p, &l),
+            Err(LowerError::PointerBinding { index: 1 })
+        );
+        l.params[1].kind = CoreParamKind::Ptr { buf_id: 1 };
+        s.domain.buffers[1].shape.push(Extent::Const { val: 1 });
+        assert_eq!(
+            lower(&s, &p, &l),
+            Err(LowerError::UnsupportedRank { index: 1 })
+        );
+    }
+
+    #[test]
+    fn word_budget_includes_both_halves_of_pointers() {
+        let (s, mut l) = inputs(TargetArch::Sm120a);
+        let mut p = program(vec![]);
+        for n in [16, 25, 256] {
+            l.maxnreg = Some(n);
+            assert_eq!(lower(&s, &p, &l), Err(LowerError::InvalidMaxNReg));
+        }
+        l.maxnreg = Some(24);
+        p.reg_rd_count = 10;
+        assert_eq!(lower(&s, &p, &l).unwrap().maxnreg, Some(24));
+        p.reg_h_count = 1;
+        assert_eq!(
+            lower(&s, &p, &l),
+            Err(LowerError::RegisterBudget {
+                words: 25,
+                limit: 24
+            })
+        );
+        l.maxnreg = None;
+        p.reg_rd_count = u32::MAX;
+        assert_eq!(
+            lower(&s, &p, &l),
+            Err(LowerError::RegisterBudget {
+                words: 2 * u32::MAX as u64 + 5,
+                limit: 255
+            })
+        );
+        p.reg_rd_count = 1;
+        l.max_smem_limit += 1;
+        assert_eq!(lower(&s, &p, &l), Err(LowerError::SharedMemoryLimit));
+    }
+
+    #[test]
+    fn operand_and_support_errors_keep_the_source_site() {
+        let (s, l) = inputs(TargetArch::Sm120a);
+        let check = |inst| {
+            lower(
+                &s,
+                &program(vec![
+                    LoadParamU64 {
+                        dst_rd: RD,
+                        param_id: 0,
+                    },
+                    inst,
+                ]),
+                &l,
+            )
+        };
+        assert_eq!(
+            check(BarSync),
+            Err(LowerError::UnsupportedOpcode { site_id: 101 })
+        );
+        assert_eq!(
+            check(LoadParamU32 {
+                dst_r: R,
+                param_id: 1
+            }),
+            Err(LowerError::InvalidParameterLoad {
+                site_id: 101,
+                param_id: 1
+            })
+        );
+        assert_eq!(
+            check(LoadParamU64 {
+                dst_rd: RD,
+                param_id: 2
+            }),
+            Err(LowerError::InvalidParameterLoad {
+                site_id: 101,
+                param_id: 2
+            })
+        );
+        assert_eq!(
+            check(MovF32 {
+                dst_f: F,
+                src_f32: F32Operand::Reg {
+                    reg: RegF32 { id: 3 }
+                }
+            }),
+            Err(LowerError::Operand(OperandError {
+                site_id: 101,
+                code: OperandIssue::InvalidRegisterIndex,
+            }))
+        );
+        let mut p = program(vec![]);
+        p.body.push(KernelStmt::If {
+            site_id: 91,
+            cond: Pred { id: 0 },
+            then_body: vec![],
+            else_body: vec![],
+        });
+        assert_eq!(
+            lower(&s, &p, &l),
+            Err(LowerError::UnsupportedControlFlow { site_id: 91 })
+        );
+    }
+}

@@ -48,7 +48,8 @@ pub open spec fn spec_symbol(s: Seq<u8>) -> bool {
     &&& forall|i: int| 0 <= i < s.len() ==> spec_name_byte(s[i], i == 0)
 }
 
-fn byte_in_range(b: u8, low: u8, high: u8) -> (ok: bool)
+/// Inclusive byte test shared by PTX and scalar symbol validation.
+pub fn byte_in_range(b: u8, low: u8, high: u8) -> (ok: bool)
     ensures
         ok == (low <= b <= high),
 {
