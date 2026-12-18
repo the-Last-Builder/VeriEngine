@@ -221,13 +221,96 @@ fn vector(target: TargetArch, n: u64, stride: u32, contract: Contract, suggest: 
     }).unwrap()
 }
 
-fn grid_decisions() {
-    use verikernel_check::Pending;
-    let exact_reals = || Contract::algebraic(TolerancePolicy::Bounded {
+fn exact_reals() -> Contract {
+    Contract::algebraic(TolerancePolicy::Bounded {
         abs_tol: CoreDy { m: 0, e: 0 },
         rel_tol: CoreDy { m: 0, e: 0 },
         scale: ToleranceScale::Exact,
-    });
+    })
+}
+
+fn guarded(target: TargetArch, n: u32, guard: u32) -> Submission {
+    let t = Tensor::f32([u64::from(n)]);
+    let op = identity::freeze(identity::Tensors { x: t, y: t }, exact_reals()).unwrap();
+    let launch = Launch { block: [16, 1, 1], ..Launch::scalar("tail", target) };
+    build(&op, launch, |k, op| {
+        let (x, y) = (k.rd()?, k.rd()?);
+        let x = k.ld_param_u64(x, op.ports().x)?;
+        let y = k.ld_param_u64(y, op.ports().y)?;
+        let (lane, base, end) = (k.r()?, k.r()?, k.r()?);
+        let lane = k.read_special(lane, SpecialReg::TidX)?;
+        let base = k.mov_u32(base, 0)?;
+        let end = k.mov_u32(end, n)?;
+        k.while_lt_u32(base, end, 16, ([], []), |k, base, state| {
+            let (i, p) = (k.r()?, k.pred()?);
+            let i = k.add_u32(i, base, lane)?;
+            let active = k.setp_u32(p, verikernel::CmpOp::Lt, i, guard)?;
+            k.if_else(active, |k| {
+                let (off, src, dst, f) = (k.rd()?, k.rd()?, k.rd()?, k.f32()?);
+                let off = k.mul_wide_u32(off, i, 4)?;
+                let src = k.add_u64(src, x, off)?;
+                let dst = k.add_u64(dst, y, off)?;
+                let value = k.ld_global_f32(f, src)?;
+                k.st_global_f32(dst, value)
+            }, |_| Ok(()))?;
+            Ok(state)
+        })?;
+        Ok(())
+    }).unwrap()
+}
+
+fn carried(target: TargetArch, n: u32, suggest: bool) -> Submission {
+    let t = Tensor::f32([1]);
+    let op = identity::freeze(identity::Tensors { x: t, y: t }, exact_reals()).unwrap();
+    build(&op, Launch::scalar("carried", target), |k, op| {
+        let (x, y) = (k.rd()?, k.rd()?);
+        let x = k.ld_param_u64(x, op.ports().x)?;
+        let y = k.ld_param_u64(y, op.ports().y)?;
+        let (iv, limit) = (k.r()?, k.r()?);
+        let iv = k.mov_u32(iv, 0)?;
+        let limit = k.mov_u32(limit, n)?;
+        let (one, zero, f) = (k.f32()?, k.f32()?, k.f32()?);
+        let one = k.mov_f32(one, 0x3f80_0000)?;
+        let zero = k.mov_f32(zero, 0)?;
+        let init = k.ld_global_f32(f, x)?;
+        let (_, ([], [exit])) = k.while_lt_u32(iv, limit, 1, ([], [init]),
+            |k, _, ([], [acc])| Ok(([], [k.fma_rn_f32(acc.reg(), acc, one, zero)?])))?;
+        // The output definition follows a nested body. Its source ordinal
+        // points inside that body if misinterpreted as a physical PC.
+        let result = k.mov_f32(f, exit)?;
+        if suggest { k.hint(result).represents(op.math().y, [0]); }
+        k.st_global_f32(y, result)
+    }).unwrap()
+}
+
+fn control_decisions() {
+    use verikernel_check::Pending;
+    for target in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
+        for n in [1, 16, 17, 32, 33] {
+            accepted(&guarded(target, n, n), false);
+        }
+        let gap = guarded(target, 17, 16);
+        let (s, p, l) = gap.frames();
+        assert!(matches!(verify(s, p, l, None).verdict,
+            Verdict::Fail(Violation::MissingGridStore { cell }) if cell.buffer == 1 && cell.index == 16));
+        let fault = guarded(target, 17, 18);
+        let (s, p, l) = fault.frames();
+        assert!(matches!(verify(s, p, l, None).verdict, Verdict::Inconclusive(Pending::Thread { thread: 1, .. })));
+        for n in [0, 1, 17] {
+            let plain = carried(target, n, false);
+            let hinted = carried(target, n, true);
+            assert_eq!(plain.frames(), hinted.frames());
+            let (a, _) = accepted(&plain, false);
+            let (b, work) = accepted(&hinted, true);
+            assert_eq!(a.emit(), b.emit());
+            assert_eq!(work.reused, 1);
+            assert_eq!(work.dense_nodes, 0);
+        }
+    }
+}
+
+fn grid_decisions() {
+    use verikernel_check::Pending;
     for arch in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
         let plain = vector(arch, 66, 33, exact_reals(), false);
         let hinted = vector(arch, 66, 33, exact_reals(), true);
@@ -267,6 +350,7 @@ fn grid_decisions() {
 fn main() {
     decisions();
     grid_decisions();
+    control_decisions();
     compare_work(std::env::args().nth(1).as_deref() == Some("--measure"));
     let at = |m| {
         let x = CoreDy { m, e: 0 };

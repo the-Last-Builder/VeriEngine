@@ -24,7 +24,7 @@ pub mod assembly;
 pub mod body;
 pub mod compare;
 pub mod completion;
- pub mod control;
+pub mod control;
 pub mod coverage;
 pub mod disagreement;
 pub mod events;
@@ -339,30 +339,32 @@ pub enum Limit {
 
 const WORK_LIMIT: usize = 16_777_216;
 
-// Bound output visits and frame-to-text growth *before* repeated name
-// comparisons, PTX encoding, register allocation or replay. Charge all
-// lowered arms, not just the number of top-level source statements.
-fn capacity(s: &OpSpec, lines: usize, l: &CoreLaunch, threads: u64) -> (out: Result<usize, Limit>) {
-    // The merged store ledger may be scanned for each new store. Count
-    // all thread visits in both factors, including threads without stores.
+// Charge total dynamic visits, not a separate full allowance for each
+// thread. Every projection and store-set walk uses this same ceiling.
+fn visits(s: &OpSpec, steps: usize) -> (out: Option<usize>) {
+    let visits = steps.checked_add(s.domain.buffers.len())?;
+    let width = steps.checked_add(s.math.nodes.len())?;
+    let work = visits.checked_mul(width)?;
+    if work <= WORK_LIMIT {
+        Some(visits)
+    } else {
+        None
+    }
+}
+
+fn capacity(s: &OpSpec, shape: &body::Shape, l: &CoreLaunch, threads: u64) -> (out: Result<
+    (usize, usize),
+    Limit,
+>) {
     if threads > WORK_LIMIT as u64 {
         return Err(Limit::Projection);
     }
-    let Some(steps) = lines.checked_mul(threads as usize) else {
+    let Some(steps) = shape.lines.checked_mul(threads as usize) else {
         return Err(Limit::Projection);
     };
-    let Some(visits) = steps.checked_add(s.domain.buffers.len()) else {
+    let Some(static_visits) = visits(s, steps) else {
         return Err(Limit::Projection);
     };
-    let Some(width) = steps.checked_add(s.math.nodes.len()) else {
-        return Err(Limit::Projection);
-    };
-    let Some(work) = visits.checked_mul(width) else {
-        return Err(Limit::Projection);
-    };
-    if work > WORK_LIMIT {
-        return Err(Limit::Projection);
-    }
     let mut i = 0;
     let mut comparisons_left = WORK_LIMIT;
     while i < l.params.len()
@@ -370,7 +372,7 @@ fn capacity(s: &OpSpec, lines: usize, l: &CoreLaunch, threads: u64) -> (out: Res
             i <= l.params.len(),
         decreases l.params.len() - i,
     {
-        let Some(chars) = visits.checked_mul(l.params[i].name.len()) else {
+        let Some(chars) = static_visits.checked_mul(l.params[i].name.len()) else {
             return Err(Limit::Parameter { index: i });
         };
         if chars > WORK_LIMIT {
@@ -391,7 +393,29 @@ fn capacity(s: &OpSpec, lines: usize, l: &CoreLaunch, threads: u64) -> (out: Res
         comparisons_left -= cost;
         i += 1;
     }
-    Ok(visits)
+    if !shape.cyclic {
+        return Ok((steps, static_visits));
+    }
+    // Work is monotone in the number of fetches. Determine the largest
+    // admissible count without executing a loop, even for a hostile bound.
+
+    let mut lo = steps;
+    let mut hi = WORK_LIMIT;
+    let mut cells = static_visits;
+    while lo < hi
+        invariant
+            hi <= WORK_LIMIT,
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2 + 1;
+        if let Some(allowed) = visits(s, mid) {
+            cells = allowed;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok((lo, cells))
 }
 
 /// The source of a preparation failure. Resource limits and missing support
@@ -405,6 +429,7 @@ pub enum PrepareError {
     Graph(GraphError),
     InvalidPolicies,
     UnsupportedDomain,
+    UnsupportedLabels,
     Lower(LowerError),
 }
 
@@ -412,6 +437,9 @@ pub enum PrepareError {
 pub struct Prepared {
     /// Total declared threads, charged before lowering and replay.
     pub threads: u64,
+    /// Includes label fetches, both taken and untaken branch instructions and Ret.
+    pub fetch_limit: usize,
+    pub jumps: control::Table,
     /// Maximum cells for a separate all-output definedness check.
     pub max_cells: usize,
     /// Source ordinals and physical PCs immediately after top-level regions.
@@ -439,6 +467,7 @@ impl Prepared {
         &&& kernel_program_valid(&self.program, &self.launch)
         &&& spec_ast_refines_program(self.launch, self.program, self.module)
         &&& self.module.lines@ == kernel_lines(&self.program)
+        &&& self.jumps.bound(self.module.lines@)
         &&& self.ptx@ == spec_encode_ptx_module(self.launch, self.module)
         &&& spec_ptx_refines_program(self.launch, self.program, self.ptx@)
     }
@@ -489,7 +518,7 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
         Ok(shape) => shape,
         Err(e) => return Err(PrepareError::Lower(e)),
     };
-    let max_cells = match capacity(&contract, shape.lines, &launch, threads) {
+    let (fetch_limit, max_cells) = match capacity(&contract, &shape, &launch, threads) {
         Ok(n) => n,
         Err(limit) => return Err(PrepareError::WorkLimit(limit)),
     };
@@ -497,9 +526,14 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
         Ok(pair) => pair,
         Err(e) => return Err(PrepareError::Lower(e)),
     };
+    let Some(jumps) = control::build(&module.lines) else {
+        return Err(PrepareError::UnsupportedLabels);
+    };
     Ok(
         Prepared {
             threads,
+            jumps,
+            fetch_limit,
             max_cells,
             shifts: shape.shifts,
             contract,
@@ -753,6 +787,7 @@ mod tests {
                     &mut guidance::Guide::empty(),
                     &frozen,
                     replay::unit_coords(),
+                    frozen.fetch_limit,
                 )
                 .unwrap();
                 let cell = |buffer| verimath_check::numerics::affine::Cell { buffer, index: 0 };
@@ -786,10 +821,12 @@ mod tests {
         let b = freeze_launch(&l).unwrap();
         let run = |insts| {
             let p = freeze_program(&program(insts)).unwrap();
+            let k = prepare(&a, &p, &b).unwrap();
             replay::replay(
                 &mut guidance::Guide::empty(),
-                &prepare(&a, &p, &b).unwrap(),
+                &k,
                 replay::unit_coords(),
+                k.fetch_limit,
             )
         };
         let state = run(vec![]).unwrap();
@@ -1478,6 +1515,132 @@ mod tests {
         );
     }
 
+    fn counted(start: u32, end: u32, step: u32, body: Vec<KernelStmt>) -> KernelProgram {
+        let limit = Reg32 { id: 1 };
+        let mut p = program(vec![
+            MovU32 {
+                dst_r: R,
+                src_u32: U32Operand::Imm { val: start },
+            },
+            MovU32 {
+                dst_r: limit,
+                src_u32: U32Operand::Imm { val: end },
+            },
+        ]);
+        p.reg_r_count = 2;
+        p.reg_p_count = 1;
+        p.body.push(KernelStmt::WhileLtU32 {
+            site_id: 90,
+            iv: R,
+            limit,
+            step,
+            cond_pred: Pred { id: 0 },
+            loop_state_u32: vec![],
+            loop_state_f32: vec![],
+            body,
+        });
+        p
+    }
+
+    #[test]
+    fn dynamic_return_and_faults_are_not_flat_line_counts() {
+        use crate::{verify, Pending, Verdict, Violation};
+        let (s, l) = inputs(TargetArch::Sm90a);
+        let sb = freeze_spec(&s).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let uninitialized_store = || {
+            vec![KernelStmt::Inst {
+                site_id: 39,
+                inst: StGlobalF32 {
+                    addr_rd: RD,
+                    val_f: F,
+                },
+            }]
+        };
+        let pb = freeze_program(&counted(5, 5, 2, uninitialized_store())).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Fail(Violation::MissingStore {
+                steps: 6,
+                cell: Cell {
+                    buffer: 1,
+                    index: 0
+                }
+            })
+        ));
+        let pb = freeze_program(&counted(0, 5, 2, uninitialized_store())).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Execution(replay::Stop::Memory { pc: 5 }))
+        ));
+        let pb = freeze_program(&counted(
+            0,
+            5,
+            2,
+            vec![KernelStmt::Inst {
+                site_id: 39,
+                inst: MovF32 {
+                    dst_f: F,
+                    src_f32: F32Operand::Bits { bits: 0 },
+                },
+            }],
+        ))
+        .unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Fail(Violation::MissingStore { steps: 24, .. })
+        ));
+        let mut p = program(vec![]);
+        p.reg_p_count = 1;
+        p.body.push(KernelStmt::If {
+            site_id: 7,
+            cond: Pred { id: 0 },
+            then_body: vec![],
+            else_body: vec![],
+        });
+        let pb = freeze_program(&p).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Execution(replay::Stop::Control { pc: 0 }))
+        ));
+    }
+
+    #[test]
+    fn wrapping_or_overwritten_induction_does_not_imply_termination() {
+        use crate::{verify, Pending, Verdict};
+        let (s, l) = inputs(TargetArch::Sm120);
+        let sb = freeze_spec(&s).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let reset = KernelStmt::Inst {
+            site_id: 75,
+            inst: MovU32 {
+                dst_r: R,
+                src_u32: U32Operand::Imm { val: 0 },
+            },
+        };
+        for p in [
+            counted(1, 2, 1, vec![reset]),
+            counted(u32::MAX - 1, u32::MAX, 2, vec![]),
+        ] {
+            let pb = freeze_program(&p).unwrap();
+            let k = prepare(&sb, &pb, &lb).unwrap();
+            assert!(matches!(verify(&sb, &pb, &lb, None).verdict,
+                Verdict::Inconclusive(Pending::Execution(replay::Stop::Budget { steps, .. })) if steps == k.fetch_limit));
+        }
+        // Both threads fit separately, but one budget covers the launch.
+        let mut grid = l;
+        grid.block[0] = 2;
+        let lb = freeze_launch(&grid).unwrap();
+        let pb = freeze_program(&counted(0, 500, 1, vec![])).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Thread {
+                thread: 1,
+                stop: replay::Stop::Budget { .. }
+            })
+        ));
+    }
+
     #[test]
     fn guarded_and_counted_regions_charge_all_lines_and_check_dead_operands() {
         let (s, l) = inputs(TargetArch::Sm90a);
@@ -1522,7 +1685,7 @@ mod tests {
                 }
             }
         ));
-        assert_eq!(k.max_cells, k.module.lines.len() + s.domain.buffers.len());
+        assert_eq!(body::check(&p, &l).unwrap().lines, k.module.lines.len());
         p.body[0] = region(count(0, 0));
         assert_eq!(
             run(&p).err(),

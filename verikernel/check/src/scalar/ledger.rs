@@ -264,6 +264,7 @@ pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Re
         threads == grid_threads(&k.launch),
         static_f32(&k.contract),
         k.module.lines@ == kernel_lines(&k.program),
+        k.jumps.bound(k.module.lines@),
         old(guide).sound(&k.contract),
     ensures
         final(guide).sound(&k.contract),
@@ -281,6 +282,7 @@ pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Re
 {
     let mut ledger = Ledger { writes: Vec::new(), values: Vec::new() };
     let ghost mut runs = Seq::<Run>::empty();
+    let mut remaining = k.fetch_limit;
     let mut thread = 0u64;
     while thread < threads
         invariant
@@ -288,6 +290,7 @@ pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Re
             thread == runs.len() <= threads == grid_threads(&k.launch),
             static_f32(&k.contract),
             k.module.lines@ == kernel_lines(&k.program),
+            k.jumps.bound(k.module.lines@),
             guide.sound(&k.contract),
             prefix(&k.contract, &k.program, &k.launch, runs, ledger.writes@, ledger.values@),
         decreases threads - thread,
@@ -295,10 +298,11 @@ pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Re
         let Some(coords) = replay::coordinates(&k.launch, thread) else {
             return Err(Error::Inconsistent { thread });
         };
-        let mut r = match replay::replay(guide, k, coords) {
+        let mut r = match replay::replay(guide, k, coords, remaining) {
             Ok(r) => r,
             Err(stop) => return Err(Error::Replay { thread, stop }),
         };
+        remaining -= r.steps + 1;
         if r.writes.len() != r.values.len() {
             return Err(Error::Inconsistent { thread });
         }

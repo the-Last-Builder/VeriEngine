@@ -117,7 +117,8 @@ fn unsupported(e: PrepareError) -> bool {
         | PrepareError::Program(WireError::Capacity)
         | PrepareError::Launch(WireError::Capacity)
         | PrepareError::Graph(GraphError::NodeCapacity)
-        | PrepareError::UnsupportedDomain => true,
+        | PrepareError::UnsupportedDomain
+        | PrepareError::UnsupportedLabels => true,
         PrepareError::Lower(
             issue,
         ) => matches!(issue,
@@ -385,7 +386,7 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
         lemma_grid_threads(&k.launch);
         assert(unit_launch(&k.launch));
     }
-    let r = match replay::replay(guide, &k, replay::unit_coords()) {
+    let r = match replay::replay(guide, &k, replay::unit_coords(), k.fetch_limit) {
         Ok(r) => r,
         Err(e) => return Verdict::Inconclusive(Pending::Execution(e)),
     };

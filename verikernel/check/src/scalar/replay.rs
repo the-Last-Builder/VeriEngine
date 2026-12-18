@@ -2,7 +2,7 @@
 //! register files and sparse write image. The proof quantifies freshly over
 //! all initial images, parameter bases and scalar choice streams.
 use super::guidance::Guide;
-use super::{address, coverage, float::Float, image, memory, registers, Prepared};
+use super::{address, control, coverage, float::Float, image, memory, registers, Prepared};
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;
@@ -75,6 +75,7 @@ pub(super) fn coordinates(l: &CoreLaunch, t: u64) -> (out: Option<ThreadCoords>)
 pub enum Stop {
     RegisterLimit,
     Control { pc: usize },
+    Budget { pc: usize, steps: usize },
     Address { pc: usize },
     Unsupported { pc: usize },
     Memory { pc: usize },
@@ -146,6 +147,7 @@ impl State {
         l: &CoreLaunch,
         coords: ThreadCoords,
         n: nat,
+        pc: nat,
     ) -> bool {
         forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
             f32_binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch
@@ -155,7 +157,7 @@ impl State {
                 let pre = spec_trace_state_after(lines, ctx, init, n);
                 let v = ideal_after(lines, ctx, init, n);
                 &&& next_prefix(lines, ctx, init, n, pre)
-                &&& pre.pc == n
+                &&& pre.pc == pc
                 &&& v is Some
                 &&& self.represents(
                     s,
@@ -337,7 +339,7 @@ proof fn lemma_initial(
         a.writes@ == Seq::<Cell>::empty(),
         a.values@ == Seq::<Float>::empty(),
     ensures
-        a.prefix(s, p, l, coords, 0),
+        a.prefix(s, p, l, coords, 0, 0),
 {
     hide(f32_binding);
     hide(spec_step);
@@ -361,6 +363,51 @@ proof fn lemma_initial(
     }
 }
 
+// Control steps preserve registers, values and events but advance the
+// dynamic trace even when the PC moves backwards or lands on a label.
+proof fn lemma_jump(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    a: &State,
+    inp: &InputState,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    v: IdealValues,
+    events: Seq<MemoryEvent>,
+    lines: Seq<FlatPtxLine>,
+    n: nat,
+    pc: usize,
+    dest: usize,
+    bit: Option<bool>,
+)
+    requires
+        a.represents(s, inp, ctx, pre, v, events),
+        pre.pc == pc,
+        control::transfer(lines, pc, bit, dest),
+        lines[pc as int] matches FlatPtxLine::BranchIf { pred, .. } ==> bit
+            == address::predicate_value(&a.addr, pred),
+    ensures
+        spec_step(lines, ctx, pre) == StepOutcome::Next(spec_with_pc(pre, dest as nat)),
+        ideal_step(lines, ctx, pre, v) == Some(v),
+        spec_step_mem_event(lines, ctx, pre, n) == None,
+        a.represents(s, inp, ctx, spec_with_pc(pre, dest as nat), v, events),
+{
+    hide(spec_step);
+    hide(spec_step_mem_event);
+    hide(ideal_step);
+    hide(coverage::tracking);
+    hide(registers::represented);
+    hide(image::represented);
+    if let FlatPtxLine::BranchIf { pred, .. } = lines[pc as int] {
+        address::lemma_predicate(s, &a.addr, ctx, pre, pred);
+    }
+    control::lemma_next(lines, pc, bit, dest, pre, ctx, v, n);
+    let post = spec_with_pc(pre, dest as nat);
+    address::lemma_frame(s, &a.addr, ctx, pre, post);
+    registers::lemma_frame(a.bank@, inp, pre, v, post, v);
+    image::lemma_frame(s, inp, ctx, pre, v, post, v, a.writes@, a.values@);
+}
+
 proof fn lemma_advance(
     s: &OpSpec,
     p: &KernelProgram,
@@ -369,16 +416,25 @@ proof fn lemma_advance(
     a: &State,
     b: &State,
     n: nat,
-    inst: KernelInst,
+    pc: usize,
+    dest: usize,
+    bit: Option<bool>,
 )
     requires
         static_f32(s),
-        a.prefix(s, p, l, coords, n),
-        a.transfer(s, b, coords, inst),
-        n < kernel_lines(p).len(),
-        kernel_lines(p)[n as int] == (FlatPtxLine::Inst { inst }),
+        a.prefix(s, p, l, coords, n, pc as nat),
+        pc < kernel_lines(p).len(),
+        match kernel_lines(p)[pc as int] {
+            FlatPtxLine::Inst { inst } => a.transfer(s, b, coords, inst) && dest == pc + 1,
+            line => {
+                &&& a == b
+                &&& control::transfer(kernel_lines(p), pc, bit, dest)
+                &&& line matches FlatPtxLine::BranchIf { pred, .. } ==> bit
+                    == address::predicate_value(&a.addr, pred)
+            },
+        },
     ensures
-        b.prefix(s, p, l, coords, n + 1),
+        b.prefix(s, p, l, coords, n + 1, dest as nat),
 {
     hide(f32_binding);
     hide(State::represents);
@@ -394,7 +450,7 @@ proof fn lemma_advance(
         let post = spec_trace_state_after(lines, ctx, init, n + 1);
         let u = ideal_after(lines, ctx, init, n + 1);
         &&& next_prefix(lines, ctx, init, n + 1, post)
-        &&& post.pc == n + 1
+        &&& post.pc == dest
         &&& u is Some
         &&& b.represents(
             s,
@@ -409,7 +465,11 @@ proof fn lemma_advance(
         let pre = spec_trace_state_after(lines, ctx, init, n);
         let v = ideal_after(lines, ctx, init, n)->Some_0;
         let events = spec_collect_trace_events(lines, ctx, init, n);
-        lemma_step(s, l, a, b, inst, &inp, ctx, mem, pre, v, events, lines, n);
+        if let FlatPtxLine::Inst { inst } = lines[pc as int] {
+            lemma_step(s, l, a, b, inst, &inp, ctx, mem, pre, v, events, lines, n);
+        } else {
+            lemma_jump(s, l, a, &inp, ctx, pre, v, events, lines, n, pc, dest, bit);
+        }
         lemma_extend_prefix(lines, ctx, init, n, pre, spec_step(lines, ctx, pre)->Next_0);
         assert(ideal_after(lines, ctx, init, n + 1) == ideal_step(lines, ctx, pre, v));
     }
@@ -422,12 +482,13 @@ proof fn lemma_return(
     coords: ThreadCoords,
     a: &State,
     n: nat,
+    pc: nat,
     r: &Run,
 )
     requires
-        a.prefix(s, p, l, coords, n),
-        n < kernel_lines(p).len(),
-        kernel_lines(p)[n as int] is Ret,
+        a.prefix(s, p, l, coords, n, pc),
+        pc < kernel_lines(p).len(),
+        kernel_lines(p)[pc as int] is Ret,
         r.steps == n,
         r.writes@ == a.writes@,
         r.values@ == a.values@,
@@ -457,16 +518,16 @@ proof fn lemma_return(
     }
 }
 
-/// Follow the emitted line order, including Ret. No actual addresses, initial
-/// register values or concrete floating-point outcomes are supplied by the caller.
-pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords) -> (out: Result<
-    Run,
-    Stop,
->)
+/// Count every actual transition, not source statements or distinct PCs.
+/// Fuel bounds exploration; only fetching Ret proves a complete run.
+pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords, limit: usize) -> (out:
+    Result<Run, Stop>)
     requires
         old(guide).sound(&k.contract),
+        k.jumps.bound(k.module.lines@),
     ensures
         final(guide).sound(&k.contract),
+        out is Ok ==> out->Ok_0.steps < limit,
         out is Ok && static_f32(&k.contract) && k.module.lines@ == kernel_lines(&k.program)
             ==> out->Ok_0.returned(&k.contract, &k.program, &k.launch, coords),
 {
@@ -489,47 +550,66 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords) -> (
         }
     }
     let mut pc = 0usize;
+    let mut steps = 0usize;
     while pc < lines.len()
         invariant
             s == &k.contract,
             p == &k.program,
             lines == &k.module.lines,
-            pc <= lines.len(),
+            k.jumps.bound(lines@),
+            steps <= limit,
             guide.sound(s),
             static_f32(s) && lines@ == kernel_lines(p) ==> a.prefix(
                 s,
                 p,
                 &k.launch,
                 coords,
+                steps as nat,
                 pc as nat,
             ),
-        decreases lines.len() - pc,
+        decreases limit - steps,
     {
+        // A backward edge only schedules the next fetch. A proof of the
+        // actual terminal step is required even if every output is present.
+        if steps == limit {
+            return Err(Stop::Budget { pc, steps });
+        }
         let ghost before = a;
-        match &lines[pc] {
+        let (dest, bit) = match &lines[pc] {
             FlatPtxLine::Inst { inst } => {
                 if let Err(stop) = a.advance(s, coords, inst, pc) {
                     return Err(stop);
                 }
-                proof {
-                    if static_f32(s) && lines@ == kernel_lines(p) {
-                        lemma_advance(s, p, &k.launch, coords, &before, &a, pc as nat, *inst);
-                    }
-                }
                 guide.observe(s, pc, &k.shifts, &a.bank);
+                (pc + 1, None)
             },
             FlatPtxLine::Ret => {
-                let r = Run { steps: pc, writes: a.writes, values: a.values };
+                let r = Run { steps, writes: a.writes, values: a.values };
                 proof {
                     if static_f32(s) && lines@ == kernel_lines(p) {
-                        lemma_return(s, p, &k.launch, coords, &before, pc as nat, &r);
+                        lemma_return(s, p, &k.launch, coords, &before, steps as nat, pc as nat, &r);
                     }
                 }
                 return Ok(r);
             },
-            _ => return Err(Stop::Control { pc }),
+            line => {
+                let bit = match line {
+                    FlatPtxLine::BranchIf { pred, .. } => address::predicate(&a.addr, *pred),
+                    _ => None,
+                };
+                let Some(dest) = control::next(&k.jumps, lines, pc, bit) else {
+                    return Err(Stop::Control { pc });
+                };
+                (dest, bit)
+            },
+        };
+        proof {
+            if static_f32(s) && lines@ == kernel_lines(p) {
+                lemma_advance(s, p, &k.launch, coords, &before, &a, steps as nat, pc, dest, bit);
+            }
         }
-        pc += 1;
+        pc = dest;
+        steps += 1;
     }
     Err(Stop::MissingReturn)
 }

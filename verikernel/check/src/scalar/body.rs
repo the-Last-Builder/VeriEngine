@@ -77,6 +77,7 @@ pub(super) open spec fn admissible(body: &Vec<KernelStmt>, l: &CoreLaunch) -> bo
 #[derive(Debug, PartialEq, Eq)]
 pub struct Shape {
     pub lines: usize,
+    pub cyclic: bool,
     pub shifts: Vec<(usize, usize)>,
 }
 
@@ -126,6 +127,7 @@ fn measure(stmt: &KernelStmt, l: &CoreLaunch, shape: &mut Shape) -> (res: Result
             walk(else_body, l, shape, false)
         },
         KernelStmt::WhileLtU32 { body, .. } => {
+            shape.cyclic = true;
             add(&mut shape.lines, 6)?;
             walk(body, l, shape, false)
         },
@@ -160,7 +162,7 @@ pub(super) fn check(p: &KernelProgram, l: &CoreLaunch) -> (res: Result<Shape, Lo
     ensures
         res is Ok ==> admissible(&p.body, l),
 {
-    let mut shape = Shape { lines: 0, shifts: Vec::new() };
+    let mut shape = Shape { lines: 0, shifts: Vec::new(), cyclic: false };
     walk(&p.body, l, &mut shape, true)?;
     add(&mut shape.lines, 1)?;
     Ok(shape)
