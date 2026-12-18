@@ -506,7 +506,8 @@ proof fn lemma_binary_trace(base: ThreadContext) {
 /// Nonfinite immediates and overflow are different faults. Neither commits a
 /// value or choice, and even a defined exact product cannot rescue the prefix.
 proof fn lemma_binary_faults(ctx: ThreadContext) {
-    reveal(spec_scalar_result);
+    hide(spec_exec_inst);
+    hide(spec_step_mem_event);
     reveal(vstd::arithmetic::power::pow);
     reveal(dy_int_to_rat);
     reveal(rat_mul);
@@ -532,8 +533,13 @@ proof fn lemma_binary_faults(ctx: ThreadContext) {
     let overflow = seq![FlatPtxLine::Inst { inst: mul }];
     lemma_scalar_step(nan, ctx, s, add, dst, 0);
     lemma_scalar_step(overflow, ctx, s, mul, dst, 0);
-    assert(spec_step(nan, ctx, s) == StepOutcome::Faulted(s, StepFault::UnsupportedScalar));
-    assert(spec_step(overflow, ctx, s) == StepOutcome::Faulted(s, StepFault::ExceptionalScalar));
+    assert(spec_step(nan, ctx, s) == StepOutcome::Faulted(s, StepFault::UnsupportedScalar)) by {
+        reveal(spec_scalar_result);
+    }
+    assert(spec_step(overflow, ctx, s) == StepOutcome::Faulted(s, StepFault::ExceptionalScalar))
+        by {
+        reveal(spec_scalar_result);
+    }
     // NaN cannot supply a real addend. In contrast, twice the largest
     // finite F32 exists as a real, so ideal_transfer alone succeeds. The
     // physical Next check in ideal_after excludes both faulting steps.
@@ -542,10 +548,13 @@ proof fn lemma_binary_faults(ctx: ThreadContext) {
     assert(ideal_after(nan, ctx, s, 1) is None);
     assert(ideal_after(overflow, ctx, s, 1) is None);
     let uninit = ThreadState { f: s.f.update(0, None), ..s };
+    lemma_scalar_step(nan, ctx, uninit, add, dst, 0);
     assert(spec_step(nan, ctx, uninit) == StepOutcome::Faulted(
         uninit,
         StepFault::UninitializedRegister { bank: RegisterBank::F32, id: 0 },
-    ));
+    )) by {
+        reveal(spec_scalar_result);
+    }
 }
 
 /// The next FMA accumulates both increments. Max must distinguish two different
