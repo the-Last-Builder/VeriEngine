@@ -1,4 +1,5 @@
-//! One warp's global-memory history across an actual physical dispatch.
+//! One warp's global-memory history along a physical dispatch trace.
+use super::super::dispatch::run;
 use super::*;
 
 verus! {
@@ -188,6 +189,80 @@ pub proof fn lemma_extend(
         }
         next
     }
+}
+
+/// Reconstruct just the committed snapshots of `h` from the actual selections.
+/// A Ret appears in the service log but contributes no global-memory round.
+proof fn lemma_trace(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    b: Cta,
+    q: Requests,
+    z: Live,
+    done: Seq<int>,
+    t: run::Trace,
+    h: int,
+) -> (ws: Seq<WarpState>)
+    requires
+        z.xs.len() == b.warps,
+        0 <= h < b.warps,
+        z.xs[h] == start(b.init),
+        run::steps(l, p, b, q, run::empty(z), done) == Some(t),
+    ensures
+        t.live.xs.len() == b.warps,
+        !(t.live.xs[h].group.status is Fault),
+        memory::history(b.lines, grouped::members(b.contexts, h), b.init, ws),
+        ws.len() == t.live.xs[h].group.round + 1,
+        ws.last() == t.live.xs[h].group.warp,
+    decreases done.len(),
+{
+    hide(packet::handles);
+    hide(packet::service);
+    hide(super::super::service);
+    hide(memory::history);
+    if done.len() == 0 {
+        let ws = seq![rounds::start(b.init)];
+        assert(memory::history(b.lines, grouped::members(b.contexts, h), b.init, ws)) by {
+            reveal(memory::history);
+        }
+        ws
+    } else {
+        let prev = run::steps(l, p, b, q, run::empty(z), done.drop_last())->Some_0;
+        let ws = lemma_trace(l, p, b, q, z, done.drop_last(), prev, h);
+        lemma_extend(l, p, b, q, prev.live, done.last(), t.live, h, ws)
+    }
+}
+
+/// The same lane-local byte frame and ordered global events hold at every
+/// successful prefix, including for nonleaders and already retired warps.
+pub proof fn lemma_lane_memory(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    b: Cta,
+    q: Requests,
+    z: Live,
+    done: Seq<int>,
+    t: run::Trace,
+    h: int,
+    lane: int,
+    a: int,
+) -> (last: Option<int>)
+    requires
+        z.xs.len() == b.warps,
+        forall|i: int| 0 <= i < z.xs.len() ==> #[trigger] z.xs[i] == start(b.init),
+        run::steps(l, p, b, q, run::empty(z), done) == Some(t),
+        spec_state_well_formed(b.init),
+        0 <= h < b.warps,
+        0 <= lane < 32,
+    ensures
+        t.live.xs.len() == b.warps,
+        outcome::lane_memory(b, t.live.xs[h].group, lane, a, last),
+{
+    hide(run::steps);
+    hide(memory::history);
+    hide(outcome::lane_memory);
+    let ws = lemma_trace(l, p, b, q, z, done, t, h);
+    outcome::lemma_project(b, h, ws, t.live.xs[h].group, lane, a)
 }
 
 } // verus!
