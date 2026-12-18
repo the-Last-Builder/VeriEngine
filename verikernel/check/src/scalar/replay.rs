@@ -25,6 +25,7 @@ pub mod epochs;
 pub(super) mod service;
 mod shuffle;
 pub(super) mod numerical;
+pub mod witness;
 
 verus! {
 
