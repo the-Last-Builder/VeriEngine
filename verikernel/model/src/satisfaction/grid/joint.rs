@@ -7,6 +7,8 @@ use crate::warp::rounds::{self, WarpState};
 use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::mul::*;
 
+pub mod memory;
+
 verus! {
 
 pub open spec fn members(contexts: Seq<ThreadContext>, g: int) -> Seq<ThreadContext>
