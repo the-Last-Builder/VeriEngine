@@ -7,6 +7,8 @@ use super::series::*;
 use super::*;
 use crate::opspec::value::exponential::*;
 
+pub mod weighted;
+
 verus! {
 
 impl Cut {
