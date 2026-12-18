@@ -28,6 +28,7 @@ pub mod float;
 pub mod gap;
 pub mod guidance;
 pub mod image;
+pub mod ledger;
 pub mod memory;
 pub mod outputs;
 pub mod registers;
@@ -603,7 +604,7 @@ mod tests {
         }
     }
 
-    fn inputs(arch: TargetArch) -> (OpSpec, CoreLaunch) {
+    pub(super) fn inputs(arch: TargetArch) -> (OpSpec, CoreLaunch) {
         let s = OpSpec {
             domain: Domain {
                 dims: vec![],
@@ -657,7 +658,7 @@ mod tests {
         (s, l)
     }
 
-    fn program(insts: Vec<KernelInst>) -> KernelProgram {
+    pub(super) fn program(insts: Vec<KernelInst>) -> KernelProgram {
         KernelProgram {
             reg_p_count: 0,
             reg_h_count: 0,
