@@ -232,7 +232,12 @@ spec fn transfer(
                 forall|i: int|
                     #![trigger b[i]]
                     0 <= i < 32 ==> placed::lane_transfer(
-                        k, &a[i], &b[i], thread_coords(&k.launch, (g * 32 + i) as nat), inst, relative,
+                        k,
+                        &a[i],
+                        &b[i],
+                        thread_coords(&k.launch, (g * 32 + i) as nat),
+                        inst,
+                        relative,
                     )
             }
         },
@@ -266,7 +271,11 @@ proof fn lemma_ordinary(
         static_f32(&k.contract),
         transfer(k, g, a, b, pc, dest, placement is Some),
         placement matches Some(p) ==> admissible(&k.launch, p) && placed::addresses(
-            k, p, contexts, a, pre,
+            k,
+            p,
+            contexts,
+            a,
+            pre,
         ),
         k.module.lines@[pc as int] matches FlatPtxLine::Inst { inst } ==> !(
         inst is ShflSyncBflyF32),
@@ -314,7 +323,12 @@ proof fn lemma_ordinary(
         &&& post.threads[i].pc == dest
         &&& b[i].represents(s, inp, contexts[i], post.threads[i], post.ideals[i], post.traces[i])
         &&& placement matches Some(p) ==> address::placed(
-            s, &k.launch, p, &b[i].addr, contexts[i], post.threads[i],
+            s,
+            &k.launch,
+            p,
+            &b[i].addr,
+            contexts[i],
+            post.threads[i],
         )
     } by {
         match lines[pc as int] {
@@ -336,19 +350,19 @@ proof fn lemma_ordinary(
             line => {
                 reveal(State::represents);
                 lemma_jump(
-                s,
-                &k.launch,
-                &a[i],
-                inp,
-                contexts[i],
-                pre.threads[i],
-                pre.ideals[i],
-                pre.traces[i],
-                lines,
-                n,
-                pc,
-                dest,
-                predicate(&a[i], line),
+                    s,
+                    &k.launch,
+                    &a[i],
+                    inp,
+                    contexts[i],
+                    pre.threads[i],
+                    pre.ideals[i],
+                    pre.traces[i],
+                    lines,
+                    n,
+                    pc,
+                    dest,
+                    predicate(&a[i], line),
                 );
             },
         }
@@ -620,12 +634,24 @@ fn advance(
                     !collective ==> forall|j: int|
                         #![trigger lanes@[j]]
                         0 <= j < i ==> placed::lane_transfer(
-                            k, &before[j], &lanes@[j], coords@[j], *inst, relative,
+                            k,
+                            &before[j],
+                            &lanes@[j],
+                            coords@[j],
+                            *inst,
+                            relative,
                         ),
                 decreases 32 - i,
             {
                 if !collective {
-                    if let Err(stop) = placed::advance_lane(k, &mut lanes[i], coords[i], inst, pc, relative) {
+                    if let Err(stop) = placed::advance_lane(
+                        k,
+                        &mut lanes[i],
+                        coords[i],
+                        inst,
+                        pc,
+                        relative,
+                    ) {
                         return Err(stop);
                     }
                 }
@@ -918,18 +944,39 @@ mod tests {
         let copy = Reg32 { id: 2 };
         let untouched = Reg32 { id: 3 };
         let mut p = program(vec![
-            ReadSpecial { dst_r: LIMIT, reg: SpecialReg::LaneId },
-            AddU32 { dst_r: R, lhs_r: LIMIT, rhs_u32: U32Operand::Reg { reg: R } },
-            MovU32 { dst_r: copy, src_u32: U32Operand::Reg { reg: R } },
+            ReadSpecial {
+                dst_r: LIMIT,
+                reg: SpecialReg::LaneId,
+            },
+            AddU32 {
+                dst_r: R,
+                lhs_r: LIMIT,
+                rhs_u32: U32Operand::Reg { reg: R },
+            },
+            MovU32 {
+                dst_r: copy,
+                src_u32: U32Operand::Reg { reg: R },
+            },
             MadLoU32 {
                 dst_r: copy,
                 a_r: LIMIT,
                 b_u32: U32Operand::Imm { val: 2 },
                 c_r: copy,
             },
-            AddU32 { dst_r: LIMIT, lhs_r: LIMIT, rhs_u32: U32Operand::Imm { val: 4 } },
-            AddU32 { dst_r: R, lhs_r: R, rhs_u32: U32Operand::Reg { reg: LIMIT } },
-            MovU32 { dst_r: R, src_u32: U32Operand::Reg { reg: untouched } },
+            AddU32 {
+                dst_r: LIMIT,
+                lhs_r: LIMIT,
+                rhs_u32: U32Operand::Imm { val: 4 },
+            },
+            AddU32 {
+                dst_r: R,
+                lhs_r: R,
+                rhs_u32: U32Operand::Reg { reg: LIMIT },
+            },
+            MovU32 {
+                dst_r: R,
+                src_u32: U32Operand::Reg { reg: untouched },
+            },
         ]);
         p.reg_r_count = 4;
         let mut k = lowered(p);
@@ -944,20 +991,31 @@ mod tests {
             elem_kind: SharedElemKind::B8,
         });
         let coords = std::array::from_fn(|i| coordinates(&k.launch, 32 + i as u64).unwrap());
-        let mut lanes: Vec<_> = coords.iter().map(|c| {
-            let mut a = State::new(&k.contract, &k.program, &k.launch, *c).unwrap();
-            assert!(install_base(&k.launch, &mut a.addr, R, 7));
-            for dst in [LIMIT, copy, untouched] {
-                assert!(install_packed(&mut a.addr, dst));
-            }
-            a
-        }).collect();
+        let mut lanes: Vec<_> = coords
+            .iter()
+            .map(|c| {
+                let mut a = State::new(&k.contract, &k.program, &k.launch, *c).unwrap();
+                assert!(install_base(&k.launch, &mut a.addr, R, 7));
+                for dst in [LIMIT, copy, untouched] {
+                    assert!(install_packed(&mut a.addr, dst));
+                }
+                a
+            })
+            .collect();
         let x = float::immediate(1f32.to_bits()).unwrap();
         let mut pairs = vec![vec![None, Some([x; 2]), Some([x; 2]), Some([x; 2])]; 32];
         let mut guide = Guide::empty();
         for pc in 0..6 {
             assert_eq!(
-                placed::advance(&mut guide, &k, &mut lanes, &mut pairs, &coords, pc, Ghost::assume_new()),
+                placed::advance(
+                    &mut guide,
+                    &k,
+                    &mut lanes,
+                    &mut pairs,
+                    &coords,
+                    pc,
+                    Ghost::assume_new()
+                ),
                 Ok(pc + 1)
             );
             for pair in &pairs {
@@ -967,11 +1025,25 @@ mod tests {
             }
         }
         for (i, a) in lanes.iter().enumerate() {
-            assert_eq!(relative(&k.launch, &a.addr, R), Some((7, 2 * i as u32 + 4)));
-            assert_eq!(relative(&k.launch, &a.addr, copy), Some((7, 3 * i as u32)));
+            assert_eq!(
+                relative(&k.launch, &a.addr, R, 1),
+                Some((7, 2 * i as u32 + 4))
+            );
+            assert_eq!(
+                relative(&k.launch, &a.addr, copy, 1),
+                Some((7, 3 * i as u32))
+            );
         }
         assert_eq!(
-            placed::advance(&mut guide, &k, &mut lanes, &mut pairs, &coords, 6, Ghost::assume_new()),
+            placed::advance(
+                &mut guide,
+                &k,
+                &mut lanes,
+                &mut pairs,
+                &coords,
+                6,
+                Ghost::assume_new()
+            ),
             Err(Stop::Address { pc: 6 })
         );
     }

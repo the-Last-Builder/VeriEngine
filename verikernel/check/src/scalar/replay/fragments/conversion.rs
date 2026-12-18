@@ -406,7 +406,7 @@ mod tests {
         let f = [Some(a), Some(b), None, immediate(f32::MAX.to_bits())];
         let mut row = Vec::new();
         assert!(!cast_lane(arch, &cast(0, 0, 1), &f, &mut addr, &mut row));
-        assert_eq!(shared::relative(&launch, &addr, dst), Some((7, 0)));
+        assert_eq!(shared::relative(&launch, &addr, dst, 1), Some((7, 0)));
         let prior = values::cast_pair(arch, b, a);
         row.extend([prior, prior]);
         for inst in [
@@ -424,12 +424,12 @@ mod tests {
             },
         ] {
             assert!(!cast_lane(arch, &inst, &f, &mut addr, &mut row));
-            assert_eq!(shared::relative(&launch, &addr, dst), Some((7, 0)));
+            assert_eq!(shared::relative(&launch, &addr, dst, 1), Some((7, 0)));
             check(row[0], a, b);
             check(row[1], a, b);
         }
         assert!(cast_lane(arch, &cast(0, 0, 1), &f, &mut addr, &mut row));
-        assert_eq!(shared::relative(&launch, &addr, dst), None);
+        assert_eq!(shared::relative(&launch, &addr, dst, 1), None);
         check(row[0], b, a);
     }
 }

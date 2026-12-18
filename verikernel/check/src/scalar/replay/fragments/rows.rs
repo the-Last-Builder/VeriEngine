@@ -1,9 +1,8 @@
 //! Check one relative row per provider lane before resolving the warp against
 //! a placement. The provider order is physical lane order, not address order.
-use crate::operands::find_shared_decl;
 use crate::scalar::address::{self, shared, AddrBank};
 use verikernel_model::ir::Reg32;
-use verikernel_model::launch::{placement::*, CoreLaunch, CoreSharedDecl};
+use verikernel_model::launch::{placement::*, CoreLaunch};
 use verikernel_model::operational::*;
 use verikernel_model::warp::{matrix as warp, rounds::*};
 use verimath_model::opspec::OpSpec;
@@ -42,16 +41,13 @@ pub fn provider(l: &CoreLaunch, bank: &AddrBank, addr: Reg32) -> (out: Option<(u
                 )
         },
 {
-    let (id, offset) = shared::relative(l, bank, addr)?;
-    let d = find_shared_decl(l, id)?;
-    if offset % 16 != 0 || offset as u64 + 16 > d.count as u64 {
+    let (id, offset) = shared::relative(l, bank, addr, 16)?;
+    if offset % 16 != 0 {
         return None;
     }
     proof {
-        let ids = l.shared_regions@.map_values(|d: CoreSharedDecl| d.region_id);
-        ids.index_of_first_ensures(id);
-        let i = ids.index_of_first(id)->Some_0;
-        assert(names(l.shared_regions@, id, i));
+        let i = choose|i: int| #[trigger]
+            names(l.shared_regions@, id, i) && offset + 16 <= l.shared_regions@[i].count;
         assert forall|s: &OpSpec, p: Placement, ctx: ThreadContext, pre: ThreadState| #[trigger]
             address::placed(s, l, p, bank, ctx, pre) && admissible(l, p) implies projected(
             l,
@@ -171,7 +167,7 @@ pub proof fn lemma_layout(
 mod tests {
     use super::*;
     use verikernel_model::ir::{KernelInst, U32Operand};
-    use verikernel_model::launch::{DimExpr, SharedElemKind, TargetArch};
+    use verikernel_model::launch::{CoreSharedDecl, DimExpr, SharedElemKind, TargetArch};
 
     #[test]
     fn layout_distinguishes_repeated_reads_from_overlapping_writes() {

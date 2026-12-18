@@ -1,7 +1,7 @@
 //! Issue one x4 instruction on a reached warp. Snapshot all provider rows
 //! before writing any destination, including an aliased address register.
 use super::fragments::{
-    exchange, providers,
+    exchange, providers, rows,
     shared::{self, addresses, events, Key, Shared},
     transfer, values,
 };
@@ -107,7 +107,6 @@ spec fn issued(
         l,
         a,
         addr,
-        !read,
         keys,
     )
     &&& shared::transfer(before.view(), after.view(), keys, data@, k, read)
@@ -168,7 +167,7 @@ pub(super) fn advance(
         KernelInst::LdMatrixX4B16 { addr_r, .. } => (*addr_r, false),
         _ => return false,
     };
-    let Some(keys) = providers::collect(l, lanes, addr, store) else { return false };
+    let Some(keys) = providers::collect(l, lanes, addr) else { return false };
     if pairs.len() != 32 {
         return false;
     }
@@ -263,7 +262,8 @@ proof fn lemma_rows(
     keys: Seq<Key>,
 ) -> (r: matrix::SharedRange)
     requires
-        providers::collected(l, a, addr, store, keys),
+        providers::collected(l, a, addr, keys),
+        rows::layout(keys, store),
         placement::admissible(l, p),
         full(pre),
         contexts.len() == 32,
@@ -824,6 +824,36 @@ mod tests {
         let mut w = Warp::new();
         w.pairs[31][1] = None;
         assert!(!w.issue(0, store(false)));
+    }
+
+    #[test]
+    fn store_refuses_overlapping_providers_and_mixed_symbols_before_staging() {
+        let mut w = Warp::new();
+        row(&w.l, &mut w.lanes[31], 31);
+        assert!(!w.issue(0, store(false)));
+        w.l.shared_regions.push(CoreSharedDecl {
+            region_id: 91,
+            name: b"second".to_vec(),
+            align_bytes: 16,
+            elem_bytes: 1,
+            count: 512,
+            is_extern: false,
+            elem_kind: SharedElemKind::B8,
+        });
+        w.l.static_smem_bytes = 1024;
+        assert!(tags::install_base(&w.l, &mut w.lanes[31].addr, ADDR, 91));
+        assert!(!w.issue(0, store(false)));
+        row(&w.l, &mut w.lanes[31], 0);
+        assert!(w.issue(0, store(false)));
+        for lane in &mut w.lanes {
+            assert!(tags::install_base(&w.l, &mut lane.addr, BASE, 91));
+        }
+        for (i, lane) in w.lanes.iter_mut().enumerate() {
+            row(&w.l, lane, i as u32);
+        }
+        assert!(w.issue(0, store(false)));
+        assert!(tags::install_base(&w.l, &mut w.lanes[31].addr, ADDR, 7));
+        assert!(!w.issue(1, load(false, ADDR)));
     }
 
     #[test]
