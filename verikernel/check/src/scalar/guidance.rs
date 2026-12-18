@@ -70,7 +70,7 @@ pub(super) struct Guide {
 impl Guide {
     pub(super) closed spec fn sound(&self, s: &OpSpec) -> bool {
         &&& self.work.dense_nodes + self.work.expanded_nodes <= super::WORK_LIMIT
-        &&& graph_ordered(s.math.nodes@) && static_f32(s) ==> forall|i: int|
+        &&& graph_ordered(s.math.nodes@) && static_vectors(s) ==> forall|i: int|
             0 <= i < self.checked@.len() ==> {
                 let item = #[trigger] self.checked@[i];
                 projects(s, item.row.value, item.row.index, item.reference)
@@ -213,7 +213,7 @@ impl Guide {
     ) -> (res: Option<Affine>)
         ensures
             old(self).sound(s) ==> final(self).sound(s),
-            old(self).sound(s) && graph_ordered(s.math.nodes@) && static_f32(s) && res is Some
+            old(self).sound(s) && graph_ordered(s.math.nodes@) && static_vectors(s) && res is Some
                 ==> projects(s, body, index, res->Some_0),
     {
         if body.output != 0 || body.node as usize >= s.math.nodes.len() {
