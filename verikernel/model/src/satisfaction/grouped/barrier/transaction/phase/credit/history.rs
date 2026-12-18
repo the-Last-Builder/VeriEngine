@@ -5,6 +5,8 @@
 //! permission, movement of data, publication, or eventual service.
 use super::*;
 
+pub mod generation;
+
 verus! {
 
 pub ghost enum Step {
