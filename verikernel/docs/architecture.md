@@ -11,7 +11,7 @@ VeriKernel separates human-reviewed declarative specifications from Verus-verifi
 | `verimath-model` | Exact numbers and completed reals, `OpSpec`, legality, definedness, effects, numeric semantics and general rounding theory. |
 | `verimath-check` | Finite arithmetic and bounds, rounding cells and algebraic algorithms, with their refinement proofs. |
 | `verikernel-model` | `launch::CoreLaunch`, `hardware` profiles and scalar and BF16 outcomes, virtual registers, target legality, lowering and encoding relations, execution and observations, satisfaction and warp fragments. |
-| `verikernel-format` | Structural `lower_ptx`, `encode_ptx` and `emit::lower_and_encode_ptx` with correspondence proofs. |
+| `verikernel-format` | Canonical launch bytes and structural `lower_ptx`, `encode_ptx` and `emit::lower_and_encode_ptx` with correspondence proofs. |
 | `verikernel-check` | Access binding, physical integer reasoning, layout, resource, span, operand and concurrency checks, target profile construction and conditional reduction bounds. |
 | `verikernel-cli` | Thin, untrusted input parsing and I/O: Rust math + manifest freezing, launch binding, straight-line PTX parsing and `INSPECT ONLY · not verified` output. |
 
@@ -21,7 +21,7 @@ Direct dependencies:
 
 - Each verified root uses `vstd`. `verimath-model` has no other dependency.
 - `verimath-check` and `verikernel-model` each add only `verimath-model`. Neither may depend on the other.
-- `verikernel-format` adds only `verikernel-model`. It cannot call either checker.
+- `verikernel-format` depends directly on both models. It cannot call either checker.
 - `verikernel-check` consumes both models, `verimath-check` and `verikernel-format`.
 - `cli` uses `verimath-model`, `verikernel-model`, `clap`, `serde`, `serde_json` (with `float_roundtrip` and `raw_value`) and `syn` (default features disabled, `full,parsing`). It does not depend on the checkers, format crate, either optional tool or VeriEngine.
 - `tools/ptx-dsl` has no dependencies, including in tests.
@@ -29,7 +29,9 @@ Direct dependencies:
 
 ## Structural lowering and canonical encoding
 
-[verikernel-format](../format/src/emit.rs) exposes three operations with no caller preconditions:
+[Launch freezing](../format/src/launch.rs) preserves the exact `CoreLaunch` fields, including target, names as raw bytes, declaration order, optional limits and tensor axes. `freeze_launch` writes an object tag `L`, version 1 and little-endian fields, with a 128 MiB limit including framing. `read_launch` accepts one complete encoding, rejects unknown tags, truncation and trailing bytes, and recovers all declaration fields. Canonical bytes do not establish launch validity. The byte cap is not a bound on decoded heap size.
+
+[PTX lowering](../format/src/emit.rs) exposes three operations with no caller preconditions:
 
 - `lower_ptx(&CoreLaunch, &KernelProgram) -> Result<VerifiedPtxModule, EmitError>`
 - `encode_ptx(&CoreLaunch, &KernelProgram) -> Result<Vec<u8>, EmitError>`

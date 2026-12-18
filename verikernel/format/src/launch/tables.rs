@@ -5,41 +5,6 @@ use vstd::prelude::*;
 
 verus! {
 
-// Encode the first element, then continue with the remaining elements. This
-// recursion exists only in the specification; both traversals are iterative.
-pub open spec fn items<T>(xs: Seq<T>, encode: spec_fn(T, Seq<u8>) -> Seq<u8>, t: Seq<u8>) -> Seq<u8>
-    decreases xs.len(),
-{
-    if xs.len() == 0 {
-        t
-    } else {
-        encode(xs[0], items(xs.skip(1), encode, t))
-    }
-}
-
-proof fn push_item<T>(xs: Seq<T>, x: T, encode: spec_fn(T, Seq<u8>) -> Seq<u8>, t: Seq<u8>)
-    ensures
-        items(xs.push(x), encode, t) == items(xs, encode, encode(x, t)),
-    decreases xs.len(),
-{
-    reveal_with_fuel(items, 2);
-    if xs.len() == 0 {
-        assert(xs.push(x).skip(1).len() == 0);
-    } else {
-        assert(xs.push(x).skip(1) =~= xs.skip(1).push(x));
-        push_item(xs.skip(1), x, encode, t);
-    }
-}
-
-proof fn next_item<T>(xs: Seq<T>, i: int, encode: spec_fn(T, Seq<u8>) -> Seq<u8>, t: Seq<u8>)
-    requires
-        0 <= i < xs.len(),
-    ensures
-        items(xs.skip(i), encode, t) == encode(xs[i], items(xs.skip(i + 1), encode, t)),
-{
-    assert(xs.skip(i).skip(1) =~= xs.skip(i + 1));
-}
-
 #[verifier::opaque]
 pub open spec fn axes(v: Seq<u32>, t: Seq<u8>) -> Seq<u8> {
     word(v.len() as u32, items(v, |x: u32, t: Seq<u8>| word(x, t), t))

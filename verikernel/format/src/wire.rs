@@ -230,4 +230,120 @@ pub(crate) fn get_blob(s: &[u8]) -> (r: Result<(Vec<u8>, &[u8]), WireError>)
     Ok((vstd::slice::slice_to_vec(head), rest))
 }
 
+pub open spec fn flag(v: bool, t: Seq<u8>) -> Seq<u8> {
+    match v {
+        false => tag(0, t),
+        true => tag(1, t),
+    }
+}
+
+pub(crate) fn put_flag(out: &mut Vec<u8>, v: bool, Ghost(t): Ghost<Seq<u8>>) -> (r: Result<
+    (),
+    WireError,
+>)
+    ensures
+        written(old(out)@, final(out)@, flag(v, t), t, true, r.is_ok()),
+{
+    match v {
+        false => { put_tag(out, 0, Ghost(t)) },
+        true => { put_tag(out, 1, Ghost(t)) },
+    }
+}
+
+pub(crate) fn get_flag(s: &[u8]) -> (r: Result<(bool, &[u8]), WireError>)
+    ensures
+        r is Ok ==> s@ == flag(r->Ok_0.0, r->Ok_0.1@),
+        forall|v: bool, t: Seq<u8>| s@ == #[trigger] flag(v, t) ==> decoded(r, v, t),
+{
+    let (b, s) = get_tag(s)?;
+    match b {
+        0 => { Ok((false, s)) },
+        1 => { Ok((true, s)) },
+        _ => Err(WireError::InvalidTag),
+    }
+}
+
+pub open spec fn optional_word(v: Option<u32>, t: Seq<u8>) -> Seq<u8> {
+    match v {
+        None => tag(0, t),
+        Some(n) => tag(1, word(n, t)),
+    }
+}
+
+pub(crate) fn put_optional_word(out: &mut Vec<u8>, v: Option<u32>, Ghost(t): Ghost<Seq<u8>>) -> (r:
+    Result<(), WireError>)
+    ensures
+        written(old(out)@, final(out)@, optional_word(v, t), t, true, r.is_ok()),
+{
+    match v {
+        None => { put_tag(out, 0, Ghost(t)) },
+        Some(n) => {
+            put_tag(out, 1, Ghost(word(n, t)))?;
+            put_word(out, n, Ghost(t))
+        },
+    }
+}
+
+pub(crate) fn get_optional_word(s: &[u8]) -> (r: Result<(Option<u32>, &[u8]), WireError>)
+    ensures
+        r is Ok ==> s@ == optional_word(r->Ok_0.0, r->Ok_0.1@),
+        forall|v: Option<u32>, t: Seq<u8>|
+            s@ == #[trigger] optional_word(v, t) ==> decoded(r, v, t),
+{
+    let (b, s) = get_tag(s)?;
+    match b {
+        0 => { Ok((None, s)) },
+        1 => {
+            let (n, s) = get_word(s)?;
+            Ok((Some(n), s))
+        },
+        _ => Err(WireError::InvalidTag),
+    }
+}
+
+// Encode the first element, then continue with the remaining elements. This
+// recursion exists only in the specification; both traversals are iterative.
+pub open spec fn items<T>(xs: Seq<T>, encode: spec_fn(T, Seq<u8>) -> Seq<u8>, t: Seq<u8>) -> Seq<u8>
+    decreases xs.len(),
+{
+    if xs.len() == 0 {
+        t
+    } else {
+        encode(xs[0], items(xs.skip(1), encode, t))
+    }
+}
+
+pub(crate) proof fn push_item<T>(
+    xs: Seq<T>,
+    x: T,
+    encode: spec_fn(T, Seq<u8>) -> Seq<u8>,
+    t: Seq<u8>,
+)
+    ensures
+        items(xs.push(x), encode, t) == items(xs, encode, encode(x, t)),
+    decreases xs.len(),
+{
+    reveal_with_fuel(items, 2);
+    if xs.len() == 0 {
+        assert(xs.push(x).skip(1).len() == 0);
+    } else {
+        assert(xs.push(x).skip(1) =~= xs.skip(1).push(x));
+        push_item(xs.skip(1), x, encode, t);
+    }
+}
+
+pub(crate) proof fn next_item<T>(
+    xs: Seq<T>,
+    i: int,
+    encode: spec_fn(T, Seq<u8>) -> Seq<u8>,
+    t: Seq<u8>,
+)
+    requires
+        0 <= i < xs.len(),
+    ensures
+        items(xs.skip(i), encode, t) == encode(xs[i], items(xs.skip(i + 1), encode, t)),
+{
+    assert(xs.skip(i).skip(1) =~= xs.skip(i + 1));
+}
+
 } // verus!

@@ -13,6 +13,7 @@ name = "verikernel_format"
 [dependencies]
 vstd.workspace = true
 verikernel-model.workspace = true
+verimath-model.workspace = true
 
 [lints]
 workspace = true
