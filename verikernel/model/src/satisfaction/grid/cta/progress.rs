@@ -104,8 +104,8 @@ pub open spec fn same_image(
         }
 }
 
-/// The logs need not be prefixes of the witnesses. In particular a different
-/// ready physical operation can be selected at any reached frontier of any block.
+/// Selection logs may differ. For packet code, each warp's instructions,
+/// sites and published rows still form a prefix of the ordered return.
 pub proof fn lemma_prefix(
     l: &CoreLaunch,
     p: &KernelProgram,
@@ -132,6 +132,20 @@ pub proof fn lemma_prefix(
                 &&& s[c].len() <= blocks[c].done.len()
                 &&& grouped::finished(service::groups(z.xs)) == full
                 &&& (z == blocks[c].end) == full
+                &&& needs_packet(b.lines) ==> {
+                    let place = (e.placements)(c);
+                    let q = (e.requests)(c);
+                    let t = realization::trace(l, place, b, q, s[c]);
+                    let end = realization::trace(l, place, b, q, blocks[c].done);
+                    &&& t is Some && end is Some
+                    &&& timeline::ordered(b, end->Some_0)
+                    &&& timeline::stamped(b, t->Some_0)
+                    &&& timeline::extension::extends(
+                        timeline::histories(b, t->Some_0),
+                        timeline::histories(b, end->Some_0),
+                    )
+                    &&& (t == end) == full
+                }
                 &&& !full ==> exists|g: int| barrier::warpgroup::ready(b, z.xs, g)
                 &&& forall|g: int| #[trigger]
                     barrier::warpgroup::ready(b, z.xs, g) <==> run(
@@ -145,7 +159,11 @@ pub proof fn lemma_prefix(
                     ) is Some
             },
 {
-    hide(realization::execute);
+    hide(realization::trace);
+    hide(needs_packet);
+    hide(timeline::ordered);
+    hide(timeline::stamped);
+    hide(timeline::extension::extends);
     hide(services);
     hide(barrier::fixed);
     hide(barrier::released);
@@ -156,6 +174,20 @@ pub proof fn lemma_prefix(
         &&& s[c].len() <= blocks[c].done.len()
         &&& grouped::finished(service::groups(z.xs)) == full
         &&& (z == blocks[c].end) == full
+        &&& needs_packet(b.lines) ==> {
+            let place = (e.placements)(c);
+            let q = (e.requests)(c);
+            let t = realization::trace(l, place, b, q, s[c]);
+            let end = realization::trace(l, place, b, q, blocks[c].done);
+            &&& t is Some && end is Some
+            &&& timeline::ordered(b, end->Some_0)
+            &&& timeline::stamped(b, t->Some_0)
+            &&& timeline::extension::extends(
+                timeline::histories(b, t->Some_0),
+                timeline::histories(b, end->Some_0),
+            )
+            &&& (t == end) == full
+        }
         &&& !full ==> exists|g: int| barrier::warpgroup::ready(b, z.xs, g)
         &&& forall|g: int| #[trigger]
             barrier::warpgroup::ready(b, z.xs, g) <==> run(
@@ -171,7 +203,14 @@ pub proof fn lemma_prefix(
         let r = blocks[c];
         let b = launch(l, p, members(l, contexts, c), mem);
         let z = run(l, p, contexts, mem, e, c, s[c])->Some_0;
-        outcome::lemma_prefix(l, (e.placements)(c), b, (e.requests)(c), r.done, r.end, s[c], z);
+        let place = (e.placements)(c);
+        let q = (e.requests)(c);
+        outcome::lemma_prefix(l, place, b, q, r.done, r.end, s[c], z);
+        if needs_packet(b.lines) {
+            let t = realization::trace(l, place, b, q, s[c])->Some_0;
+            let end = realization::trace(l, place, b, q, r.done)->Some_0;
+            outcome::prefix::lemma_ordered_prefix(l, place, b, q, r.done, end, s[c], t);
+        }
     }
     let t = logs(blocks);
     lemma_count(s, t);

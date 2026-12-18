@@ -130,6 +130,19 @@ pub open spec fn work_instruction(inst: KernelInst) -> bool {
         || inst is MmaSyncBf16M16N8K16
 }
 
+/// Packet ordering is a return obligation, not permission to execute a site.
+pub open spec fn packet_instruction(inst: KernelInst) -> bool {
+    grouped::barrier::warpgroup::collective(inst) || inst is FenceProxyAsyncSharedCta
+}
+
+pub open spec fn needs_packet(lines: Seq<FlatPtxLine>) -> bool {
+    exists|i: int|
+        0 <= i < lines.len() && match #[trigger] lines[i] {
+            FlatPtxLine::Inst { inst } => packet_instruction(inst),
+            _ => false,
+        }
+}
+
 pub open spec fn cta_instruction(inst: KernelInst) -> bool {
     inst is BarSync || work_instruction(inst)
 }
