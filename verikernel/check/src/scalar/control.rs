@@ -2,6 +2,7 @@
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::operational::*;
+use verikernel_model::satisfaction::{self, grouped::barrier::warpgroup};
 use vstd::prelude::*;
 
 verus! {
@@ -10,22 +11,32 @@ pub struct Table {
     positions: Vec<usize>,
     shuffle: bool,
     cta: bool,
+    packet: bool,
 }
 
 impl Table {
     pub closed spec fn bound(&self, lines: Seq<FlatPtxLine>) -> bool {
-        &&& self.cta == verikernel_model::satisfaction::needs_cta(lines)
-        &&& (self.cta || self.shuffle) == verikernel_model::satisfaction::has_joint_site(lines)
+        &&& self.packet == satisfaction::needs_packet(lines)
+        &&& self.cta == satisfaction::needs_cta(lines)
+        &&& (self.cta || self.shuffle) == satisfaction::has_joint_site(lines)
         &&& forall|id: u32|
             1 <= id <= self.positions.len() ==> spec_find_label(lines, id) == Some(
                 #[trigger] self.positions@[id - 1] as nat,
             )
     }
 
+    pub(super) fn has_packet(&self) -> (yes: bool)
+        ensures
+            forall|lines: Seq<FlatPtxLine>| #[trigger]
+                self.bound(lines) ==> yes == satisfaction::needs_packet(lines),
+    {
+        self.packet
+    }
+
     pub(super) fn cta(&self) -> (yes: bool)
         ensures
             forall|lines: Seq<FlatPtxLine>| #[trigger]
-                self.bound(lines) ==> yes == verikernel_model::satisfaction::needs_cta(lines),
+                self.bound(lines) ==> yes == satisfaction::needs_cta(lines),
     {
         self.cta
     }
@@ -34,9 +45,28 @@ impl Table {
     pub(super) fn joint(&self) -> (yes: bool)
         ensures
             forall|lines: Seq<FlatPtxLine>| #[trigger]
-                self.bound(lines) ==> yes == verikernel_model::satisfaction::has_joint_site(lines),
+                self.bound(lines) ==> yes == satisfaction::has_joint_site(lines),
     {
         self.cta || self.shuffle
+    }
+}
+
+/// Some means a packet; the bit distinguishes joint issue from a local proxy fence.
+pub(super) fn classify(inst: &KernelInst) -> (out: Option<bool>)
+    ensures
+        out is Some <==> satisfaction::packet_instruction(*inst),
+        out is Some <==> warpgroup::collective(*inst) || *inst is FenceProxyAsyncSharedCta,
+        out == Some(true) <==> warpgroup::collective(*inst),
+        out == Some(false) <==> *inst is FenceProxyAsyncSharedCta,
+{
+    match inst {
+        KernelInst::FenceProxyAsyncSharedCta => Some(false),
+        KernelInst::WgmmaFence
+        | KernelInst::WgmmaCommitGroup
+        | KernelInst::WgmmaWaitGroup { .. }
+        | KernelInst::WgmmaMmaAsyncSsBf16 { .. }
+        | KernelInst::WgmmaMmaAsyncRsBf16 { .. } => Some(true),
+        _ => None,
     }
 }
 
@@ -59,14 +89,18 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
     let mut i = 0usize;
     let mut shuffle = false;
     let mut cta = false;
+    let mut packet = false;
     while i < lines.len()
         invariant
             count <= i <= lines.len(),
+            packet == (exists|j: int|
+                0 <= j < i && match #[trigger] lines@[j] {
+                    FlatPtxLine::Inst { inst } => satisfaction::packet_instruction(inst),
+                    _ => false,
+                }),
             cta == (exists|j: int|
                 0 <= j < i && match #[trigger] lines@[j] {
-                    FlatPtxLine::Inst { inst } => verikernel_model::satisfaction::cta_instruction(
-                        inst,
-                    ),
+                    FlatPtxLine::Inst { inst } => satisfaction::cta_instruction(inst),
                     _ => false,
                 }),
             shuffle == (exists|j: int|
@@ -85,6 +119,9 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
                 if !cta && block_instruction(inst) {
                     cta = true;
                 }
+                if !packet && classify(inst).is_some() {
+                    packet = true;
+                }
             },
             _ => {},
         }
@@ -92,7 +129,7 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
     }
     let mut positions = Vec::<usize>::with_capacity(count);
     if count == 0 {
-        return Some(Table { positions, shuffle, cta });
+        return Some(Table { positions, shuffle, cta, packet });
     }
     while positions.len() < count
         invariant
@@ -149,7 +186,7 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
         }
         j += 1;
     }
-    Some(Table { positions, shuffle, cta })
+    Some(Table { positions, shuffle, cta, packet })
 }
 
 pub open spec fn transfer(
@@ -240,7 +277,62 @@ pub proof fn lemma_next(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operands::validate_program_regs_and_arch;
+    use crate::scalar::tests::{inputs, program};
+    use verikernel_format::emit::lower_ptx;
+    use verikernel_model::launch::{CmpOp, TargetArch};
     use FlatPtxLine::*;
+
+    #[test]
+    fn packet_scan_includes_untaken_sites_and_continues_past_barriers() {
+        use KernelInst::*;
+        let (_, mut launch) = inputs(TargetArch::Sm90a);
+        launch.block[0] = 128;
+        let r = Reg32 { id: 0 };
+        let pred = Pred { id: 0 };
+        for (arm, tail, packet) in [
+            (WgmmaFence, None, true),
+            (BarSync, Some(FenceProxyAsyncSharedCta), true),
+            (BarSync, None, false),
+        ] {
+            let mut p = program(vec![
+                MovU32 {
+                    dst_r: r,
+                    src_u32: U32Operand::Imm { val: 0 },
+                },
+                SetpU32 {
+                    dst_p: pred,
+                    op: CmpOp::Lt,
+                    lhs_r: r,
+                    rhs_u32: U32Operand::Imm { val: 0 },
+                },
+            ]);
+            p.reg_p_count = 1;
+            p.body.push(KernelStmt::If {
+                site_id: 102,
+                cond: pred,
+                then_body: vec![KernelStmt::Inst {
+                    site_id: 103,
+                    inst: arm,
+                }],
+                else_body: vec![],
+            });
+            if let Some(inst) = tail {
+                p.body.push(KernelStmt::Inst { site_id: 104, inst });
+            }
+            validate_program_regs_and_arch(&p, &launch).unwrap();
+            let lines = lower_ptx(&launch, &p).unwrap().lines;
+            let table = build(&lines).unwrap();
+            assert_eq!(table.has_packet(), packet);
+            let skip = next(&table, &lines, 2, Some(false)).unwrap();
+            assert!(skip > 3 && matches!(lines[skip], Label { .. }));
+            assert_eq!(next(&table, &lines, 2, Some(true)), Some(3));
+            assert_eq!(next(&table, &lines, skip, None), Some(skip + 1));
+            if matches!(lines[3], Inst { inst: BarSync }) {
+                assert!(table.cta() && table.joint());
+            }
+        }
+    }
 
     fn conditional(target_label: u32, negated: bool) -> FlatPtxLine {
         BranchIf {
