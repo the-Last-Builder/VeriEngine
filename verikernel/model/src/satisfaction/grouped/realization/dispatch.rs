@@ -5,6 +5,8 @@ use crate::launch::placement::Placement;
 use crate::satisfaction::grouped;
 use crate::warp::retirement;
 
+pub mod run;
+
 verus! {
 
 pub open spec fn apply(
