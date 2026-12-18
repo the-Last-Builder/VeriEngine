@@ -19,6 +19,7 @@ use vstd::prelude::*;
 
 pub mod fragments;
 pub mod group;
+pub mod epochs;
 mod shuffle;
 
 verus! {
