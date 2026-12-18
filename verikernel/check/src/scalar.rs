@@ -24,6 +24,7 @@ pub mod assembly;
 pub mod body;
 pub mod compare;
 pub mod completion;
+ pub mod control;
 pub mod coverage;
 pub mod disagreement;
 pub mod events;
