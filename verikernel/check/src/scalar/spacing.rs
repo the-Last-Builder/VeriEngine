@@ -1,4 +1,5 @@
 //! A reference outside every F32 result's closed tolerance interval at all ones.
+use super::guidance::Guide;
 use super::{coverage, gap};
 use verikernel_model::effects::*;
 use verikernel_model::ir::KernelProgram;
@@ -87,8 +88,11 @@ pub open spec fn impossible(s: &OpSpec, oi: int, c: Cell) -> bool {
 
 /// False is inconclusive. In particular, a relative allowance cannot simply be
 /// dropped when proving a violation, regardless of which scale it uses.
-pub fn excludes(s: &OpSpec, oi: usize, c: Cell) -> (ok: bool)
+pub(super) fn excludes(guide: &mut Guide, s: &OpSpec, oi: usize, c: Cell) -> (ok: bool)
+    requires
+        old(guide).sound(s),
     ensures
+        final(guide).sound(s),
         ok && spec_valid(s) && static_f32(s) && oi < s.math.outputs@.len()
             && s.math.outputs@[oi as int].target == c.buffer && coverage::declared(s, c)
             ==> impossible(s, oi as int, c),
@@ -109,7 +113,7 @@ pub fn excludes(s: &OpSpec, oi: usize, c: Cell) -> (ok: bool)
         return false;
     }
     let body = s.math.outputs[oi].body;
-    let Some(v) = formula(s, body, c.index) else {
+    let Some(v) = guide.reference(s, body, c.index, None) else {
         return false;
     };
     let x = if let Some(source) = v.variable {
@@ -281,18 +285,28 @@ mod tests {
     #[test]
     fn halfway_requires_strict_exclusion_from_the_resolved_budget() {
         let mut s = increment();
-        assert!(excludes(&s, 0, CELL));
+        assert!(excludes(&mut Guide::empty(), &s, 0, CELL));
         s.numerics.output_tolerance[1] = Some(budget(-24, 0));
-        assert!(!excludes(&s, 0, CELL));
+        assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
         s.numerics.output_tolerance[1] = Some(budget(-25, 1));
-        assert!(!excludes(&s, 0, CELL));
+        assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
     }
 
     #[test]
     fn only_an_actual_output_cell_can_witness_failure() {
         let s = increment();
-        assert!(!excludes(&s, 1, CELL));
-        assert!(!excludes(&s, 0, Cell { buffer: 0, ..CELL }));
-        assert!(!excludes(&s, 0, Cell { index: 3, ..CELL }));
+        assert!(!excludes(&mut Guide::empty(), &s, 1, CELL));
+        assert!(!excludes(
+            &mut Guide::empty(),
+            &s,
+            0,
+            Cell { buffer: 0, ..CELL }
+        ));
+        assert!(!excludes(
+            &mut Guide::empty(),
+            &s,
+            0,
+            Cell { index: 3, ..CELL }
+        ));
     }
 }

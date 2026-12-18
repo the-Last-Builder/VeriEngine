@@ -147,11 +147,16 @@ pub open spec fn covered(s: &OpSpec, writes: Seq<Cell>) -> bool {
     &&& forall|c: Cell| required(s, c) ==> #[trigger] writes.contains(c)
 }
 
-fn range_present(writes: &Vec<Cell>, buffer: u32, start: u64, end: u64) -> (ok: bool)
+fn range_present(writes: &Vec<Cell>, buffer: u32, start: u64, end: u64) -> (res: Result<(), Cell>)
     requires
         start <= end <= 4294967296,
     ensures
-        ok ==> forall|c: Cell|
+        res is Err ==> {
+            let c = res->Err_0;
+            &&& c.buffer == buffer && start <= c.index < end
+            &&& !writes@.contains(c)
+        },
+        res is Ok ==> forall|c: Cell|
             c.buffer == buffer && start <= c.index < end ==> #[trigger] writes@.contains(c),
 {
     let mut i = start;
@@ -162,22 +167,30 @@ fn range_present(writes: &Vec<Cell>, buffer: u32, start: u64, end: u64) -> (ok: 
                 c.buffer == buffer && start <= c.index < i ==> #[trigger] writes@.contains(c),
         decreases end - i,
     {
-        if !contains(writes, Cell { buffer, index: i as u32 }) {
-            return false;
+        let cell = Cell { buffer, index: i as u32 };
+        if !contains(writes, cell) {
+            return Err(cell);
         }
         i += 1;
     }
-    true
+    Ok(())
 }
 
-/// Charge required cells against actual stores before looking them up. Even
-/// a vector of length 2^32 cannot force a long scan of an undersized ledger.
-pub fn complete(s: &OpSpec, writes: &Vec<Cell>) -> (ok: bool)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gap {
+    Missing(Cell),
+    Inconsistent,
+}
+
+/// Search at most one coordinate past the remaining number of stores, even
+/// when an output declares 2^32 words. A missing address is not a verdict.
+pub fn complete(s: &OpSpec, writes: &Vec<Cell>) -> (res: Result<(), Gap>)
     ensures
-        ok ==> covered(s, writes@),
+        res is Ok ==> covered(s, writes@),
+        res matches Err(Gap::Missing(c)) ==> required(s, c) && !writes@.contains(c),
 {
     if !supported(s) {
-        return false;
+        return Err(Gap::Inconsistent);
     }
     let mut remaining = writes.len() as u64;
     let mut b = 0;
@@ -194,7 +207,7 @@ pub fn complete(s: &OpSpec, writes: &Vec<Cell>) -> (ok: bool)
                 assert(static_f32_buffer(&s.domain.buffers@[b as int]));
             }
             let Extent::Const { val } = &s.domain.buffers[b].shape[0] else {
-                return false;
+                return Err(Gap::Inconsistent);
             };
             let start = if s.effects.null_slot_protected[b] {
                 1u64
@@ -202,14 +215,26 @@ pub fn complete(s: &OpSpec, writes: &Vec<Cell>) -> (ok: bool)
                 0u64
             };
             let count = *val - start;
-            if count > remaining || !range_present(writes, b as u32, start, *val) {
-                return false;
+            let end = if count > remaining {
+                start + remaining + 1
+            } else {
+                *val
+            };
+            if let Err(cell) = range_present(writes, b as u32, start, end) {
+                return Err(Gap::Missing(cell));
+            }
+            if count > remaining {
+                return Err(Gap::Inconsistent);
             }
             remaining -= count;
         }
         b += 1;
     }
-    remaining == 0
+    if remaining == 0 {
+        Ok(())
+    } else {
+        Err(Gap::Inconsistent)
+    }
 }
 
 pub open spec fn written(
@@ -490,14 +515,14 @@ mod tests {
         }
         assert!(record(&s, &mut w, cell(2, 2), false));
         assert!(!record(&s, &mut w, cell(2, 2), true));
-        assert!(!complete(&s, &w));
-        assert!(!complete(
-            &s,
-            &vec![cell(2, 2), cell(1, 1), cell(1, 0), cell(2, 2)]
-        ));
+        assert_eq!(complete(&s, &w), Err(Gap::Missing(cell(2, 1))));
+        assert_eq!(
+            complete(&s, &vec![cell(2, 2), cell(1, 1), cell(1, 0), cell(2, 2)]),
+            Err(Gap::Missing(cell(2, 1)))
+        );
         assert!(record(&s, &mut w, cell(2, 1), true));
         assert_eq!(w, [cell(2, 2), cell(1, 1), cell(1, 0), cell(2, 1)]);
-        assert!(complete(&s, &w));
+        assert_eq!(complete(&s, &w), Ok(()));
     }
 
     #[test]
@@ -506,7 +531,7 @@ mod tests {
         s.effects.access[0] = Access::Out;
         let mut w = empty();
         assert!(record(&s, &mut w, cell(0, u32::MAX), true));
-        assert!(!complete(&s, &w));
+        assert_eq!(complete(&s, &w), Err(Gap::Missing(cell(0, 0))));
         s.domain.buffers[0].shape[0] = Extent::Const {
             val: (1u64 << 32) + 1,
         };
@@ -514,6 +539,6 @@ mod tests {
         s.domain.buffers[0].shape[0] = Extent::Const { val: 1 };
         s.effects.null_slot_protected.pop();
         assert!(!record(&s, &mut w, cell(2, 0), true));
-        assert!(!complete(&s, &w));
+        assert_eq!(complete(&s, &w), Err(Gap::Inconsistent));
     }
 }

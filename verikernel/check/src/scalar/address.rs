@@ -329,56 +329,71 @@ pub closed spec fn transfer(
         }
 }
 
-/// Read all sources before replacing the destination. False is inconclusive.
-pub fn step(s: &OpSpec, bank: &mut AddrBank, inst: &KernelInst) -> (ok: bool)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Issue {
+    Unresolved,
+    Unsupported,
+}
+
+/// Read all sources before replacing the destination. Neither kind of
+/// rejection is an execution counterexample.
+pub(super) fn step(s: &OpSpec, bank: &mut AddrBank, inst: &KernelInst) -> (result: Result<
+    (),
+    Issue,
+>)
     ensures
-        ok ==> transfer(s, old(bank), final(bank), *inst),
+        result is Ok ==> transfer(s, old(bank), final(bank), *inst),
 {
-    match inst {
+    let resolved = match inst {
         KernelInst::LoadParamU64 { dst_rd, param_id } => {
             let Some(w) = pointer(s, *param_id, 0) else {
-                return false;
+                return Err(Issue::Unresolved);
             };
             write_rd(s, bank, *dst_rd, w)
         },
         KernelInst::ReadSpecial { dst_r, reg } => write_r(s, bank, *dst_r, special(*reg)),
         KernelInst::MovU32 { dst_r, src_u32 } => {
             let Some(n) = read_r(bank, *src_u32) else {
-                return false;
+                return Err(Issue::Unresolved);
             };
             write_r(s, bank, *dst_r, n)
         },
         KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => {
             let Some(a) = read_r(bank, U32Operand::Reg { reg: *lhs_r }) else {
-                return false;
+                return Err(Issue::Unresolved);
             };
             let Some(b) = read_r(bank, *rhs_u32) else {
-                return false;
+                return Err(Issue::Unresolved);
             };
             write_rd(s, bank, *dst_rd, Word::Integer(wide(a, b)))
         },
         KernelInst::AddU64Imm { dst_rd, lhs_rd, imm64 } => {
             let Some(a) = read_rd(bank, *lhs_rd) else {
-                return false;
+                return Err(Issue::Unresolved);
             };
             let Some(w) = add(s, a, Word::Integer(*imm64)) else {
-                return false;
+                return Err(Issue::Unresolved);
             };
             write_rd(s, bank, *dst_rd, w)
         },
         KernelInst::AddU64 { dst_rd, lhs_rd, rhs_rd } => {
             let Some(a) = read_rd(bank, *lhs_rd) else {
-                return false;
+                return Err(Issue::Unresolved);
             };
             let Some(b) = read_rd(bank, *rhs_rd) else {
-                return false;
+                return Err(Issue::Unresolved);
             };
             let Some(w) = add(s, a, b) else {
-                return false;
+                return Err(Issue::Unresolved);
             };
             write_rd(s, bank, *dst_rd, w)
         },
-        _ => false,
+        _ => return Err(Issue::Unsupported),
+    };
+    if resolved {
+        Ok(())
+    } else {
+        Err(Issue::Unresolved)
     }
 }
 
@@ -524,17 +539,20 @@ mod tests {
             lhs_rd: BASE,
             imm64,
         };
-        assert!(step(
-            &s,
-            &mut bank,
-            &LoadParamU64 {
-                dst_rd: BASE,
-                param_id: 0
-            }
-        ));
-        assert!(step(&s, &mut bank, &advance(3)));
+        assert_eq!(
+            step(
+                &s,
+                &mut bank,
+                &LoadParamU64 {
+                    dst_rd: BASE,
+                    param_id: 0
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(step(&s, &mut bank, &advance(3)), Ok(()));
         assert_eq!(cell(&bank, BASE), None);
-        assert!(step(&s, &mut bank, &advance(1)));
+        assert_eq!(step(&s, &mut bank, &advance(1)), Ok(()));
         assert_eq!(
             cell(&bank, BASE),
             Some(Cell {
@@ -542,8 +560,11 @@ mod tests {
                 index: 1
             })
         );
-        assert!(!step(&s, &mut bank, &advance(4)));
-        assert!(!step(&s, &mut bank, &advance(u64::MAX - 3)));
+        assert_eq!(step(&s, &mut bank, &advance(4)), Err(Issue::Unresolved));
+        assert_eq!(
+            step(&s, &mut bank, &advance(u64::MAX - 3)),
+            Err(Issue::Unresolved)
+        );
     }
 
     #[test]
@@ -555,33 +576,42 @@ mod tests {
             lhs_r: R,
             rhs_u32: U32Operand::Imm { val: 4 },
         };
-        assert!(!step(&s, &mut bank, &product));
-        assert!(step(
-            &s,
-            &mut bank,
-            &LoadParamU64 {
-                dst_rd: BASE,
-                param_id: 1
-            }
-        ));
-        assert!(step(
-            &s,
-            &mut bank,
-            &MovU32 {
-                dst_r: R,
-                src_u32: U32Operand::Imm { val: u32::MAX }
-            }
-        ));
-        assert!(step(&s, &mut bank, &product));
-        assert!(step(
-            &s,
-            &mut bank,
-            &AddU64 {
-                dst_rd: TMP,
-                lhs_rd: TMP,
-                rhs_rd: BASE
-            }
-        ));
+        assert_eq!(step(&s, &mut bank, &product), Err(Issue::Unresolved));
+        assert_eq!(
+            step(
+                &s,
+                &mut bank,
+                &LoadParamU64 {
+                    dst_rd: BASE,
+                    param_id: 1
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            step(
+                &s,
+                &mut bank,
+                &MovU32 {
+                    dst_r: R,
+                    src_u32: U32Operand::Imm { val: u32::MAX }
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(step(&s, &mut bank, &product), Ok(()));
+        assert_eq!(
+            step(
+                &s,
+                &mut bank,
+                &AddU64 {
+                    dst_rd: TMP,
+                    lhs_rd: TMP,
+                    rhs_rd: BASE
+                }
+            ),
+            Ok(())
+        );
         assert_eq!(
             cell(&bank, TMP),
             Some(Cell {
@@ -589,42 +619,54 @@ mod tests {
                 index: u32::MAX
             })
         );
-        assert!(step(
-            &s,
-            &mut bank,
-            &LoadParamU64 {
-                dst_rd: BASE,
-                param_id: 0
-            }
-        ));
-        assert!(!step(
-            &s,
-            &mut bank,
-            &AddU64 {
-                dst_rd: BASE,
-                lhs_rd: BASE,
-                rhs_rd: TMP
-            }
-        ));
-        assert!(step(
-            &s,
-            &mut bank,
-            &ReadSpecial {
-                dst_r: R,
-                reg: SpecialReg::NCtaIdZ
-            }
-        ));
-        assert!(step(&s, &mut bank, &product));
+        assert_eq!(
+            step(
+                &s,
+                &mut bank,
+                &LoadParamU64 {
+                    dst_rd: BASE,
+                    param_id: 0
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            step(
+                &s,
+                &mut bank,
+                &AddU64 {
+                    dst_rd: BASE,
+                    lhs_rd: BASE,
+                    rhs_rd: TMP
+                }
+            ),
+            Err(Issue::Unresolved)
+        );
+        assert_eq!(
+            step(
+                &s,
+                &mut bank,
+                &ReadSpecial {
+                    dst_r: R,
+                    reg: SpecialReg::NCtaIdZ
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(step(&s, &mut bank, &product), Ok(()));
         assert_eq!(cell(&bank, TMP), None);
-        assert!(step(
-            &s,
-            &mut bank,
-            &AddU64 {
-                dst_rd: BASE,
-                lhs_rd: BASE,
-                rhs_rd: TMP
-            }
-        ));
+        assert_eq!(
+            step(
+                &s,
+                &mut bank,
+                &AddU64 {
+                    dst_rd: BASE,
+                    lhs_rd: BASE,
+                    rhs_rd: TMP
+                }
+            ),
+            Ok(())
+        );
         assert_eq!(
             cell(&bank, BASE),
             Some(Cell {
@@ -638,30 +680,39 @@ mod tests {
     fn foreign_parameters_and_registers_are_not_rebound() {
         let s = vectors();
         let mut bank = empty(1, 1);
-        assert!(!step(
-            &s,
-            &mut bank,
-            &LoadParamU64 {
-                dst_rd: TMP,
-                param_id: 2
-            }
-        ));
-        assert!(!step(
-            &s,
-            &mut bank,
-            &LoadParamU64 {
-                dst_rd: BASE,
-                param_id: 0
-            }
-        ));
-        assert!(!step(
-            &s,
-            &mut bank,
-            &MovU32 {
-                dst_r: Reg32 { id: 0 },
-                src_u32: U32Operand::Reg { reg: R }
-            }
-        ));
+        assert_eq!(
+            step(
+                &s,
+                &mut bank,
+                &LoadParamU64 {
+                    dst_rd: TMP,
+                    param_id: 2
+                }
+            ),
+            Err(Issue::Unresolved)
+        );
+        assert_eq!(
+            step(
+                &s,
+                &mut bank,
+                &LoadParamU64 {
+                    dst_rd: BASE,
+                    param_id: 0
+                }
+            ),
+            Err(Issue::Unresolved)
+        );
+        assert_eq!(
+            step(
+                &s,
+                &mut bank,
+                &MovU32 {
+                    dst_r: Reg32 { id: 0 },
+                    src_u32: U32Operand::Reg { reg: R }
+                }
+            ),
+            Err(Issue::Unresolved)
+        );
         assert_eq!(cell(&bank, TMP), None);
         assert_eq!(cell(&bank, BASE), None);
     }

@@ -292,24 +292,30 @@ mod tests {
         };
         let mut addr = address::empty(0, 4);
         for dst_rd in [INPUT, STATE, OUTPUT] {
-            assert!(address::step(
+            assert_eq!(
+                address::step(
+                    &s,
+                    &mut addr,
+                    &LoadParamU64 {
+                        dst_rd,
+                        param_id: dst_rd.id
+                    }
+                ),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            address::step(
                 &s,
                 &mut addr,
-                &LoadParamU64 {
-                    dst_rd,
-                    param_id: dst_rd.id
+                &AddU64Imm {
+                    dst_rd: SLOT,
+                    lhs_rd: STATE,
+                    imm64: 4
                 }
-            ));
-        }
-        assert!(address::step(
-            &s,
-            &mut addr,
-            &AddU64Imm {
-                dst_rd: SLOT,
-                lhs_rd: STATE,
-                imm64: 4
-            }
-        ));
+            ),
+            Ok(())
+        );
         (s, addr)
     }
 

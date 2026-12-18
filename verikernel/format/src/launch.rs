@@ -322,7 +322,7 @@ mod tests {
         for offset in [2, 52, 56, 60] {
             let mut bad = bytes;
             bad[offset..offset + 4].fill(0xff);
-            assert_eq!(read_launch(&bad), Err(WireError::Capacity));
+            assert_eq!(read_launch(&bad), Err(WireError::Truncated));
         }
     }
 

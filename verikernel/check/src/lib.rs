@@ -1,4 +1,5 @@
-//! Verified physical program and launch checks. No operation here authorizes assembly.
+//! Checked scalar kernels over canonical inputs and lower-level proof algorithms.
+//! `verify` can authorize PTX bytes for its supported domain, not assembly or deployment.
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg_attr(
@@ -42,3 +43,6 @@ pub mod swizzle;
 pub mod sym_int;
 
 pub use access::{bind_ptx, BoundPtx};
+pub use scalar::guidance::Work;
+pub use scalar::truth::Violation;
+pub use scalar::verdict::{verify, CheckedKernel, Pending, Report, Verdict};

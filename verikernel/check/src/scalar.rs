@@ -24,6 +24,7 @@ pub mod coverage;
 pub mod disagreement;
 pub mod float;
 pub mod gap;
+pub mod guidance;
 pub mod image;
 pub mod memory;
 pub mod outputs;
@@ -417,10 +418,60 @@ fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
     Ok((ast, bytes))
 }
 
+/// Work limits for this scalar algorithm only, not restrictions on the
+/// canonical formats or the independent execution relation.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Limit {
+    SpecBytes,
+    ProgramBytes,
+    LaunchBytes,
+    Projection,
+    Parameter { index: usize },
+}
+
+const WORK_LIMIT: usize = 16_777_216;
+
+// Bound output visits and frame-to-text growth *before* repeated name
+// comparisons, PTX encoding, register allocation or replay. All accepted
+// bodies are flat; one source statement emits one line, plus the final Ret.
+fn capacity(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (out: Result<usize, Limit>) {
+    let Some(lines) = p.body.len().checked_add(1) else {
+        return Err(Limit::Projection);
+    };
+    let Some(visits) = lines.checked_add(s.domain.buffers.len()) else {
+        return Err(Limit::Projection);
+    };
+    let Some(width) = lines.checked_add(s.math.nodes.len()) else {
+        return Err(Limit::Projection);
+    };
+    let Some(work) = visits.checked_mul(width) else {
+        return Err(Limit::Projection);
+    };
+    if work > WORK_LIMIT {
+        return Err(Limit::Projection);
+    }
+    let mut i = 0;
+    while i < l.params.len()
+        invariant
+            i <= l.params.len(),
+        decreases l.params.len() - i,
+    {
+        let Some(chars) = visits.checked_mul(l.params[i].name.len()) else {
+            return Err(Limit::Parameter { index: i });
+        };
+        if chars > WORK_LIMIT {
+            return Err(Limit::Parameter { index: i });
+        }
+        i += 1;
+    }
+    Ok(visits)
+}
+
 /// The source of a preparation failure. Resource limits and missing support
 /// are not evidence of a malformed input or a behavior that violates the spec.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum PrepareError {
+    WorkLimit(Limit),
     Spec(WireError),
     Program(WireError),
     Launch(WireError),
@@ -432,6 +483,8 @@ pub enum PrepareError {
 
 /// Decoded inputs and their derived views. This is ordinary data, not a verdict.
 pub struct Prepared {
+    /// Maximum cells for a separate all-output definedness check.
+    pub max_cells: usize,
     pub contract: OpSpec,
     pub program: KernelProgram,
     pub launch: CoreLaunch,
@@ -463,6 +516,15 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
     ensures
         res is Ok ==> res->Ok_0.bound(s@, p@, l@),
 {
+    if s.len() > WORK_LIMIT {
+        return Err(PrepareError::WorkLimit(Limit::SpecBytes));
+    }
+    if p.len() > WORK_LIMIT {
+        return Err(PrepareError::WorkLimit(Limit::ProgramBytes));
+    }
+    if l.len() > WORK_LIMIT {
+        return Err(PrepareError::WorkLimit(Limit::LaunchBytes));
+    }
     let contract = match read_spec(s) {
         Ok(v) => v,
         Err(e) => return Err(PrepareError::Spec(e)),
@@ -485,11 +547,15 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
     if !supports_static_f32(&contract) {
         return Err(PrepareError::UnsupportedDomain);
     }
+    let max_cells = match capacity(&contract, &program, &launch) {
+        Ok(n) => n,
+        Err(limit) => return Err(PrepareError::WorkLimit(limit)),
+    };
     let (module, ptx) = match lower(&contract, &program, &launch) {
         Ok(pair) => pair,
         Err(e) => return Err(PrepareError::Lower(e)),
     };
-    Ok(Prepared { contract, program, launch, outputs, module, ptx })
+    Ok(Prepared { max_cells, contract, program, launch, outputs, module, ptx })
 }
 
 } // verus!
@@ -729,12 +795,12 @@ mod tests {
                     &freeze_launch(&l).unwrap(),
                 )
                 .unwrap();
-                let run = replay::replay(&frozen).unwrap();
+                let run = replay::replay(&mut guidance::Guide::empty(), &frozen).unwrap();
                 let cell = |buffer| verimath_check::numerics::affine::Cell { buffer, index: 0 };
                 assert_eq!(run.steps, p.body.len());
                 assert_eq!(run.writes, [cell(1)]);
                 assert_eq!(run.values[0].ideal.variable, Some(cell(0)));
-                assert!(coverage::complete(&s, &run.writes));
+                assert_eq!(coverage::complete(&s, &run.writes), Ok(()));
                 assert_eq!(frozen.outputs, [None, Some(0)]);
                 assert_eq!(frozen.ptx, verikernel_format::encode_ptx(&l, &p).unwrap());
                 let ast = frozen.module;
@@ -761,11 +827,17 @@ mod tests {
         let b = freeze_launch(&l).unwrap();
         let run = |insts| {
             let p = freeze_program(&program(insts)).unwrap();
-            replay::replay(&prepare(&a, &p, &b).unwrap())
+            replay::replay(&mut guidance::Guide::empty(), &prepare(&a, &p, &b).unwrap())
         };
         let state = run(vec![]).unwrap();
         assert_eq!(state.steps, 0);
-        assert!(!coverage::complete(&s, &state.writes));
+        assert_eq!(
+            coverage::complete(&s, &state.writes),
+            Err(coverage::Gap::Missing(Cell {
+                buffer: 1,
+                index: 0
+            }))
+        );
         let first = LoadParamU64 {
             dst_rd: RD,
             param_id: 0,
@@ -922,7 +994,7 @@ mod tests {
             let sb = freeze_spec(&s).unwrap();
             let pb = freeze_program(&p).unwrap();
             let lb = freeze_launch(&l).unwrap();
-            let Verdict::Pass(k) = verify(&sb, &pb, &lb) else {
+            let Verdict::Pass(k) = verify(&sb, &pb, &lb, None).verdict else {
                 panic!("valid affine pair")
             };
             assert_eq!(k.emit(), verikernel_format::encode_ptx(&l, &p).unwrap());
@@ -930,12 +1002,12 @@ mod tests {
             // Dropping half an ulp would fit this budget at zero. Exact algebra still fails.
             let (_, wrong, _) = affine_pair(arch, 0);
             let wb = freeze_program(&wrong).unwrap();
-            assert!(matches!(verify(&sb, &wb, &lb),
+            assert!(matches!(verify(&sb, &wb, &lb, None).verdict,
                 Verdict::Fail(Violation::IdealAtZero { output: 0, cell, steps: 13 }) if cell == expected));
             // One plus half an ulp is not within a quarter ulp of any F32.
             s.numerics.output_tolerance[2] = Some(bounded(-25));
             let tight = freeze_spec(&s).unwrap();
-            assert!(matches!(verify(&tight, &pb, &lb),
+            assert!(matches!(verify(&tight, &pb, &lb, None).verdict,
                 Verdict::Fail(Violation::NoWordAtOne { output: 0, cell }) if cell == expected));
         }
     }
@@ -948,13 +1020,13 @@ mod tests {
         let pb = freeze_program(&p).unwrap();
         let lb = freeze_launch(&l).unwrap();
         assert!(matches!(
-            verify(&sb, &pb, &lb[..2]),
+            verify(&sb, &pb, &lb[..2], None).verdict,
             Verdict::Invalid(PrepareError::Launch(_))
         ));
         l.block[0] = 2;
         let wide = freeze_launch(&l).unwrap();
         assert!(matches!(
-            verify(&sb, &pb, &wide),
+            verify(&sb, &pb, &wide, None).verdict,
             Verdict::Inconclusive(Pending::Preparation(PrepareError::Lower(
                 LowerError::UnsupportedBlock { axis: 0 }
             )))
@@ -962,8 +1034,14 @@ mod tests {
         p.body.pop();
         let missing = freeze_program(&p).unwrap();
         assert!(matches!(
-            verify(&sb, &missing, &lb),
-            Verdict::Inconclusive(Pending::Coverage)
+            verify(&sb, &missing, &lb, None).verdict,
+            Verdict::Fail(truth::Violation::MissingStore {
+                cell: Cell {
+                    buffer: 2,
+                    index: 0
+                },
+                steps: 12
+            })
         ));
         // A wrong variable with the same zero intercept is not a witness at zero.
         s.math.outputs[1].body = ValueId { node: 2, output: 0 };
@@ -972,7 +1050,7 @@ mod tests {
         };
         let unknown = freeze_spec(&s).unwrap();
         assert!(matches!(
-            verify(&unknown, &pb, &lb),
+            verify(&unknown, &pb, &lb, None).verdict,
             Verdict::Inconclusive(Pending::Output(outputs::Issue::Mismatch {
                 cell: Cell {
                     buffer: 1,
@@ -980,6 +1058,238 @@ mod tests {
                 },
                 ..
             }))
+        ));
+    }
+
+    #[test]
+    fn classify_truncation_limits_unsupported_transfers_and_bitwise_rounding() {
+        use crate::{verify, Pending, Verdict};
+        let (mut s, mut l) = inputs(TargetArch::Sm90a);
+        let sb = freeze_spec(&s).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let load = MovF32 {
+            dst_f: F,
+            src_f32: F32Operand::Bits { bits: 0x3f80_0000 },
+        };
+        let add = AddRnF32 {
+            dst_f: F,
+            lhs_f: F,
+            rhs_f32: F32Operand::Bits { bits: 0 },
+        };
+        let pb = freeze_program(&program(vec![load, add])).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &[b'L', 1, 255, 255, 255, 255], None).verdict,
+            Verdict::Invalid(PrepareError::Launch(WireError::Truncated))
+        ));
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Execution(replay::Stop::Unsupported { pc: 1 }))
+        ));
+        let big = program(
+            (0..4096)
+                .map(|_| MovU32 {
+                    dst_r: R,
+                    src_u32: U32Operand::Imm { val: 1 },
+                })
+                .collect(),
+        );
+        let many = freeze_program(&big).unwrap();
+        assert!(matches!(
+            verify(&sb, &many, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Preparation(PrepareError::WorkLimit(
+                Limit::Projection
+            )))
+        ));
+        // Bound repeated PTX symbol growth, not just each frame independently.
+        let pb = freeze_program(&program(
+            (0..1024)
+                .map(|_| LoadParamU64 {
+                    dst_rd: RD,
+                    param_id: 0,
+                })
+                .collect(),
+        ))
+        .unwrap();
+        l.params[0].name = vec![b'a'; 16384];
+        assert!(matches!(
+            verify(&sb, &pb, &freeze_launch(&l).unwrap(), None).verdict,
+            Verdict::Inconclusive(Pending::Preparation(PrepareError::WorkLimit(
+                Limit::Parameter { index: 0 }
+            )))
+        ));
+        s.math.nodes[1] = Expr::RealLit {
+            real_val: CoreDy {
+                m: (1 << 24) + 1,
+                e: -24,
+            },
+        };
+        let rounded = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&program(vec![
+            LoadParamU64 {
+                dst_rd: RD,
+                param_id: 1,
+            },
+            MovF32 {
+                dst_f: F,
+                src_f32: F32Operand::Bits { bits: 0x3f80_0000 },
+            },
+            StGlobalF32 {
+                addr_rd: RD,
+                val_f: F,
+            },
+        ]))
+        .unwrap();
+        let report = verify(&rounded, &pb, &lb, None);
+        assert!(matches!(
+            report.verdict,
+            Verdict::Inconclusive(Pending::Output(outputs::Issue::Mismatch {
+                mismatch: compare::Mismatch::ExactBitsUnsupported,
+                ..
+            }))
+        ));
+        assert_eq!(report.work.dense_nodes, 0);
+    }
+
+    #[test]
+    fn advice_never_weakens_the_store_or_the_floating_point_budget() {
+        use crate::advice::{Issue, Reason};
+        use crate::{verify, Verdict, Violation};
+        use verikernel_format::hint::{Hints, Represents};
+        let (mut s, mut p, l) = affine_pair(TargetArch::Sm120a, 0x3380_0000);
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&p).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let early = Represents {
+            statement: 4,
+            result: F,
+            value: s.math.outputs[1].body,
+            index: 0,
+        };
+        let late = Represents {
+            statement: 9,
+            result: F,
+            value: s.math.outputs[0].body,
+            index: 0,
+        };
+        let base = verify(&sb, &pb, &lb, None);
+        let Verdict::Pass(plain) = base.verdict else {
+            panic!("baseline")
+        };
+        let attempt = |rows: &[Represents]| {
+            let hints = Hints {
+                contract: &sb,
+                program: &pb,
+                launch: &lb,
+                observations: rows,
+            };
+            let r = verify(&sb, &pb, &lb, Some(&hints));
+            let Verdict::Pass(k) = r.verdict else {
+                panic!("hint cannot remove a proof")
+            };
+            assert_eq!(k.emit(), plain.emit());
+            assert_eq!(k.frames(), plain.frames());
+            r.work
+        };
+        let both = attempt(&[late, early]);
+        assert_eq!((both.dense_nodes, both.reused), (0, 2));
+        assert_eq!(both.unresolved, None);
+        let wrong = Represents {
+            value: late.value,
+            ..early
+        };
+        let work = attempt(&[wrong]);
+        assert_eq!(work.unresolved, Some(wrong));
+        assert_eq!(work.dense_nodes, base.work.dense_nodes);
+        let off = Represents { index: 1, ..early };
+        assert_eq!(attempt(&[off]).unresolved, Some(off));
+        let duplicate = attempt(&[early, early, late]);
+        assert_eq!(duplicate.reused, 2);
+        assert_eq!(
+            duplicate.issue,
+            Some(Issue::Row {
+                index: 1,
+                reason: Reason::Duplicate
+            })
+        );
+        let conflict = attempt(&[wrong, early, late]);
+        assert_eq!(
+            conflict.issue,
+            Some(Issue::Row {
+                index: 1,
+                reason: Reason::Conflict
+            })
+        );
+        assert_eq!(conflict.reused, 1);
+        assert_eq!(attempt(&[late; 65]).issue, Some(Issue::Oversized));
+        // A change in source location affects the program even though it does not affect PTX.
+        let KernelStmt::Inst { site_id, .. } = &mut p.body[0] else {
+            unreachable!()
+        };
+        *site_id += 1000;
+        let moved = freeze_program(&p).unwrap();
+        let hints = Hints {
+            contract: &sb,
+            program: &pb,
+            launch: &lb,
+            observations: &[late],
+        };
+        let stale = verify(&sb, &moved, &lb, Some(&hints));
+        assert_eq!(stale.work.issue, Some(Issue::Foreign));
+        let Verdict::Pass(k) = stale.verdict else {
+            panic!("independent fallback")
+        };
+        assert_eq!(k.emit(), plain.emit());
+        // The locally proved equation is true, but this store consumes another definition.
+        let KernelStmt::Inst {
+            inst: StGlobalF32 { val_f, .. },
+            ..
+        } = &mut p.body[12]
+        else {
+            unreachable!()
+        };
+        *val_f = RegF32 { id: 0 };
+        let wrong_store = freeze_program(&p).unwrap();
+        let local = Hints {
+            program: &wrong_store,
+            ..hints
+        };
+        let failed = verify(&sb, &wrong_store, &lb, Some(&local));
+        assert_eq!(failed.work.discarded, Some(late));
+        let (Verdict::Fail(a), Verdict::Fail(b)) =
+            (failed.verdict, verify(&sb, &wrong_store, &lb, None).verdict)
+        else {
+            panic!("wrong final operand")
+        };
+        assert_eq!(a, b);
+        assert!(matches!(a, Violation::IdealAtZero { output: 0, .. }));
+        s.numerics.output_tolerance[2] = Some(bounded(-25));
+        let tight = freeze_spec(&s).unwrap();
+        let strict = Hints {
+            contract: &tight,
+            program: &pb,
+            launch: &lb,
+            observations: &[late],
+        };
+        assert!(matches!(
+            verify(&tight, &pb, &lb, Some(&strict)).verdict,
+            Verdict::Fail(Violation::NoWordAtOne { output: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn an_unproved_domain_is_not_a_missing_write_witness() {
+        use crate::{verify, Pending, Verdict};
+        let (mut s, l) = inputs(TargetArch::Sm90);
+        s.domain.buffers[1].shape = vec![Extent::Const { val: 1 << 32 }];
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&program(vec![])).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Coverage(coverage::Gap::Missing(Cell {
+                buffer: 1,
+                index: 0
+            })))
         ));
     }
 

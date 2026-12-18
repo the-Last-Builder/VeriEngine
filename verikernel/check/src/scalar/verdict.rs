@@ -1,11 +1,14 @@
 //! Executable decision boundary. Only the verified pass path can construct
 //! a bound kernel. Decoding, lowering and replay alone do not authorize it.
 use super::compare::Mismatch;
+use super::guidance::{Guide, Work};
 use super::truth::*;
 use super::{
     coverage, disagreement, outputs, prepare, replay, spacing, LowerError, PrepareError, Prepared,
 };
+use crate::advice;
 use crate::operands::{OperandError, OperandIssue};
+use verikernel_format::hint::Hints;
 use verikernel_format::{emit::EmitError, launch::*, operator::*, program::*, WireError};
 use verikernel_model::ir::*;
 use verikernel_model::launch::CoreLaunch;
@@ -85,9 +88,8 @@ impl<'a> CheckedKernel<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pending {
     Preparation(PrepareError),
-    WorkLimit,
     Execution(replay::Stop),
-    Coverage,
+    Coverage(coverage::Gap),
     Output(outputs::Issue),
 }
 
@@ -100,7 +102,8 @@ pub enum Verdict<'a> {
 
 fn unsupported(e: PrepareError) -> bool {
     match e {
-        PrepareError::Spec(WireError::Capacity)
+        PrepareError::WorkLimit(_)
+        | PrepareError::Spec(WireError::Capacity)
         | PrepareError::Program(WireError::Capacity)
         | PrepareError::Launch(WireError::Capacity)
         | PrepareError::Graph(GraphError::NodeCapacity)
@@ -121,9 +124,10 @@ fn unsupported(e: PrepareError) -> bool {
 
 // Confirm a concrete violation only after validating *all* reference outputs,
 // including those beyond the first mismatch. The comparison itself is no witness.
-fn counterexample(k: &Prepared, r: &replay::Run, issue: outputs::Issue, capacity: usize) -> (w:
+fn counterexample(guide: &mut Guide, k: &Prepared, r: &replay::Run, issue: outputs::Issue) -> (w:
     Option<Violation>)
     requires
+        old(guide).sound(&k.contract),
         indexed(&k.contract, k.outputs@),
         static_f32(&k.contract),
         numerics_well_formed(&k.contract),
@@ -148,16 +152,16 @@ fn counterexample(k: &Prepared, r: &replay::Run, issue: outputs::Issue, capacity
     let Some(output) = k.outputs[b] else {
         return None;
     };
-    if !outputs::valid(s, &k.outputs, capacity) {
+    if !outputs::valid(guide, s, &k.outputs, k.max_cells) {
         return None;
     }
-    if disagreement::differs(s, output, cell, &r.writes, &r.values) {
+    if disagreement::differs(guide, s, output, cell, &r.writes, &r.values) {
         proof {
             lemma_disagreement(s, &k.program, &k.launch, r, output as int, cell);
         }
         return Some(Violation::IdealAtZero { output, cell, steps: r.steps });
     }
-    if spacing::excludes(s, output, cell) {
+    if spacing::excludes(guide, s, output, cell) {
         proof {
             lemma_impossible(s, &k.program, &k.launch, output as int, cell);
         }
@@ -166,57 +170,50 @@ fn counterexample(k: &Prepared, r: &replay::Run, issue: outputs::Issue, capacity
     None
 }
 
-// Bound the product of candidate visits and the longest per-cell scan.
-// No allocation or search is proportional to an unchecked tensor extent.
-const VISIT_LIMIT: usize = 16_777_216;
-
-fn capacity(k: &Prepared) -> Option<usize> {
-    let lines = k.module.lines.len();
-    let Some(visits) = lines.checked_add(k.outputs.len()) else {
-        return None;
-    };
-    let Some(width) = lines.checked_add(k.contract.math.nodes.len()) else {
-        return None;
-    };
-    let Some(work) = visits.checked_mul(width) else {
-        return None;
-    };
-    if work > VISIT_LIMIT {
-        return None;
-    }
-    Some(visits)
+/// Feedback is diagnostic only. Neither a row count nor a caller-created
+/// report can be used to construct a CheckedKernel.
+pub struct Report<'a> {
+    pub verdict: Verdict<'a>,
+    pub work: Work,
 }
 
-/// Decide a frozen scalar submission without any caller proof obligations.
-/// The author and compiler do not participate in this procedure.
-pub fn verify<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8]) -> (result: Verdict<'a>)
-    ensures
-        match result {
-            Verdict::Pass(k) => k.bound_to(s@, p@, l@) && certified(s@, p@, l@, k.bytes()),
-            Verdict::Fail(w) => violated(s@, p@, l@, w),
+impl<'a> Verdict<'a> {
+    pub open spec fn justified(&self, s: Seq<u8>, p: Seq<u8>, l: Seq<u8>) -> bool {
+        match self {
+            Self::Pass(k) => k.bound_to(s, p, l) && certified(s, p, l, k.bytes()),
+            Self::Fail(w) => violated(s, p, l, *w),
             _ => true,
-        },
+        }
+    }
+}
+
+fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Guide) -> (result:
+    Verdict<'a>)
+    requires
+        k.bound(s@, p@, l@),
+        old(guide).sound(&k.contract),
+    ensures
+        result.justified(s@, p@, l@),
 {
-    let k = match prepare(s, p, l) {
-        Ok(k) => k,
-        Err(e) => return if unsupported(e) {
-            Verdict::Inconclusive(Pending::Preparation(e))
-        } else {
-            Verdict::Invalid(e)
-        },
-    };
-    let Some(limit) = capacity(&k) else {
-        return Verdict::Inconclusive(Pending::WorkLimit);
-    };
-    let r = match replay::replay(&k) {
+    let r = match replay::replay(guide, &k) {
         Ok(r) => r,
         Err(e) => return Verdict::Inconclusive(Pending::Execution(e)),
     };
-    if !coverage::complete(&k.contract, &r.writes) {
-        return Verdict::Inconclusive(Pending::Coverage);
+    if let Err(gap) = coverage::complete(&k.contract, &r.writes) {
+        if let coverage::Gap::Missing(cell) = gap {
+            if outputs::valid(guide, &k.contract, &k.outputs, k.max_cells) {
+                let w = Violation::MissingStore { cell, steps: r.steps };
+                proof {
+                    lemma_missing_store(&k.contract, &k.program, &k.launch, &r, cell);
+                    assert(violated(s@, p@, l@, w));
+                }
+                return Verdict::Fail(w);
+            }
+        }
+        return Verdict::Inconclusive(Pending::Coverage(gap));
     }
-    if let Err(issue) = outputs::check(&k.contract, &k.outputs, &r.writes, &r.values) {
-        if let Some(w) = counterexample(&k, &r, issue, limit) {
+    if let Err(issue) = outputs::check(guide, &k.contract, &k.outputs, &r.writes, &r.values) {
+        if let Some(w) = counterexample(guide, &k, &r, issue) {
             assert(violated(s@, p@, l@, w));
             return Verdict::Fail(w);
         }
@@ -227,6 +224,31 @@ pub fn verify<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8]) -> (result: Verdict<'a>
         assert(certified(s@, p@, l@, k.ptx@));
     }
     Verdict::Pass(CheckedKernel { s, p, l, ptx: k.ptx })
+}
+
+/// Check the three authoritative frames. Suggestions borrow independently:
+/// removing or dropping them never changes the bytes bound into a success.
+pub fn verify<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], hints: Option<&Hints>) -> (report: Report<
+    'a,
+>)
+    ensures
+        report.verdict.justified(s@, p@, l@),
+{
+    let k = match prepare(s, p, l) {
+        Ok(k) => k,
+        Err(e) => {
+            let verdict = if unsupported(e) {
+                Verdict::Inconclusive(Pending::Preparation(e))
+            } else {
+                Verdict::Invalid(e)
+            };
+            return Report { verdict, work: Work::empty() };
+        },
+    };
+    let plan = advice::plan(s, p, l, hints, &k.contract, &k.program);
+    let mut guide = Guide::new(plan);
+    let verdict = decide(s, p, l, k, &mut guide);
+    Report { verdict, work: guide.finish() }
 }
 
 } // verus!

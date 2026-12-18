@@ -600,11 +600,11 @@ mod tests {
     }
 
     #[test]
-    fn capacities_reject_huge_or_incomplete_count_claims() {
+    fn impossible_counts_are_truncated_but_oversized_frames_hit_capacity() {
         let mut bytes = freeze_spec(&empty()).unwrap();
         for offset in [2, 6, 10, 14, 18, 22, 30, 34, 38] {
             bytes[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-            assert_eq!(read_spec(&bytes).unwrap_err(), WireError::Capacity);
+            assert_eq!(read_spec(&bytes).unwrap_err(), WireError::Truncated);
             bytes[offset..offset + 4].fill(0);
         }
         bytes[38..].copy_from_slice(&(MAX_BYTES as u32).to_le_bytes());
@@ -613,7 +613,7 @@ mod tests {
         v.domain.buffers.push(buffer(vec![], None));
         let mut bytes = freeze_spec(&v).unwrap();
         bytes[15..19].copy_from_slice(&(MAX_BYTES as u32 + 1).to_le_bytes());
-        assert_eq!(read_spec(&bytes).unwrap_err(), WireError::Capacity);
+        assert_eq!(read_spec(&bytes).unwrap_err(), WireError::Truncated);
         assert_eq!(
             read_spec(&vec![0; MAX_BYTES + 1]).unwrap_err(),
             WireError::Capacity

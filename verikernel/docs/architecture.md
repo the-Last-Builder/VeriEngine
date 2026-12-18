@@ -2,7 +2,7 @@
 
 For changes to the architecture, start with the [approved target](../../docs/verikernel.md) and [acceptance plan](../../docs/verikernel-execution.md). The package graph, local search and CLI below describe existing behavior. They are not the design for the new checker.
 
-VeriKernel separates human-reviewed declarative specifications from Verus-verified algorithms and untrusted input tools. The core provides verified components and a structural PTX encoder, not yet an end-to-end acceptance checker, verdict issuer or assembly path. `verikernel-cli` only inspects frozen inputs.
+VeriKernel separates human-reviewed declarative specifications from Verus-verified algorithms and untrusted input tools. The public scalar checker combines verified algorithms and canonical PTX emission. There is no assembly or deployment path. `verikernel-cli` only inspects frozen inputs.
 
 ## Core crate graph
 
@@ -15,7 +15,7 @@ VeriKernel separates human-reviewed declarative specifications from Verus-verifi
 | `verikernel` | Ordinary Rust construction of `KernelProgram` and `CoreLaunch` against typed math ports. No checker or simulator. |
 | `verikernel-model` | `launch::CoreLaunch`, `hardware` profiles and scalar and BF16 outcomes, virtual registers, target legality, lowering and encoding relations, execution and observations, satisfaction and warp fragments. |
 | `verikernel-format` | Canonical math, program and launch bytes and structural `lower_ptx`, `encode_ptx` and `emit::lower_and_encode_ptx` with correspondence proofs. |
-| `verikernel-check` | Access binding, physical integer reasoning, layout, resource, span, operand and concurrency checks, target profile construction and conditional reduction bounds. |
+| `verikernel-check` | Verified scalar decision, access binding, physical integer reasoning, layout, resource, span, operand and concurrency checks, target profile construction and conditional reduction bounds. |
 | `verikernel-cli` | Thin, untrusted input parsing and I/O: Rust math + manifest freezing, launch binding, straight-line PTX parsing and `INSPECT ONLY · not verified` output. |
 
 Only the two models are declarative: data, `spec fn`s, `proof fn`s and ghost declarations, no executable `fn` even under `cfg`. The checkers and format crate implement verified algorithms with no caller preconditions on public executable entrypoints. Their existence is not a kernel verdict.
@@ -48,6 +48,16 @@ k.hint(result).represents(op.math().y, [0]);
 `Submission::frames()` gives the canonical operator, program and launch slices. `hints()` borrows those exact bytes and a separate ordered list of suggestions about ideal scalar results. Removing or changing the suggestions cannot change the submitted instructions or their encoding. A suggestion is neither an assumption nor proof. See the [complete examples](../dsl/tests/scalar.rs).
 
 This path currently authors straight-line rank-one F32 loads, stores, moves, arithmetic and address calculations. Instruction legality, launch resources, permissions, input domains and output accuracy remain separate obligations. The standalone `tools/ptx-dsl` exercises additional schedules for experiments; it is not a second source of certification inputs.
+
+## Scalar verdict
+
+[`verify`](../check/src/scalar/verdict.rs) decodes complete frames, checks the graph, policies, ABI and register declarations, lowers the program once, and replays it in statement order. The current executable path handles a unit launch on `sm_90`, `sm_90a`, `sm_120` or `sm_120a`, positive static rank-one F32 buffers without range restrictions, and a straight-line subset of pointer and index arithmetic, loads, stores, moves and nearest-even FMA. It resolves output formulas by declaration and coordinate, not by names, instruction templates or a single distinguished result. The declarative model covers more cases than this algorithm proves.
+
+- `Pass(CheckedKernel)` binds the borrowed frames and owned PTX to the **same** specification, program and launch. The proof requires `kernel_satisfies_spec` and `spec_ptx_refines_program`. `frames()` preserves the three identities; `emit()` borrows the exact checked bytes. A proof of an algebraic ideal never replaces a separate bound on the rounded value.
+- `Fail(Violation)` proves a valid specification and a violation, not just failure of a sufficient test. The current witnesses are a missing required store or different ideal value on the zero input, and exclusion of every F32 word at a specified output on the all-ones input. An inconvenient approximation or unproved formula is not a witness.
+- `Invalid` reports malformed input or invalid declarations. `Inconclusive` reports insufficient support, capacity or evidence, including unsupported bitwise comparisons. Neither authorizes emission. The checker limits each frame to 16 MiB and caps combined projection and repeated symbol work before lowering. This is separate from the codec's capacity, not a total heap bound.
+
+[Suggestions](../check/src/scalar/guidance.rs) are optional shortcuts for reference projection. Up to 64 observations on matching frame bytes are considered in defining-statement order. A proposal must name the actual destination. The bounded dependency walk must prove the reference and agree with the replayed ideal at that definition. Reuse is keyed by exact mathematical value and coordinate. A changed final expression falls back to a full projection, with no loss of its independent budget. No observation grants precision, memory permissions, return, coverage or a verdict. `Report::work` records the first structural, unresolved and downstream disagreement diagnostics, sparse and dense node visits, and reuses. It is not proof evidence. See [the external comparison](development.md#ordinary-rust-consumers).
 
 ## Structural lowering and canonical encoding
 

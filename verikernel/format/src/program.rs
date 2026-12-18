@@ -971,7 +971,7 @@ mod tests {
         }
         let mut bad = bytes;
         bad[22..26].fill(255);
-        assert_eq!(read_program(&bad), Err(WireError::Capacity));
+        assert_eq!(read_program(&bad), Err(WireError::Truncated));
         let mut bad = round_trip(&program(vec![at(BulkWaitGroup {
             max_pending: 0,
             read_only: true,
@@ -987,7 +987,7 @@ mod tests {
         bad[40..44].copy_from_slice(&134217728u32.to_le_bytes());
         assert_eq!(read_program(&bad), Err(WireError::Truncated));
         bad[40..44].fill(255);
-        assert_eq!(read_program(&bad), Err(WireError::Capacity));
+        assert_eq!(read_program(&bad), Err(WireError::Truncated));
     }
 
     #[test]

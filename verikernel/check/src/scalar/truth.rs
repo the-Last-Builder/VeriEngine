@@ -107,12 +107,13 @@ pub proof fn lemma_satisfied(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, r: &
     }
 }
 
-/// A concrete input and output position, with a terminal step count for an
-/// algebraic mismatch. The other case excludes *all* physical return words.
+/// Each case names a legal input and location. Execution witnesses carry
+/// the terminal step count; a spacing witness excludes every return word.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Violation {
     IdealAtZero { output: usize, cell: Cell, steps: usize },
     NoWordAtOne { output: usize, cell: Cell },
+    MissingStore { cell: Cell, steps: usize },
 }
 
 /// Independent of replay state and affine projections. The named output,
@@ -149,6 +150,70 @@ pub open spec fn wrong_at_zero(
         }
 }
 
+/// The program returned without writing an unprotected required word. An
+/// initially equal byte pattern cannot substitute for the required effect.
+pub open spec fn missing_store(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    c: Cell,
+    n: nat,
+) -> bool {
+    let inp = static_f32_zero_input(s);
+    let coords = seq![c.index as int];
+    &&& input_valid(s, &inp)
+    &&& f32_cell(s, &inp, c.buffer, coords)
+    &&& !protected_location(s, c.buffer as int, coords)
+    &&& exists|ctx: ThreadContext, mem: Map<int, int>|
+        {
+            let lines = kernel_lines(p);
+            let init = spec_initial_state_for_program(p, mem);
+            let end = spec_trace_state_after(lines, ctx, init, n);
+            let events = spec_collect_trace_events(lines, ctx, init, n);
+            &&& #[trigger] kernel_binding(s, l, &inp, ctx, mem)
+            &&& spec_trace_ends(lines, ctx, init, n, StepOutcome::Terminated(end))
+            &&& !coverage::written(s, &inp, ctx, events, c)
+        }
+}
+
+pub proof fn lemma_missing_store(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, r: &Run, c: Cell)
+    requires
+        spec_valid(s),
+        static_f32(s),
+        f32_launch_valid(s, l),
+        r.returned(s, p, l),
+        coverage::required(s, c),
+        !r.writes@.contains(c),
+    ensures
+        missing_store(s, p, l, c, r.steps as nat),
+        !kernel_satisfies_spec(s, p, l),
+{
+    hide(kernel_binding);
+    hide(kernel_satisfies_spec);
+    hide(spec_trace_ends);
+    hide(ideal_outputs_match);
+    hide(f32_address);
+    let inp = static_f32_zero_input(s);
+    lemma_static_f32_nonempty(s);
+    lemma_static_f32_index(s, &inp, c.buffer as int, c.index as int);
+    lemma_realization(s, l, &inp);
+    let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
+        kernel_binding(s, l, &inp, ctx, mem);
+    let init = spec_initial_state_for_program(p, mem);
+    let n = r.steps as nat;
+    let lines = kernel_lines(p);
+    let end = spec_trace_state_after(lines, ctx, init, n);
+    let events = spec_collect_trace_events(lines, ctx, init, n);
+    assert(!coverage::written(s, &inp, ctx, events, c));
+    assert(missing_store(s, p, l, c, n));
+    if kernel_satisfies_spec(s, p, l) {
+        lemma_kernel_outcome(s, p, l, &inp, ctx, mem, n, StepOutcome::Terminated(end));
+        assert(f32_store_coverage(s, &inp, ctx, events));
+        assert(f32_cell(s, &inp, c.buffer, seq![c.index as int]));
+        assert(coverage::written(s, &inp, ctx, events, c));
+    }
+}
+
 impl Violation {
     pub open spec fn refutes(self, s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
         &&& spec_valid(s)
@@ -164,6 +229,7 @@ impl Violation {
                 cell,
                 steps as nat,
             ),
+            Self::MissingStore { cell, steps } => missing_store(s, p, l, cell, steps as nat),
             Self::NoWordAtOne { output, cell } => {
                 &&& spacing::impossible(s, output as int, cell)
                 &&& exists|ctx: ThreadContext, mem: Map<int, int>|

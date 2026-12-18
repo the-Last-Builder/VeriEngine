@@ -11,6 +11,10 @@ The target uses one shared VeriMath definition, Typed PTX as the only production
 
 The remaining sections describe the **present checkout**. Read the [current architecture](../../../docs/architecture.md), [OpSpec semantics](../../../docs/opspec-semantics.md), [audit](../../../docs/tcb-and-audit.md) or [generated builder API](../../../../tools/ptx-dsl/PUBLIC_API.rs) for your slice. Use pinned containers from the repository root (`just` recipes or `./script/verify`), not host toolchains.
 
+## Check typed scalar kernels
+
+Use the [public Rust path](../../../docs/development.md#scalar-verification) for straight-line rank-one F32 transport and scalar FMA. Approve the `verimath` definition independently, build with `verikernel::build`, and call `verikernel_check::verify` on all three frames. Pass `Some(&candidate.hints())` or `None` to compare proof work. A `represents` suggestion names a real definition, not the last value of a physical register. Keep statements and budgets identical in the comparison. Report rejected or inconclusive inputs separately from proved violations. Only `Pass` yields checked PTX for the exact frames. No result approves assembly or deployment.
+
 ## Inspect inputs
 
 The only public CLI subcommand is `inspect`:
@@ -27,7 +31,7 @@ The exact accepted example files are in [development](../../../docs/development.
 
 Inspection is not verification or approval. It proves no obligation, issues no authorization, invokes no assembler, produces no cubin or attestation and emits no VeriEngine candidate. The current inspection subset is deliberately narrow: two F32 buffers (including `Matrix` examples; only the separate satisfaction predicate requires rank one), no declared dimensions or scalars, block and grid `[1,1,1]`, target `sm_90a` or `sm_120a`, matching PTX header/entry/parameter order, and only `ld.param.u64`, `ld.global.f32`, `st.global.f32` followed by one `ret`. Keep the manifest and Rust math independent of the implementation; do not relax tolerances or restrict the input domain to make an input appear acceptable.
 
-## Author PTX with `tools/ptx-dsl`
+## Experiment with `tools/ptx-dsl`
 
 Use the [current Rust builder](../../../../tools/ptx-dsl/README.md). `finish_with_hints()` returns the same PTX and static shared byte count as `finish()` plus optional untrusted JSON captured during index, address, guard and loop expansion. `inspect` does not read the JSON. Rematch provisional rows against final PTX and check all obligations independently. In the target DSL, authors may attach readable `represents`, `reads_from` and `track` suggestions directly. Preserve the independent baseline when a suggestion fails or loses precision.
 
@@ -63,7 +67,7 @@ just check verikernel
 ./script/verify exec bash -lc 'cd verikernel && just focus verimath-model number'
 ```
 
-`just audit verikernel` runs rule tests and the TCB audit over the six core crates and optional tools, including generated API consistency. `just check verikernel` adds full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the five verified roots, formatting, Clippy and CPU tests. `focus` is a diagnostic shortcut only and cannot replace full verification. Format Verus sources with `verusfmt` and ordinary Rust packages with package-scoped `cargo fmt` (never workspace-wide `cargo fmt` across Verus sources). The full gate includes the optional tools and compiles the standalone runner for both targets without executing it. To run the tools tests separately:
+`just audit verikernel` runs rule tests and the TCB audit over the five verified roots, the authoring crates, CLI and optional tools, including generated API consistency. `just check verikernel` adds full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the five verified roots, formatting, Clippy and CPU tests. `focus` is a diagnostic shortcut only and cannot replace full verification. Format Verus sources with `verusfmt` and ordinary Rust packages with package-scoped `cargo fmt` (never workspace-wide `cargo fmt` across Verus sources). The full gate includes the optional tools and compiles the standalone runner for both targets without executing it. To run the tools tests separately:
 
 ```bash
 ./script/verify exec bash -lc '

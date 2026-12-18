@@ -15,6 +15,8 @@ edition = "2024"
 [workspace]
 
 [dependencies]
+verimath = { path = "$root/verimath/api" }
+verikernel = { path = "$root/verikernel/dsl" }
 verimath-model = { path = "$root/verimath/model" }
 verimath-check = { path = "$root/verimath/check" }
 verikernel-model = { path = "$root/verikernel/model" }
@@ -23,14 +25,180 @@ verikernel-check = { path = "$root/verikernel/check" }
 TOML
 cat >src/main.rs <<'RS'
 #![forbid(unsafe_code)]
-use verikernel_check::bind_ptx;
+use verikernel::{build, Launch, SpecialReg, Submission};
+use verikernel_check::{bind_ptx, verify, Verdict, Violation, Work};
+use verimath::{function, Contract, Real, Tensor, TolerancePolicy, ToleranceScale, Value};
 use verikernel_format::encode_ptx;
 use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr, TargetArch};
 use verikernel_model::{KernelInst, KernelProgram, KernelStmt, Reg64, RegF32};
 use verimath_check::numerics::rounding::{inverse_log_rounds_to, inverse_sqrt_rounds_to};
 use verimath_model::{CoreDy, CoreValueRange};
 
+fn budget(exponent: i64) -> Contract {
+    Contract::algebraic(TolerancePolicy::Bounded {
+        abs_tol: CoreDy { m: 1, e: exponent },
+        rel_tol: CoreDy { m: 0, e: 0 },
+        scale: ToleranceScale::Exact,
+    })
+}
+
+#[function(outputs(copy, shifted))]
+fn pair(x: Value<Real, 1>) -> (Value<Real, 1>, Value<Real, 1>) {
+    (x, x + CoreDy { m: 1, e: -24 })
+}
+
+fn submit(arch: TargetArch, indexed: bool, suggest: bool, addend: u32, policy: Contract) -> Submission {
+    let t = Tensor::f32([1]);
+    let spec = pair::freeze(pair::Tensors { x: t, copy: t, shifted: t }, policy).unwrap();
+    let entry = if indexed { "arg_1" } else { "affine_pair" };
+    build(&spec, Launch::scalar(entry, arch), |k, op| {
+        let (source, copy, out) = (k.rd()?, k.rd()?, k.rd()?);
+        let output = k.ld_param_u64(out, op.ports().shifted)?;
+        let src = k.ld_param_u64(source, op.ports().x)?;
+        let src = if indexed {
+            let (r, tmp) = (k.r()?, k.rd()?);
+            let tid = k.read_special(r, SpecialReg::TidX)?;
+            let off = k.mul_wide_u32(tmp, tid, 4)?;
+            k.add_u64(source, src, off)?
+        } else { src };
+        let (scale, input, bias) = (k.f32()?, k.f32()?, k.f32()?);
+        let dst = k.ld_param_u64(copy, op.ports().copy)?;
+        let x = k.ld_global_f32(input, src)?;
+        if indexed { k.st_global_f32(dst, x)?; }
+        let one = k.mov_f32(scale, 0x3f80_0000)?;
+        let eps = k.mov_f32(bias, addend)?;
+        let reg = if indexed { input } else { k.f32()? };
+        let shifted = k.fma_rn_f32(reg, x, one, eps)?;
+        if suggest {
+            k.hint(shifted).represents(op.math().shifted, [0]);
+            k.hint(x).represents(op.math().copy, [0]);
+        }
+        k.st_global_f32(output, shifted)?;
+        if !indexed { k.st_global_f32(dst, x)?; }
+        Ok(())
+    }).unwrap()
+}
+
+fn accepted(candidate: &Submission, guided: bool) -> (verikernel_check::CheckedKernel<'_>, Work) {
+    let (s, p, l) = candidate.frames();
+    let h = guided.then(|| candidate.hints());
+    let report = verify(s, p, l, h.as_ref());
+    let kernel = match report.verdict {
+        Verdict::Pass(k) => k,
+        Verdict::Fail(v) => panic!("violated: {v:?}"),
+        Verdict::Invalid(e) => panic!("invalid: {e:?}"),
+        Verdict::Inconclusive(r) => panic!("pending: {r:?}"),
+    };
+    assert_eq!(kernel.frames(), (s, p, l));
+    (kernel, report.work)
+}
+
+fn decisions() {
+    for arch in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
+        for indexed in [false, true] {
+            let a = submit(arch, indexed, true, 0x3380_0000, budget(-24));
+            let b = submit(arch, indexed, false, 0x3380_0000, budget(-24));
+            assert_eq!(a.frames(), b.frames());
+            let (plain, _) = accepted(&b, false);
+            let (guided, work) = accepted(&a, true);
+            assert_eq!(guided.emit(), plain.emit());
+            assert_eq!(work.reused, 2);
+            let bad = submit(arch, indexed, true, 0, budget(-24));
+            let (s, p, l) = bad.frames();
+            assert_eq!(s, a.frames().0);
+            assert!(matches!(verify(s, p, l, Some(&bad.hints())).verdict,
+                Verdict::Fail(Violation::IdealAtZero { output: 1, .. })));
+            let tight = submit(arch, indexed, true, 0x3380_0000, budget(-25));
+            let (s, p, l) = tight.frames();
+            assert_eq!((p, l), (a.frames().1, a.frames().2));
+            assert!(matches!(verify(s, p, l, Some(&tight.hints())).verdict,
+                Verdict::Fail(Violation::NoWordAtOne { output: 1, .. })));
+            let exact = submit(arch, indexed, true, 0x3380_0000, Contract::exact_bits());
+            let (s, p, l) = exact.frames();
+            assert_eq!((p, l), (a.frames().1, a.frames().2));
+            assert!(matches!(verify(s, p, l, Some(&exact.hints())).verdict,
+                Verdict::Inconclusive(_)));
+        }
+    }
+}
+
+// Two live outputs. The first adds 256 equal dyadics at one coordinate;
+// the second has a short derivation at every coordinate of a longer vector.
+// Both are rounded once in the program. No dead math or dummy instructions.
+#[function(outputs(summary, y))]
+fn offsets(bias: Value<Real, 1>, x: Value<Real, 1>) -> (Value<Real, 1>, Value<Real, 1>) {
+    let mut sum = bias;
+    for _ in 0..256 {
+        sum = sum + CoreDy { m: 1, e: -32 };
+    }
+    (sum, x + CoreDy { m: 1, e: -24 })
+}
+
+fn sample() -> Submission {
+    const N: u32 = 32;
+    let t = Tensor::f32([1]);
+    let v = Tensor::f32([N as u64]);
+    let spec = offsets::freeze(offsets::Tensors { bias: t, x: v, summary: t, y: v }, budget(-24)).unwrap();
+    build(&spec, Launch::scalar("offset_each", TargetArch::Sm120a), |k, op| {
+        let (src, dst) = (k.rd()?, k.rd()?);
+        let (input, scale, bias) = (k.f32()?, k.f32()?, k.f32()?);
+        let one = k.mov_f32(scale, 0x3f80_0000)?;
+        let eps = k.mov_f32(bias, 0x3380_0000)?;
+        let at = k.ld_param_u64(src, op.ports().bias)?;
+        let out = k.ld_param_u64(dst, op.ports().summary)?;
+        let b = k.ld_global_f32(input, at)?;
+        let sum = k.fma_rn_f32(input, b, one, eps)?;
+        k.st_global_f32(out, sum)?;
+        let mut at = k.ld_param_u64(src, op.ports().x)?;
+        let mut out = k.ld_param_u64(dst, op.ports().y)?;
+        for i in 0..N {
+            if i != 0 {
+                at = k.add_u64_imm(src, at, 4)?;
+                out = k.add_u64_imm(dst, out, 4)?;
+            }
+            let x = k.ld_global_f32(input, at)?;
+            let y = k.fma_rn_f32(input, x, one, eps)?;
+            k.hint(y).represents(op.math().y, [i]);
+            k.st_global_f32(out, y)?;
+        }
+        Ok(())
+    }).unwrap()
+}
+
+fn compare_work(measure: bool) {
+    let candidate = sample();
+    let (plain, base) = accepted(&candidate, false);
+    let (guided, used) = accepted(&candidate, true);
+    assert_eq!(plain.emit(), guided.emit());
+    assert!(used.sparse_nodes + used.dense_nodes < base.dense_nodes);
+    assert_eq!(used.reused, 32);
+    println!("projection work: without={base:?} with={used:?}");
+    if !measure { return; }
+    // Time the same frozen submission, from optional advice through byte emission.
+    // Alternate order to avoid always putting one path first. No timing gate.
+    const BATCH: u128 = 40;
+    let mut ns = [[0; 15]; 2];
+    for round in 0..15 {
+        for slot in 0..2 {
+            let guided = (slot + round) % 2;
+            let start = std::time::Instant::now();
+            for _ in 0..BATCH {
+                let (k, work) = accepted(std::hint::black_box(&candidate), guided == 1);
+                std::hint::black_box((k.emit(), work));
+            }
+            ns[guided][round] = start.elapsed().as_nanos() / BATCH;
+        }
+    }
+    for (index, mut times) in ns.into_iter().enumerate() {
+        times.sort_unstable();
+        println!("guided={} median_ns={} batches=15 calls_per_batch={BATCH} sorted_ns={times:?}",
+            index == 1, times[7]);
+    }
+}
+
 fn main() {
+    decisions();
+    compare_work(std::env::args().nth(1).as_deref() == Some("--measure"));
     let at = |m| {
         let x = CoreDy { m, e: 0 };
         CoreValueRange { lo: x, hi: x }
@@ -86,7 +254,7 @@ fn main() {
     assert!(bind_ptx(&launch, &program, &bytes).unwrap().is_some());
     bytes.push(b'\n');
     assert!(bind_ptx(&launch, &program, &bytes).unwrap().is_none());
-    println!("Ordinary Rust consumer OK: canonical copy PTX matched, extra byte rejected");
+    println!("Ordinary Rust consumer OK: typed verification, emission, witnesses and byte binding");
 }
 RS
 
@@ -94,4 +262,8 @@ RS
 # Seed resolution with the reviewed graph, then build from the private lock.
 cp "$root/Cargo.lock" .
 cargo metadata --offline --format-version=1 >/dev/null
-cargo run --offline --locked --target-dir "$tmp/target"
+case ${1-} in
+    '') cargo run --offline --locked --target-dir "$tmp/target" ;;
+    --measure) cargo run --release --offline --locked --target-dir "$tmp/target" -- --measure ;;
+    *) echo 'usage: portable-rust.sh [--measure]' >&2; exit 2 ;;
+esac

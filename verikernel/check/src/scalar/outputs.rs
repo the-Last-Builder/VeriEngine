@@ -3,12 +3,13 @@
 use super::compare::{self, Mismatch};
 use super::coverage::*;
 use super::float::Float;
+use super::guidance::Guide;
 use super::image;
 use verikernel_model::effects::*;
 use verikernel_model::ideal::*;
 use verikernel_model::launch::CoreParamDecl;
 use verikernel_model::operational::*;
-use verimath_check::graph::{domain::*, formula::formula, *};
+use verimath_check::graph::{domain::*, *};
 use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
@@ -125,15 +126,18 @@ fn budget(s: &OpSpec, slots: &[Option<usize>], capacity: usize, by_stores: bool)
 }
 
 fn check_buffer(
+    guide: &mut Guide,
     s: &OpSpec,
     ledger: Option<(&Vec<Cell>, &Vec<Float>)>,
     buffer: u32,
     body: ValueId,
 ) -> (res: Result<(), Issue>)
     requires
+        old(guide).sound(s),
         static_f32(s),
         buffer < s.domain.buffers@.len(),
     ensures
+        final(guide).sound(s),
         res is Ok && graph_ordered(s.math.nodes@) && numerics_well_formed(s) ==> forall|c: Cell|
             c.buffer == buffer && c.index < static_f32_len(s, buffer as int) ==> #[trigger] checked(
                 s,
@@ -151,6 +155,7 @@ fn check_buffer(
     let mut j = 0u64;
     while j < *val
         invariant
+            guide.sound(s),
             static_f32(s),
             buffer < s.domain.buffers@.len(),
             j <= *val == static_f32_len(s, buffer as int) <= 4294967296,
@@ -168,7 +173,7 @@ fn check_buffer(
             let Some(x) = image::lookup(w, f, cell) else {
                 return Err(Issue::Unsupported);
             };
-            if let Err(mismatch) = compare::compare(s, cell, body, x) {
+            if let Err(mismatch) = compare::compare(guide, s, cell, body, x) {
                 return Err(Issue::Mismatch { cell, mismatch });
             }
             proof {
@@ -188,7 +193,7 @@ fn check_buffer(
                 }
             }
         } else {
-            if formula(s, body, cell.index).is_none() {
+            if guide.reference(s, body, cell.index, None).is_none() {
                 return Err(Issue::Unsupported);
             }
             proof {
@@ -304,34 +309,52 @@ proof fn lemma_valid(s: &OpSpec, slots: Seq<Option<usize>>, data: Option<(Seq<Ce
 
 /// Use the inverse output table to select the formula for each buffer.
 /// Coverage and the relation to a concrete image are separate obligations.
-pub fn check(s: &OpSpec, slots: &Vec<Option<usize>>, w: &Vec<Cell>, f: &Vec<Float>) -> (res: Result<
-    (),
-    Issue,
->)
+pub(super) fn check(
+    guide: &mut Guide,
+    s: &OpSpec,
+    slots: &Vec<Option<usize>>,
+    w: &Vec<Cell>,
+    f: &Vec<Float>,
+) -> (res: Result<(), Issue>)
+    requires
+        old(guide).sound(s),
     ensures
+        final(guide).sound(s),
         res is Ok && indexed(s, slots@) && numerics_well_formed(s) && static_f32(s) ==> spec_valid(
             s,
         ) && verified(s, w@, f@),
 {
-    walk(s, slots, Some((w, f)), w.len())
+    walk(guide, s, slots, Some((w, f)), w.len())
 }
 
 /// Prove specification validity independently of candidate results.
 /// Capacity counts all writable coordinates, including protected originals.
-pub fn valid(s: &OpSpec, slots: &Vec<Option<usize>>, capacity: usize) -> (ok: bool)
+pub(super) fn valid(
+    guide: &mut Guide,
+    s: &OpSpec,
+    slots: &Vec<Option<usize>>,
+    capacity: usize,
+) -> (ok: bool)
+    requires
+        old(guide).sound(s),
     ensures
+        final(guide).sound(s),
         ok && indexed(s, slots@) && numerics_well_formed(s) && static_f32(s) ==> spec_valid(s),
 {
-    walk(s, slots, None, capacity).is_ok()
+    walk(guide, s, slots, None, capacity).is_ok()
 }
 
 fn walk(
+    guide: &mut Guide,
     s: &OpSpec,
     slots: &[Option<usize>],
     ledger: Option<(&Vec<Cell>, &Vec<Float>)>,
     capacity: usize,
 ) -> (res: Result<(), Issue>)
+    requires
+        old(guide).sound(s),
     ensures
+        final(guide).sound(s),
         res is Ok && indexed(s, slots@) && numerics_well_formed(s) && static_f32(s) ==> spec_valid(
             s,
         ) && all_checked(s, projection(ledger)),
@@ -340,6 +363,7 @@ fn walk(
     let mut b = 0;
     while b < slots.len()
         invariant
+            guide.sound(s),
             static_f32(s),
             b <= slots.len() == s.domain.buffers.len(),
             forall|j: int|
@@ -358,7 +382,7 @@ fn walk(
     {
         if let Some(i) = slots[b] {
             let o = &s.math.outputs[i];
-            check_buffer(s, ledger, o.target, o.body)?;
+            check_buffer(guide, s, ledger, o.target, o.body)?;
         }
         b += 1;
     }
@@ -542,10 +566,10 @@ mod tests {
         ];
         let zero = immediate(0).unwrap();
         let mut f = vec![zero, input(w[1]), zero, zero];
-        assert_eq!(check(&s, &slots, &w, &f), Ok(()));
+        assert_eq!(check(&mut Guide::empty(), &s, &slots, &w, &f), Ok(()));
         f[0] = immediate(0x3f800000).unwrap();
         assert_eq!(
-            check(&s, &slots, &w, &f),
+            check(&mut Guide::empty(), &s, &slots, &w, &f),
             Err(Issue::Mismatch {
                 cell: w[0],
                 mismatch: Mismatch::IdealMismatch,
@@ -563,12 +587,15 @@ mod tests {
         s.numerics.output_tolerance.pop();
         s.math.outputs.remove(0);
         let slots = index_outputs(&s).unwrap();
-        assert_eq!(check(&s, &slots, &vec![], &vec![]), Ok(()));
-        s.math.outputs[0].body.node = 2;
-        assert!(!valid(&s, &slots, 0));
-        assert!(valid(&s, &slots, 1));
         assert_eq!(
-            check(&s, &slots, &vec![], &vec![]),
+            check(&mut Guide::empty(), &s, &slots, &vec![], &vec![]),
+            Ok(())
+        );
+        s.math.outputs[0].body.node = 2;
+        assert!(!valid(&mut Guide::empty(), &s, &slots, 0));
+        assert!(valid(&mut Guide::empty(), &s, &slots, 1));
+        assert_eq!(
+            check(&mut Guide::empty(), &s, &slots, &vec![], &vec![]),
             Err(Issue::Mismatch {
                 cell: Cell {
                     buffer: 0,
@@ -583,11 +610,11 @@ mod tests {
     fn formula_validity_reaches_the_last_coordinate() {
         let mut s = spec();
         let slots = index_outputs(&s).unwrap();
-        assert!(!valid(&s, &slots, 4));
-        assert!(valid(&s, &slots, 5));
+        assert!(!valid(&mut Guide::empty(), &s, &slots, 4));
+        assert!(valid(&mut Guide::empty(), &s, &slots, 5));
         // Use the shorter original InOut as the source of a longer output.
         s.math.outputs[0].body.node = 1;
-        assert!(!valid(&s, &slots, 5));
+        assert!(!valid(&mut Guide::empty(), &s, &slots, 5));
     }
 
     #[test]
@@ -601,7 +628,10 @@ mod tests {
         }];
         // Even a mismatch in the first buffer must not start a formula walk.
         let f = vec![immediate(0).unwrap()];
-        assert_eq!(check(&s, &slots, &w, &f), Err(Issue::Budget { buffer: 1 }));
-        assert!(!valid(&s, &slots, 5));
+        assert_eq!(
+            check(&mut Guide::empty(), &s, &slots, &w, &f),
+            Err(Issue::Budget { buffer: 1 })
+        );
+        assert!(!valid(&mut Guide::empty(), &s, &slots, 5));
     }
 }

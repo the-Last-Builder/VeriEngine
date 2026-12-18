@@ -1,6 +1,7 @@
 //! One forward pass over the actual lowered lines. Keep only the current
 //! register files and sparse write image. The proof quantifies freshly over
 //! all initial images, parameter bases and scalar choice streams.
+use super::guidance::Guide;
 use super::{address, coverage, float::Float, image, memory, registers, Prepared};
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::*;
@@ -23,6 +24,7 @@ pub enum Stop {
     RegisterLimit,
     Control { pc: usize },
     Address { pc: usize },
+    Unsupported { pc: usize },
     Memory { pc: usize },
     Float { pc: usize },
     MissingReturn,
@@ -140,8 +142,10 @@ impl State {
                 }
             },
             _ => {
-                if !address::step(s, &mut self.addr, inst) {
-                    return Err(Stop::Address { pc });
+                match address::step(s, &mut self.addr, inst) {
+                    Ok(()) => {},
+                    Err(address::Issue::Unresolved) => return Err(Stop::Address { pc }),
+                    Err(address::Issue::Unsupported) => return Err(Stop::Unsupported { pc }),
                 }
             },
         }
@@ -369,8 +373,11 @@ proof fn lemma_return(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, a: &State, 
 
 /// Follow the emitted line order, including Ret. No actual addresses, initial
 /// register values or concrete floating-point outcomes are supplied by the caller.
-pub fn replay(k: &Prepared) -> (out: Result<Run, Stop>)
+pub(super) fn replay(guide: &mut Guide, k: &Prepared) -> (out: Result<Run, Stop>)
+    requires
+        old(guide).sound(&k.contract),
     ensures
+        final(guide).sound(&k.contract),
         out is Ok && static_f32(&k.contract) && k.module.lines@ == kernel_lines(&k.program)
             ==> out->Ok_0.returned(&k.contract, &k.program, &k.launch),
 {
@@ -398,6 +405,7 @@ pub fn replay(k: &Prepared) -> (out: Result<Run, Stop>)
             p == &k.program,
             lines == &k.module.lines,
             pc <= lines.len(),
+            guide.sound(s),
             static_f32(s) && lines@ == kernel_lines(p) ==> a.prefix(s, p, &k.launch, pc as nat),
         decreases lines.len() - pc,
     {
@@ -412,6 +420,7 @@ pub fn replay(k: &Prepared) -> (out: Result<Run, Stop>)
                         lemma_advance(s, p, &k.launch, &before, &a, pc as nat, *inst);
                     }
                 }
+                guide.observe(s, pc, &a.bank);
             },
             FlatPtxLine::Ret => {
                 let r = Run { steps: pc, writes: a.writes, values: a.values };

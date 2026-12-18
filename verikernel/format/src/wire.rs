@@ -204,7 +204,9 @@ pub(crate) fn get_count(s: &[u8]) -> (r: Result<(usize, &[u8]), WireError>)
 {
     let (n, rest) = get_word(s)?;
     if n as usize > MAX_BYTES {
-        return Err(WireError::Capacity);
+        // Every counted element occupies at least one byte. A count larger
+        // than the entire frame cannot describe complete input.
+        return Err(WireError::Truncated);
     }
     Ok((n as usize, rest))
 }

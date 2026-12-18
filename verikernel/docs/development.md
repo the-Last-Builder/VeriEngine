@@ -11,7 +11,7 @@ just audit verikernel
 just check verikernel
 ```
 
-`just audit verikernel` runs the ast-grep rule self-tests and [the TCB audit script](../scripts/audit-tcb.sh). The audit checks the five verified roots, math authoring crates, CLI and two optional tools, the dependency graph, source rules and the generated `tools/ptx-dsl/PUBLIC_API.rs` header. `just check verikernel` runs full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the five verified roots (`verimath-model`, `verimath-check`, `verikernel-model`, `verikernel-format`, `verikernel-check`), the audit, formatting checks, Clippy and CPU tests for the core crates and tools. No GPU is required; the CPU tests use `ptxas` from the verification container for generated-PTX syntax and spill checks.
+`just audit verikernel` runs the ast-grep rule self-tests and [the TCB audit script](../scripts/audit-tcb.sh). The audit checks the five verified roots, math and typed PTX authoring crates, CLI and two optional tools, the dependency graph, source rules and the generated `tools/ptx-dsl/PUBLIC_API.rs` header. `just check verikernel` runs full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the five verified roots (`verimath-model`, `verimath-check`, `verikernel-model`, `verikernel-format`, `verikernel-check`), the audit, formatting checks, Clippy and CPU tests for the core crates and tools. No GPU is required; the CPU tests use `ptxas` from the verification container for generated-PTX syntax and spill checks.
 
 Use the recipes, not repeated `cargo verus` commands in a reused build directory. Cargo can report success without rerunning a proof after the selected module or even `--no-cheating` changes. Each gate starts in an empty temporary target and checks the roots in dependency order. Each `focus` invocation also starts clean. Set `--log-dir` outside the temporary build if you need to retain verifier logs.
 
@@ -25,17 +25,38 @@ Use the recipes, not repeated `cargo verus` commands in a reused build directory
 
 A separate Rust 2024 package can depend by path on `verimath/{model,check}` and `verikernel/{model,format,check}` in this checkout. Cargo fetches the pinned Verus support libraries from crates.io. Use `verikernel_model::{launch::CoreLaunch, KernelProgram}`, `verikernel_format::encode_ptx` and `verikernel_check::bind_ptx` on the CPU. No local Verus installation, Z3, CUDA or GPU is needed. Compiling and running these functions does not prove the program correct or authorize assembly.
 
-The [external consumer test](../scripts/portable-rust.sh) creates a private project and fresh build directory. It exercises positive and negative rounding cases through `verimath_check::numerics::rounding`, checks the exact canonical bytes of an F32 copy, accepts those bytes and rejects an extra trailing byte. The audit runs it automatically. To run it alone with the repository's Rust toolchain:
+The [external consumer test](../scripts/portable-rust.sh) creates a private project and fresh build directory. It exercises positive and negative rounding cases through `verimath_check::numerics::rounding`, checks the exact canonical bytes of an F32 copy, accepts those bytes and rejects an extra trailing byte. It also exercises the public scalar decision, compares work on two live outputs and requires identical checked PTX with or without hints. The audit runs it automatically. To run it alone with the repository's Rust toolchain:
 
 ```bash
 # Populate the Cargo cache once if needed.
 VERIENGINE_ONLINE=1 ./script/verify exec cargo fetch --locked
 VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.sh
+# Optional CPU measurement, not an acceptance threshold:
+VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.sh --measure
 ```
+
+The measurement uses the release build and the same frozen inputs in both orders. It reports the median of 15 batches per path, including hint handling, frame reads, checking and emission, not build, authoring, assembly or GPU time. The live scalar result combines 256 dyadics. The independent 32-element result has a short expression that need not traverse that first derivation for every coordinate. The work counters cover reference node visits, not all verification costs.
 
 ## Typed PTX from Rust
 
 `./script/verify exec cargo test --offline --locked -p verikernel` runs the [typed examples](../dsl/tests/scalar.rs) and the `build` usage and ownership doctests. Use the `verikernel` library, not the CLI binary of the same name. The examples use canonical Rust data only. Reading or encoding that data does not establish satisfaction.
+
+## Scalar verification
+
+Start from a `Submission` made with `verikernel::build`. Approve the mathematical frame independently. Check the **actual** program and launch for that frame:
+
+```rust
+let (s, p, l) = candidate.frames();
+let report = verikernel_check::verify(s, p, l, Some(&candidate.hints()));
+match report.verdict {
+    verikernel_check::Verdict::Pass(kernel) => consume(kernel.frames(), kernel.emit()),
+    verikernel_check::Verdict::Fail(witness) => reject(witness),
+    verikernel_check::Verdict::Invalid(error) => fix_input(error),
+    verikernel_check::Verdict::Inconclusive(reason) => inspect(reason, report.work),
+}
+```
+
+The handlers belong to the caller. `None` instead of `Some(...)` runs without hints. The [ordinary Rust consumer](../scripts/portable-rust.sh) exercises both paths, direct and indexed addressing, reordered stores, reuse of a physical register and independent changes to the implementation and specification. See [what the verdict covers](architecture.md#scalar-verdict). Never authorize a different submission from an enum tag or a digest.
 
 ## Formatting and generated API
 
