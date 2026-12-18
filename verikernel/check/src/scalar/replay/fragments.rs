@@ -8,6 +8,9 @@ use verikernel_model::launch::TargetArch;
 use verikernel_model::warp::matrix::*;
 use vstd::prelude::*;
 
+pub mod contraction;
+pub mod rows;
+pub mod exchange;
 pub mod values;
 
 verus! {
@@ -99,14 +102,7 @@ pub fn mma_cell(
             let (row, col) = cd_coord(lane as int, dst as int);
             &&& bank.len() == 32 && lane < 32 && dst < 4
             &&& 0 <= row < 16 && 0 <= col < 8
-            &&& exists|a: Seq<Float>, b: Seq<Float>|
-                {
-                    &&& #[trigger] tensor::dot_correct(arch, a, b, c, out->Some_0)
-                    &&& forall|k: int|
-                        0 <= k < 16 ==> packed_at(bank, a_r4@, a_slot(row, k), #[trigger] a[k])
-                    &&& forall|k: int|
-                        0 <= k < 16 ==> packed_at(bank, b_r2@, b_slot(k, col), #[trigger] b[k])
-                }
+            &&& contraction::gathered(arch, bank, a_r4@, b_r2@, row, col, c, out->Some_0)
         },
 {
     if bank.len() != 32 || lane >= 32 || dst >= 4 {
