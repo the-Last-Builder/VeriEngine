@@ -6,6 +6,8 @@ use crate::global_effects::*;
 use crate::ideal::grid::*;
 use crate::interference::*;
 
+pub mod prefix;
+
 verus! {
 
 /// `isolated_returns` enforces common parameter maps. Permissions are local,
