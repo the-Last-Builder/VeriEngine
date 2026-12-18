@@ -451,6 +451,7 @@ fn capacity(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (out: Result<usize
         return Err(Limit::Projection);
     }
     let mut i = 0;
+    let mut comparisons_left = WORK_LIMIT;
     while i < l.params.len()
         invariant
             i <= l.params.len(),
@@ -462,6 +463,19 @@ fn capacity(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (out: Result<usize
         if chars > WORK_LIMIT {
             return Err(Limit::Parameter { index: i });
         }
+        // Check the entry and every preceding symbol. Each same_bytes
+        // compares lengths first, then at most this many bytes.
+
+        let Some(width) = l.params[i].name.len().checked_add(1) else {
+            return Err(Limit::Parameter { index: i });
+        };
+        let Some(cost) = (i + 1).checked_mul(width) else {
+            return Err(Limit::Parameter { index: i });
+        };
+        if cost > comparisons_left {
+            return Err(Limit::Parameter { index: i });
+        }
+        comparisons_left -= cost;
         i += 1;
     }
     Ok(visits)
@@ -1058,6 +1072,38 @@ mod tests {
                 },
                 ..
             }))
+        ));
+    }
+
+    #[test]
+    fn common_prefixes_exhaust_the_joint_name_budget_before_lowering() {
+        use crate::{verify, Pending, Verdict};
+        let (mut s, mut l) = inputs(TargetArch::Sm90a);
+        for _ in 2..256 {
+            s.domain.buffers.push(buffer());
+            s.numerics.output_tolerance.push(None);
+            s.effects.access.push(Access::In);
+            s.effects.null_slot_protected.push(false);
+        }
+        l.params = (0..256)
+            .map(|i| CoreParamDecl {
+                param_id: i,
+                name: format!("p{i:0511}").into_bytes(),
+                kind: CoreParamKind::Ptr { buf_id: i },
+            })
+            .collect();
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&program(vec![LoadParamU64 {
+            dst_rd: RD,
+            param_id: 1,
+        }]))
+        .unwrap();
+        // 513 * (1 + ... + 255) fits. Adding the last distinct name does not.
+        assert!(matches!(
+            verify(&sb, &pb, &freeze_launch(&l).unwrap(), None).verdict,
+            Verdict::Inconclusive(Pending::Preparation(PrepareError::WorkLimit(
+                Limit::Parameter { index: 255 }
+            )))
         ));
     }
 
