@@ -96,6 +96,10 @@ pub open spec fn node(v: Expr, t: Seq<u8>) -> Seq<u8> {
             value_id(init, value_id(lo, value_id(hi, value_id(step, t)))),
         ),
         Expr::Let { value, body } => tag(17, value_id(value, value_id(body, t))),
+        Expr::At { value, extent, index } => tag(
+            18,
+            value_id(value, wide(extent, value_id(index, t))),
+        ),
     }
 }
 
@@ -203,6 +207,13 @@ pub(super) fn put_node(out: &mut Vec<u8>, v: &Expr, Ghost(t): Ghost<Seq<u8>>) ->
             put_value_id(out, value, Ghost(value_id(body, t)))?;
             put_value_id(out, body, Ghost(t))
         },
+        Expr::At { value, extent, index } => {
+            let ghost rest = wide(extent, value_id(index, t));
+            put_tag(out, 18, Ghost(value_id(value, rest)))?;
+            put_value_id(out, value, Ghost(rest))?;
+            put_wide(out, extent, Ghost(value_id(index, t)))?;
+            put_value_id(out, index, Ghost(t))
+        },
     }
 }
 
@@ -304,6 +315,12 @@ pub(super) fn get_node(s: &[u8]) -> (r: Result<(Expr, &[u8]), WireError>)
             let (value, s) = get_value_id(s)?;
             let (body, s) = get_value_id(s)?;
             Ok((Expr::Let { value, body }, s))
+        },
+        18 => {
+            let (value, s) = get_value_id(s)?;
+            let (extent, s) = get_wide(s)?;
+            let (index, s) = get_value_id(s)?;
+            Ok((Expr::At { value, extent, index }, s))
         },
         _ => Err(WireError::InvalidTag),
     }

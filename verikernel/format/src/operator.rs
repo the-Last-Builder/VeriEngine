@@ -353,6 +353,11 @@ mod tests {
                 step: C,
             },
             Expr::Let { value: A, body: D },
+            Expr::At {
+                value: B,
+                extent: u64::MAX,
+                index: C,
+            },
         ];
         for unary_op in [
             UnaryOp::Neg,

@@ -81,7 +81,7 @@ impl<'m, D, const R: usize> Value<'m, D, R> {
     }
 
     fn resolve(&self) -> Result<ValueId> {
-        self.module.substitute(self.id?, self.check()?, None)
+        self.module.lift(self.id?, self.check()?)
     }
 
     fn unary<T>(self, unary_op: UnaryOp) -> Value<'m, T, R> {
@@ -203,11 +203,15 @@ impl<'m, const R: usize> Value<'m, Real, R> {
 
 impl<'m, D> Value<'m, D, 1> {
     /// Evaluate this vector expression at `index` for each coordinate of the
-    /// index vector. Bound locals stay fixed; the model determines definedness.
+    /// index vector. The index must be defined and in the producer's domain
+    /// even when its formula is constant. Captured locals remain unchanged.
     pub fn at(self, index: Value<'m, Int, 1>) -> Self {
-        let result = self.check().and_then(|shift| {
-            self.module
-                .substitute(self.id?, shift, Some(index.resolve()?))
+        let result = self.resolve().and_then(|value| {
+            self.module.push(Expr::At {
+                value,
+                extent: self.shape[0],
+                index: index.resolve()?,
+            })
         });
         Self::new(self.module, index.shape, result)
     }

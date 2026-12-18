@@ -68,6 +68,7 @@ pub open spec fn operands_before(op: Expr, end: int) -> bool {
         | Expr::Local { .. }
         | Expr::Length { .. } => true,
         Expr::Read { index, .. } => before(index, end),
+        Expr::At { value, index, .. } => before(value, end) && before(index, end),
         Expr::If { cond, then_expr, else_expr } => before(cond, end) && before(then_expr, end)
             && before(else_expr, end),
         Expr::Unary { arg, .. } | Expr::Cast { arg, .. } | Expr::Quantize { arg, .. } => before(
@@ -133,6 +134,13 @@ pub open spec fn expr_sort(s: &OpSpec, rank: int, locals: Seq<Sort>, e: &ValueId
             },
             Expr::Local { depth } => if depth < locals.len() {
                 Some(locals[depth as int])
+            } else {
+                None
+            },
+            Expr::At { value, index, .. } => if expr_sort(s, rank, locals, &index) == Some(
+                Sort::Int,
+            ) {
+                expr_sort(s, 1, locals, &value)
             } else {
                 None
             },
@@ -593,6 +601,24 @@ pub open spec fn eval_node(
             } else {
                 Value::Invalid
             },
+            Expr::At { value, extent, index } => match eval_node(
+                s,
+                nodes,
+                inp,
+                coords,
+                locals,
+                &index,
+            ) {
+                Value::Int(i) if 0 <= i < extent => eval_node(
+                    s,
+                    nodes,
+                    inp,
+                    seq![i],
+                    locals,
+                    &value,
+                ),
+                _ => Value::Invalid,
+            },
             // Read resolves a flat element index against the declared shape and
             // the old tensor. Check the index before `coord` uses remainders.
             // Decode instead interprets its integer operand as a code; it does
@@ -882,6 +908,31 @@ proof fn malformed_edges(s: &OpSpec, inp: &InputState) {
     assert(eval_node(s, literal, inp, seq![], seq![], &result(1)) == Value::Invalid);
     assert(eval_node(s, literal, inp, seq![], seq![], &ValueId { node: 0, output: 1 })
         == Value::Invalid);
+}
+
+proof fn finite_application_is_strict(s: &OpSpec, inp: &InputState) {
+    let graph = seq![
+        Expr::IntLit { int_val: 0 },
+        Expr::IntLit { int_val: 1 },
+        Expr::Binary { binary_op: BinaryOp::FloorDiv, lhs: result(0), rhs: result(0) },
+        Expr::Coord { axis: 0 },
+        Expr::At { value: result(1), extent: 1, index: result(2) },
+        Expr::At { value: result(1), extent: 1, index: result(1) },
+        Expr::At { value: result(3), extent: 2, index: result(1) },
+        Expr::Local { depth: 0 },
+        Expr::At { value: result(7), extent: 2, index: result(1) },
+    ];
+    let p = seq![0int];
+    let locals = seq![Value::Int(7)];
+    assert(eval_node(s, graph, inp, p, locals, &result(0)) == Value::Int(0));
+    assert(eval_node(s, graph, inp, p, locals, &result(1)) == Value::Int(1));
+    assert(eval_node(s, graph, inp, p, locals, &result(2)) == Value::Invalid);
+    assert(eval_node(s, graph, inp, p, locals, &result(4)) == Value::Invalid);
+    assert(eval_node(s, graph, inp, p, locals, &result(5)) == Value::Invalid);
+    assert(eval_node(s, graph, inp, seq![1int], locals, &result(3)) == Value::Int(1));
+    assert(eval_node(s, graph, inp, p, locals, &result(6)) == Value::Int(1));
+    assert(eval_node(s, graph, inp, seq![1int], locals, &result(7)) == Value::Int(7));
+    assert(eval_node(s, graph, inp, p, locals, &result(8)) == Value::Int(7));
 }
 
 proof fn shared_locals_and_empty_ranges(s: &OpSpec, inp: &InputState) {

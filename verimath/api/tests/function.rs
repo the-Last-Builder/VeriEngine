@@ -321,12 +321,26 @@ fn reduction(nodes: &[Expr], id: ValueId) -> (ValueId, ValueId) {
     (hi, body)
 }
 
-fn local_read(nodes: &[Expr], id: ValueId, buffer: u32, depth: u32) {
+fn applied(nodes: &[Expr], id: ValueId, len: u64, depth: u32) -> ValueId {
+    let Expr::At {
+        value,
+        extent,
+        index,
+    } = nodes[id.node as usize]
+    else {
+        panic!("expected finite producer application")
+    };
+    assert_eq!(extent, len);
+    assert_eq!(nodes[index.node as usize], Expr::Local { depth });
+    value
+}
+
+fn input_read(nodes: &[Expr], id: ValueId, buffer: u32) {
     let Expr::Read { buf, index } = nodes[id.node as usize] else {
         panic!("expected input read")
     };
     assert_eq!(buf, buffer);
-    assert_eq!(nodes[index.node as usize], Expr::Local { depth });
+    assert_eq!(nodes[index.node as usize], Expr::Coord { axis: 0 });
 }
 
 #[test]
@@ -350,13 +364,13 @@ fn seedless_sums_reindex_a_shared_producer_once_per_binding() {
         let (coord, one) = binary(nodes, through, BinaryOp::Add);
         assert_eq!(nodes[coord.node as usize], Expr::Coord { axis: 0 });
         assert_eq!(nodes[one.node as usize], Expr::IntLit { int_val: 1 });
-        for root in [body, prefix] {
-            let (a, b) = binary(nodes, root, BinaryOp::Mul);
-            assert_eq!(a, b);
-            let (squared, x) = binary(nodes, a, BinaryOp::Add);
-            assert_eq!(binary(nodes, squared, BinaryOp::Mul), (x, x));
-            local_read(nodes, x, 0, 0);
-        }
+        let producer = applied(nodes, body, 17, 0);
+        assert_eq!(applied(nodes, prefix, 17, 0), producer);
+        let (a, b) = binary(nodes, producer, BinaryOp::Mul);
+        assert_eq!(a, b);
+        let (squared, x) = binary(nodes, a, BinaryOp::Add);
+        assert_eq!(binary(nodes, squared, BinaryOp::Mul), (x, x));
+        input_read(nodes, x, 0);
     })
     .unwrap();
     assert_eq!(
@@ -428,7 +442,7 @@ fn fold_keeps_the_seed_and_signed_range_even_without_trips() {
             }
         );
         let (_, read) = binary(nodes, bounds(m.empty.id(), 3, 3), BinaryOp::Add);
-        local_read(nodes, read, 0, 0);
+        input_read(nodes, applied(nodes, read, 3, 0), 0);
         bounds(m.reversed.id(), 2, -1);
     })
     .unwrap();
@@ -466,7 +480,7 @@ fn captures_shift_across_steps_and_sum_bodies_but_not_initializers_or_bounds() {
     };
     let capture = |id, depth| {
         let (read, acc) = binary(nodes, id, BinaryOp::Add);
-        local_read(nodes, read, 1, depth);
+        input_read(nodes, applied(nodes, read, 3, depth), 1);
         assert_eq!(nodes[acc.node as usize], Expr::Local { depth: depth + 1 });
     };
     let (_, outer) = fold(math.outputs[0].body);
@@ -476,11 +490,11 @@ fn captures_shift_across_steps_and_sum_bodies_but_not_initializers_or_bounds() {
     assert_eq!(nodes[inner.node as usize], Expr::Local { depth: 1 });
     let (prefix, shifted) = binary(nodes, rest, BinaryOp::Add);
     capture(shifted, 2);
-    let (hi, body) = reduction(nodes, prefix);
-    let (j, _) = binary(nodes, hi, BinaryOp::Add);
-    assert_eq!(nodes[j.node as usize], Expr::Local { depth: 0 });
-    let (read, shifted_again) = binary(nodes, body, BinaryOp::Add);
-    local_read(nodes, read, 0, 0);
+    let (hi, body) = reduction(nodes, applied(nodes, prefix, 2, 0));
+    let (coord, _) = binary(nodes, hi, BinaryOp::Add);
+    assert_eq!(nodes[coord.node as usize], Expr::Coord { axis: 0 });
+    let (read, shifted_again) = binary(nodes, applied(nodes, body, 2, 0), BinaryOp::Add);
+    input_read(nodes, read, 0);
     capture(shifted_again, 3);
 }
 
@@ -490,7 +504,7 @@ fn folded_sum(x: Value<Real, 1>) -> Value<Real, 1> {
 }
 
 #[test]
-fn reindexing_lifts_the_replacement_below_a_producer_binder() {
+fn reindexing_keeps_internal_bindings_separate_from_the_selected_coordinate() {
     let op = folded_sum::freeze(
         folded_sum::Tensors {
             x: Tensor::f32([4]),
@@ -502,13 +516,59 @@ fn reindexing_lifts_the_replacement_below_a_producer_binder() {
     let math = &op.data().math;
     let nodes = &math.nodes;
     let (_, body) = reduction(nodes, math.outputs[0].body);
-    let Expr::Fold { init, step, .. } = nodes[body.node as usize] else {
+    let producer = applied(nodes, body, 4, 0);
+    let Expr::Fold { init, step, .. } = nodes[producer.node as usize] else {
         panic!("expected producer fold")
     };
-    local_read(nodes, init, 0, 0);
+    input_read(nodes, init, 0);
     let (acc, x) = binary(nodes, step, BinaryOp::Add);
     assert_eq!(nodes[acc.node as usize], Expr::Local { depth: 1 });
-    local_read(nodes, x, 0, 2);
+    assert_eq!(x, init);
+}
+
+#[function(outputs(undefined, past_end))]
+fn indexed_sum(x: Value<Real, 1>) -> (Value<Real, 1>, Value<Real, 1>) {
+    let total = x.sum();
+    let zero = x.floor().integer_like(0);
+    (
+        total.at(zero.floor_div(zero)),
+        total.prefix_sum().at(zero.integer_like(1)),
+    )
+}
+
+#[test]
+fn closed_producers_retain_undefined_and_out_of_domain_indices() {
+    let v = Tensor::f32([3]);
+    let op = indexed_sum::freeze(
+        indexed_sum::Tensors {
+            x: v,
+            undefined: v,
+            past_end: v,
+        },
+        Contract::exact_bits(),
+    )
+    .unwrap();
+    let math = &op.data().math;
+    let application = |output: usize| {
+        let id = math.outputs[output].body;
+        let Expr::At {
+            value,
+            extent: 1,
+            index,
+        } = math.nodes[id.node as usize]
+        else {
+            panic!("lost the producer's singleton domain")
+        };
+        reduction(&math.nodes, value);
+        index
+    };
+    let (lhs, rhs) = binary(&math.nodes, application(0), BinaryOp::FloorDiv);
+    assert_eq!(lhs, rhs);
+    assert_eq!(math.nodes[lhs.node as usize], Expr::IntLit { int_val: 0 });
+    assert_eq!(
+        math.nodes[application(1).node as usize],
+        Expr::IntLit { int_val: 1 }
+    );
 }
 
 #[function(outputs(y))]

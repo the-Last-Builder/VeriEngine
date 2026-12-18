@@ -51,8 +51,9 @@ fn ordered(op: Expr, i: usize) -> (ok: bool)
         | Expr::Cast { arg, .. }
         | Expr::Quantize { arg, .. }
         | Expr::Decode { bits: arg, .. } => precedes(arg, i),
-        Expr::Binary { lhs, rhs, .. } | Expr::Let { value: lhs, body: rhs } => precedes(lhs, i)
-            && precedes(rhs, i),
+        Expr::At { value: lhs, index: rhs, .. }
+        | Expr::Binary { lhs, rhs, .. }
+        | Expr::Let { value: lhs, body: rhs } => precedes(lhs, i) && precedes(rhs, i),
         Expr::If { cond, then_expr, else_expr } => precedes(cond, i) && precedes(then_expr, i)
             && precedes(else_expr, i),
         Expr::Reduce { lo, hi, body, .. } => precedes(lo, i) && precedes(hi, i) && precedes(
@@ -406,6 +407,18 @@ mod tests {
             else_expr: id(4),
         };
         assert_eq!(index_outputs(&s), Err(GraphError::Operand { node: 3 }));
+        for (value, index) in [
+            (id(3), id(1)),
+            (id(1), id(4)),
+            (ValueId { node: 0, output: 1 }, id(2)),
+        ] {
+            s.math.nodes[3] = Expr::At {
+                value,
+                index,
+                extent: 1,
+            };
+            assert_eq!(index_outputs(&s), Err(GraphError::Operand { node: 3 }));
+        }
         s.math.nodes.pop();
         s.domain.constraints[0].output = 1;
         assert_eq!(index_outputs(&s), Err(GraphError::Constraint { index: 0 }));

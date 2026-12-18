@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct Bindings {
     frames: Vec<Frame>,
-    rewritten: BTreeMap<(u32, Substitution), ValueId>,
+    rewritten: BTreeMap<(u32, Lift), ValueId>,
 }
 
 struct Frame {
@@ -24,12 +24,10 @@ impl Drop for Pop<'_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Substitution {
+struct Lift {
     /// Locals introduced *inside* the producer are not free to shift.
     cutoff: u32,
     shift: u32,
-    /// Optional replacement for Coord(0), expressed in the destination scope.
-    coordinate: Option<u32>,
 }
 
 impl Module<'_> {
@@ -64,25 +62,13 @@ impl Module<'_> {
         Err(Error::InvalidBinding)
     }
 
-    // Reindex and lift in one traversal, sharing both unchanged subgraphs and
-    // repeated uses of a transformed value in the same lexical environment.
-    pub(crate) fn substitute(
-        self,
-        id: ValueId,
-        shift: u32,
-        index: Option<ValueId>,
-    ) -> Result<ValueId> {
-        if shift == 0 && index.is_none() {
+    // Only captures cross a lexical boundary. Reindexing references its
+    // producer directly and never rebuilds a coordinate-dependent DAG.
+    pub(crate) fn lift(self, id: ValueId, shift: u32) -> Result<ValueId> {
+        if shift == 0 {
             return Ok(id);
         }
-        let root = (
-            id.node,
-            Substitution {
-                cutoff: 0,
-                shift,
-                coordinate: index.map(|i| i.node),
-            },
-        );
+        let root = (id.node, Lift { cutoff: 0, shift });
         let cache = &mut self.bindings.borrow_mut().rewritten;
         if let Some(&result) = cache.get(&root) {
             return Ok(result);
@@ -97,9 +83,8 @@ impl Module<'_> {
             }
             let before = self.data.borrow().math.nodes[node as usize];
             let mut expr = before;
-            let mut replacement = None;
             let count = pending.len();
-            let mut visit = |id: &mut ValueId, change: Substitution| {
+            let mut visit = |id: &mut ValueId, change: Lift| {
                 let key = (id.node, change);
                 if let Some(&mapped) = cache.get(&key) {
                     *id = mapped;
@@ -109,27 +94,13 @@ impl Module<'_> {
             };
             let mut edge = |arg: &mut ValueId, bound: u32| -> Result<()> {
                 let cutoff = sub.cutoff.checked_add(bound).ok_or(Error::Capacity)?;
-                visit(arg, Substitution { cutoff, ..sub });
+                visit(arg, Lift { cutoff, ..sub });
                 Ok(())
             };
             match &mut expr {
-                Expr::Coord { axis: 0 } => {
-                    if let Some(node) = sub.coordinate {
-                        let mut coord = ValueId { node, output: 0 };
-                        // Entering a binder in the producer also raises free
-                        // locals in the replacement. Never reindex it again.
-                        if sub.cutoff != 0 {
-                            visit(
-                                &mut coord,
-                                Substitution {
-                                    cutoff: 0,
-                                    shift: sub.cutoff,
-                                    coordinate: None,
-                                },
-                            );
-                        }
-                        replacement = Some(coord);
-                    }
+                Expr::At { value, index, .. } => {
+                    edge(value, 0)?;
+                    edge(index, 0)?;
                 }
                 Expr::Local { depth } => {
                     if *depth >= sub.cutoff {
@@ -178,10 +149,10 @@ impl Module<'_> {
                 | Expr::Length { .. } => {}
             }
             if count == pending.len() {
-                let mapped = match replacement {
-                    Some(coord) => coord,
-                    None if expr == before => ValueId { node, output: 0 },
-                    None => self.push(expr)?,
+                let mapped = if expr == before {
+                    ValueId { node, output: 0 }
+                } else {
+                    self.push(expr)?
                 };
                 cache.insert((node, sub), mapped);
                 pending.pop();
