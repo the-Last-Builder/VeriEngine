@@ -23,6 +23,7 @@ pub mod compare;
 pub mod completion;
 pub mod coverage;
 pub mod disagreement;
+ pub mod events;
 pub mod float;
 pub mod gap;
 pub mod guidance;
