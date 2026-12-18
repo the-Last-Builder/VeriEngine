@@ -1691,6 +1691,24 @@ fn row_work() {
     }
 }
 
+// In each guarded-barrier trial the innermost conditional before bar.sync
+// selects its arm, not the earlier producer branch or the loop condition.
+fn barrier_guard(candidate: &Submission) -> usize {
+    use verikernel_format::{lower_ptx, read_launch, read_program};
+    use verikernel_model::ir::FlatPtxLine;
+    let (_, p, l) = candidate.frames();
+    let m = lower_ptx(&read_launch(l).unwrap(), &read_program(p).unwrap()).unwrap();
+    let barrier = m
+        .lines
+        .iter()
+        .position(|line| matches!(line, FlatPtxLine::Inst { inst: KernelInst::BarSync }))
+        .unwrap();
+    m.lines[..barrier]
+        .iter()
+        .rposition(|line| matches!(line, FlatPtxLine::BranchIf { .. }))
+        .unwrap()
+}
+
 fn exchange_decisions() {
     use verikernel_check::{
         Pending,
@@ -1824,6 +1842,7 @@ fn exchange_decisions() {
             let wrong = submit(case);
             let (spec, p, launch) = wrong.frames();
             assert_eq!((spec, launch), (s, l));
+            let reader_guard = (case == ReaderOnlyBarrier).then(|| barrier_guard(&wrong));
             let hints = wrong.hints();
             for h in [None, Some(&hints)] {
                 let Verdict::Inconclusive(reason) = verify(s, p, l, h).verdict else {
@@ -1834,8 +1853,8 @@ fn exchange_decisions() {
                         reason,
                         Pending::Warp {
                             first_thread: 32,
-                            stop: Stop::Barrier { expected: None, .. },
-                        }
+                            stop: Stop::Control { pc },
+                        } if Some(pc) == reader_guard
                     ),
                     AliasedRows => matches!(
                         reason,
@@ -1889,6 +1908,7 @@ fn exchange_decisions() {
 
 fn main() {
     decisions();
+    warpgroup::decisions();
     exchange_decisions();
     row_work();
     grid_decisions();
@@ -1898,7 +1918,6 @@ fn main() {
     accumulation_decisions();
     let measure = std::env::args().nth(1).as_deref() == Some("--measure");
     contraction_decisions(measure);
-    warpgroup::decisions();
     warp_decisions();
     compare_work(measure);
     let at = |m| {

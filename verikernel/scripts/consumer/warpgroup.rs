@@ -1,10 +1,13 @@
-use super::{Word, accepted, bind_ptx, budget, ordered_product, panel, pending_projection};
+use super::{
+    Word, accepted, barrier_guard, bind_ptx, budget, exact_reals, identity, ordered_product, panel,
+    pending_projection,
+};
 use verikernel::{
     CmpOp, Def, Kernel, Launch, Pred, Reg64, RegF32, Result, SpecialReg, Submission, TargetArch,
     WgmmaAcc, build,
 };
 use verikernel_check::{
-    Pending,
+    Pending, Verdict,
     scalar::{
         compare::Mismatch,
         outputs::Issue,
@@ -13,6 +16,7 @@ use verikernel_check::{
             retirement::{RegisterError, proxy::Error},
         },
     },
+    verify,
 };
 use verikernel_format::{freeze_spec, lower_ptx, read_launch, read_program};
 use verikernel_model::ir::{FlatPtxLine, KernelInst};
@@ -56,6 +60,28 @@ pub(super) enum Case {
     EarlyUse,
     SameTrip,
     OppositeTrips,
+    GuardedBarrier(u32),
+}
+
+// Every thread visits the same instruction exactly once. Changing the shift
+// splits the CTA between trips zero and one, without changing the visit count.
+fn guarded_visit<'k>(
+    k: &mut Kernel<'k>,
+    tid: Word<'k>,
+    shift: u32,
+    visit: impl FnOnce(&mut Kernel<'k>) -> Result<()>,
+) -> Result<()> {
+    let (iv, limit, trip) = (k.r()?, k.r()?, k.r()?);
+    let iv = k.mov_u32(iv, 0)?;
+    let limit = k.mov_u32(limit, 2)?;
+    let trip = k.shr_u32(trip, tid, shift)?;
+    k.while_lt_u32(iv, limit, 1, ([], []), |k, i, state| {
+        let p = k.pred()?;
+        let guard = k.setp_u32(p, CmpOp::Eq, i, trip)?;
+        k.if_else(guard, visit, |_| Ok(()))?;
+        Ok(state)
+    })?;
+    Ok(())
 }
 
 // Unswizzled K-major cores. Advancing K by eight skips 128 bytes; advancing
@@ -136,27 +162,21 @@ pub(super) fn submission(
         if case != Case::MissingProxy {
             k.fence_proxy_async_shared_cta()?;
         }
-        k.bar_sync()?;
+        if !matches!(case, Case::GuardedBarrier(_)) {
+            k.bar_sync()?;
+        }
 
         let first = k.mad_lo_u32(index, row, 8, pair)?;
         let offset = k.mul_wide_u32(bytes, first, 4)?;
         let out = k.add_u64(y.reg(), y, offset)?;
         let dst = WgmmaAcc::New([k.f32()?, k.f32()?, k.f32()?, k.f32()?]);
         if matches!(case, Case::SameTrip | Case::OppositeTrips) {
-            // Every warp reaches this same fence exactly once. In the bad
-            // case the low half reaches it on trip 0 and the high half on 1.
-            let (iv, limit, trip) = (k.r()?, k.r()?, k.r()?);
-            let iv = k.mov_u32(iv, 0)?;
-            let limit = k.mov_u32(limit, 2)?;
             let shift = if case == Case::OppositeTrips { 6 } else { 7 };
-            let trip = k.shr_u32(trip, tid, shift)?;
-            k.while_lt_u32(iv, limit, 1, ([], []), |k, i, state| {
-                let p = k.pred()?;
-                let guard = k.setp_u32(p, CmpOp::Eq, i, trip)?;
-                k.if_else(guard, |k| k.wgmma_fence(), |_| Ok(()))?;
-                Ok(state)
-            })?;
+            guarded_visit(k, tid, shift, Kernel::wgmma_fence)?;
         } else {
+            if let Case::GuardedBarrier(shift) = case {
+                guarded_visit(k, tid, shift, Kernel::bar_sync)?;
+            }
             k.wgmma_fence()?;
         }
         let mut d = match desc_a {
@@ -169,6 +189,9 @@ pub(super) fn submission(
         k.wgmma_commit_group()?;
         if !matches!(case, Case::MissingWait | Case::EarlyUse) {
             k.wgmma_wait_group(0)?;
+        }
+        if matches!(case, Case::GuardedBarrier(_)) {
+            k.hint(d[0]).represents(op.math().y, [0]);
         }
         if case == Case::SwapOutputs {
             d.swap(2, 3);
@@ -328,9 +351,81 @@ fn expect_wrong_value(candidate: &Submission, index: u32) {
     );
 }
 
+// The two groups of four warps agree internally even on opposite trips.
+// There is no WGMMA or shared transfer here to force a group-level check.
+fn cta_copy(target: TargetArch, shift: u32) -> Submission {
+    let t = Tensor::f32([256]);
+    let spec = identity::freeze(identity::Tensors { x: t, y: t }, exact_reals()).unwrap();
+    let launch = Launch {
+        entry: "cta_copy",
+        target,
+        grid: [1; 3],
+        block: [256, 1, 1],
+    };
+    build(&spec, launch, |k, op| {
+        let (x, y, off) = (k.rd()?, k.rd()?, k.rd()?);
+        let (tid, f) = (k.r()?, k.f32()?);
+        let x = k.ld_param_u64(x, op.ports().x)?;
+        let y = k.ld_param_u64(y, op.ports().y)?;
+        let tid = k.read_special(tid, SpecialReg::TidX)?;
+        let off = k.mul_wide_u32(off, tid, 4)?;
+        let src = k.add_u64(x.reg(), x, off)?;
+        let dst = k.add_u64(y.reg(), y, off)?;
+        let word = k.ld_global_f32(f, src)?;
+        k.hint(word).represents(op.math().y, [0]);
+        guarded_visit(k, tid, shift, Kernel::bar_sync)?;
+        k.st_global_f32(dst, word)
+    })
+    .unwrap()
+}
+
+fn barrier_decisions(spec: &Frozen<product64::Definition>) {
+    let mut unexpected = Vec::new();
+    let mut compare = |same: Submission, split: Submission, mode: Option<Mode>| {
+        let (s, p, l) = split.frames();
+        assert_eq!((s, l), (same.frames().0, same.frames().2));
+        assert_ne!(p, same.frames().1);
+        checked(&same);
+
+        let guard = barrier_guard(&split);
+        let hints = split.hints();
+        for h in [None, Some(&hints)] {
+            match verify(s, p, l, h).verdict {
+                Verdict::Inconclusive(reason) => assert!(
+                    matches!(reason, Pending::Warp { stop: Stop::Control { pc }, .. } if pc == guard),
+                    "expected divergent barrier guard at {guard}, got {reason:?}"
+                ),
+                Verdict::Pass(_) => {
+                    let target = read_launch(l).unwrap().target_arch;
+                    unexpected.push((target, mode, guard, h.is_some()));
+                }
+                Verdict::Fail(v) => panic!("unexpected violation: {v:?}"),
+                Verdict::Invalid(e) => panic!("invalid: {e:?}"),
+            }
+        }
+    };
+    for mode in [Mode::Ss, Mode::Rs] {
+        let publish = |shift| {
+            let case = Case::GuardedBarrier(shift);
+            let candidate = submission(spec, mode, case);
+            inspect(&candidate, mode, case);
+            candidate
+        };
+        compare(publish(7), publish(6), Some(mode));
+    }
+    for target in [TargetArch::Sm90, TargetArch::Sm120] {
+        compare(cta_copy(target, 8), cta_copy(target, 7), None);
+    }
+    assert!(
+        unexpected.is_empty(),
+        "accepted split CTA barriers (target, mode, guard PC, guided): {unexpected:?}"
+    );
+}
+
 pub(super) fn decisions() {
     let spec = spec();
     let approved = freeze_spec(spec.data()).unwrap();
+    barrier_decisions(&spec);
     for mode in [Mode::Ss, Mode::Rs] {
         let good = submission(&spec, mode, Case::Ordered);
         let (s, p, l) = good.frames();
@@ -376,7 +471,7 @@ pub(super) fn decisions() {
                         }
                     ));
                 }
-                Case::Ordered => unreachable!(),
+                Case::Ordered | Case::GuardedBarrier(_) => unreachable!(),
             }
         }
     }
