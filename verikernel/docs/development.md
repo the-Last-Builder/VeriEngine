@@ -110,6 +110,8 @@ The [ordinary Rust author](../scripts/consumer/warpgroup.rs) uses four full warp
 
 After `stmatrix`, publish shared writes with `k.fence_proxy_async_shared_cta()?` and synchronize participants with `k.bar_sync()?`. Order ordinary register writes with `k.wgmma_fence()?` before the async group. After issue, `k.wgmma_commit_group()?` closes the group but does **not** release its destinations. Use `k.wgmma_wait_group(0)?` before ordinary reads. Release readers across the block before reusing a slot.
 
+A guard around an aligned instruction must agree across the warpgroup on each visit. For example, in a two-trip loop a guard `i == (tid.x >> 6)` splits the fence between trips zero and one. Changing the shift to seven makes all 128 threads execute it together on trip zero. A guard that only assigns one warp to fill a tile before `bar.sync` need not be uniform across the four warps.
+
 `ring_submission` fills slot zero before the loop. Each iteration issues from one slot while filling the other, then waits and synchronizes before swapping roles. The loop advances by 32 along K; the drain consumes the two final panels. A reused descriptor is not evidence that the new contents have been published. Check the [ordering diagnostics](architecture.md#warpgroup-ordering) at the reached instruction, not just the final bytes.
 
 ## Formatting and generated API
