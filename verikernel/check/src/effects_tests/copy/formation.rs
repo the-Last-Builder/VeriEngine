@@ -34,7 +34,7 @@ proof fn lemma_vector_formation(
     ensures
         spec_valid(s),
         input_domain_nonempty(s),
-        f32_abi_valid(s, l),
+        unshared_abi_valid(s, l),
         kernel_program_valid(p, l),
         !has_joint_site(kernel_lines(p)),
         grid_geometry(l),
@@ -90,7 +90,7 @@ pub(super) proof fn lemma_vector_copy_launch(
     hide(spec_valid);
     hide(input_valid);
     hide(f32_binding);
-    hide(f32_abi_valid);
+    hide(unshared_abi_valid);
     hide(kernel_program_valid);
     hide(grid_return);
     lemma_vector_formation(s, p, l, count, l.block[0]);
@@ -125,7 +125,7 @@ pub(super) proof fn lemma_vector_copy_bad_stride(
     ensures
         !kernel_satisfies_spec(s, p, l),
         spec_valid(s),
-        f32_abi_valid(s, l),
+        unshared_abi_valid(s, l),
         kernel_program_valid(p, l),
         grid_geometry(l),
         grid_threads(l) == 66,
@@ -157,7 +157,7 @@ pub(super) proof fn lemma_vector_copy_bad_stride(
     hide(domain_assumptions);
     hide(constraints_hold);
     hide(f32_binding);
-    hide(f32_abi_valid);
+    hide(unshared_abi_valid);
     hide(kernel_program_valid);
     hide(grid_return);
     hide(isolated_returns);

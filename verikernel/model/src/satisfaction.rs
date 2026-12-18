@@ -1,9 +1,10 @@
-//! Total correctness of the structured F32 kernel on its declared one-dimensional grid.
+//! Total correctness of the structured kernel with F32 arithmetic and F32 or BF16 storage on its declared one-dimensional grid.
 //! `kernel_satisfies_spec` quantifies over every joint stream, caller binding and
 //! memory image. `grid::executed` checks access permissions, counts all
 //! store occurrences and compares ideal and physical results on one completion.
 //! Unit launches recover the original thread execution by `grid::lemma_unit_satisfaction`.
 //! This is a program relation, not a claim about assembled code or hardware.
+use crate::effects::element::ownership as cells;
 use crate::effects::*;
 use crate::geometry::*;
 use crate::global_effects::*;
@@ -48,7 +49,7 @@ pub open spec fn kernel_symbol(name: Seq<u8>) -> bool {
 /// One .u64 pointer per buffer, in declaration order. The parameter area is bounded by
 /// the 32,764-byte kernel argument limit on these targets. Positive extents and physical
 /// address-space fit are required for *each* input by the realization clause below.
-pub open spec fn f32_parameters(s: &OpSpec, l: &CoreLaunch) -> bool {
+pub open spec fn vector_parameters(s: &OpSpec, l: &CoreLaunch) -> bool {
     let hw = spec_hw_profile(l.target_arch);
     &&& hw.target_arch == l.target_arch
     &&& kernel_symbol(l.entry_name@)
@@ -61,7 +62,7 @@ pub open spec fn f32_parameters(s: &OpSpec, l: &CoreLaunch) -> bool {
             let param = #[trigger] l.params@[i];
             &&& param.param_id == i && param.kind == (CoreParamKind::Ptr { buf_id: i as u32 })
             &&& kernel_symbol(param.name@) && param.name@ != l.entry_name@
-            &&& s.domain.buffers@[i].dtype == Storage::F32
+            &&& element::supported(s.domain.buffers@[i].dtype)
             &&& s.domain.buffers@[i].shape@.len() == 1
         }
     &&& forall|i: int, j: int|
@@ -69,8 +70,8 @@ pub open spec fn f32_parameters(s: &OpSpec, l: &CoreLaunch) -> bool {
         #[trigger] l.params@[j]).name@
 }
 
-pub open spec fn f32_abi_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
-    &&& f32_parameters(s, l)
+pub open spec fn unshared_abi_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
+    &&& vector_parameters(s, l)
     &&& l.static_smem_bytes == 0 && l.dynamic_smem_bytes == 0
     &&& l.shared_regions@.len() == 0
 }
@@ -78,9 +79,9 @@ pub open spec fn f32_abi_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
 /// Possession of a shared declaration alone cannot select block service.
 pub open spec fn kernel_abi_valid(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
     if needs_cta(kernel_lines(p)) {
-        f32_parameters(s, l) && crate::launch::placement::static_shared(l)
+        vector_parameters(s, l) && crate::launch::placement::static_shared(l)
     } else {
-        f32_abi_valid(s, l)
+        unshared_abi_valid(s, l)
     }
 }
 
@@ -91,9 +92,9 @@ pub open spec fn unit_launch(l: &CoreLaunch) -> bool {
     &&& l.grid[2] == (DimExpr::Const { val: 1 })
 }
 
-/// Launch conditions of the one-thread F32 execution rules.
-pub open spec fn f32_launch_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
-    f32_abi_valid(s, l) && unit_launch(l)
+/// Launch conditions of the single-thread execution rules.
+pub open spec fn unit_launch_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
+    unshared_abi_valid(s, l) && unit_launch(l)
 }
 
 // The 1 seeds the label namespace, not the program counter. Execution starts
@@ -152,7 +153,7 @@ pub open spec fn cta_instruction(inst: KernelInst) -> bool {
 
 /// Source preflight recognizes opcodes before detailed operand diagnostics.
 pub open spec fn grid_opcode(inst: KernelInst) -> bool {
-    spec_word_inst(inst) || crate::warp::shuffle::supported(inst) || cta_instruction(inst)
+    spec_supported_inst(inst) || crate::warp::shuffle::supported(inst) || cta_instruction(inst)
 }
 
 pub open spec fn spec_grid_inst(inst: KernelInst) -> bool {
@@ -236,7 +237,7 @@ pub open spec fn kernel_binding(
 ) -> bool {
     &&& ctx.target_arch == l.target_arch
     &&& ctx.coords == single_thread_coords()
-    &&& f32_binding(s, inp, l.params@, ctx, mem)
+    &&& cells::binding(s, inp, l.params@, ctx, mem)
 }
 
 /// Realizability and initial validity never depend on any numerical choice.
@@ -262,11 +263,25 @@ pub proof fn lemma_kernel_binding_choices(
             mem,
         ),
 {
+    lemma_common_maps(s, l, inp, ctx, mem, spec_with_choices(ctx, choices));
+}
+
+/// Single-thread observation of the same physical image and event history
+/// as a singleton grid. A narrow store changes its cell, not the accumulator.
+pub open spec fn unit_observation(
+    s: &OpSpec,
+    inp: &InputState,
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    init: ThreadState,
+    n: nat,
+) -> Execution {
+    let mem = spec_trace_state_after(lines, ctx, init, n).mem;
+    let traces = isolated_traces(lines, seq![ctx], init, seq![n]);
+    cells::image::observation(s, inp, ctx, mem, traces, Storage::F32)
 }
 
 /// Compare exact data flow and physical outputs on one normally returning trace.
-/// All supported floating arithmetic uses F32 without narrowing. The
-/// observation uses that fixed precision, not one supplied by a proof.
 pub open spec fn kernel_return(
     s: &OpSpec,
     p: &KernelProgram,
@@ -281,7 +296,7 @@ pub open spec fn kernel_return(
     // For ExactAlgebraic, exact data flow must compute the formula even if
     // the error budget is loose. Independently, run_obligations compares
     // the physical result to the OpSpec reference, not to the ideal trace.
-    let exec = f32_observation(s, inp, lines, ctx, init, n, Storage::F32);
+    let exec = unit_observation(s, inp, lines, ctx, init, n);
     // Count n successful Next steps, then demand Terminated at that state.
     // The state projection alone stops advancing at a fault or Ret, so a
     // final memory image cannot establish either normal return or its time.
@@ -292,8 +307,8 @@ pub open spec fn kernel_return(
         n,
         StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n)),
     )
-    &&& f32_accesses_allowed(s, inp, ctx, events)
-    &&& f32_store_coverage(s, inp, ctx, events)
+    &&& cells::accesses_allowed(s, inp, ctx, events)
+    &&& cells::store_coverage(s, inp, ctx, events)
     &&& ideal_outputs_match(s, inp, lines, ctx, init, n)
     &&& run_obligations(s, inp, &exec)
 }
@@ -323,7 +338,7 @@ pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLa
     &&& grid_register_budget(p, l)
     &&& forall|inp: InputState|
         input_valid(s, &inp) ==> exists|base: ThreadContext, mem: Map<int, int>|
-            f32_binding(s, &inp, l.params@, base, mem)
+            cells::binding(s, &inp, l.params@, base, mem)
     &&& if needs_cta(kernel_lines(p)) {
         forall|
             inp: InputState,
@@ -332,7 +347,7 @@ pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLa
             choices: spec_fn(nat, nat) -> int,
             e: grid::cta::Environment,
         | #[trigger]
-            f32_binding(s, &inp, l.params@, base, mem) && #[trigger] grid::cta::configured(l, e)
+            cells::binding(s, &inp, l.params@, base, mem) && #[trigger] grid::cta::configured(l, e)
                 ==> grid::cta::execution(
                 s,
                 p,
@@ -349,7 +364,7 @@ pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLa
             mem: Map<int, int>,
             choices: spec_fn(nat, nat) -> int,
         | #[trigger]
-            f32_binding(s, &inp, l.params@, base, mem) ==> grid::grid_execution(
+            cells::binding(s, &inp, l.params@, base, mem) ==> grid::grid_execution(
                 s,
                 p,
                 &inp,
@@ -374,15 +389,15 @@ pub proof fn lemma_kernel_realization(
     ensures
         ({
             let (base, mem, ns, after) = witness;
-            &&& f32_binding(s, inp, l.params@, base, mem)
+            &&& cells::binding(s, inp, l.params@, base, mem)
             &&& grid::executed(s, p, l, inp, grid_contexts(l, base, choices), mem, ns, after)
         }),
 {
     hide(input_valid);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(grid::grid_return);
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
-        f32_binding(s, inp, l.params@, base, mem);
+        cells::binding(s, inp, l.params@, base, mem);
     let contexts = grid_contexts(l, base, choices);
     if needs_cta(kernel_lines(p)) {
         let e = grid::cta::lemma_environment(l);
@@ -420,7 +435,7 @@ pub proof fn lemma_kernel_execution_choices(
 )
     requires
         kernel_satisfies_spec(s, p, l),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         kernel_binding(s, l, inp, ctx, mem),
     ensures
         kernel_binding(s, l, inp, spec_with_choices(ctx, choices), mem),
@@ -453,8 +468,8 @@ pub proof fn lemma_kernel_execution_intro(
             spec_initial_state_for_program(p, mem),
             n,
         ) is Terminated,
-        f32_accesses_allowed(s, inp, ctx, events),
-        f32_store_coverage(s, inp, ctx, events),
+        cells::accesses_allowed(s, inp, ctx, events),
+        cells::store_coverage(s, inp, ctx, events),
         ideal_outputs_match(
             s,
             inp,
@@ -466,14 +481,13 @@ pub proof fn lemma_kernel_execution_intro(
         outputs_numeric_satisfied(
             s,
             inp,
-            &f32_observation(
+            &unit_observation(
                 s,
                 inp,
                 kernel_lines(p),
                 ctx,
                 spec_initial_state_for_program(p, mem),
                 n,
-                Storage::F32,
             ),
         ),
     ensures
@@ -486,10 +500,12 @@ pub proof fn lemma_kernel_execution_intro(
     hide(spec_step);
     let init = spec_initial_state_for_program(p, mem);
     lemma_initial_state_well_formed(p, mem);
-    // spec_trace_events ties the supplied sequence to the collector. Given
-    // termination, permissions and coverage, this yields effects_satisfied
-    // and initialized cells. It does not prove the two value premises above.
-    lemma_f32_trace_effects(s, inp, l.params@, kernel_lines(p), ctx, init, n, events, Storage::F32);
+    let lines = kernel_lines(p);
+    lemma_return_state(lines, ctx, init, n);
+    lemma_singleton_completion(s, inp, lines, ctx, init, n, Storage::F32);
+    let traces = isolated_traces(lines, seq![ctx], init, seq![n]);
+    let after = spec_trace_state_after(lines, ctx, init, n).mem;
+    cells::image::lemma_effects(s, inp, l.params@, ctx, mem, after, traces, Storage::F32);
     // The remaining part of run_obligations is acc_dtype_satisfied: F32
     // covers the fraction and exponent widths of each legal minimum.
     assert(s.numerics.min_acc_dtype.is_acc_float());
@@ -513,7 +529,7 @@ pub proof fn lemma_kernel_outcome(
 )
     requires
         kernel_satisfies_spec(s, p, l),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         kernel_binding(s, l, inp, ctx, mem),
         spec_trace_ends(kernel_lines(p), ctx, spec_initial_state_for_program(p, mem), n, outcome),
     ensures
@@ -605,7 +621,7 @@ pub proof fn lemma_kernel_progress(
 )
     requires
         kernel_satisfies_spec(s, p, l),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         kernel_binding(s, l, inp, ctx, mem),
     ensures
         exists|n: nat|
@@ -671,7 +687,7 @@ pub proof fn lemma_kernel_nonvacuous(
         |
             {
                 &&& input_valid(s, &inp)
-                &&& f32_binding(s, &inp, l.params@, base, mem)
+                &&& cells::binding(s, &inp, l.params@, base, mem)
                 &&& #[trigger] grid::executed(
                     s,
                     p,
@@ -691,7 +707,7 @@ pub proof fn lemma_kernel_nonvacuous(
             }),
 {
     hide(kernel_return);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(grid::grid_return);
     let inp = choose|inp: InputState| domain_assumptions(s, &inp) && constraints_hold(s, &inp);
     assert(input_valid(s, &inp));
@@ -745,12 +761,12 @@ pub proof fn lemma_empty_body_misses_store(
 {
     hide(run_obligations);
     hide(kernel_program_valid);
-    hide(f32_abi_valid);
-    hide(f32_binding);
+    hide(unshared_abi_valid);
+    hide(cells::binding);
     hide(spec_valid);
     hide(input_valid);
     hide(f32_cell);
-    hide(f32_accesses_allowed);
+    hide(cells::accesses_allowed);
     hide(protected_location);
     if kernel_satisfies_spec(s, p, l) {
         let choices = |_: nat, _: nat| 0int;
@@ -762,8 +778,11 @@ pub proof fn lemma_empty_body_misses_store(
         let traces = isolated_traces(lines, contexts, init, ns);
         let events = grid_events(traces);
         let k = choose|k: int|
-            0 <= k < events.len() && #[trigger] events[k].is_write && events[k].addr == f32_address(
+            0 <= k < events.len() && #[trigger] events[k].is_write && cells::event_at(
+                s,
+                inp,
                 contexts[0],
+                events[k],
                 b,
                 pos,
             );
@@ -804,11 +823,11 @@ pub proof fn lemma_u32_store_readback(mem: Map<int, int>, addr: int, word: int)
     assert(0 <= word / 16777216 < 256);
 }
 
-/// Specialize the vector realization to one input and one output word. The particular
+/// Specialize the vector realization to one input and one output cell. The particular
 /// addresses are used only for existence; execution still ranges over every binding.
-pub proof fn lemma_f32_singleton_binding(s: &OpSpec, l: &CoreLaunch, inp: &InputState)
+pub proof fn lemma_singleton_binding(s: &OpSpec, l: &CoreLaunch, inp: &InputState)
     requires
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         input_valid(s, inp),
         s.domain.buffers@.len() == 2,
         access_at(s, 0) == Some(Access::In),
@@ -826,15 +845,15 @@ pub proof fn lemma_f32_singleton_binding(s: &OpSpec, l: &CoreLaunch, inp: &Input
     ) == seq![1int] by {
         assert(i == 0 || i == 1);
     }
-    binding::lemma_f32_buffers_binding(s, l, inp);
+    binding::lemma_buffers_binding(s, l, inp);
 }
 
 /// For two singleton buffers, the physical existence clause follows from the domain and
 /// launch alone. Use `lemma_kernel_execution_intro` separately for every legal binding.
-pub proof fn lemma_f32_singleton_kernel_intro(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
+pub proof fn lemma_singleton_kernel_intro(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
     requires
         spec_valid(s),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         kernel_program_valid(p, l),
         s.domain.buffers@.len() == 2,
         access_at(s, 0) == Some(Access::In),
@@ -857,7 +876,7 @@ pub proof fn lemma_f32_singleton_kernel_intro(s: &OpSpec, p: &KernelProgram, l: 
         mem: Map<int, int>,
     |
         kernel_binding(s, l, &inp, ctx, mem) by {
-        lemma_f32_singleton_binding(s, l, &inp);
+        lemma_singleton_binding(s, l, &inp);
     }
     grid::lemma_unit_satisfaction(s, p, l);
 }
@@ -1084,6 +1103,7 @@ proof fn lemma_identity_test_budget(word: int, result: int)
 
 spec fn identity_test_spec(s: &OpSpec, inp: &InputState, word: int) -> bool {
     &&& s.domain.buffers@.len() == 2
+    &&& cells::words::all(s)
     &&& access_at(s, 0) == Some(Access::In)
     &&& access_at(s, 1) == Some(Access::Out)
     &&& buffer_shape(s, inp, 0) == seq![1int]
@@ -1170,10 +1190,10 @@ proof fn lemma_constant_store_unit(
         base.params_u64[1] % 4 == 0,
         spec_bytes_initialized(mem, base.params_u64[0] as int, 4),
     ensures
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
 {
-    hide(f32_binding);
-    hide(f32_abi_valid);
+    hide(cells::binding);
+    hide(unshared_abi_valid);
     hide(spec_valid);
     hide(kernel_lines);
     hide(identity_test_lines);
@@ -1182,8 +1202,8 @@ proof fn lemma_constant_store_unit(
     hide(spec_trace_events);
     hide(spec_collect_trace_events);
     hide(spec_trace_state_after);
-    hide(f32_store_coverage);
-    hide(f32_accesses_allowed);
+    hide(cells::store_coverage);
+    hide(cells::accesses_allowed);
     hide(run_obligations);
     lemma_grid_threads(l);
     if grid_threads(l) > 1 {
@@ -1264,6 +1284,7 @@ proof fn lemma_identity_transport_binding(
     hide(spec_load_u32_le);
     let pos = seq![0int];
     assert(f32_cell(s, inp, 0, pos) && f32_cell(s, inp, 1, pos));
+    cells::lemma_f32_binding(s, inp, l.params@, ctx, mem);
     lemma_f32_cell_bounds(s, inp, l.params@, ctx, mem, 0, pos);
     lemma_f32_cell_bounds(s, inp, l.params@, ctx, mem, 1, pos);
     assert(l.params@[0].param_id == 0 && l.params@[1].param_id == 1);
@@ -1438,6 +1459,7 @@ proof fn lemma_identity_transport_control(
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
     let events = spec_collect_trace_events(lines, ctx, init, 4);
+    cells::lemma_f32_binding(s, inp, l.params@, ctx, mem);
     lemma_identity_transport_binding(s, l, inp, ctx, mem, word);
     lemma_identity_test_trace(p, ctx, mem, copy);
     lemma_identity_transport_accesses(s, inp, ctx, events, copy, word);
@@ -1453,6 +1475,10 @@ proof fn lemma_identity_transport_control(
         0
     };
     lemma_identity_transport_image(s, inp, ctx, mem, events, word, result);
+    lemma_singleton_completion(s, inp, lines, ctx, init, 4, Storage::F32);
+    let traces = isolated_traces(lines, seq![ctx], init, seq![4nat]);
+    let after = spec_trace_state_after(lines, ctx, init, 4).mem;
+    cells::words::lemma_observation(s, inp, ctx, after, traces, Storage::F32);
     if copy || word != 0x3f800000 {
         lemma_kernel_execution_intro(s, p, l, inp, ctx, mem, 4, events);
     } else if kernel_satisfies_spec(s, p, l) {

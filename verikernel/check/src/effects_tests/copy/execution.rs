@@ -246,7 +246,7 @@ pub(super) proof fn lemma_copy_program_valid(
 )
     requires
         copy_program(p) || indexed_copy_program(p, index),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         s.domain.buffers@.len() == 2,
         l.maxnreg is None,
     ensures
@@ -564,7 +564,7 @@ pub(super) proof fn lemma_copy_trace(
 )
     requires
         copy_program(p) || indexed_copy_program(p, 0),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         kernel_binding(s, l, inp, ctx, mem),
         s.domain.buffers@.len() == 2,
         access_at(s, 0) == Some(Access::In),

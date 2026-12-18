@@ -41,14 +41,14 @@ proof fn lemma_fma_static(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, tight: 
         fma_program(p, addend),
         fma_launch(l),
     ensures
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         kernel_program_valid(p, l),
 {
     assert(kernel_symbol(l.entry_name@));
     assert(kernel_symbol(l.params@[0].name@));
     assert(kernel_symbol(l.params@[1].name@));
     assert(l.params@[0].name@[0] != l.params@[1].name@[0]);
-    assert(f32_launch_valid(s, l));
+    assert(unit_launch_valid(s, l));
     lemma_fma_program_valid(s, p, l, addend);
 }
 
@@ -137,7 +137,7 @@ proof fn lemma_fma_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
     hide(kernel_binding);
     hide(kernel_execution);
     hide(spec_valid);
-    hide(f32_launch_valid);
+    hide(unit_launch_valid);
     hide(kernel_program_valid);
     hide(input_valid);
     hide(ideal_outputs_match);
@@ -157,7 +157,7 @@ proof fn lemma_fma_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
         );
         lemma_kernel_execution_intro(s, p, l, &inp, ctx, mem, 7, events);
     }
-    lemma_f32_singleton_kernel_intro(s, p, l);
+    lemma_singleton_kernel_intro(s, p, l);
 }
 
 /// Change only the addend or only the absolute budget. Both kernels are legal,
@@ -176,14 +176,14 @@ proof fn lemma_fma_counterexample(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch,
         fma_launch(l),
     ensures
         spec_valid(s),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         kernel_program_valid(p, l),
         !kernel_satisfies_spec(s, p, l),
 {
     hide(kernel_satisfies_spec);
     hide(spec_valid);
     hide(input_valid);
-    hide(f32_launch_valid);
+    hide(unit_launch_valid);
     hide(kernel_program_valid);
     hide(ideal_outputs_match);
     hide(outputs_numeric_satisfied);
@@ -200,7 +200,7 @@ proof fn lemma_fma_counterexample(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch,
     lemma_fma_constants();
     lemma_fma_input(s, tight, 0x3f800000);
     let inp = fma_input(0x3f800000);
-    lemma_f32_singleton_binding(s, l, &inp);
+    lemma_singleton_binding(s, l, &inp);
     let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
         kernel_binding(s, l, &inp, ctx, mem);
     lemma_fma_observation(s, p, l, &inp, ctx, mem, tight, addend);

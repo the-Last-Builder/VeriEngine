@@ -22,33 +22,27 @@ proof fn lemma_observation_params(
     requires
         ctx.params_u64 == other.params_u64,
     ensures
-        f32_store_coverage(s, inp, ctx, grid_events(traces)) == f32_store_coverage(
+        cells::store_coverage(s, inp, ctx, grid_events(traces)) == cells::store_coverage(
             s,
             inp,
             other,
             grid_events(traces),
         ),
-        grid_f32_observation(s, inp, ctx, after, traces, Storage::F32) == grid_f32_observation(
-            s,
-            inp,
-            other,
-            after,
-            traces,
-            Storage::F32,
-        ),
+        cells::image::observation(s, inp, ctx, after, traces, Storage::F32)
+            == cells::image::observation(s, inp, other, after, traces, Storage::F32),
 {
     hide(f32_cell);
     hide(protected_location);
     hide(spec_load_u32_le);
     hide(grid_events);
     let events = grid_events(traces);
-    let left = grid_f32_observation(s, inp, ctx, after, traces, Storage::F32);
-    let right = grid_f32_observation(s, inp, other, after, traces, Storage::F32);
+    let left = cells::image::observation(s, inp, ctx, after, traces, Storage::F32);
+    let right = cells::image::observation(s, inp, other, after, traces, Storage::F32);
     assert(left.bits =~= right.bits);
     assert forall|b: u32, p: Shape| #[trigger] (left.writes)(b, p) == (right.writes)(b, p) by {
-        lemma_f32_write_index(s, inp, ctx, events, b, p);
-        lemma_f32_write_index(s, inp, other, events, b, p);
-        assert(f32_write_indices(s, inp, ctx, events, b, p) =~= f32_write_indices(
+        cells::lemma_write_index(s, inp, ctx, events, b, p);
+        cells::lemma_write_index(s, inp, other, events, b, p);
+        assert(cells::write_indices(s, inp, ctx, events, b, p) =~= cells::write_indices(
             s,
             inp,
             other,
@@ -74,14 +68,14 @@ pub open spec fn requested_result(
     let init = spec_initial_state_for_program(p, mem);
     let actual = requested_traces(lines, contexts, schedule, requests);
     &&& grid_completion(mem, reference_after, actual)
-    &&& f32_store_coverage(s, inp, contexts[0], grid_events(actual))
+    &&& cells::store_coverage(s, inp, contexts[0], grid_events(actual))
     &&& forall|after: Map<int, int>| #[trigger]
         grid_completion(mem, after, actual) ==> {
             &&& after == reference_after
             &&& run_obligations(
                 s,
                 inp,
-                &grid_f32_observation(s, inp, contexts[0], after, actual, Storage::F32),
+                &cells::image::observation(s, inp, contexts[0], after, actual, Storage::F32),
             )
             &&& exists|words: Map<int, real>|
                 requested_ideal_completion(lines, contexts, init, schedule, requests, after, words)
@@ -133,8 +127,8 @@ pub proof fn lemma_requested_observation(
         requested_result(s, p, inp, contexts, mem, schedule, requests, reference_after),
 {
     hide(grid_completion);
-    hide(f32_store_coverage);
-    hide(grid_f32_observation);
+    hide(cells::store_coverage);
+    hide(cells::image::observation);
     hide(run_obligations);
     hide(grid_ideal_outputs_match);
     hide(projected_ideal_completion);

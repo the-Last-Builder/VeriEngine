@@ -143,7 +143,7 @@ fn counterexample(k: &Prepared, r: &replay::Run, miss: outputs::Miss) -> (w: Opt
         indexed(&k.contract, k.outputs@),
         static_f32(&k.contract),
         numerics_well_formed(&k.contract),
-        f32_launch_valid(&k.contract, &k.launch),
+        unit_launch_valid(&k.contract, &k.launch),
         kernel_program_valid(&k.program, &k.launch),
         r.returned(&k.contract, &k.program, &k.launch, single_thread_coords()),
         coverage::covered(&k.contract, r.writes@),
@@ -214,7 +214,7 @@ proof fn lemma_zero_binding(s: &OpSpec, l: &CoreLaunch)
     requires
         spec_valid(s),
         static_f32(s),
-        f32_abi_valid(s, l),
+        unshared_abi_valid(s, l),
     ensures
         exists|base: ThreadContext, mem: Map<int, int>|
             f32_binding(s, &vector_zero_input(s), l.params@, base, mem),
@@ -232,7 +232,7 @@ proof fn lemma_collision(k: &Prepared, cell: Cell, thread: nat)
     requires
         spec_valid(&k.contract),
         static_f32(&k.contract),
-        f32_abi_valid(&k.contract, &k.launch),
+        unshared_abi_valid(&k.contract, &k.launch),
         grid_geometry(&k.launch),
         kernel_program_valid(&k.program, &k.launch),
         !has_joint_site(kernel_lines(&k.program)),
@@ -260,7 +260,7 @@ proof fn lemma_missing(k: &Prepared, data: &ledger::Ledger, cell: Cell)
     requires
         spec_valid(&k.contract),
         static_f32(&k.contract),
-        f32_abi_valid(&k.contract, &k.launch),
+        unshared_abi_valid(&k.contract, &k.launch),
         grid_geometry(&k.launch),
         kernel_program_valid(&k.program, &k.launch),
         !has_joint_site(kernel_lines(&k.program)),

@@ -831,7 +831,12 @@ pub(crate) proof fn lemma_f32_image_effects(
     assert(effects_satisfied(s, inp, &ex));
 }
 
-proof fn lemma_return_state(lines: Seq<FlatPtxLine>, ctx: ThreadContext, state: ThreadState, n: nat)
+pub(crate) proof fn lemma_return_state(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    state: ThreadState,
+    n: nat,
+)
     requires
         spec_state_well_formed(state),
         spec_trace_ends(lines, ctx, state, n, spec_trace_outcome(lines, ctx, state, n)),

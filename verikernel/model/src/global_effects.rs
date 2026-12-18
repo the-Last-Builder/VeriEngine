@@ -1,10 +1,12 @@
 //! Completed global memory for conflict-free local traces from a common image.
 //! This is a relation on bytes, not a schedule. Thread order is used only to count events.
+use crate::effects::element::ownership as cells;
 use crate::effects::*;
 use crate::interference::*;
 use crate::ir::*;
 use crate::launch::CoreParamDecl;
 use crate::operational::*;
+use verimath_model::opspec::expr::buffer_dtype_at;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::{OpSpec, Storage};
@@ -514,7 +516,7 @@ pub proof fn lemma_isolated_byte(
 
 /// Permissions refer to the real events and context of each thread. Coverage is
 /// global, on the very same occurrences. No supplied trace or final image is needed.
-pub proof fn lemma_isolated_f32_effects(
+pub proof fn lemma_isolated_effects(
     s: &OpSpec,
     inp: &InputState,
     params: Seq<CoreParamDecl>,
@@ -527,17 +529,17 @@ pub proof fn lemma_isolated_f32_effects(
     requires
         contexts.len() > 0,
         spec_state_well_formed(state),
-        f32_binding(s, inp, params, contexts[0], state.mem),
+        cells::binding(s, inp, params, contexts[0], state.mem),
         isolated_returns(lines, contexts, state, ns),
         conflict_free(isolated_traces(lines, contexts, state, ns)),
         forall|t: int|
-            0 <= t < contexts.len() ==> f32_accesses_allowed(
+            0 <= t < contexts.len() ==> cells::accesses_allowed(
                 s,
                 inp,
                 #[trigger] contexts[t],
                 spec_collect_trace_events(lines, contexts[t], state, ns[t]),
             ),
-        f32_store_coverage(
+        cells::store_coverage(
             s,
             inp,
             contexts[0],
@@ -553,22 +555,22 @@ pub proof fn lemma_isolated_f32_effects(
                     &&& effects_satisfied(
                         s,
                         inp,
-                        &grid_f32_observation(s, inp, contexts[0], after, traces, acc_dtype),
+                        &cells::image::observation(s, inp, contexts[0], after, traces, acc_dtype),
                     )
                     &&& forall|b: u32, p: Shape| #[trigger]
                         f32_cell(s, inp, b, p) ==> spec_bytes_initialized(
                             after,
-                            f32_address(contexts[0], b, p),
-                            4,
+                            element::at(s, contexts[0], b, p),
+                            element::width(buffer_dtype_at(s, b as int)),
                         )
                 }
         }),
 {
     hide(spec_trace_ends);
-    hide(f32_binding);
+    hide(cells::binding);
     let traces = isolated_traces(lines, contexts, state, ns);
     lemma_isolated_completion(lines, contexts, state, ns);
-    assert forall|t: int| 0 <= t < traces.len() implies f32_accesses_allowed(
+    assert forall|t: int| 0 <= t < traces.len() implies cells::accesses_allowed(
         s,
         inp,
         contexts[0],
@@ -576,30 +578,46 @@ pub proof fn lemma_isolated_f32_effects(
     ) by {
         let ctx = contexts[t];
         let local = traces[t];
-        assert(f32_accesses_allowed(s, inp, ctx, local));
+        assert(cells::accesses_allowed(s, inp, ctx, local));
         assert forall|i: int| 0 <= i < local.len() implies exists|b: u32, p: Shape|
-            f32_permitted_at(s, inp, contexts[0], #[trigger] local[i], b, p) by {
-            let (b, p) = choose|b: u32, p: Shape| f32_permitted_at(s, inp, ctx, local[i], b, p);
-            assert(f32_permitted_at(s, inp, contexts[0], local[i], b, p));
+            cells::permitted_at(s, inp, contexts[0], #[trigger] local[i], b, p) by {
+            let (b, p) = choose|b: u32, p: Shape| cells::permitted_at(s, inp, ctx, local[i], b, p);
+            assert(cells::permitted_at(s, inp, contexts[0], local[i], b, p));
         }
     }
-    lemma_grid_accesses_allowed(s, inp, contexts[0], traces);
+    let events = grid_events(traces);
+    assert forall|k: int| 0 <= k < events.len() implies {
+        let (t, i) = grid_origin(traces, k);
+        occurrence(traces, t, i) && traces[t][i] == #[trigger] events[k]
+    } by {
+        lemma_grid_origin(traces, k);
+    }
+    assert(cells::accesses_allowed(s, inp, contexts[0], events));
     assert forall|after: Map<int, int>| #[trigger]
         grid_completion(state.mem, after, traces) implies {
         &&& spec_mem_well_formed(after)
         &&& effects_satisfied(
             s,
             inp,
-            &grid_f32_observation(s, inp, contexts[0], after, traces, acc_dtype),
+            &cells::image::observation(s, inp, contexts[0], after, traces, acc_dtype),
         )
         &&& forall|b: u32, p: Shape| #[trigger]
             f32_cell(s, inp, b, p) ==> spec_bytes_initialized(
                 after,
-                f32_address(contexts[0], b, p),
-                4,
+                element::at(s, contexts[0], b, p),
+                element::width(buffer_dtype_at(s, b as int)),
             )
     } by {
-        lemma_grid_f32_effects(s, inp, params, contexts[0], state.mem, after, traces, acc_dtype);
+        cells::image::lemma_effects(
+            s,
+            inp,
+            params,
+            contexts[0],
+            state.mem,
+            after,
+            traces,
+            acc_dtype,
+        );
     }
 }
 

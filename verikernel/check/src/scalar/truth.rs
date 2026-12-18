@@ -23,7 +23,7 @@ verus! {
 pub(super) proof fn lemma_realization(s: &OpSpec, l: &CoreLaunch, inp: &InputState)
     requires
         static_f32(s),
-        f32_parameters(s, l),
+        vector_parameters(s, l),
         input_valid(s, inp),
     ensures
         exists|ctx: ThreadContext, mem: Map<int, int>| kernel_binding(s, l, inp, ctx, mem),
@@ -37,7 +37,7 @@ pub(super) proof fn lemma_realization(s: &OpSpec, l: &CoreLaunch, inp: &InputSta
     } by {
         lemma_vector_shape(s, inp, i);
     }
-    lemma_f32_buffers_binding(s, l, inp);
+    lemma_buffers_binding(s, l, inp);
 }
 
 proof fn lemma_execution(
@@ -83,7 +83,7 @@ pub proof fn lemma_satisfied(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, r: &
     requires
         spec_valid(s),
         static_f32(s),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         kernel_program_valid(p, l),
         r.returned(s, p, l, single_thread_coords()),
         coverage::covered(s, r.writes@),
@@ -185,7 +185,7 @@ pub proof fn lemma_missing_store(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, 
     requires
         spec_valid(s),
         static_f32(s),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         r.returned(s, p, l, single_thread_coords()),
         coverage::required(s, c),
         !r.writes@.contains(c),
@@ -222,7 +222,7 @@ pub proof fn lemma_missing_store(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, 
 impl Violation {
     pub open spec fn refutes(self, s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
         &&& spec_valid(s)
-        &&& f32_abi_valid(s, l)
+        &&& unshared_abi_valid(s, l)
         &&& grid_geometry(l)
         &&& grid_register_budget(p, l)
         &&& kernel_program_valid(p, l)
@@ -272,7 +272,7 @@ pub proof fn lemma_disagreement(
     requires
         spec_valid(s),
         static_f32(s),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         r.returned(s, p, l, single_thread_coords()),
         coverage::covered(s, r.writes@),
         disagreement::mismatch(s, oi, c, r.writes@, r.values@),
@@ -309,7 +309,7 @@ pub proof fn lemma_impossible(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, oi:
     requires
         spec_valid(s),
         static_f32(s),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         spacing::impossible(s, oi, c),
     ensures
         !kernel_satisfies_spec(s, p, l),

@@ -18,7 +18,7 @@
 //! Scope limits enforced here: target `sm_90a` or `sm_120a`; positive block and grid exactly
 //! `[1,1,1]`; exactly two F32 buffers with no dimensions or scalars; two distinct parameter names
 //! and distinct bound buffers; fixed zero shared memory, no tensor maps, no `maxnreg`. Unlike
-//! `verikernel_model::satisfaction::f32_launch_valid`, inspection does not require
+//! `verikernel_model::satisfaction::unit_launch_valid`, inspection does not require
 //! rank-one shapes, `buf_id == param_id` declaration order, reserved `L_` symbol rejection or
 //! parameter names distinct from the entry name; rank-two `Matrix` examples inspect successfully.
 //! Those stronger launch/program obligations belong to the satisfaction predicate and PTX
@@ -100,7 +100,7 @@ fn object<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, String> {
 // into the exact PTX header and copied into `CoreLaunch` byte vectors. It accepts only nonempty
 // `[A-Za-z0-9_]` names with no leading digit and rejects the single discard name `_`. It does
 // not implement the stricter symbol/launch rules from the kernel model: `kernel_symbol` also
-// reserves the `L_` label prefix, and `f32_launch_valid` requires parameter names to differ from
+// reserves the `L_` label prefix, and `unit_launch_valid` requires parameter names to differ from
 // the entry name. Inspection is a textual binding check, not the satisfaction predicate.
 fn identifier(name: &str) -> Result<(), String> {
     if name.is_empty()
