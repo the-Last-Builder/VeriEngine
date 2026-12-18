@@ -6,12 +6,12 @@ use super::*;
 use phase::credit::{
     self,
     history::{
-        generation::{reached, Projection},
+        generation::{self, Projection},
         Step,
     },
     Ledger, Ticket,
 };
-use vstd::set_lib::set_int_range;
+use vstd::set_lib::*;
 
 verus! {
 
@@ -194,7 +194,7 @@ pub open spec fn produce(d: Projection, b: Cta, z: Live, g: int, lane: int, h: S
     let p = d.placement;
     if b.lines != d.lines {
         None
-    } else if let (Some(live), Some(x)) = (lift(l, b, z, g, lane), reached(d, h)) {
+    } else if let (Some(live), Some(x)) = (lift(l, b, z, g, lane), generation::reached(d, h)) {
         let c = b.contexts[32 * g + lane];
         let s = z.xs[g].group.warp.threads[lane];
         if let Some((ledger, t)) = credit::issue_load(
@@ -242,7 +242,9 @@ pub proof fn lemma_produce(
         eligible(b, z.xs, g) && 0 <= lane < 32 && dispatch::coherent(z),
         eligible(b, r.live.xs, g) && dispatch::coherent(r.live),
         r.live.xs[g].group.round == z.xs[g].group.round + 1,
-        reached(d, h) == Some(x) && reached(d, h.push(r.step)) == Some(r.ledger),
+        generation::reached(d, h) == Some(x) && generation::reached(d, h.push(r.step)) == Some(
+            r.ledger,
+        ),
         phase::valid(x.phase) && phase::valid(r.ledger.phase),
         ({
             let l = &d.launch;
@@ -319,7 +321,7 @@ pub proof fn lemma_produce(
     let p = d.placement;
     let c = b.contexts[32 * g + lane];
     let s = z.xs[g].group.warp.threads[lane];
-    let x = reached(d, h)->Some_0;
+    let x = generation::reached(d, h)->Some_0;
     lemma_frame(l, b, z, g, lane, r.live, lane);
     assert(h.push(r.step).drop_last() =~= h);
     if let Some((y, t)) = credit::issue_load(&d.op, &d.inp, l, d.binding, p, b.lines, c, s, x) {
@@ -349,7 +351,7 @@ pub proof fn lemma_first(
         peers(w.cta, z, g, lane),
     ensures
         produce(d, w.cta, z, g, lane, Seq::empty()) == Some(r),
-        reached(d, seq![r.step]) == Some(r.ledger),
+        generation::reached(d, seq![r.step]) == Some(r.ledger),
         r.ledger.loads.len() == 1 && r.ledger.loads[0].request == q,
         r.step == Step::Load(
             w.cta.contexts[32 * g + lane],
@@ -374,7 +376,7 @@ pub proof fn lemma_first(
     frame::lemma_prefix(l, p, w, w.after, prefix, z, 0, g);
     let h = Seq::<Step>::empty();
     assert(lift(l, b, z, g, lane) is Some);
-    assert(reached(d, h) == Some(Ledger { phase: d.initial, loads: Seq::empty() }));
+    assert(generation::reached(d, h) == Some(Ledger { phase: d.initial, loads: Seq::empty() }));
     let result = produce(d, b, z, g, lane, h);
     assert(result is Some);
     let r = result->Some_0;

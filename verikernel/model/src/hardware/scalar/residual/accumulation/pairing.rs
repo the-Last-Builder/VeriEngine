@@ -1,7 +1,7 @@
 //! Conditional numerical pairing, not a proof of which keys were loaded or
 //! executed. Equal decoded values cannot distinguish different source keys.
 use super::*;
-use verimath_model::analysis::exponential::weighted::{lemma_fold, lemma_normalized, lemma_term};
+use verimath_model::analysis::exponential::weighted as sums;
 
 mod controls;
 pub mod operand;
@@ -260,8 +260,8 @@ proof fn prefix(
         assert(v == Cut::point(Storage::F32.decode(s.value)));
         lemma_point(Storage::F32.decode(s.value));
         lemma_point(Storage::F32.decode(s.weight));
-        lemma_fold(xs, lo, k, shift);
-        lemma_term(xs, k, shift);
+        sums::lemma_fold(xs, lo, k, shift);
+        sums::lemma_term(xs, k, shift);
         if !xs.active[k] {
             lemma_mul_zero(v);
         }
@@ -313,7 +313,7 @@ pub proof fn lemma_signed(
     let exact = xs.fold(lo, hi, z);
     let y = exact.numerator.div(exact.mass);
     lemma_point(0real);
-    lemma_normalized(xs, lo, hi, shift);
+    sums::lemma_normalized(xs, lo, hi, shift);
     lemma_split_residual(xs, lo, lo, hi, shift, shift, shift);
     prefix(arch, steps, xs, lo, hi, steps.len() as int, shift, y);
     let d = deviation(steps, xs, lo, steps.len() as int, shift, y);
