@@ -24,6 +24,7 @@ pub mod group;
 pub mod epochs;
 pub(super) mod service;
 pub(super) mod matrix;
+pub(super) mod issue_memory;
 mod shuffle;
 pub(super) mod numerical;
 
