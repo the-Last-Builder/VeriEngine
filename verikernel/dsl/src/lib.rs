@@ -69,8 +69,8 @@ mod instructions;
 pub use instructions::{Def, Hint, Kernel, Reg, Source};
 pub use verikernel_format::hint::{Hints, Represents};
 use verikernel_format::{WireError, freeze_launch, freeze_program, freeze_spec};
-pub use verikernel_model::ir::{Reg32, Reg64, RegF32, SpecialReg};
-pub use verikernel_model::launch::TargetArch;
+pub use verikernel_model::ir::{Pred, Reg32, Reg64, RegF32, SpecialReg};
+pub use verikernel_model::launch::{CmpOp, TargetArch};
 use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr};
 use verimath::{Frozen, OpSpec, Storage, definition::Function};
 
@@ -78,6 +78,8 @@ use verimath::{Frozen, OpSpec, Storage, definition::Function};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Capacity,
+    OutOfScope,
+    NestedObservation,
     ScalarParameters,
     NotF32(Storage),
     Projection(verimath::Error),
@@ -177,7 +179,7 @@ pub fn build<F: Function>(
         .with(|ports| {
             let mut k = Kernel::new();
             author(&mut k, ports)?;
-            Ok(k.finish())
+            k.finish()
         })
         .map_err(Error::Projection)??;
     Ok(Submission {

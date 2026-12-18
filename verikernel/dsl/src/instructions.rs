@@ -1,5 +1,10 @@
-use super::{Error, Reg32, Reg64, RegF32, Represents, Result, SpecialReg, Storage};
+use super::{CmpOp, Error, Pred, Reg32, Reg64, RegF32, Represents, Result, SpecialReg, Storage};
 use std::marker::PhantomData;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+use verikernel_format::emit::MAX_STMT_DEPTH;
 use verikernel_model::ir::{F32Operand, KernelInst, KernelProgram, KernelStmt, U32Operand};
 use verimath::{Location, Port, Real, Reference};
 
@@ -9,6 +14,7 @@ type Owner<'k> = PhantomData<fn(&'k ()) -> &'k ()>;
 #[derive(Clone, Copy, Debug)]
 pub struct Reg<'k, T> {
     id: u32,
+    scope: u32,
     owner: Owner<'k>,
     kind: PhantomData<T>,
 }
@@ -18,7 +24,8 @@ pub struct Reg<'k, T> {
 #[derive(Clone, Copy, Debug)]
 pub struct Def<'k, T> {
     reg: Reg<'k, T>,
-    statement: u32,
+    write: Write,
+    statement: Option<u32>,
 }
 
 impl<'k, T> Def<'k, T> {
@@ -46,62 +53,133 @@ impl<T> From<u32> for Source<'_, T> {
     }
 }
 
+// Site numbers and physical registers can be reused after an aborted arm.
+// Scope numbers are private to the builder and never rolled back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Write {
+    scope: u32,
+    site: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    scope: u32,
+    latest: Option<Write>,
+}
+
 struct Bank<T> {
-    latest: Vec<Option<u32>>,
+    count: u32,
+    scope: u32,
+    slots: Vec<Option<Slot>>,
     kind: PhantomData<T>,
 }
 
 impl<T: Copy> Bank<T> {
     fn new() -> Self {
         Self {
-            latest: Vec::new(),
+            count: 0,
+            scope: 0,
+            slots: Vec::new(),
             kind: PhantomData,
         }
     }
 
+    fn arm(&self, scope: u32, previous: &Self) -> Self {
+        Self {
+            count: previous.count,
+            scope,
+            slots: self.slots.clone(),
+            kind: PhantomData,
+        }
+    }
+
+    fn join(&mut self, left: Self, right: Self) {
+        self.count = right.count;
+        for ((slot, a), b) in self.slots.iter_mut().zip(left.slots).zip(right.slots) {
+            if let (Some(slot), Some(a), Some(b)) = (slot, a, b)
+                && (slot.latest != a.latest || slot.latest != b.latest)
+            {
+                slot.latest = None;
+            }
+        }
+    }
+
     fn allocate<'k>(&mut self) -> Result<Reg<'k, T>> {
-        let id = u32::try_from(self.latest.len()).map_err(|_| Error::Capacity)?;
+        let id = self.count;
         if id >= 4096 {
             return Err(Error::Capacity);
         }
-        self.latest.push(None);
+        self.count += 1;
+        // Physical ids occupied by completed arms aren't visible declarations.
+        self.slots.resize(id as usize, None);
+        self.slots.push(Some(Slot {
+            scope: self.scope,
+            latest: None,
+        }));
         Ok(Reg {
             id,
+            scope: self.scope,
             owner: PhantomData,
             kind: PhantomData,
         })
     }
 
+    fn slot(&self, reg: Reg<'_, T>) -> Result<Slot> {
+        self.slots
+            .get(reg.id as usize)
+            .copied()
+            .flatten()
+            .filter(|slot| slot.scope == reg.scope)
+            .ok_or(Error::OutOfScope)
+    }
+
     fn current(&self, source: Def<'_, T>) -> Result<u32> {
-        // Def is constructed only after writing this very slot. Registers are
-        // never deallocated, and the invariant owner lifetime prevents mixing.
-        let id = source.reg.id;
-        if let Some(replacement) = self.latest[id as usize]
-            && replacement != source.statement
-        {
+        let latest = self.slot(source.reg)?.latest.ok_or(Error::OutOfScope)?;
+        if latest.scope != source.write.scope {
+            return Err(Error::OutOfScope);
+        }
+        if latest.site != source.write.site {
             return Err(Error::Superseded {
-                definition: source.statement,
-                replacement,
+                definition: source.write.site,
+                replacement: latest.site,
             });
         }
-        Ok(id)
+        Ok(source.reg.id)
     }
 
     fn define<'k>(
         &mut self,
-        body: &mut Vec<KernelStmt>,
+        body: &mut Body,
         reg: Reg<'k, T>,
         inst: KernelInst,
     ) -> Result<Def<'k, T>> {
-        let statement = append(body, inst)?;
-        self.latest[reg.id as usize] = Some(statement);
-        Ok(Def { reg, statement })
+        let mut slot = self.slot(reg)?;
+        let statement = (self.scope == 0).then_some(body.stmts.len() as u32);
+        let write = Write {
+            scope: self.scope,
+            site: append(body, inst)?,
+        };
+        slot.latest = Some(write);
+        self.slots[reg.id as usize] = Some(slot);
+        Ok(Def {
+            reg,
+            write,
+            statement,
+        })
     }
 }
 
-fn append(body: &mut Vec<KernelStmt>, inst: KernelInst) -> Result<u32> {
-    let site_id = u32::try_from(body.len()).map_err(|_| Error::Capacity)?;
-    body.push(KernelStmt::Inst { site_id, inst });
+#[derive(Default)]
+struct Body {
+    stmts: Vec<KernelStmt>,
+    next: u32,
+    depth: u32,
+}
+
+fn append(body: &mut Body, inst: KernelInst) -> Result<u32> {
+    let site_id = body.next;
+    body.next = site_id.checked_add(1).ok_or(Error::Capacity)?;
+    body.stmts.push(KernelStmt::Inst { site_id, inst });
     Ok(site_id)
 }
 
@@ -109,13 +187,18 @@ fn append(body: &mut Vec<KernelStmt>, inst: KernelInst) -> Result<u32> {
 pub struct Hint<'a, 'k> {
     result: Def<'k, RegF32>,
     observations: &'a mut Vec<Represents>,
+    nested: &'a mut bool,
 }
 
 impl<'k> Hint<'_, 'k> {
     /// Suggest equality of the ideal result and one frozen math element.
     pub fn represents(self, value: Reference<'k, Real, 1>, [index]: [u32; 1]) {
+        let Some(statement) = self.result.statement else {
+            *self.nested = true;
+            return;
+        };
         self.observations.push(Represents {
-            statement: self.result.statement,
+            statement,
             result: RegF32 {
                 id: self.result.reg.id,
             },
@@ -125,10 +208,13 @@ impl<'k> Hint<'_, 'k> {
     }
 }
 
-/// Straight-line typed PTX. Only instructions mutate the physical body.
+/// Typed PTX with structured guards. Hints never mutate the physical body.
 pub struct Kernel<'k> {
     owner: Owner<'k>,
-    body: Vec<KernelStmt>,
+    body: Body,
+    scopes: Arc<AtomicU32>,
+    nested_observation: bool,
+    p: Bank<Pred>,
     f: Bank<RegF32>,
     r: Bank<Reg32>,
     rd: Bank<Reg64>,
@@ -139,7 +225,10 @@ impl<'k> Kernel<'k> {
     pub(super) fn new() -> Self {
         Self {
             owner: PhantomData,
-            body: vec![],
+            body: Body::default(),
+            scopes: Arc::new(AtomicU32::new(1)),
+            nested_observation: false,
+            p: Bank::new(),
             f: Bank::new(),
             r: Bank::new(),
             rd: Bank::new(),
@@ -147,25 +236,125 @@ impl<'k> Kernel<'k> {
         }
     }
 
-    pub(super) fn finish(self) -> (KernelProgram, Vec<Represents>) {
+    pub(super) fn finish(self) -> Result<(KernelProgram, Vec<Represents>)> {
+        if self.nested_observation {
+            return Err(Error::NestedObservation);
+        }
         let program = KernelProgram {
-            reg_p_count: 0,
+            reg_p_count: self.p.count,
             reg_h_count: 0,
-            reg_r_count: self.r.latest.len() as u32,
-            reg_rd_count: self.rd.latest.len() as u32,
-            reg_f_count: self.f.latest.len() as u32,
-            body: self.body,
+            reg_r_count: self.r.count,
+            reg_rd_count: self.rd.count,
+            reg_f_count: self.f.count,
+            body: self.body.stmts,
         };
-        (program, self.observations)
+        Ok((program, self.observations))
     }
 
+    /// Only top-level results have observation ordinals. Suggesting a
+    /// relation for a nested result makes construction fail with `NestedObservation`.
     pub fn hint(&mut self, result: Def<'k, RegF32>) -> Hint<'_, 'k> {
         Hint {
             result,
             observations: &mut self.observations,
+            nested: &mut self.nested_observation,
         }
     }
 
+    pub fn pred(&mut self) -> Result<Reg<'k, Pred>> {
+        self.p.allocate()
+    }
+
+    pub fn setp_u32(
+        &mut self,
+        dst: Reg<'k, Pred>,
+        op: CmpOp,
+        lhs: Def<'k, Reg32>,
+        rhs: impl Into<Source<'k, Reg32>>,
+    ) -> Result<Def<'k, Pred>> {
+        let lhs_r = self.word_reg(lhs)?;
+        let rhs_u32 = self.word(rhs.into())?;
+        self.p.define(
+            &mut self.body,
+            dst,
+            KernelInst::SetpU32 {
+                dst_p: Pred { id: dst.id },
+                op,
+                lhs_r,
+                rhs_u32,
+            },
+        )
+    }
+
+    fn arm(
+        &self,
+        previous: &Self,
+        next: u32,
+        author: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Self> {
+        let scope = self
+            .scopes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Capacity)?;
+        let mut arm = Self {
+            owner: PhantomData,
+            body: Body {
+                stmts: vec![],
+                next,
+                depth: self.body.depth + 1,
+            },
+            scopes: Arc::clone(&self.scopes),
+            nested_observation: false,
+            p: self.p.arm(scope, &previous.p),
+            r: self.r.arm(scope, &previous.r),
+            rd: self.rd.arm(scope, &previous.rd),
+            f: self.f.arm(scope, &previous.f),
+            observations: vec![],
+        };
+        author(&mut arm)?;
+        if arm.nested_observation {
+            return Err(Error::NestedObservation);
+        }
+        Ok(arm)
+    }
+
+    /// Author both arms from the same incoming definitions. Local declarations
+    /// stay local; write an incoming register again after the join if either
+    /// arm changed it. A failed arm commits neither branch nor its hints.
+    pub fn if_else(
+        &mut self,
+        cond: Def<'k, Pred>,
+        then_arm: impl FnOnce(&mut Self) -> Result<()>,
+        else_arm: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let cond = Pred {
+            id: self.p.current(cond)?,
+        };
+        if self.body.depth >= MAX_STMT_DEPTH {
+            return Err(Error::Capacity);
+        }
+        let site_id = self.body.next;
+        let left = self.arm(
+            self,
+            site_id.checked_add(1).ok_or(Error::Capacity)?,
+            then_arm,
+        )?;
+        let right = self.arm(&left, left.body.next, else_arm)?;
+        self.p.join(left.p, right.p);
+        self.r.join(left.r, right.r);
+        self.rd.join(left.rd, right.rd);
+        self.f.join(left.f, right.f);
+        self.observations.extend(left.observations);
+        self.observations.extend(right.observations);
+        self.body.next = right.body.next;
+        self.body.stmts.push(KernelStmt::If {
+            site_id,
+            cond,
+            then_body: left.body.stmts,
+            else_body: right.body.stmts,
+        });
+        Ok(())
+    }
     pub fn r(&mut self) -> Result<Reg<'k, Reg32>> {
         self.r.allocate()
     }
