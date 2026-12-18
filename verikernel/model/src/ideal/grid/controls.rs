@@ -233,6 +233,16 @@ proof fn example_equal_bits(ctx: ThreadContext, clear: bool) {
         assert(i == 0 || i == 1);
         assert(j == 0 || j == 1);
     }
+    assert forall|a: int| a % 4 == 0 implies #[trigger] cell::whole(traces, a, 4) by {
+        assert forall|t: int, i: int| occurrence(traces, t, i) implies {
+            let e = #[trigger] traces[t][i];
+            e.width == 4 && (e.addr == a || e.addr + 4 <= a || a + 4 <= e.addr)
+        } by {
+            assert(t == 0 || t == 1);
+            assert(i == 0 || i == 1);
+            assert(traces[t][i].addr == 4 * t);
+        }
+    }
     lemma_grid_ideal_exists(lines, contexts, init, ns);
     let (after, words) = choose|after: Map<int, int>, words: Map<int, real>|
         grid_ideal_completion(lines, contexts, init, ns, after, words);
@@ -251,7 +261,7 @@ proof fn example_equal_bits(ctx: ThreadContext, clear: bool) {
         let t = a / 4;
         assert(t == 0 || t == 1);
         assert(writes_byte(traces[t][1], a));
-        let i = lemma_grid_ideal_writer(lines, contexts, init, ns, after, words, t, a);
+        let i = lemma_grid_ideal_writer(lines, contexts, init, ns, after, words, t, a, 4);
         assert(i == 1);
         assert(after[a] == 0 && after[a + 1] == 0 && after[a + 2] == 0 && after[a + 3] == 0);
     }

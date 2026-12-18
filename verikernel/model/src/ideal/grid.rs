@@ -1,4 +1,4 @@
-//! Sparse ideal word overrides for conflict-free isolated returns. The physical
+//! Sparse ideal cell overrides for conflict-free isolated returns. The physical
 //! image, not any thread's last view, supplies the bytes for decoding.
 use super::views::*;
 use super::*;
@@ -77,53 +77,6 @@ pub open spec fn grid_ideal_outputs_match(
         }
 }
 
-/// An aligned byte covered by a committed access is its first byte. Derive
-/// alignment and width from the actual trace, not from a proposed footprint.
-proof fn lemma_word_accesses(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    n: nat,
-    a: int,
-)
-    requires
-        spec_trace_ends(
-            lines,
-            ctx,
-            init,
-            n,
-            StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n)),
-        ),
-        a % 4 == 0,
-    ensures
-        ({
-            let events = spec_collect_trace_events(lines, ctx, init, n);
-            forall|j: int|
-                0 <= j < events.len() ==> {
-                    let e = #[trigger] events[j];
-                    e.width == 4 && (e.addr == a || e.addr + 4 <= a || a + 4 <= e.addr)
-                }
-        }),
-{
-    hide(spec_step);
-    hide(spec_trace_ends);
-    let events = spec_collect_trace_events(lines, ctx, init, n);
-    lemma_trace_ends_events_adequate_unique(
-        lines,
-        ctx,
-        init,
-        n,
-        StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n)),
-    );
-    lemma_trace_events_provenance(lines, ctx, init, n, events);
-    assert forall|j: int| 0 <= j < events.len() implies {
-        let e = #[trigger] events[j];
-        e.width == 4 && (e.addr == a || e.addr + 4 <= a || a + 4 <= e.addr)
-    } by {
-        assert(events[j].addr % 4 == 0);
-    }
-}
-
 /// Project the last local store into the very same events used for byte
 /// completion. An entry always has a writer, but not conversely.
 proof fn lemma_isolated_override(
@@ -142,16 +95,12 @@ proof fn lemma_isolated_override(
     ensures
         ({
             let traces = isolated_traces(lines, contexts, init, ns);
-            match last {
-                None => !v.words.dom().contains(a) && (a % 4 == 0 ==> !thread_writes_byte(
-                    traces,
-                    t,
-                    a,
-                )),
+            &&& cell::last_start(traces[t], a, last)
+            &&& match last {
+                None => !v.words.dom().contains(a),
                 Some(i) => {
-                    &&& a % 4 == 0
-                    &&& latest_store(traces, t, i, a)
-                    &&& traces[t][i].addr == a
+                    &&& thread_writes_byte(traces, t, a)
+                    &&& traces[t][i].width == 2 || traces[t][i].width == 4
                     &&& traces[t][i].step_index < ns[t]
                     &&& store_override(
                         lines,
@@ -180,8 +129,9 @@ proof fn lemma_isolated_override(
     );
     lemma_visible_ideal_replay(lines, ctx, init, n, states, n);
     let last = lemma_local_word_override(lines, ctx, states, n, a, v);
-    if a % 4 == 0 {
-        lemma_word_accesses(lines, ctx, init, n, a);
+    if let Some(i) = last {
+        let traces = isolated_traces(lines, contexts, init, ns);
+        assert(writes_byte(traces[t][i], a));
     }
     last
 }
@@ -199,7 +149,6 @@ proof fn lemma_supplier(
         supplied_override(lines, contexts, init, ns, a, x),
     ensures
         0 <= t < contexts.len(),
-        a % 4 == 0,
         thread_writes_byte(isolated_traces(lines, contexts, init, ns), t, a),
         match ideal_after(lines, contexts[t], init, ns[t]) {
             Some(v) => v.words.contains_pair(a, x),
@@ -303,7 +252,7 @@ pub proof fn lemma_grid_ideal_unique(
 
 /// Even if the last store clears an override or writes the same bits, its
 /// pre-step source determines the entire optional entry. No other thread can
-/// supply any part of this word.
+/// supply any part of this cell. Whole-cell access is a separate premise.
 pub proof fn lemma_grid_ideal_writer(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
@@ -313,16 +262,19 @@ pub proof fn lemma_grid_ideal_writer(
     words: Map<int, real>,
     t: int,
     a: int,
+    n: nat,
 ) -> (i: int)
     requires
         grid_ideal_completion(lines, contexts, init, ns, after, words),
-        a % 4 == 0,
+        cell::whole(isolated_traces(lines, contexts, init, ns), a, n),
         thread_writes_byte(isolated_traces(lines, contexts, init, ns), t, a),
     ensures
         ({
             let traces = isolated_traces(lines, contexts, init, ns);
             &&& latest_store(traces, t, i, a)
-            &&& traces[t][i].addr == a
+            &&& traces[t][i].addr == a && traces[t][i].width == n
+            &&& n == 2 || n == 4
+            &&& forall|b: int| a <= b < a + n ==> #[trigger] latest_store(traces, t, i, b)
             &&& traces[t][i].step_index < ns[t]
             &&& forall|u: int, j: int| #[trigger] latest_store(traces, u, j, a) ==> u == t && j == i
             &&& store_override(
@@ -336,8 +288,8 @@ pub proof fn lemma_grid_ideal_writer(
                 Some(v) => v.words.get(a) == words.get(a),
                 None => false,
             }
-            &&& spec_bytes_initialized(after, a, 4)
-            &&& forall|b: int| a <= b < a + 4 ==> #[trigger] after[b] == traces[t][i].bytes[b - a]
+            &&& spec_bytes_initialized(after, a, n)
+            &&& forall|b: int| a <= b < a + n ==> #[trigger] after[b] == traces[t][i].bytes[b - a]
         }),
 {
     hide(ideal_after);
@@ -348,8 +300,8 @@ pub proof fn lemma_grid_ideal_writer(
     assert(ideal_after(lines, contexts[t], init, ns[t]) is Some);
     let v = ideal_after(lines, contexts[t], init, ns[t])->Some_0;
     let last = lemma_isolated_override(lines, contexts, init, ns, t, a, v);
-    assert(last is Some);
-    let i = last->Some_0;
+    let i = cell::lemma_written(traces, t, a, n);
+    assert(last == Some(i));
     if words.dom().contains(a) {
         assert(words.contains_pair(a, words[a]));
         let u = lemma_supplier(lines, contexts, init, ns, a, words[a]);
@@ -363,8 +315,7 @@ pub proof fn lemma_grid_ideal_writer(
         == i by {
         lemma_writer_exclusive(traces, t, i, u, j, a);
     }
-    lemma_word_accesses(lines, contexts[t], init, ns[t], a);
-    assert forall|b: int| a <= b < a + 4 implies #[trigger] after.dom().contains(b) && after[b]
+    assert forall|b: int| a <= b < a + n implies #[trigger] after.dom().contains(b) && after[b]
         == traces[t][i].bytes[b - a] by {
         assert(latest_store(traces, t, i, b));
         assert(thread_writes_byte(traces, t, b));
@@ -387,7 +338,7 @@ pub proof fn lemma_grid_ideal_unwritten(
 )
     requires
         grid_ideal_completion(lines, contexts, init, ns, after, words),
-        a % 4 == 0,
+        cell::whole(isolated_traces(lines, contexts, init, ns), a, 4),
         !(exists|t: int| thread_writes_byte(isolated_traces(lines, contexts, init, ns), t, a)),
     ensures
         !words.dom().contains(a),
@@ -402,17 +353,7 @@ pub proof fn lemma_grid_ideal_unwritten(
         let u = lemma_supplier(lines, contexts, init, ns, a, words[a]);
     }
     let traces = isolated_traces(lines, contexts, init, ns);
-    assert forall|b: int| a <= b < a + 4 implies #[trigger] byte_unchanged(init.mem, after, b) by {
-        assert(grid_byte_effect(init.mem, after, traces, b));
-        if exists|t: int| thread_writes_byte(traces, t, b) {
-            let t = choose|t: int| thread_writes_byte(traces, t, b);
-            let j = choose|j: int|
-                occurrence(traces, t, j) && writes_byte(#[trigger] traces[t][j], b);
-            lemma_word_accesses(lines, contexts[t], init, ns[t], a);
-            assert(traces[t][j].addr == a);
-            assert(thread_writes_byte(traces, t, a));
-        }
-    }
+    cell::lemma_unwritten(init.mem, after, traces, a, 4);
     reveal_with_fuel(spec_bytes_initialized, 5);
     assert(byte_unchanged(init.mem, after, a));
     assert(byte_unchanged(init.mem, after, a + 1));

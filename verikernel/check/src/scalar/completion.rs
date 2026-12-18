@@ -71,7 +71,7 @@ proof fn lemma_writer_word(
 )
     requires
         grid_ideal_completion(lines, contexts, init, ns, after, words),
-        a % 4 == 0,
+        cell::whole(isolated_traces(lines, contexts, init, ns), a, 4),
         0 <= t < contexts.len(),
         f32_store_at(isolated_traces(lines, contexts, init, ns)[t], j, a),
         spec_bytes_initialized(spec_trace_state_after(lines, contexts[t], init, ns[t]).mem, a, 4),
@@ -103,7 +103,7 @@ proof fn lemma_writer_word(
     lemma_word_frame(end.mem, after, a);
     // Equality of the optional entries also covers decoding with no override.
     assert(writes_byte(traces[t][j], a));
-    lemma_grid_ideal_writer(lines, contexts, init, ns, after, words, t, a);
+    lemma_grid_ideal_writer(lines, contexts, init, ns, after, words, t, a, 4);
 }
 
 spec fn unwritten(traces: Seq<Seq<MemoryEvent>>, a: int) -> bool {
@@ -188,6 +188,7 @@ pub proof fn lemma_merged_image(
     hide(spec_bytes_initialized);
     let ctx = contexts[0];
     let traces = isolated_traces(lines, contexts, init, ns);
+    cell::lemma_words(s, inp, params, ctx, init.mem, traces);
     assert forall|i: int| 0 <= i < w.len() implies {
         let c = #[trigger] w[i];
         let a = f32_address(ctx, c.buffer, seq![c.index as int]);
