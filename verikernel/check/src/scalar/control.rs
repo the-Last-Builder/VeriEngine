@@ -12,20 +12,24 @@ pub struct Table {
 
 impl Table {
     pub closed spec fn bound(&self, lines: Seq<FlatPtxLine>) -> bool {
-        forall|id: u32| 1 <= id <= self.positions.len() ==>
-            spec_find_label(lines, id) == Some(#[trigger] self.positions@[id - 1] as nat)
+        forall|id: u32|
+            1 <= id <= self.positions.len() ==> spec_find_label(lines, id) == Some(
+                #[trigger] self.positions@[id - 1] as nat,
+            )
     }
 }
 
 /// Count declarations, not the maximum ID. Distinct IDs in 1..=count fill
 /// every slot; a straight-line program needs neither allocation nor a second pass.
 pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
-    ensures out is Some ==> out->Some_0.bound(lines@),
+    ensures
+        out is Some ==> out->Some_0.bound(lines@),
 {
     let mut count = 0usize;
     let mut i = 0usize;
     while i < lines.len()
-        invariant count <= i <= lines.len(),
+        invariant
+            count <= i <= lines.len(),
         decreases lines.len() - i,
     {
         if let FlatPtxLine::Label { .. } = &lines[i] {
@@ -50,8 +54,11 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
         invariant
             i <= lines.len(),
             positions.len() == count,
-            forall|id: u32| 1 <= id <= count && #[trigger] positions@[id - 1] != lines.len() ==>
-                spec_find_label_from(lines@, id, i as nat) == Some(positions@[id - 1] as nat),
+            forall|id: u32|
+                1 <= id <= count && #[trigger] positions@[id - 1] != lines.len()
+                    ==> spec_find_label_from(lines@, id, i as nat) == Some(
+                    positions@[id - 1] as nat,
+                ),
         decreases i,
     {
         i -= 1;
@@ -66,8 +73,11 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
             }
             positions.set(slot, i);
         }
-        assert forall|id: u32| 1 <= id <= count && #[trigger] positions@[id - 1] != lines.len()
-            implies spec_find_label_from(lines@, id, i as nat) == Some(positions@[id - 1] as nat) by {
+        assert forall|id: u32|
+            1 <= id <= count && #[trigger] positions@[id - 1]
+                != lines.len() implies spec_find_label_from(lines@, id, i as nat) == Some(
+            positions@[id - 1] as nat,
+        ) by {
             assert(before[id - 1] == positions@[id - 1] || positions@[id - 1] == i);
         }
     }
@@ -76,8 +86,9 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
         invariant
             j <= count == positions.len(),
             forall|k: int| 0 <= k < j ==> #[trigger] positions@[k] != lines.len(),
-            forall|id: u32| 1 <= id <= count && #[trigger] positions@[id - 1] != lines.len() ==>
-                spec_find_label_from(lines@, id, 0) == Some(positions@[id - 1] as nat),
+            forall|id: u32|
+                1 <= id <= count && #[trigger] positions@[id - 1] != lines.len()
+                    ==> spec_find_label_from(lines@, id, 0) == Some(positions@[id - 1] as nat),
         decreases count - j,
     {
         if positions[j] == lines.len() {
@@ -89,11 +100,16 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
 }
 
 pub open spec fn transfer(
-    lines: Seq<FlatPtxLine>, pc: usize, predicate: Option<bool>, dest: usize,
+    lines: Seq<FlatPtxLine>,
+    pc: usize,
+    predicate: Option<bool>,
+    dest: usize,
 ) -> bool {
     pc < lines.len() && match lines[pc as int] {
         FlatPtxLine::Label { .. } => dest == pc + 1,
-        FlatPtxLine::Branch { target_label } => spec_find_label(lines, target_label) == Some(dest as nat),
+        FlatPtxLine::Branch { target_label } => spec_find_label(lines, target_label) == Some(
+            dest as nat,
+        ),
         FlatPtxLine::BranchIf { target_label, negated, .. } => {
             let target = spec_find_label(lines, target_label);
             predicate is Some && target is Some && dest == (if predicate->Some_0 != negated {
@@ -106,10 +122,16 @@ pub open spec fn transfer(
     }
 }
 
-pub fn next(table: &Table, lines: &Vec<FlatPtxLine>, pc: usize, predicate: Option<bool>)
-    -> (out: Option<usize>)
-    requires table.bound(lines@),
-    ensures out is Some ==> transfer(lines@, pc, predicate, out->Some_0),
+pub(super) fn next(
+    table: &Table,
+    lines: &Vec<FlatPtxLine>,
+    pc: usize,
+    predicate: Option<bool>,
+) -> (out: Option<usize>)
+    requires
+        table.bound(lines@),
+    ensures
+        out is Some ==> transfer(lines@, pc, predicate, out->Some_0),
 {
     if pc >= lines.len() {
         return None;
@@ -135,14 +157,22 @@ pub fn next(table: &Table, lines: &Vec<FlatPtxLine>, pc: usize, predicate: Optio
 }
 
 pub proof fn lemma_next(
-    lines: Seq<FlatPtxLine>, pc: usize, predicate: Option<bool>, dest: usize,
-    pre: ThreadState, ctx: ThreadContext, v: IdealValues, ordinal: nat,
+    lines: Seq<FlatPtxLine>,
+    pc: usize,
+    predicate: Option<bool>,
+    dest: usize,
+    pre: ThreadState,
+    ctx: ThreadContext,
+    v: IdealValues,
+    ordinal: nat,
 )
     requires
         transfer(lines, pc, predicate, dest),
         pre.pc == pc,
         match lines[pc as int] {
-            FlatPtxLine::BranchIf { pred, .. } => spec_current_p(pre, pred) == Ok(predicate->Some_0),
+            FlatPtxLine::BranchIf { pred, .. } => spec_current_p(pre, pred) == Ok(
+                predicate->Some_0,
+            ),
             _ => true,
         },
     ensures
@@ -154,14 +184,17 @@ pub proof fn lemma_next(
 }
 
 } // verus!
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use FlatPtxLine::*;
 
     fn conditional(target_label: u32, negated: bool) -> FlatPtxLine {
-        BranchIf { pred: Pred { id: 0 }, negated, target_label }
+        BranchIf {
+            pred: Pred { id: 0 },
+            negated,
+            target_label,
+        }
     }
 
     #[test]
