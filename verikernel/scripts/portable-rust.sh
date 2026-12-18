@@ -173,7 +173,10 @@ fn compare_work(measure: bool) {
     assert!(used.sparse_nodes + used.dense_nodes < base.dense_nodes);
     assert_eq!(used.reused, 32);
     println!("projection work: without={base:?} with={used:?}");
-    if !measure { return; }
+    if measure { time_verification("scalar", &candidate); }
+}
+
+fn time_verification(example: &str, candidate: &Submission) {
     // Time the same frozen submission, from optional advice through byte emission.
     // Alternate order to avoid always putting one path first. No timing gate.
     const BATCH: u128 = 40;
@@ -183,7 +186,7 @@ fn compare_work(measure: bool) {
             let guided = (slot + round) % 2;
             let start = std::time::Instant::now();
             for _ in 0..BATCH {
-                let (k, work) = accepted(std::hint::black_box(&candidate), guided == 1);
+                let (k, work) = accepted(std::hint::black_box(candidate), guided == 1);
                 std::hint::black_box((k.emit(), work));
             }
             ns[guided][round] = start.elapsed().as_nanos() / BATCH;
@@ -191,7 +194,7 @@ fn compare_work(measure: bool) {
     }
     for (index, mut times) in ns.into_iter().enumerate() {
         times.sort_unstable();
-        println!("guided={} median_ns={} batches=15 calls_per_batch={BATCH} sorted_ns={times:?}",
+        println!("{example} guided={} median_ns={} batches=15 calls_per_batch={BATCH} sorted_ns={times:?}",
             index == 1, times[7]);
     }
 }
@@ -567,7 +570,9 @@ fn ring_decisions() {
         let good = pipeline(target, Ring::Ordered);
         let (s, _, l) = good.frames();
         let (proof, _) = accepted(&good, false);
-        assert_eq!(proof.emit(), accepted(&good, true).0.emit());
+        let (guided, work) = accepted(&good, true);
+        assert_eq!(proof.emit(), guided.emit());
+        assert_eq!((work.issue, work.unresolved, work.reused), (None, None, 1));
         for mode in [Ring::NoRelease, Ring::LostGeneration, Ring::OldDrain] {
             let changed = pipeline(target, mode);
             let (other, q, launch) = changed.frames();
@@ -691,7 +696,10 @@ fn contraction(target: TargetArch, layout: TileLayout, tol: Contract) -> Submiss
         let zero = k.mov_f32(lo, 0)?;
         let dst = [lo, hi, k.f32()?, k.f32()?];
         let mut d = k.mma_sync_bf16_m16n8k16(dst, a, b, [zero; 4])?;
-        k.hint(d[0]).represents(op.math().y, [0]);
+        // Lane zero's four results at the same definition, in reverse slot order.
+        for (value, index) in d.into_iter().zip([0, 1, 64, 65]).rev() {
+            k.hint(value).represents(op.math().y, [index]);
+        }
         if matches!(layout, TileLayout::SwapOutputs) { d.swap(2, 3); }
         let first = k.mad_lo_u32(index, group, 8, pair)?;
         let bytes = k.mul_wide_u32(offset, first, 4)?;
@@ -704,17 +712,46 @@ fn contraction(target: TargetArch, layout: TileLayout, tol: Contract) -> Submiss
     }).unwrap()
 }
 
-fn contraction_decisions() {
+fn contraction_decisions(measure: bool) {
     use TileLayout::*;
     use verikernel_check::Pending;
     use verikernel_check::scalar::{compare::Mismatch, outputs::Issue, replay::Stop};
     for target in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
         let good = contraction(target, Correct, budget(-8));
         let (s, p, l) = good.frames();
-        let (plain, _) = accepted(&good, false);
-        let (guided, _) = accepted(&good, true);
+        let (plain, base) = accepted(&good, false);
+        let (guided, work) = accepted(&good, true);
         let bytes = plain.emit();
         assert_eq!(bytes, guided.emit());
+        assert_eq!((work.issue, work.unresolved, work.discarded, work.reused), (None, None, None, 4));
+        let visits = |w: Work| w.dense_nodes + w.expanded_nodes + w.sparse_nodes;
+        // More than the observed cells benefit: all other coordinates still
+        // need a fresh proof but can share repeated indices within that proof.
+        assert!(visits(work) < visits(base), "{target:?}: {base:?} vs {work:?}");
+        assert!(work.expanded_nodes * 128 < base.expanded_nodes * (128 - work.reused));
+        if measure && target == TargetArch::Sm90a {
+            println!("contraction projection work: without={base:?} with={work:?}");
+            time_verification("contraction", &good);
+        }
+        let mut hints = good.hints();
+        let mut rows = hints.observations.to_vec();
+        rows[0].index = 64; // d[3] represents 65, not d[2]'s cell.
+        hints.observations = &rows;
+        let changed = verify(s, p, l, Some(&hints));
+        assert_eq!((changed.work.unresolved, changed.work.reused), (Some(rows[0]), 3));
+        let Verdict::Pass(checked) = changed.verdict else { panic!("wrong hint changed proof") };
+        assert_eq!(bytes, checked.emit());
+        let mut rejected = good.hints();
+        let mut swapped = rejected.observations.to_vec();
+        for row in &mut swapped { row.index ^= 1; }
+        rejected.observations = &swapped;
+        let other = verify(s, p, l, Some(&rejected));
+        let first = swapped.iter().min_by_key(|row| row.result.id).copied();
+        assert_eq!((other.work.unresolved, other.work.reused), (first, 0));
+        assert_eq!((other.work.dense_nodes, other.work.expanded_nodes),
+                   (base.dense_nodes, base.expanded_nodes));
+        let Verdict::Pass(replayed) = other.verdict else { panic!("bad rows blocked replay") };
+        assert_eq!(bytes, replayed.emit());
         let mma = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
         assert_eq!(std::str::from_utf8(&bytes).unwrap().matches(mma).count(), 1);
 
@@ -729,8 +766,7 @@ fn contraction_decisions() {
                 assert_eq!(s, spec);
                 assert_ne!(p, program);
             }
-            // The only observation names d[0]'s producer. In this straight-line
-            // program its statement index is the MMA's instruction PC.
+            // All four results name the same MMA in this straight-line program.
             let hints = other.hints();
             let mma_pc = hints.observations[0].statement;
             for h in [None, Some(&hints)] {
@@ -949,9 +985,10 @@ fn main() {
     recurrences();
     ring_decisions();
     accumulation_decisions();
-    contraction_decisions();
+    let measure = std::env::args().nth(1).as_deref() == Some("--measure");
+    contraction_decisions(measure);
     warp_decisions();
-    compare_work(std::env::args().nth(1).as_deref() == Some("--measure"));
+    compare_work(measure);
     let at = |m| {
         let x = CoreDy { m, e: 0 };
         CoreValueRange { lo: x, hi: x }

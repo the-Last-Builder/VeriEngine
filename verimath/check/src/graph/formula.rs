@@ -63,6 +63,10 @@ impl Slot {
         }
     }
 
+    spec fn independent(self, s: &OpSpec, i: u32, id: ValueId) -> bool {
+        forall|env: Seq<Slot>| #[trigger] self.sound_in(s, i, env, id)
+    }
+
     spec fn sound(self, s: &OpSpec, i: u32, id: ValueId) -> bool {
         self.sound_in(s, i, Seq::empty(), id)
     }
@@ -262,6 +266,17 @@ fn step(
         },
     ensures
         static_f32(s) ==> out.sound_in(s, i, env, id),
+        static_f32(s) && out is Int ==> match op {
+            Expr::Binary { lhs, rhs, .. } => {
+                &&& left is Int && right is Int
+                &&& left.independent(s, i, lhs) && right.independent(s, i, rhs) ==> out.independent(
+                    s,
+                    i,
+                    id,
+                )
+            },
+            _ => out.independent(s, i, id),
+        },
 {
     match op {
         Expr::Coord { axis: 0 } => Slot::Int(i as i128),
@@ -278,8 +293,8 @@ fn step(
             }
             match &shape[0] {
                 Extent::Const { val } => {
-                    assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
-                        in_scope(s, env, &inp, locals) && static_f32(s) implies eval_expr(
+                    assert forall|inp: InputState, locals: Seq<Value>|
+                        input_valid(s, &inp) && static_f32(s) implies #[trigger] eval_expr(
                         s,
                         &inp,
                         seq![i as int],
@@ -346,7 +361,19 @@ fn step(
                         _ => None,
                     };
                     match v {
-                        Some(k) => Slot::Int(k),
+                        Some(k) => {
+                            proof {
+                                if static_f32(s) && left.independent(s, i, lhs)
+                                    && right.independent(s, i, rhs) {
+                                    assert forall|scope: Seq<Slot>| #[trigger]
+                                        Slot::Int(k).sound_in(s, i, scope, id) by {
+                                        assert(left.sound_in(s, i, scope, lhs));
+                                        assert(right.sound_in(s, i, scope, rhs));
+                                    }
+                                }
+                            }
+                            Slot::Int(k)
+                        },
                         None => Slot::Unknown,
                     }
                 },
@@ -484,23 +511,96 @@ proof fn lemma_at(
     }
 }
 
-fn visit(s: &OpSpec, i: u32, id: ValueId, budget: u32, depth: u32, env: &mut Vec<Slot>) -> (out: (
-    Slot,
-    u32,
-    bool,
-))
+// Direct mapped, local to one projection. Only successful, unscoped integer
+// binaries can save work. Collisions replace entries, never establish identity.
+#[derive(Copy, Clone)]
+struct Entry {
+    node: u32,
+    coordinate: u32,
+    value: i128,
+    cost: u32,
+    depth: u32,
+}
+
+impl Entry {
+    spec fn valid(self, s: &OpSpec) -> bool {
+        &&& self.cost > 0
+        &&& static_f32(s) ==> Slot::Int(self.value).independent(
+            s,
+            self.coordinate,
+            ValueId { node: self.node, output: 0 },
+        )
+    }
+}
+
+// N = 0 specializes the ordinary walk without storage or lookups.
+struct Memo<const N: usize> {
+    entries: [Option<Entry>; N],
+    saved: u32,
+}
+
+impl<const N: usize> Memo<N> {
+    spec fn valid(&self, s: &OpSpec) -> bool {
+        forall|k: int|
+            0 <= k < N ==> match #[trigger] self.entries[k] {
+                Some(entry) => entry.valid(s),
+                None => true,
+            }
+    }
+
+    fn remember(&mut self, Ghost(s): Ghost<&OpSpec>, entry: Entry)
+        requires
+            old(self).valid(s),
+            entry.valid(s),
+        ensures
+            final(self).valid(s),
+            final(self).saved == old(self).saved,
+    {
+        if N > 0 {
+            let k = entry.node as usize % N;
+            self.entries[k] = Some(entry);
+        }
+    }
+}
+
+fn visit<const N: usize>(
+    s: &OpSpec,
+    i: u32,
+    id: ValueId,
+    budget: u32,
+    depth: u32,
+    env: &mut Vec<Slot>,
+    memo: &mut Memo<N>,
+) -> (out: (Slot, u32, bool))
     requires
         id.output == 0,
         id.node < s.math.nodes.len(),
+        old(memo).valid(s),
+        old(memo).saved + budget <= u32::MAX,
     ensures
         out.1 <= budget,
+        final(memo).valid(s),
+        old(memo).saved <= final(memo).saved <= old(memo).saved + out.1,
         final(env)@ == old(env)@,
         static_f32(s) ==> out.0.sound_in(s, i, old(env)@, id),
+        static_f32(s) && !out.2 && out.0 is Int ==> out.0.independent(s, i, id),
         out.0 !is Unknown ==> out.1 > 0,
     decreases depth, 1nat,
 {
     if budget == 0 || depth == 0 {
         return (Slot::Unknown, 0, false);
+    }
+    // Replay the full charge, including previously saved descendants. With
+    // less fuel or depth, walk normally to preserve exhaustion and its cost.
+
+    if N > 0 {
+        if let Some(hit) = memo.entries[id.node as usize % N] {
+            if hit.node == id.node && hit.coordinate == i && hit.cost <= budget && hit.depth
+                <= depth {
+                memo.saved += hit.cost - 1;
+                return (Slot::Int(hit.value), hit.cost, false);
+            }
+        }
     }
     let op = s.math.nodes[id.node as usize];
     if !super::ordered(op, id.node as usize) {
@@ -508,30 +608,30 @@ fn visit(s: &OpSpec, i: u32, id: ValueId, budget: u32, depth: u32, env: &mut Vec
     }
     let (left, right, used, scoped) = match op {
         Expr::Read { index, .. } => {
-            let (arg, count, nested) = visit(s, i, index, budget - 1, depth - 1, env);
+            let (arg, count, nested) = visit(s, i, index, budget - 1, depth - 1, env, memo);
             (arg, Slot::Unknown, 1 + count, nested)
         },
         Expr::Binary { lhs, rhs, .. } => {
-            let (a, count, first) = visit(s, i, lhs, budget - 1, depth - 1, env);
+            let (a, count, first) = visit(s, i, lhs, budget - 1, depth - 1, env, memo);
             if matches!(a, Slot::Unknown) {
                 return (Slot::Unknown, 1 + count, false);
             }
             if lhs.node == rhs.node {
                 (a, a, 1 + count, first)
             } else {
-                let (b, more, second) = visit(s, i, rhs, budget - 1 - count, depth - 1, env);
+                let (b, more, second) = visit(s, i, rhs, budget - 1 - count, depth - 1, env, memo);
                 (a, b, 1 + count + more, first || second)
             }
         },
         Expr::At { value, extent, index } => {
-            let (coordinate, n, _) = visit(s, i, index, budget - 1, depth - 1, env);
+            let (coordinate, n, _) = visit(s, i, index, budget - 1, depth - 1, env, memo);
             let Slot::Int(j) = coordinate else {
                 return (Slot::Unknown, 1 + n, false);
             };
             if j < 0 || j >= extent as i128 || j > u32::MAX as i128 {
                 return (Slot::Unknown, 1 + n, false);
             }
-            let (selected, m, _) = visit(s, j as u32, value, budget - 1 - n, depth - 1, env);
+            let (selected, m, _) = visit(s, j as u32, value, budget - 1 - n, depth - 1, env, memo);
             proof {
                 if static_f32(s) {
                     lemma_at(s, i, env@, id, selected, j as u32, value, index, extent);
@@ -544,16 +644,25 @@ fn visit(s: &OpSpec, i: u32, id: ValueId, budget: u32, depth: u32, env: &mut Vec
             return (value, 1, true);
         },
         Expr::Fold { init, lo, hi, step } => {
-            let (res, n) = iterate(s, i, id, lo, hi, Some(init), step, budget, depth, env);
+            let (res, n) = iterate(s, i, id, lo, hi, Some(init), step, budget, depth, env, memo);
             return (res, n, true);
         },
         Expr::Reduce { kind: ReduceKind::Sum, lo, hi, body } => {
-            let (res, n) = iterate(s, i, id, lo, hi, None, body, budget, depth, env);
+            let (res, n) = iterate(s, i, id, lo, hi, None, body, budget, depth, env, memo);
             return (res, n, true);
         },
         _ => (Slot::Unknown, Slot::Unknown, 1, false),
     };
-    (step(s, i, Ghost(env@), Ghost(id), op, left, right), used, scoped)
+    let result = step(s, i, Ghost(env@), Ghost(id), op, left, right);
+    if N > 0 && !scoped && used > 1 {
+        if let Slot::Int(value) = result {
+            memo.remember(
+                Ghost(s),
+                Entry { node: id.node, coordinate: i, value, cost: used, depth },
+            );
+        }
+    }
+    (result, used, scoped)
 }
 
 // A zero-trip fold needs only the sort of its step. Reuse the stack and
@@ -1061,7 +1170,7 @@ proof fn lemma_exit(
     }
 }
 
-fn iterate(
+fn iterate<const N: usize>(
     s: &OpSpec,
     i: u32,
     id: ValueId,
@@ -1072,23 +1181,28 @@ fn iterate(
     budget: u32,
     depth: u32,
     env: &mut Vec<Slot>,
+    memo: &mut Memo<N>,
 ) -> (out: (Slot, u32))
     requires
         node_at(s.math.nodes@, id) == Some(loop_node(lo, hi, seed, body)),
         budget > 0,
         depth > 0,
+        old(memo).valid(s),
+        old(memo).saved + budget <= u32::MAX,
     ensures
         out.1 <= budget,
+        final(memo).valid(s),
+        old(memo).saved <= final(memo).saved <= old(memo).saved + out.1,
         final(env)@ == old(env)@,
         static_f32(s) ==> out.0.sound_in(s, i, old(env)@, id),
         out.1 > 0,
     decreases depth, 0nat,
 {
-    let (lower, n, _) = visit(s, i, lo, budget - 1, depth - 1, env);
+    let (lower, n, _) = visit(s, i, lo, budget - 1, depth - 1, env, memo);
     let Slot::Int(l) = lower else {
         return (Slot::Unknown, 1 + n);
     };
-    let (upper, m, _) = visit(s, i, hi, budget - 1 - n, depth - 1, env);
+    let (upper, m, _) = visit(s, i, hi, budget - 1 - n, depth - 1, env, memo);
     let mut used = 1 + n + m;
     let Slot::Int(h) = upper else {
         return (Slot::Unknown, used);
@@ -1106,10 +1220,10 @@ fn iterate(
         return (Slot::Unknown, used);
     }
     let (initial, count, _) = match seed {
-        Some(init) => visit(s, i, init, budget - used, depth - 1, env),
+        Some(init) => visit(s, i, init, budget - used, depth - 1, env, memo),
         None => {
             env.push(Slot::Int(l));
-            let result = visit(s, i, body, budget - used, depth - 1, env);
+            let result = visit(s, i, body, budget - used, depth - 1, env, memo);
             env.pop();
             assert(env@ =~= old(env)@);
             result
@@ -1149,6 +1263,9 @@ fn iterate(
             before(body, s.math.nodes@.len() as int),
             depth > 0,
             1 <= used <= budget,
+            memo.valid(s),
+            old(memo).saved <= memo.saved <= old(memo).saved + used,
+            old(memo).saved + budget <= u32::MAX,
             l <= k <= h,
             seed is None ==> l < k,
             static_f32(s) ==> suffix(s, i, env@, id, seed, body, k as int, h as int, acc),
@@ -1167,7 +1284,7 @@ fn iterate(
             env.push(Slot::Real(acc));
         }
         env.push(Slot::Int(k));
-        let (value, cost, _) = visit(s, i, body, budget - used, depth - 1, env);
+        let (value, cost, _) = visit(s, i, body, budget - used, depth - 1, env, memo);
         assert(env@ == frame(
             old(env)@,
             k,
@@ -1225,11 +1342,43 @@ pub fn project(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (Option<
         out.1 <= budget,
         static_f32(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
 {
-    if body.output != 0 || body.node as usize >= s.math.nodes.len() {
-        return (None, 0, false);
+    let (value, _, scoped, used) = project_with::<0>(s, body, i, budget);
+    (value, used, scoped)
+}
+
+/// As `project`, with bounded reuse of integer subterms independent of all
+/// binders at the current coordinate. Returns the projection, actual visits
+/// (one per hit), scoped flag and traversal charge without reuse.
+pub fn project_shared(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (
+    Option<Affine>,
+    u32,
+    bool,
+    u32,
+))
+    ensures
+        out.1 <= out.3 <= budget,
+        static_f32(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
+{
+    project_with::<32>(s, body, i, budget)
+}
+
+fn project_with<const N: usize>(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (
+    Option<Affine>,
+    u32,
+    bool,
+    u32,
+))
+    ensures
+        out.1 <= out.3 <= budget,
+        static_f32(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
+{
+    if body.output != 0 || body.node as usize >= s.math.nodes.len() || budget == 0 {
+        return (None, 0, false, 0);
     }
     let mut env = Vec::new();
-    let (slot, used, scoped) = visit(s, i, body, budget, 32, &mut env);
+    let mut memo = Memo { entries: [None;N], saved: 0 };
+    let (slot, used, scoped) = visit(s, i, body, budget, 32, &mut env, &mut memo);
+    let actual = used - memo.saved;
     match slot {
         Slot::Real(v) => {
             proof {
@@ -1237,9 +1386,9 @@ pub fn project(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (Option<
                     lemma_project(s, i, body, v);
                 }
             }
-            (Some(v), used, scoped)
+            (Some(v), actual, scoped, used)
         },
-        _ => (None, used, false),
+        _ => (None, actual, false, used),
     }
 }
 
@@ -1311,6 +1460,141 @@ mod tests {
             hi: id(hi),
             body: id(body),
         }
+    }
+
+    fn compare_walks(s: &OpSpec, body: u32, i: u32, budget: u32) -> (Option<Affine>, u32) {
+        let (plain, cost, scoped) = project(s, id(body), i, budget);
+        let (shared, actual, flag, charge) = project_shared(s, id(body), i, budget);
+        assert_eq!((charge, flag), (cost, scoped));
+        assert!(actual <= charge && charge <= budget);
+        match (plain, shared) {
+            (Some(a), Some(b)) => assert!(affine::equivalent(a, b)),
+            (None, None) => {}
+            _ => panic!("sharing changed projection success at budget {budget}"),
+        }
+        (shared, actual)
+    }
+
+    #[test]
+    fn shared_row_base_saves_visits_without_extending_the_budget() {
+        let s = graph(vec![
+            Expr::Coord { axis: 0 },
+            Expr::Length { buf: 0, axis: 0 },
+            binary(BinaryOp::FloorDiv, 0, 1),
+            binary(BinaryOp::Mul, 2, 1),
+            Expr::Local { depth: 0 },
+            binary(BinaryOp::Add, 3, 4),
+            Expr::Read {
+                buf: 1,
+                index: id(5),
+            },
+            Expr::IntLit { int_val: 0 },
+            sum(7, 1, 6),
+        ]);
+        // Three visits for the sum and bounds, eight per read. Reuse the
+        // five-node row base as one visit on each of six subsequent trips.
+        let full = 3 + 7 * 8;
+        assert_eq!(project(&s, id(8), 16, full).1, full);
+        for budget in 0..full {
+            assert!(compare_walks(&s, 8, 16, budget).0.is_none());
+        }
+        let (value, actual) = compare_walks(&s, 8, 16, full);
+        let row = value.unwrap();
+        assert_eq!(
+            row.variable,
+            Some(Cell {
+                buffer: 1,
+                index: 14
+            })
+        );
+        assert_eq!((row.run.stride, row.run.last), (1, 6));
+        assert_eq!(actual, full - 6 * 4);
+    }
+
+    #[test]
+    fn shared_nested_bounds_do_not_capture_shadowed_locals() {
+        // The same k+1 denotes an outer upper bound and an inner read index.
+        let s = graph(vec![
+            Expr::IntLit { int_val: 0 },
+            Expr::IntLit { int_val: 1 },
+            Expr::IntLit { int_val: 3 },
+            Expr::Local { depth: 0 },
+            binary(BinaryOp::Add, 3, 1),
+            Expr::Coord { axis: 0 },
+            binary(BinaryOp::Mul, 5, 2),
+            binary(BinaryOp::Add, 6, 4),
+            Expr::Read {
+                buf: 1,
+                index: id(7),
+            },
+            sum(0, 4, 8),
+            Expr::RealLit {
+                real_val: CoreDy { m: 0, e: 0 },
+            },
+            fold(10, 0, 2, 9),
+        ]);
+        let (value, actual) = compare_walks(&s, 11, 2, 200);
+        let row = value.unwrap();
+        assert_eq!(
+            row.variable,
+            Some(Cell {
+                buffer: 1,
+                index: 7
+            })
+        );
+        assert_eq!((row.run.stride, row.run.last), (1, 2));
+        assert!(actual < project(&s, id(11), 2, 200).1);
+    }
+
+    #[test]
+    fn shared_application_keys_the_selected_coordinate() {
+        let s = graph(vec![
+            Expr::Coord { axis: 0 },
+            Expr::IntLit { int_val: 1 },
+            binary(BinaryOp::Add, 0, 1),
+            Expr::At {
+                value: id(2),
+                extent: 7,
+                index: id(2),
+            },
+            Expr::Read {
+                buf: 0,
+                index: id(3),
+            },
+        ]);
+        let (value, actual) = compare_walks(&s, 4, 3, 8);
+        assert_eq!(
+            value.unwrap().variable,
+            Some(Cell {
+                buffer: 0,
+                index: 5
+            })
+        );
+        assert_eq!(actual, 8);
+        assert!(compare_walks(&s, 4, 5, 8).0.is_none());
+    }
+
+    #[test]
+    fn shared_shallow_success_cannot_bypass_the_depth_limit() {
+        let mut nodes = vec![
+            Expr::Coord { axis: 0 },
+            Expr::IntLit { int_val: 1 },
+            binary(BinaryOp::Add, 0, 1),
+            Expr::Read {
+                buf: 0,
+                index: id(2),
+            },
+            Expr::RealLit {
+                real_val: CoreDy { m: 0, e: 0 },
+            },
+        ];
+        let mut rhs = 3;
+        for _ in 0..29 {
+            nodes.push(binary(BinaryOp::Add, rhs, 4));
+            rhs = nodes.len() as u32 - 1;
+        }
+        nodes.push(binary(BinaryOp::Add, 3, rhs));
+        assert!(compare_walks(&graph(nodes), rhs + 1, 1, 100).0.is_none());
     }
 
     #[test]
