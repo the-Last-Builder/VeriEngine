@@ -5,6 +5,8 @@ use super::shuffle::*;
 use super::*;
 use crate::ideal::*;
 
+pub mod memory;
+
 verus! {
 
 pub ghost struct WarpState {

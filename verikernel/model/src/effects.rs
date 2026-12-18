@@ -350,7 +350,7 @@ pub open spec fn byte_unchanged(before: Map<int, int>, after: Map<int, int>, a: 
     &&& before.dom().contains(a) ==> before[a] == after[a]
 }
 
-proof fn lemma_step_byte(
+pub(crate) proof fn lemma_step_byte(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
     state: ThreadState,
