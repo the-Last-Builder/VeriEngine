@@ -15,6 +15,7 @@ use phase::credit::{
 };
 
 mod controls;
+pub mod convergence;
 
 verus! {
 
