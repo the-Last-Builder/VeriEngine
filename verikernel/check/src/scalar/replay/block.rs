@@ -77,4 +77,90 @@ pub open spec fn returned(
         )
 }
 
+/// One warp at a time up to its next collective stop. This is a witness
+/// schedule, not a scheduling assumption about the device. Charge each
+/// fetched lane, including the terminal fetch, against the grid allowance.
+pub(in crate::scalar) fn replay(
+    guide: &mut Guide,
+    k: &Prepared,
+    c: u64,
+    remaining: &mut usize,
+) -> (out: Result<Vec<Run>, (usize, Stop)>)
+    requires
+        grid_geometry(&k.launch),
+        k.launch.block[0] % 32 == 0,
+        c < grid_ctas(&k.launch),
+        static_f32(&k.contract),
+        k.module.lines@ == kernel_lines(&k.program),
+        k.jumps.bound(k.module.lines@),
+        old(guide).sound(&k.contract),
+    ensures
+        final(guide).sound(&k.contract),
+        out is Ok ==> returned(&k.contract, &k.program, &k.launch, c as int, out->Ok_0@),
+        out is Err ==> out->Err_0.0 * 32 < k.launch.block[0],
+{
+    hide(witness::reached);
+    hide(witness::positioned);
+    hide(returned_for);
+    let (mut ws, mut shared) = match witness::begin(k, c) {
+        Ok(state) => state,
+        Err(stop) => return Err((0, stop)),
+    };
+    let mut cur = issue::Cursor { g: 0, barrier: None };
+    let mut epoch = 0usize;
+    let ghost mut done = Seq::<int>::empty();
+    loop
+        invariant
+            guide.sound(&k.contract),
+            cur.g < ws.len(),
+            epoch + *remaining <= usize::MAX,
+            witness::running(k, c as int, ws@, &shared, epoch, cur.g as int, cur.boundary(), done),
+        decreases *remaining,
+    {
+        if *remaining < 32 {
+            let a = &ws[cur.g];
+            return Err((cur.g, Stop::Budget { pc: a.pc, steps: a.steps }));
+        }
+        *remaining -= 32;
+        let g = cur.g;
+        cur =
+        match issue::serve(
+            guide,
+            k,
+            &mut ws,
+            &mut shared,
+            epoch,
+            cur,
+            Ghost(c as int),
+            Ghost(done),
+        ) {
+            Ok(next) => next,
+            Err(stop) => return Err((g, stop)),
+        };
+        proof {
+            done = done.push(g as int);
+        }
+        if cur.g == ws.len() {
+            let Some(pc) = cur.barrier else {
+                return match retired::finish(
+                    Ghost(k),
+                    Ghost(c),
+                    ws,
+                    Ghost(&shared),
+                    Ghost(epoch),
+                    Ghost(done),
+                ) {
+                    Ok(runs) => Ok(runs),
+                    Err(stop) => Err((0, stop)),
+                };
+            };
+            proof {
+                witness::lemma_release(k, c as int, ws@, &shared, epoch, pc as nat, done);
+            }
+            epoch += 1;
+            cur = issue::Cursor { g: 0, barrier: None };
+        }
+    }
+}
+
 } // verus!
