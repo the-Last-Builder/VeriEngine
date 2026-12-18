@@ -64,6 +64,8 @@ pub enum Error {
         actual: u64,
     },
     ScalarOutput,
+    /// A recurrence-local value was used outside its binding or as a module output.
+    InvalidBinding,
     InvalidUpdate,
     InvalidInputPolicy,
     InvalidProtection,
