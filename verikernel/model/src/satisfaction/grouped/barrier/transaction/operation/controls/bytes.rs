@@ -129,6 +129,12 @@ pub(super) proof fn copy(g: Projection, a: Fetch, q: Request, h: Seq<Step>)
         x.shared,
         x,
     ) == Some((q, post)));
+    // This control receives the byte count, not the declaration table.
+    // Recover the descriptor extent before using it to index the payload.
+    assert(q.desc.map.box_dims@.len() == 1);
+    assert(q.rows() == 1 && q.width() == 4);
+    assert(q.count() == q.cols());
+    assert(q.count() * 4 == 16);
     assert(q.cols() == 4 && q.count() == 4 && q.width() == 4);
     exact(q, post);
     assert(x.shared[128] == 128 && post.shared.get(128) == Some(0int));
