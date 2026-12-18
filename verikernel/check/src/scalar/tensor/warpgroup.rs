@@ -408,7 +408,7 @@ mod tests {
             .map(|i| RegF32 {
                 id: 9 + (i + 1) % count,
             })
-            .collect();
+            .collect::<Vec<_>>().into();
         let desc_b = Reg64 { id: 1 };
         if rs {
             KernelInst::WgmmaMmaAsyncRsBf16 {
@@ -551,11 +551,11 @@ mod tests {
         assert!(decode(&p, &l, 0, &rs).is_none());
         let mut ss = mma(256, 128, false);
         if let KernelInst::WgmmaMmaAsyncSsBf16 { d_regs, .. } = &mut ss {
-            d_regs[127] = d_regs[0];
+            std::sync::Arc::make_mut(d_regs)[127] = d_regs[0];
         }
         assert!(decode(&p, &l, 0, &ss).is_none());
         if let KernelInst::WgmmaMmaAsyncSsBf16 { d_regs, .. } = &mut ss {
-            d_regs[127].id = p.reg_f_count;
+            std::sync::Arc::make_mut(d_regs)[127].id = p.reg_f_count;
         }
         assert!(decode(&p, &l, 0, &ss).is_none());
         for rs in [false, true] {

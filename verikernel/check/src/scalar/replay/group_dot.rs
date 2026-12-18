@@ -353,7 +353,7 @@ mod tests {
             .map(|s| RegF32 {
                 id: 2 + (s + 1) % (n_dim / 2),
             })
-            .collect();
+            .collect::<Vec<_>>().into();
         let desc_b = Reg64 { id: 1 };
         if rs {
             KernelInst::WgmmaMmaAsyncRsBf16 {

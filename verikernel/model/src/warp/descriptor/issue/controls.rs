@@ -1,6 +1,7 @@
 //! Input images, not a launch or an execution witness. SS reads A and B
 //! from one declaration; RS has only its B prefix and reads register zero.
 use super::*;
+use std::sync::Arc;
 use crate::launch::{
     placement::{self, descriptor},
     TargetArch,
@@ -10,13 +11,13 @@ use vstd::set_lib::*;
 
 verus! {
 
-spec fn example(l: &CoreLaunch, p: Placement, d: Vec<RegF32>) -> bool {
+spec fn example(l: &CoreLaunch, p: Placement, d: Arc<Vec<RegF32>>) -> bool {
     &&& l.target_arch == TargetArch::Sm90a
     &&& placement::binding(l, p, 7) == Some(SharedRange { base: 0, bytes: 2048 })
     &&& d@ == Seq::new(12, |i: int| RegF32 { id: (12 - i) as u32 })
 }
 
-spec fn inst(d: Vec<RegF32>, rs: bool, scale: bool) -> KernelInst {
+spec fn inst(d: Arc<Vec<RegF32>>, rs: bool, scale: bool) -> KernelInst {
     let b = Reg64 { id: 0 };
     if rs {
         let r = Reg32 { id: 0 };
@@ -100,7 +101,7 @@ spec fn image(rs: bool, init: bool) -> Image {
     }
 }
 
-proof fn dense(l: &CoreLaunch, p: Placement, d: Vec<RegF32>, rs: bool, init: bool, n: int)
+proof fn dense(l: &CoreLaunch, p: Placement, d: Arc<Vec<RegF32>>, rs: bool, init: bool, n: int)
     requires
         example(l, p, d),
         n == 24 || n == 64 && !rs,
@@ -128,7 +129,7 @@ proof fn dense(l: &CoreLaunch, p: Placement, d: Vec<RegF32>, rs: bool, init: boo
     }
 }
 
-proof fn inputs(l: &CoreLaunch, p: Placement, d: Vec<RegF32>, rs: bool, init: bool)
+proof fn inputs(l: &CoreLaunch, p: Placement, d: Arc<Vec<RegF32>>, rs: bool, init: bool)
     requires
         example(l, p, d),
     ensures
@@ -203,7 +204,7 @@ proof fn words()
     assert(zeros().permits(TargetArch::Sm90a, 0x80000000)) by (compute_only);
 }
 
-proof fn cell(l: &CoreLaunch, p: Placement, d: Vec<RegF32>, rs: bool, init: bool, r: int, c: int)
+proof fn cell(l: &CoreLaunch, p: Placement, d: Arc<Vec<RegF32>>, rs: bool, init: bool, r: int, c: int)
     requires
         example(l, p, d),
         0 <= r < 64,
@@ -265,7 +266,7 @@ proof fn constant(f: spec_fn(int) -> Number, a: real)
     reveal_with_fuel(sum, 17);
 }
 
-proof fn expected(l: &CoreLaunch, p: Placement, d: Vec<RegF32>, rs: bool, init: bool)
+proof fn expected(l: &CoreLaunch, p: Placement, d: Arc<Vec<RegF32>>, rs: bool, init: bool)
     requires
         example(l, p, d),
     ensures
@@ -307,7 +308,7 @@ proof fn expected(l: &CoreLaunch, p: Placement, d: Vec<RegF32>, rs: bool, init: 
 proof fn fidelity(
     l: &CoreLaunch,
     p: Placement,
-    d: Vec<RegF32>,
+    d: Arc<Vec<RegF32>>,
     rs: bool,
     init: bool,
     negative: bool,
@@ -392,7 +393,7 @@ proof fn fidelity(
     assert(got.len() == 128);
 }
 
-proof fn missing(l: &CoreLaunch, p: Placement, d: Vec<RegF32>, rs: bool)
+proof fn missing(l: &CoreLaunch, p: Placement, d: Arc<Vec<RegF32>>, rs: bool)
     requires
         example(l, p, d),
 {

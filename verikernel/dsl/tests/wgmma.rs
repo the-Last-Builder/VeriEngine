@@ -132,7 +132,7 @@ fn shared_and_register_issues_preserve_descriptor_bits_and_fragment_order() {
         },
         WgmmaFence,
         WgmmaMmaAsyncSsBf16 {
-            d_regs: d.to_vec(),
+            d_regs: d.to_vec().into(),
             desc_a: rd(0),
             desc_b: rd(1),
             n_dim: 8,
@@ -142,7 +142,7 @@ fn shared_and_register_issues_preserve_descriptor_bits_and_fragment_order() {
         },
         WgmmaCommitGroup,
         WgmmaMmaAsyncRsBf16 {
-            d_regs: d.to_vec(),
+            d_regs: d.to_vec().into(),
             a_r4: [4, 6, 5, 7].map(r),
             desc_b: rd(1),
             n_dim: 8,
@@ -213,7 +213,7 @@ fn non_power_of_two_and_full_width_issues_keep_all_slots_and_transposes() {
             KernelStmt::Inst { inst: WgmmaMmaAsyncSsBf16 { d_regs: b, n_dim: k, scale_d: true, trans_a: true, trans_b: false, .. }, .. },
             _, KernelStmt::Inst { inst: WgmmaWaitGroup { max_pending: 7 }, .. }, _,
             KernelStmt::Inst { inst: CvtRnBf16x2F32 { hi_f, lo_f, .. }, .. },
-        ] if *m == n && *k == n && a == &dst && b == &dst && *hi_f == dst[0] && *lo_f == dst[D - 1]));
+        ] if *m == n && *k == n && a.as_ref() == &dst && b.as_ref() == &dst && *hi_f == dst[0] && *lo_f == dst[D - 1]));
         let text = String::from_utf8(encode_ptx(&l, &p).unwrap()).unwrap();
         assert_eq!(
             text.matches(&format!(".m64n{n}k16.f32.bf16.bf16 ")).count(),

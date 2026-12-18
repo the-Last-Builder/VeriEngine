@@ -2,6 +2,7 @@
 //! Payloads retain both typed operands and non-emitted metadata.
 use super::operands::*;
 use crate::wire::*;
+use std::sync::Arc;
 use verikernel_model::ir::*;
 use verikernel_model::launch::CmpOp;
 use verikernel_model::machine::*;
@@ -228,19 +229,19 @@ pub(super) proof fn normalized_inst(v: KernelInst, t: Seq<u8>)
 {
     match v {
         KernelInst::TmaLoadG2S { coords, .. } => {
-            assert(exists|x: Vec<Reg32>| x@ == coords@);
+            assert(exists|x: Arc<Vec<Reg32>>| x@ == coords@);
             reveal(inst_parts);
         },
         KernelInst::TmaStoreS2G { coords, .. } => {
-            assert(exists|x: Vec<Reg32>| x@ == coords@);
+            assert(exists|x: Arc<Vec<Reg32>>| x@ == coords@);
             reveal(inst_parts);
         },
         KernelInst::WgmmaMmaAsyncSsBf16 { d_regs, .. } => {
-            assert(exists|x: Vec<RegF32>| x@ == d_regs@);
+            assert(exists|x: Arc<Vec<RegF32>>| x@ == d_regs@);
             reveal(inst_parts);
         },
         KernelInst::WgmmaMmaAsyncRsBf16 { d_regs, .. } => {
-            assert(exists|x: Vec<RegF32>| x@ == d_regs@);
+            assert(exists|x: Arc<Vec<RegF32>>| x@ == d_regs@);
             reveal(inst_parts);
         },
         _ => {},
@@ -1889,7 +1890,7 @@ fn get_bulk(op: u8, s: &[u8]) -> (r: Result<(KernelInst, &[u8]), WireError>)
                         map_id,
                         desc_rd: Reg64 { id: desc_rd },
                         dst_smem: Reg32 { id: dst_smem },
-                        coords,
+                        coords: Arc::new(coords),
                         mbar,
                     },
                     s,
@@ -1906,7 +1907,7 @@ fn get_bulk(op: u8, s: &[u8]) -> (r: Result<(KernelInst, &[u8]), WireError>)
                     KernelInst::TmaStoreS2G {
                         map_id,
                         desc_rd: Reg64 { id: desc_rd },
-                        coords,
+                        coords: Arc::new(coords),
                         src_smem: Reg32 { id: src_smem },
                     },
                     s,
@@ -2000,7 +2001,7 @@ fn get_matrix(op: u8, s: &[u8]) -> (r: Result<(KernelInst, &[u8]), WireError>)
             Ok(
                 (
                     KernelInst::WgmmaMmaAsyncSsBf16 {
-                        d_regs,
+                        d_regs: Arc::new(d_regs),
                         desc_a: Reg64 { id: desc_a },
                         desc_b: Reg64 { id: desc_b },
                         n_dim,
@@ -2022,7 +2023,7 @@ fn get_matrix(op: u8, s: &[u8]) -> (r: Result<(KernelInst, &[u8]), WireError>)
             Ok(
                 (
                     KernelInst::WgmmaMmaAsyncRsBf16 {
-                        d_regs,
+                        d_regs: Arc::new(d_regs),
                         a_r4,
                         desc_b: Reg64 { id: desc_b },
                         n_dim,

@@ -462,7 +462,7 @@ mod tests {
     }
 
     fn op(n_dim: u32, ss: bool) -> KernelInst {
-        let d_regs = (0..n_dim / 2).map(|id| RegF32 { id }).collect();
+        let d_regs = (0..n_dim / 2).map(|id| RegF32 { id }).collect::<Vec<_>>().into();
         if ss {
             KernelInst::WgmmaMmaAsyncSsBf16 {
                 d_regs,
@@ -580,7 +580,7 @@ mod tests {
             }
         }
         let rs = KernelInst::WgmmaMmaAsyncRsBf16 {
-            d_regs: (0..8).rev().map(|id| RegF32 { id }).collect(),
+            d_regs: (0..8).rev().map(|id| RegF32 { id }).collect::<Vec<_>>().into(),
             a_r4: [1, 2, 3, 4].map(|id| Reg32 { id }),
             desc_b: B,
             n_dim: 16,

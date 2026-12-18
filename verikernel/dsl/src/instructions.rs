@@ -3,6 +3,7 @@ use super::{
 };
 use std::marker::PhantomData;
 use std::mem;
+use std::sync::Arc;
 use verikernel_format::emit::{MAX_STMT_DEPTH, wgmma_bf16_shape};
 use verikernel_model::ir::{
     F32Operand, KernelInst, KernelProgram, KernelStmt, U32Operand, WGMMA_MAX_PENDING,
@@ -1246,7 +1247,7 @@ impl<'k> Kernel<'k> {
     fn wgmma<const D: usize>(
         &mut self,
         acc: WgmmaAcc<'k, D>,
-        issue: impl FnOnce(Vec<RegF32>, u32, bool) -> KernelInst,
+        issue: impl FnOnce(Arc<Vec<RegF32>>, u32, bool) -> KernelInst,
     ) -> Result<[Def<'k, RegF32>; D]> {
         self.require_wgmma()?;
         let n_dim = u32::try_from(D.saturating_mul(2))
@@ -1264,7 +1265,7 @@ impl<'k> Kernel<'k> {
         };
         self.f.define_many(&mut self.body, dst, |dst| {
             let d_regs = dst.iter().map(|reg| RegF32 { id: reg.id }).collect();
-            issue(d_regs, n_dim, scale_d)
+            issue(Arc::new(d_regs), n_dim, scale_d)
         })
     }
 
