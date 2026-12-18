@@ -12,6 +12,7 @@ use crate::warp::rounds::*;
 use crate::warp::*;
 
 mod controls;
+pub mod descriptor;
 pub mod matrix;
 
 verus! {
