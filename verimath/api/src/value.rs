@@ -202,6 +202,17 @@ impl<'m, const R: usize> Value<'m, Real, R> {
 }
 
 impl<'m, D> Value<'m, D, 1> {
+    /// The zero-based coordinate of each element in this vector's domain.
+    /// This is a mathematical index, not a load from the vector.
+    pub fn indices(self) -> Value<'m, Int, 1> {
+        Value::new(
+            self.module,
+            self.shape,
+            self.check()
+                .and_then(|_| self.module.push(Expr::Coord { axis: 0 })),
+        )
+    }
+
     /// Evaluate this vector expression at `index` for each coordinate of the
     /// index vector. The index must be defined and in the producer's domain
     /// even when its formula is constant. Captured locals remain unchanged.
@@ -270,13 +281,8 @@ impl<'m> Value<'m, Real, 1> {
     /// Inclusive ordered sum through each output coordinate, with no seed.
     pub fn prefix_sum(self) -> Self {
         self.reduce_sum(self.shape, || {
-            let lhs = self.module.push(Expr::Coord { axis: 0 })?;
-            let rhs = self.module.push(Expr::IntLit { int_val: 1 })?;
-            self.module.push(Expr::Binary {
-                binary_op: BinaryOp::Add,
-                lhs,
-                rhs,
-            })
+            let i = self.indices();
+            (i + i.integer_like(1)).resolve()
         })
     }
 
