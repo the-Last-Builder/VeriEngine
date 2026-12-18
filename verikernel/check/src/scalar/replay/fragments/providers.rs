@@ -33,22 +33,16 @@ pub(in crate::scalar::replay) open spec fn collected(
     l: &CoreLaunch,
     lanes: Seq<State>,
     addr: Reg32,
-    store: bool,
     rows: Seq<(u32, u32)>,
 ) -> bool {
-    &&& lanes.len() == 32
-    &&& rows::layout(rows, store)
+    &&& lanes.len() == 32 && rows.len() == 32
     &&& forall|i: int| 0 <= i < 32 ==> provided(l, &lanes[i], addr, #[trigger] rows[i])
 }
 
-pub(in crate::scalar::replay) fn collect(
-    l: &CoreLaunch,
-    lanes: &[State],
-    addr: Reg32,
-    store: bool,
-) -> (out: Option<Vec<(u32, u32)>>)
+pub(in crate::scalar::replay) fn collect(l: &CoreLaunch, lanes: &[State], addr: Reg32) -> (out:
+    Option<Vec<(u32, u32)>>)
     ensures
-        out is Some ==> collected(l, lanes@, addr, store, out->Some_0@),
+        out is Some ==> collected(l, lanes@, addr, out->Some_0@),
 {
     if lanes.len() != 32 {
         return None;
@@ -64,9 +58,6 @@ pub(in crate::scalar::replay) fn collect(
     {
         let row = rows::provider(l, &lanes[rows.len()].addr, addr)?;
         rows.push(row);
-    }
-    if !rows::valid_layout(&rows, store) {
-        return None;
     }
     Some(rows)
 }
@@ -84,7 +75,8 @@ pub(in crate::scalar::replay) proof fn lemma_layout(
     rows: Seq<(u32, u32)>,
 ) -> (r: warp::SharedRange)
     requires
-        collected(l, lanes, addr, store, rows),
+        collected(l, lanes, addr, rows),
+        rows::layout(rows, store),
         admissible(l, p),
         full(pre),
         contexts.len() == 32,
@@ -173,24 +165,23 @@ mod tests {
     }
 
     #[test]
-    fn provider_order_preserves_repeated_loads_but_not_store_aliases() {
+    fn provider_snapshot_preserves_lane_order_and_repetitions() {
         let (_, l, mut lanes) = warp();
         let mut expected: Vec<_> = (0..32).rev().map(|i| (7, 16 * i)).collect();
-        assert_eq!(collect(&l, &lanes, ADDR, true).unwrap(), expected);
+        assert_eq!(collect(&l, &lanes, ADDR).unwrap(), expected);
         set_row(&l, &mut lanes[31], 7, expected[0].1);
         expected[31] = expected[0];
-        let snapshot = collect(&l, &lanes, ADDR, false).unwrap();
-        assert_eq!(collect(&l, &lanes, ADDR, true), None);
+        let snapshot = collect(&l, &lanes, ADDR).unwrap();
         assert!(shared::install_packed(&mut lanes[31].addr, ADDR));
         assert_eq!(snapshot, expected);
-        assert_eq!(collect(&l, &lanes, ADDR, false), None);
+        assert_eq!(collect(&l, &lanes, ADDR), None);
     }
 
     #[test]
     fn every_lane_must_still_hold_a_shared_address_in_the_requested_register() {
         let (s, l, mut lanes) = warp();
-        assert_eq!(collect(&l, &lanes[..31], ADDR, false), None);
-        assert_eq!(collect(&l, &lanes, Reg32 { id: u32::MAX }, false), None);
+        assert_eq!(collect(&l, &lanes[..31], ADDR), None);
+        assert_eq!(collect(&l, &lanes, Reg32 { id: u32::MAX }), None);
         let last = &mut lanes[31];
         address::step(
             &s,
@@ -202,26 +193,22 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(collect(&l, &lanes, ADDR, false), None);
+        assert_eq!(collect(&l, &lanes, ADDR), None);
         lanes[31].addr = address::empty(2, 0, 0);
-        assert_eq!(collect(&l, &lanes, ADDR, false), None);
+        assert_eq!(collect(&l, &lanes, ADDR), None);
         set_row(&l, &mut lanes[31], 7, 0);
-        assert!(collect(&l, &lanes, ADDR, false).is_some());
+        assert!(collect(&l, &lanes, ADDR).is_some());
         lanes.push(lane(&l, 0));
-        assert_eq!(collect(&l, &lanes, ADDR, false), None);
+        assert_eq!(collect(&l, &lanes, ADDR), None);
     }
 
     #[test]
-    fn one_foreign_misaligned_or_truncated_row_rejects_the_warp() {
+    fn one_misaligned_or_truncated_row_rejects_the_warp() {
         let (_, mut l, mut lanes) = warp();
-        for (region, offset) in [(91, 0), (7, 1)] {
-            set_row(&l, &mut lanes[31], region, offset);
-            assert_eq!(collect(&l, &lanes, ADDR, false), None);
-            assert_eq!(collect(&l, &lanes, ADDR, true), None);
-        }
+        set_row(&l, &mut lanes[31], 7, 1);
+        assert_eq!(collect(&l, &lanes, ADDR), None);
         set_row(&l, &mut lanes[31], 7, 0);
         l.shared_regions[1].count = 511;
-        assert_eq!(collect(&l, &lanes, ADDR, false), None);
-        assert_eq!(collect(&l, &lanes, ADDR, true), None);
+        assert_eq!(collect(&l, &lanes, ADDR), None);
     }
 }

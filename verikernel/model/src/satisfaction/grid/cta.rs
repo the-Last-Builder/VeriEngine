@@ -10,6 +10,8 @@ use crate::satisfaction::grouped::{
 };
 use crate::warp::rounds::WarpState;
 
+pub mod memory;
+
 verus! {
 
 /// Placement is a launch choice, not a successful-execution filter. Requests

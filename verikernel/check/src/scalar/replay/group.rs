@@ -1,12 +1,15 @@
 //! One fetch stream for a full physical warp. Each round advances all lanes
 //! from one reached snapshot or stops without claiming a joint execution.
 use super::*;
+use verikernel_model::launch::placement::*;
 use verikernel_model::satisfaction::grid::joint;
 use verikernel_model::warp::{
     self,
     rounds::{self, WarpState},
     shuffle::*,
 };
+
+pub(super) mod placed;
 
 verus! {
 
@@ -83,7 +86,7 @@ pub open spec fn returned(
         )
 }
 
-spec fn live(
+pub(super) open spec fn live(
     s: &OpSpec,
     inp: &InputState,
     contexts: Seq<ThreadContext>,
@@ -217,6 +220,7 @@ spec fn transfer(
     b: Seq<State>,
     pc: usize,
     dest: usize,
+    relative: bool,
 ) -> bool {
     let lines = k.module.lines@;
     match lines[pc as int] {
@@ -227,11 +231,13 @@ spec fn transfer(
             } else {
                 forall|i: int|
                     #![trigger b[i]]
-                    0 <= i < 32 ==> a[i].transfer(
-                        &k.contract,
+                    0 <= i < 32 ==> placed::lane_transfer(
+                        k,
+                        &a[i],
                         &b[i],
                         thread_coords(&k.launch, (g * 32 + i) as nat),
                         inst,
+                        relative,
                     )
             }
         },
@@ -256,13 +262,21 @@ proof fn lemma_ordinary(
     contexts: Seq<ThreadContext>,
     mem: Map<int, int>,
     pre: WarpState,
+    placement: Option<Placement>,
 ) -> (post: WarpState)
     requires
         a.len() == 32,
         b.len() == 32,
         pc < k.module.lines@.len(),
         static_f32(&k.contract),
-        transfer(k, g, a, b, pc, dest),
+        transfer(k, g, a, b, pc, dest, placement is Some),
+        placement matches Some(p) ==> admissible(&k.launch, p) && placed::addresses(
+            k,
+            p,
+            contexts,
+            a,
+            pre,
+        ),
         k.module.lines@[pc as int] matches FlatPtxLine::Inst { inst } ==> !(
         inst is ShflSyncBflyF32),
         rounds::participants(contexts),
@@ -276,13 +290,14 @@ proof fn lemma_ordinary(
             },
     ensures
         rounds::ordinary(k.module.lines@, contexts, n, pre, post),
+        placement matches Some(p) ==> placed::addresses(k, p, contexts, b, post),
         live(&k.contract, inp, contexts, b, dest, post),
 {
     hide(spec_step);
     hide(spec_step_mem_event);
     hide(ideal_step);
     hide(State::represents);
-    hide(State::transfer);
+    hide(placed::lane_transfer);
     hide(control::transfer);
     hide(f32_binding);
     let s = &k.contract;
@@ -307,11 +322,19 @@ proof fn lemma_ordinary(
         &&& ideal_step(lines, contexts[i], pre.threads[i], pre.ideals[i]) == Some(post.ideals[i])
         &&& post.threads[i].pc == dest
         &&& b[i].represents(s, inp, contexts[i], post.threads[i], post.ideals[i], post.traces[i])
+        &&& placement matches Some(p) ==> address::placed(
+            s,
+            &k.launch,
+            p,
+            &b[i].addr,
+            contexts[i],
+            post.threads[i],
+        )
     } by {
         match lines[pc as int] {
-            FlatPtxLine::Inst { inst } => lemma_step(
-                s,
-                &k.launch,
+            FlatPtxLine::Inst { inst } => placed::lemma_lane(
+                k,
+                placement,
                 &a[i],
                 &b[i],
                 inst,
@@ -324,21 +347,24 @@ proof fn lemma_ordinary(
                 lines,
                 n,
             ),
-            line => lemma_jump(
-                s,
-                &k.launch,
-                &a[i],
-                inp,
-                contexts[i],
-                pre.threads[i],
-                pre.ideals[i],
-                pre.traces[i],
-                lines,
-                n,
-                pc,
-                dest,
-                predicate(&a[i], line),
-            ),
+            line => {
+                reveal(State::represents);
+                lemma_jump(
+                    s,
+                    &k.launch,
+                    &a[i],
+                    inp,
+                    contexts[i],
+                    pre.threads[i],
+                    pre.ideals[i],
+                    pre.traces[i],
+                    lines,
+                    n,
+                    pc,
+                    dest,
+                    predicate(&a[i], line),
+                );
+            },
         }
     }
     post
@@ -355,12 +381,13 @@ proof fn lemma_collective(
     inp: &InputState,
     contexts: Seq<ThreadContext>,
     pre: WarpState,
+    relative: bool,
 ) -> (post: WarpState)
     requires
         a.len() == 32,
         b.len() == 32,
         pc < k.module.lines@.len(),
-        transfer(k, g, a, b, pc, dest),
+        transfer(k, g, a, b, pc, dest, relative),
         k.module.lines@[pc as int] == (FlatPtxLine::Inst { inst }),
         inst is ShflSyncBflyF32,
         contexts.len() == 32,
@@ -369,6 +396,7 @@ proof fn lemma_collective(
         forall|i: int| 0 <= i < 32 ==> spec_state_well_formed(#[trigger] pre.threads[i]),
     ensures
         rounds::collective(k.module.lines@, pre, post),
+        forall|i: int| 0 <= i < 32 ==> (#[trigger] b[i]).addr == a[i].addr,
         live(&k.contract, inp, contexts, b, dest, post),
 {
     hide(State::represents);
@@ -417,7 +445,7 @@ proof fn lemma_advance_group(
         b.len() == 32,
         pc < k.module.lines@.len(),
         prefix(k, g, a, pc, n),
-        transfer(k, g, a, b, pc, dest),
+        transfer(k, g, a, b, pc, dest, false),
     ensures
         prefix(k, g, b, dest, n + 1),
 {
@@ -454,7 +482,7 @@ proof fn lemma_advance_group(
             FlatPtxLine::Inst { inst } if inst is ShflSyncBflyF32 => {
                 lemma_grid_initial_state(s, &k.program, l, &inp, base, mem);
                 rounds::memory::lemma_prefix_memory(lines, contexts, init, n, pre);
-                lemma_collective(k, g, a, b, pc, dest, inst, &inp, contexts, pre)
+                lemma_collective(k, g, a, b, pc, dest, inst, &inp, contexts, pre, false)
             },
             _ => {
                 assert forall|i: int| 0 <= i < 32 implies {
@@ -475,14 +503,14 @@ proof fn lemma_advance_group(
                         base.scalar_choices,
                     );
                 }
-                lemma_ordinary(k, g, a, b, pc, dest, n, &inp, contexts, mem, pre)
+                lemma_ordinary(k, g, a, b, pc, dest, n, &inp, contexts, mem, pre, None)
             },
         };
         rounds::lemma_next(lines, contexts, init, n, pre, post);
     }
 }
 
-spec fn extracted(a: &State, r: &Run, n: usize) -> bool {
+pub(super) open spec fn extracted(a: &State, r: &Run, n: usize) -> bool {
     &&& r.steps == n
     &&& r.writes@ == a.writes@
     &&& r.values@ == a.values@
@@ -550,6 +578,7 @@ fn advance(
     lanes: &mut Vec<State>,
     coords: &[ThreadCoords; 32],
     pc: usize,
+    relative: bool,
     Ghost(g): Ghost<int>,
 ) -> (out: Result<usize, Stop>)
     requires
@@ -569,6 +598,7 @@ fn advance(
             final(lanes)@,
             pc,
             out->Ok_0,
+            relative,
         ),
 {
     let lines = &k.module.lines;
@@ -603,11 +633,25 @@ fn advance(
                         i <= j < 32 ==> #[trigger] lanes@[j] == before[j],
                     !collective ==> forall|j: int|
                         #![trigger lanes@[j]]
-                        0 <= j < i ==> before[j].transfer(s, &lanes@[j], coords@[j], *inst),
+                        0 <= j < i ==> placed::lane_transfer(
+                            k,
+                            &before[j],
+                            &lanes@[j],
+                            coords@[j],
+                            *inst,
+                            relative,
+                        ),
                 decreases 32 - i,
             {
                 if !collective {
-                    if let Err(stop) = lanes[i].advance(s, coords[i], inst, pc) {
+                    if let Err(stop) = placed::advance_lane(
+                        k,
+                        &mut lanes[i],
+                        coords[i],
+                        inst,
+                        pc,
+                        relative,
+                    ) {
                         return Err(stop);
                     }
                 }
@@ -663,7 +707,10 @@ fn advance(
     }
 }
 
-fn finish(mut lanes: Vec<State>, steps: usize, pc: usize) -> (out: Result<Vec<Run>, Stop>)
+pub(super) fn finish(mut lanes: Vec<State>, steps: usize, pc: usize) -> (out: Result<
+    Vec<Run>,
+    Stop,
+>)
     requires
         lanes@.len() == 32,
     ensures
@@ -701,6 +748,76 @@ fn finish(mut lanes: Vec<State>, steps: usize, pc: usize) -> (out: Result<Vec<Ru
     Ok(rows)
 }
 
+pub(super) fn initialize(k: &Prepared, g: u64) -> (out: Result<
+    (Vec<State>, [ThreadCoords; 32]),
+    Stop,
+>)
+    ensures
+        out is Ok ==> {
+            let (lanes, coords) = out->Ok_0;
+            let l = &k.launch;
+            let p = &k.program;
+            &&& grid_geometry(l)
+            &&& l.block[0] % 32 == 0
+            &&& g * 32 + 32 <= grid_threads(l)
+            &&& lanes@.len() == 32
+            &&& forall|i: int|
+                0 <= i < 32 ==> #[trigger] coords@[i] == thread_coords(l, (g * 32 + i) as nat)
+            &&& forall|i: int|
+                0 <= i < 32 ==> {
+                    let a = #[trigger] lanes@[i];
+                    &&& address::blank(&a.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count)
+                    &&& static_f32(&k.contract) ==> a.prefix(&k.contract, p, l, coords@[i], 0, 0)
+                }
+        },
+{
+    let l = &k.launch;
+    let Ok(count) = crate::scalar::threads(l) else {
+        return Err(Stop::Control { pc: 0 });
+    };
+    if l.block[0] % 32 != 0 || g > u64::MAX / 32 || g * 32 >= count {
+        return Err(Stop::Control { pc: 0 });
+    }
+    proof {
+        joint::lemma_members(l, arbitrary(), |_: nat, _: nat| 0int, g as int);
+    }
+    let mut coords = [unit_coords();32];
+    let mut lanes = Vec::<State>::with_capacity(32);
+    let p = &k.program;
+    while lanes.len() < 32
+        invariant
+            lanes@.len() <= 32,
+            l == &k.launch,
+            p == &k.program,
+            grid_geometry(l),
+            l.block[0] % 32 == 0,
+            g * 32 + 32 <= grid_threads(l) <= u64::MAX,
+            forall|j: int|
+                0 <= j < lanes@.len() ==> #[trigger] coords@[j] == thread_coords(
+                    l,
+                    (g * 32 + j) as nat,
+                ),
+            forall|j: int|
+                0 <= j < lanes@.len() ==> {
+                    let a = #[trigger] lanes@[j];
+                    &&& address::blank(&a.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count)
+                    &&& static_f32(&k.contract) ==> a.prefix(&k.contract, p, l, coords@[j], 0, 0)
+                },
+        decreases 32 - lanes.len(),
+    {
+        let i = lanes.len();
+        let Some(c) = coordinates(l, g * 32 + i as u64) else {
+            return Err(Stop::Control { pc: 0 });
+        };
+        let Some(a) = State::new(&k.contract, p, l, c) else {
+            return Err(Stop::RegisterLimit);
+        };
+        coords[i] = c;
+        lanes.push(a);
+    }
+    Ok((lanes, coords))
+}
+
 /// `g` is the global warp number. Fuel is the common per-lane fetch limit,
 /// so no product of the fetched count and the width is needed here.
 pub(in crate::scalar) fn replay(guide: &mut Guide, k: &Prepared, g: u64, limit: usize) -> (out:
@@ -727,49 +844,8 @@ pub(in crate::scalar) fn replay(guide: &mut Guide, k: &Prepared, g: u64, limit: 
             &&& returned(&k.contract, &k.program, &k.launch, g as int, rows)
         },
 {
-    let l = &k.launch;
     let lines = &k.module.lines;
-    proof {
-        lemma_grid_threads(l);
-        joint::lemma_members(l, arbitrary(), |_: nat, _: nat| 0int, g as int);
-    }
-    let mut coords = [unit_coords();32];
-    let mut lanes = Vec::<State>::with_capacity(32);
-    let mut i = 0usize;
-    while i < 32
-        invariant
-            i == lanes@.len() <= 32,
-            l == &k.launch,
-            lines == &k.module.lines,
-            lines@ == kernel_lines(&k.program),
-            k.jumps.bound(lines@),
-            guide.sound(&k.contract),
-            grid_geometry(l),
-            l.block[0] % 32 == 0,
-            g * 32 + 32 <= grid_threads(l) <= u64::MAX,
-            static_f32(&k.contract),
-            forall|j: int|
-                0 <= j < i ==> #[trigger] coords@[j] == thread_coords(l, (g * 32 + j) as nat),
-            forall|j: int|
-                0 <= j < i ==> #[trigger] lanes@[j].prefix(
-                    &k.contract,
-                    &k.program,
-                    l,
-                    thread_coords(l, (g * 32 + j) as nat),
-                    0,
-                    0,
-                ),
-        decreases 32 - i,
-    {
-        if let Some(c) = coordinates(l, g * 32 + i as u64) {
-            let Some(a) = State::new(&k.contract, &k.program, l, c) else {
-                return Err(Stop::RegisterLimit);
-            };
-            coords[i] = c;
-            lanes.push(a);
-        }
-        i += 1;
-    }
+    let (mut lanes, coords) = initialize(k, g)?;
     proof {
         lemma_begin(k, g as int, lanes@);
     }
@@ -804,7 +880,7 @@ pub(in crate::scalar) fn replay(guide: &mut Guide, k: &Prepared, g: u64, limit: 
             }
             return Ok(rows);
         }
-        let dest = advance(guide, k, &mut lanes, &coords, pc, Ghost(g as int))?;
+        let dest = advance(guide, k, &mut lanes, &coords, pc, false, Ghost(g as int))?;
         proof {
             lemma_advance_group(k, g as int, before, lanes@, pc, dest, steps as nat);
         }
@@ -858,6 +934,118 @@ mod tests {
             module,
             ptx,
         }
+    }
+
+    #[test]
+    fn placed_aliases_clear_only_redefined_pairs() {
+        use address::shared::{install_base, install_packed, relative};
+        use verikernel_model::launch::{CoreSharedDecl, SharedElemKind};
+
+        let copy = Reg32 { id: 2 };
+        let untouched = Reg32 { id: 3 };
+        let mut p = program(vec![
+            ReadSpecial {
+                dst_r: LIMIT,
+                reg: SpecialReg::LaneId,
+            },
+            AddU32 {
+                dst_r: R,
+                lhs_r: LIMIT,
+                rhs_u32: U32Operand::Reg { reg: R },
+            },
+            MovU32 {
+                dst_r: copy,
+                src_u32: U32Operand::Reg { reg: R },
+            },
+            MadLoU32 {
+                dst_r: copy,
+                a_r: LIMIT,
+                b_u32: U32Operand::Imm { val: 2 },
+                c_r: copy,
+            },
+            AddU32 {
+                dst_r: LIMIT,
+                lhs_r: LIMIT,
+                rhs_u32: U32Operand::Imm { val: 4 },
+            },
+            AddU32 {
+                dst_r: R,
+                lhs_r: R,
+                rhs_u32: U32Operand::Reg { reg: LIMIT },
+            },
+            MovU32 {
+                dst_r: R,
+                src_u32: U32Operand::Reg { reg: untouched },
+            },
+        ]);
+        p.reg_r_count = 4;
+        let mut k = lowered(p);
+        k.launch.static_smem_bytes = 128;
+        k.launch.shared_regions.push(CoreSharedDecl {
+            region_id: 7,
+            name: b"tile".to_vec(),
+            align_bytes: 16,
+            elem_bytes: 1,
+            count: 128,
+            is_extern: false,
+            elem_kind: SharedElemKind::B8,
+        });
+        let coords = std::array::from_fn(|i| coordinates(&k.launch, 32 + i as u64).unwrap());
+        let mut lanes: Vec<_> = coords
+            .iter()
+            .map(|c| {
+                let mut a = State::new(&k.contract, &k.program, &k.launch, *c).unwrap();
+                assert!(install_base(&k.launch, &mut a.addr, R, 7));
+                for dst in [LIMIT, copy, untouched] {
+                    assert!(install_packed(&mut a.addr, dst));
+                }
+                a
+            })
+            .collect();
+        let x = float::immediate(1f32.to_bits()).unwrap();
+        let mut pairs = vec![vec![None, Some([x; 2]), Some([x; 2]), Some([x; 2])]; 32];
+        let mut guide = Guide::empty();
+        for pc in 0..6 {
+            assert_eq!(
+                placed::advance(
+                    &mut guide,
+                    &k,
+                    &mut lanes,
+                    &mut pairs,
+                    &coords,
+                    pc,
+                    Ghost::assume_new()
+                ),
+                Ok(pc + 1)
+            );
+            for pair in &pairs {
+                assert!(pair[1].is_none());
+                assert_eq!(pair[2].is_some(), pc < 2);
+                assert!(pair[3].is_some());
+            }
+        }
+        for (i, a) in lanes.iter().enumerate() {
+            assert_eq!(
+                relative(&k.launch, &a.addr, R, 1),
+                Some((7, 2 * i as u32 + 4))
+            );
+            assert_eq!(
+                relative(&k.launch, &a.addr, copy, 1),
+                Some((7, 3 * i as u32))
+            );
+        }
+        assert_eq!(
+            placed::advance(
+                &mut guide,
+                &k,
+                &mut lanes,
+                &mut pairs,
+                &coords,
+                6,
+                Ghost::assume_new()
+            ),
+            Err(Stop::Address { pc: 6 })
+        );
     }
 
     fn butterfly(offset: u32, trips: u32) -> KernelProgram {

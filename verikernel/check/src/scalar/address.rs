@@ -845,10 +845,10 @@ mod tests {
         for packed in [false, true] {
             if packed {
                 assert!(shared::install_packed(&mut bank, R));
-                assert_eq!(shared::relative(&l, &bank, R), None);
+                assert_eq!(shared::relative(&l, &bank, R, 1), None);
             } else {
                 assert!(shared::install_base(&l, &mut bank, R, 7));
-                assert_eq!(shared::relative(&l, &bank, R), Some((7, 0)));
+                assert_eq!(shared::relative(&l, &bank, R, 1), Some((7, 0)));
             }
             for inst in [
                 SetpU32 {
@@ -901,7 +901,7 @@ mod tests {
         assert_eq!(read_r(&bank, reg), None);
         assert!(shared::install_base(&l, &mut bank, R, 91));
         step(&s, &mut bank, unit_coords(), &init).unwrap();
-        assert_eq!(shared::relative(&l, &bank, R), None);
+        assert_eq!(shared::relative(&l, &bank, R, 1), None);
         assert_eq!(read_r(&bank, reg), Some(1));
     }
 
@@ -945,7 +945,7 @@ mod tests {
             (add(imm(1)), 13),
         ] {
             assert!(shared::step(&l, &mut bank, &inst));
-            assert_eq!(shared::relative(&l, &bank, R), Some((91, offset)));
+            assert_eq!(shared::relative(&l, &bank, R, 1), Some((91, offset)));
         }
         let reverse = AddU32 {
             dst_r: index,
@@ -953,7 +953,7 @@ mod tests {
             rhs_u32: reg(R),
         };
         assert!(shared::step(&l, &mut bank, &reverse));
-        assert_eq!(shared::relative(&l, &bank, index), Some((91, 15)));
+        assert_eq!(shared::relative(&l, &bank, index, 1), Some((91, 15)));
         assert_eq!(read_r(&bank, reg(index)), None);
         assert!(shared::step(
             &l,
@@ -967,7 +967,7 @@ mod tests {
         load_index(&mut bank, 1 << 31);
         for inst in [add(imm(1)), add(imm(u32::MAX)), mad(imm(2)), mad(imm(1))] {
             assert!(!shared::step(&l, &mut bank, &inst));
-            assert_eq!(shared::relative(&l, &bank, R), Some((91, 15)));
+            assert_eq!(shared::relative(&l, &bank, R, 1), Some((91, 15)));
         }
         assert!(shared::install_packed(&mut bank, index));
         assert!(!shared::step(&l, &mut bank, &add(reg(index))));
@@ -979,7 +979,7 @@ mod tests {
         let mut l = launch();
         let mut bank = empty(2, 0, 0);
         let bad = Reg32 { id: 2 };
-        assert_eq!(shared::relative(&l, &bank, bad), None);
+        assert_eq!(shared::relative(&l, &bank, bad, 1), None);
         assert!(!shared::install_packed(&mut bank, bad));
         assert!(!shared::install_base(&l, &mut bank, bad, 91));
         assert!(shared::install_base(&l, &mut bank, R, 91));
@@ -992,7 +992,9 @@ mod tests {
             }
         ));
         assert!(!shared::install_base(&l, &mut bank, R, 1));
-        assert_eq!(shared::relative(&l, &bank, R), Some((91, 0)));
+        assert_eq!(shared::relative(&l, &bank, R, 1), Some((91, 0)));
+        assert_eq!(shared::relative(&l, &bank, R, 0), None);
+        assert_eq!(shared::relative(&l, &bank, R, u32::MAX), None);
         l.shared_regions[0].is_extern = true;
         assert!(!shared::install_base(&l, &mut bank, R, 91));
         l.shared_regions[0].is_extern = false;
@@ -1001,7 +1003,7 @@ mod tests {
         l.shared_regions[0].elem_kind = SharedElemKind::B8;
         l.shared_regions[0].count = 0;
         assert!(!shared::install_base(&l, &mut bank, R, 91));
-        assert_eq!(shared::relative(&l, &bank, R), None);
+        assert_eq!(shared::relative(&l, &bank, R, 1), None);
     }
 
     #[test]

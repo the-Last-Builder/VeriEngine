@@ -17,10 +17,15 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
+pub(super) mod base;
+pub(super) mod banks;
 pub mod fragments;
 pub mod group;
 pub mod epochs;
+pub(super) mod service;
+pub(super) mod matrix;
 mod shuffle;
+pub(super) mod numerical;
 
 verus! {
 
@@ -134,6 +139,7 @@ impl State {
         Self,
     >)
         ensures
+            out is Some ==> address::blank(&out->Some_0.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count),
             out is Some && static_f32(s) ==> out->Some_0.prefix(s, p, l, coords, 0, 0),
     {
         if p.reg_r_count > 4096 || p.reg_rd_count > 4096 || p.reg_f_count > 4096 || p.reg_p_count
@@ -286,6 +292,10 @@ proof fn lemma_step(
             };
             &&& post.pc == pre.pc + 1
             &&& b.represents(s, inp, ctx, post, u, trace)
+            &&& forall|p: verikernel_model::launch::placement::Placement| #[trigger]
+                address::placed(s, l, p, &a.addr, ctx, pre) ==> address::placed(
+                    s, l, p, &b.addr, ctx, post,
+                )
         }),
 {
     hide(spec_step);
@@ -328,6 +338,11 @@ proof fn lemma_step(
             n,
             events,
         );
+        assert(post.r == pre.r) by {
+            reveal(spec_step_mem_event);
+            assert(inst is LdGlobalF32 || inst is StGlobalF32);
+            reveal(spec_step);
+        }
     } else {
         if registers::transfer(a.bank@, b.bank@, inst) && a.addr == b.addr && a.writes@ == b.writes@
             && a.values@ == b.values@ {
