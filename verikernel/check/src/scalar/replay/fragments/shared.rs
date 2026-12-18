@@ -7,6 +7,7 @@ use vstd::prelude::*;
 
 pub mod addresses;
 pub mod events;
+pub mod gather;
 
 verus! {
 
@@ -293,9 +294,9 @@ impl Shared {
             old(self).valid(),
         ensures
             final(self).valid(),
+            out is Some <==> available(old(self).view(), key, k, true),
             out is Some ==> {
                 let m = old(self).view();
-                &&& available(m, key, k, true)
                 &&& m.dom().contains(key) && out == Some(m[key].data)
                 &&& final(self).view() == m.insert(
                     key,
@@ -398,21 +399,9 @@ impl Shared {
         if !Self::layout(keys, false) {
             return None;
         }
-        let mut rows = Vec::with_capacity(32);
-        while rows.len() < 32
-            invariant
-                self.valid(),
-                prefix(old(self).view(), self.view(), keys@, rows@, k, true, rows.len() as int),
-            decreases 32 - rows.len(),
-        {
-            let ghost before = self.view();
-            let i = rows.len();
-            let data = self.read(keys[i], k)?;
-            rows.push(data);
-            proof {
-                assert(prefix(old(self).view(), before, keys@, rows@, k, true, i as int));
-                lemma_more(old(self).view(), before, keys@, rows@, k, true, i as int);
-            }
+        let rows = self.gather(keys, k)?;
+        proof {
+            assert(keys@.take(32) == keys@);
         }
         Some(rows)
     }
@@ -472,6 +461,69 @@ mod tests {
         assert!(s.load(&mixed, 1).is_none());
         assert!(s.load(&extra, 1).is_none());
         assert!(s.store(&a, &data, 1));
+    }
+
+    #[test]
+    fn gather_preserves_order_across_regions_and_overlapping_operands() {
+        let mut s = Shared::empty();
+        assert!(s.gather(&[], 0).unwrap().is_empty());
+        let mut a = Vec::new();
+        for id in 0..4 {
+            let block = keys(id);
+            assert!(s.store(&block, &data(id), 0));
+            a.extend(block);
+        }
+        a.reverse();
+        a.extend([a[0], a[0], a[67]]);
+        let rows = s.gather(&a, 1).unwrap();
+        assert_eq!(rows.len(), a.len());
+        for (source, row) in (0..128).rev().chain([127, 127, 60]).zip(&rows) {
+            for (col, half) in row.iter().enumerate() {
+                assert_eq!(
+                    half.ideal.variable,
+                    Some(Cell {
+                        buffer: (source / 32) as u32,
+                        index: ((source % 32) * 8 + col) as u32,
+                    })
+                );
+            }
+        }
+        let b = s.gather(&[a[67], a[0]], 1).unwrap();
+        assert_eq!(b[0][7].ideal.variable, rows[67][7].ideal.variable);
+        assert_eq!(b[1][0].ideal.variable, rows[0][0].ideal.variable);
+    }
+
+    #[test]
+    fn gather_orders_reuse_and_frames_unread_rows() {
+        let mut s = Shared::empty();
+        let a = keys(0);
+        let b = keys(1);
+        assert!(s.store(&a, &data(0), 1));
+        assert!(s.store(&b, &data(1), 1));
+        assert!(s.gather(&[a[0]], 1).is_none());
+        assert!(s.gather(&[a[0]], 0).is_none());
+        assert!(s.gather(&[a[0], a[0]], 2).is_some());
+        assert!(s.gather(&[a[0]], 1).is_none());
+        assert!(!s.store(&a, &data(0), 2));
+        assert!(s.store(&b, &data(2), 2));
+        assert!(s.gather(&[a[0], b[0]], 2).is_none());
+        assert!(s.store(&a, &data(3), 3));
+        assert!(s.gather(&[b[0], (2, 0)], 3).is_none());
+        let next = s.gather(&[a[0], b[0]], 4).unwrap();
+        assert_eq!(
+            next[0][0].ideal.variable,
+            Some(Cell {
+                buffer: 3,
+                index: 0
+            })
+        );
+        assert_eq!(
+            next[1][0].ideal.variable,
+            Some(Cell {
+                buffer: 2,
+                index: 0
+            })
+        );
     }
 
     #[test]
