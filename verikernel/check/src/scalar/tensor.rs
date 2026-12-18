@@ -4,7 +4,7 @@ use super::float::packed::*;
 use super::float::*;
 use verikernel_model::hardware::tensor::{feasibility::*, *};
 use verikernel_model::launch::TargetArch;
-use verimath_check::numerics::affine::{self, Cell};
+use verimath_check::numerics::affine::{self, Affine, Cell};
 use verimath_check::numerics::{core_dy_zero, exact, CoreDy};
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
@@ -101,17 +101,72 @@ proof fn product(u: real, v: real, x: real, y: real, a: real, b: real, e: real, 
     assert(u * v - x * y == u * (v - y) + v * (u - x) - (u - x) * (v - y)) by (nonlinear_arith);
 }
 
+fn fold_pairs(a: &[Float], b: &[Float], seed: &Float) -> (out: Option<Affine>)
+    requires
+        a.len() == b.len(),
+    ensures
+        out is Some ==> forall|at: spec_fn(Cell) -> real| #[trigger]
+            affine::eval(out->Some_0, at) == ideal(a@, b@, *seed, a.len() as nat, at),
+{
+    let mut acc = seed.ideal;
+    let mut n = 0usize;
+    while n < a.len()
+        invariant
+            a.len() == b.len(),
+            n <= a.len(),
+            forall|at: spec_fn(Cell) -> real| #[trigger]
+                affine::eval(acc, at) == ideal(a@, b@, *seed, n as nat, at),
+        decreases a.len() - n,
+    {
+        let pair = affine::mul(a[n].ideal, b[n].ideal)?;
+        let next = affine::add(acc, pair)?;
+        proof {
+            assert forall|at: spec_fn(Cell) -> real| #[trigger]
+                affine::eval(next, at) == ideal(a@, b@, *seed, (n + 1) as nat, at) by {
+                assert(affine::eval(next, at) == affine::eval(acc, at) + affine::eval(pair, at));
+            }
+        }
+        acc = next;
+        n += 1;
+    }
+    Some(acc)
+}
+
+// C may cancel the first pair, so keep the original fold. Conversely, a run
+// preceding C may be adjacent only once the whole segment has been formed.
+// Reassociate only the real sum; the numerical pass always starts at C.
+fn accumulate(a: &[Float], b: &[Float], c: &Float) -> (out: Option<Affine>)
+    requires
+        a.len() == b.len(),
+    ensures
+        out is Some ==> forall|at: spec_fn(Cell) -> real| #[trigger]
+            affine::eval(out->Some_0, at) == ideal(a@, b@, *c, a.len() as nat, at),
+{
+    if let Some(r) = fold_pairs(a, b, c) {
+        return Some(r);
+    }
+    let z = core_dy_zero();
+    let zero = Float { ideal: affine::constant(z), bound: z, error: z };
+    let segment = fold_pairs(a, b, &zero)?;
+    let r = affine::add(c.ideal, segment)?;
+    proof {
+        assert(0real / 1real == 0real) by (nonlinear_arith);
+        assert forall|at: spec_fn(Cell) -> real| #[trigger]
+            affine::eval(r, at) == ideal(a@, b@, *c, a.len() as nat, at) by {
+            assert(affine::eval(zero.ideal, at) == 0real);
+            assert(affine::eval(segment, at) == ideal(a@, b@, zero, a.len() as nat, at));
+            assert(affine::eval(r, at) == affine::eval(c.ideal, at) + affine::eval(segment, at));
+        }
+    }
+    Some(r)
+}
+
 // No hardware rounding here. The temporary bound is the sum of magnitudes,
 // not a bound obtained by taking the absolute value after cancellation.
-fn extend(prev: Float, a: Float, b: Float) -> (out: Option<Float>)
+fn extend(bound: CoreDy, error: CoreDy, a: Float, b: Float) -> (out: Option<(CoreDy, CoreDy)>)
     ensures
         out is Some ==> {
             let r = out->Some_0;
-            &&& forall|at: spec_fn(Cell) -> real| #[trigger]
-                affine::eval(r.ideal, at) == affine::eval(prev.ideal, at) + affine::eval(
-                    a.ideal,
-                    at,
-                ) * affine::eval(b.ideal, at)
             &&& forall|at: spec_fn(Cell) -> real, i: u16, j: u16| #[trigger]
                 bf16_models(a, at, i, affine::eval(a.ideal, at)) && #[trigger] bf16_models(
                     b,
@@ -121,30 +176,20 @@ fn extend(prev: Float, a: Float, b: Float) -> (out: Option<Float>)
                 ) ==> {
                     let u = Storage::Bf16.decode(i as int);
                     let v = Storage::Bf16.decode(j as int);
-                    &&& real_dy(prev.bound) + abs(u) * abs(v) <= real_dy(r.bound)
-                    &&& real_dy(prev.error) + abs(
+                    &&& real_dy(bound) + abs(u) * abs(v) <= real_dy(r.0)
+                    &&& real_dy(error) + abs(
                         u * v - affine::eval(a.ideal, at) * affine::eval(b.ideal, at),
-                    ) <= real_dy(r.error)
+                    ) <= real_dy(r.1)
                 }
         },
 {
     if a.error.m < 0 || b.error.m < 0 || a.bound.m < 0 || b.bound.m < 0 {
         return None;
     }
-    let pair = affine::mul(a.ideal, b.ideal)?;
-    let ideal = affine::add(prev.ideal, pair)?;
-    let bound = add_up(prev.bound, mul_up(a.bound, b.bound)?)?;
+    let next_bound = add_up(bound, mul_up(a.bound, b.bound)?)?;
     let linear = add_up(mul_up(a.bound, b.error)?, mul_up(b.bound, a.error)?)?;
-    let error = add_up(prev.error, add_up(linear, mul_up(a.error, b.error)?)?)?;
+    let next_error = add_up(error, add_up(linear, mul_up(a.error, b.error)?)?)?;
     proof {
-        assert forall|at: spec_fn(Cell) -> real| #[trigger]
-            affine::eval(ideal, at) == affine::eval(prev.ideal, at) + affine::eval(a.ideal, at)
-                * affine::eval(b.ideal, at) by {
-            assert(affine::eval(ideal, at) == affine::eval(prev.ideal, at) + affine::eval(
-                pair,
-                at,
-            ));
-        }
         assert forall|at: spec_fn(Cell) -> real, i: u16, j: u16| #[trigger]
             bf16_models(a, at, i, affine::eval(a.ideal, at)) && #[trigger] bf16_models(
                 b,
@@ -154,10 +199,9 @@ fn extend(prev: Float, a: Float, b: Float) -> (out: Option<Float>)
             ) implies {
             let u = Storage::Bf16.decode(i as int);
             let v = Storage::Bf16.decode(j as int);
-            &&& real_dy(prev.bound) + abs(u) * abs(v) <= real_dy(bound)
-            &&& real_dy(prev.error) + abs(
-                u * v - affine::eval(a.ideal, at) * affine::eval(b.ideal, at),
-            ) <= real_dy(error)
+            &&& real_dy(bound) + abs(u) * abs(v) <= real_dy(next_bound)
+            &&& real_dy(error) + abs(u * v - affine::eval(a.ideal, at) * affine::eval(b.ideal, at))
+                <= real_dy(next_error)
         } by {
             product(
                 Storage::Bf16.decode(i as int),
@@ -171,17 +215,7 @@ fn extend(prev: Float, a: Float, b: Float) -> (out: Option<Float>)
             );
         }
     }
-    Some(Float { ideal, bound, error })
-}
-
-spec fn prefix(a: Seq<Float>, b: Seq<Float>, c: Float, n: nat, r: Float) -> bool {
-    &&& forall|at: spec_fn(Cell) -> real| #[trigger]
-        affine::eval(r.ideal, at) == ideal(a, b, c, n, at)
-    &&& forall|at: spec_fn(Cell) -> real, words: Bf16Dot| #[trigger]
-        operands(a, b, c, at, words) ==> {
-            &&& words.decoded(n).mag <= real_dy(r.bound)
-            &&& abs(words.decoded(n).x - affine::eval(r.ideal, at)) <= real_dy(r.error)
-        }
+    Some((next_bound, next_error))
 }
 
 /// `None` means insufficient headroom, unrepresentable ideal or failed bound
@@ -193,7 +227,9 @@ pub fn dot(arch: TargetArch, a: &[Float], b: &[Float], c: Float) -> (out: Option
     if a.len() != 16 || b.len() != 16 || c.bound.m < 0 || c.error.m < 0 {
         return None;
     }
-    let mut acc = c;
+    let sum = accumulate(a, b, &c)?;
+    let mut mag = c.bound;
+    let mut inherited = c.error;
     let mut ma = core_dy_zero();
     let mut mb = ma;
     let mut n = 0usize;
@@ -201,37 +237,40 @@ pub fn dot(arch: TargetArch, a: &[Float], b: &[Float], c: Float) -> (out: Option
         invariant
             a.len() == b.len() == 16,
             n <= 16,
-            prefix(a@, b@, c, n as nat, acc),
+            forall|at: spec_fn(Cell) -> real, words: Bf16Dot| #[trigger]
+                operands(a@, b@, c, at, words) ==> {
+                    &&& words.decoded(n as nat).mag <= real_dy(mag)
+                    &&& abs(words.decoded(n as nat).x - ideal(a@, b@, c, n as nat, at)) <= real_dy(
+                        inherited,
+                    )
+                },
             forall|i: int| 0 <= i < n ==> real_dy(#[trigger] a@[i].bound) <= real_dy(ma),
             forall|i: int| 0 <= i < n ==> real_dy(#[trigger] b@[i].bound) <= real_dy(mb),
         decreases 16 - n,
     {
         let x = a[n];
         let y = b[n];
-        let next = extend(acc, x, y)?;
+        let (next_mag, next_error) = extend(mag, inherited, x, y)?;
         ma = radius::upper(ma, x.bound);
         mb = radius::upper(mb, y.bound);
         proof {
             let k = (n + 1) as nat;
-            assert forall|at: spec_fn(Cell) -> real| #[trigger]
-                affine::eval(next.ideal, at) == ideal(a@, b@, c, k, at) by {
-                assert(affine::eval(acc.ideal, at) == ideal(a@, b@, c, n as nat, at));
-            }
             assert forall|at: spec_fn(Cell) -> real, words: Bf16Dot| #[trigger]
                 operands(a@, b@, c, at, words) implies {
-                &&& words.decoded(k).mag <= real_dy(next.bound)
-                &&& abs(words.decoded(k).x - affine::eval(next.ideal, at)) <= real_dy(next.error)
+                &&& words.decoded(k).mag <= real_dy(next_mag)
+                &&& abs(words.decoded(k).x - ideal(a@, b@, c, k, at)) <= real_dy(next_error)
             } by {
                 assert(bf16_models(x, at, words.a[n as int], affine::eval(x.ideal, at)));
                 assert(bf16_models(y, at, words.b[n as int], affine::eval(y.ideal, at)));
             }
         }
-        acc = next;
+        mag = next_mag;
+        inherited = next_error;
         n += 1;
     }
-    let (radius, bound) = radius::checked(arch, acc.bound, ma, mb)?;
-    let error = add_up(acc.error, radius)?;
-    let r = Float { ideal: acc.ideal, bound, error };
+    let (radius, bound) = radius::checked(arch, mag, ma, mb)?;
+    let error = add_up(inherited, radius)?;
+    let r = Float { ideal: sum, bound, error };
     proof {
         assert forall|at: spec_fn(Cell) -> real, words: Bf16Dot| #[trigger]
             operands(a@, b@, c, at, words) implies {
@@ -321,6 +360,118 @@ mod tests {
             // Includes the first update's error as well as the second radius.
             assert!(dy_lt(dy(3, -17), second.error) && dy_lt(second.error, dy(1, -14)));
         }
+    }
+
+    fn reference(start: u32, len: u32, bias: i128) -> Affine {
+        Affine {
+            variable: Some(Cell {
+                buffer: 4,
+                index: 3 * start,
+            }),
+            run: affine::Run {
+                last: len - 1,
+                stride: 3,
+                pair: Some((
+                    Cell {
+                        buffer: 7,
+                        index: 5 * start,
+                    },
+                    5,
+                )),
+            },
+            scale: dy(1, 0),
+            bias: dy(bias, 0),
+        }
+    }
+
+    #[test]
+    fn adjacent_segments_preserve_the_ideal_but_not_the_rounding_order() {
+        let a = axis(4, 7, 3);
+        let b = axis(7, 7, 5);
+        let x = axis(4, 23, 3).map(|v| Float {
+            bound: dy(16, 0),
+            error: dy(1, -8),
+            ..v
+        });
+        let y = axis(7, 23, 5);
+        let c = imm(0x3f800000);
+        let expected = reference(7, 32, 1);
+        for arch in [TargetArch::Sm90a, TargetArch::Sm120a] {
+            let early = dot(arch, &a, &b, c).unwrap();
+            let late = dot(arch, &x, &y, c).unwrap();
+            let forward = dot(arch, &x, &y, early).unwrap();
+            let backward = dot(arch, &a, &b, late).unwrap();
+            assert!(affine::equivalent(forward.ideal, expected));
+            assert!(affine::equivalent(backward.ideal, expected));
+            // The first step's radius contributes to both the inherited
+            // error and the magnitude used by the second step.
+            assert!(dy_lt(forward.error, backward.error));
+            assert!(dy_lt(forward.bound, backward.bound));
+            assert!(dy_lt(late.error, backward.error));
+            // Renumbering the smaller segment to follow C must not change
+            // any numerical work, including inherited error.
+            let after = dot(arch, &axis(4, 39, 3), &axis(7, 39, 5), late).unwrap();
+            assert_eq!(backward.error, after.error);
+            assert_eq!(backward.bound, after.bound);
+        }
+    }
+
+    #[test]
+    fn a_gap_wrong_partner_or_repeated_tile_never_matches_the_reference() {
+        let arch = TargetArch::Sm90;
+        let a = axis(4, 23, 3);
+        let b = axis(7, 23, 5);
+        let c = dot(arch, &a, &b, imm(0x3f800000)).unwrap();
+        let expected = reference(7, 32, 1);
+        for (i, j) in [(6, 6), (7, 6), (7, 23)] {
+            let result = dot(arch, &axis(4, i, 3), &axis(7, j, 5), c);
+            assert!(!result.is_some_and(|r| affine::equivalent(r.ideal, expected)));
+        }
+        // Repeating a valid instruction is representable, but counts twice.
+        let repeated = dot(arch, &a, &b, c).unwrap();
+        assert!(!affine::equivalent(repeated.ideal, expected));
+        let twice = Affine {
+            scale: dy(2, 0),
+            ..reference(23, 16, 1)
+        };
+        assert!(affine::equivalent(repeated.ideal, twice));
+    }
+
+    #[test]
+    fn cancelling_the_first_pair_allows_an_unrelated_remaining_run() {
+        let mut a = axis(4, 7, 3);
+        let b = axis(7, 7, 5);
+        a[0] = axis(9, 2, 1)[0];
+        let pair = affine::mul(a[0].ideal, b[0].ideal).unwrap();
+        let c = Float {
+            ideal: affine::sub(imm(0).ideal, pair).unwrap(),
+            ..imm(0x3f800000)
+        };
+        let r = dot(TargetArch::Sm120, &a, &b, c).unwrap();
+        assert!(affine::equivalent(r.ideal, reference(8, 15, 0)));
+        assert!(dy_lt(dy(17, 0), r.bound));
+    }
+
+    #[test]
+    fn adjoining_a_preceding_segment_still_requires_headroom() {
+        let arch = TargetArch::Sm120a;
+        let left = |start| {
+            axis(4, start, 3).map(|v| Float {
+                bound: dy(1, 61),
+                ..v
+            })
+        };
+        let right = |start| {
+            axis(7, start, 5).map(|v| Float {
+                bound: dy(1, 62),
+                ..v
+            })
+        };
+        // Each 16-term segment alone has magnitude 2^127.
+        let late = dot(arch, &left(23), &right(23), imm(0)).unwrap();
+        let early = dot(arch, &left(7), &right(7), imm(0)).unwrap();
+        assert!(dot(arch, &left(7), &right(7), late).is_none());
+        assert!(dot(arch, &left(23), &right(23), early).is_none());
     }
 
     #[test]
