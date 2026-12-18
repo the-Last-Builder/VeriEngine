@@ -470,7 +470,7 @@ pub proof fn lemma_satisfied(
 {
     hide(spec_valid);
     hide(kernel_program_valid);
-    hide(f32_parameters);
+    hide(vector_parameters);
     hide(cta::execution);
     hide(cta::configured);
     hide(f32_binding);

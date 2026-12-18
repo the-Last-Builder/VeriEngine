@@ -2,6 +2,7 @@
 //! model condition on the committed events, not a property of the last views.
 //! `isolated_returns` fixes common parameters as well as each return length.
 use super::*;
+use crate::effects::element::ownership as cells;
 use crate::global_effects::*;
 use crate::ideal::grid::*;
 use crate::ideal::views::*;
@@ -392,8 +393,15 @@ pub proof fn lemma_projected_observation(
         ({
             let actual = projected_traces(lines, contexts, schedule);
             let reference = isolated_traces(lines, contexts, init, ns);
-            let observed = grid_f32_observation(s, inp, contexts[0], after, actual, acc_dtype);
-            let expected = grid_f32_observation(s, inp, contexts[0], after, reference, acc_dtype);
+            let observed = cells::image::observation(s, inp, contexts[0], after, actual, acc_dtype);
+            let expected = cells::image::observation(
+                s,
+                inp,
+                contexts[0],
+                after,
+                reference,
+                acc_dtype,
+            );
             &&& grid_events(actual) == grid_events(reference)
             &&& observed == expected
             &&& forall|b: u32, p: Seq<int>| #[trigger]

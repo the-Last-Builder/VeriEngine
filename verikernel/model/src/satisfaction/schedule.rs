@@ -29,7 +29,7 @@ proof fn lemma_launch_returns(
     requires
         kernel_satisfies_spec(s, p, l),
         !has_joint_site(kernel_lines(p)),
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
     ensures
         ({
             let lines = kernel_lines(p);
@@ -45,13 +45,13 @@ proof fn lemma_launch_returns(
         }),
 {
     hide(spec_valid);
-    hide(f32_binding);
-    hide(f32_abi_valid);
+    hide(cells::binding);
+    hide(unshared_abi_valid);
     hide(kernel_program_valid);
     hide(kernel_lines);
     hide(spec_isolated_returns);
     hide(conflict_free);
-    hide(f32_store_coverage);
+    hide(cells::store_coverage);
     hide(run_obligations);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
@@ -88,7 +88,7 @@ pub proof fn lemma_raw_services(
     requires
         kernel_satisfies_spec(s, p, l),
         !has_joint_site(kernel_lines(p)),
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
         spec_adaptive_schedule(
             kernel_lines(p),
             grid_contexts(l, base, original),
@@ -116,7 +116,7 @@ pub proof fn lemma_raw_services(
         }),
 {
     hide(spec_valid);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(spec_adaptive_schedule);
     hide(spec_isolated_returns);
     hide(spec_attempted_load);
@@ -162,7 +162,7 @@ pub proof fn lemma_visible_services(
     requires
         kernel_satisfies_spec(s, p, l),
         !has_joint_site(kernel_lines(p)),
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
         ({
             let lines = kernel_lines(p);
             let init = spec_initial_state_for_program(p, mem);
@@ -185,7 +185,7 @@ pub proof fn lemma_visible_services(
         }),
 {
     hide(spec_valid);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(spec_adaptive_schedule);
     hide(spec_adaptive_visibility);
     hide(spec_coherent_schedule);
@@ -253,7 +253,7 @@ pub proof fn lemma_service_completion(
     requires
         kernel_satisfies_spec(s, p, l),
         !has_joint_site(kernel_lines(p)),
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
         schedule.len() > 0 ==> {
             let lines = kernel_lines(p);
             let init = spec_initial_state_for_program(p, mem);
@@ -274,7 +274,7 @@ pub proof fn lemma_service_completion(
         }),
 {
     hide(kernel_satisfies_spec);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(grid_return);
     hide(spec_all_requested_returned);
     hide(requested_result);
@@ -312,7 +312,7 @@ pub proof fn lemma_service_progress(
     requires
         kernel_satisfies_spec(s, p, l),
         !has_joint_site(kernel_lines(p)),
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
         ({
             let lines = kernel_lines(p);
             let init = spec_initial_state_for_program(p, mem);
@@ -341,7 +341,7 @@ pub proof fn lemma_service_progress(
 {
     hide(completed_services);
     hide(kernel_satisfies_spec);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(grid_return);
     hide(spec_adaptive_schedule);
     hide(spec_adaptive_visibility);

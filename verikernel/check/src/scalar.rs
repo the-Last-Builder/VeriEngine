@@ -166,7 +166,7 @@ fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(
     requires
         grid_geometry(l),
     ensures
-        res is Ok ==> f32_parameters(s, l),
+        res is Ok ==> vector_parameters(s, l),
         res is Ok ==> verikernel_model::launch::placement::static_shared(l),
         res is Ok ==> grid_register_budget(p, l),
         res is Ok ==> spec_launch_hw_bounds_ok(*l, spec_hw_profile(l.target_arch)),
@@ -305,7 +305,7 @@ fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
     ensures
         res is Ok ==> {
             let (ast, bytes) = res->Ok_0;
-            &&& f32_parameters(s, l)
+            &&& vector_parameters(s, l)
             &&& verikernel_model::launch::placement::static_shared(l)
             &&& grid_register_budget(p, l)
             &&& kernel_program_valid(p, l)

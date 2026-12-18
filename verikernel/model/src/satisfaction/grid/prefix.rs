@@ -53,20 +53,20 @@ proof fn lemma_permitted_prefix(
 )
     requires
         ctx.params_u64 == replay.params_u64,
-        f32_accesses_allowed(s, inp, replay, full),
+        cells::accesses_allowed(s, inp, replay, full),
         prefix.len() <= full.len(),
         prefix == full.take(prefix.len() as int),
     ensures
-        f32_accesses_allowed(s, inp, ctx, prefix),
+        cells::accesses_allowed(s, inp, ctx, prefix),
 {
     hide(f32_cell);
     hide(protected_location);
     hide(readable_buffer);
     assert forall|i: int| 0 <= i < prefix.len() implies exists|b: u32, p: Shape|
-        f32_permitted_at(s, inp, ctx, #[trigger] prefix[i], b, p) by {
+        cells::permitted_at(s, inp, ctx, #[trigger] prefix[i], b, p) by {
         assert(prefix[i] == full[i]);
-        let (b, p) = choose|b: u32, p: Shape| f32_permitted_at(s, inp, replay, full[i], b, p);
-        assert(f32_permitted_at(s, inp, ctx, prefix[i], b, p));
+        let (b, p) = choose|b: u32, p: Shape| cells::permitted_at(s, inp, replay, full[i], b, p);
+        assert(cells::permitted_at(s, inp, ctx, prefix[i], b, p));
     }
 }
 
@@ -92,7 +92,7 @@ pub open spec fn requested_prefix_safe(
             let events = #[trigger] actual[t];
             &&& events.len() <= isolated[t].len()
             &&& events == isolated[t].take(events.len() as int)
-            &&& f32_accesses_allowed(s, inp, contexts[t], events)
+            &&& cells::accesses_allowed(s, inp, contexts[t], events)
         }
     &&& forall|i: int|
         0 <= i < schedule.len() ==> {
@@ -148,8 +148,8 @@ pub proof fn lemma_requested_prefix_safety(
     hide(grid_ideal_outputs_match);
     hide(grid_completion);
     hide(run_obligations);
-    hide(f32_store_coverage);
-    hide(f32_accesses_allowed);
+    hide(cells::store_coverage);
+    hide(cells::accesses_allowed);
     hide(spec_trace_ends);
     hide(spec_step);
     hide(spec_step_mem_event);
@@ -171,7 +171,7 @@ pub proof fn lemma_requested_prefix_safety(
         let events = #[trigger] actual[t];
         &&& events.len() <= isolated[t].len()
         &&& events == isolated[t].take(events.len() as int)
-        &&& f32_accesses_allowed(s, inp, contexts[t], events)
+        &&& cells::accesses_allowed(s, inp, contexts[t], events)
     } by {
         let states = spec_projection(schedule, t as nat);
         lemma_requested_events_replay(

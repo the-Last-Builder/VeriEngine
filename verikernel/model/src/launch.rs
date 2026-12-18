@@ -3,7 +3,7 @@
 //! Read `CoreLaunch` alongside, not as part of, `verimath_model::opspec::OpSpec`. A tensor's
 //! axes describe elements; block and grid describe threads per block and blocks
 //! per grid in x, y, z order. No mapping from threads to elements follows from
-//! the declarations. The PTX `f32_launch_valid` predicate admits only a subset,
+//! the declarations. The PTX `unit_launch_valid` predicate admits only a subset,
 //! including a single thread, pointer parameters and no tensor maps or shared regions.
 use vstd::prelude::*;
 
@@ -89,7 +89,7 @@ pub enum CoreParamKind {
 }
 
 // Distinguish the parameter position from the object named by its kind.
-// `f32_launch_valid` requires position i to have `param_id` i and point at
+// `unit_launch_valid` requires position i to have `param_id` i and point at
 // buffer i; the Rust types alone do not impose that correspondence.
 /// Declared entry parameter matching PTX `.param` signature order.
 #[derive(PartialEq, Eq, Debug)]

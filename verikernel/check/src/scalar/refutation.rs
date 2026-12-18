@@ -238,7 +238,7 @@ pub proof fn lemma_duplicate(
     requires
         spec_valid(s),
         static_f32(s),
-        f32_abi_valid(s, l),
+        unshared_abi_valid(s, l),
         grid_geometry(l),
         kernel_program_valid(p, l),
         !has_joint_site(kernel_lines(p)),
@@ -294,7 +294,7 @@ pub proof fn lemma_omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
     requires
         spec_valid(s),
         static_f32(s),
-        f32_abi_valid(s, l),
+        unshared_abi_valid(s, l),
         grid_geometry(l),
         kernel_program_valid(p, l),
         !has_joint_site(kernel_lines(p)),

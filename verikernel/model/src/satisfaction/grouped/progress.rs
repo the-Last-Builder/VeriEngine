@@ -21,7 +21,7 @@ pub proof fn lemma_bound_family(
         has_joint_site(kernel_lines(p)),
         !needs_cta(kernel_lines(p)),
         grid_threads(l) > 1,
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
     ensures
         spec_mem_well_formed(mem),
         ({
@@ -41,7 +41,7 @@ pub proof fn lemma_bound_family(
 {
     hide(joint::completed);
     hide(spec_valid);
-    hide(f32_abi_valid);
+    hide(unshared_abi_valid);
     hide(kernel_program_valid);
     let contexts = grid_contexts(l, base, choices);
     assert(grid::warp_service(p, contexts));
@@ -302,8 +302,8 @@ pub proof fn lemma_completion(
 {
     hide(run);
     hide(run_obligations);
-    hide(f32_store_coverage);
-    hide(f32_accesses_allowed);
+    hide(cells::store_coverage);
+    hide(cells::accesses_allowed);
     hide(ideal_image_matches);
     hide(grid_completion);
     hide(access::visible);
@@ -364,8 +364,8 @@ pub proof fn lemma_progress(
     hide(run);
     hide(admissible);
     hide(run_obligations);
-    hide(f32_store_coverage);
-    hide(f32_accesses_allowed);
+    hide(cells::store_coverage);
+    hide(cells::accesses_allowed);
     hide(ideal_image_matches);
     hide(grid_completion);
     hide(access::visible);

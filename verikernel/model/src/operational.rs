@@ -986,15 +986,10 @@ pub open spec fn spec_transport_inst(inst: KernelInst) -> bool {
     }
 }
 
-/// The pointer-only F32 grid contract consumes this sublanguage. A physical
-/// halfword transition alone does not establish mixed-width memory effects.
-pub open spec fn spec_word_inst(inst: KernelInst) -> bool {
-    spec_transport_inst(inst) || scalar::spec_scalar_dst(inst) is Some
-}
-
 /// All register, scalar and memory operations implemented by `spec_exec_inst`.
 pub open spec fn spec_supported_inst(inst: KernelInst) -> bool {
-    spec_word_inst(inst) || inst is LdGlobalBf16ToF32 || inst is StGlobalF32AsBf16
+    spec_transport_inst(inst) || scalar::spec_scalar_dst(inst) is Some || inst is LdGlobalBf16ToF32
+        || inst is StGlobalF32AsBf16
 }
 
 /// Executes one supported instruction without changing `pc`. Every unsupported variant

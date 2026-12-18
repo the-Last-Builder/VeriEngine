@@ -125,9 +125,9 @@ pub proof fn lemma_input_image(s: &OpSpec, inp: &InputState, ctx: ThreadContext)
 
 /// Realize every buffer in its own 2^34-byte slot. This is a witness only:
 /// the execution obligation still ranges over every admissible layout.
-pub proof fn lemma_f32_buffers_binding(s: &OpSpec, l: &CoreLaunch, inp: &InputState)
+pub proof fn lemma_buffers_binding(s: &OpSpec, l: &CoreLaunch, inp: &InputState)
     requires
-        f32_parameters(s, l),
+        vector_parameters(s, l),
         input_valid(s, inp),
         forall|i: int|
             0 <= i < s.domain.buffers@.len() ==> {
@@ -140,42 +140,20 @@ pub proof fn lemma_f32_buffers_binding(s: &OpSpec, l: &CoreLaunch, inp: &InputSt
 {
     hide(input_valid);
     hide(buffer_shape);
-    hide(spec_load_u32_le);
-    let count = l.params@.len();
-    assert(count <= 4095);
-    u32::range_properties(0, count as u32);
-    let ctx = ThreadContext {
-        target_arch: l.target_arch,
-        coords: single_thread_coords(),
-        scalar_choices: |_: nat| 0int,
-        params_u32: Map::empty(),
-        params_u64: Map::new(Set::range(0u32, count as u32), |b: u32| (4 + 17179869184 * b) as u64),
-    };
-    // Even a full-length buffer ends at the next slot's base. The ABI
-    // parameter bound leaves room for the nonzero offset on the last slot.
-    assert forall|b: u32| b < count implies {
-        &&& #[trigger] ctx.params_u64[b] as int == 4 + 17179869184 * b
-        &&& f32_end(s, inp, ctx, b) <= 4 + 17179869184 * (b + 1)
-    } by {
-        assert(1 <= buffer_shape(s, inp, b as int)[0] <= 4294967296);
-        assert(4 + 17179869184 * b <= u64::MAX);
+    assert(cells::pointers(s, l.params@));
+    assert forall|i: int| 0 <= i < l.params@.len() implies element::supported(
+        #[trigger] buffer_dtype_at(s, i),
+    ) by {
+        assert(l.params@[i].param_id == i);
     }
-    assert forall|b: u32| b < count implies interval(s, inp, ctx, b) by {
-        assert(l.params@[b as int].param_id == b);
-        assert(ctx.params_u64[b] as int == 4 + 17179869184 * b);
-    }
-    let mem = lemma_input_image(s, inp, ctx);
-    // Instantiate the typed image at the launch's declared element type.
-    assert forall|b: u32, p: Shape| #[trigger]
-        f32_cell(s, inp, b, p) && readable_buffer(s, b as int) implies {
-        let a = f32_address(ctx, b, p);
-        &&& spec_bytes_initialized(mem, a, 4)
-        &&& spec_load_u32_le(mem, a) == old_bits(inp, b as int, p)
-    } by {
-        assert(l.params@[b as int].param_id == b);
-        assert(buffer_dtype_at(s, b as int) == Storage::F32);
-        assert(element::at(s, ctx, b, p) == f32_address(ctx, b, p));
-    }
+    let (ctx, mem) = cells::lemma_binding_exists(
+        s,
+        inp,
+        l.params@,
+        l.target_arch,
+        single_thread_coords(),
+        |_: nat| 0int,
+    );
     assert(kernel_binding(s, l, inp, ctx, mem));
 }
 

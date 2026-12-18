@@ -42,6 +42,8 @@ fn supported(inst: &KernelInst) -> (ok: bool)
         | KernelInst::SetpU32 { .. }
         | KernelInst::LdGlobalF32 { .. }
         | KernelInst::StGlobalF32 { .. }
+        | KernelInst::LdGlobalBf16ToF32 { .. }
+        | KernelInst::StGlobalF32AsBf16 { .. }
         | KernelInst::AddRnF32 { .. }
         | KernelInst::SubRnF32 { .. }
         | KernelInst::MulRnF32 { .. }
@@ -122,7 +124,7 @@ fn measure(stmt: &KernelStmt, l: &CoreLaunch, shape: &mut Shape, in_loop: bool) 
                 shape.joint = true;
             }
             match inst {
-                KernelInst::StGlobalF32 { .. } => {
+                KernelInst::StGlobalF32 { .. } | KernelInst::StGlobalF32AsBf16 { .. } => {
                     if in_loop {
                         shape.stores_per_lane = None;
                     } else if let Some(mut stores) = shape.stores_per_lane {

@@ -32,19 +32,19 @@ pub open spec fn grid_return(
     &&& isolated_returns(lines, contexts, init, ns)
     &&& conflict_free(traces)
     &&& forall|t: int|
-        0 <= t < contexts.len() ==> f32_accesses_allowed(
+        0 <= t < contexts.len() ==> cells::accesses_allowed(
             s,
             inp,
             #[trigger] contexts[t],
             spec_collect_trace_events(lines, contexts[t], init, ns[t]),
         )
-    &&& f32_store_coverage(s, inp, contexts[0], grid_events(traces))
+    &&& cells::store_coverage(s, inp, contexts[0], grid_events(traces))
     &&& grid_completion(mem, after, traces)
     &&& grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after)
     &&& run_obligations(
         s,
         inp,
-        &grid_f32_observation(s, inp, contexts[0], after, traces, Storage::F32),
+        &cells::image::observation(s, inp, contexts[0], after, traces, Storage::F32),
     )
 }
 
@@ -61,7 +61,7 @@ pub proof fn lemma_grid_return_intro(
 )
     requires
         contexts.len() > 0,
-        f32_binding(s, inp, l.params@, contexts[0], mem),
+        cells::binding(s, inp, l.params@, contexts[0], mem),
         ({
             let lines = kernel_lines(p);
             let init = spec_initial_state_for_program(p, mem);
@@ -69,20 +69,27 @@ pub proof fn lemma_grid_return_intro(
             &&& isolated_returns(lines, contexts, init, ns)
             &&& conflict_free(traces)
             &&& forall|t: int|
-                0 <= t < contexts.len() ==> f32_accesses_allowed(
+                0 <= t < contexts.len() ==> cells::accesses_allowed(
                     s,
                     inp,
                     #[trigger] contexts[t],
                     spec_collect_trace_events(lines, contexts[t], init, ns[t]),
                 )
-            &&& f32_store_coverage(s, inp, contexts[0], grid_events(traces))
+            &&& cells::store_coverage(s, inp, contexts[0], grid_events(traces))
             &&& forall|after: Map<int, int>| #[trigger]
                 grid_completion(mem, after, traces) ==> {
                     &&& grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after)
                     &&& outputs_numeric_satisfied(
                         s,
                         inp,
-                        &grid_f32_observation(s, inp, contexts[0], after, traces, Storage::F32),
+                        &cells::image::observation(
+                            s,
+                            inp,
+                            contexts[0],
+                            after,
+                            traces,
+                            Storage::F32,
+                        ),
                     )
                 }
         }),
@@ -97,7 +104,7 @@ pub proof fn lemma_grid_return_intro(
     let init = spec_initial_state_for_program(p, mem);
     let traces = isolated_traces(lines, contexts, init, ns);
     lemma_initial_state_well_formed(p, mem);
-    lemma_isolated_f32_effects(s, inp, l.params@, lines, contexts, init, ns, Storage::F32);
+    lemma_isolated_effects(s, inp, l.params@, lines, contexts, init, ns, Storage::F32);
     let after = choose|after: Map<int, int>| grid_completion(mem, after, traces);
     // The binding includes input validity, so F32 meets every legal accumulator minimum.
     assert(s.numerics.min_acc_dtype.is_acc_float());
@@ -130,8 +137,8 @@ pub proof fn lemma_singleton_grid_return(
     hide(ideal_outputs_match);
     hide(grid_ideal_outputs_match);
     hide(run_obligations);
-    hide(f32_accesses_allowed);
-    hide(f32_store_coverage);
+    hide(cells::accesses_allowed);
+    hide(cells::store_coverage);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
     let end = spec_trace_state_after(lines, ctx, init, n);
@@ -174,7 +181,7 @@ pub proof fn lemma_block_return(
     requires
         kernel_satisfies_spec(s, p, l),
         needs_cta(kernel_lines(p)),
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
         cta::configured(l, e),
     ensures
         cta::completed(
@@ -193,7 +200,7 @@ pub proof fn lemma_block_return(
         ),
 {
     hide(cta::completed);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(kernel_program_valid);
     hide(kernel_abi_valid);
     hide(spec_valid);
@@ -266,13 +273,13 @@ pub proof fn lemma_observation(
         run_obligations(
             s,
             inp,
-            &grid_f32_observation(s, inp, contexts[0], after, events, Storage::F32),
+            &cells::image::observation(s, inp, contexts[0], after, events, Storage::F32),
         ),
 {
     hide(run_obligations);
     hide(grid_completion);
-    hide(f32_accesses_allowed);
-    hide(f32_store_coverage);
+    hide(cells::accesses_allowed);
+    hide(cells::store_coverage);
     hide(joint::merged_words);
     hide(ideal_image_matches);
     hide(cta::returned);
@@ -375,7 +382,7 @@ pub proof fn lemma_unit_grid_execution(s: &OpSpec, p: &KernelProgram, l: &CoreLa
             mem: Map<int, int>,
             choices: spec_fn(nat, nat) -> int,
         | #[trigger]
-            f32_binding(s, &inp, l.params@, base, mem) ==> grid_execution(
+            cells::binding(s, &inp, l.params@, base, mem) ==> grid_execution(
                 s,
                 p,
                 &inp,
@@ -385,7 +392,7 @@ pub proof fn lemma_unit_grid_execution(s: &OpSpec, p: &KernelProgram, l: &CoreLa
 {
     hide(kernel_execution);
     hide(grid_execution);
-    hide(f32_binding);
+    hide(cells::binding);
     if forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
         kernel_binding(s, l, &inp, ctx, mem) ==> kernel_execution(s, p, &inp, ctx, mem) {
         assert forall|
@@ -394,7 +401,7 @@ pub proof fn lemma_unit_grid_execution(s: &OpSpec, p: &KernelProgram, l: &CoreLa
             mem: Map<int, int>,
             choices: spec_fn(nat, nat) -> int,
         | #[trigger]
-            f32_binding(s, &inp, l.params@, base, mem) implies grid_execution(
+            cells::binding(s, &inp, l.params@, base, mem) implies grid_execution(
             s,
             p,
             &inp,
@@ -430,24 +437,25 @@ pub proof fn lemma_unit_grid_realization(s: &OpSpec, l: &CoreLaunch)
             input_valid(s, &inp) ==> exists|ctx: ThreadContext, mem: Map<int, int>|
                 kernel_binding(s, l, &inp, ctx, mem)) <==> (forall|inp: InputState|
             input_valid(s, &inp) ==> exists|base: ThreadContext, mem: Map<int, int>|
-                f32_binding(s, &inp, l.params@, base, mem)),
+                cells::binding(s, &inp, l.params@, base, mem)),
 {
     hide(input_valid);
-    hide(f32_binding);
+    hide(cells::binding);
     assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies {
         (exists|ctx: ThreadContext, mem: Map<int, int>| kernel_binding(s, l, &inp, ctx, mem)) <==> (
-        exists|base: ThreadContext, mem: Map<int, int>| f32_binding(s, &inp, l.params@, base, mem))
+        exists|base: ThreadContext, mem: Map<int, int>|
+            cells::binding(s, &inp, l.params@, base, mem))
     } by {
         if exists|base: ThreadContext, mem: Map<int, int>|
-            f32_binding(s, &inp, l.params@, base, mem) {
+            cells::binding(s, &inp, l.params@, base, mem) {
             let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
-                f32_binding(s, &inp, l.params@, base, mem);
+                cells::binding(s, &inp, l.params@, base, mem);
             lemma_unit_grid_binding(s, l, &inp, base, mem, |_: nat, _: nat| 0int);
         } else if exists|ctx: ThreadContext, mem: Map<int, int>|
             kernel_binding(s, l, &inp, ctx, mem) {
             let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
                 kernel_binding(s, l, &inp, ctx, mem);
-            assert(f32_binding(s, &inp, l.params@, ctx, mem));
+            assert(cells::binding(s, &inp, l.params@, ctx, mem));
         }
     }
 }
@@ -460,7 +468,7 @@ pub proof fn lemma_unit_satisfaction(s: &OpSpec, p: &KernelProgram, l: &CoreLaun
     ensures
         kernel_satisfies_spec(s, p, l) <==> ({
             &&& spec_valid(s)
-            &&& f32_launch_valid(s, l)
+            &&& unit_launch_valid(s, l)
             &&& kernel_program_valid(p, l)
             &&& forall|inp: InputState|
                 input_valid(s, &inp) ==> exists|ctx: ThreadContext, mem: Map<int, int>|
@@ -472,9 +480,9 @@ pub proof fn lemma_unit_satisfaction(s: &OpSpec, p: &KernelProgram, l: &CoreLaun
     hide(spec_valid);
     hide(input_valid);
     hide(kernel_program_valid);
-    hide(f32_abi_valid);
+    hide(unshared_abi_valid);
     hide(kernel_binding);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(grid_execution);
     hide(kernel_execution);
     if kernel_program_valid(p, l) {
@@ -482,7 +490,7 @@ pub proof fn lemma_unit_satisfaction(s: &OpSpec, p: &KernelProgram, l: &CoreLaun
             reveal(kernel_program_valid);
         }
     }
-    if f32_launch_valid(s, l) && kernel_program_valid(p, l) {
+    if unit_launch_valid(s, l) && kernel_program_valid(p, l) {
         lemma_single_thread_launch(s, p, l);
         lemma_unit_grid_execution(s, p, l);
         lemma_unit_grid_realization(s, l);
