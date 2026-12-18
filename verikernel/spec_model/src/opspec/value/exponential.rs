@@ -330,6 +330,89 @@ proof fn zero_input(m: nat)
     poly_tail(0real, 0, m);
 }
 
+proof fn signed_term(a: real, i: nat)
+    requires
+        a >= 0real,
+    ensures
+        -term(a, i) <= term(-a, i) <= term(a, i),
+    decreases i,
+{
+    if i > 0 {
+        let j = (i - 1) as nat;
+        signed_term(a, j);
+        term_step(a, i);
+        term_step(-a, i);
+        assert(-term(a, i) <= term(-a, i) <= term(a, i)) by (nonlinear_arith)
+            requires
+                a >= 0real,
+                i as real > 0real,
+                -term(a, j) <= term(-a, j) <= term(a, j),
+                i as real * term(a, i) == a * term(a, j),
+                i as real * term(-a, i) == -a * term(-a, j),
+        ;
+    }
+}
+
+// The first `len` rows of the square outside its inner triangle.
+spec fn excess(x: real, y: real, n: nat, len: nat) -> real {
+    partial(|i: nat| term(x, i), len) * poly(y, n) - triangle(x, y, n, len)
+}
+
+proof fn excess_step(x: real, y: real, n: nat, i: nat)
+    requires
+        i <= n,
+    ensures
+        excess(x, y, n, i + 1) == excess(x, y, n, i) + term(x, i) * (poly(y, n) - poly(
+            y,
+            (n - i) as nat,
+        )),
+{
+    let s = partial(|k: nat| term(x, k), i);
+    let t = term(x, i);
+    let p = poly(y, n);
+    let q = poly(y, (n - i) as nat);
+    assert((s + t) * p - t * q == s * p + t * (p - q)) by (nonlinear_arith);
+}
+
+proof fn signed_excess(a: real, n: nat, len: nat)
+    requires
+        a >= 0real,
+        len <= n + 1,
+    ensures
+        -excess(a, a, n, len) <= excess(-a, a, n, len) <= excess(a, a, n, len),
+    decreases len,
+{
+    if len > 0 {
+        let i = (len - 1) as nat;
+        signed_excess(a, n, i);
+        excess_step(a, a, n, i);
+        excess_step(-a, a, n, i);
+        signed_term(a, i);
+        poly_monotone(a, a, (n - i) as nat, n);
+        let d = poly(a, n) - poly(a, (n - i) as nat);
+        assert(-(term(a, i) * d) <= term(-a, i) * d <= term(a, i) * d) by (nonlinear_arith)
+            requires
+                d >= 0real,
+                -term(a, i) <= term(-a, i) <= term(a, i),
+        ;
+    }
+}
+
+/// Opposite arguments cancel on every complete diagonal of positive degree.
+/// Bound the remaining signed rows by those at positive arguments.
+pub(crate) proof fn poly_inverse_error(a: real, n: nat)
+    requires
+        a >= 0real,
+    ensures
+        abs(poly(-a, n) * poly(a, n) - 1real) <= poly(2real * a, 2 * n) - poly(2real * a, n),
+{
+    sum_triangle(-a, a, n);
+    zero_input(n);
+    sum_triangle(a, a, n);
+    signed_excess(a, n, n + 1);
+    poly_product(a, a, n);
+}
+
 /// Strict comparisons at the two reciprocal rounding boundaries. All
 /// arithmetic is rational; the lower argument includes the finite tail bound.
 pub proof fn log_two_bounds()
