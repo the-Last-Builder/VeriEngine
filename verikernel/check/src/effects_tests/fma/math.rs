@@ -1,4 +1,5 @@
 //! Singleton F32 addition of half an ulp at one. Only the absolute budget varies.
+use super::super::{INPUT_VALUE, READ_INDEX};
 use verikernel_model::hardware::scalar::fma_rn_f32;
 use verikernel_model::hardware::scalar::rounding::*;
 use verikernel_model::launch::TargetArch;
@@ -19,6 +20,10 @@ pub(super) const DELTA: CoreDy = CoreDy { m: 1, e: -24 };
 
 pub(super) const HALF_DELTA: CoreDy = CoreDy { m: 1, e: -25 };
 
+pub(super) const DELTA_ID: ValueId = ValueId { node: 2, output: 0 };
+
+pub(super) const SUM_ID: ValueId = ValueId { node: 3, output: 0 };
+
 pub(super) open spec fn fma_buffer(b: &BufferDecl) -> bool {
     &&& b.dtype == Storage::F32
     &&& b.shape@ == seq![Extent::Const { val: 1 }]
@@ -31,17 +36,17 @@ pub(super) open spec fn fma_spec(s: &OpSpec, tight: bool) -> bool {
     &&& fma_buffer(&s.domain.buffers@[0]) && fma_buffer(&s.domain.buffers@[1])
     &&& s.effects.access@ == seq![Access::In, Access::Out]
     &&& s.effects.null_slot_protected@ == seq![false, false]
+    &&& s.math.nodes@.len() == 4
+    &&& s.math.nodes@[0] == (Expr::IntLit { int_val: 0 })
+    &&& s.math.nodes@[1] == (Expr::Read { buf: 0, index: READ_INDEX })
+    &&& s.math.nodes@[2] == (Expr::RealLit { real_val: DELTA })
+    &&& s.math.nodes@[3] == (Expr::Binary {
+        binary_op: BinaryOp::Add,
+        lhs: INPUT_VALUE,
+        rhs: DELTA_ID,
+    })
     &&& s.math.outputs@.len() == 1 && s.math.outputs@[0].target == 1
-    &&& match s.math.outputs@[0].body {
-        Expr::Binary { binary_op: BinaryOp::Add, lhs, rhs } => {
-            &&& match *lhs {
-                Expr::Read { buf: 0, index } => *index == (Expr::IntLit { int_val: 0 }),
-                _ => false,
-            }
-            &&& *rhs == (Expr::RealLit { real_val: DELTA })
-        },
-        _ => false,
-    }
+    &&& s.math.outputs@[0].body == SUM_ID
     &&& s.numerics.mode == Mode::ExactAlgebraic && s.numerics.min_acc_dtype == Storage::F32
     &&& s.numerics.require_finite
     &&& s.numerics.default_tolerance == Some(
@@ -109,15 +114,11 @@ proof fn lemma_well_formed(s: &OpSpec, tight: bool)
     ensures
         well_formed(s),
 {
-    let body = &s.math.outputs@[0].body;
-    if let Expr::Binary { lhs, rhs, .. } = *body {
-        if let Expr::Read { index, .. } = *lhs {
-            assert(expr_sort(s, 1, seq![], &*index) == Some(Sort::Int));
-        }
-        assert(expr_sort(s, 1, seq![], &*lhs) == Some(Sort::Real));
-        assert(expr_sort(s, 1, seq![], &*rhs) == Some(Sort::Real));
-    }
-    assert(expr_sort(s, 1, seq![], body) == Some(Sort::Real));
+    assert(graph_ordered(s.math.nodes@));
+    assert(expr_sort(s, 1, seq![], &READ_INDEX) == Some(Sort::Int));
+    assert(expr_sort(s, 1, seq![], &INPUT_VALUE) == Some(Sort::Real));
+    assert(expr_sort(s, 1, seq![], &DELTA_ID) == Some(Sort::Real));
+    assert(expr_sort(s, 1, seq![], &s.math.outputs@[0].body) == Some(Sort::Real));
     lemma_fma_constants();
     assert(buffer_well_formed(s, 0) && buffer_well_formed(s, 1));
     assert(domain_well_formed(s));
@@ -168,7 +169,7 @@ pub(super) proof fn lemma_fma_reference(s: &OpSpec, tight: bool, inp: &InputStat
     vstd::arithmetic::mul::lemma_mul_basics(1);
     assert(size(sh) == 1);
     assert(coord(sh, 0) =~= pos);
-    reveal_with_fuel(eval_expr, 3);
+    reveal_with_fuel(eval_node, 3);
     let x = Storage::F32.decode(old_bits(inp, 0, pos));
     assert(eval_expr(s, inp, pos, seq![], &s.math.outputs@[0].body) == Value::Real(
         exact(x).plus(exact(two(-24))),
@@ -374,14 +375,6 @@ pub(super) fn fma_spec_example(tight: bool) -> (s: OpSpec)
         fma_spec(&s, tight),
         spec_valid(&s),
 {
-    let output = OutputDef {
-        target: 1,
-        body: Expr::Binary {
-            binary_op: BinaryOp::Add,
-            lhs: Box::new(Expr::Read { buf: 0, index: Box::new(Expr::IntLit { int_val: 0 }) }),
-            rhs: Box::new(Expr::RealLit { real_val: DELTA }),
-        },
-    };
     let s = OpSpec {
         domain: Domain {
             dims: vec![],
@@ -393,7 +386,16 @@ pub(super) fn fma_spec_example(tight: bool) -> (s: OpSpec)
             access: vec![Access::In, Access::Out],
             null_slot_protected: vec![false, false],
         },
-        math: Math { outputs: vec![output] },
+        math: Math {
+            nodes:
+                vec![
+                Expr::IntLit { int_val: 0 },
+                Expr::Read { buf: 0, index: READ_INDEX },
+                Expr::RealLit { real_val: DELTA },
+                Expr::Binary { binary_op: BinaryOp::Add, lhs: INPUT_VALUE, rhs: DELTA_ID },
+            ],
+            outputs: vec![OutputDef { target: 1, body: SUM_ID }],
+        },
         numerics: Numerics {
             mode: Mode::ExactAlgebraic,
             min_acc_dtype: Storage::F32,

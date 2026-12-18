@@ -5,7 +5,7 @@
 //! and local sorts; the latter sees a coordinate, local values and a fixed input.
 //! An integer index passes the sort check even when its value is out of bounds.
 //! Evaluation reports such failures as `Value::Invalid`; `formula_defined` asks
-//! whether every required evaluation succeeds, not just whether the tree is well typed.
+//! whether every required evaluation succeeds, not just whether the graph is well typed.
 use super::semantics::InputState;
 use super::tensor::*;
 use super::value::*;
@@ -51,219 +51,274 @@ pub open spec fn buffer_dtype_at(s: &OpSpec, id: int) -> Storage {
     }
 }
 
+/// Projection zero is the only result of the scalar primitives. A backward
+/// edge rules out missing operands and cycles without a visited set.
+pub open spec fn before(id: ValueId, end: int) -> bool {
+    id.output == 0 && id.node < end
+}
+
+pub open spec fn operands_before(op: Expr, end: int) -> bool {
+    match op {
+        Expr::BoolLit { .. }
+        | Expr::IntLit { .. }
+        | Expr::RealLit { .. }
+        | Expr::Dim { .. }
+        | Expr::Scalar { .. }
+        | Expr::Coord { .. }
+        | Expr::Local { .. }
+        | Expr::Length { .. } => true,
+        Expr::Read { index, .. } => before(index, end),
+        Expr::If { cond, then_expr, else_expr } => before(cond, end) && before(then_expr, end)
+            && before(else_expr, end),
+        Expr::Unary { arg, .. } | Expr::Cast { arg, .. } | Expr::Quantize { arg, .. } => before(
+            arg,
+            end,
+        ),
+        Expr::Binary { lhs, rhs, .. } => before(lhs, end) && before(rhs, end),
+        Expr::Decode { bits, .. } => before(bits, end),
+        Expr::Reduce { lo, hi, body, .. } => before(lo, end) && before(hi, end) && before(
+            body,
+            end,
+        ),
+        Expr::Fold { init, lo, hi, step } => before(init, end) && before(lo, end) && before(hi, end)
+            && before(step, end),
+        Expr::Let { value, body } => before(value, end) && before(body, end),
+    }
+}
+
+/// Check every stored edge, including those outside a selected branch.
+pub open spec fn graph_ordered(nodes: Seq<Expr>) -> bool {
+    &&& nodes.len() <= 4294967296
+    &&& forall|i: int| 0 <= i < nodes.len() ==> operands_before(#[trigger] nodes[i], i)
+}
+
+/// Both typing and evaluation use this partial lookup, even for malformed
+/// tables. No result of an out-of-range sequence access is observable.
+pub open spec fn node_at(nodes: Seq<Expr>, id: ValueId) -> Option<Expr> {
+    if before(id, nodes.len() as int) && operands_before(nodes[id.node as int], id.node as int) {
+        Some(nodes[id.node as int])
+    } else {
+        None
+    }
+}
+
 // Constraint typing starts at rank zero, output typing at the target rank.
 // Neither starts with locals. A Length needs only a declared axis, whereas
 // a Read also needs permission to inspect the old tensor. Both branches of
 // an If must type-check, regardless of the condition's value.
 /// Static type of an expression, or `None` for an unbound/invalid reference or ill-typed node.
-pub open spec fn expr_sort(s: &OpSpec, rank: int, locals: Seq<Sort>, e: &Expr) -> Option<Sort>
-    decreases *e,
+pub open spec fn expr_sort(s: &OpSpec, rank: int, locals: Seq<Sort>, e: &ValueId) -> Option<Sort>
+    decreases e.node,
 {
-    match *e {
-        Expr::BoolLit { bool_val: _ } => Some(Sort::Bool),
-        Expr::IntLit { int_val: _ } => Some(Sort::Int),
-        Expr::RealLit { real_val: _ } => Some(Sort::Real),
-        Expr::Dim { id } => if id < s.domain.dims@.len() {
-            Some(Sort::Int)
-        } else {
-            None
-        },
-        Expr::Scalar { id } => if id < s.domain.scalars@.len() {
-            Some(scalar_sort(s.domain.scalars@[id as int].dtype))
-        } else {
-            None
-        },
-        Expr::Coord { axis } => if axis < rank {
-            Some(Sort::Int)
-        } else {
-            None
-        },
-        Expr::Local { depth } => if depth < locals.len() {
-            Some(locals[depth as int])
-        } else {
-            None
-        },
-        Expr::Read { buf, index } => {
-            if buf < s.domain.buffers@.len() && readable_buffer(s, buf as int) && expr_sort(
-                s,
-                rank,
-                locals,
-                &*index,
-            ) == Some(Sort::Int) {
-                Some(scalar_sort(buffer_dtype_at(s, buf as int)))
-            } else {
-                None
-            }
-        },
-        Expr::Length { buf, axis } => {
-            if buf < s.domain.buffers@.len() && axis < s.domain.buffers@[buf as int].shape@.len() {
+    match node_at(s.math.nodes@, *e) {
+        None => None,
+        Some(op) => match op {
+            Expr::BoolLit { bool_val: _ } => Some(Sort::Bool),
+            Expr::IntLit { int_val: _ } => Some(Sort::Int),
+            Expr::RealLit { real_val: _ } => Some(Sort::Real),
+            Expr::Dim { id } => if id < s.domain.dims@.len() {
                 Some(Sort::Int)
             } else {
                 None
-            }
-        },
-        Expr::If { cond, then_expr, else_expr } => {
-            match (expr_sort(s, rank, locals, &*cond), expr_sort(s, rank, locals, &*then_expr)) {
-                (Some(Sort::Bool), Some(t)) => match expr_sort(s, rank, locals, &*else_expr) {
-                    Some(u) if t == u => Some(t),
+            },
+            Expr::Scalar { id } => if id < s.domain.scalars@.len() {
+                Some(scalar_sort(s.domain.scalars@[id as int].dtype))
+            } else {
+                None
+            },
+            Expr::Coord { axis } => if axis < rank {
+                Some(Sort::Int)
+            } else {
+                None
+            },
+            Expr::Local { depth } => if depth < locals.len() {
+                Some(locals[depth as int])
+            } else {
+                None
+            },
+            Expr::Read { buf, index } => {
+                if buf < s.domain.buffers@.len() && readable_buffer(s, buf as int) && expr_sort(
+                    s,
+                    rank,
+                    locals,
+                    &index,
+                ) == Some(Sort::Int) {
+                    Some(scalar_sort(buffer_dtype_at(s, buf as int)))
+                } else {
+                    None
+                }
+            },
+            Expr::Length { buf, axis } => {
+                if buf < s.domain.buffers@.len() && axis
+                    < s.domain.buffers@[buf as int].shape@.len() {
+                    Some(Sort::Int)
+                } else {
+                    None
+                }
+            },
+            Expr::If { cond, then_expr, else_expr } => {
+                match (expr_sort(s, rank, locals, &cond), expr_sort(s, rank, locals, &then_expr)) {
+                    (Some(Sort::Bool), Some(t)) => match expr_sort(s, rank, locals, &else_expr) {
+                        Some(u) if t == u => Some(t),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            }
-        },
-        Expr::Unary { unary_op, arg } => match (unary_op, expr_sort(s, rank, locals, &*arg)) {
-            (UnaryOp::Not, Some(Sort::Bool)) => Some(Sort::Bool),
-            (UnaryOp::Neg | UnaryOp::Abs, Some(Sort::Int)) => Some(Sort::Int),
-            (UnaryOp::Neg | UnaryOp::Abs, Some(Sort::Real)) => Some(Sort::Real),
-            (UnaryOp::ToReal, Some(Sort::Int)) => Some(Sort::Real),
-            (UnaryOp::ToInt | UnaryOp::Floor, Some(Sort::Real)) => Some(Sort::Int),
-            (
-                UnaryOp::Sqrt
-                | UnaryOp::Exp
-                | UnaryOp::Tanh
-                | UnaryOp::Silu
-                | UnaryOp::Sigmoid
-                | UnaryOp::Gelu
-                | UnaryOp::Sin
-                | UnaryOp::Cos
-                | UnaryOp::Log
-                | UnaryOp::Rsqrt,
-                Some(Sort::Real),
-            ) => Some(Sort::Real),
-            _ => None,
-        },
-        Expr::Binary { binary_op, lhs, rhs } => {
-            let l = expr_sort(s, rank, locals, &*lhs);
-            let r = expr_sort(s, rank, locals, &*rhs);
-            match (binary_op, l, r) {
+                }
+            },
+            Expr::Unary { unary_op, arg } => match (unary_op, expr_sort(s, rank, locals, &arg)) {
+                (UnaryOp::Not, Some(Sort::Bool)) => Some(Sort::Bool),
+                (UnaryOp::Neg | UnaryOp::Abs, Some(Sort::Int)) => Some(Sort::Int),
+                (UnaryOp::Neg | UnaryOp::Abs, Some(Sort::Real)) => Some(Sort::Real),
+                (UnaryOp::ToReal, Some(Sort::Int)) => Some(Sort::Real),
+                (UnaryOp::ToInt | UnaryOp::Floor, Some(Sort::Real)) => Some(Sort::Int),
                 (
-                    BinaryOp::Add
-                    | BinaryOp::Sub
-                    | BinaryOp::Mul
-                    | BinaryOp::Min
-                    | BinaryOp::Max,
-                    Some(Sort::Int),
-                    Some(Sort::Int),
-                ) => Some(Sort::Int),
-                (
-                    BinaryOp::Add
-                    | BinaryOp::Sub
-                    | BinaryOp::Mul
-                    | BinaryOp::Min
-                    | BinaryOp::Max,
-                    Some(Sort::Real),
+                    UnaryOp::Sqrt
+                    | UnaryOp::Exp
+                    | UnaryOp::Tanh
+                    | UnaryOp::Silu
+                    | UnaryOp::Sigmoid
+                    | UnaryOp::Gelu
+                    | UnaryOp::Sin
+                    | UnaryOp::Cos
+                    | UnaryOp::Log
+                    | UnaryOp::Rsqrt,
                     Some(Sort::Real),
                 ) => Some(Sort::Real),
-                (BinaryOp::Div, Some(Sort::Real), Some(Sort::Real)) => Some(Sort::Real),
-                (BinaryOp::FloorDiv | BinaryOp::Mod, Some(Sort::Int), Some(Sort::Int)) => {
-                    Some(Sort::Int)
-                },
-                (BinaryOp::Eq | BinaryOp::Ne, Some(Sort::Bool), Some(Sort::Bool)) => {
-                    Some(Sort::Bool)
-                },
-                (BinaryOp::Eq | BinaryOp::Ne, Some(Sort::Int), Some(Sort::Int)) => {
-                    Some(Sort::Bool)
-                },
-                (BinaryOp::Eq | BinaryOp::Ne, Some(Sort::Real), Some(Sort::Real)) => {
-                    Some(Sort::Bool)
-                },
-                (
-                    BinaryOp::Lt
-                    | BinaryOp::Le
-                    | BinaryOp::Gt
-                    | BinaryOp::Ge,
-                    Some(Sort::Int),
-                    Some(Sort::Int),
-                ) => Some(Sort::Bool),
-                (
-                    BinaryOp::Lt
-                    | BinaryOp::Le
-                    | BinaryOp::Gt
-                    | BinaryOp::Ge,
-                    Some(Sort::Real),
-                    Some(Sort::Real),
-                ) => Some(Sort::Bool),
-                (BinaryOp::And | BinaryOp::Or, Some(Sort::Bool), Some(Sort::Bool)) => {
-                    Some(Sort::Bool)
-                },
                 _ => None,
-            }
-        },
-        Expr::Cast { to: _, arg } => match expr_sort(s, rank, locals, &*arg) {
-            Some(Sort::Int) | Some(Sort::Real) => Some(Sort::Real),
-            _ => None,
-        },
-        Expr::Quantize { to: _, arg } => match expr_sort(s, rank, locals, &*arg) {
-            Some(Sort::Int) | Some(Sort::Real) => Some(Sort::Int),
-            _ => None,
-        },
-        Expr::Decode { from, bits } => {
-            if expr_sort(s, rank, locals, &*bits) == Some(Sort::Int) {
-                Some(scalar_sort(from))
-            } else {
-                None
-            }
-        },
-        Expr::Reduce { kind, lo, hi, body } => {
-            if expr_sort(s, rank, locals, &*lo) != Some(Sort::Int) || expr_sort(
-                s,
-                rank,
-                locals,
-                &*hi,
-            ) != Some(Sort::Int) {
-                None
-            } else {
-                let inner = seq![Sort::Int] + locals;
-                match (kind, expr_sort(s, rank, inner, &*body)) {
+            },
+            Expr::Binary { binary_op, lhs, rhs } => {
+                let l = expr_sort(s, rank, locals, &lhs);
+                let r = expr_sort(s, rank, locals, &rhs);
+                match (binary_op, l, r) {
                     (
-                        ReduceKind::Sum
-                        | ReduceKind::Product
-                        | ReduceKind::Min
-                        | ReduceKind::Max,
+                        BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Min
+                        | BinaryOp::Max,
+                        Some(Sort::Int),
                         Some(Sort::Int),
                     ) => Some(Sort::Int),
                     (
-                        ReduceKind::Sum
-                        | ReduceKind::Product
-                        | ReduceKind::Min
-                        | ReduceKind::Max,
+                        BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Min
+                        | BinaryOp::Max,
+                        Some(Sort::Real),
                         Some(Sort::Real),
                     ) => Some(Sort::Real),
-                    (ReduceKind::All | ReduceKind::Any, Some(Sort::Bool)) => Some(Sort::Bool),
+                    (BinaryOp::Div, Some(Sort::Real), Some(Sort::Real)) => Some(Sort::Real),
+                    (BinaryOp::FloorDiv | BinaryOp::Mod, Some(Sort::Int), Some(Sort::Int)) => {
+                        Some(Sort::Int)
+                    },
+                    (BinaryOp::Eq | BinaryOp::Ne, Some(Sort::Bool), Some(Sort::Bool)) => {
+                        Some(Sort::Bool)
+                    },
+                    (BinaryOp::Eq | BinaryOp::Ne, Some(Sort::Int), Some(Sort::Int)) => {
+                        Some(Sort::Bool)
+                    },
+                    (BinaryOp::Eq | BinaryOp::Ne, Some(Sort::Real), Some(Sort::Real)) => {
+                        Some(Sort::Bool)
+                    },
+                    (
+                        BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge,
+                        Some(Sort::Int),
+                        Some(Sort::Int),
+                    ) => Some(Sort::Bool),
+                    (
+                        BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge,
+                        Some(Sort::Real),
+                        Some(Sort::Real),
+                    ) => Some(Sort::Bool),
+                    (BinaryOp::And | BinaryOp::Or, Some(Sort::Bool), Some(Sort::Bool)) => {
+                        Some(Sort::Bool)
+                    },
                     _ => None,
                 }
-            }
-        },
-        // Only the step sees the new bindings. Its result must be usable as
-        // the next accumulator, so it cannot change the initializer's sort.
-        Expr::Fold { init, lo, hi, step } => {
-            if expr_sort(s, rank, locals, &*lo) != Some(Sort::Int) || expr_sort(
-                s,
-                rank,
-                locals,
-                &*hi,
-            ) != Some(Sort::Int) {
-                None
-            } else {
-                match expr_sort(s, rank, locals, &*init) {
-                    Some(init_sort) => {
-                        let inner = seq![Sort::Int, init_sort] + locals;
-                        if expr_sort(s, rank, inner, &*step) == Some(init_sort) {
-                            Some(init_sort)
-                        } else {
-                            None
-                        }
-                    },
-                    None => None,
-                }
-            }
-        },
-        Expr::Let { value, body } => match expr_sort(s, rank, locals, &*value) {
-            Some(t) => {
-                let inner = seq![t] + locals;
-                expr_sort(s, rank, inner, &*body)
             },
-            None => None,
+            Expr::Cast { to: _, arg } => match expr_sort(s, rank, locals, &arg) {
+                Some(Sort::Int) | Some(Sort::Real) => Some(Sort::Real),
+                _ => None,
+            },
+            Expr::Quantize { to: _, arg } => match expr_sort(s, rank, locals, &arg) {
+                Some(Sort::Int) | Some(Sort::Real) => Some(Sort::Int),
+                _ => None,
+            },
+            Expr::Decode { from, bits } => {
+                if expr_sort(s, rank, locals, &bits) == Some(Sort::Int) {
+                    Some(scalar_sort(from))
+                } else {
+                    None
+                }
+            },
+            Expr::Reduce { kind, lo, hi, body } => {
+                if expr_sort(s, rank, locals, &lo) != Some(Sort::Int) || expr_sort(
+                    s,
+                    rank,
+                    locals,
+                    &hi,
+                ) != Some(Sort::Int) {
+                    None
+                } else {
+                    let inner = seq![Sort::Int] + locals;
+                    match (kind, expr_sort(s, rank, inner, &body)) {
+                        (
+                            ReduceKind::Sum
+                            | ReduceKind::Product
+                            | ReduceKind::Min
+                            | ReduceKind::Max,
+                            Some(Sort::Int),
+                        ) => Some(Sort::Int),
+                        (
+                            ReduceKind::Sum
+                            | ReduceKind::Product
+                            | ReduceKind::Min
+                            | ReduceKind::Max,
+                            Some(Sort::Real),
+                        ) => Some(Sort::Real),
+                        (ReduceKind::All | ReduceKind::Any, Some(Sort::Bool)) => Some(Sort::Bool),
+                        _ => None,
+                    }
+                }
+            },
+            // Only the step sees the new bindings. Its result must be usable as
+            // the next accumulator, so it cannot change the initializer's sort.
+            Expr::Fold { init, lo, hi, step } => {
+                if expr_sort(s, rank, locals, &lo) != Some(Sort::Int) || expr_sort(
+                    s,
+                    rank,
+                    locals,
+                    &hi,
+                ) != Some(Sort::Int) {
+                    None
+                } else {
+                    match expr_sort(s, rank, locals, &init) {
+                        Some(init_sort) => {
+                            let inner = seq![Sort::Int, init_sort] + locals;
+                            if expr_sort(s, rank, inner, &step) == Some(init_sort) {
+                                Some(init_sort)
+                            } else {
+                                None
+                            }
+                        },
+                        None => None,
+                    }
+                }
+            },
+            Expr::Let { value, body } => match expr_sort(s, rank, locals, &value) {
+                Some(t) => {
+                    let inner = seq![t] + locals;
+                    expr_sort(s, rank, inner, &body)
+                },
+                None => None,
+            },
         },
     }
 }
@@ -452,27 +507,24 @@ pub open spec fn combine_reduce(kind: ReduceKind, acc: Value, v: Value) -> Value
     }
 }
 
-// On entry, acc summarizes [lo, i); the caller seeds it with the first term.
-// Even All and Any require each remaining term to be defined. A false All
-// prefix does not suppress an invalid later term as a binary And would.
-//
-// The `decreases` pairs explain termination of both loops and `eval_expr`.
-// Entering a loop moves to a smaller expression. Evaluating its body keeps
-// that expression but drops the second component to zero; continuing the
-// loop instead decreases the number of remaining indices.
-pub open spec fn eval_reduce_steps(
+// The index and accumulator extend the same outer environment on each step.
+// A seedless reduction instead binds only the index, then combines the term
+// with the previous accumulator. Even All and Any evaluate every term.
+// Calling a body keeps its node but drops the remaining step count to zero.
+pub open spec fn eval_steps(
     s: &OpSpec,
+    nodes: Seq<Expr>,
     inp: &InputState,
     coords: Seq<int>,
     locals: Seq<Value>,
-    kind: ReduceKind,
-    body: Expr,
+    reduction: Option<ReduceKind>,
+    step: ValueId,
     i: int,
     hi: int,
     acc: Value,
 ) -> Value
     decreases
-            body,
+            step.node,
             (1int + if hi > i {
                 hi - i
             } else {
@@ -482,246 +534,254 @@ pub open spec fn eval_reduce_steps(
     if i >= hi {
         acc
     } else {
-        let v = eval_expr(s, inp, coords, seq![Value::Int(i)] + locals, &body);
-        if !value_valid(v) {
+        let frame = match reduction {
+            Some(_) => seq![Value::Int(i)] + locals,
+            None => seq![Value::Int(i), acc] + locals,
+        };
+        let term = eval_node(s, nodes, inp, coords, frame, &step);
+        if !value_valid(term) {
             Value::Invalid
         } else {
-            let next = combine_reduce(kind, acc, v);
+            let next = match reduction {
+                Some(kind) => combine_reduce(kind, acc, term),
+                None => term,
+            };
             if !value_valid(next) {
                 Value::Invalid
             } else {
-                eval_reduce_steps(s, inp, coords, locals, kind, body, i + 1, hi, next)
+                eval_steps(s, nodes, inp, coords, locals, reduction, step, i + 1, hi, next)
             }
         }
     }
 }
 
-// Each iteration prepends the index and previous accumulator to the same
-// outer locals. In directly nested fold steps, depths 0 through 3 name the
-// inner index, inner accumulator, outer index and outer accumulator, in that
-// order. `coords` stays fixed throughout both loops.
-// The math frontend's scan also lowers to Fold: the result is the final
-// accumulator, not a tensor containing every intermediate value.
-pub open spec fn eval_fold_steps(
+/// A node is interpreted in its environment, not cached by ID alone. In
+/// particular a shared Local can denote different values on successive trips.
+pub open spec fn eval_node(
     s: &OpSpec,
+    nodes: Seq<Expr>,
     inp: &InputState,
     coords: Seq<int>,
     locals: Seq<Value>,
-    step: Expr,
-    i: int,
-    hi: int,
-    acc: Value,
+    e: &ValueId,
 ) -> Value
-    decreases
-            step,
-            (1int + if hi > i {
-                hi - i
+    decreases e.node, 0nat,
+{
+    match node_at(nodes, *e) {
+        None => Value::Invalid,
+        Some(op) => match op {
+            Expr::BoolLit { bool_val } => Value::Bool(bool_val),
+            Expr::IntLit { int_val } => Value::Int(int_val as int),
+            Expr::RealLit { real_val } => Value::Real(exact(real_dy(real_val))),
+            Expr::Dim { id } => if id < s.domain.dims@.len() {
+                Value::Int((inp.dims)(id))
             } else {
-                0int
-            }),
-{
-    if i >= hi {
-        acc
-    } else {
-        let v = eval_expr(s, inp, coords, seq![Value::Int(i), acc] + locals, &step);
-        if !value_valid(v) {
-            Value::Invalid
-        } else {
-            eval_fold_steps(s, inp, coords, locals, step, i + 1, hi, v)
-        }
-    }
-}
-
-pub open spec fn eval_expr(
-    s: &OpSpec,
-    inp: &InputState,
-    coords: Seq<int>,
-    locals: Seq<Value>,
-    e: &Expr,
-) -> Value
-    decreases *e, 0nat,
-{
-    match *e {
-        Expr::BoolLit { bool_val } => Value::Bool(bool_val),
-        Expr::IntLit { int_val } => Value::Int(int_val as int),
-        Expr::RealLit { real_val } => Value::Real(exact(real_dy(real_val))),
-        Expr::Dim { id } => if id < s.domain.dims@.len() {
-            Value::Int((inp.dims)(id))
-        } else {
-            Value::Invalid
-        },
-        Expr::Scalar { id } => if id < s.domain.scalars@.len() {
-            decode_bits_value(s.domain.scalars@[id as int].dtype, (inp.scalar_bits)(id))
-        } else {
-            Value::Invalid
-        },
-        Expr::Coord { axis } => if axis < coords.len() {
-            Value::Int(coords[axis as int])
-        } else {
-            Value::Invalid
-        },
-        Expr::Local { depth } => if depth < locals.len() {
-            locals[depth as int]
-        } else {
-            Value::Invalid
-        },
-        // Read resolves a flat element index against the declared shape and
-        // the old tensor. Check the index before `coord` uses remainders.
-        // Decode instead interprets its integer operand as a code; it does
-        // not itself look up a tensor or require a buffer ID.
-        Expr::Read { buf, index } => {
-            let iv = eval_expr(s, inp, coords, locals, &*index);
-            match iv {
-                Value::Int(idx) => if buf < s.domain.buffers@.len() && readable_buffer(
-                    s,
-                    buf as int,
-                ) {
-                    let b = s.domain.buffers@[buf as int];
-                    let sh = shape(b.shape@, inp.dims);
-                    let tensor = (inp.tensors)(buf);
-                    if positive(sh) && 0 <= idx < size(sh) {
-                        let p = coord(sh, idx);
-                        if tensor.defined && tensor.dims == sh && inside(sh, p) {
-                            decode_bits_value(b.dtype, tensor.get(p))
+                Value::Invalid
+            },
+            Expr::Scalar { id } => if id < s.domain.scalars@.len() {
+                decode_bits_value(s.domain.scalars@[id as int].dtype, (inp.scalar_bits)(id))
+            } else {
+                Value::Invalid
+            },
+            Expr::Coord { axis } => if axis < coords.len() {
+                Value::Int(coords[axis as int])
+            } else {
+                Value::Invalid
+            },
+            Expr::Local { depth } => if depth < locals.len() {
+                locals[depth as int]
+            } else {
+                Value::Invalid
+            },
+            // Read resolves a flat element index against the declared shape and
+            // the old tensor. Check the index before `coord` uses remainders.
+            // Decode instead interprets its integer operand as a code; it does
+            // not itself look up a tensor or require a buffer ID.
+            Expr::Read { buf, index } => {
+                let iv = eval_node(s, nodes, inp, coords, locals, &index);
+                match iv {
+                    Value::Int(idx) => if buf < s.domain.buffers@.len() && readable_buffer(
+                        s,
+                        buf as int,
+                    ) {
+                        let b = s.domain.buffers@[buf as int];
+                        let sh = shape(b.shape@, inp.dims);
+                        let tensor = (inp.tensors)(buf);
+                        if positive(sh) && 0 <= idx < size(sh) {
+                            let p = coord(sh, idx);
+                            if tensor.defined && tensor.dims == sh && inside(sh, p) {
+                                decode_bits_value(b.dtype, tensor.get(p))
+                            } else {
+                                Value::Invalid
+                            }
                         } else {
                             Value::Invalid
                         }
                     } else {
                         Value::Invalid
+                    },
+                    _ => Value::Invalid,
+                }
+            },
+            Expr::Length { buf, axis } => if buf < s.domain.buffers@.len() {
+                let b = s.domain.buffers@[buf as int];
+                if axis < b.shape@.len() {
+                    let sh = shape(b.shape@, inp.dims);
+                    if axis < sh.len() {
+                        Value::Int(sh[axis as int])
+                    } else {
+                        Value::Invalid
+                    }
+                } else {
+                    Value::Invalid
+                }
+            } else {
+                Value::Invalid
+            },
+            // Only the selected branch needs a value. Similarly, false And and
+            // true Or below never demand the right operand. An invalid condition
+            // cannot select a branch; it is not equivalent to false.
+            Expr::If { cond, then_expr, else_expr } => match eval_node(
+                s,
+                nodes,
+                inp,
+                coords,
+                locals,
+                &cond,
+            ) {
+                Value::Bool(b) => if b {
+                    eval_node(s, nodes, inp, coords, locals, &then_expr)
+                } else {
+                    eval_node(s, nodes, inp, coords, locals, &else_expr)
+                },
+                _ => Value::Invalid,
+            },
+            Expr::Unary { unary_op, arg } => eval_unary(
+                unary_op,
+                eval_node(s, nodes, inp, coords, locals, &arg),
+            ),
+            Expr::Binary { binary_op, lhs, rhs } => {
+                let left = eval_node(s, nodes, inp, coords, locals, &lhs);
+                match (binary_op, left) {
+                    (BinaryOp::And, Value::Bool(false)) => Value::Bool(false),
+                    (BinaryOp::Or, Value::Bool(true)) => Value::Bool(true),
+                    _ => eval_binary(
+                        binary_op,
+                        left,
+                        eval_node(s, nodes, inp, coords, locals, &rhs),
+                    ),
+                }
+            },
+            // Cast returns a decoded Real, even for an integer target. Quantize
+            // returns a code as Int. For I32 and input -1 these give real -1 and
+            // integer 4294967295 respectively; Decode of the latter gives Int -1.
+            // Only Cast applies `castable` in addition to the nearest-code check.
+            Expr::Cast { to, arg } => {
+                let n = value_to_number(eval_node(s, nodes, inp, coords, locals, &arg));
+                if n.valid {
+                    let c = n.cast(to);
+                    if c.valid {
+                        Value::Real(c)
+                    } else {
+                        Value::Invalid
+                    }
+                } else {
+                    Value::Invalid
+                }
+            },
+            Expr::Quantize { to, arg } => {
+                let n = value_to_number(eval_node(s, nodes, inp, coords, locals, &arg));
+                if n.valid && to.nearest_ok(n.x) {
+                    Value::Int(to.nearest(n.x))
+                } else {
+                    Value::Invalid
+                }
+            },
+            Expr::Decode { from, bits } => match eval_node(s, nodes, inp, coords, locals, &bits) {
+                Value::Int(b) => decode_bits_value(from, b),
+                _ => Value::Invalid,
+            },
+            // No implicit identity, even for Sum: [l, l) is invalid. Fold has
+            // an explicit seed, so an empty range returns that seed if valid.
+            // Both operations reject reversed bounds.
+            Expr::Reduce { kind, lo, hi, body } => match (
+                eval_node(s, nodes, inp, coords, locals, &lo),
+                eval_node(s, nodes, inp, coords, locals, &hi),
+            ) {
+                (Value::Int(l), Value::Int(h)) => if l < h {
+                    let first = eval_node(
+                        s,
+                        nodes,
+                        inp,
+                        coords,
+                        seq![Value::Int(l)] + locals,
+                        &body,
+                    );
+                    if !value_valid(first) {
+                        Value::Invalid
+                    } else if l + 1 >= h {
+                        first
+                    } else {
+                        eval_steps(s, nodes, inp, coords, locals, Some(kind), body, l + 1, h, first)
                     }
                 } else {
                     Value::Invalid
                 },
                 _ => Value::Invalid,
-            }
-        },
-        Expr::Length { buf, axis } => if buf < s.domain.buffers@.len() {
-            let b = s.domain.buffers@[buf as int];
-            if axis < b.shape@.len() {
-                let sh = shape(b.shape@, inp.dims);
-                if axis < sh.len() {
-                    Value::Int(sh[axis as int])
-                } else {
-                    Value::Invalid
-                }
-            } else {
-                Value::Invalid
-            }
-        } else {
-            Value::Invalid
-        },
-        // Only the selected branch needs a value. Similarly, false And and
-        // true Or below never demand the right operand. An invalid condition
-        // cannot select a branch; it is not equivalent to false.
-        Expr::If { cond, then_expr, else_expr } => match eval_expr(s, inp, coords, locals, &*cond) {
-            Value::Bool(b) => if b {
-                eval_expr(s, inp, coords, locals, &*then_expr)
-            } else {
-                eval_expr(s, inp, coords, locals, &*else_expr)
             },
-            _ => Value::Invalid,
-        },
-        Expr::Unary { unary_op, arg } => eval_unary(
-            unary_op,
-            eval_expr(s, inp, coords, locals, &*arg),
-        ),
-        Expr::Binary { binary_op, lhs, rhs } => {
-            let left = eval_expr(s, inp, coords, locals, &*lhs);
-            match (binary_op, left) {
-                (BinaryOp::And, Value::Bool(false)) => Value::Bool(false),
-                (BinaryOp::Or, Value::Bool(true)) => Value::Bool(true),
-                _ => eval_binary(binary_op, left, eval_expr(s, inp, coords, locals, &*rhs)),
-            }
-        },
-        // Cast returns a decoded Real, even for an integer target. Quantize
-        // returns a code as Int. For I32 and input -1 these give real -1 and
-        // integer 4294967295 respectively; Decode of the latter gives Int -1.
-        // Only Cast applies `castable` in addition to the nearest-code check.
-        Expr::Cast { to, arg } => {
-            let n = value_to_number(eval_expr(s, inp, coords, locals, &*arg));
-            if n.valid {
-                let c = n.cast(to);
-                if c.valid {
-                    Value::Real(c)
-                } else {
-                    Value::Invalid
+            Expr::Fold { init, lo, hi, step } => {
+                let initial = eval_node(s, nodes, inp, coords, locals, &init);
+                match (
+                    initial,
+                    eval_node(s, nodes, inp, coords, locals, &lo),
+                    eval_node(s, nodes, inp, coords, locals, &hi),
+                ) {
+                    (v, Value::Int(l), Value::Int(h)) => if !value_valid(v) {
+                        Value::Invalid
+                    } else if l > h {
+                        Value::Invalid
+                    } else if l == h {
+                        v
+                    } else {
+                        eval_steps(s, nodes, inp, coords, locals, None, step, l, h, v)
+                    },
+                    _ => Value::Invalid,
                 }
-            } else {
-                Value::Invalid
-            }
-        },
-        Expr::Quantize { to, arg } => {
-            let n = value_to_number(eval_expr(s, inp, coords, locals, &*arg));
-            if n.valid && to.nearest_ok(n.x) {
-                Value::Int(to.nearest(n.x))
-            } else {
-                Value::Invalid
-            }
-        },
-        Expr::Decode { from, bits } => match eval_expr(s, inp, coords, locals, &*bits) {
-            Value::Int(b) => decode_bits_value(from, b),
-            _ => Value::Invalid,
-        },
-        // No implicit identity, even for Sum: [l, l) is invalid. Fold has
-        // an explicit seed, so an empty range returns that seed if valid.
-        // Both operations reject reversed bounds.
-        Expr::Reduce { kind, lo, hi, body } => match (
-            eval_expr(s, inp, coords, locals, &*lo),
-            eval_expr(s, inp, coords, locals, &*hi),
-        ) {
-            (Value::Int(l), Value::Int(h)) => if l < h {
-                let first = eval_expr(s, inp, coords, seq![Value::Int(l)] + locals, &*body);
-                if !value_valid(first) {
-                    Value::Invalid
-                } else if l + 1 >= h {
-                    first
-                } else {
-                    eval_reduce_steps(s, inp, coords, locals, kind, *body, l + 1, h, first)
-                }
-            } else {
-                Value::Invalid
             },
-            _ => Value::Invalid,
-        },
-        Expr::Fold { init, lo, hi, step } => {
-            let initial = eval_expr(s, inp, coords, locals, &*init);
-            match (
-                initial,
-                eval_expr(s, inp, coords, locals, &*lo),
-                eval_expr(s, inp, coords, locals, &*hi),
-            ) {
-                (v, Value::Int(l), Value::Int(h)) => if !value_valid(v) {
+            // Strict binding: an unused argument still has to be defined. Inlining
+            // by substituting only at use sites could drop that obligation.
+            Expr::Let { value, body } => {
+                let v = eval_node(s, nodes, inp, coords, locals, &value);
+                if !value_valid(v) {
                     Value::Invalid
-                } else if l > h {
-                    Value::Invalid
-                } else if l == h {
-                    v
                 } else {
-                    eval_fold_steps(s, inp, coords, locals, *step, l, h, v)
-                },
-                _ => Value::Invalid,
-            }
-        },
-        // Strict binding: an unused argument still has to be defined. Inlining
-        // by substituting only at use sites could drop that obligation.
-        Expr::Let { value, body } => {
-            let v = eval_expr(s, inp, coords, locals, &*value);
-            if !value_valid(v) {
-                Value::Invalid
-            } else {
-                eval_expr(s, inp, coords, seq![v] + locals, &*body)
-            }
+                    eval_node(s, nodes, inp, coords, seq![v] + locals, &body)
+                }
+            },
         },
     }
 }
 
+/// A contract can only refer to its own frozen table, never an advisory one.
+pub open spec fn eval_expr(
+    s: &OpSpec,
+    inp: &InputState,
+    coords: Seq<int>,
+    locals: Seq<Value>,
+    e: &ValueId,
+) -> Value {
+    eval_node(s, s.math.nodes@, inp, coords, locals, e)
+}
+
 /// A defined exponential output denotes a Taylor limit at every legal input and coordinate.
-proof fn exponential_output_is_limit(s: &OpSpec, inp: &InputState, oi: int, p: Shape, arg: Expr)
+proof fn exponential_output_is_limit(s: &OpSpec, inp: &InputState, oi: int, p: Shape, arg: ValueId)
     requires
         semantics::formula_defined(s),
         semantics::input_valid(s, inp),
         0 <= oi < s.math.outputs@.len(),
-        s.math.outputs@[oi].body == (Expr::Unary { unary_op: UnaryOp::Exp, arg: Box::new(arg) }),
+        node_at(s.math.nodes@, s.math.outputs@[oi].body) == Some(
+            Expr::Unary { unary_op: UnaryOp::Exp, arg },
+        ),
         inside(semantics::buffer_shape(s, inp, s.math.outputs@[oi].target as int), p),
     ensures
         match (
@@ -750,6 +810,10 @@ proof fn exponential_output_is_limit(s: &OpSpec, inp: &InputState, oi: int, p: S
     }
 }
 
+spec fn result(node: u32) -> ValueId {
+    ValueId { node, output: 0 }
+}
+
 proof fn analytic_closed_forms(s: &OpSpec, inp: &InputState) {
     series_at_zero();
     sqrt_is_principal_root(1real, 1real);
@@ -768,16 +832,16 @@ proof fn analytic_closed_forms(s: &OpSpec, inp: &InputState) {
     assert(eval_unary(UnaryOp::Sqrt, cancelled) == Value::Real(
         Number { x: 0real, mag: 2real, valid: true },
     ));
-    let zero = Expr::Unary {
-        unary_op: UnaryOp::ToReal,
-        arg: Box::new(Expr::IntLit { int_val: 0 }),
-    };
-    let e = Expr::Unary { unary_op: UnaryOp::Exp, arg: Box::new(zero) };
-    let composed = Expr::Unary { unary_op: UnaryOp::Rsqrt, arg: Box::new(e) };
-    assert(eval_expr(s, inp, seq![], seq![], &Expr::IntLit { int_val: 0 }) == Value::Int(0));
-    assert(eval_expr(s, inp, seq![], seq![], &zero) == z);
-    assert(eval_expr(s, inp, seq![], seq![], &e) == Value::Real(exact(1real)));
-    assert(eval_expr(s, inp, seq![], seq![], &composed) == Value::Real(exact(1real)));
+    let graph = seq![
+        Expr::IntLit { int_val: 0 },
+        Expr::Unary { unary_op: UnaryOp::ToReal, arg: result(0) },
+        Expr::Unary { unary_op: UnaryOp::Exp, arg: result(1) },
+        Expr::Unary { unary_op: UnaryOp::Rsqrt, arg: result(2) },
+    ];
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(0)) == Value::Int(0));
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(1)) == z);
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(2)) == Value::Real(exact(1real)));
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(3)) == Value::Real(exact(1real)));
 }
 
 proof fn singular_operations_are_invalid(s: &OpSpec, inp: &InputState) {
@@ -790,19 +854,66 @@ proof fn singular_operations_are_invalid(s: &OpSpec, inp: &InputState) {
     assert(eval_binary(BinaryOp::Mod, Value::Int(1), Value::Int(0)) == Value::Invalid);
     // Exp cannot recover a value from Log(0). The final If succeeds only
     // because it never selects that expression, not by simplifying exp(log x).
-    let bad = Expr::Unary { unary_op: UnaryOp::Log, arg: Box::new(Expr::Local { depth: 0 }) };
-    let composed = Expr::Unary { unary_op: UnaryOp::Exp, arg: Box::new(bad) };
-    assert(eval_expr(s, inp, seq![], seq![z], &Expr::Local { depth: 0 }) == z);
-    assert(eval_expr(s, inp, seq![], seq![z], &bad) == Value::Invalid);
-    assert(eval_expr(s, inp, seq![], seq![z], &composed) == Value::Invalid);
-    let cond = Expr::BoolLit { bool_val: false };
-    let guarded = Expr::If {
-        cond: Box::new(cond),
-        then_expr: Box::new(composed),
-        else_expr: Box::new(Expr::Local { depth: 0 }),
-    };
-    assert(eval_expr(s, inp, seq![], seq![z], &cond) == Value::Bool(false));
-    assert(eval_expr(s, inp, seq![], seq![z], &guarded) == z);
+    let graph = seq![
+        Expr::Local { depth: 0 },
+        Expr::Unary { unary_op: UnaryOp::Log, arg: result(0) },
+        Expr::Unary { unary_op: UnaryOp::Exp, arg: result(1) },
+        Expr::BoolLit { bool_val: false },
+        Expr::If { cond: result(3), then_expr: result(2), else_expr: result(0) },
+        Expr::Let { value: result(2), body: result(3) },
+    ];
+    assert(eval_node(s, graph, inp, seq![], seq![z], &result(0)) == z);
+    assert(eval_node(s, graph, inp, seq![], seq![z], &result(1)) == Value::Invalid);
+    assert(eval_node(s, graph, inp, seq![], seq![z], &result(2)) == Value::Invalid);
+    assert(eval_node(s, graph, inp, seq![], seq![z], &result(3)) == Value::Bool(false));
+    assert(eval_node(s, graph, inp, seq![], seq![z], &result(4)) == z);
+    assert(eval_node(s, graph, inp, seq![], seq![z], &result(5)) == Value::Invalid);
+}
+
+proof fn malformed_edges(s: &OpSpec, inp: &InputState) {
+    let cycle = seq![
+        Expr::Unary { unary_op: UnaryOp::Neg, arg: result(1) },
+        Expr::Unary { unary_op: UnaryOp::Neg, arg: result(0) },
+    ];
+    assert(node_at(cycle, result(0)) is None);
+    assert(!graph_ordered(cycle));
+    assert(eval_node(s, cycle, inp, seq![], seq![], &result(0)) == Value::Invalid);
+    let literal = seq![Expr::IntLit { int_val: 7 }];
+    assert(eval_node(s, literal, inp, seq![], seq![], &result(1)) == Value::Invalid);
+    assert(eval_node(s, literal, inp, seq![], seq![], &ValueId { node: 0, output: 1 })
+        == Value::Invalid);
+}
+
+proof fn shared_locals_and_empty_ranges(s: &OpSpec, inp: &InputState) {
+    let graph = seq![
+        Expr::IntLit { int_val: 1 },
+        Expr::IntLit { int_val: 3 },
+        Expr::Local { depth: 0 },
+        Expr::Binary { binary_op: BinaryOp::Mul, lhs: result(2), rhs: result(2) },
+        Expr::Reduce { kind: ReduceKind::Sum, lo: result(0), hi: result(1), body: result(3) },
+        Expr::Reduce { kind: ReduceKind::Sum, lo: result(0), hi: result(0), body: result(3) },
+        Expr::Fold { init: result(1), lo: result(0), hi: result(0), step: result(3) },
+        Expr::Fold { init: result(1), lo: result(1), hi: result(0), step: result(3) },
+    ];
+    let a = seq![Value::Int(1)];
+    let b = seq![Value::Int(2)];
+    assert(eval_node(s, graph, inp, seq![], a, &result(2)) == Value::Int(1));
+    assert(eval_node(s, graph, inp, seq![], b, &result(2)) == Value::Int(2));
+    assert(eval_node(s, graph, inp, seq![], a, &result(3)) == Value::Int(1));
+    assert(eval_node(s, graph, inp, seq![], b, &result(3)) == Value::Int(4));
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(0)) == Value::Int(1));
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(1)) == Value::Int(3));
+    assert(a + Seq::empty() =~= a);
+    assert(b + Seq::empty() =~= b);
+    let sum = Some(ReduceKind::Sum);
+    assert(eval_steps(s, graph, inp, seq![], seq![], sum, result(3), 3, 3, Value::Int(5))
+        == Value::Int(5));
+    assert(eval_steps(s, graph, inp, seq![], seq![], sum, result(3), 2, 3, Value::Int(1))
+        == Value::Int(5));
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(4)) == Value::Int(5));
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(5)) == Value::Invalid);
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(6)) == Value::Int(3));
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(7)) == Value::Invalid);
 }
 
 } // verus!

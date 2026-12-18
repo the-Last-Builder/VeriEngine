@@ -125,7 +125,7 @@ pub open spec fn domain_well_formed(s: &OpSpec) -> bool {
         ) == Some(Sort::Bool)
 }
 
-pub open spec fn output_def_well_formed(s: &OpSpec, target: u32, body: &Expr) -> bool {
+pub open spec fn output_def_well_formed(s: &OpSpec, target: u32, body: &ValueId) -> bool {
     if 0 <= target < s.domain.buffers@.len() {
         let b = &s.domain.buffers@[target as int];
         out_or_inout_at(s, target as int) && expr_sort(s, b.shape@.len() as int, Seq::empty(), body)
@@ -139,6 +139,7 @@ pub open spec fn output_def_well_formed(s: &OpSpec, target: u32, body: &Expr) ->
 // no pair may share a target. Conversely, each writable buffer needs some
 // definition. Distinct targets alone would allow a missing secondary output.
 pub open spec fn math_well_formed(s: &OpSpec) -> bool {
+    &&& graph_ordered(s.math.nodes@)
     &&& s.math.outputs@.len() > 0
     &&& forall|oi: int|
         #![trigger s.math.outputs@[oi]]
@@ -551,7 +552,7 @@ pub open spec fn output_value_ok(
     exec: &Execution,
     bid: int,
     coords: Shape,
-    body: &Expr,
+    body: &ValueId,
 ) -> bool {
     if 0 <= bid < s.domain.buffers@.len() {
         let b = &s.domain.buffers@[bid];

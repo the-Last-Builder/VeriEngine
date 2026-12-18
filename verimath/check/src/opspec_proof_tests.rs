@@ -13,17 +13,29 @@ use vstd::arithmetic::power2::{lemma2_to64, lemma_pow2, lemma_pow2_unfold, pow2}
 
 verus! {
 
-pub open spec fn is_one_real_expr(e: &Expr) -> bool {
-    match *e {
-        Expr::RealLit { real_val } => real_val.m == 1 && real_val.e == 0,
-        _ => false,
+// Only the concrete witnesses choose table positions. Layouts follow the roots
+// and accept any ordered table, including shared operands and unused nodes.
+fn int_math(int_val: i64) -> (math: Math)
+    ensures
+        graph_ordered(math.nodes@),
+        math.outputs@.len() == 1,
+        math.outputs@[0].target == 0,
+        node_at(math.nodes@, math.outputs@[0].body) == Some(Expr::IntLit { int_val }),
+{
+    Math {
+        nodes: vec![Expr::IntLit { int_val }],
+        outputs: vec![OutputDef { target: 0, body: ValueId { node: 0, output: 0 } }],
     }
 }
 
-pub open spec fn is_cancel_one_expr(e: &Expr) -> bool {
-    match *e {
-        Expr::Binary { binary_op: BinaryOp::Sub, lhs, rhs } => is_one_real_expr(&*lhs)
-            && is_one_real_expr(&*rhs),
+pub open spec fn is_one_real_expr(nodes: Seq<Expr>, e: ValueId) -> bool {
+    node_at(nodes, e) == Some(Expr::RealLit { real_val: CoreDy { m: 1, e: 0 } })
+}
+
+pub open spec fn is_cancel_one_expr(nodes: Seq<Expr>, e: ValueId) -> bool {
+    match node_at(nodes, e) {
+        Some(Expr::Binary { binary_op: BinaryOp::Sub, lhs, rhs }) => is_one_real_expr(nodes, lhs)
+            && is_one_real_expr(nodes, rhs),
         _ => false,
     }
 }
@@ -57,7 +69,8 @@ pub open spec fn cancel_layout(
     &&& s.effects.null_slot_protected@[0] == false
     &&& s.math.outputs@.len() == 1
     &&& s.math.outputs@[0].target == 0
-    &&& is_cancel_one_expr(&s.math.outputs@[0].body)
+    &&& graph_ordered(s.math.nodes@)
+    &&& is_cancel_one_expr(s.math.nodes@, s.math.outputs@[0].body)
     &&& s.numerics.mode == Mode::ExactAlgebraic
     &&& s.numerics.min_acc_dtype == Storage::F32
     &&& s.numerics.require_finite
@@ -94,15 +107,16 @@ fn cancel_spec(abs_m: i128, rel_m: i128, scale: ToleranceScale) -> (s: OpSpec)
             constraints: vec![],
         },
         math: Math {
-            outputs:
-                vec![OutputDef {
-                target: 0u32,
-                body: Expr::Binary {
+            nodes:
+                vec![
+                Expr::RealLit { real_val: CoreDy { m: 1, e: 0 } },
+                Expr::Binary {
                     binary_op: BinaryOp::Sub,
-                    lhs: Box::new(Expr::RealLit { real_val: CoreDy { m: 1, e: 0 } }),
-                    rhs: Box::new(Expr::RealLit { real_val: CoreDy { m: 1, e: 0 } }),
+                    lhs: ValueId { node: 0, output: 0 },
+                    rhs: ValueId { node: 0, output: 0 },
                 },
-            }],
+            ],
+            outputs: vec![OutputDef { target: 0, body: ValueId { node: 1, output: 0 } }],
         },
         numerics: Numerics {
             mode: Mode::ExactAlgebraic,
@@ -127,6 +141,7 @@ fn cancel_spec(abs_m: i128, rel_m: i128, scale: ToleranceScale) -> (s: OpSpec)
             assert(rel_m == 1);
             assert(real_dy(CoreDy { m: rel_m, e: 0 }) == 1real);
         }
+        assert(graph_ordered(s.math.nodes@));
         assert(cancel_layout(&s, abs_m, rel_m, scale));
         lemma_cancel_spec_valid(&s, abs_m, rel_m, scale);
     }
@@ -135,7 +150,7 @@ fn cancel_spec(abs_m: i128, rel_m: i128, scale: ToleranceScale) -> (s: OpSpec)
 
 proof fn lemma_cancel_body_props(s: &OpSpec, inp: &InputState, p: Shape)
     requires
-        is_cancel_one_expr(&s.math.outputs@[0].body),
+        is_cancel_one_expr(s.math.nodes@, s.math.outputs@[0].body),
     ensures
         expr_sort(s, 1, Seq::empty(), &s.math.outputs@[0].body) == Some(Sort::Real),
         eval_expr(s, inp, p, Seq::empty(), &s.math.outputs@[0].body) == Value::Real(
@@ -144,20 +159,19 @@ proof fn lemma_cancel_body_props(s: &OpSpec, inp: &InputState, p: Shape)
 {
     lemma_real_dy_small();
     reveal_with_fuel(expr_sort, 2);
-    reveal_with_fuel(eval_expr, 2);
-    let body = &s.math.outputs@[0].body;
-    assert(is_cancel_one_expr(body));
-    match *body {
-        Expr::Binary { binary_op, lhs, rhs } => {
+    reveal_with_fuel(eval_node, 2);
+    let nodes = s.math.nodes@;
+    match node_at(nodes, s.math.outputs@[0].body) {
+        Some(Expr::Binary { binary_op, lhs, rhs }) => {
             assert(binary_op == BinaryOp::Sub);
-            assert(is_one_real_expr(&*lhs));
-            assert(is_one_real_expr(&*rhs));
-            assert(expr_sort(s, 1, Seq::empty(), &*lhs) == Some(Sort::Real));
-            assert(expr_sort(s, 1, Seq::empty(), &*rhs) == Some(Sort::Real));
-            assert(eval_expr(s, inp, p, Seq::empty(), &*lhs) == Value::Real(
+            assert(is_one_real_expr(nodes, lhs));
+            assert(is_one_real_expr(nodes, rhs));
+            assert(expr_sort(s, 1, Seq::empty(), &lhs) == Some(Sort::Real));
+            assert(expr_sort(s, 1, Seq::empty(), &rhs) == Some(Sort::Real));
+            assert(eval_expr(s, inp, p, Seq::empty(), &lhs) == Value::Real(
                 Number { x: 1real, mag: 1real, valid: true },
             ));
-            assert(eval_expr(s, inp, p, Seq::empty(), &*rhs) == Value::Real(
+            assert(eval_expr(s, inp, p, Seq::empty(), &rhs) == Value::Real(
                 Number { x: 1real, mag: 1real, valid: true },
             ));
         },
@@ -726,20 +740,12 @@ pub open spec fn multi_layout(s: &OpSpec) -> bool {
     &&& s.effects.null_slot_protected@[3] == false
     &&& s.math.outputs@.len() == 3
     &&& s.math.outputs@[0].target == 1
-    &&& match s.math.outputs@[0].body {
-        Expr::IntLit { int_val } => int_val == 5,
-        _ => false,
-    }
+    &&& graph_ordered(s.math.nodes@)
+    &&& node_at(s.math.nodes@, s.math.outputs@[0].body) == Some(Expr::IntLit { int_val: 5 })
     &&& s.math.outputs@[1].target == 2
-    &&& match s.math.outputs@[1].body {
-        Expr::IntLit { int_val } => int_val == 7,
-        _ => false,
-    }
+    &&& node_at(s.math.nodes@, s.math.outputs@[1].body) == Some(Expr::IntLit { int_val: 7 })
     &&& s.math.outputs@[2].target == 3
-    &&& match s.math.outputs@[2].body {
-        Expr::IntLit { int_val } => int_val == 9,
-        _ => false,
-    }
+    &&& node_at(s.math.nodes@, s.math.outputs@[2].body) == Some(Expr::IntLit { int_val: 9 })
     &&& s.numerics.mode == Mode::ExactAlgebraic
     &&& s.numerics.min_acc_dtype == Storage::F32
     &&& s.numerics.require_finite
@@ -794,11 +800,17 @@ fn multi_spec() -> (s: OpSpec)
             constraints: vec![],
         },
         math: Math {
+            nodes:
+                vec![
+                Expr::IntLit { int_val: 5 },
+                Expr::IntLit { int_val: 7 },
+                Expr::IntLit { int_val: 9 },
+            ],
             outputs:
                 vec![
-                OutputDef { target: 1u32, body: Expr::IntLit { int_val: 5 } },
-                OutputDef { target: 2u32, body: Expr::IntLit { int_val: 7 } },
-                OutputDef { target: 3u32, body: Expr::IntLit { int_val: 9 } },
+                OutputDef { target: 1, body: ValueId { node: 0, output: 0 } },
+                OutputDef { target: 2, body: ValueId { node: 1, output: 0 } },
+                OutputDef { target: 3, body: ValueId { node: 2, output: 0 } },
             ],
         },
         numerics: Numerics {
@@ -829,18 +841,16 @@ fn multi_spec() -> (s: OpSpec)
         assert(s.math.outputs@[0].target == 1);
         assert(s.math.outputs@[1].target == 2);
         assert(s.math.outputs@[2].target == 3);
-        assert(match s.math.outputs@[0].body {
-            Expr::IntLit { int_val } => int_val == 5,
-            _ => false,
-        });
-        assert(match s.math.outputs@[1].body {
-            Expr::IntLit { int_val } => int_val == 7,
-            _ => false,
-        });
-        assert(match s.math.outputs@[2].body {
-            Expr::IntLit { int_val } => int_val == 9,
-            _ => false,
-        });
+        assert(graph_ordered(s.math.nodes@));
+        assert(node_at(s.math.nodes@, s.math.outputs@[0].body) == Some(
+            Expr::IntLit { int_val: 5 },
+        ));
+        assert(node_at(s.math.nodes@, s.math.outputs@[1].body) == Some(
+            Expr::IntLit { int_val: 7 },
+        ));
+        assert(node_at(s.math.nodes@, s.math.outputs@[2].body) == Some(
+            Expr::IntLit { int_val: 9 },
+        ));
         assert(s.numerics.output_tolerance@.len() == 4);
         assert(multi_layout(&s));
         lemma_pow2_small();
@@ -1063,7 +1073,7 @@ proof fn lemma_multi_outputs_defined(s: &OpSpec, inp: &InputState)
         outputs_defined(s, inp),
 {
     lemma_multi_shapes(s, inp);
-    reveal_with_fuel(eval_expr, 2);
+    reveal_with_fuel(eval_node, 2);
     assert(eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[0].body) == Value::Int(5));
     assert(eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[1].body) == Value::Int(7));
     assert(eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[2].body) == Value::Int(9));
@@ -1465,7 +1475,7 @@ proof fn lemma_multi_numeric_ok(s: &OpSpec, inp: &InputState, exec: &Execution)
 {
     lemma_pow2_small();
     lemma_multi_shapes(s, inp);
-    reveal_with_fuel(eval_expr, 2);
+    reveal_with_fuel(eval_node, 2);
     assert(eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[0].body) == Value::Int(5));
     assert(eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[1].body) == Value::Int(7));
     assert(eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[2].body) == Value::Int(9));
@@ -1568,10 +1578,8 @@ pub open spec fn empty_layout(s: &OpSpec) -> bool {
     &&& s.effects.null_slot_protected@[0] == false
     &&& s.math.outputs@.len() == 1
     &&& s.math.outputs@[0].target == 0
-    &&& match s.math.outputs@[0].body {
-        Expr::IntLit { int_val } => int_val == 3,
-        _ => false,
-    }
+    &&& graph_ordered(s.math.nodes@)
+    &&& node_at(s.math.nodes@, s.math.outputs@[0].body) == Some(Expr::IntLit { int_val: 3 })
     &&& s.numerics.mode == Mode::ExactAlgebraic
     &&& s.numerics.min_acc_dtype == Storage::F32
     &&& s.numerics.require_finite
@@ -1601,13 +1609,7 @@ fn empty_spec() -> (s: OpSpec)
             }],
             constraints: vec![],
         },
-        math: Math {
-            outputs:
-                vec![OutputDef {
-                target: 0u32,
-                body: Expr::IntLit { int_val: 3 },
-            }],
-        },
+        math: int_math(3),
         numerics: Numerics {
             mode: Mode::ExactAlgebraic,
             min_acc_dtype: Storage::F32,
@@ -1824,11 +1826,11 @@ pub open spec fn undef_layout(s: &OpSpec) -> bool {
     &&& s.effects.null_slot_protected@[1] == false
     &&& s.math.outputs@.len() == 1
     &&& s.math.outputs@[0].target == 1
-    &&& match s.math.outputs@[0].body {
-        Expr::Read { buf, index } => buf == 0 && match *index {
-            Expr::IntLit { int_val } => int_val == 1,
-            _ => false,
-        },
+    &&& graph_ordered(s.math.nodes@)
+    &&& match node_at(s.math.nodes@, s.math.outputs@[0].body) {
+        Some(Expr::Read { buf, index }) => buf == 0 && node_at(s.math.nodes@, index) == Some(
+            Expr::IntLit { int_val: 1 },
+        ),
         _ => false,
     }
     &&& s.numerics.mode == Mode::ExactAlgebraic
@@ -1870,11 +1872,12 @@ fn undef_spec() -> (s: OpSpec)
             constraints: vec![],
         },
         math: Math {
-            outputs:
-                vec![OutputDef {
-                target: 1u32,
-                body: Expr::Read { buf: 0u32, index: Box::new(Expr::IntLit { int_val: 1 }) },
-            }],
+            nodes:
+                vec![
+                Expr::IntLit { int_val: 1 },
+                Expr::Read { buf: 0, index: ValueId { node: 0, output: 0 } },
+            ],
+            outputs: vec![OutputDef { target: 1, body: ValueId { node: 1, output: 0 } }],
         },
         numerics: Numerics {
             mode: Mode::ExactAlgebraic,
@@ -1896,10 +1899,10 @@ fn undef_spec() -> (s: OpSpec)
         assert(s.effects.access@[1] == Access::Out);
         assert(s.math.outputs@.len() == 1);
         assert(s.math.outputs@[0].target == 1);
-        assert(s.math.outputs@[0].body == Expr::Read {
-            buf: 0u32,
-            index: Box::new(Expr::IntLit { int_val: 1 }),
-        });
+        assert(graph_ordered(s.math.nodes@));
+        assert(node_at(s.math.nodes@, s.math.outputs@[0].body) == Some(
+            Expr::Read { buf: 0, index: ValueId { node: 0, output: 0 } },
+        ));
         assert(undef_layout(&s));
         lemma_undef_well_formed(&s);
     }
@@ -2100,7 +2103,7 @@ proof fn lemma_undef_eval_invalid(s: &OpSpec, inp: &InputState)
         eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[0].body) == Value::Invalid,
 {
     assert(buffer_shape(s, inp, 0) == seq![1int]);
-    reveal_with_fuel(eval_expr, 2);
+    reveal_with_fuel(eval_node, 2);
     reveal_with_fuel(size, 2);
     assert(size(seq![1int]) == 1nat);
     assert(!(0 <= 1 && 1 < size(seq![1int])));
@@ -2263,10 +2266,8 @@ pub open spec fn const_out_layout(s: &OpSpec) -> bool {
     &&& s.effects.null_slot_protected@[0] == false
     &&& s.math.outputs@.len() == 1
     &&& s.math.outputs@[0].target == 0
-    &&& match s.math.outputs@[0].body {
-        Expr::IntLit { int_val } => int_val == 3,
-        _ => false,
-    }
+    &&& graph_ordered(s.math.nodes@)
+    &&& node_at(s.math.nodes@, s.math.outputs@[0].body) == Some(Expr::IntLit { int_val: 3 })
     &&& s.numerics.mode == Mode::ExactAlgebraic
     &&& s.numerics.min_acc_dtype == Storage::F32
     &&& s.numerics.require_finite
@@ -2296,13 +2297,7 @@ fn const_out_spec() -> (s: OpSpec)
             }],
             constraints: vec![],
         },
-        math: Math {
-            outputs:
-                vec![OutputDef {
-                target: 0u32,
-                body: Expr::IntLit { int_val: 3 },
-            }],
-        },
+        math: int_math(3),
         numerics: Numerics {
             mode: Mode::ExactAlgebraic,
             min_acc_dtype: Storage::F32,
@@ -2513,7 +2508,7 @@ proof fn lemma_const_outputs_defined(s: &OpSpec, inp: &InputState)
         outputs_defined(s, inp),
 {
     lemma_one_shape(s, inp);
-    reveal_with_fuel(eval_expr, 2);
+    reveal_with_fuel(eval_node, 2);
     assert(eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[0].body) == Value::Int(3));
     assert(reference_value_defined(Storage::U8, Value::Int(3)));
     assert(positive(buffer_shape(s, inp, 0)));
@@ -2652,7 +2647,7 @@ proof fn lemma_const_output_value_ok(s: &OpSpec, inp: &InputState, exec: &Execut
     ensures
         output_value_ok(s, inp, exec, 0, p, &s.math.outputs@[0].body),
 {
-    reveal_with_fuel(eval_expr, 2);
+    reveal_with_fuel(eval_node, 2);
     assert(eval_expr(s, inp, p, Seq::empty(), &s.math.outputs@[0].body) == Value::Int(3));
     assert(resolved_policy(s, 0) == Some(TolerancePolicy::ExactBits));
     assert(reference_bits_defined(Storage::U8, Value::Int(3)));
@@ -2914,7 +2909,7 @@ proof fn lemma_const_bad_output_fails(s: &OpSpec, inp: &InputState, exec: &Execu
     assert(buffer_shape(s, inp, 0) == seq![1int]);
     assert(inside(buffer_shape(s, inp, 0), seq![0int]));
     assert(!protected_location(s, 0, seq![0int]));
-    reveal_with_fuel(eval_expr, 2);
+    reveal_with_fuel(eval_node, 2);
     assert(eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[0].body) == Value::Int(3));
     assert(resolved_policy(s, 0) == Some(TolerancePolicy::ExactBits));
     assert(reference_bits_defined(Storage::U8, Value::Int(3)));
@@ -3205,7 +3200,7 @@ fn missing_tolerance_spec() -> (s: OpSpec)
             }],
             constraints: vec![],
         },
-        math: Math { outputs: vec![OutputDef { target: 0u32, body: Expr::IntLit { int_val: 3 } }] },
+        math: int_math(3),
         numerics: Numerics {
             mode: Mode::ExactAlgebraic,
             min_acc_dtype: Storage::F32,
@@ -3257,14 +3252,12 @@ fn bad_reference_spec() -> (s: OpSpec)
             constraints: vec![],
         },
         math: Math {
-            outputs:
-                vec![OutputDef {
-                target: 1u32,
-                body: Expr::Read {
-                    buf: 7u32,
-                    index: Box::new(Expr::IntLit { int_val: 0 }),
-                },
-            }],
+            nodes:
+                vec![
+                Expr::IntLit { int_val: 0 },
+                Expr::Read { buf: 7, index: ValueId { node: 0, output: 0 } },
+            ],
+            outputs: vec![OutputDef { target: 1, body: ValueId { node: 1, output: 0 } }],
         },
         numerics: Numerics {
             mode: Mode::ExactAlgebraic,
@@ -3280,10 +3273,10 @@ fn bad_reference_spec() -> (s: OpSpec)
     };
     proof {
         reveal_with_fuel(expr_sort, 2);
-        assert(s.math.outputs@[0].body == Expr::Read {
-            buf: 7u32,
-            index: Box::new(Expr::IntLit { int_val: 0 }),
-        });
+        assert(graph_ordered(s.math.nodes@));
+        assert(node_at(s.math.nodes@, s.math.outputs@[0].body) == Some(
+            Expr::Read { buf: 7, index: ValueId { node: 0, output: 0 } },
+        ));
         assert(expr_sort(&s, 1, Seq::empty(), &s.math.outputs@[0].body) == None);
         assert(!output_def_well_formed(&s, 1, &s.math.outputs@[0].body));
         if math_well_formed(&s) {
@@ -3450,36 +3443,28 @@ pub open spec fn no_tensor_input() -> InputState {
     }
 }
 
+spec fn result(node: u32) -> ValueId {
+    ValueId { node, output: 0 }
+}
+
 pub fn check_integer_quantize_cast_boundaries() -> (ok: bool)
     ensures
         ok,
 {
     let s = const_out_spec();
-    let q255 = Expr::Quantize {
-        to: Storage::U8,
-        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: 255, e: 0 } }),
-    };
-    let qneg = Expr::Quantize {
-        to: Storage::U8,
-        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: -1, e: 0 } }),
-    };
-    let qi32 = Expr::Quantize {
-        to: Storage::I32,
-        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: -1, e: -2 } }),
-    };
-    let c255 = Expr::Cast {
-        to: Storage::U8,
-        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: 255, e: 0 } }),
-    };
-    let cneg = Expr::Cast {
-        to: Storage::U8,
-        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: -1, e: 0 } }),
-    };
-    let ci32 = Expr::Cast {
-        to: Storage::I32,
-        arg: Box::new(Expr::RealLit { real_val: CoreDy { m: -1, e: -2 } }),
-    };
     proof {
+        let nodes = seq![
+            Expr::RealLit { real_val: CoreDy { m: 255, e: 0 } },
+            Expr::RealLit { real_val: CoreDy { m: -1i128, e: 0 } },
+            Expr::RealLit { real_val: CoreDy { m: -1i128, e: -2i64 } },
+            Expr::Quantize { to: Storage::U8, arg: result(0) },
+            Expr::Quantize { to: Storage::U8, arg: result(1) },
+            Expr::Quantize { to: Storage::I32, arg: result(2) },
+            Expr::Cast { to: Storage::U8, arg: result(0) },
+            Expr::Cast { to: Storage::U8, arg: result(1) },
+            Expr::Cast { to: Storage::I32, arg: result(2) },
+        ];
+        assert(graph_ordered(nodes));
         lemma_real_dy_zero_exp(255i128);
         lemma_real_dy_zero_exp(-1i128);
         lemma_real_dy_neg_quarter();
@@ -3487,17 +3472,17 @@ pub fn check_integer_quantize_cast_boundaries() -> (ok: bool)
         lemma_i32_nearest_zero();
         let inp = no_tensor_input();
         let coords = seq![0int];
-        reveal_with_fuel(eval_expr, 2);
-        assert(eval_expr(&s, &inp, coords, Seq::empty(), &q255) == Value::Int(255));
-        assert(eval_expr(&s, &inp, coords, Seq::empty(), &qneg) == Value::Int(0));
-        assert(eval_expr(&s, &inp, coords, Seq::empty(), &qi32) == Value::Int(0));
-        assert(eval_expr(&s, &inp, coords, Seq::empty(), &c255) == Value::Real(
+        reveal_with_fuel(eval_node, 2);
+        assert(eval_node(&s, nodes, &inp, coords, Seq::empty(), &result(3)) == Value::Int(255));
+        assert(eval_node(&s, nodes, &inp, coords, Seq::empty(), &result(4)) == Value::Int(0));
+        assert(eval_node(&s, nodes, &inp, coords, Seq::empty(), &result(5)) == Value::Int(0));
+        assert(eval_node(&s, nodes, &inp, coords, Seq::empty(), &result(6)) == Value::Real(
             Number { x: 255real, mag: 255real, valid: true },
         ));
-        assert(eval_expr(&s, &inp, coords, Seq::empty(), &cneg) == Value::Real(
+        assert(eval_node(&s, nodes, &inp, coords, Seq::empty(), &result(7)) == Value::Real(
             Number { x: 0real, mag: 1real, valid: true },
         ));
-        assert(eval_expr(&s, &inp, coords, Seq::empty(), &ci32) == Value::Real(
+        assert(eval_node(&s, nodes, &inp, coords, Seq::empty(), &result(8)) == Value::Real(
             Number { x: 0real, mag: 0.25real, valid: true },
         ));
         assert(reference_value_defined(Storage::U8, Value::Int(255)));
@@ -3512,6 +3497,7 @@ pub open spec fn empty_math_layout(s: &OpSpec) -> bool {
     &&& s.domain.scalars@.len() == 0
     &&& s.domain.buffers@.len() == 0
     &&& s.domain.constraints@.len() == 0
+    &&& graph_ordered(s.math.nodes@)
     &&& s.math.outputs@.len() == 0
     &&& s.numerics.mode == Mode::ExactAlgebraic
     &&& s.numerics.min_acc_dtype == Storage::F32
@@ -3528,7 +3514,7 @@ fn empty_math_spec() -> (s: OpSpec)
 {
     OpSpec {
         domain: Domain { dims: vec![], scalars: vec![], buffers: vec![], constraints: vec![] },
-        math: Math { outputs: vec![] },
+        math: Math { nodes: vec![], outputs: vec![] },
         numerics: Numerics {
             mode: Mode::ExactAlgebraic,
             min_acc_dtype: Storage::F32,
@@ -3621,7 +3607,7 @@ pub fn check_protected_out_rejected() -> (ok: bool)
             }],
             constraints: vec![],
         },
-        math: Math { outputs: vec![OutputDef { target: 0u32, body: Expr::IntLit { int_val: 5 } }] },
+        math: int_math(5),
         numerics: Numerics {
             mode: Mode::ExactAlgebraic,
             min_acc_dtype: Storage::F32,
@@ -3658,10 +3644,8 @@ pub open spec fn protected_inout_layout(s: &OpSpec) -> bool {
     &&& s.effects.null_slot_protected@[0] == true
     &&& s.math.outputs@.len() == 1
     &&& s.math.outputs@[0].target == 0
-    &&& match s.math.outputs@[0].body {
-        Expr::IntLit { int_val } => int_val == 9,
-        _ => false,
-    }
+    &&& graph_ordered(s.math.nodes@)
+    &&& node_at(s.math.nodes@, s.math.outputs@[0].body) == Some(Expr::IntLit { int_val: 9 })
     &&& s.numerics.mode == Mode::ExactAlgebraic
     &&& s.numerics.min_acc_dtype == Storage::F32
     &&& s.numerics.require_finite
@@ -3692,7 +3676,7 @@ fn protected_inout_spec() -> (s: OpSpec)
             }],
             constraints: vec![],
         },
-        math: Math { outputs: vec![OutputDef { target: 0u32, body: Expr::IntLit { int_val: 9 } }] },
+        math: int_math(9),
         numerics: Numerics {
             mode: Mode::ExactAlgebraic,
             min_acc_dtype: Storage::F32,
@@ -3890,7 +3874,7 @@ proof fn lemma_pi_spec_valid(s: &OpSpec)
         assert(buffer_input_ok(s, &inp, 0));
         assert(buffer_shape(s, &inp, 0) =~= seq![1int]);
         assert(positive(buffer_shape(s, &inp, 0)));
-        reveal_with_fuel(eval_expr, 2);
+        reveal_with_fuel(eval_node, 2);
         assert(eval_expr(s, &inp, seq![0int], Seq::empty(), &s.math.outputs@[0].body) == Value::Int(
             9,
         ));
@@ -4009,7 +3993,7 @@ proof fn lemma_pi_mismatch_numeric_fails(s: &OpSpec, inp: &InputState, exec: &Ex
     lemma_pow2_small();
     assert(buffer_shape(s, inp, 0) =~= seq![1int]);
     assert(inside(buffer_shape(s, inp, 0), seq![0int]));
-    reveal_with_fuel(eval_expr, 2);
+    reveal_with_fuel(eval_node, 2);
     assert(eval_expr(s, inp, seq![0int], Seq::empty(), &s.math.outputs@[0].body) == Value::Int(9));
     assert(resolved_policy(s, 0) == Some(TolerancePolicy::ExactBits));
     assert(reference_bits_defined(Storage::U8, Value::Int(9)));
@@ -4035,7 +4019,7 @@ proof fn lemma_pi_match_numeric_ok(s: &OpSpec, inp: &InputState, exec: &Executio
 {
     lemma_pow2_small();
     assert(buffer_shape(s, inp, 0) =~= seq![1int]);
-    reveal_with_fuel(eval_expr, 2);
+    reveal_with_fuel(eval_node, 2);
     assert forall|oi: int| #![trigger s.math.outputs@[oi]] 0 <= oi < s.math.outputs@.len() implies {
         let o = s.math.outputs@[oi];
         if 0 <= o.target < s.domain.buffers@.len() {
@@ -4131,65 +4115,54 @@ pub fn check_protected_inout_matching_satisfiable() -> (ok: bool)
     true
 }
 
-pub open spec fn is_quantized_zero_read(s: &OpSpec, e: &Expr, storage: Storage) -> bool {
-    match *e {
-        Expr::Read { buf, index } => {
+pub open spec fn is_quantized_zero_read(s: &OpSpec, e: &ValueId, storage: Storage) -> bool {
+    match node_at(s.math.nodes@, *e) {
+        Some(Expr::Read { buf, index }) => {
             buf < s.domain.buffers@.len() && readable_buffer(s, buf as int)
-                && s.domain.buffers@[buf as int].dtype == storage && !storage.integer()
-                && match *index {
-                Expr::IntLit { int_val } => int_val == 0,
-                _ => false,
-            }
+                && s.domain.buffers@[buf as int].dtype == storage && !storage.integer() && node_at(
+                s.math.nodes@,
+                index,
+            ) == Some(Expr::IntLit { int_val: 0 })
         },
         _ => false,
     }
 }
 
-pub open spec fn is_double_decode_of_zero_read(s: &OpSpec, e: &Expr, storage: Storage) -> bool {
-    match *e {
-        Expr::Decode { from, bits } => {
-            from == storage && match *bits {
-                Expr::Read { buf, index } => {
-                    buf < s.domain.buffers@.len() && readable_buffer(s, buf as int)
-                        && s.domain.buffers@[buf as int].dtype == storage && !storage.integer()
-                        && match *index {
-                        Expr::IntLit { int_val } => int_val == 0,
-                        _ => false,
-                    }
-                },
-                _ => false,
-            }
-        },
+pub open spec fn is_double_decode_of_zero_read(s: &OpSpec, e: &ValueId, storage: Storage) -> bool {
+    match node_at(s.math.nodes@, *e) {
+        Some(Expr::Decode { from, bits }) => from == storage && is_quantized_zero_read(
+            s,
+            &bits,
+            storage,
+        ),
         _ => false,
     }
 }
 
-pub open spec fn is_zero_code_decode(e: &Expr, storage: Storage) -> bool {
-    match *e {
-        Expr::Decode { from, bits } => from == storage && match *bits {
-            Expr::IntLit { int_val } => int_val == 0,
-            _ => false,
-        },
+pub open spec fn is_zero_code_decode(s: &OpSpec, e: &ValueId, storage: Storage) -> bool {
+    match node_at(s.math.nodes@, *e) {
+        Some(Expr::Decode { from, bits }) => from == storage && node_at(s.math.nodes@, bits)
+            == Some(Expr::IntLit { int_val: 0 }),
         _ => false,
     }
 }
 
 /// A typed read from a quantized buffer already decodes storage bits to an ideal real.
-proof fn lemma_quantized_zero_read_has_real_sort(s: &OpSpec, e: &Expr, storage: Storage)
+proof fn lemma_quantized_zero_read_has_real_sort(s: &OpSpec, e: &ValueId, storage: Storage)
     requires
         is_quantized_zero_read(s, e, storage),
     ensures
         expr_sort(s, 1, Seq::empty(), e) == Some(Sort::Real),
 {
-    match *e {
-        Expr::Read { buf, index } => {
+    match node_at(s.math.nodes@, *e) {
+        Some(Expr::Read { buf, index }) => {
             assert(buf < s.domain.buffers@.len());
             assert(readable_buffer(s, buf as int));
             assert(s.domain.buffers@[buf as int].dtype == storage);
             assert(buffer_dtype_at(s, buf as int) == storage);
             assert(!storage.integer());
             assert(scalar_sort(storage) == Sort::Real);
-            assert(expr_sort(s, 1, Seq::empty(), &*index) == Some(Sort::Int));
+            assert(expr_sort(s, 1, Seq::empty(), &index) == Some(Sort::Int));
             reveal_with_fuel(expr_sort, 2);
             assert(expr_sort(s, 1, Seq::empty(), e) == Some(Sort::Real));
         },
@@ -4201,18 +4174,18 @@ proof fn lemma_quantized_zero_read_has_real_sort(s: &OpSpec, e: &Expr, storage: 
 
 /// Wrapping `Decode` around a quantized typed read is ill-typed because `Decode` requires
 /// an integer bit code, not a decoded ideal real.
-proof fn lemma_double_decode_quantized_read_rejected(s: &OpSpec, e: &Expr, storage: Storage)
+proof fn lemma_double_decode_quantized_read_rejected(s: &OpSpec, e: &ValueId, storage: Storage)
     requires
         is_double_decode_of_zero_read(s, e, storage),
     ensures
         expr_sort(s, 1, Seq::empty(), e) == None,
 {
-    match *e {
-        Expr::Decode { from, bits } => {
+    match node_at(s.math.nodes@, *e) {
+        Some(Expr::Decode { from, bits }) => {
             assert(from == storage);
-            assert(is_quantized_zero_read(s, &*bits, storage));
-            lemma_quantized_zero_read_has_real_sort(s, &*bits, storage);
-            assert(expr_sort(s, 1, Seq::empty(), &*bits) == Some(Sort::Real));
+            assert(is_quantized_zero_read(s, &bits, storage));
+            lemma_quantized_zero_read_has_real_sort(s, &bits, storage);
+            assert(expr_sort(s, 1, Seq::empty(), &bits) == Some(Sort::Real));
             reveal_with_fuel(expr_sort, 2);
             assert(expr_sort(s, 1, Seq::empty(), e) == None);
         },
@@ -4223,17 +4196,17 @@ proof fn lemma_double_decode_quantized_read_rejected(s: &OpSpec, e: &Expr, stora
 }
 
 /// `Decode` is for integer bit codes; a literal code has the storage's scalar sort.
-proof fn lemma_zero_code_decode_has_real_sort(s: &OpSpec, e: &Expr, storage: Storage)
+proof fn lemma_zero_code_decode_has_real_sort(s: &OpSpec, e: &ValueId, storage: Storage)
     requires
-        is_zero_code_decode(e, storage),
+        is_zero_code_decode(s, e, storage),
         !storage.integer(),
     ensures
         expr_sort(s, 1, Seq::empty(), e) == Some(Sort::Real),
 {
-    match *e {
-        Expr::Decode { from, bits } => {
+    match node_at(s.math.nodes@, *e) {
+        Some(Expr::Decode { from, bits }) => {
             assert(from == storage);
-            assert(expr_sort(s, 1, Seq::empty(), &*bits) == Some(Sort::Int));
+            assert(expr_sort(s, 1, Seq::empty(), &bits) == Some(Sort::Int));
             assert(scalar_sort(storage) == Sort::Real);
             reveal_with_fuel(expr_sort, 2);
             assert(expr_sort(s, 1, Seq::empty(), e) == Some(Sort::Real));
