@@ -1,20 +1,14 @@
-//! Verified index Euclidean algebra, exact rational expression semantics (`CoreMathExpr`),
+//! Verified exact rational expression semantics (`CoreMathExpr`),
 //! certified magnitude-dual construction, and bitwise/algebraic canonicalization.
 mod canon;
 mod canon_add_reduce;
 mod canon_mul_div;
 mod canon_seq;
-mod idx;
 mod magnitude;
 pub mod math;
 mod poly;
 
 pub use canon::{canonicalize_algebraic_core, canonicalize_bitwise_core};
-
-pub use idx::{
-    checked_div_rem_euclid_i64, idx_expr_in_mod_range, simplify_idx_floor_div,
-    simplify_idx_floor_mod,
-};
 pub use magnitude::magnitude_dual_core;
 pub use math::{
     core_rat_try_reduce, dup_expr, CoreBinOp, CoreMathExpr, CoreRat, CoreUnaryOp,
@@ -131,118 +125,6 @@ mod tests {
                 .map(|k| eval_f64(body, &|id| if id == *var_id { k as f64 } else { vars(id) }))
                 .fold(f64::INFINITY, f64::min),
         }
-    }
-
-    #[test]
-    fn idx_euclidean_div_mod_splits_and_collapses_bounded_remainders() {
-        use crate::ir_aux::{LinearExpr, LinearTerm, VarScope};
-        use crate::linear::{expr_interval_bounds, VarIntervalBound};
-
-        // 32 * row + lane + 64 divided by 32 with lane in [0, 31] -> q = row + 2, r = lane.
-        let expr = LinearExpr {
-            terms: vec![
-                LinearTerm {
-                    coeff: 32,
-                    var_id: 0,
-                    scope: VarScope::ThreadLocal,
-                },
-                LinearTerm {
-                    coeff: 1,
-                    var_id: 1,
-                    scope: VarScope::ThreadLocal,
-                },
-            ],
-            constant: 64,
-        };
-        let bounds = vec![
-            VarIntervalBound {
-                var_id: 0,
-                scope: VarScope::ThreadLocal,
-                lo: 0,
-                hi: 1024,
-            },
-            VarIntervalBound {
-                var_id: 1,
-                scope: VarScope::ThreadLocal,
-                lo: 0,
-                hi: 31,
-            },
-        ];
-        let (q, r) = simplify_idx_floor_div(&expr, 32, &bounds).expect("floor_div split");
-        assert!(idx_expr_in_mod_range(&r, 32, &bounds));
-        assert_eq!(q.constant, 2);
-        assert_eq!(
-            q.terms,
-            vec![LinearTerm {
-                coeff: 1,
-                var_id: 0,
-                scope: VarScope::ThreadLocal,
-            }]
-        );
-        assert_eq!(r.constant, 0);
-        assert_eq!(
-            r.terms,
-            vec![LinearTerm {
-                coeff: 1,
-                var_id: 1,
-                scope: VarScope::ThreadLocal,
-            }]
-        );
-
-        let (r_only, exact_mod) =
-            simplify_idx_floor_mod(&expr, 32, &bounds).expect("floor_mod split");
-        assert!(exact_mod);
-        assert_eq!(r_only, r);
-
-        // Negative constant Euclidean normalization: (8 * x - 1) / 8 with x >= 0 -> q = x - 1, r = 7.
-        let neg_expr = LinearExpr {
-            terms: vec![LinearTerm {
-                coeff: 8,
-                var_id: 0,
-                scope: VarScope::ThreadLocal,
-            }],
-            constant: -1,
-        };
-        let (q_neg, r_neg) = simplify_idx_floor_div(&neg_expr, 8, &bounds).expect("neg split");
-        assert!(idx_expr_in_mod_range(&r_neg, 8, &bounds));
-        assert_eq!(q_neg.constant, -1);
-        assert_eq!(r_neg.constant, 7);
-        assert!(r_neg.terms.is_empty());
-
-        // Single-bucket shift: (16 * x + y + 5) / 8 where y in [3, 10] -> r_probe = y + 5 in [8, 15]
-        // shifts bucket k = 1 into q (+1) and r (-8 -> y - 3 in [0, 7]).
-        let bucket_expr = LinearExpr {
-            terms: vec![
-                LinearTerm {
-                    coeff: 16,
-                    var_id: 0,
-                    scope: VarScope::ThreadLocal,
-                },
-                LinearTerm {
-                    coeff: 1,
-                    var_id: 1,
-                    scope: VarScope::ThreadLocal,
-                },
-            ],
-            constant: 5,
-        };
-        let bucket_bounds = vec![VarIntervalBound {
-            var_id: 1,
-            scope: VarScope::ThreadLocal,
-            lo: 3,
-            hi: 10,
-        }];
-        let (qb, rb) =
-            simplify_idx_floor_div(&bucket_expr, 8, &bucket_bounds).expect("bucket shift");
-        assert!(idx_expr_in_mod_range(&rb, 8, &bucket_bounds));
-        assert_eq!(qb.constant, 1);
-        assert_eq!(rb.constant, -3);
-        assert_eq!(expr_interval_bounds(&rb, &bucket_bounds), Some((0, 7)));
-
-        // Non-positive divisor and zero denominator fail closed cleanly.
-        assert!(simplify_idx_floor_div(&expr, 0, &bounds).is_none());
-        assert!(simplify_idx_floor_div(&expr, -4, &bounds).is_none());
-        assert!(core_rat_try_reduce(1, 0).is_none());
     }
 
     #[test]
