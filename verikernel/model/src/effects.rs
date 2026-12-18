@@ -18,6 +18,8 @@ use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 use vstd::set_lib::*;
 
+pub mod store;
+
 verus! {
 
 pub open spec fn f32_cell(s: &OpSpec, inp: &InputState, b: u32, p: Shape) -> bool {
