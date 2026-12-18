@@ -830,8 +830,10 @@ spec fn identity_test_spec(s: &OpSpec, inp: &InputState, word: int) -> bool {
     &&& buffer_shape(s, inp, 1) == seq![1int]
     &&& s.math.outputs@.len() == 1
     &&& s.math.outputs@[0].target == 1
-    &&& match s.math.outputs@[0].body {
-        Expr::Read { buf, index } => buf == 0 && *index == (Expr::IntLit { int_val: 0 }),
+    &&& match node_at(s.math.nodes@, s.math.outputs@[0].body) {
+        Some(Expr::Read { buf, index }) => buf == 0 && node_at(s.math.nodes@, index) == Some(
+            Expr::IntLit { int_val: 0 },
+        ),
         _ => false,
     }
     &&& s.numerics.mode == Mode::ExactAlgebraic
@@ -872,7 +874,8 @@ proof fn lemma_identity_test_values(
     )) by {
         reveal(buffer_input_ok);
         reveal_with_fuel(size, 2);
-        reveal_with_fuel(eval_expr, 2);
+        reveal(eval_expr);
+        reveal_with_fuel(eval_node, 2);
         assert(coord(seq![1int], 0) =~= pos);
         assert(Storage::F32.finite(word));
     }
