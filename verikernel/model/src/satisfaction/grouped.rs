@@ -12,6 +12,7 @@ pub mod barrier;
 pub mod progress;
 pub mod publication;
 pub mod visibility;
+pub mod work;
 
 verus! {
 
