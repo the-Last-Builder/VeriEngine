@@ -4,7 +4,8 @@ use verikernel::{
     WgmmaAcc, build,
 };
 use verikernel_check::{
-    Pending,
+    CheckedKernel, Pending, Verdict, Work,
+    advice::{Issue as HintIssue, Reason},
     scalar::{
         compare::Mismatch,
         outputs::Issue,
@@ -14,8 +15,12 @@ use verikernel_check::{
         },
     },
 };
-use verikernel_format::{freeze_spec, lower_ptx, read_launch, read_program};
-use verikernel_model::ir::{FlatPtxLine, KernelInst};
+use verikernel_format::{
+    freeze_spec,
+    hint::{Hints, Represents},
+    lower_ptx, read_launch, read_program,
+};
+use verikernel_model::ir::{FlatPtxLine, KernelInst, KernelStmt};
 use verikernel_model::launch::{CoreParamKind, DimExpr};
 use verimath::{Frozen, Real, Tensor, Value, function};
 use verimath_model::{CoreDy, CoreValueRange};
@@ -170,6 +175,9 @@ pub(super) fn submission(
         if !matches!(case, Case::MissingWait | Case::EarlyUse) {
             k.wgmma_wait_group(0)?;
         }
+        for (value, cell) in d.into_iter().zip([0, 1, 64, 65]) {
+            k.hint(value).represents(op.math().y, [cell]);
+        }
         if case == Case::SwapOutputs {
             d.swap(2, 3);
         }
@@ -276,16 +284,39 @@ fn inspect(candidate: &Submission, mode: Mode, case: Case) {
 }
 
 fn checked(candidate: &Submission) {
-    let (plain, _) = accepted(candidate, false);
-    let (guided, _) = accepted(candidate, true);
-    let (_, p, l) = candidate.frames();
-    let bytes = plain.emit();
-    assert_eq!(bytes, guided.emit());
+    let (plain, base) = accepted(candidate, false);
+    let (guided, work) = accepted(candidate, true);
+    let count = candidate.hints().observations.len();
+    assert!(count > 0 && work.sparse_nodes > 0);
+    assert_eq!(
+        (work.issue, work.unresolved, work.discarded, work.reused),
+        (None, None, None, count as u64)
+    );
+    let visits = |w: Work| w.sparse_nodes + w.dense_nodes + w.expanded_nodes;
+    assert!(visits(work) < visits(base), "{base:?} vs {work:?}");
+    assert_eq!(plain.emit(), guided.emit());
+    assert_bound(&plain);
+}
+
+fn assert_bound(kernel: &CheckedKernel<'_>) {
+    let (_, p, l) = kernel.frames();
+    let bytes = kernel.emit();
     assert!(
         bind_ptx(&read_launch(l).unwrap(), &read_program(p).unwrap(), bytes)
             .unwrap()
             .is_some()
     );
+}
+
+fn check_alternative(candidate: &Submission, hints: Hints<'_>) -> Work {
+    let (s, p, l) = candidate.frames();
+    let report = verikernel_check::verify(s, p, l, Some(&hints));
+    let Verdict::Pass(kernel) = report.verdict else {
+        panic!("bad hint changed the verdict")
+    };
+    assert_eq!(kernel.frames(), (s, p, l));
+    assert_bound(&kernel);
+    report.work
 }
 
 fn expect_order(candidate: &Submission, reason: Error) {
@@ -337,6 +368,20 @@ pub(super) fn decisions() {
         assert_eq!(s, approved);
         inspect(&good, mode, Case::Ordered);
         checked(&good);
+        let mut hints = good.hints();
+        let mut rows: [Represents; 4] = hints.observations.try_into().unwrap();
+        rows[0].result.id = 0; // An input panel register, not a destination.
+        rows[1].index = 0; // d[1] does not represent d[0]'s coordinate.
+        hints.observations = &rows;
+        let work = check_alternative(&good, hints);
+        assert_eq!(
+            work.issue,
+            Some(HintIssue::Row {
+                index: 0,
+                reason: Reason::WrongPosition
+            })
+        );
+        assert_eq!((work.unresolved, work.reused), (Some(rows[1]), 2));
         for case in [
             Case::MissingWait,
             Case::MissingProxy,
@@ -580,6 +625,7 @@ pub(super) fn ring_submission(spec: &Frozen<product96::Definition>, case: RingCa
         k.bar_sync()?;
         let d = odd.issue(k, d)?;
         k.wgmma_wait_group(0)?;
+        k.hint(d[0]).represents(op.math().y, [0]);
 
         let first = k.mad_lo_u32(index, row, 8, pair)?;
         let offset = k.mul_wide_u32(bytes, first, 4)?;
@@ -713,6 +759,31 @@ fn ring_decisions() {
     assert_eq!(s, freeze_spec(spec.data()).unwrap());
     inspect_ring(&good, RingCase::Ordered);
     checked(&good);
+    // The two drain issues reuse D. The earlier definition covers only
+    // [0, 80), even though the same register holds the full sum at exit.
+    let mut hints = good.hints();
+    let mut early = hints.observations[0];
+    early.statement = read_program(p)
+        .unwrap()
+        .body
+        .iter()
+        .position(|stmt| {
+            matches!(
+                stmt,
+                KernelStmt::Inst {
+                    inst: KernelInst::WgmmaMmaAsyncSsBf16 { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap() as u32;
+    assert!(early.statement < hints.observations[0].statement);
+    hints.observations = std::slice::from_ref(&early);
+    let work = check_alternative(&good, hints);
+    assert_eq!(
+        (work.issue, work.unresolved, work.reused),
+        (None, Some(early), 0)
+    );
     for case in [
         RingCase::MissingReuseProxy,
         RingCase::MissingReuseWait,
