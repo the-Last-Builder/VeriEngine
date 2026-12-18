@@ -6,6 +6,7 @@ mod certify;
 mod compose;
 mod dyadic;
 mod envelope;
+pub mod exact;
 pub mod exponential;
 mod minmax_op;
 mod mma_dot;
