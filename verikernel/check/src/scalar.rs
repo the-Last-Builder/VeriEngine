@@ -39,6 +39,7 @@ pub mod refutation;
 pub mod registers;
 pub mod replay;
 pub mod rounding;
+pub mod shared_launch;
 pub mod spacing;
 pub mod tensor;
 pub mod truth;
