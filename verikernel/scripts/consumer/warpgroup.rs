@@ -303,7 +303,7 @@ fn inspect(candidate: &Submission, mode: Mode, case: Case) {
     assert_eq!(ops.next(), None);
 }
 
-fn checked(candidate: &Submission) {
+fn check_observations(candidate: &Submission) -> (Work, Work) {
     let (plain, base) = accepted(candidate, false);
     let (guided, work) = accepted(candidate, true);
     let count = candidate.hints().observations.len();
@@ -312,10 +312,18 @@ fn checked(candidate: &Submission) {
         (work.issue, work.unresolved, work.discarded, work.reused),
         (None, None, None, count as u64)
     );
-    let visits = |w: Work| w.sparse_nodes + w.dense_nodes + w.expanded_nodes;
-    assert!(visits(work) < visits(base), "{base:?} vs {work:?}");
     assert_eq!(plain.emit(), guided.emit());
     assert_bound(&plain);
+    (base, work)
+}
+
+fn visits(w: Work) -> u64 {
+    w.sparse_nodes + w.dense_nodes + w.expanded_nodes
+}
+
+fn checked_product(candidate: &Submission) {
+    let (base, work) = check_observations(candidate);
+    assert!(visits(work) < visits(base), "{base:?} vs {work:?}");
 }
 
 fn assert_bound(kernel: &CheckedKernel<'_>) {
@@ -413,7 +421,14 @@ fn barrier_decisions(spec: &Frozen<product64::Definition>) {
         let (s, p, l) = split.frames();
         assert_eq!((s, l), (same.frames().0, same.frames().2));
         assert_ne!(p, same.frames().1);
-        checked(&same);
+        if mode.is_some() {
+            checked_product(&same);
+        } else {
+            // An identity has no shared subexpression to eliminate. Projecting
+            // one coordinate replaces a dense visit, not an entire contraction.
+            let (base, work) = check_observations(&same);
+            assert!(work.dense_nodes < base.dense_nodes && visits(work) <= visits(base));
+        }
 
         let guard = barrier_guard(&split);
         let hints = split.hints();
@@ -459,7 +474,7 @@ pub(super) fn decisions() {
         let (s, p, l) = good.frames();
         assert_eq!(s, approved);
         inspect(&good, mode, Case::Ordered);
-        checked(&good);
+        checked_product(&good);
         let mut hints = good.hints();
         let mut rows: [Represents; 4] = hints.observations.try_into().unwrap();
         rows[0].result.id = 0; // An input panel register, not a destination.
@@ -493,7 +508,7 @@ pub(super) fn decisions() {
                     expect_order(&twin, Error::Register(RegisterError::MissingWait))
                 }
                 Case::SwapOutputs => expect_wrong_value(&twin, 64),
-                Case::SameTrip => checked(&twin),
+                Case::SameTrip => checked_product(&twin),
                 Case::OppositeTrips => {
                     let failure = pending_projection(&twin);
                     let Pending::Warp {
@@ -850,7 +865,7 @@ fn ring_decisions() {
     let (s, p, l) = good.frames();
     assert_eq!(s, freeze_spec(spec.data()).unwrap());
     inspect_ring(&good, RingCase::Ordered);
-    checked(&good);
+    checked_product(&good);
     // The two drain issues reuse D. The earlier definition covers only
     // [0, 80), even though the same register holds the full sum at exit.
     let mut hints = good.hints();
