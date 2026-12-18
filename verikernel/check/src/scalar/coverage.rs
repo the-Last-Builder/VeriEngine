@@ -1,0 +1,505 @@
+//! One logical cell per successful store, in program order. Loads leave no
+//! runtime entry; the proof relates both kinds of access to the event trace.
+use verikernel_model::effects::store::*;
+use verikernel_model::effects::*;
+use verikernel_model::launch::CoreParamDecl;
+use verikernel_model::operational::*;
+use verimath_check::graph::domain::*;
+use verimath_check::numerics::affine::Cell;
+use verimath_model::opspec::expr::*;
+use verimath_model::opspec::semantics::*;
+use verimath_model::opspec::tensor::*;
+use verimath_model::opspec::{Access, Extent, OpSpec};
+use vstd::prelude::*;
+
+verus! {
+
+pub fn empty() -> (writes: Vec<Cell>)
+    ensures
+        writes@ == Seq::<Cell>::empty(),
+{
+    Vec::new()
+}
+
+fn contains(writes: &Vec<Cell>, cell: Cell) -> (found: bool)
+    ensures
+        found == writes@.contains(cell),
+{
+    let mut i = 0;
+    while i < writes.len()
+        invariant
+            i <= writes.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] writes@[j] != cell,
+        decreases writes.len() - i,
+    {
+        let c = writes[i];
+        if c.buffer == cell.buffer && c.index == cell.index {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn supported(s: &OpSpec) -> (ok: bool)
+    ensures
+        ok ==> static_f32(s) && effects_well_formed(s),
+{
+    let n = s.domain.buffers.len();
+    let e = &s.effects;
+    if e.access.len() != n || e.null_slot_protected.len() != n || !supports_static_f32(s) {
+        return false;
+    }
+    let mut b = 0;
+    while b < n
+        invariant
+            static_f32(s),
+            e == &s.effects,
+            b <= n == s.domain.buffers.len() == e.access.len() == e.null_slot_protected.len(),
+            forall|j: int|
+                0 <= j < b && #[trigger] e.null_slot_protected@[j] ==> e.access@[j]
+                    == Access::InOut,
+        decreases n - b,
+    {
+        if e.null_slot_protected[b] && !matches!(e.access[b], Access::InOut) {
+            return false;
+        }
+        b += 1;
+    }
+    true
+}
+
+pub open spec fn declared(s: &OpSpec, c: Cell) -> bool {
+    &&& static_f32(s)
+    &&& c.buffer < s.domain.buffers@.len()
+    &&& c.index < static_f32_len(s, c.buffer as int)
+}
+
+pub open spec fn required(s: &OpSpec, c: Cell) -> bool {
+    declared(s, c) && !protected_location(s, c.buffer as int, seq![c.index as int])
+}
+
+pub open spec fn recorded(
+    s: &OpSpec,
+    before: Seq<Cell>,
+    cell: Cell,
+    is_write: bool,
+    after: Seq<Cell>,
+) -> bool {
+    &&& declared(s, cell)
+    &&& if is_write {
+        &&& required(s, cell)
+        &&& !before.contains(cell)
+        &&& after == before.push(cell)
+    } else {
+        readable_buffer(s, cell.buffer as int) && after == before
+    }
+}
+
+/// Reject unsupported declarations, prohibited accesses and repeated stores
+/// without changing the ledger. Permission does not establish initialization.
+pub fn record(s: &OpSpec, writes: &mut Vec<Cell>, cell: Cell, is_write: bool) -> (ok: bool)
+    ensures
+        ok ==> recorded(s, old(writes)@, cell, is_write, final(writes)@),
+        !ok ==> final(writes)@ == old(writes)@,
+{
+    let b = cell.buffer as usize;
+    if b >= s.domain.buffers.len() || !supported(s) {
+        return false;
+    }
+    proof {
+        assert(static_f32_buffer(&s.domain.buffers@[b as int]));
+    }
+    let Extent::Const { val } = &s.domain.buffers[b].shape[0] else {
+        return false;
+    };
+    if cell.index as u64 >= *val {
+        return false;
+    }
+    let access = s.effects.access[b];
+    if !is_write {
+        return matches!(access, Access::In | Access::InOut);
+    }
+    if matches!(access, Access::In) || (cell.index == 0 && s.effects.null_slot_protected[b])
+        || contains(writes, cell) {
+        return false;
+    }
+    writes.push(cell);
+    true
+}
+
+pub open spec fn covered(s: &OpSpec, writes: Seq<Cell>) -> bool {
+    &&& static_f32(s)
+    &&& forall|c: Cell| required(s, c) ==> #[trigger] writes.contains(c)
+}
+
+fn range_present(writes: &Vec<Cell>, buffer: u32, start: u64, end: u64) -> (ok: bool)
+    requires
+        start <= end <= 4294967296,
+    ensures
+        ok ==> forall|c: Cell|
+            c.buffer == buffer && start <= c.index < end ==> #[trigger] writes@.contains(c),
+{
+    let mut i = start;
+    while i < end
+        invariant
+            start <= i <= end <= 4294967296,
+            forall|c: Cell|
+                c.buffer == buffer && start <= c.index < i ==> #[trigger] writes@.contains(c),
+        decreases end - i,
+    {
+        if !contains(writes, Cell { buffer, index: i as u32 }) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Charge required cells against actual stores before looking them up. Even
+/// a vector of length 2^32 cannot force a long scan of an undersized ledger.
+pub fn complete(s: &OpSpec, writes: &Vec<Cell>) -> (ok: bool)
+    ensures
+        ok ==> covered(s, writes@),
+{
+    if !supported(s) {
+        return false;
+    }
+    let mut remaining = writes.len() as u64;
+    let mut b = 0;
+    while b < s.domain.buffers.len()
+        invariant
+            static_f32(s),
+            effects_well_formed(s),
+            b <= s.domain.buffers.len(),
+            forall|c: Cell| c.buffer < b && required(s, c) ==> #[trigger] writes@.contains(c),
+        decreases s.domain.buffers.len() - b,
+    {
+        if !matches!(s.effects.access[b], Access::In) {
+            proof {
+                assert(static_f32_buffer(&s.domain.buffers@[b as int]));
+            }
+            let Extent::Const { val } = &s.domain.buffers[b].shape[0] else {
+                return false;
+            };
+            let start = if s.effects.null_slot_protected[b] {
+                1u64
+            } else {
+                0u64
+            };
+            let count = *val - start;
+            if count > remaining || !range_present(writes, b as u32, start, *val) {
+                return false;
+            }
+            remaining -= count;
+        }
+        b += 1;
+    }
+    remaining == 0
+}
+
+pub open spec fn written(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    events: Seq<MemoryEvent>,
+    c: Cell,
+) -> bool {
+    &&& f32_cell(s, inp, c.buffer, seq![c.index as int])
+    &&& exists|i: int|
+        0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == f32_address(
+            ctx,
+            c.buffer,
+            seq![c.index as int],
+        )
+}
+
+pub open spec fn tracking(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    events: Seq<MemoryEvent>,
+    writes: Seq<Cell>,
+) -> bool {
+    &&& f32_accesses_allowed(s, inp, ctx, events)
+    &&& writes.no_duplicates()
+    &&& forall|c: Cell| #[trigger] writes.contains(c) <==> written(s, inp, ctx, events, c)
+    &&& forall|i: int, j: int|
+        0 <= i < j < events.len() && #[trigger] events[i].is_write && #[trigger] events[j].is_write
+            ==> events[i].addr != events[j].addr
+}
+
+pub proof fn lemma_empty(s: &OpSpec, inp: &InputState, ctx: ThreadContext)
+    ensures
+        tracking(s, inp, ctx, Seq::empty(), Seq::empty()),
+{
+}
+
+proof fn lemma_push_permissions(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    events: Seq<MemoryEvent>,
+    e: MemoryEvent,
+    cell: Cell,
+)
+    requires
+        f32_accesses_allowed(s, inp, ctx, events),
+        f32_permitted_at(s, inp, ctx, e, cell.buffer, seq![cell.index as int]),
+    ensures
+        f32_accesses_allowed(s, inp, ctx, events.push(e)),
+{
+    hide(f32_permitted_at);
+    let next = events.push(e);
+    let allowed = |ev: MemoryEvent|
+        exists|b: u32, p: Shape| f32_permitted_at(s, inp, ctx, ev, b, p);
+    assert forall|i: int| 0 <= i < next.len() implies allowed(#[trigger] next[i]) by {
+        if i < events.len() {
+            assert(next[i] == events[i]);
+        } else {
+            assert(next[i] == e);
+        }
+    }
+}
+
+proof fn lemma_push_written(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    events: Seq<MemoryEvent>,
+    e: MemoryEvent,
+    c: Cell,
+)
+    requires
+        e.width == 4,
+    ensures
+        written(s, inp, ctx, events.push(e), c) <==> written(s, inp, ctx, events, c) || (e.is_write
+            && f32_event_at(s, inp, ctx, e, c.buffer, seq![c.index as int])),
+{
+    hide(f32_cell);
+    hide(f32_address);
+    let next = events.push(e);
+    let addr = f32_address(ctx, c.buffer, seq![c.index as int]);
+    if written(s, inp, ctx, next, c) {
+        let i = choose|i: int|
+            0 <= i < next.len() && #[trigger] next[i].is_write && next[i].addr == addr;
+        if i < events.len() {
+            assert(next[i] == events[i]);
+        } else {
+            assert(next[i] == e);
+        }
+    }
+    if written(s, inp, ctx, events, c) {
+        let i = choose|i: int|
+            0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == addr;
+        assert(next[i] == events[i]);
+    }
+    assert(next[events.len() as int] == e);
+}
+
+/// The binding refers to the initial image, never the current memory. The
+/// caller establishes the event's address and direction from the actual step.
+pub proof fn lemma_extend(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    events: Seq<MemoryEvent>,
+    before: Seq<Cell>,
+    cell: Cell,
+    e: MemoryEvent,
+    after: Seq<Cell>,
+)
+    requires
+        f32_binding(s, inp, params, ctx, mem),
+        tracking(s, inp, ctx, events, before),
+        recorded(s, before, cell, e.is_write, after),
+        e.width == 4,
+        e.addr == f32_address(ctx, cell.buffer, seq![cell.index as int]),
+    ensures
+        tracking(s, inp, ctx, events.push(e), after),
+{
+    hide(f32_binding);
+    hide(f32_address);
+    hide(f32_accesses_allowed);
+    let b = cell.buffer;
+    let p = seq![cell.index as int];
+    lemma_static_f32_index(s, inp, b as int, cell.index as int);
+    assert(f32_permitted_at(s, inp, ctx, e, b, p));
+    lemma_push_permissions(s, inp, ctx, events, e, cell);
+    let next = events.push(e);
+    assert forall|c: Cell| #[trigger] after.contains(c) <==> written(s, inp, ctx, next, c) by {
+        lemma_push_written(s, inp, ctx, events, e, c);
+        let q = seq![c.index as int];
+        if f32_event_at(s, inp, ctx, e, c.buffer, q) {
+            lemma_f32_cell_separation(s, inp, params, ctx, mem, b, p, c.buffer, q);
+            assert(p[0] == q[0]);
+            assert(c == cell);
+        }
+        if e.is_write {
+            assert(after[before.len() as int] == cell);
+            if before.contains(c) {
+                let i = choose|i: int| 0 <= i < before.len() && #[trigger] before[i] == c;
+                assert(after[i] == c);
+            }
+            if after.contains(c) && c != cell {
+                let i = choose|i: int| 0 <= i < after.len() && #[trigger] after[i] == c;
+                assert(before[i] == c);
+            }
+        }
+        assert(after.contains(c) == (before.contains(c) || (e.is_write && c == cell)));
+    }
+    assert forall|i: int, j: int|
+        0 <= i < j < next.len() && #[trigger] next[i].is_write
+            && #[trigger] next[j].is_write implies next[i].addr != next[j].addr by {
+        assert(next[i] == events[i]);
+        if j < events.len() {
+            assert(next[j] == events[j]);
+        } else {
+            assert(next[j] == e);
+            assert(!before.contains(cell));
+            assert(!written(s, inp, ctx, events, cell));
+        }
+    }
+}
+
+/// Convert a required tensor coordinate to the exact cell in the ledger.
+pub proof fn lemma_required(s: &OpSpec, inp: &InputState, writes: Seq<Cell>, b: u32, p: Shape)
+    requires
+        covered(s, writes),
+        f32_cell(s, inp, b, p),
+        !protected_location(s, b as int, p),
+    ensures
+        p == seq![p[0]],
+        0 <= p[0] <= u32::MAX,
+        writes.contains(Cell { buffer: b, index: p[0] as u32 }),
+{
+    lemma_static_f32_shape(s, inp, b as int);
+    assert(0 <= p[0] < static_f32_len(s, b as int));
+    assert(p =~= seq![p[0]]);
+    assert(required(s, Cell { buffer: b, index: p[0] as u32 }));
+}
+
+pub proof fn lemma_complete(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    events: Seq<MemoryEvent>,
+    writes: Seq<Cell>,
+)
+    requires
+        tracking(s, inp, ctx, events, writes),
+        covered(s, writes),
+    ensures
+        f32_store_coverage(s, inp, ctx, events),
+{
+    hide(f32_accesses_allowed);
+    hide(f32_address);
+    assert forall|b: u32, p: Shape| #[trigger]
+        f32_cell(s, inp, b, p) && !protected_location(s, b as int, p) implies exists|i: int|
+        0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == f32_address(
+            ctx,
+            b,
+            p,
+        ) by {
+        lemma_required(s, inp, writes, b, p);
+        assert(written(s, inp, ctx, events, Cell { buffer: b, index: p[0] as u32 }));
+    }
+}
+
+} // verus!
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verimath_model::opspec::{BufferDecl, Domain, Effects, Math, Mode, Numerics, Storage};
+
+    fn spec() -> OpSpec {
+        OpSpec {
+            domain: Domain {
+                buffers: [1u64 << 32, 2, 3]
+                    .into_iter()
+                    .map(|val| BufferDecl {
+                        dtype: Storage::F32,
+                        shape: vec![Extent::Const { val }],
+                        value_range: None,
+                        elem_invariant: None,
+                    })
+                    .collect(),
+                dims: vec![],
+                scalars: vec![],
+                constraints: vec![],
+            },
+            effects: Effects {
+                access: vec![Access::In, Access::Out, Access::InOut],
+                null_slot_protected: vec![false, false, true],
+            },
+            math: Math {
+                nodes: vec![],
+                outputs: vec![],
+            },
+            numerics: Numerics {
+                mode: Mode::ExactBitwise,
+                min_acc_dtype: Storage::F32,
+                require_finite: true,
+                default_tolerance: None,
+                output_tolerance: vec![],
+            },
+        }
+    }
+
+    fn cell(buffer: u32, index: u32) -> Cell {
+        Cell { buffer, index }
+    }
+
+    #[test]
+    fn reads_writes_and_protected_state() {
+        let s = spec();
+        let mut w = empty();
+        assert!(record(&s, &mut w, cell(0, u32::MAX), false));
+        assert!(!record(&s, &mut w, cell(0, 0), true));
+        assert!(!record(&s, &mut w, cell(1, 1), false));
+        assert!(record(&s, &mut w, cell(2, 0), false));
+        assert!(!record(&s, &mut w, cell(2, 0), true));
+        assert!(!record(&s, &mut w, cell(2, 3), false));
+        assert!(!record(&s, &mut w, cell(1, 2), true));
+        assert!(!record(&s, &mut w, cell(3, 0), true));
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn independent_outputs_in_store_order() {
+        let s = spec();
+        let mut w = empty();
+        for c in [cell(2, 2), cell(1, 1), cell(1, 0)] {
+            assert!(record(&s, &mut w, c, true));
+        }
+        assert!(record(&s, &mut w, cell(2, 2), false));
+        assert!(!record(&s, &mut w, cell(2, 2), true));
+        assert!(!complete(&s, &w));
+        assert!(!complete(
+            &s,
+            &vec![cell(2, 2), cell(1, 1), cell(1, 0), cell(2, 2)]
+        ));
+        assert!(record(&s, &mut w, cell(2, 1), true));
+        assert_eq!(w, [cell(2, 2), cell(1, 1), cell(1, 0), cell(2, 1)]);
+        assert!(complete(&s, &w));
+    }
+
+    #[test]
+    fn full_width_extent_and_invalid_declarations() {
+        let mut s = spec();
+        s.effects.access[0] = Access::Out;
+        let mut w = empty();
+        assert!(record(&s, &mut w, cell(0, u32::MAX), true));
+        assert!(!complete(&s, &w));
+        s.domain.buffers[0].shape[0] = Extent::Const {
+            val: (1u64 << 32) + 1,
+        };
+        assert!(!record(&s, &mut w, cell(0, 0), true));
+        s.domain.buffers[0].shape[0] = Extent::Const { val: 1 };
+        s.effects.null_slot_protected.pop();
+        assert!(!record(&s, &mut w, cell(2, 0), true));
+        assert!(!complete(&s, &w));
+    }
+}
