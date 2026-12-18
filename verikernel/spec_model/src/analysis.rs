@@ -6,6 +6,7 @@ use vstd::prelude::*;
 pub mod addition;
 pub mod multiplication;
 pub mod positive;
+pub mod ring;
 pub mod root;
 pub mod series;
 
