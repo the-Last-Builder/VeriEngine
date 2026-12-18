@@ -708,6 +708,104 @@ fn chained(target: TargetArch, depth: u32, layout: TileLayout) -> Submission {
     }
 }
 
+// Pack a lane's K pair in each half of a 16-wide panel.
+fn panel<'k>(k: &mut verikernel::Kernel<'k>, base: verikernel::Def<'k, Reg64>,
+             offset: verikernel::Def<'k, Reg64>) -> verikernel::Result<[Word<'k>; 2]> {
+    let (start, addr) = (k.rd()?, k.rd()?);
+    let start = k.add_u64(start, base, offset)?;
+    let (lo, hi) = (k.f32()?, k.f32()?);
+    let mut pack = |at| -> verikernel::Result<_> {
+        let p = k.add_u64_imm(addr, start, at)?;
+        let low = k.ld_global_f32(lo, p)?;
+        let q = k.add_u64_imm(addr, p, 4)?;
+        let high = k.ld_global_f32(hi, q)?;
+        let word = k.r()?;
+        k.cvt_rn_bf16x2_f32(word, high, low)
+    };
+    Ok([pack(0)?, pack(8 * 4)?])
+}
+
+fn counted_product(target: TargetArch, k_stride_bytes: u32, suggest: bool) -> Submission {
+    let r = CoreValueRange { lo: CoreDy { m: -1, e: -3 }, hi: CoreDy { m: 1, e: -3 } };
+    let spec = product32::freeze(product32::Tensors {
+        a: Tensor::f32([16 * 32]).range(r), b: Tensor::f32([8 * 32]).range(r), y: Tensor::f32([128]),
+    }, budget(-7)).unwrap();
+    let launch = Launch { entry: "product", target, grid: [1; 3], block: [32, 1, 1] };
+    build(&spec, launch, |k, op| {
+        let (rb, ra, lower, bytes) = (k.rd()?, k.rd()?, k.rd()?, k.rd()?);
+        let b = k.ld_param_u64(rb, op.ports().b)?;
+        let a = k.ld_param_u64(ra, op.ports().a)?;
+        let (lane, group, index) = (k.r()?, k.r()?, k.r()?);
+        let id = k.read_special(lane, SpecialReg::LaneId)?;
+        let group = k.shr_u32(group, id, 2)?;
+        let local = k.and_b32(lane, id, 3)?;
+        let pair = k.shl_b32(lane, local, 1)?;
+        let first = k.mad_lo_u32(index, group, 32, pair)?;
+        let offset = k.mul_wide_u32(bytes, first, 4)?;
+        let b = k.add_u64(rb, b, offset)?;
+        let top = k.add_u64(ra, a, offset)?;
+        let bottom = k.add_u64_imm(lower, top, 8 * 32 * 4)?;
+
+        let (iv, end) = (k.r()?, k.r()?);
+        let iv = k.mov_u32(iv, 0)?;
+        let end = k.mov_u32(end, 32)?;
+        let dst = [k.f32()?, k.f32()?, k.f32()?, k.f32()?];
+        let [p, q, r, s] = dst.map(|reg| k.mov_f32(reg, 0));
+        let (_, ([], d)) = k.while_lt_u32(iv, end, 16, ([], [p?, q?, r?, s?]), |k, i, ([], d)| {
+            let delta = k.rd()?;
+            let delta = k.mul_wide_u32(delta, i, k_stride_bytes)?;
+            // Load B first, then each A row in K order. Interleave rows for MMA.
+            let b = panel(k, b, delta)?;
+            let [a0, a2] = panel(k, top, delta)?;
+            let [a1, a3] = panel(k, bottom, delta)?;
+            Ok(([], k.mma_sync_bf16_m16n8k16(dst, [a0, a1, a2, a3], b, d)?))
+        })?;
+
+        let y = k.ld_param_u64(rb, op.ports().y)?;
+        let first = k.mad_lo_u32(index, group, 8, pair)?;
+        let offset = k.mul_wide_u32(bytes, first, 4)?;
+        let y = k.add_u64(rb, y, offset)?;
+        // Stage each live-out at a distinct post-loop definition for lane-zero hints.
+        let out = k.f32()?;
+        for (value, cell) in d.into_iter().zip([0, 1, 64, 65]) {
+            let value = k.mov_f32(out, value)?;
+            if suggest { k.hint(value).represents(op.math().y, [cell]); }
+            let addr = k.add_u64_imm(ra, y, 4 * u64::from(cell))?;
+            k.st_global_f32(addr, value)?;
+        }
+        Ok(())
+    }).unwrap()
+}
+
+fn counted_decisions(target: TargetArch, unrolled: &Submission) {
+    use verikernel_check::{Pending, scalar::{compare::Mismatch, outputs::Issue}};
+    let plain = counted_product(target, 4, false);
+    let guided = counted_product(target, 4, true);
+    let (s, p, l) = plain.frames();
+    assert_eq!(guided.frames(), (s, p, l));
+    let (spec, program, launch) = unrolled.frames();
+    assert_eq!((s, l), (spec, launch));
+    assert_ne!(p, program);
+    let (checked, _) = accepted(&plain, false);
+    let (with_hints, work) = accepted(&guided, true);
+    assert_eq!(work.reused, 4);
+    assert_eq!(checked.emit(), with_hints.emit());
+    let ptx = std::str::from_utf8(checked.emit()).unwrap();
+    assert_eq!(ptx.matches("mma.sync.").count(), 1);
+    let (before, after) = ptx.split_once("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32").unwrap();
+    let head = after.lines().find_map(|line| line.trim().strip_prefix("bra ")?.strip_suffix(';')).unwrap();
+    assert!(before.lines().any(|line| line.trim().strip_suffix(':') == Some(head)));
+
+    // A zero byte stride issues both MMAs but covers the first 16 terms twice.
+    let repeated = counted_product(target, 0, true);
+    let (spec, program, launch) = repeated.frames();
+    assert_eq!((s, l), (spec, launch));
+    assert_ne!(p, program);
+    let pending = pending_projection(&repeated);
+    assert!(matches!(pending, Pending::Output(Issue::Mismatch { cell, mismatch: Mismatch::IdealMismatch })
+        if cell.buffer == 2 && cell.index == 0), "{target:?}: {pending:?}");
+}
+
 fn tiles<'k>(k: &mut verikernel::Kernel<'k>,
              [a, b]: [verimath::Port<'k, verimath::Input, Real, 1>; 2],
              y: verimath::Port<'k, verimath::Output, Real, 1>,
@@ -871,6 +969,7 @@ fn chained_decisions(target: TargetArch) {
     use verikernel_check::scalar::{compare::Mismatch, outputs::Issue, replay::Stop};
     use TileLayout::*;
     let good = chained(target, 32, Correct);
+    counted_decisions(target, &good);
     let (s, p, l) = good.frames();
     let plain = checked_tiles(&good);
     let reversed = chained(target, 32, ReverseTiles);
