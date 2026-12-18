@@ -240,7 +240,7 @@ fn search(m: &VerifiedPtxModule, q: AccessQuery, hints: &[[u32; 6]]) -> (res: Op
     None
 }
 
-fn same_bytes(a: &[u8], b: &[u8]) -> (equal: bool)
+pub(crate) fn same_bytes(a: &[u8], b: &[u8]) -> (equal: bool)
     ensures
         equal == (a@ == b@),
 {
