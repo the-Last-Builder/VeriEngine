@@ -9,6 +9,8 @@ use crate::operational::*;
 use crate::warp::matrix::SharedRange;
 use vstd::prelude::*;
 
+pub mod tile;
+
 verus! {
 
 /// The entire `.b64` object must lie in one bound static byte array. In
