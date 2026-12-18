@@ -70,17 +70,27 @@ proof fn both_inputs_rounded(r: Float)
         axis(0)[i],
         valuation(),
         #[trigger] ones().a[i],
+        affine::eval(axis(0)[i].ideal, valuation()),
     ) by {
-        assert(bf16_models(sample(Some(Cell { buffer: 0, index: i as u32 })), valuation(), 0x3f80))
-            by (compute);
+        assert(bf16_models(
+            sample(Some(Cell { buffer: 0, index: i as u32 })),
+            valuation(),
+            0x3f80,
+            affine::eval(sample(Some(Cell { buffer: 0, index: i as u32 })).ideal, valuation()),
+        )) by (compute);
     }
     assert forall|i: int| 0 <= i < 16 implies bf16_models(
         axis(1)[i],
         valuation(),
         #[trigger] ones().b[i],
+        affine::eval(axis(1)[i].ideal, valuation()),
     ) by {
-        assert(bf16_models(sample(Some(Cell { buffer: 1, index: i as u32 })), valuation(), 0x3f80))
-            by (compute);
+        assert(bf16_models(
+            sample(Some(Cell { buffer: 1, index: i as u32 })),
+            valuation(),
+            0x3f80,
+            affine::eval(sample(Some(Cell { buffer: 1, index: i as u32 })).ideal, valuation()),
+        )) by (compute);
     }
     assert(operands(axis(0), axis(1), sample(None), valuation(), ones()));
     assert(ideal(axis(0), axis(1), sample(None), 16, valuation()) == 66049real / 4096real)

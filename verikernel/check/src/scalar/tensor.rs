@@ -1,5 +1,6 @@
 //! One BF16 dot-accumulate cell. The caller supplies the two operands in
 //! contraction order; this transfer does not select lanes or unpack fragments.
+use super::float::packed::*;
 use super::float::*;
 use verikernel_model::hardware::tensor::{feasibility::*, *};
 use verikernel_model::launch::TargetArch;
@@ -15,14 +16,6 @@ mod radius;
 
 verus! {
 
-pub open spec fn bf16_models(v: Float, at: spec_fn(Cell) -> real, bits: u16) -> bool {
-    let x = Storage::Bf16.decode(bits as int);
-    &&& Storage::Bf16.finite(bits as int)
-    &&& abs(x) <= real_dy(v.bound)
-    &&& real_dy(v.error) >= 0real
-    &&& abs(x - affine::eval(v.ideal, at)) <= real_dy(v.error)
-}
-
 pub open spec fn operands(
     a: Seq<Float>,
     b: Seq<Float>,
@@ -33,8 +26,10 @@ pub open spec fn operands(
     &&& words.a.len() == a.len() == 16
     &&& words.b.len() == b.len() == 16
     &&& models(c, at, words.c as int, Some(affine::eval(c.ideal, at)))
-    &&& forall|i: int| 0 <= i < 16 ==> bf16_models(a[i], at, #[trigger] words.a[i])
-    &&& forall|i: int| 0 <= i < 16 ==> bf16_models(b[i], at, #[trigger] words.b[i])
+    &&& forall|i: int|
+        0 <= i < 16 ==> bf16_models(a[i], at, #[trigger] words.a[i], affine::eval(a[i].ideal, at))
+    &&& forall|i: int|
+        0 <= i < 16 ==> bf16_models(b[i], at, #[trigger] words.b[i], affine::eval(b[i].ideal, at))
 }
 
 pub open spec fn ideal(
@@ -118,7 +113,12 @@ fn extend(prev: Float, a: Float, b: Float) -> (out: Option<Float>)
                     at,
                 ) * affine::eval(b.ideal, at)
             &&& forall|at: spec_fn(Cell) -> real, i: u16, j: u16| #[trigger]
-                bf16_models(a, at, i) && #[trigger] bf16_models(b, at, j) ==> {
+                bf16_models(a, at, i, affine::eval(a.ideal, at)) && #[trigger] bf16_models(
+                    b,
+                    at,
+                    j,
+                    affine::eval(b.ideal, at),
+                ) ==> {
                     let u = Storage::Bf16.decode(i as int);
                     let v = Storage::Bf16.decode(j as int);
                     &&& real_dy(prev.bound) + abs(u) * abs(v) <= real_dy(r.bound)
@@ -146,7 +146,12 @@ fn extend(prev: Float, a: Float, b: Float) -> (out: Option<Float>)
             ));
         }
         assert forall|at: spec_fn(Cell) -> real, i: u16, j: u16| #[trigger]
-            bf16_models(a, at, i) && #[trigger] bf16_models(b, at, j) implies {
+            bf16_models(a, at, i, affine::eval(a.ideal, at)) && #[trigger] bf16_models(
+                b,
+                at,
+                j,
+                affine::eval(b.ideal, at),
+            ) implies {
             let u = Storage::Bf16.decode(i as int);
             let v = Storage::Bf16.decode(j as int);
             &&& real_dy(prev.bound) + abs(u) * abs(v) <= real_dy(bound)
@@ -217,8 +222,8 @@ pub fn dot(arch: TargetArch, a: &[Float], b: &[Float], c: Float) -> (out: Option
                 &&& words.decoded(k).mag <= real_dy(next.bound)
                 &&& abs(words.decoded(k).x - affine::eval(next.ideal, at)) <= real_dy(next.error)
             } by {
-                assert(bf16_models(x, at, words.a[n as int]));
-                assert(bf16_models(y, at, words.b[n as int]));
+                assert(bf16_models(x, at, words.a[n as int], affine::eval(x.ideal, at)));
+                assert(bf16_models(y, at, words.b[n as int], affine::eval(y.ideal, at)));
             }
         }
         acc = next;
