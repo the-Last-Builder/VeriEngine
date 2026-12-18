@@ -186,7 +186,15 @@ proof fn lemma_writers(
                 let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
                 &&& required(s, c)
                 &&& exists|t: int, j: int| #[trigger]
-                    merge::writer_models(formula::old_at(s, inp), ends, t, j, a, f[i])
+                    merge::writer_models(
+                        formula::old_at(s, inp),
+                        ends,
+                        t,
+                        j,
+                        a,
+                        buffer_dtype_at(s, c.buffer as int),
+                        f[i],
+                    )
             },
 {
     hide(tracking);
@@ -209,13 +217,29 @@ proof fn lemma_writers(
         let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
         &&& required(s, c)
         &&& exists|t: int, j: int| #[trigger]
-            merge::writer_models(formula::old_at(s, inp), ends, t, j, a, f[i])
+            merge::writer_models(
+                formula::old_at(s, inp),
+                ends,
+                t,
+                j,
+                a,
+                buffer_dtype_at(s, c.buffer as int),
+                f[i],
+            )
     } by {
         let c = w[i];
         let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
         let (t, k, j) = lemma_origin(s, inp, contexts, ts, runs, c, f[i]);
         assert(required(s, c));
-        assert(merge::writer_models(formula::old_at(s, inp), ends, t, j, a, f[i])) by {
+        assert(merge::writer_models(
+            formula::old_at(s, inp),
+            ends,
+            t,
+            j,
+            a,
+            buffer_dtype_at(s, c.buffer as int),
+            f[i],
+        )) by {
             reveal(merge::writer_models);
         }
     }

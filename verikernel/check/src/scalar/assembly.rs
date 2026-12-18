@@ -239,6 +239,7 @@ proof fn lemma_writer(
             at.0,
             at.1,
             f32_address(contexts[0], c.buffer, seq![c.index as int]),
+            buffer_dtype_at(s, c.buffer as int),
             x,
         ),
 {
@@ -253,7 +254,18 @@ proof fn lemma_writer(
     let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
     let (t, k, j) = lemma_origin(s, inp, contexts, traces, runs, c, x);
     assert(required(s, c));
-    assert(writer_models(formula::old_at(s, inp), lines, contexts, init, ns, t, j, a, x));
+    assert(writer_models(
+        formula::old_at(s, inp),
+        lines,
+        contexts,
+        init,
+        ns,
+        t,
+        j,
+        a,
+        buffer_dtype_at(s, c.buffer as int),
+        x,
+    ));
     (t, j)
 }
 
@@ -302,6 +314,7 @@ proof fn lemma_outputs(
                             t,
                             j,
                             a,
+                            buffer_dtype_at(s, c.buffer as int),
                             f[i],
                         )
                 }
@@ -408,12 +421,34 @@ proof fn lemma_execution(
         let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
         &&& required(s, c)
         &&& exists|t: int, j: int| #[trigger]
-            writer_models(formula::old_at(s, inp), lines, contexts, init, ns, t, j, a, f[i])
+            writer_models(
+                formula::old_at(s, inp),
+                lines,
+                contexts,
+                init,
+                ns,
+                t,
+                j,
+                a,
+                buffer_dtype_at(s, c.buffer as int),
+                f[i],
+            )
     } by {
         let c = w[i];
         let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
         let (t, j) = lemma_writer(s, inp, lines, contexts, init, runs, c, f[i]);
-        assert(writer_models(formula::old_at(s, inp), lines, contexts, init, ns, t, j, a, f[i]));
+        assert(writer_models(
+            formula::old_at(s, inp),
+            lines,
+            contexts,
+            init,
+            ns,
+            t,
+            j,
+            a,
+            buffer_dtype_at(s, c.buffer as int),
+            f[i],
+        ));
     }
     assert forall|t: int| 0 <= t < contexts.len() implies f32_accesses_allowed(
         s,

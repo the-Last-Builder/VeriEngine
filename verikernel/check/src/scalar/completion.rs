@@ -1,7 +1,8 @@
-//! Lift local store values and untouched input words to the common grid image.
+//! Lift local stores and untouched inputs to the same completed grid image.
 use super::coverage::*;
 use super::float::*;
 use super::image;
+use verikernel_model::effects::element::*;
 use verikernel_model::effects::*;
 use verikernel_model::global_effects::*;
 use verikernel_model::ideal::grid::*;
@@ -10,18 +11,19 @@ use verikernel_model::interference::*;
 use verikernel_model::ir::FlatPtxLine;
 use verikernel_model::launch::CoreParamDecl;
 use verikernel_model::operational::*;
+use verikernel_model::visibility::*;
 use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
-use verimath_model::opspec::OpSpec;
+use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
 pub mod joint;
 
 verus! {
 
-/// The observation is local to the thread that actually stored this word.
+/// The observation is local to the thread that actually stored this cell.
 /// Grid completion separately guarantees that the ideal fold is defined.
 pub open spec fn writer_models(
     original: spec_fn(Cell) -> real,
@@ -32,105 +34,91 @@ pub open spec fn writer_models(
     t: int,
     j: int,
     a: int,
+    d: Storage,
     x: Float,
 ) -> bool {
+    let ts = isolated_traces(lines, contexts, init, ns);
     let end = spec_trace_state_after(lines, contexts[t], init, ns[t]);
     let v = ideal_after(lines, contexts[t], init, ns[t])->Some_0;
-    &&& 0 <= t < contexts.len()
-    &&& f32_store_at(isolated_traces(lines, contexts, init, ns)[t], j, a)
-    &&& spec_bytes_initialized(end.mem, a, 4)
-    &&& models(x, original, spec_load_u32_le(end.mem, a), ideal_word(end, v, a))
+    &&& occurrence(ts, t, j)
+    &&& ts[t][j].is_write && ts[t][j].addr == a && ts[t][j].width == width(d)
+    &&& spec_bytes_initialized(end.mem, a, width(d))
+    &&& stored(x, original, d, load(d, end.mem, a), ideal_cell(end, v, d, a))
 }
 
-// Transport the bits, not just the decoded value: the two zeros are distinct.
-proof fn lemma_word_frame(before: Map<int, int>, after: Map<int, int>, a: int)
+// An override may differ from the decoded value. Neither its equality nor
+// equality of decoded values would suffice to transport the sign of zero.
+proof fn lemma_merged_value(
+    before: ThreadState,
+    v: IdealValues,
+    after: ThreadState,
+    u: IdealValues,
+    a: int,
+    d: Storage,
+)
     requires
-        spec_bytes_initialized(before, a, 4),
-        forall|b: int| a <= b < a + 4 ==> #[trigger] byte_unchanged(before, after, b),
+        supported(d),
+        spec_bytes_initialized(before.mem, a, width(d)),
+        forall|b: int|
+            a <= b < a + width(d) ==> #[trigger] byte_unchanged(before.mem, after.mem, b),
+        u.words.get(a) == v.words.get(a),
     ensures
-        spec_bytes_initialized(after, a, 4),
-        spec_load_u32_le(after, a) == spec_load_u32_le(before, a),
+        spec_bytes_initialized(after.mem, a, width(d)),
+        load(d, after.mem, a) == load(d, before.mem, a),
+        ideal_cell(after, u, d, a) == ideal_cell(before, v, d, a),
 {
+    hide(ideal_scalar);
     reveal_with_fuel(spec_bytes_initialized, 5);
-    assert(byte_unchanged(before, after, a));
-    assert(byte_unchanged(before, after, a + 1));
-    assert(byte_unchanged(before, after, a + 2));
-    assert(byte_unchanged(before, after, a + 3));
+    assert(byte_unchanged(before.mem, after.mem, a));
+    assert(byte_unchanged(before.mem, after.mem, a + 1));
+    if d is F32 {
+        assert(byte_unchanged(before.mem, after.mem, a + 2));
+        assert(byte_unchanged(before.mem, after.mem, a + 3));
+    }
 }
 
-proof fn lemma_writer_word(
+// The sparse union cannot introduce an override for an untouched cell.
+// Project the supplying fold back to its actual local event, at either width.
+proof fn lemma_supplier(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     init: ThreadState,
     ns: Seq<nat>,
-    after: Map<int, int>,
-    words: Map<int, real>,
-    t: int,
-    j: int,
     a: int,
+    x: real,
 )
     requires
-        grid_ideal_completion(lines, contexts, init, ns, after, words),
-        cell::whole(isolated_traces(lines, contexts, init, ns), a, 4),
-        0 <= t < contexts.len(),
-        f32_store_at(isolated_traces(lines, contexts, init, ns)[t], j, a),
-        spec_bytes_initialized(spec_trace_state_after(lines, contexts[t], init, ns[t]).mem, a, 4),
+        isolated_returns(lines, contexts, init, ns),
+        supplied_override(lines, contexts, init, ns, a, x),
     ensures
-        ({
-            let end = spec_trace_state_after(lines, contexts[t], init, ns[t]);
-            let v = ideal_after(lines, contexts[t], init, ns[t])->Some_0;
-            &&& spec_bytes_initialized(after, a, 4)
-            &&& spec_load_u32_le(after, a) == spec_load_u32_le(end.mem, a)
-            &&& ideal_word(
-                ThreadState { mem: after, ..init },
-                IdealValues { words, ..empty_ideal() },
-                a,
-            ) == ideal_word(end, v, a)
-        }),
+        exists|t: int| thread_writes_byte(isolated_traces(lines, contexts, init, ns), t, a),
 {
     hide(ideal_after);
-    hide(spec_trace_state_after);
-    hide(spec_load_u32_le);
-    hide(spec_bytes_initialized);
-    hide(ideal_f32);
-    let traces = isolated_traces(lines, contexts, init, ns);
-    let end = spec_trace_state_after(lines, contexts[t], init, ns[t]);
-    assert forall|b: int| a <= b < a + 4 implies #[trigger] byte_unchanged(end.mem, after, b) by {
-        assert(writes_byte(traces[t][j], b));
-        assert(thread_writes_byte(traces, t, b));
-        lemma_isolated_byte(lines, contexts, init, ns, after, t, b);
-    }
-    lemma_word_frame(end.mem, after, a);
-    // Equality of the optional entries also covers decoding with no override.
-    assert(writes_byte(traces[t][j], a));
-    lemma_grid_ideal_writer(lines, contexts, init, ns, after, words, t, a, 4);
-}
-
-spec fn unwritten(traces: Seq<Seq<MemoryEvent>>, a: int) -> bool {
-    a % 4 == 0 && !(exists|t: int| thread_writes_byte(traces, t, a))
-}
-
-spec fn preserved(init: ThreadState, after: Map<int, int>, words: Map<int, real>, a: int) -> bool {
-    &&& forall|b: int| a <= b < a + 4 ==> #[trigger] byte_unchanged(init.mem, after, b)
-    &&& ideal_word(ThreadState { mem: after, ..init }, IdealValues { words, ..empty_ideal() }, a)
-        == ideal_word(init, empty_ideal(), a)
-}
-
-spec fn merged_value(
-    original: spec_fn(Cell) -> real,
-    init: ThreadState,
-    after: Map<int, int>,
-    words: Map<int, real>,
-    a: int,
-    x: Float,
-) -> bool {
-    &&& spec_bytes_initialized(after, a, 4)
-    &&& models(
-        x,
-        original,
-        spec_load_u32_le(after, a),
-        ideal_word(ThreadState { mem: after, ..init }, IdealValues { words, ..empty_ideal() }, a),
-    )
+    hide(spec_step);
+    hide(spec_trace_ends);
+    let t = choose|t: int|
+        0 <= t < contexts.len() && match #[trigger] ideal_after(lines, contexts[t], init, ns[t]) {
+            Some(v) => v.words.contains_pair(a, x),
+            None => false,
+        };
+    let ctx = contexts[t];
+    let n = ns[t];
+    let v = ideal_after(lines, ctx, init, n)->Some_0;
+    let states = spec_isolated_views(lines, ctx, init, n);
+    lemma_isolated_visibility(
+        lines,
+        ctx,
+        init,
+        n,
+        StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n)),
+        n,
+    );
+    views::lemma_visible_ideal_replay(lines, ctx, init, n, states, n);
+    let last = views::lemma_local_word_override(lines, ctx, states, n, a, v);
+    assert(last is Some);
+    let ts = isolated_traces(lines, contexts, init, ns);
+    assert(writes_byte(ts[t][last->Some_0], a));
+    assert(thread_writes_byte(ts, t, a));
 }
 
 pub proof fn lemma_merged_image(
@@ -147,25 +135,20 @@ pub proof fn lemma_merged_image(
     f: Seq<Float>,
 )
     requires
-        static_f32(s),
+        static_vectors(s),
         contexts.len() > 0,
         grid_ideal_completion(lines, contexts, init, ns, after, words),
-        f32_binding(s, inp, params, contexts[0], init.mem),
-        f32_accesses_allowed(
-            s,
-            inp,
-            contexts[0],
-            grid_events(isolated_traces(lines, contexts, init, ns)),
-        ),
+        ownership::binding(s, inp, params, contexts[0], init.mem),
         tracking(s, inp, contexts[0], grid_events(isolated_traces(lines, contexts, init, ns)), w),
         w.len() == f.len(),
         forall|i: int|
             0 <= i < w.len() ==> {
                 let c = #[trigger] w[i];
-                let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+                let a = at(s, contexts[0], c.buffer, seq![c.index as int]);
+                let d = buffer_dtype_at(s, c.buffer as int);
                 &&& required(s, c)
                 &&& exists|t: int, j: int| #[trigger]
-                    writer_models(old_at(s, inp), lines, contexts, init, ns, t, j, a, f[i])
+                    writer_models(old_at(s, inp), lines, contexts, init, ns, t, j, a, d, f[i])
             },
     ensures
         image::represented(
@@ -178,127 +161,119 @@ pub proof fn lemma_merged_image(
             f,
         ),
 {
-    hide(grid_ideal_completion);
-    hide(f32_binding);
+    hide(ownership::binding);
+    hide(ownership::accesses_allowed);
     hide(ideal_after);
     hide(spec_trace_state_after);
-    hide(models);
-    hide(ideal_word);
-    hide(spec_load_u32_le);
+    hide(stored);
+    hide(ideal_cell);
+    hide(load);
     hide(spec_bytes_initialized);
     let ctx = contexts[0];
-    let traces = isolated_traces(lines, contexts, init, ns);
-    cell::lemma_words(s, inp, params, ctx, init.mem, traces);
+    let ts = isolated_traces(lines, contexts, init, ns);
+    let state = ThreadState { mem: after, ..init };
+    let u = IdealValues { words, ..empty_ideal() };
     assert forall|i: int| 0 <= i < w.len() implies {
         let c = #[trigger] w[i];
-        let a = f32_address(ctx, c.buffer, seq![c.index as int]);
         &&& required(s, c)
-        &&& a % 4 == 0 ==> merged_value(old_at(s, inp), init, after, words, a, f[i])
+        &&& image::current(s, inp, ctx, state, u, c, f[i])
     } by {
         let c = w[i];
-        let a = f32_address(ctx, c.buffer, seq![c.index as int]);
-        if a % 4 == 0 {
-            let (t, j) = choose|t: int, j: int|
-                writer_models(old_at(s, inp), lines, contexts, init, ns, t, j, a, f[i]);
-            lemma_writer_word(lines, contexts, init, ns, after, words, t, j, a);
+        let p = seq![c.index as int];
+        let a = at(s, ctx, c.buffer, p);
+        let d = buffer_dtype_at(s, c.buffer as int);
+        let (t, j) = choose|t: int, j: int|
+            writer_models(old_at(s, inp), lines, contexts, init, ns, t, j, a, d, f[i]);
+        lemma_vector_index(s, inp, c.buffer as int, c.index as int);
+        ownership::lemma_cell_bounds(s, inp, params, ctx, init.mem, c.buffer, p);
+        cell::lemma_declared(s, inp, params, ctx, init.mem, ts, c.buffer, p);
+        let end = spec_trace_state_after(lines, contexts[t], init, ns[t]);
+        let v = ideal_after(lines, contexts[t], init, ns[t])->Some_0;
+        assert forall|b: int| a <= b < a + width(d) implies #[trigger] byte_unchanged(
+            end.mem,
+            after,
+            b,
+        ) by {
+            assert(writes_byte(ts[t][j], b));
+            assert(thread_writes_byte(ts, t, b));
+            lemma_isolated_byte(lines, contexts, init, ns, after, t, b);
         }
+        assert(writes_byte(ts[t][j], a));
+        lemma_grid_ideal_writer(lines, contexts, init, ns, after, words, t, a, width(d));
+        lemma_merged_value(end, v, state, u, a, d);
     }
-    assert forall|a: int| #[trigger] unwritten(traces, a) implies preserved(
-        init,
-        after,
-        words,
-        a,
-    ) by {
-        lemma_grid_ideal_unwritten(lines, contexts, init, ns, after, words, a);
+    assert forall|a: int| #[trigger] words.dom().contains(a) implies exists|t: int|
+        thread_writes_byte(ts, t, a) by {
+        assert(words.contains_pair(a, words[a]));
+        lemma_supplier(lines, contexts, init, ns, a, words[a]);
     }
-    lemma_image(s, inp, params, ctx, init, traces, after, words, w, f);
+    lemma_originals(s, inp, params, ctx, init, ts, after, words, w);
 }
 
-// The binding supplies alignment, and the ledger and permissions exclude even
-// partial stores to untouched inputs. Neither argument depends on the scheduler.
-proof fn lemma_image(
+// Tracking rules out any store at this cell's address, and ownership rules
+// out partial overlaps. This includes readable cells not required to change.
+proof fn lemma_originals(
     s: &OpSpec,
     inp: &InputState,
     params: Seq<CoreParamDecl>,
     ctx: ThreadContext,
     init: ThreadState,
-    traces: Seq<Seq<MemoryEvent>>,
+    ts: Seq<Seq<MemoryEvent>>,
     after: Map<int, int>,
     words: Map<int, real>,
     w: Seq<Cell>,
-    f: Seq<Float>,
 )
     requires
-        static_f32(s),
-        f32_binding(s, inp, params, ctx, init.mem),
-        f32_accesses_allowed(s, inp, ctx, grid_events(traces)),
-        tracking(s, inp, ctx, grid_events(traces), w),
-        w.len() == f.len(),
-        forall|i: int|
-            0 <= i < w.len() ==> {
-                let c = #[trigger] w[i];
-                let a = f32_address(ctx, c.buffer, seq![c.index as int]);
-                &&& required(s, c)
-                &&& a % 4 == 0 ==> merged_value(old_at(s, inp), init, after, words, a, f[i])
-            },
-        forall|a: int| #[trigger] unwritten(traces, a) ==> preserved(init, after, words, a),
+        static_vectors(s),
+        ownership::binding(s, inp, params, ctx, init.mem),
+        tracking(s, inp, ctx, grid_events(ts), w),
+        grid_completion(init.mem, after, ts),
+        forall|a: int| #[trigger]
+            words.dom().contains(a) ==> exists|t: int| thread_writes_byte(ts, t, a),
     ensures
-        image::represented(
-            s,
-            inp,
-            ctx,
-            ThreadState { mem: after, ..init },
-            IdealValues { words, ..empty_ideal() },
-            w,
-            f,
-        ),
+        forall|c: Cell|
+            declared(s, c) && readable_buffer(s, c.buffer as int) && !#[trigger] w.contains(c)
+                ==> image::original(
+                s,
+                inp,
+                ctx,
+                ThreadState { mem: after, ..init },
+                IdealValues { words, ..empty_ideal() },
+                c,
+            ),
 {
-    hide(f32_binding);
-    hide(models);
-    hide(ideal_word);
-    hide(spec_load_u32_le);
+    hide(ownership::binding);
+    hide(ownership::accesses_allowed);
+    hide(grid_completion);
+    hide(ideal_cell);
+    hide(load);
     hide(spec_bytes_initialized);
     let state = ThreadState { mem: after, ..init };
-    let v = IdealValues { words, ..empty_ideal() };
-    assert forall|i: int| 0 <= i < w.len() implies {
-        let c = #[trigger] w[i];
-        let a = f32_address(ctx, c.buffer, seq![c.index as int]);
-        &&& required(s, c)
-        &&& spec_bytes_initialized(after, a, 4)
-        &&& models(f[i], old_at(s, inp), spec_load_u32_le(after, a), ideal_word(state, v, a))
-    } by {
-        let c = w[i];
-        let p = seq![c.index as int];
-        lemma_vector_index(s, inp, c.buffer as int, c.index as int);
-        lemma_f32_cell_bounds(s, inp, params, ctx, init.mem, c.buffer, p);
-    }
+    let u = IdealValues { words, ..empty_ideal() };
     image::lemma_empty(s, inp, params, ctx, init.mem, init);
-    let events = grid_events(traces);
     assert forall|c: Cell|
-        declared(s, c) && readable_buffer(s, c.buffer as int) && !#[trigger] w.contains(c) implies {
+        declared(s, c) && readable_buffer(s, c.buffer as int) && !#[trigger] w.contains(
+            c,
+        ) implies image::original(s, inp, ctx, state, u, c) by {
         let p = seq![c.index as int];
-        let a = f32_address(ctx, c.buffer, p);
-        &&& spec_bytes_initialized(after, a, 4)
-        &&& spec_load_u32_le(after, a) == old_bits(inp, c.buffer as int, p)
-        &&& ideal_word(state, v, a) == Some(old_at(s, inp)(c))
-    } by {
-        let p = seq![c.index as int];
-        let a = f32_address(ctx, c.buffer, p);
+        let a = at(s, ctx, c.buffer, p);
+        let d = buffer_dtype_at(s, c.buffer as int);
         lemma_vector_index(s, inp, c.buffer as int, c.index as int);
-        lemma_f32_cell_bounds(s, inp, params, ctx, init.mem, c.buffer, p);
-        // Even an overlapping store would have to appear at this exact address.
-        lemma_grid_byte(traces, a);
-        lemma_f32_byte_writes(s, inp, params, ctx, init.mem, events, c.buffer, p, a);
-        lemma_f32_write_index(s, inp, ctx, events, c.buffer, p);
-        if exists|k: int| 0 <= k < events.len() && writes_byte(#[trigger] events[k], a) {
-            let k = choose|k: int| 0 <= k < events.len() && writes_byte(#[trigger] events[k], a);
-            assert(f32_write_indices(s, inp, ctx, events, c.buffer, p).contains(k));
-            assert(written(s, inp, ctx, events, c));
+        ownership::lemma_cell_bounds(s, inp, params, ctx, init.mem, c.buffer, p);
+        cell::lemma_declared(s, inp, params, ctx, init.mem, ts, c.buffer, p);
+        if exists|t: int| thread_writes_byte(ts, t, a) {
+            let t = choose|t: int| thread_writes_byte(ts, t, a);
+            let j = choose|j: int| occurrence(ts, t, j) && writes_byte(#[trigger] ts[t][j], a);
+            lemma_grid_index(ts, t, j);
+            let e = grid_events(ts)[grid_index(ts, t, j)];
+            assert(ownership::event_at(s, inp, ctx, e, c.buffer, p));
+            assert(written(s, inp, ctx, grid_events(ts), c));
             assert(false);
         }
-        assert(unwritten(traces, a));
+        cell::lemma_unwritten(init.mem, after, ts, a, width(d));
+        assert(!words.dom().contains(a));
         assert(!Seq::<Cell>::empty().contains(c));
-        lemma_word_frame(init.mem, after, a);
+        lemma_merged_value(init, empty_ideal(), state, u, a, d);
     }
 }
 
