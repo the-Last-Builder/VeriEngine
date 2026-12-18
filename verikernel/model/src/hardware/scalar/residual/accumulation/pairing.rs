@@ -4,6 +4,7 @@ use super::*;
 use verimath_model::analysis::exponential::weighted::{lemma_fold, lemma_normalized, lemma_term};
 
 mod controls;
+pub mod operand;
 
 verus! {
 
