@@ -3,9 +3,26 @@ use std::marker::PhantomData;
 use std::mem;
 use verikernel_format::emit::MAX_STMT_DEPTH;
 use verikernel_model::ir::{F32Operand, KernelInst, KernelProgram, KernelStmt, U32Operand};
+use verikernel_model::launch::{CoreLaunch, CoreSharedDecl, SharedElemKind};
 use verimath::{Location, Port, Real, Reference};
 
 type Owner<'k> = PhantomData<fn(&'k ()) -> &'k ()>;
+
+/// A static, 16-byte-aligned `.shared .b8` array in one kernel opening.
+///
+/// ```compile_fail
+/// use verikernel::{Kernel, SharedB8};
+/// fn foreign<'a, 'b>(k: &mut Kernel<'a>, region: SharedB8<'b>) -> verikernel::Result<()> {
+///     let r = k.r()?;
+///     k.smem_base(r, region)?;
+///     Ok(())
+/// }
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct SharedB8<'k> {
+    id: u32,
+    owner: Owner<'k>,
+}
 
 /// A reusable destination in one virtual register bank of one kernel.
 #[derive(Clone, Copy, Debug)]
@@ -233,17 +250,42 @@ impl<T: Copy> Bank<T> {
         inst: KernelInst,
     ) -> Result<Def<'k, T>> {
         let slot = self.writable(reg, body)?;
-        let statement = (body.scope == 0).then_some(body.stmts.len() as u32);
+        let site = append(body, inst)?;
+        Ok(self.result(body, site, reg, slot))
+    }
+
+    fn define4<'k>(
+        &mut self,
+        body: &mut Body,
+        dst: [Reg<'k, T>; 4],
+        inst: KernelInst,
+    ) -> Result<[Def<'k, T>; 4]> {
+        // No append, journal entry or binding until every destination passes.
+        let [a, b, c, d] = dst.map(|reg| self.writable(reg, body));
+        let slots = [a?, b?, c?, d?];
+        for (i, reg) in dst.iter().enumerate() {
+            if dst[..i].iter().any(|other| other.id == reg.id) {
+                return Err(Error::DuplicateDestination);
+            }
+        }
+        let site = append(body, inst)?;
+        Ok(std::array::from_fn(|i| {
+            self.result(body, site, dst[i], slots[i])
+        }))
+    }
+
+    fn result<'k>(&mut self, body: &Body, site: u32, reg: Reg<'k, T>, slot: Slot) -> Def<'k, T> {
+        let statement = (body.scope == 0).then(|| (body.stmts.len() - 1) as u32);
         let write = Write {
             scope: body.scope,
-            site: append(body, inst)?,
+            site,
         };
         // Local slots disappear on exit. For an inherited slot, consecutive
         // writes in this arm only need the value preceding the first one.
         if slot.scope != body.scope && slot.latest.is_none_or(|w| w.scope != body.scope) {
             self.changes.push((reg.id, slot));
         }
-        Ok(self.bind(reg, write, slot.writable_in, statement))
+        self.bind(reg, write, slot.writable_in, statement)
     }
 }
 
@@ -291,6 +333,7 @@ impl<'k> Hint<'_, 'k> {
 /// Typed PTX with structured control flow. Hints never mutate the physical body.
 pub struct Kernel<'k> {
     owner: Owner<'k>,
+    launch: CoreLaunch,
     body: Body,
     next_scope: u32,
     nested_observation: bool,
@@ -340,9 +383,10 @@ impl Drop for Guard<'_, '_> {
 }
 
 impl<'k> Kernel<'k> {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(launch: CoreLaunch) -> Self {
         Self {
             owner: PhantomData,
+            launch,
             body: Body::default(),
             next_scope: 1,
             nested_observation: false,
@@ -354,7 +398,7 @@ impl<'k> Kernel<'k> {
         }
     }
 
-    pub(super) fn finish(self) -> Result<(KernelProgram, Vec<Represents>)> {
+    pub(super) fn finish(self) -> Result<(KernelProgram, CoreLaunch, Vec<Represents>)> {
         if self.nested_observation {
             return Err(Error::NestedObservation);
         }
@@ -366,7 +410,7 @@ impl<'k> Kernel<'k> {
             reg_f_count: self.f.slots.len() as u32,
             body: self.body.stmts,
         };
-        Ok((program, self.observations))
+        Ok((program, self.launch, self.observations))
     }
 
     /// Only top-level instruction results have observation ordinals. Suggesting
@@ -790,6 +834,180 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Declare a static `.shared .align 16 .b8` array at kernel scope only.
+    /// Visible in all subsequent bodies. The aligned footprint, including
+    /// inter-array padding, must fit the 48 KiB static (non-opt-in) budget.
+    pub fn shared_b8(&mut self, bytes: u32) -> Result<SharedB8<'k>> {
+        const ALIGN: u32 = 16;
+        if self.body.scope != 0 {
+            return Err(Error::NestedSharedDeclaration);
+        }
+        if bytes == 0 {
+            return Err(Error::EmptySharedRegion);
+        }
+        let launch = &mut self.launch;
+        let end = launch
+            .static_smem_bytes
+            .checked_next_multiple_of(ALIGN)
+            .and_then(|start| start.checked_add(bytes))
+            .filter(|&end| end <= 48 * 1024)
+            .ok_or(Error::Capacity)?;
+        let id = launch.shared_regions.len() as u32;
+        let mut name = format!("smem_{id}");
+        if name.as_bytes() == launch.entry_name {
+            name.push('_');
+        }
+        launch.shared_regions.push(CoreSharedDecl {
+            region_id: id,
+            name: name.into_bytes(),
+            align_bytes: ALIGN,
+            elem_bytes: 1,
+            count: bytes,
+            is_extern: false,
+            elem_kind: SharedElemKind::B8,
+        });
+        launch.static_smem_bytes = end;
+        launch.max_smem_limit = end;
+        Ok(SharedB8 {
+            id,
+            owner: PhantomData,
+        })
+    }
+
+    /// Materialize the region's shared address in a 32-bit register.
+    pub fn smem_base(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        region: SharedB8<'k>,
+    ) -> Result<Def<'k, Reg32>> {
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::SmemBase {
+                dst_r: Reg32 { id: dst.id },
+                region_id: region.id,
+            },
+        )
+    }
+
+    fn float_reg(&self, src: Def<'k, RegF32>) -> Result<RegF32> {
+        Ok(RegF32 {
+            id: self.f.current(src)?,
+        })
+    }
+
+    fn words4(&self, [a, b, c, d]: [Def<'k, Reg32>; 4]) -> Result<[Reg32; 4]> {
+        Ok([
+            self.word_reg(a)?,
+            self.word_reg(b)?,
+            self.word_reg(c)?,
+            self.word_reg(d)?,
+        ])
+    }
+
+    /// Pack two F32 definitions into BF16 halves, high operand first.
+    ///
+    /// ```compile_fail
+    /// use verikernel::{Def, Kernel, RegF32};
+    /// fn foreign<'a, 'b>(k: &mut Kernel<'a>, value: Def<'b, RegF32>) -> verikernel::Result<()> {
+    ///     let dst = k.r()?;
+    ///     k.cvt_rn_bf16x2_f32(dst, value, value)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn cvt_rn_bf16x2_f32(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        hi: Def<'k, RegF32>,
+        lo: Def<'k, RegF32>,
+    ) -> Result<Def<'k, Reg32>> {
+        let hi_f = self.float_reg(hi)?;
+        let lo_f = self.float_reg(lo)?;
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::CvtRnBf16x2F32 {
+                dst_r: Reg32 { id: dst.id },
+                hi_f,
+                lo_f,
+            },
+        )
+    }
+
+    /// Store four m8n8 B16 matrices to shared memory, optionally transposed.
+    pub fn stmatrix_x4_b16(
+        &mut self,
+        addr: Def<'k, Reg32>,
+        vals: [Def<'k, Reg32>; 4],
+        trans: bool,
+    ) -> Result<()> {
+        let addr_r = self.word_reg(addr)?;
+        let vals_r4 = self.words4(vals)?;
+        append(
+            &mut self.body,
+            KernelInst::StMatrixX4B16 {
+                addr_r,
+                vals_r4,
+                trans,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Load four m8n8 B16 matrices in destination order, optionally transposed.
+    /// The address may alias one of the four distinct destinations.
+    pub fn ldmatrix_x4_b16(
+        &mut self,
+        dst: [Reg<'k, Reg32>; 4],
+        addr: Def<'k, Reg32>,
+        trans: bool,
+    ) -> Result<[Def<'k, Reg32>; 4]> {
+        let addr_r = self.word_reg(addr)?;
+        let dst_r4 = dst.map(|reg| Reg32 { id: reg.id });
+        self.r.define4(
+            &mut self.body,
+            dst,
+            KernelInst::LdMatrixX4B16 {
+                dst_r4,
+                addr_r,
+                trans,
+            },
+        )
+    }
+
+    /// Append `bar.sync 0` without checking CTA participation.
+    pub fn bar_sync(&mut self) -> Result<()> {
+        append(&mut self.body, KernelInst::BarSync)?;
+        Ok(())
+    }
+
+    /// Compute D = A × B + C with packed BF16 inputs and F32 accumulators.
+    /// All sources precede writes, so C may overlap the four distinct D
+    /// registers in any order. Returns definitions in D order.
+    pub fn mma_sync_bf16_m16n8k16(
+        &mut self,
+        dst: [Reg<'k, RegF32>; 4],
+        a: [Def<'k, Reg32>; 4],
+        b: [Def<'k, Reg32>; 2],
+        c: [Def<'k, RegF32>; 4],
+    ) -> Result<[Def<'k, RegF32>; 4]> {
+        let a_r4 = self.words4(a)?;
+        let b_r2 = [self.word_reg(b[0])?, self.word_reg(b[1])?];
+        let [p, q, r, s] = c.map(|v| self.float_reg(v));
+        let c_f4 = [p?, q?, r?, s?];
+        let d_f4 = dst.map(|reg| RegF32 { id: reg.id });
+        self.f.define4(
+            &mut self.body,
+            dst,
+            KernelInst::MmaSyncBf16M16N8K16 {
+                d_f4,
+                a_r4,
+                b_r2,
+                c_f4,
+            },
+        )
+    }
+
     /// Shuffle F32 bits from lane `lane_id ^ offset` with all 32 lanes named.
     /// The offset must be in `0..32`. Construction does not check participation.
     pub fn shfl_bfly_f32(
@@ -801,9 +1019,7 @@ impl<'k> Kernel<'k> {
         if offset >= 32 {
             return Err(Error::InvalidShuffleOffset(offset));
         }
-        let src_f = RegF32 {
-            id: self.f.current(src)?,
-        };
+        let src_f = self.float_reg(src)?;
         self.f.define(
             &mut self.body,
             dst,
