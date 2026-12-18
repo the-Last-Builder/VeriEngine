@@ -1,4 +1,4 @@
-//! Compare one final F32 value with its formula over the original input.
+//! Compare a stored value in its declared format with the formula on the original input.
 //! A mismatch identifies missing evidence, not a witnessed violation.
 use super::coverage;
 use super::float::{self, Float};
@@ -27,21 +27,22 @@ pub enum Mismatch {
 /// Formula typing is independent of input validity, which itself requires a
 /// well-formed output table. Only the value comparison needs a legal input.
 pub open spec fn proved(s: &OpSpec, c: Cell, body: ValueId, v: Float) -> bool {
+    let d = buffer_dtype_at(s, c.buffer as int);
     &&& coverage::declared(s, c)
     &&& out_or_inout_at(s, c.buffer as int) ==> output_def_well_formed(s, c.buffer, &body)
     &&& forall|inp: InputState| #[trigger]
         input_valid(s, &inp) ==> {
             let r = eval_expr(s, &inp, seq![c.index as int], Seq::empty(), &body);
             &&& r is Real
-            &&& reference_value_defined(Storage::F32, r)
+            &&& reference_value_defined(d, r)
             &&& value_to_number(r).x == affine::eval(v.ideal, old_at(s, &inp))
         }
     &&& match resolved_policy(s, c.buffer as int) {
         Some(TolerancePolicy::Bounded { abs_tol, rel_tol, .. }) => {
             &&& 0real <= real_dy(rel_tol)
             &&& forall|at: spec_fn(Cell) -> real, bits: int, ideal: Option<real>| #[trigger]
-                float::models(v, at, bits, ideal) ==> Storage::F32.castable(ideal->Some_0) && abs(
-                    Storage::F32.decode(bits) - ideal->Some_0,
+                float::stored(v, at, d, bits, ideal) ==> d.castable(ideal->Some_0) && abs(
+                    d.decode(bits) - ideal->Some_0,
                 ) <= real_dy(abs_tol)
         },
         _ => false,
@@ -56,7 +57,7 @@ pub(super) fn compare(
     v: Float,
 ) -> (res: Result<(), Mismatch>)
     requires
-        static_f32(s) && graph_ordered(s.math.nodes@) && reference is Some ==> projects(
+        static_vectors(s) && graph_ordered(s.math.nodes@) && reference is Some ==> projects(
             s,
             body,
             c.index,
@@ -78,13 +79,18 @@ pub(super) fn compare(
     if !affine::equivalent(reference, v.ideal) {
         return Err(Mismatch::IdealMismatch);
     }
-    let abs_tol = match policy::policy_at(s, c.buffer as usize) {
+    let b = c.buffer as usize;
+    if b >= s.domain.buffers.len() {
+        return Err(Mismatch::UnsupportedFormula);
+    }
+    let d = s.domain.buffers[b].dtype;
+    let abs_tol = match policy::policy_at(s, b) {
         None => return Err(Mismatch::MissingPolicy),
         // Even zero decoded error cannot distinguish the two signs of zero.
         Some(TolerancePolicy::ExactBits) => return Err(Mismatch::ExactBitsUnsupported),
         Some(TolerancePolicy::Bounded { abs_tol, .. }) => abs_tol,
     };
-    if !float::eligible(v, abs_tol) {
+    if !float::eligible(v, d, abs_tol) {
         return Err(Mismatch::InsufficientBound);
     }
     proof {
@@ -93,7 +99,7 @@ pub(super) fn compare(
             assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies {
                 let r = eval_expr(s, &inp, seq![c.index as int], Seq::empty(), &body);
                 &&& r is Real
-                &&& reference_value_defined(Storage::F32, r)
+                &&& reference_value_defined(d, r)
                 &&& value_to_number(r).x == affine::eval(v.ideal, old_at(s, &inp))
             } by {
                 assert(affine::eval(reference, old_at(s, &inp)) == affine::eval(
@@ -118,7 +124,6 @@ pub proof fn lemma_defined(s: &OpSpec, inp: &InputState, c: Cell, body: ValueId,
             &&& value_to_number(r).x == affine::eval(v.ideal, old_at(s, inp))
         }),
 {
-    assert(vector_buffer(&s.domain.buffers@[c.buffer as int]));
 }
 
 pub proof fn lemma_output(
@@ -133,7 +138,13 @@ pub proof fn lemma_output(
     requires
         proved(s, c, body, v),
         input_valid(s, inp),
-        float::models(v, old_at(s, inp), (exec.bits)(c.buffer, seq![c.index as int]), ideal),
+        float::stored(
+            v,
+            old_at(s, inp),
+            buffer_dtype_at(s, c.buffer as int),
+            (exec.bits)(c.buffer, seq![c.index as int]),
+            ideal,
+        ),
     ensures
         ideal == Some(
             value_to_number(eval_expr(s, inp, seq![c.index as int], Seq::empty(), &body)).x,
@@ -164,7 +175,8 @@ pub proof fn lemma_output(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verimath_model::CoreDy;
+    use verikernel_model::launch::TargetArch;
+    use verimath_model::{CoreDy, CoreValueRange};
 
     const C: Cell = Cell {
         buffer: 0,
@@ -252,6 +264,111 @@ mod tests {
         assert_eq!(
             compare(formula(&s, BODY, C.index), &s, C, BODY, y),
             Err(Mismatch::MissingPolicy)
+        );
+    }
+
+    #[test]
+    fn bf16_output_charges_both_fma_and_cast_error() {
+        let mut s = increment();
+        let range = Some(CoreValueRange {
+            lo: CoreDy { m: -1, e: 0 },
+            hi: CoreDy { m: 1, e: 0 },
+        });
+        s.domain.buffers[0].value_range = range;
+        s.effects.access[0] = Access::In;
+        s.domain.buffers.push(BufferDecl {
+            dtype: Storage::Bf16,
+            shape: vec![Extent::Const { val: 2 }],
+            value_range: None,
+            elem_invariant: None,
+        });
+        s.effects.access.push(Access::Out);
+        s.effects.null_slot_protected.push(false);
+        s.math.outputs[0].target = 1;
+        let out = Cell { buffer: 1, ..C };
+        let y = float::fma(
+            float::input(C, range),
+            float::immediate(0x3f800000).unwrap(),
+            float::immediate(0x33800000).unwrap(),
+        )
+        .unwrap();
+        let reference = formula(&s, BODY, out.index);
+        let narrowed = float::packed::cast(TargetArch::Sm90, y).unwrap();
+        s.numerics
+            .output_tolerance
+            .push(Some(bounded(-7, ToleranceScale::Exact)));
+        assert_eq!(compare(reference, &s, out, BODY, narrowed), Ok(()));
+        // 2^-8 + 2^-25 covers the cast alone, not the inherited 2^-24.
+        s.numerics.output_tolerance[1] = Some(TolerancePolicy::Bounded {
+            abs_tol: CoreDy { m: 131073, e: -25 },
+            rel_tol: CoreDy { m: 0, e: 0 },
+            scale: ToleranceScale::Magnitude,
+        });
+        assert_eq!(
+            compare(reference, &s, out, BODY, narrowed),
+            Err(Mismatch::InsufficientBound)
+        );
+        assert_eq!(
+            compare(reference, &s, out, BODY, float::input(C, range)),
+            Err(Mismatch::IdealMismatch)
+        );
+    }
+
+    #[test]
+    fn bf16_finite_margin_excludes_the_overflow_midpoint() {
+        let mut s = increment();
+        s.domain.buffers[0].dtype = Storage::Bf16;
+        s.numerics.default_tolerance = Some(bounded(120, ToleranceScale::Exact));
+        for sign in [0, 0x80000000] {
+            // Distances from the largest finite BF16 in units of one F32 ulp.
+            for (offset, expected) in [
+                (32767, Ok(())),
+                (32768, Err(Mismatch::InsufficientBound)),
+                (32769, Err(Mismatch::InsufficientBound)),
+            ] {
+                let source = float::immediate(sign | (0x7f7f0000 + offset)).unwrap();
+                s.math.nodes[BODY.node as usize] = Expr::RealLit {
+                    real_val: source.ideal.bias,
+                };
+                let v = Float {
+                    error: CoreDy {
+                        m: offset as i128,
+                        e: 104,
+                    },
+                    ..source
+                };
+                assert_eq!(
+                    compare(formula(&s, BODY, C.index), &s, C, BODY, v),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_identity_needs_a_bounded_policy_and_known_storage() {
+        let mut s = increment();
+        s.domain.buffers[0].dtype = Storage::Bf16;
+        let read = ValueId { node: 1, output: 0 };
+        s.math.outputs[0].body = read;
+        let x = float::input(C, None);
+        let reference = formula(&s, read, C.index);
+        s.numerics.default_tolerance = Some(TolerancePolicy::Bounded {
+            abs_tol: CoreDy { m: 0, e: 0 },
+            rel_tol: CoreDy { m: 0, e: 0 },
+            scale: ToleranceScale::Exact,
+        });
+        assert_eq!(compare(reference, &s, C, read, x), Ok(()));
+        s.numerics.output_tolerance[0] = Some(TolerancePolicy::ExactBits);
+        assert_eq!(
+            compare(reference, &s, C, read, x),
+            Err(Mismatch::ExactBitsUnsupported)
+        );
+        s.numerics.output_tolerance[0] = None;
+        s.domain.buffers[0].dtype = Storage::F16;
+        assert_eq!(
+            compare(reference, &s, C, read, x),
+            Err(Mismatch::InsufficientBound)
         );
     }
 
