@@ -55,7 +55,8 @@ pub proof fn lemma_resolve_scalar(result: ScalarResult, request: int)
     }
 }
 
-/// Only these instructions consume a scalar choice on commit.
+/// Register-destination arithmetic. Global narrowing consumes a choice
+/// separately because its result is a memory access and a scratch update.
 pub open spec fn spec_scalar_dst(inst: KernelInst) -> Option<RegF32> {
     match inst {
         KernelInst::AddRnF32 { dst_f, .. }
@@ -233,8 +234,8 @@ pub proof fn lemma_scalar_step(
 // current entry may differ: success of resolution depends on nonemptiness,
 // not on the request. For a consuming step, agreement at just that entry
 // suffices. This local argument does not require equality of entire streams.
-/// Only a successful arithmetic step consumes a choice. All other steps, including
-/// numerical faults, are identical under arbitrary stream changes.
+/// Only successful arithmetic and narrowing consume a choice. Other steps,
+/// including faults, preserve both state and event under arbitrary requests.
 pub proof fn lemma_step_choices(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -245,7 +246,8 @@ pub proof fn lemma_step_choices(
         ({
             let t = spec_next_state(lines, ctx, s);
             let scalar = s.pc < lines.len() && match lines[s.pc as int] {
-                FlatPtxLine::Inst { inst } => spec_scalar_dst(inst) is Some,
+                FlatPtxLine::Inst { inst } => spec_scalar_dst(inst) is Some
+                    || inst is StGlobalF32AsBf16,
                 _ => false,
             };
             &&& t.scalar_ordinal == s.scalar_ordinal + (if scalar && spec_is_next(lines, ctx, s) {
@@ -254,17 +256,31 @@ pub proof fn lemma_step_choices(
                 0nat
             })
             &&& (t.scalar_ordinal == s.scalar_ordinal || (ctx.scalar_choices)(s.scalar_ordinal)
-                == other(s.scalar_ordinal)) ==> spec_step(lines, ctx, s) == spec_step(
-                lines,
-                spec_with_choices(ctx, other),
-                s,
-            )
+                == other(s.scalar_ordinal)) ==> {
+                let replay = spec_with_choices(ctx, other);
+                &&& spec_step(lines, ctx, s) == spec_step(lines, replay, s)
+                &&& forall|i: nat| #[trigger]
+                    spec_step_mem_event(lines, ctx, s, i) == spec_step_mem_event(
+                        lines,
+                        replay,
+                        s,
+                        i,
+                    )
+            }
         }),
 {
+    hide(cvt_rn_bf16_f32);
+    hide(cvt_f32_bf16);
     if s.pc < lines.len() {
         if let FlatPtxLine::Inst { inst } = lines[s.pc as int] {
             if spec_scalar_dst(inst) is Some {
                 if let Ok(result) = spec_scalar_result(inst, ctx.target_arch, s) {
+                    lemma_resolve_scalar(result, (ctx.scalar_choices)(s.scalar_ordinal));
+                    lemma_resolve_scalar(result, other(s.scalar_ordinal));
+                }
+            } else if let KernelInst::StGlobalF32AsBf16 { val_f, .. } = inst {
+                if let Ok(x) = spec_current_f(s, val_f) {
+                    let result = cvt_rn_bf16_f32(ctx.target_arch, x);
                     lemma_resolve_scalar(result, (ctx.scalar_choices)(s.scalar_ordinal));
                     lemma_resolve_scalar(result, other(s.scalar_ordinal));
                 }
@@ -372,6 +388,7 @@ pub proof fn lemma_ordinal_choices(
         forall|i: nat| spec_replays_attempt(lines, ctx, #[trigger] path(i), i, requests, choices),
 {
     hide(spec_step);
+    hide(spec_step_mem_event);
     assert forall|i: nat| (#[trigger] path(i + 1)).scalar_ordinal >= path(i).scalar_ordinal by {
         lemma_step_choices(
             lines,
@@ -418,7 +435,7 @@ pub proof fn lemma_ordinal_choices(
 // It may depend on the whole history, but cannot be reselected for each prefix.
 // The recurrence is a premise, not permission to prescribe arbitrary states.
 /// Compress arbitrary per-step requests, possibly chosen adaptively, into one stream
-/// indexed only by successful arithmetic commits. The same stream replays *every*
+/// indexed by successful arithmetic and narrowing commits. The same stream replays *every*
 /// prefix, including infinite runs and repeated visits to the same PC. A finite run
 /// extends by the terminal state, as in `spec_next_state`; outcomes still distinguish
 /// faults and returns from successful transitions.
@@ -587,6 +604,10 @@ proof fn lemma_fma_example_results()
 /// (1+2^-23)(1-2^-23)-1 is -2^-46, not the +0 of separate rounding. The
 /// destination aliases the addend. Overflow is a different fault from infinity input.
 proof fn example_fma_rn_f32() {
+    // The scalar step theorem already proves the entire register frame and
+    // fault precedence. Do not re-expand unrelated memory instructions.
+    hide(spec_exec_inst);
+    hide(spec_step_mem_event);
     hide(fma_rn_f32);
     hide(add_rn_f32);
     hide(mul_rn_f32);
@@ -650,11 +671,13 @@ proof fn example_fma_rn_f32() {
         f: seq![Some(0x7f7fffffint), Some(0x40000000int), Some(0int)],
         ..init
     };
+    lemma_scalar_step(lines, ctx, overflow, inst, ex_f(2), 0);
     assert(spec_step(lines, ctx, overflow) == StepOutcome::Faulted(
         overflow,
         StepFault::ExceptionalScalar,
     ));
     let infinity = spec_set_f(overflow, 0, 0x7f800000);
+    lemma_scalar_step(lines, ctx, infinity, inst, ex_f(2), 0);
     assert(spec_step(lines, ctx, infinity) == StepOutcome::Faulted(
         infinity,
         StepFault::UnsupportedScalar,
