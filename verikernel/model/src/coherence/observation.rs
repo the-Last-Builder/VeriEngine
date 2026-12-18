@@ -10,6 +10,7 @@ use crate::interference::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
 
+pub mod adaptive;
 mod controls;
 
 verus! {
