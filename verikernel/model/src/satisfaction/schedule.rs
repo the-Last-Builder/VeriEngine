@@ -221,6 +221,22 @@ pub proof fn lemma_visible_services(
     (choices, ns, after)
 }
 
+/// The final image belongs to the same physical services and requests as
+/// the return, both for a finite continuation and for each stable prefix.
+pub open spec fn completed_services(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    done: Seq<Service>,
+    requests: spec_fn(nat, nat) -> int,
+) -> bool {
+    &&& spec_all_requested_returned(kernel_lines(p), contexts, done, requests)
+    &&& exists|after: Map<int, int>| #[trigger]
+        requested_result(s, p, inp, contexts, mem, done, requests, after)
+}
+
 /// Every visible prefix, including the empty one, has a finite continuation
 /// with its original views and the same requests. This is not a fairness premise.
 pub proof fn lemma_service_completion(
@@ -254,9 +270,7 @@ pub proof fn lemma_service_completion(
             &&& done.take(schedule.len() as int) == schedule
             &&& spec_adaptive_schedule(lines, contexts, init, done, requests)
             &&& spec_adaptive_visibility(lines, contexts, init, done, requests)
-            &&& spec_all_requested_returned(lines, contexts, done, requests)
-            &&& exists|after: Map<int, int>| #[trigger]
-                requested_result(s, p, inp, contexts, mem, done, requests, after)
+            &&& completed_services(s, p, inp, contexts, mem, done, requests)
         }),
 {
     hide(kernel_satisfies_spec);
@@ -315,18 +329,17 @@ pub proof fn lemma_service_progress(
     ensures
         k >= now,
         forall|j: nat|
-            j >= k ==> {
-                let contexts = grid_contexts(l, base, original);
-                &&& spec_all_requested_returned(
-                    kernel_lines(p),
-                    contexts,
-                    #[trigger] history(j),
-                    requests(j),
-                )
-                &&& exists|after: Map<int, int>| #[trigger]
-                    requested_result(s, p, inp, contexts, mem, history(j), requests(j), after)
-            },
+            j >= k ==> completed_services(
+                s,
+                p,
+                inp,
+                grid_contexts(l, base, original),
+                mem,
+                #[trigger] history(j),
+                requests(j),
+            ),
 {
+    hide(completed_services);
     hide(kernel_satisfies_spec);
     hide(f32_binding);
     hide(grid_return);
@@ -341,12 +354,28 @@ pub proof fn lemma_service_progress(
     let contexts = grid_contexts(l, base, original);
     lemma_launch_returns(s, p, l, inp, base, mem, original);
     let k = lemma_eventual_adaptive_termination(lines, contexts, init, history, requests, now);
-    assert forall|j: nat| j >= k implies {
-        &&& spec_all_requested_returned(lines, contexts, #[trigger] history(j), requests(j))
-        &&& exists|after: Map<int, int>| #[trigger]
-            requested_result(s, p, inp, contexts, mem, history(j), requests(j), after)
-    } by {
-        lemma_visible_services(s, p, l, inp, base, mem, original, history(j), requests(j));
+    assert forall|j: nat| j >= k implies completed_services(
+        s,
+        p,
+        inp,
+        contexts,
+        mem,
+        #[trigger] history(j),
+        requests(j),
+    ) by {
+        reveal(completed_services);
+        let (_, _, after) = lemma_visible_services(
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            original,
+            history(j),
+            requests(j),
+        );
+        assert(requested_result(s, p, inp, contexts, mem, history(j), requests(j), after));
     }
     k
 }
