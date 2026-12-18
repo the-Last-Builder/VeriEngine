@@ -8,6 +8,7 @@ use verimath_model::analysis::ring::{quotient::*, *};
 use verimath_model::analysis::*;
 use vstd::arithmetic::power2::*;
 
+pub mod accumulation;
 mod controls;
 
 verus! {
