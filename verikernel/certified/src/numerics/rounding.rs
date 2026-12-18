@@ -1,13 +1,13 @@
 //! Exact positive F32 midpoint cells and sufficient tests for rounding a whole interval.
 use super::dyadic::*;
 use super::exponential::exp_reciprocal_bound;
-use verikernel_hardware_numerics::scalar::rounding::interval::*;
-use verikernel_hardware_numerics::scalar::rounding::*;
 use verikernel_spec_model::analysis::{logarithm, multiplication, positive, root, Cut};
 use verikernel_spec_model::number::*;
 use verikernel_spec_model::opspec::semantics::*;
 use verikernel_spec_model::opspec::value::*;
 use verikernel_spec_model::opspec::Storage;
+use verikernel_spec_model::rounding::interval::*;
+use verikernel_spec_model::rounding::*;
 use verikernel_spec_model::CoreValueRange;
 use vstd::arithmetic::power2::*;
 use vstd::prelude::*;

@@ -1,7 +1,7 @@
 //! Nearest-even F32 on cuts. Only the input is completed: decoded values,
 //! their midpoints and the overflow boundaries are all native field elements.
 use super::*;
-use verikernel_spec_model::analysis::*;
+use crate::analysis::*;
 
 verus! {
 
@@ -356,36 +356,6 @@ pub proof fn lemma_inverse_log_nearest()
         24204407real / 16777216real,
         Cut::point(2real).log().reciprocal(),
     );
-}
-
-/// The dyadics enclose the exact value. The rounded F32 operand is
-/// strictly below that enclosure, not a substitute for either endpoint.
-pub open spec fn profile_log2_e(p: HwNumericProfile) -> bool {
-    let x = Cut::point(2real).log().reciprocal();
-    &&& x.wf()
-    &&& x.above(real_dy(p.log2_e_lo))
-    &&& x.below(real_dy(p.log2_e_hi))
-    &&& nearest_defined(x)
-    &&& castable(x)
-    &&& nearest(x) == p.log2_e_f32_bits as int
-    &&& Storage::F32.decode(p.log2_e_f32_bits as int) < real_dy(p.log2_e_lo)
-}
-
-pub proof fn lemma_profile_log2_e(arch: TargetArch)
-    ensures
-        profile_log2_e(spec_hw_profile(arch)),
-{
-    logarithm::lemma_inverse_log_dyadics();
-    lemma_inverse_log_nearest();
-    match arch {
-        TargetArch::Sm90 | TargetArch::Sm90a => {},
-        TargetArch::Sm120 | TargetArch::Sm120a => {},
-    }
-    reveal(dy_to_rat);
-    reveal(dy_int_to_rat);
-    reveal(vstd::arithmetic::power::pow);
-    assert(pow2(95) == 39614081257132168796771975168) by (compute);
-    assert(Storage::F32.decode(0x3fb8aa3b) == 12102203real / 8388608real) by (compute);
 }
 
 /// The left endpoint is not in the open cell. It chooses the even predecessor.

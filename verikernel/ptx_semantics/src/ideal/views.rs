@@ -294,7 +294,7 @@ proof fn lemma_zero_max(ctx: ThreadContext)
         reveal(rat_le);
         assert(Storage::F32.finite(0) && spec_hw_f32_finite(
             spec_hw_profile(TargetArch::Sm90a),
-            binary_value(Storage::F32, 0),
+            verikernel_spec_model::rounding::binary_value(Storage::F32, 0),
         )) by (compute);
         assert(spec_hw_profile(ctx.target_arch).f32_max_finite == spec_hw_profile(
             TargetArch::Sm90a,

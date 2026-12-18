@@ -23,7 +23,10 @@ pub mod hopper_sm90;
 pub mod scalar;
 pub mod tensor;
 
+use verikernel_spec_model::analysis::{logarithm, Cut};
 use verikernel_spec_model::number::*;
+use verikernel_spec_model::opspec::{value, Storage};
+use verikernel_spec_model::rounding::interval::completed;
 use verikernel_spec_model::{CoreValueRange, TargetArch};
 use vstd::prelude::*;
 
@@ -84,6 +87,36 @@ pub open spec fn spec_hw_profile(arch: TargetArch) -> HwNumericProfile {
     }
 }
 
+/// The dyadics enclose the exact value. The rounded F32 operand is
+/// strictly below that enclosure, not a substitute for either endpoint.
+pub open spec fn profile_log2_e(p: HwNumericProfile) -> bool {
+    let x = Cut::point(2real).log().reciprocal();
+    &&& x.wf()
+    &&& x.above(value::real_dy(p.log2_e_lo))
+    &&& x.below(value::real_dy(p.log2_e_hi))
+    &&& completed::nearest_defined(x)
+    &&& completed::castable(x)
+    &&& completed::nearest(x) == p.log2_e_f32_bits as int
+    &&& Storage::F32.decode(p.log2_e_f32_bits as int) < value::real_dy(p.log2_e_lo)
+}
+
+pub proof fn lemma_profile_log2_e(arch: TargetArch)
+    ensures
+        profile_log2_e(spec_hw_profile(arch)),
+{
+    logarithm::lemma_inverse_log_dyadics();
+    completed::lemma_inverse_log_nearest();
+    match arch {
+        TargetArch::Sm90 | TargetArch::Sm90a => {},
+        TargetArch::Sm120 | TargetArch::Sm120a => {},
+    }
+    reveal(dy_to_rat);
+    reveal(dy_int_to_rat);
+    reveal(vstd::arithmetic::power::pow);
+    assert(vstd::arithmetic::power2::pow2(95) == 39614081257132168796771975168) by (compute);
+    assert(Storage::F32.decode(0x3fb8aa3b) == 12102203real / 8388608real) by (compute);
+}
+
 /// Magnitude check on a rational, not a test for exact representability. For
 /// example, 1 + 2^-24 is in range but lies between adjacent F32 words.
 pub open spec fn spec_hw_f32_finite(p: HwNumericProfile, x: SpecRat) -> bool {
@@ -91,8 +124,9 @@ pub open spec fn spec_hw_f32_finite(p: HwNumericProfile, x: SpecRat) -> bool {
 }
 
 /// Given well-formed inputs, does this result meet `|hw - exact| <= rel * |exact| + abs`?
-/// Even a zero error cannot distinguish +0 from -0. `scalar::rn_cell` separately
-/// constrains the rounding direction, ties and sign.
+/// Even a zero error cannot distinguish +0 from -0.
+/// `verikernel_spec_model::rounding::rn_cell` separately constrains the
+/// rounding direction, ties and sign.
 pub open spec fn spec_hw_f32_round_axiom(
     hw: SpecRat,
     exact: SpecRat,

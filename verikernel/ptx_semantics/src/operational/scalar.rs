@@ -9,6 +9,7 @@ use verikernel_hardware_numerics::scalar::*;
 use verikernel_hardware_numerics::*;
 use verikernel_spec_model::number::*;
 use verikernel_spec_model::opspec::Storage;
+use verikernel_spec_model::rounding::*;
 use vstd::arithmetic::power2::*;
 
 verus! {

@@ -416,7 +416,7 @@ proof fn example_candidate_choices(base: ThreadContext) {
         &&& t.finite(0)
         &&& verikernel_hardware_numerics::spec_hw_f32_finite(
             verikernel_hardware_numerics::spec_hw_profile(verikernel_spec_model::TargetArch::Sm90a),
-            verikernel_hardware_numerics::scalar::binary_value(t, 0),
+            verikernel_spec_model::rounding::binary_value(t, 0),
         )
     }) by (compute);
     let f = RegF32 { id: 0 };

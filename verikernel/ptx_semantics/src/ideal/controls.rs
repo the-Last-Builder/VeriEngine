@@ -12,6 +12,7 @@ use verikernel_hardware_numerics::scalar::*;
 use verikernel_hardware_numerics::*;
 use verikernel_spec_model::number::*;
 use verikernel_spec_model::opspec::{TolerancePolicy, ToleranceScale};
+use verikernel_spec_model::rounding::*;
 use verikernel_spec_model::{CoreDy, TargetArch};
 
 verus! {
