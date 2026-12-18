@@ -6,7 +6,6 @@ use verimath_model::analysis::exponential::weighted::{residual::*, Totals};
 use verimath_model::analysis::limits::*;
 use verimath_model::analysis::ring::{quotient::*, *};
 use verimath_model::analysis::*;
-use vstd::arithmetic::power2::*;
 
 mod controls;
 
@@ -24,39 +23,6 @@ pub proof fn lemma_unpack(arch: TargetArch, hi: int, lo: int, word: int)
     vstd::set_lib::lemma_int_range(0, 65536);
     broadcast use ScalarResult::lemma_from_codes;
 
-}
-
-/// Widening transports the sign bit too, even when the value is zero.
-pub proof fn lemma_widen(arch: TargetArch, half: int, wide: int)
-    requires
-        cvt_f32_bf16(arch, half).allows(wide),
-    ensures
-        Storage::Bf16.finite(half),
-        Storage::F32.finite(wide),
-        wide == half * 65536,
-        Storage::F32.decode(wide) == Storage::Bf16.decode(half),
-{
-    reveal(vstd::arithmetic::power::pow);
-    assert({
-        let b = Storage::Bf16;
-        &&& b.sign_bit() == 32768 && pow2(b.bits()) == 65536
-        &&& pow2(b.fraction_bits()) == 128 && pow2(Storage::F32.fraction_bits()) == 8388608
-    }) by (compute);
-    lemma_layout(wide);
-    let m = half % 32768;
-    assert(wide % 0x80000000 == m * 65536);
-    assert((m * 65536) / 8388608 == m / 128);
-    assert((m * 65536) % 8388608 == (m % 128) * 65536);
-    assert(((m % 128) * 65536) as real / 8388608real == (m % 128) as real / 128real);
-    let b = Storage::Bf16;
-    let t = Storage::F32;
-    let u = pow2(b.fraction_bits()) as int;
-    let k = pow2(t.fraction_bits()) as int;
-    let n = wide % t.sign_bit();
-    assert((wide >= t.sign_bit()) == (half >= b.sign_bit()));
-    assert(t.sign_bit() / (2 * k) == b.sign_bit() / (2 * u) == 128);
-    assert(n / k == m / u);
-    assert((n % k) as real / k as real == (m % u) as real / u as real);
 }
 
 proof fn error(hw: SpecRat, exact: SpecRat, rel: CoreDy, floor: CoreDy)
@@ -94,7 +60,7 @@ proof fn cast(arch: TargetArch, w: int, half: int, wide: int)
         }),
 {
     let h = spec_hw_profile(arch);
-    lemma_widen(arch, half, wide);
+    lemma_widen(arch, half);
     lemma_binary_value(Storage::F32, w);
     lemma_binary_value(Storage::Bf16, half);
     error(
