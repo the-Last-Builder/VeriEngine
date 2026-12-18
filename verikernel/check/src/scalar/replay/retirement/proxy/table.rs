@@ -1,9 +1,11 @@
 //! One table per CTA. Project an attempt onto every resolved key, and close
 //! every actual release, even an idle one. Discard the replay on any error:
-//! a failed drain may already have closed some rows.
+//! a failed batch or drain may already have updated some rows.
 use super::*;
 use crate::scalar::replay::fragments::shared::Key;
 use std::collections::BTreeMap;
+
+pub mod attempts;
 
 verus! {
 
@@ -377,6 +379,112 @@ mod tests {
         step(&mut s[5], FenceProxyAsyncSharedCta);
         t.close(&cut(&mut s, 0)).unwrap();
         (t, s, a.site(), b.site())
+    }
+
+    #[test]
+    fn ss_aliases_and_rs_register_a_follow_each_operand_in_order() {
+        let (mut t, mut streams, a, b) = filled();
+        for s in &mut streams[..4] {
+            let ss = read(s);
+            assert_eq!(t.attempt_rows(&[A, B, A], &ss), Ok(vec![a, b, a]));
+            assert_eq!(t.attempt_rows(&[B, A, B], &ss), Ok(vec![b, a, b]));
+            step(s, WgmmaCommitGroup);
+            step(s, WgmmaWaitGroup { max_pending: 0 });
+            step(s, WgmmaFence);
+            let rs = step(
+                s,
+                WgmmaMmaAsyncRsBf16 {
+                    d_regs: (0..4).map(|id| RegF32 { id }).collect(),
+                    a_r4: [0, 1, 2, 3].map(|id| Reg32 { id }),
+                    desc_b: Reg64 { id: 1 },
+                    n_dim: 8,
+                    scale_d: false,
+                    trans_b: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(t.attempt_rows(&[], &rs), Ok(vec![]));
+            assert_eq!(t.attempt_rows(&[B, A], &rs), Ok(vec![b, a]));
+            step(s, WgmmaCommitGroup);
+            step(s, WgmmaWaitGroup { max_pending: 0 });
+        }
+        t.close(&cut(&mut streams, 1)).unwrap();
+    }
+
+    #[test]
+    fn batches_reject_repeated_stores_stale_sites_and_missing_middle_rows() {
+        let (mut t, mut streams, _, _) = filled();
+        let write = store(&mut streams[4]);
+        assert_eq!(t.attempt_rows(&[A, B, A], &write), Err(Error::Conflict));
+
+        let (mut t, mut streams, _, _) = filled();
+        let old = store(&mut streams[4]);
+        t.attempt_rows(&[A], &old).unwrap();
+        t.close(&cut(&mut streams, 1)).unwrap();
+        assert_eq!(t.attempt_rows(&[(2, 16), A], &old), Err(Error::Position));
+
+        let (mut t, mut streams, _, _) = filled();
+        let r = read(&mut streams[0]);
+        assert_eq!(
+            t.attempt_rows(&[A, (2, 16), B], &r),
+            Err(Error::MissingWriter)
+        );
+    }
+
+    #[test]
+    fn two_slot_batches_follow_republished_writers_through_drain() {
+        let slots: [[Key; 128]; 2] =
+            std::array::from_fn(|slot| std::array::from_fn(|lane| (slot as u32, 16 * lane as u32)));
+        let mut streams: [Stream; 8] = std::array::from_fn(Stream::empty);
+        let mut t = Table::empty();
+        let mut previous: Option<Vec<Site>> = None;
+        for k in 0..=10 {
+            let mut next = None;
+            if k < 10 {
+                let producer = &mut streams[4 + k / 2 % 2];
+                let mut writers = Vec::with_capacity(128);
+                for chunk in slots[k % 2].as_chunks::<32>().0 {
+                    let w = store(producer);
+                    assert_eq!(w.site().generation, k);
+                    assert_eq!(t.attempt_rows(chunk, &w), Ok(vec![w.site(); 32]));
+                    writers.extend([w.site(); 32]);
+                }
+                step(producer, FenceProxyAsyncSharedCta);
+                next = Some(writers);
+            }
+            if let Some(writers) = previous {
+                let rows = &slots[(k - 1) % 2];
+                for reader in &mut streams[..4] {
+                    let r = read(reader);
+                    assert_eq!(t.attempt_rows(rows, &r).unwrap(), writers);
+                    // The N=8 B slice aliases A across two distinct x4 stores.
+                    assert_eq!(t.attempt_rows(&rows[24..40], &r).unwrap(), writers[24..40]);
+                    step(reader, WgmmaCommitGroup);
+                    step(reader, WgmmaWaitGroup { max_pending: 0 });
+                }
+            }
+            t.close(&cut(&mut streams, k)).unwrap();
+            previous = next;
+        }
+    }
+
+    #[test]
+    fn batches_cannot_reuse_pending_rows_or_recover_older_publication() {
+        let (mut t, mut streams, _, _) = filled();
+        for reader in &mut streams[..4] {
+            t.attempt_rows(&[B, A, B], &read(reader)).unwrap();
+            step(reader, WgmmaCommitGroup);
+            step(reader, WgmmaWaitGroup { max_pending: 1 });
+        }
+        assert_eq!(t.close(&cut(&mut streams, 1)), Err(Error::Pending));
+
+        let (mut t, mut streams, _, _) = filled();
+        t.attempt_rows(&[A], &store(&mut streams[4])).unwrap();
+        t.close(&cut(&mut streams, 1)).unwrap();
+        assert_eq!(
+            t.attempt_rows(&[B, A], &read(&mut streams[0])),
+            Err(Error::MissingProxy)
+        );
     }
 
     #[test]
