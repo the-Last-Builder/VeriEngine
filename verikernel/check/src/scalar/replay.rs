@@ -17,6 +17,7 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
+pub(super) mod banks;
 pub mod fragments;
 pub mod group;
 pub mod epochs;
@@ -134,6 +135,7 @@ impl State {
         Self,
     >)
         ensures
+            out is Some ==> address::blank(&out->Some_0.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count),
             out is Some && static_f32(s) ==> out->Some_0.prefix(s, p, l, coords, 0, 0),
     {
         if p.reg_r_count > 4096 || p.reg_rd_count > 4096 || p.reg_f_count > 4096 || p.reg_p_count
