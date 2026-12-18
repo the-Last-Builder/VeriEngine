@@ -1,4 +1,5 @@
 //! Mathematical contracts of singleton and vector F32 copies. No machine or launch assumptions.
+use super::super::{INPUT_VALUE, READ_INDEX};
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
@@ -31,12 +32,12 @@ pub(super) open spec fn copy_fields(s: &OpSpec, count: u64, read_index: Expr) ->
     &&& copy_buffer_at_length(&s.domain.buffers@[1], count)
     &&& s.effects.access@ == seq![Access::In, Access::Out]
     &&& s.effects.null_slot_protected@ == seq![false, false]
+    &&& s.math.nodes@.len() == 2
+    &&& s.math.nodes@[0] == read_index
+    &&& s.math.nodes@[1] == (Expr::Read { buf: 0, index: READ_INDEX })
     &&& s.math.outputs@.len() == 1
     &&& s.math.outputs@[0].target == 1
-    &&& match s.math.outputs@[0].body {
-        Expr::Read { buf, index } => buf == 0 && *index == read_index,
-        _ => false,
-    }
+    &&& s.math.outputs@[0].body == INPUT_VALUE
     &&& s.numerics.mode == Mode::ExactAlgebraic
     &&& s.numerics.min_acc_dtype == Storage::F32
     &&& s.numerics.require_finite
@@ -93,6 +94,7 @@ proof fn lemma_copy_well_formed(s: &OpSpec, count: u64)
         well_formed(s),
 {
     hide(expr_sort);
+    assert(graph_ordered(s.math.nodes@));
     assert(expr_sort(s, 1, seq![], &s.math.outputs@[0].body) == Some(Sort::Real)) by {
         reveal_with_fuel(expr_sort, 2);
     }
@@ -168,7 +170,7 @@ proof fn lemma_copy_read_at(s: &OpSpec, count: u64, inp: &InputState, pos: Shape
     assert(pos[0] % (count as int) == pos[0]);
     assert(coord(sh, pos[0])[0] == pos[0]);
     assert(coord(sh, pos[0]) =~= pos);
-    reveal_with_fuel(eval_expr, 2);
+    reveal_with_fuel(eval_node, 2);
 }
 
 // The singleton's literal index is independent of the evaluation coordinates.
@@ -183,7 +185,7 @@ proof fn lemma_copy_read(s: &OpSpec, inp: &InputState, p: Shape)
         ),
 {
     lemma_copy_read_at(s, 1, inp, seq![0int]);
-    reveal_with_fuel(eval_expr, 2);
+    reveal_with_fuel(eval_node, 2);
 }
 
 pub(super) proof fn lemma_vector_copy_read(s: &OpSpec, count: u64, inp: &InputState, pos: Shape)
@@ -548,7 +550,7 @@ fn copy_buffer_example() -> (b: BufferDecl)
     vector_copy_buffer_example(1)
 }
 
-// Verus-only construction exercises the actual Vec and Box representation of the frozen spec.
+// The singleton and vector graphs differ only in the index node.
 fn copy_fields_example(
     src: BufferDecl,
     dst: BufferDecl,
@@ -562,7 +564,6 @@ fn copy_fields_example(
         copy_fields(&s, count, index),
 {
     let zero = CoreDy { m: 0, e: 0 };
-    let output = OutputDef { target: 1, body: Expr::Read { buf: 0, index: Box::new(index) } };
     let s = OpSpec {
         domain: Domain {
             dims: vec![],
@@ -574,7 +575,10 @@ fn copy_fields_example(
             access: vec![Access::In, Access::Out],
             null_slot_protected: vec![false, false],
         },
-        math: Math { outputs: vec![output] },
+        math: Math {
+            nodes: vec![index, Expr::Read { buf: 0, index: READ_INDEX }],
+            outputs: vec![OutputDef { target: 1, body: INPUT_VALUE }],
+        },
         numerics: Numerics {
             mode: Mode::ExactAlgebraic,
             min_acc_dtype: Storage::F32,

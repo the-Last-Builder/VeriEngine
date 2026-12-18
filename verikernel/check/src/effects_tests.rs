@@ -7,7 +7,7 @@ use verikernel_model::effects::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreParamDecl, CoreParamKind};
 use verikernel_model::operational::*;
-use verimath_model::opspec::expr::{access_at, expr_sort};
+use verimath_model::opspec::expr::{access_at, expr_sort, graph_ordered};
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::*;
@@ -15,6 +15,11 @@ use vstd::arithmetic::power2::{lemma2_to64, pow2};
 use vstd::prelude::*;
 
 verus! {
+
+// Each fixture starts with the index and the read of the original input at that index.
+const READ_INDEX: ValueId = ValueId { node: 0, output: 0 };
+
+const INPUT_VALUE: ValueId = ValueId { node: 1, output: 0 };
 
 proof fn lemma_singleton_accesses(
     s: &OpSpec,
@@ -598,8 +603,8 @@ fn protected_broadcast(low: u8) {
         },
         effects: Effects { access: vec![Access::InOut], null_slot_protected: vec![true] },
         math: Math {
-            outputs:
-                vec![OutputDef { target: 0, body: Expr::Read { buf: 0, index: Box::new(Expr::IntLit { int_val: 0 }) } }],
+            nodes: vec![Expr::IntLit { int_val: 0 }, Expr::Read { buf: 0, index: READ_INDEX }],
+            outputs: vec![OutputDef { target: 0, body: INPUT_VALUE }],
         },
         numerics: Numerics {
             mode: Mode::ExactBitwise,
@@ -619,6 +624,7 @@ fn protected_broadcast(low: u8) {
         assert(domain_well_formed(&s));
         assert(effects_well_formed(&s));
         assert(numerics_well_formed(&s));
+        assert(graph_ordered(s.math.nodes@));
         assert(output_def_well_formed(&s, 0, &s.math.outputs@[0].body));
         assert(math_well_formed(&s));
         lemma_binding(&s, params@, low);

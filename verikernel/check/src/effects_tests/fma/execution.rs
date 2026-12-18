@@ -305,6 +305,76 @@ proof fn lemma_fma_steps(
     y
 }
 
+/// Project only the reached register values and addresses into the ideal trace.
+/// This step is independent of the reference formula and its tolerance.
+proof fn lemma_fma_ideal_store(
+    p: &KernelProgram,
+    ctx: ThreadContext,
+    init: ThreadState,
+    addend: u32,
+    x: int,
+)
+    requires
+        fma_program(p, addend),
+        ctx.params_u64.dom().contains(0),
+        ctx.params_u64.dom().contains(1),
+        Storage::F32.finite(x),
+        ({
+            let lines = kernel_lines(p);
+            let pre = spec_trace_state_after(lines, ctx, init, 5);
+            let store = spec_trace_state_after(lines, ctx, init, 6);
+            let end = spec_trace_state_after(lines, ctx, init, 7);
+            &&& spec_trace_ends(lines, ctx, init, 7, StepOutcome::Terminated(end))
+            &&& forall|i: nat|
+                i <= 7 ==> (#[trigger] spec_trace_state_after(lines, ctx, init, i)).pc == i
+            &&& spec_current_rd(spec_trace_state_after(lines, ctx, init, 2), SRC) == Ok(
+                ctx.params_u64[0] as int,
+            )
+            &&& spec_current_f(pre, X) == Ok(x) && spec_current_f(pre, FACTOR) == Ok(0x3f800000int)
+            &&& spec_current_f(pre, ADDEND) == Ok(addend as int)
+            &&& spec_current_rd(store, DST) == Ok(ctx.params_u64[1] as int)
+        }),
+    ensures
+        ({
+            let v = ideal_after(kernel_lines(p), ctx, init, 7);
+            let t = Storage::F32;
+            &&& v is Some
+            &&& v->Some_0.words.get(ctx.params_u64[1] as int) == Some(
+                t.decode(x) * t.decode(0x3f800000) + t.decode(addend as int),
+            )
+        }),
+{
+    hide(spec_step);
+    hide(spec_trace_state_after);
+    hide(Storage::decode);
+    let lines = kernel_lines(p);
+    let end = spec_trace_state_after(lines, ctx, init, 7);
+    let dst = ctx.params_u64[1] as int;
+    lemma_lowering(p, addend);
+    lemma_trace_successful_prefix(lines, ctx, init, 7, StepOutcome::Terminated(end));
+    lemma_fma_constants();
+    let t = Storage::F32;
+    let fused = t.decode(x) * t.decode(0x3f800000) + t.decode(addend as int);
+    let empty = empty_ideal();
+    assert forall|id: u32| empty.regs.remove(id) == empty.regs by {
+        assert(empty.regs.remove(id) =~= empty.regs);
+    }
+    assert(ideal_after(lines, ctx, init, 0) == Some(empty));
+    assert(ideal_after(lines, ctx, init, 1) == Some(empty));
+    assert(ideal_after(lines, ctx, init, 2) == Some(empty));
+    assert(ideal_after(lines, ctx, init, 3) == Some(empty));
+    assert(ideal_after(lines, ctx, init, 4) == Some(empty));
+    assert(ideal_after(lines, ctx, init, 5) == Some(empty));
+    let pre = spec_trace_state_after(lines, ctx, init, 5);
+    assert(ideal_reg(pre, empty, X) == Some(t.decode(x)));
+    assert(ideal_reg(pre, empty, FACTOR) == Some(t.decode(0x3f800000)));
+    assert(ideal_reg(pre, empty, ADDEND) == Some(t.decode(addend as int)));
+    let computed = write_ideal_reg(empty, X, Some(fused));
+    assert(ideal_after(lines, ctx, init, 6) == Some(computed));
+    let stored = IdealValues { words: empty.words.insert(dst, fused), ..computed };
+    assert(ideal_after(lines, ctx, init, 7) == Some(stored));
+}
+
 /// Follow the fetched instructions, not a second computation with injected operands.
 pub(super) proof fn lemma_fma_trace(
     s: &OpSpec,
@@ -346,6 +416,7 @@ pub(super) proof fn lemma_fma_trace(
     hide(spec_collect_trace_events);
     hide(f32_accesses_allowed);
     hide(f32_store_coverage);
+    hide(ideal_after);
     hide(spec_store_u32_le);
     hide(spec_load_u32_le);
     hide(fma_rn_f32);
@@ -358,12 +429,14 @@ pub(super) proof fn lemma_fma_trace(
     let dst = ctx.params_u64[1] as int;
     let x = spec_load_u32_le(mem, src);
     lemma_fma_shape(s, tight, inp);
-    lemma_fma_reference(s, tight, inp);
     assert(f32_cell(s, inp, 0, pos) && readable_buffer(s, 0));
     assert(f32_cell(s, inp, 1, pos));
     lemma_f32_cell_bounds(s, inp, l.params@, ctx, mem, 0, pos);
     lemma_f32_cell_bounds(s, inp, l.params@, ctx, mem, 1, pos);
     assert(x == old_bits(inp, 0, pos));
+    assert(Storage::F32.finite(x)) by {
+        lemma_fma_reference(s, tight, inp);
+    }
     let y = lemma_fma_steps(p, ctx, mem, addend);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
@@ -376,29 +449,10 @@ pub(super) proof fn lemma_fma_trace(
     }
     lemma_u32_store_readback(mem, dst, y);
     assert(spec_load_u32_le(end.mem, dst) == y);
-    lemma_lowering(p, addend);
-    lemma_trace_successful_prefix(lines, ctx, init, 7, StepOutcome::Terminated(end));
-    lemma_fma_constants();
+    lemma_fma_ideal_store(p, ctx, init, addend, x);
+    let stored = ideal_after(lines, ctx, init, 7)->Some_0;
     let t = Storage::F32;
     let fused = t.decode(x) * t.decode(0x3f800000) + t.decode(addend as int);
-    let empty = empty_ideal();
-    assert forall|id: u32| empty.regs.remove(id) == empty.regs by {
-        assert(empty.regs.remove(id) =~= empty.regs);
-    }
-    assert(ideal_after(lines, ctx, init, 0) == Some(empty));
-    assert(ideal_after(lines, ctx, init, 1) == Some(empty));
-    assert(ideal_after(lines, ctx, init, 2) == Some(empty));
-    assert(ideal_after(lines, ctx, init, 3) == Some(empty));
-    assert(ideal_after(lines, ctx, init, 4) == Some(empty));
-    assert(ideal_after(lines, ctx, init, 5) == Some(empty));
-    let pre = spec_trace_state_after(lines, ctx, init, 5);
-    assert(ideal_reg(pre, empty, X) == Some(t.decode(x)));
-    assert(ideal_reg(pre, empty, FACTOR) == Some(t.decode(0x3f800000)));
-    assert(ideal_reg(pre, empty, ADDEND) == Some(t.decode(addend as int)));
-    let computed = write_ideal_reg(empty, X, Some(fused));
-    assert(ideal_after(lines, ctx, init, 6) == Some(computed));
-    let stored = IdealValues { words: empty.words.insert(dst, fused), ..computed };
-    assert(ideal_after(lines, ctx, init, 7) == Some(stored));
     assert(ideal_word(end, stored, dst) == Some(fused));
 }
 
