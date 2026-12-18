@@ -26,7 +26,7 @@ pub proof fn lemma_floor(x: Cut)
     // to that boundary lies in the upper cell, not the lower one.
     let p = crate::analysis::lemma_bracket(x, 1real);
     let i = p.floor();
-    assert(i as real <= p < i as real + 1real);
+    assert((i as real) <= p < i as real + 1real);
     if x.below(i as real) {
         let r = choose|r: real| r < i as real && !x.above(r);
         assert(x.above(r));

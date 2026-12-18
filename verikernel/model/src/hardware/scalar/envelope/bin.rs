@@ -110,7 +110,7 @@ pub(super) proof fn lemma_floor(x: SpecRat)
     ensures
         ({
             let e = x.num / (x.den as int);
-            &&& e as real <= rat_real(x) < (e + 1) as real
+            &&& (e as real) <= rat_real(x) < (e + 1) as real
             &&& (x.num % (x.den as int) == 0 ==> rat_real(x) == e as real)
         }),
 {
@@ -120,7 +120,7 @@ pub(super) proof fn lemma_floor(x: SpecRat)
     let r = n % d;
     vstd::arithmetic::div_mod::lemma_fundamental_div_mod(n, d);
     vstd::arithmetic::div_mod::lemma_mod_bound(n, d);
-    assert(e as real <= (n as real / d as real) < (e + 1) as real && (r == 0 ==> n as real
+    assert((e as real) <= (n as real / d as real) < (e + 1) as real && (r == 0 ==> n as real
         / d as real == e as real)) by (nonlinear_arith)
         requires
             d > 0,

@@ -50,7 +50,7 @@ pub open spec fn base(q: Request, write: bool, i: int) -> Option<int> {
     if write == (q.barrier is Some) {
         Some(shared(q, i))
     } else {
-        global(q, i)
+        footprint::global(q, i)
     }
 }
 
