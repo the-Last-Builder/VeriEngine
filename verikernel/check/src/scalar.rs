@@ -20,13 +20,14 @@ use vstd::prelude::*;
 
 pub mod address;
 pub mod compare;
-pub mod float;
 pub mod coverage;
-pub mod image;
+pub mod float;
 pub mod gap;
+pub mod image;
 pub mod memory;
-pub mod rounding;
 pub mod registers;
+pub mod replay;
+pub mod rounding;
 
 verus! {
 
@@ -717,6 +718,12 @@ mod tests {
                     &freeze_launch(&l).unwrap(),
                 )
                 .unwrap();
+                let run = replay::replay(&frozen).unwrap();
+                let cell = |buffer| verimath_check::numerics::affine::Cell { buffer, index: 0 };
+                assert_eq!(run.steps, p.body.len());
+                assert_eq!(run.writes, [cell(1)]);
+                assert_eq!(run.values[0].ideal.variable, Some(cell(0)));
+                assert!(coverage::complete(&s, &run.writes));
                 assert_eq!(frozen.outputs, [None, Some(0)]);
                 assert_eq!(frozen.ptx, verikernel_format::encode_ptx(&l, &p).unwrap());
                 let ast = frozen.module;
