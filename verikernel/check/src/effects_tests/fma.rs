@@ -4,15 +4,17 @@ mod math;
 
 use self::execution::*;
 use self::math::*;
+use super::{cells, lemma_f32_pair, lemma_unit_words};
 use verikernel_model::effects::*;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::ideal::*;
-use verikernel_model::ir::KernelProgram;
+use verikernel_model::ir::{FlatPtxLine, KernelProgram};
 use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr, TargetArch};
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::*;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
+use verimath_model::opspec::tensor::inside;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
@@ -52,78 +54,153 @@ proof fn lemma_fma_static(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, tight: 
     lemma_fma_program_valid(s, p, l, addend);
 }
 
-/// Compare both variants to the same formula. The physical policy alone accepts
-/// either program for every legal input at the original budget.
-proof fn lemma_fma_observation(
+// Reduce the quantified ideal image check to the one declared F32 output.
+proof fn lemma_fma_image(
     s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
+    tight: bool,
     inp: &InputState,
     ctx: ThreadContext,
-    mem: Map<int, int>,
+    end: ThreadState,
+    v: IdealValues,
+)
+    requires
+        fma_spec(s, tight),
+        input_valid(s, inp),
+        ctx.params_u64.dom().contains(1),
+    ensures
+        ideal_image_matches(s, inp, ctx, end, v) == (ideal_word(end, v, ctx.params_u64[1] as int)
+            == Some(Storage::F32.decode(old_bits(inp, 0, seq![0int])) + two(-24))),
+{
+    hide(ideal_word);
+    hide(input_valid);
+    hide(buffer_shape);
+    hide(old_bits);
+    hide(Storage::decode);
+    hide(eval_expr);
+    lemma_fma_shape(s, tight, inp);
+    lemma_fma_reference(s, tight, inp);
+    let pos = seq![0int];
+    let reference = eval_expr(s, inp, pos, seq![], &s.math.outputs@[0].body);
+    let word = ideal_word(end, v, ctx.params_u64[1] as int);
+    assert(reference_value_defined(Storage::F32, reference));
+    assert(element::at(s, ctx, 1, pos) == ctx.params_u64[1] as int);
+    assert(ideal_cell(end, v, buffer_dtype_at(s, 1), element::at(s, ctx, 1, pos)) == word);
+    assert(quantity::agrees(reference, word) == (word == Some(value_to_number(reference).x)));
+    if ideal_image_matches(s, inp, ctx, end, v) {
+        assert(inside(buffer_shape(s, inp, s.math.outputs@[0].target as int), pos));
+        assert(quantity::agrees(reference, word));
+    } else if quantity::agrees(reference, word) {
+        assert(ideal_image_matches(s, inp, ctx, end, v));
+    }
+}
+
+proof fn lemma_fma_values(
+    s: &OpSpec,
+    inp: &InputState,
+    exec: &Execution,
+    arch: TargetArch,
     tight: bool,
     addend: u32,
 )
     requires
         fma_spec(s, tight),
-        fma_program(p, addend),
-        kernel_binding(s, l, inp, ctx, mem),
+        input_valid(s, inp),
         addend == 0x33800000 || addend == 0,
+        fma_rn_f32(arch, old_bits(inp, 0, seq![0int]), 0x3f800000, addend as int).allows(
+            (exec.bits)(1, seq![0int]),
+        ),
+    ensures
+        !tight ==> outputs_numeric_satisfied(s, inp, exec),
+        old_bits(inp, 0, seq![0int]) == 0x3f800000 ==> (exec.bits)(1, seq![0int]) == 0x3f800000,
+        ({
+            let t = Storage::F32;
+            let x = t.decode(old_bits(inp, 0, seq![0int]));
+            (x * t.decode(0x3f800000) + t.decode(addend as int) == x + two(-24)) == (addend
+                == 0x33800000)
+        }),
+{
+    hide(fma_spec);
+    hide(input_valid);
+    hide(old_bits);
+    hide(ScalarResult::allows);
+    hide(fma_rn_f32);
+    hide(outputs_numeric_satisfied);
+    hide(Storage::decode);
+    hide(Storage::finite);
+    hide(Storage::castable);
+    hide(eval_expr);
+    hide(two);
+    let x = old_bits(inp, 0, seq![0int]);
+    lemma_fma_reference(s, tight, inp);
+    lemma_fma_result(arch, x, addend as int);
+    if x == 0x3f800000 {
+        lemma_fma_tie(arch);
+        let y = (exec.bits)(1, seq![0int]);
+        if addend == 0 {
+            assert(fma_rn_f32(arch, 0x3f800000, 0x3f800000, 0).allows(y));
+        } else {
+            assert(fma_rn_f32(arch, 0x3f800000, 0x3f800000, 0x33800000).allows(y));
+        }
+        assert(y == 0x3f800000);
+    }
+    if !tight {
+        lemma_fma_outputs(s, inp, exec, arch, addend as int);
+    }
+}
+
+/// Compare both variants to the same formula. The physical policy alone accepts
+/// either program for every legal input at the original budget.
+proof fn lemma_fma_observation(
+    s: &OpSpec,
+    inp: &InputState,
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    init: ThreadState,
+    arch: TargetArch,
+    tight: bool,
+    addend: u32,
+)
+    requires
+        fma_spec(s, tight),
+        input_valid(s, inp),
+        ctx.params_u64.dom().contains(1),
+        addend == 0x33800000 || addend == 0,
+        ({
+            let exec = f32_observation(s, inp, lines, ctx, init, 7, Storage::F32);
+            let x = old_bits(inp, 0, seq![0int]);
+            let t = Storage::F32;
+            let v = ideal_after(lines, ctx, init, 7);
+            let end = spec_trace_state_after(lines, ctx, init, 7);
+            &&& fma_rn_f32(arch, x, 0x3f800000, addend as int).allows((exec.bits)(1, seq![0int]))
+            &&& v is Some && ideal_word(end, v->Some_0, ctx.params_u64[1] as int) == Some(
+                t.decode(x) * t.decode(0x3f800000) + t.decode(addend as int),
+            )
+        }),
     ensures
         ({
-            let lines = kernel_lines(p);
-            let init = spec_initial_state_for_program(p, mem);
-            let events = spec_collect_trace_events(lines, ctx, init, 7);
-            let end = spec_trace_state_after(lines, ctx, init, 7);
             let exec = f32_observation(s, inp, lines, ctx, init, 7, Storage::F32);
-            &&& spec_trace_events(lines, ctx, init, 7, events)
-            &&& spec_trace_outcome(lines, ctx, init, 7) == StepOutcome::Terminated(end)
-            &&& f32_accesses_allowed(s, inp, ctx, events) && f32_store_coverage(s, inp, ctx, events)
             &&& ideal_outputs_match(s, inp, lines, ctx, init, 7) == (addend == 0x33800000)
             &&& !tight ==> outputs_numeric_satisfied(s, inp, &exec)
             &&& old_bits(inp, 0, seq![0int]) == 0x3f800000 ==> (exec.bits)(1, seq![0int])
                 == 0x3f800000
         }),
 {
-    hide(spec_step);
     hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
     hide(ideal_after);
     hide(ideal_word);
+    hide(ideal_image_matches);
+    hide(f32_observation);
     hide(input_valid);
     hide(old_bits);
-    hide(buffer_shape);
-    hide(f32_observation);
     hide(fma_rn_f32);
     hide(outputs_numeric_satisfied);
     hide(Storage::decode);
-    let lines = kernel_lines(p);
-    let init = spec_initial_state_for_program(p, mem);
+    hide(two);
     let exec = f32_observation(s, inp, lines, ctx, init, 7, Storage::F32);
-    let pos = seq![0int];
-    let x = old_bits(inp, 0, pos);
-    lemma_fma_trace(s, p, l, inp, ctx, mem, tight, addend);
-    lemma_fma_shape(s, tight, inp);
-    lemma_fma_reference(s, tight, inp);
-    lemma_fma_result(l.target_arch, x, addend as int);
-    let reference = eval_expr(s, inp, pos, seq![], &s.math.outputs@[0].body);
-    assert(reference_value_defined(Storage::F32, reference));
-    assert(ctx.params_u64.dom().contains(1));
+    lemma_fma_values(s, inp, &exec, arch, tight, addend);
     let v = ideal_after(lines, ctx, init, 7)->Some_0;
     let end = spec_trace_state_after(lines, ctx, init, 7);
-    let expected = Some(value_to_number(reference).x);
-    assert((ideal_word(end, v, f32_address(ctx, 1, pos)) == expected) == (addend == 0x33800000));
-    if addend == 0x33800000 {
-        assert(ideal_outputs_match(s, inp, lines, ctx, init, 7));
-    } else if ideal_outputs_match(s, inp, lines, ctx, init, 7) {
-        assert(ideal_word(end, v, f32_address(ctx, s.math.outputs@[0].target, pos)) == expected);
-    }
-    if x == 0x3f800000 {
-        lemma_fma_tie(l.target_arch);
-    }
-    if !tight {
-        lemma_fma_outputs(s, inp, &exec, l.target_arch, addend as int);
-    }
+    lemma_fma_image(s, tight, inp, ctx, end, v);
 }
 
 proof fn lemma_fma_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
@@ -141,6 +218,7 @@ proof fn lemma_fma_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
     hide(kernel_program_valid);
     hide(input_valid);
     hide(ideal_outputs_match);
+    hide(unit_observation);
     hide(outputs_numeric_satisfied);
     hide(f32_observation);
     hide(spec_step);
@@ -148,13 +226,10 @@ proof fn lemma_fma_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
     lemma_fma_static(s, p, l, false, 0x33800000);
     assert forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
         kernel_binding(s, l, &inp, ctx, mem) implies kernel_execution(s, p, &inp, ctx, mem) by {
-        lemma_fma_observation(s, p, l, &inp, ctx, mem, false, 0x33800000);
-        let events = spec_collect_trace_events(
-            kernel_lines(p),
-            ctx,
-            spec_initial_state_for_program(p, mem),
-            7,
-        );
+        let lines = kernel_lines(p);
+        let init = spec_initial_state_for_program(p, mem);
+        lemma_fma_trace(s, p, l, &inp, ctx, mem, false, 0x33800000);
+        let events = spec_collect_trace_events(lines, ctx, init, 7);
         lemma_kernel_execution_intro(s, p, l, &inp, ctx, mem, 7, events);
     }
     lemma_singleton_kernel_intro(s, p, l);
@@ -186,6 +261,7 @@ proof fn lemma_fma_counterexample(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch,
     hide(unit_launch_valid);
     hide(kernel_program_valid);
     hide(ideal_outputs_match);
+    hide(unit_observation);
     hide(outputs_numeric_satisfied);
     hide(effects_satisfied);
     hide(spec_step);
@@ -203,9 +279,9 @@ proof fn lemma_fma_counterexample(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch,
     lemma_singleton_binding(s, l, &inp);
     let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
         kernel_binding(s, l, &inp, ctx, mem);
-    lemma_fma_observation(s, p, l, &inp, ctx, mem, tight, addend);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
+    lemma_fma_trace(s, p, l, &inp, ctx, mem, tight, addend);
     let exec = f32_observation(s, &inp, lines, ctx, init, 7, Storage::F32);
     let events = spec_collect_trace_events(lines, ctx, init, 7);
     lemma_initial_state_well_formed(p, mem);

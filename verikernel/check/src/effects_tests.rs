@@ -4,11 +4,14 @@ mod copy;
 mod fma;
 mod shared;
 
+use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
+use verikernel_model::global_effects::{isolated_traces, lemma_singleton_completion};
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreParamDecl, CoreParamKind};
 use verikernel_model::operational::*;
-use verimath_model::opspec::expr::{access_at, expr_sort, graph_ordered};
+use verikernel_model::satisfaction::unit_observation;
+use verimath_model::opspec::expr::{access_at, buffer_dtype_at, expr_sort, graph_ordered};
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::*;
@@ -21,6 +24,65 @@ verus! {
 const READ_INDEX: ValueId = ValueId { node: 0, output: 0 };
 
 const INPUT_VALUE: ValueId = ValueId { node: 1, output: 0 };
+
+proof fn lemma_f32_pair(s: &OpSpec)
+    requires
+        s.domain.buffers@.len() == 2,
+        s.domain.buffers@[0].dtype == Storage::F32,
+        s.domain.buffers@[1].dtype == Storage::F32,
+    ensures
+        cells::words::all(s),
+{
+    assert forall|i: int| 0 <= i < s.domain.buffers@.len() implies #[trigger] buffer_dtype_at(s, i)
+        == Storage::F32 by {
+        assert(i == 0 || i == 1);
+    }
+}
+
+/// The unit judgment must use the same returning trace as the word-level controls.
+proof fn lemma_unit_words(
+    s: &OpSpec,
+    inp: &InputState,
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    init: ThreadState,
+    n: nat,
+)
+    requires
+        cells::words::all(s),
+        spec_trace_ends(
+            lines,
+            ctx,
+            init,
+            n,
+            StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n)),
+        ),
+    ensures
+        unit_observation(s, inp, lines, ctx, init, n) == f32_observation(
+            s,
+            inp,
+            lines,
+            ctx,
+            init,
+            n,
+            Storage::F32,
+        ),
+        ({
+            let events = spec_collect_trace_events(lines, ctx, init, n);
+            f32_accesses_allowed(s, inp, ctx, events) && f32_store_coverage(s, inp, ctx, events)
+                ==> cells::accesses_allowed(s, inp, ctx, events) && cells::store_coverage(
+                s,
+                inp,
+                ctx,
+                events,
+            )
+        }),
+{
+    lemma_singleton_completion(s, inp, lines, ctx, init, n, Storage::F32);
+    let traces = isolated_traces(lines, seq![ctx], init, seq![n]);
+    let after = spec_trace_state_after(lines, ctx, init, n).mem;
+    cells::words::lemma_observation(s, inp, ctx, after, traces, Storage::F32);
+}
 
 proof fn lemma_singleton_accesses(
     s: &OpSpec,
@@ -325,6 +387,21 @@ proof fn lemma_load_prefix(low: u8, stores: nat, extra: u64)
     lemma_offset(lines, ctx, v, 2, extra);
 }
 
+// Replacing a word with its existing bytes leaves even the map domain unchanged.
+proof fn lemma_same_store(mem: Map<int, int>, addr: int, word: int)
+    requires
+        spec_bytes_initialized(mem, addr, 4),
+        mem[addr] == word % 256,
+        mem[addr + 1] == (word / 256) % 256,
+        mem[addr + 2] == (word / 65536) % 256,
+        mem[addr + 3] == (word / 16777216) % 256,
+    ensures
+        spec_store_u32_le(mem, addr, word) == mem,
+{
+    reveal_with_fuel(spec_bytes_initialized, 5);
+    assert(spec_store_u32_le(mem, addr, word) =~= mem);
+}
+
 proof fn lemma_copy_bytes(low: u8, extra: u64)
     requires
         extra == 0 || extra == 4 || extra == 8,
@@ -344,15 +421,24 @@ proof fn lemma_copy_bytes(low: u8, extra: u64)
     let word = 0x3f800000 + low as int;
     let mem = initial(low).mem;
     let first = spec_store_u32_le(mem, 20, word);
-    assert(spec_u32_le_bytes(word) =~= spec_mem_bytes_le(mem, 16));
     assert(word % 256 == low as int);
     assert((word / 256) % 256 == 0);
     assert((word / 65536) % 256 == 128);
     assert((word / 16777216) % 256 == 63);
+    assert(spec_u32_le_bytes(word) =~= spec_mem_bytes_le(mem, 16));
+    reveal_with_fuel(spec_bytes_initialized, 5);
+    lemma_initial(low);
+    assert(spec_load_u32_le(first, 16) == word);
+    assert(spec_load_u32_le(first, 20) == word);
     if extra == 0 {
-        assert(spec_store_u32_le(first, 16, word) =~= first);
+        lemma_same_store(first, 16, word);
     } else if extra == 4 {
-        assert(spec_store_u32_le(first, 20, word) =~= first);
+        lemma_same_store(first, 20, word);
+    } else {
+        assert(extra == 8);
+        let second = spec_store_u32_le(first, 24, word);
+        assert(spec_load_u32_le(second, 16) == spec_load_u32_le(first, 16));
+        assert(spec_load_u32_le(second, 20) == spec_load_u32_le(first, 20));
     }
 }
 

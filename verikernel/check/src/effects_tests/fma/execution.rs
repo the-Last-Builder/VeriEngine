@@ -399,16 +399,17 @@ pub(super) proof fn lemma_fma_trace(
             let exec = f32_observation(s, inp, lines, ctx, init, 7, Storage::F32);
             let x = old_bits(inp, 0, seq![0int]);
             let y = (exec.bits)(1, seq![0int]);
-            let t = Storage::F32;
-            let v = ideal_after(lines, ctx, init, 7);
             &&& spec_trace_events(lines, ctx, init, 7, events)
             &&& spec_trace_outcome(lines, ctx, init, 7) == StepOutcome::Terminated(end)
             &&& end.scalar_ordinal == 1 && events.len() == 2
+            &&& ideal_outputs_match(s, inp, lines, ctx, init, 7) == (addend == 0x33800000)
+            &&& !tight ==> outputs_numeric_satisfied(s, inp, &exec)
+            &&& x == 0x3f800000 ==> y == 0x3f800000
+            &&& f32_binding(s, inp, l.params@, ctx, mem)
+            &&& exec == unit_observation(s, inp, lines, ctx, init, 7)
+            &&& super::cells::accesses_allowed(s, inp, ctx, events)
+            &&& super::cells::store_coverage(s, inp, ctx, events)
             &&& f32_accesses_allowed(s, inp, ctx, events) && f32_store_coverage(s, inp, ctx, events)
-            &&& fma_rn_f32(l.target_arch, x, 0x3f800000, addend as int).allows(y)
-            &&& v is Some && ideal_word(end, v->Some_0, ctx.params_u64[1] as int) == Some(
-                t.decode(x) * t.decode(0x3f800000) + t.decode(addend as int),
-            )
         }),
 {
     hide(spec_step);
@@ -416,6 +417,11 @@ pub(super) proof fn lemma_fma_trace(
     hide(spec_collect_trace_events);
     hide(f32_accesses_allowed);
     hide(f32_store_coverage);
+    hide(ideal_outputs_match);
+    hide(outputs_numeric_satisfied);
+    hide(super::cells::accesses_allowed);
+    hide(super::cells::store_coverage);
+    hide(unit_observation);
     hide(ideal_after);
     hide(spec_store_u32_le);
     hide(spec_load_u32_le);
@@ -428,6 +434,8 @@ pub(super) proof fn lemma_fma_trace(
     let src = ctx.params_u64[0] as int;
     let dst = ctx.params_u64[1] as int;
     let x = spec_load_u32_le(mem, src);
+    super::lemma_f32_pair(s);
+    super::cells::lemma_f32_binding(s, inp, l.params@, ctx, mem);
     lemma_fma_shape(s, tight, inp);
     assert(f32_cell(s, inp, 0, pos) && readable_buffer(s, 0));
     assert(f32_cell(s, inp, 1, pos));
@@ -443,6 +451,7 @@ pub(super) proof fn lemma_fma_trace(
     let end = spec_trace_state_after(lines, ctx, init, 7);
     let events = spec_collect_trace_events(lines, ctx, init, 7);
     super::super::lemma_singleton_accesses(s, inp, ctx, events);
+    super::lemma_unit_words(s, inp, lines, ctx, init, 7);
     assert(0 <= y < 4294967296) by {
         reveal(vstd::arithmetic::power::pow);
         assert(vstd::arithmetic::power2::pow2(32) == 4294967296) by (compute);
@@ -454,6 +463,9 @@ pub(super) proof fn lemma_fma_trace(
     let t = Storage::F32;
     let fused = t.decode(x) * t.decode(0x3f800000) + t.decode(addend as int);
     assert(ideal_word(end, stored, dst) == Some(fused));
+    // Discharge the raw scalar outcome and ideal word premises here; callers
+    // need only their comparison with the independently specified formula.
+    super::lemma_fma_observation(s, inp, lines, ctx, init, l.target_arch, tight, addend);
 }
 
 } // verus!

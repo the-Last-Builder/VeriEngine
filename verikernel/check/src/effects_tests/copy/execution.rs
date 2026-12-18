@@ -565,7 +565,7 @@ pub(super) proof fn lemma_copy_trace(
     requires
         copy_program(p) || indexed_copy_program(p, 0),
         unit_launch_valid(s, l),
-        kernel_binding(s, l, inp, ctx, mem),
+        f32_binding(s, inp, l.params@, ctx, mem),
         s.domain.buffers@.len() == 2,
         access_at(s, 0) == Some(Access::In),
         access_at(s, 1) == Some(Access::Out),
