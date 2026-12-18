@@ -15,7 +15,7 @@ invalid:
   - '#[cfg(verus_only)] pub mod effects;'
   - '#[cfg(verus_only)] pub mod satisfaction;'
   - '#[cfg(verus_only)] use crate::lifting::{eval_linear_expr, eval_linear_terms};'
-  - '#[cfg(verus_only)] pub use verikernel_spec_model::number::rat_div;'
+  - '#[cfg(verus_only)] pub use verimath_model::number::rat_div;'
   - '#[cfg(verus_only)] use vstd::arithmetic::power2::pow2;'
   - '#[cfg(verus_only)] pub use crate::ir_aux::LoopKind;'
   - '#[cfg(verus_only)] use crate::ir_aux::LoopKind;'

@@ -28,6 +28,7 @@ RUN chmod +x /opt/veriengine/image/install-dev-toolchains.sh \
 COPY Cargo.toml Cargo.lock /opt/veriengine/prefetch-workspace/
 COPY vericache /opt/veriengine/prefetch-workspace/vericache
 COPY veriengine /opt/veriengine/prefetch-workspace/veriengine
+COPY verimath /opt/veriengine/prefetch-workspace/verimath
 COPY verikernel /opt/veriengine/prefetch-workspace/verikernel
 COPY tools /opt/veriengine/prefetch-workspace/tools
 COPY templates /opt/veriengine/prefetch-workspace/templates

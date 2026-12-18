@@ -149,18 +149,21 @@ mv "$tmp/original" ../verimath/model/Cargo.toml
 
 # Check the direction at each boundary before a changed lock can mask the reason.
 reject_edge() {
-  local manifest=$1/Cargo.toml dep=$2
+  local manifest=$1/Cargo.toml dep=$2 kind=${3:-dependencies}
   cp "$manifest" "$tmp/original"
-  printf '\n[dev-dependencies.%s]\nworkspace = true\n' "$dep" >>"$manifest"
+  printf '\n[%s.%s]\nworkspace = true\n' "$kind" "$dep" >>"$manifest"
   reject "forbidden local edge to $dep"
   mv "$tmp/original" "$manifest"
 }
-reject_edge ../verimath/model verikernel-model
+reject_edge ../verimath/model verikernel-dsl
 reject_edge ../verimath/check verikernel-model
 reject_edge model verimath-check
 reject_edge format verimath-check
 reject_edge check verikernel-dsl
 reject_edge ../tools/ptx-dsl verikernel-check
+reject_edge ../verimath/model verikernel-model dev-dependencies
+reject_edge format verimath-check dev-dependencies
+reject_edge check verikernel-dsl dev-dependencies
 
 cp check/Cargo.toml "$tmp/original"
 sed -i 's/verify = true/verify = false/' check/Cargo.toml

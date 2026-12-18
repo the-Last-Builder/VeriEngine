@@ -146,7 +146,7 @@ proof fn blocked_steps(ctx: ThreadContext) {
     let f = f_bank(nan);
     assert(mma_operands(inst, r, f));
     reveal(vstd::arithmetic::power::pow);
-    assert(!opspec::Storage::F32.finite(0x7fc00000)) by (compute_only);
+    assert(!verimath_model::opspec::Storage::F32.finite(0x7fc00000)) by (compute_only);
     assert forall|w| !mma_writes(ctx.target_arch, inst, r, f, w) by {
         if mma_writes(ctx.target_arch, inst, r, f, w) {
             lemma_mma_output(ctx.target_arch, inst, r, f, w, 0, 0);
