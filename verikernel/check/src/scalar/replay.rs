@@ -27,6 +27,7 @@ pub(super) mod service;
  pub(super) mod issued;
 pub(super) mod matrix;
 pub(super) mod issue_memory;
+pub(super) mod arrival;
 mod shuffle;
 pub(super) mod numerical;
 
