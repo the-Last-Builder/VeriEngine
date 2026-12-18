@@ -13,6 +13,7 @@ use verimath_model::opspec::{Extent, OpSpec, Storage};
 use vstd::prelude::*;
 
 mod bits;
+pub mod descriptor;
 pub mod shared;
 
 verus! {

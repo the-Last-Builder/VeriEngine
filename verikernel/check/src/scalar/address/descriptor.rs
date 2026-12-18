@@ -1,0 +1,186 @@
+//! Resolve one 16-byte K-major BF16 row. The result is an absolute shared byte
+//! address, not a region-relative offset. Supply the actual placement binding's
+//! base and byte count. A successful lookup does not establish initialization,
+//! visibility, or that a different placement would give the same result.
+use super::*;
+use verikernel_model::warp::descriptor::{self as model, Descriptor};
+use verikernel_model::warp::matrix::SharedRange;
+
+verus! {
+
+/// Extract three 14-bit counts of 16 bytes. Exact reconstruction rules out
+/// reserved bits, nonzero base offsets, and all swizzled encodings.
+pub fn decode(word: u64) -> (out: Option<Descriptor>)
+    ensures
+        out == model::decode(word as int),
+{
+    let start = word % 16384;
+    let leading = (word / 65536) % 16384;
+    let stride = (word / 4294967296) % 16384;
+    if leading == 0 || stride == 0 || word != start + 65536 * leading + 4294967296 * stride {
+        return None;
+    }
+    Some(
+        Descriptor {
+            start: (16 * start) as u32,
+            leading: (16 * leading) as u32,
+            stride: (16 * stride) as u32,
+        },
+    )
+}
+
+/// Use `rows = 64` for A or the instruction's N for B. Select the 16-byte
+/// row containing K index `k`, not the address of a single BF16 element.
+pub fn row(word: u64, base: u32, bytes: u32, rows: u32, line: u32, k: u32) -> (out: Option<u32>)
+    ensures
+        ({
+            let range = SharedRange { base, bytes: bytes as nat };
+            model::row(word as int, range, rows as int, line as int, k as int) == match out {
+                Some(a) => Some(a as int),
+                None => None,
+            }
+        }),
+        out is Some ==> base <= out->Some_0 && out->Some_0 % 16 == 0 && out->Some_0 + 16 <= base
+            + bytes <= 262144,
+{
+    let d = decode(word)?;
+    let end = base as u64 + bytes as u64;
+    if end > 262144 || base % 16 != 0 || base > d.start || rows > 256 || rows % 8 != 0 || line
+        >= rows || k >= 16 {
+        return None;
+    }
+    let group = line / 8;
+    let column = k / 8;
+    assert(group * d.stride <= 31 * 262143 && column * d.leading <= 262143) by (nonlinear_arith)
+        requires
+            group <= 31,
+            column <= 1,
+            d.stride < 262144,
+            d.leading < 262144,
+    ;
+    let a = d.start + 16 * (line % 8) + group * d.stride + column * d.leading;
+    if a as u64 + 16 > end {
+        return None;
+    }
+    proof {
+        let range = SharedRange { base, bytes: bytes as nat };
+        model::lemma_row(word as int, range, rows as int, line as int, k as int, a as int);
+    }
+    Some(a)
+}
+
+/// A symbolic global pointer cannot supply descriptor bits. For every state
+/// represented by this bank, a successful result uses the current R64 value.
+pub fn register_row(
+    bank: &AddrBank,
+    reg: Reg64,
+    base: u32,
+    bytes: u32,
+    rows: u32,
+    line: u32,
+    k: u32,
+) -> (out: Option<u32>)
+    ensures
+        out is Some ==> forall|s: &OpSpec, ctx: ThreadContext, pre: ThreadState| #[trigger]
+            represented(s, bank, ctx, pre) ==> {
+                let word = spec_current_rd(pre, reg);
+                let range = SharedRange { base, bytes: bytes as nat };
+                &&& word is Ok
+                &&& model::row(word->Ok_0, range, rows as int, line as int, k as int) == Some(
+                    out->Some_0 as int,
+                )
+            },
+{
+    let Word::Integer(word) = read_rd(bank, reg)? else { return None };
+    row(word, base, bytes, rows, line, k)
+}
+
+} // verus!
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cores_from_the_current_register() {
+        // Window [512, 2624), matrix [576, 2624). Two columns per core.
+        let mut bank = empty(0, 2, 0);
+        let reg = Reg64 { id: 1 };
+        let lookup = |b: &AddrBank, i, k| register_row(b, reg, 512, 2112, 64, i, k);
+        assert_eq!(lookup(&bank, 0, 0), None);
+        bank.rd[1] = Some(Word::Integer(0x0010_0008_0024));
+        assert_eq!(lookup(&bank, 0, 0), Some(576));
+        assert_eq!(lookup(&bank, 0, 7), Some(576));
+        assert_eq!(lookup(&bank, 0, 8), Some(704));
+        assert_eq!(lookup(&bank, 7, 15), Some(816));
+        assert_eq!(lookup(&bank, 8, 0), Some(832));
+        assert_eq!(lookup(&bank, 63, 15), Some(2608));
+        assert_eq!(lookup(&bank, 64, 0), None);
+        bank.rd[1] = Some(Word::Pointer {
+            buffer: 0,
+            offset: 0,
+        });
+        assert_eq!(lookup(&bank, 0, 0), None);
+    }
+
+    #[test]
+    fn b_planes_and_padded_offsets() {
+        // N=24, window [4096, 4928), two consecutive 384-byte K planes.
+        let word = 0x0008_0018_0104;
+        assert_eq!(
+            decode(word),
+            Some(Descriptor {
+                start: 4160,
+                leading: 384,
+                stride: 128
+            })
+        );
+        assert_eq!(row(word, 4096, 832, 24, 8, 0), Some(4288));
+        assert_eq!(row(word, 4096, 832, 24, 8, 8), Some(4672));
+        assert_eq!(row(word, 4096, 832, 24, 23, 15), Some(4912));
+        assert_eq!(row(word, 4096, 831, 24, 23, 15), None);
+        // Neither a later row inside an adjacent window nor a row that
+        // crosses into it can justify changing the descriptor's region.
+        assert_eq!(row(word, 4544, 384, 24, 0, 8), None);
+        assert_eq!(row(word, 4096, 456, 24, 0, 8), None);
+        assert_eq!(row(0x0016_000c_0104, 4096, 2048, 24, 17, 9), Some(5072));
+    }
+
+    #[test]
+    fn window_and_rows_never_wrap() {
+        let last = 0x0010_0008_3fff;
+        assert_eq!(row(last, 262128, 16, 8, 0, 0), Some(262128));
+        assert_eq!(row(last, 262128, 17, 8, 0, 0), None);
+        assert_eq!(row(last, 262128, 16, 8, 1, 0), None);
+        assert_eq!(row(last, 262127, 17, 8, 0, 0), None);
+        let zero = 0x0010_0008_0000;
+        assert_eq!(row(zero, 0, 8192, 256, 255, 15), Some(8176));
+        assert_eq!(row(zero, 262144, 8192, 256, 255, 15), None);
+        assert_eq!(row(zero, 0, u32::MAX, 8, 0, 0), None);
+        assert_eq!(row(last, u32::MAX - 15, 32, 8, 0, 0), None);
+        assert_eq!(
+            decode(0x3fff_3fff_3fff),
+            Some(Descriptor {
+                start: 262128,
+                leading: 262128,
+                stride: 262128
+            })
+        );
+        assert_eq!(row(0x3fff_3fff_3fff, 0, 262144, 256, 255, 15), None);
+    }
+
+    #[test]
+    fn unsupported_fields_and_dimensions() {
+        let word = 0x0010_0008_0000;
+        for bit in (14..16).chain(30..32).chain(46..64) {
+            assert_eq!(decode(word | (1 << bit)), None);
+        }
+        assert_eq!(decode(0x0010_0000_0000), None);
+        assert_eq!(decode(0x0000_0008_0000), None);
+        for n in [0, 1, 7, 9, 255, 264, u32::MAX] {
+            assert_eq!(row(word, 0, 8192, n, 0, 0), None);
+        }
+        assert_eq!(row(word, 0, 0, 8, 0, 0), None);
+        assert_eq!(row(word, 0, 8192, 8, 0, 16), None);
+        assert_eq!(row(word, 0, 8192, 8, u32::MAX, u32::MAX), None);
+    }
+}
