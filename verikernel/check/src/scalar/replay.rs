@@ -17,6 +17,7 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
+pub mod fragments;
 pub mod group;
 mod shuffle;
 
