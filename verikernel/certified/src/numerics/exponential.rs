@@ -2,8 +2,9 @@
 use super::dyadic::*;
 use super::rat::*;
 use verikernel_hardware_numerics::scalar::rounding::*;
+use verikernel_spec_model::analysis::exponential::*;
 use verikernel_spec_model::analysis::series::*;
-use verikernel_spec_model::analysis::Cut;
+use verikernel_spec_model::analysis::*;
 use verikernel_spec_model::opspec::semantics::*;
 use verikernel_spec_model::opspec::value::exponential::*;
 use verikernel_spec_model::opspec::value::*;
@@ -212,6 +213,104 @@ fn endpoint(x: CoreDy, degree: u32, up: bool) -> (res: Option<CoreDy>)
     add(sum, twice, true)
 }
 
+fn tail_supported(x: CoreDy, degree: u32) -> (ok: bool)
+    ensures
+        ok == (2real * real_dy(x) <= (degree + 2) as real),
+{
+    let limit = CoreDy { m: degree as i128 + 2, e: -1 };
+    proof {
+        lemma_dy_to_rat_wf(x);
+        lemma_dy_to_rat_def(limit);
+        lemma2_to64();
+        lemma_rat_compare(dy_to_rat(x), dy_to_rat(limit));
+        assert(real_dy(limit) == (degree + 2) as real / 2real);
+    }
+    dy_le(x, limit)
+}
+
+// For inverse comparisons a single side of exp(1/d) suffices. Rounding
+// the argument in that same direction is sound by monotonicity.
+pub(super) fn exp_reciprocal_bound(d: CoreDy, degree: u32, up: bool) -> (res: Option<CoreDy>)
+    ensures
+        match res {
+            Some(r) => {
+                let y = Cut::point(1real / real_dy(d)).exp();
+                &&& real_dy(d) > 0real
+                &&& y.wf()
+                &&& if up {
+                    !y.above(real_dy(r))
+                } else {
+                    !y.below(real_dy(r))
+                }
+            },
+            None => true,
+        },
+{
+    let one = core_dy_one();
+    let quotient = if up {
+        dy_div_up(one, d)
+    } else {
+        dy_div_down(one, d)
+    };
+    let t = match quotient {
+        Some(t) => t,
+        None => return None,
+    };
+    if up && !tail_supported(t, degree) {
+        return None;
+    }
+    let ghost a = real_dy(d);
+    let ghost q = real_dy(t);
+    proof {
+        lemma_dy_nonneg_iff(t);
+        lemma_dy_nonneg_iff(d);
+        lemma_integer(rat_zero());
+        lemma_integer(rat_one());
+        lemma_rat_compare(rat_zero(), dy_to_rat(d));
+        lemma_rat_compare(rat_zero(), dy_to_rat(t));
+        lemma_rat_mul(dy_to_rat(t), dy_to_rat(d));
+        let scaled = rat_mul(dy_to_rat(t), dy_to_rat(d));
+        if up {
+            lemma_rat_compare(rat_one(), scaled);
+            assert(1real / a <= q) by (nonlinear_arith)
+                requires
+                    a > 0real,
+                    1real <= q * a,
+            ;
+        } else {
+            lemma_rat_compare(scaled, rat_one());
+            assert(q <= 1real / a) by (nonlinear_arith)
+                requires
+                    a > 0real,
+                    q * a <= 1real,
+            ;
+        }
+    }
+    let res = endpoint(t, degree, up);
+    proof {
+        if let Some(r) = res {
+            let x = Cut::point(1real / a);
+            lemma_point(1real / a);
+            assert(1real / a > 0real) by (nonlinear_arith)
+                requires
+                    a > 0real,
+            ;
+            lemma_exp(x);
+            if up {
+                lemma_series_upper(x, q, degree as nat);
+                assert(!Cut::point(upper(q, degree as nat)).above(real_dy(r)));
+            } else {
+                lemma_series_lower(x, q, degree as nat);
+                if x.exp().below(real_dy(r)) {
+                    let p = choose|p: real| p < real_dy(r) && !x.exp().above(p);
+                    assert(Cut::point(poly(q, degree as nat)).above(p));
+                }
+            }
+        }
+    }
+    res
+}
+
 proof fn lemma_enclose(x: Cut, a: real, b: real, n: nat, lo: real, hi: real)
     requires
         x.wf(),
@@ -261,8 +360,7 @@ pub fn exp_bounds(input: CoreValueRange, degree: u32) -> (res: Option<CoreValueR
             None => true,
         },
 {
-    let limit = CoreDy { m: degree as i128 + 2, e: -1 };
-    if input.lo.m < 0 || !dy_le(input.lo, input.hi) || !dy_le(input.hi, limit) {
+    if input.lo.m < 0 || !dy_le(input.lo, input.hi) || !tail_supported(input.hi, degree) {
         return None;
     }
     let ghost a = real_dy(input.lo);
@@ -271,15 +369,10 @@ pub fn exp_bounds(input: CoreValueRange, degree: u32) -> (res: Option<CoreValueR
     proof {
         lemma_dy_nonneg_iff(input.lo);
         lemma_dy_to_rat_wf(input.hi);
-        lemma_dy_to_rat_def(limit);
-        lemma2_to64();
         lemma_integer(rat_zero());
         lemma_rat_compare(rat_zero(), dy_to_rat(input.lo));
         lemma_rat_compare(dy_to_rat(input.lo), dy_to_rat(input.hi));
-        lemma_rat_compare(dy_to_rat(input.hi), dy_to_rat(limit));
         assert(0real <= a <= b);
-        assert(real_dy(limit) == (n + 2) as real / 2real);
-        assert(2real * b <= (n + 2) as real);
     }
     let lower = match endpoint(input.lo, degree, false) {
         Some(l) => l,

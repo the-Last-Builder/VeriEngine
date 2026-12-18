@@ -1,8 +1,9 @@
 //! Exact positive F32 midpoint cells and sufficient tests for rounding a whole interval.
 use super::dyadic::*;
+use super::exponential::exp_reciprocal_bound;
 use verikernel_hardware_numerics::scalar::rounding::interval::*;
 use verikernel_hardware_numerics::scalar::rounding::*;
-use verikernel_spec_model::analysis::{multiplication, positive, root, Cut};
+use verikernel_spec_model::analysis::{logarithm, multiplication, positive, root, Cut};
 use verikernel_spec_model::number::*;
 use verikernel_spec_model::opspec::semantics::*;
 use verikernel_spec_model::opspec::value::*;
@@ -346,6 +347,90 @@ pub fn inverse_sqrt_rounds_to(input: CoreValueRange, word: u32) -> (ok: bool)
     true
 }
 
+/// Certify the same positive F32 word for 1/ln(x) on the whole input.
+/// The degree is the caller's finite work choice. False is inconclusive.
+pub fn inverse_log_rounds_to(input: CoreValueRange, word: u32, degree: u32) -> (ok: bool)
+    ensures
+        ok ==> range_well_formed(input) && 1real < real_dy(input.lo),
+        ok ==> forall|x: Cut|
+            x.wf() && !x.below(real_dy(input.lo)) && !#[trigger] x.above(real_dy(input.hi)) ==> {
+                let y = x.log().reciprocal();
+                &&& x.above(1real)
+                &&& x.log().wf()
+                &&& x.log().above(0real)
+                &&& y.wf()
+                &&& y.above(0real)
+                &&& completed::nearest_defined(y)
+                &&& completed::castable(y)
+                &&& completed::nearest(y) == word as int
+            },
+{
+    let one = core_dy_one();
+    if !dy_lt(one, input.lo) || !dy_le(input.lo, input.hi) {
+        return false;
+    }
+    let cell = match f32_cell(word) {
+        Some(c) => c,
+        None => return false,
+    };
+    // exp(1/b) < lo <= x <= hi < exp(1/a) puts 1/ln(x) strictly inside
+    // (a,b). Evaluate only the two sides facing the input interval.
+    let left = match exp_reciprocal_bound(cell.hi, degree, true) {
+        Some(y) => y,
+        None => return false,
+    };
+    if !dy_lt(left, input.lo) {
+        return false;
+    }
+    let right = match exp_reciprocal_bound(cell.lo, degree, false) {
+        Some(y) => y,
+        None => return false,
+    };
+    if !dy_lt(input.hi, right) {
+        return false;
+    }
+    proof {
+        lemma_dy_to_rat_wf(input.lo);
+        lemma_dy_to_rat_wf(input.hi);
+        lemma_dy_to_rat_wf(left);
+        lemma_dy_to_rat_wf(right);
+        lemma_rat_compare(dy_to_rat(one), dy_to_rat(input.lo));
+        lemma_rat_compare(dy_to_rat(input.lo), dy_to_rat(input.hi));
+        lemma_rat_compare(dy_to_rat(left), dy_to_rat(input.lo));
+        lemma_rat_compare(dy_to_rat(input.hi), dy_to_rat(right));
+        let lo = real_dy(input.lo);
+        let hi = real_dy(input.hi);
+        let a = real_dy(cell.lo);
+        let b = real_dy(cell.hi);
+        assert(1real / a > 0real && 1real / (1real / a) == a) by (nonlinear_arith)
+            requires
+                a > 0real,
+        ;
+        assert(1real / b > 0real && 1real / (1real / b) == b) by (nonlinear_arith)
+            requires
+                b > 0real,
+        ;
+        assert(1real / 1real == 1real) by (nonlinear_arith);
+        assert(Cut::point(1real / a).exp().above(hi));
+        assert forall|x: Cut| x.wf() && !x.below(lo) && !#[trigger] x.above(hi) implies {
+            let y = x.log().reciprocal();
+            &&& x.above(1real)
+            &&& x.log().wf()
+            &&& x.log().above(0real)
+            &&& y.wf()
+            &&& y.above(0real)
+            &&& completed::nearest_defined(y)
+            &&& completed::castable(y)
+            &&& completed::nearest(y) == word as int
+        } by {
+            assert(x.above(real_dy(left)));
+            logarithm::lemma_inverse_log_order(x, 1real / b, 1real / a);
+            completed::lemma_completed_cell(word as int, a, b, x.log().reciprocal());
+        }
+    }
+    true
+}
+
 } // verus!
 #[cfg(test)]
 mod tests {
@@ -395,6 +480,30 @@ mod tests {
         ] {
             assert_eq!(f32_cell(code), None);
             assert!(!inverse_sqrt_rounds_to(point(dy(1, 0)), code));
+        }
+    }
+
+    #[test]
+    fn inverse_log_uses_the_requested_precision_and_the_whole_interval() {
+        let x = point(dy(2, 0));
+        let word = 0x3fb8aa3b;
+        assert!(inverse_log_rounds_to(x, word, 9));
+        assert!(!inverse_log_rounds_to(x, word - 1, 9));
+        assert!(!inverse_log_rounds_to(x, word + 1, 9));
+        assert!(!inverse_log_rounds_to(x, word, 3));
+        assert!(inverse_log_rounds_to(point(dy(4, 0)), 0x3f38aa3b, 14));
+        let around = |r: i128| CoreValueRange {
+            lo: dy((2 << 30) - r, -30),
+            hi: dy((2 << 30) + r, -30),
+        };
+        assert!(inverse_log_rounds_to(around(1), word, 9));
+        assert!(!inverse_log_rounds_to(around(256), word, 9));
+        assert!(!inverse_log_rounds_to(around(-1), word, 9));
+        for m in [-1, 0, 1] {
+            assert!(!inverse_log_rounds_to(point(dy(m, 0)), word, 9));
+        }
+        for code in [0, 1, 0x80000000, 0x7f800000] {
+            assert!(!inverse_log_rounds_to(x, code, 9));
         }
     }
 
