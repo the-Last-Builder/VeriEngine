@@ -5,24 +5,6 @@ use verikernel_model::satisfaction::grouped::barrier::warpgroup;
 
 verus! {
 
-/// Some means a packet; the bit distinguishes joint issue from a local proxy fence.
-pub(in crate::scalar) fn classify(inst: &KernelInst) -> (out: Option<bool>)
-    ensures
-        out is Some <==> warpgroup::collective(*inst) || *inst is FenceProxyAsyncSharedCta,
-        out == Some(true) <==> warpgroup::collective(*inst),
-        out == Some(false) <==> *inst is FenceProxyAsyncSharedCta,
-{
-    match inst {
-        KernelInst::FenceProxyAsyncSharedCta => Some(false),
-        KernelInst::WgmmaFence
-        | KernelInst::WgmmaCommitGroup
-        | KernelInst::WgmmaWaitGroup { .. }
-        | KernelInst::WgmmaMmaAsyncSsBf16 { .. }
-        | KernelInst::WgmmaMmaAsyncRsBf16 { .. } => Some(true),
-        _ => None,
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Pick {
     pub active: usize,
@@ -31,7 +13,12 @@ pub(super) struct Pick {
 }
 
 impl Pick {
-    pub(super) open spec fn valid(&self, m: &VerifiedPtxModule, ws: &[Warp], front: usize) -> bool {
+    pub(super) open spec fn valid(
+        &self,
+        m: &VerifiedPtxModule,
+        ws: Seq<Warp>,
+        front: usize,
+    ) -> bool {
         let g = self.active as int;
         let pc = ws[g].pc;
         let line = m.lines@[pc as int];
@@ -64,7 +51,7 @@ fn window(m: &VerifiedPtxModule, ws: &[Warp], front: usize, remaining: &mut usiz
     requires
         front < ws.len(),
     ensures
-        out is Ok ==> out->Ok_0.valid(m, ws, front),
+        out is Ok ==> out->Ok_0.valid(m, ws@, front),
         out is Ok ==> *final(remaining) + 32 * out->Ok_0.width == *old(remaining),
         out is Err ==> front <= out->Err_0.0 < ws.len() && *final(remaining) == *old(remaining),
 {
@@ -77,7 +64,7 @@ fn window(m: &VerifiedPtxModule, ws: &[Warp], front: usize, remaining: &mut usiz
         return Err((front, Stop::MissingReturn));
     }
     let kind = match &m.lines[pc] {
-        FlatPtxLine::Inst { inst } => classify(inst),
+        FlatPtxLine::Inst { inst } => control::classify(inst),
         _ => None,
     };
     if !matches!(kind, Some(true)) {
@@ -108,7 +95,7 @@ fn window(m: &VerifiedPtxModule, ws: &[Warp], front: usize, remaining: &mut usiz
                 FlatPtxLine::Ret | FlatPtxLine::Inst { inst: KernelInst::BarSync } => {
                     return Err((active, Stop::Control { pc: next }));
                 },
-                FlatPtxLine::Inst { inst } => match classify(inst) {
+                FlatPtxLine::Inst { inst } => match control::classify(inst) {
                     Some(true) => return Err((active, Stop::Control { pc: next })),
                     Some(false) => true,
                     None => false,
@@ -132,7 +119,7 @@ pub(super) fn select(k: &Prepared, ws: &[Warp], front: usize, remaining: &mut us
     requires
         front < ws.len(),
     ensures
-        out is Ok ==> out->Ok_0.valid(&k.module, ws, front),
+        out is Ok ==> out->Ok_0.valid(&k.module, ws@, front),
         out is Ok ==> *final(remaining) + 32 * out->Ok_0.width == *old(remaining),
         out is Err ==> front <= out->Err_0.0 < ws.len() && *final(remaining) == *old(remaining),
 {

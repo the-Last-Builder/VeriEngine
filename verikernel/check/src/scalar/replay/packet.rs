@@ -123,7 +123,7 @@ fn step(
         | (TargetArch::Sm120a, TargetArch::Sm120a) => {},
         _ => return Err(Stop::Unsupported { pc }),
     }
-    let Some(joint) = picks::classify(inst) else {
+    let Some(joint) = control::classify(inst) else {
         return Err(Stop::Unsupported { pc });
     };
     if joint && !target_supports_wgmma(l.target_arch) {
