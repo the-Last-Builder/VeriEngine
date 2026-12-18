@@ -5,6 +5,7 @@ use crate::analysis::{self, root};
 use weighted::*;
 
 mod controls;
+pub mod indexed;
 
 verus! {
 
