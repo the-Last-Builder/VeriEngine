@@ -1,16 +1,23 @@
-//! Static, independently sized F32 vectors. Support concerns only declarations;
-//! effects, output definitions and numerical policies are checked separately.
+//! Static, independently sized F32 vectors. Old-value ranges require readable
+//! access; other effects, output definitions and policies are checked separately.
+use crate::numerics::*;
+use verimath_model::number::*;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
+use verimath_model::opspec::value::*;
 use verimath_model::opspec::*;
+use verimath_model::rounding::*;
 use vstd::prelude::*;
 
 verus! {
 
 pub open spec fn static_f32_buffer(b: &BufferDecl) -> bool {
     &&& b.dtype == Storage::F32
-    &&& b.value_range is None
+    &&& match b.value_range {
+        Some(r) => real_dy(r.lo) <= 0real <= real_dy(r.hi),
+        None => true,
+    }
     &&& b.elem_invariant is None
     &&& b.shape@.len() == 1
     &&& b.shape@[0] is Const
@@ -25,7 +32,11 @@ pub open spec fn static_f32(s: &OpSpec) -> bool {
     &&& s.domain.constraints@.len() == 0
     &&& s.domain.buffers@.len() <= 4294967296
     &&& forall|bid: int|
-        0 <= bid < s.domain.buffers@.len() ==> static_f32_buffer(#[trigger] &s.domain.buffers@[bid])
+        0 <= bid < s.domain.buffers@.len() ==> {
+            let b = #[trigger] &s.domain.buffers@[bid];
+            &&& static_f32_buffer(b)
+            &&& b.value_range is Some ==> readable_buffer(s, bid)
+        }
 }
 
 /// False means unsupported, not that the specification is invalid.
@@ -46,13 +57,30 @@ pub fn supports_static_f32(s: &OpSpec) -> (ok: bool)
             d.scalars@.len() == 0,
             d.constraints@.len() == 0,
             i <= d.buffers.len() <= 4294967296,
-            forall|j: int| 0 <= j < i ==> static_f32_buffer(#[trigger] &d.buffers@[j]),
+            forall|j: int|
+                0 <= j < i ==> {
+                    let b = #[trigger] &d.buffers@[j];
+                    &&& static_f32_buffer(b)
+                    &&& b.value_range is Some ==> readable_buffer(s, j)
+                },
         decreases d.buffers.len() - i,
     {
         let b = &d.buffers[i];
-        if !matches!(b.dtype, Storage::F32) || b.value_range.is_some() || b.elem_invariant.is_some()
-            || b.shape.len() != 1 {
+        if !matches!(b.dtype, Storage::F32) || b.elem_invariant.is_some() || b.shape.len() != 1 {
             return false;
+        }
+        if let Some(r) = &b.value_range {
+            proof {
+                lemma_dy_nonneg_iff(r.lo);
+                lemma_dy_nonneg_iff(r.hi);
+                lemma_rat_abs(rat_zero());
+                lemma_rat_compare(dy_to_rat(r.lo), rat_zero());
+                lemma_rat_compare(rat_zero(), dy_to_rat(r.hi));
+            }
+            if r.lo.m > 0 || r.hi.m < 0 || i >= s.effects.access.len()
+                || !matches!(s.effects.access[i], Access::In | Access::InOut) {
+                return false;
+            }
         }
         match &b.shape[0] {
             Extent::Const { val } => {
@@ -132,6 +160,27 @@ pub proof fn lemma_static_f32_index(s: &OpSpec, inp: &InputState, bid: int, i: i
     }
 }
 
+/// An input range constrains the decoded original word, not its encoding.
+pub proof fn lemma_static_f32_range(s: &OpSpec, inp: &InputState, bid: int, i: int)
+    requires
+        static_f32(s),
+        input_valid(s, inp),
+        0 <= bid < s.domain.buffers@.len(),
+        0 <= i < static_f32_len(s, bid),
+        readable_buffer(s, bid),
+    ensures
+        match s.domain.buffers@[bid].value_range {
+            Some(r) => real_dy(r.lo) <= Storage::F32.decode(old_bits(inp, bid, seq![i])) <= real_dy(
+                r.hi,
+            ),
+            None => true,
+        },
+{
+    lemma_static_f32_index(s, inp, bid, i);
+    assert(buffer_input_ok(s, inp, bid));
+    assert(old_bits(inp, bid, seq![i]) == ((inp.tensors)(bid as u32).at)(seq![i]));
+}
+
 /// Every declared tensor has its own shape and contains only +0 codes.
 pub open spec fn static_f32_zero_input(s: &OpSpec) -> InputState
     recommends
@@ -172,19 +221,25 @@ pub proof fn lemma_static_f32_domain(s: &OpSpec)
         assert(shape_well_formed(s.domain.dims@, b.shape@));
     }
     assert(domain_well_formed(s));
-    vstd::arithmetic::power2::lemma2_to64();
-    assert(input_bits_value_ok(Storage::F32, 0, None));
+    reveal(vstd::arithmetic::power::pow);
+    assert(Storage::F32.finite(0) && Storage::F32.decode(0) == 0real) by (compute);
+    assert(Storage::F32.finite(0x80000000) && Storage::F32.decode(0x80000000) == 0real)
+        by (compute);
     let inp = static_f32_zero_input(s);
     assert forall|bid: int|
         #![trigger s.domain.buffers@[bid]]
         0 <= bid < s.domain.buffers@.len() implies buffer_input_ok(s, &inp, bid) by {
         lemma_static_f32_shape(s, &inp, bid);
+        let range = s.domain.buffers@[bid].value_range;
+        // Even a singleton [0, 0] admits both signs of zero.
+        assert(input_bits_value_ok(Storage::F32, 0x80000000, range));
+        assert(input_bits_value_ok(Storage::F32, 0, range));
         let t = (inp.tensors)(bid as u32);
         assert(t.defined && t.dims == buffer_shape(s, &inp, bid));
         assert forall|p: Shape| inside(t.dims, p) implies input_bits_value_ok(
             Storage::F32,
             #[trigger] (t.at)(p),
-            None,
+            range,
         ) by {}
     }
     assert(domain_assumptions(s, &inp));
@@ -277,6 +332,38 @@ mod tests {
     }
 
     #[test]
+    fn ranges_are_closed_on_readable_old_values_only() {
+        let mut s = vectors();
+        let zero = CoreDy { m: 0, e: i64::MIN };
+        s.domain.buffers[2].value_range = Some(CoreValueRange { lo: zero, hi: zero });
+        assert!(supports_static_f32(&s));
+        for e in [0, -1, i64::MIN, i64::MAX] {
+            s.domain.buffers[0].value_range = Some(CoreValueRange {
+                lo: CoreDy { m: -1, e },
+                hi: CoreDy { m: 1, e },
+            });
+            assert!(supports_static_f32(&s));
+        }
+        s.domain.buffers[1].value_range = s.domain.buffers[0].value_range;
+        assert!(!supports_static_f32(&s));
+        s.domain.buffers[1].value_range = None;
+        s.effects.access.pop();
+        assert!(!supports_static_f32(&s));
+    }
+
+    #[test]
+    fn even_nonempty_ranges_must_include_zero() {
+        let mut s = vectors();
+        for (lo, hi) in [(1, 2), (-2, -1), (1, -1)] {
+            s.domain.buffers[0].value_range = Some(CoreValueRange {
+                lo: CoreDy { m: lo, e: -149 },
+                hi: CoreDy { m: hi, e: -149 },
+            });
+            assert!(!supports_static_f32(&s));
+        }
+    }
+
+    #[test]
     fn additional_input_declarations_are_unsupported() {
         let mut s = vectors();
         s.domain.dims.push(DimBound {
@@ -298,10 +385,6 @@ mod tests {
         s.domain.constraints.push(ValueId { node: 0, output: 0 });
         assert!(!supports_static_f32(&s));
         s.domain.constraints.clear();
-        let zero = CoreDy { m: 0, e: 0 };
-        s.domain.buffers[2].value_range = Some(CoreValueRange { lo: zero, hi: zero });
-        assert!(!supports_static_f32(&s));
-        s.domain.buffers[2].value_range = None;
         s.domain.buffers[0].elem_invariant = Some(Uniqueness::Unique);
         assert!(!supports_static_f32(&s));
     }
