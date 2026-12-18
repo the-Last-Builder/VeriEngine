@@ -10,6 +10,7 @@ use crate::warp::matrix::SharedRange;
 use vstd::prelude::*;
 
 pub mod phase;
+pub mod tile;
 
 verus! {
 
