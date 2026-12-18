@@ -11,6 +11,7 @@ use crate::warp::matrix::SharedRange;
 use crate::warp::rounds::*;
 use crate::warp::*;
 
+pub mod alignment;
 mod controls;
 pub mod descriptor;
 pub mod matrix;
