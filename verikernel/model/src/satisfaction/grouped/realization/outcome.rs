@@ -10,6 +10,8 @@ use crate::interference::*;
 use crate::operational::*;
 use crate::warp::rounds::{self, memory, WarpState};
 
+pub mod prefix;
+
 verus! {
 
 /// `s` need not be a prefix of `done`. It extends to an equally long
