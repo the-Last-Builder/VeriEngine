@@ -2,6 +2,7 @@
 //! (`CoreDy`), concave 3-point affine tolerance certification (`certify_affine_bound`), and
 //! pointwise dual-scale error envelopes (`CoreErrorEnvelope`).
 mod add_op;
+pub mod affine;
 mod certify;
 mod compose;
 mod dyadic;
