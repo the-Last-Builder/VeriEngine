@@ -1,8 +1,7 @@
 //! One store in a running thread. Only the initial image witnesses the binding;
 //! the current image may already contain stores to any of the cells.
 use super::*;
-use crate::ideal::{ideal_f32, ideal_word, replace_override, IdealValues};
-use crate::satisfaction::lemma_u32_store_readback;
+use crate::ideal::*;
 
 verus! {
 
@@ -76,7 +75,7 @@ pub proof fn lemma_f32_store_frame(
     hide(f32_address);
     let a = f32_address(ctx, b, p);
     let after = spec_store_u32_le(m, a, word);
-    lemma_u32_store_readback(m, a, word);
+    crate::satisfaction::lemma_u32_store_readback(m, a, word);
     assert forall|c: u32, q: Shape| #[trigger]
         f32_cell(s, inp, c, q) && (b != c || p != q) implies {
         let d = f32_address(ctx, c, q);
