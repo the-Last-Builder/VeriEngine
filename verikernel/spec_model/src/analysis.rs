@@ -8,6 +8,7 @@ pub mod exponential;
 pub mod limits;
 pub mod logarithm;
 pub mod multiplication;
+pub mod native;
 pub mod positive;
 pub mod ring;
 pub mod root;
