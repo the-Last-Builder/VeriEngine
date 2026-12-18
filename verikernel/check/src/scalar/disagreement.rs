@@ -165,6 +165,10 @@ pub proof fn lemma_failure(
         assert(readable_buffer(s, b));
     }
     image::lemma_value(s, &inp, l.params@, ctx, init, state, v, w, f, c, x);
+    let d = buffer_dtype_at(s, c.buffer as int);
+    let a = element::at(s, ctx, c.buffer, p);
+    assert(ideal_cell(state, v, d, a) != Some(value_to_number(r).x));
+    assert(d == Storage::F32);
     assert(ideal_word(state, v, f32_address(ctx, c.buffer, p)) != Some(value_to_number(r).x));
 }
 
