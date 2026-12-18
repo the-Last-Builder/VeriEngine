@@ -27,6 +27,7 @@ pub(super) mod service;
  pub(super) mod issued;
 pub(super) mod matrix;
 pub(super) mod issue_memory;
+pub(super) mod issue;
 pub(super) mod arrival;
 mod shuffle;
 pub(super) mod numerical;
@@ -90,6 +91,9 @@ pub(super) fn coordinates(l: &CoreLaunch, t: u64) -> (out: Option<ThreadCoords>)
 pub enum Stop {
     RegisterLimit,
     Control { pc: usize },
+    /// The selected warp stopped somewhere other than the first warp of this sweep.
+    /// `None` denotes a return, not a barrier PC.
+    Barrier { pc: usize, expected: Option<usize> },
     Budget { pc: usize, steps: usize },
     Address { pc: usize },
     Unsupported { pc: usize },
