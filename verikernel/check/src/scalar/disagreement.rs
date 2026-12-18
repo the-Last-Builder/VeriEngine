@@ -32,6 +32,7 @@ pub open spec fn mismatch(s: &OpSpec, oi: int, c: Cell, w: Seq<Cell>, f: Seq<Flo
         let r = eval_expr(s, &inp, p, Seq::empty(), &s.math.outputs@[oi].body);
         &&& input_valid(s, &inp)
         &&& inside(buffer_shape(s, &inp, c.buffer as int), p)
+        &&& r is Real
         &&& reference_value_defined(Storage::F32, r)
         &&& exists|x: Float| #[trigger]
             image::value(s.domain.buffers@, w, f, c, x) && affine::eval(x.ideal, old_at(&inp))

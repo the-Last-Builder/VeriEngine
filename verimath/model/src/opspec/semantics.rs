@@ -569,7 +569,7 @@ pub open spec fn output_value_ok(
                 TolerancePolicy::Bounded { abs_tol: _, rel_tol: _, scale: _ } => {
                     &&& b.dtype.finite(bits)
                     &&& (!s.numerics.require_finite || reference_finite_storable(b.dtype, ref_v))
-                    &&& tolerance_holds(&policy, b.dtype.decode(bits), value_to_number(ref_v))
+                    &&& value_within(&policy, b.dtype.decode(bits), ref_v)
                 },
             },
             None => false,

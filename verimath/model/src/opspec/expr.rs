@@ -8,8 +8,14 @@
 //! whether every required evaluation succeeds, not just whether the graph is well typed.
 use super::semantics::InputState;
 use super::tensor::*;
+use super::value::quantity::Quantity;
 use super::value::*;
 use super::*;
+use crate::analysis::{
+    addition, limits, native,
+    ring::{self, quotient},
+    Cut,
+};
 
 verus! {
 
@@ -358,44 +364,7 @@ pub open spec fn eval_unary(op: UnaryOp, v: Value) -> Value {
         },
         (_, Value::Real(n)) if !n.valid => Value::Invalid,
         (UnaryOp::Floor, Value::Real(n)) => Value::Int(floor(n.x)),
-        (UnaryOp::Sqrt, Value::Real(n)) => match (sqrt(n.x), sqrt(n.mag)) {
-            (Some(x), Some(mag)) => Value::Real(Number { x, mag, valid: true }),
-            _ => Value::Invalid,
-        },
-        (_, Value::Real(n)) => {
-            let result = match op {
-                UnaryOp::Exp => exp(n.x),
-                UnaryOp::Tanh => match exp(2real * n.x) {
-                    Some(e) if e + 1real != 0real => Some(1real - 2real / (e + 1real)),
-                    _ => None,
-                },
-                UnaryOp::Silu | UnaryOp::Sigmoid => match exp(-n.x) {
-                    Some(e) if 1real + e != 0real => {
-                        let numerator = if op is Silu {
-                            n.x
-                        } else {
-                            1real
-                        };
-                        Some(numerator / (1real + e))
-                    },
-                    _ => None,
-                },
-                UnaryOp::Gelu => gelu(n.x),
-                UnaryOp::Sin => trig(n.x, 1),
-                UnaryOp::Cos => trig(n.x, 0),
-                UnaryOp::Log => log(n.x),
-                UnaryOp::Rsqrt => match sqrt(n.x) {
-                    Some(r) if n.x > 0real && r != 0real => Some(1real / r),
-                    _ => None,
-                },
-                _ => None,
-            };
-            match result {
-                Some(x) => Value::Real(exact(x)),
-                None => Value::Invalid,
-            }
-        },
-        _ => Value::Invalid,
+        _ => quantity::unary(op, v),
     }
 }
 
@@ -407,38 +376,11 @@ pub open spec fn int_floor_div(a: int, b: int) -> int {
 
 pub open spec fn eval_binary(op: BinaryOp, l: Value, r: Value) -> Value {
     match (op, l, r) {
-        (BinaryOp::Add, Value::Int(a), Value::Int(b)) => Value::Int(a + b),
-        (BinaryOp::Sub, Value::Int(a), Value::Int(b)) => Value::Int(a - b),
-        (BinaryOp::Mul, Value::Int(a), Value::Int(b)) => Value::Int(a * b),
-        (BinaryOp::Min, Value::Int(a), Value::Int(b)) => Value::Int(
-            if a <= b {
-                a
-            } else {
-                b
-            },
-        ),
-        (BinaryOp::Max, Value::Int(a), Value::Int(b)) => Value::Int(
-            if a >= b {
-                a
-            } else {
-                b
-            },
-        ),
-        (BinaryOp::Add, Value::Real(a), Value::Real(b)) => Value::Real(a.plus(b)),
-        (BinaryOp::Sub, Value::Real(a), Value::Real(b)) => Value::Real(a.plus(b.neg())),
-        (BinaryOp::Mul, Value::Real(a), Value::Real(b)) => Value::Real(a.times(b)),
-        // Order ideals by x alone. On equality keep the entire left Number,
-        // including its magnitude, which may differ after cancellation.
-        (BinaryOp::Min, Value::Real(a), Value::Real(b)) => if a.x <= b.x {
-            Value::Real(a)
-        } else {
-            Value::Real(b)
-        },
-        (BinaryOp::Max, Value::Real(a), Value::Real(b)) => if a.x >= b.x {
-            Value::Real(a)
-        } else {
-            Value::Real(b)
-        },
+        (BinaryOp::Add, _, _) => value_add(l, r),
+        (BinaryOp::Sub, _, _) => value_sub(l, r),
+        (BinaryOp::Mul, _, _) => value_mul(l, r),
+        (BinaryOp::Min, _, _) => value_min(l, r),
+        (BinaryOp::Max, _, _) => value_max(l, r),
         (BinaryOp::Div, Value::Real(a), Value::Real(b)) => if a.valid && b.valid && b.x != 0real {
             Value::Real(a.over(b))
         } else {
@@ -494,7 +436,7 @@ pub open spec fn eval_binary(op: BinaryOp, l: Value, r: Value) -> Value {
         },
         (BinaryOp::And, Value::Bool(a), Value::Bool(b)) => Value::Bool(a && b),
         (BinaryOp::Or, Value::Bool(a), Value::Bool(b)) => Value::Bool(a || b),
-        _ => Value::Invalid,
+        _ => quantity::binary(op, l, r),
     }
 }
 
@@ -702,27 +644,14 @@ pub open spec fn eval_node(
             // returns a code as Int. For I32 and input -1 these give real -1 and
             // integer 4294967295 respectively; Decode of the latter gives Int -1.
             // Only Cast applies `castable` in addition to the nearest-code check.
-            Expr::Cast { to, arg } => {
-                let n = value_to_number(eval_node(s, nodes, inp, coords, locals, &arg));
-                if n.valid {
-                    let c = n.cast(to);
-                    if c.valid {
-                        Value::Real(c)
-                    } else {
-                        Value::Invalid
-                    }
-                } else {
-                    Value::Invalid
-                }
-            },
-            Expr::Quantize { to, arg } => {
-                let n = value_to_number(eval_node(s, nodes, inp, coords, locals, &arg));
-                if n.valid && to.nearest_ok(n.x) {
-                    Value::Int(to.nearest(n.x))
-                } else {
-                    Value::Invalid
-                }
-            },
+            Expr::Cast { to, arg } => value_cast(
+                to,
+                eval_node(s, nodes, inp, coords, locals, &arg),
+            ),
+            Expr::Quantize { to, arg } => value_quantize(
+                to,
+                eval_node(s, nodes, inp, coords, locals, &arg),
+            ),
             Expr::Decode { from, bits } => match eval_node(s, nodes, inp, coords, locals, &bits) {
                 Value::Int(b) => decode_bits_value(from, b),
                 _ => Value::Invalid,
@@ -799,7 +728,8 @@ pub open spec fn eval_expr(
     eval_node(s, s.math.nodes@, inp, coords, locals, e)
 }
 
-/// A defined exponential output denotes a Taylor limit at every legal input and coordinate.
+/// Every defined Exp denotes the completed exponential. When both are
+/// native points it is also the original Taylor limit.
 proof fn exponential_output_is_limit(s: &OpSpec, inp: &InputState, oi: int, p: Shape, arg: ValueId)
     requires
         semantics::formula_defined(s),
@@ -810,28 +740,37 @@ proof fn exponential_output_is_limit(s: &OpSpec, inp: &InputState, oi: int, p: S
         ),
         inside(semantics::buffer_shape(s, inp, s.math.outputs@[oi].target as int), p),
     ensures
-        match (
-            eval_expr(s, inp, p, Seq::empty(), &arg),
-            eval_expr(s, inp, p, Seq::empty(), &s.math.outputs@[oi].body),
-        ) {
-            (Value::Real(a), Value::Real(y)) => a.valid && y == exact(y.x) && limit(
-                |n: nat| pow(a.x, n) / factorial(n),
-                y.x,
-            ),
-            _ => false,
-        },
+        ({
+            let a = eval_expr(s, inp, p, Seq::empty(), &arg);
+            let y = eval_expr(s, inp, p, Seq::empty(), &s.math.outputs@[oi].body);
+            let q = Quantity::read(a);
+            &&& q is Some
+            &&& Quantity::read(y) == Some(Quantity::exact(q->Some_0.x.exp()))
+            &&& match (a, y) {
+                (Value::Real(u), Value::Real(v)) => u.valid && v == exact(v.x) && limit(
+                    |n: nat| pow(u.x, n) / factorial(n),
+                    v.x,
+                ),
+                _ => true,
+            }
+        }),
 {
-    // Specialize the universal obligation first to this legal input, then to
-    // this output and point. A defined Exp cannot have taken the None branch.
-    // `series_is_limit` identifies its value; this is not a convergence proof
-    // for arbitrary arguments independent of `formula_defined`.
     assert(semantics::outputs_defined(s, inp));
     let o = s.math.outputs@[oi];
     let v = eval_expr(s, inp, p, Seq::empty(), &o.body);
     assert(reference_value_defined(s.domain.buffers@[o.target as int].dtype, v));
     let input = eval_expr(s, inp, p, Seq::empty(), &arg);
     assert(v == eval_unary(UnaryOp::Exp, input));
+    let q = Quantity::read(input);
+    assert(q is Some);
+    let expected = Quantity::exact(q->Some_0.x.exp());
+    assert(v == expected.value());
+    quantity::lemma_value(expected);
     if let (Value::Real(a), Value::Real(y)) = (input, v) {
+        assert(Cut::point(a.x).exp() == Cut::point(y.x));
+        native::lemma_exp_point(a.x, y.x);
+        quotient::lemma_abs_point(y.x);
+        limits::lemma_point_order(y.mag, abs(y.x));
         series_is_limit(|n: nat| pow(a.x, n) / factorial(n), y.x);
     }
 }
@@ -843,6 +782,21 @@ spec fn result(node: u32) -> ValueId {
 proof fn analytic_closed_forms(s: &OpSpec, inp: &InputState) {
     series_at_zero();
     sqrt_is_principal_root(1real, 1real);
+    native::lemma_exp_point(0real, 1real);
+    native::lemma_sqrt_point(1real, 1real);
+    addition::lemma_add_points(0real, 0real);
+    addition::lemma_add_points(1real, 1real);
+    addition::lemma_add_points(1real, -1real);
+    addition::lemma_add_points(1real, 0real);
+    ring::lemma_mul_points(2real, 0real);
+    quotient::lemma_div_points(0real, 2real);
+    quotient::lemma_div_points(1real, 2real);
+    quotient::lemma_div_points(2real, 2real);
+    quotient::lemma_div_points(1real, 1real);
+    quantity::lemma_points(0real, 2real);
+    quantity::lemma_points(0.5real, 0real);
+    quantity::lemma_points(1real, 0real);
+    crate::analysis::lemma_point(1real);
     let z = Value::Real(exact(0real));
     assert(eval_unary(UnaryOp::Tanh, z) == z);
     assert(eval_unary(UnaryOp::Silu, z) == z);
@@ -851,6 +805,9 @@ proof fn analytic_closed_forms(s: &OpSpec, inp: &InputState) {
     assert(eval_unary(UnaryOp::Cos, z) == Value::Real(exact(1real)));
     sqrt_is_principal_root(0real, 0real);
     sqrt_is_principal_root(4real, 2real);
+    native::lemma_sqrt_point(0real, 0real);
+    native::lemma_sqrt_point(4real, 2real);
+    limits::lemma_point_order(0real, 4real);
     let two = Value::Real(exact(2real));
     // Subtraction cancels 2 - 2 but adds the magnitudes to 4. The next
     // assertion checks that Sqrt preserves that distinction as (0, 2).
@@ -870,7 +827,38 @@ proof fn analytic_closed_forms(s: &OpSpec, inp: &InputState) {
     assert(eval_node(s, graph, inp, seq![], seq![], &result(3)) == Value::Real(exact(1real)));
 }
 
+/// A real indexed graph, including the integer-to-real edge for the
+/// width. Neither intermediate result is required to be a native point.
+proof fn scaled_score_graph(s: &OpSpec, inp: &InputState) {
+    let graph = seq![
+        Expr::IntLit { int_val: (-1) as i64 },
+        Expr::Unary { unary_op: UnaryOp::ToReal, arg: result(0) },
+        Expr::IntLit { int_val: 128 },
+        Expr::Unary { unary_op: UnaryOp::ToReal, arg: result(2) },
+        Expr::Unary { unary_op: UnaryOp::Sqrt, arg: result(3) },
+        Expr::Binary { binary_op: BinaryOp::Div, lhs: result(1), rhs: result(4) },
+        Expr::Unary { unary_op: UnaryOp::Exp, arg: result(5) },
+    ];
+    let d = eval_unary(UnaryOp::Sqrt, Value::Real(exact(128real)));
+    let scaled = eval_binary(BinaryOp::Div, Value::Real(exact(-1real)), d);
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(0)) == Value::Int(-1));
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(1)) == Value::Real(exact(-1real)));
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(2)) == Value::Int(128));
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(3)) == Value::Real(exact(128real)));
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(4)) == d);
+    assert(eval_node(s, graph, inp, seq![], seq![], &result(5)) == scaled);
+    let w = eval_node(s, graph, inp, seq![], seq![], &result(6));
+    assert(w == eval_unary(UnaryOp::Exp, scaled));
+    quantity::agreement::lemma_scaled_weight(-1real, 128real);
+    let y = Cut::point(-1real).div(Cut::point(128real).sqrt()).exp();
+    assert(Quantity::read(w) == Some(Quantity::exact(y)));
+    assert(y.above(0real));
+    assert(value_valid(w) && reference_value_defined(Storage::Bf16, w));
+    assert(!quantity::agrees(w, None));
+}
+
 proof fn singular_operations_are_invalid(s: &OpSpec, inp: &InputState) {
+    limits::lemma_point_order(0real, -1real);
     let z = Value::Real(exact(0real));
     assert(eval_unary(UnaryOp::Sqrt, Value::Real(exact(-1real))) == Value::Invalid);
     assert(eval_unary(UnaryOp::Rsqrt, z) == Value::Invalid);

@@ -159,7 +159,7 @@ proof fn lemma_vector_observation(s: &OpSpec, count: u64, inp: &InputState, exec
         let ideal = eval_expr(s, inp, pos, seq![], &s.math.outputs@[0].body);
         &&& Storage::F32.finite(bits)
         &&& reference_value_defined(Storage::F32, ideal)
-        &&& Storage::F32.decode(bits) == value_to_number(ideal).x
+        &&& quantity::agrees(ideal, Some(Storage::F32.decode(bits)))
     } by {
         lemma_vector_copy_read(s, count, inp, pos);
     }

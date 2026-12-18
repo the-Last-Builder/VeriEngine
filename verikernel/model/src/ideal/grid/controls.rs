@@ -320,7 +320,7 @@ proof fn example_protected_transport(
     let reference = eval_expr(s, inp, pos, Seq::empty(), &s.math.outputs@[0].body);
     assert(grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, mem) == (s.numerics.mode
         == Mode::ExactBitwise || (reference_value_defined(Storage::F32, reference)
-        && value_to_number(reference).x == 0real)));
+        && quantity::agrees(reference, Some(0real)))));
 }
 
 /// Even for an idle thread, counting Ret as one successful step makes the
