@@ -8,6 +8,7 @@ use super::*;
 pub mod agenda;
 mod controls;
 pub mod progress;
+pub mod selection;
 
 verus! {
 
