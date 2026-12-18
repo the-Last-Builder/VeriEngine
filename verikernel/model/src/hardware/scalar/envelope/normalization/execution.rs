@@ -90,8 +90,8 @@ impl Registers {
 pub open spec fn in_range(arch: TargetArch, p: accumulation::Pair) -> bool {
     let t = Storage::F32;
     &&& 0x00800000 <= p.mass <= 0x7f7fffff
-    &&& abs(t.decode(p.numerator)) + reciprocal_charge(arch, p.numerator, p.mass)
-        < t.decode(p.mass) * (two(128) - two(103))
+    &&& abs(t.decode(p.numerator)) + reciprocal_charge(arch, p.numerator, p.mass) < t.decode(p.mass)
+        * (two(128) - two(103))
 }
 
 /// The multiply has a result for every reciprocal, not just for the

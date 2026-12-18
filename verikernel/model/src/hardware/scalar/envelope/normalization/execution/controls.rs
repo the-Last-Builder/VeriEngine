@@ -60,7 +60,10 @@ proof fn words()
         &&& spec_hw_f32_round_axiom(d, add, h.f32_add_rel, h.f32_subnormal_abs)
         &&& spec_hw_f32_round_axiom(n, fma, h.f32_fma_rel, h.f32_subnormal_abs)
         &&& spec_hw_f32_round_axiom(
-            binary_value(t, 0x3fc00000), mul, h.f32_mul_rel, h.f32_subnormal_abs,
+            binary_value(t, 0x3fc00000),
+            mul,
+            h.f32_mul_rel,
+            h.f32_subnormal_abs,
         )
         &&& in_range(arch, row().out)
         &&& radius(arch, 0x40900000, 0x40400000) < 3real / 1000000real
@@ -68,6 +71,7 @@ proof fn words()
     vstd::set_lib::lemma_int_range(0, 65536);
     vstd::set_lib::lemma_int_range(0, 0x100000000);
     broadcast use ScalarResult::lemma_from_codes;
+
 }
 
 proof fn fetched(base: ThreadContext) {
@@ -76,7 +80,12 @@ proof fn fetched(base: ThreadContext) {
     hide(mul_rn_f32);
     let ctx = ThreadContext {
         target_arch: TargetArch::Sm120,
-        scalar_choices: |k: nat| if k == 7 { 0x3eaaaaabint } else { 0x3fc00000int },
+        scalar_choices: |k: nat|
+            if k == 7 {
+                0x3eaaaaabint
+            } else {
+                0x3fc00000int
+            },
         ..base
     };
     let n = RegF32 { id: 0 };
@@ -84,9 +93,9 @@ proof fn fetched(base: ThreadContext) {
     let regs = Registers { numerator: n, mass: d, reciprocal: d, quotient: d };
     let lines = seq![
         FlatPtxLine::Inst { inst: KernelInst::RcpApproxFtzF32 { dst_f: d, src_f: d } },
-        FlatPtxLine::Inst { inst: KernelInst::MulRnF32 {
-            dst_f: d, lhs_f: n, rhs_f32: F32Operand::Reg { reg: d },
-        } },
+        FlatPtxLine::Inst {
+            inst: KernelInst::MulRnF32 { dst_f: d, lhs_f: n, rhs_f32: F32Operand::Reg { reg: d } },
+        },
     ];
     let s = ThreadState {
         scalar_ordinal: 7,
@@ -96,7 +105,8 @@ proof fn fetched(base: ThreadContext) {
     let steps = seq![row()];
     words();
     assert forall|i: int| 0 <= i < steps.len() implies #[trigger] steps[i].allowed(
-        ctx.target_arch, accumulation::at(steps, i),
+        ctx.target_arch,
+        accumulation::at(steps, i),
     ) by {
         assert(i == 0);
     }
@@ -117,7 +127,10 @@ proof fn fetched(base: ThreadContext) {
     let mid = spec_next_state(lines, ctx, s);
     let out = spec_next_state(lines, ctx, mid);
     op::lemma_resolve_scalar(rcp_approx_ftz_f32(ctx.target_arch, row().out.mass), 0x3eaaaaab);
-    op::lemma_resolve_scalar(mul_rn_f32(ctx.target_arch, row().out.numerator, 0x3eaaaaab), 0x3fc00000);
+    op::lemma_resolve_scalar(
+        mul_rn_f32(ctx.target_arch, row().out.numerator, 0x3eaaaaab),
+        0x3fc00000,
+    );
     assert(mid.scalar_ordinal == 8 && mid.f[1] == Some(0x3eaaaaabint));
     assert(out.scalar_ordinal == 9 && out.f[1] == Some(0x3fc00000int));
     assert(accumulation::within_budget(steps, 1, y, 0x3fc00000, tol));

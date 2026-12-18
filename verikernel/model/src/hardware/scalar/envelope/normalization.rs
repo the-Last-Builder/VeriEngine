@@ -6,7 +6,7 @@ use residual::accumulation;
 use verimath_model::analysis::addition;
 
 mod controls;
- pub mod execution;
+pub mod execution;
 
 verus! {
 
