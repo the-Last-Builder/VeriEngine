@@ -8,12 +8,14 @@ verus! {
 
 pub struct Table {
     positions: Vec<usize>,
-    joint: bool,
+    shuffle: bool,
+    cta: bool,
 }
 
 impl Table {
     pub closed spec fn bound(&self, lines: Seq<FlatPtxLine>) -> bool {
-        &&& self.joint == verikernel_model::satisfaction::has_joint_site(lines)
+        &&& self.cta == verikernel_model::satisfaction::needs_cta(lines)
+        &&& (self.cta || self.shuffle) == verikernel_model::satisfaction::has_joint_site(lines)
         &&& forall|id: u32|
             1 <= id <= self.positions.len() ==> spec_find_label(lines, id) == Some(
                 #[trigger] self.positions@[id - 1] as nat,
@@ -26,8 +28,17 @@ impl Table {
             forall|lines: Seq<FlatPtxLine>| #[trigger]
                 self.bound(lines) ==> yes == verikernel_model::satisfaction::has_joint_site(lines),
     {
-        self.joint
+        self.cta || self.shuffle
     }
+}
+
+pub(super) fn block_instruction(inst: &KernelInst) -> (yes: bool)
+    ensures
+        yes == verikernel_model::satisfaction::cta_instruction(*inst),
+{
+    matches!(inst, KernelInst::BarSync | KernelInst::SmemBase { .. }
+        | KernelInst::CvtRnBf16x2F32 { .. } | KernelInst::LdMatrixX4B16 { .. }
+        | KernelInst::StMatrixX4B16 { .. } | KernelInst::MmaSyncBf16M16N8K16 { .. })
 }
 
 /// Count declarations, not the maximum ID. Distinct IDs in 1..=count fill
@@ -38,11 +49,19 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
 {
     let mut count = 0usize;
     let mut i = 0usize;
-    let mut joint = false;
+    let mut shuffle = false;
+    let mut cta = false;
     while i < lines.len()
         invariant
             count <= i <= lines.len(),
-            joint == (exists|j: int|
+            cta == (exists|j: int|
+                0 <= j < i && match #[trigger] lines@[j] {
+                    FlatPtxLine::Inst { inst } => verikernel_model::satisfaction::cta_instruction(
+                        inst,
+                    ),
+                    _ => false,
+                }),
+            shuffle == (exists|j: int|
                 0 <= j < i && match #[trigger] lines@[j] {
                     FlatPtxLine::Inst { inst } => inst is ShflSyncBflyF32,
                     _ => false,
@@ -51,14 +70,21 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
     {
         match &lines[i] {
             FlatPtxLine::Label { .. } => count += 1,
-            FlatPtxLine::Inst { inst: KernelInst::ShflSyncBflyF32 { .. } } => joint = true,
+            FlatPtxLine::Inst { inst } => {
+                if let KernelInst::ShflSyncBflyF32 { .. } = inst {
+                    shuffle = true;
+                }
+                if !cta && block_instruction(inst) {
+                    cta = true;
+                }
+            },
             _ => {},
         }
         i += 1;
     }
     let mut positions = Vec::<usize>::with_capacity(count);
     if count == 0 {
-        return Some(Table { positions, joint });
+        return Some(Table { positions, shuffle, cta });
     }
     while positions.len() < count
         invariant
@@ -115,7 +141,7 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
         }
         j += 1;
     }
-    Some(Table { positions, joint })
+    Some(Table { positions, shuffle, cta })
 }
 
 pub open spec fn transfer(

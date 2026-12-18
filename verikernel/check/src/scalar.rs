@@ -307,6 +307,7 @@ fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
             &&& f32_abi_valid(s, l)
             &&& grid_register_budget(p, l)
             &&& kernel_program_valid(p, l)
+            &&& !needs_cta(kernel_lines(p))
             &&& spec_ast_refines_program(*l, *p, ast)
             &&& ast.lines@ == kernel_lines(p)
             &&& bytes@ == spec_encode_ptx_module(*l, ast)
@@ -467,6 +468,7 @@ impl Prepared {
         &&& self.threads == grid_threads(&self.launch)
         &&& grid_register_budget(&self.program, &self.launch)
         &&& kernel_program_valid(&self.program, &self.launch)
+        &&& !needs_cta(kernel_lines(&self.program))
         &&& spec_ast_refines_program(self.launch, self.program, self.module)
         &&& self.module.lines@ == kernel_lines(&self.program)
         &&& self.jumps.bound(self.module.lines@)
@@ -1787,6 +1789,35 @@ mod tests {
             body,
         });
         p
+    }
+
+    #[test]
+    fn zero_trip_loop_cannot_reference_an_undeclared_shared_symbol() {
+        let (_, mut l) = inputs(TargetArch::Sm90a);
+        l.block[0] = 32;
+        let p = counted(
+            0,
+            0,
+            1,
+            vec![KernelStmt::Inst {
+                site_id: 736,
+                inst: SmemBase {
+                    dst_r: R,
+                    region_id: 7,
+                },
+            }],
+        );
+        assert_eq!(
+            validate_program_regs_and_arch(&p, &l),
+            Err(OperandError {
+                site_id: 736,
+                code: OperandIssue::InvalidSharedDecl,
+            })
+        );
+        assert_eq!(
+            lower_and_encode_ptx(&l, &p).err(),
+            Some(EmitError::UnknownRegionId)
+        );
     }
 
     #[test]

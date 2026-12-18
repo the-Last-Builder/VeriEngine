@@ -439,6 +439,7 @@ pub proof fn lemma_satisfied(
         f32_abi_valid(s, l),
         grid_geometry(l),
         kernel_program_valid(p, l),
+        !needs_cta(kernel_lines(p)),
         grid_register_budget(p, l),
         forall|b: int|
             0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),

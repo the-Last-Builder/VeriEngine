@@ -2,6 +2,7 @@
 //! broadcasts the protected first element of a two-word InOut vector to its second element.
 mod copy;
 mod fma;
+mod shared;
 
 use verikernel_model::effects::*;
 use verikernel_model::ir::*;

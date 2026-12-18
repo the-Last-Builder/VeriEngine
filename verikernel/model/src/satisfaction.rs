@@ -47,13 +47,12 @@ pub open spec fn kernel_symbol(name: Seq<u8>) -> bool {
 /// One .u64 pointer per buffer, in declaration order. The parameter area is bounded by
 /// the 32,764-byte kernel argument limit on these targets. Positive extents and physical
 /// address-space fit are required for *each* input by the realization clause below.
-pub open spec fn f32_abi_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
+pub open spec fn f32_parameters(s: &OpSpec, l: &CoreLaunch) -> bool {
     let hw = spec_hw_profile(l.target_arch);
     &&& hw.target_arch == l.target_arch
     &&& kernel_symbol(l.entry_name@)
-    &&& l.static_smem_bytes == 0 && l.dynamic_smem_bytes == 0
     &&& l.max_smem_limit <= hw.caps.max_smem_bytes
-    &&& l.shared_regions@.len() == 0 && l.tensor_maps@.len() == 0
+    &&& l.tensor_maps@.len() == 0
     &&& s.domain.dims@.len() == 0 && s.domain.scalars@.len() == 0
     &&& l.params@.len() == s.domain.buffers@.len() && 8 * l.params@.len() <= 32764
     &&& forall|i: int|
@@ -67,6 +66,21 @@ pub open spec fn f32_abi_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
     &&& forall|i: int, j: int|
         0 <= i < j < l.params@.len() ==> (#[trigger] l.params@[i]).name@ != (
         #[trigger] l.params@[j]).name@
+}
+
+pub open spec fn f32_abi_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
+    &&& f32_parameters(s, l)
+    &&& l.static_smem_bytes == 0 && l.dynamic_smem_bytes == 0
+    &&& l.shared_regions@.len() == 0
+}
+
+/// Possession of a shared declaration alone cannot select block service.
+pub open spec fn kernel_abi_valid(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
+    if needs_cta(kernel_lines(p)) {
+        f32_parameters(s, l) && crate::launch::placement::static_shared(l)
+    } else {
+        f32_abi_valid(s, l)
+    }
 }
 
 pub open spec fn unit_launch(l: &CoreLaunch) -> bool {
@@ -109,13 +123,31 @@ pub open spec fn loop_registers_valid(body: Seq<KernelStmt>, p: &KernelProgram) 
     }
 }
 
-/// Full-width butterfly is a collective, never a locally executable instruction.
+/// A block-local execution is required for each of these sites, even
+/// inside an untaken arm. The same classifier gates a reached work request.
+pub open spec fn work_instruction(inst: KernelInst) -> bool {
+    inst is SmemBase || inst is CvtRnBf16x2F32 || inst is LdMatrixX4B16 || inst is StMatrixX4B16
+        || inst is MmaSyncBf16M16N8K16
+}
+
+pub open spec fn cta_instruction(inst: KernelInst) -> bool {
+    inst is BarSync || work_instruction(inst)
+}
+
 pub open spec fn spec_grid_inst(inst: KernelInst) -> bool {
-    spec_supported_inst(inst) || crate::warp::shuffle::supported(inst)
+    spec_supported_inst(inst) || crate::warp::shuffle::supported(inst) || cta_instruction(inst)
+}
+
+pub open spec fn needs_cta(lines: Seq<FlatPtxLine>) -> bool {
+    exists|i: int|
+        0 <= i < lines.len() && match #[trigger] lines[i] {
+            FlatPtxLine::Inst { inst } => cta_instruction(inst),
+            _ => false,
+        }
 }
 
 pub open spec fn has_joint_site(lines: Seq<FlatPtxLine>) -> bool {
-    exists|i: int|
+    needs_cta(lines) || exists|i: int|
         0 <= i < lines.len() && match #[trigger] lines[i] {
             FlatPtxLine::Inst { inst } => inst is ShflSyncBflyF32,
             _ => false,
@@ -132,6 +164,7 @@ pub open spec fn kernel_program_valid(p: &KernelProgram, l: &CoreLaunch) -> bool
     let lines = kernel_lines(p);
     let words = virtual_register_words(p);
     &&& spec_program_regs_and_arch_valid(p, l, hw)
+    &&& needs_cta(lines) ==> l.block[0] % 32 == 0
     &&& words <= hw.caps.max_regs_per_thread && words <= hw.caps.max_regs_per_cta
     &&& match l.maxnreg {
         Some(limit) => words <= limit,
@@ -145,6 +178,10 @@ pub open spec fn kernel_program_valid(p: &KernelProgram, l: &CoreLaunch) -> bool
             FlatPtxLine::Inst { inst } => spec_grid_inst(inst) && match inst {
                 KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
                 KernelInst::LoadParamU32 { .. } => false,
+                KernelInst::SmemBase { region_id, .. } => crate::encoding::spec_find_shared_decl(
+                    l,
+                    region_id,
+                ) is Some,
                 _ => true,
             },
             _ => true,
@@ -259,26 +296,46 @@ pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLa
     // A physical realization is owed for every legal input. Start afresh for
     // execution: an arbitrary binding is not restricted to those witnesses.
     &&& spec_valid(s)
-    &&& f32_abi_valid(s, l)
+    &&& kernel_abi_valid(s, p, l)
     &&& grid_geometry(l)
     &&& kernel_program_valid(p, l)
     &&& grid_register_budget(p, l)
     &&& forall|inp: InputState|
         input_valid(s, &inp) ==> exists|base: ThreadContext, mem: Map<int, int>|
             f32_binding(s, &inp, l.params@, base, mem)
-    &&& forall|
-        inp: InputState,
-        base: ThreadContext,
-        mem: Map<int, int>,
-        choices: spec_fn(nat, nat) -> int,
-    | #[trigger]
-        f32_binding(s, &inp, l.params@, base, mem) ==> grid::grid_execution(
-            s,
-            p,
-            &inp,
-            #[trigger] grid_contexts(l, base, choices),
-            mem,
-        )
+    &&& if needs_cta(kernel_lines(p)) {
+        forall|
+            inp: InputState,
+            base: ThreadContext,
+            mem: Map<int, int>,
+            choices: spec_fn(nat, nat) -> int,
+            e: grid::cta::Environment,
+        | #[trigger]
+            f32_binding(s, &inp, l.params@, base, mem) && #[trigger] grid::cta::configured(l, e)
+                ==> grid::cta::execution(
+                s,
+                p,
+                l,
+                &inp,
+                #[trigger] grid_contexts(l, base, choices),
+                mem,
+                e,
+            )
+    } else {
+        forall|
+            inp: InputState,
+            base: ThreadContext,
+            mem: Map<int, int>,
+            choices: spec_fn(nat, nat) -> int,
+        | #[trigger]
+            f32_binding(s, &inp, l.params@, base, mem) ==> grid::grid_execution(
+                s,
+                p,
+                &inp,
+                #[trigger] grid_contexts(l, base, choices),
+                mem,
+            )
+    }
 }
 
 /// Choose a physical run for a prescribed legal input and a prescribed joint
@@ -297,7 +354,7 @@ pub proof fn lemma_kernel_realization(
         ({
             let (base, mem, ns, after) = witness;
             &&& f32_binding(s, inp, l.params@, base, mem)
-            &&& grid::executed(s, p, inp, grid_contexts(l, base, choices), mem, ns, after)
+            &&& grid::executed(s, p, l, inp, grid_contexts(l, base, choices), mem, ns, after)
         }),
 {
     hide(input_valid);
@@ -306,7 +363,20 @@ pub proof fn lemma_kernel_realization(
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
         f32_binding(s, inp, l.params@, base, mem);
     let contexts = grid_contexts(l, base, choices);
-    if !grid::warp_service(p, contexts) {
+    if needs_cta(kernel_lines(p)) {
+        let e = grid::cta::lemma_environment(l);
+        let (blocks, ns, after, ends, words) = grid::lemma_block_return(
+            s,
+            p,
+            l,
+            inp,
+            base,
+            mem,
+            choices,
+            e,
+        );
+        (base, mem, ns, after)
+    } else if !grid::warp_service(p, contexts) {
         let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
             grid::grid_return(s, p, inp, contexts, mem, ns, after);
         (base, mem, ns, after)
@@ -584,6 +654,7 @@ pub proof fn lemma_kernel_nonvacuous(
                 &&& #[trigger] grid::executed(
                     s,
                     p,
+                    l,
                     &inp,
                     grid_contexts(l, base, choices),
                     mem,
@@ -1037,7 +1108,7 @@ proof fn lemma_constant_store_unit(
             reveal(identity_test_lines);
             assert forall|i: int|
                 0 <= i < kernel_lines(p).len() implies match #[trigger] kernel_lines(p)[i] {
-                FlatPtxLine::Inst { inst } => !(inst is ShflSyncBflyF32),
+                FlatPtxLine::Inst { inst } => !(inst is ShflSyncBflyF32) && !cta_instruction(inst),
                 _ => true,
             } by {
                 assert(i == 0 || i == 1 || i == 2 || i == 3 || i == 4);

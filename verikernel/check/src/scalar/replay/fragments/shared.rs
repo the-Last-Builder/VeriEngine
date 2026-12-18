@@ -343,7 +343,12 @@ impl Shared {
     }
 
     /// On refusal the caller discards the unfinished CTA, including this ledger.
-    pub fn store(&mut self, keys: &[Key], data: &[[Float; 8]], k: usize) -> (ok: bool)
+    pub(in crate::scalar::replay) fn store(
+        &mut self,
+        keys: &[Key],
+        data: &[[Float; 8]],
+        k: usize,
+    ) -> (ok: bool)
         requires
             old(self).valid(),
         ensures
@@ -374,7 +379,9 @@ impl Shared {
     }
 
     /// May repeat a provider address, including adjacent and nonadjacent aliases.
-    pub fn load(&mut self, keys: &[Key], k: usize) -> (res: Option<Vec<[Float; 8]>>)
+    pub(in crate::scalar::replay) fn load(&mut self, keys: &[Key], k: usize) -> (res: Option<
+        Vec<[Float; 8]>,
+    >)
         requires
             old(self).valid(),
         ensures
