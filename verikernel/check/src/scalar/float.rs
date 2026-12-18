@@ -11,6 +11,8 @@ use verimath_model::rounding::*;
 use verimath_model::CoreValueRange;
 use vstd::prelude::*;
 
+pub mod packed;
+
 verus! {
 
 #[derive(Copy, Clone, Debug)]
