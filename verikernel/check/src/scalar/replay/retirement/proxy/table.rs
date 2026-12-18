@@ -386,8 +386,11 @@ mod tests {
         let (mut t, mut streams, a, b) = filled();
         for s in &mut streams[..4] {
             let ss = read(s);
-            assert_eq!(t.attempt_rows(&[A, B, A], &ss), Ok(vec![a, b, a]));
-            assert_eq!(t.attempt_rows(&[B, A, B], &ss), Ok(vec![b, a, b]));
+            t.attempt_rows(&[A, B, A], &ss).unwrap();
+            t.attempt_rows(&[B, A, B], &ss).unwrap();
+            assert_eq!(t.open, [A, B]);
+            assert_eq!(t.attempt(A, &ss), Ok(a));
+            assert_eq!(t.attempt(B, &ss), Ok(b));
             step(s, WgmmaCommitGroup);
             step(s, WgmmaWaitGroup { max_pending: 0 });
             step(s, WgmmaFence);
@@ -403,8 +406,10 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(t.attempt_rows(&[], &rs), Ok(vec![]));
-            assert_eq!(t.attempt_rows(&[B, A], &rs), Ok(vec![b, a]));
+            t.attempt_rows(&[], &rs).unwrap();
+            t.attempt_rows(&[B, A], &rs).unwrap();
+            assert_eq!(t.attempt(B, &rs), Ok(b));
+            assert_eq!(t.attempt(A, &rs), Ok(a));
             step(s, WgmmaCommitGroup);
             step(s, WgmmaWaitGroup { max_pending: 0 });
         }
@@ -415,20 +420,29 @@ mod tests {
     fn batches_reject_repeated_stores_stale_sites_and_missing_middle_rows() {
         let (mut t, mut streams, _, _) = filled();
         let write = store(&mut streams[4]);
-        assert_eq!(t.attempt_rows(&[A, B, A], &write), Err(Error::Conflict));
+        assert_eq!(
+            t.attempt_rows(&[A, B, A], &write).err(),
+            Some(Error::Conflict)
+        );
+        assert_eq!(t.open, [A, B]);
 
         let (mut t, mut streams, _, _) = filled();
         let old = store(&mut streams[4]);
         t.attempt_rows(&[A], &old).unwrap();
         t.close(&cut(&mut streams, 1)).unwrap();
-        assert_eq!(t.attempt_rows(&[(2, 16), A], &old), Err(Error::Position));
+        assert_eq!(
+            t.attempt_rows(&[(2, 16), A], &old).err(),
+            Some(Error::Position)
+        );
+        assert!(t.open.is_empty());
 
         let (mut t, mut streams, _, _) = filled();
         let r = read(&mut streams[0]);
         assert_eq!(
-            t.attempt_rows(&[A, (2, 16), B], &r),
-            Err(Error::MissingWriter)
+            t.attempt_rows(&[A, (2, 16), B], &r).err(),
+            Some(Error::MissingWriter)
         );
+        assert_eq!(t.open, [A]);
     }
 
     #[test]
@@ -437,28 +451,30 @@ mod tests {
             std::array::from_fn(|slot| std::array::from_fn(|lane| (slot as u32, 16 * lane as u32)));
         let mut streams: [Stream; 8] = std::array::from_fn(Stream::empty);
         let mut t = Table::empty();
-        let mut previous: Option<Vec<Site>> = None;
+        let mut previous: Option<[Site; 4]> = None;
         for k in 0..=10 {
             let mut next = None;
             if k < 10 {
                 let producer = &mut streams[4 + k / 2 % 2];
-                let mut writers = Vec::with_capacity(128);
-                for chunk in slots[k % 2].as_chunks::<32>().0 {
+                let chunks = slots[k % 2].as_chunks::<32>().0;
+                next = Some(std::array::from_fn(|i| {
                     let w = store(producer);
                     assert_eq!(w.site().generation, k);
-                    assert_eq!(t.attempt_rows(chunk, &w), Ok(vec![w.site(); 32]));
-                    writers.extend([w.site(); 32]);
-                }
+                    t.attempt_rows(&chunks[i], &w).unwrap();
+                    w.site()
+                }));
                 step(producer, FenceProxyAsyncSharedCta);
-                next = Some(writers);
             }
             if let Some(writers) = previous {
                 let rows = &slots[(k - 1) % 2];
                 for reader in &mut streams[..4] {
                     let r = read(reader);
-                    assert_eq!(t.attempt_rows(rows, &r).unwrap(), writers);
+                    t.attempt_rows(rows, &r).unwrap();
                     // The N=8 B slice aliases A across two distinct x4 stores.
-                    assert_eq!(t.attempt_rows(&rows[24..40], &r).unwrap(), writers[24..40]);
+                    t.attempt_rows(&rows[24..40], &r).unwrap();
+                    for (i, &key) in rows.iter().enumerate() {
+                        assert_eq!(t.attempt(key, &r), Ok(writers[i / 32]));
+                    }
                     step(reader, WgmmaCommitGroup);
                     step(reader, WgmmaWaitGroup { max_pending: 0 });
                 }
@@ -482,9 +498,10 @@ mod tests {
         t.attempt_rows(&[A], &store(&mut streams[4])).unwrap();
         t.close(&cut(&mut streams, 1)).unwrap();
         assert_eq!(
-            t.attempt_rows(&[B, A], &read(&mut streams[0])),
-            Err(Error::MissingProxy)
+            t.attempt_rows(&[B, A], &read(&mut streams[0])).err(),
+            Some(Error::MissingProxy)
         );
+        assert_eq!(t.open, [B]);
     }
 
     #[test]
