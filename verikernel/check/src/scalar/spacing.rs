@@ -85,20 +85,6 @@ pub open spec fn impossible(s: &OpSpec, oi: int, c: Cell) -> bool {
     &&& forall|exec: Execution| !#[trigger] outputs_numeric_satisfied(s, &inp, &exec)
 }
 
-// The projection's variable need not be the output cell. A BitTensor returns
-// -1 outside its shape, so only substitute one at an actual declared coordinate.
-fn in_vector(s: &OpSpec, c: Cell) -> (ok: bool)
-    ensures
-        static_f32(s) && ok ==> coverage::declared(s, c),
-{
-    let b = c.buffer as usize;
-    if b >= s.domain.buffers.len() {
-        return false;
-    }
-    let shape = &s.domain.buffers[b].shape;
-    shape.len() == 1 && matches!(&shape[0], Extent::Const { val } if (c.index as u64) < *val)
-}
-
 /// False is inconclusive. In particular, a relative allowance cannot simply be
 /// dropped when proving a violation, regardless of which scale it uses.
 pub fn excludes(s: &OpSpec, oi: usize, c: Cell) -> (ok: bool)
@@ -107,7 +93,10 @@ pub fn excludes(s: &OpSpec, oi: usize, c: Cell) -> (ok: bool)
             && s.math.outputs@[oi as int].target == c.buffer && coverage::declared(s, c)
             ==> impossible(s, oi as int, c),
 {
-    if oi >= s.math.outputs.len() || s.math.outputs[oi].target != c.buffer || !in_vector(s, c) {
+    if oi >= s.math.outputs.len() || s.math.outputs[oi].target != c.buffer || !coverage::in_vector(
+        s,
+        c,
+    ) {
         return false;
     }
     let Some(TolerancePolicy::Bounded { abs_tol, rel_tol, .. }) = policy::policy_at(
@@ -124,7 +113,7 @@ pub fn excludes(s: &OpSpec, oi: usize, c: Cell) -> (ok: bool)
         return false;
     };
     let x = if let Some(source) = v.variable {
-        if !in_vector(s, source) {
+        if !coverage::in_vector(s, source) {
             return false;
         }
         let Some(sum) = exact::add(v.bias, v.scale) else {

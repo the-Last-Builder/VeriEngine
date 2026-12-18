@@ -1,4 +1,4 @@
-//! Static single-thread F32 launch and program checks, not a runtime or math verdict.
+//! Single-thread F32 checker. Only `verdict::verify` decides a complete submission.
 use crate::access::same_bytes;
 use crate::operands::{validate_program_regs_and_arch, OperandError};
 use crate::profile::hw_profile;
@@ -21,18 +21,18 @@ use vstd::prelude::*;
 pub mod address;
 pub mod compare;
 pub mod coverage;
+pub mod disagreement;
 pub mod float;
- pub mod disagreement;
-pub mod image;
 pub mod gap;
 pub mod image;
 pub mod memory;
 pub mod outputs;
-pub mod rounding;
 pub mod registers;
 pub mod replay;
 pub mod rounding;
 pub mod spacing;
+pub mod truth;
+pub mod verdict;
 
 verus! {
 
@@ -499,23 +499,29 @@ mod tests {
     use crate::operands::OperandIssue;
     use verikernel_model::ir::KernelInst::*;
     use verikernel_model::launch::{CoreParamDecl, TargetArch};
+    use verimath_check::numerics::affine::Cell;
     use verimath_model::opspec::{
         Access, BufferDecl, Domain, Effects, Expr, Extent, Math, Mode, Numerics, OutputDef,
         TolerancePolicy, ValueId,
     };
+    use verimath_model::opspec::{BinaryOp, ToleranceScale};
+    use verimath_model::CoreDy;
 
     const RD: Reg64 = Reg64 { id: 1 };
     const TMP: Reg64 = Reg64 { id: 0 };
     const F: RegF32 = RegF32 { id: 2 };
     const R: Reg32 = Reg32 { id: 0 };
 
-    fn inputs(arch: TargetArch) -> (OpSpec, CoreLaunch) {
-        let buffer = || BufferDecl {
+    fn buffer() -> BufferDecl {
+        BufferDecl {
             dtype: Storage::F32,
             shape: vec![Extent::Const { val: 1 }],
             value_range: None,
             elem_invariant: None,
-        };
+        }
+    }
+
+    fn inputs(arch: TargetArch) -> (OpSpec, CoreLaunch) {
         let s = OpSpec {
             domain: Domain {
                 dims: vec![],
@@ -746,6 +752,235 @@ mod tests {
                 assert_eq!(ast.lines, expected);
             }
         }
+    }
+
+    #[test]
+    fn replay_stops_at_the_first_unresolved_transfer_not_at_ret() {
+        let (s, l) = inputs(TargetArch::Sm90a);
+        let a = freeze_spec(&s).unwrap();
+        let b = freeze_launch(&l).unwrap();
+        let run = |insts| {
+            let p = freeze_program(&program(insts)).unwrap();
+            replay::replay(&prepare(&a, &p, &b).unwrap())
+        };
+        let state = run(vec![]).unwrap();
+        assert_eq!(state.steps, 0);
+        assert!(!coverage::complete(&s, &state.writes));
+        let first = LoadParamU64 {
+            dst_rd: RD,
+            param_id: 0,
+        };
+        let offset = AddU64Imm {
+            dst_rd: RD,
+            lhs_rd: RD,
+            imm64: 4,
+        };
+        let bad = LdGlobalF32 {
+            dst_f: F,
+            addr_rd: RD,
+        };
+        assert!(matches!(
+            run(vec![first, offset, bad]),
+            Err(replay::Stop::Address { pc: 1 })
+        ));
+        assert!(matches!(
+            run(vec![StGlobalF32 {
+                addr_rd: RD,
+                val_f: F
+            }]),
+            Err(replay::Stop::Memory { pc: 0 })
+        ));
+        let undef = FmaRnF32 {
+            dst_f: F,
+            a_f: F,
+            b_f: F,
+            c_f: F,
+        };
+        assert!(matches!(
+            run(vec![undef]),
+            Err(replay::Stop::Float { pc: 0 })
+        ));
+    }
+
+    fn bounded(e: i64) -> TolerancePolicy {
+        TolerancePolicy::Bounded {
+            abs_tol: CoreDy { m: 1, e },
+            rel_tol: CoreDy { m: 0, e: 0 },
+            scale: ToleranceScale::Exact,
+        }
+    }
+
+    fn affine_pair(arch: TargetArch, addend: u32) -> (OpSpec, KernelProgram, CoreLaunch) {
+        let (mut s, mut l) = inputs(arch);
+        s.domain.buffers.push(buffer());
+        s.effects.access.push(Access::Out);
+        s.effects.null_slot_protected.push(false);
+        s.numerics.mode = Mode::ExactAlgebraic;
+        s.numerics.default_tolerance = Some(bounded(-24));
+        s.numerics.output_tolerance.push(None);
+        s.math.nodes.extend([
+            Expr::RealLit {
+                real_val: CoreDy { m: 1, e: -24 },
+            },
+            Expr::Binary {
+                binary_op: BinaryOp::Add,
+                lhs: ValueId { node: 1, output: 0 },
+                rhs: ValueId { node: 2, output: 0 },
+            },
+        ]);
+        s.math.outputs.insert(
+            0,
+            OutputDef {
+                target: 2,
+                body: ValueId { node: 3, output: 0 },
+            },
+        );
+        l.params.push(CoreParamDecl {
+            param_id: 2,
+            name: b"independent".to_vec(),
+            kind: CoreParamKind::Ptr { buf_id: 2 },
+        });
+        let a = RegF32 { id: 0 };
+        let b = RegF32 { id: 1 };
+        let p = program(vec![
+            LoadParamU64 {
+                dst_rd: RD,
+                param_id: 0,
+            },
+            ReadSpecial {
+                dst_r: R,
+                reg: SpecialReg::TidX,
+            },
+            MulWideU32 {
+                dst_rd: TMP,
+                lhs_r: R,
+                rhs_u32: U32Operand::Imm { val: 4 },
+            },
+            AddU64 {
+                dst_rd: RD,
+                lhs_rd: RD,
+                rhs_rd: TMP,
+            },
+            LdGlobalF32 {
+                dst_f: F,
+                addr_rd: RD,
+            },
+            LoadParamU64 {
+                dst_rd: RD,
+                param_id: 1,
+            },
+            StGlobalF32 {
+                addr_rd: RD,
+                val_f: F,
+            },
+            MovF32 {
+                dst_f: a,
+                src_f32: F32Operand::Bits { bits: 0x3f80_0000 },
+            },
+            MovF32 {
+                dst_f: b,
+                src_f32: F32Operand::Bits { bits: addend },
+            },
+            FmaRnF32 {
+                dst_f: F,
+                a_f: F,
+                b_f: a,
+                c_f: b,
+            },
+            LoadParamU64 {
+                dst_rd: RD,
+                param_id: 2,
+            },
+            AddU64 {
+                dst_rd: RD,
+                lhs_rd: RD,
+                rhs_rd: TMP,
+            },
+            StGlobalF32 {
+                addr_rd: RD,
+                val_f: F,
+            },
+        ]);
+        (s, p, l)
+    }
+
+    #[test]
+    fn certify_all_outputs_and_refute_ideal_and_spacing_errors_separately() {
+        use truth::Violation;
+        use verdict::{verify, Verdict};
+        let expected = Cell {
+            buffer: 2,
+            index: 0,
+        };
+        for arch in [
+            TargetArch::Sm90,
+            TargetArch::Sm90a,
+            TargetArch::Sm120,
+            TargetArch::Sm120a,
+        ] {
+            let (mut s, p, l) = affine_pair(arch, 0x3380_0000);
+            let sb = freeze_spec(&s).unwrap();
+            let pb = freeze_program(&p).unwrap();
+            let lb = freeze_launch(&l).unwrap();
+            let Verdict::Pass(k) = verify(&sb, &pb, &lb) else {
+                panic!("valid affine pair")
+            };
+            assert_eq!(k.emit(), verikernel_format::encode_ptx(&l, &p).unwrap());
+            assert_eq!(k.frames(), (sb.as_slice(), pb.as_slice(), lb.as_slice()));
+            // Dropping half an ulp would fit this budget at zero. Exact algebra still fails.
+            let (_, wrong, _) = affine_pair(arch, 0);
+            let wb = freeze_program(&wrong).unwrap();
+            assert!(matches!(verify(&sb, &wb, &lb),
+                Verdict::Fail(Violation::IdealAtZero { output: 0, cell, steps: 13 }) if cell == expected));
+            // One plus half an ulp is not within a quarter ulp of any F32.
+            s.numerics.output_tolerance[2] = Some(bounded(-25));
+            let tight = freeze_spec(&s).unwrap();
+            assert!(matches!(verify(&tight, &pb, &lb),
+                Verdict::Fail(Violation::NoWordAtOne { output: 0, cell }) if cell == expected));
+        }
+    }
+
+    #[test]
+    fn malformed_unsupported_and_unproved_results_are_not_refutations() {
+        use verdict::{verify, Pending, Verdict};
+        let (mut s, mut p, mut l) = affine_pair(TargetArch::Sm120a, 0x3380_0000);
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&p).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb[..2]),
+            Verdict::Invalid(PrepareError::Launch(_))
+        ));
+        l.block[0] = 2;
+        let wide = freeze_launch(&l).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &wide),
+            Verdict::Inconclusive(Pending::Preparation(PrepareError::Lower(
+                LowerError::UnsupportedBlock { axis: 0 }
+            )))
+        ));
+        p.body.pop();
+        let missing = freeze_program(&p).unwrap();
+        assert!(matches!(
+            verify(&sb, &missing, &lb),
+            Verdict::Inconclusive(Pending::Coverage)
+        ));
+        // A wrong variable with the same zero intercept is not a witness at zero.
+        s.math.outputs[1].body = ValueId { node: 2, output: 0 };
+        s.math.nodes[2] = Expr::RealLit {
+            real_val: CoreDy { m: 0, e: 0 },
+        };
+        let unknown = freeze_spec(&s).unwrap();
+        assert!(matches!(
+            verify(&unknown, &pb, &lb),
+            Verdict::Inconclusive(Pending::Output(outputs::Issue::Mismatch {
+                cell: Cell {
+                    buffer: 1,
+                    index: 0
+                },
+                ..
+            }))
+        ));
     }
 
     #[test]

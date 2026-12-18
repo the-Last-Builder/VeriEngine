@@ -16,7 +16,7 @@ use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::value::*;
-use verimath_model::opspec::{Extent, Mode, OpSpec, Storage};
+use verimath_model::opspec::{Mode, OpSpec, Storage};
 use vstd::prelude::*;
 
 verus! {
@@ -50,11 +50,7 @@ fn zero_source(s: &OpSpec, v: Affine) -> (ok: bool)
         return true;
     };
     let b = c.buffer as usize;
-    if b >= s.domain.buffers.len() {
-        return false;
-    }
-    let shape = &s.domain.buffers[b].shape;
-    if shape.len() != 1 || !matches!(shape[0], Extent::Const { val } if (c.index as u64) < val) {
+    if !coverage::in_vector(s, c) {
         return false;
     }
     proof {
@@ -130,6 +126,12 @@ pub proof fn lemma_failure(
         image::represented(s, &static_f32_zero_input(s), ctx, state, v, w, f),
     ensures
         !ideal_image_matches(s, &static_f32_zero_input(s), ctx, state, v),
+        ({
+            let inp = static_f32_zero_input(s);
+            let p = seq![c.index as int];
+            let r = eval_expr(s, &inp, p, Seq::empty(), &s.math.outputs@[oi].body);
+            ideal_word(state, v, f32_address(ctx, c.buffer, p)) != Some(value_to_number(r).x)
+        }),
 {
     hide(ideal_word);
     let inp = static_f32_zero_input(s);
