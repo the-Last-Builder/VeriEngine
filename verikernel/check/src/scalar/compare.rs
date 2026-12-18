@@ -34,7 +34,7 @@ pub open spec fn proved(s: &OpSpec, c: Cell, body: ValueId, v: Float) -> bool {
             let r = eval_expr(s, &inp, seq![c.index as int], Seq::empty(), &body);
             &&& r is Real
             &&& reference_value_defined(Storage::F32, r)
-            &&& value_to_number(r).x == affine::eval(v.ideal, old_at(&inp))
+            &&& value_to_number(r).x == affine::eval(v.ideal, old_at(s, &inp))
         }
     &&& match resolved_policy(s, c.buffer as int) {
         Some(TolerancePolicy::Bounded { abs_tol, rel_tol, .. }) => {
@@ -89,16 +89,16 @@ pub(super) fn compare(
     }
     proof {
         if coverage::declared(s, c) && graph_ordered(s.math.nodes@) && numerics_well_formed(s) {
-            assert(static_f32_buffer(&s.domain.buffers@[c.buffer as int]));
+            assert(vector_buffer(&s.domain.buffers@[c.buffer as int]));
             assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies {
                 let r = eval_expr(s, &inp, seq![c.index as int], Seq::empty(), &body);
                 &&& r is Real
                 &&& reference_value_defined(Storage::F32, r)
-                &&& value_to_number(r).x == affine::eval(v.ideal, old_at(&inp))
+                &&& value_to_number(r).x == affine::eval(v.ideal, old_at(s, &inp))
             } by {
-                assert(affine::eval(reference, old_at(&inp)) == affine::eval(
+                assert(affine::eval(reference, old_at(s, &inp)) == affine::eval(
                     v.ideal,
-                    old_at(&inp),
+                    old_at(s, &inp),
                 ));
             }
         }
@@ -115,10 +115,10 @@ pub proof fn lemma_defined(s: &OpSpec, inp: &InputState, c: Cell, body: ValueId,
             let r = eval_expr(s, inp, seq![c.index as int], Seq::empty(), &body);
             &&& r is Real
             &&& reference_value_defined(s.domain.buffers@[c.buffer as int].dtype, r)
-            &&& value_to_number(r).x == affine::eval(v.ideal, old_at(inp))
+            &&& value_to_number(r).x == affine::eval(v.ideal, old_at(s, inp))
         }),
 {
-    assert(static_f32_buffer(&s.domain.buffers@[c.buffer as int]));
+    assert(vector_buffer(&s.domain.buffers@[c.buffer as int]));
 }
 
 pub proof fn lemma_output(
@@ -133,7 +133,7 @@ pub proof fn lemma_output(
     requires
         proved(s, c, body, v),
         input_valid(s, inp),
-        float::models(v, old_at(inp), (exec.bits)(c.buffer, seq![c.index as int]), ideal),
+        float::models(v, old_at(s, inp), (exec.bits)(c.buffer, seq![c.index as int]), ideal),
     ensures
         ideal == Some(
             value_to_number(eval_expr(s, inp, seq![c.index as int], Seq::empty(), &body)).x,

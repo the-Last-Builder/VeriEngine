@@ -172,7 +172,14 @@ pub(super) proof fn lemma_exchange(
         &&& spec_current_f(pre[l], src_f) is Ok
     } by {
         let bank = before[l].bank@;
-        registers::lemma_read(bank, inp, pre[l], ideals[l], src_f, bank[src_f.id as int]->Some_0);
+        registers::lemma_read(
+            bank,
+            formula::old_at(s, inp),
+            pre[l],
+            ideals[l],
+            src_f,
+            bank[src_f.id as int]->Some_0,
+        );
     }
     let post = lemma_shuffle_commit(lines, pre, dst_f, src_f, offset);
     let next = lemma_ideal_shuffle_commit(lines, pre, ideals);
@@ -189,10 +196,10 @@ pub(super) proof fn lemma_exchange(
         let peer = shuffle_peer(l, offset);
         let bank = before[peer].bank@;
         let f = bank[src_f.id as int]->Some_0;
-        registers::lemma_read(bank, inp, pre[peer], ideals[peer], src_f, f);
+        registers::lemma_read(bank, formula::old_at(s, inp), pre[peer], ideals[peer], src_f, f);
         registers::lemma_put(
             before[l].bank@,
-            inp,
+            formula::old_at(s, inp),
             pre[l],
             ideals[l],
             post[l],

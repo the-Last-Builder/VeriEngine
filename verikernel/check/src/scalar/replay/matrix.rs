@@ -414,7 +414,7 @@ proof fn lemma_frame(
         }
         assert(a[j].represents(s, inp, contexts[j], x, pre.ideals[j], pre.traces[j]));
         assert(address::placed(s, l, p, &b[j].addr, contexts[j], y));
-        registers::lemma_frame(a[j].bank@, inp, x, pre.ideals[j], y, w.ideals[j]);
+        registers::lemma_frame(a[j].bank@, old_at(s, inp), x, pre.ideals[j], y, w.ideals[j]);
         image::lemma_frame(
             s,
             inp,
@@ -479,9 +479,9 @@ pub(super) proof fn lemma_step(
         contexts[0].target_arch == l.target_arch,
         warp::warp_ready(lines, pre.threads),
         lines[pre.threads[0].pc as int] == (FlatPtxLine::Inst { inst }),
-        values::represents(bank, pre, v.packed, old_at(inp)),
+        values::represents(bank, pre, v.packed, old_at(s, inp)),
         v.shared == ideals(seen, k as nat),
-        events::represents(l, p, before.view(), seen, k, old_at(inp)),
+        events::represents(l, p, before.view(), seen, k, old_at(s, inp)),
         !seen.dom().contains(i),
         forall|j: int|
             0 <= j < 32 ==> #[trigger] address::placed(
@@ -517,11 +517,11 @@ pub(super) proof fn lemma_step(
             after.view(),
             seen.insert(i, record(k as nat, t.physical, t.values.shared)),
             k,
-            old_at(inp),
+            old_at(s, inp),
         ),
         b.len() == 32 && next.len() == 32,
         full(t.physical.warp),
-        values::represents(next, t.physical.warp, t.values.packed, old_at(inp)),
+        values::represents(next, t.physical.warp, t.values.packed, old_at(s, inp)),
         forall|j: int|
             0 <= j < 32 ==> #[trigger] address::placed(
                 s,
@@ -558,7 +558,7 @@ pub(super) proof fn lemma_step(
         issued(l, a, b, bank, next, before, after, k, inst, keys, data);
     let read = inst is LdMatrixX4B16;
     let addr = placement::matrix::address(FlatPtxLine::Inst { inst })->Some_0;
-    let at = old_at(inp);
+    let at = old_at(s, inp);
     let shared = bits(seen, k as nat);
     let r = lemma_rows(s, l, p, contexts, pre, a, addr, !read, keys);
     events::lemma_valid(l, p, before.view(), seen, k, at);

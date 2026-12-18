@@ -138,7 +138,7 @@ pub(super) proof fn lemma_lane(
         let post = spec_step(lines, ctx, pre)->Next_0;
         assert(result is Ok);
         address::lemma_frame(s, &b.addr, ctx, result->Ok_0, post);
-        registers::lemma_frame(a.bank@, inp, pre, v, post, v);
+        registers::lemma_frame(a.bank@, old_at(&k.contract, inp), pre, v, post, v);
         image::lemma_frame(s, inp, ctx, pre, v, post, v, a.writes@, a.values@);
     }
 }
@@ -386,7 +386,7 @@ pub(in crate::scalar::replay) proof fn lemma_step(
         rounds::participants(contexts),
         live(&k.contract, inp, contexts, a, pc, pre),
         addresses(k, p, contexts, a, pre),
-        values::represents(before, pre, views, old_at(inp)),
+        values::represents(before, pre, views, old_at(&k.contract, inp)),
         forall|i: int| 0 <= i < 32 ==> spec_state_well_formed(#[trigger] pre.threads[i]),
         forall|i: int|
             0 <= i < 32 ==> {
@@ -406,7 +406,12 @@ pub(in crate::scalar::replay) proof fn lemma_step(
         forall|i: int| 0 <= i < 32 ==> spec_state_well_formed(#[trigger] post.threads[i]),
         live(&k.contract, inp, contexts, b, dest, post),
         addresses(k, p, contexts, b, post),
-        values::represents(after, post, words::advance(k.module.lines@, pre, views), old_at(inp)),
+        values::represents(
+            after,
+            post,
+            words::advance(k.module.lines@, pre, views),
+            old_at(&k.contract, inp),
+        ),
         k.module.lines@[pc as int] is Inst ==> dest == pc + 1,
 {
     hide(State::represents);
@@ -448,7 +453,7 @@ pub(in crate::scalar::replay) proof fn lemma_step(
                 next[i],
                 id,
                 row[id as int]->Some_0,
-                old_at(inp),
+                old_at(&k.contract, inp),
             )
     } by {
         let s = pre.threads[i];
@@ -460,7 +465,16 @@ pub(in crate::scalar::replay) proof fn lemma_step(
             },
             _ => lemma_step_result_well_formed(lines, contexts[i], s),
         }
-        lemma_row(lines, contexts[i], s, t, views[i], old_at(inp), before[i]@, after[i]@);
+        lemma_row(
+            lines,
+            contexts[i],
+            s,
+            t,
+            views[i],
+            old_at(&k.contract, inp),
+            before[i]@,
+            after[i]@,
+        );
     }
     post
 }

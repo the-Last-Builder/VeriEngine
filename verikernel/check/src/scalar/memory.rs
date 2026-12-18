@@ -8,7 +8,7 @@ use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::CoreParamDecl;
 use verikernel_model::operational::*;
-use verimath_check::graph::domain::*;
+use verimath_check::graph::{domain::*, formula};
 use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::OpSpec;
@@ -159,7 +159,7 @@ pub proof fn lemma_next(
         static_f32(s),
         f32_binding(s, inp, params, ctx, initial),
         address::represented(s, addr, ctx, pre),
-        registers::represented(beforebank, inp, pre, v),
+        registers::represented(beforebank, formula::old_at(s, inp), pre, v),
         image::represented(s, inp, ctx, pre, v, beforew, beforef),
         coverage::tracking(s, inp, ctx, events, beforew),
         transfer(s, addr, beforebank, beforew, beforef, afterbank, afterw, afterf, inst),
@@ -175,7 +175,7 @@ pub proof fn lemma_next(
             let e = spec_step_mem_event(lines, ctx, pre, index)->Some_0;
             &&& post.pc == pre.pc + 1
             &&& address::represented(s, addr, ctx, post)
-            &&& registers::represented(afterbank, inp, post, u)
+            &&& registers::represented(afterbank, formula::old_at(s, inp), post, u)
             &&& image::represented(s, inp, ctx, post, u, afterw, afterf)
             &&& coverage::tracking(s, inp, ctx, events.push(e), afterw)
         }),
@@ -196,7 +196,7 @@ pub proof fn lemma_next(
     address::lemma_cell(s, addr, ctx, pre, rd, c);
     let p = seq![c.index as int];
     let a = f32_address(ctx, c.buffer, p);
-    lemma_static_f32_index(s, inp, c.buffer as int, c.index as int);
+    lemma_vector_index(s, inp, c.buffer as int, c.index as int);
     lemma_f32_cell_bounds(s, inp, params, ctx, initial, c.buffer, p);
     let post = spec_step(lines, ctx, pre)->Next_0;
     let u = ideal_step(lines, ctx, pre, v)->Some_0;
@@ -211,15 +211,25 @@ pub proof fn lemma_next(
             assert(spec_step(lines, ctx, pre) is Next);
             assert(u == write_ideal_reg(v, dst_f, v.words.get(a)));
             assert(ideal_reg(post, u, dst_f) == ideal_word(pre, v, a));
-            registers::lemma_put(beforebank, inp, pre, v, post, u, dst_f, x, word);
+            registers::lemma_put(
+                beforebank,
+                formula::old_at(s, inp),
+                pre,
+                v,
+                post,
+                u,
+                dst_f,
+                x,
+                word,
+            );
             image::lemma_frame(s, inp, ctx, pre, v, post, u, beforew, beforef);
         },
         KernelInst::StGlobalF32 { val_f, .. } => {
             let x = beforebank[val_f.id as int]->Some_0;
-            registers::lemma_read(beforebank, inp, pre, v, val_f, x);
+            registers::lemma_read(beforebank, formula::old_at(s, inp), pre, v, val_f, x);
             let word = spec_current_f(pre, val_f)->Ok_0;
             lemma_write_event_from_store_operands(lines, ctx, pre, index, rd, val_f, a, word);
-            registers::lemma_frame(beforebank, inp, pre, v, post, u);
+            registers::lemma_frame(beforebank, formula::old_at(s, inp), pre, v, post, u);
             image::lemma_store(
                 s,
                 inp,

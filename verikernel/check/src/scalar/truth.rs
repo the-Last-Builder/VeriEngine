@@ -35,7 +35,7 @@ pub(super) proof fn lemma_realization(s: &OpSpec, l: &CoreLaunch, inp: &InputSta
         &&& sh.len() == 1
         &&& 1 <= sh[0] <= 4294967296
     } by {
-        lemma_static_f32_shape(s, inp, i);
+        lemma_vector_shape(s, inp, i);
     }
     lemma_f32_buffers_binding(s, l, inp);
 }
@@ -130,7 +130,7 @@ pub open spec fn wrong_at_zero(
     c: Cell,
     n: nat,
 ) -> bool {
-    let inp = static_f32_zero_input(s);
+    let inp = vector_zero_input(s);
     let coords = seq![c.index as int];
     &&& s.numerics.mode == Mode::ExactAlgebraic
     &&& 0 <= oi < s.math.outputs@.len()
@@ -164,7 +164,7 @@ pub open spec fn missing_store(
     c: Cell,
     n: nat,
 ) -> bool {
-    let inp = static_f32_zero_input(s);
+    let inp = vector_zero_input(s);
     let coords = seq![c.index as int];
     &&& input_valid(s, &inp)
     &&& f32_cell(s, &inp, c.buffer, coords)
@@ -198,9 +198,9 @@ pub proof fn lemma_missing_store(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, 
     hide(spec_trace_ends);
     hide(ideal_outputs_match);
     hide(f32_address);
-    let inp = static_f32_zero_input(s);
-    lemma_static_f32_nonempty(s);
-    lemma_static_f32_index(s, &inp, c.buffer as int, c.index as int);
+    let inp = vector_zero_input(s);
+    lemma_vector_nonempty(s);
+    lemma_vector_index(s, &inp, c.buffer as int, c.index as int);
     lemma_realization(s, l, &inp);
     let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
         kernel_binding(s, l, &inp, ctx, mem);
@@ -288,7 +288,7 @@ pub proof fn lemma_disagreement(
     hide(ideal_image_matches);
     hide(f32_binding);
     hide(spec_trace_ends);
-    let inp = static_f32_zero_input(s);
+    let inp = vector_zero_input(s);
     lemma_realization(s, l, &inp);
     let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
         kernel_binding(s, l, &inp, ctx, mem);

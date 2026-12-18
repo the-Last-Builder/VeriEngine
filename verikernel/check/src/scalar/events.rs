@@ -125,8 +125,8 @@ proof fn lemma_grid_writes(
         } else if events[k].addr == events[l].addr {
             // A single permitted address witness identifies a cell in both ledgers.
             let (b, p) = choose|b: u32, p: Shape| f32_permitted_at(s, inp, ctx, events[k], b, p);
-            lemma_static_f32_shape(s, inp, b as int);
-            assert(0 <= p[0] < static_f32_len(s, b as int));
+            lemma_vector_shape(s, inp, b as int);
+            assert(0 <= p[0] < vector_len(s, b as int));
             let c = Cell { buffer: b, index: p[0] as u32 };
             assert(p =~= seq![c.index as int]);
             assert(written(s, inp, ctx, traces[t], c));

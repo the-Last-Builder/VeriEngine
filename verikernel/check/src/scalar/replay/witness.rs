@@ -113,7 +113,14 @@ pub(super) open spec fn reached(
     &&& result is Some && service::fresh(z)
     &&& epochs::frontier(b, z.xs, epoch as nat, g, end)
     &&& projected(k, c, x, ws, z)
-    &&& events::represents(&k.launch, x.place, shared.view(), z.seen, epoch, old_at(&x.inp))
+    &&& events::represents(
+        &k.launch,
+        x.place,
+        shared.view(),
+        z.seen,
+        epoch,
+        old_at(&k.contract, &x.inp),
+    )
 }
 
 pub(super) open spec fn running(
@@ -221,7 +228,7 @@ proof fn lemma_begin(k: &Prepared, c: int, ws: Seq<Warp>, shared: &Shared, x: In
     let l = &k.launch;
     cta::lemma_launch(l, &k.program, x.base, x.choices, x.mem, c);
     let z = service::lemma_start(b, l, x.place, x.requests);
-    events::lemma_empty(l, x.place, old_at(&x.inp));
+    events::lemma_empty(l, x.place, old_at(&k.contract, &x.inp));
     assert forall|h: int| 0 <= h < ws.len() implies {
         let a = #[trigger] ws[h];
         let y = z.xs[h].group;
@@ -336,7 +343,14 @@ pub(super) proof fn lemma_release(
         let b = x.block(k, c);
         let z = execute(&k.launch, x.place, b, x.requests, done)->Some_0;
         epochs::lemma_next(b, z.xs, epoch as nat, pc);
-        events::lemma_advance(&k.launch, x.place, shared.view(), z.seen, epoch, old_at(&x.inp));
+        events::lemma_advance(
+            &k.launch,
+            x.place,
+            shared.view(),
+            z.seen,
+            epoch,
+            old_at(&k.contract, &x.inp),
+        );
     }
 }
 

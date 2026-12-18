@@ -24,7 +24,7 @@ pub open spec fn ones(s: &OpSpec) -> InputState
     recommends
         static_f32(s),
 {
-    let input = static_f32_zero_input(s);
+    let input = vector_zero_input(s);
     InputState {
         tensors: |bid: u32| BitTensor { at: |_: Shape| 0x3f800000int, ..(input.tensors)(bid) },
         ..input
@@ -75,7 +75,7 @@ proof fn lemma_ones(s: &OpSpec)
             0 <= bid < s.domain.buffers@.len() ==> reaches_one(#[trigger] &s.domain.buffers@[bid]),
     ensures
         input_valid(s, &ones(s)),
-        forall|c: Cell| #[trigger] coverage::declared(s, c) ==> old_at(&ones(s))(c) == 1real,
+        forall|c: Cell| #[trigger] coverage::declared(s, c) ==> old_at(s, &ones(s))(c) == 1real,
 {
     let inp = ones(s);
     reveal(vstd::arithmetic::power::pow);
@@ -84,7 +84,7 @@ proof fn lemma_ones(s: &OpSpec)
     assert forall|bid: int|
         #![trigger s.domain.buffers@[bid]]
         0 <= bid < s.domain.buffers@.len() implies buffer_input_ok(s, &inp, bid) by {
-        lemma_static_f32_shape(s, &inp, bid);
+        lemma_vector_shape(s, &inp, bid);
         let range = s.domain.buffers@[bid].value_range;
         assert(input_bits_value_ok(Storage::F32, 0x3f800000, range));
         let t = (inp.tensors)(bid as u32);
@@ -96,9 +96,10 @@ proof fn lemma_ones(s: &OpSpec)
         ) by {}
     }
     assert(domain_assumptions(s, &inp));
-    assert forall|c: Cell| #[trigger] coverage::declared(s, c) implies old_at(&inp)(c) == 1real by {
-        lemma_static_f32_shape(s, &inp, c.buffer as int);
-        lemma_static_f32_index(s, &inp, c.buffer as int, c.index as int);
+    assert forall|c: Cell| #[trigger] coverage::declared(s, c) implies old_at(s, &inp)(c)
+        == 1real by {
+        lemma_vector_shape(s, &inp, c.buffer as int);
+        lemma_vector_index(s, &inp, c.buffer as int, c.index as int);
         assert(old_bits(&inp, c.buffer as int, seq![c.index as int]) == 0x3f800000);
     }
 }
@@ -181,13 +182,13 @@ pub(super) fn excludes(projection: Option<Affine>, s: &OpSpec, oi: usize, c: Cel
             let inp = ones(s);
             let coords = seq![c.index as int];
             let b = c.buffer as int;
-            lemma_static_f32_index(s, &inp, b, c.index as int);
-            assert(static_f32_buffer(&s.domain.buffers@[b]));
+            lemma_vector_index(s, &inp, b, c.index as int);
+            assert(vector_buffer(&s.domain.buffers@[b]));
             if let Some(source) = v.variable {
                 assert(coverage::declared(s, source));
-                assert(old_at(&inp)(source) == 1real);
+                assert(old_at(s, &inp)(source) == 1real);
             }
-            assert(real_dy(x) == affine::eval(v, old_at(&inp)));
+            assert(real_dy(x) == affine::eval(v, old_at(s, &inp)));
             let n = value_to_number(eval_expr(s, &inp, coords, Seq::empty(), &body));
             assert(n.x == real_dy(x));
             lemma_dy_scale(rel_tol);
@@ -395,7 +396,7 @@ mod tests {
             CELL
         ));
         s.domain.buffers[0].value_range = Some(half);
-        assert!(supports_static_f32(&s));
+        assert!(matches!(vector_domain(&s), VectorDomain::F32));
         assert!(!excludes(
             formula(&s, s.math.outputs[0].body, CELL.index),
             &s,
@@ -413,7 +414,7 @@ mod tests {
             CELL
         ));
         s.domain.buffers[1].value_range = Some(half);
-        assert!(supports_static_f32(&s));
+        assert!(matches!(vector_domain(&s), VectorDomain::F32));
         assert!(!excludes(
             formula(&s, s.math.outputs[0].body, CELL.index),
             &s,
@@ -428,7 +429,7 @@ mod tests {
         for bits in [0, 0x80000000] {
             let zero = super::super::rounding::decode_f32(bits).unwrap();
             s.domain.buffers[0].value_range = Some(CoreValueRange { lo: zero, hi: zero });
-            assert!(supports_static_f32(&s));
+            assert!(matches!(vector_domain(&s), VectorDomain::F32));
             assert!(!excludes(
                 formula(&s, s.math.outputs[0].body, CELL.index),
                 &s,

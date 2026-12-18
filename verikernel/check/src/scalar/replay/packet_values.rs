@@ -103,8 +103,8 @@ pub(super) proof fn lemma_step(
             &&& op == packet::fetched(b, z.xs[g]) && retirement::issue(op)
         }),
         z.xs[g].visits.len() == epoch,
-        events::represents(&k.launch, x.place, before, z.seen, epoch, old_at(&x.inp)),
-        src@ == ws.subrange(g, g + 4),
+        events::represents(&k.launch, x.place, before, z.seen, epoch, old_at(&k.contract, &x.inp)),
+        src@ == super::packet::window(ws, g, 4),
         group_issue::transfer(&k.launch, op, src, dst, before, after, epoch, r),
         forall|j: int|
             0 <= j < 4 ==> (#[trigger] dst[j]).steps == src[j].steps + 1 && dst[j].pc == src[j].pc
@@ -113,9 +113,9 @@ pub(super) proof fn lemma_step(
         dispatch::apply(&k.launch, x.place, x.block(k, c), x.requests, z, g) == Some(y),
         warpgroup::width(x.block(k, c), z.xs, g) == 4,
         service::fresh(y),
-        projected(k, c, x, ws.take(g) + dst + ws.skip(g + 4), y),
+        projected(k, c, x, super::packet::replaced(ws, g, dst), y),
         r.exact(&k.launch, x.place, issue::snapshot(packet::image(z, g)), op),
-        events::represents(&k.launch, x.place, after, y.seen, epoch, old_at(&x.inp)),
+        events::represents(&k.launch, x.place, after, y.seen, epoch, old_at(&k.contract, &x.inp)),
         y.seen == z.seen.insert(
             (g, z.xs[g].group.round),
             packet::access(&k.launch, x.place, z, g, op),

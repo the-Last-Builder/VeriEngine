@@ -47,7 +47,8 @@ fn supported(s: &OpSpec) -> (ok: bool)
 {
     let n = s.domain.buffers.len();
     let e = &s.effects;
-    if e.access.len() != n || e.null_slot_protected.len() != n || !supports_static_f32(s) {
+    if e.access.len() != n || e.null_slot_protected.len() != n
+        || !matches!(vector_domain(s), VectorDomain::F32) {
         return false;
     }
     let mut b = 0;
@@ -72,7 +73,7 @@ fn supported(s: &OpSpec) -> (ok: bool)
 pub open spec fn declared(s: &OpSpec, c: Cell) -> bool {
     &&& static_f32(s)
     &&& c.buffer < s.domain.buffers@.len()
-    &&& c.index < static_f32_len(s, c.buffer as int)
+    &&& c.index < vector_len(s, c.buffer as int)
 }
 
 // Old tensors have a sentinel outside their shape. A constant witness input
@@ -122,7 +123,7 @@ pub fn record(s: &OpSpec, writes: &mut Vec<Cell>, cell: Cell, is_write: bool) ->
         return false;
     }
     proof {
-        assert(static_f32_buffer(&s.domain.buffers@[b as int]));
+        assert(vector_buffer(&s.domain.buffers@[b as int]));
     }
     let Extent::Const { val } = &s.domain.buffers[b].shape[0] else {
         return false;
@@ -204,7 +205,7 @@ pub fn complete(s: &OpSpec, writes: &Vec<Cell>) -> (res: Result<(), Gap>)
     {
         if !matches!(s.effects.access[b], Access::In) {
             proof {
-                assert(static_f32_buffer(&s.domain.buffers@[b as int]));
+                assert(vector_buffer(&s.domain.buffers@[b as int]));
             }
             let Extent::Const { val } = &s.domain.buffers[b].shape[0] else {
                 return Err(Gap::Inconsistent);
@@ -364,7 +365,7 @@ pub proof fn lemma_extend(
     hide(f32_accesses_allowed);
     let b = cell.buffer;
     let p = seq![cell.index as int];
-    lemma_static_f32_index(s, inp, b as int, cell.index as int);
+    lemma_vector_index(s, inp, b as int, cell.index as int);
     assert(f32_permitted_at(s, inp, ctx, e, b, p));
     lemma_push_permissions(s, inp, ctx, events, e, cell);
     let next = events.push(e);
@@ -414,8 +415,8 @@ pub proof fn lemma_required(s: &OpSpec, inp: &InputState, writes: Seq<Cell>, b: 
         0 <= p[0] <= u32::MAX,
         writes.contains(Cell { buffer: b, index: p[0] as u32 }),
 {
-    lemma_static_f32_shape(s, inp, b as int);
-    assert(0 <= p[0] < static_f32_len(s, b as int));
+    lemma_vector_shape(s, inp, b as int);
+    assert(0 <= p[0] < vector_len(s, b as int));
     assert(p =~= seq![p[0]]);
     assert(required(s, Cell { buffer: b, index: p[0] as u32 }));
 }

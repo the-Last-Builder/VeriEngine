@@ -12,9 +12,7 @@ use verikernel_model::warp::{
     rounds::{words::Packed, *},
     *,
 };
-use verimath_check::graph::formula::*;
 use verimath_check::numerics::affine::Cell;
-use verimath_model::opspec::semantics::InputState;
 use vstd::prelude::*;
 
 verus! {
@@ -174,18 +172,23 @@ pub open spec fn warp_transfer(
     contexts: Seq<ThreadContext>,
     pre: WarpState,
     packed: Seq<Packed>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     bank: &[Vec<Option<[Float; 2]>>],
     before: Seq<Seq<Option<Float>>>,
     after: Seq<Seq<Option<Float>>>,
 ) -> bool {
     let inst = lines[pre.threads[0].pc as int]->Inst_inst;
     &&& participants(contexts) && at_mma(lines, pre.threads)
-    &&& values::represents(bank, pre, packed, old_at(inp))
+    &&& values::represents(bank, pre, packed, original)
     &&& before.len() == 32 && after.len() == 32
     &&& forall|l: int|
         0 <= l < 32 ==> {
-            &&& registers::represented(#[trigger] before[l], inp, pre.threads[l], pre.ideals[l])
+            &&& registers::represented(
+                #[trigger] before[l],
+                original,
+                pre.threads[l],
+                pre.ideals[l],
+            )
             &&& transfer(contexts[0].target_arch, inst, bank, l, before[l], after[l])
         }
 }
@@ -193,14 +196,14 @@ pub open spec fn warp_transfer(
 proof fn lemma_pair(
     pre: WarpState,
     packed: Seq<Packed>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     bank: &[Vec<Option<[Float; 2]>>],
     l: int,
     regs: Seq<Reg32>,
     i: int,
 )
     requires
-        values::represents(bank, pre, packed, old_at(inp)),
+        values::represents(bank, pre, packed, original),
         0 <= l < 32,
         live(bank[l]@, regs),
         0 <= i < regs.len(),
@@ -209,8 +212,8 @@ proof fn lemma_pair(
         product::packed_pair(packed[l], regs[i].id),
 {
     let x = bank[l]@[regs[i].id as int]->Some_0;
-    values::lemma_source(bank, pre, packed, old_at(inp), regs, (l, i, 0), x[0]);
-    values::lemma_source(bank, pre, packed, old_at(inp), regs, (l, i, 1), x[1]);
+    values::lemma_source(bank, pre, packed, original, regs, (l, i, 0), x[0]);
+    values::lemma_source(bank, pre, packed, original, regs, (l, i, 1), x[1]);
 }
 
 proof fn lemma_inputs(
@@ -218,13 +221,13 @@ proof fn lemma_inputs(
     contexts: Seq<ThreadContext>,
     pre: WarpState,
     packed: Seq<Packed>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     bank: &[Vec<Option<[Float; 2]>>],
     before: Seq<Seq<Option<Float>>>,
     after: Seq<Seq<Option<Float>>>,
 )
     requires
-        warp_transfer(lines, contexts, pre, packed, inp, bank, before, after),
+        warp_transfer(lines, contexts, pre, packed, original, bank, before, after),
     ensures
         ({
             let inst = lines[pre.threads[0].pc as int]->Inst_inst;
@@ -255,13 +258,13 @@ proof fn lemma_inputs(
         &&& readable(f, l, c[i].id) && d[i].id < f[l].len()
         &&& ideal_reg(pre.threads[l], pre.ideals[l], c[i]) is Some
     } by {
-        lemma_pair(pre, packed, inp, bank, l, a@, i);
+        lemma_pair(pre, packed, original, bank, l, a@, i);
         if i < 2 {
-            lemma_pair(pre, packed, inp, bank, l, b@, i);
+            lemma_pair(pre, packed, original, bank, l, b@, i);
         }
         assert(d[i].id < before[l].len());
         let x = before[l][c[i].id as int]->Some_0;
-        registers::lemma_read(before[l], inp, pre.threads[l], pre.ideals[l], c[i], x);
+        registers::lemma_read(before[l], original, pre.threads[l], pre.ideals[l], c[i], x);
         assert(pre.threads[l].pc == pre.threads[0].pc);
         let word = spec_current_f(pre.threads[l], c[i])->Ok_0;
         lemma_word(pre.threads[l].f, c[i].id as int, word as u32);
@@ -274,13 +277,13 @@ pub proof fn lemma_progress(
     contexts: Seq<ThreadContext>,
     pre: WarpState,
     packed: Seq<Packed>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     bank: &[Vec<Option<[Float; 2]>>],
     before: Seq<Seq<Option<Float>>>,
     after: Seq<Seq<Option<Float>>>,
 ) -> (post: WarpState)
     requires
-        warp_transfer(lines, contexts, pre, packed, inp, bank, before, after),
+        warp_transfer(lines, contexts, pre, packed, original, bank, before, after),
     ensures
         product::ready(lines, contexts, pre, packed),
         product::round(lines, contexts, pre, packed, post, packed),
@@ -293,7 +296,7 @@ pub proof fn lemma_progress(
     hide(mma_dot);
     hide(mma_step);
     hide(contraction::gathered);
-    lemma_inputs(lines, contexts, pre, packed, inp, bank, before, after);
+    lemma_inputs(lines, contexts, pre, packed, original, bank, before, after);
     let inst = lines[pre.threads[0].pc as int]->Inst_inst;
     let arch = contexts[0].target_arch;
     let r = r_bank(pre.threads);
@@ -311,8 +314,8 @@ pub proof fn lemma_progress(
         let d = inst->MmaSyncBf16M16N8K16_d_f4[i];
         let x = before[l][c.id as int]->Some_0;
         let y = after[l][d.id as int]->Some_0;
-        registers::lemma_read(before[l], inp, pre.threads[l], pre.ideals[l], c, x);
-        contraction::lemma_cell(arch, inst, pre, packed, bank, old_at(inp), row, col, x, y);
+        registers::lemma_read(before[l], original, pre.threads[l], pre.ideals[l], c, x);
+        contraction::lemma_cell(arch, inst, pre, packed, bank, original, row, col, x, y);
     }
     product::lemma_progress(lines, contexts, pre, packed)
 }
@@ -356,7 +359,7 @@ pub proof fn lemma_round(
     contexts: Seq<ThreadContext>,
     pre: WarpState,
     packed: Seq<Packed>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     bank: &[Vec<Option<[Float; 2]>>],
     before: Seq<Seq<Option<Float>>>,
     after: Seq<Seq<Option<Float>>>,
@@ -364,14 +367,14 @@ pub proof fn lemma_round(
     views: Seq<Packed>,
 )
     requires
-        warp_transfer(lines, contexts, pre, packed, inp, bank, before, after),
+        warp_transfer(lines, contexts, pre, packed, original, bank, before, after),
         product::round(lines, contexts, pre, packed, post, views),
     ensures
-        values::represents(bank, post, views, old_at(inp)),
+        values::represents(bank, post, views, original),
         forall|l: int|
             0 <= l < 32 ==> registers::represented(
                 #[trigger] after[l],
-                inp,
+                original,
                 post.threads[l],
                 post.ideals[l],
             ),
@@ -393,9 +396,9 @@ pub proof fn lemma_round(
                 views[l],
                 id,
                 row[id as int]->Some_0,
-                old_at(inp),
+                original,
             )
-        &&& registers::represented(after[l], inp, post.threads[l], post.ideals[l])
+        &&& registers::represented(after[l], original, post.threads[l], post.ideals[l])
     } by {
         product::lemma_frame(lines, contexts, pre, packed, post, views, l);
         let row = bank[l]@;
@@ -405,7 +408,7 @@ pub proof fn lemma_round(
             views[l],
             id,
             row[id as int]->Some_0,
-            old_at(inp),
+            original,
         ) by {
             lemma_pair_frame(
                 pre.threads[l],
@@ -413,13 +416,13 @@ pub proof fn lemma_round(
                 packed[l],
                 id,
                 row[id as int]->Some_0,
-                old_at(inp),
+                original,
             );
         }
         assert(pre.threads[l].pc == pre.threads[0].pc);
         assert forall|id: u32| id < after[l].len() implies match #[trigger] after[l][id as int] {
             None => post.threads[l].f[id as int] == None,
-            Some(y) => values::operand(post, l, RegF32 { id }, y, old_at(inp)),
+            Some(y) => values::operand(post, l, RegF32 { id }, y, original),
         } by {
             if exists|i: int| 0 <= i < 4 && id == #[trigger] d[i].id {
                 let i = choose|i: int| 0 <= i < 4 && id == #[trigger] d[i].id;
@@ -428,7 +431,7 @@ pub proof fn lemma_round(
                 let c = inst->MmaSyncBf16M16N8K16_c_f4[i];
                 let x = before[l][c.id as int]->Some_0;
                 let y = after[l][id as int]->Some_0;
-                registers::lemma_read(before[l], inp, pre.threads[l], pre.ideals[l], c, x);
+                registers::lemma_read(before[l], original, pre.threads[l], pre.ideals[l], c, x);
                 contraction::lemma_round(
                     lines,
                     contexts,
@@ -437,7 +440,7 @@ pub proof fn lemma_round(
                     post,
                     views,
                     bank,
-                    old_at(inp),
+                    original,
                     row,
                     col,
                     x,

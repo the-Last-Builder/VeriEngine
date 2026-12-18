@@ -147,7 +147,7 @@ pub(super) proof fn lemma_step(
             z.views[g],
         ),
         a.steps == z.xs[g].group.round,
-        events::represents(&k.launch, p, before.view(), z.seen, epoch, old_at(inp)),
+        events::represents(&k.launch, p, before.view(), z.seen, epoch, old_at(&k.contract, inp)),
     ensures
         execute(&k.launch, p, b, q, s.push(g)) == Some(t),
         service(&k.launch, p, b, q, z, g) == Some(t),
@@ -158,7 +158,7 @@ pub(super) proof fn lemma_step(
             &&& matrix::effect(&k.launch, p, b.lines[a.pc as int], keys, t.seen[i])
         }),
         epochs::frontier(b, t.xs, epoch as nat, front, end),
-        events::represents(&k.launch, p, after.view(), t.seen, epoch, old_at(inp)),
+        events::represents(&k.launch, p, after.view(), t.seen, epoch, old_at(&k.contract, inp)),
         forall|h: int|
             0 <= h < b.warps && h != g ==> (#[trigger] t.xs[h]) == z.xs[h] && (
             #[trigger] t.views[h]) == z.views[h],
@@ -244,7 +244,7 @@ pub(super) proof fn lemma_step(
     }
     assert(y.packed.len() == 32) by {
         reveal(values::represents);
-        assert(values::represents(next, y.warp, y.packed, old_at(inp)));
+        assert(values::represents(next, y.warp, y.packed, old_at(&k.contract, inp)));
     }
     assert(d.ready(&k.contract, inp, &k.launch, p, c, y.warp, y.packed));
     service::lemma_work(b, &k.launch, p, q, s, n, front, g, end, z, y)

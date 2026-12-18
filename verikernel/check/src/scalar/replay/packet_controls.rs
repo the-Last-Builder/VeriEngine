@@ -166,13 +166,18 @@ proof fn lemma_member(
         let t = post.threads[i];
         let v = pre.ideals[i];
         address::lemma_frame(&k.contract, &lane.addr, contexts[i], s, t);
-        registers::lemma_frame(lane.bank@, inp, s, v, t, v);
+        registers::lemma_frame(lane.bank@, old_at(&k.contract, inp), s, v, t, v);
         image::lemma_frame(&k.contract, inp, contexts[i], s, v, t, v, lane.writes@, lane.values@);
     }
     assert forall|bank: &[Vec<Option<[Float; 2]>>]| #[trigger]
-        bank@ == d.pairs@ implies values::represents(bank, post, y.views[h], old_at(inp)) by {
+        bank@ == d.pairs@ implies values::represents(
+        bank,
+        post,
+        y.views[h],
+        old_at(&k.contract, inp),
+    ) by {
         reveal(values::represents);
-        assert(values::represents(bank, pre, z.views[h], old_at(inp)));
+        assert(values::represents(bank, pre, z.views[h], old_at(&k.contract, inp)));
         assert forall|i: int| 0 <= i < 32 implies {
             let row = bank[i]@;
             &&& row.len() == (#[trigger] post.threads[i]).r.len()
@@ -182,7 +187,7 @@ proof fn lemma_member(
                     y.views[h][i],
                     id,
                     row[id as int]->Some_0,
-                    old_at(inp),
+                    old_at(&k.contract, inp),
                 )
         } by {
             let row = bank[i]@;
@@ -194,7 +199,7 @@ proof fn lemma_member(
                 y.views[h][i],
                 id,
                 row[id as int]->Some_0,
-                old_at(inp),
+                old_at(&k.contract, inp),
             ) by {
                 accumulator::lemma_pair_frame(
                     pre.threads[i],
@@ -202,7 +207,7 @@ proof fn lemma_member(
                     z.views[h][i],
                     id,
                     row[id as int]->Some_0,
-                    old_at(inp),
+                    old_at(&k.contract, inp),
                 );
             }
         }
@@ -229,7 +234,7 @@ pub(super) proof fn lemma_step(
             &&& packet::bound(&k.launch, x.place, b, z, g)
             &&& warpgroup::ready(b, z.xs, g)
             &&& op == packet::fetched(b, z.xs[g])
-            &&& src@ == ws.subrange(g, g + warpgroup::width(b, z.xs, g))
+            &&& src@ == super::packet::window(ws, g, warpgroup::width(b, z.xs, g) as int)
         }),
         transfer(src, dst, op),
     ensures
@@ -238,7 +243,7 @@ pub(super) proof fn lemma_step(
         y.seen == z.seen && y.views == z.views && y.xs.len() == z.xs.len(),
         src.len() == warpgroup::width(x.block(k, c), z.xs, g) == dst.len(),
         0 <= g && g + dst.len() <= ws.len(),
-        witness::projected(k, c, x, ws.take(g) + dst + ws.skip(g + dst.len()), y),
+        witness::projected(k, c, x, super::packet::replaced(ws, g, dst), y),
         forall|h: int|
             0 <= h < ws.len() ==> {
                 let t = #[trigger] y.xs[h];

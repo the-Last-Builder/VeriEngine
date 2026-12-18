@@ -73,7 +73,7 @@ pub(super) proof fn lemma_placed(
                 &&& spec_state_well_formed(a)
                 &&& registers::represented(
                     warps[t / 32].lanes@[t % 32].bank@,
-                    inp,
+                    old_at(s, inp),
                     a,
                     x.warps[t / 32].ideals[t % 32],
                 )
@@ -101,7 +101,7 @@ pub(super) proof fn lemma_placed(
         &&& spec_state_well_formed(a)
         &&& registers::represented(
             warps[t / 32].lanes@[t % 32].bank@,
-            inp,
+            old_at(s, inp),
             a,
             x.warps[t / 32].ideals[t % 32],
         )
@@ -121,7 +121,7 @@ pub(super) open spec fn sampled(
     op: KernelInst,
     a: &[[Float; 8]],
     b: &[[Float; 8]],
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
 ) -> bool {
     let s = snapshot(x);
     &&& forall|r: int, k: int|
@@ -130,7 +130,7 @@ pub(super) open spec fn sampled(
             x.values,
             #[trigger] a_key(l, p, s, op, r, k),
             a[2 * r + k / 8][k % 8],
-            old_at(inp),
+            original,
         )
     &&& forall|c: int, k: int|
         0 <= c < width(op) && 0 <= k < 16 ==> exchange::shared_cell(
@@ -138,7 +138,7 @@ pub(super) open spec fn sampled(
             x.values,
             #[trigger] b_key(l, p, s, op, c, k),
             b[2 * c + k / 8][k % 8],
-            old_at(inp),
+            original,
         )
 }
 
@@ -149,11 +149,11 @@ proof fn lemma_footprint_initialized(
     op: KernelInst,
     a: &[[Float; 8]],
     b: &[[Float; 8]],
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
 )
     requires
         addressable(l, p, snapshot(x), op),
-        sampled(l, p, x, op, a, b, inp),
+        sampled(l, p, x, op, a, b, original),
     ensures
         footprint(l, p, snapshot(x), op).subset_of(x.shared.dom()),
         footprint(l, p, snapshot(x), op).subset_of(x.values.dom()),
@@ -165,22 +165,10 @@ proof fn lemma_footprint_initialized(
         && x.values.dom().contains(h) by {
         let (r, c, k) = lemma_footprint(l, p, s, op, h);
         if h == b_key(l, p, s, op, c, k) {
-            assert(exchange::shared_cell(
-                x.shared,
-                x.values,
-                h,
-                b[2 * c + k / 8][k % 8],
-                old_at(inp),
-            ));
+            assert(exchange::shared_cell(x.shared, x.values, h, b[2 * c + k / 8][k % 8], original));
         } else {
             assert(h == a_key(l, p, s, op, r, k));
-            assert(exchange::shared_cell(
-                x.shared,
-                x.values,
-                h,
-                a[2 * r + k / 8][k % 8],
-                old_at(inp),
-            ));
+            assert(exchange::shared_cell(x.shared, x.values, h, a[2 * r + k / 8][k % 8], original));
         }
     }
 }
@@ -196,7 +184,7 @@ proof fn lemma_rs_slot(
     a: &[[Float; 8]],
     b: &[[Float; 8]],
     results: Seq<Float>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     regs: Seq<Reg32>,
     t: int,
     j: int,
@@ -212,7 +200,7 @@ proof fn lemma_rs_slot(
                 bank,
                 x.warps[t / 32],
                 x.packed[t / 32],
-                old_at(inp),
+                original,
             ),
     ensures
         spec_current_r(x.warps[t / 32].threads[t % 32], regs[j]) is Ok,
@@ -229,7 +217,7 @@ proof fn lemma_rs_slot(
             bank,
             x.warps[t / 32],
             x.packed[t / 32],
-            old_at(inp),
+            original,
         );
     let (src, _, _) = group_dot::bound::lemma_operands(l.target_arch, f, warps, a, b, u, i, r);
     assert(group_dot::register_at(warps, regs, row, k, src[k]));
@@ -238,7 +226,7 @@ proof fn lemma_rs_slot(
         bank,
         x.warps[t / 32],
         x.packed[t / 32],
-        old_at(inp),
+        original,
         regs,
         (t % 32, j, 0),
         src[k],
@@ -247,7 +235,7 @@ proof fn lemma_rs_slot(
         bank,
         x.warps[t / 32],
         x.packed[t / 32],
-        old_at(inp),
+        original,
         regs,
         (t % 32, j, 1),
         pair[1],
@@ -262,7 +250,7 @@ proof fn lemma_old_d(
     a: &[[Float; 8]],
     b: &[[Float; 8]],
     results: Seq<Float>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     t: int,
     i: int,
 )
@@ -272,7 +260,7 @@ proof fn lemma_old_d(
         0 <= i < f.width() / 2,
         registers::represented(
             warps[t / 32].lanes@[t % 32].bank@,
-            inp,
+            original,
             snapshot(x).threads[t],
             x.warps[t / 32].ideals[t % 32],
         ),
@@ -292,7 +280,7 @@ proof fn lemma_old_d(
         assert(bank[d.id as int] is Some);
         registers::lemma_read(
             bank,
-            inp,
+            original,
             snapshot(x).threads[t],
             x.warps[t / 32].ideals[t % 32],
             d,
@@ -301,16 +289,15 @@ proof fn lemma_old_d(
     }
 }
 
-pub(super) open spec fn packed_at(warps: &[Warp], x: Image, inp: &InputState) -> bool {
+pub(super) open spec fn packed_at(
+    warps: &[Warp],
+    x: Image,
+    original: spec_fn(Cell) -> real,
+) -> bool {
     forall|g: int|
         #![trigger warps[g]]
         0 <= g < 4 ==> exists|bank: &[Vec<Option<[Float; 2]>>]| #[trigger]
-            bank@ == warps[g].pairs@ && values::represents(
-                bank,
-                x.warps[g],
-                x.packed[g],
-                old_at(inp),
-            )
+            bank@ == warps[g].pairs@ && values::represents(bank, x.warps[g], x.packed[g], original)
 }
 
 pub(super) proof fn lemma_defined(
@@ -332,12 +319,12 @@ pub(super) proof fn lemma_defined(
         addressable(l, p, snapshot(x), op),
         decoded(f, op),
         matrix::valid_shared(x.shared),
-        sampled(l, p, x, op, a, b, inp),
-        packed_at(warps, x, inp),
+        sampled(l, p, x, op, a, b, old_at(s, inp)),
+        packed_at(warps, x, old_at(s, inp)),
         group_dot::staged(l.target_arch, f, warps, a, b, results),
     ensures
         effect::defined(l, p, x, op),
-        group_dot::bound::inputs(l, p, x, op, warps, f, a, b, inp),
+        group_dot::bound::inputs(l, p, x, op, warps, f, a, b, old_at(s, inp)),
 {
     hide(operand_rows::placed);
     hide(ideal_reg);
@@ -346,7 +333,7 @@ pub(super) proof fn lemma_defined(
     hide(registers::represented);
     hide(group_dot::cell);
     lemma_placed(s, l, p, inp, contexts, warps@, x);
-    lemma_footprint_initialized(l, p, x, op, a, b, inp);
+    lemma_footprint_initialized(l, p, x, op, a, b, old_at(s, inp));
     let snap = snapshot(x);
     let d = destinations(op);
     assert(spec_wgmma_bf16_shape(width(op) as u32, d.len()));
@@ -362,7 +349,7 @@ pub(super) proof fn lemma_defined(
             d[i],
         ) is Some
     } by {
-        lemma_old_d(l, x, warps, f, a, b, results, inp, t, i);
+        lemma_old_d(l, x, warps, f, a, b, results, old_at(s, inp), t, i);
     }
     match op {
         KernelInst::WgmmaMmaAsyncRsBf16 { a_r4, .. } => {
@@ -371,14 +358,14 @@ pub(super) proof fn lemma_defined(
                 snap.threads[t],
                 a_r4[j],
             ) is Ok by {
-                lemma_rs_slot(l, x, warps, f, a, b, results, inp, a_r4@, t, j);
+                lemma_rs_slot(l, x, warps, f, a, b, results, old_at(s, inp), a_r4@, t, j);
             }
             assert forall|t: int, j: int|
                 0 <= t < 128 && 0 <= j < 4 implies #[trigger] product::packed_pair(
                 x.packed[t / 32][t % 32],
                 a_r4[j].id,
             ) by {
-                lemma_rs_slot(l, x, warps, f, a, b, results, inp, a_r4@, t, j);
+                lemma_rs_slot(l, x, warps, f, a, b, results, old_at(s, inp), a_r4@, t, j);
             }
             assert(ready(l, p, snap, op));
             assert(effect::defined(l, p, x, op));
@@ -390,7 +377,7 @@ pub(super) proof fn lemma_defined(
     }
     assert forall|g: int, j: int| 0 <= g < 4 && 0 <= j < 32 implies registers::represented(
         (#[trigger] warps[g].lanes@[j]).bank@,
-        inp,
+        old_at(s, inp),
         x.warps[g].threads[j],
         x.warps[g].ideals[j],
     ) by {
@@ -410,12 +397,12 @@ pub(super) proof fn lemma_progress(
     f: &Fragments,
     a: &[[Float; 8]],
     b: &[[Float; 8]],
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     results: Seq<Float>,
     request: Request,
 )
     requires
-        group_dot::bound::inputs(l, p, x, op, warps, f, a, b, inp),
+        group_dot::bound::inputs(l, p, x, op, warps, f, a, b, original),
         group_dot::staged(l.target_arch, f, warps, a, b, results),
     ensures
         effect::response(l, p, x, op, request) is Some,
@@ -443,7 +430,7 @@ pub(super) proof fn lemma_progress(
             f,
             a,
             b,
-            inp,
+            original,
             t,
             i,
             results[t * (f.width() / 2) + i],

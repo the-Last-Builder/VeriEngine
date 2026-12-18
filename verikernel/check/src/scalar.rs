@@ -556,7 +556,7 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
     if !valid_policies(&contract) {
         return Err(PrepareError::InvalidPolicies);
     }
-    if !supports_static_f32(&contract) {
+    if !matches!(vector_domain(&contract), VectorDomain::F32) {
         return Err(PrepareError::UnsupportedDomain);
     }
     let threads = match threads(&launch) {

@@ -50,7 +50,7 @@ spec fn valid(s: &OpSpec, w: Word) -> bool {
     match w {
         Word::Integer(_) => true,
         Word::Pointer { buffer, offset } => buffer < s.domain.buffers@.len() && offset < 4
-            * static_f32_len(s, buffer as int),
+            * vector_len(s, buffer as int),
     }
 }
 
@@ -66,7 +66,7 @@ spec fn bases(s: &OpSpec, ctx: ThreadContext) -> bool {
     &&& forall|b: u32|
         b < s.domain.buffers@.len() ==> {
             &&& ctx.params_u64.dom().contains(b)
-            &&& (#[trigger] ctx.params_u64[b]) as int + 4 * static_f32_len(s, b as int)
+            &&& (#[trigger] ctx.params_u64[b]) as int + 4 * vector_len(s, b as int)
                 <= 18446744073709551616
         }
 }
@@ -305,7 +305,7 @@ pub proof fn lemma_cell(
         resolves(bank, reg, c),
     ensures
         c.buffer < s.domain.buffers@.len(),
-        c.index < static_f32_len(s, c.buffer as int),
+        c.index < vector_len(s, c.buffer as int),
         spec_current_rd(pre, reg) == Ok(f32_address(ctx, c.buffer, seq![c.index as int])),
 {
     assert(valid(s, Word::Pointer { buffer: c.buffer, offset: (4 * c.index) as u64 }));
@@ -762,10 +762,10 @@ pub proof fn lemma_step(
     hide(input_valid);
     assert forall|b: u32| b < s.domain.buffers@.len() implies {
         &&& ctx.params_u64.dom().contains(b)
-        &&& (#[trigger] ctx.params_u64[b]) as int + 4 * static_f32_len(s, b as int)
+        &&& (#[trigger] ctx.params_u64[b]) as int + 4 * vector_len(s, b as int)
             <= 18446744073709551616
     } by {
-        lemma_static_f32_shape(s, inp, b as int);
+        lemma_vector_shape(s, inp, b as int);
         lemma_f32_buffer_id(s, inp, params, ctx, mem, b as int);
         assert(params[b as int].param_id == b);
         assert(f32_end(s, inp, ctx, b) <= 18446744073709551616);

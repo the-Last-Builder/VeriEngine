@@ -60,7 +60,7 @@ pub fn put(bank: &mut Vec<Option<Float>>, reg: RegF32, f: Float) -> (ok: bool)
 
 pub open spec fn represented(
     bank: Seq<Option<Float>>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     pre: ThreadState,
     v: IdealValues,
 ) -> bool {
@@ -71,14 +71,14 @@ pub open spec fn represented(
             Some(f) => {
                 let reg = RegF32 { id };
                 &&& spec_current_f(pre, reg) is Ok
-                &&& models(f, old_at(inp), spec_current_f(pre, reg)->Ok_0, ideal_reg(pre, v, reg))
+                &&& models(f, original, spec_current_f(pre, reg)->Ok_0, ideal_reg(pre, v, reg))
             },
         }
 }
 
 pub proof fn lemma_empty(
     bank: Seq<Option<Float>>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     pre: ThreadState,
     v: IdealValues,
     n: u32,
@@ -87,42 +87,42 @@ pub proof fn lemma_empty(
         bank == uninitialized(n),
         pre.f == spec_uninit_ints(n),
     ensures
-        represented(bank, inp, pre, v),
+        represented(bank, original, pre, v),
 {
 }
 
 pub proof fn lemma_read(
     bank: Seq<Option<Float>>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     pre: ThreadState,
     v: IdealValues,
     reg: RegF32,
     f: Float,
 )
     requires
-        represented(bank, inp, pre, v),
+        represented(bank, original, pre, v),
         reg.id < bank.len(),
         bank[reg.id as int] == Some(f),
     ensures
         spec_current_f(pre, reg) is Ok,
-        models(f, old_at(inp), spec_current_f(pre, reg)->Ok_0, ideal_reg(pre, v, reg)),
+        models(f, original, spec_current_f(pre, reg)->Ok_0, ideal_reg(pre, v, reg)),
 {
 }
 
 pub proof fn lemma_frame(
     bank: Seq<Option<Float>>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     pre: ThreadState,
     v: IdealValues,
     post: ThreadState,
     u: IdealValues,
 )
     requires
-        represented(bank, inp, pre, v),
+        represented(bank, original, pre, v),
         post.f == pre.f,
         u.regs == v.regs,
     ensures
-        represented(bank, inp, post, u),
+        represented(bank, original, post, u),
 {
 }
 
@@ -130,7 +130,7 @@ pub proof fn lemma_frame(
 /// a stale arithmetic override even when it writes the same physical bits.
 pub proof fn lemma_put(
     bank: Seq<Option<Float>>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     pre: ThreadState,
     v: IdealValues,
     post: ThreadState,
@@ -140,13 +140,13 @@ pub proof fn lemma_put(
     word: int,
 )
     requires
-        represented(bank, inp, pre, v),
+        represented(bank, original, pre, v),
         reg.id < bank.len(),
         post.f == pre.f.update(reg.id as int, Some(word)),
         forall|id: u32| id != reg.id ==> #[trigger] u.regs.get(id) == v.regs.get(id),
-        models(f, old_at(inp), word, ideal_reg(post, u, reg)),
+        models(f, original, word, ideal_reg(post, u, reg)),
     ensures
-        represented(bank.update(reg.id as int, Some(f)), inp, post, u),
+        represented(bank.update(reg.id as int, Some(f)), original, post, u),
 {
 }
 
@@ -181,28 +181,28 @@ fn operand(bank: &Vec<Option<Float>>, src: &F32Operand) -> (out: Option<Float>)
 
 proof fn lemma_operand(
     bank: Seq<Option<Float>>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     pre: ThreadState,
     v: IdealValues,
     src: F32Operand,
     x: Float,
 )
     requires
-        represented(bank, inp, pre, v),
+        represented(bank, original, pre, v),
         copied(bank, src, x),
     ensures
         spec_read_f32_operand(src, pre.f) is Ok,
         models(
             x,
-            old_at(inp),
+            original,
             spec_read_f32_operand(src, pre.f)->Ok_0,
             ideal_f32(spec_read_f32_operand(src, pre.f)->Ok_0, operand_override(v, src)),
         ),
 {
     match src {
-        F32Operand::Reg { reg } => lemma_read(bank, inp, pre, v, reg, x),
+        F32Operand::Reg { reg } => lemma_read(bank, original, pre, v, reg, x),
         F32Operand::Bits { bits } => {
-            assert(models(x, old_at(inp), bits as int, Some(Storage::F32.decode(bits as int))));
+            assert(models(x, original, bits as int, Some(Storage::F32.decode(bits as int))));
         },
     }
 }
@@ -302,7 +302,7 @@ proof fn lemma_fma_word(
     addr: &address::AddrBank,
     before: Seq<Option<Float>>,
     after: Seq<Option<Float>>,
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     ctx: ThreadContext,
     pre: ThreadState,
     v: IdealValues,
@@ -312,25 +312,25 @@ proof fn lemma_fma_word(
     c_f: RegF32,
 )
     requires
-        represented(before, inp, pre, v),
+        represented(before, original, pre, v),
         transfer(addr, before, after, KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f }),
     ensures
         ({
             let inst = KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f };
             let word = spec_scalar_word(inst, ctx, pre);
             let r = after[dst_f.id as int]->Some_0;
-            let exact = Some(affine::eval(r.ideal, old_at(inp)));
+            let exact = Some(affine::eval(r.ideal, original));
             &&& word is Ok
-            &&& models(r, old_at(inp), word->Ok_0, exact)
+            &&& models(r, original, word->Ok_0, exact)
             &&& ideal_transfer(inst, pre, v) == Some(write_ideal_reg(v, dst_f, exact))
         }),
 {
     let a = before[a_f.id as int]->Some_0;
     let b = before[b_f.id as int]->Some_0;
     let c = before[c_f.id as int]->Some_0;
-    lemma_read(before, inp, pre, v, a_f, a);
-    lemma_read(before, inp, pre, v, b_f, b);
-    lemma_read(before, inp, pre, v, c_f, c);
+    lemma_read(before, original, pre, v, a_f, a);
+    lemma_read(before, original, pre, v, b_f, b);
+    lemma_read(before, original, pre, v, c_f, c);
     let result = fma_rn_f32(
         ctx.target_arch,
         spec_current_f(pre, a_f)->Ok_0,
@@ -356,7 +356,7 @@ pub proof fn lemma_next(
     index: nat,
 )
     requires
-        represented(before, inp, pre, v),
+        represented(before, old_at(s, inp), pre, v),
         address::represented(s, addr, ctx, pre),
         transfer(addr, before, after, inst),
         pre.pc < lines.len(),
@@ -368,7 +368,7 @@ pub proof fn lemma_next(
         ({
             let post = spec_step(lines, ctx, pre)->Next_0;
             let u = ideal_step(lines, ctx, pre, v)->Some_0;
-            &&& represented(after, inp, post, u)
+            &&& represented(after, old_at(s, inp), post, u)
             &&& post.pc == pre.pc + 1
             &&& post.r == pre.r && post.rd == pre.rd && post.p == pre.p && post.mem == pre.mem
             &&& u.words == v.words
@@ -376,22 +376,29 @@ pub proof fn lemma_next(
 {
     let (dst, word) = match inst {
         KernelInst::MovF32 { dst_f, src_f32 } => {
-            lemma_operand(before, inp, pre, v, src_f32, after[dst_f.id as int]->Some_0);
+            lemma_operand(before, old_at(s, inp), pre, v, src_f32, after[dst_f.id as int]->Some_0);
             (dst_f, spec_read_f32_operand(src_f32, pre.f)->Ok_0)
         },
         KernelInst::SelpF32 { dst_f, a_f32, b_f, pred } => {
             address::lemma_predicate(s, addr, ctx, pre, pred);
-            lemma_read(before, inp, pre, v, b_f, before[b_f.id as int]->Some_0);
+            lemma_read(before, old_at(s, inp), pre, v, b_f, before[b_f.id as int]->Some_0);
             if let F32Operand::Reg { reg } = a_f32 {
-                lemma_read(before, inp, pre, v, reg, before[reg.id as int]->Some_0);
+                lemma_read(before, old_at(s, inp), pre, v, reg, before[reg.id as int]->Some_0);
             }
             if address::predicate_value(addr, pred)->Some_0 {
-                lemma_operand(before, inp, pre, v, a_f32, after[dst_f.id as int]->Some_0);
+                lemma_operand(
+                    before,
+                    old_at(s, inp),
+                    pre,
+                    v,
+                    a_f32,
+                    after[dst_f.id as int]->Some_0,
+                );
             }
             (dst_f, spec_eval_selp_f32(pre, a_f32, b_f, pred)->Ok_0)
         },
         KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => {
-            lemma_fma_word(addr, before, after, inp, ctx, pre, v, dst_f, a_f, b_f, c_f);
+            lemma_fma_word(addr, before, after, old_at(s, inp), ctx, pre, v, dst_f, a_f, b_f, c_f);
             lemma_scalar_step(lines, ctx, pre, inst, dst_f, index);
             (dst_f, spec_scalar_word(inst, ctx, pre)->Ok_0)
         },
@@ -399,7 +406,7 @@ pub proof fn lemma_next(
     };
     let post = spec_step(lines, ctx, pre)->Next_0;
     let u = ideal_step(lines, ctx, pre, v)->Some_0;
-    lemma_put(before, inp, pre, v, post, u, dst, after[dst.id as int]->Some_0, word);
+    lemma_put(before, old_at(s, inp), pre, v, post, u, dst, after[dst.id as int]->Some_0, word);
 }
 
 } // verus!

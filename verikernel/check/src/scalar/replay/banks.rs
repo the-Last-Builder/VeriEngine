@@ -53,7 +53,7 @@ impl Warp {
         &&& rounds::full(w)
         &&& self.pairs@.len() == 32 && views.len() == 32
         &&& forall|bank: &[Vec<Option<[Float; 2]>>]| #[trigger]
-            bank@ == self.pairs@ ==> values::represents(bank, w, views, old_at(inp))
+            bank@ == self.pairs@ ==> values::represents(bank, w, views, old_at(s, inp))
         &&& forall|i: int|
             #![trigger self.lanes@[i]]
             #![trigger w.threads[i]]

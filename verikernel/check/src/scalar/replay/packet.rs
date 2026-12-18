@@ -24,6 +24,20 @@ pub(super) mod serve;
 
 verus! {
 
+// Both dispatch cases consume one actual contiguous warp window and
+// replace exactly that interval in the same CTA.
+pub(super) open spec fn block_geometry(l: &CoreLaunch, c: int) -> bool {
+    grid_geometry(l) && l.block[0] % 32 == 0 && 0 <= c < grid_ctas(l)
+}
+
+pub(super) open spec fn window(ws: Seq<Warp>, g: int, count: int) -> Seq<Warp> {
+    ws.subrange(g, g + count)
+}
+
+pub(super) open spec fn replaced(ws: Seq<Warp>, g: int, dst: Seq<Warp>) -> Seq<Warp> {
+    ws.take(g) + dst + ws.skip(g + dst.len())
+}
+
 pub(super) open spec fn fetched(
     l: &CoreLaunch,
     m: &VerifiedPtxModule,
@@ -212,20 +226,25 @@ proof fn lemma_ready(
     end: Option<Option<nat>>,
 )
     requires
-        grid_geometry(&k.launch),
-        k.launch.block[0] % 32 == 0,
-        0 <= c < grid_ctas(&k.launch),
+        block_geometry(&k.launch, c),
         k.module.lines@ == kernel_lines(&k.program),
         x.valid(k),
         projected(k, c, x, ws, z),
         service::fresh(z),
         epochs::frontier(x.block(k, c), z.xs, epoch as nat, head, end),
         0 <= head <= g && g + src.len() <= ws.len() == cta::warps(&k.launch),
-        src@ == ws.subrange(g, g + src.len()),
+        src@ == window(ws, g, src.len() as int),
         fetched(&k.launch, &k.module, g, src),
     ensures
         ({
             let b = x.block(k, c);
+            let op = physical::fetched(b, z.xs[g]);
+            &&& z.xs.len() == ws.len()
+            &&& ws[g] == src[0]
+            &&& k.module.lines@[src[0].pc as int] == (FlatPtxLine::Inst { inst: op })
+            &&& src.len() == 1 || (src.len() == 4 && warpgroup::leader(g) == g)
+            &&& ordering::issue(op) ==> src.len() == 4
+            &&& z.xs[g].visits.len() == epoch
             &&& warpgroup::ready(b, z.xs, g)
             &&& physical::handles(b, g, z.xs[g]) && physical::bound(&k.launch, x.place, b, z, g)
             &&& warpgroup::width(b, z.xs, g) == src.len()
@@ -269,6 +288,67 @@ proof fn lemma_ready(
     assert(warpgroup::ready(b, z.xs, g));
 }
 
+// Splicing the updated window depends on coordinates and counters only.
+// Keep subrange indexing independent of descriptor and history evaluation.
+proof fn lemma_splice(
+    l: &CoreLaunch,
+    c: int,
+    g: int,
+    ws: Seq<Warp>,
+    src: &[Warp],
+    dst: Seq<Warp>,
+    z: Live,
+    y: Live,
+)
+    requires
+        0 <= g && g + src.len() <= ws.len(),
+        src@ == window(ws, g, src.len() as int),
+        dst.len() == src.len(),
+        forall|h: int| #![trigger ws[h]] 0 <= h < ws.len() ==> positioned(l, c, h, &ws[h]),
+        forall|h: int|
+            0 <= h < ws.len() && !(g <= h < g + dst.len()) ==> #[trigger] y.xs[h] == z.xs[h],
+        forall|j: int|
+            0 <= j < dst.len() ==> {
+                let d = #[trigger] dst[j];
+                &&& d.coords == src[j].coords && d.lanes@.len() == 32 && d.pairs@.len() == 32
+                &&& d.pc == src[j].pc + 1 && d.steps == src[j].steps + 1
+            },
+    ensures
+        ({
+            let next = replaced(ws, g, dst);
+            forall|h: int|
+                0 <= h < ws.len() ==> {
+                    let d = #[trigger] next[h];
+                    &&& positioned(l, c, h, &d)
+                    &&& d.coords == ws[h].coords
+                    &&& if g <= h < g + dst.len() {
+                        d.steps == ws[h].steps + 1 && d.pc == ws[h].pc + 1
+                    } else {
+                        d == ws[h] && y.xs[h] == z.xs[h]
+                    }
+                }
+        }),
+{
+    let next = replaced(ws, g, dst);
+    assert forall|h: int| 0 <= h < ws.len() implies {
+        let d = #[trigger] next[h];
+        &&& positioned(l, c, h, &d)
+        &&& d.coords == ws[h].coords
+        &&& if g <= h < g + dst.len() {
+            d.steps == ws[h].steps + 1 && d.pc == ws[h].pc + 1
+        } else {
+            d == ws[h] && y.xs[h] == z.xs[h]
+        }
+    } by {
+        if g <= h < g + dst.len() {
+            assert(next[h] == dst[h - g]);
+            assert(src[h - g] == ws[h]);
+        } else {
+            assert(next[h] == ws[h]);
+        }
+    }
+}
+
 pub(super) proof fn lemma_step(
     k: &Prepared,
     c: int,
@@ -286,24 +366,22 @@ pub(super) proof fn lemma_step(
     rows: Option<Rows>,
 ) -> (y: Live)
     requires
-        grid_geometry(&k.launch),
-        k.launch.block[0] % 32 == 0,
-        0 <= c < grid_ctas(&k.launch),
+        block_geometry(&k.launch, c),
         k.module.lines@ == kernel_lines(&k.program),
         0 <= head <= g && g + src.len() <= ws.len() == cta::warps(&k.launch),
         forall|h: int| #![trigger ws[h]] 0 <= h < ws.len() ==> positioned(&k.launch, c, h, &ws[h]),
         x.valid(k),
         projected(k, c, x, ws, z),
         service::fresh(z),
-        events::represents(&k.launch, x.place, before, z.seen, epoch, old_at(&x.inp)),
+        events::represents(&k.launch, x.place, before, z.seen, epoch, old_at(&k.contract, &x.inp)),
         epochs::frontier(x.block(k, c), z.xs, epoch as nat, head, end),
-        src@ == ws.subrange(g, g + src.len()),
+        src@ == window(ws, g, src.len() as int),
         transfer(&k.program, &k.launch, &k.module, g, src, dst, before, after, epoch, rows),
     ensures
         dispatch::apply(&k.launch, x.place, x.block(k, c), x.requests, z, g) == Some(y),
         service::fresh(y),
-        projected(k, c, x, ws.take(g) + dst + ws.skip(g + dst.len()), y),
-        events::represents(&k.launch, x.place, after, y.seen, epoch, old_at(&x.inp)),
+        projected(k, c, x, replaced(ws, g, dst), y),
+        events::represents(&k.launch, x.place, after, y.seen, epoch, old_at(&k.contract, &x.inp)),
         epochs::frontier(x.block(k, c), y.xs, epoch as nat, head, end),
         y.xs.len() == z.xs.len() && y.views == z.views,
         ({
@@ -327,7 +405,7 @@ pub(super) proof fn lemma_step(
             }
         }),
         ({
-            let next = ws.take(g) + dst + ws.skip(g + dst.len());
+            let next = replaced(ws, g, dst);
             forall|h: int|
                 0 <= h < ws.len() ==> {
                     let d = #[trigger] next[h];
@@ -341,67 +419,25 @@ pub(super) proof fn lemma_step(
                 }
         }),
 {
-    hide(Invocation::valid);
-    hide(Invocation::block);
-    hide(kernel_lines);
-    hide(projected);
-    hide(service::fresh);
-    hide(events::represents);
-    hide(dispatch::apply);
-    hide(physical::bound);
-    hide(physical::handles);
-    hide(physical::image);
-    hide(physical::access);
-    hide(warpgroup::ready);
-    hide(warpgroup::width);
-    hide(decode::valid);
-    hide(packet_controls::transfer);
-    hide(Rows::exact);
-    hide(issue::snapshot);
+    // Project the selected dispatch with its normal definitions. Selective
+    // hiding here makes resolution of unrelated definitions a search at
+    // every branch; the splice lemma already isolates sequence reasoning.
     let b = x.block(k, c);
     lemma_ready(k, c, x, ws, src, z, g, head, epoch, end);
-    assert(z.xs.len() == ws.len()) by {
-        reveal(projected);
-    }
-    assert(ws[g] == src[0]);
     let op = physical::fetched(b, z.xs[g]);
     let y = match rows {
-        Some(r) => packet_values::lemma_step(
-            k,
-            c,
-            x,
-            ws,
-            z,
-            g,
-            op,
-            src,
-            dst,
-            before,
-            after,
-            epoch,
-            &r,
-        ),
+        Some(r) => {
+            assert(ordering::issue(op));
+            assert(src.len() == 4 && dst.len() == 4);
+            assert(src@ == window(ws, g, 4));
+            assert forall|j: int| 0 <= j < 4 implies (#[trigger] dst[j]).steps == src[j].steps + 1
+                && dst[j].pc == src[j].pc + 1 by {};
+            packet_values::lemma_step(k, c, x, ws, z, g, op, src, dst, before, after, epoch, &r)
+        },
         None => packet_controls::lemma_step(k, c, x, ws, z, g, src, dst, op),
     };
     epochs::lemma_preserved(b, z.xs, epoch as nat, head, end, y.xs);
-    let next = ws.take(g) + dst + ws.skip(g + dst.len());
-    assert forall|h: int| 0 <= h < ws.len() implies {
-        let d = #[trigger] next[h];
-        &&& positioned(&k.launch, c, h, &d)
-        &&& d.coords == ws[h].coords
-        &&& if g <= h < g + dst.len() {
-            d.steps == ws[h].steps + 1 && d.pc == ws[h].pc + 1
-        } else {
-            d == ws[h] && y.xs[h] == z.xs[h]
-        }
-    } by {
-        if g <= h < g + dst.len() {
-            assert(next[h] == dst[h - g]);
-            assert(src[h - g] == ws[h]);
-        } else {
-            assert(next[h] == ws[h]);
-        }
-    }
+    lemma_splice(&k.launch, c, g, ws, src, dst, z, y);
     y
 }
 

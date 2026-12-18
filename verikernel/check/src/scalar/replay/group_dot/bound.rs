@@ -8,9 +8,7 @@ use verikernel_model::hardware::tensor::Bf16Dot;
 use verikernel_model::ideal::*;
 use verikernel_model::launch::{placement::Placement, CoreLaunch};
 use verikernel_model::warp::descriptor::{issue, operands::*};
-use verimath_check::graph::formula::*;
-use verimath_check::numerics::affine;
-use verimath_model::opspec::semantics::InputState;
+use verimath_check::numerics::affine::{self, Cell};
 
 verus! {
 
@@ -25,10 +23,10 @@ pub(in crate::scalar::replay) open spec fn inputs(
     f: &Fragments,
     a: &[[Float; 8]],
     b: &[[Float; 8]],
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
 ) -> bool {
     let s = issue::snapshot(x);
-    let at = old_at(inp);
+    let at = original;
     &&& issue::defined(l, p, x, op)
     &&& shape(l.target_arch, f, warps, a, b)
     &&& f.width() == width(op) && f.destinations() == destinations(op)
@@ -36,7 +34,7 @@ pub(in crate::scalar::replay) open spec fn inputs(
     &&& forall|g: int, lane: int|
         0 <= g < 4 && 0 <= lane < 32 ==> registers::represented(
             (#[trigger] warps[g].lanes@[lane]).bank@,
-            inp,
+            original,
             x.warps[g].threads[lane],
             x.warps[g].ideals[lane],
         )
@@ -155,29 +153,24 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
     f: &Fragments,
     a: &[[Float; 8]],
     b: &[[Float; 8]],
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     thread: int,
     slot: int,
     value: Float,
 )
     requires
-        inputs(l, p, x, op, warps, f, a, b, inp),
+        inputs(l, p, x, op, warps, f, a, b, original),
         cell(l.target_arch, f, warps, a, b, thread, slot, value),
     ensures
         ({
             let (row, col) = layout::d_coord(thread, slot);
             let words = dot(l, p, issue::snapshot(x), op, row, col);
             let ideal = issue::ideal(l, p, x, op, row, col);
-            &&& affine::eval(value.ideal, old_at(inp)) == ideal
+            &&& affine::eval(value.ideal, original) == ideal
             &&& words.has_headroom(l.target_arch)
             &&& fragments::mma_cell_feasible(l.target_arch, words)
             &&& forall|d: u32| #[trigger]
-                words.permits(l.target_arch, d) ==> models(
-                    value,
-                    old_at(inp),
-                    d as int,
-                    Some(ideal),
-                )
+                words.permits(l.target_arch, d) ==> models(value, original, d as int, Some(ideal))
         }),
 {
     hide(Bf16Dot::has_headroom);
@@ -192,7 +185,7 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
     hide(layout::d_slot);
     hide(layout::a_slot);
     let arch = l.target_arch;
-    let at = old_at(inp);
+    let at = original;
     let s = issue::snapshot(x);
     let (row, col) = layout::d_coord(thread, slot);
     let words = dot(l, p, s, op, row, col);
@@ -205,7 +198,7 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
     issue::lemma_term(l, p, x, op, row, col, 0);
     if f.accumulates() {
         assert(s.threads[thread] == w.threads[lane]);
-        registers::lemma_read(bank, inp, w.threads[lane], w.ideals[lane], reg, c);
+        registers::lemma_read(bank, original, w.threads[lane], w.ideals[lane], reg, c);
     } else {
         assert(models(c, at, 0, Some(0real)));
     }

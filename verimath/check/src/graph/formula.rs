@@ -10,8 +10,13 @@ use vstd::prelude::*;
 
 verus! {
 
-pub open spec fn old_at(inp: &InputState) -> spec_fn(Cell) -> real {
-    |c: Cell| Storage::F32.decode(old_bits(inp, c.buffer as int, seq![c.index as int]))
+/// Cell identity is independent of its encoding. Interpret the original bits
+/// at each leaf with that buffer's declaration, never the accumulator format.
+pub open spec fn old_at(s: &OpSpec, inp: &InputState) -> spec_fn(Cell) -> real {
+    |c: Cell|
+        buffer_dtype_at(s, c.buffer as int).decode(
+            old_bits(inp, c.buffer as int, seq![c.index as int]),
+        )
 }
 
 /// The projection preserves typing and the defined real value. The original
@@ -20,7 +25,10 @@ pub open spec fn projects(s: &OpSpec, body: ValueId, i: u32, a: Affine) -> bool 
     &&& expr_sort(s, 1, Seq::empty(), &body) == Some(Sort::Real)
     &&& forall|inp: InputState| #[trigger]
         input_valid(s, &inp) ==> match eval_expr(s, &inp, seq![i as int], Seq::empty(), &body) {
-            Value::Real(n) => n.valid && abs(n.x) <= n.mag && n.x == affine::eval(a, old_at(&inp)),
+            Value::Real(n) => n.valid && abs(n.x) <= n.mag && n.x == affine::eval(
+                a,
+                old_at(s, &inp),
+            ),
             _ => false,
         }
 }
@@ -41,13 +49,13 @@ impl Slot {
         }
     }
 
-    spec fn represents(self, inp: &InputState, v: Value) -> bool {
+    spec fn represents(self, s: &OpSpec, inp: &InputState, v: Value) -> bool {
         match self {
             Slot::Unknown => false,
             Slot::Int(k) => v == Value::Int(k as int),
             Slot::Real(a) => v is Real && value_valid(v) && v->Real_0.x == affine::eval(
                 a,
-                old_at(inp),
+                old_at(s, inp),
             ),
         }
     }
@@ -57,6 +65,7 @@ impl Slot {
             &&& expr_sort(s, 1, sorts(env), &id) == Some(self.sort())
             &&& forall|inp: InputState, locals: Seq<Value>| #[trigger]
                 in_scope(s, env, &inp, locals) ==> self.represents(
+                    s,
                     &inp,
                     eval_expr(s, &inp, seq![i as int], locals, &id),
                 )
@@ -83,7 +92,7 @@ spec fn in_scope(s: &OpSpec, env: Seq<Slot>, inp: &InputState, locals: Seq<Value
     &&& input_valid(s, inp)
     &&& locals.len() == env.len()
     &&& forall|d: int|
-        0 <= d < locals.len() ==> env[env.len() - 1 - d].represents(inp, #[trigger] locals[d])
+        0 <= d < locals.len() ==> env[env.len() - 1 - d].represents(s, inp, #[trigger] locals[d])
 }
 
 proof fn lemma_project(s: &OpSpec, i: u32, id: ValueId, a: Affine)
@@ -94,6 +103,7 @@ proof fn lemma_project(s: &OpSpec, i: u32, id: ValueId, a: Affine)
 {
     assert(sorts(Seq::empty()) =~= Seq::<Sort>::empty());
     assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies Slot::Real(a).represents(
+        s,
         &inp,
         eval_expr(s, &inp, seq![i as int], Seq::empty(), &id),
     ) by {
@@ -112,23 +122,23 @@ spec fn prefix(s: &OpSpec, i: u32, slots: Seq<Slot>) -> bool {
 
 proof fn lemma_read(s: &OpSpec, i: u32, env: Seq<Slot>, id: ValueId, index: ValueId, c: Cell)
     requires
-        static_f32(s),
+        static_vectors(s),
         node_at(s.math.nodes@, id) == Some(Expr::Read { buf: c.buffer, index }),
         Slot::Int(c.index as i128).sound_in(s, i, env, index),
         c.buffer < s.domain.buffers@.len(),
         readable_buffer(s, c.buffer as int),
-        c.index < static_f32_len(s, c.buffer as int),
+        c.index < vector_len(s, c.buffer as int),
     ensures
         forall|inp: InputState, locals: Seq<Value>| #[trigger]
             in_scope(s, env, &inp, locals) ==> eval_expr(s, &inp, seq![i as int], locals, &id)
-                == Value::Real(exact(old_at(&inp)(c))),
+                == Value::Real(exact(old_at(s, &inp)(c))),
 {
     let b = c.buffer as int;
     assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
         in_scope(s, env, &inp, locals) implies eval_expr(s, &inp, seq![i as int], locals, &id)
-        == Value::Real(exact(old_at(&inp)(c))) by {
-        lemma_static_f32_shape(s, &inp, b);
-        lemma_static_f32_index(s, &inp, b, c.index as int);
+        == Value::Real(exact(old_at(s, &inp)(c))) by {
+        lemma_vector_shape(s, &inp, b);
+        lemma_vector_index(s, &inp, b, c.index as int);
         assert(buffer_input_ok(s, &inp, b));
         assert(eval_expr(s, &inp, seq![i as int], locals, &index) == Value::Int(c.index as int));
     }
@@ -254,7 +264,7 @@ fn step(
 ) -> (out: Slot)
     requires
         node_at(s.math.nodes@, id) == Some(op),
-        static_f32(s) ==> match op {
+        static_vectors(s) ==> match op {
             Expr::Read { index, .. } => left.sound_in(s, i, env, index),
             Expr::Binary { lhs, rhs, .. } => left.sound_in(s, i, env, lhs) && right.sound_in(
                 s,
@@ -265,8 +275,8 @@ fn step(
             _ => true,
         },
     ensures
-        static_f32(s) ==> out.sound_in(s, i, env, id),
-        static_f32(s) && out is Int ==> match op {
+        static_vectors(s) ==> out.sound_in(s, i, env, id),
+        static_vectors(s) && out is Int ==> match op {
             Expr::Binary { lhs, rhs, .. } => {
                 &&& left is Int && right is Int
                 &&& left.independent(s, i, lhs) && right.independent(s, i, rhs) ==> out.independent(
@@ -294,14 +304,14 @@ fn step(
             match &shape[0] {
                 Extent::Const { val } => {
                     assert forall|inp: InputState, locals: Seq<Value>|
-                        input_valid(s, &inp) && static_f32(s) implies #[trigger] eval_expr(
+                        input_valid(s, &inp) && static_vectors(s) implies #[trigger] eval_expr(
                         s,
                         &inp,
                         seq![i as int],
                         locals,
                         &id,
                     ) == Value::Int(*val as int) by {
-                        lemma_static_f32_shape(s, &inp, b as int);
+                        lemma_vector_shape(s, &inp, b as int);
                     }
                     Slot::Int(*val as i128)
                 },
@@ -318,7 +328,7 @@ fn step(
                 return Slot::Unknown;
             }
             let decl = &s.domain.buffers[b];
-            if !matches!(decl.dtype, Storage::F32) || decl.shape.len() != 1 {
+            if !matches!(decl.dtype, Storage::F32 | Storage::Bf16) || decl.shape.len() != 1 {
                 return Slot::Unknown;
             }
             let Extent::Const { val } = &decl.shape[0] else {
@@ -329,7 +339,7 @@ fn step(
             }
             let c = Cell { buffer: buf, index: k as u32 };
             proof {
-                if static_f32(s) {
+                if static_vectors(s) {
                     lemma_read(s, i, env, id, index, c);
                 }
             }
@@ -363,7 +373,7 @@ fn step(
                     match v {
                         Some(k) => {
                             proof {
-                                if static_f32(s) && left.independent(s, i, lhs)
+                                if static_vectors(s) && left.independent(s, i, lhs)
                                     && right.independent(s, i, rhs) {
                                     assert forall|scope: Seq<Slot>| #[trigger]
                                         Slot::Int(k).sound_in(s, i, scope, id) by {
@@ -388,7 +398,7 @@ fn step(
                         return Slot::Unknown;
                     };
                     assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
-                        in_scope(s, env, &inp, locals) && static_f32(s) implies match eval_expr(
+                        in_scope(s, env, &inp, locals) && static_vectors(s) implies match eval_expr(
                         s,
                         &inp,
                         seq![i as int],
@@ -397,7 +407,7 @@ fn step(
                     ) {
                         Value::Real(n) => n.valid && abs(n.x) <= n.mag && n.x == affine::eval(
                             v,
-                            old_at(&inp),
+                            old_at(s, &inp),
                         ),
                         _ => false,
                     } by {
@@ -419,9 +429,9 @@ fn prefix_step(s: &OpSpec, i: u32, slots: &[Slot]) -> (out: Slot)
     requires
         slots.len() < s.math.nodes.len(),
         slots.len() <= u32::MAX,
-        static_f32(s) ==> prefix(s, i, slots@),
+        static_vectors(s) ==> prefix(s, i, slots@),
     ensures
-        static_f32(s) ==> out.sound(s, i, ValueId { node: slots.len() as u32, output: 0 }),
+        static_vectors(s) ==> out.sound(s, i, ValueId { node: slots.len() as u32, output: 0 }),
 {
     let op = s.math.nodes[slots.len()];
     if !super::ordered(op, slots.len()) {
@@ -440,7 +450,7 @@ fn prefix_step(s: &OpSpec, i: u32, slots: &[Slot]) -> (out: Slot)
 /// projection is inconclusive, including integer or coefficient overflow.
 pub fn formula(s: &OpSpec, body: ValueId, i: u32) -> (out: Option<Affine>)
     ensures
-        graph_ordered(s.math.nodes@) && static_f32(s) ==> match out {
+        graph_ordered(s.math.nodes@) && static_vectors(s) ==> match out {
             Some(v) => projects(s, body, i, v),
             None => true,
         },
@@ -455,7 +465,7 @@ pub fn formula(s: &OpSpec, body: ValueId, i: u32) -> (out: Option<Affine>)
             end == body.node,
             end < s.math.nodes.len(),
             slots.len() <= end,
-            static_f32(s) ==> prefix(s, i, slots@),
+            static_vectors(s) ==> prefix(s, i, slots@),
         decreases end - slots.len(),
     {
         let value = prefix_step(s, i, &slots);
@@ -464,7 +474,7 @@ pub fn formula(s: &OpSpec, body: ValueId, i: u32) -> (out: Option<Affine>)
     match prefix_step(s, i, &slots) {
         Slot::Real(v) => {
             proof {
-                if static_f32(s) {
+                if static_vectors(s) {
                     lemma_project(s, i, body, v);
                 }
             }
@@ -496,6 +506,7 @@ proof fn lemma_at(
     if selected !is Unknown {
         assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
             in_scope(s, env, &inp, locals) implies selected.represents(
+            s,
             &inp,
             eval_expr(s, &inp, seq![i as int], locals, &id),
         ) by {
@@ -525,7 +536,7 @@ struct Entry {
 impl Entry {
     spec fn valid(self, s: &OpSpec) -> bool {
         &&& self.cost > 0
-        &&& static_f32(s) ==> Slot::Int(self.value).independent(
+        &&& static_vectors(s) ==> Slot::Int(self.value).independent(
             s,
             self.coordinate,
             ValueId { node: self.node, output: 0 },
@@ -582,8 +593,8 @@ fn visit<const N: usize>(
         final(memo).valid(s),
         old(memo).saved <= final(memo).saved <= old(memo).saved + out.1,
         final(env)@ == old(env)@,
-        static_f32(s) ==> out.0.sound_in(s, i, old(env)@, id),
-        static_f32(s) && !out.2 && out.0 is Int ==> out.0.independent(s, i, id),
+        static_vectors(s) ==> out.0.sound_in(s, i, old(env)@, id),
+        static_vectors(s) && !out.2 && out.0 is Int ==> out.0.independent(s, i, id),
         out.0 !is Unknown ==> out.1 > 0,
     decreases depth, 1nat,
 {
@@ -633,7 +644,7 @@ fn visit<const N: usize>(
             }
             let (selected, m, _) = visit(s, j as u32, value, budget - 1 - n, depth - 1, env, memo);
             proof {
-                if static_f32(s) {
+                if static_vectors(s) {
                     lemma_at(s, i, env@, id, selected, j as u32, value, index, extent);
                 }
             }
@@ -683,7 +694,7 @@ fn sort_visit(
         out.1 <= budget,
         final(env)@ == old(env)@,
         out.0 != Some(Sort::Bool),
-        static_f32(s) && out.0 is Some ==> expr_sort(s, 1, sorts(old(env)@), &id) == out.0,
+        static_vectors(s) && out.0 is Some ==> expr_sort(s, 1, sorts(old(env)@), &id) == out.0,
     decreases depth,
 {
     if budget == 0 || depth == 0 {
@@ -727,7 +738,8 @@ fn sort_visit(
             used += n;
             let b = buf as usize;
             if matches!(a, Some(Sort::Int)) && b < s.domain.buffers.len() && b
-                < s.effects.access.len() && matches!(s.domain.buffers[b].dtype, Storage::F32)
+                < s.effects.access.len()
+                && matches!(s.domain.buffers[b].dtype, Storage::F32 | Storage::Bf16)
                 && matches!(s.effects.access[b], Access::In | Access::InOut) {
                 Some(Sort::Real)
             } else {
@@ -824,7 +836,7 @@ proof fn lemma_bind(
 )
     requires
         in_scope(s, env, inp, locals),
-        acc is Some ==> Slot::Real(acc->Some_0).represents(inp, v),
+        acc is Some ==> Slot::Real(acc->Some_0).represents(s, inp, v),
     ensures
         in_scope(
             s,
@@ -844,6 +856,7 @@ proof fn lemma_bind(
     };
     let stack = frame(env, k, acc);
     assert forall|d: int| 0 <= d < inner.len() implies stack[stack.len() - 1 - d].represents(
+        s,
         inp,
         #[trigger] inner[d],
     ) by {
@@ -884,7 +897,7 @@ spec fn suffix(
 ) -> bool {
     forall|inp: InputState, locals: Seq<Value>| #[trigger]
         in_scope(s, env, &inp, locals) ==> exists|v: Value|
-            Slot::Real(acc).represents(&inp, v) && #[trigger] eval_steps(
+            Slot::Real(acc).represents(s, &inp, v) && #[trigger] eval_steps(
                 s,
                 s.math.nodes@,
                 &inp,
@@ -946,7 +959,7 @@ proof fn lemma_start(
     };
     assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
         in_scope(s, env, &inp, locals) implies exists|v: Value|
-        Slot::Real(acc).represents(&inp, v) && #[trigger] eval_steps(
+        Slot::Real(acc).represents(s, &inp, v) && #[trigger] eval_steps(
             s,
             s.math.nodes@,
             &inp,
@@ -966,7 +979,7 @@ proof fn lemma_start(
                 eval_expr(s, &inp, p, seq![Value::Int(l as int)] + locals, &body)
             },
         };
-        assert(Slot::Real(acc).represents(&inp, v));
+        assert(Slot::Real(acc).represents(s, &inp, v));
         assert(eval_steps(s, s.math.nodes@, &inp, p, locals, reduction(seed), body, k, h as int, v)
             == eval_expr(s, &inp, p, locals, &id));
     }
@@ -1063,7 +1076,7 @@ proof fn lemma_advance(
     hide(eval_node);
     assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
         in_scope(s, env, &inp, locals) implies exists|w: Value|
-        Slot::Real(next).represents(&inp, w) && #[trigger] eval_steps(
+        Slot::Real(next).represents(s, &inp, w) && #[trigger] eval_steps(
             s,
             s.math.nodes@,
             &inp,
@@ -1077,7 +1090,7 @@ proof fn lemma_advance(
         ) == eval_expr(s, &inp, seq![i as int], locals, &id) by {
         let p = seq![i as int];
         let v = choose|v: Value|
-            Slot::Real(acc).represents(&inp, v) && #[trigger] eval_steps(
+            Slot::Real(acc).represents(s, &inp, v) && #[trigger] eval_steps(
                 s,
                 s.math.nodes@,
                 &inp,
@@ -1108,13 +1121,13 @@ proof fn lemma_advance(
             seq![Value::Int(k as int)] + locals
         };
         let t = eval_expr(s, &inp, p, inner, &body);
-        assert(Slot::Real(term).represents(&inp, t));
+        assert(Slot::Real(term).represents(s, &inp, t));
         let w = if seed is Some {
             t
         } else {
             value_add(v, t)
         };
-        assert(Slot::Real(next).represents(&inp, w));
+        assert(Slot::Real(next).represents(s, &inp, w));
         lemma_unroll(s, &inp, p, locals, seed, body, k as int, h as int, v, t, w);
         assert(eval_steps(
             s,
@@ -1150,11 +1163,12 @@ proof fn lemma_exit(
     hide(eval_node);
     assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
         in_scope(s, env, &inp, locals) implies Slot::Real(acc).represents(
+        s,
         &inp,
         eval_expr(s, &inp, seq![i as int], locals, &id),
     ) by {
         let v = choose|v: Value|
-            Slot::Real(acc).represents(&inp, v) && #[trigger] eval_steps(
+            Slot::Real(acc).represents(s, &inp, v) && #[trigger] eval_steps(
                 s,
                 s.math.nodes@,
                 &inp,
@@ -1194,7 +1208,7 @@ fn iterate<const N: usize>(
         final(memo).valid(s),
         old(memo).saved <= final(memo).saved <= old(memo).saved + out.1,
         final(env)@ == old(env)@,
-        static_f32(s) ==> out.0.sound_in(s, i, old(env)@, id),
+        static_vectors(s) ==> out.0.sound_in(s, i, old(env)@, id),
         out.1 > 0,
     decreases depth, 0nat,
 {
@@ -1239,7 +1253,7 @@ fn iterate<const N: usize>(
         l + 1
     };
     proof {
-        if static_f32(s) {
+        if static_vectors(s) {
             lemma_start(s, i, env@, id, lo, hi, seed, body, l, h, acc);
         }
     }
@@ -1268,11 +1282,11 @@ fn iterate<const N: usize>(
             old(memo).saved + budget <= u32::MAX,
             l <= k <= h,
             seed is None ==> l < k,
-            static_f32(s) ==> suffix(s, i, env@, id, seed, body, k as int, h as int, acc),
-            static_f32(s) && (l < k || l == h) ==> expr_sort(s, 1, sorts(env@), &id) == Some(
+            static_vectors(s) ==> suffix(s, i, env@, id, seed, body, k as int, h as int, acc),
+            static_vectors(s) && (l < k || l == h) ==> expr_sort(s, 1, sorts(env@), &id) == Some(
                 Sort::Real,
             ),
-            static_f32(s) && seed is Some ==> {
+            static_vectors(s) && seed is Some ==> {
                 &&& node_at(s.math.nodes@, id) == Some(loop_node(lo, hi, seed, body))
                 &&& expr_sort(s, 1, sorts(env@), &lo) == Some(Sort::Int)
                 &&& expr_sort(s, 1, sorts(env@), &hi) == Some(Sort::Int)
@@ -1315,7 +1329,7 @@ fn iterate<const N: usize>(
             sum
         };
         proof {
-            if static_f32(s) {
+            if static_vectors(s) {
                 lemma_advance(s, i, env@, id, seed, body, k, h, acc, term, next);
             }
         }
@@ -1323,7 +1337,7 @@ fn iterate<const N: usize>(
         k += 1;
     }
     proof {
-        if static_f32(s) {
+        if static_vectors(s) {
             lemma_exit(s, i, env@, id, seed, body, h as int, acc);
         }
     }
@@ -1340,7 +1354,7 @@ fn iterate<const N: usize>(
 pub fn project(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (Option<Affine>, u32, bool))
     ensures
         out.1 <= budget,
-        static_f32(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
+        static_vectors(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
 {
     let (value, _, scoped, used) = project_with::<0>(s, body, i, budget);
     (value, used, scoped)
@@ -1357,7 +1371,7 @@ pub fn project_shared(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (
 ))
     ensures
         out.1 <= out.3 <= budget,
-        static_f32(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
+        static_vectors(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
 {
     project_with::<32>(s, body, i, budget)
 }
@@ -1370,7 +1384,7 @@ fn project_with<const N: usize>(s: &OpSpec, body: ValueId, i: u32, budget: u32) 
 ))
     ensures
         out.1 <= out.3 <= budget,
-        static_f32(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
+        static_vectors(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
 {
     if body.output != 0 || body.node as usize >= s.math.nodes.len() || budget == 0 {
         return (None, 0, false, 0);
@@ -1382,7 +1396,7 @@ fn project_with<const N: usize>(s: &OpSpec, body: ValueId, i: u32, budget: u32) 
     match slot {
         Slot::Real(v) => {
             proof {
-                if static_f32(s) {
+                if static_vectors(s) {
                     lemma_project(s, i, body, v);
                 }
             }
@@ -1473,6 +1487,42 @@ mod tests {
             _ => panic!("sharing changed projection success at budget {budget}"),
         }
         (shared, actual)
+    }
+
+    #[test]
+    fn mixed_product_retains_both_original_cells() {
+        let mut s = graph(vec![
+            Expr::Coord { axis: 0 },
+            Expr::Read {
+                buf: 0,
+                index: id(0),
+            },
+            Expr::Read {
+                buf: 1,
+                index: id(0),
+            },
+            binary(BinaryOp::Mul, 1, 2),
+        ]);
+        s.domain.buffers[0].dtype = Storage::Bf16;
+        let (value, _) = compare_walks(&s, 3, 6, 32);
+        let left = affine::variable(Cell {
+            buffer: 0,
+            index: 6,
+        });
+        let right = affine::variable(Cell {
+            buffer: 1,
+            index: 6,
+        });
+        assert!(affine::equivalent(
+            value.unwrap(),
+            affine::mul(left, right).unwrap()
+        ));
+        assert!(compare_walks(&s, 3, 7, 32).0.is_none());
+        s.effects.access[0] = Access::Out;
+        assert!(compare_walks(&s, 3, 6, 32).0.is_none());
+        s.effects.access[0] = Access::In;
+        s.domain.buffers[0].dtype = Storage::U16;
+        assert!(compare_walks(&s, 3, 6, 32).0.is_none());
     }
 
     #[test]

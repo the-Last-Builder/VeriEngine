@@ -217,11 +217,11 @@ proof fn lemma_zero_binding(s: &OpSpec, l: &CoreLaunch)
         f32_abi_valid(s, l),
     ensures
         exists|base: ThreadContext, mem: Map<int, int>|
-            f32_binding(s, &static_f32_zero_input(s), l.params@, base, mem),
+            f32_binding(s, &vector_zero_input(s), l.params@, base, mem),
 {
     hide(f32_binding);
-    lemma_static_f32_nonempty(s);
-    let inp = static_f32_zero_input(s);
+    lemma_vector_nonempty(s);
+    let inp = vector_zero_input(s);
     lemma_realization(s, l, &inp);
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
         kernel_binding(s, l, &inp, base, mem);
