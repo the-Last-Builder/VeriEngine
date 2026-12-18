@@ -1,0 +1,139 @@
+//! Pay all but the last high byte, retry, then pay exactly that byte.
+use super::*;
+use credit::Fragment;
+
+verus! {
+
+pub(super) open spec fn arrival(a: Fetch) -> Step {
+    let s = spec_with_pc(a.thread(), a.thread().pc + 1);
+    Step::Arrive(s, spec_with_pc(s, s.pc + 1))
+}
+
+pub(super) open spec fn fragment(a: Fetch, lo: int, hi: int) -> Fragment {
+    Fragment {
+        ticket: Ticket { issuer: a.ctx().coords, ordinal: 0, address: 144, generation: 0 },
+        bytes: set_int_range(lo, hi),
+    }
+}
+
+pub(super) open spec fn history_of(a: Fetch) -> Seq<Step> {
+    seq![
+        a.step(),
+        arrival(a),
+        Step::Complete(fragment(a, 0, 15)),
+        Step::Complete(fragment(a, 15, 16)),
+    ]
+}
+
+proof fn replay(g: Projection, a: Fetch, q: Request)
+    requires
+        issued_at(g, a, q),
+    ensures
+        ({
+            let h = history_of(a);
+            let pre = h.take(3);
+            let x = reached(g, pre)->Some_0;
+            &&& complete(g, h) && reached(g, pre) == Some(x)
+            &&& x.phase.generation == 0 && x.phase.debt == 1 && x.phase.pending == 0
+                && x.phase.observed
+            &&& x.loads[0].due == set_int_range(15, 16) && credit::outstanding(x.loads) == 1
+            &&& history::paid(pre, 0) == (set_int_range(0, 15), 15nat)
+        }),
+{
+    hide(Fetch::request);
+    hide(tile::request);
+    hide(Request::supported);
+    hide(payload::permitted);
+    hide(publication::available);
+    hide(placement::binding);
+    hide(credit::issue_load);
+    hide(wait_layout);
+    let x = lemma_issue(g, a, q);
+    let first = seq![a.step()];
+    let t = spec_with_pc(a.thread(), 10);
+    assert(spec_state_well_formed(t));
+    assert(resolve_target(&g.launch, g.placement, t, target()) == Some(144int));
+    assert(phase::arrival(&g.launch, g.placement, t, g.lines[10]->Inst_inst, 144) == Some(
+        phase::Change::Arrive(16),
+    ));
+    let expect = first.push(arrival(a));
+    assert(expect.drop_last() =~= first);
+    let y = reached(g, expect)->Some_0;
+    assert(reached(g, expect) == Some(y) && y.phase.pending == 0 && y.phase.debt == 16);
+    let f = fragment(a, 0, 15);
+    let last = fragment(a, 15, 16);
+    lemma_int_range(0, 16);
+    lemma_int_range(0, 15);
+    lemma_int_range(15, 16);
+    assert(f.bytes.subset_of(y.loads[0].due));
+    assert(credit::enabled(y, f));
+    let h = history_of(a);
+    let pre = h.take(3);
+    assert(pre.drop_last() =~= expect);
+    let z = reached(g, pre)->Some_0;
+    assert(reached(g, pre) == Some(z) && z.phase.debt == 1);
+    assert(z.loads[0].due =~= last.bytes);
+    assert(!credit::enabled(z, f)) by {
+        assert(f.bytes.contains(0) && !z.loads[0].due.contains(0));
+    }
+    assert(credit::enabled(z, last));
+    assert(h.drop_last() =~= pre);
+    assert(reached(g, h) is Some);
+    reveal_with_fuel(suffix, 5);
+    assert(complete(g, h));
+    let cut = lemma_prefix(g, h, 3);
+    assert(cut == z && credit::outstanding(z.loads) == 1);
+    assert(history::paid(expect, 0) == (Set::<int>::empty(), 0nat));
+    assert(history::paid(pre, 0).0 =~= f.bytes);
+}
+
+pub(super) proof fn split(g: Projection, a: Fetch, q: Request) -> (h: Seq<Step>)
+    requires
+        issued_at(g, a, q),
+    ensures
+        h == history_of(a),
+        complete(g, h),
+        history::paid(h, 0) == (set_int_range(0, 16), 16nat),
+{
+    hide(Fetch::request);
+    hide(tile::request);
+    hide(Request::supported);
+    hide(payload::permitted);
+    hide(history::replay);
+    hide(history::paid);
+    hide(suffix);
+    hide(placement::binding);
+    hide(phase::poll);
+    hide(wait_layout);
+    replay(g, a, q);
+    let h = history_of(a);
+    let t = spec_with_pc(a.thread(), 10);
+    let s = spec_with_pc(t, t.pc + 1);
+    assert(h[1] == Step::Arrive(t, s) && s.pc == 11);
+    assert(spec_state_well_formed(s) && pred().id < s.p.len());
+    assert(resolve_target(&g.launch, g.placement, s, target()) == Some(144int));
+    assert(resolve_parity(s, parity()) == Some(0int));
+    let x = lemma_wait(g, a, q, h, 3, 0, s, target(), parity(), pred(), true);
+    assert(phase::poll(&g.launch, g.placement, g.lines, a.ctx(), s, x.phase, true) is None);
+    lemma_wait(g, a, q, h, 3, 0, s, target(), parity(), pred(), false);
+    let back = phase::poll(&g.launch, g.placement, g.lines, a.ctx(), s, x.phase, false);
+    assert(back == Some((x.phase, spec_set_p(s, 0, false))));
+    let retry = back->Some_0.1;
+    assert(retry.pc == 11 && spec_current_p(retry, pred()) == Ok(false));
+    assert(spec_state_well_formed(retry));
+    assert(resolve_target(&g.launch, g.placement, retry, target()) == Some(144int));
+    assert(resolve_parity(retry, parity()) == Some(0int));
+    let y = lemma_paid(g, a, q, h);
+    assert(y.loads[0].ticket == fragment(a, 15, 16).ticket && y.loads[0].pc == 9);
+    assert(y.loads[0].request == q && y.loads[0].due == Set::<int>::empty());
+    assert(h.take(4) =~= h);
+    lemma_wait(g, a, q, h, 4, 0, retry, target(), parity(), pred(), true);
+    let done = phase::poll(&g.launch, g.placement, g.lines, a.ctx(), retry, y.phase, true);
+    assert(done == Some(
+        (phase::Phase { generation: 1, ..g.initial }, spec_with_pc(spec_set_p(retry, 0, true), 14)),
+    ));
+    assert(spec_current_p(done->Some_0.1, pred()) == Ok(true));
+    h
+}
+
+} // verus!

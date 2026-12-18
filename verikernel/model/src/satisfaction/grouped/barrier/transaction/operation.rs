@@ -21,6 +21,8 @@ use tile::{
 };
 use vstd::set_lib::*;
 
+mod controls;
+
 verus! {
 
 /// End of the actual post-fence dispatch prefix, before advancing the requester.
