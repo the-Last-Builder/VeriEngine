@@ -254,8 +254,9 @@ impl Shared {
         requires
             old(self).valid(),
         ensures
+            final(self).valid(),
             ok ==> {
-                &&& final(self).valid() && available(old(self).view(), key, k, false)
+                &&& available(old(self).view(), key, k, false)
                 &&& final(self).view() == old(self).view().insert(
                     key,
                     Line { generation: k, read: false, data },
@@ -288,9 +289,10 @@ impl Shared {
         requires
             old(self).valid(),
         ensures
+            final(self).valid(),
             out is Some ==> {
                 let m = old(self).view();
-                &&& final(self).valid() && available(m, key, k, true)
+                &&& available(m, key, k, true)
                 &&& m.dom().contains(key) && out == Some(m[key].data)
                 &&& final(self).view() == m.insert(
                     key,
@@ -314,22 +316,40 @@ impl Shared {
         Some(self.lines[i].data)
     }
 
+    fn layout(keys: &[Key], store: bool) -> (ok: bool)
+        ensures
+            ok ==> rows::layout(keys@, store),
+    {
+        if !rows::valid_layout(keys, store) {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < 32
+            invariant
+                rows::layout(keys@, store),
+                i <= 32,
+            decreases 32 - i,
+        {
+            let offset = keys[i].1;
+            if offset % 16 != 0 || offset as u64 + 16 > u32::MAX as u64 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
     /// On refusal the caller discards the unfinished CTA, including this ledger.
     pub fn store(&mut self, keys: &[Key], data: &[[Float; 8]], k: usize) -> (ok: bool)
         requires
             old(self).valid(),
-            rows::layout(keys@, true),
-            data.len() == 32,
         ensures
-            ok ==> final(self).valid() && transfer(
-                old(self).view(),
-                final(self).view(),
-                keys@,
-                data@,
-                k,
-                false,
-            ),
+            final(self).valid(),
+            ok ==> transfer(old(self).view(), final(self).view(), keys@, data@, k, false),
     {
+        if data.len() != 32 || !Self::layout(keys, true) {
+            return false;
+        }
         let mut i = 0usize;
         while i < 32
             invariant
@@ -354,9 +374,9 @@ impl Shared {
     pub fn load(&mut self, keys: &[Key], k: usize) -> (res: Option<Vec<[Float; 8]>>)
         requires
             old(self).valid(),
-            rows::layout(keys@, false),
         ensures
-            res is Some ==> final(self).valid() && transfer(
+            final(self).valid(),
+            res is Some ==> transfer(
                 old(self).view(),
                 final(self).view(),
                 keys@,
@@ -365,6 +385,9 @@ impl Shared {
                 true,
             ),
     {
+        if !Self::layout(keys, false) {
+            return None;
+        }
         let mut rows = Vec::with_capacity(32);
         while rows.len() < 32
             invariant
@@ -408,6 +431,37 @@ mod tests {
                 )
             })
         })
+    }
+
+    #[test]
+    fn malformed_rows_are_rejected_before_touching_the_image() {
+        let a = keys(4);
+        let data = data(0);
+        let mut s = Shared::empty();
+        let mut extra = a.to_vec();
+        extra.push((4, 512));
+        for bad in [&a[..0], &a[..31], extra.as_slice()] {
+            assert!(!s.store(bad, &data, 0));
+            assert!(s.load(bad, 0).is_none());
+        }
+        let mut too_many = data.to_vec();
+        too_many.push(data[0]);
+        for bad in [&data[..0], &data[..31], too_many.as_slice()] {
+            assert!(!s.store(&a, bad, 0));
+        }
+        for tail in [(5, 512), (4, 8), (4, 513), (4, u32::MAX - 15), a[0]] {
+            let mut bad = a;
+            bad[31] = tail;
+            assert!(!s.store(&bad, &data, 0));
+        }
+        // A malformed last provider must not reserve an otherwise valid prefix.
+        assert!(s.store(&a, &data, 0));
+        assert!(s.store(&keys(5), &data, 0));
+        let mut mixed = a;
+        mixed[31].0 = 5;
+        assert!(s.load(&mixed, 1).is_none());
+        assert!(s.load(&extra, 1).is_none());
+        assert!(s.store(&a, &data, 1));
     }
 
     #[test]
