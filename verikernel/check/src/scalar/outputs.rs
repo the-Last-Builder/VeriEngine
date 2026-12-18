@@ -1,0 +1,607 @@
+//! Compare the final image in buffer order, not store order. Protection
+//! removes a store obligation, never a formula or precision obligation.
+use super::compare::{self, Mismatch};
+use super::coverage::*;
+use super::float::Float;
+use super::image;
+use verikernel_model::effects::*;
+use verikernel_model::ideal::*;
+use verikernel_model::launch::CoreParamDecl;
+use verikernel_model::operational::*;
+use verimath_check::graph::{domain::*, formula::formula, *};
+use verimath_check::numerics::affine::Cell;
+use verimath_model::opspec::expr::*;
+use verimath_model::opspec::semantics::*;
+use verimath_model::opspec::tensor::*;
+use verimath_model::opspec::value::*;
+use verimath_model::opspec::*;
+use vstd::prelude::*;
+
+verus! {
+
+/// A failed comparison locates an obligation, not a counterexample input.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Issue {
+    Unsupported,
+    Budget { buffer: u32 },
+    Mismatch { cell: Cell, mismatch: Mismatch },
+}
+
+// A comparison also establishes typing and definedness. When investigating
+// a mismatch, the formula-only path needs those two facts without equality.
+spec fn projection(ledger: Option<(&Vec<Cell>, &Vec<Float>)>) -> Option<(Seq<Cell>, Seq<Float>)> {
+    match ledger {
+        Some((w, f)) => Some((w@, f@)),
+        None => None,
+    }
+}
+
+spec fn compared(s: &OpSpec, w: Seq<Cell>, f: Seq<Float>, c: Cell, body: ValueId) -> bool {
+    exists|x: Float| #[trigger] image::value(w, f, c, x) && compare::proved(s, c, body, x)
+}
+
+spec fn checked(s: &OpSpec, data: Option<(Seq<Cell>, Seq<Float>)>, c: Cell, body: ValueId) -> bool {
+    &&& out_or_inout_at(s, c.buffer as int) ==> output_def_well_formed(s, c.buffer, &body)
+    &&& forall|inp: InputState| #[trigger]
+        input_valid(s, &inp) ==> reference_value_defined(
+            Storage::F32,
+            eval_expr(s, &inp, seq![c.index as int], Seq::empty(), &body),
+        )
+    &&& match data {
+        Some((w, f)) => compared(s, w, f, c, body),
+        None => true,
+    }
+}
+
+spec fn all_checked(s: &OpSpec, data: Option<(Seq<Cell>, Seq<Float>)>) -> bool {
+    forall|i: int|
+        0 <= i < s.math.outputs@.len() ==> {
+            let o = #[trigger] s.math.outputs@[i];
+            &&& o.target < s.domain.buffers@.len()
+            &&& forall|c: Cell|
+                c.buffer == o.target && c.index < static_f32_len(s, o.target as int)
+                    ==> #[trigger] checked(s, data, c, o.body)
+        }
+}
+
+pub closed spec fn verified(s: &OpSpec, w: Seq<Cell>, f: Seq<Float>) -> bool {
+    all_checked(s, Some((w, f)))
+}
+
+// Charge all extents before interpreting even the first formula. With a
+// store ledger, each protected original contributes one additional visit.
+fn budget(s: &OpSpec, slots: &[Option<usize>], capacity: usize, by_stores: bool) -> (res: Result<
+    (),
+    Issue,
+>)
+    ensures
+        res is Ok ==> static_f32(s) && slots.len() == s.domain.buffers@.len(),
+        res is Ok ==> forall|b: int|
+            0 <= b < slots.len() ==> match #[trigger] slots@[b] {
+                Some(i) => i < s.math.outputs@.len() && s.math.outputs@[i as int].target == b,
+                None => true,
+            },
+{
+    if slots.len() != s.domain.buffers.len() || slots.len() != s.effects.null_slot_protected.len()
+        || !supports_static_f32(s) {
+        return Err(Issue::Unsupported);
+    }
+    let mut left = capacity as u64;
+    let mut b = 0;
+    while b < slots.len()
+        invariant
+            static_f32(s),
+            b <= slots.len() == s.domain.buffers.len() == s.effects.null_slot_protected.len(),
+            forall|j: int|
+                0 <= j < b ==> match #[trigger] slots@[j] {
+                    Some(i) => i < s.math.outputs@.len() && s.math.outputs@[i as int].target == j,
+                    None => true,
+                },
+        decreases slots.len() - b,
+    {
+        if let Some(i) = slots[b] {
+            if i >= s.math.outputs.len() || s.math.outputs[i].target as usize != b {
+                return Err(Issue::Unsupported);
+            }
+            proof {
+                assert(static_f32_buffer(&s.domain.buffers@[b as int]));
+            }
+            let Extent::Const { val } = &s.domain.buffers[b].shape[0] else {
+                return Err(Issue::Unsupported);
+            };
+            let count = if by_stores && s.effects.null_slot_protected[b] {
+                *val - 1
+            } else {
+                *val
+            };
+            if count > left {
+                return Err(Issue::Budget { buffer: b as u32 });
+            }
+            left -= count;
+        }
+        b += 1;
+    }
+    Ok(())
+}
+
+fn check_buffer(
+    s: &OpSpec,
+    ledger: Option<(&Vec<Cell>, &Vec<Float>)>,
+    buffer: u32,
+    body: ValueId,
+) -> (res: Result<(), Issue>)
+    requires
+        static_f32(s),
+        buffer < s.domain.buffers@.len(),
+    ensures
+        res is Ok && graph_ordered(s.math.nodes@) && numerics_well_formed(s) ==> forall|c: Cell|
+            c.buffer == buffer && c.index < static_f32_len(s, buffer as int) ==> #[trigger] checked(
+                s,
+                projection(ledger),
+                c,
+                body,
+            ),
+{
+    proof {
+        assert(static_f32_buffer(&s.domain.buffers@[buffer as int]));
+    }
+    let Extent::Const { val } = &s.domain.buffers[buffer as usize].shape[0] else {
+        return Err(Issue::Unsupported);
+    };
+    let mut j = 0u64;
+    while j < *val
+        invariant
+            static_f32(s),
+            buffer < s.domain.buffers@.len(),
+            j <= *val == static_f32_len(s, buffer as int) <= 4294967296,
+            graph_ordered(s.math.nodes@) && numerics_well_formed(s) ==> forall|c: Cell|
+                c.buffer == buffer && c.index < j ==> #[trigger] checked(
+                    s,
+                    projection(ledger),
+                    c,
+                    body,
+                ),
+        decreases *val - j,
+    {
+        let cell = Cell { buffer, index: j as u32 };
+        if let Some((w, f)) = ledger {
+            let Some(x) = image::lookup(w, f, cell) else {
+                return Err(Issue::Unsupported);
+            };
+            if let Err(mismatch) = compare::compare(s, cell, body, x) {
+                return Err(Issue::Mismatch { cell, mismatch });
+            }
+            proof {
+                if graph_ordered(s.math.nodes@) && numerics_well_formed(s) {
+                    assert(declared(s, cell));
+                    assert(compared(s, w@, f@, cell, body));
+                    assert(checked(s, projection(ledger), cell, body)) by {
+                        assert forall|inp: InputState| #[trigger]
+                            input_valid(s, &inp) implies reference_value_defined(
+                            Storage::F32,
+                            eval_expr(s, &inp, seq![cell.index as int], Seq::empty(), &body),
+                        ) by {
+                            compare::lemma_defined(s, &inp, cell, body, x);
+                            assert(static_f32_buffer(&s.domain.buffers@[buffer as int]));
+                        }
+                    }
+                }
+            }
+        } else {
+            if formula(s, body, cell.index).is_none() {
+                return Err(Issue::Unsupported);
+            }
+            proof {
+                if graph_ordered(s.math.nodes@) {
+                    assert(static_f32_buffer(&s.domain.buffers@[buffer as int]));
+                    assert(checked(s, projection(ledger), cell, body));
+                }
+            }
+        }
+        j += 1;
+    }
+    Ok(())
+}
+
+// Reconstruct the rank-one coordinate shared by the definedness and
+// final-image arguments.
+proof fn lemma_cell(
+    s: &OpSpec,
+    inp: &InputState,
+    data: Option<(Seq<Cell>, Seq<Float>)>,
+    i: int,
+    p: Shape,
+)
+    requires
+        static_f32(s),
+        all_checked(s, data),
+        0 <= i < s.math.outputs@.len(),
+        inside(buffer_shape(s, inp, s.math.outputs@[i].target as int), p),
+    ensures
+        ({
+            let o = s.math.outputs@[i];
+            let c = Cell { buffer: o.target, index: p[0] as u32 };
+            &&& p == seq![c.index as int]
+            &&& checked(s, data, c, o.body)
+        }),
+{
+    let o = s.math.outputs@[i];
+    let c = Cell { buffer: o.target, index: p[0] as u32 };
+    lemma_static_f32_shape(s, inp, o.target as int);
+    assert(0 <= p[0] < static_f32_len(s, o.target as int));
+    assert(p =~= seq![c.index as int]);
+    assert(checked(s, data, c, o.body));
+}
+
+proof fn lemma_defined(s: &OpSpec, inp: &InputState, data: Option<(Seq<Cell>, Seq<Float>)>)
+    requires
+        static_f32(s),
+        all_checked(s, data),
+        input_valid(s, inp),
+    ensures
+        outputs_defined(s, inp),
+{
+    hide(input_valid);
+    hide(compare::proved);
+    assert forall|i: int| 0 <= i < s.math.outputs@.len() implies {
+        let o = #[trigger] s.math.outputs@[i];
+        let b = o.target as int;
+        let sh = buffer_shape(s, inp, b);
+        &&& b < s.domain.buffers@.len()
+        &&& positive(sh)
+        &&& forall|p: Shape| #[trigger]
+            inside(sh, p) ==> reference_value_defined(
+                s.domain.buffers@[b].dtype,
+                eval_expr(s, inp, p, Seq::empty(), &o.body),
+            )
+    } by {
+        let o = s.math.outputs@[i];
+        let b = o.target as int;
+        lemma_static_f32_shape(s, inp, b);
+        assert forall|p: Shape| #[trigger]
+            inside(buffer_shape(s, inp, b), p) implies reference_value_defined(
+            s.domain.buffers@[b].dtype,
+            eval_expr(s, inp, p, Seq::empty(), &o.body),
+        ) by {
+            lemma_cell(s, inp, data, i, p);
+            assert(static_f32_buffer(&s.domain.buffers@[b]));
+        }
+    }
+}
+
+proof fn lemma_valid(s: &OpSpec, slots: Seq<Option<usize>>, data: Option<(Seq<Cell>, Seq<Float>)>)
+    requires
+        indexed(s, slots),
+        numerics_well_formed(s),
+        static_f32(s),
+        all_checked(s, data),
+    ensures
+        spec_valid(s),
+{
+    // Every extent is positive. The first coordinate supplies typing even
+    // when that coordinate is protected and no legal input is known yet.
+    assert forall|i: int| 0 <= i < s.math.outputs@.len() implies {
+        let o = #[trigger] s.math.outputs@[i];
+        output_def_well_formed(s, o.target, &o.body)
+    } by {
+        let o = s.math.outputs@[i];
+        let c = Cell { buffer: o.target, index: 0 };
+        assert(static_f32_buffer(&s.domain.buffers@[o.target as int]));
+        assert(checked(s, data, c, o.body));
+        assert(out_or_inout_at(s, o.target as int));
+    }
+    lemma_indexed_math(s, slots);
+    lemma_static_f32_domain(s);
+    lemma_static_f32_nonempty(s);
+    assert forall|inp: InputState|
+        domain_assumptions(s, &inp) && constraints_hold(s, &inp) implies outputs_defined(
+        s,
+        &inp,
+    ) by {
+        lemma_defined(s, &inp, data);
+    }
+}
+
+/// Use the inverse output table to select the formula for each buffer.
+/// Coverage and the relation to a concrete image are separate obligations.
+pub fn check(s: &OpSpec, slots: &Vec<Option<usize>>, w: &Vec<Cell>, f: &Vec<Float>) -> (res: Result<
+    (),
+    Issue,
+>)
+    ensures
+        res is Ok && indexed(s, slots@) && numerics_well_formed(s) && static_f32(s) ==> spec_valid(
+            s,
+        ) && verified(s, w@, f@),
+{
+    walk(s, slots, Some((w, f)), w.len())
+}
+
+/// Prove specification validity independently of candidate results.
+/// Capacity counts all writable coordinates, including protected originals.
+pub fn valid(s: &OpSpec, slots: &Vec<Option<usize>>, capacity: usize) -> (ok: bool)
+    ensures
+        ok && indexed(s, slots@) && numerics_well_formed(s) && static_f32(s) ==> spec_valid(s),
+{
+    walk(s, slots, None, capacity).is_ok()
+}
+
+fn walk(
+    s: &OpSpec,
+    slots: &[Option<usize>],
+    ledger: Option<(&Vec<Cell>, &Vec<Float>)>,
+    capacity: usize,
+) -> (res: Result<(), Issue>)
+    ensures
+        res is Ok && indexed(s, slots@) && numerics_well_formed(s) && static_f32(s) ==> spec_valid(
+            s,
+        ) && all_checked(s, projection(ledger)),
+{
+    budget(s, slots, capacity, ledger.is_some())?;
+    let mut b = 0;
+    while b < slots.len()
+        invariant
+            static_f32(s),
+            b <= slots.len() == s.domain.buffers.len(),
+            forall|j: int|
+                0 <= j < slots.len() ==> match #[trigger] slots@[j] {
+                    Some(i) => i < s.math.outputs@.len() && s.math.outputs@[i as int].target == j,
+                    None => true,
+                },
+            indexed(s, slots@) && numerics_well_formed(s) ==> forall|i: int|
+                0 <= i < s.math.outputs@.len() ==> {
+                    let o = #[trigger] s.math.outputs@[i];
+                    o.target < b ==> forall|c: Cell|
+                        c.buffer == o.target && c.index < static_f32_len(s, o.target as int)
+                            ==> #[trigger] checked(s, projection(ledger), c, o.body)
+                },
+        decreases slots.len() - b,
+    {
+        if let Some(i) = slots[b] {
+            let o = &s.math.outputs[i];
+            check_buffer(s, ledger, o.target, o.body)?;
+        }
+        b += 1;
+    }
+    proof {
+        if indexed(s, slots@) && numerics_well_formed(s) {
+            assert(all_checked(s, projection(ledger)));
+            lemma_valid(s, slots@, projection(ledger));
+        }
+    }
+    Ok(())
+}
+
+/// The same word supplies the ideal and numeric evidence. A protected
+/// InOut zero is readable from the original image rather than a store.
+pub proof fn lemma_image(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    initial: Map<int, int>,
+    state: ThreadState,
+    v: IdealValues,
+    events: Seq<MemoryEvent>,
+    w: Seq<Cell>,
+    f: Seq<Float>,
+)
+    requires
+        spec_valid(s),
+        static_f32(s),
+        verified(s, w, f),
+        f32_binding(s, inp, params, ctx, initial),
+        covered(s, w),
+        image::represented(s, inp, ctx, state, v, w, f),
+    ensures
+        ideal_image_matches(s, inp, ctx, state, v),
+        outputs_numeric_satisfied(
+            s,
+            inp,
+            &f32_image_observation(s, inp, ctx, state.mem, events, Storage::F32),
+        ),
+{
+    hide(compare::proved);
+    hide(image::represented);
+    hide(output_value_ok);
+    hide(ideal_word);
+    hide(spec_load_u32_le);
+    let exec = f32_image_observation(s, inp, ctx, state.mem, events, Storage::F32);
+    assert forall|i: int| 0 <= i < s.math.outputs@.len() implies {
+        let o = #[trigger] s.math.outputs@[i];
+        let b = o.target as int;
+        &&& b < s.domain.buffers@.len()
+        &&& s.domain.buffers@[b].dtype == Storage::F32
+        &&& ctx.params_u64.dom().contains(o.target)
+        &&& forall|p: Shape| #[trigger]
+            inside(buffer_shape(s, inp, b), p) ==> {
+                let r = eval_expr(s, inp, p, Seq::empty(), &o.body);
+                &&& p.len() == 1
+                &&& reference_value_defined(Storage::F32, r)
+                &&& ideal_word(state, v, f32_address(ctx, o.target, p)) == Some(
+                    value_to_number(r).x,
+                )
+                &&& output_value_ok(s, inp, &exec, b, p, &o.body)
+            }
+    } by {
+        let o = s.math.outputs@[i];
+        let b = o.target as int;
+        assert(static_f32_buffer(&s.domain.buffers@[b]));
+        assert(output_def_well_formed(s, o.target, &o.body));
+        assert forall|p: Shape| #[trigger] inside(buffer_shape(s, inp, b), p) implies {
+            let r = eval_expr(s, inp, p, Seq::empty(), &o.body);
+            &&& p.len() == 1
+            &&& reference_value_defined(Storage::F32, r)
+            &&& ideal_word(state, v, f32_address(ctx, o.target, p)) == Some(value_to_number(r).x)
+            &&& output_value_ok(s, inp, &exec, b, p, &o.body)
+        } by {
+            let c = Cell { buffer: o.target, index: p[0] as u32 };
+            lemma_cell(s, inp, Some((w, f)), i, p);
+            let x = choose|x: Float| #[trigger]
+                image::value(w, f, c, x) && compare::proved(s, c, o.body, x);
+            compare::lemma_defined(s, inp, c, o.body, x);
+            assert(declared(s, c)) by {
+                reveal(compare::proved);
+            }
+            if !protected_location(s, b, p) {
+                lemma_required(s, inp, w, o.target, p);
+            } else {
+                assert(s.effects.null_slot_protected@[b]);
+                assert(readable_buffer(s, b));
+            }
+            image::lemma_value(s, inp, params, ctx, initial, state, v, w, f, c, x);
+            let a = f32_address(ctx, o.target, p);
+            assert((exec.bits)(o.target, p) == spec_load_u32_le(state.mem, a));
+            compare::lemma_output(s, inp, c, o.body, x, &exec, ideal_word(state, v, a));
+        }
+    }
+}
+
+} // verus!
+#[cfg(test)]
+mod tests {
+    use super::super::float::{immediate, input};
+    use super::*;
+    use verimath_model::CoreDy;
+
+    fn spec() -> OpSpec {
+        let zero = CoreDy { m: 0, e: 0 };
+        OpSpec {
+            domain: Domain {
+                dims: vec![],
+                scalars: vec![],
+                constraints: vec![],
+                buffers: [2, 3]
+                    .into_iter()
+                    .map(|val| BufferDecl {
+                        dtype: Storage::F32,
+                        shape: vec![Extent::Const { val }],
+                        value_range: None,
+                        elem_invariant: None,
+                    })
+                    .collect(),
+            },
+            effects: Effects {
+                access: vec![Access::InOut, Access::Out],
+                null_slot_protected: vec![true, false],
+            },
+            math: Math {
+                nodes: vec![
+                    Expr::Coord { axis: 0 },
+                    Expr::Read {
+                        buf: 0,
+                        index: ValueId { node: 0, output: 0 },
+                    },
+                    Expr::RealLit { real_val: zero },
+                ],
+                outputs: vec![
+                    OutputDef {
+                        target: 1,
+                        body: ValueId { node: 2, output: 0 },
+                    },
+                    OutputDef {
+                        target: 0,
+                        body: ValueId { node: 1, output: 0 },
+                    },
+                ],
+            },
+            numerics: Numerics {
+                mode: Mode::ExactAlgebraic,
+                min_acc_dtype: Storage::F32,
+                require_finite: true,
+                default_tolerance: Some(TolerancePolicy::Bounded {
+                    abs_tol: zero,
+                    rel_tol: zero,
+                    scale: ToleranceScale::Exact,
+                }),
+                output_tolerance: vec![None, None],
+            },
+        }
+    }
+
+    #[test]
+    fn output_order_and_store_order_are_independent() {
+        let s = spec();
+        let slots = index_outputs(&s).unwrap();
+        let w = vec![
+            Cell {
+                buffer: 1,
+                index: 2,
+            },
+            Cell {
+                buffer: 0,
+                index: 1,
+            },
+            Cell {
+                buffer: 1,
+                index: 0,
+            },
+            Cell {
+                buffer: 1,
+                index: 1,
+            },
+        ];
+        let zero = immediate(0).unwrap();
+        let mut f = vec![zero, input(w[1]), zero, zero];
+        assert_eq!(check(&s, &slots, &w, &f), Ok(()));
+        f[0] = immediate(0x3f800000).unwrap();
+        assert_eq!(
+            check(&s, &slots, &w, &f),
+            Err(Issue::Mismatch {
+                cell: w[0],
+                mismatch: Mismatch::IdealMismatch,
+            })
+        );
+    }
+
+    #[test]
+    fn protected_only_output_still_needs_its_old_value() {
+        let mut s = spec();
+        s.domain.buffers[0].shape[0] = Extent::Const { val: 1 };
+        s.domain.buffers.pop();
+        s.effects.access.pop();
+        s.effects.null_slot_protected.pop();
+        s.numerics.output_tolerance.pop();
+        s.math.outputs.remove(0);
+        let slots = index_outputs(&s).unwrap();
+        assert_eq!(check(&s, &slots, &vec![], &vec![]), Ok(()));
+        s.math.outputs[0].body.node = 2;
+        assert!(!valid(&s, &slots, 0));
+        assert!(valid(&s, &slots, 1));
+        assert_eq!(
+            check(&s, &slots, &vec![], &vec![]),
+            Err(Issue::Mismatch {
+                cell: Cell {
+                    buffer: 0,
+                    index: 0
+                },
+                mismatch: Mismatch::IdealMismatch,
+            })
+        );
+    }
+
+    #[test]
+    fn formula_validity_reaches_the_last_coordinate() {
+        let mut s = spec();
+        let slots = index_outputs(&s).unwrap();
+        assert!(!valid(&s, &slots, 4));
+        assert!(valid(&s, &slots, 5));
+        // Use the shorter original InOut as the source of a longer output.
+        s.math.outputs[0].body.node = 1;
+        assert!(!valid(&s, &slots, 5));
+    }
+
+    #[test]
+    fn charge_all_outputs_before_comparing() {
+        let mut s = spec();
+        s.domain.buffers[1].shape[0] = Extent::Const { val: 1 << 32 };
+        let slots = index_outputs(&s).unwrap();
+        let w = vec![Cell {
+            buffer: 0,
+            index: 1,
+        }];
+        // Even a mismatch in the first buffer must not start a formula walk.
+        let f = vec![immediate(0).unwrap()];
+        assert_eq!(check(&s, &slots, &w, &f), Err(Issue::Budget { buffer: 1 }));
+        assert!(!valid(&s, &slots, 5));
+    }
+}

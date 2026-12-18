@@ -75,6 +75,20 @@ pub open spec fn declared(s: &OpSpec, c: Cell) -> bool {
     &&& c.index < static_f32_len(s, c.buffer as int)
 }
 
+// Old tensors have a sentinel outside their shape. A constant witness input
+// may be substituted only at a declared coordinate.
+pub(super) fn in_vector(s: &OpSpec, c: Cell) -> (ok: bool)
+    ensures
+        static_f32(s) && ok ==> declared(s, c),
+{
+    let b = c.buffer as usize;
+    if b >= s.domain.buffers.len() {
+        return false;
+    }
+    let shape = &s.domain.buffers[b].shape;
+    shape.len() == 1 && matches!(&shape[0], Extent::Const { val } if (c.index as u64) < *val)
+}
+
 pub open spec fn required(s: &OpSpec, c: Cell) -> bool {
     declared(s, c) && !protected_location(s, c.buffer as int, seq![c.index as int])
 }
