@@ -12,6 +12,7 @@ use verimath_model::opspec::{semantics::*, Access as Mode, Extent, OpSpec, Stora
 mod bytes;
 mod fetch;
 mod payment;
+mod retirement;
 
 verus! {
 

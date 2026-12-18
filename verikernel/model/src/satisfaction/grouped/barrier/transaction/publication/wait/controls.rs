@@ -13,6 +13,8 @@ use tile::{
 use verimath_model::opspec::{semantics::*, Extent, Storage};
 use vstd::set_lib::*;
 
+pub(crate) mod staggered;
+
 verus! {
 
 spec fn fixture(l: &CoreLaunch, op: &OpSpec, regs: Arc<Vec<Reg32>>) -> bool {
@@ -172,6 +174,7 @@ proof fn transfer(
     assert(w.ready(d));
     bad_lane(d, w);
     reports(d, w, f);
+    staggered::handoff(d, w, f);
 }
 
 proof fn payment(d: Projection, c: ThreadContext, s: ThreadState, q: Request) -> (f: Fragment)
@@ -190,7 +193,7 @@ proof fn payment(d: Projection, c: ThreadContext, s: ThreadState, q: Request) ->
             let x = reached(d, h)->Some_0;
             &&& funded(d, h) && reached(d, h) is Some && !complete(d, h)
             &&& x.phase.pending == 0 && x.phase.debt == 16 && credit::outstanding(x.loads) == 16
-            &&& complete(d, h.push(Step::Complete(f)))
+            &&& credit::enabled(x, f) && complete(d, h.push(Step::Complete(f)))
         }),
 {
     hide(tile::request);
