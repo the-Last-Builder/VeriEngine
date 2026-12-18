@@ -6,6 +6,7 @@ use crate::warp::shuffle;
 
 mod controls;
 pub mod service;
+pub mod transaction;
 pub mod warpgroup;
 
 verus! {
