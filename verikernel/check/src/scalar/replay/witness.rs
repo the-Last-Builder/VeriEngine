@@ -17,6 +17,17 @@ pub(super) mod observation;
 
 verus! {
 
+/// One physical selection and the checker clocks before it ran.
+pub ghost struct Selection {
+    pub b: Cta,
+    pub pre: dispatch::run::Trace,
+    pub y: Live,
+    pub rounds: Seq<usize>,
+    pub g: usize,
+    pub n: usize,
+    pub pc: usize,
+}
+
 /// The complete quantified input to a block, independent of the service log.
 pub ghost struct Invocation {
     pub inp: InputState,

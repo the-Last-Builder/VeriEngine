@@ -3,12 +3,18 @@
 use super::*;
 use crate::scalar::replay::{banks::Warp, retirement::proxy::Attempt};
 
+pub(in crate::scalar::replay) mod advance;
+
 verus! {
+
+pub(in crate::scalar::replay) open spec fn clocks(ws: Seq<Warp>) -> Seq<usize> {
+    Seq::new(ws.len(), |h: int| ws[h].steps)
+}
 
 pub(in crate::scalar::replay) closed spec fn observed(
     before: &Monitor,
     after: &Monitor,
-    ws: Seq<Warp>,
+    rounds: Seq<usize>,
     g: usize,
     n: usize,
     pc: usize,
@@ -21,11 +27,11 @@ pub(in crate::scalar::replay) closed spec fn observed(
         FlatPtxLine::Inst { inst } => {
             &&& after.streams.moved(ss, g, g + n, inst)
             &&& (a is Some <==> inst is StMatrixX4B16 || inst is LdMatrixX4B16 || issue(inst))
-            &&& a is Some ==> a->Some_0.id() == ss.view()[g as int].next(ws[g as int].steps, pc)
+            &&& a is Some ==> a->Some_0.id() == ss.view()[g as int].next(rounds[g as int], pc)
             &&& forall|hs: Seq<History>| #[trigger]
                 ss.represents(hs) && (forall|h: int|
                     g <= h < g + n ==> {
-                        let s = ss.view()[h].next(ws[h].steps, pc);
+                        let s = ss.view()[h].next(rounds[h], pc);
                         &&& at(#[trigger] hs[h], s)
                         &&& hs[h].ops[s.index as int] == inst
                     }) ==> {
@@ -47,7 +53,7 @@ impl Monitor {
         line: &FlatPtxLine,
     ) -> (out: Result<Option<Attempt>, Error>)
         ensures
-            out is Ok ==> observed(old(self), final(self), ws@, g, n, pc, *line, out->Ok_0),
+            out is Ok ==> observed(old(self), final(self), clocks(ws@), g, n, pc, *line, out->Ok_0),
     {
         match line {
             FlatPtxLine::Inst { inst } => self.streams.observe(ws, g, n, pc, inst),

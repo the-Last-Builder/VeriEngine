@@ -178,7 +178,7 @@ pub(in crate::scalar::replay) proof fn lemma_packet(
             let op = physical::fetched(b, z.xs[g]);
             let id = (g, z.xs[g].group.round);
             &&& r.exact(l, p, descriptors::snapshot(physical::image(z, g)), op)
-            &&& post.seen == z.seen.insert(id, physical::access(l, p, z, g, op))
+            &&& post.seen.get(id) == Some(physical::access(l, p, z, g, op))
         }),
     ensures
         exact(l, p, r.a@ + r.b@, post.seen.get((g, z.xs[g].group.round))),
