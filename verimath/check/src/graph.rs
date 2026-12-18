@@ -7,6 +7,7 @@ use verimath_model::opspec::*;
 use vstd::prelude::*;
 
 pub mod domain;
+pub mod formula;
 
 verus! {
 
