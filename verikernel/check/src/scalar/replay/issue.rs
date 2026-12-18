@@ -1,5 +1,5 @@
-//! Service one reached warp. The first stop in a sweep fixes the barrier PC
-//! (or retirement); subsequent warps must reach that same stop before release.
+//! Any unstopped warp may issue, but only the first may extend the stopped
+//! prefix. All stops must agree on the barrier PC (or retirement).
 use super::{
     banks::Warp,
     fragments::shared::{events, Shared},
@@ -44,17 +44,20 @@ spec fn transfer(
     after: &Shared,
     epoch: usize,
     cur: Cursor,
+    active: usize,
     next: Cursor,
 ) -> bool {
     let pc = a.pc;
     &&& pc < k.module.lines@.len()
     &&& match k.module.lines@[pc as int] {
         FlatPtxLine::Ret => {
+            &&& active == cur.g
             &&& cur.g == 0 || cur.barrier is None
             &&& next.g == cur.g + 1 && next.barrier is None
             &&& *d == *a && *after == *before
         },
         FlatPtxLine::Inst { inst: KernelInst::BarSync } => {
+            &&& active == cur.g
             &&& cur.g == 0 || cur.barrier == Some(pc)
             &&& next.g == cur.g + 1 && next.barrier == Some(pc)
             &&& *after == *before
@@ -79,28 +82,30 @@ fn advance(
     shared: &mut Shared,
     epoch: usize,
     cur: Cursor,
+    active: usize,
     Ghost(c): Ghost<int>,
 ) -> (out: Result<Cursor, Stop>)
     requires
         old(guide).sound(&k.contract),
         k.jumps.bound(k.module.lines@),
         old(shared).valid(),
-        positioned(&k.launch, c, cur.g as int, old(a)),
-        cur.g < usize::MAX,
+        positioned(&k.launch, c, active as int, old(a)),
+        cur.g <= active < usize::MAX,
     ensures
         final(guide).sound(&k.contract),
         out is Ok ==> {
             &&& final(shared).valid()
-            &&& positioned(&k.launch, c, cur.g as int, final(a))
+            &&& positioned(&k.launch, c, active as int, final(a))
             &&& transfer(
                 k,
-                ordinal(&k.launch, c, cur.g as int),
+                ordinal(&k.launch, c, active as int),
                 old(a),
                 final(a),
                 old(shared),
                 final(shared),
                 epoch,
                 cur,
+                active,
                 out->Ok_0,
             )
         },
@@ -109,7 +114,12 @@ fn advance(
     if pc >= k.module.lines.len() {
         return Err(Stop::MissingReturn);
     }
-    match &k.module.lines[pc] {
+    let line = &k.module.lines[pc];
+    if active != cur.g
+        && matches!(line, FlatPtxLine::Ret | FlatPtxLine::Inst { inst: KernelInst::BarSync }) {
+        return Err(Stop::Control { pc });
+    }
+    match line {
         FlatPtxLine::Ret => {
             if cur.g != 0 && cur.barrier.is_some() {
                 return Err(Stop::Barrier { pc, expected: cur.barrier });
@@ -135,7 +145,7 @@ fn advance(
             Ok(cur)
         },
         _ => {
-            issued::advance(guide, k, a, Ghost(ordinal(&k.launch, c, cur.g as int)))?;
+            issued::advance(guide, k, a, Ghost(ordinal(&k.launch, c, active as int)))?;
             Ok(cur)
         },
     }
@@ -152,35 +162,37 @@ proof fn lemma_issue(
     after: &Shared,
     epoch: usize,
     cur: Cursor,
+    active: usize,
     next: Cursor,
     done: Seq<int>,
     x: Invocation,
 )
     requires
         running(k, c, ws, before, epoch, cur.g as int, cur.boundary(), done),
-        cur.g < ws.len(),
+        cur.g <= active < ws.len(),
         x.valid(k),
         transfer(
             k,
-            ordinal(&k.launch, c, cur.g as int),
-            &ws[cur.g as int],
+            ordinal(&k.launch, c, active as int),
+            &ws[active as int],
             d,
             before,
             after,
             epoch,
             cur,
+            active,
             next,
         ),
     ensures
         reached(
             k,
             c,
-            ws.update(cur.g as int, *d),
+            ws.update(active as int, *d),
             after,
             epoch,
             next.g as int,
             next.boundary(),
-            done.push(cur.g as int),
+            done.push(active as int),
             x,
         ),
 {
@@ -193,7 +205,8 @@ proof fn lemma_issue(
     hide(static_f32);
     hide(issue_memory::transfer);
     hide(positioned);
-    let g = cur.g as int;
+    let front = cur.g as int;
+    let g = active as int;
     let a = &ws[g];
     let l = &k.launch;
     let b = x.block(k, c);
@@ -202,7 +215,7 @@ proof fn lemma_issue(
     let q = x.requests;
     let inp = &x.inp;
     let end = cur.boundary();
-    assert(reached(k, c, ws, before, epoch, g, end, done, x));
+    assert(reached(k, c, ws, before, epoch, front, end, done, x));
     let z = execute(l, p, b, q, done)->Some_0;
     cta::lemma_extent(l, c, grid_contexts(l, x.base, x.choices));
     assert(b.contexts.len() == 32 * b.warps && b.warps == ws.len());
@@ -246,8 +259,40 @@ proof fn lemma_issue(
         FlatPtxLine::Inst {
             inst: KernelInst::LdMatrixX4B16 { .. }
             | KernelInst::StMatrixX4B16 { .. },
-        } => issue_memory::lemma_step(k, b, g, a, d, before, after, inp, p, q, done, epoch, end, z),
-        _ => issued::lemma_step(k, b, g, u, a, d, inp, x.mem, p, q, done, epoch as nat, end, z),
+        } => issue_memory::lemma_step(
+            k,
+            b,
+            front,
+            g,
+            a,
+            d,
+            before,
+            after,
+            inp,
+            p,
+            q,
+            done,
+            epoch,
+            end,
+            z,
+        ),
+        _ => issued::lemma_step(
+            k,
+            b,
+            front,
+            g,
+            u,
+            a,
+            d,
+            inp,
+            x.mem,
+            p,
+            q,
+            done,
+            epoch as nat,
+            end,
+            z,
+        ),
     };
     assert(execute(l, p, b, q, done.push(g)) == Some(t));
     assert(epochs::frontier(b, t.xs, epoch as nat, next.g as int, next.boundary()));
@@ -284,18 +329,21 @@ pub(super) fn serve(
     shared: &mut Shared,
     epoch: usize,
     cur: Cursor,
+    active: usize,
     Ghost(c): Ghost<int>,
     Ghost(done): Ghost<Seq<int>>,
 ) -> (out: Result<Cursor, Stop>)
     requires
         old(guide).sound(&k.contract),
-        cur.g < old(ws)@.len(),
+        cur.g <= active < old(ws)@.len(),
         running(k, c, old(ws)@, old(shared), epoch, cur.g as int, cur.boundary(), done),
     ensures
         final(guide).sound(&k.contract),
         out is Ok ==> {
             let next = out->Ok_0;
             &&& final(ws)@.len() == old(ws)@.len()
+            &&& final(ws)@ == old(ws)@.update(active as int, final(ws)@[active as int])
+            &&& active != cur.g ==> next == cur
             &&& running(
                 k,
                 c,
@@ -304,7 +352,7 @@ pub(super) fn serve(
                 epoch,
                 next.g as int,
                 next.boundary(),
-                done.push(cur.g as int),
+                done.push(active as int),
             )
         },
 {
@@ -312,9 +360,9 @@ pub(super) fn serve(
     hide(Invocation::valid);
     hide(positioned);
     hide(issue_memory::transfer);
-    let next = advance(guide, k, &mut ws[cur.g], shared, epoch, cur, Ghost(c))?;
+    let next = advance(guide, k, &mut ws[active], shared, epoch, cur, active, Ghost(c))?;
     proof {
-        let g = cur.g as int;
+        let g = active as int;
         assert(ws@ == old(ws)@.update(g, ws@[g]));
         assert forall|h: int| 0 <= h < ws.len() implies positioned(
             &k.launch,
@@ -337,7 +385,20 @@ pub(super) fn serve(
             done.push(g),
             x,
         ) by {
-            lemma_issue(k, c, old(ws)@, &ws@[g], old(shared), shared, epoch, cur, next, done, x);
+            lemma_issue(
+                k,
+                c,
+                old(ws)@,
+                &ws@[g],
+                old(shared),
+                shared,
+                epoch,
+                cur,
+                active,
+                next,
+                done,
+                x,
+            );
         }
     }
     Ok(next)
@@ -352,33 +413,97 @@ mod tests {
         tests::{inputs, program},
     };
     use verikernel_format::{freeze_launch, freeze_program, freeze_spec};
-    use verikernel_model::launch::TargetArch;
+    use verikernel_model::launch::{CmpOp, TargetArch};
 
-    fn two_warps() -> Prepared {
+    fn two_warps(p: KernelProgram) -> Prepared {
         let (s, mut l) = inputs(TargetArch::Sm90a);
         l.block[0] = 64;
-        let mut k = prepare(
+        prepare(
             &freeze_spec(&s).unwrap(),
-            &freeze_program(&program(Vec::new())).unwrap(),
+            &freeze_program(&p).unwrap(),
             &freeze_launch(&l).unwrap(),
         )
-        .unwrap();
-        k.module.lines = vec![
-            FlatPtxLine::Inst {
-                inst: KernelInst::BarSync,
+        .unwrap()
+    }
+
+    #[test]
+    fn peer_uses_its_own_pc_round_and_thread_coordinates() {
+        let tid = Reg32 { id: 0 };
+        let pred = Pred { id: 0 };
+        let mut p = program(vec![
+            KernelInst::ReadSpecial {
+                dst_r: tid,
+                reg: SpecialReg::TidX,
             },
-            FlatPtxLine::Inst {
-                inst: KernelInst::BarSync,
+            KernelInst::SetpU32 {
+                dst_p: pred,
+                op: CmpOp::Lt,
+                lhs_r: tid,
+                rhs_u32: U32Operand::Imm { val: 48 },
             },
-            FlatPtxLine::Ret,
-        ];
-        k.jumps = control::build(&k.module.lines).unwrap();
-        k
+        ]);
+        p.reg_p_count = 1;
+        let k = two_warps(p);
+        let (mut ws, mut shared) = begin(&k, 0).unwrap();
+        let cur = Cursor {
+            g: 0,
+            barrier: None,
+        };
+        let mut guide = Guide::empty();
+        for _ in 0..2 {
+            assert_eq!(
+                serve(
+                    &mut guide,
+                    &k,
+                    &mut ws,
+                    &mut shared,
+                    0,
+                    cur,
+                    1,
+                    Ghost::assume_new(),
+                    Ghost::assume_new(),
+                ),
+                Ok(cur)
+            );
+        }
+        assert_eq!((ws[0].pc, ws[0].steps), (0, 0));
+        assert_eq!((ws[1].pc, ws[1].steps), (2, 2));
+        for i in 0..32 {
+            assert_eq!(address::predicate(&ws[0].lanes[i].addr, pred), None);
+            assert_eq!(address::predicate(&ws[1].lanes[i].addr, pred), Some(i < 16));
+        }
+    }
+
+    #[test]
+    fn peer_cannot_arrive_or_retire_for_the_leader() {
+        for insts in [vec![KernelInst::BarSync], vec![]] {
+            let k = two_warps(program(insts));
+            let (mut ws, mut shared) = begin(&k, 0).unwrap();
+            assert_eq!(
+                serve(
+                    &mut Guide::empty(),
+                    &k,
+                    &mut ws,
+                    &mut shared,
+                    0,
+                    Cursor {
+                        g: 0,
+                        barrier: None,
+                    },
+                    1,
+                    Ghost::assume_new(),
+                    Ghost::assume_new(),
+                ),
+                Err(Stop::Control { pc: 0 })
+            );
+            assert_eq!((ws[0].pc, ws[0].steps), (0, 0));
+            assert_eq!((ws[1].pc, ws[1].steps), (0, 0));
+        }
     }
 
     #[test]
     fn different_barrier_or_early_return_cannot_complete_a_sweep() {
-        let k = two_warps();
+        let k = two_warps(program(vec![KernelInst::BarSync, KernelInst::BarSync]));
         for (first, second, expected) in [(0, 1, Some(0)), (1, 2, Some(1)), (2, 0, None)] {
             let (mut ws, mut shared) = begin(&k, 0).unwrap();
             ws[0].pc = first;
@@ -394,6 +519,7 @@ mod tests {
                     g: 0,
                     barrier: None,
                 },
+                0,
                 Ghost::assume_new(),
                 Ghost::assume_new(),
             )
@@ -417,6 +543,7 @@ mod tests {
                     &mut shared,
                     0,
                     cur,
+                    1,
                     Ghost::assume_new(),
                     Ghost::assume_new()
                 ),
@@ -431,7 +558,7 @@ mod tests {
 
     #[test]
     fn barrier_overflow_does_not_retire_the_warp() {
-        let k = two_warps();
+        let k = two_warps(program(vec![KernelInst::BarSync, KernelInst::BarSync]));
         let (mut ws, mut shared) = begin(&k, 0).unwrap();
         ws[0].steps = usize::MAX;
         assert_eq!(
@@ -445,6 +572,7 @@ mod tests {
                     g: 0,
                     barrier: None
                 },
+                0,
                 Ghost::assume_new(),
                 Ghost::assume_new()
             ),

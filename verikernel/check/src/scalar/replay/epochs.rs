@@ -49,19 +49,20 @@ pub proof fn lemma_start(b: Cta)
     assert(sweep(xs, Seq::empty(), 0, None));
 }
 
-pub proof fn lemma_selected(b: Cta, xs: Seq<Local>, k: nat, g: int, end: Option<Option<nat>>)
+/// Every warp outside the stopped prefix has exactly the released history.
+pub proof fn lemma_peer(b: Cta, xs: Seq<Local>, k: nat, g: int, end: Option<Option<nat>>, h: int)
     requires
         frontier(b, xs, k, g, end),
-        g < b.warps,
+        g <= h < b.warps,
     ensures
-        eligible(b, xs, g),
-        xs[g].visits.len() == k,
+        eligible(b, xs, h),
+        xs[h].visits.len() == k,
 {
     let past = choose|past: Seq<nat>| past.len() == k && #[trigger] sweep(xs, past, g, end);
-    assert(xs[g].visits == past);
-    assert forall|i: int| 0 <= i < k implies #[trigger] released(b, xs, i, xs[g].visits[i]) by {
-        assert forall|h: int| 0 <= h < xs.len() implies {
-            let v = (#[trigger] xs[h]).visits;
+    assert(xs[h].visits == past);
+    assert forall|i: int| 0 <= i < k implies #[trigger] released(b, xs, i, xs[h].visits[i]) by {
+        assert forall|j: int| 0 <= j < xs.len() implies {
+            let v = (#[trigger] xs[j]).visits;
             &&& i < v.len() && v[i] == past[i]
         } by {
             if let Some(Some(pc)) = end {
@@ -71,9 +72,30 @@ pub proof fn lemma_selected(b: Cta, xs: Seq<Local>, k: nat, g: int, end: Option<
     }
 }
 
-/// A non-stopping update keeps the cursor. The first stop sets the
-/// comparison for the sweep; subsequent stops must match it exactly.
-proof fn lemma_update(
+/// Instructions that preserve visits and status leave the entire sweep in place.
+pub proof fn lemma_preserved(
+    b: Cta,
+    xs: Seq<Local>,
+    k: nat,
+    g: int,
+    end: Option<Option<nat>>,
+    ys: Seq<Local>,
+)
+    requires
+        frontier(b, xs, k, g, end),
+        ys.len() == xs.len(),
+        forall|h: int|
+            0 <= h < xs.len() ==> (#[trigger] ys[h]).visits == xs[h].visits && ys[h].group.status
+                == xs[h].group.status,
+    ensures
+        frontier(b, ys, k, g, end),
+{
+    let past = choose|past: Seq<nat>| past.len() == k && #[trigger] sweep(xs, past, g, end);
+    assert(sweep(ys, past, g, end));
+}
+
+/// Only the first unstopped warp may extend the stopped prefix.
+proof fn lemma_stop(
     b: Cta,
     xs: Seq<Local>,
     k: nat,
@@ -86,32 +108,19 @@ proof fn lemma_update(
         frontier(b, xs, k, g, end),
         g < b.warps,
         position(y, xs[g].visits, stop),
-        stop is None || end is None || stop == end,
+        stop is Some,
+        end is None || stop == end,
     ensures
-        if stop is None {
-            frontier(b, xs.update(g, y), k, g, end)
-        } else {
-            frontier(b, xs.update(g, y), k, g + 1, stop)
-        },
+        frontier(b, xs.update(g, y), k, g + 1, stop),
 {
     let past = choose|past: Seq<nat>| past.len() == k && #[trigger] sweep(xs, past, g, end);
     assert(xs[g].visits == past);
-    let next = if stop is None {
-        g
-    } else {
-        g + 1
-    };
-    let result = if stop is None {
-        end
-    } else {
-        stop
-    };
     let ys = xs.update(g, y);
     assert forall|h: int| 0 <= h < ys.len() implies position(
         #[trigger] ys[h],
         past,
-        if h < next {
-            result
+        if h < g + 1 {
+            stop
         } else {
             None
         },
@@ -120,26 +129,7 @@ proof fn lemma_update(
             assert(ys[h] == xs[h]);
         }
     }
-    assert(sweep(ys, past, next, result));
-}
-
-pub proof fn lemma_regular(
-    b: Cta,
-    xs: Seq<Local>,
-    k: nat,
-    g: int,
-    end: Option<Option<nat>>,
-    y: Local,
-)
-    requires
-        frontier(b, xs, k, g, end),
-        g < b.warps,
-        y.group.status is Ready,
-        y.visits == xs[g].visits,
-    ensures
-        frontier(b, xs.update(g, y), k, g, end),
-{
-    lemma_update(b, xs, k, g, end, y, None);
+    assert(sweep(ys, past, g + 1, stop));
 }
 
 pub proof fn lemma_arrive(
@@ -160,7 +150,7 @@ pub proof fn lemma_arrive(
     ensures
         frontier(b, xs.update(g, y), k, g + 1, Some(Some(pc))),
 {
-    lemma_update(b, xs, k, g, end, y, Some(Some(pc)));
+    lemma_stop(b, xs, k, g, end, y, Some(Some(pc)));
 }
 
 pub proof fn lemma_retire(
@@ -180,7 +170,7 @@ pub proof fn lemma_retire(
     ensures
         frontier(b, xs.update(g, y), k, g + 1, Some(None)),
 {
-    lemma_update(b, xs, k, g, end, y, Some(None));
+    lemma_stop(b, xs, k, g, end, y, Some(None));
 }
 
 pub proof fn lemma_next(b: Cta, xs: Seq<Local>, k: nat, pc: nat)

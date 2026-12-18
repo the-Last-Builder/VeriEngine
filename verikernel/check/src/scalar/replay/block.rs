@@ -117,12 +117,12 @@ pub(in crate::scalar) fn replay(
             witness::running(k, c as int, ws@, &shared, epoch, cur.g as int, cur.boundary(), done),
         decreases *remaining,
     {
+        let active = cur.g;
         if *remaining < 32 {
-            let a = &ws[cur.g];
-            return Err((cur.g, Stop::Budget { pc: a.pc, steps: a.steps }));
+            let a = &ws[active];
+            return Err((active, Stop::Budget { pc: a.pc, steps: a.steps }));
         }
         *remaining -= 32;
-        let g = cur.g;
         cur =
         match issue::serve(
             guide,
@@ -131,14 +131,15 @@ pub(in crate::scalar) fn replay(
             &mut shared,
             epoch,
             cur,
+            active,
             Ghost(c as int),
             Ghost(done),
         ) {
             Ok(next) => next,
-            Err(stop) => return Err((g, stop)),
+            Err(stop) => return Err((active, stop)),
         };
         proof {
-            done = done.push(g as int);
+            done = done.push(active as int);
         }
         if cur.g == ws.len() {
             let Some(pc) = cur.barrier else {
