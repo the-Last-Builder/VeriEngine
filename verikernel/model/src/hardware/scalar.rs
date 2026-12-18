@@ -17,6 +17,7 @@ use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
 use verimath_model::rounding::*;
 
+pub mod ex2;
 pub mod packed;
 pub mod rounding;
 
@@ -260,9 +261,8 @@ pub open spec fn rcp_approx_ftz_f32(arch: TargetArch, a: int) -> ScalarResult {
     }
 }
 
-/// `ex2.approx.ftz.f32`: for integral flushed operands the ideal is exactly dyadic. A
-/// nonintegral exponent generally gives an irrational ideal. Do not
-/// approximate the ideal, or apply a finite-only bound in the overflow region. PTX's
+/// `ex2.approx.ftz.f32`: use exact dyadics for integral flushed operands and
+/// completed arithmetic for the generally irrational remaining ideals. PTX's
 /// special-value rule for `ex2` maps either signed zero to exactly +1.
 /// The remainder test checks integrality after flushing; division alone would
 /// turn 0.5 into exponent 0. Exponent 128 and above are Unsupported here,
@@ -275,8 +275,15 @@ pub open spec fn ex2_approx_ftz_f32(arch: TargetArch, a: int) -> ScalarResult {
         binary_value(t, a)
     };
     let e = x.num / (x.den as int);
-    if !t.finite(a) || x.num % (x.den as int) != 0 || e >= 128 {
+    if !t.finite(a) || e >= 128 {
         ScalarResult::Unsupported
+    } else if x.num % (x.den as int) != 0 {
+        let ideal = ex2::ideal(x);
+        ScalarResult::from_codes(
+            ftz_outputs().filter(
+                |y: int| ex2::enclosure(spec_hw_profile(arch), x, ideal, binary_value(t, y)),
+            ),
+        )
     } else {
         ScalarResult::from_codes(
             ftz_outputs().filter(
@@ -462,7 +469,9 @@ proof fn sfu_enclosures()
         ex2_approx_ftz_f32(TargetArch::Sm120, 0x80000001).allows(0x3f800000),
         !ex2_approx_ftz_f32(TargetArch::Sm120, 0x80000001).allows(0x3f800001),
         ex2_approx_ftz_f32(TargetArch::Sm120, 0x3f800000).allows(0x40000000),
-        ex2_approx_ftz_f32(TargetArch::Sm120, 0x3f000000) is Unsupported,
+        ex2_approx_ftz_f32(TargetArch::Sm120, 0x3f000000).allows(0x3fb504f3),
+        !ex2_approx_ftz_f32(TargetArch::Sm120, 0x3f000000).allows(0x3f800000),
+        ex2_approx_ftz_f32(TargetArch::Sm120, 0x7f800000) is Unsupported,
         ex2_approx_ftz_f32(TargetArch::Sm120, 0x43000000) is Unsupported,
 {
     reveal(vstd::arithmetic::power::pow);
@@ -491,7 +500,7 @@ proof fn sfu_enclosures()
         &&& one.num / (one.den as int) == 1 && one.num % (one.den as int) == 0
         &&& rat_zero().num % (rat_zero().den as int) == 0
         &&& rat_zero().num / (rat_zero().den as int) == 0
-        &&& half.num % (half.den as int) != 0
+        &&& half.num % (half.den as int) != 0 && !t.finite(0x7f800000)
         &&& high.num / (high.den as int) == 128
         &&& spec_hw_ex2_ftz_axiom(p, rat_zero(), dy_int_to_rat(1, 0), one)
         &&& spec_hw_ex2_ftz_axiom(p, one, dy_int_to_rat(1, 1), binary_value(t, 0x40000000))
@@ -499,6 +508,7 @@ proof fn sfu_enclosures()
     vstd::set_lib::lemma_int_range(0x00800000, 0x7f800000);
     broadcast use ScalarResult::lemma_from_codes;
 
+    ex2::lemma_halves();
 }
 
 } // verus!
