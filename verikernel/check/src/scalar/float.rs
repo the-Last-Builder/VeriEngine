@@ -11,6 +11,8 @@ use verimath_model::rounding::*;
 use verimath_model::CoreValueRange;
 use vstd::prelude::*;
 
+pub mod packed;
+
 verus! {
 
 #[derive(Copy, Clone, Debug)]
@@ -145,7 +147,7 @@ pub fn input(c: Cell, range: Option<CoreValueRange>) -> (v: Float)
 }
 
 // Coefficients must be exact, but upper bounds can be rounded outward.
-fn add_up(a: CoreDy, b: CoreDy) -> (out: Option<CoreDy>)
+pub(super) fn add_up(a: CoreDy, b: CoreDy) -> (out: Option<CoreDy>)
     ensures
         out is Some ==> real_dy(out->Some_0) >= real_dy(a) + real_dy(b),
 {
@@ -159,7 +161,7 @@ fn add_up(a: CoreDy, b: CoreDy) -> (out: Option<CoreDy>)
     Some(r)
 }
 
-fn mul_up(a: CoreDy, b: CoreDy) -> (out: Option<CoreDy>)
+pub(super) fn mul_up(a: CoreDy, b: CoreDy) -> (out: Option<CoreDy>)
     ensures
         out is Some ==> real_dy(out->Some_0) >= real_dy(a) * real_dy(b),
 {

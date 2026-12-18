@@ -40,6 +40,7 @@ pub mod registers;
 pub mod replay;
 pub mod rounding;
 pub mod spacing;
+pub mod tensor;
 pub mod truth;
 pub mod verdict;
 
