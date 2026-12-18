@@ -12,6 +12,7 @@ use crate::warp::rounds::words::{self, Packed};
 use vstd::prelude::*;
 
 pub mod completion;
+pub mod dispatch;
 pub mod history;
 pub mod inversion;
 pub mod origin;
