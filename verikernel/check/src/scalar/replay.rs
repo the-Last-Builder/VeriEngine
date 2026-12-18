@@ -35,6 +35,7 @@ pub(super) mod matrix;
 pub(super) mod numerical;
 pub(super) mod operand_rows;
  pub(super) mod packet_controls;
+pub(super) mod packet_values;
 pub(super) mod retired;
 pub mod retirement;
 pub(super) mod service;
