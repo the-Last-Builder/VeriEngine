@@ -2,8 +2,8 @@
 //! new real values to track. There is no ideal control flow, address calculation
 //! or event stream.
 //!
-//! Ask what the fetched instructions would compute if F32 arithmetic used
-//! exact reals but physical decisions stayed fixed. `ideal_after` obtains
+//! Ask what the fetched instructions would compute without F32 arithmetic
+//! or BF16 store rounding, keeping physical decisions fixed. `ideal_after` obtains
 //! each pre-state from `spec_trace_state_after`; `ideal_transfer` propagates
 //! exact values through that step. `ideal_outputs_match` compares the result
 //! to the independent operator formula. It does not bound rounding error:
@@ -25,10 +25,11 @@ pub mod views;
 
 verus! {
 
-/// F32 register IDs and aligned byte addresses, not pointer-register IDs or buffer IDs.
+/// F32 register IDs and exact cell start addresses, not pointer-register IDs or buffer IDs.
 /// A missing entry means to use the current physical bits, not zero or an
-/// unknown real. An entry records an arithmetic result or a copy of one,
-/// even if its exact value happens to equal the decoded physical result.
+/// unknown real. Track arithmetic results and sources of narrowing stores,
+/// even when the exact value equals the decoded physical result. Excluding
+/// partial overlaps is a separate memory obligation.
 pub ghost struct IdealValues {
     pub regs: Map<u32, real>,
     pub words: Map<int, real>,
@@ -87,6 +88,23 @@ pub open spec fn write_ideal_reg(v: IdealValues, dst: RegF32, value: Option<real
     IdealValues { regs: replace_override(v.regs, dst.id, value), ..v }
 }
 
+/// Source at a reached store, before the physical write. `Some(None)` clears
+/// provenance on a plain F32 copy. Narrowing needs a finite ideal value even
+/// for a plain source: the stored bits may no longer represent it. Outer
+/// `None` means no store source. This does not establish physical commit.
+pub open spec fn store_provenance(inst: KernelInst, pre: ThreadState, v: IdealValues) -> Option<
+    Option<real>,
+> {
+    match inst {
+        KernelInst::StGlobalF32 { val_f, .. } => Some(v.regs.get(val_f.id)),
+        KernelInst::StGlobalF32AsBf16 { val_f, .. } => match ideal_reg(pre, v, val_f) {
+            Some(x) => Some(Some(x)),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
 /// Value transfer only. The physical step checks destinations, both select operands,
 /// memory accesses and numerical outcomes. Raw transport need not decode unused bits.
 pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValues) -> Option<
@@ -115,16 +133,25 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             ),
         },
         // Both directions use the resolved byte address. Two different
-        // registers pointing at the same word must see the same override.
-        KernelInst::LdGlobalF32 { dst_f, addr_rd } => match spec_current_rd(pre, addr_rd) {
+        // registers pointing at the same cell see the same override. With
+        // no override the loaded F32 bits already give the exact widening.
+        KernelInst::LdGlobalF32 { dst_f, addr_rd }
+        | KernelInst::LdGlobalBf16ToF32 { dst_f, addr_rd, .. } => match spec_current_rd(
+            pre,
+            addr_rd,
+        ) {
             Ok(addr) => Some(write_ideal_reg(v, dst_f, v.words.get(addr))),
             Err(_) => None,
         },
-        KernelInst::StGlobalF32 { addr_rd, val_f } => match spec_current_rd(pre, addr_rd) {
-            Ok(addr) => Some(
-                IdealValues { words: replace_override(v.words, addr, v.regs.get(val_f.id)), ..v },
+        KernelInst::StGlobalF32 { addr_rd, .. }
+        | KernelInst::StGlobalF32AsBf16 { addr_rd, .. } => match (
+            spec_current_rd(pre, addr_rd),
+            store_provenance(inst, pre, v),
+        ) {
+            (Ok(addr), Some(value)) => Some(
+                IdealValues { words: replace_override(v.words, addr, value), ..v },
             ),
-            Err(_) => None,
+            _ => None,
         },
         // Arithmetic *consumes* values, unlike raw transport. Decode a
         // finite immediate directly, but follow a register's override across
