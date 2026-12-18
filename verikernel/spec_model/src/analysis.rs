@@ -3,6 +3,7 @@
 //! is inclusion; suprema are unions. Only the proofs below use infinite sets.
 use vstd::prelude::*;
 
+pub mod multiplication;
 pub mod positive;
 pub mod root;
 
