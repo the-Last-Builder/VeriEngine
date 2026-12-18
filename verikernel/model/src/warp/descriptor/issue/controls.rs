@@ -1,12 +1,12 @@
 //! Input images, not a launch or an execution witness. SS reads A and B
 //! from one declaration; RS has only its B prefix and reads register zero.
 use super::*;
-use std::sync::Arc;
 use crate::launch::{
     placement::{self, descriptor},
     TargetArch,
 };
 use crate::warp::{descriptor::*, matrix::SharedRange};
+use std::sync::Arc;
 use vstd::set_lib::*;
 
 verus! {
@@ -204,7 +204,15 @@ proof fn words()
     assert(zeros().permits(TargetArch::Sm90a, 0x80000000)) by (compute_only);
 }
 
-proof fn cell(l: &CoreLaunch, p: Placement, d: Arc<Vec<RegF32>>, rs: bool, init: bool, r: int, c: int)
+proof fn cell(
+    l: &CoreLaunch,
+    p: Placement,
+    d: Arc<Vec<RegF32>>,
+    rs: bool,
+    init: bool,
+    r: int,
+    c: int,
+)
     requires
         example(l, p, d),
         0 <= r < 64,

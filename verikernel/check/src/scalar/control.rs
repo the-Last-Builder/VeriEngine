@@ -6,42 +6,55 @@ use verikernel_model::satisfaction::{self, grouped::barrier::warpgroup};
 use vstd::prelude::*;
 
 mod guards;
+use satisfaction::guards::Scope;
 
 verus! {
 
 pub struct Table {
     positions: Vec<usize>,
-    guards: Vec<bool>,
+    guards: Vec<guards::Bits>,
     shuffle: bool,
     cta: bool,
-    packet: bool,
+    monitor: bool,
 }
 
 impl Table {
     pub closed spec fn bound(&self, lines: Seq<FlatPtxLine>) -> bool {
         &&& guards::indexed(self.guards@, lines)
-        &&& self.packet == satisfaction::needs_packet(lines)
+        &&& self.monitor == satisfaction::needs_monitor(lines)
         &&& self.cta == satisfaction::needs_cta(lines)
         &&& (self.cta || self.shuffle) == satisfaction::has_joint_site(lines)
         &&& guards::resolved(lines, self.positions@)
     }
 
-    pub(in crate::scalar) fn controls(&self, lines: &Vec<FlatPtxLine>, pc: usize) -> (yes: bool)
+    pub(in crate::scalar) fn controls(
+        &self,
+        lines: &Vec<FlatPtxLine>,
+        pc: usize,
+        scope: Scope,
+    ) -> (yes: bool)
         requires
             self.bound(lines@),
             pc < lines.len(),
         ensures
-            yes == satisfaction::guards::controls(lines@, pc as int),
+            yes == satisfaction::guards::controls(lines@, pc as int, scope),
     {
-        !self.guards.is_empty() && self.guards[lines.len() - 1 - pc]
+        if self.guards.is_empty() {
+            return false;
+        }
+        let bits = self.guards[lines.len() - 1 - pc];
+        match scope {
+            Scope::Block => bits.block,
+            Scope::Warpgroup => bits.group,
+        }
     }
 
-    pub(super) fn has_packet(&self) -> (yes: bool)
+    pub(super) fn monitored(&self) -> (yes: bool)
         ensures
             forall|lines: Seq<FlatPtxLine>| #[trigger]
-                self.bound(lines) ==> yes == satisfaction::needs_packet(lines),
+                self.bound(lines) ==> yes == satisfaction::needs_monitor(lines),
     {
-        self.packet
+        self.monitor
     }
 
     pub(super) fn cta(&self) -> (yes: bool)
@@ -115,11 +128,12 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
         invariant
             count <= i <= lines.len(),
             conditional ==> largest > 0,
-            collective ==> packet,
+            collective ==> cta,
             packet ==> cta,
             conditional == (exists|j: int| 0 <= j < i && #[trigger] lines@[j] is BranchIf),
             collective == (exists|j: int|
-                0 <= j < i && satisfaction::guards::aligned(#[trigger] lines@[j])),
+                0 <= j < i && (satisfaction::guards::aligned(#[trigger] lines@[j], Scope::Warpgroup)
+                    || satisfaction::guards::aligned(lines@[j], Scope::Block))),
             packet == (exists|j: int|
                 0 <= j < i && match #[trigger] lines@[j] {
                     FlatPtxLine::Inst { inst } => satisfaction::packet_instruction(inst),
@@ -154,11 +168,14 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
                 if let KernelInst::ShflSyncBflyF32 { .. } = inst {
                     shuffle = true;
                 }
-                if !collective {
+                if !collective || !packet {
                     if let Some(joint) = classify(inst) {
-                        collective = joint;
+                        collective = collective || joint;
                         packet = true;
                         cta = true;
+                    } else if matches!(inst,KernelInst::BarSync) {
+                        cta = true;
+                        collective = true;
                     } else if !cta && synchronous(inst) {
                         cta = true;
                     }
@@ -230,12 +247,12 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
         }
         j += 1;
     }
-    let guards = if conditional && collective {
+    let (guards, guarded) = if conditional && collective {
         guards::index(lines, &positions)?
     } else {
         guards::empty(lines)
     };
-    Some(Table { positions, guards, shuffle, cta, packet })
+    Some(Table { positions, guards, shuffle, cta, monitor: packet || guarded })
 }
 
 pub open spec fn transfer(
@@ -339,10 +356,19 @@ mod tests {
         launch.block[0] = 128;
         let r = Reg32 { id: 0 };
         let pred = Pred { id: 0 };
-        for (arm, tail, packet, guarded) in [
+        for (arm, tail, monitored, guarded) in [
             (WgmmaFence, None, true, true),
             (BarSync, Some(FenceProxyAsyncSharedCta), true, false),
-            (BarSync, None, false, false),
+            (BarSync, None, true, false),
+            (
+                MovU32 {
+                    dst_r: r,
+                    src_u32: U32Operand::Imm { val: 2 },
+                },
+                Some(BarSync),
+                false,
+                false,
+            ),
         ] {
             let mut p = program(vec![
                 MovU32 {
@@ -372,8 +398,12 @@ mod tests {
             validate_program_regs_and_arch(&p, &launch).unwrap();
             let lines = lower_ptx(&launch, &p).unwrap().lines;
             let table = build(&lines).unwrap();
-            assert_eq!(table.has_packet(), packet);
-            assert_eq!(table.controls(&lines, 2), guarded);
+            assert_eq!(table.monitored(), monitored);
+            assert_eq!(table.controls(&lines, 2, Scope::Warpgroup), guarded);
+            assert_eq!(
+                table.controls(&lines, 2, Scope::Block),
+                monitored && !guarded
+            );
             let skip = next(&table, &lines, 2, Some(false)).unwrap();
             assert!(skip > 3 && matches!(lines[skip], Label { .. }));
             assert_eq!(next(&table, &lines, 2, Some(true)), Some(3));
@@ -418,9 +448,9 @@ mod tests {
                 Label { id: 1 },
                 Ret,
             ];
-            assert!(build(&lines).unwrap().controls(&lines, 0));
+            assert!(build(&lines).unwrap().controls(&lines, 0, Scope::Warpgroup));
             lines[1..4].rotate_right(1);
-            assert!(build(&lines).unwrap().controls(&lines, 0));
+            assert!(build(&lines).unwrap().controls(&lines, 0, Scope::Warpgroup));
         }
     }
 
@@ -480,10 +510,27 @@ mod tests {
         ];
         let lines = lower_ptx(&launch, &p).unwrap().lines;
         let table = build(&lines).unwrap();
-        let mut expected = [true, false, false, true, true, false].into_iter();
+        let mut expected = [
+            (true, true),
+            (false, false),
+            (false, false),
+            (true, false),
+            (true, false),
+            (false, false),
+        ]
+        .into_iter();
         for (pc, line) in lines.iter().enumerate() {
-            let guard = matches!(line, BranchIf { .. }) && expected.next().unwrap();
-            assert_eq!(table.controls(&lines, pc), guard, "pc {pc}");
+            let (group, block) = if matches!(line, BranchIf { .. }) {
+                expected.next().unwrap()
+            } else {
+                (false, false)
+            };
+            assert_eq!(
+                table.controls(&lines, pc, Scope::Warpgroup),
+                group,
+                "pc {pc}"
+            );
+            assert_eq!(table.controls(&lines, pc, Scope::Block), block, "pc {pc}");
         }
         assert_eq!(expected.next(), None);
     }

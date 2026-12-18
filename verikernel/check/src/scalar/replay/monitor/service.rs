@@ -286,6 +286,15 @@ impl Monitor {
         if let Err(reason) = result {
             return Err(Stop::Ordering { pc, reason });
         }
+        if let Providers::Packet(Some(_)) = &src {
+            // The recorded issue installed a complete D fragment. Observe
+            // its symbolic post-state at the issuing PC, before in-place reuse.
+            // This neither reads a physical register nor releases pending D.
+            assert(witness::positioned(&k.launch, c, g as int, &ws@[g as int])) by {
+                reveal(witness::running);
+            }
+            guide.observe(&k.contract, pc, &k.shifts, &ws[g].lanes[0].bank);
+        }
         proof {
             assert(empty@ =~= Seq::<Key>::empty());
             assert(applied(&mid, self, event, src.keys()));

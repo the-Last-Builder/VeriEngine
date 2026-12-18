@@ -129,13 +129,13 @@ pub(in crate::scalar) fn replay(
     hide(witness::positioned);
     hide(returned_for);
     hide(witness::Invocation::valid);
-    hide(needs_packet);
+    hide(needs_monitor);
     hide(verikernel_model::satisfaction::grouped::realization::trace);
     let (mut ws, mut shared) = match witness::begin(k, c) {
         Ok(state) => state,
         Err(stop) => return Err((0, stop)),
     };
-    let mut monitor = if k.jumps.has_packet() {
+    let mut monitor = if k.jumps.monitored() {
         let Some(m) = monitor::Monitor::new(ws.len()) else { return Err((0, Stop::RegisterLimit)) };
         proof {
             monitor::lemma_start(k, c as int, ws@, &shared, &m);
@@ -151,7 +151,7 @@ pub(in crate::scalar) fn replay(
         invariant
             guide.sound(&k.contract),
             cur.g < ws.len(),
-            monitor is Some <==> needs_packet(k.module.lines@),
+            monitor is Some <==> needs_monitor(k.module.lines@),
             monitor is Some ==> monitor->Some_0.sized(ws.len() as int),
             monitor is Some ==> forall|x: witness::Invocation|
                 x.valid(k) ==> #[trigger] monitor->Some_0.follows(k, c as int, done, x),

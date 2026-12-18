@@ -50,50 +50,29 @@ fn drain(mut ws: Vec<Warp>) -> (out: Result<Vec<Run>, Stop>)
     Ok(rows)
 }
 
-proof fn lemma_return(
+// Project exactly the completed physical warps. Neither the shared image
+// nor the service timeline participates in the row subrange proof.
+proof fn lemma_project_rows(
     k: &Prepared,
     c: int,
-    ws: Seq<Warp>,
-    shared: &Shared,
-    epoch: usize,
-    done: Seq<int>,
-    rows: Seq<Run>,
     x: Invocation,
+    ws: Seq<Warp>,
+    rows: Seq<Run>,
+    r: cta::Return,
 )
     requires
-        witness::running(k, c, ws, shared, epoch, ws.len() as int, Some(None), done),
+        ws.len() == cta::warps(&k.launch),
+        witness::projected(k, c, x, ws, r.end),
         extracted(ws, rows, ws.len() as int),
-        x.valid(k),
-        monitor::safe(k, c, done, x),
     ensures
-        block::returned_for(
-            &k.contract,
-            &k.program,
-            &k.launch,
-            &x.inp,
-            x.block(k, c).contexts,
-            x.mem,
-            x.place,
-            x.requests,
-            rows,
-        ),
+        block::represents(&k.contract, &k.launch, &x.inp, x.block(k, c).contexts, rows, r),
 {
-    hide(execute);
+    hide(Invocation::block);
     hide(Warp::ready);
     hide(group::represents);
-    hide(f32_binding);
-    hide(placement::admissible);
-    hide(fragments::shared::events::represents);
-    hide(service::fresh);
-    hide(kernel_lines);
-    hide(spec_initial_state_for_program);
     let l = &k.launch;
     let b = x.block(k, c);
-    assert(witness::reached(k, c, ws, shared, epoch, ws.len() as int, Some(None), done, x));
-    let z = execute(l, x.place, b, x.requests, done)->Some_0;
-    epochs::lemma_finished(b, z.xs, epoch as nat);
-    let r = cta::Return { done, end: z };
-    assert(cta::returned(l, &k.program, b.contexts, x.mem, x.place, x.requests, r));
+    let z = r.end;
     assert forall|h: int| 0 <= h < cta::warps(l) implies {
         let y = (#[trigger] z.xs[h]).group;
         &&& group::represents(
@@ -124,6 +103,55 @@ proof fn lemma_return(
         }
     }
     assert(block::represents(&k.contract, l, &x.inp, b.contexts, rows, r));
+}
+
+proof fn lemma_return(
+    k: &Prepared,
+    c: int,
+    ws: Seq<Warp>,
+    shared: &Shared,
+    epoch: usize,
+    done: Seq<int>,
+    rows: Seq<Run>,
+    x: Invocation,
+)
+    requires
+        witness::running(k, c, ws, shared, epoch, ws.len() as int, Some(None), done),
+        extracted(ws, rows, ws.len() as int),
+        x.valid(k),
+        monitor::safe(k, c, done, x),
+    ensures
+        block::returned_for(
+            &k.contract,
+            &k.program,
+            &k.launch,
+            &x.inp,
+            x.block(k, c).contexts,
+            x.mem,
+            x.place,
+            x.requests,
+            rows,
+        ),
+{
+    hide(execute);
+    hide(block::represents);
+    hide(dispatch::timeline::ordered);
+    hide(trace);
+    hide(Warp::ready);
+    hide(f32_binding);
+    hide(placement::admissible);
+    hide(fragments::shared::events::represents);
+    hide(service::fresh);
+    hide(kernel_lines);
+    hide(spec_initial_state_for_program);
+    let l = &k.launch;
+    let b = x.block(k, c);
+    assert(witness::reached(k, c, ws, shared, epoch, ws.len() as int, Some(None), done, x));
+    let z = execute(l, x.place, b, x.requests, done)->Some_0;
+    epochs::lemma_finished(b, z.xs, epoch as nat);
+    let r = cta::Return { done, end: z };
+    assert(cta::returned(l, &k.program, b.contexts, x.mem, x.place, x.requests, r));
+    lemma_project_rows(k, c, x, ws, rows, r);
 }
 
 pub(super) fn finish(

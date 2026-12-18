@@ -266,13 +266,13 @@ pub(super) proof fn lemma_start(
 pub(super) open spec fn safe(k: &Prepared, c: int, done: Seq<int>, x: Invocation) -> bool {
     let b = x.block(k, c);
     let log = realization::trace(&k.launch, x.place, b, x.requests, done);
-    needs_packet(b.lines) ==> log is Some && timeline::ordered(b, log->Some_0)
+    needs_monitor(b.lines) ==> log is Some && timeline::ordered(b, log->Some_0)
 }
 
 pub(super) proof fn lemma_finish(k: &Prepared, c: int, done: Seq<int>, m: Option<Monitor>)
     requires
         k.module.lines@ == kernel_lines(&k.program),
-        m is Some <==> needs_packet(k.module.lines@),
+        m is Some <==> needs_monitor(k.module.lines@),
         m is Some ==> forall|x: Invocation|
             x.valid(k) ==> #[trigger] m->Some_0.follows(k, c, done, x),
         m is Some ==> m->Some_0.consensus(),
@@ -284,7 +284,7 @@ pub(super) proof fn lemma_finish(k: &Prepared, c: int, done: Seq<int>, m: Option
     hide(Invocation::valid);
     hide(Monitor::memory);
     hide(kernel_lines);
-    hide(needs_packet);
+    hide(needs_monitor);
     hide(timeline::memory_ordered);
     hide(participation::aligned_guards);
     hide(realization::trace);

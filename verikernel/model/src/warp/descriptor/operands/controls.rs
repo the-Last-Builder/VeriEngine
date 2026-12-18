@@ -1,9 +1,9 @@
 //! N=24, reversed D ids, two dense tiles in a declaration above the first
 //! descriptor period. These are input images, not reachability premises.
 use super::*;
-use std::sync::Arc;
 use crate::launch::SharedElemKind;
 use crate::satisfaction;
+use std::sync::Arc;
 
 verus! {
 

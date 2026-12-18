@@ -136,8 +136,10 @@ pub open spec fn packet_instruction(inst: KernelInst) -> bool {
     grouped::barrier::warpgroup::collective(inst) || inst is FenceProxyAsyncSharedCta
 }
 
-pub open spec fn needs_packet(lines: Seq<FlatPtxLine>) -> bool {
-    exists|i: int|
+/// Straight-line CTA barriers already compare every arrival. A guarded
+/// one additionally needs the actual predicates of its enclosing regions.
+pub open spec fn needs_monitor(lines: Seq<FlatPtxLine>) -> bool {
+    guards::guarded_barrier(lines) || exists|i: int|
         0 <= i < lines.len() && match #[trigger] lines[i] {
             FlatPtxLine::Inst { inst } => packet_instruction(inst),
             _ => false,
@@ -1166,6 +1168,160 @@ proof fn lemma_constant_store_unit(
     }
 }
 
+// Project the two actual words before quantifying over trace events.
+proof fn lemma_identity_transport_binding(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    inp: &InputState,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    word: int,
+)
+    requires
+        kernel_binding(s, l, inp, ctx, mem),
+        identity_test_spec(s, inp, word),
+    ensures
+        ctx.params_u64.dom().contains(0),
+        ctx.params_u64.dom().contains(1),
+        ctx.params_u64[0] % 4 == 0,
+        ctx.params_u64[1] % 4 == 0,
+        spec_mem_well_formed(mem),
+        spec_bytes_initialized(mem, ctx.params_u64[0] as int, 4),
+        spec_load_u32_le(mem, ctx.params_u64[0] as int) == word,
+        !null_slot_protected_at(s, 1),
+        s.numerics.min_acc_dtype.is_acc_float(),
+        buffer_input_ok(s, inp, 0),
+        s.domain.buffers@[0].dtype == Storage::F32,
+        s.domain.buffers@[1].dtype == Storage::F32,
+{
+    hide(buffer_input_ok);
+    hide(math_well_formed);
+    hide(domain_well_formed);
+    hide(constraints_hold);
+    hide(resolved_policy);
+    hide(spec_load_u32_le);
+    let pos = seq![0int];
+    assert(f32_cell(s, inp, 0, pos) && f32_cell(s, inp, 1, pos));
+    lemma_f32_cell_bounds(s, inp, l.params@, ctx, mem, 0, pos);
+    lemma_f32_cell_bounds(s, inp, l.params@, ctx, mem, 1, pos);
+    assert(l.params@[0].param_id == 0 && l.params@[1].param_id == 1);
+}
+
+// Prove permission and coverage from the trace shape alone. Quantifying over
+// events and cells here does not require the binding's pairwise disjointness.
+proof fn lemma_identity_transport_accesses(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    events: Seq<MemoryEvent>,
+    copy: bool,
+    word: int,
+)
+    requires
+        identity_test_spec(s, inp, word),
+        !null_slot_protected_at(s, 1),
+        events.len() == (if copy {
+            2nat
+        } else {
+            1nat
+        }),
+        copy ==> !events[0].is_write && events[0].addr == ctx.params_u64[0] as int
+            && events[0].width == 4,
+        f32_store_at(events, events.len() - 1, ctx.params_u64[1] as int),
+    ensures
+        f32_accesses_allowed(s, inp, ctx, events),
+        f32_store_coverage(s, inp, ctx, events),
+{
+    hide(resolved_policy);
+    hide(f32_accesses_allowed);
+    hide(f32_store_coverage);
+    let pos = seq![0int];
+    let last = events.len() - 1;
+    assert(f32_permitted_at(s, inp, ctx, events[last], 1, pos));
+    if copy {
+        assert(f32_permitted_at(s, inp, ctx, events[0], 0, pos));
+    }
+    assert(f32_accesses_allowed(s, inp, ctx, events)) by {
+        reveal(f32_accesses_allowed);
+        assert forall|i: int| #![trigger events[i]] 0 <= i < events.len() implies exists|
+            b: u32,
+            q: Shape,
+        |
+            f32_permitted_at(s, inp, ctx, events[i], b, q) by {
+            if i == last {
+                assert(f32_permitted_at(s, inp, ctx, events[i], 1, pos));
+            } else {
+                assert(f32_permitted_at(s, inp, ctx, events[i], 0, pos));
+            }
+        }
+    }
+    assert(f32_store_coverage(s, inp, ctx, events)) by {
+        reveal(f32_store_coverage);
+        assert forall|b: u32, q: Shape| #[trigger]
+            f32_cell(s, inp, b, q) && !protected_location(s, b as int, q) implies exists|i: int|
+            0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == f32_address(
+                ctx,
+                b,
+                q,
+            ) by {
+            assert(b == 1 && q[0] == 0);
+            assert(events[last].addr == f32_address(ctx, b, q));
+        }
+        assert forall|i: int| 0 <= i < events.len() && #[trigger] events[i].is_write implies i
+            == last by {
+            if i != last {
+                assert(i == 0 && copy);
+            }
+        }
+    }
+}
+
+// Read the observed word from the final image, not from the store event.
+proof fn lemma_identity_transport_image(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    events: Seq<MemoryEvent>,
+    word: int,
+    result: int,
+)
+    requires
+        identity_test_spec(s, inp, word),
+        s.numerics.min_acc_dtype.is_acc_float(),
+        buffer_input_ok(s, inp, 0),
+        s.domain.buffers@[0].dtype == Storage::F32,
+        s.domain.buffers@[1].dtype == Storage::F32,
+        result == word || result == 0,
+    ensures
+        ({
+            let after = spec_store_u32_le(mem, ctx.params_u64[1] as int, result);
+            let ex = f32_image_observation(s, inp, ctx, after, events, Storage::F32);
+            &&& (ex.bits)(1, seq![0int]) == result
+            &&& acc_dtype_satisfied(s, &ex)
+            &&& outputs_numeric_satisfied(s, inp, &ex)
+            &&& f32_transport_algebraic(s, inp, &ex) == (result == word || word != 0x3f800000)
+        }),
+{
+    hide(f32_write_indices);
+    hide(resolved_policy);
+    hide(buffer_input_ok);
+    hide(spec_load_u32_le);
+    hide(spec_store_u32_le);
+    hide(outputs_numeric_satisfied);
+    hide(f32_transport_algebraic);
+    let after = spec_store_u32_le(mem, ctx.params_u64[1] as int, result);
+    let ex = f32_image_observation(s, inp, ctx, after, events, Storage::F32);
+    lemma_u32_store_readback(mem, ctx.params_u64[1] as int, result);
+    assert((ex.bits)(1, seq![0int]) == result);
+    match s.numerics.min_acc_dtype {
+        Storage::F32 | Storage::F16 | Storage::Bf16 => {},
+        _ => {},
+    }
+    assert(acc_dtype_satisfied(s, &ex));
+    lemma_identity_test_values(s, inp, &ex, word, result);
+}
+
 /// For y[0] = x[0] and relative tolerance one, both programs meet every numerical
 /// and physical obligation. Only the constant store at +1 fails the formula. Copying -0
 /// preserves its sign bit; replacing -0 by +0 also preserves the algebraic value.
@@ -1210,65 +1366,19 @@ proof fn lemma_identity_transport_control(
         !copy && word == 0x3f800000 ==> !kernel_satisfies_spec(s, p, l),
 {
     hide(kernel_lines);
-    hide(identity_test_lines);
-    hide(buffer_input_ok);
     hide(kernel_satisfies_spec);
-    hide(math_well_formed);
-    hide(domain_well_formed);
-    hide(constraints_hold);
-    hide(resolved_policy);
-    hide(spec_trace_ends);
-    hide(f32_transport_algebraic);
+    hide(f32_binding);
+    hide(f32_accesses_allowed);
+    hide(f32_store_coverage);
     hide(ideal_outputs_match);
-    hide(outputs_numeric_satisfied);
     hide(spec_step);
-    hide(spec_trace_state_after);
-    hide(spec_collect_trace_events);
-    hide(spec_load_u32_le);
-    hide(spec_store_u32_le);
-    hide(effects_satisfied);
-    let pos = seq![0int];
+    hide(spec_mem_well_formed);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
     let events = spec_collect_trace_events(lines, ctx, init, 4);
-    let ex = f32_observation(s, inp, lines, ctx, init, 4, Storage::F32);
-    assert(f32_cell(s, inp, 0, pos) && f32_cell(s, inp, 1, pos));
-    lemma_f32_cell_bounds(s, inp, l.params@, ctx, mem, 0, pos);
-    lemma_f32_cell_bounds(s, inp, l.params@, ctx, mem, 1, pos);
+    lemma_identity_transport_binding(s, l, inp, ctx, mem, word);
     lemma_identity_test_trace(p, ctx, mem, copy);
-    let last = events.len() - 1;
-    assert(!null_slot_protected_at(s, 1));
-    assert(f32_permitted_at(s, inp, ctx, events[last], 1, pos));
-    if copy {
-        assert(f32_permitted_at(s, inp, ctx, events[0], 0, pos));
-    }
-    assert forall|i: int| #![trigger events[i]] 0 <= i < events.len() implies exists|
-        b: u32,
-        q: Shape,
-    |
-        f32_permitted_at(s, inp, ctx, events[i], b, q) by {
-        if i == last {
-            assert(f32_permitted_at(s, inp, ctx, events[i], 1, pos));
-        } else {
-            assert(f32_permitted_at(s, inp, ctx, events[i], 0, pos));
-        }
-    }
-    assert forall|b: u32, q: Shape| #[trigger]
-        f32_cell(s, inp, b, q) && !protected_location(s, b as int, q) implies exists|i: int|
-        0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == f32_address(
-            ctx,
-            b,
-            q,
-        ) by {
-        assert(b == 1 && q[0] == 0);
-        assert(events[last].addr == f32_address(ctx, b, q));
-    }
-    assert forall|i: int, j: int|
-        0 <= i < j < events.len() && #[trigger] events[i].is_write
-            && #[trigger] events[j].is_write implies events[i].addr != events[j].addr by {
-        assert(i == 0 && copy);
-    }
-    assert(f32_store_coverage(s, inp, ctx, events));
+    lemma_identity_transport_accesses(s, inp, ctx, events, copy, word);
     lemma_initial_state_well_formed(p, mem);
     lemma_f32_trace_effects(s, inp, l.params@, lines, ctx, init, 4, events, Storage::F32);
     // Neither choice of source performs floating arithmetic. Only in this
@@ -1280,19 +1390,7 @@ proof fn lemma_identity_transport_control(
     } else {
         0
     };
-    lemma_u32_store_readback(mem, ctx.params_u64[1] as int, result);
-    assert((ex.bits)(1, pos) == result);
-    assert(s.numerics.min_acc_dtype.is_acc_float());
-    match s.numerics.min_acc_dtype {
-        Storage::F32 | Storage::F16 | Storage::Bf16 => {},
-        _ => {},
-    }
-    assert(acc_dtype_satisfied(s, &ex));
-    assert(l.params@[0].param_id == 0 && l.params@[1].param_id == 1);
-    assert(buffer_input_ok(s, inp, 0));
-    assert(s.domain.buffers@[0].dtype == Storage::F32 && s.domain.buffers@[1].dtype
-        == Storage::F32);
-    lemma_identity_test_values(s, inp, &ex, word, result);
+    lemma_identity_transport_image(s, inp, ctx, mem, events, word, result);
     if copy || word != 0x3f800000 {
         lemma_kernel_execution_intro(s, p, l, inp, ctx, mem, 4, events);
     } else if kernel_satisfies_spec(s, p, l) {
