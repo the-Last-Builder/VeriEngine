@@ -5,6 +5,7 @@ use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::mul::*;
 
 mod controls;
+pub mod score;
 
 verus! {
 
