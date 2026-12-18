@@ -25,6 +25,8 @@ pub mod float;
 pub mod gap;
 pub mod image;
 pub mod memory;
+pub mod outputs;
+pub mod rounding;
 pub mod registers;
 pub mod replay;
 pub mod rounding;
