@@ -361,7 +361,14 @@ fn visits(s: &OpSpec, l: &CoreLaunch, steps: usize, writes: Option<usize>) -> Op
     };
     let visits = candidates.checked_add(s.domain.buffers.len())?;
     let width = candidates.checked_add(s.math.nodes.len())?.checked_add(l.shared_regions.len())?;
-    let work = visits.checked_mul(width)?;
+    let mut work = visits.checked_mul(width)?;
+    // The product already charges candidates * (buffers + regions).
+    // Access checks and shared-symbol lookups scan declarations per lane,
+    // so restore the difference for every fetch, including loop iterations.
+    if candidates < steps {
+        let declarations = s.domain.buffers.len().checked_add(l.shared_regions.len())?;
+        work = work.checked_add((steps - candidates).checked_mul(declarations)?)?;
+    }
     if work <= WORK_LIMIT {
         Some(visits)
     } else {
@@ -1963,7 +1970,14 @@ mod tests {
             .collect();
         let mut p = counted(0, 0, 1, body);
         let k = run(&p).unwrap();
-        assert_eq!(k.fetch_limit, 32 * 4094);
+        // Two buffers and two nodes: one projection per warp unit,
+        // but both declarations are checked on every lane fetch.
+        let cost = |fetches: usize| {
+            let units = fetches.div_ceil(32);
+            units * units + 2 * units + 4 + 2 * fetches
+        };
+        assert!(cost(k.fetch_limit) <= WORK_LIMIT);
+        assert!(cost(k.fetch_limit + 1) > WORK_LIMIT);
         let KernelStmt::WhileLtU32 { body, .. } = &mut p.body[2] else {
             unreachable!()
         };
@@ -1980,6 +1994,95 @@ mod tests {
             }],
         });
         assert_eq!(run(&p).err(), rejected);
+    }
+
+    #[test]
+    fn joint_loads_charge_buffer_validation_for_every_lane() {
+        let (mut s, mut l) = protected_outputs(1024);
+        s.effects.access[1..].fill(Access::In);
+        s.effects.null_slot_protected[1..].fill(false);
+        s.math.outputs.push(OutputDef {
+            target: 0,
+            body: ValueId { node: 1, output: 0 },
+        });
+        l.block[0] = 32;
+        let mut insts = vec![LoadParamU64 {
+            dst_rd: RD,
+            param_id: 1023,
+        }];
+        insts.extend((0..1024).map(|_| LdGlobalF32 {
+            dst_f: F,
+            addr_rd: RD,
+        }));
+        insts.push(ShflSyncBflyF32 {
+            dst_f: F,
+            src_f: F,
+            offset: 1,
+            clamp: 31,
+            membermask: u32::MAX,
+        });
+        let sb = freeze_spec(&s).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let run = |p: &KernelProgram| prepare(&sb, &freeze_program(p).unwrap(), &lb);
+        let mut p = program(insts);
+        assert_eq!(
+            run(&p).err(),
+            Some(PrepareError::WorkLimit(Limit::Projection))
+        );
+        p.body.drain(2..1025);
+        let k = run(&p).unwrap();
+        ledger::group::collect(&mut guidance::Guide::empty(), &k).unwrap();
+    }
+
+    #[test]
+    fn joint_shared_lookups_charge_lane_fetches_even_in_loops() {
+        use verikernel_model::launch::{CoreSharedDecl, SharedElemKind};
+        let (s, mut l) = inputs(TargetArch::Sm90a);
+        l.block[0] = 32;
+        l.static_smem_bytes = 1024 * 16;
+        l.shared_regions = (0..1024)
+            .map(|region_id| CoreSharedDecl {
+                region_id,
+                name: format!("s{region_id}").into_bytes(),
+                count: 16,
+                elem_kind: SharedElemKind::B8,
+                elem_bytes: 1,
+                align_bytes: 16,
+                is_extern: false,
+            })
+            .collect();
+        let sb = freeze_spec(&s).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let run = |p: &KernelProgram| prepare(&sb, &freeze_program(p).unwrap(), &lb);
+        let base = || SmemBase {
+            dst_r: Reg32 { id: 2 },
+            region_id: 1023,
+        };
+        let mut p = program((0..1024).map(|_| base()).collect());
+        p.reg_r_count = 3;
+        assert_eq!(
+            run(&p).err(),
+            Some(PrepareError::WorkLimit(Limit::Projection))
+        );
+        let mut repeated = counted(
+            0,
+            1024,
+            1,
+            vec![KernelStmt::Inst {
+                site_id: 42,
+                inst: base(),
+            }],
+        );
+        repeated.reg_r_count = 3;
+        let k = run(&repeated).unwrap();
+        assert!(k.fetch_limit > 4096 && k.fetch_limit * (1024 + 2) <= WORK_LIMIT);
+        assert!(matches!(
+            ledger::block::collect(&mut guidance::Guide::empty(), &k),
+            Err(ledger::Error::Replay {
+                thread: 0,
+                stop: replay::Stop::Budget { .. }
+            })
+        ));
     }
 
     #[test]
