@@ -318,7 +318,7 @@ pub proof fn lemma_progress(
 }
 
 // An MMA changes neither a packed register nor its two ideal projections.
-proof fn lemma_pair_frame(
+pub(in crate::scalar::replay) proof fn lemma_pair_frame(
     s: ThreadState,
     t: ThreadState,
     v: Packed,

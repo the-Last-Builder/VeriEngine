@@ -23,6 +23,7 @@ pub mod fragments;
 pub mod group;
 pub mod epochs;
 pub(super) mod service;
+pub(super) mod arrival;
 mod shuffle;
 pub(super) mod numerical;
 
