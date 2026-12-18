@@ -23,8 +23,11 @@ verikernel-model = { path = "$root/verikernel/model" }
 verikernel-format = { path = "$root/verikernel/format" }
 verikernel-check = { path = "$root/verikernel/check" }
 TOML
+cp "$root/verikernel/scripts/warpgroup.rs" src/
 cat >src/main.rs <<'RS'
 #![forbid(unsafe_code)]
+
+mod warpgroup;
 use verikernel::{build, Launch, SpecialReg, Submission};
 use verikernel_check::{bind_ptx, verify, Verdict, Violation, Work};
 use verimath::{function, Contract, Real, Tensor, TolerancePolicy, ToleranceScale, Value};
@@ -646,21 +649,21 @@ fn butterflies(target: TargetArch, blocks: u32, width: u32, offset: u32, trips: 
 // One mathematical contraction, independent of the lane, register, and load order.
 #[function(outputs(y))]
 fn product(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> {
-    ordered_product(a, b, 16)
+    ordered_product(a, b, 16, 16)
 }
 
 #[function(outputs(y))]
 fn product32(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> {
-    ordered_product(a, b, 32)
+    ordered_product(a, b, 16, 32)
 }
 
 #[function(outputs(y))]
 fn product17(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> {
-    ordered_product(a, b, 17)
+    ordered_product(a, b, 16, 17)
 }
 
-fn ordered_product<'m>(a: Value<'m, Real, 1>, b: Value<'m, Real, 1>, depth: i64) -> Value<'m, Real, 1> {
-    let i = a.indices_in(128);
+fn ordered_product<'m>(a: Value<'m, Real, 1>, b: Value<'m, Real, 1>, rows: u64, depth: i64) -> Value<'m, Real, 1> {
+    let i = a.indices_in(rows * 8);
     let row = i.floor_div(i.integer_like(8)) * i.integer_like(depth);
     let col = i.floor_mod(i.integer_like(8)) * i.integer_like(depth);
     (a.at(row) * b.at(col)).fold(1..depth, |k, sum| sum + a.at(row + k) * b.at(col + k))
@@ -1306,6 +1309,7 @@ fn main() {
     accumulation_decisions();
     let measure = std::env::args().nth(1).as_deref() == Some("--measure");
     contraction_decisions(measure);
+    warpgroup::constructions();
     warp_decisions();
     compare_work(measure);
     let at = |m| {
