@@ -15,6 +15,8 @@ use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
 use vstd::arithmetic::power2::*;
 
+pub mod feasibility;
+
 verus! {
 
 /// Exact dyadic form of the independent finite BF16/F32 storage decoding.
