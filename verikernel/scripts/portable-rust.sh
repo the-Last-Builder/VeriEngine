@@ -493,6 +493,98 @@ fn accumulation_decisions() {
     }
 }
 
+#[function(outputs(y))]
+fn seven_products(x: Value<Real, 1>) -> Value<Real, 1> {
+    // Each of the seven matrices has sixteen columns of 1, 2, ..., 7 respectively.
+    x + CoreDy { m: 7, e: 6 }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ring { Ordered, NoRelease, LostGeneration, OldDrain }
+
+fn pipeline(target: TargetArch, mode: Ring) -> Submission {
+    let t = Tensor::f32([32]);
+    let r = CoreValueRange { lo: CoreDy { m: -1, e: 0 }, hi: CoreDy { m: 1, e: 0 } };
+    let spec = seven_products::freeze(seven_products::Tensors { x: t.range(r), y: t }, budget(2)).unwrap();
+    let launch = Launch { entry: "pipeline", target, grid: [1,1,1], block: [32,1,1] };
+    build(&spec, launch, |k, op| {
+        let (x, y, offset, ptr) = (k.rd()?, k.rd()?, k.rd()?, k.rd()?);
+        let x = k.ld_param_u64(x, op.ports().x)?;
+        let y = k.ld_param_u64(y, op.ports().y)?;
+        let (lane, base, a, b) = (k.r()?, k.r()?, k.r()?, k.r()?);
+        let lane = k.read_special(lane, SpecialReg::TidX)?;
+        let offset = k.mul_wide_u32(offset, lane, 4)?;
+        let addr = k.add_u64(ptr, x, offset)?;
+        let (acc, generation, unit) = (k.f32()?, k.f32()?, k.f32()?);
+        let acc = k.ld_global_f32(acc, addr)?;
+        let one = k.mov_f32(unit, 0x3f80_0000)?;
+        let first = k.mov_f32(generation, one)?;
+        let reg = k.r()?;
+        let ones = k.cvt_rn_bf16x2_f32(reg, one, one)?;
+        let space = k.shared_b8(1024)?;
+        let base = k.smem_base(base, space)?;
+        let a = k.mad_lo_u32(a, lane, 16, base)?;
+        let b = k.add_u32(b, a, 512)?;
+        // Prologue publishes generation one. The same two program points
+        // now each handle three different pairs of producer/reader epochs.
+        k.stmatrix_x4_b16(a, [ones; 4], false)?;
+        k.bar_sync()?;
+        let (iv, end) = (k.r()?, k.r()?);
+        let iv = k.mov_u32(iv, 0)?;
+        let end = k.mov_u32(end, 3)?;
+        let (_, ([], [_, acc])) = k.while_lt_u32(iv, end, 1, ([], [first, acc]),
+            |k, _, ([], [mut next, mut sum])| {
+                let dst = [sum.reg(), k.f32()?, k.f32()?, k.f32()?];
+                let regs = [k.r()?, k.r()?, k.r()?, k.r()?];
+                for (produce, consume, publish) in [(b, a, true), (a, b, mode != Ring::LostGeneration)] {
+                    next = k.fma_rn_f32(generation, one, one, next)?;
+                    let pack = k.r()?;
+                    let pack = k.cvt_rn_bf16x2_f32(pack, next, next)?;
+                    if publish {
+                        k.stmatrix_x4_b16(produce, [pack;4], false)?;
+                    }
+                    let tile = k.ldmatrix_x4_b16(regs, consume, false)?;
+                    sum = k.mma_sync_bf16_m16n8k16(dst, tile, [ones;2], [sum;4])?[0];
+                    if mode != Ring::NoRelease { k.bar_sync()?; }
+                }
+                Ok(([], [next, sum]))
+            })?;
+        // Drain the last published row, not a different, still readable row.
+        let src = if mode == Ring::OldDrain { b } else { a };
+        let regs = [k.r()?, k.r()?, k.r()?, k.r()?];
+        let dst = [acc.reg(), k.f32()?, k.f32()?, k.f32()?];
+        let tile = k.ldmatrix_x4_b16(regs, src, false)?;
+        let out = k.mma_sync_bf16_m16n8k16(dst, tile, [ones;2], [acc;4])?[0];
+        let addr = k.add_u64(ptr, y, offset)?;
+        k.hint(out).represents(op.math().y, [0]);
+        k.st_global_f32(addr, out)
+    }).unwrap()
+}
+
+fn ring_decisions() {
+    use verikernel_check::{Pending, scalar::replay::Stop};
+    for target in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
+        let good = pipeline(target, Ring::Ordered);
+        let (s, _, l) = good.frames();
+        let (proof, _) = accepted(&good, false);
+        assert_eq!(proof.emit(), accepted(&good, true).0.emit());
+        for mode in [Ring::NoRelease, Ring::LostGeneration, Ring::OldDrain] {
+            let changed = pipeline(target, mode);
+            let (other, q, launch) = changed.frames();
+            assert_eq!((s, l), (other, launch));
+            match verify(s, q, l, Some(&good.hints())).verdict {
+                Verdict::Inconclusive(Pending::Warp { first_thread: 0, stop: Stop::Memory { .. } })
+                    if mode == Ring::NoRelease => (),
+                Verdict::Inconclusive(Pending::Output(_)) if mode != Ring::NoRelease => (),
+                Verdict::Inconclusive(p) => panic!("unexpected pipeline obligation: {p:?}"),
+                Verdict::Invalid(e) => panic!("malformed pipeline: {e:?}"),
+                Verdict::Fail(e) => panic!("unexpected counterexample: {e:?}"),
+                Verdict::Pass(_) => panic!("accepted a missing release or stale generation"),
+            }
+        }
+    }
+}
+
 // The reference is row-major mathematics, not an unrolled copy of the
 // physical XOR/FMA tree. Every coordinate receives the whole warp's sum.
 #[function(outputs(partner, total))]
@@ -606,6 +698,7 @@ fn main() {
     grid_decisions();
     control_decisions();
     recurrences();
+    ring_decisions();
     accumulation_decisions();
     warp_decisions();
     compare_work(std::env::args().nth(1).as_deref() == Some("--measure"));
