@@ -322,11 +322,11 @@ mod tests {
     fn group() -> Vec<Warp> {
         let (s, mut l) = inputs(TargetArch::Sm90a);
         l.block[0] = 128;
-         // Only initialize real replay banks here. Control fetch is the caller's job.
-         let p = program(vec![LoadParamU64 {
-             dst_rd: Reg64 { id: 0 },
-             param_id: 1,
-         }]);
+        // Only initialize real replay banks here. Control fetch is the caller's job.
+        let p = program(vec![LoadParamU64 {
+            dst_rd: Reg64 { id: 0 },
+            param_id: 1,
+        }]);
         let k = prepare(
             &freeze_spec(&s).unwrap(),
             &freeze_program(&p).unwrap(),
