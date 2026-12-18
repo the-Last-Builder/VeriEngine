@@ -292,6 +292,7 @@ mod tests {
                 &mut shared,
                 0,
                 cur,
+                cur.g,
                 Ghost::assume_new(),
                 Ghost::assume_new(),
             )

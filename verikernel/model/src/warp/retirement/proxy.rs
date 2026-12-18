@@ -4,6 +4,8 @@
 use super::*;
 use crate::satisfaction::grouped::barrier;
 
+pub mod visibility;
+
 verus! {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
