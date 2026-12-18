@@ -1,103 +1,124 @@
-//! Physical realization of disjoint F32 buffers, independent of execution.
+//! Realize each readable input in its declared storage width. An output
+//! allocation need not have any initialized bytes before the first store.
 use super::*;
 use crate::launch::{CoreParamDecl, TargetArch};
 use vstd::set_lib::*;
 
 verus! {
 
-// Initialize exactly the readable intervals. Disjointness makes the owner
-// unique, independent of declaration order, spacing and buffer lengths.
-spec fn supplies_byte(s: &OpSpec, inp: &InputState, ctx: ThreadContext, b: u32, a: int) -> bool {
+pub open spec fn supplies_byte(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    b: u32,
+    a: int,
+) -> bool {
     &&& b < s.domain.buffers@.len()
     &&& readable_buffer(s, b as int)
-    &&& ctx.params_u64[b] as int <= a < f32_end(s, inp, ctx, b)
+    &&& ctx.params_u64[b] as int <= a < element::end(s, inp, ctx, b)
 }
 
-spec fn f32_interval(s: &OpSpec, inp: &InputState, ctx: ThreadContext, b: u32) -> bool {
+pub open spec fn interval(s: &OpSpec, inp: &InputState, ctx: ThreadContext, b: u32) -> bool {
+    let d = buffer_dtype_at(s, b as int);
     &&& ctx.params_u64.dom().contains(b)
-    &&& s.domain.buffers@[b as int].dtype == Storage::F32
+    &&& element::supported(d)
+    &&& ctx.params_u64[b] as int % element::width(d) as int == 0
     &&& buffer_shape(s, inp, b as int).len() == 1
-    &&& f32_end(s, inp, ctx, b) <= 18446744073709551616
+    &&& element::end(s, inp, ctx, b) <= 18446744073709551616
 }
 
-proof fn lemma_input_image(s: &OpSpec, inp: &InputState, ctx: ThreadContext) -> (mem: Map<int, int>)
+spec fn input_byte(s: &OpSpec, inp: &InputState, ctx: ThreadContext, a: int) -> int {
+    let b = choose|b: u32| supplies_byte(s, inp, ctx, b, a);
+    let offset = a - ctx.params_u64[b] as int;
+    let d = buffer_dtype_at(s, b as int);
+    let w = element::width(d) as int;
+    let word = old_bits(inp, b as int, seq![offset / w]);
+    element::bytes(d, word)[offset % w]
+}
+
+/// Disjointness makes the chosen owner unique even when a halfword is
+/// immediately adjacent to a word. This image is an existence witness;
+/// the execution theorem still quantifies over every admissible image.
+pub proof fn lemma_input_image(s: &OpSpec, inp: &InputState, ctx: ThreadContext) -> (mem: Map<
+    int,
+    int,
+>)
     requires
         input_valid(s, inp),
-        forall|b: u32| b < s.domain.buffers@.len() ==> f32_interval(s, inp, ctx, b),
+        forall|b: u32| b < s.domain.buffers@.len() ==> interval(s, inp, ctx, b),
         forall|a: u32, b: u32|
-            #![trigger ctx.params_u64[a], ctx.params_u64[b]]
-            a < s.domain.buffers@.len() && b < s.domain.buffers@.len() && a != b ==> f32_end(
+            #![trigger ctx.params_u64[a],ctx.params_u64[b]]
+            a < s.domain.buffers@.len() && b < s.domain.buffers@.len() && a != b ==> element::end(
                 s,
                 inp,
                 ctx,
                 a,
-            ) <= ctx.params_u64[b] as int || f32_end(s, inp, ctx, b) <= ctx.params_u64[a] as int,
+            ) <= ctx.params_u64[b] as int || element::end(s, inp, ctx, b)
+                <= ctx.params_u64[a] as int,
     ensures
         spec_mem_well_formed(mem),
         forall|a: int| #[trigger]
             mem.dom().contains(a) ==> exists|b: u32| supplies_byte(s, inp, ctx, b, a),
         forall|b: u32, p: Shape| #[trigger]
             f32_cell(s, inp, b, p) && readable_buffer(s, b as int) ==> {
-                let addr = f32_address(ctx, b, p);
-                &&& spec_bytes_initialized(mem, addr, 4)
-                &&& spec_load_u32_le(mem, addr) == old_bits(inp, b as int, p)
+                let d = buffer_dtype_at(s, b as int);
+                let addr = element::at(s, ctx, b, p);
+                &&& spec_bytes_initialized(mem, addr, element::width(d))
+                &&& element::load(d, mem, addr) == old_bits(inp, b as int, p)
             },
 {
     hide(well_formed);
     hide(constraints_hold);
     hide(buffer_shape);
-    hide(spec_load_u32_le);
+    hide(element::load);
     lemma_int_range(0, 18446744073709551616);
     let mem = Map::new(
         set_int_range(0, 18446744073709551616).filter(
             |a: int| exists|b: u32| supplies_byte(s, inp, ctx, b, a),
         ),
-        |a: int|
-            {
-                let b = choose|b: u32| supplies_byte(s, inp, ctx, b, a);
-                let offset = a - ctx.params_u64[b] as int;
-                let word = old_bits(inp, b as int, seq![offset / 4]);
-                spec_u32_le_bytes(word)[offset % 4]
-            },
+        |a: int| input_byte(s, inp, ctx, a),
     );
     assert forall|a: int| #[trigger] mem.dom().contains(a) implies 0 <= a < 18446744073709551616
         && 0 <= mem[a] < 256 by {
         let b = choose|b: u32| supplies_byte(s, inp, ctx, b, a);
-        let byte = (a - ctx.params_u64[b] as int) % 4;
+        assert(interval(s, inp, ctx, b));
+        let d = buffer_dtype_at(s, b as int);
+        let byte = (a - ctx.params_u64[b] as int) % element::width(d) as int;
+        assert(0 <= byte < element::width(d) <= 4);
         assert(byte == 0 || byte == 1 || byte == 2 || byte == 3);
     }
     assert forall|b: u32, p: Shape| #[trigger]
         f32_cell(s, inp, b, p) && readable_buffer(s, b as int) implies {
-        let addr = f32_address(ctx, b, p);
-        &&& spec_bytes_initialized(mem, addr, 4)
-        &&& spec_load_u32_le(mem, addr) == old_bits(inp, b as int, p)
+        let d = buffer_dtype_at(s, b as int);
+        let addr = element::at(s, ctx, b, p);
+        &&& spec_bytes_initialized(mem, addr, element::width(d))
+        &&& element::load(d, mem, addr) == old_bits(inp, b as int, p)
     } by {
-        let addr = f32_address(ctx, b, p);
+        let addr = element::at(s, ctx, b, p);
+        let d = buffer_dtype_at(s, b as int);
         let word = old_bits(inp, b as int, p);
-        assert(f32_interval(s, inp, ctx, b));
-        assert(0 <= p[0] < buffer_shape(s, inp, b as int)[0]);
+        let base = ctx.params_u64[b] as int;
+        let n = buffer_shape(s, inp, b as int)[0];
+        assert(interval(s, inp, ctx, b));
+        assert(0 <= p[0] < n);
         assert(p =~= seq![p[0]]);
-        assert(s.domain.buffers@[b as int].dtype == Storage::F32);
         assert(buffer_input_ok(s, inp, b as int));
         assert(word == ((inp.tensors)(b).at)(p));
-        assert(Storage::F32.finite(word));
+        assert(d.finite(word));
         lemma2_to64();
+        element::lemma_bounds(d, base, n, p[0]);
         assert forall|a: int|
             #![trigger mem.dom().contains(a)]
             #![trigger mem[a]]
-            addr <= a < addr + 4 implies mem.dom().contains(a) && mem[a] == spec_u32_le_bytes(
-            word,
-        )[a - addr] by {
+            addr <= a < addr + element::width(d) implies mem.dom().contains(a) && mem[a]
+            == element::bytes(d, word)[a - addr] by {
             assert(supplies_byte(s, inp, ctx, b, a));
             let c = choose|c: u32| supplies_byte(s, inp, ctx, c, a);
             assert(c == b);
-            let offset = a - ctx.params_u64[b] as int;
-            assert(offset / 4 == p[0] && offset % 4 == a - addr);
+            element::lemma_index(d, base, p[0], a);
+            assert(seq![(a - base) / element::width(d) as int] =~= p);
         }
-        // An identical store leaves the image unchanged. Read back raw
-        // bits, not decoded values, to preserve even the sign of zero.
-        assert(spec_store_u32_le(mem, addr, word) =~= mem);
-        lemma_u32_store_readback(mem, addr, word);
+        element::lemma_readback(d, mem, addr, word);
     }
     mem
 }
@@ -139,11 +160,22 @@ pub proof fn lemma_f32_buffers_binding(s: &OpSpec, l: &CoreLaunch, inp: &InputSt
         assert(1 <= buffer_shape(s, inp, b as int)[0] <= 4294967296);
         assert(4 + 17179869184 * b <= u64::MAX);
     }
-    assert forall|b: u32| b < count implies f32_interval(s, inp, ctx, b) by {
+    assert forall|b: u32| b < count implies interval(s, inp, ctx, b) by {
         assert(l.params@[b as int].param_id == b);
         assert(ctx.params_u64[b] as int == 4 + 17179869184 * b);
     }
     let mem = lemma_input_image(s, inp, ctx);
+    // Instantiate the typed image at the launch's declared element type.
+    assert forall|b: u32, p: Shape| #[trigger]
+        f32_cell(s, inp, b, p) && readable_buffer(s, b as int) implies {
+        let a = f32_address(ctx, b, p);
+        &&& spec_bytes_initialized(mem, a, 4)
+        &&& spec_load_u32_le(mem, a) == old_bits(inp, b as int, p)
+    } by {
+        assert(l.params@[b as int].param_id == b);
+        assert(buffer_dtype_at(s, b as int) == Storage::F32);
+        assert(element::at(s, ctx, b, p) == f32_address(ctx, b, p));
+    }
     assert(kernel_binding(s, l, inp, ctx, mem));
 }
 
