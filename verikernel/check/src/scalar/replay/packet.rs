@@ -20,6 +20,8 @@ use verikernel_model::satisfaction::{
 use verikernel_model::warp::{self, descriptor::issue, retirement as ordering};
 use verimath_check::graph::formula::*;
 
+pub(super) mod serve;
+
 verus! {
 
 pub(super) open spec fn fetched(
