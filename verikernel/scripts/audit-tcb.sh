@@ -106,7 +106,24 @@ allowed = {
 }
 features = {"serde": {"derive"}, "clap": {"derive"}, "serde_json": {"float_roundtrip"},
             "syn": {"full", "parsing"}}
-local = {**roots, "vstd": Path("/opt/veriengine/verus/source/vstd")}
+registry = "registry+https://github.com/rust-lang/crates.io-index"
+# Published support crates matching Verus 8bf68ee. Keep these independent of
+# the lockfile: --locked alone would also accept a different reviewed graph.
+version = "0.0.0-2026-11-01-0251"
+pins = ("vstd", "verus_state_machines_macros")
+checksums = {
+    "vstd": "7cfcc2fc379ffbcda31111f1a7da2a34d00bd984407cfa85d1edcf64da38dbd2",
+    "verus_builtin": "b5cecde3e49b95f670dee0000707b0fe24d3894ffec56d9e6c49f404878b30e9",
+    "verus_builtin_macros": "94dbd5043818524d73436d4dd20a8f67f8f8c13dc00d2662d643ce994ff2dbb5",
+    "verus_state_machines_macros": "36b7a87f62a49719385cad07ad58ad9d17af29642dd331a5cdc25eba2423b716",
+    "verus_prettyplease": "2b2cf0618d8d5ed0cde78122effaf56f5be0a0d0e0f9066735fa9f17d6ba6a4a",
+    "verus_syn": "461620a5ec0fb547ba398e42fb25a017bd8764798a32099eed73c77dd979ac39",
+}
+support_features = {
+    "vstd": {"default", "std", "alloc"},
+    "verus_syn": {"clone-impls", "default", "derive", "extra-traits", "full", "parsing",
+                  "printing", "proc-macro", "visit", "visit-mut"},
+}
 tests = {cli: ("inspect", "math_frontend"), dsl: ("ptx",), sim: ("gemm", "attention")}
 
 def require(condition, error):
@@ -118,9 +135,29 @@ physical = {m for root in inventory for m in root.rglob("Cargo.toml")}
 expected = {root / "Cargo.toml" for root in paths}
 require(physical == expected, f"unexpected or missing manifests: {sorted(physical ^ expected)}")
 workspace = tomllib.loads(Path("../Cargo.toml").read_text())
-require(not {"patch", "replace"} & workspace.keys(), "Cargo source overrides are not audited")
-for key in workspace["workspace"]["dependencies"]:
+config = Path("../.cargo")
+require(not {"patch", "replace"} & workspace.keys() and not config.exists() and not config.is_symlink(),
+        "Cargo source overrides are not audited")
+declared = workspace["workspace"]["dependencies"]
+for key in pins:
+    require(declared.get(key) == "=" + version, f"expected exact crates.io pin for {key}: ={version}")
+for key, dep in declared.items():
     require(not key.startswith("verikernel") or key in roots, f"unknown workspace dependency {key}")
+    require(key in pins or (key not in checksums and
+            not (isinstance(dep, dict) and dep.get("package") in checksums)),
+            f"unexpected Verus support dependency or alias: {key}")
+
+# Diagnose a corrupt or substituted lock before Cargo can fail for unrelated
+# reasons. A matching entry alongside a second copy must not suffice.
+locked = tomllib.loads(Path("../Cargo.lock").read_text())["package"]
+for key, checksum in checksums.items():
+    entries = [p for p in locked if p["name"] == key]
+    require(len(entries) == 1, f"expected one locked package for {key}")
+    entry = entries[0]
+    require(entry.get("source") == registry and "replace" not in entry, f"expected crates.io source for {key}")
+    require(entry["version"] == version, f"unexpected locked version for {key}")
+    require(entry.get("checksum") == checksum, f"unexpected locked checksum for {key}")
+
 metadata = json.loads(subprocess.check_output([
     "cargo", "metadata", "--offline", "--locked", "--no-deps", "--format-version=1",
 ]))
@@ -130,6 +167,26 @@ for manifest, pkg in packages.items():
     if pkg["name"].startswith("verikernel") or any(manifest.is_relative_to(r) for r in inventory):
         require(manifest.parent == roots.get(pkg["name"]), f"{manifest}: unexpected member {pkg['name']}")
     require(not any(dep["name"] == sim for dep in pkg["dependencies"]), f"{manifest}: {sim} must have no dependents")
+    for dep in pkg["dependencies"]:
+        if dep["name"] in checksums or dep["rename"] in checksums:
+            require(dep["name"] in pins and not dep["rename"] and dep["source"] == registry
+                    and dep["req"] == "=" + version and dep["uses_default_features"] and not dep["features"]
+                    and not dep["optional"] and not dep["target"] and dep["kind"] is None,
+                    f"{manifest}: forbidden Verus support dependency or features: {dep}")
+
+# --no-deps checks declarations even when a mutation would invalidate the
+# lock. Separately check Cargo's actual package IDs and unified features.
+graph = json.loads(subprocess.check_output([
+    "cargo", "metadata", "--offline", "--locked", "--all-features", "--format-version=1",
+]))
+nodes = {n["id"]: n for n in graph["resolve"]["nodes"]}
+for key in checksums:
+    matches = [p for p in graph["packages"] if p["name"] == key]
+    require(len(matches) == 1 and matches[0]["source"] == registry and matches[0]["version"] == version,
+            f"unexpected resolved package for {key}")
+    node = nodes[matches[0]["id"]]
+    require(set(node["features"]) == support_features.get(key, set()),
+            f"unexpected resolved features for {key}: {node['features']}")
 
 # Resolve build, test, optional and platform-specific edges, not just the host graph.
 def tree(name, *args):
@@ -176,7 +233,7 @@ for name, root in roots.items():
                 and set(dep["features"]) == expected_features and (key != "syn" or dep["req"] == "^3")
                 and dep["uses_default_features"] == (key != "syn"),
                 f"{manifest}: forbidden dependency or features: {dep}")
-        source = str(local[key]) if key in local else "registry+https://github.com/rust-lang/crates.io-index"
+        source = str(roots[key]) if key in roots else registry
         require((dep.get("path") or dep["source"]) == source, f"{manifest}: expected {key} from {source}")
     deps = {dep["name"] for dep in pkg["dependencies"]}
     require(deps == allowed[name] | dev, f"{manifest}: expected dependencies {sorted(allowed[name] | dev)}")
@@ -195,7 +252,7 @@ for name, root in roots.items():
             continue
         external = line.split("|")[0]
         require(name != dsl and (name not in verified or external in vstd)
-                and (" (/" not in external or external in vstd)
+                and " (/" not in external
                 and not re.search(r"cuda|cvc[0-9]|^veri(cache|kernel|engine)|^(rand|getrandom)$", key, re.I),
                 f"{manifest}: forbidden package in dependency tree: {key}")
 
