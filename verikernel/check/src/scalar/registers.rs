@@ -296,7 +296,7 @@ pub proof fn lemma_next(
             let u = ideal_step(lines, ctx, pre, v)->Some_0;
             &&& represented(after, inp, post, u)
             &&& post.pc == pre.pc + 1
-            &&& post.r == pre.r && post.rd == pre.rd && post.mem == pre.mem
+            &&& post.r == pre.r && post.rd == pre.rd && post.p == pre.p && post.mem == pre.mem
             &&& u.words == v.words
         }),
 {

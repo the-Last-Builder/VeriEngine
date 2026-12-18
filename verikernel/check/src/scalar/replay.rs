@@ -337,7 +337,7 @@ proof fn lemma_initial(
 )
     requires
         static_f32(s),
-        address::blank(&a.addr, p.reg_r_count, p.reg_rd_count),
+        address::blank(&a.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count),
         a.bank@ == registers::uninitialized(p.reg_f_count),
         a.writes@ == Seq::<Cell>::empty(),
         a.values@ == Seq::<Float>::empty(),
@@ -359,7 +359,7 @@ proof fn lemma_initial(
         &&& a.represents(s, &inp, ctx, init, empty_ideal(), Seq::empty())
     } by {
         let init = spec_initial_state_for_program(p, mem);
-        address::lemma_empty(s, &a.addr, ctx, init, p.reg_r_count, p.reg_rd_count);
+        address::lemma_empty(s, &a.addr, ctx, init, p.reg_r_count, p.reg_rd_count, p.reg_p_count);
         registers::lemma_empty(a.bank@, &inp, init, empty_ideal(), p.reg_f_count);
         image::lemma_empty(s, &inp, l.params@, ctx, mem, init);
         coverage::lemma_empty(s, &inp, ctx);
@@ -478,11 +478,12 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords) -> (
     let p = &k.program;
     let s = &k.contract;
     let lines = &k.module.lines;
-    if p.reg_r_count > 4096 || p.reg_rd_count > 4096 || p.reg_f_count > 4096 {
+    if p.reg_r_count > 4096 || p.reg_rd_count > 4096 || p.reg_f_count > 4096 || p.reg_p_count
+        > 4096 {
         return Err(Stop::RegisterLimit);
     }
     let mut a = State {
-        addr: address::empty(p.reg_r_count, p.reg_rd_count),
+        addr: address::empty(p.reg_r_count, p.reg_rd_count, p.reg_p_count),
         bank: registers::empty(p.reg_f_count),
         writes: coverage::empty(),
         values: Vec::new(),
