@@ -26,6 +26,31 @@ proof fn skipped_wait(
     crate::satisfaction::lemma_unsupported_line_excluded(s, p, l, i, invalid);
 }
 
+// A dead use still has to describe a legal tile and matching accumulator count.
+proof fn skipped_shape(
+    s: &verimath_model::opspec::OpSpec,
+    p: &crate::ir::KernelProgram,
+    l: &crate::launch::CoreLaunch,
+    i: int,
+    inst: KernelInst,
+)
+    requires
+        0 <= i < crate::satisfaction::kernel_lines(p).len(),
+        crate::satisfaction::kernel_lines(p)[i] == (FlatPtxLine::Inst { inst }),
+        match inst {
+            KernelInst::WgmmaMmaAsyncSsBf16 { n_dim, d_regs, .. }
+            | KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, d_regs, .. } => {
+                !(8 <= n_dim <= 256 && n_dim % 8 == 0 && d_regs@.len() == n_dim / 2)
+            },
+            _ => false,
+        },
+    ensures
+        !crate::satisfaction::kernel_satisfies_spec(s, p, l),
+{
+    assert(collective(inst));
+    crate::satisfaction::lemma_unsupported_line_excluded(s, p, l, i, inst);
+}
+
 spec fn example(base: ThreadContext) -> Cta {
     Cta {
         lines: seq![FlatPtxLine::Inst { inst: KernelInst::WgmmaFence }, FlatPtxLine::Ret],

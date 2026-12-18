@@ -18,7 +18,7 @@ pub open spec fn issued(h: Seq<KernelInst>, i: int) -> bool {
 
 pub open spec fn valid_wait(op: KernelInst) -> bool {
     match op {
-        KernelInst::WgmmaWaitGroup { max_pending } => max_pending <= WGMMA_MAX_PENDING,
+        KernelInst::WgmmaWaitGroup { .. } => wgmma_qualified(op),
         _ => true,
     }
 }
@@ -311,9 +311,9 @@ pub open spec fn register_word(op: KernelInst, j: int) -> u64
 pub open spec fn register_supported(op: KernelInst) -> bool {
     use KernelInst::*;
     match op {
-        WgmmaMmaAsyncSsBf16 { d_regs, n_dim, .. }
-        | WgmmaMmaAsyncRsBf16 { d_regs, n_dim, .. } => spec_wgmma_bf16_shape(n_dim, d_regs@.len()),
-        WgmmaWaitGroup { .. } => valid_wait(op),
+        WgmmaMmaAsyncSsBf16 { .. } | WgmmaMmaAsyncRsBf16 { .. } | WgmmaWaitGroup { .. } => {
+            wgmma_qualified(op)
+        },
         WgmmaFence
         | WgmmaCommitGroup
         | LoadParamU64 { .. }

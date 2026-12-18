@@ -235,6 +235,20 @@ pub open spec fn spec_wgmma_bf16_shape(n: u32, slots: nat) -> bool {
 /// A wait may leave at most seven of the eight committed groups pending.
 pub const WGMMA_MAX_PENDING: u32 = 7;
 
+/// Static WGMMA constraints apply before execution, including instructions
+/// in untaken arms and zero-trip loops. They do not establish participation.
+pub open spec fn wgmma_qualified(inst: KernelInst) -> bool {
+    match inst {
+        KernelInst::WgmmaWaitGroup { max_pending } => max_pending <= WGMMA_MAX_PENDING,
+        KernelInst::WgmmaMmaAsyncSsBf16 { n_dim, d_regs, .. }
+        | KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, d_regs, .. } => spec_wgmma_bf16_shape(
+            n_dim,
+            d_regs@.len(),
+        ),
+        _ => true,
+    }
+}
+
 /// Per-bank declaration counts and structured body. The entry name, target,
 /// parameters and optional register limit come from `CoreLaunch` instead.
 #[derive(PartialEq, Eq, Debug)]

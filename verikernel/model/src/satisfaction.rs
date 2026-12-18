@@ -147,8 +147,13 @@ pub open spec fn cta_instruction(inst: KernelInst) -> bool {
     inst is BarSync || work_instruction(inst) || packet_instruction(inst)
 }
 
-pub open spec fn spec_grid_inst(inst: KernelInst) -> bool {
+/// Source preflight recognizes opcodes before detailed operand diagnostics.
+pub open spec fn grid_opcode(inst: KernelInst) -> bool {
     spec_supported_inst(inst) || crate::warp::shuffle::supported(inst) || cta_instruction(inst)
+}
+
+pub open spec fn spec_grid_inst(inst: KernelInst) -> bool {
+    grid_opcode(inst) && wgmma_qualified(inst)
 }
 
 pub open spec fn needs_cta(lines: Seq<FlatPtxLine>) -> bool {

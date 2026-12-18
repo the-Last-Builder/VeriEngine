@@ -1,6 +1,7 @@
 //! Controls start at uninitialized registers and use ordinary scalar rounds
 //! to reach both the address and the data operands of the store.
 use super::*;
+use crate::ideal::*;
 use crate::launch::TargetArch;
 
 verus! {
@@ -79,27 +80,54 @@ spec fn init() -> ThreadState {
     spec_initial_state_for_counts(0, 0, 4, 0, 0, Map::empty())
 }
 
+spec fn lane(n: nat, x: int) -> ThreadState {
+    if n == 0 {
+        init()
+    } else {
+        let s = spec_with_pc(spec_set_r(init(), 1, x), n);
+        let s = if n >= 2 {
+            spec_set_r(s, 0, x * 16)
+        } else {
+            s
+        };
+        if n >= 3 {
+            spec_set_r(s, 2, x * 65538)
+        } else {
+            s
+        }
+    }
+}
+
 spec fn operands(n: nat) -> WarpState {
-    WarpState {
-        threads: Seq::new(
-            32,
-            |l: int|
-                {
-                    let x = 32 + l;
-                    let s = spec_with_pc(spec_set_r(init(), 1, x), n);
-                    let s = if n >= 2 {
-                        spec_set_r(s, 0, x * 16)
-                    } else {
-                        s
-                    };
-                    if n >= 3 {
-                        spec_set_r(s, 2, x * 65538)
-                    } else {
-                        s
-                    }
-                },
-        ),
-        ..start(init())
+    WarpState { threads: Seq::new(32, |l: int| lane(n, 32 + l)), ..start(init()) }
+}
+
+// Resolve the concrete opcodes before quantifying over both warp sequences.
+// Register updates, ideal transfer and the empty event belong to the same step.
+proof fn scalar_lane(st: bool, ld: bool, n: nat, ctx: ThreadContext)
+    requires
+        n < 3,
+        32 <= ctx.coords.tid_x < 64,
+    ensures
+        ({
+            let code = lines(st, ld);
+            let x = ctx.coords.tid_x as int;
+            let s = lane(n, x);
+            &&& spec_step(code, ctx, s) == StepOutcome::Next(lane(n + 1, x))
+            &&& ideal_step(code, ctx, s, empty_ideal()) == Some(empty_ideal())
+            &&& spec_step_mem_event(code, ctx, s, n) is None
+        }),
+{
+    let code = lines(st, ld);
+    let x = ctx.coords.tid_x as int;
+    let s = lane(n, x);
+    assert(s.pc == n);
+    if n == 0 {
+        assert(spec_step(code, ctx, s) == StepOutcome::Next(lane(1, x)));
+    } else if n == 1 {
+        assert(spec_step(code, ctx, s) == StepOutcome::Next(lane(2, x)));
+    } else {
+        assert(spec_step(code, ctx, s) == StepOutcome::Next(lane(3, x)));
     }
 }
 
@@ -119,15 +147,34 @@ proof fn scalar_round(st: bool, ld: bool, n: nat)
             operands(n + 1),
         ),
 {
+    hide(spec_step);
+    hide(ideal_step);
+    hide(spec_step_mem_event);
+    hide(lines);
+    hide(lane);
     let code = lines(st, ld);
     let c = contexts();
-    assert(participants(c));
-    if n == 0 {
-        assert(ordinary(code, c, 0, start(init()), operands(1)));
-    } else if n == 1 {
-        assert(ordinary(code, c, 1, operands(1), operands(2)));
+    let pre = if n == 0 {
+        start(init())
     } else {
-        assert(ordinary(code, c, 2, operands(2), operands(3)));
+        operands(n)
+    };
+    let post = operands(n + 1);
+    assert(participants(c));
+    assert forall|l: int| 0 <= l < 32 implies {
+        let s = #[trigger] pre.threads[l];
+        &&& spec_step(code, c[l], s) == StepOutcome::Next(post.threads[l])
+        &&& ideal_step(code, c[l], s, pre.ideals[l]) == Some(post.ideals[l])
+        &&& spec_step_mem_event(code, c[l], s, n) is None
+        &&& pre.traces[l] == post.traces[l]
+    } by {
+        assert(32 <= c[l].coords.tid_x < 64);
+        if n == 0 {
+            reveal(lane);
+            assert(lane(0, 32 + l) == init());
+        }
+        assert(pre.threads[l] == lane(n, 32 + l));
+        scalar_lane(st, ld, n, c[l]);
     }
 }
 

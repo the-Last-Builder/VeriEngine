@@ -13,7 +13,7 @@ verus! {
 
 fn supported(inst: &KernelInst) -> (ok: bool)
     ensures
-        ok == spec_grid_inst(*inst),
+        ok == grid_opcode(*inst),
 {
     match inst {
         KernelInst::ShflSyncBflyF32 { offset, clamp, membermask, .. } => *offset < 32 && *clamp
@@ -52,7 +52,7 @@ fn supported(inst: &KernelInst) -> (ok: bool)
 }
 
 pub(super) open spec fn allowed(inst: KernelInst, l: &CoreLaunch) -> bool {
-    spec_grid_inst(inst) && (!cta_instruction(inst) || l.block[0] % 32 == 0) && match inst {
+    grid_opcode(inst) && (!cta_instruction(inst) || l.block[0] % 32 == 0) && match inst {
         KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
         KernelInst::LoadParamU32 { .. } => false,
         _ => true,

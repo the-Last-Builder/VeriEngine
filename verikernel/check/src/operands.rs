@@ -404,12 +404,11 @@ pub open spec fn spec_inst_contract_valid(l: &CoreLaunch, inst: &KernelInst) -> 
         KernelInst::SetMaxNReg { regs, .. } => l.target_arch.spec_supports_setmaxnreg() && 24
             <= *regs <= 256 && *regs % 8 == 0,
         KernelInst::WgmmaFence
-        | KernelInst::WgmmaCommitGroup => l.target_arch.spec_supports_wgmma(),
-        KernelInst::WgmmaWaitGroup { max_pending } => l.target_arch.spec_supports_wgmma()
-            && *max_pending <= WGMMA_MAX_PENDING,
-        KernelInst::WgmmaMmaAsyncSsBf16 { n_dim, d_regs, .. }
-        | KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, d_regs, .. } => {
-            l.target_arch.spec_supports_wgmma() && spec_wgmma_bf16_shape(*n_dim, d_regs@.len())
+        | KernelInst::WgmmaCommitGroup
+        | KernelInst::WgmmaWaitGroup { .. }
+        | KernelInst::WgmmaMmaAsyncSsBf16 { .. }
+        | KernelInst::WgmmaMmaAsyncRsBf16 { .. } => {
+            l.target_arch.spec_supports_wgmma() && wgmma_qualified(*inst)
         },
         _ => true,
     }
@@ -794,7 +793,11 @@ mod tests {
         l.target_arch = TargetArch::Sm90a;
         assert_eq!(check_inst(&l, mma(8, 4)), Ok(()));
         for n in (8..=256).step_by(8) {
-            let regs = (0..n / 2).rev().map(|id| RegF32 { id }).collect::<Vec<_>>().into();
+            let regs = (0..n / 2)
+                .rev()
+                .map(|id| RegF32 { id })
+                .collect::<Vec<_>>()
+                .into();
             let mut p = program(KernelInst::WgmmaMmaAsyncRsBf16 {
                 d_regs: regs,
                 a_r4: std::array::from_fn(|id| Reg32 { id: id as u32 }),
