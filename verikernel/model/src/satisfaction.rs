@@ -894,6 +894,86 @@ proof fn lemma_identity_test_transport(copy: bool)
     }
 }
 
+// Record the four local transitions once. In particular, a constant
+// store has no source load and both parameter fetches are event-free.
+proof fn lemma_identity_test_steps(
+    p: &KernelProgram,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    copy: bool,
+)
+    requires
+        kernel_lines(p) == identity_test_lines(copy),
+        p.reg_rd_count >= 2,
+        p.reg_f_count >= 1,
+        ctx.params_u64.dom().contains(0),
+        ctx.params_u64.dom().contains(1),
+        ctx.params_u64[0] % 4 == 0,
+        ctx.params_u64[1] % 4 == 0,
+        spec_bytes_initialized(mem, ctx.params_u64[0] as int, 4),
+    ensures
+        ({
+            let lines = kernel_lines(p);
+            let init = spec_initial_state_for_program(p, mem);
+            let a = spec_next_state(lines, ctx, init);
+            let b = spec_next_state(lines, ctx, a);
+            let c = spec_next_state(lines, ctx, b);
+            let d = spec_next_state(lines, ctx, c);
+            let x = ctx.params_u64[0] as int;
+            let y = ctx.params_u64[1] as int;
+            &&& spec_is_next(lines, ctx, init) && spec_is_next(lines, ctx, a)
+            &&& spec_is_next(lines, ctx, b) && spec_is_next(lines, ctx, c)
+            &&& spec_step(lines, ctx, d) == StepOutcome::Terminated(d)
+            &&& spec_step_mem_event(lines, ctx, init, 0) == None
+            &&& spec_step_mem_event(lines, ctx, a, 1) == None
+            &&& match spec_step_mem_event(lines, ctx, b, 2) {
+                Some(e) => copy && !e.is_write && e.addr == x && e.width == 4,
+                None => !copy,
+            }
+            &&& spec_step_mem_event(lines, ctx, c, 3) matches Some(e) && e.is_write && e.addr == y
+                && e.width == 4
+            &&& d.mem == spec_store_u32_le(
+                mem,
+                y,
+                if copy {
+                    spec_load_u32_le(mem, x)
+                } else {
+                    0
+                },
+            )
+        }),
+{
+    hide(kernel_lines);
+    hide(spec_load_u32_le);
+    hide(spec_store_u32_le);
+    hide(spec_mem_bytes_le);
+    hide(spec_u32_le_bytes);
+    hide(spec_first_uninit_byte);
+    let x = ctx.params_u64[0] as int;
+    let y = ctx.params_u64[1] as int;
+    lemma_first_uninit_byte_none_iff_initialized(mem, x, 4);
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    assert(spec_is_next(lines, ctx, init));
+    let a = spec_next_state(lines, ctx, init);
+    assert(a.pc == 1 && a.rd[0] == Some(x));
+    assert(spec_is_next(lines, ctx, a));
+    let b = spec_next_state(lines, ctx, a);
+    assert(b.pc == 2 && b.rd[1] == Some(y));
+    assert(spec_is_next(lines, ctx, b));
+    let c = spec_next_state(lines, ctx, b);
+    let word = if copy {
+        spec_load_u32_le(mem, x)
+    } else {
+        0
+    };
+    assert(c.pc == 3 && c.f[0] == Some(word));
+    assert(spec_is_next(lines, ctx, c));
+    let d = spec_next_state(lines, ctx, c);
+    assert(d.pc == 4 && d.mem == spec_store_u32_le(mem, y, word));
+    assert(spec_step(lines, ctx, d) == StepOutcome::Terminated(d));
+}
+
 proof fn lemma_identity_test_trace(
     p: &KernelProgram,
     ctx: ThreadContext,
@@ -936,38 +1016,20 @@ proof fn lemma_identity_test_trace(
             )
         }),
 {
-    hide(kernel_lines);
-    hide(spec_load_u32_le);
+    hide(spec_step);
+    hide(spec_step_mem_event);
     hide(spec_store_u32_le);
-    hide(spec_mem_bytes_le);
-    hide(spec_u32_le_bytes);
-    hide(spec_first_uninit_byte);
+    hide(spec_load_u32_le);
+    lemma_identity_test_steps(p, ctx, mem, copy);
     reveal_with_fuel(spec_trace_state_after, 5);
     reveal_with_fuel(spec_trace_ends, 5);
     reveal_with_fuel(spec_collect_trace_events_from, 5);
-    let x = ctx.params_u64[0] as int;
-    let y = ctx.params_u64[1] as int;
-    lemma_first_uninit_byte_none_iff_initialized(mem, x, 4);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
-    assert(spec_is_next(lines, ctx, init));
     let a = spec_next_state(lines, ctx, init);
-    assert(a.pc == 1 && a.rd[0] == Some(x));
-    assert(spec_is_next(lines, ctx, a));
     let b = spec_next_state(lines, ctx, a);
-    assert(b.pc == 2 && b.rd[1] == Some(y));
-    assert(spec_is_next(lines, ctx, b));
     let c = spec_next_state(lines, ctx, b);
-    let word = if copy {
-        spec_load_u32_le(mem, x)
-    } else {
-        0
-    };
-    assert(c.pc == 3 && c.f[0] == Some(word));
-    assert(spec_is_next(lines, ctx, c));
     let d = spec_next_state(lines, ctx, c);
-    assert(d.pc == 4 && d.mem == spec_store_u32_le(mem, y, word));
-    assert(spec_step(lines, ctx, d) == StepOutcome::Terminated(d));
     assert(spec_trace_state_after(lines, ctx, init, 4) == d);
     assert(spec_trace_ends(lines, ctx, init, 4, StepOutcome::Terminated(d)));
 }

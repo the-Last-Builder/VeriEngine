@@ -367,9 +367,49 @@ proof fn lemma_binary_results()
 
 }
 
-/// (1 + 2^-24 - 1) * -1. A tie rounds to one, cancellation yields +0 and the
-/// product is -0. The ideal prefix retains the increment across both aliased reads.
-proof fn lemma_binary_trace(base: ThreadContext) {
+spec fn binary_lines() -> Seq<FlatPtxLine> {
+    let dst = RegF32 { id: 0 };
+    let add = KernelInst::AddRnF32 {
+        dst_f: dst,
+        lhs_f: dst,
+        rhs_f32: F32Operand::Bits { bits: 0x33800000 },
+    };
+    let sub = KernelInst::SubRnF32 { dst_f: dst, lhs_f: dst, rhs_f: RegF32 { id: 1 } };
+    let mul = KernelInst::MulRnF32 {
+        dst_f: dst,
+        lhs_f: dst,
+        rhs_f32: F32Operand::Bits { bits: 0xbf800000 },
+    };
+    seq![
+        FlatPtxLine::Inst { inst: add },
+        FlatPtxLine::Inst { inst: sub },
+        FlatPtxLine::Inst { inst: mul },
+        FlatPtxLine::Ret,
+    ]
+}
+
+// Fix only the three requests used by this trace. The numerical lemma
+// establishes membership; a request alone cannot determine a result.
+proof fn lemma_binary_steps(ctx: ThreadContext)
+    requires
+        ctx.target_arch == TargetArch::Sm90a,
+        (ctx.scalar_choices)(0) == 0x3f800000,
+        (ctx.scalar_choices)(1) == 0,
+        (ctx.scalar_choices)(2) == 0x80000000,
+    ensures
+        ({
+            let lines = binary_lines();
+            let s = operands(true);
+            let a = spec_trace_state_after(lines, ctx, s, 1);
+            let b = spec_trace_state_after(lines, ctx, s, 2);
+            let end = spec_trace_state_after(lines, ctx, s, 3);
+            &&& spec_trace_ends(lines, ctx, s, 3, StepOutcome::Terminated(end))
+            &&& a.pc == 1 && a.f == s.f && a.scalar_ordinal == 1
+            &&& b.pc == 2 && b.f == s.f.update(0, Some(0int)) && b.scalar_ordinal == 2
+            &&& end.pc == 3 && end.f == s.f.update(0, Some(0x80000000int))
+            &&& end.scalar_ordinal == 3
+        }),
+{
     hide(spec_exec_inst);
     hide(spec_scalar_word);
     hide(add_rn_f32);
@@ -378,6 +418,42 @@ proof fn lemma_binary_trace(base: ThreadContext) {
     hide(Storage::finite);
     hide(Storage::decode);
     reveal(spec_scalar_result);
+    lemma_operands();
+    lemma_binary_results();
+    let lines = binary_lines();
+    let dst = RegF32 { id: 0 };
+    let add = lines[0]->Inst_inst;
+    let sub = lines[1]->Inst_inst;
+    let mul = lines[2]->Inst_inst;
+    assert(spec_supported_inst(add) && spec_supported_inst(sub) && spec_supported_inst(mul));
+    assert(!transport_lines(lines));
+    let s = operands(true);
+    assert(spec_state_well_formed(s));
+    lemma_scalar_step(lines, ctx, s, add, dst, 0);
+    let a = spec_next_state(lines, ctx, s);
+    assert(spec_is_next(lines, ctx, s) && a.f[0] == Some(0x3f800000int) && a.scalar_ordinal == 1);
+    lemma_scalar_step(lines, ctx, a, sub, dst, 1);
+    let b = spec_next_state(lines, ctx, a);
+    assert(spec_is_next(lines, ctx, a) && b.f[0] == Some(0int) && b.scalar_ordinal == 2);
+    lemma_scalar_step(lines, ctx, b, mul, dst, 2);
+    let end = spec_next_state(lines, ctx, b);
+    assert(spec_is_next(lines, ctx, b) && end.f[0] == Some(0x80000000int) && end.scalar_ordinal
+        == 3);
+    assert(a.f =~= s.f);
+    assert(b.f =~= s.f.update(0, Some(0int)));
+    assert(end.f =~= s.f.update(0, Some(0x80000000int)));
+    reveal_with_fuel(spec_trace_ends, 4);
+    reveal_with_fuel(spec_trace_state_after, 4);
+    assert(spec_trace_ends(lines, ctx, s, 3, StepOutcome::Terminated(end)));
+    assert(spec_trace_state_after(lines, ctx, s, 3) == end);
+}
+
+/// (1 + 2^-24 - 1) * -1. A tie rounds to one, cancellation yields +0 and the
+/// product is -0. The ideal prefix retains the increment across both aliased reads.
+proof fn lemma_binary_trace(base: ThreadContext) {
+    hide(spec_step);
+    hide(Storage::finite);
+    hide(Storage::decode);
     lemma_operands();
     lemma_binary_results();
     // Unlike the arbitrary requests above, this example selects one stream
@@ -395,41 +471,17 @@ proof fn lemma_binary_trace(base: ThreadContext) {
             },
         ..base
     };
+    let lines = binary_lines();
     let dst = RegF32 { id: 0 };
-    let add = KernelInst::AddRnF32 {
-        dst_f: dst,
-        lhs_f: dst,
-        rhs_f32: F32Operand::Bits { bits: 0x33800000 },
-    };
-    let sub = KernelInst::SubRnF32 { dst_f: dst, lhs_f: dst, rhs_f: RegF32 { id: 1 } };
-    let mul = KernelInst::MulRnF32 {
-        dst_f: dst,
-        lhs_f: dst,
-        rhs_f32: F32Operand::Bits { bits: 0xbf800000 },
-    };
-    let lines = seq![
-        FlatPtxLine::Inst { inst: add },
-        FlatPtxLine::Inst { inst: sub },
-        FlatPtxLine::Inst { inst: mul },
-        FlatPtxLine::Ret,
-    ];
-    assert(spec_supported_inst(add) && spec_supported_inst(sub) && spec_supported_inst(mul));
-    assert(!transport_lines(lines));
+    let add = lines[0]->Inst_inst;
+    let sub = lines[1]->Inst_inst;
+    let mul = lines[2]->Inst_inst;
     let s = operands(true);
-    assert(spec_state_well_formed(s));
-    lemma_scalar_step(lines, ctx, s, add, dst, 0);
-    let a = spec_next_state(lines, ctx, s);
-    assert(spec_is_next(lines, ctx, s) && a.f[0] == Some(0x3f800000int) && a.scalar_ordinal == 1);
-    lemma_scalar_step(lines, ctx, a, sub, dst, 1);
-    let b = spec_next_state(lines, ctx, a);
-    assert(spec_is_next(lines, ctx, a) && b.f[0] == Some(0int) && b.scalar_ordinal == 2);
-    lemma_scalar_step(lines, ctx, b, mul, dst, 2);
-    let end = spec_next_state(lines, ctx, b);
-    assert(spec_is_next(lines, ctx, b) && end.f[0] == Some(0x80000000int) && end.scalar_ordinal
-        == 3);
-    reveal_with_fuel(spec_trace_ends, 4);
-    reveal_with_fuel(spec_trace_state_after, 4);
-    assert(spec_trace_ends(lines, ctx, s, 3, StepOutcome::Terminated(end)));
+    lemma_binary_steps(ctx);
+    let a = spec_trace_state_after(lines, ctx, s, 1);
+    let b = spec_trace_state_after(lines, ctx, s, 2);
+    let end = spec_trace_state_after(lines, ctx, s, 3);
+    lemma_trace_successful_prefix(lines, ctx, s, 3, StepOutcome::Terminated(end));
     // At subtraction the physical operands are equal but the ideal operands
     // differ by d. Decoding f[0] anew after each instruction would erase d
     // and incorrectly predict zero for the exact product.
