@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
+mod attention;
+
 use std::cell::Cell;
 use verimath::{
     Contract, CoreDy, Error, Int, Location, Real, Storage, Tensor, TolerancePolicy, ToleranceScale,
