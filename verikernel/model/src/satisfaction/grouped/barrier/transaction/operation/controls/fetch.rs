@@ -416,6 +416,8 @@ pub(super) proof fn dispatch(g: Projection, a: Fetch, q: Request) -> (r: produce
     ensures
         ({
             let h = seq![a.step(), arrival::step(a)];
+            &&& producer::produce(g, a.publication.cta, live(10, 15, 8), 0, 0, seq![a.step()])
+                == Some(r)
             &&& r.live == live(11, 11, 9) && r.step == arrival::step(a)
             &&& funded(g, h) && reached(g, h) == Some(r.ledger) && !complete(g, h)
             &&& reached(g, seq![a.step()]) matches Some(first) && r.ledger == (Ledger {

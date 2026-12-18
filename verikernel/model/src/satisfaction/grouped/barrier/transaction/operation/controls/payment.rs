@@ -20,7 +20,7 @@ pub(super) open spec fn history_of(a: Fetch) -> Seq<Step> {
     ]
 }
 
-proof fn replay(g: Projection, a: Fetch, q: Request)
+proof fn replay(g: Projection, a: Fetch, q: Request) -> (r: publication::producer::Round)
     requires
         issued_at(g, a, q),
     ensures
@@ -33,6 +33,16 @@ proof fn replay(g: Projection, a: Fetch, q: Request)
                 && x.phase.observed
             &&& x.loads[0].due == set_int_range(15, 16) && credit::outstanding(x.loads) == 1
             &&& history::paid(pre, 0) == (set_int_range(0, 15), 15nat)
+            &&& credit::enabled(x, fragment(a, 15, 16))
+            &&& r.live == fetch::live(11, 11, 9)
+            &&& publication::producer::produce(
+                g,
+                a.publication.cta,
+                fetch::live(10, 15, 8),
+                0,
+                0,
+                seq![a.step()],
+            ) == Some(r)
         }),
 {
     hide(Fetch::request);
@@ -42,6 +52,10 @@ proof fn replay(g: Projection, a: Fetch, q: Request)
     hide(publication::available);
     hide(placement::binding);
     hide(credit::issue_load);
+    hide(publication::producer::produce);
+    hide(fetch::live);
+    hide(fetch::peer_path);
+    hide(spec_state_well_formed);
     hide(wait_layout);
     let ticket = lemma_issue(g, a, q);
     let r = fetch::dispatch(g, a, q);
@@ -78,6 +92,7 @@ proof fn replay(g: Projection, a: Fetch, q: Request)
     assert(expect.drop_last() =~= seq![a.step()]);
     assert(history::paid(expect, 0) == (Set::<int>::empty(), 0nat));
     assert(history::paid(pre, 0).0 =~= f.bytes);
+    r
 }
 
 pub(super) proof fn split(g: Projection, a: Fetch, q: Request) -> (h: Seq<Step>)
@@ -98,7 +113,8 @@ pub(super) proof fn split(g: Projection, a: Fetch, q: Request) -> (h: Seq<Step>)
     hide(placement::binding);
     hide(phase::poll);
     hide(wait_layout);
-    replay(g, a, q);
+    let r = replay(g, a, q);
+    retirement::finish(g, a, q, r);
     let h = history_of(a);
     let t = spec_with_pc(a.thread(), 10);
     let s = spec_with_pc(t, t.pc + 1);

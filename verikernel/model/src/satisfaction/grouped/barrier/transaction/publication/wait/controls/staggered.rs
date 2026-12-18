@@ -87,12 +87,17 @@ proof fn scheduled(d: Projection, v: Visit, f: Fragment, lane: int)
     }
 }
 
-pub(super) proof fn handoff(d: Projection, w: Cut, f: Fragment)
+pub(crate) proof fn handoff(d: Projection, w: Cut, f: Fragment)
     requires
         w.ready(d),
         w.index == w.history.len(),
         credit::enabled(reached(d, w.history)->Some_0, f),
         complete(d, w.history.push(Step::Complete(f))),
+    ensures
+        ({
+            let paid = convergence::paid(w, w.history.push(Step::Complete(f)));
+            &&& paid.ready(d) && attempt(d, paid, convergence::yes()) is Some
+        }),
 {
     hide(obs::legal);
     hide(obs::fair);

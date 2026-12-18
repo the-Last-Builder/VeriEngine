@@ -14,7 +14,7 @@ use phase::credit::{
     Ledger,
 };
 
-mod controls;
+pub(crate) mod controls;
 pub mod convergence;
 
 verus! {

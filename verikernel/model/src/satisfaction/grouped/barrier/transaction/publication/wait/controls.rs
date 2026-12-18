@@ -13,7 +13,7 @@ use tile::{
 use verimath_model::opspec::{semantics::*, Extent, Storage};
 use vstd::set_lib::*;
 
-mod staggered;
+pub(crate) mod staggered;
 
 verus! {
 
