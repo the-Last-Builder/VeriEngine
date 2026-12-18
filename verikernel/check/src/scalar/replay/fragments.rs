@@ -13,6 +13,7 @@ pub mod providers;
 pub mod rows;
 pub mod exchange;
 pub mod transfer;
+pub mod shared;
 pub mod values;
 pub mod conversion;
 pub mod accumulator;
