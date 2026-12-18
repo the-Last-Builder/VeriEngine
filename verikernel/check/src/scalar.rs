@@ -20,6 +20,7 @@ use vstd::prelude::*;
 
 pub mod address;
 pub mod compare;
+pub mod completion;
 pub mod coverage;
 pub mod disagreement;
 pub mod float;
