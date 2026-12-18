@@ -147,6 +147,7 @@ pub open spec fn wrong_at_zero(
             &&& #[trigger] kernel_binding(s, l, &inp, ctx, mem)
             &&& spec_trace_ends(lines, ctx, init, n, StepOutcome::Terminated(state))
             &&& ideal is Some
+            &&& y is Real
             &&& reference_value_defined(Storage::F32, y)
             &&& ideal_word(state, ideal->Some_0, f32_address(ctx, c.buffer, coords)) != Some(
                 value_to_number(y).x,

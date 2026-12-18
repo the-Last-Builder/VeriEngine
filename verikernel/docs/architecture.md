@@ -188,7 +188,7 @@ The private [vector theorem](../check/src/effects_tests/copy/formation.rs) prove
 
 [Nearest-even rounding](../../verimath/model/src/rounding/interval/completed.rs) compares the exact result to all finite F32 words. It gives `0x3db504f3` for `1/sqrt(128)` and `0x3fb8aa3b` for `1/ln(2)`. Strict midpoint bounds suffice for these two values. The lower midpoint of the first cell instead rounds to its even predecessor, `0x3db504f2`.
 
-The [native-point agreement proofs](../../verimath/model/src/analysis/native.rs) relate the completed operations to the current native evaluator in both directions for signed `exp`, positive-input `log` and nonnegative-input `sqrt`. They establish equality when the result is a native point, not existence of a native point for every completed result.
+The [reference evaluator](opspec-semantics.md) carries the exact [completed quantity](../../verimath/model/src/opspec/value/quantity.rs) through arithmetic, reductions, comparison, casts and output policies. [Point agreement](../../verimath/model/src/analysis/native.rs) relates `exp`, `log` and `sqrt` to their original native definitions without assuming a native result exists. The [masked weighted mean](../../verimath/model/src/analysis/exponential/weighted.rs) uses the same shifted exponential weights for the signed numerator and positive active denominator. A [residual bound](../../verimath/model/src/analysis/exponential/weighted/residual.rs) relates the decoded numerator, strictly positive decoded denominator and final output to that ideal. Neither identity certifies a GPU schedule or substitutes for deriving its operands.
 
 The executable functions in `verimath_check::numerics` take closed dyadic input intervals. No caller proof is needed.
 

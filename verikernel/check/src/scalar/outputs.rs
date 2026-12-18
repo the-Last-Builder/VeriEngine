@@ -548,6 +548,7 @@ pub proof fn lemma_image(
             inside(buffer_shape(s, inp, b), p) ==> {
                 let r = eval_expr(s, inp, p, Seq::empty(), &o.body);
                 &&& p.len() == 1
+                &&& r is Real
                 &&& reference_value_defined(Storage::F32, r)
                 &&& ideal_word(state, v, f32_address(ctx, o.target, p)) == Some(
                     value_to_number(r).x,
@@ -562,6 +563,7 @@ pub proof fn lemma_image(
         assert forall|p: Shape| #[trigger] inside(buffer_shape(s, inp, b), p) implies {
             let r = eval_expr(s, inp, p, Seq::empty(), &o.body);
             &&& p.len() == 1
+            &&& r is Real
             &&& reference_value_defined(Storage::F32, r)
             &&& ideal_word(state, v, f32_address(ctx, o.target, p)) == Some(value_to_number(r).x)
             &&& output_value_ok(s, inp, &exec, b, p, &o.body)

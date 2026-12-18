@@ -7,6 +7,40 @@ use crate::opspec::value::exponential::*;
 
 verus! {
 
+impl Cut {
+    /// Project only a represented point. A non-native ideal has no substitute.
+    pub open spec fn native(self) -> Option<real> {
+        if exists|r: real| self == Cut::point(r) {
+            Some(choose|r: real| self == Cut::point(r))
+        } else {
+            None
+        }
+    }
+}
+
+pub proof fn lemma_native_point(r: real)
+    ensures
+        Cut::point(r).native() == Some(r),
+{
+    let x = Cut::point(r);
+    assert(exists|a: real| x == Cut::point(a));
+    let a = choose|a: real| x == Cut::point(a);
+    lemma_point_order(a, r);
+}
+
+pub proof fn lemma_native(x: Cut)
+    ensures
+        forall|r: real| (x.native() == Some(r)) == (x == #[trigger] Cut::point(r)),
+{
+    if x.native() is Some {
+        let r = choose|r: real| x == Cut::point(r);
+        assert(x == Cut::point(r));
+    }
+    assert forall|r: real| (x.native() == Some(r)) == (x == #[trigger] Cut::point(r)) by {
+        lemma_native_point(r);
+    }
+}
+
 // p approximates the positive exponential from below, and q*p is close
 // to one. Since p >= 1, each error costs at most d on reciprocation.
 proof fn reciprocal_window(x: Cut, p: real, q: real, d: real)

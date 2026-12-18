@@ -7,10 +7,13 @@
 //! canonical output code exists. `tolerance_holds` instead compares decoded
 //! values. The analytic definitions below `sum` use mathematical limits and
 //! roots, not target instructions or a fixed number of approximation steps.
+use self::quantity::Quantity;
 use super::*;
+use crate::rounding::interval::completed::codes;
 use vstd::arithmetic::power2::*;
 
 pub mod exponential;
+pub mod quantity;
 
 verus! {
 
@@ -389,7 +392,10 @@ impl Number {
 pub ghost enum Value {
     Bool(bool),
     Int(int),
+    /// A native ideal and native scale; their embedding is exact.
     Real(Number),
+    /// A completed ideal or scale that cannot be projected to a point pair.
+    Completed(Quantity),
     Invalid,
 }
 
@@ -398,10 +404,13 @@ pub open spec fn value_valid(v: Value) -> bool {
         Value::Bool(_) => true,
         Value::Int(_) => true,
         Value::Real(n) => n.valid && abs(n.x) <= n.mag,
+        Value::Completed(q) => q.valid(),
         Value::Invalid => false,
     }
 }
 
+/// Native projection for the affine checker. Its `valid` flag is false
+/// for a completed pair. Never use the fields of a failed projection.
 pub open spec fn value_to_number(v: Value) -> Number {
     match v {
         Value::Int(i) => exact(i as real),
@@ -457,19 +466,9 @@ pub open spec fn reference_bits(dtype: Storage, v: Value) -> int {
         -1
     } else {
         match v {
-            Value::Int(i) => if dtype.integer() && int_representable(dtype, i) {
-                encode_int(dtype, i)
-            } else {
-                dtype.nearest(i as real)
-            },
-            Value::Real(n) => if dtype.integer() && n.integral() && int_representable(
-                dtype,
-                floor(n.x),
-            ) {
-                encode_int(dtype, floor(n.x))
-            } else {
-                dtype.nearest(n.x)
-            },
+            Value::Int(i) => encode_int(dtype, i),
+            Value::Real(n) => dtype.nearest(n.x),
+            Value::Completed(q) => codes::nearest(dtype, q.x),
             _ => -1,
         }
     }
@@ -488,6 +487,7 @@ pub open spec fn reference_value_defined(dtype: Storage, v: Value) -> bool {
     } else {
         match v {
             Value::Real(n) => n.valid && abs(n.x) <= n.mag,
+            Value::Completed(q) => q.valid(),
             _ => false,
         }
     }
@@ -505,6 +505,7 @@ pub open spec fn reference_bits_defined(dtype: Storage, v: Value) -> bool {
     } else {
         match v {
             Value::Real(n) => reference_value_defined(dtype, v) && dtype.nearest_ok(n.x),
+            Value::Completed(q) => q.valid() && codes::nearest_ok(dtype, q.x),
             _ => false,
         }
     }
@@ -520,6 +521,48 @@ pub open spec fn reference_finite_storable(dtype: Storage, v: Value) -> bool {
             Storage::F16 | Storage::Bf16 | Storage::F32 => dtype.castable(n.x),
             _ => true,
         }),
+        Value::Completed(q) => !dtype.integer() && q.valid() && codes::castable(dtype, q.x),
+        _ => false,
+    }
+}
+
+pub open spec fn value_cast(t: Storage, v: Value) -> Value {
+    match v {
+        Value::Completed(q) => q.cast(t),
+        _ => {
+            let n = value_to_number(v).cast(t);
+            if n.valid {
+                Value::Real(n)
+            } else {
+                Value::Invalid
+            }
+        },
+    }
+}
+
+pub open spec fn value_quantize(t: Storage, v: Value) -> Value {
+    match v {
+        Value::Completed(q) => if q.valid() && codes::nearest_ok(t, q.x) {
+            Value::Int(codes::nearest(t, q.x))
+        } else {
+            Value::Invalid
+        },
+        _ => {
+            let n = value_to_number(v);
+            if n.valid && t.nearest_ok(n.x) {
+                Value::Int(t.nearest(n.x))
+            } else {
+                Value::Invalid
+            }
+        },
+    }
+}
+
+pub open spec fn value_within(p: &TolerancePolicy, observed: real, v: Value) -> bool {
+    match v {
+        Value::Completed(q) => q.valid() && q.within(p, observed),
+        Value::Real(n) => n.valid && tolerance_holds(p, observed, n),
+        Value::Int(i) => tolerance_holds(p, observed, exact(i as real)),
         _ => false,
     }
 }
@@ -528,7 +571,7 @@ pub open spec fn value_add(l: Value, r: Value) -> Value {
     match (l, r) {
         (Value::Int(a), Value::Int(b)) => Value::Int(a + b),
         (Value::Real(a), Value::Real(b)) => Value::Real(a.plus(b)),
-        _ => Value::Invalid,
+        _ => quantity::binary(BinaryOp::Add, l, r),
     }
 }
 
@@ -536,7 +579,7 @@ pub open spec fn value_sub(l: Value, r: Value) -> Value {
     match (l, r) {
         (Value::Int(a), Value::Int(b)) => Value::Int(a - b),
         (Value::Real(a), Value::Real(b)) => Value::Real(a.plus(b.neg())),
-        _ => Value::Invalid,
+        _ => quantity::binary(BinaryOp::Sub, l, r),
     }
 }
 
@@ -544,7 +587,7 @@ pub open spec fn value_mul(l: Value, r: Value) -> Value {
     match (l, r) {
         (Value::Int(a), Value::Int(b)) => Value::Int(a * b),
         (Value::Real(a), Value::Real(b)) => Value::Real(a.times(b)),
-        _ => Value::Invalid,
+        _ => quantity::binary(BinaryOp::Mul, l, r),
     }
 }
 
@@ -562,7 +605,7 @@ pub open spec fn value_min(l: Value, r: Value) -> Value {
         } else {
             Value::Real(b)
         },
-        _ => Value::Invalid,
+        _ => quantity::binary(BinaryOp::Min, l, r),
     }
 }
 
@@ -580,7 +623,7 @@ pub open spec fn value_max(l: Value, r: Value) -> Value {
         } else {
             Value::Real(b)
         },
-        _ => Value::Invalid,
+        _ => quantity::binary(BinaryOp::Max, l, r),
     }
 }
 

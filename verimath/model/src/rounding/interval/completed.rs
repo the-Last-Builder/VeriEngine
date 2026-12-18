@@ -1,7 +1,8 @@
-//! Nearest-even F32 on cuts. Only the input is completed: decoded values,
-//! their midpoints and the overflow boundaries are all native field elements.
+//! F32 totality and cell proofs for the shared completed rounding relation.
 use super::*;
 use crate::analysis::*;
+
+pub mod codes;
 
 verus! {
 
@@ -15,30 +16,23 @@ pub open spec fn closer(x: Cut, u: real, v: real) -> bool {
 /// The two distance conditions in `Storage::nearest_candidate`, with parity
 /// deciding only ties. The sign test belongs to the candidate, not the pair.
 pub open spec fn preferred(b: int, c: int, x: Cut) -> bool {
-    let u = Storage::F32.decode(b);
-    let v = Storage::F32.decode(c);
-    !closer(x, v, u) && (!closer(x, u, v) && c % 2 == 0 ==> b % 2 == 0)
+    codes::preferred(Storage::F32, b, c, x)
 }
 
 pub open spec fn nearest_candidate(b: int, x: Cut) -> bool {
-    let t = Storage::F32;
-    &&& t.finite(b)
-    &&& (b >= t.sign_bit()) == x.below(0real)
-    &&& forall|c: int| #[trigger] t.finite(c) ==> preferred(b, c, x)
+    codes::nearest_candidate(Storage::F32, b, x)
 }
 
 pub open spec fn nearest_defined(x: Cut) -> bool {
-    exists|b: int|
-        nearest_candidate(b, x) && forall|c: int| #[trigger] nearest_candidate(c, x) ==> c == b
+    codes::nearest_ok(Storage::F32, x)
 }
 
 pub open spec fn nearest(x: Cut) -> int {
-    choose|b: int| nearest_candidate(b, x)
+    codes::nearest(Storage::F32, x)
 }
 
 pub open spec fn castable(x: Cut) -> bool {
-    let limit = two(128) - two(103);
-    x.above(-limit) && x.below(limit)
+    codes::castable(Storage::F32, x)
 }
 
 proof fn exclusive(x: Cut, u: real, v: real)
@@ -201,8 +195,13 @@ pub proof fn lemma_nearest_defined(x: Cut)
         },
         x,
     );
-    assert(nearest_candidate(b, x));
-    assert(nearest_candidate(nearest(x), x));
+    assert(codes::nearest_candidate(Storage::F32, b, x));
+    assert forall|c: int| #[trigger] codes::nearest_candidate(Storage::F32, c, x) implies c
+        == b by {
+        assert(nearest_candidate(c, x));
+    }
+    assert(nearest_defined(x));
+    codes::lemma_nearest(Storage::F32, x);
 }
 
 /// Point embedding preserves every pairwise comparison, hence every candidate
@@ -220,33 +219,12 @@ pub proof fn lemma_nearest_point(r: real)
             &&& castable(x) == t.castable(r)
         }),
 {
-    let x = Cut::point(r);
-    let t = Storage::F32;
-    lemma_point(r);
-    assert forall|u: real, v: real| #[trigger] closer(x, u, v) == (abs(u - r) < abs(v - r)) by {
-        assert(x.below((u + v) / 2real) == (r < (u + v) / 2real));
+    codes::lemma_nearest_point(Storage::F32, r);
+    assert forall|b: int| #[trigger]
+        nearest_candidate(b, Cut::point(r)) == Storage::F32.nearest_candidate(b, r) by {
+        assert(codes::nearest_candidate(Storage::F32, b, Cut::point(r))
+            == Storage::F32.nearest_candidate(b, r));
     }
-    assert forall|b: int| #[trigger] nearest_candidate(b, x) == t.nearest_candidate(b, r) by {
-        assert forall|c: int| #[trigger]
-            preferred(b, c, x) == {
-                let db = abs(t.decode(b) - r);
-                let dc = abs(t.decode(c) - r);
-                db <= dc && (db == dc && c % 2 == 0 ==> b % 2 == 0)
-            } by {
-            assert(closer(x, t.decode(b), t.decode(c)) == (abs(t.decode(b) - r) < abs(
-                t.decode(c) - r,
-            )));
-            assert(closer(x, t.decode(c), t.decode(b)) == (abs(t.decode(c) - r) < abs(
-                t.decode(b) - r,
-            )));
-        }
-    }
-    lemma_nearest_defined(x);
-    assert(t.nearest_candidate(nearest(x), r));
-    assert forall|c: int| #[trigger] t.nearest_candidate(c, r) implies c == nearest(x) by {
-        assert(nearest_candidate(c, x));
-    }
-    assert(t.nearest_candidate(t.nearest(r), r));
 }
 
 /// A competing midpoint cannot be strictly inside the cell: the native theorem

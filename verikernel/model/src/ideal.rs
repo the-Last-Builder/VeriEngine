@@ -288,8 +288,9 @@ pub open spec fn ideal_image_matches(
                     let reference = eval_expr(s, inp, pos, Seq::empty(), &o.body);
                     &&& pos.len() == 1
                     &&& reference_value_defined(Storage::F32, reference)
-                    &&& ideal_word(state, v, f32_address(ctx, o.target, pos)) == Some(
-                        value_to_number(reference).x,
+                    &&& quantity::agrees(
+                        reference,
+                        ideal_word(state, v, f32_address(ctx, o.target, pos)),
                     )
                 }
         }
@@ -419,7 +420,7 @@ pub open spec fn f32_transport_algebraic(s: &OpSpec, inp: &InputState, exec: &Ex
                     let ideal = eval_expr(s, inp, pos, Seq::empty(), &o.body);
                     &&& Storage::F32.finite(bits)
                     &&& reference_value_defined(Storage::F32, ideal)
-                    &&& Storage::F32.decode(bits) == value_to_number(ideal).x
+                    &&& quantity::agrees(ideal, Some(Storage::F32.decode(bits)))
                 }
         }
 }
@@ -507,7 +508,6 @@ proof fn lemma_transport_image_matches(
     hide(input_valid);
     hide(eval_expr);
     hide(reference_value_defined);
-    hide(value_to_number);
     hide(Storage::finite);
     hide(Storage::decode);
     hide(spec_load_u32_le);

@@ -32,6 +32,7 @@ pub open spec fn proved(s: &OpSpec, c: Cell, body: ValueId, v: Float) -> bool {
     &&& forall|inp: InputState| #[trigger]
         input_valid(s, &inp) ==> {
             let r = eval_expr(s, &inp, seq![c.index as int], Seq::empty(), &body);
+            &&& r is Real
             &&& reference_value_defined(Storage::F32, r)
             &&& value_to_number(r).x == affine::eval(v.ideal, old_at(&inp))
         }
@@ -91,6 +92,7 @@ pub(super) fn compare(
             assert(static_f32_buffer(&s.domain.buffers@[c.buffer as int]));
             assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies {
                 let r = eval_expr(s, &inp, seq![c.index as int], Seq::empty(), &body);
+                &&& r is Real
                 &&& reference_value_defined(Storage::F32, r)
                 &&& value_to_number(r).x == affine::eval(v.ideal, old_at(&inp))
             } by {
