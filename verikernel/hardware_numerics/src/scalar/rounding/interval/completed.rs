@@ -306,7 +306,8 @@ pub proof fn lemma_completed_cell(b: int, lo: real, hi: real, x: Cut)
 pub proof fn lemma_inverse_root_nearest()
     ensures
         ({
-            let x = Cut::point(128real).reciprocal().sqrt();
+            let x = Cut::point(128real).sqrt().reciprocal();
+            &&& x == Cut::point(128real).reciprocal().sqrt()
             &&& x.wf()
             &&& nearest_defined(x)
             &&& castable(x)
@@ -319,13 +320,41 @@ pub proof fn lemma_inverse_root_nearest()
                 )
         }),
 {
-    root::lemma_inverse_root_cell();
+    lemma_point(128real);
+    multiplication::lemma_inverse_sqrt(Cut::point(128real));
+    multiplication::lemma_inverse_sqrt_cell();
     lemma_scaling_cells();
     lemma_completed_cell(
         0x3db504f3,
         23726565real / 268435456real,
         23726567real / 268435456real,
-        Cut::point(128real).reciprocal().sqrt(),
+        Cut::point(128real).sqrt().reciprocal(),
+    );
+}
+
+pub proof fn lemma_inverse_log_nearest()
+    ensures
+        ({
+            let x = Cut::point(2real).log().reciprocal();
+            &&& x.wf()
+            &&& nearest_defined(x)
+            &&& castable(x)
+            &&& nearest(x) == 0x3fb8aa3b
+            &&& forall|c: int| #[trigger]
+                Storage::F32.finite(c) && c != 0x3fb8aa3b ==> closer(
+                    x,
+                    Storage::F32.decode(0x3fb8aa3b),
+                    Storage::F32.decode(c),
+                )
+        }),
+{
+    logarithm::lemma_inverse_log_cell();
+    lemma_scaling_cells();
+    lemma_completed_cell(
+        0x3fb8aa3b,
+        24204405real / 16777216real,
+        24204407real / 16777216real,
+        Cut::point(2real).log().reciprocal(),
     );
 }
 

@@ -1,7 +1,8 @@
 //! Native samples can approach a cut without any native real realizing the limit.
 use super::*;
-use crate::opspec::value::{exponential::poly, two};
-use vstd::arithmetic::power2::{lemma_pow2_pos, lemma_pow2_unfold, pow2};
+use crate::opspec::value::exponential::*;
+use crate::opspec::value::*;
+use vstd::arithmetic::power2::*;
 
 verus! {
 

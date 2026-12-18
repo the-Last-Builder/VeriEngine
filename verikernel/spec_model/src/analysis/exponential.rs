@@ -5,7 +5,7 @@ use super::multiplication::*;
 use super::positive::*;
 use super::series::*;
 use super::*;
-use crate::opspec::value::exponential::{poly, poly_monotone, poly_product};
+use crate::opspec::value::exponential::*;
 
 verus! {
 
@@ -311,31 +311,6 @@ proof fn add_above_zero(x: Cut, y: Cut)
     }
 }
 
-proof fn neg_sum(x: Cut, y: Cut)
-    requires
-        x.wf(),
-        y.wf(),
-    ensures
-        x.add(y).neg() == x.neg().add(y.neg()),
-{
-    let z = x.add(y);
-    lemma_add(x, y);
-    lemma_neg(x);
-    lemma_neg(y);
-    lemma_neg(z);
-    lemma_sub(x, y.neg());
-    lemma_add(y.neg(), z);
-    lemma_add_assoc(x.neg(), y.neg(), z);
-    lemma_add(x.neg(), y.neg());
-    lemma_add(x, x.neg());
-    let p = x.neg().add(y.neg());
-    assert(p.add(z) == Cut::point(0real));
-    lemma_sub(p, z.neg());
-    lemma_point(0real);
-    lemma_add(Cut::point(0real), z.neg());
-    lemma_add_zero(z.neg());
-}
-
 pub proof fn lemma_exp_add(x: Cut, y: Cut)
     requires
         x.wf(),
@@ -352,7 +327,7 @@ pub proof fn lemma_exp_add(x: Cut, y: Cut)
         lemma_neg(z);
         lemma_neg(x);
         lemma_neg(y);
-        neg_sum(x, y);
+        lemma_neg_add(x, y);
         lemma_sub_order(Cut::point(0real), z);
         lemma_add(Cut::point(0real), z.neg());
         lemma_add_zero(z.neg());

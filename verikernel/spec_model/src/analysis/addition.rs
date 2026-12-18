@@ -333,6 +333,27 @@ pub proof fn lemma_sub_order(x: Cut, y: Cut)
     }
 }
 
+pub proof fn lemma_neg_add(y: Cut, z: Cut)
+    requires
+        y.wf(),
+        z.wf(),
+    ensures
+        y.neg().add(z.neg()) == y.add(z).neg(),
+{
+    lemma_neg(y);
+    lemma_neg(z);
+    lemma_add(y, z);
+    lemma_neg(y.add(z));
+    lemma_sub(y, z.neg());
+    lemma_add_assoc(y.add(z).neg(), y.add(z), z.neg());
+    lemma_add(y.add(z), y.add(z).neg());
+    lemma_add_zero(z.neg());
+    lemma_add(Cut::point(0real), z.neg());
+    assert(y.add(z).neg().add(y) == z.neg());
+    lemma_sub(y.add(z).neg(), y.neg());
+    lemma_add(z.neg(), y.neg());
+}
+
 proof fn cancellation_control()
     ensures
         forall|x: Cut| x.wf() ==> #[trigger] x.add(Cut::point(-3real)).sub(Cut::point(-3real)) == x,

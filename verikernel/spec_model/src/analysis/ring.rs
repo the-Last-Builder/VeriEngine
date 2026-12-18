@@ -335,27 +335,6 @@ proof fn product_sum(x: Cut, y: Cut, z: Cut)
     lemma_ext(x.product(s), p.add(r));
 }
 
-proof fn neg_sum(y: Cut, z: Cut)
-    requires
-        y.wf(),
-        z.wf(),
-    ensures
-        y.neg().add(z.neg()) == y.add(z).neg(),
-{
-    lemma_neg(y);
-    lemma_neg(z);
-    lemma_add(y, z);
-    lemma_neg(y.add(z));
-    lemma_sub(y, z.neg());
-    lemma_add_assoc(y.add(z).neg(), y.add(z), z.neg());
-    lemma_add(y.add(z), y.add(z).neg());
-    lemma_add_zero(z.neg());
-    lemma_add(Cut::point(0real), z.neg());
-    assert(y.add(z).neg().add(y) == z.neg());
-    lemma_sub(y.add(z).neg(), y.neg());
-    lemma_add(z.neg(), y.neg());
-}
-
 // When y + z and z are nonnegative and y is negative, distribute over
 // z = (y + z) + (-y), then cancel the extra term.
 proof fn cancel_summand(x: Cut, y: Cut, z: Cut)
@@ -432,7 +411,7 @@ pub proof fn lemma_distributive(x: Cut, y: Cut, z: Cut)
         lemma_mul_neg(x, y);
         lemma_mul_neg(x, z);
         lemma_mul_neg(x, s);
-        neg_sum(x.mul(y), x.mul(z));
+        lemma_neg_add(x.mul(y), x.mul(z));
         if !x.nonnegative() {
             signs(x);
             lemma_distributive(x.neg(), y, z);
@@ -440,7 +419,7 @@ pub proof fn lemma_distributive(x: Cut, y: Cut, z: Cut)
             signs(s);
             lemma_neg(y);
             lemma_neg(z);
-            neg_sum(y, z);
+            lemma_neg_add(y, z);
             nonnegative_sum(x, y.neg(), z.neg());
         }
         lemma_neg(x.mul(s));
