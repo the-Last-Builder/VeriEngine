@@ -8,6 +8,8 @@ use super::matrix::SharedRange;
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
+pub mod operands;
+
 verus! {
 
 /// All three values are in bytes. Only `start` is an absolute address.
