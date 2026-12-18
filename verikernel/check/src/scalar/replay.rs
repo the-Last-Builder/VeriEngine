@@ -515,7 +515,7 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords) -> (
                         lemma_advance(s, p, &k.launch, coords, &before, &a, pc as nat, *inst);
                     }
                 }
-                guide.observe(s, pc, &a.bank);
+                guide.observe(s, pc, &k.shifts, &a.bank);
             },
             FlatPtxLine::Ret => {
                 let r = Run { steps: pc, writes: a.writes, values: a.values };

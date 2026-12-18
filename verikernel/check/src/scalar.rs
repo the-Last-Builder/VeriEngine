@@ -21,6 +21,7 @@ use vstd::prelude::*;
 
 pub mod address;
 pub mod assembly;
+pub mod body;
 pub mod compare;
 pub mod completion;
 pub mod coverage;
@@ -68,7 +69,7 @@ pub enum LowerError {
     UnsupportedRank { index: usize },
     InvalidMaxNReg,
     RegisterBudget { words: u64, limit: u32 },
-    UnsupportedControlFlow { site_id: u32 },
+    BodyCapacity,
     UnsupportedOpcode { site_id: u32 },
     InvalidParameterLoad { site_id: u32, param_id: u32 },
     Operand(OperandError),
@@ -288,164 +289,6 @@ fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(
     Ok(())
 }
 
-fn supported(inst: &KernelInst) -> (ok: bool)
-    ensures
-        ok == spec_supported_inst(*inst),
-{
-    matches!(inst, KernelInst::LoadParamU32 { .. }
-        | KernelInst::LoadParamU64 { .. }
-        | KernelInst::ReadSpecial { .. }
-        | KernelInst::MovU32 { .. }
-        | KernelInst::MovF32 { .. }
-        | KernelInst::AddU32 { .. }
-        | KernelInst::SubU32 { .. }
-        | KernelInst::MulLoU32 { .. }
-        | KernelInst::MadLoU32 { .. }
-        | KernelInst::MinU32 { .. }
-        | KernelInst::ShlB32 { .. }
-        | KernelInst::ShrU32 { .. }
-        | KernelInst::AndB32 { .. }
-        | KernelInst::XorB32 { .. }
-        | KernelInst::SelpU32 { .. }
-        | KernelInst::SelpF32 { .. }
-        | KernelInst::CvtU64U32 { .. }
-        | KernelInst::AddU64 { .. }
-        | KernelInst::AddU64Imm { .. }
-        | KernelInst::MulWideU32 { .. }
-        | KernelInst::SetpU32 { .. }
-        | KernelInst::LdGlobalF32 { .. }
-        | KernelInst::StGlobalF32 { .. }
-        | KernelInst::AddRnF32 { .. }
-        | KernelInst::SubRnF32 { .. }
-        | KernelInst::MulRnF32 { .. }
-        | KernelInst::FmaRnF32 { .. }
-        | KernelInst::MaxF32 { .. })
-}
-
-spec fn allowed(inst: KernelInst, l: &CoreLaunch) -> bool {
-    spec_supported_inst(inst) && match inst {
-        KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
-        KernelInst::LoadParamU32 { .. } => false,
-        _ => true,
-    }
-}
-
-spec fn straight(stmt: KernelStmt, l: &CoreLaunch) -> bool {
-    match stmt {
-        KernelStmt::Inst { inst, .. } => allowed(inst, l),
-        _ => false,
-    }
-}
-
-fn check_body(p: &KernelProgram, l: &CoreLaunch) -> (res: Result<(), LowerError>)
-    ensures
-        res is Ok ==> forall|i: int| 0 <= i < p.body@.len() ==> straight(#[trigger] p.body@[i], l),
-{
-    let mut i = 0;
-    while i < p.body.len()
-        invariant
-            i <= p.body.len(),
-            forall|j: int| 0 <= j < i ==> straight(#[trigger] p.body@[j], l),
-        decreases p.body.len() - i,
-    {
-        match &p.body[i] {
-            KernelStmt::Inst { site_id, inst } => {
-                if !supported(inst) {
-                    return Err(LowerError::UnsupportedOpcode { site_id: *site_id });
-                }
-                match inst {
-                    KernelInst::LoadParamU32 { param_id, .. } => return Err(
-                        LowerError::InvalidParameterLoad { site_id: *site_id, param_id: *param_id },
-                    ),
-                    KernelInst::LoadParamU64 { param_id, .. } if *param_id as usize
-                        >= l.params.len() => return Err(
-                        LowerError::InvalidParameterLoad { site_id: *site_id, param_id: *param_id },
-                    ),
-                    _ => {},
-                }
-            },
-            KernelStmt::If { site_id, .. } | KernelStmt::WhileLtU32 { site_id, .. } => return Err(
-                LowerError::UnsupportedControlFlow { site_id: *site_id },
-            ),
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
-proof fn lemma_straight(body: Seq<KernelStmt>, p: &KernelProgram, l: &CoreLaunch)
-    requires
-        forall|i: int| 0 <= i < body.len() ==> straight(#[trigger] body[i], l),
-    ensures
-        loop_registers_valid(body, p),
-        forall|i: int|
-            0 <= i < spec_lower_body(body, 1).len() ==> match #[trigger] spec_lower_body(
-                body,
-                1,
-            )[i] {
-                FlatPtxLine::Inst { inst } => allowed(inst, l),
-                _ => false,
-            },
-    decreases body,
-{
-    if body.len() > 0 {
-        let rest = body.skip(1);
-        assert forall|i: int| 0 <= i < rest.len() implies straight(#[trigger] rest[i], l) by {
-            assert(rest[i] == body[i + 1]);
-        }
-        lemma_straight(rest, p, l);
-        assert(straight(body[0], l));
-        let head = body[0]->Inst_inst;
-        assert(!(head is MbarrierWaitParity));
-        let lines = spec_lower_body(body, 1);
-        assert(lines == seq![FlatPtxLine::Inst { inst: head }] + spec_lower_body(rest, 1));
-        assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
-            FlatPtxLine::Inst { inst } => allowed(inst, l),
-            _ => false,
-        } by {
-            if i > 0 {
-                assert(lines[i] == spec_lower_body(rest, 1)[i - 1]);
-            }
-        }
-    }
-}
-
-// Refinement compares normalized variable-length operands. No such instruction
-// belongs to scalar semantics, so we can recover actual line equality here.
-proof fn lemma_exact(p: &KernelProgram, l: &CoreLaunch, ast: VerifiedPtxModule)
-    requires
-        forall|i: int| 0 <= i < p.body@.len() ==> straight(#[trigger] p.body@[i], l),
-        spec_ast_refines_program(*l, *p, ast),
-    ensures
-        loop_registers_valid(p.body@, p),
-        ast.lines@ == kernel_lines(p),
-        forall|i: int|
-            0 <= i < kernel_lines(p).len() ==> match #[trigger] kernel_lines(p)[i] {
-                FlatPtxLine::Inst { inst } => allowed(inst, l),
-                _ => true,
-            },
-{
-    lemma_straight(p.body@, p, l);
-    let body = spec_lower_body(p.body@, 1);
-    let lines = kernel_lines(p);
-    assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
-        FlatPtxLine::Inst { inst } => allowed(inst, l),
-        _ => true,
-    } by {
-        if i < body.len() {
-            assert(lines[i] == body[i]);
-        } else {
-            assert(lines[i] == FlatPtxLine::Ret);
-        }
-    }
-    assert(spec_line_values(ast.lines@) == spec_line_values(lines));
-    assert forall|i: int| 0 <= i < lines.len() implies ast.lines@[i] == #[trigger] lines[i] by {
-        assert(spec_line_values(ast.lines@)[i] == spec_line_values(lines)[i]);
-        assert(spec_line_value(ast.lines@[i]) == spec_line_value(lines[i]));
-    }
-    assert(ast.lines@ =~= lines);
-}
-
 /// Check static scalar legality once, retaining exactly the lines encoded.
 /// No safety or functional judgment follows from this structural check.
 fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
@@ -454,6 +297,7 @@ fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
 >)
     requires
         grid_geometry(l),
+        body::admissible(&p.body, l),
     ensures
         res is Ok ==> {
             let (ast, bytes) = res->Ok_0;
@@ -467,7 +311,6 @@ fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
         },
 {
     check_launch(s, l, p)?;
-    check_body(p, l)?;
     if let Err(e) = validate_program_regs_and_arch(p, l) {
         return Err(LowerError::Operand(e));
     }
@@ -477,7 +320,7 @@ fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
     };
     proof {
         lemma_ast_refines_labels_unique_and_scoped(*l, *p, ast);
-        lemma_exact(p, l, ast);
+        body::lemma_exact(p, l, ast);
     }
     Ok((ast, bytes))
 }
@@ -496,15 +339,9 @@ pub enum Limit {
 const WORK_LIMIT: usize = 16_777_216;
 
 // Bound output visits and frame-to-text growth *before* repeated name
-// comparisons, PTX encoding, register allocation or replay. All accepted
-// bodies are flat; one source statement emits one line, plus the final Ret.
-fn capacity(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, threads: u64) -> (out: Result<
-    usize,
-    Limit,
->) {
-    let Some(lines) = p.body.len().checked_add(1) else {
-        return Err(Limit::Projection);
-    };
+// comparisons, PTX encoding, register allocation or replay. Charge all
+// lowered arms, not just the number of top-level source statements.
+fn capacity(s: &OpSpec, lines: usize, l: &CoreLaunch, threads: u64) -> (out: Result<usize, Limit>) {
     // The merged store ledger may be scanned for each new store. Count
     // all thread visits in both factors, including threads without stores.
     if threads > WORK_LIMIT as u64 {
@@ -576,6 +413,8 @@ pub struct Prepared {
     pub threads: u64,
     /// Maximum cells for a separate all-output definedness check.
     pub max_cells: usize,
+    /// Source ordinals and physical PCs immediately after top-level regions.
+    pub shifts: Vec<(usize, usize)>,
     pub contract: OpSpec,
     pub program: KernelProgram,
     pub launch: CoreLaunch,
@@ -645,7 +484,11 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
         Ok(n) => n,
         Err(e) => return Err(PrepareError::Lower(e)),
     };
-    let max_cells = match capacity(&contract, &program, &launch, threads) {
+    let shape = match body::check(&program, &launch) {
+        Ok(shape) => shape,
+        Err(e) => return Err(PrepareError::Lower(e)),
+    };
+    let max_cells = match capacity(&contract, shape.lines, &launch, threads) {
         Ok(n) => n,
         Err(limit) => return Err(PrepareError::WorkLimit(limit)),
     };
@@ -653,7 +496,19 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
         Ok(pair) => pair,
         Err(e) => return Err(PrepareError::Lower(e)),
     };
-    Ok(Prepared { threads, max_cells, contract, program, launch, outputs, module, ptx })
+    Ok(
+        Prepared {
+            threads,
+            max_cells,
+            shifts: shape.shifts,
+            contract,
+            program,
+            launch,
+            outputs,
+            module,
+            ptx,
+        },
+    )
 }
 
 } // verus!
@@ -1560,17 +1415,15 @@ mod tests {
     fn operand_and_support_errors_keep_the_source_site() {
         let (s, l) = inputs(TargetArch::Sm120a);
         let check = |inst| {
-            lower(
-                &s,
-                &program(vec![
-                    LoadParamU64 {
-                        dst_rd: RD,
-                        param_id: 0,
-                    },
-                    inst,
-                ]),
-                &l,
-            )
+            let p = program(vec![
+                LoadParamU64 {
+                    dst_rd: RD,
+                    param_id: 0,
+                },
+                inst,
+            ]);
+            body::check(&p, &l)?;
+            lower(&s, &p, &l)
         };
         assert_eq!(
             check(BarSync),
@@ -1617,7 +1470,107 @@ mod tests {
         });
         assert_eq!(
             lower(&s, &p, &l),
-            Err(LowerError::UnsupportedControlFlow { site_id: 91 })
+            Err(LowerError::Operand(OperandError {
+                site_id: 91,
+                code: OperandIssue::InvalidRegisterIndex,
+            }))
+        );
+    }
+
+    #[test]
+    fn guarded_and_counted_regions_charge_all_lines_and_check_dead_operands() {
+        let (s, l) = inputs(TargetArch::Sm90a);
+        let mut p = program(vec![]);
+        p.reg_p_count = 1;
+        p.reg_r_count = 2;
+        let inst = |site_id, val| KernelStmt::Inst {
+            site_id,
+            inst: MovF32 {
+                dst_f: F,
+                src_f32: F32Operand::Bits { bits: val },
+            },
+        };
+        let count = |step, carry| KernelStmt::WhileLtU32 {
+            site_id: 5,
+            iv: R,
+            limit: Reg32 { id: 1 },
+            step,
+            cond_pred: Pred { id: 0 },
+            loop_state_u32: vec![],
+            loop_state_f32: vec![RegF32 { id: carry }],
+            body: vec![inst(43, 0x3f80_0000)],
+        };
+        let region = |inner| KernelStmt::If {
+            site_id: 99,
+            cond: Pred { id: 0 },
+            then_body: vec![inst(8, 0)],
+            else_body: vec![inner],
+        };
+        p.body = vec![region(count(1, 0)), inst(56, 0x4000_0000)];
+        let sb = freeze_spec(&s).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let run = |p: &KernelProgram| prepare(&sb, &freeze_program(p).unwrap(), &lb);
+        let k = run(&p).unwrap();
+        assert_eq!(k.shifts, [(1, 12)]);
+        assert!(matches!(
+            k.module.lines[12],
+            FlatPtxLine::Inst {
+                inst: MovF32 {
+                    src_f32: F32Operand::Bits { bits: 0x4000_0000 },
+                    ..
+                }
+            }
+        ));
+        assert_eq!(k.max_cells, k.module.lines.len() + s.domain.buffers.len());
+        p.body[0] = region(count(0, 0));
+        assert_eq!(
+            run(&p).err(),
+            Some(PrepareError::Lower(LowerError::Operand(OperandError {
+                site_id: 5,
+                code: OperandIssue::ZeroLoopStep,
+            })))
+        );
+        p.body[0] = region(count(1, p.reg_f_count));
+        assert_eq!(
+            run(&p).err(),
+            Some(PrepareError::Lower(LowerError::Operand(OperandError {
+                site_id: 5,
+                code: OperandIssue::InvalidRegisterIndex,
+            })))
+        );
+        p.body[0] = region(KernelStmt::Inst {
+            site_id: 463,
+            inst: BarSync,
+        });
+        assert_eq!(
+            run(&p).err(),
+            Some(PrepareError::Lower(LowerError::UnsupportedOpcode {
+                site_id: 463
+            }))
+        );
+        p.body[0] = region(KernelStmt::Inst {
+            site_id: 349,
+            inst: LoadParamU64 {
+                dst_rd: RD,
+                param_id: 8,
+            },
+        });
+        assert_eq!(
+            run(&p).err(),
+            Some(PrepareError::Lower(LowerError::InvalidParameterLoad {
+                site_id: 349,
+                param_id: 8
+            }))
+        );
+        p.body[0] = KernelStmt::If {
+            site_id: 59,
+            cond: Pred { id: 0 },
+            then_body: (0..4200).map(|i| inst(i, 0)).collect(),
+            else_body: vec![],
+        };
+        assert_eq!(
+            run(&p).err(),
+            Some(PrepareError::WorkLimit(Limit::Projection))
         );
     }
 }

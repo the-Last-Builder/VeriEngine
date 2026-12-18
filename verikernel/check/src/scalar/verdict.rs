@@ -125,7 +125,7 @@ fn unsupported(e: PrepareError) -> bool {
             | LowerError::UnsupportedBlock { .. } | LowerError::UnsupportedGrid { .. }
             | LowerError::UnsupportedSharedMemory | LowerError::UnsupportedTensorMaps
             | LowerError::UnsupportedStorage { .. } | LowerError::UnsupportedRank { .. }
-            | LowerError::UnsupportedControlFlow { .. } | LowerError::UnsupportedOpcode { .. }
+            | LowerError::BodyCapacity | LowerError::UnsupportedOpcode { .. }
             | LowerError::Emit(EmitError::NestingLimit | EmitError::LabelSpaceExhausted)
             | LowerError::Operand(OperandError { code: OperandIssue::UnsupportedArchFeature | OperandIssue::UnsupportedInstructionPattern, .. })),
         _ => false,

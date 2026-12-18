@@ -47,6 +47,7 @@ struct Projection {
 pub(super) struct Guide {
     requests: Vec<Represents>,
     next: usize,
+    region: usize,
     checked: Vec<Projection>,
     work: Work,
 }
@@ -64,7 +65,7 @@ impl Guide {
         ensures
             forall|s: OpSpec| #[trigger] out.sound(&s),
     {
-        Self { requests: Vec::new(), next: 0, checked: Vec::new(), work: Work::empty() }
+        Self { requests: Vec::new(), next: 0, region: 0, checked: Vec::new(), work: Work::empty() }
     }
 
     pub(super) fn new(plan: Plan) -> (out: Self)
@@ -87,7 +88,13 @@ impl Guide {
 
     /// Called only after the transfer at pc. A subsequent register reuse
     /// cannot change the selected observation. There is no subset search.
-    pub(super) fn observe(&mut self, s: &OpSpec, pc: usize, bank: &Vec<Option<Float>>)
+    pub(super) fn observe(
+        &mut self,
+        s: &OpSpec,
+        pc: usize,
+        shifts: &Vec<(usize, usize)>,
+        bank: &Vec<Option<Float>>,
+    )
         ensures
             old(self).sound(s) ==> final(self).sound(s),
     {
@@ -95,7 +102,27 @@ impl Guide {
             return;
         }
         let row = self.requests[self.next];
-        if row.statement as usize != pc {
+        // Requests are ordered by top-level definition. A source ordinal
+        // can equal a nested instruction's PC after a branch or loop.
+        let site = row.statement as usize;
+        while self.region < shifts.len() && shifts[self.region].0 <= site
+            invariant
+                self.region <= shifts.len() || self.region == old(self).region,
+                old(self).sound(s) ==> self.sound(s),
+                self.requests == old(self).requests,
+                self.next == old(self).next,
+            decreases shifts.len() - self.region,
+        {
+            self.region += 1;
+        }
+        let (start, base) = if self.region == 0 {
+            (0usize, 0usize)
+        } else if self.region <= shifts.len() {
+            shifts[self.region - 1]
+        } else {
+            return;
+        };
+        if pc < base || site < start || pc - base != site - start {
             return;
         }
         self.next += 1;
