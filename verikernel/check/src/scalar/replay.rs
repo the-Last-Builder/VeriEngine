@@ -26,6 +26,8 @@ pub mod fragments;
 pub mod group;
 pub(super) mod group_dot;
 pub(super) mod group_inputs;
+pub(super) mod group_issue;
+pub(super) mod group_outputs;
 pub(super) mod issue;
 pub(super) mod issue_memory;
 pub(super) mod issued;
