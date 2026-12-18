@@ -27,6 +27,7 @@ use vstd::prelude::*;
 
 pub mod binding;
 pub mod grid;
+pub mod grouped;
 pub mod schedule;
 
 verus! {
