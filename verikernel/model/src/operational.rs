@@ -1311,6 +1311,38 @@ pub open spec fn spec_mem_bytes_le(mem: Map<int, int>, addr: int) -> Seq<int> {
     seq![mem[addr] % 256, mem[addr + 1] % 256, mem[addr + 2] % 256, mem[addr + 3] % 256]
 }
 
+/// Register, direction and exact byte span. Fetch does not depend on address
+/// evaluation, register contents, alignment, initialization or commit.
+pub open spec fn spec_fetched_access(line: FlatPtxLine) -> Option<(Reg64, bool, nat)> {
+    match line {
+        FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { addr_rd, .. } } => Some(
+            (addr_rd, false, 4),
+        ),
+        FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { addr_rd, .. } } => Some(
+            (addr_rd, true, 4),
+        ),
+        FlatPtxLine::Inst { inst: KernelInst::LdGlobalBf16ToF32 { addr_rd, .. } } => Some(
+            (addr_rd, false, 2),
+        ),
+        FlatPtxLine::Inst { inst: KernelInst::StGlobalF32AsBf16 { addr_rd, .. } } => Some(
+            (addr_rd, true, 2),
+        ),
+        _ => None,
+    }
+}
+
+/// Only the requested bytes participate, even for a load at the address limit.
+pub open spec fn spec_access_bytes(mem: Map<int, int>, addr: int, width: nat) -> Seq<int>
+    recommends
+        width == 2 || width == 4,
+{
+    if width == 2 {
+        seq![mem[addr] % 256, mem[addr + 1] % 256]
+    } else {
+        spec_mem_bytes_le(mem, addr)
+    }
+}
+
 // The caller supplies a step number here, not evidence that the state is
 // reachable then. The collector supplies consecutive numbers; the provenance
 // proof connects each recorded number back to its reached pre-state.
@@ -3198,13 +3230,7 @@ pub proof fn lemma_step_mem_event_iff_access(
 )
     ensures
         (spec_step_mem_event(lines, ctx, s, step_index) is Some) <==> (spec_is_next(lines, ctx, s)
-            && s.pc < lines.len() && match lines[s.pc as int] {
-            FlatPtxLine::Inst { inst: KernelInst::LdGlobalBf16ToF32 { .. } }
-            | FlatPtxLine::Inst { inst: KernelInst::StGlobalF32AsBf16 { .. } }
-            | FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { .. } }
-            | FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { .. } } => true,
-            _ => false,
-        }),
+            && s.pc < lines.len() && spec_fetched_access(lines[s.pc as int]) is Some),
 {
     if s.pc < lines.len() {
         match lines[s.pc as int] {
@@ -4598,12 +4624,119 @@ proof fn example_fallthrough_store_event() {
     assert(fall_events[0].is_write && fall_events[0].addr == 4);
 }
 
+// Trace reconstruction needs no byte-map expansion. Keep the two successful
+// transitions, rejected third operation and their exact event order together.
+proof fn lemma_events_before_fault(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    t: ThreadState,
+    u: ThreadState,
+    f: StepFault,
+    load: MemoryEvent,
+    store: MemoryEvent,
+)
+    requires
+        spec_step(lines, ctx, s) == StepOutcome::Next(t),
+        spec_step(lines, ctx, t) == StepOutcome::Next(u),
+        spec_step(lines, ctx, u) == StepOutcome::Faulted(u, f),
+        spec_step_mem_event(lines, ctx, s, 0) == Some(load),
+        spec_step_mem_event(lines, ctx, t, 1) == Some(store),
+        !load.is_write,
+        store.is_write,
+    ensures
+        spec_trace_ends(lines, ctx, s, 2, StepOutcome::Faulted(u, f)),
+        spec_step_mem_event(lines, ctx, u, 2) is None,
+        spec_collect_trace_events(lines, ctx, s, 2) == seq![load, store],
+        spec_trace_events(lines, ctx, s, 2, seq![load, store]),
+        !spec_trace_events(lines, ctx, s, 2, seq![store, load]),
+        !spec_trace_events(lines, ctx, s, 2, seq![load]),
+{
+    hide(spec_step);
+    hide(spec_step_mem_event);
+    reveal_with_fuel(spec_trace_ends, 3);
+    reveal_with_fuel(spec_collect_trace_events_from, 3);
+    lemma_faulted_step_no_event(lines, ctx, u, 2);
+    let outcome = StepOutcome::Faulted(u, f);
+    assert(spec_trace_ends(lines, ctx, s, 2, outcome));
+    lemma_trace_ends_events_adequate_unique(lines, ctx, s, 2, outcome);
+    assert(spec_collect_trace_events(lines, ctx, s, 2) =~= seq![load, store]);
+}
+
+// Keep the first read independent of writes to the destination image.
+proof fn lemma_load_before_store(lines: Seq<FlatPtxLine>, ctx: ThreadContext, s: ThreadState)
+    requires
+        lines.len() == 3,
+        lines[0] == ex_inst(KernelInst::LdGlobalF32 { dst_f: ex_f(1), addr_rd: ex_rd(0) }),
+        s.pc == 0,
+        s.f.len() == 2,
+        spec_current_rd(s, ex_rd(0)) == Ok(4int),
+        s.mem.get(4) == Some(0x44int),
+        s.mem.get(5) == Some(0x33int),
+        s.mem.get(6) == Some(0x22int),
+        s.mem.get(7) == Some(0x11int),
+    ensures
+        spec_is_next(lines, ctx, s),
+        spec_step_mem_event(lines, ctx, s, 0) == Some(
+            MemoryEvent {
+                step_index: 0,
+                pc: 0,
+                is_write: false,
+                addr: 4,
+                width: 4,
+                bytes: seq![0x44int, 0x33, 0x22, 0x11],
+            },
+        ),
+        ({
+            let t = spec_next_state(lines, ctx, s);
+            &&& t.pc == 1 && t.rd == s.rd && t.f.len() == 2 && t.f[1] == Some(0x11223344int)
+        }),
+{
+    reveal_with_fuel(spec_first_uninit_byte, 5);
+}
+
+// The faulting suffix depends only on the two resolved addresses and the
+// loaded register. It must not re-expand the initial sparse byte map when
+// establishing a store frame or the later alignment fault.
+proof fn lemma_store_then_fault(lines: Seq<FlatPtxLine>, ctx: ThreadContext, t: ThreadState)
+    requires
+        lines.len() == 3,
+        lines[1] == ex_inst(KernelInst::StGlobalF32 { addr_rd: ex_rd(1), val_f: ex_f(1) }),
+        lines[2] == ex_inst(KernelInst::StGlobalF32 { addr_rd: ex_rd(2), val_f: ex_f(1) }),
+        t.pc == 1,
+        spec_current_f(t, ex_f(1)) == Ok(0x11223344int),
+        spec_current_rd(t, ex_rd(1)) == Ok(16int),
+        spec_current_rd(t, ex_rd(2)) == Ok(6int),
+    ensures
+        spec_is_next(lines, ctx, t),
+        spec_step_mem_event(lines, ctx, t, 1) == Some(
+            MemoryEvent {
+                step_index: 1,
+                pc: 1,
+                is_write: true,
+                addr: 16,
+                width: 4,
+                bytes: seq![0x44int, 0x33, 0x22, 0x11],
+            },
+        ),
+        ({
+            let u = spec_next_state(lines, ctx, t);
+            &&& u.pc == 2 && u.mem[16] == 0x44 && u.mem[19] == 0x11
+            &&& spec_step(lines, ctx, u) == StepOutcome::Faulted(
+                u,
+                StepFault::MisalignedAccess { addr: 6, align_bytes: 4 },
+            )
+        }),
+{
+    let u = spec_next_state(lines, ctx, t);
+    assert(u.rd == t.rd && u.f == t.f);
+}
+
 /// Earlier events survive a later fault. The load supplies the store value, and
 /// the first store uses a different address register than the load and failed store.
 proof fn example_load_store_before_fault() {
-    reveal_with_fuel(spec_first_uninit_byte, 5);
-    reveal_with_fuel(spec_trace_ends, 3);
-    reveal_with_fuel(spec_collect_trace_events_from, 3);
+    hide(spec_step);
+    hide(spec_step_mem_event);
     let ctx = ex_zero_context();
     let lines = seq![
         ex_inst(KernelInst::LdGlobalF32 { dst_f: ex_f(1), addr_rd: ex_rd(0) }),
@@ -4619,26 +4752,31 @@ proof fn example_load_store_before_fault() {
         seq![Some(0), None],
         mem,
     );
+    lemma_load_before_store(lines, ctx, s);
     assert(spec_is_next(lines, ctx, s));
     let t = spec_next_state(lines, ctx, s);
     assert(t.pc == 1 && t.f[1] == Some(0x11223344));
+    lemma_store_then_fault(lines, ctx, t);
     assert(spec_is_next(lines, ctx, t));
     let u = spec_next_state(lines, ctx, t);
     assert(u.pc == 2 && u.mem[16] == 0x44 && u.mem[19] == 0x11);
     let outcome = StepOutcome::Faulted(u, StepFault::MisalignedAccess { addr: 6, align_bytes: 4 });
     assert(spec_step(lines, ctx, u) == outcome);
-    lemma_faulted_step_no_event(lines, ctx, u, 2);
-    assert(spec_trace_ends(lines, ctx, s, 2, outcome));
-    lemma_trace_ends_events_adequate_unique(lines, ctx, s, 2, outcome);
     let bytes: Seq<int> = seq![0x44, 0x33, 0x22, 0x11];
     let load = MemoryEvent { step_index: 0, pc: 0, is_write: false, addr: 4, width: 4, bytes };
     let store = MemoryEvent { step_index: 1, pc: 1, is_write: true, addr: 16, width: 4, bytes };
     assert(spec_step_mem_event(lines, ctx, s, 0) == Some(load));
     assert(spec_step_mem_event(lines, ctx, t, 1) == Some(store));
-    assert(spec_collect_trace_events(lines, ctx, s, 2) =~= seq![load, store]);
-    assert(spec_trace_events(lines, ctx, s, 2, seq![load, store]));
-    assert(!spec_trace_events(lines, ctx, s, 2, seq![store, load]));
-    assert(!spec_trace_events(lines, ctx, s, 2, seq![load]));
+    lemma_events_before_fault(
+        lines,
+        ctx,
+        s,
+        t,
+        u,
+        StepFault::MisalignedAccess { addr: 6, align_bytes: 4 },
+        load,
+        store,
+    );
 }
 
 /// Failed stores preserve the pre-state and contribute no write, including unsupported

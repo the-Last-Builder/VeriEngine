@@ -131,7 +131,7 @@ proof fn lemma_fetch(
             let s = x.warp.threads[l];
             let i = x.warp.traces[l].len() as int;
             &&& s.pc < lines.len()
-            &&& spec_fetched_f32(lines[s.pc as int]) is Some ==> {
+            &&& spec_fetched_access(lines[s.pc as int]) is Some ==> {
                 let e = end.traces[l][i];
                 &&& i < end.traces[l].len()
                 &&& spec_matches_attempt(lines, s, x.round, e)
@@ -184,13 +184,13 @@ pub open spec fn covered(
     let i = joint::traces(snapshots(groups))[t].len() as int;
     let all = joint::traces(ends);
     &&& s.pc < lines.len()
-    &&& spec_fetched_f32(lines[s.pc as int]) matches Some((rd, write)) ==> {
+    &&& spec_fetched_access(lines[s.pc as int]) matches Some((rd, write, width)) ==> {
         let e = all[t][i];
         &&& occurrence(all, t, i)
         &&& spec_current_rd(s, rd) == Ok(e.addr)
-        &&& e.width == 4 && e.is_write == write
+        &&& e.width == width && e.is_write == write
         &&& forall|u: int, a: int|
-            t != u && e.addr <= a < e.addr + 4 ==> !(#[trigger] thread_writes_byte(all, u, a))
+            t != u && e.addr <= a < e.addr + e.width ==> !(#[trigger] thread_writes_byte(all, u, a))
     }
 }
 
@@ -206,8 +206,8 @@ pub open spec fn visible(
         0 <= t < groups.len() * 32 && eligible(groups, t / 32) ==> {
             let s = #[trigger] lane(groups, t);
             &&& covered(lines, groups, ends, t)
-            &&& spec_attempted_load(lines, s) matches Some(addr) ==> forall|a: int|
-                addr <= a < addr + 4 ==> #[trigger] trace_byte_effect(
+            &&& spec_attempted_load(lines, s) matches Some((addr, width)) ==> forall|a: int|
+                addr <= a < addr + width ==> #[trigger] trace_byte_effect(
                     init.mem,
                     s.mem,
                     joint::traces(snapshots(groups))[t],
@@ -260,10 +260,10 @@ pub proof fn lemma_visibility(
         lemma_fetch(lines, members(contexts, g), init, ns[g], ends[g], x, t % 32);
         let s = lane(groups, t);
         let i = x.warp.traces[t % 32].len() as int;
-        if let Some((rd, write)) = spec_fetched_f32(lines[s.pc as int]) {
+        if let Some((rd, write, width)) = spec_fetched_access(lines[s.pc as int]) {
             let e = all[t][i];
             assert(e == ends[g].traces[t % 32][i]);
-            assert forall|u: int, a: int| t != u && e.addr <= a < e.addr + 4 implies !(
+            assert forall|u: int, a: int| t != u && e.addr <= a < e.addr + e.width implies !(
             #[trigger] thread_writes_byte(all, u, a)) by {
                 if thread_writes_byte(all, u, a) {
                     let j = choose|j: int|
@@ -277,8 +277,8 @@ pub proof fn lemma_visibility(
         assert forall|t: int| 0 <= t < groups.len() * 32 && eligible(groups, t / 32) implies {
             let s = #[trigger] lane(groups, t);
             &&& covered(lines, groups, ends, t)
-            &&& spec_attempted_load(lines, s) matches Some(addr) ==> forall|a: int|
-                addr <= a < addr + 4 ==> #[trigger] trace_byte_effect(
+            &&& spec_attempted_load(lines, s) matches Some((addr, width)) ==> forall|a: int|
+                addr <= a < addr + width ==> #[trigger] trace_byte_effect(
                     init.mem,
                     s.mem,
                     joint::traces(snapshots(groups))[t],
@@ -312,12 +312,16 @@ pub proof fn lemma_exclusion(
         ({
             let s = lane(left, t);
             let r = lane(right, u);
-            match (spec_fetched_f32(lines[s.pc as int]), spec_fetched_f32(lines[r.pc as int])) {
-                (Some((rd, write)), Some((other, other_write))) => {
+            match (
+                spec_fetched_access(lines[s.pc as int]),
+                spec_fetched_access(lines[r.pc as int]),
+            ) {
+                (Some((rd, write, width)), Some((other, other_write, other_width))) => {
                     let a = spec_current_rd(s, rd);
                     let b = spec_current_rd(r, other);
                     &&& a is Ok && b is Ok
-                    &&& write || other_write ==> a->Ok_0 + 4 <= b->Ok_0 || b->Ok_0 + 4 <= a->Ok_0
+                    &&& write || other_write ==> a->Ok_0 + width <= b->Ok_0 || b->Ok_0 + other_width
+                        <= a->Ok_0
                 },
                 _ => true,
             }
@@ -331,7 +335,7 @@ pub proof fn lemma_exclusion(
     }
 }
 
-/// A refreshed load need only see the four requested bytes, and even that
+/// A refreshed load need only see the requested bytes, and even that
 /// contract is conditional on absence of foreign stores. It cannot change
 /// the private result, the recorded event, or the ideal transfer.
 pub proof fn lemma_visible_read(
@@ -343,6 +347,7 @@ pub proof fn lemma_visible_read(
     schedule: Seq<int>,
     t: int,
     addr: int,
+    width: nat,
     bytes: Map<int, int>,
 )
     requires
@@ -354,9 +359,9 @@ pub proof fn lemma_visible_read(
         ({
             let groups = run(lines, contexts, init, schedule);
             &&& eligible(groups, t / 32)
-            &&& spec_attempted_load(lines, lane(groups, t)) == Some(addr)
+            &&& spec_attempted_load(lines, lane(groups, t)) == Some((addr, width))
             &&& forall|a: int|
-                addr <= a < addr + 4 && (forall|u: int|
+                addr <= a < addr + width && (forall|u: int|
                     u != t ==> !(#[trigger] thread_writes_byte(joint::traces(ends), u, a)))
                     ==> #[trigger] trace_byte_effect(
                     init.mem,
@@ -373,7 +378,7 @@ pub proof fn lemma_visible_read(
             let view = ThreadState { mem: bytes, ..s };
             let ctx = members(contexts, t / 32)[t % 32];
             let v = x.warp.ideals[t % 32];
-            &&& spec_same_load_bytes(view, s, addr)
+            &&& spec_same_load_bytes(view, s, addr, width)
             &&& spec_is_next(lines, ctx, view)
             &&& spec_same_private(spec_next_state(lines, ctx, view), spec_next_state(lines, ctx, s))
             &&& spec_step_mem_event(lines, ctx, view, x.round) == spec_step_mem_event(
@@ -406,7 +411,7 @@ pub proof fn lemma_visible_read(
     let e = joint::traces(ends)[t][events.len() as int];
     assert(spec_step_mem_event(lines, c[l], s, x.round) == Some(e));
     assert(e.addr == addr && !e.is_write);
-    assert forall|a: int| addr <= a < addr + 4 implies #[trigger] byte_unchanged(
+    assert forall|a: int| addr <= a < addr + width implies #[trigger] byte_unchanged(
         s.mem,
         bytes,
         a,
@@ -420,9 +425,11 @@ pub proof fn lemma_visible_read(
     }
     assert(byte_unchanged(s.mem, bytes, addr));
     assert(byte_unchanged(s.mem, bytes, addr + 1));
-    assert(byte_unchanged(s.mem, bytes, addr + 2));
-    assert(byte_unchanged(s.mem, bytes, addr + 3));
-    assert(spec_same_load_bytes(view, s, addr));
+    if width == 4 {
+        assert(byte_unchanged(s.mem, bytes, addr + 2));
+        assert(byte_unchanged(s.mem, bytes, addr + 3));
+    }
+    assert(spec_same_load_bytes(view, s, addr, width));
     lemma_replay_step(lines, c[l], s, view, x.round);
 }
 

@@ -18,7 +18,7 @@ proof fn example_missing_byte(ctx: ThreadContext) {
     let states = seq![missing];
     assert(spec_is_next(lines, ctx, init));
     assert(spec_candidate_prefix(lines, ctx, init, states));
-    assert(spec_attempted_load(lines, missing) == Some(4));
+    assert(spec_attempted_load(lines, missing) == Some((4, 4)));
     assert(spec_step(lines, ctx, missing) == StepOutcome::Faulted(
         missing,
         StepFault::UninitializedRead { addr: 7 },
@@ -140,6 +140,52 @@ proof fn example_stale_reload(ctx: ThreadContext) {
         if spec_local_visibility(lines, ctx, init, states) {
             lemma_visible_replay(lines, ctx, init, 2, states, 1);
         }
+    }
+}
+
+/// A halfword at the upper address limit needs both of its bytes and no
+/// neighbor. Deleting its high byte prevents commit, not the attempted load.
+proof fn example_halfword_views(ctx: ThreadContext) {
+    let a = 18446744073709551614int;
+    let lines = seq![
+        FlatPtxLine::Inst {
+            inst: KernelInst::LdGlobalBf16ToF32 {
+                dst_f: RegF32 { id: 0 },
+                tmp_h: Reg16 { id: 0 },
+                addr_rd: Reg64 { id: 0 },
+            },
+        },
+        FlatPtxLine::Ret,
+    ];
+    let mem = map![a=>0int,a+1=>128int];
+    let s = spec_set_rd(spec_initial_state_for_counts(0, 1, 0, 1, 1, mem), 0, a);
+    let view = ThreadState { mem: mem.insert(a - 1, 77), ..s };
+    let missing = ThreadState { mem: mem.remove(a + 1), ..s };
+    let changed = ThreadState { mem: mem.insert(a + 1, 0), ..s };
+    reveal_with_fuel(spec_first_uninit_byte, 3);
+    reveal_with_fuel(spec_bytes_initialized, 3);
+    assert(spec_attempted_load(lines, missing) == Some((a, 2)));
+    assert(spec_step(lines, ctx, missing) == StepOutcome::Faulted(
+        missing,
+        StepFault::UninitializedRead { addr: a + 1 },
+    ));
+    assert(spec_step_mem_event(lines, ctx, missing, 0) is None);
+    let absent = spec_local_events_before(lines, ctx, seq![missing], 0);
+    let different = spec_local_events_before(lines, ctx, seq![changed], 0);
+    assert(!trace_byte_effect(s.mem, missing.mem, absent, a + 1));
+    assert(!trace_byte_effect(s.mem, changed.mem, different, a + 1));
+    assert(!spec_visible_at(lines, ctx, s, seq![missing], 0));
+    assert(!spec_visible_at(lines, ctx, s, seq![changed], 0));
+    assert forall|b: int| a <= b < a + 2 implies #[trigger] byte_unchanged(mem, view.mem, b) by {
+        assert(b == a || b == a + 1);
+    }
+    assert(spec_visible_at(lines, ctx, s, seq![view], 0));
+    assert(spec_same_load_bytes(view, s, a, 2));
+    assert(!spec_same_load_bytes(changed, s, a, 2));
+    if spec_is_next(lines, ctx, s) {
+        lemma_replay_step(lines, ctx, s, view, 0);
+        assert(spec_next_state(lines, ctx, view).h[0] == Some(32768int));
+        assert(spec_next_state(lines, ctx, view).f[0] == Some(2147483648int));
     }
 }
 

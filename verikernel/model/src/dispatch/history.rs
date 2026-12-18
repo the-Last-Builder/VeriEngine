@@ -35,22 +35,22 @@ pub proof fn lemma_adaptive_exclusion(
                 let r = schedule[j].state;
                 &&& s.pc < lines.len() && r.pc < lines.len()
                 &&& match (
-                    spec_fetched_f32(lines[s.pc as int]),
-                    spec_fetched_f32(lines[r.pc as int]),
+                    crate::operational::spec_fetched_access(lines[s.pc as int]),
+                    crate::operational::spec_fetched_access(lines[r.pc as int]),
                 ) {
-                    (Some((rd, write)), Some((other, other_write))) => {
+                    (Some((rd, write, width)), Some((other, other_write, other_width))) => {
                         let a = spec_current_rd(s, rd);
                         let b = spec_current_rd(r, other);
                         &&& a is Ok && b is Ok
-                        &&& write || other_write ==> a->Ok_0 + 4 <= b->Ok_0 || b->Ok_0 + 4
-                            <= a->Ok_0
+                        &&& write || other_write ==> a->Ok_0 + width <= b->Ok_0 || b->Ok_0
+                            + other_width <= a->Ok_0
                     },
                     _ => true,
                 }
             },
         forall|a: int|
-            ((spec_attempted_load(lines, schedule[i].state) matches Some(addr) && addr <= a < addr
-                + 4) || spec_store_attempt_at(lines, schedule[i].state, a))
+            ((spec_attempted_load(lines, schedule[i].state) matches Some((addr, width)) && addr <= a
+                < addr + width) || spec_store_attempt_at(lines, schedule[i].state, a))
                 ==> #[trigger] spec_no_foreign_store(lines, schedule, schedule[i].thread, a),
 {
     hide(spec_step);
@@ -65,12 +65,16 @@ pub proof fn lemma_adaptive_exclusion(
         let s = schedule[i].state;
         let r = schedule[j].state;
         &&& s.pc < lines.len() && r.pc < lines.len()
-        &&& match (spec_fetched_f32(lines[s.pc as int]), spec_fetched_f32(lines[r.pc as int])) {
-            (Some((rd, write)), Some((other, other_write))) => {
+        &&& match (
+            crate::operational::spec_fetched_access(lines[s.pc as int]),
+            crate::operational::spec_fetched_access(lines[r.pc as int]),
+        ) {
+            (Some((rd, write, width)), Some((other, other_write, other_width))) => {
                 let a = spec_current_rd(s, rd);
                 let b = spec_current_rd(r, other);
                 &&& a is Ok && b is Ok
-                &&& write || other_write ==> a->Ok_0 + 4 <= b->Ok_0 || b->Ok_0 + 4 <= a->Ok_0
+                &&& write || other_write ==> a->Ok_0 + width <= b->Ok_0 || b->Ok_0 + other_width
+                    <= a->Ok_0
             },
             _ => true,
         }

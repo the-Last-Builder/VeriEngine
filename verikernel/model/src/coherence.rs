@@ -389,7 +389,7 @@ proof fn example_missing_byte(left: ThreadContext) {
         reveal(spec_step);
     }
     let events = spec_local_events_before(lines, left, seq![missing], 0);
-    assert(spec_attempted_load(lines, missing) == Some(4));
+    assert(spec_attempted_load(lines, missing) == Some((4, 4)));
     assert(!trace_byte_effect(init.mem, missing.mem, events, 7));
     assert(!spec_visible_at(lines, left, init, seq![missing], 0));
     assert(!spec_local_visibility(lines, left, init, seq![missing]));

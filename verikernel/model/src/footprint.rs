@@ -101,7 +101,9 @@ pub proof fn lemma_candidate_choices(
 
 /// Floating-point data can affect success, but never a branch or address in this subset.
 pub open spec fn spec_same_control(a: ThreadState, b: ThreadState) -> bool {
-    &&& a == ThreadState { f: a.f, mem: a.mem, ..b }
+    &&& a == ThreadState { h: a.h, f: a.f, mem: a.mem, ..b }
+    &&& a.h.len() == b.h.len()
+    &&& forall|i: int| 0 <= i < a.h.len() ==> (#[trigger] a.h[i] is Some) == (b.h[i] is Some)
     &&& a.f.len() == b.f.len()
     &&& forall|i: int| 0 <= i < a.f.len() ==> (#[trigger] a.f[i] is Some) == (b.f[i] is Some)
 }
@@ -130,6 +132,68 @@ proof fn lemma_float_write(
     }
 }
 
+// Successful conversions change data, but not which register entries are
+// present. Prove the update once without bringing either numerical profile
+// or a physical memory image into the quantifier over the bank.
+proof fn lemma_bank(a: Seq<Option<int>>, b: Seq<Option<int>>, i: int, x: int, y: int)
+    requires
+        a.len() == b.len(),
+        0 <= i < a.len(),
+        forall|j: int| 0 <= j < a.len() ==> (#[trigger] a[j] is Some) == (b[j] is Some),
+    ensures
+        ({
+            let u = a.update(i, Some(x));
+            let v = b.update(i, Some(y));
+            forall|j: int| 0 <= j < u.len() ==> (#[trigger] u[j] is Some) == (v[j] is Some)
+        }),
+{
+    let u = a.update(i, Some(x));
+    let v = b.update(i, Some(y));
+    assert forall|j: int| 0 <= j < u.len() implies (#[trigger] u[j] is Some) == (v[j] is Some) by {
+        if j != i {
+            assert((a[j] is Some) == (b[j] is Some));
+        }
+    }
+}
+
+proof fn lemma_pair_control(
+    inst: KernelInst,
+    ctx: ThreadContext,
+    choices: spec_fn(nat) -> int,
+    a: ThreadState,
+    b: ThreadState,
+)
+    requires
+        inst is LdGlobalBf16ToF32 || inst is StGlobalF32AsBf16,
+        spec_same_control(a, b),
+        spec_exec_inst(inst, spec_with_choices(ctx, choices), a) is Ok,
+        spec_exec_inst(inst, ctx, b) is Ok,
+    ensures
+        spec_same_control(
+            spec_exec_inst(inst, spec_with_choices(ctx, choices), a)->Ok_0,
+            spec_exec_inst(inst, ctx, b)->Ok_0,
+        ),
+{
+    hide(crate::hardware::scalar::cvt_f32_bf16);
+    hide(crate::hardware::scalar::cvt_rn_bf16_f32);
+    hide(scalar::spec_resolve_scalar);
+    let u = spec_exec_inst(inst, spec_with_choices(ctx, choices), a)->Ok_0;
+    let v = spec_exec_inst(inst, ctx, b)->Ok_0;
+    match inst {
+        KernelInst::LdGlobalBf16ToF32 { dst_f, tmp_h, .. } => {
+            let d = dst_f.id as int;
+            let h = tmp_h.id as int;
+            lemma_bank(a.f, b.f, d, u.f[d]->Some_0, v.f[d]->Some_0);
+            lemma_bank(a.h, b.h, h, u.h[h]->Some_0, v.h[h]->Some_0);
+        },
+        KernelInst::StGlobalF32AsBf16 { tmp_h, .. } => {
+            let h = tmp_h.id as int;
+            lemma_bank(a.h, b.h, h, u.h[h]->Some_0, v.h[h]->Some_0);
+        },
+        _ => {},
+    }
+}
+
 proof fn lemma_instruction_control(
     inst: KernelInst,
     ctx: ThreadContext,
@@ -148,6 +212,8 @@ proof fn lemma_instruction_control(
         ),
 {
     hide(scalar::spec_scalar_word);
+    hide(bf16::spec_load);
+    hide(bf16::spec_store);
     match inst {
         KernelInst::MovF32 { dst_f, src_f32 } => lemma_float_write(
             a,
@@ -170,6 +236,8 @@ proof fn lemma_instruction_control(
             spec_load_global_f32(a, addr_rd),
             spec_load_global_f32(b, addr_rd),
         ),
+        KernelInst::LdGlobalBf16ToF32 { .. }
+        | KernelInst::StGlobalF32AsBf16 { .. } => lemma_pair_control(inst, ctx, choices, a, b),
         _ => if let Some(dst) = scalar::spec_scalar_dst(inst) {
             lemma_float_write(
                 ThreadState { scalar_ordinal: a.scalar_ordinal + 1, ..a },
@@ -275,15 +343,10 @@ pub open spec fn spec_matches_attempt(
     e: MemoryEvent,
 ) -> bool {
     &&& s.pc < lines.len()
-    &&& e.step_index == k && e.pc == s.pc && e.width == 4
-    &&& match lines[s.pc as int] {
-        FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { addr_rd, .. } } => {
-            !e.is_write && spec_current_rd(s, addr_rd) == Ok(e.addr)
-        },
-        FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { addr_rd, .. } } => {
-            e.is_write && spec_current_rd(s, addr_rd) == Ok(e.addr)
-        },
-        _ => false,
+    &&& e.step_index == k && e.pc == s.pc
+    &&& spec_fetched_access(lines[s.pc as int]) matches Some((rd, write, width)) && {
+        &&& e.is_write == write && e.width == width
+        &&& spec_current_rd(s, rd) == Ok(e.addr)
     }
 }
 
@@ -331,11 +394,7 @@ pub proof fn lemma_access_prefix(
                 },
                 None => {
                     &&& committed is None
-                    &&& match lines[s.pc as int] {
-                        FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { .. } }
-                        | FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { .. } } => false,
-                        _ => true,
-                    }
+                    &&& spec_fetched_access(lines[s.pc as int]) is None
                 },
             }
         }),
@@ -374,7 +433,7 @@ pub proof fn lemma_replay_step(
         spec_is_next(lines, ctx, reference),
         spec_step_mem_event(lines, ctx, reference, k) matches Some(e) ==> !e.is_write ==> {
             &&& spec_bytes_initialized(view.mem, e.addr, e.width)
-            &&& spec_mem_bytes_le(view.mem, e.addr) == e.bytes
+            &&& spec_access_bytes(view.mem, e.addr, e.width) == e.bytes
         },
     ensures
         spec_is_next(lines, ctx, view),
@@ -390,6 +449,15 @@ pub proof fn lemma_replay_step(
             assert(spec_mem_bytes_le(view.mem, addr) == spec_mem_bytes_le(reference.mem, addr));
             assert(spec_load_u32_le(view.mem, addr) == spec_load_u32_le(reference.mem, addr));
             lemma_first_uninit_byte_none_iff_initialized(view.mem, addr, 4);
+        } else if let KernelInst::LdGlobalBf16ToF32 { addr_rd, .. } = inst {
+            let addr = spec_current_rd(reference, addr_rd)->Ok_0;
+            assert(spec_access_bytes(view.mem, addr, 2) == spec_access_bytes(
+                reference.mem,
+                addr,
+                2,
+            ));
+            assert(spec_load_u16_le(view.mem, addr) == spec_load_u16_le(reference.mem, addr));
+            lemma_first_uninit_byte_none_iff_initialized(view.mem, addr, 2);
         } else if scalar::spec_scalar_dst(inst) is Some {
             reveal(scalar::spec_scalar_result);
             assert(scalar::spec_scalar_result(inst, ctx.target_arch, view)
