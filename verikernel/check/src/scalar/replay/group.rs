@@ -681,35 +681,43 @@ fn advance(
     }
 }
 
-pub(super) fn finish(mut lanes: Vec<State>, steps: usize, pc: usize) -> (out: Result<
-    Vec<Run>,
-    Stop,
->)
+pub(super) fn finish(
+    mut lanes: Vec<State>,
+    steps: usize,
+    pc: usize,
+    rows: &mut Vec<Run>,
+) -> (out: Result<(), Stop>)
     requires
         lanes@.len() == 32,
     ensures
         out is Ok ==> {
-            let rows = out->Ok_0@;
-            &&& rows.len() == 32
+            let n = old(rows)@.len() as int;
+            &&& final(rows)@.len() == n + 32
+            &&& final(rows)@.take(n) == old(rows)@
             &&& forall|i: int|
-                #![trigger rows[i]]
-                0 <= i < 32 ==> extracted(&lanes@[i], &rows[i], steps)
+                #![trigger final(rows)@[i]]
+                n <= i < n + 32 ==> extracted(&lanes@[i - n], &final(rows)@[i], steps)
         },
 {
     let ghost before = lanes@;
-    let mut rows = Vec::with_capacity(32);
-    while rows.len() < 32
+    let ghost prefix = rows@;
+    let ghost n = prefix.len() as int;
+    let mut i = 0usize;
+    while i < 32
         invariant
-            rows@.len() <= 32,
+            i <= 32,
+            rows@.len() == n + i,
+            n == prefix.len(),
+            forall|j: int| 0 <= j < n ==> #[trigger] rows@[j] == prefix[j],
             lanes@.len() == 32,
             before.len() == 32,
-            forall|j: int| rows@.len() <= j < 32 ==> #[trigger] lanes@[j] == before[j],
+            forall|j: int| i <= j < 32 ==> #[trigger] lanes@[j] == before[j],
             forall|j: int|
                 #![trigger rows@[j]]
-                0 <= j < rows@.len() ==> extracted(&before[j], &rows@[j], steps),
-        decreases 32 - rows.len(),
+                n <= j < n + i ==> extracted(&before[j - n], &rows@[j], steps),
+        decreases 32 - i,
     {
-        let a = &mut lanes[rows.len()];
+        let a = &mut lanes[i];
         if a.writes.len() != a.values.len() {
             return Err(Stop::Memory { pc });
         }
@@ -718,8 +726,10 @@ pub(super) fn finish(mut lanes: Vec<State>, steps: usize, pc: usize) -> (out: Re
         core::mem::swap(&mut a.writes, &mut writes);
         core::mem::swap(&mut a.values, &mut values);
         rows.push(Run { steps, writes, values });
+        i += 1;
     }
-    Ok(rows)
+    assert(rows@.take(n) =~= prefix);
+    Ok(())
 }
 
 pub(super) fn initialize(k: &Prepared, g: u64) -> (out: Result<
@@ -848,7 +858,8 @@ pub(in crate::scalar) fn replay(guide: &mut Guide, k: &Prepared, g: u64, limit: 
         }
         let ghost before = lanes@;
         if matches!(&lines[pc], FlatPtxLine::Ret) {
-            let rows = finish(lanes, steps, pc)?;
+            let mut rows = Vec::with_capacity(32);
+            finish(lanes, steps, pc, &mut rows)?;
             proof {
                 lemma_finish(k, g as int, before, pc, steps, rows@);
             }

@@ -21,6 +21,7 @@ pub(super) mod base;
 pub(super) mod banks;
 pub mod fragments;
 pub mod block;
+pub(super) mod retired;
 pub mod group;
 pub mod epochs;
 pub(super) mod service;
