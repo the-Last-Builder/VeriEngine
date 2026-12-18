@@ -9,6 +9,7 @@ use tile::binding::*;
 use verimath_model::opspec::{semantics::*, Extent, Storage};
 
 mod elected;
+mod structured;
 
 verus! {
 
@@ -157,8 +158,18 @@ proof fn placed(l: &CoreLaunch)
 {
     reveal_with_fuel(spec_find_param_rec, 2);
     reveal_with_fuel(placement::declared_bytes, 2);
+    let ds = l.shared_regions@;
+    let name = ds[0].name@;
+    assert(satisfaction::kernel_symbol(name));
+    assert(name[0] != l.entry_name@[0]);
+    assert forall|k: int| 0 <= k < l.params@.len() implies (#[trigger] l.params@[k]).name@
+        != name by {
+        assert(k == 0 && l.params@[k].name@[0] != name[0]);
+    }
     assert(placement::sizes(l) =~= seq![48nat]);
-    assert(placement::admissible(l, placement()));
+    assert(placement::declared_bytes(placement::sizes(l), ds.len()) == 48);
+    assert(placement::static_shared(l));
+    assert(placement::fits(placement::sizes(l), l.max_smem_limit, placement()));
     placement::lemma_binding(l, placement(), 0);
     assert(layout(l, memory()));
     lemma_lookup(l, memory(), 7, 0, 0);
@@ -211,6 +222,14 @@ proof fn reached(
     assert(resolve_target(l, p, state(1), MbarTarget::AddrReg { addr: Reg32 { id: 2 } }) == Some(
         160int,
     ));
+    let u = w.before.xs[0].group.warp;
+    if producer::arm::waiting(b.lines, u, 0) {
+        producer::arm::lemma_waiting(b.lines, u, 0, 1);
+        assert(u.threads[1].pc == 0);
+    }
+    let lifted = producer::lift(l, b, w.before, 0, 0);
+    assert(lifted is Some);
+    assert(lifted->Some_0.xs[0].group.warp.threads =~= local(2, 11).group.warp.threads);
     assert(w.before.xs.update(0, local(2, 11)) =~= w.initialized.xs);
     assert(initialized(l, p, w));
     let x = w.initialized.xs[0];

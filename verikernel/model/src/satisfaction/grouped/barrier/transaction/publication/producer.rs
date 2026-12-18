@@ -13,10 +13,12 @@ use phase::credit::{
 };
 use vstd::set_lib::*;
 
+pub mod arm;
+
 verus! {
 
-/// Other lanes can diverge, but must each execute one ordinary control
-/// edge. Ret, a fault, or another instruction is not such an edge.
+/// Every peer has a real control successor. At a structured join only,
+/// that edge waits for the issuer. Ret, faults and instructions still fail.
 pub open spec fn peers(b: Cta, z: Live, g: int, lane: int) -> bool {
     let u = z.xs[g].group.warp;
     forall|a: int|
@@ -32,11 +34,8 @@ pub open spec fn peers(b: Cta, z: Live, g: int, lane: int) -> bool {
 pub open spec fn lift(l: &CoreLaunch, b: Cta, z: Live, g: int, lane: int) -> Option<Live> {
     let x = z.xs[g];
     let u = x.group.warp;
-    let c = b.contexts[0];
-    if eligible(b, z.xs, g) && dispatch::coherent(z) && grid_geometry(l) && b.warps * 32
-        == l.block[0] && c.target_arch == l.target_arch && c.coords.cta_x < grid_ctas(l)
-        == c.coords.ncta_x && c.coords.cta_y == 0 && c.coords.cta_z == 0 && c.coords.ncta_y == 1
-        && c.coords.ncta_z == 1 && 0 <= lane < 32 && rounds::full(u) && peers(b, z, g, lane) {
+    if eligible(b, z.xs, g) && dispatch::coherent(z) && attached(l, b) && 0 <= lane < 32
+        && rounds::full(u) && peers(b, z, g, lane) {
         let threads = Seq::new(
             32,
             |a: int|
@@ -44,57 +43,61 @@ pub open spec fn lift(l: &CoreLaunch, b: Cta, z: Live, g: int, lane: int) -> Opt
                     let s = u.threads[a];
                     if a == lane {
                         spec_with_pc(s, s.pc + 1)
+                    } else if arm::waiting(b.lines, u, lane) {
+                        s
                     } else {
                         spec_step(b.lines, b.contexts[32 * g + a], s)->Next_0
                     }
                 },
         );
-        let warp = rounds::WarpState { threads, ..u };
-        let group = Group { warp, round: x.group.round + 1, ..x.group };
-        Some(Live { xs: z.xs.update(g, Local { group, ..x }), ..z })
+        Some(advance(z, g, threads))
     } else {
         None
     }
 }
 
-/// The concrete initializer predicate is exactly the same lift with a
-/// fresh-object issue. Retain its relational spelling for existing callers.
-pub proof fn lemma_initialized(l: &CoreLaunch, p: Placement, w: Publication)
+pub open spec fn attached(l: &CoreLaunch, b: Cta) -> bool {
+    let c = b.contexts[0];
+    &&& grid_geometry(l) && b.warps * 32 == l.block[0] && c.target_arch == l.target_arch
+    &&& c.coords.cta_x < grid_ctas(l) == c.coords.ncta_x
+    &&& c.coords.cta_y == 0 && c.coords.cta_z == 0
+    &&& c.coords.ncta_y == 1 && c.coords.ncta_z == 1
+}
+
+pub open spec fn advance(z: Live, g: int, threads: Seq<ThreadState>) -> Live {
+    let x = z.xs[g];
+    let warp = rounds::WarpState { threads, ..x.group.warp };
+    let group = Group { warp, round: x.group.round + 1, ..x.group };
+    Live { xs: z.xs.update(g, Local { group, ..x }), ..z }
+}
+
+proof fn lemma_clock(b: Cta, z: Live, g: int, threads: Seq<ThreadState>)
+    requires
+        eligible(b, z.xs, g),
+        dispatch::coherent(z),
     ensures
-        initialized(l, p, w) <==> {
-            let s = w.before.xs[w.warp].group.warp.threads[w.lane];
-            &&& issue::issue(l, p, w.cta.lines, s, w.prior) == Some(w.init)
-            &&& w.init.delta is None
-            &&& lift(l, w.cta, w.before, w.warp, w.lane) == Some(w.initialized)
-        },
+        eligible(b, advance(z, g, threads).xs, g),
+        dispatch::coherent(advance(z, g, threads)),
 {
-    hide(spec_step);
-    hide(issue::issue);
-    hide(fixed);
-    hide(released);
-    hide(dispatch::coherent);
-    let b = w.cta;
-    let g = w.warp;
-    let u = w.before.xs[g].group.warp;
-    let s = u.threads[w.lane];
-    if issue::issue(l, p, b.lines, s, w.prior) == Some(w.init) {
-        issue::lemma_issue(l, p, b.lines, s, w.prior, w.init);
-        let y = lift(l, b, w.before, g, w.lane);
-        let v = w.initialized.xs[g].group.warp;
-        if initialized(l, p, w) {
-            assert(peers(b, w.before, g, w.lane));
-            assert(y is Some);
-            let t = y->Some_0.xs[g].group.warp;
-            assert(t.threads =~= v.threads);
-        } else if y == Some(w.initialized) && w.init.delta is None {
-            assert forall|a: int| 0 <= a < 32 && a != w.lane implies {
-                let r = #[trigger] u.threads[a];
-                &&& spec_state_well_formed(r) && r.pc < b.lines.len() && !(
-                b.lines[r.pc as int] is Inst)
-                &&& spec_step(b.lines, b.contexts[32 * g + a], r) == StepOutcome::Next(v.threads[a])
-            } by {
-                assert(spec_step(b.lines, b.contexts[32 * g + a], u.threads[a]) is Next);
-            }
+    hide(grouped::publication::separated);
+    let x = z.xs[g];
+    let y = advance(z, g, threads);
+    assert forall|j: Issue| #[trigger] y.seen.dom().contains(j) implies 0 <= j.0 < y.xs.len() && j.1
+        < y.xs[j.0].group.round by {
+        assert(j.1 < z.xs[j.0].group.round);
+    }
+    assert forall|k: int| 0 <= k < y.xs[g].visits.len() implies #[trigger] released(
+        b,
+        y.xs,
+        k,
+        y.xs[g].visits[k],
+    ) by {
+        assert(released(b, z.xs, k, x.visits[k]));
+        assert forall|h: int| 0 <= h < y.xs.len() implies {
+            let visits = (#[trigger] y.xs[h]).visits;
+            &&& k < visits.len() && visits[k] == x.visits[k]
+        } by {
+            assert(y.xs[h].visits == z.xs[h].visits);
         }
     }
 }
@@ -132,7 +135,15 @@ pub proof fn lemma_frame(l: &CoreLaunch, b: Cta, z: Live, g: int, lane: int, y: 
                 &&& a != lane ==> {
                     &&& spec_state_well_formed(r) && r.pc < b.lines.len() && !(
                     b.lines[r.pc as int] is Inst)
-                    &&& spec_step(b.lines, c, r) == StepOutcome::Next(post)
+                    &&& spec_step(b.lines, c, r) is Next
+                    &&& if arm::waiting(b.lines, u, lane) {
+                        &&& b.lines[r.pc as int] is Label && s.pc < r.pc
+                        &&& post == r && spec_step(b.lines, c, r) == StepOutcome::Next(
+                            spec_with_pc(r, r.pc + 1),
+                        )
+                    } else {
+                        spec_step(b.lines, c, r) == StepOutcome::Next(post)
+                    }
                     &&& post == spec_with_pc(r, post.pc) && spec_state_well_formed(post)
                     &&& crate::ideal::ideal_step(b.lines, c, r, u.ideals[a]) == Some(v.ideals[a])
                     &&& spec_step_mem_event(b.lines, c, r, x.group.round) is None
@@ -146,24 +157,8 @@ pub proof fn lemma_frame(l: &CoreLaunch, b: Cta, z: Live, g: int, lane: int, y: 
     let x = z.xs[g];
     let u = x.group.warp;
     let v = y.xs[g].group.warp;
-    assert forall|j: Issue| #[trigger] y.seen.dom().contains(j) implies 0 <= j.0 < y.xs.len() && j.1
-        < y.xs[j.0].group.round by {
-        assert(j.1 < z.xs[j.0].group.round);
-    }
-    assert forall|k: int| 0 <= k < y.xs[g].visits.len() implies #[trigger] released(
-        b,
-        y.xs,
-        k,
-        y.xs[g].visits[k],
-    ) by {
-        assert(released(b, z.xs, k, x.visits[k]));
-        assert forall|h: int| 0 <= h < y.xs.len() implies {
-            let visits = (#[trigger] y.xs[h]).visits;
-            &&& k < visits.len() && visits[k] == x.visits[k]
-        } by {
-            assert(y.xs[h].visits == z.xs[h].visits);
-        }
-    }
+    assert(y == advance(z, g, v.threads));
+    lemma_clock(b, z, g, v.threads);
     let c = b.contexts[32 * g + a];
     let m = grouped::members(b.contexts, g);
     frame::lemma_participant(b, g, a);
@@ -174,7 +169,12 @@ pub proof fn lemma_frame(l: &CoreLaunch, b: Cta, z: Live, g: int, lane: int, y: 
     if a != lane {
         let r = u.threads[a];
         let post = v.threads[a];
-        assert(spec_step(b.lines, c, r) == StepOutcome::Next(post));
+        assert(spec_step(b.lines, c, r) is Next);
+        if arm::waiting(b.lines, u, lane) {
+            arm::lemma_waiting(b.lines, u, lane, a);
+        } else {
+            assert(spec_step(b.lines, c, r) == StepOutcome::Next(post));
+        }
         assert(post == spec_with_pc(r, post.pc));
     }
 }

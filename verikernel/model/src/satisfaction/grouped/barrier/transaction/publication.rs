@@ -43,38 +43,13 @@ pub ghost struct Publication {
     pub after: Live,
 }
 
-/// The initializer takes `issue`; its peers may be on divergent control
-/// edges, but none may silently execute a second storage operation. No
-/// register, ideal value, access log or visit can be supplied by a callback.
+/// The same physical lift for init, load and arrival. The fresh-object
+/// transition, not the PC increment, grants initialization.
 pub open spec fn initialized(l: &CoreLaunch, p: Placement, w: Publication) -> bool {
-    let b = w.cta;
-    let g = w.warp;
-    let x = w.before.xs[g];
-    let u = x.group.warp;
-    let v = w.initialized.xs[g].group.warp;
-    let c = b.contexts[0];
-    &&& eligible(b, w.before.xs, g) && dispatch::coherent(w.before)
-    &&& grid_geometry(l) && b.warps * 32 == l.block[0] && c.target_arch == l.target_arch
-    &&& c.coords.cta_x < grid_ctas(l) == c.coords.ncta_x
-    &&& c.coords.cta_y == 0 && c.coords.cta_z == 0
-    &&& c.coords.ncta_y == 1 && c.coords.ncta_z == 1
-    &&& 0 <= w.lane < 32 && rounds::full(u) && rounds::full(v)
-    &&& issue::issue(l, p, b.lines, u.threads[w.lane], w.prior) == Some(w.init)
-    &&& w.init.delta is None && v.threads[w.lane] == w.init.post
-    &&& forall|a: int|
-        0 <= a < 32 && a != w.lane ==> {
-            let s = #[trigger] u.threads[a];
-            &&& spec_state_well_formed(s) && s.pc < b.lines.len() && !(b.lines[s.pc as int] is Inst)
-            &&& spec_step(b.lines, b.contexts[32 * g + a], s) == StepOutcome::Next(v.threads[a])
-        }
-    &&& v.ideals == u.ideals && v.traces == u.traces
-    &&& w.initialized == (Live {
-        xs: w.before.xs.update(
-            g,
-            Local { group: Group { round: x.group.round + 1, warp: v, ..x.group }, ..x },
-        ),
-        ..w.before
-    })
+    let s = w.before.xs[w.warp].group.warp.threads[w.lane];
+    &&& issue::issue(l, p, w.cta.lines, s, w.prior) == Some(w.init)
+    &&& w.init.delta is None
+    &&& producer::lift(l, w.cta, w.before, w.warp, w.lane) == Some(w.initialized)
 }
 
 /// Shared records name two-byte halves, not bytes. Reserve the whole
