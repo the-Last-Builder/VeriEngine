@@ -113,17 +113,19 @@ fn gather(l: &CoreLaunch, bank: &address::AddrBank, reg: Reg64, n: u32) -> (out:
     hide(resolve);
     hide(admissible);
     hide(address::placed);
+    let operand = descriptor::bind(l, bank, reg, n)?;
     let mut keys = Vec::with_capacity(2 * n as usize);
     while keys.len() < 2 * n as usize
         invariant
             spec_wgmma_bf16_width(n as int),
+            operand.matches_operand(l, bank, reg, n),
             keys.len() <= 2 * n,
             forall|i: int|
                 0 <= i < keys.len() ==> derived(l, bank, reg, n as int, i, #[trigger] keys@[i]),
         decreases 2 * n - keys.len(),
     {
         let i = keys.len() as u32;
-        let key = descriptor::bound_row(l, bank, reg, n, i / 2, 8 * (i % 2))?;
+        let key = operand.key(i / 2, 8 * (i % 2))?;
         assert(derived(l, bank, reg, n as int, i as int, key));
         keys.push(key);
     }
@@ -511,6 +513,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn full_width_uses_the_last_declarations_actual_extent() {
+        let (mut l, mut warps) = group();
+        let last = l.shared_regions.pop().unwrap();
+        for region_id in 100..2598 {
+            l.shared_regions.push(CoreSharedDecl {
+                region_id,
+                name: format!("x{region_id}").into_bytes(),
+                align_bytes: 16,
+                elem_bytes: 1,
+                count: 16,
+                is_extern: false,
+                elem_kind: SharedElemKind::B8,
+            });
+        }
+        l.shared_regions.push(last);
+        l.static_smem_bytes += 2498 * 16;
+        l.max_smem_limit = l.static_smem_bytes;
+        fill(&l, &mut warps, B, 7, DENSE);
+        let rs = op(256, false);
+        let rows = plan(&l, &warps, &rs).unwrap();
+        assert_eq!(rows.b[511], (7, 8192));
+
+        // The first declaration still has space, but cannot supply the last row.
+        l.shared_regions.last_mut().unwrap().count -= 1;
+        assert!(plan(&l, &warps, &rs).is_none());
+        l.shared_regions.pop();
+        assert!(plan(&l, &warps, &rs).is_none());
+        fill(&l, &mut warps, B, 91, DENSE);
+        assert_eq!(plan(&l, &warps, &rs).unwrap().b[511], (91, 8192));
     }
 
     #[test]
