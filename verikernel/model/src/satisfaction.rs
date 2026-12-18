@@ -27,6 +27,7 @@ use vstd::prelude::*;
 
 pub mod binding;
 pub mod grid;
+pub mod grouped;
 pub mod schedule;
 
 verus! {
@@ -305,8 +306,7 @@ pub proof fn lemma_kernel_realization(
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
         f32_binding(s, inp, l.params@, base, mem);
     let contexts = grid_contexts(l, base, choices);
-    if exists|ns: Seq<nat>, after: Map<int, int>|
-        grid::grid_return(s, p, inp, contexts, mem, ns, after) {
+    if !grid::warp_service(p, contexts) {
         let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
             grid::grid_return(s, p, inp, contexts, mem, ns, after);
         (base, mem, ns, after)
