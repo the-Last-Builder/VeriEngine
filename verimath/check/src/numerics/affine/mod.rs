@@ -1,4 +1,4 @@
-//! Exact single-cell projection of ideal real values. This does not establish
+//! Exact strided sums and ordered pointwise products. This does not establish
 //! formula definedness or preserve bit-level distinctions such as signed zero.
 use super::dyadic::*;
 use super::exact;
@@ -15,18 +15,72 @@ pub struct Cell {
     pub index: u32,
 }
 
+/// The last ordinal is inclusive: a run always contains its first cell.
+/// A paired run uses the same ordinal on both axes, not a Cartesian product.
+#[derive(Copy, Clone, Debug)]
+pub struct Run {
+    pub last: u32,
+    pub stride: u32,
+    pub pair: Option<(Cell, u32)>,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct Affine {
     pub variable: Option<Cell>,
+    pub run: Run,
     pub scale: CoreDy,
     pub bias: CoreDy,
 }
 
+pub open spec fn offset(c: Cell, stride: u32, i: nat) -> Cell {
+    Cell { buffer: c.buffer, index: (c.index + i * stride) as u32 }
+}
+
+pub open spec fn term(c: Cell, r: Run, i: nat, at: spec_fn(Cell) -> real) -> real {
+    let x = at(offset(c, r.stride, i));
+    match r.pair {
+        Some((d, step)) => x * at(offset(d, step, i)),
+        None => x,
+    }
+}
+
+#[verifier::opaque]
+pub open spec fn series(c: Cell, r: Run, n: nat, at: spec_fn(Cell) -> real) -> real
+    decreases n,
+{
+    if n == 0 {
+        term(c, r, 0, at)
+    } else {
+        series(c, r, (n - 1) as nat, at) + term(c, r, n, at)
+    }
+}
+
 pub open spec fn eval(v: Affine, at: spec_fn(Cell) -> real) -> real {
     match v.variable {
-        Some(c) => real_dy(v.scale) * at(c) + real_dy(v.bias),
+        Some(c) => real_dy(v.scale) * series(c, v.run, v.run.last as nat, at) + real_dy(v.bias),
         None => real_dy(v.bias),
     }
+}
+
+pub fn singleton(v: Affine) -> (ok: bool)
+    ensures
+        ok && v.variable.is_some() ==> forall|at: spec_fn(Cell) -> real| #[trigger]
+            eval(v, at) == real_dy(v.scale) * at(v.variable.unwrap()) + real_dy(v.bias),
+        ok && v.variable.is_some() ==> v.run.last == 0 && v.run.pair == None,
+{
+    proof {
+        reveal(series);
+    }
+    v.variable.is_none() || (v.run.last == 0 && v.run.pair.is_none())
+}
+
+fn single_run() -> (r: Run)
+    ensures
+        r.last == 0,
+        r.stride == 1,
+        r.pair == None,
+{
+    Run { last: 0, stride: 1, pair: None }
 }
 
 pub fn constant(bias: CoreDy) -> (v: Affine)
@@ -35,7 +89,7 @@ pub fn constant(bias: CoreDy) -> (v: Affine)
         v.bias == bias,
         forall|at: spec_fn(Cell) -> real| #[trigger] eval(v, at) == real_dy(bias),
 {
-    Affine { variable: None, scale: core_dy_zero(), bias }
+    Affine { variable: None, run: single_run(), scale: core_dy_zero(), bias }
 }
 
 pub fn variable(cell: Cell) -> (v: Affine)
@@ -44,9 +98,10 @@ pub fn variable(cell: Cell) -> (v: Affine)
         forall|at: spec_fn(Cell) -> real| #[trigger] eval(v, at) == at(cell),
 {
     proof {
+        reveal(series);
         assert(0real / 1real == 0real && 1real / 1real == 1real) by (nonlinear_arith);
     }
-    Affine { variable: Some(cell), scale: core_dy_one(), bias: core_dy_zero() }
+    Affine { variable: Some(cell), run: single_run(), scale: core_dy_one(), bias: core_dy_zero() }
 }
 
 // Public fields allow noncanonical inputs, including unused nonzero scales.
@@ -85,6 +140,179 @@ fn same_cell(a: Cell, b: Cell) -> (same: bool)
     a.buffer == b.buffer && a.index == b.index
 }
 
+fn valid_axis(c: Cell, step: u32, last: u32) -> bool {
+    if step == 0 {
+        return false;
+    }
+    let Some(delta) = step.checked_mul(last) else { return false };
+    c.index.checked_add(delta).is_some()
+}
+
+fn valid(v: Affine) -> bool {
+    let Some(c) = v.variable else { return true };
+    valid_axis(c, v.run.stride, v.run.last) && match v.run.pair {
+        Some((d, step)) => valid_axis(d, step, v.run.last),
+        None => true,
+    }
+}
+
+fn same_run(a: Run, b: Run) -> (same: bool)
+    ensures
+        same == (a == b),
+{
+    a.last == b.last && a.stride == b.stride && match (a.pair, b.pair) {
+        (Some((c, s)), Some((d, t))) => s == t && same_cell(c, d),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+// A singleton imposes no stride. Otherwise the second tile must start
+// exactly one stride after the last cell, independently on each axis.
+spec fn adjacent(c: Cell, s: u32, m: u32, d: Cell, t: u32, n: u32, step: u32) -> bool {
+    &&& d.buffer == c.buffer
+    &&& d.index == c.index + (m + 1) * step
+    &&& m == 0 || s == step
+    &&& n == 0 || t == step
+}
+
+fn join_axis(c: Cell, s: u32, m: u32, d: Cell, t: u32, n: u32) -> (out: Option<u32>)
+    ensures
+        out is Some ==> adjacent(c, s, m, d, t, n, out.unwrap()),
+{
+    if c.buffer != d.buffer || c.index >= d.index {
+        return None;
+    }
+    let delta = d.index - c.index;
+    let step = if m == 0 {
+        delta
+    } else {
+        s
+    };
+    if n != 0 && t != step {
+        return None;
+    }
+    if m.checked_add(1)?.checked_mul(step)? == delta {
+        Some(step)
+    } else {
+        None
+    }
+}
+
+proof fn offsets(c: Cell, s: u32, m: u32, d: Cell, t: u32, n: u32, step: u32, i: nat)
+    requires
+        adjacent(c, s, m, d, t, n, step),
+    ensures
+        i <= m ==> offset(c, step, i) == offset(c, s, i),
+        i <= n ==> offset(c, step, (m + 1 + i) as nat) == offset(d, t, i),
+{
+    if i <= m {
+        assert(i * step == i * s) by (nonlinear_arith)
+            requires
+                i == 0 || step == s,
+        ;
+    }
+    if i <= n {
+        assert((m + 1 + i) * step == (m + 1) * step + i * t) by (nonlinear_arith)
+            requires
+                i == 0 || step == t,
+        ;
+    }
+}
+
+spec fn joined(c: Cell, a: Run, d: Cell, b: Run, r: Run) -> bool {
+    &&& r.last == a.last + 1 + b.last
+    &&& adjacent(c, a.stride, a.last, d, b.stride, b.last, r.stride)
+    &&& match (a.pair, b.pair, r.pair) {
+        (Some((e, s)), Some((f, t)), Some((g, step))) => e == g && adjacent(
+            e,
+            s,
+            a.last,
+            f,
+            t,
+            b.last,
+            step,
+        ),
+        (None, None, None) => true,
+        _ => false,
+    }
+}
+
+proof fn split(c: Cell, a: Run, d: Cell, b: Run, r: Run, i: nat, at: spec_fn(Cell) -> real)
+    requires
+        joined(c, a, d, b, r),
+        i <= r.last,
+    ensures
+        series(c, r, i, at) == if i <= a.last {
+            series(c, a, i, at)
+        } else {
+            series(c, a, a.last as nat, at) + series(d, b, (i - a.last - 1) as nat, at)
+        },
+    decreases i,
+{
+    reveal(series);
+    if i > 0 {
+        split(c, a, d, b, r, (i - 1) as nat, at);
+    }
+    let j = if i <= a.last {
+        i
+    } else {
+        (i - a.last - 1) as nat
+    };
+    offsets(c, a.stride, a.last, d, b.stride, b.last, r.stride, j);
+    if let (Some((e, s)), Some((f, t)), Some((_, step))) = (a.pair, b.pair, r.pair) {
+        offsets(e, s, a.last, f, t, b.last, step, j);
+    }
+    if i <= a.last {
+        assert(term(c, r, i, at) == term(c, a, i, at));
+    } else {
+        assert(term(c, r, i, at) == term(d, b, j, at));
+    }
+}
+
+fn join(c: Cell, a: Run, d: Cell, b: Run) -> (out: Option<Run>)
+    ensures
+        out is Some ==> joined(c, a, d, b, out.unwrap()),
+{
+    let last = a.last.checked_add(1)?.checked_add(b.last)?;
+    let stride = join_axis(c, a.stride, a.last, d, b.stride, b.last)?;
+    let pair = match (a.pair, b.pair) {
+        (Some((e, s)), Some((f, t))) => Some((e, join_axis(e, s, a.last, f, t, b.last)?)),
+        (None, None) => None,
+        _ => return None,
+    };
+    Some(Run { last, stride, pair })
+}
+
+fn concatenate(x: Affine, y: Affine, bias: CoreDy) -> (out: Option<Affine>)
+    requires
+        x.variable is Some,
+        y.variable is Some,
+        real_dy(bias) == real_dy(x.bias) + real_dy(y.bias),
+    ensures
+        out is Some ==> forall|at: spec_fn(Cell) -> real| #[trigger]
+            eval(out.unwrap(), at) == eval(x, at) + eval(y, at),
+{
+    let c = x.variable.unwrap();
+    let d = y.variable.unwrap();
+    let run = join(c, x.run, d, y.run)?;
+    let sum = Affine { run, bias, ..x };
+    if exact::cmp(x.scale, y.scale) != 0 || !valid(sum) {
+        return None;
+    }
+    proof {
+        assert forall|at: spec_fn(Cell) -> real| #[trigger]
+            eval(sum, at) == eval(x, at) + eval(y, at) by {
+            split(c, x.run, d, y.run, run, run.last as nat, at);
+            let u = series(c, x.run, x.run.last as nat, at);
+            let v = series(d, y.run, y.run.last as nat, at);
+            let s = real_dy(x.scale);
+            assert(s * (u + v) == s * u + s * v) by (nonlinear_arith);
+        }
+    }
+    Some(sum)
+}
+
 pub fn add(a: Affine, b: Affine) -> (out: Option<Affine>)
     ensures
         match out {
@@ -95,31 +323,35 @@ pub fn add(a: Affine, b: Affine) -> (out: Option<Affine>)
 {
     let x = normalized(a);
     let y = normalized(b);
-    let (variable, scale) = match (x.variable, y.variable) {
+    if !valid(x) || !valid(y) {
+        return None;
+    }
+    let bias = exact::add(x.bias, y.bias)?;
+    let sum = match (x.variable, y.variable) {
         (Some(c), Some(d)) => {
             if !same_cell(c, d) {
+                return if c.index < d.index {
+                    concatenate(x, y, bias)
+                } else {
+                    concatenate(y, x, bias)
+                };
+            }
+            if !same_run(x.run, y.run) {
                 return None;
             }
-            match exact::add(x.scale, y.scale) {
-                Some(s) => (Some(c), s),
-                None => return None,
-            }
+            Affine { scale: exact::add(x.scale, y.scale)?, bias, ..x }
         },
-        (Some(_), None) => (x.variable, x.scale),
-        (None, _) => (y.variable, y.scale),
+        (Some(_), None) => Affine { bias, ..x },
+        (None, _) => Affine { bias, ..y },
     };
-    let bias = match exact::add(x.bias, y.bias) {
-        Some(z) => z,
-        None => return None,
-    };
-    let sum = Affine { variable, scale, bias };
     proof {
         assert forall|at: spec_fn(Cell) -> real| #[trigger]
             eval(sum, at) == eval(x, at) + eval(y, at) by {
             if let (Some(c), Some(_)) = (x.variable, y.variable) {
                 let s = real_dy(x.scale);
                 let t = real_dy(y.scale);
-                assert((s + t) * at(c) == s * at(c) + t * at(c)) by (nonlinear_arith);
+                let u = series(c, x.run, x.run.last as nat, at);
+                assert((s + t) * u == s * u + t * u) by (nonlinear_arith);
             }
         }
     }
@@ -173,12 +405,13 @@ pub fn sub(a: Affine, b: Affine) -> (out: Option<Affine>)
         },
         None => b.scale,
     };
-    let minus_b = Affine { variable: b.variable, scale, bias };
+    let minus_b = Affine { scale, bias, ..b };
     proof {
         assert forall|at: spec_fn(Cell) -> real| #[trigger] eval(minus_b, at) == -eval(b, at) by {
             if let Some(c) = b.variable {
                 let s = real_dy(b.scale);
-                assert((-s) * at(c) == -(s * at(c))) by (nonlinear_arith);
+                let u = series(c, b.run, b.run.last as nat, at);
+                assert((-s) * u == -(s * u)) by (nonlinear_arith);
             }
         }
     }
@@ -204,7 +437,7 @@ fn scaled(v: Affine, k: CoreDy) -> (out: Option<Affine>)
         Some(s) => s,
         None => return None,
     };
-    let product = Affine { variable: v.variable, scale, bias };
+    let product = Affine { scale, bias, ..v };
     proof {
         assert forall|at: spec_fn(Cell) -> real| #[trigger]
             eval(product, at) == eval(v, at) * real_dy(k) by {
@@ -212,7 +445,8 @@ fn scaled(v: Affine, k: CoreDy) -> (out: Option<Affine>)
                 let s = real_dy(v.scale);
                 let b = real_dy(v.bias);
                 let t = real_dy(k);
-                assert((s * t) * at(c) + b * t == (s * at(c) + b) * t) by (nonlinear_arith);
+                let u = series(c, v.run, v.run.last as nat, at);
+                assert((s * t) * u + b * t == (s * u + b) * t) by (nonlinear_arith);
             }
         }
     }
@@ -229,7 +463,10 @@ pub fn mul(a: Affine, b: Affine) -> (out: Option<Affine>)
 {
     let x = normalized(a);
     let y = normalized(b);
-    if x.variable.is_none() {
+    if !valid(x) || !valid(y) {
+        return None;
+    }
+    let Some(c) = x.variable else {
         proof {
             assert forall|at: spec_fn(Cell) -> real| #[trigger]
                 eval(y, at) * real_dy(x.bias) == real_dy(x.bias) * eval(y, at) by {
@@ -237,12 +474,30 @@ pub fn mul(a: Affine, b: Affine) -> (out: Option<Affine>)
                     by (nonlinear_arith);
             }
         }
-        scaled(y, x.bias)
-    } else if y.variable.is_none() {
-        scaled(x, y.bias)
-    } else {
-        None
+        return scaled(y, x.bias);
+    };
+    let Some(d) = y.variable else {
+        return scaled(x, y.bias);
+    };
+    let zero = core_dy_zero();
+    if !singleton(x) || !singleton(y) || exact::cmp(x.bias, zero) != 0 || exact::cmp(y.bias, zero)
+        != 0 {
+        return None;
     }
+    let scale = exact::mul(x.scale, y.scale)?;
+    let run = Run { last: 0, stride: 1, pair: Some((d, 1)) };
+    let product = Affine { variable: Some(c), run, scale, bias: zero };
+    proof {
+        reveal(series);
+        assert(0real / 1real == 0real) by (nonlinear_arith);
+        assert forall|at: spec_fn(Cell) -> real| #[trigger]
+            eval(product, at) == eval(x, at) * eval(y, at) by {
+            let s = real_dy(x.scale);
+            let t = real_dy(y.scale);
+            assert((s * t) * (at(c) * at(d)) == (s * at(c)) * (t * at(d))) by (nonlinear_arith);
+        }
+    }
+    Some(product)
 }
 
 pub fn equivalent(a: Affine, b: Affine) -> (same: bool)
@@ -251,12 +506,15 @@ pub fn equivalent(a: Affine, b: Affine) -> (same: bool)
 {
     let x = normalized(a);
     let y = normalized(b);
-    if exact::cmp(x.bias, y.bias) != 0 {
+    if !valid(x) || !valid(y) || exact::cmp(x.bias, y.bias) != 0 {
         return false;
     }
     match (x.variable, y.variable) {
         (None, None) => true,
-        (Some(c), Some(d)) => same_cell(c, d) && exact::cmp(x.scale, y.scale) == 0,
+        (Some(c), Some(d)) => same_cell(c, d) && same_run(x.run, y.run) && exact::cmp(
+            x.scale,
+            y.scale,
+        ) == 0,
         _ => false,
     }
 }
@@ -281,9 +539,9 @@ mod tests {
         let product = mul(constant(dy(-7, -3)), x).unwrap();
         let sum = add(product, constant(dy(1, -24))).unwrap();
         let expected = Affine {
-            variable: Some(X),
             scale: dy(-28, -5),
             bias: dy(8, -27),
+            ..x
         };
         assert!(equivalent(sum, expected));
         assert!(!equivalent(sum, product));
@@ -293,9 +551,9 @@ mod tests {
         assert!(equivalent(
             scaled,
             Affine {
-                variable: Some(X),
                 scale: dy(-3, -1),
-                bias: dy(30, 0)
+                bias: dy(30, 0),
+                ..x
             }
         ));
     }
@@ -303,31 +561,165 @@ mod tests {
     #[test]
     fn independent_cells_and_nonlinear_products() {
         let x = variable(X);
-        assert!(mul(x, x).is_none());
+        let square = mul(x, x).unwrap();
+        assert!(!singleton(square));
+        assert!(!equivalent(square, x));
+        assert!(mul(square, x).is_none());
+        assert!(mul(add(x, constant(dy(1, 0))).unwrap(), x).is_none());
         for cell in [Cell { index: 14, ..X }, Cell { buffer: 8, ..X }] {
             let y = variable(cell);
             assert!(!equivalent(x, y));
-            assert!(add(x, y).is_none());
+            assert_eq!(add(x, y).is_some(), X.buffer == cell.buffer);
             assert!(sub(x, y).is_none());
-            assert!(mul(x, y).is_none());
+            let pair = mul(x, y).unwrap();
+            assert!(!equivalent(pair, square));
+            assert!(!equivalent(pair, mul(y, x).unwrap()));
+            assert!(add(pair, x).is_none());
             let canceled = sub(x, x).unwrap();
             assert!(equivalent(add(canceled, y).unwrap(), y));
             assert!(equivalent(mul(canceled, y).unwrap(), constant(dy(0, 0))));
         }
     }
 
+    fn left(i: u32) -> Affine {
+        variable(Cell {
+            index: 13 + 3 * i,
+            ..X
+        })
+    }
+
+    fn right(i: u32) -> Affine {
+        variable(Cell {
+            buffer: 8,
+            index: 2 + 5 * i,
+        })
+    }
+
+    fn tile(start: u32, end: u32, term: impl Fn(u32) -> Affine) -> Affine {
+        (start..end)
+            .map(term)
+            .fold(constant(dy(0, 0)), |sum, x| add(sum, x).unwrap())
+    }
+
+    #[test]
+    fn signed_strided_runs_and_tails() {
+        let all = tile(0, 17, left);
+        assert!(!singleton(all));
+        assert_eq!(all.variable, Some(X));
+        assert_eq!((all.run.stride, all.run.last), (3, 16));
+        let prefix = tile(0, 16, left);
+        assert!(!equivalent(all, prefix));
+        assert!(!equivalent(all, left(0)));
+        assert!(equivalent(add(left(16), prefix).unwrap(), all));
+        assert!(add(all, prefix).is_none());
+        assert!(add(prefix, left(15)).is_none());
+        assert!(add(prefix, left(17)).is_none());
+        let k = constant(dy(-3, -2));
+        let signed = tile(0, 17, |i| mul(left(i), k).unwrap());
+        assert!(equivalent(signed, mul(k, all).unwrap()));
+        assert!(equivalent(sub(signed, signed).unwrap(), constant(dy(0, 0))));
+        assert!(equivalent(
+            add(signed, signed).unwrap(),
+            mul(all, constant(dy(-6, -2))).unwrap()
+        ));
+        let other_stride = tile(0, 17, |i| left(2 * i));
+        assert!(!equivalent(other_stride, all));
+        assert!(add(prefix, add(left(16), left(18)).unwrap()).is_none());
+        assert!(add(left(0), tile(1, 17, left)).is_some());
+    }
+
+    #[test]
+    fn contractions_preserve_each_axis_and_coefficient() {
+        let dot = |i| mul(left(i), right(i)).unwrap();
+        let all = tile(0, 17, dot);
+        let first = tile(0, 8, dot);
+        let rest = tile(8, 17, dot);
+        assert!(equivalent(add(rest, first).unwrap(), all));
+        assert!(!equivalent(first, all));
+        assert!(add(first, tile(9, 17, dot)).is_none());
+        assert!(add(first, mul(left(8), right(9)).unwrap()).is_none());
+        assert!(add(first, mul(left(8), right(7)).unwrap()).is_none());
+        assert!(add(
+            first,
+            tile(0, 9, |i| mul(left(8 + i), right(8 + 2 * i)).unwrap())
+        )
+        .is_none());
+        assert!(!equivalent(
+            all,
+            tile(0, 17, |i| mul(left(i), right(2 * i)).unwrap())
+        ));
+        assert!(!equivalent(
+            all,
+            tile(0, 17, |i| mul(right(i), left(i)).unwrap())
+        ));
+        assert!(mul(tile(0, 17, left), tile(0, 17, right)).is_none());
+        assert!(mul(left(0), tile(0, 17, right)).is_none());
+        let k = constant(dy(-7, -3));
+        let weighted = tile(0, 17, |i| mul(left(i), mul(k, right(i)).unwrap()).unwrap());
+        assert!(equivalent(weighted, mul(all, k).unwrap()));
+        assert!(!equivalent(weighted, all));
+    }
+
+    #[test]
+    fn rejects_invalid_or_wrapping_ordinals() {
+        let low = variable(Cell { index: 0, ..X });
+        let high = variable(Cell {
+            index: u32::MAX,
+            ..X
+        });
+        let edge = add(high, low).unwrap();
+        assert_eq!(edge.run.stride, u32::MAX);
+        assert!(add(
+            edge,
+            variable(Cell {
+                index: u32::MAX - 1,
+                ..X
+            })
+        )
+        .is_none());
+        for run in [
+            Run {
+                last: 2,
+                ..edge.run
+            },
+            Run {
+                stride: 0,
+                ..edge.run
+            },
+            Run {
+                pair: Some((high.variable.unwrap(), 1)),
+                ..edge.run
+            },
+        ] {
+            let malformed = Affine { run, ..low };
+            assert!(!equivalent(malformed, malformed));
+            assert!(add(malformed, low).is_none());
+            assert!(mul(malformed, constant(dy(1, 0))).is_none());
+        }
+        let huge = Affine {
+            run: Run {
+                last: u32::MAX,
+                ..low.run
+            },
+            ..low
+        };
+        assert!(add(huge, high).is_none());
+        assert!(!equivalent(huge, low));
+    }
+
     #[test]
     fn zero_and_unused_slopes_do_not_restrict_the_cell() {
         let y = variable(Cell { index: 0, ..X });
         let one = Affine {
-            variable: Some(X),
             scale: dy(0, -149),
             bias: dy(4, -2),
+            ..variable(X)
         };
         let unused = Affine {
             variable: None,
             scale: dy(i128::MIN, i64::MAX),
             bias: dy(1, 0),
+            ..mul(y, y).unwrap()
         };
         assert!(equivalent(one, unused));
         assert!(equivalent(mul(y, one).unwrap(), y));
