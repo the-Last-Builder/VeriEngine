@@ -46,6 +46,19 @@ CUDA_SYS_CRATES = frozenset(
     }
 )
 
+# These were path dependencies of VeriCache before the crates.io cutover.
+# Their linkage policy follows the resolved package, not its source location.
+VERUS_SUPPORT_CRATES = frozenset(
+    {
+        "vstd",
+        "verus_builtin",
+        "verus_builtin_macros",
+        "verus_prettyplease",
+        "verus_state_machines_macros",
+        "verus_syn",
+    }
+)
+
 VERICACHE_INTERNAL_CRATES = frozenset(
     {
         "vericache-tokens",
@@ -1176,7 +1189,7 @@ def collect_rs_files(
             )
             continue
         for rs_file in sorted(inc_dir.rglob("*.rs")):
-            if any(part in ("target", ".git") for part in rs_file.parts):
+            if any(part in ("target", ".git") for part in rs_file.relative_to(crate_dir).parts):
                 continue
             resolved = rs_file.resolve()
             if resolved in resolved_excludes:
@@ -1312,6 +1325,48 @@ def audit_safety_comments(
             )
 
 
+def audit_cuda_links(
+    metadata: dict,
+    root_id: str,
+    display_base: pathlib.Path,
+    failures: list[str],
+    visited: set[str],
+) -> None:
+    """Scan reachable local and Verus sources once per Cargo resolution."""
+    packages = {p["id"]: p for p in metadata["packages"]}
+    nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+    members = set(metadata["workspace_members"])
+    stack = [root_id]
+    sources: set[tuple[str, pathlib.Path]] = set()
+    while stack:
+        nid = stack.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        stack.extend(edge["pkg"] for edge in nodes[nid]["deps"])
+        pkg = packages[nid]
+        name = pkg["name"]
+        if nid in members or pkg.get("source") is None or name in VERUS_SUPPORT_CRATES:
+            sources.add((name, pathlib.Path(pkg["manifest_path"]).resolve().parent))
+
+    for name, crate_dir in sorted(sources):
+        for rs_file in sorted(crate_dir.rglob("*.rs")):
+            # The entire checkout or registry cache may itself live under target/.
+            if any(part in ("target", ".git") for part in rs_file.relative_to(crate_dir).parts):
+                continue
+            text = rs_file.read_text(encoding="utf-8")
+            if FORBIDDEN_LINK_RE.search(text):
+                failures.append(
+                    f"{format_path(rs_file, display_base)} ({name}): "
+                    "forbidden build-time CUDA `#[link(...)]` attribute (runtime dlopen only)"
+                )
+            if FORBIDDEN_CARGO_LINK_RE.search(text):
+                failures.append(
+                    f"{format_path(rs_file, display_base)} ({name}): "
+                    "forbidden build-time CUDA `cargo:rustc-link-lib/arg` directive (runtime dlopen only)"
+                )
+
+
 def audit_package(
     pkg: dict,
     tier: TierPolicy,
@@ -1322,6 +1377,7 @@ def audit_package(
     failures: list[str],
     *,
     strict_clippy_exact: bool,
+    link_visited: set[str] | None = None,
 ) -> None:
     pkg_name = pkg["name"]
     crate_dir = pathlib.Path(pkg["manifest_path"]).resolve().parent
@@ -1455,49 +1511,13 @@ def audit_package(
                         f"{format_path(src_path, display_base)}: missing `#![cfg_attr(not(test), deny(clippy::print_stdout))]` crate attribute"
                     )
 
-    # 3. Resolved transitive closure: forbidden crates & build-time CUDA linkage scan across local closure.
-    packages_by_id = {p["id"]: p for p in metadata["packages"]}
-    resolve_nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
-    workspace_members = set(metadata["workspace_members"])
-
-    visited: set[str] = set()
-    stack = [pkg["id"]]
-    local_closure_dirs: set[tuple[str, pathlib.Path]] = set()
-    while stack:
-        nid = stack.pop()
-        if nid in visited:
-            continue
-        visited.add(nid)
-        cur_pkg = packages_by_id.get(nid)
-        if cur_pkg is not None:
-            cname = cur_pkg["name"]
-            # Include both workspace members and local path dependencies (source is None) so
-            # external model packages also audit path-linked veriengine-cuda and vericache-drivers.
-            if nid in workspace_members or cur_pkg.get("source") is None:
-                local_closure_dirs.add(
-                    (cname, pathlib.Path(cur_pkg["manifest_path"]).resolve().parent)
-                )
-        node = resolve_nodes.get(nid)
-        if node is not None:
-            for dep_edge in node.get("deps", []):
-                stack.append(dep_edge["pkg"])
-
+    # 3. All reachable local dependencies and Verus support crates, including
+    # registry copies in both the repository and external model package graphs.
     if tier.forbid_build_time_cuda_link:
-        for wname, wdir in sorted(local_closure_dirs):
-            for rs_file in sorted(wdir.rglob("*.rs")):
-                if any(part in ("target", ".git") for part in rs_file.parts):
-                    continue
-                text = rs_file.read_text(encoding="utf-8")
-                if FORBIDDEN_LINK_RE.search(text):
-                    failures.append(
-                        f"{format_path(rs_file, display_base)} ({wname}): "
-                        "forbidden build-time CUDA `#[link(...)]` attribute (runtime dlopen only)"
-                    )
-                if FORBIDDEN_CARGO_LINK_RE.search(text):
-                    failures.append(
-                        f"{format_path(rs_file, display_base)} ({wname}): "
-                        "forbidden build-time CUDA `cargo:rustc-link-lib/arg` directive (runtime dlopen only)"
-                    )
+        audit_cuda_links(
+            metadata, pkg["id"], display_base, failures,
+            link_visited if link_visited is not None else set(),
+        )
 
     # 4. Single-package feature tree check (zero `vericache/cuda` and zero unseeded
     #    `fastrand/{std,js}` on pure-CPU tiers).
@@ -2154,6 +2174,7 @@ def run_workspace_audit(repo_root: pathlib.Path) -> int:
     if not discovered:
         failures.append("fail-closed: zero workspace crates discovered under `veriengine/` or `templates/`")
 
+    link_visited: set[str] = set()
     for pkg, tier in discovered:
         audit_package(
             pkg,
@@ -2164,6 +2185,7 @@ def run_workspace_audit(repo_root: pathlib.Path) -> int:
             root_manifest,
             failures,
             strict_clippy_exact=True,
+            link_visited=link_visited,
         )
 
     metrics = audit_metrics_ratchet(repo_root, veriengine_root, discovered, failures)

@@ -15,4 +15,5 @@ if [[ ! -d /opt/veriengine/verus ]]; then
   exit 1
 fi
 
+python3 -B "$ROOT/scripts/test_audit_core.py"
 exec python3 "$ROOT/scripts/audit_core.py" package "$REPO_ROOT" "$TARGET_DIR"
