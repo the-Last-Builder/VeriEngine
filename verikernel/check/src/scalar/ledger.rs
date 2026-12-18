@@ -11,6 +11,8 @@ use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
+pub mod group;
+
 verus! {
 
 pub struct Ledger {

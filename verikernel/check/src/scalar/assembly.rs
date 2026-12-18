@@ -22,6 +22,7 @@ use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{Access, OpSpec, Storage};
 use vstd::prelude::*;
+pub mod group;
 
 verus! {
 
@@ -146,19 +147,65 @@ proof fn lemma_returns(
 
 // Recover the responsible occurrence for each abstract value. Looking up a
 // writer by address alone would lose the correspondence between w and f.
-proof fn lemma_writers(
+proof fn lemma_origin(
+    s: &OpSpec,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    traces: Seq<Seq<MemoryEvent>>,
+    runs: Seq<Run>,
+    c: Cell,
+    x: Float,
+) -> (at: (int, int, int))
+    requires
+        0 < contexts.len() == traces.len() == runs.len(),
+        supplied(runs, c, x),
+        forall|t: int|
+            0 <= t < contexts.len() ==> (#[trigger] contexts[t]).params_u64
+                == contexts[0].params_u64,
+        forall|t: int|
+            0 <= t < runs.len() ==> tracking(
+                s,
+                inp,
+                contexts[t],
+                #[trigger] traces[t],
+                runs[t].writes@,
+            ),
+    ensures
+        ({
+            let (t, k, j) = at;
+            &&& 0 <= t < runs.len()
+            &&& 0 <= k < runs[t].writes@.len() && k < runs[t].values@.len()
+            &&& runs[t].writes@[k] == c && runs[t].values@[k] == x
+            &&& f32_store_at(traces[t], j, f32_address(contexts[0], c.buffer, seq![c.index as int]))
+        }),
+{
+    hide(written);
+    hide(f32_accesses_allowed);
+    let (t, k) = choose|t: int, k: int|
+        0 <= t < runs.len() && 0 <= k < runs[t].writes@.len() && k < runs[t].values@.len()
+            && #[trigger] runs[t].writes@[k] == c && runs[t].values@[k] == x;
+    let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+    assert(runs[t].writes@.contains(c));
+    assert(written(s, inp, contexts[t], traces[t], c));
+    lemma_written_store(s, inp, contexts[t], traces[t], c);
+    assert(f32_address(contexts[t], c.buffer, seq![c.index as int]) == a);
+    let j = choose|j: int| #[trigger] f32_store_at(traces[t], j, a);
+    (t, k, j)
+}
+
+proof fn lemma_writer(
     s: &OpSpec,
     inp: &InputState,
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     init: ThreadState,
     runs: Seq<Run>,
-    w: Seq<Cell>,
-    f: Seq<Float>,
-)
+    c: Cell,
+    x: Float,
+) -> (at: (int, int))
     requires
         0 < contexts.len() == runs.len(),
-        w.len() == f.len(),
+        supplied(runs, c, x),
         forall|t: int|
             0 <= t < contexts.len() ==> (#[trigger] contexts[t]).params_u64
                 == contexts[0].params_u64,
@@ -180,16 +227,19 @@ proof fn lemma_writers(
                 (#[trigger] runs[t]).writes@,
                 runs[t].values@,
             ),
-        forall|i: int| 0 <= i < w.len() ==> supplied(runs, #[trigger] w[i], f[i]),
     ensures
-        forall|i: int|
-            0 <= i < w.len() ==> {
-                let c = #[trigger] w[i];
-                let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
-                &&& required(s, c)
-                &&& exists|t: int, j: int| #[trigger]
-                    writer_models(inp, lines, contexts, init, lengths(runs), t, j, a, f[i])
-            },
+        required(s, c),
+        writer_models(
+            inp,
+            lines,
+            contexts,
+            init,
+            lengths(runs),
+            at.0,
+            at.1,
+            f32_address(contexts[0], c.buffer, seq![c.index as int]),
+            x,
+        ),
 {
     hide(ideal_after);
     hide(ideal_word);
@@ -199,27 +249,11 @@ proof fn lemma_writers(
     hide(f32_accesses_allowed);
     let ns = lengths(runs);
     let traces = isolated_traces(lines, contexts, init, ns);
-    assert forall|i: int| 0 <= i < w.len() implies {
-        let c = #[trigger] w[i];
-        let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
-        &&& required(s, c)
-        &&& exists|t: int, j: int| #[trigger]
-            writer_models(inp, lines, contexts, init, lengths(runs), t, j, a, f[i])
-    } by {
-        assert(supplied(runs, w[i], f[i]));
-        let (t, k) = choose|t: int, k: int|
-            0 <= t < runs.len() && 0 <= k < runs[t].writes@.len() && k < runs[t].values@.len()
-                && #[trigger] runs[t].writes@[k] == w[i] && runs[t].values@[k] == f[i];
-        let c = w[i];
-        let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
-        assert(required(s, c));
-        assert(runs[t].writes@.contains(c));
-        assert(written(s, inp, contexts[t], traces[t], c));
-        lemma_written_store(s, inp, contexts[t], traces[t], c);
-        assert(f32_address(contexts[t], c.buffer, seq![c.index as int]) == a);
-        let j = choose|j: int| #[trigger] f32_store_at(traces[t], j, a);
-        assert(writer_models(inp, lines, contexts, init, ns, t, j, a, f[i]));
-    }
+    let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+    let (t, k, j) = lemma_origin(s, inp, contexts, traces, runs, c, x);
+    assert(required(s, c));
+    assert(writer_models(inp, lines, contexts, init, ns, t, j, a, x));
+    (t, j)
 }
 
 /// Transfer every pair into the physical completion chosen by the return
@@ -357,7 +391,18 @@ proof fn lemma_execution(
     assert(locally_unique(runs));
     lemma_grid_tracking(s, inp, l.params@, contexts, mem, traces, runs, w);
     lemma_complete(s, inp, contexts[0], grid_events(traces), w);
-    lemma_writers(s, inp, lines, contexts, init, runs, w, f);
+    assert forall|i: int| 0 <= i < w.len() implies {
+        let c = #[trigger] w[i];
+        let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+        &&& required(s, c)
+        &&& exists|t: int, j: int| #[trigger]
+            writer_models(inp, lines, contexts, init, ns, t, j, a, f[i])
+    } by {
+        let c = w[i];
+        let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+        let (t, j) = lemma_writer(s, inp, lines, contexts, init, runs, c, f[i]);
+        assert(writer_models(inp, lines, contexts, init, ns, t, j, a, f[i]));
+    }
     assert forall|t: int| 0 <= t < contexts.len() implies f32_accesses_allowed(
         s,
         inp,
@@ -395,7 +440,13 @@ pub proof fn lemma_satisfied(
         grid_register_budget(p, l),
         forall|b: int|
             0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
-        exists|runs: Seq<Run>| #[trigger] joined(s, p, l, runs, w, f),
+        if has_joint_site(kernel_lines(p)) {
+            &&& l.block[0] % 32 == 0
+            &&& exists|runs: Seq<Run>| #[trigger]
+                super::ledger::group::assembled(s, p, l, runs, w, f)
+        } else {
+            exists|runs: Seq<Run>| #[trigger] joined(s, p, l, runs, w, f)
+        },
         covered(s, w),
         outputs::verified(s, w, f),
     ensures
@@ -407,7 +458,7 @@ pub proof fn lemma_satisfied(
     hide(f32_binding);
     hide(grid_execution);
     hide(joined);
-    let runs = choose|runs: Seq<Run>| #[trigger] joined(s, p, l, runs, w, f);
+    hide(super::ledger::group::assembled);
     assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies exists|
         base: ThreadContext,
         mem: Map<int, int>,
@@ -431,7 +482,14 @@ pub proof fn lemma_satisfied(
         #[trigger] grid_contexts(l, base, choices),
         mem,
     ) by {
-        lemma_execution(s, p, l, &inp, base, mem, choices, runs, w, f);
+        if has_joint_site(kernel_lines(p)) {
+            let runs = choose|runs: Seq<Run>| #[trigger]
+                super::ledger::group::assembled(s, p, l, runs, w, f);
+            group::lemma_execution(s, p, l, &inp, base, mem, choices, runs, w, f);
+        } else {
+            let runs = choose|runs: Seq<Run>| #[trigger] joined(s, p, l, runs, w, f);
+            lemma_execution(s, p, l, &inp, base, mem, choices, runs, w, f);
+        }
     }
 }
 

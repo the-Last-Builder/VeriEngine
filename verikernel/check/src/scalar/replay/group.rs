@@ -816,4 +816,375 @@ pub(in crate::scalar) fn replay(guide: &mut Guide, k: &Prepared, g: u64, limit: 
 
 } // verus!
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::scalar::{
+        float,
+        tests::{inputs, program},
+    };
+    use verikernel_format::emit::lower_and_encode_ptx;
+    use verikernel_model::ir::KernelInst::*;
+    use verikernel_model::launch::{CmpOp, TargetArch};
+    use verimath_check::numerics::affine;
+    use verimath_model::opspec::Extent;
+
+    const R: Reg32 = Reg32 { id: 0 };
+    const LIMIT: Reg32 = Reg32 { id: 1 };
+    const P: Pred = Pred { id: 0 };
+    const PTR: Reg64 = Reg64 { id: 0 };
+    const OFFSET: Reg64 = Reg64 { id: 1 };
+    const F: RegF32 = RegF32 { id: 0 };
+
+    // Exercise replay independently of admission, using the emitter's physical
+    // program and the jump table built from exactly those lines.
+    fn lowered(program: KernelProgram) -> Prepared {
+        let (mut contract, mut launch) = inputs(TargetArch::Sm90a);
+        launch.block[0] = 64;
+        for b in &mut contract.domain.buffers {
+            b.shape[0] = Extent::Const { val: 64 };
+        }
+        let (module, ptx) = lower_and_encode_ptx(&launch, &program).unwrap();
+        let jumps = control::build(&module.lines).unwrap();
+        Prepared {
+            threads: 64,
+            fetch_limit: 64 * 64,
+            max_cells: 64,
+            jumps,
+            shifts: Vec::new(),
+            contract,
+            program,
+            launch,
+            outputs: vec![None, Some(0)],
+            module,
+            ptx,
+        }
+    }
+
+    fn butterfly(offset: u32, trips: u32) -> KernelProgram {
+        let mut p = program(vec![
+            ReadSpecial {
+                dst_r: R,
+                reg: SpecialReg::TidX,
+            },
+            MulWideU32 {
+                dst_rd: OFFSET,
+                lhs_r: R,
+                rhs_u32: U32Operand::Imm { val: 4 },
+            },
+            LoadParamU64 {
+                dst_rd: PTR,
+                param_id: 0,
+            },
+            AddU64 {
+                dst_rd: PTR,
+                lhs_rd: PTR,
+                rhs_rd: OFFSET,
+            },
+            LdGlobalF32 {
+                dst_f: F,
+                addr_rd: PTR,
+            },
+            MovU32 {
+                dst_r: R,
+                src_u32: U32Operand::Imm { val: 0 },
+            },
+            MovU32 {
+                dst_r: LIMIT,
+                src_u32: U32Operand::Imm { val: trips },
+            },
+            ReadSpecial {
+                dst_r: R,
+                reg: SpecialReg::LaneId,
+            },
+            MulWideU32 {
+                dst_rd: OFFSET,
+                lhs_r: R,
+                rhs_u32: U32Operand::Imm { val: 4 },
+            },
+            LoadParamU64 {
+                dst_rd: PTR,
+                param_id: 1,
+            },
+            AddU64 {
+                dst_rd: PTR,
+                lhs_rd: PTR,
+                rhs_rd: OFFSET,
+            },
+            StGlobalF32 {
+                addr_rd: PTR,
+                val_f: F,
+            },
+        ]);
+        p.reg_r_count = 2;
+        p.reg_p_count = 1;
+        p.body.insert(
+            7,
+            KernelStmt::WhileLtU32 {
+                site_id: 80,
+                iv: R,
+                limit: LIMIT,
+                step: 1,
+                cond_pred: P,
+                loop_state_u32: vec![],
+                loop_state_f32: vec![],
+                body: vec![KernelStmt::Inst {
+                    site_id: 81,
+                    inst: ShflSyncBflyF32 {
+                        dst_f: F,
+                        src_f: F,
+                        offset,
+                        clamp: 31,
+                        membermask: u32::MAX,
+                    },
+                }],
+            },
+        );
+        p
+    }
+
+    #[test]
+    fn in_place_exchanges_use_current_peers_and_global_warp_coordinates() {
+        for (offset, trips) in [(0, 1), (1, 1), (31, 2), (31, 3)] {
+            let k = lowered(butterfly(offset, trips));
+            let steps = 16 + 6 * trips as usize;
+            for g in [0, 1] {
+                let rows = replay(&mut Guide::empty(), &k, g, steps + 1).unwrap();
+                assert_eq!(rows.len(), 32);
+                for (i, r) in rows.iter().enumerate() {
+                    let lane = i as u32;
+                    let peer = if trips % 2 == 0 { lane } else { lane ^ offset };
+                    let source = Cell {
+                        buffer: 0,
+                        index: g as u32 * 32 + peer,
+                    };
+                    assert_eq!(r.steps, steps);
+                    assert_eq!(
+                        r.writes,
+                        [Cell {
+                            buffer: 1,
+                            index: lane
+                        }]
+                    );
+                    assert_eq!(r.values.len(), 1);
+                    assert!(affine::equivalent(
+                        r.values[0].ideal,
+                        float::input(source).ideal
+                    ));
+                }
+            }
+            assert_eq!(
+                replay(&mut Guide::empty(), &k, 1, steps).err(),
+                Some(Stop::Budget {
+                    pc: k.module.lines.len() - 1,
+                    steps
+                })
+            );
+            assert_eq!(
+                super::super::replay(
+                    &mut Guide::empty(),
+                    &k,
+                    coordinates(&k.launch, 32).unwrap(),
+                    steps + 1
+                )
+                .err(),
+                Some(Stop::Unsupported { pc: 10 })
+            );
+        }
+    }
+
+    #[test]
+    fn last_lane_taking_another_edge_stops_the_entire_warp() {
+        let mut p = program(vec![
+            ReadSpecial {
+                dst_r: R,
+                reg: SpecialReg::LaneId,
+            },
+            SetpU32 {
+                dst_p: P,
+                op: CmpOp::Lt,
+                lhs_r: R,
+                rhs_u32: U32Operand::Imm { val: 31 },
+            },
+        ]);
+        p.reg_p_count = 1;
+        p.body.push(KernelStmt::If {
+            site_id: 70,
+            cond: P,
+            then_body: vec![KernelStmt::Inst {
+                site_id: 71,
+                inst: MovU32 {
+                    dst_r: R,
+                    src_u32: U32Operand::Imm { val: 0 },
+                },
+            }],
+            else_body: vec![],
+        });
+        let k = lowered(p);
+        assert_eq!(
+            replay(&mut Guide::empty(), &k, 1, 32).err(),
+            Some(Stop::Control { pc: 2 })
+        );
+    }
+
+    #[test]
+    fn grouped_dispatch_preserves_ownership_and_charges_both_returns() {
+        use crate::scalar::{
+            compare::Mismatch, ledger, outputs::Issue, prepare, LowerError, PrepareError,
+        };
+        use crate::{verify, Pending, Verdict};
+        use verikernel_format::{
+            launch::freeze_launch, operator::freeze_spec, program::freeze_program,
+        };
+        use verimath_model::{
+            opspec::{Mode, TolerancePolicy, ToleranceScale},
+            CoreDy,
+        };
+        let (mut s, mut l) = inputs(TargetArch::Sm90a);
+        for b in &mut s.domain.buffers {
+            b.shape[0] = Extent::Const { val: 64 };
+        }
+        let sb = freeze_spec(&s).unwrap();
+        l.block[0] = 64;
+        let lb = freeze_launch(&l).unwrap();
+        let mut p = butterfly(31, 2);
+        let collides = freeze_program(&p).unwrap();
+        assert!(matches!(
+            verify(&sb, &collides, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Collision {
+                thread: 32,
+                cell: Cell {
+                    buffer: 1,
+                    index: 0
+                }
+            })
+        ));
+        let KernelStmt::Inst {
+            inst: ReadSpecial { reg, .. },
+            ..
+        } = &mut p.body[8]
+        else {
+            panic!("expected the output index")
+        };
+        *reg = SpecialReg::TidX;
+        let pb = freeze_program(&p).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Output(Issue::Mismatch {
+                mismatch: Mismatch::ExactBitsUnsupported,
+                ..
+            }))
+        ));
+        s.numerics.mode = Mode::ExactAlgebraic;
+        s.numerics.default_tolerance = Some(TolerancePolicy::Bounded {
+            abs_tol: CoreDy { m: 0, e: 0 },
+            rel_tol: CoreDy { m: 0, e: 0 },
+            scale: ToleranceScale::Exact,
+        });
+        let sb = freeze_spec(&s).unwrap();
+        let Verdict::Pass(good) = verify(&sb, &pb, &lb, None).verdict else {
+            panic!("two swaps must restore each warp")
+        };
+        let mut k = prepare(&sb, &pb, &lb).unwrap();
+        assert_eq!(good.emit(), k.ptx);
+        k.fetch_limit = 64 * (16 + 2 * 6 + 1);
+        assert_eq!(
+            ledger::group::collect(&mut Guide::empty(), &k)
+                .unwrap()
+                .writes
+                .len(),
+            64
+        );
+        k.fetch_limit -= 1;
+        assert_eq!(
+            ledger::group::collect(&mut Guide::empty(), &k).err(),
+            Some(ledger::Error::Replay {
+                thread: 32,
+                stop: Stop::Budget {
+                    pc: k.module.lines.len() - 1,
+                    steps: 28
+                }
+            })
+        );
+        for width in [1, 16, 33] {
+            l.block[0] = width;
+            let partial = freeze_launch(&l).unwrap();
+            assert!(
+                matches!(verify(&sb,&pb,&partial,None).verdict,Verdict::Inconclusive(Pending::PartialWarp{width:n}) if n==width)
+            );
+        }
+        for (offset, clamp, membermask) in [
+            (32, 31, u32::MAX),
+            (31, 15, u32::MAX),
+            (31, 31, 0x7fff_ffff),
+        ] {
+            let KernelStmt::WhileLtU32 { body, .. } = &mut p.body[7] else {
+                panic!("expected the exchange loop")
+            };
+            body[0] = KernelStmt::Inst {
+                site_id: 81,
+                inst: ShflSyncBflyF32 {
+                    dst_f: F,
+                    src_f: F,
+                    offset,
+                    clamp,
+                    membermask,
+                },
+            };
+            let bad = freeze_program(&p).unwrap();
+            assert!(matches!(
+                verify(&sb, &bad, &lb, None).verdict,
+                Verdict::Inconclusive(Pending::Preparation(PrepareError::Lower(
+                    LowerError::UnsupportedOpcode { site_id: 81 }
+                )))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_divergent_branch_cannot_issue_a_subset_as_a_warp() {
+        use crate::{verify, Pending, Verdict};
+        use verikernel_format::{
+            launch::freeze_launch, operator::freeze_spec, program::freeze_program,
+        };
+        let (s, mut l) = inputs(TargetArch::Sm120);
+        l.block[0] = 32;
+        let mut p = program(vec![
+            ReadSpecial {
+                dst_r: R,
+                reg: SpecialReg::LaneId,
+            },
+            SetpU32 {
+                dst_p: P,
+                op: CmpOp::Lt,
+                lhs_r: R,
+                rhs_u32: U32Operand::Imm { val: 31 },
+            },
+        ]);
+        p.reg_p_count = 1;
+        p.body.push(KernelStmt::If {
+            site_id: 70,
+            cond: P,
+            then_body: vec![KernelStmt::Inst {
+                site_id: 71,
+                inst: ShflSyncBflyF32 {
+                    dst_f: F,
+                    src_f: F,
+                    offset: 1,
+                    clamp: 31,
+                    membermask: u32::MAX,
+                },
+            }],
+            else_body: vec![],
+        });
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&p).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Warp {
+                first_thread: 0,
+                stop: Stop::Control { pc: 2 }
+            })
+        ));
+    }
+}

@@ -95,6 +95,8 @@ impl<'a> CheckedKernel<'a> {
 pub enum Pending {
     Preparation(PrepareError),
     Execution(replay::Stop),
+    PartialWarp { width: u32 },
+    Warp { first_thread: u64, stop: replay::Stop },
     Thread { thread: u64, stop: replay::Stop },
     ThreadLedger { thread: u64 },
     GridInOut { buffer: usize },
@@ -328,16 +330,29 @@ fn decide_grid<'a>(
     ensures
         result.justified(s@, p@, l@),
 {
-    let data = match ledger::collect(guide, &k, k.threads) {
+    let joint = k.jumps.joint();
+    let result = if joint {
+        if k.launch.block[0] % 32 != 0 {
+            return Verdict::Inconclusive(Pending::PartialWarp { width: k.launch.block[0] });
+        }
+        ledger::group::collect(guide, &k)
+    } else {
+        ledger::collect(guide, &k, k.threads)
+    };
+    let data = match result {
         Ok(data) => data,
         Err(ledger::Error::Replay { thread, stop }) => return Verdict::Inconclusive(
-            Pending::Thread { thread, stop },
+            if joint {
+                Pending::Warp { first_thread: thread, stop }
+            } else {
+                Pending::Thread { thread, stop }
+            },
         ),
         Err(ledger::Error::Inconsistent { thread }) => return Verdict::Inconclusive(
             Pending::ThreadLedger { thread },
         ),
         Err(ledger::Error::Collision { thread, cell }) => {
-            if k.jumps.joint() || !outputs::valid(guide, &k.contract, &k.outputs, k.max_cells) {
+            if joint || !outputs::valid(guide, &k.contract, &k.outputs, k.max_cells) {
                 return Verdict::Inconclusive(Pending::Collision { thread, cell });
             }
             let w = Violation::DuplicateStore { cell, thread };
@@ -350,7 +365,7 @@ fn decide_grid<'a>(
     };
     if let Err(gap) = coverage::complete(&k.contract, &data.writes) {
         if let coverage::Gap::Missing(cell) = gap {
-            if !k.jumps.joint() && outputs::valid(guide, &k.contract, &k.outputs, k.max_cells) {
+            if !joint && outputs::valid(guide, &k.contract, &k.outputs, k.max_cells) {
                 let w = Violation::MissingGridStore { cell };
                 proof {
                     lemma_missing(&k, &data, cell);
@@ -381,7 +396,7 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
     ensures
         result.justified(s@, p@, l@),
 {
-    if k.threads != 1 {
+    if k.threads != 1 || k.jumps.joint() {
         return decide_grid(s, p, l, k, guide);
     }
     proof {

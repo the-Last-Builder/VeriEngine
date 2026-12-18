@@ -13,9 +13,12 @@ verus! {
 
 fn supported(inst: &KernelInst) -> (ok: bool)
     ensures
-        ok == spec_supported_inst(*inst),
+        ok == spec_grid_inst(*inst),
 {
-    matches!(inst, KernelInst::LoadParamU32 { .. }
+    match inst {
+        KernelInst::ShflSyncBflyF32 { offset, clamp, membermask, .. } => *offset < 32 && *clamp
+            == 31 && *membermask == u32::MAX,
+        KernelInst::LoadParamU32 { .. }
         | KernelInst::LoadParamU64 { .. }
         | KernelInst::ReadSpecial { .. }
         | KernelInst::MovU32 { .. }
@@ -42,11 +45,13 @@ fn supported(inst: &KernelInst) -> (ok: bool)
         | KernelInst::SubRnF32 { .. }
         | KernelInst::MulRnF32 { .. }
         | KernelInst::FmaRnF32 { .. }
-        | KernelInst::MaxF32 { .. })
+        | KernelInst::MaxF32 { .. } => true,
+        _ => false,
+    }
 }
 
 pub(super) open spec fn allowed(inst: KernelInst, l: &CoreLaunch) -> bool {
-    spec_supported_inst(inst) && match inst {
+    spec_grid_inst(inst) && match inst {
         KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
         KernelInst::LoadParamU32 { .. } => false,
         _ => true,
