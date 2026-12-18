@@ -11,6 +11,7 @@ use vstd::prelude::*;
 pub mod contraction;
 pub mod rows;
 pub mod exchange;
+pub mod transfer;
 pub mod values;
 
 verus! {
