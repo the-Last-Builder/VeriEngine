@@ -1,4 +1,6 @@
-use super::{CmpOp, Error, Pred, Reg32, Reg64, RegF32, Represents, Result, SpecialReg, Storage};
+use super::{
+    CmpOp, Error, Pred, Reg32, Reg64, RegF32, Represents, Result, SpecialReg, Storage, TargetArch,
+};
 use std::marker::PhantomData;
 use std::mem;
 use verikernel_format::emit::MAX_STMT_DEPTH;
@@ -52,6 +54,16 @@ impl<'k, T> Def<'k, T> {
 pub type LoopState<'k, const U: usize, const F: usize> =
     ([Def<'k, Reg32>; U], [Def<'k, RegF32>; F]);
 
+/// Ordered F32 destinations for `m64nNk16`, with `D = N / 2` slots per lane.
+/// `D` must be a multiple of four in `4..=128`. Each register occurs once.
+#[derive(Clone, Copy, Debug)]
+pub enum WgmmaAcc<'k, const D: usize> {
+    /// `scale-d = 0`: write the product without reading D.
+    New([Reg<'k, RegF32>; D]),
+    /// `scale-d = 1`: add the product to these current definitions in place.
+    InPlace([Def<'k, RegF32>; D]),
+}
+
 /// A register value or an immediate word in the instruction's actual bank.
 #[derive(Clone, Copy)]
 pub enum Source<'k, T> {
@@ -101,6 +113,8 @@ enum Exit {
     Rollback,
 }
 
+const BANK_CAPACITY: usize = 4096;
+
 struct Bank<T> {
     slots: Vec<Option<Slot>>,
     changes: Vec<(u32, Slot)>,
@@ -146,10 +160,10 @@ impl<T: Copy> Bank<T> {
     }
 
     fn allocate<'k>(&mut self, body: &Body) -> Result<Reg<'k, T>> {
-        let id = self.slots.len() as u32;
-        if id >= 4096 {
+        if self.slots.len() >= BANK_CAPACITY {
             return Err(Error::Capacity);
         }
+        let id = self.slots.len() as u32;
         self.slots.push(Some(Slot {
             scope: body.scope,
             writable_in: body.loop_scope,
@@ -254,23 +268,30 @@ impl<T: Copy> Bank<T> {
         Ok(self.result(body, site, reg, slot))
     }
 
-    fn define4<'k>(
+    fn define_many<'k, const N: usize>(
         &mut self,
         body: &mut Body,
-        dst: [Reg<'k, T>; 4],
-        inst: KernelInst,
-    ) -> Result<[Def<'k, T>; 4]> {
-        // No append, journal entry or binding until every destination passes.
-        let [a, b, c, d] = dst.map(|reg| self.writable(reg, body));
-        let slots = [a?, b?, c?, d?];
-        for (i, reg) in dst.iter().enumerate() {
-            if dst[..i].iter().any(|other| other.id == reg.id) {
+        dst: [Reg<'k, T>; N],
+        instruction: impl FnOnce(&[Reg<'k, T>; N]) -> KernelInst,
+    ) -> Result<[Def<'k, T>; N]> {
+        // No instruction allocation, append, journal entry or binding until
+        // every destination passes. Register ids can be sparse and unordered.
+        for &reg in &dst {
+            self.writable(reg, body)?;
+        }
+        let mut seen = [0_u64; BANK_CAPACITY / 64];
+        for reg in &dst {
+            let word = &mut seen[reg.id as usize / 64];
+            let bit = 1 << (reg.id % 64);
+            if *word & bit != 0 {
                 return Err(Error::DuplicateDestination);
             }
+            *word |= bit;
         }
-        let site = append(body, inst)?;
-        Ok(std::array::from_fn(|i| {
-            self.result(body, site, dst[i], slots[i])
+        let site = append(body, instruction(&dst))?;
+        Ok(dst.map(|reg| {
+            let slot = self.slots[reg.id as usize].expect("validated distinct destination");
+            self.result(body, site, reg, slot)
         }))
     }
 
@@ -852,6 +873,42 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Zero-extend a 32-bit word to a 64-bit register.
+    pub fn cvt_u64_u32(
+        &mut self,
+        dst: Reg<'k, Reg64>,
+        src: Def<'k, Reg32>,
+    ) -> Result<Def<'k, Reg64>> {
+        let src_r = self.word_reg(src)?;
+        self.rd.define(
+            &mut self.body,
+            dst,
+            KernelInst::CvtU64U32 {
+                dst_rd: Reg64 { id: dst.id },
+                src_r,
+            },
+        )
+    }
+    /// Bitwise OR with a 64-bit immediate.
+    pub fn or_b64_imm(
+        &mut self,
+        dst: Reg<'k, Reg64>,
+        src: Def<'k, Reg64>,
+        imm64: u64,
+    ) -> Result<Def<'k, Reg64>> {
+        let src_rd = Reg64 {
+            id: self.rd.current(src)?,
+        };
+        self.rd.define(
+            &mut self.body,
+            dst,
+            KernelInst::OrB64Imm {
+                dst_rd: Reg64 { id: dst.id },
+                src_rd,
+                imm64,
+            },
+        )
+    }
     pub fn mul_wide_u32(
         &mut self,
         dst: Reg<'k, Reg64>,
@@ -1082,16 +1139,12 @@ impl<'k> Kernel<'k> {
         trans: bool,
     ) -> Result<[Def<'k, Reg32>; 4]> {
         let addr_r = self.word_reg(addr)?;
-        let dst_r4 = dst.map(|reg| Reg32 { id: reg.id });
-        self.r.define4(
-            &mut self.body,
-            dst,
-            KernelInst::LdMatrixX4B16 {
-                dst_r4,
+        self.r
+            .define_many(&mut self.body, dst, |dst| KernelInst::LdMatrixX4B16 {
+                dst_r4: dst.map(|reg| Reg32 { id: reg.id }),
                 addr_r,
                 trans,
-            },
-        )
+            })
     }
 
     /// Append `bar.sync 0` without checking CTA participation.
@@ -1114,17 +1167,131 @@ impl<'k> Kernel<'k> {
         let b_r2 = [self.word_reg(b[0])?, self.word_reg(b[1])?];
         let [p, q, r, s] = c.map(|v| self.float_reg(v));
         let c_f4 = [p?, q?, r?, s?];
-        let d_f4 = dst.map(|reg| RegF32 { id: reg.id });
-        self.f.define4(
-            &mut self.body,
-            dst,
-            KernelInst::MmaSyncBf16M16N8K16 {
-                d_f4,
+        self.f
+            .define_many(&mut self.body, dst, |dst| KernelInst::MmaSyncBf16M16N8K16 {
+                d_f4: dst.map(|reg| RegF32 { id: reg.id }),
                 a_r4,
                 b_r2,
                 c_f4,
-            },
-        )
+            })
+    }
+
+    /// Order shared CTA accesses across the generic and asynchronous proxies.
+    pub fn fence_proxy_async_shared_cta(&mut self) -> Result<()> {
+        append(&mut self.body, KernelInst::FenceProxyAsyncSharedCta)?;
+        Ok(())
+    }
+
+    fn require_wgmma(&self) -> Result<()> {
+        match self.launch.target_arch {
+            TargetArch::Sm90a => Ok(()),
+            target => Err(Error::UnsupportedWgmmaTarget(target)),
+        }
+    }
+
+    /// Order prior register accesses before subsequent WGMMA accesses.
+    pub fn wgmma_fence(&mut self) -> Result<()> {
+        self.require_wgmma()?;
+        append(&mut self.body, KernelInst::WgmmaFence)?;
+        Ok(())
+    }
+
+    /// Commit prior uncommitted WGMMA operations, without waiting for completion.
+    pub fn wgmma_commit_group(&mut self) -> Result<()> {
+        self.require_wgmma()?;
+        append(&mut self.body, KernelInst::WgmmaCommitGroup)?;
+        Ok(())
+    }
+
+    /// Wait until at most `max_pending` (0 through 7) committed groups remain.
+    /// Construction does not track outstanding operations or prove readiness.
+    pub fn wgmma_wait_group(&mut self, max_pending: u32) -> Result<()> {
+        self.require_wgmma()?;
+        if max_pending > 7 {
+            return Err(Error::InvalidWgmmaPending(max_pending));
+        }
+        append(&mut self.body, KernelInst::WgmmaWaitGroup { max_pending })?;
+        Ok(())
+    }
+
+    fn wgmma<const D: usize>(
+        &mut self,
+        acc: WgmmaAcc<'k, D>,
+        issue: impl FnOnce(Vec<RegF32>, u32, bool) -> KernelInst,
+    ) -> Result<[Def<'k, RegF32>; D]> {
+        self.require_wgmma()?;
+        if !(4..=128).contains(&D) || !D.is_multiple_of(4) {
+            return Err(Error::InvalidWgmmaSlots(D));
+        }
+        let (dst, scale_d) = match acc {
+            WgmmaAcc::New(regs) => (regs, false),
+            WgmmaAcc::InPlace(values) => {
+                for &value in &values {
+                    self.f.current(value)?;
+                }
+                (values.map(Def::reg), true)
+            }
+        };
+        self.f.define_many(&mut self.body, dst, |dst| {
+            let d_regs = dst.iter().map(|reg| RegF32 { id: reg.id }).collect();
+            issue(d_regs, (D * 2) as u32, scale_d)
+        })
+    }
+
+    /// Issue BF16 `m64nNk16` with shared descriptors for A and B.
+    /// Returned definitions name issued results in D order, not completion.
+    /// Construction does not check descriptor contents or warpgroup participation.
+    pub fn wgmma_mma_async_ss_bf16<const D: usize>(
+        &mut self,
+        acc: WgmmaAcc<'k, D>,
+        desc_a: Def<'k, Reg64>,
+        desc_b: Def<'k, Reg64>,
+        trans_a: bool,
+        trans_b: bool,
+    ) -> Result<[Def<'k, RegF32>; D]> {
+        let desc_a = Reg64 {
+            id: self.rd.current(desc_a)?,
+        };
+        let desc_b = Reg64 {
+            id: self.rd.current(desc_b)?,
+        };
+        self.wgmma(acc, |d_regs, n_dim, scale_d| {
+            KernelInst::WgmmaMmaAsyncSsBf16 {
+                d_regs,
+                desc_a,
+                desc_b,
+                n_dim,
+                scale_d,
+                trans_a,
+                trans_b,
+            }
+        })
+    }
+
+    /// Issue BF16 `m64nNk16` with four packed A words and a shared B descriptor.
+    /// Only B can be transposed. Returned definitions name issued results in D
+    /// order; they do not establish that A or D is ready for other accesses.
+    pub fn wgmma_mma_async_rs_bf16<const D: usize>(
+        &mut self,
+        acc: WgmmaAcc<'k, D>,
+        a: [Def<'k, Reg32>; 4],
+        desc_b: Def<'k, Reg64>,
+        trans_b: bool,
+    ) -> Result<[Def<'k, RegF32>; D]> {
+        let a_r4 = self.words4(a)?;
+        let desc_b = Reg64 {
+            id: self.rd.current(desc_b)?,
+        };
+        self.wgmma(acc, |d_regs, n_dim, scale_d| {
+            KernelInst::WgmmaMmaAsyncRsBf16 {
+                d_regs,
+                a_r4,
+                desc_b,
+                n_dim,
+                scale_d,
+                trans_b,
+            }
+        })
     }
 
     /// Shuffle F32 bits from lane `lane_id ^ offset` with all 32 lanes named.
