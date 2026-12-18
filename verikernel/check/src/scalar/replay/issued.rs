@@ -367,7 +367,7 @@ mod tests {
         assert_eq!((a.pc, a.steps), (6, 5));
         for (lane, row) in a.lanes.iter().zip(&a.pairs) {
             assert!(row[0].is_none());
-            assert_eq!(relative(&k.launch, &lane.addr, R), Some((7, 0)));
+            assert_eq!(relative(&k.launch, &lane.addr, R, 16), Some((7, 0)));
         }
     }
 

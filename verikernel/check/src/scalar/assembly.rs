@@ -436,14 +436,17 @@ pub proof fn lemma_satisfied(
     requires
         spec_valid(s),
         static_f32(s),
-        f32_abi_valid(s, l),
+        kernel_abi_valid(s, p, l),
         grid_geometry(l),
         kernel_program_valid(p, l),
-        !needs_cta(kernel_lines(p)),
         grid_register_budget(p, l),
         forall|b: int|
             0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
-        if has_joint_site(kernel_lines(p)) {
+        if needs_cta(kernel_lines(p)) {
+            &&& l.block[0] % 32 == 0
+            &&& exists|runs: Seq<Run>| #[trigger]
+                super::ledger::block::assembled(s, p, l, runs, w, f)
+        } else if has_joint_site(kernel_lines(p)) {
             &&& l.block[0] % 32 == 0
             &&& exists|runs: Seq<Run>| #[trigger]
                 super::ledger::group::assembled(s, p, l, runs, w, f)
@@ -457,7 +460,9 @@ pub proof fn lemma_satisfied(
 {
     hide(spec_valid);
     hide(kernel_program_valid);
-    hide(f32_abi_valid);
+    hide(f32_parameters);
+    hide(cta::execution);
+    hide(cta::configured);
     hide(f32_binding);
     hide(grid_execution);
     hide(joined);
@@ -471,6 +476,32 @@ pub proof fn lemma_satisfied(
         let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
             kernel_binding(s, l, &inp, base, mem);
         assert(f32_binding(s, &inp, l.params@, base, mem));
+    }
+    if needs_cta(kernel_lines(p)) {
+        let runs = choose|runs: Seq<Run>| #[trigger]
+            super::ledger::block::assembled(s, p, l, runs, w, f);
+        assert forall|
+            inp: InputState,
+            base: ThreadContext,
+            mem: Map<int, int>,
+            choices: spec_fn(nat, nat) -> int,
+            e: cta::Environment,
+        | #[trigger]
+            f32_binding(s, &inp, l.params@, base, mem) && #[trigger] cta::configured(
+                l,
+                e,
+            ) implies cta::execution(
+            s,
+            p,
+            l,
+            &inp,
+            #[trigger] grid_contexts(l, base, choices),
+            mem,
+            e,
+        ) by {
+            block::lemma_execution(s, p, l, &inp, base, mem, choices, e, runs, w, f);
+        }
+        return;
     }
     assert forall|
         inp: InputState,

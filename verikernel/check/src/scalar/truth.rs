@@ -23,7 +23,7 @@ verus! {
 pub(super) proof fn lemma_realization(s: &OpSpec, l: &CoreLaunch, inp: &InputState)
     requires
         static_f32(s),
-        f32_abi_valid(s, l),
+        f32_parameters(s, l),
         input_valid(s, inp),
     ensures
         exists|ctx: ThreadContext, mem: Map<int, int>| kernel_binding(s, l, inp, ctx, mem),
