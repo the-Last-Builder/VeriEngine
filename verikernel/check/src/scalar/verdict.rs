@@ -10,7 +10,7 @@ use crate::advice;
 use crate::operands::{OperandError, OperandIssue};
 use verikernel_format::hint::Hints;
 use verikernel_format::{emit::EmitError, launch::*, operator::*, program::*, WireError};
-use verikernel_model::effects::*;
+use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::geometry::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::CoreLaunch;
@@ -123,10 +123,8 @@ fn unsupported(e: PrepareError) -> bool {
         PrepareError::Lower(
             issue,
         ) => matches!(issue,
-            LowerError::UnsupportedDimensions | LowerError::UnsupportedScalars
-            | LowerError::UnsupportedBlock { .. } | LowerError::UnsupportedGrid { .. }
+            LowerError::UnsupportedBlock { .. } | LowerError::UnsupportedGrid { .. }
             | LowerError::UnsupportedSharedMemory | LowerError::UnsupportedTensorMaps
-            | LowerError::UnsupportedStorage { .. } | LowerError::UnsupportedRank { .. }
             | LowerError::BodyCapacity | LowerError::UnsupportedOpcode { .. }
             | LowerError::Emit(EmitError::NestingLimit | EmitError::LabelSpaceExhausted)
             | LowerError::Operand(OperandError { code: OperandIssue::UnsupportedArchFeature | OperandIssue::UnsupportedInstructionPattern, .. })),
@@ -143,7 +141,7 @@ fn counterexample(k: &Prepared, r: &replay::Run, miss: outputs::Miss) -> (w: Opt
         indexed(&k.contract, k.outputs@),
         static_f32(&k.contract),
         numerics_well_formed(&k.contract),
-        f32_launch_valid(&k.contract, &k.launch),
+        unit_launch_valid(&k.contract, &k.launch),
         kernel_program_valid(&k.program, &k.launch),
         r.returned(&k.contract, &k.program, &k.launch, single_thread_coords()),
         coverage::covered(&k.contract, r.writes@),
@@ -213,26 +211,26 @@ fn inout_buffer(s: &OpSpec) -> (found: Option<usize>)
 proof fn lemma_zero_binding(s: &OpSpec, l: &CoreLaunch)
     requires
         spec_valid(s),
-        static_f32(s),
-        f32_abi_valid(s, l),
+        static_vectors(s),
+        unshared_abi_valid(s, l),
     ensures
         exists|base: ThreadContext, mem: Map<int, int>|
-            f32_binding(s, &vector_zero_input(s), l.params@, base, mem),
+            cells::binding(s, &vector_zero_input(s), l.params@, base, mem),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     lemma_vector_nonempty(s);
     let inp = vector_zero_input(s);
     lemma_realization(s, l, &inp);
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
         kernel_binding(s, l, &inp, base, mem);
-    assert(f32_binding(s, &inp, l.params@, base, mem));
+    assert(cells::binding(s, &inp, l.params@, base, mem));
 }
 
 proof fn lemma_collision(k: &Prepared, cell: Cell, thread: nat)
     requires
         spec_valid(&k.contract),
-        static_f32(&k.contract),
-        f32_abi_valid(&k.contract, &k.launch),
+        static_vectors(&k.contract),
+        unshared_abi_valid(&k.contract, &k.launch),
         grid_geometry(&k.launch),
         kernel_program_valid(&k.program, &k.launch),
         !has_joint_site(kernel_lines(&k.program)),
@@ -259,8 +257,8 @@ proof fn lemma_collision(k: &Prepared, cell: Cell, thread: nat)
 proof fn lemma_missing(k: &Prepared, data: &ledger::Ledger, cell: Cell)
     requires
         spec_valid(&k.contract),
-        static_f32(&k.contract),
-        f32_abi_valid(&k.contract, &k.launch),
+        static_vectors(&k.contract),
+        unshared_abi_valid(&k.contract, &k.launch),
         grid_geometry(&k.launch),
         kernel_program_valid(&k.program, &k.launch),
         !has_joint_site(kernel_lines(&k.program)),

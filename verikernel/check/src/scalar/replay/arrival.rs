@@ -33,7 +33,7 @@ pub(super) proof fn lemma_barrier(
     contexts: Seq<ThreadContext>,
 ) -> (t: Live)
     requires
-        static_f32(&k.contract),
+        static_vectors(&k.contract),
         b.lines == k.module.lines@,
         placement::admissible(&k.launch, p),
         execute(&k.launch, p, b, q, s) == Some(z),
@@ -47,7 +47,7 @@ pub(super) proof fn lemma_barrier(
             0 <= i < 32 ==> {
                 let c = #[trigger] contexts[i];
                 &&& c.coords == thread_coords(&k.launch, (u * 32 + i) as nat)
-                &&& f32_binding(&k.contract, inp, k.launch.params@, c, mem)
+                &&& cells::binding(&k.contract, inp, k.launch.params@, c, mem)
             },
         a.ready(&k.contract, inp, &k.launch, p, contexts, z.xs[g].group.warp, z.views[g]),
         a.steps == z.xs[g].group.round,
@@ -84,7 +84,7 @@ pub(super) proof fn lemma_barrier(
     hide(verikernel_model::satisfaction::grouped::terminal);
     hide(barrier::at_work);
     hide(placement::admissible);
-    hide(f32_binding);
+    hide(cells::binding);
     service::lemma_selected(b, epoch, g, end, z);
     let pre = z.xs[g].group.warp;
     assert(pre.threads[0].pc == a.pc);
@@ -175,7 +175,7 @@ pub(super) proof fn lemma_return(
     contexts: Seq<ThreadContext>,
 ) -> (t: Live)
     requires
-        static_f32(&k.contract),
+        static_vectors(&k.contract),
         b.lines == k.module.lines@,
         placement::admissible(&k.launch, p),
         execute(&k.launch, p, b, q, s) == Some(z),
@@ -189,7 +189,7 @@ pub(super) proof fn lemma_return(
             0 <= i < 32 ==> {
                 let c = #[trigger] contexts[i];
                 &&& c.coords == thread_coords(&k.launch, (u * 32 + i) as nat)
-                &&& f32_binding(&k.contract, inp, k.launch.params@, c, mem)
+                &&& cells::binding(&k.contract, inp, k.launch.params@, c, mem)
             },
         a.ready(&k.contract, inp, &k.launch, p, contexts, z.xs[g].group.warp, z.views[g]),
         a.steps == z.xs[g].group.round,
@@ -209,7 +209,7 @@ pub(super) proof fn lemma_return(
 {
     hide(execute);
     hide(placement::admissible);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(spec_exec_inst);
     service::lemma_selected(b, epoch, g, end, z);
     let w = z.xs[g].group.warp;

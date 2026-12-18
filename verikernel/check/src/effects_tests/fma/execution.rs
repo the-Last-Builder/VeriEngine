@@ -117,7 +117,7 @@ pub(super) proof fn lemma_fma_program_valid(
         fma_program(p, addend),
         l.params@.len() == 2,
         l.maxnreg is None,
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
     ensures
         kernel_program_valid(p, l),
 {

@@ -1,5 +1,6 @@
 //! One-dimensional scalar grids. Coordinates and streams vary by thread; the launch,
 //! pointer maps and initial bytes do not. This layer imposes no inter-thread access policy.
+use crate::effects::element::ownership as cells;
 use crate::effects::*;
 use crate::hardware::*;
 use crate::ir::*;
@@ -191,7 +192,7 @@ pub open spec fn grid_contexts(
     Seq::new(grid_threads(l), |i: int| grid_context(l, base, i as nat, choices))
 }
 
-proof fn lemma_common_maps(
+pub(crate) proof fn lemma_common_maps(
     s: &OpSpec,
     l: &CoreLaunch,
     inp: &InputState,
@@ -203,9 +204,19 @@ proof fn lemma_common_maps(
         base.params_u32 == ctx.params_u32,
         base.params_u64 == ctx.params_u64,
     ensures
-        f32_binding(s, inp, l.params@, base, mem) <==> f32_binding(s, inp, l.params@, ctx, mem),
+        cells::binding(s, inp, l.params@, base, mem) <==> cells::binding(
+            s,
+            inp,
+            l.params@,
+            ctx,
+            mem,
+        ),
 {
     hide(input_valid);
+    assert forall|b: u32|
+        #![trigger binding::interval(s, inp, base, b)]
+        #![trigger binding::interval(s, inp, ctx, b)]
+        binding::interval(s, inp, base, b) == binding::interval(s, inp, ctx, b) by {};
 }
 
 /// Binding depends only on the common maps and memory, not on the base coordinates,
@@ -226,14 +237,14 @@ pub proof fn lemma_grid_context_binding(
             &&& ctx.target_arch == l.target_arch && ctx.coords == thread_coords(l, t)
             &&& ctx.params_u32 == base.params_u32 && ctx.params_u64 == base.params_u64
             &&& forall|i: nat| #[trigger] (ctx.scalar_choices)(i) == choices(t, i)
-            &&& f32_binding(s, inp, l.params@, base, mem) <==> f32_binding(
+            &&& cells::binding(s, inp, l.params@, base, mem) <==> cells::binding(
                 s,
                 inp,
                 l.params@,
                 ctx,
                 mem,
             )
-            &&& f32_binding(s, inp, l.params@, ctx, mem) <==> f32_binding(
+            &&& cells::binding(s, inp, l.params@, ctx, mem) <==> cells::binding(
                 s,
                 inp,
                 l.params@,
@@ -242,7 +253,7 @@ pub proof fn lemma_grid_context_binding(
             )
         }),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     let ctx = grid_context(l, base, t, choices);
     lemma_common_maps(s, l, inp, base, mem, ctx);
     lemma_common_maps(s, l, inp, ctx, mem, spec_with_choices(ctx, stream));
@@ -257,7 +268,7 @@ pub proof fn lemma_grid_initial_state(
     mem: Map<int, int>,
 )
     requires
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
     ensures
         ({
             let init = spec_initial_state_for_program(p, mem);
@@ -288,7 +299,7 @@ pub proof fn lemma_unit_grid_binding(
         grid_threads(l) == 1,
     ensures
         thread_coords(l, 0) == single_thread_coords(),
-        f32_binding(s, inp, l.params@, base, mem) <==> kernel_binding(
+        cells::binding(s, inp, l.params@, base, mem) <==> kernel_binding(
             s,
             l,
             inp,
@@ -318,7 +329,7 @@ pub open spec fn grid_register_budget(p: &KernelProgram, l: &CoreLaunch) -> bool
 
 pub proof fn lemma_single_thread_launch(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
     requires
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         kernel_program_valid(p, l),
     ensures
         grid_geometry(l),

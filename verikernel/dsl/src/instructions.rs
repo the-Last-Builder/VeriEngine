@@ -646,13 +646,15 @@ impl<'k> Kernel<'k> {
         })
     }
 
+    /// Load the global byte address of an F32 or BF16 tensor parameter.
+    /// Address arithmetic and the choice of transfer instruction remain explicit.
     pub fn ld_param_u64<A, const R: usize>(
         &mut self,
         dst: Reg<'k, Reg64>,
         port: Port<'k, A, Real, R>,
     ) -> Result<Def<'k, Reg64>> {
-        if port.storage() != Storage::F32 {
-            return Err(Error::NotF32(port.storage()));
+        if !matches!(port.storage(), Storage::F32 | Storage::Bf16) {
+            return Err(Error::UnsupportedPointerStorage(port.storage()));
         }
         let Location::Buffer(param_id) = port.location() else {
             return Err(Error::ScalarParameters);
@@ -1009,8 +1011,7 @@ impl<'k> Kernel<'k> {
         Ok(())
     }
     /// Load a BF16 word at a global byte address and widen it to F32.
-    /// The pair defines one observable result. It does not change the
-    /// storage formats accepted by [`Self::ld_param_u64`].
+    /// The pair defines one observable result.
     ///
     /// ```compile_fail
     /// use verikernel::{Def, Kernel, Reg64};

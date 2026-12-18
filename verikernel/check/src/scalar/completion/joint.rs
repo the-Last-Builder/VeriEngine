@@ -1,4 +1,4 @@
-//! Transport the observed words of the actual returned lanes, without a scalar replay.
+//! Transport the observed cells of the actual returned lanes, without a scalar replay.
 use super::*;
 use verikernel_model::satisfaction::grid::joint::*;
 use verikernel_model::warp::rounds::WarpState;
@@ -11,13 +11,15 @@ pub open spec fn writer_models(
     t: int,
     j: int,
     a: int,
+    d: Storage,
     x: Float,
 ) -> bool {
+    let ts = traces(ends);
     let end = ends[t / 32].threads[t % 32];
-    &&& 0 <= t < 32 * ends.len()
-    &&& f32_store_at(traces(ends)[t], j, a)
-    &&& spec_bytes_initialized(end.mem, a, 4)
-    &&& models(x, original, spec_load_u32_le(end.mem, a), ideal_word(end, lane_ideal(ends, t), a))
+    &&& occurrence(ts, t, j)
+    &&& ts[t][j].is_write && ts[t][j].addr == a && ts[t][j].width == width(d)
+    &&& spec_bytes_initialized(end.mem, a, width(d))
+    &&& stored(x, original, d, load(d, end.mem, a), ideal_cell(end, lane_ideal(ends, t), d, a))
 }
 
 pub proof fn lemma_merged_image(
@@ -34,21 +36,21 @@ pub proof fn lemma_merged_image(
     f: Seq<Float>,
 )
     requires
-        static_f32(s),
+        static_vectors(s),
         memory::framed(init, ns, ends),
         grid_completion(init.mem, after, traces(ends)),
         merged_words(ends, words),
-        f32_binding(s, inp, params, ctx, init.mem),
-        f32_accesses_allowed(s, inp, ctx, grid_events(traces(ends))),
+        ownership::binding(s, inp, params, ctx, init.mem),
         tracking(s, inp, ctx, grid_events(traces(ends)), w),
         w.len() == f.len(),
         forall|i: int|
             0 <= i < w.len() ==> {
                 let c = #[trigger] w[i];
-                let a = f32_address(ctx, c.buffer, seq![c.index as int]);
+                let a = at(s, ctx, c.buffer, seq![c.index as int]);
+                let d = buffer_dtype_at(s, c.buffer as int);
                 &&& required(s, c)
                 &&& exists|t: int, j: int| #[trigger]
-                    writer_models(old_at(s, inp), ends, t, j, a, f[i])
+                    writer_models(old_at(s, inp), ends, t, j, a, d, f[i])
             },
     ensures
         image::represented(
@@ -61,35 +63,59 @@ pub proof fn lemma_merged_image(
             f,
         ),
 {
-    hide(memory::framed);
-    hide(grid_completion);
-    hide(merged_words);
-    hide(f32_binding);
-    hide(models);
-    hide(ideal_word);
-    hide(spec_load_u32_le);
+    hide(ownership::binding);
+    hide(ownership::accesses_allowed);
+    hide(stored);
+    hide(ideal_cell);
+    hide(load);
     hide(spec_bytes_initialized);
     let ts = traces(ends);
-    cell::lemma_words(s, inp, params, ctx, init.mem, ts);
+    let state = ThreadState { mem: after, ..init };
+    let u = IdealValues { words, ..empty_ideal() };
     assert forall|i: int| 0 <= i < w.len() implies {
         let c = #[trigger] w[i];
-        let a = f32_address(ctx, c.buffer, seq![c.index as int]);
         &&& required(s, c)
-        &&& a % 4 == 0 ==> merged_value(old_at(s, inp), init, after, words, a, f[i])
+        &&& image::current(s, inp, ctx, state, u, c, f[i])
     } by {
         let c = w[i];
-        let a = f32_address(ctx, c.buffer, seq![c.index as int]);
-        if a % 4 == 0 {
-            let (t, j) = choose|t: int, j: int| writer_models(old_at(s, inp), ends, t, j, a, f[i]);
-            assert(writes_byte(ts[t][j], a));
-            assert(thread_writes_byte(ts, t, a));
-            memory::lemma_framed_writer(init, ns, ends, after, words, t, a);
+        let p = seq![c.index as int];
+        let a = at(s, ctx, c.buffer, p);
+        let d = buffer_dtype_at(s, c.buffer as int);
+        let (t, j) = choose|t: int, j: int| writer_models(old_at(s, inp), ends, t, j, a, d, f[i]);
+        lemma_vector_index(s, inp, c.buffer as int, c.index as int);
+        ownership::lemma_cell_bounds(s, inp, params, ctx, init.mem, c.buffer, p);
+        cell::lemma_declared(s, inp, params, ctx, init.mem, ts, c.buffer, p);
+        let end = ends[t / 32].threads[t % 32];
+        assert(writes_byte(ts[t][j], a));
+        assert(thread_writes_byte(ts, t, a));
+        let k = cell::lemma_written(ts, t, a, width(d));
+        assert forall|b: int| a <= b < a + width(d) implies #[trigger] byte_unchanged(
+            end.mem,
+            after,
+            b,
+        ) by {
+            assert(latest_store(ts, t, k, b));
+            assert(thread_writes_byte(ts, t, b));
+            assert(grid_byte_effect(init.mem, after, ts, b));
+            assert(after[b] == ts[t][k].bytes[b - a]);
+            assert(trace_byte_effect(init.mem, after, ts[t], b));
+            lemma_trace_byte_functional(init.mem, end.mem, after, ts[t], b);
         }
+        memory::lemma_framed_value(init, ns, ends, after, words, t, a);
+        lemma_merged_value(end, lane_ideal(ends, t), state, u, a, d);
     }
-    assert forall|a: int| #[trigger] unwritten(ts, a) implies preserved(init, after, words, a) by {
-        memory::lemma_unwritten(init, ns, ends, after, words, a);
+    assert forall|a: int| #[trigger] words.dom().contains(a) implies exists|t: int|
+        thread_writes_byte(ts, t, a) by {
+        assert(words.contains_pair(a, words[a]));
+        let t = choose|t: int|
+            0 <= t < ends.len() * 32 && (#[trigger] lane_ideal(ends, t)).words.contains_pair(
+                a,
+                words[a],
+            );
+        assert(lane_ideal(ends, t).words.dom().contains(a));
+        assert(thread_writes_byte(ts, t, a));
     }
-    lemma_image(s, inp, params, ctx, init, ts, after, words, w, f);
+    lemma_originals(s, inp, params, ctx, init, ts, after, words, w);
 }
 
 } // verus!

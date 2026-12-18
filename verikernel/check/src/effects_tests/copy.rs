@@ -55,7 +55,7 @@ proof fn lemma_copy_launch_valid(s: &OpSpec, l: &CoreLaunch)
         copy_spec(s),
         copy_launch(l) || indexed_copy_launch(l),
     ensures
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
 {
     assert(kernel_symbol(l.entry_name@));
     assert(kernel_symbol(l.params@[0].name@));
@@ -112,7 +112,7 @@ proof fn lemma_copy_transport(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
 {
     hide(spec_valid);
     hide(input_valid);
-    hide(f32_launch_valid);
+    hide(unit_launch_valid);
     hide(kernel_program_valid);
     hide(kernel_execution);
     hide(f32_transport_algebraic);
@@ -136,7 +136,7 @@ proof fn lemma_copy_transport(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
         lemma_transport_outputs_match(s, &inp, l.params@, lines, ctx, init, n);
         lemma_kernel_execution_intro(s, p, l, &inp, ctx, mem, n, events);
     }
-    lemma_f32_singleton_kernel_intro(s, p, l);
+    lemma_singleton_kernel_intro(s, p, l);
 }
 
 fn copy_launch_example(arch: TargetArch) -> (l: CoreLaunch)
@@ -225,7 +225,7 @@ proof fn lemma_adjacent_words(s: &OpSpec, l: &CoreLaunch) -> (binding: (
     requires
         copy_spec(s),
         spec_valid(s),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
     ensures
         ({
             let (inp, ctx, mem) = binding;
@@ -280,7 +280,7 @@ proof fn lemma_index_one_violation(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch
         indexed_copy_launch(l),
     ensures
         spec_valid(s),
-        f32_launch_valid(s, l),
+        unit_launch_valid(s, l),
         kernel_program_valid(p, l),
         !kernel_satisfies_spec(s, p, l),
 {

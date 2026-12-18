@@ -85,7 +85,14 @@ impl Warp {
             0 <= i < 32 ==> {
                 let a = #[trigger] self.lanes@[i];
                 &&& address::blank(&a.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count)
-                &&& static_f32(&k.contract) ==> a.prefix(&k.contract, p, l, self.coords@[i], 0, 0)
+                &&& static_vectors(&k.contract) ==> a.prefix(
+                    &k.contract,
+                    p,
+                    l,
+                    self.coords@[i],
+                    0,
+                    0,
+                )
             }
     }
 
@@ -123,8 +130,8 @@ impl Warp {
     )
         requires
             self.initial(k, g),
-            static_f32(&k.contract),
-            f32_binding(&k.contract, inp, k.launch.params@, base, mem),
+            static_vectors(&k.contract),
+            cells::binding(&k.contract, inp, k.launch.params@, base, mem),
         ensures
             self.ready(
                 &k.contract,
@@ -136,7 +143,7 @@ impl Warp {
                 words::start(),
             ),
     {
-        hide(f32_binding);
+        hide(cells::binding);
         hide(State::represents);
         hide(address::placed);
         let s = &k.contract;
@@ -156,7 +163,7 @@ impl Warp {
             let t = (g * 32 + i) as nat;
             assert(contexts[i] == grid_context(l, base, t, choices));
             lemma_grid_context_binding(s, l, inp, base, mem, t, choices, base.scalar_choices);
-            assert(f32_binding(s, inp, l.params@, contexts[i], mem));
+            assert(cells::binding(s, inp, l.params@, contexts[i], mem));
             assert(a.prefix(s, prog, l, self.coords@[i], 0, 0));
             address::lemma_empty(
                 s,

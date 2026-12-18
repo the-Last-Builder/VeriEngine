@@ -91,8 +91,8 @@ pub open spec fn observed(
     let events = traces(ends);
     let ctx = contexts[0];
     &&& conflict_free(events)
-    &&& f32_accesses_allowed(s, inp, ctx, grid_events(events))
-    &&& f32_store_coverage(s, inp, ctx, grid_events(events))
+    &&& cells::accesses_allowed(s, inp, ctx, grid_events(events))
+    &&& cells::store_coverage(s, inp, ctx, grid_events(events))
     &&& grid_completion(mem, after, events)
     &&& merged_words(ends, words)
     &&& ideal_image_matches(
@@ -102,7 +102,11 @@ pub open spec fn observed(
         ThreadState { mem: after, ..init },
         IdealValues { words, ..empty_ideal() },
     )
-    &&& run_obligations(s, inp, &grid_f32_observation(s, inp, ctx, after, events, Storage::F32))
+    &&& run_obligations(
+        s,
+        inp,
+        &cells::image::observation(s, inp, ctx, after, events, Storage::F32),
+    )
 }
 
 pub open spec fn returned(

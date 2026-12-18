@@ -256,7 +256,7 @@ proof fn lemma_ready(
 {
     hide(kernel_lines);
     hide(spec_initial_state_for_program);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(placement::admissible);
     hide(barrier::fixed);
     hide(barrier::released);

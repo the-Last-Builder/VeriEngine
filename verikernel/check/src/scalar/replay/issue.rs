@@ -245,9 +245,9 @@ proof fn lemma_issue(
     hide(service::fresh);
     hide(events::represents);
     hide(Warp::ready);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(kernel_lines);
-    hide(static_f32);
+    hide(static_vectors);
     hide(issue_memory::transfer);
     hide(positioned);
     let front = cur.g as int;

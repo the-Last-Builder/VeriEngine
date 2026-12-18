@@ -465,6 +465,94 @@ fn control_decisions() {
     }
 }
 
+// A four-byte and a two-byte port in both directions, parameter order unchanged.
+fn convert(target: TargetArch, n: u64, stride: u32, widen: bool, contract: Contract) -> Submission {
+    let single = Tensor::f32([n]);
+    let half = Tensor::bf16([n]);
+    let (x, y) = if widen {
+        (half, single)
+    } else {
+        (
+            single.range(CoreValueRange {
+                lo: CoreDy { m: -1, e: 0 },
+                hi: CoreDy { m: 1, e: 0 },
+            }),
+            half,
+        )
+    };
+    let op = identity::freeze(identity::Tensors { x, y }, contract).unwrap();
+    let launch = Launch {
+        entry: "convert",
+        target,
+        grid: [2, 1, 1],
+        block: [33, 1, 1],
+    };
+    build(&op, launch, |k, op| {
+        let (a, b, off) = (k.rd()?, k.rd()?, k.rd()?);
+        let (ct, th, f) = (k.r()?, k.r()?, k.f32()?);
+        let src = k.ld_param_u64(a, op.ports().x)?;
+        let dst = k.ld_param_u64(b, op.ports().y)?;
+        let cta = k.read_special(ct, SpecialReg::CtaIdX)?;
+        let tid = k.read_special(th, SpecialReg::TidX)?;
+        let id = k.mad_lo_u32(th, cta, stride, tid)?;
+        let dx = k.mul_wide_u32(off, id, if widen { 2 } else { 4 })?;
+        let src = k.add_u64(a, src, dx)?;
+        let dy = k.mul_wide_u32(off, id, if widen { 4 } else { 2 })?;
+        let dst = k.add_u64(b, dst, dy)?;
+        if widen {
+            let word = k.ld_global_bf16_to_f32(f, src)?;
+            k.hint(word).represents(op.math().y, [0]);
+            k.st_global_f32(dst, word)
+        } else {
+            let word = k.ld_global_f32(f, src)?;
+            k.hint(word).represents(op.math().y, [0]);
+            k.st_global_f32_as_bf16(dst, word)
+        }
+    })
+    .unwrap()
+}
+
+fn conversion_decisions(arch: TargetArch) {
+    use verikernel_check::{
+        Pending,
+        scalar::{compare::Mismatch, outputs::Issue},
+    };
+    for (widen, tolerance) in [(true, exact_reals()), (false, budget(-7))] {
+        let v = convert(arch, 66, 33, widen, tolerance);
+        let (plain, _) = accepted(&v, false);
+        let (guided, _) = accepted(&v, true);
+        assert_eq!(plain.emit(), guided.emit());
+        let (s, p, l) = v.frames();
+        let program = verikernel_format::read_program(p).unwrap();
+        assert_eq!(program.reg_h_count, 1);
+        assert_eq!(
+            plain.emit(),
+            encode_ptx(&verikernel_format::read_launch(l).unwrap(), &program).unwrap()
+        );
+        if !widen {
+            let strict = convert(arch, 66, 33, false, exact_reals());
+            let (ss, pp, ll) = strict.frames();
+            assert_eq!((pp, ll), (p, l));
+            assert_ne!(ss, s);
+            assert!(matches!(
+                verify(ss, pp, ll, Some(&v.hints())).verdict,
+                Verdict::Inconclusive(Pending::Output(Issue::Mismatch {
+                    mismatch: Mismatch::InsufficientBound,
+                    ..
+                }))
+            ));
+        }
+    }
+    let overlap = convert(arch, 66, 32, false, budget(-7));
+    let (s, p, l) = overlap.frames();
+    assert!(matches!(verify(s, p, l, Some(&overlap.hints())).verdict,
+        Verdict::Fail(Violation::DuplicateStore { cell, thread: 33 }) if cell.buffer == 1 && cell.index == 32));
+    let gap = convert(arch, 67, 33, false, budget(-7));
+    let (s, p, l) = gap.frames();
+    assert!(matches!(verify(s, p, l, None).verdict,
+        Verdict::Fail(Violation::MissingGridStore { cell }) if cell.buffer == 1 && cell.index == 66));
+}
+
 fn grid_decisions() {
     use verikernel_check::Pending;
     for arch in [
@@ -473,6 +561,7 @@ fn grid_decisions() {
         TargetArch::Sm120,
         TargetArch::Sm120a,
     ] {
+        conversion_decisions(arch);
         let plain = vector(arch, 66, 33, exact_reals(), false);
         let hinted = vector(arch, 66, 33, exact_reals(), true);
         assert_eq!(plain.frames(), hinted.frames());

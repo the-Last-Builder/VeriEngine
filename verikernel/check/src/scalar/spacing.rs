@@ -1,7 +1,7 @@
 //! A reference outside every F32 result's closed tolerance interval at all ones.
 use super::{coverage, gap};
+use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::geometry::*;
-use verikernel_model::global_effects::*;
 use verikernel_model::ir::KernelProgram;
 use verikernel_model::launch::CoreLaunch;
 use verikernel_model::satisfaction::*;
@@ -243,7 +243,7 @@ pub proof fn lemma_failure(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, oi: in
         let (base, mem, ns, after) = lemma_kernel_realization(s, p, l, &inp, choices);
         let contexts = grid_contexts(l, base, choices);
         let traces = grid::lemma_observation(s, p, l, &inp, contexts, mem, ns, after);
-        let exec = grid_f32_observation(s, &inp, contexts[0], after, traces, Storage::F32);
+        let exec = cells::image::observation(s, &inp, contexts[0], after, traces, Storage::F32);
         assert(run_obligations(s, &inp, &exec));
         assert(!outputs_numeric_satisfied(s, &inp, &exec));
     }

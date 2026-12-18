@@ -135,7 +135,7 @@ pub(super) proof fn lemma_step(
     z: Live,
 ) -> (t: Live)
     requires
-        static_f32(&k.contract),
+        static_vectors(&k.contract),
         b.lines == k.module.lines@,
         placement::admissible(&k.launch, p),
         execute(&k.launch, p, b, q, s) == Some(z),
@@ -150,7 +150,7 @@ pub(super) proof fn lemma_step(
                 0 <= i < 32 ==> {
                     let c = #[trigger] contexts[i];
                     &&& c.coords == thread_coords(&k.launch, (u * 32 + i) as nat)
-                    &&& f32_binding(&k.contract, inp, k.launch.params@, c, mem)
+                    &&& cells::binding(&k.contract, inp, k.launch.params@, c, mem)
                 }
             &&& a.ready(&k.contract, inp, &k.launch, p, contexts, z.xs[g].group.warp, z.views[g])
         }),
@@ -177,10 +177,10 @@ pub(super) proof fn lemma_step(
         d.steps == t.xs[g].group.round,
 {
     hide(execute);
-    hide(static_f32);
+    hide(static_vectors);
     hide(barrier::fixed);
     hide(rounds::participants);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(placement::admissible);
     hide(placement::smem_base_step);
     hide(work::choices::resolve);

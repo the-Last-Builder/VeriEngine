@@ -1,7 +1,7 @@
 //! Compose local store ledgers over actual event occurrences. Flattening counts
 //! stores; it does not impose a schedule on the threads.
 use super::{coverage::*, replay::Run};
-use verikernel_model::effects::{store::*, *};
+use verikernel_model::effects::element::{self, ownership as cells};
 use verikernel_model::interference::*;
 use verikernel_model::launch::CoreParamDecl;
 use verikernel_model::operational::*;
@@ -15,26 +15,30 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Permission supplies the transfer width missing from the ledger witness.
+/// Recover a dynamic occurrence and its membership in the physical count
+/// without assuming permission or complete coverage.
 pub proof fn lemma_written_store(
     s: &OpSpec,
     inp: &InputState,
     ctx: ThreadContext,
     events: Seq<MemoryEvent>,
     c: Cell,
-)
+) -> (j: int)
     requires
         written(s, inp, ctx, events, c),
-        f32_accesses_allowed(s, inp, ctx, events),
     ensures
-        exists|j: int| #[trigger]
-            f32_store_at(events, j, f32_address(ctx, c.buffer, seq![c.index as int])),
+        0 <= j < events.len(),
+        events[j].is_write,
+        cells::event_at(s, inp, ctx, events[j], c.buffer, seq![c.index as int]),
+        cells::write_indices(s, inp, ctx, events, c.buffer, seq![c.index as int]).contains(j),
 {
-    let addr = f32_address(ctx, c.buffer, seq![c.index as int]);
-    let j = choose|j: int|
-        0 <= j < events.len() && #[trigger] events[j].is_write && events[j].addr == addr;
-    let (b, p) = choose|b: u32, p: Shape| f32_permitted_at(s, inp, ctx, events[j], b, p);
-    assert(f32_store_at(events, j, addr));
+    hide(cells::event_at);
+    let p = seq![c.index as int];
+    cells::lemma_write_index(s, inp, ctx, events, c.buffer, p);
+    let store = |ev: MemoryEvent| ev.is_write && cells::event_at(s, inp, ctx, ev, c.buffer, p);
+    let j = choose|j: int| 0 <= j < events.len() && store(#[trigger] events[j]);
+    assert(cells::write_indices(s, inp, ctx, events, c.buffer, p).contains(j));
+    j
 }
 
 // Coordinates and scalar choices may differ. Only the parameter bases enter
@@ -54,18 +58,18 @@ proof fn lemma_tracking_context(
         tracking(s, inp, base, events, writes),
 {
     assert forall|i: int| 0 <= i < events.len() implies exists|b: u32, p: Shape|
-        f32_permitted_at(s, inp, base, #[trigger] events[i], b, p) by {
-        let (b, p) = choose|b: u32, p: Shape| f32_permitted_at(s, inp, local, events[i], b, p);
-        assert(f32_permitted_at(s, inp, base, events[i], b, p));
+        cells::permitted_at(s, inp, base, #[trigger] events[i], b, p) by {
+        let (b, p) = choose|b: u32, p: Shape| cells::permitted_at(s, inp, local, events[i], b, p);
+        assert(cells::permitted_at(s, inp, base, events[i], b, p));
     }
     assert forall|c: Cell| #[trigger] writes.contains(c) <==> written(s, inp, base, events, c) by {
         let p = seq![c.index as int];
-        assert(f32_address(local, c.buffer, p) == f32_address(base, c.buffer, p));
+        assert(element::at(s, local, c.buffer, p) == element::at(s, base, c.buffer, p));
     }
 }
 
-/// Disjoint ledgers suffice for store uniqueness even for InOut buffers.
-/// Neither complete output coverage nor a binding is needed here.
+/// In a common layout, disjoint ledgers suffice for store uniqueness even
+/// for InOut buffers. No output coverage or read/write exclusion is needed.
 proof fn lemma_grid_writes(
     s: &OpSpec,
     inp: &InputState,
@@ -75,7 +79,9 @@ proof fn lemma_grid_writes(
     w: Seq<Cell>,
 )
     requires
-        static_f32(s),
+        static_vectors(s),
+        exists|params: Seq<CoreParamDecl>, mem: Map<int, int>|
+            cells::binding(s, inp, params, ctx, mem),
         traces.len() == runs.len(),
         forall|t: int|
             0 <= t < runs.len() ==> tracking(s, inp, ctx, #[trigger] traces[t], runs[t].writes@),
@@ -89,22 +95,27 @@ proof fn lemma_grid_writes(
     ensures
         tracking(s, inp, ctx, grid_events(traces), w),
 {
-    hide(f32_address);
-    lemma_grid_accesses_allowed(s, inp, ctx, traces);
+    hide(element::at);
+    hide(cells::binding);
+    let (params, mem) = choose|params: Seq<CoreParamDecl>, mem: Map<int, int>|
+        cells::binding(s, inp, params, ctx, mem);
     let events = grid_events(traces);
-    assert(f32_accesses_allowed(s, inp, ctx, events));
+    let allowed = |ev: MemoryEvent|
+        exists|b: u32, p: Shape| cells::permitted_at(s, inp, ctx, ev, b, p);
+    assert forall|k: int| 0 <= k < events.len() implies allowed(#[trigger] events[k]) by {
+        lemma_grid_origin(traces, k);
+        let (t, i) = grid_origin(traces, k);
+        assert(allowed(traces[t][i]));
+    }
     assert forall|c: Cell| #[trigger] w.contains(c) <==> written(s, inp, ctx, events, c) by {
-        let addr = f32_address(ctx, c.buffer, seq![c.index as int]);
         if w.contains(c) {
             let t = choose|t: int| 0 <= t < runs.len() && #[trigger] runs[t].writes@.contains(c);
             assert(written(s, inp, ctx, traces[t], c));
-            lemma_written_store(s, inp, ctx, traces[t], c);
-            let i = choose|i: int| f32_store_at(traces[t], i, addr);
+            let i = lemma_written_store(s, inp, ctx, traces[t], c);
             lemma_grid_index(traces, t, i);
             assert(events[grid_index(traces, t, i)].is_write);
         } else if written(s, inp, ctx, events, c) {
-            lemma_written_store(s, inp, ctx, events, c);
-            let k = choose|k: int| f32_store_at(events, k, addr);
+            let k = lemma_written_store(s, inp, ctx, events, c);
             lemma_grid_origin(traces, k);
             let (t, i) = grid_origin(traces, k);
             assert(traces[t][i].is_write);
@@ -123,14 +134,13 @@ proof fn lemma_grid_writes(
         if t == u {
             assert(i < j);
         } else if events[k].addr == events[l].addr {
-            // A single permitted address witness identifies a cell in both ledgers.
-            let (b, p) = choose|b: u32, p: Shape| f32_permitted_at(s, inp, ctx, events[k], b, p);
+            let (b, p) = choose|b: u32, p: Shape| cells::permitted_at(s, inp, ctx, events[k], b, p);
             lemma_vector_shape(s, inp, b as int);
             assert(0 <= p[0] < vector_len(s, b as int));
             let c = Cell { buffer: b, index: p[0] as u32 };
             assert(p =~= seq![c.index as int]);
             assert(written(s, inp, ctx, traces[t], c));
-            assert(written(s, inp, ctx, traces[u], c));
+            lemma_store_owner(s, inp, params, ctx, mem, traces[u], j, c);
             assert(runs[t].writes@.contains(c) && runs[u].writes@.contains(c));
         }
     }
@@ -148,9 +158,9 @@ pub proof fn lemma_grid_tracking(
     w: Seq<Cell>,
 )
     requires
-        static_f32(s),
+        static_vectors(s),
         0 < contexts.len() == traces.len() == runs.len(),
-        f32_binding(s, inp, params, contexts[0], initial),
+        cells::binding(s, inp, params, contexts[0], initial),
         forall|t: int|
             0 <= t < contexts.len() ==> (#[trigger] contexts[t]).params_u64
                 == contexts[0].params_u64,
@@ -175,8 +185,8 @@ pub proof fn lemma_grid_tracking(
         conflict_free(traces),
         tracking(s, inp, contexts[0], grid_events(traces), w),
 {
-    hide(f32_binding);
-    hide(f32_address);
+    hide(cells::binding);
+    hide(element::at);
     hide(written);
     let ctx = contexts[0];
     assert forall|t: int| 0 <= t < runs.len() implies tracking(
@@ -197,9 +207,14 @@ pub proof fn lemma_grid_tracking(
         let e = traces[t][i];
         let f = traces[u][j];
         if conflicts(e, f) {
-            let (b, p) = choose|b: u32, p: Shape| f32_permitted_at(s, inp, ctx, e, b, p);
-            let (c, q) = choose|c: u32, q: Shape| f32_permitted_at(s, inp, ctx, f, c, q);
-            lemma_f32_cell_separation(s, inp, params, ctx, initial, b, p, c, q);
+            let (b, p) = choose|b: u32, p: Shape| cells::permitted_at(s, inp, ctx, e, b, p);
+            let (c, q) = choose|c: u32, q: Shape| cells::permitted_at(s, inp, ctx, f, c, q);
+            let a = if e.addr < f.addr {
+                f.addr
+            } else {
+                e.addr
+            };
+            cells::lemma_unique_owner(s, inp, params, ctx, initial, b, p, c, q, a);
             assert(b == c && p == q);
             assert(access_at(s, b as int) != Some(Access::InOut));
             assert(e.is_write && f.is_write);

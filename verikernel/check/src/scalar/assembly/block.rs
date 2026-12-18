@@ -79,10 +79,10 @@ pub(super) proof fn lemma_execution(
 )
     requires
         spec_valid(s),
-        static_f32(s),
+        static_vectors(s),
         grid_geometry(l),
         l.block[0] % 32 == 0,
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
         cta::configured(l, e),
         forall|b: int|
             0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
@@ -102,7 +102,7 @@ pub(super) proof fn lemma_execution(
         cta::execution(s, p, l, inp, grid_contexts(l, base, choices), mem, e),
 {
     hide(spec_valid);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(spec_initial_state_for_program);
     hide(cta::returned);
     hide(block::represents);

@@ -24,6 +24,7 @@ spec fn written(
     region: u32,
 ) -> bool {
     &&& shared::base_write(l, &a.addr, &b.addr, dst, region)
+    &&& b.h_count == a.h_count
     &&& b.bank == a.bank && b.writes == a.writes && b.values == a.values
     &&& dst.id < row.len()
     &&& next == row.update(dst.id as int, None)
@@ -294,6 +295,7 @@ mod tests {
     fn lanes(n: u32) -> Vec<State> {
         (0..32)
             .map(|_| State {
+                h_count: 0,
                 addr: address::empty(n, 0, 0),
                 bank: Vec::new(),
                 writes: Vec::new(),
