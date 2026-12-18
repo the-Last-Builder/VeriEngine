@@ -80,6 +80,7 @@ pub enum Error {
     Capacity,
     OutOfScope,
     ZeroStep,
+    InvalidShuffleOffset(u32),
     InvalidLoopState,
     LoopInvariant,
     NestedObservation,

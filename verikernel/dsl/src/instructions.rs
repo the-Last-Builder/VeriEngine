@@ -790,6 +790,32 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Shuffle F32 bits from lane `lane_id ^ offset` with all 32 lanes named.
+    /// The offset must be in `0..32`. Construction does not check participation.
+    pub fn shfl_bfly_f32(
+        &mut self,
+        dst: Reg<'k, RegF32>,
+        src: Def<'k, RegF32>,
+        offset: u32,
+    ) -> Result<Def<'k, RegF32>> {
+        if offset >= 32 {
+            return Err(Error::InvalidShuffleOffset(offset));
+        }
+        let src_f = RegF32 {
+            id: self.f.current(src)?,
+        };
+        self.f.define(
+            &mut self.body,
+            dst,
+            KernelInst::ShflSyncBflyF32 {
+                dst_f: RegF32 { id: dst.id },
+                src_f,
+                offset,
+                clamp: 31,
+                membermask: u32::MAX,
+            },
+        )
+    }
     pub fn fma_rn_f32(
         &mut self,
         dst: Reg<'k, RegF32>,
