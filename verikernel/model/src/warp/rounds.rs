@@ -6,6 +6,7 @@ use super::*;
 use crate::ideal::*;
 
 pub mod memory;
+pub mod words;
 
 verus! {
 
