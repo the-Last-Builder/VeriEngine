@@ -1,7 +1,7 @@
 //! Nearest-even F32 on cuts. Only the input is completed: decoded values,
 //! their midpoints and the overflow boundaries are all native field elements.
 use super::*;
-use verikernel_spec_model::analysis::{lemma_point, root, Cut};
+use verikernel_spec_model::analysis::*;
 
 verus! {
 
