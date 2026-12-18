@@ -10,10 +10,10 @@ verus! {
 /// A fetched store with an address counts even if misaligned or missing its value.
 pub open spec fn spec_store_attempt_at(lines: Seq<FlatPtxLine>, s: ThreadState, a: int) -> bool {
     &&& s.pc < lines.len()
-    &&& spec_fetched_f32(lines[s.pc as int]) matches Some((rd, true)) && spec_current_rd(
+    &&& spec_fetched_access(lines[s.pc as int]) matches Some((rd, true, width)) && spec_current_rd(
         s,
         rd,
-    ) matches Ok(addr) && addr <= a < addr + 4
+    ) matches Ok(addr) && addr <= a < addr + width
 }
 
 /// Search the entire actual schedule, including later services and open tails.
@@ -44,8 +44,8 @@ pub open spec fn spec_conditional_load(
         0 <= i < schedule.len(),
 {
     let service = schedule[i];
-    spec_attempted_load(lines, service.state) matches Some(addr) ==> forall|a: int|
-        addr <= a < addr + 4 && spec_no_foreign_store(lines, schedule, service.thread, a)
+    spec_attempted_load(lines, service.state) matches Some((addr, width)) ==> forall|a: int|
+        addr <= a < addr + width && spec_no_foreign_store(lines, schedule, service.thread, a)
             ==> #[trigger] trace_byte_effect(init.mem, service.state.mem, earlier, a)
 }
 
@@ -85,7 +85,8 @@ pub proof fn lemma_load_excludes_foreign_stores(
         conflict_free(isolated_traces(lines, contexts, init, lengths)),
         spec_raw_schedule(lines, contexts, init, schedule),
         0 <= i < schedule.len(),
-        spec_attempted_load(lines, schedule[i].state) matches Some(addr) && addr <= a < addr + 4,
+        spec_attempted_load(lines, schedule[i].state) matches Some((addr, width)) && addr <= a
+            < addr + width,
     ensures
         spec_no_foreign_store(lines, schedule, schedule[i].thread, a),
 {
@@ -152,8 +153,8 @@ pub proof fn lemma_conditional_coherence(
             let i = lemma_projected_service(schedule, t, k);
             let events = spec_local_events_before(lines, ctx, states, k);
             let s = schedule[i].state;
-            if let Some(addr) = spec_attempted_load(lines, s) {
-                assert forall|a: int| addr <= a < addr + 4 implies #[trigger] trace_byte_effect(
+            if let Some((addr, width)) = spec_attempted_load(lines, s) {
+                assert forall|a: int| addr <= a < addr + width implies #[trigger] trace_byte_effect(
                     init.mem,
                     s.mem,
                     events,
@@ -405,7 +406,7 @@ proof fn example_faulting_foreign_store(ctx: ThreadContext, requests: spec_fn(na
     assert(spec_no_foreign_store(lines, prefix, 0, 7));
     assert(!trace_byte_effect(mem, missing.mem, Seq::empty(), 7));
     assert(prefix[0].state == missing && prefix[0].thread == 0);
-    assert(spec_attempted_load(lines, prefix[0].state) == Some(4));
+    assert(spec_attempted_load(lines, prefix[0].state) == Some((4, 4)));
     assert(!spec_conditional_load(lines, init, prefix, 0, Seq::empty())) by {
         if spec_conditional_load(lines, init, prefix, 0, Seq::empty()) {
             assert(trace_byte_effect(init.mem, prefix[0].state.mem, Seq::empty(), 7));
@@ -502,7 +503,7 @@ proof fn example_adaptive_reload(ctx: ThreadContext, requests: spec_fn(nat, nat)
     ));
     assert(!trace_byte_effect(mem, stale.mem, events, 4));
     assert(spec_no_foreign_store(lines, bad, 0, 4));
-    assert(spec_attempted_load(lines, bad[1].state) == Some(4));
+    assert(spec_attempted_load(lines, bad[1].state) == Some((4, 4)));
     assert(!spec_conditional_load(lines, init, bad, 1, events));
     assert(!spec_adaptive_visibility(lines, contexts, init, bad, requests));
     assert forall|a: int| 4 <= a < 8 implies #[trigger] trace_byte_effect(
@@ -538,6 +539,26 @@ proof fn example_adaptive_reload(ctx: ThreadContext, requests: spec_fn(nat, nat)
     assert(!spec_all_returned(lines, family, good)) by {
         reveal(spec_step);
     }
+}
+
+/// Faulting narrow stores still exclude both addressed bytes, but never
+/// the adjacent halfword. An overlapping word covers both halves.
+proof fn example_store_spans(ctx: ThreadContext) {
+    let rd = Reg64 { id: 0 };
+    let f = RegF32 { id: 0 };
+    let narrow = seq![
+        FlatPtxLine::Inst {
+            inst: KernelInst::StGlobalF32AsBf16 { addr_rd: rd, tmp_h: Reg16 { id: 0 }, val_f: f },
+        },
+    ];
+    let wide = seq![FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { addr_rd: rd, val_f: f } }];
+    let s = spec_set_rd(spec_initial_state_for_counts(0, 1, 0, 1, 1, Map::empty()), 0, 4);
+    assert(spec_step(narrow, ctx, s) is Faulted);
+    assert(spec_step_mem_event(narrow, ctx, s, 0) is None);
+    assert(spec_store_attempt_at(narrow, s, 4) && spec_store_attempt_at(narrow, s, 5));
+    assert(!spec_store_attempt_at(narrow, s, 3) && !spec_store_attempt_at(narrow, s, 6));
+    assert(spec_store_attempt_at(wide, s, 6) && spec_store_attempt_at(wide, s, 7));
+    assert(!spec_store_attempt_at(wide, s, 8));
 }
 
 } // verus!

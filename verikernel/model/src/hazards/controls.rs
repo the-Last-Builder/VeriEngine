@@ -133,7 +133,7 @@ proof fn example_partial_view(base: ThreadContext, alias: bool) {
     assert(isolated_returns(lines, contexts, init, lengths));
     let traces = isolated_traces(lines, contexts, init, lengths);
     let missing = ThreadState { mem: init.mem.remove(addr + 3), ..init };
-    assert(spec_attempted_load(lines, missing) == Some(addr));
+    assert(spec_attempted_load(lines, missing) == Some((addr, 4)));
     assert(spec_step(lines, left, missing) == StepOutcome::Faulted(
         missing,
         StepFault::UninitializedRead { addr: addr + 3 },

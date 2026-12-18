@@ -396,6 +396,13 @@ pub(crate) proof fn lemma_step_byte(
                         assert(a == addr || a == addr + 1 || a == addr + 2 || a == addr + 3);
                     }
                 },
+                KernelInst::StGlobalF32AsBf16 { addr_rd, tmp_h, val_f } => {
+                    bf16::lemma_store_effects(ctx, state, addr_rd, tmp_h, val_f, base);
+                    let e = spec_step_mem_event(lines, ctx, state, base)->Some_0;
+                    if e.addr <= a < e.addr + 2 {
+                        assert(a == e.addr || a == e.addr + 1);
+                    }
+                },
                 _ => {
                     assert(spec_next_state(lines, ctx, state).mem == state.mem);
                 },

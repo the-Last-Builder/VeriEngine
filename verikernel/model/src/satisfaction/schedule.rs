@@ -108,7 +108,7 @@ pub proof fn lemma_raw_services(
                 0 <= i < schedule.len() && ((spec_attempted_load(
                     lines,
                     (#[trigger] schedule[i]).state,
-                ) matches Some(addr) && addr <= a < addr + 4) || spec_store_attempt_at(
+                ) matches Some((addr, width)) && addr <= a < addr + width) || spec_store_attempt_at(
                     lines,
                     schedule[i].state,
                     a,
@@ -135,7 +135,7 @@ pub proof fn lemma_raw_services(
         0 <= i < schedule.len() && ((spec_attempted_load(
             lines,
             (#[trigger] schedule[i]).state,
-        ) matches Some(addr) && addr <= a < addr + 4) || spec_store_attempt_at(
+        ) matches Some((addr, width)) && addr <= a < addr + width) || spec_store_attempt_at(
             lines,
             schedule[i].state,
             a,

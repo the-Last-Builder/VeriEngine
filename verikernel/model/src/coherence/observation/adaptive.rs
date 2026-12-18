@@ -98,8 +98,13 @@ pub open spec fn requested_local_visibility(
         k < states.len() ==> {
             let s = states[k as int];
             let events = #[trigger] spec_requested_events_before(lines, ctx, states, requests, k);
-            spec_attempted_load(lines, s) matches Some(addr) ==> forall|a: int|
-                addr <= a < addr + 4 ==> #[trigger] trace_byte_effect(init.mem, s.mem, events, a)
+            spec_attempted_load(lines, s) matches Some((addr, width)) ==> forall|a: int|
+                addr <= a < addr + width ==> #[trigger] trace_byte_effect(
+                    init.mem,
+                    s.mem,
+                    events,
+                    a,
+                )
         }
 }
 

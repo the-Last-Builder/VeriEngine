@@ -130,8 +130,8 @@ pub proof fn lemma_visible_ideal_replay(
     }
 }
 
-/// The source of a word override is the register *before* this committed
-/// store. An ordinary source removes the entry, even on a same-bits write.
+/// The source at a cell start comes from *before* this committed store.
+/// Only a plain F32 copy clears the entry, even on a same-bits write.
 pub open spec fn store_override(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -146,10 +146,9 @@ pub open spec fn store_override(
         &&& spec_step_mem_event(lines, ctx, s, e.step_index) == Some(e)
         &&& spec_mem_event_fields(lines, ctx, s, e.step_index, e)
         &&& match (lines[s.pc as int], local_ideal_after(lines, ctx, states, e.step_index)) {
-            (
-                FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { val_f, .. } },
-                Some(before),
-            ) => value == before.regs.get(val_f.id),
+            (FlatPtxLine::Inst { inst }, Some(before)) => store_provenance(inst, s, before) == Some(
+                value,
+            ),
             _ => false,
         }
     }
@@ -173,9 +172,9 @@ pub(crate) proof fn lemma_word_step(
                 &&& spec_mem_event_fields(lines, ctx, s, i, e)
                 &&& if e.is_write && e.addr == addr {
                     match lines[s.pc as int] {
-                        FlatPtxLine::Inst {
-                            inst: KernelInst::StGlobalF32 { val_f, .. },
-                        } => after.words.get(addr) == before.regs.get(val_f.id),
+                        FlatPtxLine::Inst { inst } => store_provenance(inst, s, before) == Some(
+                            after.words.get(addr),
+                        ),
                         _ => false,
                     }
                 } else {
@@ -186,6 +185,8 @@ pub(crate) proof fn lemma_word_step(
         },
 {
     hide(spec_step);
+    hide(spec_step_mem_event);
+    hide(store_provenance);
     hide(ideal_reg);
     lemma_step_mem_event_iff_access(lines, ctx, s, i);
     if let Some(e) = spec_step_mem_event(lines, ctx, s, i) {
@@ -193,7 +194,7 @@ pub(crate) proof fn lemma_word_step(
     }
 }
 
-/// Return the last write's *event index*, distinct from its local step index.
+/// Return the *event index* of the last write starting at `addr`, distinct from its step index.
 /// Absence of a write excludes any entry; absence of an entry alone does not
 /// exclude writes. This needs only a defined fold, even before replay.
 pub proof fn lemma_local_word_override(
@@ -220,7 +221,7 @@ pub proof fn lemma_local_word_override(
                 Some(i) => {
                     &&& 0 <= i < events.len()
                     &&& events[i].step_index < k
-                    &&& events[i].addr == addr
+                    &&& events[i].is_write && events[i].addr == addr
                     &&& store_override(lines, ctx, states, events[i], v.words.get(addr))
                     &&& forall|j: int|
                         i < j < events.len() ==> !(#[trigger] events[j].is_write && events[j].addr
@@ -317,6 +318,39 @@ proof fn lemma_zero_max(ctx: ThreadContext)
     lemma_scalar_step(lines, ctx, init, lines[0]->Inst_inst, RegF32 { id: 0 }, 0);
 }
 
+// Resolve the concrete bytes once, before unfolding the trace or the
+// candidate's quantified continuity and visibility obligations.
+proof fn lemma_overwrite_steps(ctx: ThreadContext)
+    ensures
+        ({
+            let lines = overwrite_lines();
+            let states = overwrite_views();
+            let reload = ThreadState { pc: 3, ..states[1] };
+            let end = ThreadState { pc: 4, ..reload };
+            &&& spec_step(lines, ctx, states[1]) == StepOutcome::Next(states[2])
+            &&& spec_step(lines, ctx, states[2]) == StepOutcome::Next(reload)
+            &&& spec_step(lines, ctx, reload) == StepOutcome::Next(end)
+            &&& spec_step(lines, ctx, states[3]) == StepOutcome::Next(
+                ThreadState { pc: 4, ..states[3] },
+            )
+            &&& spec_step(lines, ctx, end) == StepOutcome::Terminated(end)
+        }),
+{
+    hide(spec_store_u32_le);
+    let states = overwrite_views();
+    let init = states[0];
+    assert(init.f.update(0, Some(0int)) =~= init.f);
+    assert({
+        &&& spec_store_u32_le(init.mem, 4, 0) == init.mem
+        &&& spec_load_global_f32(init, Reg64 { id: 0 }) == Ok(0int)
+        &&& spec_load_global_f32(states[3], Reg64 { id: 0 }) == Ok(0int)
+    }) by {
+        reveal(spec_store_u32_le);
+        reveal_with_fuel(spec_first_uninit_byte, 5);
+        assert(spec_store_u32_le(init.mem, 4, 0) =~= init.mem);
+    }
+}
+
 proof fn lemma_overwrite_run(ctx: ThreadContext)
     ensures
         ({
@@ -333,29 +367,13 @@ proof fn lemma_overwrite_run(ctx: ThreadContext)
     hide(spec_step);
     hide(spec_uninit_ints);
     hide(spec_uninit_preds);
-    // Only the concrete steps and the byte comparison need the four map inserts.
+    hide(spec_local_events_before);
     hide(spec_store_u32_le);
     let lines = overwrite_lines();
     let states = overwrite_views();
     let init = states[0];
-    let reload = ThreadState { pc: 3, ..states[1] };
-    let end = ThreadState { pc: 4, ..reload };
     lemma_zero_max(ctx);
-    assert({
-        &&& spec_step(lines, ctx, states[1]) == StepOutcome::Next(states[2])
-        &&& spec_step(lines, ctx, states[2]) == StepOutcome::Next(reload)
-        &&& spec_step(lines, ctx, reload) == StepOutcome::Next(end)
-        &&& spec_step(lines, ctx, states[3]) == StepOutcome::Next(
-            ThreadState { pc: 4, ..states[3] },
-        )
-        &&& spec_step(lines, ctx, end) == StepOutcome::Terminated(end)
-    }) by {
-        reveal(spec_step);
-        reveal(spec_store_u32_le);
-        reveal_with_fuel(spec_first_uninit_byte, 5);
-        assert(init.f.update(0, Some(0int)) =~= init.f);
-        assert(spec_store_u32_le(init.mem, 4, 0) =~= init.mem);
-    }
+    lemma_overwrite_steps(ctx);
     reveal_with_fuel(spec_trace_state_after, 5);
     reveal_with_fuel(spec_trace_ends, 5);
     assert forall|i: nat| i + 1 < states.len() implies {
@@ -365,9 +383,14 @@ proof fn lemma_overwrite_run(ctx: ThreadContext)
     } by {
         assert(i == 0 || i == 1 || i == 2 || i == 3);
     }
-    reveal_with_fuel(spec_local_events_before, 4);
     let events = spec_local_events_before(lines, ctx, states, 3);
-    assert(events.len() == 2 && events[1].is_write);
+    assert({
+        &&& events.len() == 2 && events[1].is_write
+        &&& events[1].addr == 4 && events[1].width == 4
+        &&& events[1].bytes == spec_u32_le_bytes(0)
+    }) by {
+        reveal_with_fuel(spec_local_events_before, 4);
+    }
     assert forall|a: int| 4 <= a < 8 implies #[trigger] trace_byte_effect(
         init.mem,
         states[3].mem,

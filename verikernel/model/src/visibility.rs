@@ -35,13 +35,13 @@ pub open spec fn spec_local_events_before(
 }
 
 /// Fetch and address evaluation only. Neither byte presence nor commit is tested.
-pub open spec fn spec_attempted_load(lines: Seq<FlatPtxLine>, s: ThreadState) -> Option<int> {
+pub open spec fn spec_attempted_load(lines: Seq<FlatPtxLine>, s: ThreadState) -> Option<
+    (int, nat),
+> {
     if s.pc < lines.len() {
-        match lines[s.pc as int] {
-            FlatPtxLine::Inst {
-                inst: KernelInst::LdGlobalF32 { addr_rd, .. },
-            } => match spec_current_rd(s, addr_rd) {
-                Ok(addr) => Some(addr),
+        match spec_fetched_access(lines[s.pc as int]) {
+            Some((rd, false, width)) => match spec_current_rd(s, rd) {
+                Ok(addr) => Some((addr, width)),
                 Err(_) => None,
             },
             _ => None,
@@ -63,8 +63,8 @@ pub open spec fn spec_visible_at(
 {
     let s = states[k as int];
     let events = spec_local_events_before(lines, ctx, states, k);
-    spec_attempted_load(lines, s) matches Some(addr) ==> forall|a: int|
-        addr <= a < addr + 4 ==> #[trigger] trace_byte_effect(init.mem, s.mem, events, a)
+    spec_attempted_load(lines, s) matches Some((addr, width)) ==> forall|a: int|
+        addr <= a < addr + width ==> #[trigger] trace_byte_effect(init.mem, s.mem, events, a)
 }
 
 /// Each requested byte reflects the latest earlier own store or its initial
@@ -155,12 +155,14 @@ pub open spec fn spec_same_load_bytes(
     view: ThreadState,
     reference: ThreadState,
     addr: int,
+    width: nat,
 ) -> bool {
-    &&& spec_bytes_initialized(view.mem, addr, 4)
-    &&& spec_bytes_initialized(reference.mem, addr, 4)
-    &&& spec_mem_bytes_le(view.mem, addr) == spec_mem_bytes_le(reference.mem, addr)
+    &&& width == 2 || width == 4
+    &&& spec_bytes_initialized(view.mem, addr, width)
+    &&& spec_bytes_initialized(reference.mem, addr, width)
+    &&& spec_access_bytes(view.mem, addr, width) == spec_access_bytes(reference.mem, addr, width)
     &&& forall|a: int|
-        addr <= a < addr + 4 ==> #[trigger] byte_unchanged(reference.mem, view.mem, a)
+        addr <= a < addr + width ==> #[trigger] byte_unchanged(reference.mem, view.mem, a)
 }
 
 proof fn lemma_visible_load(
@@ -184,8 +186,13 @@ proof fn lemma_visible_load(
         spec_step_mem_event(lines, ctx, spec_trace_state_after(lines, ctx, init, k), k) == Some(e),
         !e.is_write,
     ensures
-        spec_same_load_bytes(states[k as int], spec_trace_state_after(lines, ctx, init, k), e.addr),
-        spec_mem_bytes_le(states[k as int].mem, e.addr) == e.bytes,
+        spec_same_load_bytes(
+            states[k as int],
+            spec_trace_state_after(lines, ctx, init, k),
+            e.addr,
+            e.width,
+        ),
+        spec_access_bytes(states[k as int].mem, e.addr, e.width) == e.bytes,
 {
     hide(spec_step);
     reveal_with_fuel(spec_bytes_initialized, 5);
@@ -193,8 +200,8 @@ proof fn lemma_visible_load(
     let reference = spec_trace_state_after(lines, ctx, init, k);
     let events = spec_collect_trace_events(lines, ctx, init, k);
     lemma_step_mem_event_fields(lines, ctx, reference, k, e);
-    assert(spec_attempted_load(lines, view) == Some(e.addr));
-    assert forall|a: int| e.addr <= a < e.addr + 4 implies #[trigger] byte_unchanged(
+    assert(spec_attempted_load(lines, view) == Some((e.addr, e.width)));
+    assert forall|a: int| e.addr <= a < e.addr + e.width implies #[trigger] byte_unchanged(
         reference.mem,
         view.mem,
         a,
@@ -204,8 +211,10 @@ proof fn lemma_visible_load(
     }
     assert(byte_unchanged(reference.mem, view.mem, e.addr));
     assert(byte_unchanged(reference.mem, view.mem, e.addr + 1));
-    assert(byte_unchanged(reference.mem, view.mem, e.addr + 2));
-    assert(byte_unchanged(reference.mem, view.mem, e.addr + 3));
+    if e.width == 4 {
+        assert(byte_unchanged(reference.mem, view.mem, e.addr + 2));
+        assert(byte_unchanged(reference.mem, view.mem, e.addr + 3));
+    }
 }
 
 proof fn lemma_ret_iff(lines: Seq<FlatPtxLine>, ctx: ThreadContext, s: ThreadState)
@@ -264,10 +273,11 @@ pub proof fn lemma_visible_replay(
                 reference,
                 k,
             )
-            &&& spec_attempted_load(lines, s) matches Some(addr) ==> spec_same_load_bytes(
+            &&& spec_attempted_load(lines, s) matches Some((addr, width)) ==> spec_same_load_bytes(
                 s,
                 reference,
                 addr,
+                width,
             )
             &&& spec_is_next(lines, ctx, s) == (k < n)
             &&& k < n ==> spec_same_private(

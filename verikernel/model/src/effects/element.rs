@@ -2,6 +2,8 @@
 //! never the type of an instruction that happens to reach the byte address.
 use super::*;
 
+pub mod ownership;
+
 verus! {
 
 pub open spec fn supported(d: Storage) -> bool {

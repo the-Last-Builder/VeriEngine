@@ -105,8 +105,8 @@ pub open spec fn requested_prefix_safe(
             &&& k <= ns[t as int]
             &&& spec_same_private(service.state, reference)
             &&& !(spec_step(lines, ctx, service.state) is Faulted)
-            &&& spec_attempted_load(lines, service.state) matches Some(addr)
-                ==> spec_same_load_bytes(service.state, reference, addr)
+            &&& spec_attempted_load(lines, service.state) matches Some((addr, width))
+                ==> spec_same_load_bytes(service.state, reference, addr, width)
         }
 }
 
@@ -211,11 +211,8 @@ pub proof fn lemma_requested_prefix_safety(
         &&& k <= ns[t as int]
         &&& spec_same_private(service.state, reference)
         &&& !(spec_step(lines, ctx, service.state) is Faulted)
-        &&& spec_attempted_load(lines, service.state) matches Some(addr) ==> spec_same_load_bytes(
-            service.state,
-            reference,
-            addr,
-        )
+        &&& spec_attempted_load(lines, service.state) matches Some((addr, width))
+            ==> spec_same_load_bytes(service.state, reference, addr, width)
     } by {
         lemma_service_position(schedule, i);
         let t = schedule[i].thread;

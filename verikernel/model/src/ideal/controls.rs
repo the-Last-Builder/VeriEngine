@@ -643,6 +643,8 @@ proof fn lemma_inout_reload()
                 == Some(loaded)
             &&& ideal_reg(s, loaded, dst) == Some(x)
             &&& x != 1real
+            &&& store_provenance(KernelInst::StGlobalF32 { addr_rd: b, val_f: dst }, s, stored)
+                == Some(None::<real>)
             &&& ideal_transfer(KernelInst::StGlobalF32 { addr_rd: b, val_f: dst }, s, stored)
                 == Some(v)
             &&& ideal_transfer(KernelInst::LdGlobalF32 { dst_f: src, addr_rd: a }, s, v) == Some(
@@ -664,6 +666,236 @@ proof fn lemma_inout_reload()
     let v = with_result(x);
     assert(v.words.insert(4, x).remove(4) =~= v.words);
     assert(v.regs.remove(0) =~= empty_ideal().regs);
+}
+
+/// Concrete requests for the midpoint above one, one itself, and negative zero.
+proof fn lemma_bf16_samples()
+    ensures
+        cvt_rn_bf16_f32(TargetArch::Sm90a, 0x3f808000).allows(0x3f80),
+        cvt_rn_bf16_f32(TargetArch::Sm90a, 0x3f800000).allows(0x3f80),
+        cvt_rn_bf16_f32(TargetArch::Sm90a, 0x80000000).allows(0x8000),
+        cvt_f32_bf16(TargetArch::Sm90a, 0x3f80).allows(0x3f800000),
+        cvt_f32_bf16(TargetArch::Sm90a, 0x8000).allows(0x80000000),
+        Storage::F32.finite(0x3f808000),
+        Storage::F32.decode(0x3f808000) == 1real + two(-8),
+        two(-8) > 0real,
+        Storage::Bf16.decode(0x3f80) == 1real,
+        Storage::F32.finite(0x80000000),
+        Storage::F32.decode(0x80000000) == 0real,
+{
+    reveal(vstd::arithmetic::power::pow);
+    reveal(dy_int_to_rat);
+    reveal(dy_to_rat);
+    reveal(rat_mul);
+    reveal(rat_add);
+    reveal(rat_sub);
+    reveal(rat_abs);
+    reveal(rat_le);
+    reveal(rat_lt);
+    assert({
+        let t = Storage::F32;
+        let u = Storage::Bf16;
+        let p = spec_hw_profile(TargetArch::Sm90a);
+        let tie = binary_value(t, 0x3f808000);
+        let one = binary_value(t, 0x3f800000);
+        let zero = binary_value(t, 0x80000000);
+        &&& t.sign_bit() == 0x80000000
+        &&& t.finite(0x3f808000) && t.decode(0x3f808000) == 1real + two(-8) && two(-8) > 0real
+        &&& u.finite(0x3f80) && u.decode(0x3f80) == 1real && spec_hw_f32_finite(p, one)
+        &&& t.finite(0x80000000) && t.decode(0x80000000) == 0real
+        &&& u.finite(0x8000) && spec_hw_f32_finite(p, zero)
+        &&& u.castable(rat_real(tie)) && rn_cell(u, 0x3f80, tie, false)
+        &&& spec_hw_bf16_cast_axiom(p, tie, binary_value(u, 0x3f80))
+        &&& t.finite(0x3f800000) && u.castable(rat_real(one)) && rn_cell(u, 0x3f80, one, false)
+        &&& spec_hw_bf16_cast_axiom(p, one, binary_value(u, 0x3f80))
+        &&& u.castable(rat_real(zero)) && rn_cell(u, 0x8000, zero, true)
+        &&& spec_hw_bf16_cast_axiom(p, zero, binary_value(u, 0x8000))
+    }) by (compute);
+    vstd::set_lib::lemma_int_range(0, 65536);
+    broadcast use ScalarResult::lemma_from_codes;
+
+}
+
+spec fn narrow() -> KernelInst {
+    KernelInst::StGlobalF32AsBf16 {
+        addr_rd: Reg64 { id: 0 },
+        tmp_h: Reg16 { id: 0 },
+        val_f: RegF32 { id: 0 },
+    }
+}
+
+spec fn round_trip_start(bits: int) -> ThreadState {
+    ThreadState {
+        f: seq![Some(bits)],
+        h: seq![None],
+        rd: seq![Some(6int), Some(6int)],
+        ..operands(true)
+    }
+}
+
+spec fn round_trip_lines() -> Seq<FlatPtxLine> {
+    let load = KernelInst::LdGlobalBf16ToF32 {
+        dst_f: RegF32 { id: 0 },
+        tmp_h: Reg16 { id: 0 },
+        addr_rd: Reg64 { id: 1 },
+    };
+    seq![FlatPtxLine::Inst { inst: narrow() }, FlatPtxLine::Inst { inst: load }]
+}
+
+// Separate the byte writes and scratch updates from the two ideal folds.
+proof fn lemma_round_trip_steps(ctx: ThreadContext, bits: int, h: int)
+    requires
+        (ctx.scalar_choices)(0) == h,
+        0 <= h < 65536,
+        cvt_rn_bf16_f32(ctx.target_arch, bits).allows(h),
+        cvt_f32_bf16(ctx.target_arch, h).allows(h * 65536),
+    ensures
+        ({
+            let lines = round_trip_lines();
+            let s = round_trip_start(bits);
+            let mid = spec_next_state(lines, ctx, s);
+            let end = spec_next_state(lines, ctx, mid);
+            &&& spec_step(lines, ctx, s) == StepOutcome::Next(mid)
+            &&& spec_load_u16_le(mid.mem, 6) == h
+            &&& mid.pc == 1 && mid.rd == s.rd
+            &&& spec_step(lines, ctx, mid) == StepOutcome::Next(end)
+            &&& end.f.len() == 1 && end.f[0] == Some(h * 65536)
+            &&& spec_step_mem_event(lines, ctx, s, 0) matches Some(w) && w.is_write && w.width == 2
+            &&& spec_step_mem_event(lines, ctx, mid, 1) matches Some(r) && !r.is_write
+        }),
+{
+    hide(cvt_rn_bf16_f32);
+    hide(cvt_f32_bf16);
+    hide(spec_store_u32_le);
+    hide(spec_resolve_scalar);
+    lemma_resolve_scalar(cvt_rn_bf16_f32(ctx.target_arch, bits), h);
+    let mid = spec_next_state(round_trip_lines(), ctx, round_trip_start(bits));
+    assert(spec_load_u16_le(mid.mem, 6) == h);
+    reveal_with_fuel(spec_first_uninit_byte, 3);
+}
+
+/// Two pointers name the upper halfword. A plain source still needs a
+/// recorded value: the tie reloads as physical one but ideal one plus 2^-8.
+/// For -0 the ideal is zero while both conversions preserve the sign bit.
+proof fn lemma_bf16_round_trip(base: ThreadContext, negative_zero: bool) {
+    hide(spec_step);
+    hide(spec_step_mem_event);
+    hide(views::store_override);
+    hide(spec_store_u32_le);
+    hide(cvt_rn_bf16_f32);
+    hide(cvt_f32_bf16);
+    hide(Storage::finite);
+    hide(Storage::decode);
+    lemma_operands();
+    lemma_bf16_samples();
+    let bits = if negative_zero {
+        0x80000000int
+    } else {
+        0x3f808000int
+    };
+    let h = if negative_zero {
+        0x8000int
+    } else {
+        0x3f80int
+    };
+    let x = Storage::F32.decode(bits);
+    let ctx = ThreadContext { target_arch: TargetArch::Sm90a, scalar_choices: |_: nat| h, ..base };
+    let s = round_trip_start(bits);
+    let dst = RegF32 { id: 0 };
+    let lines = round_trip_lines();
+    let mid = spec_next_state(lines, ctx, s);
+    let end = spec_next_state(lines, ctx, mid);
+    lemma_round_trip_steps(ctx, bits, h);
+    reveal_with_fuel(spec_trace_state_after, 2);
+    let stored = IdealValues { words: Map::empty().insert(6, x), ..empty_ideal() };
+    let loaded = IdealValues { regs: stored.regs.insert(0, x), ..stored };
+    assert(ideal_after(lines, ctx, s, 0) == Some(empty_ideal()));
+    assert(ideal_after(lines, ctx, s, 1) == Some(stored));
+    assert(ideal_after(lines, ctx, s, 2) == Some(loaded));
+    assert(ideal_reg(end, loaded, dst) == Some(x));
+    if negative_zero {
+        assert(end.f[0] == Some(0x80000000int) && x == 0real);
+    } else {
+        assert(x == 1real + two(-8) && x != Storage::Bf16.decode(h));
+        assert(x != Storage::F32.decode(end.f[0]->Some_0));
+    }
+    // Without a memory override the same load kills a stale register entry.
+    let stale = with_result(2real);
+    assert(stale.regs.remove(0) =~= empty_ideal().regs);
+    assert(ideal_step(lines, ctx, mid, stale) == Some(empty_ideal()));
+    assert(ideal_reg(end, empty_ideal(), dst) == Some(Storage::F32.decode(h * 65536)));
+    let states = seq![s, mid];
+    assert(views::local_ideal_after(lines, ctx, states, 0) == Some(empty_ideal()));
+    assert(views::local_ideal_after(lines, ctx, states, 1) == Some(stored));
+    assert(views::local_ideal_after(lines, ctx, states, 2) == Some(loaded));
+    let i = views::lemma_local_word_override(lines, ctx, states, 2, 6, loaded);
+    reveal_with_fuel(crate::visibility::spec_local_events_before, 3);
+    let events = crate::visibility::spec_local_events_before(lines, ctx, states, 2);
+    assert(events.len() == 2 && !events[1].is_write);
+    assert(i is Some && events[i->Some_0].is_write);
+    assert(i == Some(0int) && events[0].width == 2 && events[0].addr == 6);
+    assert(views::store_override(lines, ctx, states, events[0], Some(x)));
+}
+
+/// The FMA physically rounds to one before narrowing. The store must use
+/// the FMA's exact result, not even the pre-store register's decoded bits.
+proof fn lemma_bf16_arithmetic(base: ThreadContext) {
+    hide(spec_step);
+    hide(spec_step_mem_event);
+    hide(spec_store_u32_le);
+    hide(Storage::finite);
+    hide(Storage::decode);
+    hide(cvt_rn_bf16_f32);
+    hide(fma_rn_f32);
+    hide(spec_resolve_scalar);
+    reveal(spec_scalar_result);
+    let ctx = ThreadContext {
+        target_arch: TargetArch::Sm90a,
+        scalar_choices: |_: nat| 0x3f80int,
+        ..base
+    };
+    let s = ThreadState { h: seq![None], ..operands(true) };
+    let lines = seq![FlatPtxLine::Inst { inst: fma(2) }, FlatPtxLine::Inst { inst: narrow() }];
+    lemma_one_results(ctx.target_arch, 0x3f80, 0x33800000);
+    lemma_scalar_step(lines, ctx, s, fma(2), RegF32 { id: 0 }, 0);
+    let mid = spec_next_state(lines, ctx, s);
+    assert(spec_is_next(lines, ctx, s) && mid.f[0] == Some(0x3f800000int));
+    lemma_bf16_samples();
+    lemma_resolve_scalar(cvt_rn_bf16_f32(ctx.target_arch, 0x3f800000), 0x3f80);
+    assert(spec_is_next(lines, ctx, mid)) by {
+        reveal(spec_step);
+    }
+    lemma_operands();
+    let x = 1real + two(-24);
+    let v = with_result(x);
+    assert(1real * 1real == 1real) by (nonlinear_arith);
+    reveal_with_fuel(spec_trace_state_after, 2);
+    assert(ideal_after(lines, ctx, s, 0) == Some(empty_ideal()));
+    assert(ideal_after(lines, ctx, s, 1) == Some(v));
+    assert(store_provenance(narrow(), mid, v) == Some(Some(x)));
+    assert(x != Storage::F32.decode(mid.f[0]->Some_0));
+    assert(ideal_after(lines, ctx, s, 2) == Some(IdealValues { words: v.words.insert(4, x), ..v }));
+}
+
+proof fn lemma_bf16_failures(ctx: ThreadContext) {
+    reveal(vstd::arithmetic::power::pow);
+    assert(!Storage::F32.finite(0x7f800000)) by (compute);
+    let s = ThreadState { h: seq![None], ..operands(true) };
+    let inf = spec_set_f(s, 0, 0x7f800000);
+    let missing = ThreadState { f: s.f.update(0, None), ..s };
+    let lines = seq![FlatPtxLine::Inst { inst: narrow() }];
+    let v = with_result(1real);
+    assert(store_provenance(narrow(), inf, v) is None);
+    assert(ideal_transfer(narrow(), inf, v) is None);
+    assert(ideal_transfer(narrow(), missing, v) is None);
+    assert(spec_step(lines, ctx, inf) == StepOutcome::Faulted(inf, StepFault::UnsupportedScalar));
+    assert(ideal_after(lines, ctx, inf, 1) is None);
+    // A finite source alone cannot commit a misaligned access.
+    lemma_operands();
+    let odd = spec_set_rd(s, 0, 5);
+    assert(ideal_transfer(narrow(), odd, empty_ideal()) is Some);
+    assert(ideal_step(lines, ctx, odd, empty_ideal()) is None);
+    assert(spec_step_mem_event(lines, ctx, odd, 0) is None);
 }
 
 } // verus!
