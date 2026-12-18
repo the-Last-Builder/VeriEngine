@@ -257,3 +257,4 @@ pub proof fn lemma_unit_grid_realization(s: &OpSpec, l: &CoreLaunch)
 }
 
 } // verus!
+pub mod observation;
