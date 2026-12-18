@@ -296,6 +296,7 @@ mod tests {
                 address::step(
                     &s,
                     &mut addr,
+                    super::super::replay::unit_coords(),
                     &LoadParamU64 {
                         dst_rd,
                         param_id: dst_rd.id
@@ -308,6 +309,7 @@ mod tests {
             address::step(
                 &s,
                 &mut addr,
+                super::super::replay::unit_coords(),
                 &AddU64Imm {
                     dst_rd: SLOT,
                     lhs_rd: STATE,

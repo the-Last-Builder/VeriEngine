@@ -1,4 +1,4 @@
-//! Exact integer registers and buffer-relative addresses for a unit launch.
+//! Exact integer registers and buffer-relative addresses for one thread.
 //! Pointers need not be aligned until a word access. No absolute base is chosen.
 use verikernel_model::effects::*;
 use verikernel_model::ideal::*;
@@ -42,7 +42,6 @@ spec fn value(ctx: ThreadContext, w: Word) -> int {
 
 /// The initial binding fixes these facts even after the kernel has changed memory.
 spec fn bases(s: &OpSpec, ctx: ThreadContext) -> bool {
-    &&& ctx.coords == single_thread_coords()
     &&& forall|b: u32|
         b < s.domain.buffers@.len() ==> {
             &&& ctx.params_u64.dom().contains(b)
@@ -204,13 +203,21 @@ fn read_rd(bank: &AddrBank, reg: Reg64) -> (res: Option<Word>)
     }
 }
 
-fn special(reg: SpecialReg) -> (n: u32)
+fn special(coords: ThreadCoords, reg: SpecialReg) -> (n: u32)
     ensures
-        n == spec_read_special(single_thread_coords(), reg),
+        n == spec_read_special(coords, reg),
 {
     match reg {
-        SpecialReg::NCtaIdX | SpecialReg::NCtaIdY | SpecialReg::NCtaIdZ => 1,
-        _ => 0,
+        SpecialReg::TidX => coords.tid_x,
+        SpecialReg::TidY => coords.tid_y,
+        SpecialReg::TidZ => coords.tid_z,
+        SpecialReg::LaneId => coords.lane_id,
+        SpecialReg::CtaIdX => coords.cta_x,
+        SpecialReg::CtaIdY => coords.cta_y,
+        SpecialReg::CtaIdZ => coords.cta_z,
+        SpecialReg::NCtaIdX => coords.ncta_x,
+        SpecialReg::NCtaIdY => coords.ncta_y,
+        SpecialReg::NCtaIdZ => coords.ncta_z,
     }
 }
 
@@ -262,9 +269,10 @@ fn add(s: &OpSpec, a: Word, b: Word) -> (res: Option<Word>)
 fn wide(a: u32, b: u32) -> (n: u64)
     ensures
         n == spec_wrap64(a * b),
+        n == a * b <= 18446744065119617025,
 {
     proof {
-        assert(0 <= a * b < 18446744073709551616) by (nonlinear_arith)
+        assert(0 <= a * b <= 18446744065119617025) by (nonlinear_arith)
             requires
                 0 <= a <= 4294967295,
                 0 <= b <= 4294967295,
@@ -272,6 +280,38 @@ fn wide(a: u32, b: u32) -> (n: u64)
         vstd::arithmetic::div_mod::lemma_small_mod((a * b) as nat, 18446744073709551616);
     }
     a as u64 * b as u64
+}
+
+/// PTX explicitly keeps the low word. Compute in u64 before reducing; even
+/// (2^32 - 1)^2 + (2^32 - 1) fits. Pointer arithmetic remains checked separately.
+fn low(n: u64) -> (word: u32)
+    ensures
+        word == spec_wrap32(n as int),
+{
+    (n % 4294967296) as u32
+}
+
+fn difference(a: u32, b: u32) -> (word: u32)
+    ensures
+        word == spec_wrap32(a - b),
+{
+    low(4294967296 + a as u64 - b as u64)
+}
+
+fn operands(bank: &AddrBank, lhs: Reg32, rhs: U32Operand) -> (pair: Option<(u32, u32)>)
+    ensures
+        pair is Some ==> {
+            let (a, b) = pair->Some_0;
+            &&& lhs.id < bank.r@.len() && bank.r@[lhs.id as int] == Some(a)
+            &&& match rhs {
+                U32Operand::Imm { val } => b == val,
+                U32Operand::Reg { reg } => reg.id < bank.r@.len() && bank.r@[reg.id as int] == Some(
+                    b,
+                ),
+            }
+        },
+{
+    Some((read_r(bank, U32Operand::Reg { reg: lhs })?, read_r(bank, rhs)?))
 }
 
 fn write_r(s: &OpSpec, bank: &mut AddrBank, dst: Reg32, n: u32) -> (ok: bool)
@@ -316,12 +356,13 @@ pub closed spec fn transfer(
     s: &OpSpec,
     before: &AddrBank,
     after: &AddrBank,
+    coords: ThreadCoords,
     inst: KernelInst,
 ) -> bool {
     &&& !(inst is LdGlobalF32 || inst is StGlobalF32)
     &&& forall|v: IdealValues, pre: ThreadState| #[trigger] ideal_transfer(inst, pre, v) == Some(v)
     &&& forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
-        represented(s, before, ctx, pre) && bases(s, ctx) ==> {
+        represented(s, before, ctx, pre) && bases(s, ctx) && ctx.coords == coords ==> {
             let result = spec_exec_inst(inst, ctx, pre);
             &&& result is Ok
             &&& represented(s, after, ctx, result->Ok_0)
@@ -337,12 +378,14 @@ pub(super) enum Issue {
 
 /// Read all sources before replacing the destination. Neither kind of
 /// rejection is an execution counterexample.
-pub(super) fn step(s: &OpSpec, bank: &mut AddrBank, inst: &KernelInst) -> (result: Result<
-    (),
-    Issue,
->)
+pub(super) fn step(
+    s: &OpSpec,
+    bank: &mut AddrBank,
+    coords: ThreadCoords,
+    inst: &KernelInst,
+) -> (result: Result<(), Issue>)
     ensures
-        result is Ok ==> transfer(s, old(bank), final(bank), *inst),
+        result is Ok ==> transfer(s, old(bank), final(bank), coords, *inst),
 {
     let resolved = match inst {
         KernelInst::LoadParamU64 { dst_rd, param_id } => {
@@ -351,18 +394,42 @@ pub(super) fn step(s: &OpSpec, bank: &mut AddrBank, inst: &KernelInst) -> (resul
             };
             write_rd(s, bank, *dst_rd, w)
         },
-        KernelInst::ReadSpecial { dst_r, reg } => write_r(s, bank, *dst_r, special(*reg)),
+        KernelInst::ReadSpecial { dst_r, reg } => write_r(s, bank, *dst_r, special(coords, *reg)),
         KernelInst::MovU32 { dst_r, src_u32 } => {
             let Some(n) = read_r(bank, *src_u32) else {
                 return Err(Issue::Unresolved);
             };
             write_r(s, bank, *dst_r, n)
         },
-        KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => {
-            let Some(a) = read_r(bank, U32Operand::Reg { reg: *lhs_r }) else {
+        KernelInst::AddU32 { dst_r, lhs_r, rhs_u32 } => {
+            let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
                 return Err(Issue::Unresolved);
             };
-            let Some(b) = read_r(bank, *rhs_u32) else {
+            write_r(s, bank, *dst_r, low(a as u64 + b as u64))
+        },
+        KernelInst::SubU32 { dst_r, lhs_r, rhs_u32 } => {
+            let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
+                return Err(Issue::Unresolved);
+            };
+            write_r(s, bank, *dst_r, difference(a, b))
+        },
+        KernelInst::MulLoU32 { dst_r, lhs_r, rhs_u32 } => {
+            let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
+                return Err(Issue::Unresolved);
+            };
+            write_r(s, bank, *dst_r, low(wide(a, b)))
+        },
+        KernelInst::MadLoU32 { dst_r, a_r, b_u32, c_r } => {
+            let Some((a, b)) = operands(bank, *a_r, *b_u32) else {
+                return Err(Issue::Unresolved);
+            };
+            let Some(c) = read_r(bank, U32Operand::Reg { reg: *c_r }) else {
+                return Err(Issue::Unresolved);
+            };
+            write_r(s, bank, *dst_r, low(wide(a, b) + c as u64))
+        },
+        KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => {
+            let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
                 return Err(Issue::Unresolved);
             };
             write_rd(s, bank, *dst_rd, Word::Integer(wide(a, b)))
@@ -412,9 +479,8 @@ pub proof fn lemma_step(
     requires
         static_f32(s),
         f32_binding(s, inp, params, ctx, mem),
-        ctx.coords == single_thread_coords(),
         represented(s, before, ctx, pre),
-        transfer(s, before, after, inst),
+        transfer(s, before, after, ctx.coords, inst),
     ensures
         !(inst is LdGlobalF32 || inst is StGlobalF32),
         ideal_transfer(inst, pre, v) == Some(v),
@@ -458,9 +524,8 @@ pub proof fn lemma_next(
     requires
         static_f32(s),
         f32_binding(s, inp, params, ctx, mem),
-        ctx.coords == single_thread_coords(),
         represented(s, before, ctx, pre),
-        transfer(s, before, after, inst),
+        transfer(s, before, after, ctx.coords, inst),
         pre.pc < lines.len(),
         lines[pre.pc as int] == (FlatPtxLine::Inst { inst }),
     ensures
@@ -488,6 +553,7 @@ pub proof fn lemma_next(
 } // verus!
 #[cfg(test)]
 mod tests {
+    use super::super::replay::unit_coords;
     use super::*;
     use verikernel_model::ir::KernelInst::*;
     use verimath_model::opspec::{Access, BufferDecl, Domain, Effects, Math, Mode, Numerics};
@@ -543,6 +609,7 @@ mod tests {
             step(
                 &s,
                 &mut bank,
+                unit_coords(),
                 &LoadParamU64 {
                     dst_rd: BASE,
                     param_id: 0
@@ -550,9 +617,9 @@ mod tests {
             ),
             Ok(())
         );
-        assert_eq!(step(&s, &mut bank, &advance(3)), Ok(()));
+        assert_eq!(step(&s, &mut bank, unit_coords(), &advance(3)), Ok(()));
         assert_eq!(cell(&bank, BASE), None);
-        assert_eq!(step(&s, &mut bank, &advance(1)), Ok(()));
+        assert_eq!(step(&s, &mut bank, unit_coords(), &advance(1)), Ok(()));
         assert_eq!(
             cell(&bank, BASE),
             Some(Cell {
@@ -560,9 +627,12 @@ mod tests {
                 index: 1
             })
         );
-        assert_eq!(step(&s, &mut bank, &advance(4)), Err(Issue::Unresolved));
         assert_eq!(
-            step(&s, &mut bank, &advance(u64::MAX - 3)),
+            step(&s, &mut bank, unit_coords(), &advance(4)),
+            Err(Issue::Unresolved)
+        );
+        assert_eq!(
+            step(&s, &mut bank, unit_coords(), &advance(u64::MAX - 3)),
             Err(Issue::Unresolved)
         );
     }
@@ -576,11 +646,15 @@ mod tests {
             lhs_r: R,
             rhs_u32: U32Operand::Imm { val: 4 },
         };
-        assert_eq!(step(&s, &mut bank, &product), Err(Issue::Unresolved));
+        assert_eq!(
+            step(&s, &mut bank, unit_coords(), &product),
+            Err(Issue::Unresolved)
+        );
         assert_eq!(
             step(
                 &s,
                 &mut bank,
+                unit_coords(),
                 &LoadParamU64 {
                     dst_rd: BASE,
                     param_id: 1
@@ -592,6 +666,7 @@ mod tests {
             step(
                 &s,
                 &mut bank,
+                unit_coords(),
                 &MovU32 {
                     dst_r: R,
                     src_u32: U32Operand::Imm { val: u32::MAX }
@@ -599,11 +674,12 @@ mod tests {
             ),
             Ok(())
         );
-        assert_eq!(step(&s, &mut bank, &product), Ok(()));
+        assert_eq!(step(&s, &mut bank, unit_coords(), &product), Ok(()));
         assert_eq!(
             step(
                 &s,
                 &mut bank,
+                unit_coords(),
                 &AddU64 {
                     dst_rd: TMP,
                     lhs_rd: TMP,
@@ -623,6 +699,7 @@ mod tests {
             step(
                 &s,
                 &mut bank,
+                unit_coords(),
                 &LoadParamU64 {
                     dst_rd: BASE,
                     param_id: 0
@@ -634,6 +711,7 @@ mod tests {
             step(
                 &s,
                 &mut bank,
+                unit_coords(),
                 &AddU64 {
                     dst_rd: BASE,
                     lhs_rd: BASE,
@@ -646,6 +724,7 @@ mod tests {
             step(
                 &s,
                 &mut bank,
+                unit_coords(),
                 &ReadSpecial {
                     dst_r: R,
                     reg: SpecialReg::NCtaIdZ
@@ -653,12 +732,13 @@ mod tests {
             ),
             Ok(())
         );
-        assert_eq!(step(&s, &mut bank, &product), Ok(()));
+        assert_eq!(step(&s, &mut bank, unit_coords(), &product), Ok(()));
         assert_eq!(cell(&bank, TMP), None);
         assert_eq!(
             step(
                 &s,
                 &mut bank,
+                unit_coords(),
                 &AddU64 {
                     dst_rd: BASE,
                     lhs_rd: BASE,
@@ -677,6 +757,187 @@ mod tests {
     }
 
     #[test]
+    fn all_special_registers_use_the_supplied_fields() {
+        let s = vectors();
+        let mut bank = empty(2, 0);
+        let coords = ThreadCoords {
+            tid_x: 32,
+            tid_y: 1,
+            tid_z: 2,
+            lane_id: 3,
+            cta_x: 4,
+            cta_y: 5,
+            cta_z: 6,
+            ncta_x: 7,
+            ncta_y: 8,
+            ncta_z: 9,
+        };
+        use SpecialReg::*;
+        for (reg, expected) in [
+            (TidX, 32),
+            (TidY, 1),
+            (TidZ, 2),
+            (LaneId, 3),
+            (CtaIdX, 4),
+            (CtaIdY, 5),
+            (CtaIdZ, 6),
+            (NCtaIdX, 7),
+            (NCtaIdY, 8),
+            (NCtaIdZ, 9),
+        ] {
+            assert_eq!(
+                step(&s, &mut bank, coords, &ReadSpecial { dst_r: R, reg }),
+                Ok(())
+            );
+            assert_eq!(bank.r[R.id as usize], Some(expected));
+        }
+    }
+
+    #[test]
+    fn low_word_arithmetic_reads_all_sources_before_overwriting() {
+        let s = vectors();
+        let mut bank = empty(2, 0);
+        let reg = U32Operand::Reg { reg: R };
+        let imm = |val| U32Operand::Imm { val };
+        for (inst, expected) in [
+            (
+                MovU32 {
+                    dst_r: R,
+                    src_u32: imm(u32::MAX - 1),
+                },
+                u32::MAX - 1,
+            ),
+            (
+                AddU32 {
+                    dst_r: R,
+                    lhs_r: R,
+                    rhs_u32: imm(1),
+                },
+                u32::MAX,
+            ),
+            (
+                MadLoU32 {
+                    dst_r: R,
+                    a_r: R,
+                    b_u32: reg,
+                    c_r: R,
+                },
+                0,
+            ),
+            (
+                SubU32 {
+                    dst_r: R,
+                    lhs_r: R,
+                    rhs_u32: imm(1),
+                },
+                u32::MAX,
+            ),
+            (
+                AddU32 {
+                    dst_r: R,
+                    lhs_r: R,
+                    rhs_u32: reg,
+                },
+                u32::MAX - 1,
+            ),
+            (
+                MulLoU32 {
+                    dst_r: R,
+                    lhs_r: R,
+                    rhs_u32: reg,
+                },
+                4,
+            ),
+            (
+                MadLoU32 {
+                    dst_r: R,
+                    a_r: R,
+                    b_u32: imm(33),
+                    c_r: R,
+                },
+                136,
+            ),
+            (
+                MulLoU32 {
+                    dst_r: R,
+                    lhs_r: R,
+                    rhs_u32: imm(2),
+                },
+                272,
+            ),
+            (
+                SubU32 {
+                    dst_r: R,
+                    lhs_r: R,
+                    rhs_u32: reg,
+                },
+                0,
+            ),
+        ] {
+            assert_eq!(step(&s, &mut bank, unit_coords(), &inst), Ok(()));
+            assert_eq!(bank.r[R.id as usize], Some(expected));
+        }
+    }
+
+    #[test]
+    fn missing_operands_are_not_zeros_or_unsupported_opcodes() {
+        let s = vectors();
+        let mut bank = empty(2, 0);
+        let undef = Reg32 { id: 0 };
+        let one = U32Operand::Imm { val: 1 };
+        step(
+            &s,
+            &mut bank,
+            unit_coords(),
+            &MovU32 {
+                dst_r: R,
+                src_u32: one,
+            },
+        )
+        .unwrap();
+        for inst in [
+            AddU32 {
+                dst_r: R,
+                lhs_r: undef,
+                rhs_u32: one,
+            },
+            SubU32 {
+                dst_r: R,
+                lhs_r: R,
+                rhs_u32: U32Operand::Reg { reg: undef },
+            },
+            MulLoU32 {
+                dst_r: R,
+                lhs_r: R,
+                rhs_u32: U32Operand::Reg {
+                    reg: Reg32 { id: 2 },
+                },
+            },
+            MadLoU32 {
+                dst_r: R,
+                a_r: R,
+                b_u32: one,
+                c_r: undef,
+            },
+        ] {
+            assert_eq!(
+                step(&s, &mut bank, unit_coords(), &inst),
+                Err(Issue::Unresolved)
+            );
+            assert_eq!(bank.r[R.id as usize], Some(1));
+        }
+        let min = MinU32 {
+            dst_r: R,
+            lhs_r: R,
+            rhs_r: R,
+        };
+        assert_eq!(
+            step(&s, &mut bank, unit_coords(), &min),
+            Err(Issue::Unsupported)
+        );
+    }
+
+    #[test]
     fn foreign_parameters_and_registers_are_not_rebound() {
         let s = vectors();
         let mut bank = empty(1, 1);
@@ -684,6 +945,7 @@ mod tests {
             step(
                 &s,
                 &mut bank,
+                unit_coords(),
                 &LoadParamU64 {
                     dst_rd: TMP,
                     param_id: 2
@@ -695,6 +957,7 @@ mod tests {
             step(
                 &s,
                 &mut bank,
+                unit_coords(),
                 &LoadParamU64 {
                     dst_rd: BASE,
                     param_id: 0
@@ -706,6 +969,7 @@ mod tests {
             step(
                 &s,
                 &mut bank,
+                unit_coords(),
                 &MovU32 {
                     dst_r: Reg32 { id: 0 },
                     src_u32: U32Operand::Reg { reg: R }

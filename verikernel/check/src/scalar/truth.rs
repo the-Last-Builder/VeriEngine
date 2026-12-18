@@ -51,7 +51,7 @@ proof fn lemma_execution(
     requires
         spec_valid(s),
         static_f32(s),
-        r.returned(s, p, l),
+        r.returned(s, p, l, single_thread_coords()),
         coverage::covered(s, r.writes@),
         outputs::verified(s, r.writes@, r.values@),
         kernel_binding(s, l, inp, ctx, mem),
@@ -84,7 +84,7 @@ pub proof fn lemma_satisfied(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, r: &
         static_f32(s),
         f32_launch_valid(s, l),
         kernel_program_valid(p, l),
-        r.returned(s, p, l),
+        r.returned(s, p, l, single_thread_coords()),
         coverage::covered(s, r.writes@),
         outputs::verified(s, r.writes@, r.values@),
     ensures
@@ -182,14 +182,14 @@ pub proof fn lemma_missing_store(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, 
         spec_valid(s),
         static_f32(s),
         f32_launch_valid(s, l),
-        r.returned(s, p, l),
+        r.returned(s, p, l, single_thread_coords()),
         coverage::required(s, c),
         !r.writes@.contains(c),
     ensures
         missing_store(s, p, l, c, r.steps as nat),
         !kernel_satisfies_spec(s, p, l),
 {
-    hide(kernel_binding);
+    hide(f32_binding);
     hide(kernel_satisfies_spec);
     hide(spec_trace_ends);
     hide(ideal_outputs_match);
@@ -252,7 +252,7 @@ pub proof fn lemma_disagreement(
         spec_valid(s),
         static_f32(s),
         f32_launch_valid(s, l),
-        r.returned(s, p, l),
+        r.returned(s, p, l, single_thread_coords()),
         coverage::covered(s, r.writes@),
         disagreement::mismatch(s, oi, c, r.writes@, r.values@),
     ensures
@@ -265,7 +265,7 @@ pub proof fn lemma_disagreement(
     hide(ideal_after);
     hide(image::represented);
     hide(ideal_image_matches);
-    hide(kernel_binding);
+    hide(f32_binding);
     hide(spec_trace_ends);
     let inp = static_f32_zero_input(s);
     lemma_realization(s, l, &inp);

@@ -5,9 +5,10 @@ use super::guidance::Guide;
 use super::{address, coverage, float::Float, image, memory, registers, Prepared};
 use verikernel_model::counted_loop::*;
 use verikernel_model::effects::*;
+use verikernel_model::geometry::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
-use verikernel_model::launch::CoreLaunch;
+use verikernel_model::launch::{CoreLaunch, DimExpr};
 use verikernel_model::operational::{prefix::*, *};
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::domain::*;
@@ -17,6 +18,62 @@ use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
 verus! {
+
+pub(super) fn unit_coords() -> (c: ThreadCoords)
+    ensures
+        c == single_thread_coords(),
+{
+    ThreadCoords {
+        tid_x: 0,
+        tid_y: 0,
+        tid_z: 0,
+        lane_id: 0,
+        cta_x: 0,
+        cta_y: 0,
+        cta_z: 0,
+        ncta_x: 1,
+        ncta_y: 1,
+        ncta_z: 1,
+    }
+}
+
+/// Reject symbolic and out-of-range dimensions before multiplying or narrowing.
+/// Lane numbers restart at each CTA, including after a partial warp.
+pub(super) fn coordinates(l: &CoreLaunch, t: u64) -> (out: Option<ThreadCoords>)
+    ensures
+        out is Some <==> grid_geometry(l) && t < grid_threads(l),
+        out is Some ==> out == Some(thread_coords(l, t as nat)),
+{
+    let DimExpr::Const { val: count } = l.grid[0] else {
+        return None;
+    };
+    let b = l.block[0] as u64;
+    if count == 0 || count > 2_147_483_647 || b == 0 || b > 1024 || l.block[1] != 1 || l.block[2]
+        != 1 || !matches!(l.grid[1], DimExpr::Const { val: 1 })
+        || !matches!(l.grid[2], DimExpr::Const { val: 1 }) {
+        return None;
+    }
+    proof {
+        assert(grid_geometry(l));
+        lemma_grid_threads(l);
+    }
+    if t >= count * b {
+        return None;
+    }
+    proof {
+        lemma_thread_coords(l, t as nat);
+    }
+    let tid = t % b;
+    Some(
+        ThreadCoords {
+            tid_x: tid as u32,
+            lane_id: (tid % 32) as u32,
+            cta_x: (t / b) as u32,
+            ncta_x: count as u32,
+            ..unit_coords()
+        },
+    )
+}
 
 /// A stopped replay has not established a counterexample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,9 +102,16 @@ pub struct Run {
 }
 
 impl Run {
-    pub open spec fn returned(&self, s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
+    pub open spec fn returned(
+        &self,
+        s: &OpSpec,
+        p: &KernelProgram,
+        l: &CoreLaunch,
+        coords: ThreadCoords,
+    ) -> bool {
         forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-            kernel_binding(s, l, &inp, ctx, mem) ==> {
+            f32_binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch
+                && ctx.coords == coords ==> {
                 let n = self.steps as nat;
                 let lines = kernel_lines(p);
                 let init = spec_initial_state_for_program(p, mem);
@@ -80,9 +144,17 @@ impl State {
         &&& coverage::tracking(s, inp, ctx, events, self.writes@)
     }
 
-    spec fn prefix(&self, s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, n: nat) -> bool {
+    spec fn prefix(
+        &self,
+        s: &OpSpec,
+        p: &KernelProgram,
+        l: &CoreLaunch,
+        coords: ThreadCoords,
+        n: nat,
+    ) -> bool {
         forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-            kernel_binding(s, l, &inp, ctx, mem) ==> {
+            f32_binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch
+                && ctx.coords == coords ==> {
                 let lines = kernel_lines(p);
                 let init = spec_initial_state_for_program(p, mem);
                 let pre = spec_trace_state_after(lines, ctx, init, n);
@@ -101,8 +173,8 @@ impl State {
             }
     }
 
-    spec fn transfer(&self, s: &OpSpec, t: &State, inst: KernelInst) -> bool {
-        ||| (address::transfer(s, &self.addr, &t.addr, inst) && self.bank@ == t.bank@
+    spec fn transfer(&self, s: &OpSpec, t: &State, coords: ThreadCoords, inst: KernelInst) -> bool {
+        ||| (address::transfer(s, &self.addr, &t.addr, coords, inst) && self.bank@ == t.bank@
             && self.writes@ == t.writes@ && self.values@ == t.values@)
         ||| (registers::transfer(self.bank@, t.bank@, inst) && self.addr == t.addr && self.writes@
             == t.writes@ && self.values@ == t.values@)
@@ -119,9 +191,10 @@ impl State {
         ) && self.addr == t.addr)
     }
 
-    fn advance(&mut self, s: &OpSpec, inst: &KernelInst, pc: usize) -> (out: Result<(), Stop>)
+    fn advance(&mut self, s: &OpSpec, coords: ThreadCoords, inst: &KernelInst, pc: usize) -> (out:
+        Result<(), Stop>)
         ensures
-            out is Ok ==> old(self).transfer(s, final(self), *inst),
+            out is Ok ==> old(self).transfer(s, final(self), coords, *inst),
     {
         match inst {
             KernelInst::LdGlobalF32 { .. } | KernelInst::StGlobalF32 { .. } => {
@@ -142,7 +215,7 @@ impl State {
                 }
             },
             _ => {
-                match address::step(s, &mut self.addr, inst) {
+                match address::step(s, &mut self.addr, coords, inst) {
                     Ok(()) => {},
                     Err(address::Issue::Unresolved) => return Err(Stop::Address { pc }),
                     Err(address::Issue::Unsupported) => return Err(Stop::Unsupported { pc }),
@@ -170,9 +243,9 @@ proof fn lemma_step(
 )
     requires
         static_f32(s),
-        kernel_binding(s, l, inp, ctx, mem),
+        f32_binding(s, inp, l.params@, ctx, mem),
         a.represents(s, inp, ctx, pre, v, events),
-        a.transfer(s, b, inst),
+        a.transfer(s, b, ctx.coords, inst),
         pre.pc < lines.len(),
         lines[pre.pc as int] == (FlatPtxLine::Inst { inst }),
     ensures
@@ -255,7 +328,13 @@ proof fn lemma_step(
     }
 }
 
-proof fn lemma_initial(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, a: &State)
+proof fn lemma_initial(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    coords: ThreadCoords,
+    a: &State,
+)
     requires
         static_f32(s),
         address::blank(&a.addr, p.reg_r_count, p.reg_rd_count),
@@ -263,7 +342,7 @@ proof fn lemma_initial(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, a: &State)
         a.writes@ == Seq::<Cell>::empty(),
         a.values@ == Seq::<Float>::empty(),
     ensures
-        a.prefix(s, p, l, 0),
+        a.prefix(s, p, l, coords, 0),
 {
     hide(f32_binding);
     hide(spec_step);
@@ -271,7 +350,8 @@ proof fn lemma_initial(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, a: &State)
     hide(image::represented);
     hide(registers::represented);
     assert forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-        kernel_binding(s, l, &inp, ctx, mem) implies {
+        f32_binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch && ctx.coords
+            == coords implies {
         let lines = kernel_lines(p);
         let init = spec_initial_state_for_program(p, mem);
         &&& next_prefix(lines, ctx, init, 0, init)
@@ -290,6 +370,7 @@ proof fn lemma_advance(
     s: &OpSpec,
     p: &KernelProgram,
     l: &CoreLaunch,
+    coords: ThreadCoords,
     a: &State,
     b: &State,
     n: nat,
@@ -297,14 +378,14 @@ proof fn lemma_advance(
 )
     requires
         static_f32(s),
-        a.prefix(s, p, l, n),
-        a.transfer(s, b, inst),
+        a.prefix(s, p, l, coords, n),
+        a.transfer(s, b, coords, inst),
         n < kernel_lines(p).len(),
         kernel_lines(p)[n as int] == (FlatPtxLine::Inst { inst }),
     ensures
-        b.prefix(s, p, l, n + 1),
+        b.prefix(s, p, l, coords, n + 1),
 {
-    hide(kernel_binding);
+    hide(f32_binding);
     hide(State::represents);
     hide(spec_step);
     hide(ideal_step);
@@ -312,7 +393,8 @@ proof fn lemma_advance(
     hide(next_prefix);
     let lines = kernel_lines(p);
     assert forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-        kernel_binding(s, l, &inp, ctx, mem) implies {
+        f32_binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch && ctx.coords
+            == coords implies {
         let init = spec_initial_state_for_program(p, mem);
         let post = spec_trace_state_after(lines, ctx, init, n + 1);
         let u = ideal_after(lines, ctx, init, n + 1);
@@ -338,25 +420,34 @@ proof fn lemma_advance(
     }
 }
 
-proof fn lemma_return(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, a: &State, n: nat, r: &Run)
+proof fn lemma_return(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    coords: ThreadCoords,
+    a: &State,
+    n: nat,
+    r: &Run,
+)
     requires
-        a.prefix(s, p, l, n),
+        a.prefix(s, p, l, coords, n),
         n < kernel_lines(p).len(),
         kernel_lines(p)[n as int] is Ret,
         r.steps == n,
         r.writes@ == a.writes@,
         r.values@ == a.values@,
     ensures
-        r.returned(s, p, l),
+        r.returned(s, p, l, coords),
 {
-    hide(kernel_binding);
+    hide(f32_binding);
     hide(spec_trace_events);
     hide(coverage::tracking);
     hide(image::represented);
     hide(next_prefix);
     let lines = kernel_lines(p);
     assert forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-        kernel_binding(s, l, &inp, ctx, mem) implies {
+        f32_binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch && ctx.coords
+            == coords implies {
         let init = spec_initial_state_for_program(p, mem);
         let end = spec_trace_state_after(lines, ctx, init, n);
         let events = spec_collect_trace_events(lines, ctx, init, n);
@@ -373,13 +464,16 @@ proof fn lemma_return(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, a: &State, 
 
 /// Follow the emitted line order, including Ret. No actual addresses, initial
 /// register values or concrete floating-point outcomes are supplied by the caller.
-pub(super) fn replay(guide: &mut Guide, k: &Prepared) -> (out: Result<Run, Stop>)
+pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords) -> (out: Result<
+    Run,
+    Stop,
+>)
     requires
         old(guide).sound(&k.contract),
     ensures
         final(guide).sound(&k.contract),
         out is Ok && static_f32(&k.contract) && k.module.lines@ == kernel_lines(&k.program)
-            ==> out->Ok_0.returned(&k.contract, &k.program, &k.launch),
+            ==> out->Ok_0.returned(&k.contract, &k.program, &k.launch, coords),
 {
     let p = &k.program;
     let s = &k.contract;
@@ -395,7 +489,7 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared) -> (out: Result<Run, Stop>
     };
     proof {
         if static_f32(s) {
-            lemma_initial(s, p, &k.launch, &a);
+            lemma_initial(s, p, &k.launch, coords, &a);
         }
     }
     let mut pc = 0usize;
@@ -406,18 +500,24 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared) -> (out: Result<Run, Stop>
             lines == &k.module.lines,
             pc <= lines.len(),
             guide.sound(s),
-            static_f32(s) && lines@ == kernel_lines(p) ==> a.prefix(s, p, &k.launch, pc as nat),
+            static_f32(s) && lines@ == kernel_lines(p) ==> a.prefix(
+                s,
+                p,
+                &k.launch,
+                coords,
+                pc as nat,
+            ),
         decreases lines.len() - pc,
     {
         let ghost before = a;
         match &lines[pc] {
             FlatPtxLine::Inst { inst } => {
-                if let Err(stop) = a.advance(s, inst, pc) {
+                if let Err(stop) = a.advance(s, coords, inst, pc) {
                     return Err(stop);
                 }
                 proof {
                     if static_f32(s) && lines@ == kernel_lines(p) {
-                        lemma_advance(s, p, &k.launch, &before, &a, pc as nat, *inst);
+                        lemma_advance(s, p, &k.launch, coords, &before, &a, pc as nat, *inst);
                     }
                 }
                 guide.observe(s, pc, &a.bank);
@@ -426,7 +526,7 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared) -> (out: Result<Run, Stop>
                 let r = Run { steps: pc, writes: a.writes, values: a.values };
                 proof {
                     if static_f32(s) && lines@ == kernel_lines(p) {
-                        lemma_return(s, p, &k.launch, &before, pc as nat, &r);
+                        lemma_return(s, p, &k.launch, coords, &before, pc as nat, &r);
                     }
                 }
                 return Ok(r);
@@ -439,3 +539,79 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared) -> (out: Result<Run, Stop>
 }
 
 } // verus!
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verikernel_model::launch::TargetArch;
+
+    fn grid(ctas: u64, block: u32) -> CoreLaunch {
+        CoreLaunch {
+            entry_name: b"copy".to_vec(),
+            target_arch: TargetArch::Sm90a,
+            block: [block, 1, 1],
+            grid: [
+                DimExpr::Const { val: ctas },
+                DimExpr::Const { val: 1 },
+                DimExpr::Const { val: 1 },
+            ],
+            static_smem_bytes: 0,
+            dynamic_smem_bytes: 0,
+            max_smem_limit: 0,
+            maxnreg: None,
+            params: vec![],
+            tensor_maps: vec![],
+            shared_regions: vec![],
+        }
+    }
+
+    #[test]
+    fn partial_warps_restart_in_each_cta() {
+        let l = grid(2, 33);
+        for (t, cta, tid, lane) in [
+            (31, 0, 31, 31),
+            (32, 0, 32, 0),
+            (33, 1, 0, 0),
+            (65, 1, 32, 0),
+        ] {
+            let c = coordinates(&l, t).unwrap();
+            assert_eq!((c.ncta_x, c.cta_x, c.tid_x, c.lane_id), (2, cta, tid, lane));
+        }
+        assert_eq!(coordinates(&l, 66), None);
+    }
+
+    #[test]
+    fn full_grid_uses_wide_thread_ordinals() {
+        let l = grid(2_147_483_647, 1024);
+        let end = 2_147_483_647u64 * 1024;
+        let last = coordinates(&l, end - 1).unwrap();
+        assert_eq!(
+            (last.ncta_x, last.cta_x, last.tid_x, last.lane_id),
+            (2_147_483_647, 2_147_483_646, 1023, 31)
+        );
+        assert_eq!(coordinates(&l, end), None);
+        assert_eq!(coordinates(&l, u64::MAX), None);
+    }
+
+    #[test]
+    fn invalid_geometry_does_not_truncate_or_divide_by_zero() {
+        for (count, block) in [
+            (0, 1),
+            (1, 0),
+            (1, 1025),
+            (2_147_483_648, 1),
+            (4_294_967_297, 1),
+            (u64::MAX, u32::MAX),
+        ] {
+            assert_eq!(coordinates(&grid(count, block), 0), None);
+        }
+        let mut l = grid(1, 1);
+        l.grid[0] = DimExpr::Dim { dim_id: 0 };
+        assert_eq!(coordinates(&l, 0), None);
+        let mut l = grid(1, 1);
+        l.grid[2] = DimExpr::Const { val: 2 };
+        assert_eq!(coordinates(&l, 0), None);
+        let mut l = grid(1, 1);
+        l.block[1] = 2;
+        assert_eq!(coordinates(&l, 0), None);
+    }
+}

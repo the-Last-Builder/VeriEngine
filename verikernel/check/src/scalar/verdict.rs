@@ -133,7 +133,7 @@ fn counterexample(guide: &mut Guide, k: &Prepared, r: &replay::Run, issue: outpu
         numerics_well_formed(&k.contract),
         f32_launch_valid(&k.contract, &k.launch),
         kernel_program_valid(&k.program, &k.launch),
-        r.returned(&k.contract, &k.program, &k.launch),
+        r.returned(&k.contract, &k.program, &k.launch, single_thread_coords()),
         coverage::covered(&k.contract, r.writes@),
     ensures
         w is Some ==> w->Some_0.refutes(&k.contract, &k.program, &k.launch),
@@ -195,7 +195,13 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
     ensures
         result.justified(s@, p@, l@),
 {
-    let r = match replay::replay(guide, &k) {
+    let Some(coords) = replay::coordinates(&k.launch, 0) else {
+        return Verdict::Inconclusive(
+            Pending::Preparation(PrepareError::Lower(LowerError::UnsupportedGrid { axis: 0 })),
+        );
+    };
+    assert(coords == single_thread_coords());
+    let r = match replay::replay(guide, &k, coords) {
         Ok(r) => r,
         Err(e) => return Verdict::Inconclusive(Pending::Execution(e)),
     };
