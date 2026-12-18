@@ -2,9 +2,9 @@
 //! before payment and again after the ticket is serviced. Local cuts only.
 use super::*;
 use crate::encoding::*;
-use crate::satisfaction::single_thread_coords;
+use crate::satisfaction;
 use crate::warp::rounds::words;
-use credit::{history::generation::suffix, Fragment, Ticket};
+use credit::{Fragment, Ticket};
 use std::sync::Arc;
 use tile::{
     binding::{self, Allocation, Descriptor},
@@ -106,7 +106,7 @@ proof fn transfer(
                     coords: ThreadCoords {
                         tid_x: a as u32,
                         lane_id: a as u32,
-                        ..single_thread_coords()
+                        ..satisfaction::single_thread_coords()
                     },
                     ..base
                 },
@@ -316,7 +316,7 @@ proof fn reports(d: Projection, w: Cut, f: Fragment)
     let release = attempt(d, paid, yes)->Some_0;
     assert(retry.outcome is Retry && release.outcome is Release && mixed.outcome is Divergent);
     let ts = mixed.live.xs[w.warp].group.warp.threads;
-    assert(ts[0].pc == 2 && ts[31].pc == 5 && !warp_ready(d.lines, ts));
+    assert(ts[0].pc == 2 && ts[31].pc == 5 && !warp::warp_ready(d.lines, ts));
     assert(mixed.ledger.phase.observed && !retry.ledger.phase.observed);
     assert(release.live.xs[w.warp].group.warp.threads[0].p =~= seq![Some(true), Some(false)]);
     assert(release.live.xs[w.warp].group.round == w.live.xs[w.warp].group.round + 6);

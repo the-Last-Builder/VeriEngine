@@ -4,15 +4,11 @@
 //! Neither an observation nor a unanimous exit establishes data visibility,
 //! scheduling justice, or permission to reuse the storage.
 use super::*;
-use crate::warp::warp_ready;
+use crate::warp;
 use phase::credit::{
     self,
     history::{
-        generation::{
-            complete, funded, reached,
-            reuse::{self, Visit},
-            Projection,
-        },
+        generation::{reuse::Visit, *},
         Step,
     },
     Ledger,
@@ -57,7 +53,7 @@ impl Cut {
         &&& c.coords.cta_x < grid_ctas(&d.launch) == c.coords.ncta_x
         &&& c.coords.cta_y == 0 && c.coords.cta_z == 0
         &&& c.coords.ncta_y == 1 && c.coords.ncta_z == 1
-        &&& rounds::full(u) && warp_ready(b.lines, u.threads)
+        &&& rounds::full(u) && warp::warp_ready(b.lines, u.threads)
         &&& forall|a: int| 0 <= a < 32 ==> (#[trigger] self.visit(a)).waiting(d)
         &&& funded(d, self.history) && 0 <= self.index <= self.history.len()
         &&& reached(d, self.history.take(self.index)) is Some
@@ -268,7 +264,7 @@ pub proof fn lemma_attempt(d: Projection, w: Cut, reports: Seq<bool>)
                 |
                     0 <= a < 32 ==> (#[trigger] ts[a]).pc == pc,
                 Outcome::Release => forall|a: int| 0 <= a < 32 ==> (#[trigger] ts[a]).pc == pc + 3,
-                Outcome::Divergent => !warp_ready(d.lines, ts) && exists|a: int, b: int|
+                Outcome::Divergent => !warp::warp_ready(d.lines, ts) && exists|a: int, b: int|
                     0 <= a < 32 && 0 <= b < 32 && (#[trigger] ts[a]).pc == pc && (
                     #[trigger] ts[b]).pc == pc + 3,
             }
@@ -321,7 +317,7 @@ pub proof fn lemma_attempt(d: Projection, w: Cut, reports: Seq<bool>)
             assert(w.visit(a).waiting(d));
             reveal(resolve_target);
         }
-        assert(warp_ready(d.lines, ts));
+        assert(warp::warp_ready(d.lines, ts));
     }
 }
 
