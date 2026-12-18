@@ -2,10 +2,9 @@
 //! at a divergent cut, not at kernel entry or a proof of publication.
 use super::*;
 use phase::credit::history::{
-    generation::{reached as replayed, Projection},
+    generation::{self, Projection},
     Step,
 };
-use producer::{lemma_produce, produce};
 
 verus! {
 
@@ -97,8 +96,8 @@ proof fn load_round(
             &&& d.launch == *l && d.placement == placement() && d.lines == b.lines
             &&& d.initial == phase::start(160, 1)
             &&& fixed(b)
-            &&& produce(d, b, cut(3, 5, 11), 1, 31, Seq::empty()) == Some(r)
-            &&& replayed(d, seq![r.step]) == Some(r.ledger)
+            &&& producer::produce(d, b, cut(3, 5, 11), 1, 31, Seq::empty()) == Some(r)
+            &&& generation::reached(d, seq![r.step]) == Some(r.ledger)
             &&& r.live == cut(4, 6, 12) && r.ledger.phase == d.initial
             &&& r.step == Step::Load(b.contexts[63], state(3), state(4))
         }),
@@ -126,10 +125,10 @@ proof fn load_round(
     fetched(op, inp, l, coords, 2, b.contexts[63], b.lines, 3);
     assert(spec_state_well_formed(state(5)));
     assert(producer::peers(b, z, 1, 31));
-    let first = produce(d, b, z, 1, 31, h);
+    let first = producer::produce(d, b, z, 1, 31, h);
     assert(first is Some);
     let r = first->Some_0;
-    lemma_produce(d, b, z, 1, 31, h, r);
+    producer::lemma_produce(d, b, z, 1, 31, h, r);
     assert(r.step == Step::Load(b.contexts[63], state(3), state(4)));
     assert(r.ledger.loads[0].ticket.issuer.tid_x == 63);
     assert(r.live.xs[1].group.warp.threads =~= cut(4, 6, 12).xs[1].group.warp.threads);
@@ -142,10 +141,10 @@ proof fn load_round(
     // Two instruction lanes are not a permitted peer round.
     assert(cut(3, 3, 11).xs[1].group.warp.threads[0] == state(3));
     assert(!producer::peers(b, cut(3, 3, 11), 1, 31));
-    assert(produce(d, b, cut(3, 3, 11), 1, 31, h) is None);
+    assert(producer::produce(d, b, cut(3, 3, 11), 1, 31, h) is None);
     // A valid adjacent object is not the one addressed by the instruction.
     let other = Projection { initial: phase::start(168, 1), ..d };
-    assert(produce(other, b, z, 1, 31, h) is None);
+    assert(producer::produce(other, b, z, 1, 31, h) is None);
     (d, r)
 }
 
@@ -187,17 +186,17 @@ proof fn consecutive(
         reveal(tile::request);
     }
     assert(producer::peers(b, r.live, 1, 31));
-    let next = produce(d, b, r.live, 1, 31, h.push(r.step));
+    let next = producer::produce(d, b, r.live, 1, 31, h.push(r.step));
     assert(next is Some);
     let t = next->Some_0;
-    lemma_produce(d, b, r.live, 1, 31, h.push(r.step), t);
+    producer::lemma_produce(d, b, r.live, 1, 31, h.push(r.step), t);
     assert(t.step == Step::Arrive(state(4), state(5)));
     assert(t.live.xs[1].group.warp.threads[0] == state(7));
     assert(t.live.xs[1].group.round == 13);
     assert(t.ledger.phase == (phase::Phase { pending: 0, debt: 16, ..d.initial }));
     assert(t.ledger.loads == r.ledger.loads);
     assert(h.push(r.step).push(t.step) =~= seq![r.step, t.step]);
-    assert(replayed(d, seq![r.step, t.step]) == Some(t.ledger));
+    assert(generation::reached(d, seq![r.step, t.step]) == Some(t.ledger));
 }
 
 } // verus!

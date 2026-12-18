@@ -3,7 +3,7 @@
 //! one. The two active V's differ, so swapping them preserves the ideal sum
 //! but not the pairing obligation.
 use super::*;
-use verimath_model::analysis::exponential::lemma_exp_zero;
+use verimath_model::analysis::exponential;
 use verimath_model::opspec::value::quantity::Quantity;
 use verimath_model::opspec::UnaryOp;
 
@@ -205,7 +205,7 @@ proof fn numerical()
     lemma_point(1real);
     lemma_point(0real);
     lemma_neg(u);
-    lemma_exp_zero();
+    exponential::lemma_exp_zero();
     lemma_mul_one(u);
     lemma_mul_zero(u);
     lemma_add_points(0real, 0real);
@@ -217,7 +217,7 @@ proof fn numerical()
     assert(xs.fold(1, 3, u) == (Totals { mass: u, numerator: u }));
     assert(xs.fold(1, 4, u) == (Totals { mass: Cut::point(2real), numerator: u }));
     assert(xs.active[2]);
-    lemma_normalized(xs, 1, 4, u);
+    sums::lemma_normalized(xs, 1, 4, u);
     lemma_div_points(1real, 2real);
     lemma_add_points(0.5real, 0real);
     lemma_add_points(1real, -0.5real);
@@ -362,7 +362,7 @@ proof fn paired(e: weighted::Environment)
     ) by {
         let f = seq![Value::Int(i), acc] + e.locals;
         leaves(e, f, i);
-        lemma_term(xs, i, z);
+        sums::lemma_term(xs, i, z);
         assert(i == 1 || i == 2 || i == 3);
     }
 }

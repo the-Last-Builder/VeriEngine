@@ -9,7 +9,7 @@ use crate::satisfaction::grouped::barrier::transaction::{
         self,
         history::{
             self,
-            generation::{complete, reached, Projection},
+            generation::{self, Projection},
             Step,
         },
     },
@@ -140,7 +140,7 @@ pub proof fn lemma_release(
 )
     requires
         a.request(g) == Some(q) && q.dtype == Storage::Bf16,
-        h.len() > 0 && h[0] == a.step() && complete(g, h),
+        h.len() > 0 && h[0] == a.step() && generation::complete(g, h),
         input_valid(&g.op, &g.inp),
         operation::interval(g, q, h, events, images),
         images[0].global == a.thread().mem,
@@ -186,7 +186,7 @@ pub proof fn lemma_release(
     hide(Fetch::thread);
     hide(Fetch::ctx);
     hide(Fetch::step);
-    hide(reached);
+    hide(generation::reached);
     hide(history::paid);
     hide(set_int_range);
     hide(service);
@@ -194,7 +194,7 @@ pub proof fn lemma_release(
     hide(credit::outstanding);
     hide(request);
     hide(Request::supported);
-    hide(complete);
+    hide(generation::complete);
     hide(input_valid);
     hide(finite);
     hide(lifetime::frame);
