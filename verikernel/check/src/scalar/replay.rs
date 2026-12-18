@@ -17,6 +17,8 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
+mod shuffle;
+
 verus! {
 
 pub(super) fn unit_coords() -> (c: ThreadCoords)
