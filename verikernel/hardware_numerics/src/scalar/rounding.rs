@@ -240,7 +240,7 @@ proof fn lemma_rat_abs(x: SpecRat)
     ;
 }
 
-proof fn lemma_rat_compare(a: SpecRat, b: SpecRat)
+pub proof fn lemma_rat_compare(a: SpecRat, b: SpecRat)
     requires
         rat_wf(a),
         rat_wf(b),
@@ -633,7 +633,7 @@ proof fn lemma_cell_error(b: int, x: SpecRat, negative_zero: bool)
     }
 }
 
-proof fn lemma_rat_add(a: SpecRat, b: SpecRat)
+pub proof fn lemma_rat_add(a: SpecRat, b: SpecRat)
     requires
         rat_wf(a),
         rat_wf(b),
@@ -650,7 +650,7 @@ proof fn lemma_rat_add(a: SpecRat, b: SpecRat)
     ;
 }
 
-proof fn lemma_rat_mul(a: SpecRat, b: SpecRat)
+pub proof fn lemma_rat_mul(a: SpecRat, b: SpecRat)
     requires
         rat_wf(a),
         rat_wf(b),
