@@ -2122,8 +2122,20 @@ mod tests {
             },
         );
         let bad = freeze_program(&p).unwrap();
-        assert!(matches!(verify(&s,&bad,&l,None).verdict,
-            Verdict::Inconclusive(Pending::Warp{ first_thread:32, stop:Stop::Barrier{pc,expected:Some(expected)} }) if expected != pc));
+        let guard = prepare(&s, &bad, &l)
+            .unwrap()
+            .module
+            .lines
+            .iter()
+            .position(|line| matches!(line, FlatPtxLine::BranchIf { .. }))
+            .unwrap();
+        assert!(matches!(
+            verify(&s, &bad, &l, None).verdict,
+            Verdict::Inconclusive(Pending::Warp {
+                first_thread: 32,
+                stop: Stop::Control { pc },
+            }) if pc == guard
+        ));
         p.body[1] = KernelStmt::Inst {
             site_id: 102,
             inst: ShrU32 {

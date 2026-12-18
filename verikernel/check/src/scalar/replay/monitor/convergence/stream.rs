@@ -1,44 +1,106 @@
-//! One copy of the decision stream per physical warpgroup. The first
-//! arriving warp extends it. Each peer must match at its own cursor.
+//! One decision sequence per participant set, one cursor per warp. The
+//! earliest warp extends the sequence. Later arrivals compare at their own
+//! cursors even if the leader has already started the next loop iteration.
 use super::*;
 
 verus! {
 
-struct Group {
-    decisions: Vec<Decision>,
-    positions: [usize; 4],
+spec fn index(scope: Scope, h: int) -> int {
+    match scope {
+        Scope::Block => 0,
+        Scope::Warpgroup => h / 4,
+    }
 }
 
-impl Group {
-    spec fn valid(&self) -> bool {
-        forall|i: int| 0 <= i < 4 ==> #[trigger] self.positions@[i] <= self.decisions@.len()
+pub(super) struct Series {
+    scope: Scope,
+    lists: Vec<Vec<Decision>>,
+    positions: [usize; 32],
+    warps: usize,
+}
+
+impl Series {
+    pub(super) closed spec fn scope(&self) -> Scope {
+        self.scope
     }
 
-    spec fn seen(&self, i: int) -> Seq<Decision> {
-        self.decisions@.take(self.positions@[i] as int)
+    pub(super) closed spec fn valid(&self, n: int) -> bool {
+        &&& self.warps == n <= 32
+        &&& self.lists.len() == (if self.scope() is Block {
+            1int
+        } else {
+            (n + 3) / 4
+        })
+        &&& forall|j: int|
+            0 <= j < n ==> #[trigger] self.positions@[j] <= self.lists@[index(
+                self.scope(),
+                j,
+            )]@.len()
     }
 
-    fn record(&mut self, i: usize, e: Decision) -> (ok: bool)
+    pub(super) closed spec fn seen(&self, h: int) -> Seq<Decision> {
+        self.lists@[index(self.scope(), h)]@.take(self.positions@[h] as int)
+    }
+
+    pub(super) fn empty(n: usize, scope: Scope) -> (out: Self)
         requires
-            old(self).valid(),
-            i < 4,
+            n <= 32,
+        ensures
+            out.valid(n as int),
+            out.scope() == scope,
+            forall|h: int| 0 <= h < n ==> #[trigger] out.seen(h) == seq![],
+    {
+        let count = match scope {
+            Scope::Block => 1,
+            Scope::Warpgroup => if n % 4 == 0 {
+                n / 4
+            } else {
+                n / 4 + 1
+            },
+        };
+        let mut lists = Vec::<Vec<Decision>>::with_capacity(count);
+        while lists.len() < count
+            invariant
+                lists.len() <= count,
+                forall|j: int| 0 <= j < lists.len() ==> (#[trigger] lists@[j])@.len() == 0,
+            decreases count - lists.len(),
+        {
+            lists.push(Vec::new());
+        }
+        let out = Self { scope, lists, positions: [0;32], warps: n };
+        assert forall|h: int| 0 <= h < n implies #[trigger] out.seen(h) == seq![] by {
+            assert(0 <= index(scope, h) < lists.len());
+            assert(out.seen(h) =~= seq![]);
+        }
+        out
+    }
+
+    fn append(&mut self, i: usize, e: Decision) -> (ok: bool)
+        requires
+            old(self).valid(old(self).warps as int),
+            i < old(self).warps,
         ensures
             ok ==> {
-                &&& final(self).valid()
+                &&& final(self).scope() == old(self).scope()
+                &&& final(self).valid(old(self).warps as int)
                 &&& forall|j: int|
-                    0 <= j < 4 ==> #[trigger] final(self).seen(j) == (if j == i {
+                    0 <= j < old(self).warps ==> #[trigger] final(self).seen(j) == (if j == i {
                         old(self).seen(j).push(e)
                     } else {
                         old(self).seen(j)
                     })
             },
     {
+        let key = match self.scope {
+            Scope::Block => 0,
+            Scope::Warpgroup => i / 4,
+        };
         let pos = self.positions[i];
-        if pos == self.decisions.len() {
-            self.decisions.push(e);
-            self.positions[i] = self.decisions.len();
+        if pos == self.lists[key].len() {
+            self.lists[key].push(e);
+            self.positions[i] = self.lists[key].len();
         } else {
-            let a = self.decisions[pos];
+            let a = self.lists[key][pos];
             if a.pc != e.pc || match (a.predicate, e.predicate) {
                 (Some(b), Some(c)) => b != c,
                 (None, None) => false,
@@ -48,11 +110,13 @@ impl Group {
             }
             self.positions[i] = pos + 1;
         }
-        assert forall|j: int| 0 <= j < 4 implies #[trigger] self.seen(j) == (if j == i {
+        assert forall|j: int| 0 <= j < self.warps implies #[trigger] self.seen(j) == (if j == i {
             old(self).seen(j).push(e)
         } else {
             old(self).seen(j)
         }) by {
+            assert(0 <= index(self.scope(), j) < self.lists.len());
+            assert(old(self).positions@[j] <= old(self).lists@[index(self.scope(), j)]@.len());
             if j == i {
                 assert(self.seen(j) =~= old(self).seen(j).push(e));
             } else {
@@ -60,56 +124,6 @@ impl Group {
             }
         }
         true
-    }
-}
-
-pub(in crate::scalar::replay::monitor) struct Decisions {
-    groups: Vec<Group>,
-    warps: usize,
-}
-
-impl Decisions {
-    pub(in crate::scalar::replay::monitor) closed spec fn valid(&self, n: int) -> bool {
-        &&& self.warps == n
-        &&& self.groups.len() == (n + 3) / 4
-        &&& forall|j: int| 0 <= j < self.groups.len() ==> (#[trigger] self.groups@[j]).valid()
-    }
-
-    pub(super) closed spec fn seen(&self, h: int) -> Seq<Decision> {
-        self.groups@[h / 4].seen(h % 4)
-    }
-
-    pub(super) fn empty(n: usize) -> (out: Self)
-        ensures
-            out.valid(n as int),
-            forall|h: int| 0 <= h < n ==> #[trigger] out.seen(h) == seq![],
-    {
-        let count = if n % 4 == 0 {
-            n / 4
-        } else {
-            n / 4 + 1
-        };
-        let mut groups = Vec::<Group>::with_capacity(count);
-        while groups.len() < count
-            invariant
-                groups.len() <= count == (n + 3) / 4,
-                forall|j: int|
-                    0 <= j < groups.len() ==> {
-                        let g = #[trigger] groups@[j];
-                        &&& g.valid()
-                        &&& g.decisions@.len() == 0
-                    },
-            decreases count - groups.len(),
-        {
-            groups.push(Group { decisions: Vec::new(), positions: [0;4] });
-        }
-        let out = Self { groups, warps: n };
-        assert forall|h: int| 0 <= h < n implies #[trigger] out.seen(h) == seq![] by {
-            assert(0 <= h / 4 < groups.len());
-            assert(groups@[h / 4].positions@[h % 4] == 0);
-            assert(out.seen(h) =~= seq![]);
-        }
-        out
     }
 
     pub(super) fn record(
@@ -124,6 +138,7 @@ impl Decisions {
             g + n <= count,
         ensures
             ok ==> {
+                &&& final(self).scope() == old(self).scope()
                 &&& final(self).valid(count)
                 &&& forall|h: int|
                     0 <= h < count ==> #[trigger] final(self).seen(h) == (if g <= h < g + n {
@@ -137,6 +152,7 @@ impl Decisions {
         while i < g + n
             invariant
                 g <= i <= g + n <= self.warps,
+                self.scope() == old(self).scope(),
                 self.valid(old(self).warps as int),
                 forall|h: int|
                     0 <= h < self.warps ==> #[trigger] self.seen(h) == (if g <= h < i {
@@ -146,23 +162,8 @@ impl Decisions {
                     }),
             decreases g + n - i,
         {
-            let ghost before = *self;
-            if !self.groups[i / 4].record(i % 4, e) {
+            if !self.append(i, e) {
                 return false;
-            }
-            assert forall|h: int| 0 <= h < self.warps implies #[trigger] self.seen(h) == (if g <= h
-                < i + 1 {
-                old(self).seen(h).push(e)
-            } else {
-                old(self).seen(h)
-            }) by {
-                assert(0 <= h / 4 < self.groups.len());
-                assert(h == i <==> h / 4 == i / 4 && h % 4 == i % 4);
-                assert(self.seen(h) == if h == i {
-                    before.seen(h).push(e)
-                } else {
-                    before.seen(h)
-                });
             }
             i += 1;
         }
@@ -179,8 +180,7 @@ impl Decisions {
     }
 
     spec fn same_position(&self, h: int) -> bool {
-        let group = self.groups@[h / 4];
-        group.positions@[h % 4] == group.positions@[0]
+        self.positions@[h] == self.positions@[guards::leader(self.scope(), h)]
     }
 
     pub(super) fn agreed(&self, Ghost(count): Ghost<int>) -> (yes: bool)
@@ -188,28 +188,32 @@ impl Decisions {
             self.valid(count),
         ensures
             yes ==> forall|h: int|
-                0 <= h < count ==> #[trigger] self.seen(h) == self.seen(warpgroup::leader(h)),
+                0 <= h < count ==> #[trigger] self.seen(h) == self.seen(
+                    guards::leader(self.scope(), h),
+                ),
     {
         let mut h = 0usize;
         while h < self.warps
             invariant
-                h <= self.warps,
-                self.valid(self.warps as int),
+                h <= self.warps <= 32,
                 forall|j: int| 0 <= j < h ==> #[trigger] self.same_position(j),
             decreases self.warps - h,
         {
-            let group = &self.groups[h / 4];
-            if group.positions[h % 4] != group.positions[0] {
+            let leader = match self.scope {
+                Scope::Block => 0,
+                Scope::Warpgroup => (h / 4) * 4,
+            };
+            if self.positions[h] != self.positions[leader] {
                 return false;
             }
             assert(self.same_position(h as int));
             h += 1;
         }
         assert forall|j: int| 0 <= j < count implies #[trigger] self.seen(j) == self.seen(
-            warpgroup::leader(j),
+            guards::leader(self.scope(), j),
         ) by {
             assert(self.same_position(j));
-            assert(warpgroup::leader(j) / 4 == j / 4 && warpgroup::leader(j) % 4 == 0);
+            assert(index(self.scope(), guards::leader(self.scope(), j)) == index(self.scope(), j));
         }
         true
     }
