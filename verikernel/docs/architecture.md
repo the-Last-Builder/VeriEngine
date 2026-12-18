@@ -87,6 +87,19 @@ For fixed or adaptive requests, [conditional visibility](../ptx_semantics/src/ha
 
 The private [vector copy proof](../certified/src/effects_tests/copy/vector.rs) assumes an F32 binding and one element per launched thread. With a matching CTA stride and at most 2³² threads, each thread loads its own input at step 7, stores the same bits at step 10 and returns at step 11. Local permission alone cannot exclude collisions: with two CTAs of 33 threads and stride 32, threads 32 and 33 both store to element 32. The [binding construction](../ptx_semantics/src/satisfaction/binding.rs) and [pointwise math](../certified/src/effects_tests/copy/math.rs) are separate from this trace proof.
 
+## Analytic rounding
+
+[Completed reals](../spec_model/src/analysis.rs) represent a number by its strict lower bounds. A nonempty family of well-formed cuts with an upper bound has a supremum; a cut admits arbitrarily fine dyadic enclosures. The [square root](../spec_model/src/analysis/root.rs) is the unique nonnegative root. The [exponential](../spec_model/src/analysis/exponential.rs) is positive and satisfies `exp(x - y) * exp(y) = exp(x)` for all well-formed signed arguments. The [logarithm](../spec_model/src/analysis/logarithm.rs) is defined exactly on positive inputs and is inverse to the exponential. These are mathematical identities, not laws for sequences of rounded instructions.
+
+[Nearest-even rounding](../hardware_numerics/src/scalar/rounding/interval/completed.rs) compares the exact result to all finite F32 words. It gives `0x3db504f3` for `1/sqrt(128)` and `0x3fb8aa3b` for `1/ln(2)`. Strict midpoint bounds suffice for these two values. The lower midpoint of the first cell instead rounds to its even predecessor, `0x3db504f2`.
+
+The executable functions in `verikernel_certified::numerics` take closed dyadic input intervals. No caller proof is needed.
+
+- [exponential::exp_bounds](../certified/src/numerics/exponential.rs) encloses `exp` on nonnegative inputs using the requested Taylor degree and outward rounding. The tail bound requires `2 * hi <= degree + 2`; work is linear in the requested degree.
+- [rounding::f32_cell](../certified/src/numerics/rounding.rs) computes adjacent midpoints for positive finite words with two finite neighbors. `inverse_sqrt_rounds_to(input, word)` checks strict product inequalities. `inverse_log_rounds_to(input, word, degree)` bounds the two exponentials of reciprocal midpoints. A true result certifies the cast and code at **every** argument, not only at the endpoints.
+
+`None` or `false` supplies no counterexample. Invalid domains, arithmetic capacity, insufficient precision, unsupported words and ties can all prevent certification. These checks do not parse formulas or establish PTX execution. The [current OpSpec evaluator](opspec-semantics.md#defined-ideals-quantization-and-exact-bits) still asks for native witnesses for its partial operations.
+
 ## Numerical assumptions and target profiles
 
 `hardware_numerics` contains declarative model assumptions selected only by `TargetArch` through `spec_hw_profile`:

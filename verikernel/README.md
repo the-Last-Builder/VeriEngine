@@ -8,7 +8,7 @@ VeriKernel is a Verus/Z3 specification and proof workspace for NVIDIA Hopper and
 
 | Location | Responsibility |
 |---|---|
-| [spec_model](spec_model/) | Human-audited declarative `OpSpec` data and semantics, exact rational/dyadic numbers, and physical launch declarations (`CoreLaunch`). No executable code. |
+| [spec_model](spec_model/) | Human-audited declarative `OpSpec` data and semantics, exact rationals, dyadics and completed reals, and physical launch declarations (`CoreLaunch`). No executable code. |
 | [hardware_numerics](hardware_numerics/) | Human-audited declarative per-target capability and rounding profiles, finite scalar PTX outcome relations and the conditional finite BF16 dot enclosure. No executable code. |
 | [ptx_semantics](ptx_semantics/) | Human-audited declarative canonical PTX IR, register/architecture legality, single-thread operational semantics, finite F32 memory-effect observation, `kernel_satisfies_spec`, PTX 8.7 byte encoding, structural-correspondence predicate and BF16 warp-fragment semantics. No executable code. |
 | [certified](certified/) | Verus-verified numerical, algebraic, layout and validation components, plus `lower_ptx`, `encode_ptx`, `bind_ptx` and `BoundPtx::find_access` for structural lowering, canonical PTX 8.7 encoding, byte binding and local indexed F32 access search. These entrypoints have no caller preconditions and issue no authorization. |
@@ -22,6 +22,8 @@ Optional tools live under `tools/` and have no core dependents:
 ## What is formalized
 
 These results do not issue a verdict or authorize an artifact:
+
+- **[Analytic rounding](docs/architecture.md#analytic-rounding).** Exact rescaling holds for signed arguments. Executable interval checks certify a single F32 code for `1/sqrt(x)` or `1/ln(x)` throughout a closed input range. Failure to certify is inconclusive.
 
 - **Structural encoding.** `verikernel_certified::lower_ptx` and `encode_ptx` succeed exactly when a `KernelProgram` is structurally emittable and produce canonical PTX 8.7 bytes satisfying `spec_ptx_refines_program`: exact structured-to-flat control-flow lowering, unique resolved labels, a final `ret`, and exact byte equality with the encoder specification. This is a statement about encoding, not operator correctness, execution safety or permission to assemble.
 - **[Counted loops](docs/architecture.md#counted-loop-execution).** For a positive step and non-wrapping final index, the flat unsigned loop takes five control steps per trip plus four to exit, in addition to body steps. Progress through an entered body and preservation of its induction and limit values are separate obligations.

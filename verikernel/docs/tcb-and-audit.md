@@ -8,7 +8,7 @@ The audit separates **what is specified** from **how it is proved** and from wha
 
 | Scope | Review focus |
 |---|---|
-| [spec_model/src](../spec_model/src/) | Exact rational and dyadic numbers, `OpSpec` data and pure semantics, physical launch declarations. |
+| [spec_model/src](../spec_model/src/) | Exact rational and dyadic numbers, [completed reals](../spec_model/src/analysis.rs), `OpSpec` data and pure semantics, physical launch declarations. |
 | [hardware_numerics/src](../hardware_numerics/src/) | Sealed per-target capability and rounding profiles, finite scalar PTX outcome relations and the conditional finite BF16 dot enclosure. |
 | [ptx_semantics/src](../ptx_semantics/src/) | Canonical PTX IR, register and architecture legality, structured lowering, single-thread scalar outcomes and dynamic choices, trace-derived ideal F32 data flow, physical memory-effect observation, `kernel_satisfies_spec`, PTX 8.7 byte encoding and BF16 warp-fragment semantics. |
 

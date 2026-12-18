@@ -28,6 +28,8 @@ The mathematical contract is the immutable `OpSpec` data in [spec_model/src/opsp
 - Non-integer storage uses a nearest finite-code relation with sign preservation for signed-magnitude floating formats (`F16`, `Bf16`, `F32`, `E4m3`, `E5m2`, `E2m1x2`) and an even-code tie-break. `nearest_ok` requires existence and uniqueness of that nearest code; `Cast`, `Quantize` and exact-bit encoding are undefined when `nearest_ok` does not hold. Binary float casts reject overflow to infinity.
 - `TolerancePolicy::ExactBits` additionally requires `reference_bits_defined`: integer references must be representable and non-integer references must have a defined unique nearest code. Exact-bit comparison also requires a finite observed bit word.
 
+The current expression evaluator returns native Verus `real` witnesses. The [completed-real proofs and executable enclosures](architecture.md#analytic-rounding) do not require an irrational to have a native witness. A successful interval check does not, by itself, discharge `formula_defined` for an expression in this evaluator.
+
 ## Satisfaction layers
 
 - `well_formed`: structural validity, typed bounds/shapes/constraints, declaration-table `u32` capacity, nonempty output definitions, unique definitions covering exactly all `Out`/`InOut` buffers, readable-reference restrictions, valid numeric policies and effect declarations. Protected `In`/`Out` declarations are rejected; protected `InOut` is allowed on positive-rank shapes.
