@@ -82,6 +82,7 @@
 //! 4. Compose per-thread results only after adding the required inter-thread memory,
 //!    synchronization, and specification obligations at a higher layer. This layer does
 //!    not assert final-kernel correctness or authorize `PASS`.
+pub mod bf16;
 pub mod prefix;
 pub mod scalar;
 
