@@ -262,6 +262,7 @@ proof fn lemma_copy_bytes(low: u8, extra: u64)
             let first = spec_store_u32_le(mem, 20, word);
             let second = spec_store_u32_le(first, 16 + extra as int, word);
             &&& spec_u32_le_bytes(word) == spec_mem_bytes_le(mem, 16)
+            &&& spec_load_u32_le(mem, 16) == word
             &&& spec_load_u32_le(first, 16) == word && spec_load_u32_le(first, 20) == word
             &&& spec_load_u32_le(second, 16) == word && spec_load_u32_le(second, 20) == word
             &&& extra == 0 ==> first == second
@@ -312,6 +313,8 @@ proof fn lemma_store_suffix(low: u8, stores: nat, extra: u64, w: ThreadState)
     hide(spec_load_u32_le);
     hide(spec_u32_le_bytes);
     hide(spec_mem_bytes_le);
+    // Keep even the zero-store case local to the two words. Unfolding the
+    // initial state's whole-memory invariant here couples it to every store.
     lemma_copy_bytes(low, extra);
     reveal_with_fuel(spec_trace_ends, 3);
     reveal_with_fuel(spec_trace_state_after, 3);
@@ -320,8 +323,6 @@ proof fn lemma_store_suffix(low: u8, stores: nat, extra: u64, w: ThreadState)
     let ctx = context();
     let s = initial(low);
     let word = 0x3f800000 + low as int;
-    lemma_initial(low);
-    assert(spec_u32_le_bytes(word) =~= spec_mem_bytes_le(s.mem, 16));
     let after = spec_trace_state_after(lines, ctx, w, stores);
     if stores > 0 {
         let x = spec_next_state(lines, ctx, w);
