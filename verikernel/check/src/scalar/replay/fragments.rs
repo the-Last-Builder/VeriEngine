@@ -9,6 +9,7 @@ use verikernel_model::warp::matrix::*;
 use vstd::prelude::*;
 
 pub mod contraction;
+pub mod providers;
 pub mod rows;
 pub mod exchange;
 pub mod transfer;
