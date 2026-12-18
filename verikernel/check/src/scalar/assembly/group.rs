@@ -45,7 +45,7 @@ proof fn lemma_endpoints(
 ) -> (pair: (Seq<nat>, Seq<WarpState>))
     requires
         grid_geometry(l),
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
         ledger::groups(s, p, l, runs),
         runs.len() == grid_threads(l),
     ensures
@@ -64,7 +64,7 @@ proof fn lemma_endpoints(
     hide(tracking);
     hide(image::represented);
     hide(rounds::path);
-    hide(f32_binding);
+    hide(cells::binding);
     lemma_grid_threads(l);
     let n = runs.len() / 32;
     let lines = kernel_lines(p);
@@ -183,7 +183,7 @@ proof fn lemma_writers(
         forall|i: int|
             0 <= i < w.len() ==> {
                 let c = #[trigger] w[i];
-                let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+                let a = element::at(s, contexts[0], c.buffer, seq![c.index as int]);
                 &&& required(s, c)
                 &&& exists|t: int, j: int| #[trigger]
                     merge::writer_models(
@@ -199,8 +199,8 @@ proof fn lemma_writers(
 {
     hide(tracking);
     hide(merge::writer_models);
-    hide(ideal_word);
-    hide(spec_load_u32_le);
+    hide(ideal_cell);
+    hide(element::load);
     hide(spec_bytes_initialized);
     let ts = joint::traces(ends);
     assert forall|t: int| 0 <= t < runs.len() implies tracking(
@@ -214,7 +214,7 @@ proof fn lemma_writers(
     // Keep its witness opaque outside the proof for that pair.
     assert forall|i: int| #![trigger w[i]] #![trigger f[i]] 0 <= i < w.len() implies {
         let c = w[i];
-        let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+        let a = element::at(s, contexts[0], c.buffer, seq![c.index as int]);
         &&& required(s, c)
         &&& exists|t: int, j: int| #[trigger]
             merge::writer_models(
@@ -228,7 +228,7 @@ proof fn lemma_writers(
             )
     } by {
         let c = w[i];
-        let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+        let a = element::at(s, contexts[0], c.buffer, seq![c.index as int]);
         let (t, k, j) = lemma_origin(s, inp, contexts, ts, runs, c, f[i]);
         assert(required(s, c));
         assert(merge::writer_models(
@@ -261,8 +261,8 @@ pub(super) proof fn lemma_observation(
 ) -> (out: (Map<int, int>, Map<int, real>))
     requires
         spec_valid(s),
-        static_f32(s),
-        f32_binding(s, inp, l.params@, base, mem),
+        static_vectors(s),
+        cells::binding(s, inp, l.params@, base, mem),
         forall|b: int|
             0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
         observed(s, inp, grid_contexts(l, base, choices), runs, ends),
@@ -316,17 +316,21 @@ pub(super) proof fn lemma_observation(
         mem,
         ThreadState { mem: after, ..init },
         IdealValues { words, ..empty_ideal() },
-        events,
+        ts,
         w,
         f,
     );
-    lemma_grid_f32_effects(s, inp, l.params@, ctx, mem, after, ts, Storage::F32);
+    cells::image::lemma_effects(s, inp, l.params@, ctx, mem, after, ts, Storage::F32);
     assert(s.numerics.min_acc_dtype.is_acc_float());
     match s.numerics.min_acc_dtype {
         Storage::F32 | Storage::F16 | Storage::Bf16 => {},
         _ => {},
     }
-    assert(run_obligations(s, inp, &grid_f32_observation(s, inp, ctx, after, ts, Storage::F32)));
+    assert(run_obligations(
+        s,
+        inp,
+        &cells::image::observation(s, inp, ctx, after, ts, Storage::F32),
+    ));
     (after, words)
 }
 
@@ -344,10 +348,10 @@ pub(super) proof fn lemma_execution(
 )
     requires
         spec_valid(s),
-        static_f32(s),
+        static_vectors(s),
         grid_geometry(l),
         has_joint_site(kernel_lines(p)),
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
         forall|b: int|
             0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
         ledger::assembled(s, p, l, runs, w, f),

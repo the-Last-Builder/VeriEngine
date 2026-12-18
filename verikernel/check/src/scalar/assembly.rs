@@ -5,6 +5,7 @@ use super::coverage::*;
 use super::events::*;
 use super::ledger::*;
 use super::{float::Float, image, outputs, replay::Run};
+use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;
 use verikernel_model::global_effects::*;
@@ -45,7 +46,7 @@ proof fn lemma_returns(
 )
     requires
         grid_geometry(l),
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
         runs.len() == grid_threads(l),
         forall|t: int|
             0 <= t < runs.len() ==> (#[trigger] runs[t]).returned(
@@ -62,7 +63,7 @@ proof fn lemma_returns(
             let ns = lengths(runs);
             let traces = isolated_traces(lines, contexts, init, ns);
             &&& 0 < contexts.len() == runs.len()
-            &&& f32_binding(s, inp, l.params@, contexts[0], mem)
+            &&& cells::binding(s, inp, l.params@, contexts[0], mem)
             &&& isolated_returns(lines, contexts, init, ns)
             &&& defined_folds(lines, contexts, init, ns)
             &&& forall|t: int|
@@ -85,7 +86,7 @@ proof fn lemma_returns(
                 )
         }),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(tracking);
     hide(image::represented);
     hide(ideal_after);
@@ -112,7 +113,7 @@ proof fn lemma_returns(
     } by {
         lemma_grid_context_binding(s, l, inp, base, mem, t as nat, choices, base.scalar_choices);
         assert(runs[t].returned(s, p, l, thread_coords(l, t as nat)));
-        assert(f32_binding(s, inp, l.params@, contexts[t], mem));
+        assert(cells::binding(s, inp, l.params@, contexts[t], mem));
     }
     assert forall|t: nat| t < contexts.len() implies {
         let ctx = contexts[t as int];
@@ -177,20 +178,19 @@ proof fn lemma_origin(
             &&& 0 <= t < runs.len()
             &&& 0 <= k < runs[t].writes@.len() && k < runs[t].values@.len()
             &&& runs[t].writes@[k] == c && runs[t].values@[k] == x
-            &&& f32_store_at(traces[t], j, f32_address(contexts[0], c.buffer, seq![c.index as int]))
+            &&& occurrence(traces, t, j)
+            &&& traces[t][j].is_write
+            &&& cells::event_at(s, inp, contexts[0], traces[t][j], c.buffer, seq![c.index as int])
         }),
 {
     hide(written);
-    hide(f32_accesses_allowed);
+    hide(cells::accesses_allowed);
     let (t, k) = choose|t: int, k: int|
         0 <= t < runs.len() && 0 <= k < runs[t].writes@.len() && k < runs[t].values@.len()
             && #[trigger] runs[t].writes@[k] == c && runs[t].values@[k] == x;
-    let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
     assert(runs[t].writes@.contains(c));
     assert(written(s, inp, contexts[t], traces[t], c));
-    lemma_written_store(s, inp, contexts[t], traces[t], c);
-    assert(f32_address(contexts[t], c.buffer, seq![c.index as int]) == a);
-    let j = choose|j: int| #[trigger] f32_store_at(traces[t], j, a);
+    let j = lemma_written_store(s, inp, contexts[t], traces[t], c);
     (t, k, j)
 }
 
@@ -238,20 +238,20 @@ proof fn lemma_writer(
             lengths(runs),
             at.0,
             at.1,
-            f32_address(contexts[0], c.buffer, seq![c.index as int]),
+            element::at(s, contexts[0], c.buffer, seq![c.index as int]),
             buffer_dtype_at(s, c.buffer as int),
             x,
         ),
 {
     hide(ideal_after);
-    hide(ideal_word);
-    hide(spec_load_u32_le);
+    hide(ideal_cell);
+    hide(element::load);
     hide(spec_bytes_initialized);
     hide(written);
-    hide(f32_accesses_allowed);
+    hide(cells::accesses_allowed);
     let ns = lengths(runs);
     let traces = isolated_traces(lines, contexts, init, ns);
-    let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+    let a = element::at(s, contexts[0], c.buffer, seq![c.index as int]);
     let (t, k, j) = lemma_origin(s, inp, contexts, traces, runs, c, x);
     assert(required(s, c));
     assert(writer_models(
@@ -285,12 +285,12 @@ proof fn lemma_outputs(
 )
     requires
         spec_valid(s),
-        static_f32(s),
+        static_vectors(s),
         covered(s, w),
         outputs::verified(s, w, f),
         w.len() == f.len(),
         contexts.len() > 0,
-        f32_binding(s, inp, l.params@, contexts[0], init.mem),
+        cells::binding(s, inp, l.params@, contexts[0], init.mem),
         ({
             let lines = kernel_lines(p);
             let traces = isolated_traces(lines, contexts, init, ns);
@@ -302,7 +302,7 @@ proof fn lemma_outputs(
             &&& forall|i: int|
                 0 <= i < w.len() ==> {
                     let c = #[trigger] w[i];
-                    let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+                    let a = element::at(s, contexts[0], c.buffer, seq![c.index as int]);
                     &&& required(s, c)
                     &&& exists|t: int, j: int| #[trigger]
                         writer_models(
@@ -324,7 +324,7 @@ proof fn lemma_outputs(
         outputs_numeric_satisfied(
             s,
             inp,
-            &grid_f32_observation(
+            &cells::image::observation(
                 s,
                 inp,
                 contexts[0],
@@ -335,7 +335,7 @@ proof fn lemma_outputs(
         ),
 {
     hide(spec_valid);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(grid_completion);
     hide(ideal_image_matches);
     hide(image::represented);
@@ -349,18 +349,7 @@ proof fn lemma_outputs(
     lemma_merged_image(s, inp, l.params@, lines, contexts, init, ns, after, words, w, f);
     let state = ThreadState { mem: after, ..init };
     let v = IdealValues { words, ..empty_ideal() };
-    outputs::lemma_image(
-        s,
-        inp,
-        l.params@,
-        contexts[0],
-        init.mem,
-        state,
-        v,
-        grid_events(traces),
-        w,
-        f,
-    );
+    outputs::lemma_image(s, inp, l.params@, contexts[0], init.mem, state, v, traces, w, f);
     lemma_grid_ideal_comparison(s, inp, lines, contexts, init, ns, after, words);
 }
 
@@ -378,9 +367,9 @@ proof fn lemma_execution(
 )
     requires
         spec_valid(s),
-        static_f32(s),
+        static_vectors(s),
         grid_geometry(l),
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
         forall|b: int|
             0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
         !has_joint_site(kernel_lines(p)),
@@ -391,7 +380,7 @@ proof fn lemma_execution(
         grid_execution(s, p, inp, grid_contexts(l, base, choices), mem),
 {
     hide(spec_valid);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(Run::returned);
     hide(image::represented);
     hide(grid_ideal_outputs_match);
@@ -418,7 +407,7 @@ proof fn lemma_execution(
     lemma_complete(s, inp, contexts[0], grid_events(traces), w);
     assert forall|i: int| 0 <= i < w.len() implies {
         let c = #[trigger] w[i];
-        let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+        let a = element::at(s, contexts[0], c.buffer, seq![c.index as int]);
         &&& required(s, c)
         &&& exists|t: int, j: int| #[trigger]
             writer_models(
@@ -435,7 +424,7 @@ proof fn lemma_execution(
             )
     } by {
         let c = w[i];
-        let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+        let a = element::at(s, contexts[0], c.buffer, seq![c.index as int]);
         let (t, j) = lemma_writer(s, inp, lines, contexts, init, runs, c, f[i]);
         assert(writer_models(
             formula::old_at(s, inp),
@@ -450,7 +439,7 @@ proof fn lemma_execution(
             f[i],
         ));
     }
-    assert forall|t: int| 0 <= t < contexts.len() implies f32_accesses_allowed(
+    assert forall|t: int| 0 <= t < contexts.len() implies cells::accesses_allowed(
         s,
         inp,
         #[trigger] contexts[t],
@@ -463,7 +452,7 @@ proof fn lemma_execution(
         &&& outputs_numeric_satisfied(
             s,
             inp,
-            &grid_f32_observation(s, inp, contexts[0], after, traces, Storage::F32),
+            &cells::image::observation(s, inp, contexts[0], after, traces, Storage::F32),
         )
     } by {
         lemma_outputs(s, p, l, inp, contexts, init, ns, after, w, f);
@@ -480,7 +469,7 @@ pub proof fn lemma_satisfied(
 )
     requires
         spec_valid(s),
-        static_f32(s),
+        static_vectors(s),
         kernel_abi_valid(s, p, l),
         grid_geometry(l),
         kernel_program_valid(p, l),
@@ -508,7 +497,7 @@ pub proof fn lemma_satisfied(
     hide(vector_parameters);
     hide(cta::execution);
     hide(cta::configured);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(grid_execution);
     hide(joined);
     hide(super::ledger::group::assembled);
@@ -516,11 +505,11 @@ pub proof fn lemma_satisfied(
         base: ThreadContext,
         mem: Map<int, int>,
     |
-        f32_binding(s, &inp, l.params@, base, mem) by {
+        cells::binding(s, &inp, l.params@, base, mem) by {
         super::truth::lemma_realization(s, l, &inp);
         let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
             kernel_binding(s, l, &inp, base, mem);
-        assert(f32_binding(s, &inp, l.params@, base, mem));
+        assert(cells::binding(s, &inp, l.params@, base, mem));
     }
     if needs_cta(kernel_lines(p)) {
         let runs = choose|runs: Seq<Run>| #[trigger]
@@ -532,7 +521,7 @@ pub proof fn lemma_satisfied(
             choices: spec_fn(nat, nat) -> int,
             e: cta::Environment,
         | #[trigger]
-            f32_binding(s, &inp, l.params@, base, mem) && #[trigger] cta::configured(
+            cells::binding(s, &inp, l.params@, base, mem) && #[trigger] cta::configured(
                 l,
                 e,
             ) implies cta::execution(
@@ -554,7 +543,7 @@ pub proof fn lemma_satisfied(
         mem: Map<int, int>,
         choices: spec_fn(nat, nat) -> int,
     | #[trigger]
-        f32_binding(s, &inp, l.params@, base, mem) implies grid_execution(
+        cells::binding(s, &inp, l.params@, base, mem) implies grid_execution(
         s,
         p,
         &inp,

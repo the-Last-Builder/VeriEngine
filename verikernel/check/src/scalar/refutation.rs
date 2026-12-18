@@ -1,6 +1,7 @@
 //! Store counterexamples on one legal input, binding and joint choice stream.
 //! The thread order identifies witnesses, not an interleaving of their stores.
 use super::{coverage, events, replay::Run};
+use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;
 use verikernel_model::global_effects::*;
@@ -17,12 +18,12 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Two distinct launched threads return normally and each stores the same F32 word.
+/// Two distinct launched threads return normally and store the same declared cell.
 /// Other threads need not have returned when a collision is found.
 pub open spec fn duplicate(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cell, t: nat) -> bool {
     let inp = vector_zero_input(s);
     let coords = seq![c.index as int];
-    &&& static_f32(s)
+    &&& static_vectors(s)
     &&& grid_geometry(l)
     &&& input_valid(s, &inp)
     &&& f32_cell(s, &inp, c.buffer, coords)
@@ -32,8 +33,7 @@ pub open spec fn duplicate(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
             let contexts = grid_contexts(l, base, |_: nat, _: nat| 0int);
             let lines = kernel_lines(p);
             let init = spec_initial_state_for_program(p, mem);
-            let addr = f32_address(base, c.buffer, coords);
-            &&& #[trigger] f32_binding(s, &inp, l.params@, base, mem)
+            &&& #[trigger] cells::binding(s, &inp, l.params@, base, mem)
             &&& exists|u: nat, m: nat|
                 {
                     let end = #[trigger] spec_trace_state_after(lines, contexts[u as int], init, m);
@@ -46,7 +46,7 @@ pub open spec fn duplicate(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
                         m,
                         StepOutcome::Terminated(end),
                     )
-                    &&& exists|i: int| f32_store_at(events, i, addr)
+                    &&& coverage::written(s, &inp, contexts[u as int], events, c)
                 }
             &&& exists|n: nat|
                 {
@@ -59,7 +59,7 @@ pub open spec fn duplicate(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
                         n,
                         StepOutcome::Terminated(end),
                     )
-                    &&& exists|j: int| f32_store_at(events, j, addr)
+                    &&& coverage::written(s, &inp, contexts[t as int], events, c)
                 }
         }
 }
@@ -68,7 +68,7 @@ pub open spec fn duplicate(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
 pub open spec fn omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cell) -> bool {
     let inp = vector_zero_input(s);
     let coords = seq![c.index as int];
-    &&& static_f32(s)
+    &&& static_vectors(s)
     &&& grid_geometry(l)
     &&& input_valid(s, &inp)
     &&& f32_cell(s, &inp, c.buffer, coords)
@@ -78,14 +78,14 @@ pub open spec fn omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cell)
             let contexts = grid_contexts(l, base, |_: nat, _: nat| 0int);
             let lines = kernel_lines(p);
             let init = spec_initial_state_for_program(p, mem);
-            &&& #[trigger] f32_binding(s, &inp, l.params@, base, mem)
+            &&& #[trigger] cells::binding(s, &inp, l.params@, base, mem)
             &&& exists|ns: Seq<nat>|
                 {
                     let events = grid_events(isolated_traces(lines, contexts, init, ns));
                     &&& #[trigger] isolated_returns(lines, contexts, init, ns)
                     &&& forall|k: int|
                         0 <= k < events.len() && #[trigger] events[k].is_write ==> events[k].addr
-                            != f32_address(base, c.buffer, coords)
+                            != element::at(s, base, c.buffer, coords)
                 }
         }
 }
@@ -103,14 +103,14 @@ proof fn lemma_covered_return(
     requires
         kernel_satisfies_spec(s, p, l),
         !has_joint_site(kernel_lines(p)),
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
     ensures
         ({
             let contexts = grid_contexts(l, base, choices);
             let lines = kernel_lines(p);
             let init = spec_initial_state_for_program(p, mem);
             &&& isolated_returns(lines, contexts, init, ns)
-            &&& f32_store_coverage(
+            &&& cells::store_coverage(
                 s,
                 inp,
                 contexts[0],
@@ -118,9 +118,9 @@ proof fn lemma_covered_return(
             )
         }),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(isolated_returns);
-    hide(f32_store_coverage);
+    hide(cells::store_coverage);
     let contexts = grid_contexts(l, base, choices);
     assert(grid_execution(s, p, inp, contexts, mem));
     let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
@@ -193,7 +193,7 @@ proof fn lemma_thread_return(
     r: &Run,
 )
     requires
-        f32_binding(s, inp, l.params@, base, mem),
+        cells::binding(s, inp, l.params@, base, mem),
         t < grid_threads(l),
         r.returned(s, p, l, thread_coords(l, t)),
     ensures
@@ -219,7 +219,7 @@ proof fn lemma_thread_return(
             )
         }),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(coverage::tracking);
     hide(spec_trace_ends);
     lemma_grid_context_binding(s, l, inp, base, mem, t, choices, |_: nat| 0int);
@@ -237,14 +237,14 @@ pub proof fn lemma_duplicate(
 )
     requires
         spec_valid(s),
-        static_f32(s),
+        static_vectors(s),
         unshared_abi_valid(s, l),
         grid_geometry(l),
         kernel_program_valid(p, l),
         !has_joint_site(kernel_lines(p)),
         grid_register_budget(p, l),
         exists|base: ThreadContext, mem: Map<int, int>|
-            f32_binding(s, &vector_zero_input(s), l.params@, base, mem),
+            cells::binding(s, &vector_zero_input(s), l.params@, base, mem),
         u < t < grid_threads(l),
         earlier.returned(s, p, l, thread_coords(l, u)),
         later.returned(s, p, l, thread_coords(l, t)),
@@ -254,15 +254,15 @@ pub proof fn lemma_duplicate(
         duplicate(s, p, l, c, t),
         !kernel_satisfies_spec(s, p, l),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(kernel_satisfies_spec);
     hide(Run::returned);
     hide(spec_trace_ends);
-    hide(f32_store_coverage);
+    hide(cells::store_coverage);
     lemma_vector_nonempty(s);
     let inp = vector_zero_input(s);
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
-        f32_binding(s, &inp, l.params@, base, mem);
+        cells::binding(s, &inp, l.params@, base, mem);
     let choices = |_: nat, _: nat| 0int;
     let contexts = grid_contexts(l, base, choices);
     let lines = kernel_lines(p);
@@ -275,32 +275,29 @@ pub proof fn lemma_duplicate(
     let right = spec_collect_trace_events(lines, b, init, n);
     lemma_thread_return(s, p, l, &inp, base, mem, choices, u, earlier);
     lemma_thread_return(s, p, l, &inp, base, mem, choices, t, later);
-    events::lemma_written_store(s, &inp, a, left, c);
-    events::lemma_written_store(s, &inp, b, right, c);
-    let addr = f32_address(base, c.buffer, seq![c.index as int]);
-    let i = choose|i: int| f32_store_at(left, i, addr);
-    let j = choose|j: int| f32_store_at(right, j, addr);
+    let i = events::lemma_written_store(s, &inp, a, left, c);
+    let j = events::lemma_written_store(s, &inp, b, right, c);
     assert(duplicate(s, p, l, c, t));
     if kernel_satisfies_spec(s, p, l) {
         let ns = lemma_covered_return(s, p, l, &inp, base, mem, choices);
         lemma_same_return(lines, contexts, init, ns, u, m);
         lemma_same_return(lines, contexts, init, ns, t, n);
         let traces = isolated_traces(lines, contexts, init, ns);
-        lemma_grid_store_unique(s, &inp, contexts[0], traces, u as int, i, t as int, j);
+        cells::image::lemma_store_unique(s, &inp, contexts[0], traces, u as int, i, t as int, j);
     }
 }
 
 pub proof fn lemma_omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cell, runs: Seq<Run>)
     requires
         spec_valid(s),
-        static_f32(s),
+        static_vectors(s),
         unshared_abi_valid(s, l),
         grid_geometry(l),
         kernel_program_valid(p, l),
         !has_joint_site(kernel_lines(p)),
         grid_register_budget(p, l),
         exists|base: ThreadContext, mem: Map<int, int>|
-            f32_binding(s, &vector_zero_input(s), l.params@, base, mem),
+            cells::binding(s, &vector_zero_input(s), l.params@, base, mem),
         coverage::required(s, c),
         runs.len() == grid_threads(l),
         forall|t: int|
@@ -312,7 +309,7 @@ pub proof fn lemma_omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
         omitted(s, p, l, c),
         !kernel_satisfies_spec(s, p, l),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(kernel_satisfies_spec);
     hide(Run::returned);
     hide(spec_trace_ends);
@@ -322,7 +319,7 @@ pub proof fn lemma_omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
     lemma_vector_index(s, &inp, c.buffer as int, c.index as int);
     assert(f32_cell(s, &inp, c.buffer, seq![c.index as int]));
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
-        f32_binding(s, &inp, l.params@, base, mem);
+        cells::binding(s, &inp, l.params@, base, mem);
     let choices = |_: nat, _: nat| 0int;
     let contexts = grid_contexts(l, base, choices);
     let lines = kernel_lines(p);
@@ -340,12 +337,13 @@ pub proof fn lemma_omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
             n,
             StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n)),
         )
+        &&& coverage::tracking(s, &inp, ctx, traces[t as int], runs[t as int].writes@)
         &&& !coverage::written(s, &inp, ctx, traces[t as int], c)
     } by {
         lemma_thread_return(s, p, l, &inp, base, mem, choices, t, &runs[t as int]);
     }
     assert(isolated_returns(lines, contexts, init, ns));
-    let addr = f32_address(base, c.buffer, seq![c.index as int]);
+    let addr = element::at(s, base, c.buffer, seq![c.index as int]);
     assert forall|k: int|
         0 <= k < events.len() && #[trigger] events[k].is_write implies events[k].addr != addr by {
         lemma_grid_origin(traces, k);
@@ -353,6 +351,10 @@ pub proof fn lemma_omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
         assert(ns[t] == runs[t].steps as nat);
         assert(!coverage::written(s, &inp, contexts[t], traces[t], c));
         assert(traces[t][i].is_write);
+        if events[k].addr == addr {
+            lemma_grid_context_binding(s, l, &inp, base, mem, t as nat, choices, |_: nat| 0int);
+            coverage::lemma_store_owner(s, &inp, l.params@, contexts[t], mem, traces[t], i, c);
+        }
     }
     assert(omitted(s, p, l, c));
     if kernel_satisfies_spec(s, p, l) {
@@ -361,7 +363,7 @@ pub proof fn lemma_omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
             lemma_same_return(lines, contexts, init, other, t as nat, ns[t]);
         }
         assert(other =~= ns);
-        assert(f32_store_coverage(s, &inp, contexts[0], events));
+        assert(cells::store_coverage(s, &inp, contexts[0], events));
         assert(coverage::written(s, &inp, contexts[0], events, c));
     }
 }

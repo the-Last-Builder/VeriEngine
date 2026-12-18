@@ -2,6 +2,7 @@
 //! the cells or access sites that happened to be easy to match.
 use super::{coverage, disagreement, image, outputs, replay::Run, spacing};
 use verikernel_model::counted_loop::*;
+use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;
 use verikernel_model::ideal::*;
@@ -22,7 +23,7 @@ verus! {
 
 pub(super) proof fn lemma_realization(s: &OpSpec, l: &CoreLaunch, inp: &InputState)
     requires
-        static_f32(s),
+        static_vectors(s),
         vector_parameters(s, l),
         input_valid(s, inp),
     ensures
@@ -51,7 +52,7 @@ proof fn lemma_execution(
 )
     requires
         spec_valid(s),
-        static_f32(s),
+        static_vectors(s),
         r.returned(s, p, l, single_thread_coords()),
         coverage::covered(s, r.writes@),
         outputs::verified(s, r.writes@, r.values@),
@@ -59,8 +60,8 @@ proof fn lemma_execution(
     ensures
         kernel_execution(s, p, inp, ctx, mem),
 {
-    hide(f32_binding);
-    hide(f32_accesses_allowed);
+    hide(cells::binding);
+    hide(cells::accesses_allowed);
     hide(ideal_after);
     hide(image::represented);
     hide(spec_valid);
@@ -75,14 +76,15 @@ proof fn lemma_execution(
     let events = spec_collect_trace_events(lines, ctx, init, n);
     let v = ideal_after(lines, ctx, init, n)->Some_0;
     coverage::lemma_complete(s, inp, ctx, events, r.writes@);
-    outputs::lemma_image(s, inp, l.params@, ctx, mem, end, v, events, r.writes@, r.values@);
+    let traces = verikernel_model::global_effects::isolated_traces(lines, seq![ctx], init, seq![n]);
+    outputs::lemma_image(s, inp, l.params@, ctx, mem, end, v, traces, r.writes@, r.values@);
     lemma_kernel_execution_intro(s, p, l, inp, ctx, mem, n, events);
 }
 
 pub proof fn lemma_satisfied(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, r: &Run)
     requires
         spec_valid(s),
-        static_f32(s),
+        static_vectors(s),
         unit_launch_valid(s, l),
         kernel_program_valid(p, l),
         r.returned(s, p, l, single_thread_coords()),
@@ -132,6 +134,7 @@ pub open spec fn wrong_at_zero(
 ) -> bool {
     let inp = vector_zero_input(s);
     let coords = seq![c.index as int];
+    &&& static_f32(s)
     &&& s.numerics.mode == Mode::ExactAlgebraic
     &&& 0 <= oi < s.math.outputs@.len()
     &&& s.math.outputs@[oi].target == c.buffer
@@ -184,7 +187,7 @@ pub open spec fn missing_store(
 pub proof fn lemma_missing_store(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, r: &Run, c: Cell)
     requires
         spec_valid(s),
-        static_f32(s),
+        static_vectors(s),
         unit_launch_valid(s, l),
         r.returned(s, p, l, single_thread_coords()),
         coverage::required(s, c),
@@ -193,11 +196,11 @@ pub proof fn lemma_missing_store(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, 
         missing_store(s, p, l, c, r.steps as nat),
         !kernel_satisfies_spec(s, p, l),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(kernel_satisfies_spec);
     hide(spec_trace_ends);
     hide(ideal_outputs_match);
-    hide(f32_address);
+    hide(element::at);
     let inp = vector_zero_input(s);
     lemma_vector_nonempty(s);
     lemma_vector_index(s, &inp, c.buffer as int, c.index as int);
@@ -213,7 +216,7 @@ pub proof fn lemma_missing_store(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, 
     assert(missing_store(s, p, l, c, n));
     if kernel_satisfies_spec(s, p, l) {
         lemma_kernel_outcome(s, p, l, &inp, ctx, mem, n, StepOutcome::Terminated(end));
-        assert(f32_store_coverage(s, &inp, ctx, events));
+        assert(cells::store_coverage(s, &inp, ctx, events));
         assert(f32_cell(s, &inp, c.buffer, seq![c.index as int]));
         assert(coverage::written(s, &inp, ctx, events, c));
     }
@@ -252,6 +255,7 @@ impl Violation {
                 thread as nat,
             ),
             Self::NoWordAtOne { output, cell } => {
+                &&& static_f32(s)
                 &&& unit_launch(l)
                 &&& spacing::impossible(s, output as int, cell)
                 &&& exists|ctx: ThreadContext, mem: Map<int, int>|
@@ -286,7 +290,7 @@ pub proof fn lemma_disagreement(
     hide(ideal_after);
     hide(image::represented);
     hide(ideal_image_matches);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(spec_trace_ends);
     let inp = vector_zero_input(s);
     lemma_realization(s, l, &inp);

@@ -16,7 +16,6 @@ spec fn written(a: &State, b: &State, dst: RegF32, value: Option<Float>) -> bool
     &&& b.addr == a.addr
     &&& b.writes@ == a.writes@
     &&& b.values@ == a.values@
-    &&& b.h_count == a.h_count
     &&& b.bank@ == a.bank@.update(dst.id as int, value)
 }
 

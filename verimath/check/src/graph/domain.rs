@@ -39,8 +39,7 @@ pub open spec fn static_vectors(s: &OpSpec) -> bool {
         }
 }
 
-/// The physical F32-only path is a strict specialization. A mixed vector
-/// domain is usable by mathematical projection, not by that physical path.
+/// F32-specific numerical counterexamples need the narrower domain.
 pub open spec fn static_f32(s: &OpSpec) -> bool {
     &&& static_vectors(s)
     &&& forall|i: int|

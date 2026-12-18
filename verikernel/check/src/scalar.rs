@@ -1,4 +1,4 @@
-//! Bounded F32 checker. Only `verdict::verify` decides a complete submission.
+//! Bounded scalar checker. Only `verdict::verify` decides a complete submission.
 use crate::access::same_bytes;
 use crate::operands::{validate_program_regs_and_arch, OperandError};
 use crate::profile::hw_profile;
@@ -16,7 +16,7 @@ use verikernel_model::theorems::*;
 use verimath_check::graph::{domain::*, *};
 use verimath_check::numerics::policy::valid_policies;
 use verimath_model::opspec::semantics::*;
-use verimath_model::opspec::{OpSpec, Storage};
+use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
 pub mod address;
@@ -51,8 +51,6 @@ verus! {
 /// features are outside this checker, not counterexamples to the specification.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum LowerError {
-    UnsupportedDimensions,
-    UnsupportedScalars,
     InvalidBlock { axis: usize },
     InvalidGrid { axis: usize },
     UnsupportedBlock { axis: usize },
@@ -68,8 +66,6 @@ pub enum LowerError {
     InvalidParameterName { index: usize },
     EntryNameAlias { index: usize },
     ParameterNameAlias { first: usize, second: usize },
-    UnsupportedStorage { index: usize },
-    UnsupportedRank { index: usize },
     InvalidMaxNReg,
     RegisterBudget { words: u64, limit: u32 },
     BodyCapacity,
@@ -164,6 +160,7 @@ pub(super) fn threads(l: &CoreLaunch) -> (out: Result<u64, LowerError>)
 
 fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(), LowerError>)
     requires
+        static_vectors(s),
         grid_geometry(l),
     ensures
         res is Ok ==> vector_parameters(s, l),
@@ -178,12 +175,6 @@ fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(
         ).caps.max_regs_per_cta,
         res is Ok ==> l.maxnreg is Some ==> virtual_register_words(p) <= l.maxnreg->Some_0,
 {
-    if !s.domain.dims.is_empty() {
-        return Err(LowerError::UnsupportedDimensions);
-    }
-    if !s.domain.scalars.is_empty() {
-        return Err(LowerError::UnsupportedScalars);
-    }
     if !l.tensor_maps.is_empty() {
         return Err(LowerError::UnsupportedTensorMaps);
     }
@@ -239,6 +230,7 @@ fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(
     let mut i = 0;
     while i < l.params.len()
         invariant
+            static_vectors(s),
             i <= l.params.len() == s.domain.buffers.len(),
             8 * l.params.len() <= 32764,
             forall|j: int|
@@ -248,7 +240,7 @@ fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(
                         buf_id: j as u32,
                     })
                     &&& kernel_symbol(param.name@) && param.name@ != l.entry_name@
-                    &&& s.domain.buffers@[j].dtype == Storage::F32
+                    &&& verikernel_model::effects::element::supported(s.domain.buffers@[j].dtype)
                     &&& s.domain.buffers@[j].shape@.len() == 1
                 },
             forall|j: int, k: int|
@@ -263,12 +255,8 @@ fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(
         if !matches!(param.kind, CoreParamKind::Ptr { buf_id } if buf_id == i as u32) {
             return Err(LowerError::PointerBinding { index: i });
         }
-        let buffer = &s.domain.buffers[i];
-        if !matches!(buffer.dtype, Storage::F32) {
-            return Err(LowerError::UnsupportedStorage { index: i });
-        }
-        if buffer.shape.len() != 1 {
-            return Err(LowerError::UnsupportedRank { index: i });
+        proof {
+            assert(vector_buffer(&s.domain.buffers@[i as int]));
         }
         if !valid_name(&param.name) {
             return Err(LowerError::InvalidParameterName { index: i });
@@ -300,6 +288,7 @@ fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
     LowerError,
 >)
     requires
+        static_vectors(s),
         grid_geometry(l),
         body::admissible(&p.body, l),
     ensures
@@ -508,7 +497,7 @@ impl Prepared {
         &&& canonical_launch(self.launch, l)
         &&& indexed(&self.contract, self.outputs@)
         &&& numerics_well_formed(&self.contract)
-        &&& static_f32(&self.contract)
+        &&& static_vectors(&self.contract)
         &&& kernel_abi_valid(&self.contract, &self.program, &self.launch)
         &&& grid_geometry(&self.launch)
         &&& self.threads == grid_threads(&self.launch)
@@ -556,7 +545,7 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
     if !valid_policies(&contract) {
         return Err(PrepareError::InvalidPolicies);
     }
-    if !matches!(vector_domain(&contract), VectorDomain::F32) {
+    if matches!(vector_domain(&contract), VectorDomain::Unsupported) {
         return Err(PrepareError::UnsupportedDomain);
     }
     let threads = match threads(&launch) {
@@ -608,7 +597,7 @@ mod tests {
     use verimath_check::numerics::affine::Cell;
     use verimath_model::opspec::{
         Access, BufferDecl, Domain, Effects, Expr, Extent, Math, Mode, Numerics, OutputDef,
-        TolerancePolicy, ValueId,
+        Storage, TolerancePolicy, ValueId,
     };
     use verimath_model::opspec::{BinaryOp, ToleranceScale};
     use verimath_model::CoreDy;
@@ -932,6 +921,154 @@ mod tests {
             rel_tol: CoreDy { m: 0, e: 0 },
             scale: ToleranceScale::Exact,
         }
+    }
+
+    #[test]
+    fn widening_requires_declared_scratch_and_an_aligned_input_cell() {
+        use crate::{verify, Pending, Verdict};
+        let (mut s, l) = inputs(TargetArch::Sm120);
+        s.domain.buffers[0].dtype = Storage::Bf16;
+        s.numerics.mode = Mode::ExactAlgebraic;
+        s.numerics.default_tolerance = Some(bounded(-24));
+        let sb = freeze_spec(&s).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let make = |offset| {
+            program(vec![
+                LoadParamU64 {
+                    dst_rd: RD,
+                    param_id: 0,
+                },
+                AddU64Imm {
+                    dst_rd: RD,
+                    lhs_rd: RD,
+                    imm64: offset,
+                },
+                LdGlobalBf16ToF32 {
+                    dst_f: F,
+                    addr_rd: RD,
+                    tmp_h: Reg16 { id: 0 },
+                },
+                LoadParamU64 {
+                    dst_rd: RD,
+                    param_id: 1,
+                },
+                StGlobalF32 {
+                    addr_rd: RD,
+                    val_f: F,
+                },
+            ])
+        };
+        let mut p = make(0);
+        assert!(matches!(
+            verify(&sb, &freeze_program(&p).unwrap(), &lb, None).verdict,
+            Verdict::Invalid(PrepareError::Lower(LowerError::Operand(OperandError {
+                site_id: 102,
+                code: OperandIssue::InvalidRegisterIndex,
+            })))
+        ));
+        p.reg_h_count = 1;
+        let pb = freeze_program(&p).unwrap();
+        let Verdict::Pass(k) = verify(&sb, &pb, &lb, None).verdict else {
+            panic!("exact BF16 widening should preserve the input");
+        };
+        assert_eq!(k.emit(), verikernel_format::encode_ptx(&l, &p).unwrap());
+        let mut prepared = prepare(&sb, &pb, &lb).unwrap();
+        prepared.program.reg_h_count = 0;
+        assert!(matches!(
+            replay::replay(
+                &mut guidance::Guide::empty(),
+                &prepared,
+                replay::unit_coords(),
+                prepared.fetch_limit
+            ),
+            Err(replay::Stop::Memory { pc: 2 })
+        ));
+        let mut odd = make(1);
+        odd.reg_h_count = 1;
+        assert!(matches!(
+            verify(&sb, &freeze_program(&odd).unwrap(), &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Execution(replay::Stop::Memory { pc: 2 }))
+        ));
+    }
+
+    #[test]
+    fn low_half_of_a_wide_store_is_not_a_bf16_result() {
+        use crate::{verify, Pending, Verdict};
+        let (mut s, l) = inputs(TargetArch::Sm90a);
+        s.domain.buffers[1].dtype = Storage::Bf16;
+        s.math.nodes[1] = Expr::RealLit {
+            real_val: CoreDy { m: 0, e: 0 },
+        };
+        s.numerics.mode = Mode::ExactAlgebraic;
+        s.numerics.default_tolerance = Some(bounded(-24));
+        let lb = freeze_launch(&l).unwrap();
+        let make = |bits, store| {
+            let mut p = program(vec![
+                LoadParamU64 {
+                    dst_rd: RD,
+                    param_id: 1,
+                },
+                MovF32 {
+                    dst_f: F,
+                    src_f32: F32Operand::Bits { bits },
+                },
+                store,
+            ]);
+            p.reg_h_count = 1;
+            freeze_program(&p).unwrap()
+        };
+        let sb = freeze_spec(&s).unwrap();
+        // The low half encodes zero, but the instruction writes four bytes, not two.
+        let wide = make(
+            0x3f80_0000,
+            StGlobalF32 {
+                addr_rd: RD,
+                val_f: F,
+            },
+        );
+        assert!(matches!(
+            verify(&sb, &wide, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Execution(replay::Stop::Memory { pc: 2 }))
+        ));
+        let narrow = |bits| {
+            make(
+                bits,
+                StGlobalF32AsBf16 {
+                    addr_rd: RD,
+                    tmp_h: Reg16 { id: 0 },
+                    val_f: F,
+                },
+            )
+        };
+        let zero = narrow(0);
+        assert!(matches!(
+            verify(&sb, &zero, &lb, None).verdict,
+            Verdict::Pass(_)
+        ));
+        assert!(matches!(
+            verify(&sb, &narrow(0x3f80_0000), &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Output(outputs::Issue::Mismatch {
+                mismatch: compare::Mismatch::IdealMismatch,
+                ..
+            }))
+        ));
+        let mut prepared = prepare(&sb, &zero, &lb).unwrap();
+        prepared.program.reg_h_count = 0;
+        assert!(matches!(
+            replay::replay(
+                &mut guidance::Guide::empty(),
+                &prepared,
+                replay::unit_coords(),
+                prepared.fetch_limit
+            ),
+            Err(replay::Stop::Memory { pc: 2 })
+        ));
+        s.effects.access[1] = Access::InOut;
+        s.effects.null_slot_protected[1] = true;
+        assert!(matches!(
+            verify(&freeze_spec(&s).unwrap(), &zero, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Execution(replay::Stop::Memory { pc: 2 }))
+        ));
     }
 
     fn affine_pair(arch: TargetArch, addend: u32) -> (OpSpec, KernelProgram, CoreLaunch) {
@@ -1656,8 +1793,13 @@ mod tests {
         l.params[1].kind = CoreParamKind::Ptr { buf_id: 1 };
         s.domain.buffers[1].shape.push(Extent::Const { val: 1 });
         assert_eq!(
-            lower(&s, &p, &l),
-            Err(LowerError::UnsupportedRank { index: 1 })
+            prepare(
+                &freeze_spec(&s).unwrap(),
+                &freeze_program(&p).unwrap(),
+                &freeze_launch(&l).unwrap()
+            )
+            .err(),
+            Some(PrepareError::UnsupportedDomain)
         );
     }
 

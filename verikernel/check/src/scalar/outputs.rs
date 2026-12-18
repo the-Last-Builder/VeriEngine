@@ -521,7 +521,7 @@ pub proof fn lemma_image(
     initial: Map<int, int>,
     state: ThreadState,
     v: IdealValues,
-    events: Seq<MemoryEvent>,
+    traces: Seq<Seq<MemoryEvent>>,
     w: Seq<Cell>,
     f: Seq<Float>,
 )
@@ -537,14 +537,7 @@ pub proof fn lemma_image(
         outputs_numeric_satisfied(
             s,
             inp,
-            &element::ownership::image::observation(
-                s,
-                inp,
-                ctx,
-                state.mem,
-                seq![events],
-                Storage::F32,
-            ),
+            &element::ownership::image::observation(s, inp, ctx, state.mem, traces, Storage::F32),
         ),
 {
     hide(compare::proved);
@@ -552,14 +545,7 @@ pub proof fn lemma_image(
     hide(output_value_ok);
     hide(ideal_cell);
     hide(element::load);
-    let exec = element::ownership::image::observation(
-        s,
-        inp,
-        ctx,
-        state.mem,
-        seq![events],
-        Storage::F32,
-    );
+    let exec = element::ownership::image::observation(s, inp, ctx, state.mem, traces, Storage::F32);
     assert forall|i: int| 0 <= i < s.math.outputs@.len() implies {
         let o = #[trigger] s.math.outputs@[i];
         let b = o.target as int;

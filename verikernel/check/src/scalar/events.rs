@@ -23,21 +23,14 @@ pub proof fn lemma_written_store(
     ctx: ThreadContext,
     events: Seq<MemoryEvent>,
     c: Cell,
-)
+) -> (j: int)
     requires
         written(s, inp, ctx, events, c),
     ensures
-        exists|j: int|
-            0 <= j < events.len() && #[trigger] events[j].is_write && cells::event_at(
-                s,
-                inp,
-                ctx,
-                events[j],
-                c.buffer,
-                seq![c.index as int],
-            ),
-        exists|j: int| #[trigger]
-            cells::write_indices(s, inp, ctx, events, c.buffer, seq![c.index as int]).contains(j),
+        0 <= j < events.len(),
+        events[j].is_write,
+        cells::event_at(s, inp, ctx, events[j], c.buffer, seq![c.index as int]),
+        cells::write_indices(s, inp, ctx, events, c.buffer, seq![c.index as int]).contains(j),
 {
     hide(cells::event_at);
     let p = seq![c.index as int];
@@ -45,6 +38,7 @@ pub proof fn lemma_written_store(
     let store = |ev: MemoryEvent| ev.is_write && cells::event_at(s, inp, ctx, ev, c.buffer, p);
     let j = choose|j: int| 0 <= j < events.len() && store(#[trigger] events[j]);
     assert(cells::write_indices(s, inp, ctx, events, c.buffer, p).contains(j));
+    j
 }
 
 // Coordinates and scalar choices may differ. Only the parameter bases enter
@@ -114,18 +108,14 @@ proof fn lemma_grid_writes(
         assert(allowed(traces[t][i]));
     }
     assert forall|c: Cell| #[trigger] w.contains(c) <==> written(s, inp, ctx, events, c) by {
-        let store = |ev: MemoryEvent|
-            ev.is_write && cells::event_at(s, inp, ctx, ev, c.buffer, seq![c.index as int]);
         if w.contains(c) {
             let t = choose|t: int| 0 <= t < runs.len() && #[trigger] runs[t].writes@.contains(c);
             assert(written(s, inp, ctx, traces[t], c));
-            lemma_written_store(s, inp, ctx, traces[t], c);
-            let i = choose|i: int| 0 <= i < traces[t].len() && store(#[trigger] traces[t][i]);
+            let i = lemma_written_store(s, inp, ctx, traces[t], c);
             lemma_grid_index(traces, t, i);
             assert(events[grid_index(traces, t, i)].is_write);
         } else if written(s, inp, ctx, events, c) {
-            lemma_written_store(s, inp, ctx, events, c);
-            let k = choose|k: int| 0 <= k < events.len() && store(#[trigger] events[k]);
+            let k = lemma_written_store(s, inp, ctx, events, c);
             lemma_grid_origin(traces, k);
             let (t, i) = grid_origin(traces, k);
             assert(traces[t][i].is_write);
