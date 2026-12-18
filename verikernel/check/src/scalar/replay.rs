@@ -24,6 +24,7 @@ pub mod block;
 pub mod epochs;
 pub mod fragments;
 pub mod group;
+pub(super) mod group_dot;
 pub(super) mod issue;
 pub(super) mod issue_memory;
 pub(super) mod issued;

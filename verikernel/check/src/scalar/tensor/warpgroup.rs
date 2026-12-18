@@ -233,6 +233,16 @@ impl<'a> Fragments<'a> {
         self.scale_d
     }
 
+    /// D slots per thread and whether A comes from registers.
+    pub(in crate::scalar) fn layout(&self) -> (out: (usize, bool))
+        ensures
+            out.0 == self.destinations().len(),
+            out.1 == (self.sources() is Some),
+            out.1 ==> self.sources()->Some_0.len() == 4,
+    {
+        (self.d.len(), self.a.is_some())
+    }
+
     pub fn cell(&self, thread: usize, slot: usize) -> (out: Option<Cell>)
         ensures
             out is Some <==> thread < 128 && slot < 128 && slot < self.destinations().len(),
