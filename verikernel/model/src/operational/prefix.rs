@@ -1,6 +1,6 @@
 //! Extend a successful execution prefix without assuming it will terminate.
 use super::*;
-use crate::counted_loop::{lemma_prefix_trace, next_prefix};
+use crate::counted_loop::*;
 
 verus! {
 
