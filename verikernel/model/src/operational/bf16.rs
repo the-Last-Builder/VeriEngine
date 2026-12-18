@@ -54,7 +54,7 @@ pub open spec fn spec_load(
                 None => {
                     let lo = s.mem[addr] % 256;
                     let hi = s.mem[addr + 1] % 256;
-                    let h = lo + 256 * hi;
+                    let h = spec_load_u16_le(s.mem, addr);
                     let y = h * 65536;
                     if cvt_f32_bf16(ctx.target_arch, h).allows(y) {
                         let t = ThreadState {
@@ -154,7 +154,7 @@ pub proof fn lemma_load(
                     } else if !s.mem.dom().contains(a + 1) {
                         r == Err(StepFault::UninitializedRead { addr: a + 1 })
                     } else {
-                        let h = s.mem[a] % 256 + 256 * (s.mem[a + 1] % 256);
+                        let h = spec_load_u16_le(s.mem, a);
                         let profile = cvt_f32_bf16(ctx.target_arch, h);
                         &&& r is Ok <==> profile.allows(h * 65536)
                         &&& r is Err ==> profile is Unsupported && r == Err(
@@ -194,7 +194,7 @@ pub proof fn lemma_load(
     if let Ok((t, e)) = spec_load(ctx, s, dst_f, tmp_h, addr_rd, index) {
         let a = e.addr;
         lemma_first_uninit_byte_none_iff_initialized(s.mem, a, 2);
-        let h = s.mem[a] % 256 + 256 * (s.mem[a + 1] % 256);
+        let h = spec_load_u16_le(s.mem, a);
         assert(0 <= h < 65536);
         if spec_state_well_formed(s) {
             lemma_opt_seq_bounded_update(s.h, tmp_h.id as int, h, 65536);
@@ -309,6 +309,7 @@ pub proof fn lemma_store_effects(
             &&& t.h[tmp_h.id as int] == Some(h)
             &&& t.mem.dom().contains(a) && t.mem.dom().contains(a + 1)
             &&& t.mem[a] == e.bytes[0] && t.mem[a + 1] == e.bytes[1]
+            &&& spec_bytes_initialized(t.mem, a, 2) && spec_load_u16_le(t.mem, a) == h
             &&& forall|k: int|
                 k < a || a + 2 <= k ==> {
                     &&& #[trigger] t.mem.dom().contains(k) == s.mem.dom().contains(k)
@@ -334,6 +335,7 @@ pub proof fn lemma_store_effects(
         lemma_resolve_scalar(profile, request);
         let h = spec_resolve_scalar(profile, request)->Ok_0;
         assert(h == h % 256 + 256 * (h / 256));
+        reveal_with_fuel(spec_bytes_initialized, 3);
         if spec_state_well_formed(s) {
             lemma_opt_seq_bounded_update(s.h, tmp_h.id as int, h, 65536);
             assert forall|k: int| #[trigger] t.mem.dom().contains(k) implies 0 <= k

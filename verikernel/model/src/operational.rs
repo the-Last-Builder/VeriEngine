@@ -395,6 +395,11 @@ pub open spec fn spec_bytes_initialized(mem: Map<int, int>, addr: int, width: na
     }
 }
 
+/// Little-endian 16-bit read. The caller establishes that both bytes exist.
+pub open spec fn spec_load_u16_le(mem: Map<int, int>, addr: int) -> int {
+    mem[addr] % 256 + 256 * (mem[addr + 1] % 256)
+}
+
 // This is a decoder, not a checked load. Map indexing alone does not establish
 // membership. spec_load_global_f32 rules out holes first, so a missing byte is
 // never interpreted as padding. Bytes 44 33 22 11 (hex) decode to 0x11223344.

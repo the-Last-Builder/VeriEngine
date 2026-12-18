@@ -18,6 +18,7 @@ use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 use vstd::set_lib::*;
 
+pub mod element;
 pub mod store;
 
 verus! {
@@ -31,11 +32,11 @@ pub open spec fn f32_cell(s: &OpSpec, inp: &InputState, b: u32, p: Shape) -> boo
 // byte addresses, not the wrapped sums computed by a PTX AddU64. The end
 // is exclusive: a last word starting at 2^64 - 4 fits exactly.
 pub open spec fn f32_address(ctx: ThreadContext, b: u32, p: Shape) -> int {
-    ctx.params_u64[b] as int + 4 * p[0]
+    element::address(Storage::F32, ctx.params_u64[b] as int, p[0])
 }
 
 pub open spec fn f32_end(s: &OpSpec, inp: &InputState, ctx: ThreadContext, b: u32) -> int {
-    ctx.params_u64[b] as int + 4 * buffer_shape(s, inp, b as int)[0]
+    element::address(Storage::F32, ctx.params_u64[b] as int, buffer_shape(s, inp, b as int)[0])
 }
 
 /// `params` is the pointer-only slice of the contract (CoreLaunch.params@ in its entirety).
@@ -122,6 +123,12 @@ pub proof fn lemma_f32_cell_bounds(
     lemma_f32_buffer_id(s, inp, params, ctx, mem, b as int);
     assert(params[b as int].param_id == b);
     assert(0 <= p[0] < buffer_shape(s, inp, b as int)[0]);
+    element::lemma_bounds(
+        Storage::F32,
+        ctx.params_u64[b] as int,
+        buffer_shape(s, inp, b as int)[0],
+        p[0],
+    );
 }
 
 proof fn lemma_overlapping_words(base: int, x: int, y: int)
