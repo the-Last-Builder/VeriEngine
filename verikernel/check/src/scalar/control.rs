@@ -8,14 +8,25 @@ verus! {
 
 pub struct Table {
     positions: Vec<usize>,
+    joint: bool,
 }
 
 impl Table {
     pub closed spec fn bound(&self, lines: Seq<FlatPtxLine>) -> bool {
-        forall|id: u32|
+        &&& self.joint == verikernel_model::satisfaction::has_joint_site(lines)
+        &&& forall|id: u32|
             1 <= id <= self.positions.len() ==> spec_find_label(lines, id) == Some(
                 #[trigger] self.positions@[id - 1] as nat,
             )
+    }
+
+    /// The same pass that counts labels sees every physical site, including untaken arms.
+    pub(super) fn joint(&self) -> (yes: bool)
+        ensures
+            forall|lines: Seq<FlatPtxLine>| #[trigger]
+                self.bound(lines) ==> yes == verikernel_model::satisfaction::has_joint_site(lines),
+    {
+        self.joint
     }
 }
 
@@ -27,19 +38,27 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
 {
     let mut count = 0usize;
     let mut i = 0usize;
+    let mut joint = false;
     while i < lines.len()
         invariant
             count <= i <= lines.len(),
+            joint == (exists|j: int|
+                0 <= j < i && match #[trigger] lines@[j] {
+                    FlatPtxLine::Inst { inst } => inst is ShflSyncBflyF32,
+                    _ => false,
+                }),
         decreases lines.len() - i,
     {
-        if let FlatPtxLine::Label { .. } = &lines[i] {
-            count += 1;
+        match &lines[i] {
+            FlatPtxLine::Label { .. } => count += 1,
+            FlatPtxLine::Inst { inst: KernelInst::ShflSyncBflyF32 { .. } } => joint = true,
+            _ => {},
         }
         i += 1;
     }
     let mut positions = Vec::<usize>::with_capacity(count);
     if count == 0 {
-        return Some(Table { positions });
+        return Some(Table { positions, joint });
     }
     while positions.len() < count
         invariant
@@ -96,7 +115,7 @@ pub fn build(lines: &Vec<FlatPtxLine>) -> (out: Option<Table>)
         }
         j += 1;
     }
-    Some(Table { positions })
+    Some(Table { positions, joint })
 }
 
 pub open spec fn transfer(

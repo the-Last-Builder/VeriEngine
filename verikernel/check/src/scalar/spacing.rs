@@ -5,7 +5,6 @@ use verikernel_model::geometry::*;
 use verikernel_model::global_effects::*;
 use verikernel_model::ir::KernelProgram;
 use verikernel_model::launch::CoreLaunch;
-use verikernel_model::operational::*;
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::{
@@ -197,8 +196,7 @@ pub proof fn lemma_failure(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, oi: in
         let choices = |_: nat, _: nat| 0int;
         let (base, mem, ns, after) = lemma_kernel_realization(s, p, l, &inp, choices);
         let contexts = grid_contexts(l, base, choices);
-        let init = spec_initial_state_for_program(p, mem);
-        let traces = isolated_traces(kernel_lines(p), contexts, init, ns);
+        let traces = grid::lemma_observation(s, p, &inp, contexts, mem, ns, after);
         let exec = grid_f32_observation(s, &inp, contexts[0], after, traces, Storage::F32);
         assert(run_obligations(s, &inp, &exec));
         assert(!outputs_numeric_satisfied(s, &inp, &exec));

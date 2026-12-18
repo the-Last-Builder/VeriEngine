@@ -74,6 +74,21 @@ pub open spec fn locally_unique(runs: Seq<Run>) -> bool {
     forall|t: int| 0 <= t < runs.len() ==> #[trigger] runs[t].writes@.no_duplicates()
 }
 
+/// Pure ledger facts, independent of the kind of replay that produced the runs.
+pub open spec fn paired(runs: Seq<Run>, w: Seq<Cell>, f: Seq<Float>) -> bool {
+    &&& in_order(runs) == (w, f)
+    &&& w.len() == f.len()
+    &&& forall|t: int|
+        0 <= t < runs.len() ==> {
+            let r = #[trigger] runs[t];
+            r.writes@.len() == r.values@.len()
+        }
+    &&& cross_disjoint(runs)
+    &&& membership(runs, w)
+    &&& forall|j: int| 0 <= j < w.len() ==> supplied(runs, #[trigger] w[j], f[j])
+    &&& locally_unique(runs) ==> w.no_duplicates()
+}
+
 pub open spec fn prefix(
     s: &OpSpec,
     p: &KernelProgram,
@@ -82,18 +97,9 @@ pub open spec fn prefix(
     w: Seq<Cell>,
     f: Seq<Float>,
 ) -> bool {
-    &&& in_order(runs) == (w, f)
-    &&& w.len() == f.len()
+    &&& paired(runs, w, f)
     &&& forall|t: int|
-        0 <= t < runs.len() ==> {
-            let r = #[trigger] runs[t];
-            &&& r.returned(s, p, l, thread_coords(l, t as nat))
-            &&& r.writes@.len() == r.values@.len()
-        }
-    &&& cross_disjoint(runs)
-    &&& membership(runs, w)
-    &&& forall|j: int| 0 <= j < w.len() ==> supplied(runs, #[trigger] w[j], f[j])
-    &&& locally_unique(runs) ==> w.no_duplicates()
+        0 <= t < runs.len() ==> (#[trigger] runs[t]).returned(s, p, l, thread_coords(l, t as nat))
 }
 
 pub open spec fn joined(
@@ -162,25 +168,14 @@ proof fn lemma_unique(w: Seq<Cell>, local: Seq<Cell>)
     }
 }
 
-proof fn lemma_extend(
-    s: &OpSpec,
-    p: &KernelProgram,
-    l: &CoreLaunch,
-    runs: Seq<Run>,
-    w: Seq<Cell>,
-    f: Seq<Float>,
-    r: Run,
-)
+proof fn lemma_extend(runs: Seq<Run>, w: Seq<Cell>, f: Seq<Float>, r: Run)
     requires
-        prefix(s, p, l, runs, w, f),
-        r.returned(s, p, l, thread_coords(l, runs.len())),
+        paired(runs, w, f),
         r.writes@.len() == r.values@.len(),
         forall|c: Cell| #[trigger] r.writes@.contains(c) ==> !w.contains(c),
     ensures
-        prefix(s, p, l, runs.push(r), w + r.writes@, f + r.values@),
+        paired(runs.push(r), w + r.writes@, f + r.values@),
 {
-    hide(Run::returned);
-    hide(thread_coords);
     let next = runs.push(r);
     let all = w + r.writes@;
     let values = f + r.values@;
@@ -190,8 +185,7 @@ proof fn lemma_extend(
     assert(all.len() == values.len());
     assert forall|t: int| 0 <= t < next.len() implies {
         let a = #[trigger] next[t];
-        &&& a.returned(s, p, l, thread_coords(l, t as nat))
-        &&& a.writes@.len() == a.values@.len()
+        a.writes@.len() == a.values@.len()
     } by {
         if t < runs.len() {
             assert(next[t] == runs[t]);
@@ -258,6 +252,38 @@ proof fn lemma_extend(
     assert(locally_unique(next) ==> all.no_duplicates());
 }
 
+impl Ledger {
+    /// Check only cross-run aliases. Move the first nonempty image without copying it.
+    fn append(&mut self, r: Run) -> (out: Option<Cell>)
+        requires
+            old(self).writes@.len() == old(self).values@.len(),
+        ensures
+            out is Some ==> old(self).writes@.contains(out->Some_0) && r.writes@.contains(
+                out->Some_0,
+            ),
+            out is None ==> {
+                &&& final(self).writes@ == old(self).writes@ + r.writes@
+                &&& final(self).values@ == old(self).values@ + r.values@
+                &&& forall|c: Cell| #[trigger]
+                    r.writes@.contains(c) ==> !old(self).writes@.contains(c)
+            },
+    {
+        if let Some(c) = overlap(&self.writes, &r.writes) {
+            return Some(c);
+        }
+        if self.writes.is_empty() {
+            assert(self.writes@ + r.writes@ =~= r.writes@);
+            assert(self.values@ + r.values@ =~= r.values@);
+            *self = Ledger { writes: r.writes, values: r.values };
+        } else {
+            let mut part = r;
+            self.writes.append(&mut part.writes);
+            self.values.append(&mut part.values);
+        }
+        None
+    }
+}
+
 pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Result<Ledger, Error>)
     requires
         grid_geometry(&k.launch),
@@ -298,7 +324,7 @@ pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Re
         let Some(coords) = replay::coordinates(&k.launch, thread) else {
             return Err(Error::Inconsistent { thread });
         };
-        let mut r = match replay::replay(guide, k, coords, remaining) {
+        let r = match replay::replay(guide, k, coords, remaining) {
             Ok(r) => r,
             Err(stop) => return Err(Error::Replay { thread, stop }),
         };
@@ -306,7 +332,9 @@ pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Re
         if r.writes.len() != r.values.len() {
             return Err(Error::Inconsistent { thread });
         }
-        if let Some(cell) = overlap(&ledger.writes, &r.writes) {
+        let ghost row = r;
+        let ghost prior = (ledger.writes@, ledger.values@);
+        if let Some(cell) = ledger.append(r) {
             proof {
                 let t = choose|t: int|
                     0 <= t < runs.len() && #[trigger] runs[t].writes@.contains(cell);
@@ -321,24 +349,21 @@ pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Re
             return Err(Error::Collision { thread, cell });
         }
         proof {
-            lemma_extend(
+            lemma_extend(runs, prior.0, prior.1, row);
+            let previous = runs;
+            runs = runs.push(row);
+            assert forall|t: int| 0 <= t < runs.len() implies (#[trigger] runs[t]).returned(
                 &k.contract,
                 &k.program,
                 &k.launch,
-                runs,
-                ledger.writes@,
-                ledger.values@,
-                r,
-            );
-            runs = runs.push(r);
-        }
-        if ledger.writes.is_empty() {
-            assert(ledger.writes@ + r.writes@ =~= r.writes@);
-            assert(ledger.values@ + r.values@ =~= r.values@);
-            ledger = Ledger { writes: r.writes, values: r.values };
-        } else {
-            ledger.writes.append(&mut r.writes);
-            ledger.values.append(&mut r.values);
+                thread_coords(&k.launch, t as nat),
+            ) by {
+                if t < previous.len() {
+                    assert(runs[t] == previous[t]);
+                } else {
+                    assert(runs[t] == row);
+                }
+            }
         }
         thread += 1;
     }

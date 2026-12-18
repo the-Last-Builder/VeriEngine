@@ -102,6 +102,7 @@ proof fn lemma_covered_return(
 ) -> (ns: Seq<nat>)
     requires
         kernel_satisfies_spec(s, p, l),
+        !has_joint_site(kernel_lines(p)),
         f32_binding(s, inp, l.params@, base, mem),
     ensures
         ({
@@ -240,6 +241,7 @@ pub proof fn lemma_duplicate(
         f32_abi_valid(s, l),
         grid_geometry(l),
         kernel_program_valid(p, l),
+        !has_joint_site(kernel_lines(p)),
         grid_register_budget(p, l),
         exists|base: ThreadContext, mem: Map<int, int>|
             f32_binding(s, &static_f32_zero_input(s), l.params@, base, mem),
@@ -295,6 +297,7 @@ pub proof fn lemma_omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
         f32_abi_valid(s, l),
         grid_geometry(l),
         kernel_program_valid(p, l),
+        !has_joint_site(kernel_lines(p)),
         grid_register_budget(p, l),
         exists|base: ThreadContext, mem: Map<int, int>|
             f32_binding(s, &static_f32_zero_input(s), l.params@, base, mem),

@@ -248,6 +248,7 @@ proof fn lemma_collision(k: &Prepared, cell: Cell, thread: nat)
         f32_abi_valid(&k.contract, &k.launch),
         grid_geometry(&k.launch),
         kernel_program_valid(&k.program, &k.launch),
+        !has_joint_site(kernel_lines(&k.program)),
         grid_register_budget(&k.program, &k.launch),
         ledger::collision(&k.contract, &k.program, &k.launch, cell, thread),
     ensures
@@ -275,6 +276,7 @@ proof fn lemma_missing(k: &Prepared, data: &ledger::Ledger, cell: Cell)
         f32_abi_valid(&k.contract, &k.launch),
         grid_geometry(&k.launch),
         kernel_program_valid(&k.program, &k.launch),
+        !has_joint_site(kernel_lines(&k.program)),
         grid_register_budget(&k.program, &k.launch),
         coverage::required(&k.contract, cell),
         !data.writes@.contains(cell),
@@ -335,7 +337,7 @@ fn decide_grid<'a>(
             Pending::ThreadLedger { thread },
         ),
         Err(ledger::Error::Collision { thread, cell }) => {
-            if !outputs::valid(guide, &k.contract, &k.outputs, k.max_cells) {
+            if k.jumps.joint() || !outputs::valid(guide, &k.contract, &k.outputs, k.max_cells) {
                 return Verdict::Inconclusive(Pending::Collision { thread, cell });
             }
             let w = Violation::DuplicateStore { cell, thread };
@@ -348,7 +350,7 @@ fn decide_grid<'a>(
     };
     if let Err(gap) = coverage::complete(&k.contract, &data.writes) {
         if let coverage::Gap::Missing(cell) = gap {
-            if outputs::valid(guide, &k.contract, &k.outputs, k.max_cells) {
+            if !k.jumps.joint() && outputs::valid(guide, &k.contract, &k.outputs, k.max_cells) {
                 let w = Violation::MissingGridStore { cell };
                 proof {
                     lemma_missing(&k, &data, cell);

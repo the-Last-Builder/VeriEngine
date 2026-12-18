@@ -36,6 +36,7 @@ proof fn lemma_vector_formation(
         input_domain_nonempty(s),
         f32_abi_valid(s, l),
         kernel_program_valid(p, l),
+        !has_joint_site(kernel_lines(p)),
         grid_geometry(l),
         grid_register_budget(p, l),
         forall|inp: InputState| #[trigger]
