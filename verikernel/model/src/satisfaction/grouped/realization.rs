@@ -13,6 +13,7 @@ use vstd::prelude::*;
 
 pub mod history;
 pub mod origin;
+pub mod outcome;
 pub mod completion;
 pub mod inversion;
 
