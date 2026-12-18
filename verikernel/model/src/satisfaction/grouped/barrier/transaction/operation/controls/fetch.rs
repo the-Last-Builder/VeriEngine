@@ -144,8 +144,18 @@ proof fn placed(l: &CoreLaunch)
 {
     reveal_with_fuel(spec_find_param_rec, 2);
     reveal_with_fuel(placement::declared_bytes, 2);
+    let ds = l.shared_regions@;
+    let name = ds[0].name@;
+    assert(satisfaction::kernel_symbol(name));
+    assert(name[0] != l.entry_name@[0]);
+    assert forall|k: int| 0 <= k < l.params@.len() implies (#[trigger] l.params@[k]).name@
+        != name by {
+        assert(k == 0 && l.params@[k].name@[0] != name[0]);
+    }
     assert(placement::sizes(l) =~= seq![24nat]);
-    assert(placement::admissible(l, place()));
+    assert(placement::declared_bytes(placement::sizes(l), ds.len()) == 24);
+    assert(placement::static_shared(l));
+    assert(placement::fits(placement::sizes(l), l.max_smem_limit, place()));
     placement::lemma_binding(l, place(), 0);
     assert(binding::layout(l, binding()));
     binding::lemma_lookup(l, binding(), 7, 0, 0);
