@@ -6,6 +6,7 @@ use crate::analysis::exponential::weighted::*;
 use crate::analysis::*;
 use quantity::agreement::*;
 
+pub mod application;
 mod controls;
 
 verus! {
