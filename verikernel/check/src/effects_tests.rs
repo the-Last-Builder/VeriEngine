@@ -204,6 +204,75 @@ spec fn broadcast_lines(stores: nat, extra: u64) -> Seq<FlatPtxLine> {
     }
 }
 
+// The first pair reads exactly the protected word. Hide the vector's
+// concrete initialization once the byte facts have been established.
+proof fn lemma_read_word(lines: Seq<FlatPtxLine>, ctx: ThreadContext, s: ThreadState, word: int)
+    requires
+        2 <= lines.len(),
+        lines[0] == (FlatPtxLine::Inst {
+            inst: KernelInst::LoadParamU64 { dst_rd: Reg64 { id: 0 }, param_id: 0 },
+        }),
+        lines[1] == (FlatPtxLine::Inst {
+            inst: KernelInst::LdGlobalF32 { dst_f: RegF32 { id: 0 }, addr_rd: Reg64 { id: 0 } },
+        }),
+        s.pc == 0 && s.rd.len() == 3 && s.f.len() == 1,
+        ctx.params_u64.dom().contains(0u32) && ctx.params_u64[0u32] == 16,
+        spec_bytes_initialized(s.mem, 16, 4),
+        spec_load_u32_le(s.mem, 16) == word,
+    ensures
+        ({
+            let t = spec_next_state(lines, ctx, s);
+            let u = spec_next_state(lines, ctx, t);
+            &&& spec_is_next(lines, ctx, s) && spec_step_mem_event(lines, ctx, s, 0) == None
+            &&& spec_is_next(lines, ctx, t) && spec_step_mem_event(lines, ctx, t, 1) == Some(
+                MemoryEvent {
+                    step_index: 1,
+                    pc: 1,
+                    addr: 16,
+                    width: 4,
+                    is_write: false,
+                    bytes: spec_mem_bytes_le(s.mem, 16),
+                },
+            )
+            &&& u.pc == 2 && u.rd.len() == 3 && spec_current_rd(u, Reg64 { id: 0 }) == Ok(16int)
+            &&& u.mem == s.mem && spec_current_f(u, RegF32 { id: 0 }) == Ok(word)
+        }),
+{
+    hide(spec_load_u32_le);
+    hide(spec_mem_bytes_le);
+    lemma_first_uninit_byte_none_iff_initialized(s.mem, 16, 4);
+    let t = spec_next_state(lines, ctx, s);
+    assert(t.pc == 1 && t.rd[0] == Some(16int));
+}
+
+// The two address calculations share a source register, not a memory access.
+proof fn lemma_offset(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    dst: u32,
+    offset: u64,
+)
+    requires
+        s.pc < lines.len(),
+        lines[s.pc as int] == (FlatPtxLine::Inst {
+            inst: KernelInst::AddU64Imm {
+                dst_rd: Reg64 { id: dst },
+                lhs_rd: Reg64 { id: 0 },
+                imm64: offset,
+            },
+        }),
+        dst < s.rd.len(),
+        offset <= 8,
+        spec_current_rd(s, Reg64 { id: 0 }) == Ok(16int),
+    ensures
+        spec_step(lines, ctx, s) == StepOutcome::Next(
+            spec_with_pc(spec_set_rd(s, dst, 16 + offset as int), s.pc + 1),
+        ),
+        spec_step_mem_event(lines, ctx, s, s.pc) == None,
+{
+}
+
 proof fn lemma_load_prefix(low: u8, stores: nat, extra: u64)
     requires
         stores <= 2,
@@ -236,21 +305,24 @@ proof fn lemma_load_prefix(low: u8, stores: nat, extra: u64)
             &&& spec_current_f(w, RegF32 { id: 0 }) == Ok(0x3f800000 + low as int)
         }),
 {
-    reveal_with_fuel(spec_first_uninit_byte, 5);
+    hide(spec_step);
+    hide(spec_step_mem_event);
+    hide(spec_load_u32_le);
+    hide(spec_mem_bytes_le);
+    hide(spec_bytes_initialized);
+    hide(spec_state_well_formed);
+    hide(spec_store_u32_le);
     let lines = broadcast_lines(stores, extra);
     let ctx = context();
     let s = initial(low);
     let word = 0x3f800000 + low as int;
     lemma_initial(low);
-    assert(spec_first_uninit_byte(s.mem, 16, 4) == None);
+    lemma_read_word(lines, ctx, s, word);
     let t = spec_next_state(lines, ctx, s);
-    assert(t.pc == 1 && t.rd[0] == Some(16int));
     let u = spec_next_state(lines, ctx, t);
-    assert(u.pc == 2 && u.f[0] == Some(word));
+    lemma_offset(lines, ctx, u, 1, 4);
     let v = spec_next_state(lines, ctx, u);
-    assert(v.pc == 3 && v.rd[1] == Some(20int));
-    let w = spec_next_state(lines, ctx, v);
-    assert(w.pc == 4 && w.rd[2] == Some(16 + extra as int));
+    lemma_offset(lines, ctx, v, 2, extra);
 }
 
 proof fn lemma_copy_bytes(low: u8, extra: u64)
@@ -284,6 +356,53 @@ proof fn lemma_copy_bytes(low: u8, extra: u64)
     }
 }
 
+// Prove a single store frame before composing the suffix. The next
+// address and source survive even a write that replaces identical bytes.
+proof fn lemma_store_word(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    reg: u32,
+    addr: int,
+    word: int,
+)
+    requires
+        s.pc < lines.len(),
+        lines[s.pc as int] == (FlatPtxLine::Inst {
+            inst: KernelInst::StGlobalF32 { addr_rd: Reg64 { id: reg }, val_f: RegF32 { id: 0 } },
+        }),
+        spec_current_rd(s, Reg64 { id: reg }) == Ok(addr),
+        spec_current_f(s, RegF32 { id: 0 }) == Ok(word),
+        0 <= addr && addr + 4 <= 18446744073709551616 && addr % 4 == 0,
+    ensures
+        spec_step(lines, ctx, s) == StepOutcome::Next(
+            ThreadState { pc: s.pc + 1, mem: spec_store_u32_le(s.mem, addr, word), ..s },
+        ),
+        spec_step_mem_event(lines, ctx, s, s.pc) == Some(
+            MemoryEvent {
+                pc: s.pc,
+                step_index: s.pc,
+                addr,
+                width: 4,
+                is_write: true,
+                bytes: spec_u32_le_bytes(word),
+            },
+        ),
+{
+    hide(spec_store_u32_le);
+    hide(spec_u32_le_bytes);
+    lemma_write_event_from_store_operands(
+        lines,
+        ctx,
+        s,
+        s.pc,
+        Reg64 { id: reg },
+        RegF32 { id: 0 },
+        addr,
+        word,
+    );
+}
+
 proof fn lemma_store_suffix(low: u8, stores: nat, extra: u64, w: ThreadState)
     requires
         stores <= 2,
@@ -310,6 +429,8 @@ proof fn lemma_store_suffix(low: u8, stores: nat, extra: u64, w: ThreadState)
         }),
 {
     hide(initial);
+    hide(spec_exec_inst);
+    hide(spec_step_mem_event);
     hide(spec_store_u32_le);
     hide(spec_load_u32_le);
     hide(spec_u32_le_bytes);
@@ -326,10 +447,12 @@ proof fn lemma_store_suffix(low: u8, stores: nat, extra: u64, w: ThreadState)
     let word = 0x3f800000 + low as int;
     let after = spec_trace_state_after(lines, ctx, w, stores);
     if stores > 0 {
+        lemma_store_word(lines, ctx, w, 1, 20, word);
         let x = spec_next_state(lines, ctx, w);
         assert(x.pc == 5 && x.mem == spec_store_u32_le(s.mem, 20, word));
         assert(spec_load_u32_le(x.mem, 20) == word);
         if stores == 2 {
+            lemma_store_word(lines, ctx, x, 2, 16 + extra as int, word);
             let y = spec_next_state(lines, ctx, x);
             assert(y.pc == 6 && y.mem == spec_store_u32_le(x.mem, 16 + extra as int, word));
             assert(after == y);
