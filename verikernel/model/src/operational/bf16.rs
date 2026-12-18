@@ -1,7 +1,7 @@
 //! Operand-level semantics for the two global BF16 instruction pairs. As in
 //! `spec_exec_inst`, the caller advances PC on success and retains the input
 //! state on fault. Only `Ok` carries a committed access, including a same-value
-//! store. These functions do not extend the fetched instruction subset.
+//! store. The fetched step projects state and events from this result.
 use super::scalar::*;
 use super::*;
 use crate::hardware::scalar::*;
@@ -497,6 +497,83 @@ proof fn narrowing_and_frame() {
     let inf = sample(0, 0x7f800000, Map::empty());
     assert(spec_store(ctx, high, ex_rd(0), h, ex_f(0), 0) == Err(StepFault::ExceptionalScalar));
     assert(spec_store(ctx, inf, ex_rd(0), h, ex_f(0), 0) == Err(StepFault::UnsupportedScalar));
+}
+
+// Two fetched instructions at the top halfword. Both events are required
+// even though the store rewrites the same signed zero.
+proof fn fetched_round_trip() {
+    hide(cvt_rn_bf16_f32);
+    reveal(vstd::arithmetic::power::pow);
+    conversion_examples();
+    assert(Storage::Bf16.finite(0x8000) && spec_hw_f32_finite(
+        spec_hw_profile(TargetArch::Sm90a),
+        binary_value(Storage::F32, 0x80000000),
+    )) by (compute);
+    let h = Reg16 { id: 0 };
+    let a = 18446744073709551614int;
+    let ctx = spec_with_choices(ex_zero_context(), |_: nat| 0x8000int);
+    let input = spec_with_pc(sample(a, 1, map![a=>0int,a+1=>128int]), 0);
+    let ld = KernelInst::LdGlobalBf16ToF32 { dst_f: ex_f(0), tmp_h: h, addr_rd: ex_rd(0) };
+    let st = KernelInst::StGlobalF32AsBf16 { addr_rd: ex_rd(0), tmp_h: h, val_f: ex_f(0) };
+    let lines = seq![ex_inst(ld), ex_inst(st), FlatPtxLine::Ret];
+    let mid = spec_next_state(lines, ctx, input);
+    let end = spec_next_state(lines, ctx, mid);
+    lemma_load(ctx, input, ex_f(0), h, ex_rd(0), 17);
+    assert(spec_step(lines, ctx, input) == StepOutcome::Next(mid));
+    assert(mid.h[0] == Some(0x8000int) && mid.f[0] == Some(0x80000000int) && mid.scalar_ordinal
+        == 3);
+    lemma_store_effects(ctx, mid, ex_rd(0), h, ex_f(0), 18);
+    assert(spec_step(lines, ctx, mid) == StepOutcome::Next(end));
+    let rd = MemoryEvent {
+        pc: 0,
+        step_index: 17,
+        is_write: false,
+        addr: a,
+        width: 2,
+        bytes: seq![0int, 128int],
+    };
+    let wr = MemoryEvent { pc: 1, step_index: 18, is_write: true, ..rd };
+    assert(end.mem =~= input.mem);
+    assert(end.h[0] == Some(0x8000int) && end.scalar_ordinal == 4 && end.pc == 2);
+    assert(spec_step_mem_event(lines, ctx, input, 17) == Some(rd));
+    assert(spec_step_mem_event(lines, ctx, mid, 18) == Some(wr));
+    reveal_with_fuel(spec_collect_trace_events_from, 3);
+    assert(spec_collect_trace_events_from(lines, ctx, input, 17, 2) =~= seq![rd, wr]);
+}
+
+proof fn fetched_failures() {
+    hide(cvt_rn_bf16_f32);
+    conversion_examples();
+    let ctx = ex_zero_context();
+    let h = Reg16 { id: 0 };
+    let lines = seq![
+        ex_inst(KernelInst::StGlobalF32AsBf16 { addr_rd: ex_rd(0), tmp_h: h, val_f: ex_f(0) }),
+    ];
+    let inf = spec_with_pc(sample(0, 0x7f800000, Map::empty()), 0);
+    let bad = ThreadState { h: Seq::empty(), ..inf };
+    let odd = spec_with_pc(sample(1, 0x7f800000, Map::empty()), 0);
+    assert(spec_step(lines, ctx, inf) == StepOutcome::Faulted(inf, StepFault::UnsupportedScalar));
+    assert(spec_step(lines, ctx, bad) == StepOutcome::Faulted(
+        bad,
+        StepFault::OperandOutOfRange { bank: RegisterBank::H16, id: 0 },
+    ));
+    assert(spec_step(lines, ctx, odd) == StepOutcome::Faulted(
+        odd,
+        StepFault::MisalignedAccess { addr: 1, align_bytes: 2 },
+    ));
+    lemma_faulted_step_no_event(lines, ctx, inf, 31);
+    lemma_faulted_step_no_event(lines, ctx, bad, 31);
+    lemma_faulted_step_no_event(lines, ctx, odd, 31);
+    let ld = seq![
+        ex_inst(KernelInst::LdGlobalBf16ToF32 { dst_f: ex_f(0), tmp_h: h, addr_rd: ex_rd(0) }),
+    ];
+    let absent = ThreadState { mem: map![0int=>2int], ..inf };
+    lemma_load(ctx, absent, ex_f(0), h, ex_rd(0), 19);
+    assert(spec_step(ld, ctx, absent) == StepOutcome::Faulted(
+        absent,
+        StepFault::UninitializedRead { addr: 1 },
+    ));
+    lemma_faulted_step_no_event(ld, ctx, absent, 19);
 }
 
 } // verus!

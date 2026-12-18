@@ -26,12 +26,12 @@
 //! step consumes one dynamic choice, even on a loop revisit. A
 //! definite exceptional result and an unsupported numerical case are distinct faults.
 //!
-//! Memory instructions: `LdGlobalF32` reads four little-endian bytes from an aligned 64-bit
-//! address into raw F32 bits; `StGlobalF32` stores four little-endian bytes. Every loaded
-//! byte must already be present in the partial byte map; otherwise the first missing byte
-//! address is reported. Stores insert the four bytes, thereby initializing them. Every
-//! instruction in `KernelInst` outside this explicit subset faults with
-//! `UnsupportedInstruction`; `spec_supported_inst` names the exact coverage boundary.
+//! Global F32 loads and stores transfer four aligned little-endian bytes.
+//! `LdGlobalBf16ToF32` and `StGlobalF32AsBf16` transfer two aligned bytes and
+//! write the real halfword scratch register. Widening is exact; narrowing
+//! consumes one dynamic choice. The first absent input byte faults. A store
+//! initializes every byte it transfers. Other instructions outside this
+//! subset fault with `UnsupportedInstruction`; see `spec_supported_inst`.
 //!
 //! Successful global memory reads and writes are recorded as ordered `MemoryEvent` values by
 //! `spec_step_mem_event` and `spec_trace_events`. Events are derived only from the fetched
@@ -53,7 +53,8 @@
 //! label before reading its predicate, so a missing label faults even when the predicate
 //! would skip the branch. `LdGlobalF32` checks address register validity, address range and 4-byte
 //! alignment, then byte initialization. `StGlobalF32` checks the address register, address
-//! range and alignment, then the value register.
+//! range and alignment, then the value register. BF16 pairs check the
+//! scratch destination before the address and use two-byte alignment.
 //!
 //! # Bridge for the whole-machine owner
 //!
@@ -985,10 +986,15 @@ pub open spec fn spec_transport_inst(inst: KernelInst) -> bool {
     }
 }
 
-/// Transport and scalar arithmetic. `kernel_program_valid` additionally restricts
-/// parameter loads to the pointer-only launch contract, even on untaken paths.
-pub open spec fn spec_supported_inst(inst: KernelInst) -> bool {
+/// The pointer-only F32 grid contract consumes this sublanguage. A physical
+/// halfword transition alone does not establish mixed-width memory effects.
+pub open spec fn spec_word_inst(inst: KernelInst) -> bool {
     spec_transport_inst(inst) || scalar::spec_scalar_dst(inst) is Some
+}
+
+/// All register, scalar and memory operations implemented by `spec_exec_inst`.
+pub open spec fn spec_supported_inst(inst: KernelInst) -> bool {
+    spec_word_inst(inst) || inst is LdGlobalBf16ToF32 || inst is StGlobalF32AsBf16
 }
 
 /// Executes one supported instruction without changing `pc`. Every unsupported variant
@@ -1078,6 +1084,28 @@ pub open spec fn spec_exec_inst(inst: KernelInst, ctx: ThreadContext, s: ThreadS
             spec_commit_f(s, dst_f, spec_load_global_f32(s, addr_rd))
         },
         KernelInst::StGlobalF32 { addr_rd, val_f } => { spec_store_global_f32(s, addr_rd, val_f) },
+        KernelInst::LdGlobalBf16ToF32 { dst_f, tmp_h, addr_rd } => match bf16::spec_load(
+            ctx,
+            s,
+            dst_f,
+            tmp_h,
+            addr_rd,
+            0,
+        ) {
+            Ok((t, _)) => Ok(t),
+            Err(f) => Err(f),
+        },
+        KernelInst::StGlobalF32AsBf16 { addr_rd, tmp_h, val_f } => match bf16::spec_store(
+            ctx,
+            s,
+            addr_rd,
+            tmp_h,
+            val_f,
+            0,
+        ) {
+            Ok((t, _)) => Ok(t),
+            Err(f) => Err(f),
+        },
         // Resolve against s, not the incremented state. Only an Ok carries the
         // new ordinal out; on Err, spec_step returns the original s unchanged.
         _ => match scalar::spec_scalar_dst(inst) {
@@ -1329,6 +1357,18 @@ pub open spec fn spec_step_mem_event(
                     },
                 ),
                 _ => None,
+            },
+            FlatPtxLine::Inst {
+                inst: KernelInst::LdGlobalBf16ToF32 { dst_f, tmp_h, addr_rd },
+            } => match bf16::spec_load(ctx, s, dst_f, tmp_h, addr_rd, step_index) {
+                Ok((_, e)) => Some(e),
+                Err(_) => None,
+            },
+            FlatPtxLine::Inst {
+                inst: KernelInst::StGlobalF32AsBf16 { addr_rd, tmp_h, val_f },
+            } => match bf16::spec_store(ctx, s, addr_rd, tmp_h, val_f, step_index) {
+                Ok((_, e)) => Some(e),
+                Err(_) => None,
             },
             _ => None,
         }
@@ -2822,6 +2862,12 @@ pub proof fn lemma_exec_inst_result_well_formed(
         KernelInst::StGlobalF32 { addr_rd, val_f } => {
             lemma_store_global_f32_preserves_shape(s, addr_rd, val_f);
         },
+        KernelInst::LdGlobalBf16ToF32 { dst_f, tmp_h, addr_rd } => {
+            bf16::lemma_load(ctx, s, dst_f, tmp_h, addr_rd, 0);
+        },
+        KernelInst::StGlobalF32AsBf16 { addr_rd, tmp_h, val_f } => {
+            bf16::lemma_store_effects(ctx, s, addr_rd, tmp_h, val_f, 0);
+        },
         _ => if let Some(dst) = scalar::spec_scalar_dst(inst) {
             // A request can be any int. It is the resolved word, not the
             // request, whose bound permits this update of the F32 bank.
@@ -2853,8 +2899,6 @@ pub proof fn lemma_unsupported_inst_faults(inst: KernelInst, ctx: ThreadContext,
         | KernelInst::RcpApproxFtzF32 { .. }
         | KernelInst::CvtRnBf16x2F32 { .. }
         | KernelInst::ShflSyncBflyF32 { .. }
-        | KernelInst::LdGlobalBf16ToF32 { .. }
-        | KernelInst::StGlobalF32AsBf16 { .. }
         | KernelInst::LdMatrixX4B16 { .. }
         | KernelInst::StMatrixX4B16 { .. }
         | KernelInst::TmaLoadG2S { .. }
@@ -2993,7 +3037,7 @@ proof fn lemma_mem_bytes_le_shape(mem: Map<int, int>, addr: int)
 // bytes and the new map from the old register. Neither establishes ownership:
 // effects::f32_accesses_allowed checks the trace against declared buffers.
 /// Address, transferred bytes, and committed state are tied to the same fetched
-/// instruction. Reads use initialized memory; writes use the source register bits.
+/// instruction. Widening uses the loaded bits; narrowing uses the resolved result.
 pub open spec fn spec_mem_event_fields(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -3005,13 +3049,30 @@ pub open spec fn spec_mem_event_fields(
     &&& s.pc < lines.len()
     &&& e.step_index == step_index
     &&& e.pc == s.pc
-    &&& e.width == 4
-    &&& 0 <= e.addr && e.addr + 4 <= 18446744073709551616
-    &&& e.addr % 4 == 0
-    &&& e.bytes.len() == 4
-    &&& forall|i: int| 0 <= i < 4 ==> 0 <= e.bytes[i] && e.bytes[i] < 256
+    &&& (e.width == 2 && e.addr % 2 == 0) || (e.width == 4 && e.addr % 4 == 0)
+    &&& 0 <= e.addr && e.addr + e.width <= 18446744073709551616
+    &&& e.bytes.len() == e.width
+    &&& forall|i: int| 0 <= i < e.width ==> 0 <= #[trigger] e.bytes[i] < 256
     &&& (!e.is_write ==> match lines[s.pc as int] {
+        FlatPtxLine::Inst { inst: KernelInst::LdGlobalBf16ToF32 { dst_f, tmp_h, addr_rd } } => {
+            let h = spec_load_u16_le(s.mem, e.addr);
+            &&& e.width == 2
+            &&& spec_current_rd(s, addr_rd) == Ok(e.addr)
+            &&& spec_bytes_initialized(s.mem, e.addr, 2)
+            &&& e.bytes == seq![s.mem[e.addr] % 256, s.mem[e.addr + 1] % 256]
+            &&& crate::hardware::scalar::cvt_f32_bf16(ctx.target_arch, h).allows(h * 65536)
+            &&& tmp_h.id < s.h.len() && dst_f.id < s.f.len()
+            &&& spec_step(lines, ctx, s) == StepOutcome::Next(
+                ThreadState {
+                    pc: s.pc + 1,
+                    h: s.h.update(tmp_h.id as int, Some(h)),
+                    f: s.f.update(dst_f.id as int, Some(h * 65536)),
+                    ..s
+                },
+            )
+        },
         FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { dst_f, addr_rd } } => {
+            &&& e.width == 4
             &&& spec_current_rd(s, addr_rd) == Ok(e.addr)
             &&& spec_bytes_initialized(s.mem, e.addr, 4)
             &&& e.bytes =~= spec_mem_bytes_le(s.mem, e.addr)
@@ -3031,8 +3092,30 @@ pub open spec fn spec_mem_event_fields(
         _ => false,
     })
     &&& (e.is_write ==> match lines[s.pc as int] {
+        FlatPtxLine::Inst { inst: KernelInst::StGlobalF32AsBf16 { addr_rd, tmp_h, val_f } } => {
+            let h = e.bytes[0] + 256 * e.bytes[1];
+            &&& e.width == 2
+            &&& spec_current_rd(s, addr_rd) == Ok(e.addr)
+            &&& spec_current_f(s, val_f) matches Ok(x) && {
+                let profile = crate::hardware::scalar::cvt_rn_bf16_f32(ctx.target_arch, x);
+                &&& scalar::spec_resolve_scalar(profile, (ctx.scalar_choices)(s.scalar_ordinal))
+                    == Ok(h)
+                &&& profile.allows(h)
+            }
+            &&& tmp_h.id < s.h.len()
+            &&& spec_step(lines, ctx, s) == StepOutcome::Next(
+                ThreadState {
+                    pc: s.pc + 1,
+                    scalar_ordinal: s.scalar_ordinal + 1,
+                    h: s.h.update(tmp_h.id as int, Some(h)),
+                    mem: s.mem.insert(e.addr, e.bytes[0]).insert(e.addr + 1, e.bytes[1]),
+                    ..s
+                },
+            )
+        },
         FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { addr_rd, val_f } } => {
-            match spec_current_rd(s, addr_rd) {
+            &&& e.width == 4
+            &&& match spec_current_rd(s, addr_rd) {
                 Ok(addr) => {
                     addr == e.addr && match spec_current_f(s, val_f) {
                         Ok(word) => {
@@ -3072,7 +3155,21 @@ pub proof fn lemma_step_mem_event_fields(
         e.step_index == step_index,
         spec_mem_event_fields(lines, ctx, s, step_index, e),
 {
+    hide(crate::hardware::scalar::cvt_rn_bf16_f32);
+    hide(crate::hardware::scalar::cvt_f32_bf16);
     match lines[s.pc as int] {
+        FlatPtxLine::Inst { inst: KernelInst::LdGlobalBf16ToF32 { dst_f, tmp_h, addr_rd } } => {
+            bf16::lemma_load(ctx, s, dst_f, tmp_h, addr_rd, step_index);
+            assert forall|i: int| 0 <= i < e.width implies 0 <= #[trigger] e.bytes[i] < 256 by {
+                assert(i == 0 || i == 1);
+            }
+        },
+        FlatPtxLine::Inst { inst: KernelInst::StGlobalF32AsBf16 { addr_rd, tmp_h, val_f } } => {
+            bf16::lemma_store_effects(ctx, s, addr_rd, tmp_h, val_f, step_index);
+            assert forall|i: int| 0 <= i < e.width implies 0 <= #[trigger] e.bytes[i] < 256 by {
+                assert(i == 0 || i == 1);
+            }
+        },
         FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { dst_f, addr_rd } } => {
             // The event guard required Next. Work backward through commit to
             // exclude every load error, then turn the failed search for a hole
@@ -3102,13 +3199,17 @@ pub proof fn lemma_step_mem_event_iff_access(
     ensures
         (spec_step_mem_event(lines, ctx, s, step_index) is Some) <==> (spec_is_next(lines, ctx, s)
             && s.pc < lines.len() && match lines[s.pc as int] {
-            FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { .. } }
+            FlatPtxLine::Inst { inst: KernelInst::LdGlobalBf16ToF32 { .. } }
+            | FlatPtxLine::Inst { inst: KernelInst::StGlobalF32AsBf16 { .. } }
+            | FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { .. } }
             | FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { .. } } => true,
             _ => false,
         }),
 {
     if s.pc < lines.len() {
         match lines[s.pc as int] {
+            FlatPtxLine::Inst { inst: KernelInst::LdGlobalBf16ToF32 { .. } } => {},
+            FlatPtxLine::Inst { inst: KernelInst::StGlobalF32AsBf16 { .. } } => {},
             FlatPtxLine::Inst { inst: KernelInst::LdGlobalF32 { .. } } => {},
             FlatPtxLine::Inst { inst: KernelInst::StGlobalF32 { .. } } => {},
             _ => {},
@@ -4555,10 +4656,10 @@ proof fn example_failed_store_no_committed_write() {
 
     let unsupported = seq![
         ex_inst(
-            KernelInst::StGlobalF32AsBf16 {
-                addr_rd: ex_rd(0),
-                tmp_h: Reg16 { id: 0 },
-                val_f: ex_f(0),
+            KernelInst::StMatrixX4B16 {
+                addr_r: ex_reg(0),
+                vals_r4: [ex_reg(0), ex_reg(1), ex_reg(2), ex_reg(3)],
+                trans: false,
             },
         ),
     ];
