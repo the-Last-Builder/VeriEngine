@@ -6,6 +6,7 @@
 use super::*;
 
 mod controls;
+pub mod reuse;
 
 verus! {
 
