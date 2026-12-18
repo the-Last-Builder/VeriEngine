@@ -238,8 +238,9 @@ pub proof fn lemma_protected(
             let d = buffer_dtype_at(s, b as int);
             let addr = at(s, ctx, b, p);
             &&& forall|a: int|
-                addr <= a < addr + width(d) ==> #[trigger] byte_unchanged(before, after, a) && !(
-                exists|t: int| thread_writes_byte(traces, t, a))
+                addr <= a < addr + width(d) ==> #[trigger] byte_unchanged(before, after, a)
+            &&& forall|a: int, t: int|
+                addr <= a < addr + width(d) ==> !#[trigger] thread_writes_byte(traces, t, a)
             &&& supported(d) && spec_bytes_initialized(after, addr, width(d))
             &&& load(d, after, addr) == old_bits(inp, b as int, p)
             &&& write_indices(s, inp, ctx, grid_events(traces), b, p) == Set::<int>::empty()
@@ -269,6 +270,10 @@ pub proof fn lemma_protected(
             lemma_unique_owner(s, inp, params, ctx, before, b, p, c, q, a);
         }
         lemma_frame(s, inp, ctx, before, after, traces, a);
+    }
+    assert forall|a: int, t: int|
+        addr <= a < addr + width(d) implies !#[trigger] thread_writes_byte(traces, t, a) by {
+        assert(byte_unchanged(before, after, a));
     }
     lemma_cell_frame(d, before, after, addr);
 }

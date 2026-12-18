@@ -5,6 +5,8 @@ use super::*;
 use crate::encoding::*;
 use crate::satisfaction::*;
 
+pub mod arguments;
+
 verus! {
 
 pub ghost struct Allocation {
