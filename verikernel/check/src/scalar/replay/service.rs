@@ -60,24 +60,21 @@ pub(super) proof fn lemma_selected(b: Cta, k: nat, g: int, end: Option<Option<na
     epochs::lemma_peer(b, z.xs, k, g, end, g);
 }
 
-/// All instruction kinds update the selected warp in the same live image.
-/// Project this fact from an actual service, independently of its opcode.
+/// An ordinary service only changes the selected warp. A successful
+/// aggregate step alone would not imply this frame.
 pub(super) proof fn lemma_frame(
     b: Cta,
     l: &CoreLaunch,
     p: placement::Placement,
     q: Requests,
-    s: Seq<int>,
     g: int,
     z: Live,
     t: Live,
 )
     requires
-        execute(l, p, b, q, s) == Some(z),
-        execute(l, p, b, q, s.push(g)) == Some(t),
+        service(l, p, b, q, z, g) == Some(t),
         0 <= g < z.xs.len() == z.views.len(),
     ensures
-        service(l, p, b, q, z, g) == Some(t),
         t.xs == z.xs.update(g, t.xs[g]),
         t.views == z.views.update(g, t.views[g]),
 {
@@ -88,8 +85,6 @@ pub(super) proof fn lemma_frame(
     hide(at_work);
     hide(words::advance);
     hide(publish);
-    assert(s.push(g).drop_last() == s);
-    assert(service(l, p, b, q, z, g) == Some(t));
 }
 
 proof fn lemma_commit(
@@ -121,7 +116,8 @@ proof fn lemma_commit(
     hide(service);
     hide(fixed);
     hide(placement::admissible);
-    assert(s.push(g).drop_last() == s);
+    dispatch::lemma_ordinary(l, p, b, q, z, g, t);
+    lemma_select(l, p, b, q, s, g);
     assert forall|i: Issue| #[trigger] t.seen.dom().contains(i) implies 0 <= i.0 < t.xs.len() && i.1
         < t.xs[i.0].group.round by {
         if i.0 != g {

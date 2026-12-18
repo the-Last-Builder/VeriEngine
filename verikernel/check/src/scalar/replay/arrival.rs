@@ -61,6 +61,7 @@ pub(super) proof fn lemma_barrier(
         d.steps == a.steps + 1,
     ensures
         execute(&k.launch, p, b, q, s.push(g)) == Some(t),
+        service(&k.launch, p, b, q, z, g) == Some(t),
         service::fresh(t),
         epochs::frontier(b, t.xs, epoch, g + 1, Some(Some(a.pc as nat))),
         t.seen == z.seen,
@@ -192,6 +193,7 @@ pub(super) proof fn lemma_return(
         end is None || end == Some(None),
     ensures
         execute(&k.launch, p, b, q, s.push(g)) == Some(t),
+        service(&k.launch, p, b, q, z, g) == Some(t),
         service::fresh(t),
         epochs::frontier(b, t.xs, epoch, g + 1, Some(None)),
         t.seen == z.seen,

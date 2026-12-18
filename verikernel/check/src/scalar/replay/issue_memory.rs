@@ -150,6 +150,7 @@ pub(super) proof fn lemma_step(
         events::represents(&k.launch, p, before.view(), z.seen, epoch, old_at(inp)),
     ensures
         execute(&k.launch, p, b, q, s.push(g)) == Some(t),
+        service(&k.launch, p, b, q, z, g) == Some(t),
         service::fresh(t),
         ({
             let i = (g, z.xs[g].group.round);

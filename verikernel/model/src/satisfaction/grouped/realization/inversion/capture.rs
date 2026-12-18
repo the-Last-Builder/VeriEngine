@@ -303,6 +303,7 @@ pub(super) proof fn lemma_capture(
 ) -> (log: Seq<Path>)
     requires
         execute(l, p, b, q, s) == Some(t),
+        ordinary(l, p, b, q, s),
     ensures
         recorded(l, p, b, q, t, log),
     decreases s.len(),
@@ -336,8 +337,10 @@ pub(super) proof fn lemma_capture(
     } else {
         let u = s.drop_last();
         let z = execute(l, p, b, q, u)->Some_0;
-        let log = lemma_capture(l, p, b, q, u, z);
         let g = s.last();
+        assert(u.push(g) == s);
+        lemma_select(l, p, b, q, u, g);
+        let log = lemma_capture(l, p, b, q, u, z);
         let i = (g, z.xs[g].group.round);
         lemma_step(l, p, b, q, z, t, g);
         let next = Seq::new(b.warps, |h: int| update(log[h], t, g, h));
