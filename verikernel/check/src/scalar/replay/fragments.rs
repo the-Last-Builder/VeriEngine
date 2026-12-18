@@ -8,6 +8,7 @@ use verikernel_model::launch::TargetArch;
 use verikernel_model::warp::matrix::*;
 use vstd::prelude::*;
 
+pub mod rows;
 pub mod values;
 
 verus! {
