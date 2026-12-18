@@ -3,14 +3,11 @@
 //! Threads are ranks within four consecutive, aligned warps. Operand ordinals
 //! refer to positions in the instruction, not to the register IDs at those positions.
 use crate::hardware::*;
+use crate::ir::*;
 use crate::launch::CoreLaunch;
 use vstd::prelude::*;
 
 verus! {
-
-pub open spec fn valid_width(n: int) -> bool {
-    8 <= n <= 256 && n % 8 == 0
-}
 
 /// A full group in CTA-linear thread order. This does not require that other
 /// threads in the CTA form complete groups, or that any thread has issued.
@@ -61,7 +58,7 @@ pub open spec fn a_coord(thread: int, slot: int, half: int) -> (int, int) {
 // The two round trips for each operand prove both injectivity and coverage.
 pub proof fn lemma_d_coord(n: int, thread: int, slot: int)
     requires
-        valid_width(n),
+        spec_wgmma_bf16_width(n),
         0 <= thread < 128,
         0 <= slot < n / 2,
     ensures
@@ -77,7 +74,7 @@ pub proof fn lemma_d_coord(n: int, thread: int, slot: int)
 
 pub proof fn lemma_d_slot(n: int, row: int, col: int)
     requires
-        valid_width(n),
+        spec_wgmma_bf16_width(n),
         0 <= row < 64,
         0 <= col < n,
     ensures

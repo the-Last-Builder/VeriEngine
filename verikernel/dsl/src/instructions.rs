@@ -3,8 +3,10 @@ use super::{
 };
 use std::marker::PhantomData;
 use std::mem;
-use verikernel_format::emit::MAX_STMT_DEPTH;
-use verikernel_model::ir::{F32Operand, KernelInst, KernelProgram, KernelStmt, U32Operand};
+use verikernel_format::emit::{MAX_STMT_DEPTH, wgmma_bf16_shape};
+use verikernel_model::ir::{
+    F32Operand, KernelInst, KernelProgram, KernelStmt, U32Operand, WGMMA_MAX_PENDING,
+};
 use verikernel_model::launch::{CoreLaunch, CoreSharedDecl, SharedElemKind};
 use verimath::{Location, Port, Real, Reference};
 
@@ -1207,7 +1209,7 @@ impl<'k> Kernel<'k> {
     /// Construction does not track outstanding operations or prove readiness.
     pub fn wgmma_wait_group(&mut self, max_pending: u32) -> Result<()> {
         self.require_wgmma()?;
-        if max_pending > 7 {
+        if max_pending > WGMMA_MAX_PENDING {
             return Err(Error::InvalidWgmmaPending(max_pending));
         }
         append(&mut self.body, KernelInst::WgmmaWaitGroup { max_pending })?;
@@ -1220,9 +1222,10 @@ impl<'k> Kernel<'k> {
         issue: impl FnOnce(Vec<RegF32>, u32, bool) -> KernelInst,
     ) -> Result<[Def<'k, RegF32>; D]> {
         self.require_wgmma()?;
-        if !(4..=128).contains(&D) || !D.is_multiple_of(4) {
-            return Err(Error::InvalidWgmmaSlots(D));
-        }
+        let n_dim = u32::try_from(D.saturating_mul(2))
+            .ok()
+            .filter(|&n| wgmma_bf16_shape(n, D))
+            .ok_or(Error::InvalidWgmmaSlots(D))?;
         let (dst, scale_d) = match acc {
             WgmmaAcc::New(regs) => (regs, false),
             WgmmaAcc::InPlace(values) => {
@@ -1234,7 +1237,7 @@ impl<'k> Kernel<'k> {
         };
         self.f.define_many(&mut self.body, dst, |dst| {
             let d_regs = dst.iter().map(|reg| RegF32 { id: reg.id }).collect();
-            issue(d_regs, (D * 2) as u32, scale_d)
+            issue(d_regs, n_dim, scale_d)
         })
     }
 

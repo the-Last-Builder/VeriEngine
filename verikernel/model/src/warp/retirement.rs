@@ -1,7 +1,7 @@
 //! Wait guarantees for one aligned warpgroup's dynamic instruction stream.
 //! Count a collective once, not once per thread. Participation, operand legality,
 //! accumulator chaining and progress are separate from this guarantee.
-use crate::ir::KernelInst;
+use crate::ir::{KernelInst, WGMMA_MAX_PENDING};
 use vstd::prelude::*;
 
 verus! {
@@ -16,7 +16,7 @@ pub open spec fn issued(h: Seq<KernelInst>, i: int) -> bool {
 
 pub open spec fn valid_wait(op: KernelInst) -> bool {
     match op {
-        KernelInst::WgmmaWaitGroup { max_pending } => max_pending <= 7,
+        KernelInst::WgmmaWaitGroup { max_pending } => max_pending <= WGMMA_MAX_PENDING,
         _ => true,
     }
 }

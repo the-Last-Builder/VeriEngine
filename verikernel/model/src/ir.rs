@@ -223,8 +223,12 @@ pub enum KernelStmt {
 
 /// BF16 m64nNk16 has N/2 F32 accumulators per thread. The PTX ISA
 /// permits all multiples of eight through 256, including e.g. N=24.
+pub open spec fn spec_wgmma_bf16_width(n: int) -> bool {
+    8 <= n <= 256 && n % 8 == 0
+}
+
 pub open spec fn spec_wgmma_bf16_shape(n: u32, slots: nat) -> bool {
-    8 <= n <= 256 && n % 8 == 0 && slots == n / 2
+    spec_wgmma_bf16_width(n as int) && slots == n / 2
 }
 
 /// A wait may leave at most seven of the eight committed groups pending.

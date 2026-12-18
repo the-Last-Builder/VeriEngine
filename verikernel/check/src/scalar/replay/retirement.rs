@@ -1,6 +1,6 @@
 //! Feed one accepted instruction per dynamic warpgroup event. Keep tickets
 //! with their issuing stream; a ticket denotes a batch, not an issue identity.
-use verikernel_model::ir::KernelInst;
+use verikernel_model::ir::{KernelInst, WGMMA_MAX_PENDING};
 use verikernel_model::warp::retirement::*;
 use vstd::prelude::*;
 
@@ -188,7 +188,7 @@ impl Retirement {
                 next.committed = self.committed + 1;
             },
             KernelInst::WgmmaWaitGroup { max_pending } => {
-                if *max_pending > 7 {
+                if *max_pending > WGMMA_MAX_PENDING {
                     return Err(Error::InvalidWait);
                 }
                 let n = *max_pending as u64;

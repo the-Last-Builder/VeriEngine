@@ -83,10 +83,10 @@ fn group_base(l: &CoreLaunch, group: u32) -> (out: Option<u16>)
 // distinctness once without allocating storage proportional to an untrusted ID.
 fn destinations(p: &KernelProgram, n: u32, d: &[RegF32]) -> (ok: bool)
     ensures
-        ok == (map::valid_width(n as int) && d.len() == n / 2 && machine::spec_f_slice_ok(d@, p)
+        ok == (spec_wgmma_bf16_shape(n, d@.len()) && machine::spec_f_slice_ok(d@, p)
             && d@.no_duplicates()),
 {
-    if !(8..=256).contains(&n) || n % 8 != 0 || d.len() != (n / 2) as usize {
+    if !emit::wgmma_bf16_shape(n, d.len()) {
         return false;
     }
     let mut i = 0usize;
@@ -131,7 +131,7 @@ pub fn decode<'a>(p: &KernelProgram, l: &CoreLaunch, group: u32, inst: &'a Kerne
                     &&& tid / 128 == group && tid % 128 == t
                     &&& tid / 32 == 4 * group + t / 32 && tid % 32 == t % 32
                 }
-            &&& map::valid_width(f.width())
+            &&& spec_wgmma_bf16_width(f.width())
             &&& f.destinations().no_duplicates() && machine::spec_f_slice_ok(f.destinations(), p)
             &&& f.sources() is Some ==> machine::spec_r_slice_ok(f.sources()->Some_0, p)
             &&& match inst {
@@ -193,14 +193,14 @@ proof fn lemma_d_width(n: int, row: int, col: int)
             let (thread, slot) = map::d_slot(row, col);
             &&& 0 <= thread < 128 && 0 <= slot < 128
             &&& map::d_coord(thread, slot) == (row, col)
-            &&& map::valid_width(n) ==> (col < n <==> slot < n / 2)
+            &&& spec_wgmma_bf16_width(n) ==> (col < n <==> slot < n / 2)
         }),
 {
     hide(map::d_coord);
     hide(map::d_slot);
     map::lemma_d_slot(256, row, col);
     let (thread, slot) = map::d_slot(row, col);
-    if map::valid_width(n) {
+    if spec_wgmma_bf16_width(n) {
         if col < n {
             map::lemma_d_slot(n, row, col);
         } else if slot < n / 2 {
@@ -240,7 +240,7 @@ impl<'a> Fragments<'a> {
                 let c = out->Some_0;
                 &&& c.tid == self.tid(thread as int)
                 &&& c.row < 64 && c.col < 256
-                &&& map::valid_width(self.width()) ==> c.col < self.width()
+                &&& spec_wgmma_bf16_width(self.width()) ==> c.col < self.width()
                 &&& (c.row as int, c.col as int) == map::d_coord(thread as int, slot as int)
                 &&& map::d_slot(c.row as int, c.col as int) == (thread as int, slot as int)
                 &&& c.d == self.destinations()[slot as int]
@@ -256,7 +256,7 @@ impl<'a> Fragments<'a> {
         }
         proof {
             map::lemma_d_coord(256, thread as int, slot as int);
-            if map::valid_width(self.width()) {
+            if spec_wgmma_bf16_width(self.width()) {
                 map::lemma_d_coord(self.width(), thread as int, slot as int);
             }
         }
@@ -274,7 +274,8 @@ impl<'a> Fragments<'a> {
     /// Inverse of `cell`: (group-local thread, ordered D position).
     pub fn d_slot(&self, row: usize, col: usize) -> (out: Option<(usize, usize)>)
         ensures
-            map::valid_width(self.width()) ==> (out is Some <==> row < 64 && col < self.width()),
+            spec_wgmma_bf16_width(self.width()) ==> (out is Some <==> row < 64 && col
+                < self.width()),
             out is Some ==> {
                 let (thread, slot) = out->Some_0;
                 &&& thread < 128 && slot < self.destinations().len()
