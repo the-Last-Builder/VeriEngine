@@ -6,6 +6,7 @@ use crate::warp::shuffle;
 
 mod controls;
 pub mod service;
+pub mod warpgroup;
 
 verus! {
 
@@ -127,7 +128,8 @@ pub open spec fn at_work(b: Cta, g: int, x: Local) -> bool {
     &&& fixed(b) && 0 <= g < b.warps && x.group.status is Ready
     &&& rounds::full(w) && crate::warp::warp_ready(b.lines, w.threads)
     &&& match b.lines[w.threads[0].pc as int] {
-        FlatPtxLine::Inst { inst } => crate::satisfaction::work_instruction(inst),
+        FlatPtxLine::Inst { inst } => crate::satisfaction::work_instruction(inst)
+            || inst is FenceProxyAsyncSharedCta || warpgroup::collective(inst),
         _ => false,
     }
 }
