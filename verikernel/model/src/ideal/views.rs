@@ -155,31 +155,38 @@ pub open spec fn store_override(
     }
 }
 
-proof fn lemma_word_step(
+/// The incoming ideal registers may come from either a scalar fold or a joint shuffle.
+pub(crate) proof fn lemma_word_step(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
-    states: Seq<ThreadState>,
+    s: ThreadState,
     i: nat,
     addr: int,
     before: IdealValues,
     after: IdealValues,
 )
     requires
-        i < states.len(),
-        local_ideal_after(lines, ctx, states, i) == Some(before),
-        ideal_step(lines, ctx, states[i as int], before) == Some(after),
+        ideal_step(lines, ctx, s, before) == Some(after),
     ensures
-        match spec_step_mem_event(lines, ctx, states[i as int], i) {
-            Some(e) if e.is_write && e.addr == addr => {
-                &&& e.step_index == i
-                &&& store_override(lines, ctx, states, e, after.words.get(addr))
+        match spec_step_mem_event(lines, ctx, s, i) {
+            Some(e) => {
+                &&& spec_mem_event_fields(lines, ctx, s, i, e)
+                &&& if e.is_write && e.addr == addr {
+                    match lines[s.pc as int] {
+                        FlatPtxLine::Inst {
+                            inst: KernelInst::StGlobalF32 { val_f, .. },
+                        } => after.words.get(addr) == before.regs.get(val_f.id),
+                        _ => false,
+                    }
+                } else {
+                    after.words.get(addr) == before.words.get(addr)
+                }
             },
-            _ => after.words.get(addr) == before.words.get(addr),
+            None => after.words.get(addr) == before.words.get(addr),
         },
 {
     hide(spec_step);
     hide(ideal_reg);
-    let s = states[i as int];
     lemma_step_mem_event_iff_access(lines, ctx, s, i);
     if let Some(e) = spec_step_mem_event(lines, ctx, s, i) {
         lemma_step_mem_event_fields(lines, ctx, s, i, e);
@@ -232,9 +239,13 @@ pub proof fn lemma_local_word_override(
         let i = (k - 1) as nat;
         let before = local_ideal_after(lines, ctx, states, i)->Some_0;
         let prior = spec_local_events_before(lines, ctx, states, i);
-        lemma_word_step(lines, ctx, states, i, addr, before, v);
+        lemma_word_step(lines, ctx, states[i as int], i, addr, before, v);
         match spec_step_mem_event(lines, ctx, states[i as int], i) {
-            Some(e) if e.is_write && e.addr == addr => Some(prior.len() as int),
+            Some(e) if e.is_write && e.addr == addr => {
+                reveal(store_override);
+                assert(store_override(lines, ctx, states, e, v.words.get(addr)));
+                Some(prior.len() as int)
+            },
             _ => lemma_local_word_override(lines, ctx, states, i, addr, before),
         }
     }
