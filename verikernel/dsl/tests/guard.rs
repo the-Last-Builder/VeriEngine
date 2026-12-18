@@ -305,6 +305,93 @@ fn nested_results_never_become_top_level_hints() {
 }
 
 #[test]
+fn catching_a_guard_error_cannot_silently_erase_a_hinted_store() {
+    let t = Tensor::f32([1]);
+    let op = copy::freeze(copy::Tensors { x: t, y: t }, Contract::exact_bits()).unwrap();
+    let candidate = |incoming_hint: bool, nested_hint: bool| {
+        build(&op, Launch::scalar("write", TargetArch::Sm90a), |k, op| {
+            let (src, dst) = (k.rd()?, k.rd()?);
+            let src = k.ld_param_u64(src, op.ports().x)?;
+            let dst = k.ld_param_u64(dst, op.ports().y)?;
+            let f = k.f32()?;
+            let input = k.ld_global_f32(f, src)?;
+            let tid = k.r()?;
+            let tid = k.read_special(tid, SpecialReg::TidX)?;
+            let p = k.pred()?;
+            let p = k.setp_u32(p, CmpOp::Eq, tid, 0)?;
+            let attempt = k.if_else(
+                p,
+                |k| {
+                    if incoming_hint {
+                        k.hint(input).represents(op.math().y, [0]);
+                    }
+                    let value = k.mov_f32(f, input)?;
+                    if nested_hint {
+                        k.hint(value).represents(op.math().y, [0]);
+                    }
+                    k.st_global_f32(dst, value)
+                },
+                |_| Ok(()),
+            );
+            // An author can catch a construction error and continue.
+            if attempt.is_err() {
+                return Ok(());
+            }
+            assert_eq!(k.st_global_f32(dst, input), Err(Error::OutOfScope));
+            Ok(())
+        })
+    };
+    assert_eq!(candidate(false, true).err(), Some(Error::NestedObservation));
+    let erased = candidate(false, false).unwrap();
+    let hinted = candidate(true, false).unwrap();
+    assert_eq!(hinted.frames(), erased.frames());
+    assert_eq!(hinted.hints().observations[0].statement, 2);
+    let program = read_program(erased.frames().1).unwrap();
+    let KernelStmt::If { then_body, .. } = &program.body[5] else {
+        panic!()
+    };
+    assert!(matches!(
+        then_body.last(),
+        Some(KernelStmt::Inst {
+            inst: KernelInst::StGlobalF32 { .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn successive_arm_locals_exhaust_only_the_physical_bank() {
+    let candidate = guarded(|k, p, x, _| {
+        let mut first = None;
+        for _ in 1..4096 {
+            k.if_else(
+                p,
+                |k| {
+                    let local = k.r()?;
+                    first.get_or_insert(k.mov_u32(local, x)?);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )?;
+        }
+        assert_eq!(k.r().unwrap_err(), Error::Capacity);
+        assert_eq!(
+            k.mov_u32(x.reg(), first.unwrap()).unwrap_err(),
+            Error::OutOfScope
+        );
+        k.mov_u32(x.reg(), x)?;
+        Ok(())
+    })
+    .unwrap();
+    let program = read_program(candidate.frames().1).unwrap();
+    assert_eq!(program.reg_r_count, 4096);
+    assert!(matches!(
+        program.body.last(),
+        Some(KernelStmt::Inst { site_id: 8192, .. })
+    ));
+}
+
+#[test]
 fn failed_else_rolls_back_both_arms_without_revalidating_escaped_handles() {
     let candidate = guarded(|k, p, x, y| {
         let f = k.f32()?;
@@ -318,6 +405,7 @@ fn failed_else_rolls_back_both_arms_without_revalidating_escaped_handles() {
                 let r = k.r()?;
                 local = Some(k.mov_u32(r, x)?);
                 changed = Some(k.mov_f32(f, before)?);
+                k.hint(changed.unwrap()).represents(y, [0]);
                 Ok(())
             },
             |_| Err(Error::Capacity),

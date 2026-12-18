@@ -1,9 +1,6 @@
 use super::{CmpOp, Error, Pred, Reg32, Reg64, RegF32, Represents, Result, SpecialReg, Storage};
 use std::marker::PhantomData;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
-};
+use std::mem;
 use verikernel_format::emit::MAX_STMT_DEPTH;
 use verikernel_model::ir::{F32Operand, KernelInst, KernelProgram, KernelStmt, U32Operand};
 use verimath::{Location, Port, Real, Reference};
@@ -67,58 +64,72 @@ struct Slot {
     latest: Option<Write>,
 }
 
+#[derive(Clone, Copy)]
+struct Checkpoint {
+    slots: usize,
+    changes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Sibling,
+    Join,
+    Rollback,
+}
+
 struct Bank<T> {
-    count: u32,
-    scope: u32,
     slots: Vec<Option<Slot>>,
+    changes: Vec<(u32, Option<Write>)>,
     kind: PhantomData<T>,
 }
 
 impl<T: Copy> Bank<T> {
     fn new() -> Self {
         Self {
-            count: 0,
-            scope: 0,
             slots: Vec::new(),
+            changes: Vec::new(),
             kind: PhantomData,
         }
     }
 
-    fn arm(&self, scope: u32, previous: &Self) -> Self {
-        Self {
-            count: previous.count,
-            scope,
-            slots: self.slots.clone(),
-            kind: PhantomData,
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            slots: self.slots.len(),
+            changes: self.changes.len(),
         }
     }
 
-    fn join(&mut self, left: Self, right: Self) {
-        self.count = right.count;
-        for ((slot, a), b) in self.slots.iter_mut().zip(left.slots).zip(right.slots) {
-            if let (Some(slot), Some(a), Some(b)) = (slot, a, b)
-                && (slot.latest != a.latest || slot.latest != b.latest)
-            {
-                slot.latest = None;
+    // Keep both arms' undo entries until the join. An enclosing guard still
+    // needs them to restore its own incoming definitions, in reverse order.
+    fn exit(&mut self, start: Checkpoint, exit: Exit, outermost: bool) {
+        for &(id, old) in self.changes[start.changes..].iter().rev() {
+            if let Some(slot) = &mut self.slots[id as usize] {
+                slot.latest = if exit == Exit::Join { None } else { old };
             }
         }
+        if exit == Exit::Rollback || (exit == Exit::Join && outermost) {
+            self.changes.truncate(start.changes);
+        }
+        if exit == Exit::Rollback {
+            self.slots.truncate(start.slots);
+        } else {
+            // Retain the physical ids, not the local declarations.
+            self.slots[start.slots..].fill(None);
+        }
     }
 
-    fn allocate<'k>(&mut self) -> Result<Reg<'k, T>> {
-        let id = self.count;
+    fn allocate<'k>(&mut self, scope: u32) -> Result<Reg<'k, T>> {
+        let id = self.slots.len() as u32;
         if id >= 4096 {
             return Err(Error::Capacity);
         }
-        self.count += 1;
-        // Physical ids occupied by completed arms aren't visible declarations.
-        self.slots.resize(id as usize, None);
         self.slots.push(Some(Slot {
-            scope: self.scope,
+            scope,
             latest: None,
         }));
         Ok(Reg {
             id,
-            scope: self.scope,
+            scope,
             owner: PhantomData,
             kind: PhantomData,
         })
@@ -154,11 +165,16 @@ impl<T: Copy> Bank<T> {
         inst: KernelInst,
     ) -> Result<Def<'k, T>> {
         let mut slot = self.slot(reg)?;
-        let statement = (self.scope == 0).then_some(body.stmts.len() as u32);
+        let statement = (body.scope == 0).then_some(body.stmts.len() as u32);
         let write = Write {
-            scope: self.scope,
+            scope: body.scope,
             site: append(body, inst)?,
         };
+        // Local slots disappear on exit. For an inherited slot, consecutive
+        // writes in this arm only need the value preceding the first one.
+        if slot.scope != body.scope && slot.latest.is_none_or(|w| w.scope != body.scope) {
+            self.changes.push((reg.id, slot.latest));
+        }
         slot.latest = Some(write);
         self.slots[reg.id as usize] = Some(slot);
         Ok(Def {
@@ -171,6 +187,7 @@ impl<T: Copy> Bank<T> {
 
 #[derive(Default)]
 struct Body {
+    scope: u32,
     stmts: Vec<KernelStmt>,
     next: u32,
     depth: u32,
@@ -212,7 +229,7 @@ impl<'k> Hint<'_, 'k> {
 pub struct Kernel<'k> {
     owner: Owner<'k>,
     body: Body,
-    scopes: Arc<AtomicU32>,
+    next_scope: u32,
     nested_observation: bool,
     p: Bank<Pred>,
     f: Bank<RegF32>,
@@ -221,12 +238,50 @@ pub struct Kernel<'k> {
     observations: Vec<Represents>,
 }
 
+// The guard owns the parent body while callbacks append into an empty body.
+// Drop restores it even when an author catches a panic outside if_else.
+struct Guard<'a, 'k> {
+    kernel: &'a mut Kernel<'k>,
+    parent: Body,
+    p: Checkpoint,
+    f: Checkpoint,
+    r: Checkpoint,
+    rd: Checkpoint,
+    observations: usize,
+    nested_observation: bool,
+    committed: bool,
+}
+
+impl Guard<'_, '_> {
+    fn exit(&mut self, exit: Exit) {
+        let outermost = self.parent.depth == 0;
+        self.kernel.p.exit(self.p, exit, outermost);
+        self.kernel.f.exit(self.f, exit, outermost);
+        self.kernel.r.exit(self.r, exit, outermost);
+        self.kernel.rd.exit(self.rd, exit, outermost);
+    }
+}
+
+impl Drop for Guard<'_, '_> {
+    fn drop(&mut self) {
+        if self.committed {
+            self.exit(Exit::Join);
+            self.parent.next = self.kernel.body.next;
+        } else {
+            self.exit(Exit::Rollback);
+            self.kernel.observations.truncate(self.observations);
+            self.kernel.nested_observation = self.nested_observation;
+        }
+        self.kernel.body = mem::take(&mut self.parent);
+    }
+}
+
 impl<'k> Kernel<'k> {
     pub(super) fn new() -> Self {
         Self {
             owner: PhantomData,
             body: Body::default(),
-            scopes: Arc::new(AtomicU32::new(1)),
+            next_scope: 1,
             nested_observation: false,
             p: Bank::new(),
             f: Bank::new(),
@@ -241,18 +296,19 @@ impl<'k> Kernel<'k> {
             return Err(Error::NestedObservation);
         }
         let program = KernelProgram {
-            reg_p_count: self.p.count,
+            reg_p_count: self.p.slots.len() as u32,
             reg_h_count: 0,
-            reg_r_count: self.r.count,
-            reg_rd_count: self.rd.count,
-            reg_f_count: self.f.count,
+            reg_r_count: self.r.slots.len() as u32,
+            reg_rd_count: self.rd.slots.len() as u32,
+            reg_f_count: self.f.slots.len() as u32,
             body: self.body.stmts,
         };
         Ok((program, self.observations))
     }
 
     /// Only top-level results have observation ordinals. Suggesting a
-    /// relation for a nested result makes construction fail with `NestedObservation`.
+    /// relation for a nested result fails finalization with `NestedObservation`,
+    /// not the enclosing `if_else`.
     pub fn hint(&mut self, result: Def<'k, RegF32>) -> Hint<'_, 'k> {
         Hint {
             result,
@@ -262,7 +318,7 @@ impl<'k> Kernel<'k> {
     }
 
     pub fn pred(&mut self) -> Result<Reg<'k, Pred>> {
-        self.p.allocate()
+        self.p.allocate(self.body.scope)
     }
 
     pub fn setp_u32(
@@ -286,38 +342,6 @@ impl<'k> Kernel<'k> {
         )
     }
 
-    fn arm(
-        &self,
-        previous: &Self,
-        next: u32,
-        author: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<Self> {
-        let scope = self
-            .scopes
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::Capacity)?;
-        let mut arm = Self {
-            owner: PhantomData,
-            body: Body {
-                stmts: vec![],
-                next,
-                depth: self.body.depth + 1,
-            },
-            scopes: Arc::clone(&self.scopes),
-            nested_observation: false,
-            p: self.p.arm(scope, &previous.p),
-            r: self.r.arm(scope, &previous.r),
-            rd: self.rd.arm(scope, &previous.rd),
-            f: self.f.arm(scope, &previous.f),
-            observations: vec![],
-        };
-        author(&mut arm)?;
-        if arm.nested_observation {
-            return Err(Error::NestedObservation);
-        }
-        Ok(arm)
-    }
-
     /// Author both arms from the same incoming definitions. Local declarations
     /// stay local; write an incoming register again after the join if either
     /// arm changed it. A failed arm commits neither branch nor its hints.
@@ -334,35 +358,49 @@ impl<'k> Kernel<'k> {
             return Err(Error::Capacity);
         }
         let site_id = self.body.next;
-        let left = self.arm(
-            self,
-            site_id.checked_add(1).ok_or(Error::Capacity)?,
-            then_arm,
-        )?;
-        let right = self.arm(&left, left.body.next, else_arm)?;
-        self.p.join(left.p, right.p);
-        self.r.join(left.r, right.r);
-        self.rd.join(left.rd, right.rd);
-        self.f.join(left.f, right.f);
-        self.observations.extend(left.observations);
-        self.observations.extend(right.observations);
-        self.body.next = right.body.next;
-        self.body.stmts.push(KernelStmt::If {
+        let next = site_id.checked_add(1).ok_or(Error::Capacity)?;
+        let scope = self.next_scope;
+        self.next_scope = scope.checked_add(2).ok_or(Error::Capacity)?;
+        let child = Body {
+            scope,
+            depth: self.body.depth + 1,
+            next,
+            stmts: vec![],
+        };
+        let mut guard = Guard {
+            parent: mem::replace(&mut self.body, child),
+            p: self.p.checkpoint(),
+            f: self.f.checkpoint(),
+            r: self.r.checkpoint(),
+            rd: self.rd.checkpoint(),
+            observations: self.observations.len(),
+            nested_observation: self.nested_observation,
+            committed: false,
+            kernel: self,
+        };
+        then_arm(guard.kernel)?;
+        let then_body = mem::take(&mut guard.kernel.body.stmts);
+        guard.exit(Exit::Sibling);
+        guard.kernel.body.scope = scope + 1;
+        else_arm(guard.kernel)?;
+        let else_body = mem::take(&mut guard.kernel.body.stmts);
+        guard.parent.stmts.push(KernelStmt::If {
             site_id,
             cond,
-            then_body: left.body.stmts,
-            else_body: right.body.stmts,
+            then_body,
+            else_body,
         });
+        guard.committed = true;
         Ok(())
     }
     pub fn r(&mut self) -> Result<Reg<'k, Reg32>> {
-        self.r.allocate()
+        self.r.allocate(self.body.scope)
     }
     pub fn rd(&mut self) -> Result<Reg<'k, Reg64>> {
-        self.rd.allocate()
+        self.rd.allocate(self.body.scope)
     }
     pub fn f32(&mut self) -> Result<Reg<'k, RegF32>> {
-        self.f.allocate()
+        self.f.allocate(self.body.scope)
     }
 
     fn word_reg(&self, src: Def<'k, Reg32>) -> Result<Reg32> {
