@@ -380,6 +380,100 @@ proof fn lemma_copy_steps(p: &KernelProgram, ctx: ThreadContext, mem: Map<int, i
     assert(spec_collect_trace_events(lines, ctx, init, 4) =~= events);
 }
 
+/// Start with the reached register bank, not its construction. The two
+/// triples still commit at absolute steps 5 and 8, including in the control.
+proof fn lemma_indexed_accesses(
+    p: &KernelProgram,
+    ctx: ThreadContext,
+    load: ThreadState,
+    x: int,
+    y: int,
+    index: u32,
+)
+    requires
+        access::access_at(p, READ, READ_SITE),
+        access::access_at(p, WRITE, WRITE_SITE),
+        kernel_lines(p).len() == 10,
+        kernel_lines(p)[9] is Ret,
+        spec_state_well_formed(load),
+        spec_state_reg_counts_match(load, p),
+        load.pc == 3,
+        load.rd.len() >= 2,
+        load.r.len() >= 1,
+        load.f.len() >= 1,
+        load.rd[0] == Some(x),
+        load.rd[1] == Some(y),
+        load.r[0] == Some(index as int),
+        0 <= x,
+        0 <= y,
+        x % 4 == 0,
+        y % 4 == 0,
+        x + 4 * index + 4 <= 18446744073709551616,
+        y + 4 * index + 4 <= 18446744073709551616,
+        spec_bytes_initialized(load.mem, x + 4 * index, 4),
+    ensures
+        ({
+            let lines = kernel_lines(p);
+            let src = x + 4 * index;
+            let dst = y + 4 * index;
+            let end = spec_trace_state_after(lines, ctx, load, 6);
+            &&& spec_trace_ends(lines, ctx, load, 6, StepOutcome::Terminated(end))
+            &&& spec_step(lines, ctx, end) == StepOutcome::Terminated(end)
+            &&& spec_collect_trace_events_from(lines, ctx, load, 3, 6) == copy_events(
+                load.mem,
+                src,
+                dst,
+                5,
+                8,
+            )
+            &&& end.mem == spec_store_u32_le(load.mem, dst, spec_load_u32_le(load.mem, src))
+        }),
+{
+    hide(spec_load_u32_le);
+    hide(spec_store_u32_le);
+    hide(spec_mem_bytes_le);
+    hide(spec_u32_le_bytes);
+    hide(spec_step);
+    hide(spec_step_mem_event);
+    hide(spec_mem_well_formed);
+    hide(spec_opt_seq_bounded);
+    let lines = kernel_lines(p);
+    let mem = load.mem;
+    let src = x + 4 * index;
+    let dst = y + 4 * index;
+    let word = spec_load_u32_le(mem, src);
+    let events = copy_events(mem, src, dst, 5, 8);
+    access::lemma_access_at_steps(p, READ, READ_SITE, ctx, load, 3, x, index as int);
+    let read = spec_trace_state_after(lines, ctx, load, 2);
+    assert(index * READ.stride == 4 * index) by (nonlinear_arith)
+        requires
+            READ.stride == 4,
+    ;
+    lemma_first_uninit_byte_none_iff_initialized(mem, src, 4);
+    assert(spec_step_mem_event(lines, ctx, read, 5) == Some(events[0]));
+    let store = spec_next_state(lines, ctx, read);
+    assert(store.pc == 6 && store.f[0] == Some(word));
+    assert(store.rd[1] == Some(y) && store.r[0] == Some(index as int));
+    lemma_step_result_well_formed(lines, ctx, load);
+    lemma_step_result_well_formed(lines, ctx, spec_next_state(lines, ctx, load));
+    lemma_step_result_well_formed(lines, ctx, read);
+    access::lemma_access_at_steps(p, WRITE, WRITE_SITE, ctx, store, 6, y, index as int);
+    let write = spec_trace_state_after(lines, ctx, store, 2);
+    assert(index * WRITE.stride == 4 * index);
+    assert(spec_step_mem_event(lines, ctx, write, 8) == Some(events[1]));
+    let end = spec_next_state(lines, ctx, write);
+    assert(end.pc == 9 && end.mem == spec_store_u32_le(mem, dst, word));
+    assert(spec_step(lines, ctx, end) == StepOutcome::Terminated(end)) by {
+        reveal(spec_step);
+    }
+    reveal_with_fuel(spec_trace_ends, 7);
+    reveal_with_fuel(spec_trace_state_after, 7);
+    reveal_with_fuel(spec_collect_trace_events_from, 7);
+    assert(spec_trace_state_after(lines, ctx, load, 6) == end);
+    assert(spec_trace_ends(lines, ctx, load, 6, StepOutcome::Terminated(end)));
+    assert(spec_collect_trace_events_from(lines, ctx, load, 3, 6) =~= events);
+}
+
 /// The address lemmas establish local steps, not buffer ownership. The control also
 /// takes both triples successfully, but its store lies beyond the output extent.
 proof fn lemma_indexed_copy_steps(
@@ -412,8 +506,8 @@ proof fn lemma_indexed_copy_steps(
 {
     hide(spec_load_u32_le);
     hide(spec_store_u32_le);
-    hide(spec_mem_bytes_le);
-    hide(spec_u32_le_bytes);
+    hide(spec_state_well_formed);
+    hide(copy_events);
     hide(spec_step);
     hide(spec_step_mem_event);
     lemma_indexed_copy_lowering(p, index);
@@ -422,10 +516,7 @@ proof fn lemma_indexed_copy_steps(
     let init = spec_initial_state_for_program(p, mem);
     let x = ctx.params_u64[0] as int;
     let y = ctx.params_u64[1] as int;
-    let src = x + 4 * index;
-    let dst = y + 4 * index;
-    let word = spec_load_u32_le(mem, src);
-    let events = copy_events(mem, src, dst, 5, 8);
+    let events = copy_events(mem, x + 4 * index, y + 4 * index, 5, 8);
     let a = spec_next_state(lines, ctx, init);
     let b = spec_next_state(lines, ctx, a);
     let load = spec_next_state(lines, ctx, b);
@@ -448,35 +539,14 @@ proof fn lemma_indexed_copy_steps(
     lemma_step_result_well_formed(lines, ctx, init);
     lemma_step_result_well_formed(lines, ctx, a);
     lemma_step_result_well_formed(lines, ctx, b);
-    access::lemma_access_at_steps(p, READ, READ_SITE, ctx, load, 3, x, index as int);
-    let read = spec_trace_state_after(lines, ctx, load, 2);
-    assert(index * READ.stride == 4 * index) by (nonlinear_arith)
-        requires
-            READ.stride == 4,
-    ;
-    lemma_first_uninit_byte_none_iff_initialized(mem, src, 4);
-    assert(spec_step_mem_event(lines, ctx, read, 5) == Some(events[0]));
-    let store = spec_next_state(lines, ctx, read);
-    assert(store.pc == 6 && store.f[0] == Some(word));
-    assert(store.rd[1] == Some(y) && store.r[0] == Some(index as int));
-    lemma_step_result_well_formed(lines, ctx, load);
-    lemma_step_result_well_formed(lines, ctx, spec_next_state(lines, ctx, load));
-    lemma_step_result_well_formed(lines, ctx, read);
-    access::lemma_access_at_steps(p, WRITE, WRITE_SITE, ctx, store, 6, y, index as int);
-    let write = spec_trace_state_after(lines, ctx, store, 2);
-    assert(index * WRITE.stride == 4 * index);
-    assert(spec_step_mem_event(lines, ctx, write, 8) == Some(events[1]));
-    let end = spec_next_state(lines, ctx, write);
-    assert(end.pc == 9 && end.mem == spec_store_u32_le(mem, dst, word));
-    assert(spec_step(lines, ctx, end) == StepOutcome::Terminated(end)) by {
-        reveal(spec_step);
-    }
-    reveal_with_fuel(spec_trace_ends, 10);
-    reveal_with_fuel(spec_trace_state_after, 10);
-    reveal_with_fuel(spec_collect_trace_events_from, 10);
+    lemma_indexed_accesses(p, ctx, load, x, y, index);
+    let end = spec_trace_state_after(lines, ctx, load, 6);
+    reveal_with_fuel(spec_trace_ends, 4);
+    reveal_with_fuel(spec_trace_state_after, 4);
+    reveal_with_fuel(spec_collect_trace_events_from, 4);
     assert(spec_trace_state_after(lines, ctx, init, 9) == end);
     assert(spec_trace_ends(lines, ctx, init, 9, StepOutcome::Terminated(end)));
-    assert(spec_collect_trace_events(lines, ctx, init, 9) =~= events);
+    assert(spec_collect_trace_events(lines, ctx, init, 9) == events);
 }
 
 /// The numerical proof can use the bit identity on this same observation, then pass
