@@ -1,7 +1,8 @@
 //! A reference outside every F32 result's closed tolerance interval at all ones.
 use super::guidance::Guide;
 use super::{coverage, gap};
-use verikernel_model::effects::*;
+use verikernel_model::geometry::*;
+use verikernel_model::global_effects::*;
 use verikernel_model::ir::KernelProgram;
 use verikernel_model::launch::CoreLaunch;
 use verikernel_model::operational::*;
@@ -189,23 +190,16 @@ pub proof fn lemma_failure(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, oi: in
     ensures
         !kernel_satisfies_spec(s, p, l),
 {
-    hide(kernel_binding);
+    hide(verikernel_model::satisfaction::grid::grid_execution);
     hide(outputs_numeric_satisfied);
     if kernel_satisfies_spec(s, p, l) {
         let inp = ones(s);
-        let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
-            kernel_binding(s, l, &inp, ctx, mem);
-        assert(kernel_execution(s, p, &inp, ctx, mem));
-        let n = choose|n: nat| kernel_return(s, p, &inp, ctx, mem, n);
-        let exec = f32_observation(
-            s,
-            &inp,
-            kernel_lines(p),
-            ctx,
-            spec_initial_state_for_program(p, mem),
-            n,
-            Storage::F32,
-        );
+        let choices = |_: nat, _: nat| 0int;
+        let (base, mem, ns, after) = lemma_kernel_realization(s, p, l, &inp, choices);
+        let contexts = grid_contexts(l, base, choices);
+        let init = spec_initial_state_for_program(p, mem);
+        let traces = isolated_traces(kernel_lines(p), contexts, init, ns);
+        let exec = grid_f32_observation(s, &inp, contexts[0], after, traces, Storage::F32);
         assert(run_obligations(s, &inp, &exec));
         assert(!outputs_numeric_satisfied(s, &inp, &exec));
     }

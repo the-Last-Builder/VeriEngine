@@ -105,6 +105,7 @@ pub proof fn lemma_satisfied(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, r: &
         kernel_binding(s, l, &inp, ctx, mem) implies kernel_execution(s, p, &inp, ctx, mem) by {
         lemma_execution(s, p, l, r, &inp, ctx, mem);
     }
+    verikernel_model::satisfaction::grid::lemma_unit_satisfaction(s, p, l);
 }
 
 /// Each case names a legal input and location. Execution witnesses carry

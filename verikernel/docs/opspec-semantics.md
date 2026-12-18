@@ -42,7 +42,7 @@ The current expression evaluator returns native Verus `real` witnesses. [Native-
 - `input_domain_nonempty`: `well_formed` plus existence of a legal `InputState` satisfying all dimension, scalar, tensor, range, uniqueness and explicit constraint assumptions with positive buffer shapes.
 - `formula_defined`: `well_formed`, defined constraints, and a defined typed reference value at every output coordinate for every legal input.
 - `satisfies(spec, input, execution)`: `spec_valid` (`well_formed` and `input_domain_nonempty` and `formula_defined`), `input_valid`, and `run_obligations` (`effects_satisfied` and `acc_dtype_satisfied` and `outputs_numeric_satisfied`).
-- `behavior_satisfies_spec` is only a property of one fixed input-to-observation mapping. It is not the concrete PTX program theorem over every permitted execution; that is the separate narrow proposition `kernel_satisfies_spec` in [model/src/satisfaction.rs](../model/src/satisfaction.rs).
+- `behavior_satisfies_spec` describes one fixed input-to-observation mapping. The [program theorem](../model/src/satisfaction.rs) `kernel_satisfies_spec` quantifies independently over every physical binding and joint choice stream of the declared grid. Its `run_obligations` apply to one synchronized observation with all store occurrences, not to one local output per thread. The ideal formula and the numerical policy apply to the same execution.
 
 ### Numeric obligations
 

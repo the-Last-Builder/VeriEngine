@@ -106,7 +106,7 @@ proof fn lemma_input_image(s: &OpSpec, inp: &InputState, ctx: ThreadContext) -> 
 /// the execution obligation still ranges over every admissible layout.
 pub proof fn lemma_f32_buffers_binding(s: &OpSpec, l: &CoreLaunch, inp: &InputState)
     requires
-        f32_launch_valid(s, l),
+        f32_abi_valid(s, l),
         input_valid(s, inp),
         forall|i: int|
             0 <= i < s.domain.buffers@.len() ==> {
