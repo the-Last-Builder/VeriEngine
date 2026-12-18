@@ -17,6 +17,7 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
+pub mod group;
 mod shuffle;
 
 verus! {
@@ -127,6 +128,30 @@ impl Run {
 }
 
 impl State {
+    fn new(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, coords: ThreadCoords) -> (out: Option<
+        Self,
+    >)
+        ensures
+            out is Some && static_f32(s) ==> out->Some_0.prefix(s, p, l, coords, 0, 0),
+    {
+        if p.reg_r_count > 4096 || p.reg_rd_count > 4096 || p.reg_f_count > 4096 || p.reg_p_count
+            > 4096 {
+            return None;
+        }
+        let a = State {
+            addr: address::empty(p.reg_r_count, p.reg_rd_count, p.reg_p_count),
+            bank: registers::empty(p.reg_f_count),
+            writes: coverage::empty(),
+            values: Vec::new(),
+        };
+        proof {
+            if static_f32(s) {
+                lemma_initial(s, p, l, coords, &a);
+            }
+        }
+        Some(a)
+    }
+
     spec fn represents(
         &self,
         s: &OpSpec,
@@ -536,21 +561,9 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords, limi
     let p = &k.program;
     let s = &k.contract;
     let lines = &k.module.lines;
-    if p.reg_r_count > 4096 || p.reg_rd_count > 4096 || p.reg_f_count > 4096 || p.reg_p_count
-        > 4096 {
+    let Some(mut a) = State::new(s, p, &k.launch, coords) else {
         return Err(Stop::RegisterLimit);
-    }
-    let mut a = State {
-        addr: address::empty(p.reg_r_count, p.reg_rd_count, p.reg_p_count),
-        bank: registers::empty(p.reg_f_count),
-        writes: coverage::empty(),
-        values: Vec::new(),
     };
-    proof {
-        if static_f32(s) {
-            lemma_initial(s, p, &k.launch, coords, &a);
-        }
-    }
     let mut pc = 0usize;
     let mut steps = 0usize;
     while pc < lines.len()
