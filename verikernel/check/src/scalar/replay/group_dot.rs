@@ -14,6 +14,8 @@ use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
+pub(super) mod bound;
+
 verus! {
 
 pub(super) open spec fn shape(
