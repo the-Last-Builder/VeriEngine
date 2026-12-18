@@ -809,7 +809,12 @@ mod tests {
                     &freeze_launch(&l).unwrap(),
                 )
                 .unwrap();
-                let run = replay::replay(&mut guidance::Guide::empty(), &frozen).unwrap();
+                let run = replay::replay(
+                    &mut guidance::Guide::empty(),
+                    &frozen,
+                    replay::unit_coords(),
+                )
+                .unwrap();
                 let cell = |buffer| verimath_check::numerics::affine::Cell { buffer, index: 0 };
                 assert_eq!(run.steps, p.body.len());
                 assert_eq!(run.writes, [cell(1)]);
@@ -841,7 +846,11 @@ mod tests {
         let b = freeze_launch(&l).unwrap();
         let run = |insts| {
             let p = freeze_program(&program(insts)).unwrap();
-            replay::replay(&mut guidance::Guide::empty(), &prepare(&a, &p, &b).unwrap())
+            replay::replay(
+                &mut guidance::Guide::empty(),
+                &prepare(&a, &p, &b).unwrap(),
+                replay::unit_coords(),
+            )
         };
         let state = run(vec![]).unwrap();
         assert_eq!(state.steps, 0);
