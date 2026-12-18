@@ -110,6 +110,27 @@ spec fn offset(line: int, k: int) -> int {
     256 * (line / 8) + 16 * (line % 8) + 128 * (k / 8)
 }
 
+// Keep declaration-pair uniqueness out of the double-quantified tile proof.
+proof fn sample_binding(l: &CoreLaunch, d: Vec<RegF32>) -> (range: SharedRange)
+    requires
+        example(l, d),
+    ensures
+        admissible(l, placement()),
+        binding(l, placement(), 7) == Some(range),
+        range.base == 262144 && range.bytes == 2816,
+{
+    reveal_with_fuel(declared_bytes, 2);
+    let p = placement();
+    assert(sizes(l) =~= seq![2816nat]);
+    assert(satisfaction::kernel_symbol(l.shared_regions@[0].name@));
+    assert(l.shared_regions@[0].name@ != l.entry_name@) by {
+        assert(l.shared_regions@[0].name@[0] != l.entry_name@[0]);
+    }
+    assert(static_shared(l));
+    assert(admissible(l, p));
+    lemma_binding(l, p, 0)
+}
+
 proof fn sample_tile(l: &CoreLaunch, d: Vec<RegF32>, ss: bool, init: bool, id: u32, n: int)
     requires
         example(l, d),
@@ -133,16 +154,11 @@ proof fn sample_tile(l: &CoreLaunch, d: Vec<RegF32>, ss: bool, init: bool, id: u
                 }
         }),
 {
-    reveal_with_fuel(declared_bytes, 2);
+    hide(admissible);
+    hide(binding);
+    hide(resolve);
     let p = placement();
-    assert(sizes(l) =~= seq![2816nat]);
-    assert(satisfaction::kernel_symbol(l.shared_regions@[0].name@));
-    assert(l.shared_regions@[0].name@ != l.entry_name@) by {
-        assert(l.shared_regions@[0].name@[0] != l.entry_name@[0]);
-    }
-    assert(static_shared(l));
-    assert(admissible(l, p));
-    let range = lemma_binding(l, p, 0);
+    let range = sample_binding(l, d);
     let x = snapshot(ss, init);
     let r = Reg64 { id };
     let desc = Descriptor {
