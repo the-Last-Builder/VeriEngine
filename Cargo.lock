@@ -2973,6 +2973,7 @@ name = "verikernel-format"
 version = "0.1.0"
 dependencies = [
  "verikernel-model",
+ "verimath-model",
  "vstd",
 ]
 

@@ -11,7 +11,7 @@ VeriKernel separates human-reviewed declarative specifications from Verus-verifi
 | `verimath-model` | Exact numbers and completed reals, `OpSpec`, legality, definedness, effects, numeric semantics and general rounding theory. |
 | `verimath-check` | Finite arithmetic and bounds, rounding cells and algebraic algorithms, with their refinement proofs. |
 | `verikernel-model` | `launch::CoreLaunch`, `hardware` profiles and scalar and BF16 outcomes, virtual registers, target legality, lowering and encoding relations, execution and observations, satisfaction and warp fragments. |
-| `verikernel-format` | Structural `lower_ptx`, `encode_ptx` and `emit::lower_and_encode_ptx` with correspondence proofs. |
+| `verikernel-format` | Canonical math, program and launch bytes and structural `lower_ptx`, `encode_ptx` and `emit::lower_and_encode_ptx` with correspondence proofs. |
 | `verikernel-check` | Access binding, physical integer reasoning, layout, resource, span, operand and concurrency checks, target profile construction and conditional reduction bounds. |
 | `verikernel-cli` | Thin, untrusted input parsing and I/O: Rust math + manifest freezing, launch binding, straight-line PTX parsing and `INSPECT ONLY · not verified` output. |
 
@@ -21,7 +21,7 @@ Direct dependencies:
 
 - Each verified root uses `vstd`. `verimath-model` has no other dependency.
 - `verimath-check` and `verikernel-model` each add only `verimath-model`. Neither may depend on the other.
-- `verikernel-format` adds only `verikernel-model`. It cannot call either checker.
+- `verikernel-format` depends directly on both models. It cannot call either checker.
 - `verikernel-check` consumes both models, `verimath-check` and `verikernel-format`.
 - `cli` uses `verimath-model`, `verikernel-model`, `clap`, `serde`, `serde_json` (with `float_roundtrip` and `raw_value`) and `syn` (default features disabled, `full,parsing`). It does not depend on the checkers, format crate, either optional tool or VeriEngine.
 - `tools/ptx-dsl` has no dependencies, including in tests.
@@ -29,7 +29,17 @@ Direct dependencies:
 
 ## Structural lowering and canonical encoding
 
-[verikernel-format](../format/src/emit.rs) exposes three operations with no caller preconditions:
+Each version 1 object has a distinct tag and little-endian fields. A reader accepts exactly one complete canonical encoding: unknown tags, unsupported versions, truncation and trailing bytes are errors. Freezing then reading preserves the original fields; reading then freezing recovers the original bytes. The 128 MiB cap per object includes framing and does not bound decoded heap size.
+
+| Object | Operations | Preserved identity |
+|---|---|---|
+| [`S`](../format/src/operator.rs) | `freeze_spec`, `read_spec` | Domains, node order, both result ordinals, output definitions, exact dyadic representations, policies and effects. Extent paths permit 64 nested constructors. |
+| [`P`](../format/src/program.rs) | `freeze_program`, `read_program` | Register banks, ordered statements, sites, branch and loop structure, annotations, typed operands, qualifiers and immediate bits. Uses the lowering limit of 64 control levels. |
+| [`L`](../format/src/launch.rs) | `freeze_launch`, `read_launch` | Target, names as raw bytes, parameter order, geometry, resource limits and tensor axes. |
+
+Structural identity does not imply semantic validity. For instance, an out-of-range node reference can be frozen and read unchanged. A consumer must still check the graph and bind the *approved* specification to the actual program and launch.
+
+[PTX lowering](../format/src/emit.rs) exposes three operations with no caller preconditions:
 
 - `lower_ptx(&CoreLaunch, &KernelProgram) -> Result<VerifiedPtxModule, EmitError>`
 - `encode_ptx(&CoreLaunch, &KernelProgram) -> Result<Vec<u8>, EmitError>`
@@ -57,7 +67,7 @@ Reuse `bound.find_access(query, hints)` without lowering or encoding again. Neit
 
 ## Single-thread satisfaction subset
 
-For straight-line programs, [`scalar::lower`](../check/src/scalar.rs) checks the launch, register use, supported instructions and target restrictions. On success, the returned module refines the submitted program and its lines are exactly those used by the execution model. This does not prove that an access is safe, a formula is defined or the program implements it.
+For straight-line programs, [`scalar::prepare`](../check/src/scalar.rs) reads the three exact frames, indexes the outputs and checks the static F32 domain, numerical declarations, launch, register use and target restrictions. The returned module supplies both the execution lines and the canonical PTX bytes. Its binding includes the submitted objects: different site IDs can produce the same PTX, and changing the numerical contract need not change a single instruction. Preparation does not prove safe accesses, defined formulas or functional correctness. Its output is ordinary data, not assembly authorization.
 
 [`lemma_f32_buffers_binding`](../model/src/satisfaction/binding.rs) constructs a binding for each valid input and valid scalar launch when every buffer has rank one and length `1..=2^32`. Lengths may differ. Existence of a layout does not limit the execution proof to that layout.
 
