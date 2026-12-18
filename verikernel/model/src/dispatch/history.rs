@@ -100,26 +100,6 @@ pub open spec fn spec_adaptive_pending(
         }
 }
 
-pub open spec fn spec_all_requested_returned(
-    lines: Seq<FlatPtxLine>,
-    contexts: Seq<ThreadContext>,
-    schedule: Seq<Service>,
-    requests: spec_fn(nat, nat) -> int,
-) -> bool {
-    forall|t: nat|
-        t < contexts.len() ==> {
-            let states = #[trigger] spec_projection(schedule, t);
-            states.len() > 0 && spec_is_terminated(
-                lines,
-                spec_with_choices(
-                    contexts[t as int],
-                    |_: nat| requests(t, (states.len() - 1) as nat),
-                ),
-                states.last(),
-            )
-        }
-}
-
 proof fn lemma_stable_length(history: spec_fn(nat) -> Seq<Service>, bound: nat, now: nat) -> (k:
     nat)
     requires
@@ -204,17 +184,12 @@ pub proof fn lemma_eventual_adaptive_termination(
     ) by {
         assert(!spec_adaptive_pending(lines, contexts, history(j), requests(j)));
         lemma_adaptive_coherence(lines, contexts, init, history(j), requests(j));
-        assert forall|t: nat| t < contexts.len() implies {
-            let states = #[trigger] spec_projection(history(j), t);
-            states.len() > 0 && spec_is_terminated(
-                lines,
-                spec_with_choices(
-                    contexts[t as int],
-                    |_: nat| requests(j)(t, (states.len() - 1) as nat),
-                ),
-                states.last(),
-            )
-        } by {
+        assert forall|t: nat| t < contexts.len() implies spec_requested_returned(
+            lines,
+            contexts[t as int],
+            #[trigger] spec_projection(history(j), t),
+            |n: nat| requests(j)(t, n),
+        ) by {
             let states = spec_projection(history(j), t);
             assert(states.len() > 0);
             let last = (states.len() - 1) as nat;

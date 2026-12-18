@@ -31,6 +31,35 @@ pub open spec fn spec_adaptive_schedule(
         }
 }
 
+/// The final local attempt must exist and actually return under its recorded request.
+pub open spec fn spec_requested_returned(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    states: Seq<ThreadState>,
+    requests: spec_fn(nat) -> int,
+) -> bool {
+    states.len() > 0 && spec_is_terminated(
+        lines,
+        spec_with_choices(ctx, |_: nat| requests((states.len() - 1) as nat)),
+        states.last(),
+    )
+}
+
+pub open spec fn spec_all_requested_returned(
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    schedule: Seq<Service>,
+    requests: spec_fn(nat, nat) -> int,
+) -> bool {
+    forall|t: nat|
+        t < contexts.len() ==> spec_requested_returned(
+            lines,
+            contexts[t as int],
+            #[trigger] spec_projection(schedule, t),
+            |k: nat| requests(t, k),
+        )
+}
+
 /// Keep the target, coordinates and parameter maps of each thread.
 pub open spec fn spec_rebound_contexts(
     contexts: Seq<ThreadContext>,

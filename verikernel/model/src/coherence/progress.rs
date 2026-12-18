@@ -9,20 +9,6 @@ use crate::interference::conflict_free;
 
 verus! {
 
-/// The last local attempt must exist and actually return under its request.
-pub open spec fn spec_requested_returned(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    states: Seq<ThreadState>,
-    requests: spec_fn(nat) -> int,
-) -> bool {
-    states.len() > 0 && spec_is_terminated(
-        lines,
-        spec_with_choices(ctx, |_: nat| requests((states.len() - 1) as nat)),
-        states.last(),
-    )
-}
-
 proof fn lemma_return_lengths(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
@@ -235,26 +221,14 @@ pub proof fn lemma_complete_adaptive_prefix(
         done.take(schedule.len() as int) == schedule,
         spec_adaptive_schedule(lines, contexts, init, done, requests),
         spec_adaptive_visibility(lines, contexts, init, done, requests),
-        forall|t: nat|
-            t < contexts.len() ==> spec_requested_returned(
-                lines,
-                contexts[t as int],
-                #[trigger] spec_projection(done, t),
-                |j: nat| requests(t, j),
-            ),
+        spec_all_requested_returned(lines, contexts, done, requests),
     decreases
             spec_service_bound(
                 choose|ns: Seq<nat>| spec_isolated_returns(lines, contexts, init, ns),
             ) - schedule.len(),
 {
     hide(spec_step);
-    if forall|t: nat|
-        t < contexts.len() ==> spec_requested_returned(
-            lines,
-            contexts[t as int],
-            #[trigger] spec_projection(schedule, t),
-            |j: nat| requests(t, j),
-        ) {
+    if spec_all_requested_returned(lines, contexts, schedule, requests) {
         assert(schedule.take(schedule.len() as int) =~= schedule);
         schedule
     } else {

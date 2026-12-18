@@ -30,34 +30,6 @@ pub open spec fn requested_traces(
     )
 }
 
-pub open spec fn requested_returned(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    states: Seq<ThreadState>,
-    requests: spec_fn(nat) -> int,
-) -> bool {
-    states.len() > 0 && spec_is_terminated(
-        lines,
-        spec_with_choices(ctx, |_: nat| requests((states.len() - 1) as nat)),
-        states.last(),
-    )
-}
-
-pub open spec fn all_requested_returned(
-    lines: Seq<FlatPtxLine>,
-    contexts: Seq<ThreadContext>,
-    schedule: Seq<Service>,
-    requests: spec_fn(nat, nat) -> int,
-) -> bool {
-    forall|t: nat|
-        t < contexts.len() ==> requested_returned(
-            lines,
-            contexts[t as int],
-            #[trigger] spec_projection(schedule, t),
-            |k: nat| requests(t, k),
-        )
-}
-
 pub open spec fn requested_ideal_after(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -98,7 +70,7 @@ pub open spec fn requested_folds(
             {
                 let states = spec_projection(schedule, t as nat);
                 let local = |k: nat| requests(t as nat, k);
-                if requested_returned(lines, contexts[t], states, local) {
+                if spec_requested_returned(lines, contexts[t], states, local) {
                     requested_ideal_after(
                         lines,
                         contexts[t],
@@ -168,7 +140,7 @@ pub open spec fn requested_ideal_completion(
 ) -> bool {
     let folds = requested_folds(lines, contexts, schedule, requests);
     &&& requested_coherent_schedule(lines, contexts, init, schedule, requests)
-    &&& all_requested_returned(lines, contexts, schedule, requests)
+    &&& spec_all_requested_returned(lines, contexts, schedule, requests)
     &&& grid_completion(init.mem, after, requested_traces(lines, contexts, schedule, requests))
     &&& forall|t: int| 0 <= t < folds.len() ==> #[trigger] folds[t] is Some
     &&& forall|a: int, x: real| #[trigger]
@@ -345,11 +317,8 @@ pub proof fn lemma_requested_projections(
                 family,
                 schedule,
             )
-            &&& all_requested_returned(lines, contexts, schedule, requests) == spec_all_returned(
-                lines,
-                family,
-                schedule,
-            )
+            &&& spec_all_requested_returned(lines, contexts, schedule, requests)
+                == spec_all_returned(lines, family, schedule)
             &&& requested_coherent_schedule(lines, contexts, init, schedule, requests)
                 == spec_coherent_schedule(lines, family, init, schedule)
             &&& forall|after: Map<int, int>, words: Map<int, real>|
@@ -374,7 +343,7 @@ pub proof fn lemma_requested_projections(
     let folds = requested_folds(lines, contexts, schedule, requests);
     assert forall|t: nat| t < contexts.len() implies {
         let states = #[trigger] spec_projection(schedule, t);
-        &&& requested_returned(lines, contexts[t as int], states, |k: nat| requests(t, k))
+        &&& spec_requested_returned(lines, contexts[t as int], states, |k: nat| requests(t, k))
             == spec_returned(lines, family[t as int], states)
         &&& traces[t as int] == projected_traces(lines, family, schedule)[t as int]
         &&& folds[t as int] == projected_folds(lines, family, schedule)[t as int]
