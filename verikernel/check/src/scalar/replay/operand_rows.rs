@@ -8,6 +8,8 @@ use fragments::shared::{addresses::*, Key};
 use verikernel_model::launch::placement::{descriptor::*, *};
 use verikernel_model::warp::descriptor::{operands::*, *};
 
+pub(super) mod record;
+
 verus! {
 
 pub(super) struct Rows {
