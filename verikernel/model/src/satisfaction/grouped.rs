@@ -9,6 +9,7 @@ use crate::warp::rounds::{self, WarpState};
 
 pub mod access;
 pub mod progress;
+pub mod publication;
 
 verus! {
 
