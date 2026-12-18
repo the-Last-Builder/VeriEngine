@@ -30,6 +30,7 @@ pub mod guidance;
 pub mod image;
 pub mod memory;
 pub mod outputs;
+pub mod refutation;
 pub mod registers;
 pub mod replay;
 pub mod rounding;
