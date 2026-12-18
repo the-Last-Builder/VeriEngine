@@ -11,7 +11,7 @@ VeriKernel separates human-reviewed declarative specifications from Verus-verifi
 | `verimath-model` | Exact numbers and completed reals, `OpSpec`, legality, definedness, effects, numeric semantics and general rounding theory. |
 | `verimath-check` | Finite arithmetic and bounds, rounding cells and algebraic algorithms, with their refinement proofs. |
 | `verikernel-model` | `launch::CoreLaunch`, `hardware` profiles and scalar and BF16 outcomes, virtual registers, target legality, lowering and encoding relations, execution and observations, satisfaction and warp fragments. |
-| `verikernel-format` | Canonical launch bytes and structural `lower_ptx`, `encode_ptx` and `emit::lower_and_encode_ptx` with correspondence proofs. |
+| `verikernel-format` | Canonical math, program and launch bytes and structural `lower_ptx`, `encode_ptx` and `emit::lower_and_encode_ptx` with correspondence proofs. |
 | `verikernel-check` | Access binding, physical integer reasoning, layout, resource, span, operand and concurrency checks, target profile construction and conditional reduction bounds. |
 | `verikernel-cli` | Thin, untrusted input parsing and I/O: Rust math + manifest freezing, launch binding, straight-line PTX parsing and `INSPECT ONLY · not verified` output. |
 
@@ -29,7 +29,15 @@ Direct dependencies:
 
 ## Structural lowering and canonical encoding
 
-[Launch freezing](../format/src/launch.rs) preserves the exact `CoreLaunch` fields, including target, names as raw bytes, declaration order, optional limits and tensor axes. `freeze_launch` writes an object tag `L`, version 1 and little-endian fields, with a 128 MiB limit including framing. `read_launch` accepts one complete encoding, rejects unknown tags, truncation and trailing bytes, and recovers all declaration fields. Canonical bytes do not establish launch validity. The byte cap is not a bound on decoded heap size.
+Each version 1 object has a distinct tag and little-endian fields. A reader accepts exactly one complete canonical encoding: unknown tags, unsupported versions, truncation and trailing bytes are errors. Freezing then reading preserves the original fields; reading then freezing recovers the original bytes. The 128 MiB cap per object includes framing and does not bound decoded heap size.
+
+| Object | Operations | Preserved identity |
+|---|---|---|
+| [`S`](../format/src/operator.rs) | `freeze_spec`, `read_spec` | Domains, node order, both result ordinals, output definitions, exact dyadic representations, policies and effects. Extent paths permit 64 nested constructors. |
+| [`P`](../format/src/program.rs) | `freeze_program`, `read_program` | Register banks, ordered statements, sites, branch and loop structure, annotations, typed operands, qualifiers and immediate bits. Uses the lowering limit of 64 control levels. |
+| [`L`](../format/src/launch.rs) | `freeze_launch`, `read_launch` | Target, names as raw bytes, parameter order, geometry, resource limits and tensor axes. |
+
+Structural identity does not imply semantic validity. For instance, an out-of-range node reference can be frozen and read unchanged. A consumer must still check the graph and bind the *approved* specification to the actual program and launch.
 
 [PTX lowering](../format/src/emit.rs) exposes three operations with no caller preconditions:
 
