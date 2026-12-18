@@ -6,6 +6,9 @@ use crate::global_effects::*;
 use crate::ideal::grid::*;
 use crate::interference::*;
 
+pub mod observation;
+pub mod prefix;
+
 verus! {
 
 /// `isolated_returns` enforces common parameter maps. Permissions are local,
@@ -140,6 +143,18 @@ pub proof fn lemma_singleton_grid_return(
     }
 }
 
+/// The endpoints may depend on the entire joint family, but not on
+/// which output, ideal value or physical effect is being inspected.
+pub open spec fn grid_execution(
+    s: &OpSpec,
+    p: &KernelProgram,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+) -> bool {
+    exists|ns: Seq<nat>, after: Map<int, int>| grid_return(s, p, inp, contexts, mem, ns, after)
+}
+
 /// A singleton's length vector has exactly one entry. Neither the vector
 /// nor the existential completion introduces any additional execution.
 pub proof fn lemma_singleton_grid_execution(
@@ -150,8 +165,7 @@ pub proof fn lemma_singleton_grid_execution(
     mem: Map<int, int>,
 )
     ensures
-        kernel_execution(s, p, inp, ctx, mem) <==> exists|ns: Seq<nat>, after: Map<int, int>|
-            grid_return(s, p, inp, seq![ctx], mem, ns, after),
+        kernel_execution(s, p, inp, ctx, mem) <==> grid_execution(s, p, inp, seq![ctx], mem),
 {
     hide(kernel_return);
     if kernel_execution(s, p, inp, ctx, mem) {
@@ -187,14 +201,16 @@ pub proof fn lemma_unit_grid_execution(s: &OpSpec, p: &KernelProgram, l: &CoreLa
             mem: Map<int, int>,
             choices: spec_fn(nat, nat) -> int,
         | #[trigger]
-            f32_binding(s, &inp, l.params@, base, mem) ==> {
-                let ctx = #[trigger] grid_context(l, base, 0, choices);
-                exists|ns: Seq<nat>, after: Map<int, int>|
-                    grid_return(s, p, &inp, seq![ctx], mem, ns, after)
-            }),
+            f32_binding(s, &inp, l.params@, base, mem) ==> grid_execution(
+                s,
+                p,
+                &inp,
+                #[trigger] grid_contexts(l, base, choices),
+                mem,
+            )),
 {
     hide(kernel_execution);
-    hide(grid_return);
+    hide(grid_execution);
     hide(f32_binding);
     if forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
         kernel_binding(s, l, &inp, ctx, mem) ==> kernel_execution(s, p, &inp, ctx, mem) {
@@ -204,13 +220,17 @@ pub proof fn lemma_unit_grid_execution(s: &OpSpec, p: &KernelProgram, l: &CoreLa
             mem: Map<int, int>,
             choices: spec_fn(nat, nat) -> int,
         | #[trigger]
-            f32_binding(s, &inp, l.params@, base, mem) implies {
-            let ctx = #[trigger] grid_context(l, base, 0, choices);
-            exists|ns: Seq<nat>, after: Map<int, int>|
-                grid_return(s, p, &inp, seq![ctx], mem, ns, after)
-        } by {
+            f32_binding(s, &inp, l.params@, base, mem) implies grid_execution(
+            s,
+            p,
+            &inp,
+            #[trigger] grid_contexts(l, base, choices),
+            mem,
+        ) by {
             lemma_unit_grid_binding(s, l, &inp, base, mem, choices);
-            lemma_singleton_grid_execution(s, p, &inp, grid_context(l, base, 0, choices), mem);
+            let ctx = grid_context(l, base, 0, choices);
+            assert(grid_contexts(l, base, choices) =~= seq![ctx]);
+            lemma_singleton_grid_execution(s, p, &inp, ctx, mem);
         }
     } else {
         let (inp, ctx, mem) = choose|inp: InputState, ctx: ThreadContext, mem: Map<int, int>|
@@ -219,7 +239,9 @@ pub proof fn lemma_unit_grid_execution(s: &OpSpec, p: &KernelProgram, l: &CoreLa
         let choices = |_: nat, i: nat| (ctx.scalar_choices)(i);
         lemma_unit_grid_binding(s, l, &inp, ctx, mem, choices);
         assert(grid_context(l, ctx, 0, choices) == ctx);
+        assert(grid_contexts(l, ctx, choices) =~= seq![ctx]);
         lemma_singleton_grid_execution(s, p, &inp, ctx, mem);
+        assert(!grid_execution(s, p, &inp, grid_contexts(l, ctx, choices), mem));
     }
 }
 
@@ -253,6 +275,38 @@ pub proof fn lemma_unit_grid_realization(s: &OpSpec, l: &CoreLaunch)
                 kernel_binding(s, l, &inp, ctx, mem);
             assert(f32_binding(s, &inp, l.params@, ctx, mem));
         }
+    }
+}
+
+/// At unit geometry the entire contract, including realizability and the
+/// universal execution quantifier, is equivalent to the one-thread formula.
+pub proof fn lemma_unit_satisfaction(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
+    requires
+        unit_launch(l),
+    ensures
+        kernel_satisfies_spec(s, p, l) <==> ({
+            &&& spec_valid(s)
+            &&& f32_launch_valid(s, l)
+            &&& kernel_program_valid(p, l)
+            &&& forall|inp: InputState|
+                input_valid(s, &inp) ==> exists|ctx: ThreadContext, mem: Map<int, int>|
+                    kernel_binding(s, l, &inp, ctx, mem)
+            &&& forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
+                kernel_binding(s, l, &inp, ctx, mem) ==> kernel_execution(s, p, &inp, ctx, mem)
+        }),
+{
+    hide(spec_valid);
+    hide(input_valid);
+    hide(kernel_program_valid);
+    hide(f32_abi_valid);
+    hide(kernel_binding);
+    hide(f32_binding);
+    hide(grid_execution);
+    hide(kernel_execution);
+    if f32_launch_valid(s, l) && kernel_program_valid(p, l) {
+        lemma_single_thread_launch(s, p, l);
+        lemma_unit_grid_execution(s, p, l);
+        lemma_unit_grid_realization(s, l);
     }
 }
 
