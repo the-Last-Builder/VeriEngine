@@ -30,6 +30,7 @@ pub(super) open spec fn shape(
     &&& warps.len() == 4
     &&& forall|w: int|
         0 <= w < 4 ==> (#[trigger] warps[w]).lanes@.len() == 32 && warps[w].pairs@.len() == 32
+            && exists|bank: &[Vec<Option<[Float; 2]>>]| #[trigger] bank@ == warps[w].pairs@
     &&& match f.sources() {
         Some(regs) => regs.len() == 4 && a.len() == 0,
         None => a.len() == 128,
@@ -258,12 +259,15 @@ pub(super) fn stage(
             warps.len() == 4,
             forall|j: int|
                 0 <= j < w ==> (#[trigger] warps[j]).lanes@.len() == 32 && warps[j].pairs@.len()
-                    == 32,
+                    == 32 && exists|bank: &[Vec<Option<[Float; 2]>>]| #[trigger]
+                    bank@ == warps[j].pairs@,
         decreases 4 - w,
     {
         if warps[w].lanes.len() != 32 || warps[w].pairs.len() != 32 {
             return None;
         }
+        let _src = warps[w].pairs.as_slice();
+        assert(exists|bank: &[Vec<Option<[Float; 2]>>]| #[trigger] bank@ == warps[w as int].pairs@);
         w += 1;
     }
     let z = immediate(0)?;

@@ -8,6 +8,8 @@ use fragments::shared::{addresses::*, Key};
 use verikernel_model::launch::placement::{descriptor::*, *};
 use verikernel_model::warp::descriptor::{operands::*, *};
 
+pub(super) mod record;
+
 verus! {
 
 pub(super) struct Rows {
@@ -404,6 +406,7 @@ mod tests {
             region_id: 7,
         }]);
         p.reg_f_count = 128;
+        p.reg_r_count = 5;
         let k = prepare(
             &freeze_spec(&s).unwrap(),
             &freeze_program(&p).unwrap(),
@@ -542,6 +545,63 @@ mod tests {
         }
         l.shared_regions[1].count -= 1;
         assert!(plan(&l, &warps, &rs).is_none());
+    }
+
+    #[test]
+    fn joint_ss_and_packed_rs_share_an_image_and_carry_all_accumulators() {
+        use crate::scalar::float::immediate;
+        use verimath_check::numerics::affine;
+        let (l, mut warps) = group();
+        let mut p = program(vec![]);
+        p.reg_f_count = 128;
+        p.reg_r_count = 5;
+        for reg in [A, B] {
+            fill(&l, &mut warps, reg, 7, DENSE);
+        }
+        let mut shared = fragments::shared::Shared::empty();
+        let one = immediate(1.0_f32.to_bits()).unwrap();
+        let two = immediate(2.0_f32.to_bits()).unwrap();
+        let rows =
+            |start: u32| std::array::from_fn::<_, 32, _>(|i| (7, 16 * (1 + start + i as u32)));
+        for offset in [0, 32, 64, 96] {
+            assert!(shared.store(&rows(offset), &[[one; 8]; 32], 0));
+        }
+        // One common image, two logical operands. A same-generation read
+        // cannot succeed even though every attempted byte was just written.
+        let ss = op(16, true);
+        assert!(group_issue::advance(&p, &l, 0, &ss, &mut warps, &mut shared, 0).is_none());
+        let r = group_issue::advance(&p, &l, 0, &ss, &mut warps, &mut shared, 1).unwrap();
+        assert_eq!(r.b, r.a[..32]);
+        for w in &mut warps {
+            for bank in &mut w.pairs {
+                bank[1..5].fill(Some([two, two]));
+            }
+        }
+        let rs = KernelInst::WgmmaMmaAsyncRsBf16 {
+            d_regs: (0..8).rev().map(|id| RegF32 { id }).collect(),
+            a_r4: [1, 2, 3, 4].map(|id| Reg32 { id }),
+            desc_b: B,
+            n_dim: 16,
+            scale_d: true,
+            trans_b: false,
+        };
+        let keys = group_issue::advance(&p, &l, 0, &rs, &mut warps, &mut shared, 1).unwrap();
+        assert!(keys.a.is_empty());
+        assert_eq!(keys.b, r.b);
+        let expected = immediate(48.0_f32.to_bits()).unwrap();
+        for w in &warps {
+            assert_eq!((w.pc, w.steps), (2, 2));
+            for lane in &w.lanes {
+                for v in &lane.bank[..8] {
+                    assert!(affine::equivalent(v.unwrap().ideal, expected.ideal));
+                }
+                assert!(lane.bank[8].is_none());
+            }
+        }
+        assert!(!shared.store(&rows(0), &[[two; 8]; 32], 1));
+        warps[3].pairs[31][4] = None;
+        assert!(group_issue::advance(&p, &l, 0, &rs, &mut warps, &mut shared, 1).is_none());
+        assert!(warps.iter().all(|w| (w.pc, w.steps) == (2, 2)));
     }
 
     #[test]
