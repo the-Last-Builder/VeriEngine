@@ -8,6 +8,7 @@ use crate::dispatch::*;
 use crate::warp::rounds::{self, WarpState};
 
 pub mod access;
+pub mod barrier;
 pub mod progress;
 
 verus! {
