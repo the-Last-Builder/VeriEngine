@@ -564,7 +564,7 @@ mod tests {
                     .into_iter()
                     .map(|stmt| match stmt {
                         KernelStmt::Inst { inst, .. } => FlatPtxLine::Inst { inst },
-                        _ => unreachable!(),
+                        _ => panic!("expected a straight-line instruction"),
                     })
                     .chain([FlatPtxLine::Ret])
                     .collect::<Vec<_>>();
