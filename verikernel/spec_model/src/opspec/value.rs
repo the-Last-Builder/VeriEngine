@@ -10,6 +10,8 @@
 use super::*;
 use vstd::arithmetic::power2::*;
 
+pub mod exponential;
+
 verus! {
 
 pub open spec fn real_dy(x: CoreDy) -> real {
