@@ -29,8 +29,7 @@ pub proof fn lemma_merged_image(
     s: &OpSpec,
     inp: &InputState,
     params: Seq<CoreParamDecl>,
-    contexts: Seq<ThreadContext>,
-    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
     init: ThreadState,
     ns: Seq<nat>,
     ends: Seq<WarpState>,
@@ -41,18 +40,17 @@ pub proof fn lemma_merged_image(
 )
     requires
         static_f32(s),
-        family(lines, contexts, init, ns, ends),
-        spec_state_well_formed(init),
+        memory::framed(init, ns, ends),
         grid_completion(init.mem, after, traces(ends)),
         merged_words(ends, words),
-        f32_binding(s, inp, params, contexts[0], init.mem),
-        f32_accesses_allowed(s, inp, contexts[0], grid_events(traces(ends))),
-        tracking(s, inp, contexts[0], grid_events(traces(ends)), w),
+        f32_binding(s, inp, params, ctx, init.mem),
+        f32_accesses_allowed(s, inp, ctx, grid_events(traces(ends))),
+        tracking(s, inp, ctx, grid_events(traces(ends)), w),
         w.len() == f.len(),
         forall|i: int|
             0 <= i < w.len() ==> {
                 let c = #[trigger] w[i];
-                let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
+                let a = f32_address(ctx, c.buffer, seq![c.index as int]);
                 &&& required(s, c)
                 &&& exists|t: int, j: int| #[trigger] writer_models(inp, ends, t, j, a, f[i])
             },
@@ -60,14 +58,14 @@ pub proof fn lemma_merged_image(
         image::represented(
             s,
             inp,
-            contexts[0],
+            ctx,
             ThreadState { mem: after, ..init },
             IdealValues { words, ..empty_ideal() },
             w,
             f,
         ),
 {
-    hide(family);
+    hide(memory::framed);
     hide(grid_completion);
     hide(merged_words);
     hide(f32_binding);
@@ -75,7 +73,6 @@ pub proof fn lemma_merged_image(
     hide(ideal_word);
     hide(spec_load_u32_le);
     hide(spec_bytes_initialized);
-    let ctx = contexts[0];
     let ts = traces(ends);
     assert forall|i: int| 0 <= i < w.len() implies {
         let c = #[trigger] w[i];
@@ -89,11 +86,11 @@ pub proof fn lemma_merged_image(
             let (t, j) = choose|t: int, j: int| writer_models(inp, ends, t, j, a, f[i]);
             assert(writes_byte(ts[t][j], a));
             assert(thread_writes_byte(ts, t, a));
-            memory::lemma_writer(lines, contexts, init, ns, ends, after, words, t, a);
+            memory::lemma_framed_writer(init, ns, ends, after, words, t, a);
         }
     }
     assert forall|a: int| #[trigger] unwritten(ts, a) implies preserved(init, after, words, a) by {
-        memory::lemma_unwritten(lines, contexts, init, ns, ends, after, words, a);
+        memory::lemma_unwritten(init, ns, ends, after, words, a);
     }
     lemma_image(s, inp, params, ctx, init, ts, after, words, w, f);
 }
