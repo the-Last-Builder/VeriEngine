@@ -121,14 +121,8 @@ fn step(
         | (TargetArch::Sm120a, TargetArch::Sm120a) => {},
         _ => return Err(Stop::Unsupported { pc }),
     }
-    let joint = match inst {
-        KernelInst::FenceProxyAsyncSharedCta => false,
-        KernelInst::WgmmaFence
-        | KernelInst::WgmmaCommitGroup
-        | KernelInst::WgmmaWaitGroup { .. }
-        | KernelInst::WgmmaMmaAsyncSsBf16 { .. }
-        | KernelInst::WgmmaMmaAsyncRsBf16 { .. } => true,
-        _ => return Err(Stop::Unsupported { pc }),
+    let Some(joint) = picks::classify(inst) else {
+        return Err(Stop::Unsupported { pc });
     };
     if joint && !target_supports_wgmma(l.target_arch) {
         return Err(Stop::Unsupported { pc });
