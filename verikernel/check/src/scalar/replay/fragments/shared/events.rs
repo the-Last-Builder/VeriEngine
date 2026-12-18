@@ -103,7 +103,7 @@ pub proof fn lemma_valid(
     }
 }
 
-proof fn lemma_unchanged(events: Map<Issue, Access>, k: nat, a: int)
+pub(super) proof fn lemma_unchanged(events: Map<Issue, Access>, k: nat, a: int)
     requires
         forall|i: Issue|
             events.dom().contains(i) && (#[trigger] events[i]).generation == k
@@ -241,18 +241,8 @@ pub proof fn lemma_load(
                 at,
             ),
 {
-    assert forall|i: int, col: int| 0 <= i < 32 && 0 <= col < 8 implies exchange::shared_cell(
-        bits(events, k as nat),
-        ideals(events, k as nat),
-        base(l, p, keys[i]) + 2 * col,
-        #[trigger] data[i][col],
-        at,
-    ) by {
-        let key = keys[i];
-        let a = base(l, p, key) + 2 * col;
-        assert(cell_image(m, events, k, key, col, a, at));
-        lemma_unchanged(events, k as nat, a);
-    }
+    assert(keys.take(32) == keys);
+    gather::lemma_sampled(l, p, m, events, k, at, keys, n, data);
 }
 
 /// The event carries exact physical and ideal halves at the actual provider
