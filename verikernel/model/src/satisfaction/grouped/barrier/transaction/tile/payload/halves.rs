@@ -8,6 +8,7 @@ use crate::warp::matrix;
 use vstd::arithmetic::power2::*;
 
 mod controls;
+pub mod publication;
 pub mod release;
 
 verus! {
