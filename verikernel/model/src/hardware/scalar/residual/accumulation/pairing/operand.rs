@@ -15,6 +15,7 @@ use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::value::quantity::Quantity;
 
 mod controls;
+pub mod live;
 
 verus! {
 
