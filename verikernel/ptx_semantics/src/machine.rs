@@ -837,13 +837,40 @@ proof fn lemma_while_labels(
         FlatPtxLine::Branch { target_label: hdr_lbl },
         FlatPtxLine::Label { id: exit_lbl },
     ];
+    lemma_loop_targets(block, lb, cond_pred, hdr_lbl, exit_lbl);
+}
+
+// Relocating a nested target only needs the body embedding. Keep the
+// two-index uniqueness quantifier out of this existential witness proof.
+proof fn lemma_loop_targets(
+    block: Seq<FlatPtxLine>,
+    lb: Seq<FlatPtxLine>,
+    cond_pred: Pred,
+    hdr_lbl: u32,
+    exit_lbl: u32,
+)
+    requires
+        spec_branches_well_scoped(lb),
+        block.len() == 6 + lb.len(),
+        block[0] == (FlatPtxLine::Label { id: hdr_lbl }),
+        block[1] is Inst,
+        block[2] == (FlatPtxLine::BranchIf {
+            pred: cond_pred,
+            negated: true,
+            target_label: exit_lbl,
+        }),
+        forall|k: int| 0 <= k < lb.len() ==> #[trigger] block[3 + k] == lb[k],
+        block[3 + lb.len() as int] is Inst,
+        block[4 + lb.len() as int] == (FlatPtxLine::Branch { target_label: hdr_lbl }),
+        block[5 + lb.len() as int] == (FlatPtxLine::Label { id: exit_lbl }),
+    ensures
+        spec_branches_well_scoped(block),
+{
     // The header, compare and exit test take three lines. lb_end points at
     // the increment even for an empty body. The back edge immediately after
     // it targets line 0, while the exit test at line 2 targets exit_idx.
     let lb_end: int = 3 + lb.len() as int;
     let exit_idx: int = lb_end + 2;
-    assert(block[0] == (FlatPtxLine::Label { id: hdr_lbl }));
-    assert(block[exit_idx] == (FlatPtxLine::Label { id: exit_lbl }));
     assert forall|i: int| 0 <= i < block.len() implies match #[trigger] block[i] {
         FlatPtxLine::Branch { target_label } | FlatPtxLine::BranchIf { target_label, .. } => exists|
             j: int,
@@ -857,6 +884,7 @@ proof fn lemma_while_labels(
             assert(block[exit_idx] == (FlatPtxLine::Label { id: exit_lbl }));
         } else if i >= 3 && i < lb_end {
             let k = i - 3;
+            assert(block[3 + k] == lb[k]);
             match lb[k] {
                 FlatPtxLine::Branch { target_label }
                 | FlatPtxLine::BranchIf { target_label, .. } => {
