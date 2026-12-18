@@ -638,6 +638,125 @@ fn butterflies(target: TargetArch, blocks: u32, width: u32, offset: u32, trips: 
     }).unwrap()
 }
 
+// One mathematical contraction, independent of the lane, register, and load order.
+#[function(outputs(y))]
+fn product(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> {
+    let i = b.indices();
+    let row = i.floor_div(i.integer_like(8)) * i.integer_like(16);
+    let col = i.floor_mod(i.integer_like(8)) * i.integer_like(16);
+    (a.at(row) * b.at(col)).fold(1..16, |k, sum| sum + a.at(row + k) * b.at(col + k))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TileLayout { Correct, SwapB, RepeatA, SwapOutputs }
+
+fn contraction(target: TargetArch, layout: TileLayout, tol: Contract) -> Submission {
+    let r = CoreValueRange { lo: CoreDy { m: -1, e: -3 }, hi: CoreDy { m: 1, e: -3 } };
+    let spec = product::freeze(product::Tensors {
+        a: Tensor::f32([256]).range(r), b: Tensor::f32([128]).range(r), y: Tensor::f32([128]),
+    }, tol).unwrap();
+    let launch = Launch { entry: "product", target, grid: [1; 3], block: [32, 1, 1] };
+    build(&spec, launch, |k, op| {
+        let (a, b, y) = (k.rd()?, k.rd()?, k.rd()?);
+        let a = k.ld_param_u64(a, op.ports().a)?;
+        let b = k.ld_param_u64(b, op.ports().b)?;
+        let y = k.ld_param_u64(y, op.ports().y)?;
+        let (lane, group, pair, index) = (k.r()?, k.r()?, k.r()?, k.r()?);
+        let lane = k.read_special(lane, SpecialReg::LaneId)?;
+        let group = k.shr_u32(group, lane, 2)?;
+        let local = k.and_b32(pair, lane, 3)?;
+        let pair = k.shl_b32(pair, local, 1)?;
+
+        // The quad selects an A row and a B column. Each lane supplies
+        // adjacent K values in both halves of the contraction.
+        let first = k.mad_lo_u32(index, group, 16, pair)?;
+        let (offset, addr) = (k.rd()?, k.rd()?);
+        let bytes = k.mul_wide_u32(offset, first, 4)?;
+        let a = k.add_u64(a.reg(), a, bytes)?;
+        let b = k.add_u64(b.reg(), b, bytes)?;
+        let (lo, hi) = (k.f32()?, k.f32()?);
+        let mut pack = |base, start: u64| -> verikernel::Result<_> {
+            let p = k.add_u64_imm(addr, base, 4 * start)?;
+            let low = k.ld_global_f32(lo, p)?;
+            let q = k.add_u64_imm(addr, p, 4)?;
+            let high = k.ld_global_f32(hi, q)?;
+            let word = k.r()?;
+            k.cvt_rn_bf16x2_f32(word, high, low)
+        };
+        let mut a = [pack(a, 0)?, pack(a, 8 * 16)?, pack(a, 8)?, pack(a, 8 * 16 + 8)?];
+        let mut b = [pack(b, 0)?, pack(b, 8)?];
+        if matches!(layout, TileLayout::SwapB) { b.swap(0, 1); }
+        if matches!(layout, TileLayout::RepeatA) { a[3] = a[1]; }
+
+        let zero = k.mov_f32(lo, 0)?;
+        let dst = [lo, hi, k.f32()?, k.f32()?];
+        let mut d = k.mma_sync_bf16_m16n8k16(dst, a, b, [zero; 4])?;
+        k.hint(d[0]).represents(op.math().y, [0]);
+        if matches!(layout, TileLayout::SwapOutputs) { d.swap(2, 3); }
+        let first = k.mad_lo_u32(index, group, 8, pair)?;
+        let bytes = k.mul_wide_u32(offset, first, 4)?;
+        let y = k.add_u64(y.reg(), y, bytes)?;
+        for (value, cell) in d.into_iter().zip([0, 1, 64, 65]) {
+            let out = k.add_u64_imm(addr, y, 4 * cell)?;
+            k.st_global_f32(out, value)?;
+        }
+        Ok(())
+    }).unwrap()
+}
+
+fn contraction_decisions() {
+    use TileLayout::*;
+    use verikernel_check::Pending;
+    use verikernel_check::scalar::{compare::Mismatch, outputs::Issue, replay::Stop};
+    for target in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
+        let good = contraction(target, Correct, budget(-8));
+        let (s, p, l) = good.frames();
+        let (plain, _) = accepted(&good, false);
+        let (guided, _) = accepted(&good, true);
+        let bytes = plain.emit();
+        assert_eq!(bytes, guided.emit());
+        let mma = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
+        assert_eq!(std::str::from_utf8(&bytes).unwrap().matches(mma).count(), 1);
+
+        for (layout, exponent) in [(SwapB, -8), (RepeatA, -8), (SwapOutputs, -8), (Correct, -25)] {
+            let other = contraction(target, layout, budget(exponent));
+            let (spec, program, launch) = other.frames();
+            assert_eq!(l, launch);
+            if matches!(layout, Correct) {
+                assert_eq!(p, program);
+                assert_ne!(s, spec);
+            } else {
+                assert_eq!(s, spec);
+                assert_ne!(p, program);
+            }
+            // The only observation names d[0]'s producer. In this straight-line
+            // program its statement index is the MMA's instruction PC.
+            let hints = other.hints();
+            let mma_pc = hints.observations[0].statement;
+            for h in [None, Some(&hints)] {
+                let pending = match verify(spec, program, launch, h).verdict {
+                    Verdict::Inconclusive(r) => r,
+                    Verdict::Fail(v) => panic!("unexpected violation: {v:?}"),
+                    Verdict::Invalid(e) => panic!("invalid: {e:?}"),
+                    Verdict::Pass(_) => panic!("accepted {target:?} {layout:?} at 2^{exponent}"),
+                };
+                let expected = match layout {
+                    SwapB | RepeatA => matches!(pending,
+                        Pending::Warp { first_thread: 0, stop: Stop::Float { pc } }
+                            if pc as usize == mma_pc as usize),
+                    SwapOutputs => matches!(pending,
+                        Pending::Output(Issue::Mismatch { cell, mismatch: Mismatch::IdealMismatch })
+                            if cell.buffer == 2 && cell.index == 64),
+                    Correct => matches!(pending,
+                        Pending::Output(Issue::Mismatch { cell, mismatch: Mismatch::InsufficientBound })
+                            if cell.buffer == 2 && cell.index == 0),
+                };
+                assert!(expected, "{target:?} {layout:?}: {pending:?}");
+            }
+        }
+    }
+}
+
 fn warp_decisions() {
     use verikernel_check::Pending;
     for target in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
@@ -700,6 +819,7 @@ fn main() {
     recurrences();
     ring_decisions();
     accumulation_decisions();
+    contraction_decisions();
     warp_decisions();
     compare_work(std::env::args().nth(1).as_deref() == Some("--measure"));
     let at = |m| {
