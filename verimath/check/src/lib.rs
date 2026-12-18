@@ -1,4 +1,4 @@
-//! Verified algebra and finite numerical bounds over the mathematical model.
+//! Verified graph checks, algebra and finite numerical bounds over the mathematical model.
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg_attr(
@@ -21,6 +21,7 @@
 )]
 
 pub mod algebra;
+pub mod graph;
 pub mod numerics;
 #[cfg(verus_only)]
 mod opspec_proof_tests;
