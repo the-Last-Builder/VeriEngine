@@ -10,7 +10,6 @@ use syn::{
     Visibility, parenthesized,
     parse::{Parse, ParseStream},
     parse_macro_input, parse_quote,
-    visit_mut::VisitMut,
 };
 
 struct Output {
@@ -60,24 +59,6 @@ impl Parse for Function {
     }
 }
 
-// The interface lives one module below the original signature. Only paths
-// relative to its lexical module change; never visit the Rust body.
-struct InChild;
-
-impl VisitMut for InChild {
-    fn visit_path_mut(&mut self, path: &mut syn::Path) {
-        if let Some(first) = path.segments.first_mut() {
-            if first.ident == "self" {
-                first.ident = Ident::new("super", first.ident.span());
-            } else if first.ident == "super" {
-                let parent = syn::PathSegment::from(first.ident.clone());
-                path.segments.insert(0, parent);
-            }
-        }
-        syn::visit_mut::visit_path_mut(self, path);
-    }
-}
-
 // Insert the same invariant lifetime in every argument and return value. Preserve
 // the original paths and the element and rank tokens for all typed projections.
 fn shape(ty: &mut Type) -> Result<Tokens> {
@@ -87,10 +68,7 @@ fn shape(ty: &mut Type) -> Result<Tokens> {
         && let PathArguments::AngleBracketed(params) = &mut last.arguments
         && params.args.len() == 2
     {
-        let mut arguments = params.args.clone();
-        for arg in &mut arguments {
-            InChild.visit_generic_argument_mut(arg);
-        }
+        let arguments = &params.args;
         let shape = quote!(#arguments);
         params.args.insert(0, parse_quote!('__math));
         return Ok(shape);
@@ -162,6 +140,28 @@ fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -
     } else {
         quote!(#(#ret)*)
     };
+    // Resolve each element and const rank in the signature's original module.
+    // The generated module never imports any of the author's other names.
+    let function = &sig.ident;
+    let mut projections = Vec::new();
+    let mut slots = Vec::new();
+    for (i, shape) in types.iter().chain(&results).enumerate() {
+        let role = if i < types.len() {
+            quote!(::verimath::Input)
+        } else {
+            quote!(::verimath::Output)
+        };
+        projections.push(quote! {
+            impl ::verimath::definition::Slot<#i> for #function::Definition {
+                type Tensor = ::verimath::Tensor<#shape>;
+                type Field = ::verimath::definition::Field<#role, #shape>;
+                type Port<'id> = ::verimath::Port<'id, #role, #shape>;
+                type Reference<'id> = ::verimath::Reference<'id, #shape>;
+            }
+        });
+        slots.push(quote!(<Definition as ::verimath::definition::Slot<#i>>));
+    }
+    let (inputs, results) = slots.split_at(types.len());
     let mut layouts = Vec::new();
     let mut writes = Vec::new();
     for (i, Output { name, old }) in outputs.iter().enumerate() {
@@ -183,32 +183,31 @@ fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -
             quote!(#name: __module.update(#prev.0, #val)?)
         } else {
             let shape = &results[i];
-            layouts.push(quote!(pub #name: ::verimath::Tensor<#shape>));
+            layouts.push(quote!(pub #name: #shape::Tensor));
             quote!(#name: __module.output(__tensors.#name, #val)?)
         });
     }
-    let function = &sig.ident;
     let out: Vec<_> = outputs.iter().map(|o| &o.name).collect();
     Ok(quote! {
         #(#attrs)* #vis #sig #body
+        #(#projections)*
         #vis mod #function {
-            use super::*;
             pub struct Tensors {
-                #(pub #names: ::verimath::Tensor<#types>,)*
+                #(pub #names: #inputs::Tensor,)*
                 #(#layouts,)*
             }
             pub struct Definition {
-                #(#names: ::verimath::definition::Field<::verimath::Input, #types>,)*
-                #(#out: ::verimath::definition::Field<::verimath::Output, #results>,)*
+                #(#names: #inputs::Field,)*
+                #(#out: #results::Field,)*
             }
             #[derive(Clone, Copy)]
             pub struct Ports<'id> {
-                #(pub #names: ::verimath::Port<'id, ::verimath::Input, #types>,)*
-                #(pub #out: ::verimath::Port<'id, ::verimath::Output, #results>,)*
+                #(pub #names: #inputs::Port<'id>,)*
+                #(pub #out: #results::Port<'id>,)*
             }
             pub struct Math<'id> {
-                #(pub #names: ::verimath::Reference<'id, #types>,)*
-                #(pub #out: ::verimath::Reference<'id, #results>,)*
+                #(pub #names: #inputs::Reference<'id>,)*
+                #(pub #out: #results::Reference<'id>,)*
             }
             pub struct Op<'id>(Ports<'id>);
             impl<'id> Op<'id> {
@@ -227,7 +226,7 @@ fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -
                 ::verimath::definition::define(contract, |__module| {
                     #(let #args = __module.input(__tensors.#names)?;)*
                     let #pattern = super::#function(#(#args.0),*);
-                    Ok(Definition { #(#names: #args.1,)* #(#writes,)* })
+                    ::core::result::Result::Ok(Definition { #(#names: #args.1,)* #(#writes,)* })
                 })
             }
         }

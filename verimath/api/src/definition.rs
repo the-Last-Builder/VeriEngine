@@ -27,6 +27,15 @@ impl<A, D, const R: usize> Field<A, D, R> {
     }
 }
 
+/// Project a concrete signature position from the author's lexical scope.
+/// The generated module does not reinterpret element types or const expressions.
+pub trait Slot<const I: usize> {
+    type Tensor;
+    type Field;
+    type Port<'id>: Copy;
+    type Reference<'id>;
+}
+
 pub trait Function {
     type Op<'id>;
     fn project<'id>(&self, scope: Scope<'id>) -> Self::Op<'id>;

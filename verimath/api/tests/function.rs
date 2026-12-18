@@ -183,6 +183,26 @@ mod scoped {
     pub mod inner {
         use verimath::{CoreDy, Value, function};
         type Here = super::Element;
+        use verimath::Real as Math;
+        use verimath::Real as Definition;
+        type Op = super::Element;
+        type Ports = super::Element;
+        type Tensors = super::Element;
+        enum Name {
+            Ok,
+        }
+        use Name::Ok;
+
+        #[function(outputs(sum))]
+        pub fn combine(
+            a: Value<Math, 1>,
+            b: Value<Definition, 1>,
+            c: Value<Ports, 1>,
+            d: Value<Op, 1>,
+        ) -> Value<Tensors, 1> {
+            let _ = Ok;
+            a + b + c + d
+        }
 
         #[function(outputs(y))]
         /// A callable with the same name as the generated constructor.
@@ -220,6 +240,19 @@ fn shape_sources_propagate_errors_across_broadcasts_and_literals() {
         expected: 3,
         actual: 4,
     });
+    use scoped::inner::combine;
+    let sum = combine::freeze(
+        combine::Tensors {
+            a: x,
+            b: x,
+            c: x,
+            d: x,
+            sum: x,
+        },
+        policy,
+    )
+    .unwrap();
+    sum.with(|op| assert_eq!(op.ports().sum.location(), Location::Buffer(4)));
     let inputs = |a| freeze::Tensors {
         x,
         a,

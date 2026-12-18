@@ -261,7 +261,7 @@ for name, root in roots.items():
         if (name, key) == (cli, "serde_json"):
             expected_features = {"float_roundtrip", "raw_value"}
         if (name, key) == (macros, "syn"):
-            expected_features = {"full", "parsing", "printing", "proc-macro", "clone-impls", "visit-mut"}
+            expected_features = {"full", "parsing", "printing", "proc-macro"}
         if name == macros:
             require(dep["req"] == ("^2" if key == "syn" else "^1"),
                     f"{manifest}: unexpected macro dependency version: {dep}")
