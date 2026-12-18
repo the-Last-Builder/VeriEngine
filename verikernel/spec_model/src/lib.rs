@@ -21,6 +21,7 @@
     allow(unused_variables, unused_imports, unused_mut, dead_code,)
 )]
 
+pub mod analysis;
 pub mod number;
 pub mod opspec;
 pub mod spec;
