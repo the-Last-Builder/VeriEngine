@@ -24,6 +24,7 @@ pub mod block;
 pub mod group;
 pub mod epochs;
 pub(super) mod service;
+ pub(super) mod issued;
 mod shuffle;
 pub(super) mod numerical;
 
