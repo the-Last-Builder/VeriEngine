@@ -71,6 +71,44 @@ proof fn lemma_dispatch(
     }
 }
 
+proof fn lemma_packet(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    b: Cta,
+    c: Cta,
+    q: Requests,
+    z: Live,
+    g: int,
+)
+    requires
+        same_launch(b, c),
+    ensures
+        packet::handles(b, g, z.xs[g]) == packet::handles(c, g, z.xs[g]),
+        packet::service(l, p, b, q, z, g) == packet::service(l, p, c, q, z, g),
+{
+    hide(eligible);
+    hide(warpgroup::collective);
+    hide(crate::warp::warp_ready);
+    hide(placement::admissible);
+    hide(clear);
+    hide(packet::image);
+    hide(packet::advance);
+    hide(packet::access);
+    let xs = z.xs;
+    lemma_eligible(b, c, xs, g);
+    assert forall|h: int| g <= h < g + 4 implies {
+        let x = #[trigger] xs[h];
+        &&& eligible(b, xs, h) == eligible(c, xs, h)
+        &&& warpgroup::together(b, h, x) == warpgroup::together(c, h, x)
+    } by {
+        lemma_eligible(b, c, xs, h);
+    }
+    assert(warpgroup::ready(b, xs, g) == warpgroup::ready(c, xs, g));
+    assert(warpgroup::width(b, xs, g) == warpgroup::width(c, xs, g));
+    assert(packet::bound(l, p, b, z, g) == packet::bound(l, p, c, z, g));
+    assert(packet::control(b, z, g) == packet::control(c, z, g));
+}
+
 /// Even a malformed launch or invalid pick has the same outcome. This
 /// makes no claim about `run`, which really does consult the callback.
 pub proof fn lemma_work_irrelevant(
@@ -91,9 +129,14 @@ pub proof fn lemma_work_irrelevant(
     hide(placement::admissible);
     if s.len() > 0 {
         let u = s.drop_last();
+        let g = s.last();
+        assert(u.push(g) == s);
+        lemma_select(l, p, b, q, u, g);
+        lemma_select(l, p, c, q, u, g);
         lemma_work_irrelevant(l, p, b, c, q, u);
         if let Some(z) = execute(l, p, b, q, u) {
-            lemma_dispatch(l, p, b, c, q, z, s.last());
+            lemma_packet(l, p, b, c, q, z, g);
+            lemma_dispatch(l, p, b, c, q, z, g);
         }
     }
 }
@@ -282,8 +325,8 @@ pub proof fn lemma_completion(
     lemma_continuation(l, p, b, f, q, Seq::empty())
 }
 
-/// Observations extend one physical service log. While any warp is
-/// eligible the log must eventually grow, not necessarily by that warp.
+/// The log must eventually grow while any physical selection is ready.
+/// There is no per-warp fairness premise.
 pub open spec fn serviced(
     l: &CoreLaunch,
     p: placement::Placement,
@@ -293,53 +336,13 @@ pub open spec fn serviced(
 ) -> bool {
     &&& forall|i: nat| execute(l, p, b, q, #[trigger] history(i)) is Some
     &&& forall|i: nat, g: int| #[trigger]
-        eligible(b, execute(l, p, b, q, history(i))->Some_0.xs, g) ==> exists|j: nat|
+        warpgroup::ready(b, execute(l, p, b, q, history(i))->Some_0.xs, g) ==> exists|j: nat|
             j > i && (#[trigger] history(j)).len() > history(i).len()
     &&& forall|i: nat, j: nat|
         i < j ==> {
             &&& (#[trigger] history(i)).len() <= (#[trigger] history(j)).len()
             &&& history(j).take(history(i).len() as int) == history(i)
         }
-}
-
-proof fn lemma_history(
-    l: &CoreLaunch,
-    p: placement::Placement,
-    b: Cta,
-    f: Family,
-    q: Requests,
-    history: spec_fn(nat) -> Seq<int>,
-)
-    requires
-        realized(l, p, f, q),
-        same_launch(b, f.cta),
-        serviced(l, p, b, q, history),
-    ensures
-        barrier::service::serviced(f.cta, history),
-        forall|i: nat| execute(l, p, b, q, #[trigger] history(i)) == Some(image(f, history(i))),
-{
-    hide(realized);
-    hide(committed);
-    hide(execute);
-    hide(eligible);
-    hide(admissible);
-    hide(run);
-    assert forall|i: nat|
-        {
-            &&& admissible(f.cta, #[trigger] history(i))
-            &&& execute(l, p, b, q, history(i)) == Some(image(f, history(i)))
-        } by {
-        lemma_execution(l, p, f, q, history(i));
-        lemma_work_irrelevant(l, p, b, f.cta, q, history(i));
-    }
-    assert forall|i: nat, g: int| #[trigger]
-        eligible(f.cta, run(f.cta, history(i)), g) implies exists|j: nat|
-        j > i && (#[trigger] history(j)).len() > history(i).len() by {
-        let z = image(f, history(i));
-        assert(execute(l, p, b, q, history(i)) == Some(z));
-        lemma_eligible(b, f.cta, z.xs, g);
-        assert(eligible(b, execute(l, p, b, q, history(i))->Some_0.xs, g));
-    }
 }
 
 /// No bound on elapsed time: only the number of services is fixed.
@@ -365,27 +368,12 @@ pub proof fn lemma_eventual_return(
                 &&& history(j).len() == spec_service_bound(lengths(f.paths))
             },
 {
-    hide(serviced);
-    hide(balanced);
-    hide(checked);
-    hide(separated);
-    hide(committed);
     hide(execute);
-    hide(eligible);
-    hide(admissible);
-    hide(run);
+    hide(serviced);
     hide(final_image);
     hide(spec_service_bound);
-    hide(grouped::finished);
-    lemma_history(l, p, b, f, q, history);
-    let k = barrier::service::lemma_eventual_return(f.cta, f.paths, history, now);
-    assert forall|j: nat| j >= k implies execute(l, p, b, q, #[trigger] history(j)) == Some(
-        final_image(f),
-    ) by {
-        lemma_final(l, p, f, q, history(j));
-    }
-    assert(image(f, history(k)) == final_image(f));
-    k
+    let s = lemma_completion(l, p, b, f, q);
+    outcome::lemma_eventual_return(l, p, b, q, s, final_image(f), history, now)
 }
 
 } // verus!

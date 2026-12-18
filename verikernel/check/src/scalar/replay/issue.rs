@@ -342,7 +342,7 @@ proof fn lemma_issue(
     };
     assert(execute(l, p, b, q, done.push(g)) == Some(t));
     assert(epochs::frontier(b, t.xs, epoch as nat, next.g as int, next.boundary()));
-    service::lemma_frame(b, l, p, q, done, g, z, t);
+    service::lemma_frame(b, l, p, q, g, z, t);
     assert(events::represents(l, p, after.view(), t.seen, epoch, old_at(inp)));
     let updated = ws.update(g, *d);
     assert forall|h: int| 0 <= h < updated.len() implies {

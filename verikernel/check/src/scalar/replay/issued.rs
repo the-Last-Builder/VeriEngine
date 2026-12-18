@@ -158,6 +158,7 @@ pub(super) proof fn lemma_step(
         transfer(k, u, a, d),
     ensures
         execute(&k.launch, p, b, q, s.push(g)) == Some(t),
+        service(&k.launch, p, b, q, z, g) == Some(t),
         service::fresh(t),
         epochs::frontier(b, t.xs, epoch, front, end),
         t.seen == z.seen,

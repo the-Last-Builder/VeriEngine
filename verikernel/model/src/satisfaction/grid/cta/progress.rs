@@ -80,7 +80,7 @@ pub open spec fn enabled(
     s: Seq<Seq<int>>,
 ) -> bool {
     exists|c: int, g: int|
-        0 <= c < s.len() && #[trigger] barrier::eligible(
+        0 <= c < s.len() && #[trigger] barrier::warpgroup::ready(
             launch(l, p, members(l, contexts, c), mem),
             run(l, p, contexts, mem, e, c, s[c])->Some_0.xs,
             g,
@@ -105,7 +105,7 @@ pub open spec fn same_image(
 }
 
 /// The logs need not be prefixes of the witnesses. In particular a different
-/// eligible warp can be selected at any reached frontier of any block.
+/// ready physical operation can be selected at any reached frontier of any block.
 pub proof fn lemma_prefix(
     l: &CoreLaunch,
     p: &KernelProgram,
@@ -132,9 +132,9 @@ pub proof fn lemma_prefix(
                 &&& s[c].len() <= blocks[c].done.len()
                 &&& grouped::finished(service::groups(z.xs)) == full
                 &&& (z == blocks[c].end) == full
-                &&& !full ==> exists|g: int| barrier::eligible(b, z.xs, g)
+                &&& !full ==> exists|g: int| barrier::warpgroup::ready(b, z.xs, g)
                 &&& forall|g: int| #[trigger]
-                    barrier::eligible(b, z.xs, g) <==> run(
+                    barrier::warpgroup::ready(b, z.xs, g) <==> run(
                         l,
                         p,
                         contexts,
@@ -156,9 +156,17 @@ pub proof fn lemma_prefix(
         &&& s[c].len() <= blocks[c].done.len()
         &&& grouped::finished(service::groups(z.xs)) == full
         &&& (z == blocks[c].end) == full
-        &&& !full ==> exists|g: int| barrier::eligible(b, z.xs, g)
+        &&& !full ==> exists|g: int| barrier::warpgroup::ready(b, z.xs, g)
         &&& forall|g: int| #[trigger]
-            barrier::eligible(b, z.xs, g) <==> run(l, p, contexts, mem, e, c, s[c].push(g)) is Some
+            barrier::warpgroup::ready(b, z.xs, g) <==> run(
+                l,
+                p,
+                contexts,
+                mem,
+                e,
+                c,
+                s[c].push(g),
+            ) is Some
     } by {
         let r = blocks[c];
         let b = launch(l, p, members(l, contexts, c), mem);
@@ -169,7 +177,7 @@ pub proof fn lemma_prefix(
     lemma_count(s, t);
     if enabled(l, p, contexts, mem, e, s) {
         let (c, g) = choose|c: int, g: int|
-            0 <= c < s.len() && #[trigger] barrier::eligible(
+            0 <= c < s.len() && #[trigger] barrier::warpgroup::ready(
                 launch(l, p, members(l, contexts, c), mem),
                 run(l, p, contexts, mem, e, c, s[c])->Some_0.xs,
                 g,
@@ -181,8 +189,8 @@ pub proof fn lemma_prefix(
         let c = choose|c: int| 0 <= c < s.len() && (#[trigger] s[c]).len() != t[c].len();
         let b = launch(l, p, members(l, contexts, c), mem);
         let z = run(l, p, contexts, mem, e, c, s[c])->Some_0;
-        let g = choose|g: int| barrier::eligible(b, z.xs, g);
-        assert(barrier::eligible(b, z.xs, g));
+        let g = choose|g: int| barrier::warpgroup::ready(b, z.xs, g);
+        assert(barrier::warpgroup::ready(b, z.xs, g));
     }
 }
 
@@ -196,7 +204,7 @@ pub open spec fn extends(s: Seq<Seq<int>>, t: Seq<Seq<int>>) -> bool {
 }
 
 /// Observations can coalesce arbitrarily many selections. If any selection
-/// is eligible, some block must eventually receive service, possibly another.
+/// is ready, some block must eventually receive service, possibly another.
 pub open spec fn serviced(
     l: &CoreLaunch,
     p: &KernelProgram,
@@ -245,7 +253,7 @@ pub proof fn lemma_eventual_return(
     hide(family);
     hide(services);
     hide(enabled);
-    hide(barrier::eligible);
+    hide(barrier::warpgroup::ready);
     hide(grouped::finished);
     let s = history(now);
     lemma_prefix(l, p, contexts, mem, e, blocks, ns, ends, s);
@@ -293,7 +301,7 @@ pub proof fn lemma_history(
     hide(realization::execute);
     hide(services);
     hide(enabled);
-    hide(barrier::eligible);
+    hide(barrier::warpgroup::ready);
     hide(grouped::finished);
     let completes = |c: int, u: Seq<int>|
         {
@@ -366,7 +374,7 @@ pub proof fn lemma_start(
         serviced(l, p, contexts, mem, e, history),
 {
     hide(realization::execute);
-    hide(barrier::eligible);
+    hide(barrier::warpgroup::ready);
     hide(grouped::finished);
     let s = Seq::new(blocks.len(), |_: int| Seq::<int>::empty());
     assert forall|c: int| 0 <= c < s.len() implies run(

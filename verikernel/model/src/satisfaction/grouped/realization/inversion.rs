@@ -179,9 +179,28 @@ proof fn lemma_edge(
     }
 }
 
-/// `execute` is the operational definition and does not assume successful
-/// future steps. A single completed run is sufficient to produce all the
-/// local witnesses consumed by the forward service theorem.
+/// A single-warp family cannot represent a four-warp edge. This inverse
+/// only concerns ordinary selections; unused packet sites do not matter.
+pub open spec fn ordinary(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    b: Cta,
+    q: Requests,
+    s: Seq<int>,
+) -> bool
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        true
+    } else {
+        let u = s.drop_last();
+        let g = s.last();
+        &&& ordinary(l, p, b, q, u)
+        &&& execute(l, p, b, q, u) matches Some(z) && !packet::handles(b, g, z.xs[g])
+    }
+}
+
+/// Recover all local response witnesses from one completed ordinary run.
 pub proof fn lemma_extract(
     l: &CoreLaunch,
     p: placement::Placement,
@@ -192,6 +211,7 @@ pub proof fn lemma_extract(
 ) -> (f: Family)
     requires
         execute(l, p, b, q, s) == Some(z),
+        ordinary(l, p, b, q, s),
         grouped::finished(groups(z.xs)),
     ensures
         realized(l, p, f, q),

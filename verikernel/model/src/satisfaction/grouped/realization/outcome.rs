@@ -1,7 +1,7 @@
 //! One completed physical execution determines the cost and the entire return
 //! image for the same launch and requests, even under a different service order.
 use super::super as grouped;
-use super::{history, *};
+use super::{dispatch as physical, history, *};
 use crate::dispatch::*;
 use crate::effects::*;
 use crate::global_effects::*;
@@ -12,38 +12,8 @@ use crate::warp::rounds::{self, memory, WarpState};
 
 verus! {
 
-proof fn lemma_witness(
-    l: &CoreLaunch,
-    p: placement::Placement,
-    b: Cta,
-    q: Requests,
-    done: Seq<int>,
-    end: Live,
-) -> (f: Family)
-    requires
-        execute(l, p, b, q, done) == Some(end),
-        grouped::finished(groups(end.xs)),
-    ensures
-        realized(l, p, f, q),
-        completion::same_launch(b, f.cta),
-        admissible(f.cta, done),
-        image(f, done) == end,
-        completion::final_image(f) == end,
-        spec_service_bound(lengths(f.paths)) == done.len(),
-{
-    hide(realized);
-    hide(execute);
-    hide(image);
-    hide(grouped::finished);
-    hide(completion::final_image);
-    hide(spec_service_bound);
-    let f = inversion::lemma_extract(l, p, b, q, done, end);
-    completion::lemma_prefix(l, p, b, f, q, done);
-    f
-}
-
 /// `s` need not be a prefix of `done`. It extends to an equally long
-/// execution with the very same result, and every eligible pick is safe.
+/// execution with the very same result, and every ready pick is safe.
 pub proof fn lemma_prefix(
     l: &CoreLaunch,
     p: placement::Placement,
@@ -60,30 +30,51 @@ pub proof fn lemma_prefix(
         execute(l, p, b, q, s) == Some(z),
     ensures
         s.len() <= done.len(),
+        trace(l, p, b, q, s) == trace(l, p, b, q, done) <==> grouped::finished(groups(z.xs)),
         grouped::finished(groups(z.xs)) <==> s.len() == done.len(),
         z == end <==> grouped::finished(groups(z.xs)),
-        s.len() < done.len() ==> exists|g: int| eligible(b, z.xs, g),
-        forall|g: int| #[trigger] eligible(b, z.xs, g) <==> execute(l, p, b, q, s.push(g)) is Some,
+        s.len() < done.len() ==> exists|g: int| warpgroup::ready(b, z.xs, g),
+        forall|g: int| #[trigger]
+            warpgroup::ready(b, z.xs, g) <==> execute(l, p, b, q, s.push(g)) is Some,
         extended.len() == done.len() && extended.take(s.len() as int) == s,
         execute(l, p, b, q, extended) == Some(end),
+        trace(l, p, b, q, extended) == trace(l, p, b, q, done),
         forall|i: int|
             0 <= i < extended.len() ==> {
-                execute(l, p, b, q, #[trigger] extended.take(i)) matches Some(t) && eligible(
-                    b,
-                    t.xs,
-                    extended[i],
-                )
+                execute(l, p, b, q, #[trigger] extended.take(i)) matches Some(t)
+                    && warpgroup::ready(b, t.xs, extended[i])
             },
 {
-    hide(execute);
-    hide(eligible);
+    hide(physical::apply);
+    hide(physical::run::steps);
+    hide(placement::admissible);
+    hide(fixed);
+    hide(warpgroup::ready);
     hide(grouped::finished);
-    hide(realized);
-    hide(completion::final_image);
-    hide(spec_service_bound);
-    let f = lemma_witness(l, p, b, q, done, end);
-    completion::lemma_prefix(l, p, b, f, q, s);
-    completion::lemma_continuation(l, p, b, f, q, s)
+    let r = physical::run::empty(initial(b));
+    let t = trace(l, p, b, q, done)->Some_0;
+    let x = trace(l, p, b, q, s)->Some_0;
+    assert(physical::coherent(r.live)) by {
+        assert(r.live.seen == Map::<Issue, Access>::empty());
+    }
+    let u = physical::progress::lemma_prefix(l, p, b, q, r, done, t, s, x);
+    assert forall|g: int| #[trigger]
+        warpgroup::ready(b, z.xs, g) <==> execute(l, p, b, q, s.push(g)) is Some by {
+        assert(warpgroup::ready(b, x.live.xs, g) <==> physical::run::steps(
+            l,
+            p,
+            b,
+            q,
+            r,
+            s.push(g),
+        ) is Some);
+    }
+    assert forall|j: int| 0 <= j < u.len() implies {
+        execute(l, p, b, q, #[trigger] u.take(j)) matches Some(v) && warpgroup::ready(b, v.xs, u[j])
+    } by {
+        assert(physical::run::steps(l, p, b, q, r, u.take(j)) is Some);
+    }
+    u
 }
 
 /// Only liveness requires aggregate service. The eventual log may differ
@@ -110,18 +101,37 @@ pub proof fn lemma_eventual_return(
                 &&& history(j).len() == done.len()
                 &&& history(j) == history(k)
             },
+    decreases done.len() - history(now).len(),
 {
     hide(execute);
-    hide(eligible);
-    hide(realized);
-    hide(completion::final_image);
-    hide(spec_service_bound);
-    let f = lemma_witness(l, p, b, q, done, end);
-    let k = completion::lemma_eventual_return(l, p, b, f, q, history, now);
-    assert forall|j: nat| j > k implies #[trigger] history(j) == history(k) by {
-        assert(history(j).take(history(k).len() as int) =~= history(j));
+    hide(trace);
+    hide(grouped::finished);
+    hide(warpgroup::ready);
+    let s = history(now);
+    let z = execute(l, p, b, q, s)->Some_0;
+    lemma_prefix(l, p, b, q, done, end, s, z);
+    if s.len() < done.len() {
+        let g = choose|g: int| warpgroup::ready(b, z.xs, g);
+        assert(warpgroup::ready(b, execute(l, p, b, q, history(now))->Some_0.xs, g));
+        let j = choose|j: nat| j > now && (#[trigger] history(j)).len() > s.len();
+        let later = execute(l, p, b, q, history(j))->Some_0;
+        lemma_prefix(l, p, b, q, done, end, history(j), later);
+        assert(s.len() < history(j).len() <= done.len());
+        lemma_eventual_return(l, p, b, q, done, end, history, j)
+    } else {
+        assert forall|j: nat| j >= now implies {
+            &&& execute(l, p, b, q, #[trigger] history(j)) == Some(end)
+            &&& history(j).len() == done.len()
+            &&& history(j) == history(now)
+        } by {
+            if j > now {
+                let v = execute(l, p, b, q, history(j))->Some_0;
+                lemma_prefix(l, p, b, q, done, end, history(j), v);
+                assert(history(j).take(s.len() as int) =~= history(j));
+            }
+        }
+        now
     }
-    k
 }
 
 /// Only an ordinary step can append an event. Its round is strictly later
@@ -273,18 +283,13 @@ pub proof fn lemma_lane_memory(
         end.xs.len() == b.warps,
         lane_memory(b, end.xs[g].group, lane, a, last),
 {
-    hide(execute);
-    hide(step);
-    hide(checked);
-    hide(separated);
-    hide(image);
+    hide(physical::run::steps);
     hide(memory::history);
     hide(lane_memory);
-    let f = lemma_witness(l, p, b, q, done, end);
-    assert(executable(f.cta, g, f.paths[g]));
-    history::lemma_history(l, p, f, q, g);
-    assert(f.paths[g].last().group.round == f.paths[g].len() - 1);
-    lemma_project(b, g, history::states(f, g), end.xs[g].group, lane, a)
+    hide(placement::admissible);
+    hide(fixed);
+    let t = trace(l, p, b, q, done)->Some_0;
+    history::transition::lemma_lane_memory(l, p, b, q, initial(b), done, t, g, lane, a)
 }
 
 } // verus!

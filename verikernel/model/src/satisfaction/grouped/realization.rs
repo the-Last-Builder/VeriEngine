@@ -235,33 +235,93 @@ pub open spec fn service(
     }
 }
 
+/// Each CTA starts with one independent register bank per warp and no
+/// publications. The launch obligations apply even to an empty schedule.
+pub open spec fn initial(b: Cta) -> Live {
+    Live {
+        xs: Seq::new(b.warps, |_: int| start(b.init)),
+        views: Seq::new(b.warps, |_: int| words::start()),
+        seen: Map::empty(),
+    }
+}
+
+pub open spec fn trace(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    b: Cta,
+    q: Requests,
+    s: Seq<int>,
+) -> Option<dispatch::run::Trace> {
+    if fixed(b) && placement::admissible(l, p) && b.contexts[0].target_arch == l.target_arch {
+        dispatch::run::steps(l, p, b, q, dispatch::run::empty(initial(b)), s)
+    } else {
+        None
+    }
+}
+
+/// Execution is the live projection of the logged physical transition.
+/// The response callback and the log are never consulted to enable a step.
 pub open spec fn execute(
     l: &CoreLaunch,
     p: placement::Placement,
     b: Cta,
     q: Requests,
     s: Seq<int>,
-) -> Option<Live>
-    decreases s.len(),
-{
-    if s.len() == 0 {
-        if fixed(b) && placement::admissible(l, p) && b.contexts[0].target_arch == l.target_arch {
-            Some(
-                Live {
-                    xs: Seq::new(b.warps, |_: int| start(b.init)),
-                    views: Seq::new(b.warps, |_: int| words::start()),
-                    seen: Map::empty(),
-                },
-            )
-        } else {
-            None
-        }
-    } else {
-        match execute(l, p, b, q, s.drop_last()) {
-            Some(z) => service(l, p, b, q, z, s.last()),
-            None => None,
-        }
+) -> Option<Live> {
+    match trace(l, p, b, q, s) {
+        Some(t) => Some(t.live),
+        None => None,
     }
+}
+
+pub proof fn lemma_select(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    b: Cta,
+    q: Requests,
+    s: Seq<int>,
+    g: int,
+)
+    ensures
+        execute(l, p, b, q, s.push(g)) == match execute(l, p, b, q, s) {
+            Some(z) => dispatch::apply(l, p, b, q, z, g),
+            None => None,
+        },
+        trace(l, p, b, q, s.push(g)) == match trace(l, p, b, q, s) {
+            Some(r) => match dispatch::apply(l, p, b, q, r.live, g) {
+                Some(y) => Some(dispatch::run::record(b, r, g, y)),
+                None => None,
+            },
+            None => None,
+        },
+{
+    hide(placement::admissible);
+    hide(fixed);
+    hide(initial);
+    hide(dispatch::apply);
+    assert(s.push(g).drop_last() =~= s);
+    assert(s.push(g).last() == g);
+}
+
+proof fn lemma_disabled(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    b: Cta,
+    q: Requests,
+    z: Live,
+    g: int,
+)
+    requires
+        !eligible(b, z.xs, g),
+    ensures
+        dispatch::apply(l, p, b, q, z, g) is None,
+{
+    hide(eligible);
+    hide(packet::handles);
+    hide(packet::bound);
+    hide(warpgroup::together);
+    hide(response);
+    hide(safe_issue);
 }
 
 /// At this frontier the next issue is the actual reached vertex. A
@@ -509,6 +569,7 @@ pub proof fn lemma_execution(
     hide(separated);
     hide(safe_issue);
     hide(service);
+    hide(dispatch::apply);
     let b = f.cta;
     if s.len() == 0 {
         let z = image(f, s);
@@ -531,13 +592,14 @@ pub proof fn lemma_execution(
         let u = s.drop_last();
         let g = s.last();
         lemma_execution(l, p, f, q, u);
+        assert(u.push(g) == s);
+        lemma_select(l, p, b, q, u, g);
         if admissible(b, u) {
             if eligible(b, run(b, u), g) {
-                assert(u.push(g) == s);
                 lemma_service(l, p, f, q, u, g);
+                dispatch::lemma_ordinary(l, p, b, q, image(f, u), g, image(f, s));
             } else {
-                reveal(service);
-                assert(service(l, p, b, q, image(f, u), g) is None);
+                lemma_disabled(l, p, b, q, image(f, u), g);
             }
         }
     }
