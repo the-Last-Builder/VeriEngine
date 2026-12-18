@@ -177,14 +177,21 @@ impl Warp {
             0 <= i < 32 ==> group::extracted(&self.lanes@[i], &rows[i], self.steps)
     }
 
-    pub(super) fn finish(self) -> (out: Result<Vec<Run>, Stop>)
+    pub(super) fn finish(&mut self, rows: &mut Vec<Run>) -> (out: Result<(), Stop>)
         ensures
-            out is Ok ==> self.extracted(out->Ok_0@),
+            out is Ok ==> {
+                let n = old(rows)@.len() as int;
+                &&& final(rows)@.len() == n + 32
+                &&& final(rows)@.take(n) == old(rows)@
+                &&& old(self).extracted(final(rows)@.subrange(n, n + 32))
+            },
     {
-        if self.lanes.len() != 32 {
+        if self.lanes.len() != 32 || self.pairs.len() != 32 {
             return Err(Stop::Control { pc: self.pc });
         }
-        group::finish(self.lanes, self.steps, self.pc)
+        let mut lanes = Vec::new();
+        core::mem::swap(&mut self.lanes, &mut lanes);
+        group::finish(lanes, self.steps, self.pc, rows)
     }
 
     pub(super) proof fn lemma_finish(
@@ -258,7 +265,8 @@ mod tests {
         }
         warp.steps = 9;
         let values = warp.lanes[31].values.as_ptr();
-        let rows = warp.finish().unwrap();
+        let mut rows = Vec::new();
+        warp.finish(&mut rows).unwrap();
         assert_eq!(rows[31].values.as_ptr(), values);
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(row.steps, 9);
