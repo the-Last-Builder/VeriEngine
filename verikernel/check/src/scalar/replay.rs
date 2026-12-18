@@ -37,6 +37,7 @@ pub(super) mod operand_rows;
 pub(super) mod packet;
 pub(super) mod packet_controls;
 pub(super) mod packet_values;
+pub(super) mod picks;
 pub(super) mod retired;
 pub mod retirement;
 pub(super) mod service;
