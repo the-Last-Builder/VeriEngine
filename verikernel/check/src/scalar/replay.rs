@@ -21,6 +21,7 @@ pub(super) mod base;
 pub mod fragments;
 pub mod group;
 pub mod epochs;
+pub(super) mod service;
 mod shuffle;
 pub(super) mod numerical;
 
