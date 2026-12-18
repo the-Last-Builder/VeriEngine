@@ -135,7 +135,8 @@ pub proof fn lemma_approximation(x: Cut, n: nat)
         requires
             d > 0real,
             a == i as real * d,
-            i as real <= p / d < i as real + 1real,
+            p / d >= i as real,
+            p / d < i as real + 1real,
     ;
     let k = if x.above(a + d) {
         i + 1
