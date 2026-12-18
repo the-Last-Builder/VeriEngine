@@ -144,11 +144,14 @@ proof fn lemma_more(
 }
 
 impl Table {
-    /// Use once per resolved slice (A then B for an issue). On error the
-    /// caller must discard this CTA: earlier rows may have been updated.
-    pub fn attempt_rows(&mut self, keys: &[Key], event: &Attempt) -> (out: Result<Vec<Site>, Error>)
+    /// Use once per resolved slice (A then B for an issue). Writer identities
+    /// are proof-only. On error discard this CTA: earlier rows may have changed.
+    pub fn attempt_rows(&mut self, keys: &[Key], event: &Attempt) -> (out: Result<
+        Ghost<Seq<Site>>,
+        Error,
+    >)
         ensures
-            out is Ok ==> out->Ok_0.len() == keys.len(),
+            out is Ok ==> out->Ok_0@.len() == keys.len(),
             out is Ok ==> forall|k: Key|
                 !keys@.contains(k) ==> #[trigger] final(self).row(k) == old(self).row(k),
             out is Ok ==> forall|
@@ -164,7 +167,7 @@ impl Table {
                     &&& forall|k: Key| addr(k) % 16 == 0 ==> safe(hs, addr(k), #[trigger] next(k))
                 },
     {
-        let mut writers = Vec::with_capacity(keys.len());
+        let ghost mut writers = Seq::<Site>::empty();
         let mut i = 0;
         let ghost s = event.id();
         proof {
@@ -206,18 +209,18 @@ impl Table {
                             project(past, done, s),
                             active.union(done.to_set()),
                         )
-                        &&& witnesses(hs, past, done, s, writers@)
+                        &&& witnesses(hs, past, done, s, writers)
                     },
             decreases keys.len() - i,
         {
             let k = keys[i];
             let ghost before = *self;
-            let ghost prefix = writers@;
             let result = self.attempt(k, event);
-            let w = result?;
-            assert(result == Ok::<Site, Error>(w));
-            writers.push(w);
+            result?;
             proof {
+                let w = result->Ok_0;
+                let prefix = writers;
+                writers = prefix.push(w);
                 let done = keys@.take(i as int);
                 assert(keys@.take(i + 1) =~= done.push(k));
                 done.lemma_push_to_set_commute(k);
@@ -247,7 +250,7 @@ impl Table {
                         project(past, done.push(k), s),
                         active.union(done.push(k).to_set()),
                     )
-                    &&& witnesses(hs, past, done.push(k), s, writers@)
+                    &&& witnesses(hs, past, done.push(k), s, writers)
                 } by {
                     let p = project(past, done, s);
                     let touched = active.union(done.to_set());
@@ -279,7 +282,7 @@ impl Table {
                 ) implies {
                 let next = project(past, keys@, s);
                 &&& self.represents(hs, addr, next, active.union(keys@.to_set()))
-                &&& witnesses(hs, past, keys@, s, writers@)
+                &&& witnesses(hs, past, keys@, s, writers)
                 &&& forall|k: Key| addr(k) % 16 == 0 ==> safe(hs, addr(k), #[trigger] next(k))
             } by {
                 let next = project(past, keys@, s);
@@ -292,7 +295,7 @@ impl Table {
                 }
             }
         }
-        Ok(writers)
+        Ok(Ghost(writers))
     }
 }
 
