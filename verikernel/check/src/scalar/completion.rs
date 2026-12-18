@@ -1,6 +1,6 @@
 //! Lift local store values and untouched input words to the common grid image.
 use super::coverage::*;
-use super::float::{models, Float};
+use super::float::*;
 use super::image;
 use verikernel_model::effects::*;
 use verikernel_model::global_effects::*;
@@ -10,7 +10,7 @@ use verikernel_model::interference::*;
 use verikernel_model::ir::FlatPtxLine;
 use verikernel_model::launch::CoreParamDecl;
 use verikernel_model::operational::*;
-use verimath_check::graph::{domain::*, formula::old_at};
+use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
