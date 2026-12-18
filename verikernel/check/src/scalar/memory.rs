@@ -1,13 +1,16 @@
-//! Checked global F32 accesses. Stores append one cell and its value together;
-//! loads read the current image only after checking the buffer's permissions.
+//! Checked global F32 and BF16 accesses. A store records the value after
+//! conversion; an exact load keeps that value's ideal and accumulated error.
 use super::address::AddrBank;
-use super::float::Float;
+use super::float::{self, Float};
 use super::{address, coverage, image, registers};
+use verikernel_model::effects::element::ownership;
 use verikernel_model::effects::*;
+use verikernel_model::hardware::scalar::*;
+use verikernel_model::hardware::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
-use verikernel_model::launch::CoreParamDecl;
-use verikernel_model::operational::*;
+use verikernel_model::launch::{CoreParamDecl, TargetArch};
+use verikernel_model::operational::{scalar::*, *};
 use verimath_check::graph::{domain::*, formula};
 use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::semantics::*;
@@ -15,6 +18,14 @@ use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
 verus! {
+
+pub open spec fn scratch_fits(inst: KernelInst, count: nat) -> bool {
+    match inst {
+        KernelInst::LdGlobalBf16ToF32 { tmp_h, .. }
+        | KernelInst::StGlobalF32AsBf16 { tmp_h, .. } => tmp_h.id < count,
+        _ => true,
+    }
+}
 
 spec fn access(
     s: &OpSpec,
@@ -29,9 +40,15 @@ spec fn access(
     c: Cell,
 ) -> bool {
     match inst {
-        KernelInst::LdGlobalF32 { dst_f, addr_rd } => {
+        KernelInst::LdGlobalF32 { dst_f, addr_rd }
+        | KernelInst::LdGlobalBf16ToF32 { dst_f, addr_rd, .. } => {
             let i = dst_f.id as int;
-            &&& address::resolves(s, addr, addr_rd, Storage::F32, c)
+            let d = if inst is LdGlobalF32 {
+                Storage::F32
+            } else {
+                Storage::Bf16
+            };
+            &&& address::resolves(s, addr, addr_rd, d, c)
             &&& coverage::recorded(s, beforew, c, false, afterw)
             &&& afterf == beforef
             &&& i < beforebank.len() && i < afterbank.len()
@@ -39,13 +56,29 @@ spec fn access(
             &&& image::value(s.domain.buffers@, beforew, beforef, c, afterbank[i]->Some_0)
             &&& afterbank == beforebank.update(i, afterbank[i])
         },
-        KernelInst::StGlobalF32 { addr_rd, val_f } => {
+        KernelInst::StGlobalF32 { addr_rd, val_f }
+        | KernelInst::StGlobalF32AsBf16 { addr_rd, val_f, .. } => {
             let i = val_f.id as int;
-            &&& address::resolves(s, addr, addr_rd, Storage::F32, c)
+            let d = if inst is StGlobalF32 {
+                Storage::F32
+            } else {
+                Storage::Bf16
+            };
+            &&& address::resolves(s, addr, addr_rd, d, c)
             &&& coverage::recorded(s, beforew, c, true, afterw)
             &&& i < beforebank.len() && beforebank[i] is Some
             &&& afterbank == beforebank
-            &&& afterf == beforef.push(beforebank[i]->Some_0)
+            &&& afterf.len() == beforef.len() + 1
+            &&& afterf == beforef.push(afterf[beforef.len() as int])
+            &&& if d is Bf16 {
+                float::packed::cast_correct(
+                    TargetArch::Sm90,
+                    beforebank[i]->Some_0,
+                    afterf[beforef.len() as int],
+                )
+            } else {
+                afterf[beforef.len() as int] == beforebank[i]->Some_0
+            }
         },
         _ => false,
     }
@@ -89,37 +122,55 @@ pub fn step(
         !ok ==> final(bank)@ == old(bank)@ && final(writes)@ == old(writes)@ && final(floats)@
             == old(floats)@,
 {
-    let c = match inst {
-        KernelInst::LdGlobalF32 { dst_f, addr_rd } => {
-            let Some(c) = address::cell(s, addr, *addr_rd, Storage::F32) else {
-                return false;
-            };
-            if !coverage::record(s, writes, c, false) {
-                return false;
-            }
-            let Some(x) = image::lookup(&s.domain.buffers, writes, floats, c) else {
-                return false;
-            };
-            if !registers::put(bank, *dst_f, x) {
-                return false;
-            }
-            c
-        },
-        KernelInst::StGlobalF32 { addr_rd, val_f } => {
-            let Some(c) = address::cell(s, addr, *addr_rd, Storage::F32) else {
-                return false;
-            };
-            let Some(x) = registers::read(bank, *val_f) else {
-                return false;
-            };
-            if writes.len() != floats.len() || !coverage::record(s, writes, c, true) {
-                return false;
-            }
-            floats.push(x);
-            c
-        },
+    let (rd, reg, d, write) = match inst {
+        KernelInst::LdGlobalF32 { dst_f, addr_rd } => (*addr_rd, *dst_f, Storage::F32, false),
+        KernelInst::LdGlobalBf16ToF32 { dst_f, addr_rd, .. } => (
+            *addr_rd,
+            *dst_f,
+            Storage::Bf16,
+            false,
+        ),
+        KernelInst::StGlobalF32 { addr_rd, val_f } => (*addr_rd, *val_f, Storage::F32, true),
+        KernelInst::StGlobalF32AsBf16 { addr_rd, val_f, .. } => (
+            *addr_rd,
+            *val_f,
+            Storage::Bf16,
+            true,
+        ),
         _ => return false,
     };
+    let Some(c) = address::cell(s, addr, rd, d) else {
+        return false;
+    };
+    if write {
+        let Some(x) = registers::read(bank, reg) else {
+            return false;
+        };
+        // All profiles have the same BF16 outcomes (lemma_same_cast). Finish
+        // the fallible conversion before claiming the cell in the ledger.
+        let value = if matches!(d, Storage::Bf16) {
+            let Some(r) = float::packed::cast(TargetArch::Sm90, x) else {
+                return false;
+            };
+            r
+        } else {
+            x
+        };
+        if writes.len() != floats.len() || !coverage::record(s, writes, c, true) {
+            return false;
+        }
+        floats.push(value);
+    } else {
+        if !coverage::record(s, writes, c, false) {
+            return false;
+        }
+        let Some(x) = image::lookup(&s.domain.buffers, writes, floats, c) else {
+            return false;
+        };
+        if !registers::put(bank, reg, x) {
+            return false;
+        }
+    }
     assert(access(
         s,
         addr,
@@ -133,6 +184,52 @@ pub fn step(
         c,
     ));
     true
+}
+
+// The certificate is computed once, but it must cover the actual launch
+// target. Only these two fields enter the hardware conversion filter.
+proof fn lemma_same_cast(arch: TargetArch, a: int, b: int)
+    ensures
+        cvt_rn_bf16_f32(arch, a).allows(b) == cvt_rn_bf16_f32(TargetArch::Sm90, a).allows(b),
+{
+    let p = spec_hw_profile(arch);
+    let q = spec_hw_profile(TargetArch::Sm90);
+    match arch {
+        TargetArch::Sm90 | TargetArch::Sm90a => {},
+        TargetArch::Sm120 | TargetArch::Sm120a => {},
+    }
+    assert(p.bf16_cast_rel == q.bf16_cast_rel && p.bf16_cast_abs == q.bf16_cast_abs);
+    broadcast use ScalarResult::lemma_from_codes;
+
+}
+
+proof fn lemma_resolved(
+    arch: TargetArch,
+    request: int,
+    x: Float,
+    r: Float,
+    old: spec_fn(Cell) -> real,
+    word: int,
+    ideal: Option<real>,
+) -> (half: int)
+    requires
+        float::packed::cast_correct(TargetArch::Sm90, x, r),
+        float::models(x, old, word, ideal),
+    ensures
+        spec_resolve_scalar(cvt_rn_bf16_f32(arch, word), request) == Ok(half),
+        ideal is Some,
+        float::stored(r, old, Storage::Bf16, half, ideal),
+{
+    hide(cvt_rn_bf16_f32);
+    hide(spec_resolve_scalar);
+    let witness = float::lemma_narrow(TargetArch::Sm90, x, r, old, word, ideal);
+    let result = cvt_rn_bf16_f32(arch, word);
+    lemma_same_cast(arch, word, witness);
+    assert(exists|b: int| result.allows(b));
+    lemma_resolve_scalar(result, request);
+    let half = spec_resolve_scalar(result, request)->Ok_0;
+    lemma_same_cast(arch, word, half);
+    half
 }
 
 pub proof fn lemma_next(
@@ -156,8 +253,9 @@ pub proof fn lemma_next(
     events: Seq<MemoryEvent>,
 )
     requires
-        static_f32(s),
-        f32_binding(s, inp, params, ctx, initial),
+        static_vectors(s),
+        ownership::binding(s, inp, params, ctx, initial),
+        scratch_fits(inst, pre.h.len()),
         address::represented(s, addr, ctx, pre),
         registers::represented(beforebank, formula::old_at(s, inp), pre, v),
         image::represented(s, inp, ctx, pre, v, beforew, beforef),
@@ -174,6 +272,8 @@ pub proof fn lemma_next(
             let u = ideal_step(lines, ctx, pre, v)->Some_0;
             let e = spec_step_mem_event(lines, ctx, pre, index)->Some_0;
             &&& post.pc == pre.pc + 1
+            &&& post.h.len() == pre.h.len()
+            &&& e.pc == pre.pc && e.step_index == index
             &&& address::represented(s, addr, ctx, post)
             &&& forall|
                 l: &verikernel_model::launch::CoreLaunch,
@@ -192,56 +292,82 @@ pub proof fn lemma_next(
             &&& coverage::tracking(s, inp, ctx, events.push(e), afterw)
         }),
 {
-    hide(f32_binding);
+    hide(ownership::binding);
     hide(coverage::tracking);
     hide(image::represented);
+    hide(cvt_rn_bf16_f32);
+    hide(cvt_f32_bf16);
+    hide(spec_resolve_scalar);
+    hide(float::packed::cast_correct);
+    hide(spec_load_u16_le);
     hide(spec_load_u32_le);
     hide(spec_store_u32_le);
     hide(spec_bytes_initialized);
     let c = choose|c: Cell|
         access(s, addr, beforebank, beforew, beforef, afterbank, afterw, afterf, inst, c);
-    let rd = match inst {
-        KernelInst::LdGlobalF32 { addr_rd, .. }
-        | KernelInst::StGlobalF32 { addr_rd, .. } => addr_rd,
+    let (rd, d) = match inst {
+        KernelInst::LdGlobalF32 { addr_rd, .. } | KernelInst::StGlobalF32 { addr_rd, .. } => (
+            addr_rd,
+            Storage::F32,
+        ),
+        KernelInst::LdGlobalBf16ToF32 { addr_rd, .. }
+        | KernelInst::StGlobalF32AsBf16 { addr_rd, .. } => (addr_rd, Storage::Bf16),
         _ => return,
     };
-    address::lemma_cell(s, addr, ctx, pre, rd, Storage::F32, c);
+    address::lemma_cell(s, addr, ctx, pre, rd, d, c);
     let p = seq![c.index as int];
-    let a = f32_address(ctx, c.buffer, p);
+    let a = element::at(s, ctx, c.buffer, p);
+    let old = formula::old_at(s, inp);
     lemma_vector_index(s, inp, c.buffer as int, c.index as int);
-    lemma_f32_cell_bounds(s, inp, params, ctx, initial, c.buffer, p);
+    ownership::lemma_cell_bounds(s, inp, params, ctx, initial, c.buffer, p);
     let post = spec_step(lines, ctx, pre)->Next_0;
     let u = ideal_step(lines, ctx, pre, v)->Some_0;
     let e = spec_step_mem_event(lines, ctx, pre, index)->Some_0;
     match inst {
-        KernelInst::LdGlobalF32 { dst_f, .. } => {
+        KernelInst::LdGlobalF32 { dst_f, .. } | KernelInst::LdGlobalBf16ToF32 { dst_f, .. } => {
             let x = afterbank[dst_f.id as int]->Some_0;
             image::lemma_value(s, inp, params, ctx, initial, pre, v, beforew, beforef, c, x);
-            lemma_first_uninit_byte_none_iff_initialized(pre.mem, a, 4);
-            let word = spec_load_u32_le(pre.mem, a);
-            assert(spec_load_global_f32(pre, rd) == Ok(word));
+            lemma_first_uninit_byte_none_iff_initialized(pre.mem, a, element::width(d));
+            let bits = element::load(d, pre.mem, a);
+            let ideal = ideal_cell(pre, v, d, a);
+            let word = if let KernelInst::LdGlobalBf16ToF32 { tmp_h, .. } = inst {
+                let wide = float::lemma_widen(ctx.target_arch, x, old, bits, ideal);
+                lemma_widen_value(bits);
+                assert(bf16::spec_load(ctx, pre, dst_f, tmp_h, rd, index) is Ok);
+                wide
+            } else {
+                assert(spec_load_global_f32(pre, rd) == Ok(bits));
+                bits
+            };
             assert(spec_step(lines, ctx, pre) is Next);
             assert(u == write_ideal_reg(v, dst_f, v.words.get(a)));
-            assert(ideal_reg(post, u, dst_f) == ideal_word(pre, v, a));
-            registers::lemma_put(
-                beforebank,
-                formula::old_at(s, inp),
-                pre,
-                v,
-                post,
-                u,
-                dst_f,
-                x,
-                word,
-            );
+            assert(ideal_reg(post, u, dst_f) == ideal);
+            registers::lemma_put(beforebank, old, pre, v, post, u, dst_f, x, word);
             image::lemma_frame(s, inp, ctx, pre, v, post, u, beforew, beforef);
         },
-        KernelInst::StGlobalF32 { val_f, .. } => {
+        KernelInst::StGlobalF32 { val_f, .. } | KernelInst::StGlobalF32AsBf16 { val_f, .. } => {
             let x = beforebank[val_f.id as int]->Some_0;
-            registers::lemma_read(beforebank, formula::old_at(s, inp), pre, v, val_f, x);
-            let word = spec_current_f(pre, val_f)->Ok_0;
-            lemma_write_event_from_store_operands(lines, ctx, pre, index, rd, val_f, a, word);
-            registers::lemma_frame(beforebank, formula::old_at(s, inp), pre, v, post, u);
+            let r = afterf[beforef.len() as int];
+            registers::lemma_read(beforebank, old, pre, v, val_f, x);
+            let bits = spec_current_f(pre, val_f)->Ok_0;
+            let (word, source) = if let KernelInst::StGlobalF32AsBf16 { tmp_h, .. } = inst {
+                let ideal = ideal_reg(pre, v, val_f);
+                let half = lemma_resolved(
+                    ctx.target_arch,
+                    (ctx.scalar_choices)(pre.scalar_ordinal),
+                    x,
+                    r,
+                    old,
+                    bits,
+                    ideal,
+                );
+                assert(bf16::spec_store(ctx, pre, rd, tmp_h, val_f, index) is Ok);
+                (half, ideal)
+            } else {
+                lemma_write_event_from_store_operands(lines, ctx, pre, index, rd, val_f, a, bits);
+                (bits, v.regs.get(val_f.id))
+            };
+            registers::lemma_frame(beforebank, old, pre, v, post, u);
             image::lemma_store(
                 s,
                 inp,
@@ -255,9 +381,9 @@ pub proof fn lemma_next(
                 beforew,
                 beforef,
                 c,
-                x,
+                r,
                 word,
-                v.regs.get(val_f.id),
+                source,
             );
         },
         _ => return,
@@ -271,9 +397,11 @@ pub proof fn lemma_next(
 mod tests {
     use super::*;
     use verikernel_model::ir::KernelInst::*;
+    use verimath_check::numerics::affine;
     use verimath_model::opspec::{
         Access, BufferDecl, Domain, Effects, Extent, Math, Mode, Numerics,
     };
+    use verimath_model::{CoreDy, CoreValueRange};
 
     const X: RegF32 = RegF32 { id: 0 };
     const INPUT: Reg64 = Reg64 { id: 0 };
@@ -281,12 +409,13 @@ mod tests {
     const OUTPUT: Reg64 = Reg64 { id: 2 };
     const SLOT: Reg64 = Reg64 { id: 3 };
 
-    fn setup() -> (OpSpec, AddrBank) {
+    fn setup(state: Storage, offset: u64) -> (OpSpec, AddrBank) {
         let s = OpSpec {
             domain: Domain {
-                buffers: (0..3)
-                    .map(|_| BufferDecl {
-                        dtype: Storage::F32,
+                buffers: [Storage::F32, state, Storage::F32]
+                    .into_iter()
+                    .map(|dtype| BufferDecl {
+                        dtype,
                         shape: vec![Extent::Const { val: 2 }],
                         value_range: None,
                         elem_invariant: None,
@@ -335,7 +464,7 @@ mod tests {
                 &AddU64Imm {
                     dst_rd: SLOT,
                     lhs_rd: STATE,
-                    imm64: 4
+                    imm64: offset
                 }
             ),
             Ok(())
@@ -351,9 +480,136 @@ mod tests {
         StGlobalF32 { addr_rd, val_f: X }
     }
 
+    fn widen(addr_rd: Reg64) -> KernelInst {
+        LdGlobalBf16ToF32 {
+            dst_f: X,
+            tmp_h: Reg16 { id: 0 },
+            addr_rd,
+        }
+    }
+
+    fn narrow(addr_rd: Reg64) -> KernelInst {
+        StGlobalF32AsBf16 {
+            addr_rd,
+            tmp_h: Reg16 { id: 0 },
+            val_f: X,
+        }
+    }
+
+    #[test]
+    fn bf16_update_and_reload_keep_ideal_and_both_errors() {
+        let (mut s, addr) = setup(Storage::Bf16, 2);
+        s.domain.buffers[1].value_range = Some(CoreValueRange {
+            lo: CoreDy { m: -1, e: 0 },
+            hi: CoreDy { m: 1, e: 0 },
+        });
+        let mut bank = registers::empty(1);
+        let mut writes = coverage::empty();
+        let mut floats = vec![];
+        assert!(step(
+            &s,
+            &addr,
+            &mut bank,
+            &mut writes,
+            &mut floats,
+            &widen(SLOT)
+        ));
+        let input = registers::read(&bank, X).unwrap();
+        let cell = Cell {
+            buffer: 1,
+            index: 1,
+        };
+        assert_eq!(input.ideal.variable, Some(cell));
+        assert_eq!(input.error.m, 0);
+        let sum = float::fma(
+            input,
+            float::immediate(0x3f800000).unwrap(),
+            float::immediate(0x33800000).unwrap(),
+        )
+        .unwrap();
+        assert!(registers::put(&mut bank, X, sum));
+        for inst in [narrow(SLOT), load(INPUT), widen(SLOT), store(OUTPUT)] {
+            assert!(step(&s, &addr, &mut bank, &mut writes, &mut floats, &inst));
+        }
+        assert_eq!(
+            writes,
+            [
+                cell,
+                Cell {
+                    buffer: 2,
+                    index: 0
+                }
+            ]
+        );
+        let reload = registers::read(&bank, X).unwrap();
+        for x in [floats[0], reload, floats[1]] {
+            assert!(affine::equivalent(x.ideal, sum.ideal));
+            assert_eq!(x.error, floats[0].error);
+            assert_eq!(x.bound, floats[0].bound);
+            // 2^-8 + 2^-25 covers narrowing alone, not the inherited FMA error.
+            assert!(!float::eligible(
+                x,
+                Storage::Bf16,
+                CoreDy { m: 131073, e: -25 }
+            ));
+            assert!(float::eligible(x, Storage::Bf16, CoreDy { m: 1, e: -7 }));
+        }
+    }
+
+    #[test]
+    fn reject_wrong_storage_misalignment_and_protected_halfword() {
+        let (s, addr) = setup(Storage::Bf16, 1);
+        let mut bank = vec![float::immediate(0x3f808000)];
+        let mut writes = coverage::empty();
+        let mut floats = vec![];
+        for inst in [
+            widen(INPUT),
+            narrow(OUTPUT),
+            load(STATE),
+            store(STATE),
+            widen(SLOT),
+            narrow(SLOT),
+            narrow(STATE),
+        ] {
+            assert!(!step(&s, &addr, &mut bank, &mut writes, &mut floats, &inst));
+        }
+        assert!(writes.is_empty() && floats.is_empty());
+        assert!(affine::equivalent(
+            registers::read(&bank, X).unwrap().ideal,
+            float::immediate(0x3f808000).unwrap().ideal
+        ));
+    }
+
+    #[test]
+    fn unsupported_narrowing_does_not_claim_a_cell() {
+        let (s, addr) = setup(Storage::Bf16, 2);
+        let mut bank = registers::empty(1);
+        let mut writes = coverage::empty();
+        let mut floats = vec![];
+        let mut run = |inst| step(&s, &addr, &mut bank, &mut writes, &mut floats, &inst);
+        assert!(run(load(INPUT)));
+        // An unbounded F32 input could overflow on narrowing.
+        assert!(!run(narrow(SLOT)));
+        assert!(run(store(OUTPUT)));
+        assert_eq!(
+            writes,
+            [Cell {
+                buffer: 2,
+                index: 0
+            }]
+        );
+        assert_eq!(
+            floats[0].ideal.variable,
+            Some(Cell {
+                buffer: 0,
+                index: 0
+            })
+        );
+    }
+
     #[test]
     fn reload_uses_stored_value_after_register_reuse() {
-        let (s, addr) = setup();
+        let (s, addr) = setup(Storage::F32, 4);
         let mut bank = registers::empty(1);
         let mut writes = coverage::empty();
         let mut floats = vec![];
@@ -378,7 +634,7 @@ mod tests {
 
     #[test]
     fn rejected_stores_do_not_claim_or_replace_a_cell() {
-        let (s, addr) = setup();
+        let (s, addr) = setup(Storage::F32, 4);
         let mut bank = registers::empty(1);
         let mut writes = coverage::empty();
         let mut floats = vec![];
@@ -408,7 +664,7 @@ mod tests {
 
     #[test]
     fn output_is_not_readable_even_after_a_store() {
-        let (s, addr) = setup();
+        let (s, addr) = setup(Storage::F32, 4);
         let mut bank = registers::empty(1);
         let mut writes = coverage::empty();
         let mut floats = vec![];
