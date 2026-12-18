@@ -3,6 +3,7 @@
 use super::*;
 use crate::analysis::ring::quotient::*;
 use crate::analysis::ring::*;
+pub mod residual;
 
 verus! {
 
