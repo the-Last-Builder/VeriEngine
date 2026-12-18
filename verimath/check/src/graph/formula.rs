@@ -14,6 +14,17 @@ pub open spec fn old_at(inp: &InputState) -> spec_fn(Cell) -> real {
     |c: Cell| Storage::F32.decode(old_bits(inp, c.buffer as int, seq![c.index as int]))
 }
 
+/// The projection preserves typing and the defined real value. The original
+/// expression's magnitude still bounds that value, even after cancellation.
+pub open spec fn projects(s: &OpSpec, body: ValueId, i: u32, a: Affine) -> bool {
+    &&& expr_sort(s, 1, Seq::empty(), &body) == Some(Sort::Real)
+    &&& forall|inp: InputState| #[trigger]
+        input_valid(s, &inp) ==> match eval_expr(s, &inp, seq![i as int], Seq::empty(), &body) {
+            Value::Real(n) => n.valid && abs(n.x) <= n.mag && n.x == affine::eval(a, old_at(&inp)),
+            _ => false,
+        }
+}
+
 #[derive(Copy, Clone)]
 enum Slot {
     Unknown,
@@ -31,23 +42,7 @@ impl Slot {
                     input_valid(s, &inp) ==> eval_expr(s, &inp, seq![i as int], Seq::empty(), &id)
                         == Value::Int(k as int)
             },
-            Slot::Real(v) => {
-                &&& expr_sort(s, 1, Seq::empty(), &id) == Some(Sort::Real)
-                &&& forall|inp: InputState| #[trigger]
-                    input_valid(s, &inp) ==> match eval_expr(
-                        s,
-                        &inp,
-                        seq![i as int],
-                        Seq::empty(),
-                        &id,
-                    ) {
-                        Value::Real(n) => n.valid && abs(n.x) <= n.mag && n.x == affine::eval(
-                            v,
-                            old_at(&inp),
-                        ),
-                        _ => false,
-                    }
-            },
+            Slot::Real(v) => projects(s, id, i, v),
         }
     }
 }
@@ -105,20 +100,19 @@ proof fn lemma_product(a: Number, b: Number)
     ;
 }
 
-fn step(s: &OpSpec, i: u32, slots: &[Slot]) -> (out: Slot)
+// Both traversals supply the operands of the actual node in positional order.
+fn step(s: &OpSpec, i: u32, Ghost(id): Ghost<ValueId>, op: Expr, left: Slot, right: Slot) -> (out:
+    Slot)
     requires
-        slots.len() < s.math.nodes.len(),
-        slots.len() <= u32::MAX,
-        static_f32(s) ==> prefix(s, i, slots@),
+        node_at(s.math.nodes@, id) == Some(op),
+        static_f32(s) ==> match op {
+            Expr::Read { index, .. } => left.sound(s, i, index),
+            Expr::Binary { lhs, rhs, .. } => left.sound(s, i, lhs) && right.sound(s, i, rhs),
+            _ => true,
+        },
     ensures
-        static_f32(s) ==> out.sound(s, i, ValueId { node: slots.len() as u32, output: 0 }),
+        static_f32(s) ==> out.sound(s, i, id),
 {
-    let op = s.math.nodes[slots.len()];
-    if !super::ordered(op, slots.len()) {
-        return Slot::Unknown;
-    }
-    let ghost id = ValueId { node: slots.len() as u32, output: 0 };
-    assert(node_at(s.math.nodes@, id) == Some(op));
     match op {
         Expr::Coord { axis: 0 } => Slot::Int(i as i128),
         Expr::IntLit { int_val } => Slot::Int(int_val as i128),
@@ -150,7 +144,7 @@ fn step(s: &OpSpec, i: u32, slots: &[Slot]) -> (out: Slot)
             }
         },
         Expr::Read { buf, index } => {
-            let Slot::Int(k) = slots[index.node as usize] else {
+            let Slot::Int(k) = left else {
                 return Slot::Unknown;
             };
             let b = buf as usize;
@@ -171,16 +165,12 @@ fn step(s: &OpSpec, i: u32, slots: &[Slot]) -> (out: Slot)
             let c = Cell { buffer: buf, index: k as u32 };
             proof {
                 if static_f32(s) {
-                    assert(slots@[index.node as int].sound(s, i, index));
                     lemma_read(s, i, id, index, c);
                 }
             }
             Slot::Real(affine::variable(c))
         },
         Expr::Binary { binary_op, lhs, rhs } => {
-            let left = slots[lhs.node as usize];
-            let right = slots[rhs.node as usize];
-            assert(static_f32(s) ==> left.sound(s, i, lhs) && right.sound(s, i, rhs));
             match (left, right) {
                 (Slot::Int(a), Slot::Int(b)) => {
                     let v = match binary_op {
@@ -246,28 +236,33 @@ fn step(s: &OpSpec, i: u32, slots: &[Slot]) -> (out: Slot)
     }
 }
 
+fn prefix_step(s: &OpSpec, i: u32, slots: &[Slot]) -> (out: Slot)
+    requires
+        slots.len() < s.math.nodes.len(),
+        slots.len() <= u32::MAX,
+        static_f32(s) ==> prefix(s, i, slots@),
+    ensures
+        static_f32(s) ==> out.sound(s, i, ValueId { node: slots.len() as u32, output: 0 }),
+{
+    let op = s.math.nodes[slots.len()];
+    if !super::ordered(op, slots.len()) {
+        return Slot::Unknown;
+    }
+    let ghost id = ValueId { node: slots.len() as u32, output: 0 };
+    let (left, right) = match op {
+        Expr::Read { index, .. } => (slots[index.node as usize], Slot::Unknown),
+        Expr::Binary { lhs, rhs, .. } => (slots[lhs.node as usize], slots[rhs.node as usize]),
+        _ => (Slot::Unknown, Slot::Unknown),
+    };
+    step(s, i, Ghost(id), op, left, right)
+}
+
 /// Project a rank-one real body onto at most one old input cell. A missing
 /// projection is inconclusive, including integer or coefficient overflow.
 pub fn formula(s: &OpSpec, body: ValueId, i: u32) -> (out: Option<Affine>)
     ensures
         graph_ordered(s.math.nodes@) && static_f32(s) ==> match out {
-            Some(v) => {
-                &&& expr_sort(s, 1, Seq::empty(), &body) == Some(Sort::Real)
-                &&& forall|inp: InputState| #[trigger]
-                    input_valid(s, &inp) ==> match eval_expr(
-                        s,
-                        &inp,
-                        seq![i as int],
-                        Seq::empty(),
-                        &body,
-                    ) {
-                        Value::Real(n) => n.valid && abs(n.x) <= n.mag && n.x == affine::eval(
-                            v,
-                            old_at(&inp),
-                        ),
-                        _ => false,
-                    }
-            },
+            Some(v) => projects(s, body, i, v),
             None => true,
         },
 {
@@ -284,12 +279,72 @@ pub fn formula(s: &OpSpec, body: ValueId, i: u32) -> (out: Option<Affine>)
             static_f32(s) ==> prefix(s, i, slots@),
         decreases end - slots.len(),
     {
-        let value = step(s, i, &slots);
+        let value = prefix_step(s, i, &slots);
         slots.push(value);
     }
-    match step(s, i, &slots) {
+    match prefix_step(s, i, &slots) {
         Slot::Real(v) => Some(v),
         _ => None,
+    }
+}
+
+fn visit(s: &OpSpec, i: u32, id: ValueId, budget: u32, depth: u32) -> (out: (Slot, u32))
+    requires
+        id.output == 0,
+        id.node < s.math.nodes.len(),
+    ensures
+        out.1 <= budget,
+        static_f32(s) ==> out.0.sound(s, i, id),
+    decreases depth,
+{
+    if budget == 0 || depth == 0 {
+        return (Slot::Unknown, 0);
+    }
+    let op = s.math.nodes[id.node as usize];
+    if !super::ordered(op, id.node as usize) {
+        return (Slot::Unknown, 1);
+    }
+    let (left, right, used) = match op {
+        Expr::Read { index, .. } => {
+            let (arg, count) = visit(s, i, index, budget - 1, depth - 1);
+            (arg, Slot::Unknown, 1 + count)
+        },
+        Expr::Binary { lhs, rhs, .. } => {
+            let (a, count) = visit(s, i, lhs, budget - 1, depth - 1);
+            if matches!(a, Slot::Unknown) {
+                return (Slot::Unknown, 1 + count);
+            }
+            if lhs.node == rhs.node {
+                (a, a, 1 + count)
+            } else {
+                let (b, more) = visit(s, i, rhs, budget - 1 - count, depth - 1);
+                (a, b, 1 + count + more)
+            }
+        },
+        _ => (Slot::Unknown, Slot::Unknown, 1),
+    };
+    (step(s, i, Ghost(id), op, left, right), used)
+}
+
+/// Visit only the requested dependencies, up to 32 nodes deep. The count
+/// charges each node fetched, including repeated visits through separate
+/// branches; identical operands of one binary node share a visit. Exhausting
+/// either limit is inconclusive and does not affect the full-prefix path.
+pub fn project(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (Option<Affine>, u32))
+    ensures
+        out.1 <= budget,
+        graph_ordered(s.math.nodes@) && static_f32(s) ==> match out.0 {
+            Some(v) => projects(s, body, i, v),
+            None => true,
+        },
+{
+    if body.output != 0 || body.node as usize >= s.math.nodes.len() {
+        return (None, 0);
+    }
+    let (slot, used) = visit(s, i, body, budget, 32);
+    match slot {
+        Slot::Real(v) => (Some(v), used),
+        _ => (None, used),
     }
 }
 
@@ -346,6 +401,98 @@ mod tests {
     }
 
     #[test]
+    fn sparse_read_and_dyad_charge_only_dependencies() {
+        let mut nodes = vec![Expr::Local { depth: 0 }; 4096];
+        nodes.extend([
+            Expr::Coord { axis: 0 },
+            Expr::Read {
+                buf: 0,
+                index: id(4096),
+            },
+            Expr::RealLit {
+                real_val: CoreDy { m: -3, e: -1 },
+            },
+            binary(BinaryOp::Sub, 4097, 4098),
+        ]);
+        let s = graph(nodes);
+        let body = id(4099);
+        for budget in [0, 1, 2, 3] {
+            let (value, used) = project(&s, body, 6, budget);
+            assert!(value.is_none());
+            assert_eq!(used, budget);
+        }
+        for budget in [4, u32::MAX] {
+            let (value, used) = project(&s, body, 6, budget);
+            assert_eq!(used, 4);
+            let value = value.unwrap();
+            assert!(affine::equivalent(value, formula(&s, body, 6).unwrap()));
+            assert!(affine::equivalent(
+                value,
+                Affine {
+                    variable: Some(Cell {
+                        buffer: 0,
+                        index: 6
+                    }),
+                    scale: CoreDy { m: 1, e: 0 },
+                    bias: CoreDy { m: 3, e: -1 },
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn sparse_shared_branches_spend_one_budget() {
+        let mut s = graph(vec![
+            Expr::RealLit {
+                real_val: CoreDy { m: 1, e: 0 },
+            },
+            binary(BinaryOp::Add, 0, 0),
+            binary(BinaryOp::Add, 1, 0),
+        ]);
+        let (value, used) = project(&s, id(2), 0, 4);
+        assert_eq!(used, 4);
+        assert!(affine::equivalent(
+            value.unwrap(),
+            formula(&s, id(2), 0).unwrap()
+        ));
+        for node in 3..=30 {
+            s.math.nodes.push(binary(BinaryOp::Add, node - 1, node - 2));
+        }
+        let (value, used) = project(&s, id(30), 0, 97);
+        assert!(value.is_none());
+        assert_eq!(used, 97);
+    }
+
+    #[test]
+    fn sparse_rejects_unsupported_and_malformed_dependencies() {
+        let s = graph(vec![
+            Expr::Local { depth: 0 },
+            binary(BinaryOp::Add, 2, 2),
+            binary(BinaryOp::Add, 1, 1),
+            binary(BinaryOp::Sub, 3, 3),
+            Expr::Read {
+                buf: 0,
+                index: id(u32::MAX),
+            },
+            Expr::Coord { axis: 0 },
+            Expr::Read {
+                buf: 0,
+                index: ValueId { node: 5, output: 1 },
+            },
+        ]);
+        for node in [0, 1, 2, 3, 4, 6] {
+            let (value, used) = project(&s, id(node), 0, u32::MAX);
+            assert!(value.is_none());
+            assert_eq!(used, if node == 2 { 2 } else { 1 });
+        }
+        for body in [id(u32::MAX), ValueId { node: 5, output: 1 }] {
+            let (value, used) = project(&s, body, 0, u32::MAX);
+            assert!(value.is_none());
+            assert_eq!(used, 0);
+        }
+    }
+
+    #[test]
     fn shared_dag_and_unrelated_unknowns() {
         let mut s = graph(vec![
             Expr::Coord { axis: 0 },
@@ -369,6 +516,9 @@ mod tests {
             s.math.nodes.push(binary(BinaryOp::Add, node, node));
         }
         let v = formula(&s, id(47), u32::MAX).unwrap();
+        let (limited, used) = project(&s, id(47), u32::MAX, u32::MAX);
+        assert!(limited.is_none());
+        assert_eq!(used, 32);
         assert!(affine::equivalent(
             v,
             Affine {
@@ -431,6 +581,12 @@ mod tests {
         );
         assert!(formula(&s, id(3), 0).is_none());
         assert!(formula(&s, id(3), 8).is_none());
+        for i in [0, 8] {
+            let (value, used) = project(&s, id(3), i, 4);
+            assert!(value.is_none());
+            assert_eq!(used, 4);
+        }
+        assert!(project(&s, id(6), 1, 2).0.is_none());
         for node in 6..=10 {
             assert!(formula(&s, id(node), 1).is_none());
         }
@@ -454,6 +610,7 @@ mod tests {
             },
         ]);
         assert!(formula(&s, id(3), 0).is_none());
+        assert!(project(&s, id(3), 0, 4).0.is_none());
         assert_eq!(
             formula(&s, id(6), 0).unwrap().variable,
             Some(Cell {
