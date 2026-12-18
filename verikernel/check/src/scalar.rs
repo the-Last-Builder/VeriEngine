@@ -166,7 +166,8 @@ fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(
     requires
         grid_geometry(l),
     ensures
-        res is Ok ==> f32_abi_valid(s, l),
+        res is Ok ==> f32_parameters(s, l),
+        res is Ok ==> verikernel_model::launch::placement::static_shared(l),
         res is Ok ==> grid_register_budget(p, l),
         res is Ok ==> spec_launch_hw_bounds_ok(*l, spec_hw_profile(l.target_arch)),
         res is Ok ==> virtual_register_words(p) <= spec_hw_profile(
@@ -183,15 +184,15 @@ fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(
     if !s.domain.scalars.is_empty() {
         return Err(LowerError::UnsupportedScalars);
     }
-    if l.static_smem_bytes != 0 || l.dynamic_smem_bytes != 0 || !l.shared_regions.is_empty() {
-        return Err(LowerError::UnsupportedSharedMemory);
-    }
     if !l.tensor_maps.is_empty() {
         return Err(LowerError::UnsupportedTensorMaps);
     }
     let caps = hw_profile(l.target_arch).caps;
     if l.max_smem_limit > caps.max_smem_bytes {
         return Err(LowerError::SharedMemoryLimit);
+    }
+    if !shared_launch::valid(l) {
+        return Err(LowerError::UnsupportedSharedMemory);
     }
     // Count in u64 even for malformed bank declarations. Check before the
     // operand walk so a declaration error cannot masquerade as site zero.
@@ -292,7 +293,7 @@ fn check_launch(s: &OpSpec, l: &CoreLaunch, p: &KernelProgram) -> (res: Result<(
     Ok(())
 }
 
-/// Check static scalar legality once, retaining exactly the lines encoded.
+/// Check static legality once, retaining exactly the lines encoded.
 /// No safety or functional judgment follows from this structural check.
 fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
     (VerifiedPtxModule, Vec<u8>),
@@ -304,10 +305,10 @@ fn lower(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> (res: Result<
     ensures
         res is Ok ==> {
             let (ast, bytes) = res->Ok_0;
-            &&& f32_abi_valid(s, l)
+            &&& f32_parameters(s, l)
+            &&& verikernel_model::launch::placement::static_shared(l)
             &&& grid_register_budget(p, l)
             &&& kernel_program_valid(p, l)
-            &&& !needs_cta(kernel_lines(p))
             &&& spec_ast_refines_program(*l, *p, ast)
             &&& ast.lines@ == kernel_lines(p)
             &&& bytes@ == spec_encode_ptx_module(*l, ast)
@@ -338,21 +339,36 @@ pub enum Limit {
     LaunchBytes,
     Projection,
     Parameter { index: usize },
+    Shared { index: usize },
 }
 
 const WORK_LIMIT: usize = 16_777_216;
 
 // Charge total dynamic visits, not a separate full allowance for each
 // thread. Every projection and store-set walk uses this same ceiling.
-fn visits(s: &OpSpec, steps: usize) -> (out: Option<usize>) {
+fn visits(s: &OpSpec, l: &CoreLaunch, steps: usize) -> (out: Option<usize>) {
     let visits = steps.checked_add(s.domain.buffers.len())?;
-    let width = steps.checked_add(s.math.nodes.len())?;
+    let width = steps.checked_add(s.math.nodes.len())?.checked_add(l.shared_regions.len())?;
     let work = visits.checked_mul(width)?;
     if work <= WORK_LIMIT {
         Some(visits)
     } else {
         None
     }
+}
+
+// Count the entry and all preceding declarations, including parameter/shared
+// collisions. Bound repeated output of the same symbol independently.
+fn charge_name(left: &mut usize, uses: usize, prior: usize, len: usize) -> bool {
+    let Some(chars) = uses.checked_mul(len) else { return false };
+    let Some(width) = len.checked_add(1) else { return false };
+    let Some(n) = prior.checked_add(1) else { return false };
+    let Some(cost) = n.checked_mul(width) else { return false };
+    if chars > WORK_LIMIT || cost > *left {
+        return false;
+    }
+    *left -= cost;
+    true
 }
 
 fn capacity(s: &OpSpec, shape: &body::Shape, l: &CoreLaunch, threads: u64) -> (out: Result<
@@ -365,7 +381,7 @@ fn capacity(s: &OpSpec, shape: &body::Shape, l: &CoreLaunch, threads: u64) -> (o
     let Some(steps) = shape.lines.checked_mul(threads as usize) else {
         return Err(Limit::Projection);
     };
-    let Some(static_visits) = visits(s, steps) else {
+    let Some(static_visits) = visits(s, l, steps) else {
         return Err(Limit::Projection);
     };
     let mut i = 0;
@@ -375,26 +391,29 @@ fn capacity(s: &OpSpec, shape: &body::Shape, l: &CoreLaunch, threads: u64) -> (o
             i <= l.params.len(),
         decreases l.params.len() - i,
     {
-        let Some(chars) = static_visits.checked_mul(l.params[i].name.len()) else {
-            return Err(Limit::Parameter { index: i });
-        };
-        if chars > WORK_LIMIT {
+        if !charge_name(&mut comparisons_left, static_visits, i, l.params[i].name.len()) {
             return Err(Limit::Parameter { index: i });
         }
-        // Check the entry and every preceding symbol. Each same_bytes
-        // compares lengths first, then at most this many bytes.
-
-        let Some(width) = l.params[i].name.len().checked_add(1) else {
-            return Err(Limit::Parameter { index: i });
-        };
-        let Some(cost) = (i + 1).checked_mul(width) else {
-            return Err(Limit::Parameter { index: i });
-        };
-        if cost > comparisons_left {
-            return Err(Limit::Parameter { index: i });
-        }
-        comparisons_left -= cost;
         i += 1;
+    }
+    let mut j = 0;
+    while j < l.shared_regions.len()
+        invariant
+            j <= l.shared_regions.len(),
+        decreases l.shared_regions.len() - j,
+    {
+        let Some(prior) = l.params.len().checked_add(j) else {
+            return Err(Limit::Shared { index: j });
+        };
+        if !charge_name(
+            &mut comparisons_left,
+            static_visits,
+            prior,
+            l.shared_regions[j].name.len(),
+        ) {
+            return Err(Limit::Shared { index: j });
+        }
+        j += 1;
     }
     if !shape.cyclic {
         return Ok((steps, static_visits));
@@ -411,7 +430,7 @@ fn capacity(s: &OpSpec, shape: &body::Shape, l: &CoreLaunch, threads: u64) -> (o
         decreases hi - lo,
     {
         let mid = lo + (hi - lo) / 2 + 1;
-        if let Some(allowed) = visits(s, mid) {
+        if let Some(allowed) = visits(s, l, mid) {
             cells = allowed;
             lo = mid;
         } else {
@@ -463,12 +482,11 @@ impl Prepared {
         &&& indexed(&self.contract, self.outputs@)
         &&& numerics_well_formed(&self.contract)
         &&& static_f32(&self.contract)
-        &&& f32_abi_valid(&self.contract, &self.launch)
+        &&& kernel_abi_valid(&self.contract, &self.program, &self.launch)
         &&& grid_geometry(&self.launch)
         &&& self.threads == grid_threads(&self.launch)
         &&& grid_register_budget(&self.program, &self.launch)
         &&& kernel_program_valid(&self.program, &self.launch)
-        &&& !needs_cta(kernel_lines(&self.program))
         &&& spec_ast_refines_program(self.launch, self.program, self.module)
         &&& self.module.lines@ == kernel_lines(&self.program)
         &&& self.jumps.bound(self.module.lines@)
@@ -533,6 +551,9 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
     let Some(jumps) = control::build(&module.lines) else {
         return Err(PrepareError::UnsupportedLabels);
     };
+    if !launch.shared_regions.is_empty() && !jumps.cta() {
+        return Err(PrepareError::Lower(LowerError::UnsupportedSharedMemory));
+    }
     Ok(
         Prepared {
             threads,
@@ -1714,6 +1735,10 @@ mod tests {
         };
         assert_eq!(
             check(BarSync),
+            Err(LowerError::UnsupportedBlock { axis: 0 })
+        );
+        assert_eq!(
+            check(BulkCommitGroup),
             Err(LowerError::UnsupportedOpcode { site_id: 101 })
         );
         assert_eq!(
@@ -1792,8 +1817,109 @@ mod tests {
     }
 
     #[test]
+    fn release_requires_the_same_dynamic_visit_from_both_warps() {
+        use super::replay::Stop;
+        use crate::{verify, Pending, Verdict};
+        let (s, mut l) = inputs(TargetArch::Sm90a);
+        l.block[0] = 64;
+        let (s, l) = (freeze_spec(&s).unwrap(), freeze_launch(&l).unwrap());
+        // Both warps visit the identical PC six times. The second starts at
+        // one, so it tries to return while the first reaches its seventh visit.
+        let mut p = counted(
+            0,
+            7,
+            1,
+            vec![KernelStmt::Inst {
+                site_id: 736,
+                inst: BarSync,
+            }],
+        );
+        p.body[0] = KernelStmt::Inst {
+            site_id: 100,
+            inst: ReadSpecial {
+                dst_r: R,
+                reg: SpecialReg::TidX,
+            },
+        };
+        p.body.insert(
+            1,
+            KernelStmt::Inst {
+                site_id: 102,
+                inst: ShrU32 {
+                    dst_r: R,
+                    src_r: R,
+                    shift: 5,
+                },
+            },
+        );
+        let bad = freeze_program(&p).unwrap();
+        assert!(matches!(verify(&s,&bad,&l,None).verdict,
+            Verdict::Inconclusive(Pending::Warp{ first_thread:32, stop:Stop::Barrier{pc,expected:Some(expected)} }) if expected != pc));
+        p.body[1] = KernelStmt::Inst {
+            site_id: 102,
+            inst: ShrU32 {
+                dst_r: R,
+                src_r: R,
+                shift: 6,
+            },
+        };
+        let good = freeze_program(&p).unwrap();
+        assert!(matches!(
+            verify(&s, &good, &l, None).verdict,
+            Verdict::Inconclusive(Pending::Coverage(coverage::Gap::Missing(_)))
+        ));
+    }
+
+    #[test]
+    fn shared_symbols_share_name_and_output_work_limits() {
+        use crate::{verify, Pending, Verdict};
+        use verikernel_model::launch::{CoreSharedDecl, SharedElemKind};
+        let (s, mut l) = inputs(TargetArch::Sm90a);
+        l.block[0] = 32;
+        l.static_smem_bytes = 16;
+        l.shared_regions.push(CoreSharedDecl {
+            region_id: 7,
+            name: vec![b's'; 131072],
+            count: 16,
+            elem_kind: SharedElemKind::B8,
+            elem_bytes: 1,
+            align_bytes: 16,
+            is_extern: false,
+        });
+        let b = freeze_spec(&s).unwrap();
+        let p = freeze_program(&program(
+            (0..64)
+                .map(|_| SmemBase {
+                    dst_r: R,
+                    region_id: 7,
+                })
+                .collect(),
+        ))
+        .unwrap();
+        assert!(matches!(
+            verify(&b, &p, &freeze_launch(&l).unwrap(), None).verdict,
+            Verdict::Inconclusive(Pending::Preparation(PrepareError::WorkLimit(
+                Limit::Shared { index: 0 }
+            )))
+        ));
+        l.shared_regions[0].name = l.params[0].name.clone();
+        let run = |l: &CoreLaunch, p: &[u8]| prepare(&b, p, &freeze_launch(l).unwrap()).err();
+        assert_eq!(
+            run(&l, &p),
+            Some(PrepareError::Lower(LowerError::UnsupportedSharedMemory))
+        );
+        l.shared_regions[0].name = b"tile".to_vec();
+        assert_eq!(run(&l, &p), None);
+        let no_site = freeze_program(&program(vec![])).unwrap();
+        assert_eq!(
+            run(&l, &no_site),
+            Some(PrepareError::Lower(LowerError::UnsupportedSharedMemory))
+        );
+    }
+
+    #[test]
     fn zero_trip_loop_cannot_reference_an_undeclared_shared_symbol() {
-        let (_, mut l) = inputs(TargetArch::Sm90a);
+        let (s, mut l) = inputs(TargetArch::Sm90a);
         l.block[0] = 32;
         let p = counted(
             0,
@@ -1818,6 +1944,19 @@ mod tests {
             lower_and_encode_ptx(&l, &p).err(),
             Some(EmitError::UnknownRegionId)
         );
+        let (s, p, l) = (
+            freeze_spec(&s).unwrap(),
+            freeze_program(&p).unwrap(),
+            freeze_launch(&l).unwrap(),
+        );
+        let report = crate::verify(&s, &p, &l, None);
+        assert!(matches!(
+            report.verdict,
+            crate::Verdict::Invalid(PrepareError::Lower(LowerError::Operand(OperandError {
+                site_id: 736,
+                code: OperandIssue::InvalidSharedDecl,
+            })))
+        ));
     }
 
     #[test]
@@ -1982,7 +2121,7 @@ mod tests {
         );
         p.body[0] = region(KernelStmt::Inst {
             site_id: 463,
-            inst: BarSync,
+            inst: BulkCommitGroup,
         });
         assert_eq!(
             run(&p).err(),

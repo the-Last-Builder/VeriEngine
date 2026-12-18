@@ -320,7 +320,11 @@ fn decide_grid<'a>(
         if k.launch.block[0] % 32 != 0 {
             return Verdict::Inconclusive(Pending::PartialWarp { width: k.launch.block[0] });
         }
-        ledger::group::collect(guide, &k)
+        if k.jumps.cta() {
+            ledger::block::collect(guide, &k)
+        } else {
+            ledger::group::collect(guide, &k)
+        }
     } else {
         ledger::collect(guide, &k, k.threads)
     };

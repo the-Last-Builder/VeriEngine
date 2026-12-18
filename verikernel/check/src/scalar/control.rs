@@ -22,6 +22,14 @@ impl Table {
             )
     }
 
+    pub(super) fn cta(&self) -> (yes: bool)
+        ensures
+            forall|lines: Seq<FlatPtxLine>| #[trigger]
+                self.bound(lines) ==> yes == verikernel_model::satisfaction::needs_cta(lines),
+    {
+        self.cta
+    }
+
     /// The same pass that counts labels sees every physical site, including untaken arms.
     pub(super) fn joint(&self) -> (yes: bool)
         ensures

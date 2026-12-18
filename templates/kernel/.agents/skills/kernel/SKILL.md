@@ -57,6 +57,8 @@ The current public VeriKernel command only inspects inputs. From the shared repo
 
 It prints `INSPECT ONLY · not verified` and exits 2 on input errors. It does not prove the kernel, assign a verdict, assemble a cubin, produce an in-toto attestation, or emit an `OpCandidate`; there is no authorization to deploy. The accepted example and current two-buffer, single-thread F32 PTX subset restrictions are in the [development guide](../../../../../verikernel/docs/development.md). `tools/ptx-sim` is a CPU diagnostic simulator and experiment tool with no runtime or verifier dependency, not a proof. Keep the sandbox, logits and in-situ gates independent; inspection does not replace them.
 
+For [synchronous block replay](../../../../../verikernel/docs/development.md#synchronous-blocks), use whole warps, check shared row spans and publication before loading and before reusing storage, and compare all observed MMA slots against independent mathematics. A CTA certificate does not cover asynchronous groups, WGMMA or device deployment.
+
 Do not loosen tolerances to make a candidate pass. Match BF16 and FP16 conversions to the declared dtype, not just the element width ([Lesson 55](../../../../../lessons.md#55-equal-width-bf16-and-fp16-reinterpretation-across-kernel-boundaries)). Preserve range endpoints and budgets on JSON round trips ([Lesson 60](../../../../../lessons.md#60-json-rounding-of-bounds)). See [development](../../../../../verikernel/docs/development.md) for the current CPU checks and simulator experiments.
 
 ## 4. Five Non-Negotiable Engineering Rules

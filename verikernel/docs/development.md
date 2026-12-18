@@ -72,7 +72,13 @@ Use `let peer = k.shfl_bfly_f32(dst, word, delta)?;` for a full 32-lane butterfl
 
 The [external consumer](../scripts/portable-rust.sh) checks that permutation through a loop and a full row sum through a five-stage FMA butterfly. The specification folds the row in coordinate order. For each target it compares emitted bytes with and without the shortcut, requires actual reuse, and changes the XOR distance, trip parity, numerical allowance and CTA width independently. `2 × 16` and `32 × 33` do not become legal by pooling lanes across CTAs.
 
-The [fragment example](../dsl/tests/fragments.rs) also constructs aligned shared regions, packed BF16 conversions, matrix stores, a CTA barrier, matrix loads and MMA. These typed operands and their serialized order are **authoring only**; they do not establish collective execution, synchronization, hardware conformance or `Pass`.
+### Synchronous blocks
+
+Use `[32, 1, 1]` for one warp and `[64, 1, 1]` for two. In [typed Rust](../dsl/tests/fragments.rs), reserve an aligned region with `let tile = k.shared_b8(512)?;` outside control flow. Use `k.smem_base`, read `LaneId`, and address one 16-byte row per lane with `k.mad_lo_u32(row, lane, 16, base)?`. For independent fragment indexing use `k.shr_u32`, `k.shl_b32`, `k.and_b32` and `k.xor_b32`. The first argument is the destination, not the old value of that register.
+
+`k.cvt_rn_bf16x2_f32(dst, hi, lo)?` packs the high and low F32 operands. `k.stmatrix_x4_b16` writes four packed words per lane. Put `k.bar_sync()?` where **all** warps arrive before reading the rows with `k.ldmatrix_x4_b16`; synchronize readers before allowing another producer to overwrite them. Equal PCs or checking only the producer's iteration count do not establish participation. The checker tracks each warp through release or retirement and checks the [common completed image](architecture.md#synchronous-blocks).
+
+For `k.mma_sync_bf16_m16n8k16(d, a, b, c)?` use four destination registers, four A words, two B words and four F32 accumulators in PTX slot order. Compare all required output coordinates to the formula on the original inputs. Internal BF16 rounding and Tensor Core error still count against that formula. Static construction and emission alone certify neither the result nor hardware conformance. This path does not support asynchronous groups or WGMMA.
 
 ## Formatting and generated API
 

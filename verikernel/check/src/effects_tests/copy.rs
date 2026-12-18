@@ -14,7 +14,9 @@ use verikernel_model::ir::KernelProgram;
 use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr, TargetArch};
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::*;
+use verimath_model::opspec::expr::readable_buffer;
 use verimath_model::opspec::semantics::*;
+use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
@@ -212,6 +214,99 @@ fn indexed_copy_launch_example(arch: TargetArch) -> (l: CoreLaunch)
         assert(l.entry_name@ =~= indexed_copy_name());
     }
     l
+}
+
+/// A legal zero input with the adjacent output bytes also initialized to zero.
+proof fn lemma_adjacent_words(s: &OpSpec, l: &CoreLaunch) -> (binding: (
+    InputState,
+    ThreadContext,
+    Map<int, int>,
+))
+    requires
+        copy_spec(s),
+        spec_valid(s),
+        f32_launch_valid(s, l),
+    ensures
+        ({
+            let (inp, ctx, mem) = binding;
+            &&& kernel_binding(s, l, &inp, ctx, mem)
+            &&& ctx.params_u64[0] == 4 && ctx.params_u64[1] == 8
+            &&& spec_bytes_initialized(mem, 8, 4)
+        }),
+{
+    hide(well_formed);
+    hide(formula_defined);
+    let inp = InputState {
+        dims: |_: u32| 0int,
+        scalar_bits: |_: u32| 0int,
+        tensors: |_: u32| bit_tensor(seq![1int], true, |_: Shape| 0int),
+    };
+    let ctx = ThreadContext {
+        target_arch: l.target_arch,
+        scalar_choices: |_: nat| 0int,
+        coords: single_thread_coords(),
+        params_u32: Map::empty(),
+        params_u64: Map::empty().insert(0u32, 4u64).insert(1u32, 8u64),
+    };
+    let mem = Map::new(set![4int, 5, 6, 7, 8, 9, 10, 11], |_: int| 0int);
+    reveal_with_fuel(spec_bytes_initialized, 5);
+    assert(input_valid(s, &inp)) by {
+        vstd::arithmetic::power2::lemma2_to64();
+        assert(buffer_shape(s, &inp, 0) =~= seq![1int]);
+        assert(buffer_shape(s, &inp, 1) =~= seq![1int]);
+        assert(buffer_input_ok(s, &inp, 0));
+        assert(buffer_input_ok(s, &inp, 1));
+    }
+    assert(kernel_binding(s, l, &inp, ctx, mem)) by {
+        assert(l.params@[0].param_id == 0 && l.params@[1].param_id == 1);
+        assert forall|b: u32, pos: Shape| #[trigger]
+            f32_cell(s, &inp, b, pos) && readable_buffer(s, b as int) implies {
+            let addr = f32_address(ctx, b, pos);
+            &&& spec_bytes_initialized(mem, addr, 4)
+            &&& spec_load_u32_le(mem, addr) == old_bits(&inp, b as int, pos)
+        } by {
+            assert(b == 0 && pos[0] == 0);
+        }
+    }
+    (inp, ctx, mem)
+}
+
+/// Both triples execute and Ret is reached. With adjacent, initialized words at
+/// 4 and 8, index one reads the output at 8 and writes an unowned byte at 12.
+proof fn lemma_index_one_violation(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
+    requires
+        copy_spec(s),
+        indexed_copy_program(p, 1),
+        indexed_copy_launch(l),
+    ensures
+        spec_valid(s),
+        f32_launch_valid(s, l),
+        kernel_program_valid(p, l),
+        !kernel_satisfies_spec(s, p, l),
+{
+    hide(spec_step);
+    hide(spec_trace_state_after);
+    hide(spec_collect_trace_events);
+    hide(kernel_satisfies_spec);
+    hide(kernel_program_valid);
+    hide(ideal_outputs_match);
+    hide(run_obligations);
+    hide(input_valid);
+    hide(spec_valid);
+    hide(buffer_shape);
+    lemma_copy_valid(s);
+    lemma_copy_launch_valid(s, l);
+    lemma_copy_program_valid(s, p, l, 1);
+    let (inp, ctx, mem) = lemma_adjacent_words(s, l);
+    lemma_indexed_copy_steps(p, ctx, mem, 1);
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    let events = spec_collect_trace_events(lines, ctx, init, 9);
+    assert(events[0].addr == 8 && f32_store_at(events, 1, 12));
+    lemma_f32_unowned_byte(s, &inp, l.params@, ctx, mem, events, 1, 12);
+    if kernel_satisfies_spec(s, p, l) {
+        lemma_kernel_outcome(s, p, l, &inp, ctx, mem, 9, spec_trace_outcome(lines, ctx, init, 9));
+    }
 }
 
 /// The same specification and launches distinguish the two index immediates.

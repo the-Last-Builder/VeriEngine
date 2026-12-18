@@ -13,7 +13,7 @@ verus! {
 
 fn supported(inst: &KernelInst) -> (ok: bool)
     ensures
-        ok == (spec_grid_inst(*inst) && !cta_instruction(*inst)),
+        ok == spec_grid_inst(*inst),
 {
     match inst {
         KernelInst::ShflSyncBflyF32 { offset, clamp, membermask, .. } => *offset < 32 && *clamp
@@ -46,12 +46,12 @@ fn supported(inst: &KernelInst) -> (ok: bool)
         | KernelInst::MulRnF32 { .. }
         | KernelInst::FmaRnF32 { .. }
         | KernelInst::MaxF32 { .. } => true,
-        _ => false,
+        _ => super::control::block_instruction(inst),
     }
 }
 
 pub(super) open spec fn allowed(inst: KernelInst, l: &CoreLaunch) -> bool {
-    spec_grid_inst(inst) && !cta_instruction(inst) && match inst {
+    spec_grid_inst(inst) && (!cta_instruction(inst) || l.block[0] % 32 == 0) && match inst {
         KernelInst::LoadParamU64 { param_id, .. } => param_id < l.params@.len(),
         KernelInst::LoadParamU32 { .. } => false,
         _ => true,
@@ -106,6 +106,9 @@ fn measure(stmt: &KernelStmt, l: &CoreLaunch, shape: &mut Shape) -> (res: Result
         KernelStmt::Inst { site_id, inst } => {
             if !supported(inst) {
                 return Err(LowerError::UnsupportedOpcode { site_id: *site_id });
+            }
+            if l.block[0] % 32 != 0 && super::control::block_instruction(inst) {
+                return Err(LowerError::UnsupportedBlock { axis: 0 });
             }
             match inst {
                 KernelInst::LoadParamU32 { param_id, .. } => return Err(
@@ -176,7 +179,7 @@ pub(super) fn check(p: &KernelProgram, l: &CoreLaunch) -> (res: Result<Shape, Lo
 spec fn safe_lines(lines: Seq<FlatPtxLine>, l: &CoreLaunch) -> bool {
     forall|i: int|
         0 <= i < lines.len() ==> match #[trigger] lines[i] {
-            FlatPtxLine::Inst { inst } => allowed(inst, l),
+            FlatPtxLine::Inst { inst } => allowed(inst, l) && spec_inst_contract_valid(l, &inst),
             _ => true,
         }
 }
@@ -190,7 +193,7 @@ proof fn lemma_concat(l: &CoreLaunch, a: Seq<FlatPtxLine>, b: Seq<FlatPtxLine>)
 {
     let lines = a + b;
     assert forall|i: int| 0 <= i < lines.len() implies match #[trigger] lines[i] {
-        FlatPtxLine::Inst { inst } => allowed(inst, l),
+        FlatPtxLine::Inst { inst } => allowed(inst, l) && spec_inst_contract_valid(l, &inst),
         _ => true,
     } by {
         if i < a.len() {
@@ -340,7 +343,10 @@ pub(super) proof fn lemma_exact(p: &KernelProgram, l: &CoreLaunch, ast: Verified
         ast.lines@ == kernel_lines(p),
         forall|i: int|
             0 <= i < kernel_lines(p).len() ==> match #[trigger] kernel_lines(p)[i] {
-                FlatPtxLine::Inst { inst } => allowed(inst, l),
+                FlatPtxLine::Inst { inst } => allowed(inst, l) && spec_inst_contract_valid(
+                    l,
+                    &inst,
+                ),
                 _ => true,
             },
 {
