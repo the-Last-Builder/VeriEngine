@@ -429,12 +429,11 @@ mod tests {
             assert!(affine::equivalent(
                 value,
                 Affine {
-                    variable: Some(Cell {
+                    bias: CoreDy { m: 3, e: -1 },
+                    ..affine::variable(Cell {
                         buffer: 0,
                         index: 6
-                    }),
-                    scale: CoreDy { m: 1, e: 0 },
-                    bias: CoreDy { m: 3, e: -1 },
+                    })
                 }
             ));
         }
@@ -522,15 +521,24 @@ mod tests {
         assert!(affine::equivalent(
             v,
             Affine {
-                variable: Some(Cell {
-                    buffer: 1,
-                    index: u32::MAX
-                }),
                 scale: CoreDy { m: -3, e: 39 },
                 bias: CoreDy { m: 3, e: 39 },
+                ..affine::variable(Cell {
+                    buffer: 1,
+                    index: u32::MAX
+                })
             }
         ));
-        assert!(formula(&s, id(4), 0).is_none());
+        let x = affine::variable(Cell {
+            buffer: 1,
+            index: 0,
+        });
+        assert!(affine::equivalent(
+            formula(&s, id(4), 0).unwrap(),
+            affine::mul(x, x).unwrap()
+        ));
+        s.math.nodes.push(binary(BinaryOp::Mul, 4, 1));
+        assert!(formula(&s, id(48), 0).is_none());
         assert!(formula(
             &s,
             ValueId {

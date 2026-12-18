@@ -51,7 +51,7 @@ fn zero_source(s: &OpSpec, v: Affine) -> (ok: bool)
         return true;
     };
     let b = c.buffer as usize;
-    if !coverage::in_vector(s, c) {
+    if !affine::singleton(v) || !coverage::in_vector(s, c) {
         return false;
     }
     proof {
@@ -279,6 +279,9 @@ mod tests {
         let w = vec![C];
         let f = vec![float::input(Cell { index: 2, ..X })];
         assert!(!differs(&mut Guide::empty(), &s, 0, C, &w, &f));
+        let mut x = float::input(X);
+        x.ideal = affine::add(x.ideal, f[0].ideal).unwrap();
+        assert!(!differs(&mut Guide::empty(), &s, 0, C, &w, &vec![x]));
         s.math.nodes[3] = Expr::Binary {
             binary_op: BinaryOp::Mul,
             lhs: id(1),
