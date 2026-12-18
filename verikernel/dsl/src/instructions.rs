@@ -953,6 +953,33 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Select one F32 source using the current predicate. Both sources must
+    /// be live, even if one will not be selected on any lane.
+    pub fn selp_f32(
+        &mut self,
+        dst: Reg<'k, RegF32>,
+        when_true: impl Into<Source<'k, RegF32>>,
+        when_false: Def<'k, RegF32>,
+        condition: Def<'k, Pred>,
+    ) -> Result<Def<'k, RegF32>> {
+        let pred = Pred {
+            id: self.p.current(condition)?,
+        };
+        let a_f32 = self.single(when_true.into())?;
+        let b_f = RegF32 {
+            id: self.f.current(when_false)?,
+        };
+        self.f.define(
+            &mut self.body,
+            dst,
+            KernelInst::SelpF32 {
+                dst_f: RegF32 { id: dst.id },
+                a_f32,
+                b_f,
+                pred,
+            },
+        )
+    }
     /// Declare a static `.shared .align 16 .b8` array at kernel scope only.
     /// Visible in all subsequent bodies. The aligned footprint, including
     /// inter-array padding, must fit the 48 KiB static (non-opt-in) budget.

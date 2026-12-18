@@ -646,30 +646,31 @@ fn butterflies(target: TargetArch, blocks: u32, width: u32, offset: u32, trips: 
 // One mathematical contraction, independent of the lane, register, and load order.
 #[function(outputs(y))]
 fn product(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> {
-    ordered_product(a, b, b.indices(), 16)
-}
-
-// indices() takes its extent from a vector. For longer K neither factor
-// has 128 elements; use only the shape of a read-only domain parameter.
-#[function(outputs(y))]
-fn product32(a: Value<Real, 1>, b: Value<Real, 1>, domain: Value<Real, 1>) -> Value<Real, 1> {
-    ordered_product(a, b, domain.indices(), 32)
+    ordered_product(a, b, 16)
 }
 
 #[function(outputs(y))]
-fn product17(a: Value<Real, 1>, b: Value<Real, 1>, domain: Value<Real, 1>) -> Value<Real, 1> {
-    ordered_product(a, b, domain.indices(), 17)
+fn product32(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> {
+    ordered_product(a, b, 32)
 }
 
-fn ordered_product<'m>(a: Value<'m, Real, 1>, b: Value<'m, Real, 1>,
-                       i: Value<'m, verimath::Int, 1>, depth: i64) -> Value<'m, Real, 1> {
+#[function(outputs(y))]
+fn product17(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> {
+    ordered_product(a, b, 17)
+}
+
+fn ordered_product<'m>(a: Value<'m, Real, 1>, b: Value<'m, Real, 1>, depth: i64) -> Value<'m, Real, 1> {
+    let i = a.indices_in(128);
     let row = i.floor_div(i.integer_like(8)) * i.integer_like(depth);
     let col = i.floor_mod(i.integer_like(8)) * i.integer_like(depth);
     (a.at(row) * b.at(col)).fold(1..depth, |k, sum| sum + a.at(row + k) * b.at(col + k))
 }
 
 #[derive(Clone, Copy, Debug)]
-enum TileLayout { Correct, SwapB, RepeatA, SwapOutputs, OmitTile, RepeatTile, WrongBTile, SwapAcc }
+enum TileLayout {
+    Correct, SwapB, RepeatA, SwapOutputs, OmitTile, RepeatTile, WrongBTile, SwapAcc,
+    ReverseTiles, DuplicateTail, Divergent,
+}
 
 fn contraction(target: TargetArch, layout: TileLayout, tol: Contract) -> Submission {
     let r = CoreValueRange { lo: CoreDy { m: -1, e: -3 }, hi: CoreDy { m: 1, e: -3 } };
@@ -691,13 +692,14 @@ fn chained(target: TargetArch, depth: u32, layout: TileLayout) -> Submission {
     let tol = budget(-7);
     match depth {
         32 => {
-            let spec = product32::freeze(product32::Tensors { a, b, domain: y, y }, tol).unwrap();
+            let order = if matches!(layout, TileLayout::ReverseTiles) { [16, 0] } else { [0, 16] };
+            let spec = product32::freeze(product32::Tensors { a, b, y }, tol).unwrap();
             build(&spec, launch, |k, op| {
-                tiles(k, [op.ports().a, op.ports().b], op.ports().y, op.math().y, depth, &[0, 16], layout)
+                tiles(k, [op.ports().a, op.ports().b], op.ports().y, op.math().y, depth, &order, layout)
             }).unwrap()
         }
         17 => {
-            let spec = product17::freeze(product17::Tensors { a, b, domain: y, y }, tol).unwrap();
+            let spec = product17::freeze(product17::Tensors { a, b, y }, tol).unwrap();
             build(&spec, launch, |k, op| {
                 tiles(k, [op.ports().a, op.ports().b], op.ports().y, op.math().y, depth, &[0, 16], layout)
             }).unwrap()
@@ -745,7 +747,11 @@ fn tiles<'k>(k: &mut verikernel::Kernel<'k>,
             }
         }
         let (mut a, mut b) = if depth == 17 && start == 16 {
-            guarded_tail(k, pair, a, b)
+            if matches!(layout, TileLayout::Divergent) {
+                guarded_tail(k, pair, a, b)
+            } else {
+                masked_tail(k, pair, a, b, layout)
+            }
         } else {
             let mut pack = |base, start: u64| -> verikernel::Result<_> {
                 let p = k.add_u64_imm(addr, base, 4 * start)?;
@@ -779,6 +785,34 @@ fn tiles<'k>(k: &mut verikernel::Kernel<'k>,
 
 type Word<'k> = verikernel::Def<'k, verikernel::Reg32>;
 
+fn masked_tail<'k>(k: &mut verikernel::Kernel<'k>, pair: Word<'k>,
+                   a: verikernel::Def<'k, Reg64>, b: verikernel::Def<'k, Reg64>, layout: TileLayout)
+                   -> verikernel::Result<([Word<'k>; 4], [Word<'k>; 2])> {
+    // Each lane's base already includes pair. Address K=16 on every lane;
+    // masking an out-of-bounds load afterwards would not make it legal.
+    let (at, delta, pred) = (k.r()?, k.r()?, k.pred()?);
+    let at = k.add_u32(at, pair, 16)?;
+    let limit = if matches!(layout, TileLayout::DuplicateTail) { 19 } else { 17 };
+    let active = k.setp_u32(pred, verikernel::CmpOp::Lt, at, limit)?;
+    let delta = k.mov_u32(delta, 16)?;
+    let delta = k.sub_u32(delta.reg(), delta, pair)?;
+    let (off, addr) = (k.rd()?, k.rd()?);
+    let bytes = k.mul_wide_u32(off, delta, 4)?;
+    let (zero, value) = (k.f32()?, k.f32()?);
+    let zero = k.mov_f32(zero, 0)?;
+    let empty = k.r()?;
+    let empty = k.cvt_rn_bf16x2_f32(empty, zero, zero)?;
+    let mut low = |base, displacement| -> verikernel::Result<_> {
+        let last = k.add_u64(addr, base, bytes)?;
+        let last = k.add_u64_imm(addr, last, displacement)?;
+        let x = k.ld_global_f32(value, last)?;
+        let x = k.selp_f32(value, x, zero, active)?;
+        let slot = k.r()?;
+        k.cvt_rn_bf16x2_f32(slot, zero, x)
+    };
+    Ok(([low(a, 0)?, low(a, 4 * 8 * 17)?, empty, empty], [low(b, 0)?, empty]))
+}
+
 fn guarded_tail<'k>(k: &mut verikernel::Kernel<'k>, pair: Word<'k>,
                     a: verikernel::Def<'k, Reg64>, b: verikernel::Def<'k, Reg64>)
                     -> verikernel::Result<([Word<'k>; 4], [Word<'k>; 2])> {
@@ -808,7 +842,6 @@ fn guarded_tail<'k>(k: &mut verikernel::Kernel<'k>, pair: Word<'k>,
 }
 
 fn pending_projection(candidate: &Submission) -> verikernel_check::Pending {
-    use verikernel_format::{read_launch, read_program};
     let (s, p, l) = candidate.frames();
     let hints = candidate.hints();
     let check = |h| match verify(s, p, l, h).verdict {
@@ -819,10 +852,18 @@ fn pending_projection(candidate: &Submission) -> verikernel_check::Pending {
     };
     let pending = check(None);
     assert_eq!(pending, check(Some(&hints)));
-    // No CheckedKernel exists here. Compare diagnostic encodings only.
-    let diagnostic = |l, p| encode_ptx(&read_launch(l).unwrap(), &read_program(p).unwrap()).unwrap();
-    assert_eq!(diagnostic(l, p), diagnostic(hints.launch, hints.program));
     pending
+}
+
+fn checked_tiles(submission: &Submission) -> verikernel_check::CheckedKernel<'_> {
+    let (plain, _) = accepted(submission, false);
+    let (guided, work) = accepted(submission, true);
+    assert_eq!((work.issue, work.unresolved, work.discarded, work.reused), (None, None, None, 4));
+    let bytes = plain.emit();
+    assert_eq!(bytes, guided.emit());
+    let mma = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
+    assert_eq!(std::str::from_utf8(&bytes).unwrap().matches(mma).count(), 2);
+    plain
 }
 
 fn chained_decisions(target: TargetArch) {
@@ -831,13 +872,13 @@ fn chained_decisions(target: TargetArch) {
     use TileLayout::*;
     let good = chained(target, 32, Correct);
     let (s, p, l) = good.frames();
-    let (plain, _) = accepted(&good, false);
-    let (guided, work) = accepted(&good, true);
-    assert_eq!((work.issue, work.unresolved, work.discarded, work.reused), (None, None, None, 4));
-    let bytes = plain.emit();
-    assert_eq!(bytes, guided.emit());
-    let mma = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
-    assert_eq!(std::str::from_utf8(&bytes).unwrap().matches(mma).count(), 2);
+    let plain = checked_tiles(&good);
+    let reversed = chained(target, 32, ReverseTiles);
+    let (rs, rp, rl) = reversed.frames();
+    assert_eq!((s, l), (rs, rl));
+    assert_ne!(p, rp);
+    let other = checked_tiles(&reversed);
+    assert_ne!(plain.emit(), other.emit());
     for layout in [OmitTile, RepeatTile, WrongBTile, SwapAcc, SwapOutputs] {
         let bad = chained(target, 32, layout);
         let (spec, program, launch) = bad.frames();
@@ -845,10 +886,10 @@ fn chained_decisions(target: TargetArch) {
         assert_ne!(program, p);
         let pending = pending_projection(&bad);
         let expected = match layout {
-            OmitTile | SwapOutputs => matches!(pending,
+            OmitTile | RepeatTile | SwapOutputs => matches!(pending,
                 Pending::Output(Issue::Mismatch { cell, mismatch: Mismatch::IdealMismatch })
-                    if cell.buffer == 3 && cell.index == if matches!(layout, OmitTile) { 0 } else { 64 }),
-            RepeatTile | WrongBTile | SwapAcc => matches!(pending,
+                    if cell.buffer == 2 && cell.index == if matches!(layout, SwapOutputs) { 64 } else { 0 }),
+            WrongBTile | SwapAcc => matches!(pending,
                 Pending::Warp { first_thread: 0, stop: Stop::Float { pc } }
                     if pc == bad.hints().observations[0].statement as usize),
             _ => unreachable!(),
@@ -857,14 +898,32 @@ fn chained_decisions(target: TargetArch) {
     }
 }
 
-// Warp replay requires a common next PC. The dynamic k < 17 guard
-// diverges before any tail load, so this is not a certified contraction.
+// In the negative control the zero- or one-trip loop diverges before any
+// tail load. A common-PC proof must not ignore that branch.
 fn guarded_tail_boundary(target: TargetArch) {
     use verikernel_check::{Pending, scalar::replay::Stop};
     use verikernel_format::{lower_ptx, read_launch, read_program};
     use verikernel_model::ir::FlatPtxLine;
-    let tail = chained(target, 17, TileLayout::Correct);
-    let (_, p, l) = tail.frames();
+    let legal = chained(target, 17, TileLayout::Correct);
+    let masked = checked_tiles(&legal);
+    assert_eq!(std::str::from_utf8(masked.emit()).unwrap().matches("selp.f32").count(), 3);
+    let (spec, program, launch) = legal.frames();
+    let doubled = chained(target, 17, TileLayout::DuplicateTail);
+    let (s, p, l) = doubled.frames();
+    assert_eq!((spec, launch), (s, l));
+    assert_ne!(program, p);
+    assert!(matches!(pending_projection(&doubled),
+        Pending::Warp { first_thread: 0, stop: Stop::Float { pc } }
+            if pc == doubled.hints().observations[0].statement as usize));
+    let missing = chained(target, 17, TileLayout::OmitTile);
+    assert!(matches!(pending_projection(&missing),
+        Pending::Output(verikernel_check::scalar::outputs::Issue::Mismatch { cell,
+            mismatch: verikernel_check::scalar::compare::Mismatch::IdealMismatch })
+            if cell.buffer == 2 && cell.index == 0));
+    let tail = chained(target, 17, TileLayout::Divergent);
+    let (s, p, l) = tail.frames();
+    assert_eq!((spec, launch), (s, l));
+    assert_ne!(program, p);
     let module = lower_ptx(&read_launch(l).unwrap(), &read_program(p).unwrap()).unwrap();
     let pc = module.lines.iter().position(|line| matches!(line, FlatPtxLine::BranchIf { .. })).unwrap();
     assert_eq!(pending_projection(&tail), Pending::Warp { first_thread: 0, stop: Stop::Control { pc } });

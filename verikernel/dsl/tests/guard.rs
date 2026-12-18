@@ -333,6 +333,18 @@ fn nested_arms_preserve_only_dominating_writes_and_top_level_ordinals() {
         k.hint(after).represents(y, [0]);
         let fresh = k.setp_u32(p.reg(), CmpOp::Ne, x, 0)?;
         assert!(matches!(
+            k.selp_f32(f, 0, after, p),
+            Err(Error::Superseded { .. })
+        ));
+        assert!(matches!(
+            k.selp_f32(f, after, before, fresh),
+            Err(Error::Superseded { .. })
+        ));
+        assert!(matches!(
+            k.selp_f32(f, before, after, fresh),
+            Err(Error::Superseded { .. })
+        ));
+        assert!(matches!(
             k.if_else(p, |_| Ok(()), |_| Ok(())),
             Err(Error::Superseded { .. })
         ));

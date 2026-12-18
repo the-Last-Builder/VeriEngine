@@ -205,12 +205,20 @@ impl<'m, D> Value<'m, D, 1> {
     /// The zero-based coordinate of each element in this vector's domain.
     /// This is a mathematical index, not a load from the vector.
     pub fn indices(self) -> Value<'m, Int, 1> {
-        Value::new(
-            self.module,
-            self.shape,
-            self.check()
-                .and_then(|_| self.module.push(Expr::Coord { axis: 0 })),
-        )
+        let extent = self.shape[0];
+        self.indices_in(extent)
+    }
+
+    /// Coordinates in an independent, nonempty result domain. The receiver
+    /// supplies the lexical context, not a tensor argument of this length.
+    pub fn indices_in(self, extent: u64) -> Value<'m, Int, 1> {
+        let id = self.check().and_then(|_| {
+            if extent == 0 {
+                return Err(Error::EmptyAxis { axis: 0 });
+            }
+            self.module.push(Expr::Coord { axis: 0 })
+        });
+        Value::new(self.module, [extent], id)
     }
 
     /// Evaluate this vector expression at `index` for each coordinate of the
