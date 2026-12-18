@@ -24,6 +24,7 @@ pub mod float;
 pub mod coverage;
 pub mod image;
 pub mod gap;
+pub mod memory;
 pub mod rounding;
 pub mod registers;
 
