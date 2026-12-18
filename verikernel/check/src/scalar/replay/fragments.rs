@@ -8,15 +8,15 @@ use verikernel_model::launch::TargetArch;
 use verikernel_model::warp::matrix::*;
 use vstd::prelude::*;
 
+pub mod accumulator;
 pub mod contraction;
+pub mod conversion;
+pub mod exchange;
 pub mod providers;
 pub mod rows;
-pub mod exchange;
-pub mod transfer;
 pub mod shared;
+pub mod transfer;
 pub mod values;
-pub mod conversion;
-pub mod accumulator;
 
 verus! {
 

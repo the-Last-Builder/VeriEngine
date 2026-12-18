@@ -707,12 +707,8 @@ fn advance(
     }
 }
 
-pub(super) fn finish(
-    mut lanes: Vec<State>,
-    steps: usize,
-    pc: usize,
-    rows: &mut Vec<Run>,
-) -> (out: Result<(), Stop>)
+pub(super) fn finish(mut lanes: Vec<State>, steps: usize, pc: usize, rows: &mut Vec<Run>) -> (out:
+    Result<(), Stop>)
     requires
         lanes@.len() == 32,
     ensures
