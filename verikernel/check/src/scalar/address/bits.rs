@@ -102,6 +102,27 @@ proof fn lemma_shr(a: u32, k: u32)
     }
 }
 
+/// Both orders of the WGMMA start-field projection discard all but bits 4..17.
+pub(super) proof fn lemma_start(a: u32)
+    ensures
+        spec_and_b32(a as int, 262143) == a % 262144,
+        spec_shr_u32(a as int, 4) == a / 16,
+        spec_shr_u32((a % 262144) as int, 4) == (a % 262144) / 16,
+        spec_and_b32((a / 16) as int, 16383) == (a % 262144) / 16,
+{
+    let m = (a % 262144) as u32;
+    let q = (a / 16) as u32;
+    assert(1u64 << 32 == 4294967296) by (bit_vector);
+    lemma_low(a, 262143, 32);
+    lemma_low(q, 16383, 32);
+    lemma_shr(a, 4);
+    lemma_shr(m, 4);
+    assert(a & 262143 == a % 262144) by (bit_vector);
+    assert(a >> 4 == a / 16) by (bit_vector);
+    assert(m >> 4 == m / 16) by (bit_vector);
+    assert((a / 16) & 16383 == (a % 262144) / 16) by (bit_vector);
+}
+
 pub(super) fn shl(a: u32, shift: u32) -> (n: u32)
     ensures
         n == spec_shl_b32(a as int, shift),

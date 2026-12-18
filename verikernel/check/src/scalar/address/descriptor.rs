@@ -1,7 +1,6 @@
-//! Resolve one 16-byte K-major BF16 row. The result is an absolute shared byte
-//! address, not a region-relative offset. Supply the actual placement binding's
-//! base and byte count. A successful lookup does not establish initialization,
-//! visibility, or that a different placement would give the same result.
+//! Resolve one 16-byte K-major BF16 row. `row` and `register_row` use absolute
+//! addresses. `bound_row` returns a symbol-relative result valid at every
+//! placement. No lookup establishes initialization or visibility.
 use super::*;
 use verikernel_model::launch::placement::descriptor as placed;
 use verikernel_model::warp::descriptor::{self as model, Descriptor};
@@ -123,6 +122,55 @@ pub fn relative_row(relative: u64, bytes: u32, rows: u32, line: u32, k: u32) -> 
     Some(off)
 }
 
+/// Read the *current* symbol-relative descriptor. The same offset applies in
+/// every legal declaration order, even if the absolute start wraps at bit 18.
+pub fn bound_row(l: &CoreLaunch, bank: &AddrBank, reg: Reg64, rows: u32, line: u32, k: u32) -> (out:
+    Option<(u32, u32)>)
+    ensures
+        out is Some ==> out->Some_0.1 % 16 == 0,
+        out is Some ==> forall|
+            s: &OpSpec,
+            p: placement::Placement,
+            ctx: ThreadContext,
+            t: ThreadState,
+        | #[trigger]
+            super::placed(s, l, p, bank, ctx, t) && placement::admissible(l, p) ==> {
+                let r = placement::binding(l, p, out->Some_0.0);
+                let word = spec_current_rd(t, reg);
+                &&& word is Ok && r is Some
+                &&& out->Some_0.1 + 16 <= r->Some_0.bytes
+                &&& placed::resolve(l, p, word->Ok_0, rows as int, line as int, k as int) == Some(
+                    r->Some_0.base + out->Some_0.1,
+                )
+            },
+{
+    if reg.id as usize >= bank.rd.len() {
+        return None;
+    }
+    let Wide::Descriptor { region, relative } = bank.rd[reg.id as usize]? else { return None };
+    let decl = verikernel_format::emit::find_shared_decl(l, region)?;
+    let off = relative_row(relative, decl.count, rows, line, k)?;
+    proof {
+        let i = choose|i: int|
+            0 <= i < l.shared_regions@.len() && #[trigger] l.shared_regions@[i] == *decl;
+        assert forall|p: placement::Placement| #[trigger] placement::admissible(l, p) implies {
+            let r = placement::binding(l, p, region);
+            &&& r is Some && r->Some_0.bytes == decl.count
+            &&& placed::resolve(
+                l,
+                p,
+                placed::placed_word(r->Some_0.base, relative as int),
+                rows as int,
+                line as int,
+                k as int,
+            ) == Some(r->Some_0.base + off)
+        } by {
+            placement::lemma_binding(l, p, i);
+        }
+    }
+    Some((region, off))
+}
+
 /// A symbolic global pointer cannot supply descriptor bits. For every state
 /// represented by this bank, a successful result uses the current R64 value.
 pub fn register_row(
@@ -161,7 +209,7 @@ mod tests {
         let reg = Reg64 { id: 1 };
         let lookup = |b: &AddrBank, i, k| register_row(b, reg, 512, 2112, 64, i, k);
         assert_eq!(lookup(&bank, 0, 0), None);
-        bank.rd[1] = Some(Word::Integer(0x0010_0008_0024));
+        bank.rd[1] = Some(Wide::Plain(Word::Integer(0x0010_0008_0024)));
         assert_eq!(lookup(&bank, 0, 0), Some(576));
         assert_eq!(lookup(&bank, 0, 7), Some(576));
         assert_eq!(lookup(&bank, 0, 8), Some(704));
@@ -169,10 +217,10 @@ mod tests {
         assert_eq!(lookup(&bank, 8, 0), Some(832));
         assert_eq!(lookup(&bank, 63, 15), Some(2608));
         assert_eq!(lookup(&bank, 64, 0), None);
-        bank.rd[1] = Some(Word::Pointer {
+        bank.rd[1] = Some(Wide::Plain(Word::Pointer {
             buffer: 0,
             offset: 0,
-        });
+        }));
         assert_eq!(lookup(&bank, 0, 0), None);
     }
 

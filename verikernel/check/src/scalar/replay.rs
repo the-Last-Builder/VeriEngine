@@ -359,11 +359,12 @@ proof fn lemma_step(
             n,
             events,
         );
-        assert(post.r == pre.r) by {
+        assert(post.r == pre.r && post.rd == pre.rd && post.p == pre.p) by {
             reveal(spec_step_mem_event);
             assert(inst is LdGlobalF32 || inst is StGlobalF32);
             reveal(spec_step);
         }
+        address::lemma_frame(s, &a.addr, ctx, pre, post);
     } else {
         if registers::transfer(a.bank@, b.bank@, inst) && a.addr == b.addr && a.writes@ == b.writes@
             && a.values@ == b.values@ {

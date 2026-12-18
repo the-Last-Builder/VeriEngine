@@ -14,6 +14,7 @@ use vstd::prelude::*;
 
 mod bits;
 pub mod descriptor;
+mod encoding;
 pub mod shared;
 
 verus! {
@@ -22,6 +23,7 @@ verus! {
 enum Slot {
     Integer(u32),
     Shared { region: u32, offset: u32 },
+    Encoded { region: u32, offset: u32, field: encoding::Field },
     Packed,
 }
 
@@ -31,9 +33,16 @@ enum Word {
     Pointer { buffer: u32, offset: u64 },
 }
 
+/// A relative descriptor cannot be read as an ordinary integer or global address.
+#[derive(Copy, Clone)]
+enum Wide {
+    Plain(Word),
+    Descriptor { region: u32, relative: u64 },
+}
+
 pub struct AddrBank {
     r: Vec<Option<Slot>>,
-    rd: Vec<Option<Word>>,
+    rd: Vec<Option<Wide>>,
     p: Vec<Option<bool>>,
 }
 
@@ -62,8 +71,8 @@ spec fn bases(s: &OpSpec, ctx: ThreadContext) -> bool {
         }
 }
 
-/// Exact integer, global pointer and predicate projection. Both specialized R32
-/// kinds are initialized but neither supplies an integer to scalar evaluation.
+/// Exact integer, global pointer and predicate projection. A placement-dependent
+/// word or packed pair is initialized but does not supply a scalar integer.
 pub closed spec fn represented(
     s: &OpSpec,
     bank: &AddrBank,
@@ -76,12 +85,15 @@ pub closed spec fn represented(
     &&& forall|i: int|
         0 <= i < bank.r@.len() ==> match #[trigger] bank.r@[i] {
             Some(Slot::Integer(n)) => pre.r[i] == Some(n as int),
-            Some(Slot::Shared { .. }) | Some(Slot::Packed) => pre.r[i] is Some,
+            Some(Slot::Shared { .. })
+            | Some(Slot::Encoded { .. })
+            | Some(Slot::Packed) => pre.r[i] is Some,
             None => pre.r[i] == None,
         }
     &&& forall|i: int|
         0 <= i < bank.rd@.len() ==> match #[trigger] bank.rd@[i] {
-            Some(w) => valid(s, w) && pre.rd[i] == Some(value(ctx, w)),
+            Some(Wide::Plain(w)) => valid(s, w) && pre.rd[i] == Some(value(ctx, w)),
+            Some(Wide::Descriptor { .. }) => pre.rd[i] is Some,
             None => pre.rd[i] == None,
         }
 }
@@ -96,7 +108,28 @@ pub open spec fn placed(
     ctx: ThreadContext,
     pre: ThreadState,
 ) -> bool {
-    represented(s, bank, ctx, pre) && shared_values(l, p, bank, pre.r)
+    &&& represented(s, bank, ctx, pre)
+    &&& shared_values(l, p, bank, pre.r)
+    &&& installed(l, p, bank, pre.rd)
+}
+
+pub closed spec fn installed(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    bank: &AddrBank,
+    raw: Seq<Option<int>>,
+) -> bool {
+    forall|i: int|
+        0 <= i < bank.rd@.len() ==> match #[trigger] bank.rd@[i] {
+            Some(Wide::Descriptor { region, relative }) => {
+                let r = placement::binding(l, p, region);
+                &&& r is Some
+                &&& raw[i] == Some(
+                    placement::descriptor::placed_word(r->Some_0.base, relative as int),
+                )
+            },
+            _ => true,
+        }
 }
 
 pub closed spec fn shared_values(
@@ -114,6 +147,13 @@ pub closed spec fn shared_values(
                 &&& offset < r->Some_0.bytes
                 &&& r->Some_0.base + offset < 4294967296
                 &&& raw[i] == Some(r->Some_0.base + offset)
+            },
+            Some(Slot::Encoded { region, offset, field }) => {
+                let r = placement::binding(l, p, region);
+                &&& r is Some
+                &&& offset < 262144 && offset % 16 == 0
+                &&& r->Some_0.base + offset < 4294967296
+                &&& raw[i] == Some(encoding::bits_at(r->Some_0.base + offset, field))
             },
             _ => true,
         }
@@ -232,7 +272,7 @@ pub(super) proof fn lemma_predicate(
 pub closed spec fn resolves(bank: &AddrBank, reg: Reg64, c: Cell) -> bool {
     &&& reg.id < bank.rd@.len()
     &&& bank.rd@[reg.id as int] == Some(
-        Word::Pointer { buffer: c.buffer, offset: (4 * c.index) as u64 },
+        Wide::Plain(Word::Pointer { buffer: c.buffer, offset: (4 * c.index) as u64 }),
     )
 }
 
@@ -245,7 +285,7 @@ pub fn cell(bank: &AddrBank, reg: Reg64) -> (res: Option<Cell>)
         return None;
     }
     match bank.rd[reg.id as usize] {
-        Some(Word::Pointer { buffer, offset }) if offset % 4 == 0 && offset / 4
+        Some(Wide::Plain(Word::Pointer { buffer, offset })) if offset % 4 == 0 && offset / 4
             <= u32::MAX as u64 => { Some(Cell { buffer, index: (offset / 4) as u32 }) },
         _ => None,
     }
@@ -302,10 +342,13 @@ fn read_r(bank: &AddrBank, op: U32Operand) -> (res: Option<u32>)
 
 fn read_rd(bank: &AddrBank, reg: Reg64) -> (res: Option<Word>)
     ensures
-        res is Some ==> reg.id < bank.rd@.len() && bank.rd@[reg.id as int] == res,
+        res is Some ==> reg.id < bank.rd@.len() && bank.rd@[reg.id as int] == Some(
+            Wide::Plain(res->Some_0),
+        ),
 {
     if (reg.id as usize) < bank.rd.len() {
-        bank.rd[reg.id as usize]
+        let Wide::Plain(w) = bank.rd[reg.id as usize]? else { return None };
+        Some(w)
     } else {
         None
     }
@@ -441,6 +484,7 @@ fn write_integer(s: &OpSpec, bank: &mut AddrBank, dst: Reg32, n: u32) -> (ok: bo
     ensures
         !ok ==> *final(bank) == *old(bank),
         ok ==> dst.id < old(bank).r@.len(),
+        final(bank).rd == old(bank).rd,
         ok ==> forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
             represented(s, old(bank), ctx, pre) ==> represented(
                 s,
@@ -464,6 +508,7 @@ fn write_rd(s: &OpSpec, bank: &mut AddrBank, dst: Reg64, w: Word) -> (ok: bool)
         valid(s, w),
     ensures
         ok ==> dst.id < old(bank).rd@.len(),
+        ok ==> final(bank).rd@ == old(bank).rd@.update(dst.id as int, Some(Wide::Plain(w))),
         !ok ==> *final(bank) == *old(bank),
         forall|l: &CoreLaunch, p: placement::Placement, raw: Seq<Option<int>>| #[trigger]
             shared_values(l, p, old(bank), raw) ==> shared_values(l, p, final(bank), raw),
@@ -478,7 +523,7 @@ fn write_rd(s: &OpSpec, bank: &mut AddrBank, dst: Reg64, w: Word) -> (ok: bool)
     if dst.id as usize >= bank.rd.len() {
         return false;
     }
-    bank.rd.set(dst.id as usize, Some(w));
+    bank.rd.set(dst.id as usize, Some(Wide::Plain(w)));
     true
 }
 
@@ -499,6 +544,7 @@ fn compare(op: CmpOp, a: u32, b: u32) -> (bit: bool)
 fn write_p(s: &OpSpec, bank: &mut AddrBank, dst: Pred, bit: bool) -> (ok: bool)
     ensures
         ok ==> dst.id < old(bank).p@.len(),
+        final(bank).rd == old(bank).rd,
         !ok ==> *final(bank) == *old(bank),
         forall|l: &CoreLaunch, p: placement::Placement, raw: Seq<Option<int>>| #[trigger]
             shared_values(l, p, old(bank), raw) ==> shared_values(l, p, final(bank), raw),
@@ -533,6 +579,13 @@ pub closed spec fn transfer(
             &&& represented(s, after, ctx, result->Ok_0)
             &&& forall|l: &CoreLaunch, p: placement::Placement| #[trigger]
                 shared_values(l, p, before, pre.r) ==> shared_values(l, p, after, result->Ok_0.r)
+            &&& forall|j: int|
+                0 <= j < after.rd@.len() && ((#[trigger] after.rd@[j]) matches Some(
+                    Wide::Descriptor { .. },
+                )) ==> {
+                    &&& before.rd@[j] == after.rd@[j]
+                    &&& pre.rd[j] == result->Ok_0.rd[j]
+                }
             &&& result->Ok_0 == (ThreadState {
                 r: result->Ok_0.r,
                 rd: result->Ok_0.rd,
@@ -718,6 +771,24 @@ pub proof fn lemma_step(
         assert(f32_end(s, inp, ctx, b) <= 18446744073709551616);
     }
     assert(bases(s, ctx));
+    let post = spec_exec_inst(inst, ctx, pre)->Ok_0;
+    assert forall|l: &CoreLaunch, p: placement::Placement| #[trigger]
+        placed(s, l, p, before, ctx, pre) implies placed(s, l, p, after, ctx, post) by {
+        assert forall|j: int| 0 <= j < after.rd@.len() implies match #[trigger] after.rd@[j] {
+            Some(Wide::Descriptor { region, relative }) => {
+                let r = placement::binding(l, p, region);
+                &&& r is Some
+                &&& post.rd[j] == Some(
+                    placement::descriptor::placed_word(r->Some_0.base, relative as int),
+                )
+            },
+            _ => true,
+        } by {
+            if after.rd@[j] matches Some(Wide::Descriptor { .. }) {
+                assert(before.rd@[j] == after.rd@[j]);
+            }
+        }
+    }
 }
 
 pub proof fn lemma_next(
@@ -837,6 +908,87 @@ mod tests {
                     elem_kind: SharedElemKind::B8,
                 })
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn descriptor_rows_come_from_the_complete_live_address_chain() {
+        let s = vectors();
+        let mut l = launch();
+        l.shared_regions[1].count = 2112;
+        l.static_smem_bytes = 2128;
+        l.max_smem_limit = 2128;
+        let lookup =
+            |bank: &AddrBank, reg, row, k| descriptor::bound_row(&l, bank, reg, 64, row, k);
+        let mask = |mask| AndB32 {
+            dst_r: R,
+            src_r: R,
+            mask,
+        };
+        let shift = || ShrU32 {
+            dst_r: R,
+            src_r: R,
+            shift: 4,
+        };
+        let widen = CvtU64U32 {
+            dst_rd: BASE,
+            src_r: R,
+        };
+        let fields = |dst_rd, imm64| OrB64Imm {
+            dst_rd,
+            src_rd: BASE,
+            imm64,
+        };
+        for pair in [[shift(), mask(0x3fff)], [mask(0x3ffff), shift()]] {
+            let mut b = empty(2, 3, 0);
+            assert!(shared::install_base(&l, &mut b, R, 7));
+            let add = |val| AddU32 {
+                dst_r: R,
+                lhs_r: R,
+                rhs_u32: U32Operand::Imm { val },
+            };
+            assert!(shared::step(&l, &mut b, &add(1)));
+            assert!(!shared::step(&l, &mut b, &pair[0]));
+            assert!(shared::step(&l, &mut b, &add(63)));
+            assert!(!shared::step(&l, &mut b, &mask(0x3fff)));
+            assert!(shared::step(&l, &mut b, &pair[0]));
+            assert!(!shared::step(&l, &mut b, &widen));
+            assert!(shared::step(&l, &mut b, &pair[1]));
+            assert_eq!(shared::relative(&l, &b, R, 1), None);
+            assert!(shared::step(&l, &mut b, &widen));
+            assert_eq!(lookup(&b, BASE, 0, 0), None);
+            assert!(shared::step(&l, &mut b, &fields(BASE, 8 << 16)));
+            assert!(!shared::step(&l, &mut b, &fields(BASE, 1)));
+            assert!(shared::step(&l, &mut b, &fields(TMP, 16 << 32)));
+            assert!(shared::install_packed(&mut b, R));
+            assert!(!shared::step(&l, &mut b, &widen));
+            assert_eq!(lookup(&b, TMP, 0, 0), Some((7, 64)));
+            assert_eq!(lookup(&b, TMP, 0, 8), Some((7, 192)));
+            assert_eq!(lookup(&b, TMP, 63, 15), Some((7, 2096)));
+            assert_eq!(lookup(&b, TMP, 64, 0), None);
+            assert_eq!(lookup(&b, BASE, 0, 0), None);
+            assert_eq!(cell(&b, TMP), None);
+            assert!(read_rd(&b, TMP).is_none());
+            let load = LoadParamU64 {
+                dst_rd: TMP,
+                param_id: 0,
+            };
+            step(&s, &mut b, unit_coords(), &load).unwrap();
+            assert_eq!(lookup(&b, TMP, 0, 0), None);
+            assert_eq!(
+                cell(&b, TMP),
+                Some(Cell {
+                    buffer: 0,
+                    index: 0
+                })
+            );
+            assert!(shared::step(
+                &l,
+                &mut b,
+                &fields(TMP, (16 << 32) | (1 << 63))
+            ));
+            assert_eq!(lookup(&b, TMP, 0, 0), None);
+            assert_eq!(cell(&b, TMP), None);
         }
     }
 
