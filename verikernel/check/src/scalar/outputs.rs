@@ -38,7 +38,8 @@ spec fn projection(ledger: Option<(&Vec<Cell>, &Vec<Float>)>) -> Option<(Seq<Cel
 }
 
 spec fn compared(s: &OpSpec, w: Seq<Cell>, f: Seq<Float>, c: Cell, body: ValueId) -> bool {
-    exists|x: Float| #[trigger] image::value(w, f, c, x) && compare::proved(s, c, body, x)
+    exists|x: Float| #[trigger]
+        image::value(s.domain.buffers@, w, f, c, x) && compare::proved(s, c, body, x)
 }
 
 spec fn checked(s: &OpSpec, data: Option<(Seq<Cell>, Seq<Float>)>, c: Cell, body: ValueId) -> bool {
@@ -170,7 +171,7 @@ fn check_buffer(
     {
         let cell = Cell { buffer, index: j as u32 };
         if let Some((w, f)) = ledger {
-            let Some(x) = image::lookup(w, f, cell) else {
+            let Some(x) = image::lookup(&s.domain.buffers, w, f, cell) else {
                 return Err(Issue::Unsupported);
             };
             if let Err(mismatch) = compare::compare(guide, s, cell, body, x) {
@@ -461,7 +462,7 @@ pub proof fn lemma_image(
             let c = Cell { buffer: o.target, index: p[0] as u32 };
             lemma_cell(s, inp, Some((w, f)), i, p);
             let x = choose|x: Float| #[trigger]
-                image::value(w, f, c, x) && compare::proved(s, c, o.body, x);
+                image::value(s.domain.buffers@, w, f, c, x) && compare::proved(s, c, o.body, x);
             compare::lemma_defined(s, inp, c, o.body, x);
             assert(declared(s, c)) by {
                 reveal(compare::proved);
@@ -565,7 +566,7 @@ mod tests {
             },
         ];
         let zero = immediate(0).unwrap();
-        let mut f = vec![zero, input(w[1]), zero, zero];
+        let mut f = vec![zero, input(w[1], None), zero, zero];
         assert_eq!(check(&mut Guide::empty(), &s, &slots, &w, &f), Ok(()));
         f[0] = immediate(0x3f800000).unwrap();
         assert_eq!(

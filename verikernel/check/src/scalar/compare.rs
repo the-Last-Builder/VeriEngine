@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn independent_ideal_and_precision_checks() {
         let mut s = increment();
-        let x = float::input(C);
+        let x = float::input(C, None);
         let y = float::fma(
             x,
             float::immediate(0x3f800000).unwrap(),

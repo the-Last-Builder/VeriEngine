@@ -349,10 +349,13 @@ mod tests {
     #[test]
     fn copying_an_in_place_fma_survives_source_replacement() {
         let mut bank = empty(3);
-        let x = input(Cell {
-            buffer: 0,
-            index: 1,
-        });
+        let x = input(
+            Cell {
+                buffer: 0,
+                index: 1,
+            },
+            None,
+        );
         assert!(put(&mut bank, X, x));
         assert!(step(&mut bank, &mov(Y, 0x3f800000)));
         assert!(step(&mut bank, &mov(Z, 0x33800000)));
@@ -414,10 +417,13 @@ mod tests {
         assert!(put(
             &mut bank,
             X,
-            input(Cell {
-                buffer: 0,
-                index: 0
-            })
+            input(
+                Cell {
+                    buffer: 0,
+                    index: 0
+                },
+                None
+            )
         ));
         assert!(!step(&mut bank, &op));
     }

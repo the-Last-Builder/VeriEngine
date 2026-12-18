@@ -10,7 +10,7 @@ use verikernel_model::satisfaction::*;
 use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::{
     affine::{self, Cell},
-    exact, policy,
+    core_dy_one, exact, policy,
 };
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
@@ -33,10 +33,48 @@ pub open spec fn ones(s: &OpSpec) -> InputState
     }
 }
 
-pub proof fn lemma_ones(s: &OpSpec)
+// Static domains already require lo <= 0. Even inputs not referenced by
+// this output must admit the same all-ones counterexample.
+spec fn reaches_one(b: &BufferDecl) -> bool {
+    match b.value_range {
+        Some(r) => 1real <= real_dy(r.hi),
+        None => true,
+    }
+}
+
+fn ranges_reach_one(s: &OpSpec) -> (ok: bool)
+    ensures
+        ok ==> forall|bid: int|
+            0 <= bid < s.domain.buffers@.len() ==> reaches_one(#[trigger] &s.domain.buffers@[bid]),
+{
+    let one = core_dy_one();
+    proof {
+        assert(1real / 1real == 1real) by (nonlinear_arith);
+    }
+    let mut i = 0;
+    while i < s.domain.buffers.len()
+        invariant
+            i <= s.domain.buffers.len(),
+            real_dy(one) == 1real,
+            forall|j: int| 0 <= j < i ==> reaches_one(#[trigger] &s.domain.buffers@[j]),
+        decreases s.domain.buffers.len() - i,
+    {
+        if let Some(r) = &s.domain.buffers[i].value_range {
+            if exact::cmp(r.hi, one) < 0 {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+proof fn lemma_ones(s: &OpSpec)
     requires
         static_f32(s),
         spec_valid(s),
+        forall|bid: int|
+            0 <= bid < s.domain.buffers@.len() ==> reaches_one(#[trigger] &s.domain.buffers@[bid]),
     ensures
         input_valid(s, &ones(s)),
         forall|c: Cell| #[trigger] coverage::declared(s, c) ==> old_at(&ones(s))(c) == 1real,
@@ -45,17 +83,18 @@ pub proof fn lemma_ones(s: &OpSpec)
     reveal(vstd::arithmetic::power::pow);
     assert(Storage::F32.finite(0x3f800000) && Storage::F32.decode(0x3f800000) == 1real)
         by (compute);
-    assert(input_bits_value_ok(Storage::F32, 0x3f800000, None));
     assert forall|bid: int|
         #![trigger s.domain.buffers@[bid]]
         0 <= bid < s.domain.buffers@.len() implies buffer_input_ok(s, &inp, bid) by {
         lemma_static_f32_shape(s, &inp, bid);
+        let range = s.domain.buffers@[bid].value_range;
+        assert(input_bits_value_ok(Storage::F32, 0x3f800000, range));
         let t = (inp.tensors)(bid as u32);
         assert(t.defined && t.dims == buffer_shape(s, &inp, bid));
         assert forall|p: Shape| inside(t.dims, p) implies input_bits_value_ok(
             Storage::F32,
             #[trigger] (t.at)(p),
-            None,
+            range,
         ) by {}
     }
     assert(domain_assumptions(s, &inp));
@@ -117,6 +156,9 @@ pub(super) fn excludes(guide: &mut Guide, s: &OpSpec, oi: usize, c: Cell) -> (ok
     let Some(v) = guide.reference(s, body, c.index, None) else {
         return false;
     };
+    if !affine::singleton(v) {
+        return false;
+    }
     let x = if let Some(source) = v.variable {
         if !coverage::in_vector(s, source) {
             return false;
@@ -128,7 +170,7 @@ pub(super) fn excludes(guide: &mut Guide, s: &OpSpec, oi: usize, c: Cell) -> (ok
     } else {
         v.bias
     };
-    if !gap::excludes(x, abs_tol) {
+    if !gap::excludes(x, abs_tol) || !ranges_reach_one(s) {
         return false;
     }
     proof {
@@ -209,7 +251,7 @@ pub proof fn lemma_failure(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, oi: in
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verimath_model::CoreDy;
+    use verimath_model::{CoreDy, CoreValueRange};
 
     const CELL: Cell = Cell {
         buffer: 1,
@@ -277,6 +319,39 @@ mod tests {
     }
 
     #[test]
+    fn two_scaled_unit_inputs_reach_the_next_float_not_the_midpoint() {
+        let mut s = increment();
+        let id = |node| ValueId { node, output: 0 };
+        let binary = |binary_op, a, b| Expr::Binary {
+            binary_op,
+            lhs: id(a),
+            rhs: id(b),
+        };
+        s.math.nodes.truncate(3);
+        s.math.nodes.extend([
+            Expr::IntLit { int_val: 1 },
+            binary(BinaryOp::Add, 0, 3),
+            Expr::Read {
+                buf: 0,
+                index: id(4),
+            },
+            binary(BinaryOp::Add, 1, 5),
+            binary(BinaryOp::Mul, 2, 6),
+            Expr::RealLit {
+                real_val: CoreDy { m: 1, e: 0 },
+            },
+            binary(BinaryOp::Add, 8, 7),
+        ]);
+        s.math.outputs[0].body = id(9);
+        let mut guide = Guide::empty();
+        let value = guide.reference(&s, id(9), CELL.index, None).unwrap();
+        assert_eq!(value.run.last, 1);
+        // 1 + (1 + 1)*2^-24 is 0x3f800001. Counting only one term
+        // instead would refute an exactly representable all-ones result.
+        assert!(!excludes(&mut guide, &s, 0, CELL));
+    }
+
+    #[test]
     fn halfway_requires_strict_exclusion_from_the_resolved_budget() {
         let mut s = increment();
         assert!(excludes(&mut Guide::empty(), &s, 0, CELL));
@@ -284,6 +359,43 @@ mod tests {
         assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
         s.numerics.output_tolerance[1] = Some(budget(-25, 1));
         assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
+    }
+
+    #[test]
+    fn every_readable_buffer_must_admit_the_ones_witness() {
+        let mut s = increment();
+        let unit = CoreValueRange {
+            lo: CoreDy { m: -1, e: 0 },
+            hi: CoreDy { m: 2, e: -1 },
+        };
+        let half = CoreValueRange {
+            lo: CoreDy { m: -1, e: -1 },
+            hi: CoreDy { m: 1, e: -1 },
+        };
+        s.domain.buffers[0].value_range = Some(unit);
+        assert!(excludes(&mut Guide::empty(), &s, 0, CELL));
+        s.domain.buffers[0].value_range = Some(half);
+        assert!(supports_static_f32(&s));
+        assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
+
+        s.domain.buffers[0].value_range = None;
+        s.effects.access[1] = Access::InOut;
+        s.domain.buffers[1].value_range = Some(unit);
+        assert!(excludes(&mut Guide::empty(), &s, 0, CELL));
+        s.domain.buffers[1].value_range = Some(half);
+        assert!(supports_static_f32(&s));
+        assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
+    }
+
+    #[test]
+    fn both_signed_zeros_decode_to_a_supported_singleton_not_a_spacing_witness() {
+        let mut s = increment();
+        for bits in [0, 0x80000000] {
+            let zero = super::super::rounding::decode_f32(bits).unwrap();
+            s.domain.buffers[0].value_range = Some(CoreValueRange { lo: zero, hi: zero });
+            assert!(supports_static_f32(&s));
+            assert!(!excludes(&mut Guide::empty(), &s, 0, CELL));
+        }
     }
 
     #[test]

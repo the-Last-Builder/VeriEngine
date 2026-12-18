@@ -35,7 +35,8 @@ pub open spec fn mismatch(s: &OpSpec, oi: int, c: Cell, w: Seq<Cell>, f: Seq<Flo
         &&& inside(buffer_shape(s, &inp, c.buffer as int), p)
         &&& reference_value_defined(Storage::F32, r)
         &&& exists|x: Float| #[trigger]
-            image::value(w, f, c, x) && affine::eval(x.ideal, old_at(&inp)) != value_to_number(r).x
+            image::value(s.domain.buffers@, w, f, c, x) && affine::eval(x.ideal, old_at(&inp))
+                != value_to_number(r).x
     }
 }
 
@@ -51,7 +52,7 @@ fn zero_source(s: &OpSpec, v: Affine) -> (ok: bool)
         return true;
     };
     let b = c.buffer as usize;
-    if !coverage::in_vector(s, c) {
+    if !affine::singleton(v) || !coverage::in_vector(s, c) {
         return false;
     }
     proof {
@@ -90,7 +91,7 @@ pub(super) fn differs(
         || s.math.outputs[oi].target != c.buffer {
         return false;
     }
-    let Some(x) = image::lookup(w, f, c) else {
+    let Some(x) = image::lookup(&s.domain.buffers, w, f, c) else {
         return false;
     };
     let body = s.math.outputs[oi].body;
@@ -110,7 +111,7 @@ pub(super) fn differs(
             lemma_static_f32_index(s, &inp, c.buffer as int, c.index as int);
             let r = eval_expr(s, &inp, seq![c.index as int], Seq::empty(), &body);
             assert(value_to_number(r).x == affine::eval(reference, old_at(&inp)));
-            assert(image::value(w@, f@, c, x));
+            assert(image::value(s.domain.buffers@, w@, f@, c, x));
         }
     }
     true
@@ -149,7 +150,8 @@ pub proof fn lemma_failure(
     let p = seq![c.index as int];
     let r = eval_expr(s, &inp, p, Seq::empty(), &s.math.outputs@[oi].body);
     let x = choose|x: Float| #[trigger]
-        image::value(w, f, c, x) && affine::eval(x.ideal, old_at(&inp)) != value_to_number(r).x;
+        image::value(s.domain.buffers@, w, f, c, x) && affine::eval(x.ideal, old_at(&inp))
+            != value_to_number(r).x;
     if !w.contains(c) {
         // Coverage leaves only protected cells unwritten. They must be readable.
         let b = c.buffer as int;
@@ -242,9 +244,10 @@ mod tests {
         let mut s = increment();
         let other = Cell { index: 0, ..C };
         let one = float::immediate(0x3f800000).unwrap();
-        let identity = float::fma(float::input(X), one, float::immediate(0).unwrap()).unwrap();
+        let identity =
+            float::fma(float::input(X, None), one, float::immediate(0).unwrap()).unwrap();
         let correct = float::fma(
-            float::input(Cell { index: 0, ..X }),
+            float::input(Cell { index: 0, ..X }, None),
             one,
             float::immediate(0x33800000).unwrap(),
         )
@@ -262,7 +265,7 @@ mod tests {
     fn different_sources_can_agree_at_zero() {
         let mut s = increment();
         s.math.outputs[0].body = id(1);
-        let other = float::input(Cell { index: 0, ..X });
+        let other = float::input(Cell { index: 0, ..X }, None);
         assert!(!differs(
             &mut Guide::empty(),
             &s,
@@ -277,8 +280,11 @@ mod tests {
     fn unsupported_projection_or_invalid_source_is_not_evidence() {
         let mut s = increment();
         let w = vec![C];
-        let f = vec![float::input(Cell { index: 2, ..X })];
+        let f = vec![float::input(Cell { index: 2, ..X }, None)];
         assert!(!differs(&mut Guide::empty(), &s, 0, C, &w, &f));
+        let mut x = float::input(X, None);
+        x.ideal = affine::add(x.ideal, f[0].ideal).unwrap();
+        assert!(!differs(&mut Guide::empty(), &s, 0, C, &w, &vec![x]));
         s.math.nodes[3] = Expr::Binary {
             binary_op: BinaryOp::Mul,
             lhs: id(1),
