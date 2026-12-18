@@ -1189,7 +1189,7 @@ def collect_rs_files(
             )
             continue
         for rs_file in sorted(inc_dir.rglob("*.rs")):
-            if any(part in ("target", ".git") for part in rs_file.relative_to(crate_dir).parts):
+            if any(part in ("target", ".git") for part in rs_file.relative_to(inc_dir).parts):
                 continue
             resolved = rs_file.resolve()
             if resolved in resolved_excludes:

@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from audit_core import audit_cuda_links
+from audit_core import TIER_POLICIES, audit_ast_grep_scopes, audit_cuda_links
 
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
@@ -76,6 +76,31 @@ class CudaLinkAudit(unittest.TestCase):
         (self.base / "vstd/target").mkdir()
         (self.base / "vstd/target/output.rs").write_text(CUDA_LINK)
         self.assertEqual(self.scan(), [])
+
+
+class ModelPackageAudit(unittest.TestCase):
+    def test_symlinked_tests_outside_package(self):
+        with TemporaryDirectory() as tmp:
+            package = Path(tmp) / "target" / "package"
+            (package / "src").mkdir(parents=True)
+            (package / "src/lib.rs").write_text("#![forbid(unsafe_code)]\n")
+            shared = package.parent / "shared-tests"
+            shared.mkdir()
+            (package / "tests").symlink_to("../shared-tests", target_is_directory=True)
+            test = shared / "integration.rs"
+            engine = Path(__file__).resolve().parents[1]
+            tier = TIER_POLICIES["model-package"]
+            failures = []
+
+            test.write_text("#[test]\nfn clean() {}\n")
+            audit_ast_grep_scopes(engine, package, "example", tier, failures)
+            self.assertEqual(failures, [])
+
+            test.write_text("#[allow(clippy::disallowed_types)]\nfn forbidden() {}\n")
+            audit_ast_grep_scopes(engine, package, "example", tier, failures)
+            self.assertEqual(len(failures), 1, failures)
+            self.assertIn("ast-grep rule `no-allow-disallowed-lint` failed on ('tests',)", failures[0])
+            self.assertIn("integration.rs", failures[0])
 
 
 if __name__ == "__main__":
