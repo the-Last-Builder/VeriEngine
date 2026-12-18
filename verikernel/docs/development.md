@@ -35,7 +35,7 @@ VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.s
 VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.sh --measure
 ```
 
-The measurement uses the release build and the same frozen inputs in both orders. It reports the median of 15 batches per path, including hint handling, frame reads, checking and emission, not build, authoring, assembly or GPU time. The live scalar result combines 256 dyadics. The independent 32-element result has a short expression that need not traverse that first derivation for every coordinate. The work counters cover reference node visits, not all verification costs.
+The measurement uses the release build and the same frozen inputs in both orders. It reports the median of 15 batches per path, including hint handling, frame reads, checking and emission, not build, authoring, assembly or GPU time. The live scalar result combines 256 dyadics. The independent 32-element result has a short expression that need not traverse that first derivation for every coordinate. The same comparison runs for the full 16 × 8 × 16 contraction on `sm_90a`. Count `sparse_nodes + dense_nodes + expanded_nodes` on both paths: hint processing is work too. These counters cover reference node visits, not all verification costs.
 
 ## Typed PTX from Rust
 
@@ -85,6 +85,16 @@ The [ordinary Rust consumer](../scripts/portable-rust.sh) checks three synchrono
 - A full 16 × 8 × 16 contraction checks 128 outputs against a mathematical fold. It changes A or B fragment order, output placement and the error allowance independently.
 - Two warps exchange a tile and compute `y = x + 16` for `x` in `[-1, 1]` with absolute error at most `2^-10`. Missing publication, one-sided synchronization, missing or aliased rows, corrupted values and early reuse do not pass.
 - A single warp alternates two shared slots across seven generations, including a prologue and drain. It checks the accumulated result, not just the final barrier count. Missing release, a lost generation and a stale drain do not pass.
+
+For example, after `let d = k.mma_sync_bf16_m16n8k16(dst, a, b, c)?;`, the four results of lane zero refer to different output coordinates in a row-major tile of width eight:
+
+```rust
+for (value, cell) in d.into_iter().zip([0, 1, 64, 65]) {
+    k.hint(value).represents(op.math().y, [cell]);
+}
+```
+
+This names physical definitions, not registers at kernel exit. Reversing the order of the four suggestions does not change the observations. Swapping one coordinate leaves the other three usable; swapping all four restores the ordinary projection path. The comparison checks the complete output and emitted PTX independently of this feedback.
 
 These tests exercise verification and checked emission on the CPU. A matching verdict with suggestions does not establish that any suggestion saved proof work. Inspect `Work` separately.
 
