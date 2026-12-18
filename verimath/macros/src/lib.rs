@@ -6,10 +6,11 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
 use quote::{format_ident, quote};
 use syn::{
-    Error, FnArg, Ident, Pat, PathArguments, Result, ReturnType, Signature, Token, Type,
+    Attribute, Error, FnArg, Ident, Pat, PathArguments, Result, ReturnType, Signature, Token, Type,
     Visibility, parenthesized,
     parse::{Parse, ParseStream},
     parse_macro_input, parse_quote,
+    visit_mut::VisitMut,
 };
 
 struct Output {
@@ -47,10 +48,33 @@ impl Parse for Outputs {
     }
 }
 
-struct Function(Visibility, Signature, Tokens);
+struct Function(Vec<Attribute>, Visibility, Signature, Tokens);
 impl Parse for Function {
     fn parse(s: ParseStream<'_>) -> Result<Self> {
-        Ok(Self(s.parse()?, s.parse()?, s.parse()?))
+        Ok(Self(
+            s.call(Attribute::parse_outer)?,
+            s.parse()?,
+            s.parse()?,
+            s.parse()?,
+        ))
+    }
+}
+
+// The interface lives one module below the original signature. Only paths
+// relative to its lexical module change; never visit the Rust body.
+struct InChild;
+
+impl VisitMut for InChild {
+    fn visit_path_mut(&mut self, path: &mut syn::Path) {
+        if let Some(first) = path.segments.first_mut() {
+            if first.ident == "self" {
+                first.ident = Ident::new("super", first.ident.span());
+            } else if first.ident == "super" {
+                let parent = syn::PathSegment::from(first.ident.clone());
+                path.segments.insert(0, parent);
+            }
+        }
+        syn::visit_mut::visit_path_mut(self, path);
     }
 }
 
@@ -63,7 +87,10 @@ fn shape(ty: &mut Type) -> Result<Tokens> {
         && let PathArguments::AngleBracketed(params) = &mut last.arguments
         && params.args.len() == 2
     {
-        let arguments = &params.args;
+        let mut arguments = params.args.clone();
+        for arg in &mut arguments {
+            InChild.visit_generic_argument_mut(arg);
+        }
         let shape = quote!(#arguments);
         params.args.insert(0, parse_quote!('__math));
         return Ok(shape);
@@ -83,7 +110,7 @@ pub fn function(args: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
-fn expand(outputs: Vec<Output>, Function(vis, mut sig, body): Function) -> Result<Tokens> {
+fn expand(outputs: Vec<Output>, Function(attrs, vis, mut sig, body): Function) -> Result<Tokens> {
     if !sig.generics.params.is_empty()
         || sig.generics.where_clause.is_some()
         || sig.unsafety.is_some()
@@ -163,7 +190,7 @@ fn expand(outputs: Vec<Output>, Function(vis, mut sig, body): Function) -> Resul
     let function = &sig.ident;
     let out: Vec<_> = outputs.iter().map(|o| &o.name).collect();
     Ok(quote! {
-        #vis #sig #body
+        #(#attrs)* #vis #sig #body
         #vis mod #function {
             use super::*;
             pub struct Tensors {
@@ -199,7 +226,7 @@ fn expand(outputs: Vec<Output>, Function(vis, mut sig, body): Function) -> Resul
             pub fn freeze(__tensors: Tensors, contract: ::verimath::Contract) -> ::verimath::Result<::verimath::Frozen<Definition>> {
                 ::verimath::definition::define(contract, |__module| {
                     #(let #args = __module.input(__tensors.#names)?;)*
-                    let #pattern = #function(#(#args.0),*);
+                    let #pattern = super::#function(#(#args.0),*);
                     Ok(Definition { #(#names: #args.1,)* #(#writes,)* })
                 })
             }

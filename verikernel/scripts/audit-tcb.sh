@@ -140,6 +140,19 @@ def require(condition, error):
     if not condition:
         sys.exit(f"TCB AUDIT FAILED: {error}")
 
+for name in (author, macros):
+    root = roots[name]
+    conf = root / "clippy.toml"
+    require(conf.is_file() and not (root / ".clippy.toml").exists(), f"{root}: missing or ambiguous author lint policy")
+    policy = tomllib.loads(conf.read_text())
+    for kind, paths_required in {
+        "disallowed-types": {"std::collections::HashMap", "std::collections::HashSet", "std::hash::RandomState",
+                             "std::collections::hash_map::RandomState", "std::time::Instant", "std::time::SystemTime"},
+        "disallowed-methods": {"std::time::Instant::now", "std::time::SystemTime::now", "std::time::SystemTime::elapsed"},
+    }.items():
+        paths_present = {entry["path"] for entry in policy.get(kind, [])}
+        require(paths_required <= paths_present, f"{conf}: incomplete author lint policy for {kind}")
+
 inventory = (core, core.parent / "verimath", roots[dsl], roots[sim])
 physical = {m for root in inventory for m in root.rglob("Cargo.toml")}
 expected = {root / "Cargo.toml" for root in paths}
@@ -248,7 +261,7 @@ for name, root in roots.items():
         if (name, key) == (cli, "serde_json"):
             expected_features = {"float_roundtrip", "raw_value"}
         if (name, key) == (macros, "syn"):
-            expected_features = {"full", "parsing", "printing", "proc-macro"}
+            expected_features = {"full", "parsing", "printing", "proc-macro", "clone-impls", "visit-mut"}
         if name == macros:
             require(dep["req"] == ("^2" if key == "syn" else "^1"),
                     f"{manifest}: unexpected macro dependency version: {dep}")

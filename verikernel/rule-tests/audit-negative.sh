@@ -171,6 +171,14 @@ reject_edge ../verimath/model verikernel-model dev-dependencies
 reject_edge format verimath-check dev-dependencies
 reject_edge check verikernel-dsl dev-dependencies
 
+mv ../verimath/api/clippy.toml "$tmp/original"
+reject 'missing or ambiguous author lint policy'
+mv "$tmp/original" ../verimath/api/clippy.toml
+cp ../verimath/macros/clippy.toml "$tmp/original"
+sed -i '/::Instant::now/d' ../verimath/macros/clippy.toml
+reject 'incomplete author lint policy for disallowed-methods'
+mv "$tmp/original" ../verimath/macros/clippy.toml
+
 cp ../verimath/macros/Cargo.toml "$tmp/original"
 sed -i 's/^proc-macro = true/proc-macro = false/' ../verimath/macros/Cargo.toml
 reject 'custom target'

@@ -175,3 +175,76 @@ fn reject_shape_conflicts_and_misplaced_storage_contracts() {
         Some(Error::InvalidInputPolicy)
     );
 }
+
+mod scoped {
+    use verimath::{Int as Index, Real as Element};
+    const RANK: usize = 1;
+
+    pub mod inner {
+        use verimath::{CoreDy, Value, function};
+        type Here = super::Element;
+
+        #[function(outputs(y))]
+        /// A callable with the same name as the generated constructor.
+        #[inline]
+        pub fn freeze(
+            x: Value<super::Element, { super::RANK }>,
+            a: Value<self::Here, 1>,
+            bias: Value<super::Element, 0>,
+        ) -> Value<self::Here, 1> {
+            bias.broadcast_like(x + a)
+        }
+
+        #[function(outputs(y))]
+        pub fn contract(x: Value<Here, 1>, a: Value<Here, 1>) -> Value<Here, 1> {
+            (x + a).dyadic_like(CoreDy { m: 1, e: -2 })
+        }
+
+        #[function(outputs(y))]
+        pub fn integer(
+            x: Value<super::Index, 1>,
+            a: Value<super::Index, 1>,
+        ) -> Value<super::Index, 1> {
+            (x + a).integer_like(7)
+        }
+    }
+}
+
+#[test]
+fn shape_sources_propagate_errors_across_broadcasts_and_literals() {
+    use scoped::inner::{contract, freeze, integer};
+    let policy = Contract::exact_bits();
+    let x = Tensor::f32([3]);
+    let wrong = Some(Error::Shape {
+        axis: 0,
+        expected: 3,
+        actual: 4,
+    });
+    let inputs = |a| freeze::Tensors {
+        x,
+        a,
+        bias: Tensor::f32([]),
+        y: x,
+    };
+    let projected = freeze::freeze(inputs(x), policy).unwrap();
+    projected.with(|p| assert_eq!(p.math().bias.id(), p.math().y.id()));
+    let a = Tensor::f32([4]);
+    assert_eq!(freeze::freeze(inputs(a), policy).err(), wrong);
+    assert_eq!(
+        contract::freeze(contract::Tensors { x, a, y: x }, policy).err(),
+        wrong
+    );
+    let i = |n| Tensor::new(Storage::U32, [n]);
+    assert_eq!(
+        integer::freeze(
+            integer::Tensors {
+                x: i(3),
+                a: i(4),
+                y: i(3)
+            },
+            policy
+        )
+        .err(),
+        wrong
+    );
+}

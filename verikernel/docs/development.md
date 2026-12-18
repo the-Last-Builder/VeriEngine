@@ -35,14 +35,14 @@ VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.s
 
 ## Formatting and generated API
 
-The five verified roots use `verusfmt`; do not run workspace-wide `cargo fmt` over them. The ordinary Rust crates (`cli`, `tools/ptx-dsl`, `tools/ptx-sim`) use package-scoped `cargo fmt`.
+The five verified roots use `verusfmt`; do not run workspace-wide `cargo fmt` over them. The ordinary Rust crates (`verimath`, `verimath-macros`, `cli`, `tools/ptx-dsl`, `tools/ptx-sim`) use package-scoped `cargo fmt`.
 
 ```bash
 ./script/verify exec bash -lc '
   cd verikernel &&
   find ../verimath/{model,check}/src {model,format,check}/src \
     -name "*.rs" -exec verusfmt --check {} + &&
-  cargo fmt -p verikernel-cli -p verikernel-dsl -p verikernel-sim -- --check
+  cargo fmt -p verimath -p verimath-macros -p verikernel-cli -p verikernel-dsl -p verikernel-sim -- --check
 '
 ```
 

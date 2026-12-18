@@ -113,7 +113,7 @@ where
 impl<'m, D> Value<'m, D, 0> {
     /// A scalar has no coordinate dependencies. Broadcasting does not copy its definition.
     pub fn broadcast_like<T, const R: usize>(self, like: Value<'m, T, R>) -> Value<'m, D, R> {
-        Value::new(self.module, like.shape, self.id)
+        Value::new(self.module, like.shape, like.id.and(self.id))
     }
 }
 
@@ -146,7 +146,8 @@ impl<'m, const R: usize> Value<'m, Int, R> {
         Self::new(
             self.module,
             self.shape,
-            self.module.push(Expr::IntLit { int_val }),
+            self.id
+                .and_then(|_| self.module.push(Expr::IntLit { int_val })),
         )
     }
 }
@@ -171,7 +172,8 @@ impl<'m, const R: usize> Value<'m, Real, R> {
         Self::new(
             self.module,
             self.shape,
-            self.module.push(Expr::RealLit { real_val }),
+            self.id
+                .and_then(|_| self.module.push(Expr::RealLit { real_val })),
         )
     }
 }
