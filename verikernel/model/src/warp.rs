@@ -16,6 +16,7 @@ use vstd::prelude::*;
 
 mod controls;
 pub mod matrix;
+pub mod product;
 pub mod rounds;
 pub mod shuffle;
 

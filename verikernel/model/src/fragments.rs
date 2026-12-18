@@ -243,14 +243,22 @@ pub proof fn lemma_mma_total(arch: TargetArch, inst: KernelInst, r: WarpBank, f:
     }
 }
 
+/// Keep the per-cell witness local so the outer coordinate quantifier can
+/// instantiate on the dot itself, before any candidate word is known.
+pub open spec fn mma_cell_feasible(arch: TargetArch, dot: Bf16Dot) -> bool {
+    exists|d: u32| dot.permits(arch, d)
+}
+
 /// Independent choices for the 128 cells compose because the D slots are disjoint and
 /// the source banks are a snapshot. This construction is a proof, not a rounding policy.
 pub proof fn lemma_mma_cells_compose(arch: TargetArch, inst: KernelInst, r: WarpBank, f: WarpBank)
     requires
         mma_operands(inst, r, f),
         forall|row: int, col: int|
-            0 <= row < 16 && 0 <= col < 8 ==> exists|d: u32|
-                (#[trigger] mma_dot(inst, r, f, row, col)).permits(arch, d),
+            0 <= row < 16 && 0 <= col < 8 ==> mma_cell_feasible(
+                arch,
+                #[trigger] mma_dot(inst, r, f, row, col),
+            ),
     ensures
         exists|w| mma_writes(arch, inst, r, f, w),
         !mma_sync(arch, inst, r, f, MmaResult::Unsupported),
@@ -280,7 +288,7 @@ pub proof fn lemma_mma_cells_compose(arch: TargetArch, inst: KernelInst, r: Warp
     } by {
         lemma_lane_coverage(lane, i, 0);
         let (row, col) = cd_coord(lane, i);
-        assert(mma_dot(inst, r, f, row, col).a.len() == 16);
+        assert(mma_cell_feasible(arch, mma_dot(inst, r, f, row, col)));
         assert(exists|d: u32| mma_dot(inst, r, f, row, col).permits(arch, d));
     }
     assert(mma_writes(arch, inst, r, f, writes));
