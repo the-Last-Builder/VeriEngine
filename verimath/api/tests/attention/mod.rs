@@ -136,12 +136,29 @@ mod tests {
             let decl = &spec.domain.buffers[b];
             assert_eq!(decl.dtype, Storage::Bf16);
             assert!(matches!(decl.shape.as_slice(), [Extent::Const { val }] if *val == len));
-            assert_eq!(decl.value_range, (b < 3).then_some(RANGE));
+            assert_eq!(
+                decl.value_range,
+                (b < 3).then_some(CoreValueRange {
+                    lo: CoreDy { m: -1, e: 0 },
+                    hi: CoreDy { m: 1, e: 0 },
+                })
+            );
         }
         assert_eq!(spec.numerics.mode, Mode::ExactAlgebraic);
         assert_eq!(spec.numerics.min_acc_dtype, Storage::F32);
         assert!(spec.numerics.require_finite);
-        assert_eq!(spec.numerics.default_tolerance, Some(POLICY));
+        // Freeze the largest multiple of 2^-54 below 1/20, not a rounded f64.
+        assert_eq!(
+            spec.numerics.default_tolerance,
+            Some(TolerancePolicy::Bounded {
+                abs_tol: CoreDy {
+                    m: (1_i128 << 54) / 20,
+                    e: -54,
+                },
+                rel_tol: CoreDy { m: 0, e: 0 },
+                scale: ToleranceScale::Exact,
+            })
+        );
         assert_eq!(spec.numerics.output_tolerance, [None; 4]);
         assert_eq!(spec.math.outputs.len(), 1);
         assert_eq!(spec.math.outputs[0].body, o);
@@ -187,7 +204,14 @@ mod tests {
             (value, index)
         };
         let int = |id, int_val| assert_eq!(node(id), Expr::IntLit { int_val });
-        let zero = |id| assert_eq!(node(id), Expr::RealLit { real_val: ZERO });
+        let zero = |id| {
+            assert_eq!(
+                node(id),
+                Expr::RealLit {
+                    real_val: CoreDy { m: 0, e: 0 }
+                }
+            )
+        };
         let sum_term = |id, end| {
             let Expr::Fold { init, lo, hi, step } = node(id) else {
                 panic!("expected fold")
