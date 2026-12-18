@@ -21,6 +21,22 @@ pub ghost struct Access {
     pub writes: Map<int, (u16, real)>,
 }
 
+/// A single attempted half anywhere in the row is enough. Compare byte
+/// addresses before narrowing; the last aligned row ends at 2^32.
+pub open spec fn row_starts(e: Option<Access>) -> Set<u32> {
+    match e {
+        None => Set::empty(),
+        Some(t) => {
+            let touched = t.reads.union(t.writes.dom());
+            Set::range(0u32, u32::MAX).filter(
+                |a: u32|
+                    a % 16 == 0 && exists|v: int| #[trigger]
+                        touched.contains(v) && a as int <= v < a as int + 16,
+            )
+        },
+    }
+}
+
 /// Addresses are independent of data availability. Even a faulting load
 /// cannot hide an overlap by failing the initialization check first.
 pub open spec fn footprint_at(inst: KernelInst, pre: WarpState) -> (Set<int>, Set<int>) {

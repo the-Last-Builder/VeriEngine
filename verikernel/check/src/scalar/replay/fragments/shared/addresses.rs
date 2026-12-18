@@ -36,7 +36,7 @@ pub proof fn lemma_base(l: &CoreLaunch, p: Placement, key: Key)
     lemma_bound_region(l, p, key.0, r);
 }
 
-proof fn lemma_distinct(l: &CoreLaunch, p: Placement, a: Key, b: Key)
+pub proof fn lemma_distinct(l: &CoreLaunch, p: Placement, a: Key, b: Key)
     requires
         valid(l, p, a),
         valid(l, p, b),
