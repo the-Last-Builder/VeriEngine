@@ -15,6 +15,7 @@ use crate::operational::*;
 use vstd::prelude::*;
 
 mod controls;
+pub mod rounds;
 pub mod shuffle;
 
 verus! {
