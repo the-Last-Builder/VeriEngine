@@ -103,7 +103,7 @@ allowed = {
     math: {"vstd"},
     arithmetic: {"vstd", math},
     kernel: {"vstd", math},
-    encoding: {"vstd", kernel},
+    encoding: {"vstd", kernel, math},
     checker: {"vstd", math, arithmetic, kernel, encoding},
     cli: {math, kernel, "clap", "syn"} | serde,
     dsl: set(),

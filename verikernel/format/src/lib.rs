@@ -1,4 +1,4 @@
-//! Verified structural lowering and PTX byte encoding, not a kernel verdict.
+//! Verified frozen launch format, structural lowering and PTX byte encoding, not a kernel verdict.
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg_attr(
@@ -21,5 +21,11 @@
 )]
 
 pub mod emit;
+pub mod launch;
+pub mod operator;
+mod wire;
 
 pub use emit::{encode_ptx, lower_ptx, EmitError};
+pub use launch::{freeze_launch, read_launch};
+pub use operator::{freeze_spec, read_spec};
+pub use wire::WireError;
