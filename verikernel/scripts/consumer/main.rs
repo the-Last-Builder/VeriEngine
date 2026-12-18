@@ -1701,7 +1701,14 @@ fn barrier_guard(candidate: &Submission) -> usize {
     let barrier = m
         .lines
         .iter()
-        .position(|line| matches!(line, FlatPtxLine::Inst { inst: KernelInst::BarSync }))
+        .position(|line| {
+            matches!(
+                line,
+                FlatPtxLine::Inst {
+                    inst: KernelInst::BarSync
+                }
+            )
+        })
         .unwrap();
     m.lines[..barrier]
         .iter()
