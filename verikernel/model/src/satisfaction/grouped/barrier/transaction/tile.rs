@@ -10,6 +10,7 @@ use verimath_model::opspec::{OpSpec, Storage};
 pub mod binding;
 mod controls;
 pub mod footprint;
+pub mod payload;
 
 verus! {
 
