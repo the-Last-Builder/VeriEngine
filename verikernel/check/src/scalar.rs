@@ -1223,7 +1223,7 @@ mod tests {
         assert_eq!(attempt(&[late; 65]).issue, Some(Issue::Oversized));
         // A change in source location affects the program even though it does not affect PTX.
         let KernelStmt::Inst { site_id, .. } = &mut p.body[0] else {
-            unreachable!()
+            panic!("expected an instruction at the changed source location")
         };
         *site_id += 1000;
         let moved = freeze_program(&p).unwrap();
@@ -1245,7 +1245,7 @@ mod tests {
             ..
         } = &mut p.body[12]
         else {
-            unreachable!()
+            panic!("expected the final output store")
         };
         *val_f = RegF32 { id: 0 };
         let wrong_store = freeze_program(&p).unwrap();

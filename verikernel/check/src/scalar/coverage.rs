@@ -132,14 +132,14 @@ pub fn record(s: &OpSpec, writes: &mut Vec<Cell>, cell: Cell, is_write: bool) ->
     }
     let access = s.effects.access[b];
     if !is_write {
-        return matches!(access, Access::In | Access::InOut);
-    }
-    if matches!(access, Access::In) || (cell.index == 0 && s.effects.null_slot_protected[b])
+        matches!(access, Access::In | Access::InOut)
+    } else if matches!(access, Access::In) || (cell.index == 0 && s.effects.null_slot_protected[b])
         || contains(writes, cell) {
-        return false;
+        false
+    } else {
+        writes.push(cell);
+        true
     }
-    writes.push(cell);
-    true
 }
 
 pub open spec fn covered(s: &OpSpec, writes: Seq<Cell>) -> bool {
