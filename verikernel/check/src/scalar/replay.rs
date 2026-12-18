@@ -30,6 +30,7 @@ pub(super) mod issue_memory;
 pub(super) mod arrival;
 mod shuffle;
 pub(super) mod numerical;
+pub mod witness;
 
 verus! {
 
