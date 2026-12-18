@@ -26,6 +26,7 @@ pub mod image;
 pub mod gap;
 pub mod rounding;
 pub mod registers;
+pub mod spacing;
 
 verus! {
 
