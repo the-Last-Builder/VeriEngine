@@ -223,7 +223,7 @@ pub(in crate::scalar::replay) proof fn lemma_step(
     keys: Seq<Key>,
 )
     requires
-        before.bound(l, p, s.b, s.pre),
+        before.memory(l, p, s.b, s.pre),
         s.issued_at(l, p, q),
         observed(before, mid, s.rounds, s.g, s.n, s.pc, s.b.lines[s.pc as int], a),
         applied(mid, after, a, keys),
@@ -234,7 +234,7 @@ pub(in crate::scalar::replay) proof fn lemma_step(
             &&& line is Inst && (op is StMatrixX4B16 || op is LdMatrixX4B16 || issue(op))
         },
     ensures
-        after.bound(l, p, s.b, run::record(s.b, s.pre, s.g as int, s.y)),
+        after.memory(l, p, s.b, run::record(s.b, s.pre, s.g as int, s.y)),
 {
     hide(stamped);
     hide(dispatch::apply);
