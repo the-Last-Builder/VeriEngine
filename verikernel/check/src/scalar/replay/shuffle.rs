@@ -139,6 +139,7 @@ pub(super) proof fn lemma_exchange(
         shuffle_ready(lines, pre),
         shuffle_step(lines, pre) is Some,
         ideal_shuffle_step(lines, pre, ideals) is Some,
+        forall|l: int| 0 <= l < 32 ==> (#[trigger] after[l]).addr == before[l].addr,
         ({
             let post = shuffle_step(lines, pre)->Some_0;
             let next = ideal_shuffle_step(lines, pre, ideals)->Some_0;
