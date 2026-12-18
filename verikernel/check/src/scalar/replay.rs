@@ -36,6 +36,7 @@ pub mod retirement;
 pub(super) mod service;
 mod shuffle;
 pub mod witness;
+pub(super) mod writeback;
 
 verus! {
 
