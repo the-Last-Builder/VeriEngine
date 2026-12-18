@@ -32,5 +32,21 @@ cargo metadata --offline --format-version=1 >/dev/null
 case ${1-} in
     '') cargo run --offline --locked --target-dir "$tmp/target" ;;
     --measure) cargo run --release --offline --locked --target-dir "$tmp/target" -- --measure ;;
-    *) echo 'usage: portable-rust.sh [--measure]' >&2; exit 2 ;;
+    --assemble)
+        mkdir panels
+        cargo run --offline --locked --target-dir "$tmp/target" -- --assemble
+        # Require every expected artifact. A missing target must fail, not
+        # disappear from a glob or be assembled for a fallback architecture.
+        for storage in F32 Bf16; do
+            for kernel in mma.sm_90 mma.sm_90a mma.sm_120 mma.sm_120a wgmma.sm_90a; do
+                arch=${kernel#*.}
+                file=panels/${kernel%%.*}.$storage.$arch.ptx
+                grep -Fqx ".target $arch" "$file"
+                echo "Assembling $file"
+                ptxas -arch="$arch" --warn-on-spills --warn-on-local-memory-usage \
+                    --warning-as-error -v -o /dev/null "$file"
+            done
+        done
+        ;;
+    *) echo 'usage: portable-rust.sh [--measure|--assemble]' >&2; exit 2 ;;
 esac

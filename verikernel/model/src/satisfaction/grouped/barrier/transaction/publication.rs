@@ -1,8 +1,8 @@
 //! Publication of one fresh CTA mbarrier to the async proxy. The caller
 //! must bind the initial live snapshot, vacant storage and schedule slices
 //! to its execution, including exclusion of outstanding asynchronous writers.
-//! Dispatch does not yet execute init or TMA: the endpoints here are an
-//! actual init round and an eligible request fetch, not a completed copy.
+//! Dispatch does not execute init or TMA. `producer` lifts issue separately
+//! from publication; neither step completes a copy.
 use super::*;
 use crate::geometry::*;
 use crate::satisfaction::grouped::{
@@ -22,6 +22,7 @@ use verimath_model::opspec::{semantics::InputState, OpSpec};
 
 mod controls;
 pub mod frame;
+pub mod producer;
 
 verus! {
 

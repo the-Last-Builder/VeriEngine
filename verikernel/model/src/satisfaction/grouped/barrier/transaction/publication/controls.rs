@@ -8,6 +8,8 @@ use std::sync::Arc;
 use tile::binding::*;
 use verimath_model::opspec::{semantics::*, Extent, Storage};
 
+mod elected;
+
 verus! {
 
 spec fn example(l: &CoreLaunch) -> bool {

@@ -25,12 +25,13 @@ Use the recipes, not repeated `cargo verus` commands in a reused build directory
 
 A separate Rust 2024 package can depend by path on `verimath/{model,check}` and `verikernel/{model,format,check}` in this checkout. Cargo fetches the pinned Verus support libraries from crates.io. Use `verikernel_model::{launch::CoreLaunch, KernelProgram}`, `verikernel_format::encode_ptx` and `verikernel_check::bind_ptx` on the CPU. No local Verus installation, Z3, CUDA or GPU is needed. Compiling and running these functions does not prove the program correct or authorize assembly.
 
-The [external consumer test](../scripts/portable-rust.sh) creates a private project and fresh build directory. It exercises positive and negative rounding cases through `verimath_check::numerics::rounding`, checks the exact canonical bytes of an F32 copy, accepts those bytes and rejects an extra trailing byte. It also exercises the public scalar decision, compares work on two live outputs and requires identical checked PTX with or without hints. The [mixed copy](../scripts/consumer/main.rs) uses `Tensor::bf16` and `Tensor::f32` on opposite ports of the same identity function. Use two bytes per BF16 index and four per F32 index. Widening meets zero absolute tolerance; narrowing a bounded input needs a rounding allowance. The audit runs it automatically. To run it alone with the repository's Rust toolchain:
+The [external consumer test](../scripts/portable-rust.sh) creates a private project and fresh build directory. It exercises positive and negative rounding cases through `verimath_check::numerics::rounding`, checks the exact canonical bytes of an F32 copy, accepts those bytes and rejects an extra trailing byte. It also exercises the public scalar decision, compares work on two live outputs and requires identical checked PTX with or without hints. The [mixed copy](../scripts/consumer/main.rs) uses `Tensor::bf16` and `Tensor::f32` on opposite ports of the same identity function. Use two bytes per BF16 index and four per F32 index. Widening meets zero absolute tolerance; narrowing a bounded input needs a rounding allowance. The audit uses `--assemble`: it also assembles the exact checked F32 and BF16 counted MMA programs on all four targets and the two six-panel WGMMA programs on `sm_90a`. A missing program, a mismatched target, local memory use or a register spill fails the check. This requires `ptxas`, not a GPU. The default consumer still needs only Rust:
 
 ```bash
 # Populate the Cargo cache once if needed.
 VERIENGINE_ONLINE=1 ./script/verify exec cargo fetch --locked
 VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.sh
+VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.sh --assemble
 # Optional CPU measurement, not an acceptance threshold:
 VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.sh --measure
 ```
@@ -84,7 +85,7 @@ For `k.mma_sync_bf16_m16n8k16(d, a, b, c)?` use four destination registers, four
 
 For a partial tile, never mask an invalid load after the fact. The [public consumer](../scripts/consumer/main.rs) loads the last valid element of each row at K=17 and uses `k.selp_f32(dst, element, zero, active)?` to zero the unused lanes before packing. Both operands must be defined. This preserves a common PC at the next MMA. A lane-divergent loop reaching the MMA is not interchangeable with that proof. At K=32 the same two-input formula covers either order of the two adjacent 16-term segments; the real sum may regroup, but the physical bound follows the actual C chain.
 
-`counted_product` uses that same K=32 specification and launch with one static MMA inside `while_lt_u32`. Start four distinct F32 carries at zero and advance both operand panels by `16 * 4` bytes at the backedge. To suggest four live-outs, bind the fresh moves from the returned carries, not the body definitions. Changing the operand stride to zero repeats the first panel and fails the ideal comparison even with those suggestions.
+`counted_product` uses that same K=32 specification and launch with one static MMA inside `while_lt_u32`. Start four distinct F32 carries at zero. Advance both operand panels by `16 * 2` bytes for BF16 ports or `16 * 4` bytes for F32 ports, even though accumulation uses F32 in both cases. The K=17 masked tail, reversed K=32 panels and counted product use the same formulas and absolute budgets for either storage type. To suggest four live-outs, bind the fresh moves from the returned carries, not the body definitions. Changing the operand stride to zero repeats the first panel and fails the ideal comparison even with those suggestions.
 
 The [ordinary Rust consumer](../scripts/consumer/main.rs) checks three synchronous examples on all four target tags, with and without suggestions:
 
@@ -114,7 +115,7 @@ A controlling branch must agree on each visit across the participants of the ins
 
 Use `k.hint(d[0]).represents(op.math().y, [0])` for a top-level destination that denotes that output coordinate in the leader’s lane zero. Check that the suggestion is reused and the emitted bytes match. The [consumer](../scripts/consumer/warpgroup.rs) requires fewer projection visits on the matrix product. An identity copy can reuse a coordinate without reducing the total visit count.
 
-`ring_submission` fills slot zero before the loop. Each iteration issues from one slot while filling the other, then waits and synchronizes before swapping roles. The loop advances by 32 along K; the drain consumes the two final panels. A reused descriptor is not evidence that the new contents have been published. Check the [ordering diagnostics](architecture.md#warpgroup-ordering) at the reached instruction, not just the final bytes.
+`ring_submission` fills slot zero before the loop. Each iteration issues from one slot while filling the other, then waits and synchronizes before swapping roles. The loop advances by 32 along K; the drain consumes the two final panels. The same six-panel schedule runs with F32 or BF16 global tensors. Only global addressing and conversions change; shared descriptors always refer to BF16 halves. A reused descriptor is not evidence that the new contents have been published. Check the [ordering diagnostics](architecture.md#warpgroup-ordering) at the reached instruction, not just the final bytes.
 
 ## Formatting and generated API
 

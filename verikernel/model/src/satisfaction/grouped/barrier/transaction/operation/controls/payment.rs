@@ -33,7 +33,7 @@ proof fn replay(g: Projection, a: Fetch, q: Request)
             let h = history_of(a);
             let pre = h.take(3);
             let x = reached(g, pre)->Some_0;
-            &&& complete(g, h) && reached(g, pre) == Some(x)
+            &&& complete(g, h) && funded(g, pre) && reached(g, pre) == Some(x)
             &&& x.phase.generation == 0 && x.phase.debt == 1 && x.phase.pending == 0
                 && x.phase.observed
             &&& x.loads[0].due == set_int_range(15, 16) && credit::outstanding(x.loads) == 1
@@ -71,15 +71,19 @@ proof fn replay(g: Projection, a: Fetch, q: Request)
     let pre = h.take(3);
     assert(pre.drop_last() =~= expect);
     let z = reached(g, pre)->Some_0;
-    assert(reached(g, pre) == Some(z) && z.phase.debt == 1);
+    reveal_with_fuel(suffix, 3);
+    assert(funded(g, expect));
+    let partial = progress::lemma_advance(g, expect, y, f);
+    assert(expect.push(Step::Complete(f)) =~= pre);
+    assert(partial == z && z.phase.debt == 1);
     assert(z.loads[0].due =~= last.bytes);
     assert(!credit::enabled(z, f)) by {
         assert(f.bytes.contains(0) && !z.loads[0].due.contains(0));
     }
     assert(credit::enabled(z, last));
-    assert(h.drop_last() =~= pre);
-    assert(reached(g, h) is Some);
-    reveal_with_fuel(suffix, 5);
+    let finish = progress::lemma_advance(g, pre, z, last);
+    assert(h =~= pre.push(Step::Complete(last)));
+    assert(credit::outstanding(finish.loads) == 0);
     assert(complete(g, h));
     let cut = lemma_prefix(g, h, 3);
     assert(cut == z && credit::outstanding(z.loads) == 1);
@@ -123,6 +127,23 @@ pub(super) proof fn split(g: Projection, a: Fetch, q: Request) -> (h: Seq<Step>)
     assert(spec_state_well_formed(retry));
     assert(resolve_target(&g.launch, g.placement, retry, target()) == Some(144int));
     assert(resolve_parity(retry, parity()) == Some(0int));
+    let visit = reuse::Visit {
+        history: h.take(3),
+        ctx: a.ctx(),
+        pre: retry,
+        target: target(),
+        parity: parity(),
+        pred: pred(),
+    };
+    assert(visit.waiting(g));
+    let paid = progress::lemma_ready(g, visit);
+    assert(paid.len() == 4) by {
+        if paid.len() == 3 {
+            assert(paid =~= h.take(3));
+            lemma_close(g, paid);
+            assert(false);
+        }
+    }
     let y = lemma_paid(g, a, q, h);
     assert(y.loads[0].ticket == fragment(a, 15, 16).ticket && y.loads[0].pc == 9);
     assert(y.loads[0].request == q && y.loads[0].due == Set::<int>::empty());

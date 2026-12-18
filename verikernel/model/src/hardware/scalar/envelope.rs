@@ -7,6 +7,7 @@ use verimath_model::analysis::{self, limits, ring};
 
 pub mod bin;
 mod controls;
+pub mod normalization;
 
 verus! {
 

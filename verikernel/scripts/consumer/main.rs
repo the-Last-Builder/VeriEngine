@@ -8,7 +8,7 @@ use verikernel_check::{Verdict, Violation, Work, bind_ptx, verify};
 use verikernel_format::encode_ptx;
 use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr, TargetArch};
 use verikernel_model::{KernelInst, KernelProgram, KernelStmt, Reg64, RegF32};
-use verimath::{Contract, Real, Tensor, TolerancePolicy, ToleranceScale, Value, function};
+use verimath::{Contract, Real, Storage, Tensor, TolerancePolicy, ToleranceScale, Value, function};
 use verimath_check::numerics::rounding::{inverse_log_rounds_to, inverse_sqrt_rounds_to};
 use verimath_model::{CoreDy, CoreValueRange};
 
@@ -1012,14 +1012,14 @@ fn contraction(target: TargetArch, layout: TileLayout, tol: Contract) -> Submiss
     .unwrap()
 }
 
-fn chained(target: TargetArch, depth: u32, layout: TileLayout) -> Submission {
+fn chained(target: TargetArch, depth: u32, layout: TileLayout, storage: Storage) -> Submission {
     let r = CoreValueRange {
         lo: CoreDy { m: -1, e: -3 },
         hi: CoreDy { m: 1, e: -3 },
     };
-    let a = Tensor::f32([16 * u64::from(depth)]).range(r);
-    let b = Tensor::f32([8 * u64::from(depth)]).range(r);
-    let y = Tensor::f32([128]);
+    let a = Tensor::new(storage, [16 * u64::from(depth)]).range(r);
+    let b = Tensor::new(storage, [8 * u64::from(depth)]).range(r);
+    let y = Tensor::new(storage, [128]);
     let launch = Launch {
         entry: "product",
         target,
@@ -1067,36 +1067,77 @@ fn chained(target: TargetArch, depth: u32, layout: TileLayout) -> Submission {
     }
 }
 
+fn element_bytes(storage: Storage) -> u32 {
+    match storage {
+        Storage::Bf16 => 2,
+        Storage::F32 => 4,
+        _ => unreachable!("unsupported matrix storage"),
+    }
+}
+
+fn read_element<'k>(
+    k: &mut verikernel::Kernel<'k>,
+    storage: Storage,
+    reg: verikernel::Reg<'k, RegF32>,
+    addr: verikernel::Def<'k, Reg64>,
+) -> verikernel::Result<verikernel::Def<'k, RegF32>> {
+    match storage {
+        Storage::Bf16 => k.ld_global_bf16_to_f32(reg, addr),
+        Storage::F32 => k.ld_global_f32(reg, addr),
+        _ => unreachable!("unsupported matrix storage"),
+    }
+}
+
+fn write_element<'k>(
+    k: &mut verikernel::Kernel<'k>,
+    storage: Storage,
+    addr: verikernel::Def<'k, Reg64>,
+    value: verikernel::Def<'k, RegF32>,
+) -> verikernel::Result<()> {
+    match storage {
+        Storage::Bf16 => k.st_global_f32_as_bf16(addr, value),
+        Storage::F32 => k.st_global_f32(addr, value),
+        _ => unreachable!("unsupported matrix storage"),
+    }
+}
+
 // Pack a lane's K pair in each half of a 16-wide panel.
 fn panel<'k>(
     k: &mut verikernel::Kernel<'k>,
+    storage: Storage,
     base: verikernel::Def<'k, Reg64>,
     offset: verikernel::Def<'k, Reg64>,
 ) -> verikernel::Result<[Word<'k>; 2]> {
+    let size = u64::from(element_bytes(storage));
     let (start, addr) = (k.rd()?, k.rd()?);
     let start = k.add_u64(start, base, offset)?;
     let (lo, hi) = (k.f32()?, k.f32()?);
     let mut pack = |at| -> verikernel::Result<_> {
         let p = k.add_u64_imm(addr, start, at)?;
-        let low = k.ld_global_f32(lo, p)?;
-        let q = k.add_u64_imm(addr, p, 4)?;
-        let high = k.ld_global_f32(hi, q)?;
+        let low = read_element(k, storage, lo, p)?;
+        let q = k.add_u64_imm(addr, p, size)?;
+        let high = read_element(k, storage, hi, q)?;
         let word = k.r()?;
         k.cvt_rn_bf16x2_f32(word, high, low)
     };
-    Ok([pack(0)?, pack(8 * 4)?])
+    Ok([pack(0)?, pack(8 * size)?])
 }
 
-fn counted_product(target: TargetArch, k_stride_bytes: u32, suggest: bool) -> Submission {
+fn counted_product(
+    target: TargetArch,
+    storage: Storage,
+    k_stride_bytes: u32,
+    suggest: bool,
+) -> Submission {
     let r = CoreValueRange {
         lo: CoreDy { m: -1, e: -3 },
         hi: CoreDy { m: 1, e: -3 },
     };
     let spec = product32::freeze(
         product32::Tensors {
-            a: Tensor::f32([16 * 32]).range(r),
-            b: Tensor::f32([8 * 32]).range(r),
-            y: Tensor::f32([128]),
+            a: Tensor::new(storage, [16 * 32]).range(r),
+            b: Tensor::new(storage, [8 * 32]).range(r),
+            y: Tensor::new(storage, [128]),
         },
         budget(-7),
     )
@@ -1108,6 +1149,8 @@ fn counted_product(target: TargetArch, k_stride_bytes: u32, suggest: bool) -> Su
         block: [32, 1, 1],
     };
     build(&spec, launch, |k, op| {
+        let storage = op.ports().a.storage();
+        let width = element_bytes(storage);
         let (rb, ra, lower, bytes) = (k.rd()?, k.rd()?, k.rd()?, k.rd()?);
         let b = k.ld_param_u64(rb, op.ports().b)?;
         let a = k.ld_param_u64(ra, op.ports().a)?;
@@ -1117,10 +1160,10 @@ fn counted_product(target: TargetArch, k_stride_bytes: u32, suggest: bool) -> Su
         let local = k.and_b32(lane, id, 3)?;
         let pair = k.shl_b32(lane, local, 1)?;
         let first = k.mad_lo_u32(index, group, 32, pair)?;
-        let offset = k.mul_wide_u32(bytes, first, 4)?;
+        let offset = k.mul_wide_u32(bytes, first, width)?;
         let b = k.add_u64(rb, b, offset)?;
         let top = k.add_u64(ra, a, offset)?;
-        let bottom = k.add_u64_imm(lower, top, 8 * 32 * 4)?;
+        let bottom = k.add_u64_imm(lower, top, 8 * 32 * u64::from(width))?;
 
         let (iv, end) = (k.r()?, k.r()?);
         let iv = k.mov_u32(iv, 0)?;
@@ -1132,15 +1175,15 @@ fn counted_product(target: TargetArch, k_stride_bytes: u32, suggest: bool) -> Su
                 let delta = k.rd()?;
                 let delta = k.mul_wide_u32(delta, i, k_stride_bytes)?;
                 // Load B first, then each A row in K order. Interleave rows for MMA.
-                let b = panel(k, b, delta)?;
-                let [a0, a2] = panel(k, top, delta)?;
-                let [a1, a3] = panel(k, bottom, delta)?;
+                let b = panel(k, storage, b, delta)?;
+                let [a0, a2] = panel(k, storage, top, delta)?;
+                let [a1, a3] = panel(k, storage, bottom, delta)?;
                 Ok(([], k.mma_sync_bf16_m16n8k16(dst, [a0, a1, a2, a3], b, d)?))
             })?;
 
         let y = k.ld_param_u64(rb, op.ports().y)?;
         let first = k.mad_lo_u32(index, group, 8, pair)?;
-        let offset = k.mul_wide_u32(bytes, first, 4)?;
+        let offset = k.mul_wide_u32(bytes, first, width)?;
         let y = k.add_u64(rb, y, offset)?;
         // Stage each live-out at a distinct post-loop definition for lane-zero hints.
         let out = k.f32()?;
@@ -1149,21 +1192,40 @@ fn counted_product(target: TargetArch, k_stride_bytes: u32, suggest: bool) -> Su
             if suggest {
                 k.hint(value).represents(op.math().y, [cell]);
             }
-            let addr = k.add_u64_imm(ra, y, 4 * u64::from(cell))?;
-            k.st_global_f32(addr, value)?;
+            let addr = k.add_u64_imm(ra, y, u64::from(width) * u64::from(cell))?;
+            write_element(k, storage, addr, value)?;
         }
         Ok(())
     })
     .unwrap()
 }
 
-fn counted_decisions(target: TargetArch, unrolled: &Submission) {
+// Only the private assembly run creates this directory. Write the exact
+// checked bytes, never a second lowering of the input or a patched module.
+fn save_panel(kind: &str, storage: Storage, kernel: &verikernel_check::CheckedKernel<'_>) {
+    if std::env::args().nth(1).as_deref() != Some("--assemble") {
+        return;
+    }
+    let arch = match verikernel_format::read_launch(kernel.frames().2)
+        .unwrap()
+        .target_arch
+    {
+        TargetArch::Sm90 => "sm_90",
+        TargetArch::Sm90a => "sm_90a",
+        TargetArch::Sm120 => "sm_120",
+        TargetArch::Sm120a => "sm_120a",
+    };
+    let path = format!("panels/{kind}.{storage:?}.{arch}.ptx");
+    std::fs::write(path, kernel.emit()).unwrap();
+}
+
+fn counted_decisions(target: TargetArch, storage: Storage, unrolled: &Submission) {
     use verikernel_check::{
         Pending,
         scalar::{compare::Mismatch, outputs::Issue},
     };
-    let plain = counted_product(target, 4, false);
-    let guided = counted_product(target, 4, true);
+    let plain = counted_product(target, storage, element_bytes(storage), false);
+    let guided = counted_product(target, storage, element_bytes(storage), true);
     let (s, p, l) = plain.frames();
     assert_eq!(guided.frames(), (s, p, l));
     let (spec, program, launch) = unrolled.frames();
@@ -1173,8 +1235,14 @@ fn counted_decisions(target: TargetArch, unrolled: &Submission) {
     let (with_hints, work) = accepted(&guided, true);
     assert_eq!(work.reused, 4);
     assert_eq!(checked.emit(), with_hints.emit());
+    save_panel("mma", storage, &checked);
     let ptx = std::str::from_utf8(checked.emit()).unwrap();
     assert_eq!(ptx.matches("mma.sync.").count(), 1);
+    if storage == Storage::Bf16 {
+        assert_eq!(ptx.matches("ld.global.b16").count(), 12);
+        assert_eq!(ptx.matches("st.global.b16").count(), 4);
+        assert!(!ptx.contains("ld.global.f32") && !ptx.contains("st.global.f32"));
+    }
     let (before, after) = ptx
         .split_once("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
         .unwrap();
@@ -1189,7 +1257,7 @@ fn counted_decisions(target: TargetArch, unrolled: &Submission) {
     );
 
     // A zero byte stride issues both MMAs but covers the first 16 terms twice.
-    let repeated = counted_product(target, 0, true);
+    let repeated = counted_product(target, storage, 0, true);
     let (spec, program, launch) = repeated.frames();
     assert_eq!((s, l), (spec, launch));
     assert_ne!(p, program);
@@ -1210,6 +1278,11 @@ fn tiles<'k>(
     order: &[u64],
     layout: TileLayout,
 ) -> verikernel::Result<()> {
+    let storage = a.storage();
+    assert_eq!(storage, b.storage());
+    assert_eq!(storage, y.storage());
+    let width = element_bytes(storage);
+    let size = u64::from(width);
     let (ra, rb, ry) = (k.rd()?, k.rd()?, k.rd()?);
     let a = k.ld_param_u64(ra, a)?;
     let b = k.ld_param_u64(rb, b)?;
@@ -1224,7 +1297,7 @@ fn tiles<'k>(
     // adjacent K values in both halves of the contraction.
     let first = k.mad_lo_u32(index, group, depth, pair)?;
     let (offset, addr) = (k.rd()?, k.rd()?);
-    let bytes = k.mul_wide_u32(offset, first, 4)?;
+    let bytes = k.mul_wide_u32(offset, first, width)?;
     let a = k.add_u64(a.reg(), a, bytes)?;
     let b = k.add_u64(b.reg(), b, bytes)?;
     let (lo, hi) = (k.f32()?, k.f32()?);
@@ -1245,16 +1318,16 @@ fn tiles<'k>(
         }
         let (mut a, mut b) = if depth == 17 && start == 16 {
             if matches!(layout, TileLayout::Divergent) {
-                guarded_tail(k, pair, a, b)
+                guarded_tail(k, storage, pair, a, b)
             } else {
-                masked_tail(k, pair, a, b, layout)
+                masked_tail(k, storage, pair, a, b, layout)
             }
         } else {
             let mut pack = |base, start: u64| -> verikernel::Result<_> {
-                let p = k.add_u64_imm(addr, base, 4 * start)?;
-                let low = k.ld_global_f32(lo, p)?;
-                let q = k.add_u64_imm(addr, p, 4)?;
-                let high = k.ld_global_f32(hi, q)?;
+                let p = k.add_u64_imm(addr, base, size * start)?;
+                let low = read_element(k, storage, lo, p)?;
+                let q = k.add_u64_imm(addr, p, size)?;
+                let high = read_element(k, storage, hi, q)?;
                 let word = k.r()?;
                 k.cvt_rn_bf16x2_f32(word, high, low)
             };
@@ -1284,11 +1357,11 @@ fn tiles<'k>(
         d.swap(2, 3);
     }
     let first = k.mad_lo_u32(index, group, 8, pair)?;
-    let bytes = k.mul_wide_u32(offset, first, 4)?;
+    let bytes = k.mul_wide_u32(offset, first, width)?;
     let y = k.add_u64(y.reg(), y, bytes)?;
     for (value, cell) in d.into_iter().zip([0, 1, 64, 65]) {
-        let out = k.add_u64_imm(addr, y, 4 * cell)?;
-        k.st_global_f32(out, value)?;
+        let out = k.add_u64_imm(addr, y, size * cell)?;
+        write_element(k, storage, out, value)?;
     }
     Ok(())
 }
@@ -1297,6 +1370,7 @@ type Word<'k> = verikernel::Def<'k, verikernel::Reg32>;
 
 fn masked_tail<'k>(
     k: &mut verikernel::Kernel<'k>,
+    storage: Storage,
     pair: Word<'k>,
     a: verikernel::Def<'k, Reg64>,
     b: verikernel::Def<'k, Reg64>,
@@ -1315,7 +1389,7 @@ fn masked_tail<'k>(
     let delta = k.mov_u32(delta, 16)?;
     let delta = k.sub_u32(delta.reg(), delta, pair)?;
     let (off, addr) = (k.rd()?, k.rd()?);
-    let bytes = k.mul_wide_u32(off, delta, 4)?;
+    let bytes = k.mul_wide_u32(off, delta, element_bytes(storage))?;
     let (zero, value) = (k.f32()?, k.f32()?);
     let zero = k.mov_f32(zero, 0)?;
     let empty = k.r()?;
@@ -1323,19 +1397,25 @@ fn masked_tail<'k>(
     let mut low = |base, displacement| -> verikernel::Result<_> {
         let last = k.add_u64(addr, base, bytes)?;
         let last = k.add_u64_imm(addr, last, displacement)?;
-        let x = k.ld_global_f32(value, last)?;
+        let x = read_element(k, storage, value, last)?;
         let x = k.selp_f32(value, x, zero, active)?;
         let slot = k.r()?;
         k.cvt_rn_bf16x2_f32(slot, zero, x)
     };
     Ok((
-        [low(a, 0)?, low(a, 4 * 8 * 17)?, empty, empty],
+        [
+            low(a, 0)?,
+            low(a, u64::from(element_bytes(storage)) * 8 * 17)?,
+            empty,
+            empty,
+        ],
         [low(b, 0)?, empty],
     ))
 }
 
 fn guarded_tail<'k>(
     k: &mut verikernel::Kernel<'k>,
+    storage: Storage,
     pair: Word<'k>,
     a: verikernel::Def<'k, Reg64>,
     b: verikernel::Def<'k, Reg64>,
@@ -1350,8 +1430,8 @@ fn guarded_tail<'k>(
     let (_, ([], lows)) = k.while_lt_u32(iv, end, 1, ([], init), |k, _, ([], mut values)| {
         let tmp = k.rd()?;
         for (v, (base, at)) in values.iter_mut().zip([(a, 16), (a, 8 * 17 + 16), (b, 16)]) {
-            let p = k.add_u64_imm(tmp, base, 4 * at)?;
-            *v = k.ld_global_f32(v.reg(), p)?;
+            let p = k.add_u64_imm(tmp, base, u64::from(element_bytes(storage)) * at)?;
+            *v = read_element(k, storage, v.reg(), p)?;
         }
         Ok(([], values))
     })?;
@@ -1396,22 +1476,22 @@ fn checked_tiles(submission: &Submission) -> verikernel_check::CheckedKernel<'_>
     plain
 }
 
-fn chained_decisions(target: TargetArch) {
+fn chained_decisions(target: TargetArch, storage: Storage) {
     use TileLayout::*;
     use verikernel_check::Pending;
     use verikernel_check::scalar::{compare::Mismatch, outputs::Issue, replay::Stop};
-    let good = chained(target, 32, Correct);
-    counted_decisions(target, &good);
+    let good = chained(target, 32, Correct, storage);
+    counted_decisions(target, storage, &good);
     let (s, p, l) = good.frames();
     let plain = checked_tiles(&good);
-    let reversed = chained(target, 32, ReverseTiles);
+    let reversed = chained(target, 32, ReverseTiles, storage);
     let (rs, rp, rl) = reversed.frames();
     assert_eq!((s, l), (rs, rl));
     assert_ne!(p, rp);
     let other = checked_tiles(&reversed);
     assert_ne!(plain.emit(), other.emit());
     for layout in [OmitTile, RepeatTile, WrongBTile, SwapAcc, SwapOutputs] {
-        let bad = chained(target, 32, layout);
+        let bad = chained(target, 32, layout, storage);
         let (spec, program, launch) = bad.frames();
         assert_eq!((spec, launch), (s, l));
         assert_ne!(program, p);
@@ -1431,11 +1511,11 @@ fn chained_decisions(target: TargetArch) {
 
 // In the negative control the zero- or one-trip loop diverges before any
 // tail load. A common-PC proof must not ignore that branch.
-fn guarded_tail_boundary(target: TargetArch) {
+fn guarded_tail_boundary(target: TargetArch, storage: Storage) {
     use verikernel_check::{Pending, scalar::replay::Stop};
     use verikernel_format::{lower_ptx, read_launch, read_program};
     use verikernel_model::ir::FlatPtxLine;
-    let legal = chained(target, 17, TileLayout::Correct);
+    let legal = chained(target, 17, TileLayout::Correct, storage);
     let masked = checked_tiles(&legal);
     assert_eq!(
         std::str::from_utf8(masked.emit())
@@ -1445,19 +1525,19 @@ fn guarded_tail_boundary(target: TargetArch) {
         3
     );
     let (spec, program, launch) = legal.frames();
-    let doubled = chained(target, 17, TileLayout::DuplicateTail);
+    let doubled = chained(target, 17, TileLayout::DuplicateTail, storage);
     let (s, p, l) = doubled.frames();
     assert_eq!((spec, launch), (s, l));
     assert_ne!(program, p);
     assert!(matches!(pending_projection(&doubled),
         Pending::Warp { first_thread: 0, stop: Stop::Float { pc } }
             if pc == doubled.hints().observations[0].statement as usize));
-    let missing = chained(target, 17, TileLayout::OmitTile);
+    let missing = chained(target, 17, TileLayout::OmitTile, storage);
     assert!(matches!(pending_projection(&missing),
         Pending::Output(verikernel_check::scalar::outputs::Issue::Mismatch { cell,
             mismatch: verikernel_check::scalar::compare::Mismatch::IdealMismatch })
             if cell.buffer == 2 && cell.index == 0));
-    let tail = chained(target, 17, TileLayout::Divergent);
+    let tail = chained(target, 17, TileLayout::Divergent, storage);
     let (s, p, l) = tail.frames();
     assert_eq!((spec, launch), (s, l));
     assert_ne!(program, p);
@@ -1582,8 +1662,10 @@ fn contraction_decisions(measure: bool) {
                 assert!(expected, "{target:?} {layout:?}: {pending:?}");
             }
         }
-        chained_decisions(target);
-        guarded_tail_boundary(target);
+        for storage in [Storage::F32, Storage::Bf16] {
+            chained_decisions(target, storage);
+            guarded_tail_boundary(target, storage);
+        }
     }
 }
 

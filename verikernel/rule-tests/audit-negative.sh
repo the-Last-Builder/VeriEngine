@@ -33,7 +33,7 @@ reject() {
 mkdir -p target/focus/debug/deps
 touch target/focus/debug/deps/libfixture.{so,a,o}
 ./scripts/audit-tcb.sh >"$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
-bash ./scripts/portable-rust.sh
+bash ./scripts/portable-rust.sh --assemble
 touch target/focus/hidden.c
 reject 'unexpected link, config, FFI, native source or build script'
 rm target/focus/hidden.c

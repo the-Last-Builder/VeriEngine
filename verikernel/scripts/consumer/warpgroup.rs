@@ -1,6 +1,6 @@
 use super::{
-    Word, accepted, barrier_guard, bind_ptx, budget, exact_reals, identity, ordered_product, panel,
-    pending_projection,
+    Word, accepted, barrier_guard, bind_ptx, budget, element_bytes, exact_reals, identity,
+    ordered_product, panel, pending_projection, write_element,
 };
 use verikernel::{
     CmpOp, Def, Kernel, Launch, Pred, Reg64, RegF32, Result, SpecialReg, Submission, TargetArch,
@@ -26,7 +26,7 @@ use verikernel_format::{
 };
 use verikernel_model::ir::{FlatPtxLine, KernelInst, KernelStmt};
 use verikernel_model::launch::{CoreParamKind, DimExpr};
-use verimath::{Frozen, Real, Tensor, Value, function};
+use verimath::{Frozen, Real, Storage, Tensor, Value, function};
 use verimath_model::{CoreDy, CoreValueRange};
 
 #[function(outputs(y))]
@@ -130,9 +130,9 @@ pub(super) fn submission(
         let (index, bytes) = (k.r()?, k.rd()?);
         let first = k.mad_lo_u32(index, row, 16, pair)?;
         let offset = k.mul_wide_u32(bytes, first, 4)?;
-        let [top_lo, top_hi] = panel(k, a, offset)?;
+        let [top_lo, top_hi] = panel(k, Storage::F32, a, offset)?;
         let lower = k.add_u64_imm(a.reg(), a, 8 * 16 * 4)?;
-        let [bottom_lo, bottom_hi] = panel(k, lower, offset)?;
+        let [bottom_lo, bottom_hi] = panel(k, Storage::F32, lower, offset)?;
         let desc_a = if mode == Mode::Ss {
             let tile = k.shared_b8(2048)?;
             let (base, addr) = (k.r()?, k.r()?);
@@ -157,7 +157,7 @@ pub(super) fn submission(
             |k| {
                 let first = k.mad_lo_u32(index, quad, 16, pair)?;
                 let offset = k.mul_wide_u32(bytes, first, 4)?;
-                let [lo, hi] = panel(k, b, offset)?;
+                let [lo, hi] = panel(k, Storage::F32, b, offset)?;
                 let addr = k.mad_lo_u32(index, tid, 16, base)?;
                 k.stmatrix_x4_b16(addr, [lo, hi, lo, hi], false)
             },
@@ -303,7 +303,7 @@ fn inspect(candidate: &Submission, mode: Mode, case: Case) {
     assert_eq!(ops.next(), None);
 }
 
-fn check_observations(candidate: &Submission) -> (Work, Work) {
+fn check_observations(candidate: &Submission) -> (CheckedKernel<'_>, Work, Work) {
     let (plain, base) = accepted(candidate, false);
     let (guided, work) = accepted(candidate, true);
     let count = candidate.hints().observations.len();
@@ -314,16 +314,17 @@ fn check_observations(candidate: &Submission) -> (Work, Work) {
     );
     assert_eq!(plain.emit(), guided.emit());
     assert_bound(&plain);
-    (base, work)
+    (plain, base, work)
 }
 
 fn visits(w: Work) -> u64 {
     w.sparse_nodes + w.dense_nodes + w.expanded_nodes
 }
 
-fn checked_product(candidate: &Submission) {
-    let (base, work) = check_observations(candidate);
+fn checked_product(candidate: &Submission) -> CheckedKernel<'_> {
+    let (kernel, base, work) = check_observations(candidate);
     assert!(visits(work) < visits(base), "{base:?} vs {work:?}");
+    kernel
 }
 
 fn assert_bound(kernel: &CheckedKernel<'_>) {
@@ -426,7 +427,7 @@ fn barrier_decisions(spec: &Frozen<product64::Definition>) {
         } else {
             // An identity has no shared subexpression to eliminate. Projecting
             // one coordinate replaces a dense visit, not an entire contraction.
-            let (base, work) = check_observations(&same);
+            let (_, base, work) = check_observations(&same);
             assert!(work.dense_nodes < base.dense_nodes && visits(work) <= visits(base));
         }
 
@@ -508,7 +509,9 @@ pub(super) fn decisions() {
                     expect_order(&twin, Error::Register(RegisterError::MissingWait))
                 }
                 Case::SwapOutputs => expect_wrong_value(&twin, 64),
-                Case::SameTrip => checked_product(&twin),
+                Case::SameTrip => {
+                    checked_product(&twin);
+                }
                 Case::OppositeTrips => {
                     let failure = pending_projection(&twin);
                     let Pending::Warp {
@@ -532,7 +535,9 @@ pub(super) fn decisions() {
             }
         }
     }
-    ring_decisions();
+    for storage in [Storage::F32, Storage::Bf16] {
+        ring_decisions(storage);
+    }
 }
 
 #[function(outputs(y))]
@@ -540,16 +545,16 @@ pub(super) fn product96(a: Value<Real, 1>, b: Value<Real, 1>) -> Value<Real, 1> 
     ordered_product(a, b, 64, 96)
 }
 
-pub(super) fn ring_spec() -> Frozen<product96::Definition> {
+pub(super) fn ring_spec(storage: Storage) -> Frozen<product96::Definition> {
     let r = CoreValueRange {
         lo: CoreDy { m: -1, e: -3 },
         hi: CoreDy { m: 1, e: -3 },
     };
     product96::freeze(
         product96::Tensors {
-            a: Tensor::f32([64 * 96]).range(r),
-            b: Tensor::f32([8 * 96]).range(r),
-            y: Tensor::f32([64 * 8]),
+            a: Tensor::new(storage, [64 * 96]).range(r),
+            b: Tensor::new(storage, [8 * 96]).range(r),
+            y: Tensor::new(storage, [64 * 8]),
         },
         budget(-5),
     )
@@ -610,6 +615,7 @@ impl<'k> Slot<'k> {
 }
 
 struct Inputs<'k> {
+    storage: Storage,
     top: Def<'k, Reg64>,
     bottom: Def<'k, Reg64>,
     b: Def<'k, Reg64>,
@@ -619,14 +625,14 @@ struct Inputs<'k> {
 impl<'k> Inputs<'k> {
     fn produce(&self, k: &mut Kernel<'k>, slot: Slot<'k>, start: Word<'k>) -> Result<()> {
         let delta = k.rd()?;
-        let delta = k.mul_wide_u32(delta, start, 4)?;
-        let [top_lo, top_hi] = panel(k, self.top, delta)?;
-        let [bottom_lo, bottom_hi] = panel(k, self.bottom, delta)?;
+        let delta = k.mul_wide_u32(delta, start, element_bytes(self.storage))?;
+        let [top_lo, top_hi] = panel(k, self.storage, self.top, delta)?;
+        let [bottom_lo, bottom_hi] = panel(k, self.storage, self.bottom, delta)?;
         k.stmatrix_x4_b16(slot.store_a, [top_lo, top_hi, bottom_lo, bottom_hi], false)?;
         k.if_else(
             self.producer,
             |k| {
-                let [lo, hi] = panel(k, self.b, delta)?;
+                let [lo, hi] = panel(k, self.storage, self.b, delta)?;
                 k.stmatrix_x4_b16(slot.store_b, [lo, hi, lo, hi], false)
             },
             |_| Ok(()),
@@ -642,6 +648,10 @@ pub(super) fn ring_submission(spec: &Frozen<product96::Definition>, case: RingCa
         block: [128, 1, 1],
     };
     build(spec, launch, |k, op| {
+        let storage = op.ports().a.storage();
+        assert_eq!(op.ports().b.storage(), storage);
+        assert_eq!(op.ports().y.storage(), storage);
+        let width = element_bytes(storage);
         let (a, b, y) = (k.rd()?, k.rd()?, k.rd()?);
         let a = k.ld_param_u64(a, op.ports().a)?;
         let b = k.ld_param_u64(b, op.ports().b)?;
@@ -662,14 +672,15 @@ pub(super) fn ring_submission(spec: &Frozen<product96::Definition>, case: RingCa
         // changes when the same two descriptors acquire a new generation.
         let (index, bytes, lower, pred) = (k.r()?, k.rd()?, k.rd()?, k.pred()?);
         let first = k.mad_lo_u32(index, row, 96, pair)?;
-        let offset = k.mul_wide_u32(bytes, first, 4)?;
+        let offset = k.mul_wide_u32(bytes, first, width)?;
         let top = k.add_u64(a.reg(), a, offset)?;
-        let bottom = k.add_u64_imm(lower, top, 8 * 96 * 4)?;
+        let bottom = k.add_u64_imm(lower, top, 8 * 96 * u64::from(width))?;
         let first = k.mad_lo_u32(index, quad, 96, pair)?;
-        let offset = k.mul_wide_u32(bytes, first, 4)?;
+        let offset = k.mul_wide_u32(bytes, first, width)?;
         let b = k.add_u64(b.reg(), b, offset)?;
         let producer = k.setp_u32(pred, CmpOp::Lt, tid, 32)?;
         let inputs = Inputs {
+            storage,
             top,
             bottom,
             b,
@@ -735,12 +746,12 @@ pub(super) fn ring_submission(spec: &Frozen<product96::Definition>, case: RingCa
         k.hint(d[0]).represents(op.math().y, [0]);
 
         let first = k.mad_lo_u32(index, row, 8, pair)?;
-        let offset = k.mul_wide_u32(bytes, first, 4)?;
+        let offset = k.mul_wide_u32(bytes, first, width)?;
         let out = k.add_u64(y.reg(), y, offset)?;
-        k.st_global_f32(out, d[0])?;
+        write_element(k, storage, out, d[0])?;
         for (cell, value) in [(1, d[1]), (64, d[2]), (65, d[3])] {
-            let addr = k.add_u64_imm(bytes, out, 4 * cell)?;
-            k.st_global_f32(addr, value)?;
+            let addr = k.add_u64_imm(bytes, out, u64::from(width) * cell)?;
+            write_element(k, storage, addr, value)?;
         }
         Ok(())
     })
@@ -749,7 +760,7 @@ pub(super) fn ring_submission(spec: &Frozen<product96::Definition>, case: RingCa
 
 // Inspect the counted backedge and the static prologue, pair and drain in
 // the submitted program. These checks do not establish a checker verdict.
-fn inspect_ring(candidate: &Submission, case: RingCase) {
+fn inspect_ring(candidate: &Submission, case: RingCase, storage: Storage) {
     use KernelInst::*;
     use verikernel_model::ir::{KernelStmt, U32Operand};
 
@@ -786,7 +797,8 @@ fn inspect_ring(candidate: &Submission, case: RingCase) {
             | WgmmaMmaAsyncSsBf16 { .. }
             | WgmmaCommitGroup
             | WgmmaWaitGroup { .. }
-            | StGlobalF32 { .. } => Some(inst),
+            | StGlobalF32 { .. }
+            | StGlobalF32AsBf16 { .. } => Some(inst),
             _ => None,
         },
         _ => None,
@@ -835,7 +847,11 @@ fn inspect_ring(candidate: &Submission, case: RingCase) {
     assert_ne!(db, de);
     assert_eq!(ops.next(), Some(&WgmmaWaitGroup { max_pending: 0 }));
     for reg in d {
-        assert!(matches!(ops.next(), Some(StGlobalF32 { val_f, .. }) if val_f == reg));
+        match (storage, ops.next()) {
+            (Storage::F32, Some(StGlobalF32 { val_f, .. }))
+            | (Storage::Bf16, Some(StGlobalF32AsBf16 { val_f, .. })) => assert_eq!(val_f, reg),
+            other => panic!("{case:?}: expected an ordered {storage:?} output, got {other:?}"),
+        }
     }
     assert_eq!(ops.next(), None);
 
@@ -859,13 +875,13 @@ fn inspect_ring(candidate: &Submission, case: RingCase) {
     assert_eq!(delta, Some(expected));
 }
 
-fn ring_decisions() {
-    let spec = ring_spec();
+fn ring_decisions(storage: Storage) {
+    let spec = ring_spec(storage);
     let good = ring_submission(&spec, RingCase::Ordered);
     let (s, p, l) = good.frames();
     assert_eq!(s, freeze_spec(spec.data()).unwrap());
-    inspect_ring(&good, RingCase::Ordered);
-    checked_product(&good);
+    inspect_ring(&good, RingCase::Ordered, storage);
+    super::save_panel("wgmma", storage, &checked_product(&good));
     // The two drain issues reuse D. The earlier definition covers only
     // [0, 80), even though the same register holds the full sum at exit.
     let mut hints = good.hints();
@@ -901,7 +917,7 @@ fn ring_decisions() {
         let (contract, program, launch) = twin.frames();
         assert_eq!((contract, launch), (s, l), "{case:?}");
         assert_ne!(program, p, "{case:?}");
-        inspect_ring(&twin, case);
+        inspect_ring(&twin, case, storage);
         match case {
             RingCase::MissingReuseProxy => expect_order(&twin, Error::MissingProxy),
             RingCase::MissingReuseWait => expect_order(&twin, Error::Pending),
