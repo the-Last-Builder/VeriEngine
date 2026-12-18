@@ -8,6 +8,8 @@ use crate::warp::{
     retirement::proxy::{self, History, Site},
 };
 
+pub mod extension;
+
 verus! {
 
 pub open spec fn blank() -> History {
