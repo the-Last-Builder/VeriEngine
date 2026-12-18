@@ -30,6 +30,7 @@ pub(super) mod issued;
 pub(super) mod matrix;
 pub(super) mod numerical;
 pub(super) mod retired;
+pub mod retirement;
 pub(super) mod service;
 mod shuffle;
 pub mod witness;
