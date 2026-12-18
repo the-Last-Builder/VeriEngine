@@ -1,4 +1,4 @@
-//! Interpret an ordered graph in one fixed rank-one coordinate and empty scope.
+//! Interpret an ordered graph at one fixed rank-one coordinate.
 //! Unknown results belong to individual nodes, not to the whole prefix.
 use super::domain::*;
 use crate::numerics::affine::{self, Affine, Cell};
@@ -33,17 +33,67 @@ enum Slot {
 }
 
 impl Slot {
-    spec fn sound(self, s: &OpSpec, i: u32, id: ValueId) -> bool {
+    spec fn sort(self) -> Sort {
         match self {
-            Slot::Unknown => true,
-            Slot::Int(k) => {
-                &&& expr_sort(s, 1, Seq::empty(), &id) == Some(Sort::Int)
-                &&& forall|inp: InputState| #[trigger]
-                    input_valid(s, &inp) ==> eval_expr(s, &inp, seq![i as int], Seq::empty(), &id)
-                        == Value::Int(k as int)
-            },
-            Slot::Real(v) => projects(s, id, i, v),
+            Slot::Int(_) => Sort::Int,
+            Slot::Real(_) => Sort::Real,
+            Slot::Unknown => Sort::Bool,
         }
+    }
+
+    spec fn represents(self, inp: &InputState, v: Value) -> bool {
+        match self {
+            Slot::Unknown => false,
+            Slot::Int(k) => v == Value::Int(k as int),
+            Slot::Real(a) => v is Real && value_valid(v) && v->Real_0.x == affine::eval(
+                a,
+                old_at(inp),
+            ),
+        }
+    }
+
+    spec fn sound_in(self, s: &OpSpec, i: u32, env: Seq<Slot>, id: ValueId) -> bool {
+        self !is Unknown ==> {
+            &&& expr_sort(s, 1, sorts(env), &id) == Some(self.sort())
+            &&& forall|inp: InputState, locals: Seq<Value>| #[trigger]
+                in_scope(s, env, &inp, locals) ==> self.represents(
+                    &inp,
+                    eval_expr(s, &inp, seq![i as int], locals, &id),
+                )
+        }
+    }
+
+    spec fn sound(self, s: &OpSpec, i: u32, id: ValueId) -> bool {
+        self.sound_in(s, i, Seq::empty(), id)
+    }
+}
+
+// Slots form a stack, while the model puts the innermost binding first.
+// Do not reconstruct a Number from its affine projection: in particular its
+// magnitude may be strictly larger than the absolute value after cancellation.
+spec fn sorts(env: Seq<Slot>) -> Seq<Sort> {
+    Seq::new(env.len(), |d: int| env[env.len() - 1 - d].sort())
+}
+
+spec fn in_scope(s: &OpSpec, env: Seq<Slot>, inp: &InputState, locals: Seq<Value>) -> bool {
+    &&& input_valid(s, inp)
+    &&& locals.len() == env.len()
+    &&& forall|d: int|
+        0 <= d < locals.len() ==> env[env.len() - 1 - d].represents(inp, #[trigger] locals[d])
+}
+
+proof fn lemma_project(s: &OpSpec, i: u32, id: ValueId, a: Affine)
+    requires
+        Slot::Real(a).sound(s, i, id),
+    ensures
+        projects(s, id, i, a),
+{
+    assert(sorts(Seq::empty()) =~= Seq::<Sort>::empty());
+    assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies Slot::Real(a).represents(
+        &inp,
+        eval_expr(s, &inp, seq![i as int], Seq::empty(), &id),
+    ) by {
+        assert(in_scope(s, Seq::empty(), &inp, Seq::empty()));
     }
 }
 
@@ -56,33 +106,27 @@ spec fn prefix(s: &OpSpec, i: u32, slots: Seq<Slot>) -> bool {
         )
 }
 
-proof fn lemma_read(s: &OpSpec, i: u32, id: ValueId, index: ValueId, c: Cell)
+proof fn lemma_read(s: &OpSpec, i: u32, env: Seq<Slot>, id: ValueId, index: ValueId, c: Cell)
     requires
         static_f32(s),
         node_at(s.math.nodes@, id) == Some(Expr::Read { buf: c.buffer, index }),
-        Slot::Int(c.index as i128).sound(s, i, index),
+        Slot::Int(c.index as i128).sound_in(s, i, env, index),
         c.buffer < s.domain.buffers@.len(),
         readable_buffer(s, c.buffer as int),
         c.index < static_f32_len(s, c.buffer as int),
     ensures
-        forall|inp: InputState| #[trigger]
-            input_valid(s, &inp) ==> eval_expr(s, &inp, seq![i as int], Seq::empty(), &id)
+        forall|inp: InputState, locals: Seq<Value>| #[trigger]
+            in_scope(s, env, &inp, locals) ==> eval_expr(s, &inp, seq![i as int], locals, &id)
                 == Value::Real(exact(old_at(&inp)(c))),
 {
     let b = c.buffer as int;
-    assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies eval_expr(
-        s,
-        &inp,
-        seq![i as int],
-        Seq::empty(),
-        &id,
-    ) == Value::Real(exact(old_at(&inp)(c))) by {
+    assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
+        in_scope(s, env, &inp, locals) implies eval_expr(s, &inp, seq![i as int], locals, &id)
+        == Value::Real(exact(old_at(&inp)(c))) by {
         lemma_static_f32_shape(s, &inp, b);
         lemma_static_f32_index(s, &inp, b, c.index as int);
         assert(buffer_input_ok(s, &inp, b));
-        assert(eval_expr(s, &inp, seq![i as int], Seq::empty(), &index) == Value::Int(
-            c.index as int,
-        ));
+        assert(eval_expr(s, &inp, seq![i as int], locals, &index) == Value::Int(c.index as int));
     }
 }
 
@@ -100,18 +144,30 @@ proof fn lemma_product(a: Number, b: Number)
     ;
 }
 
-// Both traversals supply the operands of the actual node in positional order.
-fn step(s: &OpSpec, i: u32, Ghost(id): Ghost<ValueId>, op: Expr, left: Slot, right: Slot) -> (out:
-    Slot)
+// Dense and sparse traversals use the same arithmetic and physical read rules.
+fn step(
+    s: &OpSpec,
+    i: u32,
+    Ghost(env): Ghost<Seq<Slot>>,
+    Ghost(id): Ghost<ValueId>,
+    op: Expr,
+    left: Slot,
+    right: Slot,
+) -> (out: Slot)
     requires
         node_at(s.math.nodes@, id) == Some(op),
         static_f32(s) ==> match op {
-            Expr::Read { index, .. } => left.sound(s, i, index),
-            Expr::Binary { lhs, rhs, .. } => left.sound(s, i, lhs) && right.sound(s, i, rhs),
+            Expr::Read { index, .. } => left.sound_in(s, i, env, index),
+            Expr::Binary { lhs, rhs, .. } => left.sound_in(s, i, env, lhs) && right.sound_in(
+                s,
+                i,
+                env,
+                rhs,
+            ),
             _ => true,
         },
     ensures
-        static_f32(s) ==> out.sound(s, i, id),
+        static_f32(s) ==> out.sound_in(s, i, env, id),
 {
     match op {
         Expr::Coord { axis: 0 } => Slot::Int(i as i128),
@@ -128,12 +184,12 @@ fn step(s: &OpSpec, i: u32, Ghost(id): Ghost<ValueId>, op: Expr, left: Slot, rig
             }
             match &shape[0] {
                 Extent::Const { val } => {
-                    assert forall|inp: InputState| #[trigger]
-                        input_valid(s, &inp) && static_f32(s) implies eval_expr(
+                    assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
+                        in_scope(s, env, &inp, locals) && static_f32(s) implies eval_expr(
                         s,
                         &inp,
                         seq![i as int],
-                        Seq::empty(),
+                        locals,
                         &id,
                     ) == Value::Int(*val as int) by {
                         lemma_static_f32_shape(s, &inp, b as int);
@@ -165,7 +221,7 @@ fn step(s: &OpSpec, i: u32, Ghost(id): Ghost<ValueId>, op: Expr, left: Slot, rig
             let c = Cell { buffer: buf, index: k as u32 };
             proof {
                 if static_f32(s) {
-                    lemma_read(s, i, id, index, c);
+                    lemma_read(s, i, env, id, index, c);
                 }
             }
             Slot::Real(affine::variable(c))
@@ -208,12 +264,12 @@ fn step(s: &OpSpec, i: u32, Ghost(id): Ghost<ValueId>, op: Expr, left: Slot, rig
                     let Some(v) = v else {
                         return Slot::Unknown;
                     };
-                    assert forall|inp: InputState| #[trigger]
-                        input_valid(s, &inp) && static_f32(s) implies match eval_expr(
+                    assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
+                        in_scope(s, env, &inp, locals) && static_f32(s) implies match eval_expr(
                         s,
                         &inp,
                         seq![i as int],
-                        Seq::empty(),
+                        locals,
                         &id,
                     ) {
                         Value::Real(n) => n.valid && abs(n.x) <= n.mag && n.x == affine::eval(
@@ -222,8 +278,8 @@ fn step(s: &OpSpec, i: u32, Ghost(id): Ghost<ValueId>, op: Expr, left: Slot, rig
                         ),
                         _ => false,
                     } by {
-                        let l = eval_expr(s, &inp, seq![i as int], Seq::empty(), &lhs);
-                        let r = eval_expr(s, &inp, seq![i as int], Seq::empty(), &rhs);
+                        let l = eval_expr(s, &inp, seq![i as int], locals, &lhs);
+                        let r = eval_expr(s, &inp, seq![i as int], locals, &rhs);
                         assert(l is Real && r is Real);
                         lemma_product(l->Real_0, r->Real_0);
                     }
@@ -254,7 +310,7 @@ fn prefix_step(s: &OpSpec, i: u32, slots: &[Slot]) -> (out: Slot)
         Expr::Binary { lhs, rhs, .. } => (slots[lhs.node as usize], slots[rhs.node as usize]),
         _ => (Slot::Unknown, Slot::Unknown),
     };
-    step(s, i, Ghost(id), op, left, right)
+    step(s, i, Ghost(Seq::empty()), Ghost(id), op, left, right)
 }
 
 /// Project a rank-one real body onto at most one old input cell. A missing
@@ -283,19 +339,36 @@ pub fn formula(s: &OpSpec, body: ValueId, i: u32) -> (out: Option<Affine>)
         slots.push(value);
     }
     match prefix_step(s, i, &slots) {
-        Slot::Real(v) => Some(v),
+        Slot::Real(v) => {
+            proof {
+                if static_f32(s) {
+                    lemma_project(s, i, body, v);
+                }
+            }
+            Some(v)
+        },
         _ => None,
     }
 }
 
-fn visit(s: &OpSpec, i: u32, id: ValueId, budget: u32, depth: u32) -> (out: (Slot, u32))
+fn visit(
+    s: &OpSpec,
+    i: u32,
+    id: ValueId,
+    budget: u32,
+    depth: u32,
+    env: &mut Vec<Slot>,
+    loops: bool,
+) -> (out: (Slot, u32))
     requires
         id.output == 0,
         id.node < s.math.nodes.len(),
     ensures
         out.1 <= budget,
-        static_f32(s) ==> out.0.sound(s, i, id),
-    decreases depth,
+        final(env)@ == old(env)@,
+        static_f32(s) ==> out.0.sound_in(s, i, old(env)@, id),
+        out.0 !is Unknown ==> out.1 > 0,
+    decreases depth, 1nat,
 {
     if budget == 0 || depth == 0 {
         return (Slot::Unknown, 0);
@@ -306,24 +379,695 @@ fn visit(s: &OpSpec, i: u32, id: ValueId, budget: u32, depth: u32) -> (out: (Slo
     }
     let (left, right, used) = match op {
         Expr::Read { index, .. } => {
-            let (arg, count) = visit(s, i, index, budget - 1, depth - 1);
+            let (arg, count) = visit(s, i, index, budget - 1, depth - 1, env, loops);
             (arg, Slot::Unknown, 1 + count)
         },
         Expr::Binary { lhs, rhs, .. } => {
-            let (a, count) = visit(s, i, lhs, budget - 1, depth - 1);
+            let (a, count) = visit(s, i, lhs, budget - 1, depth - 1, env, loops);
             if matches!(a, Slot::Unknown) {
                 return (Slot::Unknown, 1 + count);
             }
             if lhs.node == rhs.node {
                 (a, a, 1 + count)
             } else {
-                let (b, more) = visit(s, i, rhs, budget - 1 - count, depth - 1);
+                let (b, more) = visit(s, i, rhs, budget - 1 - count, depth - 1, env, loops);
                 (a, b, 1 + count + more)
             }
         },
+        Expr::Local { depth: d } if (d as usize) < env.len() => {
+            let value = env[env.len() - 1 - d as usize];
+            return (value, 1);
+        },
+        Expr::Fold { init, lo, hi, step } if loops => return iterate(
+            s,
+            i,
+            id,
+            lo,
+            hi,
+            Some(init),
+            step,
+            budget,
+            depth,
+            env,
+        ),
+        Expr::Reduce { kind: ReduceKind::Sum, lo, hi, body } if loops => return iterate(
+            s,
+            i,
+            id,
+            lo,
+            hi,
+            None,
+            body,
+            budget,
+            depth,
+            env,
+        ),
         _ => (Slot::Unknown, Slot::Unknown, 1),
     };
-    (step(s, i, Ghost(id), op, left, right), used)
+    (step(s, i, Ghost(env@), Ghost(id), op, left, right), used)
+}
+
+// A zero-trip fold needs only the sort of its step. Reuse the stack and
+// its two current binders as sort witnesses through any nested loops. No
+// arithmetic, range checks on read indices, or recurrence execution here.
+fn sort_visit(
+    s: &OpSpec,
+    id: ValueId,
+    budget: u32,
+    depth: u32,
+    env: &mut Vec<Slot>,
+    index: i128,
+    acc: Affine,
+) -> (out: (Option<Sort>, u32))
+    requires
+        before(id, s.math.nodes@.len() as int),
+    ensures
+        out.1 <= budget,
+        final(env)@ == old(env)@,
+        out.0 != Some(Sort::Bool),
+        static_f32(s) && out.0 is Some ==> expr_sort(s, 1, sorts(old(env)@), &id) == out.0,
+    decreases depth,
+{
+    if budget == 0 || depth == 0 {
+        return (None, 0);
+    }
+    let op = s.math.nodes[id.node as usize];
+    if !super::ordered(op, id.node as usize) {
+        return (None, 1);
+    }
+    let mut used = 1u32;
+    let ty = match op {
+        Expr::Coord { axis: 0 } | Expr::IntLit { .. } => Some(Sort::Int),
+        Expr::RealLit { .. } => Some(Sort::Real),
+        Expr::Local { depth: d } if (d as usize) < env.len() => match env[env.len() - 1
+            - d as usize] {
+            Slot::Real(_) => Some(Sort::Real),
+            Slot::Int(_) => Some(Sort::Int),
+            Slot::Unknown => None,
+        },
+        Expr::Length { buf, axis: 0 } => {
+            let b = buf as usize;
+            if b < s.domain.buffers.len() && !s.domain.buffers[b].shape.is_empty() {
+                Some(Sort::Int)
+            } else {
+                None
+            }
+        },
+        Expr::Read { buf, index: arg } => {
+            let (a, n) = sort_visit(s, arg, budget - used, depth - 1, env, index, acc);
+            used += n;
+            let b = buf as usize;
+            if matches!(a, Some(Sort::Int)) && b < s.domain.buffers.len() && b
+                < s.effects.access.len() && matches!(s.domain.buffers[b].dtype, Storage::F32)
+                && matches!(s.effects.access[b], Access::In | Access::InOut) {
+                Some(Sort::Real)
+            } else {
+                None
+            }
+        },
+        Expr::Binary {
+            binary_op: BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Min
+            | BinaryOp::Max,
+            lhs,
+            rhs,
+        } => {
+            let (a, n) = sort_visit(s, lhs, budget - used, depth - 1, env, index, acc);
+            used += n;
+            if a.is_none() || lhs.node == rhs.node {
+                a
+            } else {
+                let (b, m) = sort_visit(s, rhs, budget - used, depth - 1, env, index, acc);
+                used += m;
+                match (a, b) {
+                    (Some(Sort::Int), Some(Sort::Int)) => Some(Sort::Int),
+                    (Some(Sort::Real), Some(Sort::Real)) => Some(Sort::Real),
+                    _ => None,
+                }
+            }
+        },
+        Expr::Fold { lo, hi, step: body, .. }
+        | Expr::Reduce { kind: ReduceKind::Sum, lo, hi, body } => {
+            let (a, n) = sort_visit(s, lo, budget - used, depth - 1, env, index, acc);
+            used += n;
+            if !matches!(a, Some(Sort::Int)) {
+                return (None, used);
+            }
+            let (b, m) = sort_visit(s, hi, budget - used, depth - 1, env, index, acc);
+            used += m;
+            if !matches!(b, Some(Sort::Int)) {
+                return (None, used);
+            }
+            if let Expr::Fold { init, .. } = op {
+                let (seed, cost) = sort_visit(s, init, budget - used, depth - 1, env, index, acc);
+                used += cost;
+                if !matches!(seed, Some(Sort::Real)) {
+                    return (None, used);
+                }
+                env.push(Slot::Real(acc));
+            }
+            env.push(Slot::Int(index));
+            let (t, cost) = sort_visit(s, body, budget - used, depth - 1, env, index, acc);
+            used += cost;
+            proof {
+                if op is Fold {
+                    assert(sorts(env@) =~= seq![Sort::Int, Sort::Real] + sorts(old(env)@));
+                } else {
+                    assert(sorts(env@) =~= seq![Sort::Int] + sorts(old(env)@));
+                }
+            }
+            env.pop();
+            if matches!(op, Expr::Fold { .. }) {
+                env.pop();
+            }
+            assert(env@ =~= old(env)@);
+            if matches!(t, Some(Sort::Real)) {
+                Some(Sort::Real)
+            } else {
+                None
+            }
+        },
+        _ => None,
+    };
+    (ty, used)
+}
+
+spec fn frame(env: Seq<Slot>, k: i128, acc: Option<Affine>) -> Seq<Slot> {
+    match acc {
+        Some(a) => env.push(Slot::Real(a)).push(Slot::Int(k)),
+        None => env.push(Slot::Int(k)),
+    }
+}
+
+proof fn lemma_bind(
+    s: &OpSpec,
+    env: Seq<Slot>,
+    inp: &InputState,
+    locals: Seq<Value>,
+    k: i128,
+    acc: Option<Affine>,
+    v: Value,
+)
+    requires
+        in_scope(s, env, inp, locals),
+        acc is Some ==> Slot::Real(acc->Some_0).represents(inp, v),
+    ensures
+        in_scope(
+            s,
+            frame(env, k, acc),
+            inp,
+            if acc is Some {
+                seq![Value::Int(k as int), v] + locals
+            } else {
+                seq![Value::Int(k as int)] + locals
+            },
+        ),
+{
+    let inner = if acc is Some {
+        seq![Value::Int(k as int), v] + locals
+    } else {
+        seq![Value::Int(k as int)] + locals
+    };
+    let stack = frame(env, k, acc);
+    assert forall|d: int| 0 <= d < inner.len() implies stack[stack.len() - 1 - d].represents(
+        inp,
+        #[trigger] inner[d],
+    ) by {
+        if d >= inner.len() - locals.len() {
+            let outer = d - (inner.len() - locals.len());
+            assert(inner[d] == locals[outer]);
+        }
+    }
+}
+
+spec fn reduction(seed: Option<ValueId>) -> Option<ReduceKind> {
+    if seed is Some {
+        None
+    } else {
+        Some(ReduceKind::Sum)
+    }
+}
+
+spec fn loop_node(lo: ValueId, hi: ValueId, seed: Option<ValueId>, body: ValueId) -> Expr {
+    match seed {
+        Some(init) => Expr::Fold { init, lo, hi, step: body },
+        None => Expr::Reduce { kind: ReduceKind::Sum, lo, hi, body },
+    }
+}
+
+// The existential is the model's actual accumulator, including its magnitude.
+// Running the unconsumed suffix from it must still yield the original node.
+spec fn suffix(
+    s: &OpSpec,
+    i: u32,
+    env: Seq<Slot>,
+    id: ValueId,
+    seed: Option<ValueId>,
+    body: ValueId,
+    k: int,
+    h: int,
+    acc: Affine,
+) -> bool {
+    forall|inp: InputState, locals: Seq<Value>| #[trigger]
+        in_scope(s, env, &inp, locals) ==> exists|v: Value|
+            Slot::Real(acc).represents(&inp, v) && #[trigger] eval_steps(
+                s,
+                s.math.nodes@,
+                &inp,
+                seq![i as int],
+                locals,
+                reduction(seed),
+                body,
+                k,
+                h,
+                v,
+            ) == eval_expr(s, &inp, seq![i as int], locals, &id)
+}
+
+proof fn lemma_start(
+    s: &OpSpec,
+    i: u32,
+    env: Seq<Slot>,
+    id: ValueId,
+    lo: ValueId,
+    hi: ValueId,
+    seed: Option<ValueId>,
+    body: ValueId,
+    l: i128,
+    h: i128,
+    acc: Affine,
+)
+    requires
+        node_at(s.math.nodes@, id) == Some(loop_node(lo, hi, seed, body)),
+        Slot::Int(l).sound_in(s, i, env, lo),
+        Slot::Int(h).sound_in(s, i, env, hi),
+        l <= h,
+        match seed {
+            Some(init) => Slot::Real(acc).sound_in(s, i, env, init),
+            None => l < h && Slot::Real(acc).sound_in(s, i, frame(env, l, None), body),
+        },
+    ensures
+        suffix(
+            s,
+            i,
+            env,
+            id,
+            seed,
+            body,
+            if seed is Some {
+                l as int
+            } else {
+                l + 1
+            },
+            h as int,
+            acc,
+        ),
+        seed is None ==> expr_sort(s, 1, sorts(env), &id) == Some(Sort::Real),
+{
+    assert(sorts(frame(env, l, None)) =~= seq![Sort::Int] + sorts(env));
+    let k = if seed is Some {
+        l as int
+    } else {
+        l + 1
+    };
+    assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
+        in_scope(s, env, &inp, locals) implies exists|v: Value|
+        Slot::Real(acc).represents(&inp, v) && #[trigger] eval_steps(
+            s,
+            s.math.nodes@,
+            &inp,
+            seq![i as int],
+            locals,
+            reduction(seed),
+            body,
+            k,
+            h as int,
+            v,
+        ) == eval_expr(s, &inp, seq![i as int], locals, &id) by {
+        let p = seq![i as int];
+        let v = match seed {
+            Some(init) => eval_expr(s, &inp, p, locals, &init),
+            None => {
+                lemma_bind(s, env, &inp, locals, l, None, Value::Invalid);
+                eval_expr(s, &inp, p, seq![Value::Int(l as int)] + locals, &body)
+            },
+        };
+        assert(Slot::Real(acc).represents(&inp, v));
+        assert(eval_steps(s, s.math.nodes@, &inp, p, locals, reduction(seed), body, k, h as int, v)
+            == eval_expr(s, &inp, p, locals, &id));
+    }
+}
+
+proof fn lemma_unroll(
+    s: &OpSpec,
+    inp: &InputState,
+    p: Seq<int>,
+    locals: Seq<Value>,
+    seed: Option<ValueId>,
+    body: ValueId,
+    k: int,
+    h: int,
+    v: Value,
+    t: Value,
+    w: Value,
+)
+    requires
+        k < h,
+        t == eval_expr(
+            s,
+            inp,
+            p,
+            if seed is Some {
+                seq![Value::Int(k), v] + locals
+            } else {
+                seq![Value::Int(k)] + locals
+            },
+            &body,
+        ),
+        value_valid(t),
+        w == (if seed is Some {
+            t
+        } else {
+            value_add(v, t)
+        }),
+        value_valid(w),
+    ensures
+        eval_steps(s, s.math.nodes@, inp, p, locals, reduction(seed), body, k, h, v) == eval_steps(
+            s,
+            s.math.nodes@,
+            inp,
+            p,
+            locals,
+            reduction(seed),
+            body,
+            k + 1,
+            h,
+            w,
+        ),
+{
+}
+
+proof fn lemma_advance(
+    s: &OpSpec,
+    i: u32,
+    env: Seq<Slot>,
+    id: ValueId,
+    seed: Option<ValueId>,
+    body: ValueId,
+    k: i128,
+    h: i128,
+    acc: Affine,
+    term: Affine,
+    next: Affine,
+)
+    requires
+        k < h,
+        suffix(s, i, env, id, seed, body, k as int, h as int, acc),
+        Slot::Real(term).sound_in(
+            s,
+            i,
+            frame(
+                env,
+                k,
+                if seed is Some {
+                    Some(acc)
+                } else {
+                    None
+                },
+            ),
+            body,
+        ),
+        if seed is Some {
+            next == term
+        } else {
+            forall|at: spec_fn(Cell) -> real| #[trigger]
+                affine::eval(next, at) == affine::eval(acc, at) + affine::eval(term, at)
+        },
+    ensures
+        suffix(s, i, env, id, seed, body, k + 1, h as int, next),
+{
+    hide(eval_node);
+    assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
+        in_scope(s, env, &inp, locals) implies exists|w: Value|
+        Slot::Real(next).represents(&inp, w) && #[trigger] eval_steps(
+            s,
+            s.math.nodes@,
+            &inp,
+            seq![i as int],
+            locals,
+            reduction(seed),
+            body,
+            k + 1,
+            h as int,
+            w,
+        ) == eval_expr(s, &inp, seq![i as int], locals, &id) by {
+        let p = seq![i as int];
+        let v = choose|v: Value|
+            Slot::Real(acc).represents(&inp, v) && #[trigger] eval_steps(
+                s,
+                s.math.nodes@,
+                &inp,
+                p,
+                locals,
+                reduction(seed),
+                body,
+                k as int,
+                h as int,
+                v,
+            ) == eval_expr(s, &inp, p, locals, &id);
+        lemma_bind(
+            s,
+            env,
+            &inp,
+            locals,
+            k,
+            if seed is Some {
+                Some(acc)
+            } else {
+                None
+            },
+            v,
+        );
+        let inner = if seed is Some {
+            seq![Value::Int(k as int), v] + locals
+        } else {
+            seq![Value::Int(k as int)] + locals
+        };
+        let t = eval_expr(s, &inp, p, inner, &body);
+        assert(Slot::Real(term).represents(&inp, t));
+        let w = if seed is Some {
+            t
+        } else {
+            value_add(v, t)
+        };
+        assert(Slot::Real(next).represents(&inp, w));
+        lemma_unroll(s, &inp, p, locals, seed, body, k as int, h as int, v, t, w);
+        assert(eval_steps(
+            s,
+            s.math.nodes@,
+            &inp,
+            p,
+            locals,
+            reduction(seed),
+            body,
+            k + 1,
+            h as int,
+            w,
+        ) == eval_expr(s, &inp, p, locals, &id));
+    }
+}
+
+proof fn lemma_exit(
+    s: &OpSpec,
+    i: u32,
+    env: Seq<Slot>,
+    id: ValueId,
+    seed: Option<ValueId>,
+    body: ValueId,
+    h: int,
+    acc: Affine,
+)
+    requires
+        suffix(s, i, env, id, seed, body, h, h, acc),
+        expr_sort(s, 1, sorts(env), &id) == Some(Sort::Real),
+    ensures
+        Slot::Real(acc).sound_in(s, i, env, id),
+{
+    hide(eval_node);
+    assert forall|inp: InputState, locals: Seq<Value>| #[trigger]
+        in_scope(s, env, &inp, locals) implies Slot::Real(acc).represents(
+        &inp,
+        eval_expr(s, &inp, seq![i as int], locals, &id),
+    ) by {
+        let v = choose|v: Value|
+            Slot::Real(acc).represents(&inp, v) && #[trigger] eval_steps(
+                s,
+                s.math.nodes@,
+                &inp,
+                seq![i as int],
+                locals,
+                reduction(seed),
+                body,
+                h,
+                h,
+                v,
+            ) == eval_expr(s, &inp, seq![i as int], locals, &id);
+        assert(v == eval_expr(s, &inp, seq![i as int], locals, &id));
+    }
+}
+
+fn iterate(
+    s: &OpSpec,
+    i: u32,
+    id: ValueId,
+    lo: ValueId,
+    hi: ValueId,
+    seed: Option<ValueId>,
+    body: ValueId,
+    budget: u32,
+    depth: u32,
+    env: &mut Vec<Slot>,
+) -> (out: (Slot, u32))
+    requires
+        node_at(s.math.nodes@, id) == Some(loop_node(lo, hi, seed, body)),
+        budget > 0,
+        depth > 0,
+    ensures
+        out.1 <= budget,
+        final(env)@ == old(env)@,
+        static_f32(s) ==> out.0.sound_in(s, i, old(env)@, id),
+        out.1 > 0,
+    decreases depth, 0nat,
+{
+    let (lower, n) = visit(s, i, lo, budget - 1, depth - 1, env, true);
+    let Slot::Int(l) = lower else {
+        return (Slot::Unknown, 1 + n);
+    };
+    let (upper, m) = visit(s, i, hi, budget - 1 - n, depth - 1, env, true);
+    let mut used = 1 + n + m;
+    let Slot::Int(h) = upper else {
+        return (Slot::Unknown, used);
+    };
+    if l > h || (l == h && seed.is_none()) {
+        return (Slot::Unknown, used);
+    }
+    // Every trip needs at least one body visit, including the first term
+    // of a sum. Reject impossible ranges before spending fuel on the seed.
+
+    let Some(trips) = h.checked_sub(l) else {
+        return (Slot::Unknown, used);
+    };
+    if trips > (budget - used) as i128 {
+        return (Slot::Unknown, used);
+    }
+    let (initial, count) = match seed {
+        Some(init) => visit(s, i, init, budget - used, depth - 1, env, true),
+        None => {
+            env.push(Slot::Int(l));
+            let result = visit(s, i, body, budget - used, depth - 1, env, true);
+            env.pop();
+            assert(env@ =~= old(env)@);
+            result
+        },
+    };
+    used += count;
+    let Slot::Real(mut acc) = initial else {
+        return (Slot::Unknown, used);
+    };
+    let mut k = if seed.is_some() {
+        l
+    } else {
+        l + 1
+    };
+    proof {
+        if static_f32(s) {
+            lemma_start(s, i, env@, id, lo, hi, seed, body, l, h, acc);
+        }
+    }
+    if l == h {
+        // A skipped step must type-check, but its value may be undefined.
+        env.push(Slot::Real(acc));
+        env.push(Slot::Int(l));
+        let (ty, cost) = sort_visit(s, body, budget - used, depth - 1, env, l, acc);
+        assert(sorts(env@) =~= seq![Sort::Int, Sort::Real] + sorts(old(env)@));
+        env.pop();
+        env.pop();
+        assert(env@ =~= old(env)@);
+        used += cost;
+        if !matches!(ty, Some(Sort::Real)) {
+            return (Slot::Unknown, used);
+        }
+    }
+    while k < h
+        invariant
+            env@ == old(env)@,
+            before(body, s.math.nodes@.len() as int),
+            depth > 0,
+            1 <= used <= budget,
+            l <= k <= h,
+            seed is None ==> l < k,
+            static_f32(s) ==> suffix(s, i, env@, id, seed, body, k as int, h as int, acc),
+            static_f32(s) && (l < k || l == h) ==> expr_sort(s, 1, sorts(env@), &id) == Some(
+                Sort::Real,
+            ),
+            static_f32(s) && seed is Some ==> {
+                &&& node_at(s.math.nodes@, id) == Some(loop_node(lo, hi, seed, body))
+                &&& expr_sort(s, 1, sorts(env@), &lo) == Some(Sort::Int)
+                &&& expr_sort(s, 1, sorts(env@), &hi) == Some(Sort::Int)
+                &&& expr_sort(s, 1, sorts(env@), &seed->Some_0) == Some(Sort::Real)
+            },
+        decreases budget - used,
+    {
+        if seed.is_some() {
+            env.push(Slot::Real(acc));
+        }
+        env.push(Slot::Int(k));
+        let (value, cost) = visit(s, i, body, budget - used, depth - 1, env, true);
+        assert(env@ == frame(
+            old(env)@,
+            k,
+            if seed is Some {
+                Some(acc)
+            } else {
+                None
+            },
+        ));
+        if seed.is_some() {
+            assert(sorts(env@) =~= seq![Sort::Int, Sort::Real] + sorts(old(env)@));
+        }
+        env.pop();
+        if seed.is_some() {
+            env.pop();
+        }
+        assert(env@ =~= old(env)@);
+        used += cost;
+        let Slot::Real(term) = value else {
+            return (Slot::Unknown, used);
+        };
+        let next = if seed.is_some() {
+            term
+        } else {
+            let Some(sum) = affine::add(acc, term) else {
+                return (Slot::Unknown, used);
+            };
+            sum
+        };
+        proof {
+            if static_f32(s) {
+                lemma_advance(s, i, env@, id, seed, body, k, h, acc, term, next);
+            }
+        }
+        acc = next;
+        k += 1;
+    }
+    proof {
+        if static_f32(s) {
+            lemma_exit(s, i, env@, id, seed, body, h as int, acc);
+        }
+    }
+    (Slot::Real(acc), used)
 }
 
 /// Visit only the requested dependencies, up to 32 nodes deep. The count
@@ -338,12 +1082,47 @@ pub fn project(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (Option<
             None => true,
         },
 {
+    sparse(s, body, i, budget, false)
+}
+
+/// Project real folds and seedless sums, including those nested in operands.
+/// The same visit limit covers bounds, seed, every executed body, and checking
+/// the type of a skipped step. An exhausted limit is inconclusive.
+pub fn recurrence(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (Option<Affine>, u32))
+    ensures
+        out.1 <= budget,
+        graph_ordered(s.math.nodes@) && static_f32(s) && out.0 is Some ==> projects(
+            s,
+            body,
+            i,
+            out.0->Some_0,
+        ),
+{
+    sparse(s, body, i, budget, true)
+}
+
+fn sparse(s: &OpSpec, body: ValueId, i: u32, budget: u32, loops: bool) -> (out: (
+    Option<Affine>,
+    u32,
+))
+    ensures
+        out.1 <= budget,
+        static_f32(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
+{
     if body.output != 0 || body.node as usize >= s.math.nodes.len() {
         return (None, 0);
     }
-    let (slot, used) = visit(s, i, body, budget, 32);
+    let mut env = Vec::new();
+    let (slot, used) = visit(s, i, body, budget, 32, &mut env, loops);
     match slot {
-        Slot::Real(v) => (Some(v), used),
+        Slot::Real(v) => {
+            proof {
+                if static_f32(s) {
+                    lemma_project(s, i, body, v);
+                }
+            }
+            (Some(v), used)
+        },
         _ => (None, used),
     }
 }
@@ -398,6 +1177,219 @@ mod tests {
                 output_tolerance: vec![],
             },
         }
+    }
+
+    fn fold(init: u32, lo: u32, hi: u32, step: u32) -> Expr {
+        Expr::Fold {
+            init: id(init),
+            lo: id(lo),
+            hi: id(hi),
+            step: id(step),
+        }
+    }
+
+    fn sum(lo: u32, hi: u32, body: u32) -> Expr {
+        Expr::Reduce {
+            kind: ReduceKind::Sum,
+            lo: id(lo),
+            hi: id(hi),
+            body: id(body),
+        }
+    }
+
+    #[test]
+    fn fold_updates_the_old_cell_and_charges_each_step() {
+        let s = graph(vec![
+            Expr::Coord { axis: 0 },
+            Expr::Read {
+                buf: 1,
+                index: id(0),
+            },
+            Expr::IntLit { int_val: -1 },
+            Expr::IntLit { int_val: 2 },
+            Expr::Local { depth: 1 },
+            Expr::RealLit {
+                real_val: CoreDy { m: 3, e: -2 },
+            },
+            binary(BinaryOp::Add, 4, 5),
+            fold(1, 2, 3, 6),
+            binary(BinaryOp::Sub, 7, 5),
+        ]);
+        for budget in 0..14 {
+            let (value, used) = recurrence(&s, id(7), 6, budget);
+            assert!(value.is_none());
+            assert_eq!(used, if (3..6).contains(&budget) { 3 } else { budget });
+        }
+        let (value, used) = recurrence(&s, id(7), 6, 14);
+        assert_eq!(used, 14);
+        assert!(affine::equivalent(
+            value.unwrap(),
+            Affine {
+                variable: Some(Cell {
+                    buffer: 1,
+                    index: 6
+                }),
+                scale: CoreDy { m: 1, e: 0 },
+                bias: CoreDy { m: 9, e: -2 },
+            }
+        ));
+        let outer = recurrence(&s, id(8), 6, 16).0.unwrap();
+        assert!(affine::equivalent(
+            outer,
+            Affine {
+                bias: CoreDy { m: 3, e: -1 },
+                ..value.unwrap()
+            }
+        ));
+    }
+
+    #[test]
+    fn empty_fold_types_but_does_not_execute_its_step() {
+        let s = graph(vec![
+            Expr::Length { buf: 0, axis: 0 },
+            Expr::RealLit {
+                real_val: CoreDy { m: 5, e: -1 },
+            },
+            Expr::Local { depth: 0 },
+            Expr::Read {
+                buf: 0,
+                index: id(2),
+            },
+            Expr::Local { depth: 2 },
+            fold(1, 0, 0, 3),
+            fold(1, 0, 0, 2),
+            fold(1, 0, 0, 4),
+            Expr::Read {
+                buf: 0,
+                index: id(0),
+            },
+            fold(8, 0, 0, 3),
+            binary(BinaryOp::Add, 1, 2),
+            fold(1, 0, 0, 10),
+        ]);
+        let (value, used) = recurrence(&s, id(5), 0, 6);
+        assert_eq!(used, 6);
+        assert!(affine::equivalent(
+            value.unwrap(),
+            formula(&s, id(1), 0).unwrap()
+        ));
+        assert!(recurrence(&s, id(5), 0, 5).0.is_none());
+        for node in [6, 7, 9, 11] {
+            assert!(recurrence(&s, id(node), 0, 100).0.is_none());
+        }
+    }
+
+    #[test]
+    fn seedless_prefix_sum_has_no_accumulator_binding_or_identity() {
+        let s = graph(vec![
+            Expr::IntLit { int_val: 0 },
+            Expr::Coord { axis: 0 },
+            Expr::IntLit { int_val: 1 },
+            binary(BinaryOp::Add, 1, 2),
+            Expr::RealLit {
+                real_val: CoreDy { m: -1, e: -2 },
+            },
+            sum(0, 3, 4),
+            sum(0, 0, 4),
+            sum(2, 0, 4),
+            fold(4, 2, 0, 4),
+            Expr::Local { depth: 1 },
+            sum(0, 3, 9),
+            fold(9, 0, 2, 9),
+            Expr::IntLit { int_val: i64::MAX },
+            sum(0, 12, 4),
+        ]);
+        for i in [0, 1, 5] {
+            let (value, used) = recurrence(&s, id(5), i, 50);
+            assert_eq!(used, 6 + i);
+            assert!(affine::equivalent(
+                value.unwrap(),
+                affine::constant(CoreDy {
+                    m: -i128::from(i + 1),
+                    e: -2
+                })
+            ));
+        }
+        for node in [6, 7, 8, 9, 10, 11] {
+            assert!(recurrence(&s, id(node), 1, 100).0.is_none());
+        }
+        let (limited, used) = recurrence(&s, id(13), 0, u32::MAX);
+        assert!(limited.is_none());
+        assert_eq!(used, 3);
+    }
+
+    #[test]
+    fn sum_uses_checked_index_arithmetic_and_caps_depth() {
+        let mut s = graph(vec![
+            Expr::Coord { axis: 0 },
+            Expr::IntLit { int_val: 1 },
+            binary(BinaryOp::Add, 0, 1),
+            Expr::IntLit { int_val: 2 },
+            Expr::Local { depth: 0 },
+            binary(BinaryOp::Mul, 4, 3),
+            Expr::Read {
+                buf: 0,
+                index: id(5),
+            },
+            sum(0, 2, 6),
+        ]);
+        let value = recurrence(&s, id(7), 3, 30).0.unwrap();
+        assert!(affine::equivalent(
+            value,
+            affine::variable(Cell {
+                buffer: 0,
+                index: 6
+            })
+        ));
+        assert!(recurrence(&s, id(7), 4, 30).0.is_none());
+        for node in 7..47 {
+            s.math.nodes.push(binary(BinaryOp::Add, node, node));
+        }
+        let (limited, used) = recurrence(&s, id(47), 3, u32::MAX);
+        assert!(limited.is_none());
+        assert_eq!(used, 32);
+    }
+
+    #[test]
+    fn nested_loop_reads_use_the_current_index_and_outer_accumulator() {
+        let s = graph(vec![
+            Expr::IntLit { int_val: 0 },
+            Expr::IntLit { int_val: 1 },
+            Expr::Length { buf: 0, axis: 0 },
+            Expr::Local { depth: 1 },
+            Expr::Local { depth: 2 },
+            binary(BinaryOp::Sub, 2, 3),
+            binary(BinaryOp::Sub, 5, 1),
+            Expr::Read {
+                buf: 0,
+                index: id(6),
+            },
+            Expr::RealLit {
+                real_val: CoreDy { m: 0, e: 0 },
+            },
+            binary(BinaryOp::Mul, 4, 8),
+            binary(BinaryOp::Add, 9, 7),
+            sum(0, 1, 10),
+            fold(8, 0, 2, 11),
+            Expr::Local { depth: 0 },
+            Expr::Read {
+                buf: 0,
+                index: id(13),
+            },
+            sum(0, 2, 14),
+        ]);
+        let value = recurrence(&s, id(12), 5, 200).0.unwrap();
+        assert!(affine::equivalent(
+            value,
+            affine::variable(Cell {
+                buffer: 0,
+                index: 0
+            })
+        ));
+        // The sum needs two different old cells, which a single Affine cannot represent.
+        let (multi, used) = recurrence(&s, id(15), 5, 200);
+        assert!(multi.is_none());
+        assert_eq!(used, 7);
     }
 
     #[test]
