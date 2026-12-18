@@ -1,6 +1,6 @@
 //! One logical cell per successful store, in program order. Loads leave no
 //! runtime entry; the proof relates both kinds of access to the event trace.
-use verikernel_model::effects::store::*;
+use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::launch::CoreParamDecl;
 use verikernel_model::operational::*;
@@ -9,7 +9,7 @@ use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
-use verimath_model::opspec::{Access, Extent, OpSpec};
+use verimath_model::opspec::{Access, Extent, OpSpec, Storage};
 use vstd::prelude::*;
 
 verus! {
@@ -245,10 +245,12 @@ pub open spec fn written(
     events: Seq<MemoryEvent>,
     c: Cell,
 ) -> bool {
-    &&& f32_cell(s, inp, c.buffer, seq![c.index as int])
-    &&& exists|i: int|
-        0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == f32_address(
+    exists|i: int|
+        0 <= i < events.len() && #[trigger] events[i].is_write && cells::event_at(
+            s,
+            inp,
             ctx,
+            events[i],
             c.buffer,
             seq![c.index as int],
         )
@@ -261,7 +263,7 @@ pub open spec fn tracking(
     events: Seq<MemoryEvent>,
     writes: Seq<Cell>,
 ) -> bool {
-    &&& f32_accesses_allowed(s, inp, ctx, events)
+    &&& cells::accesses_allowed(s, inp, ctx, events)
     &&& writes.no_duplicates()
     &&& forall|c: Cell| #[trigger] writes.contains(c) <==> written(s, inp, ctx, events, c)
     &&& forall|i: int, j: int|
@@ -284,15 +286,15 @@ proof fn lemma_push_permissions(
     cell: Cell,
 )
     requires
-        f32_accesses_allowed(s, inp, ctx, events),
-        f32_permitted_at(s, inp, ctx, e, cell.buffer, seq![cell.index as int]),
+        cells::accesses_allowed(s, inp, ctx, events),
+        cells::permitted_at(s, inp, ctx, e, cell.buffer, seq![cell.index as int]),
     ensures
-        f32_accesses_allowed(s, inp, ctx, events.push(e)),
+        cells::accesses_allowed(s, inp, ctx, events.push(e)),
 {
-    hide(f32_permitted_at);
+    hide(cells::permitted_at);
     let next = events.push(e);
     let allowed = |ev: MemoryEvent|
-        exists|b: u32, p: Shape| f32_permitted_at(s, inp, ctx, ev, b, p);
+        exists|b: u32, p: Shape| cells::permitted_at(s, inp, ctx, ev, b, p);
     assert forall|i: int| 0 <= i < next.len() implies allowed(#[trigger] next[i]) by {
         if i < events.len() {
             assert(next[i] == events[i]);
@@ -310,19 +312,16 @@ proof fn lemma_push_written(
     e: MemoryEvent,
     c: Cell,
 )
-    requires
-        e.width == 4,
     ensures
         written(s, inp, ctx, events.push(e), c) <==> written(s, inp, ctx, events, c) || (e.is_write
-            && f32_event_at(s, inp, ctx, e, c.buffer, seq![c.index as int])),
+            && cells::event_at(s, inp, ctx, e, c.buffer, seq![c.index as int])),
 {
-    hide(f32_cell);
-    hide(f32_address);
+    hide(cells::event_at);
     let next = events.push(e);
-    let addr = f32_address(ctx, c.buffer, seq![c.index as int]);
+    let store = |ev: MemoryEvent|
+        ev.is_write && cells::event_at(s, inp, ctx, ev, c.buffer, seq![c.index as int]);
     if written(s, inp, ctx, next, c) {
-        let i = choose|i: int|
-            0 <= i < next.len() && #[trigger] next[i].is_write && next[i].addr == addr;
+        let i = choose|i: int| 0 <= i < next.len() && store(#[trigger] next[i]);
         if i < events.len() {
             assert(next[i] == events[i]);
         } else {
@@ -330,15 +329,45 @@ proof fn lemma_push_written(
         }
     }
     if written(s, inp, ctx, events, c) {
-        let i = choose|i: int|
-            0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == addr;
+        let i = choose|i: int| 0 <= i < events.len() && store(#[trigger] events[i]);
         assert(next[i] == events[i]);
     }
     assert(next[events.len() as int] == e);
 }
 
+/// Equal starting addresses alone do not imply equal widths. A permitted
+/// store has a nonempty span, so its first byte determines its owner.
+pub(super) proof fn lemma_store_owner(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    events: Seq<MemoryEvent>,
+    i: int,
+    c: Cell,
+)
+    requires
+        cells::binding(s, inp, params, ctx, mem),
+        cells::accesses_allowed(s, inp, ctx, events),
+        0 <= i < events.len(),
+        events[i].is_write,
+        f32_cell(s, inp, c.buffer, seq![c.index as int]),
+        events[i].addr == element::at(s, ctx, c.buffer, seq![c.index as int]),
+    ensures
+        written(s, inp, ctx, events, c),
+{
+    hide(cells::binding);
+    hide(element::at);
+    let p = seq![c.index as int];
+    let (b, q) = choose|b: u32, q: Shape| cells::permitted_at(s, inp, ctx, events[i], b, q);
+    cells::lemma_cell_bounds(s, inp, params, ctx, mem, b, q);
+    cells::lemma_cell_bounds(s, inp, params, ctx, mem, c.buffer, p);
+    cells::lemma_unique_owner(s, inp, params, ctx, mem, b, q, c.buffer, p, events[i].addr);
+}
+
 /// The binding refers to the initial image, never the current memory. The
-/// caller establishes the event's address and direction from the actual step.
+/// caller establishes address, transfer width and direction from the step.
 pub proof fn lemma_extend(
     s: &OpSpec,
     inp: &InputState,
@@ -352,28 +381,29 @@ pub proof fn lemma_extend(
     after: Seq<Cell>,
 )
     requires
-        f32_binding(s, inp, params, ctx, mem),
+        cells::binding(s, inp, params, ctx, mem),
         tracking(s, inp, ctx, events, before),
         recorded(s, before, cell, e.is_write, after),
-        e.width == 4,
-        e.addr == f32_address(ctx, cell.buffer, seq![cell.index as int]),
+        e.width == element::width(buffer_dtype_at(s, cell.buffer as int)),
+        e.addr == element::at(s, ctx, cell.buffer, seq![cell.index as int]),
     ensures
         tracking(s, inp, ctx, events.push(e), after),
 {
-    hide(f32_binding);
-    hide(f32_address);
-    hide(f32_accesses_allowed);
+    hide(cells::binding);
+    hide(element::at);
+    hide(cells::accesses_allowed);
     let b = cell.buffer;
     let p = seq![cell.index as int];
     lemma_vector_index(s, inp, b as int, cell.index as int);
-    assert(f32_permitted_at(s, inp, ctx, e, b, p));
+    assert(cells::permitted_at(s, inp, ctx, e, b, p));
+    cells::lemma_cell_bounds(s, inp, params, ctx, mem, b, p);
     lemma_push_permissions(s, inp, ctx, events, e, cell);
     let next = events.push(e);
     assert forall|c: Cell| #[trigger] after.contains(c) <==> written(s, inp, ctx, next, c) by {
         lemma_push_written(s, inp, ctx, events, e, c);
         let q = seq![c.index as int];
-        if f32_event_at(s, inp, ctx, e, c.buffer, q) {
-            lemma_f32_cell_separation(s, inp, params, ctx, mem, b, p, c.buffer, q);
+        if cells::event_at(s, inp, ctx, e, c.buffer, q) {
+            cells::lemma_unique_owner(s, inp, params, ctx, mem, b, p, c.buffer, q, e.addr);
             assert(p[0] == q[0]);
             assert(c == cell);
         }
@@ -399,7 +429,9 @@ pub proof fn lemma_extend(
         } else {
             assert(next[j] == e);
             assert(!before.contains(cell));
-            assert(!written(s, inp, ctx, events, cell));
+            if events[i].addr == e.addr {
+                lemma_store_owner(s, inp, params, ctx, mem, events, i, cell);
+            }
         }
     }
 }
@@ -432,19 +464,104 @@ pub proof fn lemma_complete(
         tracking(s, inp, ctx, events, writes),
         covered(s, writes),
     ensures
-        f32_store_coverage(s, inp, ctx, events),
+        cells::store_coverage(s, inp, ctx, events),
 {
-    hide(f32_accesses_allowed);
-    hide(f32_address);
+    hide(cells::accesses_allowed);
+    hide(cells::event_at);
     assert forall|b: u32, p: Shape| #[trigger]
         f32_cell(s, inp, b, p) && !protected_location(s, b as int, p) implies exists|i: int|
-        0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == f32_address(
+        0 <= i < events.len() && #[trigger] events[i].is_write && cells::event_at(
+            s,
+            inp,
             ctx,
+            events[i],
             b,
             p,
         ) by {
         lemma_required(s, inp, writes, b, p);
         assert(written(s, inp, ctx, events, Cell { buffer: b, index: p[0] as u32 }));
+    }
+}
+
+/// An over-wide store touching both halfwords counts for neither, even at
+/// the correct base. Two occurrences of the same store cannot count as one.
+proof fn adjacent_halfwords(s: &OpSpec, inp: &InputState, ctx: ThreadContext)
+    requires
+        buffer_dtype_at(s, 0) == Storage::Bf16,
+        f32_cell(s, inp, 0, seq![0int]),
+        f32_cell(s, inp, 0, seq![1int]),
+        ctx.params_u64.dom().contains(0),
+{
+    hide(buffer_shape);
+    let left = Cell { buffer: 0, index: 0 };
+    let right = Cell { buffer: 0, index: 1 };
+    let a = ctx.params_u64[0] as int;
+    let e = MemoryEvent {
+        step_index: 0,
+        pc: 0,
+        is_write: true,
+        addr: a,
+        width: 2,
+        bytes: seq![0int, 0int],
+    };
+    let f = MemoryEvent { addr: a + 2, ..e };
+    let wide = MemoryEvent { width: 4, bytes: seq![0int, 0int, 0int, 0int], ..e };
+    let zero = MemoryEvent { width: 0, bytes: Seq::empty(), ..e };
+    let empty = Seq::<MemoryEvent>::empty();
+    lemma_push_written(s, inp, ctx, empty, e, left);
+    lemma_push_written(s, inp, ctx, empty, e, right);
+    lemma_push_written(s, inp, ctx, empty, f, right);
+    lemma_push_written(s, inp, ctx, empty, wide, left);
+    lemma_push_written(s, inp, ctx, empty, wide, right);
+    lemma_push_written(s, inp, ctx, empty, zero, left);
+    assert(written(s, inp, ctx, empty.push(e), left));
+    assert(!written(s, inp, ctx, empty.push(e), right));
+    assert(written(s, inp, ctx, empty.push(f), right));
+    assert(!written(s, inp, ctx, empty.push(wide), left));
+    assert(!written(s, inp, ctx, empty.push(wide), right));
+    assert(!written(s, inp, ctx, empty.push(zero), left));
+    let twice = seq![e, e];
+    assert(twice[0].is_write && twice[1].is_write);
+    assert(!tracking(s, inp, ctx, twice, seq![left]));
+}
+
+/// A protected store is still a write, even when every byte is unchanged.
+proof fn protected_rewrite(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+    c: Cell,
+    writes: Seq<Cell>,
+)
+    requires
+        cells::binding(s, inp, params, ctx, mem),
+        f32_cell(s, inp, c.buffer, seq![c.index as int]),
+        readable_buffer(s, c.buffer as int),
+        protected_location(s, c.buffer as int, seq![c.index as int]),
+{
+    hide(cells::binding);
+    let b = c.buffer;
+    let p = seq![c.index as int];
+    let a = element::at(s, ctx, b, p);
+    cells::lemma_cell_bounds(s, inp, params, ctx, mem, b, p);
+    let d = buffer_dtype_at(s, b as int);
+    let e = MemoryEvent {
+        step_index: 0,
+        pc: 0,
+        is_write: true,
+        addr: a,
+        width: element::width(d),
+        bytes: element::bytes(d, old_bits(inp, b as int, p)),
+    };
+    let events = seq![e];
+    assert(events[0].is_write);
+    assert(written(s, inp, ctx, events, c));
+    assert(!tracking(s, inp, ctx, events, writes)) by {
+        if tracking(s, inp, ctx, events, writes) {
+            cells::lemma_access_byte(s, inp, params, ctx, mem, events, 0, b, p, a);
+        }
     }
 }
 
