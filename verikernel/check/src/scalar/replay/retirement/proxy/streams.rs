@@ -278,7 +278,7 @@ mod tests {
 
     fn ss() -> KernelInst {
         WgmmaMmaAsyncSsBf16 {
-            d_regs: (0..4).map(|id| RegF32 { id }).collect(),
+            d_regs: (0..4).map(|id| RegF32 { id }).collect::<Vec<_>>().into(),
             desc_a: Reg64 { id: 0 },
             desc_b: Reg64 { id: 1 },
             n_dim: 8,

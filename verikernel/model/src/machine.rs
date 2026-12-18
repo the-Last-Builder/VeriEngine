@@ -12,6 +12,7 @@
 use crate::hardware::*;
 use crate::ir::*;
 use crate::launch::*;
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -434,8 +435,8 @@ pub open spec fn spec_lower_body(body: Seq<KernelStmt>, start: nat) -> Seq<FlatP
 // vector. `choose` selects a representative as a function of that view alone.
 // At the call sites the original vector witnesses existence. Equal views get
 // the same representative, preserving order and repeated register ids.
-pub open spec fn spec_vec_value<T>(s: Seq<T>) -> Vec<T> {
-    choose|v: Vec<T>| v@ == s
+pub open spec fn spec_vec_value<T>(s: Seq<T>) -> Arc<Vec<T>> {
+    choose|v: Arc<Vec<T>>| v@ == s
 }
 
 // Normalize only the variable-length operands. Fixed arrays already compare

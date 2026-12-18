@@ -574,7 +574,7 @@ mod tests {
         let (p, m) = lower(
             l,
             vec![WgmmaMmaAsyncSsBf16 {
-                d_regs: (0..4).map(|id| RegF32 { id }).collect(),
+                d_regs: (0..4).map(|id| RegF32 { id }).collect::<Vec<_>>().into(),
                 desc_a: D,
                 desc_b: D,
                 n_dim: 8,
@@ -599,7 +599,7 @@ mod tests {
     fn ss_and_rs_publish_only_their_own_rows_in_the_second_group() {
         let (k, mut ws, mut shared) = banks(TargetArch::Sm90a);
         let l = &k.launch;
-        let d_regs = || (0..4).map(|id| RegF32 { id }).collect();
+        let d_regs = || (0..4).map(|id| RegF32 { id }).collect::<Vec<_>>().into();
         let (p, m) = lower(
             l,
             vec![

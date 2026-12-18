@@ -832,13 +832,13 @@ mod tests {
                 map_id: 7,
                 desc_rd: rd(3),
                 dst_smem: r(4),
-                coords: vec![r(2), r(1), r(2)],
+                coords: vec![r(2), r(1), r(2)].into(),
                 mbar: region,
             },
             TmaStoreS2G {
                 map_id: 8,
                 desc_rd: rd(3),
-                coords: vec![],
+                coords: vec![].into(),
                 src_smem: r(7),
             },
             BulkCommitGroup,
@@ -875,7 +875,7 @@ mod tests {
             },
             WgmmaFence,
             WgmmaMmaAsyncSsBf16 {
-                d_regs: vec![f(5), f(3), f(5)],
+                d_regs: vec![f(5), f(3), f(5)].into(),
                 desc_a: rd(4),
                 desc_b: rd(3),
                 n_dim: 13,
@@ -884,7 +884,7 @@ mod tests {
                 trans_b: true,
             },
             WgmmaMmaAsyncRsBf16 {
-                d_regs: vec![f(4), f(3)],
+                d_regs: vec![f(4), f(3)].into(),
                 a_r4,
                 desc_b: rd(8),
                 n_dim: 97,
@@ -981,7 +981,7 @@ mod tests {
         let mut bad = round_trip(&program(vec![at(TmaStoreS2G {
             map_id: 0,
             desc_rd: rd(0),
-            coords: vec![],
+            coords: vec![].into(),
             src_smem: r(0),
         })]));
         bad[40..44].copy_from_slice(&134217728u32.to_le_bytes());

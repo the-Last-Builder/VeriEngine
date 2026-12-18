@@ -772,7 +772,7 @@ mod tests {
     fn wgmma_shapes_and_architecture_features() {
         let mut l = launch();
         let mma = |n_dim, count| KernelInst::WgmmaMmaAsyncSsBf16 {
-            d_regs: vec![RegF32 { id: 0 }; count],
+            d_regs: vec![RegF32 { id: 0 }; count].into(),
             desc_a: Reg64 { id: 0 },
             desc_b: Reg64 { id: 1 },
             n_dim,
@@ -794,7 +794,7 @@ mod tests {
         l.target_arch = TargetArch::Sm90a;
         assert_eq!(check_inst(&l, mma(8, 4)), Ok(()));
         for n in (8..=256).step_by(8) {
-            let regs = (0..n / 2).rev().map(|id| RegF32 { id }).collect();
+            let regs = (0..n / 2).rev().map(|id| RegF32 { id }).collect::<Vec<_>>().into();
             let mut p = program(KernelInst::WgmmaMmaAsyncRsBf16 {
                 d_regs: regs,
                 a_r4: std::array::from_fn(|id| Reg32 { id: id as u32 }),
@@ -983,7 +983,7 @@ mod tests {
             map_id: 9,
             desc_rd: Reg64 { id: 0 },
             dst_smem: Reg32 { id: 1 },
-            coords: vec![Reg32 { id: 0 }; rank],
+            coords: vec![Reg32 { id: 0 }; rank].into(),
             mbar: MbarTarget::StaticRegion { region_id },
         };
         assert_eq!(

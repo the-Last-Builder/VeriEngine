@@ -10,6 +10,7 @@
 //! Neither type guarantees slot 2 was declared or initialized. The indices are
 //! not physical register numbers assigned by an assembler.
 use crate::launch::{CmpOp, TargetArch};
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -150,10 +151,10 @@ pub enum KernelInst {
         map_id: u32,
         desc_rd: Reg64,
         dst_smem: Reg32,
-        coords: Vec<Reg32>,
+        coords: Arc<Vec<Reg32>>,
         mbar: MbarTarget,
     },
-    TmaStoreS2G { map_id: u32, desc_rd: Reg64, coords: Vec<Reg32>, src_smem: Reg32 },
+    TmaStoreS2G { map_id: u32, desc_rd: Reg64, coords: Arc<Vec<Reg32>>, src_smem: Reg32 },
     BulkCommitGroup,
     BulkWaitGroup { max_pending: u32, read_only: bool },
     FenceProxyAsyncSharedCta,
@@ -177,7 +178,7 @@ pub enum KernelInst {
     },
     WgmmaFence,
     WgmmaMmaAsyncSsBf16 {
-        d_regs: Vec<RegF32>,
+        d_regs: Arc<Vec<RegF32>>,
         desc_a: Reg64,
         desc_b: Reg64,
         n_dim: u32,
@@ -186,7 +187,7 @@ pub enum KernelInst {
         trans_b: bool,
     },
     WgmmaMmaAsyncRsBf16 {
-        d_regs: Vec<RegF32>,
+        d_regs: Arc<Vec<RegF32>>,
         a_r4: [Reg32; 4],
         desc_b: Reg64,
         n_dim: u32,

@@ -1,13 +1,14 @@
 //! N=24, reversed D ids, two dense tiles in a declaration above the first
 //! descriptor period. These are input images, not reachability premises.
 use super::*;
+use std::sync::Arc;
 use crate::launch::SharedElemKind;
 use crate::satisfaction;
 
 verus! {
 
 // Specify only the contents of caller-owned vectors and launch fields.
-spec fn example(l: &CoreLaunch, d: Vec<RegF32>) -> bool {
+spec fn example(l: &CoreLaunch, d: Arc<Vec<RegF32>>) -> bool {
     let ds = l.shared_regions@;
     &&& l.entry_name@ == seq![b'k'] && l.params@.len() == 0
     &&& l.target_arch == TargetArch::Sm90a
@@ -22,7 +23,7 @@ spec fn placement() -> Placement {
     Placement { origin: 262144, offsets: seq![0nat] }
 }
 
-spec fn inst(d: Vec<RegF32>, ss: bool, scale: bool) -> KernelInst {
+spec fn inst(d: Arc<Vec<RegF32>>, ss: bool, scale: bool) -> KernelInst {
     let b = Reg64 { id: 1 };
     if ss {
         KernelInst::WgmmaMmaAsyncSsBf16 {
@@ -111,7 +112,7 @@ spec fn offset(line: int, k: int) -> int {
 }
 
 // Keep declaration-pair uniqueness out of the double-quantified tile proof.
-proof fn sample_binding(l: &CoreLaunch, d: Vec<RegF32>) -> (range: SharedRange)
+proof fn sample_binding(l: &CoreLaunch, d: Arc<Vec<RegF32>>) -> (range: SharedRange)
     requires
         example(l, d),
     ensures
@@ -131,7 +132,7 @@ proof fn sample_binding(l: &CoreLaunch, d: Vec<RegF32>) -> (range: SharedRange)
     lemma_binding(l, p, 0)
 }
 
-proof fn sample_tile(l: &CoreLaunch, d: Vec<RegF32>, ss: bool, init: bool, id: u32, n: int)
+proof fn sample_tile(l: &CoreLaunch, d: Arc<Vec<RegF32>>, ss: bool, init: bool, id: u32, n: int)
     requires
         example(l, d),
         (id == 0 && n == 64 && ss) || (id == 1 && n == 24),
@@ -192,7 +193,7 @@ proof fn sample_tile(l: &CoreLaunch, d: Vec<RegF32>, ss: bool, init: bool, id: u
     }
 }
 
-proof fn sample_ready(l: &CoreLaunch, d: Vec<RegF32>, ss: bool, init: bool, scale: bool)
+proof fn sample_ready(l: &CoreLaunch, d: Arc<Vec<RegF32>>, ss: bool, init: bool, scale: bool)
     requires
         example(l, d),
         scale ==> init,
@@ -235,7 +236,7 @@ proof fn sample_ready(l: &CoreLaunch, d: Vec<RegF32>, ss: bool, init: bool, scal
     }
 }
 
-proof fn routed(l: &CoreLaunch, d: Vec<RegF32>)
+proof fn routed(l: &CoreLaunch, d: Arc<Vec<RegF32>>)
     requires
         example(l, d),
 {
@@ -273,7 +274,7 @@ proof fn routed(l: &CoreLaunch, d: Vec<RegF32>)
     assert(!footprint(l, p, y, rs).contains(262144int + 1942));
 }
 
-proof fn scale_control(l: &CoreLaunch, d: Vec<RegF32>, ss: bool)
+proof fn scale_control(l: &CoreLaunch, d: Arc<Vec<RegF32>>, ss: bool)
     requires
         example(l, d),
 {
@@ -291,7 +292,7 @@ proof fn scale_control(l: &CoreLaunch, d: Vec<RegF32>, ss: bool)
     assert(!ready(l, p, x, add));
 }
 
-proof fn missing_half(l: &CoreLaunch, d: Vec<RegF32>, ss: bool)
+proof fn missing_half(l: &CoreLaunch, d: Arc<Vec<RegF32>>, ss: bool)
     requires
         example(l, d),
 {
@@ -311,7 +312,7 @@ proof fn missing_half(l: &CoreLaunch, d: Vec<RegF32>, ss: bool)
     assert(!ready(l, p, missing, op));
 }
 
-proof fn changed_descriptor(l: &CoreLaunch, d: Vec<RegF32>, ss: bool)
+proof fn changed_descriptor(l: &CoreLaunch, d: Arc<Vec<RegF32>>, ss: bool)
     requires
         example(l, d),
 {
@@ -335,7 +336,7 @@ proof fn changed_descriptor(l: &CoreLaunch, d: Vec<RegF32>, ss: bool)
     assert(!addressable(l, p, alt, op));
 }
 
-proof fn register_controls(l: &CoreLaunch, d: Vec<RegF32>)
+proof fn register_controls(l: &CoreLaunch, d: Arc<Vec<RegF32>>)
     requires
         example(l, d),
 {
@@ -383,7 +384,7 @@ proof fn reference_words()
     assert(!reference().permits(TargetArch::Sm90a, 0x42040000)) by (compute_only);
 }
 
-proof fn ss_cell(l: &CoreLaunch, d: Vec<RegF32>, row: int, col: int)
+proof fn ss_cell(l: &CoreLaunch, d: Arc<Vec<RegF32>>, row: int, col: int)
     requires
         example(l, d),
         0 <= row < 64,
@@ -408,7 +409,7 @@ proof fn ss_cell(l: &CoreLaunch, d: Vec<RegF32>, row: int, col: int)
     assert(v.b =~= reference().b);
 }
 
-proof fn joint_write(l: &CoreLaunch, d: Vec<RegF32>)
+proof fn joint_write(l: &CoreLaunch, d: Arc<Vec<RegF32>>)
     requires
         example(l, d),
 {

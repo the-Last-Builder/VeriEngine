@@ -871,7 +871,7 @@ mod tests {
 
     fn ss() -> KernelInst {
         WgmmaMmaAsyncSsBf16 {
-            d_regs: (0..4).map(|id| RegF32 { id }).collect(),
+            d_regs: (0..4).map(|id| RegF32 { id }).collect::<Vec<_>>().into(),
             desc_a: Reg64 { id: 0 },
             desc_b: Reg64 { id: 1 },
             n_dim: 8,
@@ -883,7 +883,7 @@ mod tests {
 
     fn rs() -> KernelInst {
         WgmmaMmaAsyncRsBf16 {
-            d_regs: (4..8).map(|id| RegF32 { id }).collect(),
+            d_regs: (4..8).map(|id| RegF32 { id }).collect::<Vec<_>>().into(),
             a_r4: [0, 1, 2, 3].map(|id| Reg32 { id }),
             desc_b: Reg64 { id: 1 },
             n_dim: 8,
@@ -1003,7 +1003,7 @@ mod tests {
 
     fn d(ids: &[u32]) -> KernelInst {
         WgmmaMmaAsyncSsBf16 {
-            d_regs: ids.iter().map(|&id| RegF32 { id }).collect(),
+            d_regs: ids.iter().map(|&id| RegF32 { id }).collect::<Vec<_>>().into(),
             desc_a: Reg64 { id: 0 },
             desc_b: Reg64 { id: 1 },
             n_dim: ids.len() as u32 * 2,
@@ -1200,7 +1200,7 @@ mod tests {
                 map_id: 0,
                 desc_rd: Reg64 { id: 0 },
                 dst_smem: safe,
-                coords: vec![safe, safe, Reg32 { id: 0 }],
+                coords: vec![safe, safe, Reg32 { id: 0 }].into(),
                 mbar: MbarTarget::StaticRegion { region_id: 0 },
             },
         ] {

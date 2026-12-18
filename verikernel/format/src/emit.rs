@@ -1,5 +1,6 @@
 //! Verified structured control-flow lowering and canonical PTX emission.
 use self::Operand::*;
+use std::sync::Arc;
 use verikernel_model::encoding::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{
@@ -359,28 +360,9 @@ fn check_inst(l: &CoreLaunch, inst: &KernelInst) -> (res: Result<(), EmitError>)
     Ok(())
 }
 
-fn copy_values<T: Copy>(src: &[T]) -> (dst: Vec<T>)
-    ensures
-        dst@ == src@,
-{
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < src.len()
-        invariant
-            i <= src.len(),
-            out@ == src@.take(i as int),
-        decreases src.len() - i,
-    {
-        out.push(src[i]);
-        assert(out@ =~= src@.take(i + 1));
-        i += 1;
-    }
-    out
-}
-
 fn copy_inst(inst: &KernelInst) -> (out: KernelInst)
     ensures
-        spec_inst_value(out) == spec_inst_value(*inst),
+        out == *inst,
 {
     match inst {
         KernelInst::LoadParamU32 { dst_r, param_id } => KernelInst::LoadParamU32 {
@@ -590,13 +572,13 @@ fn copy_inst(inst: &KernelInst) -> (out: KernelInst)
             map_id: *map_id,
             desc_rd: *desc_rd,
             dst_smem: *dst_smem,
-            coords: copy_values(coords),
+            coords: coords.clone(),
             mbar: *mbar,
         },
         KernelInst::TmaStoreS2G { map_id, desc_rd, coords, src_smem } => KernelInst::TmaStoreS2G {
             map_id: *map_id,
             desc_rd: *desc_rd,
-            coords: copy_values(coords),
+            coords: coords.clone(),
             src_smem: *src_smem,
         },
         KernelInst::BulkCommitGroup => KernelInst::BulkCommitGroup,
@@ -641,7 +623,7 @@ fn copy_inst(inst: &KernelInst) -> (out: KernelInst)
             trans_a,
             trans_b,
         } => KernelInst::WgmmaMmaAsyncSsBf16 {
-            d_regs: copy_values(d_regs),
+            d_regs: d_regs.clone(),
             desc_a: *desc_a,
             desc_b: *desc_b,
             n_dim: *n_dim,
@@ -657,7 +639,7 @@ fn copy_inst(inst: &KernelInst) -> (out: KernelInst)
             scale_d,
             trans_b,
         } => KernelInst::WgmmaMmaAsyncRsBf16 {
-            d_regs: copy_values(d_regs),
+            d_regs: d_regs.clone(),
             a_r4: *a_r4,
             desc_b: *desc_b,
             n_dim: *n_dim,
@@ -722,41 +704,6 @@ pub open spec fn spec_program_emittable(launch: CoreLaunch, prog: KernelProgram)
     &&& spec_body_valid(launch, prog.body, prog.body@.len(), MAX_STMT_DEPTH)
 }
 
-// Compare copied operand vectors by value, without changing any control-flow lines.
-struct Lowering {
-    lines: Vec<FlatPtxLine>,
-}
-
-impl Lowering {
-    spec fn view(self) -> Seq<FlatPtxLine> {
-        spec_line_values(self.lines@)
-    }
-
-    fn push(&mut self, line: FlatPtxLine)
-        ensures
-            final(self).view() == old(self).view().push(spec_line_value(line)),
-    {
-        self.lines.push(line);
-        assert(self.view() =~= old(self).view().push(spec_line_value(line)));
-    }
-}
-
-broadcast proof fn project_concat(a: Seq<FlatPtxLine>, b: Seq<FlatPtxLine>)
-    ensures
-        #[trigger] spec_line_values(a + b) == spec_line_values(a) + spec_line_values(b),
-{
-    assert(spec_line_values(a + b) =~= spec_line_values(a) + spec_line_values(b));
-}
-
-broadcast proof fn project_push(a: Seq<FlatPtxLine>, line: FlatPtxLine)
-    ensures
-        #[trigger] spec_line_values(a.push(line)) == spec_line_values(a).push(
-            spec_line_value(line),
-        ),
-{
-    assert(spec_line_values(a.push(line)) =~= spec_line_values(a).push(spec_line_value(line)));
-}
-
 broadcast proof fn append_lines(a: Seq<FlatPtxLine>, b: Seq<FlatPtxLine>, c: Seq<FlatPtxLine>)
     ensures
         #[trigger] (a + (b + c)) == a + b + c,
@@ -769,28 +716,6 @@ broadcast proof fn append_line(a: Seq<FlatPtxLine>, b: Seq<FlatPtxLine>, line: F
         #[trigger] (a + b.push(line)) == (a + b).push(line),
 {
     assert(a + b.push(line) =~= (a + b).push(line));
-}
-
-proof fn project_pair(a: FlatPtxLine, b: FlatPtxLine)
-    ensures
-        spec_line_values(seq![a, b]) == Seq::empty().push(spec_line_value(a)).push(
-            spec_line_value(b),
-        ),
-{
-    assert(spec_line_values(seq![a, b]) =~= Seq::empty().push(spec_line_value(a)).push(
-        spec_line_value(b),
-    ));
-}
-
-proof fn project_triple(a: FlatPtxLine, b: FlatPtxLine, c: FlatPtxLine)
-    ensures
-        spec_line_values(seq![a, b, c]) == Seq::empty().push(spec_line_value(a)).push(
-            spec_line_value(b),
-        ).push(spec_line_value(c)),
-{
-    assert(spec_line_values(seq![a, b, c]) =~= Seq::empty().push(spec_line_value(a)).push(
-        spec_line_value(b),
-    ).push(spec_line_value(c)));
 }
 
 proof fn lemma_lower_step(body: Seq<KernelStmt>, start: nat)
@@ -812,15 +737,14 @@ fn lower_body(
     body: &Vec<KernelStmt>,
     start: u32,
     depth: u32,
-    out: &mut Lowering,
+    out: &mut Vec<FlatPtxLine>,
 ) -> (res: Result<u32, EmitError>)
     ensures
         res.is_ok() == (spec_body_valid(*l, *body, body@.len(), depth) && start
             + machine::spec_label_need(body@) <= u32::MAX),
         res.is_ok() ==> res->Ok_0 == start + machine::spec_label_need(body@),
-        res.is_ok() ==> final(out).view() == old(out).view() + spec_line_values(
-            machine::spec_lower_body(body@, start as nat),
-        ),
+        res.is_ok() ==> final(out)@ == old(out)@
+            + machine::spec_lower_body(body@, start as nat),
     decreases *body,
 {
     broadcast use Seq::add_empty_right;
@@ -836,13 +760,14 @@ fn lower_body(
             res.is_ok() ==> spec_body_valid(*l, *body, i as nat, depth),
             res.is_ok() ==> res->Ok_0 + machine::spec_label_need(body@.skip(i as int)) == start
                 + machine::spec_label_need(body@),
-            res.is_ok() ==> out.view() + spec_line_values(
-                machine::spec_lower_body(body@.skip(i as int), res->Ok_0 as nat),
-            ) == old(out).view() + spec_line_values(machine::spec_lower_body(body@, start as nat)),
+            res.is_ok() ==> out@ + machine::spec_lower_body(
+                body@.skip(i as int),
+                res->Ok_0 as nat,
+            ) == old(out)@ + machine::spec_lower_body(body@, start as nat),
         decreases body.len() - i,
     {
         if let Ok(next) = res {
-            let ghost before = out.view();
+            let ghost before = out@;
             let ghost rest = body@.skip(i as int);
             proof {
                 assert(rest.skip(1) =~= body@.skip(i + 1));
@@ -854,18 +779,12 @@ fn lower_body(
                 if res.is_ok() {
                     let first = machine::spec_lower_body(seq![rest[0]], next as nat);
                     let tail = machine::spec_lower_body(rest.skip(1), res->Ok_0 as nat);
-                    project_concat(first, tail);
-                    vstd::seq_lib::lemma_concat_associative(
-                        before,
-                        spec_line_values(first),
-                        spec_line_values(tail),
-                    );
+                    vstd::seq_lib::lemma_concat_associative(before, first, tail);
                 }
             }
         }
         i += 1;
     }
-    assert(spec_line_values(Seq::empty()) =~= Seq::empty());
     res
 }
 
@@ -874,26 +793,24 @@ fn lower_stmt(
     stmt: &KernelStmt,
     start: u32,
     depth: u32,
-    out: &mut Lowering,
+    out: &mut Vec<FlatPtxLine>,
 ) -> (res: Result<u32, EmitError>)
     ensures
         res.is_ok() == (spec_stmt_valid(*l, *stmt, depth) && start + spec_stmt_need(*stmt)
             <= u32::MAX),
         res.is_ok() ==> res->Ok_0 == start + spec_stmt_need(*stmt),
-        res.is_ok() ==> final(out).view() == old(out).view() + spec_line_values(
-            machine::spec_lower_body(seq![*stmt], start as nat),
-        ),
+        res.is_ok() ==> final(out)@ == old(out)@
+            + machine::spec_lower_body(seq![*stmt], start as nat),
     decreases *stmt,
 {
-    broadcast use {project_concat, project_push, append_lines, append_line, Seq::add_empty_right};
+    broadcast use {append_lines, append_line, Seq::add_empty_right};
 
     assert(seq![*stmt].skip(1) =~= Seq::empty());
-    assert(spec_line_values(Seq::empty()) =~= Seq::empty());
     assert(machine::spec_label_need(Seq::empty()) == 0);
     assert(machine::spec_lower_body(seq![*stmt].skip(1), start as nat + spec_stmt_need(*stmt))
         == Seq::empty());
     let ghost target = machine::spec_lower_body(seq![*stmt], start as nat);
-    let ghost expected = old(out).view() + spec_line_values(target);
+    let ghost expected = old(out)@ + target;
     match stmt {
         KernelStmt::Inst { inst, .. } => {
             check_inst(l, inst)?;
@@ -907,29 +824,18 @@ fn lower_stmt(
                     out.push(
                         FlatPtxLine::BranchIf { pred: *pred, negated: true, target_label: start },
                     );
-                    proof {
-                        project_triple(
-                            FlatPtxLine::Label { id: start },
-                            FlatPtxLine::Inst { inst: *inst },
-                            FlatPtxLine::BranchIf {
-                                pred: *pred,
-                                negated: true,
-                                target_label: start,
-                            },
-                        );
-                    }
                     assert(target == seq![
                         FlatPtxLine::Label { id: start },
                         FlatPtxLine::Inst { inst: *inst },
                         FlatPtxLine::BranchIf { pred: *pred, negated: true, target_label: start },
                     ]);
-                    assert(out.view() == expected);
+                    assert(out@ == expected);
                     return Ok(start + 1);
                 },
                 _ => out.push(FlatPtxLine::Inst { inst: copy_inst(inst) }),
             }
             assert(target == seq![FlatPtxLine::Inst { inst: *inst }]);
-            assert(out.view() == expected);
+            assert(out@ == expected);
             Ok(start)
         },
         KernelStmt::If { cond, then_body, else_body, .. } => {
@@ -948,21 +854,15 @@ fn lower_stmt(
             let next = lower_body(l, then_body, start + local, depth - 1, out)?;
             if else_body.is_empty() {
                 out.push(FlatPtxLine::Label { id: start });
-                assert(out.view() == expected);
+                assert(out@ == expected);
                 Ok(next)
             } else {
                 let end = start + 1;
                 out.push(FlatPtxLine::Branch { target_label: end });
                 out.push(FlatPtxLine::Label { id: start });
-                proof {
-                    project_pair(
-                        FlatPtxLine::Branch { target_label: end },
-                        FlatPtxLine::Label { id: start },
-                    );
-                }
                 let next = lower_body(l, else_body, next, depth - 1, out)?;
                 out.push(FlatPtxLine::Label { id: end });
-                assert(out.view() == expected);
+                assert(out@ == expected);
                 Ok(next)
             }
         },
@@ -986,31 +886,6 @@ fn lower_stmt(
                 },
             );
             out.push(FlatPtxLine::BranchIf { pred: *cond_pred, negated: true, target_label: exit });
-            proof {
-                project_triple(
-                    FlatPtxLine::Label { id: start },
-                    FlatPtxLine::Inst {
-                        inst: KernelInst::SetpU32 {
-                            dst_p: *cond_pred,
-                            op: CmpOp::Lt,
-                            lhs_r: *iv,
-                            rhs_u32: U32Operand::Reg { reg: *limit },
-                        },
-                    },
-                    FlatPtxLine::BranchIf { pred: *cond_pred, negated: true, target_label: exit },
-                );
-                project_triple(
-                    FlatPtxLine::Inst {
-                        inst: KernelInst::AddU32 {
-                            dst_r: *iv,
-                            lhs_r: *iv,
-                            rhs_u32: U32Operand::Imm { val: *step },
-                        },
-                    },
-                    FlatPtxLine::Branch { target_label: start },
-                    FlatPtxLine::Label { id: exit },
-                );
-            }
             let next = lower_body(l, body, start + 2, depth - 1, out)?;
             out.push(
                 FlatPtxLine::Inst {
@@ -1023,7 +898,7 @@ fn lower_stmt(
             );
             out.push(FlatPtxLine::Branch { target_label: start });
             out.push(FlatPtxLine::Label { id: exit });
-            assert(out.view() == expected);
+            assert(out@ == expected);
             Ok(next)
         },
     }
@@ -1101,6 +976,8 @@ pub fn lower_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<VerifiedPtxM
     ensures
         res.is_ok() == spec_program_emittable(*l, *p),
         res.is_ok() ==> spec_ast_refines_program(*l, *p, res->Ok_0),
+        res.is_ok() ==> res->Ok_0.lines@ == machine::spec_lower_body(p.body@, 1)
+            + seq![FlatPtxLine::Ret],
         res.is_ok() ==> machine::spec_labels_unique(res->Ok_0.lines@),
         res.is_ok() ==> machine::spec_branches_well_scoped(res->Ok_0.lines@),
         res.is_ok() ==> spec_printed_labels_unique_and_scoped(res->Ok_0.lines@),
@@ -1108,26 +985,25 @@ pub fn lower_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<VerifiedPtxM
             spec_label_disjoint_from_symbols(*l, #[trigger] spec_label(id)),
         res.is_ok() ==> res->Ok_0.lines@.len() > 0 && res->Ok_0.lines@.last() == FlatPtxLine::Ret,
 {
-    broadcast use {project_concat, Seq::add_empty_left};
+    broadcast use Seq::add_empty_left;
 
     check_symbols(l)?;
-    let mut out = Lowering { lines: Vec::new() };
-    assert(out.view() =~= Seq::empty());
+    let mut out = Vec::new();
     let next_label = lower_body(l, &p.body, 1, MAX_STMT_DEPTH, &mut out)?;
     out.push(FlatPtxLine::Ret);
-    assert(out.view() =~= spec_line_values(
-        machine::spec_lower_body(p.body@, 1) + seq![FlatPtxLine::Ret],
-    ));
+    assert(out@ =~= machine::spec_lower_body(p.body@, 1) + seq![FlatPtxLine::Ret]);
+    let mut entry_name = Vec::new();
+    push_bytes(&mut entry_name, &l.entry_name);
     let ast = VerifiedPtxModule {
         target_arch: l.target_arch,
-        entry_name: copy_values(&l.entry_name),
+        entry_name,
         maxnreg: l.maxnreg,
         reg_p: p.reg_p_count,
         reg_h: p.reg_h_count,
         reg_r: p.reg_r_count,
         reg_rd: p.reg_rd_count,
         reg_f: p.reg_f_count,
-        lines: out.lines,
+        lines: out,
         next_label,
     };
     proof {
@@ -2139,7 +2015,7 @@ pub open spec fn spec_header_prefix(bytes: Seq<u8>, arch: TargetArch) -> bool {
     prefix.len() <= bytes.len() && bytes.take(prefix.len() as int) == prefix
 }
 
-// Lowering compares vector operands by contents rather than allocation identity.
+// Refinement compares vector operands by contents rather than allocation identity.
 // The encoder only reads those contents, so every refinement gives the same bytes.
 proof fn lemma_line_encoding(l: CoreLaunch, line: FlatPtxLine)
     ensures
@@ -2149,11 +2025,11 @@ proof fn lemma_line_encoding(l: CoreLaunch, line: FlatPtxLine)
     if let FlatPtxLine::Inst { inst } = line {
         match inst {
             KernelInst::TmaLoadG2S { coords, .. } | KernelInst::TmaStoreS2G { coords, .. } => {
-                assert(exists|v: Vec<Reg32>| v@ == coords@);
+                assert(exists|v: Arc<Vec<Reg32>>| v@ == coords@);
             },
             KernelInst::WgmmaMmaAsyncSsBf16 { d_regs, .. }
             | KernelInst::WgmmaMmaAsyncRsBf16 { d_regs, .. } => {
-                assert(exists|v: Vec<RegF32>| v@ == d_regs@);
+                assert(exists|v: Arc<Vec<RegF32>>| v@ == d_regs@);
             },
             _ => {},
         }
@@ -2219,6 +2095,7 @@ pub fn lower_and_encode_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<
         res.is_ok() ==> ({
             let (ast, bytes) = res->Ok_0;
             &&& spec_ast_refines_program(*l, *p, ast)
+            &&& ast.lines@ == machine::spec_lower_body(p.body@, 1) + seq![FlatPtxLine::Ret]
             &&& bytes@ == spec_encode_ptx_module(*l, ast)
             &&& bytes@.len() > 0 && spec_header_prefix(bytes@, l.target_arch)
             &&& spec_ptx_refines_program(*l, *p, bytes@)
@@ -2407,7 +2284,7 @@ mod tests {
                         map_id: 3,
                         desc_rd: rd(1),
                         dst_smem: r(2),
-                        coords: vec![r(3), r(3)],
+                        coords: vec![r(3), r(3)].into(),
                         mbar: target,
                     }),
                 ],
@@ -2490,7 +2367,7 @@ mod tests {
                     inst(TmaStoreS2G {
                         map_id: 3,
                         desc_rd: rd(1),
-                        coords: vec![r(3), r(3)],
+                        coords: vec![r(3), r(3)].into(),
                         src_smem: r(2),
                     }),
                     inst(BulkCommitGroup),
@@ -2536,7 +2413,7 @@ mod tests {
             }),
             inst(WgmmaFence),
             inst(WgmmaMmaAsyncSsBf16 {
-                d_regs: d.to_vec(),
+                d_regs: d.to_vec().into(),
                 desc_a: rd(2),
                 desc_b: rd(3),
                 n_dim: 8,
@@ -2545,7 +2422,7 @@ mod tests {
                 trans_b: true,
             }),
             inst(WgmmaMmaAsyncRsBf16 {
-                d_regs: d.to_vec(),
+                d_regs: d.to_vec().into(),
                 a_r4: [r(4), r(5), r(6), r(7)],
                 desc_b: rd(3),
                 n_dim: 8,
@@ -2572,7 +2449,7 @@ mod tests {
         body.extend([
             inst(WgmmaFence),
             inst(WgmmaMmaAsyncRsBf16 {
-                d_regs: (0..12).rev().map(f).collect(),
+                d_regs: (0..12).rev().map(f).collect::<Vec<_>>().into(),
                 a_r4: [r(4), r(5), r(6), r(7)],
                 desc_b: rd(1),
                 n_dim: 24,
@@ -2592,6 +2469,71 @@ mod tests {
         let text = assemble(&launch(TargetArch::Sm90a), &p, "sm_90a");
         assert!(text.contains("m64n24k16.f32.bf16.bf16 {%f11, %f10, %f9"));
         assert!(text.contains("wgmma.wait_group.sync.aligned 7;"));
+    }
+
+    #[test]
+    fn lowering_shares_operands_but_encoding_is_independent_of_allocation() {
+        let launch = launch(TargetArch::Sm90a);
+        let load = Arc::new(vec![r(3), r(3)]);
+        let store = Arc::new(vec![r(4), r(2)]);
+        let ss = Arc::new(vec![f(6), f(3), f(5), f(0)]);
+        let rs = Arc::new(vec![f(2), f(0), f(3), f(1)]);
+        let p = program(vec![
+            inst(TmaLoadG2S {
+                map_id: 3,
+                desc_rd: rd(1),
+                dst_smem: r(2),
+                coords: load.clone(),
+                mbar: MbarTarget::StaticRegion { region_id: 4 },
+            }),
+            inst(TmaStoreS2G {
+                map_id: 3,
+                desc_rd: rd(1),
+                coords: store.clone(),
+                src_smem: r(2),
+            }),
+            inst(WgmmaMmaAsyncSsBf16 {
+                d_regs: ss.clone(),
+                desc_a: rd(2),
+                desc_b: rd(3),
+                n_dim: 8,
+                scale_d: false,
+                trans_a: false,
+                trans_b: true,
+            }),
+            inst(WgmmaMmaAsyncRsBf16 {
+                d_regs: rs.clone(),
+                a_r4: [r(4), r(5), r(6), r(7)],
+                desc_b: rd(3),
+                n_dim: 8,
+                scale_d: true,
+                trans_b: false,
+            }),
+        ]);
+        let (ast, bytes) = lower_and_encode_ptx(&launch, &p).unwrap();
+        use FlatPtxLine::{Inst, Ret};
+        assert!(matches!(ast.lines.as_slice(), [
+            Inst { inst: TmaLoadG2S { coords: a, .. } },
+            Inst { inst: TmaStoreS2G { coords: b, .. } },
+            Inst { inst: WgmmaMmaAsyncSsBf16 { d_regs: c, .. } },
+            Inst { inst: WgmmaMmaAsyncRsBf16 { d_regs: d, .. } },
+            Ret,
+        ] if Arc::ptr_eq(a, &load) && Arc::ptr_eq(b, &store)
+            && Arc::ptr_eq(c, &ss) && Arc::ptr_eq(d, &rs)));
+        let wire = crate::freeze_program(&p).unwrap();
+        let decoded = crate::read_program(&wire).unwrap();
+        assert_eq!(decoded, p);
+        assert_eq!(crate::freeze_program(&decoded).unwrap(), wire);
+        assert_eq!(encode_ptx(&launch, &decoded).unwrap(), bytes);
+        let text = String::from_utf8(bytes).unwrap();
+        for operands in [
+            "{%r3, %r3}",
+            "{%r4, %r2}",
+            "{%f6, %f3, %f5, %f0}",
+            "{%f2, %f0, %f3, %f1}",
+        ] {
+            assert!(text.contains(operands), "{text}");
+        }
     }
 
     #[test]
@@ -2752,7 +2694,7 @@ mod tests {
     #[test]
     fn literal_widths_and_label_exhaustion() {
         let l = launch(TargetArch::Sm120);
-        let mut out = Lowering { lines: vec![] };
+        let mut out = vec![];
         let wait = inst(MbarrierWaitParity {
             target: MbarTarget::StaticRegion { region_id: 4 },
             parity: ParityOperand::Imm { val: 1 },
@@ -2844,7 +2786,7 @@ mod tests {
                 TmaStoreS2G {
                     map_id: 0,
                     desc_rd: rd(0),
-                    coords: vec![r(0), r(1)],
+                    coords: vec![r(0), r(1)].into(),
                     src_smem: r(2),
                 },
                 EmitError::UnknownTensorMapId,
@@ -2853,14 +2795,14 @@ mod tests {
                 TmaStoreS2G {
                     map_id: 3,
                     desc_rd: rd(0),
-                    coords: vec![r(0)],
+                    coords: vec![r(0)].into(),
                     src_smem: r(2),
                 },
                 EmitError::InvalidTmaRank,
             ),
             (
                 WgmmaMmaAsyncSsBf16 {
-                    d_regs: vec![f(0)],
+                    d_regs: vec![f(0)].into(),
                     desc_a: rd(0),
                     desc_b: rd(1),
                     n_dim: 8,
