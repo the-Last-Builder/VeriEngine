@@ -275,42 +275,67 @@ mod tests {
         .unwrap()
     }
 
-    verus! {
-
-#[test]
-fn retired_warps_move_lane_images_with_their_own_rounds() {
-    let k = copy();
-    let (mut ws, shared) = witness::begin(&k, 0).unwrap();
-    let mut guide = Guide::empty();
-    let ghost mut done = Seq::<int>::empty();
-    for (h, w) in ws.iter_mut().enumerate() {
-        while !matches!(k.module.lines[w.pc], FlatPtxLine::Ret) {
-            issued::advance(&mut guide, &k, w, Ghost(h as int)).unwrap();
-            proof {
-                done = done.push(h as int);
-            }
+    #[test]
+    fn retired_warps_move_lane_images_with_their_own_rounds() {
+        let k = copy();
+        let (mut ws, mut shared) = witness::begin(&k, 0).unwrap();
+        let mut guide = Guide::empty();
+        let mut cur = issue::Cursor {
+            g: 0,
+            barrier: None,
+        };
+        while cur.g < ws.len() {
+            cur = issue::serve(
+                &mut guide,
+                &k,
+                &mut ws,
+                &mut shared,
+                0,
+                cur,
+                Ghost::assume_new(),
+                Ghost::assume_new(),
+            )
+            .unwrap();
         }
-        proof {
-            done = done.push(h as int);
+        assert!(cur.barrier.is_none());
+        let rounds = [ws[0].steps, ws[1].steps];
+        assert_ne!(rounds[0], rounds[1]);
+        let images: Vec<_> = ws
+            .iter()
+            .flat_map(|w| &w.lanes)
+            .map(|a| (a.writes.as_ptr(), a.values.as_ptr()))
+            .collect();
+        let rows = finish(
+            Ghost::assume_new(),
+            Ghost::assume_new(),
+            ws,
+            Ghost::assume_new(),
+            Ghost::assume_new(),
+            Ghost::assume_new(),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 64);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.steps, rounds[i / 32]);
+            assert_eq!((row.writes.as_ptr(), row.values.as_ptr()), images[i]);
+            assert_eq!(
+                row.writes,
+                [Cell {
+                    buffer: 1,
+                    index: i as u32
+                }]
+            );
+            assert_eq!(row.values.len(), 1);
+            assert_eq!(
+                row.values[0].ideal.variable,
+                Some(Cell {
+                    buffer: 0,
+                    index: i as u32
+                })
+            );
         }
     }
-    let rounds = [ws[0].steps, ws[1].steps];
-    assert_ne!(rounds[0], rounds[1]);
-    let images: Vec<_> = ws.iter().flat_map(|w| &w.lanes).map(
-        |a| (a.writes.as_ptr(), a.values.as_ptr()),
-    ).collect();
-    let rows = finish(Ghost(&k), Ghost(0), ws, Ghost(&shared), Ghost(0), Ghost(done)).unwrap();
-    assert_eq!(rows.len(), 64);
-    for (i, row) in rows.iter().enumerate() {
-        assert_eq!(row.steps, rounds[i / 32]);
-        assert_eq!((row.writes.as_ptr(), row.values.as_ptr()), images[i]);
-        assert_eq!(row.writes, [Cell { buffer: 1, index: i as u32 }]);
-        assert_eq!(row.values.len(), 1);
-        assert_eq!(row.values[0].ideal.variable, Some(Cell { buffer: 0, index: i as u32 }));
-    }
-}
 
-} // verus!
     #[test]
     fn malformed_second_warp_does_not_return_a_partial_block() {
         let k = copy();

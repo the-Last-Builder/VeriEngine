@@ -17,20 +17,21 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
-pub(super) mod base;
-pub(super) mod banks;
-pub mod fragments;
-pub mod block;
-pub(super) mod retired;
-pub mod group;
-pub mod epochs;
-pub(super) mod service;
- pub(super) mod issued;
-pub(super) mod matrix;
-pub(super) mod issue_memory;
 pub(super) mod arrival;
-mod shuffle;
+pub(super) mod banks;
+pub(super) mod base;
+pub mod block;
+pub mod epochs;
+pub mod fragments;
+pub mod group;
+pub(super) mod issue;
+pub(super) mod issue_memory;
+pub(super) mod issued;
+pub(super) mod matrix;
 pub(super) mod numerical;
+pub(super) mod retired;
+pub(super) mod service;
+mod shuffle;
 pub mod witness;
 
 verus! {
@@ -91,6 +92,9 @@ pub(super) fn coordinates(l: &CoreLaunch, t: u64) -> (out: Option<ThreadCoords>)
 pub enum Stop {
     RegisterLimit,
     Control { pc: usize },
+    /// The selected warp stopped somewhere other than the first warp of this sweep.
+    /// `None` denotes a return, not a barrier PC.
+    Barrier { pc: usize, expected: Option<usize> },
     Budget { pc: usize, steps: usize },
     Address { pc: usize },
     Unsupported { pc: usize },
@@ -145,7 +149,12 @@ impl State {
         Self,
     >)
         ensures
-            out is Some ==> address::blank(&out->Some_0.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count),
+            out is Some ==> address::blank(
+                &out->Some_0.addr,
+                p.reg_r_count,
+                p.reg_rd_count,
+                p.reg_p_count,
+            ),
             out is Some && static_f32(s) ==> out->Some_0.prefix(s, p, l, coords, 0, 0),
     {
         if p.reg_r_count > 4096 || p.reg_rd_count > 4096 || p.reg_f_count > 4096 || p.reg_p_count
@@ -300,7 +309,12 @@ proof fn lemma_step(
             &&& b.represents(s, inp, ctx, post, u, trace)
             &&& forall|p: verikernel_model::launch::placement::Placement| #[trigger]
                 address::placed(s, l, p, &a.addr, ctx, pre) ==> address::placed(
-                    s, l, p, &b.addr, ctx, post,
+                    s,
+                    l,
+                    p,
+                    &b.addr,
+                    ctx,
+                    post,
                 )
         }),
 {
