@@ -20,7 +20,7 @@
 //! To audit a formula, start at `freeze_op_spec`. `prepare_manifest` fixes IDs and
 //! policies before any body is read. `freeze_parsed` collects signatures, then follows
 //! constraint and output functions through `Translator` to build scalar `Expr` trees.
-//! Compare the result with `expr_sort` and `eval_expr` in `spec_model/src/opspec/expr.rs`:
+//! Compare the result with `expr_sort` and `eval_expr` in `verimath/model/src/opspec/expr.rs`:
 //! `syn` supplies syntax, not Rust name resolution, type inference or execution semantics.
 //! In particular, `i64` and `f64` in signatures denote mathematical integers and reals;
 //! they do not insert machine overflow or rounding after each operation.
@@ -36,9 +36,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use verikernel_spec_model::CoreDy;
-use verikernel_spec_model::CoreValueRange;
-use verikernel_spec_model::opspec::{
+use verimath_model::CoreDy;
+use verimath_model::CoreValueRange;
+use verimath_model::opspec::{
     Access, BinaryOp, BufferDecl, DimBound, Domain, Effects, Expr, Extent, Math, Mode, Numerics,
     OpSpec, OutputDef, ReduceKind, ScalarDecl, Storage, TolerancePolicy, ToleranceScale, UnaryOp,
     Uniqueness,

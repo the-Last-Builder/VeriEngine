@@ -15,17 +15,30 @@ edition = "2024"
 [workspace]
 
 [dependencies]
-verikernel-spec-model = { path = "$root/verikernel/spec_model" }
-verikernel-ptx-semantics = { path = "$root/verikernel/ptx_semantics" }
-verikernel-certified = { path = "$root/verikernel/certified" }
+verimath-model = { path = "$root/verimath/model" }
+verimath-check = { path = "$root/verimath/check" }
+verikernel-model = { path = "$root/verikernel/model" }
+verikernel-format = { path = "$root/verikernel/format" }
+verikernel-check = { path = "$root/verikernel/check" }
 TOML
 cat >src/main.rs <<'RS'
 #![forbid(unsafe_code)]
-use verikernel_certified::{bind_ptx, encode_ptx};
-use verikernel_ptx_semantics::{KernelInst, KernelProgram, KernelStmt, Reg64, RegF32};
-use verikernel_spec_model::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr, TargetArch};
+use verikernel_check::bind_ptx;
+use verikernel_format::encode_ptx;
+use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr, TargetArch};
+use verikernel_model::{KernelInst, KernelProgram, KernelStmt, Reg64, RegF32};
+use verimath_check::numerics::rounding::{inverse_log_rounds_to, inverse_sqrt_rounds_to};
+use verimath_model::{CoreDy, CoreValueRange};
 
 fn main() {
+    let at = |m| {
+        let x = CoreDy { m, e: 0 };
+        CoreValueRange { lo: x, hi: x }
+    };
+    assert!(inverse_sqrt_rounds_to(at(128), 0x3db504f3));
+    assert!(!inverse_sqrt_rounds_to(at(128), 0x3db504f2));
+    assert!(inverse_log_rounds_to(at(2), 0x3fb8aa3b, 9));
+    assert!(!inverse_log_rounds_to(at(2), 0x3fb8aa3b, 3));
     let ptr = |id, name: &[u8]| CoreParamDecl {
         param_id: id,
         name: name.to_vec(),

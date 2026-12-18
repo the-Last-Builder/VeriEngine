@@ -1,0 +1,21 @@
+[package]
+name = "verikernel-check"
+version.workspace = true
+edition.workspace = true
+description = "Verified checking components for physical PTX programs and launches."
+
+[package.metadata.verus]
+verify = true
+
+[lib]
+name = "verikernel_check"
+
+[dependencies]
+vstd.workspace = true
+verimath-model.workspace = true
+verimath-check.workspace = true
+verikernel-model.workspace = true
+verikernel-format.workspace = true
+
+[lints]
+workspace = true

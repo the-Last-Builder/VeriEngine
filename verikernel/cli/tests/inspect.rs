@@ -19,8 +19,8 @@ use copy::{COPY_MANIFEST, COPY_SOURCE};
 use std::fs;
 use std::process::Command;
 use verikernel_cli::inspect;
-use verikernel_ptx_semantics::{KernelInst, KernelStmt, Reg64, RegF32};
-use verikernel_spec_model::{CoreParamKind, DimExpr, TargetArch};
+use verikernel_model::launch::{CoreParamKind, DimExpr, TargetArch};
+use verikernel_model::{KernelInst, KernelStmt, Reg64, RegF32};
 
 // `MATH` is the rank-two matrix copy form accepted by the frontend and by inspection; this is
 // intentionally broader than the rank-one F32 requirement of the separate satisfaction predicate.

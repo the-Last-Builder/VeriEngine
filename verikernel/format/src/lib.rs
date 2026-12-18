@@ -1,0 +1,25 @@
+//! Verified structural lowering and PTX byte encoding, not a kernel verdict.
+#![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
+#![cfg_attr(
+    not(verus_only),
+    allow(
+        unused_variables,
+        unused_imports,
+        unused_mut,
+        non_shorthand_field_patterns,
+        clippy::assign_op_pattern,
+        clippy::vec_init_then_push,
+        clippy::ptr_arg,
+        clippy::manual_is_multiple_of,
+        clippy::manual_div_ceil,
+        clippy::manual_map,
+        clippy::too_many_arguments,
+        clippy::collapsible_if,
+        clippy::question_mark,
+    )
+)]
+
+pub mod emit;
+
+pub use emit::{encode_ptx, lower_ptx, EmitError};

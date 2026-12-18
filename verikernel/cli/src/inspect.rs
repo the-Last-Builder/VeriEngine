@@ -13,12 +13,12 @@
 //!    (`FrozenOpSpec::buffer_names`) to produce `CoreParamKind::Ptr { buf_id }`. Parameter IDs
 //!    and buffer IDs are not required to coincide, and buffer use/order is not inferred.
 //! 4. Only after the launch contract is valid does `ptx::parse` consume the canonical
-//!    straight-line PTX subset into `verikernel_ptx_semantics::KernelProgram`.
+//!    straight-line PTX subset into `verikernel_model::KernelProgram`.
 //!
 //! Scope limits enforced here: target `sm_90a` or `sm_120a`; positive block and grid exactly
 //! `[1,1,1]`; exactly two F32 buffers with no dimensions or scalars; two distinct parameter names
 //! and distinct bound buffers; fixed zero shared memory, no tensor maps, no `maxnreg`. Unlike
-//! `verikernel_ptx_semantics::satisfaction::f32_launch_valid`, inspection does not require
+//! `verikernel_model::satisfaction::f32_launch_valid`, inspection does not require
 //! rank-one shapes, `buf_id == param_id` declaration order, reserved `L_` symbol rejection or
 //! parameter names distinct from the entry name; rank-two `Matrix` examples inspect successfully.
 //! Those stronger launch/program obligations belong to the satisfaction predicate and PTX
@@ -32,9 +32,9 @@ use crate::math_frontend::{FrozenOpSpec, freeze_op_spec_json};
 use crate::ptx;
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use verikernel_ptx_semantics::KernelProgram;
-use verikernel_spec_model::opspec::Storage;
-use verikernel_spec_model::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr, TargetArch};
+use verikernel_model::KernelProgram;
+use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr, TargetArch};
+use verimath_model::opspec::Storage;
 
 /// Read-only parsed inputs. No assertion about the behavior of the program is implied.
 ///
@@ -99,7 +99,7 @@ fn object<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, String> {
 // Conservative ASCII symbol gate for the entry and parameter names before they are formatted
 // into the exact PTX header and copied into `CoreLaunch` byte vectors. It accepts only nonempty
 // `[A-Za-z0-9_]` names with no leading digit and rejects the single discard name `_`. It does
-// not implement the stricter symbol/launch rules from ptx_semantics: `kernel_symbol` also
+// not implement the stricter symbol/launch rules from the kernel model: `kernel_symbol` also
 // reserves the `L_` label prefix, and `f32_launch_valid` requires parameter names to differ from
 // the entry name. Inspection is a textual binding check, not the satisfaction predicate.
 fn identifier(name: &str) -> Result<(), String> {

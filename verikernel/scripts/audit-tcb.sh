@@ -2,12 +2,10 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-# Read these scopes from narrowest to widest. Humans review the meaning of
-# the three specifications. Verus also checks certified, which may implement
-# executable algorithms. Including the CLI and tools in source checks does
-# not extend any proof to their parsers, generated PTX or simulation results.
-specs=(spec_model hardware_numerics ptx_semantics)
-verified=("${specs[@]}" certified)
+# Only the two models are declarative. Keep every executable proof root
+# after its dependencies. Scanning the tools does not verify their behavior.
+specs=(../verimath/model model)
+verified=(../verimath/model ../verimath/check model format check)
 crates=("${verified[@]}" cli ../tools/ptx-dsl ../tools/ptx-sim)
 sources=("${crates[@]/%//src}")
 sources+=(cli/tests ../tools/ptx-{dsl,sim}/tests)
@@ -45,7 +43,8 @@ if ! jq -es --args '
     "#!/usr/bin/env bash", "set -euo pipefail", "proof=$(mktemp -d)",
     "trap \u0027rm -rf \"$proof\"\u0027 EXIT", "set -x"
   ] + ($ARGS.positional | map(
-    "cargo verus verify --locked --offline --target-dir \"$proof\" --fwd-verus-args-to roots -p verikernel-\(gsub("_"; "-")) -- -V spinoff-all --no-cheating")); true)) and
+    (if startswith("../verimath/") then "verimath-" + split("/")[-1] else "verikernel-" + . end) as $pkg |
+    "cargo verus verify --locked --offline --target-dir \"$proof\" --fwd-verus-args-to roots -p \($pkg) -- -V spinoff-all --no-cheating")); true)) and
   ($vk | tostring | contains("--rlimit") | not)
 ' "${verified[@]}" <<<"$local_gate
 $workspace_gate" >/dev/null; then
@@ -55,12 +54,12 @@ fi
 
 # No out-of-tree sources, Cargo overrides, suppression directives or native
 # builds. The standalone GPU runner is compiled only by check-hw-harness.
-for dir in spec_io synth corpus sim dsl; do
+for dir in spec_io synth corpus sim dsl spec_model hardware_numerics ptx_semantics certified; do
   [[ ! -e $dir ]] || { echo "TCB AUDIT FAILED: obsolete path $dir" >&2; exit 1; }
 done
 # Old focus runs wrote native objects here. Never prune the directory: links,
 # native sources, Rust files and manifests remain subject to the full inventory.
-bad=$(find . ../tools/ptx-{dsl,sim} \( -type l -o -name .cargo -o -name '*ffi*.rs' -o -name build.rs \
+bad=$(find . ../verimath ../tools/ptx-{dsl,sim} \( -type l -o -name .cargo -o -name '*ffi*.rs' -o -name build.rs \
   -o -iname '*.vkir.json' -o -iname '*.proof.json' \
   -o \( -iregex '.*\.\(c\|cc\|cpp\|cxx\|cu\|cuh\|h\|hpp\|s\|asm\)' \
         ! -path ../tools/ptx-sim/sota_driver_cublaslt_runner.cu \) \
@@ -94,20 +93,23 @@ import tomllib
 
 core = Path.cwd()
 paths = [Path(d).resolve() for d in sys.argv[1:]]
-roots = {"verikernel-" + p.name.removeprefix("ptx-").replace("_", "-"): p for p in paths}
-model, hw, ptx, certified, cli, dsl, sim = roots
-specs = {model, hw, ptx}
-verified = specs | {certified}
+math, arithmetic, kernel, encoding, checker, cli, dsl, sim = (
+    "verimath-model", "verimath-check", "verikernel-model", "verikernel-format",
+    "verikernel-check", "verikernel-cli", "verikernel-dsl", "verikernel-sim",
+)
+verified = {math, arithmetic, kernel, encoding, checker}
 serde = {"serde", "serde_json"}
 allowed = {
-    model: {"vstd"},
-    hw: {"vstd", model},
-    ptx: {"vstd", model, hw},
-    certified: {"vstd"} | specs,
-    cli: {model, ptx, "clap", "syn"} | serde,
+    math: {"vstd"},
+    arithmetic: {"vstd", math},
+    kernel: {"vstd", math},
+    encoding: {"vstd", kernel},
+    checker: {"vstd", math, arithmetic, kernel, encoding},
+    cli: {math, kernel, "clap", "syn"} | serde,
     dsl: set(),
-    sim: {model},
+    sim: {kernel},
 }
+roots = dict(zip(allowed, paths, strict=True))
 features = {"serde": {"derive"}, "clap": {"derive"}, "serde_json": {"float_roundtrip"},
             "syn": {"full", "parsing"}}
 registry = "registry+https://github.com/rust-lang/crates.io-index"
@@ -134,7 +136,7 @@ def require(condition, error):
     if not condition:
         sys.exit(f"TCB AUDIT FAILED: {error}")
 
-inventory = (core, roots[dsl], roots[sim])
+inventory = (core, core.parent / "verimath", roots[dsl], roots[sim])
 physical = {m for root in inventory for m in root.rglob("Cargo.toml")}
 expected = {root / "Cargo.toml" for root in paths}
 require(physical == expected, f"unexpected or missing manifests: {sorted(physical ^ expected)}")
@@ -146,7 +148,7 @@ declared = workspace["workspace"]["dependencies"]
 for key in pins:
     require(declared.get(key) == "=" + version, f"expected exact crates.io pin for {key}: ={version}")
 for key, dep in declared.items():
-    require(not key.startswith("verikernel") or key in roots, f"unknown workspace dependency {key}")
+    require(not key.startswith(("verimath", "verikernel")) or key in roots, f"unknown workspace dependency {key}")
     require(key in pins or (key not in checksums and
             not (isinstance(dep, dict) and dep.get("package") in checksums)),
             f"unexpected Verus support dependency or alias: {key}")
@@ -168,10 +170,15 @@ metadata = json.loads(subprocess.check_output([
 packages = {Path(p["manifest_path"]): p for p in metadata["packages"]}
 targets = {}
 for manifest, pkg in packages.items():
-    if pkg["name"].startswith("verikernel") or any(manifest.is_relative_to(r) for r in inventory):
+    if pkg["name"].startswith(("verimath", "verikernel")) or any(manifest.is_relative_to(r) for r in inventory):
         require(manifest.parent == roots.get(pkg["name"]), f"{manifest}: unexpected member {pkg['name']}")
     require(not any(dep["name"] == sim for dep in pkg["dependencies"]), f"{manifest}: {sim} must have no dependents")
     for dep in pkg["dependencies"]:
+        if pkg["name"] in roots and dep["name"] in roots:
+            permitted = allowed[pkg["name"]] if dep["kind"] is None else set()
+            if pkg["name"] == sim and dep["kind"] == "dev":
+                permitted = {dsl}
+            require(dep["name"] in permitted, f"{manifest}: forbidden local edge to {dep['name']}")
         if dep["name"] in checksums or dep["rename"] in checksums:
             require(dep["name"] in pins and not dep["rename"] and dep["source"] == registry
                     and dep["req"] == "=" + version and dep["uses_default_features"] and not dep["features"]
@@ -247,9 +254,12 @@ for name, root in roots.items():
                 f"{manifest}: resolved syn must enable only full and parsing")
 
     permitted = {name} | deps
-    for key in (certified, ptx, hw):
-        if key in permitted:
-            permitted.update(allowed[key])
+    pending = list(deps & roots.keys())
+    while pending:
+        for key in allowed[pending.pop()] - permitted:
+            permitted.add(key)
+            if key in roots:
+                pending.append(key)
     for line in tree(name, "--all-features", "--edges", "normal,dev,build"):
         key = line.split()[0]
         if key in permitted:
@@ -257,7 +267,7 @@ for name, root in roots.items():
         external = line.split("|")[0]
         require(name != dsl and (name not in verified or external in vstd)
                 and " (/" not in external
-                and not re.search(r"cuda|cvc[0-9]|^veri(cache|kernel|engine)|^(rand|getrandom)$", key, re.I),
+                and not re.search(r"cuda|cvc[0-9]|^veri(cache|kernel|math|engine)|^(rand|getrandom)$", key, re.I),
                 f"{manifest}: forbidden package in dependency tree: {key}")
 
 # Match every physical Rust source, including hidden files. The generated API
@@ -310,7 +320,9 @@ reject_matches -g '*.rs' -g Cargo.toml 'cvc[0-9]|\bverikernel[-_](core|spec[-_]i
 # Rejection tests may mention obsolete CLI flags.
 reject_matches -g '*.rs' -e '--(lifted|ir|proof)\b' cli/src
 reject_matches -g '*.rs' -g Cargo.toml '\bverikernel[-_]sim\b|(verikernel|\.\.)/sim\b|\bptx-sim\b' "${verified[@]}" cli ../tools/ptx-dsl
-reject_matches -g '*.rs' '\bverikernel[-_](certified|cli)\b' ../tools/ptx-sim ../tools/ptx-dsl
+reject_matches -g '*.rs' '\b(veri(kernel|math)[-_]check|verikernel[-_](cli|format))\b' ../tools/ptx-sim ../tools/ptx-dsl
+reject_matches -g '*.rs' '\bverikernel[-_](spec[-_]model|hardware[-_]numerics|ptx[-_]semantics|certified)\b' "${sources[@]}"
+reject_matches -g '*.rs' '\bverikernel[-_](model|check|format|cli|dsl|sim)\b' ../verimath
 
 # Keep file discovery consistent with the coverage scan above. Running a rule
 # with default ignore filters could silently skip a file counted as covered.
@@ -323,7 +335,7 @@ for rule in no-assume-admit-truncate no-external-escape no-external-body no-unve
   scan "rules/$rule.yml" "${verified[@]/%//src}"
 done
 
-# Keep both private proof suites reachable from the verified crate root.
+# Keep each private proof suite reachable from its own verified checker.
 # verified-attributes restricts the shape of each conditional declaration.
 # That local rule cannot detect a missing declaration or one copied into a
 # disconnected file. Compare the entire sorted list and check every path:
@@ -339,16 +351,18 @@ rule:
     has: {kind: attribute, regex: "^cfg\\(verus_only\\)$"}
 '
 if ! ast-grep scan "${scan_args[@]}" --inline-rules "$verus_only" --json=compact "${verified[@]/%//src}" |
-  jq -e 'all(.[]; .file == "certified/src/lib.rs") and
-    (map(.text) | sort) == ["#[cfg(verus_only)]\nmod effects_tests;", "#[cfg(verus_only)]\nmod opspec_proof_tests;"]' >/dev/null; then
-  echo 'TCB AUDIT FAILED: expected only the two private proof suites in certified/src/lib.rs' >&2
+  jq -e 'map([.file, .text]) | sort == [
+    ["../verimath/check/src/lib.rs", "#[cfg(verus_only)]\nmod opspec_proof_tests;"],
+    ["check/src/lib.rs", "#[cfg(verus_only)]\nmod effects_tests;"]
+  ]' >/dev/null; then
+  echo 'TCB AUDIT FAILED: expected only the two private proof suites in their respective checker roots' >&2
   exit 1
 fi
 
 # Scan the roots and both complete subtrees, not just the linked files.
 # A verification-only impl could change method resolution in production code.
-suites=(certified/src/{effects_tests,opspec_proof_tests}.rs)
-for file in "${suites[@]}" certified/src/effects_tests/{copy,copy/execution,copy/math,copy/vector,fma,fma/execution,fma/math}.rs; do
+suites=(check/src/effects_tests.rs ../verimath/check/src/opspec_proof_tests.rs)
+for file in "${suites[@]}" check/src/effects_tests/{copy,copy/execution,copy/math,copy/vector,fma,fma/execution,fma/math}.rs; do
   [[ -f $file ]] || { echo "TCB AUDIT FAILED: missing private proof suite file: $file" >&2; exit 1; }
 done
 for dir in "${suites[@]%.rs}"; do
@@ -369,13 +383,13 @@ rule:
 '
 if ! ast-grep scan "${scan_args[@]}" --inline-rules "$suite_modules" --json=compact "${suites[@]}" |
   jq -e 'map([.file, .text]) | sort == [
-    ["certified/src/effects_tests.rs", "mod copy;"],
-    ["certified/src/effects_tests.rs", "mod fma;"],
-    ["certified/src/effects_tests/copy.rs", "mod execution;"],
-    ["certified/src/effects_tests/copy.rs", "mod math;"],
-    ["certified/src/effects_tests/copy.rs", "mod vector;"],
-    ["certified/src/effects_tests/fma.rs", "mod execution;"],
-    ["certified/src/effects_tests/fma.rs", "mod math;"]
+    ["check/src/effects_tests.rs", "mod copy;"],
+    ["check/src/effects_tests.rs", "mod fma;"],
+    ["check/src/effects_tests/copy.rs", "mod execution;"],
+    ["check/src/effects_tests/copy.rs", "mod math;"],
+    ["check/src/effects_tests/copy.rs", "mod vector;"],
+    ["check/src/effects_tests/fma.rs", "mod execution;"],
+    ["check/src/effects_tests/fma.rs", "mod math;"]
   ]' >/dev/null; then
   echo 'TCB AUDIT FAILED: unexpected or missing private proof suite module declaration' >&2
   exit 1
@@ -400,4 +414,4 @@ for dir in "${specs[@]/%//src}"; do
   lines="$(find "$dir" -type f -name '*.rs' -exec cat {} + | wc -l)"
   printf '  Specification   %-28s %6d\n' "$dir" "$lines"
 done
-echo 'TCB audit OK: five core packages, three declarative specifications, isolated DSL and simulator.'
+echo 'TCB audit OK: five verified roots, two declarative models, isolated CLI, DSL and simulator.'

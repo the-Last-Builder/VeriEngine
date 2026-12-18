@@ -2352,7 +2352,7 @@ L_DONE:
                 dims: vec![32, 2],
                 box_dims: vec![32, 1],
                 elem_strides: vec![],
-                swizzle: verikernel_spec_model::SwizzleKind::Linear,
+                swizzle: verikernel_model::launch::SwizzleKind::Linear,
                 oob_zero_fill: true,
             },
         )]);

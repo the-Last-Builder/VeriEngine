@@ -80,7 +80,7 @@ For example, online softmax can maintain a running maximum, mass and accumulator
 
 ## Target packages and trust boundary
 
-These are **destination names**, not a request to create empty crates. The first five rows are the independent Verus roots in gate order. A dependency build does not verify a root.
+The first five rows are independent Verus roots in gate order. A dependency build does not verify a root. The table assigns responsibilities, not implementation status: see the [checkout map](../verikernel/README.md#crates-and-tools) before using a package or API. Add a package only with a real consumer.
 
 | Path | Cargo package | Responsibility and allowed direction |
 |---|---|---|

@@ -2,7 +2,7 @@
 
 This is the **current reference** for semantic preservation and the inspection frontend. The [approved math authoring contract](../../docs/verikernel.md#verimath-and-authoring) replaces source interpretation with ordinary Rust construction. Preserve the obligations and counterexamples below, not a second authoring language.
 
-The mathematical contract is the immutable `OpSpec` data in [spec_model/src/opspec](../spec_model/src/opspec/) together with pure Verus `spec fn` definitions. No checker predicate, search procedure, simulation, digest or historical pass record is part of the specification. Machine-checked satisfiable examples and rejected counterexamples are in [certified/src/opspec_proof_tests.rs](../certified/src/opspec_proof_tests.rs); single-thread trace and memory-effect examples are in [certified/src/effects_tests.rs](../certified/src/effects_tests.rs). The current CLI freezes this data for inspection only; no executable verification or issuance path consumes it.
+The mathematical contract is the immutable `OpSpec` data in [verimath/model/src/opspec](../../verimath/model/src/opspec/) together with pure Verus `spec fn` definitions. No checker predicate, search procedure, simulation, digest or historical pass record is part of the specification. Machine-checked satisfiable examples and rejected counterexamples are in [verimath/check/src/opspec_proof_tests.rs](../../verimath/check/src/opspec_proof_tests.rs); single-thread trace and memory-effect examples are in [check/src/effects_tests.rs](../check/src/effects_tests.rs). The current CLI freezes this data for inspection only; no executable verification or issuance path consumes it.
 
 ## Canonical structure
 
@@ -28,7 +28,7 @@ The mathematical contract is the immutable `OpSpec` data in [spec_model/src/opsp
 - Non-integer storage uses a nearest finite-code relation with sign preservation for signed-magnitude floating formats (`F16`, `Bf16`, `F32`, `E4m3`, `E5m2`, `E2m1x2`) and an even-code tie-break. `nearest_ok` requires existence and uniqueness of that nearest code; `Cast`, `Quantize` and exact-bit encoding are undefined when `nearest_ok` does not hold. Binary float casts reject overflow to infinity.
 - `TolerancePolicy::ExactBits` additionally requires `reference_bits_defined`: integer references must be representable and non-integer references must have a defined unique nearest code. Exact-bit comparison also requires a finite observed bit word.
 
-The current expression evaluator returns native Verus `real` witnesses. The [completed-real proofs and executable enclosures](architecture.md#analytic-rounding) do not require an irrational to have a native witness. A successful interval check does not, by itself, discharge `formula_defined` for an expression in this evaluator.
+The current expression evaluator returns native Verus `real` witnesses. [Native-point agreement](../../verimath/model/src/analysis/native.rs) proves that, on the legal input domain, returning `Some(y)` for `sqrt`, `exp` or `log` is equivalent to the completed result being the point `y`. The [completed-real proofs and executable enclosures](architecture.md#analytic-rounding) do not require an irrational to have a native witness. A successful interval check does not, by itself, discharge `formula_defined` for an expression in this evaluator.
 
 ## Satisfaction layers
 
@@ -36,7 +36,7 @@ The current expression evaluator returns native Verus `real` witnesses. The [com
 - `input_domain_nonempty`: `well_formed` plus existence of a legal `InputState` satisfying all dimension, scalar, tensor, range, uniqueness and explicit constraint assumptions with positive buffer shapes.
 - `formula_defined`: `well_formed`, defined constraints, and a defined typed reference value at every output coordinate for every legal input.
 - `satisfies(spec, input, execution)`: `spec_valid` (`well_formed` and `input_domain_nonempty` and `formula_defined`), `input_valid`, and `run_obligations` (`effects_satisfied` and `acc_dtype_satisfied` and `outputs_numeric_satisfied`).
-- `behavior_satisfies_spec` is only a property of one fixed input-to-observation mapping. It is not the concrete PTX program theorem over every permitted execution; that is the separate narrow proposition `kernel_satisfies_spec` in [ptx_semantics/src/satisfaction.rs](../ptx_semantics/src/satisfaction.rs).
+- `behavior_satisfies_spec` is only a property of one fixed input-to-observation mapping. It is not the concrete PTX program theorem over every permitted execution; that is the separate narrow proposition `kernel_satisfies_spec` in [model/src/satisfaction.rs](../model/src/satisfaction.rs).
 
 ### Numeric obligations
 
@@ -56,7 +56,7 @@ Physical write counts are independent of mathematical equality:
 
 ### Machine-checked examples and counterexamples
 
-The verified examples in `certified/src/opspec_proof_tests.rs` establish both acceptance and rejection boundaries, including:
+The verified examples in `verimath/check/src/opspec_proof_tests.rs` establish both acceptance and rejection boundaries, including:
 
 - empty input domain rejected and undefined input reads rejected;
 - empty math rejected, missing tolerance rejected, undefined reference rejected;
@@ -65,7 +65,7 @@ The verified examples in `certified/src/opspec_proof_tests.rs` establish both ac
 - protected `InOut` write rejected while matching preserved bits with a matching formula succeeds, and a protected coordinate whose formula disagrees with preserved old bits fails;
 - integer quantization/cast boundaries for `U8` and `I32`.
 
-`certified/src/effects_tests.rs` verifies a protected first element of a two-word `InOut` vector broadcast to the second element: the correct single store satisfies access and coverage, while omitting the store, writing the protected target twice, writing the protected target again with identical bytes and writing the first unowned byte are all rejected. Each example is named by its `check_*` or `lemma_*` function in the corresponding file.
+`check/src/effects_tests.rs` verifies a protected first element of a two-word `InOut` vector broadcast to the second element: the correct single store satisfies access and coverage, while omitting the store, writing the protected target twice, writing the protected target again with identical bytes and writing the first unowned byte are all rejected. Each example is named by its `check_*` or `lemma_*` function in the corresponding file.
 
 ## Rust math frontend and manifest
 

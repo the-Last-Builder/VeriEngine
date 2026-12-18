@@ -1,8 +1,8 @@
-//! Read the straight-line subset of `ptx_semantics::encoding` without normalizing text.
+//! Read the straight-line subset of `verikernel_model::encoding` without normalizing text.
 //!
 //! Reading path: `inspect::inspect` validates launch metadata and parameter bindings, then
 //! calls `parse(ptx, target, entry, [first, second])`. The accepted text is exactly the
-//! canonical PTX 8.7 encoding (`ptx_semantics::encoding::spec_encode_ptx_module`) for a launch
+//! canonical PTX 8.7 encoding (`verikernel_model::encoding::spec_encode_ptx_module`) for a launch
 //! with two `.u64` pointer parameters, no shared regions, tensor maps or `maxnreg`, and a body
 //! made only of `ld.param.u64`, `ld.global.f32` and `st.global.f32` followed by one final
 //! `    ret;\n}\n`. The parser never skips, repairs or normalizes comments, directives, guards,
@@ -14,7 +14,7 @@
 //!   no access to manifest buffer IDs, which are stored separately in `CoreLaunch.params[].kind`.
 //! - `KernelProgram` has an implicit return: there is no `KernelStmt::Ret`. The parser consumes
 //!   the single canonical final `ret` via `strip_suffix`, so the resulting `body` contains only
-//!   `KernelStmt::Inst` entries and `ptx_semantics` appends the return when lowering/encoding.
+//!   `KernelStmt::Inst` entries and `verikernel_model` appends the return when lowering/encoding.
 //! - Optional register declarations are accepted only in canonical bank order (%p, %h, %r,
 //!   %rd, %f) matching `spec_encode_registers`; each bank is optional, its count must be a
 //!   nonzero canonical `u32` decimal, and every used register ID must be below its bank count.
@@ -23,7 +23,7 @@
 //!   empty `KernelProgram.body`; nothing here requires at least one instruction. On any error
 //!   no partial program is returned.
 
-use verikernel_ptx_semantics::{KernelInst, KernelProgram, KernelStmt, Reg64, RegF32};
+use verikernel_model::{KernelInst, KernelProgram, KernelStmt, Reg64, RegF32};
 
 // Parse a canonical unsigned decimal spelling for a register ID or bank count. Leading zeros
 // on multi-digit values are rejected so text matches canonical encoding output (`%rd1`, not

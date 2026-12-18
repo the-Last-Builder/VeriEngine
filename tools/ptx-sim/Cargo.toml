@@ -5,7 +5,7 @@ edition.workspace = true
 description = "Pure-CPU Hopper and Blackwell PTX simulator and numerical codecs."
 
 [dependencies]
-verikernel-spec-model.workspace = true
+verikernel-model.workspace = true
 
 [dev-dependencies]
 verikernel-dsl.workspace = true

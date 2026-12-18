@@ -28,7 +28,7 @@ utils:
                   - kind: function_mode
                   - kind: mod_item
   # Match the local form, not the file path. audit-tcb.sh separately
-  # requires both declarations in certified/src/lib.rs and private-proof-suites
+  # requires each declaration at its checker root and private-proof-suites
   # limits what can appear in the files they bring into verification.
   proof-suite:
     kind: declaration_with_attrs

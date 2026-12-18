@@ -5,7 +5,7 @@
 use super::dyadic::{Dy, MAX_MANTISSA_BITS};
 use super::format::FloatFormat;
 use crate::ptx::{MmaKind, WgmmaInputKind, WgmmaKind};
-use verikernel_spec_model::TargetArch;
+use verikernel_model::launch::TargetArch;
 
 /// Final mantissa rounding mode of a Tensor Core fixed-point accumulator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

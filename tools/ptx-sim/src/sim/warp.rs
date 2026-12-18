@@ -11,7 +11,7 @@ use super::mma::{MmaDotInput, eval_mma_dot, eval_sm90_fp8_warp_mma_dot};
 use crate::hw_numerics::{TensorCoreConfig, TensorCoreLowering, f16_to_f32};
 use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst, PtxTarget, WgmmaDescriptor};
 use crate::ptx::{DType, MmaKind, WgmmaInputKind};
-use verikernel_spec_model::{SwizzleKind, TargetArch};
+use verikernel_model::launch::{SwizzleKind, TargetArch};
 
 /// Validates `bar.warp.sync` membermask convergence against active warp lanes.
 pub(super) fn execute_bar_warp_sync(

@@ -9,7 +9,7 @@ use crate::ptx::ast::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use verikernel_spec_model::SwizzleKind;
+use verikernel_model::launch::SwizzleKind;
 
 /// Simulated behavior of an external device transport call.
 #[derive(Clone, Debug, PartialEq, Eq)]

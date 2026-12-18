@@ -13,11 +13,13 @@ This file is the authoritative engineering specification for all human developer
 │   ├── kernel/           # vericache-kernel  — Verus verified SlotMonitor state machine & 4-tier invariants (--no-cheating)
 │   ├── drivers/          # vericache-drivers — Verus verified DriverGate & 5 pure-Rust dlopen FFI modules (0 C, 0 build.rs)
 │   └── api/              # vericache         — Sans-IO verified facade (move-only tickets, StageDag, TenantQuota, ReadOnlySlab, RDMA MW)
-├── verikernel/           # VeriKernel — declarative PTX semantics, verified components and input inspection for Hopper and Blackwell (Verus / Z3)
-│   ├── spec_model/       # verikernel-spec-model        — Declarative operator math, exact numbers and launch declarations
-│   ├── hardware_numerics/ # verikernel-hardware-numerics — Declarative per-target numerical and resource profiles
-│   ├── ptx_semantics/    # verikernel-ptx-semantics     — Declarative PTX IR, execution/effects semantics, satisfaction and structural encoding
-│   ├── certified/        # verikernel-certified         — Verus-verified components and structural PTX lowering/encoding
+├── verimath/             # VeriMath — target-independent operator mathematics (Verus / Z3)
+│   ├── model/            # verimath-model              — Declarative math, exact numbers, analysis and rounding
+│   └── check/            # verimath-check              — Verified numerical and algebraic algorithms
+├── verikernel/           # VeriKernel — Hopper and Blackwell PTX semantics, verified components and input inspection
+│   ├── model/            # verikernel-model            — Declarative launch, target profiles, PTX IR, execution, satisfaction and encoding
+│   ├── format/           # verikernel-format           — Verified structural lowering and PTX encoding
+│   ├── check/            # verikernel-check            — Verified physical checking components and byte binding
 │   └── cli/              # verikernel-cli               — Non-certifying input inspection and Rust math manifest freezing
 ├── tools/                # Optional VeriKernel authoring and simulation tools
 │   ├── ptx-dsl/          # verikernel-dsl               — Zero-dependency PTX authoring API and generated `PUBLIC_API.rs`
@@ -112,7 +114,7 @@ Use the pinned containers rather than ad-hoc host toolchains: `script/verify` fo
 |---|---|---|
 | Full workspace compile check | `just check workspace` | Checks compilation across all workspace crates |
 | `VeriCache` formal gate | `just check vericache` | Z3 verification + `--no-cheating` + AST/TCB audit |
-| `VeriKernel` formal gate | `just check verikernel` (audit only: `just audit verikernel`) | Verus/Z3 `--no-cheating` on four verified crates, AST/TCB audit over five core crates and optional tools, `verusfmt` / package-scoped `cargo fmt`, Clippy and CPU tests |
+| `VeriKernel` formal gate | `just check verikernel` (audit only: `just audit verikernel`) | Verus/Z3 `--no-cheating` on five verified roots, AST/TCB audit over both models, both checkers, format, CLI and optional tools, `verusfmt` / package-scoped `cargo fmt`, Clippy and CPU tests |
 | `veriengine` CPU gate | `just check veriengine` | `fmt --check` + `clippy -D warnings` + `ast-grep` redline audit + all CPU unit, property, and template `cpu_gate` tests |
 | External model package audit | `just audit package <repo>` | Enforces the full `model-package` tier gate (DAG allowlist, zero unsafe, zero build-time CUDA link, `clippy.toml`, scoped `ast-grep` rules) |
 | Single-GPU container command | `just gpu <id> <cmd>` | Pass the explicitly allocated GPU index |

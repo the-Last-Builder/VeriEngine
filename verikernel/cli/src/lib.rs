@@ -18,7 +18,7 @@
 //! Read `verikernel/cli/src/inspect.rs` first: `inspect::inspect` is the single entry point
 //! used by the `verikernel` binary (`main.rs`). It freezes the Rust math source and manifest
 //! through `math_frontend::freeze_op_spec_json` into `FrozenOpSpec` (a canonical
-//! `verikernel_spec_model::opspec::OpSpec` plus declaration names), decodes the launch JSON
+//! `verimath_model::opspec::OpSpec` plus declaration names), decodes the launch JSON
 //! into a `CoreLaunch` with ordered `CoreParamDecl` pointer bindings, and asks `ptx::parse`
 //! for a `KernelProgram`. The result is `Inspection`, whose getters expose those three
 //! parsed products for reporting; no behaviour is asserted and no obligation is discharged.
@@ -34,7 +34,7 @@
 //!   Range bounds round outward, tolerances round inward, and Rust source literals decode
 //!   exactly; `math_frontend::resolve_range` and `resolve_policy` call these helpers.
 //! - `ptx.rs` parses the canonical straight-line PTX text subset into
-//!   `verikernel_ptx_semantics::KernelProgram`. It compares exact framing and spellings,
+//!   `verikernel_model::KernelProgram`. It compares exact framing and spellings,
 //!   produces only `KernelStmt::Inst` entries, and leaves the final `ret` implicit in the
 //!   canonical program representation.
 //! - `main.rs` owns file I/O and stdout/stderr. It prints `INSPECT ONLY · not verified`,

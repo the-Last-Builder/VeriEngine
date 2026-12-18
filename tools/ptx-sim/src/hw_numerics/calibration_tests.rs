@@ -9,7 +9,7 @@ mod tests {
     use serde::Deserialize;
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
-    use verikernel_spec_model::TargetArch;
+    use verikernel_model::launch::TargetArch;
 
     #[derive(Deserialize)]
     struct Calibration {

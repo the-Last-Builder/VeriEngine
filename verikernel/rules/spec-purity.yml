@@ -2,7 +2,7 @@ id: spec-purity
 language: verus
 severity: error
 message: "Specifications allow data and verified spec/proof functions only, including under cfg."
-# Apply to spec_model, hardware_numerics and ptx_semantics before cfg
+# Apply to both VeriMath and VeriKernel models before cfg
 # selection. A spec function defines mathematical meaning; a proof function
 # establishes facts about it. An unmarked fn is executable even inside
 # verus!, so rejecting only an explicit exec keyword would be insufficient.

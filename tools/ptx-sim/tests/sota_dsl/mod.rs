@@ -4,9 +4,9 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 use verikernel_dsl::{KernelBuilder, Mbarrier, Reg32};
+use verikernel_model::launch::SwizzleKind;
 use verikernel_sim::ptx::{Operand, PtxInst, PtxStmt, parse_ptx};
 use verikernel_sim::sim::SimTensorMap;
-use verikernel_spec_model::SwizzleKind;
 
 pub fn offset(kb: &mut KernelBuilder, base: Reg32, bytes: u32) -> Reg32 {
     if bytes == 0 {

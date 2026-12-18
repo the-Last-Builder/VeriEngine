@@ -22,10 +22,11 @@ members = [
     "templates/model-package",
     "templates/policy",
     "templates/topology",
-    "verikernel/spec_model",
-    "verikernel/hardware_numerics",
-    "verikernel/ptx_semantics",
-    "verikernel/certified",
+    "verimath/model",
+    "verimath/check",
+    "verikernel/model",
+    "verikernel/format",
+    "verikernel/check",
     "verikernel/cli",
     "tools/ptx-dsl",
     "tools/ptx-sim",
@@ -60,10 +61,11 @@ veriengine-cli = { path = "veriengine/cli" }
 veriengine-serve = { path = "veriengine/serve" }
 veriengine = { path = "veriengine/sdk" }
 veriengine-testing = { path = "veriengine/testing" }
-verikernel-spec-model = { path = "verikernel/spec_model" }
-verikernel-hardware-numerics = { path = "verikernel/hardware_numerics" }
-verikernel-ptx-semantics = { path = "verikernel/ptx_semantics" }
-verikernel-certified = { path = "verikernel/certified" }
+verimath-model = { path = "verimath/model" }
+verimath-check = { path = "verimath/check" }
+verikernel-model = { path = "verikernel/model" }
+verikernel-format = { path = "verikernel/format" }
+verikernel-check = { path = "verikernel/check" }
 verikernel-cli = { path = "verikernel/cli" }
 verikernel-dsl = { path = "tools/ptx-dsl" }
 verikernel-sim = { path = "tools/ptx-sim" }

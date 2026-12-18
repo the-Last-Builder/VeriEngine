@@ -11,21 +11,21 @@ just audit verikernel
 just check verikernel
 ```
 
-`just audit verikernel` runs the ast-grep rule self-tests and [the TCB audit script](../scripts/audit-tcb.sh). The audit checks the five core crates and the two optional tools, the dependency graph, source rules and the generated `tools/ptx-dsl/PUBLIC_API.rs` header. `just check verikernel` runs full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the four verified crates (`spec_model`, `hardware_numerics`, `ptx_semantics`, `certified`), the audit, formatting checks, Clippy and CPU tests for the core crates and tools. No GPU is required; the CPU tests use `ptxas` from the verification container for generated-PTX syntax and spill checks.
+`just audit verikernel` runs the ast-grep rule self-tests and [the TCB audit script](../scripts/audit-tcb.sh). The audit checks the six core crates and the two optional tools, the dependency graph, source rules and the generated `tools/ptx-dsl/PUBLIC_API.rs` header. `just check verikernel` runs full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the five verified roots (`verimath-model`, `verimath-check`, `verikernel-model`, `verikernel-format`, `verikernel-check`), the audit, formatting checks, Clippy and CPU tests for the core crates and tools. No GPU is required; the CPU tests use `ptxas` from the verification container for generated-PTX syntax and spill checks.
 
 Use the recipes, not repeated `cargo verus` commands in a reused build directory. Cargo can report success without rerunning a proof after the selected module or even `--no-cheating` changes. Each gate starts in an empty temporary target and checks the roots in dependency order. Each `focus` invocation also starts clean. Set `--log-dir` outside the temporary build if you need to retain verifier logs.
 
 `focus` is a diagnostic shortcut only. Verus does not combine module focus with `--no-cheating`, so a focused result cannot replace the full verification:
 
 ```bash
-./script/verify exec bash -lc 'cd verikernel && just focus verikernel-spec-model number'
+./script/verify exec bash -lc 'cd verikernel && just focus verimath-model number'
 ```
 
 ## Ordinary Rust consumers
 
-A separate Rust 2024 package can depend by path on `verikernel/spec_model`, `verikernel/ptx_semantics` and `verikernel/certified` in this checkout. Cargo fetches the pinned Verus support libraries from crates.io. Construct `CoreLaunch` and `KernelProgram` directly and call `encode_ptx` and `bind_ptx` on the CPU. No local Verus installation, Z3, CUDA or GPU is needed. Compiling and running these functions does not prove the program correct or authorize assembly.
+A separate Rust 2024 package can depend by path on `verimath/{model,check}` and `verikernel/{model,format,check}` in this checkout. Cargo fetches the pinned Verus support libraries from crates.io. Use `verikernel_model::{launch::CoreLaunch, KernelProgram}`, `verikernel_format::encode_ptx` and `verikernel_check::bind_ptx` on the CPU. No local Verus installation, Z3, CUDA or GPU is needed. Compiling and running these functions does not prove the program correct or authorize assembly.
 
-The [external consumer test](../scripts/portable-rust.sh) creates a private project and fresh build directory. It checks the exact canonical bytes of an F32 copy, accepts those bytes and rejects an extra trailing byte. The audit runs it automatically. To run it alone with the repository's Rust toolchain:
+The [external consumer test](../scripts/portable-rust.sh) creates a private project and fresh build directory. It exercises positive and negative rounding cases through `verimath_check::numerics::rounding`, checks the exact canonical bytes of an F32 copy, accepts those bytes and rejects an extra trailing byte. The audit runs it automatically. To run it alone with the repository's Rust toolchain:
 
 ```bash
 # Populate the Cargo cache once if needed.
@@ -35,12 +35,12 @@ VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.s
 
 ## Formatting and generated API
 
-The four verified crates use `verusfmt`; do not run workspace-wide `cargo fmt` over them. The ordinary Rust crates (`cli`, `tools/ptx-dsl`, `tools/ptx-sim`) use package-scoped `cargo fmt`.
+The five verified roots use `verusfmt`; do not run workspace-wide `cargo fmt` over them. The ordinary Rust crates (`cli`, `tools/ptx-dsl`, `tools/ptx-sim`) use package-scoped `cargo fmt`.
 
 ```bash
 ./script/verify exec bash -lc '
   cd verikernel &&
-  find spec_model/src hardware_numerics/src ptx_semantics/src certified/src \
+  find ../verimath/{model,check}/src {model,format,check}/src \
     -name "*.rs" -exec verusfmt --check {} + &&
   cargo fmt -p verikernel-cli -p verikernel-dsl -p verikernel-sim -- --check
 '
@@ -134,7 +134,7 @@ This is inspection only. It proves no specification obligation, issues no verdic
 
 Use the [current Rust DSL](../../tools/ptx-dsl/README.md) for PTX development. `KernelBuilder::finish_with_hints()` captures optional index, address, guard and loop records automatically. `inspect` does not read the JSON or accept the broader DSL instruction set. The [target typed hints](../../docs/verikernel.md#typed-ptx-and-hints) may be supplied by authors or helpers; do not extend the row-based JSON protocol to implement them.
 
-`tools/ptx-dsl` and `tools/ptx-sim` are outside the five core crates and nothing in the core depends on them. The full gate includes their tests. To run them separately:
+`tools/ptx-dsl` and `tools/ptx-sim` are outside the six core crates and nothing in the core depends on them. The full gate includes their tests. To run them separately:
 
 ```bash
 ./script/verify exec bash -lc '

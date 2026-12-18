@@ -1,0 +1,14 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use BTreeMap or Vec for deterministic verification behavior." },
+    { path = "std::collections::HashSet", reason = "Use BTreeSet or Vec for deterministic verification behavior." },
+    { path = "std::collections::hash_map::RandomState", reason = "Avoid non-deterministic hash seeds." },
+    { path = "std::hash::RandomState", reason = "Avoid non-deterministic hash seeds." },
+    { path = "std::time::SystemTime", reason = "Pure verification core must not read wall-clock time." },
+    { path = "std::time::Instant", reason = "Pure verification core must not read wall-clock time." },
+]
+
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Pure verification core must not read wall-clock time." },
+    { path = "std::time::SystemTime::elapsed", reason = "Pure verification core must not read wall-clock time." },
+    { path = "std::time::Instant::now", reason = "Pure verification core must not read wall-clock time." },
+]

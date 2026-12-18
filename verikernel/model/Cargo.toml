@@ -1,0 +1,18 @@
+[package]
+name = "verikernel-model"
+version.workspace = true
+edition.workspace = true
+description = "Declarative launch, target profiles, PTX execution, satisfaction and encoding."
+
+[package.metadata.verus]
+verify = true
+
+[lib]
+name = "verikernel_model"
+
+[dependencies]
+vstd.workspace = true
+verimath-model.workspace = true
+
+[lints]
+workspace = true

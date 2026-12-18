@@ -30,8 +30,8 @@ use verikernel_cli::math_frontend::{
     AccessSpec, ExtentSpec, FrozenOpSpec, Manifest, ModeSpec, ScaleSpec, StorageSpec,
     ToleranceSpec, UniquenessSpec, freeze_op_spec, freeze_op_spec_json,
 };
-use verikernel_spec_model::CoreDy;
-use verikernel_spec_model::opspec::{
+use verimath_model::CoreDy;
+use verimath_model::opspec::{
     Access, Expr, Extent, Mode, OutputDef, Storage, TolerancePolicy, ToleranceScale,
 };
 
@@ -1938,7 +1938,7 @@ fn every_whitelisted_storage_call_name_lowers_to_its_storage() -> TestResult {
 
 // Pins the external JSON spellings (`snake_case` for storage/access/mode/scale, tagged `kind`
 // variants for uniqueness/exact-bits/extent) to the canonical enum values, so manifest syntax
-// cannot drift from `verikernel_spec_model::opspec` names.
+// cannot drift from `verimath_model::opspec` names.
 #[test]
 fn manifest_json_spellings_match_canonical_storage_and_policy_names() -> TestResult {
     for (name, expected) in [

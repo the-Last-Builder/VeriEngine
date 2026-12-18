@@ -2942,12 +2942,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "verikernel-certified"
+name = "verikernel-check"
 version = "0.1.0"
 dependencies = [
- "verikernel-hardware-numerics",
- "verikernel-ptx-semantics",
- "verikernel-spec-model",
+ "verikernel-format",
+ "verikernel-model",
+ "verimath-check",
+ "verimath-model",
  "vstd",
 ]
 
@@ -2959,8 +2960,8 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 3.0.10",
- "verikernel-ptx-semantics",
- "verikernel-spec-model",
+ "verikernel-model",
+ "verimath-model",
 ]
 
 [[package]]
@@ -2968,19 +2969,18 @@ name = "verikernel-dsl"
 version = "0.1.0"
 
 [[package]]
-name = "verikernel-hardware-numerics"
+name = "verikernel-format"
 version = "0.1.0"
 dependencies = [
- "verikernel-spec-model",
+ "verikernel-model",
  "vstd",
 ]
 
 [[package]]
-name = "verikernel-ptx-semantics"
+name = "verikernel-model"
 version = "0.1.0"
 dependencies = [
- "verikernel-hardware-numerics",
- "verikernel-spec-model",
+ "verimath-model",
  "vstd",
 ]
 
@@ -2992,11 +2992,19 @@ dependencies = [
  "serde_json",
  "sha2",
  "verikernel-dsl",
- "verikernel-spec-model",
+ "verikernel-model",
 ]
 
 [[package]]
-name = "verikernel-spec-model"
+name = "verimath-check"
+version = "0.1.0"
+dependencies = [
+ "verimath-model",
+ "vstd",
+]
+
+[[package]]
+name = "verimath-model"
 version = "0.1.0"
 dependencies = [
  "vstd",

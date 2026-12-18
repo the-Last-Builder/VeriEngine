@@ -1,6 +1,6 @@
 //! Conversion between JSON binary64 values and exact core dyadics.
 //!
-//! `verikernel_spec_model::CoreDy` is the exact dyadic `m * 2^e` with `m: i128` and `e: i64`.
+//! `verimath_model::CoreDy` is the exact dyadic `m * 2^e` with `m: i128` and `e: i64`.
 //! Conversion decisions here are a human-audited trust boundary because they turn parsed JSON
 //! numbers and Rust source `f64` literals into exact domain bounds, tolerances and ideal-real
 //! constants; no proof checks the conversion itself. `math_frontend.rs` uses
@@ -17,7 +17,7 @@
 //! needs more than 53 bits. Rust source literals use the exact binary64 value without adjustment.
 //! Both signed zeros normalize to canonical zero; nonfinite values yield `None`.
 
-use verikernel_spec_model::CoreDy;
+use verimath_model::CoreDy;
 
 // Canonicalize a dyadic `m * 2^e` by moving every factor of two from `m` into `e`, leaving an odd
 // nonzero mantissa. Zero (including signed zero decoded from binary64) always becomes

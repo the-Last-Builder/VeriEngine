@@ -934,7 +934,7 @@ mod tests {
         BlockScaleStaging, TensorCoreLowering, f32_to_bf16_rn, f32_to_f16_rn,
     };
     use crate::ptx::MmaKind;
-    use verikernel_spec_model::TargetArch;
+    use verikernel_model::launch::TargetArch;
 
     fn sm120_cfg(kind: MmaKind, out_is_f16: bool) -> TensorCoreConfig {
         match TensorCoreLowering::for_mma(TargetArch::Sm120a, kind, out_is_f16) {
