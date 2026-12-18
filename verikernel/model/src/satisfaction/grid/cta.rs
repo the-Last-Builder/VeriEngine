@@ -11,6 +11,7 @@ use crate::satisfaction::grouped::{
 use crate::warp::rounds::WarpState;
 
 pub mod memory;
+pub mod progress;
 
 verus! {
 
