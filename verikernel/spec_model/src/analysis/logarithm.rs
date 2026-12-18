@@ -259,6 +259,37 @@ pub proof fn lemma_inverse_log_order(x: Cut, a: real, b: real)
     lemma_inverse_order(x.log(), b);
 }
 
+// Transport a finite bracket at either precision. The upper estimate
+// includes the tail from degree n + 1, not just the retained polynomial.
+proof fn inverse_log_bracket(a: real, b: real, n: nat)
+    requires
+        0real < a,
+        0real < b,
+        2real * a <= (n + 2) as real,
+        upper(a, n) < 2real,
+        2real < poly(b, n),
+    ensures
+        ({
+            let y = Cut::point(2real).log().reciprocal();
+            &&& y.wf()
+            &&& y.above(1real / b)
+            &&& y.below(1real / a)
+        }),
+{
+    let x = Cut::point(2real);
+    lemma_point(2real);
+    lemma_point(a);
+    lemma_point(b);
+    lemma_exp(Cut::point(a));
+    lemma_exp(Cut::point(b));
+    lemma_series_upper(Cut::point(a), a, n);
+    lemma_series_lower(Cut::point(b), b, n);
+    assert(!Cut::point(a).exp().above(upper(a, n)));
+    assert(x.above(upper(a, n)));
+    assert(Cut::point(b).exp().above(2real));
+    lemma_inverse_log_order(x, a, b);
+}
+
 pub proof fn lemma_inverse_log_cell()
     ensures
         ({
@@ -268,22 +299,79 @@ pub proof fn lemma_inverse_log_cell()
             &&& y.below(24204407real / 16777216real)
         }),
 {
-    let a = 16777216real / 24204407real;
-    let b = 16777216real / 24204405real;
-    let x = Cut::point(2real);
-    lemma_point(2real);
-    lemma_point(a);
-    lemma_point(b);
-    lemma_exp(Cut::point(a));
-    lemma_exp(Cut::point(b));
-    lemma_series_upper(Cut::point(a), a, 9);
-    lemma_series_lower(Cut::point(b), b, 9);
     log_two_bounds();
-    assert(upper(a, 9) < 2real);
-    assert(!Cut::point(a).exp().above(upper(a, 9)));
-    assert(x.above(upper(a, 9)));
-    assert(Cut::point(b).exp().above(2real));
-    lemma_inverse_log_order(x, a, b);
+    inverse_log_bracket(16777216real / 24204407real, 16777216real / 24204405real, 9);
+}
+
+/// Strictly between adjacent multiples of 2^-95, independently of any
+/// floating-point representation or target.
+pub proof fn lemma_inverse_log_dyadics()
+    ensures
+        ({
+            let y = Cut::point(2real).log().reciprocal();
+            &&& y.wf()
+            &&& y.above(57151038579037013201318837968real / 39614081257132168796771975168real)
+            &&& y.below(57151038579037013201318837969real / 39614081257132168796771975168real)
+        }),
+{
+    let a = 39614081257132168796771975168real / 57151038579037013201318837969real;
+    let b = 39614081257132168796771975168real / 57151038579037013201318837968real;
+    // Keep each argument constant throughout its recurrence: these are
+    // linear equalities. Only the upper estimate needs the omitted term.
+    assert(upper(a, 24) < 2real) by {
+        poly_step(a, 1);
+        poly_step(a, 2);
+        poly_step(a, 3);
+        poly_step(a, 4);
+        poly_step(a, 5);
+        poly_step(a, 6);
+        poly_step(a, 7);
+        poly_step(a, 8);
+        poly_step(a, 9);
+        poly_step(a, 10);
+        poly_step(a, 11);
+        poly_step(a, 12);
+        poly_step(a, 13);
+        poly_step(a, 14);
+        poly_step(a, 15);
+        poly_step(a, 16);
+        poly_step(a, 17);
+        poly_step(a, 18);
+        poly_step(a, 19);
+        poly_step(a, 20);
+        poly_step(a, 21);
+        poly_step(a, 22);
+        poly_step(a, 23);
+        poly_step(a, 24);
+        poly_step(a, 25);
+    }
+    assert(2real < poly(b, 24)) by {
+        poly_step(b, 1);
+        poly_step(b, 2);
+        poly_step(b, 3);
+        poly_step(b, 4);
+        poly_step(b, 5);
+        poly_step(b, 6);
+        poly_step(b, 7);
+        poly_step(b, 8);
+        poly_step(b, 9);
+        poly_step(b, 10);
+        poly_step(b, 11);
+        poly_step(b, 12);
+        poly_step(b, 13);
+        poly_step(b, 14);
+        poly_step(b, 15);
+        poly_step(b, 16);
+        poly_step(b, 17);
+        poly_step(b, 18);
+        poly_step(b, 19);
+        poly_step(b, 20);
+        poly_step(b, 21);
+        poly_step(b, 22);
+        poly_step(b, 23);
+        poly_step(b, 24);
+    }
+    inverse_log_bracket(a, b, 24);
 }
 
 } // verus!
