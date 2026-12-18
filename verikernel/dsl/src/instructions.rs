@@ -733,6 +733,125 @@ impl<'k> Kernel<'k> {
             },
         )
     }
+    /// Shift left, producing zero for counts of 32 or more.
+    ///
+    /// ```compile_fail
+    /// use verikernel::{Def, Kernel, Reg32};
+    /// fn foreign<'a, 'b>(k: &mut Kernel<'a>, src: Def<'b, Reg32>) -> verikernel::Result<()> {
+    ///     let dst = k.r()?;
+    ///     k.shl_b32(dst, src, 2)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn shl_b32(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        src: Def<'k, Reg32>,
+        shift: u32,
+    ) -> Result<Def<'k, Reg32>> {
+        let src_r = self.word_reg(src)?;
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::ShlB32 {
+                dst_r: Reg32 { id: dst.id },
+                src_r,
+                shift,
+            },
+        )
+    }
+    /// Shift right logically, producing zero for counts of 32 or more.
+    ///
+    /// ```compile_fail
+    /// use verikernel::{Def, Kernel, Reg32};
+    /// fn foreign<'a, 'b>(k: &mut Kernel<'a>, src: Def<'b, Reg32>) -> verikernel::Result<()> {
+    ///     let dst = k.r()?;
+    ///     k.shr_u32(dst, src, 3)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn shr_u32(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        src: Def<'k, Reg32>,
+        shift: u32,
+    ) -> Result<Def<'k, Reg32>> {
+        let src_r = self.word_reg(src)?;
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::ShrU32 {
+                dst_r: Reg32 { id: dst.id },
+                src_r,
+                shift,
+            },
+        )
+    }
+    /// Mask a word with an immediate.
+    ///
+    /// ```compile_fail
+    /// use verikernel::{Def, Kernel, Reg32};
+    /// fn foreign<'a, 'b>(k: &mut Kernel<'a>, src: Def<'b, Reg32>) -> verikernel::Result<()> {
+    ///     let dst = k.r()?;
+    ///     k.and_b32(dst, src, 7)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn and_b32(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        src: Def<'k, Reg32>,
+        mask: u32,
+    ) -> Result<Def<'k, Reg32>> {
+        let src_r = self.word_reg(src)?;
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::AndB32 {
+                dst_r: Reg32 { id: dst.id },
+                src_r,
+                mask,
+            },
+        )
+    }
+    /// XOR a word with a register or immediate.
+    ///
+    /// ```compile_fail
+    /// use verikernel::{Def, Kernel, Reg32};
+    /// fn foreign<'a, 'b>(k: &mut Kernel<'a>, lhs: Def<'b, Reg32>) -> verikernel::Result<()> {
+    ///     let dst = k.r()?;
+    ///     k.xor_b32(dst, lhs, 1)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use verikernel::{Def, Kernel, Reg32};
+    /// fn foreign<'a, 'b>(k: &mut Kernel<'a>, rhs: Def<'b, Reg32>) -> verikernel::Result<()> {
+    ///     let dst = k.r()?;
+    ///     let lhs = k.mov_u32(dst, 1)?;
+    ///     k.xor_b32(dst, lhs, rhs)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn xor_b32(
+        &mut self,
+        dst: Reg<'k, Reg32>,
+        lhs: Def<'k, Reg32>,
+        rhs: impl Into<Source<'k, Reg32>>,
+    ) -> Result<Def<'k, Reg32>> {
+        let lhs_r = self.word_reg(lhs)?;
+        let rhs_u32 = self.word(rhs.into())?;
+        self.r.define(
+            &mut self.body,
+            dst,
+            KernelInst::XorB32 {
+                dst_r: Reg32 { id: dst.id },
+                lhs_r,
+                rhs_u32,
+            },
+        )
+    }
     pub fn mul_wide_u32(
         &mut self,
         dst: Reg<'k, Reg64>,
