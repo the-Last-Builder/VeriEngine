@@ -12,6 +12,7 @@ use verikernel_model::satisfaction::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
+pub mod float;
 pub mod rounding;
 
 verus! {
