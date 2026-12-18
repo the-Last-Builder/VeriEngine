@@ -145,6 +145,9 @@ pub proof fn lemma_lane_memory(
     hide(shuffle_step);
     hide(ideal_shuffle_step);
     hide(store_source);
+    // lemma_last supplies the reached predecessor. Keep each prefix's
+    // participation and shape facts without expanding its whole path.
+    hide(path);
     if n == 0 {
         lemma_zero(lines, contexts, init);
         lemma_prefix_unique(lines, contexts, init, 0, end, start(init));
