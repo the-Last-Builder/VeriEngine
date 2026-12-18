@@ -19,6 +19,18 @@ just check verikernel
 ./script/verify exec bash -lc 'cd verikernel && just focus verikernel-spec-model number'
 ```
 
+## Ordinary Rust consumers
+
+A separate Rust 2024 package can depend by path on `verikernel/spec_model`, `verikernel/ptx_semantics` and `verikernel/certified` in this checkout. Cargo fetches the pinned Verus support libraries from crates.io. Construct `CoreLaunch` and `KernelProgram` directly and call `encode_ptx` and `bind_ptx` on the CPU. No local Verus installation, Z3, CUDA or GPU is needed. Compiling and running these functions does not prove the program correct or authorize assembly.
+
+The [external consumer test](../scripts/portable-rust.sh) creates a private project and fresh build directory. It checks the exact canonical bytes of an F32 copy, accepts those bytes and rejects an extra trailing byte. The audit runs it automatically. To run it alone with the repository's Rust toolchain:
+
+```bash
+# Populate the Cargo cache once if needed.
+VERIENGINE_ONLINE=1 ./script/verify exec cargo fetch --locked
+VERIENGINE_ONLINE=0 ./script/verify exec bash verikernel/scripts/portable-rust.sh
+```
+
 ## Formatting and generated API
 
 The four verified crates use `verusfmt`; do not run workspace-wide `cargo fmt` over them. The ordinary Rust crates (`cli`, `tools/ptx-dsl`, `tools/ptx-sim`) use package-scoped `cargo fmt`.

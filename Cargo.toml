@@ -74,9 +74,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 fastrand = { version = "2", default-features = false, features = ["alloc"] }
-# Pinned Verus source baked into the development container image (/opt/veriengine).
-vstd = { path = "/opt/veriengine/verus/source/vstd" }
-verus_state_machines_macros = { path = "/opt/veriengine/verus/source/state_machines_macros" }
+# Match the verifier release without requiring a local Verus checkout.
+vstd = "=0.0.0-2026-11-01-0251"
+verus_state_machines_macros = "=0.0.0-2026-11-01-0251"
 
 [workspace.lints.rust]
 # Verus erases ghost code; ghost-only imports are gated on cfg(verus_only).

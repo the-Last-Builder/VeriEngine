@@ -32,6 +32,7 @@ reject() {
 mkdir -p target/focus/debug/deps
 touch target/focus/debug/deps/libfixture.{so,a,o}
 ./scripts/audit-tcb.sh >"$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
+bash ./scripts/portable-rust.sh
 touch target/focus/hidden.c
 reject 'unexpected link, config, FFI, native source or build script'
 rm target/focus/hidden.c
@@ -81,6 +82,55 @@ mkdir ../tools/ptx-dsl/extra
 echo '[workspace]' >../tools/ptx-dsl/extra/Cargo.toml
 reject 'unexpected or missing manifests'
 rm ../tools/ptx-dsl/extra/Cargo.toml
+
+# A lockfile can keep satisfying a loose manifest. Mutate each layer in
+# isolation and require the audit's diagnostic, not a failed offline fetch.
+cp ../Cargo.toml "$tmp/original"
+for crate in vstd verus_state_machines_macros; do
+  sed "/^$crate = /s/\"=/\"/" "$tmp/original" >../Cargo.toml
+  reject "expected exact crates.io pin for $crate"
+done
+sed 's|^vstd = .*|vstd = { path = "/opt/veriengine/verus/source/vstd" }|' "$tmp/original" >../Cargo.toml
+reject 'expected exact crates.io pin for vstd'
+sed '/^vstd = /a other = { package = "vstd", version = "=0.0.0-2026-11-01-0251" }' "$tmp/original" >../Cargo.toml
+reject 'unexpected Verus support dependency or alias: other'
+for table in patch.crates-io replace; do
+  cp "$tmp/original" ../Cargo.toml
+  key=vstd
+  if [[ $table == replace ]]; then key=vstd:0.0.0-2026-11-01-0251; fi
+  printf '\n[%s]\n"%s" = { path = "/opt/veriengine/verus/source/vstd" }\n' "$table" "$key" >>../Cargo.toml
+  reject 'Cargo source overrides are not audited'
+done
+mv "$tmp/original" ../Cargo.toml
+mkdir ../.cargo
+echo 'paths = ["verikernel/spec_model"]' >../.cargo/config.toml
+reject 'Cargo source overrides are not audited'
+rm ../.cargo/config.toml
+rmdir ../.cargo
+
+cp ../Cargo.lock "$tmp/original"
+sed '/^name = "verus_syn"$/,+3s|^source = .*|source = "registry+https://example.invalid/index"|' "$tmp/original" >../Cargo.lock
+reject 'expected crates.io source for verus_syn'
+sed '/^name = "verus_builtin_macros"$/,+1s/^version = .*/version = "0.1.0"/' "$tmp/original" >../Cargo.lock
+reject 'unexpected locked version for verus_builtin_macros'
+sed '/^name = "verus_prettyplease"$/,+3s/^checksum = .*/checksum = "bad"/' "$tmp/original" >../Cargo.lock
+reject 'unexpected locked checksum for verus_prettyplease'
+cp "$tmp/original" ../Cargo.lock
+printf '\n[[package]]\nname = "verus_builtin"\nversion = "0.1.0"\n' >>../Cargo.lock
+reject 'expected one locked package for verus_builtin'
+mv "$tmp/original" ../Cargo.lock
+
+cp spec_model/Cargo.toml "$tmp/original"
+sed 's/^vstd.workspace = true/other = { package = "vstd", version = "=0.0.0-2026-11-01-0251" }/' "$tmp/original" >spec_model/Cargo.toml
+reject 'forbidden Verus support dependency or features'
+sed 's/^vstd.workspace = true/vstd = { workspace = true, features = ["allow_panic"] }/' "$tmp/original" >spec_model/Cargo.toml
+reject 'forbidden Verus support dependency or features'
+sed 's/^vstd.workspace = true/vstd = "0.0.0-2026-11-01-0251"/' "$tmp/original" >spec_model/Cargo.toml
+reject 'forbidden Verus support dependency or features'
+cp "$tmp/original" spec_model/Cargo.toml
+printf '\n[features]\nhidden = ["vstd/allow_panic"]\n' >>spec_model/Cargo.toml
+reject 'unexpected resolved features for vstd'
+mv "$tmp/original" spec_model/Cargo.toml
 
 cp certified/Cargo.toml "$tmp/original"
 sed -i 's/verify = true/verify = false/' certified/Cargo.toml
