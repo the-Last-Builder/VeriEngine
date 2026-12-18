@@ -4,6 +4,7 @@
 use vstd::prelude::*;
 
 pub mod addition;
+pub mod multiplication;
 pub mod positive;
 pub mod root;
 pub mod series;
