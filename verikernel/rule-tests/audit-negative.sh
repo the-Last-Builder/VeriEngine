@@ -336,7 +336,7 @@ verus! {
 }
 RS
 done
-for file in ../verimath/check/src/opspec_proof_tests.rs check/src/{effects_tests,effects_tests/copy,effects_tests/copy/execution,effects_tests/copy/math,effects_tests/copy/vector,effects_tests/fma,effects_tests/fma/execution,effects_tests/fma/math}.rs; do
+for file in ../verimath/check/src/opspec_proof_tests.rs check/src/{effects_tests,effects_tests/copy,effects_tests/copy/execution,effects_tests/copy/formation,effects_tests/copy/grid,effects_tests/copy/math,effects_tests/copy/vector,effects_tests/fma,effects_tests/fma/execution,effects_tests/fma/math}.rs; do
   cp "$file" "$tmp/original"
   cat >>"$file" <<'RS'
 verus! {

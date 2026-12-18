@@ -1,6 +1,8 @@
-//! Total correctness of the singleton copy over structured inputs. The fixtures match
+//! Total correctness of scalar and grid copies over structured inputs. The fixtures match
 //! the frozen slice example; neither source parsing nor assembly is part of the theorem.
 mod execution;
+mod formation;
+mod grid;
 mod math;
 mod vector;
 
@@ -192,8 +194,8 @@ fn copy_examples()
     proof {
         lemma_copy_satisfies_spec(&s, &p, &hopper);
         lemma_copy_satisfies_spec(&s, &p, &blackwell);
-        lemma_kernel_nonvacuous(&s, &p, &hopper);
-        lemma_kernel_nonvacuous(&s, &p, &blackwell);
+        lemma_kernel_nonvacuous(&s, &p, &hopper, |_: nat, _: nat| 0int);
+        lemma_kernel_nonvacuous(&s, &p, &blackwell, |_: nat, _: nat| 0int);
     }
 }
 
@@ -238,8 +240,8 @@ fn indexed_copy_examples(hints: &[[u32; 6]])
     proof {
         lemma_indexed_copy_satisfies_spec(&s, &p, &hopper);
         lemma_indexed_copy_satisfies_spec(&s, &p, &blackwell);
-        lemma_kernel_nonvacuous(&s, &p, &hopper);
-        lemma_kernel_nonvacuous(&s, &p, &blackwell);
+        lemma_kernel_nonvacuous(&s, &p, &hopper, |_: nat, _: nat| 0int);
+        lemma_kernel_nonvacuous(&s, &p, &blackwell, |_: nat, _: nat| 0int);
         lemma_index_one_violation(&s, &bad, &hopper);
         lemma_index_one_violation(&s, &bad, &blackwell);
     }

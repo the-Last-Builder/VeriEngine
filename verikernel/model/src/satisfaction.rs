@@ -1,17 +1,15 @@
-//! Total correctness of a structured kernel for every single-thread PTX choice stream.
-//! The program supplies the body and register banks; the launch supplies its entire
-//! signature and target. This is not a claim about source bytes or assembled code.
-//!
-//! Start at `kernel_satisfies_spec`, a proposition, not a procedure for deciding it.
-//! Read `kernel_binding` back to `effects::f32_binding` for what a caller supplies.
-//! Then follow `kernel_execution` to `kernel_return`: `operational` determines the
-//! run, `effects` counts its accesses and reads its final bytes, and `ideal` follows
-//! its instructions without rounding the arithmetic. Neither observation gets to
-//! choose a different run. The launch has one thread in one CTA; this says nothing
-//! about interleavings, synchronization or warp collectives.
+//! Total correctness of the structured F32 kernel on its declared one-dimensional grid.
+//! `kernel_satisfies_spec` quantifies over every joint stream, caller binding and
+//! memory image. `grid::grid_return` checks permissions locally, but counts all
+//! store occurrences and compares ideal and physical results on one completion.
+//! Unit launches recover the original thread execution by `grid::lemma_unit_satisfaction`.
+//! This is a program relation, not a claim about assembled code or hardware.
 use crate::effects::*;
+use crate::geometry::*;
+use crate::global_effects::*;
 use crate::hardware::*;
 use crate::ideal::*;
+use crate::interference::*;
 use crate::ir::*;
 use crate::launch::{CoreLaunch, CoreParamKind, DimExpr};
 use crate::machine::*;
@@ -29,6 +27,7 @@ use vstd::prelude::*;
 
 pub mod binding;
 pub mod grid;
+pub mod schedule;
 
 verus! {
 
@@ -47,14 +46,10 @@ pub open spec fn kernel_symbol(name: Seq<u8>) -> bool {
 /// One .u64 pointer per buffer, in declaration order. The parameter area is bounded by
 /// the 32,764-byte kernel argument limit on these targets. Positive extents and physical
 /// address-space fit are required for *each* input by the realization clause below.
-pub open spec fn f32_launch_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
+pub open spec fn f32_abi_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
     let hw = spec_hw_profile(l.target_arch);
     &&& hw.target_arch == l.target_arch
     &&& kernel_symbol(l.entry_name@)
-    &&& l.block[0] == 1 && l.block[1] == 1 && l.block[2] == 1
-    &&& l.grid[0] == (DimExpr::Const { val: 1 })
-    &&& l.grid[1] == (DimExpr::Const { val: 1 })
-    &&& l.grid[2] == (DimExpr::Const { val: 1 })
     &&& l.static_smem_bytes == 0 && l.dynamic_smem_bytes == 0
     &&& l.max_smem_limit <= hw.caps.max_smem_bytes
     &&& l.shared_regions@.len() == 0 && l.tensor_maps@.len() == 0
@@ -71,6 +66,18 @@ pub open spec fn f32_launch_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
     &&& forall|i: int, j: int|
         0 <= i < j < l.params@.len() ==> (#[trigger] l.params@[i]).name@ != (
         #[trigger] l.params@[j]).name@
+}
+
+pub open spec fn unit_launch(l: &CoreLaunch) -> bool {
+    &&& l.block[0] == 1 && l.block[1] == 1 && l.block[2] == 1
+    &&& l.grid[0] == (DimExpr::Const { val: 1 })
+    &&& l.grid[1] == (DimExpr::Const { val: 1 })
+    &&& l.grid[2] == (DimExpr::Const { val: 1 })
+}
+
+/// Launch conditions of the one-thread F32 execution rules.
+pub open spec fn f32_launch_valid(s: &OpSpec, l: &CoreLaunch) -> bool {
+    f32_abi_valid(s, l) && unit_launch(l)
 }
 
 // The 1 seeds the label namespace, not the program counter. Execution starts
@@ -235,23 +242,58 @@ pub open spec fn kernel_execution(
 /// Physical realizability is an obligation, not a restriction on legal mathematical inputs.
 /// Independently quantify over *all* pointer bindings, initial memory images and streams.
 pub open spec fn kernel_satisfies_spec(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) -> bool {
-    // spec_valid rules out an empty domain and undefined output formulas.
-    // It does not show that the declared storage fits in physical memory.
-    // The first forall demands a realization per legal input; otherwise the
-    // implication in the second could silently discard impossible layouts.
-    //
-    // The second forall starts afresh, not with the witnesses just supplied.
-    // kernel_binding already implies input_valid. Only inside kernel_execution
-    // may we choose n. The initial register banks come from
-    // spec_initial_state_for_program, not a witness chosen by the proof.
+    // A physical realization is owed for every legal input. Start afresh for
+    // execution: an arbitrary binding is not restricted to those witnesses.
     &&& spec_valid(s)
-    &&& f32_launch_valid(s, l)
+    &&& f32_abi_valid(s, l)
+    &&& grid_geometry(l)
     &&& kernel_program_valid(p, l)
+    &&& grid_register_budget(p, l)
     &&& forall|inp: InputState|
-        input_valid(s, &inp) ==> exists|ctx: ThreadContext, mem: Map<int, int>|
-            kernel_binding(s, l, &inp, ctx, mem)
-    &&& forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-        kernel_binding(s, l, &inp, ctx, mem) ==> kernel_execution(s, p, &inp, ctx, mem)
+        input_valid(s, &inp) ==> exists|base: ThreadContext, mem: Map<int, int>|
+            f32_binding(s, &inp, l.params@, base, mem)
+    &&& forall|
+        inp: InputState,
+        base: ThreadContext,
+        mem: Map<int, int>,
+        choices: spec_fn(nat, nat) -> int,
+    | #[trigger]
+        f32_binding(s, &inp, l.params@, base, mem) ==> grid::grid_execution(
+            s,
+            p,
+            &inp,
+            #[trigger] grid_contexts(l, base, choices),
+            mem,
+        )
+}
+
+/// Choose a physical run for a prescribed legal input and a prescribed joint
+/// stream. The program, launch and initial register banks remain fixed.
+pub proof fn lemma_kernel_realization(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    inp: &InputState,
+    choices: spec_fn(nat, nat) -> int,
+) -> (witness: (ThreadContext, Map<int, int>, Seq<nat>, Map<int, int>))
+    requires
+        kernel_satisfies_spec(s, p, l),
+        input_valid(s, inp),
+    ensures
+        ({
+            let (base, mem, ns, after) = witness;
+            &&& f32_binding(s, inp, l.params@, base, mem)
+            &&& grid::grid_return(s, p, inp, grid_contexts(l, base, choices), mem, ns, after)
+        }),
+{
+    hide(input_valid);
+    hide(f32_binding);
+    hide(grid::grid_return);
+    let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
+        f32_binding(s, inp, l.params@, base, mem);
+    let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
+        grid::grid_return(s, p, inp, grid_contexts(l, base, choices), mem, ns, after);
+    (base, mem, ns, after)
 }
 
 /// Every stream must return on the same physical binding. Its step count can vary.
@@ -266,16 +308,15 @@ pub proof fn lemma_kernel_execution_choices(
 )
     requires
         kernel_satisfies_spec(s, p, l),
+        f32_launch_valid(s, l),
         kernel_binding(s, l, inp, ctx, mem),
     ensures
         kernel_binding(s, l, inp, spec_with_choices(ctx, choices), mem),
         kernel_execution(s, p, inp, spec_with_choices(ctx, choices), mem),
 {
-    // No second termination proof is needed. Keep the definitions opaque
-    // with hide: once the changed context is a binding, the universal
-    // execution clause applies directly to it.
     hide(kernel_return);
     hide(kernel_binding);
+    grid::lemma_unit_satisfaction(s, p, l);
     lemma_kernel_binding_choices(s, l, inp, ctx, mem, choices);
 }
 
@@ -360,6 +401,7 @@ pub proof fn lemma_kernel_outcome(
 )
     requires
         kernel_satisfies_spec(s, p, l),
+        f32_launch_valid(s, l),
         kernel_binding(s, l, inp, ctx, mem),
         spec_trace_ends(kernel_lines(p), ctx, spec_initial_state_for_program(p, mem), n, outcome),
     ensures
@@ -370,6 +412,7 @@ pub proof fn lemma_kernel_outcome(
 {
     hide(spec_step);
     hide(run_obligations);
+    grid::lemma_unit_satisfaction(s, p, l);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
     // Satisfaction supplies a good endpoint m. Compare it with the caller's
@@ -450,6 +493,7 @@ pub proof fn lemma_kernel_progress(
 )
     requires
         kernel_satisfies_spec(s, p, l),
+        f32_launch_valid(s, l),
         kernel_binding(s, l, inp, ctx, mem),
     ensures
         exists|n: nat|
@@ -474,6 +518,7 @@ pub proof fn lemma_kernel_progress(
 {
     hide(spec_step);
     hide(run_obligations);
+    grid::lemma_unit_satisfaction(s, p, l);
     let n = choose|n: nat| kernel_return(s, p, inp, ctx, mem, n);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
@@ -494,29 +539,57 @@ pub proof fn lemma_kernel_progress(
     }
 }
 
-/// Satisfaction cannot follow from an empty mathematical domain, an impossible binding,
-/// or a program with no finite execution.
-pub proof fn lemma_kernel_nonvacuous(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch)
+/// The domain has a legal input. Every joint stream has a finite run, and
+/// on a unit launch the same fact holds for the original thread relation.
+pub proof fn lemma_kernel_nonvacuous(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    choices: spec_fn(nat, nat) -> int,
+)
     requires
         kernel_satisfies_spec(s, p, l),
     ensures
-        exists|inp: InputState, ctx: ThreadContext, mem: Map<int, int>, n: nat|
+        exists|
+            inp: InputState,
+            base: ThreadContext,
+            mem: Map<int, int>,
+            ns: Seq<nat>,
+            after: Map<int, int>,
+        |
+            {
+                &&& input_valid(s, &inp)
+                &&& f32_binding(s, &inp, l.params@, base, mem)
+                &&& #[trigger] grid::grid_return(
+                    s,
+                    p,
+                    &inp,
+                    grid_contexts(l, base, choices),
+                    mem,
+                    ns,
+                    after,
+                )
+            },
+        unit_launch(l) ==> (exists|inp: InputState, ctx: ThreadContext, mem: Map<int, int>, n: nat|
             {
                 &&& input_valid(s, &inp)
                 &&& kernel_binding(s, l, &inp, ctx, mem)
                 &&& #[trigger] kernel_return(s, p, &inp, ctx, mem, n)
-            },
+            }),
 {
-    // Each choose extracts a witness from a different existence claim:
-    // input_domain_nonempty, realization, then kernel_execution for this
-    // binding. None of these witnesses is an extra premise of satisfaction.
     hide(kernel_return);
+    hide(f32_binding);
+    hide(grid::grid_return);
     let inp = choose|inp: InputState| domain_assumptions(s, &inp) && constraints_hold(s, &inp);
     assert(input_valid(s, &inp));
-    let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
-        kernel_binding(s, l, &inp, ctx, mem);
-    assert(kernel_execution(s, p, &inp, ctx, mem));
-    let n = choose|n: nat| kernel_return(s, p, &inp, ctx, mem, n);
+    lemma_kernel_realization(s, p, l, &inp, choices);
+    if unit_launch(l) {
+        grid::lemma_unit_satisfaction(s, p, l);
+        let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
+            kernel_binding(s, l, &inp, ctx, mem);
+        assert(kernel_execution(s, p, &inp, ctx, mem));
+        let n = choose|n: nat| kernel_return(s, p, &inp, ctx, mem, n);
+    }
 }
 
 /// Even unreachable instructions outside the supported subset are excluded from satisfaction.
@@ -559,30 +632,46 @@ pub proof fn lemma_empty_body_misses_store(
 {
     hide(run_obligations);
     hide(kernel_program_valid);
-    hide(f32_launch_valid);
-    hide(kernel_binding);
+    hide(f32_abi_valid);
+    hide(f32_binding);
     hide(spec_valid);
     hide(input_valid);
     hide(f32_cell);
     hide(f32_accesses_allowed);
     hide(protected_location);
     if kernel_satisfies_spec(s, p, l) {
-        let (ctx, mem) = choose|ctx: ThreadContext, mem: Map<int, int>|
-            kernel_binding(s, l, inp, ctx, mem);
+        let choices = |_: nat, _: nat| 0int;
+        let (base, mem, ns, after) = lemma_kernel_realization(s, p, l, inp, choices);
+        let contexts = grid_contexts(l, base, choices);
         let init = spec_initial_state_for_program(p, mem);
         let lines = kernel_lines(p);
-        assert(lines[0] == FlatPtxLine::Ret);
-        assert(spec_trace_ends(lines, ctx, init, 0, StepOutcome::Terminated(init)));
-        lemma_kernel_outcome(s, p, l, inp, ctx, mem, 0, StepOutcome::Terminated(init));
-        let events = spec_collect_trace_events(lines, ctx, init, 0);
-        assert(events.len() == 0);
-        assert(f32_store_coverage(s, inp, ctx, events));
-        let i = choose|i: int|
-            0 <= i < events.len() && #[trigger] events[i].is_write && events[i].addr == f32_address(
-                ctx,
+        let traces = isolated_traces(lines, contexts, init, ns);
+        let events = grid_events(traces);
+        let k = choose|k: int|
+            0 <= k < events.len() && #[trigger] events[k].is_write && events[k].addr == f32_address(
+                contexts[0],
                 b,
                 pos,
             );
+        lemma_grid_origin(traces, k);
+        let (t, i) = grid_origin(traces, k);
+        let ctx = contexts[t];
+        assert(lines[0] == FlatPtxLine::Ret);
+        assert(spec_trace_ends(lines, ctx, init, 0, StepOutcome::Terminated(init)));
+        lemma_trace_ends_events_adequate_unique(lines, ctx, init, 0, StepOutcome::Terminated(init));
+        let n = ns[t as nat as int];
+        let end = StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n));
+        lemma_trace_ends_events_adequate_unique(lines, ctx, init, n, end);
+        lemma_trace_events_unique(
+            lines,
+            ctx,
+            init,
+            0,
+            n,
+            spec_collect_trace_events(lines, ctx, init, 0),
+            traces[t],
+        );
+        assert(traces[t].len() == 0);
     }
 }
 
@@ -656,6 +745,7 @@ pub proof fn lemma_f32_singleton_kernel_intro(s: &OpSpec, p: &KernelProgram, l: 
         kernel_binding(s, l, &inp, ctx, mem) by {
         lemma_f32_singleton_binding(s, l, &inp);
     }
+    grid::lemma_unit_satisfaction(s, p, l);
 }
 
 // Compare a copy with a constant store that never reads the input tensor.
@@ -882,6 +972,78 @@ proof fn lemma_identity_test_values(
     }
 }
 
+/// The constant store ignores coordinates. Two threads would both write
+/// the same cell, so a satisfying launch has exactly one thread.
+proof fn lemma_constant_store_unit(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    inp: &InputState,
+    base: ThreadContext,
+    mem: Map<int, int>,
+)
+    requires
+        kernel_satisfies_spec(s, p, l),
+        kernel_binding(s, l, inp, base, mem),
+        kernel_lines(p) == identity_test_lines(false),
+        p.reg_rd_count >= 2,
+        p.reg_f_count >= 1,
+        base.params_u64.dom().contains(0),
+        base.params_u64.dom().contains(1),
+        base.params_u64[0] % 4 == 0,
+        base.params_u64[1] % 4 == 0,
+        spec_bytes_initialized(mem, base.params_u64[0] as int, 4),
+    ensures
+        f32_launch_valid(s, l),
+{
+    hide(f32_binding);
+    hide(f32_abi_valid);
+    hide(spec_valid);
+    hide(kernel_lines);
+    hide(identity_test_lines);
+    hide(spec_step);
+    hide(spec_trace_ends);
+    hide(spec_trace_events);
+    hide(spec_collect_trace_events);
+    hide(spec_trace_state_after);
+    hide(f32_store_coverage);
+    hide(f32_accesses_allowed);
+    hide(run_obligations);
+    lemma_grid_threads(l);
+    if grid_threads(l) > 1 {
+        let choices = |_: nat, _: nat| 0int;
+        let contexts = grid_contexts(l, base, choices);
+        let (ns, after) = choose|ns: Seq<nat>, after: Map<int, int>|
+            grid::grid_return(s, p, inp, contexts, mem, ns, after);
+        let lines = kernel_lines(p);
+        let init = spec_initial_state_for_program(p, mem);
+        let traces = isolated_traces(lines, contexts, init, ns);
+        assert forall|t: int| 0 <= t < 2 implies #[trigger] f32_store_at(
+            traces[t],
+            0,
+            base.params_u64[1] as int,
+        ) by {
+            let ctx = contexts[t];
+            let n = ns[t as nat as int];
+            lemma_identity_test_trace(p, ctx, mem, false);
+            let end = StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n));
+            lemma_trace_ends_events_adequate_unique(lines, ctx, init, n, end);
+            lemma_trace_events_unique(
+                lines,
+                ctx,
+                init,
+                4,
+                n,
+                spec_collect_trace_events(lines, ctx, init, 4),
+                traces[t],
+            );
+        }
+        assert(f32_store_at(traces[0], 0, base.params_u64[1] as int));
+        assert(f32_store_at(traces[1], 0, base.params_u64[1] as int));
+        lemma_grid_store_unique(s, inp, contexts[0], traces, 0, 0, 1, 0);
+    }
+}
+
 /// For y[0] = x[0] and relative tolerance one, both programs meet every numerical
 /// and physical obligation. Only the constant store at +1 fails the formula. Copying -0
 /// preserves its sign bit; replacing -0 by +0 also preserves the algebraic value.
@@ -1014,6 +1176,7 @@ proof fn lemma_identity_transport_control(
     } else if kernel_satisfies_spec(s, p, l) {
         // One returning counterexample refutes the universal claim. A
         // different length cannot avoid this failed algebraic comparison.
+        lemma_constant_store_unit(s, p, l, inp, ctx, mem);
         lemma_kernel_outcome(s, p, l, inp, ctx, mem, 4, spec_trace_outcome(lines, ctx, init, 4));
     }
 }
