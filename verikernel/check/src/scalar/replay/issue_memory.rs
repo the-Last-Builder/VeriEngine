@@ -4,7 +4,7 @@ use super::{
     banks::Warp,
     epochs,
     fragments::{
-        shared::{events, Shared},
+        shared::{events, Key, Shared},
         values,
     },
     matrix, service, Float, Prepared, State, Stop,
@@ -51,12 +51,19 @@ pub(super) open spec fn transfer(
 }
 
 pub(super) fn advance(k: &Prepared, a: &mut Warp, shared: &mut Shared, epoch: usize) -> (out:
-    Result<(), Stop>)
+    Result<Vec<Key>, Stop>)
     requires
         old(shared).valid(),
     ensures
         final(shared).valid(),
         out is Ok ==> transfer(k, old(a), final(a), old(shared), final(shared), epoch),
+        out is Ok ==> (placement::matrix::address(k.module.lines@[old(a).pc as int])
+            matches Some(addr) && super::fragments::providers::collected(
+                &k.launch,
+                old(a).lanes@,
+                addr,
+                out->Ok_0@,
+            )),
 {
     let pc = a.pc;
     if pc >= k.module.lines.len() || a.lanes.len() != 32 || a.pairs.len() != 32 {
@@ -73,9 +80,9 @@ pub(super) fn advance(k: &Prepared, a: &mut Warp, shared: &mut Shared, epoch: us
     assert(k.module.lines@[pc as int]->Inst_inst == *inst);
     let src = a.pairs.as_slice();
     let ghost bank = src;
-    if !matrix::advance(&k.launch, &mut a.lanes, &mut a.pairs, shared, epoch, inst) {
+    let Some(keys) = matrix::advance(&k.launch, &mut a.lanes, &mut a.pairs, shared, epoch, inst) else {
         return Err(Stop::Memory { pc });
-    }
+    };
     let next = a.pairs.as_slice();
     proof {
         assert(matrix::transfer(
@@ -93,7 +100,7 @@ pub(super) fn advance(k: &Prepared, a: &mut Warp, shared: &mut Shared, epoch: us
     assert(bank@ == old(a).pairs@ && next@ == a.pairs@);
     a.pc += 1;
     a.steps += 1;
-    Ok(())
+    Ok(keys)
 }
 
 pub(super) proof fn lemma_step(
