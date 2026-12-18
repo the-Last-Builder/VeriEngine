@@ -50,30 +50,12 @@ pub proof fn lemma_enclosure_point(p: HwNumericProfile, x: SpecRat, z: SpecRat, 
     ensures
         enclosure(p, x, Cut::point(rat_real(z)), y) == spec_hw_ex2_ftz_axiom(p, x, z, y),
 {
-    let r = dy_to_rat(p.ex2_approx_rel);
-    let a = dy_to_rat(p.ex2_approx_abs);
-    lemma_dy_to_rat_def(p.ex2_approx_rel);
-    lemma_dy_to_rat_def(p.ex2_approx_abs);
-    lemma_rat_sub(y, z);
-    lemma_rat_abs(rat_sub(y, z));
-    lemma_rat_mul(r, z);
-    lemma_rat_add(rat_mul(r, z), a);
-    lemma_rat_compare(rat_abs(rat_sub(y, z)), rat_add(rat_mul(r, z), a));
-    let v = rat_real(z);
-    let w = rat_real(y);
-    let c = rat_real(r);
-    let d = rat_real(a);
-    analysis::lemma_point(v);
-    ring::lemma_mul_points(v, 1real - c);
-    ring::lemma_mul_points(v, 1real + c);
-    limits::lemma_point_order(v * (1real - c), w + d);
-    limits::lemma_point_order(w - d, v * (1real + c));
-    assert(v * (1real - c) == v - c * v && v * (1real + c) == v + c * v) by (nonlinear_arith);
+    envelope::lemma_budget_point(z, y, p.ex2_approx_rel, p.ex2_approx_abs);
 }
 
 // Squaring exp(log(2)/2) gives 2. Use the same bracket, inverted, for
 // exp(-log(2)/2). Neither value is assumed to be a native field point.
-proof fn halves_bracket(x: SpecRat, n: SpecRat)
+pub(super) proof fn halves_bracket(x: SpecRat, n: SpecRat)
     requires
         rat_wf(x),
         rat_wf(n),
