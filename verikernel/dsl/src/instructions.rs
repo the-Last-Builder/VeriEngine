@@ -6,7 +6,7 @@ use std::mem;
 use std::sync::Arc;
 use verikernel_format::emit::{MAX_STMT_DEPTH, wgmma_bf16_shape};
 use verikernel_model::ir::{
-    F32Operand, KernelInst, KernelProgram, KernelStmt, U32Operand, WGMMA_MAX_PENDING,
+    F32Operand, KernelInst, KernelProgram, KernelStmt, Reg16, U32Operand, WGMMA_MAX_PENDING,
 };
 use verikernel_model::launch::{CoreLaunch, CoreSharedDecl, SharedElemKind};
 use verimath::{Location, Port, Real, Reference};
@@ -314,6 +314,10 @@ impl<T: Copy> Bank<T> {
     }
 }
 
+// Each BF16 transfer is one indivisible IR instruction. Its two PTX lines
+// define and consume this private register; no author handle can name it.
+const BF16_SCRATCH: Reg16 = Reg16 { id: 0 };
+
 #[derive(Default)]
 struct Body {
     scope: u32,
@@ -321,6 +325,7 @@ struct Body {
     stmts: Vec<KernelStmt>,
     next: u32,
     depth: u32,
+    uses_bf16_scratch: bool,
 }
 
 fn append(body: &mut Body, inst: KernelInst) -> Result<u32> {
@@ -398,6 +403,7 @@ impl Drop for Guard<'_, '_> {
         if self.committed {
             self.exit(Exit::Join);
             self.parent.next = self.kernel.body.next;
+            self.parent.uses_bf16_scratch |= self.kernel.body.uses_bf16_scratch;
         } else {
             self.exit(Exit::Rollback);
             self.kernel.observations.truncate(self.observations);
@@ -429,7 +435,7 @@ impl<'k> Kernel<'k> {
         }
         let program = KernelProgram {
             reg_p_count: self.p.slots.len() as u32,
-            reg_h_count: 0,
+            reg_h_count: u32::from(self.body.uses_bf16_scratch),
             reg_r_count: self.r.slots.len() as u32,
             reg_rd_count: self.rd.slots.len() as u32,
             reg_f_count: self.f.slots.len() as u32,
@@ -487,7 +493,7 @@ impl<'k> Kernel<'k> {
             loop_scope: self.body.loop_scope,
             depth: self.body.depth + 1,
             next,
-            stmts: vec![],
+            ..Body::default()
         };
         Ok(Guard {
             parent: mem::replace(&mut self.body, child),
@@ -999,6 +1005,67 @@ impl<'k> Kernel<'k> {
         append(&mut self.body, KernelInst::StGlobalF32 { addr_rd, val_f })?;
         Ok(())
     }
+    /// Load a BF16 word at a global byte address and widen it to F32.
+    /// The pair defines one observable result. It does not change the
+    /// storage formats accepted by [`Self::ld_param_u64`].
+    ///
+    /// ```compile_fail
+    /// use verikernel::{Def, Kernel, Reg64};
+    /// fn foreign<'a, 'b>(k: &mut Kernel<'a>, addr: Def<'b, Reg64>) -> verikernel::Result<()> {
+    ///     let dst = k.f32()?;
+    ///     k.ld_global_bf16_to_f32(dst, addr)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn ld_global_bf16_to_f32(
+        &mut self,
+        dst: Reg<'k, RegF32>,
+        addr: Def<'k, Reg64>,
+    ) -> Result<Def<'k, RegF32>> {
+        let addr_rd = Reg64 {
+            id: self.rd.current(addr)?,
+        };
+        let result = self.f.define(
+            &mut self.body,
+            dst,
+            KernelInst::LdGlobalBf16ToF32 {
+                dst_f: RegF32 { id: dst.id },
+                tmp_h: BF16_SCRATCH,
+                addr_rd,
+            },
+        )?;
+        self.body.uses_bf16_scratch = true;
+        Ok(result)
+    }
+    /// Round an F32 value to BF16 with `cvt.rn.bf16.f32` and store the
+    /// resulting word at a global byte address.
+    ///
+    /// ```compile_fail,E0308
+    /// use verikernel::{Def, Kernel, Reg64, RegF32};
+    /// fn reversed<'k>(k: &mut Kernel<'k>, addr: Def<'k, Reg64>, value: Def<'k, RegF32>) {
+    ///     k.st_global_f32_as_bf16(value, addr).unwrap();
+    /// }
+    /// ```
+    pub fn st_global_f32_as_bf16(
+        &mut self,
+        addr: Def<'k, Reg64>,
+        value: Def<'k, RegF32>,
+    ) -> Result<()> {
+        let addr_rd = Reg64 {
+            id: self.rd.current(addr)?,
+        };
+        let val_f = self.float_reg(value)?;
+        append(
+            &mut self.body,
+            KernelInst::StGlobalF32AsBf16 {
+                addr_rd,
+                tmp_h: BF16_SCRATCH,
+                val_f,
+            },
+        )?;
+        self.body.uses_bf16_scratch = true;
+        Ok(())
+    }
     pub fn mov_f32(
         &mut self,
         dst: Reg<'k, RegF32>,
@@ -1347,6 +1414,65 @@ impl<'k> Kernel<'k> {
                 offset,
                 clamp: 31,
                 membermask: u32::MAX,
+            },
+        )
+    }
+    /// Compute `max.f32` from two live registers. Either may also be `dst`.
+    ///
+    /// ```compile_fail,E0308
+    /// use verikernel::{Def, Kernel, RegF32};
+    /// fn immediate<'k>(k: &mut Kernel<'k>, x: Def<'k, RegF32>) {
+    ///     k.max_f32(x.reg(), x, 0).unwrap();
+    /// }
+    /// ```
+    pub fn max_f32(
+        &mut self,
+        dst: Reg<'k, RegF32>,
+        lhs: Def<'k, RegF32>,
+        rhs: Def<'k, RegF32>,
+    ) -> Result<Def<'k, RegF32>> {
+        let lhs_f = self.float_reg(lhs)?;
+        let rhs_f = self.float_reg(rhs)?;
+        self.f.define(
+            &mut self.body,
+            dst,
+            KernelInst::MaxF32 {
+                dst_f: RegF32 { id: dst.id },
+                lhs_f,
+                rhs_f,
+            },
+        )
+    }
+    /// Approximate the base-two exponential with `ex2.approx.ftz.f32`.
+    pub fn ex2_approx_ftz_f32(
+        &mut self,
+        dst: Reg<'k, RegF32>,
+        src: Def<'k, RegF32>,
+    ) -> Result<Def<'k, RegF32>> {
+        let src_f = self.float_reg(src)?;
+        self.f.define(
+            &mut self.body,
+            dst,
+            KernelInst::Ex2ApproxF32 {
+                dst_f: RegF32 { id: dst.id },
+                src_f,
+                ftz: true,
+            },
+        )
+    }
+    /// Approximate the reciprocal with `rcp.approx.ftz.f32`.
+    pub fn rcp_approx_ftz_f32(
+        &mut self,
+        dst: Reg<'k, RegF32>,
+        src: Def<'k, RegF32>,
+    ) -> Result<Def<'k, RegF32>> {
+        let src_f = self.float_reg(src)?;
+        self.f.define(
+            &mut self.body,
+            dst,
+            KernelInst::RcpApproxFtzF32 {
+                dst_f: RegF32 { id: dst.id },
+                src_f,
             },
         )
     }
