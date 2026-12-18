@@ -478,6 +478,7 @@ proof fn example_open_load(ctx: ThreadContext, requests: spec_fn(nat) -> int) {
 /// lacks a byte. A change of address instead of memory is not a valid prefix.
 proof fn example_refreshed_loads(base: ThreadContext) {
     hide(scalar::spec_scalar_word);
+    hide(spec_exec_inst);
     hide(spec_collect_trace_events);
     hide(spec_candidate_prefix);
     hide(spec_same_control);
@@ -487,17 +488,21 @@ proof fn example_refreshed_loads(base: ThreadContext) {
     reveal_with_fuel(spec_trace_ends, 4);
     let ctx = ThreadContext { params_u64: Map::empty().insert(0, 4), ..base };
     let rd = Reg64 { id: 0 };
-    let load = FlatPtxLine::Inst {
-        inst: KernelInst::LdGlobalF32 { addr_rd: rd, dst_f: RegF32 { id: 0 } },
-    };
-    let lines = seq![
-        FlatPtxLine::Inst { inst: KernelInst::LoadParamU64 { dst_rd: rd, param_id: 0 } },
-        load,
-        load,
-        FlatPtxLine::Ret,
-    ];
+    let dst = RegF32 { id: 0 };
+    let param = KernelInst::LoadParamU64 { dst_rd: rd, param_id: 0 };
+    let ld = KernelInst::LdGlobalF32 { addr_rd: rd, dst_f: dst };
+    let load = FlatPtxLine::Inst { inst: ld };
+    let lines = seq![FlatPtxLine::Inst { inst: param }, load, load, FlatPtxLine::Ret];
+    // Specialize instruction dispatch before replay introduces symbolic PCs and views.
+    assert forall|s: ThreadState| #[trigger]
+        spec_exec_inst(ld, ctx, s) == spec_commit_f(s, dst, spec_load_global_f32(s, rd)) by {
+        reveal(spec_exec_inst);
+    }
     let mem = spec_store_u32_le(Map::empty(), 4, 0);
     let init = spec_initial_state_for_counts(0, 0, 0, 1, 1, mem);
+    assert(spec_exec_inst(param, ctx, init) == Ok(spec_set_rd(init, 0, 4))) by {
+        reveal(spec_exec_inst);
+    }
     let first = spec_next_state(lines, ctx, init);
     let second = spec_next_state(lines, ctx, first);
     let end = spec_next_state(lines, ctx, second);
