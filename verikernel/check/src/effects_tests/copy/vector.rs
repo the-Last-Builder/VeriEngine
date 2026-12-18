@@ -4,6 +4,7 @@ use super::{copy_launch_example, copy_launch_fields, ONE};
 use crate::access::{self, AccessQuery, AccessSite};
 use verikernel_format::emit::*;
 use verikernel_model::address::*;
+use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::index::*;
 use verikernel_model::geometry::*;
@@ -483,6 +484,8 @@ pub(super) proof fn lemma_vector_copy_trace_at(
     lemma_vector_copy_program_valid(p, l, stride);
     lemma_grid_context_binding(s, l, inp, base, mem, t, choices, base.scalar_choices);
     let ctx = grid_context(l, base, t, choices);
+    cells::lemma_f32_binding(s, inp, l.params@, base, mem);
+    cells::lemma_f32_binding(s, inp, l.params@, ctx, mem);
     let i = vector_index(l, t, stride);
     let pos = seq![i];
     let src = f32_address(ctx, 0, pos);
