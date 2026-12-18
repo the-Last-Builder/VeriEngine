@@ -13,6 +13,7 @@ use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
 pub mod address;
+pub mod float;
 pub mod rounding;
 
 verus! {
