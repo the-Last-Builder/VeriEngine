@@ -60,6 +60,37 @@ pub(super) proof fn lemma_selected(b: Cta, k: nat, g: int, end: Option<Option<na
     epochs::lemma_selected(b, z.xs, k, g, end);
 }
 
+/// All instruction kinds update the selected warp in the same live image.
+/// Project this fact from an actual service, independently of its opcode.
+pub(super) proof fn lemma_frame(
+    b: Cta,
+    l: &CoreLaunch,
+    p: placement::Placement,
+    q: Requests,
+    s: Seq<int>,
+    g: int,
+    z: Live,
+    t: Live,
+)
+    requires
+        execute(l, p, b, q, s) == Some(z),
+        execute(l, p, b, q, s.push(g)) == Some(t),
+        0 <= g < z.xs.len() == z.views.len(),
+    ensures
+        t.xs == z.xs.update(g, t.xs[g]),
+        t.views == z.views.update(g, t.views[g]),
+{
+    hide(eligible);
+    hide(safe_issue);
+    hide(response);
+    hide(step);
+    hide(at_work);
+    hide(words::advance);
+    hide(publish);
+    assert(s.push(g).drop_last() == s);
+    assert(service(l, p, b, q, z, g) == Some(t));
+}
+
 proof fn lemma_commit(
     b: Cta,
     l: &CoreLaunch,

@@ -211,32 +211,20 @@ pub(super) proof fn lemma_step(
         packed: r.values.packed,
         event: Some(record(n, r.physical, r.values.shared)),
     };
-    let t = service::lemma_work(b, &k.launch, p, q, s, n, g, end, z, y);
-    assert forall|row: &[Vec<Option<[Float; 2]>>]| #[trigger]
-        row@ == d.pairs@ implies values::represents(row, y.warp, y.packed, old_at(inp)) by {
-        reveal(values::represents);
+    assert forall|other: &[Vec<Option<[Float; 2]>>]| #[trigger] other@ == d.pairs@ implies other
+        == next by {
+        assert(other =~= next);
     }
     let c = joint::members(b.contexts, g);
+    assert forall|i: int| 0 <= i < 32 implies #[trigger] d.coords@[i] == c[i].coords by {
+        assert(a.pc == w.threads[i].pc);
+    }
     assert(y.packed.len() == 32) by {
         reveal(values::represents);
         assert(values::represents(next, y.warp, y.packed, old_at(inp)));
     }
-    assert(t.xs[g].group.warp == y.warp);
-    assert(t.views[g] == y.packed);
-    assert forall|j: int| 0 <= j < 32 implies {
-        let lane = #[trigger] d.lanes@[j];
-        let post = y.warp.threads[j];
-        &&& d.coords@[j] == c[j].coords
-        &&& d.pc == post.pc
-        &&& spec_state_well_formed(post)
-        &&& lane.represents(&k.contract, inp, c[j], post, y.warp.ideals[j], y.warp.traces[j])
-        &&& address::placed(&k.contract, &k.launch, p, &lane.addr, c[j], post)
-    } by {
-        assert(a.coords@[j] == c[j].coords) by {
-            assert(a.pc == w.threads[j].pc);
-        }
-    }
-    t
+    assert(d.ready(&k.contract, inp, &k.launch, p, c, y.warp, y.packed));
+    service::lemma_work(b, &k.launch, p, q, s, n, g, end, z, y)
 }
 
 } // verus!
