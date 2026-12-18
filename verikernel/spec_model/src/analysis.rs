@@ -5,6 +5,7 @@ use vstd::prelude::*;
 
 pub mod positive;
 pub mod root;
+pub mod series;
 
 verus! {
 

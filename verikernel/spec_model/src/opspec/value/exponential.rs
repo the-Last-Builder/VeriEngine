@@ -31,7 +31,7 @@ proof fn term_step(x: real, n: nat)
     ;
 }
 
-proof fn poly_step(x: real, n: nat)
+pub(crate) proof fn poly_step(x: real, n: nat)
     ensures
         term(x, 0) == 1real,
         poly(x, 0) == 1real,
