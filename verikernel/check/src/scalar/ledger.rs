@@ -11,6 +11,7 @@ use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
+pub mod block;
 pub mod group;
 
 verus! {
@@ -286,6 +287,53 @@ impl Ledger {
     }
 }
 
+// Consume the runs in physical thread order, retaining the original batch only in proof.
+fn record(
+    ledger: &mut Ledger,
+    mut batch: Vec<Run>,
+    start: u64,
+    Ghost(runs): Ghost<Seq<Run>>,
+) -> (out: Result<(), Error>)
+    requires
+        paired(runs, old(ledger).writes@, old(ledger).values@),
+        start + batch@.len() <= u64::MAX,
+        forall|i: int|
+            0 <= i < batch@.len() ==> (#[trigger] batch@[i]).writes@.len()
+                == batch@[i].values@.len(),
+    ensures
+        out is Ok ==> paired(runs + batch@, final(ledger).writes@, final(ledger).values@),
+{
+    let ghost original = batch@;
+    let n = batch.len();
+    let mut i = 0usize;
+    while i < n
+        invariant
+            i <= n,
+            start + n <= u64::MAX,
+            batch@.len() == original.len() == n,
+            forall|j: int| i <= j < n ==> #[trigger] batch@[j] == original[j],
+            forall|j: int|
+                0 <= j < n ==> (#[trigger] original[j]).writes@.len() == original[j].values@.len(),
+            paired(runs + original.take(i as int), ledger.writes@, ledger.values@),
+        decreases n - i,
+    {
+        let mut row = Run { steps: 0, writes: Vec::new(), values: Vec::new() };
+        core::mem::swap(&mut row, &mut batch[i]);
+        let ghost prev = (ledger.writes@, ledger.values@);
+        if let Some(cell) = ledger.append(row) {
+            return Err(Error::Collision { thread: start + i as u64, cell });
+        }
+        proof {
+            let prefix = runs + original.take(i as int);
+            lemma_extend(prefix, prev.0, prev.1, original[i as int]);
+            assert(prefix.push(original[i as int]) =~= runs + original.take(i + 1));
+        }
+        i += 1;
+    }
+    assert(original.take(n as int) =~= original);
+    Ok(())
+}
+
 pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Result<Ledger, Error>)
     requires
         grid_geometry(&k.launch),
@@ -451,6 +499,71 @@ mod tests {
                 val_f: F,
             },
         ]
+    }
+
+    fn matrix_batch(threads: u32) -> Vec<Run> {
+        (0..threads)
+            .map(|lane| Run {
+                steps: 1,
+                writes: (0..4)
+                    .map(|col| Cell {
+                        buffer: 1,
+                        index: col * threads + lane,
+                    })
+                    .collect(),
+                values: (0..4)
+                    .map(|col| {
+                        crate::scalar::float::input(
+                            Cell {
+                                buffer: 0,
+                                index: 4 * lane + col,
+                            },
+                            None,
+                        )
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn multiwarp_batch_preserves_thread_and_store_order() {
+        let mut ledger = Ledger {
+            writes: vec![],
+            values: vec![],
+        };
+        record(&mut ledger, matrix_batch(128), 0, Ghost::assume_new()).unwrap();
+        assert_eq!(ledger.writes.len(), 512);
+        assert_eq!(ledger.values.len(), 512);
+        for i in 0..512 {
+            let index = i as u32;
+            assert_eq!(
+                ledger.writes[i],
+                Cell {
+                    buffer: 1,
+                    index: (index % 4) * 128 + index / 4
+                }
+            );
+            assert_eq!(
+                ledger.values[i].ideal.variable,
+                Some(Cell { buffer: 0, index })
+            );
+        }
+    }
+
+    #[test]
+    fn later_warp_collision_reports_global_thread() {
+        let mut ledger = Ledger {
+            writes: vec![],
+            values: vec![],
+        };
+        let mut batch = matrix_batch(64);
+        let cell = batch[7].writes[1];
+        batch[45].writes[2] = cell;
+        assert_eq!(
+            record(&mut ledger, batch, 128, Ghost::assume_new()),
+            Err(Error::Collision { thread: 173, cell })
+        );
     }
 
     #[test]

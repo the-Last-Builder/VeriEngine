@@ -64,51 +64,6 @@ proof fn lemma_extend_groups(
     }
 }
 
-fn record(
-    ledger: &mut Ledger,
-    mut batch: Vec<Run>,
-    start: u64,
-    Ghost(runs): Ghost<Seq<Run>>,
-) -> (out: Result<(), Error>)
-    requires
-        paired(runs, old(ledger).writes@, old(ledger).values@),
-        batch@.len() == 32,
-        start + 32 <= u64::MAX,
-        forall|i: int|
-            0 <= i < 32 ==> (#[trigger] batch@[i]).writes@.len() == batch@[i].values@.len(),
-    ensures
-        out is Ok ==> paired(runs + batch@, final(ledger).writes@, final(ledger).values@),
-{
-    let ghost original = batch@;
-    let mut i = 0usize;
-    while i < 32
-        invariant
-            i <= 32,
-            start + 32 <= u64::MAX,
-            batch@.len() == original.len() == 32,
-            forall|j: int| i <= j < 32 ==> #[trigger] batch@[j] == original[j],
-            forall|j: int|
-                0 <= j < 32 ==> (#[trigger] original[j]).writes@.len() == original[j].values@.len(),
-            paired(runs + original.take(i as int), ledger.writes@, ledger.values@),
-        decreases 32 - i,
-    {
-        let mut row = Run { steps: 0, writes: Vec::new(), values: Vec::new() };
-        core::mem::swap(&mut row, &mut batch[i]);
-        let ghost prev = (ledger.writes@, ledger.values@);
-        if let Some(cell) = ledger.append(row) {
-            return Err(Error::Collision { thread: start + i as u64, cell });
-        }
-        proof {
-            let prefix = runs + original.take(i as int);
-            lemma_extend(prefix, prev.0, prev.1, original[i as int]);
-            assert(prefix.push(original[i as int]) =~= runs + original.take(i + 1));
-        }
-        i += 1;
-    }
-    assert(original.take(32) =~= original);
-    Ok(())
-}
-
 pub(in crate::scalar) fn collect(guide: &mut Guide, k: &Prepared) -> (out: Result<Ledger, Error>)
     requires
         grid_geometry(&k.launch),
