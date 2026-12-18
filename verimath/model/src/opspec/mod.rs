@@ -208,12 +208,15 @@ pub enum Expr {
     Dim { id: u32 },
     /// Decoded scalar parameter value.
     Scalar { id: u32 },
-    /// Output coordinate along `axis` of the tensor defined by the enclosing `OutputDef`.
+    /// Coordinate of the active tensor evaluation. `At` changes it for its producer.
     Coord { axis: u32 },
     /// Bound local variable; `depth` counts binders from innermost outwards.
     Local { depth: u32 },
     /// Row-major flat indexing into a declared readable (`In` or `InOut`) buffer's old tensor.
     Read { buf: u32, index: ValueId },
+    /// Evaluate a rank-one producer at one index in `[0, extent)`, preserving lexical locals.
+    /// An undefined or out-of-domain index is invalid even for a constant producer.
+    At { value: ValueId, extent: u64, index: ValueId },
     /// Exact extent of a buffer shape axis.
     Length { buf: u32, axis: u32 },
     If { cond: ValueId, then_expr: ValueId, else_expr: ValueId },
