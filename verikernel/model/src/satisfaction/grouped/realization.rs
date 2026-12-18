@@ -16,6 +16,7 @@ pub mod history;
 pub mod inversion;
 pub mod origin;
 pub mod outcome;
+pub mod packet;
 
 verus! {
 
