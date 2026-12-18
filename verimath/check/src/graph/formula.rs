@@ -144,6 +144,97 @@ proof fn lemma_product(a: Number, b: Number)
     ;
 }
 
+proof fn lemma_floor_pair(a: int, b: int, q: int, r: int)
+    requires
+        a == b * q + r,
+        0 <= r < b || b < r <= 0,
+    ensures
+        int_floor_div(a, b) == q,
+        a - b * int_floor_div(a, b) == r,
+{
+    assert(q as real <= (a as real / b as real) < q as real + 1real) by (nonlinear_arith)
+        requires
+            a == b * q + r,
+            0 <= r < b || b < r <= 0,
+    ;
+    let z = a as real / b as real;
+    assert(floor(z) as real <= z < floor(z) as real + 1real);
+    assert(int_floor_div(a, b) == q);
+}
+
+// Euclidean division leaves a nonnegative remainder. With a negative
+// divisor, move a nonzero remainder into (b, 0) and lower the quotient.
+fn index_div_mod(a: i128, b: i128, modulo: bool) -> (out: Option<i128>)
+    ensures
+        out is Some ==> b != 0 && out->Some_0 == if modulo {
+            a - b * int_floor_div(a as int, b as int)
+        } else {
+            int_floor_div(a as int, b as int)
+        },
+{
+    if b == 0 {
+        return None;
+    }
+    if b == -1 {
+        // MIN / -1 is unrepresentable, but its remainder is still zero.
+        proof {
+            lemma_floor_pair(a as int, -1, -(a as int), 0);
+        }
+        return if modulo {
+            Some(0)
+        } else {
+            0i128.checked_sub(a)
+        };
+    }
+    proof {
+        let x = a as int;
+        let d = b as int;
+        let q = x / d;
+        let r = x % d;
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(x, d);
+        assert(0 <= r && (r < d || r < -d)) by (nonlinear_arith)
+            requires
+                d != 0,
+                r == x % d,
+        ;
+        assert(i128::MIN <= q <= i128::MAX) by (nonlinear_arith)
+            requires
+                i128::MIN <= x <= i128::MAX,
+                d != -1,
+                x == d * q + r,
+                0 <= r && (r < d || r < -d),
+        ;
+        if d < 0 && r != 0 {
+            assert(x == d * (q - 1) + (r + d)) by (nonlinear_arith)
+                requires
+                    x == d * q + r,
+            ;
+            lemma_floor_pair(x, d, q - 1, r + d);
+        } else {
+            lemma_floor_pair(x, d, q, r);
+        }
+    }
+    if modulo {
+        let Some(r) = a.checked_rem_euclid(b) else {
+            return None;
+        };
+        if b < 0 && r != 0 {
+            Some(r + b)
+        } else {
+            Some(r)
+        }
+    } else {
+        let Some(q) = a.checked_div_euclid(b) else {
+            return None;
+        };
+        if b < 0 && a.checked_rem_euclid(b) != Some(0) {
+            q.checked_sub(1)
+        } else {
+            Some(q)
+        }
+    }
+}
+
 // Dense and sparse traversals use the same arithmetic and physical read rules.
 fn step(
     s: &OpSpec,
@@ -233,6 +324,8 @@ fn step(
                         BinaryOp::Add => a.checked_add(b),
                         BinaryOp::Sub => a.checked_sub(b),
                         BinaryOp::Mul => a.checked_mul(b),
+                        BinaryOp::FloorDiv => index_div_mod(a, b, false),
+                        BinaryOp::Mod => index_div_mod(a, b, true),
                         BinaryOp::Min => Some(
                             if a <= b {
                                 a
@@ -530,17 +623,20 @@ fn sort_visit(
             }
         },
         Expr::Binary {
-            binary_op: BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Min
-            | BinaryOp::Max,
+            binary_op,
             lhs,
             rhs,
-        } => {
+        } if matches!(
+            binary_op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Min | BinaryOp::Max
+                | BinaryOp::FloorDiv | BinaryOp::Mod
+        ) => {
             let (a, n) = sort_visit(s, lhs, budget - used, depth - 1, env, index, acc);
             used += n;
-            if a.is_none() || lhs.node == rhs.node {
+            if matches!(binary_op, BinaryOp::FloorDiv | BinaryOp::Mod)
+                && !matches!(a, Some(Sort::Int)) {
+                None
+            } else if a.is_none() || lhs.node == rhs.node {
                 a
             } else {
                 let (b, m) = sort_visit(s, rhs, budget - used, depth - 1, env, index, acc);
@@ -1211,6 +1307,188 @@ mod tests {
             lo: id(lo),
             hi: id(hi),
             body: id(body),
+        }
+    }
+
+    #[test]
+    fn signed_index_quotients_round_down_and_remainders_follow_the_divisor() {
+        for (a, b, q, r) in [
+            (5, 2, 2, 1),
+            (-5, 2, -3, 1),
+            (5, -2, -3, -1),
+            (-5, -2, 2, -1),
+            (-6, 2, -3, 0),
+            (6, -2, -3, 0),
+            (-6, -2, 3, 0),
+            (0, -2, 0, 0),
+        ] {
+            let s = graph(vec![
+                Expr::IntLit { int_val: a },
+                Expr::IntLit { int_val: b },
+                Expr::IntLit { int_val: 3 },
+                binary(BinaryOp::FloorDiv, 0, 1),
+                binary(BinaryOp::Mod, 0, 1),
+                binary(BinaryOp::Add, 3, 2),
+                binary(BinaryOp::Add, 4, 2),
+                Expr::Read {
+                    buf: 0,
+                    index: id(5),
+                },
+                Expr::Read {
+                    buf: 0,
+                    index: id(6),
+                },
+            ]);
+            for (node, result) in [(7, q), (8, r)] {
+                let cell = Cell {
+                    buffer: 0,
+                    index: (result + 3) as u32,
+                };
+                let (value, used) = project(&s, id(node), 0, 6);
+                assert_eq!(used, 6);
+                for v in [formula(&s, id(node), 0), value] {
+                    assert!(affine::equivalent(v.unwrap(), affine::variable(cell)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn index_division_never_wraps_or_discards_a_defined_remainder() {
+        let s = graph(vec![
+            Expr::IntLit { int_val: i64::MIN },
+            binary(BinaryOp::Mul, 0, 0),
+            Expr::IntLit { int_val: -2 },
+            binary(BinaryOp::Mul, 1, 2), // i128::MIN
+            Expr::IntLit { int_val: -1 },
+            binary(BinaryOp::FloorDiv, 3, 4),
+            binary(BinaryOp::Sub, 5, 5),
+            Expr::Read {
+                buf: 0,
+                index: id(6),
+            },
+            binary(BinaryOp::Mod, 3, 4),
+            Expr::Read {
+                buf: 0,
+                index: id(8),
+            },
+            Expr::IntLit { int_val: 1 },
+            binary(BinaryOp::Mod, 10, 3),
+            binary(BinaryOp::Sub, 11, 3),
+            Expr::Read {
+                buf: 0,
+                index: id(12),
+            },
+            binary(BinaryOp::FloorDiv, 10, 3),
+            binary(BinaryOp::Add, 14, 10),
+            Expr::Read {
+                buf: 0,
+                index: id(15),
+            },
+            Expr::IntLit { int_val: 3 },
+            binary(BinaryOp::Mod, 3, 17),
+            Expr::Read {
+                buf: 0,
+                index: id(18),
+            },
+        ]);
+        assert!(formula(&s, id(7), 0).is_none());
+        assert!(project(&s, id(7), 0, 32).0.is_none());
+        for (node, index) in [(9, 0), (13, 1), (16, 0), (19, 1)] {
+            for v in [formula(&s, id(node), 0), project(&s, id(node), 0, 32).0] {
+                assert_eq!(v.unwrap().variable, Some(Cell { buffer: 0, index }));
+            }
+        }
+    }
+
+    #[test]
+    fn logical_peer_application_flips_one_coordinate_bit() {
+        for stride in [1, 2, 4, 8, 16] {
+            // i + stride - 2 * stride * ((i / stride) % 2)
+            let s = graph(vec![
+                Expr::Coord { axis: 0 },
+                Expr::IntLit { int_val: stride },
+                Expr::IntLit { int_val: 2 },
+                binary(BinaryOp::FloorDiv, 0, 1),
+                binary(BinaryOp::Mod, 3, 2),
+                binary(BinaryOp::Mul, 2, 1),
+                binary(BinaryOp::Mul, 5, 4),
+                binary(BinaryOp::Add, 0, 1),
+                binary(BinaryOp::Sub, 7, 6),
+                Expr::Read {
+                    buf: 1,
+                    index: id(0),
+                },
+                Expr::At {
+                    value: id(9),
+                    extent: 64,
+                    index: id(8),
+                },
+            ]);
+            for i in 0..64 {
+                let (v, used) = project(&s, id(10), i, 16);
+                assert_eq!(used, 16);
+                assert!(affine::equivalent(
+                    v.unwrap(),
+                    affine::variable(Cell {
+                        buffer: 1,
+                        index: i ^ stride as u32,
+                    })
+                ));
+            }
+            assert!(project(&s, id(10), 0, 15).0.is_none());
+            assert!(project(&s, id(10), 64, 16).0.is_none());
+        }
+    }
+
+    #[test]
+    fn only_skipped_integer_division_can_ignore_a_zero_divisor() {
+        for op in [BinaryOp::FloorDiv, BinaryOp::Mod] {
+            let s = graph(vec![
+                Expr::IntLit { int_val: 0 },
+                Expr::IntLit { int_val: 1 },
+                Expr::RealLit {
+                    real_val: CoreDy { m: 5, e: -1 },
+                },
+                Expr::Local { depth: 2 }, // outer index
+                Expr::Local { depth: 1 }, // inner accumulator
+                binary(op, 3, 0),
+                binary(op, 0, 0),
+                binary(op, 4, 4),
+                binary(op, 3, 4),
+                Expr::Read {
+                    buf: 0,
+                    index: id(5),
+                },
+                Expr::Read {
+                    buf: 0,
+                    index: id(6),
+                },
+                Expr::Read {
+                    buf: 0,
+                    index: id(8),
+                },
+                fold(2, 0, 1, 9),
+                fold(2, 0, 1, 10),
+                fold(2, 0, 1, 7),
+                fold(2, 0, 1, 11),
+                fold(2, 0, 0, 12),
+                fold(2, 0, 0, 13),
+                fold(2, 0, 0, 14),
+                fold(2, 0, 0, 15),
+                fold(2, 0, 1, 12),
+                binary(op, 2, 2),
+            ]);
+            for (node, budget) in [(16, 12), (17, 11)] {
+                let (v, used) = project(&s, id(node), 0, budget);
+                assert_eq!(used, budget);
+                assert_eq!(v.unwrap().bias, CoreDy { m: 5, e: -1 });
+                assert!(project(&s, id(node), 0, budget - 1).0.is_none());
+            }
+            for node in [10, 18, 19, 20, 21] {
+                assert!(project(&s, id(node), 0, 32).0.is_none());
+                assert!(formula(&s, id(node), 0).is_none());
+            }
         }
     }
 
