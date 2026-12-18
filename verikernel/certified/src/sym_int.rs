@@ -1,6 +1,7 @@
 //! Checked unsigned register expressions and exact coordinate recovery.
 use crate::lifting::*;
 use crate::linear::*;
+use crate::numerics::bit_mask_u128;
 use crate::swizzle::*;
 use verikernel_ptx_semantics::ir::*;
 use verikernel_spec_model::{
@@ -349,8 +350,8 @@ pub fn verify_pow2_decompose_bijection(bits_hi: u32, bits_lo: u32, x: u32) -> (o
     if bits_hi > 32 || bits_lo > 32 - bits_hi {
         return false;
     }
-    let m = pow2_u128_exec(bits_lo);
-    let h = pow2_u128_exec(bits_hi);
+    let m = bit_mask_u128(bits_lo);
+    let h = bit_mask_u128(bits_hi);
     proof {
         lemma_pow2_decompose(x as int, bits_lo as nat);
     }
@@ -1079,7 +1080,7 @@ fn power(k: u32) -> (r: i64)
             lemma_pow2_strictly_increases(k as nat, 32);
         }
     }
-    pow2_u128_exec(k) as i64
+    bit_mask_u128(k) as i64
 }
 
 fn shift(a: IntFact, k: u32, left: bool) -> (res: Option<IntFact>)

@@ -28,6 +28,7 @@ pub mod concurrency;
 mod effects_tests;
 pub mod emit;
 pub mod farkas;
+pub mod index;
 mod ir_aux;
 pub mod lifting;
 pub mod linear;

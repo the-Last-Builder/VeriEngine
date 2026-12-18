@@ -1,6 +1,6 @@
 //! Verified outward-rounded dyadic rational arithmetic (`CoreDy`) without bit-vector shifts.
+use super::bit_mask_u128;
 use super::rat::*;
-use crate::linear::pow2_u128_exec;
 use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::mul::*;
 use vstd::arithmetic::power2::*;
@@ -415,7 +415,7 @@ fn pow2_i128(k: u32) -> (p: i128)
         p as nat == pow2(k as nat),
         p > 0,
 {
-    let pu = pow2_u128_exec(k);
+    let pu = bit_mask_u128(k);
     proof {
         lemma2_to64();
         lemma_pow2_strictly_increases(k as nat, 126nat);
@@ -457,7 +457,7 @@ fn abs_i128_to_u128(x: i128) -> (mag: u128)
     if x >= 0 {
         x as u128
     } else if x == i128::MIN {
-        let p = pow2_u128_exec(127);
+        let p = bit_mask_u128(127);
         proof {
             lemma_pow2_128_eq();
         }
@@ -812,7 +812,7 @@ fn dy_round_mag_bits(neg: bool, mag_in: u128, e_in: i128, max_bits: u32, round_u
     let bits = bit_len_u128(mag);
     if bits > max_bits {
         let sh = bits - max_bits;
-        let p = pow2_u128_exec(sh);
+        let p = bit_mask_u128(sh);
         let q0 = mag / p;
         let rem = mag % p;
         let ghost prev_mag = mag;
@@ -879,7 +879,7 @@ fn dy_round_mag_bits(neg: bool, mag_in: u128, e_in: i128, max_bits: u32, round_u
                 );
             }
         }
-        let p_max = pow2_u128_exec(max_bits);
+        let p_max = bit_mask_u128(max_bits);
         if q == p_max {
             proof {
                 lemma_pow2_unfold(max_bits as nat);
@@ -977,7 +977,7 @@ fn dy_flush_min_exp(neg: bool, mag: u128, e: i128, max_bits: u32, round_up: bool
     }
     let round_away = (!neg && round_up) || (neg && !round_up);
     let sh = sh_i128 as u32;
-    let p = pow2_u128_exec(sh);
+    let p = bit_mask_u128(sh);
     let q0 = mag / p;
     let rem = mag % p;
     proof {
@@ -1398,7 +1398,7 @@ fn cmp_pos_dy(mag_a: u128, e_a: i64, mag_b: u128, e_b: i64) -> (ord: i8)
 
     if e_a >= e_b {
         let sh: u32 = bits_b - bits_a;
-        let p = pow2_u128_exec(sh);
+        let p = bit_mask_u128(sh);
         proof {
             lemma_pow2_adds(bits_a as nat, sh as nat);
             lemma_pow2_128_eq();
@@ -1420,7 +1420,7 @@ fn cmp_pos_dy(mag_a: u128, e_a: i64, mag_b: u128, e_b: i64) -> (ord: i8)
         }
     } else {
         let sh: u32 = bits_a - bits_b;
-        let p = pow2_u128_exec(sh);
+        let p = bit_mask_u128(sh);
         proof {
             lemma_pow2_adds(bits_b as nat, sh as nat);
             lemma_pow2_128_eq();
@@ -1769,7 +1769,7 @@ fn dy_add_align_wide_gap(a: CoreDy, b: CoreDy, bits_a: u32, round_up: bool) -> (
         }
     } else {
         let sh_b: u32 = sh_b_i128 as u32;
-        let p_b = pow2_u128_exec(sh_b);
+        let p_b = bit_mask_u128(sh_b);
         let mag_b = abs_i128_to_u128(b.m);
         let q = mag_b / p_b;
         let rem = mag_b % p_b;
@@ -2720,7 +2720,7 @@ fn dy_mul_directed(a: CoreDy, b: CoreDy, round_up: bool) -> (res: Option<CoreDy>
     let round_away = (!neg && round_up) || (neg && !round_up);
     let (q_rounded, out_e): (u128, i128) = if sh >= 128 {
         let s: u32 = sh - 128;
-        let p_s = pow2_u128_exec(s);
+        let p_s = bit_mask_u128(s);
         let q0 = hi / p_s;
         let hi_rem = hi % p_s;
         let rem_nz = lo != 0 || hi_rem != 0;
@@ -2779,8 +2779,8 @@ fn dy_mul_directed(a: CoreDy, b: CoreDy, round_up: bool) -> (res: Option<CoreDy>
         (q, base_e + (sh as i128))
     } else {
         let hi_shift: u32 = 128 - sh;
-        let p_hi = pow2_u128_exec(hi_shift);
-        let p_lo = pow2_u128_exec(sh);
+        let p_hi = bit_mask_u128(hi_shift);
+        let p_lo = bit_mask_u128(sh);
         let q_lo = lo / p_lo;
         let rem = lo % p_lo;
         proof {
@@ -3001,8 +3001,8 @@ fn dy_div_directed(a: CoreDy, b: CoreDy, round_up: bool) -> (res: Option<CoreDy>
     }
     let sh_n: u32 = 127 - bits_n;
     let sh_d: u32 = 127 - bits_d;
-    let p_n = pow2_u128_exec(sh_n);
-    let p_d = pow2_u128_exec(sh_d);
+    let p_n = bit_mask_u128(sh_n);
+    let p_d = bit_mask_u128(sh_d);
     proof {
         lemma_pow2_adds(bits_n as nat, sh_n as nat);
         lemma_pow2_adds(bits_d as nat, sh_d as nat);

@@ -11,6 +11,7 @@ mod minmax_op;
 mod mma_dot;
 mod mma_step;
 mod mul_op;
+mod power;
 pub(crate) mod rat;
 mod rounded_spec;
 pub mod rounding;
@@ -24,6 +25,7 @@ pub use minmax_op::err_minmax;
 pub use mma_dot::*;
 pub use mma_step::err_mma_step;
 pub use mul_op::err_mul_unrounded;
+pub use power::bit_mask_u128;
 pub use rat::*;
 pub use rounded_spec::against_rounded_spec;
 
@@ -33,6 +35,14 @@ mod tests {
 
     fn dy(m: i128, e: i64) -> CoreDy {
         CoreDy { m, e }
+    }
+
+    #[test]
+    fn bit_mask_u128_does_not_wrap_out_of_range_bits() {
+        assert_eq!(bit_mask_u128(0), 1);
+        assert_eq!(bit_mask_u128(127), 1u128 << 127);
+        assert_eq!(bit_mask_u128(128), 0);
+        assert_eq!(bit_mask_u128(u32::MAX), 0);
     }
 
     #[test]

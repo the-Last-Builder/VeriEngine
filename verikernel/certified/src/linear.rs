@@ -2,6 +2,7 @@
 //! magic-division certification, and mixed-radix bounded equality folding.
 pub use crate::ir_aux::{LinearExpr, LinearTerm, VarScope};
 use crate::lifting::*;
+use crate::numerics::bit_mask_u128;
 use verikernel_spec_model::CmpOp;
 use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::mul::*;
@@ -1329,46 +1330,6 @@ pub fn expr_partial_bound(
     Some(acc)
 }
 
-/// Computes `2^k` as `u128` using integer multiplication (zero bit-vector shifts).
-pub(crate) fn pow2_u128_exec(k: u32) -> (p: u128)
-    requires
-        k <= 127,
-    ensures
-        p as nat == pow2(k as nat),
-        p > 0,
-{
-    let mut p: u128 = 1;
-    let mut i: u32 = 0;
-    proof {
-        lemma2_to64();
-        assert(pow2(0) == 1);
-    }
-    while i < k
-        invariant
-            0 <= i <= k <= 127,
-            p as nat == pow2(i as nat),
-            p > 0,
-        decreases k - i,
-    {
-        proof {
-            lemma2_to64();
-            lemma_pow2_unfold((i + 1) as nat);
-            if i + 1 < 127 {
-                lemma_pow2_strictly_increases((i + 1) as nat, 127nat);
-            }
-            assert(pow2(127) <= u128::MAX as nat) by {
-                lemma_pow2_unfold(64);
-                assert(pow2(64) == 0x1_0000_0000_0000_0000nat);
-                assert(pow2(63) == 0x8000_0000_0000_0000nat);
-                vstd::arithmetic::power2::lemma_pow2_adds(64, 63);
-            }
-        }
-        p = p * 2;
-        i = i + 1;
-    }
-    p
-}
-
 /// Named predicate witnessing exact Granlund-Montgomery unsigned division at dividend `x`.
 pub open spec fn magic_div_u32_exact_at(magic: nat, shift: nat, divisor: nat, x: nat) -> bool {
     (x * magic) / pow2(32 + shift) == x / divisor
@@ -1471,7 +1432,7 @@ pub fn verify_magic_div_u32(magic: u64, shift: u32, divisor: u64, max_dividend: 
         return false;
     }
     let total_shift: u32 = 32 + shift;
-    let p: u128 = pow2_u128_exec(total_shift);
+    let p: u128 = bit_mask_u128(total_shift);
     let m: u128 = magic as u128;
     let d: u128 = divisor as u128;
     let max_x: u128 = max_dividend as u128;
