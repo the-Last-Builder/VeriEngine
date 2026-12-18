@@ -135,6 +135,7 @@ mod tests {
 
     fn lane(l: &CoreLaunch, offset: u32) -> State {
         let mut lane = State {
+            h_count: 0,
             addr: address::empty(2, 0, 0),
             bank: Vec::new(),
             writes: Vec::new(),

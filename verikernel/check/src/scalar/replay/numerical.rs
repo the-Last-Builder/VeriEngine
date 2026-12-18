@@ -21,6 +21,7 @@ spec fn converted(
     row: Seq<Option<[Float; 2]>>,
     next: Seq<Option<[Float; 2]>>,
 ) -> bool {
+    &&& b.h_count == a.h_count
     &&& b.bank@ == a.bank@ && b.writes@ == a.writes@ && b.values@ == a.values@
     &&& conversion::cast_write(arch, inst, a.bank@, &a.addr, &b.addr, row, next)
 }
@@ -33,6 +34,7 @@ spec fn accumulated(
     bank: &[Vec<Option<[Float; 2]>>],
     i: int,
 ) -> bool {
+    &&& b.h_count == a.h_count
     &&& b.addr == a.addr && b.writes@ == a.writes@ && b.values@ == a.values@
     &&& accumulator::transfer(arch, inst, bank, i, a.bank@, b.bank@)
 }
@@ -367,6 +369,7 @@ mod tests {
     fn lanes() -> Vec<State> {
         (0..32)
             .map(|i| State {
+                h_count: 0,
                 addr: address::empty(2, 0, 0),
                 bank: [i / 4 + 1, 3, 2, i / 4 + 5]
                     .map(|n| Some(number(n)))

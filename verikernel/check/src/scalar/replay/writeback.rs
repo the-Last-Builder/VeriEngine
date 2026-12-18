@@ -10,6 +10,7 @@ use vstd::prelude::*;
 verus! {
 
 pub(super) open spec fn frame(a: &State, b: &State, d: Seq<RegF32>) -> bool {
+    &&& b.h_count == a.h_count
     &&& b.addr == a.addr
     &&& b.writes@ == a.writes@ && b.values@ == a.values@
     &&& b.bank@.len() == a.bank@.len()

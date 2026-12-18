@@ -138,7 +138,7 @@ proof fn lemma_return(
     hide(dispatch::timeline::ordered);
     hide(trace);
     hide(Warp::ready);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(placement::admissible);
     hide(fragments::shared::events::represents);
     hide(service::fresh);
@@ -169,7 +169,7 @@ pub(super) fn finish(
         out is Ok ==> block::returned(&k.contract, &k.program, &k.launch, c as int, out->Ok_0@),
 {
     hide(witness::reached);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(placement::admissible);
     hide(block::returned_for);
     let ghost before = ws@;
@@ -192,7 +192,7 @@ pub(super) fn finish(
             place: Placement,
             q: Requests,
         |
-            f32_binding(s, &inp, l.params@, base, mem) && placement::admissible(
+            cells::binding(s, &inp, l.params@, base, mem) && placement::admissible(
                 l,
                 place,
             ) implies #[trigger] block::returned_for(

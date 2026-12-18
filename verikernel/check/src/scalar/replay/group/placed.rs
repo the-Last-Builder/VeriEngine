@@ -35,8 +35,12 @@ pub(super) open spec fn lane_transfer(
     relative: bool,
 ) -> bool {
     ||| a.transfer(&k.contract, b, coords, inst)
-    ||| relative && address::shared::transfer(&k.launch, &a.addr, &b.addr, inst) && a.bank@
-        == b.bank@ && a.writes@ == b.writes@ && a.values@ == b.values@
+    ||| relative && a.h_count == b.h_count && address::shared::transfer(
+        &k.launch,
+        &a.addr,
+        &b.addr,
+        inst,
+    ) && a.bank@ == b.bank@ && a.writes@ == b.writes@ && a.values@ == b.values@
 }
 
 pub(super) fn advance_lane(
@@ -73,8 +77,8 @@ pub(super) proof fn lemma_lane(
     n: nat,
 )
     requires
-        static_f32(&k.contract),
-        f32_binding(&k.contract, inp, k.launch.params@, ctx, mem),
+        static_vectors(&k.contract),
+        cells::binding(&k.contract, inp, k.launch.params@, ctx, mem),
         a.represents(&k.contract, inp, ctx, pre, v, events),
         placement matches Some(p) ==> admissible(&k.launch, p) && address::placed(
             &k.contract,
@@ -109,7 +113,7 @@ pub(super) proof fn lemma_lane(
             )
         }),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(admissible);
     hide(State::transfer);
     hide(spec_exec_inst);
@@ -380,7 +384,7 @@ pub(in crate::scalar::replay) proof fn lemma_step(
 ) -> (post: WarpState)
     requires
         pc < k.module.lines@.len(),
-        static_f32(&k.contract),
+        static_vectors(&k.contract),
         admissible(&k.launch, p),
         transfer(k, g, a, b, before@, after@, pc, dest),
         rounds::participants(contexts),
@@ -392,7 +396,7 @@ pub(in crate::scalar::replay) proof fn lemma_step(
             0 <= i < 32 ==> {
                 let c = #[trigger] contexts[i];
                 &&& c.coords == thread_coords(&k.launch, (g * 32 + i) as nat)
-                &&& f32_binding(&k.contract, inp, k.launch.params@, c, mem)
+                &&& cells::binding(&k.contract, inp, k.launch.params@, c, mem)
             },
     ensures
         rounds::ordinary(k.module.lines@, contexts, n, pre, post) || rounds::collective(
@@ -418,7 +422,7 @@ pub(in crate::scalar::replay) proof fn lemma_step(
     hide(spec_step);
     hide(ideal_step);
     hide(spec_step_mem_event);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(words::transfer);
     hide(values::pair);
     hide(shuffle_step);

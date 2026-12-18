@@ -4,7 +4,7 @@
 use super::guidance::Guide;
 use super::{address, control, coverage, float::Float, image, memory, registers, Prepared};
 use verikernel_model::counted_loop::*;
-use verikernel_model::effects::*;
+use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::geometry::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
@@ -118,6 +118,9 @@ pub enum Stop {
 }
 
 struct State {
+    // Paired load/store operations write h, but never consume a previous
+    // scratch value. The actual machine still checks the destination index.
+    h_count: u32,
     addr: address::AddrBank,
     bank: Vec<Option<Float>>,
     writes: Vec<Cell>,
@@ -140,7 +143,7 @@ impl Run {
         coords: ThreadCoords,
     ) -> bool {
         forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-            f32_binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch
+            cells::binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch
                 && ctx.coords == coords ==> {
                 let n = self.steps as nat;
                 let lines = kernel_lines(p);
@@ -169,20 +172,21 @@ impl State {
                 p.reg_rd_count,
                 p.reg_p_count,
             ),
-            out is Some && static_f32(s) ==> out->Some_0.prefix(s, p, l, coords, 0, 0),
+            out is Some && static_vectors(s) ==> out->Some_0.prefix(s, p, l, coords, 0, 0),
     {
-        if p.reg_r_count > 4096 || p.reg_rd_count > 4096 || p.reg_f_count > 4096 || p.reg_p_count
-            > 4096 {
+        if p.reg_h_count > 4096 || p.reg_r_count > 4096 || p.reg_rd_count > 4096 || p.reg_f_count
+            > 4096 || p.reg_p_count > 4096 {
             return None;
         }
         let a = State {
+            h_count: p.reg_h_count,
             addr: address::empty(p.reg_r_count, p.reg_rd_count, p.reg_p_count),
             bank: registers::empty(p.reg_f_count),
             writes: coverage::empty(),
             values: Vec::new(),
         };
         proof {
-            if static_f32(s) {
+            if static_vectors(s) {
                 lemma_initial(s, p, l, coords, &a);
             }
         }
@@ -198,6 +202,7 @@ impl State {
         v: IdealValues,
         events: Seq<MemoryEvent>,
     ) -> bool {
+        &&& self.h_count == pre.h.len()
         &&& address::represented(s, &self.addr, ctx, pre)
         &&& registers::represented(self.bank@, formula::old_at(s, inp), pre, v)
         &&& image::represented(s, inp, ctx, pre, v, self.writes@, self.values@)
@@ -214,7 +219,7 @@ impl State {
         pc: nat,
     ) -> bool {
         forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-            f32_binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch
+            cells::binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch
                 && ctx.coords == coords ==> {
                 let lines = kernel_lines(p);
                 let init = spec_initial_state_for_program(p, mem);
@@ -235,21 +240,25 @@ impl State {
     }
 
     spec fn transfer(&self, s: &OpSpec, t: &State, coords: ThreadCoords, inst: KernelInst) -> bool {
-        ||| (address::transfer(s, &self.addr, &t.addr, coords, inst) && self.bank@ == t.bank@
-            && self.writes@ == t.writes@ && self.values@ == t.values@)
-        ||| (registers::transfer(&self.addr, self.bank@, t.bank@, inst) && self.addr == t.addr
-            && self.writes@ == t.writes@ && self.values@ == t.values@)
-        ||| (memory::transfer(
-            s,
-            &self.addr,
-            self.bank@,
-            self.writes@,
-            self.values@,
-            t.bank@,
-            t.writes@,
-            t.values@,
-            inst,
-        ) && self.addr == t.addr)
+        &&& self.h_count == t.h_count
+        &&& memory::scratch_fits(inst, self.h_count as nat)
+        &&& {
+            ||| (address::transfer(s, &self.addr, &t.addr, coords, inst) && self.bank@ == t.bank@
+                && self.writes@ == t.writes@ && self.values@ == t.values@)
+            ||| (registers::transfer(&self.addr, self.bank@, t.bank@, inst) && self.addr == t.addr
+                && self.writes@ == t.writes@ && self.values@ == t.values@)
+            ||| (memory::transfer(
+                s,
+                &self.addr,
+                self.bank@,
+                self.writes@,
+                self.values@,
+                t.bank@,
+                t.writes@,
+                t.values@,
+                inst,
+            ) && self.addr == t.addr)
+        }
     }
 
     fn advance(&mut self, s: &OpSpec, coords: ThreadCoords, inst: &KernelInst, pc: usize) -> (out:
@@ -257,8 +266,17 @@ impl State {
         ensures
             out is Ok ==> old(self).transfer(s, final(self), coords, *inst),
     {
+        if let KernelInst::LdGlobalBf16ToF32 { tmp_h, .. }
+        | KernelInst::StGlobalF32AsBf16 { tmp_h, .. } = inst {
+            if tmp_h.id >= self.h_count {
+                return Err(Stop::Memory { pc });
+            }
+        }
         match inst {
-            KernelInst::LdGlobalF32 { .. } | KernelInst::StGlobalF32 { .. } => {
+            KernelInst::LdGlobalF32 { .. }
+            | KernelInst::StGlobalF32 { .. }
+            | KernelInst::LdGlobalBf16ToF32 { .. }
+            | KernelInst::StGlobalF32AsBf16 { .. } => {
                 if !memory::step(
                     s,
                     &self.addr,
@@ -305,8 +323,8 @@ proof fn lemma_step(
     n: nat,
 )
     requires
-        static_f32(s),
-        f32_binding(s, inp, l.params@, ctx, mem),
+        static_vectors(s),
+        cells::binding(s, inp, l.params@, ctx, mem),
         a.represents(s, inp, ctx, pre, v, events),
         a.transfer(s, b, ctx.coords, inst),
         pre.pc < lines.len(),
@@ -337,7 +355,7 @@ proof fn lemma_step(
     hide(spec_step);
     hide(ideal_step);
     hide(spec_step_mem_event);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(coverage::tracking);
     hide(image::represented);
     hide(registers::represented);
@@ -380,7 +398,6 @@ proof fn lemma_step(
             registers::lemma_next(s, &a.addr, a.bank@, b.bank@, inst, inp, ctx, pre, v, lines, n);
             address::lemma_frame(s, &a.addr, ctx, pre, post);
         } else {
-            element::ownership::lemma_f32_binding(s, inp, l.params@, ctx, mem);
             address::lemma_next(
                 s,
                 &a.addr,
@@ -409,7 +426,8 @@ proof fn lemma_initial(
     a: &State,
 )
     requires
-        static_f32(s),
+        static_vectors(s),
+        a.h_count == p.reg_h_count,
         address::blank(&a.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count),
         a.bank@ == registers::uninitialized(p.reg_f_count),
         a.writes@ == Seq::<Cell>::empty(),
@@ -417,14 +435,14 @@ proof fn lemma_initial(
     ensures
         a.prefix(s, p, l, coords, 0, 0),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(spec_step);
     hide(coverage::tracking);
     hide(image::represented);
     hide(registers::represented);
     assert forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-        f32_binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch && ctx.coords
-            == coords implies {
+        cells::binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch
+            && ctx.coords == coords implies {
         let lines = kernel_lines(p);
         let init = spec_initial_state_for_program(p, mem);
         &&& next_prefix(lines, ctx, init, 0, init)
@@ -503,7 +521,7 @@ proof fn lemma_advance(
     bit: Option<bool>,
 )
     requires
-        static_f32(s),
+        static_vectors(s),
         a.prefix(s, p, l, coords, n, pc as nat),
         pc < kernel_lines(p).len(),
         match kernel_lines(p)[pc as int] {
@@ -518,7 +536,7 @@ proof fn lemma_advance(
     ensures
         b.prefix(s, p, l, coords, n + 1, dest as nat),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(State::represents);
     hide(spec_step);
     hide(ideal_step);
@@ -526,8 +544,8 @@ proof fn lemma_advance(
     hide(next_prefix);
     let lines = kernel_lines(p);
     assert forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-        f32_binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch && ctx.coords
-            == coords implies {
+        cells::binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch
+            && ctx.coords == coords implies {
         let init = spec_initial_state_for_program(p, mem);
         let post = spec_trace_state_after(lines, ctx, init, n + 1);
         let u = ideal_after(lines, ctx, init, n + 1);
@@ -577,15 +595,15 @@ proof fn lemma_return(
     ensures
         r.returned(s, p, l, coords),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(spec_trace_events);
     hide(coverage::tracking);
     hide(image::represented);
     hide(next_prefix);
     let lines = kernel_lines(p);
     assert forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
-        f32_binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch && ctx.coords
-            == coords implies {
+        cells::binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch
+            && ctx.coords == coords implies {
         let init = spec_initial_state_for_program(p, mem);
         let end = spec_trace_state_after(lines, ctx, init, n);
         let events = spec_collect_trace_events(lines, ctx, init, n);
@@ -610,7 +628,7 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords, limi
     ensures
         final(guide).sound(&k.contract),
         out is Ok ==> out->Ok_0.steps < limit,
-        out is Ok && static_f32(&k.contract) && k.module.lines@ == kernel_lines(&k.program)
+        out is Ok && static_vectors(&k.contract) && k.module.lines@ == kernel_lines(&k.program)
             ==> out->Ok_0.returned(&k.contract, &k.program, &k.launch, coords),
 {
     let p = &k.program;
@@ -629,7 +647,7 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords, limi
             k.jumps.bound(lines@),
             steps <= limit,
             guide.sound(s),
-            static_f32(s) && lines@ == kernel_lines(p) ==> a.prefix(
+            static_vectors(s) && lines@ == kernel_lines(p) ==> a.prefix(
                 s,
                 p,
                 &k.launch,
@@ -656,7 +674,7 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords, limi
             FlatPtxLine::Ret => {
                 let r = Run { steps, writes: a.writes, values: a.values };
                 proof {
-                    if static_f32(s) && lines@ == kernel_lines(p) {
+                    if static_vectors(s) && lines@ == kernel_lines(p) {
                         lemma_return(s, p, &k.launch, coords, &before, steps as nat, pc as nat, &r);
                     }
                 }
@@ -674,7 +692,7 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords, limi
             },
         };
         proof {
-            if static_f32(s) && lines@ == kernel_lines(p) {
+            if static_vectors(s) && lines@ == kernel_lines(p) {
                 lemma_advance(s, p, &k.launch, coords, &before, &a, steps as nat, pc, dest, bit);
             }
         }

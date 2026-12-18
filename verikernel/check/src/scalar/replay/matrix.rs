@@ -31,6 +31,7 @@ spec fn installed(
     j: int,
     inst: KernelInst,
 ) -> bool {
+    &&& b.h_count == a.h_count
     &&& b.bank == a.bank && b.writes == a.writes && b.values == a.values
     &&& transfer::committed(&a.addr, &b.addr, row, next, data, j, inst)
 }
@@ -340,6 +341,7 @@ proof fn lemma_frame(
         inst is LdMatrixX4B16 ==> forall|j: int|
             0 <= j < 32 ==> {
                 let y = #[trigger] b[j];
+                &&& y.h_count == a[j].h_count
                 &&& y.bank == a[j].bank && y.writes == a[j].writes && y.values == a[j].values
                 &&& address::placed(s, l, p, &y.addr, contexts[j], t.warp.threads[j])
             },
@@ -681,6 +683,7 @@ pub(super) proof fn lemma_step(
             );
             assert forall|j: int| 0 <= j < 32 implies {
                 let y = #[trigger] b[j];
+                &&& y.h_count == a[j].h_count
                 &&& y.bank == a[j].bank && y.writes == a[j].writes && y.values == a[j].values
                 &&& address::placed(s, l, p, &y.addr, contexts[j], t.physical.warp.threads[j])
             } by {
@@ -769,6 +772,7 @@ mod tests {
             let mut pairs = vec![vec![None; 10]; 32];
             for (i, bank) in pairs.iter_mut().enumerate() {
                 let mut lane = State {
+                    h_count: 0,
                     addr: address::empty(10, 0, 0),
                     bank: Vec::new(),
                     writes: Vec::new(),

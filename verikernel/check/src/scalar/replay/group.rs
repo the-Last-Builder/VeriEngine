@@ -75,8 +75,8 @@ pub open spec fn returned(
         mem: Map<int, int>,
         choices: spec_fn(nat, nat) -> int,
     |
-        #![trigger f32_binding(s, &inp, l.params@, base, mem), grid_contexts(l, base, choices)]
-        f32_binding(s, &inp, l.params@, base, mem) ==> returned_for(
+        #![trigger cells::binding(s, &inp, l.params@, base, mem), grid_contexts(l, base, choices)]
+        cells::binding(s, &inp, l.params@, base, mem) ==> returned_for(
             s,
             p,
             &inp,
@@ -135,8 +135,8 @@ spec fn prefix(k: &Prepared, g: int, lanes: Seq<State>, pc: usize, n: nat) -> bo
         mem: Map<int, int>,
         choices: spec_fn(nat, nat) -> int,
     |
-        #![trigger f32_binding(s, &inp, l.params@, base, mem), grid_contexts(l, base, choices)]
-        f32_binding(s, &inp, l.params@, base, mem) ==> reached(
+        #![trigger cells::binding(s, &inp, l.params@, base, mem), grid_contexts(l, base, choices)]
+        cells::binding(s, &inp, l.params@, base, mem) ==> reached(
             k,
             &inp,
             joint::members(grid_contexts(l, base, choices), g),
@@ -166,7 +166,7 @@ proof fn lemma_begin(k: &Prepared, g: int, lanes: Seq<State>)
     ensures
         prefix(k, g, lanes, 0, 0),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(State::represents);
     hide(rounds::prefix);
     let s = &k.contract;
@@ -177,8 +177,8 @@ proof fn lemma_begin(k: &Prepared, g: int, lanes: Seq<State>)
         mem: Map<int, int>,
         choices: spec_fn(nat, nat) -> int,
     |
-        #![trigger f32_binding(s, &inp, l.params@, base, mem), grid_contexts(l, base, choices)]
-        f32_binding(s, &inp, l.params@, base, mem) implies reached(
+        #![trigger cells::binding(s, &inp, l.params@, base, mem), grid_contexts(l, base, choices)]
+        cells::binding(s, &inp, l.params@, base, mem) implies reached(
         k,
         &inp,
         joint::members(grid_contexts(l, base, choices), g),
@@ -199,7 +199,7 @@ proof fn lemma_begin(k: &Prepared, g: int, lanes: Seq<State>)
             let t = (g * 32 + i) as nat;
             assert(contexts[i] == grid_context(l, base, t, choices));
             lemma_grid_context_binding(s, l, &inp, base, mem, t, choices, base.scalar_choices);
-            assert(f32_binding(s, &inp, l.params@, contexts[i], mem));
+            assert(cells::binding(s, &inp, l.params@, contexts[i], mem));
             assert(lanes[i].prefix(s, &k.program, l, thread_coords(l, t), 0, 0));
         }
         assert(live(s, &inp, contexts, lanes, 0, w));
@@ -268,7 +268,7 @@ proof fn lemma_ordinary(
         a.len() == 32,
         b.len() == 32,
         pc < k.module.lines@.len(),
-        static_f32(&k.contract),
+        static_vectors(&k.contract),
         transfer(k, g, a, b, pc, dest, placement is Some),
         placement matches Some(p) ==> admissible(&k.launch, p) && placed::addresses(
             k,
@@ -286,7 +286,7 @@ proof fn lemma_ordinary(
             0 <= i < 32 ==> {
                 let c = #[trigger] contexts[i];
                 &&& c.coords == thread_coords(&k.launch, (g * 32 + i) as nat)
-                &&& f32_binding(&k.contract, inp, k.launch.params@, c, mem)
+                &&& cells::binding(&k.contract, inp, k.launch.params@, c, mem)
             },
     ensures
         rounds::ordinary(k.module.lines@, contexts, n, pre, post),
@@ -299,7 +299,7 @@ proof fn lemma_ordinary(
     hide(State::represents);
     hide(placed::lane_transfer);
     hide(control::transfer);
-    hide(f32_binding);
+    hide(cells::binding);
     let s = &k.contract;
     let lines = k.module.lines@;
     let post = WarpState {
@@ -438,7 +438,7 @@ proof fn lemma_advance_group(
     n: nat,
 )
     requires
-        static_f32(&k.contract),
+        static_vectors(&k.contract),
         0 <= g,
         g * 32 + 32 <= grid_threads(&k.launch),
         a.len() == 32,
@@ -449,7 +449,7 @@ proof fn lemma_advance_group(
     ensures
         prefix(k, g, b, dest, n + 1),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(live);
     hide(transfer);
     hide(rounds::ordinary);
@@ -463,8 +463,8 @@ proof fn lemma_advance_group(
         mem: Map<int, int>,
         choices: spec_fn(nat, nat) -> int,
     |
-        #![trigger f32_binding(s, &inp, l.params@, base, mem), grid_contexts(l, base, choices)]
-        f32_binding(s, &inp, l.params@, base, mem) implies reached(
+        #![trigger cells::binding(s, &inp, l.params@, base, mem), grid_contexts(l, base, choices)]
+        cells::binding(s, &inp, l.params@, base, mem) implies reached(
         k,
         &inp,
         joint::members(grid_contexts(l, base, choices), g),
@@ -488,7 +488,7 @@ proof fn lemma_advance_group(
                 assert forall|i: int| 0 <= i < 32 implies {
                     let c = #[trigger] contexts[i];
                     &&& c.coords == thread_coords(l, (g * 32 + i) as nat)
-                    &&& f32_binding(s, &inp, l.params@, c, mem)
+                    &&& cells::binding(s, &inp, l.params@, c, mem)
                 } by {
                     let t = (g * 32 + i) as nat;
                     assert(contexts[i] == grid_context(l, base, t, choices));
@@ -531,7 +531,7 @@ proof fn lemma_finish(k: &Prepared, g: int, a: Seq<State>, pc: usize, n: usize, 
     ensures
         returned(&k.contract, &k.program, &k.launch, g, rows),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(rounds::prefix);
     hide(coverage::tracking);
     hide(image::represented);
@@ -546,8 +546,8 @@ proof fn lemma_finish(k: &Prepared, g: int, a: Seq<State>, pc: usize, n: usize, 
         mem: Map<int, int>,
         choices: spec_fn(nat, nat) -> int,
     |
-        #![trigger f32_binding(s, &inp, l.params@, base, mem), grid_contexts(l, base, choices)]
-        f32_binding(s, &inp, l.params@, base, mem) implies returned_for(
+        #![trigger cells::binding(s, &inp, l.params@, base, mem), grid_contexts(l, base, choices)]
+        cells::binding(s, &inp, l.params@, base, mem) implies returned_for(
         s,
         &k.program,
         &inp,
@@ -773,7 +773,14 @@ pub(super) fn initialize(k: &Prepared, g: u64) -> (out: Result<
                 0 <= i < 32 ==> {
                     let a = #[trigger] lanes@[i];
                     &&& address::blank(&a.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count)
-                    &&& static_f32(&k.contract) ==> a.prefix(&k.contract, p, l, coords@[i], 0, 0)
+                    &&& static_vectors(&k.contract) ==> a.prefix(
+                        &k.contract,
+                        p,
+                        l,
+                        coords@[i],
+                        0,
+                        0,
+                    )
                 }
         },
 {
@@ -807,7 +814,14 @@ pub(super) fn initialize(k: &Prepared, g: u64) -> (out: Result<
                 0 <= j < lanes@.len() ==> {
                     let a = #[trigger] lanes@[j];
                     &&& address::blank(&a.addr, p.reg_r_count, p.reg_rd_count, p.reg_p_count)
-                    &&& static_f32(&k.contract) ==> a.prefix(&k.contract, p, l, coords@[j], 0, 0)
+                    &&& static_vectors(&k.contract) ==> a.prefix(
+                        &k.contract,
+                        p,
+                        l,
+                        coords@[j],
+                        0,
+                        0,
+                    )
                 },
         decreases 32 - lanes.len(),
     {
@@ -832,7 +846,7 @@ pub(in crate::scalar) fn replay(guide: &mut Guide, k: &Prepared, g: u64, limit: 
         grid_geometry(&k.launch),
         k.launch.block[0] % 32 == 0,
         g * 32 < grid_threads(&k.launch),
-        static_f32(&k.contract),
+        static_vectors(&k.contract),
         k.module.lines@ == kernel_lines(&k.program),
         k.jumps.bound(k.module.lines@),
         old(guide).sound(&k.contract),
@@ -863,7 +877,7 @@ pub(in crate::scalar) fn replay(guide: &mut Guide, k: &Prepared, g: u64, limit: 
             lines@ == kernel_lines(&k.program),
             k.jumps.bound(lines@),
             g * 32 + 32 <= grid_threads(&k.launch),
-            static_f32(&k.contract),
+            static_vectors(&k.contract),
             forall|j: int|
                 0 <= j < 32 ==> #[trigger] coords@[j] == thread_coords(
                     &k.launch,

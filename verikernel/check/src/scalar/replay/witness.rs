@@ -40,7 +40,7 @@ pub ghost struct Invocation {
 
 impl Invocation {
     pub(super) open spec fn valid(self, k: &Prepared) -> bool {
-        f32_binding(&k.contract, &self.inp, k.launch.params@, self.base, self.mem)
+        cells::binding(&k.contract, &self.inp, k.launch.params@, self.base, self.mem)
             && placement::admissible(&k.launch, self.place)
     }
 
@@ -135,7 +135,7 @@ pub(super) open spec fn running(
 ) -> bool {
     let l = &k.launch;
     &&& grid_geometry(l) && l.block[0] % 32 == 0 && 0 <= c < grid_ctas(l)
-    &&& static_f32(&k.contract) && k.module.lines@ == kernel_lines(&k.program) && k.jumps.bound(
+    &&& static_vectors(&k.contract) && k.module.lines@ == kernel_lines(&k.program) && k.jumps.bound(
         k.module.lines@,
     )
     &&& 0 <= g <= ws.len() == cta::warps(l) && shared.valid()
@@ -166,11 +166,11 @@ pub(super) proof fn lemma_context(k: &Prepared, c: int, x: Invocation, h: int)
                 0 <= i < 32 ==> {
                     let ctx = #[trigger] members[i];
                     &&& ctx.coords == thread_coords(l, (u * 32 + i) as nat)
-                    &&& f32_binding(&k.contract, &x.inp, l.params@, ctx, x.mem)
+                    &&& cells::binding(&k.contract, &x.inp, l.params@, ctx, x.mem)
                 }
         }),
 {
-    hide(f32_binding);
+    hide(cells::binding);
     hide(placement::admissible);
     hide(kernel_lines);
     let l = &k.launch;
@@ -186,7 +186,7 @@ pub(super) proof fn lemma_context(k: &Prepared, c: int, x: Invocation, h: int)
     assert forall|i: int| 0 <= i < 32 implies {
         let ctx = #[trigger] members[i];
         &&& ctx.coords == thread_coords(l, (u * 32 + i) as nat)
-        &&& f32_binding(&k.contract, &x.inp, l.params@, ctx, x.mem)
+        &&& cells::binding(&k.contract, &x.inp, l.params@, ctx, x.mem)
     } by {
         lemma_grid_context_binding(
             &k.contract,
@@ -207,7 +207,7 @@ proof fn lemma_begin(k: &Prepared, c: int, ws: Seq<Warp>, shared: &Shared, x: In
         k.launch.block[0] % 32 == 0,
         0 <= c < grid_ctas(&k.launch),
         x.valid(k),
-        static_f32(&k.contract),
+        static_vectors(&k.contract),
         ws.len() == cta::warps(&k.launch),
         shared.view() == Map::empty(),
         forall|h: int|
@@ -219,7 +219,7 @@ proof fn lemma_begin(k: &Prepared, c: int, ws: Seq<Warp>, shared: &Shared, x: In
     hide(service::fresh);
     hide(events::represents);
     hide(placement::admissible);
-    hide(f32_binding);
+    hide(cells::binding);
     hide(Warp::ready);
     hide(Warp::initial);
     hide(kernel_lines);
@@ -256,7 +256,7 @@ pub(super) fn begin(k: &Prepared, c: u64) -> (out: Result<(Vec<Warp>, Shared), S
         grid_geometry(&k.launch),
         k.launch.block[0] % 32 == 0,
         c < grid_ctas(&k.launch),
-        static_f32(&k.contract),
+        static_vectors(&k.contract),
         k.module.lines@ == kernel_lines(&k.program),
         k.jumps.bound(k.module.lines@),
     ensures

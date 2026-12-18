@@ -338,7 +338,7 @@ pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Re
     requires
         grid_geometry(&k.launch),
         threads == grid_threads(&k.launch),
-        static_f32(&k.contract),
+        static_vectors(&k.contract),
         k.module.lines@ == kernel_lines(&k.program),
         k.jumps.bound(k.module.lines@),
         old(guide).sound(&k.contract),
@@ -364,7 +364,7 @@ pub(super) fn collect(guide: &mut Guide, k: &Prepared, threads: u64) -> (out: Re
         invariant
             grid_geometry(&k.launch),
             thread == runs.len() <= threads == grid_threads(&k.launch),
-            static_f32(&k.contract),
+            static_vectors(&k.contract),
             k.module.lines@ == kernel_lines(&k.program),
             k.jumps.bound(k.module.lines@),
             guide.sound(&k.contract),

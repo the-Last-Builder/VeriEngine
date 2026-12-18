@@ -196,7 +196,7 @@ pub(in crate::scalar::replay) fn serve(
     hide(reached);
     hide(recorded);
     hide(kernel_lines);
-    hide(static_f32);
+    hide(static_vectors);
     hide(positioned);
     hide(decode::valid);
     hide(packet_controls::transfer);

@@ -63,7 +63,7 @@ pub open spec fn returned(
         place: Placement,
         q: Requests,
     |
-        f32_binding(s, &inp, l.params@, base, mem) && placement::admissible(l, place)
+        cells::binding(s, &inp, l.params@, base, mem) && placement::admissible(l, place)
             ==> #[trigger] returned_for(
             s,
             p,
@@ -116,7 +116,7 @@ pub(in crate::scalar) fn replay(
         grid_geometry(&k.launch),
         k.launch.block[0] % 32 == 0,
         c < grid_ctas(&k.launch),
-        static_f32(&k.contract),
+        static_vectors(&k.contract),
         k.module.lines@ == kernel_lines(&k.program),
         k.jumps.bound(k.module.lines@),
         old(guide).sound(&k.contract),

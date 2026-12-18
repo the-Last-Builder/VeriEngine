@@ -12,9 +12,11 @@ spec fn operands(a: &State, dst: RegF32, src: RegF32) -> bool {
 }
 
 spec fn written(a: &State, b: &State, dst: RegF32, value: Option<Float>) -> bool {
+    &&& b.h_count == a.h_count
     &&& b.addr == a.addr
     &&& b.writes@ == a.writes@
     &&& b.values@ == a.values@
+    &&& b.h_count == a.h_count
     &&& b.bank@ == a.bank@.update(dst.id as int, value)
 }
 
@@ -237,6 +239,7 @@ mod tests {
     fn lanes(n: usize) -> Vec<State> {
         (0..n)
             .map(|lane| State {
+                h_count: 0,
                 addr: address::empty(0, 0, 0),
                 bank: vec![Some(value(lane)), None],
                 writes: Vec::new(),

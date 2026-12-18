@@ -6,7 +6,7 @@ use crate::interference::*;
 use crate::ir::*;
 use crate::launch::CoreParamDecl;
 use crate::operational::*;
-use verimath_model::opspec::expr::buffer_dtype_at;
+use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
 use verimath_model::opspec::{OpSpec, Storage};
