@@ -32,6 +32,7 @@ pub mod rounding;
 pub mod registers;
 pub mod replay;
 pub mod rounding;
+pub mod spacing;
 
 verus! {
 
