@@ -494,6 +494,7 @@ fn feature_example_freezes_all_four_dimensions() -> TestResult {
         let mut edge = |id| record(id, position);
         match *node {
             Expr::Read { index, .. } => edge(index),
+            Expr::At { value, index, .. } => [value, index].into_iter().for_each(edge),
             Expr::Unary { arg, .. } | Expr::Cast { arg, .. } | Expr::Quantize { arg, .. } => {
                 edge(arg)
             }

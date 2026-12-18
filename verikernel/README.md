@@ -24,7 +24,7 @@ Optional tools live under `tools/` and have no core dependents:
 
 ## What is formalized
 
-`verikernel_check::verify` checks canonical `S`, `P` and `L` with optional typed observations. For the supported [scalar subset](docs/architecture.md#scalar-verdict), a `Pass` binds the exact inputs to a checked PTX module. It does not establish assembler or hardware behavior. No other component, CLI result or experiment may substitute for a checked kernel.
+`verikernel_check::verify` checks canonical `S`, `P` and `L` with optional typed observations. For the supported [scalar subset](docs/architecture.md#scalar-verdict), a `Pass` binds the exact inputs to a checked PTX module. The formula may include [finite indexing, recurrences and regular dot products](docs/opspec-semantics.md#typed-rust-functions) within the executable projection limits. It does not establish assembler or hardware behavior. No other component, CLI result or experiment may substitute for a checked kernel.
 
 The following results have separate scopes:
 

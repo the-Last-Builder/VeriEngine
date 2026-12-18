@@ -259,6 +259,22 @@ fn guarded(target: TargetArch, n: u32, guard: u32) -> Submission {
     }).unwrap()
 }
 
+fn iterate<'k>(k: &mut verikernel::Kernel<'k>, x: verikernel::Def<'k, Reg64>,
+               n: u32, increment: u32) -> verikernel::Result<verikernel::Def<'k, RegF32>> {
+    let (iv, limit) = (k.r()?, k.r()?);
+    let iv = k.mov_u32(iv, 0)?;
+    let limit = k.mov_u32(limit, n)?;
+    let (one, delta, f) = (k.f32()?, k.f32()?, k.f32()?);
+    let one = k.mov_f32(one, 0x3f80_0000)?;
+    let step = k.mov_f32(delta, increment)?;
+    let init = k.ld_global_f32(f, x)?;
+    let (_, ([], [exit])) = k.while_lt_u32(iv, limit, 1, ([], [init]),
+        |k, _, ([], [acc])| Ok(([], [k.fma_rn_f32(acc.reg(), acc, one, step)?])))?;
+    // At the source ordinal mistaken for a PC this register still holds
+    // the increment. Only the defining move after the loop contains its exit.
+    k.mov_f32(delta, exit)
+}
+
 fn carried(target: TargetArch, n: u32, suggest: bool) -> Submission {
     let t = Tensor::f32([1]);
     let op = identity::freeze(identity::Tensors { x: t, y: t }, exact_reals()).unwrap();
@@ -266,21 +282,69 @@ fn carried(target: TargetArch, n: u32, suggest: bool) -> Submission {
         let (x, y) = (k.rd()?, k.rd()?);
         let x = k.ld_param_u64(x, op.ports().x)?;
         let y = k.ld_param_u64(y, op.ports().y)?;
-        let (iv, limit) = (k.r()?, k.r()?);
-        let iv = k.mov_u32(iv, 0)?;
-        let limit = k.mov_u32(limit, n)?;
-        let (one, zero, f) = (k.f32()?, k.f32()?, k.f32()?);
-        let one = k.mov_f32(one, 0x3f80_0000)?;
-        let zero = k.mov_f32(zero, 0)?;
-        let init = k.ld_global_f32(f, x)?;
-        let (_, ([], [exit])) = k.while_lt_u32(iv, limit, 1, ([], [init]),
-            |k, _, ([], [acc])| Ok(([], [k.fma_rn_f32(acc.reg(), acc, one, zero)?])))?;
-        // The output definition follows a nested body. Its source ordinal
-        // points inside that body if misinterpreted as a physical PC.
-        let result = k.mov_f32(f, exit)?;
+        let result = iterate(k, x, n, 0)?;
         if suggest { k.hint(result).represents(op.math().y, [0]); }
         k.st_global_f32(y, result)
     }).unwrap()
+}
+
+#[function(outputs(y))]
+fn advance(x: Value<Real, 1>) -> Value<Real, 1> {
+    x.fold(0..17, |_, acc| acc + CoreDy { m: 1, e: -48 })
+}
+
+fn advanced(target: TargetArch, trips: u32, suggest: bool) -> Submission {
+    let v = Tensor::f32([1]);
+    let op = advance::freeze(advance::Tensors { x: v, y: v }, budget(-21)).unwrap();
+    build(&op, Launch::scalar("advance", target), |k, op| {
+        let (x, y) = (k.rd()?, k.rd()?);
+        let x = k.ld_param_u64(x, op.ports().x)?;
+        let y = k.ld_param_u64(y, op.ports().y)?;
+        let result = iterate(k, x, trips, 0x2780_0000)?;
+        if suggest { k.hint(result).represents(op.math().y, [0]); }
+        k.st_global_f32(y, result)
+    }).unwrap()
+}
+
+#[function(outputs(total, through))]
+fn singleton(x: Value<Real, 1>) -> (Value<Real, 1>, Value<Real, 1>) {
+    let seed = x.fold(3..3, |i, acc| acc + x.at(i));
+    (seed.sum(), seed.prefix_sum())
+}
+
+fn recurrences() {
+    for target in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
+        let good = advanced(target, 17, false);
+        let short = advanced(target, 16, true);
+        let guided = advanced(target, 17, true);
+        assert_eq!(good.frames(), guided.frames());
+        let (a, plain) = accepted(&good, false);
+        let (b, work) = accepted(&guided, true);
+        assert_eq!(a.emit(), b.emit());
+        assert!(plain.expanded_nodes >= 17);
+        assert_eq!(work.reused, 1);
+        assert_eq!(work.expanded_nodes, 0);
+        let (s, p, l) = short.frames();
+        assert_eq!(good.frames().0, s);
+        let hints = short.hints();
+        for h in [None, Some(&hints)] {
+            let report = verify(s, p, l, h);
+            assert!(matches!(report.verdict, Verdict::Fail(Violation::IdealAtZero { .. })));
+            assert_eq!(report.work.unresolved.is_some(), h.is_some());
+        }
+        let v = Tensor::f32([1]);
+        let op = singleton::freeze(singleton::Tensors { x: v, total: v, through: v }, exact_reals()).unwrap();
+        let submitted = build(&op, Launch::scalar("singleton", target), |k, op| {
+            let (x, y, z) = (k.rd()?, k.rd()?, k.rd()?);
+            let x = k.ld_param_u64(x, op.ports().x)?;
+            let y = k.ld_param_u64(y, op.ports().total)?;
+            let z = k.ld_param_u64(z, op.ports().through)?;
+            let seed = iterate(k, x, 0, 0x3f80_0000)?;
+            k.st_global_f32(y, seed)?;
+            k.st_global_f32(z, seed)
+        }).unwrap();
+        accepted(&submitted, false);
+    }
 }
 
 fn control_decisions() {
@@ -347,10 +411,94 @@ fn grid_decisions() {
     }
 }
 
+#[function(outputs(total, dot, through))]
+fn reductions(x: Value<Real, 1>, weights: Value<Real, 1>) -> (Value<Real, 1>, Value<Real, 1>, Value<Real, 1>) {
+    (x.sum(), (x * weights).sum(), x.prefix_sum())
+}
+
+fn accumulations(target: TargetArch, len: u32, trips: u32, bounded: bool, tol: Contract) -> Submission {
+    let v = Tensor::f32([u64::from(len)]);
+    let single = Tensor::f32([1]);
+    let r = CoreValueRange { lo: CoreDy { m: -1, e: 0 }, hi: CoreDy { m: 1, e: 0 } };
+    let spec = reductions::freeze(reductions::Tensors {
+        x: v.range(r), weights: if bounded { v.range(r) } else { v },
+        total: single, dot: single, through: v,
+    }, tol).unwrap();
+    build(&spec, Launch::scalar("accumulations", target), |k, op| {
+        let (x, weights, prefix) = (k.rd()?, k.rd()?, k.rd()?);
+        let x = k.ld_param_u64(x, op.ports().x)?;
+        let weights = k.ld_param_u64(weights, op.ports().weights)?;
+        let prefix = k.ld_param_u64(prefix, op.ports().through)?;
+        let (iv, limit) = (k.r()?, k.r()?);
+        let iv = k.mov_u32(iv, 0)?;
+        let limit = k.mov_u32(limit, trips)?;
+        let (total, dot, one) = (k.f32()?, k.f32()?, k.f32()?);
+        let one = k.mov_f32(one, 0x3f80_0000)?;
+        let a = k.mov_f32(total, 0)?;
+        let b = k.mov_f32(dot, 0)?;
+        let (_, ([], [a, b])) = k.while_lt_u32(iv, limit, 1, ([], [a, b]), |k, i, ([], [a, b])| {
+            let (off, addr) = (k.rd()?, k.rd()?);
+            let off = k.mul_wide_u32(off, i, 4)?;
+            let (u, w) = (k.f32()?, k.f32()?);
+            let p = k.add_u64(addr, x, off)?;
+            let u = k.ld_global_f32(u, p)?;
+            let p = k.add_u64(addr, weights, off)?;
+            let w = k.ld_global_f32(w, p)?;
+            let a = k.fma_rn_f32(total, u, one, a)?;
+            let b = k.fma_rn_f32(dot, u, w, b)?;
+            let p = k.add_u64(addr, prefix, off)?;
+            k.st_global_f32(p, a)?;
+            Ok(([], [a, b]))
+        })?;
+        let (left, right) = (k.rd()?, k.rd()?);
+        let left = k.ld_param_u64(left, op.ports().total)?;
+        let right = k.ld_param_u64(right, op.ports().dot)?;
+        k.st_global_f32(right, b)?;
+        k.st_global_f32(left, a)
+    }).unwrap()
+}
+
+fn accumulation_decisions() {
+    use verikernel_check::Pending;
+    let empty = Tensor::f32([0]);
+    let scalar = Tensor::f32([1]);
+    assert!(matches!(reductions::freeze(reductions::Tensors {
+        x: empty, weights: empty, total: scalar, dot: scalar, through: empty,
+    }, budget(-13)), Err(verimath::Error::EmptyAxis { axis: 0 })));
+    for target in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
+        let submit = |n, trips| accumulations(target, n, trips, true, budget(-13));
+        for n in [1, 16, 17, 33] {
+            let good = submit(n, n);
+            let (_, work) = accepted(&good, false);
+            assert!(work.expanded_nodes > 0);
+        }
+        let good = submit(17, 17);
+        let (s, p, l) = good.frames();
+        let short = submit(17, 16);
+        let (_, q, _) = short.frames();
+        assert!(matches!(verify(s, q, l, None).verdict,
+            Verdict::Fail(Violation::MissingStore { cell, .. }) if cell.index == 16));
+        let long = submit(17, 18);
+        assert!(matches!(verify(s, long.frames().1, l, None).verdict,
+            Verdict::Inconclusive(Pending::Execution(_))));
+        let unbounded = accumulations(target, 17, 17, false, budget(-13));
+        let tight = accumulations(target, 17, 17, true, budget(-25));
+        for other in [&unbounded, &tight] {
+            assert_eq!((p, l), (other.frames().1, other.frames().2));
+        }
+        assert!(matches!(verify(unbounded.frames().0, p, l, None).verdict,
+            Verdict::Inconclusive(Pending::Execution(_))));
+        assert!(matches!(verify(tight.frames().0, p, l, None).verdict,
+            Verdict::Inconclusive(Pending::Output(_))));
+    }
+}
+
 fn main() {
     decisions();
     grid_decisions();
     control_decisions();
+    recurrences();
+    accumulation_decisions();
     compare_work(std::env::args().nth(1).as_deref() == Some("--measure"));
     let at = |m| {
         let x = CoreDy { m, e: 0 };

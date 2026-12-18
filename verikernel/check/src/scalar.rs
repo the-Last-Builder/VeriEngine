@@ -1309,6 +1309,251 @@ mod tests {
         ));
     }
 
+    fn protected_outputs(count: u32) -> (OpSpec, CoreLaunch) {
+        let (mut s, mut l) = inputs(TargetArch::Sm90);
+        s.domain.buffers = (0..count).map(|_| buffer()).collect();
+        s.effects.access = vec![Access::InOut; count as usize];
+        s.effects.null_slot_protected = vec![true; count as usize];
+        s.numerics.mode = Mode::ExactAlgebraic;
+        s.numerics.default_tolerance = Some(bounded(-24));
+        s.numerics.output_tolerance = vec![None; count as usize];
+        l.params = (0..count)
+            .map(|i| CoreParamDecl {
+                param_id: i,
+                name: format!("x{i}").into_bytes(),
+                kind: CoreParamKind::Ptr { buf_id: i },
+            })
+            .collect();
+        s.math.outputs.clear();
+        (s, l)
+    }
+
+    #[test]
+    fn an_early_hint_cannot_buy_a_costlier_prefix_and_starve_the_tail() {
+        use crate::{verify, Verdict};
+        use verikernel_format::hint::{Hints, Represents};
+        let id = |node| ValueId { node, output: 0 };
+        let pb = freeze_program(&program(vec![
+            LoadParamU64 {
+                dst_rd: RD,
+                param_id: 1,
+            },
+            LdGlobalF32 {
+                dst_f: F,
+                addr_rd: RD,
+            },
+        ]))
+        .unwrap();
+        for nested in [false, true] {
+            let (mut s, l) = protected_outputs(4);
+            let lb = freeze_launch(&l).unwrap();
+            for buf in 1..4 {
+                s.math.nodes.push(Expr::Coord { axis: 0 });
+                s.math.nodes.push(Expr::Read {
+                    buf,
+                    index: id(2 * buf),
+                });
+            }
+            // Leave 12 baseline visits after projecting y. With a shortcut
+            // for y, the extra slack would pay for z's entire flat prefix.
+            let trips = if nested { 16_777_177 } else { 16_777_195 };
+            s.math.nodes.extend([
+                Expr::IntLit { int_val: 0 },
+                Expr::IntLit { int_val: trips },
+                Expr::Local { depth: 0 },
+                Expr::Local { depth: 1 },
+                Expr::Fold {
+                    init: id(1),
+                    lo: id(8),
+                    hi: id(9),
+                    step: id(11),
+                },
+                Expr::RealLit {
+                    real_val: CoreDy { m: 0, e: 0 },
+                },
+            ]);
+            let y = if nested {
+                // A pointwise parent with a scoped child pays both charges:
+                // 16 flat nodes then 6 visits to y.at(0) + 0.
+                s.math.nodes.extend([
+                    Expr::At {
+                        value: id(3),
+                        extent: 1,
+                        index: id(8),
+                    },
+                    Expr::Binary {
+                        binary_op: BinaryOp::Add,
+                        lhs: id(14),
+                        rhs: id(13),
+                    },
+                ]);
+                id(15)
+            } else {
+                id(3)
+            };
+            let z = id(s.math.nodes.len() as u32);
+            s.math.nodes.push(Expr::Binary {
+                binary_op: BinaryOp::Add,
+                lhs: id(5),
+                rhs: id(13),
+            });
+            s.math.outputs = [id(12), y, z, id(7)]
+                .into_iter()
+                .enumerate()
+                .map(|(target, body)| OutputDef {
+                    target: target as u32,
+                    body,
+                })
+                .collect();
+            let sb = freeze_spec(&s).unwrap();
+            let hints = Hints {
+                contract: &sb,
+                program: &pb,
+                launch: &lb,
+                observations: &[Represents {
+                    statement: 1,
+                    result: F,
+                    value: y,
+                    index: 0,
+                }],
+            };
+            let plain = verify(&sb, &pb, &lb, None);
+            let guided = verify(&sb, &pb, &lb, Some(&hints));
+            let Verdict::Pass(a) = plain.verdict else {
+                panic!("baseline: {:?}", plain.work)
+            };
+            let Verdict::Pass(b) = guided.verdict else {
+                panic!("guided: {:?}", guided.work)
+            };
+            assert_eq!(a.emit(), b.emit());
+            assert_eq!(plain.work.dense_nodes, if nested { 24 } else { 12 });
+            assert_eq!((guided.work.dense_nodes, guided.work.reused), (8, 1));
+            assert_eq!(guided.work.expanded_nodes, trips as u64 + 9);
+        }
+    }
+
+    #[test]
+    fn a_late_mismatch_does_not_reproject_the_valid_prefix() {
+        use truth::Violation;
+        use verdict::{verify, Verdict};
+        let (mut s, l) = protected_outputs(512);
+        let id = |node| ValueId { node, output: 0 };
+        s.math.nodes = vec![Expr::Coord { axis: 0 }, Expr::IntLit { int_val: 0 }];
+        for i in 0..30_000 {
+            s.math.nodes.push(Expr::Binary {
+                binary_op: BinaryOp::Add,
+                lhs: id(if i == 0 { 0 } else { i + 1 }),
+                rhs: id(1),
+            });
+        }
+        for target in 0..512 {
+            let body = id(s.math.nodes.len() as u32);
+            s.math.nodes.push(if target == 511 {
+                Expr::RealLit {
+                    real_val: CoreDy { m: 1, e: 0 },
+                }
+            } else {
+                Expr::Read {
+                    buf: target,
+                    index: id(30_001),
+                }
+            });
+            s.math.outputs.push(OutputDef { target, body });
+        }
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&program(vec![])).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let report = verify(&sb, &pb, &lb, None);
+        assert!(matches!(
+            report.verdict,
+            Verdict::Fail(Violation::IdealAtZero {
+                output: 511,
+                cell: Cell {
+                    buffer: 511,
+                    index: 0
+                },
+                ..
+            })
+        ));
+        assert_eq!(report.work.dense_nodes, (30_003..=30_514).sum::<u64>());
+        assert_eq!(report.work.expanded_nodes, 0);
+    }
+
+    #[test]
+    fn remaining_outputs_must_be_defined_before_reporting_a_witness() {
+        use verdict::{verify, Pending, Verdict};
+        let (mut s, l) = protected_outputs(2);
+        let id = |node| ValueId { node, output: 0 };
+        s.math.nodes.push(Expr::RealLit {
+            real_val: CoreDy { m: 1, e: 0 },
+        });
+        s.math.nodes.push(Expr::IntLit { int_val: 1 });
+        s.math.nodes.push(Expr::At {
+            value: id(1),
+            extent: 1,
+            index: id(3),
+        });
+        s.math.outputs = vec![
+            OutputDef {
+                target: 1,
+                body: id(4),
+            },
+            OutputDef {
+                target: 0,
+                body: id(2),
+            },
+        ];
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&program(vec![])).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        assert!(matches!(
+            verify(&sb, &pb, &lb, None).verdict,
+            Verdict::Inconclusive(Pending::Output(outputs::Issue::Mismatch {
+                cell: Cell {
+                    buffer: 0,
+                    index: 0
+                },
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn an_indexed_identity_fold_can_spend_the_exact_projection_budget() {
+        use verdict::{verify, Verdict};
+        let (mut s, l) = protected_outputs(1);
+        let id = |node| ValueId { node, output: 0 };
+        s.math.nodes.extend([
+            Expr::IntLit { int_val: 0 },
+            Expr::IntLit {
+                int_val: 16_777_209,
+            },
+            Expr::Local { depth: 1 },
+            Expr::Fold {
+                init: id(1),
+                lo: id(2),
+                hi: id(3),
+                step: id(4),
+            },
+            Expr::At {
+                value: id(5),
+                extent: 1,
+                index: id(2),
+            },
+        ]);
+        s.math.outputs.push(OutputDef {
+            target: 0,
+            body: id(6),
+        });
+        let sb = freeze_spec(&s).unwrap();
+        let pb = freeze_program(&program(vec![])).unwrap();
+        let lb = freeze_launch(&l).unwrap();
+        let report = verify(&sb, &pb, &lb, None);
+        assert!(matches!(report.verdict, Verdict::Pass(_)));
+        assert_eq!(report.work.dense_nodes, 0);
+        assert_eq!(report.work.expanded_nodes, WORK_LIMIT as u64);
+    }
+
     #[test]
     fn an_unproved_domain_is_not_a_missing_write_witness() {
         use crate::{verify, Pending, Verdict};

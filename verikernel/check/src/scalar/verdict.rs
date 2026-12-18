@@ -1,6 +1,5 @@
 //! Executable decision boundary. Only the verified pass path can construct
 //! a bound kernel. Decoding, lowering and replay alone do not authorize it.
-use super::compare::Mismatch;
 use super::guidance::{Guide, Work};
 use super::truth::*;
 use super::{assembly, ledger, refutation};
@@ -137,10 +136,10 @@ fn unsupported(e: PrepareError) -> bool {
 
 // Confirm a concrete violation only after validating *all* reference outputs,
 // including those beyond the first mismatch. The comparison itself is no witness.
-fn counterexample(guide: &mut Guide, k: &Prepared, r: &replay::Run, issue: outputs::Issue) -> (w:
-    Option<Violation>)
+fn counterexample(k: &Prepared, r: &replay::Run, miss: outputs::Miss) -> (w: Option<Violation>)
     requires
-        old(guide).sound(&k.contract),
+        spec_valid(&k.contract),
+        miss.projected(&k.contract),
         indexed(&k.contract, k.outputs@),
         static_f32(&k.contract),
         numerics_well_formed(&k.contract),
@@ -154,30 +153,16 @@ fn counterexample(guide: &mut Guide, k: &Prepared, r: &replay::Run, issue: outpu
     proof {
         lemma_single_thread_launch(&k.contract, &k.program, &k.launch);
     }
-    let outputs::Issue::Mismatch { cell, mismatch } = issue else {
-        return None;
-    };
-    if !matches!(mismatch, Mismatch::IdealMismatch | Mismatch::InsufficientBound) {
-        return None;
-    }
     let s = &k.contract;
-    let b = cell.buffer as usize;
-    if b >= k.outputs.len() || !coverage::in_vector(s, cell) {
-        return None;
-    }
-    let Some(output) = k.outputs[b] else {
-        return None;
-    };
-    if !outputs::valid(guide, s, &k.outputs, k.max_cells) {
-        return None;
-    }
-    if disagreement::differs(guide, s, output, cell, &r.writes, &r.values) {
+    let output = miss.output;
+    let cell = miss.cell;
+    if disagreement::differs(Some(miss.reference), s, output, cell, &r.writes, &r.values) {
         proof {
             lemma_disagreement(s, &k.program, &k.launch, r, output as int, cell);
         }
         return Some(Violation::IdealAtZero { output, cell, steps: r.steps });
     }
-    if spacing::excludes(guide, s, output, cell) {
+    if spacing::excludes(Some(miss.reference), s, output, cell) {
         proof {
             lemma_impossible(s, &k.program, &k.launch, output as int, cell);
         }
@@ -420,12 +405,16 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
         }
         return Verdict::Inconclusive(Pending::Coverage(gap));
     }
-    if let Err(issue) = outputs::check(guide, &k.contract, &k.outputs, &r.writes, &r.values) {
-        if let Some(w) = counterexample(guide, &k, &r, issue) {
-            assert(violated(s@, p@, l@, w));
-            return Verdict::Fail(w);
-        }
-        return Verdict::Inconclusive(Pending::Output(issue));
+    match outputs::check_unit(guide, &k.contract, &k.outputs, &r.writes, &r.values) {
+        Ok(None) => {},
+        Err(issue) => return Verdict::Inconclusive(Pending::Output(issue)),
+        Ok(Some(miss)) => {
+            if let Some(w) = counterexample(&k, &r, miss) {
+                assert(violated(s@, p@, l@, w));
+                return Verdict::Fail(w);
+            }
+            return Verdict::Inconclusive(Pending::Output(miss.issue()));
+        },
     }
     proof {
         lemma_satisfied(&k.contract, &k.program, &k.launch, &r);

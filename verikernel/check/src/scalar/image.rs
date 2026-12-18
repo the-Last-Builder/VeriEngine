@@ -11,30 +11,35 @@ use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
-use verimath_model::opspec::{OpSpec, Storage};
+use verimath_model::opspec::{BufferDecl, OpSpec, Storage};
 use vstd::prelude::*;
 
 verus! {
 
-pub open spec fn value(w: Seq<Cell>, f: Seq<Float>, c: Cell, x: Float) -> bool {
+pub open spec fn value(
+    buffers: Seq<BufferDecl>,
+    w: Seq<Cell>,
+    f: Seq<Float>,
+    c: Cell,
+    x: Float,
+) -> bool {
     if w.contains(c) {
         exists|i: int| 0 <= i < w.len() && i < f.len() && #[trigger] w[i] == c && f[i] == x
     } else {
         forall|at: spec_fn(Cell) -> real, bits: int|
-            Storage::F32.finite(bits) && Storage::F32.decode(bits) == at(c) ==> #[trigger] models(
-                x,
-                at,
-                bits,
-                Some(at(c)),
-            )
+            Storage::F32.finite(bits) && Storage::F32.decode(bits) == at(c) && (c.buffer
+                < buffers.len() ==> in_range(buffers[c.buffer as int].value_range, at(c)))
+                ==> #[trigger] models(x, at, bits, Some(at(c)))
     }
 }
 
 /// Permission to read an input or observe a written output is separate.
-pub fn lookup(w: &Vec<Cell>, f: &Vec<Float>, c: Cell) -> (res: Option<Float>)
+pub fn lookup(buffers: &[BufferDecl], w: &Vec<Cell>, f: &Vec<Float>, c: Cell) -> (res: Option<
+    Float,
+>)
     ensures
         res is Some <==> w@.len() == f@.len(),
-        res is Some ==> value(w@, f@, c, res->Some_0),
+        res is Some ==> value(buffers@, w@, f@, c, res->Some_0),
 {
     if w.len() != f.len() {
         return None;
@@ -52,7 +57,12 @@ pub fn lookup(w: &Vec<Cell>, f: &Vec<Float>, c: Cell) -> (res: Option<Float>)
         }
         i += 1;
     }
-    Some(input(c))
+    let range = if (c.buffer as usize) < buffers.len() {
+        buffers[c.buffer as usize].value_range
+    } else {
+        None
+    };
+    Some(input(c, range))
 }
 
 pub open spec fn represented(
@@ -155,7 +165,7 @@ pub proof fn lemma_value(
         f32_binding(s, inp, params, ctx, initial),
         declared(s, c),
         readable_buffer(s, c.buffer as int) || w.contains(c),
-        value(w, f, c, x),
+        value(s.domain.buffers@, w, f, c, x),
     ensures
         ({
             let a = f32_address(ctx, c.buffer, seq![c.index as int]);
@@ -171,6 +181,7 @@ pub proof fn lemma_value(
         assert(w[i] == c);
     } else {
         lemma_static_f32_index(s, inp, c.buffer as int, c.index as int);
+        lemma_static_f32_range(s, inp, c.buffer as int, c.index as int);
     }
 }
 
@@ -290,18 +301,18 @@ mod tests {
         let b = Cell { buffer: 2, ..a };
         let c = Cell { index: 0, ..a };
         let rounded = fma(
-            input(c),
+            input(c, None),
             immediate(0x3f800000).unwrap(),
             immediate(0x33800000).unwrap(),
         )
         .unwrap();
         let w = vec![a, b];
-        let f = vec![rounded, input(a)];
-        let reload = lookup(&w, &f, a).unwrap();
+        let f = vec![rounded, input(a, None)];
+        let reload = lookup(&[], &w, &f, a).unwrap();
         assert_eq!(reload.ideal.variable, Some(c));
         assert_eq!(reload.error, rounded.error);
-        assert_eq!(lookup(&w, &f, b).unwrap().ideal.variable, Some(a));
-        assert_eq!(lookup(&w, &f, c).unwrap().ideal.variable, Some(c));
+        assert_eq!(lookup(&[], &w, &f, b).unwrap().ideal.variable, Some(a));
+        assert_eq!(lookup(&[], &w, &f, c).unwrap().ideal.variable, Some(c));
     }
 
     #[test]
@@ -310,7 +321,7 @@ mod tests {
             buffer: 0,
             index: 0,
         };
-        assert!(lookup(&vec![c], &vec![], c).is_none());
-        assert!(lookup(&vec![], &vec![input(c)], c).is_none());
+        assert!(lookup(&[], &vec![c], &vec![], c).is_none());
+        assert!(lookup(&[], &vec![], &vec![input(c, None)], c).is_none());
     }
 }

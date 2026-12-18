@@ -189,6 +189,104 @@ fn guarded(
 }
 
 #[test]
+fn butterfly_shuffle_preserves_sites_and_reads_before_writing() {
+    let t = Tensor::f32([32]);
+    let op = copy::freeze(copy::Tensors { x: t, y: t }, Contract::exact_bits()).unwrap();
+    let launch = Launch {
+        entry: "shuffle",
+        target: TargetArch::Sm90a,
+        grid: [1; 3],
+        block: [32, 1, 1],
+    };
+    let candidate = build(&op, launch, |k, op| {
+        let f = k.f32()?;
+        let g = k.f32()?;
+        let input = k.mov_f32(f, 0)?;
+        for offset in [32, u32::MAX] {
+            assert_eq!(
+                k.shfl_bfly_f32(f, input, offset).unwrap_err(),
+                Error::InvalidShuffleOffset(offset)
+            );
+        }
+        let same = k.shfl_bfly_f32(f, input, 0)?;
+        assert_eq!(
+            k.shfl_bfly_f32(f, input, 1).unwrap_err(),
+            Error::Superseded {
+                definition: 0,
+                replacement: 1
+            }
+        );
+        let reverse = k.shfl_bfly_f32(f, same, 31)?;
+        let result = k.shfl_bfly_f32(g, reverse, 7)?;
+        for value in [input, same, reverse, result] {
+            k.hint(value).represents(op.math().y, [0]);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let h = candidate.hints();
+    let body = read_program(h.program).unwrap().body;
+    assert_eq!(body.len(), 4);
+    let f = RegF32 { id: 0 };
+    let g = RegF32 { id: 1 };
+    let [input, same, reverse, result] = h.observations else {
+        panic!("expected the input and three shuffle definitions");
+    };
+    assert_eq!((input.statement, input.result), (0, f));
+    for (site_id, observation, dst_f, offset) in
+        [(1, same, f, 0), (2, reverse, f, 31), (3, result, g, 7)]
+    {
+        assert_eq!(
+            (observation.statement, observation.result),
+            (site_id, dst_f)
+        );
+        assert_eq!(
+            body[site_id as usize],
+            KernelStmt::Inst {
+                site_id,
+                inst: KernelInst::ShflSyncBflyF32 {
+                    dst_f,
+                    src_f: f,
+                    offset,
+                    clamp: 31,
+                    membermask: 0xffff_ffff,
+                },
+            }
+        );
+    }
+}
+
+#[test]
+fn butterfly_shuffle_rejects_escaped_arm_definitions_and_destinations() {
+    guarded(|k, p, _, _| {
+        let f = k.f32()?;
+        let input = k.mov_f32(f, 0)?;
+        let mut escaped = None;
+        k.if_else(
+            p,
+            |k| {
+                let local = k.f32()?;
+                escaped = Some(k.shfl_bfly_f32(local, input, 1)?);
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
+        let escaped = escaped.unwrap();
+        assert_eq!(
+            k.shfl_bfly_f32(f, escaped, 1).unwrap_err(),
+            Error::OutOfScope
+        );
+        assert_eq!(
+            k.shfl_bfly_f32(escaped.reg(), input, 1).unwrap_err(),
+            Error::OutOfScope
+        );
+        k.shfl_bfly_f32(f, input, 1)?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn nested_arms_preserve_only_dominating_writes_and_top_level_ordinals() {
     let candidate = guarded(|k, p, x, y| {
         let f = k.f32()?;

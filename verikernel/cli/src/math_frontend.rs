@@ -587,6 +587,16 @@ fn expr_json(nodes: &[Expr], id: &ValueId) -> Value {
             "hi": child(hi),
             "step": child(step),
         }),
+        Expr::At {
+            value,
+            extent,
+            index,
+        } => json!({
+            "kind": "at",
+            "value": child(value),
+            "extent": extent,
+            "index": child(index),
+        }),
         Expr::Let { value, body } => {
             json!({"kind": "let", "value": child(value), "body": child(body)})
         }

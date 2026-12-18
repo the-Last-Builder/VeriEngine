@@ -36,7 +36,7 @@ spec fn access(
             &&& afterf == beforef
             &&& i < beforebank.len() && i < afterbank.len()
             &&& afterbank[i] is Some
-            &&& image::value(beforew, beforef, c, afterbank[i]->Some_0)
+            &&& image::value(s.domain.buffers@, beforew, beforef, c, afterbank[i]->Some_0)
             &&& afterbank == beforebank.update(i, afterbank[i])
         },
         KernelInst::StGlobalF32 { addr_rd, val_f } => {
@@ -97,7 +97,7 @@ pub fn step(
             if !coverage::record(s, writes, c, false) {
                 return false;
             }
-            let Some(x) = image::lookup(writes, floats, c) else {
+            let Some(x) = image::lookup(&s.domain.buffers, writes, floats, c) else {
                 return false;
             };
             if !registers::put(bank, *dst_f, x) {

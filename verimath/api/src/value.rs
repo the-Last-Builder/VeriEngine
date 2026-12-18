@@ -1,9 +1,9 @@
 use super::{CoreDy, Error, Result, Storage, ValueId, definition::Module};
 use std::{
     marker::PhantomData,
-    ops::{Add, Div, Mul, Neg, Sub},
+    ops::{Add, Div, Mul, Neg, Range, Sub},
 };
-use verimath_model::opspec::{BinaryOp, Expr, UnaryOp};
+use verimath_model::opspec::{BinaryOp, Expr, ReduceKind, UnaryOp};
 
 /// Unbounded mathematical integers, not wrapping storage arithmetic.
 #[derive(Clone, Copy)]
@@ -39,7 +39,8 @@ impl Element for Real {
 #[derive(Clone, Copy)]
 pub struct Value<'m, D, const R: usize> {
     module: Module<'m>,
-    pub(crate) id: Result<ValueId>,
+    owner: Option<u32>,
+    id: Result<ValueId>,
     pub(crate) shape: [u64; R],
     element: PhantomData<D>,
 }
@@ -59,24 +60,42 @@ impl<'m, D, const R: usize> Value<'m, D, R> {
     pub(crate) fn new(module: Module<'m>, shape: [u64; R], id: Result<ValueId>) -> Self {
         Self {
             module,
+            owner: module.owner(),
             id,
             shape,
             element: PhantomData,
         }
     }
 
+    pub(crate) fn output_id(&self) -> Result<ValueId> {
+        if self.owner.is_some() {
+            return Err(Error::InvalidBinding);
+        }
+        self.id
+    }
+
+    // Even shape-only uses of a local must respect its lexical lifetime.
+    fn check(&self) -> Result<u32> {
+        self.id?;
+        self.module.shift(self.owner)
+    }
+
+    fn resolve(&self) -> Result<ValueId> {
+        self.module.lift(self.id?, self.check()?)
+    }
+
     fn unary<T>(self, unary_op: UnaryOp) -> Value<'m, T, R> {
         Value::new(
             self.module,
             self.shape,
-            self.id
+            self.resolve()
                 .and_then(|arg| self.module.push(Expr::Unary { unary_op, arg })),
         )
     }
 
     fn binary<T>(self, rhs: Self, binary_op: BinaryOp) -> Value<'m, T, R> {
-        let result = self.id.and_then(|lhs| {
-            let id = rhs.id?;
+        let result = self.resolve().and_then(|lhs| {
+            let id = rhs.resolve()?;
             same_shape(self.shape, rhs.shape)?;
             self.module.push(Expr::Binary {
                 binary_op,
@@ -113,19 +132,23 @@ where
 impl<'m, D> Value<'m, D, 0> {
     /// A scalar has no coordinate dependencies. Broadcasting does not copy its definition.
     pub fn broadcast_like<T, const R: usize>(self, like: Value<'m, T, R>) -> Value<'m, D, R> {
-        Value::new(self.module, like.shape, like.id.and(self.id))
+        Value::new(
+            self.module,
+            like.shape,
+            like.check().and_then(|_| self.resolve()),
+        )
     }
 }
 
 impl<'m, const R: usize> Value<'m, Bool, R> {
     pub fn select<D>(self, yes: Value<'m, D, R>, no: Value<'m, D, R>) -> Value<'m, D, R> {
-        let result = self.id.and_then(|cond| {
+        let result = self.resolve().and_then(|cond| {
             same_shape(self.shape, yes.shape)?;
             same_shape(self.shape, no.shape)?;
             self.module.push(Expr::If {
                 cond,
-                then_expr: yes.id?,
-                else_expr: no.id?,
+                then_expr: yes.resolve()?,
+                else_expr: no.resolve()?,
             })
         });
         Value::new(self.module, self.shape, result)
@@ -146,7 +169,7 @@ impl<'m, const R: usize> Value<'m, Int, R> {
         Self::new(
             self.module,
             self.shape,
-            self.id
+            self.check()
                 .and_then(|_| self.module.push(Expr::IntLit { int_val })),
         )
     }
@@ -172,9 +195,113 @@ impl<'m, const R: usize> Value<'m, Real, R> {
         Self::new(
             self.module,
             self.shape,
-            self.id
+            self.check()
                 .and_then(|_| self.module.push(Expr::RealLit { real_val })),
         )
+    }
+}
+
+impl<'m, D> Value<'m, D, 1> {
+    /// The zero-based coordinate of each element in this vector's domain.
+    /// This is a mathematical index, not a load from the vector.
+    pub fn indices(self) -> Value<'m, Int, 1> {
+        Value::new(
+            self.module,
+            self.shape,
+            self.check()
+                .and_then(|_| self.module.push(Expr::Coord { axis: 0 })),
+        )
+    }
+
+    /// Evaluate this vector expression at `index` for each coordinate of the
+    /// index vector. The index must be defined and in the producer's domain
+    /// even when its formula is constant. Captured locals remain unchanged.
+    pub fn at(self, index: Value<'m, Int, 1>) -> Self {
+        let result = self.resolve().and_then(|value| {
+            self.module.push(Expr::At {
+                value,
+                extent: self.shape[0],
+                index: index.resolve()?,
+            })
+        });
+        Self::new(self.module, index.shape, result)
+    }
+}
+
+impl<'m> Value<'m, Real, 1> {
+    /// At each coordinate, start from `self` and apply `step(index, accumulator)`
+    /// in increasing order over the half-open range. The closure builds one
+    /// shared step, even for equal (seed only) or reversed (undefined) bounds.
+    /// Values created inside it may be captured by nested steps but cannot
+    /// escape the closure. Use `x.at(index)` to read another coordinate.
+    pub fn fold(
+        self,
+        range: Range<i64>,
+        step: impl FnOnce(Value<'m, Int, 1>, Self) -> Self,
+    ) -> Self {
+        let m = self.module;
+        let result = self.resolve().and_then(|init| {
+            let lo = m.push(Expr::IntLit {
+                int_val: range.start,
+            })?;
+            let hi = m.push(Expr::IntLit { int_val: range.end })?;
+            let step = m.bind(2, |index| {
+                let index = Value::new(m, self.shape, Ok(index));
+                let acc = Self::new(m, self.shape, Ok(m.push(Expr::Local { depth: 1 })?));
+                let next = step(index, acc);
+                same_shape(self.shape, next.shape)?;
+                next.resolve()
+            })?;
+            m.push(Expr::Fold { init, lo, hi, step })
+        });
+        Self::new(m, self.shape, result)
+    }
+
+    /// Seedless ordered sum of all elements, as a one-element vector.
+    pub fn sum(self) -> Self {
+        self.reduce_sum([1], || {
+            let n = self.shape[0];
+            if let Ok(int_val) = i64::try_from(n) {
+                return self.module.push(Expr::IntLit { int_val });
+            }
+            // Tensor lengths are u64. Form the high bit in mathematical
+            // integers instead of truncating the extent to a signed literal.
+            let lhs = self.module.push(Expr::IntLit {
+                int_val: (n & i64::MAX as u64) as i64,
+            })?;
+            let rhs = self.module.push(Expr::IntLit { int_val: i64::MIN })?;
+            self.module.push(Expr::Binary {
+                binary_op: BinaryOp::Sub,
+                lhs,
+                rhs,
+            })
+        })
+    }
+
+    /// Inclusive ordered sum through each output coordinate, with no seed.
+    pub fn prefix_sum(self) -> Self {
+        self.reduce_sum(self.shape, || {
+            let i = self.indices();
+            (i + i.integer_like(1)).resolve()
+        })
+    }
+
+    fn reduce_sum(self, shape: [u64; 1], end: impl FnOnce() -> Result<ValueId>) -> Self {
+        let m = self.module;
+        let result = self.check().and_then(|_| {
+            let lo = m.push(Expr::IntLit { int_val: 0 })?;
+            let hi = end()?;
+            let body = m.bind(1, |index| {
+                self.at(Value::new(m, shape, Ok(index))).resolve()
+            })?;
+            m.push(Expr::Reduce {
+                kind: ReduceKind::Sum,
+                lo,
+                hi,
+                body,
+            })
+        });
+        Self::new(m, shape, result)
     }
 }
 

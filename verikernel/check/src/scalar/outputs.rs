@@ -10,7 +10,7 @@ use verikernel_model::ideal::*;
 use verikernel_model::launch::CoreParamDecl;
 use verikernel_model::operational::*;
 use verimath_check::graph::{domain::*, *};
-use verimath_check::numerics::affine::Cell;
+use verimath_check::numerics::affine::{Affine, Cell};
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
@@ -28,8 +28,34 @@ pub enum Issue {
     Mismatch { cell: Cell, mismatch: Mismatch },
 }
 
-// A comparison also establishes typing and definedness. When investigating
-// a mismatch, the formula-only path needs those two facts without equality.
+// The first mismatch carries its already projected formula. It becomes
+// usable only after every remaining output has been proved defined.
+#[derive(Copy, Clone)]
+pub(super) struct Miss {
+    pub(super) output: usize,
+    pub(super) cell: Cell,
+    pub(super) reference: Affine,
+    pub(super) mismatch: Mismatch,
+}
+
+impl Miss {
+    pub(super) open spec fn projected(self, s: &OpSpec) -> bool {
+        &&& self.output < s.math.outputs@.len()
+        &&& s.math.outputs@[self.output as int].target == self.cell.buffer
+        &&& declared(s, self.cell)
+        &&& formula::projects(
+            s,
+            s.math.outputs@[self.output as int].body,
+            self.cell.index,
+            self.reference,
+        )
+    }
+
+    pub(super) fn issue(&self) -> Issue {
+        Issue::Mismatch { cell: self.cell, mismatch: self.mismatch }
+    }
+}
+
 spec fn projection(ledger: Option<(&Vec<Cell>, &Vec<Float>)>) -> Option<(Seq<Cell>, Seq<Float>)> {
     match ledger {
         Some((w, f)) => Some((w@, f@)),
@@ -38,7 +64,8 @@ spec fn projection(ledger: Option<(&Vec<Cell>, &Vec<Float>)>) -> Option<(Seq<Cel
 }
 
 spec fn compared(s: &OpSpec, w: Seq<Cell>, f: Seq<Float>, c: Cell, body: ValueId) -> bool {
-    exists|x: Float| #[trigger] image::value(w, f, c, x) && compare::proved(s, c, body, x)
+    exists|x: Float| #[trigger]
+        image::value(s.domain.buffers@, w, f, c, x) && compare::proved(s, c, body, x)
 }
 
 spec fn checked(s: &OpSpec, data: Option<(Seq<Cell>, Seq<Float>)>, c: Cell, body: ValueId) -> bool {
@@ -129,23 +156,36 @@ fn check_buffer(
     guide: &mut Guide,
     s: &OpSpec,
     ledger: Option<(&Vec<Cell>, &Vec<Float>)>,
-    buffer: u32,
-    body: ValueId,
+    output: usize,
+    diagnose: bool,
+    first: &mut Option<Miss>,
 ) -> (res: Result<(), Issue>)
     requires
         old(guide).sound(s),
         static_f32(s),
-        buffer < s.domain.buffers@.len(),
+        output < s.math.outputs@.len(),
+        s.math.outputs@[output as int].target < s.domain.buffers@.len(),
+        graph_ordered(s.math.nodes@) && (*old(first)) is Some ==> (*old(first))->Some_0.projected(
+            s,
+        ),
     ensures
         final(guide).sound(s),
-        res is Ok && graph_ordered(s.math.nodes@) && numerics_well_formed(s) ==> forall|c: Cell|
-            c.buffer == buffer && c.index < static_f32_len(s, buffer as int) ==> #[trigger] checked(
-                s,
-                projection(ledger),
-                c,
-                body,
-            ),
+        (*old(first)) is Some ==> *final(first) == *old(first),
+        graph_ordered(s.math.nodes@) && (*final(first)) is Some ==> (
+        *final(first))->Some_0.projected(s),
+        res is Ok && graph_ordered(s.math.nodes@) && numerics_well_formed(s) ==> {
+            let o = s.math.outputs@[output as int];
+            &&& forall|c: Cell|
+                c.buffer == o.target && c.index < static_f32_len(s, o.target as int)
+                    ==> #[trigger] checked(s, None, c, o.body)
+            &&& (*final(first)) is None ==> forall|c: Cell|
+                c.buffer == o.target && c.index < static_f32_len(s, o.target as int)
+                    ==> #[trigger] checked(s, projection(ledger), c, o.body)
+        },
 {
+    let o = &s.math.outputs[output];
+    let buffer = o.target;
+    let body = o.body;
     proof {
         assert(static_f32_buffer(&s.domain.buffers@[buffer as int]));
     }
@@ -157,9 +197,17 @@ fn check_buffer(
         invariant
             guide.sound(s),
             static_f32(s),
-            buffer < s.domain.buffers@.len(),
+            output < s.math.outputs@.len(),
+            s.math.outputs@[output as int].target == buffer < s.domain.buffers@.len(),
+            s.math.outputs@[output as int].body == body,
+            (*old(first)) is Some ==> *first == *old(first),
+            graph_ordered(s.math.nodes@) && (*first) is Some ==> (*first)->Some_0.projected(s),
             j <= *val == static_f32_len(s, buffer as int) <= 4294967296,
             graph_ordered(s.math.nodes@) && numerics_well_formed(s) ==> forall|c: Cell|
+                c.buffer == buffer && c.index < j ==> #[trigger] checked(s, None, c, body),
+            graph_ordered(s.math.nodes@) && numerics_well_formed(s) && (*first) is None ==> forall|
+                c: Cell,
+            |
                 c.buffer == buffer && c.index < j ==> #[trigger] checked(
                     s,
                     projection(ledger),
@@ -169,36 +217,45 @@ fn check_buffer(
         decreases *val - j,
     {
         let cell = Cell { buffer, index: j as u32 };
-        if let Some((w, f)) = ledger {
-            let Some(x) = image::lookup(w, f, cell) else {
+        let comparing = if first.is_none() {
+            ledger
+        } else {
+            None
+        };
+        if let Some((w, f)) = comparing {
+            let Some(x) = image::lookup(&s.domain.buffers, w, f, cell) else {
                 return Err(Issue::Unsupported);
             };
-            if let Err(mismatch) = compare::compare(guide, s, cell, body, x) {
-                return Err(Issue::Mismatch { cell, mismatch });
+            let projected = if matches!(s.numerics.mode, Mode::ExactBitwise) {
+                None
+            } else {
+                guide.reference(s, body, cell.index, Some(x.ideal))
+            };
+            let result = compare::compare(projected, s, cell, body, x);
+            if let Err(mismatch) = result {
+                if !diagnose
+                    || !matches!(mismatch, Mismatch::IdealMismatch | Mismatch::InsufficientBound) {
+                    return Err(Issue::Mismatch { cell, mismatch });
+                }
+                let Some(reference) = projected else {
+                    return Err(Issue::Mismatch { cell, mismatch });
+                };
+                *first = Some(Miss { output, cell, reference, mismatch });
             }
             proof {
-                if graph_ordered(s.math.nodes@) && numerics_well_formed(s) {
+                if result is Ok && graph_ordered(s.math.nodes@) && numerics_well_formed(s) {
                     assert(declared(s, cell));
                     assert(compared(s, w@, f@, cell, body));
-                    assert(checked(s, projection(ledger), cell, body)) by {
-                        assert forall|inp: InputState| #[trigger]
-                            input_valid(s, &inp) implies reference_value_defined(
-                            Storage::F32,
-                            eval_expr(s, &inp, seq![cell.index as int], Seq::empty(), &body),
-                        ) by {
-                            compare::lemma_defined(s, &inp, cell, body, x);
-                            assert(static_f32_buffer(&s.domain.buffers@[buffer as int]));
-                        }
-                    }
                 }
             }
-        } else {
-            if guide.reference(s, body, cell.index, None).is_none() {
-                return Err(Issue::Unsupported);
-            }
-            proof {
-                if graph_ordered(s.math.nodes@) {
-                    assert(static_f32_buffer(&s.domain.buffers@[buffer as int]));
+        } else if guide.reference(s, body, cell.index, None).is_none() {
+            return Err(Issue::Unsupported);
+        }
+        proof {
+            if graph_ordered(s.math.nodes@) && numerics_well_formed(s) {
+                assert(static_f32_buffer(&s.domain.buffers@[buffer as int]));
+                assert(checked(s, None, cell, body));
+                if (*first) is None {
                     assert(checked(s, projection(ledger), cell, body));
                 }
             }
@@ -324,7 +381,34 @@ pub(super) fn check(
             s,
         ) && verified(s, w@, f@),
 {
-    walk(guide, s, slots, Some((w, f)), w.len())
+    match walk(guide, s, slots, Some((w, f)), w.len(), false)? {
+        None => Ok(()),
+        Some(miss) => Err(miss.issue()),
+    }
+}
+
+/// Only a single-thread return can use a per-thread mismatch to refute the kernel.
+pub(super) fn check_unit(
+    guide: &mut Guide,
+    s: &OpSpec,
+    slots: &Vec<Option<usize>>,
+    w: &Vec<Cell>,
+    f: &Vec<Float>,
+) -> (res: Result<Option<Miss>, Issue>)
+    requires
+        old(guide).sound(s),
+        indexed(s, slots@),
+        numerics_well_formed(s),
+        static_f32(s),
+    ensures
+        final(guide).sound(s),
+        res is Ok ==> spec_valid(s),
+        res is Ok ==> match res->Ok_0 {
+            Some(miss) => miss.projected(s),
+            None => verified(s, w@, f@),
+        },
+{
+    walk(guide, s, slots, Some((w, f)), w.len(), true)
 }
 
 /// Prove specification validity independently of candidate results.
@@ -341,7 +425,7 @@ pub(super) fn valid(
         final(guide).sound(s),
         ok && indexed(s, slots@) && numerics_well_formed(s) && static_f32(s) ==> spec_valid(s),
 {
-    walk(guide, s, slots, None, capacity).is_ok()
+    walk(guide, s, slots, None, capacity, false).is_ok()
 }
 
 fn walk(
@@ -350,22 +434,29 @@ fn walk(
     slots: &[Option<usize>],
     ledger: Option<(&Vec<Cell>, &Vec<Float>)>,
     capacity: usize,
-) -> (res: Result<(), Issue>)
+    diagnose: bool,
+) -> (res: Result<Option<Miss>, Issue>)
     requires
         old(guide).sound(s),
     ensures
         final(guide).sound(s),
-        res is Ok && indexed(s, slots@) && numerics_well_formed(s) && static_f32(s) ==> spec_valid(
-            s,
-        ) && all_checked(s, projection(ledger)),
+        res is Ok && indexed(s, slots@) && numerics_well_formed(s) && static_f32(s) ==> {
+            &&& spec_valid(s)
+            &&& match res->Ok_0 {
+                Some(miss) => miss.projected(s),
+                None => all_checked(s, projection(ledger)),
+            }
+        },
 {
     budget(s, slots, capacity, ledger.is_some())?;
     let mut b = 0;
+    let mut first: Option<Miss> = None;
     while b < slots.len()
         invariant
             guide.sound(s),
             static_f32(s),
             b <= slots.len() == s.domain.buffers.len(),
+            graph_ordered(s.math.nodes@) && first is Some ==> first->Some_0.projected(s),
             forall|j: int|
                 0 <= j < slots.len() ==> match #[trigger] slots@[j] {
                     Some(i) => i < s.math.outputs@.len() && s.math.outputs@[i as int].target == j,
@@ -376,23 +467,40 @@ fn walk(
                     let o = #[trigger] s.math.outputs@[i];
                     o.target < b ==> forall|c: Cell|
                         c.buffer == o.target && c.index < static_f32_len(s, o.target as int)
+                            ==> #[trigger] checked(s, None, c, o.body)
+                },
+            indexed(s, slots@) && numerics_well_formed(s) && first is None ==> forall|i: int|
+                0 <= i < s.math.outputs@.len() ==> {
+                    let o = #[trigger] s.math.outputs@[i];
+                    o.target < b ==> forall|c: Cell|
+                        c.buffer == o.target && c.index < static_f32_len(s, o.target as int)
                             ==> #[trigger] checked(s, projection(ledger), c, o.body)
                 },
         decreases slots.len() - b,
     {
         if let Some(i) = slots[b] {
-            let o = &s.math.outputs[i];
-            check_buffer(guide, s, ledger, o.target, o.body)?;
+            if let Err(issue) = check_buffer(guide, s, ledger, i, diagnose, &mut first) {
+                // An undefined suffix invalidates the witness, not the original diagnostic.
+                return Err(
+                    match first {
+                        Some(miss) => miss.issue(),
+                        None => issue,
+                    },
+                );
+            }
         }
         b += 1;
     }
     proof {
         if indexed(s, slots@) && numerics_well_formed(s) {
-            assert(all_checked(s, projection(ledger)));
-            lemma_valid(s, slots@, projection(ledger));
+            assert(all_checked(s, None));
+            lemma_valid(s, slots@, None);
+            if first is None {
+                assert(all_checked(s, projection(ledger)));
+            }
         }
     }
-    Ok(())
+    Ok(first)
 }
 
 /// The same word supplies the ideal and numeric evidence. A protected
@@ -461,7 +569,7 @@ pub proof fn lemma_image(
             let c = Cell { buffer: o.target, index: p[0] as u32 };
             lemma_cell(s, inp, Some((w, f)), i, p);
             let x = choose|x: Float| #[trigger]
-                image::value(w, f, c, x) && compare::proved(s, c, o.body, x);
+                image::value(s.domain.buffers@, w, f, c, x) && compare::proved(s, c, o.body, x);
             compare::lemma_defined(s, inp, c, o.body, x);
             assert(declared(s, c)) by {
                 reveal(compare::proved);
@@ -543,6 +651,32 @@ mod tests {
     }
 
     #[test]
+    fn an_indexed_root_spends_only_its_scoped_visits() {
+        let mut s = spec();
+        let id = |node| ValueId { node, output: 0 };
+        s.math.nodes.extend([
+            Expr::IntLit { int_val: 1 },
+            Expr::At {
+                value: id(1),
+                extent: 2,
+                index: id(3),
+            },
+        ]);
+        let mut guide = Guide::empty();
+        let v = guide.reference(&s, id(4), 0, None).unwrap();
+        assert_eq!(
+            v.variable,
+            Some(Cell {
+                buffer: 0,
+                index: 1
+            })
+        );
+        let work = guide.finish();
+        assert_eq!(work.dense_nodes, 0);
+        assert_eq!(work.expanded_nodes, 4);
+    }
+
+    #[test]
     fn output_order_and_store_order_are_independent() {
         let s = spec();
         let slots = index_outputs(&s).unwrap();
@@ -565,7 +699,7 @@ mod tests {
             },
         ];
         let zero = immediate(0).unwrap();
-        let mut f = vec![zero, input(w[1]), zero, zero];
+        let mut f = vec![zero, input(w[1], None), zero, zero];
         assert_eq!(check(&mut Guide::empty(), &s, &slots, &w, &f), Ok(()));
         f[0] = immediate(0x3f800000).unwrap();
         assert_eq!(

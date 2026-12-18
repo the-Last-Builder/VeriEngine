@@ -7,7 +7,7 @@ use verikernel_format::hint::Represents;
 use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::affine::{self, Affine};
 use verimath_model::opspec::expr::*;
-use verimath_model::opspec::{OpSpec, ValueId};
+use verimath_model::opspec::{Expr, OpSpec, ValueId};
 use vstd::prelude::*;
 
 verus! {
@@ -20,19 +20,28 @@ pub struct Work {
     pub issue: Option<Issue>,
     pub unresolved: Option<Represents>,
     pub discarded: Option<Represents>,
+    /// Bounded suggestion work. Never deducted from the base calculation.
     pub sparse_nodes: u64,
+    /// Ordinary flat prefixes visited, including inconclusive projections.
     pub dense_nodes: u64,
+    /// Visits when expanding scoped formulas, including skipped-step sorts.
+    pub expanded_nodes: u64,
     pub reused: u64,
 }
 
 impl Work {
-    pub(super) fn empty() -> Self {
+    pub(super) fn empty() -> (out: Self)
+        ensures
+            out.dense_nodes == 0,
+            out.expanded_nodes == 0,
+    {
         Self {
             issue: None,
             unresolved: None,
             discarded: None,
             sparse_nodes: 0,
             dense_nodes: 0,
+            expanded_nodes: 0,
             reused: 0,
         }
     }
@@ -42,6 +51,8 @@ impl Work {
 struct Projection {
     row: Represents,
     reference: Affine,
+    cost: u32,
+    scoped: bool,
 }
 
 pub(super) struct Guide {
@@ -50,11 +61,14 @@ pub(super) struct Guide {
     region: usize,
     checked: Vec<Projection>,
     work: Work,
+    // Counterfactual visits affect traversal choice only, not the work limit.
+    saved: u32,
 }
 
 impl Guide {
     pub(super) closed spec fn sound(&self, s: &OpSpec) -> bool {
-        graph_ordered(s.math.nodes@) && static_f32(s) ==> forall|i: int|
+        &&& self.work.dense_nodes + self.work.expanded_nodes <= super::WORK_LIMIT
+        &&& graph_ordered(s.math.nodes@) && static_f32(s) ==> forall|i: int|
             0 <= i < self.checked@.len() ==> {
                 let item = #[trigger] self.checked@[i];
                 projects(s, item.row.value, item.row.index, item.reference)
@@ -65,7 +79,14 @@ impl Guide {
         ensures
             forall|s: OpSpec| #[trigger] out.sound(&s),
     {
-        Self { requests: Vec::new(), next: 0, region: 0, checked: Vec::new(), work: Work::empty() }
+        Self {
+            requests: Vec::new(),
+            next: 0,
+            region: 0,
+            checked: Vec::new(),
+            work: Work::empty(),
+            saved: 0,
+        }
     }
 
     pub(super) fn new(plan: Plan) -> (out: Self)
@@ -128,11 +149,11 @@ impl Guide {
         self.next += 1;
         if let Some(value) = registers::read(bank, row.result) {
             // At most 64 requests, with a separate allowance per request.
-            let (candidate, cost) = project(s, row.value, row.index, 64);
+            let (candidate, cost, scoped) = project(s, row.value, row.index, 64);
             self.work.sparse_nodes = self.work.sparse_nodes.saturating_add(cost as u64);
             if let Some(reference) = candidate {
                 if affine::equivalent(reference, value.ideal) {
-                    self.checked.push(Projection { row, reference });
+                    self.checked.push(Projection { row, reference, cost, scoped });
                     return;
                 }
             }
@@ -157,11 +178,25 @@ impl Guide {
             old(self).sound(s) && graph_ordered(s.math.nodes@) && static_f32(s) && res is Some
                 ==> projects(s, body, index, res->Some_0),
     {
+        if body.output != 0 || body.node as usize >= s.math.nodes.len() {
+            return None;
+        }
+        let mut remaining = (super::WORK_LIMIT as u64).saturating_sub(
+            self.work.dense_nodes,
+        ).saturating_sub(self.work.expanded_nodes) as u32;
+        // Only use the unsaved allowance to decide whether to try a flat
+        // prefix. A hit must not turn a cheap scoped walk into a large scan.
+        let baseline = remaining.saturating_sub(self.saved);
+        let dense = body.node < baseline
+            && !matches!(s.math.nodes[body.node as usize], Expr::At { .. } | Expr::Fold { .. } | Expr::Reduce { .. });
         let mut i = 0;
         while i < self.checked.len()
             invariant
                 i <= self.checked.len(),
+                dense ==> body.node < baseline,
                 self.checked@ == old(self).checked@,
+                self.work.dense_nodes == old(self).work.dense_nodes,
+                self.work.expanded_nodes == old(self).work.expanded_nodes,
             decreases self.checked.len() - i,
         {
             let item = self.checked[i];
@@ -176,15 +211,32 @@ impl Guide {
                         break;
                     }
                 }
+                // An ordinary pointwise walk also succeeds in the flat
+                // evaluator. A nested application or binder instead incurs
+                // both a failed prefix and a scoped traversal on that path.
+
+                if dense {
+                    self.saved = self.saved.saturating_add(body.node + 1);
+                }
+                if !dense || item.scoped {
+                    self.saved = self.saved.saturating_add(item.cost);
+                }
                 self.work.reused = self.work.reused.saturating_add(1);
                 return Some(item.reference);
             }
             i += 1;
         }
-        if body.output == 0 && (body.node as usize) < s.math.nodes.len() {
-            self.work.dense_nodes = self.work.dense_nodes.saturating_add(body.node as u64 + 1);
+        if dense {
+            let visits = body.node + 1;
+            remaining -= visits;
+            self.work.dense_nodes = self.work.dense_nodes.saturating_add(visits as u64);
+            if let Some(v) = formula(s, body, index) {
+                return Some(v);
+            }
         }
-        formula(s, body, index)
+        let (candidate, cost, _) = project(s, body, index, remaining);
+        self.work.expanded_nodes = self.work.expanded_nodes.saturating_add(cost as u64);
+        candidate
     }
 }
 

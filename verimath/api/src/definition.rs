@@ -1,4 +1,6 @@
 //! Expansion support for `#[function]`. None of these operations certifies input data.
+mod bindings;
+
 use super::*;
 use crate::value::{Element, same_shape};
 use std::cell::RefCell;
@@ -70,6 +72,7 @@ pub trait Function {
 pub struct Module<'m> {
     data: &'m RefCell<OpSpec>,
     positions: &'m RefCell<Vec<Position>>,
+    bindings: &'m RefCell<bindings::Bindings>,
     _brand: Brand<'m>,
 }
 
@@ -105,6 +108,7 @@ pub fn define<F: Function>(
     body(Module {
         data: &data,
         positions: &positions,
+        bindings: &RefCell::default(),
         _brand: PhantomData,
     })?;
     let data = data.into_inner();
@@ -235,7 +239,7 @@ impl<'m> Module<'m> {
         if tensor.range.is_some() {
             return Err(Error::OutputRange);
         }
-        let body = result.id?;
+        let body = result.output_id()?;
         same_shape(tensor.shape, result.shape)?;
         let target = self.buffer(tensor, Access::Out)?;
         self.data
@@ -258,12 +262,15 @@ impl<'m> Module<'m> {
         old: Value<'m, D, R>,
         result: Value<'m, D, R>,
     ) -> Result<()> {
-        let body = result.id?;
+        let body = result.output_id()?;
         same_shape(old.shape, result.shape)?;
+        let id = old.output_id()?;
         let mut s = self.data.borrow_mut();
-        let Expr::Read { buf, .. } = s.math.nodes[old.id?.node as usize] else {
+        let Expr::Read { buf, .. } = s.math.nodes[id.node as usize] else {
             return Err(Error::InvalidUpdate);
         };
+        // Only input creation produces a direct read. A computed selection,
+        // even one with the identity index, is an At rather than a port.
         let access = &mut s.effects.access[buf as usize];
         if *access != Access::In {
             return Err(Error::InvalidUpdate);

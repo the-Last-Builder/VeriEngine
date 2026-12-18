@@ -2,10 +2,9 @@
 //! A mismatch identifies missing evidence, not a witnessed violation.
 use super::coverage;
 use super::float::{self, Float};
-use super::guidance::Guide;
 use verimath_check::graph::{domain::*, formula::*};
 use verimath_check::numerics::{
-    affine::{self, Cell},
+    affine::{self, Affine, Cell},
     policy,
 };
 use verimath_model::opspec::expr::*;
@@ -48,12 +47,22 @@ pub open spec fn proved(s: &OpSpec, c: Cell, body: ValueId, v: Float) -> bool {
     }
 }
 
-pub(super) fn compare(guide: &mut Guide, s: &OpSpec, c: Cell, body: ValueId, v: Float) -> (res:
-    Result<(), Mismatch>)
+pub(super) fn compare(
+    reference: Option<Affine>,
+    s: &OpSpec,
+    c: Cell,
+    body: ValueId,
+    v: Float,
+) -> (res: Result<(), Mismatch>)
     requires
-        old(guide).sound(s),
+        static_f32(s) && graph_ordered(s.math.nodes@) && reference is Some ==> projects(
+            s,
+            body,
+            c.index,
+            reference->Some_0,
+        ),
     ensures
-        final(guide).sound(s),
+        res is Ok ==> reference is Some,
         res is Ok && coverage::declared(s, c) && graph_ordered(s.math.nodes@)
             && numerics_well_formed(s) ==> proved(s, c, body, v),
 {
@@ -62,7 +71,7 @@ pub(super) fn compare(guide: &mut Guide, s: &OpSpec, c: Cell, body: ValueId, v: 
     if matches!(s.numerics.mode, Mode::ExactBitwise) {
         return Err(Mismatch::ExactBitsUnsupported);
     }
-    let Some(reference) = guide.reference(s, body, c.index, Some(v.ideal)) else {
+    let Some(reference) = reference else {
         return Err(Mismatch::UnsupportedFormula);
     };
     if !affine::equivalent(reference, v.ideal) {
@@ -220,26 +229,26 @@ mod tests {
     #[test]
     fn independent_ideal_and_precision_checks() {
         let mut s = increment();
-        let x = float::input(C);
+        let x = float::input(C, None);
         let y = float::fma(
             x,
             float::immediate(0x3f800000).unwrap(),
             float::immediate(0x33800000).unwrap(),
         )
         .unwrap();
-        assert_eq!(compare(&mut Guide::empty(), &s, C, BODY, y), Ok(()));
+        assert_eq!(compare(formula(&s, BODY, C.index), &s, C, BODY, y), Ok(()));
         assert_eq!(
-            compare(&mut Guide::empty(), &s, C, BODY, x),
+            compare(formula(&s, BODY, C.index), &s, C, BODY, x),
             Err(Mismatch::IdealMismatch)
         );
         s.numerics.output_tolerance[0] = Some(bounded(-25, ToleranceScale::Exact));
         assert_eq!(
-            compare(&mut Guide::empty(), &s, C, BODY, y),
+            compare(formula(&s, BODY, C.index), &s, C, BODY, y),
             Err(Mismatch::InsufficientBound)
         );
         s.numerics.output_tolerance.clear();
         assert_eq!(
-            compare(&mut Guide::empty(), &s, C, BODY, y),
+            compare(formula(&s, BODY, C.index), &s, C, BODY, y),
             Err(Mismatch::MissingPolicy)
         );
     }
@@ -251,15 +260,18 @@ mod tests {
         s.math.nodes[BODY.node as usize] = Expr::RealLit {
             real_val: CoreDy { m: 0, e: 0 },
         };
-        assert_eq!(compare(&mut Guide::empty(), &s, C, BODY, neg_zero), Ok(()));
+        assert_eq!(
+            compare(formula(&s, BODY, C.index), &s, C, BODY, neg_zero),
+            Ok(())
+        );
         s.numerics.output_tolerance[0] = Some(TolerancePolicy::ExactBits);
         assert_eq!(
-            compare(&mut Guide::empty(), &s, C, BODY, neg_zero),
+            compare(formula(&s, BODY, C.index), &s, C, BODY, neg_zero),
             Err(Mismatch::ExactBitsUnsupported)
         );
         s.math.nodes[BODY.node as usize] = Expr::Coord { axis: 0 };
         assert_eq!(
-            compare(&mut Guide::empty(), &s, C, BODY, neg_zero),
+            compare(formula(&s, BODY, C.index), &s, C, BODY, neg_zero),
             Err(Mismatch::UnsupportedFormula)
         );
     }
