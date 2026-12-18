@@ -1344,7 +1344,7 @@ mod tests {
                     buffer: 0,
                     index: (result + 3) as u32,
                 };
-                let (value, used) = project(&s, id(node), 0, 6);
+                let (value, used, _) = project(&s, id(node), 0, 6);
                 assert_eq!(used, 6);
                 for v in [formula(&s, id(node), 0), value] {
                     assert!(affine::equivalent(v.unwrap(), affine::variable(cell)));
@@ -1426,7 +1426,7 @@ mod tests {
                 },
             ]);
             for i in 0..64 {
-                let (v, used) = project(&s, id(10), i, 16);
+                let (v, used, _) = project(&s, id(10), i, 16);
                 assert_eq!(used, 16);
                 assert!(affine::equivalent(
                     v.unwrap(),
@@ -1480,7 +1480,7 @@ mod tests {
                 binary(op, 2, 2),
             ]);
             for (node, budget) in [(16, 12), (17, 11)] {
-                let (v, used) = project(&s, id(node), 0, budget);
+                let (v, used, _) = project(&s, id(node), 0, budget);
                 assert_eq!(used, budget);
                 assert_eq!(v.unwrap().bias, CoreDy { m: 5, e: -1 });
                 assert!(project(&s, id(node), 0, budget - 1).0.is_none());
