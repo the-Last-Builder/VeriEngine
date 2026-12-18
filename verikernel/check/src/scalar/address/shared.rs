@@ -100,6 +100,18 @@ pub proof fn lemma_base(
     lemma_inside(l, p, region, 0)
 }
 
+pub closed spec fn spec_r_len(bank: &AddrBank) -> nat {
+    bank.r@.len()
+}
+
+/// Preflight all destinations of a multi-register write before changing any tag.
+pub fn r_len(bank: &AddrBank) -> (n: usize)
+    ensures
+        n == spec_r_len(bank),
+{
+    bank.r.len()
+}
+
 pub closed spec fn packed_write(before: &AddrBank, after: &AddrBank, dst: Reg32) -> bool {
     written(before, after, dst, Slot::Packed)
 }
@@ -107,6 +119,8 @@ pub closed spec fn packed_write(before: &AddrBank, after: &AddrBank, dst: Reg32)
 /// Invalidate any prior integer or address without materializing the packed bits.
 pub fn install_packed(bank: &mut AddrBank, dst: Reg32) -> (ok: bool)
     ensures
+        ok == (dst.id < spec_r_len(old(bank))),
+        spec_r_len(final(bank)) == spec_r_len(old(bank)),
         ok ==> packed_write(old(bank), final(bank), dst),
         !ok ==> *final(bank) == *old(bank),
 {
