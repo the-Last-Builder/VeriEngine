@@ -208,7 +208,11 @@ mod tests {
 
     fn mma(slots: u32) -> KernelInst {
         KernelInst::WgmmaMmaAsyncSsBf16 {
-            d_regs: (1..=slots).rev().map(|id| RegF32 { id }).collect::<Vec<_>>().into(),
+            d_regs: (1..=slots)
+                .rev()
+                .map(|id| RegF32 { id })
+                .collect::<Vec<_>>()
+                .into(),
             desc_a: Reg64 { id: 0 },
             desc_b: Reg64 { id: 1 },
             n_dim: 2 * slots,

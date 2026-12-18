@@ -743,8 +743,7 @@ fn lower_body(
         res.is_ok() == (spec_body_valid(*l, *body, body@.len(), depth) && start
             + machine::spec_label_need(body@) <= u32::MAX),
         res.is_ok() ==> res->Ok_0 == start + machine::spec_label_need(body@),
-        res.is_ok() ==> final(out)@ == old(out)@
-            + machine::spec_lower_body(body@, start as nat),
+        res.is_ok() ==> final(out)@ == old(out)@ + machine::spec_lower_body(body@, start as nat),
     decreases *body,
 {
     broadcast use Seq::add_empty_right;
@@ -760,10 +759,8 @@ fn lower_body(
             res.is_ok() ==> spec_body_valid(*l, *body, i as nat, depth),
             res.is_ok() ==> res->Ok_0 + machine::spec_label_need(body@.skip(i as int)) == start
                 + machine::spec_label_need(body@),
-            res.is_ok() ==> out@ + machine::spec_lower_body(
-                body@.skip(i as int),
-                res->Ok_0 as nat,
-            ) == old(out)@ + machine::spec_lower_body(body@, start as nat),
+            res.is_ok() ==> out@ + machine::spec_lower_body(body@.skip(i as int), res->Ok_0 as nat)
+                == old(out)@ + machine::spec_lower_body(body@, start as nat),
         decreases body.len() - i,
     {
         if let Ok(next) = res {
@@ -799,8 +796,10 @@ fn lower_stmt(
         res.is_ok() == (spec_stmt_valid(*l, *stmt, depth) && start + spec_stmt_need(*stmt)
             <= u32::MAX),
         res.is_ok() ==> res->Ok_0 == start + spec_stmt_need(*stmt),
-        res.is_ok() ==> final(out)@ == old(out)@
-            + machine::spec_lower_body(seq![*stmt], start as nat),
+        res.is_ok() ==> final(out)@ == old(out)@ + machine::spec_lower_body(
+            seq![*stmt],
+            start as nat,
+        ),
     decreases *stmt,
 {
     broadcast use {append_lines, append_line, Seq::add_empty_right};
@@ -976,8 +975,9 @@ pub fn lower_ptx(l: &CoreLaunch, p: &KernelProgram) -> (res: Result<VerifiedPtxM
     ensures
         res.is_ok() == spec_program_emittable(*l, *p),
         res.is_ok() ==> spec_ast_refines_program(*l, *p, res->Ok_0),
-        res.is_ok() ==> res->Ok_0.lines@ == machine::spec_lower_body(p.body@, 1)
-            + seq![FlatPtxLine::Ret],
+        res.is_ok() ==> res->Ok_0.lines@ == machine::spec_lower_body(p.body@, 1) + seq![
+            FlatPtxLine::Ret,
+        ],
         res.is_ok() ==> machine::spec_labels_unique(res->Ok_0.lines@),
         res.is_ok() ==> machine::spec_branches_well_scoped(res->Ok_0.lines@),
         res.is_ok() ==> spec_printed_labels_unique_and_scoped(res->Ok_0.lines@),

@@ -1003,7 +1003,11 @@ mod tests {
 
     fn d(ids: &[u32]) -> KernelInst {
         WgmmaMmaAsyncSsBf16 {
-            d_regs: ids.iter().map(|&id| RegF32 { id }).collect::<Vec<_>>().into(),
+            d_regs: ids
+                .iter()
+                .map(|&id| RegF32 { id })
+                .collect::<Vec<_>>()
+                .into(),
             desc_a: Reg64 { id: 0 },
             desc_b: Reg64 { id: 1 },
             n_dim: ids.len() as u32 * 2,
