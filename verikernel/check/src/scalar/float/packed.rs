@@ -9,12 +9,7 @@ use vstd::arithmetic::power2::*;
 verus! {
 
 pub open spec fn bf16_models(v: Float, at: spec_fn(Cell) -> real, bits: u16, ideal: real) -> bool {
-    let y = Storage::Bf16.decode(bits as int);
-    &&& Storage::Bf16.finite(bits as int)
-    &&& ideal == affine::eval(v.ideal, at)
-    &&& abs(y) <= real_dy(v.bound)
-    &&& real_dy(v.error) >= 0real
-    &&& abs(y - ideal) <= real_dy(v.error)
+    stored(v, at, Storage::Bf16, bits as int, Some(ideal))
 }
 
 pub open spec fn cast_correct(arch: TargetArch, v: Float, r: Float) -> bool {

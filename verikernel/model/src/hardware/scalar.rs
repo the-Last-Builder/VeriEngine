@@ -16,6 +16,7 @@ use super::*;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
 use verimath_model::rounding::*;
+use vstd::arithmetic::power2::*;
 
 pub mod envelope;
 pub mod ex2;
@@ -210,6 +211,83 @@ pub open spec fn cvt_f32_bf16(arch: TargetArch, a: int) -> ScalarResult {
     } else {
         ScalarResult::Unsupported
     }
+}
+
+/// Appending the fraction bits leaves both the exponent and the fractional
+/// value unchanged, including when the exponent field is zero.
+pub proof fn lemma_widen_value(half: int) -> (wide: int)
+    requires
+        Storage::Bf16.finite(half),
+    ensures
+        wide == half * 65536,
+        Storage::F32.finite(wide),
+        (wide >= Storage::F32.sign_bit()) == (half >= Storage::Bf16.sign_bit()),
+        Storage::F32.decode(wide) == Storage::Bf16.decode(half),
+{
+    let wide = half * 65536;
+    reveal(vstd::arithmetic::power::pow);
+    assert({
+        let b = Storage::Bf16;
+        &&& b.sign_bit() == 32768 && pow2(b.bits()) == 65536
+        &&& pow2(b.fraction_bits()) == 128 && pow2(Storage::F32.fraction_bits()) == 8388608
+    }) by (compute);
+    lemma_layout(wide);
+    let m = half % 32768;
+    assert(wide % 0x80000000 == m * 65536);
+    assert((m * 65536) / 8388608 == m / 128);
+    assert((m * 65536) % 8388608 == (m % 128) * 65536);
+    assert(((m % 128) * 65536) as real / 8388608real == (m % 128) as real / 128real);
+    let b = Storage::Bf16;
+    let t = Storage::F32;
+    let u = pow2(b.fraction_bits()) as int;
+    let k = pow2(t.fraction_bits()) as int;
+    let n = wide % t.sign_bit();
+    assert((wide >= t.sign_bit()) == (half >= b.sign_bit()));
+    assert(t.sign_bit() / (2 * k) == b.sign_bit() / (2 * u) == 128);
+    assert(n / k == m / u);
+    assert((n % k) as real / k as real == (m % u) as real / u as real);
+    wide
+}
+
+/// Every target admits exactly this word, including the sign of zero.
+pub proof fn lemma_widen(arch: TargetArch, half: int) -> (wide: int)
+    requires
+        Storage::Bf16.finite(half),
+    ensures
+        cvt_f32_bf16(arch, half).allows(wide),
+        forall|other: int| #[trigger] cvt_f32_bf16(arch, half).allows(other) ==> other == wide,
+        wide == half * 65536,
+        Storage::F32.finite(wide),
+        (wide >= Storage::F32.sign_bit()) == (half >= Storage::Bf16.sign_bit()),
+        Storage::F32.decode(wide) == Storage::Bf16.decode(half),
+{
+    let wide = lemma_widen_value(half);
+    // max(x, x) certifies membership of x itself in the target's finite range.
+    rounding::lemma_max_singleton(arch, wide, wide);
+    wide
+}
+
+proof fn widening_boundaries(arch: TargetArch)
+    ensures
+        cvt_f32_bf16(arch, 0x8000).allows(0x80000000),
+        !cvt_f32_bf16(arch, 0x8000).allows(0),
+        cvt_f32_bf16(arch, 1).allows(0x10000),
+        !cvt_f32_bf16(arch, 1).allows(0),
+        cvt_f32_bf16(arch, 0x7f7f).allows(0x7f7f0000),
+        cvt_f32_bf16(arch, 0x7f80) is Unsupported,
+        cvt_f32_bf16(arch, 0xffff) is Unsupported,
+        cvt_f32_bf16(arch, 0x10000) is Unsupported,
+        cvt_f32_bf16(arch, -1) is Unsupported,
+{
+    reveal(vstd::arithmetic::power::pow);
+    assert({
+        let b = Storage::Bf16;
+        &&& b.finite(0x8000) && b.finite(1) && b.finite(0x7f7f)
+        &&& !b.finite(0x7f80) && !b.finite(0xffff) && !b.finite(0x10000) && !b.finite(-1)
+    }) by (compute);
+    lemma_widen(arch, 0x8000);
+    lemma_widen(arch, 1);
+    lemma_widen(arch, 0x7f7f);
 }
 
 /// `cvt.rn.bf16x2.f32` packs the first source into the high half.

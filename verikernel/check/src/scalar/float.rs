@@ -11,6 +11,7 @@ use verimath_model::rounding::*;
 use verimath_model::CoreValueRange;
 use vstd::prelude::*;
 
+mod cell;
 pub mod packed;
 
 verus! {
@@ -22,18 +23,82 @@ pub struct Float {
     pub bound: CoreDy,
 }
 
+/// The storage format determines the realization, not the ideal expression.
+pub open spec fn stored(
+    v: Float,
+    at: spec_fn(Cell) -> real,
+    d: Storage,
+    bits: int,
+    ideal: Option<real>,
+) -> bool {
+    let x = affine::eval(v.ideal, at);
+    &&& d == Storage::F32 || d == Storage::Bf16
+    &&& d.finite(bits)
+    &&& ideal == Some(x)
+    &&& abs(d.decode(bits)) <= real_dy(v.bound)
+    &&& real_dy(v.error) >= 0real
+    &&& abs(d.decode(bits) - x) <= real_dy(v.error)
+}
+
 pub open spec fn models(
     v: Float,
     at: spec_fn(Cell) -> real,
     bits: int,
     ideal: Option<real>,
 ) -> bool {
-    let x = affine::eval(v.ideal, at);
-    &&& Storage::F32.finite(bits)
-    &&& ideal == Some(x)
-    &&& abs(Storage::F32.decode(bits)) <= real_dy(v.bound)
-    &&& real_dy(v.error) >= 0real
-    &&& abs(Storage::F32.decode(bits) - x) <= real_dy(v.error)
+    stored(v, at, Storage::F32, bits, ideal)
+}
+
+/// Widening changes neither the realization nor its error, even when the
+/// original BF16 word came from a lossy cast.
+pub proof fn lemma_widen(
+    arch: TargetArch,
+    v: Float,
+    at: spec_fn(Cell) -> real,
+    bits: int,
+    ideal: Option<real>,
+) -> (wide: int)
+    requires
+        stored(v, at, Storage::Bf16, bits, ideal),
+    ensures
+        cvt_f32_bf16(arch, bits).allows(wide),
+        wide == bits * 65536,
+        models(v, at, wide, ideal),
+        forall|y: int| #[trigger] cvt_f32_bf16(arch, bits).allows(y) ==> y == wide,
+{
+    verikernel_model::hardware::scalar::lemma_widen(arch, bits)
+}
+
+/// Only a successful cast certificate supplies a narrowing guarantee.
+pub proof fn lemma_narrow(
+    arch: TargetArch,
+    v: Float,
+    r: Float,
+    at: spec_fn(Cell) -> real,
+    bits: int,
+    ideal: Option<real>,
+) -> (half: int)
+    requires
+        packed::cast_correct(arch, v, r),
+        models(v, at, bits, ideal),
+    ensures
+        cvt_rn_bf16_f32(arch, bits).allows(half),
+        forall|b: int| #[trigger]
+            cvt_rn_bf16_f32(arch, bits).allows(b) ==> stored(r, at, Storage::Bf16, b, ideal),
+{
+    assert(models(v, at, bits, Some(ideal->Some_0)));
+    let result = cvt_rn_bf16_f32(arch, bits);
+    assert forall|b: int| #[trigger] result.allows(b) implies stored(
+        r,
+        at,
+        Storage::Bf16,
+        b,
+        ideal,
+    ) by {
+        assert(0 <= b < 65536);
+        assert(packed::bf16_models(r, at, b as u16, ideal->Some_0));
+    }
+    choose|b: int| result.allows(b)
 }
 
 proof fn lemma_zero(d: CoreDy)
@@ -138,12 +203,29 @@ pub fn input(c: Cell, range: Option<CoreValueRange>) -> (v: Float)
                 range,
                 at(c),
             ) ==> #[trigger] models(v, at, bits, Some(at(c))),
+        forall|at: spec_fn(Cell) -> real, d: Storage, bits: int|
+            (d == Storage::F32 || d == Storage::Bf16) && d.finite(bits) && d.decode(bits) == at(c)
+                && in_range(range, at(c)) ==> #[trigger] stored(v, at, d, bits, Some(at(c))),
 {
     let error = core_dy_zero();
+    let v = Float { ideal: affine::variable(c), error, bound: envelope(range) };
     proof {
         lemma_zero(error);
+        assert forall|at: spec_fn(Cell) -> real, d: Storage, bits: int|
+            (d == Storage::F32 || d == Storage::Bf16) && d.finite(bits) && d.decode(bits) == at(c)
+                && in_range(range, at(c)) implies #[trigger] stored(
+            v,
+            at,
+            d,
+            bits,
+            Some(at(c)),
+        ) by {
+            if d == Storage::Bf16 {
+                lemma_widen_value(bits);
+            }
+        }
     }
-    Float { ideal: affine::variable(c), error, bound: envelope(range) }
+    v
 }
 
 // Coefficients must be exact, but upper bounds can be rounded outward.
