@@ -11,6 +11,8 @@ use crate::operational::*;
 use crate::warp::rounds::{self, memory, WarpState};
 use crate::warp::shuffle;
 
+pub(crate) mod transition;
+
 verus! {
 
 pub open spec fn states(f: Family, g: int) -> Seq<WarpState>
@@ -49,40 +51,76 @@ proof fn lemma_shuffle(lines: Seq<FlatPtxLine>, pre: WarpState, post: WarpState)
 proof fn lemma_work_frame(
     l: &CoreLaunch,
     p: placement::Placement,
-    f: Family,
-    q: Requests,
+    b: Cta,
     g: int,
-    n: int,
+    x: Local,
+    packed: Seq<Packed>,
+    events: Map<Issue, Access>,
+    q: Requests,
+    y: Reply,
 )
     requires
-        inside(f, g, n),
-        checked(l, p, f, q, g, n),
-        at_work(f.cta, g, f.paths[g][n]),
+        at_work(b, g, x),
+        response(l, p, b, g, x, packed, events, q) == Some(y),
     ensures
-        memory::transparent(f.paths[g][n].group.warp, step(f.cta, g, f.paths[g][n]).group.warp),
+        memory::transparent(x.group.warp, y.warp),
 {
-    hide(step);
     hide(work::evaluate);
     hide(bits);
     hide(ideals);
-    hide(words::advance);
-    let b = f.cta;
-    let x = f.paths[g][n];
-    let packed = f.views[g][n];
     let k = x.visits.len();
-    let y = response(l, p, b, g, x, packed, f.events, q)->Some_0;
-    lemma_external(b, g, x);
     work::frame::lemma_frame(
         l,
         p,
         b,
         g,
         x,
-        bits(f.events, k),
-        MatrixValues { packed, shared: ideals(f.events, k) },
+        bits(events, k),
+        MatrixValues { packed, shared: ideals(events, k) },
         q((g, x.group.round)),
         y,
     );
+}
+
+/// Dispatch outside work uses the same barrier, scalar, shuffle and Ret
+/// rules on a live state as on a local path.
+proof fn lemma_nonwork(b: Cta, g: int, x: Local)
+    requires
+        x.group.status is Ready,
+        !at_work(b, g, x),
+        !(step(b, g, x).group.status is Fault),
+    ensures
+        ({
+            let c = grouped::members(b.contexts, g);
+            let pre = x.group;
+            let post = step(b, g, x).group;
+            if post.status is Retired {
+                &&& grouped::terminal(b.lines, c, pre.warp)
+                &&& post.round == pre.round && post.warp == pre.warp
+            } else {
+                &&& post.status is Ready && post.round == pre.round + 1
+                &&& rounds::ordinary(b.lines, c, pre.round, pre.warp, post.warp)
+                    || memory::transparent(pre.warp, post.warp)
+            }
+        }),
+{
+    hide(grouped::terminal);
+    hide(at_work);
+    hide(at_barrier);
+    hide(rounds::ordinary);
+    hide(rounds::collective);
+    let c = grouped::members(b.contexts, g);
+    let pre = x.group.warp;
+    let post = step(b, g, x).group;
+    if at_barrier(b.lines, c, pre) {
+        lemma_arrival(b, g, x);
+        reveal(at_barrier);
+    } else if !(post.status is Retired) {
+        assert(grouped::advances(b.lines, c, x.group, post.warp));
+        if rounds::collective(b.lines, pre, post.warp) {
+            lemma_shuffle(b.lines, pre, post.warp);
+        }
+    }
 }
 
 proof fn lemma_edge(l: &CoreLaunch, p: placement::Placement, f: Family, q: Requests, g: int, n: int)
@@ -99,28 +137,25 @@ proof fn lemma_edge(l: &CoreLaunch, p: placement::Placement, f: Family, q: Reque
                 || memory::transparent(pre, post)
         }),
 {
-    hide(checked);
+    hide(step);
     hide(grouped::terminal);
     hide(at_work);
-    hide(at_barrier);
     hide(rounds::ordinary);
-    hide(rounds::collective);
+    hide(memory::transparent);
+    hide(response);
+    hide(words::advance);
     let b = f.cta;
-    let c = grouped::members(b.contexts, g);
     let x = f.paths[g][n];
     let y = f.paths[g][n + 1];
     assert(step(b, g, x) == y);
-    if at_barrier(b.lines, c, x.group.warp) {
-        lemma_arrival(b, g, x);
-        reveal(at_barrier);
-    } else if at_work(b, g, x) {
-        lemma_work_frame(l, p, f, q, g, n);
+    if at_work(b, g, x) {
+        let packed = f.views[g][n];
+        let reply = response(l, p, b, g, x, packed, f.events, q)->Some_0;
+        lemma_external(b, g, x);
+        lemma_work_frame(l, p, b, g, x, packed, f.events, q, reply);
     } else {
         assert(y.group.status is Ready);
-        assert(grouped::advances(b.lines, c, x.group, y.group.warp));
-        if rounds::collective(b.lines, x.group.warp, y.group.warp) {
-            lemma_shuffle(b.lines, x.group.warp, y.group.warp);
-        }
+        lemma_nonwork(b, g, x);
     }
 }
 
