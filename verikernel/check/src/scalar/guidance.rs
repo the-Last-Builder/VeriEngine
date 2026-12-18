@@ -51,8 +51,10 @@ impl Work {
 struct Projection {
     row: Represents,
     reference: Affine,
-    cost: u32,
+    // What an ordinary scoped walk would have visited, not the measured hint work.
+    charge: u32,
     scoped: bool,
+    share_indices: bool,
 }
 
 pub(super) struct Guide {
@@ -172,11 +174,24 @@ impl Guide {
             final(self).region == old(self).region,
     {
         if let Some(value) = registers::read(bank, row.result) {
-            let (candidate, cost, scoped) = project(s, row.value, row.index, budget);
-            self.work.sparse_nodes = self.work.sparse_nodes.saturating_add(cost as u64);
+            let (candidate, visits, scoped, charge) = project_shared(
+                s,
+                row.value,
+                row.index,
+                budget,
+            );
+            self.work.sparse_nodes = self.work.sparse_nodes.saturating_add(visits as u64);
             if let Some(reference) = candidate {
                 if affine::equivalent(reference, value.ideal) {
-                    self.checked.push(Projection { row, reference, cost, scoped });
+                    self.checked.push(
+                        Projection {
+                            row,
+                            reference,
+                            charge,
+                            scoped,
+                            share_indices: visits < charge,
+                        },
+                    );
                     return;
                 }
             }
@@ -212,6 +227,7 @@ impl Guide {
         let baseline = remaining.saturating_sub(self.saved);
         let dense = body.node < baseline
             && !matches!(s.math.nodes[body.node as usize], Expr::At { .. } | Expr::Fold { .. } | Expr::Reduce { .. });
+        let mut share_indices = false;
         let mut i = 0;
         while i < self.checked.len()
             invariant
@@ -223,8 +239,14 @@ impl Guide {
             decreases self.checked.len() - i,
         {
             let item = self.checked[i];
-            if item.row.value.node == body.node && item.row.value.output == body.output
-                && item.row.index == index {
+            if item.row.value.node == body.node && item.row.value.output == body.output {
+                // Propagate a traversal choice, not the equation. Every other
+                // coordinate starts with an empty memo and its own proof.
+                share_indices |= item.share_indices;
+                if item.row.index != index {
+                    i += 1;
+                    continue;
+                }
                 assert(item.row.value == body);
                 if let Some(x) = expected {
                     if !affine::equivalent(item.reference, x) {
@@ -242,7 +264,7 @@ impl Guide {
                     self.saved = self.saved.saturating_add(body.node + 1);
                 }
                 if !dense || item.scoped {
-                    self.saved = self.saved.saturating_add(item.cost);
+                    self.saved = self.saved.saturating_add(item.charge);
                 }
                 self.work.reused = self.work.reused.saturating_add(1);
                 return Some(item.reference);
@@ -257,8 +279,15 @@ impl Guide {
                 return Some(v);
             }
         }
-        let (candidate, cost, _) = project(s, body, index, remaining);
-        self.work.expanded_nodes = self.work.expanded_nodes.saturating_add(cost as u64);
+        let (candidate, visits) = if share_indices {
+            let (result, visits, _, charge) = project_shared(s, body, index, remaining);
+            self.saved = self.saved.saturating_add(charge - visits);
+            (result, visits)
+        } else {
+            let (result, visits, _) = project(s, body, index, remaining);
+            (result, visits)
+        };
+        self.work.expanded_nodes = self.work.expanded_nodes.saturating_add(visits as u64);
         candidate
     }
 }

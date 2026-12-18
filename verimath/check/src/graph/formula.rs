@@ -269,8 +269,11 @@ fn step(
         static_f32(s) && out is Int ==> match op {
             Expr::Binary { lhs, rhs, .. } => {
                 &&& left is Int && right is Int
-                &&& left.independent(s, i, lhs) && right.independent(s, i, rhs)
-                    ==> out.independent(s, i, id)
+                &&& left.independent(s, i, lhs) && right.independent(s, i, rhs) ==> out.independent(
+                    s,
+                    i,
+                    id,
+                )
             },
             _ => out.independent(s, i, id),
         },
@@ -538,10 +541,11 @@ struct Memo<const N: usize> {
 
 impl<const N: usize> Memo<N> {
     spec fn valid(&self, s: &OpSpec) -> bool {
-        forall|k: int| 0 <= k < N ==> match #[trigger] self.entries[k] {
-            Some(entry) => entry.valid(s),
-            None => true,
-        }
+        forall|k: int|
+            0 <= k < N ==> match #[trigger] self.entries[k] {
+                Some(entry) => entry.valid(s),
+                None => true,
+            }
     }
 
     fn remember(&mut self, Ghost(s): Ghost<&OpSpec>, entry: Entry)
@@ -588,10 +592,11 @@ fn visit<const N: usize>(
     }
     // Replay the full charge, including previously saved descendants. With
     // less fuel or depth, walk normally to preserve exhaustion and its cost.
+
     if N > 0 {
         if let Some(hit) = memo.entries[id.node as usize % N] {
-            if hit.node == id.node && hit.coordinate == i && hit.cost <= budget
-                && hit.depth <= depth {
+            if hit.node == id.node && hit.coordinate == i && hit.cost <= budget && hit.depth
+                <= depth {
                 memo.saved += hit.cost - 1;
                 return (Slot::Int(hit.value), hit.cost, false);
             }
@@ -1357,12 +1362,12 @@ pub fn project_shared(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (
     project_with::<32>(s, body, i, budget)
 }
 
-fn project_with<const N: usize>(
-    s: &OpSpec,
-    body: ValueId,
-    i: u32,
-    budget: u32,
-) -> (out: (Option<Affine>, u32, bool, u32))
+fn project_with<const N: usize>(s: &OpSpec, body: ValueId, i: u32, budget: u32) -> (out: (
+    Option<Affine>,
+    u32,
+    bool,
+    u32,
+))
     ensures
         out.1 <= out.3 <= budget,
         static_f32(s) && out.0 is Some ==> projects(s, body, i, out.0->Some_0),
@@ -1371,7 +1376,7 @@ fn project_with<const N: usize>(
         return (None, 0, false, 0);
     }
     let mut env = Vec::new();
-    let mut memo = Memo { entries: [None; N], saved: 0 };
+    let mut memo = Memo { entries: [None;N], saved: 0 };
     let (slot, used, scoped) = visit(s, i, body, budget, 32, &mut env, &mut memo);
     let actual = used - memo.saved;
     match slot {
@@ -1479,7 +1484,10 @@ mod tests {
             binary(BinaryOp::Mul, 2, 1),
             Expr::Local { depth: 0 },
             binary(BinaryOp::Add, 3, 4),
-            Expr::Read { buf: 1, index: id(5) },
+            Expr::Read {
+                buf: 1,
+                index: id(5),
+            },
             Expr::IntLit { int_val: 0 },
             sum(7, 1, 6),
         ]);
@@ -1492,7 +1500,13 @@ mod tests {
         }
         let (value, actual) = compare_walks(&s, 8, 16, full);
         let row = value.unwrap();
-        assert_eq!(row.variable, Some(Cell { buffer: 1, index: 14 }));
+        assert_eq!(
+            row.variable,
+            Some(Cell {
+                buffer: 1,
+                index: 14
+            })
+        );
         assert_eq!((row.run.stride, row.run.last), (1, 6));
         assert_eq!(actual, full - 6 * 4);
     }
@@ -1509,14 +1523,25 @@ mod tests {
             Expr::Coord { axis: 0 },
             binary(BinaryOp::Mul, 5, 2),
             binary(BinaryOp::Add, 6, 4),
-            Expr::Read { buf: 1, index: id(7) },
+            Expr::Read {
+                buf: 1,
+                index: id(7),
+            },
             sum(0, 4, 8),
-            Expr::RealLit { real_val: CoreDy { m: 0, e: 0 } },
+            Expr::RealLit {
+                real_val: CoreDy { m: 0, e: 0 },
+            },
             fold(10, 0, 2, 9),
         ]);
         let (value, actual) = compare_walks(&s, 11, 2, 200);
         let row = value.unwrap();
-        assert_eq!(row.variable, Some(Cell { buffer: 1, index: 7 }));
+        assert_eq!(
+            row.variable,
+            Some(Cell {
+                buffer: 1,
+                index: 7
+            })
+        );
         assert_eq!((row.run.stride, row.run.last), (1, 2));
         assert!(actual < project(&s, id(11), 2, 200).1);
     }
@@ -1527,11 +1552,24 @@ mod tests {
             Expr::Coord { axis: 0 },
             Expr::IntLit { int_val: 1 },
             binary(BinaryOp::Add, 0, 1),
-            Expr::At { value: id(2), extent: 7, index: id(2) },
-            Expr::Read { buf: 0, index: id(3) },
+            Expr::At {
+                value: id(2),
+                extent: 7,
+                index: id(2),
+            },
+            Expr::Read {
+                buf: 0,
+                index: id(3),
+            },
         ]);
         let (value, actual) = compare_walks(&s, 4, 3, 8);
-        assert_eq!(value.unwrap().variable, Some(Cell { buffer: 0, index: 5 }));
+        assert_eq!(
+            value.unwrap().variable,
+            Some(Cell {
+                buffer: 0,
+                index: 5
+            })
+        );
         assert_eq!(actual, 8);
         assert!(compare_walks(&s, 4, 5, 8).0.is_none());
     }
@@ -1542,8 +1580,13 @@ mod tests {
             Expr::Coord { axis: 0 },
             Expr::IntLit { int_val: 1 },
             binary(BinaryOp::Add, 0, 1),
-            Expr::Read { buf: 0, index: id(2) },
-            Expr::RealLit { real_val: CoreDy { m: 0, e: 0 } },
+            Expr::Read {
+                buf: 0,
+                index: id(2),
+            },
+            Expr::RealLit {
+                real_val: CoreDy { m: 0, e: 0 },
+            },
         ];
         let mut rhs = 3;
         for _ in 0..29 {
