@@ -285,17 +285,20 @@ mod tests {
             barrier: None,
         };
         while cur.g < ws.len() {
-            cur = issue::serve(
+            let (next, keys) = issue::serve(
                 &mut guide,
                 &k,
                 &mut ws,
                 &mut shared,
                 0,
                 cur,
+                cur.g,
                 Ghost::assume_new(),
                 Ghost::assume_new(),
             )
             .unwrap();
+            assert_eq!(keys, None);
+            cur = next;
         }
         assert!(cur.barrier.is_none());
         let rounds = [ws[0].steps, ws[1].steps];

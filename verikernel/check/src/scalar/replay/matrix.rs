@@ -88,7 +88,7 @@ fn install(
     true
 }
 
-spec fn issued(
+pub(super) closed spec fn issued(
     l: &CoreLaunch,
     a: Seq<State>,
     b: Seq<State>,
@@ -130,8 +130,9 @@ pub(super) closed spec fn transfer(
     after: &Shared,
     k: usize,
     inst: KernelInst,
+    keys: Seq<Key>,
 ) -> bool {
-    exists|keys: Seq<Key>, data: &[[Float; 8]]| #[trigger]
+    exists|data: &[[Float; 8]]| #[trigger]
         issued(l, a, b, bank, next, before, after, k, inst, keys, data)
 }
 
@@ -143,13 +144,16 @@ pub(super) fn advance(
     shared: &mut Shared,
     k: usize,
     inst: &KernelInst,
-) -> (ok: bool)
+) -> (out: Option<Vec<Key>>)
     requires
         old(shared).valid(),
     ensures
         final(shared).valid(),
-        ok ==> final(lanes).len() == 32 && final(pairs).len() == 32,
-        ok ==> forall|bank: &[Vec<Option<[Float; 2]>>], next: &[Vec<Option<[Float; 2]>>]|
+        out is Some ==> final(lanes).len() == 32 && final(pairs).len() == 32,
+        out is Some ==> (placement::matrix::address(FlatPtxLine::Inst { inst: *inst }) matches Some(
+            addr,
+        ) && providers::collected(l, old(lanes)@, addr, out->Some_0@)),
+        out is Some ==> forall|bank: &[Vec<Option<[Float; 2]>>], next: &[Vec<Option<[Float; 2]>>]|
             bank@ == old(pairs)@ && next@ == final(pairs)@ ==> #[trigger] transfer(
                 l,
                 old(lanes)@,
@@ -160,20 +164,21 @@ pub(super) fn advance(
                 final(shared),
                 k,
                 *inst,
+                out->Some_0@,
             ),
 {
     let (addr, store) = match inst {
         KernelInst::StMatrixX4B16 { addr_r, .. } => (*addr_r, true),
         KernelInst::LdMatrixX4B16 { addr_r, .. } => (*addr_r, false),
-        _ => return false,
+        _ => return None,
     };
-    let Some(keys) = providers::collect(l, lanes, addr) else { return false };
+    let keys = providers::collect(l, lanes, addr)?;
     if pairs.len() != 32 {
-        return false;
+        return None;
     }
     let data = if store {
         let src = pairs.as_slice();
-        let Some(rows) = transfer::store_rows(src, inst) else { return false };
+        let rows = transfer::store_rows(src, inst)?;
         proof {
             assert forall|bank: &[Vec<Option<[Float; 2]>>]|
                 bank@ == src@ implies #[trigger] transfer::gathered(bank, *inst, rows@) by {
@@ -191,16 +196,15 @@ pub(super) fn advance(
             }
         }
         if !shared.store(&keys, &rows, k) {
-            return false;
+            return None;
         }
         rows
     } else {
-        let Some(rows) = shared.load(&keys, k) else { return false };
-        rows
+        shared.load(&keys, k)?
     };
     let data = data.as_slice();
     if !store && !install(lanes, pairs, data, inst) {
-        return false;
+        return None;
     }
     proof {
         assert forall|bank: &[Vec<Option<[Float; 2]>>], next: &[Vec<Option<[Float; 2]>>]|
@@ -214,6 +218,7 @@ pub(super) fn advance(
             shared,
             k,
             *inst,
+            keys@,
         ) by {
             if store {
                 assert(transfer::gathered(bank, *inst, data@));
@@ -245,7 +250,7 @@ pub(super) fn advance(
             ));
         }
     }
-    true
+    Some(keys)
 }
 
 /// Instantiate the relative row keys at this placement. In particular the
@@ -424,6 +429,26 @@ proof fn lemma_frame(
     }
 }
 
+pub(super) open spec fn effect(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    line: FlatPtxLine,
+    keys: Seq<Key>,
+    e: Access,
+) -> bool {
+    let area = matrix::footprint(addresses::addrs(l, p, keys));
+    &&& addresses::located(l, p, keys)
+    &&& match line {
+        FlatPtxLine::Inst { inst: KernelInst::LdMatrixX4B16 { .. } } => {
+            e.reads == area && e.writes.dom() == Set::empty()
+        },
+        FlatPtxLine::Inst { inst: KernelInst::StMatrixX4B16 { .. } } => {
+            e.reads == Set::empty() && e.writes.dom() == area
+        },
+        _ => false,
+    }
+}
+
 /// The same transfer witnesses the placed instruction and the newly recorded
 /// issue. The incoming image is the one published *before* generation k.
 pub(super) proof fn lemma_step(
@@ -445,9 +470,10 @@ pub(super) proof fn lemma_step(
     i: Issue,
     k: usize,
     inst: KernelInst,
+    keys: Seq<Key>,
 ) -> (t: ValueTransfer)
     requires
-        transfer(l, a, b, bank, next, before, after, k, inst),
+        transfer(l, a, b, bank, next, before, after, k, inst, keys),
         placement::admissible(l, p),
         participants(contexts),
         contexts[0].target_arch == l.target_arch,
@@ -478,6 +504,13 @@ pub(super) proof fn lemma_step(
     ensures
         placement::matrix::step(l, p, lines, contexts, pre, bits(seen, k as nat), v) == Some(t),
         clear(seen, k as nat, footprint_at(inst, pre).0, footprint_at(inst, pre).1),
+        effect(
+            l,
+            p,
+            FlatPtxLine::Inst { inst },
+            keys,
+            record(k as nat, t.physical, t.values.shared),
+        ),
         events::represents(
             l,
             p,
@@ -521,7 +554,7 @@ pub(super) proof fn lemma_step(
     assert(full(pre)) by {
         reveal(values::represents);
     }
-    let (keys, data) = choose|keys: Seq<Key>, data: &[[Float; 8]]| #[trigger]
+    let data = choose|data: &[[Float; 8]]| #[trigger]
         issued(l, a, b, bank, next, before, after, k, inst, keys, data);
     let read = inst is LdMatrixX4B16;
     let addr = placement::matrix::address(FlatPtxLine::Inst { inst })->Some_0;
@@ -758,6 +791,10 @@ mod tests {
         }
 
         fn issue(&mut self, k: usize, inst: KernelInst) -> bool {
+            self.issue_rows(k, inst).is_some()
+        }
+
+        fn issue_rows(&mut self, k: usize, inst: KernelInst) -> Option<Vec<Key>> {
             advance(
                 &self.l,
                 &mut self.lanes,
@@ -773,8 +810,9 @@ mod tests {
     fn round_trip_uses_pre_load_addresses_even_when_overwritten() {
         for trans in [false, true] {
             let mut w = Warp::new();
-            assert!(w.issue(0, store(trans)));
-            assert!(w.issue(1, load(trans, ADDR)));
+            let expected: Vec<_> = (0..32).rev().map(|i| (7, 16 * i)).collect();
+            assert_eq!(w.issue_rows(0, store(trans)).unwrap(), expected);
+            assert_eq!(w.issue_rows(1, load(trans, ADDR)).unwrap(), expected);
             for (i, bank) in w.pairs.iter().enumerate() {
                 for (pos, id) in [3, 6, 8, 9].into_iter().enumerate() {
                     for (h, x) in bank[id].unwrap().into_iter().enumerate() {
@@ -797,7 +835,10 @@ mod tests {
             row(&w.l, lane, 31);
         }
         for _ in 0..2 {
-            assert!(w.issue(1, load(false, Reg32 { id: 5 })));
+            assert_eq!(
+                w.issue_rows(1, load(false, Reg32 { id: 5 })).unwrap(),
+                [(7, 496); 32]
+            );
         }
         for (i, bank) in w.pairs.iter().enumerate() {
             for id in [3, 6, 8, 5] {

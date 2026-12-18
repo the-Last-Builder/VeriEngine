@@ -4,7 +4,7 @@ use super::{
     banks::Warp,
     epochs,
     fragments::{
-        shared::{events, Shared},
+        shared::{events, Key, Shared},
         values,
     },
     matrix, service, Float, Prepared, State, Stop,
@@ -30,6 +30,7 @@ pub(super) open spec fn transfer(
     before: &Shared,
     after: &Shared,
     epoch: usize,
+    keys: Seq<Key>,
 ) -> bool {
     let line = k.module.lines@[a.pc as int];
     &&& a.pc < k.module.lines.len() && placement::matrix::address(line) is Some
@@ -47,16 +48,20 @@ pub(super) open spec fn transfer(
             after,
             epoch,
             line->Inst_inst,
+            keys,
         )
 }
 
 pub(super) fn advance(k: &Prepared, a: &mut Warp, shared: &mut Shared, epoch: usize) -> (out:
-    Result<(), Stop>)
+    Result<Vec<Key>, Stop>)
     requires
         old(shared).valid(),
     ensures
         final(shared).valid(),
-        out is Ok ==> transfer(k, old(a), final(a), old(shared), final(shared), epoch),
+        out is Ok ==> transfer(k, old(a), final(a), old(shared), final(shared), epoch, out->Ok_0@),
+        out is Ok ==> (placement::matrix::address(k.module.lines@[old(a).pc as int]) matches Some(
+            addr,
+        ) && super::fragments::providers::collected(&k.launch, old(a).lanes@, addr, out->Ok_0@)),
 {
     let pc = a.pc;
     if pc >= k.module.lines.len() || a.lanes.len() != 32 || a.pairs.len() != 32 {
@@ -73,9 +78,16 @@ pub(super) fn advance(k: &Prepared, a: &mut Warp, shared: &mut Shared, epoch: us
     assert(k.module.lines@[pc as int]->Inst_inst == *inst);
     let src = a.pairs.as_slice();
     let ghost bank = src;
-    if !matrix::advance(&k.launch, &mut a.lanes, &mut a.pairs, shared, epoch, inst) {
+    let Some(keys) = matrix::advance(
+        &k.launch,
+        &mut a.lanes,
+        &mut a.pairs,
+        shared,
+        epoch,
+        inst,
+    ) else {
         return Err(Stop::Memory { pc });
-    }
+    };
     let next = a.pairs.as_slice();
     proof {
         assert(matrix::transfer(
@@ -88,17 +100,19 @@ pub(super) fn advance(k: &Prepared, a: &mut Warp, shared: &mut Shared, epoch: us
             shared,
             epoch,
             *inst,
+            keys@,
         ));
     }
     assert(bank@ == old(a).pairs@ && next@ == a.pairs@);
     a.pc += 1;
     a.steps += 1;
-    Ok(())
+    Ok(keys)
 }
 
 pub(super) proof fn lemma_step(
     k: &Prepared,
     b: Cta,
+    front: int,
     g: int,
     a: &Warp,
     d: &Warp,
@@ -111,15 +125,16 @@ pub(super) proof fn lemma_step(
     epoch: usize,
     end: Option<Option<nat>>,
     z: Live,
+    keys: Seq<Key>,
 ) -> (t: Live)
     requires
-        transfer(k, a, d, before, after, epoch),
+        transfer(k, a, d, before, after, epoch, keys),
         b.lines == k.module.lines@,
-        0 <= g < b.warps,
+        0 <= front <= g < b.warps,
         placement::admissible(&k.launch, p),
         execute(&k.launch, p, b, q, s) == Some(z),
         service::fresh(z),
-        epochs::frontier(b, z.xs, epoch as nat, g, end),
+        epochs::frontier(b, z.xs, epoch as nat, front, end),
         participants(joint::members(b.contexts, g)),
         joint::members(b.contexts, g)[0].target_arch == k.launch.target_arch,
         a.ready(
@@ -136,7 +151,12 @@ pub(super) proof fn lemma_step(
     ensures
         execute(&k.launch, p, b, q, s.push(g)) == Some(t),
         service::fresh(t),
-        epochs::frontier(b, t.xs, epoch as nat, g, end),
+        ({
+            let i = (g, z.xs[g].group.round);
+            &&& t.seen.dom().contains(i)
+            &&& matrix::effect(&k.launch, p, b.lines[a.pc as int], keys, t.seen[i])
+        }),
+        epochs::frontier(b, t.xs, epoch as nat, front, end),
         events::represents(&k.launch, p, after.view(), t.seen, epoch, old_at(inp)),
         forall|h: int|
             0 <= h < b.warps && h != g ==> (#[trigger] t.xs[h]) == z.xs[h] && (
@@ -166,7 +186,7 @@ pub(super) proof fn lemma_step(
     hide(clear);
     hide(record);
     let n = epoch as nat;
-    service::lemma_selected(b, n, g, end, z);
+    epochs::lemma_peer(b, z.xs, n, front, end, g);
     let x = z.xs[g];
     let w = x.group.warp;
     let inst = k.module.lines@[a.pc as int]->Inst_inst;
@@ -182,6 +202,7 @@ pub(super) proof fn lemma_step(
             after,
             epoch,
             inst,
+            keys,
         );
     let v = MatrixValues { packed: z.views[g], shared: ideals(z.seen, n) };
     assert(w.threads[0].pc == a.pc);
@@ -205,6 +226,7 @@ pub(super) proof fn lemma_step(
         (g, x.group.round),
         epoch,
         inst,
+        keys,
     );
     let y = work::Reply {
         warp: r.physical.warp,
@@ -224,7 +246,7 @@ pub(super) proof fn lemma_step(
         assert(values::represents(next, y.warp, y.packed, old_at(inp)));
     }
     assert(d.ready(&k.contract, inp, &k.launch, p, c, y.warp, y.packed));
-    service::lemma_work(b, &k.launch, p, q, s, n, g, end, z, y)
+    service::lemma_work(b, &k.launch, p, q, s, n, front, g, end, z, y)
 }
 
 } // verus!

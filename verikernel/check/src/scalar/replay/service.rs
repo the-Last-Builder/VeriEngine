@@ -57,7 +57,7 @@ pub(super) proof fn lemma_selected(b: Cta, k: nat, g: int, end: Option<Option<na
         z.xs[g].visits.len() == k,
         !z.seen.dom().contains((g, z.xs[g].group.round)),
 {
-    epochs::lemma_selected(b, z.xs, k, g, end);
+    epochs::lemma_peer(b, z.xs, k, g, end, g);
 }
 
 /// All instruction kinds update the selected warp in the same live image.
@@ -77,6 +77,7 @@ pub(super) proof fn lemma_frame(
         execute(l, p, b, q, s.push(g)) == Some(t),
         0 <= g < z.xs.len() == z.views.len(),
     ensures
+        service(l, p, b, q, z, g) == Some(t),
         t.xs == z.xs.update(g, t.xs[g]),
         t.views == z.views.update(g, t.views[g]),
 {
@@ -136,6 +137,7 @@ pub(super) proof fn lemma_work(
     q: Requests,
     s: Seq<int>,
     k: nat,
+    front: int,
     g: int,
     end: Option<Option<nat>>,
     z: Live,
@@ -144,8 +146,8 @@ pub(super) proof fn lemma_work(
     requires
         execute(l, p, b, q, s) == Some(z),
         fresh(z),
-        epochs::frontier(b, z.xs, k, g, end),
-        g < b.warps,
+        epochs::frontier(b, z.xs, k, front, end),
+        front <= g < b.warps,
         ({
             let x = z.xs[g];
             let w = x.group.warp;
@@ -166,7 +168,7 @@ pub(super) proof fn lemma_work(
         service(l, p, b, q, z, g) == Some(t),
         execute(l, p, b, q, s.push(g)) == Some(t),
         fresh(t),
-        epochs::frontier(b, t.xs, k, g, end),
+        epochs::frontier(b, t.xs, k, front, end),
         ({
             let x = z.xs[g];
             &&& t.xs == z.xs.update(
@@ -189,7 +191,7 @@ pub(super) proof fn lemma_work(
     hide(bits);
     hide(ideals);
     hide(words::advance);
-    lemma_selected(b, k, g, end, z);
+    epochs::lemma_peer(b, z.xs, k, front, end, g);
     let x = z.xs[g];
     let v = MatrixValues { packed: z.views[g], shared: ideals(z.seen, k) };
     let want = q((g, x.group.round));
@@ -197,7 +199,7 @@ pub(super) proof fn lemma_work(
     work::frame::lemma_frame(l, p, b, g, x, bits(z.seen, k), v, want, y);
     let t = service(l, p, b, q, z, g)->Some_0;
     lemma_commit(b, l, p, q, s, g, z, t);
-    epochs::lemma_regular(b, z.xs, k, g, end, t.xs[g]);
+    epochs::lemma_preserved(b, z.xs, k, front, end, t.xs);
     t
 }
 
@@ -249,6 +251,7 @@ pub(super) proof fn lemma_regular(
     q: Requests,
     s: Seq<int>,
     k: nat,
+    front: int,
     g: int,
     end: Option<Option<nat>>,
     z: Live,
@@ -257,14 +260,14 @@ pub(super) proof fn lemma_regular(
     requires
         execute(l, p, b, q, s) == Some(z),
         fresh(z),
-        epochs::frontier(b, z.xs, k, g, end),
-        g < b.warps,
+        epochs::frontier(b, z.xs, k, front, end),
+        front <= g < b.warps,
         grouped::advances(b.lines, joint::members(b.contexts, g), z.xs[g].group, w),
     ensures
         service(l, p, b, q, z, g) == Some(t),
         execute(l, p, b, q, s.push(g)) == Some(t),
         fresh(t),
-        epochs::frontier(b, t.xs, k, g, end),
+        epochs::frontier(b, t.xs, k, front, end),
         ({
             let x = z.xs[g];
             &&& t.xs == z.xs.update(
@@ -283,10 +286,10 @@ pub(super) proof fn lemma_regular(
     hide(step);
     hide(grouped::advances);
     hide(words::advance);
-    lemma_selected(b, k, g, end, z);
+    epochs::lemma_peer(b, z.xs, k, front, end, g);
     barrier::lemma_work(b, g, z.xs[g], w);
     let t = lemma_local(b, l, p, q, s, g, z);
-    epochs::lemma_regular(b, z.xs, k, g, end, t.xs[g]);
+    epochs::lemma_preserved(b, z.xs, k, front, end, t.xs);
     t
 }
 
