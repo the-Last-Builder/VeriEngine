@@ -1,9 +1,9 @@
-//! Exact integer registers and buffer-relative addresses for one thread.
+//! Exact integer registers, predicates and buffer-relative addresses for one thread.
 //! Pointers need not be aligned until a word access. No absolute base is chosen.
 use verikernel_model::effects::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
-use verikernel_model::launch::CoreParamDecl;
+use verikernel_model::launch::{CmpOp, CoreParamDecl};
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::domain::*;
@@ -23,6 +23,7 @@ enum Word {
 pub struct AddrBank {
     r: Vec<Option<u32>>,
     rd: Vec<Option<Word>>,
+    p: Vec<Option<bool>>,
 }
 
 spec fn valid(s: &OpSpec, w: Word) -> bool {
@@ -50,7 +51,7 @@ spec fn bases(s: &OpSpec, ctx: ThreadContext) -> bool {
         }
 }
 
-/// Exact projection, including uninitialized slots and both bank lengths.
+/// Exact projection, including uninitialized slots and all bank lengths.
 pub closed spec fn represented(
     s: &OpSpec,
     bank: &AddrBank,
@@ -59,6 +60,7 @@ pub closed spec fn represented(
 ) -> bool {
     &&& bank.r@.len() == pre.r.len()
     &&& bank.rd@.len() == pre.rd.len()
+    &&& bank.p@ == pre.p
     &&& forall|i: int|
         0 <= i < bank.r@.len() ==> match #[trigger] bank.r@[i] {
             Some(n) => pre.r[i] == Some(n as int),
@@ -82,12 +84,14 @@ pub proof fn lemma_frame(
         represented(s, bank, ctx, pre),
         post.r == pre.r,
         post.rd == pre.rd,
+        post.p == pre.p,
     ensures
         represented(s, bank, ctx, post),
 {
 }
 
-pub closed spec fn blank(bank: &AddrBank, r: u32, rd: u32) -> bool {
+pub closed spec fn blank(bank: &AddrBank, r: u32, rd: u32, p: u32) -> bool {
+    &&& bank.p@ == spec_uninit_preds(p)
     &&& bank.r@.len() == r
     &&& bank.rd@.len() == rd
     &&& forall|i: int| 0 <= i < r ==> #[trigger] bank.r@[i] == None
@@ -112,11 +116,13 @@ fn slots<T>(n: u32) -> (v: Vec<Option<T>>)
 }
 
 /// Allocate after checking the program's register budget.
-pub fn empty(r: u32, rd: u32) -> (bank: AddrBank)
+pub fn empty(r: u32, rd: u32, p: u32) -> (bank: AddrBank)
     ensures
-        blank(&bank, r, rd),
+        blank(&bank, r, rd, p),
 {
-    AddrBank { r: slots(r), rd: slots(rd) }
+    let preds = slots::<bool>(p);
+    assert(preds@ =~= spec_uninit_preds(p));
+    AddrBank { r: slots(r), rd: slots(rd), p: preds }
 }
 
 pub proof fn lemma_empty(
@@ -126,13 +132,51 @@ pub proof fn lemma_empty(
     pre: ThreadState,
     r: u32,
     rd: u32,
+    p: u32,
 )
     requires
-        blank(bank, r, rd),
+        blank(bank, r, rd, p),
+        pre.p == spec_uninit_preds(p),
         pre.r == spec_uninit_ints(r),
         pre.rd == spec_uninit_ints(rd),
     ensures
         represented(s, bank, ctx, pre),
+{
+}
+
+pub(super) closed spec fn predicate_value(bank: &AddrBank, reg: Pred) -> Option<bool> {
+    if reg.id < bank.p@.len() {
+        bank.p@[reg.id as int]
+    } else {
+        None
+    }
+}
+
+pub(super) fn predicate(bank: &AddrBank, reg: Pred) -> (out: Option<bool>)
+    ensures
+        out == predicate_value(bank, reg),
+{
+    if (reg.id as usize) < bank.p.len() {
+        bank.p[reg.id as usize]
+    } else {
+        None
+    }
+}
+
+pub(super) proof fn lemma_predicate(
+    s: &OpSpec,
+    bank: &AddrBank,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    reg: Pred,
+)
+    requires
+        represented(s, bank, ctx, pre),
+    ensures
+        match predicate_value(bank, reg) {
+            Some(bit) => spec_current_p(pre, reg) == Ok(bit),
+            None => spec_current_p(pre, reg) is Err,
+        },
 {
 }
 
@@ -352,6 +396,38 @@ fn write_rd(s: &OpSpec, bank: &mut AddrBank, dst: Reg64, w: Word) -> (ok: bool)
     true
 }
 
+fn compare(op: CmpOp, a: u32, b: u32) -> (bit: bool)
+    ensures
+        bit == spec_cmp(op, a as int, b as int),
+{
+    match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+    }
+}
+
+fn write_p(s: &OpSpec, bank: &mut AddrBank, dst: Pred, bit: bool) -> (ok: bool)
+    ensures
+        ok ==> dst.id < old(bank).p@.len(),
+        ok ==> forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
+            represented(s, old(bank), ctx, pre) ==> represented(
+                s,
+                final(bank),
+                ctx,
+                spec_set_p(pre, dst.id, bit),
+            ),
+{
+    if dst.id as usize >= bank.p.len() {
+        return false;
+    }
+    bank.p.set(dst.id as usize, Some(bit));
+    true
+}
+
 pub closed spec fn transfer(
     s: &OpSpec,
     before: &AddrBank,
@@ -366,7 +442,13 @@ pub closed spec fn transfer(
             let result = spec_exec_inst(inst, ctx, pre);
             &&& result is Ok
             &&& represented(s, after, ctx, result->Ok_0)
-            &&& result->Ok_0 == (ThreadState { r: result->Ok_0.r, rd: result->Ok_0.rd, ..pre })
+            &&& result->Ok_0 == (ThreadState {
+                r: result->Ok_0.r,
+                rd: result->Ok_0.rd,
+                p: result->Ok_0.p,
+                ..pre
+            })
+            &&& !(inst is SetpU32) ==> result->Ok_0.p == pre.p
         }
 }
 
@@ -400,6 +482,12 @@ pub(super) fn step(
                 return Err(Issue::Unresolved);
             };
             write_r(s, bank, *dst_r, n)
+        },
+        KernelInst::SetpU32 { dst_p, op, lhs_r, rhs_u32 } => {
+            let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
+                return Err(Issue::Unresolved);
+            };
+            write_p(s, bank, *dst_p, compare(*op, a, b))
         },
         KernelInst::AddU32 { dst_r, lhs_r, rhs_u32 } => {
             let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
@@ -490,7 +578,8 @@ pub proof fn lemma_step(
             &&& represented(s, after, ctx, post)
             &&& post.pc == pre.pc
             &&& post.scalar_ordinal == pre.scalar_ordinal
-            &&& post.f == pre.f && post.p == pre.p && post.h == pre.h && post.mem == pre.mem
+            &&& post.f == pre.f && post.h == pre.h && post.mem == pre.mem
+            &&& !(inst is SetpU32) ==> post.p == pre.p
         }),
 {
     hide(input_valid);
@@ -537,7 +626,8 @@ pub proof fn lemma_next(
             &&& represented(s, after, ctx, post)
             &&& post.pc == pre.pc + 1
             &&& post.scalar_ordinal == pre.scalar_ordinal
-            &&& post.f == pre.f && post.p == pre.p && post.h == pre.h && post.mem == pre.mem
+            &&& post.f == pre.f && post.h == pre.h && post.mem == pre.mem
+            &&& !(inst is SetpU32) ==> post.p == pre.p
         }),
 {
     lemma_step(s, before, after, inst, inp, params, ctx, mem, pre, v);
@@ -599,7 +689,7 @@ mod tests {
     #[test]
     fn partial_word_and_wrapping_offsets_do_not_resolve() {
         let s = vectors();
-        let mut bank = empty(0, 3);
+        let mut bank = empty(0, 3, 0);
         let advance = |imm64| AddU64Imm {
             dst_rd: BASE,
             lhs_rd: BASE,
@@ -640,7 +730,7 @@ mod tests {
     #[test]
     fn reuse_across_banks_and_both_add_orders() {
         let s = vectors();
-        let mut bank = empty(2, 3);
+        let mut bank = empty(2, 3, 0);
         let product = MulWideU32 {
             dst_rd: TMP,
             lhs_r: R,
@@ -759,7 +849,7 @@ mod tests {
     #[test]
     fn all_special_registers_use_the_supplied_fields() {
         let s = vectors();
-        let mut bank = empty(2, 0);
+        let mut bank = empty(2, 0, 0);
         let coords = ThreadCoords {
             tid_x: 32,
             tid_y: 1,
@@ -794,9 +884,106 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_predicates_compare_both_operand_forms_and_overwrite() {
+        let s = vectors();
+        let mut bank = empty(2, 0, 2);
+        let dst_p = Pred { id: 1 };
+        let other = Reg32 { id: 0 };
+        let imm = |val| U32Operand::Imm { val };
+        let run = |bank: &mut AddrBank, inst| step(&s, bank, unit_coords(), &inst).unwrap();
+        for (a, b) in [(0, u32::MAX), (u32::MAX, 0), (u32::MAX, u32::MAX)] {
+            for (dst_r, val) in [(R, a), (other, b)] {
+                run(
+                    &mut bank,
+                    MovU32 {
+                        dst_r,
+                        src_u32: imm(val),
+                    },
+                );
+            }
+            for (op, expected) in [
+                (CmpOp::Eq, a == b),
+                (CmpOp::Ne, a != b),
+                (CmpOp::Lt, a < b),
+                (CmpOp::Le, a <= b),
+                (CmpOp::Gt, a > b),
+                (CmpOp::Ge, a >= b),
+            ] {
+                for rhs_u32 in [imm(b), U32Operand::Reg { reg: other }] {
+                    run(
+                        &mut bank,
+                        SetpU32 {
+                            dst_p,
+                            op,
+                            lhs_r: R,
+                            rhs_u32,
+                        },
+                    );
+                    assert_eq!(predicate(&bank, dst_p), Some(expected));
+                    assert_eq!(predicate(&bank, Pred { id: 0 }), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn predicate_survives_wrapping_latch_and_unresolved_writes() {
+        let s = vectors();
+        let mut bank = empty(2, 0, 1);
+        let p = Pred { id: 0 };
+        let foreign = Pred { id: 1 };
+        let undef = Reg32 { id: 0 };
+        let imm = |val| U32Operand::Imm { val };
+        let set = |dst_p, lhs_r, rhs_u32| SetpU32 {
+            dst_p,
+            op: CmpOp::Eq,
+            lhs_r,
+            rhs_u32,
+        };
+        assert_eq!(predicate(&bank, p), None);
+        assert_eq!(predicate(&bank, foreign), None);
+        for inst in [
+            MovU32 {
+                dst_r: R,
+                src_u32: imm(u32::MAX),
+            },
+            set(p, R, imm(u32::MAX)),
+            AddU32 {
+                dst_r: R,
+                lhs_r: R,
+                rhs_u32: imm(1),
+            },
+        ] {
+            step(&s, &mut bank, unit_coords(), &inst).unwrap();
+        }
+        assert_eq!(bank.r[R.id as usize], Some(0));
+        assert_eq!(predicate(&bank, p), Some(true));
+        for inst in [
+            set(foreign, R, imm(1)),
+            set(p, undef, imm(1)),
+            set(p, R, U32Operand::Reg { reg: undef }),
+            set(
+                p,
+                R,
+                U32Operand::Reg {
+                    reg: Reg32 { id: 2 },
+                },
+            ),
+        ] {
+            assert_eq!(
+                step(&s, &mut bank, unit_coords(), &inst),
+                Err(Issue::Unresolved)
+            );
+            assert_eq!(predicate(&bank, p), Some(true));
+        }
+        step(&s, &mut bank, unit_coords(), &set(p, R, imm(u32::MAX))).unwrap();
+        assert_eq!(predicate(&bank, p), Some(false));
+    }
+
+    #[test]
     fn low_word_arithmetic_reads_all_sources_before_overwriting() {
         let s = vectors();
-        let mut bank = empty(2, 0);
+        let mut bank = empty(2, 0, 0);
         let reg = U32Operand::Reg { reg: R };
         let imm = |val| U32Operand::Imm { val };
         for (inst, expected) in [
@@ -882,7 +1069,7 @@ mod tests {
     #[test]
     fn missing_operands_are_not_zeros_or_unsupported_opcodes() {
         let s = vectors();
-        let mut bank = empty(2, 0);
+        let mut bank = empty(2, 0, 0);
         let undef = Reg32 { id: 0 };
         let one = U32Operand::Imm { val: 1 };
         step(
@@ -940,7 +1127,7 @@ mod tests {
     #[test]
     fn foreign_parameters_and_registers_are_not_rebound() {
         let s = vectors();
-        let mut bank = empty(1, 1);
+        let mut bank = empty(1, 1, 0);
         assert_eq!(
             step(
                 &s,

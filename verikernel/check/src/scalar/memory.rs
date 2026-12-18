@@ -290,7 +290,7 @@ mod tests {
                 output_tolerance: vec![],
             },
         };
-        let mut addr = address::empty(0, 4);
+        let mut addr = address::empty(0, 4, 0);
         for dst_rd in [INPUT, STATE, OUTPUT] {
             assert_eq!(
                 address::step(
