@@ -1,5 +1,6 @@
-//! Same barrier PC on a real backward branch. Changing the source of the
-//! comparison from zero to tid.x makes warp 1 return one iteration early.
+//! Same barrier PC on a real backward branch, with work on each lap.
+//! In the scalar control, comparing tid.x instead of zero makes warp 1
+//! return one iteration early.
 use super::*;
 use crate::launch::CmpOp;
 
@@ -26,7 +27,11 @@ spec fn program(split: bool) -> Seq<FlatPtxLine> {
             },
         },
         FlatPtxLine::Inst {
-            inst: KernelInst::MovU32 { dst_r: r, src_u32: U32Operand::Imm { val: 32 } },
+            inst: if split {
+                KernelInst::MovU32 { dst_r: r, src_u32: U32Operand::Imm { val: 32 } }
+            } else {
+                KernelInst::SmemBase { dst_r: r, region_id: 0 }
+            },
         },
         FlatPtxLine::BranchIf { pred: p, negated: false, target_label: 1 },
         FlatPtxLine::Ret,
@@ -96,11 +101,35 @@ spec fn path(split: bool, g: int) -> Seq<Local> {
     Seq::new(rounds_to_ret(split, g) + 1, |i: int| view(split, g, i))
 }
 
+// On the balanced path, supply a local base of 32 on each iteration.
+// The two calls have the same PC but different rounds and visit histories.
+spec fn block(base: ThreadContext, split: bool) -> Cta {
+    let b = example(base, program(split));
+    if split {
+        b
+    } else {
+        Cta {
+            work: |g: int, x: Local|
+                {
+                    if x == view(false, g, 4) {
+                        Some(view(false, g, 5).group.warp)
+                    } else if x == view(false, g, 9) {
+                        Some(view(false, g, 10).group.warp)
+                    } else {
+                        None
+                    }
+                },
+            ..b
+        }
+    }
+}
+
 proof fn scalar_fetch(base: ThreadContext, split: bool, g: int, i: int, l: int)
     requires
         0 <= g < 2,
         0 <= i < rounds_to_ret(split, g),
         i != 2 && i != 7,
+        split || (i != 4 && i != 9),
         0 <= l < 32,
     ensures
         ({
@@ -138,13 +167,13 @@ proof fn trace(base: ThreadContext, split: bool, g: int)
     requires
         0 <= g < 2,
     ensures
-        executable(example(base, program(split)), g, path(split, g)),
+        executable(block(base, split), g, path(split, g)),
 {
     hide(attempt);
     hide(spec_exec_inst);
     hide(ideal_step);
     hide(spec_step_mem_event);
-    let b = example(base, program(split));
+    let b = block(base, split);
     let c = members(b.contexts, g);
     geometry(base, program(split));
     let p = path(split, g);
@@ -152,15 +181,19 @@ proof fn trace(base: ThreadContext, split: bool, g: int)
     assert(p[0].group.warp.ideals =~= start(b.init).group.warp.ideals);
     assert(p[0].group.warp.traces =~= start(b.init).group.warp.traces);
     assert(p[0] == start(b.init));
-    assert forall|i: int| 0 <= i && i + 1 < p.len() implies #[trigger] step(b.lines, c, p[i]) == p[i
+    assert forall|i: int| 0 <= i && i + 1 < p.len() implies #[trigger] step(b, g, p[i]) == p[i
         + 1] by {
         let x = p[i];
         let y = p[i + 1];
         if i == 2 || i == 7 {
             assert(at_barrier(b.lines, c, x.group.warp));
-            lemma_arrival(b.lines, c, x);
-            assert(step(b.lines, c, x).group.warp.threads =~= y.group.warp.threads);
-            assert(step(b.lines, c, x).visits =~= y.visits);
+            lemma_arrival(b, g, x);
+            assert(step(b, g, x).group.warp.threads =~= y.group.warp.threads);
+            assert(step(b, g, x).visits =~= y.visits);
+        } else if !split && (i == 4 || i == 9) {
+            assert(at_work(b, g, x));
+            assert((b.work)(g, x) == Some(y.group.warp));
+            lemma_external(b, g, x);
         } else {
             assert forall|l: int| 0 <= l < 32 implies {
                 let s = #[trigger] x.group.warp.threads[l];
@@ -173,7 +206,7 @@ proof fn trace(base: ThreadContext, split: bool, g: int)
                 scalar_fetch(base, split, g, i, l);
             }
             assert(rounds::ordinary(b.lines, c, i as nat, x.group.warp, y.group.warp));
-            lemma_work(b.lines, c, x, y.group.warp);
+            lemma_work(b, g, x, y.group.warp);
         }
     }
     assert(terminal(b.lines, c, p.last().group.warp));
@@ -186,7 +219,7 @@ proof fn first_lap(base: ThreadContext, split: bool, n: nat) -> (s: Seq<int>)
         n <= 6,
     ensures
         ({
-            let b = example(base, program(split));
+            let b = block(base, split);
             &&& admissible(b, s)
             &&& run(b, s).len() == 2
             &&& forall|g: int| 0 <= g < 2 ==> #[trigger] run(b, s)[g] == view(split, g, n as int)
@@ -197,7 +230,7 @@ proof fn first_lap(base: ThreadContext, split: bool, n: nat) -> (s: Seq<int>)
     hide(at_barrier);
     hide(terminal);
     hide(lane);
-    let b = example(base, program(split));
+    let b = block(base, split);
     geometry(base, program(split));
     trace(base, split, 0);
     trace(base, split, 1);
@@ -221,7 +254,7 @@ proof fn first_lap(base: ThreadContext, split: bool, n: nat) -> (s: Seq<int>)
 proof fn second_visit(base: ThreadContext, split: bool) -> (s: Seq<int>)
     ensures
         ({
-            let b = example(base, program(split));
+            let b = block(base, split);
             let xs = run(b, s);
             &&& admissible(b, s) && xs.len() == 2
             &&& xs[0] == view(split, 0, 8) && xs[1] == view(split, 1, 6)
@@ -232,7 +265,7 @@ proof fn second_visit(base: ThreadContext, split: bool) -> (s: Seq<int>)
     hide(step);
     hide(terminal);
     hide(lane);
-    let b = example(base, program(split));
+    let b = block(base, split);
     let s = first_lap(base, split, 6);
     geometry(base, program(split));
     trace(base, split, 0);
@@ -254,7 +287,7 @@ proof fn repeated_release(base: ThreadContext) {
     hide(terminal);
     hide(lane);
     hide(run);
-    let b = example(base, program(false));
+    let b = block(base, false);
     geometry(base, program(false));
     trace(base, false, 0);
     trace(base, false, 1);
@@ -289,9 +322,7 @@ proof fn premature_return(base: ThreadContext) {
     let c = members(b.contexts, 1);
     assert(x == path(true, 1).last());
     assert(terminal(b.lines, c, x.group.warp));
-    if at_barrier(b.lines, c, x.group.warp) {
-        lemma_arrival(b.lines, c, x);
-    }
+    lemma_ret(b, 1, x);
     let t = s.push(1);
     let xs = run(b, t);
     assert(xs[1].group.status is Retired);

@@ -6,8 +6,8 @@ verus! {
 
 /// One ready state per fetch, including the final Ret. Every intervening
 /// transition is local dispatch on the preceding reached state. In
-/// particular this is a premise about the actual pre-release operands;
-/// independently predicted future memory or asynchronous outcomes do not fit.
+/// particular the same response function sees the same reached local as
+/// in `run`. Physical validity of these responses is a separate obligation.
 pub open spec fn executable(b: Cta, g: int, path: Seq<Local>) -> bool {
     let c = members(b.contexts, g);
     &&& path.len() > 0 && path[0] == start(b.init)
@@ -17,7 +17,7 @@ pub open spec fn executable(b: Cta, g: int, path: Seq<Local>) -> bool {
             x.group.status is Ready && x.group.round == i
         }
     &&& forall|i: int|
-        0 <= i && i + 1 < path.len() ==> #[trigger] step(b.lines, c, path[i]) == path[i + 1]
+        0 <= i && i + 1 < path.len() ==> #[trigger] step(b, g, path[i]) == path[i + 1]
     &&& terminal(b.lines, c, path.last().group.warp)
 }
 
@@ -55,7 +55,7 @@ proof fn lemma_step(b: Cta, g: int, path: Seq<Local>, x: Local)
         x.group.status is Ready,
     ensures
         ({
-            let y = step(b.lines, members(b.contexts, g), x);
+            let y = step(b, g, x);
             &&& tracks(path, y)
             &&& if x.group.round + 1 < path.len() {
                 y.group.status is Ready && y.group.round == x.group.round + 1
@@ -65,17 +65,12 @@ proof fn lemma_step(b: Cta, g: int, path: Seq<Local>, x: Local)
         }),
 {
     hide(terminal);
-    hide(advances);
-    hide(at_barrier);
-    let c = members(b.contexts, g);
+    hide(step);
     assert(x == path[x.group.round as int]);
     if x.group.round + 1 < path.len() {
-        assert(step(b.lines, c, path[x.group.round as int]) == path[x.group.round as int + 1]);
+        assert(step(b, g, path[x.group.round as int]) == path[x.group.round as int + 1]);
     } else {
-        assert(terminal(b.lines, c, x.group.warp));
-        if at_barrier(b.lines, c, x.group.warp) {
-            lemma_arrival(b.lines, c, x);
-        }
+        lemma_ret(b, g, x);
     }
 }
 
@@ -92,9 +87,10 @@ proof fn lemma_prefix(b: Cta, g: int, path: Seq<Local>, i: int)
 {
     hide(attempt);
     hide(at_barrier);
+    hide(at_work);
     if i + 1 < path.len() {
         lemma_prefix(b, g, path, i + 1);
-        assert(step(b.lines, members(b.contexts, g), path[i]) == path[i + 1]);
+        assert(step(b, g, path[i]) == path[i + 1]);
         assert forall|k: int| 0 <= k < path[i].visits.len() implies (#[trigger] path[i].visits[k])
             == path.last().visits[k] by {
             assert(path[i].visits[k] == path[i + 1].visits[k]);
@@ -207,7 +203,7 @@ pub proof fn lemma_services(b: Cta, paths: Seq<Seq<Local>>, s: Seq<int>)
         let g = s.last();
         lemma_services(b, paths, prior);
         lemma_step(b, g, paths[g], before[g]);
-        assert(xs[g] == step(b.lines, members(b.contexts, g), before[g]));
+        assert(xs[g] == step(b, g, before[g]));
         assert(gs =~= groups(before).update(g, xs[g].group));
         lemma_charge(groups(before), g, xs[g].group, b.warps);
         assert forall|i: int| 0 <= i < b.warps implies tracks(paths[i], #[trigger] xs[i]) by {

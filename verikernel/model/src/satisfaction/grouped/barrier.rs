@@ -14,6 +14,9 @@ pub ghost struct Cta {
     pub contexts: Seq<ThreadContext>,
     pub init: ThreadState,
     pub warps: nat,
+    /// A local response for the fetched work instruction, not evidence of
+    /// its physical legality. The consumer must justify the returned warp.
+    pub work: spec_fn(int, Local) -> Option<WarpState>,
 }
 
 /// The expected width is fixed before any service, not inferred from the
@@ -44,6 +47,7 @@ pub proof fn lemma_launch(
     choices: spec_fn(nat, nat) -> int,
     mem: Map<int, int>,
     cta: nat,
+    work: spec_fn(int, Local) -> Option<WarpState>,
 ) -> (b: Cta)
     requires
         grid_geometry(l),
@@ -54,6 +58,7 @@ pub proof fn lemma_launch(
         b.lines == kernel_lines(p),
         b.init == spec_initial_state_for_program(p, mem),
         b.warps * 32 == l.block[0],
+        b.work == work,
         forall|t: int|
             0 <= t < l.block[0] ==> {
                 let c = #[trigger] b.contexts[t];
@@ -72,6 +77,7 @@ pub proof fn lemma_launch(
         contexts: all.subrange(first as int, (first + n) as int),
         init: spec_initial_state_for_program(p, mem),
         warps: n / 32,
+        work,
     };
     assert forall|t: int| 0 <= t < n implies {
         let c = #[trigger] b.contexts[t];
@@ -114,8 +120,25 @@ pub open spec fn at_barrier(lines: Seq<FlatPtxLine>, c: Seq<ThreadContext>, w: W
     &&& lines[w.threads[0].pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync })
 }
 
+/// Only the selected physical warp's uniform, well-formed fetch can
+/// request a response. This says nothing about operands or memory views.
+pub open spec fn at_work(b: Cta, g: int, x: Local) -> bool {
+    let w = x.group.warp;
+    &&& fixed(b) && 0 <= g < b.warps && x.group.status is Ready
+    &&& rounds::full(w) && crate::warp::warp_ready(b.lines, w.threads)
+    &&& match b.lines[w.threads[0].pc as int] {
+        FlatPtxLine::Inst { inst } => {
+            inst is SmemBase || inst is CvtRnBf16x2F32 || inst is LdMatrixX4B16
+                || inst is StMatrixX4B16 || inst is MmaSyncBf16M16N8K16
+        },
+        _ => false,
+    }
+}
+
 /// Unpaced local dispatch. Only `run` may select a warp for CTA service.
-pub open spec fn step(lines: Seq<FlatPtxLine>, c: Seq<ThreadContext>, x: Local) -> Local {
+pub open spec fn step(b: Cta, g: int, x: Local) -> Local {
+    let lines = b.lines;
+    let c = members(b.contexts, g);
     let w = x.group.warp;
     if at_barrier(lines, c, w) {
         let threads = Seq::new(32, |l: int| spec_with_pc(w.threads[l], w.threads[l].pc + 1));
@@ -123,6 +146,12 @@ pub open spec fn step(lines: Seq<FlatPtxLine>, c: Seq<ThreadContext>, x: Local) 
             group: Group { round: x.group.round + 1, warp: WarpState { threads, ..w }, ..x.group },
             visits: x.visits.push(w.threads[0].pc),
         }
+    } else if at_work(b, g, x) {
+        let group = match (b.work)(g, x) {
+            Some(warp) => Group { round: x.group.round + 1, warp, ..x.group },
+            None => Group { status: Status::Fault, ..x.group },
+        };
+        Local { group, ..x }
     } else {
         Local { group: attempt(lines, c, x.group), ..x }
     }
@@ -130,18 +159,20 @@ pub open spec fn step(lines: Seq<FlatPtxLine>, c: Seq<ThreadContext>, x: Local) 
 
 /// Even one lane fetching BarSync rules out retirement and ordinary work.
 /// A partial or otherwise malformed warp cannot bypass the wait as work.
-pub proof fn lemma_no_bypass(lines: Seq<FlatPtxLine>, c: Seq<ThreadContext>, x: Local, l: int)
+pub proof fn lemma_no_bypass(b: Cta, g: int, x: Local, l: int)
     requires
-        rounds::full(x.group.warp) && c.len() == 32,
+        rounds::full(x.group.warp) && members(b.contexts, g).len() == 32,
         0 <= l < 32,
-        x.group.warp.threads[l].pc < lines.len(),
-        lines[x.group.warp.threads[l].pc as int] == (FlatPtxLine::Inst {
+        x.group.warp.threads[l].pc < b.lines.len(),
+        b.lines[x.group.warp.threads[l].pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::BarSync,
         }),
     ensures
-        !terminal(lines, c, x.group.warp),
-        forall|post: WarpState| !(#[trigger] advances(lines, c, x.group, post)),
-        !at_barrier(lines, c, x.group.warp) ==> step(lines, c, x) == (Local {
+        !at_work(b, g, x),
+        !terminal(b.lines, members(b.contexts, g), x.group.warp),
+        forall|post: WarpState|
+            !(#[trigger] advances(b.lines, members(b.contexts, g), x.group, post)),
+        !at_barrier(b.lines, members(b.contexts, g), x.group.warp) ==> step(b, g, x) == (Local {
             group: Group { status: Status::Fault, ..x.group },
             ..x
         }),
@@ -149,10 +180,12 @@ pub proof fn lemma_no_bypass(lines: Seq<FlatPtxLine>, c: Seq<ThreadContext>, x: 
     hide(ideal_step);
     hide(spec_step_mem_event);
     hide(spec_exec_inst);
+    let lines = b.lines;
+    let c = members(b.contexts, g);
     let w = x.group.warp;
     lemma_unsupported_inst_faults(KernelInst::BarSync, c[l], w.threads[l]);
     assert(spec_step(lines, c[l], w.threads[l]) is Faulted);
-    if shuffle::shuffle_step(lines, w.threads) is Some {
+    if at_work(b, g, x) || shuffle::shuffle_step(lines, w.threads) is Some {
         assert(w.threads[l].pc == w.threads[0].pc);
     }
     assert forall|post: WarpState| !(#[trigger] advances(lines, c, x.group, post)) by {
@@ -164,16 +197,19 @@ pub proof fn lemma_no_bypass(lines: Seq<FlatPtxLine>, c: Seq<ThreadContext>, x: 
 
 /// Not a scalar instruction or a shuffle. All lanes consume this exact
 /// fetch and no choice, register, byte, ideal value or access event changes.
-pub proof fn lemma_arrival(lines: Seq<FlatPtxLine>, c: Seq<ThreadContext>, x: Local)
+pub proof fn lemma_arrival(b: Cta, g: int, x: Local)
     requires
         x.group.status is Ready,
-        at_barrier(lines, c, x.group.warp),
+        at_barrier(b.lines, members(b.contexts, g), x.group.warp),
     ensures
-        !terminal(lines, c, x.group.warp),
-        forall|post: WarpState| !(#[trigger] advances(lines, c, x.group, post)),
+        !at_work(b, g, x),
+        !terminal(b.lines, members(b.contexts, g), x.group.warp),
+        forall|post: WarpState|
+            !(#[trigger] advances(b.lines, members(b.contexts, g), x.group, post)),
         ({
+            let lines = b.lines;
             let w = x.group.warp;
-            let y = step(lines, c, x);
+            let y = step(b, g, x);
             let post = y.group.warp;
             &&& y.group.status is Ready && y.group.round == x.group.round + 1
             &&& y.visits == x.visits.push(w.threads[0].pc)
@@ -193,18 +229,65 @@ pub proof fn lemma_arrival(lines: Seq<FlatPtxLine>, c: Seq<ThreadContext>, x: Lo
     hide(attempt);
     hide(terminal);
     hide(advances);
-    lemma_no_bypass(lines, c, x, 0);
+    lemma_no_bypass(b, g, x, 0);
+}
+
+/// Responses can supply only the next snapshot, never service accounting,
+/// history, a retry or an alternative to a scalar or shuffle round.
+pub proof fn lemma_external(b: Cta, g: int, x: Local)
+    requires
+        at_work(b, g, x),
+    ensures
+        !at_barrier(b.lines, members(b.contexts, g), x.group.warp),
+        !terminal(b.lines, members(b.contexts, g), x.group.warp),
+        forall|post: WarpState|
+            !(#[trigger] advances(b.lines, members(b.contexts, g), x.group, post)),
+        step(b, g, x).visits == x.visits,
+        step(b, g, x).group == match (b.work)(g, x) {
+            Some(warp) => Group { round: x.group.round + 1, warp, status: Status::Ready },
+            None => Group { status: Status::Fault, ..x.group },
+        },
+{
+    hide(attempt);
+    hide(spec_exec_inst);
+    hide(ideal_step);
+    hide(spec_step_mem_event);
+    let c = members(b.contexts, g);
+    let w = x.group.warp;
+    let s = w.threads[0];
+    lemma_unsupported_inst_faults(b.lines[s.pc as int]->Inst_inst, c[0], s);
+    assert(spec_step(b.lines, c[0], s) is Faulted);
+    assert forall|post: WarpState| !(#[trigger] advances(b.lines, c, x.group, post)) by {
+        if rounds::ordinary(b.lines, c, x.group.round, w, post) {
+            assert(spec_step(b.lines, c[0], s) is Next);
+        }
+    }
+}
+
+pub proof fn lemma_ret(b: Cta, g: int, x: Local)
+    requires
+        terminal(b.lines, members(b.contexts, g), x.group.warp),
+    ensures
+        !at_work(b, g, x),
+        step(b, g, x) == (Local { group: Group { status: Status::Retired, ..x.group }, ..x }),
+{
+    hide(advances);
+    hide(spec_exec_inst);
+    let s = x.group.warp.threads[0];
+    assert(spec_step(b.lines, members(b.contexts, g)[0], s) is Terminated);
+    assert(b.lines[s.pc as int] is Ret);
 }
 
 /// Ordinary and shuffle rounds remain the existing physical and ideal
 /// transitions. They cannot consume a barrier, nor fabricate an arrival.
-pub proof fn lemma_work(lines: Seq<FlatPtxLine>, c: Seq<ThreadContext>, x: Local, w: WarpState)
+pub proof fn lemma_work(b: Cta, g: int, x: Local, w: WarpState)
     requires
         x.group.status is Ready,
-        advances(lines, c, x.group, w),
+        advances(b.lines, members(b.contexts, g), x.group, w),
     ensures
-        !at_barrier(lines, c, x.group.warp),
-        step(lines, c, x) == (Local {
+        !at_work(b, g, x),
+        !at_barrier(b.lines, members(b.contexts, g), x.group.warp),
+        step(b, g, x) == (Local {
             group: Group { round: x.group.round + 1, warp: w, status: Status::Ready },
             ..x
         }),
@@ -213,9 +296,14 @@ pub proof fn lemma_work(lines: Seq<FlatPtxLine>, c: Seq<ThreadContext>, x: Local
     hide(ideal_step);
     hide(spec_step_mem_event);
     hide(shuffle::ideal_shuffle_step);
+    let lines = b.lines;
+    let c = members(b.contexts, g);
     let pre = x.group.warp;
     if at_barrier(lines, c, pre) {
-        lemma_arrival(lines, c, x);
+        lemma_arrival(b, g, x);
+    }
+    if at_work(b, g, x) {
+        lemma_external(b, g, x);
     }
     if shuffle::shuffle_step(lines, pre.threads) is Some {
         lemma_unsupported_inst_faults(
@@ -293,7 +381,7 @@ pub open spec fn run(b: Cta, s: Seq<int>) -> Seq<Local>
         let xs = run(b, s.drop_last());
         let g = s.last();
         if eligible(b, xs, g) {
-            xs.update(g, step(b.lines, members(b.contexts, g), xs[g]))
+            xs.update(g, step(b, g, xs[g]))
         } else {
             xs
         }
@@ -316,10 +404,7 @@ pub proof fn lemma_extend(b: Cta, s: Seq<int>, g: int)
         eligible(b, run(b, s), g),
     ensures
         admissible(b, s.push(g)),
-        run(b, s.push(g)) == run(b, s).update(
-            g,
-            step(b.lines, members(b.contexts, g), run(b, s)[g]),
-        ),
+        run(b, s.push(g)) == run(b, s).update(g, step(b, g, run(b, s)[g])),
 {
     hide(step);
     assert(s.push(g).drop_last() =~= s);
@@ -360,6 +445,7 @@ proof fn lemma_origin(b: Cta, s: Seq<int>, h: int, k: int) -> (i: int)
 {
     hide(attempt);
     hide(at_barrier);
+    hide(at_work);
     hide(fixed);
     assert(s.len() > 0);
     let prior = s.drop_last();
@@ -393,7 +479,7 @@ pub proof fn lemma_release_order(b: Cta, s: Seq<int>, j: int, k: int, h: int) ->
             &&& eligible(b, run(b, s.take(i)), h)
             &&& x.visits.len() == k && x.group.warp.threads[0].pc == pc
             &&& at_barrier(b.lines, members(b.contexts, h), x.group.warp)
-            &&& run(b, s.take(i + 1))[h] == step(b.lines, members(b.contexts, h), x)
+            &&& run(b, s.take(i + 1))[h] == step(b, h, x)
         }),
 {
     hide(step);
