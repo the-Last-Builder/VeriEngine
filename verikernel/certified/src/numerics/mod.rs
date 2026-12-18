@@ -12,6 +12,7 @@ mod mma_step;
 mod mul_op;
 pub(crate) mod rat;
 mod rounded_spec;
+pub mod rounding;
 
 pub use add_op::err_add_unrounded;
 pub use certify::certify_affine_bound;
