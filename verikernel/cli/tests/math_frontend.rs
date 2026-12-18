@@ -32,13 +32,13 @@ use verikernel_cli::math_frontend::{
 };
 use verimath_model::CoreDy;
 use verimath_model::opspec::{
-    Access, Expr, Extent, Mode, OutputDef, Storage, TolerancePolicy, ToleranceScale,
+    Access, Expr, Extent, Mode, OutputDef, Storage, TolerancePolicy, ToleranceScale, ValueId,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 // Minimal slice-copy fixture: `&[f64]` binds rank-one F32 input buffer 0 (`x`), literal `x[0]`
-// lowers to `Expr::Read { buf: 0, index: IntLit(0) }`, and the manifest produces one `OutputDef`
+// lowers to a `Read` of buffer 0 using the earlier `IntLit(0)`, and the manifest produces one `OutputDef`
 // targeting buffer 1 (`y`) with zero bounded tolerance, exact-algebraic mode and default effects.
 #[test]
 fn copy_freezes_one_f32_read_with_zero_bounded_tolerance() -> TestResult {
@@ -60,10 +60,23 @@ fn copy_freezes_one_f32_read_with_zero_bounded_tolerance() -> TestResult {
         assert_eq!(buffer.value_range, None);
         assert_eq!(buffer.elem_invariant, None);
     }
-    assert!(matches!(spec.math.outputs.as_slice(),
-        [OutputDef { target: 1, body: Expr::Read { buf: 0, index } }]
-            if matches!(**index, Expr::IntLit { int_val: 0 })
+    assert!(matches!(
+        spec.math.outputs.as_slice(),
+        [OutputDef {
+            target: 1,
+            body: ValueId { node: 1, output: 0 }
+        }]
     ));
+    assert_eq!(
+        spec.math.nodes,
+        [
+            Expr::IntLit { int_val: 0 },
+            Expr::Read {
+                buf: 0,
+                index: ValueId { node: 0, output: 0 }
+            },
+        ]
+    );
     assert_eq!(spec.numerics.mode, Mode::ExactAlgebraic);
     assert_eq!(spec.numerics.min_acc_dtype, Storage::F32);
     assert!(spec.numerics.require_finite);
@@ -467,6 +480,56 @@ fn rustc_accepts(label: &str, fixture: &str) -> TestResult {
 fn feature_example_freezes_all_four_dimensions() -> TestResult {
     let manifest = manifest_from_json(FEATURE_MANIFEST)?;
     let frozen = freeze_ok(FEATURE_SOURCE, &manifest)?;
+    // Projection alone cannot detect a nonzero result slot, forward edge,
+    // or a lost shared operand in a generated tuple guard.
+    let spec = frozen.spec();
+    let nodes = &spec.math.nodes;
+    let mut uses = vec![0usize; nodes.len()];
+    let mut record = |id: ValueId, limit: usize| {
+        assert_eq!(id.output, 0);
+        assert!((id.node as usize) < limit);
+        uses[id.node as usize] += 1;
+    };
+    for (position, node) in nodes.iter().enumerate() {
+        let mut edge = |id| record(id, position);
+        match *node {
+            Expr::Read { index, .. } => edge(index),
+            Expr::Unary { arg, .. } | Expr::Cast { arg, .. } | Expr::Quantize { arg, .. } => {
+                edge(arg)
+            }
+            Expr::Decode { bits, .. } => edge(bits),
+            Expr::Binary { lhs, rhs, .. } => [lhs, rhs].into_iter().for_each(edge),
+            Expr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => [cond, then_expr, else_expr].into_iter().for_each(edge),
+            Expr::Reduce { lo, hi, body, .. } => [lo, hi, body].into_iter().for_each(edge),
+            Expr::Fold { init, lo, hi, step } => [init, lo, hi, step].into_iter().for_each(edge),
+            Expr::Let { value, body } => [value, body].into_iter().for_each(edge),
+            Expr::BoolLit { .. }
+            | Expr::IntLit { .. }
+            | Expr::RealLit { .. }
+            | Expr::Dim { .. }
+            | Expr::Scalar { .. }
+            | Expr::Coord { .. }
+            | Expr::Local { .. }
+            | Expr::Length { .. } => (),
+        }
+    }
+    for &root in &spec.domain.constraints {
+        record(root, nodes.len());
+    }
+    for output in &spec.math.outputs {
+        record(output.body, nodes.len());
+    }
+    assert!(uses.iter().all(|&count| count > 0));
+    assert!(
+        nodes
+            .iter()
+            .zip(uses)
+            .any(|(expr, count)| matches!(expr, Expr::Local { depth: 1 }) && count >= 3)
+    );
     let value = frozen.to_json_value();
 
     assert_eq!(value["dim_names"], json!(["m", "n", "k", "p"]));
@@ -772,6 +835,42 @@ fn fold_scan_and_let_binder_depths_are_exact() -> TestResult {
             "op": "sub",
             "lhs": {"kind": "local", "depth": 2},
             "rhs": {"kind": "local", "depth": 0}
+        })
+    );
+    Ok(())
+}
+
+// The ignored scalar argument is still evaluated. The matrix argument
+// consumes no slot; the second scalar is under one Let, and the column
+// initializer inside the helper is under a further row Let.
+#[test]
+fn nested_helper_keeps_strict_arguments_and_tuple_scopes() -> TestResult {
+    let manifest = manifest_from_json(MATRIX_MANIFEST)?;
+    let frozen = freeze_ok(
+        r#"
+        fn f(a: &Matrix) -> f64 {
+            sum(0..a.rows(), |k| pick(a[k], a, k))
+        }
+        fn pick(unused: f64, a: &Matrix, pos: i64) -> f64 {
+            a[(pos + 1, pos)]
+        }
+    "#,
+        &manifest,
+    )?;
+    assert_eq!(
+        frozen.to_json_value()["math"]["outputs"][0]["body"]["body"],
+        json!({
+            "kind": "let",
+            "value": { "kind": "read", "buf": 0, "index": { "kind": "local", "depth": 0 } },
+            "body": {
+                "kind": "let",
+                "value": { "kind": "local", "depth": 1 },
+                "body": tuple_read(0, json!({
+                    "kind": "binary", "op": "add",
+                    "lhs": { "kind": "local", "depth": 0 },
+                    "rhs": { "kind": "int", "value": 1 }
+                }), json!({ "kind": "local", "depth": 1 }))
+            }
         })
     );
     Ok(())

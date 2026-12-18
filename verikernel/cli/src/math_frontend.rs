@@ -19,7 +19,7 @@
 //!
 //! To audit a formula, start at `freeze_op_spec`. `prepare_manifest` fixes IDs and
 //! policies before any body is read. `freeze_parsed` collects signatures, then follows
-//! constraint and output functions through `Translator` to build scalar `Expr` trees.
+//! constraint and output functions through `Translator` into one table of scalar `Expr` nodes.
 //! Compare the result with `expr_sort` and `eval_expr` in `verimath/model/src/opspec/expr.rs`:
 //! `syn` supplies syntax, not Rust name resolution, type inference or execution semantics.
 //! In particular, `i64` and `f64` in signatures denote mathematical integers and reals;
@@ -41,7 +41,7 @@ use verimath_model::CoreValueRange;
 use verimath_model::opspec::{
     Access, BinaryOp, BufferDecl, DimBound, Domain, Effects, Expr, Extent, Math, Mode, Numerics,
     OpSpec, OutputDef, ReduceKind, ScalarDecl, Storage, TolerancePolicy, ToleranceScale, UnaryOp,
-    Uniqueness,
+    Uniqueness, ValueId,
 };
 
 /// One fail-closed frontend diagnostic at a named function and construct site.
@@ -523,11 +523,11 @@ fn extent_json(extent: &Extent) -> Value {
     }
 }
 
-// Render the lowered tree, including generated Lets and guards. This match
-// covers model variants, not a list of allowed source forms: for example,
-// reduce_name can print Product, but translate_sum builds only Sum.
-fn expr_json(expr: &Expr) -> Value {
-    match expr {
+// Expand shared edges only for the inspection projection. FrozenOpSpec owns
+// the table and all roots; only Translator creates IDs, always for output 0.
+fn expr_json(nodes: &[Expr], id: &ValueId) -> Value {
+    let child = |edge: &ValueId| expr_json(nodes, edge);
+    match &nodes[id.node as usize] {
         Expr::BoolLit { bool_val } => json!({"kind": "bool", "value": bool_val}),
         Expr::IntLit { int_val } => json!({"kind": "int", "value": int_val}),
         Expr::RealLit { real_val } => {
@@ -537,7 +537,7 @@ fn expr_json(expr: &Expr) -> Value {
         Expr::Scalar { id } => json!({"kind": "scalar", "id": id}),
         Expr::Coord { axis } => json!({"kind": "coord", "axis": axis}),
         Expr::Local { depth } => json!({"kind": "local", "depth": depth}),
-        Expr::Read { buf, index } => json!({"kind": "read", "buf": buf, "index": expr_json(index)}),
+        Expr::Read { buf, index } => json!({"kind": "read", "buf": buf, "index": child(index)}),
         Expr::Length { buf, axis } => json!({"kind": "length", "buf": buf, "axis": axis}),
         Expr::If {
             cond,
@@ -545,12 +545,12 @@ fn expr_json(expr: &Expr) -> Value {
             else_expr,
         } => json!({
             "kind": "if",
-            "cond": expr_json(cond),
-            "then": expr_json(then_expr),
-            "else": expr_json(else_expr),
+            "cond": child(cond),
+            "then": child(then_expr),
+            "else": child(else_expr),
         }),
         Expr::Unary { unary_op, arg } => {
-            json!({"kind": "unary", "op": unary_name(*unary_op), "arg": expr_json(arg)})
+            json!({"kind": "unary", "op": unary_name(*unary_op), "arg": child(arg)})
         }
         Expr::Binary {
             binary_op,
@@ -559,36 +559,36 @@ fn expr_json(expr: &Expr) -> Value {
         } => json!({
             "kind": "binary",
             "op": binary_name(*binary_op),
-            "lhs": expr_json(lhs),
-            "rhs": expr_json(rhs),
+            "lhs": child(lhs),
+            "rhs": child(rhs),
         }),
         Expr::Cast { to, arg } => {
-            json!({"kind": "cast", "to": storage_name(*to), "arg": expr_json(arg)})
+            json!({"kind": "cast", "to": storage_name(*to), "arg": child(arg)})
         }
         Expr::Quantize { to, arg } => {
-            json!({"kind": "quantize", "to": storage_name(*to), "arg": expr_json(arg)})
+            json!({"kind": "quantize", "to": storage_name(*to), "arg": child(arg)})
         }
         Expr::Decode { from, bits } => json!({
             "kind": "from_bits",
             "from": storage_name(*from),
-            "bits": expr_json(bits),
+            "bits": child(bits),
         }),
         Expr::Reduce { kind, lo, hi, body } => json!({
             "kind": "reduce",
             "reduce": reduce_name(*kind),
-            "lo": expr_json(lo),
-            "hi": expr_json(hi),
-            "body": expr_json(body),
+            "lo": child(lo),
+            "hi": child(hi),
+            "body": child(body),
         }),
         Expr::Fold { init, lo, hi, step } => json!({
             "kind": "fold",
-            "init": expr_json(init),
-            "lo": expr_json(lo),
-            "hi": expr_json(hi),
-            "step": expr_json(step),
+            "init": child(init),
+            "lo": child(lo),
+            "hi": child(hi),
+            "step": child(step),
         }),
         Expr::Let { value, body } => {
-            json!({"kind": "let", "value": expr_json(value), "body": expr_json(body)})
+            json!({"kind": "let", "value": child(value), "body": child(body)})
         }
     }
 }
@@ -701,7 +701,14 @@ impl FrozenOpSpec {
                 })
             })
             .collect();
-        let constraints: Vec<Value> = self.spec.domain.constraints.iter().map(expr_json).collect();
+        let nodes = &self.spec.math.nodes;
+        let constraints: Vec<Value> = self
+            .spec
+            .domain
+            .constraints
+            .iter()
+            .map(|id| expr_json(nodes, id))
+            .collect();
         let outputs: Vec<Value> = self
             .spec
             .math
@@ -716,7 +723,7 @@ impl FrozenOpSpec {
                 json!({
                     "target": output.target,
                     "target_name": target_name,
-                    "body": expr_json(&output.body),
+                    "body": expr_json(nodes, &output.body),
                 })
             })
             .collect();
@@ -2432,7 +2439,6 @@ enum GlobalBinding {
     Buffer(BufferBinding),
 }
 
-#[derive(Clone)]
 struct Frame {
     name: Option<String>,
     sort: ValueSort,
@@ -2441,7 +2447,7 @@ struct Frame {
     extent: Option<ExtentIr>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Env {
     // Only frames contribute to de Bruijn depth: Local(0) means the innermost
     // binder, not the first declaration. Coord refers to an output axis and
@@ -2531,6 +2537,7 @@ struct Translator<'a> {
     manifest: &'a PreparedManifest,
     functions: &'a BTreeMap<String, FunctionInfo>,
     items: &'a BTreeMap<String, &'a syn::ItemFn>,
+    nodes: Vec<Expr>,
     errors: Vec<FrontendError>,
     // The stack detects cycles on this expansion path. The set remembers all
     // visits for the unused-function check, not for memoizing helper bodies.
@@ -2539,6 +2546,34 @@ struct Translator<'a> {
 }
 
 impl<'a> Translator<'a> {
+    // Operands come only from earlier pushes into this same table. Check
+    // the index before appending so a full table can never wrap to node 0.
+    fn push(&mut self, expr: Expr) -> Option<ValueId> {
+        let Ok(node) = u32::try_from(self.nodes.len()) else {
+            self.error(
+                None,
+                "math nodes",
+                "expression exceeds the u32 node ID capacity",
+            );
+            return None;
+        };
+        self.nodes.push(expr);
+        Some(ValueId { node, output: 0 })
+    }
+
+    fn emit(&mut self, sort: ValueSort, expr: Expr) -> Option<(ValueSort, ValueId)> {
+        Some((sort, self.push(expr)?))
+    }
+
+    // Wrap from the inside out. Each initializer is evaluated strictly,
+    // under all earlier bindings, even if the body never uses its value.
+    fn bind(&mut self, values: &[ValueId], mut body: ValueId) -> Option<ValueId> {
+        for &value in values.iter().rev() {
+            body = self.push(Expr::Let { value, body })?;
+        }
+        Some(body)
+    }
+
     fn error(&mut self, function: Option<&str>, site: &str, message: impl Into<String>) {
         self.errors.push(FrontendError {
             function: function.map(str::to_owned),
@@ -2689,19 +2724,19 @@ impl<'a> Translator<'a> {
         lit: &syn::Lit,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         match lit {
-            syn::Lit::Bool(value) => Some((
+            syn::Lit::Bool(value) => self.emit(
                 ValueSort::Bool,
                 Expr::BoolLit {
                     bool_val: value.value,
                 },
-            )),
+            ),
             syn::Lit::Int(int) => {
                 let suffix = int.suffix();
                 if suffix.is_empty() || suffix == "i64" {
                     match int.base10_parse::<i64>() {
-                        Ok(value) => Some((ValueSort::Int, Expr::IntLit { int_val: value })),
+                        Ok(value) => self.emit(ValueSort::Int, Expr::IntLit { int_val: value }),
                         Err(_) => {
                             self.error(
                                 Some(function),
@@ -2716,7 +2751,9 @@ impl<'a> Translator<'a> {
                     // before using normalized base-ten digits, which erase that detail.
                     match int.base10_digits().parse::<f64>() {
                         Ok(value) if value.is_finite() => match f64_to_dy_exact(value) {
-                            Some(real_val) => Some((ValueSort::Real, Expr::RealLit { real_val })),
+                            Some(real_val) => {
+                                self.emit(ValueSort::Real, Expr::RealLit { real_val })
+                            }
                             None => {
                                 self.error(
                                     Some(function),
@@ -2763,7 +2800,7 @@ impl<'a> Translator<'a> {
                 }
                 match float.base10_parse::<f64>() {
                     Ok(value) if value.is_finite() => match f64_to_dy_exact(value) {
-                        Some(real_val) => Some((ValueSort::Real, Expr::RealLit { real_val })),
+                        Some(real_val) => self.emit(ValueSort::Real, Expr::RealLit { real_val }),
                         None => {
                             self.error(
                                 Some(function),
@@ -2802,7 +2839,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         match expr {
             syn::Expr::Lit(expr_lit) => {
                 self.reject_attrs(&expr_lit.attrs, function, site, "literal");
@@ -2811,9 +2848,11 @@ impl<'a> Translator<'a> {
             syn::Expr::Path(expr_path) => {
                 self.reject_attrs(&expr_path.attrs, function, site, "path expression");
                 match self.resolve_single_path(expr_path, env, function, site)? {
-                    ResolvedValue::Local { depth, sort, .. } => Some((sort, Expr::Local { depth })),
-                    ResolvedValue::Coord { axis } => Some((ValueSort::Int, Expr::Coord { axis })),
-                    ResolvedValue::Scalar { id, sort } => Some((sort, Expr::Scalar { id })),
+                    ResolvedValue::Local { depth, sort } => self.emit(sort, Expr::Local { depth }),
+                    ResolvedValue::Coord { axis } => {
+                        self.emit(ValueSort::Int, Expr::Coord { axis })
+                    }
+                    ResolvedValue::Scalar { id, sort } => self.emit(sort, Expr::Scalar { id }),
                     ResolvedValue::Buffer(_) => {
                         self.error(
                             Some(function),
@@ -2911,25 +2950,18 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         self.reject_attrs(&expr_unary.attrs, function, site, "unary expression");
         let inner = self.translate_scalar_expr(&expr_unary.expr, env, function, site);
         match &expr_unary.op {
             syn::UnOp::Neg(_) => match inner {
-                Some((ValueSort::Int, arg)) => Some((
-                    ValueSort::Int,
+                Some((sort @ (ValueSort::Int | ValueSort::Real), arg)) => self.emit(
+                    sort,
                     Expr::Unary {
                         unary_op: UnaryOp::Neg,
-                        arg: Box::new(arg),
+                        arg,
                     },
-                )),
-                Some((ValueSort::Real, arg)) => Some((
-                    ValueSort::Real,
-                    Expr::Unary {
-                        unary_op: UnaryOp::Neg,
-                        arg: Box::new(arg),
-                    },
-                )),
+                ),
                 Some((sort, _)) => {
                     self.error(
                         Some(function),
@@ -2944,13 +2976,13 @@ impl<'a> Translator<'a> {
                 None => None,
             },
             syn::UnOp::Not(_) => match inner {
-                Some((ValueSort::Bool, arg)) => Some((
+                Some((ValueSort::Bool, arg)) => self.emit(
                     ValueSort::Bool,
                     Expr::Unary {
                         unary_op: UnaryOp::Not,
-                        arg: Box::new(arg),
+                        arg,
                     },
-                )),
+                ),
                 Some((sort, _)) => {
                     self.error(
                         Some(function),
@@ -2985,7 +3017,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         self.reject_attrs(&expr_binary.attrs, function, site, "binary expression");
         // Translate and type-check both operands even for && and ||. Keep
         // their order: eval_expr can skip the right operand when the left
@@ -3082,14 +3114,14 @@ impl<'a> Translator<'a> {
             );
             return None;
         }
-        Some((
+        self.emit(
             sort,
             Expr::Binary {
                 binary_op: op,
-                lhs: Box::new(left_expr),
-                rhs: Box::new(right_expr),
+                lhs: left_expr,
+                rhs: right_expr,
             },
-        ))
+        )
     }
 
     fn translate_if(
@@ -3098,7 +3130,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         self.reject_attrs(&expr_if.attrs, function, site, "`if` expression");
         let cond = if matches!(expr_if.cond.as_ref(), syn::Expr::Let(_)) {
             self.error(
@@ -3169,14 +3201,14 @@ impl<'a> Translator<'a> {
             );
             return None;
         }
-        Some((
+        self.emit(
             then_sort,
             Expr::If {
-                cond: Box::new(cond),
-                then_expr: Box::new(then_expr),
-                else_expr: Box::new(else_expr),
+                cond,
+                then_expr,
+                else_expr,
             },
-        ))
+        )
     }
 
     fn resolve_buffer_receiver(
@@ -3244,7 +3276,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         self.reject_attrs(&expr_index.attrs, function, site, "index expression");
         let binding =
             self.resolve_buffer_receiver(&expr_index.expr, env, function, site, "indexing")?;
@@ -3317,20 +3349,56 @@ impl<'a> Translator<'a> {
                 );
                 return None;
             }
-            matrix_index(binding.id, row?, col?)
+            self.matrix_index(binding.id, row?, col?)?
         } else {
             index_part(&expr_index.index, env)?
         };
         if !matches!(binding.access, Access::In | Access::InOut) {
             return None;
         }
-        Some((
+        self.emit(
             binding.element_sort,
             Expr::Read {
                 buf: binding.id,
-                index: Box::new(flat),
+                index: flat,
             },
-        ))
+        )
+    }
+
+    // A flat Read alone would alias (0, width) to (1, 0). Guard each axis
+    // in the expression, not the input domain, and use -1 for an invalid tuple.
+    fn matrix_index(&mut self, buf: u32, row: ValueId, col: ValueId) -> Option<ValueId> {
+        // Share both locals between the bounds and offset only inside the
+        // two generated Lets. The column initializer sees a different scope.
+        let i = self.push(Expr::Local { depth: 1 })?;
+        let j = self.push(Expr::Local { depth: 0 })?;
+        let rows = self.push(Expr::Length { buf, axis: 0 })?;
+        let cols = self.push(Expr::Length { buf, axis: 1 })?;
+        let zero = self.push(Expr::IntLit { int_val: 0 })?;
+        let mut binary = |binary_op, lhs, rhs| {
+            self.push(Expr::Binary {
+                binary_op,
+                lhs,
+                rhs,
+            })
+        };
+        let mut in_bounds = |index, length| {
+            let lower = binary(BinaryOp::Le, zero, index)?;
+            let upper = binary(BinaryOp::Lt, index, length)?;
+            binary(BinaryOp::And, lower, upper)
+        };
+        let row_ok = in_bounds(i, rows)?;
+        let col_ok = in_bounds(j, cols)?;
+        let cond = binary(BinaryOp::And, row_ok, col_ok)?;
+        let offset = binary(BinaryOp::Mul, i, cols)?;
+        let then_expr = binary(BinaryOp::Add, offset, j)?;
+        let else_expr = self.push(Expr::IntLit { int_val: -1 })?;
+        let index = self.push(Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+        })?;
+        self.bind(&[row, col], index)
     }
 
     // Length queries use the declared shape, not a tensor element. Even a
@@ -3341,7 +3409,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         self.reject_attrs(&call.attrs, function, site, "method call");
         let method = call.method.to_string();
         if call.turbofish.is_some() {
@@ -3392,13 +3460,13 @@ impl<'a> Translator<'a> {
             );
             return None;
         }
-        Some((
+        self.emit(
             ValueSort::Int,
             Expr::Length {
                 buf: binding.id,
                 axis,
             },
-        ))
+        )
     }
 
     // For shape matching, replace each query with its declared extent tree.
@@ -3499,7 +3567,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<Expr> {
+    ) -> Option<ValueId> {
         self.reject_attrs(&local.attrs, function, "local binding", "`let` binding");
         if let Err(err) = local.modifiers.require_empty() {
             self.error(
@@ -3591,7 +3659,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         let start_frames = env.frames.len();
         let start_errors = self.errors.len();
         let Some((tail, statements)) = block.stmts.split_last() else {
@@ -3654,17 +3722,8 @@ impl<'a> Translator<'a> {
         if self.errors.len() > start_errors {
             return None;
         }
-        let (sort, mut expr) = tail_result?;
-        // Wrap from the inside out. The first initializer becomes the outermost
-        // Let, enclosing every later initializer and the tail, exactly as when
-        // we assigned their Local depths. An unused initializer still evaluates.
-        for value in let_values.into_iter().rev() {
-            expr = Expr::Let {
-                value: Box::new(value),
-                body: Box::new(expr),
-            };
-        }
-        Some((sort, expr))
+        let (sort, expr) = tail_result?;
+        Some((sort, self.bind(&let_values, expr)?))
     }
 
     // Both endpoints live outside the callback. Check integer sorts here,
@@ -3678,7 +3737,7 @@ impl<'a> Translator<'a> {
         function: &str,
         site: &str,
         primitive: &str,
-    ) -> Option<(Expr, Expr)> {
+    ) -> Option<(ValueId, ValueId)> {
         let syn::Expr::Range(range) = expr else {
             self.error(
                 Some(function),
@@ -3755,7 +3814,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         let CallbackContract {
             label,
             expected_sorts,
@@ -3902,7 +3961,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         let start_errors = self.errors.len();
         let args: Vec<&syn::Expr> = call.args.iter().collect();
         if args.len() != 2 {
@@ -3955,15 +4014,15 @@ impl<'a> Translator<'a> {
             return None;
         }
         let ((lo, hi), (sort, body)) = (range??, callback??);
-        Some((
+        self.emit(
             sort,
             Expr::Reduce {
                 kind: ReduceKind::Sum,
-                lo: Box::new(lo),
-                hi: Box::new(hi),
-                body: Box::new(body),
+                lo,
+                hi,
+                body,
             },
-        ))
+        )
     }
 
     // Both names denote the final scalar accumulator, not a sequence of
@@ -3976,7 +4035,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         let start_errors = self.errors.len();
         let args: Vec<&syn::Expr> = call.args.iter().collect();
         if args.len() != 3 {
@@ -4050,15 +4109,15 @@ impl<'a> Translator<'a> {
             );
             return None;
         }
-        Some((
+        self.emit(
             init_sort,
             Expr::Fold {
-                init: Box::new(init_expr),
-                lo: Box::new(lo),
-                hi: Box::new(hi),
-                step: Box::new(body_expr),
+                init: init_expr,
+                lo,
+                hi,
+                step: body_expr,
             },
-        ))
+        )
     }
 
     fn translate_free_call(
@@ -4069,47 +4128,34 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         let start_errors = self.errors.len();
-        let args: Vec<&syn::Expr> = call.args.iter().collect();
         let arity = free.arity();
-        if args.len() != arity {
+        if call.args.len() != arity {
             self.error(
                 Some(function),
                 site,
-                format!("`{name}` expects {arity} argument(s), got {}", args.len()),
+                format!(
+                    "`{name}` expects {arity} argument(s), got {}",
+                    call.args.len()
+                ),
             );
         }
-        let mut translated = Vec::new();
-        for argument in &args {
-            translated.push(self.translate_scalar_expr(argument, env, function, site));
+        // Builtins are unary or binary. Still visit every supplied argument
+        // in source order so bad arity doesn't hide independent diagnostics.
+        let mut args = call.args.iter();
+        let first = args
+            .next()
+            .and_then(|arg| self.translate_scalar_expr(arg, env, function, site));
+        let second = args
+            .next()
+            .and_then(|arg| self.translate_scalar_expr(arg, env, function, site));
+        for extra in args {
+            let _ = self.translate_scalar_expr(extra, env, function, site);
         }
-        if self.errors.len() > start_errors || args.len() != arity {
+        if self.errors.len() > start_errors {
             return None;
         }
-        let mut typed: Vec<(ValueSort, Expr)> = Vec::new();
-        for value in translated {
-            typed.push(value?);
-        }
-        let unary = |sort: ValueSort, expr: Expr, op: UnaryOp| {
-            Some((
-                sort,
-                Expr::Unary {
-                    unary_op: op,
-                    arg: Box::new(expr),
-                },
-            ))
-        };
-        let binary = |sort: ValueSort, lhs: Expr, rhs: Expr, op: BinaryOp| {
-            Some((
-                sort,
-                Expr::Binary {
-                    binary_op: op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-            ))
-        };
         let expect_same_numeric = |this: &mut Self, sort: ValueSort, expected: &str| {
             if matches!(sort, ValueSort::Int | ValueSort::Real) {
                 true
@@ -4127,14 +4173,20 @@ impl<'a> Translator<'a> {
         };
         match free {
             FreeCall::Abs => {
-                let (sort, expr) = typed_args(&mut typed)?;
+                let (sort, expr) = first?;
                 if !expect_same_numeric(self, sort, "`abs`") {
                     return None;
                 }
-                unary(sort, expr, UnaryOp::Abs)
+                self.emit(
+                    sort,
+                    Expr::Unary {
+                        unary_op: UnaryOp::Abs,
+                        arg: expr,
+                    },
+                )
             }
             FreeCall::Floor => {
-                let (sort, expr) = typed_args(&mut typed)?;
+                let (sort, expr) = first?;
                 if sort != ValueSort::Real {
                     self.error(
                         Some(function),
@@ -4146,10 +4198,16 @@ impl<'a> Translator<'a> {
                     );
                     return None;
                 }
-                unary(ValueSort::Int, expr, UnaryOp::Floor)
+                self.emit(
+                    ValueSort::Int,
+                    Expr::Unary {
+                        unary_op: UnaryOp::Floor,
+                        arg: expr,
+                    },
+                )
             }
             FreeCall::ToReal => {
-                let (sort, expr) = typed_args(&mut typed)?;
+                let (sort, expr) = first?;
                 if sort != ValueSort::Int {
                     self.error(
                         Some(function),
@@ -4161,12 +4219,18 @@ impl<'a> Translator<'a> {
                     );
                     return None;
                 }
-                unary(ValueSort::Real, expr, UnaryOp::ToReal)
+                self.emit(
+                    ValueSort::Real,
+                    Expr::Unary {
+                        unary_op: UnaryOp::ToReal,
+                        arg: expr,
+                    },
+                )
             }
             FreeCall::ToInt => {
                 // Like floor, this maps Real to Int. Unlike floor, eval_unary
                 // requires an integral value: to_int(1.5) is undefined, not 1.
-                let (sort, expr) = typed_args(&mut typed)?;
+                let (sort, expr) = first?;
                 if sort != ValueSort::Real {
                     self.error(
                         Some(function),
@@ -4178,7 +4242,13 @@ impl<'a> Translator<'a> {
                     );
                     return None;
                 }
-                unary(ValueSort::Int, expr, UnaryOp::ToInt)
+                self.emit(
+                    ValueSort::Int,
+                    Expr::Unary {
+                        unary_op: UnaryOp::ToInt,
+                        arg: expr,
+                    },
+                )
             }
             // Emit a mathematical operation, not a call to a host math library.
             // A real operand suffices for translation, not for definedness:
@@ -4193,7 +4263,7 @@ impl<'a> Translator<'a> {
             | FreeCall::Cos
             | FreeCall::Log
             | FreeCall::Rsqrt => {
-                let (sort, expr) = typed_args(&mut typed)?;
+                let (sort, expr) = first?;
                 if sort != ValueSort::Real {
                     self.error(
                         Some(function),
@@ -4218,11 +4288,17 @@ impl<'a> Translator<'a> {
                     FreeCall::Rsqrt => UnaryOp::Rsqrt,
                     _ => return None,
                 };
-                unary(ValueSort::Real, expr, op)
+                self.emit(
+                    ValueSort::Real,
+                    Expr::Unary {
+                        unary_op: op,
+                        arg: expr,
+                    },
+                )
             }
             FreeCall::Min | FreeCall::Max => {
-                let (left_sort, left_expr) = typed_args(&mut typed)?;
-                let (right_sort, right_expr) = typed_args(&mut typed)?;
+                let (left_sort, lhs) = first?;
+                let (right_sort, rhs) = second?;
                 if !expect_same_numeric(self, left_sort, &format!("`{name}`"))
                     || !expect_same_numeric(self, right_sort, &format!("`{name}`"))
                 {
@@ -4245,11 +4321,18 @@ impl<'a> Translator<'a> {
                 } else {
                     BinaryOp::Max
                 };
-                binary(left_sort, left_expr, right_expr, op)
+                self.emit(
+                    left_sort,
+                    Expr::Binary {
+                        binary_op: op,
+                        lhs,
+                        rhs,
+                    },
+                )
             }
             FreeCall::FloorDiv | FreeCall::FloorMod => {
-                let (left_sort, left_expr) = typed_args(&mut typed)?;
-                let (right_sort, right_expr) = typed_args(&mut typed)?;
+                let (left_sort, lhs) = first?;
+                let (right_sort, rhs) = second?;
                 if left_sort != ValueSort::Int || right_sort != ValueSort::Int {
                     self.error(
                         Some(function),
@@ -4267,40 +4350,47 @@ impl<'a> Translator<'a> {
                 } else {
                     BinaryOp::Mod
                 };
-                binary(ValueSort::Int, left_expr, right_expr, op)
+                self.emit(
+                    ValueSort::Int,
+                    Expr::Binary {
+                        binary_op: op,
+                        lhs,
+                        rhs,
+                    },
+                )
             }
             // Keep three questions separate: Cast returns a rounded real value
             // even for integer storage; Quantize returns the integer code;
             // FreeCall::FromBits lowers to Expr::Decode with the storage's element
             // sort. Checking the argument sort does not establish a valid encoding.
             FreeCall::Cast(storage) => {
-                let (sort, expr) = typed_args(&mut typed)?;
+                let (sort, expr) = first?;
                 if !expect_same_numeric(self, sort, &format!("`{name}`")) {
                     return None;
                 }
-                Some((
+                self.emit(
                     ValueSort::Real,
                     Expr::Cast {
                         to: storage,
-                        arg: Box::new(expr),
+                        arg: expr,
                     },
-                ))
+                )
             }
             FreeCall::Quantize(storage) => {
-                let (sort, expr) = typed_args(&mut typed)?;
+                let (sort, expr) = first?;
                 if !expect_same_numeric(self, sort, &format!("`{name}`")) {
                     return None;
                 }
-                Some((
+                self.emit(
                     ValueSort::Int,
                     Expr::Quantize {
                         to: storage,
-                        arg: Box::new(expr),
+                        arg: expr,
                     },
-                ))
+                )
             }
             FreeCall::FromBits(storage) => {
-                let (sort, expr) = typed_args(&mut typed)?;
+                let (sort, expr) = first?;
                 if sort != ValueSort::Int {
                     self.error(
                         Some(function),
@@ -4312,13 +4402,13 @@ impl<'a> Translator<'a> {
                     );
                     return None;
                 }
-                Some((
+                self.emit(
                     storage_sort(storage),
                     Expr::Decode {
                         from: storage,
-                        bits: Box::new(expr),
+                        bits: expr,
                     },
-                ))
+                )
             }
         }
     }
@@ -4330,7 +4420,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         self.reached.insert(name.to_owned());
         if self.active_calls.iter().any(|active| active == name) {
             self.error(
@@ -4378,7 +4468,7 @@ impl<'a> Translator<'a> {
         // aliases its argument's declaration (same ID, access and shape) and
         // consumes no Local slot. Each scalar argument gets one generated Let.
         let mut buffer_args: BTreeMap<String, BufferBinding> = BTreeMap::new();
-        let mut scalar_args: Vec<Expr> = Vec::new();
+        let mut scalar_args = Vec::new();
         let mut scalar_index = 0usize;
         for (index, param) in signature.params.iter().enumerate() {
             let label = format!("argument {} of `{name}`", index + 1);
@@ -4409,10 +4499,8 @@ impl<'a> Translator<'a> {
                 // scalar Lets. In h(k + 1, a, k) inside a sum, buffer a adds
                 // no slot: the first k has depth 0 and the second 1.
                 // Unnamed frames shift references without exposing formals.
-                let mut shifted_env = env.clone();
-                shifted_env.push_dummy(scalar_index);
-                let translated =
-                    self.translate_scalar_expr(argument, &mut shifted_env, function, site);
+                env.push_dummy(scalar_index);
+                let translated = self.translate_scalar_expr(argument, env, function, site);
                 env.truncate_frames(base_frames);
                 if let Some((sort, expr)) = translated {
                     if sort != param.sort {
@@ -4461,7 +4549,7 @@ impl<'a> Translator<'a> {
         if self.errors.len() > start_errors {
             return None;
         }
-        let (body_sort, mut expr) = body?;
+        let (body_sort, expr) = body?;
         if body_sort != signature.return_sort {
             self.error(
                 Some(name),
@@ -4477,13 +4565,7 @@ impl<'a> Translator<'a> {
         // Bind the first scalar outermost. This preserves call-by-value
         // definedness: even if a helper ignores a scalar parameter, an invalid
         // Read passed for it must still invalidate the call when evaluated.
-        for argument in scalar_args.into_iter().rev() {
-            expr = Expr::Let {
-                value: Box::new(argument),
-                body: Box::new(expr),
-            };
-        }
-        Some((signature.return_sort, expr))
+        Some((signature.return_sort, self.bind(&scalar_args, expr)?))
     }
 
     fn translate_call(
@@ -4492,7 +4574,7 @@ impl<'a> Translator<'a> {
         env: &mut Env,
         function: &str,
         site: &str,
-    ) -> Option<(ValueSort, Expr)> {
+    ) -> Option<(ValueSort, ValueId)> {
         self.reject_attrs(&call.attrs, function, site, "function call");
         let syn::Expr::Path(expr_path) = call.func.as_ref() else {
             self.error(
@@ -4632,7 +4714,7 @@ impl<'a> Translator<'a> {
         output_sort: ValueSort,
         function: &str,
         site: &str,
-    ) -> Option<Expr> {
+    ) -> Option<ValueId> {
         match expr {
             syn::Expr::Paren(paren) => {
                 self.reject_attrs(&paren.attrs, function, site, "parenthesized expression");
@@ -4828,7 +4910,7 @@ impl<'a> Translator<'a> {
         output_sort: ValueSort,
         function: &str,
         site: &str,
-    ) -> Option<Expr> {
+    ) -> Option<ValueId> {
         let start_frames = env.frames.len();
         let start_errors = self.errors.len();
         let Some((tail, statements)) = block.stmts.split_last() else {
@@ -4894,14 +4976,7 @@ impl<'a> Translator<'a> {
         if self.errors.len() > start_errors {
             return None;
         }
-        let mut expr = tail_result?;
-        for value in let_values.into_iter().rev() {
-            expr = Expr::Let {
-                value: Box::new(value),
-                body: Box::new(expr),
-            };
-        }
-        Some(expr)
+        self.bind(&let_values, tail_result?)
     }
 
     // Manifest roots bind parameters by name, not by argument position as
@@ -5040,7 +5115,7 @@ impl<'a> Translator<'a> {
         }
     }
 
-    fn translate_entry_constraint(&mut self, function_name: &str) -> Option<Expr> {
+    fn translate_entry_constraint(&mut self, function_name: &str) -> Option<ValueId> {
         self.reached.insert(function_name.to_owned());
         let info = self.functions.get(function_name).cloned()?;
         let item = self.items.get(function_name).copied()?;
@@ -5087,7 +5162,7 @@ impl<'a> Translator<'a> {
         let mut env = self.build_entry_env(function_name, &info)?;
         let target_dtype = self.manifest.buffer_dtypes[buffer_id as usize];
         let output_sort = storage_sort(target_dtype);
-        // Both forms produce one scalar Expr. The matrix callback can refer
+        // Both forms produce one scalar root. The matrix callback can refer
         // to Coord; a scalar root has no coordinates in scope, so applying its
         // body at every target coordinate broadcasts the same value.
         let body = if info.return_sort == ValueSort::Matrix {
@@ -5171,46 +5246,6 @@ impl<'a> Translator<'a> {
     }
 }
 
-// A flat Read alone would alias (0, width) to (1, 0). Keep both bounds in the
-// expression, not the input domain: an invalid tuple must yield an undefined Read.
-fn matrix_index(buf: u32, row: Expr, col: Expr) -> Expr {
-    let binary = |binary_op, lhs, rhs| Expr::Binary {
-        binary_op,
-        lhs: Box::new(lhs),
-        rhs: Box::new(rhs),
-    };
-    let local = |depth| Expr::Local { depth };
-    let length = |axis| Expr::Length { buf, axis };
-    let in_bounds = |depth, axis| {
-        binary(
-            BinaryOp::And,
-            binary(BinaryOp::Le, Expr::IntLit { int_val: 0 }, local(depth)),
-            binary(BinaryOp::Lt, local(depth), length(axis)),
-        )
-    };
-    // Inside both Lets, depth 1 is the row (axis 0) and depth 0 the column
-    // (axis 1). Test lower bounds too: (1, -1) would otherwise name the
-    // preceding row's last element. -1 as a flat index is outside every
-    // shape, so eval_expr rejects the enclosing Read if this path is taken.
-    let valid = binary(BinaryOp::And, in_bounds(1, 0), in_bounds(0, 1));
-    let flat = binary(
-        BinaryOp::Add,
-        binary(BinaryOp::Mul, local(1), length(1)),
-        local(0),
-    );
-    Expr::Let {
-        value: Box::new(row),
-        body: Box::new(Expr::Let {
-            value: Box::new(col),
-            body: Box::new(Expr::If {
-                cond: Box::new(valid),
-                then_expr: Box::new(flat),
-                else_expr: Box::new(Expr::IntLit { int_val: -1 }),
-            }),
-        }),
-    }
-}
-
 fn strip_parens(expr: &syn::Expr) -> &syn::Expr {
     match expr {
         syn::Expr::Paren(paren) if paren.attrs.is_empty() => strip_parens(&paren.expr),
@@ -5253,14 +5288,6 @@ fn bin_op_text(op: &syn::BinOp) -> &'static str {
     }
 }
 
-fn typed_args(args: &mut Vec<(ValueSort, Expr)>) -> Option<(ValueSort, Expr)> {
-    if args.is_empty() {
-        None
-    } else {
-        Some(args.remove(0))
-    }
-}
-
 // A helper can be expanded from several roots. Keep the first occurrence
 // of each diagnostic in traversal order, not the sorted order of the set.
 fn deduplicate_errors(errors: Vec<FrontendError>) -> Vec<FrontendError> {
@@ -5287,11 +5314,12 @@ fn freeze_parsed(
     if !errors.is_empty() {
         return Err(deduplicate_errors(errors));
     }
-    let (constraints, outputs, errors) = {
+    let (constraints, nodes, outputs, errors) = {
         let mut translator = Translator {
             manifest: &manifest,
             functions: &functions,
             items: &items,
+            nodes: Vec::new(),
             errors: Vec::new(),
             active_calls: Vec::new(),
             reached: BTreeSet::new(),
@@ -5321,7 +5349,7 @@ fn freeze_parsed(
                 });
             }
         }
-        (constraints, outputs, translator.errors)
+        (constraints, translator.nodes, outputs, translator.errors)
     };
     if !errors.is_empty() {
         return Err(deduplicate_errors(errors));
@@ -5349,7 +5377,7 @@ fn freeze_parsed(
             buffers,
             constraints,
         },
-        math: Math { outputs },
+        math: Math { nodes, outputs },
         numerics: manifest.numerics,
         effects: manifest.effects,
     };
