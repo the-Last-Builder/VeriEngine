@@ -7,6 +7,8 @@
 //! including a single thread, pointer parameters and no tensor maps or shared regions.
 use vstd::prelude::*;
 
+pub mod placement;
+
 verus! {
 
 /// Supported NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120`/`sm_120a`) targets.
