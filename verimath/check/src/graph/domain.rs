@@ -1,4 +1,4 @@
-//! Static, independently sized F32 vectors. Old-value ranges require readable
+//! Static, independently sized F32 and BF16 vectors. Old-value ranges require readable
 //! access; other effects, output definitions and policies are checked separately.
 use crate::numerics::*;
 use verimath_model::number::*;
@@ -12,8 +12,8 @@ use vstd::prelude::*;
 
 verus! {
 
-pub open spec fn static_f32_buffer(b: &BufferDecl) -> bool {
-    &&& b.dtype == Storage::F32
+pub open spec fn vector_buffer(b: &BufferDecl) -> bool {
+    &&& b.dtype is F32 || b.dtype is Bf16
     &&& match b.value_range {
         Some(r) => real_dy(r.lo) <= 0real <= real_dy(r.hi),
         None => true,
@@ -26,7 +26,7 @@ pub open spec fn static_f32_buffer(b: &BufferDecl) -> bool {
 
 /// Both buffer IDs and element indices fit in u32, including the last
 /// index of a vector of length 2^32.
-pub open spec fn static_f32(s: &OpSpec) -> bool {
+pub open spec fn static_vectors(s: &OpSpec) -> bool {
     &&& s.domain.dims@.len() == 0
     &&& s.domain.scalars@.len() == 0
     &&& s.domain.constraints@.len() == 0
@@ -34,22 +34,39 @@ pub open spec fn static_f32(s: &OpSpec) -> bool {
     &&& forall|bid: int|
         0 <= bid < s.domain.buffers@.len() ==> {
             let b = #[trigger] &s.domain.buffers@[bid];
-            &&& static_f32_buffer(b)
+            &&& vector_buffer(b)
             &&& b.value_range is Some ==> readable_buffer(s, bid)
         }
 }
 
-/// False means unsupported, not that the specification is invalid.
-pub fn supports_static_f32(s: &OpSpec) -> (ok: bool)
+/// The physical F32-only path is a strict specialization. A mixed vector
+/// domain is usable by mathematical projection, not by that physical path.
+pub open spec fn static_f32(s: &OpSpec) -> bool {
+    &&& static_vectors(s)
+    &&& forall|i: int|
+        0 <= i < s.domain.buffers@.len() ==> (#[trigger] s.domain.buffers@[i]).dtype == Storage::F32
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorDomain {
+    F32,
+    WithBf16,
+    Unsupported,
+}
+
+/// Inspect each declaration once. Unsupported does not mean invalid.
+pub fn vector_domain(s: &OpSpec) -> (out: VectorDomain)
     ensures
-        ok == static_f32(s),
+        (out !is Unsupported) == static_vectors(s),
+        (out is F32) == static_f32(s),
 {
     let d = &s.domain;
     if !d.dims.is_empty() || !d.scalars.is_empty() || !d.constraints.is_empty()
         || d.buffers.len() as u64 > 4294967296u64 {
-        return false;
+        return VectorDomain::Unsupported;
     }
     let mut i = 0;
+    let mut full = true;
     while i < d.buffers.len()
         invariant
             d == &s.domain,
@@ -57,17 +74,20 @@ pub fn supports_static_f32(s: &OpSpec) -> (ok: bool)
             d.scalars@.len() == 0,
             d.constraints@.len() == 0,
             i <= d.buffers.len() <= 4294967296,
+            full == (forall|j: int|
+                0 <= j < i ==> (#[trigger] d.buffers@[j]).dtype == Storage::F32),
             forall|j: int|
                 0 <= j < i ==> {
                     let b = #[trigger] &d.buffers@[j];
-                    &&& static_f32_buffer(b)
+                    &&& vector_buffer(b)
                     &&& b.value_range is Some ==> readable_buffer(s, j)
                 },
         decreases d.buffers.len() - i,
     {
         let b = &d.buffers[i];
-        if !matches!(b.dtype, Storage::F32) || b.elem_invariant.is_some() || b.shape.len() != 1 {
-            return false;
+        if !matches!(b.dtype, Storage::F32 | Storage::Bf16) || b.elem_invariant.is_some()
+            || b.shape.len() != 1 {
+            return VectorDomain::Unsupported;
         }
         if let Some(r) = &b.value_range {
             proof {
@@ -79,25 +99,30 @@ pub fn supports_static_f32(s: &OpSpec) -> (ok: bool)
             }
             if r.lo.m > 0 || r.hi.m < 0 || i >= s.effects.access.len()
                 || !matches!(s.effects.access[i], Access::In | Access::InOut) {
-                return false;
+                return VectorDomain::Unsupported;
             }
         }
         match &b.shape[0] {
             Extent::Const { val } => {
                 if *val == 0 || *val > 4294967296u64 {
-                    return false;
+                    return VectorDomain::Unsupported;
                 }
             },
-            _ => return false,
+            _ => return VectorDomain::Unsupported,
         }
+        full = full && matches!(b.dtype,Storage::F32);
         i += 1;
     }
-    true
+    if full {
+        VectorDomain::F32
+    } else {
+        VectorDomain::WithBf16
+    }
 }
 
-pub open spec fn static_f32_len(s: &OpSpec, bid: int) -> int
+pub open spec fn vector_len(s: &OpSpec, bid: int) -> int
     recommends
-        static_f32(s),
+        static_vectors(s),
         0 <= bid < s.domain.buffers@.len(),
 {
     s.domain.buffers@[bid].shape@[0]->Const_val as int
@@ -105,24 +130,24 @@ pub open spec fn static_f32_len(s: &OpSpec, bid: int) -> int
 
 /// The declared extent fixes the shape even for an Out buffer without
 /// initial contents, and does not depend on any input validity premise.
-pub proof fn lemma_static_f32_shape(s: &OpSpec, inp: &InputState, bid: int)
+pub proof fn lemma_vector_shape(s: &OpSpec, inp: &InputState, bid: int)
     requires
-        static_f32(s),
+        static_vectors(s),
         0 <= bid < s.domain.buffers@.len(),
     ensures
         bid as u32 == bid,
-        buffer_dtype_at(s, bid) == Storage::F32,
+        buffer_dtype_at(s, bid) is F32 || buffer_dtype_at(s, bid) is Bf16,
         s.domain.buffers@[bid].shape@.len() == 1,
-        s.domain.buffers@[bid].shape@[0] == (Extent::Const { val: static_f32_len(s, bid) as u64 }),
-        1 <= static_f32_len(s, bid) <= 4294967296,
-        buffer_shape(s, inp, bid) == seq![static_f32_len(s, bid)],
+        s.domain.buffers@[bid].shape@[0] == (Extent::Const { val: vector_len(s, bid) as u64 }),
+        1 <= vector_len(s, bid) <= 4294967296,
+        buffer_shape(s, inp, bid) == seq![vector_len(s, bid)],
         positive(buffer_shape(s, inp, bid)),
-        size(buffer_shape(s, inp, bid)) == static_f32_len(s, bid),
+        size(buffer_shape(s, inp, bid)) == vector_len(s, bid),
 {
     let b = &s.domain.buffers@[bid];
-    let n = static_f32_len(s, bid);
+    let n = vector_len(s, bid);
     let sh = buffer_shape(s, inp, bid);
-    assert(static_f32_buffer(b));
+    assert(vector_buffer(b));
     assert(extent(b.shape@[0], inp.dims) == n);
     assert(sh =~= seq![n]);
     assert(positive(sh));
@@ -133,18 +158,18 @@ pub proof fn lemma_static_f32_shape(s: &OpSpec, inp: &InputState, bid: int)
 
 /// Bridge a flat Read index to the original tensor, not to the witness
 /// used for nonemptiness. Out buffers need not have finite old contents.
-pub proof fn lemma_static_f32_index(s: &OpSpec, inp: &InputState, bid: int, i: int)
+pub proof fn lemma_vector_index(s: &OpSpec, inp: &InputState, bid: int, i: int)
     requires
-        static_f32(s),
+        static_vectors(s),
         0 <= bid < s.domain.buffers@.len(),
     ensures
-        inside(buffer_shape(s, inp, bid), seq![i]) == (0 <= i < static_f32_len(s, bid)),
-        0 <= i < static_f32_len(s, bid) ==> coord(buffer_shape(s, inp, bid), i) == seq![i],
-        input_valid(s, inp) && readable_buffer(s, bid) && 0 <= i < static_f32_len(s, bid)
-            ==> Storage::F32.finite(old_bits(inp, bid, seq![i])),
+        inside(buffer_shape(s, inp, bid), seq![i]) == (0 <= i < vector_len(s, bid)),
+        0 <= i < vector_len(s, bid) ==> coord(buffer_shape(s, inp, bid), i) == seq![i],
+        input_valid(s, inp) && readable_buffer(s, bid) && 0 <= i < vector_len(s, bid)
+            ==> buffer_dtype_at(s, bid).finite(old_bits(inp, bid, seq![i])),
 {
-    lemma_static_f32_shape(s, inp, bid);
-    let n = static_f32_len(s, bid);
+    lemma_vector_shape(s, inp, bid);
+    let n = vector_len(s, bid);
     let sh = buffer_shape(s, inp, bid);
     assert(seq![i][0] == i);
     assert(inside(sh, seq![i]) == (0 <= i < n));
@@ -161,30 +186,29 @@ pub proof fn lemma_static_f32_index(s: &OpSpec, inp: &InputState, bid: int, i: i
 }
 
 /// An input range constrains the decoded original word, not its encoding.
-pub proof fn lemma_static_f32_range(s: &OpSpec, inp: &InputState, bid: int, i: int)
+pub proof fn lemma_vector_range(s: &OpSpec, inp: &InputState, bid: int, i: int)
     requires
-        static_f32(s),
+        static_vectors(s),
         input_valid(s, inp),
         0 <= bid < s.domain.buffers@.len(),
-        0 <= i < static_f32_len(s, bid),
+        0 <= i < vector_len(s, bid),
         readable_buffer(s, bid),
     ensures
         match s.domain.buffers@[bid].value_range {
-            Some(r) => real_dy(r.lo) <= Storage::F32.decode(old_bits(inp, bid, seq![i])) <= real_dy(
-                r.hi,
-            ),
+            Some(r) => real_dy(r.lo) <= buffer_dtype_at(s, bid).decode(old_bits(inp, bid, seq![i]))
+                <= real_dy(r.hi),
             None => true,
         },
 {
-    lemma_static_f32_index(s, inp, bid, i);
+    lemma_vector_index(s, inp, bid, i);
     assert(buffer_input_ok(s, inp, bid));
     assert(old_bits(inp, bid, seq![i]) == ((inp.tensors)(bid as u32).at)(seq![i]));
 }
 
 /// Every declared tensor has its own shape and contains only +0 codes.
-pub open spec fn static_f32_zero_input(s: &OpSpec) -> InputState
+pub open spec fn vector_zero_input(s: &OpSpec) -> InputState
     recommends
-        static_f32(s),
+        static_vectors(s),
 {
     InputState {
         dims: |_: u32| 0int,
@@ -192,7 +216,7 @@ pub open spec fn static_f32_zero_input(s: &OpSpec) -> InputState
         tensors: |bid: u32|
             bit_tensor(
                 if bid < s.domain.buffers@.len() {
-                    seq![static_f32_len(s, bid as int)]
+                    seq![vector_len(s, bid as int)]
                 } else {
                     Seq::empty()
                 },
@@ -202,21 +226,21 @@ pub open spec fn static_f32_zero_input(s: &OpSpec) -> InputState
     }
 }
 
-pub proof fn lemma_static_f32_domain(s: &OpSpec)
+pub proof fn lemma_vector_domain(s: &OpSpec)
     requires
-        static_f32(s),
+        static_vectors(s),
         effects_well_formed(s),
     ensures
         domain_well_formed(s),
         constraints_defined(s),
-        domain_assumptions(s, &static_f32_zero_input(s)),
-        constraints_hold(s, &static_f32_zero_input(s)),
+        domain_assumptions(s, &vector_zero_input(s)),
+        constraints_hold(s, &vector_zero_input(s)),
 {
     assert forall|bid: int|
         #![trigger s.domain.buffers@[bid]]
         0 <= bid < s.domain.buffers@.len() implies buffer_well_formed(s, bid) by {
         let b = &s.domain.buffers@[bid];
-        assert(static_f32_buffer(b));
+        assert(vector_buffer(b));
         assert(extent_well_formed(s.domain.dims@, b.shape@[0]));
         assert(shape_well_formed(s.domain.dims@, b.shape@));
     }
@@ -225,19 +249,30 @@ pub proof fn lemma_static_f32_domain(s: &OpSpec)
     assert(Storage::F32.finite(0) && Storage::F32.decode(0) == 0real) by (compute);
     assert(Storage::F32.finite(0x80000000) && Storage::F32.decode(0x80000000) == 0real)
         by (compute);
-    let inp = static_f32_zero_input(s);
+    assert(Storage::Bf16.finite(0) && Storage::Bf16.decode(0) == 0real) by (compute);
+    assert(Storage::Bf16.finite(0x8000) && Storage::Bf16.decode(0x8000) == 0real) by (compute);
+    let inp = vector_zero_input(s);
     assert forall|bid: int|
         #![trigger s.domain.buffers@[bid]]
         0 <= bid < s.domain.buffers@.len() implies buffer_input_ok(s, &inp, bid) by {
-        lemma_static_f32_shape(s, &inp, bid);
+        lemma_vector_shape(s, &inp, bid);
         let range = s.domain.buffers@[bid].value_range;
         // Even a singleton [0, 0] admits both signs of zero.
-        assert(input_bits_value_ok(Storage::F32, 0x80000000, range));
-        assert(input_bits_value_ok(Storage::F32, 0, range));
+        let dtype = buffer_dtype_at(s, bid);
+        assert(input_bits_value_ok(
+            dtype,
+            if dtype is Bf16 {
+                0x8000int
+            } else {
+                0x80000000int
+            },
+            range,
+        ));
+        assert(input_bits_value_ok(dtype, 0, range));
         let t = (inp.tensors)(bid as u32);
         assert(t.defined && t.dims == buffer_shape(s, &inp, bid));
         assert forall|p: Shape| inside(t.dims, p) implies input_bits_value_ok(
-            Storage::F32,
+            dtype,
             #[trigger] (t.at)(p),
             range,
         ) by {}
@@ -247,16 +282,16 @@ pub proof fn lemma_static_f32_domain(s: &OpSpec)
 
 /// The model additionally requires the full contract to be well formed
 /// before it calls any witness a valid input.
-pub proof fn lemma_static_f32_nonempty(s: &OpSpec)
+pub proof fn lemma_vector_nonempty(s: &OpSpec)
     requires
-        static_f32(s),
+        static_vectors(s),
         well_formed(s),
     ensures
-        input_valid(s, &static_f32_zero_input(s)),
+        input_valid(s, &vector_zero_input(s)),
         input_domain_nonempty(s),
 {
-    lemma_static_f32_domain(s);
-    let inp = static_f32_zero_input(s);
+    lemma_vector_domain(s);
+    let inp = vector_zero_input(s);
     assert(domain_assumptions(s, &inp) && constraints_hold(s, &inp));
 }
 
@@ -305,17 +340,17 @@ mod tests {
     #[test]
     fn independent_lengths_include_both_endpoints() {
         let mut s = vectors();
-        assert!(supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::F32);
         s.domain.buffers[2].shape[0] = Extent::Const { val: LIMIT + 1 };
-        assert!(!supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
         s.domain.buffers[2].shape[0] = Extent::Const { val: LIMIT - 1 };
-        assert!(supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::F32);
         s.domain.buffers[1].shape[0] = Extent::Const { val: 0 };
-        assert!(!supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
     }
 
     #[test]
-    fn only_literal_rank_one_f32_shapes() {
+    fn only_literal_rank_one_float_shapes() {
         let mut s = vectors();
         for shape in [
             vec![],
@@ -324,11 +359,29 @@ mod tests {
             vec![Extent::CeilDiv(Box::new(Extent::Const { val: 7 }), 1)],
         ] {
             s.domain.buffers[1].shape = shape;
-            assert!(!supports_static_f32(&s));
+            assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
         }
         let mut s = vectors();
         s.domain.buffers[0].dtype = Storage::U32;
-        assert!(!supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
+    }
+
+    #[test]
+    fn mixed_declarations_preserve_range_and_access_requirements() {
+        let mut s = vectors();
+        s.domain.buffers[0].dtype = Storage::Bf16;
+        assert_eq!(vector_domain(&s), VectorDomain::WithBf16);
+        for b in &mut s.domain.buffers {
+            b.dtype = Storage::Bf16;
+        }
+        assert_eq!(vector_domain(&s), VectorDomain::WithBf16);
+        let zero = CoreDy { m: 0, e: 0 };
+        s.domain.buffers[1].value_range = Some(CoreValueRange { lo: zero, hi: zero });
+        assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
+        s.effects.access[1] = Access::InOut;
+        assert_eq!(vector_domain(&s), VectorDomain::WithBf16);
+        s.domain.buffers[2].dtype = Storage::F16;
+        assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
     }
 
     #[test]
@@ -336,19 +389,19 @@ mod tests {
         let mut s = vectors();
         let zero = CoreDy { m: 0, e: i64::MIN };
         s.domain.buffers[2].value_range = Some(CoreValueRange { lo: zero, hi: zero });
-        assert!(supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::F32);
         for e in [0, -1, i64::MIN, i64::MAX] {
             s.domain.buffers[0].value_range = Some(CoreValueRange {
                 lo: CoreDy { m: -1, e },
                 hi: CoreDy { m: 1, e },
             });
-            assert!(supports_static_f32(&s));
+            assert_eq!(vector_domain(&s), VectorDomain::F32);
         }
         s.domain.buffers[1].value_range = s.domain.buffers[0].value_range;
-        assert!(!supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
         s.domain.buffers[1].value_range = None;
         s.effects.access.pop();
-        assert!(!supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
     }
 
     #[test]
@@ -359,7 +412,7 @@ mod tests {
                 lo: CoreDy { m: lo, e: -149 },
                 hi: CoreDy { m: hi, e: -149 },
             });
-            assert!(!supports_static_f32(&s));
+            assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
         }
     }
 
@@ -371,7 +424,7 @@ mod tests {
             max: 7,
             multiple_of: 1,
         });
-        assert!(!supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
         s.domain.dims.clear();
         s.domain.scalars.push(ScalarDecl {
             dtype: Storage::F32,
@@ -379,13 +432,13 @@ mod tests {
             positive: false,
             value_range: None,
         });
-        assert!(!supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
         s.domain.scalars.clear();
         s.math.nodes.push(Expr::BoolLit { bool_val: true });
         s.domain.constraints.push(ValueId { node: 0, output: 0 });
-        assert!(!supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
         s.domain.constraints.clear();
         s.domain.buffers[0].elem_invariant = Some(Uniqueness::Unique);
-        assert!(!supports_static_f32(&s));
+        assert_eq!(vector_domain(&s), VectorDomain::Unsupported);
     }
 }

@@ -110,13 +110,13 @@ pub open spec fn transfer(
     bank: &[Vec<Option<[Float; 2]>>],
     next: &[Vec<Option<[Float; 2]>>],
 ) -> bool {
-    &&& values::represents(bank, w, v, old_at(inp))
+    &&& values::represents(bank, w, v, old_at(s, inp))
     &&& c.len() == 32 && f.len() == 32 && addr.len() == 32 && updated.len() == 32 && next.len()
         == 32
     &&& forall|l: int|
         #![trigger updated[l]]
         0 <= l < 32 ==> {
-            &&& registers::represented(f[l], inp, w.threads[l], w.ideals[l])
+            &&& registers::represented(f[l], old_at(s, inp), w.threads[l], w.ideals[l])
             &&& address::placed(s, launch, p, &addr[l], c[l], w.threads[l])
             &&& cast_write(c[l].target_arch, inst, f[l], &addr[l], &updated[l], bank[l]@, next[l]@)
         }
@@ -180,10 +180,10 @@ pub proof fn lemma_progress(
         let a = f[l][hi.id as int]->Some_0;
         let b = f[l][lo.id as int]->Some_0;
         let x = next[l]@[dst.id as int]->Some_0;
-        registers::lemma_read(f[l], inp, w.threads[l], w.ideals[l], hi, a);
-        registers::lemma_read(f[l], inp, w.threads[l], w.ideals[l], lo, b);
-        values::lemma_input(w, l, hi, a, x[1], old_at(inp), c[l].target_arch);
-        values::lemma_input(w, l, lo, b, x[0], old_at(inp), c[l].target_arch);
+        registers::lemma_read(f[l], old_at(s, inp), w.threads[l], w.ideals[l], hi, a);
+        registers::lemma_read(f[l], old_at(s, inp), w.threads[l], w.ideals[l], lo, b);
+        values::lemma_input(w, l, hi, a, x[1], old_at(s, inp), c[l].target_arch);
+        values::lemma_input(w, l, lo, b, x[0], old_at(s, inp), c[l].target_arch);
     }
     hw::lemma_progress(lines, c, w, v, dst, hi, lo)
 }
@@ -260,13 +260,13 @@ pub proof fn lemma_step(
             next,
         ),
     ensures
-        values::represents(next, post, after, old_at(inp)),
+        values::represents(next, post, after, old_at(s, inp)),
         post.ideals == w.ideals && post.traces == w.traces,
         forall|l: int|
             0 <= l < 32 ==> {
                 let t = #[trigger] post.threads[l];
                 &&& address::placed(s, launch, p, &updated[l], c[l], t)
-                &&& registers::represented(f[l], inp, t, post.ideals[l])
+                &&& registers::represented(f[l], old_at(s, inp), t, post.ideals[l])
                 &&& t == hw::write(w.threads[l], dst, spec_current_r(t, dst)->Ok_0)
                 &&& forall|key: (u32, int)|
                     key.0 != dst.id ==> #[trigger] after[l].get(key) == v[l].get(key)
@@ -281,7 +281,7 @@ pub proof fn lemma_step(
         let t = #[trigger] post.threads[l];
         let row = next[l]@;
         &&& address::placed(s, launch, p, &updated[l], c[l], t)
-        &&& registers::represented(f[l], inp, t, post.ideals[l])
+        &&& registers::represented(f[l], old_at(s, inp), t, post.ideals[l])
         &&& t == hw::write(w.threads[l], dst, spec_current_r(t, dst)->Ok_0)
         &&& forall|key: (u32, int)|
             key.0 != dst.id ==> #[trigger] after[l].get(key) == v[l].get(key)
@@ -292,7 +292,7 @@ pub proof fn lemma_step(
                 after[l],
                 id,
                 row[id as int]->Some_0,
-                old_at(inp),
+                old_at(s, inp),
             )
     } by {
         let pre = w.threads[l];
@@ -300,26 +300,26 @@ pub proof fn lemma_step(
         let word = hw::lemma_lane(lines, c, w, v, dst, hi, lo, post, after, l);
         shared::lemma_packed(s, launch, p, &addr[l], &updated[l], c[l], pre, dst, word);
         address::lemma_frame(s, &updated[l], c[l], spec_set_r(pre, dst.id, word), t);
-        registers::lemma_frame(f[l], inp, pre, w.ideals[l], t, post.ideals[l]);
+        registers::lemma_frame(f[l], old_at(s, inp), pre, w.ideals[l], t, post.ideals[l]);
         let a = f[l][hi.id as int]->Some_0;
         let b = f[l][lo.id as int]->Some_0;
         let row = next[l]@;
         let x = row[dst.id as int]->Some_0;
-        registers::lemma_read(f[l], inp, pre, w.ideals[l], hi, a);
-        registers::lemma_read(f[l], inp, pre, w.ideals[l], lo, b);
-        values::lemma_cast(lines, c, w, v, dst, hi, lo, post, after, l, a, b, old_at(inp), x);
+        registers::lemma_read(f[l], old_at(s, inp), pre, w.ideals[l], hi, a);
+        registers::lemma_read(f[l], old_at(s, inp), pre, w.ideals[l], lo, b);
+        values::lemma_cast(lines, c, w, v, dst, hi, lo, post, after, l, a, b, old_at(s, inp), x);
         assert forall|id: u32|
             id < row.len() && (#[trigger] row[id as int]) is Some implies values::pair(
             t,
             after[l],
             id,
             row[id as int]->Some_0,
-            old_at(inp),
+            old_at(s, inp),
         ) by {
             if id != dst.id {
                 let y = row[id as int]->Some_0;
                 assert(row[id as int] == bank[l]@[id as int]);
-                lemma_pair_frame(pre, t, v[l], after[l], id, y, old_at(inp));
+                lemma_pair_frame(pre, t, v[l], after[l], id, y, old_at(s, inp));
             }
         }
     }

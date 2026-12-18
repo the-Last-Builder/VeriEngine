@@ -156,7 +156,7 @@ pub(super) proof fn lemma_transfer(
         transfer(l, op, src, dst, before, after, k, r),
         admissible(l, p),
         banks_at(s, l, p, inp, c, src@, x),
-        events::represents(l, p, before, ev, k, old_at(inp)),
+        events::represents(l, p, before, ev, k, old_at(s, inp)),
         x.shared == bits(ev, k as nat) && x.values == ideals(ev, k as nat),
         !ev.dom().contains(i),
     ensures
@@ -168,7 +168,7 @@ pub(super) proof fn lemma_transfer(
             };
             &&& r.exact(l, p, snapshot(x), op)
             &&& clear(ev, k as nat, e.reads, Set::empty())
-            &&& events::represents(l, p, after, ev.insert(i, e), k, old_at(inp))
+            &&& events::represents(l, p, after, ev.insert(i, e), k, old_at(s, inp))
             &&& effect::response(l, p, x, op, request) == Some(y)
             &&& banks_at(s, l, p, inp, c, dst, y)
             &&& y.packed == x.packed && y.shared == x.shared && y.values == x.values
@@ -206,14 +206,14 @@ pub(super) proof fn lemma_transfer(
         after,
         ev,
         k,
-        old_at(inp),
+        old_at(s, inp),
         a@,
         b@,
         i,
     );
     assert(e.writes.dom() =~= Set::<int>::empty());
-    events::lemma_valid(l, p, before, ev, k, old_at(inp));
-    assert(sampled(l, p, x, op, a, b, inp));
+    events::lemma_valid(l, p, before, ev, k, old_at(s, inp));
+    assert(sampled(l, p, x, op, a, b, old_at(s, inp)));
     assert forall|g: int| #![trigger src[g]] 0 <= g < 4 implies exists|
         bank: &[Vec<Option<[Float; 2]>>],
     | #[trigger]
@@ -221,7 +221,7 @@ pub(super) proof fn lemma_transfer(
             bank,
             x.warps[g],
             x.packed[g],
-            old_at(inp),
+            old_at(s, inp),
         ) by {
         reveal(banks_at);
         reveal(group_dot::staged);
@@ -236,10 +236,10 @@ pub(super) proof fn lemma_transfer(
             x.warps[g],
             x.packed[g],
         ));
-        assert(fragments::values::represents(bank, x.warps[g], x.packed[g], old_at(inp)));
+        assert(fragments::values::represents(bank, x.warps[g], x.packed[g], old_at(s, inp)));
     }
     lemma_defined(s, l, p, inp, c, x, op, src, f, a, b, d);
-    super::group_inputs::lemma_progress(l, p, x, op, src, f, a, b, inp, d, request);
+    super::group_inputs::lemma_progress(l, p, x, op, src, f, a, b, old_at(s, inp), d, request);
     let y = effect::response(l, p, x, op, request)->Some_0;
     group_outputs::lemma_installed(s, l, p, x, op, src, dst, f, a, b, inp, d, c, request, y);
     y

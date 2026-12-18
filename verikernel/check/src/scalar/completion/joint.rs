@@ -6,7 +6,7 @@ use verikernel_model::warp::rounds::WarpState;
 verus! {
 
 pub open spec fn writer_models(
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     ends: Seq<WarpState>,
     t: int,
     j: int,
@@ -17,12 +17,7 @@ pub open spec fn writer_models(
     &&& 0 <= t < 32 * ends.len()
     &&& f32_store_at(traces(ends)[t], j, a)
     &&& spec_bytes_initialized(end.mem, a, 4)
-    &&& models(
-        x,
-        old_at(inp),
-        spec_load_u32_le(end.mem, a),
-        ideal_word(end, lane_ideal(ends, t), a),
-    )
+    &&& models(x, original, spec_load_u32_le(end.mem, a), ideal_word(end, lane_ideal(ends, t), a))
 }
 
 pub proof fn lemma_merged_image(
@@ -52,7 +47,8 @@ pub proof fn lemma_merged_image(
                 let c = #[trigger] w[i];
                 let a = f32_address(ctx, c.buffer, seq![c.index as int]);
                 &&& required(s, c)
-                &&& exists|t: int, j: int| #[trigger] writer_models(inp, ends, t, j, a, f[i])
+                &&& exists|t: int, j: int| #[trigger]
+                    writer_models(old_at(s, inp), ends, t, j, a, f[i])
             },
     ensures
         image::represented(
@@ -78,12 +74,12 @@ pub proof fn lemma_merged_image(
         let c = #[trigger] w[i];
         let a = f32_address(ctx, c.buffer, seq![c.index as int]);
         &&& required(s, c)
-        &&& a % 4 == 0 ==> merged_value(inp, init, after, words, a, f[i])
+        &&& a % 4 == 0 ==> merged_value(old_at(s, inp), init, after, words, a, f[i])
     } by {
         let c = w[i];
         let a = f32_address(ctx, c.buffer, seq![c.index as int]);
         if a % 4 == 0 {
-            let (t, j) = choose|t: int, j: int| writer_models(inp, ends, t, j, a, f[i]);
+            let (t, j) = choose|t: int, j: int| writer_models(old_at(s, inp), ends, t, j, a, f[i]);
             assert(writes_byte(ts[t][j], a));
             assert(thread_writes_byte(ts, t, a));
             memory::lemma_framed_writer(init, ns, ends, after, words, t, a);

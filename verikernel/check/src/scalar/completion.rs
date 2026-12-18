@@ -24,7 +24,7 @@ verus! {
 /// The observation is local to the thread that actually stored this word.
 /// Grid completion separately guarantees that the ideal fold is defined.
 pub open spec fn writer_models(
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     init: ThreadState,
@@ -39,7 +39,7 @@ pub open spec fn writer_models(
     &&& 0 <= t < contexts.len()
     &&& f32_store_at(isolated_traces(lines, contexts, init, ns)[t], j, a)
     &&& spec_bytes_initialized(end.mem, a, 4)
-    &&& models(x, old_at(inp), spec_load_u32_le(end.mem, a), ideal_word(end, v, a))
+    &&& models(x, original, spec_load_u32_le(end.mem, a), ideal_word(end, v, a))
 }
 
 // Transport the bits, not just the decoded value: the two zeros are distinct.
@@ -117,7 +117,7 @@ spec fn preserved(init: ThreadState, after: Map<int, int>, words: Map<int, real>
 }
 
 spec fn merged_value(
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     init: ThreadState,
     after: Map<int, int>,
     words: Map<int, real>,
@@ -127,7 +127,7 @@ spec fn merged_value(
     &&& spec_bytes_initialized(after, a, 4)
     &&& models(
         x,
-        old_at(inp),
+        original,
         spec_load_u32_le(after, a),
         ideal_word(ThreadState { mem: after, ..init }, IdealValues { words, ..empty_ideal() }, a),
     )
@@ -165,7 +165,7 @@ pub proof fn lemma_merged_image(
                 let a = f32_address(contexts[0], c.buffer, seq![c.index as int]);
                 &&& required(s, c)
                 &&& exists|t: int, j: int| #[trigger]
-                    writer_models(inp, lines, contexts, init, ns, t, j, a, f[i])
+                    writer_models(old_at(s, inp), lines, contexts, init, ns, t, j, a, f[i])
             },
     ensures
         image::represented(
@@ -193,13 +193,13 @@ pub proof fn lemma_merged_image(
         let c = #[trigger] w[i];
         let a = f32_address(ctx, c.buffer, seq![c.index as int]);
         &&& required(s, c)
-        &&& a % 4 == 0 ==> merged_value(inp, init, after, words, a, f[i])
+        &&& a % 4 == 0 ==> merged_value(old_at(s, inp), init, after, words, a, f[i])
     } by {
         let c = w[i];
         let a = f32_address(ctx, c.buffer, seq![c.index as int]);
         if a % 4 == 0 {
             let (t, j) = choose|t: int, j: int|
-                writer_models(inp, lines, contexts, init, ns, t, j, a, f[i]);
+                writer_models(old_at(s, inp), lines, contexts, init, ns, t, j, a, f[i]);
             lemma_writer_word(lines, contexts, init, ns, after, words, t, j, a);
         }
     }
@@ -239,7 +239,7 @@ proof fn lemma_image(
                 let c = #[trigger] w[i];
                 let a = f32_address(ctx, c.buffer, seq![c.index as int]);
                 &&& required(s, c)
-                &&& a % 4 == 0 ==> merged_value(inp, init, after, words, a, f[i])
+                &&& a % 4 == 0 ==> merged_value(old_at(s, inp), init, after, words, a, f[i])
             },
         forall|a: int| #[trigger] unwritten(traces, a) ==> preserved(init, after, words, a),
     ensures
@@ -265,11 +265,11 @@ proof fn lemma_image(
         let a = f32_address(ctx, c.buffer, seq![c.index as int]);
         &&& required(s, c)
         &&& spec_bytes_initialized(after, a, 4)
-        &&& models(f[i], old_at(inp), spec_load_u32_le(after, a), ideal_word(state, v, a))
+        &&& models(f[i], old_at(s, inp), spec_load_u32_le(after, a), ideal_word(state, v, a))
     } by {
         let c = w[i];
         let p = seq![c.index as int];
-        lemma_static_f32_index(s, inp, c.buffer as int, c.index as int);
+        lemma_vector_index(s, inp, c.buffer as int, c.index as int);
         lemma_f32_cell_bounds(s, inp, params, ctx, init.mem, c.buffer, p);
     }
     image::lemma_empty(s, inp, params, ctx, init.mem, init);
@@ -280,11 +280,11 @@ proof fn lemma_image(
         let a = f32_address(ctx, c.buffer, p);
         &&& spec_bytes_initialized(after, a, 4)
         &&& spec_load_u32_le(after, a) == old_bits(inp, c.buffer as int, p)
-        &&& ideal_word(state, v, a) == Some(old_at(inp)(c))
+        &&& ideal_word(state, v, a) == Some(old_at(s, inp)(c))
     } by {
         let p = seq![c.index as int];
         let a = f32_address(ctx, c.buffer, p);
-        lemma_static_f32_index(s, inp, c.buffer as int, c.index as int);
+        lemma_vector_index(s, inp, c.buffer as int, c.index as int);
         lemma_f32_cell_bounds(s, inp, params, ctx, init.mem, c.buffer, p);
         // Even an overlapping store would have to appear at this exact address.
         lemma_grid_byte(traces, a);

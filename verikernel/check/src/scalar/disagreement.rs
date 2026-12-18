@@ -27,7 +27,7 @@ pub open spec fn mismatch(s: &OpSpec, oi: int, c: Cell, w: Seq<Cell>, f: Seq<Flo
     &&& s.math.outputs@[oi].target == c.buffer
     &&& s.numerics.mode == Mode::ExactAlgebraic
     &&& {
-        let inp = static_f32_zero_input(s);
+        let inp = vector_zero_input(s);
         let p = seq![c.index as int];
         let r = eval_expr(s, &inp, p, Seq::empty(), &s.math.outputs@[oi].body);
         &&& input_valid(s, &inp)
@@ -35,7 +35,7 @@ pub open spec fn mismatch(s: &OpSpec, oi: int, c: Cell, w: Seq<Cell>, f: Seq<Flo
         &&& r is Real
         &&& reference_value_defined(Storage::F32, r)
         &&& exists|x: Float| #[trigger]
-            image::value(s.domain.buffers@, w, f, c, x) && affine::eval(x.ideal, old_at(&inp))
+            image::value(s.domain.buffers@, w, f, c, x) && affine::eval(x.ideal, old_at(s, &inp))
                 != value_to_number(r).x
     }
 }
@@ -44,7 +44,7 @@ pub open spec fn mismatch(s: &OpSpec, oi: int, c: Cell, w: Seq<Cell>, f: Seq<Flo
 // input. Check the variable before dropping its term from the comparison.
 fn zero_source(s: &OpSpec, v: Affine) -> (ok: bool)
     ensures
-        ok && static_f32(s) ==> affine::eval(v, old_at(&static_f32_zero_input(s))) == real_dy(
+        ok && static_f32(s) ==> affine::eval(v, old_at(s, &vector_zero_input(s))) == real_dy(
             v.bias,
         ),
 {
@@ -57,12 +57,12 @@ fn zero_source(s: &OpSpec, v: Affine) -> (ok: bool)
     }
     proof {
         if static_f32(s) {
-            let inp = static_f32_zero_input(s);
-            lemma_static_f32_shape(s, &inp, b as int);
-            lemma_static_f32_index(s, &inp, b as int, c.index as int);
+            let inp = vector_zero_input(s);
+            lemma_vector_shape(s, &inp, b as int);
+            lemma_vector_index(s, &inp, b as int, c.index as int);
             assert(old_bits(&inp, b as int, seq![c.index as int]) == 0);
             verimath_model::rounding::lemma_zero(false);
-            assert(old_at(&inp)(c) == 0real);
+            assert(old_at(s, &inp)(c) == 0real);
             assert(real_dy(v.scale) * 0real == 0real) by (nonlinear_arith);
         }
     }
@@ -110,11 +110,11 @@ pub(super) fn differs(
     }
     proof {
         if spec_valid(s) && coverage::declared(s, c) {
-            lemma_static_f32_nonempty(s);
-            let inp = static_f32_zero_input(s);
-            lemma_static_f32_index(s, &inp, c.buffer as int, c.index as int);
+            lemma_vector_nonempty(s);
+            let inp = vector_zero_input(s);
+            lemma_vector_index(s, &inp, c.buffer as int, c.index as int);
             let r = eval_expr(s, &inp, seq![c.index as int], Seq::empty(), &body);
-            assert(value_to_number(r).x == affine::eval(reference, old_at(&inp)));
+            assert(value_to_number(r).x == affine::eval(reference, old_at(s, &inp)));
             assert(image::value(s.domain.buffers@, w@, f@, c, x));
         }
     }
@@ -137,30 +137,30 @@ pub proof fn lemma_failure(
         mismatch(s, oi, c, w, f),
         spec_valid(s),
         static_f32(s),
-        kernel_binding(s, l, &static_f32_zero_input(s), ctx, init),
+        kernel_binding(s, l, &vector_zero_input(s), ctx, init),
         coverage::covered(s, w),
-        image::represented(s, &static_f32_zero_input(s), ctx, state, v, w, f),
+        image::represented(s, &vector_zero_input(s), ctx, state, v, w, f),
     ensures
-        !ideal_image_matches(s, &static_f32_zero_input(s), ctx, state, v),
+        !ideal_image_matches(s, &vector_zero_input(s), ctx, state, v),
         ({
-            let inp = static_f32_zero_input(s);
+            let inp = vector_zero_input(s);
             let p = seq![c.index as int];
             let r = eval_expr(s, &inp, p, Seq::empty(), &s.math.outputs@[oi].body);
             ideal_word(state, v, f32_address(ctx, c.buffer, p)) != Some(value_to_number(r).x)
         }),
 {
     hide(ideal_word);
-    let inp = static_f32_zero_input(s);
+    let inp = vector_zero_input(s);
     let p = seq![c.index as int];
     let r = eval_expr(s, &inp, p, Seq::empty(), &s.math.outputs@[oi].body);
     let x = choose|x: Float| #[trigger]
-        image::value(s.domain.buffers@, w, f, c, x) && affine::eval(x.ideal, old_at(&inp))
+        image::value(s.domain.buffers@, w, f, c, x) && affine::eval(x.ideal, old_at(s, &inp))
             != value_to_number(r).x;
     if !w.contains(c) {
         // Coverage leaves only protected cells unwritten. They must be readable.
         let b = c.buffer as int;
         assert(protected_location(s, b, p));
-        assert(static_f32_buffer(&s.domain.buffers@[b]));
+        assert(vector_buffer(&s.domain.buffers@[b]));
         assert(!s.effects.null_slot_protected@[b] || readable_buffer(s, b));
         assert(readable_buffer(s, b));
     }

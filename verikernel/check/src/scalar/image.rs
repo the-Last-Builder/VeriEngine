@@ -81,7 +81,12 @@ pub open spec fn represented(
             let a = f32_address(ctx, c.buffer, seq![c.index as int]);
             &&& required(s, c)
             &&& spec_bytes_initialized(state.mem, a, 4)
-            &&& models(f[i], old_at(inp), spec_load_u32_le(state.mem, a), ideal_word(state, v, a))
+            &&& models(
+                f[i],
+                old_at(s, inp),
+                spec_load_u32_le(state.mem, a),
+                ideal_word(state, v, a),
+            )
         }
     &&& forall|c: Cell|
         declared(s, c) && readable_buffer(s, c.buffer as int) && !#[trigger] w.contains(c) ==> {
@@ -89,7 +94,7 @@ pub open spec fn represented(
             let a = f32_address(ctx, c.buffer, p);
             &&& spec_bytes_initialized(state.mem, a, 4)
             &&& spec_load_u32_le(state.mem, a) == old_bits(inp, c.buffer as int, p)
-            &&& ideal_word(state, v, a) == Some(old_at(inp)(c))
+            &&& ideal_word(state, v, a) == Some(old_at(s, inp)(c))
         }
 }
 
@@ -117,10 +122,10 @@ pub proof fn lemma_empty(
         let a = f32_address(ctx, c.buffer, p);
         &&& spec_bytes_initialized(pre.mem, a, 4)
         &&& spec_load_u32_le(pre.mem, a) == old_bits(inp, c.buffer as int, p)
-        &&& ideal_word(pre, empty_ideal(), a) == Some(old_at(inp)(c))
+        &&& ideal_word(pre, empty_ideal(), a) == Some(old_at(s, inp)(c))
     } by {
         let p = seq![c.index as int];
-        lemma_static_f32_index(s, inp, c.buffer as int, c.index as int);
+        lemma_vector_index(s, inp, c.buffer as int, c.index as int);
         lemma_f32_cell_bounds(s, inp, params, ctx, initial, c.buffer, p);
         assert(empty_ideal().words.get(f32_address(ctx, c.buffer, p)) == None);
     }
@@ -170,7 +175,7 @@ pub proof fn lemma_value(
         ({
             let a = f32_address(ctx, c.buffer, seq![c.index as int]);
             &&& spec_bytes_initialized(pre.mem, a, 4)
-            &&& models(x, old_at(inp), spec_load_u32_le(pre.mem, a), ideal_word(pre, v, a))
+            &&& models(x, old_at(s, inp), spec_load_u32_le(pre.mem, a), ideal_word(pre, v, a))
         }),
 {
     hide(models);
@@ -180,8 +185,8 @@ pub proof fn lemma_value(
         let i = choose|i: int| 0 <= i < w.len() && i < f.len() && #[trigger] w[i] == c && f[i] == x;
         assert(w[i] == c);
     } else {
-        lemma_static_f32_index(s, inp, c.buffer as int, c.index as int);
-        lemma_static_f32_range(s, inp, c.buffer as int, c.index as int);
+        lemma_vector_index(s, inp, c.buffer as int, c.index as int);
+        lemma_vector_range(s, inp, c.buffer as int, c.index as int);
     }
 }
 
@@ -216,7 +221,7 @@ pub proof fn lemma_store(
             f32_address(ctx, c.buffer, seq![c.index as int]),
             source,
         ),
-        models(x, old_at(inp), word, ideal_f32(word, source)),
+        models(x, old_at(s, inp), word, ideal_f32(word, source)),
     ensures
         represented(s, inp, ctx, post, u, w.push(c), f.push(x)),
 {
@@ -227,7 +232,7 @@ pub proof fn lemma_store(
     hide(ideal_word);
     hide(models);
     let p = seq![c.index as int];
-    lemma_static_f32_index(s, inp, c.buffer as int, c.index as int);
+    lemma_vector_index(s, inp, c.buffer as int, c.index as int);
     assert(0 <= word < 4294967296) by {
         reveal(models);
         vstd::arithmetic::power2::lemma2_to64();
@@ -255,13 +260,13 @@ pub proof fn lemma_store(
         let a = f32_address(ctx, d.buffer, seq![d.index as int]);
         &&& required(s, d)
         &&& spec_bytes_initialized(post.mem, a, 4)
-        &&& models(values[i], old_at(inp), spec_load_u32_le(post.mem, a), ideal_word(post, u, a))
+        &&& models(values[i], old_at(s, inp), spec_load_u32_le(post.mem, a), ideal_word(post, u, a))
     } by {
         let d = next[i];
         if i < w.len() {
             assert(w[i] == d && f[i] == values[i]);
             assert(d != c);
-            lemma_static_f32_index(s, inp, d.buffer as int, d.index as int);
+            lemma_vector_index(s, inp, d.buffer as int, d.index as int);
             assert(f32_cell(s, inp, d.buffer, seq![d.index as int]));
         } else {
             assert(d == c && values[i] == x);
@@ -275,14 +280,14 @@ pub proof fn lemma_store(
         let a = f32_address(ctx, d.buffer, q);
         &&& spec_bytes_initialized(post.mem, a, 4)
         &&& spec_load_u32_le(post.mem, a) == old_bits(inp, d.buffer as int, q)
-        &&& ideal_word(post, u, a) == Some(old_at(inp)(d))
+        &&& ideal_word(post, u, a) == Some(old_at(s, inp)(d))
     } by {
         assert(next[w.len() as int] == c);
         if w.contains(d) {
             let i = choose|i: int| 0 <= i < w.len() && #[trigger] w[i] == d;
             assert(next[i] == d);
         }
-        lemma_static_f32_index(s, inp, d.buffer as int, d.index as int);
+        lemma_vector_index(s, inp, d.buffer as int, d.index as int);
         assert(f32_cell(s, inp, d.buffer, seq![d.index as int]));
     }
 }

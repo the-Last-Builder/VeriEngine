@@ -24,14 +24,14 @@ proof fn lemma_output(
     f: &Fragments,
     a: &[[Float; 8]],
     b: &[[Float; 8]],
-    inp: &InputState,
+    original: spec_fn(Cell) -> real,
     results: Seq<Float>,
     w: Request,
     t: int,
     i: int,
 )
     requires
-        group_dot::bound::inputs(l, p, x, op, old_warps, f, a, b, inp),
+        group_dot::bound::inputs(l, p, x, op, old_warps, f, a, b, original),
         group_dot::staged(l.target_arch, f, old_warps, a, b, results),
         writeback::installed(old_warps@, after, f.destinations(), results),
         writes(l, p, snapshot(x), op, w),
@@ -48,7 +48,7 @@ proof fn lemma_output(
             &&& spec_current_f(u.threads[j], d) is Ok
             &&& models(
                 bank[d.id as int]->Some_0,
-                old_at(inp),
+                original,
                 spec_current_f(u.threads[j], d)->Ok_0,
                 ideal_reg(u.threads[j], u.ideals[j], d),
             )
@@ -73,7 +73,7 @@ proof fn lemma_output(
         f,
         a,
         b,
-        inp,
+        original,
         t,
         i,
         results[t * (f.width() / 2) + i],
@@ -104,7 +104,7 @@ proof fn lemma_lane(
     ctx: ThreadContext,
 )
     requires
-        group_dot::bound::inputs(l, p, x, op, old_warps, f, a, b, inp),
+        group_dot::bound::inputs(l, p, x, op, old_warps, f, a, b, old_at(s, inp)),
         group_dot::staged(l.target_arch, f, old_warps, a, b, results),
         writeback::installed(old_warps@, after, f.destinations(), results),
         writes(l, p, snapshot(x), op, w),
@@ -156,13 +156,18 @@ proof fn lemma_lane(
         Some(value) => {
             let reg = RegF32 { id };
             &&& spec_current_f(next, reg) is Ok
-            &&& models(value, old_at(inp), spec_current_f(next, reg)->Ok_0, ideal_reg(next, u, reg))
+            &&& models(
+                value,
+                old_at(s, inp),
+                spec_current_f(next, reg)->Ok_0,
+                ideal_reg(next, u, reg),
+            )
         },
     } by {
         if ids(op).contains(id) {
             let i = slot(op, id);
             assert(d[i] == (RegF32 { id }));
-            lemma_output(l, p, x, op, old_warps, after, f, a, b, inp, results, w, t, i);
+            lemma_output(l, p, x, op, old_warps, after, f, a, b, old_at(s, inp), results, w, t, i);
         } else {
             assert forall|i: int| 0 <= i < d.len() implies id != (#[trigger] d[i]).id by {
                 assert(ids(op)[i] == d[i].id);
@@ -176,7 +181,14 @@ proof fn lemma_lane(
 
 /// Packed words are preserved by the physical response, not reconstructed
 /// from an equality between rounded floating-point values.
-proof fn lemma_packed(x: Image, y: Image, before: &Warp, after: &Warp, g: int, inp: &InputState)
+proof fn lemma_packed(
+    x: Image,
+    y: Image,
+    before: &Warp,
+    after: &Warp,
+    g: int,
+    original: spec_fn(Cell) -> real,
+)
     requires
         0 <= g < 4,
         effect::shape(x),
@@ -186,20 +198,10 @@ proof fn lemma_packed(x: Image, y: Image, before: &Warp, after: &Warp, g: int, i
         forall|j: int|
             0 <= j < 32 ==> (#[trigger] y.warps[g].threads[j]).r == x.warps[g].threads[j].r,
         forall|bank: &[Vec<Option<[Float; 2]>>]| #[trigger]
-            bank@ == before.pairs@ ==> values::represents(
-                bank,
-                x.warps[g],
-                x.packed[g],
-                old_at(inp),
-            ),
+            bank@ == before.pairs@ ==> values::represents(bank, x.warps[g], x.packed[g], original),
     ensures
         forall|bank: &[Vec<Option<[Float; 2]>>]| #[trigger]
-            bank@ == after.pairs@ ==> values::represents(
-                bank,
-                y.warps[g],
-                y.packed[g],
-                old_at(inp),
-            ),
+            bank@ == after.pairs@ ==> values::represents(bank, y.warps[g], y.packed[g], original),
 {
     hide(values::pair);
     assert forall|bank: &[Vec<Option<[Float; 2]>>]| #[trigger]
@@ -207,9 +209,9 @@ proof fn lemma_packed(x: Image, y: Image, before: &Warp, after: &Warp, g: int, i
         bank,
         y.warps[g],
         y.packed[g],
-        old_at(inp),
+        original,
     ) by {
-        assert(values::represents(bank, x.warps[g], x.packed[g], old_at(inp)));
+        assert(values::represents(bank, x.warps[g], x.packed[g], original));
         assert forall|j: int| 0 <= j < 32 implies {
             let row = bank[j]@;
             &&& row.len() == (#[trigger] y.warps[g].threads[j]).r.len()
@@ -219,7 +221,7 @@ proof fn lemma_packed(x: Image, y: Image, before: &Warp, after: &Warp, g: int, i
                     y.packed[g][j],
                     id,
                     row[id as int]->Some_0,
-                    old_at(inp),
+                    original,
                 )
         } by {
             let row = bank[j]@;
@@ -233,7 +235,7 @@ proof fn lemma_packed(x: Image, y: Image, before: &Warp, after: &Warp, g: int, i
                 y.packed[g][j],
                 id,
                 row[id as int]->Some_0,
-                old_at(inp),
+                original,
             ) by {
                 super::fragments::accumulator::lemma_pair_frame(
                     t,
@@ -241,7 +243,7 @@ proof fn lemma_packed(x: Image, y: Image, before: &Warp, after: &Warp, g: int, i
                     x.packed[g][j],
                     id,
                     row[id as int]->Some_0,
-                    old_at(inp),
+                    original,
                 );
             }
         }
@@ -268,7 +270,7 @@ proof fn lemma_member(
 )
     requires
         banks_at(s, l, p, inp, contexts, old_warps@, x),
-        group_dot::bound::inputs(l, p, x, op, old_warps, f, a, b, inp),
+        group_dot::bound::inputs(l, p, x, op, old_warps, f, a, b, old_at(s, inp)),
         group_dot::staged(l.target_arch, f, old_warps, a, b, results),
         writeback::installed(old_warps@, after, f.destinations(), results),
         effect::response(l, p, x, op, request) == Some(y),
@@ -320,7 +322,7 @@ proof fn lemma_member(
     } by {
         lemma_lane(s, l, p, x, op, old_warps, after, f, a, b, inp, results, w, g, j, c[j]);
     }
-    lemma_packed(x, y, &old_warps[g], &after[g], g, inp);
+    lemma_packed(x, y, &old_warps[g], &after[g], g, old_at(s, inp));
     assert(c.len() == 32 && after[g].lanes@.len() == 32);
 }
 
@@ -343,7 +345,7 @@ pub(super) proof fn lemma_installed(
 )
     requires
         banks_at(s, l, p, inp, contexts, old_warps@, x),
-        group_dot::bound::inputs(l, p, x, op, old_warps, f, a, b, inp),
+        group_dot::bound::inputs(l, p, x, op, old_warps, f, a, b, old_at(s, inp)),
         group_dot::staged(l.target_arch, f, old_warps, a, b, results),
         writeback::installed(old_warps@, after, f.destinations(), results),
         effect::response(l, p, x, op, request) == Some(y),

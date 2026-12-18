@@ -116,7 +116,7 @@ pub(super) proof fn lemma_step(
         contexts[0].target_arch == l.target_arch,
         warp::warp_ready(lines, pre.threads),
         lines[pre.threads[0].pc as int] == (FlatPtxLine::Inst { inst }),
-        values::represents(bank, pre, views, old_at(inp)),
+        values::represents(bank, pre, views, old_at(s, inp)),
         forall|i: int|
             #![trigger before[i]]
             0 <= i < 32 ==> {
@@ -135,7 +135,7 @@ pub(super) proof fn lemma_step(
         rounds::full(post),
         post.ideals == pre.ideals && post.traces == pre.traces,
         after.len() == 32 && next.len() == 32,
-        values::represents(next, post, words::advance(lines, pre, views), old_at(inp)),
+        values::represents(next, post, words::advance(lines, pre, views), old_at(s, inp)),
         forall|i: int|
             0 <= i < 32 ==> {
                 let t = #[trigger] post.threads[i];
@@ -201,14 +201,21 @@ pub(super) proof fn lemma_step(
                 updated[i],
                 id,
                 row[id as int]->Some_0,
-                old_at(inp),
+                old_at(s, inp),
             )
     } by {
         let a = pre.threads[i];
         let t = post.threads[i];
         assert(a.pc == pre.threads[0].pc);
         address::lemma_frame(s, &after[i].addr, contexts[i], spec_set_r(a, dst.id, base), t);
-        registers::lemma_frame(before[i].bank@, inp, a, pre.ideals[i], t, post.ideals[i]);
+        registers::lemma_frame(
+            before[i].bank@,
+            old_at(s, inp),
+            a,
+            pre.ideals[i],
+            t,
+            post.ideals[i],
+        );
         image::lemma_frame(
             s,
             inp,
@@ -228,13 +235,13 @@ pub(super) proof fn lemma_step(
             updated[i],
             id,
             row[id as int]->Some_0,
-            old_at(inp),
+            old_at(s, inp),
         ) by {
             assert(id != dst.id);
             assert(row[id as int] == bank[i]@[id as int]);
             assert(t.r[id as int] == a.r[id as int]);
             let x = row[id as int]->Some_0;
-            assert(values::pair(a, views[i], id, x, old_at(inp)));
+            assert(values::pair(a, views[i], id, x, old_at(s, inp)));
             let word = t.r[id as int]->Some_0 as u32;
             assert(t.r[id as int] == Some(word as int));
             assert forall|h: int|
@@ -243,9 +250,9 @@ pub(super) proof fn lemma_step(
                 0 <= h < 2 implies {
                 let key = (id, h);
                 &&& updated[i].dom().contains(key)
-                &&& bf16_models(x[h], old_at(inp), bf16_half(word, h), updated[i][key])
+                &&& bf16_models(x[h], old_at(s, inp), bf16_half(word, h), updated[i][key])
             } by {
-                assert(bf16_models(x[h], old_at(inp), bf16_half(word, h), views[i][(id, h)]));
+                assert(bf16_models(x[h], old_at(s, inp), bf16_half(word, h), views[i][(id, h)]));
             }
         }
     }

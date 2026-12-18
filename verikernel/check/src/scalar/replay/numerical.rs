@@ -167,7 +167,7 @@ pub(super) proof fn lemma_step(
         contexts[0].target_arch == launch.target_arch,
         warp::warp_ready(lines, pre.threads),
         lines[pre.threads[0].pc as int] == (FlatPtxLine::Inst { inst }),
-        values::represents(bank, pre, views, old_at(inp)),
+        values::represents(bank, pre, views, old_at(s, inp)),
         forall|i: int|
             #![trigger before[i]]
             0 <= i < 32 ==> {
@@ -187,7 +187,7 @@ pub(super) proof fn lemma_step(
         full(reply.warp),
         reply.warp.traces == pre.traces,
         after.len() == 32 && next.len() == 32,
-        values::represents(next, reply.warp, reply.packed, old_at(inp)),
+        values::represents(next, reply.warp, reply.packed, old_at(s, inp)),
         forall|i: int|
             #![trigger after[i]]
             #![trigger reply.warp.threads[i]]
@@ -281,15 +281,24 @@ pub(super) proof fn lemma_step(
             );
         },
         KernelInst::MmaSyncBf16M16N8K16 { .. } => {
-            assert(accumulator::warp_transfer(lines, contexts, pre, views, inp, bank, f, out));
-            accumulator::lemma_progress(lines, contexts, pre, views, inp, bank, f, out);
+            assert(accumulator::warp_transfer(
+                lines,
+                contexts,
+                pre,
+                views,
+                old_at(s, inp),
+                bank,
+                f,
+                out,
+            ));
+            accumulator::lemma_progress(lines, contexts, pre, views, old_at(s, inp), bank, f, out);
             choices::lemma_progress(lines, contexts, pre, views, want);
             accumulator::lemma_round(
                 lines,
                 contexts,
                 pre,
                 views,
-                inp,
+                old_at(s, inp),
                 bank,
                 f,
                 out,

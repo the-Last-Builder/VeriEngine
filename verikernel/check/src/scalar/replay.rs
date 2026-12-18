@@ -11,7 +11,7 @@ use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreLaunch, DimExpr};
 use verikernel_model::operational::{prefix::*, *};
 use verikernel_model::satisfaction::*;
-use verimath_check::graph::domain::*;
+use verimath_check::graph::{domain::*, formula};
 use verimath_check::numerics::affine::Cell;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::OpSpec;
@@ -199,7 +199,7 @@ impl State {
         events: Seq<MemoryEvent>,
     ) -> bool {
         &&& address::represented(s, &self.addr, ctx, pre)
-        &&& registers::represented(self.bank@, inp, pre, v)
+        &&& registers::represented(self.bank@, formula::old_at(s, inp), pre, v)
         &&& image::represented(s, inp, ctx, pre, v, self.writes@, self.values@)
         &&& coverage::tracking(s, inp, ctx, events, self.writes@)
     }
@@ -400,7 +400,7 @@ proof fn lemma_step(
                 lines,
                 n,
             );
-            registers::lemma_frame(a.bank@, inp, pre, v, post, u);
+            registers::lemma_frame(a.bank@, formula::old_at(s, inp), pre, v, post, u);
         }
         image::lemma_frame(s, inp, ctx, pre, v, post, u, a.writes@, a.values@);
     }
@@ -438,7 +438,13 @@ proof fn lemma_initial(
     } by {
         let init = spec_initial_state_for_program(p, mem);
         address::lemma_empty(s, &a.addr, ctx, init, p.reg_r_count, p.reg_rd_count, p.reg_p_count);
-        registers::lemma_empty(a.bank@, &inp, init, empty_ideal(), p.reg_f_count);
+        registers::lemma_empty(
+            a.bank@,
+            formula::old_at(s, &inp),
+            init,
+            empty_ideal(),
+            p.reg_f_count,
+        );
         image::lemma_empty(s, &inp, l.params@, ctx, mem, init);
         coverage::lemma_empty(s, &inp, ctx);
     }
@@ -485,7 +491,7 @@ proof fn lemma_jump(
     control::lemma_next(lines, pc, bit, dest, pre, ctx, v, n);
     let post = spec_with_pc(pre, dest as nat);
     address::lemma_frame(s, &a.addr, ctx, pre, post);
-    registers::lemma_frame(a.bank@, inp, pre, v, post, v);
+    registers::lemma_frame(a.bank@, formula::old_at(s, inp), pre, v, post, v);
     image::lemma_frame(s, inp, ctx, pre, v, post, v, a.writes@, a.values@);
 }
 

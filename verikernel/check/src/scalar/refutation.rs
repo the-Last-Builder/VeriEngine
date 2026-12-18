@@ -20,7 +20,7 @@ verus! {
 /// Two distinct launched threads return normally and each stores the same F32 word.
 /// Other threads need not have returned when a collision is found.
 pub open spec fn duplicate(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cell, t: nat) -> bool {
-    let inp = static_f32_zero_input(s);
+    let inp = vector_zero_input(s);
     let coords = seq![c.index as int];
     &&& static_f32(s)
     &&& grid_geometry(l)
@@ -66,7 +66,7 @@ pub open spec fn duplicate(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
 
 /// No store to a required word in the union of all normally returning traces.
 pub open spec fn omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cell) -> bool {
-    let inp = static_f32_zero_input(s);
+    let inp = vector_zero_input(s);
     let coords = seq![c.index as int];
     &&& static_f32(s)
     &&& grid_geometry(l)
@@ -244,7 +244,7 @@ pub proof fn lemma_duplicate(
         !has_joint_site(kernel_lines(p)),
         grid_register_budget(p, l),
         exists|base: ThreadContext, mem: Map<int, int>|
-            f32_binding(s, &static_f32_zero_input(s), l.params@, base, mem),
+            f32_binding(s, &vector_zero_input(s), l.params@, base, mem),
         u < t < grid_threads(l),
         earlier.returned(s, p, l, thread_coords(l, u)),
         later.returned(s, p, l, thread_coords(l, t)),
@@ -259,8 +259,8 @@ pub proof fn lemma_duplicate(
     hide(Run::returned);
     hide(spec_trace_ends);
     hide(f32_store_coverage);
-    lemma_static_f32_nonempty(s);
-    let inp = static_f32_zero_input(s);
+    lemma_vector_nonempty(s);
+    let inp = vector_zero_input(s);
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
         f32_binding(s, &inp, l.params@, base, mem);
     let choices = |_: nat, _: nat| 0int;
@@ -300,7 +300,7 @@ pub proof fn lemma_omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
         !has_joint_site(kernel_lines(p)),
         grid_register_budget(p, l),
         exists|base: ThreadContext, mem: Map<int, int>|
-            f32_binding(s, &static_f32_zero_input(s), l.params@, base, mem),
+            f32_binding(s, &vector_zero_input(s), l.params@, base, mem),
         coverage::required(s, c),
         runs.len() == grid_threads(l),
         forall|t: int|
@@ -316,10 +316,10 @@ pub proof fn lemma_omitted(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, c: Cel
     hide(kernel_satisfies_spec);
     hide(Run::returned);
     hide(spec_trace_ends);
-    lemma_static_f32_nonempty(s);
+    lemma_vector_nonempty(s);
     lemma_grid_threads(l);
-    let inp = static_f32_zero_input(s);
-    lemma_static_f32_index(s, &inp, c.buffer as int, c.index as int);
+    let inp = vector_zero_input(s);
+    lemma_vector_index(s, &inp, c.buffer as int, c.index as int);
     assert(f32_cell(s, &inp, c.buffer, seq![c.index as int]));
     let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
         f32_binding(s, &inp, l.params@, base, mem);

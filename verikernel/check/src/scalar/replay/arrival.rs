@@ -110,13 +110,18 @@ pub(super) proof fn lemma_barrier(
         let y = post.threads[i];
         let v = pre.ideals[i];
         address::lemma_frame(&k.contract, &lane.addr, contexts[i], x, y);
-        registers::lemma_frame(lane.bank@, inp, x, v, y, v);
+        registers::lemma_frame(lane.bank@, old_at(&k.contract, inp), x, v, y, v);
         image::lemma_frame(&k.contract, inp, contexts[i], x, v, y, v, lane.writes@, lane.values@);
     }
     assert forall|bank: &[Vec<Option<[Float; 2]>>]| #[trigger]
-        bank@ == d.pairs@ implies values::represents(bank, post, t.views[g], old_at(inp)) by {
+        bank@ == d.pairs@ implies values::represents(
+        bank,
+        post,
+        t.views[g],
+        old_at(&k.contract, inp),
+    ) by {
         reveal(values::represents);
-        assert(values::represents(bank, pre, z.views[g], old_at(inp)));
+        assert(values::represents(bank, pre, z.views[g], old_at(&k.contract, inp)));
         assert forall|i: int| 0 <= i < 32 implies {
             let row = bank[i]@;
             &&& row.len() == (#[trigger] post.threads[i]).r.len()
@@ -126,7 +131,7 @@ pub(super) proof fn lemma_barrier(
                     t.views[g][i],
                     id,
                     row[id as int]->Some_0,
-                    old_at(inp),
+                    old_at(&k.contract, inp),
                 )
         } by {
             let row = bank[i]@;
@@ -137,7 +142,7 @@ pub(super) proof fn lemma_barrier(
                 t.views[g][i],
                 id,
                 row[id as int]->Some_0,
-                old_at(inp),
+                old_at(&k.contract, inp),
             ) by {
                 accumulator::lemma_pair_frame(
                     pre.threads[i],
@@ -145,7 +150,7 @@ pub(super) proof fn lemma_barrier(
                     z.views[g][i],
                     id,
                     row[id as int]->Some_0,
-                    old_at(inp),
+                    old_at(&k.contract, inp),
                 );
             }
         }

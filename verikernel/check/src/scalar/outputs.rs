@@ -87,7 +87,7 @@ spec fn all_checked(s: &OpSpec, data: Option<(Seq<Cell>, Seq<Float>)>) -> bool {
             let o = #[trigger] s.math.outputs@[i];
             &&& o.target < s.domain.buffers@.len()
             &&& forall|c: Cell|
-                c.buffer == o.target && c.index < static_f32_len(s, o.target as int)
+                c.buffer == o.target && c.index < vector_len(s, o.target as int)
                     ==> #[trigger] checked(s, data, c, o.body)
         }
 }
@@ -111,7 +111,7 @@ fn budget(s: &OpSpec, slots: &[Option<usize>], capacity: usize, by_stores: bool)
             },
 {
     if slots.len() != s.domain.buffers.len() || slots.len() != s.effects.null_slot_protected.len()
-        || !supports_static_f32(s) {
+        || !matches!(vector_domain(s), VectorDomain::F32) {
         return Err(Issue::Unsupported);
     }
     let mut left = capacity as u64;
@@ -132,7 +132,7 @@ fn budget(s: &OpSpec, slots: &[Option<usize>], capacity: usize, by_stores: bool)
                 return Err(Issue::Unsupported);
             }
             proof {
-                assert(static_f32_buffer(&s.domain.buffers@[b as int]));
+                assert(vector_buffer(&s.domain.buffers@[b as int]));
             }
             let Extent::Const { val } = &s.domain.buffers[b].shape[0] else {
                 return Err(Issue::Unsupported);
@@ -176,10 +176,10 @@ fn check_buffer(
         res is Ok && graph_ordered(s.math.nodes@) && numerics_well_formed(s) ==> {
             let o = s.math.outputs@[output as int];
             &&& forall|c: Cell|
-                c.buffer == o.target && c.index < static_f32_len(s, o.target as int)
+                c.buffer == o.target && c.index < vector_len(s, o.target as int)
                     ==> #[trigger] checked(s, None, c, o.body)
             &&& (*final(first)) is None ==> forall|c: Cell|
-                c.buffer == o.target && c.index < static_f32_len(s, o.target as int)
+                c.buffer == o.target && c.index < vector_len(s, o.target as int)
                     ==> #[trigger] checked(s, projection(ledger), c, o.body)
         },
 {
@@ -187,7 +187,7 @@ fn check_buffer(
     let buffer = o.target;
     let body = o.body;
     proof {
-        assert(static_f32_buffer(&s.domain.buffers@[buffer as int]));
+        assert(vector_buffer(&s.domain.buffers@[buffer as int]));
     }
     let Extent::Const { val } = &s.domain.buffers[buffer as usize].shape[0] else {
         return Err(Issue::Unsupported);
@@ -202,7 +202,7 @@ fn check_buffer(
             s.math.outputs@[output as int].body == body,
             (*old(first)) is Some ==> *first == *old(first),
             graph_ordered(s.math.nodes@) && (*first) is Some ==> (*first)->Some_0.projected(s),
-            j <= *val == static_f32_len(s, buffer as int) <= 4294967296,
+            j <= *val == vector_len(s, buffer as int) <= 4294967296,
             graph_ordered(s.math.nodes@) && numerics_well_formed(s) ==> forall|c: Cell|
                 c.buffer == buffer && c.index < j ==> #[trigger] checked(s, None, c, body),
             graph_ordered(s.math.nodes@) && numerics_well_formed(s) && (*first) is None ==> forall|
@@ -253,7 +253,7 @@ fn check_buffer(
         }
         proof {
             if graph_ordered(s.math.nodes@) && numerics_well_formed(s) {
-                assert(static_f32_buffer(&s.domain.buffers@[buffer as int]));
+                assert(vector_buffer(&s.domain.buffers@[buffer as int]));
                 assert(checked(s, None, cell, body));
                 if (*first) is None {
                     assert(checked(s, projection(ledger), cell, body));
@@ -289,8 +289,8 @@ proof fn lemma_cell(
 {
     let o = s.math.outputs@[i];
     let c = Cell { buffer: o.target, index: p[0] as u32 };
-    lemma_static_f32_shape(s, inp, o.target as int);
-    assert(0 <= p[0] < static_f32_len(s, o.target as int));
+    lemma_vector_shape(s, inp, o.target as int);
+    assert(0 <= p[0] < vector_len(s, o.target as int));
     assert(p =~= seq![c.index as int]);
     assert(checked(s, data, c, o.body));
 }
@@ -319,14 +319,14 @@ proof fn lemma_defined(s: &OpSpec, inp: &InputState, data: Option<(Seq<Cell>, Se
     } by {
         let o = s.math.outputs@[i];
         let b = o.target as int;
-        lemma_static_f32_shape(s, inp, b);
+        lemma_vector_shape(s, inp, b);
         assert forall|p: Shape| #[trigger]
             inside(buffer_shape(s, inp, b), p) implies reference_value_defined(
             s.domain.buffers@[b].dtype,
             eval_expr(s, inp, p, Seq::empty(), &o.body),
         ) by {
             lemma_cell(s, inp, data, i, p);
-            assert(static_f32_buffer(&s.domain.buffers@[b]));
+            assert(vector_buffer(&s.domain.buffers@[b]));
         }
     }
 }
@@ -348,13 +348,13 @@ proof fn lemma_valid(s: &OpSpec, slots: Seq<Option<usize>>, data: Option<(Seq<Ce
     } by {
         let o = s.math.outputs@[i];
         let c = Cell { buffer: o.target, index: 0 };
-        assert(static_f32_buffer(&s.domain.buffers@[o.target as int]));
+        assert(vector_buffer(&s.domain.buffers@[o.target as int]));
         assert(checked(s, data, c, o.body));
         assert(out_or_inout_at(s, o.target as int));
     }
     lemma_indexed_math(s, slots);
-    lemma_static_f32_domain(s);
-    lemma_static_f32_nonempty(s);
+    lemma_vector_domain(s);
+    lemma_vector_nonempty(s);
     assert forall|inp: InputState|
         domain_assumptions(s, &inp) && constraints_hold(s, &inp) implies outputs_defined(
         s,
@@ -466,14 +466,14 @@ fn walk(
                 0 <= i < s.math.outputs@.len() ==> {
                     let o = #[trigger] s.math.outputs@[i];
                     o.target < b ==> forall|c: Cell|
-                        c.buffer == o.target && c.index < static_f32_len(s, o.target as int)
+                        c.buffer == o.target && c.index < vector_len(s, o.target as int)
                             ==> #[trigger] checked(s, None, c, o.body)
                 },
             indexed(s, slots@) && numerics_well_formed(s) && first is None ==> forall|i: int|
                 0 <= i < s.math.outputs@.len() ==> {
                     let o = #[trigger] s.math.outputs@[i];
                     o.target < b ==> forall|c: Cell|
-                        c.buffer == o.target && c.index < static_f32_len(s, o.target as int)
+                        c.buffer == o.target && c.index < vector_len(s, o.target as int)
                             ==> #[trigger] checked(s, projection(ledger), c, o.body)
                 },
         decreases slots.len() - b,
@@ -558,7 +558,7 @@ pub proof fn lemma_image(
     } by {
         let o = s.math.outputs@[i];
         let b = o.target as int;
-        assert(static_f32_buffer(&s.domain.buffers@[b]));
+        assert(vector_buffer(&s.domain.buffers@[b]));
         assert(output_def_well_formed(s, o.target, &o.body));
         assert forall|p: Shape| #[trigger] inside(buffer_shape(s, inp, b), p) implies {
             let r = eval_expr(s, inp, p, Seq::empty(), &o.body);
