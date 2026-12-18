@@ -812,8 +812,138 @@ fn warp_decisions() {
     }
 }
 
+#[function(outputs(y))]
+fn exchange_result(x: Value<Real, 1>) -> Value<Real, 1> {
+    x + CoreDy { m: 1, e: 4 }
+}
+
+fn exchange_decisions() {
+    use verikernel_check::{Pending, scalar::{compare::Mismatch, outputs::Issue, replay::Stop}};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Exchange {
+        Once, Released, EarlyReuse, NoBarrier, ReaderOnlyBarrier, NoRows, AliasedRows, Corrupt,
+    }
+    use Exchange::*;
+
+    let v = Tensor::f32([32]);
+    let r = CoreValueRange { lo: CoreDy { m: -1, e: 0 }, hi: CoreDy { m: 1, e: 0 } };
+    let spec = exchange_result::freeze(exchange_result::Tensors { x: v.range(r), y: v }, budget(-10)).unwrap();
+    for target in [TargetArch::Sm90, TargetArch::Sm90a, TargetArch::Sm120, TargetArch::Sm120a] {
+        let submit = |case| {
+            let launch = Launch { entry: "exchange", target, grid: [1; 3], block: [64, 1, 1] };
+            build(&spec, launch, |k, op| {
+                let tile = k.shared_b8(512)?;
+                let (base, row, lane, tid, pred) = (k.r()?, k.r()?, k.r()?, k.r()?, k.pred()?);
+                let base = k.smem_base(base, tile)?;
+                let lane = k.read_special(lane, SpecialReg::LaneId)?;
+                let row = k.mad_lo_u32(row, lane, 16, base)?;
+                let tid = k.read_special(tid, SpecialReg::TidX)?;
+                let producer = k.setp_u32(pred, verikernel::CmpOp::Lt, tid, 32)?;
+
+                // Only top-level definitions are observable. Name the seed,
+                // not the result of the MMA inside the reader's branch.
+                let (x, off, seed) = (k.rd()?, k.rd()?, k.f32()?);
+                let x = k.ld_param_u64(x, op.ports().x)?;
+                let off = k.mul_wide_u32(off, lane, 4)?;
+                let src = k.add_u64(x.reg(), x, off)?;
+                let c = k.ld_global_f32(seed, src)?;
+                k.hint(c).represents(op.math().x, [0]);
+
+                k.if_else(producer, |k| {
+                    let (f, p) = (k.f32()?, k.r()?);
+                    let value = if case == Corrupt { 0.5f32 } else { 1.0f32 };
+                    let f = k.mov_f32(f, value.to_bits())?;
+                    let packed = k.cvt_rn_bf16x2_f32(p, f, f)?;
+                    if case != NoRows {
+                        let addr = if case == AliasedRows { base } else { row };
+                        k.stmatrix_x4_b16(addr, [packed; 4], false)?;
+                    }
+                    Ok(())
+                }, |_| Ok(()))?;
+                if !matches!(case, NoBarrier | ReaderOnlyBarrier) {
+                    k.bar_sync()?;
+                }
+                k.if_else(producer, |_| Ok(()), |k| {
+                    if case == ReaderOnlyBarrier { k.bar_sync()?; }
+                    let words = [k.r()?, k.r()?, k.r()?, k.r()?];
+                    let a = k.ldmatrix_x4_b16(words, row, false)?;
+                    let dst = [k.f32()?, k.f32()?, k.f32()?, k.f32()?];
+                    let d = k.mma_sync_bf16_m16n8k16(dst, a, [a[0], a[1]], [c; 4])?;
+                    let y = k.rd()?;
+                    let y = k.ld_param_u64(y, op.ports().y)?;
+                    let out = k.add_u64(y.reg(), y, off)?;
+                    k.st_global_f32(out, d[0])
+                })?;
+
+                // The two reuse schedules differ only by reader release.
+                if case == Released { k.bar_sync()?; }
+                if matches!(case, Released | EarlyReuse) {
+                    k.if_else(producer, |k| {
+                        let (f, p) = (k.f32()?, k.r()?);
+                        let two = k.mov_f32(f, 2f32.to_bits())?;
+                        let packed = k.cvt_rn_bf16x2_f32(p, two, two)?;
+                        k.stmatrix_x4_b16(row, [packed; 4], false)
+                    }, |_| Ok(()))?;
+                }
+                Ok(())
+            }).unwrap()
+        };
+
+        let good = submit(Once);
+        let (s, _, l) = good.frames();
+        for case in [NoBarrier, ReaderOnlyBarrier, NoRows, AliasedRows, Corrupt, EarlyReuse] {
+            let wrong = submit(case);
+            let (spec, p, launch) = wrong.frames();
+            assert_eq!((spec, launch), (s, l));
+            let hints = wrong.hints();
+            for h in [None, Some(&hints)] {
+                let Verdict::Inconclusive(reason) = verify(s, p, l, h).verdict else {
+                    panic!("{target:?} {case:?}: expected an incomplete CTA check");
+                };
+                let expected = match case {
+                    ReaderOnlyBarrier => matches!(reason, Pending::Warp {
+                        first_thread: 32, stop: Stop::Barrier { expected: None, .. },
+                    }),
+                    AliasedRows => matches!(reason, Pending::Warp {
+                        first_thread: 0, stop: Stop::Memory { .. },
+                    }),
+                    NoBarrier | NoRows | EarlyReuse => matches!(reason, Pending::Warp {
+                        first_thread: 32, stop: Stop::Memory { .. },
+                    }),
+                    Corrupt => matches!(reason, Pending::Output(Issue::Mismatch {
+                        cell, mismatch: Mismatch::IdealMismatch,
+                    }) if cell.buffer == 1 && cell.index == 0),
+                    Once | Released => unreachable!(),
+                };
+                assert!(expected, "{target:?} {case:?}: {reason:?}");
+            }
+        }
+
+        for (candidate, reuse) in [(&good, false), (&submit(Released), true)] {
+            assert_eq!((candidate.frames().0, candidate.frames().2), (s, l));
+            let (plain, _) = accepted(candidate, false);
+            let (guided, work) = accepted(candidate, true);
+            assert_eq!(plain.emit(), guided.emit());
+            assert!(work.issue.is_none() && work.unresolved.is_none() && work.sparse_nodes > 0);
+            let ptx = std::str::from_utf8(plain.emit()).unwrap();
+            assert!(ptx.lines().any(|line| line.trim().starts_with(".shared .align 16 .b8 ")
+                && line.ends_with("[512];")));
+            let store = "stmatrix.sync.aligned.m8n8.x4.shared.b16";
+            let load = "ldmatrix.sync.aligned.m8n8.x4.shared.b16";
+            let mma = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
+            let mut ops = ptx.split_ascii_whitespace().filter(|word|
+                ["bar.sync", store, load, mma].contains(word));
+            assert!(ops.by_ref().take(4).eq([store, "bar.sync", load, mma]));
+            if reuse { assert!(ops.by_ref().take(2).eq(["bar.sync", store])); }
+            assert_eq!(ops.next(), None);
+        }
+    }
+}
+
 fn main() {
     decisions();
+    exchange_decisions();
     grid_decisions();
     control_decisions();
     recurrences();

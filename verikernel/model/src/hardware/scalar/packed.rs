@@ -321,6 +321,75 @@ pub open spec fn rounded(arch: TargetArch, a: int, b: int) -> bool {
     &&& spec_hw_bf16_cast_axiom(spec_hw_profile(arch), x, binary_value(Storage::Bf16, b))
 }
 
+// Within a sign, finite BF16 encodings have strictly increasing magnitude.
+proof fn magnitude_order(a: int, b: int)
+    requires
+        Storage::Bf16.finite(a),
+        Storage::Bf16.finite(b),
+        (a >= 32768) == (b >= 32768),
+        a < b,
+    ensures
+        mag(a) < mag(b),
+    decreases b - a,
+{
+    layout(a);
+    layout(b);
+    layout(a + 1);
+    adjacent(a);
+    if a + 1 < b {
+        magnitude_order(a + 1, b);
+    }
+}
+
+/// An exactly representable operand has no conversion error. This is value
+/// equality: a zero witness does not determine the sign of the result bits.
+pub proof fn lemma_exact(arch: TargetArch, a: int, b: int, witness: int)
+    requires
+        rounded(arch, a, b),
+        Storage::Bf16.finite(witness),
+        Storage::F32.decode(a) == Storage::Bf16.decode(witness),
+    ensures
+        Storage::Bf16.decode(b) == Storage::F32.decode(a),
+{
+    let x = binary_value(Storage::F32, a);
+    lemma_binary_value(Storage::F32, a);
+    layout(b);
+    layout(witness);
+    // Compare on the result's side of zero, even for the other signed zero.
+    let c = witness % 32768 + if b >= 32768 {
+        32768int
+    } else {
+        0int
+    };
+    layout(c);
+    significand(witness);
+    significand(c);
+    assert(mag(c) == abs(rat_real(x)));
+    distance_to(b, x);
+    if b < c {
+        layout(b + 1);
+        adjacent(b);
+        if b + 1 < c {
+            magnitude_order(b + 1, c);
+        }
+        distance_to(b + 1, x);
+        lemma_rat_compare(err(b, x), err(b + 1, x));
+        assert(false);
+    } else if c < b {
+        layout(b - 1);
+        adjacent(b - 1);
+        if c < b - 1 {
+            magnitude_order(c, b - 1);
+        }
+        distance_to(b - 1, x);
+        lemma_rat_compare(err(b, x), err(b - 1, x));
+        assert(false);
+    }
+    lemma_binary_value(Storage::Bf16, b);
+    lemma_rat_sub(binary_value(Storage::Bf16, b), x);
+    lemma_rat_abs(rat_sub(binary_value(Storage::Bf16, b), x));
+}
+
 pub proof fn lemma_packed_halves(arch: TargetArch, hi: int, lo: int, word: int)
     requires
         cvt_rn_bf16x2_f32(arch, hi, lo).allows(word),

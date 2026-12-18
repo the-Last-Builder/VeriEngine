@@ -2,7 +2,9 @@
 use super::*;
 use crate::profile::hw_profile;
 use verikernel_model::hardware::scalar::packed as hw;
+use verikernel_model::hardware::tensor::*;
 use verikernel_model::hardware::*;
+use vstd::arithmetic::power2::*;
 
 verus! {
 
@@ -69,6 +71,76 @@ proof fn lemma_radius(arch: TargetArch, a: int, b: int, bound: real)
     ;
 }
 
+// A capped dyadic proposes an eight-bit significand. The exact comparison
+// below, not the direction of rounding, decides whether to use its bits.
+fn exact_encoding(d: CoreDy) -> (out: Option<u16>)
+    ensures
+        out is Some ==> Storage::Bf16.finite(out->Some_0 as int) && Storage::Bf16.decode(
+            out->Some_0 as int,
+        ) == real_dy(d),
+{
+    let v = dy_cap_up(d, 8)?;
+    proof {
+        reveal(vstd::arithmetic::power::pow);
+        assert(pow2(8) == 256) by (compute_only);
+    }
+    let mut m = if v.m < 0 {
+        -v.m
+    } else {
+        v.m
+    };
+    let mut e = if m == 0 {
+        -133i64
+    } else {
+        v.e
+    };
+    // Subnormals use the same unit as the smallest normal binade.
+    while m < 128 && e > -133
+        invariant
+            0 <= m <= 255,
+        decreases e as int + 133,
+    {
+        m *= 2;
+        e -= 1;
+    }
+    if !(-133..=120).contains(&e) {
+        return None;
+    }
+    let candidate = CoreDy {
+        m: if v.m < 0 {
+            -m
+        } else {
+            m
+        },
+        e,
+    };
+    if exact::cmp(d, candidate) != 0 {
+        return None;
+    }
+    let mag = (e + 133) as u16 * 128 + m as u16;
+    let bits = if v.m < 0 {
+        32768 + mag
+    } else {
+        mag
+    };
+    proof {
+        let t = Storage::Bf16;
+        reveal(vstd::arithmetic::power::pow);
+        assert(Storage::Bf16.sign_bit() == 32768 && pow2(7) == 128 && pow2(16) == 65536)
+            by (compute_only);
+        assert(bits % 32768 == mag);
+        if m < 128 {
+            assert(e == -133 && mag / 128 == 0);
+        } else {
+            assert(mag / 128 == e + 134 && mag % 128 == m - 128);
+        }
+        assert(t.finite(bits as int));
+        assert(mma_dy(t, bits as int) == candidate);
+        lemma_mma_decode(t, bits as int);
+    }
+    Some(bits)
+}
+
 /// The excluded midpoint to infinity is (512 - 1) * 2^119.
 pub fn cast(arch: TargetArch, v: Float) -> (out: Option<Float>)
     ensures
@@ -78,11 +150,20 @@ pub fn cast(arch: TargetArch, v: Float) -> (out: Option<Float>)
     if v.bound.m < 0 || v.error.m < 0 || exact::cmp(v.bound, limit) >= 0 {
         return None;
     }
-    let p = hw_profile(arch);
-    let radius = add_up(mul_up(p.bf16_cast_rel, v.bound)?, p.bf16_cast_abs)?;
-    let bound = add_up(v.bound, radius)?;
-    let error = add_up(v.error, radius)?;
-    let r = Float { ideal: v.ideal, bound, error };
+    let witness = if v.ideal.variable.is_none() && v.error.m == 0 {
+        exact_encoding(v.ideal.bias)
+    } else {
+        None
+    };
+    let r = if witness.is_some() {
+        v
+    } else {
+        let p = hw_profile(arch);
+        let radius = add_up(mul_up(p.bf16_cast_rel, v.bound)?, p.bf16_cast_abs)?;
+        let bound = add_up(v.bound, radius)?;
+        let error = add_up(v.error, radius)?;
+        Float { ideal: v.ideal, bound, error }
+    };
     proof {
         assert(real_dy(limit) == two(128) - two(119)) by {
             lemma_dy_scale(limit);
@@ -109,7 +190,13 @@ pub fn cast(arch: TargetArch, v: Float) -> (out: Option<Float>)
                 ideal,
             ) by {
                 assert(hw::rounded(arch, a, b));
-                lemma_radius(arch, a, b, real_dy(v.bound));
+                if let Some(code) = witness {
+                    super::lemma_zero(v.error);
+                    assert(Storage::F32.decode(a) == ideal && ideal == real_dy(v.ideal.bias));
+                    hw::lemma_exact(arch, a, b, code as int);
+                } else {
+                    lemma_radius(arch, a, b, real_dy(v.bound));
+                }
             }
         }
     }
@@ -220,19 +307,34 @@ mod tests {
     }
 
     #[test]
-    fn small_signed_inputs_pay_the_absolute_allowance() {
+    fn exact_binary_values_do_not_pay_a_conversion_radius() {
         for arch in TARGETS {
-            for bits in [0, 0x80000000, 1, 0x80000001] {
-                let v = immediate(bits).unwrap();
-                let r = cast(arch, v).unwrap();
-                assert!(affine::equivalent(r.ideal, v.ideal));
-                assert!(exact::cmp(r.error, CoreDy { m: 1, e: -134 }) >= 0);
-                assert!(exact::cmp(r.error, CoreDy { m: 1, e: -133 }) < 0);
+            for sign in [0, 0x80000000] {
+                // Both zeros, least/largest BF16 subnormals, the normal
+                // boundary, nontrivial mantissas and the last finite value.
+                for high in [0, 1, 0x7f, 0x80, 0x3f80, 0x402b, 0x7f7f] {
+                    let v = immediate(sign | (high << 16)).unwrap();
+                    let r = cast(arch, v).unwrap();
+                    assert_eq!(r.error.m, 0);
+                    assert_eq!(exact::cmp(r.bound, v.bound), 0);
+                    assert!(affine::equivalent(r.ideal, v.ideal));
+                }
+                for bits in [1, 0x8000, 0x3f80_0001, 0x3f80_8000] {
+                    let v = immediate(sign | bits).unwrap();
+                    let r = cast(arch, v).unwrap();
+                    assert!(affine::equivalent(r.ideal, v.ideal));
+                    assert!(exact::cmp(r.error, CoreDy { m: 1, e: -134 }) >= 0);
+                    if bits < 0x10000 {
+                        assert!(exact::cmp(r.error, CoreDy { m: 1, e: -133 }) < 0);
+                    }
+                }
             }
-            let negative = immediate(0xbf800000).unwrap();
-            let r = cast(arch, negative).unwrap();
-            assert!(affine::equivalent(r.ideal, negative.ideal));
-            assert!(exact::cmp(r.error, CoreDy { m: 1, e: -8 }) > 0);
+            let noisy = Float {
+                error: CoreDy { m: 1, e: -9 },
+                ..immediate(0x3f80_0000).unwrap()
+            };
+            let r = cast(arch, noisy).unwrap();
+            assert!(exact::cmp(r.error, noisy.error) > 0);
         }
     }
 

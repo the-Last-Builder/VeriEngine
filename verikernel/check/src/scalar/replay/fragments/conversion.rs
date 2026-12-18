@@ -345,7 +345,6 @@ mod tests {
         let [a, b] = slot.unwrap();
         assert!(affine::equivalent(a.ideal, low.ideal));
         assert!(affine::equivalent(b.ideal, high.ideal));
-        assert!(a.error.m > 0 && b.error.m > 0);
     }
 
     #[test]
@@ -371,6 +370,13 @@ mod tests {
             assert!(clear_lane(&mut row, Reg32 { id: 0 }));
             assert!(row[0].is_none());
             check(row[1], b, a);
+            let near = immediate(3.25f32.to_bits() + 1).unwrap();
+            let f = [Some(near), Some(b)];
+            assert!(cast_lane(arch, &cast(1, 0, 1), &f, &mut addr, &mut row));
+            check(row[1], b, near);
+            let [low, high] = row[1].unwrap();
+            assert_eq!(low.error.m, 0);
+            assert!(high.error.m > 0);
         }
     }
 
