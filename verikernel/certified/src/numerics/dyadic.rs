@@ -2925,6 +2925,34 @@ pub fn dy_div_up(a: CoreDy, b: CoreDy) -> (res: Option<CoreDy>)
             None => true,
         },
 {
+    dy_div_directed(a, b, true)
+}
+
+/// Downward-rounded `a / b` for `a >= 0, b > 0` (`res * b <= a`).
+pub fn dy_div_down(a: CoreDy, b: CoreDy) -> (res: Option<CoreDy>)
+    ensures
+        match res {
+            Some(r) => a.m >= 0 && b.m > 0 && r.m >= 0 && rat_wf(dy_to_rat(r)) && rat_le(
+                rat_mul(dy_to_rat(r), dy_to_rat(b)),
+                dy_to_rat(a),
+            ),
+            None => true,
+        },
+{
+    dy_div_directed(a, b, false)
+}
+
+fn dy_div_directed(a: CoreDy, b: CoreDy, round_up: bool) -> (res: Option<CoreDy>)
+    ensures
+        match res {
+            Some(r) => a.m >= 0 && b.m > 0 && r.m >= 0 && rat_wf(dy_to_rat(r)) && (if round_up {
+                rat_le(dy_to_rat(a), rat_mul(dy_to_rat(r), dy_to_rat(b)))
+            } else {
+                rat_le(rat_mul(dy_to_rat(r), dy_to_rat(b)), dy_to_rat(a))
+            }),
+            None => true,
+        },
+{
     if a.m < 0 || b.m <= 0 {
         return None;
     }
@@ -2941,6 +2969,12 @@ pub fn dy_div_up(a: CoreDy, b: CoreDy) -> (res: Option<CoreDy>)
                 dy_to_rat(a),
                 rat_zero(),
                 rat_mul(dy_to_rat(z), dy_to_rat(b)),
+                rat_zero(),
+            );
+            lemma_rat_eq_le_congr(
+                rat_mul(dy_to_rat(z), dy_to_rat(b)),
+                rat_zero(),
+                dy_to_rat(a),
                 rat_zero(),
             );
         }
@@ -2997,7 +3031,7 @@ pub fn dy_div_up(a: CoreDy, b: CoreDy) -> (res: Option<CoreDy>)
         lemma_pow2_128_eq();
         lemma_pow2_strictly_increases(CORE_DY_MAX_MANTISSA_BITS as nat, 127nat);
     }
-    let q_up: u128 = if rem != 0 {
+    let rounded: u128 = if round_up && rem != 0 {
         q + 1
     } else {
         q
@@ -3005,16 +3039,16 @@ pub fn dy_div_up(a: CoreDy, b: CoreDy) -> (res: Option<CoreDy>)
     let out_e: i128 = q_msb - ((CORE_DY_MAX_MANTISSA_BITS - 1) as i128);
     let r = match core_dy_from_sign_mag_directed(
         false,
-        q_up,
+        rounded,
         out_e,
         CORE_DY_MAX_MANTISSA_BITS,
-        true,
+        round_up,
     ) {
         Some(v) => v,
         None => return None,
     };
     proof {
-        lemma_dy_div_up_post(
+        lemma_dy_div_post(
             a,
             b,
             r,
@@ -3032,7 +3066,8 @@ pub fn dy_div_up(a: CoreDy, b: CoreDy) -> (res: Option<CoreDy>)
             n_init,
             q,
             rem,
-            q_up,
+            rounded,
+            round_up,
             out_e,
         );
     }
@@ -3119,7 +3154,7 @@ fn dy_div_long_bits(n_init: u128, d0: u128) -> (res: (u128, u128))
     (q, rem)
 }
 
-proof fn lemma_dy_div_up_int_ineq(
+proof fn lemma_dy_div_int_ineq(
     num: u128,
     den: u128,
     sh_n: u32,
@@ -3132,7 +3167,8 @@ proof fn lemma_dy_div_up_int_ineq(
     n_init: u128,
     q: u128,
     rem: u128,
-    q_up: u128,
+    rounded: u128,
+    round_up: bool,
 )
     requires
         p_n as nat == pow2(sh_n as nat),
@@ -3147,7 +3183,7 @@ proof fn lemma_dy_div_up_int_ineq(
         (rem as int) < 2 * (d0 as int),
         (n_init as int) * (pow2(CORE_DY_MAX_MANTISSA_BITS as nat) as int) == 2 * (q as int) * (
         d0 as int) + (rem as int),
-        q_up as int == if rem != 0 {
+        rounded as int == if round_up && rem != 0 {
             (q as int) + 1
         } else {
             q as int
@@ -3161,9 +3197,13 @@ proof fn lemma_dy_div_up_int_ineq(
             };
             let lhs_exp: nat = (sh_n as nat) + extra_n + 95nat;
             let rhs_exp: nat = sh_d as nat;
-            (num as int) * (pow2(lhs_exp) as int) <= ((q_up as int) * (den as int)) * (pow2(
-                rhs_exp,
-            ) as int)
+            let lhs = (num as int) * (pow2(lhs_exp) as int);
+            let rhs = ((rounded as int) * (den as int)) * (pow2(rhs_exp) as int);
+            if round_up {
+                lhs <= rhs
+            } else {
+                rhs <= lhs
+            }
         }),
 {
     lemma_pow2_unfold(CORE_DY_MAX_MANTISSA_BITS as nat);
@@ -3176,7 +3216,11 @@ proof fn lemma_dy_div_up_int_ineq(
         lemma_mul_basics(d0 as int);
         lemma_mul_is_distributive_add(2, (q as int) * (d0 as int), d0 as int);
     }
-    assert((n_init as int) * (pow2(95) as int) <= (q_up as int) * (d0 as int));
+    if round_up {
+        assert((n_init as int) * (pow2(95) as int) <= (rounded as int) * (d0 as int));
+    } else {
+        assert((rounded as int) * (d0 as int) <= (n_init as int) * (pow2(95) as int));
+    }
     let extra_n: nat = if extra_mul2 {
         1nat
     } else {
@@ -3190,34 +3234,38 @@ proof fn lemma_dy_div_up_int_ineq(
     assert(pow2(0) == 1 && pow2(1) == 2);
     lemma_mul_is_associative(num as int, p_n as int, pow2(extra_n) as int);
     lemma_mul_is_associative(num as int, pow2((sh_n as nat) + extra_n) as int, pow2(95) as int);
-    lemma_mul_is_associative(q_up as int, den as int, p_d as int);
+    lemma_mul_is_associative(rounded as int, den as int, p_d as int);
 }
 
-proof fn lemma_pow2_mul_cancel(x: int, y: int, e1: nat, e2: nat)
+// Compare at the common exponent of the scaled long-division identity.
+proof fn lemma_dy_scaled_le(x: int, ex: int, kx: nat, y: int, ey: int, ky: nat)
     requires
-        x * (pow2(e1) as int) <= y * (pow2(e2) as int),
+        ex - kx == ey - ky,
+        x * (pow2(kx) as int) <= y * (pow2(ky) as int),
     ensures
-        e2 >= e1 ==> x <= y * (pow2((e2 - e1) as nat) as int),
-        e1 > e2 ==> x * (pow2((e1 - e2) as nat) as int) <= y,
+        rat_le(dy_int_to_rat(x, ex), dy_int_to_rat(y, ey)),
 {
-    if e2 >= e1 {
-        let k: nat = (e2 - e1) as nat;
-        lemma_pow2_adds(e1, k);
-        lemma_pow2_pos(e1);
-        lemma_mul_is_commutative(pow2(e1) as int, pow2(k) as int);
-        lemma_mul_is_associative(y, pow2(k) as int, pow2(e1) as int);
-        lemma_int_mul_cancel_pos(x, y * (pow2(k) as int), pow2(e1) as int);
-    } else {
-        let k: nat = (e1 - e2) as nat;
-        lemma_pow2_adds(e2, k);
-        lemma_pow2_pos(e2);
-        lemma_mul_is_commutative(pow2(e2) as int, pow2(k) as int);
-        lemma_mul_is_associative(x, pow2(k) as int, pow2(e2) as int);
-        lemma_int_mul_cancel_pos(x * (pow2(k) as int), y, pow2(e2) as int);
-    }
+    let e = ex - kx;
+    let u = x * (pow2(kx) as int);
+    let v = y * (pow2(ky) as int);
+    lemma_dy_int_shift(x, ex, kx);
+    lemma_dy_int_shift(y, ey, ky);
+    lemma_dy_int_cmp(u, e, v, e);
+    lemma2_to64();
+    lemma_mul_basics(u);
+    lemma_dy_int_wf(u, e);
+    lemma_dy_int_wf(v, e);
+    lemma_dy_int_wf(x, ex);
+    lemma_dy_int_wf(y, ey);
+    lemma_rat_eq_le_congr(
+        dy_int_to_rat(u, e),
+        dy_int_to_rat(x, ex),
+        dy_int_to_rat(v, e),
+        dy_int_to_rat(y, ey),
+    );
 }
 
-proof fn lemma_dy_div_up_post(
+proof fn lemma_dy_div_post(
     a: CoreDy,
     b: CoreDy,
     r: CoreDy,
@@ -3235,7 +3283,8 @@ proof fn lemma_dy_div_up_post(
     n_init: u128,
     q: u128,
     rem: u128,
-    q_up: u128,
+    rounded: u128,
+    round_up: bool,
     out_e: i128,
 )
     requires
@@ -3259,7 +3308,7 @@ proof fn lemma_dy_div_up_post(
         (rem as int) < 2 * (d0 as int),
         (n_init as int) * (pow2(CORE_DY_MAX_MANTISSA_BITS as nat) as int) == 2 * (q as int) * (
         d0 as int) + (rem as int),
-        q_up as int == if rem != 0 {
+        rounded as int == if round_up && rem != 0 {
             (q as int) + 1
         } else {
             q as int
@@ -3270,11 +3319,19 @@ proof fn lemma_dy_div_up_post(
         } else {
             0int
         }) - 95,
-        rat_le(dy_int_to_rat(q_up as int, out_e as int), dy_to_rat(r)),
+        if round_up {
+            rat_le(dy_int_to_rat(rounded as int, out_e as int), dy_to_rat(r))
+        } else {
+            rat_le(dy_to_rat(r), dy_int_to_rat(rounded as int, out_e as int))
+        },
     ensures
-        rat_le(dy_to_rat(a), rat_mul(dy_to_rat(r), dy_to_rat(b))),
+        if round_up {
+            rat_le(dy_to_rat(a), rat_mul(dy_to_rat(r), dy_to_rat(b)))
+        } else {
+            rat_le(rat_mul(dy_to_rat(r), dy_to_rat(b)), dy_to_rat(a))
+        },
 {
-    lemma_dy_div_up_int_ineq(
+    lemma_dy_div_int_ineq(
         num,
         den,
         sh_n,
@@ -3287,7 +3344,8 @@ proof fn lemma_dy_div_up_post(
         n_init,
         q,
         rem,
-        q_up,
+        rounded,
+        round_up,
     );
     let extra_n: nat = if extra_mul2 {
         1nat
@@ -3296,65 +3354,33 @@ proof fn lemma_dy_div_up_post(
     };
     let lhs_exp: nat = (sh_n as nat) + extra_n + 95nat;
     let rhs_exp: nat = sh_d as nat;
-    lemma_pow2_mul_cancel(num as int, (q_up as int) * (den as int), lhs_exp, rhs_exp);
+    let prod_m = (rounded as int) * (den as int);
+    let prod_e = (out_e as int) + (b.e as int);
+    let d = dy_int_to_rat(rounded as int, out_e as int);
+    let ar = dy_to_rat(a);
+    let br = dy_to_rat(b);
+    let rr = dy_to_rat(r);
     reveal(dy_to_rat);
     lemma_dy_to_rat_wf(a);
-    lemma_dy_to_rat_wf(b);
-    lemma_dy_to_rat_wf(r);
-    lemma_dy_int_wf(q_up as int, out_e as int);
-    lemma_dy_int_wf((q_up as int) * (den as int), (out_e as int) + (b.e as int));
-    if rhs_exp >= lhs_exp {
-        let k: nat = (rhs_exp - lhs_exp) as nat;
-        lemma_dy_int_shift((q_up as int) * (den as int), (out_e as int) + (b.e as int), k);
-        lemma_dy_int_cmp(
-            num as int,
-            a.e as int,
-            ((q_up as int) * (den as int)) * (pow2(k) as int),
-            a.e as int,
-        );
-        lemma2_to64();
-        assert(pow2(0) == 1);
-        lemma_mul_basics(num as int);
-        lemma_dy_int_wf(((q_up as int) * (den as int)) * (pow2(k) as int), a.e as int);
-        lemma_rat_eq_refl(dy_to_rat(a));
-        lemma_rat_eq_sym(
-            dy_int_to_rat((q_up as int) * (den as int), (out_e as int) + (b.e as int)),
-            dy_int_to_rat(((q_up as int) * (den as int)) * (pow2(k) as int), a.e as int),
-        );
-        lemma_rat_eq_le_congr(
-            dy_to_rat(a),
-            dy_to_rat(a),
-            dy_int_to_rat(((q_up as int) * (den as int)) * (pow2(k) as int), a.e as int),
-            dy_int_to_rat((q_up as int) * (den as int), (out_e as int) + (b.e as int)),
-        );
-    } else {
-        let k: nat = (lhs_exp - rhs_exp) as nat;
-        lemma_dy_int_cmp(
-            num as int,
-            a.e as int,
-            (q_up as int) * (den as int),
-            (out_e as int) + (b.e as int),
-        );
-    }
-    lemma_dy_int_mul(q_up as int, out_e as int, den as int, b.e as int);
-    lemma_rat_wf_ops(dy_int_to_rat(q_up as int, out_e as int), dy_to_rat(b));
-    lemma_rat_wf_ops(dy_to_rat(r), dy_to_rat(b));
-    lemma_rat_eq_sym(
-        rat_mul(dy_int_to_rat(q_up as int, out_e as int), dy_to_rat(b)),
-        dy_int_to_rat((q_up as int) * (den as int), (out_e as int) + (b.e as int)),
-    );
-    lemma_rat_le_trans(
-        dy_to_rat(a),
-        dy_int_to_rat((q_up as int) * (den as int), (out_e as int) + (b.e as int)),
-        rat_mul(dy_int_to_rat(q_up as int, out_e as int), dy_to_rat(b)),
-    );
     lemma_dy_nonneg_iff(b);
-    lemma_rat_mul_le_nonneg(dy_to_rat(b), dy_int_to_rat(q_up as int, out_e as int), dy_to_rat(r));
-    lemma_rat_le_trans(
-        dy_to_rat(a),
-        rat_mul(dy_int_to_rat(q_up as int, out_e as int), dy_to_rat(b)),
-        rat_mul(dy_to_rat(r), dy_to_rat(b)),
-    );
+    lemma_dy_to_rat_wf(r);
+    lemma_dy_int_wf(rounded as int, out_e as int);
+    lemma_dy_int_wf(prod_m, prod_e);
+    lemma_dy_int_mul(rounded as int, out_e as int, den as int, b.e as int);
+    lemma_rat_wf_ops(d, br);
+    lemma_rat_wf_ops(rr, br);
+    lemma_rat_eq_refl(ar);
+    if round_up {
+        lemma_dy_scaled_le(num as int, a.e as int, lhs_exp, prod_m, prod_e, rhs_exp);
+        lemma_rat_eq_le_congr(ar, ar, rat_mul(d, br), dy_int_to_rat(prod_m, prod_e));
+        lemma_rat_mul_le_nonneg(br, d, rr);
+        lemma_rat_le_trans(ar, rat_mul(d, br), rat_mul(rr, br));
+    } else {
+        lemma_dy_scaled_le(prod_m, prod_e, rhs_exp, num as int, a.e as int, lhs_exp);
+        lemma_rat_eq_le_congr(rat_mul(d, br), dy_int_to_rat(prod_m, prod_e), ar, ar);
+        lemma_rat_mul_le_nonneg(br, rr, d);
+        lemma_rat_le_trans(rat_mul(rr, br), rat_mul(d, br), ar);
+    }
 }
 
 /// Exact `max(|lo|, |hi|)` for an interval `[lo, hi]`.
@@ -3523,3 +3549,55 @@ pub(super) proof fn lemma_range_abs_max_bounds_x(lo: CoreDy, hi: CoreDy, x: Spec
 }
 
 } // verus!
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directed_division_exact_and_fractional() {
+        let zero = core_dy_zero();
+        let one = core_dy_one();
+        let three = core_dy_from_int(3);
+        let six = core_dy_from_int(6);
+        for div in [dy_div_down, dy_div_up] {
+            assert_eq!(div(zero, three), Some(zero));
+            assert_eq!(dy_cmp(div(six, three).unwrap(), core_dy_from_int(2)), 0);
+        }
+
+        // The two neighbors of 1/3 on the 96-bit significand grid.
+        let floor = (1i128 << 97) / 3;
+        let down = dy_div_down(one, three).unwrap();
+        let up = dy_div_up(one, three).unwrap();
+        assert_eq!(dy_cmp(down, CoreDy { m: floor, e: -97 }), 0);
+        assert_eq!(
+            dy_cmp(
+                up,
+                CoreDy {
+                    m: floor + 1,
+                    e: -97
+                }
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn directed_division_rejects_invalid_signs_and_exponent_overflow() {
+        let one = core_dy_one();
+        let negative = core_dy_from_int(-1);
+        let large = CoreDy {
+            m: 1,
+            e: CORE_DY_MAX_EXP,
+        };
+        let small = CoreDy {
+            m: 1,
+            e: CORE_DY_MIN_EXP,
+        };
+        for div in [dy_div_down, dy_div_up] {
+            assert!(div(one, core_dy_zero()).is_none());
+            assert!(div(one, negative).is_none());
+            assert!(div(negative, one).is_none());
+            assert!(div(large, small).is_none());
+        }
+    }
+}
