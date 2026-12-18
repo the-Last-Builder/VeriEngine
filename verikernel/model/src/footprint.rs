@@ -471,7 +471,7 @@ pub proof fn lemma_replay_step(
 /// as a result code. A fault at that instruction consumes nothing.
 proof fn example_candidate_choices(base: ThreadContext) {
     hide(spec_exec_inst);
-    reveal(scalar::spec_scalar_result);
+    hide(spec_step_mem_event);
     reveal(vstd::arithmetic::power::pow);
     reveal(verimath_model::number::dy_int_to_rat);
     reveal(verimath_model::number::dy_to_rat);
@@ -499,6 +499,9 @@ proof fn example_candidate_choices(base: ThreadContext) {
     let requests = |i: nat| -(i as int);
     let first = spec_with_choices(ctx, |_: nat| requests(0));
     scalar::lemma_scalar_step(lines, first, s, inst, f, 0);
+    assert(scalar::spec_scalar_word(inst, first, s) == Ok(0)) by {
+        reveal(scalar::spec_scalar_result);
+    }
     let branch = ThreadState { mem: Map::empty().insert(0, 1), ..spec_next_state(lines, first, s) };
     assert(branch.pc == 2 && branch.scalar_ordinal == 1 && branch.f[0] == Some(0));
     let label = spec_with_pc(branch, 0);
@@ -506,7 +509,9 @@ proof fn example_candidate_choices(base: ThreadContext) {
     let states = seq![s, branch, label, again];
     let last = spec_with_choices(ctx, |_: nat| requests(3));
     scalar::lemma_scalar_step(lines, last, again, inst, f, 3);
-    assert(spec_is_next(lines, last, again));
+    assert(spec_is_next(lines, last, again)) by {
+        reveal(scalar::spec_scalar_result);
+    }
     let choices = lemma_candidate_choices(lines, ctx, s, states, requests);
     assert(states[0] == s && states[3] == again);
     let replay = spec_with_choices(ctx, choices);
@@ -516,6 +521,9 @@ proof fn example_candidate_choices(base: ThreadContext) {
     assert(choices(0) == 0 && choices(1) == -3);
 
     scalar::lemma_scalar_step(lines, first, empty, inst, f, 0);
+    assert(spec_step(lines, first, empty) is Faulted) by {
+        reveal(scalar::spec_scalar_result);
+    }
     let failed = lemma_candidate_choices(lines, ctx, empty, seq![empty], requests);
     let fault = spec_with_choices(ctx, failed);
     assert(spec_step(lines, fault, empty) is Faulted);

@@ -153,7 +153,14 @@ pub open spec fn cta_instruction(inst: KernelInst) -> bool {
 
 /// Source preflight recognizes opcodes before detailed operand diagnostics.
 pub open spec fn grid_opcode(inst: KernelInst) -> bool {
-    spec_supported_inst(inst) || crate::warp::shuffle::supported(inst) || cta_instruction(inst)
+    // FTZ ex2 and reciprocal have physical steps but no ideal transfer.
+    // Keep them outside whole-program preflight, including on untaken paths.
+    match inst {
+        KernelInst::Ex2ApproxF32 { .. } | KernelInst::RcpApproxFtzF32 { .. } => false,
+        _ => spec_supported_inst(inst) || crate::warp::shuffle::supported(inst) || cta_instruction(
+            inst,
+        ),
+    }
 }
 
 pub open spec fn spec_grid_inst(inst: KernelInst) -> bool {

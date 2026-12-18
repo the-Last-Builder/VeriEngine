@@ -63,7 +63,9 @@ pub open spec fn spec_scalar_dst(inst: KernelInst) -> Option<RegF32> {
         | KernelInst::SubRnF32 { dst_f, .. }
         | KernelInst::MulRnF32 { dst_f, .. }
         | KernelInst::FmaRnF32 { dst_f, .. }
-        | KernelInst::MaxF32 { dst_f, .. } => Some(dst_f),
+        | KernelInst::MaxF32 { dst_f, .. }
+        | KernelInst::Ex2ApproxF32 { dst_f, ftz: true, .. }
+        | KernelInst::RcpApproxFtzF32 { dst_f, .. } => Some(dst_f),
         _ => None,
     }
 }
@@ -116,6 +118,17 @@ pub open spec fn spec_scalar_result(inst: KernelInst, arch: TargetArch, s: Threa
             (Err(f), _) | (_, Err(f)) => Err(f),
             (Ok(a), Ok(b)) => Ok(max_f32(arch, a, b)),
         },
+        KernelInst::Ex2ApproxF32 { src_f, ftz: true, .. }
+        | KernelInst::RcpApproxFtzF32 { src_f, .. } => match spec_current_f(s, src_f) {
+            Err(f) => Err(f),
+            Ok(x) => Ok(
+                if inst is Ex2ApproxF32 {
+                    ex2_approx_ftz_f32(arch, x)
+                } else {
+                    rcp_approx_ftz_f32(arch, x)
+                },
+            ),
+        },
         _ => Err(StepFault::UnsupportedInstruction),
     }
 }
@@ -162,6 +175,13 @@ pub proof fn lemma_scalar_word(inst: KernelInst, ctx: ThreadContext, s: ThreadSt
                         spec_current_f(s, c_f)->Ok_0,
                         y,
                     );
+                },
+                KernelInst::Ex2ApproxF32 { ftz: true, .. } | KernelInst::RcpApproxFtzF32 { .. } => {
+                    broadcast use ScalarResult::lemma_from_codes;
+
+                    assert(ftz_outputs().contains(y));
+                    vstd::set_lib::lemma_int_range(0x00800000, 0x7f800000);
+                    lemma_layout(y);
                 },
                 KernelInst::AddRnF32 { .. }
                 | KernelInst::SubRnF32 { .. }
@@ -211,6 +231,20 @@ pub proof fn lemma_scalar_step(
                 ),
             }
         },
+        spec_is_next(lines, ctx, s) <==> dst.id < s.f.len() && (spec_scalar_result(
+            inst,
+            ctx.target_arch,
+            s,
+        ) matches Ok(result) && exists|y: int| result.allows(y)),
+        spec_is_next(lines, ctx, s) ==> (spec_next_state(
+            lines,
+            ctx,
+            s,
+        ).f[dst.id as int] matches Some(y) && Storage::F32.finite(y) && (spec_scalar_result(
+            inst,
+            ctx.target_arch,
+            s,
+        ) matches Ok(result) && result.allows(y))),
         spec_scalar_result(inst, ctx.target_arch, s) matches Ok(result) && result.allows(
             (ctx.scalar_choices)(s.scalar_ordinal),
         ) ==> spec_scalar_word(inst, ctx, s) == Ok((ctx.scalar_choices)(s.scalar_ordinal)),
@@ -225,6 +259,7 @@ pub proof fn lemma_scalar_step(
             ).f[dst.id as int] == Some(y)
         },
 {
+    lemma_scalar_word(inst, ctx, s);
     if let Ok(result) = spec_scalar_result(inst, ctx.target_arch, s) {
         lemma_resolve_scalar(result, (ctx.scalar_choices)(s.scalar_ordinal));
     }
@@ -497,37 +532,159 @@ proof fn lemma_replay_prefix(
     }
 }
 
-// Two adjacent encodings around 1/3 both meet this profile's approximation
-// predicate. Requesting each checks that resolution does not collapse a set
-// to one preferred answer. RcpApproxFtzF32 is still absent from spec_scalar_dst.
-/// Reciprocal is a multi-result control for resolution, not an executable instruction.
-proof fn example_scalar_choices() {
-    reveal(vstd::arithmetic::power::pow);
-    reveal(dy_int_to_rat);
-    reveal(dy_to_rat);
-    reveal(rat_mul);
-    reveal(rat_add);
-    reveal(rat_sub);
-    reveal(rat_abs);
-    reveal(rat_le);
-    reveal(rat_lt);
-    assert({
-        let t = Storage::F32;
-        let three = binary_value(t, 0x40400000);
-        let p = spec_hw_profile(TargetArch::Sm120);
-        &&& t.sign_bit() == 0x80000000 && t.finite(0x40400000)
-        &&& spec_hw_rcp_ftz_axiom(p, three, binary_value(t, 0x3eaaaaaa))
-        &&& spec_hw_rcp_ftz_axiom(p, three, binary_value(t, 0x3eaaaaab))
-    }) by (compute);
-    vstd::set_lib::lemma_int_range(0x00800000, 0x7f800000);
-    broadcast use ScalarResult::lemma_from_codes;
+// Physical execution supplies neither an ideal result nor whole-program support.
+proof fn example_sfu_coverage(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    inst: KernelInst,
+    v: crate::ideal::IdealValues,
+    index: nat,
+)
+    requires
+        s.pc < lines.len(),
+        lines[s.pc as int] == (FlatPtxLine::Inst { inst }),
+        inst is Ex2ApproxF32 || inst is RcpApproxFtzF32,
+    ensures
+        !spec_transport_inst(inst),
+        !crate::satisfaction::grid_opcode(inst),
+        crate::ideal::ideal_step(lines, ctx, s, v) == None,
+        spec_supported_inst(inst) == (inst is RcpApproxFtzF32 || inst->Ex2ApproxF32_ftz),
+        !spec_supported_inst(inst) ==> spec_step(lines, ctx, s) == StepOutcome::Faulted(
+            s,
+            StepFault::UnsupportedInstruction,
+        ),
+        spec_step_mem_event(lines, ctx, s, index) == None,
+{
+}
 
-    let r = rcp_approx_ftz_f32(TargetArch::Sm120, 0x40400000);
-    assert(r.allows(0x3eaaaaaa) && r.allows(0x3eaaaaab));
+// Two successive requests for different allowed encodings of 1/3. The
+// source survives the first commit; the second overwrites its own source.
+proof fn example_scalar_choices() {
+    hide(spec_exec_inst);
+    hide(spec_step_mem_event);
+    hide(rcp_approx_ftz_f32);
+    reveal(spec_scalar_result);
+    sfu_enclosures();
+    let ctx = ThreadContext {
+        target_arch: TargetArch::Sm120,
+        scalar_choices: |i: nat|
+            if i == 0 {
+                0x3eaaaaaaint
+            } else {
+                0x3eaaaaabint
+            },
+        ..ex_zero_context()
+    };
+    let first = KernelInst::RcpApproxFtzF32 { dst_f: ex_f(1), src_f: ex_f(0) };
+    let second = KernelInst::RcpApproxFtzF32 { dst_f: ex_f(0), src_f: ex_f(0) };
+    let lines = seq![ex_inst(first), ex_inst(second)];
+    let init = spec_initial_state_for_counts(0, 0, 0, 0, 2, Map::empty());
+    let s = spec_set_f(init, 0, 0x40400000);
+    let r = rcp_approx_ftz_f32(ctx.target_arch, 0x40400000);
     assert(spec_resolve_scalar(r, 0x3eaaaaaa) == Ok(0x3eaaaaaa));
     assert(spec_resolve_scalar(r, 0x3eaaaaab) == Ok(0x3eaaaaab));
+    lemma_scalar_step(lines, ctx, s, first, ex_f(1), 0);
+    let t = spec_next_state(lines, ctx, s);
+    assert(spec_is_next(lines, ctx, s) && t.scalar_ordinal == 1 && t.f[1] == Some(0x3eaaaaaaint));
+    lemma_scalar_step(lines, ctx, t, second, ex_f(0), 1);
+    let u = spec_next_state(lines, ctx, t);
+    assert(spec_is_next(lines, ctx, t) && u.scalar_ordinal == 2 && u.f[0] == Some(0x3eaaaaabint));
+    assert(u.f[1] == t.f[1] && u.f[1] != u.f[0]);
+
+    let rejected = spec_with_choices(ctx, |_: nat| 0x3eaaaaadint);
+    lemma_scalar_step(lines, rejected, s, first, ex_f(1), 0);
+    let y = spec_next_state(lines, rejected, s).f[1]->Some_0;
+    assert(spec_is_next(lines, rejected, s) && r.allows(y) && y != 0x3eaaaaad);
     assert(spec_resolve_scalar(ScalarResult::Finite(Set::empty()), 0) == Err(
         StepFault::UnsupportedScalar,
+    ));
+}
+
+// Both signed zeros and every subnormal flush to the same exponent. Even
+// a request for the adjacent word cannot perturb the exact special case.
+proof fn example_ex2_flushed_zero(a: int, choices: spec_fn(nat) -> int)
+    requires
+        0 <= a < 0x00800000 || 0x80000000 <= a < 0x80800000,
+{
+    hide(spec_exec_inst);
+    hide(spec_step_mem_event);
+    reveal(spec_scalar_result);
+    sfu_enclosures();
+    lemma_layout(a);
+    lemma_layout(0x80000001);
+    let ctx = ThreadContext {
+        target_arch: TargetArch::Sm120,
+        scalar_choices: choices,
+        ..ex_zero_context()
+    };
+    let inst = KernelInst::Ex2ApproxF32 { dst_f: ex_f(0), src_f: ex_f(0), ftz: true };
+    let lines = seq![ex_inst(inst)];
+    let s = spec_set_f(spec_initial_state_for_counts(0, 0, 0, 0, 1, Map::empty()), 0, a);
+    let r = ex2_approx_ftz_f32(ctx.target_arch, a);
+    assert(r == ex2_approx_ftz_f32(ctx.target_arch, 0x80000001));
+    assert(r.allows(0x3f800000));
+    assert(exists|y: int| r.allows(y));
+    lemma_scalar_step(lines, ctx, s, inst, ex_f(0), 0);
+    assert(spec_is_next(lines, ctx, s));
+    let t = spec_next_state(lines, ctx, s);
+    assert(r.allows(t.f[0]->Some_0));
+    assert(rat_zero().num / (rat_zero().den as int) == 0 && rat_zero().num % (rat_zero().den as int)
+        == 0) by (compute);
+    assert(t.scalar_ordinal == 1 && t.f[0] == Some(0x3f800000int));
+}
+
+proof fn example_sfu_faults(choices: spec_fn(nat) -> int, ordinal: nat) {
+    hide(spec_exec_inst);
+    hide(spec_step_mem_event);
+    reveal(spec_scalar_result);
+    sfu_enclosures();
+    lemma_layout(0);
+    let ctx = ThreadContext {
+        target_arch: TargetArch::Sm120,
+        scalar_choices: choices,
+        ..ex_zero_context()
+    };
+    let s = ThreadState {
+        scalar_ordinal: ordinal,
+        ..spec_initial_state_for_counts(0, 0, 0, 0, 1, Map::empty())
+    };
+    let rcp = KernelInst::RcpApproxFtzF32 { dst_f: ex_f(0), src_f: ex_f(0) };
+    let lines = seq![ex_inst(rcp)];
+    let zero = spec_set_f(s, 0, 0);
+    let tiny = spec_set_f(s, 0, 1);
+    let negative = spec_set_f(s, 0, 0xbf800000);
+    lemma_scalar_step(lines, ctx, zero, rcp, ex_f(0), 0);
+    lemma_scalar_step(lines, ctx, tiny, rcp, ex_f(0), 0);
+    lemma_scalar_step(lines, ctx, negative, rcp, ex_f(0), 0);
+    assert(spec_step(lines, ctx, zero) == StepOutcome::Faulted(zero, StepFault::ExceptionalScalar));
+    assert(spec_step(lines, ctx, tiny) == StepOutcome::Faulted(tiny, StepFault::ExceptionalScalar));
+    assert(spec_step(lines, ctx, negative) == StepOutcome::Faulted(
+        negative,
+        StepFault::UnsupportedScalar,
+    ));
+
+    let ex2 = KernelInst::Ex2ApproxF32 { dst_f: ex_f(0), src_f: ex_f(0), ftz: true };
+    let exp = seq![ex_inst(ex2)];
+    let high = spec_set_f(s, 0, 0x43000000);
+    lemma_scalar_step(exp, ctx, high, ex2, ex_f(0), 0);
+    assert(spec_step(exp, ctx, high) == StepOutcome::Faulted(high, StepFault::UnsupportedScalar));
+    lemma_scalar_step(exp, ctx, s, ex2, ex_f(0), 0);
+    assert(spec_step(exp, ctx, s) == StepOutcome::Faulted(
+        s,
+        StepFault::UninitializedRegister { bank: RegisterBank::F32, id: 0 },
+    ));
+    let bad_src = KernelInst::Ex2ApproxF32 { dst_f: ex_f(0), src_f: ex_f(1), ftz: true };
+    let bad_dst = KernelInst::RcpApproxFtzF32 { dst_f: ex_f(2), src_f: ex_f(0) };
+    lemma_scalar_step(seq![ex_inst(bad_src)], ctx, s, bad_src, ex_f(0), 0);
+    lemma_scalar_step(seq![ex_inst(bad_dst)], ctx, s, bad_dst, ex_f(2), 0);
+    assert(spec_step(seq![ex_inst(bad_src)], ctx, s) == StepOutcome::Faulted(
+        s,
+        StepFault::OperandOutOfRange { bank: RegisterBank::F32, id: 1 },
+    ));
+    assert(spec_step(seq![ex_inst(bad_dst)], ctx, s) == StepOutcome::Faulted(
+        s,
+        StepFault::OperandOutOfRange { bank: RegisterBank::F32, id: 2 },
     ));
 }
 
