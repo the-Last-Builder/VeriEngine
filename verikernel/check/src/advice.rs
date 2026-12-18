@@ -54,6 +54,11 @@ pub open spec fn defines(stmt: KernelStmt, result: RegF32) -> bool {
         KernelStmt::Inst { inst: MmaSyncBf16M16N8K16 { d_f4, .. }, .. } => {
             d_f4[0] == result || d_f4[1] == result || d_f4[2] == result || d_f4[3] == result
         },
+        KernelStmt::Inst {
+            inst: WgmmaMmaAsyncSsBf16 { d_regs, .. }
+            | WgmmaMmaAsyncRsBf16 { d_regs, .. },
+            ..
+        } => d_regs@.contains(result),
         _ => false,
     }
 }
@@ -64,6 +69,25 @@ pub open spec fn scoped(op: &OpSpec, program: &KernelProgram, row: Represents) -
     &&& defines(program.body@[row.statement as int], row.result)
     &&& row.value.output == 0
     &&& row.value.node < op.math.nodes@.len()
+}
+
+fn destination(d: &[RegF32], result: RegF32) -> (found: bool)
+    ensures
+        found == d@.contains(result),
+{
+    let mut i = 0;
+    while i < d.len()
+        invariant
+            i <= d.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] d[j] != result,
+        decreases d.len() - i,
+    {
+        if d[i].id == result.id {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn check_row(op: &OpSpec, program: &KernelProgram, row: Represents) -> (reason: Option<Reason>)
@@ -97,6 +121,11 @@ fn check_row(op: &OpSpec, program: &KernelProgram, row: Represents) -> (reason: 
             d_f4[0].id == row.result.id || d_f4[1].id == row.result.id || d_f4[2].id
                 == row.result.id || d_f4[3].id == row.result.id
         },
+        KernelStmt::Inst {
+            inst: WgmmaMmaAsyncSsBf16 { d_regs, .. }
+            | WgmmaMmaAsyncRsBf16 { d_regs, .. },
+            ..
+        } => destination(d_regs.as_slice(), row.result),
         _ => false,
     };
     if !defines_result {
@@ -611,6 +640,37 @@ mod tests {
             assert_eq!(out.observations, [FIRST, second]);
             assert_eq!(out.issue, Some(Issue::Row { index: 1, reason }));
         }
+    }
+
+    #[test]
+    fn warpgroup_positions_follow_the_entire_noncontiguous_destination_list() {
+        let mut p = program();
+        p.reg_f_count = 9;
+        p.body[0] = KernelStmt::Inst {
+            site_id: 40,
+            inst: WgmmaMmaAsyncSsBf16 {
+                d_regs: [8, 7, 6, 5, 4, 3, 2, 0]
+                    .map(|id| RegF32 { id })
+                    .to_vec()
+                    .into(),
+                desc_a: Reg64 { id: 0 },
+                desc_b: Reg64 { id: 0 },
+                n_dim: 16,
+                scale_d: true,
+                trans_a: false,
+                trans_b: false,
+            },
+        };
+        let hole = Represents { result: G, ..FIRST };
+        let out = run(&p, &[hole, FIRST]);
+        assert_eq!(out.observations, [FIRST]);
+        assert_eq!(
+            out.issue,
+            Some(Issue::Row {
+                index: 0,
+                reason: Reason::WrongPosition
+            })
+        );
     }
 
     #[test]
