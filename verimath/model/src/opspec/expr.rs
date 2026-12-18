@@ -17,6 +17,7 @@ use crate::analysis::{
     Cut,
 };
 
+pub mod inner_product;
 pub mod weighted;
 
 verus! {
