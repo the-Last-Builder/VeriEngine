@@ -1,9 +1,9 @@
-//! Exact integer registers, predicates and buffer-relative addresses for one thread.
+//! Exact integers, predicates, relative pointers and opaque packed words for one thread.
 //! Pointers need not be aligned until a word access. No absolute base is chosen.
 use verikernel_model::effects::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
-use verikernel_model::launch::{CmpOp, CoreParamDecl};
+use verikernel_model::launch::{placement, CmpOp, CoreLaunch, CoreParamDecl};
 use verikernel_model::operational::*;
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::domain::*;
@@ -12,7 +12,16 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{Extent, OpSpec, Storage};
 use vstd::prelude::*;
 
+pub mod shared;
+
 verus! {
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Slot {
+    Integer(u32),
+    Shared { region: u32, offset: u32 },
+    Packed,
+}
 
 #[derive(Copy, Clone)]
 enum Word {
@@ -21,7 +30,7 @@ enum Word {
 }
 
 pub struct AddrBank {
-    r: Vec<Option<u32>>,
+    r: Vec<Option<Slot>>,
     rd: Vec<Option<Word>>,
     p: Vec<Option<bool>>,
 }
@@ -51,7 +60,8 @@ spec fn bases(s: &OpSpec, ctx: ThreadContext) -> bool {
         }
 }
 
-/// Exact projection, including uninitialized slots and all bank lengths.
+/// Exact integer, global pointer and predicate projection. Both specialized R32
+/// kinds are initialized but neither supplies an integer to scalar evaluation.
 pub closed spec fn represented(
     s: &OpSpec,
     bank: &AddrBank,
@@ -63,13 +73,47 @@ pub closed spec fn represented(
     &&& bank.p@ == pre.p
     &&& forall|i: int|
         0 <= i < bank.r@.len() ==> match #[trigger] bank.r@[i] {
-            Some(n) => pre.r[i] == Some(n as int),
+            Some(Slot::Integer(n)) => pre.r[i] == Some(n as int),
+            Some(Slot::Shared { .. }) | Some(Slot::Packed) => pre.r[i] is Some,
             None => pre.r[i] == None,
         }
     &&& forall|i: int|
         0 <= i < bank.rd@.len() ==> match #[trigger] bank.rd@[i] {
             Some(w) => valid(s, w) && pre.rd[i] == Some(value(ctx, w)),
             None => pre.rd[i] == None,
+        }
+}
+
+/// Specialize the projection to the actual binding of each live shared symbol.
+/// Packed bits are accounted for by the companion that tracks their two values.
+pub open spec fn placed(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    p: placement::Placement,
+    bank: &AddrBank,
+    ctx: ThreadContext,
+    pre: ThreadState,
+) -> bool {
+    represented(s, bank, ctx, pre) && shared_values(l, p, bank, pre.r)
+}
+
+pub closed spec fn shared_values(
+    l: &CoreLaunch,
+    p: placement::Placement,
+    bank: &AddrBank,
+    raw: Seq<Option<int>>,
+) -> bool {
+    &&& raw.len() == bank.r@.len()
+    &&& forall|i: int|
+        0 <= i < bank.r@.len() ==> match #[trigger] bank.r@[i] {
+            Some(Slot::Shared { region, offset }) => {
+                let r = placement::binding(l, p, region);
+                &&& r is Some
+                &&& offset < r->Some_0.bytes
+                &&& r->Some_0.base + offset < 4294967296
+                &&& raw[i] == Some(r->Some_0.base + offset)
+            },
+            _ => true,
         }
 }
 
@@ -87,6 +131,8 @@ pub proof fn lemma_frame(
         post.p == pre.p,
     ensures
         represented(s, bank, ctx, post),
+        forall|l: &CoreLaunch, p: placement::Placement| #[trigger]
+            placed(s, l, p, bank, ctx, pre) ==> placed(s, l, p, bank, ctx, post),
 {
 }
 
@@ -141,6 +187,7 @@ pub proof fn lemma_empty(
         pre.rd == spec_uninit_ints(rd),
     ensures
         represented(s, bank, ctx, pre),
+        forall|l: &CoreLaunch, q: placement::Placement| #[trigger] placed(s, l, q, bank, ctx, pre),
 {
 }
 
@@ -222,17 +269,32 @@ pub proof fn lemma_cell(
     assert(valid(s, Word::Pointer { buffer: c.buffer, offset: (4 * c.index) as u64 }));
 }
 
+fn slot(bank: &AddrBank, reg: Reg32) -> (res: Option<Slot>)
+    ensures
+        res is Some ==> reg.id < bank.r@.len() && bank.r@[reg.id as int] == res,
+{
+    if (reg.id as usize) < bank.r.len() {
+        bank.r[reg.id as usize]
+    } else {
+        None
+    }
+}
+
 fn read_r(bank: &AddrBank, op: U32Operand) -> (res: Option<u32>)
     ensures
         res is Some ==> match op {
             U32Operand::Imm { val } => res == Some(val),
-            U32Operand::Reg { reg } => reg.id < bank.r@.len() && bank.r@[reg.id as int] == res,
+            U32Operand::Reg { reg } => reg.id < bank.r@.len() && bank.r@[reg.id as int] == Some(
+                Slot::Integer(res->Some_0),
+            ),
         },
 {
     match op {
         U32Operand::Imm { val } => Some(val),
-        U32Operand::Reg { reg } if (reg.id as usize) < bank.r.len() => bank.r[reg.id as usize],
-        _ => None,
+        U32Operand::Reg { reg } => match slot(bank, reg) {
+            Some(Slot::Integer(n)) => Some(n),
+            _ => None,
+        },
     }
 }
 
@@ -346,11 +408,11 @@ fn operands(bank: &AddrBank, lhs: Reg32, rhs: U32Operand) -> (pair: Option<(u32,
     ensures
         pair is Some ==> {
             let (a, b) = pair->Some_0;
-            &&& lhs.id < bank.r@.len() && bank.r@[lhs.id as int] == Some(a)
+            &&& lhs.id < bank.r@.len() && bank.r@[lhs.id as int] == Some(Slot::Integer(a))
             &&& match rhs {
                 U32Operand::Imm { val } => b == val,
                 U32Operand::Reg { reg } => reg.id < bank.r@.len() && bank.r@[reg.id as int] == Some(
-                    b,
+                    Slot::Integer(b),
                 ),
             }
         },
@@ -358,8 +420,24 @@ fn operands(bank: &AddrBank, lhs: Reg32, rhs: U32Operand) -> (pair: Option<(u32,
     Some((read_r(bank, U32Operand::Reg { reg: lhs })?, read_r(bank, rhs)?))
 }
 
-fn write_r(s: &OpSpec, bank: &mut AddrBank, dst: Reg32, n: u32) -> (ok: bool)
+fn write_r(bank: &mut AddrBank, dst: Reg32, w: Slot) -> (ok: bool)
     ensures
+        ok == (dst.id < old(bank).r@.len()),
+        !ok ==> *final(bank) == *old(bank),
+        ok ==> final(bank).r@ == old(bank).r@.update(dst.id as int, Some(w)),
+        final(bank).rd == old(bank).rd,
+        final(bank).p == old(bank).p,
+{
+    if dst.id as usize >= bank.r.len() {
+        return false;
+    }
+    bank.r.set(dst.id as usize, Some(w));
+    true
+}
+
+fn write_integer(s: &OpSpec, bank: &mut AddrBank, dst: Reg32, n: u32) -> (ok: bool)
+    ensures
+        !ok ==> *final(bank) == *old(bank),
         ok ==> dst.id < old(bank).r@.len(),
         ok ==> forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
             represented(s, old(bank), ctx, pre) ==> represented(
@@ -368,12 +446,15 @@ fn write_r(s: &OpSpec, bank: &mut AddrBank, dst: Reg32, n: u32) -> (ok: bool)
                 ctx,
                 spec_set_r(pre, dst.id, n as int),
             ),
+        ok ==> forall|l: &CoreLaunch, p: placement::Placement, raw: Seq<Option<int>>| #[trigger]
+            shared_values(l, p, old(bank), raw) ==> shared_values(
+                l,
+                p,
+                final(bank),
+                raw.update(dst.id as int, Some(n as int)),
+            ),
 {
-    if dst.id as usize >= bank.r.len() {
-        return false;
-    }
-    bank.r.set(dst.id as usize, Some(n));
-    true
+    write_r(bank, dst, Slot::Integer(n))
 }
 
 fn write_rd(s: &OpSpec, bank: &mut AddrBank, dst: Reg64, w: Word) -> (ok: bool)
@@ -381,6 +462,9 @@ fn write_rd(s: &OpSpec, bank: &mut AddrBank, dst: Reg64, w: Word) -> (ok: bool)
         valid(s, w),
     ensures
         ok ==> dst.id < old(bank).rd@.len(),
+        !ok ==> *final(bank) == *old(bank),
+        forall|l: &CoreLaunch, p: placement::Placement, raw: Seq<Option<int>>| #[trigger]
+            shared_values(l, p, old(bank), raw) ==> shared_values(l, p, final(bank), raw),
         ok ==> forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
             represented(s, old(bank), ctx, pre) ==> represented(
                 s,
@@ -413,6 +497,9 @@ fn compare(op: CmpOp, a: u32, b: u32) -> (bit: bool)
 fn write_p(s: &OpSpec, bank: &mut AddrBank, dst: Pred, bit: bool) -> (ok: bool)
     ensures
         ok ==> dst.id < old(bank).p@.len(),
+        !ok ==> *final(bank) == *old(bank),
+        forall|l: &CoreLaunch, p: placement::Placement, raw: Seq<Option<int>>| #[trigger]
+            shared_values(l, p, old(bank), raw) ==> shared_values(l, p, final(bank), raw),
         ok ==> forall|ctx: ThreadContext, pre: ThreadState| #[trigger]
             represented(s, old(bank), ctx, pre) ==> represented(
                 s,
@@ -442,6 +529,8 @@ pub closed spec fn transfer(
             let result = spec_exec_inst(inst, ctx, pre);
             &&& result is Ok
             &&& represented(s, after, ctx, result->Ok_0)
+            &&& forall|l: &CoreLaunch, p: placement::Placement| #[trigger]
+                shared_values(l, p, before, pre.r) ==> shared_values(l, p, after, result->Ok_0.r)
             &&& result->Ok_0 == (ThreadState {
                 r: result->Ok_0.r,
                 rd: result->Ok_0.rd,
@@ -468,7 +557,9 @@ pub(super) fn step(
 ) -> (result: Result<(), Issue>)
     ensures
         result is Ok ==> transfer(s, old(bank), final(bank), coords, *inst),
+        result is Err ==> *final(bank) == *old(bank),
 {
+    hide(shared_values);
     let resolved = match inst {
         KernelInst::LoadParamU64 { dst_rd, param_id } => {
             let Some(w) = pointer(s, *param_id, 0) else {
@@ -476,12 +567,17 @@ pub(super) fn step(
             };
             write_rd(s, bank, *dst_rd, w)
         },
-        KernelInst::ReadSpecial { dst_r, reg } => write_r(s, bank, *dst_r, special(coords, *reg)),
+        KernelInst::ReadSpecial { dst_r, reg } => write_integer(
+            s,
+            bank,
+            *dst_r,
+            special(coords, *reg),
+        ),
         KernelInst::MovU32 { dst_r, src_u32 } => {
             let Some(n) = read_r(bank, *src_u32) else {
                 return Err(Issue::Unresolved);
             };
-            write_r(s, bank, *dst_r, n)
+            write_integer(s, bank, *dst_r, n)
         },
         KernelInst::SetpU32 { dst_p, op, lhs_r, rhs_u32 } => {
             let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
@@ -493,19 +589,19 @@ pub(super) fn step(
             let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
                 return Err(Issue::Unresolved);
             };
-            write_r(s, bank, *dst_r, low(a as u64 + b as u64))
+            write_integer(s, bank, *dst_r, low(a as u64 + b as u64))
         },
         KernelInst::SubU32 { dst_r, lhs_r, rhs_u32 } => {
             let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
                 return Err(Issue::Unresolved);
             };
-            write_r(s, bank, *dst_r, difference(a, b))
+            write_integer(s, bank, *dst_r, difference(a, b))
         },
         KernelInst::MulLoU32 { dst_r, lhs_r, rhs_u32 } => {
             let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
                 return Err(Issue::Unresolved);
             };
-            write_r(s, bank, *dst_r, low(wide(a, b)))
+            write_integer(s, bank, *dst_r, low(wide(a, b)))
         },
         KernelInst::MadLoU32 { dst_r, a_r, b_u32, c_r } => {
             let Some((a, b)) = operands(bank, *a_r, *b_u32) else {
@@ -514,7 +610,7 @@ pub(super) fn step(
             let Some(c) = read_r(bank, U32Operand::Reg { reg: *c_r }) else {
                 return Err(Issue::Unresolved);
             };
-            write_r(s, bank, *dst_r, low(wide(a, b) + c as u64))
+            write_integer(s, bank, *dst_r, low(wide(a, b) + c as u64))
         },
         KernelInst::MulWideU32 { dst_rd, lhs_r, rhs_u32 } => {
             let Some((a, b)) = operands(bank, *lhs_r, *rhs_u32) else {
@@ -576,6 +672,8 @@ pub proof fn lemma_step(
         ({
             let post = spec_exec_inst(inst, ctx, pre)->Ok_0;
             &&& represented(s, after, ctx, post)
+            &&& forall|l: &CoreLaunch, p: placement::Placement| #[trigger]
+                placed(s, l, p, before, ctx, pre) ==> placed(s, l, p, after, ctx, post)
             &&& post.pc == pre.pc
             &&& post.scalar_ordinal == pre.scalar_ordinal
             &&& post.f == pre.f && post.h == pre.h && post.mem == pre.mem
@@ -624,6 +722,8 @@ pub proof fn lemma_next(
         ({
             let post = spec_step(lines, ctx, pre)->Next_0;
             &&& represented(s, after, ctx, post)
+            &&& forall|l: &CoreLaunch, p: placement::Placement| #[trigger]
+                placed(s, l, p, before, ctx, pre) ==> placed(s, l, p, after, ctx, post)
             &&& post.pc == pre.pc + 1
             &&& post.scalar_ordinal == pre.scalar_ordinal
             &&& post.f == pre.f && post.h == pre.h && post.mem == pre.mem
@@ -646,6 +746,7 @@ mod tests {
     use super::super::replay::unit_coords;
     use super::*;
     use verikernel_model::ir::KernelInst::*;
+    use verikernel_model::launch::{CoreSharedDecl, DimExpr, SharedElemKind, TargetArch};
     use verimath_model::opspec::{Access, BufferDecl, Domain, Effects, Math, Mode, Numerics};
 
     const BASE: Reg64 = Reg64 { id: 2 };
@@ -684,6 +785,223 @@ mod tests {
                 output_tolerance: vec![],
             },
         }
+    }
+
+    fn launch() -> CoreLaunch {
+        CoreLaunch {
+            entry_name: b"k".to_vec(),
+            target_arch: TargetArch::Sm90a,
+            block: [32, 1, 1],
+            grid: [DimExpr::Const { val: 1 }; 3],
+            static_smem_bytes: 32,
+            dynamic_smem_bytes: 0,
+            max_smem_limit: 64,
+            maxnreg: None,
+            params: vec![],
+            tensor_maps: vec![],
+            shared_regions: [91, 7]
+                .into_iter()
+                .map(|region_id| CoreSharedDecl {
+                    region_id,
+                    name: format!("x{region_id}").into_bytes(),
+                    align_bytes: 16,
+                    elem_bytes: 1,
+                    count: 16,
+                    is_extern: false,
+                    elem_kind: SharedElemKind::B8,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn specialized_overwrites_never_feed_scalar_reads_or_predicates() {
+        let l = launch();
+        let s = vectors();
+        let mut bank = empty(2, 3, 2);
+        let pred = Pred { id: 0 };
+        let one = U32Operand::Imm { val: 1 };
+        let reg = U32Operand::Reg { reg: R };
+        let init = MovU32 {
+            dst_r: R,
+            src_u32: one,
+        };
+        let set = SetpU32 {
+            dst_p: pred,
+            op: CmpOp::Eq,
+            lhs_r: R,
+            rhs_u32: one,
+        };
+        for inst in [
+            &init,
+            &set,
+            &LoadParamU64 {
+                dst_rd: BASE,
+                param_id: 1,
+            },
+        ] {
+            step(&s, &mut bank, unit_coords(), inst).unwrap();
+        }
+        for packed in [false, true] {
+            if packed {
+                assert!(shared::install_packed(&mut bank, R));
+                assert_eq!(shared::relative(&l, &bank, R), None);
+            } else {
+                assert!(shared::install_base(&l, &mut bank, R, 7));
+                assert_eq!(shared::relative(&l, &bank, R), Some((7, 0)));
+            }
+            for inst in [
+                SetpU32 {
+                    dst_p: pred,
+                    op: CmpOp::Ne,
+                    lhs_r: R,
+                    rhs_u32: one,
+                },
+                MovU32 {
+                    dst_r: R,
+                    src_u32: reg,
+                },
+                MulWideU32 {
+                    dst_rd: BASE,
+                    lhs_r: R,
+                    rhs_u32: one,
+                },
+                AddU32 {
+                    dst_r: R,
+                    lhs_r: R,
+                    rhs_u32: reg,
+                },
+            ] {
+                assert_eq!(
+                    step(&s, &mut bank, unit_coords(), &inst),
+                    Err(Issue::Unresolved)
+                );
+            }
+            assert_eq!(predicate(&bank, pred), Some(true));
+            assert_eq!(predicate(&bank, Pred { id: 1 }), None);
+            assert_eq!(
+                cell(&bank, BASE),
+                Some(Cell {
+                    buffer: 1,
+                    index: 0
+                })
+            );
+        }
+        assert!(!shared::step(
+            &l,
+            &mut bank,
+            &MovU32 {
+                dst_r: R,
+                src_u32: reg
+            }
+        ));
+        step(&s, &mut bank, unit_coords(), &init).unwrap();
+        assert_eq!(read_r(&bank, reg), Some(1));
+        assert!(shared::install_packed(&mut bank, R));
+        assert_eq!(read_r(&bank, reg), None);
+        assert!(shared::install_base(&l, &mut bank, R, 91));
+        step(&s, &mut bank, unit_coords(), &init).unwrap();
+        assert_eq!(shared::relative(&l, &bank, R), None);
+        assert_eq!(read_r(&bank, reg), Some(1));
+    }
+
+    #[test]
+    fn shared_arithmetic_reads_old_aliases_and_rejects_wrapping() {
+        let s = vectors();
+        let l = launch();
+        let mut bank = empty(2, 0, 0);
+        let index = Reg32 { id: 0 };
+        let imm = |val| U32Operand::Imm { val };
+        let reg = |reg| U32Operand::Reg { reg };
+        let load_index = |bank: &mut AddrBank, val| {
+            step(
+                &s,
+                bank,
+                unit_coords(),
+                &MovU32 {
+                    dst_r: index,
+                    src_u32: imm(val),
+                },
+            )
+            .unwrap();
+        };
+        let mad = |b_u32| MadLoU32 {
+            dst_r: R,
+            a_r: index,
+            b_u32,
+            c_r: R,
+        };
+        let add = |rhs_u32| AddU32 {
+            dst_r: R,
+            lhs_r: R,
+            rhs_u32,
+        };
+        assert!(shared::install_base(&l, &mut bank, R, 91));
+        load_index(&mut bank, 2);
+        for (inst, offset) in [
+            (mad(imm(3)), 6),
+            (mad(reg(index)), 10),
+            (add(reg(index)), 12),
+            (add(imm(1)), 13),
+        ] {
+            assert!(shared::step(&l, &mut bank, &inst));
+            assert_eq!(shared::relative(&l, &bank, R), Some((91, offset)));
+        }
+        let reverse = AddU32 {
+            dst_r: index,
+            lhs_r: index,
+            rhs_u32: reg(R),
+        };
+        assert!(shared::step(&l, &mut bank, &reverse));
+        assert_eq!(shared::relative(&l, &bank, index), Some((91, 15)));
+        assert_eq!(read_r(&bank, reg(index)), None);
+        assert!(shared::step(
+            &l,
+            &mut bank,
+            &MovU32 {
+                dst_r: R,
+                src_u32: reg(index)
+            }
+        ));
+        assert!(!shared::step(&l, &mut bank, &add(reg(index))));
+        load_index(&mut bank, 1 << 31);
+        for inst in [add(imm(1)), add(imm(u32::MAX)), mad(imm(2)), mad(imm(1))] {
+            assert!(!shared::step(&l, &mut bank, &inst));
+            assert_eq!(shared::relative(&l, &bank, R), Some((91, 15)));
+        }
+        assert!(shared::install_packed(&mut bank, index));
+        assert!(!shared::step(&l, &mut bank, &add(reg(index))));
+        assert!(!shared::step(&l, &mut bank, &mad(imm(0))));
+    }
+
+    #[test]
+    fn shared_resolution_checks_destinations_symbols_and_declared_bytes() {
+        let mut l = launch();
+        let mut bank = empty(2, 0, 0);
+        let bad = Reg32 { id: 2 };
+        assert_eq!(shared::relative(&l, &bank, bad), None);
+        assert!(!shared::install_packed(&mut bank, bad));
+        assert!(!shared::install_base(&l, &mut bank, bad, 91));
+        assert!(shared::install_base(&l, &mut bank, R, 91));
+        assert!(!shared::step(
+            &l,
+            &mut bank,
+            &MovU32 {
+                dst_r: bad,
+                src_u32: U32Operand::Reg { reg: R }
+            }
+        ));
+        assert!(!shared::install_base(&l, &mut bank, R, 1));
+        assert_eq!(shared::relative(&l, &bank, R), Some((91, 0)));
+        l.shared_regions[0].is_extern = true;
+        assert!(!shared::install_base(&l, &mut bank, R, 91));
+        l.shared_regions[0].is_extern = false;
+        l.shared_regions[0].elem_kind = SharedElemKind::F32;
+        assert!(!shared::install_base(&l, &mut bank, R, 91));
+        l.shared_regions[0].elem_kind = SharedElemKind::B8;
+        l.shared_regions[0].count = 0;
+        assert!(!shared::install_base(&l, &mut bank, R, 91));
+        assert_eq!(shared::relative(&l, &bank, R), None);
     }
 
     #[test]
@@ -879,7 +1197,7 @@ mod tests {
                 step(&s, &mut bank, coords, &ReadSpecial { dst_r: R, reg }),
                 Ok(())
             );
-            assert_eq!(bank.r[R.id as usize], Some(expected));
+            assert_eq!(read_r(&bank, U32Operand::Reg { reg: R }), Some(expected));
         }
     }
 
@@ -956,7 +1274,7 @@ mod tests {
         ] {
             step(&s, &mut bank, unit_coords(), &inst).unwrap();
         }
-        assert_eq!(bank.r[R.id as usize], Some(0));
+        assert_eq!(read_r(&bank, U32Operand::Reg { reg: R }), Some(0));
         assert_eq!(predicate(&bank, p), Some(true));
         for inst in [
             set(foreign, R, imm(1)),
@@ -1062,7 +1380,7 @@ mod tests {
             ),
         ] {
             assert_eq!(step(&s, &mut bank, unit_coords(), &inst), Ok(()));
-            assert_eq!(bank.r[R.id as usize], Some(expected));
+            assert_eq!(read_r(&bank, U32Operand::Reg { reg: R }), Some(expected));
         }
     }
 
@@ -1111,7 +1429,7 @@ mod tests {
                 step(&s, &mut bank, unit_coords(), &inst),
                 Err(Issue::Unresolved)
             );
-            assert_eq!(bank.r[R.id as usize], Some(1));
+            assert_eq!(read_r(&bank, U32Operand::Reg { reg: R }), Some(1));
         }
         let min = MinU32 {
             dst_r: R,
