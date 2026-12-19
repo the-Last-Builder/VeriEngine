@@ -4,6 +4,7 @@ use super::*;
 use crate::fragments;
 
 pub mod address;
+pub mod footprint;
 
 verus! {
 
