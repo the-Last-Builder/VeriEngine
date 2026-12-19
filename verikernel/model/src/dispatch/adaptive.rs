@@ -421,6 +421,9 @@ proof fn replay_open_fault(
 /// at the same address even though both isolated reads succeed.
 proof fn example_open_fault(ctx: ThreadContext, requests: spec_fn(nat, nat) -> int) {
     hide(spec_step);
+    hide(spec_isolated_returns);
+    hide(spec_step_mem_event);
+    hide(spec_same_private);
     // Only F32 loads are fetched. Keep unrelated result sets out of the
     // symbolic memory views and event comparisons.
     hide(scalar::spec_scalar_word);
@@ -436,6 +439,7 @@ proof fn example_open_fault(ctx: ThreadContext, requests: spec_fn(nat, nat) -> i
     let contexts = seq![ctx];
     let lengths = seq![2nat];
     assert(spec_isolated_returns(lines, contexts, init, lengths)) by {
+        reveal(spec_isolated_returns);
         reveal(spec_step);
         reveal_with_fuel(spec_trace_ends, 3);
         reveal_with_fuel(spec_trace_state_after, 3);
@@ -450,6 +454,9 @@ proof fn example_open_fault(ctx: ThreadContext, requests: spec_fn(nat, nat) -> i
     let first = spec_with_choices(ctx, |_: nat| requests(0, 0));
     let last = spec_with_choices(ctx, |_: nat| requests(0, 1));
     let b = ThreadState { mem: mem.remove(7), ..spec_next_state(lines, first, a) };
+    assert(spec_is_next(lines, ctx, init)) by {
+        reveal(spec_step);
+    }
     assert(spec_is_next(lines, first, a) && b.pc == 1 && b.f[0] == Some(1)) by {
         reveal(spec_step);
     }
@@ -458,6 +465,18 @@ proof fn example_open_fault(ctx: ThreadContext, requests: spec_fn(nat, nat) -> i
         StepFault::UninitializedRead { addr: 7 },
     )) by {
         reveal(spec_step);
+    }
+    assert(spec_same_private(a, init) && spec_same_private(b, spec_next_state(lines, first, a)))
+        by {
+        reveal(spec_same_private);
+    }
+    assert({
+        let event = spec_step_mem_event(lines, first, a, 0);
+        &&& event is Some && event->Some_0.bytes[0] == 1
+        &&& event != spec_step_mem_event(lines, ctx, init, 0)
+        &&& spec_step_mem_event(lines, last, b, 1) == None
+    }) by {
+        reveal(spec_step_mem_event);
     }
     replay_open_fault(lines, ctx, init, requests, a, b);
 }

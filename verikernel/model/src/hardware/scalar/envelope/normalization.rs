@@ -2,11 +2,8 @@
 //! The enclosure consumes both actual choices. `lemma_nonempty` separately
 //! proves that the reciprocal and every following product have a choice.
 use super::*;
-use residual::accumulation;
-use verimath_model::analysis::addition;
 
 mod controls;
-pub mod execution;
 pub mod power;
 
 verus! {
@@ -289,54 +286,6 @@ pub proof fn lemma_nonempty(arch: TargetArch, n: int, d: int) -> (r: int)
         rounding::binary::lemma_mul_singleton(arch, n, s);
     }
     r
-}
-
-/// Spend the radius once, on the same rounded pair used by the signed
-/// residual. A caller still owes its policy tolerance and prefix estimate.
-pub proof fn lemma_within_budget(
-    arch: TargetArch,
-    steps: Seq<accumulation::Step>,
-    end: int,
-    y: Cut,
-    r: int,
-    q: int,
-    tolerance: Cut,
-)
-    requires
-        accumulation::admissible(arch, steps),
-        0 <= end <= steps.len(),
-        y.wf(),
-        tolerance.wf(),
-        ({
-            let pair = accumulation::at(steps, end);
-            let charge = radius(arch, pair.numerator, pair.mass);
-            &&& rcp_approx_ftz_f32(arch, pair.mass).allows(r)
-            &&& mul_rn_f32(arch, pair.numerator, r).allows(q)
-            &&& accumulation::signed(steps, end, y).abs().add(Cut::point(charge)).le(
-                tolerance.mul(Cut::point(Storage::F32.decode(pair.mass))),
-            )
-        }),
-    ensures
-        Storage::F32.finite(q),
-        accumulation::has_positive(steps, end),
-        accumulation::within_budget(steps, end, y, q, tolerance),
-        Cut::point(Storage::F32.decode(q)).sub(y).abs().le(tolerance),
-{
-    let pair = accumulation::at(steps, end);
-    lemma_radius(arch, pair.numerator, pair.mass, r, q);
-    accumulation::lemma_prefix(arch, steps, end, y);
-    let s = accumulation::signed(steps, end, y);
-    let t = Storage::F32;
-    let actual = abs(t.decode(q) * t.decode(pair.mass) - t.decode(pair.numerator));
-    let charge = radius(arch, pair.numerator, pair.mass);
-    ring::quotient::lemma_abs(s);
-    analysis::lemma_point(actual);
-    analysis::lemma_point(charge);
-    limits::lemma_point_order(actual, charge);
-    addition::lemma_add_order(Cut::point(actual), Cut::point(charge), s.abs());
-    addition::lemma_add(s.abs(), Cut::point(actual));
-    addition::lemma_add(s.abs(), Cut::point(charge));
-    accumulation::lemma_bound(arch, steps, end, y, q, tolerance);
 }
 
 } // verus!

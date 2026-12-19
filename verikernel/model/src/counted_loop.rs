@@ -9,6 +9,7 @@ use vstd::arithmetic::mul::*;
 use vstd::prelude::*;
 
 mod controls;
+pub mod iterations;
 
 verus! {
 

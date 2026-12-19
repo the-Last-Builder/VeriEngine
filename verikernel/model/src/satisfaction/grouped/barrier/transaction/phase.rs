@@ -5,7 +5,6 @@
 use super::*;
 
 pub mod balance;
-pub mod credit;
 pub mod issue;
 
 verus! {
