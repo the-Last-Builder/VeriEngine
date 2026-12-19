@@ -9,6 +9,7 @@ use verimath_model::opspec::expr::inner_product::indexed;
 
 mod controls;
 pub mod input;
+pub mod maximum;
 pub mod scale;
 
 verus! {
