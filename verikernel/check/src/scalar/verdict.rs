@@ -119,6 +119,7 @@ fn unsupported(e: PrepareError) -> bool {
         | PrepareError::Program(WireError::Capacity)
         | PrepareError::Launch(WireError::Capacity)
         | PrepareError::Graph(GraphError::NodeCapacity)
+        | PrepareError::SymbolicDomain(super::symbolic_domain::SymbolicDomainError::Unsupported)
         | PrepareError::UnsupportedDomain
         | PrepareError::UnsupportedLabels => true,
         PrepareError::Lower(

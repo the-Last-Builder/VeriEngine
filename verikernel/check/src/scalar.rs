@@ -3307,14 +3307,325 @@ mod tests {
             };
             assert_eq!(k_plain.emit(), k_guided.emit());
 
-            // Negative twins: truncated loop bound or wrong byte stride must never Pass.
+            // Adversarial hint erasure: wrong/stale, foreign, oversized, and contradictory
+            // guidance must never cause Invalid or alter the certified PTX bytes.
+            let stale_scoped = [ScopedRepresents {
+                statement: 999,
+                scope: HintScope::TopLevel,
+                result: RegF32 { id: 0 },
+                value: vid(9),
+                slice: TargetSlice::SymbolicCoord,
+            }];
+            let stale = Guidance {
+                scoped: &stale_scoped,
+                ..g
+            };
+            let foreign = Guidance {
+                contract: &sb[..sb.len() - 1],
+                ..g
+            };
+            let many_scoped = vec![scoped[0]; crate::advice::MAX_ROWS + 1];
+            let oversized = Guidance {
+                scoped: &many_scoped,
+                ..g
+            };
+            let conflicting_scoped = [
+                scoped[0],
+                ScopedRepresents {
+                    value: vid(0),
+                    ..scoped[0]
+                },
+            ];
+            let contradictory = Guidance {
+                scoped: &conflicting_scoped,
+                ..g
+            };
+            for bad_g in [stale, foreign, oversized, contradictory] {
+                let rep = verify_guided(&sb, &pb, &lb, Some(&bad_g));
+                assert!(rep.work.issue.is_some());
+                let Verdict::Pass(k_bad) = rep.verdict else {
+                    panic!("expected Pass despite adversarial guidance ({arch:?})");
+                };
+                assert_eq!(k_plain.emit(), k_bad.emit());
+            }
+
+            // Negative twins: truncated loop bound or wrong byte stride must never Pass
+            // or spuriously Fail, with or without valid-looking guidance.
             for bad in [build_prog(k_len - 1, 2), build_prog(k_len, 4)] {
                 let pb_bad = freeze_program(&bad).unwrap();
-                assert!(!matches!(
+                assert!(matches!(
                     verify(&sb, &pb_bad, &lb, None).verdict,
-                    Verdict::Pass(_)
+                    Verdict::Inconclusive(_)
                 ));
+                let g_twin = Guidance {
+                    program: &pb_bad,
+                    ..g
+                };
+                let rep = verify_guided(&sb, &pb_bad, &lb, Some(&g_twin));
+                assert!(matches!(rep.verdict, Verdict::Inconclusive(_)));
             }
         }
+    }
+
+    #[test]
+    fn symbolic_domain_distinguishes_valid_unsupported_from_malformed() {
+        use crate::{verify, Verdict};
+        use verikernel_model::launch::{CoreTensorMapDecl, SwizzleKind};
+        use verimath_model::opspec::{DimBound, ScalarDecl};
+
+        let assert_inconclusive = |s: &OpSpec, p: &KernelProgram, l: &CoreLaunch| {
+            let sb = freeze_spec(s).unwrap();
+            let pb = freeze_program(p).unwrap();
+            let lb = freeze_launch(l).unwrap();
+            assert!(matches!(
+                verify(&sb, &pb, &lb, None).verdict,
+                Verdict::Inconclusive(_)
+            ));
+        };
+        let assert_invalid =
+            |s: &OpSpec, p: &KernelProgram, l: &CoreLaunch, expected: PrepareError| {
+                let sb = freeze_spec(s).unwrap();
+                let pb = freeze_program(p).unwrap();
+                let lb = freeze_launch(l).unwrap();
+                assert!(matches!(
+                    verify(&sb, &pb, &lb, None).verdict,
+                    Verdict::Invalid(e) if e == expected
+                ));
+            };
+        let base_case = || -> (OpSpec, KernelProgram, CoreLaunch) {
+            let s = OpSpec {
+                domain: Domain {
+                    dims: vec![DimBound {
+                        min: 128,
+                        max: 1024,
+                        multiple_of: 128,
+                    }],
+                    scalars: vec![ScalarDecl {
+                        dtype: Storage::U32,
+                        binds_dim: Some(0),
+                        positive: true,
+                        value_range: None,
+                    }],
+                    constraints: vec![],
+                    buffers: vec![
+                        BufferDecl {
+                            dtype: Storage::Bf16,
+                            shape: vec![Extent::Dim { dim_id: 0 }],
+                            value_range: None,
+                            elem_invariant: None,
+                        },
+                        BufferDecl {
+                            dtype: Storage::Bf16,
+                            shape: vec![Extent::Dim { dim_id: 0 }],
+                            value_range: None,
+                            elem_invariant: None,
+                        },
+                    ],
+                },
+                math: Math {
+                    nodes: vec![Expr::RealLit {
+                        real_val: CoreDy { m: 0, e: 0 },
+                    }],
+                    outputs: vec![OutputDef {
+                        target: 1,
+                        body: ValueId { node: 0, output: 0 },
+                    }],
+                },
+                numerics: Numerics {
+                    mode: Mode::ExactAlgebraic,
+                    min_acc_dtype: Storage::F32,
+                    require_finite: true,
+                    default_tolerance: Some(TolerancePolicy::Bounded {
+                        abs_tol: CoreDy { m: 1, e: -4 },
+                        rel_tol: CoreDy { m: 0, e: 0 },
+                        scale: ToleranceScale::Exact,
+                    }),
+                    output_tolerance: vec![None, None],
+                },
+                effects: Effects {
+                    access: vec![Access::In, Access::Out],
+                    null_slot_protected: vec![false, false],
+                },
+            };
+            let p = KernelProgram {
+                reg_p_count: 1,
+                reg_h_count: 1,
+                reg_r_count: 2,
+                reg_rd_count: 2,
+                reg_f_count: 1,
+                body: vec![
+                    KernelStmt::Inst {
+                        site_id: 0,
+                        inst: LoadParamU64 {
+                            dst_rd: Reg64 { id: 0 },
+                            param_id: 0,
+                        },
+                    },
+                    KernelStmt::Inst {
+                        site_id: 1,
+                        inst: LoadParamU32 {
+                            dst_r: Reg32 { id: 0 },
+                            param_id: 2,
+                        },
+                    },
+                ],
+            };
+            let l = CoreLaunch {
+                entry_name: b"sym_case".to_vec(),
+                target_arch: TargetArch::Sm120a,
+                block: [128, 1, 1],
+                grid: [
+                    DimExpr::CdivConst {
+                        dim_id: 0,
+                        divisor: 128,
+                    },
+                    DimExpr::Const { val: 1 },
+                    DimExpr::Const { val: 1 },
+                ],
+                static_smem_bytes: 0,
+                dynamic_smem_bytes: 0,
+                max_smem_limit: 0,
+                maxnreg: None,
+                params: vec![
+                    CoreParamDecl {
+                        param_id: 0,
+                        name: b"x".to_vec(),
+                        kind: CoreParamKind::Ptr { buf_id: 0 },
+                    },
+                    CoreParamDecl {
+                        param_id: 1,
+                        name: b"y".to_vec(),
+                        kind: CoreParamKind::Ptr { buf_id: 1 },
+                    },
+                    CoreParamDecl {
+                        param_id: 2,
+                        name: b"n".to_vec(),
+                        kind: CoreParamKind::ScalarDim { dim_id: 0 },
+                    },
+                ],
+                tensor_maps: vec![],
+                shared_regions: vec![],
+            };
+            (s, p, l)
+        };
+
+        // 1. Valid 2D symbolic buffer -> Inconclusive (never Invalid).
+        let (mut s, p, l) = base_case();
+        s.domain.buffers[0].shape = vec![Extent::Dim { dim_id: 0 }, Extent::Const { val: 64 }];
+        assert_inconclusive(&s, &p, &l);
+
+        // 2. Valid 2D block + 2D symbolic grid within hardware limits -> Inconclusive.
+        let (s, p, mut l) = base_case();
+        l.block = [32, 4, 1];
+        l.grid = [
+            DimExpr::CdivConst {
+                dim_id: 0,
+                divisor: 32,
+            },
+            DimExpr::Const { val: 8 },
+            DimExpr::Const { val: 1 },
+        ];
+        assert_inconclusive(&s, &p, &l);
+
+        // 3. Valid empty-dims U32 scalar param (dsl/general ABI) -> Inconclusive.
+        let (mut s, p, mut l) = base_case();
+        s.domain.dims.clear();
+        s.domain.scalars[0].binds_dim = None;
+        s.domain.buffers[0].shape = vec![Extent::Const { val: 128 }];
+        s.domain.buffers[1].shape = vec![Extent::Const { val: 128 }];
+        l.grid[0] = DimExpr::Const { val: 1 };
+        assert_inconclusive(&s, &p, &l);
+
+        // 4. Valid F32 scalar declaration -> Inconclusive.
+        let (mut s, p, l) = base_case();
+        s.domain.scalars.push(ScalarDecl {
+            dtype: Storage::F32,
+            binds_dim: None,
+            positive: false,
+            value_range: None,
+        });
+        assert_inconclusive(&s, &p, &l);
+
+        // 5. Valid u64 DimBound with max > u32::MAX -> Inconclusive.
+        let (mut s, p, l) = base_case();
+        s.domain.dims[0].max = u64::from(u32::MAX) + 128;
+        assert_inconclusive(&s, &p, &l);
+
+        // 6. Malformed dim bound ([5, 7] mod 4 unsatisfiable) -> Invalid.
+        let (mut s, p, l) = base_case();
+        s.domain.dims[0] = DimBound {
+            min: 5,
+            max: 7,
+            multiple_of: 4,
+        };
+        assert_invalid(
+            &s,
+            &p,
+            &l,
+            PrepareError::SymbolicDomain(symbolic_domain::SymbolicDomainError::InvalidDimBound {
+                dim_id: 0,
+            }),
+        );
+
+        // 7. Malformed zero divisor in DimExpr -> Invalid.
+        let (s, p, mut l) = base_case();
+        l.grid[0] = DimExpr::CdivConst {
+            dim_id: 0,
+            divisor: 0,
+        };
+        assert_invalid(
+            &s,
+            &p,
+            &l,
+            PrepareError::SymbolicDomain(symbolic_domain::SymbolicDomainError::InvalidGridExpr {
+                axis: 0,
+            }),
+        );
+
+        // 8. Malformed LoadParamU32 targeting a Ptr parameter -> Invalid.
+        let (s, mut p, l) = base_case();
+        p.body[1] = KernelStmt::Inst {
+            site_id: 1,
+            inst: LoadParamU32 {
+                dst_r: Reg32 { id: 0 },
+                param_id: 0,
+            },
+        };
+        assert_invalid(
+            &s,
+            &p,
+            &l,
+            PrepareError::SymbolicDomain(symbolic_domain::SymbolicDomainError::InvalidParamLoad {
+                site_id: 1,
+                param_id: 0,
+            }),
+        );
+
+        // 9. TensorMap parameter area uses 64B-aligned 128B slots (256 maps > 32764) -> Invalid.
+        let (s, p, mut l) = base_case();
+        l.tensor_maps = (0..256u32)
+            .map(|map_id| CoreTensorMapDecl {
+                map_id,
+                buf_id: 0,
+                box_dims: vec![16],
+                elem_strides: vec![1],
+                swizzle: SwizzleKind::Linear,
+                oob_zero: false,
+            })
+            .collect();
+        for map_id in 0..256u32 {
+            let pid = 3 + map_id;
+            l.params.push(CoreParamDecl {
+                param_id: pid,
+                name: format!("tm_{map_id}").into_bytes(),
+                kind: CoreParamKind::TensorMap { map_id },
+            });
+        }
+        assert_invalid(
+            &s,
+            &p,
+            &l,
+            PrepareError::SymbolicDomain(symbolic_domain::SymbolicDomainError::ParameterAreaLimit),
+        );
     }
 }

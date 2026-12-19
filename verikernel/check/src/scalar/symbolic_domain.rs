@@ -25,6 +25,7 @@ pub enum SymbolicDomainError {
     InvalidParamAbi { index: usize },
     ParameterAreaLimit,
     InvalidParamLoad { site_id: u32, param_id: u32 },
+    Unsupported,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -136,15 +137,15 @@ pub fn check_dim_bounds(dims: &Vec<DimBound>) -> (out: Result<
     if dims.len() > u32::MAX as usize {
         return Err(SymbolicDomainError::InvalidDimBound { dim_id: 0 });
     }
+    let mut has_large = false;
     let mut bounds: Vec<VarIntervalBound> = Vec::with_capacity(dims.len());
     let mut witnesses: Vec<u64> = Vec::with_capacity(dims.len());
     let mut i = 0usize;
     while i < dims.len()
         invariant
             i <= dims@.len() <= u32::MAX,
-            bounds@.len() == i,
-            witnesses@.len() == i,
-            forall|k: int|
+            !has_large ==> bounds@.len() == i && witnesses@.len() == i,
+            !has_large ==> forall|k: int|
                 0 <= k < i ==> {
                     let d = #[trigger] dims@[k];
                     let b = bounds@[k];
@@ -160,7 +161,7 @@ pub fn check_dim_bounds(dims: &Vec<DimBound>) -> (out: Result<
         decreases dims.len() - i,
     {
         let d = dims[i];
-        if d.multiple_of == 0 || d.min > d.max || d.max > u32::MAX as u64 {
+        if d.multiple_of == 0 || d.min > d.max {
             return Err(SymbolicDomainError::InvalidDimBound { dim_id: i });
         }
         let Some(w) = first_multiple(d.min, d.multiple_of) else {
@@ -169,16 +170,23 @@ pub fn check_dim_bounds(dims: &Vec<DimBound>) -> (out: Result<
         if w > d.max {
             return Err(SymbolicDomainError::InvalidDimBound { dim_id: i });
         }
-        bounds.push(
-            VarIntervalBound {
-                var_id: i as u32,
-                lo: d.min as i64,
-                hi: d.max as i64,
-                scope: VarScope::WorldUniform,
-            },
-        );
-        witnesses.push(w);
+        if d.max > u32::MAX as u64 {
+            has_large = true;
+        } else if !has_large {
+            bounds.push(
+                VarIntervalBound {
+                    var_id: i as u32,
+                    lo: d.min as i64,
+                    hi: d.max as i64,
+                    scope: VarScope::WorldUniform,
+                },
+            );
+            witnesses.push(w);
+        }
         i += 1;
+    }
+    if has_large {
+        return Err(SymbolicDomainError::Unsupported);
     }
     proof {
         let env = |id: u32|
@@ -232,8 +240,11 @@ fn eval_dim_expr_interval(dims: &Vec<DimBound>, expr: DimExpr, axis: usize) -> (
                 return Err(SymbolicDomainError::InvalidGridExpr { axis });
             }
             let d = dims[idx];
-            if d.multiple_of == 0 || d.min > d.max || d.max > u32::MAX as u64 {
+            if d.multiple_of == 0 || d.min > d.max {
                 return Err(SymbolicDomainError::InvalidDimBound { dim_id: idx });
+            }
+            if d.max > u32::MAX as u64 {
+                return Err(SymbolicDomainError::Unsupported);
             }
             Ok((d.min, d.max))
         },
@@ -243,8 +254,11 @@ fn eval_dim_expr_interval(dims: &Vec<DimBound>, expr: DimExpr, axis: usize) -> (
                 return Err(SymbolicDomainError::InvalidGridExpr { axis });
             }
             let d = dims[idx];
-            if d.multiple_of == 0 || d.min > d.max || d.max > u32::MAX as u64 {
+            if d.multiple_of == 0 || d.min > d.max {
                 return Err(SymbolicDomainError::InvalidDimBound { dim_id: idx });
+            }
+            if d.max > u32::MAX as u64 {
+                return Err(SymbolicDomainError::Unsupported);
             }
             let lo = d.min / divisor;
             let hi = d.max / divisor;
@@ -266,8 +280,11 @@ fn eval_dim_expr_interval(dims: &Vec<DimBound>, expr: DimExpr, axis: usize) -> (
                 return Err(SymbolicDomainError::InvalidGridExpr { axis });
             }
             let d = dims[idx];
-            if d.multiple_of == 0 || d.min > d.max || d.max > u32::MAX as u64 {
+            if d.multiple_of == 0 || d.min > d.max {
                 return Err(SymbolicDomainError::InvalidDimBound { dim_id: idx });
+            }
+            if d.max > u32::MAX as u64 {
+                return Err(SymbolicDomainError::Unsupported);
             }
             let bump = divisor - 1;
             let Some(num_lo) = d.min.checked_add(bump) else {
@@ -315,26 +332,41 @@ pub fn check_grid_expr(dims: &Vec<DimBound>, l: &CoreLaunch) -> (out: Result<
         },
 {
     let b = l.block[0] as u64;
+    let by = l.block[1] as u64;
+    let bz = l.block[2] as u64;
     if b == 0 || b > 1024 {
         return Err(SymbolicDomainError::InvalidBlock { axis: 0 });
     }
-    if l.block[1] != 1 {
+    if by == 0 || by > 1024 {
         return Err(SymbolicDomainError::InvalidBlock { axis: 1 });
     }
-    if l.block[2] != 1 {
+    if bz == 0 || bz > 64 {
         return Err(SymbolicDomainError::InvalidBlock { axis: 2 });
+    }
+    let max_cta = crate::profile::hw_profile(l.target_arch).caps.max_threads_per_cta as u64;
+    let Some(bxy) = b.checked_mul(by) else {
+        return Err(SymbolicDomainError::InvalidBlock { axis: 0 });
+    };
+    let Some(bxyz) = bxy.checked_mul(bz) else {
+        return Err(SymbolicDomainError::InvalidBlock { axis: 0 });
+    };
+    if bxyz > max_cta {
+        return Err(SymbolicDomainError::InvalidBlock { axis: 0 });
     }
     let (min_ctas, max_ctas) = eval_dim_expr_interval(dims, l.grid[0], 0)?;
     if min_ctas == 0 || max_ctas > 2_147_483_647 {
         return Err(SymbolicDomainError::InvalidGridExpr { axis: 0 });
     }
     let (lo1, hi1) = eval_dim_expr_interval(dims, l.grid[1], 1)?;
-    if lo1 != 1 || hi1 != 1 {
+    if lo1 == 0 || hi1 > 65_535 {
         return Err(SymbolicDomainError::InvalidGridExpr { axis: 1 });
     }
     let (lo2, hi2) = eval_dim_expr_interval(dims, l.grid[2], 2)?;
-    if lo2 != 1 || hi2 != 1 {
+    if lo2 == 0 || hi2 > 65_535 {
         return Err(SymbolicDomainError::InvalidGridExpr { axis: 2 });
+    }
+    if by != 1 || bz != 1 || lo1 != 1 || hi1 != 1 || lo2 != 1 || hi2 != 1 {
+        return Err(SymbolicDomainError::Unsupported);
     }
     proof {
         lemma_mul_inequality(max_ctas as int, 2_147_483_647, b as int);
@@ -360,8 +392,11 @@ pub fn check_extent(dims: &Vec<DimBound>, ext: &Extent, buffer: usize, axis: usi
                 return Err(SymbolicDomainError::InvalidExtent { buffer, axis });
             }
             let d = dims[idx];
-            if d.multiple_of == 0 || d.min > d.max || d.max > u32::MAX as u64 {
+            if d.multiple_of == 0 || d.min > d.max {
                 return Err(SymbolicDomainError::InvalidDimBound { dim_id: idx });
+            }
+            if d.max > u32::MAX as u64 {
+                return Err(SymbolicDomainError::Unsupported);
             }
             (d.min, d.max)
         },
@@ -371,13 +406,16 @@ pub fn check_extent(dims: &Vec<DimBound>, ext: &Extent, buffer: usize, axis: usi
                 return Err(SymbolicDomainError::InvalidExtent { buffer, axis });
             }
             let d = dims[idx];
-            if d.multiple_of == 0 || d.min > d.max || d.max > u32::MAX as u64 {
+            if d.multiple_of == 0 || d.min > d.max {
                 return Err(SymbolicDomainError::InvalidDimBound { dim_id: idx });
             }
             // Exact division requires every valid dim valuation to be a multiple of `divisor`.
 
             if d.multiple_of % *divisor != 0 {
                 return Err(SymbolicDomainError::InvalidExtent { buffer, axis });
+            }
+            if d.max > u32::MAX as u64 {
+                return Err(SymbolicDomainError::Unsupported);
             }
             let lo = d.min / *divisor;
             let hi = d.max / *divisor;
@@ -413,8 +451,11 @@ pub fn check_extent(dims: &Vec<DimBound>, ext: &Extent, buffer: usize, axis: usi
                 return Err(SymbolicDomainError::InvalidExtent { buffer, axis });
             }
             let d = dims[idx];
-            if d.multiple_of == 0 || d.min > d.max || d.max > u32::MAX as u64 {
+            if d.multiple_of == 0 || d.min > d.max {
                 return Err(SymbolicDomainError::InvalidDimBound { dim_id: idx });
+            }
+            if d.max > u32::MAX as u64 {
+                return Err(SymbolicDomainError::Unsupported);
             }
             let bump = *divisor - 1;
             let Some(num_lo) = d.min.checked_add(bump) else {
@@ -508,8 +549,11 @@ pub fn check_extent(dims: &Vec<DimBound>, ext: &Extent, buffer: usize, axis: usi
             (lo, hi)
         },
     };
-    if lo == 0 || lo > hi || hi > 4_294_967_296 {
+    if lo == 0 || lo > hi {
         return Err(SymbolicDomainError::InvalidExtent { buffer, axis });
+    }
+    if hi > 4_294_967_296 {
+        return Err(SymbolicDomainError::Unsupported);
     }
     Ok((lo, hi))
 }
@@ -591,17 +635,23 @@ pub fn check_symbolic_submission(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) 
                 }
         },
 {
-    let dim_bounds = check_dim_bounds(&s.domain.dims)?;
+    let mut has_unsupported = false;
+    let dim_bounds_opt = match check_dim_bounds(&s.domain.dims) {
+        Ok(b) => Some(b),
+        Err(SymbolicDomainError::Unsupported) => {
+            has_unsupported = true;
+            None
+        },
+        Err(e) => return Err(e),
+    };
     let mut si = 0;
     while si < s.domain.scalars.len()
         invariant
             si <= s.domain.scalars.len(),
+            !has_unsupported ==> dim_bounds_opt is Some && dim_bounds_satisfiable(s.domain.dims@),
         decreases s.domain.scalars.len() - si,
     {
         let sc = s.domain.scalars[si];
-        if !matches!(sc.dtype, Storage::U32 | Storage::U64) {
-            return Err(SymbolicDomainError::InvalidScalarDecl { index: si });
-        }
         if let Some(dim_id) = sc.binds_dim {
             let idx = dim_id as usize;
             if idx >= s.domain.dims.len() {
@@ -611,16 +661,32 @@ pub fn check_symbolic_submission(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) 
                 return Err(SymbolicDomainError::InvalidScalarDecl { index: si });
             }
         }
+        if !matches!(sc.dtype, Storage::U32 | Storage::U64) {
+            has_unsupported = true;
+        }
         si += 1;
     }
-    let grid = check_grid_expr(&s.domain.dims, l)?;
+    let grid_opt = match check_grid_expr(&s.domain.dims, l) {
+        Ok(g) => Some(g),
+        Err(SymbolicDomainError::Unsupported) => {
+            has_unsupported = true;
+            None
+        },
+        Err(e) => return Err(e),
+    };
     let mut buffer_bounds: Vec<(u64, u64)> = Vec::with_capacity(s.domain.buffers.len());
     let mut bi = 0;
     while bi < s.domain.buffers.len()
         invariant
             bi <= s.domain.buffers.len(),
-            buffer_bounds@.len() == bi,
-            forall|k: int|
+            !has_unsupported ==> dim_bounds_opt is Some && dim_bounds_satisfiable(s.domain.dims@),
+            !has_unsupported ==> grid_opt is Some && grid_expr_valid(
+                s.domain.dims@,
+                l,
+                grid_opt->Some_0,
+            ),
+            !has_unsupported ==> buffer_bounds@.len() == bi,
+            !has_unsupported ==> forall|k: int|
                 0 <= k < bi ==> {
                     &&& (#[trigger] s.domain.buffers@[k]).shape@.len() == 1
                     &&& extent_bounds_valid(
@@ -633,11 +699,62 @@ pub fn check_symbolic_submission(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) 
         decreases s.domain.buffers.len() - bi,
     {
         let buf = &s.domain.buffers[bi];
-        if buf.shape.len() != 1 {
+        if buf.shape.is_empty() {
             return Err(SymbolicDomainError::InvalidExtent { buffer: bi, axis: 0 });
         }
-        let bounds = check_extent(&s.domain.dims, &buf.shape[0], bi, 0)?;
-        buffer_bounds.push(bounds);
+        if buf.shape.len() != 1 {
+            has_unsupported = true;
+        }
+        let mut ax = 0;
+        while ax < buf.shape.len()
+            invariant
+                bi < s.domain.buffers.len(),
+                buf == &s.domain.buffers@[bi as int],
+                ax <= buf.shape.len(),
+                !has_unsupported ==> dim_bounds_opt is Some && dim_bounds_satisfiable(
+                    s.domain.dims@,
+                ),
+                !has_unsupported ==> grid_opt is Some && grid_expr_valid(
+                    s.domain.dims@,
+                    l,
+                    grid_opt->Some_0,
+                ),
+                !has_unsupported ==> buf.shape@.len() == 1 && buffer_bounds@.len() == (if ax == 0 {
+                    bi as int
+                } else {
+                    bi + 1
+                }),
+                !has_unsupported ==> forall|k: int|
+                    0 <= k < bi ==> {
+                        &&& (#[trigger] s.domain.buffers@[k]).shape@.len() == 1
+                        &&& extent_bounds_valid(
+                            s.domain.dims@,
+                            s.domain.buffers@[k].shape@[0],
+                            buffer_bounds@[k].0,
+                            buffer_bounds@[k].1,
+                        )
+                    },
+                !has_unsupported && ax > 0 ==> extent_bounds_valid(
+                    s.domain.dims@,
+                    s.domain.buffers@[bi as int].shape@[0],
+                    buffer_bounds@[bi as int].0,
+                    buffer_bounds@[bi as int].1,
+                ),
+            decreases buf.shape.len() - ax,
+        {
+            match check_extent(&s.domain.dims, &buf.shape[ax], bi, ax) {
+                Ok(bounds) => {
+                    if !has_unsupported && ax == 0 {
+                        buffer_bounds.push(bounds);
+                    }
+                },
+                Err(SymbolicDomainError::Unsupported) => {
+                    has_unsupported = true;
+                },
+                Err(e) => return Err(e),
+            }
+            ax += 1;
+        }
         bi += 1;
     }
     if l.params.len() > 8192 {
@@ -654,27 +771,45 @@ pub fn check_symbolic_submission(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) 
         if param.param_id != pi as u32 {
             return Err(SymbolicDomainError::InvalidParamAbi { index: pi });
         }
-        let width: u64 = match param.kind {
+        let (align, size): (u64, u64) = match param.kind {
             CoreParamKind::Ptr { buf_id } => {
                 if buf_id as usize >= s.domain.buffers.len() {
                     return Err(SymbolicDomainError::InvalidParamAbi { index: pi });
                 }
-                8
+                (8, 8)
             },
             CoreParamKind::ScalarDim { dim_id } => {
-                if dim_id as usize >= s.domain.dims.len() {
+                let valid = if !s.domain.dims.is_empty() {
+                    (dim_id as usize) < s.domain.dims.len()
+                } else {
+                    (dim_id as usize) < s.domain.scalars.len()
+                        && matches!(
+                        s.domain.scalars[dim_id as usize].dtype,
+                        Storage::U32
+                    )
+                };
+                if !valid {
                     return Err(SymbolicDomainError::InvalidParamAbi { index: pi });
                 }
-                4
+                (4, 4)
             },
             CoreParamKind::TensorMap { map_id } => {
                 if map_id as usize >= l.tensor_maps.len() {
                     return Err(SymbolicDomainError::InvalidParamAbi { index: pi });
                 }
-                8
+                (64, 128)
             },
         };
-        let Some(next_area) = area.checked_add(width) else {
+        let rem = area % align;
+        let pad = if rem == 0 {
+            0
+        } else {
+            align - rem
+        };
+        let Some(aligned) = area.checked_add(pad) else {
+            return Err(SymbolicDomainError::ParameterAreaLimit);
+        };
+        let Some(next_area) = aligned.checked_add(size) else {
             return Err(SymbolicDomainError::ParameterAreaLimit);
         };
         if next_area > 32764 {
@@ -684,6 +819,15 @@ pub fn check_symbolic_submission(s: &OpSpec, p: &KernelProgram, l: &CoreLaunch) 
         pi += 1;
     }
     check_stmt_param_loads(&p.body, l)?;
+    if has_unsupported {
+        return Err(SymbolicDomainError::Unsupported);
+    }
+    let Some(dim_bounds) = dim_bounds_opt else {
+        return Err(SymbolicDomainError::Unsupported);
+    };
+    let Some(grid) = grid_opt else {
+        return Err(SymbolicDomainError::Unsupported);
+    };
     Ok(SymbolicSummary { dim_bounds, grid, buffer_bounds })
 }
 

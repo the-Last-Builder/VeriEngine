@@ -35,7 +35,7 @@ verus! {
 /// covering scaled dot-product, shift/log2(e) drift, `ex2.approx.ftz`,
 /// Pass 2 F32 `fma.rn` + `add.rn` accumulation, `rcp.approx.ftz` + `mul.rn`,
 /// and final `cvt.rn.bf16.f32`.
-/// Value: `(15361 + 2 * time) * 2^-20` (`≈ 0.0154` at `time = 384`).
+/// Value: `(15361 + 2 * time) * 2^-20` (`~= 0.0154` at `time = 384`).
 pub(super) open spec fn budget_dy(time: u32) -> CoreDy {
     CoreDy { m: (15361 + 2 * (time as int)) as i128, e: -20i64 }
 }
