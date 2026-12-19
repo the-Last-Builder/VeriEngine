@@ -20,6 +20,21 @@ pub mod product;
 
 verus! {
 
+/// Match a fetched scale by its physical immediate. Mathematical provenance
+/// belongs to ideal transfer and is never inferred here from matching bits.
+pub open spec fn scales(line: FlatPtxLine, dst: RegF32, src: RegF32, bits: u32) -> bool {
+    match line {
+        FlatPtxLine::Inst { inst: KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } } => {
+            &&& dst_f == dst && lhs_f == src
+            &&& match rhs_f32 {
+                F32Operand::Bits { bits: b } | F32Operand::Rounded { bits: b, .. } => b == bits,
+                F32Operand::Reg { .. } => false,
+            }
+        },
+        _ => false,
+    }
+}
+
 pub ghost struct Cell {
     pub buf: u32,
     pub index: int,

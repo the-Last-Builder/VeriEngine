@@ -61,12 +61,17 @@ spec fn compare(p: Pred) -> FlatPtxLine {
     }
 }
 
+spec fn multiply(rhs_f32: F32Operand) -> FlatPtxLine {
+    let w = wiring();
+    FlatPtxLine::Inst { inst: KernelInst::MulRnF32 { dst_f: w.regs.src, lhs_f: w.delta, rhs_f32 } }
+}
+
 spec fn block() -> Seq<FlatPtxLine> {
     let w = wiring();
     seq![
         FlatPtxLine::Inst { inst: w.choose_score() },
         FlatPtxLine::Inst { inst: w.subtract() },
-        FlatPtxLine::Inst { inst: w.multiply(0x3fb8aa3b) },
+        multiply(F32Operand::Bits { bits: 0x3fb8aa3b }),
         FlatPtxLine::Inst { inst: w.regs.exp() },
         FlatPtxLine::Inst { inst: w.regs.select() },
     ]
@@ -156,6 +161,46 @@ proof fn in_place(ctx: ThreadContext, i: int)
     }
 }
 
+// The physical shift theorem permits other positive scales, including
+// exactly one. Only a separate provenance proof can cancel a logarithm.
+proof fn physical_scales(ctx: ThreadContext) {
+    hide(spec_trace_state_after);
+    hide(spec_step);
+    hide(sub_rn_f32);
+    hide(mul_rn_f32);
+    hide(ex2_approx_ftz_f32);
+    hide(envelope::RationalRange::contains);
+    let w = wiring();
+    let x = scores(ctx.target_arch);
+    row(ctx.target_arch);
+    let unit = shift::Shift { scale: 0x3f800000, ..x };
+    reveal(vstd::arithmetic::power::pow);
+    assert({
+        let d = Storage::F32;
+        &&& d.finite(0x3f800000) && d.decode(0x3f800000) == 1real
+        &&& d.castable(64real) && d.decode(0xc1800000) == -16real
+    }) by (compute);
+    let raw = block().update(2, multiply(F32Operand::Bits { bits: 0x3f800000 }));
+    setup(ctx, 0, false, raw);
+    let r = run(ctx, 0, false, raw);
+    assert(unit.ready(32real));
+    let k = unit.lemma_prefix(3);
+    assert(Storage::F32.decode(unit.scores[0]) <= Storage::F32.decode(unit.maximum()));
+    assert(unit.maximum() == 0);
+    assert(w.fetched(r, 2, unit, 0));
+    lemma_execute(r, 2, w, unit, 32real, 0);
+    assert(spec_current_f(r.before(7), w.score) == Ok(0x3f800000int));
+    let annotated = block().update(
+        2,
+        multiply(F32Operand::Rounded { value: Constant::InvLog { n: 2 }, bits: 0x3fb8aa3b }),
+    );
+    setup(ctx, 0, false, annotated);
+    let a = run(ctx, 0, false, annotated);
+    assert(w.fetched(a, 2, x, 0));
+    assert(!w.fetched(a, 2, unit, 0));
+    assert(!scales(multiply(F32Operand::Reg { reg: w.maximum }), w.regs.src, w.delta, 0x3fb8aa3b));
+}
+
 proof fn reject(ctx: ThreadContext) {
     hide(spec_trace_state_after);
     let w = wiring();
@@ -178,7 +223,7 @@ proof fn reject(ctx: ThreadContext) {
     );
     setup(ctx, 1, false, swapped);
     assert(!w.fetched(run(ctx, 1, false, swapped), 2, x, 1));
-    let wrong = block().update(2, FlatPtxLine::Inst { inst: w.multiply(0x3fb8aa3a) });
+    let wrong = block().update(2, multiply(F32Operand::Bits { bits: 0x3fb8aa3a }));
     setup(ctx, 1, false, wrong);
     assert(!w.fetched(run(ctx, 1, false, wrong), 2, x, 1));
     let reversed = block().update(

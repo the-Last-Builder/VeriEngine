@@ -462,6 +462,8 @@ proof fn stored_half(base: ThreadContext) {
     through_exit(base);
     half_budget(steps);
     lemma_point(1real);
+    // 18 is aligned for this BF16 store but would not be aligned for F32.
+    assert(18int % crate::effects::element::width(half().dtype()) as int == 0) by (compute);
     store::lemma_finish(r, 4, half(), 18, steps, Cut::point(1real), total);
     op::lemma_resolve_scalar(rcp_approx_ftz_f32(a, pair().mass), 0x3eaaaaab);
     op::lemma_resolve_scalar(mul_rn_f32(a, pair().numerator, 0x3eaaaaab), 0x3f800000);

@@ -32,14 +32,6 @@ impl Wiring {
         KernelInst::SubRnF32 { dst_f: self.delta, lhs_f: self.present, rhs_f: self.maximum }
     }
 
-    pub open spec fn multiply(self, scale: int) -> KernelInst {
-        KernelInst::MulRnF32 {
-            dst_f: self.regs.src,
-            lhs_f: self.delta,
-            rhs_f32: F32Operand::Rounded { value: Constant::InvLog { n: 2 }, bits: scale as u32 },
-        }
-    }
-
     pub open spec fn input(self, x: shift::Shift, i: int) -> Input {
         Input { compare: self.compare, regs: self.regs, argument: x.argument(i) }
     }
@@ -68,7 +60,7 @@ impl Wiring {
         &&& pc + 4 < r.lines.len()
         &&& r.lines[pc] == (FlatPtxLine::Inst { inst: self.choose_score() })
         &&& r.lines[pc + 1] == (FlatPtxLine::Inst { inst: self.subtract() })
-        &&& r.lines[pc + 2] == (FlatPtxLine::Inst { inst: self.multiply(scale) })
+        &&& scales(r.lines[pc + 2], self.regs.src, self.delta, scale as u32)
         &&& r.lines[pc + 3] == (FlatPtxLine::Inst { inst: self.regs.exp() })
         &&& r.lines[pc + 4] == (FlatPtxLine::Inst { inst: self.regs.select() })
     }
@@ -87,7 +79,7 @@ impl Wiring {
         &&& spec_current_f(p, self.present) == Ok(x.source(i))
         &&& spec_current_f(p, self.maximum) == Ok(x.maximum())
         &&& rounded(r, n + 1, self.subtract(), self.delta, x.delta(i))
-        &&& rounded(r, n + 2, self.multiply(x.scale), self.regs.src, x.argument(i))
+        &&& rounded(r, n + 2, r.lines[s.pc as int + 2]->Inst_inst, self.regs.src, x.argument(i))
         &&& spec_current_f(d, self.delta) == Ok(x.delta(i))
         &&& spec_current_f(a, self.regs.src) == Ok(x.argument(i))
         &&& a.pc == s.pc + 3 && a.scalar_ordinal == s.scalar_ordinal + 2
@@ -262,7 +254,7 @@ pub proof fn lemma_execute(r: Run, n: nat, w: Wiring, x: shift::Shift, span: rea
     commit_rn(r, n + 1, w.subtract(), w.delta, x.delta(i));
     lemma2_to64();
     assert(x.scale as u32 as int == x.scale);
-    commit_rn(r, n + 2, w.multiply(x.scale), w.regs.src, x.argument(i));
+    commit_rn(r, n + 2, r.lines[r.before(n).pc as int + 2]->Inst_inst, w.regs.src, x.argument(i));
     let input = w.input(x, i);
     assert forall|j: nat| w.compare < j < n + 3 implies !predicate::writes(
         r.lines[#[trigger] r.before(j).pc as int],
