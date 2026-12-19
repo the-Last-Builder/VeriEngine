@@ -4,6 +4,7 @@ use super::*;
 use verimath_model::opspec::expr::weighted::application;
 
 mod controls;
+pub mod fetch;
 pub mod precision;
 
 verus! {
