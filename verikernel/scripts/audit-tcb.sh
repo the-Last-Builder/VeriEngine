@@ -84,11 +84,14 @@ fi
 #     A root node says nothing about parse errors deeper in the tree; see
 #     no-unverified-code for the separate check on verified sources.
 python3 - "${crates[@]}" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 core = Path.cwd()
@@ -218,83 +221,117 @@ for key in checksums:
             f"unexpected resolved features for {key}: {node['features']}")
 
 # Resolve build, test, optional and platform-specific edges, not just the host graph.
-def tree(name, *args):
-    return subprocess.check_output([
+def isolated_cargo_env(base_dir, slot):
+    cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    if not (cargo_home / "registry").exists():
+        return None
+    isolated = Path(base_dir) / f"cargo_{slot}"
+    isolated.mkdir()
+    for entry in ("bin", "env", "git", "registry"):
+        src = cargo_home / entry
+        if src.exists():
+            (isolated / entry).symlink_to(src)
+    env = os.environ.copy()
+    env["CARGO_HOME"] = str(isolated)
+    return env
+
+def tree(env, name, *args):
+    proc = subprocess.run([
         "cargo", "tree", "--offline", "--locked", "--target", "all", "-p", name,
         "--prefix", "none", "--format", "{p}|{f}", *args,
-    ], text=True).splitlines()
+    ], env=env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        return (proc.returncode, proc.stderr)
+    return (0, proc.stdout.splitlines())
 
-vstd = {line.split("|")[0] for line in tree("vstd", "--edges", "normal,dev,build")}
-for name, root in roots.items():
-    manifest = root / "Cargo.toml"
-    doc = tomllib.loads(manifest.read_text())
-    pkg = packages.get(manifest)
-    require(pkg and pkg["name"] == name, f"{manifest}: expected workspace package {name}")
-    require(not pkg["features"] and doc.keys() <= {"package", "lib", "bin", "dependencies", "dev-dependencies", "lints"}
-            and doc["package"].keys() <= {"name", "version", "edition", "description", "metadata"},
-            f"{manifest}: unexpected features, build, target or package settings")
-    verus = {"verus": {"verify": True}} if name in verified else None
-    require(pkg["metadata"] == verus and (not verus or pkg["metadata"]["verus"]["verify"] is True),
-            f"{manifest}: expected metadata {verus}")
-    lib = name.replace("-", "_")
-    bins = [{"name": "verikernel", "path": "src/main.rs"}] if name == cli else []
-    library = doc.get("lib", {})
-    valid_lib = library == {"proc-macro": True} if name == macros else library.keys() <= {"name"}
-    require(valid_lib and doc.get("bin", []) == bins, f"{manifest}: custom target")
-    kind = "proc-macro" if name == macros else "lib"
-    entries = {(kind, lib, root / "src/lib.rs")}
-    if name == cli:
-        entries.add(("bin", "verikernel", root / "src/main.rs"))
-    entries.update(("test", t, root / f"tests/{t}.rs") for t in tests.get(name, ()))
-    for target in pkg["targets"]:
-        path = Path(target["src_path"])
-        entry = (target["kind"][0], target["name"], path)
-        require(entry in entries and target["test"], f"{manifest}: unexpected Cargo target {entry}")
-        entries.remove(entry)
-        targets[path] = set()
-    require(not entries, f"{manifest}: missing targets {entries}")
+def tree_lines(fut):
+    rc, data = fut.result()
+    if rc != 0:
+        sys.stderr.write(data)
+        sys.exit(rc)
+    return data
 
-    dev = {dsl, "sha2"} | serde if name == sim else set()
-    direct = {None: allowed[name], "dev": dev}
-    for dep in pkg["dependencies"]:
-        key = dep["name"]
-        expected_features = features.get(key, set())
-        if (name, key) == (cli, "serde_json"):
-            expected_features = {"float_roundtrip", "raw_value"}
-        if (name, key) == (macros, "syn"):
-            expected_features = {"full", "parsing", "printing", "proc-macro"}
-        if name == macros:
-            require(dep["req"] == ("^2" if key == "syn" else "^1"),
-                    f"{manifest}: unexpected macro dependency version: {dep}")
-        require(key in direct.get(dep["kind"], set()) and not dep["optional"] and not dep["target"] and not dep["rename"]
-                and set(dep["features"]) == expected_features and (name != cli or key != "syn" or dep["req"] == "^3")
-                and dep["uses_default_features"] == (key != "syn"),
-                f"{manifest}: forbidden dependency or features: {dep}")
-        source = str(roots[key]) if key in roots else registry
-        require((dep.get("path") or dep["source"]) == source, f"{manifest}: expected {key} from {source}")
-    deps = {dep["name"] for dep in pkg["dependencies"]}
-    require(deps == allowed[name] | dev, f"{manifest}: expected dependencies {sorted(allowed[name] | dev)}")
-    if name == cli:
-        resolved = tree(name, "--all-features", "--edges", "normal", "--depth", "1")
-        require([line.split("|")[1] for line in resolved if line.startswith("syn ")] == ["full,parsing"],
-                f"{manifest}: resolved syn must enable only full and parsing")
+with tempfile.TemporaryDirectory() as cargo_tmp, ThreadPoolExecutor(max_workers=13) as pool:
+    vstd_fut = pool.submit(tree, isolated_cargo_env(cargo_tmp, "vstd"), "vstd", "--edges", "normal,dev,build")
+    cli_depth1_fut = pool.submit(
+        tree, isolated_cargo_env(cargo_tmp, "cli_d1"), cli, "--all-features", "--edges", "normal", "--depth", "1"
+    )
+    root_tree_futs = {
+        name: pool.submit(tree, isolated_cargo_env(cargo_tmp, idx), name, "--all-features", "--edges", "normal,dev,build")
+        for idx, name in enumerate(roots)
+    }
 
-    permitted = {name} | deps
-    pending = list(deps & roots.keys())
-    while pending:
-        for key in allowed[pending.pop()] - permitted:
-            permitted.add(key)
-            if key in roots:
-                pending.append(key)
-    for line in tree(name, "--all-features", "--edges", "normal,dev,build"):
-        key = line.split()[0]
-        if key in permitted:
-            continue
-        external = line.split("|")[0]
-        require(name != dsl and (name not in verified or external in vstd)
-                and " (/" not in external
-                and not re.search(r"cuda|cvc[0-9]|^veri(cache|kernel|math|engine)|^(rand|getrandom)$", key, re.I),
-                f"{manifest}: forbidden package in dependency tree: {key}")
+    vstd = {line.split("|")[0] for line in tree_lines(vstd_fut)}
+    for name, root in roots.items():
+        manifest = root / "Cargo.toml"
+        doc = tomllib.loads(manifest.read_text())
+        pkg = packages.get(manifest)
+        require(pkg and pkg["name"] == name, f"{manifest}: expected workspace package {name}")
+        require(not pkg["features"] and doc.keys() <= {"package", "lib", "bin", "dependencies", "dev-dependencies", "lints"}
+                and doc["package"].keys() <= {"name", "version", "edition", "description", "metadata"},
+                f"{manifest}: unexpected features, build, target or package settings")
+        verus = {"verus": {"verify": True}} if name in verified else None
+        require(pkg["metadata"] == verus and (not verus or pkg["metadata"]["verus"]["verify"] is True),
+                f"{manifest}: expected metadata {verus}")
+        lib = name.replace("-", "_")
+        bins = [{"name": "verikernel", "path": "src/main.rs"}] if name == cli else []
+        library = doc.get("lib", {})
+        valid_lib = library == {"proc-macro": True} if name == macros else library.keys() <= {"name"}
+        require(valid_lib and doc.get("bin", []) == bins, f"{manifest}: custom target")
+        kind = "proc-macro" if name == macros else "lib"
+        entries = {(kind, lib, root / "src/lib.rs")}
+        if name == cli:
+            entries.add(("bin", "verikernel", root / "src/main.rs"))
+        entries.update(("test", t, root / f"tests/{t}.rs") for t in tests.get(name, ()))
+        for target in pkg["targets"]:
+            path = Path(target["src_path"])
+            entry = (target["kind"][0], target["name"], path)
+            require(entry in entries and target["test"], f"{manifest}: unexpected Cargo target {entry}")
+            entries.remove(entry)
+            targets[path] = set()
+        require(not entries, f"{manifest}: missing targets {entries}")
+
+        dev = {dsl, "sha2"} | serde if name == sim else set()
+        direct = {None: allowed[name], "dev": dev}
+        for dep in pkg["dependencies"]:
+            key = dep["name"]
+            expected_features = features.get(key, set())
+            if (name, key) == (cli, "serde_json"):
+                expected_features = {"float_roundtrip", "raw_value"}
+            if (name, key) == (macros, "syn"):
+                expected_features = {"full", "parsing", "printing", "proc-macro"}
+            if name == macros:
+                require(dep["req"] == ("^2" if key == "syn" else "^1"),
+                        f"{manifest}: unexpected macro dependency version: {dep}")
+            require(key in direct.get(dep["kind"], set()) and not dep["optional"] and not dep["target"] and not dep["rename"]
+                    and set(dep["features"]) == expected_features and (name != cli or key != "syn" or dep["req"] == "^3")
+                    and dep["uses_default_features"] == (key != "syn"),
+                    f"{manifest}: forbidden dependency or features: {dep}")
+            source = str(roots[key]) if key in roots else registry
+            require((dep.get("path") or dep["source"]) == source, f"{manifest}: expected {key} from {source}")
+        deps = {dep["name"] for dep in pkg["dependencies"]}
+        require(deps == allowed[name] | dev, f"{manifest}: expected dependencies {sorted(allowed[name] | dev)}")
+        if name == cli:
+            resolved = tree_lines(cli_depth1_fut)
+            require([line.split("|")[1] for line in resolved if line.startswith("syn ")] == ["full,parsing"],
+                    f"{manifest}: resolved syn must enable only full and parsing")
+
+        permitted = {name} | deps
+        pending = list(deps & roots.keys())
+        while pending:
+            for key in allowed[pending.pop()] - permitted:
+                permitted.add(key)
+                if key in roots:
+                    pending.append(key)
+        for line in tree_lines(root_tree_futs[name]):
+            key = line.split()[0]
+            if key in permitted:
+                continue
+            external = line.split("|")[0]
+            require(name != dsl and (name not in verified or external in vstd)
+                    and " (/" not in external
+                    and not re.search(r"cuda|cvc[0-9]|^veri(cache|kernel|math|engine)|^(rand|getrandom)$", key, re.I),
+                    f"{manifest}: forbidden package in dependency tree: {key}")
 
 # Match every physical Rust source, including hidden files. The generated API
 # header is not a Rust module; check it separately against rustdoc JSON.
@@ -309,15 +346,8 @@ targets[consumer] = set()
 targets[roots[author] / "tests/attention/mod.rs"] = set()
 source_dirs.extend([consumer, consumer.with_name("warpgroup.rs"), consumer.with_name("transfer.rs"),
                     consumer.with_name("causal.rs")])
-scan = ["ast-grep", "scan", "--custom-languages", "allow", "-c", "sgconfig.yml"]
-coverage = subprocess.check_output([
-    *scan, "--inline-rules", "{id: coverage, language: verus, severity: info, rule: {kind: source_file}}",
-    "--files-with-matches", "--no-ignore", "hidden", "--no-ignore", "vcs", "--no-ignore", "dot",
-    "--no-ignore", "global", "--no-ignore", "exclude", *source_dirs,
-], text=True)
-uncovered = rust ^ set(map(Path, coverage.splitlines()))
-require(not uncovered, f"incomplete Rust AST coverage or unexpected source path: {sorted(uncovered)}")
-
+scan_threads = os.environ.get("VERIKERNEL_AUDIT_THREADS", "0")
+scan = ["ast-grep", "scan", "--custom-languages", "allow", "-c", "sgconfig.yml", "-j", scan_threads]
 # Only attributes at the file root count, not nested modules, comments or strings.
 root_attrs = """
 id: crate-attributes
@@ -329,9 +359,18 @@ rule:
     kind: declaration_with_attrs
     inside: {kind: source_file}
 """
-attrs = json.loads(subprocess.check_output([
-    *scan, "--inline-rules", root_attrs, "--json=compact", *targets,
-]))
+with ThreadPoolExecutor(max_workers=2) as pool:
+    coverage_fut = pool.submit(subprocess.check_output, [
+        *scan, "--inline-rules", "{id: coverage, language: verus, severity: info, rule: {kind: source_file}}",
+        "--files-with-matches", "--no-ignore", "hidden", "--no-ignore", "vcs", "--no-ignore", "dot",
+        "--no-ignore", "global", "--no-ignore", "exclude", *source_dirs,
+    ], text=True)
+    attrs_fut = pool.submit(subprocess.check_output, [
+        *scan, "--inline-rules", root_attrs, "--json=compact", *targets,
+    ])
+    uncovered = rust ^ set(map(Path, coverage_fut.result().splitlines()))
+    require(not uncovered, f"incomplete Rust AST coverage or unexpected source path: {sorted(uncovered)}")
+    attrs = json.loads(attrs_fut.result())
 for attr in attrs:
     targets[Path(attr["file"])].add(attr["text"])
 for path, attrs in targets.items():
@@ -340,38 +379,53 @@ for path, attrs in targets.items():
             sys.exit(f"TCB AUDIT FAILED: {path}: missing {lint}")
 PY
 
+# Scan the roots and both complete subtrees, not just the linked files.
+# A verification-only impl could change method resolution in production code.
+suites=(check/src/effects_tests.rs ../verimath/check/src/opspec_proof_tests.rs)
+for file in "${suites[@]}" check/src/effects_tests/{copy,copy/execution,copy/formation,copy/grid,copy/math,copy/vector,fma,fma/execution,fma/math,shared}.rs; do
+  [[ -f $file ]] || { echo "TCB AUDIT FAILED: missing private proof suite file: $file" >&2; exit 1; }
+done
+for dir in "${suites[@]%.rs}"; do
+  if [[ -d $dir ]]; then suites+=("$dir"); fi
+done
+
+audit_tmp=$(mktemp -d)
+audit_pids=()
+audit_logs=()
+cleanup_audit() {
+  for pid in "${audit_pids[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+  rm -rf "$audit_tmp"
+}
+trap cleanup_audit EXIT
+
+run_check() {
+  local log="$audit_tmp/job_${#audit_pids[@]}.log"
+  audit_logs+=("$log")
+  "$@" >"$log" 2>&1 &
+  audit_pids+=($!)
+}
+
 # Check source references as well as resolved packages (including renamed dependencies).
 # These are intentionally textual checks: even a comment can carry a scanner
 # suppression. Only ripgrep's no-match status is clean, not a read error.
 reject_matches() {
-  if rg -ain --no-ignore --hidden "$@"; then
+  if rg -j 1 -ain --no-ignore --hidden "$@"; then
     echo "TCB AUDIT FAILED: forbidden references above" >&2
     exit 1
   else
     [[ $? == 1 ]] || exit 1
   fi
 }
-reject_matches -g '*.rs' -g Cargo.toml 'cvc[0-9]|\bverikernel[-_](core|spec[-_]io|synth)\b|(verikernel|\.\.)/(core|verifier)\b|vkir|\bproof\.json\b|\bharvest_[a-z0-9_]+|ast-grep-ignore' "${crates[@]}" scripts/consumer
-# Only its examples and integration tests may consume the typed author API here.
-reject_matches -g '*.rs' -g Cargo.toml '\bverikernel::' "${verified[@]}" cli ../verimath ../tools/ptx-{dsl,sim}
-reject_matches -g '*.rs' '\b(veri(kernel|math)[-_]check|verikernel[-_](cli|dsl|sim))\b' dsl
-# Rejection tests may mention obsolete CLI flags.
-reject_matches -g '*.rs' -e '--(lifted|ir|proof)\b' cli/src
-reject_matches -g '*.rs' -g Cargo.toml '\bverikernel[-_]sim\b|(verikernel|\.\.)/sim\b|\bptx-sim\b' "${verified[@]}" cli ../tools/ptx-dsl
-reject_matches -g '*.rs' '\b(veri(kernel|math)[-_]check|verikernel[-_](cli|format))\b' ../tools/ptx-sim ../tools/ptx-dsl
-reject_matches -g '*.rs' '\bverikernel[-_](spec[-_]model|hardware[-_]numerics|ptx[-_]semantics|certified)\b' "${sources[@]}"
-reject_matches -g '*.rs' '\bverikernel[-_](model|check|format|cli|dsl|sim)\b' ../verimath
 
 # Keep file discovery consistent with the coverage scan above. Running a rule
 # with default ignore filters could silently skip a file counted as covered.
-scan_args=(--custom-languages allow -c sgconfig.yml --no-ignore hidden --no-ignore vcs --no-ignore dot --no-ignore global --no-ignore exclude)
+scan_args=(--custom-languages allow -c sgconfig.yml -j "${VERIKERNEL_AUDIT_THREADS:-0}" --no-ignore hidden --no-ignore vcs --no-ignore dot --no-ignore global --no-ignore exclude)
 scan() {
   ast-grep scan "${scan_args[@]}" --error -r "$@"
 }
-scan rules/spec-purity.yml "${specs[@]/%//src}"
-for rule in no-assume-admit-truncate no-external-escape no-external-body no-unverified-code verified-attributes; do
-  scan "rules/$rule.yml" "${verified[@]/%//src}"
-done
 
 # Keep each private proof suite reachable from its own verified checker.
 # verified-attributes restricts the shape of each conditional declaration.
@@ -388,25 +442,16 @@ rule:
     kind: attribute_item
     has: {kind: attribute, regex: "^cfg\\(verus_only\\)$"}
 '
-if ! ast-grep scan "${scan_args[@]}" --inline-rules "$verus_only" --json=compact "${verified[@]/%//src}" |
-  jq -e 'map([.file, .text]) | sort == [
-    ["../verimath/check/src/lib.rs", "#[cfg(verus_only)]\nmod opspec_proof_tests;"],
-    ["check/src/lib.rs", "#[cfg(verus_only)]\nmod effects_tests;"]
-  ]' >/dev/null; then
-  echo 'TCB AUDIT FAILED: expected only the two private proof suites in their respective checker roots' >&2
-  exit 1
-fi
-
-# Scan the roots and both complete subtrees, not just the linked files.
-# A verification-only impl could change method resolution in production code.
-suites=(check/src/effects_tests.rs ../verimath/check/src/opspec_proof_tests.rs)
-for file in "${suites[@]}" check/src/effects_tests/{copy,copy/execution,copy/formation,copy/grid,copy/math,copy/vector,fma,fma/execution,fma/math,shared}.rs; do
-  [[ -f $file ]] || { echo "TCB AUDIT FAILED: missing private proof suite file: $file" >&2; exit 1; }
-done
-for dir in "${suites[@]%.rs}"; do
-  if [[ -d $dir ]]; then suites+=("$dir"); fi
-done
-scan rules/private-proof-suites.yml "${suites[@]}"
+check_verus_only() {
+  if ! ast-grep scan "${scan_args[@]}" --inline-rules "$verus_only" --json=compact "${verified[@]/%//src}" |
+    jq -e 'map([.file, .text]) | sort == [
+      ["../verimath/check/src/lib.rs", "#[cfg(verus_only)]\nmod opspec_proof_tests;"],
+      ["check/src/lib.rs", "#[cfg(verus_only)]\nmod effects_tests;"]
+    ]' >/dev/null; then
+    echo 'TCB AUDIT FAILED: expected only the two private proof suites in their respective checker roots' >&2
+    exit 1
+  fi
+}
 
 # Only the ten private out-of-line declarations may link suite modules.
 # Check the declaring file as well as the text. Both copy and fma declare
@@ -419,31 +464,64 @@ rule:
   kind: declaration_with_attrs
   has: {kind: mod_item}
 '
-if ! ast-grep scan "${scan_args[@]}" --inline-rules "$suite_modules" --json=compact "${suites[@]}" |
-  jq -e 'map([.file, .text]) | sort == [
-    ["check/src/effects_tests.rs", "mod copy;"],
-    ["check/src/effects_tests.rs", "mod fma;"],
-    ["check/src/effects_tests.rs", "mod shared;"],
-    ["check/src/effects_tests/copy.rs", "mod execution;"],
-    ["check/src/effects_tests/copy.rs", "mod formation;"],
-    ["check/src/effects_tests/copy.rs", "mod grid;"],
-    ["check/src/effects_tests/copy.rs", "mod math;"],
-    ["check/src/effects_tests/copy.rs", "mod vector;"],
-    ["check/src/effects_tests/fma.rs", "mod execution;"],
-    ["check/src/effects_tests/fma.rs", "mod math;"]
-  ]' >/dev/null; then
-  echo 'TCB AUDIT FAILED: unexpected or missing private proof suite module declaration' >&2
-  exit 1
-fi
+check_suite_modules() {
+  if ! ast-grep scan "${scan_args[@]}" --inline-rules "$suite_modules" --json=compact "${suites[@]}" |
+    jq -e 'map([.file, .text]) | sort == [
+      ["check/src/effects_tests.rs", "mod copy;"],
+      ["check/src/effects_tests.rs", "mod fma;"],
+      ["check/src/effects_tests.rs", "mod shared;"],
+      ["check/src/effects_tests/copy.rs", "mod execution;"],
+      ["check/src/effects_tests/copy.rs", "mod formation;"],
+      ["check/src/effects_tests/copy.rs", "mod grid;"],
+      ["check/src/effects_tests/copy.rs", "mod math;"],
+      ["check/src/effects_tests/copy.rs", "mod vector;"],
+      ["check/src/effects_tests/fma.rs", "mod execution;"],
+      ["check/src/effects_tests/fma.rs", "mod math;"]
+    ]' >/dev/null; then
+    echo 'TCB AUDIT FAILED: unexpected or missing private proof suite module declaration' >&2
+    exit 1
+  fi
+}
+
+run_check reject_matches -g '*.rs' -g Cargo.toml 'cvc[0-9]|\bverikernel[-_](core|spec[-_]io|synth)\b|(verikernel|\.\.)/(core|verifier)\b|vkir|\bproof\.json\b|\bharvest_[a-z0-9_]+|ast-grep-ignore' "${crates[@]}" scripts/consumer
+# Only its examples and integration tests may consume the typed author API here.
+run_check reject_matches -g '*.rs' -g Cargo.toml '\bverikernel::' "${verified[@]}" cli ../verimath ../tools/ptx-{dsl,sim}
+run_check reject_matches -g '*.rs' '\b(veri(kernel|math)[-_]check|verikernel[-_](cli|dsl|sim))\b' dsl
+# Rejection tests may mention obsolete CLI flags.
+run_check reject_matches -g '*.rs' -e '--(lifted|ir|proof)\b' cli/src
+run_check reject_matches -g '*.rs' -g Cargo.toml '\bverikernel[-_]sim\b|(verikernel|\.\.)/sim\b|\bptx-sim\b' "${verified[@]}" cli ../tools/ptx-dsl
+run_check reject_matches -g '*.rs' '\b(veri(kernel|math)[-_]check|verikernel[-_](cli|format))\b' ../tools/ptx-sim ../tools/ptx-dsl
+run_check reject_matches -g '*.rs' '\bverikernel[-_](spec[-_]model|hardware[-_]numerics|ptx[-_]semantics|certified)\b' "${sources[@]}"
+run_check reject_matches -g '*.rs' '\bverikernel[-_](model|check|format|cli|dsl|sim)\b' ../verimath
+
+run_check scan rules/spec-purity.yml "${specs[@]/%//src}"
+for rule in no-assume-admit-truncate no-external-escape no-external-body no-unverified-code verified-attributes; do
+  run_check scan "rules/$rule.yml" "${verified[@]/%//src}"
+done
+run_check check_verus_only
+run_check scan rules/private-proof-suites.yml "${suites[@]}"
+run_check check_suite_modules
 
 # Integration tests are separate targets, not production code. The last
 # three rules also cover them: test code must not load unchecked sources,
 # introduce unsafe operations or weaken the required Clippy settings.
-scan rules/no-panicking-stubs.yml "${crates[@]/%//src}"
-scan ../veriengine/rules/no-model-or-buffer-literals.yml "${crates[@]/%//src}"
-scan rules/no-code-injection.yml "${sources[@]}"
-scan rules/no-unsafe.yml "${sources[@]}"
-scan rules/no-allow-disallowed-lint.yml "${sources[@]}"
+run_check scan rules/no-panicking-stubs.yml "${crates[@]/%//src}"
+run_check scan ../veriengine/rules/no-model-or-buffer-literals.yml "${crates[@]/%//src}"
+run_check scan rules/no-code-injection.yml "${sources[@]}"
+run_check scan rules/no-unsafe.yml "${sources[@]}"
+run_check scan rules/no-allow-disallowed-lint.yml "${sources[@]}"
+
+failed=0
+for i in "${!audit_pids[@]}"; do
+  if ! wait "${audit_pids[$i]}"; then
+    cat "${audit_logs[$i]}" >&2
+    failed=1
+  fi
+done
+audit_pids=()
+if [[ $failed -ne 0 ]]; then
+  exit 1
+fi
 python3 ../tools/ptx-dsl/gen_dsl_api.py check ..
 
 # This is a reading inventory, not a measure of proof coverage. The audit
