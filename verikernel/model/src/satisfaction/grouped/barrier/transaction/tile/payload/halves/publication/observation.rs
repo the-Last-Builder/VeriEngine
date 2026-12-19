@@ -9,6 +9,7 @@ use verimath_model::analysis::Cut as RealCut;
 
 mod controls;
 pub mod handoff;
+pub mod regions;
 pub mod vote;
 
 verus! {
