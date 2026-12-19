@@ -26,6 +26,7 @@ pub mod cell;
 mod charge;
 pub mod grid;
 pub mod image;
+pub mod update;
 
 verus! {
 
