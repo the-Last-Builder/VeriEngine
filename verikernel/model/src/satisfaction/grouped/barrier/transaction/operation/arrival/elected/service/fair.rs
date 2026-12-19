@@ -4,6 +4,7 @@ use super::*;
 use progress::observation as obs;
 use wait::replay as polls;
 
+pub mod launch;
 pub mod reader;
 
 verus! {
