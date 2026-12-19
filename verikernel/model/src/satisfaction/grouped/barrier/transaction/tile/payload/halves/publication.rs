@@ -271,7 +271,6 @@ proof fn lemma_observation(g: Projection, a: Fetch, q: Request, c: Cut)
     hide(Fetch::request);
     hide(Fetch::thread);
     hide(Fetch::step);
-    hide(init_log::available);
     hide(phase::credit::outstanding);
     hide(phase::credit::history::paid);
     hide(generation::funded);

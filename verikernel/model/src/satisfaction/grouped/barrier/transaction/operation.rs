@@ -107,6 +107,7 @@ pub proof fn lemma_issue(g: Projection, a: Fetch, q: Request) -> (x: Ledger)
     hide(tile::request);
     hide(Request::supported);
     hide(history::source);
+    reveal(publication::available);
     let w = a.publication;
     let l = &g.launch;
     let p = g.placement;
@@ -205,7 +206,6 @@ pub proof fn lemma_paid(g: Projection, a: Fetch, q: Request, h: Seq<Step>) -> (y
     hide(history::replay);
     hide(history::paid);
     hide(history::source);
-    hide(publication::available);
     hide(complete);
     hide(tile::request);
     hide(Request::supported);
@@ -286,7 +286,6 @@ pub proof fn lemma_wait(
     hide(history::paid);
     hide(Fetch::request);
     hide(tile::request);
-    hide(publication::available);
     hide(phase::poll);
     hide(wait_layout);
     hide(resolve_target);
@@ -489,7 +488,6 @@ pub proof fn lemma_release(
     hide(history::replay);
     hide(history::paid);
     hide(Fetch::request);
-    hide(publication::available);
     hide(tile::request);
     hide(Request::supported);
     hide(payload::permitted);

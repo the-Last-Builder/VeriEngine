@@ -49,7 +49,6 @@ proof fn replay(g: Projection, a: Fetch, q: Request) -> (r: publication::produce
     hide(tile::request);
     hide(Request::supported);
     hide(payload::permitted);
-    hide(publication::available);
     hide(placement::binding);
     hide(credit::issue_load);
     hide(publication::producer::produce);

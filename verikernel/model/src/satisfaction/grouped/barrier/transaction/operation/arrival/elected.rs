@@ -96,6 +96,7 @@ proof fn branch(g: Projection, pre: Fetch, d: Arm)
     hide(packet::service);
     hide(issue::issue);
     hide(spec_step);
+    reveal(publication::available);
     let l = &g.launch;
     let p = g.placement;
     let w = pre.publication;
@@ -219,6 +220,7 @@ proof fn produce(g: Projection, pre: Fetch, d: Arm, q: Request) -> (out: (Round,
     hide(funded);
     hide(reached);
     hide(complete);
+    reveal(publication::available);
     let x = pre.warp;
     let t = pre.lane;
     let p = pre.publication;
@@ -290,7 +292,6 @@ pub proof fn lemma_waiting(g: Projection, pre: Fetch, d: Arm, q: Request) -> (ou
     hide(phase::poll);
     hide(phase::arrival);
     hide(tile::request);
-    hide(publication::available);
     hide(producer::produce);
     hide(spec_state_well_formed);
     hide(resolve_target);

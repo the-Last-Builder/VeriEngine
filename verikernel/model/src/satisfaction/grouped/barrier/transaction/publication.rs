@@ -147,6 +147,9 @@ pub proof fn lemma_published(l: &CoreLaunch, p: Placement, w: Publication)
 /// The same lane needs only program order. Otherwise require a subsequent
 /// full release. Conservatively start its generation with no warp already
 /// waiting, so all matching arrivals are recoverable within this suffix.
+/// Request consumers use the established publication, without replaying
+/// the entire prior CTA dispatch and its arithmetic at every byte.
+#[verifier::opaque]
 pub open spec fn available(
     l: &CoreLaunch,
     p: Placement,
@@ -205,6 +208,7 @@ pub proof fn lemma_handoff(
     hide(fixed);
     hide(at_barrier);
     hide(step);
+    reveal(available);
     let k = w.after.xs[w.warp].visits.len() as int;
     assert(released(w.cta, z.xs, k, z.xs[g].visits[k]));
     let r = run::empty(w.after);
@@ -301,6 +305,7 @@ pub proof fn lemma_request(
     hide(at_barrier);
     hide(step);
     hide(reserved);
+    reveal(available);
     let c = w.cta;
     let t = z.xs[g].group.warp.threads[lane];
     frame::lemma_participant(c, g, lane);

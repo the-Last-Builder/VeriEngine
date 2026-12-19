@@ -80,7 +80,6 @@ proof fn lemma_input(g: Projection, a: Fetch, q: Request)
         permitted(&g.op, q) == readable_buffer(&g.op, q.desc.map.buf_id as int),
         permitted(&g.op, q) ==> finite(q, &g.inp),
 {
-    hide(publication::available);
     hide(request);
     hide(Request::supported);
     hide(placement::admissible);

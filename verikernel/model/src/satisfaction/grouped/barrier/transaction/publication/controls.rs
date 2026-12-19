@@ -355,6 +355,7 @@ proof fn same_lane(
     hide(reserved);
     hide(tile::request);
     hide(fixed);
+    reveal(available);
     let p = placement();
     let e = Seq::<int>::empty();
     let f = line(KernelInst::FenceProxyAsyncSharedCta);
@@ -399,6 +400,7 @@ proof fn handoff(
     hide(packet::service);
     hide(realization::response);
     hide(grouped::attempt);
+    reveal(available);
     let p = placement();
     let bar = line(KernelInst::BarSync);
     let w = window(c, q, line(KernelInst::FenceProxyAsyncSharedCta), bar, load(coords, 2));
@@ -446,6 +448,7 @@ proof fn missing(
     hide(initialized);
     hide(preserves);
     hide(packet::service);
+    reveal(available);
     let p = placement();
     let next = load(coords, 2);
     let ret = FlatPtxLine::Ret;

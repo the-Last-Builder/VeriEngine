@@ -34,6 +34,36 @@ pub proof fn lemma_store_unique(
     assert(grid_index(traces, t, i) == grid_index(traces, u, j));
 }
 
+// Keep quotient reasoning independent of the history and its byte quantifiers.
+// Zero-extension gives the same low two digits for a halfword.
+proof fn lemma_digits(a: int, b: int, c: int, d: int)
+    requires
+        0 <= a < 256,
+        0 <= b < 256,
+        0 <= c < 256,
+        0 <= d < 256,
+    ensures
+        ({
+            let word = a + 256 * b + 65536 * c + 16777216 * d;
+            &&& 0 <= word < 4294967296
+            &&& spec_u32_le_bytes(word) == seq![a, b, c, d]
+        }),
+{
+    let high = c + 256 * d;
+    let tail = b + 256 * high;
+    let word = a + 256 * tail;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(word, 256, tail, a);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(tail, 256, high, b);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(high, 256, d, c);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(word, 65536, high, a + 256 * b);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+        word,
+        16777216,
+        d,
+        a + 256 * b + 65536 * c,
+    );
+}
+
 /// The payload comes from a valid event, not a supplied source word. Recover
 /// its exact encoding, including the sign bit, without assuming finiteness.
 proof fn lemma_payload(d: Storage, after: Map<int, int>, e: MemoryEvent)
@@ -59,14 +89,14 @@ proof fn lemma_payload(d: Storage, after: Map<int, int>, e: MemoryEvent)
     assert(after.dom().contains(a) && after.dom().contains(a + 1));
     assert(0 <= e.bytes[0] < 256 && 0 <= e.bytes[1] < 256);
     if d is Bf16 {
+        lemma_digits(e.bytes[0], e.bytes[1], 0, 0);
         assert(word == e.bytes[0] + 256 * e.bytes[1]);
     } else {
         assert(d is F32);
         assert(after.dom().contains(a + 2) && after.dom().contains(a + 3));
         assert(0 <= e.bytes[2] < 256 && 0 <= e.bytes[3] < 256);
+        lemma_digits(e.bytes[0], e.bytes[1], e.bytes[2], e.bytes[3]);
         assert(word == e.bytes[0] + 256 * e.bytes[1] + 65536 * e.bytes[2] + 16777216 * e.bytes[3]);
-        assert(word / 16777216 == e.bytes[3]);
-        assert(word / 65536 == e.bytes[2] + 256 * e.bytes[3]);
     }
     assert(bytes(d, word) =~= e.bytes) by {
         assert forall|j: int| 0 <= j < e.width implies #[trigger] bytes(d, word)[j]

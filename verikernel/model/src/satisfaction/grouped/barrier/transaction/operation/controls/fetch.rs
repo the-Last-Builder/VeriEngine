@@ -338,6 +338,7 @@ proof fn publish(l: &CoreLaunch, coords: Arc<Vec<Reg32>>)
     hide(packet::service);
     hide(placement::admissible);
     hide(binding::descriptor);
+    reveal(publication::available);
     let w = window(coords);
     let b = w.cta;
     let z = w.fence;
@@ -370,7 +371,6 @@ pub(super) proof fn published_load(
         r.0.inp == *inp,
         r.0.launch == *l,
 {
-    hide(publication::available);
     hide(placement::binding);
     hide(binding::descriptor);
     hide(tile::owns);

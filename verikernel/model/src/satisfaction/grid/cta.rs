@@ -252,7 +252,10 @@ pub proof fn lemma_member(
             &&& joint::members(contexts, g) == joint::members(lanes, h)
         }),
 {
-    hide(realization::execute);
+    // Projection uses the family witness, not another execution or monitor check.
+    hide(returned);
+    hide(kernel_lines);
+    hide(spec_initial_state_for_program);
     let w = warps(l);
     let c = g / w;
     let h = g % w;

@@ -36,7 +36,6 @@ pub proof fn lemma_count(g: Projection, a: Fetch, q: Request, n: u32)
 {
     // The published prefix and the ticket's payment set have already been
     // checked by lemma_issue. Neither participates in the byte equation.
-    hide(publication::available);
     hide(history::paid);
     hide(Fetch::request);
     hide(tile::request);
@@ -96,7 +95,6 @@ pub proof fn lemma_dispatch(g: Projection, a: Fetch, q: Request) -> (out: (Round
         }),
 {
     hide(publication::request);
-    hide(publication::available);
     hide(producer::peers);
     hide(tile::request);
     hide(Request::supported);
