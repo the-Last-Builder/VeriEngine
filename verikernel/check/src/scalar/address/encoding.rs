@@ -107,6 +107,45 @@ proof fn lemma_or(base: u32, relative: u64, mask: u64)
     ;
 }
 
+/// A wide descriptor write preserves every unrelated binding. Prove this
+/// frame independently of the instruction that produced the relative bits.
+proof fn lemma_store(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    p: Placement,
+    before: &AddrBank,
+    after: &AddrBank,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    dst: Reg64,
+    region: u32,
+    relative: u64,
+)
+    requires
+        placed(s, l, p, before, ctx, pre),
+        binding(l, p, region) is Some,
+        dst.id < before.rd@.len(),
+        after.r@ == before.r@,
+        after.p@ == before.p@,
+        after.rd@ == before.rd@.update(dst.id as int, Some(Wide::Descriptor { region, relative })),
+    ensures
+        placed(
+            s,
+            l,
+            p,
+            after,
+            ctx,
+            spec_set_rd(
+                pre,
+                dst.id,
+                placed_word(binding(l, p, region)->Some_0.base, relative as int),
+            ),
+        ),
+{
+    hide(binding);
+    hide(placed_word);
+}
+
 pub(super) fn step(l: &CoreLaunch, bank: &mut AddrBank, inst: &KernelInst) -> (ok: bool)
     ensures
         ok ==> shared::transfer(l, old(bank), final(bank), *inst),
@@ -158,6 +197,7 @@ pub(super) fn step(l: &CoreLaunch, bank: &mut AddrBank, inst: &KernelInst) -> (o
                     imm64,
                 );
             }
+            lemma_store(s, l, p, old(bank), bank, ctx, pre, dst, region, relative);
         }
     }
     true
