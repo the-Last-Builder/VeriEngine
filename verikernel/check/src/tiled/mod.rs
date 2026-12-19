@@ -10,6 +10,7 @@ pub mod contraction;
 pub mod contraction_eval;
 pub mod cta_family;
 pub mod dot_error;
+pub mod online;
 pub mod pipeline;
 pub mod pipeline_ring;
 pub mod prelude;
