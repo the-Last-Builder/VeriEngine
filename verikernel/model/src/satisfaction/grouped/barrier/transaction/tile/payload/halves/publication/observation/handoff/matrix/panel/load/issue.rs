@@ -3,6 +3,8 @@
 use super::*;
 use run::rendezvous;
 
+pub mod arrival;
+
 verus! {
 
 /// The old log is bounded by continuity through the positive vote. The
