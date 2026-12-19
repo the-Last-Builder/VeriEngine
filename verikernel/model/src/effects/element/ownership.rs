@@ -7,6 +7,7 @@ use crate::satisfaction::binding::*;
 
 mod controls;
 pub mod image;
+pub mod separation;
 pub mod words;
 
 verus! {
