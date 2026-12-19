@@ -16,6 +16,7 @@ use verimath_model::opspec::value::quantity::Quantity;
 
 mod controls;
 pub mod live;
+pub mod product;
 
 verus! {
 
