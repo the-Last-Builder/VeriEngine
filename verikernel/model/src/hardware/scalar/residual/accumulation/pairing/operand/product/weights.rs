@@ -7,6 +7,7 @@ use scale::rows;
 use verimath_model::opspec::expr::weighted::application::grouped::{self, score::Inputs};
 use verimath_model::rounding::interval::completed;
 
+pub mod contribution;
 mod controls;
 
 verus! {
