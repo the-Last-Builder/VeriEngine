@@ -3,6 +3,8 @@
 //! It can add unrelated accesses, not replace the deferred producer.
 use super::*;
 
+pub mod visible;
+
 verus! {
 
 proof fn lemma_kept(g: Projection, a: Fetch, z: Live, s: Seq<int>, t: run::Trace, i: Issue)
