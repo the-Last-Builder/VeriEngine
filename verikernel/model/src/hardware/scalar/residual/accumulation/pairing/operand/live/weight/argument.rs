@@ -6,6 +6,7 @@ use crate::operational::scalar as op;
 use envelope::shift;
 
 mod controls;
+pub mod ideal;
 
 verus! {
 
