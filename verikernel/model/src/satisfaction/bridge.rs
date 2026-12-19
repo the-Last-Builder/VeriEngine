@@ -294,7 +294,6 @@ pub proof fn lemma_general_realization(
     hide(input_valid);
     hide(general::grid_return);
     hide(general::warp_completed);
-    hide(general::cta_family_completed);
     hide(general::accesses_allowed);
     hide(general::store_coverage);
     hide(run_obligations);
@@ -336,30 +335,87 @@ pub proof fn lemma_general_realization(
             }
         }
         let place = placement::lemma_general_placement(l);
-        let svc = general::AsyncService { placements: |_: int| place, fair_credit_service: true };
+        let svc = general::AsyncService {
+            placements: |_: int| place,
+            mma_choices: |_: int, _: int, _: nat, _: int, _: int| 0u32,
+            wgmma_choices: |_: int, _: int, _: nat, _: int, _: int| 0u32,
+        };
         assert(general::async_service_configured(l, inp, svc));
-        let (cta_runs, traces, ns, after, words) = choose|
-            cta_runs: Seq<Seq<general::CtaState>>,
-            traces: Seq<Seq<MemoryEvent>>,
-            ns: Seq<nat>,
-            after: Map<int, int>,
-            words: Map<int, Cut>,
-        | #[trigger]
-            general::cta_family_completed(
+        assert(general::cta_service_execution(s, p, l, inp, gctx, mem, svc));
+        reveal(general::cta_service_execution);
+        let ctas = general::grid_ctas(l, inp);
+        let cta_runs = Seq::new(
+            ctas,
+            |c: int|
+                choose|run: Seq<general::CtaState>| #[trigger]
+                    general::cta_prefix(
+                        s,
+                        p,
+                        l,
+                        inp,
+                        svc,
+                        c,
+                        general::cta_members(l, gctx, c),
+                        mem,
+                        run,
+                    ) && general::cta_terminal(lines, run.last()),
+        );
+        assert forall|c: int| 0 <= c < ctas implies {
+            let run = #[trigger] cta_runs[c];
+            &&& general::cta_prefix(
                 s,
                 p,
                 l,
                 inp,
-                gctx,
-                mem,
                 svc,
-                cta_runs,
-                traces,
-                ns,
-                after,
-                words,
-            );
-        reveal(general::cta_family_completed);
+                c,
+                general::cta_members(l, gctx, c),
+                mem,
+                run,
+            )
+            &&& general::cta_terminal(lines, run.last())
+        } by {
+            let members = general::cta_members(l, gctx, c);
+            assert(0 <= c * (b as int) && c * (b as int) + (b as int) <= gctx.len())
+                by (nonlinear_arith)
+                requires
+                    0 <= c < ctas,
+                    b >= 1,
+                    gctx.len() == ctas * b,
+            ;
+            let init_run = seq![general::cta_initial(p, mem, members.len())];
+            assert(general::cta_prefix(s, p, l, inp, svc, c, members, mem, init_run)) by {
+                reveal(general::cta_prefix);
+            }
+            let ext = choose|ext: Seq<general::CtaState>| #[trigger]
+                general::cta_extension(
+                    s,
+                    l,
+                    inp,
+                    svc,
+                    c,
+                    (svc.placements)(c),
+                    lines,
+                    members,
+                    init_run.last(),
+                    ext,
+                );
+            assert(general::cta_prefix(s, p, l, inp, svc, c, members, mem, ext)) by {
+                reveal(general::cta_prefix);
+            }
+        }
+        assert(general::cta_terminal_family(s, p, l, inp, gctx, mem, svc, cta_runs)) by {
+            reveal(general::cta_terminal_family);
+        }
+        let traces = general::cta_family_traces(l, inp, cta_runs);
+        crate::global_effects::lemma_grid_completion_exists(mem, traces);
+        let after = choose|after: Map<int, int>| grid_completion(mem, after, traces);
+        assert(run_obligations(
+            s,
+            inp,
+            &general::observation(s, inp, gctx[0], after, traces, Storage::F32),
+        ));
+        let ns = Seq::new(ctas, |c: int| (cta_runs[c].len() - 1) as nat);
         lemma_general_events_allowed(s, inp, gctx[0], gctx, traces);
         assert(p.body@.len() > 0) by {
             if p.body@.len() == 0 {

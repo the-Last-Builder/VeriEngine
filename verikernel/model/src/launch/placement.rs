@@ -77,16 +77,32 @@ pub open spec fn static_declared_bytes(ds: Seq<CoreSharedDecl>, n: nat) -> nat
     }
 }
 
-/// Combined aligned footprint of all static and extern shared declarations in order.
-pub open spec fn declared_total_bytes(l: &CoreLaunch, n: nat) -> nat
+/// Alignment of the `.extern .shared` declaration, if one appears in the prefix `ds[..n]`.
+pub open spec fn extern_align_of(ds: Seq<CoreSharedDecl>, n: nat) -> nat
     decreases n,
 {
-    let ds = l.shared_regions@;
     if n == 0 || n > ds.len() {
         0
+    } else if ds[n - 1].is_extern {
+        ds[n - 1].align_bytes as nat
     } else {
-        let d = ds[n - 1];
-        align_up(declared_total_bytes(l, (n - 1) as nat), d.align_bytes as nat) + region_bytes(l, d)
+        extern_align_of(ds, (n - 1) as nat)
+    }
+}
+
+pub open spec fn has_extern_region(ds: Seq<CoreSharedDecl>) -> bool {
+    exists|i: int| 0 <= i < ds.len() && (#[trigger] ds[i]).is_extern
+}
+
+/// Combined aligned footprint placing all static declarations first, followed
+/// by the optional `.extern .shared` dynamic arena aligned after the static area.
+pub open spec fn declared_total_bytes(l: &CoreLaunch) -> nat {
+    let ds = l.shared_regions@;
+    let static_end = static_declared_bytes(ds, ds.len());
+    if has_extern_region(ds) {
+        align_up(static_end, extern_align_of(ds, ds.len())) + (l.dynamic_smem_bytes as nat)
+    } else {
+        static_end
     }
 }
 
@@ -98,14 +114,15 @@ pub open spec fn general_shared(l: &CoreLaunch) -> bool {
     &&& (l.static_smem_bytes as nat) + (l.dynamic_smem_bytes as nat) <= (l.max_smem_limit as nat)
     &&& l.max_smem_limit <= spec_hw_profile(l.target_arch).caps.max_smem_bytes
     &&& l.static_smem_bytes as nat == static_declared_bytes(ds, ds.len())
-    &&& declared_total_bytes(l, ds.len()) <= (l.max_smem_limit as nat)
+    &&& declared_total_bytes(l) <= (l.max_smem_limit as nat)
     &&& forall|i: int|
         0 <= i < ds.len() ==> {
             let d = #[trigger] ds[i];
             &&& align_valid(d.align_bytes)
             &&& d.elem_bytes as nat == elem_kind_bytes(d.elem_kind)
             &&& if d.is_extern {
-                d.elem_kind == SharedElemKind::B8 && d.count == 0 && l.dynamic_smem_bytes > 0
+                d.elem_kind == SharedElemKind::B8 && d.count <= l.dynamic_smem_bytes
+                    && l.dynamic_smem_bytes > 0
             } else {
                 d.count > 0
             }
@@ -156,33 +173,63 @@ pub open spec fn general_binding(l: &CoreLaunch, p: Placement, id: u32) -> Optio
     }
 }
 
-proof fn general_prefix_bound(l: &CoreLaunch, i: nat, n: nat)
+proof fn lemma_align_up_props(n: nat, align: nat)
     requires
-        general_shared(l),
-        i < n <= l.shared_regions@.len(),
+        align > 0,
     ensures
-        align_up(declared_total_bytes(l, i), l.shared_regions@[i as int].align_bytes as nat)
-            + region_bytes(l, l.shared_regions@[i as int]) <= declared_total_bytes(l, n),
+        align_up(n, align) >= n,
+        align_up(n, align) % align == 0,
+{
+    let q = ((n + align - 1) as int) / (align as int);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod((n + align - 1) as int, align as int);
+    vstd::arithmetic::div_mod::lemma_mod_bound((n + align - 1) as int, align as int);
+    vstd::arithmetic::div_mod::lemma_mod_multiples_basic(q, align as int);
+}
+
+proof fn static_prefix_bound(ds: Seq<CoreSharedDecl>, i: nat, n: nat)
+    requires
+        i < n <= ds.len(),
+        forall|k: int| 0 <= k < ds.len() ==> (#[trigger] ds[k]).align_bytes > 0,
+    ensures
+        static_declared_bytes(ds, i) <= static_declared_bytes(ds, n),
+        !ds[i as int].is_extern ==> align_up(
+            static_declared_bytes(ds, i),
+            ds[i as int].align_bytes as nat,
+        ) + (ds[i as int].elem_bytes as nat) * (ds[i as int].count as nat) <= static_declared_bytes(
+            ds,
+            n,
+        ),
     decreases n,
 {
-    reveal(general_shared);
-    let prev = declared_total_bytes(l, (n - 1) as nat);
-    let align = l.shared_regions@[n - 1].align_bytes as nat;
-    assert(align > 0);
-    assert(align_up(prev, align) >= prev) by {
-        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(
-            (prev + align - 1) as int,
-            align as int,
-        );
-        vstd::arithmetic::div_mod::lemma_mod_bound((prev + align - 1) as int, align as int);
+    let prev = static_declared_bytes(ds, (n - 1) as nat);
+    let last = ds[n - 1];
+    if !last.is_extern {
+        lemma_align_up_props(prev, last.align_bytes as nat);
     }
     if i + 1 < n {
-        general_prefix_bound(l, i, (n - 1) as nat);
+        static_prefix_bound(ds, i, (n - 1) as nat);
+    }
+}
+
+proof fn lemma_extern_align_unique(ds: Seq<CoreSharedDecl>, k: int, n: nat)
+    requires
+        0 <= k < n <= ds.len(),
+        ds[k].is_extern,
+        forall|i: int, j: int|
+            #![trigger ds[i], ds[j]]
+            0 <= i < j < ds.len() ==> !(ds[i].is_extern && ds[j].is_extern),
+    ensures
+        extern_align_of(ds, n) == ds[k].align_bytes as nat,
+    decreases n,
+{
+    if k < n - 1 {
+        assert(!ds[n - 1].is_extern);
+        lemma_extern_align_unique(ds, k, (n - 1) as nat);
     }
 }
 
 /// Constructive origin-zero placement proving that `general_shared(l)` admits
-/// at least one disjoint, properly aligned static + dynamic shared layout.
+/// at least one disjoint, properly aligned static-first + dynamic shared layout.
 pub proof fn lemma_general_placement(l: &CoreLaunch) -> (p: Placement)
     requires
         general_shared(l),
@@ -192,10 +239,17 @@ pub proof fn lemma_general_placement(l: &CoreLaunch) -> (p: Placement)
 {
     reveal(general_shared);
     let ds = l.shared_regions@;
+    let static_end = static_declared_bytes(ds, ds.len());
     let o = Seq::new(
         ds.len(),
-        |i: int| align_up(declared_total_bytes(l, i as nat), ds[i].align_bytes as nat),
+        |i: int|
+            if ds[i].is_extern {
+                align_up(static_end, ds[i].align_bytes as nat)
+            } else {
+                align_up(static_declared_bytes(ds, i as nat), ds[i].align_bytes as nat)
+            },
     );
+    assert(forall|k: int| 0 <= k < ds.len() ==> (#[trigger] ds[k]).align_bytes > 0);
     assert forall|i: int| 0 <= i < ds.len() implies {
         let a = #[trigger] o[i];
         let bytes = region_bytes(l, ds[i]);
@@ -204,20 +258,38 @@ pub proof fn lemma_general_placement(l: &CoreLaunch) -> (p: Placement)
         &&& a + bytes <= 4294967296
     } by {
         let align = ds[i].align_bytes as nat;
-        let q = ((declared_total_bytes(l, i as nat) + align - 1) as int) / (align as int);
-        vstd::arithmetic::div_mod::lemma_mod_multiples_basic(q, align as int);
-        general_prefix_bound(l, i as nat, ds.len());
+        if ds[i].is_extern {
+            lemma_align_up_props(static_end, align);
+            assert(has_extern_region(ds));
+            lemma_extern_align_unique(ds, i, ds.len());
+            assert(o[i] + region_bytes(l, ds[i]) == declared_total_bytes(l));
+        } else {
+            lemma_align_up_props(static_declared_bytes(ds, i as nat), align);
+            static_prefix_bound(ds, i as nat, ds.len());
+            if has_extern_region(ds) {
+                let k = choose|k: int| 0 <= k < ds.len() && (#[trigger] ds[k]).is_extern;
+                lemma_extern_align_unique(ds, k, ds.len());
+                lemma_align_up_props(static_end, ds[k].align_bytes as nat);
+            }
+            assert(static_end <= declared_total_bytes(l));
+        }
     }
     assert forall|i: int, j: int| #![trigger o[i], o[j]] 0 <= i < j < ds.len() implies o[i]
-        + region_bytes(l, ds[i]) <= o[j] by {
-        general_prefix_bound(l, i as nat, j as nat);
-        let prev = declared_total_bytes(l, j as nat);
-        let align = ds[j].align_bytes as nat;
-        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(
-            (prev + align - 1) as int,
-            align as int,
-        );
-        vstd::arithmetic::div_mod::lemma_mod_bound((prev + align - 1) as int, align as int);
+        + region_bytes(l, ds[i]) <= o[j] || o[j] + region_bytes(l, ds[j]) <= o[i] by {
+        if ds[i].is_extern {
+            assert(!ds[j].is_extern);
+            static_prefix_bound(ds, j as nat, ds.len());
+            lemma_align_up_props(static_end, ds[i].align_bytes as nat);
+            assert(o[j] + region_bytes(l, ds[j]) <= static_end <= o[i]);
+        } else if ds[j].is_extern {
+            static_prefix_bound(ds, i as nat, ds.len());
+            lemma_align_up_props(static_end, ds[j].align_bytes as nat);
+            assert(o[i] + region_bytes(l, ds[i]) <= static_end <= o[j]);
+        } else {
+            static_prefix_bound(ds, i as nat, j as nat);
+            lemma_align_up_props(static_declared_bytes(ds, j as nat), ds[j].align_bytes as nat);
+            assert(o[i] + region_bytes(l, ds[i]) <= o[j]);
+        }
     }
     Placement { origin: 0, offsets: o }
 }

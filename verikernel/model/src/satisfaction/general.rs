@@ -281,6 +281,9 @@ pub open spec fn tensor_map_valid(s: &OpSpec, l: &CoreLaunch, i: int) -> bool {
     &&& ({
         let b = &s.domain.buffers@[m.buf_id as int];
         let bytes = tma_box_bytes(b.dtype, m.box_dims@, m.elem_strides@);
+        let inner_bytes = tma_axis_count(m.box_dims@[0], m.elem_strides@[0]) * element::width(
+            b.dtype,
+        );
         &&& element::supported(b.dtype)
         &&& 1 <= m.box_dims@.len() <= 5
         &&& m.elem_strides@.len() == m.box_dims@.len()
@@ -289,6 +292,13 @@ pub open spec fn tensor_map_valid(s: &OpSpec, l: &CoreLaunch, i: int) -> bool {
             0 <= k < m.box_dims@.len() ==> 1 <= #[trigger] m.box_dims@[k] <= 256 && 1
                 <= m.elem_strides@[k] <= 8
         &&& 0 < bytes <= 1048575 && bytes % 16 == 0
+        &&& match m.swizzle {
+            SwizzleKind::Linear => true,
+            SwizzleKind::Pad16B => false,
+            SwizzleKind::Xor32B => inner_bytes == 32,
+            SwizzleKind::Xor64B => inner_bytes == 64,
+            SwizzleKind::Xor128B => inner_bytes == 128,
+        }
     })
     &&& exists|j: int|
         0 <= j < l.params@.len() && (#[trigger] l.params@[j]).kind == (CoreParamKind::TensorMap {
@@ -423,8 +433,12 @@ pub open spec fn inst_launch_bound(l: &CoreLaunch, inst: KernelInst) -> bool {
             && mbar_target_declared(l, target),
         KernelInst::MbarrierArriveExpectTx { target, tx_bytes } => tx_bytes <= 1048575
             && mbar_target_declared(l, target),
-        KernelInst::MbarrierArrive { target }
-        | KernelInst::MbarrierWaitParity { target, .. } => mbar_target_declared(l, target),
+        KernelInst::MbarrierArrive { target } => mbar_target_declared(l, target),
+        KernelInst::MbarrierWaitParity { target, parity, .. } => mbar_target_declared(l, target)
+            && match parity {
+            ParityOperand::Imm { val } => val <= 1,
+            ParityOperand::Reg { .. } => true,
+        },
         KernelInst::BulkWaitGroup { max_pending, .. } => max_pending <= 7,
         KernelInst::SetMaxNReg { regs, .. } => l.target_arch.spec_supports_setmaxnreg() && 24
             <= regs <= 256 && regs % 8 == 0,
@@ -840,6 +854,278 @@ pub open spec fn tma_param_holds_map(
             == desc_addr
 }
 
+/// Service environment for CTA and asynchronous TMA/MMA launches: one
+/// admissible static+dynamic shared-memory placement per CTA plus
+/// universally quantified rounding request streams for warp and warpgroup MMA.
+pub ghost struct AsyncService {
+    pub placements: spec_fn(int) -> Placement,
+    pub mma_choices: spec_fn(int, int, nat, int, int) -> u32,
+    pub wgmma_choices: spec_fn(int, int, nat, int, int) -> u32,
+}
+
+pub open spec fn async_service_configured(
+    l: &CoreLaunch,
+    inp: &InputState,
+    svc: AsyncService,
+) -> bool {
+    forall|c: int|
+        0 <= c < grid_ctas(l, inp) ==> placement::general_admissible(
+            l,
+            #[trigger] (svc.placements)(c),
+        )
+}
+
+/// Deterministic hardware rounding resolution from a universally quantified
+/// request word. Honors every permitted hardware word; ignores unoffered ones.
+pub open spec fn resolve_bf16_dot(dot: Bf16Dot, arch: TargetArch, requested: u32) -> Option<u32> {
+    if exists|w: u32| #[trigger] dot.permits(arch, w) {
+        if dot.permits(arch, requested) {
+            Some(requested)
+        } else {
+            Some(choose|w: u32| #[trigger] dot.permits(arch, w))
+        }
+    } else {
+        None
+    }
+}
+
+/// Synchronization scope for structured controlling-branch participation histories.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum CollectiveScope {
+    Block,
+    Warp,
+    Warpgroup,
+}
+
+pub open spec fn line_in_scope(line: FlatPtxLine, scope: CollectiveScope) -> bool {
+    match line {
+        FlatPtxLine::Inst { inst } => match scope {
+            CollectiveScope::Block => inst is BarSync,
+            CollectiveScope::Warp => inst is ShflSyncBflyF32 || inst is LdMatrixX4B16
+                || inst is StMatrixX4B16 || inst is MmaSyncBf16M16N8K16,
+            CollectiveScope::Warpgroup => wgmma_ret::issue(inst) || inst is WgmmaFence
+                || inst is WgmmaCommitGroup || inst is WgmmaWaitGroup || inst is SetMaxNReg,
+        },
+        _ => false,
+    }
+}
+
+pub open spec fn branch_controls_scope(
+    lines: Seq<FlatPtxLine>,
+    bpc: int,
+    scope: CollectiveScope,
+) -> bool {
+    &&& 0 <= bpc < lines.len()
+    &&& lines[bpc] is BranchIf
+    &&& exists|i: int|
+        bpc < i < lines.len() && i < crate::satisfaction::guards::join(lines, bpc) && line_in_scope(
+            #[trigger] lines[i],
+            scope,
+        )
+}
+
+pub open spec fn record_branch_history(
+    lines: Seq<FlatPtxLine>,
+    hist: Seq<Seq<(nat, bool)>>,
+    t: int,
+    pc: nat,
+    taken: bool,
+    scope: CollectiveScope,
+) -> Seq<Seq<(nat, bool)>> {
+    if branch_controls_scope(lines, pc as int, scope) {
+        hist.update(t, hist[t].push((pc, taken)))
+    } else {
+        hist
+    }
+}
+
+/// Destination `%r` written by a non-packed single-thread instruction.
+pub open spec fn inst_dst_r(inst: KernelInst) -> Option<u32> {
+    match inst {
+        KernelInst::LoadParamU32 { dst_r, .. }
+        | KernelInst::ReadSpecial { dst_r, .. }
+        | KernelInst::MovU32 { dst_r, .. }
+        | KernelInst::SmemBase { dst_r, .. }
+        | KernelInst::AddU32 { dst_r, .. }
+        | KernelInst::SubU32 { dst_r, .. }
+        | KernelInst::MulLoU32 { dst_r, .. }
+        | KernelInst::MadLoU32 { dst_r, .. }
+        | KernelInst::MinU32 { dst_r, .. }
+        | KernelInst::ShlB32 { dst_r, .. }
+        | KernelInst::ShrU32 { dst_r, .. }
+        | KernelInst::AndB32 { dst_r, .. }
+        | KernelInst::XorB32 { dst_r, .. }
+        | KernelInst::SelpU32 { dst_r, .. } => Some(dst_r.id),
+        _ => None,
+    }
+}
+
+pub open spec fn clear_packed_reg(m: Map<(u32, int), Cut>, id: u32) -> Map<(u32, int), Cut> {
+    m.remove((id, 0int)).remove((id, 1int))
+}
+
+pub open spec fn u32_op_is_r(op: U32Operand, id: u32) -> bool {
+    match op {
+        U32Operand::Reg { reg } => reg.id == id,
+        U32Operand::Imm { .. } => false,
+    }
+}
+
+pub open spec fn f32_op_is_f(op: F32Operand, id: u32) -> bool {
+    match op {
+        F32Operand::Reg { reg } => reg.id == id,
+        F32Operand::Bits { .. } | F32Operand::Rounded { .. } => false,
+    }
+}
+
+pub open spec fn mbar_is_r(target: MbarTarget, id: u32) -> bool {
+    match target {
+        MbarTarget::AddrReg { addr } => addr.id == id,
+        MbarTarget::StaticRegion { .. } => false,
+    }
+}
+
+pub open spec fn parity_is_r(parity: ParityOperand, id: u32) -> bool {
+    match parity {
+        ParityOperand::Reg { reg } => reg.id == id,
+        ParityOperand::Imm { .. } => false,
+    }
+}
+
+pub open spec fn inst_writes_r(inst: KernelInst, id: u32) -> bool {
+    inst_dst_r(inst) == Some(id) || match inst {
+        KernelInst::CvtRnBf16x2F32 { dst_r, .. } => dst_r.id == id,
+        KernelInst::LdMatrixX4B16 { dst_r4, .. } => dst_r4[0].id == id || dst_r4[1].id == id
+            || dst_r4[2].id == id || dst_r4[3].id == id,
+        _ => false,
+    }
+}
+
+pub open spec fn inst_touches_r(inst: KernelInst, id: u32) -> bool {
+    match inst {
+        KernelInst::LoadParamU32 { dst_r, .. }
+        | KernelInst::ReadSpecial { dst_r, .. }
+        | KernelInst::SmemBase { dst_r, .. }
+        | KernelInst::CvtRnBf16x2F32 { dst_r, .. } => dst_r.id == id,
+        KernelInst::MovU32 { dst_r, src_u32 } => dst_r.id == id || u32_op_is_r(src_u32, id),
+        KernelInst::AddU32 { dst_r, lhs_r, rhs_u32 }
+        | KernelInst::SubU32 { dst_r, lhs_r, rhs_u32 }
+        | KernelInst::MulLoU32 { dst_r, lhs_r, rhs_u32 }
+        | KernelInst::XorB32 { dst_r, lhs_r, rhs_u32 } => dst_r.id == id || lhs_r.id == id
+            || u32_op_is_r(rhs_u32, id),
+        KernelInst::MadLoU32 { dst_r, a_r, b_u32, c_r } => dst_r.id == id || a_r.id == id
+            || u32_op_is_r(b_u32, id) || c_r.id == id,
+        KernelInst::MinU32 { dst_r, lhs_r, rhs_r } => dst_r.id == id || lhs_r.id == id || rhs_r.id
+            == id,
+        KernelInst::ShlB32 { dst_r, src_r, .. }
+        | KernelInst::ShrU32 { dst_r, src_r, .. }
+        | KernelInst::AndB32 { dst_r, src_r, .. } => dst_r.id == id || src_r.id == id,
+        KernelInst::SelpU32 { dst_r, a_u32, b_u32, .. } => dst_r.id == id || u32_op_is_r(a_u32, id)
+            || u32_op_is_r(b_u32, id),
+        KernelInst::CvtU64U32 { src_r, .. } => src_r.id == id,
+        KernelInst::MulWideU32 { lhs_r, rhs_u32, .. }
+        | KernelInst::SetpU32 { lhs_r, rhs_u32, .. } => lhs_r.id == id || u32_op_is_r(rhs_u32, id),
+        KernelInst::LdMatrixX4B16 { dst_r4, addr_r, .. } => addr_r.id == id || dst_r4[0].id == id
+            || dst_r4[1].id == id || dst_r4[2].id == id || dst_r4[3].id == id,
+        KernelInst::StMatrixX4B16 { addr_r, vals_r4, .. } => addr_r.id == id || vals_r4[0].id == id
+            || vals_r4[1].id == id || vals_r4[2].id == id || vals_r4[3].id == id,
+        KernelInst::MmaSyncBf16M16N8K16 { a_r4, b_r2, .. } => a_r4[0].id == id || a_r4[1].id == id
+            || a_r4[2].id == id || a_r4[3].id == id || b_r2[0].id == id || b_r2[1].id == id,
+        KernelInst::TmaLoadG2S { dst_smem, coords, mbar, .. } => dst_smem.id == id || mbar_is_r(
+            mbar,
+            id,
+        ) || (exists|k: int| 0 <= k < coords@.len() && (#[trigger] coords@[k]).id == id),
+        KernelInst::TmaStoreS2G { coords, src_smem, .. } => src_smem.id == id || (exists|k: int|
+            0 <= k < coords@.len() && (#[trigger] coords@[k]).id == id),
+        KernelInst::MbarrierInit { target, .. }
+        | KernelInst::MbarrierArriveExpectTx { target, .. }
+        | KernelInst::MbarrierArrive { target } => mbar_is_r(target, id),
+        KernelInst::MbarrierWaitParity { target, parity, .. } => mbar_is_r(target, id)
+            || parity_is_r(parity, id),
+        _ => false,
+    }
+}
+
+pub open spec fn inst_touches_f(inst: KernelInst, id: u32) -> bool {
+    match inst {
+        KernelInst::MovF32 { dst_f, src_f32 } => dst_f.id == id || f32_op_is_f(src_f32, id),
+        KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 }
+        | KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => dst_f.id == id || lhs_f.id == id
+            || f32_op_is_f(rhs_f32, id),
+        KernelInst::SubRnF32 { dst_f, lhs_f, rhs_f }
+        | KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } => dst_f.id == id || lhs_f.id == id || rhs_f.id
+            == id,
+        KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => dst_f.id == id || a_f.id == id || b_f.id
+            == id || c_f.id == id,
+        KernelInst::SelpF32 { dst_f, a_f32, b_f, .. } => dst_f.id == id || f32_op_is_f(a_f32, id)
+            || b_f.id == id,
+        KernelInst::Ex2ApproxF32 { dst_f, src_f, .. }
+        | KernelInst::RcpApproxFtzF32 { dst_f, src_f }
+        | KernelInst::ShflSyncBflyF32 { dst_f, src_f, .. } => dst_f.id == id || src_f.id == id,
+        KernelInst::CvtRnBf16x2F32 { hi_f, lo_f, .. } => hi_f.id == id || lo_f.id == id,
+        KernelInst::LdGlobalF32 { dst_f, .. }
+        | KernelInst::LdGlobalBf16ToF32 { dst_f, .. } => dst_f.id == id,
+        KernelInst::StGlobalF32 { val_f, .. }
+        | KernelInst::StGlobalF32AsBf16 { val_f, .. } => val_f.id == id,
+        KernelInst::MmaSyncBf16M16N8K16 { d_f4, c_f4, .. } => d_f4[0].id == id || d_f4[1].id == id
+            || d_f4[2].id == id || d_f4[3].id == id || c_f4[0].id == id || c_f4[1].id == id
+            || c_f4[2].id == id || c_f4[3].id == id,
+        _ => false,
+    }
+}
+
+pub open spec fn regf32_seq_set(regs: Seq<RegF32>) -> Set<u32>
+    decreases regs.len(),
+{
+    if regs.len() == 0 {
+        Set::empty()
+    } else {
+        regf32_seq_set(regs.drop_last()).insert(regs.last().id)
+    }
+}
+
+pub open spec fn int_seq_set(xs: Seq<int>) -> Set<int>
+    decreases xs.len(),
+{
+    if xs.len() == 0 {
+        Set::empty()
+    } else {
+        int_seq_set(xs.drop_last()).insert(xs.last())
+    }
+}
+
+pub open spec fn all_u32_set() -> Set<u32> {
+    Set::range(0u32, u32::MAX).insert(u32::MAX)
+}
+
+pub open spec fn mark_unfenced_f(unfenced: Seq<Set<u32>>, t: int, inst: KernelInst) -> Seq<
+    Set<u32>,
+> {
+    let wg = t / 128;
+    if 0 <= wg < unfenced.len() {
+        unfenced.update(
+            wg,
+            unfenced[wg].union(all_u32_set().filter(|id: u32| inst_touches_f(inst, id))),
+        )
+    } else {
+        unfenced
+    }
+}
+
+pub open spec fn mark_unfenced_r(unfenced: Seq<Set<u32>>, t: int, inst: KernelInst) -> Seq<
+    Set<u32>,
+> {
+    let wg = t / 128;
+    if 0 <= wg < unfenced.len() {
+        unfenced.update(
+            wg,
+            unfenced[wg].union(all_u32_set().filter(|id: u32| inst_touches_r(inst, id))),
+        )
+    } else {
+        unfenced
+    }
+}
+
 /// An in-flight TMA global-to-shared transfer awaiting byte-credit completion.
 pub ghost struct PendingTmaLoad {
     pub issuer: nat,
@@ -853,7 +1139,9 @@ pub ghost struct PendingTmaLoad {
     pub coords: Seq<int>,
 }
 
-/// An in-flight TMA shared-to-global transfer awaiting bulk-group retirement.
+/// An in-flight TMA shared-to-global transfer separated into Phase 1
+/// (shared-memory read snapshot, waited on by `BulkWaitGroup { read_only: true }`)
+/// and Phase 2 (global-memory retirement, waited on by `BulkWaitGroup { read_only: false }`).
 pub ghost struct PendingTmaStore {
     pub issuer: nat,
     pub issue_pc: nat,
@@ -862,32 +1150,224 @@ pub ghost struct PendingTmaStore {
     pub total_bytes: nat,
     pub coords: Seq<int>,
     pub group_id: Option<nat>,
+    pub smem_read_done: bool,
+    pub snapshot_bytes: Seq<Seq<int>>,
+    pub snapshot_ideals: Seq<Cut>,
+}
+
+/// An in-flight asynchronous warpgroup MMA whose accumulator results commit
+/// only when retired by `WgmmaWaitGroup`.
+pub ghost struct PendingWgmma {
+    pub warpgroup: nat,
+    pub n_dim: u32,
+    pub group_id: Option<nat>,
+    pub smem_rows: Set<int>,
+    pub d_reg_ids: Set<u32>,
+    pub a_reg_ids: Set<u32>,
+    pub result_words: Seq<Map<u32, int>>,
+    pub result_ideals: Seq<Map<u32, Cut>>,
 }
 
 pub open spec fn spans_overlap(a: int, alen: nat, b: int, blen: nat) -> bool {
     a < b + blen && b < a + alen
 }
 
-pub open spec fn smem_free_of_pending(
+pub open spec fn smem_free_of_pending_loads(
     loads: Seq<PendingTmaLoad>,
-    stores: Seq<PendingTmaStore>,
     addr: int,
     bytes: nat,
 ) -> bool {
-    &&& forall|i: int|
+    forall|i: int|
         0 <= i < loads.len() ==> !spans_overlap(
             #[trigger] loads[i].smem_addr,
             loads[i].total_bytes,
             addr,
             bytes,
         )
-    &&& forall|i: int|
-        0 <= i < stores.len() ==> !spans_overlap(
-            #[trigger] stores[i].smem_addr,
+}
+
+pub open spec fn smem_free_of_unread_stores(
+    stores: Seq<PendingTmaStore>,
+    addr: int,
+    bytes: nat,
+) -> bool {
+    forall|i: int|
+        0 <= i < stores.len() && !(#[trigger] stores[i]).smem_read_done ==> !spans_overlap(
+            stores[i].smem_addr,
             stores[i].total_bytes,
             addr,
             bytes,
         )
+}
+
+pub open spec fn smem_free_of_pending_wgmma(
+    pending: Seq<PendingWgmma>,
+    addr: int,
+    bytes: nat,
+) -> bool {
+    forall|i: int, r: int|
+        #![trigger pending[i].smem_rows.contains(r)]
+        0 <= i < pending.len() && pending[i].smem_rows.contains(r) ==> !spans_overlap(
+            r,
+            16,
+            addr,
+            bytes,
+        )
+}
+
+pub open spec fn wgmma_reg_hazard_free(
+    pending: Seq<PendingWgmma>,
+    t: int,
+    inst: KernelInst,
+) -> bool {
+    let wg = (t / 128) as nat;
+    forall|i: int|
+        0 <= i < pending.len() && (#[trigger] pending[i]).warpgroup == wg ==> {
+            &&& (forall|id: u32| #[trigger]
+                pending[i].d_reg_ids.contains(id) ==> !inst_touches_f(inst, id))
+            &&& (forall|id: u32| #[trigger]
+                pending[i].a_reg_ids.contains(id) ==> !inst_writes_r(inst, id))
+        }
+}
+
+pub open spec fn bulk_group_read_done(stores: Seq<PendingTmaStore>, gid: nat) -> bool {
+    forall|i: int|
+        0 <= i < stores.len() && (#[trigger] stores[i]).group_id == Some(gid)
+            ==> stores[i].smem_read_done
+}
+
+pub open spec fn bulk_group_retired(stores: Seq<PendingTmaStore>, gid: nat) -> bool {
+    forall|i: int| 0 <= i < stores.len() ==> (#[trigger] stores[i]).group_id != Some(gid)
+}
+
+pub open spec fn bulk_wait_ready(
+    stores: Seq<PendingTmaStore>,
+    next_group: nat,
+    max_pending: u32,
+    read_only: bool,
+) -> bool {
+    if read_only {
+        forall|gid: nat|
+            gid + (max_pending as nat) < next_group ==> #[trigger] bulk_group_read_done(stores, gid)
+    } else {
+        forall|gid: nat|
+            gid + (max_pending as nat) < next_group ==> #[trigger] bulk_group_retired(stores, gid)
+    }
+}
+
+/// Apply one global write event to a thread-local global memory image.
+pub open spec fn apply_event_to_mem(mem: Map<int, int>, e: MemoryEvent) -> Map<int, int> {
+    if e.is_write {
+        Map::new(
+            mem.dom().union(set_int_range(e.addr, e.addr + (e.width as int))),
+            |a: int|
+                if e.addr <= a < e.addr + (e.width as int) {
+                    e.bytes[a - e.addr]
+                } else {
+                    mem[a]
+                },
+        )
+    } else {
+        mem
+    }
+}
+
+pub open spec fn apply_events_to_mem(mem: Map<int, int>, events: Seq<MemoryEvent>) -> Map<int, int>
+    decreases events.len(),
+{
+    if events.len() == 0 {
+        mem
+    } else {
+        apply_event_to_mem(apply_events_to_mem(mem, events.drop_last()), events.last())
+    }
+}
+
+pub open spec fn vclock_max_two(a: Seq<nat>, b: Seq<nat>) -> Seq<nat> {
+    Seq::new(
+        a.len(),
+        |u: int|
+            if a[u] >= b[u] {
+                a[u]
+            } else {
+                b[u]
+            },
+    )
+}
+
+pub open spec fn vclock_join_range(vclock: Seq<Seq<nat>>, lo: int, hi: int, n: nat) -> Seq<nat>
+    decreases hi - lo,
+{
+    if lo >= hi || lo < 0 || hi > vclock.len() {
+        Seq::new(n, |_: int| 0nat)
+    } else if lo + 1 == hi {
+        vclock[lo]
+    } else {
+        vclock_max_two(vclock_join_range(vclock, lo, hi - 1, n), vclock[hi - 1])
+    }
+}
+
+pub open spec fn vclock_tick(vc: Seq<nat>, t: int) -> Seq<nat> {
+    vc.update(t, vc[t] + 1)
+}
+
+pub open spec fn map_max_nat(a: Map<int, nat>, b: Map<int, nat>) -> Map<int, nat> {
+    Map::new(
+        a.dom().union(b.dom()),
+        |k: int|
+            if a.dom().contains(k) && b.dom().contains(k) {
+                if a[k] >= b[k] {
+                    a[k]
+                } else {
+                    b[k]
+                }
+            } else if a.dom().contains(k) {
+                a[k]
+            } else {
+                b[k]
+            },
+    )
+}
+
+pub open spec fn tma_acq_join_range(acq: Seq<Map<int, nat>>, lo: int, hi: int) -> Map<int, nat>
+    decreases hi - lo,
+{
+    if lo >= hi || lo < 0 || hi > acq.len() {
+        Map::empty()
+    } else if lo + 1 == hi {
+        acq[lo]
+    } else {
+        map_max_nat(tma_acq_join_range(acq, lo, hi - 1), acq[hi - 1])
+    }
+}
+
+pub open spec fn tma_has_acquired(acq: Map<int, nat>, mb: int, epoch: nat) -> bool {
+    acq.dom().contains(mb) && acq[mb] > epoch
+}
+
+pub open spec fn byte_in_rows16(rows: Set<int>, a: int) -> bool {
+    exists|r: int| #[trigger] rows.contains(r) && r <= a < r + 16
+}
+
+pub open spec fn record_smem_reads_rows(
+    reads: Map<int, Map<nat, nat>>,
+    rows: Set<int>,
+    reader: nat,
+    clk: nat,
+) -> Map<int, Map<nat, nat>> {
+    Map::new(
+        reads.dom().union(set_int_range(0, 4294967296).filter(|a: int| byte_in_rows16(rows, a))),
+        |a: int|
+            if byte_in_rows16(rows, a) {
+                let prev = if reads.dom().contains(a) {
+                    reads[a]
+                } else {
+                    Map::empty()
+                };
+                prev.insert(reader, clk)
+            } else {
+                reads[a]
+            },
+    )
 }
 
 /// Project aligned little-endian 16-bit halves from byte-addressed shared memory.
@@ -918,16 +1398,16 @@ pub open spec fn cell_ideal_value(
     }
 }
 
-pub open spec fn smem_ideal_value(
+/// Strict typed lookup of a shared-memory ideal value, forbidding width punning
+/// and interior-byte fabrication.
+pub open spec fn smem_ideal_typed(
     d: Storage,
-    smem: Map<int, int>,
-    smem_ideal: Map<int, Cut>,
+    smem_ideal: Map<int, (Storage, Cut)>,
     a: int,
-) -> Cut {
-    if smem_ideal.dom().contains(a) {
-        smem_ideal[a]
-    } else {
-        Cut::point(d.decode(element::load(d, smem, a)))
+) -> Option<Cut> {
+    match smem_ideal.get(a) {
+        Some((sd, cut)) if sd == d => Some(cut),
+        _ => None,
     }
 }
 
@@ -957,12 +1437,189 @@ pub open spec fn general_wgmma_row(
     }
 }
 
-pub open spec fn general_wgmma_tile(
+pub open spec fn general_wgmma_half_addr(
+    l: &CoreLaunch,
+    place: Placement,
+    w: int,
+    rows: int,
+    line: int,
+    k: int,
+) -> int {
+    general_wgmma_row(l, place, w, rows, line, k)->Some_0 + 2 * (k % 8)
+}
+
+/// Architectural state of one CTA executing a general launch. Every memory
+/// event, barrier phase, shared byte, collective result, synchronization edge,
+/// and terminal `Ret` traces back to concrete fetched instructions in `kernel_lines(p)`.
+pub ghost struct CtaState {
+    pub threads: Seq<ThreadState>,
+    pub ideal_regs: Seq<Map<u32, Cut>>,
+    pub packed_regs: Seq<Map<(u32, int), Cut>>,
+    pub events: Seq<Seq<MemoryEvent>>,
+    pub smem: Map<int, int>,
+    pub smem_ideal: Map<int, (Storage, Cut)>,
+    pub smem_last_write: Map<int, (nat, nat)>,
+    pub smem_last_reads: Map<int, Map<nat, nat>>,
+    pub smem_tma_sync: Map<int, (int, nat)>,
+    pub smem_unpublished_generic: Map<int, nat>,
+    pub barriers: Map<int, phase::Phase>,
+    pub barrier_init_owner: Map<int, nat>,
+    pub barrier_released: Map<int, bool>,
+    pub barrier_release_clock: Map<int, nat>,
+    pub barrier_phase_vclock: Map<(int, nat), Seq<nat>>,
+    pub barrier_phase_tma: Map<(int, nat), Map<int, nat>>,
+    pub consumer_cursor: Seq<Map<int, nat>>,
+    pub vclock: Seq<Seq<nat>>,
+    pub tma_acquired: Seq<Map<int, nat>>,
+    pub pending_loads: Seq<PendingTmaLoad>,
+    pub pending_stores: Seq<PendingTmaStore>,
+    pub next_bulk_group: nat,
+    pub pending_wgmmas: Seq<PendingWgmma>,
+    pub next_wgmma_group: Seq<nat>,
+    pub wgmma_seen_fence: Seq<bool>,
+    pub wgmma_unfenced_f: Seq<Set<u32>>,
+    pub wgmma_unfenced_r: Seq<Set<u32>>,
+    pub mma_ordinal: Seq<nat>,
+    pub wgmma_ordinal: Seq<nat>,
+    pub bar_epoch: Seq<nat>,
+    pub block_branch_history: Seq<Seq<(nat, bool)>>,
+    pub warp_branch_history: Seq<Seq<(nat, bool)>>,
+    pub wg_branch_history: Seq<Seq<(nat, bool)>>,
+    pub global_ideal: Map<int, Cut>,
+}
+
+pub open spec fn cta_state_shapes(st: CtaState, n: nat) -> bool {
+    &&& st.threads.len() == n
+    &&& st.ideal_regs.len() == n
+    &&& st.packed_regs.len() == n
+    &&& st.events.len() == n
+    &&& st.consumer_cursor.len() == n
+    &&& st.vclock.len() == n
+    &&& (forall|t: int| 0 <= t < n ==> (#[trigger] st.vclock[t]).len() == n)
+    &&& st.tma_acquired.len() == n
+    &&& st.next_wgmma_group.len() == n / 128
+    &&& st.wgmma_seen_fence.len() == n / 128
+    &&& st.wgmma_unfenced_f.len() == n / 128
+    &&& st.wgmma_unfenced_r.len() == n / 128
+    &&& st.mma_ordinal.len() == n / 32
+    &&& st.wgmma_ordinal.len() == n / 128
+    &&& st.bar_epoch.len() == n
+    &&& st.block_branch_history.len() == n
+    &&& st.warp_branch_history.len() == n
+    &&& st.wg_branch_history.len() == n
+}
+
+pub open spec fn cta_initial(p: &KernelProgram, mem: Map<int, int>, n_threads: nat) -> CtaState {
+    let init = spec_initial_state_for_program(p, mem);
+    CtaState {
+        threads: Seq::new(n_threads, |_: int| init),
+        ideal_regs: Seq::new(n_threads, |_: int| Map::empty()),
+        packed_regs: Seq::new(n_threads, |_: int| Map::empty()),
+        events: Seq::new(n_threads, |_: int| Seq::empty()),
+        smem: Map::empty(),
+        smem_ideal: Map::empty(),
+        smem_last_write: Map::empty(),
+        smem_last_reads: Map::empty(),
+        smem_tma_sync: Map::empty(),
+        smem_unpublished_generic: Map::empty(),
+        barriers: Map::empty(),
+        barrier_init_owner: Map::empty(),
+        barrier_released: Map::empty(),
+        barrier_release_clock: Map::empty(),
+        barrier_phase_vclock: Map::empty(),
+        barrier_phase_tma: Map::empty(),
+        consumer_cursor: Seq::new(n_threads, |_: int| Map::empty()),
+        vclock: Seq::new(
+            n_threads,
+            |t: int|
+                Seq::new(
+                    n_threads,
+                    |u: int|
+                        if u == t {
+                            1nat
+                        } else {
+                            0nat
+                        },
+                ),
+        ),
+        tma_acquired: Seq::new(n_threads, |_: int| Map::empty()),
+        pending_loads: Seq::empty(),
+        pending_stores: Seq::empty(),
+        next_bulk_group: 0,
+        pending_wgmmas: Seq::empty(),
+        next_wgmma_group: Seq::new(n_threads / 128, |_: int| 0nat),
+        wgmma_seen_fence: Seq::new(n_threads / 128, |_: int| false),
+        wgmma_unfenced_f: Seq::new(n_threads / 128, |_: int| Set::empty()),
+        wgmma_unfenced_r: Seq::new(n_threads / 128, |_: int| Set::empty()),
+        mma_ordinal: Seq::new(n_threads / 32, |_: int| 0nat),
+        wgmma_ordinal: Seq::new(n_threads / 128, |_: int| 0nat),
+        bar_epoch: Seq::new(n_threads, |_: int| 0nat),
+        block_branch_history: Seq::new(n_threads, |_: int| Seq::empty()),
+        warp_branch_history: Seq::new(n_threads, |_: int| Seq::empty()),
+        wg_branch_history: Seq::new(n_threads, |_: int| Seq::empty()),
+        global_ideal: Map::empty(),
+    }
+}
+
+pub open spec fn barrier_visible_to(st: CtaState, t: int, addr: int) -> bool {
+    &&& st.barriers.dom().contains(addr)
+    &&& st.barrier_init_owner.dom().contains(addr)
+    &&& st.barrier_released.dom().contains(addr) && st.barrier_released[addr]
+    &&& st.barrier_release_clock.dom().contains(addr)
+    &&& {
+        let owner = st.barrier_init_owner[addr] as int;
+        0 <= owner < st.vclock[t].len() && st.vclock[t][owner] >= st.barrier_release_clock[addr]
+    }
+}
+
+pub open spec fn smem_byte_readable(
+    vc: Seq<nat>,
+    acq: Map<int, nat>,
+    st: CtaState,
+    a: int,
+    async_proxy: bool,
+) -> bool {
+    &&& st.smem.dom().contains(a)
+    &&& (async_proxy ==> !st.smem_unpublished_generic.dom().contains(a))
+    &&& (st.smem_last_write.dom().contains(a) ==> {
+        let (w, clk) = st.smem_last_write[a];
+        (w as int) < vc.len() && vc[w as int] >= clk
+    })
+    &&& (st.smem_tma_sync.dom().contains(a) ==> {
+        let (mb, epoch) = st.smem_tma_sync[a];
+        tma_has_acquired(acq, mb, epoch)
+    })
+}
+
+pub open spec fn smem_byte_writable(
+    vc: Seq<nat>,
+    acq: Map<int, nat>,
+    st: CtaState,
+    a: int,
+    async_proxy: bool,
+) -> bool {
+    &&& (async_proxy ==> !st.smem_unpublished_generic.dom().contains(a))
+    &&& (forall|mb: int| #[trigger] st.barriers.dom().contains(mb) ==> !(mb <= a < mb + 8))
+    &&& (st.smem_last_write.dom().contains(a) ==> {
+        let (w, clk) = st.smem_last_write[a];
+        (w as int) < vc.len() && vc[w as int] >= clk
+    })
+    &&& (st.smem_tma_sync.dom().contains(a) ==> {
+        let (mb, epoch) = st.smem_tma_sync[a];
+        tma_has_acquired(acq, mb, epoch)
+    })
+    &&& (st.smem_last_reads.dom().contains(a) ==> forall|r: nat| #[trigger]
+        st.smem_last_reads[a].dom().contains(r) ==> (r as int) < vc.len() && vc[r as int]
+            >= st.smem_last_reads[a][r])
+}
+
+pub open spec fn general_wgmma_tile_readable(
     l: &CoreLaunch,
     place: Placement,
     threads: Seq<ThreadState>,
-    loads: Seq<PendingTmaLoad>,
-    stores: Seq<PendingTmaStore>,
+    vc_wg: Seq<nat>,
+    acq_wg: Map<int, nat>,
+    st: CtaState,
     halves: Map<int, u16>,
     reg: Reg64,
     rows: int,
@@ -981,76 +1638,201 @@ pub open spec fn general_wgmma_tile(
                 line,
                 k,
             ) {
-                Some(a) => smem_free_of_pending(loads, stores, a, 16) && halves.dom().contains(
-                    a + 2 * (k % 8),
-                ),
+                Some(a0) => {
+                    let half = a0 + 2 * (k % 8);
+                    &&& smem_free_of_pending_loads(st.pending_loads, a0, 16)
+                    &&& halves.dom().contains(half)
+                    &&& smem_ideal_typed(Storage::Bf16, st.smem_ideal, half) is Some
+                    &&& forall|a: int|
+                        a0 <= a < a0 + 16 ==> #[trigger] smem_byte_readable(
+                            vc_wg,
+                            acq_wg,
+                            st,
+                            a,
+                            true,
+                        )
+                },
                 None => false,
             }
     })
 }
 
-pub open spec fn general_wgmma_half_addr(
-    l: &CoreLaunch,
-    place: Placement,
-    w: int,
-    rows: int,
-    line: int,
-    k: int,
-) -> int {
-    general_wgmma_row(l, place, w, rows, line, k)->Some_0 + 2 * (k % 8)
-}
-
-/// Architectural state of one CTA executing a general launch. Every memory
-/// event, barrier phase, shared byte, collective result, and terminal `Ret`
-/// traces back to concrete fetched instructions in `kernel_lines(p)`.
-pub ghost struct CtaState {
-    pub threads: Seq<ThreadState>,
-    pub ideal_regs: Seq<Map<u32, Cut>>,
-    pub packed_regs: Seq<Map<(u32, int), Cut>>,
-    pub events: Seq<Seq<MemoryEvent>>,
-    pub smem: Map<int, int>,
-    pub smem_ideal: Map<int, Cut>,
-    pub barriers: Map<int, phase::Phase>,
-    pub barrier_published: Map<int, bool>,
-    pub consumer_cursor: Seq<Map<int, nat>>,
-    pub pending_loads: Seq<PendingTmaLoad>,
-    pub pending_stores: Seq<PendingTmaStore>,
-    pub next_bulk_group: nat,
-    pub retired_bulk_groups: nat,
-    pub wgmma_history: Seq<Seq<KernelInst>>,
-    pub bar_epoch: Seq<nat>,
-    pub global_ideal: Map<int, Cut>,
-}
-
-pub open spec fn cta_initial(p: &KernelProgram, mem: Map<int, int>, n_threads: nat) -> CtaState {
-    let init = spec_initial_state_for_program(p, mem);
-    CtaState {
-        threads: Seq::new(n_threads, |_: int| init),
-        ideal_regs: Seq::new(n_threads, |_: int| Map::empty()),
-        packed_regs: Seq::new(n_threads, |_: int| Map::empty()),
-        events: Seq::new(n_threads, |_: int| Seq::empty()),
-        smem: Map::empty(),
-        smem_ideal: Map::empty(),
-        barriers: Map::empty(),
-        barrier_published: Map::empty(),
-        consumer_cursor: Seq::new(n_threads, |_: int| Map::empty()),
-        pending_loads: Seq::empty(),
-        pending_stores: Seq::empty(),
-        next_bulk_group: 0,
-        retired_bulk_groups: 0,
-        wgmma_history: Seq::new(n_threads / 128, |_: int| Seq::empty()),
-        bar_epoch: Seq::new(n_threads, |_: int| 0nat),
-        global_ideal: Map::empty(),
+pub open spec fn wgmma_latest_pending(pending: Seq<PendingWgmma>, g: int, d_id: u32) -> Option<
+    PendingWgmma,
+>
+    decreases pending.len(),
+{
+    if pending.len() == 0 {
+        None
+    } else {
+        let last = pending.last();
+        if last.warpgroup == g as nat && last.d_reg_ids.contains(d_id) {
+            Some(last)
+        } else {
+            wgmma_latest_pending(pending.drop_last(), g, d_id)
+        }
     }
+}
+
+pub open spec fn wgmma_is_retired(p: PendingWgmma, g: int, cutoff: nat) -> bool {
+    p.warpgroup == g as nat && match p.group_id {
+        Some(gid) => gid < cutoff,
+        None => false,
+    }
+}
+
+pub open spec fn apply_one_wgmma_thread(
+    th: ThreadState,
+    res_words: Map<u32, int>,
+    d_ids: Set<u32>,
+) -> ThreadState {
+    ThreadState {
+        f: Seq::new(
+            th.f.len(),
+            |id: int|
+                if d_ids.contains(id as u32) && res_words.dom().contains(id as u32) {
+                    Some(res_words[id as u32])
+                } else {
+                    th.f[id]
+                },
+        ),
+        ..th
+    }
+}
+
+pub open spec fn apply_one_wgmma_ideals(
+    regs: Map<u32, Cut>,
+    res_ideals: Map<u32, Cut>,
+    d_ids: Set<u32>,
+) -> Map<u32, Cut> {
+    Map::new(
+        regs.dom().union(d_ids.intersect(res_ideals.dom())),
+        |id: u32|
+            if d_ids.contains(id) && res_ideals.dom().contains(id) {
+                res_ideals[id]
+            } else {
+                regs[id]
+            },
+    )
+}
+
+pub open spec fn wgmma_retire_threads(
+    pending: Seq<PendingWgmma>,
+    g: int,
+    cutoff: nat,
+    threads: Seq<ThreadState>,
+) -> Seq<ThreadState>
+    decreases pending.len(),
+{
+    if pending.len() == 0 {
+        threads
+    } else {
+        let cur = wgmma_retire_threads(pending.drop_last(), g, cutoff, threads);
+        let p = pending.last();
+        if wgmma_is_retired(p, g, cutoff) {
+            Seq::new(
+                cur.len(),
+                |idx: int|
+                    if 128 * g <= idx < 128 * g + 128 {
+                        apply_one_wgmma_thread(cur[idx], p.result_words[idx - 128 * g], p.d_reg_ids)
+                    } else {
+                        cur[idx]
+                    },
+            )
+        } else {
+            cur
+        }
+    }
+}
+
+pub open spec fn wgmma_retire_ideals(
+    pending: Seq<PendingWgmma>,
+    g: int,
+    cutoff: nat,
+    ideals: Seq<Map<u32, Cut>>,
+) -> Seq<Map<u32, Cut>>
+    decreases pending.len(),
+{
+    if pending.len() == 0 {
+        ideals
+    } else {
+        let cur = wgmma_retire_ideals(pending.drop_last(), g, cutoff, ideals);
+        let p = pending.last();
+        if wgmma_is_retired(p, g, cutoff) {
+            Seq::new(
+                cur.len(),
+                |idx: int|
+                    if 128 * g <= idx < 128 * g + 128 {
+                        apply_one_wgmma_ideals(
+                            cur[idx],
+                            p.result_ideals[idx - 128 * g],
+                            p.d_reg_ids,
+                        )
+                    } else {
+                        cur[idx]
+                    },
+            )
+        } else {
+            cur
+        }
+    }
+}
+
+pub open spec fn retired_wgmma_rows(pending: Seq<PendingWgmma>, g: int, cutoff: nat) -> Set<int>
+    decreases pending.len(),
+{
+    if pending.len() == 0 {
+        Set::empty()
+    } else {
+        let prev = retired_wgmma_rows(pending.drop_last(), g, cutoff);
+        if wgmma_is_retired(pending.last(), g, cutoff) {
+            prev.union(pending.last().smem_rows)
+        } else {
+            prev
+        }
+    }
+}
+
+pub open spec fn next_barrier_released(pre: CtaState, t: int) -> Map<int, bool> {
+    Map::new(
+        pre.barriers.dom(),
+        |addr: int|
+            if pre.barrier_init_owner.dom().contains(addr) && pre.barrier_init_owner[addr]
+                == t as nat {
+                true
+            } else if pre.barrier_released.dom().contains(addr) {
+                pre.barrier_released[addr]
+            } else {
+                false
+            },
+    )
+}
+
+pub open spec fn next_barrier_release_clock(pre: CtaState, t: int, clk: nat) -> Map<int, nat> {
+    Map::new(
+        pre.barriers.dom(),
+        |addr: int|
+            if pre.barrier_init_owner.dom().contains(addr) && pre.barrier_init_owner[addr]
+                == t as nat && !(pre.barrier_released.dom().contains(addr)
+                && pre.barrier_released[addr]) {
+                clk
+            } else if pre.barrier_release_clock.dom().contains(addr) {
+                pre.barrier_release_clock[addr]
+            } else {
+                0nat
+            },
+    )
 }
 
 pub open spec fn cta_terminal(lines: Seq<FlatPtxLine>, st: CtaState) -> bool {
     &&& st.pending_loads.len() == 0
     &&& st.pending_stores.len() == 0
-    &&& st.retired_bulk_groups == st.next_bulk_group
-    &&& forall|g: int, i: int|
-        0 <= g < st.wgmma_history.len() && #[trigger] wgmma_ret::issued(st.wgmma_history[g], i)
-            ==> wgmma_ret::guaranteed(st.wgmma_history[g], i)
+    &&& st.pending_wgmmas.len() == 0
+    &&& forall|addr: int| #[trigger]
+        st.barriers.dom().contains(addr) ==> {
+            let b = st.barriers[addr];
+            b.debt == 0 && b.pending == b.expected
+        }
     &&& forall|t: int|
         0 <= t < st.threads.len() ==> {
             let th = #[trigger] st.threads[t];
@@ -1066,23 +1848,48 @@ pub open spec fn mbar_wait_post(
     addr: int,
     b: phase::Phase,
     cursor: nat,
+    init_empty_poll: bool,
+    inst: KernelInst,
     ready: bool,
 ) -> CtaState {
-    CtaState {
-        threads: pre.threads.update(t, spec_with_pc(spec_set_p(th, pred.id, ready), th.pc + 1)),
-        barriers: pre.barriers.insert(addr, phase::Phase { observed: b.observed || ready, ..b }),
-        consumer_cursor: pre.consumer_cursor.update(
-            t,
-            pre.consumer_cursor[t].insert(
-                addr,
-                if ready {
-                    cursor + 1
-                } else {
-                    cursor
-                },
+    let next_th = spec_with_pc(spec_set_p(th, pred.id, ready), th.pc + 1);
+    let next_unf_r = mark_unfenced_r(pre.wgmma_unfenced_r, t, inst);
+    if !ready || init_empty_poll {
+        CtaState { threads: pre.threads.update(t, next_th), wgmma_unfenced_r: next_unf_r, ..pre }
+    } else {
+        let key = (addr, cursor);
+        let merged_vc = if pre.barrier_phase_vclock.dom().contains(key) {
+            vclock_max_two(pre.vclock[t], pre.barrier_phase_vclock[key])
+        } else {
+            pre.vclock[t]
+        };
+        let merged_acq0 = if pre.barrier_phase_tma.dom().contains(key) {
+            map_max_nat(pre.tma_acquired[t], pre.barrier_phase_tma[key])
+        } else {
+            pre.tma_acquired[t]
+        };
+        let prev_mb = if merged_acq0.dom().contains(addr) {
+            merged_acq0[addr]
+        } else {
+            0nat
+        };
+        let next_mb = if prev_mb >= cursor + 1 {
+            prev_mb
+        } else {
+            cursor + 1
+        };
+        CtaState {
+            threads: pre.threads.update(t, next_th),
+            barriers: pre.barriers.insert(addr, phase::Phase { observed: true, ..b }),
+            consumer_cursor: pre.consumer_cursor.update(
+                t,
+                pre.consumer_cursor[t].insert(addr, cursor + 1),
             ),
-        ),
-        ..pre
+            vclock: pre.vclock.update(t, vclock_tick(merged_vc, t)),
+            tma_acquired: pre.tma_acquired.update(t, merged_acq0.insert(addr, next_mb)),
+            wgmma_unfenced_r: next_unf_r,
+            ..pre
+        }
     }
 }
 
@@ -1119,29 +1926,60 @@ pub open spec fn cta_step_tma_service(
                 } else {
                     pre.pending_loads.update(idx, PendingTmaLoad { remaining_bytes: rem, ..ld })
                 };
-                &&& post.threads == pre.threads && post.ideal_regs == pre.ideal_regs
-                &&& post.packed_regs == pre.packed_regs && post.global_ideal == pre.global_ideal
-                &&& post.barriers == pre.barriers.insert(ld.mbar_addr, next_b)
-                &&& post.barrier_published == pre.barrier_published
-                &&& post.consumer_cursor == pre.consumer_cursor
-                &&& post.pending_loads == next_loads
-                &&& post.pending_stores == pre.pending_stores
-                &&& post.next_bulk_group == pre.next_bulk_group
-                &&& post.retired_bulk_groups == pre.retired_bulk_groups
-                &&& post.wgmma_history == pre.wgmma_history
-                &&& post.bar_epoch == pre.bar_epoch
-                &&& if rem > 0 {
-                    reads.len() == 0 && post.events == pre.events && post.smem == pre.smem
-                        && post.smem_ideal == pre.smem_ideal
+                if rem > 0 {
+                    reads.len() == 0 && post == (CtaState {
+                        barriers: pre.barriers.insert(ld.mbar_addr, next_b),
+                        pending_loads: next_loads,
+                        ..pre
+                    })
                 } else {
-                    &&& post.events == pre.events.update(
-                        ld.issuer as int,
-                        pre.events[ld.issuer as int] + reads,
-                    )
+                    let span = set_int_range(ld.smem_addr, ld.smem_addr + (ld.total_bytes as int));
+                    let next_last_write = Map::new(
+                        pre.smem_last_write.dom().difference(span),
+                        |a: int| pre.smem_last_write[a],
+                    );
+                    let next_last_reads = Map::new(
+                        pre.smem_last_reads.dom().difference(span),
+                        |a: int| pre.smem_last_reads[a],
+                    );
+                    let next_unpub = Map::new(
+                        pre.smem_unpublished_generic.dom().difference(span),
+                        |a: int| pre.smem_unpublished_generic[a],
+                    );
+                    let next_tma_sync = Map::new(
+                        pre.smem_tma_sync.dom().union(span),
+                        |a: int|
+                            if span.contains(a) {
+                                (ld.mbar_addr, ld.generation)
+                            } else {
+                                pre.smem_tma_sync[a]
+                            },
+                    );
+                    &&& post == (CtaState {
+                        events: pre.events.update(
+                            ld.issuer as int,
+                            pre.events[ld.issuer as int] + reads,
+                        ),
+                        smem: post.smem,
+                        smem_ideal: post.smem_ideal,
+                        smem_last_write: next_last_write,
+                        smem_last_reads: next_last_reads,
+                        smem_tma_sync: next_tma_sync,
+                        smem_unpublished_generic: next_unpub,
+                        barriers: pre.barriers.insert(ld.mbar_addr, next_b),
+                        pending_loads: next_loads,
+                        ..pre
+                    })
                     &&& (forall|a: int|
                         !(ld.smem_addr <= a < ld.smem_addr + ld.total_bytes) ==> (
                         #[trigger] post.smem.get(a)) == pre.smem.get(a) && post.smem_ideal.get(a)
                             == pre.smem_ideal.get(a))
+                    &&& (forall|a: int|
+                        ld.smem_addr <= a < ld.smem_addr + ld.total_bytes && (forall|ei: int|
+                            0 <= ei < elems ==> a != #[trigger] tma_swizzle_addr(
+                                ld.smem_addr + ei * (w as int),
+                                m.swizzle,
+                            )) ==> (#[trigger] post.smem_ideal.get(a)) is None)
                     &&& (forall|ei: int|
                         0 <= ei < elems ==> {
                             let pos = #[trigger] tma_global_pos(
@@ -1160,14 +1998,17 @@ pub open spec fn cta_step_tma_service(
                                         src_mem[ga + (a - phys)],
                                     ))
                                 &&& post.smem_ideal.get(phys) == Some(
-                                    cell_ideal_value(
-                                        s,
-                                        inp,
-                                        ctx,
-                                        src_mem,
-                                        pre.global_ideal,
-                                        b,
-                                        pos,
+                                    (
+                                        d,
+                                        cell_ideal_value(
+                                            s,
+                                            inp,
+                                            ctx,
+                                            src_mem,
+                                            pre.global_ideal,
+                                            b,
+                                            pos,
+                                        ),
                                     ),
                                 )
                                 &&& exists|ri: int|
@@ -1186,7 +2027,7 @@ pub open spec fn cta_step_tma_service(
                                     phys <= a < phys + w ==> (#[trigger] post.smem.get(a)) == Some(
                                         0int,
                                     ))
-                                &&& post.smem_ideal.get(phys) == Some(Cut::point(0real))
+                                &&& post.smem_ideal.get(phys) == Some((d, Cut::point(0real)))
                             }
                         })
                     &&& (forall|ri: int|
@@ -1217,6 +2058,50 @@ pub open spec fn cta_step_tma_service(
     }
 }
 
+/// Phase 1 of an asynchronous TMA S2G store: snapshot shared bytes and typed
+/// ideal values into the TMA engine buffer, releasing the shared span for reuse
+/// once observed by `BulkWaitGroup { read_only: true }`.
+#[verifier::opaque]
+pub open spec fn cta_step_tma_store_read(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    pre: CtaState,
+    post: CtaState,
+    idx: int,
+    snapshot_bytes: Seq<Seq<int>>,
+    snapshot_ideals: Seq<Cut>,
+) -> bool {
+    0 <= idx < pre.pending_stores.len() && {
+        let st = pre.pending_stores[idx];
+        let m = l.tensor_maps@[st.map_id as int];
+        let b = m.buf_id;
+        let d = buffer_dtype_at(s, b as int);
+        let w = element::width(d);
+        let elems = tma_box_elements(m.box_dims@, m.elem_strides@);
+        &&& !st.smem_read_done
+        &&& snapshot_bytes.len() == elems
+        &&& snapshot_ideals.len() == elems
+        &&& (forall|k: int|
+            0 <= k < elems ==> {
+                let phys = tma_swizzle_addr(st.smem_addr + k * (w as int), m.swizzle);
+                &&& st.smem_addr <= phys && phys + w <= st.smem_addr + st.total_bytes
+                &&& spec_bytes_initialized(pre.smem, phys, w)
+                &&& (#[trigger] snapshot_bytes[k]) == Seq::new(w, |j: int| pre.smem[phys + j])
+                &&& smem_ideal_typed(d, pre.smem_ideal, phys) == Some(#[trigger] snapshot_ideals[k])
+            })
+        &&& post == (CtaState {
+            pending_stores: pre.pending_stores.update(
+                idx,
+                PendingTmaStore { smem_read_done: true, snapshot_bytes, snapshot_ideals, ..st },
+            ),
+            ..pre
+        })
+    }
+}
+
+/// Phase 2 of an asynchronous TMA S2G store: commit snapshotted bytes of any
+/// committed bulk store to global memory, keeping the issuer thread's global
+/// memory image coherent.
 #[verifier::opaque]
 pub open spec fn cta_step_tma_retire(
     s: &OpSpec,
@@ -1234,60 +2119,52 @@ pub open spec fn cta_step_tma_retire(
         let b = m.buf_id;
         let d = buffer_dtype_at(s, b as int);
         let w = element::width(d);
-        let ctx = contexts[st.issuer as int];
+        let issuer = st.issuer as int;
+        let ctx = contexts[issuer];
         let elems = tma_box_elements(m.box_dims@, m.elem_strides@);
-        &&& st.group_id == Some(pre.retired_bulk_groups)
+        &&& st.smem_read_done
+        &&& st.group_id is Some
+        &&& st.snapshot_bytes.len() == elems
+        &&& st.snapshot_ideals.len() == elems
         &&& written.len() == elems
         &&& (forall|k: int|
             0 <= k < elems ==> {
                 let pos = tma_global_pos(m.box_dims@, m.elem_strides@, st.coords, k);
-                let phys = tma_swizzle_addr(st.smem_addr + k * (w as int), m.swizzle);
                 let ga = cell_address(s, inp, ctx, b, pos);
-                &&& st.smem_addr <= phys && phys + w <= st.smem_addr + st.total_bytes
-                &&& spec_bytes_initialized(pre.smem, phys, w)
                 &&& (#[trigger] written[k]) == (MemoryEvent {
-                    step_index: pre.events[st.issuer as int].len() + k as nat,
+                    step_index: pre.events[issuer].len() + k as nat,
                     pc: st.issue_pc,
                     is_write: true,
                     addr: ga,
                     width: w,
-                    bytes: Seq::new(w, |j: int| pre.smem[phys + j]),
+                    bytes: st.snapshot_bytes[k],
                 })
-                &&& post.global_ideal.get(ga) == Some(
-                    smem_ideal_value(d, pre.smem, pre.smem_ideal, phys),
-                )
+                &&& post.global_ideal.get(ga) == Some(st.snapshot_ideals[k])
             })
         &&& (forall|a: int|
             (forall|k: int| 0 <= k < written.len() ==> (#[trigger] written[k]).addr != a) ==> (
             #[trigger] post.global_ideal.get(a)) == pre.global_ideal.get(a))
-        &&& post.threads == pre.threads && post.ideal_regs == pre.ideal_regs
-        &&& post.packed_regs == pre.packed_regs
-        &&& post.events == pre.events.update(
-            st.issuer as int,
-            pre.events[st.issuer as int] + written,
-        )
-        &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-        &&& post.barriers == pre.barriers && post.barrier_published == pre.barrier_published
-        &&& post.consumer_cursor == pre.consumer_cursor
-        &&& post.pending_loads == pre.pending_loads
-        &&& post.pending_stores == pre.pending_stores.remove(idx)
-        &&& post.next_bulk_group == pre.next_bulk_group
-        &&& post.retired_bulk_groups == (if forall|j: int|
-            0 <= j < pre.pending_stores.remove(idx).len() ==> (#[trigger] pre.pending_stores.remove(
-                idx,
-            )[j]).group_id != Some(pre.retired_bulk_groups) {
-            pre.retired_bulk_groups + 1
-        } else {
-            pre.retired_bulk_groups
+        &&& post == (CtaState {
+            threads: pre.threads.update(
+                issuer,
+                ThreadState {
+                    mem: apply_events_to_mem(pre.threads[issuer].mem, written),
+                    ..pre.threads[issuer]
+                },
+            ),
+            events: pre.events.update(issuer, pre.events[issuer] + written),
+            pending_stores: pre.pending_stores.remove(idx),
+            global_ideal: post.global_ideal,
+            ..pre
         })
-        &&& post.wgmma_history == pre.wgmma_history
-        &&& post.bar_epoch == pre.bar_epoch
     }
 }
 
 #[verifier::opaque]
 pub open spec fn cta_step_warp(
     l: &CoreLaunch,
+    svc: AsyncService,
+    c: int,
     place: Placement,
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
@@ -1317,136 +2194,332 @@ pub open spec fn cta_step_warp(
         };
         let w_packed = pre.packed_regs.subrange(32 * g, 32 * g + 32);
         let halves = smem_halves(pre.smem);
-        &&& (forall|lane: int| 0 <= lane < 32 ==> (#[trigger] w_pre[lane]).pc == pc)
+        let leader = 32 * g;
+        let vc_w = vclock_join_range(pre.vclock, leader, leader + 32, n);
+        let acq_w = tma_acq_join_range(pre.tma_acquired, leader, leader + 32);
+        let clk_w = vc_w[leader] + 1;
+        let vc_after = vc_w.update(leader, clk_w);
+        let next_vclock = Seq::new(
+            n,
+            |t: int|
+                if leader <= t < leader + 32 {
+                    vc_after
+                } else {
+                    pre.vclock[t]
+                },
+        );
+        let next_acq = Seq::new(
+            n,
+            |t: int|
+                if leader <= t < leader + 32 {
+                    acq_w
+                } else {
+                    pre.tma_acquired[t]
+                },
+        );
+        &&& (forall|lane: int|
+            0 <= lane < 32 ==> (#[trigger] w_pre[lane]).pc == pc && pre.warp_branch_history[leader
+                + lane] == pre.warp_branch_history[leader])
         &&& (forall|t: int|
-            0 <= t < n && !(32 * g <= t < 32 * g + 32) ==> (#[trigger] post.threads[t])
+            0 <= t < n && !(leader <= t < leader + 32) ==> (#[trigger] post.threads[t])
                 == pre.threads[t] && post.ideal_regs[t] == pre.ideal_regs[t] && post.packed_regs[t]
                 == pre.packed_regs[t])
-        &&& post.events == pre.events && post.barriers == pre.barriers
-        &&& post.barrier_published == pre.barrier_published
-        &&& post.consumer_cursor == pre.consumer_cursor
-        &&& post.pending_loads == pre.pending_loads && post.pending_stores == pre.pending_stores
-        &&& post.next_bulk_group == pre.next_bulk_group
-        &&& post.retired_bulk_groups == pre.retired_bulk_groups
-        &&& post.wgmma_history == pre.wgmma_history
-        &&& post.bar_epoch == pre.bar_epoch && post.global_ideal == pre.global_ideal
         &&& match lines[pc as int] {
-            FlatPtxLine::Inst { inst: KernelInst::ShflSyncBflyF32 { .. } } => {
-                &&& warp_shfl::shuffle_step(lines, w_pre) == Some(w_post)
-                &&& warp_shfl::ideal_shuffle_step(lines, w_pre, w_iv_pre) == Some(w_iv_post)
-                &&& post.packed_regs == pre.packed_regs
-                &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-            },
-            FlatPtxLine::Inst { inst: KernelInst::LdMatrixX4B16 { dst_r4, addr_r, trans } } => {
-                let r = warp_mat::rows(w_ws, addr_r);
-                let fp = warp_mat::footprint(r);
-                &&& (exists|rid: u32|
-                    match #[trigger] placement::general_binding(l, place, rid) {
-                        Some(range) => warp_mat::valid_rows(range, w_ws, addr_r),
-                        None => false,
-                    })
-                &&& (forall|p: int|
-                    0 <= p < 32 ==> smem_free_of_pending(
-                        pre.pending_loads,
-                        pre.pending_stores,
-                        #[trigger] r[p],
-                        16,
+            FlatPtxLine::Inst { inst } => {
+                let next_unf_f = mark_unfenced_f(pre.wgmma_unfenced_f, leader, inst);
+                let next_unf_r = mark_unfenced_r(pre.wgmma_unfenced_r, leader, inst);
+                &&& (forall|t: int|
+                    leader <= t < leader + 32 ==> #[trigger] wgmma_reg_hazard_free(
+                        pre.pending_wgmmas,
+                        t,
+                        inst,
                     ))
-                &&& warp_mat::destinations(w_ws, dst_r4)
-                &&& fp.subset_of(halves.dom())
-                &&& (forall|lane: int|
-                    0 <= lane < 32 ==> {
-                        &&& (#[trigger] w_post[lane]) == warp_mat::loaded(
-                            w_pre[lane],
-                            halves,
-                            r,
-                            dst_r4,
-                            trans,
-                            lane,
-                        )
-                        &&& post.ideal_regs[32 * g + lane] == pre.ideal_regs[32 * g + lane]
-                        &&& (forall|i: int, h: int|
-                            0 <= i < 4 && 0 <= h < 2 ==> post.packed_regs[32 * g + lane].get(
-                                (dst_r4[i].id, h),
-                            ) == Some(
-                                smem_ideal_value(
-                                    Storage::Bf16,
-                                    pre.smem,
-                                    pre.smem_ideal,
-                                    #[trigger] warp_mat::matrix_addr(r, trans, lane, i, h),
-                                ),
+                &&& match inst {
+                    KernelInst::ShflSyncBflyF32 { .. } => {
+                        &&& warp_shfl::shuffle_step(lines, w_pre) == Some(w_post)
+                        &&& warp_shfl::ideal_shuffle_step(lines, w_pre, w_iv_pre) == Some(w_iv_post)
+                        &&& post == (CtaState {
+                            threads: post.threads,
+                            ideal_regs: post.ideal_regs,
+                            vclock: next_vclock,
+                            tma_acquired: next_acq,
+                            wgmma_unfenced_f: next_unf_f,
+                            wgmma_unfenced_r: next_unf_r,
+                            ..pre
+                        })
+                    },
+                    KernelInst::LdMatrixX4B16 { dst_r4, addr_r, trans } => {
+                        let r = warp_mat::rows(w_ws, addr_r);
+                        let fp = warp_mat::footprint(r);
+                        let row_set = int_seq_set(r);
+                        &&& (exists|rid: u32|
+                            match #[trigger] placement::general_binding(l, place, rid) {
+                                Some(range) => warp_mat::valid_rows(range, w_ws, addr_r),
+                                None => false,
+                            })
+                        &&& (forall|p: int|
+                            0 <= p < 32 ==> {
+                                &&& smem_free_of_pending_loads(
+                                    pre.pending_loads,
+                                    #[trigger] r[p],
+                                    16,
+                                )
+                                &&& forall|a: int|
+                                    r[p] <= a < r[p] + 16 ==> #[trigger] smem_byte_readable(
+                                        vc_w,
+                                        acq_w,
+                                        pre,
+                                        a,
+                                        false,
+                                    )
+                            })
+                        &&& warp_mat::destinations(w_ws, dst_r4)
+                        &&& fp.subset_of(halves.dom())
+                        &&& (forall|lane: int|
+                            0 <= lane < 32 ==> {
+                                &&& (#[trigger] w_post[lane]) == warp_mat::loaded(
+                                    w_pre[lane],
+                                    halves,
+                                    r,
+                                    dst_r4,
+                                    trans,
+                                    lane,
+                                )
+                                &&& post.ideal_regs[leader + lane] == pre.ideal_regs[leader + lane]
+                                &&& (forall|i: int, h: int|
+                                    0 <= i < 4 && 0 <= h < 2 ==> {
+                                        let ma = #[trigger] warp_mat::matrix_addr(
+                                            r,
+                                            trans,
+                                            lane,
+                                            i,
+                                            h,
+                                        );
+                                        &&& smem_ideal_typed(
+                                            Storage::Bf16,
+                                            pre.smem_ideal,
+                                            ma,
+                                        ) is Some
+                                        &&& post.packed_regs[leader + lane].get((dst_r4[i].id, h))
+                                            == smem_ideal_typed(Storage::Bf16, pre.smem_ideal, ma)
+                                    })
+                                &&& (forall|k: (u32, int)|
+                                    k.0 != dst_r4[0].id && k.0 != dst_r4[1].id && k.0
+                                        != dst_r4[2].id && k.0 != dst_r4[3].id ==> (
+                                    #[trigger] post.packed_regs[leader + lane].get(k))
+                                        == pre.packed_regs[leader + lane].get(k))
+                            })
+                        &&& post == (CtaState {
+                            threads: post.threads,
+                            ideal_regs: post.ideal_regs,
+                            packed_regs: post.packed_regs,
+                            smem_last_reads: record_smem_reads_rows(
+                                pre.smem_last_reads,
+                                row_set,
+                                leader as nat,
+                                clk_w,
+                            ),
+                            vclock: next_vclock,
+                            tma_acquired: next_acq,
+                            wgmma_unfenced_f: next_unf_f,
+                            wgmma_unfenced_r: next_unf_r,
+                            ..pre
+                        })
+                    },
+                    KernelInst::StMatrixX4B16 { addr_r, vals_r4, trans } => {
+                        let r = warp_mat::rows(w_ws, addr_r);
+                        let fp = warp_mat::footprint(r);
+                        let next_halves = warp_mat::stored(w_ws, halves, r, vals_r4, trans);
+                        let written_bytes = fp.union(fp.map(|a: int| a + 1));
+                        let next_last_write = Map::new(
+                            pre.smem_last_write.dom().union(written_bytes),
+                            |a: int|
+                                if written_bytes.contains(a) {
+                                    (leader as nat, clk_w)
+                                } else {
+                                    pre.smem_last_write[a]
+                                },
+                        );
+                        let next_last_reads = Map::new(
+                            pre.smem_last_reads.dom().difference(written_bytes),
+                            |a: int| pre.smem_last_reads[a],
+                        );
+                        let next_tma_sync = Map::new(
+                            pre.smem_tma_sync.dom().difference(written_bytes),
+                            |a: int| pre.smem_tma_sync[a],
+                        );
+                        &&& (exists|rid: u32|
+                            match #[trigger] placement::general_binding(l, place, rid) {
+                                Some(range) => warp_mat::valid_rows(range, w_ws, addr_r),
+                                None => false,
+                            })
+                        &&& (forall|p: int|
+                            0 <= p < 32 ==> {
+                                &&& smem_free_of_pending_loads(
+                                    pre.pending_loads,
+                                    #[trigger] r[p],
+                                    16,
+                                )
+                                &&& smem_free_of_unread_stores(pre.pending_stores, r[p], 16)
+                                &&& smem_free_of_pending_wgmma(pre.pending_wgmmas, r[p], 16)
+                                &&& forall|a: int|
+                                    r[p] <= a < r[p] + 16 ==> #[trigger] smem_byte_writable(
+                                        vc_w,
+                                        acq_w,
+                                        pre,
+                                        a,
+                                        false,
+                                    )
+                            })
+                        &&& warp_mat::disjoint_rows(r) && warp_mat::sources(w_ws, vals_r4)
+                        &&& (forall|lane: int|
+                            0 <= lane < 32 ==> (#[trigger] w_post[lane]) == spec_with_pc(
+                                w_pre[lane],
+                                pc + 1,
                             ))
-                        &&& (forall|k: (u32, int)|
-                            k.0 != dst_r4[0].id && k.0 != dst_r4[1].id && k.0 != dst_r4[2].id && k.0
-                                != dst_r4[3].id ==> (#[trigger] post.packed_regs[32 * g + lane].get(
-                                k,
-                            )) == pre.packed_regs[32 * g + lane].get(k))
-                    })
-                &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
-            },
-            FlatPtxLine::Inst { inst: KernelInst::StMatrixX4B16 { addr_r, vals_r4, trans } } => {
-                let r = warp_mat::rows(w_ws, addr_r);
-                let fp = warp_mat::footprint(r);
-                let next_halves = warp_mat::stored(w_ws, halves, r, vals_r4, trans);
-                &&& (exists|rid: u32|
-                    match #[trigger] placement::general_binding(l, place, rid) {
-                        Some(range) => warp_mat::valid_rows(range, w_ws, addr_r),
-                        None => false,
-                    })
-                &&& (forall|p: int|
-                    0 <= p < 32 ==> smem_free_of_pending(
-                        pre.pending_loads,
-                        pre.pending_stores,
-                        #[trigger] r[p],
-                        16,
-                    ))
-                &&& warp_mat::disjoint_rows(r) && warp_mat::sources(w_ws, vals_r4)
-                &&& (forall|lane: int|
-                    0 <= lane < 32 ==> (#[trigger] w_post[lane]) == spec_with_pc(
-                        w_pre[lane],
-                        pc + 1,
-                    ))
-                &&& post.ideal_regs == pre.ideal_regs && post.packed_regs == pre.packed_regs
-                &&& (forall|a: int| #[trigger]
-                    fp.contains(a) ==> post.smem.get(a) == Some((next_halves[a] % 256) as int)
-                        && post.smem.get(a + 1) == Some((next_halves[a] / 256) as int))
-                &&& (forall|a: int|
-                    !fp.contains(a) && !fp.contains(a - 1) ==> (#[trigger] post.smem.get(a))
-                        == pre.smem.get(a))
-                &&& (forall|lane: int, i: int, h: int|
-                    0 <= lane < 32 && 0 <= i < 4 && 0 <= h < 2 ==> {
-                        let ma = #[trigger] warp_mat::matrix_addr(r, trans, lane, i, h);
-                        &&& pre.packed_regs[32 * g + lane].dom().contains((vals_r4[i].id, h))
-                        &&& post.smem_ideal.get(ma) == Some(
-                            pre.packed_regs[32 * g + lane][(vals_r4[i].id, h)],
-                        )
-                    })
-                &&& (forall|a: int|
-                    !fp.contains(a) ==> (#[trigger] post.smem_ideal.get(a)) == pre.smem_ideal.get(
-                        a,
-                    ))
-            },
-            FlatPtxLine::Inst { inst: KernelInst::MmaSyncBf16M16N8K16 { .. } } => {
-                let op = lines[pc as int]->Inst_inst;
-                &&& crate::warp::mma_step(
-                    lines,
-                    contexts[32 * g],
-                    w_pre,
-                    crate::warp::MmaStep::Next(w_post),
-                )
-                &&& warp_mma::ideal_inputs(op, w_ws, w_packed)
-                &&& w_iv_post == warp_mma::ideal_commit(op, w_ws, w_packed)
-                &&& post.packed_regs == pre.packed_regs
-                &&& post.smem == pre.smem && post.smem_ideal == pre.smem_ideal
+                        &&& (forall|a: int| #[trigger]
+                            fp.contains(a) ==> post.smem.get(a) == Some(
+                                (next_halves[a] % 256) as int,
+                            ) && post.smem.get(a + 1) == Some((next_halves[a] / 256) as int))
+                        &&& (forall|a: int|
+                            !fp.contains(a) && !fp.contains(a - 1) ==> (#[trigger] post.smem.get(a))
+                                == pre.smem.get(a))
+                        &&& (forall|lane: int, i: int, h: int|
+                            0 <= lane < 32 && 0 <= i < 4 && 0 <= h < 2 ==> {
+                                let ma = #[trigger] warp_mat::matrix_addr(r, trans, lane, i, h);
+                                &&& pre.packed_regs[leader + lane].dom().contains(
+                                    (vals_r4[i].id, h),
+                                )
+                                &&& post.smem_ideal.get(ma) == Some(
+                                    (
+                                        Storage::Bf16,
+                                        pre.packed_regs[leader + lane][(vals_r4[i].id, h)],
+                                    ),
+                                )
+                                &&& post.smem_ideal.get(ma + 1) is None
+                                &&& post.smem_unpublished_generic.get(ma) == Some(
+                                    (leader + lane) as nat,
+                                )
+                                &&& post.smem_unpublished_generic.get(ma + 1) == Some(
+                                    (leader + lane) as nat,
+                                )
+                            })
+                        &&& (forall|a: int|
+                            !fp.contains(a) && !fp.contains(a - 1) ==> (
+                            #[trigger] post.smem_ideal.get(a)) == pre.smem_ideal.get(a)
+                                && post.smem_unpublished_generic.get(a)
+                                == pre.smem_unpublished_generic.get(a))
+                        &&& post == (CtaState {
+                            threads: post.threads,
+                            smem: post.smem,
+                            smem_ideal: post.smem_ideal,
+                            smem_last_write: next_last_write,
+                            smem_last_reads: next_last_reads,
+                            smem_tma_sync: next_tma_sync,
+                            smem_unpublished_generic: post.smem_unpublished_generic,
+                            vclock: next_vclock,
+                            tma_acquired: next_acq,
+                            wgmma_unfenced_f: next_unf_f,
+                            wgmma_unfenced_r: next_unf_r,
+                            ..pre
+                        })
+                    },
+                    KernelInst::MmaSyncBf16M16N8K16 { d_f4, .. } => {
+                        let r = crate::warp::r_bank(w_pre);
+                        let f = crate::warp::f_bank(w_pre);
+                        let arch = contexts[leader].target_arch;
+                        let ord = pre.mma_ordinal[g];
+                        let w_writes = Seq::new(
+                            32,
+                            |lane: int|
+                                Seq::new(
+                                    4,
+                                    |i: int|
+                                        {
+                                            let (row, col) = crate::fragments::cd_coord(lane, i);
+                                            let dot = crate::fragments::mma_dot(
+                                                inst,
+                                                r,
+                                                f,
+                                                row,
+                                                col,
+                                            );
+                                            let word = resolve_bf16_dot(
+                                                dot,
+                                                arch,
+                                                (svc.mma_choices)(c, g, ord, row, col),
+                                            )->Some_0;
+                                            (d_f4[i], word)
+                                        },
+                                ),
+                        );
+                        &&& crate::warp::warp_ready(lines, w_pre)
+                        &&& crate::fragments::mma_operands(inst, r, f)
+                        &&& (forall|row: int, col: int|
+                            0 <= row < 16 && 0 <= col < 8 ==> #[trigger] resolve_bf16_dot(
+                                crate::fragments::mma_dot(inst, r, f, row, col),
+                                arch,
+                                (svc.mma_choices)(c, g, ord, row, col),
+                            ) is Some)
+                        &&& w_post == crate::warp::commit(w_pre, w_writes)
+                        &&& warp_mma::ideal_inputs(inst, w_ws, w_packed)
+                        &&& w_iv_post == warp_mma::ideal_commit(inst, w_ws, w_packed)
+                        &&& post == (CtaState {
+                            threads: post.threads,
+                            ideal_regs: post.ideal_regs,
+                            vclock: next_vclock,
+                            tma_acquired: next_acq,
+                            wgmma_unfenced_f: next_unf_f,
+                            wgmma_unfenced_r: next_unf_r,
+                            mma_ordinal: pre.mma_ordinal.update(g, ord + 1),
+                            ..pre
+                        })
+                    },
+                    _ => false,
+                }
             },
             _ => false,
         }
     }
 }
 
+pub open spec fn wgmma_n_dim(inst: KernelInst) -> int {
+    match inst {
+        KernelInst::WgmmaMmaAsyncSsBf16 { n_dim, .. }
+        | KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, .. } => n_dim as int,
+        _ => 0,
+    }
+}
+
+pub open spec fn wgmma_d_regs(inst: KernelInst) -> Seq<RegF32> {
+    match inst {
+        KernelInst::WgmmaMmaAsyncSsBf16 { d_regs, .. }
+        | KernelInst::WgmmaMmaAsyncRsBf16 { d_regs, .. } => d_regs@,
+        _ => Seq::empty(),
+    }
+}
+
+pub open spec fn wgmma_scale_d(inst: KernelInst) -> bool {
+    match inst {
+        KernelInst::WgmmaMmaAsyncSsBf16 { scale_d, .. }
+        | KernelInst::WgmmaMmaAsyncRsBf16 { scale_d, .. } => scale_d,
+        _ => false,
+    }
+}
+
+pub open spec fn wgmma_desc_b(inst: KernelInst) -> Reg64 {
+    match inst {
+        KernelInst::WgmmaMmaAsyncSsBf16 { desc_b, .. }
+        | KernelInst::WgmmaMmaAsyncRsBf16 { desc_b, .. } => desc_b,
+        _ => Reg64 { id: 0 },
+    }
+}
+
 #[verifier::opaque]
 pub open spec fn cta_step_warpgroup(
     l: &CoreLaunch,
+    svc: AsyncService,
+    c: int,
     place: Placement,
     lines: Seq<FlatPtxLine>,
     pre: CtaState,
@@ -1456,227 +2529,403 @@ pub open spec fn cta_step_warpgroup(
 ) -> bool {
     let n = pre.threads.len();
     0 <= g && 128 * g + 128 <= n && pc < lines.len() && {
-        let wg_pre = pre.threads.subrange(128 * g, 128 * g + 128);
-        let wg_post = post.threads.subrange(128 * g, 128 * g + 128);
+        let leader = 128 * g;
+        let wg_pre = pre.threads.subrange(leader, leader + 128);
         let halves = smem_halves(pre.smem);
-        &&& (forall|t: int| 0 <= t < 128 ==> (#[trigger] wg_pre[t]).pc == pc)
+        let vc_wg = vclock_join_range(pre.vclock, leader, leader + 128, n);
+        let acq_wg = tma_acq_join_range(pre.tma_acquired, leader, leader + 128);
+        let clk_wg = vc_wg[leader] + 1;
+        let vc_after = vc_wg.update(leader, clk_wg);
+        let next_vclock = Seq::new(
+            n,
+            |t: int|
+                if leader <= t < leader + 128 {
+                    vc_after
+                } else {
+                    pre.vclock[t]
+                },
+        );
+        let next_acq = Seq::new(
+            n,
+            |t: int|
+                if leader <= t < leader + 128 {
+                    acq_wg
+                } else {
+                    pre.tma_acquired[t]
+                },
+        );
+        let adv_threads = Seq::new(
+            n,
+            |t: int|
+                if leader <= t < leader + 128 {
+                    spec_with_pc(pre.threads[t], pc + 1)
+                } else {
+                    pre.threads[t]
+                },
+        );
         &&& (forall|t: int|
-            0 <= t < n && !(128 * g <= t < 128 * g + 128) ==> (#[trigger] post.threads[t])
-                == pre.threads[t] && post.ideal_regs[t] == pre.ideal_regs[t])
-        &&& post.packed_regs == pre.packed_regs
-        &&& post.events == pre.events && post.smem == pre.smem
-        &&& post.smem_ideal == pre.smem_ideal
-        &&& post.barriers == pre.barriers && post.barrier_published == pre.barrier_published
-        &&& post.consumer_cursor == pre.consumer_cursor
-        &&& post.pending_loads == pre.pending_loads && post.pending_stores == pre.pending_stores
-        &&& post.next_bulk_group == pre.next_bulk_group
-        &&& post.retired_bulk_groups == pre.retired_bulk_groups
-        &&& post.bar_epoch == pre.bar_epoch && post.global_ideal == pre.global_ideal
+            0 <= t < 128 ==> (#[trigger] wg_pre[t]).pc == pc && pre.wg_branch_history[leader + t]
+                == pre.wg_branch_history[leader])
         &&& match lines[pc as int] {
-            FlatPtxLine::Inst { inst } if inst is WgmmaFence || inst is WgmmaCommitGroup
-                || inst is WgmmaWaitGroup => {
-                &&& wgmma_qualified(inst)
-                &&& (forall|t: int|
-                    0 <= t < 128 ==> (#[trigger] wg_post[t]) == spec_with_pc(wg_pre[t], pc + 1))
-                &&& post.ideal_regs == pre.ideal_regs
-                &&& post.wgmma_history == pre.wgmma_history.update(
+            FlatPtxLine::Inst { inst: KernelInst::WgmmaFence } => {
+                post == (CtaState {
+                    threads: adv_threads,
+                    vclock: next_vclock,
+                    tma_acquired: next_acq,
+                    wgmma_seen_fence: pre.wgmma_seen_fence.update(g, true),
+                    wgmma_unfenced_f: pre.wgmma_unfenced_f.update(g, Set::empty()),
+                    wgmma_unfenced_r: pre.wgmma_unfenced_r.update(g, Set::empty()),
+                    ..pre
+                })
+            },
+            FlatPtxLine::Inst { inst: KernelInst::WgmmaCommitGroup } => {
+                let gid = pre.next_wgmma_group[g];
+                let committed = Seq::new(
+                    pre.pending_wgmmas.len(),
+                    |i: int|
+                        if pre.pending_wgmmas[i].warpgroup == g as nat
+                            && pre.pending_wgmmas[i].group_id is None {
+                            PendingWgmma { group_id: Some(gid), ..pre.pending_wgmmas[i] }
+                        } else {
+                            pre.pending_wgmmas[i]
+                        },
+                );
+                post == (CtaState {
+                    threads: adv_threads,
+                    vclock: next_vclock,
+                    tma_acquired: next_acq,
+                    pending_wgmmas: committed,
+                    next_wgmma_group: pre.next_wgmma_group.update(g, gid + 1),
+                    ..pre
+                })
+            },
+            FlatPtxLine::Inst { inst: KernelInst::WgmmaWaitGroup { max_pending } } => {
+                let cutoff = if pre.next_wgmma_group[g] > max_pending as nat {
+                    (pre.next_wgmma_group[g] - max_pending as nat) as nat
+                } else {
+                    0nat
+                };
+                let retired_threads0 = wgmma_retire_threads(
+                    pre.pending_wgmmas,
                     g,
-                    pre.wgmma_history[g].push(inst),
-                )
+                    cutoff,
+                    pre.threads,
+                );
+                let retired_threads = Seq::new(
+                    n,
+                    |t: int|
+                        if leader <= t < leader + 128 {
+                            spec_with_pc(retired_threads0[t], pc + 1)
+                        } else {
+                            retired_threads0[t]
+                        },
+                );
+                let retired_ideals = wgmma_retire_ideals(
+                    pre.pending_wgmmas,
+                    g,
+                    cutoff,
+                    pre.ideal_regs,
+                );
+                let retired_rows = retired_wgmma_rows(pre.pending_wgmmas, g, cutoff);
+                let remaining = pre.pending_wgmmas.filter(
+                    |p: PendingWgmma| !wgmma_is_retired(p, g, cutoff),
+                );
+                &&& max_pending <= WGMMA_MAX_PENDING
+                &&& post == (CtaState {
+                    threads: retired_threads,
+                    ideal_regs: retired_ideals,
+                    smem_last_reads: record_smem_reads_rows(
+                        pre.smem_last_reads,
+                        retired_rows,
+                        leader as nat,
+                        clk_wg,
+                    ),
+                    vclock: next_vclock,
+                    tma_acquired: next_acq,
+                    pending_wgmmas: remaining,
+                    ..pre
+                })
             },
             FlatPtxLine::Inst { inst: KernelInst::SetMaxNReg { regs, .. } } => {
                 &&& l.target_arch.spec_supports_setmaxnreg()
                 &&& 24 <= regs <= 256 && regs % 8 == 0
-                &&& (forall|t: int|
-                    0 <= t < 128 ==> (#[trigger] wg_post[t]) == spec_with_pc(wg_pre[t], pc + 1))
-                &&& post.ideal_regs == pre.ideal_regs
-                &&& post.wgmma_history == pre.wgmma_history
+                &&& post == (CtaState {
+                    threads: adv_threads,
+                    vclock: next_vclock,
+                    tma_acquired: next_acq,
+                    ..pre
+                })
             },
             FlatPtxLine::Inst { inst } if wgmma_ret::issue(inst) => {
-                let n_dim = match inst {
-                    KernelInst::WgmmaMmaAsyncSsBf16 { n_dim, .. }
-                    | KernelInst::WgmmaMmaAsyncRsBf16 { n_dim, .. } => n_dim as int,
-                    _ => 0,
-                };
-                let d_regs = match inst {
-                    KernelInst::WgmmaMmaAsyncSsBf16 { d_regs, .. }
-                    | KernelInst::WgmmaMmaAsyncRsBf16 { d_regs, .. } => d_regs@,
-                    _ => Seq::empty(),
-                };
-                let scale_d = match inst {
-                    KernelInst::WgmmaMmaAsyncSsBf16 { scale_d, .. }
-                    | KernelInst::WgmmaMmaAsyncRsBf16 { scale_d, .. } => scale_d,
-                    _ => false,
-                };
-                let desc_b = match inst {
-                    KernelInst::WgmmaMmaAsyncSsBf16 { desc_b, .. }
-                    | KernelInst::WgmmaMmaAsyncRsBf16 { desc_b, .. } => desc_b,
-                    _ => Reg64 { id: 0 },
-                };
+                let n_dim = wgmma_n_dim(inst);
+                let d_regs = wgmma_d_regs(inst);
+                let scale_d = wgmma_scale_d(inst);
+                let desc_b = wgmma_desc_b(inst);
                 let wb = spec_current_rd(wg_pre[0], desc_b)->Ok_0;
+                let ord = pre.wgmma_ordinal[g];
+                let d_id_set = regf32_seq_set(d_regs);
+                let a_id_set = match inst {
+                    KernelInst::WgmmaMmaAsyncRsBf16 { a_r4, .. } => Set::empty().insert(
+                        a_r4[0].id,
+                    ).insert(a_r4[1].id).insert(a_r4[2].id).insert(a_r4[3].id),
+                    _ => Set::empty(),
+                };
+                let b_rows = set_int_range(0, 4294967296).filter(
+                    |a: int|
+                        exists|col: int, k: int|
+                            wgmma_desc::coordinate(n_dim, col, k) && #[trigger] general_wgmma_row(
+                                l,
+                                place,
+                                wb,
+                                n_dim,
+                                col,
+                                k,
+                            ) == Some(a),
+                );
+                let smem_rows = match inst {
+                    KernelInst::WgmmaMmaAsyncSsBf16 { desc_a, .. } => {
+                        let wa = spec_current_rd(wg_pre[0], desc_a)->Ok_0;
+                        let a_rows = set_int_range(0, 4294967296).filter(
+                            |a: int|
+                                exists|row: int, k: int|
+                                    wgmma_desc::coordinate(64, row, k)
+                                        && #[trigger] general_wgmma_row(l, place, wa, 64, row, k)
+                                        == Some(a),
+                        );
+                        a_rows.union(b_rows)
+                    },
+                    _ => b_rows,
+                };
                 &&& l.target_arch.spec_supports_wgmma()
                 &&& wgmma_qualified(inst)
                 &&& spec_wgmma_bf16_width(n_dim)
                 &&& d_regs.len() == n_dim / 2
+                &&& pre.wgmma_seen_fence[g]
+                &&& (forall|i: int|
+                    0 <= i < d_regs.len() ==> !pre.wgmma_unfenced_f[g].contains(
+                        (#[trigger] d_regs[i]).id,
+                    ))
                 &&& (forall|i: int, j: int|
                     0 <= i < j < d_regs.len() ==> (#[trigger] d_regs[i]).id != (
                     #[trigger] d_regs[j]).id)
                 &&& (forall|t: int, i: int|
                     #![trigger wg_pre[t], d_regs[i]]
                     0 <= t < 128 && 0 <= i < d_regs.len() ==> d_regs[i].id < wg_pre[t].f.len())
+                &&& (forall|pi: int|
+                    0 <= pi < pre.pending_wgmmas.len() && (
+                    #[trigger] pre.pending_wgmmas[pi]).warpgroup == g as nat ==> (forall|di: int|
+                        0 <= di < d_regs.len() && pre.pending_wgmmas[pi].d_reg_ids.contains(
+                            (#[trigger] d_regs[di]).id,
+                        ) ==> pre.pending_wgmmas[pi].n_dim == n_dim as u32))
                 &&& match inst {
                     KernelInst::WgmmaMmaAsyncSsBf16 { desc_a, trans_a, trans_b, .. } => {
-                        !trans_a && !trans_b && general_wgmma_tile(
+                        !trans_a && !trans_b && general_wgmma_tile_readable(
                             l,
                             place,
                             wg_pre,
-                            pre.pending_loads,
-                            pre.pending_stores,
+                            vc_wg,
+                            acq_wg,
+                            pre,
                             halves,
                             desc_a,
                             64,
                         )
                     },
                     KernelInst::WgmmaMmaAsyncRsBf16 { a_r4, trans_b, .. } => {
-                        !trans_b && (forall|t: int, j: int|
+                        !trans_b && (forall|j: int|
+                            0 <= j < 4 ==> !pre.wgmma_unfenced_r[g].contains(
+                                (#[trigger] a_r4[j]).id,
+                            )) && (forall|t: int, j: int|
                             #![trigger wg_pre[t], a_r4[j]]
                             0 <= t < 128 && 0 <= j < 4 ==> spec_current_r(wg_pre[t], a_r4[j]) is Ok
-                                && warp_mma::packed_pair(pre.packed_regs[128 * g + t], a_r4[j].id))
+                                && warp_mma::packed_pair(pre.packed_regs[leader + t], a_r4[j].id))
                     },
                     _ => false,
                 }
-                &&& general_wgmma_tile(
+                &&& general_wgmma_tile_readable(
                     l,
                     place,
                     wg_pre,
-                    pre.pending_loads,
-                    pre.pending_stores,
+                    vc_wg,
+                    acq_wg,
+                    pre,
                     halves,
                     desc_b,
                     n_dim,
                 )
-                &&& (forall|t: int|
-                    0 <= t < 128 ==> {
-                        let s0 = #[trigger] wg_pre[t];
-                        let s1 = wg_post[t];
-                        &&& s1.pc == pc + 1 && s1.r == s0.r && s1.rd == s0.rd && s1.h == s0.h
-                        &&& s1.p == s0.p && s1.mem == s0.mem
-                        &&& s1.scalar_ordinal == s0.scalar_ordinal
-                        &&& s1.f.len() == s0.f.len()
-                        &&& (forall|id: int|
-                            0 <= id < s0.f.len() && (forall|i: int|
-                                0 <= i < d_regs.len() ==> (#[trigger] d_regs[i]).id != id) ==> (
-                            #[trigger] s1.f[id]) == s0.f[id])
-                        &&& (forall|id: u32|
-                            (forall|i: int|
-                                0 <= i < d_regs.len() ==> (#[trigger] d_regs[i]).id != id) ==> (
-                            #[trigger] post.ideal_regs[128 * g + t].get(id)) == pre.ideal_regs[128
-                                * g + t].get(id))
-                    })
-                &&& (forall|row: int, col: int|
-                    0 <= row < 64 && 0 <= col < n_dim ==> {
-                        let (t, i) = #[trigger] wg::d_slot(row, col);
-                        let d_reg = d_regs[i];
-                        let pre_iv = IdealValues {
-                            regs: pre.ideal_regs[128 * g + t],
-                            words: pre.global_ideal,
-                        };
-                        let a_seq = Seq::new(
-                            16,
-                            |k: int|
-                                match inst {
-                                    KernelInst::WgmmaMmaAsyncSsBf16 { desc_a, .. } => {
-                                        let wa = spec_current_rd(wg_pre[0], desc_a)->Ok_0;
-                                        halves[general_wgmma_half_addr(l, place, wa, 64, row, k)]
-                                    },
-                                    KernelInst::WgmmaMmaAsyncRsBf16 { a_r4, .. } => {
-                                        let (u, j, h) = wg::a_slot(row, k);
-                                        crate::fragments::bf16_half(
-                                            spec_current_r(wg_pre[u], a_r4[j])->Ok_0 as u32,
-                                            h,
-                                        )
-                                    },
-                                    _ => 0u16,
-                                },
-                        );
-                        let b_seq = Seq::new(
-                            16,
-                            |k: int| halves[general_wgmma_half_addr(l, place, wb, n_dim, col, k)],
-                        );
-                        let c_bits = if scale_d {
-                            spec_current_f(wg_pre[t], d_reg)->Ok_0 as u32
-                        } else {
-                            0u32
-                        };
-                        let c_ideal = if scale_d {
-                            ideal_reg(wg_pre[t], pre_iv, d_reg)->Some_0
-                        } else {
-                            Cut::point(0real)
-                        };
-                        let dot_ideal = c_ideal.add(
-                            quantity::sum_cuts(
-                                16,
-                                |k: int|
-                                    {
-                                        let ak = match inst {
+                &&& exists|pw: PendingWgmma|
+                    {
+                        &&& pw.warpgroup == g as nat
+                        &&& pw.n_dim == n_dim as u32
+                        &&& pw.group_id is None
+                        &&& pw.smem_rows == smem_rows
+                        &&& pw.d_reg_ids == d_id_set
+                        &&& pw.a_reg_ids == a_id_set
+                        &&& pw.result_words.len() == 128
+                        &&& pw.result_ideals.len() == 128
+                        &&& (forall|t: int|
+                            0 <= t < 128 ==> (#[trigger] pw.result_words[t]).dom() == d_id_set && (
+                            #[trigger] pw.result_ideals[t]).dom() == d_id_set)
+                        &&& (forall|row: int, col: int|
+                            0 <= row < 64 && 0 <= col < n_dim ==> {
+                                let (t, i) = #[trigger] wg::d_slot(row, col);
+                                let d_reg = d_regs[i];
+                                let pre_iv = IdealValues {
+                                    regs: pre.ideal_regs[leader + t],
+                                    words: pre.global_ideal,
+                                };
+                                let a_seq = Seq::new(
+                                    16,
+                                    |k: int|
+                                        match inst {
                                             KernelInst::WgmmaMmaAsyncSsBf16 { desc_a, .. } => {
                                                 let wa = spec_current_rd(wg_pre[0], desc_a)->Ok_0;
-                                                smem_ideal_value(
+                                                halves[general_wgmma_half_addr(
+                                                    l,
+                                                    place,
+                                                    wa,
+                                                    64,
+                                                    row,
+                                                    k,
+                                                )]
+                                            },
+                                            KernelInst::WgmmaMmaAsyncRsBf16 { a_r4, .. } => {
+                                                let (u, j, h) = wg::a_slot(row, k);
+                                                crate::fragments::bf16_half(
+                                                    spec_current_r(wg_pre[u], a_r4[j])->Ok_0 as u32,
+                                                    h,
+                                                )
+                                            },
+                                            _ => 0u16,
+                                        },
+                                );
+                                let b_seq = Seq::new(
+                                    16,
+                                    |k: int|
+                                        halves[general_wgmma_half_addr(
+                                            l,
+                                            place,
+                                            wb,
+                                            n_dim,
+                                            col,
+                                            k,
+                                        )],
+                                );
+                                let (c_ok, c_bits, c_ideal_opt) = match wgmma_latest_pending(
+                                    pre.pending_wgmmas,
+                                    g,
+                                    d_reg.id,
+                                ) {
+                                    Some(prev_pw) => (
+                                        prev_pw.result_words[t].dom().contains(d_reg.id)
+                                            && prev_pw.result_ideals[t].dom().contains(d_reg.id),
+                                        if prev_pw.result_words[t].dom().contains(d_reg.id) {
+                                            prev_pw.result_words[t][d_reg.id] as u32
+                                        } else {
+                                            0u32
+                                        },
+                                        prev_pw.result_ideals[t].get(d_reg.id),
+                                    ),
+                                    None => (
+                                        spec_current_f(wg_pre[t], d_reg) is Ok,
+                                        match spec_current_f(wg_pre[t], d_reg) {
+                                            Ok(v) => v as u32,
+                                            Err(_) => 0u32,
+                                        },
+                                        ideal_reg(wg_pre[t], pre_iv, d_reg),
+                                    ),
+                                };
+                                let acc_bits = if scale_d {
+                                    c_bits
+                                } else {
+                                    0u32
+                                };
+                                let acc_ideal = if scale_d {
+                                    c_ideal_opt->Some_0
+                                } else {
+                                    Cut::point(0real)
+                                };
+                                let dot_ideal = acc_ideal.add(
+                                    quantity::sum_cuts(
+                                        16,
+                                        |k: int|
+                                            {
+                                                let ak = match inst {
+                                                    KernelInst::WgmmaMmaAsyncSsBf16 {
+                                                        desc_a,
+                                                        ..
+                                                    } => {
+                                                        let wa = spec_current_rd(
+                                                            wg_pre[0],
+                                                            desc_a,
+                                                        )->Ok_0;
+                                                        smem_ideal_typed(
+                                                            Storage::Bf16,
+                                                            pre.smem_ideal,
+                                                            general_wgmma_half_addr(
+                                                                l,
+                                                                place,
+                                                                wa,
+                                                                64,
+                                                                row,
+                                                                k,
+                                                            ),
+                                                        )->Some_0
+                                                    },
+                                                    KernelInst::WgmmaMmaAsyncRsBf16 {
+                                                        a_r4,
+                                                        ..
+                                                    } => {
+                                                        let (u, j, h) = wg::a_slot(row, k);
+                                                        pre.packed_regs[leader + u][(a_r4[j].id, h)]
+                                                    },
+                                                    _ => Cut::point(0real),
+                                                };
+                                                let bk = smem_ideal_typed(
                                                     Storage::Bf16,
-                                                    pre.smem,
                                                     pre.smem_ideal,
                                                     general_wgmma_half_addr(
                                                         l,
                                                         place,
-                                                        wa,
-                                                        64,
-                                                        row,
+                                                        wb,
+                                                        n_dim,
+                                                        col,
                                                         k,
                                                     ),
-                                                )
+                                                )->Some_0;
+                                                ak.mul(bk)
                                             },
-                                            KernelInst::WgmmaMmaAsyncRsBf16 { a_r4, .. } => {
-                                                let (u, j, h) = wg::a_slot(row, k);
-                                                pre.packed_regs[128 * g + u][(a_r4[j].id, h)]
-                                            },
-                                            _ => Cut::point(0real),
-                                        };
-                                        let bk = smem_ideal_value(
-                                            Storage::Bf16,
-                                            pre.smem,
-                                            pre.smem_ideal,
-                                            general_wgmma_half_addr(l, place, wb, n_dim, col, k),
-                                        );
-                                        ak.mul(bk)
-                                    },
-                            ),
-                        );
-                        &&& (scale_d ==> spec_current_f(wg_pre[t], d_reg) is Ok && ideal_reg(
-                            wg_pre[t],
-                            pre_iv,
-                            d_reg,
-                        ) is Some)
-                        &&& spec_current_f(wg_post[t], d_reg) matches Ok(out_word) && (Bf16Dot {
-                            a: a_seq,
-                            b: b_seq,
-                            c: c_bits,
-                        }).permits(l.target_arch, out_word as u32)
-                        &&& post.ideal_regs[128 * g + t].get(d_reg.id) == Some(dot_ideal)
-                    })
-                &&& post.wgmma_history == pre.wgmma_history.update(
-                    g,
-                    pre.wgmma_history[g].push(inst),
-                )
+                                    ),
+                                );
+                                let dot = Bf16Dot { a: a_seq, b: b_seq, c: acc_bits };
+                                let resolved = resolve_bf16_dot(
+                                    dot,
+                                    l.target_arch,
+                                    (svc.wgmma_choices)(c, g, ord, row, col),
+                                );
+                                &&& (scale_d ==> c_ok && c_ideal_opt is Some)
+                                &&& resolved is Some
+                                &&& pw.result_words[t][d_reg.id] == resolved->Some_0 as int
+                                &&& pw.result_ideals[t][d_reg.id] == dot_ideal
+                            })
+                        &&& post == (CtaState {
+                            threads: adv_threads,
+                            vclock: next_vclock,
+                            tma_acquired: next_acq,
+                            pending_wgmmas: #[trigger] pre.pending_wgmmas.push(pw),
+                            wgmma_ordinal: pre.wgmma_ordinal.update(g, ord + 1),
+                            ..pre
+                        })
+                    }
             },
             _ => false,
         }
     }
 }
 
-/// One valid architectural transition of `CtaState` fetching actual lines of
-/// `kernel_lines(p)` or servicing a positive chunk of an outstanding TMA transfer.
+/// One valid single-thread architectural transition for thread `t` in a CTA.
 #[verifier::opaque]
-pub open spec fn cta_step(
+pub open spec fn cta_step_single_thread(
     s: &OpSpec,
     l: &CoreLaunch,
     inp: &InputState,
@@ -1685,83 +2934,148 @@ pub open spec fn cta_step(
     contexts: Seq<ThreadContext>,
     pre: CtaState,
     post: CtaState,
+    t: int,
 ) -> bool {
     let n = contexts.len();
-    &&& pre.threads.len() == n && post.threads.len() == n
-    &&& pre.ideal_regs.len() == n && post.ideal_regs.len() == n
-    &&& pre.packed_regs.len() == n && post.packed_regs.len() == n
-    &&& pre.events.len() == n && post.events.len() == n
-    &&& pre.consumer_cursor.len() == n && post.consumer_cursor.len() == n
-    &&& pre.wgmma_history.len() == n / 128 && post.wgmma_history.len() == n / 128
-    &&& pre.bar_epoch.len() == n && post.bar_epoch.len() == n
-    &&& (
-    // (a) Ordinary single-thread instruction (`operational::spec_step`)
-    (exists|t: int|
-        0 <= t < n && {
-            let th = #[trigger] pre.threads[t];
-            let ctx = contexts[t];
-            let step_idx = pre.events[t].len();
-            match spec_step(lines, ctx, th) {
-                StepOutcome::Next(next_th) => {
-                    let ev = spec_step_mem_event(lines, ctx, th, step_idx);
-                    let next_ev = match ev {
-                        Some(e) => pre.events[t].push(e),
-                        None => pre.events[t],
-                    };
-                    let pre_ideal = IdealValues {
-                        regs: pre.ideal_regs[t],
-                        words: pre.global_ideal,
-                    };
-                    let next_ideal = match lines[th.pc as int] {
-                        FlatPtxLine::Inst { inst } => ideal_transfer(inst, th, pre_ideal),
-                        _ => Some(pre_ideal),
-                    };
-                    match next_ideal {
-                        Some(v) => post == (CtaState {
-                            threads: pre.threads.update(t, next_th),
-                            ideal_regs: pre.ideal_regs.update(t, v.regs),
-                            events: pre.events.update(t, next_ev),
-                            global_ideal: v.words,
-                            ..pre
-                        }),
-                        None => false,
-                    }
-                },
-                _ => false,
-            }
+    0 <= t < n && {
+        let th = pre.threads[t];
+        let ctx = contexts[t];
+        let step_idx = pre.events[t].len();
+        // (a) Ordinary single-thread instruction (`operational::spec_step`)
+        (match spec_step(lines, ctx, th) {
+            StepOutcome::Next(next_th) => {
+                let ev = spec_step_mem_event(lines, ctx, th, step_idx);
+                let next_ev = match ev {
+                    Some(e) => pre.events[t].push(e),
+                    None => pre.events[t],
+                };
+                let pre_ideal = IdealValues { regs: pre.ideal_regs[t], words: pre.global_ideal };
+                let next_ideal = match lines[th.pc as int] {
+                    FlatPtxLine::Inst { inst } => ideal_transfer(inst, th, pre_ideal),
+                    _ => Some(pre_ideal),
+                };
+                let hazard_ok = match lines[th.pc as int] {
+                    FlatPtxLine::Inst { inst } => wgmma_reg_hazard_free(
+                        pre.pending_wgmmas,
+                        t,
+                        inst,
+                    ),
+                    _ => true,
+                };
+                let next_packed = match lines[th.pc as int] {
+                    FlatPtxLine::Inst { inst } => match inst_dst_r(inst) {
+                        Some(id) => pre.packed_regs.update(
+                            t,
+                            clear_packed_reg(pre.packed_regs[t], id),
+                        ),
+                        None => pre.packed_regs,
+                    },
+                    _ => pre.packed_regs,
+                };
+                let next_unf_f = match lines[th.pc as int] {
+                    FlatPtxLine::Inst { inst } => mark_unfenced_f(pre.wgmma_unfenced_f, t, inst),
+                    _ => pre.wgmma_unfenced_f,
+                };
+                let next_unf_r = match lines[th.pc as int] {
+                    FlatPtxLine::Inst { inst } => mark_unfenced_r(pre.wgmma_unfenced_r, t, inst),
+                    _ => pre.wgmma_unfenced_r,
+                };
+                let (next_bhist, next_whist, next_wghist) = match lines[th.pc as int] {
+                    FlatPtxLine::BranchIf { pred, negated, .. } => {
+                        let taken = match spec_current_p(th, pred) {
+                            Ok(v) => if negated {
+                                !v
+                            } else {
+                                v
+                            },
+                            Err(_) => false,
+                        };
+                        (
+                            record_branch_history(
+                                lines,
+                                pre.block_branch_history,
+                                t,
+                                th.pc,
+                                taken,
+                                CollectiveScope::Block,
+                            ),
+                            record_branch_history(
+                                lines,
+                                pre.warp_branch_history,
+                                t,
+                                th.pc,
+                                taken,
+                                CollectiveScope::Warp,
+                            ),
+                            record_branch_history(
+                                lines,
+                                pre.wg_branch_history,
+                                t,
+                                th.pc,
+                                taken,
+                                CollectiveScope::Warpgroup,
+                            ),
+                        )
+                    },
+                    _ => (pre.block_branch_history, pre.warp_branch_history, pre.wg_branch_history),
+                };
+                hazard_ok && match next_ideal {
+                    Some(v) => post == (CtaState {
+                        threads: pre.threads.update(t, next_th),
+                        ideal_regs: pre.ideal_regs.update(t, v.regs),
+                        packed_regs: next_packed,
+                        events: pre.events.update(t, next_ev),
+                        wgmma_unfenced_f: next_unf_f,
+                        wgmma_unfenced_r: next_unf_r,
+                        block_branch_history: next_bhist,
+                        warp_branch_history: next_whist,
+                        wg_branch_history: next_wghist,
+                        global_ideal: v.words,
+                        ..pre
+                    }),
+                    None => false,
+                }
+            },
+            _ => false,
         })
-    // (b) Shared symbol address (`SmemBase`), TensorMap parameter (`LoadParamTensorMap`),
-    //     or packed BF16 conversion (`CvtRnBf16x2F32`)
-     || (exists|t: int|
-        0 <= t < n && {
-            let th = #[trigger] pre.threads[t];
-            th.pc < lines.len() && match lines[th.pc as int] {
-                FlatPtxLine::Inst {
-                    inst: KernelInst::SmemBase { dst_r, region_id },
-                } => match placement::general_binding(l, place, region_id) {
+        // (b) Shared symbol address (`SmemBase`), TensorMap parameter (`LoadParamTensorMap`),
+        //     packed BF16 conversion (`CvtRnBf16x2F32`), fences, `mbarrier`, and TMA issue/wait
+         || (th.pc < lines.len() && match lines[th.pc as int] {
+            FlatPtxLine::Inst { inst } => wgmma_reg_hazard_free(pre.pending_wgmmas, t, inst)
+                && match inst {
+                KernelInst::SmemBase { dst_r, region_id } => match placement::general_binding(
+                    l,
+                    place,
+                    region_id,
+                ) {
                     Some(r) => dst_r.id < th.r.len() && post == (CtaState {
                         threads: pre.threads.update(
                             t,
                             spec_with_pc(spec_set_r(th, dst_r.id, r.base as int), th.pc + 1),
                         ),
+                        packed_regs: pre.packed_regs.update(
+                            t,
+                            clear_packed_reg(pre.packed_regs[t], dst_r.id),
+                        ),
+                        wgmma_unfenced_r: mark_unfenced_r(pre.wgmma_unfenced_r, t, inst),
                         ..pre
                     }),
                     None => false,
                 },
-                FlatPtxLine::Inst { inst: KernelInst::LoadParamTensorMap { dst_rd, param_id } } => {
-                    contexts[t].params_u64.dom().contains(param_id) && dst_rd.id < th.rd.len()
-                        && post == (CtaState {
+                KernelInst::LoadParamTensorMap { dst_rd, param_id } => {
+                    ctx.params_u64.dom().contains(param_id) && dst_rd.id < th.rd.len() && post == (
+                    CtaState {
                         threads: pre.threads.update(
                             t,
                             spec_with_pc(
-                                spec_set_rd(th, dst_rd.id, contexts[t].params_u64[param_id] as int),
+                                spec_set_rd(th, dst_rd.id, ctx.params_u64[param_id] as int),
                                 th.pc + 1,
                             ),
                         ),
                         ..pre
                     })
                 },
-                FlatPtxLine::Inst { inst: KernelInst::CvtRnBf16x2F32 { dst_r, hi_f, lo_f } } => {
+                KernelInst::CvtRnBf16x2F32 { dst_r, hi_f, lo_f } => {
                     let pre_iv = IdealValues { regs: pre.ideal_regs[t], words: pre.global_ideal };
                     match (
                         spec_current_f(th, hi_f),
@@ -1770,15 +3084,21 @@ pub open spec fn cta_step(
                         ideal_reg(th, pre_iv, lo_f),
                     ) {
                         (Ok(hi_b), Ok(lo_b), Some(hi_c), Some(lo_c)) if dst_r.id < th.r.len() => {
-                            exists|word: int| #[trigger]
-                                hw_scalar::cvt_rn_bf16x2_f32(
-                                    contexts[t].target_arch,
-                                    hi_b,
-                                    lo_b,
-                                ).allows(word) && post == (CtaState {
+                            let profile = hw_scalar::cvt_rn_bf16x2_f32(ctx.target_arch, hi_b, lo_b);
+                            match crate::operational::scalar::spec_resolve_scalar(
+                                profile,
+                                (ctx.scalar_choices)(th.scalar_ordinal),
+                            ) {
+                                Ok(word) => post == (CtaState {
                                     threads: pre.threads.update(
                                         t,
-                                        spec_with_pc(spec_set_r(th, dst_r.id, word), th.pc + 1),
+                                        ThreadState {
+                                            scalar_ordinal: th.scalar_ordinal + 1,
+                                            ..spec_with_pc(
+                                                spec_set_r(th, dst_r.id, word),
+                                                th.pc + 1,
+                                            )
+                                        },
                                     ),
                                     packed_regs: pre.packed_regs.update(
                                         t,
@@ -1787,102 +3107,160 @@ pub open spec fn cta_step(
                                             hi_c,
                                         ),
                                     ),
+                                    wgmma_unfenced_f: mark_unfenced_f(
+                                        pre.wgmma_unfenced_f,
+                                        t,
+                                        inst,
+                                    ),
+                                    wgmma_unfenced_r: mark_unfenced_r(
+                                        pre.wgmma_unfenced_r,
+                                        t,
+                                        inst,
+                                    ),
                                     ..pre
-                                })
+                                }),
+                                Err(_) => false,
+                            }
                         },
                         _ => false,
                     }
                 },
-                _ => false,
-            }
-        })
-    // (c) CTA barrier rendezvous (`BarSync`) requiring unanimous CTA participation at one PC
-     || (exists|pc: nat|
-        pc < lines.len() && lines[pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync })
-            && (forall|t: int|
-            0 <= t < n ==> (#[trigger] pre.threads[t]).pc == pc && pre.bar_epoch[t]
-                == pre.bar_epoch[0]) && post == (CtaState {
-            threads: Seq::new(n, |t: int| spec_with_pc(pre.threads[t], pc + 1)),
-            bar_epoch: Seq::new(n, |t: int| pre.bar_epoch[t] + 1),
-            ..pre
-        }))
-    // (d) Proxy async / init-release fences publishing initialized barriers & shared writes
-     || (exists|t: int|
-        0 <= t < n && {
-            let th = #[trigger] pre.threads[t];
-            th.pc < lines.len() && match lines[th.pc as int] {
-                FlatPtxLine::Inst {
-                    inst: KernelInst::FenceProxyAsyncSharedCta
-                    | KernelInst::FenceMbarrierInitReleaseCluster,
-                } => post == (CtaState {
-                    threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
-                    barrier_published: Map::new(pre.barriers.dom(), |_: int| true),
-                    ..pre
-                }),
-                _ => false,
-            }
-        })
-    // (e) `mbarrier` lifecycle (`MbarrierInit`, `MbarrierArrive`, `MbarrierArriveExpectTx`, `MbarrierWaitParity`)
-     || (exists|t: int|
-        0 <= t < n && {
-            let th = #[trigger] pre.threads[t];
-            th.pc < lines.len() && match lines[th.pc as int] {
-                FlatPtxLine::Inst {
-                    inst: KernelInst::MbarrierInit { target, expected_arrivals },
-                } => match resolve_mbar_target(l, place, th, target) {
-                    Some(addr) => 0 < expected_arrivals <= 1048575 && !pre.barriers.dom().contains(
-                        addr,
-                    ) && post == (CtaState {
+                KernelInst::FenceMbarrierInitReleaseCluster => {
+                    let clk = pre.vclock[t][t] + 1;
+                    post == (CtaState {
+                        threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
+                        barrier_released: next_barrier_released(pre, t),
+                        barrier_release_clock: next_barrier_release_clock(pre, t, clk),
+                        vclock: pre.vclock.update(t, vclock_tick(pre.vclock[t], t)),
+                        ..pre
+                    })
+                },
+                KernelInst::FenceProxyAsyncSharedCta => {
+                    let clk = pre.vclock[t][t] + 1;
+                    let next_unpub = Map::new(
+                        pre.smem_unpublished_generic.dom().filter(
+                            |a: int| pre.smem_unpublished_generic[a] != t as nat,
+                        ),
+                        |a: int| pre.smem_unpublished_generic[a],
+                    );
+                    post == (CtaState {
+                        threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
+                        smem_unpublished_generic: next_unpub,
+                        barrier_released: next_barrier_released(pre, t),
+                        barrier_release_clock: next_barrier_release_clock(pre, t, clk),
+                        vclock: pre.vclock.update(t, vclock_tick(pre.vclock[t], t)),
+                        ..pre
+                    })
+                },
+                KernelInst::MbarrierInit { target, expected_arrivals } => match resolve_mbar_target(
+                    l,
+                    place,
+                    th,
+                    target,
+                ) {
+                    Some(addr) => 0 < expected_arrivals <= 1048575 && (forall|mb: int| #[trigger]
+                        pre.barriers.dom().contains(mb) ==> !spans_overlap(mb, 8, addr, 8)) && (
+                    forall|a: int|
+                        addr <= a < addr + 8 ==> !(#[trigger] pre.smem.dom().contains(a)))
+                        && smem_free_of_pending_loads(pre.pending_loads, addr, 8)
+                        && smem_free_of_unread_stores(pre.pending_stores, addr, 8)
+                        && smem_free_of_pending_wgmma(pre.pending_wgmmas, addr, 8) && post == (
+                    CtaState {
                         threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
                         barriers: pre.barriers.insert(
                             addr,
                             phase::start(addr, expected_arrivals as nat),
                         ),
-                        barrier_published: pre.barrier_published.insert(addr, false),
+                        barrier_init_owner: pre.barrier_init_owner.insert(addr, t as nat),
+                        barrier_released: pre.barrier_released.insert(addr, false),
+                        wgmma_unfenced_r: mark_unfenced_r(pre.wgmma_unfenced_r, t, inst),
                         ..pre
                     }),
                     None => false,
                 },
-                FlatPtxLine::Inst {
-                    inst: KernelInst::MbarrierArrive { target },
-                } => match resolve_mbar_target(l, place, th, target) {
-                    Some(addr) if pre.barriers.dom().contains(addr) => match phase::change(
-                        pre.barriers[addr],
-                        phase::Change::Arrive(0),
-                    ) {
-                        Some(next_b) => post == (CtaState {
-                            threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
-                            barriers: pre.barriers.insert(addr, next_b),
-                            ..pre
-                        }),
-                        None => false,
+                KernelInst::MbarrierArrive { target } => match resolve_mbar_target(
+                    l,
+                    place,
+                    th,
+                    target,
+                ) {
+                    Some(addr) if barrier_visible_to(pre, t, addr) => {
+                        let epoch = pre.barriers[addr].generation;
+                        let key = (addr, epoch);
+                        let prev_pvc = if pre.barrier_phase_vclock.dom().contains(key) {
+                            pre.barrier_phase_vclock[key]
+                        } else {
+                            Seq::new(n, |_: int| 0nat)
+                        };
+                        let prev_pacq = if pre.barrier_phase_tma.dom().contains(key) {
+                            pre.barrier_phase_tma[key]
+                        } else {
+                            Map::empty()
+                        };
+                        match phase::change(pre.barriers[addr], phase::Change::Arrive(0)) {
+                            Some(next_b) => post == (CtaState {
+                                threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
+                                barriers: pre.barriers.insert(addr, next_b),
+                                barrier_phase_vclock: pre.barrier_phase_vclock.insert(
+                                    key,
+                                    vclock_max_two(prev_pvc, pre.vclock[t]),
+                                ),
+                                barrier_phase_tma: pre.barrier_phase_tma.insert(
+                                    key,
+                                    map_max_nat(prev_pacq, pre.tma_acquired[t]),
+                                ),
+                                vclock: pre.vclock.update(t, vclock_tick(pre.vclock[t], t)),
+                                wgmma_unfenced_r: mark_unfenced_r(pre.wgmma_unfenced_r, t, inst),
+                                ..pre
+                            }),
+                            None => false,
+                        }
                     },
                     _ => false,
                 },
-                FlatPtxLine::Inst {
-                    inst: KernelInst::MbarrierArriveExpectTx { target, tx_bytes },
+                KernelInst::MbarrierArriveExpectTx {
+                    target,
+                    tx_bytes,
                 } => match resolve_mbar_target(l, place, th, target) {
-                    Some(addr) if pre.barriers.dom().contains(addr) && tx_bytes
-                        <= 1048575 => match phase::change(
-                        pre.barriers[addr],
-                        phase::Change::Arrive(tx_bytes),
-                    ) {
-                        Some(next_b) => post == (CtaState {
-                            threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
-                            barriers: pre.barriers.insert(addr, next_b),
-                            ..pre
-                        }),
-                        None => false,
+                    Some(addr) if barrier_visible_to(pre, t, addr) && tx_bytes <= 1048575 => {
+                        let epoch = pre.barriers[addr].generation;
+                        let key = (addr, epoch);
+                        let prev_pvc = if pre.barrier_phase_vclock.dom().contains(key) {
+                            pre.barrier_phase_vclock[key]
+                        } else {
+                            Seq::new(n, |_: int| 0nat)
+                        };
+                        let prev_pacq = if pre.barrier_phase_tma.dom().contains(key) {
+                            pre.barrier_phase_tma[key]
+                        } else {
+                            Map::empty()
+                        };
+                        match phase::change(pre.barriers[addr], phase::Change::Arrive(tx_bytes)) {
+                            Some(next_b) => post == (CtaState {
+                                threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
+                                barriers: pre.barriers.insert(addr, next_b),
+                                barrier_phase_vclock: pre.barrier_phase_vclock.insert(
+                                    key,
+                                    vclock_max_two(prev_pvc, pre.vclock[t]),
+                                ),
+                                barrier_phase_tma: pre.barrier_phase_tma.insert(
+                                    key,
+                                    map_max_nat(prev_pacq, pre.tma_acquired[t]),
+                                ),
+                                vclock: pre.vclock.update(t, vclock_tick(pre.vclock[t], t)),
+                                wgmma_unfenced_r: mark_unfenced_r(pre.wgmma_unfenced_r, t, inst),
+                                ..pre
+                            }),
+                            None => false,
+                        }
                     },
                     _ => false,
                 },
-                FlatPtxLine::Inst {
-                    inst: KernelInst::MbarrierWaitParity { target, parity, pred },
-                } => match (
+                KernelInst::MbarrierWaitParity { target, parity, pred } => match (
                     resolve_mbar_target(l, place, th, target),
                     grouped::barrier::transaction::resolve_parity(th, parity),
                 ) {
-                    (Some(addr), Some(bit)) if pre.barriers.dom().contains(addr) && pred.id
+                    (Some(addr), Some(bit)) if barrier_visible_to(pre, t, addr) && pred.id
                         < th.p.len() => {
                         let b = pre.barriers[addr];
                         let cursor = if pre.consumer_cursor[t].dom().contains(addr) {
@@ -1890,7 +3268,9 @@ pub open spec fn cta_step(
                         } else {
                             0nat
                         };
-                        phase::waiting_for(b, cursor, bit) && (post == mbar_wait_post(
+                        let init_empty_poll = cursor == 0 && b.generation == 0 && bit == 1;
+                        (init_empty_poll || phase::waiting_for(b, cursor, bit)) && (post
+                            == mbar_wait_post(
                             pre,
                             t,
                             th,
@@ -1898,6 +3278,8 @@ pub open spec fn cta_step(
                             addr,
                             b,
                             cursor,
+                            init_empty_poll,
+                            inst,
                             false,
                         ) || (phase::parity_passes(b, bit) && post == mbar_wait_post(
                             pre,
@@ -1907,22 +3289,14 @@ pub open spec fn cta_step(
                             addr,
                             b,
                             cursor,
+                            init_empty_poll,
+                            inst,
                             true,
                         )))
                     },
                     _ => false,
                 },
-                _ => false,
-            }
-        })
-    // (f) Issue TMA G2S load / S2G store and bulk commit/wait group
-     || (exists|t: int|
-        0 <= t < n && {
-            let th = #[trigger] pre.threads[t];
-            th.pc < lines.len() && match lines[th.pc as int] {
-                FlatPtxLine::Inst {
-                    inst: KernelInst::TmaLoadG2S { map_id, desc_rd, dst_smem, coords, mbar },
-                } => {
+                KernelInst::TmaLoadG2S { map_id, desc_rd, dst_smem, coords, mbar } => {
                     &&& map_id < l.tensor_maps@.len()
                     &&& match (
                         spec_current_rd(th, desc_rd),
@@ -1938,7 +3312,7 @@ pub open spec fn cta_step(
                                 coords@.len(),
                                 |k: int| tma_signed_coord(spec_current_r(th, coords@[k])->Ok_0),
                             );
-                            &&& tma_param_holds_map(l, contexts[t], map_id, desc_addr)
+                            &&& tma_param_holds_map(l, ctx, map_id, desc_addr)
                             &&& readable_buffer(s, m.buf_id as int)
                             &&& (forall|k: int|
                                 0 <= k < coords@.len() ==> spec_current_r(
@@ -1953,15 +3327,19 @@ pub open spec fn cta_step(
                             ))
                             &&& smem_span_bound(l, place, smem_addr, bytes)
                             &&& smem_addr % (tma_swizzle_align(m.swizzle) as int) == 0
-                            &&& smem_free_of_pending(
-                                pre.pending_loads,
-                                pre.pending_stores,
-                                smem_addr,
-                                bytes,
-                            )
-                            &&& pre.barriers.dom().contains(mbar_addr)
-                            &&& pre.barrier_published.dom().contains(mbar_addr)
-                            &&& pre.barrier_published[mbar_addr]
+                            &&& smem_free_of_pending_loads(pre.pending_loads, smem_addr, bytes)
+                            &&& smem_free_of_unread_stores(pre.pending_stores, smem_addr, bytes)
+                            &&& smem_free_of_pending_wgmma(pre.pending_wgmmas, smem_addr, bytes)
+                            &&& (forall|a: int|
+                                smem_addr <= a < smem_addr + bytes
+                                    ==> #[trigger] smem_byte_writable(
+                                    pre.vclock[t],
+                                    pre.tma_acquired[t],
+                                    pre,
+                                    a,
+                                    true,
+                                ))
+                            &&& barrier_visible_to(pre, t, mbar_addr)
                             &&& post == (CtaState {
                                 threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
                                 pending_loads: pre.pending_loads.push(
@@ -1977,20 +3355,20 @@ pub open spec fn cta_step(
                                         coords: cvals,
                                     },
                                 ),
+                                wgmma_unfenced_r: mark_unfenced_r(pre.wgmma_unfenced_r, t, inst),
                                 ..pre
                             })
                         },
                         _ => false,
                     }
                 },
-                FlatPtxLine::Inst {
-                    inst: KernelInst::TmaStoreS2G { map_id, desc_rd, coords, src_smem },
-                } => {
+                KernelInst::TmaStoreS2G { map_id, desc_rd, coords, src_smem } => {
                     &&& map_id < l.tensor_maps@.len()
                     &&& match (spec_current_rd(th, desc_rd), spec_current_r(th, src_smem)) {
                         (Ok(desc_addr), Ok(smem_addr)) => {
                             let m = l.tensor_maps@[map_id as int];
                             let d = buffer_dtype_at(s, m.buf_id as int);
+                            let w = element::width(d);
                             let sh = buffer_shape(s, inp, m.buf_id as int);
                             let elems = tma_box_elements(m.box_dims@, m.elem_strides@);
                             let bytes = tma_box_bytes(d, m.box_dims@, m.elem_strides@);
@@ -1998,7 +3376,7 @@ pub open spec fn cta_step(
                                 coords@.len(),
                                 |k: int| tma_signed_coord(spec_current_r(th, coords@[k])->Ok_0),
                             );
-                            &&& tma_param_holds_map(l, contexts[t], map_id, desc_addr)
+                            &&& tma_param_holds_map(l, ctx, map_id, desc_addr)
                             &&& (forall|k: int|
                                 0 <= k < coords@.len() ==> spec_current_r(
                                     th,
@@ -2018,12 +3396,25 @@ pub open spec fn cta_step(
                                 ))
                             &&& smem_span_bound(l, place, smem_addr, bytes)
                             &&& smem_addr % (tma_swizzle_align(m.swizzle) as int) == 0
-                            &&& smem_free_of_pending(
-                                pre.pending_loads,
-                                pre.pending_stores,
-                                smem_addr,
-                                bytes,
-                            )
+                            &&& smem_free_of_pending_loads(pre.pending_loads, smem_addr, bytes)
+                            &&& (forall|a: int|
+                                smem_addr <= a < smem_addr + bytes
+                                    ==> #[trigger] smem_byte_readable(
+                                    pre.vclock[t],
+                                    pre.tma_acquired[t],
+                                    pre,
+                                    a,
+                                    true,
+                                ))
+                            &&& (forall|k: int|
+                                0 <= k < elems ==> {
+                                    let phys = #[trigger] tma_swizzle_addr(
+                                        smem_addr + k * (w as int),
+                                        m.swizzle,
+                                    );
+                                    smem_addr <= phys && phys + w <= smem_addr + bytes
+                                        && smem_ideal_typed(d, pre.smem_ideal, phys) is Some
+                                })
                             &&& post == (CtaState {
                                 threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
                                 pending_stores: pre.pending_stores.push(
@@ -2035,15 +3426,19 @@ pub open spec fn cta_step(
                                         total_bytes: bytes,
                                         coords: cvals,
                                         group_id: None,
+                                        smem_read_done: false,
+                                        snapshot_bytes: Seq::empty(),
+                                        snapshot_ideals: Seq::empty(),
                                     },
                                 ),
+                                wgmma_unfenced_r: mark_unfenced_r(pre.wgmma_unfenced_r, t, inst),
                                 ..pre
                             })
                         },
                         _ => false,
                     }
                 },
-                FlatPtxLine::Inst { inst: KernelInst::BulkCommitGroup } => post == (CtaState {
+                KernelInst::BulkCommitGroup => post == (CtaState {
                     threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
                     pending_stores: Seq::new(
                         pre.pending_stores.len(),
@@ -2060,19 +3455,78 @@ pub open spec fn cta_step(
                     next_bulk_group: pre.next_bulk_group + 1,
                     ..pre
                 }),
-                FlatPtxLine::Inst {
-                    inst: KernelInst::BulkWaitGroup { max_pending, read_only },
-                } => {
-                    max_pending <= 7 && (read_only || pre.next_bulk_group - pre.retired_bulk_groups
-                        <= max_pending as nat) && post == (CtaState {
+                KernelInst::BulkWaitGroup { max_pending, read_only } => {
+                    max_pending <= 7 && bulk_wait_ready(
+                        pre.pending_stores,
+                        pre.next_bulk_group,
+                        max_pending,
+                        read_only,
+                    ) && post == (CtaState {
                         threads: pre.threads.update(t, spec_with_pc(th, th.pc + 1)),
+                        vclock: pre.vclock.update(t, vclock_tick(pre.vclock[t], t)),
                         ..pre
                     })
                 },
                 _ => false,
-            }
+            },
+            _ => false,
         })
-    // (g) Asynchronous TMA G2S byte-credit service chunk (arbitrary positive split)
+    }
+}
+
+/// One valid architectural transition of `CtaState` fetching actual lines of
+/// `kernel_lines(p)` or servicing an in-flight asynchronous TMA transfer.
+#[verifier::opaque]
+pub open spec fn cta_step(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    inp: &InputState,
+    svc: AsyncService,
+    c: int,
+    place: Placement,
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    pre: CtaState,
+    post: CtaState,
+) -> bool {
+    let n = contexts.len();
+    &&& cta_state_shapes(pre, n)
+    &&& cta_state_shapes(post, n)
+    &&& (
+    // (a) Single-thread instruction (`spec_step`, `SmemBase`, `LoadParamTensorMap`,
+    //     `CvtRnBf16x2F32`, fences, `mbarrier`, TMA issue/commit/wait)
+    (exists|t: int|
+        0 <= t < n && #[trigger] cta_step_single_thread(
+            s,
+            l,
+            inp,
+            place,
+            lines,
+            contexts,
+            pre,
+            post,
+            t,
+        ))
+    // (b) CTA barrier rendezvous (`BarSync`) requiring unanimous CTA participation
+    //     and matching controlling-branch history
+     || (exists|pc: nat|
+        pc < lines.len() && (#[trigger] lines[pc as int]) == (FlatPtxLine::Inst {
+            inst: KernelInst::BarSync,
+        }) && (forall|t: int|
+            0 <= t < n ==> (#[trigger] pre.threads[t]).pc == pc && pre.bar_epoch[t]
+                == pre.bar_epoch[0] && pre.block_branch_history[t] == pre.block_branch_history[0])
+            && {
+            let merged_vc = vclock_join_range(pre.vclock, 0, n as int, n);
+            let merged_acq = tma_acq_join_range(pre.tma_acquired, 0, n as int);
+            post == (CtaState {
+                threads: Seq::new(n, |t: int| spec_with_pc(pre.threads[t], pc + 1)),
+                vclock: Seq::new(n, |t: int| vclock_tick(merged_vc, t)),
+                tma_acquired: Seq::new(n, |_: int| merged_acq),
+                bar_epoch: Seq::new(n, |t: int| pre.bar_epoch[t] + 1),
+                ..pre
+            })
+        })
+    // (c) Asynchronous TMA G2S byte-credit service chunk (arbitrary positive split)
      || (exists|idx: int, chunk: u32, reads: Seq<MemoryEvent>| #[trigger]
         cta_step_tma_service(
             s,
@@ -2085,7 +3539,18 @@ pub open spec fn cta_step(
             chunk,
             reads,
         ))
-    // (h) Asynchronous TMA S2G committed store retirement committing global write events
+    // (d) Asynchronous TMA S2G Phase 1 shared-memory snapshot
+     || (exists|idx: int, snap_b: Seq<Seq<int>>, snap_i: Seq<Cut>| #[trigger]
+        cta_step_tma_store_read(
+            s,
+            l,
+            pre,
+            post,
+            idx,
+            snap_b,
+            snap_i,
+        ))
+    // (e) Asynchronous TMA S2G Phase 2 committed store retirement to global memory
      || (exists|idx: int, written: Seq<MemoryEvent>| #[trigger]
         cta_step_tma_retire(
             s,
@@ -2097,10 +3562,12 @@ pub open spec fn cta_step(
             idx,
             written,
         ))
-    // (i) Full-warp collectives (`ShflSyncBflyF32`, `LdMatrixX4B16`, `StMatrixX4B16`, `MmaSyncBf16M16N8K16`)
+    // (f) Full-warp collectives (`ShflSyncBflyF32`, `LdMatrixX4B16`, `StMatrixX4B16`, `MmaSyncBf16M16N8K16`)
      || (exists|g: int, pc: nat| #[trigger]
         cta_step_warp(
             l,
+            svc,
+            c,
             place,
             lines,
             contexts,
@@ -2109,30 +3576,35 @@ pub open spec fn cta_step(
             g,
             pc,
         ))
-    // (j) Warpgroup collectives (`Wgmma*`, `SetMaxNReg`)
-     || (exists|g: int, pc: nat| #[trigger] cta_step_warpgroup(l, place, lines, pre, post, g, pc)))
+    // (g) Warpgroup collectives (`Wgmma*`, `SetMaxNReg`)
+     || (exists|g: int, pc: nat| #[trigger]
+        cta_step_warpgroup(l, svc, c, place, lines, pre, post, g, pc)))
 }
 
+/// Any finite reachable execution prefix of one CTA starting from `cta_initial`.
 #[verifier::opaque]
-pub open spec fn cta_trace(
+pub open spec fn cta_prefix(
     s: &OpSpec,
     p: &KernelProgram,
     l: &CoreLaunch,
     inp: &InputState,
-    place: Placement,
+    svc: AsyncService,
+    c: int,
     contexts: Seq<ThreadContext>,
     mem: Map<int, int>,
     states: Seq<CtaState>,
 ) -> bool {
     let lines = kernel_lines(p);
+    let place = (svc.placements)(c);
     &&& states.len() >= 1
     &&& states[0] == cta_initial(p, mem, contexts.len())
-    &&& cta_terminal(lines, states.last())
     &&& forall|k: int|
         0 <= k && k + 1 < states.len() ==> cta_step(
             s,
             l,
             inp,
+            svc,
+            c,
             place,
             lines,
             contexts,
@@ -2141,24 +3613,70 @@ pub open spec fn cta_trace(
         )
 }
 
-/// Service environment for CTA and asynchronous TMA launches: one admissible
-/// static+dynamic shared-memory placement per CTA plus explicit fair service.
-pub ghost struct AsyncService {
-    pub placements: spec_fn(int) -> Placement,
-    pub fair_credit_service: bool,
-}
-
-pub open spec fn async_service_configured(
+/// Safety obligation at every reachable state of every reachable prefix:
+/// every poised non-waiting thread, converged warp collective, converged
+/// warpgroup collective, and converged `BarSync` must be free of faults,
+/// races, visibility errors, register/smem hazards, and branch divergence.
+#[verifier::opaque]
+pub open spec fn cta_state_safe(
+    s: &OpSpec,
     l: &CoreLaunch,
     inp: &InputState,
     svc: AsyncService,
+    c: int,
+    place: Placement,
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    st: CtaState,
 ) -> bool {
-    &&& svc.fair_credit_service
-    &&& forall|c: int|
-        0 <= c < grid_ctas(l, inp) ==> placement::general_admissible(
-            l,
-            #[trigger] (svc.placements)(c),
-        )
+    let n = contexts.len();
+    &&& cta_state_shapes(st, n)
+    &&& (forall|t: int|
+        0 <= t < n ==> {
+            let th = #[trigger] st.threads[t];
+            &&& th.pc < lines.len()
+            &&& spec_state_well_formed(th)
+            &&& match lines[th.pc as int] {
+                FlatPtxLine::Ret => true,
+                line if line_in_scope(line, CollectiveScope::Block) || line_in_scope(
+                    line,
+                    CollectiveScope::Warp,
+                ) || line_in_scope(line, CollectiveScope::Warpgroup) => true,
+                FlatPtxLine::Inst { inst: KernelInst::BulkWaitGroup { max_pending, .. } } => {
+                    max_pending <= 7
+                },
+                _ => exists|next: CtaState| #[trigger]
+                    cta_step_single_thread(s, l, inp, place, lines, contexts, st, next, t),
+            }
+        })
+    &&& (forall|g: int|
+        0 <= g && 32 * g + 32 <= n ==> {
+            let pc = (#[trigger] st.threads[32 * g]).pc;
+            (pc < lines.len() && line_in_scope(lines[pc as int], CollectiveScope::Warp) && (forall|
+                lane: int,
+            |
+                0 <= lane < 32 ==> (#[trigger] st.threads[32 * g + lane]).pc == pc)) ==> exists|
+                next: CtaState,
+            | #[trigger]
+                cta_step_warp(l, svc, c, place, lines, contexts, st, next, g, pc)
+        })
+    &&& (forall|g: int|
+        0 <= g && 128 * g + 128 <= n ==> {
+            let pc = (#[trigger] st.threads[128 * g]).pc;
+            (pc < lines.len() && line_in_scope(lines[pc as int], CollectiveScope::Warpgroup) && (
+            forall|t: int| 0 <= t < 128 ==> (#[trigger] st.threads[128 * g + t]).pc == pc))
+                ==> exists|next: CtaState| #[trigger]
+                cta_step_warpgroup(l, svc, c, place, lines, st, next, g, pc)
+        })
+    &&& (n > 0 ==> {
+        let pc = st.threads[0].pc;
+        (pc < lines.len() && lines[pc as int] == (FlatPtxLine::Inst { inst: KernelInst::BarSync })
+            && (forall|t: int| 0 <= t < n ==> (#[trigger] st.threads[t]).pc == pc)) ==> forall|
+            t: int,
+        |
+            0 <= t < n ==> (#[trigger] st.bar_epoch[t]) == st.bar_epoch[0]
+                && st.block_branch_history[t] == st.block_branch_history[0]
+    })
 }
 
 pub open spec fn cta_members(l: &CoreLaunch, contexts: Seq<ThreadContext>, c: int) -> Seq<
@@ -2168,7 +3686,38 @@ pub open spec fn cta_members(l: &CoreLaunch, contexts: Seq<ThreadContext>, c: in
     contexts.subrange(c * b, c * b + b)
 }
 
-pub open spec fn cta_family_completed(
+pub open spec fn cta_family_traces(
+    l: &CoreLaunch,
+    inp: &InputState,
+    cta_runs: Seq<Seq<CtaState>>,
+) -> Seq<Seq<MemoryEvent>> {
+    let b = block_threads(l) as int;
+    Seq::new(grid_threads(l, inp), |t: int| cta_runs[t / b].last().events[t % b])
+}
+
+pub open spec fn cta_global_ideal_unique(cta_runs: Seq<Seq<CtaState>>) -> bool {
+    forall|c1: int, c2: int, a: int|
+        #![trigger cta_runs[c1].last().global_ideal.dom().contains(a), cta_runs[c2].last().global_ideal.dom().contains(a)]
+        0 <= c1 < cta_runs.len() && 0 <= c2 < cta_runs.len() && c1 != c2 ==> !(
+        cta_runs[c1].last().global_ideal.dom().contains(a)
+            && cta_runs[c2].last().global_ideal.dom().contains(a))
+}
+
+pub open spec fn merged_cta_global_ideal(cta_runs: Seq<Seq<CtaState>>) -> Map<int, Cut>
+    decreases cta_runs.len(),
+{
+    if cta_runs.len() == 0 {
+        Map::empty()
+    } else {
+        merged_cta_global_ideal(cta_runs.drop_last()).union_prefer_right(
+            cta_runs.last().last().global_ideal,
+        )
+    }
+}
+
+/// One family of reachable terminal CTA traces across every CTA in the grid.
+#[verifier::opaque]
+pub open spec fn cta_terminal_family(
     s: &OpSpec,
     p: &KernelProgram,
     l: &CoreLaunch,
@@ -2177,41 +3726,121 @@ pub open spec fn cta_family_completed(
     mem: Map<int, int>,
     svc: AsyncService,
     cta_runs: Seq<Seq<CtaState>>,
-    traces: Seq<Seq<MemoryEvent>>,
-    ns: Seq<nat>,
-    after: Map<int, int>,
-    words: Map<int, Cut>,
 ) -> bool {
-    let init = spec_initial_state_for_program(p, mem);
+    let lines = kernel_lines(p);
     let ctas = grid_ctas(l, inp);
-    let b = block_threads(l) as int;
     &&& contexts.len() == grid_threads(l, inp) > 0
     &&& block_threads(l) % 32 == 0
-    &&& cta_runs.len() == ctas && ns.len() == ctas
-    &&& traces.len() == contexts.len()
+    &&& cta_runs.len() == ctas
     &&& forall|c: int|
         0 <= c < ctas ==> {
             let run = #[trigger] cta_runs[c];
-            &&& run.len() == ns[c] + 1
-            &&& cta_trace(s, p, l, inp, (svc.placements)(c), cta_members(l, contexts, c), mem, run)
-            &&& forall|t: int| 0 <= t < b ==> #[trigger] traces[c * b + t] == run.last().events[t]
+            &&& cta_prefix(s, p, l, inp, svc, c, cta_members(l, contexts, c), mem, run)
+            &&& cta_terminal(lines, run.last())
         }
-    &&& conflict_free(traces)
-    &&& forall|t: int|
-        0 <= t < traces.len() ==> accesses_allowed(s, inp, contexts[t], #[trigger] traces[t])
-    &&& store_coverage(s, inp, contexts[0], grid_events(traces))
-    &&& grid_completion(mem, after, traces)
-    &&& forall|a: int, x: Cut| #[trigger]
-        words.contains_pair(a, x) <==> exists|c: int|
-            0 <= c < ctas && (#[trigger] cta_runs[c]).last().global_ideal.contains_pair(a, x)
-    &&& ideal_image_matches(
-        s,
-        inp,
-        contexts[0],
-        ThreadState { mem: after, ..init },
-        IdealValues { words, ..empty_ideal() },
-    )
-    &&& run_obligations(s, inp, &observation(s, inp, contexts[0], after, traces, Storage::F32))
+}
+
+/// One finite CTA execution continuation from `start` reaching a terminal state.
+pub open spec fn cta_extension(
+    s: &OpSpec,
+    l: &CoreLaunch,
+    inp: &InputState,
+    svc: AsyncService,
+    c: int,
+    place: Placement,
+    lines: Seq<FlatPtxLine>,
+    members: Seq<ThreadContext>,
+    start: CtaState,
+    ext: Seq<CtaState>,
+) -> bool {
+    &&& ext.len() >= 1
+    &&& ext[0] == start
+    &&& cta_terminal(lines, ext.last())
+    &&& forall|k: int|
+        0 <= k && k + 1 < ext.len() ==> cta_step(
+            s,
+            l,
+            inp,
+            svc,
+            c,
+            place,
+            lines,
+            members,
+            #[trigger] ext[k],
+            ext[k + 1],
+        )
+}
+
+/// Universal CTA execution obligation under one configured `AsyncService`:
+/// (1) every reachable prefix is safe and admits a finite terminal continuation
+///     (ruling out races, hazards, divergence, deadlocks, and vacuity);
+/// (2) every reachable terminal CTA family is conflict-free, within permitted
+///     accesses, covers all outputs, and satisfies exact/tolerance obligations
+///     for every valid global memory completion.
+#[verifier::opaque]
+pub open spec fn cta_service_execution(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    inp: &InputState,
+    contexts: Seq<ThreadContext>,
+    mem: Map<int, int>,
+    svc: AsyncService,
+) -> bool {
+    let lines = kernel_lines(p);
+    let init = spec_initial_state_for_program(p, mem);
+    let ctas = grid_ctas(l, inp);
+    &&& contexts.len() == grid_threads(l, inp) > 0
+    &&& block_threads(l) % 32 == 0
+    &&& forall|c: int, run: Seq<CtaState>|
+        0 <= c < ctas && #[trigger] cta_prefix(
+            s,
+            p,
+            l,
+            inp,
+            svc,
+            c,
+            cta_members(l, contexts, c),
+            mem,
+            run,
+        ) ==> {
+            let place = (svc.placements)(c);
+            let members = cta_members(l, contexts, c);
+            &&& cta_state_safe(s, l, inp, svc, c, place, lines, members, run.last())
+            &&& exists|ext: Seq<CtaState>| #[trigger]
+                cta_extension(s, l, inp, svc, c, place, lines, members, run.last(), ext)
+        }
+    &&& forall|cta_runs: Seq<Seq<CtaState>>| #[trigger]
+        cta_terminal_family(s, p, l, inp, contexts, mem, svc, cta_runs) ==> {
+            let traces = cta_family_traces(l, inp, cta_runs);
+            let words = merged_cta_global_ideal(cta_runs);
+            &&& conflict_free(traces)
+            &&& grid_event_data(traces)
+            &&& cta_global_ideal_unique(cta_runs)
+            &&& (forall|t: int|
+                0 <= t < traces.len() ==> accesses_allowed(
+                    s,
+                    inp,
+                    contexts[t],
+                    #[trigger] traces[t],
+                ))
+            &&& store_coverage(s, inp, contexts[0], grid_events(traces))
+            &&& (forall|after: Map<int, int>| #[trigger]
+                grid_completion(mem, after, traces) ==> {
+                    &&& ideal_image_matches(
+                        s,
+                        inp,
+                        contexts[0],
+                        ThreadState { mem: after, ..init },
+                        IdealValues { words, ..empty_ideal() },
+                    )
+                    &&& run_obligations(
+                        s,
+                        inp,
+                        &observation(s, inp, contexts[0], after, traces, Storage::F32),
+                    )
+                })
+        }
 }
 
 /// Execution obligation for one binding and joint scalar-choice stream on a
@@ -2229,27 +3858,15 @@ pub open spec fn execution(
     if has_tma_or_mbar_site(lines) || needs_cta(lines) || (has_joint_site(lines) && (l.block[1] > 1
         || l.block[2] > 1)) {
         forall|svc: AsyncService| #[trigger]
-            async_service_configured(l, inp, svc) ==> exists|
-                cta_runs: Seq<Seq<CtaState>>,
-                traces: Seq<Seq<MemoryEvent>>,
-                ns: Seq<nat>,
-                after: Map<int, int>,
-                words: Map<int, Cut>,
-            | #[trigger]
-                cta_family_completed(
-                    s,
-                    p,
-                    l,
-                    inp,
-                    contexts,
-                    mem,
-                    svc,
-                    cta_runs,
-                    traces,
-                    ns,
-                    after,
-                    words,
-                )
+            async_service_configured(l, inp, svc) ==> cta_service_execution(
+                s,
+                p,
+                l,
+                inp,
+                contexts,
+                mem,
+                svc,
+            )
     } else if contexts.len() > 1 && has_joint_site(lines) {
         exists|
             ns: Seq<nat>,
