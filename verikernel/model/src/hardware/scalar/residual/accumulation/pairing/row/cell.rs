@@ -6,6 +6,8 @@ use live::trace;
 use output::{graph, policy};
 use verimath_model::opspec::{expr::weighted::application::grouped::score::Graph, semantics};
 
+pub mod store;
+
 verus! {
 
 /// Structural sites, admissible inputs and declared policy for one store.
@@ -65,7 +67,18 @@ pub proof fn lemma_cell(
             let out = graph::output(e, row, g, oi);
             let x = satisfaction::unit_observation(&e.op, &e.input, r.lines, r.ctx, r.init, k + 3);
             &&& out.declared(e) && out.slot == oi && out.cell.index == row.output
+            &&& execution::ready(r.lines, r.ctx, r.init, f.rows(r))
             &&& tail.committed(r, k, at(f.steps(r), row.time as int), out.address(r, e))
+            &&& out.dtype(e).finite(
+                element::load(out.dtype(e), r.before(k + 3).mem, out.address(r, e)),
+            )
+            &&& ({
+                let total = b.samples(e, row).fold(0, row.time as int, Cut::point(0real));
+                weighted::denotes(
+                    expr::eval_expr(&e.op, &e.input, e.coords, Seq::empty(), &out.root),
+                    total.numerator.div(total.mass),
+                )
+            })
             &&& r.event(k + 2) matches Some(ev) && ownership::permitted_at(
                 &e.op,
                 &e.input,

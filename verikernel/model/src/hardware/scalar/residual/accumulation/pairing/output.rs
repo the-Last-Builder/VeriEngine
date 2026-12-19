@@ -68,7 +68,7 @@ impl Output {
     }
 }
 
-proof fn lemma_address(r: Run, e: weighted::Environment, out: Output)
+pub(super) proof fn lemma_address(r: Run, e: weighted::Environment, out: Output)
     requires
         r.bound(e),
         out.declared(e),
