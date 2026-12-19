@@ -3,6 +3,8 @@ use super::*;
 use crate::ideal::{self, IdealValues};
 use verimath_model::analysis::exponential::weighted::updates;
 
+pub mod totals;
+
 verus! {
 
 /// Both results are read after the add. Only the add's sources have to
