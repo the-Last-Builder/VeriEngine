@@ -213,6 +213,17 @@ pub open spec fn exact(base: int, extent: int, cell: int, expected: int) -> bool
     &&& a % 2 == base % 2
 }
 
+proof fn exact_cell(base: u64, extent: int, cell: int, expected: int)
+    requires
+        0 <= cell == expected < extent,
+        base + 2 * extent <= 18_446_744_073_709_551_616int,
+    ensures
+        exact(base as int, extent, cell, expected),
+{
+    assert(spec_wrap64(cell * 2) == 2 * cell);
+    assert(address(base as int, cell) == base + 2 * cell);
+}
+
 /// Endpoints are exclusive: a buffer may include the very last byte of memory.
 pub proof fn lemma_addresses(
     l: &CoreLaunch,
@@ -248,7 +259,17 @@ pub proof fn lemma_addresses(
             &&& exact(o as int, 4 * time * 128, element(a, c.tid_x as int), r.output)
         }),
 {
+    hide(exact);
     lemma_sources(l, time, groups, u, j, d);
+    let c = thread_coords(l, u);
+    let b = c.cta_x as int;
+    let r = row(time, groups, output(l, time, u));
+    let a = query(b, time);
+    let z = key(b, time, groups, j);
+    exact_cell(q, 4 * time * 128, element(a, d), r.query() * 128 + d);
+    exact_cell(k, groups * time * 128, element(z, d), r.key(j) * 128 + d);
+    exact_cell(v, groups * time * 128, element(z, c.tid_x as int), r.position(j));
+    exact_cell(o, 4 * time * 128, element(a, c.tid_x as int), r.output);
 }
 
 proof fn controls(l: &CoreLaunch) {
