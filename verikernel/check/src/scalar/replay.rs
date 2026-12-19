@@ -294,6 +294,8 @@ impl State {
             | KernelInst::SubRnF32 { .. }
             | KernelInst::MulRnF32 { .. }
             | KernelInst::MaxF32 { .. }
+            | KernelInst::Ex2ApproxF32 { ftz: true, .. }
+            | KernelInst::RcpApproxFtzF32 { .. }
             | KernelInst::FmaRnF32 { .. } => {
                 if !registers::step(&self.addr, &mut self.bank, inst) {
                     return Err(Stop::Float { pc });

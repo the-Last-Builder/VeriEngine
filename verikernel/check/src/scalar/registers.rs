@@ -1,6 +1,6 @@
 //! F32 registers track both the ideal data flow and every allowed physical result.
 use super::address;
-use super::float::*;
+use super::float::{sfu as constant_sfu, *};
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::ideal::*;
 use verikernel_model::ir::*;
@@ -14,6 +14,7 @@ use vstd::prelude::*;
 
 mod maximum;
 mod rounded;
+mod special;
 
 verus! {
 
@@ -257,6 +258,16 @@ pub closed spec fn transfer(
                 after[dst_f.id as int]->Some_0,
             )
         },
+        KernelInst::Ex2ApproxF32 { dst_f, src_f, ftz: true }
+        | KernelInst::RcpApproxFtzF32 { dst_f, src_f } => {
+            &&& writes(before, after, dst_f)
+            &&& initialized(before, src_f)
+            &&& constant_sfu::correct(
+                before[src_f.id as int]->Some_0,
+                after[dst_f.id as int]->Some_0,
+                inst is RcpApproxFtzF32,
+            )
+        },
         _ => rounded::transfer(before, after, inst),
     }
 }
@@ -298,6 +309,13 @@ pub fn step(addr: &address::AddrBank, bank: &mut Vec<Option<Float>>, inst: &Kern
                 return false;
             };
             (*dst_f, maximum::evaluate(a, b))
+        },
+        KernelInst::Ex2ApproxF32 { dst_f, src_f, ftz: true }
+        | KernelInst::RcpApproxFtzF32 { dst_f, src_f } => {
+            let Some(a) = read(bank, *src_f) else {
+                return false;
+            };
+            (*dst_f, constant_sfu::evaluate(a, matches!(inst, KernelInst::RcpApproxFtzF32 { .. })))
         },
         _ => return rounded::step(bank, inst),
     };
@@ -379,6 +397,24 @@ pub proof fn lemma_next(
                 dst_f,
                 lhs_f,
                 rhs_f,
+            );
+            lemma_scalar_step(lines, ctx, pre, inst, dst_f, index);
+            (dst_f, spec_scalar_word(inst, ctx, pre)->Ok_0)
+        },
+        KernelInst::Ex2ApproxF32 { dst_f, src_f, ftz: true }
+        | KernelInst::RcpApproxFtzF32 { dst_f, src_f } => {
+            let a = before[src_f.id as int]->Some_0;
+            lemma_read(before, old_at(s, inp), pre, v, src_f, a);
+            special::lemma_word(
+                a,
+                after[dst_f.id as int]->Some_0,
+                old_at(s, inp),
+                ctx,
+                pre,
+                v,
+                inst,
+                dst_f,
+                src_f,
             );
             lemma_scalar_step(lines, ctx, pre, inst, dst_f, index);
             (dst_f, spec_scalar_word(inst, ctx, pre)->Ok_0)

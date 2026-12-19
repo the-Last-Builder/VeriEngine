@@ -118,6 +118,94 @@ fn accepted(candidate: &Submission, guided: bool) -> (verikernel_check::CheckedK
     (kernel, report.work)
 }
 
+#[function(outputs(y))]
+fn half_shift(x: Value<Real, 1>) -> Value<Real, 1> {
+    x + CoreDy { m: 1, e: -1 }
+}
+
+// Two independent FTZ programs implement x + 1/2. The input to each SFU
+// aliases its result; the final add must consume the new definition.
+fn special_functions() {
+    use verikernel_check::{Pending, scalar::replay::Stop};
+    for arch in [
+        TargetArch::Sm90,
+        TargetArch::Sm90a,
+        TargetArch::Sm120,
+        TargetArch::Sm120a,
+    ] {
+        let t = Tensor::f32([1]);
+        let freeze = |tol| {
+            half_shift::freeze(
+                half_shift::Tensors {
+                    x: t.range(CoreValueRange {
+                        lo: CoreDy { m: -1, e: 0 },
+                        hi: CoreDy { m: 1, e: 0 },
+                    }),
+                    y: t,
+                },
+                tol,
+            )
+            .unwrap()
+        };
+        let spec = freeze(budget(-20));
+        let tight = verikernel_format::freeze_spec(freeze(exact_reals()).data()).unwrap();
+        let submit = |inverse: bool, bits: u32| {
+            build(&spec, Launch::scalar("half_shift", arch), |k, op| {
+                let (x, y, f, g) = (k.rd()?, k.rd()?, k.f32()?, k.f32()?);
+                let x = k.ld_param_u64(x, op.ports().x)?;
+                let y = k.ld_param_u64(y, op.ports().y)?;
+                let x = k.ld_global_f32(f, x)?;
+                let v = k.mov_f32(g, bits)?;
+                let half = if inverse {
+                    k.rcp_approx_ftz_f32(g, v)?
+                } else {
+                    k.ex2_approx_ftz_f32(g, v)?
+                };
+                let sum = k.add_rn_f32(f, x, half)?;
+                k.hint(sum).represents(op.math().y, [0]);
+                k.st_global_f32(y, sum)
+            })
+            .unwrap()
+        };
+        for (inverse, bits, opcode) in [
+            (false, 0xbf80_0000, "ex2.approx.ftz.f32"),
+            (true, 0x4000_0000, "rcp.approx.ftz.f32"),
+        ] {
+            let case = submit(inverse, bits);
+            let (plain, _) = accepted(&case, false);
+            let (guided, work) = accepted(&case, true);
+            assert_eq!(plain.emit(), guided.emit());
+            assert!(std::str::from_utf8(plain.emit()).unwrap().contains(opcode));
+            assert_eq!(work.reused, 1);
+            let (_, p, l) = case.frames();
+            assert!(matches!(
+                verify(&tight, p, l, None).verdict,
+                Verdict::Inconclusive(Pending::Output(_))
+            ));
+            let nearby = submit(inverse, bits + 1);
+            let (s, p, l) = nearby.frames();
+            assert!(matches!(
+                verify(s, p, l, Some(&nearby.hints())).verdict,
+                Verdict::Inconclusive(Pending::Execution(Stop::Float { pc: 4 }))
+            ));
+        }
+        for bits in [0, 0x8000_0000] {
+            let zero = submit(false, bits);
+            let (s, p, l) = zero.frames();
+            assert!(matches!(
+                verify(s, p, l, Some(&zero.hints())).verdict,
+                Verdict::Fail(Violation::IdealAtZero { output: 0, .. })
+            ));
+            let invalid = submit(true, bits);
+            let (s, p, l) = invalid.frames();
+            assert!(matches!(
+                verify(s, p, l, None).verdict,
+                Verdict::Inconclusive(Pending::Execution(Stop::Float { pc: 4 }))
+            ));
+        }
+    }
+}
+
 fn decisions() {
     for arch in [
         TargetArch::Sm90,
@@ -2134,6 +2222,7 @@ fn main() {
         causal::assemble_controls();
     }
     decisions();
+    special_functions();
     warpgroup::decisions();
     exchange_decisions();
     row_work();

@@ -48,7 +48,9 @@ fn supported(inst: &KernelInst) -> (ok: bool)
         | KernelInst::SubRnF32 { .. }
         | KernelInst::MulRnF32 { .. }
         | KernelInst::FmaRnF32 { .. }
-        | KernelInst::MaxF32 { .. } => true,
+        | KernelInst::MaxF32 { .. }
+        | KernelInst::Ex2ApproxF32 { ftz: true, .. }
+        | KernelInst::RcpApproxFtzF32 { .. } => true,
         _ => super::control::block_instruction(inst),
     }
 }

@@ -532,8 +532,8 @@ proof fn lemma_replay_prefix(
     }
 }
 
-// The ideal follows only successful physical steps. Neither one grants
-// whole-program admission or raw transport.
+// The grid admits only the modeled FTZ forms. Arithmetic still requires
+// a successful physical step and cannot be used as raw transport.
 proof fn example_sfu_coverage(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -548,7 +548,7 @@ proof fn example_sfu_coverage(
         inst is Ex2ApproxF32 || inst is RcpApproxFtzF32,
     ensures
         !spec_transport_inst(inst),
-        !crate::satisfaction::grid_opcode(inst),
+        crate::satisfaction::grid_opcode(inst) == spec_supported_inst(inst),
         !spec_is_next(lines, ctx, s) ==> crate::ideal::ideal_step(lines, ctx, s, v) == None,
         !spec_supported_inst(inst) ==> crate::ideal::ideal_transfer(inst, s, v) == None,
         spec_supported_inst(inst) == (inst is RcpApproxFtzF32 || inst->Ex2ApproxF32_ftz),
