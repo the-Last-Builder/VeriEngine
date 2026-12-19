@@ -29,14 +29,14 @@ sync-clippy:
 sync-metrics:
     script/dev exec python3 veriengine/scripts/audit_core.py sync-metrics .
 
-# Regenerate role-scoped `veriengine/{sdk,testing}/api/*` headers/schemas and `tools/ptx-dsl/PUBLIC_API.rs` from compiler `rustdoc` JSON.
+# Regenerate role-scoped `veriengine/{sdk,testing}/api/*` headers/schemas and `verikernel/dsl/PUBLIC_API.rs` from compiler `rustdoc` JSON.
 sync-api:
     script/dev exec bash -euo pipefail -c '\
         tmp=$(mktemp -d); pids=(); \
         cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; rm -rf "$tmp"; }; \
         trap cleanup EXIT; \
         python3 veriengine/scripts/gen_public_api.py write . >"$tmp/public.log" 2>&1 & pids+=($!); \
-        python3 tools/ptx-dsl/gen_dsl_api.py write . >"$tmp/dsl.log" 2>&1 & pids+=($!); \
+        python3 verikernel/dsl/gen_dsl_api.py write . >"$tmp/dsl.log" 2>&1 & pids+=($!); \
         failed=0; \
         for pair in "0:public.log" "1:dsl.log"; do \
             idx="${pair%%:*}"; log="$tmp/${pair#*:}"; \
@@ -45,14 +45,14 @@ sync-api:
         pids=(); exit "$failed" \
     '
 
-# Verify `veriengine/{sdk,testing}/api/*` and `tools/ptx-dsl/PUBLIC_API.rs` match compiler `rustdoc` JSON byte-for-byte with zero leaks, doc drift, or reachability gaps.
+# Verify `veriengine/{sdk,testing}/api/*` and `verikernel/dsl/PUBLIC_API.rs` match compiler `rustdoc` JSON byte-for-byte with zero leaks, doc drift, or reachability gaps.
 api:
     script/dev exec bash -euo pipefail -c '\
         tmp=$(mktemp -d); pids=(); \
         cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; rm -rf "$tmp"; }; \
         trap cleanup EXIT; \
         python3 veriengine/scripts/gen_public_api.py check . >"$tmp/public.log" 2>&1 & pids+=($!); \
-        python3 tools/ptx-dsl/gen_dsl_api.py check . >"$tmp/dsl.log" 2>&1 & pids+=($!); \
+        python3 verikernel/dsl/gen_dsl_api.py check . >"$tmp/dsl.log" 2>&1 & pids+=($!); \
         failed=0; \
         for pair in "0:public.log" "1:dsl.log"; do \
             idx="${pair%%:*}"; log="$tmp/${pair#*:}"; \

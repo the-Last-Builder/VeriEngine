@@ -12,7 +12,7 @@ use sota_dsl::{
     output_values,
 };
 use std::collections::BTreeMap;
-use verikernel_dsl::KernelBuilder;
+use verikernel::PtxPreview;
 use verikernel_sim::ptx::parse_ptx;
 use verikernel_sim::sim::{SimConfig, simulate_grid_with_tensor_maps};
 
@@ -50,7 +50,7 @@ fn pv_order_after_qk(ptx: &str, schedule: AttentionSchedule) -> Vec<[u32; 16]> {
     }
     let rescaled = insts[..mma_positions[64]]
         .iter()
-        .filter(|i| i.full_mnemonic() == "mul.f32" && i.operands[0] == i.operands[1])
+        .filter(|i| i.full_mnemonic() == "mul.rn.f32" && i.operands[0] == i.operands[1])
         .count();
     assert_eq!(
         rescaled,
@@ -88,22 +88,22 @@ fn sm120a_mma_schedules() {
         InterleaveValues,
         StripeKeysAndValues,
     ] {
-        let (ptx, _) = mma_kernel(Control::Original, schedule, [2, 1]).finish();
+        let preview = mma_kernel(Control::Original, schedule, [2, 1]);
         let expected = match schedule {
             InterleaveValues => interleaved,
             StripeKeysAndValues => striped,
             _ => sequential,
         };
         assert_eq!(
-            pv_order_after_qk(&ptx, schedule),
+            pv_order_after_qk(preview.ptx_text(), schedule),
             [expected; 4],
             "{schedule:?}"
         );
     }
     // Unstripe only PV. QK order, prefetch and rescaling still match the
     // striped schedule, but all four groups of PV destinations must differ.
-    let (ptx, _) = mma_kernel(Control::SequentialPv, StripeKeysAndValues, [2, 1]).finish();
-    let observed = pv_order_after_qk(&ptx, StripeKeysAndValues);
+    let preview = mma_kernel(Control::SequentialPv, StripeKeysAndValues, [2, 1]);
+    let observed = pv_order_after_qk(preview.ptx_text(), StripeKeysAndValues);
     assert_eq!(observed, [interleaved; 4]);
     assert_ne!(observed, [striped; 4]);
 }
@@ -111,10 +111,10 @@ fn sm120a_mma_schedules() {
 #[test]
 fn sm90a_wgmma_schedules() {
     for reverse in [false, true] {
-        let (ptx, _) = wgmma_kernel(Control::Original, 2, reverse).finish();
-        let scaled: Vec<_> = emitted_instructions(&ptx)
+        let preview = wgmma_kernel(Control::Original, 2, reverse);
+        let scaled: Vec<_> = emitted_instructions(preview.ptx_text())
             .iter()
-            .filter(|i| i.full_mnemonic() == "mul.f32" && i.operands[0] == i.operands[1])
+            .filter(|i| i.full_mnemonic() == "mul.rn.f32" && i.operands[0] == i.operands[1])
             .map(|i| accumulator_id(&i.operands[0]))
             .collect();
         // Two consumer groups rescale 64 accumulators each, four per column.
@@ -139,7 +139,7 @@ enum Arch {
 const ARCHES: [Arch; 2] = [Arch::Blackwell, Arch::Hopper];
 
 impl Arch {
-    fn kernel(self, control: Control) -> KernelBuilder {
+    fn kernel(self, control: Control) -> PtxPreview {
         match self {
             Self::Blackwell => mma_kernel(control, AttentionSchedule::Baseline, [2, 1]),
             Self::Hopper => wgmma_kernel(control, 2, false),
@@ -150,8 +150,8 @@ impl Arch {
 #[test]
 fn flagship_assembles() {
     for (arch, target) in [(Arch::Blackwell, "sm_120a"), (Arch::Hopper, "sm_90a")] {
-        let (ptx, _) = arch.kernel(Control::Original).finish();
-        assemble_without_spills(target, &ptx);
+        let preview = arch.kernel(Control::Original);
+        assemble_without_spills(target, preview.ptx_text());
     }
 }
 
@@ -180,9 +180,9 @@ impl Inputs {
         self.run(arch, arch.kernel(control), 2)
     }
 
-    fn run(&self, arch: Arch, kernel: KernelBuilder, slots: u32) -> Vec<f64> {
-        let (ptx, static_bytes) = kernel.finish();
-        let module = parse_ptx(&ptx).expect("parse GQA");
+    fn run(&self, arch: Arch, kernel: PtxPreview, slots: u32) -> Vec<f64> {
+        let static_bytes = kernel.static_smem_bytes();
+        let module = parse_ptx(kernel.ptx_text()).expect("parse GQA");
         let cfg = SimConfig {
             grid: match arch {
                 Arch::Blackwell => [HEADS as u32, 1, 1],

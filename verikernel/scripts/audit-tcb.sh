@@ -6,9 +6,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # after its dependencies. Scanning the tools does not verify their behavior.
 specs=(../verimath/model model)
 verified=(../verimath/model ../verimath/check model format check)
-crates=("${verified[@]}" cli ../tools/ptx-dsl ../tools/ptx-sim ../verimath/api ../verimath/macros dsl)
+crates=("${verified[@]}" cli ../tools/ptx-sim ../verimath/api ../verimath/macros dsl)
 sources=("${crates[@]/%//src}")
-sources+=(cli/tests ../tools/ptx-{dsl,sim}/tests ../verimath/api/tests dsl/tests scripts/consumer)
+sources+=(cli/tests ../tools/ptx-sim/tests ../verimath/api/tests dsl/tests scripts/consumer)
 
 # Inspect just's parsed recipes: --dry-run hides the '-' ignore-failure prefix.
 # Only focus may select a partial proof; it is not a gate dependency.
@@ -59,7 +59,10 @@ for dir in spec_io synth corpus sim spec_model hardware_numerics ptx_semantics c
 done
 # Old focus runs wrote native objects here. Never prune the directory: links,
 # native sources, Rust files and manifests remain subject to the full inventory.
-bad=$(find . ../verimath ../tools/ptx-{dsl,sim} \( -type l -o -name .cargo -o -name '*ffi*.rs' -o -name build.rs \
+for retired in ../tools/ptx-dsl; do
+  [[ ! -e $retired ]] || { echo "TCB AUDIT FAILED: retired path $retired" >&2; exit 1; }
+done
+bad=$(find . ../verimath ../tools/ptx-sim \( -type l -o -name .cargo -o -name '*ffi*.rs' -o -name build.rs \
   -o -iname '*.vkir.json' -o -iname '*.proof.json' \
   -o \( -iregex '.*\.\(c\|cc\|cpp\|cxx\|cu\|cuh\|h\|hpp\|s\|asm\)' \
         ! -path ../tools/ptx-sim/sota_driver_cublaslt_runner.cu \) \
@@ -96,9 +99,9 @@ import tomllib
 
 core = Path.cwd()
 paths = [Path(d).resolve() for d in sys.argv[1:]]
-math, arithmetic, kernel, encoding, checker, cli, dsl, sim = (
+math, arithmetic, kernel, encoding, checker, cli, sim = (
     "verimath-model", "verimath-check", "verikernel-model", "verikernel-format",
-    "verikernel-check", "verikernel-cli", "verikernel-dsl", "verikernel-sim",
+    "verikernel-check", "verikernel-cli", "verikernel-sim",
 )
 verified = {math, arithmetic, kernel, encoding, checker}
 author, macros, typed = "verimath", "verimath-macros", "verikernel"
@@ -109,16 +112,14 @@ allowed = {
     kernel: {"vstd", math},
     encoding: {"vstd", kernel, math},
     checker: {"vstd", math, arithmetic, kernel, encoding},
-    cli: {math, kernel, "clap", "syn"} | serde,
-    dsl: set(),
+    cli: {math, arithmetic, kernel, encoding, checker, "clap", "sha2"} | serde,
     sim: {kernel},
     author: {math, macros},
     macros: {"proc-macro2", "quote", "syn"},
     typed: {author, kernel, encoding},
 }
 roots = dict(zip(allowed, paths, strict=True))
-features = {"serde": {"derive"}, "clap": {"derive"}, "serde_json": {"float_roundtrip"},
-            "syn": {"full", "parsing"}}
+features = {"serde": {"derive"}, "clap": {"derive"}, "serde_json": {"float_roundtrip"}}
 registry = "registry+https://github.com/rust-lang/crates.io-index"
 # Published support crates matching Verus 8bf68ee. Keep these independent of
 # the lockfile: --locked alone would also accept a different reviewed graph.
@@ -137,7 +138,7 @@ support_features = {
     "verus_syn": {"clone-impls", "default", "derive", "extra-traits", "full", "parsing",
                   "printing", "proc-macro", "visit", "visit-mut"},
 }
-tests = {cli: ("inspect", "math_frontend"), dsl: ("ptx",), sim: ("gemm", "attention"),
+tests = {cli: ("package",), sim: ("gemm", "attention"),
          author: ("function",), typed: ("fragments", "grid", "guard", "loops", "scalar", "transfer", "wgmma")}
 
 def require(condition, error):
@@ -157,7 +158,7 @@ for name in (author, macros, typed):
         paths_present = {entry["path"] for entry in policy.get(kind, [])}
         require(paths_required <= paths_present, f"{conf}: incomplete author lint policy for {kind}")
 
-inventory = (core, core.parent / "verimath", roots[dsl], roots[sim])
+inventory = (core, core.parent / "verimath", roots[sim])
 physical = {m for root in inventory for m in root.rglob("Cargo.toml")}
 expected = {root / "Cargo.toml" for root in paths}
 require(physical == expected, f"unexpected or missing manifests: {sorted(physical ^ expected)}")
@@ -198,7 +199,9 @@ for manifest, pkg in packages.items():
         if pkg["name"] in roots and dep["name"] in roots:
             permitted = allowed[pkg["name"]] if dep["kind"] is None else set()
             if pkg["name"] == sim and dep["kind"] == "dev":
-                permitted = {dsl}
+                permitted = {typed}
+            elif pkg["name"] == cli and dep["kind"] == "dev":
+                permitted = {author, typed}
             require(dep["name"] in permitted, f"{manifest}: forbidden local edge to {dep['name']}")
         if dep["name"] in checksums or dep["rename"] in checksums:
             require(dep["name"] in pins and not dep["rename"] and dep["source"] == registry
@@ -251,11 +254,8 @@ def tree_lines(fut):
         sys.exit(rc)
     return data
 
-with tempfile.TemporaryDirectory() as cargo_tmp, ThreadPoolExecutor(max_workers=13) as pool:
+with tempfile.TemporaryDirectory() as cargo_tmp, ThreadPoolExecutor(max_workers=12) as pool:
     vstd_fut = pool.submit(tree, isolated_cargo_env(cargo_tmp, "vstd"), "vstd", "--edges", "normal,dev,build")
-    cli_depth1_fut = pool.submit(
-        tree, isolated_cargo_env(cargo_tmp, "cli_d1"), cli, "--all-features", "--edges", "normal", "--depth", "1"
-    )
     root_tree_futs = {
         name: pool.submit(tree, isolated_cargo_env(cargo_tmp, idx), name, "--all-features", "--edges", "normal,dev,build")
         for idx, name in enumerate(roots)
@@ -291,30 +291,24 @@ with tempfile.TemporaryDirectory() as cargo_tmp, ThreadPoolExecutor(max_workers=
             targets[path] = set()
         require(not entries, f"{manifest}: missing targets {entries}")
 
-        dev = {dsl, "sha2"} | serde if name == sim else set()
+        dev = {typed, "sha2"} | serde if name == sim else ({author, typed} if name == cli else set())
         direct = {None: allowed[name], "dev": dev}
         for dep in pkg["dependencies"]:
             key = dep["name"]
             expected_features = features.get(key, set())
-            if (name, key) == (cli, "serde_json"):
-                expected_features = {"float_roundtrip", "raw_value"}
             if (name, key) == (macros, "syn"):
                 expected_features = {"full", "parsing", "printing", "proc-macro"}
             if name == macros:
                 require(dep["req"] == ("^2" if key == "syn" else "^1"),
                         f"{manifest}: unexpected macro dependency version: {dep}")
             require(key in direct.get(dep["kind"], set()) and not dep["optional"] and not dep["target"] and not dep["rename"]
-                    and set(dep["features"]) == expected_features and (name != cli or key != "syn" or dep["req"] == "^3")
+                    and set(dep["features"]) == expected_features
                     and dep["uses_default_features"] == (key != "syn"),
                     f"{manifest}: forbidden dependency or features: {dep}")
             source = str(roots[key]) if key in roots else registry
             require((dep.get("path") or dep["source"]) == source, f"{manifest}: expected {key} from {source}")
         deps = {dep["name"] for dep in pkg["dependencies"]}
         require(deps == allowed[name] | dev, f"{manifest}: expected dependencies {sorted(allowed[name] | dev)}")
-        if name == cli:
-            resolved = tree_lines(cli_depth1_fut)
-            require([line.split("|")[1] for line in resolved if line.startswith("syn ")] == ["full,parsing"],
-                    f"{manifest}: resolved syn must enable only full and parsing")
 
         permitted = {name} | deps
         pending = list(deps & roots.keys())
@@ -328,14 +322,14 @@ with tempfile.TemporaryDirectory() as cargo_tmp, ThreadPoolExecutor(max_workers=
             if key in permitted:
                 continue
             external = line.split("|")[0]
-            require(name != dsl and (name not in verified or external in vstd)
+            require((name not in verified or external in vstd)
                     and " (/" not in external
                     and not re.search(r"cuda|cvc[0-9]|^veri(cache|kernel|math|engine)|^(rand|getrandom)$", key, re.I),
                     f"{manifest}: forbidden package in dependency tree: {key}")
 
 # Match every physical Rust source, including hidden files. The generated API
 # header is not a Rust module; check it separately against rustdoc JSON.
-rust = {p for root in inventory for p in root.rglob("*.rs")} - {roots[dsl] / "PUBLIC_API.rs"}
+rust = {p for root in inventory for p in root.rglob("*.rs")} - {roots[typed] / "PUBLIC_API.rs"}
 source_dirs = [p / "src" for p in paths] + [roots[k] / "tests" for k in tests]
 # The consumer is built as a separate Cargo root by portable-rust.sh. It
 # imports both author and checker; neither is a dependency of the other.
@@ -483,14 +477,14 @@ check_suite_modules() {
   fi
 }
 
-run_check reject_matches -g '*.rs' -g Cargo.toml 'cvc[0-9]|\bverikernel[-_](core|spec[-_]io|synth)\b|(verikernel|\.\.)/(core|verifier)\b|vkir|\bproof\.json\b|\bharvest_[a-z0-9_]+|ast-grep-ignore' "${crates[@]}" scripts/consumer
-# Only its examples and integration tests may consume the typed author API here.
-run_check reject_matches -g '*.rs' -g Cargo.toml '\bverikernel::' "${verified[@]}" cli ../verimath ../tools/ptx-{dsl,sim}
+run_check reject_matches -g '*.rs' -g Cargo.toml 'cvc[0-9]|\bverikernel[-_](core|spec[-_]io|synth|dsl)\b|(verikernel|\.\.)/(core|verifier)\b|vkir|\bproof\.json\b|\bharvest_[a-z0-9_]+|ast-grep-ignore' "${crates[@]}" scripts/consumer
+# Verified roots, math author, and CLI production sources must not consume the typed DSL.
+run_check reject_matches -g '*.rs' -g Cargo.toml '\bverikernel::' "${verified[@]}" cli/src ../verimath
 run_check reject_matches -g '*.rs' '\b(veri(kernel|math)[-_]check|verikernel[-_](cli|dsl|sim))\b' dsl
 # Rejection tests may mention obsolete CLI flags.
 run_check reject_matches -g '*.rs' -e '--(lifted|ir|proof)\b' cli/src
-run_check reject_matches -g '*.rs' -g Cargo.toml '\bverikernel[-_]sim\b|(verikernel|\.\.)/sim\b|\bptx-sim\b' "${verified[@]}" cli ../tools/ptx-dsl
-run_check reject_matches -g '*.rs' '\b(veri(kernel|math)[-_]check|verikernel[-_](cli|format))\b' ../tools/ptx-sim ../tools/ptx-dsl
+run_check reject_matches -g '*.rs' -g Cargo.toml '\bverikernel[-_]sim\b|(verikernel|\.\.)/sim\b|\bptx-sim\b' "${verified[@]}" cli
+run_check reject_matches -g '*.rs' '\b(veri(kernel|math)[-_]check|verikernel[-_](cli|dsl|format))\b' ../tools/ptx-sim
 run_check reject_matches -g '*.rs' '\bverikernel[-_](spec[-_]model|hardware[-_]numerics|ptx[-_]semantics|certified)\b' "${sources[@]}"
 run_check reject_matches -g '*.rs' '\bverikernel[-_](model|check|format|cli|dsl|sim)\b' ../verimath
 
@@ -522,7 +516,7 @@ audit_pids=()
 if [[ $failed -ne 0 ]]; then
   exit 1
 fi
-python3 ../tools/ptx-dsl/gen_dsl_api.py check ..
+python3 dsl/gen_dsl_api.py check ..
 
 # This is a reading inventory, not a measure of proof coverage. The audit
 # relies on the pinned parsers. It cannot prove that Verus and ordinary Rust

@@ -23,14 +23,17 @@ pub struct SharedSlice<'k> {
 }
 
 impl<'k> SharedSlice<'k> {
+    /// Backing `.extern .shared` region owning this slice.
     pub fn region(self) -> SharedB8<'k> {
         self.region
     }
 
+    /// Byte offset of this slice from the start of its backing arena.
     pub fn offset(self) -> u32 {
         self.offset
     }
 
+    /// Size of this slice in bytes.
     pub fn bytes(self) -> u32 {
         self.bytes
     }
@@ -82,18 +85,22 @@ impl<'k> SharedArena<'k> {
         }
     }
 
+    /// Underlying `.extern .shared` region handle.
     pub fn region(&self) -> SharedB8<'k> {
         self.region
     }
 
+    /// Total dynamic arena capacity in bytes.
     pub fn capacity(&self) -> u32 {
         self.capacity
     }
 
+    /// Number of bytes allocated so far from the arena.
     pub fn used(&self) -> u32 {
         self.cursor
     }
 
+    /// Base alignment of the arena in bytes.
     pub fn align(&self) -> u32 {
         self.align
     }
@@ -157,14 +164,17 @@ impl<'k> MbarrierRing<'k> {
         })
     }
 
+    /// Number of pipeline stages in this barrier ring.
     pub fn stages(self) -> u32 {
         self.stages
     }
 
+    /// Static shared array backing the `full` stage barriers.
     pub fn full_region(self) -> SharedB8<'k> {
         self.full
     }
 
+    /// Static shared array backing the `empty` stage barriers.
     pub fn empty_region(self) -> SharedB8<'k> {
         self.empty
     }

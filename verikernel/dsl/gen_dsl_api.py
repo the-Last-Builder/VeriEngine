@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
-"""Compiler-backed public interface generator and structural gate for `verikernel-dsl`.
+"""Compiler-backed public interface generator and structural gate for `verikernel`.
 
-Generates and verifies `tools/ptx-dsl/PUBLIC_API.rs` directly from `rustdoc` JSON output
-(stripping all implementation bodies and private details), keeping `verikernel-dsl` completely
-decoupled from `verikernel-core`, `verikernel`, `verikernel-cli`, and `veriengine`.
+Generates and verifies `verikernel/dsl/PUBLIC_API.rs` directly from `rustdoc` JSON output
+(stripping all implementation bodies and private details) for the single production
+typed PTX authoring crate (`verikernel`).
 
 Hard structural invariants enforced (fail-closed):
-  1. `module_depth == 0`: zero `pub mod` items exported by `verikernel_dsl`.
-  2. `top_level_types <= 16`: exported `structs + enums + traits + type_aliases <= 16`.
-  3. `top_level_fns == 0`: zero free functions at the crate root.
+  1. `module_depth == 0`: zero `pub mod` items exported by `verikernel`.
+  2. `top_level_types <= 36`: exported `structs + enums + traits + type_aliases <= 36`.
+  3. `top_level_fns <= 2`: only the entry-point builders (`build`, `build_unverified`)
+     are exported at crate root.
   4. `strict_closure`: every type referenced in any public field, variant, trait item,
-     or method signature must belong to `std`/`core`/`alloc` or `verikernel_dsl`'s own
-     exported types.
-  5. `undocumented_items == 0`: every exported top-level item, public struct field,
-     enum variant, and public inherent/trait method has a non-empty English first doc
-     paragraph with zero `crate::` / `super::` / dangling `[`Type`]` intra-doc links.
+     or method signature must belong to `std`/`core`/`alloc`, `verikernel`, or the
+     authoring-boundary crates (`verimath`, `verikernel_format`, `verikernel_model`).
+  5. `undocumented_items == 0`: every `verikernel`-owned exported item, public struct
+     field, enum variant, and public inherent/trait method has a non-empty English first
+     doc paragraph with zero `crate::` / `super::` / dangling `[`Type`]` intra-doc links.
 
-Note: `KernelBuilder` inherent method count is intentionally uncapped because each method
-corresponds to a verified `sm_120a` PTX instruction or canonical instruction sequence.
+Note: `Kernel` inherent method count is intentionally uncapped because each method
+corresponds to a verified Hopper/Blackwell PTX instruction or canonical sequence.
 """
 
 from __future__ import annotations
@@ -31,46 +32,84 @@ import subprocess
 import sys
 
 
-CRATE_PKG = "verikernel-dsl"
-CRATE_NAME = "verikernel_dsl"
-HEADER_REL = pathlib.Path("tools/ptx-dsl/PUBLIC_API.rs")
-MAX_TOP_LEVEL_TYPES = 16
+CRATE_PKG = "verikernel"
+CRATE_NAME = "verikernel"
+HEADER_REL = pathlib.Path("verikernel/dsl/PUBLIC_API.rs")
+MAX_TOP_LEVEL_TYPES = 36
+MAX_TOP_LEVEL_FNS = 2
 
 TOPOLOGICAL_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
-        "1. Core Builder & Shared-Memory Arena",
+        "1. Entry Points, Launch & Submissions",
         (
-            "KernelBuilder",
-            "ExternSmemArena",
-            "SmemRegion",
-            "SmemSlice",
-            "TensorMapHandle",
+            "build",
+            "build_unverified",
+            "Launch",
+            "LaunchConfig",
+            "Submission",
+            "PtxPreview",
+            "Error",
+            "Result",
         ),
     ),
     (
-        "2. High-Level PTX Primitives",
+        "2. Typed Kernel Builder, Control Flow & Observations",
         (
+            "Kernel",
+            "Def",
+            "Reg",
+            "LoopState",
+            "Source",
+            "SourceBank",
+            "Hint",
+            "WgmmaAcc",
+        ),
+    ),
+    (
+        "3. Shared Memory, Barriers & TMA Transfers",
+        (
+            "SharedB8",
+            "SharedArena",
+            "SharedSlice",
             "Mbarrier",
-            "SwizzledTile",
-            "SwizzleLayout",
-            "MmaAcc",
-            "MmaLaneCoords",
+            "MbarrierRing",
+            "TensorMap",
+            "TensorDescriptor",
         ),
     ),
     (
-        "3. Enums & Typed Register Handles",
+        "4. Re-exported Target, Register & Frame Types",
         (
-            "AtomicScope",
-            "SmemAlign",
+            "TargetArch",
+            "DimExpr",
+            "CmpOp",
+            "SwizzleKind",
+            "SpecialReg",
+            "Constant",
             "Pred",
             "Reg32",
             "Reg64",
             "RegF32",
+            "Hints",
+            "Represents",
+            "WireError",
+            "EmitError",
         ),
     ),
 )
 
-ALLOWED_EXTERNAL_CLOSURE_CRATES = frozenset({"std", "core", "alloc"})
+ALLOWED_REEXPORT_CRATES = frozenset({"verikernel_format", "verikernel_model"})
+ALLOWED_EXTERNAL_CLOSURE_CRATES = frozenset(
+    {
+        "std",
+        "core",
+        "alloc",
+        "verimath",
+        "verimath_model",
+        "verikernel_format",
+        "verikernel_model",
+    }
+)
 ALLOWED_STD_FROM_NAMES = frozenset({"String", "str"})
 ALLOWED_STD_DOC_NAMES = frozenset(
     {
@@ -155,17 +194,17 @@ ITEM_KIND_RANK = {
     "type_alias": 3,
     "constant": 4,
     "function": 5,
+    "reexport": 6,
 }
-TYPE_KINDS = frozenset({"struct", "enum", "trait", "type_alias"})
 
 
 def default_repo_root() -> pathlib.Path:
-    """Return the workspace root (parent directory of `tools/`)."""
+    """Return the workspace root (parent of `verikernel/`)."""
     return pathlib.Path(__file__).resolve().parent.parent.parent
 
 
 def run_rustdoc_json(repo_root: pathlib.Path) -> pathlib.Path:
-    """Invoke `cargo doc --no-deps --offline --locked` with rustdoc JSON output for `verikernel-dsl`."""
+    """Invoke `cargo doc --no-deps --offline --locked` with rustdoc JSON output for `verikernel`."""
     env = os.environ.copy()
     env["RUSTC_BOOTSTRAP"] = "1"
     env["RUSTDOCFLAGS"] = "-Z unstable-options --output-format json"
@@ -196,7 +235,7 @@ def run_rustdoc_json(repo_root: pathlib.Path) -> pathlib.Path:
     proc = subprocess.run(cmd, cwd=repo_root, env=env, capture_output=True, text=True)
     if proc.returncode != 0:
         print(
-            "VERIKERNEL-DSL PUBLIC API GENERATION FAILED: `cargo doc` (rustdoc JSON) failed:\n"
+            "VERIKERNEL PUBLIC API GENERATION FAILED: `cargo doc` (rustdoc JSON) failed:\n"
             f"{proc.stderr.strip()}",
             file=sys.stderr,
         )
@@ -248,7 +287,7 @@ def first_doc_paragraph(docs: str | None) -> list[str]:
 
 
 class DslApiRenderer:
-    """Renders `tools/ptx-dsl/PUBLIC_API.rs` and enforces structural & doc-hygiene invariants."""
+    """Renders `verikernel/dsl/PUBLIC_API.rs` and enforces structural & doc-hygiene invariants."""
 
     def __init__(self, crate: CrateDoc):
         self.crate = crate
@@ -257,13 +296,13 @@ class DslApiRenderer:
         self.exported_members: dict[str, set[str]] = {}
         self.errors: list[str] = []
 
-        # Metrics reported in the final summary line.
         self.module_count = 0
         self.type_count = 0
         self.struct_count = 0
         self.enum_count = 0
         self.trait_count = 0
         self.type_alias_count = 0
+        self.reexport_count = 0
         self.free_fn_count = 0
         self.method_count = 0
         self.undocumented_count = 0
@@ -285,7 +324,7 @@ class DslApiRenderer:
             self.errors.append(f"{context}: missing required English doc comment")
             return []
 
-        if docs:
+        if docs and require_non_empty:
             for raw in docs.splitlines():
                 line = raw.strip()
                 if not line:
@@ -651,7 +690,6 @@ class DslApiRenderer:
         impl_ids: list[int],
         out: list[str],
     ) -> None:
-        """Render key trait impls (exported crate traits and visible `From<T>`)."""
         self_pinfo = self.crate.resolve_path_info(item["id"])
         self_key = (self_pinfo[0], self_pinfo[1]) if self_pinfo is not None else None
         rendered: list[tuple[int, str]] = []
@@ -681,7 +719,7 @@ class DslApiRenderer:
             rank: int | None = None
             if (tr_crate, tr_path) in self.exported_keys:
                 rank = 0
-            elif tr_crate in ALLOWED_EXTERNAL_CLOSURE_CRATES and tr_short == "From":
+            elif tr_crate in {"std", "core", "alloc"} and tr_short == "From":
                 ab = (tr.get("args") or {}).get("angle_bracketed") or {}
                 targs = [a["type"] for a in ab.get("args", []) if "type" in a]
                 if len(targs) == 1 and self._type_is_visible_for_from(targs[0]):
@@ -726,6 +764,8 @@ class DslApiRenderer:
         type_name: str,
         impl_ids: list[int],
         out: list[str],
+        *,
+        require_docs: bool,
     ) -> None:
         groups: dict[str, list[tuple[str, str | None, str]]] = {}
         group_order: list[str] = []
@@ -767,14 +807,19 @@ class DslApiRenderer:
             out.append(f"{header} {{")
             for mname, mdocs, sig in groups[header]:
                 self._emit_doc_lines(
-                    mdocs, "    ", f"{type_name}::{mname}", out, current_type=type_name
+                    mdocs,
+                    "    ",
+                    f"{type_name}::{mname}",
+                    out,
+                    require_non_empty=require_docs,
+                    current_type=type_name,
                 )
                 out.append(f"    {sig}")
             out.append("}")
 
-    def _collect_root_exports(self, root_item: dict) -> list[tuple[str, str, dict]]:
-        """Collect all public root exports and enforce structural cardinality invariants."""
-        resolved: list[tuple[str, str, dict]] = []
+    def _collect_root_exports(self, root_item: dict) -> list[tuple[str, str, dict, bool]]:
+        """Collect all public root exports as `(export_name, kind, item, owned_by_crate)`."""
+        resolved: list[tuple[str, str, dict, bool]] = []
         seen: set[tuple[str, str]] = set()
 
         for child_id in root_item["inner"]["module"]["items"]:
@@ -800,7 +845,7 @@ class DslApiRenderer:
                     if pinfo is not None:
                         self.exported_keys.add((pinfo[0], pinfo[1]))
                     self.exported_short_names.add(name)
-                    resolved.append((name, kind, child))
+                    resolved.append((name, kind, child, True))
                 continue
 
             use_info = inner["use"]
@@ -825,17 +870,39 @@ class DslApiRenderer:
                     f"in `{CRATE_NAME}` (must remain flat with module_depth == 0)"
                 )
                 continue
-            if def_crate_name != CRATE_NAME:
+            if def_crate_name != CRATE_NAME and def_crate_name not in ALLOWED_REEXPORT_CRATES:
                 self.errors.append(
-                    f"re-export `{export_name}` points outside `{CRATE_NAME}` to "
+                    f"re-export `{export_name}` points outside allowed crates to "
                     f"`{def_crate_name}::{'::'.join(def_path)}`"
                 )
                 continue
+            owned = def_crate_name == CRATE_NAME
             def_item = self.crate.item(target_id)
             if def_item is None:
-                self.errors.append(
-                    f"could not locate target item for re-export `{export_name}` "
-                    f"(`{'::'.join(def_path)}`)"
+                if owned:
+                    self.errors.append(
+                        f"could not locate target item for re-export `{export_name}` "
+                        f"(`{'::'.join(def_path)}`)"
+                    )
+                    continue
+                dedup_key = (export_name, "reexport")
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                self.exported_keys.add((def_crate_name, def_path))
+                self.exported_short_names.add(export_name)
+                resolved.append(
+                    (
+                        export_name,
+                        "reexport",
+                        {
+                            "source": use_info.get("source") or "::".join(def_path),
+                            "crate": def_crate_name,
+                            "path": def_path,
+                            "orig_kind": kind,
+                        },
+                        False,
+                    )
                 )
                 continue
             actual_kind = next(iter(def_item["inner"].keys()))
@@ -845,11 +912,13 @@ class DslApiRenderer:
             seen.add(dedup_key)
             self.exported_keys.add((def_crate_name, def_path))
             self.exported_short_names.add(export_name)
-            resolved.append((export_name, actual_kind, def_item))
+            resolved.append((export_name, actual_kind, def_item, owned))
 
-        # Populate exported member lookup for intra-doc link verification.
-        for export_name, kind, item in resolved:
+        for export_name, kind, item, _ in resolved:
             members: set[str] = set()
+            if kind == "reexport":
+                self.exported_members[export_name] = members
+                continue
             inner = item["inner"]
             if kind == "struct":
                 st = inner["struct"]
@@ -894,8 +963,7 @@ class DslApiRenderer:
                         members.add(titem["name"])
             self.exported_members[export_name] = members
 
-        # Enforce top-level cardinality invariants.
-        for export_name, kind, _ in resolved:
+        for export_name, kind, _, _ in resolved:
             if kind == "struct":
                 self.struct_count += 1
                 self.type_count += 1
@@ -908,12 +976,17 @@ class DslApiRenderer:
             elif kind == "type_alias":
                 self.type_alias_count += 1
                 self.type_count += 1
+            elif kind == "reexport":
+                self.reexport_count += 1
+                self.type_count += 1
             elif kind == "function":
                 self.free_fn_count += 1
-                self.errors.append(
-                    f"top_level_fns violation: free function `{export_name}` is forbidden "
-                    f"at `{CRATE_NAME}` crate root (expected 0)"
-                )
+
+        if self.free_fn_count > MAX_TOP_LEVEL_FNS:
+            self.errors.append(
+                f"top_level_fns violation: `{CRATE_NAME}` exports {self.free_fn_count} free "
+                f"functions (maximum allowed: {MAX_TOP_LEVEL_FNS})"
+            )
 
         if self.type_count > MAX_TOP_LEVEL_TYPES:
             self.errors.append(
@@ -923,11 +996,22 @@ class DslApiRenderer:
 
         return resolved
 
-    def render_item(self, export_name: str, kind: str, item: dict, out: list[str]) -> None:
+    def render_item(
+        self, export_name: str, kind: str, item: dict, owned: bool, out: list[str]
+    ) -> None:
+        if kind == "reexport":
+            out.append(f"pub use {item['source']};")
+            return
+
         inner = item["inner"]
         ctx_prefix = f"{CRATE_NAME}::{export_name}"
         self._emit_doc_lines(
-            item.get("docs"), "", ctx_prefix, out, current_type=export_name
+            item.get("docs"),
+            "",
+            ctx_prefix,
+            out,
+            require_non_empty=owned,
+            current_type=export_name,
         )
 
         if kind == "struct":
@@ -953,6 +1037,7 @@ class DslApiRenderer:
                         self._check_docs(
                             fitem.get("docs"),
                             f"{export_name}.{idx}",
+                            require_non_empty=owned,
                             current_type=export_name,
                         )
                         fty = self.render_type(
@@ -977,14 +1062,19 @@ class DslApiRenderer:
                         fname = fitem["name"]
                         fctx = f"{export_name}.{fname}"
                         self._emit_doc_lines(
-                            fitem.get("docs"), "    ", fctx, out, current_type=export_name
+                            fitem.get("docs"),
+                            "    ",
+                            fctx,
+                            out,
+                            require_non_empty=owned,
+                            current_type=export_name,
                         )
                         fty = self.render_type(fitem["inner"]["struct_field"], fctx)
                         out.append(f"    pub {fname}: {fty},")
                     if stripped:
                         out.append("    // ... private fields")
                     out.append("}")
-            self.render_inherent_impls(export_name, impl_ids, out)
+            self.render_inherent_impls(export_name, impl_ids, out, require_docs=owned)
             self.render_key_trait_impls(item, export_name, impl_ids, out)
 
         elif kind == "enum":
@@ -1004,7 +1094,12 @@ class DslApiRenderer:
                 vname = vitem["name"]
                 vctx = f"{export_name}::{vname}"
                 self._emit_doc_lines(
-                    vitem.get("docs"), "    ", vctx, out, current_type=export_name
+                    vitem.get("docs"),
+                    "    ",
+                    vctx,
+                    out,
+                    require_non_empty=owned,
+                    current_type=export_name,
                 )
                 vinfo = vitem["inner"]["variant"]
                 vk = vinfo["kind"]
@@ -1031,13 +1126,18 @@ class DslApiRenderer:
                         fname = fitem["name"]
                         fctx = f"{vctx}.{fname}"
                         self._emit_doc_lines(
-                            fitem.get("docs"), "        ", fctx, out, current_type=export_name
+                            fitem.get("docs"),
+                            "        ",
+                            fctx,
+                            out,
+                            require_non_empty=owned,
+                            current_type=export_name,
                         )
                         fty = self.render_type(fitem["inner"]["struct_field"], fctx)
                         out.append(f"        {fname}: {fty},")
                     out.append("    },")
             out.append("}")
-            self.render_inherent_impls(export_name, impl_ids, out)
+            self.render_inherent_impls(export_name, impl_ids, out, require_docs=owned)
             self.render_key_trait_impls(item, export_name, impl_ids, out)
 
         elif kind == "trait":
@@ -1059,11 +1159,24 @@ class DslApiRenderer:
                     ag_str, aw_str = self.render_generics(at.get("generics", {}), ctx)
                     ab = at.get("bounds") or []
                     bstr = f": {self.render_bounds(ab, ctx)}" if ab else ""
+                    self._emit_doc_lines(
+                        titem.get("docs"),
+                        "    ",
+                        ctx,
+                        out,
+                        require_non_empty=owned,
+                        current_type=export_name,
+                    )
                     out.append(f"    type {tname}{ag_str}{bstr}{aw_str};")
                 elif "function" in tinner:
                     self.method_count += 1
                     self._emit_doc_lines(
-                        titem.get("docs"), "    ", ctx, out, current_type=export_name
+                        titem.get("docs"),
+                        "    ",
+                        ctx,
+                        out,
+                        require_non_empty=owned,
+                        current_type=export_name,
                     )
                     sig = self.render_fn_sig(tname, titem, ctx, is_pub=False)
                     out.append(f"    {sig}")
@@ -1093,28 +1206,28 @@ class DslApiRenderer:
         assert root_item is not None
 
         exports = self._collect_root_exports(root_item)
-        by_name: dict[str, tuple[str, str, dict]] = {
-            export_name: (export_name, kind, item) for export_name, kind, item in exports
+        by_name: dict[str, tuple[str, str, dict, bool]] = {
+            export_name: (export_name, kind, item, owned)
+            for export_name, kind, item, owned in exports
         }
 
-        # Check crate-level doc comment hygiene.
         self._check_docs(root_item.get("docs"), CRATE_NAME)
 
         out: list[str] = [
-            f"// AUTO-GENERATED PUBLIC INTERFACE HEADER for `{CRATE_PKG}` (`tools/ptx-dsl`) — DO NOT EDIT MANUALLY.",
-            "// Regenerate via `python3 tools/ptx-dsl/gen_dsl_api.py write`.",
+            f"// AUTO-GENERATED PUBLIC INTERFACE HEADER for `{CRATE_PKG}` (`verikernel/dsl`) — DO NOT EDIT MANUALLY.",
+            "// Regenerate via `python3 verikernel/dsl/gen_dsl_api.py write`.",
             "// Verified byte-for-byte in CI by `verikernel/scripts/audit-tcb.sh` against `rustdoc` JSON.",
             "//",
-            "// Zero-dependency pure-`std` authoring eDSL for NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120a`) canonical PTX.",
+            "// Production lifetime-branded typed PTX authoring API for NVIDIA Hopper (`sm_90`/`sm_90a`) and Blackwell (`sm_120`/`sm_120a`).",
             "// Every exported type, field, variant, trait summary, and method signature is extracted",
             "// directly from `rustdoc` JSON with all implementation bodies stripped.",
             "",
         ]
 
         emitted: set[str] = set()
-        sections_to_render: list[tuple[str, list[tuple[str, str, dict]]]] = []
+        sections_to_render: list[tuple[str, list[tuple[str, str, dict, bool]]]] = []
         for title, ordered_names in TOPOLOGICAL_SECTIONS:
-            items: list[tuple[str, str, dict]] = []
+            items: list[tuple[str, str, dict, bool]] = []
             for name in ordered_names:
                 if name in by_name:
                     items.append(by_name[name])
@@ -1122,12 +1235,10 @@ class DslApiRenderer:
             if items:
                 sections_to_render.append((title, items))
 
-        remaining = [
-            entry for name, entry in by_name.items() if name not in emitted
-        ]
+        remaining = [entry for name, entry in by_name.items() if name not in emitted]
         if remaining:
             remaining.sort(key=lambda r: (ITEM_KIND_RANK.get(r[1], 99), r[0]))
-            sections_to_render.append(("4. Additional Exported Items", remaining))
+            sections_to_render.append(("5. Additional Exported Items", remaining))
 
         for sec_idx, (title, items) in enumerate(sections_to_render):
             if sec_idx > 0:
@@ -1136,10 +1247,10 @@ class DslApiRenderer:
             out.append(f"// {title}")
             out.append("// ============================================================================")
             out.append("")
-            for item_idx, (export_name, kind, item) in enumerate(items):
+            for item_idx, (export_name, kind, item, owned) in enumerate(items):
                 if item_idx > 0:
                     out.append("")
-                self.render_item(export_name, kind, item, out)
+                self.render_item(export_name, kind, item, owned, out)
 
         out.append("")
         return "\n".join(out)
@@ -1155,6 +1266,8 @@ class DslApiRenderer:
             parts.append(f"{self.trait_count} traits")
         if self.type_alias_count:
             parts.append(f"{self.type_alias_count} type aliases")
+        if self.reexport_count:
+            parts.append(f"{self.reexport_count} re-exports")
         breakdown = ", ".join(parts)
         return (
             f"{self.type_count} types ({breakdown}), "
@@ -1184,7 +1297,7 @@ def main(argv: list[str]) -> int:
     jpath = run_rustdoc_json(repo_root)
     if not jpath.is_file():
         print(
-            f"VERIKERNEL-DSL PUBLIC API GENERATION FAILED: missing rustdoc JSON `{jpath}`",
+            f"VERIKERNEL PUBLIC API GENERATION FAILED: missing rustdoc JSON `{jpath}`",
             file=sys.stderr,
         )
         return 1
@@ -1194,7 +1307,7 @@ def main(argv: list[str]) -> int:
     content = renderer.render()
 
     if renderer.errors:
-        print("VERIKERNEL-DSL PUBLIC API INVARIANT CHECK FAILED:", file=sys.stderr)
+        print("VERIKERNEL PUBLIC API INVARIANT CHECK FAILED:", file=sys.stderr)
         for err in sorted(set(renderer.errors)):
             print(f"  - {err}", file=sys.stderr)
         return 1
@@ -1213,8 +1326,8 @@ def main(argv: list[str]) -> int:
 
     if not target_path.is_file():
         print(
-            f"VERIKERNEL-DSL PUBLIC API CHECK FAILED: missing `{HEADER_REL}` "
-            "(run `python3 tools/ptx-dsl/gen_dsl_api.py write`)",
+            f"VERIKERNEL PUBLIC API CHECK FAILED: missing `{HEADER_REL}` "
+            "(run `python3 verikernel/dsl/gen_dsl_api.py write`)",
             file=sys.stderr,
         )
         return 1
@@ -1230,14 +1343,14 @@ def main(argv: list[str]) -> int:
             )
         )
         print(
-            f"VERIKERNEL-DSL PUBLIC API CHECK FAILED: `{HEADER_REL}` is out of sync with "
-            "implementation (run `python3 tools/ptx-dsl/gen_dsl_api.py write`):\n"
+            f"VERIKERNEL PUBLIC API CHECK FAILED: `{HEADER_REL}` is out of sync with "
+            "implementation (run `python3 verikernel/dsl/gen_dsl_api.py write`):\n"
             f"{diff}",
             file=sys.stderr,
         )
         return 1
 
-    print(f"verikernel-dsl PUBLIC_API.rs OK: {stats}")
+    print(f"verikernel PUBLIC_API.rs OK: {stats}")
     return 0
 
 

@@ -2,7 +2,7 @@
 
 For changes to the architecture, start with the [approved target](../../docs/verikernel.md) and [acceptance plan](../../docs/verikernel-execution.md). The package graph, local search and CLI below describe existing behavior. They are not the design for the new checker.
 
-VeriKernel separates human-reviewed declarative specifications from Verus-verified algorithms and untrusted input tools. The public scalar checker combines verified algorithms and canonical PTX emission. There is no assembly or deployment path. `verikernel-cli` only inspects frozen inputs.
+VeriKernel separates human-reviewed declarative specifications from Verus-verified algorithms, typed PTX authoring, and certified artifact packaging. The public scalar checker combines verified algorithms with canonical PTX emission, and `verikernel-cli` verifies frozen frames and packages only proof-carrying `CheckedKernel` outputs into content-addressed `.cubin` and `veriengine::opt::OpCandidate` JSON artifacts.
 
 ## Core crate graph
 
@@ -12,11 +12,11 @@ VeriKernel separates human-reviewed declarative specifications from Verus-verifi
 | `verimath-check` | Finite arithmetic and bounds, rounding cells and algebraic algorithms, with their refinement proofs. |
 | `verimath` | Ordinary Rust functions over typed values. Freezes an `OpSpec` and exposes input, output and math positions without running the body again. |
 | `verimath-macros` | Generates the typed interface from a Rust signature and the output names. No interpretation of function bodies. |
-| `verikernel` | Ordinary Rust construction of `KernelProgram` and `CoreLaunch` against typed math ports. No checker or simulator. |
+| `verikernel` | Ordinary Rust construction of `KernelProgram` and `CoreLaunch` against typed math ports (plus standalone unverified PTX preview for simulation/experiments) and generated [PUBLIC_API.rs](../dsl/PUBLIC_API.rs). No checker or simulator. |
 | `verikernel-model` | `launch::CoreLaunch`, `hardware` profiles and scalar and BF16 outcomes, virtual registers, target legality, lowering and encoding relations, execution and observations, satisfaction and warp fragments. |
 | `verikernel-format` | Canonical math, program and launch bytes and structural `lower_ptx`, `encode_ptx` and `emit::lower_and_encode_ptx` with correspondence proofs. |
 | `verikernel-check` | Verified scalar decision, access binding, physical integer reasoning, layout, resource, span, operand and concurrency checks, target profile construction and conditional reduction bounds. |
-| `verikernel-cli` | Thin, untrusted input parsing and I/O: Rust math + manifest freezing, launch binding, straight-line PTX parsing and `INSPECT ONLY · not verified` output. |
+| `verikernel-cli` | Certified `.cubin` assembler and `veriengine::opt::OpCandidate` packager: verifies frozen `(S, P, L)` frames via `verikernel-check`, accepts only `&CheckedKernel`, assembles via `ptxas` with zero-spill enforcement, and emits content-addressed `<sha256>` + `candidate.json`. |
 
 Only the two models are declarative: data, `spec fn`s, `proof fn`s and ghost declarations, no executable `fn` even under `cfg`. The checkers and format crate implement verified algorithms with no caller preconditions on public executable entrypoints. Their existence is not a kernel verdict.
 
@@ -28,9 +28,8 @@ Direct dependencies:
 - `verikernel` depends only on `verimath`, `verikernel-model` and `verikernel-format`. It is not a verified root.
 - `verikernel-format` depends directly on both models. It cannot call either checker.
 - `verikernel-check` consumes both models, `verimath-check` and `verikernel-format`.
-- `cli` uses `verimath-model`, `verikernel-model`, `clap`, `serde`, `serde_json` (with `float_roundtrip` and `raw_value`) and `syn` (default features disabled, `full,parsing`). It does not depend on the checkers, format crate, either optional tool or VeriEngine.
-- `tools/ptx-dsl` has no dependencies, including in tests.
-- `tools/ptx-sim` depends normally only on `verikernel-model`; its dev-dependencies are `verikernel-dsl`, `serde`, `serde_json` (with `float_roundtrip`) and `sha2`. It has no runtime or verifier dependency, and no core crate depends on it.
+- `verikernel-cli` uses `verimath-model`, `verimath-check`, `verikernel-model`, `verikernel-format`, `verikernel-check`, `clap`, `serde`, `serde_json` (with `float_roundtrip`), and `sha2`; its dev-dependencies add `verimath` and `verikernel` for end-to-end packaging tests. It does not depend on `verikernel-sim` or VeriEngine.
+- `tools/ptx-sim` depends normally only on `verikernel-model`; its dev-dependencies are `verikernel`, `serde`, `serde_json` (with `float_roundtrip`) and `sha2`. It has no runtime or verifier dependency, and no core crate depends on it.
 
 ## Typed PTX
 
@@ -47,7 +46,7 @@ k.hint(result).represents(op.math().y, [0]);
 
 `Submission::frames()` gives the canonical operator, program and launch slices. `hints()` borrows those exact bytes and a separate ordered list of suggestions about ideal scalar results. Removing or changing the suggestions cannot change the submitted instructions or their encoding. A suggestion is neither an assumption nor proof. See the [complete examples](../dsl/tests/scalar.rs).
 
-The [typed grid example](../dsl/tests/grid.rs) constructs one-dimensional indices and byte addresses without strings. Predicates and [guarded regions](../dsl/tests/guard.rs) use typed definitions. A branch-local definition cannot escape as a dominating value. A write on either arm invalidates an incoming definition of that register at the join. Unsupported branch-local observations are reported at finalization and never erase a branch. A [counted loop](../dsl/tests/loops.rs) passes initialized physical registers, not mathematical values, through the header and exit. The body can write listed carries and locals; changing an invariant or replacing a carry with a different physical register is an authoring error. A zero-trip exit sees the initial values. Each returned top-level F32 carry can name its mathematical result directly. Loop headers, body definitions and nested exits are not top-level results. The standalone `tools/ptx-dsl` exercises additional schedules for experiments; it is not a second source of certification inputs.
+The [typed grid example](../dsl/tests/grid.rs) constructs one-dimensional indices and byte addresses without strings. Predicates and [guarded regions](../dsl/tests/guard.rs) use typed definitions. A branch-local definition cannot escape as a dominating value. A write on either arm invalidates an incoming definition of that register at the join, while `if_else_state` and `if_then_state` carry explicit register state across joins without copies. Unsupported branch-local observations are reported at finalization and never erase a branch. A [counted loop](../dsl/tests/loops.rs) passes initialized physical registers, not mathematical values, through the header and exit. The body can write listed carries and locals; changing an invariant or replacing a carry with a different physical register is an authoring error. A zero-trip exit sees the initial values. Each returned top-level F32 carry can name its mathematical result directly. Loop headers, body definitions and nested exits are not top-level results. Standalone `build_unverified` previews lower through the same verified encoder for CPU simulation and experiments; preview bytes are never a certification input. [PUBLIC_API.rs](../dsl/PUBLIC_API.rs) is generated from rustdoc JSON by [gen_dsl_api.py](../dsl/gen_dsl_api.py).
 
 [`shfl_bfly_f32`](development.md#full-warp-exchange) takes an initialized F32 definition, a destination and a five-bit immediate. Its outputs are new physical definitions, including for an in-place exchange. Use typed shifts and masks to project lane coordinates. The [synchronous block path](development.md#synchronous-blocks) takes packed definitions and shared handles directly, without text bindings.
 
@@ -260,10 +259,6 @@ The [hardware module](../model/src/hardware/mod.rs) contains declarative model a
 
 [profile.rs](../check/src/profile.rs) constructs the executable profile and proves it equals `spec_hw_profile` for the target. `lemma_profile_log2_e` ties the actual `1/ln(2)` profile word and its two dyadic bounds to the completed real on every modeled target. This checks the constants, not the behavior of an instruction on silicon. The verified components support numerical envelopes, affine/Farkas bounds, partition/swizzle/span facts, operand checks and related algebra, but there is no end-to-end theorem from a CLI input to kernel satisfaction or assembly authorization.
 
-## Optional tools
+## Optional simulator tool
 
-[tools/ptx-dsl](../../tools/ptx-dsl/README.md) is the zero-dependency `verikernel-dsl` authoring API. `finish_with_hints()` returns the PTX and static shared byte count of `finish()` plus optional untrusted JSON captured during index, address, guard and loop expansion. Any consumer must rematch provisional body rows against final PTX. No core crate consumes the JSON. Only the typed address candidates above are supported by local search.
-
-Shared-memory declarations derive element width from the PTX type (`b8`, `b16`, `b32`, `u32`, `f32`, `b64`) and check size, alignment and cumulative footprint before mutating the builder; `declare_shared`, `Mbarrier::declare` and `SwizzledTile::declare` return errors on invalid or overflowing layouts. Its output is untrusted, and launch metadata must not be trusted from builder counters. [PUBLIC_API.rs](../../tools/ptx-dsl/PUBLIC_API.rs) is generated from rustdoc JSON by [gen_dsl_api.py](../../tools/ptx-dsl/gen_dsl_api.py).
-
-`tools/ptx-sim` is a CPU PTX simulator and numerical codec/experiment package. It simulates concrete PTX and tensor-map launches, includes scoped-call and multi-rank view models over reusable buffers, and checks historical calibration data. Its parser rejects lossy directives, decimal floating literals and unsupported headers/qualifiers rather than silently dropping instructions. CPU experiments in `tools/ptx-sim/tests/` assemble generated Hopper and Blackwell GEMM and causal GQA kernels with `ptxas` and compare simulated outputs against independent `f64` references and mutation controls. Simulator, calibration and experiment results diagnose examples; they cannot establish a proof, issue a verdict or authorize a kernel.
+`tools/ptx-sim` is a CPU PTX simulator and numerical codec/experiment package. It simulates concrete PTX and tensor-map launches, includes scoped-call and multi-rank view models over reusable buffers, and checks historical calibration data. Its parser rejects lossy directives, decimal floating literals and unsupported headers/qualifiers rather than silently dropping instructions. CPU experiments in `tools/ptx-sim/tests/` author Hopper and Blackwell GEMM and causal GQA kernels with `verikernel::build_unverified`, assemble them with `ptxas` (asserting zero stack frame, spill loads and spill stores), and compare simulated outputs against independent `f64` references and mutation controls. Simulator, calibration and experiment results diagnose examples; they cannot establish a proof, issue a verdict or authorize a kernel.

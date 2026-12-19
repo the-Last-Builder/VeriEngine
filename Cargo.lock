@@ -2968,14 +2968,15 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
- "syn 3.0.10",
+ "sha2",
+ "verikernel",
+ "verikernel-check",
+ "verikernel-format",
  "verikernel-model",
+ "verimath",
+ "verimath-check",
  "verimath-model",
 ]
-
-[[package]]
-name = "verikernel-dsl"
-version = "0.1.0"
 
 [[package]]
 name = "verikernel-format"
@@ -3001,7 +3002,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "verikernel-dsl",
+ "verikernel",
  "verikernel-model",
 ]
 
