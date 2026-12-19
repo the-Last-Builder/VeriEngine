@@ -34,8 +34,6 @@ spec fn operands(bit: bool) -> ThreadState {
     }
 }
 
-// addend is a register ID, not an immediate: 2 supplies the half-ulp
-// increment, 3 removes it. Both versions overwrite their first operand.
 /// The same emitted word has a different source meaning. Loading raw bits
 /// discards a previous exact value; a rounded operand records its own.
 proof fn constant_source(value: Constant, bits: u32, v: IdealValues)
@@ -55,6 +53,8 @@ proof fn constant_source(value: Constant, bits: u32, v: IdealValues)
 {
 }
 
+// addend is a register ID, not an immediate: 2 supplies the half-ulp
+// increment, 3 removes it. Both versions overwrite their first operand.
 spec fn fma(addend: u32) -> KernelInst {
     KernelInst::FmaRnF32 {
         dst_f: RegF32 { id: 0 },
@@ -94,6 +94,36 @@ proof fn lemma_operands()
         &&& t.finite(0) && t.decode(0) == 0real
         &&& two(-24) > 0real
     }) by (compute);
+}
+
+// The physical register contains one. Its exact definition can still be
+// zero: do not silently fall back to the bits for a reciprocal, even in place.
+proof fn aliased_sfu() {
+    hide(Storage::finite);
+    hide(Storage::decode);
+    lemma_operands();
+    let s = operands(true);
+    let f = RegF32 { id: 0 };
+    let v = with_result(0real);
+    let one = Cut::point(1real);
+    let inv = KernelInst::RcpApproxFtzF32 { dst_f: f, src_f: f };
+    let exp = KernelInst::Ex2ApproxF32 { dst_f: f, src_f: f, ftz: true };
+    assert(ideal_reg(s, v, f) == Some(Cut::point(0real)));
+    assert(ideal_transfer(inv, s, v) == None);
+    verimath_model::analysis::lemma_point(0real);
+    verimath_model::analysis::lemma_point(1real);
+    verimath_model::analysis::limits::lemma_point_order(1real, 0real);
+    assert(one != Cut::point(0real));
+    assert(ideal_transfer(inv, s, empty_ideal()) == Some(
+        write_ideal_reg(empty_ideal(), f, Some(one.div(one))),
+    ));
+    assert(ideal_transfer(exp, s, v) == Some(
+        write_ideal_reg(v, f, Some(ex2::exp2(Cut::point(0real)))),
+    ));
+    let bad = spec_set_f(s, 0, 0x7fc00000);
+    reveal(vstd::arithmetic::power::pow);
+    assert(!Storage::F32.finite(0x7fc00000)) by (compute);
+    assert(ideal_transfer(exp, bad, v) == None);
 }
 
 /// At x = 1 both the specified and the zero-addend variant can meet the budget with

@@ -532,7 +532,8 @@ proof fn lemma_replay_prefix(
     }
 }
 
-// Physical execution supplies neither an ideal result nor whole-program support.
+// The ideal follows only successful physical steps. Neither one grants
+// whole-program admission or raw transport.
 proof fn example_sfu_coverage(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
@@ -548,7 +549,8 @@ proof fn example_sfu_coverage(
     ensures
         !spec_transport_inst(inst),
         !crate::satisfaction::grid_opcode(inst),
-        crate::ideal::ideal_step(lines, ctx, s, v) == None,
+        !spec_is_next(lines, ctx, s) ==> crate::ideal::ideal_step(lines, ctx, s, v) == None,
+        !spec_supported_inst(inst) ==> crate::ideal::ideal_transfer(inst, s, v) == None,
         spec_supported_inst(inst) == (inst is RcpApproxFtzF32 || inst->Ex2ApproxF32_ftz),
         !spec_supported_inst(inst) ==> spec_step(lines, ctx, s) == StepOutcome::Faulted(
             s,

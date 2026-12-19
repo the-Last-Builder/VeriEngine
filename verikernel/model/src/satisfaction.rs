@@ -153,8 +153,8 @@ pub open spec fn cta_instruction(inst: KernelInst) -> bool {
 
 /// Source preflight recognizes opcodes before detailed operand diagnostics.
 pub open spec fn grid_opcode(inst: KernelInst) -> bool {
-    // FTZ ex2 and reciprocal have physical steps but no ideal transfer.
-    // Keep them outside whole-program preflight, including on untaken paths.
+    // Local physical and ideal steps do not establish a checked numerical
+    // grid return. Keep both SFUs outside preflight, even on untaken paths.
     match inst {
         KernelInst::Ex2ApproxF32 { .. } | KernelInst::RcpApproxFtzF32 { .. } => false,
         _ => spec_supported_inst(inst) || crate::warp::shuffle::supported(inst) || cta_instruction(
@@ -920,6 +920,96 @@ proof fn lemma_identity_test_transport(copy: bool)
     }
 }
 
+// Stop at the actual state with both parameters loaded. The memory-event
+// projection and the physical step always inspect the same fetched instruction.
+proof fn lemma_identity_test_access(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    b: ThreadState,
+    copy: bool,
+)
+    requires
+        lines == identity_test_lines(copy),
+        b.pc == 2 && b.f.len() > 0 && b.rd.len() >= 2,
+        ctx.params_u64.dom().contains(0) && ctx.params_u64.dom().contains(1),
+        b.rd[0] == Some(ctx.params_u64[0] as int),
+        b.rd[1] == Some(ctx.params_u64[1] as int),
+        ctx.params_u64[0] % 4 == 0,
+        ctx.params_u64[1] % 4 == 0,
+        spec_first_uninit_byte(b.mem, ctx.params_u64[0] as int, 4) == None,
+    ensures
+        ({
+            let c = spec_next_state(lines, ctx, b);
+            let d = spec_next_state(lines, ctx, c);
+            let x = ctx.params_u64[0] as int;
+            let y = ctx.params_u64[1] as int;
+            &&& spec_is_next(lines, ctx, b) && spec_is_next(lines, ctx, c)
+            &&& spec_step(lines, ctx, d) == StepOutcome::Terminated(d)
+            &&& match spec_step_mem_event(lines, ctx, b, 2) {
+                Some(e) => copy && !e.is_write && e.addr == x && e.width == 4,
+                None => !copy,
+            }
+            &&& spec_step_mem_event(lines, ctx, c, 3) matches Some(e) && e.is_write && e.addr == y
+                && e.width == 4
+            &&& d.mem == spec_store_u32_le(
+                b.mem,
+                y,
+                if copy {
+                    spec_load_u32_le(b.mem, x)
+                } else {
+                    0
+                },
+            )
+        }),
+{
+    hide(spec_load_u32_le);
+    hide(spec_store_u32_le);
+    hide(spec_mem_bytes_le);
+    hide(spec_u32_le_bytes);
+    hide(spec_first_uninit_byte);
+    let x = ctx.params_u64[0] as int;
+    let y = ctx.params_u64[1] as int;
+    let mem = b.mem;
+    assert(spec_is_next(lines, ctx, b));
+    let c = spec_next_state(lines, ctx, b);
+    let word = if copy {
+        spec_load_u32_le(mem, x)
+    } else {
+        0
+    };
+    assert(c.pc == 3 && c.f[0] == Some(word));
+    assert(spec_is_next(lines, ctx, c));
+    let d = spec_next_state(lines, ctx, c);
+    assert(d.pc == 4 && d.mem == spec_store_u32_le(mem, y, word));
+    assert(spec_step(lines, ctx, d) == StepOutcome::Terminated(d));
+}
+
+// A parameter load never emits a memory event. Prove the transition once
+// without exposing the complete execution function on later trace states.
+proof fn lemma_identity_param(
+    lines: Seq<FlatPtxLine>,
+    ctx: ThreadContext,
+    s: ThreadState,
+    id: u32,
+    j: nat,
+)
+    requires
+        s.pc < lines.len(),
+        lines[s.pc as int] == (FlatPtxLine::Inst {
+            inst: KernelInst::LoadParamU64 { dst_rd: Reg64 { id }, param_id: id },
+        }),
+        ctx.params_u64.dom().contains(id),
+        id < s.rd.len(),
+    ensures
+        spec_is_next(lines, ctx, s),
+        spec_step_mem_event(lines, ctx, s, j) == None,
+        spec_next_state(lines, ctx, s) == spec_with_pc(
+            spec_set_rd(s, id, ctx.params_u64[id] as int),
+            s.pc + 1,
+        ),
+{
+}
+
 // Record the four local transitions once. In particular, a constant
 // store has no source load and both parameter fetches are event-free.
 proof fn lemma_identity_test_steps(
@@ -970,34 +1060,18 @@ proof fn lemma_identity_test_steps(
         }),
 {
     hide(kernel_lines);
-    hide(spec_load_u32_le);
-    hide(spec_store_u32_le);
-    hide(spec_mem_bytes_le);
-    hide(spec_u32_le_bytes);
+    hide(spec_step);
+    hide(spec_step_mem_event);
     hide(spec_first_uninit_byte);
     let x = ctx.params_u64[0] as int;
-    let y = ctx.params_u64[1] as int;
     lemma_first_uninit_byte_none_iff_initialized(mem, x, 4);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
-    assert(spec_is_next(lines, ctx, init));
     let a = spec_next_state(lines, ctx, init);
-    assert(a.pc == 1 && a.rd[0] == Some(x));
-    assert(spec_is_next(lines, ctx, a));
     let b = spec_next_state(lines, ctx, a);
-    assert(b.pc == 2 && b.rd[1] == Some(y));
-    assert(spec_is_next(lines, ctx, b));
-    let c = spec_next_state(lines, ctx, b);
-    let word = if copy {
-        spec_load_u32_le(mem, x)
-    } else {
-        0
-    };
-    assert(c.pc == 3 && c.f[0] == Some(word));
-    assert(spec_is_next(lines, ctx, c));
-    let d = spec_next_state(lines, ctx, c);
-    assert(d.pc == 4 && d.mem == spec_store_u32_le(mem, y, word));
-    assert(spec_step(lines, ctx, d) == StepOutcome::Terminated(d));
+    lemma_identity_param(lines, ctx, init, 0, 0);
+    lemma_identity_param(lines, ctx, a, 1, 1);
+    lemma_identity_test_access(lines, ctx, b, copy);
 }
 
 proof fn lemma_identity_test_trace(
