@@ -34,6 +34,7 @@ use crate::satisfaction::grouped::{
 };
 
 mod controls;
+pub mod observation;
 pub mod reader;
 
 verus! {
