@@ -818,6 +818,103 @@ fn swizzled_smem_addr_modes_and_negative_controls() {
     let (_, bytes) = lower_and_encode_ptx(&launch, &program).unwrap();
     let text = String::from_utf8(bytes).unwrap();
     assert!(text.contains("mad.lo.u32"));
+    assert!(text.contains("shr.u32"));
     assert!(text.contains("and.b32"));
     assert!(text.contains("xor.b32"));
+
+    // Verify exact Swizzle<B,4,3> address arithmetic (tile-relative XOR before `+ base`,
+    // including non-atom-aligned `base = 16`) by evaluating the emitted instruction sequence.
+    for (kind, pitch, mask, base_val, row_val, col_val) in [
+        (SwizzleKind::Linear, 16u32, 0u32, 16u32, 5u32, 0u32),
+        (SwizzleKind::Pad16B, 64u32, 0u32, 16u32, 3u32, 16u32),
+        (SwizzleKind::Xor32B, 32u32, 1u32, 16u32, 4u32, 0u32),
+        (SwizzleKind::Xor32B, 32u32, 1u32, 256u32, 7u32, 16u32),
+        (SwizzleKind::Xor64B, 64u32, 3u32, 16u32, 5u32, 32u32),
+        (SwizzleKind::Xor64B, 64u32, 3u32, 512u32, 7u32, 48u32),
+        (SwizzleKind::Xor128B, 128u32, 7u32, 16u32, 1u32, 0u32),
+        (SwizzleKind::Xor128B, 128u32, 7u32, 1024u32, 6u32, 96u32),
+    ] {
+        let sub = build(
+            &op,
+            Launch {
+                entry: "swizzle_eval",
+                target: TargetArch::Sm120a,
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+            },
+            |k, _| {
+                let (b_r, r_r, c_r, out_r) = (k.r()?, k.r()?, k.r()?, k.r()?);
+                let b = k.mov_u32(b_r, base_val)?;
+                let r = k.mov_u32(r_r, row_val)?;
+                let c = k.mov_u32(c_r, col_val)?;
+                let _ = k.swizzled_smem_addr(out_r, b, r, c, pitch, kind)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let (_, prog_bytes, _) = sub.frames();
+        let prog = read_program(prog_bytes).unwrap();
+        let mut regs = vec![0u32; prog.reg_r_count as usize];
+        let eval_op = |regs: &[u32], op: verikernel_model::ir::U32Operand| match op {
+            verikernel_model::ir::U32Operand::Reg { reg } => regs[reg.id as usize],
+            verikernel_model::ir::U32Operand::Imm { val } => val,
+        };
+        for stmt in &prog.body {
+            if let verikernel_model::ir::KernelStmt::Inst { inst, .. } = stmt {
+                match inst {
+                    KernelInst::MovU32 { dst_r, src_u32 } => {
+                        regs[dst_r.id as usize] = eval_op(&regs, *src_u32);
+                    }
+                    KernelInst::MadLoU32 {
+                        dst_r,
+                        a_r,
+                        b_u32,
+                        c_r,
+                    } => {
+                        regs[dst_r.id as usize] = regs[a_r.id as usize]
+                            .wrapping_mul(eval_op(&regs, *b_u32))
+                            .wrapping_add(regs[c_r.id as usize]);
+                    }
+                    KernelInst::AddU32 {
+                        dst_r,
+                        lhs_r,
+                        rhs_u32,
+                    } => {
+                        regs[dst_r.id as usize] =
+                            regs[lhs_r.id as usize].wrapping_add(eval_op(&regs, *rhs_u32));
+                    }
+                    KernelInst::ShrU32 {
+                        dst_r,
+                        src_r,
+                        shift,
+                    } => regs[dst_r.id as usize] = regs[src_r.id as usize] >> *shift,
+                    KernelInst::ShlB32 {
+                        dst_r,
+                        src_r,
+                        shift,
+                    } => regs[dst_r.id as usize] = regs[src_r.id as usize] << *shift,
+                    KernelInst::AndB32 { dst_r, src_r, mask } => {
+                        regs[dst_r.id as usize] = regs[src_r.id as usize] & *mask;
+                    }
+                    KernelInst::XorB32 {
+                        dst_r,
+                        lhs_r,
+                        rhs_u32,
+                    } => {
+                        regs[dst_r.id as usize] =
+                            regs[lhs_r.id as usize] ^ eval_op(&regs, *rhs_u32);
+                    }
+                    other => panic!("unexpected swizzle inst: {other:?}"),
+                }
+            }
+        }
+        let eff_pitch = if kind == SwizzleKind::Pad16B {
+            pitch + 16
+        } else {
+            pitch
+        };
+        let off = row_val * eff_pitch + col_val;
+        let expected = base_val + (off ^ (((off >> 7) & mask) << 4));
+        assert_eq!(regs[3], expected, "mismatch for {kind:?} base={base_val}");
+    }
 }

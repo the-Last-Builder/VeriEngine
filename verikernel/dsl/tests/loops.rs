@@ -661,7 +661,11 @@ fn multi_slot_mbarrier_ring_producer_consumer_loop_carries_and_controls() {
             k.if_then(leader, |k| ring.init(k, 1, 128))?;
             k.bar_sync()?;
 
-            // Zero step and aliased iv/limit fail cleanly before entering the loop.
+            // Zero step, aliased iv/limit, and aliased advance_slot fail cleanly.
+            assert_eq!(
+                ring.advance_slot(k, i, i).err(),
+                Some(Error::DuplicateDestination)
+            );
             assert_eq!(
                 ring.producer_loop(k, i, n, 0, [], |_, _, _, _, f| Ok(f))
                     .err(),

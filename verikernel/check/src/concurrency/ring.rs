@@ -641,8 +641,17 @@ impl PipelineRing {
         self.cfg
     }
 
-    pub closed spec fn all_slots_empty(&self) -> bool {
-        forall|s: int| 0 <= s < self.lifecycle@.len() ==> (#[trigger] self.lifecycle@[s]) is Empty
+    pub closed spec fn lifecycles(&self) -> Seq<SlotLifecycle> {
+        self.lifecycle@
+    }
+
+    pub closed spec fn completed_count(&self) -> nat {
+        self.completed_iters as nat
+    }
+
+    pub open spec fn all_slots_empty(&self) -> bool {
+        forall|s: int|
+            0 <= s < self.lifecycles().len() ==> (#[trigger] self.lifecycles()[s]) is Empty
     }
 
     /// Initialize a verified pipeline ring from explicit `MbarrierInit` and publication fence
@@ -654,8 +663,17 @@ impl PipelineRing {
         pub_fence: &KernelInst,
     ) -> (res: Result<Self, RingError>)
         ensures
-            res is Ok ==> res->Ok_0.invariant_holds() && res->Ok_0.all_slots_empty()
-                && res->Ok_0.config() == cfg,
+            res is Ok ==> {
+                let r = res->Ok_0;
+                &&& r.invariant_holds()
+                &&& r.all_slots_empty()
+                &&& r.config() == cfg
+                &&& r.completed_count() == 0
+                &&& r.lifecycles() =~= Seq::new(
+                    cfg.stages as nat,
+                    |_s: int| SlotLifecycle::Empty { next_gen: 0 },
+                )
+            },
     {
         check_ring_layout(&cfg)?;
         let KernelInst::MbarrierInit { expected_arrivals: f_exp, .. } = *full_init else {
@@ -733,6 +751,12 @@ impl PipelineRing {
         ensures
             old(self).invariant_holds() ==> final(self).invariant_holds(),
             old(self).invariant_holds() ==> final(self).config() == old(self).config(),
+            res is Ok && old(self).invariant_holds() ==> spec_ring_step_valid(
+                &old(self).config(),
+                old(self).lifecycles(),
+                old(self).completed_count(),
+                *op,
+            ) == Some((final(self).lifecycles(), final(self).completed_count())),
             res is Ok && old(self).invariant_holds() ==> match *op {
                 RingStep::ProduceG2S {
                     iter,
@@ -783,9 +807,31 @@ impl PipelineRing {
                     &&& !phase::waiting_for(filled, g + 2, parity as int)
                     &&& (g >= 2 ==> !phase::waiting_for(filled, (g - 2) as nat, parity as int))
                 },
-                RingStep::DrainSlot { iter, slot, .. } => {
+                RingStep::DrainSlot { iter, slot, arrived_consumers, used_bar_sync } => {
                     let stages = old(self).config().stages as nat;
-                    slot as nat == super::mbarrier_ring_slot(iter as nat, stages)
+                    let g = (iter as nat) / stages;
+                    &&& slot as nat == super::mbarrier_ring_slot(iter as nat, stages)
+                    &&& match old(self).config().drain {
+                        DrainPolicy::CtaBarSync => used_bar_sync,
+                        DrainPolicy::EmptyBarrier { expected_arrivals, .. } => {
+                            let eb = Phase {
+                                address: old(self).config().empty_bar_addrs@[slot as int] as int,
+                                generation: g,
+                                expected: expected_arrivals as nat,
+                                pending: expected_arrivals as nat,
+                                debt: 0,
+                                observed: true,
+                            };
+                            let r = Remaining {
+                                arrivals: arrived_consumers as nat,
+                                expect: 0,
+                                credit: 0,
+                            };
+                            &&& arrived_consumers == expected_arrivals
+                            &&& balanced(eb, r)
+                            &&& exists|steps: Seq<Change>| #[trigger] schedule(r, steps)
+                        },
+                    }
                 },
             },
     {
@@ -851,7 +897,7 @@ impl PipelineRing {
                         },
                     );
                 }
-                if extra_arrivals == u32::MAX {
+                if next_gen == u64::MAX || extra_arrivals == u32::MAX {
                     return Err(RingError::BarrierFundingFailed { slot });
                 }
                 let total_arrivals = extra_arrivals + 1;
@@ -870,6 +916,15 @@ impl PipelineRing {
                     slot,
                     SlotLifecycle::Filled { generation: next_gen, tx_bytes: tma_transfer_bytes },
                 );
+                proof {
+                    assert(self.lifecycle@ =~= old(self).lifecycle@.update(
+                        slot as int,
+                        SlotLifecycle::Filled {
+                            generation: next_gen,
+                            tx_bytes: tma_transfer_bytes,
+                        },
+                    ));
+                }
                 Ok(())
             },
             RingStep::WaitFull { iter, slot, claimed_gen, parity } => {
@@ -929,6 +984,12 @@ impl PipelineRing {
                     );
                 }
                 self.lifecycle.set(slot, SlotLifecycle::Reading { generation });
+                proof {
+                    assert(self.lifecycle@ =~= old(self).lifecycle@.update(
+                        slot as int,
+                        SlotLifecycle::Reading { generation },
+                    ));
+                }
                 Ok(())
             },
             RingStep::DrainSlot { iter, slot, arrived_consumers, used_bar_sync } => {
@@ -983,6 +1044,12 @@ impl PipelineRing {
                 }
                 self.lifecycle.set(slot, SlotLifecycle::Empty { next_gen: generation + 1 });
                 self.completed_iters += 1;
+                proof {
+                    assert(self.lifecycle@ =~= old(self).lifecycle@.update(
+                        slot as int,
+                        SlotLifecycle::Empty { next_gen: (generation + 1) as u64 },
+                    ));
+                }
                 Ok(())
             },
         }
@@ -991,7 +1058,7 @@ impl PipelineRing {
     /// Ensure no slot has an unwaited TMA transfer (`NoWait`) or undrained consumer readers.
     pub fn finish(&self) -> (res: Result<u64, RingError>)
         ensures
-            res is Ok ==> self.all_slots_empty(),
+            res is Ok ==> self.all_slots_empty() && res->Ok_0 as nat == self.completed_count(),
     {
         let mut s: usize = 0;
         while s < self.lifecycle.len()
@@ -1013,6 +1080,181 @@ impl PipelineRing {
     }
 }
 
+/// Declarative validity and monotonic state transition for one TMA + `mbarrier` pipeline step.
+pub open spec fn spec_ring_step_valid(
+    cfg: &RingConfig,
+    lifecycles: Seq<SlotLifecycle>,
+    completed: nat,
+    op: RingStep,
+) -> Option<(Seq<SlotLifecycle>, nat)> {
+    let stages = cfg.stages as nat;
+    if stages == 0 || lifecycles.len() != stages {
+        None
+    } else {
+        match op {
+            RingStep::ProduceG2S {
+                iter,
+                slot,
+                elected_issuers,
+                expect_tx_bytes,
+                tma_transfer_bytes,
+                extra_arrivals,
+            } => {
+                let g = (iter as nat) / stages;
+                let b = Phase {
+                    address: cfg.full_bar_addrs@[slot as int] as int,
+                    generation: g,
+                    expected: cfg.full_expected_arrivals as nat,
+                    pending: cfg.full_expected_arrivals as nat,
+                    debt: 0,
+                    observed: true,
+                };
+                let r = Remaining {
+                    arrivals: (1 + extra_arrivals as nat),
+                    expect: expect_tx_bytes as nat,
+                    credit: tma_transfer_bytes as nat,
+                };
+                if slot < stages && slot as nat == super::mbarrier_ring_slot(iter as nat, stages)
+                    && elected_issuers == 1 && lifecycles[slot as int] == (SlotLifecycle::Empty {
+                    next_gen: g as u64,
+                }) && g < u64::MAX && expect_tx_bytes == tma_transfer_bytes && tma_transfer_bytes
+                    == cfg.slot_bytes && 1 + extra_arrivals as nat
+                    == cfg.full_expected_arrivals as nat && balanced(b, r) && (exists|
+                    steps: Seq<Change>,
+                | #[trigger]
+                    schedule(r, steps)) {
+                    Some(
+                        (
+                            lifecycles.update(
+                                slot as int,
+                                SlotLifecycle::Filled {
+                                    generation: g as u64,
+                                    tx_bytes: tma_transfer_bytes,
+                                },
+                            ),
+                            completed,
+                        ),
+                    )
+                } else {
+                    None
+                }
+            },
+            RingStep::WaitFull { iter, slot, claimed_gen, parity } => {
+                let g = (iter as nat) / stages;
+                let filled = Phase {
+                    address: cfg.full_bar_addrs@[slot as int] as int,
+                    generation: g + 1,
+                    expected: cfg.full_expected_arrivals as nat,
+                    pending: cfg.full_expected_arrivals as nat,
+                    debt: 0,
+                    observed: false,
+                };
+                if slot < stages && slot as nat == super::mbarrier_ring_slot(iter as nat, stages)
+                    && lifecycles[slot as int] == (SlotLifecycle::Filled {
+                    generation: g as u64,
+                    tx_bytes: cfg.slot_bytes,
+                }) && claimed_gen as nat == g && parity as nat == super::mbarrier_ring_phase(
+                    iter as nat,
+                    stages,
+                ) && phase::waiting_for(filled, g, parity as int) && phase::parity_passes(
+                    filled,
+                    parity as int,
+                ) && !phase::waiting_for(filled, g + 2, parity as int) && (g >= 2
+                    ==> !phase::waiting_for(filled, (g - 2) as nat, parity as int)) {
+                    Some(
+                        (
+                            lifecycles.update(
+                                slot as int,
+                                SlotLifecycle::Reading { generation: g as u64 },
+                            ),
+                            completed,
+                        ),
+                    )
+                } else {
+                    None
+                }
+            },
+            RingStep::DrainSlot { iter, slot, arrived_consumers, used_bar_sync } => {
+                let g = (iter as nat) / stages;
+                let drain_ok = match cfg.drain {
+                    DrainPolicy::CtaBarSync => used_bar_sync,
+                    DrainPolicy::EmptyBarrier { expected_arrivals, .. } => {
+                        let eb = Phase {
+                            address: cfg.empty_bar_addrs@[slot as int] as int,
+                            generation: g,
+                            expected: expected_arrivals as nat,
+                            pending: expected_arrivals as nat,
+                            debt: 0,
+                            observed: true,
+                        };
+                        let r = Remaining {
+                            arrivals: arrived_consumers as nat,
+                            expect: 0,
+                            credit: 0,
+                        };
+                        &&& arrived_consumers == expected_arrivals
+                        &&& balanced(eb, r)
+                        &&& exists|steps: Seq<Change>| #[trigger] schedule(r, steps)
+                    },
+                };
+                if slot < stages && slot as nat == super::mbarrier_ring_slot(iter as nat, stages)
+                    && lifecycles[slot as int] == (SlotLifecycle::Reading { generation: g as u64 })
+                    && g < u64::MAX && completed < u64::MAX && drain_ok {
+                    Some(
+                        (
+                            lifecycles.update(
+                                slot as int,
+                                SlotLifecycle::Empty { next_gen: (g + 1) as u64 },
+                            ),
+                            completed + 1,
+                        ),
+                    )
+                } else {
+                    None
+                }
+            },
+        }
+    }
+}
+
+/// Forward trace semantics for a sequence of `RingStep`s from `(lifecycles, completed)`.
+pub open spec fn spec_pipeline_trace_run(
+    cfg: &RingConfig,
+    lifecycles: Seq<SlotLifecycle>,
+    completed: nat,
+    trace: Seq<RingStep>,
+) -> Option<(Seq<SlotLifecycle>, nat)>
+    decreases trace.len(),
+{
+    if trace.len() == 0 {
+        Some((lifecycles, completed))
+    } else {
+        match spec_pipeline_trace_run(cfg, lifecycles, completed, trace.drop_last()) {
+            Some((lc, done)) => spec_ring_step_valid(cfg, lc, done, trace.last()),
+            None => None,
+        }
+    }
+}
+
+/// End-to-end declarative soundness predicate for `check_pipeline_trace`: valid layout,
+/// every trace step valid/balanced/generation-and-parity-matched/drained, all slots
+/// finishing `Empty`, and `completed` matching the exact count of drained iterations.
+pub open spec fn spec_pipeline_trace_complete(
+    cfg: &RingConfig,
+    trace: Seq<RingStep>,
+    completed: nat,
+) -> bool {
+    let init_lc = Seq::new(cfg.stages as nat, |_s: int| SlotLifecycle::Empty { next_gen: 0 });
+    &&& spec_ring_layout_valid(cfg)
+    &&& match spec_pipeline_trace_run(cfg, init_lc, 0, trace) {
+        Some((final_lc, done)) => {
+            &&& done == completed
+            &&& forall|s: int| 0 <= s < final_lc.len() ==> (#[trigger] final_lc[s]) is Empty
+        },
+        None => false,
+    }
+}
+
 /// Verified end-to-end checker over a full single-stage or N-stage TMA pipeline trace
 /// (prologue, steady-state across arbitrary generation wraparounds, and final drain).
 pub fn check_pipeline_trace(
@@ -1024,17 +1266,41 @@ pub fn check_pipeline_trace(
 ) -> (res: Result<u64, RingError>)
     ensures
         res is Ok ==> spec_ring_layout_valid(&cfg),
+        res is Ok ==> spec_pipeline_trace_complete(&cfg, trace@, res->Ok_0 as nat),
 {
+    let ghost orig_cfg = cfg;
+    let ghost init_lc = Seq::new(
+        orig_cfg.stages as nat,
+        |_s: int| SlotLifecycle::Empty { next_gen: 0 },
+    );
     let mut ring = PipelineRing::init(cfg, full_init, empty_init, pub_fence)?;
+    proof {
+        assert(trace@.take(0).len() == 0);
+        assert(spec_pipeline_trace_run(&orig_cfg, init_lc, 0, trace@.take(0)) == Some(
+            (ring.lifecycles(), ring.completed_count()),
+        ));
+    }
     let mut i: usize = 0;
     while i < trace.len()
         invariant
             i <= trace@.len(),
             ring.invariant_holds(),
+            ring.config() == orig_cfg,
+            spec_ring_layout_valid(&orig_cfg),
+            spec_pipeline_trace_run(&orig_cfg, init_lc, 0, trace@.take(i as int)) == Some(
+                (ring.lifecycles(), ring.completed_count()),
+            ),
         decreases trace@.len() - i,
     {
         ring.step(&trace[i])?;
+        proof {
+            assert(trace@.take((i + 1) as int).drop_last() =~= trace@.take(i as int));
+            assert(trace@.take((i + 1) as int).last() == trace@[i as int]);
+        }
         i += 1;
+    }
+    proof {
+        assert(trace@.take(trace@.len() as int) =~= trace@);
     }
     ring.finish()
 }
@@ -1264,7 +1530,8 @@ fn has_tmap_param(l: &CoreLaunch, map_id: u32) -> (found: bool)
 
 /// Verified launch-level TMA descriptor validator ready for `scalar/verdict.rs` integration:
 /// validates every `CoreTensorMapDecl` (rank, extents, strides, swizzle pitch, buffer binding,
-/// matching ABI `.param` entry) and returns the exact tile byte payload per tensor map.
+/// matching ABI `.param` entry, pairwise unique `map_id`) and returns the exact tile byte payload
+/// per tensor map.
 pub fn check_tma_launch_descriptors(launch: &CoreLaunch, buf_elem_bytes: &[u32]) -> (res: Result<
     Vec<u32>,
     RingError,
@@ -1273,6 +1540,10 @@ pub fn check_tma_launch_descriptors(launch: &CoreLaunch, buf_elem_bytes: &[u32])
         res is Ok ==> {
             let bytes = res->Ok_0@;
             &&& bytes.len() == launch.tensor_maps@.len()
+            &&& forall|i: int, j: int|
+                0 <= i < j < launch.tensor_maps@.len() ==> (
+                #[trigger] launch.tensor_maps@[i]).map_id != (
+                #[trigger] launch.tensor_maps@[j]).map_id
             &&& forall|i: int|
                 0 <= i < launch.tensor_maps@.len() ==> {
                     let m = #[trigger] launch.tensor_maps@[i];
@@ -1289,6 +1560,9 @@ pub fn check_tma_launch_descriptors(launch: &CoreLaunch, buf_elem_bytes: &[u32])
         invariant
             i <= launch.tensor_maps@.len(),
             out@.len() == i,
+            forall|a: int, b: int|
+                0 <= a < b < i ==> (#[trigger] launch.tensor_maps@[a]).map_id != (
+                #[trigger] launch.tensor_maps@[b]).map_id,
             forall|j: int|
                 0 <= j < i ==> {
                     let m = #[trigger] launch.tensor_maps@[j];
@@ -1300,6 +1574,20 @@ pub fn check_tma_launch_descriptors(launch: &CoreLaunch, buf_elem_bytes: &[u32])
         decreases launch.tensor_maps@.len() - i,
     {
         let m = &launch.tensor_maps[i];
+        let mid = m.map_id;
+        let mut prev: usize = 0;
+        while prev < i
+            invariant
+                prev <= i < launch.tensor_maps@.len(),
+                mid == launch.tensor_maps@[i as int].map_id,
+                forall|a: int| 0 <= a < prev ==> (#[trigger] launch.tensor_maps@[a]).map_id != mid,
+            decreases i - prev,
+        {
+            if launch.tensor_maps[prev].map_id == mid {
+                return Err(RingError::InvalidTensorMap { index: i });
+            }
+            prev += 1;
+        }
         let tile_bytes = check_single_tensor_map(m, buf_elem_bytes, i)?;
         if !has_tmap_param(launch, m.map_id) {
             return Err(RingError::MissingTensorMapParam { map_id: m.map_id });
@@ -1854,6 +2142,12 @@ mod tests {
             Err(RingError::InvalidTensorMap { index: 1 })
         );
         launch.tensor_maps[1].box_dims[0] = 64;
+        launch.tensor_maps[1].map_id = 0; // duplicate map_id rejected
+        assert_eq!(
+            check_tma_launch_descriptors(&launch, &[2]),
+            Err(RingError::InvalidTensorMap { index: 1 })
+        );
+        launch.tensor_maps[1].map_id = 1;
         launch.params.pop();
         assert_eq!(
             check_tma_launch_descriptors(&launch, &[2]),

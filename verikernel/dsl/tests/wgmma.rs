@@ -542,11 +542,11 @@ fn sota_hopper_multi_slot_tma_wgmma_gemm_assembles_without_spills() {
 
     let candidate = build(&op, config, |k, op| {
         let ports = op.ports();
-        let mut arena = k.shared_arena(ARENA_BYTES, 128)?;
-        let a_slice = arena.alloc(2 * SLOTS * BOX_BYTES, 128)?;
-        let b_slice = arena.alloc(SLOTS * BOX_BYTES, 128)?;
-        let out_top = k.shared_b8_aligned(BOX_BYTES, 128)?;
-        let out_bot = k.shared_b8_aligned(BOX_BYTES, 128)?;
+        let mut arena = k.shared_arena(ARENA_BYTES, 1024)?;
+        let a_slice = arena.alloc(2 * SLOTS * BOX_BYTES, 1024)?;
+        let b_slice = arena.alloc(SLOTS * BOX_BYTES, 1024)?;
+        let out_top = k.shared_b8_aligned(BOX_BYTES, 1024)?;
+        let out_bot = k.shared_b8_aligned(BOX_BYTES, 1024)?;
         let ring = MbarrierRing::declare(k, SLOTS)?;
 
         let map_a = k.tensor_map_2d(ports.a, [64, 64], SwizzleKind::Xor128B, false)?;
@@ -782,7 +782,7 @@ fn sota_tiled_online_softmax_gqa_assembles_without_spills() {
     .unwrap();
 
     for (target, arch, align) in [
-        (TargetArch::Sm90a, "sm_90a", 128u32),
+        (TargetArch::Sm90a, "sm_90a", 1024u32),
         (TargetArch::Sm120a, "sm_120a", 1024u32),
     ] {
         let hopper = target == TargetArch::Sm90a;
@@ -809,18 +809,18 @@ fn sota_tiled_online_softmax_gqa_assembles_without_spills() {
             let mut arena = k.shared_arena(ARENA_BYTES, align)?;
             let q_slice = arena.alloc(SLAB, align)?;
             let kv_slice = arena.alloc(SLOTS * SLAB, align)?;
-            let q_ready = k.shared_b8(8)?;
-            let ring = MbarrierRing::declare(k, SLOTS)?;
             let out_tiles = if hopper {
                 Some([
-                    k.shared_b8_aligned(TILE, 128)?,
-                    k.shared_b8_aligned(TILE, 128)?,
-                    k.shared_b8_aligned(TILE, 128)?,
-                    k.shared_b8_aligned(TILE, 128)?,
+                    k.shared_b8_aligned(TILE, 1024)?,
+                    k.shared_b8_aligned(TILE, 1024)?,
+                    k.shared_b8_aligned(TILE, 1024)?,
+                    k.shared_b8_aligned(TILE, 1024)?,
                 ])
             } else {
                 None
             };
+            let q_ready = k.shared_b8(8)?;
+            let ring = MbarrierRing::declare(k, SLOTS)?;
 
             let map_q =
                 k.tensor_map(ports.q, [64, 64, 1, 1], [1; 4], SwizzleKind::Xor128B, false)?;

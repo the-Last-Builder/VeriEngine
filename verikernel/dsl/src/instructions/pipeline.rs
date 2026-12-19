@@ -57,7 +57,14 @@ impl<'k> SharedSlice<'k> {
 ///     Ok(())
 /// }
 /// ```
-#[derive(Clone, Copy, Debug)]
+///
+/// ```compile_fail
+/// use verikernel::SharedArena;
+/// fn cannot_copy<'a>(arena: SharedArena<'a>) -> (SharedArena<'a>, SharedArena<'a>) {
+///     (arena, arena)
+/// }
+/// ```
+#[derive(Debug)]
 pub struct SharedArena<'k> {
     region: SharedB8<'k>,
     capacity: u32,
@@ -216,6 +223,9 @@ impl<'k> MbarrierRing<'k> {
         slot: Def<'k, Reg32>,
         parity: Def<'k, Reg32>,
     ) -> Result<(Def<'k, Reg32>, Def<'k, Reg32>)> {
+        if slot.reg().id == parity.reg().id {
+            return Err(Error::DuplicateDestination);
+        }
         k.word_reg(slot)?;
         k.word_reg(parity)?;
         k.check_r_writable(slot.reg())?;

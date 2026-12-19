@@ -1497,15 +1497,16 @@ impl<'k> Kernel<'k> {
         self.word_reg(col_bytes)?;
         self.r.writable(dst, &self.body)?;
         let lin_r = self.r()?;
-        let row_addr = self.mad_lo_u32(lin_r, row, pitch, base)?;
+        let off = self.mad_lo_u32(lin_r, row, pitch, col_bytes)?;
         if mask == 0 {
-            return self.add_u32(dst, row_addr, col_bytes);
+            return self.add_u32(dst, base, off);
         }
-        let lin = self.add_u32(lin_r, row_addr, col_bytes)?;
         let swz_r = self.r()?;
-        let bits = self.and_b32(swz_r, row, mask)?;
+        let atom = self.shr_u32(swz_r, off, 7)?;
+        let bits = self.and_b32(swz_r, atom, mask)?;
         let swz = self.shl_b32(swz_r, bits, 4)?;
-        self.xor_b32(dst, lin, swz)
+        let swz_off = self.xor_b32(lin_r, off, swz)?;
+        self.add_u32(dst, base, swz_off)
     }
 
     /// Materialize the region's shared address in a 32-bit register.

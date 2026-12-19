@@ -721,21 +721,33 @@ pub fn tma_required_base_align(kind: SwizzleKind) -> (align: u32)
     }
 }
 
-/// Column 16-byte chunk permutation for one row (an involution for all XOR swizzles).
+/// Hardware `Swizzle<B,4,3>` 16-byte chunk permutation (`(byte_off >> 7) & mask` XORed into bits 4..).
+pub open spec fn swizzle_lin_chunk(kind: SwizzleKind, lin_chunk: int) -> int {
+    match kind {
+        SwizzleKind::Linear | SwizzleKind::Pad16B => lin_chunk,
+        SwizzleKind::Xor32B => (lin_chunk / 2) * 2 + xor1(lin_chunk % 2, (lin_chunk / 8) % 2),
+        SwizzleKind::Xor64B => (lin_chunk / 4) * 4 + xor2(lin_chunk % 4, (lin_chunk / 8) % 4),
+        SwizzleKind::Xor128B => (lin_chunk / 8) * 8 + xor3(lin_chunk % 8, (lin_chunk / 8) % 8),
+    }
+}
+
+/// Column 16-byte chunk permutation for one row under `Swizzle<B,4,3>` at canonical atom width
+/// (`Xor32B`: 32B/row -> `(row / 4) % 2`; `Xor64B`: 64B/row -> `(row / 2) % 4`;
+/// `Xor128B`: 128B/row -> `row % 8`).
 pub open spec fn swizzle_col_chunk(kind: SwizzleKind, row: int, chunk: int) -> int {
     match kind {
         SwizzleKind::Linear | SwizzleKind::Pad16B => chunk,
-        SwizzleKind::Xor32B => (chunk / 2) * 2 + xor1(chunk % 2, row % 2),
-        SwizzleKind::Xor64B => (chunk / 4) * 4 + xor2(chunk % 4, row % 4),
+        SwizzleKind::Xor32B => (chunk / 2) * 2 + xor1(chunk % 2, (row / 4) % 2),
+        SwizzleKind::Xor64B => (chunk / 4) * 4 + xor2(chunk % 4, (row / 2) % 4),
         SwizzleKind::Xor128B => (chunk / 8) * 8 + xor3(chunk % 8, row % 8),
     }
 }
 
-/// Unified 16-byte chunk index inside a tile of `(rows, row_chunks)`.
+/// Unified `Swizzle<B,4,3>` 16-byte chunk index inside a tile of `(rows, row_chunks)`.
 pub open spec fn swizzle_chunk(kind: SwizzleKind, row: int, chunk: int, row_chunks: int) -> int {
     match kind {
         SwizzleKind::Pad16B => row * (row_chunks + 1) + chunk,
-        _ => row * row_chunks + swizzle_col_chunk(kind, row, chunk),
+        _ => swizzle_lin_chunk(kind, row * row_chunks + chunk),
     }
 }
 
@@ -744,9 +756,8 @@ pub open spec fn unswizzle_chunk(kind: SwizzleKind, phys_chunk: int, row_chunks:
     int,
     int,
 ) {
-    let row = phys_chunk / row_chunks;
-    let sc = phys_chunk % row_chunks;
-    (row, swizzle_col_chunk(kind, row, sc))
+    let lin = swizzle_lin_chunk(kind, phys_chunk);
+    (lin / row_chunks, lin % row_chunks)
 }
 
 /// Unified swizzled tile-relative byte offset for `(row, col_bytes)`.
@@ -768,51 +779,55 @@ pub open spec fn unswizzle_byte_offset(kind: SwizzleKind, phys_byte: int, row_by
     (r, 16 * c + (phys_byte % 16))
 }
 
-proof fn lemma_swizzle_col_involution(kind: SwizzleKind, row: int, chunk: int, row_chunks: int)
+proof fn lemma_swizzle_lin_chunk_involution(kind: SwizzleKind, lin_chunk: int, total_chunks: int)
     requires
         !matches!(kind, SwizzleKind::Pad16B),
-        row >= 0,
-        row_chunks > 0,
-        row_chunks % swizzle_period_chunks(kind) == 0,
-        0 <= chunk < row_chunks,
+        total_chunks > 0,
+        total_chunks % swizzle_period_chunks(kind) == 0,
+        0 <= lin_chunk < total_chunks,
     ensures
-        0 <= swizzle_col_chunk(kind, row, chunk) < row_chunks,
-        swizzle_col_chunk(kind, row, swizzle_col_chunk(kind, row, chunk)) == chunk,
+        0 <= swizzle_lin_chunk(kind, lin_chunk) < total_chunks,
+        swizzle_lin_chunk(kind, swizzle_lin_chunk(kind, lin_chunk)) == lin_chunk,
 {
     match kind {
         SwizzleKind::Linear => {},
         SwizzleKind::Xor32B => {
-            let b = chunk / 2;
-            let l = chunk % 2;
-            let r = row % 2;
-            lemma_xor1_bijective(l, r);
-            let xl = xor1(l, r);
-            let sc = b * 2 + xl;
-            lemma_fundamental_div_mod_converse(sc, 2, b, xl);
-            assert(0 <= b && (b + 1) * 2 <= row_chunks);
-            assert(sc / 2 == b && sc % 2 == xl);
+            let b = lin_chunk / 2;
+            let l = lin_chunk % 2;
+            let atom8 = lin_chunk / 8;
+            let a = atom8 % 2;
+            lemma_xor1_bijective(l, a);
+            let xl = xor1(l, a);
+            let swz = b * 2 + xl;
+            lemma_fundamental_div_mod_converse(swz, 2, b, xl);
+            let rem8 = (b % 4) * 2 + xl;
+            assert(swz == atom8 * 8 + rem8 && 0 <= rem8 < 8);
+            lemma_fundamental_div_mod_converse(swz, 8, atom8, rem8);
+            assert(0 <= b && (b + 1) * 2 <= total_chunks);
         },
         SwizzleKind::Xor64B => {
-            let b = chunk / 4;
-            let l = chunk % 4;
-            let r = row % 4;
-            lemma_xor2_bijective(l, r);
-            let xl = xor2(l, r);
-            let sc = b * 4 + xl;
-            lemma_fundamental_div_mod_converse(sc, 4, b, xl);
-            assert(0 <= b && (b + 1) * 4 <= row_chunks);
-            assert(sc / 4 == b && sc % 4 == xl);
+            let b = lin_chunk / 4;
+            let l = lin_chunk % 4;
+            let atom8 = lin_chunk / 8;
+            let a = atom8 % 4;
+            lemma_xor2_bijective(l, a);
+            let xl = xor2(l, a);
+            let swz = b * 4 + xl;
+            lemma_fundamental_div_mod_converse(swz, 4, b, xl);
+            let rem8 = (b % 2) * 4 + xl;
+            assert(swz == atom8 * 8 + rem8 && 0 <= rem8 < 8);
+            lemma_fundamental_div_mod_converse(swz, 8, atom8, rem8);
+            assert(0 <= b && (b + 1) * 4 <= total_chunks);
         },
         SwizzleKind::Xor128B => {
-            let b = chunk / 8;
-            let l = chunk % 8;
-            let r = row % 8;
-            lemma_xor3_bijective(l, r);
-            let xl = xor3(l, r);
-            let sc = b * 8 + xl;
-            lemma_fundamental_div_mod_converse(sc, 8, b, xl);
-            assert(0 <= b && (b + 1) * 8 <= row_chunks);
-            assert(sc / 8 == b && sc % 8 == xl);
+            let b = lin_chunk / 8;
+            let l = lin_chunk % 8;
+            let a = b % 8;
+            lemma_xor3_bijective(l, a);
+            let xl = xor3(l, a);
+            let swz = b * 8 + xl;
+            lemma_fundamental_div_mod_converse(swz, 8, b, xl);
+            assert(0 <= b && (b + 1) * 8 <= total_chunks);
         },
         SwizzleKind::Pad16B => {},
     }
@@ -848,23 +863,31 @@ pub proof fn lemma_swizzle_chunk_bijective(
             &&& swizzle_chunk(kind, ur, uc, row_chunks) == phys_chunk
         }),
 {
-    lemma_swizzle_col_involution(kind, row, chunk, row_chunks);
-    let sc = swizzle_col_chunk(kind, row, chunk);
-    lemma_flatten_2d_in_bounds(row, sc, 1, rows, row_chunks);
-    let p = row * row_chunks + sc;
-    lemma_fundamental_div_mod_converse(p, row_chunks, row, sc);
-    assert(p / row_chunks == row && p % row_chunks == sc);
+    let p = swizzle_period_chunks(kind);
+    let q = row_chunks / p;
+    assert(row_chunks == q * p);
+    assert(rows * row_chunks == (rows * q) * p) by (nonlinear_arith)
+        requires
+            row_chunks == q * p,
+    ;
+    lemma_fundamental_div_mod_converse(rows * row_chunks, p, rows * q, 0);
+    lemma_flatten_2d_in_bounds(row, chunk, 1, rows, row_chunks);
+    let lin = row * row_chunks + chunk;
+    lemma_fundamental_div_mod_converse(lin, row_chunks, row, chunk);
+    lemma_swizzle_lin_chunk_involution(kind, lin, rows * row_chunks);
 
-    let ur = phys_chunk / row_chunks;
-    let usc = phys_chunk % row_chunks;
-    lemma_fundamental_div_mod(phys_chunk, row_chunks);
+    lemma_swizzle_lin_chunk_involution(kind, phys_chunk, rows * row_chunks);
+    let unlin = swizzle_lin_chunk(kind, phys_chunk);
+    let ur = unlin / row_chunks;
+    let uc = unlin % row_chunks;
+    lemma_fundamental_div_mod(unlin, row_chunks);
     if ur >= rows {
         lemma_mul_inequality(rows, ur, row_chunks);
         lemma_mul_is_commutative(rows, row_chunks);
         lemma_mul_is_commutative(ur, row_chunks);
     }
-    assert(0 <= ur < rows && 0 <= usc < row_chunks);
-    lemma_swizzle_col_involution(kind, ur, usc, row_chunks);
+    assert(0 <= ur < rows && 0 <= uc < row_chunks);
+    assert(ur * row_chunks + uc == unlin);
 }
 
 /// Full byte-level bijectivity of `swizzle_byte_offset` on `[0, rows) x [0, row_bytes)`.
@@ -912,7 +935,8 @@ pub proof fn lemma_swizzle_byte_offset_bijective(
     assert((16 * uc + pintra) / 16 == uc && (16 * uc + pintra) % 16 == pintra);
 }
 
-/// Hardware TMA physical-address swizzle applied directly to `base + row * row_bytes + col_bytes`.
+/// Hardware TMA `Swizzle<B,4,3>` physical-address swizzle applied directly to
+/// `base + row * row_bytes + col_bytes` (`(lin >> 7) & mask` XORed into bits 4..).
 pub open spec fn tma_phys_swizzle_byte(
     kind: SwizzleKind,
     base: int,
@@ -921,15 +945,7 @@ pub open spec fn tma_phys_swizzle_byte(
     row_bytes: int,
 ) -> int {
     let lin = base + row * row_bytes + col_bytes;
-    let chunk = lin / 16;
-    let intra = lin % 16;
-    let swz_chunk = match kind {
-        SwizzleKind::Linear | SwizzleKind::Pad16B => chunk,
-        SwizzleKind::Xor32B => (chunk / 2) * 2 + xor1(chunk % 2, (chunk / 2) % 2),
-        SwizzleKind::Xor64B => (chunk / 4) * 4 + xor2(chunk % 4, (chunk / 4) % 4),
-        SwizzleKind::Xor128B => (chunk / 8) * 8 + xor3(chunk % 8, (chunk / 8) % 8),
-    };
-    16 * swz_chunk + intra
+    16 * swizzle_lin_chunk(kind, lin / 16) + (lin % 16)
 }
 
 /// Tile-relative `ldmatrix`/`stmatrix` XOR swizzled address from `base`.
@@ -998,18 +1014,27 @@ proof fn lemma_tma_matches_ldmatrix_xor32b(base: int, row: int, col_bytes: int)
     ensures
         tma_phys_swizzle_byte(SwizzleKind::Xor32B, base, row, col_bytes, 32)
             == ldmatrix_swizzle_byte(SwizzleKind::Xor32B, base, row, col_bytes, 32),
+        swizzle_chunk(SwizzleKind::Xor32B, row, col_bytes / 16, 2) == row * 2 + swizzle_col_chunk(
+            SwizzleKind::Xor32B,
+            row,
+            col_bytes / 16,
+        ),
 {
     let k = base / 256;
     let c = col_bytes / 16;
     let intra = col_bytes % 16;
     assert(base == 256 * k);
     lemma_fundamental_div_mod_converse(c, 2, 0, c);
+    let tchunk = row * 2 + c;
+    let chunk = 16 * k + tchunk;
     let lin = base + row * 32 + col_bytes;
-    let chunk = 16 * k + row * 2 + c;
     assert(lin == 16 * chunk + intra);
     lemma_fundamental_div_mod_converse(lin, 16, chunk, intra);
+    lemma_fundamental_div_mod_converse(tchunk, 2, row, c);
+    lemma_fundamental_div_mod_converse(tchunk, 8, row / 4, (row % 4) * 2 + c);
     lemma_fundamental_div_mod_converse(chunk, 2, 8 * k + row, c);
-    lemma_fundamental_div_mod_converse(8 * k + row, 2, 4 * k + row / 2, row % 2);
+    lemma_fundamental_div_mod_converse(chunk, 8, 2 * k + row / 4, (row % 4) * 2 + c);
+    lemma_fundamental_div_mod_converse(2 * k + row / 4, 2, k + (row / 4) / 2, (row / 4) % 2);
 }
 
 proof fn lemma_tma_matches_ldmatrix_xor64b(base: int, row: int, col_bytes: int)
@@ -1021,18 +1046,27 @@ proof fn lemma_tma_matches_ldmatrix_xor64b(base: int, row: int, col_bytes: int)
     ensures
         tma_phys_swizzle_byte(SwizzleKind::Xor64B, base, row, col_bytes, 64)
             == ldmatrix_swizzle_byte(SwizzleKind::Xor64B, base, row, col_bytes, 64),
+        swizzle_chunk(SwizzleKind::Xor64B, row, col_bytes / 16, 4) == row * 4 + swizzle_col_chunk(
+            SwizzleKind::Xor64B,
+            row,
+            col_bytes / 16,
+        ),
 {
     let k = base / 512;
     let c = col_bytes / 16;
     let intra = col_bytes % 16;
     assert(base == 512 * k);
     lemma_fundamental_div_mod_converse(c, 4, 0, c);
+    let tchunk = row * 4 + c;
+    let chunk = 32 * k + tchunk;
     let lin = base + row * 64 + col_bytes;
-    let chunk = 32 * k + row * 4 + c;
     assert(lin == 16 * chunk + intra);
     lemma_fundamental_div_mod_converse(lin, 16, chunk, intra);
+    lemma_fundamental_div_mod_converse(tchunk, 4, row, c);
+    lemma_fundamental_div_mod_converse(tchunk, 8, row / 2, (row % 2) * 4 + c);
     lemma_fundamental_div_mod_converse(chunk, 4, 8 * k + row, c);
-    lemma_fundamental_div_mod_converse(8 * k + row, 4, 2 * k + row / 4, row % 4);
+    lemma_fundamental_div_mod_converse(chunk, 8, 4 * k + row / 2, (row % 2) * 4 + c);
+    lemma_fundamental_div_mod_converse(4 * k + row / 2, 4, k + (row / 2) / 4, (row / 2) % 4);
 }
 
 proof fn lemma_tma_matches_ldmatrix_xor128b(base: int, row: int, col_bytes: int)
@@ -1044,18 +1078,183 @@ proof fn lemma_tma_matches_ldmatrix_xor128b(base: int, row: int, col_bytes: int)
     ensures
         tma_phys_swizzle_byte(SwizzleKind::Xor128B, base, row, col_bytes, 128)
             == ldmatrix_swizzle_byte(SwizzleKind::Xor128B, base, row, col_bytes, 128),
+        swizzle_chunk(SwizzleKind::Xor128B, row, col_bytes / 16, 8) == row * 8 + swizzle_col_chunk(
+            SwizzleKind::Xor128B,
+            row,
+            col_bytes / 16,
+        ),
 {
     let k = base / 1024;
     let c = col_bytes / 16;
     let intra = col_bytes % 16;
     assert(base == 1024 * k);
     lemma_fundamental_div_mod_converse(c, 8, 0, c);
+    let tchunk = row * 8 + c;
+    let chunk = 64 * k + tchunk;
     let lin = base + row * 128 + col_bytes;
-    let chunk = 64 * k + row * 8 + c;
     assert(lin == 16 * chunk + intra);
     lemma_fundamental_div_mod_converse(lin, 16, chunk, intra);
+    lemma_fundamental_div_mod_converse(tchunk, 8, row, c);
     lemma_fundamental_div_mod_converse(chunk, 8, 8 * k + row, c);
     lemma_fundamental_div_mod_converse(8 * k + row, 8, k + row / 8, row % 8);
+}
+
+proof fn lemma_xor32b_8row_bank_conflict_free(r1: int, r2: int, col_bytes: int)
+    requires
+        0 <= r1 < 8,
+        0 <= r2 < 8,
+        r1 != r2,
+        0 <= col_bytes < 32,
+    ensures
+        swizzle_chunk(SwizzleKind::Xor32B, r1, col_bytes / 16, 2) % 8 != swizzle_chunk(
+            SwizzleKind::Xor32B,
+            r2,
+            col_bytes / 16,
+            2,
+        ) % 8,
+{
+    let c = col_bytes / 16;
+    lemma_tma_matches_ldmatrix_xor32b(0, r1, col_bytes);
+    lemma_tma_matches_ldmatrix_xor32b(0, r2, col_bytes);
+    let sc1 = swizzle_chunk(SwizzleKind::Xor32B, r1, c, 2);
+    let sc2 = swizzle_chunk(SwizzleKind::Xor32B, r2, c, 2);
+    let hi1 = r1 / 4;
+    let lo1 = r1 % 4;
+    let hi2 = r2 / 4;
+    let lo2 = r2 % 4;
+    lemma_xor1_bijective(c, hi1);
+    lemma_xor1_bijective(c, hi2);
+    let x1 = xor1(c, hi1);
+    let x2 = xor1(c, hi2);
+    let q1 = 2 * lo1 + x1;
+    let q2 = 2 * lo2 + x2;
+    lemma_fundamental_div_mod_converse(sc1, 8, hi1, q1);
+    lemma_fundamental_div_mod_converse(sc2, 8, hi2, q2);
+    if q1 == q2 {
+        lemma_fundamental_div_mod_converse(q1, 2, lo1, x1);
+        lemma_fundamental_div_mod_converse(q2, 2, lo2, x2);
+        if hi1 != hi2 {
+            lemma_xor32b_zero_bank_conflict(hi1, hi2, c);
+        }
+        assert(r1 == r2);
+    }
+}
+
+proof fn lemma_xor64b_8row_bank_conflict_free(r1: int, r2: int, col_bytes: int)
+    requires
+        0 <= r1 < 8,
+        0 <= r2 < 8,
+        r1 != r2,
+        0 <= col_bytes < 64,
+    ensures
+        swizzle_chunk(SwizzleKind::Xor64B, r1, col_bytes / 16, 4) % 8 != swizzle_chunk(
+            SwizzleKind::Xor64B,
+            r2,
+            col_bytes / 16,
+            4,
+        ) % 8,
+{
+    let c = col_bytes / 16;
+    lemma_tma_matches_ldmatrix_xor64b(0, r1, col_bytes);
+    lemma_tma_matches_ldmatrix_xor64b(0, r2, col_bytes);
+    let sc1 = swizzle_chunk(SwizzleKind::Xor64B, r1, c, 4);
+    let sc2 = swizzle_chunk(SwizzleKind::Xor64B, r2, c, 4);
+    let hi1 = r1 / 2;
+    let lo1 = r1 % 2;
+    let hi2 = r2 / 2;
+    let lo2 = r2 % 2;
+    lemma_xor2_bijective(c, hi1);
+    lemma_xor2_bijective(c, hi2);
+    let x1 = xor2(c, hi1);
+    let x2 = xor2(c, hi2);
+    let q1 = 4 * lo1 + x1;
+    let q2 = 4 * lo2 + x2;
+    lemma_fundamental_div_mod_converse(sc1, 8, hi1, q1);
+    lemma_fundamental_div_mod_converse(sc2, 8, hi2, q2);
+    if q1 == q2 {
+        lemma_fundamental_div_mod_converse(q1, 4, lo1, x1);
+        lemma_fundamental_div_mod_converse(q2, 4, lo2, x2);
+        if hi1 != hi2 {
+            lemma_xor64b_zero_bank_conflict(hi1, hi2, c);
+        }
+        assert(r1 == r2);
+    }
+}
+
+proof fn lemma_xor128b_8row_bank_conflict_free(r1: int, r2: int, col_bytes: int)
+    requires
+        0 <= r1 < 8,
+        0 <= r2 < 8,
+        r1 != r2,
+        0 <= col_bytes < 128,
+    ensures
+        swizzle_chunk(SwizzleKind::Xor128B, r1, col_bytes / 16, 8) % 8 != swizzle_chunk(
+            SwizzleKind::Xor128B,
+            r2,
+            col_bytes / 16,
+            8,
+        ) % 8,
+{
+    let c = col_bytes / 16;
+    lemma_tma_matches_ldmatrix_xor128b(0, r1, col_bytes);
+    lemma_tma_matches_ldmatrix_xor128b(0, r2, col_bytes);
+    let sc1 = swizzle_chunk(SwizzleKind::Xor128B, r1, c, 8);
+    let sc2 = swizzle_chunk(SwizzleKind::Xor128B, r2, c, 8);
+    lemma_xor3_bijective(c, r1);
+    lemma_xor3_bijective(c, r2);
+    lemma_fundamental_div_mod_converse(sc1, 8, r1, xor3(c, r1));
+    lemma_fundamental_div_mod_converse(sc2, 8, r2, xor3(c, r2));
+    lemma_xor128b_zero_bank_conflict(r1, r2, c);
+}
+
+/// Proves true 8-row 32-bank (8 x 16B bank-quad) conflict freedom across `Xor32B`, `Xor64B`,
+/// and `Xor128B`: any two distinct rows in `[0, 8)` at the same column map to distinct 16B
+/// shared-memory bank quads `(addr / 16) % 8` (both tile-relative and from any 128B-aligned base).
+pub proof fn lemma_swizzle_8row_bank_conflict_free(
+    kind: SwizzleKind,
+    base: int,
+    r1: int,
+    r2: int,
+    col_bytes: int,
+    row_bytes: int,
+)
+    requires
+        !(kind is Linear || kind is Pad16B),
+        base >= 0,
+        base % 128 == 0,
+        tma_box_row_bytes_valid(kind, row_bytes),
+        0 <= r1 < 8,
+        0 <= r2 < 8,
+        r1 != r2,
+        0 <= col_bytes < row_bytes,
+    ensures
+        (swizzle_byte_offset(kind, r1, col_bytes, row_bytes) / 16) % 8 != (swizzle_byte_offset(
+            kind,
+            r2,
+            col_bytes,
+            row_bytes,
+        ) / 16) % 8,
+        (ldmatrix_swizzle_byte(kind, base, r1, col_bytes, row_bytes) / 16) % 8 != (
+        ldmatrix_swizzle_byte(kind, base, r2, col_bytes, row_bytes) / 16) % 8,
+{
+    let c = col_bytes / 16;
+    let intra = col_bytes % 16;
+    let b8 = base / 128;
+    assert(base == 128 * b8);
+    let sc1 = swizzle_chunk(kind, r1, c, row_bytes / 16);
+    let sc2 = swizzle_chunk(kind, r2, c, row_bytes / 16);
+    lemma_fundamental_div_mod_converse(16 * sc1 + intra, 16, sc1, intra);
+    lemma_fundamental_div_mod_converse(16 * sc2 + intra, 16, sc2, intra);
+    lemma_fundamental_div_mod_converse(base + (16 * sc1 + intra), 16, 8 * b8 + sc1, intra);
+    lemma_fundamental_div_mod_converse(base + (16 * sc2 + intra), 16, 8 * b8 + sc2, intra);
+    lemma_fundamental_div_mod_converse(8 * b8 + sc1, 8, b8 + sc1 / 8, sc1 % 8);
+    lemma_fundamental_div_mod_converse(8 * b8 + sc2, 8, b8 + sc2 / 8, sc2 % 8);
+    match kind {
+        SwizzleKind::Xor32B => lemma_xor32b_8row_bank_conflict_free(r1, r2, col_bytes),
+        SwizzleKind::Xor64B => lemma_xor64b_8row_bank_conflict_free(r1, r2, col_bytes),
+        SwizzleKind::Xor128B => lemma_xor128b_8row_bank_conflict_free(r1, r2, col_bytes),
+        _ => {},
+    }
 }
 
 /// Proves exact byte-for-byte agreement between hardware TMA physical swizzling and
@@ -1300,15 +1499,20 @@ pub open spec fn spec_tma_tile_correspondence_holds(tile: TmaTileLayout) -> bool
             #[trigger] swizzle_byte_offset(tile.swizzle, r, c, row_bytes),
             row_bytes,
         ) == (r, c)
-    &&& (tile.swizzle is Xor32B ==> forall|r1: int, r2: int, c: int|
-        0 <= r1 < 2 && 0 <= r2 < 2 && r1 != r2 && 0 <= c < 2 ==> #[trigger] xor1(c, r1)
-            != #[trigger] xor1(c, r2))
-    &&& (tile.swizzle is Xor64B ==> forall|r1: int, r2: int, c: int|
-        0 <= r1 < 4 && 0 <= r2 < 4 && r1 != r2 && 0 <= c < 4 ==> #[trigger] xor2(c, r1)
-            != #[trigger] xor2(c, r2))
-    &&& (tile.swizzle is Xor128B ==> forall|r1: int, r2: int, c: int|
-        0 <= r1 < 8 && 0 <= r2 < 8 && r1 != r2 && 0 <= c < 8 ==> #[trigger] xor3(c, r1)
-            != #[trigger] xor3(c, r2))
+    &&& (!(tile.swizzle is Linear || tile.swizzle is Pad16B) ==> forall|r1: int, r2: int, c: int|
+        0 <= r1 < 8 && 0 <= r2 < 8 && r1 != r2 && 0 <= c < row_bytes ==> (
+        #[trigger] swizzle_byte_offset(tile.swizzle, r1, c, row_bytes) / 16) % 8 != (
+        #[trigger] swizzle_byte_offset(tile.swizzle, r2, c, row_bytes) / 16) % 8)
+    &&& (!(tile.swizzle is Linear || tile.swizzle is Pad16B) ==> forall|r1: int, r2: int, c: int|
+        0 <= r1 < 8 && 0 <= r2 < 8 && r1 != r2 && 0 <= c < row_bytes ==> (
+        #[trigger] ldmatrix_swizzle_byte(tile.swizzle, tile.smem_base as int, r1, c, row_bytes)
+            / 16) % 8 != (#[trigger] ldmatrix_swizzle_byte(
+            tile.swizzle,
+            tile.smem_base as int,
+            r2,
+            c,
+            row_bytes,
+        ) / 16) % 8)
 }
 
 pub proof fn lemma_valid_tma_tile_correspondence(tile: TmaTileLayout)
@@ -1367,29 +1571,35 @@ pub proof fn lemma_valid_tma_tile_correspondence(tile: TmaTileLayout)
     ) == (r, c) by {
         lemma_swizzle_byte_offset_bijective(tile.swizzle, r, c, 0, tile.box_rows as int, rb);
     }
-    match tile.swizzle {
-        SwizzleKind::Xor32B => {
-            assert forall|r1: int, r2: int, c: int|
-                0 <= r1 < 2 && 0 <= r2 < 2 && r1 != r2 && 0 <= c < 2 implies #[trigger] xor1(c, r1)
-                != #[trigger] xor1(c, r2) by {
-                lemma_xor32b_zero_bank_conflict(r1, r2, c);
-            }
-        },
-        SwizzleKind::Xor64B => {
-            assert forall|r1: int, r2: int, c: int|
-                0 <= r1 < 4 && 0 <= r2 < 4 && r1 != r2 && 0 <= c < 4 implies #[trigger] xor2(c, r1)
-                != #[trigger] xor2(c, r2) by {
-                lemma_xor64b_zero_bank_conflict(r1, r2, c);
-            }
-        },
-        SwizzleKind::Xor128B => {
-            assert forall|r1: int, r2: int, c: int|
-                0 <= r1 < 8 && 0 <= r2 < 8 && r1 != r2 && 0 <= c < 8 implies #[trigger] xor3(c, r1)
-                != #[trigger] xor3(c, r2) by {
-                lemma_xor128b_zero_bank_conflict(r1, r2, c);
-            }
-        },
-        _ => {},
+    if !(tile.swizzle is Linear || tile.swizzle is Pad16B) {
+        assert((tile.smem_base as int) % 128 == 0);
+        assert forall|r1: int, r2: int, c: int|
+            0 <= r1 < 8 && 0 <= r2 < 8 && r1 != r2 && 0 <= c < rb implies (
+        #[trigger] swizzle_byte_offset(tile.swizzle, r1, c, rb) / 16) % 8 != (
+        #[trigger] swizzle_byte_offset(tile.swizzle, r2, c, rb) / 16) % 8 by {
+            lemma_swizzle_8row_bank_conflict_free(
+                tile.swizzle,
+                tile.smem_base as int,
+                r1,
+                r2,
+                c,
+                rb,
+            );
+        }
+        assert forall|r1: int, r2: int, c: int|
+            0 <= r1 < 8 && 0 <= r2 < 8 && r1 != r2 && 0 <= c < rb implies (
+        #[trigger] ldmatrix_swizzle_byte(tile.swizzle, tile.smem_base as int, r1, c, rb) / 16) % 8
+            != (#[trigger] ldmatrix_swizzle_byte(tile.swizzle, tile.smem_base as int, r2, c, rb)
+            / 16) % 8 by {
+            lemma_swizzle_8row_bank_conflict_free(
+                tile.swizzle,
+                tile.smem_base as int,
+                r1,
+                r2,
+                c,
+                rb,
+            );
+        }
     }
 }
 
@@ -1636,5 +1846,27 @@ mod tests {
             check_tma_wgmma_correspondence(&padded, encode_desc(1024, 16, 1024, 0), 0),
             Err(SwizzleError::UnsupportedWgmmaSwizzle)
         );
+    }
+
+    #[test]
+    fn xor32b_xor64b_xor128b_8row_bank_quads_match_hardware_and_have_zero_conflicts() {
+        for (row_bytes, mask, base) in [(32usize, 1usize, 256usize), (64, 3, 512), (128, 7, 1024)] {
+            for col in (0..row_bytes).step_by(16) {
+                let mut quads = [false; 8];
+                for row in 0..8usize {
+                    let off = row * row_bytes + col;
+                    let swz_off = off ^ (((off >> 7) & mask) << 4);
+                    let phys = base + off;
+                    let swz_phys = phys ^ (((phys >> 7) & mask) << 4);
+                    assert_eq!(swz_phys, base + swz_off);
+                    // Involution recovers exact tile offset.
+                    assert_eq!(swz_off ^ (((swz_off >> 7) & mask) << 4), off);
+                    let quad = (swz_phys / 16) % 8;
+                    assert!(!quads[quad], "bank conflict at row={row} col={col}");
+                    quads[quad] = true;
+                }
+                assert!(quads.iter().all(|&seen| seen));
+            }
+        }
     }
 }

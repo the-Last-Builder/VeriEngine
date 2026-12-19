@@ -237,7 +237,11 @@ impl<'a> LaunchConfig<'a> {
             }
             let scalar_id = u32::try_from(j).map_err(|_| Error::Capacity)?;
             let param_id = buf_count.checked_add(scalar_id).ok_or(Error::Capacity)?;
-            let dim_id = scalar.binds_dim.unwrap_or(scalar_id);
+            let dim_id = match scalar.binds_dim {
+                Some(id) => id,
+                None if s.domain.dims.is_empty() => scalar_id,
+                None => return Err(Error::ScalarParameters),
+            };
             params.push(parameter(
                 self.entry.as_bytes(),
                 param_id,
@@ -333,4 +337,62 @@ pub fn build<'a, F: Function>(
         launch: freeze_launch(&bound).map_err(Error::Launch)?,
         observations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verikernel_format::read_spec;
+    use verimath::{Contract, Int, Real, Tensor, Value, function};
+
+    #[function(outputs(y))]
+    fn with_scalar(x: Value<Real, 1>, _n: Value<Int, 0>) -> Value<Real, 1> {
+        x
+    }
+
+    #[test]
+    fn bind_rejects_unbound_u32_scalar_when_symbolic_dims_exist() {
+        let v = Tensor::f32([16]);
+        let op = with_scalar::freeze(
+            with_scalar::Tensors {
+                x: v,
+                _n: Tensor::<Int, 0>::new(Storage::U32, []),
+                y: v,
+            },
+            Contract::exact_bits(),
+        )
+        .unwrap();
+        let cfg = LaunchConfig::from(Launch::scalar("k", TargetArch::Sm120a));
+
+        // Concrete domain (`dims` empty) permits `binds_dim: None` and assigns `dim_id = 0`.
+        let (bound_concrete, base) = cfg.bind(op.data()).unwrap();
+        assert_eq!(base, 2);
+        assert_eq!(
+            bound_concrete.params[2].kind,
+            CoreParamKind::ScalarDim { dim_id: 0 }
+        );
+
+        // Inject one symbolic dimension (`min=1, max=128, multiple_of=1`) into the frozen spec
+        // while keeping the scalar unbound (`binds_dim: None`).
+        let raw = freeze_spec(op.data()).unwrap();
+        assert_eq!(&raw[..6], &[b'S', 1, 0, 0, 0, 0]);
+        let mut patched = Vec::with_capacity(raw.len() + 24);
+        patched.extend_from_slice(&[b'S', 1]);
+        patched.extend_from_slice(&1u32.to_le_bytes());
+        patched.extend_from_slice(&1u64.to_le_bytes());
+        patched.extend_from_slice(&128u64.to_le_bytes());
+        patched.extend_from_slice(&1u64.to_le_bytes());
+        patched.extend_from_slice(&raw[6..]);
+        let mut sym_spec = read_spec(&patched).unwrap();
+        assert_eq!(sym_spec.domain.dims.len(), 1);
+        assert_eq!(sym_spec.domain.scalars[0].binds_dim, None);
+
+        assert_eq!(cfg.bind(&sym_spec).err(), Some(Error::ScalarParameters));
+        sym_spec.domain.scalars[0].binds_dim = Some(0);
+        let (bound_sym, _) = cfg.bind(&sym_spec).unwrap();
+        assert_eq!(
+            bound_sym.params[2].kind,
+            CoreParamKind::ScalarDim { dim_id: 0 }
+        );
+    }
 }
