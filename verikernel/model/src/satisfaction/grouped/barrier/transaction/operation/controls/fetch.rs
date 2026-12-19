@@ -256,6 +256,13 @@ proof fn initialize(l: &CoreLaunch, coords: Arc<Vec<Reg32>>)
         entry(l, coords, a);
     }
     assert(resolve_target(l, place(), u.threads[0], target()) == Some(144int));
+    if producer::arm::waiting(b.lines, u, 0) {
+        producer::arm::lemma_waiting(b.lines, u, 0, 1);
+        assert(u.threads[1].pc == 3);
+    }
+    let lifted = producer::lift(l, b, w.before, 0, 0);
+    assert(lifted is Some);
+    assert(lifted->Some_0.xs[0].group.warp.threads =~= v.threads);
     assert(w.before.xs.update(0, w.initialized.xs[0]) =~= w.initialized.xs);
 }
 
@@ -455,12 +462,26 @@ pub(super) proof fn dispatch(g: Projection, a: Fetch, q: Request) -> (r: produce
     ));
     lemma_int_range(4096, 4112);
     assert(spec_state_well_formed(state(14, false)) && spec_state_well_formed(state(15, false)));
+    let u = a.live.xs[0].group.warp;
+    // The skipped interval crosses a label and a parity test. These
+    // peers must still execute their old edges, not wait at label 14.
+    if producer::arm::waiting(b.lines, u, 0) {
+        producer::arm::lemma_waiting(b.lines, u, 0, 1);
+        assert(u.threads[1].pc == 14);
+        assert(producer::arm::elected(b.lines[12]));
+        assert(false);
+    }
     assert(producer::peers(b, a.live, 0, 0));
     let r = producer::lemma_first(g, a.publication, a.prefix, a.live, 0, 0, q);
     producer::lemma_produce(g, b, a.live, 0, 0, Seq::empty(), r);
     assert(r.live.xs[0].group.warp.threads =~= live(10, 15, 8).xs[0].group.warp.threads);
     assert(r.live.xs =~= live(10, 15, 8).xs);
     assert(r.live == live(10, 15, 8));
+    let v = r.live.xs[0].group.warp;
+    if producer::arm::waiting(b.lines, v, 0) {
+        producer::arm::lemma_waiting(b.lines, v, 0, 1);
+        assert(v.threads[1].pc == 15);
+    }
     assert(producer::peers(b, r.live, 0, 0));
     // A peer that already reached Ret cannot supply the second edge.
     let stopped = live(10, 16, 8);

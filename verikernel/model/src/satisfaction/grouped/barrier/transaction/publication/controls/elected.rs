@@ -124,6 +124,11 @@ proof fn load_round(
     let h = Seq::<Step>::empty();
     fetched(op, inp, l, coords, 2, b.contexts[63], b.lines, 3);
     assert(spec_state_well_formed(state(5)));
+    let u = z.xs[1].group.warp;
+    if producer::arm::waiting(b.lines, u, 31) {
+        producer::arm::lemma_waiting(b.lines, u, 31, 0);
+        assert(u.threads[0].p.len() == 0);
+    }
     assert(producer::peers(b, z, 1, 31));
     let first = producer::produce(d, b, z, 1, 31, h);
     assert(first is Some);
@@ -184,6 +189,11 @@ proof fn consecutive(
         state(4),
     ) is None) by {
         reveal(tile::request);
+    }
+    let u = r.live.xs[1].group.warp;
+    if producer::arm::waiting(b.lines, u, 31) {
+        producer::arm::lemma_waiting(b.lines, u, 31, 0);
+        assert(u.threads[0].p.len() == 0);
     }
     assert(producer::peers(b, r.live, 1, 31));
     let next = producer::produce(d, b, r.live, 1, 31, h.push(r.step));

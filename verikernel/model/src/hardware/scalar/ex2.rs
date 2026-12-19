@@ -3,6 +3,8 @@
 use super::*;
 use verimath_model::analysis::{self, addition, exponential, limits, positive, ring, root};
 
+pub mod existence;
+
 verus! {
 
 pub open spec fn ideal(x: SpecRat) -> Cut {

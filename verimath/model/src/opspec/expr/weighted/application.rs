@@ -3,6 +3,7 @@
 use super::*;
 
 mod controls;
+pub mod grouped;
 
 verus! {
 

@@ -23,7 +23,7 @@ verikernel-model = { path = "$root/verikernel/model" }
 verikernel-format = { path = "$root/verikernel/format" }
 verikernel-check = { path = "$root/verikernel/check" }
 TOML
-cp "$root"/verikernel/scripts/consumer/{main,warpgroup}.rs src/
+cp "$root"/verikernel/scripts/consumer/{main,transfer,warpgroup}.rs src/
 
 # Cargo must add the external root and prune unrelated workspace packages.
 # Seed resolution with the reviewed graph, then build from the private lock.
@@ -33,7 +33,7 @@ case ${1-} in
     '') cargo run --offline --locked --target-dir "$tmp/target" ;;
     --measure) cargo run --release --offline --locked --target-dir "$tmp/target" -- --measure ;;
     --assemble)
-        mkdir panels
+        mkdir panels unverified-transfer
         cargo run --offline --locked --target-dir "$tmp/target" -- --assemble
         # Require every expected artifact. A missing target must fail, not
         # disappear from a glob or be assembled for a fallback architecture.
@@ -52,6 +52,17 @@ case ${1-} in
                     fi
                     grep -Eq '^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' "$file.log"
                 fi
+            done
+        done
+        # Structural controls only, including deliberately unsafe twins.
+        for arch in sm_90 sm_90a sm_120 sm_120a; do
+            for case in product no-wait wrong-bytes; do
+                file=unverified-transfer/$case.$arch.ptx
+                grep -Fqx ".target $arch" "$file"
+                echo "Assembling $file (unverified; not for execution)"
+                ptxas -arch="$arch" --warn-on-spills --warn-on-local-memory-usage \
+                    --warning-as-error -v -o /dev/null "$file" 2>&1 | tee "$file.log"
+                grep -Eq '^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' "$file.log"
             done
         done
         ;;
