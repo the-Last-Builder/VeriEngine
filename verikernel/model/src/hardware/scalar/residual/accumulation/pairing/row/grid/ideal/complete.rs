@@ -2,6 +2,8 @@
 //! No ideal states, final bytes or arithmetic answers are supplied by the caller.
 use super::*;
 use crate::satisfaction::grid as reference;
+
+pub mod run;
 use cell::exact;
 
 verus! {

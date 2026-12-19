@@ -43,7 +43,7 @@ pub(crate) proof fn lemma_collected_prefix(
 }
 
 /// Rebinding scalar choices does not change a declared cell's physical address.
-proof fn lemma_permitted_prefix(
+pub(crate) proof fn lemma_permitted_prefix(
     s: &OpSpec,
     inp: &InputState,
     ctx: ThreadContext,
