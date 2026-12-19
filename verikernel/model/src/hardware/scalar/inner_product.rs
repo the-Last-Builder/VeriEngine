@@ -3,6 +3,8 @@
 use super::*;
 use verimath_model::opspec::expr::inner_product::Factors;
 
+pub mod scale;
+
 verus! {
 
 pub ghost struct Operands {
