@@ -2,7 +2,13 @@
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
+pub mod ring;
 pub mod transaction;
+
+pub use ring::{
+    check_pipeline_trace, check_tma_launch_descriptors, check_tma_store_epilogue, DrainPolicy,
+    PipelineRing, RingConfig, RingError, RingStep, SlotLifecycle, TmaStoreEpilogue,
+};
 
 verus! {
 

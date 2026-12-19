@@ -67,14 +67,14 @@
 mod instructions;
 
 pub use instructions::{
-    Def, Hint, Kernel, LoopState, Mbarrier, Reg, SharedB8, Source, SourceBank, TensorDescriptor,
-    TensorMap, WgmmaAcc,
+    Def, Hint, Kernel, LoopState, Mbarrier, MbarrierRing, Reg, SharedArena, SharedB8, SharedSlice,
+    Source, SourceBank, TensorDescriptor, TensorMap, WgmmaAcc,
 };
 pub use verikernel_format::hint::{Hints, Represents};
 use verikernel_format::{WireError, freeze_launch, freeze_program, freeze_spec};
 pub use verikernel_model::ir::{Constant, Pred, Reg32, Reg64, RegF32, SpecialReg};
-pub use verikernel_model::launch::{CmpOp, SwizzleKind, TargetArch};
-use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, DimExpr};
+pub use verikernel_model::launch::{CmpOp, DimExpr, SwizzleKind, TargetArch};
+use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind};
 use verimath::{Frozen, OpSpec, Storage, definition::Function};
 
 /// Construction errors are local to the author. They are not counterexamples.
@@ -85,8 +85,17 @@ pub enum Error {
     ZeroStep,
     InvalidShuffleOffset(u32),
     UnsupportedWgmmaTarget(TargetArch),
+    UnsupportedSetMaxNRegTarget(TargetArch),
     InvalidWgmmaSlots(usize),
     InvalidWgmmaPending(u32),
+    InvalidMaxNReg(u32),
+    InvalidGridExpr,
+    InvalidSharedAlignment(u32),
+    DuplicateExternShared,
+    InvalidRingStages(u32),
+    UnsupportedWgmmaSwizzle(SwizzleKind),
+    UnalignedDescriptorOffset(u32),
+    InvalidSwizzleStride(u32),
     DuplicateDestination,
     NestedSharedDeclaration,
     NestedTensorMapDeclaration,
@@ -111,6 +120,13 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub(crate) fn arch_max_smem_bytes(target: TargetArch) -> u32 {
+    match target {
+        TargetArch::Sm90 | TargetArch::Sm90a => 232_448,
+        TargetArch::Sm120 | TargetArch::Sm120a => 101_376,
+    }
+}
+
 /// The entry name is an external symbol, never a buffer or formula lookup key.
 #[derive(Clone, Copy, Debug)]
 pub struct Launch<'a> {
@@ -130,11 +146,83 @@ impl<'a> Launch<'a> {
         }
     }
 
-    fn bind(self, s: &OpSpec) -> Result<CoreLaunch> {
-        if !s.domain.scalars.is_empty() {
-            return Err(Error::ScalarParameters);
+    pub fn with_symbolic_grid(self, grid: [DimExpr; 3]) -> LaunchConfig<'a> {
+        LaunchConfig::from(self).with_grid(grid)
+    }
+
+    pub fn with_dynamic_smem(self, bytes: u32) -> LaunchConfig<'a> {
+        LaunchConfig::from(self).with_dynamic_smem(bytes)
+    }
+
+    pub fn with_maxnreg(self, regs: u32) -> LaunchConfig<'a> {
+        LaunchConfig::from(self).with_maxnreg(regs)
+    }
+}
+
+/// Full launch configuration supporting symbolic `DimExpr` grid extents,
+/// dynamic shared-memory reservations (`> 48 KiB`), and `.maxnreg` bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchConfig<'a> {
+    pub entry: &'a str,
+    pub target: TargetArch,
+    pub grid: [DimExpr; 3],
+    pub block: [u32; 3],
+    pub dynamic_smem_bytes: u32,
+    pub maxnreg: Option<u32>,
+}
+
+impl<'a> LaunchConfig<'a> {
+    pub fn new(entry: &'a str, target: TargetArch, grid: [DimExpr; 3], block: [u32; 3]) -> Self {
+        Self {
+            entry,
+            target,
+            grid,
+            block,
+            dynamic_smem_bytes: 0,
+            maxnreg: None,
         }
-        let mut params = Vec::with_capacity(s.domain.buffers.len());
+    }
+
+    pub fn with_grid(mut self, grid: [DimExpr; 3]) -> Self {
+        self.grid = grid;
+        self
+    }
+
+    pub fn with_dynamic_smem(mut self, bytes: u32) -> Self {
+        self.dynamic_smem_bytes = bytes;
+        self
+    }
+
+    pub fn with_maxnreg(mut self, regs: u32) -> Self {
+        self.maxnreg = Some(regs);
+        self
+    }
+
+    fn bind(self, s: &OpSpec) -> Result<(CoreLaunch, u32)> {
+        for expr in self.grid {
+            if matches!(
+                expr,
+                DimExpr::DivConst { divisor: 0, .. } | DimExpr::CdivConst { divisor: 0, .. }
+            ) {
+                return Err(Error::InvalidGridExpr);
+            }
+        }
+        if let Some(limit) = self.maxnreg
+            && (!(24..=255).contains(&limit) || !limit.is_multiple_of(8))
+        {
+            return Err(Error::InvalidMaxNReg(limit));
+        }
+        if self.dynamic_smem_bytes > arch_max_smem_bytes(self.target) {
+            return Err(Error::Capacity);
+        }
+        let buf_count = u32::try_from(s.domain.buffers.len()).map_err(|_| Error::Capacity)?;
+        let total_params = s
+            .domain
+            .buffers
+            .len()
+            .checked_add(s.domain.scalars.len())
+            .ok_or(Error::Capacity)?;
+        let mut params = Vec::with_capacity(total_params);
         for i in 0..s.domain.buffers.len() {
             let param_id = u32::try_from(i).map_err(|_| Error::Capacity)?;
             params.push(parameter(
@@ -143,19 +231,48 @@ impl<'a> Launch<'a> {
                 CoreParamKind::Ptr { buf_id: param_id },
             ));
         }
-        Ok(CoreLaunch {
-            entry_name: self.entry.as_bytes().to_vec(),
-            target_arch: self.target,
-            grid: self.grid.map(|val| DimExpr::Const { val }),
-            block: self.block,
-            static_smem_bytes: 0,
+        for (j, scalar) in s.domain.scalars.iter().enumerate() {
+            if scalar.dtype != Storage::U32 {
+                return Err(Error::ScalarParameters);
+            }
+            let scalar_id = u32::try_from(j).map_err(|_| Error::Capacity)?;
+            let param_id = buf_count.checked_add(scalar_id).ok_or(Error::Capacity)?;
+            let dim_id = scalar.binds_dim.unwrap_or(scalar_id);
+            params.push(parameter(
+                self.entry.as_bytes(),
+                param_id,
+                CoreParamKind::ScalarDim { dim_id },
+            ));
+        }
+        Ok((
+            CoreLaunch {
+                entry_name: self.entry.as_bytes().to_vec(),
+                target_arch: self.target,
+                grid: self.grid,
+                block: self.block,
+                static_smem_bytes: 0,
+                dynamic_smem_bytes: self.dynamic_smem_bytes,
+                max_smem_limit: self.dynamic_smem_bytes,
+                maxnreg: self.maxnreg,
+                params,
+                tensor_maps: vec![],
+                shared_regions: vec![],
+            },
+            buf_count,
+        ))
+    }
+}
+
+impl<'a> From<Launch<'a>> for LaunchConfig<'a> {
+    fn from(launch: Launch<'a>) -> Self {
+        Self {
+            entry: launch.entry,
+            target: launch.target,
+            grid: launch.grid.map(|val| DimExpr::Const { val }),
+            block: launch.block,
             dynamic_smem_bytes: 0,
-            max_smem_limit: 0,
             maxnreg: None,
-            params,
-            tensor_maps: vec![],
-            shared_regions: vec![],
-        })
+        }
     }
 }
 
@@ -197,15 +314,15 @@ impl Submission {
 
 /// Open a fresh physical owner together with the approved interface. Freezing
 /// never runs the math body again or translates through textual PTX.
-pub fn build<F: Function>(
+pub fn build<'a, F: Function>(
     op: &Frozen<F>,
-    launch: Launch<'_>,
+    launch: impl Into<LaunchConfig<'a>>,
     author: impl for<'k> FnOnce(&mut Kernel<'k>, F::Op<'k>) -> Result<()>,
 ) -> Result<Submission> {
-    let bound = launch.bind(op.data())?;
+    let (bound, scalar_param_base) = launch.into().bind(op.data())?;
     let (program, bound, observations) = op
         .with(|ports| {
-            let mut k = Kernel::new(bound);
+            let mut k = Kernel::new(bound, scalar_param_base);
             author(&mut k, ports)?;
             k.finish()
         })

@@ -124,6 +124,17 @@ impl<'k> Kernel<'k> {
         })
     }
 
+    /// Declare a 2D unit-stride swizzled TMA tensor-map parameter.
+    pub fn tensor_map_2d<A, D>(
+        &mut self,
+        port: Port<'k, A, D, 2>,
+        box_dims: [u32; 2],
+        swizzle: SwizzleKind,
+        oob_zero: bool,
+    ) -> Result<TensorMap<'k, 2>> {
+        self.tensor_map(port, box_dims, [1, 1], swizzle, oob_zero)
+    }
+
     /// Materialize the address of the descriptor parameter, not its first word.
     pub fn ld_param_tensor_map<const R: usize>(
         &mut self,
