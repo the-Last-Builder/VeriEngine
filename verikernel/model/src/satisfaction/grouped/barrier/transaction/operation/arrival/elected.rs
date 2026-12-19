@@ -16,6 +16,8 @@ use publication::{
     wait::Cut,
 };
 
+pub mod service;
+
 verus! {
 
 /// The prefix here stops at the guard, before choosing the load PC.
