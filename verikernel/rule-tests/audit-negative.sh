@@ -45,7 +45,16 @@ echo 'fn hidden() {}' >target/focus/.hidden.rs
 reject 'incomplete Rust AST coverage'
 rm target/focus/.hidden.rs
 
-# Both standalone sources are audited; their directory is not a wildcard.
+# The independent specification is both a test module and a downstream crate.
+reference=../verimath/api/tests/attention/mod.rs
+cp "$reference" "$tmp/original"
+for attr in '#![forbid(unsafe_code)]' '#![deny(clippy::disallowed_types, clippy::disallowed_methods)]'; do
+  grep -Fvx "$attr" "$tmp/original" >"$reference"
+  reject "tests/attention/mod.rs: missing $attr"
+done
+mv "$tmp/original" "$reference"
+
+# The downstream sources are audited; their directory is not a wildcard.
 echo 'fn hidden() {}' >scripts/consumer/.hidden.rs
 reject 'incomplete Rust AST coverage'
 rm scripts/consumer/.hidden.rs

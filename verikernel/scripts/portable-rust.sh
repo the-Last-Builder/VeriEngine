@@ -14,6 +14,9 @@ edition = "2024"
 
 [workspace]
 
+[lib]
+name = "attention"
+
 [dependencies]
 verimath = { path = "$root/verimath/api" }
 verikernel = { path = "$root/verikernel/dsl" }
@@ -23,7 +26,8 @@ verikernel-model = { path = "$root/verikernel/model" }
 verikernel-format = { path = "$root/verikernel/format" }
 verikernel-check = { path = "$root/verikernel/check" }
 TOML
-cp "$root"/verikernel/scripts/consumer/{main,transfer,warpgroup}.rs src/
+cp "$root"/verikernel/scripts/consumer/{main,causal,transfer,warpgroup}.rs src/
+cp "$root/verimath/api/tests/attention/mod.rs" src/lib.rs
 
 # Cargo must add the external root and prune unrelated workspace packages.
 # Seed resolution with the reviewed graph, then build from the private lock.
@@ -33,7 +37,7 @@ case ${1-} in
     '') cargo run --offline --locked --target-dir "$tmp/target" ;;
     --measure) cargo run --release --offline --locked --target-dir "$tmp/target" -- --measure ;;
     --assemble)
-        mkdir panels unverified-transfer
+        mkdir panels unverified-transfer unverified-causal
         cargo run --offline --locked --target-dir "$tmp/target" -- --assemble
         # Require every expected artifact. A missing target must fail, not
         # disappear from a glob or be assembled for a fallback architecture.
@@ -56,8 +60,8 @@ case ${1-} in
         done
         # Structural controls only, including deliberately unsafe twins.
         for arch in sm_90 sm_90a sm_120 sm_120a; do
-            for case in product no-wait wrong-bytes; do
-                file=unverified-transfer/$case.$arch.ptx
+            for file in unverified-transfer/{product,no-wait,wrong-bytes}."$arch".ptx \
+                        unverified-causal/s{128,384}_kv{1,2}."$arch".ptx; do
                 grep -Fqx ".target $arch" "$file"
                 echo "Assembling $file (unverified; not for execution)"
                 ptxas -arch="$arch" --warn-on-spills --warn-on-local-memory-usage \

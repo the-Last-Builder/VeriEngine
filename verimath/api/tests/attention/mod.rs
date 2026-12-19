@@ -1,5 +1,7 @@
 //! Causal GQA with contiguous [head, position, component] buffers. Import this
 //! module by path and open, e.g., `s384_kv2::freeze()?.with(...)` for q, k, v, o.
+#![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use verimath::{
     Contract, CoreDy, CoreValueRange, Real, Tensor, TolerancePolicy, ToleranceScale, Value,

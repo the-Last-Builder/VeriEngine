@@ -17,7 +17,7 @@ use operand::{
 use verimath_model::opspec::{expr::weighted::application, semantics};
 
 mod controls;
-pub mod suffix;
+pub mod store;
 
 verus! {
 
@@ -99,7 +99,7 @@ pub proof fn lemma_normalized_store(
     lo: int,
     hi: int,
     out: Output,
-    tail: suffix::Tail,
+    tail: store::Tail,
     tolerance: Cut,
 )
     requires
@@ -125,7 +125,7 @@ pub proof fn lemma_normalized_store(
             &&& tail.fetch(r.lines, r.before(last.step_index + 2), out.address(r))
             &&& norm::in_range(r.ctx.target_arch, at(steps, rows.len() as int))
             &&& tolerance.wf()
-            &&& suffix::budget(r.ctx.target_arch, steps, exact.numerator.div(exact.mass), tolerance)
+            &&& store::budget(r.ctx.target_arch, steps, exact.numerator.div(exact.mass), tolerance)
         }),
     ensures
         rows.len() > 0,
@@ -191,7 +191,7 @@ pub proof fn lemma_normalized_store(
     hide(trace::path);
     hide(norm::in_range);
     hide(norm::Registers::committed);
-    hide(suffix::budget);
+    hide(store::budget);
     hide(signed);
     hide(within_budget);
     hide(Cut::wf);
@@ -207,7 +207,7 @@ pub proof fn lemma_normalized_store(
     let k = last.step_index + 2;
     assert(trace::path(r, k));
     lemma_address(r, e, out);
-    suffix::lemma_finish(r, k, tail, out.address(r), steps, y, tolerance);
+    store::lemma_finish(r, k, tail, out.address(r), steps, y, tolerance);
     lemma_quotient_bound(
         r.ctx.target_arch,
         steps,

@@ -304,7 +304,11 @@ source_dirs = [p / "src" for p in paths] + [roots[k] / "tests" for k in tests]
 # imports both author and checker; neither is a dependency of the other.
 consumer = core / "scripts/consumer/main.rs"
 targets[consumer] = set()
-source_dirs.extend([consumer, consumer.with_name("warpgroup.rs"), consumer.with_name("transfer.rs")])
+# The same math module is compiled as src/lib.rs by the downstream package.
+# Its integration-test parent cannot supply crate-level lints in that role.
+targets[roots[author] / "tests/attention/mod.rs"] = set()
+source_dirs.extend([consumer, consumer.with_name("warpgroup.rs"), consumer.with_name("transfer.rs"),
+                    consumer.with_name("causal.rs")])
 scan = ["ast-grep", "scan", "--custom-languages", "allow", "-c", "sgconfig.yml"]
 coverage = subprocess.check_output([
     *scan, "--inline-rules", "{id: coverage, language: verus, severity: info, rule: {kind: source_file}}",

@@ -108,13 +108,16 @@ proof fn division(x: int, stride: int)
     lemma_fundamental_div_mod(x, stride);
     lemma_mod_bound(x, stride);
     let z = x as real / stride as real;
-    assert(q as real <= z < q as real + 1real) by (nonlinear_arith)
+    let lower = q as real;
+    assert(lower <= z < lower + 1real) by (nonlinear_arith)
         requires
+            lower == q as real,
             z == x as real / stride as real,
             x == stride * q + r,
             0 <= r < stride,
     ;
-    assert(floor(z) as real <= z < floor(z) as real + 1real);
+    let actual = floor(z) as real;
+    assert(actual <= z < actual + 1real);
 }
 
 proof fn split(x: int, rows: int, stride: int)
@@ -272,6 +275,46 @@ impl Indices {
     }
 }
 
+// Evaluate one strict edge without exposing the recursive evaluator for
+// every other referenced node, including unrelated folds and casts.
+proof fn edge(e: Environment, f: Seq<Value>, id: ValueId, op: BinaryOp, x: ValueId, y: ValueId)
+    requires
+        binary(e.nodes, id, op, x, y),
+        op != BinaryOp::And,
+        op != BinaryOp::Or,
+    ensures
+        e.at(f, id) == eval_binary(op, e.at(f, x), e.at(f, y)),
+{
+    hide(eval_binary);
+}
+
+proof fn leaves(
+    p: Environment,
+    frame: Seq<Value>,
+    r: Row,
+    a: Applications,
+    ids: Indices,
+    buffer: u32,
+    k: int,
+)
+    requires
+        p.coords == seq![k],
+        ids.shape(p.nodes, r, a, buffer),
+    ensures
+        p.at(frame, ids.pair) == Value::Int(k),
+        p.at(frame, ids.time) == Value::Int(r.time as int),
+        p.at(frame, ids.per_group) == Value::Int(r.per_group as int),
+        p.at(frame, ids.feature_width) == Value::Int(r.width as int),
+        p.at(frame, a.zero) == Value::Real(exact(0real)),
+{
+    hide(eval_binary);
+    hide(eval_unary);
+    hide(eval_steps);
+    reveal(crate::dy_to_rat);
+    reveal(crate::dy_int_to_rat);
+    assert(real_dy(CoreDy { m: 0, e: 0 }) == 0real);
+}
+
 /// No local is read here. This applies both at the weight in either sum
 /// and under the extra feature/accumulator bindings of the score fold.
 pub proof fn lemma_producer(
@@ -303,31 +346,25 @@ pub proof fn lemma_producer(
             &&& p.at(frame, a.zero) == Value::Real(exact(0real))
         }),
 {
-    // None of these integer nodes needs the completed-real arithmetic
-    // or recurrence arms of the evaluator.
+    hide(eval_node);
     hide(quantity::binary);
-    hide(eval_unary);
-    hide(eval_steps);
     let k = r.first() + j;
     let p = Environment { coords: seq![k], ..e };
     lemma_domains(r, j, 0);
     division(k, r.time as int);
     division(r.query(), r.time as int);
     division(r.head(), r.per_group as int);
-    assert(p.at(frame, ids.pair) == Value::Int(k));
-    assert(p.at(frame, ids.time) == Value::Int(r.time as int));
-    assert(p.at(frame, ids.per_group) == Value::Int(r.per_group as int));
-    assert(p.at(frame, ids.query) == Value::Int(r.query()));
-    assert(p.at(frame, ids.i) == Value::Int(r.i()));
-    assert(p.at(frame, ids.j) == Value::Int(j));
-    assert(p.at(frame, ids.head) == Value::Int(r.head()));
-    assert(p.at(frame, ids.group) == Value::Int(r.group()));
-    assert(p.at(frame, ids.group_base) == Value::Int(r.group() * r.time));
-    assert(p.at(frame, ids.key) == Value::Int(r.key(j)));
-    assert(p.at(frame, ids.feature_width) == Value::Int(r.width as int));
-    reveal(crate::dy_to_rat);
-    reveal(crate::dy_int_to_rat);
-    assert(real_dy(CoreDy { m: 0, e: 0 }) == 0real);
+    leaves(p, frame, r, a, ids, buffer, k);
+    edge(p, frame, ids.query, BinaryOp::FloorDiv, ids.pair, ids.time);
+    edge(p, frame, ids.i, BinaryOp::Mod, ids.query, ids.time);
+    edge(p, frame, ids.j, BinaryOp::Mod, ids.pair, ids.time);
+    edge(p, frame, ids.head, BinaryOp::FloorDiv, ids.query, ids.time);
+    edge(p, frame, ids.group, BinaryOp::FloorDiv, ids.head, ids.per_group);
+    edge(p, frame, ids.group_base, BinaryOp::Mul, ids.group, ids.time);
+    edge(p, frame, ids.key, BinaryOp::Add, ids.group_base, ids.j);
+    edge(p, frame, ids.query_base, BinaryOp::Mul, ids.query, ids.feature_width);
+    edge(p, frame, ids.key_base, BinaryOp::Mul, ids.key, ids.feature_width);
+    edge(p, frame, a.mask, BinaryOp::Lt, ids.i, ids.j);
 }
 
 /// Exactly the score obligation remains. In particular a masked producer
