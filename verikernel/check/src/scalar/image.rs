@@ -16,6 +16,8 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{BufferDecl, OpSpec, Storage};
 use vstd::prelude::*;
 
+pub mod coordinate;
+
 verus! {
 
 pub open spec fn value(
