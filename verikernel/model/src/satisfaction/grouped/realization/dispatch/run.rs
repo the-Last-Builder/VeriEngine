@@ -4,6 +4,7 @@
 use super::super::super::barrier::warpgroup;
 use super::*;
 
+pub mod rendezvous;
 pub mod views;
 
 verus! {
