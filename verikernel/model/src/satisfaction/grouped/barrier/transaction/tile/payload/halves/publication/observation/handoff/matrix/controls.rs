@@ -3,6 +3,28 @@ use super::*;
 
 verus! {
 
+// Recover the coordinate and its address before comparing row-major offsets.
+proof fn lemma_inverse_route(load: Load, base: int, s: origin::Slot) -> (coord: (int, int))
+    requires
+        panel::providers(load, base),
+        origin::valid(s),
+    ensures
+        ({
+            let (r, c) = coord;
+            &&& 0 <= r < 16 && 0 <= c < 16
+            &&& panel::slot(r, c) == s
+            &&& load.address(s) == base + 2 * (16 * r + c)
+        }),
+{
+    hide(panel::providers);
+    hide(Load::address);
+    let (r, c) = crate::fragments::a_coord(s.lane, s.pos, s.half);
+    crate::fragments::lemma_lane_coverage(s.lane, s.pos, s.half);
+    assert(panel::slot(r, c) == s);
+    panel::lemma_route(load, base, r, c);
+    (r, c)
+}
+
 /// Another data lane, register position, or half cannot stand in for the
 /// requested panel coordinate, even if all 256 halves have equal contents.
 proof fn wrong_slot(load: Load, base: int, row: int, col: int, other: origin::Slot)
@@ -15,10 +37,10 @@ proof fn wrong_slot(load: Load, base: int, row: int, col: int, other: origin::Sl
 {
     hide(panel::providers);
     hide(Load::address);
-    let (r, c) = crate::fragments::a_coord(other.lane, other.pos, other.half);
-    crate::fragments::lemma_lane_coverage(other.lane, other.pos, other.half);
-    panel::lemma_route(load, base, r, c);
-    assert(panel::slot(r, c) == other);
+    let (r, c) = lemma_inverse_route(load, base, other);
+    if load.address(other) == base + 2 * (16 * row + col) {
+        assert(r == row && c == col);
+    }
 }
 
 /// A corrupted row address misroutes every one of the provider's halves,
