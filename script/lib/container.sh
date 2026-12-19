@@ -131,6 +131,7 @@ ensure_cargo_cache() {
   mkdir -p "$CARGO_CACHE/registry"
   if [[ ! -f "$CARGO_CACHE/registry/.veriengine-seeded" ]]; then
     podman run --rm \
+      --entrypoint "" \
       --security-opt=label=disable \
       -v "$CARGO_CACHE/registry:/veriengine-host-cargo-registry" \
       "$VERIENGINE_IMAGE" bash -c 'cp -a /opt/veriengine/cargo/registry/. /veriengine-host-cargo-registry/ 2>/dev/null || true; touch /veriengine-host-cargo-registry/.veriengine-seeded'
@@ -162,8 +163,17 @@ common_env() {
   else
     _out+=(-e CARGO_NET_OFFLINE=true -e HF_HUB_OFFLINE=1)
   fi
+  local default_jobs=24
+  if command -v nproc >/dev/null 2>&1; then
+    local host_cpus
+    host_cpus="$(nproc)"
+    if (( host_cpus > 0 && host_cpus < default_jobs )); then
+      default_jobs="$host_cpus"
+    fi
+  fi
   _out+=(
     -e HF_HOME=/workspace/.cache/huggingface
+    -e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$default_jobs}"
   )
 }
 
@@ -196,11 +206,15 @@ run_cpu() {
     extra=("${VERIENGINE_EXTRA_PODMAN_ARGS[@]}")
   fi
   # CPU mode intentionally has no GPU devices, no host IPC, and no seccomp relaxation.
+  # Bypass /opt/nvidia/nvidia_entrypoint.sh (which only prints the NGC banner and
+  # missing-GPU warning) while preserving all image ENV and PATH settings.
   podman run --rm $tty_flag \
+    --entrypoint "" \
     --security-opt=label=disable \
-    "${extra[@]}" \
     "${mounts[@]}" \
     "${envs[@]}" \
+    -e NVIDIA_CPU_ONLY=1 \
+    "${extra[@]}" \
     -w /workspace \
     "$image" "$@"
 }
@@ -229,9 +243,9 @@ run_gpu() {
     --ulimit memlock=-1 \
     --security-opt seccomp=unconfined \
     --security-opt=label=disable \
-    "${extra[@]}" \
     "${mounts[@]}" \
     "${envs[@]}" \
+    "${extra[@]}" \
     -w /workspace \
     "$image" "$@"
 }
@@ -261,14 +275,14 @@ run_hw() {
     --ulimit memlock=-1 \
     --security-opt seccomp=unconfined \
     --security-opt=label=disable \
-    "${extra[@]}" \
     "${mounts[@]}" \
     "${envs[@]}" \
-    -w /workspace \
     -e VERIENGINE_REQUIRE_HW=1 \
     -e VERICACHE_REQUIRE_HW=1 \
     -e VERICACHE_RDMA_DEVICE="$rdma_dev" \
     -e VERICACHE_RDMA_GID_INDEX="$GID_INDEX" \
+    "${extra[@]}" \
+    -w /workspace \
     "$image" "$@"
 }
 

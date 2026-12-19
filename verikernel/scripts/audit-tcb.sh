@@ -36,7 +36,7 @@ if ! jq -es --args '
   all("check", "audit"; . as $route | $root.modules[$route] |
     environment("..") and (.recipes.verikernel |
       recipe([]; ["script/verify exec just --justfile verikernel/Justfile \($route)"]))) and
-  ($vk.recipes.check | recipe(["audit", "verify", "fmt-check", "cargo-check"]; [])) and
+  ($vk.recipes.check | recipe(["fmt-check", "cargo-check", "audit", "verify"]; [])) and
   ($vk.recipes.audit | recipe(["audit-rules"]; ["./scripts/audit-tcb.sh", "bash rule-tests/audit-negative.sh"])) and
   ($vk.recipes["audit-rules"] | recipe([]; ["ast-grep test --custom-languages allow --skip-snapshot-tests"])) and
   ($vk.recipes.verify | recipe([]; [
