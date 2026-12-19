@@ -362,9 +362,24 @@ pub proof fn lemma_exact(arch: TargetArch, a: int, b: int, witness: int)
         0int
     };
     layout(c);
-    significand(witness);
-    significand(c);
-    assert(mag(c) == abs(rat_real(x)));
+    assert(mag(c) == mag(witness)) by {
+        // Changing the high bit preserves the exponent and fraction, even at zero.
+        let sign = if b >= 32768 {
+            1int
+        } else {
+            0int
+        };
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+            c,
+            32768,
+            sign,
+            witness % 32768,
+        );
+        assert(c % 32768 == witness % 32768);
+        significand(witness);
+        significand(c);
+    }
+    assert(mag(witness) == abs(rat_real(x)));
     distance_to(b, x);
     if b < c {
         layout(b + 1);
