@@ -12,6 +12,7 @@ use crate::warp::matrix::{self as x4, values};
 mod controls;
 mod issue;
 pub mod panel;
+pub mod progress;
 
 verus! {
 
