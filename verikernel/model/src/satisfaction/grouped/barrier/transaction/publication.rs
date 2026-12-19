@@ -22,6 +22,7 @@ use verimath_model::opspec::{semantics::InputState, OpSpec};
 
 pub mod acquire;
 mod controls;
+pub mod entry;
 pub mod frame;
 pub mod producer;
 pub mod wait;
