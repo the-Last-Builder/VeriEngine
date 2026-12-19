@@ -31,9 +31,9 @@ spec fn pair() -> Pair {
     Pair { numerator: 0x40400000, mass: 0x40400000 }
 }
 
-spec fn tail() -> suffix::Tail {
+spec fn tail() -> store::Tail {
     let d = row().regs.dst_mass;
-    suffix::Tail {
+    store::Tail {
         regs: norm::Registers {
             numerator: row().regs.dst_numerator,
             mass: d,
@@ -204,8 +204,8 @@ proof fn fetched(base: ThreadContext) {
     lemma_point_order(c, 3real / 1000000real);
     lemma_mul_points(0real, 3real);
     lemma_point_order(c, 0real);
-    assert(!suffix::budget(a, steps, y, Cut::point(0real)));
-    suffix::lemma_finish(r, 2, tail(), 20, steps, y, tol);
+    assert(!store::budget(a, steps, y, Cut::point(0real)));
+    store::lemma_finish(r, 2, tail(), 20, steps, y, tol);
     op::lemma_resolve_scalar(rcp_approx_ftz_f32(a, pair().mass), 0x3eaaaaab);
     op::lemma_resolve_scalar(mul_rn_f32(a, pair().numerator, 0x3eaaaaab), 0x3f800000);
     assert(r.before(3).f[2] == Some(0x3eaaaaabint));
@@ -234,7 +234,7 @@ proof fn wrong_sources_and_cell(base: ThreadContext) {
         3,
         FlatPtxLine::Inst { inst: bad.mul() },
     );
-    assert(!(suffix::Tail { regs: bad, ..tail() }).fetch(clobber, s, 20));
+    assert(!(store::Tail { regs: bad, ..tail() }).fetch(clobber, s, 20));
     let swapped = norm::Registers {
         mass: regs.numerator,
         numerator: regs.mass,
@@ -245,7 +245,7 @@ proof fn wrong_sources_and_cell(base: ThreadContext) {
         3,
         FlatPtxLine::Inst { inst: swapped.mul() },
     );
-    let other = suffix::Tail { regs: swapped, ..tail() };
+    let other = store::Tail { regs: swapped, ..tail() };
     assert(other.fetch(lines, s, 20));
     assert(swapped.ready(lines, s, pair()));
     assert(!other.follows(row()));
