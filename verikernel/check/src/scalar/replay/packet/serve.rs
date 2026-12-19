@@ -47,6 +47,86 @@ pub(in crate::scalar::replay) open spec fn recorded(
     }
 }
 
+// Only the fetch part of the transfer is needed to bound the leader's PC.
+proof fn lemma_leader_pc(
+    k: &Prepared,
+    ws: Seq<Warp>,
+    g: int,
+    src: &[Warp],
+    dst: Seq<Warp>,
+    before: Map<Key, Line>,
+    after: Map<Key, Line>,
+    epoch: usize,
+    rows: Option<Rows>,
+)
+    requires
+        0 <= g && g + src.len() <= ws.len(),
+        src@ == window(ws, g, src.len() as int),
+        transfer(&k.program, &k.launch, &k.module, g, src, dst, before, after, epoch, rows),
+    ensures
+        ws[g].pc < k.module.lines@.len(),
+{
+    hide(decode::valid);
+    hide(packet_controls::transfer);
+    assert(src[0] == ws[g]);
+}
+
+// Log the very same successor that the transfer produced. An issue inserts
+// its access at the old round; a control packet leaves the map unchanged.
+proof fn lemma_record(
+    k: &Prepared,
+    c: int,
+    done: Seq<int>,
+    g: int,
+    n: int,
+    pc: usize,
+    rows: Option<Rows>,
+    x: Invocation,
+    z: Live,
+    y: Live,
+)
+    requires
+        execute(&k.launch, x.place, x.block(k, c), x.requests, done) == Some(z),
+        dispatch::apply(&k.launch, x.place, x.block(k, c), x.requests, z, g) == Some(y),
+        warpgroup::width(x.block(k, c), z.xs, g) == n,
+        pc < k.module.lines@.len(),
+        ({
+            let op = physical::fetched(x.block(k, c), z.xs[g]);
+            let id = (g, z.xs[g].group.round);
+            &&& k.module.lines@[pc as int] == (FlatPtxLine::Inst { inst: op })
+            &&& !z.seen.dom().contains(id)
+            &&& rows is Some <==> ordering::issue(op)
+            &&& match rows {
+                Some(r) => {
+                    &&& r.exact(&k.launch, x.place, descriptor::snapshot(physical::image(z, g)), op)
+                    &&& y.seen == z.seen.insert(id, physical::access(&k.launch, x.place, z, g, op))
+                },
+                None => y.seen == z.seen,
+            }
+        }),
+    ensures
+        execute(&k.launch, x.place, x.block(k, c), x.requests, done.push(g)) == Some(y),
+        recorded(k, c, done, g, n, pc, rows, x),
+{
+    hide(Invocation::block);
+    hide(trace);
+    hide(dispatch::apply);
+    hide(dispatch::run::record);
+    hide(physical::access);
+    hide(physical::image);
+    hide(physical::fetched);
+    hide(warpgroup::width);
+    hide(Rows::exact);
+    hide(descriptor::snapshot);
+    let b = x.block(k, c);
+    lemma_select(&k.launch, x.place, b, x.requests, done, g);
+    if rows is Some {
+        let id = (g, z.xs[g].group.round);
+        let op = physical::fetched(b, z.xs[g]);
+        assert(y.seen.get(id) == Some(physical::access(&k.launch, x.place, z, g, op)));
+    }
+}
+
 proof fn lemma_serve(
     k: &Prepared,
     c: int,
@@ -93,23 +173,6 @@ proof fn lemma_serve(
             x,
         ),
 {
-    hide(trace);
-    hide(dispatch::apply);
-    hide(dispatch::run::record);
-    hide(physical::access);
-    hide(physical::image);
-    hide(physical::fetched);
-    hide(warpgroup::width);
-    hide(Rows::exact);
-    hide(descriptor::snapshot);
-    hide(Invocation::valid);
-    hide(Invocation::block);
-    hide(kernel_lines);
-    hide(service::fresh);
-    hide(projected);
-    hide(events::represents);
-    hide(positioned);
-    hide(transfer);
     let b = x.block(k, c);
     let head = cur.g as int;
     let end = cur.boundary();
@@ -131,12 +194,8 @@ proof fn lemma_serve(
         end,
         rows,
     );
-    lemma_select(&k.launch, x.place, b, x.requests, done, g);
-    assert(execute(&k.launch, x.place, b, x.requests, done.push(g)) == Some(y));
-    assert(src[0] == ws[g]);
-    assert(ws[g].pc < k.module.lines@.len()) by {
-        reveal(transfer);
-    }
+    lemma_leader_pc(k, ws, g, src, dst, before.view(), after.view(), epoch, rows);
+    lemma_record(k, c, done, g, src.len() as int, ws[g].pc, rows, x, z, y);
 }
 
 /// On error discard the replay: advance can fail after mutating the window.
