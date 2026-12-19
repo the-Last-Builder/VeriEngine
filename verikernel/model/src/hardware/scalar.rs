@@ -20,6 +20,7 @@ use vstd::arithmetic::power2::*;
 
 pub mod envelope;
 pub mod ex2;
+pub mod inner_product;
 pub mod packed;
 pub mod residual;
 pub mod rounding;
