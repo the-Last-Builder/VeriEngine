@@ -20,6 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 STATE_PATH = ROOT / ".cache" / "vast-state.json"
 MIN_RELIABILITY_FLOOR = 0.99
+DEFAULT_MIN_INET_DOWN = 500.0
+DEFAULT_MIN_INET_UP = 200.0
 DEFAULT_IMAGE = "nvidia/cuda:13.0.2-devel-ubuntu24.04"
 DEFAULT_REMOTE_DIR = "/workspace"
 
@@ -72,6 +74,99 @@ def save_state(state: dict) -> None:
     STATE_PATH.write_text(json.dumps(state, indent=2) + "\n")
 
 
+def sm_to_compute_cap(sm: int) -> int:
+    if sm <= 0:
+        raise ValueError(f"--sm must be a positive integer (e.g. 90, 120), got {sm}")
+    return sm * 10
+
+
+def build_offer_query(
+    *,
+    min_vram: int,
+    max_dph: float,
+    min_cuda: float,
+    min_cc: int,
+    disk: int,
+    min_reliability: float,
+    sm: int | None = None,
+    min_inet_down: float = DEFAULT_MIN_INET_DOWN,
+    min_inet_up: float = DEFAULT_MIN_INET_UP,
+    gpu_name: str | None = None,
+    min_ram: int | None = None,
+) -> str:
+    if min_reliability < MIN_RELIABILITY_FLOOR:
+        raise ValueError(
+            f"--min-reliability must be >= {MIN_RELIABILITY_FLOOR:.2f} (strictly > 0.99 enforced), got {min_reliability}"
+        )
+    if min_inet_down < 0.0:
+        raise ValueError(f"--min-inet-down must be >= 0, got {min_inet_down}")
+    if min_inet_up < 0.0:
+        raise ValueError(f"--min-inet-up must be >= 0, got {min_inet_up}")
+    rel_expr = (
+        f"reliability>{min_reliability:.4f}"
+        if min_reliability == MIN_RELIABILITY_FLOOR
+        else f"reliability>={min_reliability:.4f}"
+    )
+    cc_expr = (
+        f"compute_cap={sm_to_compute_cap(sm)}"
+        if sm is not None
+        else f"compute_cap>={min_cc}"
+    )
+    extra_filters = []
+    if gpu_name:
+        extra_filters.append(f"gpu_name={gpu_name}")
+    if min_ram is not None and min_ram > 0:
+        extra_filters.append(f"cpu_ram>={min_ram}")
+    extra_clause = (" " + " ".join(extra_filters)) if extra_filters else ""
+    return (
+        f"{rel_expr} "
+        f"verified=true rentable=true external=false "
+        f"num_gpus=1 gpu_ram>={min_vram} "
+        f"{cc_expr} "
+        f"inet_down>={min_inet_down:g} inet_up>={min_inet_up:g} "
+        f"cuda_vers>={min_cuda} disk_space>={disk} "
+        f"dph_total<={max_dph}{extra_clause}"
+    )
+
+
+def filter_offers(
+    offers: list[dict],
+    *,
+    max_dph: float,
+    min_cc: int,
+    min_reliability: float,
+    sm: int | None = None,
+    min_inet_down: float = DEFAULT_MIN_INET_DOWN,
+    min_inet_up: float = DEFAULT_MIN_INET_UP,
+) -> list[dict]:
+    if min_reliability < MIN_RELIABILITY_FLOOR:
+        raise ValueError(
+            f"--min-reliability must be >= {MIN_RELIABILITY_FLOOR:.2f} (strictly > 0.99 enforced), got {min_reliability}"
+        )
+    if min_inet_down < 0.0:
+        raise ValueError(f"--min-inet-down must be >= 0, got {min_inet_down}")
+    if min_inet_up < 0.0:
+        raise ValueError(f"--min-inet-up must be >= 0, got {min_inet_up}")
+    exact_cc = sm_to_compute_cap(sm) if sm is not None else None
+    filtered = [
+        o
+        for o in offers
+        if float(o.get("reliability") or 0.0) > MIN_RELIABILITY_FLOOR
+        and float(o.get("reliability") or 0.0) >= min_reliability
+        and o.get("verified", True) is True
+        and float(o.get("dph_total") or 999.0) <= max_dph
+        and (
+            int(o.get("compute_cap") or 0) == exact_cc
+            if exact_cc is not None
+            else int(o.get("compute_cap") or 0) >= min_cc
+        )
+        and float(o.get("inet_down") or 0.0) >= min_inet_down
+        and float(o.get("inet_up") or 0.0) >= min_inet_up
+    ]
+    filtered.sort(key=lambda o: float(o.get("dph_total") or 999.0))
+    return filtered
+
+
 def search_offers(
     *,
     min_vram: int,
@@ -81,27 +176,24 @@ def search_offers(
     disk: int,
     min_reliability: float,
     limit: int,
+    sm: int | None = None,
+    min_inet_down: float = DEFAULT_MIN_INET_DOWN,
+    min_inet_up: float = DEFAULT_MIN_INET_UP,
     gpu_name: str | None = None,
     min_ram: int | None = None,
 ) -> list[dict]:
-    if min_reliability < MIN_RELIABILITY_FLOOR:
-        raise ValueError(
-            f"--min-reliability must be >= {MIN_RELIABILITY_FLOOR:.2f} (strictly > 0.99 enforced), got {min_reliability}"
-        )
-    rel_expr = f"reliability>{min_reliability:.4f}" if min_reliability == MIN_RELIABILITY_FLOOR else f"reliability>={min_reliability:.4f}"
-    extra_filters = []
-    if gpu_name:
-        extra_filters.append(f"gpu_name={gpu_name}")
-    if min_ram is not None and min_ram > 0:
-        extra_filters.append(f"cpu_ram>={min_ram}")
-    extra_clause = (" " + " ".join(extra_filters)) if extra_filters else ""
-    query = (
-        f"{rel_expr} "
-        f"verified=true rentable=true external=false "
-        f"num_gpus=1 gpu_ram>={min_vram} "
-        f"compute_cap>={min_cc} "
-        f"cuda_vers>={min_cuda} disk_space>={disk} "
-        f"dph_total<={max_dph}{extra_clause}"
+    query = build_offer_query(
+        min_vram=min_vram,
+        max_dph=max_dph,
+        min_cuda=min_cuda,
+        min_cc=min_cc,
+        disk=disk,
+        min_reliability=min_reliability,
+        sm=sm,
+        min_inet_down=min_inet_down,
+        min_inet_up=min_inet_up,
+        gpu_name=gpu_name,
+        min_ram=min_ram,
     )
     offers = run_vastai(
         [
@@ -120,15 +212,15 @@ def search_offers(
     )
     if not isinstance(offers, list):
         raise RuntimeError(f"unexpected offers payload: {offers!r}")
-    filtered = [
-        o
-        for o in offers
-        if float(o.get("reliability") or 0.0) > MIN_RELIABILITY_FLOOR
-        and float(o.get("reliability") or 0.0) >= min_reliability
-        and float(o.get("dph_total") or 999.0) <= max_dph
-    ]
-    filtered.sort(key=lambda o: float(o.get("dph_total") or 999.0))
-    return filtered
+    return filter_offers(
+        offers,
+        max_dph=max_dph,
+        min_cc=min_cc,
+        min_reliability=min_reliability,
+        sm=sm,
+        min_inet_down=min_inet_down,
+        min_inet_up=min_inet_up,
+    )
 
 
 def ssh_target_and_port(instance: dict) -> tuple[str, int] | None:
@@ -195,6 +287,9 @@ def cmd_offers(args: argparse.Namespace) -> int:
         disk=args.disk,
         min_reliability=args.min_reliability,
         limit=args.limit,
+        sm=args.sm,
+        min_inet_down=args.min_inet_down,
+        min_inet_up=args.min_inet_up,
         gpu_name=args.gpu_name,
         min_ram=args.min_ram,
     )
@@ -202,18 +297,22 @@ def cmd_offers(args: argparse.Namespace) -> int:
         print("No matching Vast.AI offers found.", file=sys.stderr)
         return 1
     print(
-        f"{'OFFER_ID':>10}  {'GPU':<22}  {'CC':>4}  {'VRAM_GB':>7}  {'RAM_GB':>6}  {'CUDA':>5}  {'REL':>7}  {'$/HR':>7}"
+        f"{'OFFER_ID':>10}  {'GPU':<22}  {'CC':>4}  {'VRAM_GB':>7}  {'RAM_GB':>6}  "
+        f"{'DOWN':>7}  {'UP':>7}  {'CUDA':>5}  {'REL':>7}  {'$/HR':>7}"
     )
     for o in offers:
         vram_gb = float(o.get("gpu_ram") or 0.0) / 1024.0
         ram_gb = float(o.get("cpu_ram") or 0.0) / 1024.0
+        inet_down = float(o.get("inet_down") or 0.0)
+        inet_up = float(o.get("inet_up") or 0.0)
         rel = float(o.get("reliability") or 0.0) * 100.0
         cuda = float(o.get("cuda_max_good") or 0.0)
         cc = int(o.get("compute_cap") or 0)
         dph = float(o.get("dph_total") or 0.0)
         print(
             f"{o['id']:>10}  {str(o.get('gpu_name', '?')):<22}  "
-            f"{cc:>4}  {vram_gb:>7.1f}  {ram_gb:>6.1f}  {cuda:>5.1f}  {rel:>6.2f}%  ${dph:>6.3f}"
+            f"{cc:>4}  {vram_gb:>7.1f}  {ram_gb:>6.1f}  "
+            f"{inet_down:>7.0f}  {inet_up:>7.0f}  {cuda:>5.1f}  {rel:>6.2f}%  ${dph:>6.3f}"
         )
     return 0
 
@@ -238,6 +337,9 @@ def cmd_up(args: argparse.Namespace) -> int:
             disk=args.disk,
             min_reliability=args.min_reliability,
             limit=15,
+            sm=args.sm,
+            min_inet_down=args.min_inet_down,
+            min_inet_up=args.min_inet_up,
             gpu_name=args.gpu_name,
             min_ram=args.min_ram,
         )
@@ -249,7 +351,10 @@ def cmd_up(args: argparse.Namespace) -> int:
         offer_id = int(offer_meta["id"])
         print(
             f"Selected offer {offer_id}: {offer_meta.get('gpu_name')} "
-            f"({float(offer_meta.get('gpu_ram', 0)) / 1024.0:.1f} GiB, "
+            f"(cc={offer_meta.get('compute_cap')}, "
+            f"{float(offer_meta.get('gpu_ram', 0)) / 1024.0:.1f} GiB, "
+            f"down={float(offer_meta.get('inet_down', 0)):.0f} Mbps, "
+            f"up={float(offer_meta.get('inet_up', 0)):.0f} Mbps, "
             f"rel={float(offer_meta.get('reliability', 0)) * 100:.2f}%, "
             f"${float(offer_meta.get('dph_total', 0)):.3f}/hr)"
         )
@@ -304,6 +409,16 @@ def cmd_up(args: argparse.Namespace) -> int:
     assert ssh_info is not None
     host, port = ssh_info
     gpu = probe_gpu(host, port)
+    if args.sm is not None and gpu["sm_num"] != str(args.sm):
+        print(
+            f"Instance {instance_id} reported {gpu['sm']} instead of requested sm_{args.sm}; "
+            "destroying to prevent billing.",
+            file=sys.stderr,
+        )
+        run_vastai(["destroy", "instance", str(instance_id), "-y"], raw=False)
+        raise RuntimeError(
+            f"instance {instance_id} SM mismatch: expected sm_{args.sm}, got {gpu['sm']}"
+        )
     state = {
         "instance_id": instance_id,
         "offer_id": offer_id,
@@ -313,6 +428,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         "remote_dir": args.remote_dir,
         "reliability": offer_meta.get("reliability"),
         "dph_total": offer_meta.get("dph_total"),
+        "inet_down": offer_meta.get("inet_down"),
+        "inet_up": offer_meta.get("inet_up"),
         "gpu": gpu,
     }
     save_state(state)
@@ -447,6 +564,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_offers.add_argument("--max-dph", type=float, default=0.45)
     p_offers.add_argument("--min-cuda", type=float, default=12.8)
     p_offers.add_argument("--min-cc", type=int, default=800)
+    p_offers.add_argument(
+        "--sm",
+        type=int,
+        default=None,
+        help="Exact target SM match (e.g. 120 -> compute_cap=1200, 90 -> compute_cap=900)",
+    )
+    p_offers.add_argument("--min-inet-down", type=float, default=DEFAULT_MIN_INET_DOWN)
+    p_offers.add_argument("--min-inet-up", type=float, default=DEFAULT_MIN_INET_UP)
     p_offers.add_argument("--disk", type=int, default=40)
     p_offers.add_argument("--min-reliability", type=float, default=MIN_RELIABILITY_FLOOR)
     p_offers.add_argument("--gpu-name", default=None)
@@ -459,6 +584,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--max-dph", type=float, default=0.45)
     p_up.add_argument("--min-cuda", type=float, default=12.8)
     p_up.add_argument("--min-cc", type=int, default=800)
+    p_up.add_argument(
+        "--sm",
+        type=int,
+        default=None,
+        help="Exact target SM match (e.g. 120 -> compute_cap=1200, 90 -> compute_cap=900)",
+    )
+    p_up.add_argument("--min-inet-down", type=float, default=DEFAULT_MIN_INET_DOWN)
+    p_up.add_argument("--min-inet-up", type=float, default=DEFAULT_MIN_INET_UP)
     p_up.add_argument("--disk", type=int, default=40)
     p_up.add_argument("--min-reliability", type=float, default=MIN_RELIABILITY_FLOOR)
     p_up.add_argument("--gpu-name", default=None)

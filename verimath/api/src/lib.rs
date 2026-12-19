@@ -38,10 +38,16 @@ use std::marker::PhantomData;
 
 #[doc(hidden)]
 pub mod definition;
+pub mod graph;
 mod value;
 
+pub use graph::{CutBuilder, GraphBuilder, SlotId};
 pub use value::{Bool, Int, Real, Value};
 pub use verimath_macros::function;
+pub use verimath_model::graph::{
+    CallBinding, CallCut, CutInputSpec, CutOutputOverride, CutRegion, GraphSpec, SlotDecl,
+    SlotKind, StateTransition,
+};
 pub use verimath_model::opspec::{Mode, OpSpec, Storage, TolerancePolicy, ToleranceScale, ValueId};
 pub use verimath_model::{CoreDy, CoreValueRange};
 
@@ -230,5 +236,15 @@ impl<F: definition::Function> Frozen<F> {
             brand: PhantomData,
         };
         Ok(use_op(F::project(scope)?))
+    }
+
+    /// Start building a candidate multi-kernel [`GraphSpec`] against this untouched reference.
+    pub fn graph_builder(&self) -> GraphBuilder<'_> {
+        GraphBuilder::from_reference(self)
+    }
+
+    /// Start building a [`CutRegion`] projection against this untouched reference.
+    pub fn cut_builder(&self) -> CutBuilder<'_> {
+        CutBuilder::from_reference(self)
     }
 }

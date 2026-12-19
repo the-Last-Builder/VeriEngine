@@ -313,6 +313,128 @@ impl<'m> Value<'m, Real, 1> {
     }
 }
 
+impl<'m, D> Value<'m, D, 2> {
+    /// Broadcast a `[rows, 1]` rank-2 value across columns to `[rows, width]`, fixing
+    /// any axis-1 coordinate read inside `self` to column `0`.
+    pub fn broadcast_cols_like<T>(self, like: Value<'m, T, 2>) -> Self {
+        let m = self.module;
+        let result = self.resolve().and_then(|id| {
+            like.check()?;
+            if self.shape[0] != like.shape[0] {
+                return Err(Error::Shape {
+                    axis: 0,
+                    expected: like.shape[0],
+                    actual: self.shape[0],
+                });
+            }
+            if self.shape[1] != 1 {
+                return Err(Error::Shape {
+                    axis: 1,
+                    expected: 1,
+                    actual: self.shape[1],
+                });
+            }
+            let zero = m.push(Expr::IntLit { int_val: 0 })?;
+            m.subst_coord(id, 1, zero)
+        });
+        Self::new(m, like.shape, result)
+    }
+
+    /// Broadcast a `[1, width]` rank-2 value across rows to `[rows, width]`, fixing
+    /// any axis-0 coordinate read inside `self` to row `0`.
+    pub fn broadcast_rows_like<T>(self, like: Value<'m, T, 2>) -> Self {
+        let m = self.module;
+        let result = self.resolve().and_then(|id| {
+            like.check()?;
+            if self.shape[0] != 1 {
+                return Err(Error::Shape {
+                    axis: 0,
+                    expected: 1,
+                    actual: self.shape[0],
+                });
+            }
+            if self.shape[1] != like.shape[1] {
+                return Err(Error::Shape {
+                    axis: 1,
+                    expected: like.shape[1],
+                    actual: self.shape[1],
+                });
+            }
+            let zero = m.push(Expr::IntLit { int_val: 0 })?;
+            m.subst_coord(id, 0, zero)
+        });
+        Self::new(m, like.shape, result)
+    }
+}
+
+impl<'m> Value<'m, Real, 2> {
+    /// Seedless ordered sum along axis 1 of a `[rows, width]` matrix, yielding `[rows, 1]`.
+    pub fn row_sum(self) -> Self {
+        let m = self.module;
+        let width = self.shape[1];
+        let out_shape = [self.shape[0], 1];
+        let result = self.check().and_then(|_| {
+            let lo = m.push(Expr::IntLit { int_val: 0 })?;
+            let hi = if let Ok(int_val) = i64::try_from(width) {
+                m.push(Expr::IntLit { int_val })?
+            } else {
+                let lhs = m.push(Expr::IntLit {
+                    int_val: (width & i64::MAX as u64) as i64,
+                })?;
+                let rhs = m.push(Expr::IntLit { int_val: i64::MIN })?;
+                m.push(Expr::Binary {
+                    binary_op: BinaryOp::Sub,
+                    lhs,
+                    rhs,
+                })?
+            };
+            let body = m.bind(1, |col_idx| {
+                let lifted = self.resolve()?;
+                m.subst_coord(lifted, 1, col_idx)
+            })?;
+            m.push(Expr::Reduce {
+                kind: ReduceKind::Sum,
+                lo,
+                hi,
+                body,
+            })
+        });
+        Self::new(m, out_shape, result)
+    }
+
+    /// Exact row-wise arithmetic mean `row_sum(self) / width`, yielding `[rows, 1]`.
+    pub fn row_mean(self) -> Self {
+        let sum = self.row_sum();
+        let m = self.module;
+        let width = self.shape[1];
+        let result = sum.resolve().and_then(|sum_id| {
+            let width_int = if let Ok(int_val) = i64::try_from(width) {
+                m.push(Expr::IntLit { int_val })?
+            } else {
+                let lhs = m.push(Expr::IntLit {
+                    int_val: (width & i64::MAX as u64) as i64,
+                })?;
+                let rhs = m.push(Expr::IntLit { int_val: i64::MIN })?;
+                m.push(Expr::Binary {
+                    binary_op: BinaryOp::Sub,
+                    lhs,
+                    rhs,
+                })?
+            };
+            let width_real = m.push(Expr::Unary {
+                unary_op: UnaryOp::ToReal,
+                arg: width_int,
+            })?;
+            m.push(Expr::Binary {
+                binary_op: BinaryOp::Div,
+                lhs: sum_id,
+                rhs: width_real,
+            })
+        });
+        Self::new(m, sum.shape, result)
+    }
+}
+
 impl<D: Element, const R: usize> Add for Value<'_, D, R> {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {

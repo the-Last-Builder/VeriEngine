@@ -20,6 +20,7 @@
 )]
 
 pub mod analysis;
+pub mod graph;
 pub mod number;
 pub mod opspec;
 pub mod rounding;
