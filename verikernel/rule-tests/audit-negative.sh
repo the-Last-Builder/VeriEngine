@@ -123,7 +123,7 @@ shard_1() {
   reject_recipe 's/^    cargo verus verify /    -cargo verus verify /'
   reject_recipe '1i export VERUS_ARGS := "--verify-module example"'
   reject_recipe '1i set shell := ["true"]'
-  reject_recipe 's/^check: audit /check: /'
+  reject_recipe 's/^check: fmt-check cargo-check audit /check: fmt-check cargo-check /'
   reject_recipe 's|^    ./scripts/audit-tcb.sh$|    true|'
   for route in audit check; do
     reject_recipe "s|verikernel/Justfile $route\$|verikernel/Justfile fmt|" "../just/$route.just"

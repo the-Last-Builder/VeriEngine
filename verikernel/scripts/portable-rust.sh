@@ -3,7 +3,15 @@
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+pids=()
+cleanup() {
+    for pid in "${pids[@]}"; do
+        kill "$pid" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 cd "$tmp"
 mkdir src
 cat >Cargo.toml <<TOML
@@ -25,6 +33,13 @@ verimath-check = { path = "$root/verimath/check" }
 verikernel-model = { path = "$root/verikernel/model" }
 verikernel-format = { path = "$root/verikernel/format" }
 verikernel-check = { path = "$root/verikernel/check" }
+
+# Keep dev debug-assertions and overflow-checks enabled while avoiding
+# unoptimized checker codegen and throwaway incremental/debuginfo overhead.
+[profile.dev]
+opt-level = 1
+debug = false
+incremental = false
 TOML
 cp "$root"/verikernel/scripts/consumer/{main,causal,transfer,warpgroup}.rs src/
 cp "$root/verimath/api/tests/attention/mod.rs" src/lib.rs
@@ -41,34 +56,68 @@ case ${1-} in
         cargo run --offline --locked --target-dir "$tmp/target" -- --assemble
         # Require every expected artifact. A missing target must fail, not
         # disappear from a glob or be assembled for a fallback architecture.
+        logs=()
         for storage in F32 Bf16; do
             for kernel in mma.sm_90 mma.sm_90a mma.sm_120 mma.sm_120a wgmma.sm_90a wgmma-split.sm_90a; do
                 arch=${kernel#*.}
                 file=panels/${kernel%%.*}.$storage.$arch.ptx
-                grep -Fqx ".target $arch" "$file"
-                echo "Assembling $file"
-                ptxas -arch="$arch" --warn-on-spills --warn-on-local-memory-usage \
-                    --warning-as-error -v -o /dev/null "$file" 2>&1 | tee "$file.log"
-                if [[ $kernel == wgmma-split.sm_90a ]]; then
-                    if grep -Fq C7520 "$file.log"; then
-                        echo "Unexpected WGMMA serialization in $file" >&2
-                        exit 1
+                out="$file.out"
+                logs+=("$out")
+                (
+                    grep -Fqx ".target $arch" "$file"
+                    echo "Assembling $file"
+                    rc=0
+                    ptxas -arch="$arch" --warn-on-spills --warn-on-local-memory-usage \
+                        --warning-as-error -v -o /dev/null "$file" >"$file.log" 2>&1 || rc=$?
+                    cat "$file.log"
+                    if [[ $rc -ne 0 ]]; then
+                        exit "$rc"
                     fi
-                    grep -Eq '^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' "$file.log"
-                fi
+                    if [[ $kernel == wgmma-split.sm_90a ]]; then
+                        if grep -Fq C7520 "$file.log"; then
+                            echo "Unexpected WGMMA serialization in $file" >&2
+                            exit 1
+                        fi
+                        grep -Eq '^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' "$file.log"
+                    fi
+                ) >"$out" 2>&1 &
+                pids+=($!)
             done
         done
         # Structural controls only, including deliberately unsafe twins.
         for arch in sm_90 sm_90a sm_120 sm_120a; do
             for file in unverified-transfer/{product,no-wait,wrong-bytes}."$arch".ptx \
                         unverified-causal/s{128,384}_kv{1,2}."$arch".ptx; do
-                grep -Fqx ".target $arch" "$file"
-                echo "Assembling $file (unverified; not for execution)"
-                ptxas -arch="$arch" --warn-on-spills --warn-on-local-memory-usage \
-                    --warning-as-error -v -o /dev/null "$file" 2>&1 | tee "$file.log"
-                grep -Eq '^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' "$file.log"
+                out="$file.out"
+                logs+=("$out")
+                (
+                    grep -Fqx ".target $arch" "$file"
+                    echo "Assembling $file (unverified; not for execution)"
+                    rc=0
+                    ptxas -arch="$arch" --warn-on-spills --warn-on-local-memory-usage \
+                        --warning-as-error -v -o /dev/null "$file" >"$file.log" 2>&1 || rc=$?
+                    cat "$file.log"
+                    if [[ $rc -ne 0 ]]; then
+                        exit "$rc"
+                    fi
+                    grep -Eq '^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' "$file.log"
+                ) >"$out" 2>&1 &
+                pids+=($!)
             done
         done
+        failed=0
+        for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+                cat "${logs[$i]}" >&2
+                failed=1
+            else
+                cat "${logs[$i]}"
+            fi
+        done
+        pids=()
+        if [[ $failed -ne 0 ]]; then
+            exit 1
+        fi
         ;;
     *) echo 'usage: portable-rust.sh [--measure|--assemble]' >&2; exit 2 ;;
 esac
