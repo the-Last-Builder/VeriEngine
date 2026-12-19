@@ -131,26 +131,69 @@ proof fn all_or_none(base: ThreadContext) {
     }
 }
 
+// The last snapshot has no outgoing fetch. Count each preceding fetch
+// separately even when neither the release generation nor the PC changes.
+proof fn repeated_agendas(b: Cta, x: Local)
+    requires
+        together(b, 0, x),
+        together(b, 1, x),
+    ensures
+        remaining(b, 0, seq![x, x, x], 0) == seq![site(x), site(x)],
+        remaining(b, 1, seq![x, x], 0) == seq![site(x)],
+{
+    hide(together);
+    hide(site);
+    let twice = seq![x, x, x];
+    let once = seq![x, x];
+    assert(remaining(b, 0, twice, 2) == Seq::<Site>::empty());
+    assert(remaining(b, 0, twice, 1) =~= seq![site(x)]);
+    assert(remaining(b, 0, twice, 0) =~= seq![site(x), site(x)]);
+    assert(remaining(b, 1, once, 1) == Seq::<Site>::empty());
+    assert(remaining(b, 1, once, 0) =~= seq![site(x)]);
+}
+
+proof fn initial_mismatch(b: Cta, paths: Paths)
+    requires
+        b.warps == 4,
+        paths.len() == 4,
+        remaining(b, 0, paths[0], 0).len() == 2,
+        remaining(b, 1, paths[1], 0).len() == 1,
+    ensures
+        !agenda::aligned(b, paths, run(b, Seq::empty())),
+{
+    hide(remaining);
+    hide(step);
+    hide(eligible);
+    let xs = run(b, Seq::empty());
+    assert(xs.len() == 4);
+    assert(xs[0].group.round == 0 && xs[1].group.round == 0);
+    assert(pending(b, paths, xs, 0).len() == 2);
+    assert(pending(b, paths, xs, 1).len() == 1);
+    if agenda::aligned(b, paths, xs) {
+        assert(pending(b, paths, xs, 1) == pending(b, paths, xs, 0));
+    }
+}
+
 proof fn occurrence_identity(base: ThreadContext) {
     hide(together);
+    hide(fixed);
+    hide(remaining);
+    hide(run);
+    hide(agenda::aligned);
     geometry(base);
     let b = example(base);
     let x = start(b.init);
     let twice = seq![x, x, x];
     let once = seq![x, x];
     assert(together(b, 0, x) && together(b, 1, x));
-    assert(remaining(b, 0, twice, 0) =~= seq![(0nat, 0nat), (0nat, 0nat)]) by {
-        reveal_with_fuel(remaining, 3);
-    }
-    assert(remaining(b, 1, once, 0) =~= seq![(0nat, 0nat)]) by {
-        reveal_with_fuel(remaining, 2);
-    }
+    assert(site(x) == (0nat, 0nat));
+    repeated_agendas(b, x);
+    assert(remaining(b, 0, twice, 0) =~= seq![(0nat, 0nat), (0nat, 0nat)]);
+    assert(remaining(b, 1, once, 0) =~= seq![(0nat, 0nat)]);
     let paths = seq![twice, once, twice, twice];
     let xs = run(b, Seq::empty());
-    assert(!agenda::aligned(b, paths, xs)) by {
-        assert(pending(b, paths, xs, 0).len() == 2);
-        assert(pending(b, paths, xs, 1).len() == 1);
-    }
+    initial_mismatch(b, paths);
+    assert(!agenda::aligned(b, paths, xs));
 }
 
 proof fn kinds() {
