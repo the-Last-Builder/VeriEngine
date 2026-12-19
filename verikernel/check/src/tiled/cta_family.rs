@@ -2,9 +2,12 @@
 //! reducing `general::cta_terminal_family` to per-CTA terminal read/write/ideal
 //! summaries (`conflict_free`, `grid_event_data`, `cta_global_ideal_unique`,
 //! `accesses_allowed`, `store_coverage`, `ideal_image_matches`, `run_obligations`).
-use verikernel_model::effects::{element, writes_byte};
+use crate::spec_laws::interference::*;
+use verikernel_model::effects::{self, element};
+use verikernel_model::effects::*;
 use verikernel_model::global_effects::*;
-use verikernel_model::ideal::{empty_ideal, ideal_cell, IdealValues};
+use verikernel_model::ideal;
+use verikernel_model::ideal::IdealValues;
 use verikernel_model::interference::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::CoreLaunch;
@@ -353,7 +356,7 @@ pub proof fn lemma_cta_family_to_obligations(
                         inp,
                         contexts[0],
                         ThreadState { mem: after, ..init },
-                        IdealValues { words, ..empty_ideal() },
+                        IdealValues { words, ..ideal::empty_ideal() },
                     )
                     &&& run_obligations(
                         s,
@@ -620,7 +623,7 @@ pub proof fn lemma_cta_family_to_obligations(
             inp,
             contexts[0],
             ThreadState { mem: after, ..init },
-            IdealValues { words, ..empty_ideal() },
+            IdealValues { words, ..ideal::empty_ideal() },
         )
         &&& run_obligations(
             s,
@@ -741,7 +744,7 @@ proof fn lemma_cta_family_completion_obligations(
                 inp,
                 contexts[0],
                 ThreadState { mem: after, ..init },
-                IdealValues { words, ..empty_ideal() },
+                IdealValues { words, ..ideal::empty_ideal() },
             )
             &&& run_obligations(
                 s,
@@ -760,7 +763,7 @@ proof fn lemma_cta_family_completion_obligations(
     {
         let obs = observation(s, inp, contexts[0], after, traces, Storage::F32);
         let st_after = ThreadState { mem: after, ..init };
-        let iv_after = IdealValues { words, ..empty_ideal() };
+        let iv_after = IdealValues { words, ..ideal::empty_ideal() };
         reveal(binding);
         reveal(parameters_valid);
         let _p_out = l.params@[out_buf as int];
@@ -796,14 +799,19 @@ proof fn lemma_cta_family_completion_obligations(
             &&& reference_value_defined(out_d, reference)
             &&& quantity::agrees(
                 reference,
-                ideal_cell(st_after, iv_after, out_d, cell_address(s, inp, contexts[0], out_buf, pos)),
+                ideal::ideal_cell(
+                    st_after,
+                    iv_after,
+                    out_d,
+                    cell_address(s, inp, contexts[0], out_buf, pos),
+                ),
             )
         } by {
             let (c, _, _) = owner_of(pos);
             let ga = cell_address(s, inp, base, out_buf, pos);
             lemma_merged_ideal_lookup(cta_runs, c, ga, ideal_of(pos));
             assert(iv_after.words.get(ga) == Some(ideal_of(pos)));
-            assert(ideal_cell(st_after, iv_after, out_d, ga) == Some(ideal_of(pos)));
+            assert(ideal::ideal_cell(st_after, iv_after, out_d, ga) == Some(ideal_of(pos)));
         }
         assert(ideal_image_matches(s, inp, contexts[0], st_after, iv_after));
 

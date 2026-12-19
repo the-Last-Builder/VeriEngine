@@ -2,6 +2,10 @@
 //! independent of tensor rank, buffer bindings, or outer operator. Supports
 //! identity or constant-scaled F32 epilogues and F32 or BF16 output storage.
 use crate::profile::hw_profile;
+use crate::spec_laws::packed::*;
+use crate::spec_laws::rounding::binary::*;
+use crate::spec_laws::tensor::feasibility::*;
+use crate::spec_laws::tensor::tensor::*;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::hardware::tensor::feasibility::*;
 use verikernel_model::hardware::tensor::*;
@@ -283,6 +287,19 @@ proof fn lemma_anchor_upper(
         * hi_ab + two(-24) * ba * bb);
 }
 
+proof fn lemma_bf16_range_some(xs: Seq<u16>, n: nat)
+    requires
+        1 <= n <= xs.len(),
+        forall|k: int| 0 <= k < n ==> Storage::Bf16.finite(#[trigger] xs[k] as int),
+    ensures
+        bf16_range(xs, n) is Some,
+    decreases n,
+{
+    if n > 1 {
+        lemma_bf16_range_some(xs, (n - 1) as nat);
+    }
+}
+
 proof fn lemma_block_sums_bound(dot: Bf16Dot, ba: real, bb: real, n: nat)
     requires
         dot.a.len() == 16 && dot.b.len() == 16,
@@ -307,8 +324,8 @@ proof fn lemma_block_sums_bound(dot: Bf16Dot, ba: real, bb: real, n: nat)
         }),
     decreases n,
 {
-    lemma_finite_range(dot.a, 16);
-    lemma_finite_range(dot.b, 16);
+    lemma_bf16_range_some(dot.a, 16);
+    lemma_bf16_range_some(dot.b, 16);
     lemma_dot_prefix(dot, n);
     if n == 0 {
         let c = mma_dy(Storage::F32, dot.c as int);
@@ -588,11 +605,7 @@ pub proof fn lemma_dot_scale_step(
             abs(alpha * exact_x) <= sa * mc,
     ;
     assert(Storage::F32.castable(v * alpha));
-    let y = verikernel_model::hardware::scalar::rounding::binary::lemma_mul_singleton(
-        arch,
-        f32_bits,
-        scale_bits,
-    );
+    let y = lemma_mul_singleton(arch, f32_bits, scale_bits);
     let prod_r = rat_mul(binary_value(Storage::F32, f32_bits), binary_value(Storage::F32, scale_bits));
     let y_r = binary_value(Storage::F32, y);
     lemma_binary_value(Storage::F32, y);
@@ -712,17 +725,8 @@ pub proof fn lemma_dot_output_ok(
         let p = spec_hw_profile(arch);
         let x = binary_value(Storage::F32, f32_bits);
         lemma_binary_value(Storage::F32, f32_bits);
-        let w0 = verikernel_model::hardware::scalar::packed::lemma_packed_exists(
-            arch,
-            f32_bits,
-            f32_bits,
-        );
-        verikernel_model::hardware::scalar::packed::lemma_packed_halves(
-            arch,
-            f32_bits,
-            f32_bits,
-            w0,
-        );
+        let w0 = lemma_packed_exists(arch, f32_bits, f32_bits);
+        lemma_packed_halves(arch, f32_bits, f32_bits, w0);
         let b0 = w0 % 65536;
         assert(cvt_rn_bf16_f32(arch, f32_bits).allows(b0)) by {
             vstd::set_lib::lemma_int_range(0, 0x100000000);

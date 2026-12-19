@@ -1,12 +1,9 @@
 //! Operator-agnostic multi-stage TMA, swizzle, WGMMA descriptor relocation,
 //! and vector-clock / `MbarrierRing` CTA state lemmas shared by MMA and WGMMA
 //! producer-consumer pipeline verifiers.
-use crate::swizzle::{
-    ldmatrix_swizzle_byte, lemma_swizzle_8row_bank_conflict_free, lemma_swizzle_byte_offset_bijective,
-    lemma_tma_matches_ldmatrix_address, swizzle_lin_chunk, tma_base_align, tma_box_row_bytes_valid,
-    tma_phys_swizzle_byte, wgmma_layout_type, xor1, xor2, xor3,
-};
-use verikernel_model::hardware::spec_hw_profile;
+use crate::spec_laws::warp_descriptor::descriptor as wgmma_desc_laws;
+use crate::swizzle::*;
+use verikernel_model::hardware::*;
 use verikernel_model::launch::placement::{self, Placement};
 use verikernel_model::launch::{CoreLaunch, SwizzleKind, TargetArch};
 use verikernel_model::satisfaction::general::*;
@@ -317,7 +314,7 @@ pub proof fn lemma_general_wgmma_decode_encoded(
                 addr % 16 == 0,
         ;
     }
-    wgmma_desc::lemma_encode(d);
+    wgmma_desc_laws::lemma_encode(d);
     let low = wgmma_desc::encode(d);
     assert(0 <= low < 4611686018427387904) by (nonlinear_arith)
         requires

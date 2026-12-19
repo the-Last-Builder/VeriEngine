@@ -13,7 +13,7 @@ use verimath_model::opspec::{
     Access, BinaryOp, DimBound, Expr, Extent, Mode, OpSpec, ReduceKind, Sort, Storage,
     TolerancePolicy, ValueId,
 };
-use verimath_model::rounding::{lemma_rat_compare, lemma_scale};
+use verimath_model::rounding::*;
 use verimath_model::{CoreDy, CoreValueRange};
 use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::power2::*;
@@ -487,8 +487,7 @@ proof fn lemma_zero_input_ok(dtype: Storage, rng: Option<CoreValueRange>)
 }
 
 /// Reduction form matched in `OpSpec`: either `Expr::Fold` or `Expr::Reduce(Sum)`.
-#[derive(Copy, Clone)]
-enum RedKind {
+pub ghost enum RedKind {
     Fold { init: ValueId, lo: ValueId, hi: ValueId, step: ValueId },
     Reduce { lo: ValueId, hi: ValueId, body: ValueId },
 }
@@ -1307,47 +1306,53 @@ pub fn match_contraction_spec(s: &OpSpec) -> (out: Option<ContractionSpec>)
         };
 
     // Match either `Expr::Fold` or `Expr::Reduce(Sum)` and discover `(lhs_buf, rhs_buf)` from the reads!
-    let (red_kind, mul_lhs, mul_rhs) = match node_get(&s.math.nodes, red_id) {
-        Some(Expr::Fold { init, lo, hi, step }) => {
-            let Some(Expr::RealLit { real_val }) = node_get(&s.math.nodes, *init) else {
-                return None;
-            };
-            if real_val.m != 0 {
-                return None;
-            }
-            if !matches!(node_get(&s.math.nodes, *lo), Some(Expr::IntLit { int_val: 0 })) {
-                return None;
-            }
-            let Some(Expr::Binary { binary_op: BinaryOp::Add, lhs: acc_id, rhs: mul_id }) =
-                node_get(&s.math.nodes, *step)
-            else {
-                return None;
-            };
-            if !matches!(node_get(&s.math.nodes, *acc_id), Some(Expr::Local { depth: 1 })) {
-                return None;
-            }
-            let Some(Expr::Binary { binary_op: BinaryOp::Mul, lhs: a_r, rhs: b_r }) = node_get(
-                &s.math.nodes,
-                *mul_id,
-            ) else {
-                return None;
-            };
-            (RedKind::Fold { init: *init, lo: *lo, hi: *hi, step: *step }, *a_r, *b_r)
-        },
-        Some(Expr::Reduce { kind: ReduceKind::Sum, lo, hi, body }) => {
-            if !matches!(node_get(&s.math.nodes, *lo), Some(Expr::IntLit { int_val: 0 })) {
-                return None;
-            }
-            let Some(Expr::Binary { binary_op: BinaryOp::Mul, lhs: a_r, rhs: b_r }) = node_get(
-                &s.math.nodes,
-                *body,
-            ) else {
-                return None;
-            };
-            (RedKind::Reduce { lo: *lo, hi: *hi, body: *body }, *a_r, *b_r)
-        },
-        _ => return None,
-    };
+    let (red_kind, hi_id, mul_lhs, mul_rhs): (Ghost<RedKind>, ValueId, ValueId, ValueId) =
+        match node_get(&s.math.nodes, red_id) {
+            Some(Expr::Fold { init, lo, hi, step }) => {
+                let Some(Expr::RealLit { real_val }) = node_get(&s.math.nodes, *init) else {
+                    return None;
+                };
+                if real_val.m != 0 {
+                    return None;
+                }
+                if !matches!(node_get(&s.math.nodes, *lo), Some(Expr::IntLit { int_val: 0 })) {
+                    return None;
+                }
+                let Some(Expr::Binary { binary_op: BinaryOp::Add, lhs: acc_id, rhs: mul_id }) =
+                    node_get(&s.math.nodes, *step)
+                else {
+                    return None;
+                };
+                if !matches!(node_get(&s.math.nodes, *acc_id), Some(Expr::Local { depth: 1 })) {
+                    return None;
+                }
+                let Some(Expr::Binary { binary_op: BinaryOp::Mul, lhs: a_r, rhs: b_r }) = node_get(
+                    &s.math.nodes,
+                    *mul_id,
+                ) else {
+                    return None;
+                };
+                (
+                    Ghost(RedKind::Fold { init: *init, lo: *lo, hi: *hi, step: *step }),
+                    *hi,
+                    *a_r,
+                    *b_r,
+                )
+            },
+            Some(Expr::Reduce { kind: ReduceKind::Sum, lo, hi, body }) => {
+                if !matches!(node_get(&s.math.nodes, *lo), Some(Expr::IntLit { int_val: 0 })) {
+                    return None;
+                }
+                let Some(Expr::Binary { binary_op: BinaryOp::Mul, lhs: a_r, rhs: b_r }) = node_get(
+                    &s.math.nodes,
+                    *body,
+                ) else {
+                    return None;
+                };
+                (Ghost(RedKind::Reduce { lo: *lo, hi: *hi, body: *body }), *hi, *a_r, *b_r)
+            },
+            _ => return None,
+        };
 
     let Some(Expr::Read { buf: lhs_buf_val, .. }) = node_get(&s.math.nodes, mul_lhs) else {
         return None;
@@ -1428,10 +1433,6 @@ pub fn match_contraction_spec(s: &OpSpec) -> (out: Option<ContractionSpec>)
     lhs_axes.push(b_rank as u32);
     rhs_axes.push((b_rank + 1) as u32);
 
-    let hi_id = match red_kind {
-        RedKind::Fold { hi, .. } => hi,
-        RedKind::Reduce { hi, .. } => hi,
-    };
     let hi_ok = check_dim_expr(&s.math.nodes, hi_id, k_dim)
         || matches!(node_get(&s.math.nodes, hi_id), Some(Expr::Length { buf, axis }) if *buf == lhs_buf && *axis == (b_rank + 1) as u32);
     if !hi_ok {
@@ -1471,7 +1472,7 @@ pub fn match_contraction_spec(s: &OpSpec) -> (out: Option<ContractionSpec>)
         lemma_rat_compare(dy_to_rat(zero), dy_to_rat(rel_tol));
         lemma_dy_scale(zero);
         assert((0 as real) * two(0) == 0real) by (nonlinear_arith);
-        match red_kind {
+        match red_kind@ {
             RedKind::Fold { init, .. } => {
                 match node_at(s.math.nodes@, init) {
                     Some(Expr::RealLit { real_val }) => {
@@ -1492,7 +1493,7 @@ pub fn match_contraction_spec(s: &OpSpec) -> (out: Option<ContractionSpec>)
             lhs_axes@,
             rhs_axes@,
             red_id,
-            red_kind,
+            red_kind@,
             mul_lhs,
             mul_rhs,
             scale_lit_opt,

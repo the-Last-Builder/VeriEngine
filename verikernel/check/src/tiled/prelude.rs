@@ -4,6 +4,7 @@ use crate::access::same_bytes;
 use crate::operands::validate_program_regs_and_arch;
 use crate::profile::hw_profile;
 use verikernel_format::emit::{byte_in_range, wgmma_bf16_shape};
+use verikernel_format::encoding_lemmas::*;
 use verikernel_model::effects::element;
 use verikernel_model::encoding::*;
 use verikernel_model::hardware::*;

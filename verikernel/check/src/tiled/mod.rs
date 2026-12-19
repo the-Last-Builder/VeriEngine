@@ -14,7 +14,7 @@ pub mod pipeline_ring;
 pub mod prelude;
 
 use crate::scalar::guidance::Work;
-use crate::scalar::verdict::certified;
+use crate::scalar::verdict::*;
 use verikernel_format::hint::{Guidance, Hints};
 use vstd::prelude::*;
 
