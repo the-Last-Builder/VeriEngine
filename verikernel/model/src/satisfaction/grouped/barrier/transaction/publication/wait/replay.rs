@@ -5,6 +5,8 @@ use super::*;
 use credit::history::generation::progress;
 use progress::observation::{self as obs, Action, Cursor};
 
+pub mod registers;
+
 verus! {
 
 /// Only a retry returns to the label. A release has an After, but no
