@@ -8,6 +8,44 @@ use verimath_model::opspec::{expr::weighted::application::grouped::score::Graph,
 
 verus! {
 
+/// Structural sites, admissible inputs and declared policy for one store.
+/// No arithmetic result, event occurrence, or final image is supplied.
+pub open spec fn issued(
+    r: Run,
+    e: weighted::Environment,
+    row: grouped::Row,
+    b: Inputs,
+    g: Graph,
+    oi: int,
+    s: Schedule,
+    f: Fold,
+    k: nat,
+    tail: Tail,
+) -> bool {
+    &&& r.bound(e)
+    &&& graph::bound(e, row, b, g, oi)
+    &&& row.width == 128
+    &&& row.time <= 384
+    &&& input::declared(e, values(row, b))
+    &&& s.wired(r, e, row, b)
+    &&& f.wired(r, e, row, b, s)
+    &&& (forall|j: int|
+        0 <= j < row.time ==> {
+            let site = #[trigger] f.sites[j];
+            &&& fetch::adjacent(r, site)
+            &&& trace::path(r, site.at)
+        })
+    &&& tail.reaches(r, f.rows(r).last(), k)
+    &&& ({
+        let out = graph::output(e, row, g, oi);
+        &&& tail.dtype() == out.dtype(e)
+        &&& tail.fetch(r.lines, r.before(k), out.address(r, e))
+        &&& policy::absolute(&e.op, out.cell.buf as int) matches Some(t) && Cut::point(
+            49real / 1000real,
+        ).le(t)
+    })
+}
+
 pub proof fn lemma_cell(
     r: Run,
     e: weighted::Environment,
@@ -21,28 +59,7 @@ pub proof fn lemma_cell(
     tail: Tail,
 )
     requires
-        r.bound(e),
-        graph::bound(e, row, b, g, oi),
-        row.width == 128,
-        row.time <= 384,
-        input::declared(e, values(row, b)),
-        s.wired(r, e, row, b),
-        f.wired(r, e, row, b, s),
-        forall|j: int|
-            0 <= j < row.time ==> {
-                let site = #[trigger] f.sites[j];
-                &&& fetch::adjacent(r, site)
-                &&& trace::path(r, site.at)
-            },
-        tail.reaches(r, f.rows(r).last(), k),
-        ({
-            let out = graph::output(e, row, g, oi);
-            &&& tail.dtype() == out.dtype(e)
-            &&& tail.fetch(r.lines, r.before(k), out.address(r, e))
-            &&& policy::absolute(&e.op, out.cell.buf as int) matches Some(t) && Cut::point(
-                49real / 1000real,
-            ).le(t)
-        }),
+        issued(r, e, row, b, g, oi, s, f, k, tail),
     ensures
         ({
             let out = graph::output(e, row, g, oi);
