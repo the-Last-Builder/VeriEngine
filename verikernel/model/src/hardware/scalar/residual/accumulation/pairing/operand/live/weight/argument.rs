@@ -48,11 +48,17 @@ impl Wiring {
     /// score must still be readable, but its bits do not enter the shift.
     pub open spec fn fetched(self, r: Run, n: nat, x: shift::Shift, i: int) -> bool {
         let s = r.before(n);
-        let pc = s.pc as int;
+        &&& self.block(r, n, x.scale)
         &&& x.arch == r.ctx.target_arch
         &&& predicate::aligned(r, self.compare, n, self.regs.mask, x.active[i])
         &&& spec_current_f(s, self.maximum) == Ok(x.maximum())
         &&& spec_current_f(s, self.score) matches Ok(word) && (x.active[i] ==> word == x.scores[i])
+    }
+
+    /// Only the instruction stream, destination bounds and alias restriction.
+    pub open spec fn block(self, r: Run, n: nat, scale: int) -> bool {
+        let s = r.before(n);
+        let pc = s.pc as int;
         &&& self.present != self.maximum
         &&& self.present.id < s.f.len()
         &&& self.delta.id < s.f.len()
@@ -62,7 +68,7 @@ impl Wiring {
         &&& pc + 4 < r.lines.len()
         &&& r.lines[pc] == (FlatPtxLine::Inst { inst: self.choose_score() })
         &&& r.lines[pc + 1] == (FlatPtxLine::Inst { inst: self.subtract() })
-        &&& r.lines[pc + 2] == (FlatPtxLine::Inst { inst: self.multiply(x.scale) })
+        &&& r.lines[pc + 2] == (FlatPtxLine::Inst { inst: self.multiply(scale) })
         &&& r.lines[pc + 3] == (FlatPtxLine::Inst { inst: self.regs.exp() })
         &&& r.lines[pc + 4] == (FlatPtxLine::Inst { inst: self.regs.select() })
     }
