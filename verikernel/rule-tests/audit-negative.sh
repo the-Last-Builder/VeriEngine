@@ -22,7 +22,7 @@ base="$root_tmp/base"
 mkdir -p "$base/tools" "$base/verikernel"
 cp -R Cargo.toml Cargo.lock Justfile just "$base/"
 ln -s "$PWD"/{vericache,veriengine,templates} "$base/"
-cp -R tools/ptx-{dsl,sim} "$base/tools/"
+cp -R tools/ptx-sim "$base/tools/"
 cp -R verimath "$base/"
 cp -R verikernel/{Justfile,model,format,check,dsl,cli,scripts,rules,sgconfig.yml} "$base/verikernel/"
 
@@ -147,10 +147,10 @@ shard_1() {
   reject 'unexpected or missing manifests'
   rm .sixth/Cargo.toml .sixth/src/lib.rs
 
-  mkdir ../tools/ptx-dsl/extra
-  echo '[workspace]' >../tools/ptx-dsl/extra/Cargo.toml
+  mkdir ../tools/ptx-sim/extra
+  echo '[workspace]' >../tools/ptx-sim/extra/Cargo.toml
   reject 'unexpected or missing manifests'
-  rm ../tools/ptx-dsl/extra/Cargo.toml
+  rm ../tools/ptx-sim/extra/Cargo.toml
 
   # A lockfile can keep satisfying a loose manifest. Mutate each layer in
   # isolation and require the audit's diagnostic, not a failed offline fetch.
@@ -203,12 +203,12 @@ shard_2() {
   reject 'unexpected resolved features for vstd'
   mv "$tmp/original" ../verimath/model/Cargo.toml
 
-  reject_edge ../verimath/model verikernel-dsl
+  reject_edge ../verimath/model verikernel
   reject_edge ../verimath/check verikernel-model
   reject_edge ../verimath/check verimath
   reject_edge ../verimath/model verimath-macros
   reject_edge dsl verikernel-check
-  reject_edge dsl verikernel-dsl dev-dependencies
+  reject_edge dsl verikernel-cli dev-dependencies
   reject_edge check verikernel
   reject_edge ../verimath/api verikernel
   reject_edge ../verimath/api verimath-check
@@ -220,11 +220,11 @@ shard_3() {
   reject_edge check verimath dev-dependencies
   reject_edge model verimath-check
   reject_edge format verimath-check
-  reject_edge check verikernel-dsl
-  reject_edge ../tools/ptx-dsl verikernel-check
+  reject_edge check verikernel-cli
+  reject_edge ../tools/ptx-sim verikernel-check
   reject_edge ../verimath/model verikernel-model dev-dependencies
   reject_edge format verimath-check dev-dependencies
-  reject_edge check verikernel-dsl dev-dependencies
+  reject_edge check verikernel-cli dev-dependencies
 
   mv dsl/clippy.toml "$tmp/original"
   reject 'missing or ambiguous author lint policy'
@@ -255,9 +255,9 @@ shard_4() {
   mv "$tmp/original" check/Cargo.toml
 
   cp cli/Cargo.toml "$tmp/original"
-  printf '\n[dev-dependencies]\nverikernel-sim = { path = "../../tools/ptx-sim" }\n' >>cli/Cargo.toml
+  printf '\n[dev-dependencies.verikernel-sim]\npath = "../../tools/ptx-sim"\n' >>cli/Cargo.toml
   reject 'verikernel-sim must have no dependents'
-  sed 's/^syn = {/parser = { package = "syn",/' "$tmp/original" >cli/Cargo.toml
+  sed 's/^sha2.workspace = true/hash = { package = "sha2", version = "0.10" }/' "$tmp/original" >cli/Cargo.toml
   reject 'forbidden dependency or features'
   mv "$tmp/original" cli/Cargo.toml
 
@@ -268,10 +268,10 @@ shard_4() {
 
   # The exact required text still appears, but an inner attribute in a nested
   # module does not cover its enclosing integration-test crate.
-  mv ../tools/ptx-dsl/tests/ptx.rs "$tmp/original"
-  echo 'mod nested { #![forbid(unsafe_code)] }' >../tools/ptx-dsl/tests/ptx.rs
+  mv cli/tests/package.rs "$tmp/original"
+  echo 'mod nested { #![forbid(unsafe_code)] }' >cli/tests/package.rs
   reject 'missing #![forbid(unsafe_code)]'
-  mv "$tmp/original" ../tools/ptx-dsl/tests/ptx.rs
+  mv "$tmp/original" cli/tests/package.rs
 
   touch target/focus/hidden.c
   reject 'unexpected link, config, FFI, native source or build script'

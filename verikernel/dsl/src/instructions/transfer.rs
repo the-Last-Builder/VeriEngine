@@ -3,7 +3,7 @@ use crate::{Error, Pred, Reg32, Reg64, Result, SwizzleKind, parameter};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use verikernel_model::ir::{KernelInst, MbarTarget, ParityOperand};
-use verikernel_model::launch::{CoreParamKind, CoreTensorMapDecl};
+use verikernel_model::launch::{CoreParamDecl, CoreParamKind, CoreTensorMapDecl};
 use verimath::{Location, Port};
 
 /// A by-value tensor-map parameter, distinct from its backing buffer pointer.
@@ -53,7 +53,9 @@ pub struct TensorDescriptor<'k, const R: usize> {
 /// The base of a static shared region or a computed shared address.
 #[derive(Clone, Copy, Debug)]
 pub enum Mbarrier<'k> {
+    /// Base address of a declared static shared-memory region.
     Static(SharedB8<'k>),
+    /// Computed 32-bit CTA shared-memory address register.
     Indirect(Def<'k, Reg32>),
 }
 
@@ -135,6 +137,52 @@ impl<'k> Kernel<'k> {
         self.tensor_map(port, box_dims, [1, 1], swizzle, oob_zero)
     }
 
+    /// Declare a named by-value TMA tensor-map parameter in a standalone
+    /// `build_unverified` kernel opening. Rejected in `OpSpec`-bound `build`.
+    pub fn param_tensor_map<const R: usize>(
+        &mut self,
+        name: &str,
+        box_dims: [u32; R],
+        elem_strides: [u32; R],
+        swizzle: SwizzleKind,
+        oob_zero: bool,
+    ) -> Result<TensorMap<'k, R>> {
+        if self.op_bound {
+            return Err(Error::OpBoundAbi);
+        }
+        if self.body.scope != 0 {
+            return Err(Error::NestedTensorMapDeclaration);
+        }
+        if !(1..=5).contains(&R)
+            || box_dims.iter().any(|n| !(1..=256).contains(n))
+            || elem_strides.iter().any(|s| !(1..=8).contains(s))
+        {
+            return Err(Error::InvalidTensorMapShape);
+        }
+        let sym = self.check_standalone_param_name(name)?;
+        let launch = &mut self.launch;
+        let param_id = u32::try_from(launch.params.len()).map_err(|_| Error::Capacity)?;
+        let map_id = launch.tensor_maps.len() as u32;
+        launch.tensor_maps.push(CoreTensorMapDecl {
+            map_id,
+            buf_id: param_id,
+            box_dims: box_dims.into(),
+            elem_strides: elem_strides.into(),
+            swizzle,
+            oob_zero,
+        });
+        launch.params.push(CoreParamDecl {
+            param_id,
+            name: sym,
+            kind: CoreParamKind::TensorMap { map_id },
+        });
+        Ok(TensorMap {
+            param_id,
+            map_id,
+            owner: PhantomData,
+        })
+    }
+
     /// Materialize the address of the descriptor parameter, not its first word.
     pub fn ld_param_tensor_map<const R: usize>(
         &mut self,
@@ -179,6 +227,7 @@ impl<'k> Kernel<'k> {
         Ok(Arc::new(regs.into()))
     }
 
+    /// Issue a TMA global-to-shared bulk tensor copy (`cp.async.bulk.tensor`).
     pub fn tma_load_g2s<const R: usize>(
         &mut self,
         dst: Def<'k, Reg32>,
@@ -199,6 +248,7 @@ impl<'k> Kernel<'k> {
         Ok(())
     }
 
+    /// Issue a TMA shared-to-global bulk tensor store (`cp.async.bulk.tensor`).
     pub fn tma_store_s2g<const R: usize>(
         &mut self,
         desc: TensorDescriptor<'k, R>,
@@ -217,6 +267,7 @@ impl<'k> Kernel<'k> {
         Ok(())
     }
 
+    /// Commit prior bulk async shared-to-global stores (`cp.async.bulk.commit_group`).
     pub fn bulk_commit_group(&mut self) -> Result<()> {
         append(&mut self.body, KernelInst::BulkCommitGroup)?;
         Ok(())
@@ -236,6 +287,7 @@ impl<'k> Kernel<'k> {
         Ok(())
     }
 
+    /// Wait until at most `max_pending` committed bulk async groups remain.
     pub fn bulk_wait_group(&mut self, max_pending: u32) -> Result<()> {
         self.bulk_wait(max_pending, false)
     }
@@ -245,6 +297,7 @@ impl<'k> Kernel<'k> {
         self.bulk_wait(max_pending, true)
     }
 
+    /// Initialize an `mbarrier` object with `expected_arrivals`.
     pub fn mbarrier_init(
         &mut self,
         target: impl Into<Mbarrier<'k>>,
@@ -264,11 +317,13 @@ impl<'k> Kernel<'k> {
         Ok(())
     }
 
+    /// Release initialized `mbarrier` state across the cluster (`fence.mbarrier_init.release.cluster`).
     pub fn fence_mbarrier_init_release_cluster(&mut self) -> Result<()> {
         append(&mut self.body, KernelInst::FenceMbarrierInitReleaseCluster)?;
         Ok(())
     }
 
+    /// Arrive at an `mbarrier` while funding `tx_bytes` of expected async transfer bytes.
     pub fn mbarrier_arrive_expect_tx(
         &mut self,
         target: impl Into<Mbarrier<'k>>,
@@ -285,6 +340,7 @@ impl<'k> Kernel<'k> {
         Ok(())
     }
 
+    /// Signal a single thread arrival on an `mbarrier` (`mbarrier.arrive`).
     pub fn mbarrier_arrive(&mut self, target: impl Into<Mbarrier<'k>>) -> Result<()> {
         let target = self.mbar_target(target.into())?;
         append(&mut self.body, KernelInst::MbarrierArrive { target })?;

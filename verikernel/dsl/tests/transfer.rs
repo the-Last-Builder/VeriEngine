@@ -918,3 +918,106 @@ fn swizzled_smem_addr_modes_and_negative_controls() {
         assert_eq!(regs[3], expected, "mismatch for {kind:?} base={base_val}");
     }
 }
+
+#[test]
+fn standalone_unverified_builder_and_op_bound_abi_isolation() {
+    let op = copy::freeze(
+        copy::Tensors {
+            x: Tensor::f32([16, 16]),
+            y: Tensor::f32([16, 16]),
+        },
+        Contract::exact_bits(),
+    )
+    .unwrap();
+    let sub = build(
+        &op,
+        Launch::scalar("op_bound_check", TargetArch::Sm120a),
+        |k, _| {
+            let (rd, r) = (k.rd()?, k.r()?);
+            assert_eq!(k.param_u64(rd, "out").unwrap_err(), Error::OpBoundAbi);
+            assert_eq!(k.param_u32(r, "n").unwrap_err(), Error::OpBoundAbi);
+            assert_eq!(
+                k.param_tensor_map("tmap_x", [16, 16], [1, 1], SwizzleKind::Linear, false)
+                    .unwrap_err(),
+                Error::OpBoundAbi
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+    let ptx = String::from_utf8(sub.ptx_bytes().unwrap()).unwrap();
+    assert!(ptx.contains(".visible .entry op_bound_check"));
+
+    let preview = verikernel::build_unverified(
+        Launch {
+            entry: "standalone_tma",
+            target: TargetArch::Sm90a,
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+        }
+        .with_maxnreg(128),
+        |k| {
+            let mut arena = k.shared_arena(16_384, 128)?;
+            let slice = arena.alloc(8_192, 128)?;
+            let ring = verikernel::MbarrierRing::declare(k, 2)?;
+            let (out_r, n_r, desc_r) = (k.rd()?, k.r()?, k.rd()?);
+            let _out = k.param_u64(out_r, "out")?;
+            let n = k.param_u32(n_r, "n")?;
+            let map =
+                k.param_tensor_map("tmap_a", [64, 64], [1, 1], SwizzleKind::Xor128B, false)?;
+            let _desc = k.ld_param_tensor_map(desc_r, map)?;
+            let base_r = k.r()?;
+            let _base = slice.addr(k, base_r)?;
+
+            // Reject duplicate, invalid, label-reserved, and nested standalone params.
+            let extra_r = k.r()?;
+            assert_eq!(
+                k.param_u32(extra_r, "n").unwrap_err(),
+                Error::InvalidParamName
+            );
+            assert_eq!(
+                k.param_u32(extra_r, "").unwrap_err(),
+                Error::InvalidParamName
+            );
+            assert_eq!(
+                k.param_u32(extra_r, "1bad").unwrap_err(),
+                Error::InvalidParamName
+            );
+            assert_eq!(
+                k.param_u32(extra_r, "L_0").unwrap_err(),
+                Error::InvalidParamName
+            );
+            assert_eq!(
+                k.param_u32(extra_r, "standalone_tma").unwrap_err(),
+                Error::InvalidParamName
+            );
+            let p_r = k.pred()?;
+            let p = k.setp_u32(p_r, CmpOp::Eq, n, 0)?;
+            k.if_then(p, |k| {
+                let nested_r = k.r()?;
+                assert_eq!(
+                    k.param_u32(nested_r, "inner").unwrap_err(),
+                    Error::NestedParamDeclaration
+                );
+                assert_eq!(
+                    k.param_tensor_map("inner_map", [16, 16], [1, 1], SwizzleKind::Linear, false)
+                        .unwrap_err(),
+                    Error::NestedTensorMapDeclaration
+                );
+                ring.init(k, 1, 128)
+            })?;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(preview.static_smem_bytes(), 32);
+    assert_eq!(preview.dynamic_smem_bytes(), 16_384);
+    assert!(preview.ptx_text().contains(".param .u64 out"));
+    assert!(preview.ptx_text().contains(".param .u32 n"));
+    assert!(
+        preview
+            .ptx_text()
+            .contains(".param .align 64 .b8 tmap_a[128]")
+    );
+    assert!(preview.ptx_text().contains(".maxnreg 128"));
+}

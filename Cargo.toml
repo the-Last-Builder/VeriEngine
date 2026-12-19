@@ -31,7 +31,6 @@ members = [
     "verikernel/check",
     "verikernel/dsl",
     "verikernel/cli",
-    "tools/ptx-dsl",
     "tools/ptx-sim",
 ]
 # Keep the verified core fast to check by default; use --workspace for edge crates.
@@ -73,7 +72,6 @@ verikernel-format = { path = "verikernel/format" }
 verikernel-check = { path = "verikernel/check" }
 verikernel = { path = "verikernel/dsl" }
 verikernel-cli = { path = "verikernel/cli" }
-verikernel-dsl = { path = "tools/ptx-dsl" }
 verikernel-sim = { path = "tools/ptx-sim" }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"

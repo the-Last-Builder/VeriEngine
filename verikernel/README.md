@@ -2,7 +2,7 @@
 
 **Implementers:** read the [approved target](../docs/verikernel.md) and [migration and acceptance rules](../docs/verikernel-execution.md) first. This page describes the **current checkout**, not a requirement to preserve its parser, package names or hint format. The target uses VeriMath, Typed PTX only and optional author-written hints. Do not assume the target APIs are available here.
 
-VeriKernel is a Verus/Z3 specification and proof workspace for NVIDIA Hopper and Blackwell PTX. Its declarative crates define operator specifications, target numerical assumptions, PTX execution semantics and structural encoding. The current CLI only parses and prints frozen inputs: it does not verify a kernel, assign a verdict, assemble PTX, create attestations or authorize deployment.
+VeriKernel is a Verus/Z3 specification and proof workspace for NVIDIA Hopper and Blackwell PTX. Its declarative crates define operator specifications, target numerical assumptions, PTX execution semantics and structural encoding. `verikernel-cli` verifies frozen `(S, P, L)` frames via `verikernel-check` and packages only proof-carrying `CheckedKernel` outputs into content-addressed `.cubin` binaries (with zero-spill `ptxas` enforcement) and `veriengine::opt::OpCandidate` JSON.
 
 ## Crates and tools
 
@@ -11,16 +11,15 @@ VeriKernel is a Verus/Z3 specification and proof workspace for NVIDIA Hopper and
 | [verimath-model](../verimath/model/) | Declarative `OpSpec`, exact numbers, completed reals, storage decoding and nearest-even rounding. |
 | [verimath-check](../verimath/check/) | Verified algebra, finite arithmetic, numerical bounds and rounding certificates. |
 | [verimath](../verimath/api/) and [verimath-macros](../verimath/macros/) | [Typed Rust math](docs/opspec-semantics.md#typed-rust-functions) with `#[function]`, indexed ports and frozen graph values. Not a checker. |
-| [verikernel](dsl/) | [Typed PTX](docs/architecture.md#typed-ptx) over a frozen math interface. Produces canonical inputs and optional observations, not verdicts. |
+| [verikernel](dsl/) | [Typed PTX](docs/architecture.md#typed-ptx) over a frozen math interface (plus `build_unverified` previews for simulation) and generated [PUBLIC_API.rs](dsl/PUBLIC_API.rs). Not a checker. |
 | [verikernel-model](model/) | Declarative physical launch, target profiles, PTX IR, operational semantics, F32 effects, `kernel_satisfies_spec`, BF16 collective semantics and the canonical encoding relation. |
 | [verikernel-format](format/) | Verified canonical codecs for `OpSpec`, `KernelProgram` and `CoreLaunch`, structural lowering and PTX 8.7 byte emission. No verdict. |
 | [verikernel-check](check/) | [Public scalar verification](docs/development.md#scalar-verification), checked PTX, violation witnesses and component checks for layout, resources, operands and concurrency. |
-| [cli](cli/) | Thin, untrusted input parsing and I/O. `verikernel inspect --ptx --math --spec --launch` freezes Rust math and a manifest into an `OpSpec`, binds a launch, parses a straight-line PTX subset and prints `INSPECT ONLY · not verified`. There is no `ptxas`, cubin, attestation or candidate path. |
+| [cli](cli/) | Certified `.cubin` assembler and `OpCandidate` packager. `verikernel verify` and `verikernel package` verify frozen `(S, P, L)` frames via `verikernel-check`, assemble only `CheckedKernel` via `ptxas` (enforcing zero spills), and emit `<sha256>` + `candidate.json`. |
 
-Optional tools live under `tools/` and have no core dependents:
+Optional simulator tool lives under `tools/` and has no core dependents:
 
-- [tools/ptx-dsl](../tools/ptx-dsl/): standalone zero-dependency PTX builder for experiments. `finish_with_hints()` automatically retains optional index, address and control-flow candidates. Both outputs are untrusted and require independent checking. `PUBLIC_API.rs` is generated from rustdoc JSON.
-- [tools/ptx-sim](../tools/ptx-sim/): pure-CPU PTX simulator, numerical codecs, historical calibration and CPU experiments. It has no VeriEngine runtime and no verifier dependency; simulation and calibration results are evidence about examples, not proofs or authorization.
+- [tools/ptx-sim](../tools/ptx-sim/): pure-CPU PTX simulator, numerical codecs, historical calibration and CPU experiments authored directly in `verikernel`. It has no VeriEngine runtime and no verifier dependency; simulation and calibration results are evidence about examples, not proofs or authorization.
 
 ## What is formalized
 
@@ -50,5 +49,5 @@ just check verikernel        # Full formal and CPU gate, no GPU required
 - [Architecture](docs/architecture.md): crate graph, structural encoding, satisfaction subset and tools.
 - [OpSpec semantics](docs/opspec-semantics.md): canonical specification, directed rounding, frontend and counterexamples.
 - [TCB and audit](docs/tcb-and-audit.md): human-audited sources, mechanical checks and residual assumptions.
-- [Development](docs/development.md): typed scalar verification, hint measurements, `inspect`, formatting and focus diagnostics.
-- [Authoring API](../tools/ptx-dsl/PUBLIC_API.rs) and [kernel workflow](.agents/skills/verikernel/SKILL.md).
+- [Development](docs/development.md): typed scalar verification, hint measurements, `verify`/`package` CLI, formatting and focus diagnostics.
+- [Authoring API](dsl/PUBLIC_API.rs) and [kernel workflow](.agents/skills/verikernel/SKILL.md).

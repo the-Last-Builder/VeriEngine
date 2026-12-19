@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Compile a CUDA kernel source file into a content-addressed `.cubin` blob and emit a
-`veriengine::opt::OpCandidate` JSON ready for `veriengine sandbox`, `veriengine bench`, and `veriengine verify`.
+"""Compile a CUDA kernel or package a formally verified VeriKernel submission into a
+content-addressed `.cubin` blob and `veriengine::opt::OpCandidate` JSON ready for
+`veriengine sandbox`, `veriengine bench`, and `veriengine verify`.
 """
 
 from __future__ import annotations
@@ -71,9 +72,45 @@ def parse_args() -> argparse.Namespace:
         help="Output path for generated VeriEngine Candidate JSON.",
     )
     parser.add_argument(
+        "--verikernel",
+        action="store_true",
+        help="Certify and package frozen VeriKernel (S, P, L) frames via `verikernel package`.",
+    )
+    parser.add_argument(
+        "--spec",
+        type=pathlib.Path,
+        help="Frozen VeriKernel operator specification frame (S) for --verikernel mode.",
+    )
+    parser.add_argument(
+        "--program",
+        type=pathlib.Path,
+        help="Frozen VeriKernel program frame (P) for --verikernel mode.",
+    )
+    parser.add_argument(
+        "--launch",
+        type=pathlib.Path,
+        help="Frozen VeriKernel launch frame (L) for --verikernel mode.",
+    )
+    parser.add_argument(
+        "--verikernel-bin",
+        default="verikernel",
+        help="Path to the `verikernel` CLI binary for --verikernel mode.",
+    )
+    parser.add_argument(
+        "--ptxas",
+        default="ptxas",
+        help="Path to the `ptxas` assembler binary for --verikernel mode.",
+    )
+    parser.add_argument(
+        "--dim-param",
+        action="append",
+        default=[],
+        help="Symbolic dim-to-param override (`<dim_id>=<param_idx>`) for --verikernel mode.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print the nvcc command without compiling.",
+        help="Print the build/package command without executing.",
     )
     return parser.parse_args()
 
@@ -143,8 +180,79 @@ def build_candidate_dict(
     }
 
 
+def run_verikernel_package(args: argparse.Namespace) -> int:
+    missing = [
+        flag
+        for flag, val in [("--spec", args.spec), ("--program", args.program), ("--launch", args.launch)]
+        if val is None
+    ]
+    if missing:
+        print(
+            f"error: --verikernel requires {', '.join(missing)}",
+            file=sys.stderr,
+        )
+        return 2
+
+    repro_cmd = (
+        f"python3 build.py --verikernel "
+        f"--spec {shlex.quote(str(args.spec))} "
+        f"--program {shlex.quote(str(args.program))} "
+        f"--launch {shlex.quote(str(args.launch))} "
+        f"--target-op {shlex.quote(args.target_op)} "
+        f"--module-name {shlex.quote(args.module_name)} "
+        f"--out-dir {shlex.quote(str(args.out_dir))} "
+        f"--candidate-out {shlex.quote(str(args.candidate_out))}"
+    )
+    vk_cmd = [
+        args.verikernel_bin,
+        "package",
+        "--spec",
+        str(args.spec),
+        "--program",
+        str(args.program),
+        "--launch",
+        str(args.launch),
+        "--op",
+        args.target_op,
+        "--module-name",
+        args.module_name,
+        "--out-dir",
+        str(args.out_dir),
+        "--candidate-out",
+        str(args.candidate_out),
+        "--repro-cmd",
+        repro_cmd,
+        "--ptxas",
+        args.ptxas,
+    ]
+    for mapping in args.dim_param:
+        vk_cmd.extend(["--dim-param", mapping])
+
+    if args.dry_run:
+        print(" ".join(shlex.quote(x) for x in vk_cmd))
+        return 0
+
+    for label, path in [("spec", args.spec), ("program", args.program), ("launch", args.launch)]:
+        if not path.is_file():
+            print(f"error: {label} frame not found: {path}", file=sys.stderr)
+            return 2
+
+    if shutil.which(args.verikernel_bin) is None and not pathlib.Path(args.verikernel_bin).is_file():
+        print(
+            f"error: `{args.verikernel_bin}` not found on PATH "
+            "(build with `cargo build -p verikernel-cli --bin verikernel`)",
+            file=sys.stderr,
+        )
+        return 2
+
+    proc = subprocess.run(vk_cmd)
+    return proc.returncode
+
+
 def main() -> int:
     args = parse_args()
+    if args.verikernel:
+        return run_verikernel_package(args)
     nvcc_cmd = [
         "nvcc",
         "-cubin",

@@ -6,13 +6,12 @@
 mod sm120a;
 mod sm90a;
 
-use crate::sota_dsl::{advance_ring_slot, init_ring_mbarriers, offset};
+use crate::sota_dsl::{offset, try_array};
 pub use sm90a::wgmma_kernel;
 pub use sm120a::{AttentionSchedule, mma_kernel};
-use std::array::from_fn;
-use verikernel_dsl::{
-    ExternSmemArena, KernelBuilder, Mbarrier, Pred, Reg32, RegF32, SmemAlign, SmemRegion,
-    SmemSlice, TensorMapHandle,
+use verikernel::{
+    CmpOp, Def, Kernel, Launch, LaunchConfig, MbarrierRing, Pred, Reg32, RegF32, Result, SharedB8,
+    SharedSlice, SpecialReg, SwizzleKind, TargetArch, TensorDescriptor,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,154 +27,224 @@ pub enum Control {
 pub const SLAB: u32 = 4 * TILE;
 const TILE: u32 = 64 * 64 * 2;
 
-struct Storage {
-    maps: [TensorMapHandle; 4],
-    seq_len: Reg32,
-    query: SmemSlice,
-    kv: SmemSlice,
-    output: Vec<SmemRegion>,
-    ready: Mbarrier,
-    full: SmemRegion,
-    empty: SmemRegion,
+struct Storage<'k> {
+    descs: [TensorDescriptor<'k, 4>; 4],
+    seq_len: Def<'k, Reg32>,
+    query: SharedSlice<'k>,
+    kv: SharedSlice<'k>,
+    output: Vec<SharedB8<'k>>,
+    ready: SharedB8<'k>,
+    ring: MbarrierRing<'k>,
 }
 
-fn declarations(hopper: bool, slots: u32) -> (KernelBuilder, Storage) {
-    let (mut kb, align) = if hopper {
-        (KernelBuilder::new_sm90a("gqa"), SmemAlign::B128)
-    } else {
-        let mut kb = KernelBuilder::new("gqa");
-        kb.maxnreg(168);
-        (kb, SmemAlign::B1024)
-    };
-    let mut arena = ExternSmemArena::declare_aligned(&mut kb, "smem_qkv", align);
-    let query = arena.alloc(SLAB, align);
-    let kv = arena.alloc(slots * SLAB, align);
-    let maps = ["tmap_q", "tmap_k", "tmap_v", "tmap_o"].map(|name| kb.param_tensor_map(name));
-    let seq_len = kb.param_u32("seq_len");
-    let output = (0..if hopper { 4 } else { 0 })
-        .map(|i| {
-            kb.declare_shared(format!("s_o{i}"), SmemAlign::B128, "b8", TILE)
-                .expect("attention output tile")
-        })
-        .collect();
-    let ready = Mbarrier::declare(&mut kb, "q_mb").expect("query barrier");
-    let full = kb
-        .declare_shared("full_mb", SmemAlign::B16, "b64", slots)
-        .expect("full slot barriers");
-    let empty = kb
-        .declare_shared("empty_mb", SmemAlign::B16, "b64", slots)
-        .expect("empty slot barriers");
-    (
-        kb,
-        Storage {
-            maps,
-            seq_len,
-            query,
-            kv,
-            output,
-            ready,
-            full,
-            empty,
+fn launch_config(hopper: bool) -> LaunchConfig<'static> {
+    let base = Launch {
+        entry: "gqa",
+        target: if hopper {
+            TargetArch::Sm90a
+        } else {
+            TargetArch::Sm120a
         },
-    )
+        grid: [1, 1, 1],
+        block: [384, 1, 1],
+    };
+    if hopper {
+        LaunchConfig::from(base)
+    } else {
+        base.with_maxnreg(168)
+    }
 }
 
-struct Threads {
-    tid: Reg32,
-    lane: Reg32,
-    group: Reg32,
-    warp: Reg32,
-    row: Reg32,
-    col: Reg32,
+fn declarations<'k>(k: &mut Kernel<'k>, hopper: bool, slots: u32) -> Result<Storage<'k>> {
+    let align = if hopper { 128 } else { 1024 };
+    let mut arena = k.shared_arena((1 + slots) * SLAB, align)?;
+    let query = arena.alloc(SLAB, align)?;
+    let kv = arena.alloc(slots * SLAB, align)?;
+    let names = ["tmap_q", "tmap_k", "tmap_v", "tmap_o"];
+    let descs = try_array(|i| {
+        let map = k.param_tensor_map(
+            names[i],
+            [64, 64, 1, 1],
+            [1, 1, 1, 1],
+            SwizzleKind::Xor128B,
+            false,
+        )?;
+        let rd = k.rd()?;
+        k.ld_param_tensor_map(rd, map)
+    })?;
+    let seq_r = k.r()?;
+    let seq_len = k.param_u32(seq_r, "seq_len")?;
+    let mut output = Vec::with_capacity(if hopper { 4 } else { 0 });
+    if hopper {
+        for _ in 0..4 {
+            output.push(k.shared_b8_aligned(TILE, 128)?);
+        }
+    }
+    let ready = k.shared_b8(8)?;
+    let ring = MbarrierRing::declare(k, slots)?;
+    Ok(Storage {
+        descs,
+        seq_len,
+        query,
+        kv,
+        output,
+        ready,
+        ring,
+    })
 }
 
-fn threads(kb: &mut KernelBuilder) -> Threads {
-    let tid = kb.tid_x();
-    let lane = kb.laneid();
-    let warp_id = kb.shr_u32_imm(tid, 5);
-    let group = kb.shr_u32_imm(tid, 7);
-    let warp = kb.and_b32_imm(warp_id, 3);
-    let row = kb.shr_u32_imm(lane, 2);
-    let pair = kb.and_b32_imm(lane, 3);
-    let col = kb.shl_b32_imm(pair, 1);
-    Threads {
+struct Threads<'k> {
+    tid: Def<'k, Reg32>,
+    lane: Def<'k, Reg32>,
+    group: Def<'k, Reg32>,
+    warp: Def<'k, Reg32>,
+    row: Def<'k, Reg32>,
+    col: Def<'k, Reg32>,
+}
+
+fn threads<'k>(k: &mut Kernel<'k>) -> Result<Threads<'k>> {
+    let (tid_r, lane_r, wid_r, grp_r, warp_r, row_r, pair_r, col_r) = (
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+        k.r()?,
+    );
+    let tid = k.read_special(tid_r, SpecialReg::TidX)?;
+    let lane = k.read_special(lane_r, SpecialReg::LaneId)?;
+    let warp_id = k.shr_u32(wid_r, tid, 5)?;
+    let group = k.shr_u32(grp_r, tid, 7)?;
+    let warp = k.and_b32(warp_r, warp_id, 3)?;
+    let row = k.shr_u32(row_r, lane, 2)?;
+    let pair = k.and_b32(pair_r, lane, 3)?;
+    let col = k.shl_b32(col_r, pair, 1)?;
+    Ok(Threads {
         tid,
         lane,
         group,
         warp,
         row,
         col,
-    }
+    })
 }
 
-fn quadrants(kb: &mut KernelBuilder, base: Reg32) -> [Reg32; 4] {
-    [0, TILE, 2 * TILE, 3 * TILE].map(|bytes| offset(kb, base, bytes))
-}
-
-struct Transfers {
-    key_step: u32,
+fn init_ring_mbarriers<'k>(
+    k: &mut Kernel<'k>,
+    full: Def<'k, Reg32>,
+    empty: Def<'k, Reg32>,
     slots: u32,
-    limit: Reg32,
-    full: Reg32,
-    empty: Reg32,
-    q: Reg32,
-    kv: Reg32,
-    leader: Pred,
-    columns: [Reg32; 2],
-    head: Reg32,
-    kv_head: Reg32,
-    batch: Reg32,
-    row: Reg32,
-    bottom: Option<Reg32>,
+) -> Result<()> {
+    for slot in 0..slots {
+        let full = offset(k, full, slot * 8)?;
+        let empty = offset(k, empty, slot * 8)?;
+        k.mbarrier_init(full, 1)?;
+        k.mbarrier_init(empty, 256)?;
+    }
+    Ok(())
 }
 
-impl Transfers {
+fn quadrants<'k>(k: &mut Kernel<'k>, base: Def<'k, Reg32>) -> Result<[Def<'k, Reg32>; 4]> {
+    let offsets = [0, TILE, 2 * TILE, 3 * TILE];
+    try_array(|i| offset(k, base, offsets[i]))
+}
+
+struct Transfers<'k> {
+    key_step: u32,
+    limit: Def<'k, Reg32>,
+    ring: MbarrierRing<'k>,
+    q: Def<'k, Reg32>,
+    kv: Def<'k, Reg32>,
+    leader: Def<'k, Pred>,
+    columns: [Def<'k, Reg32>; 2],
+    head: Def<'k, Reg32>,
+    kv_head: Def<'k, Reg32>,
+    batch: Def<'k, Reg32>,
+    row: Def<'k, Reg32>,
+    bottom: Option<Def<'k, Reg32>>,
+}
+
+impl<'k> Transfers<'k> {
     fn start(
-        kb: &mut KernelBuilder,
-        storage: &Storage,
-        threads: &Threads,
+        k: &mut Kernel<'k>,
+        storage: &Storage<'k>,
+        threads: &Threads<'k>,
         slots: u32,
         control: Control,
-    ) -> Self {
+    ) -> Result<Self> {
         let hopper = !storage.output.is_empty();
         let (tile, head, batch) = if hopper {
-            (kb.ctaid_x(), kb.ctaid_y(), kb.ctaid_z())
+            let (x_r, y_r, z_r) = (k.r()?, k.r()?, k.r()?);
+            (
+                k.read_special(x_r, SpecialReg::CtaIdX)?,
+                k.read_special(y_r, SpecialReg::CtaIdY)?,
+                k.read_special(z_r, SpecialReg::CtaIdZ)?,
+            )
         } else {
-            let head = kb.ctaid_x();
-            let batch = kb.ctaid_y();
-            let index = kb.ctaid_z();
-            let count = kb.nctaid_z();
-            let one = kb.const_u32(1);
-            let last = kb.sub_u32(count, one);
-            (kb.sub_u32(last, index), head, batch)
+            let (x_r, y_r, z_r, nz_r, one_r, last_r, tile_r) =
+                (k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?, k.r()?);
+            let head = k.read_special(x_r, SpecialReg::CtaIdX)?;
+            let batch = k.read_special(y_r, SpecialReg::CtaIdY)?;
+            let index = k.read_special(z_r, SpecialReg::CtaIdZ)?;
+            let count = k.read_special(nz_r, SpecialReg::NCtaIdZ)?;
+            let one = k.mov_u32(one_r, 1)?;
+            let last = k.sub_u32(last_r, count, one)?;
+            let tile = k.sub_u32(tile_r, last, index)?;
+            (tile, head, batch)
         };
-        let kv_head = kb.shr_u32_imm(head, 2);
-        let row = kb.shl_b32_imm(tile, 7);
-        let bottom = hopper.then(|| kb.add_u32_imm(row, 64));
-        let end = kb.add_u32_imm(row, 128);
-        let limit = kb.min_u32(storage.seq_len, end);
-        let columns = [kb.const_u32(0), kb.const_u32(64)];
-        let full = kb.smem_base(&storage.full);
-        let empty = kb.smem_base(&storage.empty);
-        let q = storage.query.addr(kb);
-        let kv = storage.kv.addr(kb);
-        let leader = kb.setp_eq_u32_imm(threads.tid, 0);
-        let ready = &storage.ready;
-        kb.if_then(leader, |kb| {
-            ready.init_cta_nofence(kb, 1);
-            init_ring_mbarriers(kb, full, empty, slots);
-            kb.fence_mbarrier_init_release_cluster();
-        });
-        kb.bar_sync();
-        kb.if_then(leader, |kb| {
+        let (kvh_r, row_r) = (k.r()?, k.r()?);
+        let kv_head = k.shr_u32(kvh_r, head, 2)?;
+        let row = k.shl_b32(row_r, tile, 7)?;
+        let bottom = if hopper {
+            let b_r = k.r()?;
+            Some(k.add_u32(b_r, row, 64)?)
+        } else {
+            None
+        };
+        let (end_r, lim_r, c0_r, c1_r, full_r, empty_r, q_r, kv_r, lead_p) = (
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.r()?,
+            k.pred()?,
+        );
+        let end = k.add_u32(end_r, row, 128)?;
+        let limit = k.min_u32(lim_r, storage.seq_len, end)?;
+        let columns = [k.mov_u32(c0_r, 0)?, k.mov_u32(c1_r, 64)?];
+        let full = k.smem_base(full_r, storage.ring.full_region())?;
+        let empty = k.smem_base(empty_r, storage.ring.empty_region())?;
+        let q = storage.query.addr(k, q_r)?;
+        let kv = storage.kv.addr(k, kv_r)?;
+        let leader = k.setp_u32(lead_p, CmpOp::Eq, threads.tid, 0)?;
+        let ready = storage.ready;
+        k.if_then(leader, |k| {
+            k.mbarrier_init(ready, 1)?;
+            init_ring_mbarriers(k, full, empty, slots)?;
+            k.fence_mbarrier_init_release_cluster()
+        })?;
+        k.bar_sync()?;
+        k.if_then(leader, |k| {
             // Hopper groups Q quadrants by row, Blackwell by column.
-            let rows = [row, bottom.unwrap_or_else(|| kb.add_u32_imm(row, 64))];
+            let second_row = match bottom {
+                Some(b) => b,
+                None => {
+                    let b_r = k.r()?;
+                    k.add_u32(b_r, row, 64)?
+                }
+            };
+            let rows = [row, second_row];
             if hopper {
-                ready.expect_tx_cta(kb, SLAB);
+                k.mbarrier_arrive_expect_tx(ready, SLAB)?;
             }
-            let addresses = quadrants(kb, q);
+            let addresses = quadrants(k, q)?;
             if !hopper {
-                ready.expect_tx_cta(kb, SLAB);
+                k.mbarrier_arrive_expect_tx(ready, SLAB)?;
             }
             for (i, addr) in addresses.into_iter().enumerate() {
                 let (r, c) = if hopper {
@@ -183,22 +252,25 @@ impl Transfers {
                 } else {
                     (i % 2, i / 2)
                 };
-                storage.maps[0]
-                    .load_g2s(kb, addr, &[columns[c], rows[r], head, batch], ready)
-                    .unwrap();
+                k.tma_load_g2s(
+                    addr,
+                    storage.descs[0],
+                    [columns[c], rows[r], head, batch],
+                    ready,
+                )?;
             }
-        });
-        ready.wait_parity(kb, 0);
-        Self {
-            slots,
+            Ok(())
+        })?;
+        let wait_p = k.pred()?;
+        k.mbarrier_wait_parity(wait_p, ready, 0)?;
+        Ok(Self {
             key_step: if control == Control::SkipSecondKvTile {
                 128
             } else {
                 64
             },
             limit,
-            full,
-            empty,
+            ring: storage.ring,
             q,
             kv,
             leader,
@@ -208,180 +280,225 @@ impl Transfers {
             batch,
             row,
             bottom,
-        }
+        })
     }
 
-    fn barriers(&self, kb: &mut KernelBuilder, slot: Reg32) -> (Mbarrier, Mbarrier) {
-        let index = kb.shl_b32_imm(slot, 3);
-        (
-            Mbarrier::from_addr(kb.add_u32(self.full, index)),
-            Mbarrier::from_addr(kb.add_u32(self.empty, index)),
-        )
-    }
-
-    fn kv_quadrants(&self, kb: &mut KernelBuilder, slot: Reg32) -> [Reg32; 4] {
-        let bytes = kb.shl_b32_imm(slot, 15);
-        let base = kb.add_u32(self.kv, bytes);
-        quadrants(kb, base)
-    }
-
-    fn produce(&self, kb: &mut KernelBuilder, storage: &Storage) {
-        let key = kb.const_u32(0);
-        let slot = kb.const_u32(0);
-        let parity = kb.const_u32(1);
-        kb.while_lt_u32_step(key, self.limit, self.key_step, |kb, key| {
-            let (full, empty) = self.barriers(kb, slot);
-            empty.wait_parity_reg(kb, parity);
-            kb.if_then(self.leader, |kb| {
-                let addresses = self.kv_quadrants(kb, slot);
-                full.expect_tx_cta(kb, SLAB);
-                for (i, addr) in addresses.into_iter().enumerate() {
-                    let coords = [self.columns[i % 2], key, self.kv_head, self.batch];
-                    storage.maps[1 + i / 2]
-                        .load_g2s(kb, addr, &coords, &full)
-                        .unwrap();
-                }
-            });
-            advance_ring_slot(kb, slot, parity, self.slots);
-        });
-    }
-
-    fn consume(
+    fn kv_quadrants(
         &self,
-        kb: &mut KernelBuilder,
-        body: impl FnOnce(&mut KernelBuilder, Reg32, [Reg32; 4], Mbarrier),
-    ) {
-        let key = kb.const_u32(0);
-        let slot = kb.const_u32(0);
-        let parity = kb.const_u32(0);
-        kb.while_lt_u32_step(key, self.limit, self.key_step, |kb, key| {
-            let (full, empty) = self.barriers(kb, slot);
-            full.wait_parity_reg(kb, parity);
-            let addresses = self.kv_quadrants(kb, slot);
-            body(kb, key, addresses, empty);
-            advance_ring_slot(kb, slot, parity, self.slots);
-        });
+        k: &mut Kernel<'k>,
+        slot: Def<'k, Reg32>,
+    ) -> Result<[Def<'k, Reg32>; 4]> {
+        let (bytes_r, base_r) = (k.r()?, k.r()?);
+        let bytes = k.shl_b32(bytes_r, slot, 15)?;
+        let base = k.add_u32(base_r, self.kv, bytes)?;
+        quadrants(k, base)
     }
 
-    fn store(&self, kb: &mut KernelBuilder, storage: &Storage) {
-        kb.bar_sync();
-        kb.fence_proxy_async_shared_cta();
-        kb.if_then(self.leader, |kb| {
-            let rows = [
-                self.row,
-                self.bottom.unwrap_or_else(|| kb.add_u32_imm(self.row, 64)),
-            ];
+    fn produce(&self, k: &mut Kernel<'k>, storage: &Storage<'k>) -> Result<()> {
+        let key_r = k.r()?;
+        let key0 = k.mov_u32(key_r, 0)?;
+        let _ = self.ring.producer_loop(
+            k,
+            key0,
+            self.limit,
+            self.key_step,
+            [],
+            |k, key, slot, full, []| {
+                k.if_then(self.leader, |k| {
+                    let addresses = self.kv_quadrants(k, slot)?;
+                    k.mbarrier_arrive_expect_tx(full, SLAB)?;
+                    for (i, addr) in addresses.into_iter().enumerate() {
+                        let coords = [self.columns[i % 2], key, self.kv_head, self.batch];
+                        k.tma_load_g2s(addr, storage.descs[1 + i / 2], coords, full)?;
+                    }
+                    Ok(())
+                })?;
+                Ok([])
+            },
+        )?;
+        Ok(())
+    }
+
+    fn consume<const F: usize>(
+        &self,
+        k: &mut Kernel<'k>,
+        carries: [Def<'k, RegF32>; F],
+        body: impl FnOnce(
+            &mut Kernel<'k>,
+            Def<'k, Reg32>,
+            [Def<'k, Reg32>; 4],
+            Def<'k, Reg32>,
+            [Def<'k, RegF32>; F],
+        ) -> Result<[Def<'k, RegF32>; F]>,
+    ) -> Result<[Def<'k, RegF32>; F]> {
+        let key_r = k.r()?;
+        let key0 = k.mov_u32(key_r, 0)?;
+        let (_, carries) = self.ring.consumer_loop(
+            k,
+            key0,
+            self.limit,
+            self.key_step,
+            carries,
+            |k, key, slot, empty, carries| {
+                let addresses = self.kv_quadrants(k, slot)?;
+                body(k, key, addresses, empty, carries)
+            },
+        )?;
+        Ok(carries)
+    }
+
+    fn store(&self, k: &mut Kernel<'k>, storage: &Storage<'k>) -> Result<()> {
+        k.bar_sync()?;
+        k.fence_proxy_async_shared_cta()?;
+        k.if_then(self.leader, |k| {
+            let second_row = match self.bottom {
+                Some(b) => b,
+                None => {
+                    let b_r = k.r()?;
+                    k.add_u32(b_r, self.row, 64)?
+                }
+            };
+            let rows = [self.row, second_row];
             let addresses = if storage.output.is_empty() {
-                quadrants(kb, self.q)
+                quadrants(k, self.q)?
             } else {
-                from_fn(|i| kb.smem_base(&storage.output[i]))
+                try_array(|i| {
+                    let r = k.r()?;
+                    k.smem_base(r, storage.output[i])
+                })?
             };
             for (i, addr) in addresses.into_iter().enumerate() {
                 let coords = [self.columns[i % 2], rows[i / 2], self.head, self.batch];
-                storage.maps[3].store_s2g(kb, &coords, addr).unwrap();
+                k.tma_store_s2g(storage.descs[3], coords, addr)?;
             }
-            kb.cp_async_bulk_commit_group();
-            kb.cp_async_bulk_wait_group(0);
-        });
+            k.bulk_commit_group()?;
+            k.bulk_wait_group(0)
+        })
     }
 }
 
-fn mask(
-    kb: &mut KernelBuilder,
-    scores: &mut [RegF32],
-    rows: [Reg32; 2],
-    key: Reg32,
-    col: Reg32,
-    conditional: bool,
-) {
-    let first = kb.add_u32(key, col);
-    for (i, quad) in scores.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let left = offset(kb, first, i as u32 * 8);
-        let right = kb.add_u32_imm(left, 1);
-        let guards: [_; 4] = from_fn(|j| kb.setp_gt_u32([left, right][j % 2], rows[j / 2]));
-        let masked: [_; 4] = from_fn(|j| kb.selp_f32_imm(-1e20, quad[j], guards[j]));
-        for (dst, src) in quad.iter_mut().zip(masked) {
-            if conditional {
-                kb.assign_f32(*dst, src);
-            } else {
-                *dst = src;
-            }
+fn mask<'k>(
+    k: &mut Kernel<'k>,
+    mut scores: [Def<'k, RegF32>; 32],
+    rows: [Def<'k, Reg32>; 2],
+    key: Def<'k, Reg32>,
+    col: Def<'k, Reg32>,
+) -> Result<[Def<'k, RegF32>; 32]> {
+    let first_r = k.r()?;
+    let first = k.add_u32(first_r, key, col)?;
+    for i in 0..8 {
+        let left = offset(k, first, i as u32 * 8)?;
+        let right_r = k.r()?;
+        let right = k.add_u32(right_r, left, 1)?;
+        let guards: [Def<'k, Pred>; 4] = try_array(|j| {
+            let p = k.pred()?;
+            k.setp_u32(p, CmpOp::Gt, [left, right][j % 2], rows[j / 2])
+        })?;
+        for (j, guard) in guards.into_iter().enumerate() {
+            let idx = i * 4 + j;
+            scores[idx] =
+                k.selp_f32(scores[idx].reg(), (-1e20f32).to_bits(), scores[idx], guard)?;
         }
     }
+    Ok(scores)
 }
 
-struct Row {
-    max: RegF32,
-    sum: RegF32,
+#[derive(Clone, Copy)]
+struct Row<'k> {
+    max: Def<'k, RegF32>,
+    sum: Def<'k, RegF32>,
 }
 
-struct Update {
-    max: RegF32,
-    alpha: RegF32,
-    weights: [RegF32; 16],
+struct Update<'k> {
+    max: Def<'k, RegF32>,
+    sum: Def<'k, RegF32>,
+    alpha: Def<'k, RegF32>,
+    weights: [Def<'k, RegF32>; 16],
 }
 
-impl Row {
-    fn new(kb: &mut KernelBuilder) -> Self {
-        Self {
-            max: kb.const_f32(-1e30),
-            sum: kb.const_f32(0.0),
-        }
+impl<'k> Row<'k> {
+    fn new(k: &mut Kernel<'k>) -> Result<Self> {
+        let (max_r, sum_r) = (k.f32()?, k.f32()?);
+        Ok(Self {
+            max: k.mov_f32(max_r, (-1e30f32).to_bits())?,
+            sum: k.mov_f32(sum_r, 0.0f32.to_bits())?,
+        })
     }
 
     fn update(
-        &self,
-        kb: &mut KernelBuilder,
-        scores: &[RegF32],
+        self,
+        k: &mut Kernel<'k>,
+        scores: &[Def<'k, RegF32>; 32],
         row: usize,
         log2_scores: bool,
         offsets: [u32; 2],
-    ) -> Update {
-        let reduce =
-            |kb: &mut KernelBuilder,
-             values: [RegF32; 16],
-             combine: fn(&mut KernelBuilder, RegF32, RegF32) -> RegF32| {
-                let mut acc = combine(kb, values[0], values[1]);
-                for pair in values[2..].as_chunks::<2>().0 {
-                    let other = combine(kb, pair[0], pair[1]);
-                    acc = combine(kb, acc, other);
-                }
-                for delta in offsets {
-                    let peer = kb.shfl_bfly_f32(acc, delta);
-                    acc = combine(kb, acc, peer);
-                }
-                acc
-            };
-        let values = from_fn(|i| scores[(i / 2) * 4 + row * 2 + i % 2]);
-        let tile_max = reduce(kb, values, KernelBuilder::max_f32);
-        let max = kb.max_f32(self.max, tile_max);
-        let mut weight = |x| {
-            let delta = kb.sub_f32(x, max);
+    ) -> Result<Update<'k>> {
+        type CombineF32<'a> =
+            fn(&mut Kernel<'a>, Def<'a, RegF32>, Def<'a, RegF32>) -> Result<Def<'a, RegF32>>;
+        let reduce = |k: &mut Kernel<'k>,
+                      values: [Def<'k, RegF32>; 16],
+                      combine: CombineF32<'k>|
+         -> Result<Def<'k, RegF32>> {
+            let mut acc = combine(k, values[0], values[1])?;
+            for pair in values[2..].as_chunks::<2>().0 {
+                let other = combine(k, pair[0], pair[1])?;
+                acc = combine(k, acc, other)?;
+            }
+            for delta in offsets {
+                let peer_r = k.f32()?;
+                let peer = k.shfl_bfly_f32(peer_r, acc, delta)?;
+                acc = combine(k, acc, peer)?;
+            }
+            Ok(acc)
+        };
+        let max_op = |k: &mut Kernel<'k>, a, b| {
+            let dst = k.f32()?;
+            k.max_f32(dst, a, b)
+        };
+        let add_op = |k: &mut Kernel<'k>, a, b| {
+            let dst = k.f32()?;
+            k.add_rn_f32(dst, a, b)
+        };
+        let values: [Def<'k, RegF32>; 16] =
+            std::array::from_fn(|i| scores[(i / 2) * 4 + row * 2 + i % 2]);
+        let tile_max = reduce(k, values, max_op)?;
+        let max_r = k.f32()?;
+        let max = k.max_f32(max_r, self.max, tile_max)?;
+        let weight = |k: &mut Kernel<'k>, x: Def<'k, RegF32>| -> Result<Def<'k, RegF32>> {
+            let delta_r = k.f32()?;
+            let delta = k.sub_rn_f32(delta_r, x, max)?;
             let exponent = if log2_scores {
                 delta
             } else {
-                kb.mul_f32_imm(delta, std::f32::consts::LOG2_E)
+                let exp_r = k.f32()?;
+                k.mul_rn_f32(exp_r, delta, std::f32::consts::LOG2_E.to_bits())?
             };
-            kb.ex2_approx_ftz_f32(exponent)
+            let w_r = k.f32()?;
+            k.ex2_approx_ftz_f32(w_r, exponent)
         };
-        let alpha = weight(self.max);
-        let weights = values.map(weight);
-        let sum = reduce(kb, weights, KernelBuilder::add_f32);
-        kb.fma_f32_into(self.sum, self.sum, alpha, sum);
-        Update {
+        let alpha = weight(k, self.max)?;
+        let weights = try_array(|i| weight(k, values[i]))?;
+        let sum_tile = reduce(k, weights, add_op)?;
+        let sum = k.fma_rn_f32(self.sum.reg(), self.sum, alpha, sum_tile)?;
+        Ok(Update {
             max,
+            sum,
             alpha,
             weights,
-        }
+        })
     }
 }
 
-fn pack_weights(kb: &mut KernelBuilder, updates: &[Update; 2]) -> [[Reg32; 4]; 4] {
-    from_fn(|i| {
-        from_fn(|j| {
+fn pack_weights<'k>(
+    k: &mut Kernel<'k>,
+    updates: &[Update<'k>; 2],
+) -> Result<[[Def<'k, Reg32>; 4]; 4]> {
+    try_array(|i| {
+        try_array(|j| {
             let pair = i * 4 + j / 2 * 2;
             let w = &updates[j % 2].weights;
-            kb.cvt_rn_bf16x2_f32(w[pair + 1], w[pair])
+            let dst = k.r()?;
+            k.cvt_rn_bf16x2_f32(dst, w[pair + 1], w[pair])
         })
     })
 }
