@@ -1411,8 +1411,49 @@ pub open spec fn smem_ideal_typed(
     }
 }
 
-/// Resolve one K-major non-swizzled WGMMA descriptor row against a generalized
-/// static + dynamic shared placement.
+/// Relocated start address inside a generalized static/dynamic shared placement,
+/// matching the low 14 units (`byte % 262144`) of a Hopper WGMMA matrix descriptor.
+pub open spec fn general_wgmma_matches_start(
+    l: &CoreLaunch,
+    place: Placement,
+    start: u32,
+    s: placement::descriptor::Start,
+) -> bool {
+    &&& placement::general_binding(l, place, s.id) == Some(s.range)
+    &&& s.byte % 16 == 0
+    &&& s.range.base <= s.byte && s.byte + 16 <= s.range.base + s.range.bytes
+    &&& s.byte % 262144 == start
+}
+
+/// Decode a 64-bit Hopper K-major WGMMA shared-memory matrix descriptor with
+/// swizzle mode bits `62:63` (`0 = Linear`, `1 = Xor128B`, `2 = Xor64B`, `3 = Xor32B`)
+/// and exact zero reserved and base-offset bits (`14:15`, `30:31`, `46:61`).
+pub open spec fn general_wgmma_decode(word: int) -> Option<(wgmma_desc::Descriptor, SwizzleKind)> {
+    if 0 <= word < 18446744073709551616 {
+        let mode = word / 4611686018427387904;
+        let low = word % 4611686018427387904;
+        match wgmma_desc::decode(low) {
+            Some(d) => if mode == 0 {
+                Some((d, SwizzleKind::Linear))
+            } else if mode == 1 {
+                Some((d, SwizzleKind::Xor128B))
+            } else if mode == 2 {
+                Some((d, SwizzleKind::Xor64B))
+            } else if mode == 3 {
+                Some((d, SwizzleKind::Xor32B))
+            } else {
+                None
+            },
+            None => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Resolve one K-major WGMMA descriptor row (`Linear`, `Xor32B`, `Xor64B`, or
+/// `Xor128B`) against a generalized static + dynamic shared placement with
+/// modulo-`2^18` start relocation matching `placement::descriptor::resolve`.
 pub open spec fn general_wgmma_row(
     l: &CoreLaunch,
     place: Placement,
@@ -1421,19 +1462,48 @@ pub open spec fn general_wgmma_row(
     line: int,
     k: int,
 ) -> Option<int> {
-    if exists|id: u32|
-        match #[trigger] placement::general_binding(l, place, id) {
-            Some(r) => wgmma_desc::row(word, r, rows, line, k) is Some,
-            None => false,
-        } {
-        let id = choose|id: u32|
-            match #[trigger] placement::general_binding(l, place, id) {
-                Some(r) => wgmma_desc::row(word, r, rows, line, k) is Some,
-                None => false,
-            };
-        wgmma_desc::row(word, placement::general_binding(l, place, id)->Some_0, rows, line, k)
-    } else {
-        None
+    match general_wgmma_decode(word) {
+        Some((d, swizzle)) => {
+            if wgmma_desc::coordinate(rows, line, k) && (exists|s: placement::descriptor::Start|
+                general_wgmma_matches_start(l, place, d.start, s)) {
+                let s = choose|s: placement::descriptor::Start|
+                    general_wgmma_matches_start(l, place, d.start, s);
+                match swizzle {
+                    SwizzleKind::Linear => {
+                        let a = s.byte + 16 * (line % 8) + (line / 8) * (d.stride as int) + (k / 8)
+                            * (d.leading as int);
+                        if s.byte <= a && a + 16 <= s.range.base + s.range.bytes {
+                            Some(a)
+                        } else {
+                            None
+                        }
+                    },
+                    SwizzleKind::Xor32B | SwizzleKind::Xor64B | SwizzleKind::Xor128B => {
+                        let sw_period: int = match swizzle {
+                            SwizzleKind::Xor32B => 32,
+                            SwizzleKind::Xor64B => 64,
+                            _ => 128,
+                        };
+                        let k_sub = s.byte % sw_period;
+                        let tile_base = s.byte - k_sub;
+                        let lin_row = tile_base + line * sw_period + k_sub + 16 * (k / 8);
+                        let a = tma_swizzle_addr(lin_row, swizzle);
+                        if d.leading == 16 && d.stride as int == 8 * sw_period && s.range.base % 128
+                            == 0 && s.range.base <= tile_base && k_sub + 16 * (k / 8) + 16
+                            <= sw_period && s.range.base <= a && a + 16 <= s.range.base
+                            + s.range.bytes {
+                            Some(a)
+                        } else {
+                            None
+                        }
+                    },
+                    SwizzleKind::Pad16B => None,
+                }
+            } else {
+                None
+            }
+        },
+        None => None,
     }
 }
 

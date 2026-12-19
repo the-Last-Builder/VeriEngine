@@ -40,6 +40,7 @@ pub mod scalar;
 pub mod spans;
 pub mod swizzle;
 pub mod sym_int;
+pub mod tiled;
 
 pub use access::{bind_ptx, BoundPtx};
 pub use scalar::guidance::Work;
