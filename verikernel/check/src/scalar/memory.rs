@@ -18,6 +18,8 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
+pub mod coordinate;
+
 verus! {
 
 pub open spec fn scratch_fits(inst: KernelInst, count: nat) -> bool {
