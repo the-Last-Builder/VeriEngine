@@ -24,6 +24,7 @@ use verimath_model::opspec::expr::{
 
 pub mod cell;
 mod charge;
+pub mod image;
 
 verus! {
 
