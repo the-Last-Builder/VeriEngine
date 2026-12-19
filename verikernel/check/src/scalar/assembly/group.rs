@@ -176,7 +176,7 @@ proof fn lemma_writers(
     requires
         contexts.len() > 0,
         observed(s, inp, contexts, runs, ends),
-        paired(runs, w, f),
+        image_pairs(images(runs), w, f),
         forall|t: int|
             0 <= t < contexts.len() ==> (#[trigger] contexts[t]).params_u64
                 == contexts[0].params_u64,
@@ -204,13 +204,16 @@ proof fn lemma_writers(
     hide(element::load);
     hide(spec_bytes_initialized);
     let ts = joint::traces(ends);
-    assert forall|t: int| 0 <= t < runs.len() implies tracking(
+    let rs = images(runs);
+    assert forall|t: int| 0 <= t < rs.len() implies tracking(
         s,
         inp,
         contexts[t],
         #[trigger] ts[t],
-        runs[t].writes@,
-    ) by {};
+        rs[t].writes,
+    ) by {
+        assert(rs[t].writes == runs[t].writes@);
+    }
     // The existential mentions the value projection as well as the cell.
     // Keep its witness opaque outside the proof for that pair.
     assert forall|i: int| #![trigger w[i]] #![trigger f[i]] 0 <= i < w.len() implies {
@@ -230,7 +233,8 @@ proof fn lemma_writers(
     } by {
         let c = w[i];
         let a = element::at(s, contexts[0], c.buffer, seq![c.index as int]);
-        let (t, k, j) = lemma_origin(s, inp, contexts, ts, runs, c, f[i]);
+        let (t, k, j) = lemma_origin(s, inp, contexts, ts, rs, c, f[i]);
+        assert(rs[t] == runs[t].image());
         assert(required(s, c));
         assert(merge::writer_models(
             formula::old_at(s, inp),
@@ -292,19 +296,22 @@ pub(super) proof fn lemma_observation(
     lemma_grid_context_binding(s, l, inp, base, mem, 0, choices, base.scalar_choices);
     assert forall|t: int| 0 <= t < contexts.len() implies (#[trigger] contexts[t]).params_u64
         == ctx.params_u64 by {};
-    assert forall|t: int| 0 <= t < runs.len() implies tracking(
+    lemma_image_pairs(runs, w, f);
+    let rs = images(runs);
+    assert forall|t: int| 0 <= t < rs.len() implies tracking(
         s,
         inp,
         contexts[t],
         #[trigger] ts[t],
-        runs[t].writes@,
-    ) by {};
-    assert forall|t: int|
-        0 <= t < runs.len() implies #[trigger] runs[t].writes@.no_duplicates() by {
-        assert(tracking(s, inp, contexts[t], ts[t], runs[t].writes@));
+        rs[t].writes,
+    ) by {
+        assert(rs[t].writes == runs[t].writes@);
     }
-    assert(locally_unique(runs));
-    lemma_grid_tracking(s, inp, l.params@, contexts, mem, ts, runs, w);
+    assert forall|t: int| 0 <= t < rs.len() implies #[trigger] rs[t].writes.no_duplicates() by {
+        assert(tracking(s, inp, contexts[t], ts[t], rs[t].writes));
+    }
+    assert(image_unique(rs));
+    lemma_grid_tracking(s, inp, l.params@, contexts, mem, ts, rs, w);
     lemma_complete(s, inp, ctx, events, w);
     lemma_writers(s, inp, contexts, runs, ends, w, f);
     let (after, words) = joint::memory::lemma_completion(init, ns, ends);

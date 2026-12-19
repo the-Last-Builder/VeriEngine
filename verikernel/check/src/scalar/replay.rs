@@ -134,7 +134,30 @@ pub struct Run {
     pub values: Vec<Float>,
 }
 
+/// A return witness need not be materialized as a pair of Rust vectors.
+pub ghost struct ThreadImage {
+    pub steps: nat,
+    pub writes: Seq<Cell>,
+    pub values: Seq<Float>,
+}
+
 impl Run {
+    pub open spec fn image(&self) -> ThreadImage {
+        ThreadImage { steps: self.steps as nat, writes: self.writes@, values: self.values@ }
+    }
+
+    pub open spec fn returned(
+        &self,
+        s: &OpSpec,
+        p: &KernelProgram,
+        l: &CoreLaunch,
+        coords: ThreadCoords,
+    ) -> bool {
+        self.image().returned(s, p, l, coords)
+    }
+}
+
+impl ThreadImage {
     pub open spec fn returned(
         &self,
         s: &OpSpec,
@@ -145,7 +168,7 @@ impl Run {
         forall|inp: InputState, ctx: ThreadContext, mem: Map<int, int>| #[trigger]
             cells::binding(s, &inp, l.params@, ctx, mem) && ctx.target_arch == l.target_arch
                 && ctx.coords == coords ==> {
-                let n = self.steps as nat;
+                let n = self.steps;
                 let lines = kernel_lines(p);
                 let init = spec_initial_state_for_program(p, mem);
                 let end = spec_trace_state_after(lines, ctx, init, n);
@@ -155,8 +178,8 @@ impl Run {
                 &&& spec_trace_outcome(lines, ctx, init, n) == StepOutcome::Terminated(end)
                 &&& spec_trace_events(lines, ctx, init, n, events)
                 &&& v is Some
-                &&& coverage::tracking(s, &inp, ctx, events, self.writes@)
-                &&& image::represented(s, &inp, ctx, end, v->Some_0, self.writes@, self.values@)
+                &&& coverage::tracking(s, &inp, ctx, events, self.writes)
+                &&& image::represented(s, &inp, ctx, end, v->Some_0, self.writes, self.values)
             }
     }
 }
