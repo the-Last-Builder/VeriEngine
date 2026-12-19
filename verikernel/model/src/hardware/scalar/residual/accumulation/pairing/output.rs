@@ -1,7 +1,6 @@
-//! The last add is immediately followed by reciprocal, multiply and store.
-//! One thread prefix and one unprotected output coordinate only. Row inputs,
-//! conversion, index alignment, range and a policy-appropriate budget remain
-//! obligations, as do coverage, interference and persistence after this store.
+//! Carry the last pair across a successful gap to reciprocal, multiply and
+//! one typed store. Row inputs, index alignment, range and a policy budget
+//! remain obligations, as do coverage, interference and later persistence.
 use super::*;
 use crate::effects::{
     self,
@@ -17,6 +16,7 @@ use operand::{
 use verimath_model::opspec::{expr::weighted::application, semantics};
 
 mod controls;
+pub mod narrowing;
 pub mod store;
 
 verus! {
@@ -39,7 +39,7 @@ impl Output {
         &&& outputs[self.slot].target == c.buf && outputs[self.slot].body == self.root
         &&& e.coords == seq![c.index] && e.locals == Seq::empty()
         &&& effects::f32_cell(&e.op, &e.input, c.buf, e.coords)
-        &&& expr::buffer_dtype_at(&e.op, c.buf as int) == Storage::F32
+        &&& element::supported(self.dtype(e))
         &&& !semantics::protected_location(&e.op, c.buf as int, e.coords)
     }
 
@@ -57,8 +57,12 @@ impl Output {
         )
     }
 
-    pub open spec fn address(self, r: Run) -> int {
-        effects::f32_address(r.ctx, self.cell.buf, seq![self.cell.index])
+    pub open spec fn dtype(self, e: weighted::Environment) -> Storage {
+        expr::buffer_dtype_at(&e.op, self.cell.buf as int)
+    }
+
+    pub open spec fn address(self, r: Run, e: weighted::Environment) -> int {
+        element::at(&e.op, r.ctx, self.cell.buf, seq![self.cell.index])
     }
 }
 
@@ -67,10 +71,10 @@ proof fn lemma_address(r: Run, e: weighted::Environment, out: Output)
         r.bound(e),
         out.declared(e),
     ensures
-        0 <= out.address(r),
-        out.address(r) + 4 <= 18446744073709551616,
-        out.address(r) % 4 == 0,
-        out.address(r) == element::at(&e.op, r.ctx, out.cell.buf, e.coords),
+        0 <= out.address(r, e),
+        out.address(r, e) + element::width(out.dtype(e)) <= 18446744073709551616,
+        out.address(r, e) % element::width(out.dtype(e)) as int == 0,
+        out.address(r, e) == element::at(&e.op, r.ctx, out.cell.buf, e.coords),
 {
     hide(ownership::binding);
     hide(effects::f32_cell);
@@ -99,6 +103,7 @@ pub proof fn lemma_normalized_store(
     lo: int,
     hi: int,
     out: Output,
+    k: nat,
     tail: store::Tail,
     tolerance: Cut,
 )
@@ -121,18 +126,24 @@ pub proof fn lemma_normalized_store(
             let last = rows.last();
             let steps = execution::steps(r.lines, r.ctx, r.init, rows);
             let exact = xs.fold(lo, hi, Cut::point(0real));
-            &&& tail.follows(last)
-            &&& tail.fetch(r.lines, r.before(last.step_index + 2), out.address(r))
-            &&& norm::in_range(r.ctx.target_arch, at(steps, rows.len() as int))
+            let p = at(steps, rows.len() as int);
+            &&& tail.reaches(r, last, k)
+            &&& tail.dtype() == out.dtype(e)
+            &&& tail.fetch(r.lines, r.before(k), out.address(r, e))
+            &&& tail.in_range(r.ctx.target_arch, p)
             &&& tolerance.wf()
-            &&& store::budget(r.ctx.target_arch, steps, exact.numerator.div(exact.mass), tolerance)
+            &&& store::budget(
+                r.ctx.target_arch,
+                steps,
+                exact.numerator.div(exact.mass),
+                tail.inherited(r.ctx.target_arch, p, tolerance),
+            )
         }),
     ensures
         rows.len() > 0,
         a.sums.paired(e, xs, lo, hi),
         ({
             let last = rows.last();
-            let k = last.step_index + 2;
             let steps = execution::steps(r.lines, r.ctx, r.init, rows);
             let n = rows.len() as int;
             let p = at(steps, n);
@@ -140,11 +151,13 @@ pub proof fn lemma_normalized_store(
             let exact = xs.fold(lo, hi, Cut::point(0real));
             let y = exact.numerator.div(exact.mass);
             let c = out.cell;
-            let bits = spec_load_u32_le(r.before(k + 3).mem, out.address(r));
+            let d = out.dtype(e);
+            let bits = element::load(d, r.before(k + 3).mem, out.address(r, e));
+            let inherited = tail.inherited(r.ctx.target_arch, p, tolerance);
             &&& ordered(r.ctx.target_arch, steps, xs, lo, hi)
             &&& last.committed(r.lines, r.ctx, r.before(last.step_index), at(steps, n - 1))
             &&& tail.regs.ready(r.lines, r.before(k), p)
-            &&& tail.committed(r, k, p, out.address(r))
+            &&& tail.committed(r, k, p, out.address(r, e))
             &&& r.event(k + 2) matches Some(ev) && ownership::permitted_at(
                 &e.op,
                 &e.input,
@@ -153,10 +166,13 @@ pub proof fn lemma_normalized_store(
                 c.buf,
                 seq![c.index],
             )
-            &&& bits == q && Storage::F32.finite(bits)
+            &&& d.finite(bits) && Storage::F32.finite(q)
+            &&& d is F32 ==> bits == q
+            &&& d is Bf16 ==> packed::rounded(r.ctx.target_arch, q, bits)
             &&& p.totals().residual(y) == signed(steps, n, y)
             &&& Storage::F32.decode(p.mass) > 0real && has_positive(steps, n)
-            &&& within_budget(steps, n, y, q, tolerance)
+            &&& inherited.wf() && within_budget(steps, n, y, q, inherited)
+            &&& Cut::point(Storage::F32.decode(q)).sub(y).abs().le(inherited)
             &&& exact.mass.above(0real) && y.wf()
             &&& weighted::denotes(e.at(e.locals, out.mass), exact.mass)
             &&& weighted::denotes(e.at(e.locals, out.numerator), exact.numerator)
@@ -170,13 +186,18 @@ pub proof fn lemma_normalized_store(
                 ),
                 y,
             )
-            &&& Cut::point(Storage::F32.decode(bits)).sub(y).abs().le(tolerance)
+            &&& Cut::point(d.decode(bits)).sub(y).abs().le(tolerance)
         }),
 {
     hide(spec_step);
     hide(spec_step_mem_event);
     hide(spec_trace_state_after);
     hide(spec_load_u32_le);
+    hide(spec_load_u16_le);
+    hide(store::Tail::inherited);
+    hide(store::Tail::fetch);
+    hide(store::Tail::reaches);
+    hide(packed::rounded);
     hide(expr::eval_node);
     hide(weighted::denotes);
     hide(weighted::Sums::paired);
@@ -204,10 +225,11 @@ pub proof fn lemma_normalized_store(
     live::lemma_ordered_fold(r, loads, masks, rows, e, a, src, xs, lo, hi, y);
     assert(n > 0);
     let last = rows[n - 1];
-    let k = last.step_index + 2;
-    assert(trace::path(r, k));
+    let p = at(steps, n);
+    assert(trace::path(r, last.step_index + 2));
+    store::lemma_arrival(r, last, k, tail, p);
     lemma_address(r, e, out);
-    store::lemma_finish(r, k, tail, out.address(r), steps, y, tolerance);
+    store::lemma_finish(r, k, tail, out.address(r, e), steps, y, tolerance);
     lemma_quotient_bound(
         r.ctx.target_arch,
         steps,
@@ -220,7 +242,7 @@ pub proof fn lemma_normalized_store(
         out.numerator,
         out.root,
         tail.word(r, k),
-        tolerance,
+        tail.inherited(r.ctx.target_arch, p, tolerance),
     );
 }
 
