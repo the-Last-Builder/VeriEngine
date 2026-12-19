@@ -84,12 +84,29 @@ pub proof fn lemma_merged_image(
         let d = buffer_dtype_at(s, c.buffer as int);
         let (t, j) = choose|t: int, j: int| writer_models(old_at(s, inp), ends, t, j, a, d, f[i]);
         lemma_vector_index(s, inp, c.buffer as int, c.index as int);
-        ownership::lemma_cell_bounds(s, inp, params, ctx, init.mem, c.buffer, p);
-        cell::lemma_declared(s, inp, params, ctx, init.mem, ts, c.buffer, p);
+        crate::model_proofs::effects_ownership::ownership::lemma_cell_bounds(
+            s,
+            inp,
+            params,
+            ctx,
+            init.mem,
+            c.buffer,
+            p,
+        );
+        crate::model_proofs::global_effects::cell::lemma_declared(
+            s,
+            inp,
+            params,
+            ctx,
+            init.mem,
+            ts,
+            c.buffer,
+            p,
+        );
         let end = ends[t / 32].threads[t % 32];
         assert(writes_byte(ts[t][j], a));
         assert(thread_writes_byte(ts, t, a));
-        let k = cell::lemma_written(ts, t, a, width(d));
+        let k = crate::model_proofs::global_effects::cell::lemma_written(ts, t, a, width(d));
         assert forall|b: int| a <= b < a + width(d) implies #[trigger] byte_unchanged(
             end.mem,
             after,
@@ -102,7 +119,15 @@ pub proof fn lemma_merged_image(
             assert(trace_byte_effect(init.mem, after, ts[t], b));
             lemma_trace_byte_functional(init.mem, end.mem, after, ts[t], b);
         }
-        memory::lemma_framed_value(init, ns, ends, after, words, t, a);
+        crate::model_proofs::satisfaction_grid::joint_memory::lemma_framed_value(
+            init,
+            ns,
+            ends,
+            after,
+            words,
+            t,
+            a,
+        );
         lemma_merged_value(end, lane_ideal(ends, t), state, u, a, d);
     }
     assert forall|a: int| #[trigger] words.dom().contains(a) implies exists|t: int|

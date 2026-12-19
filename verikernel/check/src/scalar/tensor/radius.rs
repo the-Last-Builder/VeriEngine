@@ -1,6 +1,7 @@
 //! Convert the magnitude and independent operand maxima into a single MMA
 //! allowance. In particular, max(|A|) * max(|B|) need not be a paired product.
 use super::*;
+use crate::model_proofs::hardware_tensor::tensor::*;
 use crate::profile::hw_profile;
 use verikernel_model::hardware::*;
 use verimath_check::numerics::*;

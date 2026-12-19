@@ -2,6 +2,12 @@
 //! Permission and exact data here are local: even two such traces can overlap.
 use super::{copy_launch_example, copy_launch_fields, ONE};
 use crate::access::{self, AccessQuery, AccessSite};
+use crate::model_proofs::address::*;
+use crate::model_proofs::effects::core::*;
+use crate::model_proofs::geometry::core::*;
+use crate::model_proofs::geometry::index::*;
+use crate::model_proofs::operational::core::*;
+use crate::model_proofs::satisfaction::core::*;
 use verikernel_format::emit::*;
 use verikernel_model::address::*;
 use verikernel_model::effects::element::ownership as cells;
@@ -484,8 +490,20 @@ pub(super) proof fn lemma_vector_copy_trace_at(
     lemma_vector_copy_program_valid(p, l, stride);
     lemma_grid_context_binding(s, l, inp, base, mem, t, choices, base.scalar_choices);
     let ctx = grid_context(l, base, t, choices);
-    cells::lemma_f32_binding(s, inp, l.params@, base, mem);
-    cells::lemma_f32_binding(s, inp, l.params@, ctx, mem);
+    crate::model_proofs::effects_ownership::ownership::lemma_f32_binding(
+        s,
+        inp,
+        l.params@,
+        base,
+        mem,
+    );
+    crate::model_proofs::effects_ownership::ownership::lemma_f32_binding(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+    );
     let i = vector_index(l, t, stride);
     let pos = seq![i];
     let src = f32_address(ctx, 0, pos);

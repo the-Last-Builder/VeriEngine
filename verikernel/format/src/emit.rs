@@ -1,5 +1,6 @@
 //! Verified structured control-flow lowering and canonical PTX emission.
 use self::Operand::*;
+use crate::encoding_lemmas::*;
 use std::sync::Arc;
 use verikernel_model::encoding::*;
 use verikernel_model::ir::*;
@@ -939,7 +940,7 @@ pub proof fn lemma_printed_label_namespace(l: CoreLaunch, p: KernelProgram, ast:
         spec_printed_labels_unique_and_scoped(ast.lines@),
         forall|id: u32| spec_label_disjoint_from_symbols(l, #[trigger] spec_label(id)),
 {
-    machine::lemma_ast_refines_labels_unique_and_scoped(l, p, ast);
+    lemma_ast_refines_labels_unique_and_scoped(l, p, ast);
     assert forall|id: u32| spec_label_disjoint_from_symbols(l, #[trigger] spec_label(id)) by {
         reveal_byteslit(b"L_DONE");
         lemma_label_form(id);

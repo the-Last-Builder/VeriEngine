@@ -6,6 +6,7 @@ use super::fragments::{exchange, values};
 use super::group_dot;
 use super::operand_rows;
 use super::*;
+use crate::model_proofs::warp_descriptor::operands::*;
 use crate::scalar::tensor::warpgroup::Fragments;
 use verikernel_model::fragments::warpgroup as layout;
 use verikernel_model::launch::placement::Placement;
@@ -207,9 +208,9 @@ proof fn lemma_rs_slot(
         product::packed_pair(x.packed[t / 32][t % 32], regs[j].id),
 {
     let (row, k) = layout::a_coord(t, j, 0);
-    layout::lemma_a_coord(t, j, 0);
+    crate::model_proofs::fragments::warpgroup::lemma_a_coord(t, j, 0);
     let (u, i) = layout::d_slot(row, 0);
-    layout::lemma_d_slot(f.width(), row, 0);
+    crate::model_proofs::fragments::warpgroup::lemma_d_slot(f.width(), row, 0);
     group_dot::lemma_cell(l.target_arch, f, warps, a, b, results, u, i);
     let r = results[u * (f.width() / 2) + i];
     let bank = choose|bank: &[Vec<Option<[Float; 2]>>]| #[trigger]
@@ -418,7 +419,7 @@ pub(super) proof fn lemma_progress(
         l.target_arch,
         #[trigger] dot(l, p, s, op, row, col),
     ) by {
-        layout::lemma_d_slot(f.width(), row, col);
+        crate::model_proofs::fragments::warpgroup::lemma_d_slot(f.width(), row, col);
         let (t, i) = layout::d_slot(row, col);
         group_dot::lemma_cell(l.target_arch, f, warps, a, b, results, t, i);
         group_dot::bound::lemma_cell(
@@ -436,7 +437,7 @@ pub(super) proof fn lemma_progress(
             results[t * (f.width() / 2) + i],
         );
     }
-    effect::lemma_progress(l, p, x, op, request);
+    crate::model_proofs::warp_descriptor::issue::lemma_progress(l, p, x, op, request);
 }
 
 } // verus!

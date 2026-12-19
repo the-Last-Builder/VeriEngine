@@ -172,7 +172,11 @@ pub(super) proof fn lemma_word(
     let i = spec_current_f(pre, lhs_f)->Ok_0;
     let j = spec_current_f(pre, rhs_f)->Ok_0;
     let result = max_f32(ctx.target_arch, i, j);
-    let m = rounding::lemma_max_singleton(ctx.target_arch, i, j);
+    let m = crate::model_proofs::hardware_rounding::rounding::lemma_max_singleton(
+        ctx.target_arch,
+        i,
+        j,
+    );
     assert(exists|word: int| result.allows(word));
     lemma_resolve_scalar(result, (ctx.scalar_choices)(pre.scalar_ordinal));
     let inst = KernelInst::MaxF32 { dst_f, lhs_f, rhs_f };

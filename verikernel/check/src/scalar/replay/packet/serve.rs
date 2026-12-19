@@ -1,5 +1,6 @@
 //! A packet consumes one selection, including when four warps advance.
 use super::*;
+use crate::model_proofs::satisfaction_realization::realization::*;
 use crate::scalar::replay::issue;
 use verikernel_model::satisfaction::grouped::realization::*;
 use verikernel_model::warp::descriptor::issue as descriptor;

@@ -7,6 +7,7 @@ use super::{
     witness::Invocation,
     *,
 };
+use crate::model_proofs::satisfaction_realization::timeline_extension::*;
 use verikernel_model::{
     launch::placement::Placement,
     satisfaction::grouped::{
@@ -116,7 +117,7 @@ impl Monitor {
             ) by {
                 let z = realization::initial(b);
                 let r = run::empty(z);
-                timeline::lemma_start(b, z);
+                crate::model_proofs::satisfaction_realization::timeline::lemma_start(b, z);
                 assert(z.seen == Map::<Issue, Access>::empty());
                 assert(aligned_positions(&ss, b, r));
                 let ps = histories(b, r);

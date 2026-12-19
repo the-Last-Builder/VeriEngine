@@ -195,7 +195,12 @@ fn product(a: Index, b: Index) -> (out: Option<Index>)
             (out->Some_0).eval(c) == a.eval(c) * b.eval(c),
 {
     if b.cta == 0 && b.tid == 0 && b.bias <= u32::MAX as u64 {
-        a.scale(b.bias as u32)
+        let x = a.scale(b.bias as u32)?;
+        assert forall|c: ThreadCoords| #[trigger] x.eval(c) == a.eval(c) * b.eval(c) by {
+            vstd::arithmetic::mul::lemma_mul_basics(c.cta_x as int);
+            vstd::arithmetic::mul::lemma_mul_basics(c.tid_x as int);
+        }
+        Some(x)
     } else if a.cta == 0 && a.tid == 0 && a.bias <= u32::MAX as u64 {
         let x = b.scale(a.bias as u32)?;
         assert forall|c: ThreadCoords| #[trigger] x.eval(c) == a.eval(c) * b.eval(c) by {

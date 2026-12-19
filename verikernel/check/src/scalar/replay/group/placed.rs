@@ -1,5 +1,6 @@
 //! Ordinary and butterfly rounds with shared-address and packed-word projections.
 use super::*;
+use crate::model_proofs::operational::core::*;
 use crate::scalar::float::packed::*;
 use crate::scalar::replay::fragments::{conversion, values};
 use verikernel_model::fragments::*;
@@ -296,7 +297,7 @@ proof fn lemma_retained(
     let n = t.r[id as int]->Some_0;
     assert forall|h: int| 0 <= h < 2 implies #[trigger] next.dom().contains((id, h)) by {
         assert(bf16_models(x[h], at, bf16_half(n as u32, h), v[(id, h)]));
-        words::lemma_half(line, s, v, id, h);
+        crate::model_proofs::warp_rounds::words::lemma_half(line, s, v, id, h);
     }
     assert forall|h: int| 0 <= h < 2 implies bf16_models(
         #[trigger] x[h],
@@ -304,7 +305,7 @@ proof fn lemma_retained(
         bf16_half(n as u32, h),
         next[(id, h)],
     ) by {
-        words::lemma_half(line, s, v, id, h);
+        crate::model_proofs::warp_rounds::words::lemma_half(line, s, v, id, h);
     }
 }
 
@@ -358,7 +359,7 @@ proof fn lemma_row(
     ) by {
         assert(words::origin(line, s, id) == Some(id));
         if t.r != s.r {
-            words::lemma_word_source(lines, ctx, s, t, id, id);
+            crate::model_proofs::warp_rounds::words::lemma_word_source(lines, ctx, s, t, id, id);
         }
         assert(t.r[id as int] == s.r[id as int]);
         lemma_retained(line, s, t, v, id, after[id as int]->Some_0, at);

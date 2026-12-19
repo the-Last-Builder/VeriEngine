@@ -41,7 +41,17 @@ proof fn lemma_lanes(
     hide(group::observed);
     let w = cta::warps(l);
     vstd::arithmetic::mul::lemma_mul_inequality(1, blocks.len() as int, w);
-    cta::lemma_member(l, p, contexts, mem, e, blocks, ns, ends, 0);
+    crate::model_proofs::satisfaction_grid::cta::lemma_member(
+        l,
+        p,
+        contexts,
+        mem,
+        e,
+        blocks,
+        ns,
+        ends,
+        0,
+    );
     assert forall|g: int| 0 <= g < ends.len() implies replay::represents(
         s,
         inp,
@@ -49,12 +59,22 @@ proof fn lemma_lanes(
         ledger::rows(runs, g),
         #[trigger] ends[g],
     ) by {
-        cta::lemma_member(l, p, contexts, mem, e, blocks, ns, ends, g);
+        crate::model_proofs::satisfaction_grid::cta::lemma_member(
+            l,
+            p,
+            contexts,
+            mem,
+            e,
+            blocks,
+            ns,
+            ends,
+            g,
+        );
         let c = g / w;
         let h = g % w;
         let start = c * l.block[0];
         let local = runs.subrange(start, start + l.block[0]);
-        cta::lemma_extent(l, c, contexts);
+        crate::model_proofs::satisfaction_grid::cta::lemma_extent(l, c, contexts);
         vstd::arithmetic::mul::lemma_mul_is_associative(c, w, 32);
         assert(start + 32 * h == 32 * g);
         assert(ledger::rows(runs, g) =~= local.subrange(32 * h, 32 * h + 32));
@@ -137,7 +157,7 @@ pub(super) proof fn lemma_execution(
         )
         &&& block::represents(s, l, inp, members, local, blocks[c])
     } by {
-        cta::lemma_extent(l, c, contexts);
+        crate::model_proofs::satisfaction_grid::cta::lemma_extent(l, c, contexts);
         let members = cta::members(l, contexts, c);
         let local = runs.subrange(c * width, c * width + width);
         assert(block::returned(s, p, l, c, local));
@@ -160,7 +180,16 @@ pub(super) proof fn lemma_execution(
     vstd::arithmetic::mul::lemma_mul_inequality(1, blocks.len() as int, n);
     assert(cta::family(l, p, contexts, mem, e, blocks, ns, ends));
     lemma_lanes(s, p, l, inp, contexts, mem, e, runs, blocks, ns, ends);
-    cta::memory::lemma_framed(l, p, contexts, mem, e, blocks, ns, ends);
+    crate::model_proofs::satisfaction_grid::cta_memory::lemma_framed(
+        l,
+        p,
+        contexts,
+        mem,
+        e,
+        blocks,
+        ns,
+        ends,
+    );
     let (after, words) = group::lemma_observation(
         s,
         p,

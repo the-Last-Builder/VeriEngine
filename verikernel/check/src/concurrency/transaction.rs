@@ -2,6 +2,7 @@
 //! counter progress for all orders of those arrivals and byte credits. The
 //! enclosing service still owes the actual object, issuer set, copy extents,
 //! publication ordering, consumer cursor and eventual service of outstanding work.
+use crate::model_proofs::satisfaction_grouped::phase_balance::*;
 use verikernel_model::ir::KernelInst;
 use verikernel_model::satisfaction::grouped::barrier::transaction::phase::{self, balance::*, *};
 use vstd::prelude::*;

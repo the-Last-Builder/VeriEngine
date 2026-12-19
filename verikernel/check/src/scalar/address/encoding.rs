@@ -1,6 +1,7 @@
 //! A shared byte address stays relative through the issuing thread's actual
 //! shift, mask, widen and OR. No placement, register number or site is fixed.
 use super::*;
+use crate::model_proofs::operational::core::*;
 use verikernel_model::launch::placement::descriptor::*;
 use verikernel_model::launch::placement::*;
 

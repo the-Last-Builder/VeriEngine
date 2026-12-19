@@ -2,8 +2,6 @@
 //! never the type of an instruction that happens to reach the byte address.
 use super::*;
 
-pub mod ownership;
-
 verus! {
 
 pub open spec fn supported(d: Storage) -> bool {
@@ -55,94 +53,225 @@ pub open spec fn at(s: &OpSpec, ctx: ThreadContext, b: u32, p: Shape) -> int {
     address(buffer_dtype_at(s, b as int), ctx.params_u64[b] as int, p[0])
 }
 
-/// Geometry uses mathematical offsets. No wrapping arithmetic can supply
-/// the last halfword or word unless its complete span fits the allocation.
-pub proof fn lemma_bounds(d: Storage, base: int, n: int, i: int)
-    requires
-        supported(d),
-        0 <= base,
-        base % width(d) as int == 0,
-        0 <= i < n,
-        address(d, base, n) <= 18446744073709551616,
-    ensures
-        address(d, base, i) == base + width(d) * i,
-        base <= address(d, base, i),
-        address(d, base, i) % width(d) as int == 0,
-        address(d, base, i) + width(d) <= address(d, base, n),
-{
-    if d is Bf16 {
+} // verus!
+/// Pointer ownership for a sequence of committed global accesses. The initial
+/// image witnesses readable inputs only. Ownership neither authenticates the
+/// event payloads nor determines what a load read or what bytes survived.
+pub mod ownership {
+    use super::*;
+    use crate::launch::TargetArch;
+    use crate::satisfaction::binding::*;
+
+    verus! {
+
+pub open spec fn pointers(s: &OpSpec, params: Seq<CoreParamDecl>) -> bool {
+    &&& s.domain.scalars@.len() == 0 && s.domain.dims@.len() == 0
+    &&& s.domain.buffers@.len() == params.len() <= 4294967296
+    &&& forall|i: int|
+        0 <= i < params.len() ==> {
+            let param = #[trigger] params[i];
+            &&& param.param_id == i
+            &&& param.kind == (CoreParamKind::Ptr { buf_id: i as u32 })
+        }
+}
+
+/// Allocation is independent of initialization: even two absent output
+/// bytes cannot share storage with another vector.
+pub open spec fn layout(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+) -> bool {
+    &&& input_valid(s, inp)
+    &&& pointers(s, params)
+    &&& ctx.params_u32.dom().is_empty()
+    &&& forall|b: u32| #[trigger] ctx.params_u64.dom().contains(b) <==> b < params.len()
+    &&& forall|b: u32|
+        b < params.len() ==> #[trigger] interval(s, inp, ctx, b) && buffer_shape(
+            s,
+            inp,
+            b as int,
+        )[0] > 0
+    &&& forall|a: u32, b: u32|
+        #![trigger ctx.params_u64[a], ctx.params_u64[b]]
+        a < params.len() && b < params.len() && a != b ==> end(s, inp, ctx, a)
+            <= ctx.params_u64[b] as int || end(s, inp, ctx, b) <= ctx.params_u64[a] as int
+}
+
+pub open spec fn binding(
+    s: &OpSpec,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    mem: Map<int, int>,
+) -> bool {
+    &&& layout(s, inp, params, ctx)
+    &&& spec_mem_well_formed(mem)
+    &&& forall|b: u32, p: Shape| #[trigger]
+        f32_cell(s, inp, b, p) && readable_buffer(s, b as int) ==> {
+            let d = buffer_dtype_at(s, b as int);
+            let a = at(s, ctx, b, p);
+            &&& spec_bytes_initialized(mem, a, width(d))
+            &&& load(d, mem, a) == old_bits(inp, b as int, p)
+        }
+}
+
+pub open spec fn owns_byte(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    b: u32,
+    p: Shape,
+    a: int,
+) -> bool {
+    &&& f32_cell(s, inp, b, p)
+    &&& at(s, ctx, b, p) <= a < at(s, ctx, b, p) + width(buffer_dtype_at(s, b as int))
+}
+
+/// A committed access must match the entire cell, not just a starting byte
+/// or an initialized subrange. Its contents are a separate obligation.
+pub open spec fn event_at(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    e: MemoryEvent,
+    b: u32,
+    p: Shape,
+) -> bool {
+    &&& f32_cell(s, inp, b, p)
+    &&& e.addr == at(s, ctx, b, p)
+    &&& e.width == width(buffer_dtype_at(s, b as int))
+}
+
+pub open spec fn permitted_at(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    e: MemoryEvent,
+    b: u32,
+    p: Shape,
+) -> bool {
+    event_at(s, inp, ctx, e, b, p) && if e.is_write {
+        !protected_location(s, b as int, p)
     } else {
-        assert(d is F32);
+        readable_buffer(s, b as int)
     }
 }
 
-pub proof fn lemma_index(d: Storage, base: int, i: int, a: int)
-    requires
-        supported(d),
-        address(d, base, i) <= a < address(d, base, i) + width(d),
-    ensures
-        (a - base) / width(d) as int == i,
-        (a - base) % width(d) as int == a - address(d, base, i),
-{
-    let offset = a - base;
-    if d is Bf16 {
-        assert(offset / 2 == i && offset % 2 == offset - 2 * i);
-    } else {
-        assert(d is F32);
-        assert(offset / 4 == i && offset % 4 == offset - 4 * i);
-    }
+pub open spec fn accesses_allowed(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    events: Seq<MemoryEvent>,
+) -> bool {
+    let allowed = |e: MemoryEvent| exists|b: u32, p: Shape| permitted_at(s, inp, ctx, e, b, p);
+    forall|i: int| 0 <= i < events.len() ==> allowed(#[trigger] events[i])
 }
 
-/// Recover a cell from the bytes actually published to the completed
-/// memory image. No zero extension of an absent high byte is allowed.
-pub proof fn lemma_readback(d: Storage, mem: Map<int, int>, a: int, word: int)
-    requires
-        supported(d),
-        0 <= word < (if d is Bf16 {
-            65536int
-        } else {
-            4294967296int
-        }),
-        forall|k: int|
-            a <= k < a + width(d) ==> #[trigger] mem.dom().contains(k) && mem[k] == bytes(d, word)[k
-                - a],
-    ensures
-        spec_bytes_initialized(mem, a, width(d)),
-        load(d, mem, a) == word,
-{
-    reveal_with_fuel(spec_bytes_initialized, 5);
-    assert(mem.dom().contains(a) && mem.dom().contains(a + 1));
-    if d is Bf16 {
-        assert(word == word % 256 + 256 * (word / 256));
-        assert(0 <= word / 256 < 256);
-    } else {
-        assert(d is F32);
-        assert(mem.dom().contains(a + 2) && mem.dom().contains(a + 3));
-        assert(spec_store_u32_le(mem, a, word) =~= mem);
-        crate::satisfaction::lemma_u32_store_readback(mem, a, word);
-    }
+/// Require a full-width witness even before checking permission. The second
+/// clause counts dynamic occurrences, not distinct values or static sites.
+pub open spec fn store_coverage(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    events: Seq<MemoryEvent>,
+) -> bool {
+    &&& forall|b: u32, p: Shape| #[trigger]
+        f32_cell(s, inp, b, p) && !protected_location(s, b as int, p) ==> exists|i: int|
+            0 <= i < events.len() && #[trigger] events[i].is_write && event_at(
+                s,
+                inp,
+                ctx,
+                events[i],
+                b,
+                p,
+            )
+    &&& forall|i: int, j: int|
+        0 <= i < j < events.len() && #[trigger] events[i].is_write && #[trigger] events[j].is_write
+            ==> events[i].addr != events[j].addr
 }
 
-/// A two-byte store at the end of the address space is valid; treating it
-/// as a four-byte cell would either overflow or consume neighboring data.
-proof fn last_halfword() {
-    let d = Storage::Bf16;
-    let base = 18446744073709551612int;
-    let a = address(d, base, 1);
-    lemma_bounds(d, base, 2, 1);
-    assert(a + 2 == 18446744073709551616 && a + 4 > 18446744073709551616);
-    let m = Map::<int, int>::empty().insert(base, 0x55).insert(a, 0).insert(a + 1, 0x80);
-    assert forall|k: int| a <= k < a + 2 implies #[trigger] m.dom().contains(k) && m[k] == bytes(
-        d,
-        0x8000,
-    )[k - a] by {
-        assert(k == a || k == a + 1);
-    }
-    lemma_readback(d, m, a, 0x8000);
-    assert(load(d, m, a) == 0x8000 && load(d, m, a) != 0);
-    reveal_with_fuel(spec_bytes_initialized, 5);
-    assert(!spec_bytes_initialized(m, a, 4));
-    assert(!spec_bytes_initialized(m, base, 2));
+pub open spec fn write_indices(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    events: Seq<MemoryEvent>,
+    b: u32,
+    p: Shape,
+) -> Set<int> {
+    set_int_range(0, events.len() as int).filter(
+        |i: int| events[i].is_write && event_at(s, inp, ctx, events[i], b, p),
+    )
 }
 
 } // verus!
+    /// Physical cells of a completed grid. Flattening counts occurrences; the
+/// per-thread latest-store relation, not flat order, supplies their bytes.
+pub mod image {
+        use super::*;
+        use crate::global_effects::*;
+        use crate::interference::*;
+
+        verus! {
+
+/// A raw projection, not evidence of provenance, arithmetic precision or
+/// correct values. As in the F32 projection, non-cells have sentinel bits.
+pub open spec fn observation(
+    s: &OpSpec,
+    inp: &InputState,
+    ctx: ThreadContext,
+    after: Map<int, int>,
+    traces: Seq<Seq<MemoryEvent>>,
+    acc_dtype: Storage,
+) -> Execution {
+    Execution {
+        acc_dtype,
+        bits: |b: u32, p: Shape|
+            if f32_cell(s, inp, b, p) && supported(buffer_dtype_at(s, b as int)) {
+                load(buffer_dtype_at(s, b as int), after, at(s, ctx, b, p))
+            } else {
+                -1
+            },
+        writes: |b: u32, p: Shape| write_indices(s, inp, ctx, grid_events(traces), b, p).len(),
+    }
+}
+
+} // verus!
+    }
+
+    /// Derive thread separation from cell permissions and global store multiplicity.
+    pub mod separation {
+        use super::*;
+        use crate::interference;
+
+        verus! {
+
+/// Buffers with a writable cell cannot supply reads, even of another cell.
+pub open spec fn disjoint(s: &OpSpec, inp: &InputState) -> bool {
+    forall|b: u32, p: Shape| #[trigger]
+        f32_cell(s, inp, b, p) && !protected_location(s, b as int, p) ==> !readable_buffer(
+            s,
+            b as int,
+        )
+}
+
+} // verus!
+    }
+
+    /// Specialization of physical ownership to the original F32 projections.
+    pub mod words {
+        use super::*;
+        use crate::global_effects::*;
+        use crate::interference::*;
+
+        verus! {
+
+pub open spec fn all(s: &OpSpec) -> bool {
+    forall|i: int|
+        0 <= i < s.domain.buffers@.len() ==> #[trigger] buffer_dtype_at(s, i) == Storage::F32
+}
+
+} // verus!
+    }
+}

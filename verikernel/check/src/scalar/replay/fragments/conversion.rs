@@ -185,7 +185,7 @@ pub proof fn lemma_progress(
         values::lemma_input(w, l, hi, a, x[1], old_at(s, inp), c[l].target_arch);
         values::lemma_input(w, l, lo, b, x[0], old_at(s, inp), c[l].target_arch);
     }
-    hw::lemma_progress(lines, c, w, v, dst, hi, lo)
+    crate::model_proofs::hardware_packed::lemma_progress(lines, c, w, v, dst, hi, lo)
 }
 
 proof fn lemma_pair_frame(
@@ -297,7 +297,18 @@ pub proof fn lemma_step(
     } by {
         let pre = w.threads[l];
         let t = post.threads[l];
-        let word = hw::lemma_lane(lines, c, w, v, dst, hi, lo, post, after, l);
+        let word = crate::model_proofs::hardware_packed::lemma_lane(
+            lines,
+            c,
+            w,
+            v,
+            dst,
+            hi,
+            lo,
+            post,
+            after,
+            l,
+        );
         shared::lemma_packed(s, launch, p, &addr[l], &updated[l], c[l], pre, dst, word);
         address::lemma_frame(s, &updated[l], c[l], spec_set_r(pre, dst.id, word), t);
         registers::lemma_frame(f[l], old_at(s, inp), pre, w.ideals[l], t, post.ideals[l]);

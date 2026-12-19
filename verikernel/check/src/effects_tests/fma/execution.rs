@@ -1,5 +1,10 @@
 //! From empty register banks through a fetched, aliased FMA and a single global store.
 use super::math::*;
+use crate::model_proofs::effects::core::*;
+use crate::model_proofs::ideal::core::*;
+use crate::model_proofs::operational::core::*;
+use crate::model_proofs::operational::scalar::*;
+use crate::model_proofs::satisfaction::core::*;
 use verikernel_model::effects::*;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::hardware::*;
@@ -441,7 +446,13 @@ pub(super) proof fn lemma_fma_trace(
     let dst = ctx.params_u64[1] as int;
     let x = spec_load_u32_le(mem, src);
     super::lemma_f32_pair(s);
-    super::cells::lemma_f32_binding(s, inp, l.params@, ctx, mem);
+    crate::model_proofs::effects_ownership::ownership::lemma_f32_binding(
+        s,
+        inp,
+        l.params@,
+        ctx,
+        mem,
+    );
     lemma_fma_shape(s, tight, inp);
     assert(f32_cell(s, inp, 0, pos) && readable_buffer(s, 0));
     assert(f32_cell(s, inp, 1, pos));

@@ -180,12 +180,12 @@ pub(super) proof fn lemma_step(
         i,
         packet::banks::request(z, g, op, q),
     );
-    packet::lemma_issue(l, p, b, q, z, g, reply);
+    crate::model_proofs::satisfaction_realization::packet::lemma_issue(l, p, b, q, z, g, reply);
     let y = packet::advance(z, g, reply.warps, Some(packet::access(l, p, z, g, op)));
     assert(separated(z.seen)) by {
         reveal(events::represents);
     }
-    dispatch::lemma_frame(l, p, b, q, z, g, y);
+    crate::model_proofs::satisfaction_realization::dispatch::lemma_frame(l, p, b, q, z, g, y);
     assert(service::fresh(y));
     let updated = ws.take(g) + dst + ws.skip(g + 4);
     assert forall|h: int|
@@ -211,7 +211,17 @@ pub(super) proof fn lemma_step(
             y.views[h],
         )
     } by {
-        packet::frame::lemma_frame(l, p, b, q, z, g, y, h, 0);
+        crate::model_proofs::satisfaction_realization::packet_frame::lemma_frame(
+            l,
+            p,
+            b,
+            q,
+            z,
+            g,
+            y,
+            h,
+            0,
+        );
         if g <= h < g + 4 {
             let j = h - g;
             assert(updated[h] == dst[j]);

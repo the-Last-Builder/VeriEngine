@@ -1,5 +1,6 @@
 //! Singleton F32 addition of half an ulp at one. Only the absolute budget varies.
 use super::super::{INPUT_VALUE, READ_INDEX};
+use crate::model_proofs::hardware_rounding::rounding::*;
 use verikernel_model::hardware::scalar::fma_rn_f32;
 use verikernel_model::hardware::scalar::rounding::*;
 use verikernel_model::launch::TargetArch;

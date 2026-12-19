@@ -60,7 +60,7 @@ proof fn outputs(
     assert(t.decode(word) == x);
     let p = hardware::spec_hw_profile(arch);
     if inverse {
-        envelope::normalization::power::lemma_power(arch, word, e);
+        crate::model_proofs::hardware_envelope::normalization_power::lemma_power(arch, word, e);
         assert(real_dy(r.error) >= real_dy(p.rcp_approx_rel) * z + real_dy(p.rcp_approx_abs));
         assert forall|y: int| #[trigger] rcp_approx_ftz_f32(arch, word).allows(y) implies models(
             r,
@@ -73,7 +73,7 @@ proof fn outputs(
         }
     } else {
         analysis::lemma_point(x);
-        ex2::integer::lemma_integer(arch, word, e);
+        crate::model_proofs::hardware_ex2::integer::lemma_integer(arch, word, e);
         if e == 0 {
             reveal(vstd::arithmetic::power::pow);
             assert(two(0) == 1real) by (compute);

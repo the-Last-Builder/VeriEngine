@@ -1,6 +1,7 @@
 //! Bind each selection to the old physical locals and the rows published at
 //! the leader's old round. A common PC alone is not a participation proof.
 use super::*;
+use crate::model_proofs::satisfaction_realization::realization::*;
 use fragments::shared::{addresses, Key};
 use operand_rows::{projection, Rows};
 use verikernel_model::satisfaction::grouped::{
@@ -145,7 +146,7 @@ pub(in crate::scalar::replay) proof fn lemma_ordinary(
     let p = x.place;
     let q = x.requests;
     let post = execute(l, p, b, q, done.push(g))->Some_0;
-    dispatch::lemma_ordinary(l, p, b, q, z, g, post);
+    crate::model_proofs::satisfaction_realization::dispatch::lemma_ordinary(l, p, b, q, z, g, post);
     lemma_select(l, p, b, q, done, g);
     let id = (g, z.xs[g].group.round);
     match keys {

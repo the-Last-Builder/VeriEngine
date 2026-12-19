@@ -1,6 +1,7 @@
 //! Shared symbols are relative until the caller supplies a placement. Installs
 //! reflect an already committed write; only `step` evaluates an instruction.
 use super::*;
+use crate::model_proofs::launch_placement::placement::*;
 use verikernel_format::emit::find_shared_decl;
 use verikernel_model::launch::placement::*;
 use verikernel_model::launch::SharedElemKind;
@@ -47,7 +48,7 @@ proof fn lemma_inside(l: &CoreLaunch, p: Placement, region: u32, offset: u32) ->
 {
     let i = choose|i: int| #[trigger]
         names(l.shared_regions@, region, i) && offset < l.shared_regions@[i].count;
-    placement::lemma_binding(l, p, i);
+    crate::model_proofs::launch_placement::placement::lemma_binding(l, p, i);
     i
 }
 

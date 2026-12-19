@@ -1,6 +1,8 @@
 //! One MMA reads the immutable packed warp and only the issuing lane's old F
 //! bank. Stage its four results before changing any potentially aliased C.
 use super::{contraction, mma_cell, values};
+use crate::model_proofs::fragments::core::*;
+use crate::model_proofs::warp::core::*;
 use crate::scalar::{float::*, registers};
 use verikernel_model::fragments::*;
 use verikernel_model::hardware::tensor::Bf16Dot;
@@ -317,7 +319,7 @@ pub proof fn lemma_progress(
         registers::lemma_read(before[l], original, pre.threads[l], pre.ideals[l], c, x);
         contraction::lemma_cell(arch, inst, pre, packed, bank, original, row, col, x, y);
     }
-    product::lemma_progress(lines, contexts, pre, packed)
+    crate::model_proofs::warp::product::lemma_progress(lines, contexts, pre, packed)
 }
 
 // An MMA changes neither a packed register nor its two ideal projections.
@@ -400,7 +402,15 @@ pub proof fn lemma_round(
             )
         &&& registers::represented(after[l], original, post.threads[l], post.ideals[l])
     } by {
-        product::lemma_frame(lines, contexts, pre, packed, post, views, l);
+        crate::model_proofs::warp::product::lemma_frame(
+            lines,
+            contexts,
+            pre,
+            packed,
+            post,
+            views,
+            l,
+        );
         let row = bank[l]@;
         assert forall|id: u32|
             id < row.len() && (#[trigger] row[id as int]) is Some implies values::pair(

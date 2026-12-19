@@ -67,7 +67,7 @@ pub proof fn lemma_value(s: &OpSpec, w: Seq<Cell>, f: Seq<Float>, c: Cell)
         Some(Cut::point(at(c))),
     ) by {
         let word = if d == Storage::Bf16 {
-            scalar::lemma_widen_value(bits)
+            crate::model_proofs::hardware::scalar::lemma_widen_value(bits)
         } else {
             bits
         };

@@ -1,6 +1,7 @@
 //! Full-warp transfer for one reached butterfly. The caller supplies the live
 //! participants in lane order; this is not a scalar step or a convergence check.
 use super::*;
+use crate::model_proofs::warp::shuffle::*;
 use verikernel_model::warp::{self, shuffle::*};
 
 verus! {

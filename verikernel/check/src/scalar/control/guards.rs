@@ -1,6 +1,7 @@
 //! Index both nearest aligned sites in one reverse traversal. Branches
 //! controlling both domains carry both bits; no second label search.
 use super::*;
+use crate::model_proofs::satisfaction::guards::*;
 use satisfaction::guards::*;
 
 verus! {

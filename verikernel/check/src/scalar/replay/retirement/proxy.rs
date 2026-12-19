@@ -5,6 +5,7 @@
 //! The caller owes the actual histories, full footprints, same CTA, barrier
 //! participation, and alignment of warpgroup issues/commits/waits.
 use super::{RegisterError, RegisterStream, Ticket};
+use crate::model_proofs::warp_retirement::proxy::*;
 use verikernel_model::ir::KernelInst;
 use verikernel_model::warp::retirement::{proxy::*, *};
 use vstd::prelude::*;

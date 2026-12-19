@@ -379,7 +379,7 @@ proof fn lemma_frame(
         assert(x.pc == pre.threads[0].pc);
         match inst {
             KernelInst::LdMatrixX4B16 { addr_r, dst_r4, trans } => {
-                matrix::lemma_load_word(
+                crate::model_proofs::warp_matrix::matrix::lemma_load_word(
                     lines,
                     contexts,
                     r,
@@ -394,7 +394,7 @@ proof fn lemma_frame(
                 );
             },
             KernelInst::StMatrixX4B16 { addr_r, vals_r4, trans } => {
-                matrix::lemma_store_frame(
+                crate::model_proofs::warp_matrix::matrix::lemma_store_frame(
                     lines,
                     contexts,
                     r,
@@ -581,7 +581,7 @@ pub(super) proof fn lemma_step(
                 data,
                 at,
             );
-            matrix::lemma_store_frame(
+            crate::model_proofs::warp_matrix::matrix::lemma_store_frame(
                 lines,
                 contexts,
                 r,
@@ -668,7 +668,7 @@ pub(super) proof fn lemma_step(
                 dst,
                 next,
             );
-            matrix::lemma_load_word(
+            crate::model_proofs::warp_matrix::matrix::lemma_load_word(
                 lines,
                 contexts,
                 r,
@@ -697,7 +697,18 @@ pub(super) proof fn lemma_step(
             arbitrary()
         },
     };
-    placement::matrix::lemma_dispatch(l, p, lines, contexts, pre, shared, v, keys[0].0, r, t);
+    crate::model_proofs::launch_placement::matrix::lemma_dispatch(
+        l,
+        p,
+        lines,
+        contexts,
+        pre,
+        shared,
+        v,
+        keys[0].0,
+        r,
+        t,
+    );
     let e = record(k as nat, t.physical, t.values.shared);
     events::lemma_issue(l, p, before.view(), seen, k, at, keys, after.view(), data@, read, i, e);
     lemma_frame(s, inp, l, p, lines, contexts, pre, shared, r, t.physical, inst, a, b);

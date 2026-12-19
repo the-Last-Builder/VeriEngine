@@ -1,5 +1,6 @@
 //! One dispatch, one advance per selected register stream, one leader event.
 use super::*;
+use crate::model_proofs::satisfaction_realization::timeline_extension::*;
 use crate::scalar::replay::{
     fragments::shared::addresses,
     operand_rows::projection,

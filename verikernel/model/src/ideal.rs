@@ -21,10 +21,8 @@ use verimath_model::opspec::value::*;
 use verimath_model::opspec::{Mode, OpSpec, Storage};
 use vstd::prelude::*;
 
-mod controls;
 pub mod grid;
 pub mod inputs;
-pub mod sfu;
 pub mod views;
 
 verus! {
@@ -297,29 +295,6 @@ pub open spec fn ideal_after(
     }
 }
 
-/// Defined results cannot skip a failed physical step or a failed ideal transfer.
-pub proof fn lemma_ideal_prefix(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    n: nat,
-    k: nat,
-)
-    requires
-        ideal_after(lines, ctx, init, n) is Some,
-        k <= n,
-    ensures
-        ideal_after(lines, ctx, init, k) is Some,
-        k < n ==> spec_is_next(lines, ctx, spec_trace_state_after(lines, ctx, init, k)),
-    decreases n,
-{
-    hide(spec_step);
-    hide(ideal_transfer);
-    if k < n {
-        lemma_ideal_prefix(lines, ctx, init, (n - 1) as nat, k);
-    }
-}
-
 /// Include protected coordinates. Evaluate the independent formula on the original
 /// input; canonical bit equality and numerical budgets remain physical obligations.
 pub open spec fn ideal_outputs_match(
@@ -383,103 +358,6 @@ pub open spec fn transport_lines(lines: Seq<FlatPtxLine>) -> bool {
         }
 }
 
-proof fn lemma_transport_transfer(inst: KernelInst, ctx: ThreadContext, pre: ThreadState)
-    requires
-        spec_transport_inst(inst),
-        spec_exec_inst(inst, ctx, pre) is Ok,
-    ensures
-        ideal_transfer(inst, pre, empty_ideal()) == Some(empty_ideal()),
-{
-    // With no overrides to copy, every F32 transfer either leaves the maps
-    // alone or removes an absent key. Extensional equality (~=) proves the
-    // latter changes neither the domain nor any mapped value.
-    let v = empty_ideal();
-    assert forall|id: u32| v.regs.remove(id) == v.regs by {
-        assert(v.regs.remove(id) =~= v.regs);
-    }
-    assert forall|addr: int| v.words.remove(addr) == v.words by {
-        assert(v.words.remove(addr) =~= v.words);
-    }
-    match inst {
-        KernelInst::MovF32 { src_f32, .. } | KernelInst::SelpF32 { a_f32: src_f32, .. } => {
-            assert(operand_override(v, src_f32) == None::<Cut>);
-        },
-        KernelInst::LdGlobalF32 { .. } | KernelInst::StGlobalF32 { .. } => {},
-        _ => {},
-    }
-}
-
-/// Conservation for any successful prefix, even without a finite endpoint.
-pub proof fn lemma_transport_shadow_agrees(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    n: nat,
-)
-    requires
-        transport_lines(lines),
-        forall|k: nat|
-            k < n ==> #[trigger] spec_is_next(
-                lines,
-                ctx,
-                spec_trace_state_after(lines, ctx, init, k),
-            ),
-    ensures
-        ideal_after(lines, ctx, init, n) == Some(empty_ideal()),
-    decreases n,
-{
-    hide(ideal_transfer);
-    hide(spec_exec_inst);
-    hide(spec_trace_state_after);
-    if n > 0 {
-        let k = (n - 1) as nat;
-        let pre = spec_trace_state_after(lines, ctx, init, k);
-        lemma_transport_shadow_agrees(lines, ctx, init, k);
-        assert(spec_is_next(lines, ctx, pre));
-        if let FlatPtxLine::Inst { inst } = lines[pre.pc as int] {
-            lemma_transport_transfer(inst, ctx, pre);
-        }
-    }
-}
-
-pub proof fn lemma_trace_successful_prefix(
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    n: nat,
-    outcome: StepOutcome,
-)
-    requires
-        spec_trace_ends(lines, ctx, init, n, outcome),
-    ensures
-        forall|k: nat|
-            k < n ==> #[trigger] spec_is_next(
-                lines,
-                ctx,
-                spec_trace_state_after(lines, ctx, init, k),
-            ),
-    decreases n,
-{
-    hide(spec_step);
-    if n > 0 {
-        let next = spec_next_state(lines, ctx, init);
-        lemma_trace_successful_prefix(lines, ctx, next, (n - 1) as nat, outcome);
-        assert forall|k: nat| k < n implies #[trigger] spec_is_next(
-            lines,
-            ctx,
-            spec_trace_state_after(lines, ctx, init, k),
-        ) by {
-            if k > 0 {
-                assert(spec_is_next(
-                    lines,
-                    ctx,
-                    spec_trace_state_after(lines, ctx, next, (k - 1) as nat),
-                ));
-            }
-        }
-    }
-}
-
 /// F32 transport has no rounding steps, so its final decoded value is also its ideal value.
 /// This equality is specific to transport, not a rule for rounded arithmetic. ExactBitwise
 /// still requires a defined canonical encoding and bit equality via `run_obligations`.
@@ -500,115 +378,6 @@ pub open spec fn f32_transport_algebraic(s: &OpSpec, inp: &InputState, exec: &Ex
                     &&& quantity::agrees(ideal, Some(Cut::point(Storage::F32.decode(bits))))
                 }
         }
-}
-
-/// On transport traces, once physical effects establish initialization, ideal equality
-/// is equivalent to comparing the decoded final observation to the formula.
-pub proof fn lemma_transport_outputs_match(
-    s: &OpSpec,
-    inp: &InputState,
-    params: Seq<CoreParamDecl>,
-    lines: Seq<FlatPtxLine>,
-    ctx: ThreadContext,
-    init: ThreadState,
-    n: nat,
-)
-    requires
-        transport_lines(lines),
-        f32_binding(s, inp, params, ctx, init.mem),
-        spec_trace_ends(
-            lines,
-            ctx,
-            init,
-            n,
-            StepOutcome::Terminated(spec_trace_state_after(lines, ctx, init, n)),
-        ),
-        forall|b: u32, pos: Shape| #[trigger]
-            f32_cell(s, inp, b, pos) ==> spec_bytes_initialized(
-                spec_trace_state_after(lines, ctx, init, n).mem,
-                f32_address(ctx, b, pos),
-                4,
-            ),
-    ensures
-        ideal_outputs_match(s, inp, lines, ctx, init, n) == f32_transport_algebraic(
-            s,
-            inp,
-            &f32_observation(s, inp, lines, ctx, init, n, Storage::F32),
-        ),
-{
-    hide(f32_binding);
-    hide(spec_trace_state_after);
-    hide(spec_trace_ends);
-    hide(ideal_after);
-    hide(ideal_image_matches);
-    hide(f32_transport_algebraic);
-    let state = spec_trace_state_after(lines, ctx, init, n);
-    lemma_trace_successful_prefix(lines, ctx, init, n, StepOutcome::Terminated(state));
-    lemma_transport_shadow_agrees(lines, ctx, init, n);
-    lemma_transport_image_matches(
-        s,
-        inp,
-        params,
-        ctx,
-        init.mem,
-        state,
-        spec_collect_trace_events(lines, ctx, init, n),
-    );
-}
-
-/// Without overrides, both algebraic checks use the same finite F32 decoding
-/// even for protected cells. Event counts do not enter this comparison.
-proof fn lemma_transport_image_matches(
-    s: &OpSpec,
-    inp: &InputState,
-    params: Seq<CoreParamDecl>,
-    ctx: ThreadContext,
-    before: Map<int, int>,
-    state: ThreadState,
-    events: Seq<MemoryEvent>,
-)
-    requires
-        f32_binding(s, inp, params, ctx, before),
-        forall|b: u32, pos: Shape| #[trigger]
-            f32_cell(s, inp, b, pos) ==> spec_bytes_initialized(
-                state.mem,
-                f32_address(ctx, b, pos),
-                4,
-            ),
-    ensures
-        ideal_image_matches(s, inp, ctx, state, empty_ideal()) == f32_transport_algebraic(
-            s,
-            inp,
-            &f32_image_observation(s, inp, ctx, state.mem, events, Storage::F32),
-        ),
-{
-    hide(input_valid);
-    hide(eval_expr);
-    hide(reference_value_defined);
-    hide(Storage::finite);
-    hide(Storage::decode);
-    hide(spec_load_u32_le);
-    // Empty maps alone do not justify decoding memory. Cell bounds give
-    // aligned addresses and the initialization premise (available from
-    // lemma_f32_trace_effects) makes the four-byte read meaningful. Both
-    // comparisons still reject nonfinite words in ExactAlgebraic mode.
-    assert forall|i: int| 0 <= i < s.domain.buffers@.len() implies #[trigger] buffer_dtype_at(s, i)
-        == Storage::F32 by {
-        lemma_f32_buffer_id(s, inp, params, ctx, before, i);
-    }
-    let exec = f32_image_observation(s, inp, ctx, state.mem, events, Storage::F32);
-    assert forall|b: u32, pos: Shape|
-        b < s.domain.buffers@.len() && #[trigger] inside(
-            buffer_shape(s, inp, b as int),
-            pos,
-        ) implies {
-        let bits = (exec.bits)(b, pos);
-        &&& pos.len() == 1
-        &&& ideal_word(state, empty_ideal(), f32_address(ctx, b, pos)) == ideal_f32(bits, None)
-    } by {
-        assert(f32_cell(s, inp, b, pos));
-        lemma_f32_cell_bounds(s, inp, params, ctx, before, b, pos);
-    }
 }
 
 } // verus!

@@ -2,10 +2,11 @@
 //! exponential weighted-sum kernels (`max` pass + `ex2`/`fma`/`add` pass +
 //! `rcp`/`mul`/`bf16` epilogue). Uses only the kept core hardware and VeriMath
 //! theorems (no dependency on single-kernel residual towers).
+use crate::model_proofs::hardware_envelope::normalization::*;
+use crate::model_proofs::hardware_envelope::weight_precision::*;
 use verikernel_model::hardware::scalar::envelope::{
     normalization::*,
     shift::{drift, *},
-    weight::precision::*,
     *,
 };
 use verikernel_model::hardware::scalar::ex2;
@@ -300,7 +301,7 @@ pub(super) proof fn lemma_weight_error(arch: TargetArch, sh: Shift, dots: Seq<re
         }),
 {
     let t = Storage::F32;
-    sh.lemma_shift(32real);
+    crate::model_proofs::hardware_envelope::shift::lemma_shift(sh, 32real);
     assert(sh.shifted(j));
     let a = sh.argument(j);
     let fl = flushed(a);
@@ -319,8 +320,8 @@ pub(super) proof fn lemma_weight_error(arch: TargetArch, sh: Shift, dots: Seq<re
         }
     }
     lemma_precision(arch, a, w);
-    drift::lemma_drift(sh, j);
-    ex2::lemma_ideal(fl);
+    crate::model_proofs::hardware_envelope::drift::lemma_drift(sh, j);
+    crate::model_proofs::hardware_ex2::ex2::lemma_ideal(fl);
 
     let mv = t.decode(sh.maximum());
     let sv = t.decode(sh.scores[j]);
@@ -491,14 +492,26 @@ proof fn lemma_zero_term_exact(arch: TargetArch, v: int, num: int, mass: int)
         lemma_pow2_pos(103);
     }
     assert(Storage::F32.castable(t.decode(num)) && Storage::F32.castable(t.decode(mass)));
-    let n_w = rounding::lemma_fma_singleton(arch, 0, v, num);
-    let m_w = rounding::binary::lemma_add_singleton(arch, mass, 0);
+    let n_w = crate::model_proofs::hardware_rounding::rounding::lemma_fma_singleton(
+        arch,
+        0,
+        v,
+        num,
+    );
+    let m_w = crate::model_proofs::hardware_rounding::binary::lemma_add_singleton(arch, mass, 0);
     assert(fma_rn_f32(arch, 0, v, num).allows(n_w));
     assert(add_rn_f32(arch, mass, 0).allows(m_w));
     assert forall|n2: int| #[trigger] fma_rn_f32(arch, 0, v, num).allows(n2) implies t.finite(n2)
         && t.decode(n2) == t.decode(num) by {
         assert(n2 == n_w);
-        rounding::lemma_fma_nearest(arch, 0, v, num, n2, num);
+        crate::model_proofs::hardware_rounding::rounding::lemma_fma_nearest(
+            arch,
+            0,
+            v,
+            num,
+            n2,
+            num,
+        );
     }
     assert forall|m2: int| #[trigger] add_rn_f32(arch, mass, 0).allows(m2) implies t.finite(m2)
         && t.decode(m2) == t.decode(mass) by {
@@ -576,7 +589,7 @@ pub(super) proof fn lemma_acc_init(
     let xs = make_samples(dots, active, v_words);
     let sh = make_shift(arch, scores, active);
     lemma_shift_ready(arch, active, dots, scores);
-    sh.lemma_maximum();
+    crate::model_proofs::hardware_envelope::shift::lemma_maximum(sh);
     let zero = Cut::point(0real);
     verimath_model::analysis::lemma_point(0real);
     assert(xs.wf()) by {
@@ -996,7 +1009,7 @@ pub(super) proof fn lemma_acc_step(
     let sh = make_shift(arch, scores, active);
     lemma_f32_overflow_margin();
     lemma_shift_ready(arch, active, dots, scores);
-    sh.lemma_maximum();
+    crate::model_proofs::hardware_envelope::shift::lemma_maximum(sh);
     let m_cut = Cut::point(t.decode(sh.maximum()));
     verimath_model::analysis::lemma_point(t.decode(sh.maximum()));
     verimath_model::analysis::lemma_point(0real);
@@ -1085,8 +1098,13 @@ pub(super) proof fn lemma_acc_step(
             0real < two(-149) < 1real / 1000000000000real,
     ;
     assert(abs(wv * vv + nv) < 150000real && abs(mv + wv) < 150000real);
-    let nw = rounding::lemma_fma_singleton(arch, w, v_words[k], num);
-    let mw = rounding::binary::lemma_add_singleton(arch, mass, w);
+    let nw = crate::model_proofs::hardware_rounding::rounding::lemma_fma_singleton(
+        arch,
+        w,
+        v_words[k],
+        num,
+    );
+    let mw = crate::model_proofs::hardware_rounding::binary::lemma_add_singleton(arch, mass, w);
     assert(fma_rn_f32(arch, w, v_words[k], num).allows(nw));
     assert(add_rn_f32(arch, mass, w).allows(mw));
     let pk = xs.fold(0, k, m_cut);
@@ -1186,7 +1204,7 @@ proof fn lemma_acc_step_active(
     let dn = nv2 - (wv * vv + nv);
     let dm = mv2 - (mv + wv);
 
-    rounding::lemma_fma_exact(w, v_word, num);
+    crate::model_proofs::hardware_rounding::rounding::lemma_fma_exact(w, v_word, num);
     lemma_cell_error(
         n2,
         rounding::fma_exact(w, v_word, num),
@@ -1485,7 +1503,7 @@ proof fn lemma_epilogue_bf16_step(arch: TargetArch, time: u32, y: Cut, q: int, a
                 pow2(9) == 512,
         ;
     }
-    let pair = hw_packed::lemma_packed_exists(arch, q, q);
+    let pair = crate::model_proofs::hardware_packed::lemma_packed_exists(arch, q, q);
     assert(cvt_rn_bf16_f32(arch, q).allows(pair % 65536));
     vstd::set_lib::lemma_int_range(0, 65536);
     assert forall|b: int| #[trigger] cvt_rn_bf16_f32(arch, q).allows(b) implies {
@@ -1613,7 +1631,7 @@ pub(super) proof fn lemma_epilogue(
     lemma_hw_rcp_bf16_bounds(arch);
     lemma_budget_decompose(time);
     lemma_shift_ready(arch, active, dots, scores);
-    sh.lemma_maximum();
+    crate::model_proofs::hardware_envelope::shift::lemma_maximum(sh);
 
     let nv = t.decode(num);
     let mv = t.decode(mass);

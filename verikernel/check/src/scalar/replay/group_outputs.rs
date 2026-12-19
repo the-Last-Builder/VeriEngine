@@ -79,9 +79,9 @@ proof fn lemma_output(
         results[t * (f.width() / 2) + i],
     );
     writeback::lemma_slot(old_warps@, after, f.destinations(), results, t, i);
-    layout::lemma_d_coord(f.width(), t, i);
+    crate::model_proofs::fragments::warpgroup::lemma_d_coord(f.width(), t, i);
     let (row, col) = layout::d_coord(t, i);
-    effect::lemma_cell(l, p, x, op, w, row, col);
+    crate::model_proofs::warp_descriptor::issue::lemma_cell(l, p, x, op, w, row, col);
     assert(dot(l, p, snapshot(x), op, row, col).permits(l.target_arch, w[t][i].1));
 }
 
@@ -140,7 +140,7 @@ proof fn lemma_lane(
     hide(group_dot::cell);
     let t = 32 * g + j;
     let y = post(l, p, x, op, w);
-    effect::lemma_frame(l, p, x, op, w, t);
+    crate::model_proofs::warp_descriptor::issue::lemma_frame(l, p, x, op, w, t);
     let pre = x.warps[g].threads[j];
     let next = y.warps[g].threads[j];
     let v = x.warps[g].ideals[j];
@@ -295,8 +295,8 @@ proof fn lemma_member(
     hide(State::represents);
     hide(address::placed);
     hide(values::represents);
-    let w = effect::lemma_response(l, p, x, op, request, y);
-    effect::lemma_frame(l, p, x, op, w, 0);
+    let w = crate::model_proofs::warp_descriptor::issue::lemma_response(l, p, x, op, request, y);
+    crate::model_proofs::warp_descriptor::issue::lemma_frame(l, p, x, op, w, 0);
     let c = contexts.subrange(32 * g, 32 * g + 32);
     assert(old_warps[g].ready(s, inp, l, p, c, x.warps[g], x.packed[g]));
     assert(writeback::warp(&old_warps[g], &after[g], f.destinations(), results, g));
@@ -304,7 +304,7 @@ proof fn lemma_member(
     assert(y.packed[g].len() == 32 && after[g].pairs@.len() == 32);
     assert forall|j: int| 0 <= j < 32 implies (#[trigger] y.warps[g].threads[j]).r
         == x.warps[g].threads[j].r by {
-        effect::lemma_frame(l, p, x, op, w, 32 * g + j);
+        crate::model_proofs::warp_descriptor::issue::lemma_frame(l, p, x, op, w, 32 * g + j);
     }
     assert forall|j: int|
         #![trigger after[g].lanes@[j]]
@@ -359,8 +359,8 @@ pub(super) proof fn lemma_installed(
     hide(Warp::ready);
     hide(group_dot::bound::inputs);
     hide(effect::response);
-    let w = effect::lemma_response(l, p, x, op, request, y);
-    effect::lemma_frame(l, p, x, op, w, 0);
+    let w = crate::model_proofs::warp_descriptor::issue::lemma_response(l, p, x, op, request, y);
+    crate::model_proofs::warp_descriptor::issue::lemma_frame(l, p, x, op, w, 0);
     assert forall|g: int| 0 <= g < 4 implies (#[trigger] after[g]).ready(
         s,
         inp,

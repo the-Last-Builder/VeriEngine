@@ -1,6 +1,8 @@
 //! Project successful x4 gathers through the reached physical and ideal transfer.
 //! Both projections use the same byte address from the pre-instruction warp.
 use super::*;
+use crate::model_proofs::warp_matrix::matrix::*;
+use crate::model_proofs::warp_matrix::values::*;
 use crate::scalar::float::packed::*;
 use verikernel_model::ir::*;
 use verikernel_model::operational::*;
