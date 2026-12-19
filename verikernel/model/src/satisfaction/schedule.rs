@@ -53,9 +53,16 @@ proof fn lemma_launch_returns(
     hide(conflict_free);
     hide(cells::store_coverage);
     hide(run_obligations);
+    hide(general::kernel_satisfies_spec);
     let lines = kernel_lines(p);
     let init = spec_initial_state_for_program(p, mem);
     let contexts = grid_contexts(l, base, original);
+    if !static_abi_launch(s, l) {
+        reveal(unshared_abi_valid);
+        reveal(general::kernel_satisfies_spec);
+        reveal(cells::binding);
+        lemma_general_disjoint_from_static_binding(s, p, l, inp, base, mem);
+    }
     lemma_grid_threads(l);
     assert forall|streams: spec_fn(nat, nat) -> int|
         spec_conflict_free_returns(
