@@ -1403,6 +1403,135 @@ mod tests {
     }
 
     #[test]
+    fn max_orders_ideals_even_when_the_words_tie() {
+        use crate::{verify, Pending, Verdict, Violation};
+        use verikernel_format::hint::{Hints, Represents};
+        use verimath_model::CoreValueRange;
+
+        let a = RegF32 { id: 0 };
+        let b = RegF32 { id: 1 };
+        for arch in [
+            TargetArch::Sm90,
+            TargetArch::Sm90a,
+            TargetArch::Sm120,
+            TargetArch::Sm120a,
+        ] {
+            for (lhs_f, rhs_f) in [(a, F), (F, a)] {
+                let (mut s, mut p, l) = affine_pair(arch, 0x3380_0000);
+                let lb = freeze_launch(&l).unwrap();
+                p.body.insert(
+                    10,
+                    KernelStmt::Inst {
+                        site_id: 200,
+                        inst: MaxF32 {
+                            dst_f: F,
+                            lhs_f,
+                            rhs_f,
+                        },
+                    },
+                );
+                enum Expected {
+                    Larger,
+                    Smaller,
+                    Tight,
+                    Crossing,
+                }
+                use Expected::*;
+                let check = |s: &OpSpec, p: &KernelProgram, expected: Expected| {
+                    let sb = freeze_spec(s).unwrap();
+                    let pb = freeze_program(p).unwrap();
+                    let hints = Hints {
+                        contract: &sb,
+                        program: &pb,
+                        launch: &lb,
+                        observations: &[Represents {
+                            statement: 10,
+                            result: F,
+                            value: s.math.outputs[0].body,
+                            index: 0,
+                        }],
+                    };
+                    for advice in [None, Some(&hints)] {
+                        let verdict = verify(&sb, &pb, &lb, advice).verdict;
+                        match expected {
+                            Larger => assert!(matches!(verdict, Verdict::Pass(_))),
+                            Smaller => assert!(matches!(
+                                verdict,
+                                Verdict::Fail(Violation::IdealAtZero { output: 0, .. })
+                            )),
+                            Tight => assert!(matches!(
+                                verdict,
+                                Verdict::Fail(Violation::NoWordAtOne { output: 0, .. })
+                            )),
+                            Crossing => assert!(matches!(
+                                verdict,
+                                Verdict::Inconclusive(Pending::Execution(replay::Stop::Float {
+                                    pc: 10
+                                }))
+                            )),
+                        }
+                    }
+                };
+                // 1 and RN(1 + 2^-24) both encode +1, for every input.
+                p.body[9] = KernelStmt::Inst {
+                    site_id: 109,
+                    inst: AddRnF32 {
+                        dst_f: F,
+                        lhs_f: a,
+                        rhs_f32: F32Operand::Reg { reg: b },
+                    },
+                };
+                let (mut constant, _, _) = affine_pair(arch, 0x3380_0000);
+                constant.math.nodes[3] = Expr::RealLit {
+                    real_val: CoreDy {
+                        m: 16777217,
+                        e: -24,
+                    },
+                };
+                check(&constant, &p, Larger);
+                constant.math.nodes[3] = Expr::RealLit {
+                    real_val: CoreDy { m: 1, e: 0 },
+                };
+                check(&constant, &p, Smaller);
+
+                // x + 2^-24 crosses 1 but is always above x.
+                p.body[9] = KernelStmt::Inst {
+                    site_id: 109,
+                    inst: AddRnF32 {
+                        dst_f: F,
+                        lhs_f: F,
+                        rhs_f32: F32Operand::Reg { reg: b },
+                    },
+                };
+                check(&s, &p, Crossing);
+                p.body[7] = KernelStmt::Inst {
+                    site_id: 107,
+                    inst: MovF32 {
+                        dst_f: a,
+                        src_f32: F32Operand::Reg { reg: F },
+                    },
+                };
+                check(&s, &p, Larger);
+                s.numerics.output_tolerance[2] = Some(bounded(-25));
+                check(&s, &p, Tight);
+                s.numerics.output_tolerance[2] = None;
+                s.domain.buffers[0].value_range = Some(CoreValueRange {
+                    lo: CoreDy { m: -1, e: 0 },
+                    hi: CoreDy { m: 1, e: 0 },
+                });
+                p.body[7] = KernelStmt::Inst {
+                    site_id: 107,
+                    inst: MovF32 {
+                        dst_f: a,
+                        src_f32: F32Operand::Bits { bits: 0xc080_0000 },
+                    },
+                };
+                check(&s, &p, Larger);
+            }
+        }
+    }
+
+    #[test]
     fn explicit_rn_distinguishes_undefined_overflow_and_bad_source_ids() {
         use crate::{verify, Pending, Verdict};
         let (s, l) = inputs(TargetArch::Sm90a);
@@ -1418,7 +1547,37 @@ mod tests {
             ]))
             .unwrap()
         };
+        let bad = RegF32 { id: 3 };
+        for (dst_f, lhs_f, rhs_f) in [(bad, F, F), (F, bad, F), (F, F, bad)] {
+            assert!(matches!(
+                verify(
+                    &sb,
+                    &frame(MaxF32 {
+                        dst_f,
+                        lhs_f,
+                        rhs_f
+                    }),
+                    &lb,
+                    None
+                )
+                .verdict,
+                Verdict::Invalid(PrepareError::Lower(LowerError::Operand(OperandError {
+                    site_id: 101,
+                    code: OperandIssue::InvalidRegisterIndex
+                })))
+            ));
+        }
         for op in [
+            MaxF32 {
+                dst_f: F,
+                lhs_f: F,
+                rhs_f: RegF32 { id: 1 },
+            },
+            MaxF32 {
+                dst_f: F,
+                lhs_f: RegF32 { id: 1 },
+                rhs_f: F,
+            },
             SubRnF32 {
                 dst_f: F,
                 lhs_f: F,
