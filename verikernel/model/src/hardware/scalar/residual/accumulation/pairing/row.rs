@@ -22,6 +22,7 @@ use verimath_model::opspec::expr::{
     },
 };
 
+pub mod cell;
 mod charge;
 
 verus! {
