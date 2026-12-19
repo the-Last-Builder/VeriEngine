@@ -240,6 +240,10 @@ pub proof fn lemma_ordered_fold(
     hide(load);
     hide(mask);
     hide(trace::path);
+    // Keep predecessor indices inside the execution proof. Unfolding
+    // `at` and `ready` together feeds rows[i - 1] back into every row fact.
+    hide(at);
+    hide(execution::ready);
     hide(execution::Row::committed);
     hide(execution::Row::ready);
     hide(execution::Row::converted);
@@ -267,6 +271,9 @@ pub proof fn lemma_ordered_fold(
             )
     } by {
         let row = rows[i];
+        assert(row.ready(r.lines, r.before(row.step_index), at(steps, i))) by {
+            reveal(execution::ready);
+        }
         lemma_row(
             r,
             e,

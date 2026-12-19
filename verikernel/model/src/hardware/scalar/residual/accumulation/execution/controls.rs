@@ -17,7 +17,7 @@ spec fn live() -> Row {
             dst_mass: RegF32 { id: 4 },
         },
         weight: 0x3f808000,
-        half: 0x3f80,
+        half: Some(0x3f80),
         wide: 0x3f800000,
         value: 0x40000000,
     }
@@ -29,7 +29,7 @@ spec fn masked() -> Row {
         step_index: 2,
         regs: Registers { wide: zero, weight: zero, ..live().regs },
         weight: 0x80000000,
-        half: 0x8000,
+        half: Some(0x8000),
         wide: 0x80000000,
         value: live().value,
     }
@@ -95,11 +95,65 @@ proof fn words()
         &&& spec_hw_f32_round_axiom(n, n2, h.f32_fma_rel, h.f32_subnormal_abs)
         &&& spec_hw_f32_round_axiom(d, d2, h.f32_add_rel, h.f32_subnormal_abs)
     }) by (compute);
-    lemma_widen(TargetArch::Sm90a, live().half);
-    lemma_widen(TargetArch::Sm90a, masked().half);
+    lemma_widen(TargetArch::Sm90a, live().half->Some_0);
+    lemma_widen(TargetArch::Sm90a, masked().half->Some_0);
     vstd::set_lib::lemma_int_range(0, 0x100000000);
     broadcast use ScalarResult::lemma_from_codes;
 
+}
+
+// The midpoint 257/256 is not a BF16 word. Using the weight register
+// directly gives 257/128, not the narrowed result 2, for any requests.
+proof fn native(base: ThreadContext) {
+    hide(spec_step);
+    hide(fma_rn_f32);
+    hide(add_rn_f32);
+    let a = TargetArch::Sm90a;
+    let ctx = ThreadContext { target_arch: a, ..base };
+    let r = Registers { wide: live().regs.weight, ..live().regs };
+    let row = Row { regs: r, half: None, wide: live().weight, ..live() };
+    let lines = seq![FlatPtxLine::Inst { inst: r.fma() }, FlatPtxLine::Inst { inst: r.add() }];
+    let s = ThreadState {
+        f: seq![None, Some(0x40000000int), Some(0int), Some(0x3f808000int), Some(0int)],
+        ..spec_initial_state_for_counts(0, 0, 0, 0, 5, Map::empty())
+    };
+    reveal(vstd::arithmetic::power::pow);
+    reveal(dy_int_to_rat);
+    reveal(dy_to_rat);
+    reveal(rat_mul);
+    reveal(rat_add);
+    reveal(rat_sub);
+    reveal(rat_abs);
+    reveal(rat_le);
+    reveal(rat_lt);
+    assert({
+        let t = Storage::F32;
+        let add = rat_add(binary_value(t, 0), binary_value(t, 0x3f808000));
+        let fma = rounding::fma_exact(0x3f808000, 0x40000000, 0);
+        &&& t.sign_bit() == 0x80000000 && t.finite(0) && t.finite(0x3f808000) && t.finite(
+            0x40000000,
+        )
+        &&& t.decode(0x3f808000) == 257real / 256real && t.decode(0x40008000) == 257real / 128real
+        &&& t.castable(rat_real(add)) && t.castable(rat_real(fma))
+        &&& rn_cell(t, 0x3f808000, add, false) && rn_cell(t, 0x40008000, fma, false)
+        &&& t.castable(t.decode(0x3f808000) * t.decode(0x40000000) + t.decode(0))
+        &&& t.castable(t.decode(0) + t.decode(0x3f808000))
+    }) by (compute);
+    super::super::super::controls::pair(
+        a,
+        0,
+        0,
+        row.weight,
+        row.value,
+        row.wide,
+        0x40008000,
+        row.weight,
+    );
+    lemma_execute(lines, ctx, s, row, seed());
+    let step = row.selected(lines, ctx, s);
+    assert(step.out.numerator == 0x40008000 && step.out.mass == row.weight);
+    assert(cast_charge(a, step.weight, step.half) == 0real);
+    assert(!(Step { half: Some(0x3f80), ..step }).allowed(a, seed()));
 }
 
 proof fn fetched(base: ThreadContext) {
@@ -150,7 +204,16 @@ proof fn fetched(base: ThreadContext) {
         FlatPtxLine::Inst { inst: masked().regs.add() },
     ];
     words();
+    // These registers and arithmetic words are valid for the rounded path.
+    // Neither omitting its witness nor replacing it by the other tie works.
+    let missing = Row { half: None, ..live() };
+    assert(missing.ready(lines, s, seed()) && !missing.converted(a));
+    assert(!(Row { half: Some(0x3f81), ..live() }).converted(a));
+    assert(!(Row { half: None, wide: 0, ..masked() }).converted(a));
     lemma_execute(lines, ctx, s, live(), seed());
+    let step = live().selected(lines, ctx, s);
+    assert(!(Step { half: None, ..step }).allowed(a, seed()));
+    assert(!(Step { half: Some(0x3f81), ..step }).allowed(a, seed()));
     op::lemma_resolve_scalar(fma_rn_f32(a, live().wide, live().value, 0), totals().numerator);
     op::lemma_resolve_scalar(add_rn_f32(a, 0, live().weight), totals().mass);
     advance(lines, ctx, s, 0);

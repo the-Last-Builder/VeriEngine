@@ -5,13 +5,13 @@ use verimath_model::analysis::exponential::weighted as sums;
 
 mod controls;
 pub mod operand;
- pub mod output;
+pub mod output;
 
 verus! {
 
 /// Include masked slots. The FMA is strict even there, and no nonzero
 /// physical weight may enter the mass through a masked slot. `allowed`
-/// ties the cast and the uncast addition to this very same weight word.
+/// ties the FMA input and the uncast addition to this very same weight word.
 pub open spec fn ordered(
     arch: TargetArch,
     steps: Seq<Step>,
@@ -201,7 +201,7 @@ proof fn error_wf(arch: TargetArch, s: Step, prior: Pair, y: Cut)
     let t = Storage::F32;
     let w = t.decode(s.weight);
     let v = t.decode(s.value);
-    let cast = Storage::Bf16.decode(s.half) - w;
+    let cast = t.decode(s.wide) - w;
     let fma = t.decode(s.out.numerator) - (t.decode(s.wide) * v + t.decode(prior.numerator));
     let add = t.decode(s.out.mass) - (t.decode(prior.mass) + w);
     lemma_point(cast * v + fma);

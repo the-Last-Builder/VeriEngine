@@ -6,7 +6,16 @@ verus! {
 
 // Lift concrete cell checks through the actual target filters. Exclude
 // alternative result words as well as proving that the pair is inhabited.
-proof fn pair(arch: TargetArch, p: int, d: int, w: int, v: int, wide: int, np: int, nd: int)
+pub(super) proof fn pair(
+    arch: TargetArch,
+    p: int,
+    d: int,
+    w: int,
+    v: int,
+    wide: int,
+    np: int,
+    nd: int,
+)
     requires
         ({
             let t = Storage::F32;
@@ -88,7 +97,7 @@ proof fn midpoint()
     }) by (compute);
     pair(arch, 0, 0, w, two, 0x3f800000, two, w);
     lemma_point(2real);
-    lemma_step(arch, Cut::point(2real), 0, 0, w, two, 0x3f80, 0x3f800000, two, w);
+    lemma_step(arch, Cut::point(2real), 0, 0, w, two, Some(0x3f80), 0x3f800000, two, w);
     lemma_mul_points(2real, 257real / 256real);
     lemma_add_points(257real / 128real, 0real);
     lemma_add_points(2real, -257real / 128real);
@@ -157,7 +166,7 @@ proof fn negative_zero()
     }) by (compute);
     pair(arch, z, z, z, 0x40000000, z, z, z);
     lemma_point(2real);
-    lemma_step(arch, Cut::point(2real), z, z, z, 0x40000000, 0x8000, z, z, z);
+    lemma_step(arch, Cut::point(2real), z, z, z, 0x40000000, Some(0x8000), z, z, z);
 }
 
 proof fn invalid()
@@ -221,7 +230,7 @@ proof fn f32_tie()
 
     pair(arch, one, one, w, one, w, one, one);
     lemma_point(1real);
-    lemma_step(arch, Cut::point(1real), one, one, w, one, 0x3380, w, one, one);
+    lemma_step(arch, Cut::point(1real), one, one, w, one, Some(0x3380), w, one, one);
     lemma_mul_points(1real, 1real);
     lemma_add_points(1real, -1real);
 }
@@ -273,7 +282,7 @@ proof fn subnormal()
 
     pair(arch, 0, 0, 1, 0x3f800000, 0, 0, 1);
     lemma_point(1real);
-    lemma_step(arch, Cut::point(1real), 0, 0, 1, 0x3f800000, 0, 0, 0, 1);
+    lemma_step(arch, Cut::point(1real), 0, 0, 1, 0x3f800000, Some(0), 0, 0, 1);
 }
 
 } // verus!

@@ -1,5 +1,5 @@
 //! Adjacent FMA and add on one scalar stream. The producer must justify
-//! the conversion and the incoming words. Neither input provenance nor
+//! any conversion and the incoming words. Neither input provenance nor
 //! reachability of the starting thread state follows from this fragment.
 use super::*;
 use crate::ir::*;
@@ -44,7 +44,7 @@ pub ghost struct Row {
     pub step_index: nat,
     pub regs: Registers,
     pub weight: int,
-    pub half: int,
+    pub half: Option<int>,
     pub wide: int,
     pub value: int,
 }
@@ -71,8 +71,7 @@ impl Row {
 
     pub open spec fn converted(self, arch: TargetArch) -> bool {
         &&& Storage::F32.decode(self.weight) >= 0real
-        &&& cvt_rn_bf16_f32(arch, self.weight).allows(self.half)
-        &&& cvt_f32_bf16(arch, self.half).allows(self.wide)
+        &&& numerator_weight(arch, self.weight, self.half, self.wide)
     }
 
     pub open spec fn in_range(self, prior: Pair) -> bool {
