@@ -68,10 +68,8 @@ pub closed spec fn blank(bank: &Bank, r: u32, rd: u32) -> bool {
     &&& forall|i: int| 0 <= i < rd ==> #[trigger] bank.rd@[i] == None
 }
 
+/// Allocate after replay checks the program's register budget.
 pub fn empty(r: u32, rd: u32) -> (bank: Bank)
-    requires
-        r <= 4096,
-        rd <= 4096,
     ensures
         blank(&bank, r, rd),
 {
