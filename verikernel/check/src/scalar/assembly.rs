@@ -4,7 +4,11 @@ use super::completion::*;
 use super::coverage::*;
 use super::events::*;
 use super::ledger::*;
-use super::{float::Float, image, outputs, replay::Run};
+use super::{
+    float::Float,
+    image, outputs,
+    replay::{self, Run},
+};
 use verikernel_model::effects::element::ownership as cells;
 use verikernel_model::effects::*;
 use verikernel_model::geometry::*;
@@ -29,8 +33,96 @@ pub mod group;
 
 verus! {
 
-spec fn lengths(runs: Seq<Run>) -> Seq<nat> {
-    Seq::new(runs.len(), |t: int| runs[t].steps as nat)
+spec fn lengths(runs: Seq<replay::ThreadImage>) -> Seq<nat> {
+    Seq::new(runs.len(), |t: int| runs[t].steps)
+}
+
+pub open spec fn images_returned(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    runs: Seq<replay::ThreadImage>,
+) -> bool {
+    &&& runs.len() == grid_threads(l)
+    &&& forall|t: int|
+        0 <= t < runs.len() ==> (#[trigger] runs[t]).returned(s, p, l, thread_coords(l, t as nat))
+}
+
+pub open spec fn image_supplied(runs: Seq<replay::ThreadImage>, c: Cell, x: Float) -> bool {
+    exists|t: int, j: int|
+        0 <= t < runs.len() && 0 <= j < runs[t].writes.len() && j < runs[t].values.len()
+            && #[trigger] runs[t].writes[j] == c && runs[t].values[j] == x
+}
+
+/// Every global pair has a single local source, independent of output order.
+pub open spec fn image_pairs(runs: Seq<replay::ThreadImage>, w: Seq<Cell>, f: Seq<Float>) -> bool {
+    &&& w.len() == f.len()
+    &&& forall|t: int|
+        0 <= t < runs.len() ==> {
+            let r = #[trigger] runs[t];
+            r.writes.len() == r.values.len()
+        }
+    &&& forall|t: int, u: int, c: Cell|
+        0 <= t < u < runs.len() && (#[trigger] runs[t].writes.contains(c)) ==> !(
+        #[trigger] runs[u].writes.contains(c))
+    &&& forall|c: Cell| #[trigger]
+        w.contains(c) <==> exists|t: int|
+            0 <= t < runs.len() && #[trigger] runs[t].writes.contains(c)
+    &&& forall|i: int| 0 <= i < w.len() ==> image_supplied(runs, #[trigger] w[i], f[i])
+}
+
+spec fn image_unique(runs: Seq<replay::ThreadImage>) -> bool {
+    forall|t: int| 0 <= t < runs.len() ==> #[trigger] runs[t].writes.no_duplicates()
+}
+
+spec fn images(runs: Seq<Run>) -> Seq<replay::ThreadImage> {
+    Seq::new(runs.len(), |t: int| runs[t].image())
+}
+
+// Project only from concrete runs to logical images. The ledger obtains global
+// uniqueness once the physical traces establish uniqueness within each run.
+proof fn lemma_image_pairs(runs: Seq<Run>, w: Seq<Cell>, f: Seq<Float>)
+    requires
+        paired(runs, w, f),
+    ensures
+        image_pairs(images(runs), w, f),
+        image_unique(images(runs)) ==> w.no_duplicates(),
+{
+    hide(in_order);
+    let rs = images(runs);
+    assert forall|t: int, u: int, c: Cell|
+        0 <= t < u < rs.len() && (#[trigger] rs[t].writes.contains(c)) implies !(
+    #[trigger] rs[u].writes.contains(c)) by {
+        assert(runs[t].writes@.contains(c));
+        assert(!runs[u].writes@.contains(c));
+    }
+    assert forall|c: Cell| #[trigger]
+        w.contains(c) <==> exists|t: int|
+            0 <= t < rs.len() && #[trigger] rs[t].writes.contains(c) by {
+        if w.contains(c) {
+            let t = choose|t: int| 0 <= t < runs.len() && #[trigger] runs[t].writes@.contains(c);
+            assert(rs[t].writes.contains(c));
+        } else {
+            assert forall|t: int| 0 <= t < rs.len() implies !(#[trigger] rs[t].writes.contains(
+                c,
+            )) by {
+                assert(!runs[t].writes@.contains(c));
+            }
+        }
+    }
+    assert forall|i: int| 0 <= i < w.len() implies image_supplied(rs, #[trigger] w[i], f[i]) by {
+        let (t, j) = choose|t: int, j: int|
+            0 <= t < runs.len() && 0 <= j < runs[t].writes@.len() && j < runs[t].values@.len()
+                && #[trigger] runs[t].writes@[j] == w[i] && runs[t].values@[j] == f[i];
+        assert(rs[t].writes[j] == w[i] && rs[t].values[j] == f[i]);
+    }
+    if image_unique(rs) {
+        assert forall|t: int|
+            0 <= t < runs.len() implies #[trigger] runs[t].writes@.no_duplicates() by {
+            assert(rs[t].writes.no_duplicates());
+        }
+        assert(locally_unique(runs));
+    }
 }
 
 // Keep instantiation separate from interference. This statement also holds
@@ -43,19 +135,12 @@ proof fn lemma_returns(
     base: ThreadContext,
     mem: Map<int, int>,
     choices: spec_fn(nat, nat) -> int,
-    runs: Seq<Run>,
+    runs: Seq<replay::ThreadImage>,
 )
     requires
         grid_geometry(l),
         cells::binding(s, inp, l.params@, base, mem),
-        runs.len() == grid_threads(l),
-        forall|t: int|
-            0 <= t < runs.len() ==> (#[trigger] runs[t]).returned(
-                s,
-                p,
-                l,
-                thread_coords(l, t as nat),
-            ),
+        images_returned(s, p, l, runs),
     ensures
         ({
             let contexts = grid_contexts(l, base, choices);
@@ -73,7 +158,7 @@ proof fn lemma_returns(
                     inp,
                     contexts[t],
                     #[trigger] traces[t],
-                    runs[t].writes@,
+                    runs[t].writes,
                 )
             &&& forall|t: int|
                 0 <= t < runs.len() ==> image::represented(
@@ -82,8 +167,8 @@ proof fn lemma_returns(
                     contexts[t],
                     spec_trace_state_after(lines, contexts[t], init, ns[t]),
                     ideal_after(lines, contexts[t], init, ns[t])->Some_0,
-                    (#[trigger] runs[t]).writes@,
-                    runs[t].values@,
+                    (#[trigger] runs[t]).writes,
+                    runs[t].values,
                 )
         }),
 {
@@ -109,8 +194,8 @@ proof fn lemma_returns(
         let v = ideal_after(lines, ctx, init, ns[t]);
         &&& spec_trace_ends(lines, ctx, init, ns[t], StepOutcome::Terminated(end))
         &&& v is Some
-        &&& tracking(s, inp, ctx, traces[t], r.writes@)
-        &&& image::represented(s, inp, ctx, end, v->Some_0, r.writes@, r.values@)
+        &&& tracking(s, inp, ctx, traces[t], r.writes)
+        &&& image::represented(s, inp, ctx, end, v->Some_0, r.writes, r.values)
     } by {
         lemma_grid_context_binding(s, l, inp, base, mem, t as nat, choices, base.scalar_choices);
         assert(runs[t].returned(s, p, l, thread_coords(l, t as nat)));
@@ -134,7 +219,7 @@ proof fn lemma_returns(
         inp,
         contexts[t],
         #[trigger] traces[t],
-        runs[t].writes@,
+        runs[t].writes,
     ) by {
         assert(runs[t].steps == ns[t]);
     }
@@ -155,13 +240,13 @@ proof fn lemma_origin(
     inp: &InputState,
     contexts: Seq<ThreadContext>,
     traces: Seq<Seq<MemoryEvent>>,
-    runs: Seq<Run>,
+    runs: Seq<replay::ThreadImage>,
     c: Cell,
     x: Float,
 ) -> (at: (int, int, int))
     requires
         0 < contexts.len() == traces.len() == runs.len(),
-        supplied(runs, c, x),
+        image_supplied(runs, c, x),
         forall|t: int|
             0 <= t < contexts.len() ==> (#[trigger] contexts[t]).params_u64
                 == contexts[0].params_u64,
@@ -171,14 +256,14 @@ proof fn lemma_origin(
                 inp,
                 contexts[t],
                 #[trigger] traces[t],
-                runs[t].writes@,
+                runs[t].writes,
             ),
     ensures
         ({
             let (t, k, j) = at;
             &&& 0 <= t < runs.len()
-            &&& 0 <= k < runs[t].writes@.len() && k < runs[t].values@.len()
-            &&& runs[t].writes@[k] == c && runs[t].values@[k] == x
+            &&& 0 <= k < runs[t].writes.len() && k < runs[t].values.len()
+            &&& runs[t].writes[k] == c && runs[t].values[k] == x
             &&& occurrence(traces, t, j)
             &&& traces[t][j].is_write
             &&& cells::event_at(s, inp, contexts[0], traces[t][j], c.buffer, seq![c.index as int])
@@ -187,9 +272,9 @@ proof fn lemma_origin(
     hide(written);
     hide(cells::accesses_allowed);
     let (t, k) = choose|t: int, k: int|
-        0 <= t < runs.len() && 0 <= k < runs[t].writes@.len() && k < runs[t].values@.len()
-            && #[trigger] runs[t].writes@[k] == c && runs[t].values@[k] == x;
-    assert(runs[t].writes@.contains(c));
+        0 <= t < runs.len() && 0 <= k < runs[t].writes.len() && k < runs[t].values.len()
+            && #[trigger] runs[t].writes[k] == c && runs[t].values[k] == x;
+    assert(runs[t].writes.contains(c));
     assert(written(s, inp, contexts[t], traces[t], c));
     let j = lemma_written_store(s, inp, contexts[t], traces[t], c);
     (t, k, j)
@@ -201,13 +286,13 @@ proof fn lemma_writer(
     lines: Seq<FlatPtxLine>,
     contexts: Seq<ThreadContext>,
     init: ThreadState,
-    runs: Seq<Run>,
+    runs: Seq<replay::ThreadImage>,
     c: Cell,
     x: Float,
 ) -> (at: (int, int))
     requires
         0 < contexts.len() == runs.len(),
-        supplied(runs, c, x),
+        image_supplied(runs, c, x),
         forall|t: int|
             0 <= t < contexts.len() ==> (#[trigger] contexts[t]).params_u64
                 == contexts[0].params_u64,
@@ -217,7 +302,7 @@ proof fn lemma_writer(
                 inp,
                 contexts[t],
                 #[trigger] isolated_traces(lines, contexts, init, lengths(runs))[t],
-                runs[t].writes@,
+                runs[t].writes,
             ),
         forall|t: int|
             0 <= t < runs.len() ==> image::represented(
@@ -226,8 +311,8 @@ proof fn lemma_writer(
                 contexts[t],
                 spec_trace_state_after(lines, contexts[t], init, lengths(runs)[t]),
                 ideal_after(lines, contexts[t], init, lengths(runs)[t])->Some_0,
-                (#[trigger] runs[t]).writes@,
-                runs[t].values@,
+                (#[trigger] runs[t]).writes,
+                runs[t].values,
             ),
     ensures
         required(s, c),
@@ -362,7 +447,7 @@ proof fn lemma_execution(
     base: ThreadContext,
     mem: Map<int, int>,
     choices: spec_fn(nat, nat) -> int,
-    runs: Seq<Run>,
+    runs: Seq<replay::ThreadImage>,
     w: Seq<Cell>,
     f: Seq<Float>,
 )
@@ -374,7 +459,9 @@ proof fn lemma_execution(
         forall|b: int|
             0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
         !has_joint_site(kernel_lines(p)),
-        joined(s, p, l, runs, w, f),
+        images_returned(s, p, l, runs),
+        image_pairs(runs, w, f),
+        image_unique(runs) ==> w.no_duplicates(),
         covered(s, w),
         outputs::verified(s, w, f),
     ensures
@@ -382,7 +469,7 @@ proof fn lemma_execution(
 {
     hide(spec_valid);
     hide(cells::binding);
-    hide(Run::returned);
+    hide(replay::ThreadImage::returned);
     hide(image::represented);
     hide(grid_ideal_outputs_match);
     hide(outputs_numeric_satisfied);
@@ -399,11 +486,10 @@ proof fn lemma_execution(
     lemma_returns(s, p, l, inp, base, mem, choices, runs);
     assert forall|t: int| 0 <= t < contexts.len() implies (#[trigger] contexts[t]).params_u64
         == contexts[0].params_u64 by {};
-    assert forall|t: int|
-        0 <= t < runs.len() implies #[trigger] runs[t].writes@.no_duplicates() by {
-        assert(tracking(s, inp, contexts[t], traces[t], runs[t].writes@));
+    assert forall|t: int| 0 <= t < runs.len() implies #[trigger] runs[t].writes.no_duplicates() by {
+        assert(tracking(s, inp, contexts[t], traces[t], runs[t].writes));
     }
-    assert(locally_unique(runs));
+    assert(image_unique(runs));
     lemma_grid_tracking(s, inp, l.params@, contexts, mem, traces, runs, w);
     lemma_complete(s, inp, contexts[0], grid_events(traces), w);
     assert forall|i: int| 0 <= i < w.len() implies {
@@ -446,7 +532,7 @@ proof fn lemma_execution(
         #[trigger] contexts[t],
         spec_collect_trace_events(lines, contexts[t], init, ns[t]),
     ) by {
-        assert(tracking(s, inp, contexts[t], traces[t], runs[t].writes@));
+        assert(tracking(s, inp, contexts[t], traces[t], runs[t].writes));
     }
     assert forall|after: Map<int, int>| #[trigger] grid_completion(mem, after, traces) implies {
         &&& grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, after)
@@ -459,6 +545,82 @@ proof fn lemma_execution(
         lemma_outputs(s, p, l, inp, contexts, init, ns, after, w, f);
     }
     lemma_grid_return_intro(s, p, l, inp, contexts, mem, ns);
+}
+
+proof fn lemma_realizations(s: &OpSpec, l: &CoreLaunch)
+    requires
+        static_vectors(s),
+        vector_parameters(s, l),
+    ensures
+        forall|inp: InputState| #[trigger]
+            input_valid(s, &inp) ==> exists|base: ThreadContext, mem: Map<int, int>|
+                cells::binding(s, &inp, l.params@, base, mem),
+{
+    hide(cells::binding);
+    hide(vector_parameters);
+    assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies exists|
+        base: ThreadContext,
+        mem: Map<int, int>,
+    |
+        cells::binding(s, &inp, l.params@, base, mem) by {
+        super::truth::lemma_realization(s, l, &inp);
+        let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
+            kernel_binding(s, l, &inp, base, mem);
+        assert(cells::binding(s, &inp, l.params@, base, mem));
+    }
+}
+
+/// Assemble an unordered image of the entire independent-thread grid.
+pub proof fn lemma_images(
+    s: &OpSpec,
+    p: &KernelProgram,
+    l: &CoreLaunch,
+    runs: Seq<replay::ThreadImage>,
+    w: Seq<Cell>,
+    f: Seq<Float>,
+)
+    requires
+        spec_valid(s),
+        static_vectors(s),
+        kernel_abi_valid(s, p, l),
+        grid_geometry(l),
+        kernel_program_valid(p, l),
+        grid_register_budget(p, l),
+        forall|b: int|
+            0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
+        !needs_cta(kernel_lines(p)),
+        !has_joint_site(kernel_lines(p)),
+        images_returned(s, p, l, runs),
+        image_pairs(runs, w, f),
+        w.no_duplicates(),
+        covered(s, w),
+        outputs::verified(s, w, f),
+    ensures
+        kernel_satisfies_spec(s, p, l),
+{
+    hide(spec_valid);
+    hide(kernel_program_valid);
+    hide(vector_parameters);
+    hide(cells::binding);
+    hide(grid_execution);
+    hide(images_returned);
+    hide(image_pairs);
+    lemma_realizations(s, l);
+    assert forall|
+        inp: InputState,
+        base: ThreadContext,
+        mem: Map<int, int>,
+        choices: spec_fn(nat, nat) -> int,
+    | #[trigger]
+        cells::binding(s, &inp, l.params@, base, mem) implies grid_execution(
+        s,
+        p,
+        &inp,
+        #[trigger] grid_contexts(l, base, choices),
+        mem,
+    ) by {
+        lemma_execution(s, p, l, &inp, base, mem, choices, runs, w, f);
+    }
 }
 
 pub proof fn lemma_satisfied(
@@ -500,18 +662,9 @@ pub proof fn lemma_satisfied(
     hide(cta::configured);
     hide(cells::binding);
     hide(grid_execution);
-    hide(joined);
+    hide(replay::ThreadImage::returned);
     hide(super::ledger::group::assembled);
-    assert forall|inp: InputState| #[trigger] input_valid(s, &inp) implies exists|
-        base: ThreadContext,
-        mem: Map<int, int>,
-    |
-        cells::binding(s, &inp, l.params@, base, mem) by {
-        super::truth::lemma_realization(s, l, &inp);
-        let (base, mem) = choose|base: ThreadContext, mem: Map<int, int>|
-            kernel_binding(s, l, &inp, base, mem);
-        assert(cells::binding(s, &inp, l.params@, base, mem));
-    }
+    lemma_realizations(s, l);
     if needs_cta(kernel_lines(p)) {
         let runs = choose|runs: Seq<Run>| #[trigger]
             super::ledger::block::assembled(s, p, l, runs, w, f);
@@ -557,7 +710,9 @@ pub proof fn lemma_satisfied(
             group::lemma_execution(s, p, l, &inp, base, mem, choices, runs, w, f);
         } else {
             let runs = choose|runs: Seq<Run>| #[trigger] joined(s, p, l, runs, w, f);
-            lemma_execution(s, p, l, &inp, base, mem, choices, runs, w, f);
+            lemma_image_pairs(runs, w, f);
+            assert(images_returned(s, p, l, images(runs)));
+            lemma_execution(s, p, l, &inp, base, mem, choices, images(runs), w, f);
         }
     }
 }

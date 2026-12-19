@@ -300,6 +300,41 @@ fn accept<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared) -> (result: Ve
     Verdict::Pass(CheckedKernel { s, p, l, ptx: k.ptx })
 }
 
+fn decide_indexed<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared) -> (result: Verdict<'a>)
+    requires
+        k.bound(s@, p@, l@),
+    ensures
+        result.justified(s@, p@, l@),
+{
+    if k.jumps.joint() || k.jumps.cta() {
+        return Verdict::Inconclusive(
+            Pending::Preparation(PrepareError::WorkLimit(super::Limit::Projection)),
+        );
+    }
+    if let Some(buffer) = inout_buffer(&k.contract) {
+        return Verdict::Inconclusive(Pending::GridInOut { buffer });
+    }
+    let (stores, steps) = match replay::coordinate::run(&k) {
+        Ok(projection) => projection,
+        Err(e) => return Verdict::Inconclusive(Pending::Execution(e)),
+    };
+    if !outputs::coordinate::check(&k.contract, &k.outputs, &stores, k.threads) {
+        return Verdict::Inconclusive(Pending::Output(outputs::Issue::Unsupported));
+    }
+    proof {
+        assert(outputs::coordinate::assembled(&k.contract, stores@, k.threads, steps as nat));
+        assembly::lemma_images(
+            &k.contract,
+            &k.program,
+            &k.launch,
+            super::image::coordinate::runs(stores@, k.threads, steps as nat),
+            outputs::coordinate::cells(stores@, k.threads),
+            outputs::coordinate::floats(stores@, k.threads),
+        );
+    }
+    accept(s, p, l, k)
+}
+
 fn decide_grid<'a>(
     s: &'a [u8],
     p: &'a [u8],
@@ -383,6 +418,9 @@ fn decide<'a>(s: &'a [u8], p: &'a [u8], l: &'a [u8], k: Prepared, guide: &mut Gu
     ensures
         result.justified(s@, p@, l@),
 {
+    if matches!(k.replay, super::ReplayPlan::Indexed) {
+        return decide_indexed(s, p, l, k);
+    }
     if k.threads != 1 || k.jumps.joint() {
         return decide_grid(s, p, l, k, guide);
     }

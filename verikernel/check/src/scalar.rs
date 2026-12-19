@@ -379,10 +379,13 @@ fn charge_name(left: &mut usize, uses: usize, prior: usize, len: usize) -> bool 
     true
 }
 
-fn capacity(s: &OpSpec, shape: &body::Shape, l: &CoreLaunch, threads: u64) -> (out: Result<
-    (usize, usize),
-    Limit,
->) {
+fn capacity(
+    s: &OpSpec,
+    shape: &body::Shape,
+    l: &CoreLaunch,
+    threads: u64,
+    replay: ReplayPlan,
+) -> (out: Result<(usize, usize), Limit>) {
     if threads > WORK_LIMIT as u64 {
         return Err(Limit::Projection);
     }
@@ -398,7 +401,18 @@ fn capacity(s: &OpSpec, shape: &body::Shape, l: &CoreLaunch, threads: u64) -> (o
         },
         _ => None,
     };
-    let Some(static_visits) = visits(s, l, steps, writes) else {
+    let charged = match replay {
+        ReplayPlan::Enumerate => steps,
+        // Output-to-store and store-to-definition scans share a quadratic
+        // budget with the actual walk, independently of the coordinate extent.
+        ReplayPlan::Indexed => {
+            let n = s.math.outputs.len();
+            let Some(count) = steps.checked_add(n) else { return Err(Limit::Projection) };
+            let Some(total) = count.checked_add(n) else { return Err(Limit::Projection) };
+            total
+        },
+    };
+    let Some(static_visits) = visits(s, l, charged, writes) else {
         return Err(Limit::Projection);
     };
     // Name expansion retains the original, uncompressed declaration charge.
@@ -471,11 +485,19 @@ pub enum PrepareError {
     Lower(LowerError),
 }
 
+/// Work representation selected before lowering; never a proof of execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayPlan {
+    Enumerate,
+    Indexed,
+}
+
 /// Decoded inputs and their derived views. This is ordinary data, not a verdict.
 pub struct Prepared {
-    /// Total declared threads, charged before lowering and replay.
+    pub replay: ReplayPlan,
+    /// Actual declared threads, including on the non-enumerating path.
     pub threads: u64,
-    /// Includes label fetches, both taken and untaken branch instructions and Ret.
+    /// Fetches of the selected representation, including Ret and control flow.
     pub fetch_limit: usize,
     pub jumps: control::Table,
     /// Maximum cells for a separate all-output definedness check.
@@ -556,8 +578,24 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
         Ok(shape) => shape,
         Err(e) => return Err(PrepareError::Lower(e)),
     };
-    let (fetch_limit, max_cells) = match capacity(&contract, &shape, &launch, threads) {
-        Ok(n) => n,
+    let (replay, (fetch_limit, max_cells)) = match capacity(
+        &contract,
+        &shape,
+        &launch,
+        threads,
+        ReplayPlan::Enumerate,
+    ) {
+        Ok(n) => (ReplayPlan::Enumerate, n),
+        // One walk proves every coordinate, with one store per output.
+        // There is no fallback to an undercharged enumerating execution.
+        Err(Limit::Projection) if threads > 1 && threads <= 4294967296 && !shape.joint
+            && shape.shifts.is_empty() && !contract.math.outputs.is_empty()
+            && matches!(shape.stores_per_lane, Some(n) if n == contract.math.outputs.len()) => {
+            match capacity(&contract, &shape, &launch, 1, ReplayPlan::Indexed) {
+                Ok(n) => (ReplayPlan::Indexed, n),
+                Err(limit) => return Err(PrepareError::WorkLimit(limit)),
+            }
+        },
         Err(limit) => return Err(PrepareError::WorkLimit(limit)),
     };
     let (module, ptx) = match lower(&contract, &program, &launch) {
@@ -572,6 +610,7 @@ pub fn prepare(s: &[u8], p: &[u8], l: &[u8]) -> (res: Result<Prepared, PrepareEr
     }
     Ok(
         Prepared {
+            replay,
             threads,
             jumps,
             fetch_limit,
