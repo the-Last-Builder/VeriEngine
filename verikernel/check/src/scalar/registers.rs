@@ -11,6 +11,7 @@ use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
 
+mod maximum;
 mod rounded;
 
 verus! {
@@ -235,6 +236,16 @@ pub closed spec fn transfer(
                 after[dst_f.id as int] == before[b_f.id as int]
             }
         },
+        KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } => {
+            &&& writes(before, after, dst_f)
+            &&& initialized(before, lhs_f)
+            &&& initialized(before, rhs_f)
+            &&& maximum::correct(
+                before[lhs_f.id as int]->Some_0,
+                before[rhs_f.id as int]->Some_0,
+                after[dst_f.id as int]->Some_0,
+            )
+        },
         _ => rounded::transfer(before, after, inst),
     }
 }
@@ -267,6 +278,15 @@ pub fn step(addr: &address::AddrBank, bank: &mut Vec<Option<Float>>, inst: &Kern
                     },
                 ),
             )
+        },
+        KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } => {
+            let Some(a) = read(bank, *lhs_f) else {
+                return false;
+            };
+            let Some(b) = read(bank, *rhs_f) else {
+                return false;
+            };
+            (*dst_f, maximum::evaluate(a, b))
         },
         _ => return rounded::step(bank, inst),
     };
@@ -331,6 +351,26 @@ pub proof fn lemma_next(
                 );
             }
             (dst_f, spec_eval_selp_f32(pre, a_f32, b_f, pred)->Ok_0)
+        },
+        KernelInst::MaxF32 { dst_f, lhs_f, rhs_f } => {
+            let a = before[lhs_f.id as int]->Some_0;
+            let b = before[rhs_f.id as int]->Some_0;
+            lemma_read(before, old_at(s, inp), pre, v, lhs_f, a);
+            lemma_read(before, old_at(s, inp), pre, v, rhs_f, b);
+            maximum::lemma_word(
+                a,
+                b,
+                after[dst_f.id as int]->Some_0,
+                old_at(s, inp),
+                ctx,
+                pre,
+                v,
+                dst_f,
+                lhs_f,
+                rhs_f,
+            );
+            lemma_scalar_step(lines, ctx, pre, inst, dst_f, index);
+            (dst_f, spec_scalar_word(inst, ctx, pre)->Ok_0)
         },
         _ => {
             rounded::lemma_word(before, after, old_at(s, inp), ctx, pre, v, inst);

@@ -293,6 +293,7 @@ impl State {
             | KernelInst::AddRnF32 { .. }
             | KernelInst::SubRnF32 { .. }
             | KernelInst::MulRnF32 { .. }
+            | KernelInst::MaxF32 { .. }
             | KernelInst::FmaRnF32 { .. } => {
                 if !registers::step(&self.addr, &mut self.bank, inst) {
                     return Err(Stop::Float { pc });
