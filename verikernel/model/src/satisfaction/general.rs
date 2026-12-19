@@ -2103,7 +2103,8 @@ pub open spec fn cta_step_tma_service(
                     &&& (forall|ri: int|
                         0 <= ri < reads.len() ==> {
                             let e = #[trigger] reads[ri];
-                            !e.is_write && exists|ei: int|
+                            !e.is_write && e.bytes == Seq::new(w, |j: int| src_mem[e.addr + j])
+                                && exists|ei: int|
                                 0 <= ei < elems && inside(
                                     sh,
                                     #[trigger] tma_global_pos(
