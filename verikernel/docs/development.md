@@ -6,19 +6,28 @@ Run commands from the repository root; the root recipes and `./script/verify` us
 
 ## Gates and diagnostics
 
+Choose the **smallest sufficient CI tier** for your edit scope rather than running the full 5-root gate on narrow changes:
+
+| Tier | Edit scope / intent | Command | Typical time |
+|---|---|---|---|
+| **Tier 0** (inner edit loop) | Single Verus lemma/module | `script/verify exec just --justfile verikernel/Justfile focus-fn <pkg> <mod> <fn>` (or `focus <pkg> <mod>`) | `~5s` warm |
+| **Tier 0** (inner edit loop) | Fast TCB + ast-grep check (skipping 11-shard mutation suite) | `script/verify exec just --justfile verikernel/Justfile audit-fast` | `~1.5s` |
+| **Tier 0** (inner edit loop) | Fast formatting + TCB audit + Clippy across all crates | `script/verify exec just --justfile verikernel/Justfile preflight` | `~4.8s` warm |
+| **Tier 1** (single crate / shard) | Format + Clippy + CPU tests for one crate (no `nvcc`, no unrelated crates) | `script/verify exec just --justfile verikernel/Justfile check-pkg <pkg> [test_args...]` | `~3-12s` |
+| **Tier 1** (single crate / shard) | One isolated negative-control shard (`1..11`, `shard_N`, or `portable`) | `script/verify exec just --justfile verikernel/Justfile audit-negative-shard <shard>` | `~3-4s` |
+| **Tier 1** (single crate / shard) | One verified root under `-V spinoff-all --no-cheating` | `script/verify exec just --justfile verikernel/Justfile verify-pkg <root>` | `~20s-2m` warm |
+| **Tier 2** (pre-review / verifier) | Diff-aware minimal affected closure (`fmt` + `audit-fast` + affected `clippy`/`test`/`hw-harness`/`audit-negative`/`verify-pkg`) | `just check affected [base_ref]` (or `script/verify exec just --justfile verikernel/Justfile check-affected [base_ref]`) | `~2s-3m` |
+| **Tier 3** (clean-room release gate) | Full 5-root `--no-cheating` Verus + full 11-shard audit + hw-harness + all tests | `just check verikernel` (or `just audit verikernel` for full audit only) | `~6.5m` (`~29s` audit) |
+
+`just audit verikernel` runs the ast-grep rule self-tests, [the TCB audit script](../scripts/audit-tcb.sh), and the 11-shard negative-control suite (`rule-tests/audit-negative.sh` + `portable-rust.sh --assemble`). `just check verikernel` runs fail-fast (`fmt-check` -> `cargo-check` -> `audit` -> clean-room 5-root `verify` with `-V spinoff-all --no-cheating` on `verimath-model`, `verimath-check`, `verikernel-model`, `verikernel-format`, `verikernel-check`). No GPU is required; CPU tests use `ptxas` from the verification container for generated-PTX syntax and spill checks.
+
+Use the recipes, not ad-hoc `cargo verus` commands in a reused build directory. Cargo can report success without rerunning a proof after the selected module or `--no-cheating` flag changes. The release `verify` recipe always starts in an empty temporary target and checks all five roots in dependency order. `verify-pkg`, `focus`, and `focus-fn` keep unmodified dependencies warm in workspace-root `target/verus-verify` or `target/verus-focus` while always running `cargo clean -p <pkg>` on the requested crate so Cargo never skips re-verification across changed Verus arguments. `focus` and `focus-fn` also enforce a default `120s` timeout watchdog (`VERIKERNEL_FOCUS_TIMEOUT`) to catch Z3 `nlsat` stalls fast. Set `--log-dir` outside the temporary build if you need to retain verifier logs.
+
+`focus` and `focus-fn` are diagnostic shortcuts only. Verus does not combine module/function focus with `--no-cheating`, so a focused result cannot replace `verify-pkg` or the full `verify` gate:
+
 ```bash
-just audit verikernel
-just check verikernel
-```
-
-`just audit verikernel` runs the ast-grep rule self-tests and [the TCB audit script](../scripts/audit-tcb.sh). The audit checks the five verified roots, math and typed PTX authoring crates, CLI and two optional tools, the dependency graph, source rules and the generated `tools/ptx-dsl/PUBLIC_API.rs` header. `just check verikernel` runs full Verus/Z3 verification with `-V spinoff-all --no-cheating` on the five verified roots (`verimath-model`, `verimath-check`, `verikernel-model`, `verikernel-format`, `verikernel-check`), the audit, formatting checks, Clippy and CPU tests for the core crates and tools. No GPU is required; the CPU tests use `ptxas` from the verification container for generated-PTX syntax and spill checks.
-
-Use the recipes, not repeated `cargo verus` commands in a reused build directory. Cargo can report success without rerunning a proof after the selected module or even `--no-cheating` changes. Each gate starts in an empty temporary target and checks the roots in dependency order. Each `focus` invocation also starts clean. Set `--log-dir` outside the temporary build if you need to retain verifier logs.
-
-`focus` is a diagnostic shortcut only. Verus does not combine module focus with `--no-cheating`, so a focused result cannot replace the full verification:
-
-```bash
-./script/verify exec bash -lc 'cd verikernel && just focus verimath-model number'
+./script/verify exec just --justfile verikernel/Justfile focus verimath-model number
+./script/verify exec just --justfile verikernel/Justfile focus-fn verimath-model number lemma_rat_defs
 ```
 
 ## Ordinary Rust consumers

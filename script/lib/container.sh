@@ -183,6 +183,25 @@ common_mounts() {
     -v "$ROOT:/workspace"
     -v "$CARGO_CACHE/registry:/opt/veriengine/cargo/registry"
   )
+  # When running from a git worktree, mount the host git common dir read-only
+  # so diff-aware commands (`just check affected`, `git diff`) work inside containers.
+  if [[ -f "$ROOT/.git" ]]; then
+    local gitdir git_mount commondir
+    gitdir="$(sed -n 's/^gitdir:[[:space:]]*//p' "$ROOT/.git")"
+    if [[ -n "$gitdir" ]]; then
+      [[ "$gitdir" == /* ]] || gitdir="$ROOT/$gitdir"
+      git_mount="$gitdir"
+      if [[ -f "$gitdir/commondir" ]]; then
+        commondir="$(<"$gitdir/commondir")"
+        [[ "$commondir" == /* ]] || commondir="$gitdir/$commondir"
+        git_mount="$commondir"
+      fi
+      if [[ -d "$git_mount" ]]; then
+        git_mount="$(cd "$git_mount" && pwd)"
+        _out+=(-v "$git_mount:$git_mount:ro")
+      fi
+    fi
+  fi
   if [[ -d "$MODELS_ROOT" ]]; then
     _out+=(-v "$MODELS_ROOT:/models:ro")
   fi

@@ -61,6 +61,10 @@ vericache:
 verikernel:
     script/verify exec just --justfile verikernel/Justfile check
 
+# Diff-aware scoped VeriKernel gate: runs only affected formatting, audits, clippy/tests, and --no-cheating roots.
+affected base="dev/verikernel-ptx":
+    script/verify exec just --justfile verikernel/Justfile check-affected "{{base}}"
+
 # Compile the default verified VeriCache core crates without running proofs.
 cache:
     script/dev exec cargo check

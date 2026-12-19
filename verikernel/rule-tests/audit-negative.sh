@@ -463,6 +463,34 @@ shard_11() {
   reject_displaced_suite check/src effects_tests
 }
 
+all_shards=(shard_1 shard_2 shard_3 shard_4 shard_5 shard_6 shard_7 shard_8 shard_9 shard_10 shard_11)
+run_portable=0
+shards=()
+filtered=0
+if [[ $# -eq 0 ]]; then
+  run_portable=1
+  shards=("${all_shards[@]}")
+else
+  filtered=1
+  for arg in "$@"; do
+    case "$arg" in
+      portable|portable-rust)
+        run_portable=1
+        ;;
+      [1-9]|10|11)
+        shards+=("shard_$arg")
+        ;;
+      shard_[1-9]|shard_10|shard_11)
+        shards+=("$arg")
+        ;;
+      *)
+        echo "Unknown audit-negative shard '$arg'. Expected: 1..11, shard_1..shard_11, or portable" >&2
+        exit 2
+        ;;
+    esac
+  done
+fi
+
 # The retired local focus target may contain objects, never author sources.
 # First require success with inert objects in the exact exempt directory.
 # Then vary the file kind or the directory. Pruning every target/focus tree
@@ -478,15 +506,17 @@ touch "$base/verikernel/target/focus/debug/deps/libfixture."{so,a,o}
 )
 
 # Once the baseline audit passes, $base is frozen read-only: run the downstream
-# portable-rust assembly check and all isolated mutation shards concurrently.
-(
-  cd "$base/verikernel"
-  bash ./scripts/portable-rust.sh --assemble
-) >"$root_tmp/portable.log" 2>&1 &
-portable_pid=$!
-pids+=("$portable_pid")
+# portable-rust assembly check and selected isolated mutation shards concurrently.
+portable_pid=""
+if [[ $run_portable -eq 1 ]]; then
+  (
+    cd "$base/verikernel"
+    bash ./scripts/portable-rust.sh --assemble
+  ) >"$root_tmp/portable.log" 2>&1 &
+  portable_pid=$!
+  pids+=("$portable_pid")
+fi
 
-shards=(shard_1 shard_2 shard_3 shard_4 shard_5 shard_6 shard_7 shard_8 shard_9 shard_10 shard_11)
 shard_pids=()
 for name in "${shards[@]}"; do
   (
@@ -502,11 +532,13 @@ for name in "${shards[@]}"; do
 done
 
 failed=0
-if ! wait "$portable_pid"; then
-  cat "$root_tmp/portable.log" >&2
-  failed=1
-else
-  cat "$root_tmp/portable.log"
+if [[ -n $portable_pid ]]; then
+  if ! wait "$portable_pid"; then
+    cat "$root_tmp/portable.log" >&2
+    failed=1
+  else
+    cat "$root_tmp/portable.log"
+  fi
 fi
 
 for i in "${!shards[@]}"; do
@@ -522,4 +554,8 @@ pids=()
 if [[ $failed -ne 0 ]]; then
   exit 1
 fi
-echo 'TCB negative controls OK'
+if [[ $filtered -eq 1 ]]; then
+  echo "TCB negative controls OK (selected: $*)"
+else
+  echo 'TCB negative controls OK'
+fi

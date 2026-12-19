@@ -1,4 +1,17 @@
 # Run inside the pinned verification container, or use `just check verikernel` from the root.
+#
+# Smallest Sufficient CI routing (see verikernel/docs/development.md):
+#   Tier 0 (inner edit loop, <10s):
+#     - Verus proofs:   focus-fn <pkg> <mod> <fn> | focus <pkg> <mod> + audit-fast
+#     - Ordinary Rust:  check-pkg <pkg> [test_args...] + audit-fast
+#     - Fast preflight: preflight (fmt-check + audit-tcb.sh + clippy)
+#   Tier 1 (single-crate / single-shard, 3s-2m):
+#     - One verified root (--no-cheating): verify-pkg <root>
+#     - One audit negative shard:          audit-negative-shard <1..11|shard_N|portable>
+#   Tier 2 (diff-aware pre-review / verifier check):
+#     - Minimal affected closure:          check-affected [base_ref]  (root: just check affected)
+#   Tier 3 (full clean-room release gate):
+#     - Full 5-root gate:                  check                      (root: just check verikernel)
 
 verus_sources := "../verimath/model/src ../verimath/check/src model/src format/src check/src"
 rust_packages := "-p verimath -p verimath-macros -p verikernel -p verikernel-dsl -p verikernel-sim -p verikernel-cli"
@@ -74,9 +87,277 @@ focus-fn crate mod fn_name *args:
 audit-rules:
     ast-grep test --custom-languages allow --skip-snapshot-tests
 
+# Fast TCB + ast-grep gate (~1.6s): skips the 11-shard mutation suite in audit-negative.sh.
+audit-fast: audit-rules
+    ./scripts/audit-tcb.sh
+
+# Run one isolated negative-control shard (1..11, shard_1..shard_11, or portable).
+[positional-arguments]
+audit-negative-shard shard:
+    bash rule-tests/audit-negative.sh "$1"
+
 audit: audit-rules
     ./scripts/audit-tcb.sh
     bash rule-tests/audit-negative.sh
+
+# Verify one of the five verified roots under -V spinoff-all --no-cheating.
+# Reuses unmodified upstream verified roots in ../target/verus-verify while
+# always cleaning the requested root so Cargo never skips re-verification.
+[positional-arguments]
+verify-pkg pkg:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "$1" in
+        verimath-model|verimath-check|verikernel-model|verikernel-format|verikernel-check) ;;
+        *)
+            echo "Unknown verified root '$1'. Expected one of: verimath-model verimath-check verikernel-model verikernel-format verikernel-check" >&2
+            exit 2
+            ;;
+    esac
+    proof="${VERIKERNEL_VERIFY_TARGET:-../target/verus-verify}"
+    if [[ -f "$proof/CACHEDIR.TAG" ]]; then
+        cargo clean -q --offline --target-dir "$proof" -p "$1"
+    fi
+    set -x
+    cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p "$1" -- -V spinoff-all --no-cheating
+
+# Package-scoped fmt-check + clippy + cargo test (no nvcc, no unrelated crates).
+[positional-arguments]
+check-pkg pkg *test_args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "$1" in
+        verimath-model)    verus_dir="../verimath/model/src" ;;
+        verimath-check)    verus_dir="../verimath/check/src" ;;
+        verikernel-model)  verus_dir="model/src" ;;
+        verikernel-format) verus_dir="format/src" ;;
+        verikernel-check)  verus_dir="check/src" ;;
+        verimath|verimath-macros|verikernel|verikernel-dsl|verikernel-sim|verikernel-cli)
+            verus_dir=""
+            ;;
+        *)
+            echo "Unknown package '$1'. Expected one of: verimath-model verimath-check verikernel-model verikernel-format verikernel-check verimath verimath-macros verikernel verikernel-dsl verikernel-sim verikernel-cli" >&2
+            exit 2
+            ;;
+    esac
+    if [[ -n "$verus_dir" ]]; then
+        find "$verus_dir" -name '*.rs' -print0 | xargs -0 -r -P "$(nproc)" -n 2 verusfmt --check
+    else
+        cargo fmt -p "$1" -- --check
+    fi
+    cargo clippy --offline --locked -p "$1" --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
+    cargo test --offline --locked -p "$1" "${@:2}"
+
+# Diff-aware scoped gate: runs only affected fmt, audits, clippy/tests, and --no-cheating roots.
+check-affected base="dev/verikernel-ptx":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    python3 - "{{base}}" <<'PY'
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    base = sys.argv[1]
+    vk_dir = Path.cwd()
+    repo_root = vk_dir.parent
+
+    VERIFIED_ORDER = (
+        "verimath-model",
+        "verimath-check",
+        "verikernel-model",
+        "verikernel-format",
+        "verikernel-check",
+    )
+    VERIFIED_SRC = {
+        "verimath-model": "../verimath/model/src",
+        "verimath-check": "../verimath/check/src",
+        "verikernel-model": "model/src",
+        "verikernel-format": "format/src",
+        "verikernel-check": "check/src",
+    }
+    ALL_PKGS = (
+        *VERIFIED_ORDER,
+        "verimath",
+        "verimath-macros",
+        "verikernel",
+        "verikernel-dsl",
+        "verikernel-sim",
+        "verikernel-cli",
+    )
+    # Direct local dependency edges matching verikernel/scripts/audit-tcb.sh.
+    DEPS = {
+        "verimath-model": set(),
+        "verimath-check": {"verimath-model"},
+        "verikernel-model": {"verimath-model"},
+        "verikernel-format": {"verikernel-model", "verimath-model"},
+        "verikernel-check": {"verimath-model", "verimath-check", "verikernel-model", "verikernel-format"},
+        "verikernel-cli": {"verimath-model", "verikernel-model"},
+        "verikernel-dsl": set(),
+        "verikernel-sim": {"verikernel-model", "verikernel-dsl"},
+        "verimath": {"verimath-model", "verimath-macros"},
+        "verimath-macros": set(),
+        "verikernel": {"verimath", "verikernel-model", "verikernel-format"},
+    }
+    PREFIX_TO_PKG = (
+        ("verimath/model/", "verimath-model"),
+        ("verimath/check/", "verimath-check"),
+        ("verimath/api/", "verimath"),
+        ("verimath/macros/", "verimath-macros"),
+        ("verikernel/model/", "verikernel-model"),
+        ("verikernel/format/", "verikernel-format"),
+        ("verikernel/check/", "verikernel-check"),
+        ("verikernel/dsl/", "verikernel"),
+        ("verikernel/cli/", "verikernel-cli"),
+        ("tools/ptx-dsl/", "verikernel-dsl"),
+        ("tools/ptx-sim/", "verikernel-sim"),
+    )
+    AUDIT_NEGATIVE_EXACT = {
+        "Cargo.toml",
+        "Cargo.lock",
+        "Justfile",
+        "verikernel/Justfile",
+        "verikernel/sgconfig.yml",
+        "verikernel/check/src/lib.rs",
+        "verikernel/check/src/reduction.rs",
+        "verikernel/check/src/lifting.rs",
+        "verikernel/check/src/ir_aux.rs",
+        "verikernel/check/src/effects_tests.rs",
+        "verimath/check/src/lib.rs",
+        "verimath/check/src/opspec_proof_tests.rs",
+        "verimath/check/src/numerics/mod.rs",
+    }
+    AUDIT_NEGATIVE_PREFIXES = (
+        "just/",
+        "verikernel/rules/",
+        "verikernel/rule-tests/",
+        "verikernel/scripts/",
+        "verikernel/check/src/effects_tests/",
+        "verimath/api/tests/attention/",
+    )
+
+    def run(cmd, cwd=vk_dir):
+        subprocess.run(cmd, cwd=cwd, check=True)
+
+    def git_lines(*args):
+        proc = subprocess.run(
+            ["git", "-c", "safe.directory=*", *args],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+            sys.exit(proc.returncode)
+        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+    override = os.environ.get("VERIKERNEL_AFFECTED_FILES")
+    if override is not None:
+        changed = sorted({line.strip() for line in override.splitlines() if line.strip()})
+    else:
+        git_lines("rev-parse", "--verify", f"{base}^" + "{commit}")
+        changed = sorted(
+            set(git_lines("diff", "--name-only", f"{base}...HEAD"))
+            | set(git_lines("diff", "--cached", "--name-only"))
+            | set(git_lines("diff", "--name-only"))
+            | set(git_lines("ls-files", "--others", "--exclude-standard"))
+        )
+
+    touched_pkgs = set()
+    need_hw = False
+    need_negative = False
+    need_consumer_fmt = False
+    workspace_manifest_changed = False
+
+    for path in changed:
+        if path in ("Cargo.toml", "Cargo.lock"):
+            workspace_manifest_changed = True
+            need_negative = True
+        if path in AUDIT_NEGATIVE_EXACT or path.startswith(AUDIT_NEGATIVE_PREFIXES):
+            need_negative = True
+        if path.endswith("/Cargo.toml") or path.endswith("/clippy.toml"):
+            need_negative = True
+        if path.startswith("verikernel/scripts/consumer/"):
+            need_consumer_fmt = True
+        if path.startswith(("tools/ptx-sim/", "tools/ptx-dsl/", "verikernel/dsl/")):
+            need_hw = True
+        for prefix, pkg in PREFIX_TO_PKG:
+            if path.startswith(prefix):
+                touched_pkgs.add(pkg)
+                break
+
+    if workspace_manifest_changed:
+        affected_pkgs = set(ALL_PKGS)
+        affected_verified = list(VERIFIED_ORDER)
+    else:
+        affected_pkgs = set(touched_pkgs)
+        changed_closure = True
+        while changed_closure:
+            changed_closure = False
+            for pkg, deps in DEPS.items():
+                if pkg not in affected_pkgs and (deps & affected_pkgs):
+                    affected_pkgs.add(pkg)
+                    changed_closure = True
+        affected_verified = [p for p in VERIFIED_ORDER if p in affected_pkgs]
+
+    ordered_affected = [p for p in ALL_PKGS if p in affected_pkgs]
+    fmt_verus = [p for p in VERIFIED_ORDER if p in touched_pkgs]
+    fmt_rust = [p for p in ALL_PKGS if p not in VERIFIED_SRC and p in touched_pkgs]
+
+    fmt_desc = fmt_verus + fmt_rust + (["consumer"] if need_consumer_fmt else [])
+    print(
+        f"check-affected plan ({len(changed)} paths vs {base}): "
+        f"audit-fast, "
+        f"fmt={fmt_desc or ['none']}, "
+        f"clippy+test={ordered_affected or ['none']}, "
+        f"hw-harness={'yes' if need_hw else 'no'}, "
+        f"audit-negative={'yes' if need_negative else 'no'}, "
+        f"verify-pkg={affected_verified or ['none']}",
+        flush=True,
+    )
+
+    # 1. Scoped formatting checks (fail-fast).
+    if fmt_verus:
+        dirs = [VERIFIED_SRC[p] for p in fmt_verus]
+        run(["bash", "-euo", "pipefail", "-c",
+             'find "$@" -name "*.rs" -print0 | xargs -0 -r -P "$(nproc)" -n 2 verusfmt --check',
+             "_", *dirs])
+    if fmt_rust:
+        cmd = ["cargo", "fmt"]
+        for p in fmt_rust:
+            cmd.extend(["-p", p])
+        cmd.extend(["--", "--check"])
+        run(cmd)
+    if need_consumer_fmt:
+        run(["rustfmt", "--edition", "2024", "--check", "scripts/consumer/main.rs"])
+
+    # 2. Always run fast TCB + ast-grep audit (~1.6s).
+    run(["just", "--justfile", "Justfile", "audit-fast"])
+
+    # 3. Scoped Clippy + CPU tests on affected package closure only.
+    if ordered_affected:
+        pkg_flags = []
+        for p in ordered_affected:
+            pkg_flags.extend(["-p", p])
+        run([
+            "cargo", "clippy", "--offline", "--locked", *pkg_flags,
+            "--all-targets", "--no-deps", "--",
+            "-D", "warnings", "-D", "clippy::disallowed_types", "-D", "clippy::disallowed_methods",
+        ])
+        run(["cargo", "test", "--offline", "--locked", *pkg_flags])
+
+    # 4. Hardware harness only when ptx-sim / ptx-dsl / verikernel/dsl changed.
+    if need_hw:
+        run(["just", "--justfile", "Justfile", "check-hw-harness"])
+
+    # 5. Full negative-control suite only when audit/manifest/public-API boundaries changed.
+    if need_negative:
+        run(["bash", "rule-tests/audit-negative.sh"])
+
+    # 6. Scoped --no-cheating verification ONLY for affected verified roots in topological order.
+    for root in affected_verified:
+        run(["just", "--justfile", "Justfile", "verify-pkg", root])
+    PY
 
 fmt:
     #!/usr/bin/env bash
