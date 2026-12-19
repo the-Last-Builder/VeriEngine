@@ -121,7 +121,7 @@ pub proof fn lemma_cell(
         )
     } by {
         crate::model_proofs::warp::product::lemma_term(inst, pre, packed, row, col, k, k);
-        verimath_model::analysis::ring::lemma_mul_points(
+        verimath_check::model_proofs::analysis::ring::lemma_mul_points(
             affine::eval(a[k].ideal, at),
             affine::eval(b[k].ideal, at),
         );
@@ -129,7 +129,7 @@ pub proof fn lemma_cell(
         values::lemma_source(bank, pre, packed, at, b_r2, b_slot(k, col), b[k]);
     }
     assert(tensor::operands(a, b, c, at, dot));
-    quantity::lemma_sum_points(
+    verimath_check::model_proofs::opspec::quantity::lemma_sum_points(
         affine::eval(c.ideal, at),
         16,
         |k: int| exact(affine::eval(a[k].ideal, at)).times(exact(affine::eval(b[k].ideal, at))),

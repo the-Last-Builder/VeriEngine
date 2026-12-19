@@ -208,7 +208,7 @@ proof fn lemma_fma_observation(
     let end = spec_trace_state_after(lines, ctx, init, 7);
     let t = Storage::F32;
     let x = t.decode(old_bits(inp, 0, seq![0int]));
-    verimath_model::analysis::limits::lemma_point_order(
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(
         x * t.decode(0x3f800000) + t.decode(addend as int),
         x + two(-24),
     );

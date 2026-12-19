@@ -18,6 +18,7 @@ use verikernel_model::machine::*;
 use verikernel_model::operational::{scalar::*, *};
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::domain::*;
+use verimath_check::model_proofs::opspec::grouped::*;
 use verimath_model::analysis::{addition, ring, *};
 use verimath_model::opspec::expr::inner_product::indexed;
 use verimath_model::opspec::expr::weighted::application::grouped::{score, *};
@@ -1152,10 +1153,16 @@ proof fn lemma_inner_dot_fma_latch(
         let ql = (xs.left)(d);
         let kr = (xs.right)(d);
         assert(xs.prefix(0, d + 1).x == xs.prefix(0, d).x + ql * kr);
-        ring::lemma_mul_points(ql, kr);
-        ring::lemma_mul_points(kr, ql);
-        addition::lemma_add_points(ql * kr, xs.prefix(0, d).x);
-        addition::lemma_add_points(kr * ql, xs.prefix(0, d).x);
+        verimath_check::model_proofs::analysis::ring::lemma_mul_points(ql, kr);
+        verimath_check::model_proofs::analysis::ring::lemma_mul_points(kr, ql);
+        verimath_check::model_proofs::analysis::addition::lemma_add_points(
+            ql * kr,
+            xs.prefix(0, d).x,
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add_points(
+            kr * ql,
+            xs.prefix(0, d).x,
+        );
         assert(kr * ql + xs.prefix(0, d).x == xs.prefix(0, d).x + ql * kr) by (nonlinear_arith);
     }
     lemma_step_scalar_arith(

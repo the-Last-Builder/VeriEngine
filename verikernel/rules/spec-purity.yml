@@ -1,18 +1,19 @@
 id: spec-purity
 language: verus
 severity: error
-message: "Specifications allow data and verified spec/proof functions only, including under cfg."
+message: "Specifications allow data and pure declarative spec functions only (no proof or exec functions), including under cfg."
 # Apply to both VeriMath and VeriKernel models before cfg
-# selection. A spec function defines mathematical meaning; a proof function
-# establishes facts about it. An unmarked fn is executable even inside
-# verus!, so rejecting only an explicit exec keyword would be insufficient.
+# selection. Models are pure declarative specifications: every function must
+# carry the explicit `spec` mode (all proof lemmas live in the checker crates).
+# An unmarked fn is executable even inside verus!, so rejecting only an
+# explicit exec keyword would be insufficient.
 rule:
   any:
     - kind: function_item
       not:
         has:
           kind: function_mode
-          regex: '^(spec|proof)$'
+          regex: '^spec$'
     - kind: function_signature_item
     - kind: function_modifiers
     # A function-only check misses computations in initializers. Inside a

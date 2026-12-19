@@ -304,13 +304,18 @@ shard_4() {
 }
 
 shard_5() {
-  # Even disconnected, hidden and cfg-disabled files must be scanned.
+  # Even disconnected, hidden and cfg-disabled files must be scanned, and both
+  # declarative models must reject proof functions as well as executable code.
   echo '#[cfg(test)] mod inject { fn run() {} }' >../verimath/model/src/.hidden.rs
   reject 'spec-purity'
   echo 'verus! { #[cfg(verus_only)] pub exec fn hidden() {} }' >../verimath/model/src/.hidden.rs
   reject 'spec-purity'
+  echo 'verus! { pub proof fn lemma_injected() {} }' >../verimath/model/src/.hidden.rs
+  reject 'spec-purity'
   rm ../verimath/model/src/.hidden.rs
   echo 'verus! { pub fn hidden() {} }' >model/src/.hidden.rs
+  reject 'spec-purity'
+  echo 'verus! { pub proof fn lemma_injected() {} }' >model/src/.hidden.rs
   reject 'spec-purity'
   rm model/src/.hidden.rs
   for dir in ../verimath/check format check; do

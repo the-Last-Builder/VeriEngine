@@ -524,7 +524,20 @@ python3 dsl/gen_dsl_api.py check ..
 # or that the numerical profiles describe the device.
 printf '\nHuman-Auditable TCB Summary (Rust source lines, including comments and blanks)\n'
 for dir in "${specs[@]/%//src}"; do
-  lines="$(find "$dir" -type f -name '*.rs' -exec cat {} + | wc -l)"
-  printf '  Specification   %-28s %6d\n' "$dir" "$lines"
+  read -r lines files digest < <(python3 - "$dir" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+rs_files = sorted(root.rglob("*.rs"), key=lambda p: p.relative_to(root).as_posix())
+h = hashlib.sha256()
+lines = 0
+for p in rs_files:
+    rel = p.relative_to(root).as_posix().encode("utf-8")
+    data = p.read_bytes()
+    lines += data.count(b"\n")
+    h.update(rel + b"\0" + str(len(data)).encode("ascii") + b"\0" + data + b"\0")
+print(lines, len(rs_files), h.hexdigest())
+PY
+  )
+  printf '  Specification   %-28s %6d lines  %3d files  sha256:%s\n' "$dir" "$lines" "$files" "$digest"
 done
 echo 'TCB audit OK: five verified roots, two declarative models, isolated authors, CLI and simulator.'

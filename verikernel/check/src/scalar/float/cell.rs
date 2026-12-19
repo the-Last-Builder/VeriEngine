@@ -64,7 +64,7 @@ proof fn midpoint(arch: TargetArch) {
     let wide = lemma_widen(arch, r, at, 0x3f80, Some(Cut::point(x)));
     assert(wide == 0x3f800000);
     assert(models(r, at, 0x3f800000, Some(Cut::point(x))));
-    verimath_model::analysis::limits::lemma_point_order(x, 1real);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(x, 1real);
     assert(!models(r, at, 0x3f800000, Some(Cut::point(1real))));
 }
 

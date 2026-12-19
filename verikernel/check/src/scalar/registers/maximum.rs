@@ -1,5 +1,6 @@
 //! An affine winner must be proved for the ideals, not inferred from the words.
 use super::*;
+use verimath_check::model_proofs::opspec::value::*;
 use verimath_check::numerics::exact;
 use verimath_model::analysis::Cut;
 use verimath_model::opspec::value::*;
@@ -189,7 +190,7 @@ pub(super) proof fn lemma_word(
     let y = affine::eval(b.ideal, at);
     assert(abs(x) <= radius(a) && abs(y) <= radius(b));
     assert(affine::eval(r.ideal, at) == max(x, y));
-    verimath_model::analysis::limits::lemma_point_order(x, y);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(x, y);
     lemma_nonexpansive(Storage::F32.decode(i), Storage::F32.decode(j), x, y);
 }
 

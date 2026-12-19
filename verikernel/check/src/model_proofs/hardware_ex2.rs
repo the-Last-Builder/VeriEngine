@@ -4,6 +4,9 @@ pub mod ex2 {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::opspec::value::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::addition;
     use verimath_model::analysis::exponential;
@@ -32,7 +35,7 @@ pub proof fn lemma_ideal(x: SpecRat)
         ideal(x).above(0real),
         ideal(x).nonnegative(),
 {
-    analysis::lemma_point(rat_real(x));
+    verimath_check::model_proofs::analysis::lemma_point(rat_real(x));
     crate::model_proofs::hardware_ex2::base::lemma_exp2(Cut::point(rat_real(x)));
 }
 
@@ -64,21 +67,21 @@ pub(crate) proof fn scale_bracket(z: Cut, lo: real, hi: real, k: real, q: real)
         hi * k < q ==> !Cut::point(q).le(z.mul(Cut::point(k))),
         q < lo * k ==> !z.mul(Cut::point(k)).le(Cut::point(q)),
 {
-    analysis::lemma_point(lo);
-    analysis::lemma_point(hi);
-    analysis::lemma_point(k);
-    limits::lemma_point_order(0real, k);
-    limits::lemma_endpoints(z, lo);
-    limits::lemma_endpoints(z, hi);
+    verimath_check::model_proofs::analysis::lemma_point(lo);
+    verimath_check::model_proofs::analysis::lemma_point(hi);
+    verimath_check::model_proofs::analysis::lemma_point(k);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(0real, k);
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(z, lo);
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(z, hi);
     let c = Cut::point(k);
-    ring::lemma_mul_order(Cut::point(lo), z, c);
-    ring::lemma_mul_order(z, Cut::point(hi), c);
-    ring::lemma_mul_points(lo, k);
-    ring::lemma_mul_points(hi, k);
-    limits::lemma_point_order(hi * k, q);
-    limits::lemma_point_order(q, lo * k);
-    limits::lemma_point_order(q, hi * k);
-    limits::lemma_point_order(lo * k, q);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(Cut::point(lo), z, c);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(z, Cut::point(hi), c);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(lo, k);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(hi, k);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(hi * k, q);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(q, lo * k);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(q, hi * k);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(lo * k, q);
 }
 
 } // verus!
@@ -89,6 +92,9 @@ pub mod base {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::opspec::value::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::addition;
     use verimath_model::analysis::exponential;
@@ -118,10 +124,10 @@ pub proof fn lemma_exp2(x: Cut)
         exp2(x).above(0real),
         exp2(x).nonnegative(),
 {
-    analysis::lemma_point(2real);
-    logarithm::lemma_log_wf(Cut::point(2real));
-    ring::lemma_mul(x, Cut::point(2real).log());
-    exponential::lemma_exp(x.mul(Cut::point(2real).log()));
+    verimath_check::model_proofs::analysis::lemma_point(2real);
+    verimath_check::model_proofs::analysis::logarithm::lemma_log_wf(Cut::point(2real));
+    verimath_check::model_proofs::analysis::ring::lemma_mul(x, Cut::point(2real).log());
+    verimath_check::model_proofs::analysis::exponential::lemma_exp(x.mul(Cut::point(2real).log()));
 }
 
 pub proof fn lemma_change_base(x: Cut)
@@ -145,19 +151,19 @@ pub proof fn lemma_change_base(x: Cut)
 {
     let two = Cut::point(2real);
     let l = two.log();
-    analysis::lemma_point(2real);
-    logarithm::lemma_log_wf(two);
-    logarithm::lemma_log_above(two, 0real);
-    exponential::lemma_exp_zero();
-    limits::lemma_point_order(2real, 1real);
-    positive::lemma_reciprocal(l);
-    limits::lemma_endpoints(l, 0real);
-    limits::lemma_endpoints(l.reciprocal(), 0real);
-    ring::lemma_mul(l, l.reciprocal());
-    ring::lemma_mul(x, l.reciprocal());
-    ring::lemma_mul_assoc(x, l.reciprocal(), l);
-    ring::lemma_mul_one(x);
-    exponential::lemma_exp(x);
+    verimath_check::model_proofs::analysis::lemma_point(2real);
+    verimath_check::model_proofs::analysis::logarithm::lemma_log_wf(two);
+    verimath_check::model_proofs::analysis::logarithm::lemma_log_above(two, 0real);
+    verimath_check::model_proofs::analysis::exponential::lemma_exp_zero();
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(2real, 1real);
+    verimath_check::model_proofs::analysis::positive::lemma_reciprocal(l);
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(l, 0real);
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(l.reciprocal(), 0real);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(l, l.reciprocal());
+    verimath_check::model_proofs::analysis::ring::lemma_mul(x, l.reciprocal());
+    verimath_check::model_proofs::analysis::ring::lemma_mul_assoc(x, l.reciprocal(), l);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_one(x);
+    verimath_check::model_proofs::analysis::exponential::lemma_exp(x);
 }
 
 pub proof fn lemma_scaled_difference(score: Cut, shift: Cut)
@@ -178,7 +184,7 @@ pub proof fn lemma_scaled_difference(score: Cut, shift: Cut)
             &&& d.exp().nonnegative()
         }),
 {
-    addition::lemma_sub(score, shift);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(score, shift);
     lemma_change_base(score.sub(shift));
 }
 
@@ -196,6 +202,9 @@ pub mod existence {
     use verikernel_model::ir::FlatPtxLine;
     use verikernel_model::launch::TargetArch;
     use verikernel_model::operational::*;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::opspec::value::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::addition;
     use verimath_model::analysis::exponential;
@@ -302,7 +311,7 @@ pub(crate) proof fn normal(z: Cut, e: int) -> (word: int)
     let d = two(e - 23);
     let k = limits::grid_index(z, n);
     let lo = limits::approximation(z, n);
-    limits::lemma_approximation(z, n);
+    verimath_check::model_proofs::analysis::limits::lemma_approximation(z, n);
     lemma_two_shift(e - 23, 23);
     lemma_scale(e);
     reveal(vstd::arithmetic::power::pow);
@@ -506,9 +515,9 @@ pub proof fn lemma_nonpositive(arch: TargetArch, a: int) -> (word: int)
     };
     if rem == 0 {
         integral(e);
-        analysis::lemma_point(two(e));
-        limits::lemma_point_order(two(e), two(e + 1));
-        limits::lemma_point_order(two(e), two(-126));
+        verimath_check::model_proofs::analysis::lemma_point(two(e));
+        verimath_check::model_proofs::analysis::limits::lemma_point_order(two(e), two(e + 1));
+        verimath_check::model_proofs::analysis::limits::lemma_point_order(two(e), two(-126));
     } else {
         fractional(x);
     }
@@ -542,12 +551,14 @@ pub mod integer {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::opspec::value::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::addition;
     use verimath_model::analysis::exponential;
     use verimath_model::analysis::limits;
     use verimath_model::analysis::logarithm;
-    use verimath_model::analysis::multiplication;
     use verimath_model::analysis::positive;
     use verimath_model::analysis::ring;
     use verimath_model::analysis::root;
@@ -573,33 +584,37 @@ pub(crate) proof fn exact_power(e: int)
 {
     let t = Cut::point(2real);
     let l = t.log();
-    analysis::lemma_point(2real);
-    logarithm::lemma_exp_log(t);
+    verimath_check::model_proofs::analysis::lemma_point(2real);
+    verimath_check::model_proofs::analysis::logarithm::lemma_exp_log(t);
     if e == 0 {
-        ring::lemma_mul_zero(l);
-        exponential::lemma_exp_zero();
+        verimath_check::model_proofs::analysis::ring::lemma_mul_zero(l);
+        verimath_check::model_proofs::analysis::exponential::lemma_exp_zero();
         reveal(vstd::arithmetic::power::pow);
         assert(two(0) == 1real) by (compute);
     } else {
         exact_power(e + 1);
         let x = Cut::point(e as real);
         let one = Cut::point(1real);
-        analysis::lemma_point(e as real);
-        analysis::lemma_point(1real);
-        addition::lemma_add_points(e as real, 1real);
-        analysis::lemma_point(e as real + 1real);
-        ring::lemma_mul(x.add(one), l);
-        ring::lemma_mul(x, l);
-        ring::lemma_distributive(l, x, one);
-        ring::lemma_mul_one(l);
-        exponential::lemma_exp(x.mul(l));
-        exponential::lemma_exp_add(x.mul(l), l);
+        verimath_check::model_proofs::analysis::lemma_point(e as real);
+        verimath_check::model_proofs::analysis::lemma_point(1real);
+        verimath_check::model_proofs::analysis::addition::lemma_add_points(e as real, 1real);
+        verimath_check::model_proofs::analysis::lemma_point(e as real + 1real);
+        verimath_check::model_proofs::analysis::ring::lemma_mul(x.add(one), l);
+        verimath_check::model_proofs::analysis::ring::lemma_mul(x, l);
+        verimath_check::model_proofs::analysis::ring::lemma_distributive(l, x, one);
+        verimath_check::model_proofs::analysis::ring::lemma_mul_one(l);
+        verimath_check::model_proofs::analysis::exponential::lemma_exp(x.mul(l));
+        verimath_check::model_proofs::analysis::exponential::lemma_exp_add(x.mul(l), l);
         assert(exp2(x).product(t) == Cut::point(two(e + 1)));
         lemma_scale(e);
-        analysis::lemma_point(two(e));
-        limits::lemma_point_order(0real, two(e));
-        multiplication::lemma_product_points(two(e), 2real);
-        multiplication::lemma_product_cancel(exp2(x), Cut::point(two(e)), t);
+        verimath_check::model_proofs::analysis::lemma_point(two(e));
+        verimath_check::model_proofs::analysis::limits::lemma_point_order(0real, two(e));
+        verimath_check::model_proofs::analysis::multiplication::lemma_product_points(two(e), 2real);
+        verimath_check::model_proofs::analysis::multiplication::lemma_product_cancel(
+            exp2(x),
+            Cut::point(two(e)),
+            t,
+        );
     }
 }
 

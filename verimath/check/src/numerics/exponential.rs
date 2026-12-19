@@ -1,7 +1,13 @@
 //! Finite, outward-rounded enclosures of the nonnegative cut exponential.
 use super::dyadic::*;
 use super::rat::*;
-use verimath_model::analysis::exponential::*;
+use crate::model_proofs::analysis::cut as cut_proofs;
+use crate::model_proofs::analysis::exponential::*;
+use crate::model_proofs::analysis::series as series_proofs;
+use crate::model_proofs::number as number_proofs;
+use crate::model_proofs::opspec::exponential as exp_proofs;
+use crate::model_proofs::opspec::value as value_proofs;
+use crate::model_proofs::rounding as rounding_proofs;
 use verimath_model::analysis::series::*;
 use verimath_model::analysis::*;
 use verimath_model::opspec::semantics::*;
@@ -47,12 +53,12 @@ fn add(a: CoreDy, b: CoreDy, up: bool) -> (res: Option<CoreDy>)
         if let Some(r) = sum {
             lemma_dy_to_rat_wf(a);
             lemma_dy_to_rat_wf(b);
-            lemma_rat_add(dy_to_rat(a), dy_to_rat(b));
+            rounding_proofs::lemma_rat_add(dy_to_rat(a), dy_to_rat(b));
             let s = rat_add(dy_to_rat(a), dy_to_rat(b));
             if up {
-                lemma_rat_compare(s, dy_to_rat(r));
+                rounding_proofs::lemma_rat_compare(s, dy_to_rat(r));
             } else {
-                lemma_rat_compare(dy_to_rat(r), s);
+                rounding_proofs::lemma_rat_compare(dy_to_rat(r), s);
             }
         }
     }
@@ -73,7 +79,7 @@ proof fn lemma_step(x: real, k: nat, prev: real, product: real, next: real, up: 
         poly(x, k) == poly(x, (k - 1) as nat) + term(x, k),
 {
     let p = (k - 1) as nat;
-    series_denominators_positive(p);
+    value_proofs::series_denominators_positive(p);
     let a = pow(x, p);
     let b = factorial(p);
     let n = k as real;
@@ -138,16 +144,16 @@ fn next_term(x: CoreDy, prev: CoreDy, k: i64, up: bool) -> (res: Option<CoreDy>)
         if let Some(r) = quotient {
             lemma_dy_to_rat_wf(x);
             lemma_dy_to_rat_wf(prev);
-            lemma_rat_mul(dy_to_rat(x), dy_to_rat(prev));
-            lemma_rat_mul(dy_to_rat(r), dy_to_rat(d));
+            rounding_proofs::lemma_rat_mul(dy_to_rat(x), dy_to_rat(prev));
+            rounding_proofs::lemma_rat_mul(dy_to_rat(r), dy_to_rat(d));
             let exact = rat_mul(dy_to_rat(x), dy_to_rat(prev));
             let scaled = rat_mul(dy_to_rat(r), dy_to_rat(d));
             if up {
-                lemma_rat_compare(exact, dy_to_rat(p));
-                lemma_rat_compare(dy_to_rat(p), scaled);
+                rounding_proofs::lemma_rat_compare(exact, dy_to_rat(p));
+                rounding_proofs::lemma_rat_compare(dy_to_rat(p), scaled);
             } else {
-                lemma_rat_compare(dy_to_rat(p), exact);
-                lemma_rat_compare(scaled, dy_to_rat(p));
+                rounding_proofs::lemma_rat_compare(dy_to_rat(p), exact);
+                rounding_proofs::lemma_rat_compare(scaled, dy_to_rat(p));
             }
             lemma_integer(dy_to_rat(d));
             assert(real_dy(d) == k as real);
@@ -174,7 +180,7 @@ fn endpoint(x: CoreDy, degree: u32, up: bool) -> (res: Option<CoreDy>)
     let mut sum = t;
     let mut i = 0u32;
     proof {
-        lemma_linear_terms(real_dy(x));
+        series_proofs::lemma_linear_terms(real_dy(x));
         assert(term(real_dy(x), 0) == 1real);
     }
     while i < degree
@@ -220,9 +226,9 @@ fn tail_supported(x: CoreDy, degree: u32) -> (ok: bool)
     let limit = CoreDy { m: degree as i128 + 2, e: -1 };
     proof {
         lemma_dy_to_rat_wf(x);
-        lemma_dy_to_rat_def(limit);
+        number_proofs::lemma_dy_to_rat_def(limit);
         lemma2_to64();
-        lemma_rat_compare(dy_to_rat(x), dy_to_rat(limit));
+        rounding_proofs::lemma_rat_compare(dy_to_rat(x), dy_to_rat(limit));
         assert(real_dy(limit) == (degree + 2) as real / 2real);
     }
     dy_le(x, limit)
@@ -266,19 +272,19 @@ pub(super) fn exp_reciprocal_bound(d: CoreDy, degree: u32, up: bool) -> (res: Op
         lemma_dy_nonneg_iff(d);
         lemma_integer(rat_zero());
         lemma_integer(rat_one());
-        lemma_rat_compare(rat_zero(), dy_to_rat(d));
-        lemma_rat_compare(rat_zero(), dy_to_rat(t));
-        lemma_rat_mul(dy_to_rat(t), dy_to_rat(d));
+        rounding_proofs::lemma_rat_compare(rat_zero(), dy_to_rat(d));
+        rounding_proofs::lemma_rat_compare(rat_zero(), dy_to_rat(t));
+        rounding_proofs::lemma_rat_mul(dy_to_rat(t), dy_to_rat(d));
         let scaled = rat_mul(dy_to_rat(t), dy_to_rat(d));
         if up {
-            lemma_rat_compare(rat_one(), scaled);
+            rounding_proofs::lemma_rat_compare(rat_one(), scaled);
             assert(1real / a <= q) by (nonlinear_arith)
                 requires
                     a > 0real,
                     1real <= q * a,
             ;
         } else {
-            lemma_rat_compare(scaled, rat_one());
+            rounding_proofs::lemma_rat_compare(scaled, rat_one());
             assert(q <= 1real / a) by (nonlinear_arith)
                 requires
                     a > 0real,
@@ -290,17 +296,17 @@ pub(super) fn exp_reciprocal_bound(d: CoreDy, degree: u32, up: bool) -> (res: Op
     proof {
         if let Some(r) = res {
             let x = Cut::point(1real / a);
-            lemma_point(1real / a);
+            cut_proofs::lemma_point(1real / a);
             assert(1real / a > 0real) by (nonlinear_arith)
                 requires
                     a > 0real,
             ;
             lemma_exp(x);
             if up {
-                lemma_series_upper(x, q, degree as nat);
+                series_proofs::lemma_series_upper(x, q, degree as nat);
                 assert(!Cut::point(upper(q, degree as nat)).above(real_dy(r)));
             } else {
-                lemma_series_lower(x, q, degree as nat);
+                series_proofs::lemma_series_lower(x, q, degree as nat);
                 if x.exp().below(real_dy(r)) {
                     let p = choose|p: real| p < real_dy(r) && !x.exp().above(p);
                     assert(Cut::point(poly(q, degree as nat)).above(p));
@@ -328,7 +334,7 @@ proof fn lemma_enclose(x: Cut, a: real, b: real, n: nat, lo: real, hi: real)
     assert forall|q: real| Cut::point(0real).above(q) implies #[trigger] x.above(q) by {
         assert(q < a);
     }
-    lemma_exp_bounds(x, a, b, n);
+    series_proofs::lemma_exp_bounds(x, a, b, n);
     let y = x.exp_nonnegative();
     if y.below(lo) {
         let q = choose|q: real| q < lo && !y.above(q);
@@ -370,8 +376,8 @@ pub fn exp_bounds(input: CoreValueRange, degree: u32) -> (res: Option<CoreValueR
         lemma_dy_nonneg_iff(input.lo);
         lemma_dy_to_rat_wf(input.hi);
         lemma_integer(rat_zero());
-        lemma_rat_compare(rat_zero(), dy_to_rat(input.lo));
-        lemma_rat_compare(dy_to_rat(input.lo), dy_to_rat(input.hi));
+        rounding_proofs::lemma_rat_compare(rat_zero(), dy_to_rat(input.lo));
+        rounding_proofs::lemma_rat_compare(dy_to_rat(input.lo), dy_to_rat(input.hi));
         assert(0real <= a <= b);
     }
     let lower = match endpoint(input.lo, degree, false) {
@@ -386,9 +392,9 @@ pub fn exp_bounds(input: CoreValueRange, degree: u32) -> (res: Option<CoreValueR
     };
     proof {
         lemma_integer(dy_to_rat(one));
-        lemma_rat_compare(dy_to_rat(one), dy_to_rat(lo));
-        poly_monotone(a, b, n, n);
-        poly_tail(b, n, n);
+        rounding_proofs::lemma_rat_compare(dy_to_rat(one), dy_to_rat(lo));
+        exp_proofs::poly_monotone(a, b, n, n);
+        exp_proofs::poly_tail(b, n, n);
         assert forall|x: Cut| x.wf() && !x.below(a) && !x.above(b) implies {
             let y = #[trigger] x.exp_nonnegative();
             &&& y.wf()

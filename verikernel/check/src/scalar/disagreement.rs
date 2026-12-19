@@ -62,7 +62,7 @@ fn zero_source(s: &OpSpec, v: Affine) -> (ok: bool)
             lemma_vector_shape(s, &inp, b as int);
             lemma_vector_index(s, &inp, b as int, c.index as int);
             assert(old_bits(&inp, b as int, seq![c.index as int]) == 0);
-            verimath_model::rounding::lemma_zero(false);
+            verimath_check::model_proofs::rounding::lemma_zero(false);
             assert(old_at(s, &inp)(c) == 0real);
             assert(real_dy(v.scale) * 0real == 0real) by (nonlinear_arith);
         }
@@ -168,7 +168,7 @@ pub proof fn lemma_failure(
         assert(readable_buffer(s, b));
     }
     image::lemma_value(s, &inp, l.params@, ctx, init, state, v, w, f, c, x);
-    verimath_model::analysis::limits::lemma_point_order(
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(
         affine::eval(x.ideal, old_at(s, &inp)),
         value_to_number(r).x,
     );

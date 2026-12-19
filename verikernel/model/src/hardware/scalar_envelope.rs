@@ -78,7 +78,7 @@ pub open spec fn ex2_bounds(arch: TargetArch, a: int, b: RationalRange) -> Ratio
 /// between zero and the first normal. Tighter certified brackets can bypass it.
 pub mod bin {
     use super::*;
-    use verimath_model::analysis::{addition, exponential, multiplication};
+    use verimath_model::analysis::{addition, exponential};
 
     use vstd::prelude::*;
 

@@ -6,6 +6,9 @@ pub mod normalization {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::opspec::value::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::limits;
     use verimath_model::analysis::logarithm;
@@ -303,6 +306,9 @@ pub mod normalization_power {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::number::*;
+    use verimath_check::model_proofs::opspec::value::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis;
     use verimath_model::analysis::limits;
     use verimath_model::analysis::logarithm;
@@ -378,10 +384,10 @@ pub proof fn lemma_power(arch: TargetArch, a: int, e: int)
             ;
         }
     }
-    analysis::lemma_point(two(e));
-    analysis::lemma_point(0real);
+    verimath_check::model_proofs::analysis::lemma_point(two(e));
+    verimath_check::model_proofs::analysis::lemma_point(0real);
     assert(Cut::point(two(e)).above(0real));
-    ring::quotient::lemma_div_points(1real, two(e));
+    verimath_check::model_proofs::analysis::quotient::lemma_div_points(1real, two(e));
 
     let r = reciprocal_witness(arch, a);
     let t = Storage::F32;

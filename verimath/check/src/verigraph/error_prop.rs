@@ -7,19 +7,23 @@ use super::rounding_err::*;
 use super::types::*;
 use super::well_formed::*;
 use super::witness::*;
+use crate::model_proofs::analysis::addition::*;
+use crate::model_proofs::analysis::cut as cut_proofs;
+use crate::model_proofs::analysis::limits as limits_proofs;
+use crate::model_proofs::analysis::quotient::*;
+use crate::model_proofs::analysis::ring::*;
+use crate::model_proofs::opspec::agreement;
+use crate::model_proofs::opspec::quantity as quantity_proofs;
+use crate::model_proofs::opspec::value as value_proofs;
 use crate::numerics::policy::policy_at;
 use crate::numerics::*;
-use verimath_model::analysis::addition::*;
 use verimath_model::analysis::limits::*;
-use verimath_model::analysis::ring::quotient::*;
-use verimath_model::analysis::ring::*;
 use verimath_model::analysis::*;
 use verimath_model::graph::*;
 use verimath_model::number::*;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
-use verimath_model::opspec::value::quantity::agreement;
 use verimath_model::opspec::value::quantity::*;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::*;
@@ -558,18 +562,18 @@ proof fn lemma_exact_point_abs_real_sound(
         )->Some_0.x.abs(),
 {
     lemma_dy_zero_real();
-    lemma_point(x);
-    lemma_point(abs(x));
+    cut_proofs::lemma_point(x);
+    cut_proofs::lemma_point(abs(x));
     lemma_abs_point(x);
-    lemma_point_order(abs(x), abs(x));
-    lemma_point(real_dy(lo));
-    lemma_point(real_dy(hi));
-    lemma_point(real_dy(mag));
-    lemma_point_order(real_dy(lo), x);
-    lemma_point_order(x, real_dy(hi));
+    limits_proofs::lemma_point_order(abs(x), abs(x));
+    cut_proofs::lemma_point(real_dy(lo));
+    cut_proofs::lemma_point(real_dy(hi));
+    cut_proofs::lemma_point(real_dy(mag));
+    limits_proofs::lemma_point_order(real_dy(lo), x);
+    limits_proofs::lemma_point_order(x, real_dy(hi));
     lemma_cut_in_range_iff(Cut::point(x), real_dy(lo), real_dy(hi));
     assert(abs(x) <= real_dy(mag));
-    lemma_point_order(abs(x), real_dy(mag));
+    limits_proofs::lemma_point_order(abs(x), real_dy(mag));
     lemma_cut_in_range_iff(Cut::point(abs(x)), 0real, real_dy(mag));
     lemma_cut_self_sub_zero(Cut::point(x));
     lemma_flat_env_sound(env, Cut::point(x), Cut::point(x), Cut::point(abs(x)));
@@ -608,14 +612,14 @@ proof fn lemma_abs_val_valid(av: AbsVal, vc: Value, vi: Value)
             match vc {
                 Value::Real(n) => {
                     lemma_abs_point(n.x);
-                    lemma_point_order(abs(n.x), n.mag);
+                    limits_proofs::lemma_point_order(abs(n.x), n.mag);
                 },
                 _ => {},
             }
             match vi {
                 Value::Real(n) => {
                     lemma_abs_point(n.x);
-                    lemma_point_order(abs(n.x), n.mag);
+                    limits_proofs::lemma_point_order(abs(n.x), n.mag);
                 },
                 _ => {},
             }
@@ -648,14 +652,14 @@ proof fn lemma_abs_sum_scaled_valid(b: AbsReal, n: int, vc: Value, vi: Value)
     match vc {
         Value::Real(num) => {
             lemma_abs_point(num.x);
-            lemma_point_order(abs(num.x), num.mag);
+            limits_proofs::lemma_point_order(abs(num.x), num.mag);
         },
         _ => {},
     }
     match vi {
         Value::Real(num) => {
             lemma_abs_point(num.x);
-            lemma_point_order(abs(num.x), num.mag);
+            limits_proofs::lemma_point_order(abs(num.x), num.mag);
         },
         _ => {},
     }
@@ -799,22 +803,22 @@ proof fn lemma_ideal_slot_abs_witness(
     lemma_abs(qi.x);
     let qc = Quantity { x: qi.x, mag: qi.x.abs() };
     let vc = Value::Completed(qc);
-    lemma_value(qc);
+    quantity_proofs::lemma_value(qc);
     lemma_cut_self_sub_zero(qi.x);
-    lemma_point(0real);
-    lemma_point(real_dy(tr.env.max_abs_err));
-    lemma_point(real_dy(tr.env.exact_rel));
-    lemma_point(real_dy(tr.env.exact_abs));
-    lemma_point(real_dy(tr.env.mag_rel));
-    lemma_point(real_dy(tr.env.mag_abs));
-    lemma_point(real_dy(ideal_mag));
-    lemma_point(real_dy(conc_mag_hi));
-    lemma_point_order(0real, real_dy(tr.env.max_abs_err));
-    lemma_point_order(0real, real_dy(tr.env.exact_rel));
-    lemma_point_order(0real, real_dy(tr.env.exact_abs));
-    lemma_point_order(0real, real_dy(tr.env.mag_rel));
-    lemma_point_order(0real, real_dy(tr.env.mag_abs));
-    lemma_point_order(real_dy(ideal_mag), real_dy(conc_mag_hi));
+    cut_proofs::lemma_point(0real);
+    cut_proofs::lemma_point(real_dy(tr.env.max_abs_err));
+    cut_proofs::lemma_point(real_dy(tr.env.exact_rel));
+    cut_proofs::lemma_point(real_dy(tr.env.exact_abs));
+    cut_proofs::lemma_point(real_dy(tr.env.mag_rel));
+    cut_proofs::lemma_point(real_dy(tr.env.mag_abs));
+    cut_proofs::lemma_point(real_dy(ideal_mag));
+    cut_proofs::lemma_point(real_dy(conc_mag_hi));
+    limits_proofs::lemma_point_order(0real, real_dy(tr.env.max_abs_err));
+    limits_proofs::lemma_point_order(0real, real_dy(tr.env.exact_rel));
+    limits_proofs::lemma_point_order(0real, real_dy(tr.env.exact_abs));
+    limits_proofs::lemma_point_order(0real, real_dy(tr.env.mag_rel));
+    limits_proofs::lemma_point_order(0real, real_dy(tr.env.mag_abs));
+    limits_proofs::lemma_point_order(real_dy(ideal_mag), real_dy(conc_mag_hi));
     lemma_mul(Cut::point(real_dy(tr.env.exact_rel)), qi.x.abs());
     lemma_add(
         Cut::point(real_dy(tr.env.exact_rel)).mul(qi.x.abs()),
@@ -856,8 +860,8 @@ proof fn lemma_neg_dy_real(mf: CoreDy, neg_mf: CoreDy)
     ensures
         real_dy(neg_mf) == -real_dy(mf),
 {
-    lemma_dy_scale(mf);
-    lemma_dy_scale(neg_mf);
+    value_proofs::lemma_dy_scale(mf);
+    value_proofs::lemma_dy_scale(neg_mf);
     assert(real_dy(neg_mf) == -real_dy(mf)) by (nonlinear_arith)
         requires
             real_dy(mf) == (mf.m as real) * two(mf.e as int),
@@ -1239,8 +1243,8 @@ proof fn lemma_abs_sum_step_add(
     lemma_add_order(qti.x.abs(), qti.mag, qai.mag);
     lemma_add(qti.x.abs(), qai.mag);
     lemma_add(qti.mag, qai.mag);
-    lemma_value(qc);
-    lemma_value(qi);
+    quantity_proofs::lemma_value(qc);
+    quantity_proofs::lemma_value(qi);
     let nr = n as real;
     let n1r = (n + 1) as real;
     let lo = real_dy(b.env.ideal_lo);
@@ -1255,12 +1259,12 @@ proof fn lemma_abs_sum_step_add(
     ;
     lemma_cut_in_range_iff(qai.x, nr * lo, nr * hi);
     lemma_cut_in_range_iff(qti.x, lo, hi);
-    lemma_point(nr * lo);
-    lemma_point(lo);
-    lemma_point(nr * hi);
-    lemma_point(hi);
-    lemma_point(n1r * lo);
-    lemma_point(n1r * hi);
+    cut_proofs::lemma_point(nr * lo);
+    cut_proofs::lemma_point(lo);
+    cut_proofs::lemma_point(nr * hi);
+    cut_proofs::lemma_point(hi);
+    cut_proofs::lemma_point(n1r * lo);
+    cut_proofs::lemma_point(n1r * hi);
     lemma_add_order(Cut::point(nr * lo), qai.x, Cut::point(lo));
     lemma_add_order(Cut::point(lo), qti.x, qai.x);
     lemma_add(Cut::point(lo), qai.x);
@@ -1273,15 +1277,15 @@ proof fn lemma_abs_sum_step_add(
     lemma_add_points(nr * hi, hi);
     lemma_cut_in_range_iff(qi.x, n1r * lo, n1r * hi);
     lemma_cut_in_range_iff(qti.mag, 0real, mh);
-    lemma_point(nr * mh);
-    lemma_point(mh);
+    cut_proofs::lemma_point(nr * mh);
+    cut_proofs::lemma_point(mh);
     lemma_add_order(qai.mag, Cut::point(nr * mh), qti.mag);
     lemma_add_order(qti.mag, Cut::point(mh), Cut::point(nr * mh));
     lemma_add(qti.mag, Cut::point(nr * mh));
     lemma_add(Cut::point(mh), Cut::point(nr * mh));
     lemma_add_points(nr * mh, mh);
-    lemma_point(nr * cmh);
-    lemma_point(cmh);
+    cut_proofs::lemma_point(nr * cmh);
+    cut_proofs::lemma_point(cmh);
     lemma_add_order(qac.mag, Cut::point(nr * cmh), qtc.mag);
     lemma_add_order(qtc.mag, Cut::point(cmh), Cut::point(nr * cmh));
     lemma_add(qtc.mag, Cut::point(nr * cmh));
@@ -1302,8 +1306,8 @@ proof fn lemma_abs_sum_step_add(
     lemma_cut_abs_triangle(qac.x.sub(qai.x), qtc.x.sub(qti.x));
     lemma_abs(qac.x.sub(qai.x));
     lemma_abs(qtc.x.sub(qti.x));
-    lemma_point(nr * err);
-    lemma_point(err);
+    cut_proofs::lemma_point(nr * err);
+    cut_proofs::lemma_point(err);
     lemma_add_order(qac.x.sub(qai.x).abs(), Cut::point(nr * err), qtc.x.sub(qti.x).abs());
     lemma_add_order(qtc.x.sub(qti.x).abs(), Cut::point(err), Cut::point(nr * err));
     lemma_add(qtc.x.sub(qti.x).abs(), Cut::point(nr * err));
@@ -1395,11 +1399,62 @@ proof fn lemma_eval_steps_abs_sum(
             seq![Value::Int(i)] + li,
             &body,
         );
+        assert(abs_real_sound(b, tc, ti));
         lemma_abs_val_valid(AbsVal::Real(b), tc, ti);
         lemma_abs_sum_step_add(b, n_so_far, acc_c, acc_i, tc, ti);
         let next_c = combine_reduce(ReduceKind::Sum, acc_c, tc);
         let next_i = combine_reduce(ReduceKind::Sum, acc_i, ti);
         lemma_abs_sum_scaled_valid(b, n_so_far + 1, next_c, next_i);
+        assert(eval_steps(
+            s,
+            s.math.nodes@,
+            cinp,
+            coords,
+            lc,
+            Some(ReduceKind::Sum),
+            body,
+            i,
+            hi,
+            acc_c,
+        ) == eval_steps(
+            s,
+            s.math.nodes@,
+            cinp,
+            coords,
+            lc,
+            Some(ReduceKind::Sum),
+            body,
+            i + 1,
+            hi,
+            next_c,
+        ));
+        assert(eval_steps_ideal(
+            s,
+            s.math.nodes@,
+            cinp.dims,
+            cinp.scalar_bits,
+            ideal_bufs,
+            coords,
+            li,
+            Some(ReduceKind::Sum),
+            body,
+            i,
+            hi,
+            acc_i,
+        ) == eval_steps_ideal(
+            s,
+            s.math.nodes@,
+            cinp.dims,
+            cinp.scalar_bits,
+            ideal_bufs,
+            coords,
+            li,
+            Some(ReduceKind::Sum),
+            body,
+            i + 1,
+            hi,
+            next_i,
+        ));
         lemma_eval_steps_abs_sum(
             s,
             cinp,
@@ -1641,8 +1696,8 @@ fn eval_abs_to_real(ai: AbsInt) -> (res: Option<AbsVal>)
     let ar = AbsReal { env, conc_mag_hi: mag, exact_zero_err: true };
     proof {
         lemma2_to64();
-        lemma_dy_scale(lo);
-        lemma_dy_scale(hi);
+        value_proofs::lemma_dy_scale(lo);
+        value_proofs::lemma_dy_scale(hi);
         assert(real_dy(lo) == ai.lo as real && real_dy(hi) == ai.hi as real) by (nonlinear_arith)
             requires
                 two(0) == 1real,
@@ -1853,12 +1908,12 @@ fn eval_abs_read(
                 let p = coord(sh, idx);
                 let dtype = call.spec.domain.buffers@[b as int].dtype;
                 let x = dtype.decode(((mem.tensors)(sid as u32).at)(p));
-                lemma_point(x);
-                lemma_point(abs(x));
+                cut_proofs::lemma_point(x);
+                cut_proofs::lemma_point(abs(x));
                 lemma_abs_point(x);
-                lemma_point_order(abs(x), abs(x));
-                lemma_point(real_dy(conc_mag_hi));
-                lemma_point_order(abs(x), real_dy(conc_mag_hi));
+                limits_proofs::lemma_point_order(abs(x), abs(x));
+                cut_proofs::lemma_point(real_dy(conc_mag_hi));
+                limits_proofs::lemma_point_order(abs(x), real_dy(conc_mag_hi));
             }
         };
         assert forall|inp: InputState, ideal_mem: IdealMem, coords: Seq<int>, li: Seq<Value>|
@@ -3703,7 +3758,7 @@ fn eval_one_call_output(
                 let _vc = lemma_extract_abs_real_witness(abs_z, iv);
                 let qi = Quantity::read(iv)->Some_0;
                 lemma_dy_zero_real();
-                lemma_point(0real);
+                cut_proofs::lemma_point(0real);
                 lemma_abs(qi.x);
                 assert(Cut::point(0real).le(qi.mag)) by {
                     assert(qi.x.abs().nonnegative());
@@ -4334,7 +4389,7 @@ fn check_one_output_envelope(
                 match ref_v {
                     Value::Real(n) => {
                         lemma_abs_point(n.x);
-                        lemma_point_order(abs(n.x), n.mag);
+                        limits_proofs::lemma_point_order(abs(n.x), n.mag);
                     },
                     _ => {},
                 }
@@ -4391,18 +4446,18 @@ fn check_one_output_envelope(
                 match ref_v {
                     Value::Real(n) => {
                         lemma_abs_point(n.x);
-                        lemma_point_order(abs(n.x), n.mag);
+                        limits_proofs::lemma_point_order(abs(n.x), n.mag);
                     },
                     _ => {},
                 }
                 if ref_spec.numerics.require_finite {
                     let mf = acc_float_max_finite_dy(dtype);
-                    lemma_point(-real_dy(mf));
-                    lemma_point(real_dy(mf));
-                    lemma_point(real_dy(tr.env.ideal_lo));
-                    lemma_point(real_dy(tr.env.ideal_hi));
-                    lemma_point_order(-real_dy(mf), real_dy(tr.env.ideal_lo));
-                    lemma_point_order(real_dy(tr.env.ideal_hi), real_dy(mf));
+                    cut_proofs::lemma_point(-real_dy(mf));
+                    cut_proofs::lemma_point(real_dy(mf));
+                    cut_proofs::lemma_point(real_dy(tr.env.ideal_lo));
+                    cut_proofs::lemma_point(real_dy(tr.env.ideal_hi));
+                    limits_proofs::lemma_point_order(-real_dy(mf), real_dy(tr.env.ideal_lo));
+                    limits_proofs::lemma_point_order(real_dy(tr.env.ideal_hi), real_dy(mf));
                     lemma_cut_in_range_iff(
                         qi.x,
                         real_dy(tr.env.ideal_lo),

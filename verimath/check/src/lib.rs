@@ -22,7 +22,9 @@
 
 pub mod algebra;
 pub mod graph;
+pub mod model_proofs;
 pub mod numerics;
 #[cfg(verus_only)]
 mod opspec_proof_tests;
+pub mod spec_laws;
 pub mod verigraph;

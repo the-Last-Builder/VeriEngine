@@ -1,5 +1,6 @@
 //! Exclude every finite F32 result from a closed dyadic error budget.
 use super::rounding::decode_f32;
+use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::*;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;

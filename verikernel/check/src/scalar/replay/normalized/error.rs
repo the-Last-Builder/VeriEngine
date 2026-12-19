@@ -16,11 +16,14 @@ use verikernel_model::hardware::scalar::rounding;
 use verikernel_model::hardware::scalar::*;
 use verikernel_model::hardware::*;
 use verikernel_model::launch::TargetArch;
+use verimath_check::model_proofs::analysis::cut::*;
+use verimath_check::model_proofs::analysis::variation::*;
+use verimath_check::model_proofs::analysis::weighted::*;
+use verimath_check::model_proofs::number::*;
+use verimath_check::model_proofs::opspec::value::*;
+use verimath_check::model_proofs::rounding::*;
 use verimath_check::numerics::*;
-use verimath_model::analysis::exponential::{
-    variation::*,
-    weighted::{range, residual, *},
-};
+use verimath_model::analysis::exponential::weighted::{residual, *};
 use verimath_model::analysis::{addition, exponential, limits, logarithm, positive, ring, *};
 use verimath_model::number::*;
 use verimath_model::opspec::value::*;
@@ -220,22 +223,22 @@ proof fn lemma_cut_triangle(a: Cut, b: Cut, c: Cut, b1: Cut, b2: Cut)
 {
     let x = a.sub(b);
     let y = b.sub(c);
-    addition::lemma_sub(a, b);
-    addition::lemma_sub(b, c);
-    addition::lemma_sub(a, c);
-    addition::lemma_neg(b);
-    addition::lemma_neg(c);
-    addition::lemma_add(x, y);
-    addition::lemma_add_assoc(a, b.neg(), b);
-    addition::lemma_add_zero(a);
-    addition::lemma_add_assoc(a.sub(b), b, c.neg());
+    verimath_check::model_proofs::analysis::addition::lemma_sub(a, b);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(b, c);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(a, c);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(b);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(c);
+    verimath_check::model_proofs::analysis::addition::lemma_add(x, y);
+    verimath_check::model_proofs::analysis::addition::lemma_add_assoc(a, b.neg(), b);
+    verimath_check::model_proofs::analysis::addition::lemma_add_zero(a);
+    verimath_check::model_proofs::analysis::addition::lemma_add_assoc(a.sub(b), b, c.neg());
     assert(x.add(y) == a.sub(c));
-    addition::lemma_neg(x);
-    addition::lemma_neg(y);
-    addition::lemma_neg_add(x, y);
-    ring::quotient::lemma_abs(x);
-    ring::quotient::lemma_abs(y);
-    verimath_model::analysis::lemma_point(0real);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(x);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(y);
+    verimath_check::model_proofs::analysis::addition::lemma_neg_add(x, y);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(x);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(y);
+    verimath_check::model_proofs::analysis::lemma_point(0real);
     lemma_order(x, Cut::point(0real));
     lemma_order(x.neg(), Cut::point(0real));
     lemma_order(y, Cut::point(0real));
@@ -250,10 +253,10 @@ proof fn lemma_cut_triangle(a: Cut, b: Cut, c: Cut, b1: Cut, b2: Cut)
     } else {
         y.neg()
     };
-    addition::lemma_add_order(u, b1, v);
-    addition::lemma_add(b1, v);
-    addition::lemma_add_order(v, b2, b1);
-    addition::lemma_add(b1, b2);
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(u, b1, v);
+    verimath_check::model_proofs::analysis::addition::lemma_add(b1, v);
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(v, b2, b1);
+    verimath_check::model_proofs::analysis::addition::lemma_add(b1, b2);
 }
 
 proof fn lemma_cut_abs_symmetric(a: Cut, b: Cut)
@@ -263,13 +266,13 @@ proof fn lemma_cut_abs_symmetric(a: Cut, b: Cut)
     ensures
         a.sub(b).abs() == b.sub(a).abs(),
 {
-    addition::lemma_sub(a, b);
-    addition::lemma_sub(b, a);
-    addition::lemma_neg(a);
-    addition::lemma_neg(b);
-    addition::lemma_neg_add(a, b.neg());
-    addition::lemma_add(a.neg(), b);
-    ring::quotient::lemma_abs(a.sub(b));
+    verimath_check::model_proofs::analysis::addition::lemma_sub(a, b);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(b, a);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(a);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(b);
+    verimath_check::model_proofs::analysis::addition::lemma_neg_add(a, b.neg());
+    verimath_check::model_proofs::analysis::addition::lemma_add(a.neg(), b);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(a.sub(b));
 }
 
 /// Bound the distance between an issued active weight `w` and the exact
@@ -332,64 +335,94 @@ pub(super) proof fn lemma_weight_error(arch: TargetArch, sh: Shift, dots: Seq<re
     let x_exact = s_ideal.sub(m_cut);
     let z = Cut::point(rat_real(fl)).mul(Cut::point(2real).log());
 
-    verimath_model::analysis::lemma_point(mv);
-    verimath_model::analysis::lemma_point(sv);
-    verimath_model::analysis::lemma_point(d);
-    verimath_model::analysis::lemma_point(-d);
-    verimath_model::analysis::lemma_point(wv);
-    verimath_model::analysis::lemma_point(1real / 4096real);
-    verimath_model::analysis::lemma_point(1real / 2048real);
-    addition::lemma_sub(s_ideal, m_cut);
-    addition::lemma_sub(s_ideal, Cut::point(sv));
-    addition::lemma_sub(x_exact, Cut::point(d));
-    addition::lemma_add_points(mv, 0real);
-    addition::lemma_add_points(sv, 0real);
-    addition::lemma_add_points(d, 0real);
-    addition::lemma_neg(Cut::point(sv));
-    addition::lemma_neg(m_cut);
-    addition::lemma_neg(Cut::point(d));
-    addition::lemma_add_assoc(s_ideal, m_cut.neg(), Cut::point(d).neg());
-    addition::lemma_add_points(-mv, -d);
+    verimath_check::model_proofs::analysis::lemma_point(mv);
+    verimath_check::model_proofs::analysis::lemma_point(sv);
+    verimath_check::model_proofs::analysis::lemma_point(d);
+    verimath_check::model_proofs::analysis::lemma_point(-d);
+    verimath_check::model_proofs::analysis::lemma_point(wv);
+    verimath_check::model_proofs::analysis::lemma_point(1real / 4096real);
+    verimath_check::model_proofs::analysis::lemma_point(1real / 2048real);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(s_ideal, m_cut);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(s_ideal, Cut::point(sv));
+    verimath_check::model_proofs::analysis::addition::lemma_sub(x_exact, Cut::point(d));
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(mv, 0real);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(sv, 0real);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(d, 0real);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(Cut::point(sv));
+    verimath_check::model_proofs::analysis::addition::lemma_neg(m_cut);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(Cut::point(d));
+    verimath_check::model_proofs::analysis::addition::lemma_add_assoc(
+        s_ideal,
+        m_cut.neg(),
+        Cut::point(d).neg(),
+    );
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(-mv, -d);
     assert(x_exact.sub(Cut::point(d)) == s_ideal.sub(Cut::point(sv)));
 
     // |s_ideal - sv| <= 1/4096
-    limits::lemma_endpoints(s_ideal, sv - 1real / 4096real);
-    limits::lemma_endpoints(s_ideal, sv + 1real / 4096real);
-    verimath_model::analysis::lemma_point(sv - 1real / 4096real);
-    verimath_model::analysis::lemma_point(sv + 1real / 4096real);
-    verimath_model::analysis::lemma_point(-1real / 4096real);
-    addition::lemma_add_points(-1real / 4096real, sv);
-    addition::lemma_add_points(1real / 4096real, sv);
-    addition::lemma_add_order(
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(s_ideal, sv - 1real / 4096real);
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(s_ideal, sv + 1real / 4096real);
+    verimath_check::model_proofs::analysis::lemma_point(sv - 1real / 4096real);
+    verimath_check::model_proofs::analysis::lemma_point(sv + 1real / 4096real);
+    verimath_check::model_proofs::analysis::lemma_point(-1real / 4096real);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(-1real / 4096real, sv);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(1real / 4096real, sv);
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(
         Cut::point(-1real / 4096real),
         s_ideal.sub(Cut::point(sv)),
         Cut::point(sv),
     );
-    addition::lemma_add_order(
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(
         s_ideal.sub(Cut::point(sv)),
         Cut::point(1real / 4096real),
         Cut::point(sv),
     );
-    addition::lemma_neg(s_ideal.sub(Cut::point(sv)));
-    addition::lemma_neg_order(s_ideal.sub(Cut::point(sv)), 1real / 4096real);
-    limits::lemma_endpoints(s_ideal.sub(Cut::point(sv)), -1real / 4096real);
-    limits::lemma_endpoints(s_ideal.sub(Cut::point(sv)).neg(), 1real / 4096real);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(s_ideal.sub(Cut::point(sv)));
+    verimath_check::model_proofs::analysis::addition::lemma_neg_order(
+        s_ideal.sub(Cut::point(sv)),
+        1real / 4096real,
+    );
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(
+        s_ideal.sub(Cut::point(sv)),
+        -1real / 4096real,
+    );
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(
+        s_ideal.sub(Cut::point(sv)).neg(),
+        1real / 4096real,
+    );
     assert(x_exact.sub(Cut::point(d)).abs().le(Cut::point(1real / 4096real)));
 
     // |z - d| <= 1/4096
-    limits::lemma_endpoints(z, d - 1real / 4096real);
-    limits::lemma_endpoints(z, d + 1real / 4096real);
-    verimath_model::analysis::lemma_point(d - 1real / 4096real);
-    verimath_model::analysis::lemma_point(d + 1real / 4096real);
-    addition::lemma_sub(z, Cut::point(d));
-    addition::lemma_add_points(-1real / 4096real, d);
-    addition::lemma_add_points(1real / 4096real, d);
-    addition::lemma_add_order(Cut::point(-1real / 4096real), z.sub(Cut::point(d)), Cut::point(d));
-    addition::lemma_add_order(z.sub(Cut::point(d)), Cut::point(1real / 4096real), Cut::point(d));
-    addition::lemma_neg(z.sub(Cut::point(d)));
-    addition::lemma_neg_order(z.sub(Cut::point(d)), 1real / 4096real);
-    limits::lemma_endpoints(z.sub(Cut::point(d)), -1real / 4096real);
-    limits::lemma_endpoints(z.sub(Cut::point(d)).neg(), 1real / 4096real);
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(z, d - 1real / 4096real);
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(z, d + 1real / 4096real);
+    verimath_check::model_proofs::analysis::lemma_point(d - 1real / 4096real);
+    verimath_check::model_proofs::analysis::lemma_point(d + 1real / 4096real);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(z, Cut::point(d));
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(-1real / 4096real, d);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(1real / 4096real, d);
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(
+        Cut::point(-1real / 4096real),
+        z.sub(Cut::point(d)),
+        Cut::point(d),
+    );
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(
+        z.sub(Cut::point(d)),
+        Cut::point(1real / 4096real),
+        Cut::point(d),
+    );
+    verimath_check::model_proofs::analysis::addition::lemma_neg(z.sub(Cut::point(d)));
+    verimath_check::model_proofs::analysis::addition::lemma_neg_order(
+        z.sub(Cut::point(d)),
+        1real / 4096real,
+    );
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(
+        z.sub(Cut::point(d)),
+        -1real / 4096real,
+    );
+    verimath_check::model_proofs::analysis::limits::lemma_endpoints(
+        z.sub(Cut::point(d)).neg(),
+        1real / 4096real,
+    );
     assert(z.sub(Cut::point(d)).abs().le(Cut::point(1real / 4096real)));
 
     lemma_cut_abs_symmetric(x_exact, Cut::point(d));
@@ -400,7 +433,10 @@ pub(super) proof fn lemma_weight_error(arch: TargetArch, sh: Shift, dots: Seq<re
         Cut::point(1real / 4096real),
         Cut::point(1real / 4096real),
     );
-    addition::lemma_add_points(1real / 4096real, 1real / 4096real);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(
+        1real / 4096real,
+        1real / 4096real,
+    );
     assert(z.sub(x_exact).abs().le(Cut::point(1real / 2048real)));
 
     lemma_exp_variation(z, x_exact);
@@ -408,23 +444,31 @@ pub(super) proof fn lemma_weight_error(arch: TargetArch, sh: Shift, dots: Seq<re
     let p_err = wv / 1024real + 1real / 8388608real;
     let ze = z.exp();
     assert(ze == ex2::ideal(fl));
-    verimath_model::analysis::lemma_point(0real);
-    verimath_model::analysis::lemma_point(p_err);
-    verimath_model::analysis::lemma_point(wv + p_err);
-    verimath_model::analysis::lemma_point(1real / 1024real);
-    addition::lemma_sub(ze, Cut::point(wv));
-    ring::quotient::lemma_abs(ze.sub(Cut::point(wv)));
+    verimath_check::model_proofs::analysis::lemma_point(0real);
+    verimath_check::model_proofs::analysis::lemma_point(p_err);
+    verimath_check::model_proofs::analysis::lemma_point(wv + p_err);
+    verimath_check::model_proofs::analysis::lemma_point(1real / 1024real);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(ze, Cut::point(wv));
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(ze.sub(Cut::point(wv)));
     lemma_order(ze.sub(Cut::point(wv)), Cut::point(0real));
-    addition::lemma_add_order(ze.sub(Cut::point(wv)), Cut::point(p_err), Cut::point(wv));
-    addition::lemma_add_points(p_err, wv);
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(
+        ze.sub(Cut::point(wv)),
+        Cut::point(p_err),
+        Cut::point(wv),
+    );
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(p_err, wv);
     assert(ze.le(Cut::point(wv + p_err)));
-    limits::lemma_point_order(0real, 1real / 1024real);
-    ring::lemma_mul_order(ze, Cut::point(wv + p_err), Cut::point(1real / 1024real));
-    ring::lemma_mul_points(wv + p_err, 1real / 1024real);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(0real, 1real / 1024real);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(
+        ze,
+        Cut::point(wv + p_err),
+        Cut::point(1real / 1024real),
+    );
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(wv + p_err, 1real / 1024real);
     assert(ze.sub(x_exact.exp()).abs().le(Cut::point((wv + p_err) * (1real / 1024real))));
 
     lemma_cut_abs_symmetric(ze, Cut::point(wv));
-    verimath_model::analysis::lemma_point((wv + p_err) * (1real / 1024real));
+    verimath_check::model_proofs::analysis::lemma_point((wv + p_err) * (1real / 1024real));
     lemma_cut_triangle(
         Cut::point(wv),
         ze,
@@ -432,10 +476,16 @@ pub(super) proof fn lemma_weight_error(arch: TargetArch, sh: Shift, dots: Seq<re
         Cut::point(p_err),
         Cut::point((wv + p_err) * (1real / 1024real)),
     );
-    addition::lemma_add_points(p_err, (wv + p_err) * (1real / 1024real));
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(
+        p_err,
+        (wv + p_err) * (1real / 1024real),
+    );
     let total = (3real / 1024real) * wv + 1real / 4194304real;
-    verimath_model::analysis::lemma_point(total);
-    limits::lemma_point_order(p_err + (wv + p_err) * (1real / 1024real), total);
+    verimath_check::model_proofs::analysis::lemma_point(total);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(
+        p_err + (wv + p_err) * (1real / 1024real),
+        total,
+    );
 }
 
 /// Nonnegative RN addition is monotone in both operands.
@@ -591,12 +641,12 @@ pub(super) proof fn lemma_acc_init(
     lemma_shift_ready(arch, active, dots, scores);
     crate::model_proofs::hardware_envelope::shift::lemma_maximum(sh);
     let zero = Cut::point(0real);
-    verimath_model::analysis::lemma_point(0real);
+    verimath_check::model_proofs::analysis::lemma_point(0real);
     assert(xs.wf()) by {
         assert forall|j: int| 0 <= j < time implies (#[trigger] xs.scores[j]).wf()
             && xs.values[j].wf() by {
             assert(scale::scaled(dots[j], scores[j]));
-            verimath_model::analysis::lemma_point(Storage::F32.decode(v_words[j]));
+            verimath_check::model_proofs::analysis::lemma_point(Storage::F32.decode(v_words[j]));
         }
     }
     assert(xs.has_active(0, time as int)) by {
@@ -604,11 +654,11 @@ pub(super) proof fn lemma_acc_init(
     }
     lemma_normalized(xs, 0, time as int, zero);
     let y = xs.fold(0, time as int, zero).numerator.div(xs.fold(0, time as int, zero).mass);
-    addition::lemma_add_points(0real, 0real);
-    addition::lemma_neg(zero);
-    addition::lemma_add_points(0real, -0real);
-    ring::lemma_mul_zero(y);
-    ring::quotient::lemma_abs_point(0real);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(0real, 0real);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(zero);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(0real, -0real);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_zero(y);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs_point(0real);
     assert(zero.sub(zero) == zero);
     assert(y.mul(zero) == zero);
     assert(zero.sub(y.mul(zero)) == zero);
@@ -623,16 +673,16 @@ proof fn lemma_cut_mul_abs(a: Cut, b: Cut)
 {
     let z = Cut::point(0real);
     lemma_point(0real);
-    addition::lemma_neg(a);
-    addition::lemma_neg(b);
-    ring::quotient::lemma_abs(a);
-    ring::quotient::lemma_abs(b);
-    ring::lemma_mul(a, b);
-    ring::lemma_mul_neg(a, b);
-    ring::lemma_mul_neg(b, a);
-    ring::lemma_mul_neg(a.neg(), b);
-    addition::lemma_neg(a.mul(b));
-    ring::quotient::lemma_abs(a.mul(b));
+    verimath_check::model_proofs::analysis::addition::lemma_neg(a);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(b);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(a);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(b);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(a, b);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_neg(a, b);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_neg(b, a);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_neg(a.neg(), b);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(a.mul(b));
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(a.mul(b));
     let pa = if a.nonnegative() {
         a
     } else {
@@ -645,10 +695,10 @@ proof fn lemma_cut_mul_abs(a: Cut, b: Cut)
     };
     assert(a.abs() == pa && b.abs() == pb);
     assert(pa.nonnegative() && pb.nonnegative());
-    ring::lemma_mul(pa, pb);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(pa, pb);
     assert(pa.mul(pb).nonnegative()) by {
-        ring::lemma_mul_zero(pb);
-        ring::lemma_mul_order(z, pa, pb);
+        verimath_check::model_proofs::analysis::ring::lemma_mul_zero(pb);
+        verimath_check::model_proofs::analysis::ring::lemma_mul_order(z, pa, pb);
     }
     if a.nonnegative() && b.nonnegative() {
         assert(a.mul(b) == pa.mul(pb));
@@ -673,13 +723,13 @@ proof fn lemma_cut_add_abs(x: Cut, y: Cut, bx: Cut, by_: Cut)
         x.add(y).wf(),
         x.add(y).abs().le(bx.add(by_)),
 {
-    addition::lemma_add(x, y);
-    addition::lemma_neg(x);
-    addition::lemma_neg(y);
-    addition::lemma_neg_add(x, y);
-    ring::quotient::lemma_abs(x);
-    ring::quotient::lemma_abs(y);
-    verimath_model::analysis::lemma_point(0real);
+    verimath_check::model_proofs::analysis::addition::lemma_add(x, y);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(x);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(y);
+    verimath_check::model_proofs::analysis::addition::lemma_neg_add(x, y);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(x);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(y);
+    verimath_check::model_proofs::analysis::lemma_point(0real);
     lemma_order(x, Cut::point(0real));
     lemma_order(x.neg(), Cut::point(0real));
     lemma_order(y, Cut::point(0real));
@@ -694,10 +744,10 @@ proof fn lemma_cut_add_abs(x: Cut, y: Cut, bx: Cut, by_: Cut)
     } else {
         y.neg()
     };
-    addition::lemma_add_order(u, bx, v);
-    addition::lemma_add(bx, v);
-    addition::lemma_add_order(v, by_, bx);
-    addition::lemma_add(bx, by_);
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(u, bx, v);
+    verimath_check::model_proofs::analysis::addition::lemma_add(bx, v);
+    verimath_check::model_proofs::analysis::addition::lemma_add_order(v, by_, bx);
+    verimath_check::model_proofs::analysis::addition::lemma_add(bx, by_);
 }
 
 proof fn lemma_cut_rearrange4(a: Cut, b: Cut, c: Cut, d: Cut)
@@ -709,15 +759,15 @@ proof fn lemma_cut_rearrange4(a: Cut, b: Cut, c: Cut, d: Cut)
     ensures
         a.add(b).add(c.add(d)) == a.add(c).add(b.add(d)),
 {
-    addition::lemma_add(a, b);
-    addition::lemma_add(c, d);
-    addition::lemma_add(a, c);
-    addition::lemma_add(b, d);
-    addition::lemma_add(b, c);
-    addition::lemma_add_assoc(a, b, c.add(d));
-    addition::lemma_add_assoc(b, c, d);
-    addition::lemma_add_assoc(c, b, d);
-    addition::lemma_add_assoc(a, c, b.add(d));
+    verimath_check::model_proofs::analysis::addition::lemma_add(a, b);
+    verimath_check::model_proofs::analysis::addition::lemma_add(c, d);
+    verimath_check::model_proofs::analysis::addition::lemma_add(a, c);
+    verimath_check::model_proofs::analysis::addition::lemma_add(b, d);
+    verimath_check::model_proofs::analysis::addition::lemma_add(b, c);
+    verimath_check::model_proofs::analysis::addition::lemma_add_assoc(a, b, c.add(d));
+    verimath_check::model_proofs::analysis::addition::lemma_add_assoc(b, c, d);
+    verimath_check::model_proofs::analysis::addition::lemma_add_assoc(c, b, d);
+    verimath_check::model_proofs::analysis::addition::lemma_add_assoc(a, c, b.add(d));
 }
 
 proof fn lemma_residual_algebra_step(
@@ -768,16 +818,16 @@ proof fn lemma_residual_algebra_step(
     let cmv = Cut::point(mv);
     let cnv2 = Cut::point(nv2);
     let cmv2 = Cut::point(mv2);
-    verimath_model::analysis::lemma_point(v);
-    verimath_model::analysis::lemma_point(w);
-    verimath_model::analysis::lemma_point(dn);
-    verimath_model::analysis::lemma_point(dm);
-    verimath_model::analysis::lemma_point(nv);
-    verimath_model::analysis::lemma_point(mv);
-    verimath_model::analysis::lemma_point(nv2);
-    verimath_model::analysis::lemma_point(mv2);
-    verimath_model::analysis::lemma_point(1real);
-    verimath_model::analysis::lemma_point(2real);
+    verimath_check::model_proofs::analysis::lemma_point(v);
+    verimath_check::model_proofs::analysis::lemma_point(w);
+    verimath_check::model_proofs::analysis::lemma_point(dn);
+    verimath_check::model_proofs::analysis::lemma_point(dm);
+    verimath_check::model_proofs::analysis::lemma_point(nv);
+    verimath_check::model_proofs::analysis::lemma_point(mv);
+    verimath_check::model_proofs::analysis::lemma_point(nv2);
+    verimath_check::model_proofs::analysis::lemma_point(mv2);
+    verimath_check::model_proofs::analysis::lemma_point(1real);
+    verimath_check::model_proofs::analysis::lemma_point(2real);
 
     let rk = cnv.sub(p_num).sub(y.mul(cmv.sub(p_mass)));
     let dw = cw.sub(e);
@@ -785,95 +835,129 @@ proof fn lemma_residual_algebra_step(
     let t1 = dw.mul(diff_vy);
     let t2 = cdn.sub(y.mul(cdm));
 
-    addition::lemma_sub(cnv, p_num);
-    addition::lemma_sub(cmv, p_mass);
-    ring::lemma_mul(y, cmv.sub(p_mass));
-    addition::lemma_sub(cnv.sub(p_num), y.mul(cmv.sub(p_mass)));
-    addition::lemma_sub(cw, e);
-    addition::lemma_sub(cv, y);
-    ring::lemma_mul(dw, diff_vy);
-    ring::lemma_mul(y, cdm);
-    addition::lemma_sub(cdn, y.mul(cdm));
+    verimath_check::model_proofs::analysis::addition::lemma_sub(cnv, p_num);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(cmv, p_mass);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(y, cmv.sub(p_mass));
+    verimath_check::model_proofs::analysis::addition::lemma_sub(
+        cnv.sub(p_num),
+        y.mul(cmv.sub(p_mass)),
+    );
+    verimath_check::model_proofs::analysis::addition::lemma_sub(cw, e);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(cv, y);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(dw, diff_vy);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(y, cdm);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(cdn, y.mul(cdm));
 
     let next_num = p_num.add(e.mul(cv));
     let next_mass = p_mass.add(e);
-    ring::lemma_mul(e, cv);
-    addition::lemma_add(p_num, e.mul(cv));
-    addition::lemma_add(p_mass, e);
-    addition::lemma_sub(cnv2, next_num);
-    addition::lemma_sub(cmv2, next_mass);
-    ring::lemma_mul(y, cmv2.sub(next_mass));
+    verimath_check::model_proofs::analysis::ring::lemma_mul(e, cv);
+    verimath_check::model_proofs::analysis::addition::lemma_add(p_num, e.mul(cv));
+    verimath_check::model_proofs::analysis::addition::lemma_add(p_mass, e);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(cnv2, next_num);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(cmv2, next_mass);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(y, cmv2.sub(next_mass));
     let rk2 = cnv2.sub(next_num).sub(y.mul(cmv2.sub(next_mass)));
-    addition::lemma_sub(cnv2.sub(next_num), y.mul(cmv2.sub(next_mass)));
+    verimath_check::model_proofs::analysis::addition::lemma_sub(
+        cnv2.sub(next_num),
+        y.mul(cmv2.sub(next_mass)),
+    );
 
     // Prove rk2 == rk.add(t1.add(t2)) by expanding the two sides into the same ring sum.
     let a_num = cnv.sub(p_num);
     let a_mass = cmv.sub(p_mass);
-    ring::lemma_mul_points(w, v);
-    addition::lemma_add_points(w * v, nv);
-    addition::lemma_add_points(w * v + nv, dn);
-    addition::lemma_add_points(mv, w);
-    addition::lemma_add_points(mv + w, dm);
-    addition::lemma_neg(e);
-    addition::lemma_neg(p_mass);
-    addition::lemma_neg(p_num);
-    addition::lemma_neg(e.mul(cv));
-    addition::lemma_neg_add(p_num, e.mul(cv));
-    addition::lemma_neg_add(p_mass, e);
-    ring::lemma_mul_neg(cv, e);
-    ring::lemma_mul(cv, dw);
-    ring::lemma_mul(cv, cw);
-    ring::lemma_mul(cv, e);
-    ring::lemma_distributive(cv, cw, e.neg());
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(w, v);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(w * v, nv);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(w * v + nv, dn);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(mv, w);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(mv + w, dm);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(e);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(p_mass);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(p_num);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(e.mul(cv));
+    verimath_check::model_proofs::analysis::addition::lemma_neg_add(p_num, e.mul(cv));
+    verimath_check::model_proofs::analysis::addition::lemma_neg_add(p_mass, e);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_neg(cv, e);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(cv, dw);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(cv, cw);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(cv, e);
+    verimath_check::model_proofs::analysis::ring::lemma_distributive(cv, cw, e.neg());
     assert(dw.mul(cv) == cw.mul(cv).sub(e.mul(cv)));
 
     // cmv2 - next_mass == (cmv - p_mass) + (cw - e) + cdm
     let b_mass = a_mass.add(dw).add(cdm);
-    addition::lemma_add(a_mass, dw);
-    addition::lemma_add(a_mass.add(dw), cdm);
+    verimath_check::model_proofs::analysis::addition::lemma_add(a_mass, dw);
+    verimath_check::model_proofs::analysis::addition::lemma_add(a_mass.add(dw), cdm);
     assert(cmv2.sub(next_mass) == b_mass) by {
-        addition::lemma_add(cmv, cw);
-        addition::lemma_add(p_mass.neg(), e.neg());
-        addition::lemma_add(cmv.add(cw), cdm);
-        addition::lemma_add(cdm, p_mass.neg().add(e.neg()));
-        addition::lemma_add_assoc(cmv.add(cw), cdm, p_mass.neg().add(e.neg()));
-        addition::lemma_add(cmv.add(cw), p_mass.neg().add(e.neg()));
-        addition::lemma_add_assoc(cmv.add(cw), p_mass.neg().add(e.neg()), cdm);
+        verimath_check::model_proofs::analysis::addition::lemma_add(cmv, cw);
+        verimath_check::model_proofs::analysis::addition::lemma_add(p_mass.neg(), e.neg());
+        verimath_check::model_proofs::analysis::addition::lemma_add(cmv.add(cw), cdm);
+        verimath_check::model_proofs::analysis::addition::lemma_add(cdm, p_mass.neg().add(e.neg()));
+        verimath_check::model_proofs::analysis::addition::lemma_add_assoc(
+            cmv.add(cw),
+            cdm,
+            p_mass.neg().add(e.neg()),
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add(
+            cmv.add(cw),
+            p_mass.neg().add(e.neg()),
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add_assoc(
+            cmv.add(cw),
+            p_mass.neg().add(e.neg()),
+            cdm,
+        );
         lemma_cut_rearrange4(cmv, cw, p_mass.neg(), e.neg());
     }
 
     // cnv2 - next_num == (cnv - p_num) + dw*cv + cdn
     let b_num = a_num.add(dw.mul(cv)).add(cdn);
-    ring::lemma_mul(dw, cv);
-    addition::lemma_add(a_num, dw.mul(cv));
-    addition::lemma_add(a_num.add(dw.mul(cv)), cdn);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(dw, cv);
+    verimath_check::model_proofs::analysis::addition::lemma_add(a_num, dw.mul(cv));
+    verimath_check::model_proofs::analysis::addition::lemma_add(a_num.add(dw.mul(cv)), cdn);
     assert(cnv2.sub(next_num) == b_num) by {
         let wv_c = cw.mul(cv);
         let ev_c = e.mul(cv);
-        addition::lemma_add(wv_c, cnv);
-        addition::lemma_add(p_num.neg(), ev_c.neg());
-        addition::lemma_add(wv_c.add(cnv), cdn);
-        addition::lemma_add(cdn, p_num.neg().add(ev_c.neg()));
-        addition::lemma_add_assoc(wv_c.add(cnv), cdn, p_num.neg().add(ev_c.neg()));
-        addition::lemma_add(cnv.add(wv_c), p_num.neg().add(ev_c.neg()));
-        addition::lemma_add_assoc(cnv.add(wv_c), p_num.neg().add(ev_c.neg()), cdn);
+        verimath_check::model_proofs::analysis::addition::lemma_add(wv_c, cnv);
+        verimath_check::model_proofs::analysis::addition::lemma_add(p_num.neg(), ev_c.neg());
+        verimath_check::model_proofs::analysis::addition::lemma_add(wv_c.add(cnv), cdn);
+        verimath_check::model_proofs::analysis::addition::lemma_add(
+            cdn,
+            p_num.neg().add(ev_c.neg()),
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add_assoc(
+            wv_c.add(cnv),
+            cdn,
+            p_num.neg().add(ev_c.neg()),
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add(
+            cnv.add(wv_c),
+            p_num.neg().add(ev_c.neg()),
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add_assoc(
+            cnv.add(wv_c),
+            p_num.neg().add(ev_c.neg()),
+            cdn,
+        );
         lemma_cut_rearrange4(cnv, wv_c, p_num.neg(), ev_c.neg());
     }
 
     // Expand y * b_mass and subtract from b_num.
-    ring::lemma_distributive(y, a_mass.add(dw), cdm);
-    ring::lemma_distributive(y, a_mass, dw);
-    ring::lemma_mul(y, dw);
-    ring::lemma_mul(y, a_mass);
-    addition::lemma_add(y.mul(a_mass), y.mul(dw));
-    addition::lemma_neg(y);
-    addition::lemma_neg(y.mul(a_mass));
-    addition::lemma_neg(y.mul(dw));
-    addition::lemma_neg(y.mul(cdm));
-    addition::lemma_neg_add(y.mul(a_mass).add(y.mul(dw)), y.mul(cdm));
-    addition::lemma_neg_add(y.mul(a_mass), y.mul(dw));
-    ring::lemma_mul_neg(dw, y);
-    ring::lemma_distributive(dw, cv, y.neg());
+    verimath_check::model_proofs::analysis::ring::lemma_distributive(y, a_mass.add(dw), cdm);
+    verimath_check::model_proofs::analysis::ring::lemma_distributive(y, a_mass, dw);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(y, dw);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(y, a_mass);
+    verimath_check::model_proofs::analysis::addition::lemma_add(y.mul(a_mass), y.mul(dw));
+    verimath_check::model_proofs::analysis::addition::lemma_neg(y);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(y.mul(a_mass));
+    verimath_check::model_proofs::analysis::addition::lemma_neg(y.mul(dw));
+    verimath_check::model_proofs::analysis::addition::lemma_neg(y.mul(cdm));
+    verimath_check::model_proofs::analysis::addition::lemma_neg_add(
+        y.mul(a_mass).add(y.mul(dw)),
+        y.mul(cdm),
+    );
+    verimath_check::model_proofs::analysis::addition::lemma_neg_add(y.mul(a_mass), y.mul(dw));
+    verimath_check::model_proofs::analysis::ring::lemma_mul_neg(dw, y);
+    verimath_check::model_proofs::analysis::ring::lemma_distributive(dw, cv, y.neg());
     assert(t1 == dw.mul(cv).sub(y.mul(dw)));
 
     assert(rk2 == rk.add(t1.add(t2))) by {
@@ -883,62 +967,81 @@ proof fn lemma_residual_algebra_step(
         let v1 = y.mul(a_mass).neg();
         let v2 = y.mul(dw).neg();
         let v3 = y.mul(cdm).neg();
-        addition::lemma_add(u1, u2);
-        addition::lemma_add(v1, v2);
-        addition::lemma_add(u1, v1);
-        addition::lemma_add(u2, v2);
-        addition::lemma_add(u3, v3);
+        verimath_check::model_proofs::analysis::addition::lemma_add(u1, u2);
+        verimath_check::model_proofs::analysis::addition::lemma_add(v1, v2);
+        verimath_check::model_proofs::analysis::addition::lemma_add(u1, v1);
+        verimath_check::model_proofs::analysis::addition::lemma_add(u2, v2);
+        verimath_check::model_proofs::analysis::addition::lemma_add(u3, v3);
         lemma_cut_rearrange4(u1.add(u2), u3, v1.add(v2), v3);
         lemma_cut_rearrange4(u1, u2, v1, v2);
-        addition::lemma_add_assoc(rk, t1, t2);
+        verimath_check::model_proofs::analysis::addition::lemma_add_assoc(rk, t1, t2);
     }
 
     // Bound |t1| <= 2 * w_err, |t2| <= |dn| + |dm|.
-    ring::quotient::lemma_abs_point(v);
-    limits::lemma_point_order(abs(v), 1real);
-    range::lemma_difference_bound(cv, y, Cut::point(1real));
-    ring::lemma_mul_points(2real, 1real);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs_point(v);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(abs(v), 1real);
+    verimath_check::model_proofs::analysis::weighted_range::lemma_difference_bound(
+        cv,
+        y,
+        Cut::point(1real),
+    );
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(2real, 1real);
     assert(diff_vy.abs().le(Cut::point(2real)));
 
     // |dw * diff_vy| == |dw| * |diff_vy| <= w_err * 2
-    verimath_model::analysis::lemma_point(w_err);
-    verimath_model::analysis::lemma_point(2real * w_err);
-    ring::quotient::lemma_abs(dw);
-    ring::quotient::lemma_abs(diff_vy);
+    verimath_check::model_proofs::analysis::lemma_point(w_err);
+    verimath_check::model_proofs::analysis::lemma_point(2real * w_err);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(dw);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(diff_vy);
     lemma_cut_mul_abs(dw, diff_vy);
-    ring::lemma_mul(Cut::point(w_err), diff_vy.abs());
-    ring::lemma_mul(Cut::point(w_err), Cut::point(2real));
-    ring::lemma_mul_order(dw.abs(), Cut::point(w_err), diff_vy.abs());
-    ring::lemma_mul_order(diff_vy.abs(), Cut::point(2real), Cut::point(w_err));
-    ring::lemma_mul_points(w_err, 2real);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(Cut::point(w_err), diff_vy.abs());
+    verimath_check::model_proofs::analysis::ring::lemma_mul(Cut::point(w_err), Cut::point(2real));
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(
+        dw.abs(),
+        Cut::point(w_err),
+        diff_vy.abs(),
+    );
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(
+        diff_vy.abs(),
+        Cut::point(2real),
+        Cut::point(w_err),
+    );
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(w_err, 2real);
     assert(t1.abs().le(Cut::point(2real * w_err)));
 
     // |y * cdm| <= 1 * |dm| = |dm|, so |cdn - y * cdm| <= |dn| + |dm|.
-    verimath_model::analysis::lemma_point(abs(dn));
-    verimath_model::analysis::lemma_point(abs(dm));
-    ring::quotient::lemma_abs_point(dn);
-    ring::quotient::lemma_abs_point(dm);
+    verimath_check::model_proofs::analysis::lemma_point(abs(dn));
+    verimath_check::model_proofs::analysis::lemma_point(abs(dm));
+    verimath_check::model_proofs::analysis::quotient::lemma_abs_point(dn);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs_point(dm);
     lemma_cut_mul_abs(y, cdm);
-    ring::lemma_mul_order(y.abs(), Cut::point(1real), cdm.abs());
-    ring::lemma_mul_points(1real, abs(dm));
+    verimath_check::model_proofs::analysis::ring::lemma_mul_order(
+        y.abs(),
+        Cut::point(1real),
+        cdm.abs(),
+    );
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(1real, abs(dm));
     assert(y.mul(cdm).abs().le(Cut::point(abs(dm))));
-    ring::quotient::lemma_abs(y.mul(cdm));
+    verimath_check::model_proofs::analysis::quotient::lemma_abs(y.mul(cdm));
     lemma_cut_add_abs(cdn, y.mul(cdm).neg(), Cut::point(abs(dn)), Cut::point(abs(dm)));
-    addition::lemma_add_points(abs(dn), abs(dm));
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(abs(dn), abs(dm));
     assert(t2.abs().le(Cut::point(abs(dn) + abs(dm))));
 
     // Combine |rk + (t1 + t2)| <= prev_bound + 2*w_err + |dn| + |dm|.
     let b_t12 = 2real * w_err + abs(dn) + abs(dm);
-    verimath_model::analysis::lemma_point(b_t12);
-    verimath_model::analysis::lemma_point(prev_bound);
-    verimath_model::analysis::lemma_point(abs(dn) + abs(dm));
+    verimath_check::model_proofs::analysis::lemma_point(b_t12);
+    verimath_check::model_proofs::analysis::lemma_point(prev_bound);
+    verimath_check::model_proofs::analysis::lemma_point(abs(dn) + abs(dm));
     lemma_cut_add_abs(t1, t2, Cut::point(2real * w_err), Cut::point(abs(dn) + abs(dm)));
-    addition::lemma_add_points(2real * w_err, abs(dn) + abs(dm));
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(
+        2real * w_err,
+        abs(dn) + abs(dm),
+    );
     assert(t1.add(t2).abs().le(Cut::point(b_t12)));
 
     let t12 = t1.add(t2);
     lemma_cut_add_abs(rk, t12, Cut::point(prev_bound), Cut::point(b_t12));
-    addition::lemma_add_points(prev_bound, b_t12);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(prev_bound, b_t12);
 }
 
 /// Inductive step of Pass 2 (`k -> k + 1`): proves both F32 `fma.rn` / `add.rn`
@@ -1011,14 +1114,14 @@ pub(super) proof fn lemma_acc_step(
     lemma_shift_ready(arch, active, dots, scores);
     crate::model_proofs::hardware_envelope::shift::lemma_maximum(sh);
     let m_cut = Cut::point(t.decode(sh.maximum()));
-    verimath_model::analysis::lemma_point(t.decode(sh.maximum()));
-    verimath_model::analysis::lemma_point(0real);
-    verimath_model::analysis::lemma_point(1real);
+    verimath_check::model_proofs::analysis::lemma_point(t.decode(sh.maximum()));
+    verimath_check::model_proofs::analysis::lemma_point(0real);
+    verimath_check::model_proofs::analysis::lemma_point(1real);
     assert(xs.wf()) by {
         assert forall|j: int| 0 <= j < time implies (#[trigger] xs.scores[j]).wf()
             && xs.values[j].wf() by {
             assert(scale::scaled(dots[j], scores[j]));
-            verimath_model::analysis::lemma_point(t.decode(v_words[j]));
+            verimath_check::model_proofs::analysis::lemma_point(t.decode(v_words[j]));
         }
     }
     assert(xs.has_active(0, time as int)) by {
@@ -1027,10 +1130,19 @@ pub(super) proof fn lemma_acc_step(
     assert forall|j: int| 0 <= j < time && #[trigger] xs.active[j] implies xs.values[j].abs().le(
         Cut::point(1real),
     ) by {
-        ring::quotient::lemma_abs_point(t.decode(v_words[j]));
-        limits::lemma_point_order(abs(t.decode(v_words[j])), 1real);
+        verimath_check::model_proofs::analysis::quotient::lemma_abs_point(t.decode(v_words[j]));
+        verimath_check::model_proofs::analysis::limits::lemma_point_order(
+            abs(t.decode(v_words[j])),
+            1real,
+        );
     }
-    range::lemma_fold_bound(xs, 0, time as int, Cut::point(0real), Cut::point(1real));
+    verimath_check::model_proofs::analysis::weighted_range::lemma_fold_bound(
+        xs,
+        0,
+        time as int,
+        Cut::point(0real),
+        Cut::point(1real),
+    );
     lemma_fold(xs, 0, k, m_cut);
     lemma_term(xs, k, m_cut);
     let exact0 = xs.fold(0, time as int, Cut::point(0real));
@@ -1042,8 +1154,8 @@ pub(super) proof fn lemma_acc_step(
         lemma_zero_term_exact(arch, v_words[k], num, mass);
         assert(xs.term(k, m_cut) == Totals::zero());
         let pk = xs.fold(0, k, m_cut);
-        addition::lemma_add_zero(pk.numerator);
-        addition::lemma_add_zero(pk.mass);
+        verimath_check::model_proofs::analysis::addition::lemma_add_zero(pk.numerator);
+        verimath_check::model_proofs::analysis::addition::lemma_add_zero(pk.mass);
         assert(xs.fold(0, k + 1, m_cut) == pk);
         let mv = t.decode(mass);
         assert(mv >= 0real && two(-147) > 0real);
@@ -1068,9 +1180,12 @@ pub(super) proof fn lemma_acc_step(
                 w,
             ).allows(m2) implies acc_inv(arch, time, xs, sh, k_star, k + 1, n2, m2) by {
             assert(t.decode(n2) == t.decode(num) && t.decode(m2) == mv);
-            verimath_model::analysis::lemma_point(err_at(k, mv));
-            verimath_model::analysis::lemma_point(err_at(k + 1, mv));
-            limits::lemma_point_order(err_at(k, mv), err_at(k + 1, mv));
+            verimath_check::model_proofs::analysis::lemma_point(err_at(k, mv));
+            verimath_check::model_proofs::analysis::lemma_point(err_at(k + 1, mv));
+            verimath_check::model_proofs::analysis::limits::lemma_point_order(
+                err_at(k, mv),
+                err_at(k + 1, mv),
+            );
         }
         return;
     }
@@ -1308,9 +1423,11 @@ proof fn lemma_acc_step_active(
                 + 1) as real) / 1048576real,
     ;
     assert(err_at(k, mv) + 2real * w_err + abs(dn) + abs(dm) <= err_at(k + 1, mv2));
-    verimath_model::analysis::lemma_point(err_at(k, mv) + 2real * w_err + abs(dn) + abs(dm));
-    verimath_model::analysis::lemma_point(err_at(k + 1, mv2));
-    limits::lemma_point_order(
+    verimath_check::model_proofs::analysis::lemma_point(
+        err_at(k, mv) + 2real * w_err + abs(dn) + abs(dm),
+    );
+    verimath_check::model_proofs::analysis::lemma_point(err_at(k + 1, mv2));
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(
         err_at(k, mv) + 2real * w_err + abs(dn) + abs(dm),
         err_at(k + 1, mv2),
     );
@@ -1461,15 +1578,15 @@ proof fn lemma_epilogue_bf16_step(arch: TargetArch, time: u32, y: Cut, q: int, a
     let f32_tol = f32_budget_real(time);
     lemma_hw_rcp_bf16_bounds(arch);
     lemma_budget_decompose(time);
-    verimath_model::analysis::lemma_point(qv);
-    verimath_model::analysis::lemma_point(f32_tol);
-    verimath_model::analysis::lemma_point(1real);
-    verimath_model::analysis::lemma_point(0real);
-    addition::lemma_add_points(0real, 0real);
-    addition::lemma_neg(Cut::point(0real));
+    verimath_check::model_proofs::analysis::lemma_point(qv);
+    verimath_check::model_proofs::analysis::lemma_point(f32_tol);
+    verimath_check::model_proofs::analysis::lemma_point(1real);
+    verimath_check::model_proofs::analysis::lemma_point(0real);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(0real, 0real);
+    verimath_check::model_proofs::analysis::addition::lemma_neg(Cut::point(0real));
     assert(Cut::point(0real).neg() == Cut::point(0real));
-    addition::lemma_add_zero(y);
-    addition::lemma_sub(y, Cut::point(0real));
+    verimath_check::model_proofs::analysis::addition::lemma_add_zero(y);
+    verimath_check::model_proofs::analysis::addition::lemma_sub(y, Cut::point(0real));
     assert(y.sub(Cut::point(0real)) == y);
     lemma_cut_triangle(
         Cut::point(qv),
@@ -1478,10 +1595,10 @@ proof fn lemma_epilogue_bf16_step(arch: TargetArch, time: u32, y: Cut, q: int, a
         Cut::point(f32_tol),
         Cut::point(1real),
     );
-    addition::lemma_add_points(f32_tol, 1real);
-    ring::quotient::lemma_abs_point(qv);
-    addition::lemma_add_points(qv, -0real);
-    limits::lemma_point_order(abs(qv), f32_tol + 1real);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(f32_tol, 1real);
+    verimath_check::model_proofs::analysis::quotient::lemma_abs_point(qv);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(qv, -0real);
+    verimath_check::model_proofs::analysis::limits::lemma_point_order(abs(qv), f32_tol + 1real);
     assert(abs(qv) <= 2real);
     assert(Storage::Bf16.castable(qv)) by {
         lemma2_to64();
@@ -1546,13 +1663,16 @@ proof fn lemma_epilogue_bf16_step(arch: TargetArch, time: u32, y: Cut, q: int, a
                 two(-134) < 1real / 1048576real,
                 abs(qv) <= 2real,
         ;
-        verimath_model::analysis::lemma_point(bv);
-        verimath_model::analysis::lemma_point(1real / 128real + 1real / 1048576real);
-        verimath_model::analysis::lemma_point(real_dy(budget_dy(time)));
-        verimath_model::analysis::lemma_point(real_dy(abs_tol));
-        addition::lemma_add_points(bv, -qv);
-        ring::quotient::lemma_abs_point(bv - qv);
-        limits::lemma_point_order(abs(bv - qv), 1real / 128real + 1real / 1048576real);
+        verimath_check::model_proofs::analysis::lemma_point(bv);
+        verimath_check::model_proofs::analysis::lemma_point(1real / 128real + 1real / 1048576real);
+        verimath_check::model_proofs::analysis::lemma_point(real_dy(budget_dy(time)));
+        verimath_check::model_proofs::analysis::lemma_point(real_dy(abs_tol));
+        verimath_check::model_proofs::analysis::addition::lemma_add_points(bv, -qv);
+        verimath_check::model_proofs::analysis::quotient::lemma_abs_point(bv - qv);
+        verimath_check::model_proofs::analysis::limits::lemma_point_order(
+            abs(bv - qv),
+            1real / 128real + 1real / 1048576real,
+        );
         lemma_cut_triangle(
             Cut::point(bv),
             Cut::point(qv),
@@ -1560,8 +1680,14 @@ proof fn lemma_epilogue_bf16_step(arch: TargetArch, time: u32, y: Cut, q: int, a
             Cut::point(1real / 128real + 1real / 1048576real),
             Cut::point(f32_tol),
         );
-        addition::lemma_add_points(1real / 128real + 1real / 1048576real, f32_tol);
-        limits::lemma_point_order(real_dy(budget_dy(time)), real_dy(abs_tol));
+        verimath_check::model_proofs::analysis::addition::lemma_add_points(
+            1real / 128real + 1real / 1048576real,
+            f32_tol,
+        );
+        verimath_check::model_proofs::analysis::limits::lemma_point_order(
+            real_dy(budget_dy(time)),
+            real_dy(abs_tol),
+        );
     }
 }
 
@@ -1678,15 +1804,15 @@ pub(super) proof fn lemma_epilogue(
         assert forall|j: int| 0 <= j < time implies (#[trigger] xs.scores[j]).wf()
             && xs.values[j].wf() by {
             assert(scale::scaled(dots[j], scores[j]));
-            verimath_model::analysis::lemma_point(t.decode(v_words[j]));
+            verimath_check::model_proofs::analysis::lemma_point(t.decode(v_words[j]));
         }
     }
     assert(xs.has_active(0, time as int)) by {
         assert(active[k_star]);
     }
-    verimath_model::analysis::lemma_point(0real);
-    verimath_model::analysis::lemma_point(1real);
-    verimath_model::analysis::lemma_point(t.decode(sh.maximum()));
+    verimath_check::model_proofs::analysis::lemma_point(0real);
+    verimath_check::model_proofs::analysis::lemma_point(1real);
+    verimath_check::model_proofs::analysis::lemma_point(t.decode(sh.maximum()));
     let m_cut = Cut::point(t.decode(sh.maximum()));
     lemma_normalized(xs, 0, time as int, Cut::point(0real));
     lemma_normalized(xs, 0, time as int, m_cut);
@@ -1694,48 +1820,83 @@ pub(super) proof fn lemma_epilogue(
     assert forall|j: int| 0 <= j < time && #[trigger] xs.active[j] implies xs.values[j].abs().le(
         Cut::point(1real),
     ) by {
-        ring::quotient::lemma_abs_point(t.decode(v_words[j]));
-        limits::lemma_point_order(abs(t.decode(v_words[j])), 1real);
+        verimath_check::model_proofs::analysis::quotient::lemma_abs_point(t.decode(v_words[j]));
+        verimath_check::model_proofs::analysis::limits::lemma_point_order(
+            abs(t.decode(v_words[j])),
+            1real,
+        );
     }
-    range::lemma_fold_bound(xs, 0, time as int, Cut::point(0real), Cut::point(1real));
+    verimath_check::model_proofs::analysis::weighted_range::lemma_fold_bound(
+        xs,
+        0,
+        time as int,
+        Cut::point(0real),
+        Cut::point(1real),
+    );
 
     let exact0 = xs.fold(0, time as int, Cut::point(0real));
     let exactm = xs.fold(0, time as int, m_cut);
     let y = exact0.numerator.div(exact0.mass);
     assert(exactm.normalized() == Some(y));
-    ring::quotient::lemma_div(exactm.numerator, exactm.mass);
+    verimath_check::model_proofs::analysis::quotient::lemma_div(exactm.numerator, exactm.mass);
     assert(y.mul(exactm.mass) == exactm.numerator);
 
     // Therefore Cut::point(nv) - exactm.numerator - y*(Cut::point(mv) - exactm.mass) == Cut::point(nv) - y*Cut::point(mv).
-    verimath_model::analysis::lemma_point(nv);
-    verimath_model::analysis::lemma_point(mv);
+    verimath_check::model_proofs::analysis::lemma_point(nv);
+    verimath_check::model_proofs::analysis::lemma_point(mv);
     let cnv = Cut::point(nv);
     let cmv = Cut::point(mv);
     let rk = cnv.sub(exactm.numerator).sub(y.mul(cmv.sub(exactm.mass)));
     let direct = cnv.sub(y.mul(cmv));
     assert(rk == direct) by {
-        addition::lemma_neg(exactm.mass);
-        addition::lemma_neg(exactm.numerator);
-        ring::lemma_mul(y, cmv);
-        ring::lemma_mul(y, exactm.mass);
-        ring::lemma_mul_neg(y, exactm.mass);
-        ring::lemma_distributive(y, cmv, exactm.mass.neg());
-        addition::lemma_neg_add(y.mul(cmv), y.mul(exactm.mass).neg());
-        addition::lemma_neg(y.mul(cmv));
-        addition::lemma_neg(y.mul(exactm.mass).neg());
-        addition::lemma_add(y.mul(cmv).neg(), exactm.numerator);
-        addition::lemma_add(exactm.numerator.neg(), y.mul(cmv).neg());
-        addition::lemma_add(exactm.numerator.neg(), exactm.numerator);
-        addition::lemma_sub(exactm.numerator, exactm.numerator);
-        addition::lemma_add_assoc(
+        verimath_check::model_proofs::analysis::addition::lemma_neg(exactm.mass);
+        verimath_check::model_proofs::analysis::addition::lemma_neg(exactm.numerator);
+        verimath_check::model_proofs::analysis::ring::lemma_mul(y, cmv);
+        verimath_check::model_proofs::analysis::ring::lemma_mul(y, exactm.mass);
+        verimath_check::model_proofs::analysis::ring::lemma_mul_neg(y, exactm.mass);
+        verimath_check::model_proofs::analysis::ring::lemma_distributive(y, cmv, exactm.mass.neg());
+        verimath_check::model_proofs::analysis::addition::lemma_neg_add(
+            y.mul(cmv),
+            y.mul(exactm.mass).neg(),
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_neg(y.mul(cmv));
+        verimath_check::model_proofs::analysis::addition::lemma_neg(y.mul(exactm.mass).neg());
+        verimath_check::model_proofs::analysis::addition::lemma_add(
+            y.mul(cmv).neg(),
+            exactm.numerator,
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add(
+            exactm.numerator.neg(),
+            y.mul(cmv).neg(),
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add(
+            exactm.numerator.neg(),
+            exactm.numerator,
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_sub(
+            exactm.numerator,
+            exactm.numerator,
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add_assoc(
             cnv,
             exactm.numerator.neg(),
             y.mul(cmv).neg().add(exactm.numerator),
         );
-        addition::lemma_add_assoc(exactm.numerator.neg(), y.mul(cmv).neg(), exactm.numerator);
-        addition::lemma_add_assoc(exactm.numerator.neg(), exactm.numerator, y.mul(cmv).neg());
-        addition::lemma_add(Cut::point(0real), y.mul(cmv).neg());
-        addition::lemma_add_zero(y.mul(cmv).neg());
+        verimath_check::model_proofs::analysis::addition::lemma_add_assoc(
+            exactm.numerator.neg(),
+            y.mul(cmv).neg(),
+            exactm.numerator,
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add_assoc(
+            exactm.numerator.neg(),
+            exactm.numerator,
+            y.mul(cmv).neg(),
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add(
+            Cut::point(0real),
+            y.mul(cmv).neg(),
+        );
+        verimath_check::model_proofs::analysis::addition::lemma_add_zero(y.mul(cmv).neg());
     }
 
     let f32_tol = f32_budget_real(time);
@@ -1784,29 +1945,49 @@ pub(super) proof fn lemma_epilogue(
             lemma_radius(arch, num, mass, r, q);
             let qv = t.decode(q);
             let actual = abs(qv * mv - nv);
-            verimath_model::analysis::lemma_point(actual);
-            verimath_model::analysis::lemma_point(rad);
-            verimath_model::analysis::lemma_point(err_at(time as int, mv));
-            verimath_model::analysis::lemma_point(f32_tol);
-            verimath_model::analysis::lemma_point(f32_tol * mv);
-            limits::lemma_point_order(actual, rad);
-            ring::quotient::lemma_abs(direct);
-            addition::lemma_add_order(
+            verimath_check::model_proofs::analysis::lemma_point(actual);
+            verimath_check::model_proofs::analysis::lemma_point(rad);
+            verimath_check::model_proofs::analysis::lemma_point(err_at(time as int, mv));
+            verimath_check::model_proofs::analysis::lemma_point(f32_tol);
+            verimath_check::model_proofs::analysis::lemma_point(f32_tol * mv);
+            verimath_check::model_proofs::analysis::limits::lemma_point_order(actual, rad);
+            verimath_check::model_proofs::analysis::quotient::lemma_abs(direct);
+            verimath_check::model_proofs::analysis::addition::lemma_add_order(
                 direct.abs(),
                 Cut::point(err_at(time as int, mv)),
                 Cut::point(actual),
             );
-            addition::lemma_add(Cut::point(err_at(time as int, mv)), Cut::point(actual));
-            addition::lemma_add(Cut::point(err_at(time as int, mv)), Cut::point(rad));
-            addition::lemma_add_order(
+            verimath_check::model_proofs::analysis::addition::lemma_add(
+                Cut::point(err_at(time as int, mv)),
+                Cut::point(actual),
+            );
+            verimath_check::model_proofs::analysis::addition::lemma_add(
+                Cut::point(err_at(time as int, mv)),
+                Cut::point(rad),
+            );
+            verimath_check::model_proofs::analysis::addition::lemma_add_order(
                 Cut::point(actual),
                 Cut::point(rad),
                 Cut::point(err_at(time as int, mv)),
             );
-            addition::lemma_add_points(err_at(time as int, mv), rad);
-            limits::lemma_point_order(err_at(time as int, mv) + rad, f32_tol * mv);
-            ring::lemma_mul_points(f32_tol, mv);
-            residual::lemma_normalized_bound(xs, 0, time as int, nv, mv, qv, Cut::point(f32_tol));
+            verimath_check::model_proofs::analysis::addition::lemma_add_points(
+                err_at(time as int, mv),
+                rad,
+            );
+            verimath_check::model_proofs::analysis::limits::lemma_point_order(
+                err_at(time as int, mv) + rad,
+                f32_tol * mv,
+            );
+            verimath_check::model_proofs::analysis::ring::lemma_mul_points(f32_tol, mv);
+            verimath_check::model_proofs::analysis::weighted_residual::lemma_normalized_bound(
+                xs,
+                0,
+                time as int,
+                nv,
+                mv,
+                qv,
+                Cut::point(f32_tol),
+            );
             lemma_epilogue_bf16_step(arch, time, y, q, abs_tol);
         }
     }

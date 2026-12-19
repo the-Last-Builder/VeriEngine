@@ -2,6 +2,7 @@
 //! exist and represent the same real, not necessarily the same mantissa and scale.
 use super::dyadic::*;
 use super::rat::*;
+use crate::model_proofs::rounding as rounding_proofs;
 use verimath_model::opspec::value::*;
 use verimath_model::rounding::*;
 use vstd::prelude::*;
@@ -15,7 +16,7 @@ pub proof fn lemma_dy_order(a: CoreDy, b: CoreDy)
 {
     lemma_dy_to_rat_wf(a);
     lemma_dy_to_rat_wf(b);
-    lemma_rat_compare(dy_to_rat(a), dy_to_rat(b));
+    rounding_proofs::lemma_rat_compare(dy_to_rat(a), dy_to_rat(b));
 }
 
 pub proof fn lemma_dy_eq(a: CoreDy, b: CoreDy)
@@ -51,8 +52,8 @@ proof fn lemma_singleton(lo: CoreDy, hi: CoreDy, x: SpecRat)
     ensures
         real_dy(lo) == rat_real(x),
 {
-    lemma_rat_compare(dy_to_rat(lo), x);
-    lemma_rat_compare(x, dy_to_rat(hi));
+    rounding_proofs::lemma_rat_compare(dy_to_rat(lo), x);
+    rounding_proofs::lemma_rat_compare(x, dy_to_rat(hi));
 }
 
 pub fn add(a: CoreDy, b: CoreDy) -> (res: Option<CoreDy>)
@@ -76,7 +77,7 @@ pub fn add(a: CoreDy, b: CoreDy) -> (res: Option<CoreDy>)
     proof {
         lemma_dy_to_rat_wf(a);
         lemma_dy_to_rat_wf(b);
-        lemma_rat_add(dy_to_rat(a), dy_to_rat(b));
+        rounding_proofs::lemma_rat_add(dy_to_rat(a), dy_to_rat(b));
         lemma_singleton(lo, hi, rat_add(dy_to_rat(a), dy_to_rat(b)));
     }
     Some(lo)
@@ -103,7 +104,7 @@ pub fn mul(a: CoreDy, b: CoreDy) -> (res: Option<CoreDy>)
     proof {
         lemma_dy_to_rat_wf(a);
         lemma_dy_to_rat_wf(b);
-        lemma_rat_mul(dy_to_rat(a), dy_to_rat(b));
+        rounding_proofs::lemma_rat_mul(dy_to_rat(a), dy_to_rat(b));
         lemma_singleton(lo, hi, rat_mul(dy_to_rat(a), dy_to_rat(b)));
     }
     Some(lo)

@@ -24,6 +24,9 @@ use verikernel_model::machine::*;
 use verikernel_model::operational::{scalar::*, *};
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::domain::*;
+use verimath_check::model_proofs::analysis::cut::*;
+use verimath_check::model_proofs::analysis::weighted::*;
+use verimath_check::model_proofs::opspec::grouped::*;
 use verimath_model::analysis::exponential::weighted::*;
 use verimath_model::analysis::{addition, ring, *};
 use verimath_model::opspec::expr::weighted::application::grouped::{score, *};
@@ -2434,35 +2437,35 @@ proof fn lemma_max_f32_comm(arch: TargetArch, a: int, b: int)
     let y2 = crate::model_proofs::hardware_rounding::rounding::lemma_max_singleton(arch, b, a);
     if y1 != y2 {
         let sb = Storage::F32.sign_bit();
-        verimath_model::rounding::lemma_layout(y1);
-        verimath_model::rounding::lemma_layout(y2);
-        verimath_model::rounding::lemma_significand(y1);
-        verimath_model::rounding::lemma_significand(y2);
-        verimath_model::rounding::lemma_zero(false);
-        verimath_model::rounding::lemma_zero(true);
+        verimath_check::model_proofs::rounding::lemma_layout(y1);
+        verimath_check::model_proofs::rounding::lemma_layout(y2);
+        verimath_check::model_proofs::rounding::lemma_significand(y1);
+        verimath_check::model_proofs::rounding::lemma_significand(y2);
+        verimath_check::model_proofs::rounding::lemma_zero(false);
+        verimath_check::model_proofs::rounding::lemma_zero(true);
         if (y1 >= sb) == (y2 >= sb) {
             if y1 < y2 {
-                verimath_model::rounding::lemma_f32_magnitude_order(y1, y2);
+                verimath_check::model_proofs::rounding::lemma_f32_magnitude_order(y1, y2);
             } else {
-                verimath_model::rounding::lemma_f32_magnitude_order(y2, y1);
+                verimath_check::model_proofs::rounding::lemma_f32_magnitude_order(y2, y1);
             }
         } else {
             if y1 < sb {
                 assert(Storage::F32.decode(y1) == 0real && Storage::F32.decode(y2) == 0real);
                 if y1 > 0 {
-                    verimath_model::rounding::lemma_f32_magnitude_order(0, y1);
+                    verimath_check::model_proofs::rounding::lemma_f32_magnitude_order(0, y1);
                 }
                 if y2 > sb {
-                    verimath_model::rounding::lemma_f32_magnitude_order(sb, y2);
+                    verimath_check::model_proofs::rounding::lemma_f32_magnitude_order(sb, y2);
                 }
                 assert(y1 == 0 && y2 == sb);
             } else {
                 assert(Storage::F32.decode(y1) == 0real && Storage::F32.decode(y2) == 0real);
                 if y2 > 0 {
-                    verimath_model::rounding::lemma_f32_magnitude_order(0, y2);
+                    verimath_check::model_proofs::rounding::lemma_f32_magnitude_order(0, y2);
                 }
                 if y1 > sb {
-                    verimath_model::rounding::lemma_f32_magnitude_order(sb, y1);
+                    verimath_check::model_proofs::rounding::lemma_f32_magnitude_order(sb, y1);
                 }
                 assert(y2 == 0 && y1 == sb);
             }
@@ -3982,12 +3985,12 @@ proof fn lemma_pass2_acc_facts(
     lemma_fold(xs, 0, k, m_ideal);
     lemma_term(xs, k, m_ideal);
     lemma_point(Storage::F32.decode(vw[k]));
-    ring::lemma_mul(term_k.mass, xs.values[k]);
+    verimath_check::model_proofs::analysis::ring::lemma_mul(term_k.mass, xs.values[k]);
     if !active[k] {
-        ring::lemma_mul_zero(xs.values[k]);
+        verimath_check::model_proofs::analysis::ring::lemma_mul_zero(xs.values[k]);
     }
-    addition::lemma_add(pk.numerator, term_k.numerator);
-    addition::lemma_add(pk.mass, term_k.mass);
+    verimath_check::model_proofs::analysis::addition::lemma_add(pk.numerator, term_k.numerator);
+    verimath_check::model_proofs::analysis::addition::lemma_add(pk.mass, term_k.mass);
     assert(fma_rn_f32(l.target_arch, vw[k], w_w, num_w) == fma_rn_f32(
         l.target_arch,
         w_w,
@@ -5119,7 +5122,10 @@ proof fn lemma_epilogue_div(
     assert(ideal_transfer(mul_inst, s_e1, v_e1) == Some(write_ideal_reg(v_e1, mp.res_f, Some(y))))
         by {
         reveal(Cut::div);
-        ring::lemma_mul(exact_m.numerator, exact_m.mass.reciprocal());
+        verimath_check::model_proofs::analysis::ring::lemma_mul(
+            exact_m.numerator,
+            exact_m.mass.reciprocal(),
+        );
         assert(exact_m.numerator.div(exact_m.mass) == y);
     }
     lemma_step_scalar_arith(

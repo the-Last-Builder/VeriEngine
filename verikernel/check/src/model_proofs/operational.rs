@@ -19,6 +19,7 @@ pub mod bf16 {
     use verikernel_model::operational::bf16::*;
     use verikernel_model::operational::scalar::*;
     use verikernel_model::operational::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::number::*;
     use verimath_model::opspec::Storage;
     use verimath_model::rounding::*;
@@ -339,6 +340,7 @@ pub mod scalar {
     use verikernel_model::machine::*;
     use verikernel_model::operational::scalar::*;
     use verikernel_model::operational::*;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::number::*;
     use verimath_model::opspec::Storage;
     use verimath_model::rounding::*;

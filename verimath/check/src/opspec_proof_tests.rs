@@ -1,5 +1,6 @@
 //! Machine-checked satisfiable examples and rejected counterexamples for the generic OpSpec
 //! semantics. These are verified constructible examples and focused proof checks.
+use crate::model_proofs::number as number_proofs;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
@@ -2214,9 +2215,9 @@ proof fn lemma_real_dy_small()
     let d0 = CoreDy { m: 0, e: 0 };
     let d1 = CoreDy { m: 1, e: 0 };
     let d2 = CoreDy { m: 2, e: 0 };
-    verimath_model::lemma_dy_to_rat_def(d0);
-    verimath_model::lemma_dy_to_rat_def(d1);
-    verimath_model::lemma_dy_to_rat_def(d2);
+    number_proofs::lemma_dy_to_rat_def(d0);
+    number_proofs::lemma_dy_to_rat_def(d1);
+    number_proofs::lemma_dy_to_rat_def(d2);
     let r0 = verimath_model::dy_to_rat(d0);
     let r1 = verimath_model::dy_to_rat(d1);
     let r2 = verimath_model::dy_to_rat(d2);
@@ -3305,7 +3306,7 @@ proof fn lemma_real_dy_zero_exp(v: i128)
 {
     lemma_pow2_small();
     let d = CoreDy { m: v, e: 0i64 };
-    verimath_model::lemma_dy_to_rat_def(d);
+    number_proofs::lemma_dy_to_rat_def(d);
     let r = verimath_model::dy_to_rat(d);
     assert(r.num == (v as int) * (pow2(0) as int));
     assert(r.den == 1nat);
@@ -3323,7 +3324,7 @@ proof fn lemma_real_dy_neg_quarter()
 {
     lemma_pow2_small();
     let d = CoreDy { m: -1i128, e: -2i64 };
-    verimath_model::lemma_dy_to_rat_def(d);
+    number_proofs::lemma_dy_to_rat_def(d);
     let r = verimath_model::dy_to_rat(d);
     assert(r.num == -1);
     assert(r.den == 4nat);

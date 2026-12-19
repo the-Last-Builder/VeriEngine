@@ -273,7 +273,7 @@ pub(super) fn stage(
     }
     let z = immediate(0)?;
     proof {
-        verimath_model::rounding::lemma_zero(false);
+        verimath_check::model_proofs::rounding::lemma_zero(false);
         assert(zero(z));
         assert(shape(arch, f, warps, a, b));
     }

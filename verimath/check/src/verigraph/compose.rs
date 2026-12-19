@@ -3,6 +3,7 @@
 use super::lemmas::*;
 use super::types::*;
 use super::well_formed::*;
+use crate::model_proofs::number as number_proofs;
 use crate::numerics::*;
 use verimath_model::analysis::Cut;
 use verimath_model::graph::*;
@@ -5870,7 +5871,7 @@ proof fn lemma_dy_eq_real(a: CoreDy, b: CoreDy)
     lemma_dy_to_rat_wf(b);
     let ra = crate::numerics::dy_to_rat(a);
     let rb = crate::numerics::dy_to_rat(b);
-    lemma_rat_defs(ra, rb);
+    number_proofs::lemma_rat_defs(ra, rb);
     assert((ra.num * (rb.den as int)) as real == (rb.num * (ra.den as int)) as real);
     assert((ra.num as real) / (ra.den as real) == (rb.num as real) / (rb.den as real))
         by (nonlinear_arith)

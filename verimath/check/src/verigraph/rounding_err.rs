@@ -2,10 +2,15 @@
 //!
 //! Verified proof lemmas bridging `Storage::nearest` / `codes::nearest` into affine
 //! relative+absolute error bounds `|decode(nearest(x)) - x| <= u * |x| + eta`.
-use verimath_model::analysis::addition::*;
+use crate::model_proofs::analysis::addition::*;
+use crate::model_proofs::analysis::cut as cut_proofs;
+use crate::model_proofs::analysis::limits as limits_proofs;
+use crate::model_proofs::analysis::quotient::*;
+use crate::model_proofs::analysis::ring::*;
+use crate::model_proofs::opspec::value as value_proofs;
+use crate::model_proofs::rounding as rounding_proofs;
+use crate::model_proofs::rounding::codes as codes_proofs;
 use verimath_model::analysis::limits::*;
-use verimath_model::analysis::ring::quotient::*;
-use verimath_model::analysis::ring::*;
 use verimath_model::analysis::*;
 use verimath_model::number::CoreDy;
 use verimath_model::opspec::value::*;
@@ -164,7 +169,7 @@ proof fn lemma_float_significand(t: Storage, b: int)
     } else {
         e - float_bias(t)
     };
-    lemma_scale(k);
+    rounding_proofs::lemma_scale(k);
     let sc = two(k);
     let v = if e == 0 {
         (f / u as real) * sc
@@ -249,7 +254,7 @@ proof fn lemma_float_spacing(t: Storage, b: int)
                     float_mag(t, b + 1) == u as real * sp,
             ;
         } else {
-            lemma_scale(e - float_bias(t));
+            rounding_proofs::lemma_scale(e - float_bias(t));
             assert(float_spacing(t, e + 1) == 2real * sp) by (nonlinear_arith)
                 requires
                     u > 0,
@@ -279,7 +284,7 @@ proof fn lemma_float_spacing(t: Storage, b: int)
     }
     if e == 0 {
         let eta = acc_float_abs_dy(t);
-        lemma_dy_scale(eta);
+        value_proofs::lemma_dy_scale(eta);
         reveal(vstd::arithmetic::power::pow);
         match t {
             Storage::F32 => {
@@ -315,8 +320,8 @@ proof fn lemma_float_max_finite(t: Storage, b: int)
 {
     lemma_float_layout(t, b);
     lemma_float_layout(t, b + 1);
-    lemma_dy_scale(acc_float_max_finite_dy(t));
-    lemma_dy_scale(acc_float_rel_dy(t));
+    value_proofs::lemma_dy_scale(acc_float_max_finite_dy(t));
+    value_proofs::lemma_dy_scale(acc_float_rel_dy(t));
     assert(b == float_max_mag_code(t) || b == t.sign_bit() + float_max_mag_code(t));
     reveal(vstd::arithmetic::power::pow);
     match t {
@@ -368,12 +373,12 @@ proof fn lemma_float_bracket_cut(t: Storage, b: int, m: Cut) -> (lo: int)
     if t.finite(b + 1) {
         assert((b + 1 >= t.sign_bit()) == (b >= t.sign_bit()));
         let next = Cut::point(float_mag(t, b + 1));
-        lemma_point(float_mag(t, b + 1));
-        lemma_order(next, m);
+        cut_proofs::lemma_point(float_mag(t, b + 1));
+        cut_proofs::lemma_order(next, m);
         if next.le(m) {
             lemma_float_bracket_cut(t, b + 1, m)
         } else {
-            lemma_endpoints(m, float_mag(t, b + 1));
+            limits_proofs::lemma_endpoints(m, float_mag(t, b + 1));
             b
         }
     } else {
@@ -404,8 +409,8 @@ proof fn lemma_not_closer_dist_le(x: Cut, u: real, v: real)
 {
     let pu = Cut::point(u);
     let pv = Cut::point(v);
-    lemma_point(u);
-    lemma_point(v);
+    cut_proofs::lemma_point(u);
+    cut_proofs::lemma_point(v);
     lemma_neg(x);
     lemma_neg(pu);
     lemma_neg(pv);
@@ -422,7 +427,7 @@ proof fn lemma_not_closer_dist_le(x: Cut, u: real, v: real)
     assert forall|q: real| du.above(q) implies dv.above(q) by {
         if q < 0real {
             assert(dv.nonnegative());
-            lemma_point(0real);
+            cut_proofs::lemma_point(0real);
             assert(Cut::point(0real).above(q));
         } else {
             let d1 = pu.sub(x);
@@ -451,7 +456,7 @@ proof fn lemma_not_closer_dist_le(x: Cut, u: real, v: real)
                         assert forall|z: real| #[trigger] Cut::point(0real).above(z) implies pv.sub(
                             x,
                         ).above(z) by {
-                            lemma_point(0real);
+                            cut_proofs::lemma_point(0real);
                             lemma_add_intro(pv, x.neg(), aa, bb, z);
                         }
                     }
@@ -484,7 +489,7 @@ proof fn lemma_not_closer_dist_le(x: Cut, u: real, v: real)
                     if pv.sub(x).nonnegative() {
                         lemma_neg_order(pv.sub(x), q);
                         let rr = choose|r: real| r < -q && !pv.sub(x).above(r);
-                        lemma_point(0real);
+                        cut_proofs::lemma_point(0real);
                         assert(Cut::point(0real).above(rr));
                     }
                 }
@@ -505,12 +510,12 @@ proof fn lemma_not_closer_dist_le(x: Cut, u: real, v: real)
                     if pv.sub(x).nonnegative() {
                         lemma_neg_order(pv.sub(x), q);
                         let rr = choose|r: real| r < -q && !pv.sub(x).above(r);
-                        lemma_point(0real);
+                        cut_proofs::lemma_point(0real);
                         assert(Cut::point(0real).above(rr));
                     }
                 } else {
                     assert(!x.above(mid));
-                    lemma_separate(x, a, mid);
+                    cut_proofs::lemma_separate(x, a, mid);
                     assert(v - mid > q) by (nonlinear_arith)
                         requires
                             mid == (u + v) / 2real,
@@ -533,7 +538,7 @@ proof fn lemma_not_closer_dist_le(x: Cut, u: real, v: real)
                         assert forall|z: real| #[trigger] Cut::point(0real).above(z) implies pv.sub(
                             x,
                         ).above(z) by {
-                            lemma_point(0real);
+                            cut_proofs::lemma_point(0real);
                             lemma_add_intro(pv, x.neg(), aa, bb, z);
                         }
                     }
@@ -557,14 +562,14 @@ proof fn lemma_half_interval_bound(d: Cut, x: Cut, a: real, b: real)
         d.le(Cut::point((b - a) / 2real)),
 {
     let mid = (b - a) / 2real;
-    lemma_point(a);
-    lemma_point(b);
-    lemma_point(mid);
+    cut_proofs::lemma_point(a);
+    cut_proofs::lemma_point(b);
+    cut_proofs::lemma_point(mid);
     lemma_neg(Cut::point(a));
     lemma_neg(x);
-    lemma_endpoints(d, mid);
+    limits_proofs::lemma_endpoints(d, mid);
     if d.above(mid) {
-        let q = lemma_raise(d, mid);
+        let q = cut_proofs::lemma_raise(d, mid);
         assert(x.sub(Cut::point(a)).above(q));
         assert(Cut::point(b).sub(x).above(q));
         let (x1, na) = lemma_add_elim(x, Cut::point(a).neg(), q);
@@ -574,7 +579,7 @@ proof fn lemma_half_interval_bound(d: Cut, x: Cut, a: real, b: real)
         lemma_neg_order(x, nx);
         assert(b1 < b);
         let r = choose|r: real| r < -nx && !x.above(r);
-        lemma_separate(x, x1, r);
+        cut_proofs::lemma_separate(x, x1, r);
         assert(false) by (nonlinear_arith)
             requires
                 mid == (b - a) / 2real,
@@ -598,18 +603,18 @@ proof fn lemma_same_sign_dist(x: Cut, v: real)
     ensures
         Cut::point(v).sub(x).abs() == Cut::point(abs(v)).sub(x.abs()).abs(),
 {
-    lemma_point(v);
-    lemma_point(abs(v));
+    cut_proofs::lemma_point(v);
+    cut_proofs::lemma_point(abs(v));
     lemma_abs(x);
     if !x.below(0real) {
-        lemma_point(0real);
-        lemma_endpoints(x, 0real);
+        cut_proofs::lemma_point(0real);
+        limits_proofs::lemma_endpoints(x, 0real);
         assert(x.nonnegative());
         assert(x.abs() == x);
         assert(abs(v) == v);
     } else {
-        lemma_point(0real);
-        lemma_endpoints(x, 0real);
+        cut_proofs::lemma_point(0real);
+        limits_proofs::lemma_endpoints(x, 0real);
         assert(!x.nonnegative());
         assert(x.abs() == x.neg());
         assert(abs(v) == -v);
@@ -666,10 +671,10 @@ pub proof fn lemma_float_nearest_error(t: Storage, x: Cut)
     let eta_r = real_dy(acc_float_abs_dy(t));
     let u = Cut::point(u_r);
     let eta = Cut::point(eta_r);
-    lemma_point(u_r);
-    lemma_point(eta_r);
-    lemma_dy_scale(acc_float_rel_dy(t));
-    lemma_dy_scale(acc_float_abs_dy(t));
+    cut_proofs::lemma_point(u_r);
+    cut_proofs::lemma_point(eta_r);
+    value_proofs::lemma_dy_scale(acc_float_rel_dy(t));
+    value_proofs::lemma_dy_scale(acc_float_abs_dy(t));
     reveal(vstd::arithmetic::power::pow);
     match t {
         Storage::F32 => {
@@ -686,7 +691,7 @@ pub proof fn lemma_float_nearest_error(t: Storage, x: Cut)
         },
         _ => {},
     }
-    codes::lemma_nearest(t, x);
+    codes_proofs::lemma_nearest(t, x);
     let neg = x.below(0real);
     let z = if neg {
         t.sign_bit()
@@ -696,19 +701,19 @@ pub proof fn lemma_float_nearest_error(t: Storage, x: Cut)
     lemma_float_layout(t, z);
     lemma_abs(x);
     let m = x.abs();
-    lemma_point(0real);
+    cut_proofs::lemma_point(0real);
     assert(Cut::point(float_mag(t, z)).le(m));
     let lo = lemma_float_bracket_cut(t, z, m);
     lemma_float_layout(t, lo);
     lemma_float_significand(t, lo);
     let d = Cut::point(y).sub(x).abs();
-    lemma_point(y);
+    cut_proofs::lemma_point(y);
     lemma_sub(Cut::point(y), x);
     lemma_abs(Cut::point(y).sub(x));
     assert(codes::preferred(t, b, lo, x));
     lemma_not_closer_dist_le(x, y, t.decode(lo));
     lemma_same_sign_dist(x, t.decode(lo));
-    lemma_point(float_mag(t, lo));
+    cut_proofs::lemma_point(float_mag(t, lo));
     lemma_sub_abs_ordered(Cut::point(float_mag(t, lo)), m);
     assert(d.le(m.sub(Cut::point(float_mag(t, lo)))));
 
@@ -735,15 +740,15 @@ pub proof fn lemma_float_nearest_error(t: Storage, x: Cut)
         assert(codes::preferred(t, b, lo + 1, x));
         lemma_not_closer_dist_le(x, y, t.decode(lo + 1));
         lemma_same_sign_dist(x, t.decode(lo + 1));
-        lemma_point(float_mag(t, lo + 1));
-        lemma_endpoints(m, float_mag(t, lo + 1));
+        cut_proofs::lemma_point(float_mag(t, lo + 1));
+        limits_proofs::lemma_endpoints(m, float_mag(t, lo + 1));
         lemma_sub_abs_ordered(m, Cut::point(float_mag(t, lo + 1)));
         assert(d.le(Cut::point(float_mag(t, lo + 1)).sub(m)));
         lemma_half_interval_bound(d, m, float_mag(t, lo), float_mag(t, lo + 1));
         lemma_float_spacing(t, lo);
         let gap = float_mag(t, lo + 1) - float_mag(t, lo);
         let half = gap / 2real;
-        lemma_point(half);
+        cut_proofs::lemma_point(half);
         if gap == 2real * eta_r {
             assert(half == eta_r);
             assert(d.le(eta));
@@ -755,7 +760,7 @@ pub proof fn lemma_float_nearest_error(t: Storage, x: Cut)
                     half == gap / 2real,
                     float_unit(t) as real * gap <= float_mag(t, lo),
             ;
-            lemma_point_order(half, u_r * float_mag(t, lo));
+            limits_proofs::lemma_point_order(half, u_r * float_mag(t, lo));
             lemma_mul_points(u_r, float_mag(t, lo));
             lemma_mul_order(Cut::point(float_mag(t, lo)), m, u);
             lemma_mul(Cut::point(float_mag(t, lo)), u);
@@ -771,27 +776,27 @@ pub proof fn lemma_float_nearest_error(t: Storage, x: Cut)
             _ => 0real,
         };
         assert(codes::inside(x, cap));
-        lemma_point(cap);
-        lemma_point(-cap);
+        cut_proofs::lemma_point(cap);
+        cut_proofs::lemma_point(-cap);
         lemma_neg(Cut::point(float_mag(t, lo)));
         assert(m.le(Cut::point(cap))) by {
-            lemma_endpoints(x, 0real);
+            limits_proofs::lemma_endpoints(x, 0real);
             if !neg {
                 assert(x.nonnegative());
                 assert(m == x);
-                lemma_endpoints(x, cap);
+                limits_proofs::lemma_endpoints(x, cap);
             } else {
                 assert(!x.nonnegative());
                 assert(m == x.neg());
                 lemma_neg_order(x, cap);
-                lemma_endpoints(x.neg(), cap);
+                limits_proofs::lemma_endpoints(x.neg(), cap);
             }
         }
         lemma_add_order(m, Cut::point(cap), Cut::point(float_mag(t, lo)).neg());
         lemma_add_points(cap, -float_mag(t, lo));
         lemma_add_points(float_mag(t, lo), 0real);
         assert(d.le(Cut::point(cap - float_mag(t, lo))));
-        lemma_point_order(cap - float_mag(t, lo), u_r * float_mag(t, lo));
+        limits_proofs::lemma_point_order(cap - float_mag(t, lo), u_r * float_mag(t, lo));
         lemma_mul_points(u_r, float_mag(t, lo));
         lemma_mul_order(Cut::point(float_mag(t, lo)), m, u);
         lemma_mul(Cut::point(float_mag(t, lo)), u);
@@ -846,7 +851,7 @@ pub proof fn lemma_float_max_finite_castable(t: Storage, x: Cut)
         _ => 0real,
     };
     let m = real_dy(acc_float_max_finite_dy(t));
-    lemma_dy_scale(acc_float_max_finite_dy(t));
+    value_proofs::lemma_dy_scale(acc_float_max_finite_dy(t));
     reveal(vstd::arithmetic::power::pow);
     match t {
         Storage::F32 => {

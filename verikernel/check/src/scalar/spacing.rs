@@ -7,6 +7,7 @@ use verikernel_model::ir::KernelProgram;
 use verikernel_model::launch::CoreLaunch;
 use verikernel_model::satisfaction::*;
 use verimath_check::graph::{domain::*, formula::*};
+use verimath_check::model_proofs::opspec::value::*;
 use verimath_check::numerics::{
     affine::{self, Affine, Cell},
     core_dy_one, exact, policy,

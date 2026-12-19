@@ -163,14 +163,14 @@ proof fn lemma_view(
     reveal(spec_scalar_result);
     reveal(vstd::arithmetic::power::pow);
     let arch = ctx.target_arch;
-    verimath_model::analysis::ring::lemma_mul_points(x, y);
-    verimath_model::analysis::addition::lemma_add_points(x * y, z);
+    verimath_check::model_proofs::analysis::ring::lemma_mul_points(x, y);
+    verimath_check::model_proofs::analysis::addition::lemma_add_points(x * y, z);
     match inst {
         KernelInst::AddRnF32 { rhs_f32, .. } => {
             assert(Storage::F32.decode(0x3f800000) == 1real) by (compute);
-            verimath_model::analysis::limits::lemma_point_order(y, 1real);
+            verimath_check::model_proofs::analysis::limits::lemma_point_order(y, 1real);
             assert(y == 1real);
-            verimath_model::analysis::addition::lemma_add_points(x, z);
+            verimath_check::model_proofs::analysis::addition::lemma_add_points(x, z);
             assert(x * y + z == x + z) by (nonlinear_arith)
                 requires
                     y == 1real,
@@ -183,19 +183,19 @@ proof fn lemma_view(
         },
         KernelInst::SubRnF32 { .. } => {
             assert(Storage::F32.decode(0xbf800000) == -1real) by (compute);
-            verimath_model::analysis::limits::lemma_point_order(y, -1real);
+            verimath_check::model_proofs::analysis::limits::lemma_point_order(y, -1real);
             assert(y == -1real);
             assert(x * y + z == z - x) by (nonlinear_arith)
                 requires
                     y == -1real,
             ;
-            verimath_model::analysis::addition::lemma_add_points(x, 0real);
-            verimath_model::analysis::addition::lemma_add_points(z, -x);
+            verimath_check::model_proofs::analysis::addition::lemma_add_points(x, 0real);
+            verimath_check::model_proofs::analysis::addition::lemma_add_points(z, -x);
             crate::model_proofs::hardware_rounding::fused::lemma_results(arch, k, i);
         },
         KernelInst::MulRnF32 { rhs_f32, .. } => {
             assert(Storage::F32.decode(0x80000000) == 0real) by (compute);
-            verimath_model::analysis::limits::lemma_point_order(z, 0real);
+            verimath_check::model_proofs::analysis::limits::lemma_point_order(z, 0real);
             assert(z == 0real);
             crate::model_proofs::hardware_rounding::fused::lemma_results(arch, i, j);
             match rhs_f32 {

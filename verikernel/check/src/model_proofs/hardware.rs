@@ -16,8 +16,8 @@ pub proof fn lemma_profile_log2_e(arch: TargetArch)
     ensures
         profile_log2_e(spec_hw_profile(arch)),
 {
-    logarithm::lemma_inverse_log_dyadics();
-    completed::lemma_inverse_log_nearest();
+    verimath_check::model_proofs::analysis::logarithm::lemma_inverse_log_dyadics();
+    verimath_check::model_proofs::rounding::completed::lemma_inverse_log_nearest();
     match arch {
         TargetArch::Sm90 | TargetArch::Sm90a => {},
         TargetArch::Sm120 | TargetArch::Sm120a => {},
@@ -36,6 +36,7 @@ pub mod scalar {
     use verikernel_model::hardware::scalar::*;
     use verikernel_model::hardware::*;
     use verikernel_model::launch::TargetArch;
+    use verimath_check::model_proofs::rounding::*;
     use verimath_model::analysis::logarithm;
     use verimath_model::analysis::Cut;
     use verimath_model::number::*;
