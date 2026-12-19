@@ -23,6 +23,7 @@ use vstd::prelude::*;
 
 mod controls;
 pub mod grid;
+pub mod inputs;
 pub mod sfu;
 pub mod views;
 
