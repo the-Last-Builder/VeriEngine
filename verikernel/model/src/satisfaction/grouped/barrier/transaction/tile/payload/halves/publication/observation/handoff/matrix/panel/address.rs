@@ -3,6 +3,7 @@
 use super::*;
 use crate::warp::{self, rounds};
 
+pub mod history;
 mod round;
 
 verus! {
@@ -36,7 +37,7 @@ pub open spec fn before(load: Load, n: int) -> barrier::Local {
     }
 }
 
-pub open spec fn slice(
+pub open spec fn setup(
     b: barrier::Cta,
     load: Load,
     base: int,
@@ -82,6 +83,18 @@ pub open spec fn slice(
     &&& b.lines[pc + 4] == (FlatPtxLine::Inst {
         inst: KernelInst::LdMatrixX4B16 { addr_r: d, dst_r4: load.dst, trans: false },
     })
+}
+
+pub open spec fn slice(
+    b: barrier::Cta,
+    load: Load,
+    base: int,
+    r: Registers,
+    rows: u32,
+    cols: u32,
+) -> bool {
+    let h = load.warp;
+    &&& setup(b, load, base, r, rows, cols)
     &&& forall|n: int|
         1 <= n <= 4 ==> #[trigger] barrier::step(b, h, before(load, n)) == before(load, n - 1)
 }
