@@ -6,6 +6,7 @@ use verimath_model::analysis::exponential::weighted as sums;
 mod controls;
 pub mod operand;
 pub mod output;
+ pub mod precision;
 
 verus! {
 
