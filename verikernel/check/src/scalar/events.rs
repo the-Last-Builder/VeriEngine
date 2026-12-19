@@ -1,6 +1,6 @@
 //! Compose local store ledgers over actual event occurrences. Flattening counts
 //! stores; it does not impose a schedule on the threads.
-use super::{coverage::*, replay::Run};
+use super::{coverage::*, replay};
 use verikernel_model::effects::element::{self, ownership as cells};
 use verikernel_model::interference::*;
 use verikernel_model::launch::CoreParamDecl;
@@ -75,7 +75,7 @@ proof fn lemma_grid_writes(
     inp: &InputState,
     ctx: ThreadContext,
     traces: Seq<Seq<MemoryEvent>>,
-    runs: Seq<Run>,
+    runs: Seq<replay::ThreadImage>,
     w: Seq<Cell>,
 )
     requires
@@ -84,14 +84,14 @@ proof fn lemma_grid_writes(
             cells::binding(s, inp, params, ctx, mem),
         traces.len() == runs.len(),
         forall|t: int|
-            0 <= t < runs.len() ==> tracking(s, inp, ctx, #[trigger] traces[t], runs[t].writes@),
+            0 <= t < runs.len() ==> tracking(s, inp, ctx, #[trigger] traces[t], runs[t].writes),
         w.no_duplicates(),
         forall|t: int, u: int, c: Cell|
-            0 <= t < u < runs.len() && (#[trigger] runs[t].writes@.contains(c)) ==> !(
-            #[trigger] runs[u].writes@.contains(c)),
+            0 <= t < u < runs.len() && (#[trigger] runs[t].writes.contains(c)) ==> !(
+            #[trigger] runs[u].writes.contains(c)),
         forall|c: Cell| #[trigger]
             w.contains(c) <==> exists|t: int|
-                0 <= t < runs.len() && #[trigger] runs[t].writes@.contains(c),
+                0 <= t < runs.len() && #[trigger] runs[t].writes.contains(c),
     ensures
         tracking(s, inp, ctx, grid_events(traces), w),
 {
@@ -109,7 +109,7 @@ proof fn lemma_grid_writes(
     }
     assert forall|c: Cell| #[trigger] w.contains(c) <==> written(s, inp, ctx, events, c) by {
         if w.contains(c) {
-            let t = choose|t: int| 0 <= t < runs.len() && #[trigger] runs[t].writes@.contains(c);
+            let t = choose|t: int| 0 <= t < runs.len() && #[trigger] runs[t].writes.contains(c);
             assert(written(s, inp, ctx, traces[t], c));
             let i = lemma_written_store(s, inp, ctx, traces[t], c);
             lemma_grid_index(traces, t, i);
@@ -120,7 +120,7 @@ proof fn lemma_grid_writes(
             let (t, i) = grid_origin(traces, k);
             assert(traces[t][i].is_write);
             assert(written(s, inp, ctx, traces[t], c));
-            assert(runs[t].writes@.contains(c));
+            assert(runs[t].writes.contains(c));
         }
     }
     assert forall|k: int, l: int|
@@ -141,7 +141,7 @@ proof fn lemma_grid_writes(
             assert(p =~= seq![c.index as int]);
             assert(written(s, inp, ctx, traces[t], c));
             lemma_store_owner(s, inp, params, ctx, mem, traces[u], j, c);
-            assert(runs[t].writes@.contains(c) && runs[u].writes@.contains(c));
+            assert(runs[t].writes.contains(c) && runs[u].writes.contains(c));
         }
     }
 }
@@ -154,7 +154,7 @@ pub proof fn lemma_grid_tracking(
     contexts: Seq<ThreadContext>,
     initial: Map<int, int>,
     traces: Seq<Seq<MemoryEvent>>,
-    runs: Seq<Run>,
+    runs: Seq<replay::ThreadImage>,
     w: Seq<Cell>,
 )
     requires
@@ -170,15 +170,15 @@ pub proof fn lemma_grid_tracking(
                 inp,
                 contexts[t],
                 #[trigger] traces[t],
-                runs[t].writes@,
+                runs[t].writes,
             ),
         w.no_duplicates(),
         forall|t: int, u: int, c: Cell|
-            0 <= t < u < runs.len() && (#[trigger] runs[t].writes@.contains(c)) ==> !(
-            #[trigger] runs[u].writes@.contains(c)),
+            0 <= t < u < runs.len() && (#[trigger] runs[t].writes.contains(c)) ==> !(
+            #[trigger] runs[u].writes.contains(c)),
         forall|c: Cell| #[trigger]
             w.contains(c) <==> exists|t: int|
-                0 <= t < runs.len() && #[trigger] runs[t].writes@.contains(c),
+                0 <= t < runs.len() && #[trigger] runs[t].writes.contains(c),
         forall|b: int|
             0 <= b < s.domain.buffers@.len() ==> #[trigger] access_at(s, b) != Some(Access::InOut),
     ensures
@@ -194,9 +194,9 @@ pub proof fn lemma_grid_tracking(
         inp,
         ctx,
         #[trigger] traces[t],
-        runs[t].writes@,
+        runs[t].writes,
     ) by {
-        lemma_tracking_context(s, inp, contexts[t], ctx, traces[t], runs[t].writes@);
+        lemma_tracking_context(s, inp, contexts[t], ctx, traces[t], runs[t].writes);
     }
     lemma_grid_writes(s, inp, ctx, traces, runs, w);
     assert forall|t: int, i: int, u: int, j: int|
