@@ -21,7 +21,7 @@ spec fn row() -> execution::Row {
             dst_mass: d,
         },
         weight: 0x40400000,
-        half: 0x4040,
+        half: Some(0x4040),
         wide: 0x40400000,
         value: 0x3f800000,
     }

@@ -194,7 +194,7 @@ proof fn indexed(r: Run, e: weighted::Environment)
 spec fn rows() -> Seq<Step> {
     let s = Step {
         weight: 0x3f800000,
-        half: 0x3f80,
+        half: Some(0x3f80),
         wide: 0x3f800000,
         value: 0x3f800000,
         out: Pair { mass: 0x3f800000, numerator: 0x3f800000 },

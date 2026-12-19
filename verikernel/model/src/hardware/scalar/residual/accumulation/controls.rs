@@ -8,7 +8,7 @@ spec fn first() -> Step {
     Step {
         weight: 0x3f808000,
         value: 0x3f800000,
-        half: 0x3f80,
+        half: Some(0x3f80),
         wide: 0x3f800000,
         out: Pair { numerator: 0x3f800000, mass: 0x3f808000 },
     }
@@ -18,7 +18,7 @@ spec fn second() -> Step {
     Step {
         weight: 0x33800000,
         value: 0x47800000,
-        half: 0x3380,
+        half: Some(0x3380),
         wide: 0x33800000,
         out: Pair { numerator: 0x3f808000, mass: 0x3f808000 },
     }
@@ -87,7 +87,7 @@ proof fn zero_mass() {
     let row = Step {
         weight: 0x80000000,
         value: 0x3f800000,
-        half: 0x8000,
+        half: Some(0x8000),
         wide: 0x80000000,
         out: Pair { numerator: 0, mass: 0 },
     };

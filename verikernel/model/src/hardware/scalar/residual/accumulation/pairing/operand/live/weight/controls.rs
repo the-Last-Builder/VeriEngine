@@ -34,11 +34,13 @@ spec fn row(active: bool) -> execution::Row {
         weight: w,
         wide: w,
         value: 0,
-        half: if active {
-            0x3f80int
-        } else {
-            0int
-        },
+        half: Some(
+            if active {
+                0x3f80int
+            } else {
+                0int
+            },
+        ),
     }
 }
 

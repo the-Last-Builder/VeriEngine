@@ -25,7 +25,7 @@ impl Pair {
 pub ghost struct Step {
     pub weight: int,
     pub value: int,
-    pub half: int,
+    pub half: Option<int>,
     pub wide: int,
     pub out: Pair,
 }
@@ -33,8 +33,7 @@ pub ghost struct Step {
 impl Step {
     pub open spec fn allowed(self, arch: TargetArch, prior: Pair) -> bool {
         &&& Storage::F32.decode(self.weight) >= 0real
-        &&& cvt_rn_bf16_f32(arch, self.weight).allows(self.half)
-        &&& cvt_f32_bf16(arch, self.half).allows(self.wide)
+        &&& numerator_weight(arch, self.weight, self.half, self.wide)
         &&& fma_rn_f32(arch, self.wide, self.value, prior.numerator).allows(self.out.numerator)
         &&& add_rn_f32(arch, prior.mass, self.weight).allows(self.out.mass)
     }
@@ -45,7 +44,7 @@ impl Step {
         let t = Storage::F32;
         let w = t.decode(self.weight);
         let v = t.decode(self.value);
-        let cast = Storage::Bf16.decode(self.half) - w;
+        let cast = t.decode(self.wide) - w;
         let fma = t.decode(self.out.numerator) - (t.decode(self.wide) * v + t.decode(
             prior.numerator,
         ));

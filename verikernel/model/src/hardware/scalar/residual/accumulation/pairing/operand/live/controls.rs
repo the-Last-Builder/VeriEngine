@@ -19,7 +19,7 @@ spec fn row() -> execution::Row {
         },
         value: 0x3f800000,
         weight: 0x3f808000,
-        half: 0x3f80,
+        half: Some(0x3f80),
         wide: 0x3f800000,
     }
 }
@@ -166,7 +166,7 @@ proof fn gap_and_reuse(ctx: ThreadContext, overwrite: bool) {
     reveal(vstd::arithmetic::power::pow);
     assert(Storage::Bf16.finite(0x3f80) && Storage::F32.decode(0x3f808000) >= 0real
         && row().in_range(Pair { numerator: 0, mass: 0 })) by (compute);
-    lemma_widen(r.ctx.target_arch, row().half);
+    lemma_widen(r.ctx.target_arch, row().half->Some_0);
     execution::lemma_execute(r.lines, r.ctx, s, row(), prior);
     trace::lemma_path(r, 3);
     lemma_mask(r, 2, row(), true);

@@ -1,5 +1,5 @@
 //! One scalar contribution to a correlated numerator and mass. Only the
-//! numerator sees the BF16 cast. This is not a Tensor Core error model.
+//! numerator may use a BF16 cast. This is not a Tensor Core error model.
 use super::*;
 use verimath_model::analysis::addition::*;
 use verimath_model::analysis::exponential::weighted::{residual::*, Totals};
@@ -44,32 +44,49 @@ proof fn error(hw: SpecRat, exact: SpecRat, rel: CoreDy, floor: CoreDy)
     lemma_rat_compare(rat_abs(rat_sub(hw, exact)), rat_add(scale, dy_to_rat(floor)));
 }
 
-proof fn cast(arch: TargetArch, w: int, half: int, wide: int)
-    requires
-        cvt_rn_bf16_f32(arch, w).allows(half),
-        cvt_f32_bf16(arch, half).allows(wide),
-    ensures
-        packed::rounded(arch, w, half),
-        Storage::F32.finite(wide),
-        Storage::F32.decode(wide) == Storage::Bf16.decode(half),
-        ({
-            let h = spec_hw_profile(arch);
-            let x = Storage::F32.decode(w);
-            abs(Storage::F32.decode(wide) - x) <= real_dy(h.bf16_cast_rel) * abs(x) + real_dy(
-                h.bf16_cast_abs,
-            )
-        }),
-{
+/// `wide` is the actual FMA input. Without a narrowing step it must be
+/// the very same F32 word used in the add, including the sign of zero.
+pub open spec fn numerator_weight(arch: TargetArch, w: int, half: Option<int>, wide: int) -> bool {
+    match half {
+        None => Storage::F32.finite(w) && wide == w,
+        Some(b) => cvt_rn_bf16_f32(arch, w).allows(b) && cvt_f32_bf16(arch, b).allows(wide),
+    }
+}
+
+pub open spec fn cast_charge(arch: TargetArch, w: int, half: Option<int>) -> real {
     let h = spec_hw_profile(arch);
-    lemma_widen(arch, half);
-    lemma_binary_value(Storage::F32, w);
-    lemma_binary_value(Storage::Bf16, half);
-    error(
-        binary_value(Storage::Bf16, half),
-        binary_value(Storage::F32, w),
-        h.bf16_cast_rel,
-        h.bf16_cast_abs,
-    );
+    match half {
+        None => 0real,
+        Some(_) => real_dy(h.bf16_cast_rel) * abs(Storage::F32.decode(w)) + real_dy(
+            h.bf16_cast_abs,
+        ),
+    }
+}
+
+proof fn cast(arch: TargetArch, w: int, half: Option<int>, wide: int)
+    requires
+        numerator_weight(arch, w, half, wide),
+    ensures
+        Storage::F32.finite(w) && Storage::F32.finite(wide),
+        match half {
+            None => wide == w,
+            Some(b) => packed::rounded(arch, w, b) && Storage::F32.decode(wide)
+                == Storage::Bf16.decode(b),
+        },
+        abs(Storage::F32.decode(wide) - Storage::F32.decode(w)) <= cast_charge(arch, w, half),
+{
+    if let Some(b) = half {
+        let h = spec_hw_profile(arch);
+        lemma_widen(arch, b);
+        lemma_binary_value(Storage::F32, w);
+        lemma_binary_value(Storage::Bf16, b);
+        error(
+            binary_value(Storage::Bf16, b),
+            binary_value(Storage::F32, w),
+            h.bf16_cast_rel,
+            h.bf16_cast_abs,
+        );
+    }
 }
 
 proof fn numerator(arch: TargetArch, p: int, wide: int, v: int, out: int)
@@ -279,7 +296,7 @@ pub proof fn lemma_step(
     d: int,
     w: int,
     v: int,
-    half: int,
+    half: Option<int>,
     wide: int,
     next_p: int,
     next_d: int,
@@ -288,12 +305,15 @@ pub proof fn lemma_step(
         y.wf(),
         Storage::F32.decode(d) >= 0real,
         Storage::F32.decode(w) >= 0real,
-        cvt_rn_bf16_f32(arch, w).allows(half),
-        cvt_f32_bf16(arch, half).allows(wide),
+        numerator_weight(arch, w, half, wide),
         fma_rn_f32(arch, wide, v, p).allows(next_p),
         add_rn_f32(arch, d, w).allows(next_d),
     ensures
-        packed::rounded(arch, w, half),
+        match half {
+            None => wide == w,
+            Some(b) => packed::rounded(arch, w, b) && Storage::F32.decode(wide)
+                == Storage::Bf16.decode(b),
+        },
         Storage::F32.finite(wide),
         Storage::F32.finite(p) && Storage::F32.finite(d) && Storage::F32.finite(v),
         Storage::F32.finite(next_p) && Storage::F32.finite(next_d),
@@ -304,11 +324,11 @@ pub proof fn lemma_step(
             let value = t.decode(v);
             let fused = t.decode(wide) * value + t.decode(p);
             let sum = t.decode(d) + weight;
-            let delta = Storage::Bf16.decode(half) - weight;
+            let delta = t.decode(wide) - weight;
             let fma = t.decode(next_p) - fused;
             let dp = delta * value + fma;
             let dd = t.decode(next_d) - sum;
-            let bc = real_dy(h.bf16_cast_rel) * weight + real_dy(h.bf16_cast_abs);
+            let bc = cast_charge(arch, w, half);
             let bf = real_dy(h.f32_fma_rel) * abs(fused) + real_dy(h.f32_subnormal_abs);
             let bp = bc * abs(value) + bf;
             let bd = real_dy(h.f32_add_rel) * sum + real_dy(h.f32_subnormal_abs);
@@ -317,7 +337,7 @@ pub proof fn lemma_step(
             let term = Cut::point(value).sub(y);
             let err = Cut::point(dp).sub(y.mul(Cut::point(dd)));
             let base = prior.abs().add(Cut::point(weight).mul(term.abs()));
-            &&& t.decode(wide) == Storage::Bf16.decode(half)
+            &&& half is None ==> delta == 0real && bc == 0real && dp == fma && bp == bf
             &&& t.decode(next_d) >= t.decode(d) && t.decode(next_d) >= weight
             &&& (t.decode(next_d) > 0real) == (sum > 0real)
             &&& abs(delta) <= bc && abs(fma) <= bf && abs(dp) <= bp && abs(dd) <= bd
@@ -340,7 +360,7 @@ pub proof fn lemma_step(
     let fma = t.decode(next_p) - fused;
     let dp = delta * value + fma;
     let dd = t.decode(next_d) - sum;
-    let bc = real_dy(h.bf16_cast_rel) * weight + real_dy(h.bf16_cast_abs);
+    let bc = cast_charge(arch, w, half);
     let bf = real_dy(h.f32_fma_rel) * abs(fused) + real_dy(h.f32_subnormal_abs);
     let bp = bc * abs(value) + bf;
     let bd = real_dy(h.f32_add_rel) * sum + real_dy(h.f32_subnormal_abs);

@@ -8,7 +8,7 @@ spec fn row() -> accumulation::Step {
     accumulation::Step {
         weight: 0x40400000,
         value: 0x3fc00000,
-        half: 0x4040,
+        half: Some(0x4040),
         wide: 0x40400000,
         out: accumulation::Pair { numerator: 0x40900000, mass: 0x40400000 },
     }
