@@ -514,6 +514,62 @@ pub proof fn lemma_isolated_byte(
     }
 }
 
+/// Project every physical permission to one thread's view of the shared
+/// parameter map. The event order and source of each occurrence are unchanged.
+pub(crate) proof fn lemma_isolated_permissions(
+    s: &OpSpec,
+    inp: &InputState,
+    lines: Seq<FlatPtxLine>,
+    contexts: Seq<ThreadContext>,
+    state: ThreadState,
+    ns: Seq<nat>,
+    owner: int,
+)
+    requires
+        0 <= owner < contexts.len(),
+        isolated_returns(lines, contexts, state, ns),
+        forall|t: int|
+            0 <= t < contexts.len() ==> cells::accesses_allowed(
+                s,
+                inp,
+                #[trigger] contexts[t],
+                spec_collect_trace_events(lines, contexts[t], state, ns[t]),
+            ),
+    ensures
+        cells::accesses_allowed(
+            s,
+            inp,
+            contexts[owner],
+            grid_events(isolated_traces(lines, contexts, state, ns)),
+        ),
+{
+    hide(spec_trace_ends);
+    let traces = isolated_traces(lines, contexts, state, ns);
+    assert forall|t: int| 0 <= t < traces.len() implies cells::accesses_allowed(
+        s,
+        inp,
+        contexts[owner],
+        #[trigger] traces[t],
+    ) by {
+        let ctx = contexts[t];
+        let local = traces[t];
+        assert(cells::accesses_allowed(s, inp, ctx, local));
+        assert forall|i: int| 0 <= i < local.len() implies exists|b: u32, p: Shape|
+            cells::permitted_at(s, inp, contexts[owner], #[trigger] local[i], b, p) by {
+            let (b, p) = choose|b: u32, p: Shape| cells::permitted_at(s, inp, ctx, local[i], b, p);
+            assert(cells::permitted_at(s, inp, contexts[owner], local[i], b, p));
+        }
+    }
+    let events = grid_events(traces);
+    assert forall|k: int| 0 <= k < events.len() implies {
+        let (t, i) = grid_origin(traces, k);
+        occurrence(traces, t, i) && traces[t][i] == #[trigger] events[k]
+    } by {
+        lemma_grid_origin(traces, k);
+    }
+    assert(cells::accesses_allowed(s, inp, contexts[owner], events));
+}
+
 /// Permissions refer to the real events and context of each thread. Coverage is
 /// global, on the very same occurrences. No supplied trace or final image is needed.
 pub proof fn lemma_isolated_effects(
@@ -570,29 +626,7 @@ pub proof fn lemma_isolated_effects(
     hide(cells::binding);
     let traces = isolated_traces(lines, contexts, state, ns);
     lemma_isolated_completion(lines, contexts, state, ns);
-    assert forall|t: int| 0 <= t < traces.len() implies cells::accesses_allowed(
-        s,
-        inp,
-        contexts[0],
-        #[trigger] traces[t],
-    ) by {
-        let ctx = contexts[t];
-        let local = traces[t];
-        assert(cells::accesses_allowed(s, inp, ctx, local));
-        assert forall|i: int| 0 <= i < local.len() implies exists|b: u32, p: Shape|
-            cells::permitted_at(s, inp, contexts[0], #[trigger] local[i], b, p) by {
-            let (b, p) = choose|b: u32, p: Shape| cells::permitted_at(s, inp, ctx, local[i], b, p);
-            assert(cells::permitted_at(s, inp, contexts[0], local[i], b, p));
-        }
-    }
-    let events = grid_events(traces);
-    assert forall|k: int| 0 <= k < events.len() implies {
-        let (t, i) = grid_origin(traces, k);
-        occurrence(traces, t, i) && traces[t][i] == #[trigger] events[k]
-    } by {
-        lemma_grid_origin(traces, k);
-    }
-    assert(cells::accesses_allowed(s, inp, contexts[0], events));
+    lemma_isolated_permissions(s, inp, lines, contexts, state, ns, 0);
     assert forall|after: Map<int, int>| #[trigger]
         grid_completion(state.mem, after, traces) implies {
         &&& spec_mem_well_formed(after)

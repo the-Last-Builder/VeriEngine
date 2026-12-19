@@ -11,7 +11,7 @@ verus! {
 
 /// Rebinding choices preserves addresses, including the full set of store
 /// occurrences counted at each cell. No permission or binding premise is needed.
-proof fn lemma_observation_params(
+pub(crate) proof fn lemma_observation_params(
     s: &OpSpec,
     inp: &InputState,
     ctx: ThreadContext,

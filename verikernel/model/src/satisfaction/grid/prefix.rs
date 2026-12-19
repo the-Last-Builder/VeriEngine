@@ -11,7 +11,7 @@ use crate::visibility::*;
 verus! {
 
 /// The cutoff counts steps, not events. Advance the base even on silent steps.
-proof fn lemma_collected_prefix(
+pub(crate) proof fn lemma_collected_prefix(
     lines: Seq<FlatPtxLine>,
     ctx: ThreadContext,
     init: ThreadState,
