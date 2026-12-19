@@ -28,6 +28,79 @@ pub open spec fn scratch_fits(inst: KernelInst, count: nat) -> bool {
     }
 }
 
+pub open spec fn operand(inst: KernelInst) -> Option<(Reg64, Storage)> {
+    match inst {
+        KernelInst::LdGlobalF32 { addr_rd, .. } | KernelInst::StGlobalF32 { addr_rd, .. } => Some(
+            (addr_rd, Storage::F32),
+        ),
+        KernelInst::LdGlobalBf16ToF32 { addr_rd, .. }
+        | KernelInst::StGlobalF32AsBf16 { addr_rd, .. } => Some((addr_rd, Storage::Bf16)),
+        _ => None,
+    }
+}
+
+/// The current physical address selects this declared cell in the instruction's format.
+pub open spec fn at(
+    s: &OpSpec,
+    ctx: ThreadContext,
+    pre: ThreadState,
+    inst: KernelInst,
+    c: Cell,
+) -> bool {
+    match operand(inst) {
+        Some((rd, d)) => {
+            &&& coverage::declared(s, c)
+            &&& element::supported(d)
+            &&& verimath_model::opspec::expr::buffer_dtype_at(s, c.buffer as int) == d
+            &&& spec_current_rd(pre, rd) == Ok(element::at(s, ctx, c.buffer, seq![c.index as int]))
+        },
+        None => false,
+    }
+}
+
+/// The register and image update for an access to an already identified cell.
+pub open spec fn change(
+    s: &OpSpec,
+    beforebank: Seq<Option<Float>>,
+    beforew: Seq<Cell>,
+    beforef: Seq<Float>,
+    afterbank: Seq<Option<Float>>,
+    afterw: Seq<Cell>,
+    afterf: Seq<Float>,
+    inst: KernelInst,
+    c: Cell,
+) -> bool {
+    match inst {
+        KernelInst::LdGlobalF32 { dst_f, .. } | KernelInst::LdGlobalBf16ToF32 { dst_f, .. } => {
+            let i = dst_f.id as int;
+            &&& coverage::recorded(s, beforew, c, false, afterw)
+            &&& afterf == beforef
+            &&& i < beforebank.len() && i < afterbank.len()
+            &&& afterbank[i] is Some
+            &&& image::value(s.domain.buffers@, beforew, beforef, c, afterbank[i]->Some_0)
+            &&& afterbank == beforebank.update(i, afterbank[i])
+        },
+        KernelInst::StGlobalF32 { val_f, .. } | KernelInst::StGlobalF32AsBf16 { val_f, .. } => {
+            let i = val_f.id as int;
+            &&& coverage::recorded(s, beforew, c, true, afterw)
+            &&& i < beforebank.len() && beforebank[i] is Some
+            &&& afterbank == beforebank
+            &&& afterf.len() == beforef.len() + 1
+            &&& afterf == beforef.push(afterf[beforef.len() as int])
+            &&& if inst is StGlobalF32AsBf16 {
+                float::packed::cast_correct(
+                    TargetArch::Sm90,
+                    beforebank[i]->Some_0,
+                    afterf[beforef.len() as int],
+                )
+            } else {
+                afterf[beforef.len() as int] == beforebank[i]->Some_0
+            }
+        },
+        _ => false,
+    }
+}
+
 spec fn access(
     s: &OpSpec,
     addr: &AddrBank,
@@ -40,49 +113,11 @@ spec fn access(
     inst: KernelInst,
     c: Cell,
 ) -> bool {
-    match inst {
-        KernelInst::LdGlobalF32 { dst_f, addr_rd }
-        | KernelInst::LdGlobalBf16ToF32 { dst_f, addr_rd, .. } => {
-            let i = dst_f.id as int;
-            let d = if inst is LdGlobalF32 {
-                Storage::F32
-            } else {
-                Storage::Bf16
-            };
-            &&& address::resolves(s, addr, addr_rd, d, c)
-            &&& coverage::recorded(s, beforew, c, false, afterw)
-            &&& afterf == beforef
-            &&& i < beforebank.len() && i < afterbank.len()
-            &&& afterbank[i] is Some
-            &&& image::value(s.domain.buffers@, beforew, beforef, c, afterbank[i]->Some_0)
-            &&& afterbank == beforebank.update(i, afterbank[i])
-        },
-        KernelInst::StGlobalF32 { addr_rd, val_f }
-        | KernelInst::StGlobalF32AsBf16 { addr_rd, val_f, .. } => {
-            let i = val_f.id as int;
-            let d = if inst is StGlobalF32 {
-                Storage::F32
-            } else {
-                Storage::Bf16
-            };
-            &&& address::resolves(s, addr, addr_rd, d, c)
-            &&& coverage::recorded(s, beforew, c, true, afterw)
-            &&& i < beforebank.len() && beforebank[i] is Some
-            &&& afterbank == beforebank
-            &&& afterf.len() == beforef.len() + 1
-            &&& afterf == beforef.push(afterf[beforef.len() as int])
-            &&& if d is Bf16 {
-                float::packed::cast_correct(
-                    TargetArch::Sm90,
-                    beforebank[i]->Some_0,
-                    afterf[beforef.len() as int],
-                )
-            } else {
-                afterf[beforef.len() as int] == beforebank[i]->Some_0
-            }
-        },
-        _ => false,
+    &&& match operand(inst) {
+        Some((rd, d)) => address::resolves(s, addr, rd, d, c),
+        None => false,
     }
+    &&& change(s, beforebank, beforew, beforef, afterbank, afterw, afterf, inst, c)
 }
 
 pub closed spec fn transfer(
@@ -293,6 +328,86 @@ pub proof fn lemma_next(
             &&& coverage::tracking(s, inp, ctx, events.push(e), afterw)
         }),
 {
+    hide(spec_step);
+    hide(ideal_step);
+    hide(spec_step_mem_event);
+    hide(change);
+    let c = choose|c: Cell|
+        access(s, addr, beforebank, beforew, beforef, afterbank, afterw, afterf, inst, c);
+    let (rd, d) = operand(inst)->Some_0;
+    address::lemma_cell(s, addr, ctx, pre, rd, d, c);
+    lemma_at(
+        s,
+        c,
+        beforebank,
+        beforew,
+        beforef,
+        afterbank,
+        afterw,
+        afterf,
+        inst,
+        inp,
+        params,
+        ctx,
+        initial,
+        pre,
+        v,
+        lines,
+        index,
+        events,
+    );
+    address::lemma_frame(s, addr, ctx, pre, spec_step(lines, ctx, pre)->Next_0);
+}
+
+/// Advance the physical and ideal executions once the caller has resolved the cell.
+pub proof fn lemma_at(
+    s: &OpSpec,
+    c: Cell,
+    beforebank: Seq<Option<Float>>,
+    beforew: Seq<Cell>,
+    beforef: Seq<Float>,
+    afterbank: Seq<Option<Float>>,
+    afterw: Seq<Cell>,
+    afterf: Seq<Float>,
+    inst: KernelInst,
+    inp: &InputState,
+    params: Seq<CoreParamDecl>,
+    ctx: ThreadContext,
+    initial: Map<int, int>,
+    pre: ThreadState,
+    v: IdealValues,
+    lines: Seq<FlatPtxLine>,
+    index: nat,
+    events: Seq<MemoryEvent>,
+)
+    requires
+        static_vectors(s),
+        ownership::binding(s, inp, params, ctx, initial),
+        scratch_fits(inst, pre.h.len()),
+        at(s, ctx, pre, inst, c),
+        registers::represented(beforebank, formula::old_at(s, inp), pre, v),
+        image::represented(s, inp, ctx, pre, v, beforew, beforef),
+        coverage::tracking(s, inp, ctx, events, beforew),
+        change(s, beforebank, beforew, beforef, afterbank, afterw, afterf, inst, c),
+        pre.pc < lines.len(),
+        lines[pre.pc as int] == (FlatPtxLine::Inst { inst }),
+    ensures
+        spec_step(lines, ctx, pre) is Next,
+        ideal_step(lines, ctx, pre, v) is Some,
+        spec_step_mem_event(lines, ctx, pre, index) is Some,
+        ({
+            let post = spec_step(lines, ctx, pre)->Next_0;
+            let u = ideal_step(lines, ctx, pre, v)->Some_0;
+            let e = spec_step_mem_event(lines, ctx, pre, index)->Some_0;
+            &&& post.pc == pre.pc + 1
+            &&& post.h.len() == pre.h.len()
+            &&& e.pc == pre.pc && e.step_index == index
+            &&& post.r == pre.r && post.rd == pre.rd && post.p == pre.p
+            &&& registers::represented(afterbank, formula::old_at(s, inp), post, u)
+            &&& image::represented(s, inp, ctx, post, u, afterw, afterf)
+            &&& coverage::tracking(s, inp, ctx, events.push(e), afterw)
+        }),
+{
     hide(ownership::binding);
     hide(coverage::tracking);
     hide(image::represented);
@@ -304,18 +419,7 @@ pub proof fn lemma_next(
     hide(spec_load_u32_le);
     hide(spec_store_u32_le);
     hide(spec_bytes_initialized);
-    let c = choose|c: Cell|
-        access(s, addr, beforebank, beforew, beforef, afterbank, afterw, afterf, inst, c);
-    let (rd, d) = match inst {
-        KernelInst::LdGlobalF32 { addr_rd, .. } | KernelInst::StGlobalF32 { addr_rd, .. } => (
-            addr_rd,
-            Storage::F32,
-        ),
-        KernelInst::LdGlobalBf16ToF32 { addr_rd, .. }
-        | KernelInst::StGlobalF32AsBf16 { addr_rd, .. } => (addr_rd, Storage::Bf16),
-        _ => return,
-    };
-    address::lemma_cell(s, addr, ctx, pre, rd, d, c);
+    let (rd, d) = operand(inst)->Some_0;
     let p = seq![c.index as int];
     let a = element::at(s, ctx, c.buffer, p);
     let old = formula::old_at(s, inp);
@@ -389,7 +493,6 @@ pub proof fn lemma_next(
         },
         _ => return,
     }
-    address::lemma_frame(s, addr, ctx, pre, post);
     coverage::lemma_extend(s, inp, params, ctx, initial, events, beforew, c, e, afterw);
 }
 
