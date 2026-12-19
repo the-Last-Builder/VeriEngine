@@ -14,6 +14,8 @@ use verimath_model::opspec::value::*;
 use verimath_model::opspec::*;
 use vstd::prelude::*;
 
+pub mod coordinate;
+
 verus! {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
