@@ -785,3 +785,317 @@ fn rectangular_gather_needs_no_shape_only_input() {
         })
     );
 }
+
+#[function(outputs(y, z))]
+fn rmsnorm_residual(
+    x: Value<Real, 2>,
+    r: Value<Real, 2>,
+    w: Value<Real, 2>,
+    eps: Value<Real, 0>,
+) -> (Value<Real, 2>, Value<Real, 2>) {
+    let h = x + r;
+    let ms = (h * h).row_mean();
+    let s = (ms + eps.broadcast_like(ms)).rsqrt();
+    let y = (h * s.broadcast_cols_like(h)) * w.broadcast_rows_like(h);
+    let z = h + y;
+    (y, z)
+}
+
+#[function(outputs(h))]
+fn add_2d(x: Value<Real, 2>, r: Value<Real, 2>) -> Value<Real, 2> {
+    x + r
+}
+
+#[function(outputs(s))]
+fn rms_scale_2d(h: Value<Real, 2>, eps: Value<Real, 0>) -> Value<Real, 2> {
+    let ms = (h * h).row_mean();
+    (ms + eps.broadcast_like(ms)).rsqrt()
+}
+
+#[function(outputs(y))]
+fn scale_mul_2d(h: Value<Real, 2>, s: Value<Real, 2>, w: Value<Real, 2>) -> Value<Real, 2> {
+    (h * s.broadcast_cols_like(h)) * w.broadcast_rows_like(h)
+}
+
+#[function(outputs(h, s))]
+fn stage1_h_s(
+    x: Value<Real, 2>,
+    r: Value<Real, 2>,
+    eps: Value<Real, 0>,
+) -> (Value<Real, 2>, Value<Real, 2>) {
+    let h = x + r;
+    let ms = (h * h).row_mean();
+    let s = (ms + eps.broadcast_like(ms)).rsqrt();
+    (h, s)
+}
+
+#[function(outputs(y, z))]
+fn stage2_y_z(
+    h: Value<Real, 2>,
+    s: Value<Real, 2>,
+    w: Value<Real, 2>,
+) -> (Value<Real, 2>, Value<Real, 2>) {
+    let y = (h * s.broadcast_cols_like(h)) * w.broadcast_rows_like(h);
+    let z = h + y;
+    (y, z)
+}
+
+#[test]
+fn rmsnorm_residual_single_reference_projects_three_realizations_and_exact_liveness() {
+    let rows = 4;
+    let width = 8;
+    let unit = verimath::CoreValueRange {
+        lo: CoreDy { m: -1, e: 0 },
+        hi: CoreDy { m: 1, e: 0 },
+    };
+    let eps_range = verimath::CoreValueRange {
+        lo: CoreDy { m: 1, e: 0 },
+        hi: CoreDy { m: 1, e: 0 },
+    };
+    let ref_tol = TolerancePolicy::Bounded {
+        abs_tol: CoreDy { m: 1, e: -10 },
+        rel_tol: CoreDy { m: 1, e: -10 },
+        scale: ToleranceScale::Exact,
+    };
+    let reference = rmsnorm_residual::freeze(
+        rmsnorm_residual::Tensors {
+            x: Tensor::f32([rows, width]).range(unit),
+            r: Tensor::f32([rows, width]).range(unit),
+            w: Tensor::f32([1, width]).range(unit),
+            eps: Tensor::f32([]).range(eps_range),
+            y: Tensor::f32([rows, width]),
+            z: Tensor::f32([rows, width]),
+        },
+        Contract::algebraic(ref_tol),
+    )
+    .unwrap();
+
+    // Locate `h`, `s`, `y`, `z` directly inside the untouched reference DAG.
+    let (h_id, s_id, y_id, z_id) = reference
+        .with(|op| {
+            let m = op.math();
+            let nodes = &reference.data().math.nodes;
+            let z_id = m.z.id();
+            let y_id = m.y.id();
+            let (h_id, y_check) = binary(nodes, z_id, BinaryOp::Add);
+            assert_eq!(y_check, y_id);
+            let (hs_id, _) = binary(nodes, y_id, BinaryOp::Mul);
+            let (h_check, s_id) = binary(nodes, hs_id, BinaryOp::Mul);
+            assert_eq!(h_check, h_id);
+            (h_id, s_id, y_id, z_id)
+        })
+        .unwrap();
+
+    // Liveness check 1: re-cut after `s` requires BOTH `h[rows, width]` and `s[rows, 1]` as live-outs.
+    let mut stage1_cut = reference.cut_builder();
+    stage1_cut.include_subgraph(&[h_id, s_id]).unwrap();
+    let stage1_live = stage1_cut.required_live_outs();
+    assert!(stage1_live.contains(&h_id));
+    assert!(stage1_live.contains(&s_id));
+    assert!(!stage1_live.contains(&y_id));
+
+    // Liveness check 2: fusing up to `y` while leaving `z` outside REQUIRES `h` as a live-out.
+    let mut y_only_cut = reference.cut_builder();
+    y_only_cut.include_subgraph(&[y_id]).unwrap();
+    let y_only_live = y_only_cut.required_live_outs();
+    assert!(y_only_live.contains(&y_id));
+    assert!(y_only_live.contains(&h_id));
+
+    // Liveness check 3: fusing `y` and `z` together keeps `h` and `s` completely internal!
+    let mut full_cut = reference.cut_builder();
+    full_cut.include_subgraph(&[y_id, z_id]).unwrap();
+    let full_live = full_cut.required_live_outs();
+    assert_eq!(full_live, vec![y_id, z_id]);
+    assert!(!full_live.contains(&h_id));
+    assert!(!full_live.contains(&s_id));
+
+    let k_contract = Contract::algebraic(TolerancePolicy::Bounded {
+        abs_tol: CoreDy { m: 1, e: -20 },
+        rel_tol: CoreDy { m: 1, e: -20 },
+        scale: ToleranceScale::Exact,
+    });
+
+    // Realization 1: 4 separate unfused kernels against the untouched reference.
+    let g_unfused = reference
+        .with(|op| {
+            let p = op.ports();
+            let mut gb = reference.graph_builder();
+            let sx = gb.slot_for_port(p.x).unwrap();
+            let sr = gb.slot_for_port(p.r).unwrap();
+            let sw = gb.slot_for_port(p.w).unwrap();
+            let sy = gb.slot_for_port(p.y).unwrap();
+            let sz = gb.slot_for_port(p.z).unwrap();
+            let sh = gb.intermediate(Storage::F32, &[rows, width], None).unwrap();
+            let ss = gb.intermediate(Storage::F32, &[rows, 1], None).unwrap();
+            let k_add = add_2d::freeze(
+                add_2d::Tensors {
+                    x: Tensor::f32([rows, width]),
+                    r: Tensor::f32([rows, width]),
+                    h: Tensor::f32([rows, width]),
+                },
+                k_contract,
+            )
+            .unwrap();
+            let k_rms = rms_scale_2d::freeze(
+                rms_scale_2d::Tensors {
+                    h: Tensor::f32([rows, width]),
+                    eps: Tensor::f32([]).range(eps_range),
+                    s: Tensor::f32([rows, 1]),
+                },
+                k_contract,
+            )
+            .unwrap();
+            let k_mul = scale_mul_2d::freeze(
+                scale_mul_2d::Tensors {
+                    h: Tensor::f32([rows, width]),
+                    s: Tensor::f32([rows, 1]),
+                    w: Tensor::f32([1, width]),
+                    y: Tensor::f32([rows, width]),
+                },
+                k_contract,
+            )
+            .unwrap();
+            let k_res = add_2d::freeze(
+                add_2d::Tensors {
+                    x: Tensor::f32([rows, width]),
+                    r: Tensor::f32([rows, width]),
+                    h: Tensor::f32([rows, width]),
+                },
+                k_contract,
+            )
+            .unwrap();
+            gb.call_frozen(k_add, vec![], vec![], &[sx, sr, sh])
+                .unwrap()
+                .call_frozen(k_rms, vec![], vec![0], &[sh, ss])
+                .unwrap()
+                .call_frozen(k_mul, vec![], vec![], &[sh, ss, sw, sy])
+                .unwrap()
+                .call_frozen(k_res, vec![], vec![], &[sh, sy, sz])
+                .unwrap();
+            gb.build()
+        })
+        .unwrap();
+    assert_eq!(g_unfused.calls.len(), 4);
+    assert_eq!(g_unfused.slots.len(), 7);
+
+    // Realization 2: fully fused single kernel.
+    let g_fused = reference
+        .with(|op| {
+            let p = op.ports();
+            let mut gb = reference.graph_builder();
+            let sx = gb.slot_for_port(p.x).unwrap();
+            let sr = gb.slot_for_port(p.r).unwrap();
+            let sw = gb.slot_for_port(p.w).unwrap();
+            let sy = gb.slot_for_port(p.y).unwrap();
+            let sz = gb.slot_for_port(p.z).unwrap();
+            let k_fused = rmsnorm_residual::freeze(
+                rmsnorm_residual::Tensors {
+                    x: Tensor::f32([rows, width]).range(unit),
+                    r: Tensor::f32([rows, width]).range(unit),
+                    w: Tensor::f32([1, width]).range(unit),
+                    eps: Tensor::f32([]).range(eps_range),
+                    y: Tensor::f32([rows, width]),
+                    z: Tensor::f32([rows, width]),
+                },
+                k_contract,
+            )
+            .unwrap();
+            gb.call_frozen(k_fused, vec![], vec![0], &[sx, sr, sw, sy, sz])
+                .unwrap();
+            gb.build()
+        })
+        .unwrap();
+    assert_eq!(g_fused.calls.len(), 1);
+    assert_eq!(g_fused.slots.len(), 5);
+
+    // Realization 3: re-cut after `s`, passing `h[rows, width]` (F32 or BF16) and `s[rows, 1]`.
+    for h_storage in [Storage::F32, Storage::Bf16] {
+        let g_recut = reference
+            .with(|op| {
+                let p = op.ports();
+                let mut gb = reference.graph_builder();
+                let sx = gb.slot_for_port(p.x).unwrap();
+                let sr = gb.slot_for_port(p.r).unwrap();
+                let sw = gb.slot_for_port(p.w).unwrap();
+                let sy = gb.slot_for_port(p.y).unwrap();
+                let sz = gb.slot_for_port(p.z).unwrap();
+                let sh = gb.intermediate(h_storage, &[rows, width], None).unwrap();
+                let ss = gb.intermediate(Storage::F32, &[rows, 1], None).unwrap();
+                let k1 = stage1_h_s::freeze(
+                    stage1_h_s::Tensors {
+                        x: Tensor::f32([rows, width]),
+                        r: Tensor::f32([rows, width]),
+                        eps: Tensor::f32([]).range(eps_range),
+                        h: Tensor::new(h_storage, [rows, width]),
+                        s: Tensor::f32([rows, 1]),
+                    },
+                    k_contract,
+                )
+                .unwrap();
+                let k2 = stage2_y_z::freeze(
+                    stage2_y_z::Tensors {
+                        h: Tensor::new(h_storage, [rows, width]),
+                        s: Tensor::f32([rows, 1]),
+                        w: Tensor::f32([1, width]),
+                        y: Tensor::f32([rows, width]),
+                        z: Tensor::f32([rows, width]),
+                    },
+                    k_contract,
+                )
+                .unwrap();
+                gb.call_frozen(k1, vec![], vec![0], &[sx, sr, sh, ss])
+                    .unwrap()
+                    .call_frozen(k2, vec![], vec![], &[sh, ss, sw, sy, sz])
+                    .unwrap();
+                gb.build()
+            })
+            .unwrap();
+        assert_eq!(g_recut.calls.len(), 2);
+        assert_eq!(g_recut.slots[5].dtype, h_storage);
+    }
+}
+
+#[function(outputs(y, next_a = state_a, next_b = state_b))]
+fn two_state_step(
+    x: Value<Real, 1>,
+    state_a: Value<Real, 1>,
+    state_b: Value<Real, 1>,
+) -> (Value<Real, 1>, Value<Real, 1>, Value<Real, 1>) {
+    let next_a = x + state_a;
+    let next_b = state_b + state_b;
+    (next_a, next_a, next_b)
+}
+
+#[test]
+fn graph_builder_records_persistent_state_transitions_and_allows_explicit_miswire_control() {
+    let v = Tensor::f32([4]);
+    let reference = two_state_step::freeze(
+        two_state_step::Tensors {
+            x: v,
+            state_a: v.protect_first(),
+            state_b: v,
+            y: v,
+        },
+        Contract::algebraic(tolerance()),
+    )
+    .unwrap();
+    let (ok_graph, bad_graph) = reference
+        .with(|op| {
+            let p = op.ports();
+            let gb_ok = reference.graph_builder();
+            let sb = gb_ok.slot_for_port(p.state_b).unwrap();
+            let g_ok = gb_ok.build();
+            let mut gb_bad = reference.graph_builder();
+            gb_bad.set_state_write_slot(1, sb).unwrap();
+            (g_ok, gb_bad.build())
+        })
+        .unwrap();
+    assert_eq!(ok_graph.states.len(), 2);
+    assert_eq!(ok_graph.states[0].ref_state_buf, 1);
+    assert_eq!(ok_graph.states[0].read_slot, 1);
+    assert_eq!(ok_graph.states[0].write_slot, 1);
+    assert!(ok_graph.states[0].null_slot_protected);
+    assert_eq!(ok_graph.states[1].ref_state_buf, 2);
+    assert!(!ok_graph.states[1].null_slot_protected);
+    assert_eq!(bad_graph.states[0].write_slot, 2);
+}

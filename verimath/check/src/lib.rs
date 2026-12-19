@@ -25,3 +25,4 @@ pub mod graph;
 pub mod numerics;
 #[cfg(verus_only)]
 mod opspec_proof_tests;
+pub mod verigraph;

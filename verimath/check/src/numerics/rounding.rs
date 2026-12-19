@@ -122,15 +122,21 @@ fn midpoint(b: u32) -> (d: CoreDy)
         }
         assert(t.decode(b + 1) == (s + 1) as real * two(k));
         let step = two(d.e as int);
-        assert(0real < real_dy(d) && t.decode(b as int) < real_dy(d) < t.decode(b + 1) && 2real
-            * real_dy(d) == t.decode(b as int) + t.decode(b + 1)) by (nonlinear_arith)
+        let sr = s as real;
+        let tk = two(k);
+        let lo = t.decode(b as int);
+        let mid = real_dy(d);
+        let hi = t.decode(b + 1);
+        assert((2 * s + 1) as real == 2real * sr + 1real);
+        assert((s + 1) as real == sr + 1real);
+        assert(0real < mid && lo < mid && mid < hi && 2real * mid == lo + hi) by (nonlinear_arith)
             requires
                 step > 0real,
-                s >= 0,
-                real_dy(d) == (2 * s + 1) as real * step,
-                t.decode(b as int) == s as real * two(k),
-                t.decode(b + 1) == (s + 1) as real * two(k),
-                two(k) == 2real * step,
+                sr >= 0real,
+                mid == (2real * sr + 1real) * step,
+                lo == sr * tk,
+                hi == (sr + 1real) * tk,
+                tk == 2real * step,
         ;
     }
     d

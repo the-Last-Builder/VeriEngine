@@ -181,4 +181,64 @@ impl Module<'_> {
         }
         Ok(cache[&root])
     }
+
+    /// Replace every free `Expr::Coord { axis }` in `id` (outside nested `Expr::At`
+    /// producer bodies, which introduce their own rank-1 coordinate) with `replacement`,
+    /// lifting `replacement`'s locals across any intervening binders.
+    pub(crate) fn subst_coord(
+        self,
+        id: ValueId,
+        axis: u32,
+        replacement: ValueId,
+    ) -> Result<ValueId> {
+        let mut cache: BTreeMap<(u32, u32), ValueId> = BTreeMap::new();
+        let mut pending: Vec<(u32, u32)> = vec![(id.node, 0)];
+        while let Some(&(node, depth)) = pending.last() {
+            if cache.contains_key(&(node, depth)) {
+                pending.pop();
+                continue;
+            }
+            let orig = self.data.borrow().math.nodes[node as usize];
+            if orig == (Expr::Coord { axis }) {
+                let rep = self.lift(replacement, depth)?;
+                cache.insert((node, depth), rep);
+                pending.pop();
+                continue;
+            }
+            let mut expr = orig;
+            let count = pending.len();
+            match &mut expr {
+                Expr::At { index, .. } => {
+                    let key = (index.node, depth);
+                    if let Some(&mapped) = cache.get(&key) {
+                        *index = mapped;
+                    } else {
+                        pending.push(key);
+                    }
+                }
+                _ => {
+                    edges(&mut expr, |arg, bound| {
+                        let next_depth = depth.checked_add(bound).ok_or(Error::Capacity)?;
+                        let key = (arg.node, next_depth);
+                        if let Some(&mapped) = cache.get(&key) {
+                            *arg = mapped;
+                        } else {
+                            pending.push(key);
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            if count == pending.len() {
+                let mapped = if expr == orig {
+                    ValueId { node, output: 0 }
+                } else {
+                    self.push(expr)?
+                };
+                cache.insert((node, depth), mapped);
+                pending.pop();
+            }
+        }
+        Ok(cache[&(id.node, 0)])
+    }
 }
