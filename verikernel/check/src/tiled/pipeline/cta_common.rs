@@ -233,6 +233,7 @@ pub open spec fn thread_eval_ctx(
         stages: plan.rl.stages as nat,
         acc_words: g.acc_words[t],
         acc_ideals: g.acc_ideals[t],
+        acc_has_override: Seq::new(n_acc, |i: int| g.acc_steps[t][i] > 0),
         scale_bits: match plan.env.scale_bits {
             None => 0int,
             Some(sb) => sb as int,

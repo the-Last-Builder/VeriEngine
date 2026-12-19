@@ -1690,6 +1690,7 @@ pub proof fn lemma_sym_entry_agrees(
             0 <= k < ec.acc_words.len() ==> ec.acc_words[k] == 0 && ec.acc_ideals[k] == Cut::point(
                 0real,
             ),
+        forall|k: int| 0 <= k < ec.acc_has_override.len() ==> !ec.acc_has_override[k],
         ec.acc_words.len() == ec.acc_ideals.len(),
         pre.agrees(s, l, inp, place, ctx, ec, th, iv),
     ensures
@@ -1852,12 +1853,16 @@ pub proof fn lemma_sym_backedge_agrees(
     ) {
         Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th.f[i] == Some(
             bits,
-        ) && ideal_reg(th, iv, RegF32 { id: i as u32 }) == Some(cut),
+        ) && ideal_reg(th, iv, RegF32 { id: i as u32 }) == Some(cut) && (sym_f32_needs_override(
+            ec2, hdr.f@[i],
+        ) ==> iv.regs.get(i as u32) == Some(cut)),
         None => true,
     } by {
         assert(match eval_sym_f32(ec, back.f@[i]) {
             Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th.f[i]
-                == Some(bits) && ideal_reg(th, iv, RegF32 { id: i as u32 }) == Some(cut),
+                == Some(bits) && ideal_reg(th, iv, RegF32 { id: i as u32 }) == Some(cut) && (
+                sym_f32_needs_override(ec, back.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)
+            ),
             None => true,
         });
     }

@@ -2,8 +2,10 @@
 //! verifier (`sm_90a` WGMMA and `sm_120a`/`sm_90a` warp MMA).
 pub mod cta_common;
 pub mod cta_inv;
+pub mod cta_store;
 pub mod cta_sync_init;
 pub mod cta_sync_ring;
+pub mod cta_wf;
 pub mod plan;
 pub mod plan_extract;
 pub mod plan_extract_compute;

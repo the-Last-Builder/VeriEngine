@@ -1116,9 +1116,9 @@ pub proof fn lemma_pipe_step_pure(
         assert(sym_entry_compat(plan.pre_loop_sym, plan.sym_at@[plan.loop_hdr_pc as int])) by {
             reveal(PipelinePlan::sites_valid);
         }
-        assert(ec.iter == 0 && forall|ai: int|
+        assert(ec.iter == 0 && (forall|ai: int|
             0 <= ai < plan.kind.num_acc() ==> ec.acc_words[ai] == 0 && ec.acc_ideals[ai]
-                == Cut::point(0real)) by {
+                == Cut::point(0real) && !ec.acc_has_override[ai])) by {
             reveal(PipelinePlan::sites_valid);
             reveal(pipe_ghost_ok);
             reveal(pipe_phase0_threads_ok);
@@ -1916,7 +1916,8 @@ pub proof fn lemma_pipe_step_ctrl(
             let ec_pre = thread_eval_ctx(l, inp, plan, g, u);
             let ec_post = thread_eval_ctx(l, inp, plan, g2, u);
             assert(ec_post.scaled_words =~= ec_pre.scaled_words
-                && ec_post.scaled_ideals =~= ec_pre.scaled_ideals);
+                && ec_post.scaled_ideals =~= ec_pre.scaled_ideals
+                && ec_post.acc_has_override =~= ec_pre.acc_has_override);
             if u != t {
                 assert(ec_post == ec_pre);
             } else if pc == plan.loop_back_pc as nat {

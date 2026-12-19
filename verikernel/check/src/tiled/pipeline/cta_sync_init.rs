@@ -195,7 +195,9 @@ pub proof fn lemma_sym_agrees_wait_pred(
         #[trigger] post_sym.f@[i],
     ) {
         Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th2.f[i]
-            == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut),
+            == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut) && (
+            sym_f32_needs_override(ec, post_sym.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)
+        ),
         None => true,
     } by {
         let _ = pre_sym.f@[i];

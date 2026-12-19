@@ -247,9 +247,19 @@ pub ghost struct SymEvalCtx {
     pub k_limit: nat,
     pub acc_words: Seq<int>,
     pub acc_ideals: Seq<Cut>,
+    pub acc_has_override: Seq<bool>,
     pub scaled_words: Seq<int>,
     pub scaled_ideals: Seq<Cut>,
     pub scale_bits: int,
+}
+
+/// Whether symbolic `f32` value `f` carries an explicit `IdealValues::regs` override.
+pub open spec fn sym_f32_needs_override(ec: SymEvalCtx, f: SymF32) -> bool {
+    match f {
+        SymF32::ScaledAcc { .. } => true,
+        SymF32::Acc(k) => (k as int) < ec.acc_has_override.len() && ec.acc_has_override[k as int],
+        _ => false,
+    }
 }
 
 pub open spec fn swizzle_period_bytes(kind: SwizzleKind) -> int {
@@ -650,7 +660,9 @@ impl SymRegFile {
             0 <= i < self.f@.len() ==> match eval_sym_f32(ec, #[trigger] self.f@[i]) {
                 Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits)
                     && th.f[i] == Some(bits) && ideal_reg(th, iv, RegF32 { id: i as u32 })
-                    == Some(cut),
+                    == Some(cut) && (sym_f32_needs_override(ec, self.f@[i]) ==> iv.regs.get(
+                    i as u32,
+                ) == Some(cut)),
                 None => true,
             }
     }
@@ -753,6 +765,7 @@ pub proof fn lemma_agrees_f(
         Storage::F32.finite(bits),
         spec_current_f(th, reg) == Ok(bits),
         ideal_reg(th, iv, reg) == Some(cut),
+        sym_f32_needs_override(ec, st.f@[reg.id as int]) ==> iv.regs.get(reg.id) == Some(cut),
 {
     reveal(SymRegFile::agrees);
     let _ = st.f@[reg.id as int];
@@ -851,7 +864,9 @@ pub proof fn lemma_agrees_update_r(
         #[trigger] next.f@[i],
     ) {
         Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th2.f[i]
-            == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut),
+            == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut) && (
+            sym_f32_needs_override(ec, next.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)
+        ),
         None => true,
     } by {
         let _ = st.f@[i];
@@ -938,7 +953,9 @@ pub proof fn lemma_agrees_update_rd(
         #[trigger] next.f@[i],
     ) {
         Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th2.f[i]
-            == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut),
+            == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut) && (
+            sym_f32_needs_override(ec, next.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)
+        ),
         None => true,
     } by {
         let _ = st.f@[i];
@@ -1024,7 +1041,9 @@ pub proof fn lemma_agrees_update_p(
         #[trigger] next.f@[i],
     ) {
         Some((bits, cut)) => 0 <= bits < 4294967296 && Storage::F32.finite(bits) && th2.f[i]
-            == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut),
+            == Some(bits) && ideal_reg(th2, iv, RegF32 { id: i as u32 }) == Some(cut) && (
+            sym_f32_needs_override(ec, next.f@[i]) ==> iv.regs.get(i as u32) == Some(cut)
+        ),
         None => true,
     } by {
         let _ = st.f@[i];
@@ -1060,6 +1079,7 @@ pub proof fn lemma_agrees_update_f(
         th2.f == th.f.update(dst_id as int, Some(bits)),
         iv2.words == iv.words,
         ideal_reg(th2, iv2, RegF32 { id: dst_id }) == Some(cut),
+        sym_f32_needs_override(ec, next.f@[dst_id as int]) ==> iv2.regs.get(dst_id) == Some(cut),
         forall|id: u32| id != dst_id ==> iv2.regs.get(id) == iv.regs.get(id),
     ensures
         next.agrees(s, l, inp, place, ctx, ec, th2, iv2),
@@ -1107,7 +1127,9 @@ pub proof fn lemma_agrees_update_f(
         #[trigger] next.f@[i],
     ) {
         Some((b2, c2)) => 0 <= b2 < 4294967296 && Storage::F32.finite(b2) && th2.f[i] == Some(b2)
-            && ideal_reg(th2, iv2, RegF32 { id: i as u32 }) == Some(c2),
+            && ideal_reg(th2, iv2, RegF32 { id: i as u32 }) == Some(c2) && (
+            sym_f32_needs_override(ec, next.f@[i]) ==> iv2.regs.get(i as u32) == Some(c2)
+        ),
         None => true,
     } by {
         if i != dst_id as int {
