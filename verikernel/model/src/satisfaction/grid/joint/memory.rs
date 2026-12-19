@@ -2,6 +2,7 @@
 use super::*;
 use crate::visibility::*;
 use crate::warp::rounds::memory::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -135,7 +136,7 @@ proof fn lemma_supplier(
     ns: Seq<nat>,
     ends: Seq<WarpState>,
     a: int,
-    x: real,
+    x: Cut,
 ) -> (t: int)
     requires
         framed(init, ns, ends),
@@ -155,7 +156,7 @@ proof fn lemma_supplier(
 /// real store. Conflict freedom forces any two suppliers to be the same lane.
 pub proof fn lemma_completion(init: ThreadState, ns: Seq<nat>, ends: Seq<WarpState>) -> (pair: (
     Map<int, int>,
-    Map<int, real>,
+    Map<int, Cut>,
 ))
     requires
         framed(init, ns, ends),
@@ -169,21 +170,21 @@ pub proof fn lemma_completion(init: ThreadState, ns: Seq<nat>, ends: Seq<WarpSta
     lemma_grid_completion_exists(init.mem, ts);
     let after = choose|after: Map<int, int>| grid_completion(init.mem, after, ts);
     let words = Map::new(
-        after.dom().filter(|a: int| exists|x: real| supplied(ends, a, x)),
-        |a: int| choose|x: real| supplied(ends, a, x),
+        after.dom().filter(|a: int| exists|x: Cut| supplied(ends, a, x)),
+        |a: int| choose|x: Cut| supplied(ends, a, x),
     );
-    assert forall|a: int, x: real| #[trigger]
+    assert forall|a: int, x: Cut| #[trigger]
         words.contains_pair(a, x) <==> supplied(ends, a, x) by {
         if supplied(ends, a, x) {
             let t = lemma_supplier(init, ns, ends, a, x);
             assert(grid_byte_effect(init.mem, after, ts, a));
             assert(words.dom().contains(a));
-            let y = choose|y: real| supplied(ends, a, y);
+            let y = choose|y: Cut| supplied(ends, a, y);
             let u = lemma_supplier(init, ns, ends, a, y);
             lemma_unique_writing_thread(ts, t, u, a);
             assert(x == y);
         } else if words.contains_pair(a, x) {
-            let y = choose|y: real| supplied(ends, a, y);
+            let y = choose|y: Cut| supplied(ends, a, y);
             assert(x == y);
         }
     }
@@ -194,9 +195,9 @@ pub proof fn lemma_completion_unique(
     init: ThreadState,
     ends: Seq<WarpState>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     other: Map<int, int>,
-    more: Map<int, real>,
+    more: Map<int, Cut>,
 )
     requires
         grid_completion(init.mem, after, traces(ends)),
@@ -228,7 +229,7 @@ pub proof fn lemma_framed_value(
     ns: Seq<nat>,
     ends: Seq<WarpState>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     t: int,
     a: int,
 )
@@ -300,7 +301,7 @@ pub open spec fn writer_image(
     ns: Seq<nat>,
     ends: Seq<WarpState>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     t: int,
     i: int,
     a: int,
@@ -325,7 +326,7 @@ pub proof fn lemma_framed_writer(
     ns: Seq<nat>,
     ends: Seq<WarpState>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     t: int,
     a: int,
 ) -> (i: int)
@@ -367,7 +368,7 @@ pub proof fn lemma_writer(
     ns: Seq<nat>,
     ends: Seq<WarpState>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     t: int,
     a: int,
 ) -> (i: int)
@@ -406,7 +407,7 @@ pub proof fn lemma_unwritten(
     ns: Seq<nat>,
     ends: Seq<WarpState>,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
     a: int,
 )
     requires

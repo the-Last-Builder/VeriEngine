@@ -13,6 +13,7 @@ use verikernel_model::launch::{CoreParamDecl, TargetArch};
 use verikernel_model::operational::{scalar::*, *};
 use verimath_check::graph::{domain::*, formula};
 use verimath_check::numerics::affine::Cell;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
@@ -210,7 +211,7 @@ proof fn lemma_resolved(
     r: Float,
     old: spec_fn(Cell) -> real,
     word: int,
-    ideal: Option<real>,
+    ideal: Option<Cut>,
 ) -> (half: int)
     requires
         float::packed::cast_correct(TargetArch::Sm90, x, r),

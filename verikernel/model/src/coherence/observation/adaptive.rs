@@ -4,6 +4,7 @@ use super::*;
 use crate::dispatch::adaptive::*;
 use crate::footprint::*;
 use crate::hazards::conditional::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -126,7 +127,7 @@ pub open spec fn requested_coherent_schedule(
         )
 }
 
-pub open spec fn requested_override(folds: Seq<Option<IdealValues>>, a: int, x: real) -> bool {
+pub open spec fn requested_override(folds: Seq<Option<IdealValues>>, a: int, x: Cut) -> bool {
     exists|t: int|
         0 <= t < folds.len() && match #[trigger] folds[t] {
             Some(v) => v.words.contains_pair(a, x),
@@ -141,14 +142,14 @@ pub open spec fn requested_ideal_completion(
     schedule: Seq<Service>,
     requests: spec_fn(nat, nat) -> int,
     after: Map<int, int>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
 ) -> bool {
     let folds = requested_folds(lines, contexts, schedule, requests);
     &&& requested_coherent_schedule(lines, contexts, init, schedule, requests)
     &&& spec_all_requested_returned(lines, contexts, schedule, requests)
     &&& grid_completion(init.mem, after, requested_traces(lines, contexts, schedule, requests))
     &&& forall|t: int| 0 <= t < folds.len() ==> #[trigger] folds[t] is Some
-    &&& forall|a: int, x: real| #[trigger]
+    &&& forall|a: int, x: Cut| #[trigger]
         words.contains_pair(a, x) <==> requested_override(folds, a, x)
 }
 
@@ -326,7 +327,7 @@ pub proof fn lemma_requested_projections(
                 == spec_all_returned(lines, family, schedule)
             &&& requested_coherent_schedule(lines, contexts, init, schedule, requests)
                 == spec_coherent_schedule(lines, family, init, schedule)
-            &&& forall|after: Map<int, int>, words: Map<int, real>|
+            &&& forall|after: Map<int, int>, words: Map<int, Cut>|
                 #![trigger requested_ideal_completion(lines, contexts, init, schedule, requests, after, words)]
                 #![trigger projected_ideal_completion(lines, family, init, schedule, after, words)]
                 requested_ideal_completion(lines, contexts, init, schedule, requests, after, words)
@@ -366,7 +367,7 @@ pub proof fn lemma_requested_projections(
     }
     assert(traces =~= projected_traces(lines, family, schedule));
     assert(folds =~= projected_folds(lines, family, schedule));
-    assert forall|a: int, x: real| #[trigger]
+    assert forall|a: int, x: Cut| #[trigger]
         requested_override(folds, a, x) <==> projected_override(lines, family, schedule, a, x) by {}
 }
 

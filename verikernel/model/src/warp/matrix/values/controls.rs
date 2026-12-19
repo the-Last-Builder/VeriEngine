@@ -1,6 +1,7 @@
 //! Local transfer witnesses, not claims about scheduling or publication.
 use super::*;
 use crate::launch::TargetArch;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -88,13 +89,13 @@ spec fn pre(broadcast: bool) -> WarpState {
     }
 }
 
-spec fn packed_pre() -> Seq<Map<(u32, int), real>> {
+spec fn packed_pre() -> Seq<Map<(u32, int), Cut>> {
     Seq::new(
         32,
         |l: int|
             Map::new(
                 set![(0u32, 0int), (0u32, 1int), (2u32, 0int), (2u32, 1int), (4u32, 0int), (4u32, 1int)],
-                |k: (u32, int)| (100 * l + 10 * k.0 + k.1) as real,
+                |k: (u32, int)| Cut::point((100 * l + 10 * k.0 + k.1) as real),
             ),
     )
 }
@@ -131,7 +132,7 @@ proof fn round_trip(st: bool, ld: bool) {
     let shared = Map::empty().insert(962int, 48u16).insert(16int, 9u16);
     let v = MatrixValues {
         packed: packed_pre(),
-        shared: Map::empty().insert(962int, 7real).insert(16int, 9real),
+        shared: Map::empty().insert(962int, Cut::point(7real)).insert(16int, Cut::point(9real)),
     };
     ready(st, ld, false);
     assert forall|l: int, i: int, h: int|
@@ -175,16 +176,16 @@ proof fn round_trip(st: bool, ld: bool) {
     assert(second == out);
     let bank = out.values.packed[6];
     if st == ld {
-        assert(bank.get((0u32, 0int)) == Some(620real));
-        assert(bank.get((0u32, 1int)) == Some(621real));
+        assert(bank.get((0u32, 0int)) == Some(Cut::point(620real)));
+        assert(bank.get((0u32, 1int)) == Some(Cut::point(621real)));
     } else {
-        assert(bank.get((0u32, 0int)) == Some(1621real));
-        assert(bank.get((0u32, 1int)) == Some(2021real));
+        assert(bank.get((0u32, 0int)) == Some(Cut::point(1621real)));
+        assert(bank.get((0u32, 1int)) == Some(Cut::point(2021real)));
     }
     if !st && ld {
         lemma_store_values(code, c, range(), w, shared, v, mid, reg(0), src(), st, 16, 3, 1);
         assert(mid.physical.shared.get(962) == Some(48u16));
-        assert(mid.values.shared.get(962) == Some(1621real));
+        assert(mid.values.shared.get(962) == Some(Cut::point(1621real)));
         lemma_footprint_outside(w, mid, code, c, shared, v);
         let t = mid.physical;
         lemma_load_values(
@@ -202,7 +203,7 @@ proof fn round_trip(st: bool, ld: bool) {
             3,
             0,
         );
-        assert(bank.get((4u32, 0int)) == Some(640real));
+        assert(bank.get((4u32, 0int)) == Some(Cut::point(640real)));
     }
 }
 
@@ -219,9 +220,9 @@ proof fn lemma_footprint_outside(
         code[w.threads[0].pc as int] == (FlatPtxLine::Inst {
             inst: KernelInst::StMatrixX4B16 { addr_r: reg(0), vals_r4: src(), trans: false },
         }),
-        v.shared.get(16) == Some(9real),
+        v.shared.get(16) == Some(Cut::point(9real)),
     ensures
-        mid.values.shared.get(16) == Some(9real),
+        mid.values.shared.get(16) == Some(Cut::point(9real)),
 {
     lemma_store_values(code, c, range(), w, shared, v, mid, reg(0), src(), false, 16, 3, 1);
     lemma_store_frame(code, c, range(), w, shared, mid.physical, reg(0), src(), false);
@@ -252,7 +253,10 @@ proof fn repeated_rows(ld: bool) {
     let c = contexts();
     let addrs = set_int_range(512, 528).filter(|a: int| a % 2 == 0);
     let shared = Map::new(addrs, |_: int| 0u16);
-    let v = MatrixValues { packed: packed_pre(), shared: Map::new(addrs, |a: int| a as real) };
+    let v = MatrixValues {
+        packed: packed_pre(),
+        shared: Map::new(addrs, |a: int| Cut::point(a as real)),
+    };
     ready(false, ld, true);
     let r = rows(w, reg(0));
     lemma_int_range(512, 528);
@@ -267,8 +271,8 @@ proof fn repeated_rows(ld: bool) {
     let out = next->Some_0;
     lemma_load_values(code, c, range(), w, shared, v, out, reg(0), dst(), ld, 31, 3, 1);
     lemma_load_values(code, c, range(), w, shared, v, out, reg(0), dst(), ld, 31, 0, 1);
-    assert(out.values.packed[31].get((0u32, 1int)) == Some(526real));
-    assert(out.values.packed[31].get((1u32, 1int)) == Some(526real));
+    assert(out.values.packed[31].get((0u32, 1int)) == Some(Cut::point(526real)));
+    assert(out.values.packed[31].get((1u32, 1int)) == Some(Cut::point(526real)));
     assert(footprint(r).contains(526));
     let hole = MatrixValues { shared: v.shared.remove(526), ..v };
     assert(matrix_value_step(code, c, range(), w, shared, hole) is None);

@@ -36,7 +36,7 @@ impl Wiring {
         KernelInst::MulRnF32 {
             dst_f: self.regs.src,
             lhs_f: self.delta,
-            rhs_f32: F32Operand::Bits { bits: scale as u32 },
+            rhs_f32: F32Operand::Rounded { value: Constant::InvLog { n: 2 }, bits: scale as u32 },
         }
     }
 

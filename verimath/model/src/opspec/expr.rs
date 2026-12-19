@@ -857,6 +857,8 @@ proof fn scaled_score_graph(s: &OpSpec, inp: &InputState) {
     assert(Quantity::read(w) == Some(Quantity::exact(y)));
     assert(y.above(0real));
     assert(value_valid(w) && reference_value_defined(Storage::Bf16, w));
+    assert(quantity::agrees(w, Some(y)));
+    assert(!quantity::agrees(w, Some(Cut::point(0real))));
     assert(!quantity::agrees(w, None));
 }
 

@@ -3,6 +3,7 @@ use super::*;
 use crate::hardware::scalar::rounding::*;
 use crate::hardware::scalar::*;
 use crate::operational::scalar::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -157,11 +158,13 @@ proof fn lemma_stores(ctx: ThreadContext, clear: bool)
             &&& events[0].bytes == events[1].bytes && events[1].bytes == spec_u32_le_bytes(0)
             &&& events[0].is_write && events[0].addr == a && events[0].width == 4
             &&& events[1].is_write && events[1].addr == a && events[1].width == 4
-            &&& ideal_after(lines, ctx, init, 4) matches Some(v) && v.words.get(a) == Some(0real)
+            &&& ideal_after(lines, ctx, init, 4) matches Some(v) && v.words.get(a) == Some(
+                Cut::point(0real),
+            )
             &&& ideal_after(lines, ctx, init, 5) matches Some(v) && v.words.get(a) == (if clear {
                 None
             } else {
-                Some(0real)
+                Some(Cut::point(0real))
             })
         }),
 {
@@ -180,8 +183,8 @@ proof fn lemma_stores(ctx: ThreadContext, clear: bool)
     reveal_with_fuel(spec_collect_trace_events_from, 6);
     let events = spec_collect_trace_events(lines, ctx, init, 5);
     assert(events.len() == 2);
-    let reg = IdealValues { regs: Map::empty().insert(0u32, 0real), ..empty_ideal() };
-    let stored = IdealValues { words: reg.words.insert(a, 0real), ..reg };
+    let reg = IdealValues { regs: Map::empty().insert(0u32, Cut::point(0real)), ..empty_ideal() };
+    let stored = IdealValues { words: reg.words.insert(a, Cut::point(0real)), ..reg };
     assert(ideal_after(lines, ctx, init, 0) == Some(empty_ideal()));
     assert(ideal_after(lines, ctx, init, 1) == Some(empty_ideal()));
     assert(ideal_after(lines, ctx, init, 2) == Some(empty_ideal()));
@@ -244,7 +247,7 @@ proof fn example_equal_bits(ctx: ThreadContext, clear: bool) {
         }
     }
     lemma_grid_ideal_exists(lines, contexts, init, ns);
-    let (after, words) = choose|after: Map<int, int>, words: Map<int, real>|
+    let (after, words) = choose|after: Map<int, int>, words: Map<int, Cut>|
         grid_ideal_completion(lines, contexts, init, ns, after, words);
     lemma_zero();
     reveal_with_fuel(spec_bytes_initialized, 5);
@@ -254,9 +257,9 @@ proof fn example_equal_bits(ctx: ThreadContext, clear: bool) {
         &&& #[trigger] words.get(a) == (if clear {
             None
         } else {
-            Some(0real)
+            Some(Cut::point(0real))
         })
-        &&& ideal_word(image, v, a) == Some(0real)
+        &&& ideal_word(image, v, a) == Some(Cut::point(0real))
     } by {
         let t = a / 4;
         assert(t == 0 || t == 1);
@@ -272,12 +275,12 @@ proof fn example_equal_bits(ctx: ThreadContext, clear: bool) {
     }
     lemma_grid_ideal_unwritten(lines, contexts, init, ns, after, words, 8);
     lemma_grid_ideal_unwritten(lines, contexts, init, ns, after, words, 12);
-    assert(ideal_word(image, v, 8) == Some(0real));
+    assert(ideal_word(image, v, 8) == Some(Cut::point(0real)));
     assert(ideal_word(image, v, 12) is None);
     let duplicate = seq![contexts[0], contexts[0]];
     let repeated = isolated_traces(lines, duplicate, init, ns);
     assert(conflicts(repeated[0][1], repeated[1][1]));
-    assert(forall|mem: Map<int, int>, overrides: Map<int, real>|
+    assert(forall|mem: Map<int, int>, overrides: Map<int, Cut>|
         !#[trigger] grid_ideal_completion(lines, duplicate, init, ns, mem, overrides));
 }
 
@@ -330,7 +333,7 @@ proof fn example_protected_transport(
     let reference = eval_expr(s, inp, pos, Seq::empty(), &s.math.outputs@[0].body);
     assert(grid_ideal_outputs_match(s, inp, lines, contexts, init, ns, mem) == (s.numerics.mode
         == Mode::ExactBitwise || (reference_value_defined(Storage::F32, reference)
-        && quantity::agrees(reference, Some(0real)))));
+        && quantity::agrees(reference, Some(Cut::point(0real))))));
 }
 
 /// Even for an idle thread, counting Ret as one successful step makes the

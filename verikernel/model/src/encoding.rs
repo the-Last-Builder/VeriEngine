@@ -258,7 +258,9 @@ pub open spec fn spec_uint(src: U32Operand) -> Seq<u8> {
 pub open spec fn spec_float(src: F32Operand) -> Seq<u8> {
     match src {
         F32Operand::Reg { reg } => spec_f(reg),
-        F32Operand::Bits { bits } => b"0f"@ + spec_encode_hex8(bits),
+        F32Operand::Bits { bits } | F32Operand::Rounded { bits, .. } => b"0f"@ + spec_encode_hex8(
+            bits,
+        ),
     }
 }
 

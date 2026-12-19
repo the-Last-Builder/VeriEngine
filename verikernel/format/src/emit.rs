@@ -1440,7 +1440,7 @@ impl<'a> Encoder<'a> {
                     b"0"
                 },
             ),
-            Float(F32Operand::Bits { bits }) => {
+            Float(F32Operand::Bits { bits } | F32Operand::Rounded { bits, .. }) => {
                 self.text(b"0f");
                 push_u32_hex8(&mut self.bytes, *bits);
             },
@@ -2717,6 +2717,13 @@ mod tests {
                 dst_f: f(0),
                 src_f32: F32Operand::Bits { bits: 0xab },
             }),
+            inst(MovF32 {
+                dst_f: f(0),
+                src_f32: F32Operand::Rounded {
+                    value: Constant::InvSqrt { n: 128 },
+                    bits: 0x3db5_04f3,
+                },
+            }),
             inst(AddU64Imm {
                 dst_rd: rd(1),
                 lhs_rd: rd(0),
@@ -2732,6 +2739,7 @@ mod tests {
         assert!(text.starts_with(".version 8.7\n.target sm_120\n.address_size 64\n"));
         assert!(text.ends_with(concat!(
             "    mov.u32 %r0, 4294967295;\n    mov.f32 %f0, 0f000000ab;\n",
+            "    mov.f32 %f0, 0f3db504f3;\n",
             "    add.u64 %rd1, %rd0, 18446744073709551615;\n",
             "    or.b64 %rd2, %rd1, 0x000000000000cdef;\n    ret;\n}\n"
         )));

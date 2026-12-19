@@ -6,6 +6,7 @@ use crate::coherence::observation::*;
 use crate::coherence::*;
 use crate::dispatch::adaptive::*;
 use crate::dispatch::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -77,9 +78,9 @@ pub open spec fn requested_result(
                 inp,
                 &cells::image::observation(s, inp, contexts[0], after, actual, Storage::F32),
             )
-            &&& exists|words: Map<int, real>|
+            &&& exists|words: Map<int, Cut>|
                 requested_ideal_completion(lines, contexts, init, schedule, requests, after, words)
-            &&& forall|words: Map<int, real>| #[trigger]
+            &&& forall|words: Map<int, Cut>| #[trigger]
                 requested_ideal_completion(lines, contexts, init, schedule, requests, after, words)
                     ==> ideal_image_matches(
                     s,
@@ -165,7 +166,7 @@ pub proof fn lemma_requested_observation(
         Storage::F32,
     );
     let end = ThreadState { mem: reference_after, ..init };
-    assert forall|words: Map<int, real>| #[trigger]
+    assert forall|words: Map<int, Cut>| #[trigger]
         requested_ideal_completion(
             lines,
             contexts,

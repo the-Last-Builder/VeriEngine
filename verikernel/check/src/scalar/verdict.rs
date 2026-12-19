@@ -127,7 +127,7 @@ fn unsupported(e: PrepareError) -> bool {
             | LowerError::UnsupportedSharedMemory | LowerError::UnsupportedTensorMaps
             | LowerError::BodyCapacity | LowerError::UnsupportedOpcode { .. }
             | LowerError::Emit(EmitError::NestingLimit | EmitError::LabelSpaceExhausted)
-            | LowerError::Operand(OperandError { code: OperandIssue::UnsupportedArchFeature | OperandIssue::UnsupportedInstructionPattern, .. })),
+            | LowerError::Operand(OperandError { code: OperandIssue::UnsupportedArchFeature | OperandIssue::UnsupportedInstructionPattern | OperandIssue::UnprovedConstant, .. })),
         _ => false,
     }
 }

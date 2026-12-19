@@ -11,6 +11,7 @@ use crate::hardware::scalar::*;
 use crate::hardware::*;
 use crate::launch::TargetArch;
 use crate::operational::scalar::*;
+use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 use verimath_model::opspec::{TolerancePolicy, ToleranceScale};
 use verimath_model::rounding::*;
@@ -35,6 +36,25 @@ spec fn operands(bit: bool) -> ThreadState {
 
 // addend is a register ID, not an immediate: 2 supplies the half-ulp
 // increment, 3 removes it. Both versions overwrite their first operand.
+/// The same emitted word has a different source meaning. Loading raw bits
+/// discards a previous exact value; a rounded operand records its own.
+proof fn constant_source(value: Constant, bits: u32, v: IdealValues)
+    ensures
+        ({
+            let p = operands(true);
+            let d = RegF32 { id: 0 };
+            let raw = F32Operand::Bits { bits };
+            let rounded = F32Operand::Rounded { value, bits };
+            let copy = KernelInst::MovF32 { dst_f: d, src_f32: raw };
+            let mov = KernelInst::MovF32 { dst_f: d, src_f32: rounded };
+            &&& spec_read_f32_operand(raw, p.f) == spec_read_f32_operand(rounded, p.f)
+            &&& spec_transport_inst(copy) && !spec_transport_inst(mov) && spec_supported_inst(mov)
+            &&& ideal_transfer(copy, p, v) == Some(write_ideal_reg(v, d, None))
+            &&& ideal_transfer(mov, p, v) == Some(write_ideal_reg(v, d, Some(value.exact())))
+        }),
+{
+}
+
 spec fn fma(addend: u32) -> KernelInst {
     KernelInst::FmaRnF32 {
         dst_f: RegF32 { id: 0 },
@@ -45,7 +65,7 @@ spec fn fma(addend: u32) -> KernelInst {
 }
 
 spec fn with_result(x: real) -> IdealValues {
-    IdealValues { regs: Map::empty().insert(0u32, x), words: Map::empty() }
+    IdealValues { regs: Map::empty().insert(0u32, Cut::point(x)), words: Map::empty() }
 }
 
 spec fn absolute_budget(e: i64) -> TolerancePolicy {
@@ -89,7 +109,7 @@ proof fn lemma_half_ulp_transfer(bit: bool)
             &&& ideal_transfer(fma(2), s, empty_ideal()) == Some(with_result(x))
             &&& ideal_transfer(fma(3), s, empty_ideal()) == Some(with_result(observed))
             &&& ideal_transfer(fma(3), s, empty_ideal()) != Some(with_result(x))
-            &&& ideal_reg(s, with_result(x), RegF32 { id: 0 }) == Some(x)
+            &&& ideal_reg(s, with_result(x), RegF32 { id: 0 }) == Some(Cut::point(x))
             &&& x != observed
         }),
 {
@@ -105,15 +125,19 @@ proof fn lemma_half_ulp_transfer(bit: bool)
         by (compute);
     let s = operands(bit);
     let x = 1real + two(-24);
-    assert(ideal_reg(s, empty_ideal(), RegF32 { id: 0 }) == Some(1real));
-    assert(ideal_reg(s, empty_ideal(), RegF32 { id: 1 }) == Some(1real));
-    assert(ideal_reg(s, empty_ideal(), RegF32 { id: 2 }) == Some(two(-24)));
-    assert(ideal_reg(s, empty_ideal(), RegF32 { id: 3 }) == Some(0real));
+    assert(ideal_reg(s, empty_ideal(), RegF32 { id: 0 }) == Some(Cut::point(1real)));
+    assert(ideal_reg(s, empty_ideal(), RegF32 { id: 1 }) == Some(Cut::point(1real)));
+    assert(ideal_reg(s, empty_ideal(), RegF32 { id: 2 }) == Some(Cut::point(two(-24))));
+    assert(ideal_reg(s, empty_ideal(), RegF32 { id: 3 }) == Some(Cut::point(0real)));
     assert(1real * 1real == 1real) by (nonlinear_arith);
+    verimath_model::analysis::ring::lemma_mul_points(1real, 1real);
+    verimath_model::analysis::addition::lemma_add_points(1real, two(-24));
+    verimath_model::analysis::addition::lemma_add_points(1real, 0real);
+    verimath_model::analysis::limits::lemma_point_order(1real, x);
     assert(ideal_transfer(fma(2), s, empty_ideal()) == Some(with_result(x)));
     assert(ideal_transfer(fma(3), s, empty_ideal()) == Some(with_result(1real)));
-    assert(with_result(1real).regs[0] == 1real);
-    assert(with_result(1real + two(-24)).regs[0] == 1real + two(-24));
+    assert(with_result(1real).regs[0] == Cut::point(1real));
+    assert(with_result(1real + two(-24)).regs[0] == Cut::point(1real + two(-24)));
 }
 
 /// Both the half-ulp tie and adding zero round to one, regardless of the request.
@@ -281,19 +305,22 @@ proof fn lemma_half_ulp_trace(ctx: ThreadContext, increment: bool) {
     // Follow x from FMA's f[0] through Max's f[1] to the word at byte 4.
     // The zero-addend path propagates 1 along exactly the same route.
     let v = with_result(x);
-    let m = IdealValues { regs: v.regs.insert(1, x), ..v };
-    let stored = IdealValues { words: m.words.insert(4, x), ..m };
+    let m = IdealValues { regs: v.regs.insert(1, Cut::point(x)), ..v };
+    let stored = IdealValues { words: m.words.insert(4, Cut::point(x)), ..m };
     assert(ideal_after(lines, ctx, s, 0) == Some(empty_ideal()));
+    verimath_model::analysis::limits::lemma_point_order(1real, x);
+    verimath_model::analysis::limits::lemma_point_order(x, 1real);
+    verimath_model::analysis::limits::lemma_point_order(x, formula);
     assert(ideal_after(lines, ctx, s, 1) == Some(v));
-    assert(ideal_reg(a, v, right) == Some(x));
-    assert(ideal_reg(a, v, left) == Some(1real));
+    assert(ideal_reg(a, v, right) == Some(Cut::point(x)));
+    assert(ideal_reg(a, v, left) == Some(Cut::point(1real)));
     assert(ideal_after(lines, ctx, s, 2) == Some(m));
     assert(ideal_after(lines, ctx, s, 3) == Some(stored));
     // Ret is the endpoint after three Next steps, not a fourth transfer.
     assert(ideal_after(lines, ctx, s, 4) is None);
     reveal_with_fuel(spec_bytes_initialized, 5);
-    assert(ideal_word(end, stored, 4) == Some(x));
-    assert(ideal_word(end, stored, 4) == Some(formula) <==> increment);
+    assert(ideal_word(end, stored, 4) == Some(Cut::point(x)));
+    assert(ideal_word(end, stored, 4) == Some(Cut::point(formula)) <==> increment);
     // Hold the reference fixed at 1 + 2^-24, including for the altered
     // instruction. Both physical errors are exactly 2^-24. Tightening only
     // the budget rejects even the version with the correct ideal value.
@@ -490,16 +517,19 @@ proof fn lemma_binary_trace(base: ThreadContext) {
     let vb = with_result(d);
     let vc = with_result(-d);
     assert(ideal_after(lines, ctx, s, 0) == Some(empty_ideal()));
+    verimath_model::analysis::addition::lemma_add_points(1real, d);
+    verimath_model::analysis::addition::lemma_add_points(1real + d, -1real);
+    verimath_model::analysis::ring::lemma_mul_points(d, -1real);
     assert(ideal_transfer(add, s, empty_ideal()) == Some(va));
     assert(ideal_after(lines, ctx, s, 1) == Some(va));
-    assert(va.regs.insert(0, d) =~= vb.regs);
+    assert(va.regs.insert(0, Cut::point(d)) =~= vb.regs);
     assert(ideal_transfer(sub, a, va) == Some(vb));
     assert(ideal_after(lines, ctx, s, 2) == Some(vb));
-    assert(vb.regs.insert(0, -d) =~= vc.regs);
+    assert(vb.regs.insert(0, Cut::point(-d)) =~= vc.regs);
     assert(d * -1real == -d) by (nonlinear_arith);
     assert(ideal_transfer(mul, b, vb) == Some(vc));
     assert(ideal_after(lines, ctx, s, 3) == Some(vc));
-    assert(ideal_reg(end, vc, dst) == Some(-d));
+    assert(ideal_reg(end, vc, dst) == Some(Cut::point(-d)));
     assert(Storage::F32.decode(end.f[0]->Some_0) != -d);
 }
 
@@ -581,7 +611,7 @@ proof fn lemma_chained_arithmetic()
             &&& ideal_transfer(square, s, v) == Some(with_result(x * x))
             &&& ideal_transfer(reverse, s, v) == ideal_transfer(max_inst, s, v)
             &&& ideal_transfer(max_inst, s, v) == Some(
-                IdealValues { regs: v.regs.insert(1, x), ..v },
+                IdealValues { regs: v.regs.insert(1, Cut::point(x)), ..v },
             )
         }),
 {
@@ -591,12 +621,19 @@ proof fn lemma_chained_arithmetic()
     lemma_half_ulp_transfer(true);
     let x = 1real + two(-24);
     let v = with_result(x);
-    assert(v.regs.insert(0, x + two(-24)) =~= with_result(x + two(-24)).regs);
-    assert(v.regs.insert(0, x * x) =~= with_result(x * x).regs);
-    assert(v.regs[0] == x);
-    assert(with_result(x + two(-24)).regs[0] == x + two(-24));
-    assert(ideal_reg(operands(true), v, RegF32 { id: 1 }) == Some(1real));
-    assert(ideal_reg(operands(true), v, RegF32 { id: 2 }) == Some(two(-24)));
+    verimath_model::analysis::ring::lemma_mul_points(x, 1real);
+    verimath_model::analysis::ring::lemma_mul_points(x, x);
+    verimath_model::analysis::addition::lemma_add_points(x, two(-24));
+    verimath_model::analysis::addition::lemma_add_points(x * x, 0real);
+    verimath_model::analysis::limits::lemma_point_order(x, x + two(-24));
+    verimath_model::analysis::limits::lemma_point_order(1real, x);
+    verimath_model::analysis::limits::lemma_point_order(x, 1real);
+    assert(v.regs.insert(0, Cut::point(x + two(-24))) =~= with_result(x + two(-24)).regs);
+    assert(v.regs.insert(0, Cut::point(x * x)) =~= with_result(x * x).regs);
+    assert(v.regs[0] == Cut::point(x));
+    assert(with_result(x + two(-24)).regs[0] == Cut::point(x + two(-24)));
+    assert(ideal_reg(operands(true), v, RegF32 { id: 1 }) == Some(Cut::point(1real)));
+    assert(ideal_reg(operands(true), v, RegF32 { id: 2 }) == Some(Cut::point(two(-24))));
     assert(x * 1real == x) by (nonlinear_arith);
     assert(ideal_transfer(fma(2), operands(true), v) == Some(with_result(x + two(-24))));
 }
@@ -657,7 +694,7 @@ proof fn lemma_selected_operand(bit: bool)
                 },
             )
             &&& ideal_transfer(KernelInst::MovF32 { dst_f: other, src_f32: reg }, s, v) == Some(
-                IdealValues { regs: v.regs.insert(1, x), ..v },
+                IdealValues { regs: v.regs.insert(1, Cut::point(x)), ..v },
             )
             &&& ideal_transfer(KernelInst::MovF32 { dst_f: dst, src_f32: imm }, s, v) == Some(
                 empty_ideal(),
@@ -667,7 +704,7 @@ proof fn lemma_selected_operand(bit: bool)
     lemma_half_ulp_transfer(bit);
     let x = 1real + two(-24);
     let v = with_result(x);
-    assert(v.regs.insert(0, x) =~= v.regs);
+    assert(v.regs.insert(0, Cut::point(x)) =~= v.regs);
     assert(v.regs.remove(0) =~= empty_ideal().regs);
 }
 
@@ -686,8 +723,8 @@ proof fn lemma_inout_reload()
             let s = operands(true);
             let x = 1real + two(-24);
             let v = with_result(x);
-            let stored = IdealValues { words: v.words.insert(4, x), ..v };
-            let loaded = IdealValues { regs: v.regs.insert(1, x), ..stored };
+            let stored = IdealValues { words: v.words.insert(4, Cut::point(x)), ..v };
+            let loaded = IdealValues { regs: v.regs.insert(1, Cut::point(x)), ..stored };
             let a = Reg64 { id: 0 };
             let b = Reg64 { id: 1 };
             let src = RegF32 { id: 0 };
@@ -695,17 +732,17 @@ proof fn lemma_inout_reload()
             &&& ideal_transfer(fma(2), s, empty_ideal()) == Some(v)
             &&& spec_store_global_f32(s, a, src) == Ok(s)
             &&& spec_load_global_f32(s, b) == Ok(0x3f800000int)
-            &&& ideal_word(s, v, 4) == Some(1real)
+            &&& ideal_word(s, v, 4) == Some(Cut::point(1real))
             &&& ideal_transfer(KernelInst::StGlobalF32 { addr_rd: a, val_f: src }, s, v) == Some(
                 stored,
             )
-            &&& ideal_word(s, stored, 4) == Some(x)
+            &&& ideal_word(s, stored, 4) == Some(Cut::point(x))
             &&& ideal_transfer(KernelInst::LdGlobalF32 { dst_f: dst, addr_rd: b }, s, stored)
                 == Some(loaded)
-            &&& ideal_reg(s, loaded, dst) == Some(x)
+            &&& ideal_reg(s, loaded, dst) == Some(Cut::point(x))
             &&& x != 1real
             &&& store_provenance(KernelInst::StGlobalF32 { addr_rd: b, val_f: dst }, s, stored)
-                == Some(None::<real>)
+                == Some(None::<Cut>)
             &&& ideal_transfer(KernelInst::StGlobalF32 { addr_rd: b, val_f: dst }, s, stored)
                 == Some(v)
             &&& ideal_transfer(KernelInst::LdGlobalF32 { dst_f: src, addr_rd: a }, s, v) == Some(
@@ -725,7 +762,7 @@ proof fn lemma_inout_reload()
     assert(spec_store_u32_le(s.mem, 4, 0x3f800000) =~= s.mem);
     let x = 1real + two(-24);
     let v = with_result(x);
-    assert(v.words.insert(4, x).remove(4) =~= v.words);
+    assert(v.words.insert(4, Cut::point(x)).remove(4) =~= v.words);
     assert(v.regs.remove(0) =~= empty_ideal().regs);
 }
 
@@ -871,14 +908,16 @@ proof fn lemma_bf16_round_trip(base: ThreadContext, negative_zero: bool) {
     let end = spec_next_state(lines, ctx, mid);
     lemma_round_trip_steps(ctx, bits, h);
     reveal_with_fuel(spec_trace_state_after, 2);
-    let stored = IdealValues { words: Map::empty().insert(6, x), ..empty_ideal() };
-    let loaded = IdealValues { regs: stored.regs.insert(0, x), ..stored };
+    let stored = IdealValues { words: Map::empty().insert(6, Cut::point(x)), ..empty_ideal() };
+    let loaded = IdealValues { regs: stored.regs.insert(0, Cut::point(x)), ..stored };
     assert(ideal_after(lines, ctx, s, 0) == Some(empty_ideal()));
     assert(ideal_after(lines, ctx, s, 1) == Some(stored));
     assert(ideal_after(lines, ctx, s, 2) == Some(loaded));
-    assert(ideal_cell(mid, stored, Storage::Bf16, 6) == Some(x));
-    assert(ideal_cell(mid, empty_ideal(), Storage::Bf16, 6) == Some(Storage::Bf16.decode(h)));
-    assert(ideal_reg(end, loaded, dst) == Some(x));
+    assert(ideal_cell(mid, stored, Storage::Bf16, 6) == Some(Cut::point(x)));
+    assert(ideal_cell(mid, empty_ideal(), Storage::Bf16, 6) == Some(
+        Cut::point(Storage::Bf16.decode(h)),
+    ));
+    assert(ideal_reg(end, loaded, dst) == Some(Cut::point(x)));
     if negative_zero {
         assert(end.f[0] == Some(0x80000000int) && x == 0real);
     } else {
@@ -889,7 +928,7 @@ proof fn lemma_bf16_round_trip(base: ThreadContext, negative_zero: bool) {
     let stale = with_result(2real);
     assert(stale.regs.remove(0) =~= empty_ideal().regs);
     assert(ideal_step(lines, ctx, mid, stale) == Some(empty_ideal()));
-    assert(ideal_reg(end, empty_ideal(), dst) == Some(Storage::F32.decode(h * 65536)));
+    assert(ideal_reg(end, empty_ideal(), dst) == Some(Cut::point(Storage::F32.decode(h * 65536))));
     let states = seq![s, mid];
     assert(views::local_ideal_after(lines, ctx, states, 0) == Some(empty_ideal()));
     assert(views::local_ideal_after(lines, ctx, states, 1) == Some(stored));
@@ -900,7 +939,7 @@ proof fn lemma_bf16_round_trip(base: ThreadContext, negative_zero: bool) {
     assert(events.len() == 2 && !events[1].is_write);
     assert(i is Some && events[i->Some_0].is_write);
     assert(i == Some(0int) && events[0].width == 2 && events[0].addr == 6);
-    assert(views::store_override(lines, ctx, states, events[0], Some(x)));
+    assert(views::store_override(lines, ctx, states, events[0], Some(Cut::point(x))));
 }
 
 // Equal width is not type equivalence. The high byte, a valid base and a
@@ -914,9 +953,9 @@ proof fn halfword_image() {
         0x3f,
     );
     let image = ThreadState { mem, ..operands(true) };
-    let v = IdealValues { words: Map::empty().insert(6, 2real), ..empty_ideal() };
-    assert(ideal_cell(image, v, d, 4) == Some(1real));
-    assert(ideal_cell(image, v, d, 6) == Some(2real));
+    let v = IdealValues { words: Map::empty().insert(6, Cut::point(2real)), ..empty_ideal() };
+    assert(ideal_cell(image, v, d, 4) == Some(Cut::point(1real)));
+    assert(ideal_cell(image, v, d, 6) == Some(Cut::point(2real)));
     assert(ideal_cell(image, v, d, 5) is None);
     assert(ideal_cell(image, v, Storage::F16, 6) is None);
     let hole = ThreadState { mem: mem.remove(7), ..image };
@@ -957,13 +996,17 @@ proof fn lemma_bf16_arithmetic(base: ThreadContext) {
     lemma_operands();
     let x = 1real + two(-24);
     let v = with_result(x);
+    verimath_model::analysis::ring::lemma_mul_points(1real, 1real);
+    verimath_model::analysis::addition::lemma_add_points(1real, two(-24));
     assert(1real * 1real == 1real) by (nonlinear_arith);
     reveal_with_fuel(spec_trace_state_after, 2);
     assert(ideal_after(lines, ctx, s, 0) == Some(empty_ideal()));
     assert(ideal_after(lines, ctx, s, 1) == Some(v));
-    assert(store_provenance(narrow(), mid, v) == Some(Some(x)));
+    assert(store_provenance(narrow(), mid, v) == Some(Some(Cut::point(x))));
     assert(x != Storage::F32.decode(mid.f[0]->Some_0));
-    assert(ideal_after(lines, ctx, s, 2) == Some(IdealValues { words: v.words.insert(4, x), ..v }));
+    assert(ideal_after(lines, ctx, s, 2) == Some(
+        IdealValues { words: v.words.insert(4, Cut::point(x)), ..v },
+    ));
 }
 
 proof fn lemma_bf16_failures(ctx: ThreadContext) {

@@ -7,6 +7,7 @@ use verikernel_model::ir::*;
 use verikernel_model::operational::{scalar::*, *};
 use verimath_check::graph::formula::*;
 use verimath_check::numerics::affine::{self, Cell};
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::{OpSpec, Storage};
 use vstd::prelude::*;
@@ -167,8 +168,9 @@ spec fn writes(before: Seq<Option<Float>>, after: Seq<Option<Float>>, dst: RegF3
 spec fn copied(bank: Seq<Option<Float>>, src: F32Operand, x: Float) -> bool {
     match src {
         F32Operand::Reg { reg } => reg.id < bank.len() && bank[reg.id as int] == Some(x),
+        F32Operand::Rounded { .. } => false,
         F32Operand::Bits { bits } => forall|at: spec_fn(Cell) -> real| #[trigger]
-            models(x, at, bits as int, Some(Storage::F32.decode(bits as int))),
+            models(x, at, bits as int, Some(Cut::point(Storage::F32.decode(bits as int)))),
     }
 }
 
@@ -179,6 +181,9 @@ fn operand(bank: &Vec<Option<Float>>, src: &F32Operand) -> (out: Option<Float>)
     match src {
         F32Operand::Reg { reg } => read(bank, *reg),
         F32Operand::Bits { bits } => immediate(*bits),
+        // This affine representation can lift point values only. Never
+        // substitute the decoded word for a rounded mathematical constant.
+        F32Operand::Rounded { .. } => None,
     }
 }
 
@@ -204,8 +209,14 @@ proof fn lemma_operand(
 {
     match src {
         F32Operand::Reg { reg } => lemma_read(bank, original, pre, v, reg, x),
+        F32Operand::Rounded { .. } => {},
         F32Operand::Bits { bits } => {
-            assert(models(x, original, bits as int, Some(Storage::F32.decode(bits as int))));
+            assert(models(
+                x,
+                original,
+                bits as int,
+                Some(Cut::point(Storage::F32.decode(bits as int))),
+            ));
         },
     }
 }
@@ -228,7 +239,7 @@ pub closed spec fn transfer(
             &&& initialized(before, b_f)
             &&& match a_f32 {
                 F32Operand::Reg { reg } => initialized(before, reg),
-                F32Operand::Bits { .. } => true,
+                F32Operand::Bits { .. } | F32Operand::Rounded { .. } => true,
             }
             &&& if condition->Some_0 {
                 copied(before, a_f32, after[dst_f.id as int]->Some_0)

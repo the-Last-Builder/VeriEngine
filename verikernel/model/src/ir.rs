@@ -81,11 +81,21 @@ pub enum U32Operand {
     Imm { val: u32 },
 }
 
-/// 32-bit floating-point operand (register or IEEE-754 raw bit pattern).
+/// Exact source of a rounded instruction immediate. Its argument is part of the program.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Constant {
+    /// Reciprocal of the positive square root of `n`.
+    InvSqrt { n: u32 },
+    /// Reciprocal of the natural logarithm of `n`, for `n > 1`.
+    InvLog { n: u32 },
+}
+
+/// A register, raw IEEE word, or independently checked rounded constant.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum F32Operand {
     Reg { reg: RegF32 },
     Bits { bits: u32 },
+    Rounded { value: Constant, bits: u32 },
 }
 
 /// Instruction operands and the metadata needed to describe them before encoding.

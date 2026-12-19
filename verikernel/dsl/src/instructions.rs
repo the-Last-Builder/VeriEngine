@@ -6,7 +6,8 @@ use std::mem;
 use std::sync::Arc;
 use verikernel_format::emit::{MAX_STMT_DEPTH, wgmma_bf16_shape};
 use verikernel_model::ir::{
-    F32Operand, KernelInst, KernelProgram, KernelStmt, Reg16, U32Operand, WGMMA_MAX_PENDING,
+    Constant, F32Operand, KernelInst, KernelProgram, KernelStmt, Reg16, U32Operand,
+    WGMMA_MAX_PENDING,
 };
 use verikernel_model::launch::{CoreLaunch, CoreSharedDecl, SharedElemKind};
 use verimath::{Location, Port, Real, Reference};
@@ -70,20 +71,46 @@ pub enum WgmmaAcc<'k, const D: usize> {
     InPlace([Def<'k, RegF32>; D]),
 }
 
-/// A register value or an immediate word in the instruction's actual bank.
-#[derive(Clone, Copy)]
-pub enum Source<'k, T> {
-    Def(Def<'k, T>),
-    Bits(u32),
+/// The payload of a rounded immediate is fixed by its instruction bank.
+pub trait SourceBank {
+    type Constant: Copy;
 }
 
-impl<'k, T> From<Def<'k, T>> for Source<'k, T> {
+impl SourceBank for Reg32 {
+    type Constant = std::convert::Infallible;
+}
+
+impl SourceBank for RegF32 {
+    type Constant = Constant;
+}
+
+/// A register value or an immediate word in the instruction's actual bank.
+///
+/// ```compile_fail,E0308
+/// use verikernel::{Constant, Reg32, Source};
+/// fn wrong_bank<'k>() -> Source<'k, Reg32> {
+///     Source::Rounded { value: Constant::InvSqrt { n: 4 }, bits: 0x3f00_0000 }
+/// }
+/// ```
+#[derive(Clone, Copy)]
+pub enum Source<'k, T: SourceBank> {
+    Def(Def<'k, T>),
+    Bits(u32),
+    /// The F32 word is part of the executable instruction. Its exact source
+    /// is checked during operand validation, not inferred from the word.
+    Rounded {
+        value: T::Constant,
+        bits: u32,
+    },
+}
+
+impl<'k, T: SourceBank> From<Def<'k, T>> for Source<'k, T> {
     fn from(value: Def<'k, T>) -> Self {
         Self::Def(value)
     }
 }
 
-impl<T> From<u32> for Source<'_, T> {
+impl<T: SourceBank> From<u32> for Source<'_, T> {
     fn from(bits: u32) -> Self {
         Self::Bits(bits)
     }
@@ -646,6 +673,7 @@ impl<'k> Kernel<'k> {
     fn single(&self, src: Source<'k, RegF32>) -> Result<F32Operand> {
         Ok(match src {
             Source::Bits(bits) => F32Operand::Bits { bits },
+            Source::Rounded { value, bits } => F32Operand::Rounded { value, bits },
             Source::Def(val) => F32Operand::Reg {
                 reg: RegF32 {
                     id: self.f.current(val)?,

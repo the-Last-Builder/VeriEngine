@@ -11,6 +11,7 @@ use verikernel_model::warp::{
     *,
 };
 use verimath_check::numerics::affine::{self, Cell};
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::value::*;
 
 verus! {
@@ -33,20 +34,6 @@ pub open spec fn gathered(
             &&& forall|k: int|
                 0 <= k < 16 ==> packed_at(bank, b_r2, b_slot(k, col), #[trigger] b[k])
         }
-}
-
-// Only the real projections enter the ideal; magnitude bookkeeping is separate.
-proof fn lemma_sum(n: nat, f: spec_fn(int) -> Number, g: spec_fn(int) -> Number)
-    requires
-        forall|k: int| 0 <= k < n ==> #[trigger] f(k).x == #[trigger] g(k).x,
-    ensures
-        sum(n, f).x == sum(n, g).x,
-    decreases n,
-{
-    if n > 0 {
-        lemma_sum((n - 1) as nat, f, g);
-        assert(f(n - 1).x == g(n - 1).x);
-    }
 }
 
 /// The gather is over the instruction's operand arrays, not a dense register
@@ -87,7 +74,7 @@ pub proof fn lemma_cell(
         ({
             let dot = mma_dot(inst, r_bank(pre.threads), f_bank(pre.threads), row, col);
             let value = product::ideal_dot(inst, pre, packed, row, col);
-            &&& affine::eval(out.ideal, at) == value
+            &&& Cut::point(affine::eval(out.ideal, at)) == value
             &&& dot.has_headroom(arch)
             &&& mma_cell_feasible(arch, dot)
             &&& forall|d: u32| #[trigger]
@@ -116,29 +103,43 @@ pub proof fn lemma_cell(
     assert(readable(f, l, reg.id));
     lemma_word(pre.threads[l].f, reg.id as int, dot.c);
     assert(spec_current_f(pre.threads[l], reg) == Ok(dot.c as int));
-    assert(ideal_reg(pre.threads[l], pre.ideals[l], reg) == Some(affine::eval(c.ideal, at)));
+    assert(ideal_reg(pre.threads[l], pre.ideals[l], reg) == Some(
+        Cut::point(affine::eval(c.ideal, at)),
+    ));
     assert(dot.a.len() == 16 && dot.b.len() == 16);
     assert forall|k: int|
         #![trigger dot.a[k]]
         #![trigger dot.b[k]]
         #![trigger product::ideal_product(inst, packed, row, col, k)]
         0 <= k < 16 implies {
-        &&& bf16_models(a[k], at, dot.a[k], affine::eval(a[k].ideal, at))
-        &&& bf16_models(b[k], at, dot.b[k], affine::eval(b[k].ideal, at))
-        &&& product::ideal_product(inst, packed, row, col, k) == affine::eval(a[k].ideal, at)
-            * affine::eval(b[k].ideal, at)
+        &&& bf16_models(a[k], at, dot.a[k], Cut::point(affine::eval(a[k].ideal, at)))
+        &&& bf16_models(b[k], at, dot.b[k], Cut::point(affine::eval(b[k].ideal, at)))
+        &&& product::ideal_product(inst, packed, row, col, k) == Cut::point(
+            affine::eval(a[k].ideal, at) * affine::eval(b[k].ideal, at),
+        )
     } by {
         product::lemma_term(inst, pre, packed, row, col, k, k);
+        verimath_model::analysis::ring::lemma_mul_points(
+            affine::eval(a[k].ideal, at),
+            affine::eval(b[k].ideal, at),
+        );
         values::lemma_source(bank, pre, packed, at, a_r4, a_slot(row, k), a[k]);
         values::lemma_source(bank, pre, packed, at, b_r2, b_slot(k, col), b[k]);
     }
     assert(tensor::operands(a, b, c, at, dot));
-    lemma_sum(
+    quantity::lemma_sum_points(
+        affine::eval(c.ideal, at),
         16,
         |k: int| exact(affine::eval(a[k].ideal, at)).times(exact(affine::eval(b[k].ideal, at))),
-        |k: int| exact(product::ideal_product(inst, packed, row, col, k)),
+        |k: int| product::ideal_product(inst, packed, row, col, k),
     );
-    assert(tensor::ideal(a, b, c, 16, at) == product::ideal_dot(inst, pre, packed, row, col));
+    assert(Cut::point(tensor::ideal(a, b, c, 16, at)) == product::ideal_dot(
+        inst,
+        pre,
+        packed,
+        row,
+        col,
+    ));
 }
 
 /// The fetched D can alias any C. Only the post-state is used to interpret D.

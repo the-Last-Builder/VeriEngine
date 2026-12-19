@@ -3,10 +3,11 @@
 //! happen to equal the old contents of the destination. All sources and
 //! predicates are read from the old state, including in-place selection.
 use super::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
-pub type Packed = Map<(u32, int), real>;
+pub type Packed = Map<(u32, int), Cut>;
 
 pub open spec fn start() -> Seq<Packed> {
     Seq::new(32, |_: int| Map::empty())
@@ -71,7 +72,7 @@ pub open spec fn origin(line: FlatPtxLine, s: ThreadState, id: u32) -> Option<u3
     }
 }
 
-pub open spec fn replace(v: Packed, dst: u32, h: int, x: Option<real>) -> Packed {
+pub open spec fn replace(v: Packed, dst: u32, h: int, x: Option<Cut>) -> Packed {
     match x {
         Some(x) => v.insert((dst, h), x),
         None => v.remove((dst, h)),
@@ -191,10 +192,10 @@ proof fn same_bits(s: ThreadState, c: ThreadContext, choose_old: bool) {
     let src = Reg32 { id: 1 };
     let pred = Pred { id: 0 };
     let t = ThreadState { pc: 0, r: seq![Some(5int), Some(5int)], p: seq![Some(choose_old)], ..s };
-    let old = Map::empty().insert((0u32, 0int), 3real).insert((0u32, 1int), 4real).insert(
-        (1u32, 0int),
-        1real,
-    ).insert((1u32, 1int), 2real);
+    let old = Map::empty().insert((0u32, 0int), Cut::point(3real)).insert(
+        (0u32, 1int),
+        Cut::point(4real),
+    ).insert((1u32, 0int), Cut::point(1real)).insert((1u32, 1int), Cut::point(2real));
     let select = FlatPtxLine::Inst {
         inst: KernelInst::SelpU32 {
             dst_r: r,
@@ -222,16 +223,16 @@ proof fn same_bits(s: ThreadState, c: ThreadContext, choose_old: bool) {
     let z = transfer(constant, b, y);
     assert(x.get((0, 0)) == Some(
         if choose_old {
-            3real
+            Cut::point(3real)
         } else {
-            1real
+            Cut::point(1real)
         },
     ));
     assert(x.get((0, 1)) == Some(
         if choose_old {
-            4real
+            Cut::point(4real)
         } else {
-            2real
+            Cut::point(2real)
         },
     ));
     assert(y.get((1, 0)) == x.get((0, 0)) && y.get((1, 1)) == x.get((0, 1)));

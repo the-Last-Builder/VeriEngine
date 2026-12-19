@@ -6,6 +6,7 @@ use super::super::replay::group as replay;
 use super::*;
 use verikernel_model::satisfaction::grid::joint;
 use verikernel_model::warp::rounds::{self, WarpState};
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -258,7 +259,7 @@ pub(super) proof fn lemma_observation(
     f: Seq<Float>,
     ns: Seq<nat>,
     ends: Seq<WarpState>,
-) -> (out: (Map<int, int>, Map<int, real>))
+) -> (out: (Map<int, int>, Map<int, Cut>))
     requires
         spec_valid(s),
         static_vectors(s),

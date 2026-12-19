@@ -2,14 +2,15 @@
 //! views of the reached state, not a decoder or a source of visibility. The
 //! caller supplies the matching shared images and dynamic participation.
 use super::*;
+use verimath_model::analysis::Cut;
 
 mod controls;
 
 verus! {
 
 pub ghost struct MatrixValues {
-    pub packed: Seq<Map<(u32, int), real>>,
-    pub shared: Map<int, real>,
+    pub packed: Seq<Map<(u32, int), Cut>>,
+    pub shared: Map<int, Cut>,
 }
 
 pub ghost struct ValueTransfer {
@@ -34,7 +35,7 @@ pub open spec fn stored_values(
     r: Seq<int>,
     src: [Reg32; 4],
     trans: bool,
-) -> Map<int, real> {
+) -> Map<int, Cut> {
     Map::new(
         v.shared.dom().union(writes),
         |a: int|
@@ -63,7 +64,7 @@ pub open spec fn destination(d: [Reg32; 4], id: u32) -> bool {
 /// Replace every destination from the same pre-load image, including when a
 /// destination supplied the row addresses. Never reuse an old half.
 pub open spec fn loaded_values(v: MatrixValues, r: Seq<int>, d: [Reg32; 4], trans: bool) -> Seq<
-    Map<(u32, int), real>,
+    Map<(u32, int), Cut>,
 > {
     Seq::new(
         32,

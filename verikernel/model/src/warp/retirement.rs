@@ -162,7 +162,7 @@ pub open spec fn u_word(src: U32Operand) -> u64 {
 pub open spec fn float_word(src: F32Operand) -> u64 {
     match src {
         F32Operand::Reg { reg } => f_word(reg),
-        F32Operand::Bits { .. } => 0,
+        F32Operand::Bits { .. } | F32Operand::Rounded { .. } => 0,
     }
 }
 

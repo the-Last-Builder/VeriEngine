@@ -9,6 +9,7 @@ use verikernel_model::ideal::*;
 use verikernel_model::launch::{placement::Placement, CoreLaunch};
 use verikernel_model::warp::descriptor::{issue, operands::*};
 use verimath_check::numerics::affine::{self, Cell};
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -129,21 +130,6 @@ pub(in crate::scalar::replay) proof fn lemma_operands(
         }
 }
 
-// Tensor products and issue products use different magnitude bookkeeping.
-// Only the real projections must agree in the old accumulator's ideal sum.
-proof fn lemma_sum(n: nat, f: spec_fn(int) -> Number, g: spec_fn(int) -> Number)
-    requires
-        forall|k: int| 0 <= k < n ==> #[trigger] f(k).x == #[trigger] g(k).x,
-    ensures
-        sum(n, f).x == sum(n, g).x,
-    decreases n,
-{
-    if n > 0 {
-        lemma_sum((n - 1) as nat, f, g);
-        assert(f(n - 1).x == g(n - 1).x);
-    }
-}
-
 pub(in crate::scalar::replay) proof fn lemma_cell(
     l: &CoreLaunch,
     p: Placement,
@@ -166,7 +152,7 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
             let (row, col) = layout::d_coord(thread, slot);
             let words = dot(l, p, issue::snapshot(x), op, row, col);
             let ideal = issue::ideal(l, p, x, op, row, col);
-            &&& affine::eval(value.ideal, original) == ideal
+            &&& Cut::point(affine::eval(value.ideal, original)) == ideal
             &&& words.has_headroom(l.target_arch)
             &&& fragments::mma_cell_feasible(l.target_arch, words)
             &&& forall|d: u32| #[trigger]
@@ -200,22 +186,25 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
         assert(s.threads[thread] == w.threads[lane]);
         registers::lemma_read(bank, original, w.threads[lane], w.ideals[lane], reg, c);
     } else {
-        assert(models(c, at, 0, Some(0real)));
+        assert(models(c, at, 0, Some(Cut::point(0real))));
     }
-    assert(models(c, at, words.c as int, Some(affine::eval(c.ideal, at))));
+    assert(models(c, at, words.c as int, Some(Cut::point(affine::eval(c.ideal, at)))));
     assert forall|k: int|
         #![trigger words.a[k]]
         #![trigger words.b[k]]
         #![trigger issue::product(l, p, x, op, row, col, k)]
         0 <= k < 16 implies {
-        &&& bf16_models(u[k], at, words.a[k], affine::eval(u[k].ideal, at))
-        &&& bf16_models(v[k], at, words.b[k], affine::eval(v[k].ideal, at))
-        &&& issue::product(l, p, x, op, row, col, k) == affine::eval(u[k].ideal, at) * affine::eval(
-            v[k].ideal,
-            at,
+        &&& bf16_models(u[k], at, words.a[k], Cut::point(affine::eval(u[k].ideal, at)))
+        &&& bf16_models(v[k], at, words.b[k], Cut::point(affine::eval(v[k].ideal, at)))
+        &&& issue::product(l, p, x, op, row, col, k) == Cut::point(
+            affine::eval(u[k].ideal, at) * affine::eval(v[k].ideal, at),
         )
     } by {
         issue::lemma_term(l, p, x, op, row, col, k);
+        verimath_model::analysis::ring::lemma_mul_points(
+            affine::eval(u[k].ideal, at),
+            affine::eval(v[k].ideal, at),
+        );
         if let KernelInst::WgmmaMmaAsyncRsBf16 { a_r4, .. } = op {
             let (t, i, h) = layout::a_slot(row, k);
             let g = t / 32;
@@ -226,12 +215,13 @@ pub(in crate::scalar::replay) proof fn lemma_cell(
         }
     }
     assert(tensor::operands(u, v, c, at, words));
-    lemma_sum(
+    quantity::lemma_sum_points(
+        affine::eval(c.ideal, at),
         16,
         |k: int| exact(affine::eval(u[k].ideal, at)).times(exact(affine::eval(v[k].ideal, at))),
-        |k: int| exact(issue::product(l, p, x, op, row, col, k)),
+        |k: int| issue::product(l, p, x, op, row, col, k),
     );
-    assert(tensor::ideal(u, v, c, 16, at) == issue::ideal(l, p, x, op, row, col));
+    assert(Cut::point(tensor::ideal(u, v, c, 16, at)) == issue::ideal(l, p, x, op, row, col));
 }
 
 } // verus!

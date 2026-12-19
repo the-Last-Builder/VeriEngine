@@ -624,6 +624,36 @@ mod tests {
     }
 
     #[test]
+    fn equal_words_do_not_erase_literal_provenance() {
+        let bits = 0x3db5_04f3;
+        let wire = |src_f32| {
+            round_trip(&program(vec![at(MovF32 {
+                dst_f: f(2),
+                src_f32,
+            })]))
+        };
+        let raw = wire(F32Operand::Bits { bits });
+        let sqrt = wire(F32Operand::Rounded {
+            value: Constant::InvSqrt { n: 128 },
+            bits,
+        });
+        let log = wire(F32Operand::Rounded {
+            value: Constant::InvLog { n: 128 },
+            bits,
+        });
+        assert_ne!(raw, sqrt);
+        assert_ne!(sqrt, log);
+        assert_ne!(
+            sqrt,
+            wire(F32Operand::Rounded {
+                value: Constant::InvSqrt { n: 129 },
+                bits
+            })
+        );
+        assert!(read_program(&sqrt[..sqrt.len() - 1]).is_err());
+    }
+
+    #[test]
     fn instruction_tags_and_typed_payloads() {
         let a = U32Operand::Imm { val: u32::MAX };
         let b = U32Operand::Reg { reg: r(3) };

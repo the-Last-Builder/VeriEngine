@@ -2,6 +2,7 @@
 //! The suffix starts after insertion and before any publishing arrival.
 //! It can add unrelated accesses, not replace the deferred producer.
 use super::*;
+use verimath_model::analysis::Cut as RealCut;
 
 pub mod visible;
 
@@ -119,9 +120,9 @@ proof fn lemma_half(g: Projection, a: Fetch, c: Cut, q: Request, b: int) -> (i: 
             &&& ideals(c.old, e).get(b) == Some(e.writes[b].1)
             &&& if inside(q.shape, p) {
                 let w = old_bits(&g.inp, q.desc.map.buf_id as int, p);
-                e.writes.get(b) == Some((w as u16, Storage::Bf16.decode(w)))
+                e.writes.get(b) == Some((w as u16, RealCut::point(Storage::Bf16.decode(w))))
             } else {
-                e.writes.get(b) == Some((0u16, 0real))
+                e.writes.get(b) == Some((0u16, RealCut::point(0real)))
             }
         }),
 {
@@ -296,9 +297,11 @@ pub proof fn lemma_read(
             )
             &&& if inside(q.shape, p) {
                 let w = old_bits(&g.inp, q.desc.map.buf_id as int, p);
-                bits.get(b) == Some(w as u16) && exact.get(b) == Some(Storage::Bf16.decode(w))
+                bits.get(b) == Some(w as u16) && exact.get(b) == Some(
+                    RealCut::point(Storage::Bf16.decode(w)),
+                )
             } else {
-                bits.get(b) == Some(0u16) && exact.get(b) == Some(0real)
+                bits.get(b) == Some(0u16) && exact.get(b) == Some(RealCut::point(0real))
             }
         }),
 {

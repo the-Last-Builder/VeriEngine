@@ -2,8 +2,8 @@
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use verikernel::{
-    CmpOp, Def, Error, Kernel, Launch, Reg64, RegF32, Result, SpecialReg, Submission, TargetArch,
-    build,
+    CmpOp, Constant, Def, Error, Kernel, Launch, Reg32, Reg64, RegF32, Result, Source, SpecialReg,
+    Submission, TargetArch, build,
 };
 use verikernel_format::{encode_ptx, read_launch, read_program, read_spec};
 use verikernel_model::ir::{KernelInst, KernelStmt, Reg16};
@@ -157,6 +157,54 @@ fn reused_address_and_f32_registers_never_read_an_old_definition() {
     let text = String::from_utf8(ptx(&candidate)).unwrap();
     assert!(text.contains("mul.wide.u32"));
     assert_eq!(text.matches("st.global.f32").count(), 2);
+}
+
+#[test]
+fn explicit_source_helpers_keep_mathematical_immediates_out_of_the_ptx_text() {
+    fn apply<'k>(
+        k: &mut Kernel<'k>,
+        word: Source<'k, Reg32>,
+        value: Source<'k, RegF32>,
+    ) -> Result<Def<'k, RegF32>> {
+        let r = k.r()?;
+        let p = k.pred()?;
+        let a = k.f32()?;
+        let n = k.mov_u32(r, word)?;
+        let cond = k.setp_u32(p, CmpOp::Eq, n, word)?;
+        let x = k.mov_f32(a, value)?;
+        let x = k.add_rn_f32(a, x, value)?;
+        let x = k.mul_rn_f32(a, x, value)?;
+        k.selp_f32(a, value, x, cond)
+    }
+
+    let t = Tensor::f32([1]);
+    let op = copy::freeze(copy::Tensors { x: t, y: t }, Contract::exact_bits()).unwrap();
+    let author = |rounded| {
+        build(
+            &op,
+            Launch::scalar("constants", TargetArch::Sm90),
+            |k, op| {
+                let dst = pointer(k, op.ports().y)?;
+                let bits = 0x3db5_04f3;
+                let src = if rounded {
+                    Source::Rounded {
+                        value: Constant::InvSqrt { n: 128 },
+                        bits,
+                    }
+                } else {
+                    Source::Bits(bits)
+                };
+                let a = apply(k, 0.into(), src)?;
+                let b = apply(k, 1.into(), a.into())?;
+                k.st_global_f32(dst, b)
+            },
+        )
+        .unwrap()
+    };
+    let raw = author(false);
+    let rounded = author(true);
+    assert_ne!(raw.frames().1, rounded.frames().1);
+    assert_eq!(ptx(&raw), ptx(&rounded));
 }
 
 #[test]

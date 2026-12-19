@@ -6,6 +6,8 @@ use verikernel_model::hardware::*;
 use verikernel_model::ir::*;
 use verikernel_model::launch::{CoreLaunch, CoreParamDecl, CoreParamKind, CoreTensorMapDecl};
 use verikernel_model::machine::*;
+use verimath_check::numerics::rounding::{inverse_log_rounds_to, inverse_sqrt_rounds_to};
+use verimath_model::{analysis::*, number::*, opspec::value::*};
 use vstd::prelude::*;
 
 verus! {
@@ -14,6 +16,7 @@ verus! {
 pub enum OperandIssue {
     InvalidParamBinding,
     InvalidRegisterIndex,
+    UnprovedConstant,
     InvalidSharedDecl,
     InvalidTensorMap,
     ZeroLoopStep,
@@ -175,13 +178,57 @@ fn valid_mbar_reg(p: &KernelProgram, operand: MbarTarget) -> (ok: bool)
     }
 }
 
+// Prove the declared mathematical source from an exact, singleton dyadic
+// input. The finite series order is a checker budget, not a source hint.
+fn check_constant(value: Constant, bits: u32) -> (ok: bool)
+    ensures
+        ok ==> value.rounds_to(bits),
+{
+    let n = match value {
+        Constant::InvSqrt { n } | Constant::InvLog { n } => n,
+    };
+    let d = verimath_check::numerics::core_dy_from_int(n as i64);
+    let input = CoreValueRange { lo: d, hi: d };
+    let ok = match value {
+        Constant::InvSqrt { .. } => inverse_sqrt_rounds_to(input, bits),
+        Constant::InvLog { .. } => inverse_log_rounds_to(input, bits, 9),
+    };
+    proof {
+        if ok {
+            assert(n as real / 1real == n as real) by (nonlinear_arith);
+            assert(real_dy(d) == n as real);
+            lemma_point(n as real);
+            let x = Cut::point(n as real);
+            assert(!x.above(real_dy(input.hi)) && !x.below(real_dy(input.lo)));
+            assert(value.rounds_to(bits));
+        }
+    }
+    ok
+}
+
+fn constants_valid(inst: &KernelInst) -> (ok: bool)
+    ensures
+        ok ==> constant_valid(*inst),
+{
+    match inst {
+        KernelInst::MovF32 { src_f32: op, .. }
+        | KernelInst::SelpF32 { a_f32: op, .. }
+        | KernelInst::MulRnF32 { rhs_f32: op, .. }
+        | KernelInst::AddRnF32 { rhs_f32: op, .. } => match op {
+            F32Operand::Rounded { value, bits } => check_constant(*value, *bits),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
 fn valid_f32_operand(p: &KernelProgram, operand: F32Operand) -> (ok: bool)
     ensures
         ok ==> spec_f32_op_regs_ok(operand, p),
 {
     match operand {
         F32Operand::Reg { reg } => reg.id < p.reg_f_count,
-        F32Operand::Bits { .. } => true,
+        F32Operand::Bits { .. } | F32Operand::Rounded { .. } => true,
     }
 }
 
@@ -206,6 +253,8 @@ fn valid_parity_reg(p: &KernelProgram, operand: ParityOperand) -> (ok: bool)
 }
 
 fn valid_inst_regs(p: &KernelProgram, inst: &KernelInst, Ghost(l): Ghost<&CoreLaunch>) -> (ok: bool)
+    requires
+        constant_valid(*inst),
     ensures
         ok && spec_inst_contract_valid(l, inst) ==> spec_inst_regs_and_arch_ok(
             *inst,
@@ -422,6 +471,9 @@ fn validate_inst(p: &KernelProgram, l: &CoreLaunch, inst: &KernelInst, site: u32
         res is Ok ==> spec_inst_regs_and_arch_ok(*inst, p, spec_hw_profile(l.target_arch))
             && spec_inst_contract_valid(l, inst),
 {
+    if !constants_valid(inst) {
+        return Err(operand_error(site, OperandIssue::UnprovedConstant));
+    }
     if !valid_inst_regs(p, inst, Ghost(l)) {
         return Err(operand_error(site, OperandIssue::InvalidRegisterIndex));
     }
@@ -765,6 +817,49 @@ mod tests {
             assert_eq!(e.site_id, 17);
             e.code
         })
+    }
+
+    #[test]
+    fn rounded_constants_require_the_declared_source_even_in_an_untaken_arm() {
+        let l = launch();
+        let dst_f = RegF32 { id: 0 };
+        let load = |value, bits| KernelInst::MovF32 {
+            dst_f,
+            src_f32: F32Operand::Rounded { value, bits },
+        };
+        let sqrt = Constant::InvSqrt { n: 128 };
+        let log = Constant::InvLog { n: 2 };
+        assert_eq!(check_inst(&l, load(sqrt, 0x3db5_04f3)), Ok(()));
+        assert_eq!(check_inst(&l, load(log, 0x3fb8_aa3b)), Ok(()));
+        assert_eq!(
+            check_inst(&l, load(Constant::InvSqrt { n: 4 }, 0x3f00_0000)),
+            Ok(())
+        );
+        let bad = OperandIssue::UnprovedConstant;
+        for (src, bits) in [
+            (sqrt, 0x3db5_04f2),
+            (log, 0x3fb8_aa3c),
+            (Constant::InvSqrt { n: 127 }, 0x3db5_04f3),
+            (Constant::InvSqrt { n: 0 }, 0x7f80_0000),
+            (Constant::InvLog { n: 1 }, 0x3fb8_aa3b),
+            (log, 0x7fc0_0012),
+        ] {
+            assert_eq!(check_inst(&l, load(src, bits)), Err(bad));
+        }
+        let raw = KernelInst::MovF32 {
+            dst_f,
+            src_f32: F32Operand::Bits { bits: 0x7fc0_0012 },
+        };
+        assert_eq!(check_inst(&l, raw), Ok(()));
+        let mut p = program(load(sqrt, 0x3db5_04f4));
+        p.body = vec![KernelStmt::If {
+            site_id: 3,
+            cond: Pred { id: 0 },
+            then_body: vec![],
+            else_body: p.body,
+        }];
+        let error = validate_program_regs_and_arch(&p, &l).unwrap_err();
+        assert_eq!((error.site_id, error.code), (17, bad));
     }
 
     #[test]

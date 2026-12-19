@@ -1,17 +1,25 @@
 //! Storage and conversion controls.
 use super::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
 // A zero has the same code and value in both 16-bit formats. Neither
 // agreement nor the correct width licenses interpreting an F16 cell.
-proof fn storage_controls(v: Float, at: spec_fn(Cell) -> real, ideal: Option<real>)
+proof fn storage_controls(v: Float, at: spec_fn(Cell) -> real, ideal: Option<Cut>)
     ensures
         !stored(v, at, Storage::Bf16, 0x7f80, ideal),
 {
     reveal(dy_to_rat);
     reveal(dy_int_to_rat);
     reveal(vstd::arithmetic::power::pow);
+    assert({
+        &&& Storage::Bf16.finite(0x8000) && Storage::Bf16.decode(0x8000) == 0real
+        &&& Storage::F32.finite(0x80000000) && Storage::F32.decode(0x80000000) == 0real
+        &&& Storage::F16.finite(0x8000) && Storage::F16.decode(0x8000) == 0real
+        &&& !Storage::Bf16.finite(0x10000)
+        &&& real_dy(CoreDy { m: 0, e: 0 }) == 0real
+    }) by (compute);
     assert({
         let at = |_: Cell| 0real;
         let zero = CoreDy { m: 0, e: 0 };
@@ -22,13 +30,13 @@ proof fn storage_controls(v: Float, at: spec_fn(Cell) -> real, ideal: Option<rea
             bias: zero,
         };
         let v = Float { ideal, bound: zero, error: zero };
-        &&& stored(v, at, Storage::Bf16, 0x8000, Some(0real))
-        &&& models(v, at, 0x80000000, Some(0real))
+        &&& stored(v, at, Storage::Bf16, 0x8000, Some(Cut::point(0real)))
+        &&& models(v, at, 0x80000000, Some(Cut::point(0real)))
         &&& Storage::F16.finite(0x8000) && Storage::F16.decode(0x8000) == 0real
-        &&& !stored(v, at, Storage::F16, 0x8000, Some(0real))
-        &&& !stored(v, at, Storage::Bf16, 0x10000, Some(0real))
+        &&& !stored(v, at, Storage::F16, 0x8000, Some(Cut::point(0real)))
+        &&& !stored(v, at, Storage::Bf16, 0x10000, Some(Cut::point(0real)))
         &&& !stored(v, at, Storage::Bf16, 0, None)
-    }) by (compute);
+    });
     assert(!Storage::Bf16.finite(0x7f80)) by (compute);
 }
 
@@ -53,10 +61,11 @@ proof fn midpoint(arch: TargetArch) {
         &&& real_dy(CoreDy { m: 1, e: 0 }) == 1real
         &&& real_dy(CoreDy { m: 1, e: -8i64 }) == 1real / 256real
     }) by (compute);
-    let wide = lemma_widen(arch, r, at, 0x3f80, Some(x));
+    let wide = lemma_widen(arch, r, at, 0x3f80, Some(Cut::point(x)));
     assert(wide == 0x3f800000);
-    assert(models(r, at, 0x3f800000, Some(x)));
-    assert(!models(r, at, 0x3f800000, Some(1real)));
+    assert(models(r, at, 0x3f800000, Some(Cut::point(x))));
+    verimath_model::analysis::limits::lemma_point_order(x, 1real);
+    assert(!models(r, at, 0x3f800000, Some(Cut::point(1real))));
 }
 
 } // verus!

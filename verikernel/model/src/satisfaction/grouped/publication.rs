@@ -7,6 +7,7 @@ use crate::ir::*;
 use crate::operational::*;
 use crate::warp::matrix::*;
 use crate::warp::rounds::WarpState;
+use verimath_model::analysis::Cut;
 use vstd::prelude::*;
 
 mod controls;
@@ -18,7 +19,7 @@ pub type Issue = (int, nat);
 pub ghost struct Access {
     pub generation: nat,
     pub reads: Set<int>,
-    pub writes: Map<int, (u16, real)>,
+    pub writes: Map<int, (u16, Cut)>,
 }
 
 /// A single attempted half anywhere in the row is enough. Compare byte
@@ -47,7 +48,7 @@ pub open spec fn footprint_at(inst: KernelInst, pre: WarpState) -> (Set<int>, Se
     }
 }
 
-pub open spec fn record(generation: nat, t: Transfer, exact: Map<int, real>) -> Access {
+pub open spec fn record(generation: nat, t: Transfer, exact: Map<int, Cut>) -> Access {
     Access {
         generation,
         reads: t.reads,
@@ -64,7 +65,7 @@ pub proof fn lemma_record(
     pre: WarpState,
     shared: Map<int, u16>,
     out: Transfer,
-    exact: Map<int, real>,
+    exact: Map<int, Cut>,
     k: nat,
 )
     requires
@@ -268,7 +269,7 @@ pub open spec fn bits(events: Map<Issue, Access>, k: nat) -> Map<int, u16> {
     )
 }
 
-pub open spec fn ideals(events: Map<Issue, Access>, k: nat) -> Map<int, real> {
+pub open spec fn ideals(events: Map<Issue, Access>, k: nat) -> Map<int, Cut> {
     Map::new(bits(events, k).dom(), |a: int| events[source(events, k, a)->Some_0].writes[a].1)
 }
 

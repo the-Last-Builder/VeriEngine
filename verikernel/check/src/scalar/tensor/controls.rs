@@ -1,5 +1,6 @@
 //! Distinct pairs whose joint input error exceeds the linear terms alone.
 use super::*;
+use verimath_model::analysis::Cut;
 use verimath_model::number::*;
 
 verus! {
@@ -60,37 +61,48 @@ proof fn both_inputs_rounded(r: Float)
     reveal(affine::series);
     assert(ones().permits(TargetArch::Sm90, 0x41800000)) by (compute_only);
     assert(Storage::F32.decode(0x41800000) == 16real) by (compute);
+    assert({
+        &&& Storage::F32.finite(0) && Storage::F32.decode(0) == 0real
+        &&& Storage::Bf16.finite(0x3f80) && Storage::Bf16.decode(0x3f80) == 1real
+        &&& real_dy(CoreDy { m: 0, e: 0 }) == 0real
+        &&& real_dy(CoreDy { m: 1, e: 0 }) == 1real
+        &&& real_dy(CoreDy { m: 1, e: (-8) as i64 }) == 1real / 256real
+    }) by (compute);
     assert(models(
         sample(None),
         valuation(),
         0,
-        Some(affine::eval(sample(None).ideal, valuation())),
-    )) by (compute);
+        Some(Cut::point(affine::eval(sample(None).ideal, valuation()))),
+    ));
     assert forall|i: int| 0 <= i < 16 implies bf16_models(
         axis(0)[i],
         valuation(),
         #[trigger] ones().a[i],
-        affine::eval(axis(0)[i].ideal, valuation()),
+        Cut::point(affine::eval(axis(0)[i].ideal, valuation())),
     ) by {
         assert(bf16_models(
             sample(Some(Cell { buffer: 0, index: i as u32 })),
             valuation(),
             0x3f80,
-            affine::eval(sample(Some(Cell { buffer: 0, index: i as u32 })).ideal, valuation()),
-        )) by (compute);
+            Cut::point(
+                affine::eval(sample(Some(Cell { buffer: 0, index: i as u32 })).ideal, valuation()),
+            ),
+        ));
     }
     assert forall|i: int| 0 <= i < 16 implies bf16_models(
         axis(1)[i],
         valuation(),
         #[trigger] ones().b[i],
-        affine::eval(axis(1)[i].ideal, valuation()),
+        Cut::point(affine::eval(axis(1)[i].ideal, valuation())),
     ) by {
         assert(bf16_models(
             sample(Some(Cell { buffer: 1, index: i as u32 })),
             valuation(),
             0x3f80,
-            affine::eval(sample(Some(Cell { buffer: 1, index: i as u32 })).ideal, valuation()),
-        )) by (compute);
+            Cut::point(
+                affine::eval(sample(Some(Cell { buffer: 1, index: i as u32 })).ideal, valuation()),
+            ),
+        ));
     }
     assert(operands(axis(0), axis(1), sample(None), valuation(), ones()));
     assert(ideal(axis(0), axis(1), sample(None), 16, valuation()) == 66049real / 4096real)

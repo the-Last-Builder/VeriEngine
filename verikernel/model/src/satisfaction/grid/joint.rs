@@ -4,6 +4,7 @@
 //! committed rounds; Ret is the terminal fetch, not another committed round.
 use super::*;
 use crate::warp::rounds::{self, WarpState};
+use verimath_model::analysis::Cut;
 use vstd::arithmetic::div_mod::*;
 use vstd::arithmetic::mul::*;
 
@@ -50,13 +51,13 @@ pub open spec fn traces(ends: Seq<WarpState>) -> Seq<Seq<MemoryEvent>> {
 
 /// Include every ideal store override; the physical completion supplies the
 /// other words. Two different values for the same address cannot both fit.
-pub open spec fn supplied(ends: Seq<WarpState>, a: int, x: real) -> bool {
+pub open spec fn supplied(ends: Seq<WarpState>, a: int, x: Cut) -> bool {
     exists|t: int|
         0 <= t < ends.len() * 32 && (#[trigger] lane_ideal(ends, t)).words.contains_pair(a, x)
 }
 
-pub open spec fn merged_words(ends: Seq<WarpState>, words: Map<int, real>) -> bool {
-    forall|a: int, x: real| #[trigger] words.contains_pair(a, x) <==> supplied(ends, a, x)
+pub open spec fn merged_words(ends: Seq<WarpState>, words: Map<int, Cut>) -> bool {
+    forall|a: int, x: Cut| #[trigger] words.contains_pair(a, x) <==> supplied(ends, a, x)
 }
 
 pub open spec fn completed(
@@ -68,7 +69,7 @@ pub open spec fn completed(
     ns: Seq<nat>,
     after: Map<int, int>,
     ends: Seq<WarpState>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
 ) -> bool {
     let init = spec_initial_state_for_program(p, mem);
     &&& family(kernel_lines(p), contexts, init, ns, ends)
@@ -85,7 +86,7 @@ pub open spec fn observed(
     mem: Map<int, int>,
     after: Map<int, int>,
     ends: Seq<WarpState>,
-    words: Map<int, real>,
+    words: Map<int, Cut>,
 ) -> bool {
     let init = spec_initial_state_for_program(p, mem);
     let events = traces(ends);
@@ -118,7 +119,7 @@ pub open spec fn returned(
     ns: Seq<nat>,
     after: Map<int, int>,
 ) -> bool {
-    exists|ends: Seq<WarpState>, words: Map<int, real>| #[trigger]
+    exists|ends: Seq<WarpState>, words: Map<int, Cut>| #[trigger]
         completed(s, p, inp, contexts, mem, ns, after, ends, words)
 }
 

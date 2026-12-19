@@ -6,6 +6,7 @@ use crate::fragments::*;
 use crate::ir::*;
 use crate::operational::*;
 use crate::warp::matrix::{self, values::*};
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -111,7 +112,7 @@ pub open spec fn valid(slot: Slot) -> bool {
     0 <= slot.lane < 32 && 0 <= slot.pos < 4 && 0 <= slot.half < 2
 }
 
-pub open spec fn reaches(z: Live, g: int, slot: Slot, r: Reg32, data: (u16, real)) -> bool {
+pub open spec fn reaches(z: Live, g: int, slot: Slot, r: Reg32, data: (u16, Cut)) -> bool {
     let s = z.xs[g].group.warp.threads[slot.lane];
     &&& valid(slot)
     &&& spec_current_r(s, r) matches Ok(n) && 0 <= n <= u32::MAX && bf16_half(n as u32, slot.half)
@@ -119,7 +120,7 @@ pub open spec fn reaches(z: Live, g: int, slot: Slot, r: Reg32, data: (u16, real
     &&& z.views[g][slot.lane].get((r.id, slot.half)) == Some(data.1)
 }
 
-pub open spec fn stored(b: Cta, z: Live, g: int, slot: Slot, a: int, data: (u16, real)) -> bool {
+pub open spec fn stored(b: Cta, z: Live, g: int, slot: Slot, a: int, data: (u16, Cut)) -> bool {
     let x = z.xs[g];
     let inst = instruction(b, x);
     &&& at_work(b, g, x) && inst is StMatrixX4B16

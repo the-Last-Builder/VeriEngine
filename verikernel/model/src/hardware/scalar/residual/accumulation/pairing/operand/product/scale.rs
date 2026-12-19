@@ -10,7 +10,7 @@ pub open spec fn multiply(dot: Definition, out: Definition) -> KernelInst {
     KernelInst::MulRnF32 {
         dst_f: out.reg,
         lhs_f: dot.reg,
-        rhs_f32: F32Operand::Bits { bits: 0x3db504f3 },
+        rhs_f32: F32Operand::Rounded { value: Constant::InvSqrt { n: 128 }, bits: 0x3db504f3 },
     }
 }
 

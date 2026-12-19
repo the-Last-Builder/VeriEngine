@@ -7,6 +7,7 @@ use fragments::{
 };
 use verikernel_model::launch::placement::matrix;
 use verikernel_model::satisfaction::grouped::publication::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -87,7 +88,7 @@ proof fn lemma_reader(ev: Map<Issue, Access>, i: Issue, e: Access, k: nat, h: in
     requires
         separated(ev),
         !ev.dom().contains(i),
-        e.writes == Map::<int, (u16, real)>::empty(),
+        e.writes == Map::<int, (u16, Cut)>::empty(),
         separated(ev.insert(i, e)),
     ensures
         bits(ev, k).get(h) == bits(ev.insert(i, e), k).get(h),
@@ -128,7 +129,7 @@ proof fn lemma_insert(
         !ev.dom().contains(i),
         e.generation == k,
         e.reads == footprint(l, p, x, op),
-        e.writes == Map::<int, (u16, real)>::empty(),
+        e.writes == Map::<int, (u16, Cut)>::empty(),
     ensures
         events::represents(l, p, n, ev.insert(i, e), k, at),
         clear(ev, k as nat, e.reads, e.writes.dom()),

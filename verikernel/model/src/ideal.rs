@@ -1,5 +1,5 @@
-//! Exact values along the concrete thread's data flow. Only arithmetic creates
-//! new real values to track. There is no ideal control flow, address calculation
+//! Exact values along the concrete thread's data flow. Arithmetic and
+//! rounded constants introduce new mathematical values. There is no ideal control flow, address calculation
 //! or event stream.
 //!
 //! Ask what the fetched instructions would compute without F32 arithmetic
@@ -12,6 +12,7 @@ use crate::effects::*;
 use crate::ir::*;
 use crate::launch::CoreParamDecl;
 use crate::operational::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::expr::*;
 use verimath_model::opspec::semantics::*;
 use verimath_model::opspec::tensor::*;
@@ -27,12 +28,13 @@ verus! {
 
 /// F32 register IDs and exact cell start addresses, not pointer-register IDs or buffer IDs.
 /// A missing entry means to use the current physical bits, not zero or an
-/// unknown real. Track arithmetic results and sources of narrowing stores,
+/// unknown value. Finite decoded inputs enter the completion as points.
+/// Track arithmetic results and sources of narrowing stores,
 /// even when the exact value equals the decoded physical result. Excluding
 /// partial overlaps is a separate memory obligation.
 pub ghost struct IdealValues {
-    pub regs: Map<u32, real>,
-    pub words: Map<int, real>,
+    pub regs: Map<u32, Cut>,
+    pub words: Map<int, Cut>,
 }
 
 pub open spec fn empty_ideal() -> IdealValues {
@@ -42,28 +44,28 @@ pub open spec fn empty_ideal() -> IdealValues {
 // The two Options answer different questions. A missing override permits
 // decoding; a missing result means there is no usable ideal value. Even an
 // override cannot turn nonfinite bits into a valid arithmetic operand.
-pub open spec fn ideal_scalar(d: Storage, bits: int, value: Option<real>) -> Option<real> {
+pub open spec fn ideal_scalar(d: Storage, bits: int, value: Option<Cut>) -> Option<Cut> {
     if !element::supported(d) || !d.finite(bits) {
         None
     } else if value is Some {
         value
     } else {
-        Some(d.decode(bits))
+        Some(Cut::point(d.decode(bits)))
     }
 }
 
-pub open spec fn ideal_f32(bits: int, value: Option<real>) -> Option<real> {
+pub open spec fn ideal_f32(bits: int, value: Option<Cut>) -> Option<Cut> {
     ideal_scalar(Storage::F32, bits, value)
 }
 
-pub open spec fn ideal_reg(pre: ThreadState, v: IdealValues, reg: RegF32) -> Option<real> {
+pub open spec fn ideal_reg(pre: ThreadState, v: IdealValues, reg: RegF32) -> Option<Cut> {
     match spec_current_f(pre, reg) {
         Err(_) => None,
         Ok(bits) => ideal_f32(bits, v.regs.get(reg.id)),
     }
 }
 
-pub open spec fn ideal_word(state: ThreadState, v: IdealValues, addr: int) -> Option<real> {
+pub open spec fn ideal_word(state: ThreadState, v: IdealValues, addr: int) -> Option<Cut> {
     if addr % 4 == 0 && spec_bytes_initialized(state.mem, addr, 4) {
         ideal_f32(spec_load_u32_le(state.mem, addr), v.words.get(addr))
     } else {
@@ -73,9 +75,7 @@ pub open spec fn ideal_word(state: ThreadState, v: IdealValues, addr: int) -> Op
 
 /// The output declaration, not the producer's register type, fixes both the
 /// span that must exist and the interpretation of unmodified input bits.
-pub open spec fn ideal_cell(state: ThreadState, v: IdealValues, d: Storage, a: int) -> Option<
-    real,
-> {
+pub open spec fn ideal_cell(state: ThreadState, v: IdealValues, d: Storage, a: int) -> Option<Cut> {
     match d {
         Storage::F32 => ideal_word(state, v, a),
         Storage::Bf16 if a % 2 == 0 && spec_bytes_initialized(state.mem, a, 2) => {
@@ -85,24 +85,25 @@ pub open spec fn ideal_cell(state: ThreadState, v: IdealValues, d: Storage, a: i
     }
 }
 
-pub open spec fn operand_override(v: IdealValues, src: F32Operand) -> Option<real> {
+pub open spec fn operand_override(v: IdealValues, src: F32Operand) -> Option<Cut> {
     match src {
         F32Operand::Reg { reg } => v.regs.get(reg.id),
         F32Operand::Bits { .. } => None,
+        F32Operand::Rounded { value, .. } => Some(value.exact()),
     }
 }
 
 // Assignment replaces provenance even when it does not change the bits.
 // Copying a plain word must remove an earlier arithmetic result, or a later
 // read could resurrect an increment that the new source never computed.
-pub open spec fn replace_override<K>(m: Map<K, real>, k: K, value: Option<real>) -> Map<K, real> {
+pub open spec fn replace_override<K>(m: Map<K, Cut>, k: K, value: Option<Cut>) -> Map<K, Cut> {
     match value {
         Some(x) => m.insert(k, x),
         None => m.remove(k),
     }
 }
 
-pub open spec fn write_ideal_reg(v: IdealValues, dst: RegF32, value: Option<real>) -> IdealValues {
+pub open spec fn write_ideal_reg(v: IdealValues, dst: RegF32, value: Option<Cut>) -> IdealValues {
     IdealValues { regs: replace_override(v.regs, dst.id, value), ..v }
 }
 
@@ -111,7 +112,7 @@ pub open spec fn write_ideal_reg(v: IdealValues, dst: RegF32, value: Option<real
 /// for a plain source: the stored bits may no longer represent it. Outer
 /// `None` means no store source. This does not establish physical commit.
 pub open spec fn store_provenance(inst: KernelInst, pre: ThreadState, v: IdealValues) -> Option<
-    Option<real>,
+    Option<Cut>,
 > {
     match inst {
         KernelInst::StGlobalF32 { val_f, .. } => Some(v.regs.get(val_f.id)),
@@ -172,20 +173,23 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             _ => None,
         },
         // Arithmetic *consumes* values, unlike raw transport. Decode a
-        // finite immediate directly, but follow a register's override across
-        // earlier rounding steps. No rounding is applied to the result here.
+        // finite raw word directly. Follow overrides across rounded
+        // constant and register sources. No rounding is applied to the result here.
         KernelInst::AddRnF32 { dst_f, lhs_f, rhs_f32 }
         | KernelInst::MulRnF32 { dst_f, lhs_f, rhs_f32 } => {
             let rhs = match rhs_f32 {
                 F32Operand::Reg { reg } => ideal_reg(pre, v, reg),
-                F32Operand::Bits { bits } => ideal_f32(bits as int, None),
+                F32Operand::Bits { bits } | F32Operand::Rounded { bits, .. } => ideal_f32(
+                    bits as int,
+                    operand_override(v, rhs_f32),
+                ),
             };
             match (ideal_reg(pre, v, lhs_f), rhs) {
                 (Some(a), Some(b)) => {
                     let x = if inst is AddRnF32 {
-                        a + b
+                        a.add(b)
                     } else {
-                        a * b
+                        a.mul(b)
                     };
                     Some(write_ideal_reg(v, dst_f, Some(x)))
                 },
@@ -196,7 +200,7 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             ideal_reg(pre, v, lhs_f),
             ideal_reg(pre, v, rhs_f),
         ) {
-            (Some(a), Some(b)) => Some(write_ideal_reg(v, dst_f, Some(a - b))),
+            (Some(a), Some(b)) => Some(write_ideal_reg(v, dst_f, Some(a.sub(b)))),
             _ => None,
         },
         KernelInst::FmaRnF32 { dst_f, a_f, b_f, c_f } => match (
@@ -204,7 +208,7 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             ideal_reg(pre, v, b_f),
             ideal_reg(pre, v, c_f),
         ) {
-            (Some(a), Some(b), Some(c)) => Some(write_ideal_reg(v, dst_f, Some(a * b + c))),
+            (Some(a), Some(b), Some(c)) => Some(write_ideal_reg(v, dst_f, Some(a.mul(b).add(c)))),
             _ => None,
         },
         // Max is arithmetic, not a predicate-controlled move. Two physical
@@ -213,7 +217,19 @@ pub open spec fn ideal_transfer(inst: KernelInst, pre: ThreadState, v: IdealValu
             ideal_reg(pre, v, lhs_f),
             ideal_reg(pre, v, rhs_f),
         ) {
-            (Some(a), Some(b)) => Some(write_ideal_reg(v, dst_f, Some(max(a, b)))),
+            (Some(a), Some(b)) => Some(
+                write_ideal_reg(
+                    v,
+                    dst_f,
+                    Some(
+                        if a.le(b) {
+                            b
+                        } else {
+                            a
+                        },
+                    ),
+                ),
+            ),
             _ => None,
         },
         _ => if spec_transport_inst(inst) {
@@ -342,7 +358,7 @@ pub open spec fn ideal_image_matches(
         }
 }
 
-/// Exclude floating arithmetic on every line, including untaken arms.
+/// Exclude floating arithmetic and rounded constants, even in untaken arms.
 /// Integer address calculations, predicates and F32 bit transfers can remain.
 pub open spec fn transport_lines(lines: Seq<FlatPtxLine>) -> bool {
     forall|i: int|
@@ -371,7 +387,7 @@ proof fn lemma_transport_transfer(inst: KernelInst, ctx: ThreadContext, pre: Thr
     }
     match inst {
         KernelInst::MovF32 { src_f32, .. } | KernelInst::SelpF32 { a_f32: src_f32, .. } => {
-            assert(operand_override(v, src_f32) == None::<real>);
+            assert(operand_override(v, src_f32) == None::<Cut>);
         },
         KernelInst::LdGlobalF32 { .. } | KernelInst::StGlobalF32 { .. } => {},
         _ => {},
@@ -466,7 +482,7 @@ pub open spec fn f32_transport_algebraic(s: &OpSpec, inp: &InputState, exec: &Ex
                     let ideal = eval_expr(s, inp, pos, Seq::empty(), &o.body);
                     &&& Storage::F32.finite(bits)
                     &&& reference_value_defined(Storage::F32, ideal)
-                    &&& quantity::agrees(ideal, Some(Storage::F32.decode(bits)))
+                    &&& quantity::agrees(ideal, Some(Cut::point(Storage::F32.decode(bits))))
                 }
         }
 }

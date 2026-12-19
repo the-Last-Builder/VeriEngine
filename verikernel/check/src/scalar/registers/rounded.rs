@@ -1,6 +1,7 @@
 //! Numerical inputs to one nearest-even operation. This view does not
 //! replace an instruction or combine consecutive rounding sites.
 use super::*;
+use verimath_model::analysis::Cut;
 use F32Operand::{Bits, Reg};
 
 verus! {
@@ -120,38 +121,57 @@ proof fn lemma_view(
             &&& spec_read_f32_operand(a, pre.f) == Ok(i)
             &&& spec_read_f32_operand(b, pre.f) == Ok(j)
             &&& spec_read_f32_operand(c, pre.f) == Ok(k)
-            &&& ideal_f32(i, operand_override(v, a)) == Some(x)
-            &&& ideal_f32(j, operand_override(v, b)) == Some(y)
-            &&& ideal_f32(k, operand_override(v, c)) == Some(z)
+            &&& ideal_f32(i, operand_override(v, a)) == Some(Cut::point(x))
+            &&& ideal_f32(j, operand_override(v, b)) == Some(Cut::point(y))
+            &&& ideal_f32(k, operand_override(v, c)) == Some(Cut::point(z))
         }),
     ensures
         spec_scalar_result(inst, ctx.target_arch, pre) == Ok(fma_rn_f32(ctx.target_arch, i, j, k)),
         ideal_transfer(inst, pre, v) == Some(
-            write_ideal_reg(v, spec_scalar_dst(inst)->Some_0, Some(x * y + z)),
+            write_ideal_reg(v, spec_scalar_dst(inst)->Some_0, Some(Cut::point(x * y + z))),
         ),
 {
     reveal(spec_scalar_result);
     reveal(vstd::arithmetic::power::pow);
     let arch = ctx.target_arch;
+    verimath_model::analysis::ring::lemma_mul_points(x, y);
+    verimath_model::analysis::addition::lemma_add_points(x * y, z);
     match inst {
         KernelInst::AddRnF32 { rhs_f32, .. } => {
             assert(Storage::F32.decode(0x3f800000) == 1real) by (compute);
+            verimath_model::analysis::limits::lemma_point_order(y, 1real);
+            assert(y == 1real);
+            verimath_model::analysis::addition::lemma_add_points(x, z);
+            assert(x * y + z == x + z) by (nonlinear_arith)
+                requires
+                    y == 1real,
+            ;
             rounding::binary::fused::lemma_results(arch, i, k);
             match rhs_f32 {
                 Reg { .. } => {},
-                Bits { .. } => {},
+                Bits { .. } | F32Operand::Rounded { .. } => {},
             }
         },
         KernelInst::SubRnF32 { .. } => {
             assert(Storage::F32.decode(0xbf800000) == -1real) by (compute);
+            verimath_model::analysis::limits::lemma_point_order(y, -1real);
+            assert(y == -1real);
+            assert(x * y + z == z - x) by (nonlinear_arith)
+                requires
+                    y == -1real,
+            ;
+            verimath_model::analysis::addition::lemma_add_points(x, 0real);
+            verimath_model::analysis::addition::lemma_add_points(z, -x);
             rounding::binary::fused::lemma_results(arch, k, i);
         },
         KernelInst::MulRnF32 { rhs_f32, .. } => {
             assert(Storage::F32.decode(0x80000000) == 0real) by (compute);
+            verimath_model::analysis::limits::lemma_point_order(z, 0real);
+            assert(z == 0real);
             rounding::binary::fused::lemma_results(arch, i, j);
             match rhs_f32 {
                 Reg { .. } => {},
-                Bits { .. } => {},
+                Bits { .. } | F32Operand::Rounded { .. } => {},
             }
         },
         _ => {},
@@ -178,7 +198,7 @@ pub(super) proof fn lemma_word(
             let dst = spec_scalar_dst(inst)->Some_0;
             let word = spec_scalar_word(inst, ctx, pre);
             let r = after[dst.id as int]->Some_0;
-            let exact = Some(affine::eval(r.ideal, at));
+            let exact = Some(Cut::point(affine::eval(r.ideal, at)));
             &&& writes(before, after, dst)
             &&& word is Ok
             &&& models(r, at, word->Ok_0, exact)

@@ -2,6 +2,7 @@
 //! [1,6] holds 1.5; every other source cell is 1. The shared neighbor
 //! carries an independent ideal, and the byte beyond it has no partner.
 use super::*;
+use verimath_model::analysis::Cut;
 
 verus! {
 
@@ -141,7 +142,7 @@ proof fn signed_edges(m: CoreTensorMapDecl)
         shared: Map::new(set_int_range(128, 176), |_a: int| 85int),
     };
     let now = Images { shared: Map::new(set_int_range(128, 179), |_a: int| 85int), ..issue };
-    let old = map![174int => 42real, 176int => 17real];
+    let old = map![174int => Cut::point(42real), 176int => Cut::point(17real)];
     assert(issue.bounded() && now.bounded());
     let events = seq![
         lifetime::Access::Shared { addr: 176, write: true, bytes: seq![85int, 85int, 85int] },
@@ -182,7 +183,9 @@ proof fn signed_edges(m: CoreTensorMapDecl)
     assert(position(q, top)[0] == -1 && position(q, left)[1] == -1);
     assert(cell(q, &input(), issue, now, post, e, top));
     assert(cell(q, &input(), issue, now, post, e, left));
-    assert(e.writes.get(130) == Some((0u16, 0real)) && e.writes.get(144) == Some((0u16, 0real)));
+    assert(e.writes.get(130) == Some((0u16, Cut::point(0real))) && e.writes.get(144) == Some(
+        (0u16, Cut::point(0real)),
+    ));
     // A loader asks for the last pair, not a prefix of the input allocation.
     lemma_key(q, 174);
     let i = lemma_index(q, 174);
@@ -197,11 +200,11 @@ proof fn signed_edges(m: CoreTensorMapDecl)
     assert(bits.get(174) == Some(0x3fc0u16));
     reveal(vstd::arithmetic::power::pow);
     assert(Storage::Bf16.decode(0x3fc0) == 3real / 2real) by (compute);
-    assert(exact.get(174) == Some(3real / 2real));
+    assert(exact.get(174) == Some(Cut::point(3real / 2real)));
     lemma_key(q, 176);
     lemma_key(q, 178);
     assert(!e.writes.dom().contains(175) && !e.writes.dom().contains(176));
-    assert(bits.get(176) == Some(0x5555u16) && exact.get(176) == Some(17real));
+    assert(bits.get(176) == Some(0x5555u16) && exact.get(176) == Some(Cut::point(17real)));
     assert(bits.get(178) is None && exact.get(178) is None);
     let missing = Images { global: source().remove(4141), ..now };
     let changed = Images { global: source().insert(4141, 64), ..now };

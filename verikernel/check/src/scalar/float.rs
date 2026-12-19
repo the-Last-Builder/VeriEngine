@@ -5,6 +5,7 @@ use verikernel_model::hardware::scalar::*;
 use verikernel_model::launch::TargetArch;
 use verimath_check::numerics::affine::{self, Affine, Cell};
 use verimath_check::numerics::*;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::value::*;
 use verimath_model::opspec::Storage;
 use verimath_model::rounding::*;
@@ -29,12 +30,12 @@ pub open spec fn stored(
     at: spec_fn(Cell) -> real,
     d: Storage,
     bits: int,
-    ideal: Option<real>,
+    ideal: Option<Cut>,
 ) -> bool {
     let x = affine::eval(v.ideal, at);
     &&& d == Storage::F32 || d == Storage::Bf16
     &&& d.finite(bits)
-    &&& ideal == Some(x)
+    &&& ideal == Some(Cut::point(x))
     &&& abs(d.decode(bits)) <= real_dy(v.bound)
     &&& real_dy(v.error) >= 0real
     &&& abs(d.decode(bits) - x) <= real_dy(v.error)
@@ -44,7 +45,7 @@ pub open spec fn models(
     v: Float,
     at: spec_fn(Cell) -> real,
     bits: int,
-    ideal: Option<real>,
+    ideal: Option<Cut>,
 ) -> bool {
     stored(v, at, Storage::F32, bits, ideal)
 }
@@ -56,7 +57,7 @@ pub proof fn lemma_widen(
     v: Float,
     at: spec_fn(Cell) -> real,
     bits: int,
-    ideal: Option<real>,
+    ideal: Option<Cut>,
 ) -> (wide: int)
     requires
         stored(v, at, Storage::Bf16, bits, ideal),
@@ -76,7 +77,7 @@ pub proof fn lemma_narrow(
     r: Float,
     at: spec_fn(Cell) -> real,
     bits: int,
-    ideal: Option<real>,
+    ideal: Option<Cut>,
 ) -> (half: int)
     requires
         packed::cast_correct(arch, v, r),
@@ -120,7 +121,12 @@ pub fn immediate(bits: u32) -> (out: Option<Float>)
         out is Some <==> Storage::F32.finite(bits as int),
         out is Some ==> real_dy(out->Some_0.error) == 0real,
         out is Some ==> forall|at: spec_fn(Cell) -> real| #[trigger]
-            models(out->Some_0, at, bits as int, Some(Storage::F32.decode(bits as int))),
+            models(
+                out->Some_0,
+                at,
+                bits as int,
+                Some(Cut::point(Storage::F32.decode(bits as int))),
+            ),
 {
     let decoded = decode_f32(bits)?;
     let ideal = affine::constant(decoded);
@@ -202,10 +208,16 @@ pub fn input(c: Cell, range: Option<CoreValueRange>) -> (v: Float)
             Storage::F32.finite(bits) && Storage::F32.decode(bits) == at(c) && in_range(
                 range,
                 at(c),
-            ) ==> #[trigger] models(v, at, bits, Some(at(c))),
+            ) ==> #[trigger] models(v, at, bits, Some(Cut::point(at(c)))),
         forall|at: spec_fn(Cell) -> real, d: Storage, bits: int|
             (d == Storage::F32 || d == Storage::Bf16) && d.finite(bits) && d.decode(bits) == at(c)
-                && in_range(range, at(c)) ==> #[trigger] stored(v, at, d, bits, Some(at(c))),
+                && in_range(range, at(c)) ==> #[trigger] stored(
+                v,
+                at,
+                d,
+                bits,
+                Some(Cut::point(at(c))),
+            ),
 {
     let error = core_dy_zero();
     let v = Float { ideal: affine::variable(c), error, bound: envelope(range) };
@@ -218,7 +230,7 @@ pub fn input(c: Cell, range: Option<CoreValueRange>) -> (v: Float)
             at,
             d,
             bits,
-            Some(at(c)),
+            Some(Cut::point(at(c))),
         ) by {
             if d == Storage::Bf16 {
                 lemma_widen_value(bits);
@@ -350,9 +362,9 @@ proof fn lemma_propagation(
     k: int,
 )
     requires
-        models(a, at, i, Some(affine::eval(a.ideal, at))),
-        models(b, at, j, Some(affine::eval(b.ideal, at))),
-        models(c, at, k, Some(affine::eval(c.ideal, at))),
+        models(a, at, i, Some(Cut::point(affine::eval(a.ideal, at)))),
+        models(b, at, j, Some(Cut::point(affine::eval(b.ideal, at)))),
+        models(c, at, k, Some(Cut::point(affine::eval(c.ideal, at)))),
     ensures
         ({
             let t = Storage::F32;
@@ -448,16 +460,21 @@ pub open spec fn fma_correct(a: Float, b: Float, c: Float, r: Float) -> bool {
             + affine::eval(c.ideal, at)
     &&& forall|at: spec_fn(Cell) -> real, arch: TargetArch, i: int, j: int, k: int|
         #![trigger affine::eval(a.ideal, at), fma_rn_f32(arch, i, j, k)]
-        models(a, at, i, Some(affine::eval(a.ideal, at))) && models(
+        models(a, at, i, Some(Cut::point(affine::eval(a.ideal, at)))) && models(
             b,
             at,
             j,
-            Some(affine::eval(b.ideal, at)),
-        ) && models(c, at, k, Some(affine::eval(c.ideal, at))) ==> {
+            Some(Cut::point(affine::eval(b.ideal, at))),
+        ) && models(c, at, k, Some(Cut::point(affine::eval(c.ideal, at)))) ==> {
             let result = fma_rn_f32(arch, i, j, k);
             &&& exists|word: int| result.allows(word)
             &&& forall|word: int| #[trigger]
-                result.allows(word) ==> models(r, at, word, Some(affine::eval(r.ideal, at)))
+                result.allows(word) ==> models(
+                    r,
+                    at,
+                    word,
+                    Some(Cut::point(affine::eval(r.ideal, at))),
+                )
         }
 }
 
@@ -533,16 +550,21 @@ pub fn fma(a: Float, b: Float, c: Float) -> (out: Option<Float>)
         }
         assert forall|at: spec_fn(Cell) -> real, arch: TargetArch, i: int, j: int, k: int|
             #![trigger affine::eval(a.ideal, at), fma_rn_f32(arch, i, j, k)]
-            models(a, at, i, Some(affine::eval(a.ideal, at))) && models(
+            models(a, at, i, Some(Cut::point(affine::eval(a.ideal, at)))) && models(
                 b,
                 at,
                 j,
-                Some(affine::eval(b.ideal, at)),
-            ) && models(c, at, k, Some(affine::eval(c.ideal, at))) implies {
+                Some(Cut::point(affine::eval(b.ideal, at))),
+            ) && models(c, at, k, Some(Cut::point(affine::eval(c.ideal, at)))) implies {
             let result = fma_rn_f32(arch, i, j, k);
             &&& exists|word: int| result.allows(word)
             &&& forall|word: int| #[trigger]
-                result.allows(word) ==> models(r, at, word, Some(affine::eval(r.ideal, at)))
+                result.allows(word) ==> models(
+                    r,
+                    at,
+                    word,
+                    Some(Cut::point(affine::eval(r.ideal, at))),
+                )
         } by {
             let t = Storage::F32;
             let x = affine::eval(ideal, at);
@@ -576,7 +598,7 @@ pub fn fma(a: Float, b: Float, c: Float) -> (out: Option<Float>)
                 r,
                 at,
                 y,
-                Some(affine::eval(r.ideal, at)),
+                Some(Cut::point(affine::eval(r.ideal, at))),
             ) by {
                 assert(t.finite(y) && abs(t.decode(y) - fused) <= real_dy(radius));
                 lemma_f32_range(y);
@@ -622,9 +644,9 @@ pub fn eligible(v: Float, d: Storage, abs_tol: CoreDy) -> (ok: bool)
             Storage::Bf16 => real_dy(v.error) < two(119),
             _ => false,
         },
-        ok ==> forall|at: spec_fn(Cell) -> real, bits: int, ideal: Option<real>| #[trigger]
-            stored(v, at, d, bits, ideal) ==> d.castable(ideal->Some_0) && abs(
-                d.decode(bits) - ideal->Some_0,
+        ok ==> forall|at: spec_fn(Cell) -> real, bits: int, ideal: Option<Cut>| #[trigger]
+            stored(v, at, d, bits, ideal) ==> d.castable(affine::eval(v.ideal, at)) && abs(
+                d.decode(bits) - affine::eval(v.ideal, at),
             ) <= real_dy(abs_tol),
 {
     let gap = match d {
@@ -641,8 +663,8 @@ pub fn eligible(v: Float, d: Storage, abs_tol: CoreDy) -> (ok: bool)
         return false;
     }
     proof {
-        assert forall|at: spec_fn(Cell) -> real, bits: int, ideal: Option<real>| #[trigger]
-            stored(v, at, d, bits, ideal) implies d.castable(ideal->Some_0) by {
+        assert forall|at: spec_fn(Cell) -> real, bits: int, ideal: Option<Cut>| #[trigger]
+            stored(v, at, d, bits, ideal) implies d.castable(affine::eval(v.ideal, at)) by {
             if d == Storage::F32 {
                 lemma_f32_range(bits);
                 lemma_scale(103);

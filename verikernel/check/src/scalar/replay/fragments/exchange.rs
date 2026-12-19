@@ -6,12 +6,13 @@ use verikernel_model::ir::*;
 use verikernel_model::operational::*;
 use verikernel_model::warp::{matrix::values::*, rounds::*};
 use verimath_check::numerics::affine::{self, Cell};
+use verimath_model::analysis::Cut;
 
 verus! {
 
 pub open spec fn shared_cell(
     shared: Map<int, u16>,
-    ideals: Map<int, real>,
+    ideals: Map<int, Cut>,
     a: int,
     x: Float,
     at: spec_fn(Cell) -> real,
@@ -74,7 +75,7 @@ pub proof fn lemma_store(
             &&& word is Ok && 0 <= word->Ok_0 <= u32::MAX
             &&& out.physical.shared[a] == bf16_half(word->Ok_0 as u32, h)
             &&& v.packed[l].get((src[i].id, h)) == Some(out.values.shared[a])
-            &&& out.values.shared[a] == affine::eval(row[col].ideal, at)
+            &&& out.values.shared[a] == Cut::point(affine::eval(row[col].ideal, at))
         }),
 {
     hide(matrix_value_step);
@@ -93,7 +94,7 @@ pub open spec fn represents_rows(
     pre: WarpState,
     addr: Reg32,
     shared: Map<int, u16>,
-    ideals: Map<int, real>,
+    ideals: Map<int, Cut>,
     at: spec_fn(Cell) -> real,
 ) -> bool {
     &&& image.len() == 32

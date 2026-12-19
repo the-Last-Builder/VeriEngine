@@ -13,6 +13,7 @@ use crate::warp::{
     product as mma,
     rounds::{words::Packed, *},
 };
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::{value::*, Storage};
 use verimath_model::rounding::*;
 use vstd::prelude::*;
@@ -25,7 +26,7 @@ pub ghost struct Image {
     pub warps: Seq<WarpState>,
     pub packed: Seq<Seq<Packed>>,
     pub shared: Map<int, u16>,
-    pub values: Map<int, real>,
+    pub values: Map<int, Cut>,
 }
 
 pub type Request = Seq<Seq<(RegF32, u32)>>;
@@ -81,7 +82,7 @@ pub open spec fn product(
     row: int,
     col: int,
     k: int,
-) -> real {
+) -> Cut {
     let s = snapshot(x);
     let a = if let KernelInst::WgmmaMmaAsyncRsBf16 { a_r4, .. } = op {
         let (t, i, h) = a_slot(row, k);
@@ -89,7 +90,7 @@ pub open spec fn product(
     } else {
         x.values[a_key(l, p, s, op, row, k)]
     };
-    a * x.values[b_key(l, p, s, op, col, k)]
+    a.mul(x.values[b_key(l, p, s, op, col, k)])
 }
 
 pub open spec fn ideal(
@@ -99,7 +100,7 @@ pub open spec fn ideal(
     op: KernelInst,
     row: int,
     col: int,
-) -> real
+) -> Cut
     recommends
         defined(l, p, x, op),
         0 <= row < 64,
@@ -113,9 +114,9 @@ pub open spec fn ideal(
             destinations(op)[i],
         )->Some_0
     } else {
-        0real
+        Cut::point(0real)
     };
-    c + sum(16, |k: int| exact(product(l, p, x, op, row, col, k))).x
+    c.add(quantity::sum_cuts(16, |k: int| product(l, p, x, op, row, col, k)))
 }
 
 /// The factors of the exact sum and of the physical dot are selected by
@@ -149,7 +150,7 @@ pub proof fn lemma_term(
                     let a = a_key(l, p, s, op, row, k);
                     &&& x.shared.contains_key(a) && x.values.contains_key(a) && v.a[k]
                         == x.shared[a]
-                    &&& z == x.values[a] * x.values[b]
+                    &&& z == x.values[a].mul(x.values[b])
                 },
                 KernelInst::WgmmaMmaAsyncRsBf16 { a_r4, .. } => {
                     let (u, j, h) = a_slot(row, k);
@@ -157,7 +158,7 @@ pub proof fn lemma_term(
                     let m = x.packed[u / 32][u % 32];
                     &&& 0 <= u < 128 && 0 <= j < 4 && h == k % 2
                     &&& r is Ok && v.a[k] == fragments::bf16_half(r->Ok_0 as u32, h)
-                    &&& m.contains_key((a_r4[j].id, h)) && z == m[(a_r4[j].id, h)] * x.values[b]
+                    &&& m.contains_key((a_r4[j].id, h)) && z == m[(a_r4[j].id, h)].mul(x.values[b])
                 },
                 _ => false,
             }

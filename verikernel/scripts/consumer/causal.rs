@@ -1,7 +1,7 @@
 //! Offline structural controls, independent of the checked artifact path.
 use verikernel::{
-    CmpOp, Def, Kernel, Launch, Reg32, Reg64, RegF32, Result, SpecialReg, Submission, TargetArch,
-    build,
+    CmpOp, Constant, Def, Kernel, Launch, Reg32, Reg64, RegF32, Result, Source, SpecialReg,
+    Submission, TargetArch, build,
 };
 use verikernel_check::{Verdict, verify};
 use verikernel_format::{emit::lower_and_encode_ptx, read_launch, read_program};
@@ -64,7 +64,14 @@ fn scaled_dot<'k>(
         let key = load(k, key, offset)?;
         Ok(([], [k.fma_rn_f32(acc.reg(), q, key, acc)?]))
     })?;
-    k.mul_rn_f32(dot.reg(), dot, 0x3db5_04f3) // 1/sqrt(128)
+    k.mul_rn_f32(
+        dot.reg(),
+        dot,
+        Source::Rounded {
+            value: Constant::InvSqrt { n: WIDTH },
+            bits: 0x3db5_04f3,
+        },
+    )
 }
 
 fn row<'k>(
@@ -157,7 +164,14 @@ fn row<'k>(
             let v = load(k, value_row, component)?;
             let present = k.selp_f32(x.reg(), max, x, masked)?;
             let centered = k.sub_rn_f32(x.reg(), present, max)?;
-            let base_two = k.mul_rn_f32(x.reg(), centered, 0x3fb8_aa3b)?; // log2(e)
+            let base_two = k.mul_rn_f32(
+                x.reg(),
+                centered,
+                Source::Rounded {
+                    value: Constant::InvLog { n: 2 },
+                    bits: 0x3fb8_aa3b,
+                },
+            )?;
             let exp = k.ex2_approx_ftz_f32(x.reg(), base_two)?;
             let w = k.selp_f32(x.reg(), 0, exp, masked)?;
             let num = k.fma_rn_f32(num.reg(), w, v, num)?;

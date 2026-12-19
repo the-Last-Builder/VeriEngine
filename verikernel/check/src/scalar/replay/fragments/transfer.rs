@@ -13,6 +13,7 @@ use verikernel_model::warp::{
     rounds::*,
 };
 use verimath_check::numerics::affine::Cell;
+use verimath_model::analysis::Cut;
 use verimath_model::opspec::OpSpec;
 use vstd::prelude::*;
 
@@ -99,8 +100,8 @@ proof fn lemma_sources(
 proof fn lemma_pair_frame(
     s: ThreadState,
     t: ThreadState,
-    old_view: Map<(u32, int), real>,
-    view: Map<(u32, int), real>,
+    old_view: Map<(u32, int), Cut>,
+    view: Map<(u32, int), Cut>,
     id: u32,
     x: [Float; 2],
     at: spec_fn(Cell) -> real,
