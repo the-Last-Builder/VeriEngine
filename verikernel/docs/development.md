@@ -57,6 +57,8 @@ match report.verdict {
 }
 ```
 
+The [two-output example](../scripts/consumer/main.rs) implements `(x, x + 2^-24)` by FMA, direct addition, subtraction of a negative addend, or a separate multiply and add. Each schedule uses the same specification. The indexed version reuses the input register; hints still refer to the original and updated definitions separately. Omitting the addend violates the ideal result. Reducing only the tolerance to `2^-25` makes the rounded result unacceptable at `x = 1`.
+
 For [indexed functions](opspec-semantics.md#typed-rust-functions), state the seed and mathematical step independently of the register loop. The [external example](../scripts/consumer/main.rs) compares 17 additions of `2^-48` to 17 FMA steps. Reducing only the physical count to 16 violates the ideal formula even with a loose tolerance. An observation uses the same scoped evaluator, not a second interpretation of the step.
 
 The same consumer checks `(x.sum(), (x * weights).sum(), x.prefix_sum())` against two FMA accumulators and a store on every iteration. It declares `[-1, 1]` on both readable inputs with `Tensor::range`, not on the outputs. A zero extent is an invalid tensor, distinct from a zero-trip seeded fold. Changing only the bounds or the tolerance need not change PTX, but requires a new check.

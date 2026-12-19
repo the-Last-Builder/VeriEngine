@@ -27,8 +27,17 @@ fn pair(x: Value<Real, 1>) -> (Value<Real, 1>, Value<Real, 1>) {
     (x, x + CoreDy { m: 1, e: -24 })
 }
 
+#[derive(Clone, Copy)]
+enum Shift {
+    Fused,
+    Add,
+    Subtract,
+    Split,
+}
+
 fn submit(
     arch: TargetArch,
+    schedule: Shift,
     indexed: bool,
     suggest: bool,
     addend: u32,
@@ -57,16 +66,31 @@ fn submit(
         } else {
             src
         };
-        let (scale, input, bias) = (k.f32()?, k.f32()?, k.f32()?);
+        let input = k.f32()?;
         let dst = k.ld_param_u64(copy, op.ports().copy)?;
         let x = k.ld_global_f32(input, src)?;
         if indexed {
             k.st_global_f32(dst, x)?;
         }
-        let one = k.mov_f32(scale, 0x3f80_0000)?;
-        let eps = k.mov_f32(bias, addend)?;
         let reg = if indexed { input } else { k.f32()? };
-        let shifted = k.fma_rn_f32(reg, x, one, eps)?;
+        let shifted = match schedule {
+            Shift::Fused => {
+                let (scale, bias) = (k.f32()?, k.f32()?);
+                let one = k.mov_f32(scale, 0x3f80_0000)?;
+                let eps = k.mov_f32(bias, addend)?;
+                k.fma_rn_f32(reg, x, one, eps)?
+            }
+            Shift::Add => k.add_rn_f32(reg, x, addend)?,
+            Shift::Subtract => {
+                let bias = k.f32()?;
+                let neg = k.mov_f32(bias, addend ^ 0x8000_0000)?;
+                k.sub_rn_f32(reg, x, neg)?
+            }
+            Shift::Split => {
+                let product = k.mul_rn_f32(reg, x, 0x3f80_0000)?;
+                k.add_rn_f32(reg, product, addend)?
+            }
+        };
         if suggest {
             k.hint(shifted).represents(op.math().shifted, [0]);
             k.hint(x).represents(op.math().copy, [0]);
@@ -102,34 +126,48 @@ fn decisions() {
         TargetArch::Sm120a,
     ] {
         for indexed in [false, true] {
-            let a = submit(arch, indexed, true, 0x3380_0000, budget(-24));
-            let b = submit(arch, indexed, false, 0x3380_0000, budget(-24));
-            assert_eq!(a.frames(), b.frames());
-            let (plain, _) = accepted(&b, false);
-            let (guided, work) = accepted(&a, true);
-            assert_eq!(guided.emit(), plain.emit());
-            assert_eq!(work.reused, 2);
-            let bad = submit(arch, indexed, true, 0, budget(-24));
-            let (s, p, l) = bad.frames();
-            assert_eq!(s, a.frames().0);
-            assert!(matches!(
-                verify(s, p, l, Some(&bad.hints())).verdict,
-                Verdict::Fail(Violation::IdealAtZero { output: 1, .. })
-            ));
-            let tight = submit(arch, indexed, true, 0x3380_0000, budget(-25));
-            let (s, p, l) = tight.frames();
-            assert_eq!((p, l), (a.frames().1, a.frames().2));
-            assert!(matches!(
-                verify(s, p, l, Some(&tight.hints())).verdict,
-                Verdict::Fail(Violation::NoWordAtOne { output: 1, .. })
-            ));
-            let exact = submit(arch, indexed, true, 0x3380_0000, Contract::exact_bits());
-            let (s, p, l) = exact.frames();
-            assert_eq!((p, l), (a.frames().1, a.frames().2));
-            assert!(matches!(
-                verify(s, p, l, Some(&exact.hints())).verdict,
-                Verdict::Inconclusive(_)
-            ));
+            for schedule in [Shift::Fused, Shift::Add, Shift::Subtract, Shift::Split] {
+                let candidate =
+                    |advice, bias, policy| submit(arch, schedule, indexed, advice, bias, policy);
+                let a = candidate(true, 0x3380_0000, budget(-24));
+                let b = candidate(false, 0x3380_0000, budget(-24));
+                assert_eq!(a.frames(), b.frames());
+                let (plain, _) = accepted(&b, false);
+                let (guided, work) = accepted(&a, true);
+                assert_eq!(guided.emit(), plain.emit());
+                assert_eq!(work.reused, 2);
+                let text = std::str::from_utf8(guided.emit()).unwrap();
+                match schedule {
+                    Shift::Fused => assert!(text.contains("fma.rn.f32")),
+                    Shift::Add => assert!(text.contains("add.rn.f32")),
+                    Shift::Subtract => assert!(text.contains("sub.rn.f32")),
+                    Shift::Split => {
+                        let (_, sum) = text.split_once("mul.rn.f32").unwrap();
+                        assert!(sum.contains("add.rn.f32") && !text.contains("fma.rn.f32"));
+                    }
+                }
+                let bad = candidate(true, 0, budget(-24));
+                let (s, p, l) = bad.frames();
+                assert_eq!(s, a.frames().0);
+                assert!(matches!(
+                    verify(s, p, l, Some(&bad.hints())).verdict,
+                    Verdict::Fail(Violation::IdealAtZero { output: 1, .. })
+                ));
+                let tight = candidate(true, 0x3380_0000, budget(-25));
+                let (s, p, l) = tight.frames();
+                assert_eq!((p, l), (a.frames().1, a.frames().2));
+                assert!(matches!(
+                    verify(s, p, l, Some(&tight.hints())).verdict,
+                    Verdict::Fail(Violation::NoWordAtOne { output: 1, .. })
+                ));
+                let exact = candidate(true, 0x3380_0000, Contract::exact_bits());
+                let (s, p, l) = exact.frames();
+                assert_eq!((p, l), (a.frames().1, a.frames().2));
+                assert!(matches!(
+                    verify(s, p, l, Some(&exact.hints())).verdict,
+                    Verdict::Inconclusive(_)
+                ));
+            }
         }
     }
 }
