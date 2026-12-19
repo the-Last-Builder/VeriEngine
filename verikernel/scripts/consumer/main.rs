@@ -372,9 +372,7 @@ fn iterate<'k>(
     let (_, ([], [exit])) = k.while_lt_u32(iv, limit, 1, ([], [init]), |k, _, ([], [acc])| {
         Ok(([], [k.fma_rn_f32(acc.reg(), acc, one, step)?]))
     })?;
-    // At the source ordinal mistaken for a PC this register still holds
-    // the increment. Only the defining move after the loop contains its exit.
-    k.mov_f32(delta, exit)
+    Ok(exit)
 }
 
 fn carried(target: TargetArch, n: u32, suggest: bool) -> Submission {
@@ -435,6 +433,7 @@ fn recurrences() {
         let (b, work) = accepted(&guided, true);
         assert_eq!(a.emit(), b.emit());
         assert!(plain.expanded_nodes >= 17);
+        assert_eq!((work.issue, work.unresolved), (None, None));
         assert_eq!(work.reused, 1);
         assert_eq!(work.expanded_nodes, 0);
         let (s, p, l) = short.frames();
@@ -464,11 +463,15 @@ fn recurrences() {
             let y = k.ld_param_u64(y, op.ports().total)?;
             let z = k.ld_param_u64(z, op.ports().through)?;
             let seed = iterate(k, x, 0, 0x3f80_0000)?;
+            k.hint(seed).represents(op.math().total, [0]);
             k.st_global_f32(y, seed)?;
             k.st_global_f32(z, seed)
         })
         .unwrap();
-        accepted(&submitted, false);
+        let (plain, _) = accepted(&submitted, false);
+        let (guided, work) = accepted(&submitted, true);
+        assert_eq!(plain.emit(), guided.emit());
+        assert_eq!((work.issue, work.unresolved, work.reused), (None, None, 1));
     }
 }
 
@@ -954,7 +957,7 @@ fn butterflies(
         let (total, other, one) = (k.f32()?, k.f32()?, k.f32()?);
         let mut sum = k.ld_global_f32(total, src)?;
         let one = k.mov_f32(one, 0x3f80_0000)?;
-        let initial = k.shfl_bfly_f32(other, sum, 0)?;
+        let initial = k.shfl_bfly_f32(other, sum, offset)?;
         let iv = k.mov_u32(iv, 0)?;
         let end = k.mov_u32(end, trips)?;
         let (_, ([], [peer])) =
@@ -962,9 +965,7 @@ fn butterflies(
                 let exchanged = k.shfl_bfly_f32(old.reg(), old, offset)?;
                 Ok(([], [exchanged]))
             })?;
-        // A real definition at the loop exit, not the loop marker or a
-        // stale carry. The reference is independent of the exchange tree.
-        let peer = k.shfl_bfly_f32(other, peer, offset)?;
+        // The loop returns the last exchange, or the initial one for zero trips.
         k.hint(peer).represents(op.math().partner, [0]);
         k.st_global_f32(left, peer)?;
         for delta in [1, 2, 4, 8, 16] {
@@ -1740,10 +1741,12 @@ fn warp_decisions() {
             assert_eq!((s, l), (other, launch));
             let hints = wrong.hints();
             for hints in [None, Some(&hints)] {
+                let report = verify(s, q, l, hints);
                 assert!(matches!(
-                    verify(s, q, l, hints).verdict,
+                    report.verdict,
                     Verdict::Inconclusive(Pending::Output(_))
                 ));
+                assert_eq!(report.work.unresolved.is_some(), hints.is_some());
             }
         }
         let tight = butterflies(target, 1, 32, 31, 2, budget(-25));

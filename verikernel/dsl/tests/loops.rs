@@ -174,6 +174,9 @@ fn accumulate(suggest: bool) -> Result<Submission> {
                     k.st_global_f32(y, sum),
                     Err(Error::Superseded { .. })
                 ));
+                if suggest {
+                    k.hint(result).represents(op.math().y, [0]);
+                }
                 i = end;
                 sum = result;
             }
@@ -192,7 +195,15 @@ fn initialized_and_zero_trip_fma_feed_the_same_physical_store_without_copies() {
     let hinted = accumulate(true).unwrap();
     let erased = accumulate(false).unwrap();
     assert_eq!(hinted.frames(), erased.frames());
-    assert_eq!(hinted.hints().observations[0].statement, 9);
+    let [first, second, copy] = hinted.hints().observations else {
+        panic!("expected both carry exits and the final move");
+    };
+    assert_eq!(
+        (first.statement, second.statement, copy.statement),
+        (6, 7, 9)
+    );
+    assert_eq!(first.result, second.result);
+    assert_eq!(second.result, copy.result);
     let (_, p, l) = hinted.frames();
     let launch = read_launch(l).unwrap();
     let mut program = read_program(p).unwrap();
@@ -275,7 +286,7 @@ fn author(
 
 #[test]
 fn multiple_carries_preserve_declared_order_and_reject_swaps_or_partial_writes() {
-    let candidate = author(|k, i, n, a, _| {
+    let candidate = author(|k, i, n, a, out| {
         let b = float(k, 1)?;
         let x = word(k, 2)?;
         let y = word(k, 3)?;
@@ -313,6 +324,8 @@ fn multiple_carries_preserve_declared_order_and_reject_swaps_or_partial_writes()
             let a = k.add_rn_f32(a.reg(), b, a)?;
             Ok(([y, x], [b, a]))
         })?;
+        k.hint(b).represents(out, [0]);
+        k.hint(a).represents(out, [0]);
         k.add_u32(x.reg(), x, y)?;
         k.add_rn_f32(a.reg(), a, b)?;
         Ok(())
@@ -329,6 +342,11 @@ fn multiple_carries_preserve_declared_order_and_reject_swaps_or_partial_writes()
     };
     assert_eq!(loop_state_u32, &[Reg32 { id: 3 }, Reg32 { id: 2 }]);
     assert_eq!(loop_state_f32, &[RegF32 { id: 1 }, RegF32 { id: 0 }]);
+    let rows = candidate.hints().observations;
+    assert_eq!(rows.len(), loop_state_f32.len());
+    for (row, dest) in rows.iter().zip(loop_state_f32) {
+        assert_eq!((row.statement, row.result), (7, *dest));
+    }
 }
 
 #[test]
@@ -607,7 +625,10 @@ fn caught_failures_cannot_turn_loop_observations_into_a_program_switch() {
     let hinted = candidate(1).unwrap();
     assert_eq!(plain.frames(), hinted.frames());
     assert_eq!(hinted.hints().observations[0].statement, 2);
-    for hint in 2..=4 {
+    let exited = candidate(4).unwrap();
+    assert_eq!(plain.frames(), exited.frames());
+    assert_eq!(exited.hints().observations[0].statement, 3);
+    for hint in [2, 3] {
         assert_eq!(candidate(hint).err(), Some(Error::NestedObservation));
     }
 }

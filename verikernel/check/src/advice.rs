@@ -33,7 +33,7 @@ pub struct Plan {
     pub issue: Option<Issue>,
 }
 
-/// A top-level F32 definition, including an individual MMA result, never just a read.
+/// Top-level F32 results include each MMA destination and each loop exit carry.
 pub open spec fn defines(stmt: KernelStmt, result: RegF32) -> bool {
     match stmt {
         KernelStmt::Inst {
@@ -59,6 +59,7 @@ pub open spec fn defines(stmt: KernelStmt, result: RegF32) -> bool {
             | WgmmaMmaAsyncRsBf16 { d_regs, .. },
             ..
         } => d_regs@.contains(result),
+        KernelStmt::WhileLtU32 { loop_state_f32, .. } => loop_state_f32@.contains(result),
         _ => false,
     }
 }
@@ -126,6 +127,10 @@ fn check_row(op: &OpSpec, program: &KernelProgram, row: Represents) -> (reason: 
             | WgmmaMmaAsyncRsBf16 { d_regs, .. },
             ..
         } => destination(d_regs.as_slice(), row.result),
+        KernelStmt::WhileLtU32 { loop_state_f32, .. } => destination(
+            loop_state_f32.as_slice(),
+            row.result,
+        ),
         _ => false,
     };
     if !defines_result {
@@ -669,6 +674,36 @@ mod tests {
             Some(Issue::Row {
                 index: 0,
                 reason: Reason::WrongPosition
+            })
+        );
+    }
+
+    #[test]
+    fn a_loop_only_defines_its_declared_carries_at_exit() {
+        let mut p = program();
+        p.reg_r_count = 2;
+        p.body.push(KernelStmt::WhileLtU32 {
+            site_id: 46,
+            iv: Reg32 { id: 0 },
+            limit: Reg32 { id: 1 },
+            step: 1,
+            cond_pred: Pred { id: 0 },
+            loop_state_u32: vec![],
+            loop_state_f32: vec![G],
+            body: vec![mov(47)],
+        });
+        let local = Represents {
+            statement: 5,
+            ..FIRST
+        };
+        let carried = Represents { result: G, ..local };
+        let out = run(&p, &[local, carried, FIRST]);
+        assert_eq!(out.observations, [FIRST, carried]);
+        assert_eq!(
+            out.issue,
+            Some(Issue::Row {
+                index: 0,
+                reason: Reason::WrongPosition,
             })
         );
     }

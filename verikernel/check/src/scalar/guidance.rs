@@ -109,7 +109,7 @@ impl Guide {
         self.work
     }
 
-    /// Called only after the transfer at pc. A subsequent register reuse
+    /// Called after an instruction or at a reached label. A subsequent register reuse
     /// cannot change the selected observation. There is no subset search.
     pub(super) fn observe(
         &mut self,
@@ -145,7 +145,13 @@ impl Guide {
         } else {
             return;
         };
-        if pc < base || site < start || pc - base != site - start {
+        // A structured statement ends at its outer exit label, not its
+        // first test, a nested label, or the instruction after the join.
+        if self.region < shifts.len() && shifts[self.region].0.checked_sub(1) == Some(site) {
+            if shifts[self.region].1.checked_sub(1) != Some(pc) {
+                return;
+            }
+        } else if pc < base || site < start || pc - base != site - start {
             return;
         }
         // All results of one simultaneous write must use this one post-state.

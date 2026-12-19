@@ -701,6 +701,8 @@ fn advance(
                     }
                     i += 1;
                 }
+            } else if let FlatPtxLine::Label { .. } = line {
+                guide.observe(s, pc, &k.shifts, &lanes[0].bank);
             }
             Ok(dest)
         },

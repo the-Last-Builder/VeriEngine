@@ -692,6 +692,9 @@ pub(super) fn replay(guide: &mut Guide, k: &Prepared, coords: ThreadCoords, limi
                 let Some(dest) = control::next(&k.jumps, lines, pc, bit) else {
                     return Err(Stop::Control { pc });
                 };
+                if let FlatPtxLine::Label { .. } = line {
+                    guide.observe(s, pc, &k.shifts, &a.bank);
+                }
                 (dest, bit)
             },
         };
