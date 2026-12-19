@@ -3,12 +3,17 @@
 use super::*;
 use verimath_model::analysis::{self, addition, exponential, limits, positive, ring, root};
 
+pub mod base;
 pub mod existence;
 
 verus! {
 
+pub open spec fn exp2(x: Cut) -> Cut {
+    x.mul(Cut::point(2real).log()).exp()
+}
+
 pub open spec fn ideal(x: SpecRat) -> Cut {
-    Cut::point(rat_real(x)).mul(Cut::point(2real).log()).exp()
+    exp2(Cut::point(rat_real(x)))
 }
 
 pub proof fn lemma_ideal(x: SpecRat)
@@ -19,13 +24,8 @@ pub proof fn lemma_ideal(x: SpecRat)
         ideal(x).above(0real),
         ideal(x).nonnegative(),
 {
-    let a = Cut::point(rat_real(x));
-    let b = Cut::point(2real);
     analysis::lemma_point(rat_real(x));
-    analysis::lemma_point(2real);
-    logarithm::lemma_exp_log(b);
-    ring::lemma_mul(a, b.log());
-    exponential::lemma_exp(a.mul(b.log()));
+    base::lemma_exp2(Cut::point(rat_real(x)));
 }
 
 /// Split |y - z| <= rel*z + abs into two closed inequalities. The scale
