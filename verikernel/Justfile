@@ -102,21 +102,36 @@ audit: audit-rules
 
 # Verify one of the five verified roots under -V spinoff-all --no-cheating.
 # Reuses unmodified upstream verified roots in ../target/verus-verify while
-# always cleaning the requested root so Cargo never skips re-verification.
+# auto-warming any uncached or modified upstream roots in dependency order
+# with -V spinoff-all, and always cleaning the requested root so Cargo never
+# skips re-verification.
 [positional-arguments]
 verify-pkg pkg:
     #!/usr/bin/env bash
     set -euo pipefail
     case "$1" in
-        verimath-model|verimath-check|verikernel-model|verikernel-format|verikernel-check) ;;
+        verimath-model)    upstream=() ;;
+        verimath-check)    upstream=(verimath-model) ;;
+        verikernel-model)  upstream=(verimath-model) ;;
+        verikernel-format) upstream=(verimath-model verikernel-model) ;;
+        verikernel-check)  upstream=(verimath-model verimath-check verikernel-model verikernel-format) ;;
         *)
             echo "Unknown verified root '$1'. Expected one of: verimath-model verimath-check verikernel-model verikernel-format verikernel-check" >&2
             exit 2
             ;;
     esac
     proof="${VERIKERNEL_VERIFY_TARGET:-../target/verus-verify}"
+    for dep in "${upstream[@]}"; do
+        cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p "$dep" -- -V spinoff-all --no-cheating
+    done
     if [[ -f "$proof/CACHEDIR.TAG" ]]; then
         cargo clean -q --offline --target-dir "$proof" -p "$1"
+    elif [[ -d "$proof/debug" ]]; then
+        pkg_lib="${1//-/_}"
+        rm -rf "$proof/debug/.fingerprint/${1}-"* \
+            "$proof/debug/deps/lib${pkg_lib}-"* \
+            "$proof/debug/deps/${pkg_lib}-"* \
+            "$proof/debug/incremental/${pkg_lib}-"*
     fi
     set -x
     cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p "$1" -- -V spinoff-all --no-cheating
