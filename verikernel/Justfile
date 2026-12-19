@@ -22,12 +22,16 @@ verify:
     cargo verus verify --locked --offline --target-dir "$proof" --fwd-verus-args-to roots -p verikernel-check -- -V spinoff-all --no-cheating
 
 # Diagnostic only: Verus rejects --verify-module with --no-cheating.
+# Keep dependencies warm in ../target/verus-focus, but clean the focused crate
+# so Cargo cannot reuse a stale fingerprint across changed Verus arguments.
 [positional-arguments]
 focus crate mod *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    proof=$(mktemp -d)
-    trap 'rm -rf "$proof"' EXIT
+    proof="${VERIKERNEL_FOCUS_TARGET:-../target/verus-focus}"
+    if [[ -f "$proof/verus-partial/CACHEDIR.TAG" ]]; then
+        cargo clean -q --offline --target-dir "$proof/verus-partial" -p "$1"
+    fi
     cargo verus focus --locked --offline --target-dir "$proof" -p "$1" -- -V spinoff-all --time-expanded --verify-module "$2" "${@:3}"
 
 audit-rules:
@@ -38,12 +42,16 @@ audit: audit-rules
     bash rule-tests/audit-negative.sh
 
 fmt:
-    find {{verus_sources}} -name '*.rs' -exec verusfmt {} +
+    #!/usr/bin/env bash
+    set -euo pipefail
+    find {{verus_sources}} -name '*.rs' -print0 | xargs -0 -r -P "$(nproc)" -n 8 verusfmt
     cargo fmt {{rust_packages}}
     rustfmt --edition 2024 scripts/consumer/main.rs
 
 fmt-check:
-    find {{verus_sources}} -name '*.rs' -exec verusfmt --check {} +
+    #!/usr/bin/env bash
+    set -euo pipefail
+    find {{verus_sources}} -name '*.rs' -print0 | xargs -0 -r -P "$(nproc)" -n 8 verusfmt --check
     cargo fmt {{rust_packages}} -- --check
     rustfmt --edition 2024 --check scripts/consumer/main.rs
 
@@ -52,19 +60,51 @@ check-hw-harness:
     #!/usr/bin/env bash
     set -euo pipefail
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
-    for suite in gemm attention; do
-        cargo test --offline --locked -p verikernel-sim --test "$suite" flagship_assembles -- --format pretty | tee "$tmp/$suite.log"
-        grep -Eq '^test [^ ]*flagship_assembles[^ ]* \.\.\. ok$' "$tmp/$suite.log" || {
-            echo "No flagship_assembles test passed in $suite" >&2
-            exit 1
-        }
-    done
+    pids=()
+    cleanup() {
+        for pid in "${pids[@]}"; do
+            kill "$pid" 2>/dev/null || true
+        done
+        wait 2>/dev/null || true
+        rm -rf "$tmp"
+    }
+    trap cleanup EXIT
     cuda_root=$(dirname "$(dirname "$(realpath "$(command -v nvcc)")")")
+    nvcc_pids=()
     for arch in sm_90a sm_120a; do
         nvcc -O3 -std=c++17 -arch="$arch" ../tools/ptx-sim/sota_driver_cublaslt_runner.cu \
-            -o "$tmp/runner_$arch" -L"$cuda_root/lib64/stubs" -lcuda -lcublasLt
+            -o "$tmp/runner_$arch" -L"$cuda_root/lib64/stubs" -lcuda -lcublasLt >"$tmp/nvcc_$arch.log" 2>&1 &
+        nvcc_pids+=($!)
+        pids+=($!)
     done
+    cargo test --offline --locked -p verikernel-sim --test gemm --test attention --no-run
+    suite_pids=()
+    for suite in gemm attention; do
+        (
+            cargo test --offline --locked -p verikernel-sim --test "$suite" flagship_assembles -- --format pretty >"$tmp/$suite.log" 2>&1
+            grep -Eq '^test [^ ]*flagship_assembles[^ ]* \.\.\. ok$' "$tmp/$suite.log" || {
+                echo "No flagship_assembles test passed in $suite" >&2
+                exit 1
+            }
+        ) &
+        suite_pids+=($!)
+        pids+=($!)
+    done
+    status=0
+    for pid in "${nvcc_pids[@]}"; do
+        wait "$pid" || status=1
+    done
+    for arch in sm_90a sm_120a; do
+        [[ ! -s "$tmp/nvcc_$arch.log" ]] || cat "$tmp/nvcc_$arch.log" >&2
+    done
+    for pid in "${suite_pids[@]}"; do
+        wait "$pid" || status=1
+    done
+    pids=()
+    for suite in gemm attention; do
+        [[ ! -f "$tmp/$suite.log" ]] || cat "$tmp/$suite.log"
+    done
+    exit "$status"
 
 cargo-check: check-hw-harness
     cargo clippy --offline --locked {{all_packages}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
